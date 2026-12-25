@@ -1,7 +1,11 @@
 #include <assert.h>
 #include "private.h"
 #include "air/atomic_rmw.h"
+#include "air/block_aa.h"
 #include "air/block_cfg.h"
+#include "air/block_licm.h"
+#include "air/block_sccp.h"
+#include "air/block_slp_f32.h"
 #include "air/block_ssa.h"
 #include "air/block_vectorize_counted.h"
 
@@ -2187,6 +2191,33 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     if(ssa.folds||ssa.dead)
       if(!air_optimize_target(f,&alloc,0)) { why="wasm shared optimization failed after SSA"; goto fail; }
   }
+  /* When CFG analysis is enabled (AOT bundles and hot WASM JIT), run SCCP,
+   * LICM, proven-frame RLE/narrow-forwarding/DSE, and jump threading before
+   * Relooper lowers the CFG. V8 Turboshaft cannot alias-analyze HolyC's
+   * linear-memory frame pointer, so killing redundant frame traffic in AIR
+   * directly eliminates linear-memory loads/stores and lets more slots promote
+   * to typed Wasm locals below. */
+  if (f->use_cfg_analysis && !has_try && !f->nasms) {
+    AirSccpStats sccp = air_sccp(f);
+    if (sccp.folds || sccp.branches)
+      if (!air_optimize_target(f, &alloc, 0)) { why = "wasm opt failed after SCCP"; goto fail; }
+    for (unsigned round = 0; round < 2 && air_licm(f, &alloc, 1); round++)
+      if (!air_optimize_target(f, &alloc, 0)) { why = "wasm opt failed after LICM"; goto fail; }
+    AirAaFacts aa;
+    if (air_aa_facts_build(f, &aa)) {
+      unsigned fwd = 0;
+      if (air_aa_eliminate_redundant_loads(f, &aa, &fwd) && fwd) {
+        if (!air_optimize_target(f, &alloc, 0)) {
+          air_aa_facts_dispose(&aa);
+          why = "wasm opt failed after AA";
+          goto fail;
+        }
+      }
+      air_aa_facts_dispose(&aa);
+    }
+    if (air_cfg_thread_jumps(f, 64, NULL))
+      if (!air_optimize_target(f, &alloc, 0)) { why = "wasm opt failed after CFG thread"; goto fail; }
+  }
   /* Recompute liveness-dependent backend requirements after DCE/folding so
    * dead AIR_FRAME_ADDR / atomics / scratch ops do not emit frame checks. */
   unsigned live_scratch=0;
@@ -2864,15 +2895,25 @@ int air_compile_wasm_jit_runtime(AirFunction *f,AirMachineCode *out,AirRelocs *r
   AirVar *pvars = NULL;
   int has_prom = f->loop_vectorize ? wasm_promote_frame_to_vars(f, &promoted, &pvars) : 0;
   AirFunction *src = has_prom ? &promoted : f;
-  if (src->loop_vectorize) {
-    AirFunction widened;
-    if (air_vectorize_counted_loop(src, &widened, AIR_TARGET_WASM64)) {
-      int ok = compile_wasm(1, 1, &widened, out, relocs, error, poll, 0, NULL);
-      free(widened.v);
-      free(widened.block);
-      if (ok) { if (has_prom) { free(promoted.v); free(pvars); } return 1; }
-      if (error) *error = (AirCompileError){0};
-    }
+  AirFunction widened = {0}, packed = {0};
+  int has_wide = 0, has_pack = 0;
+  AirFunction *cand = src;
+  if (cand->loop_vectorize &&
+      air_vectorize_counted_loop(cand, &widened, AIR_TARGET_WASM64)) {
+    has_wide = 1;
+    cand = &widened;
+  }
+  if ((cand->loop_vectorize || (cand->target_features & AIR_FEATURE_SIMD128)) &&
+      air_slp_f32_pack(cand, &packed, AIR_TARGET_WASM64) > 0) {
+    has_pack = 1;
+    cand = &packed;
+  }
+  if (cand != src) {
+    int ok = compile_wasm(1, 1, cand, out, relocs, error, poll, 0, NULL);
+    if (has_pack) { free(packed.v); free(packed.block); }
+    if (has_wide) { free(widened.v); free(widened.block); }
+    if (ok) { if (has_prom) { free(promoted.v); free(pvars); } return 1; }
+    if (error) *error = (AirCompileError){0};
   }
   int ok = compile_wasm(1,1,src,out,relocs,error,poll,0,NULL);
   if (has_prom) { free(promoted.v); free(pvars); }
@@ -2913,17 +2954,27 @@ int air_compile_wasm_bundle_body_ex(AirFunction *f,AirMachineCode *out,
   AirVar *pvars = NULL;
   int has_prom = f->loop_vectorize ? wasm_promote_frame_to_vars(f, &promoted, &pvars) : 0;
   AirFunction *src = has_prom ? &promoted : f;
-  if (src->loop_vectorize) {
-    AirFunction widened;
-    AirTarget wtgt = (profile && profile->memory32) ? AIR_TARGET_WASM32 : AIR_TARGET_WASM64;
-    if (air_vectorize_counted_loop(src, &widened, wtgt)) {
-      int ok = compile_wasm(profile && profile->memory32 ? 0 : 1, 1, &widened,
-                            out, relocs, error, &opt, 1, NULL);
-      free(widened.v);
-      free(widened.block);
-      if (ok) { if (has_prom) { free(promoted.v); free(pvars); } return 1; }
-      if (error) *error = (AirCompileError){0};
-    }
+  AirTarget wtgt = (profile && profile->memory32) ? AIR_TARGET_WASM32 : AIR_TARGET_WASM64;
+  AirFunction widened = {0}, packed = {0};
+  int has_wide = 0, has_pack = 0;
+  AirFunction *cand = src;
+  if (cand->loop_vectorize &&
+      air_vectorize_counted_loop(cand, &widened, wtgt)) {
+    has_wide = 1;
+    cand = &widened;
+  }
+  if ((cand->loop_vectorize || (cand->target_features & AIR_FEATURE_SIMD128)) &&
+      air_slp_f32_pack(cand, &packed, wtgt) > 0) {
+    has_pack = 1;
+    cand = &packed;
+  }
+  if (cand != src) {
+    int ok = compile_wasm(profile && profile->memory32 ? 0 : 1, 1, cand,
+                          out, relocs, error, &opt, 1, NULL);
+    if (has_pack) { free(packed.v); free(packed.block); }
+    if (has_wide) { free(widened.v); free(widened.block); }
+    if (ok) { if (has_prom) { free(promoted.v); free(pvars); } return 1; }
+    if (error) *error = (AirCompileError){0};
   }
   int ok = compile_wasm(profile && profile->memory32 ? 0 : 1,1,src,out,relocs,
                         error,&opt,1,NULL);
