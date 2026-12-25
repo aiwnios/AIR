@@ -180,6 +180,7 @@ static unsigned exercise(Pass pass,Shape shape,unsigned fail,unsigned *result) {
   }
   }
   unsigned count=end(names[pass]);
+  assert(!fail||count>=fail); /* every requested failure actually fired */
   if(pass!=SCHED||success)assert(air_valid(&f));
   if(fail&&fail<=count&&pass<=GVN){
     /* All scratch allocations precede dataflow mutation. */
