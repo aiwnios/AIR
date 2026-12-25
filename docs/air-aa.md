@@ -103,10 +103,11 @@ Two reads through different roots still may alias: nothing is modified, so
 
 ## The strict-alias knob
 
-All fact-based decisions are opt-in: `AIR_X64_OPT_STRICT_ALIAS` on the
-function (`--air-strict-aliasing` on the AIRcc driver). With the knob off the
-compiler keeps the historical conservative behavior and the frame-range
-refactor is semantics-preserving. The knob currently enables:
+Fact-based decisions require `AIR_X64_OPT_STRICT_ALIAS` on the function.
+AIRcc sets it by default for native x86-64 at O2 and O3. Use
+`--no-air-strict-aliasing` to disable it or `--air-strict-aliasing` to
+explicitly enable it; the last spelling wins. With it off the compiler
+keeps the conservative memory policy. The knob currently enables:
 
 - fact-based memory dependence edges in the scheduler (`src/sched.c`);
 - block-local redundant-load elimination over the same facts (the gap where
@@ -131,9 +132,9 @@ union-aware tags; that is not implemented here.
   disjoint/overlap/escape/unknown roots, load forwarding, and the scheduler's
   fact-based edge counter.
 - `tests/c23/aa_restrict.py` (CTest `air_c23_aa_restrict`): end-to-end
-  differential fixtures compiled by GCC and by AIRcc with the knob off and on;
-  every arm must match GCC, the disjoint fixture must change codegen, and the
-  escape/unknown fixtures must not.
+  differential fixtures compiled by GCC and by AIRcc in default, off, and on
+  modes. The disjoint function loses one real load at O2/O3; the escape and
+  unknown forms stay byte-identical. The suite also checks option ordering.
 
 ## Measurements (one host, Linux x86-64)
 

@@ -83,7 +83,7 @@ typedef struct {
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
     bool memory_profile, freestanding, nostdinc, explicit_fe, explicit_as, explicit_linker, holyc, jit, wasm_object;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg, global_regalloc;
-    bool air_cmov, air_local_slots, air_shared_epilogue, air_strict_aliasing, opt_stats;
+    bool air_cmov, air_local_slots, air_shared_epilogue, opt_stats;
     int air_cfg_cleanup;
     int indirect_mem2reg, indirect_ssa, label_sched, label_combine, indirect_sccp, indirect_gvn;
     int air_multi_address;
@@ -314,6 +314,7 @@ static const char *const frontend_flags[]={
     "--air-loop-idioms","--no-air-loop-idioms",
     "--air-loop-vectorize","--no-air-loop-vectorize",
     "--air-frame-slp","--no-air-frame-slp",
+    "--air-strict-aliasing","--no-air-strict-aliasing",
     "--air-lowbits-operands","--no-air-lowbits-operands",
     "--air-rotate-idioms","--no-air-rotate-idioms",
     "--air-inline-branchy","--no-air-inline-branchy",
@@ -460,7 +461,6 @@ static void parse(Options *o, const Args *a) {
             o->air_icache_layout=eq(s,"--air-icache-layout")?1:-1;
         else if (eq(s,"--air-fn-layout") || eq(s,"--no-air-fn-layout"))
             o->air_fn_layout=eq(s,"--air-fn-layout")?1:-1;
-        else if (eq(s,"--air-strict-aliasing")) o->air_strict_aliasing=true;
         else if (eq(s,"--air-indirect-mem2reg") || eq(s,"--no-air-indirect-mem2reg"))
             o->indirect_mem2reg=eq(s,"--air-indirect-mem2reg")?1:-1;
         else if(eq(s,"--air-indirect-ssa")||eq(s,"--no-air-indirect-ssa"))
@@ -793,7 +793,6 @@ static void parse(Options *o, const Args *a) {
         push(&o->frontend,o->air_icache_layout>0?"--air-icache-layout":"--no-air-icache-layout");
     if(o->air_fn_layout)
         push(&o->frontend,o->air_fn_layout>0?"--air-fn-layout":"--no-air-fn-layout");
-    if(o->air_strict_aliasing) push(&o->frontend,"--air-strict-aliasing");
     if(o->indirect_mem2reg)
         push(&o->frontend,o->indirect_mem2reg>0?"--air-indirect-mem2reg":"--no-air-indirect-mem2reg");
     if(o->indirect_ssa)
@@ -1623,7 +1622,7 @@ static void help(void) {
          "  --air-cmov                             Cost-model SELECT branch/cmov choice\n"
          "  --air-local-slots                      Promote private block-local frame slots\n"
          "  --air-shared-epilogue                  Share one x64 return epilogue\n"
-         "  --air-strict-aliasing                  Use restrict-root alias facts and redundant load elimination (off by default)\n"
+         "  --[no-]air-strict-aliasing             Proven alias facts and load forwarding (default at -O2+)\n"
          "  --air-indirect-mem2reg / --no-air-...   CIR mem2reg across computed gotos (-O2 default)\n"
          "  --[no-]air-indirect-ssa                Finite computed-goto SSA target analysis (-O2+, opt-in)\n"
          "  --[no-]air-label-sched                 Schedule verified block-entry ELF labels (-O2+, opt-in)\n"

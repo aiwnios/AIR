@@ -1,54 +1,45 @@
 #!/usr/bin/env python3
-"""Differential alias fixtures for the opt-in strict-alias facts.
-
-Each fixture is compiled by GCC (the semantic reference) and by AIRcc with
---air-strict-aliasing off and on. Every arm must produce GCC's output. Two
-fixtures additionally pin whether the knob is allowed to change codegen:
-  disjoint: two clean restrict roots, so the second load may be forwarded;
-  escape:   the restrict pointer is passed to a function, so it may not;
-  unknown:  no restrict at all, so it may not.
-The overlap fixture is the soundness trap: a byte store overlaps an unsigned
-load through the same restrict pointer. Forwarding it would return 2*x.
-"""
+"""Exercise the actual on/off/default alias policy through the native driver."""
 import pathlib
+import re
 import subprocess as sp
 import sys
 import tempfile
 
+
+# Compile f on its own: a same-TU caller could inline or fold away the access
+# that the native executable is meant to check.
 FIXTURES = {
-    "disjoint": r"""
-#include <stdio.h>
-int f(int *restrict a, int *restrict b) { int x = *a; *b = 42; return x + *a; }
-int main(void) { int p = 1, q = 1; printf("%d\n", f(&p, &q)); return 0; }
-""",
-    "overlap": r"""
-#include <stdio.h>
-unsigned f(unsigned *restrict p) {
-  unsigned x = *p;
-  *((unsigned char *)p + 1) = 0;
-  return x + *p;
+    "disjoint": (
+        "int f(int *restrict a,int *restrict b){int x=*a; *b=42; return x+*a;}",
+        "extern int f(int *,int *);",
+        "int p=n,q=0; if(f(&p,&q)!=2*n || p!=n || q!=42) return 1;",
+    ),
+    "overlap": (
+        """unsigned f(unsigned *restrict p){
+               unsigned x=*p; *((unsigned char *)p+1)=0; return x+*p;
+           }""",
+        "extern unsigned f(unsigned *);",
+        """unsigned v=(unsigned)n*2654435761u, before=v, after=v;
+           ((unsigned char *)&after)[1]=0;
+           if(f(&v)!=before+after || v!=after) return 2;""",
+    ),
+    "escape": (
+        "extern void poke(int *); int f(int *restrict a){int x=*a; poke(a); return x+*a;}",
+        "extern int f(int *); void poke(int *q){*q=42;}",
+        "int p=n; if(f(&p)!=n+42 || p!=42) return 3;",
+    ),
+    "unknown": (
+        "int f(int *a,int *b){int x=*a; *b=42; return x+*a;}",
+        "extern int f(int *,int *);",
+        """int p=n,q=0; if(f(&p,&p)!=n+42 || p!=42) return 4;
+           p=n; if(f(&p,&q)!=2*n || p!=n || q!=42) return 5;""",
+    ),
 }
-int main(void) { unsigned v = 0x01010101u; printf("%u\n", f(&v)); return 0; }
-""",
-    "escape": r"""
-#include <stdio.h>
-static void poke(int *q) { *q = 42; }
-int f(int *restrict a) { int x = *a; poke(a); return x + *a; }
-int main(void) { int v = 1; printf("%d\n", f(&v)); return 0; }
-""",
-    "unknown": r"""
-#include <stdio.h>
-int f(int *a, int *b) { int x = *a; *b = 42; return x + *a; }
-int main(void) { int v = 1; printf("%d\n", f(&v, &v)); return 0; }
-""",
-}
-
-# Whether turning the knob on may change the generated assembly.
-MAY_DIFFER = {"disjoint": True, "overlap": None, "escape": False, "unknown": False}
 
 
-def run(cmd, cwd):
-    return sp.run(cmd, cwd=cwd, capture_output=True, text=True)
+def run(*args, cwd):
+    return sp.check_output(args, cwd=cwd, text=True, timeout=60)
 
 
 def main():
@@ -57,48 +48,36 @@ def main():
         return 2
     aircc = str(pathlib.Path(sys.argv[1]).resolve())
     gcc = sys.argv[2] if len(sys.argv) > 2 else "gcc"
-    failures = []
+    on, off = "--air-strict-aliasing", "--no-air-strict-aliasing"
     with tempfile.TemporaryDirectory(prefix="aa-restrict-") as td:
         d = pathlib.Path(td)
-        for name, code in FIXTURES.items():
-            src = d / f"{name}.c"
-            src.write_text(code)
-            arms = {}
-            for tag, cc in (("gcc", [gcc]), ("off", [aircc]),
-                           ("on", [aircc, "--air-strict-aliasing"])):
-                exe = d / f"{name}-{tag}"
-                r = run([*cc, "-O2", str(src), "-o", str(exe)], d)
-                if r.returncode:
-                    failures.append(f"{name}/{tag}: compile failed: {r.stderr[-400:]}")
-                    continue
-                r = run([str(exe)], d)
-                arms[tag] = (r.returncode, r.stdout)
-            asm = {}
-            for tag, extra in (("off", []), ("on", ["--air-strict-aliasing"])):
-                out = d / f"{name}-{tag}.s"
-                r = run([aircc, *extra, "-O2", "-S", str(src), "-o", str(out)], d)
-                asm[tag] = out.read_text() if r.returncode == 0 else None
-            if "gcc" not in arms:
-                continue
-            for tag in ("off", "on"):
-                if tag not in arms:
-                    continue
-                if arms[tag] != arms["gcc"]:
-                    failures.append(
-                        f"{name}/{tag}: runtime {arms[tag]} != gcc {arms['gcc']}")
-            want = MAY_DIFFER[name]
-            if want is not None and asm["off"] is not None and asm["on"] is not None:
-                differs = asm["off"] != asm["on"]
-                if differs != want:
-                    failures.append(
-                        f"{name}: asm {'differs' if differs else 'is identical'}, "
-                        f"expected {'difference' if want else 'identity'}")
-    if failures:
-        print("aa_restrict: FAIL", file=sys.stderr)
-        for f in failures:
-            print(" ", f, file=sys.stderr)
-        return 1
-    print("aa_restrict: ok")
+        for name, (source, decl, checks) in FIXTURES.items():
+            (d/"unit.c").write_text(source+"\n")
+            (d/"driver.c").write_text(decl+"\nint main(void){for(int n=-2048;n<2048;n++){"
+                                      +checks+"}return 0;}\n")
+            run(gcc, "-O2", "unit.c", "driver.c", "-o", "oracle", cwd=d)
+            run(d/"oracle", cwd=d)
+            for tier in ("-O2", "-O3"):
+                code = {}
+                for tag, flags in (("default", ()), ("off", (off,)), ("on", (on,)),
+                                   ("on-off", (on,off)), ("off-on", (off,on))):
+                    run(aircc, tier, *flags, "-c", "unit.c", "-o", "unit.o", cwd=d)
+                    code[tag] = (d/"unit.o").read_bytes()
+                    if tag in ("default","off","on"):
+                        run(gcc, "-O2", "driver.c", "unit.o", "-o", "verify", cwd=d)
+                        run(d/"verify", cwd=d)
+                    if name == "disjoint" and tag in ("off","on"):
+                        dis = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=f",
+                                  "unit.o", cwd=d)
+                        # f has only two memory objects and one store. Count
+                        # memory-source instructions, not symbol/debug text.
+                        loads = re.findall(r"\b(?:mov\w*|add\w*)\s+\([^)]*\),", dis)
+                        assert len(loads) == (2 if tag=="off" else 1), (tier,tag,dis)
+                assert code["default"]==code["on"]==code["off-on"], (name,tier,"default/on")
+                assert code["off"]==code["on-off"], (name,tier,"last negative")
+                if name in ("escape","unknown"):
+                    assert code["off"]==code["on"], (name,tier,"unexpected forwarding")
+    print("aa_restrict: explicit off/on, O2/O3 defaults and 4096 inputs per fixture passed")
     return 0
 
 
