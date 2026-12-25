@@ -1280,6 +1280,7 @@ static void prepare(Fn *s) {
     !f->x64_cfi&&!c->variadic&&!c->has_alloca;
   s->values=calloc(c->next_id,sizeof *s->values);s->blockmap=calloc(c->len+1,sizeof *s->blockmap);
   if(!s->values||!s->blockmap)fe_error(s->at,"out of memory");
+  bool all_locals_no_escape=c->has_escape_facts&&!c->has_alloca&&!c->gnu_setjmp&&!c->variadic;
   for(size_t j=0;j<c->len;j++){
     const CirBlock *b=&c->blocks[j];s->blockmap[j+1]=f->nb++;
     const CirInst *term=&b->inst[b->len-1];
@@ -1315,17 +1316,22 @@ static void prepare(Fn *s) {
         Value *v=&s->values[i->id];
         *v=(Value){.type=i->type,.block=(unsigned)j+1};
         v->fixed_frame=s->rematerialize_frame&&!j&&i->op==CIR_LOCAL&&i->hi<=8&&i->imm<=8;
+        if(i->op==CIR_LOCAL&&!(i->subop&CIR_LOCAL_NO_ESCAPE))
+          all_locals_no_escape=false;
         if(s->forward_local_stores&&i->op==CIR_LOCAL&&
-           (i->imm==1||i->imm==2||i->imm==4||i->imm==8)){
+           (i->imm==1||i->imm==2||i->imm==4||i->imm==8)&&
+           !(i->subop&CIR_LOCAL_ADDR_TAKEN)){
           v->private_bytes=(uint8_t)i->imm;
           v->entry_candidate=j==0&&s->promote_entry_locals;
         }
       }
       /* Physical frame introspection exposes addresses not expressed in CIR. */
-      if(i->op==CIR_FRAME_ADDRESS)s->forward_local_stores=false;
+      if(i->op==CIR_FRAME_ADDRESS){s->forward_local_stores=false;all_locals_no_escape=false;}
       if(cir_returns_twice(i)||cir_opaque_memory_barrier(i)||i->op==CIR_FRAME_ADDRESS||
-         i->op==CIR_RETURN_ADDRESS)
-        s->rematerialize_frame=false;
+         i->op==CIR_RETURN_ADDRESS||i->op==CIR_ALLOCA||i->op==CIR_VLA_ALLOC){
+        if(i->op!=CIR_ALLOCA&&i->op!=CIR_VLA_ALLOC)s->rematerialize_frame=false;
+        all_locals_no_escape=false;
+      }
       /* A computed goto can change which store reaches a load, but the
          address of a fixed entry slot is the same at every target.
          Require private slots here and keep value promotion disabled
@@ -1346,6 +1352,7 @@ static void prepare(Fn *s) {
         s->promote_entry_locals=false;
     }
   }
+  if(all_locals_no_escape)f->cir_frame_private=1;
   if(guard_lowbits&&lowbits_may_cycle&&!(label_blocks&&indirect_dispatch))
     s->lowbits_operands=false;
   if(f->nb>AIR_MAX_BLOCKS)fe_error(s->at,"AIR block limit exceeded");

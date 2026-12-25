@@ -68,6 +68,7 @@ typedef struct {
   CHome *home_inline;
   CHomeBlock *home_blocks;
   unsigned home_inline_used,home_used;
+  bool fn_escape_barrier;
 #if AIR_EXPERIMENTAL_C23_HOME_VECTOR
   size_t home_count,home_capacity,home_sorted;
   CHomeEntry *home_entries;
@@ -86,6 +87,7 @@ static void cinit(CL *,Type *,CV,const Expr *);
 static void cdecl(CL *,const Stmt *);
 static void cstmt(CL *,const Stmt *);
 static bool cunroll_eligible(const Stmt *);
+static bool cdirect_scalar_type(Type *);
 static CB cuser(CL *,const char *,int,SrcLoc);
 
 static const char *linkname(const Var *v){return v->asm_name?v->asm_name:v->name;}
@@ -439,6 +441,29 @@ static void cbind_value(CL *c,Var *v,CV value){
 }
 static void cbind(CL *c,Var *v){
   CV ptr=ctmp(c,v->type,v->loc);cbind_at(c,v,ptr);
+  if(!c->inline_active&&!c->fn_escape_barrier&&c->f&&c->f->len>0){
+    /* Stamp declaration-level escape/scalar classification directly onto
+     * CIR_LOCAL.subop so SROA, scoped_mem2reg, and AIR AA inherit it once. */
+    uint8_t flags=0;
+    if(v->cir_addr_taken||v->capture_slot||v->register_name||
+       v->cleanup_fn||(v->attrs&&v->attrs->cleanup.kind!=T_EOF)){
+      flags=CIR_LOCAL_ADDR_TAKEN;
+    }else if(v->type&&v->type->kind!=TY_ARRAY){
+      /* Arrays decay implicitly to pointers without X_ADDR; leave their
+       * subop unmarked (0) so SROA and aa_frame_no_escape verify them. */
+      flags=CIR_LOCAL_NO_ESCAPE;
+      if(cdirect_scalar_type(v->type)&&!v->type->is_volatile&&!v->type->is_atomic)
+        flags|=CIR_LOCAL_SCALAR;
+      if(!v->cir_mutated_or_addr)flags|=CIR_LOCAL_SINGLE_DEF;
+    }
+    CirBlock *eb=&c->f->blocks[0];
+    for(size_t k=eb->len;k-->0;){
+      if(eb->inst[k].id==ptr&&eb->inst[k].op==CIR_LOCAL){
+        eb->inst[k].subop|=flags;
+        break;
+      }
+    }
+  }
   if(c->inline_active&&c->inline_active->callback_origin&&c->m->inline_residency){
     CirFn *f=c->f;
     if(f->ninline_homes==f->inline_home_cap){
@@ -1125,10 +1150,13 @@ static bool cdirect_scalar_type(Type *t){
   return fe_is_integer(t)&&(t->bits==1||t->bits==8||t->bits==16||t->bits==32||t->bits==64);
 }
 
-static void cscan_mark_lvalue(const Expr *e){
+static void cscan_mark_lvalue(const Expr *e,bool addr_taken){
   while(e){
     if(e->kind==X_VAR){
-      if(e->var)e->var->cir_mutated_or_addr=true;
+      if(e->var){
+        e->var->cir_mutated_or_addr=true;
+        if(addr_taken)e->var->cir_addr_taken=true;
+      }
       return;
     }
     if(e->kind==X_FIELD||e->kind==X_CAST){e=e->a;continue;}
@@ -1140,21 +1168,27 @@ static void cscan_stmt_mut(const Stmt *s,bool *has_barrier);
 static void cscan_expr_mut(const Expr *e,bool *has_barrier){
   for(;e;e=e->next){
     switch((ExprKind)e->kind){
+    case X_VAR:
+      break;
+    case X_INDEX:
+      cscan_expr_mut(e->a,has_barrier);
+      cscan_expr_mut(e->b,has_barrier);
+      break;
     case X_ADDR:
-      cscan_mark_lvalue(e->a);
+      cscan_mark_lvalue(e->a,true);
       cscan_expr_mut(e->a,has_barrier);
       break;
     case X_ASSIGN:
     case X_PREINC:case X_PREDEC:case X_POSTINC:case X_POSTDEC:
-      cscan_mark_lvalue(e->a);
+      cscan_mark_lvalue(e->a,false);
       cscan_expr_mut(e->a,has_barrier);
       cscan_expr_mut(e->b,has_barrier);
       cscan_expr_mut(fe_expr_c(e),has_barrier);
       break;
     case X_VA_START:case X_VA_COPY:case X_VA_END:case X_VA_ARG:
     case X_CLEAR_PADDING:case X_ATOMIC:
-      cscan_mark_lvalue(e->a);
-      cscan_mark_lvalue(e->b);
+      cscan_mark_lvalue(e->a,true);
+      cscan_mark_lvalue(e->b,true);
       cscan_expr_mut(e->a,has_barrier);
       cscan_expr_mut(e->b,has_barrier);
       cscan_expr_mut(fe_expr_c(e),has_barrier);
@@ -1221,10 +1255,10 @@ static bool cbyte_loop_wrapper_candidate(const CirModule *m,const Var *fn,const 
          (!outer->next||(outer->next->kind==S_RETURN&&!outer->next->expr&&!outer->next->next));
 }
 
-static void cclassify_direct_scalars(const CirModule *m,const Var *fn,const Type *ft,
+static bool cclassify_direct_scalars(const CirModule *m,const Var *fn,const Type *ft,
                                      bool enable_direct,CMemOriginCensus *census){
-  for(Var *p=ft->params;p;p=p->next){p->cir_mutated_or_addr=false;p->cir_direct_scalar=false;}
-  for(Var *l=fn->locals;l;l=l->next){l->cir_mutated_or_addr=false;l->cir_direct_scalar=false;}
+  for(Var *p=ft->params;p;p=p->next){p->cir_addr_taken=false;p->cir_mutated_or_addr=false;p->cir_direct_scalar=false;}
+  for(Var *l=fn->locals;l;l=l->next){l->cir_addr_taken=false;l->cir_mutated_or_addr=false;l->cir_direct_scalar=false;}
   bool fn_barrier=ft->vararg||fn->has_nested||m->llvm_source_name!=NULL||
                   cbyte_loop_wrapper_candidate(m,fn,ft);
   if(!fn_barrier||census){
@@ -1264,6 +1298,7 @@ static void cclassify_direct_scalars(const CirModule *m,const Var *fn,const Type
         census->locals_readonly_scalar++;
     }
   }
+  return fn_barrier;
 }
 
 void fe_lower_cir(CirModule *m,Var *globals){
@@ -1346,7 +1381,8 @@ void fe_lower_cir(CirModule *m,Var *globals){
     c.f->weak=v->attrs&&v->attrs->weak;
     c.f->alignment=v->link_alignment>ft->align?v->link_alignment:ft->align;
     c.block=cblock(&c);
-    cclassify_direct_scalars(m,v,ft,direct_scalar_opt!=0,census_ptr);
+    c.fn_escape_barrier=cclassify_direct_scalars(m,v,ft,direct_scalar_opt!=0,census_ptr);
+    c.f->has_escape_facts=!c.fn_escape_barrier;
     j=0;
     if(v->lexical_owner){
       c.parent_frame=ci(&c,(CirInst){.op=CIR_PARAM,.type=params[j],.imm=j,.loc=v->loc});

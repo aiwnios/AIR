@@ -282,8 +282,9 @@ struct Var {
   bool truth_seen,truth_dominated;
   bool ieee_fma_builtin; /* explicit primitive, only when errno is not required */
   bool native_immediate_alias; /* entry local used only as a proven asm immediate */
-  bool cir_mutated_or_addr; /* d.txt P0/P1: written after init, addr-taken, or opaque */
-  bool cir_direct_scalar;   /* d.txt P1: bound directly to SSA value (no CIR_LOCAL) */
+  bool cir_addr_taken;       /* #1: AST proved address taken / escaped / opaque */
+  bool cir_mutated_or_addr;  /* #1: written after init, addr-taken, or opaque */
+  bool cir_direct_scalar;    /* #1: bound directly to SSA value (no CIR_LOCAL) */
 };
 /* Derived posit object types are not admitted yet. A function can carry
    a posit only in its immediate result and fixed by-value parameters. */

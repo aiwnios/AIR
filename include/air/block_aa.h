@@ -226,7 +226,11 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
   *out = (AirAaFacts){0};
   if (!f || !f->nv) return 1;
   aa_build_var_frame_bases(f, out);
-  out->frame_no_escape = aa_frame_no_escape(f, out);
+  out->frame_no_escape =
+      (f->cir_frame_private && !f->has_setjmp && !f->nasms && !f->npins &&
+       !f->bc_fail_fn)
+          ? 1u
+          : aa_frame_no_escape(f, out);
   if (!f->argc || !f->param_restrict) return 1;
   unsigned nv = f->nv, nr = f->argc;
   int has_restrict = 0;
@@ -584,11 +588,12 @@ static inline uint64_t aa_extend_const(uint64_t raw, unsigned width, int is_sign
   return u;
 }
 
-/* Bounded sparse cross-block constant propagation for private non-escaping
- * frame slots (d.txt P2): monotone must-intersection over CFG predecessors
+/* #3 Cross-block RLE over known private frame slots: propagates identical
+ * known AIR_IMM constants AND unmodified AIR_VGET(var_id) values along
+ * single-predecessor edges and multi-predecessor must-intersection joins
  * (zero heap allocs, nb <= 64, <= 16 candidate slots, no speculative loads). */
-static unsigned air_aa_cross_block_const_rle(AirFunction *f,
-                                             const AirAaFacts *facts) {
+static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
+                                            const AirAaFacts *facts) {
   if (!f || !facts || !facts->frame_no_escape || f->has_setjmp ||
       f->nb <= 1 || f->nb > 64 || !f->nv)
     return 0;
@@ -599,15 +604,19 @@ static unsigned air_aa_cross_block_const_rle(AirFunction *f,
       return 0;
   }
 
-  typedef struct { int64_t off; unsigned width; } ConstSlot;
-  ConstSlot slots[16];
+  typedef struct { int64_t off; unsigned width; } RleSlot;
+  RleSlot slots[16];
   unsigned nslots = 0;
   for (unsigned i = 0; i < f->nv && nslots < 16; i++) {
     const AirValue *v = &f->v[i];
     if (v->op != AIR_STORE || air_mem_is_volatile(v) ||
-        air_mem_has_unknown_mode(v) || ((unsigned)v->aux & 32u) ||
-        v->b >= f->nv || f->v[v->b].op != AIR_IMM)
+        air_mem_has_unknown_mode(v) || v->b >= f->nv)
       continue;
+    const AirValue *rhs = &f->v[v->b];
+    int ok_imm = !((unsigned)v->aux & 32u) && rhs->op == AIR_IMM;
+    int ok_vget = rhs->op == AIR_VGET && rhs->imm < f->nvars && rhs->imm < 64 &&
+                  (((unsigned)v->aux & 15u) == 8u);
+    if (!ok_imm && !ok_vget) continue;
     int64_t soff = 0;
     if (!air_aa_frame_offset_ex(facts, f, v->a, &soff) || soff >= 0) continue;
     unsigned sw = (unsigned)v->aux & 15u;
@@ -615,7 +624,7 @@ static unsigned air_aa_cross_block_const_rle(AirFunction *f,
     int dup = 0;
     for (unsigned s = 0; s < nslots; s++)
       if (slots[s].off == soff && slots[s].width == sw) { dup = 1; break; }
-    if (!dup) slots[nslots++] = (ConstSlot){soff, sw};
+    if (!dup) slots[nslots++] = (RleSlot){soff, sw};
   }
   if (!nslots) return 0;
 
@@ -642,14 +651,25 @@ static unsigned air_aa_cross_block_const_rle(AirFunction *f,
     }
   }
 
-  /* 0 = UNDEF, 1 = CONST, 2 = NAC */
+  /* State: 0 = UNDEF, 1 = CONST, 2 = VGET(var_id), 3 = NAC */
   uint8_t b_kill[64][16] = {{0}}, b_gen[64][16] = {{0}};
   uint64_t b_val[64][16] = {{0}};
+  uint64_t vset_kill[64] = {0};
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end && i < f->nv; i++) {
       const AirValue *v = &f->v[i];
-      if (v->op == AIR_STORE) {
+      if (v->op == AIR_VSET) {
+        if (v->imm < 64) {
+          vset_kill[k] |= UINT64_C(1) << v->imm;
+          /* Any slot previously gen'd in block k from this var is invalidated. */
+          for (unsigned s = 0; s < nslots; s++)
+            if (b_gen[k][s] == 2 && b_val[k][s] == v->imm) {
+              b_kill[k][s] = 1;
+              b_gen[k][s] = 0;
+            }
+        }
+      } else if (v->op == AIR_STORE) {
         int64_t soff = 0;
         unsigned sw = (unsigned)v->aux & 15u;
         if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v) || !sw) {
@@ -660,20 +680,26 @@ static unsigned air_aa_cross_block_const_rle(AirFunction *f,
         AirFrameRange sr = {soff, sw, 1};
         int is_const_int = !((unsigned)v->aux & 32u) && v->b < f->nv &&
                            f->v[v->b].op == AIR_IMM;
+        int is_vget8 = sw == 8u && v->b < f->nv && f->v[v->b].op == AIR_VGET &&
+                       f->v[v->b].imm < f->nvars && f->v[v->b].imm < 64 &&
+                       ((((unsigned)v->aux & 32u) != 0) ==
+                        (air_is_float_type(f->vars[f->v[v->b].imm].type) != 0));
         for (unsigned s = 0; s < nslots; s++) {
           AirFrameRange tr = {slots[s].off, slots[s].width, 1};
           if (soff == slots[s].off && sw == slots[s].width && is_const_int) {
             b_kill[k][s] = 1;
             b_gen[k][s] = 1;
             b_val[k][s] = f->v[v->b].imm & aa_mask_width(sw);
+          } else if (soff == slots[s].off && sw == slots[s].width && is_vget8) {
+            b_kill[k][s] = 1;
+            b_gen[k][s] = 2;
+            b_val[k][s] = f->v[v->b].imm;
           } else if (air_aa_ranges_overlap(sr, tr)) {
             b_kill[k][s] = 1;
             b_gen[k][s] = 0;
           }
         }
-      } else if (v->op == AIR_CALL) {
-        /* frame_no_escape + !has_setjmp: calls cannot modify private local slots. */
-      } else if (v->op == AIR_LOAD || v->op == AIR_VSET || v->op == AIR_VGET ||
+      } else if (v->op == AIR_CALL || v->op == AIR_LOAD || v->op == AIR_VGET ||
                  v->op == AIR_NOP) {
       } else {
         unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
@@ -700,12 +726,17 @@ static unsigned air_aa_cross_block_const_rle(AirFunction *f,
 
   uint8_t st_in[64][16] = {{0}}, st_out[64][16] = {{0}};
   uint64_t val_in[64][16] = {{0}}, val_out[64][16] = {{0}};
-  for (unsigned s = 0; s < nslots; s++) st_in[0][s] = 2; /* entry is NAC */
+  for (unsigned s = 0; s < nslots; s++) st_in[0][s] = 3; /* entry is NAC */
   for (unsigned k = 0; k < f->nb; k++) {
     for (unsigned s = 0; s < nslots; s++) {
-      if (b_gen[k][s]) { st_out[k][s] = 1; val_out[k][s] = b_val[k][s]; }
-      else if (b_kill[k][s]) { st_out[k][s] = 2; }
-      else { st_out[k][s] = st_in[k][s]; val_out[k][s] = val_in[k][s]; }
+      if (b_gen[k][s]) { st_out[k][s] = b_gen[k][s]; val_out[k][s] = b_val[k][s]; }
+      else if (b_kill[k][s]) { st_out[k][s] = 3; }
+      else {
+        uint8_t st = st_in[k][s];
+        if (st == 2 && (vset_kill[k] & (UINT64_C(1) << val_in[k][s]))) st = 3;
+        st_out[k][s] = st;
+        val_out[k][s] = val_in[k][s];
+      }
     }
   }
   for (unsigned iter = 0; iter < 8; iter++) {
@@ -722,16 +753,25 @@ static unsigned air_aa_cross_block_const_rle(AirFunction *f,
           tmp &= tmp - 1u;
           uint8_t ps = st_out[p][s];
           if (ps == 0) continue;
-          if (ps == 2) { m_st = 2; break; }
-          if (m_st == 0) { m_st = 1; m_val = val_out[p][s]; }
-          else if (m_val != val_out[p][s]) { m_st = 2; break; }
+          if (ps == 3) { m_st = 3; break; }
+          if (m_st == 0) { m_st = ps; m_val = val_out[p][s]; }
+          else if (m_st != ps || m_val != val_out[p][s]) { m_st = 3; break; }
         }
-        if (m_st != st_in[k][s] || (m_st == 1 && m_val != val_in[k][s])) {
+        if (m_st != st_in[k][s] || ((m_st == 1 || m_st == 2) && m_val != val_in[k][s])) {
           st_in[k][s] = m_st;
           val_in[k][s] = m_val;
-          uint8_t nout = b_gen[k][s] ? 1 : (b_kill[k][s] ? 2 : m_st);
-          uint64_t nval = b_gen[k][s] ? b_val[k][s] : m_val;
-          if (nout != st_out[k][s] || (nout == 1 && nval != val_out[k][s])) {
+          uint8_t nout;
+          uint64_t nval;
+          if (b_gen[k][s]) {
+            nout = b_gen[k][s]; nval = b_val[k][s];
+          } else if (b_kill[k][s]) {
+            nout = 3; nval = 0;
+          } else if (m_st == 2 && (vset_kill[k] & (UINT64_C(1) << m_val))) {
+            nout = 3; nval = 0;
+          } else {
+            nout = m_st; nval = m_val;
+          }
+          if (nout != st_out[k][s] || ((nout == 1 || nout == 2) && nval != val_out[k][s])) {
             st_out[k][s] = nout;
             val_out[k][s] = nval;
             changed = 1;
@@ -747,26 +787,30 @@ static unsigned air_aa_cross_block_const_rle(AirFunction *f,
     if (!preds[k]) continue;
     uint8_t cur_st[16];
     uint64_t cur_val[16];
-    int any_const = 0;
+    int any_avail = 0;
     for (unsigned s = 0; s < nslots; s++) {
       cur_st[s] = st_in[k][s];
       cur_val[s] = val_in[k][s];
-      if (cur_st[s] == 1) any_const = 1;
+      if (cur_st[s] == 1 || cur_st[s] == 2) any_avail = 1;
     }
-    if (!any_const) continue;
+    if (!any_avail) continue;
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end && i < f->nv; i++) {
       AirValue *v = &f->v[i];
-      if (v->op == AIR_LOAD) {
-        if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v) ||
-            ((unsigned)v->aux & 32u) || !air_int_width(v->type))
-          continue;
+      if (v->op == AIR_VSET) {
+        if (v->imm < 64) {
+          for (unsigned s = 0; s < nslots; s++)
+            if (cur_st[s] == 2 && cur_val[s] == v->imm) cur_st[s] = 3;
+        }
+      } else if (v->op == AIR_LOAD) {
+        if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) continue;
         int64_t roff = 0;
         unsigned rw = (unsigned)v->aux & 15u;
         if (!rw || !air_aa_frame_offset_ex(facts, f, v->a, &roff) || roff >= 0)
           continue;
         for (unsigned s = 0; s < nslots; s++) {
-          if (cur_st[s] == 1 && slots[s].off == roff && slots[s].width == rw) {
+          if (slots[s].off != roff || slots[s].width != rw) continue;
+          if (cur_st[s] == 1 && !((unsigned)v->aux & 32u) && air_int_width(v->type)) {
             uint64_t norm = aa_extend_const(cur_val[s], rw,
                                             (((unsigned)v->aux >> 4) & 1u) != 0);
             v->op = AIR_IMM;
@@ -775,22 +819,35 @@ static unsigned air_aa_cross_block_const_rle(AirFunction *f,
             folded++;
             break;
           }
+          if (cur_st[s] == 2 && rw == 8u && cur_val[s] < f->nvars) {
+            AirType vty = f->vars[cur_val[s]].type;
+            int fp_load = (((unsigned)v->aux & 32u) != 0);
+            int fp_var = (air_is_float_type(vty) != 0);
+            if (fp_load == fp_var &&
+                (vty == v->type || (!fp_load && air_int_width(vty) == 64 && air_int_width(v->type) == 64))) {
+              v->op = AIR_VGET;
+              v->a = 0; v->b = 0; v->c = 0; v->aux = 0;
+              v->imm = cur_val[s];
+              f->vars[cur_val[s]].uses++;
+              folded++;
+              break;
+            }
+          }
         }
       } else if (v->op == AIR_STORE) {
         int64_t soff = 0;
         unsigned sw = (unsigned)v->aux & 15u;
         if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v) || !sw) {
-          for (unsigned s = 0; s < nslots; s++) cur_st[s] = 2;
+          for (unsigned s = 0; s < nslots; s++) cur_st[s] = 3;
           continue;
         }
         if (!air_aa_frame_offset_ex(facts, f, v->a, &soff)) continue;
         AirFrameRange sr = {soff, sw, 1};
         for (unsigned s = 0; s < nslots; s++) {
           AirFrameRange tr = {slots[s].off, slots[s].width, 1};
-          if (air_aa_ranges_overlap(sr, tr)) cur_st[s] = 2;
+          if (air_aa_ranges_overlap(sr, tr)) cur_st[s] = 3;
         }
-      } else if (v->op == AIR_CALL || v->op == AIR_VSET || v->op == AIR_VGET ||
-                 v->op == AIR_NOP) {
+      } else if (v->op == AIR_CALL || v->op == AIR_VGET || v->op == AIR_NOP) {
       } else {
         unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
         int hw = 0;
@@ -801,12 +858,525 @@ static unsigned air_aa_cross_block_const_rle(AirFunction *f,
               AirFrameRange wr = {woff, ww, 1};
               for (unsigned s = 0; s < nslots; s++) {
                 AirFrameRange tr = {slots[s].off, slots[s].width, 1};
-                if (air_aa_ranges_overlap(wr, tr)) cur_st[s] = 2;
+                if (air_aa_ranges_overlap(wr, tr)) cur_st[s] = 3;
               }
             }
           }
         } else if (air_value_memory_barrier(f, v)) {
-          for (unsigned s = 0; s < nslots; s++) cur_st[s] = 2;
+          for (unsigned s = 0; s < nslots; s++) cur_st[s] = 3;
+        }
+      }
+    }
+  }
+  return folded;
+}
+
+/* #2 Whole-function private-slot bitset DSE: backward liveness over disjoint
+ * non-escaping private frame-slot IDs (<= 64 slots, nb <= 64, zero heap allocs)
+ * with conservative call/barrier kills and zero generic alias searches. */
+static unsigned air_aa_bitset_private_dse(AirFunction *f,
+                                          const AirAaFacts *facts) {
+  if (!f || !facts || !facts->frame_no_escape || f->has_setjmp ||
+      !f->nb || f->nb > 64 || !f->nv)
+    return 0;
+  typedef struct { int64_t off; unsigned width; uint8_t ok; } DseSlot;
+  DseSlot slots[64];
+  unsigned nslots = 0;
+  for (unsigned i = 0; i < f->nv; i++) {
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_LADDR || v->op == AIR_STACK_ALLOC ||
+        v->op == AIR_WASM_TRY || v->op == AIR_WASM_LONGJMP ||
+        v->op == AIR_MEMCHR || v->op == AIR_STRLEN ||
+        v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
+        v->op == AIR_BITOP || v->op == AIR_X64_ATOMIC_LOAD ||
+        v->op == AIR_X64_ATOMIC_EXCHANGE)
+      return 0;
+    if (v->op != AIR_STORE || air_mem_is_volatile(v) ||
+        air_mem_has_unknown_mode(v))
+      continue;
+    int64_t soff = 0;
+    unsigned sw = (unsigned)v->aux & 15u;
+    if (!sw || !air_aa_frame_offset_ex(facts, f, v->a, &soff) || soff >= 0)
+      continue;
+    int dup = 0;
+    for (unsigned s = 0; s < nslots; s++)
+      if (slots[s].off == soff && slots[s].width == sw) { dup = 1; break; }
+    if (!dup && nslots < 64) slots[nslots++] = (DseSlot){soff, sw, 1};
+  }
+  if (!nslots) return 0;
+
+  /* Disqualify any slot that partially overlaps any other frame access. */
+  for (unsigned i = 0; i < f->nv; i++) {
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_LOAD || v->op == AIR_STORE) {
+      int64_t off = 0;
+      unsigned w = (unsigned)v->aux & 15u;
+      if (!w) w = 8u;
+      if (!air_aa_frame_offset_ex(facts, f, v->a, &off)) continue;
+      AirFrameRange r = {off, w, 1};
+      for (unsigned s = 0; s < nslots; s++) {
+        if (!slots[s].ok) continue;
+        if (slots[s].off == off && slots[s].width == w) continue;
+        AirFrameRange tr = {slots[s].off, slots[s].width, 1};
+        if (air_aa_ranges_overlap(r, tr)) slots[s].ok = 0;
+      }
+    } else {
+      unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
+      int hw = 0;
+      if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw)) {
+        for (unsigned r = 0; r < nr; r++) {
+          int64_t roff = 0;
+          if (!air_aa_frame_offset_ex(facts, f, raddr[r], &roff)) continue;
+          AirFrameRange rr = {roff, rw[r], 1};
+          for (unsigned s = 0; s < nslots; s++)
+            if (slots[s].ok && air_aa_ranges_overlap(rr, (AirFrameRange){slots[s].off, slots[s].width, 1}))
+              slots[s].ok = 0;
+        }
+        if (hw) {
+          int64_t woff = 0;
+          if (air_aa_frame_offset_ex(facts, f, wa, &woff)) {
+            AirFrameRange wr = {woff, ww, 1};
+            for (unsigned s = 0; s < nslots; s++)
+              if (slots[s].ok && air_aa_ranges_overlap(wr, (AirFrameRange){slots[s].off, slots[s].width, 1}))
+                slots[s].ok = 0;
+          }
+        }
+      }
+    }
+  }
+  uint64_t valid_mask = 0;
+  for (unsigned s = 0; s < nslots; s++)
+    if (slots[s].ok) valid_mask |= UINT64_C(1) << s;
+  if (!valid_mask) return 0;
+
+  uint64_t succs[64] = {0};
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_NEXT) {
+      if (k + 1 < f->nb) succs[k] |= UINT64_C(1) << (k + 1);
+    } else if (b->exit == AIR_JMP) {
+      if (b->target < f->nb) succs[k] |= UINT64_C(1) << b->target;
+    } else if (b->exit == AIR_JNZ) {
+      if (b->target < f->nb) succs[k] |= UINT64_C(1) << b->target;
+      if (k + 1 < f->nb) succs[k] |= UINT64_C(1) << (k + 1);
+    } else if (b->exit == AIR_SWITCH && b->target < f->nswitches) {
+      const AirSwitch *sw = &f->switches[b->target];
+      if (sw->default_block < f->nb) succs[k] |= UINT64_C(1) << sw->default_block;
+      for (unsigned ci = 0; ci < sw->count; ci++) {
+        unsigned t = f->switch_cases[sw->start + ci].block;
+        if (t < f->nb) succs[k] |= UINT64_C(1) << t;
+      }
+    } else if (b->exit == AIR_JMPI) {
+      return 0;
+    }
+  }
+
+  uint64_t use[64] = {0}, def[64] = {0};
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    for (unsigned i = b->start; i < b->end && i < f->nv; i++) {
+      const AirValue *v = &f->v[i];
+      if (v->op == AIR_NOP || v->op == AIR_VGET || v->op == AIR_VSET) continue;
+      if (v->op == AIR_LOAD) {
+        if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) {
+          use[k] |= valid_mask & ~def[k];
+          continue;
+        }
+        int64_t roff = 0;
+        unsigned rw = (unsigned)v->aux & 15u;
+        if (!rw) rw = 8u;
+        if (!air_aa_frame_offset_ex(facts, f, v->a, &roff)) continue;
+        for (unsigned s = 0; s < nslots; s++) {
+          if (!(valid_mask & (UINT64_C(1) << s))) continue;
+          if (slots[s].off == roff && slots[s].width == rw) {
+            if (!(def[k] & (UINT64_C(1) << s))) use[k] |= UINT64_C(1) << s;
+            break;
+          }
+        }
+      } else if (v->op == AIR_STORE) {
+        if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) {
+          use[k] |= valid_mask & ~def[k];
+          continue;
+        }
+        int64_t soff = 0;
+        unsigned sw = (unsigned)v->aux & 15u;
+        if (!sw || !air_aa_frame_offset_ex(facts, f, v->a, &soff)) continue;
+        for (unsigned s = 0; s < nslots; s++) {
+          if (!(valid_mask & (UINT64_C(1) << s))) continue;
+          if (slots[s].off == soff && slots[s].width == sw) {
+            def[k] |= UINT64_C(1) << s;
+            break;
+          }
+        }
+      } else if (v->op == AIR_CALL || air_value_memory_barrier(f, v) ||
+                 v->op == AIR_X64_PAUSE) {
+        /* Conservative call/barrier kill: mark all not-yet-overwritten slots live. */
+        use[k] |= valid_mask & ~def[k];
+      }
+    }
+  }
+
+  uint64_t live_in[64] = {0}, live_out[64] = {0};
+  for (unsigned iter = 0; iter < 8; iter++) {
+    int changed = 0;
+    for (unsigned k = f->nb; k-- > 0;) {
+      uint64_t out_m = 0, sm = succs[k];
+      while (sm) {
+        unsigned t = (unsigned)__builtin_ctzll(sm);
+        sm &= sm - 1u;
+        out_m |= live_in[t];
+      }
+      uint64_t in_m = use[k] | (out_m & ~def[k]);
+      if (out_m != live_out[k] || in_m != live_in[k]) {
+        live_out[k] = out_m;
+        live_in[k] = in_m;
+        changed = 1;
+      }
+    }
+    if (!changed) break;
+  }
+
+  unsigned removed = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    uint64_t live = live_out[k];
+    for (unsigned i = b->end; i-- > b->start;) {
+      if (i >= f->nv) continue;
+      AirValue *v = &f->v[i];
+      if (v->op == AIR_NOP || v->op == AIR_VGET || v->op == AIR_VSET) continue;
+      if (v->op == AIR_STORE) {
+        if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) {
+          live = valid_mask;
+          continue;
+        }
+        int64_t soff = 0;
+        unsigned sw = (unsigned)v->aux & 15u;
+        if (!sw || !air_aa_frame_offset_ex(facts, f, v->a, &soff)) continue;
+        for (unsigned s = 0; s < nslots; s++) {
+          uint64_t bit = UINT64_C(1) << s;
+          if (!(valid_mask & bit)) continue;
+          if (slots[s].off == soff && slots[s].width == sw) {
+            if (!(live & bit) && !(v->b < f->nv && f->v[v->b].op == AIR_ARG)) {
+              v->op = AIR_NOP;
+              removed++;
+            } else {
+              live &= ~bit;
+            }
+            break;
+          }
+        }
+      } else if (v->op == AIR_LOAD) {
+        if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) {
+          live = valid_mask;
+          continue;
+        }
+        int64_t roff = 0;
+        unsigned rw = (unsigned)v->aux & 15u;
+        if (!rw) rw = 8u;
+        if (!air_aa_frame_offset_ex(facts, f, v->a, &roff)) continue;
+        for (unsigned s = 0; s < nslots; s++) {
+          uint64_t bit = UINT64_C(1) << s;
+          if (!(valid_mask & bit)) continue;
+          if (slots[s].off == roff && slots[s].width == rw) {
+            live |= bit;
+            break;
+          }
+        }
+      } else if (v->op == AIR_CALL || air_value_memory_barrier(f, v) ||
+                 v->op == AIR_X64_PAUSE) {
+        live = valid_mask;
+      }
+    }
+  }
+  return removed;
+}
+
+/* Hoisted once-per-process ablation/profiling knobs for #2/#3/#5. */
+typedef struct {
+  int no_bitset_dse, no_xblk_rle, no_mssa;
+} AirAaEnvOpts;
+
+static inline AirAaEnvOpts air_aa_env_opts(void) {
+  static int inited = 0;
+  static AirAaEnvOpts opts = {0};
+  if (!__atomic_load_n(&inited, __ATOMIC_ACQUIRE)) {
+    const char *e1 = getenv("AIR_NO_BITSET_DSE");
+    const char *e2 = getenv("AIR_NO_XBLK_RLE");
+    const char *e3 = getenv("AIR_NO_MSSA");
+    opts.no_bitset_dse = (e1 && *e1 && strcmp(e1, "0") != 0) ? 1 : 0;
+    opts.no_xblk_rle = (e2 && *e2 && strcmp(e2, "0") != 0) ? 1 : 0;
+    opts.no_mssa = (e3 && *e3 && strcmp(e3, "0") != 0) ? 1 : 0;
+    __atomic_store_n(&inited, 1, __ATOMIC_RELEASE);
+  }
+  return opts;
+}
+
+/* #5 Cheap Sparse MemorySSA (T2+ / -O2+ / AOT via f->use_cfg_analysis):
+ * One compact CFG memory-def chain (<= 255 defs, nb <= 64, nv <= 2048,
+ * zero heap allocs), pruned MemPhis at multi-pred merges, and lazy bounded
+ * alias-clobber queries (max 16 steps). Admits private frame slots and clean
+ * restrict param roots; refuses unknown root 0 and expensive/opaque functions. */
+typedef struct {
+  uint16_t prev;          /* previous MemDef (0=LiveOnEntry, >=256=MemPhi(d-256)) */
+  uint16_t blk;           /* owning block */
+  uint32_t val_idx;       /* AIR_STORE / AIR_CALL / barrier index */
+  uint8_t is_store;       /* 1 if non-volatile AIR_STORE with classified acc */
+  uint8_t is_call;        /* 1 if AIR_CALL */
+  uint8_t is_ro_call;     /* 1 if mem_read_only call */
+  uint8_t is_clobber_all; /* 1 if unknown write/volatile/barrier */
+  AirAaAccess acc;
+} AirMssaDef;
+
+typedef struct {
+  int kind;     /* 0 = none, 1 = CONST, 2 = VGET */
+  uint64_t val; /* masked imm or var_id */
+} AirMssaResult;
+
+static AirMssaResult air_mssa_query(const AirFunction *f, const AirAaFacts *facts,
+                                    const AirAaAccess *lacc, unsigned load_aux,
+                                    AirType load_type, uint16_t cur_def,
+                                    const AirMssaDef *defs,
+                                    const uint64_t *preds,
+                                    const uint16_t *blk_exit_def,
+                                    const uint64_t *vset_kill,
+                                    uint64_t vset_seen,
+                                    uint64_t visited_phis,
+                                    unsigned *steps_left) {
+  AirMssaResult none = {0, 0};
+  while (cur_def != 0) {
+    if (*steps_left == 0) return none;
+    (*steps_left)--;
+    if (cur_def >= 256u) {
+      unsigned pb = cur_def - 256u;
+      if (pb >= f->nb || pb >= 64u) return none;
+      if (visited_phis & (UINT64_C(1) << pb)) return none; /* loop phi: refuse */
+      uint64_t pm = preds[pb];
+      unsigned np = (unsigned)__builtin_popcountll(pm);
+      if (!np || np > 4u) return none;
+      visited_phis |= UINT64_C(1) << pb;
+      AirMssaResult acc_res = {0, 0};
+      uint64_t tmp = pm;
+      while (tmp) {
+        unsigned p = (unsigned)__builtin_ctzll(tmp);
+        tmp &= tmp - 1u;
+        AirMssaResult pr = air_mssa_query(
+            f, facts, lacc, load_aux, load_type, blk_exit_def[p], defs, preds,
+            blk_exit_def, vset_kill, vset_seen | vset_kill[p], visited_phis,
+            steps_left);
+        if (!pr.kind) return none;
+        if (!acc_res.kind) acc_res = pr;
+        else if (acc_res.kind != pr.kind || acc_res.val != pr.val) return none;
+      }
+      return acc_res;
+    }
+    const AirMssaDef *d = &defs[cur_def];
+    if (d->is_clobber_all) return none;
+    if (d->is_call) {
+      if (d->is_ro_call || (lacc->frame_private && facts->frame_no_escape)) {
+        cur_def = d->prev;
+        continue;
+      }
+      return none;
+    }
+    if (d->is_store) {
+      const AirValue *sv = &f->v[d->val_idx];
+      AirAaAccess sacc = d->acc;
+      sacc.is_store = 0;
+      if (air_aa_access_same_location(facts, &sacc, lacc) &&
+          d->acc.width == lacc->width && sv->b < f->nv) {
+        const AirValue *rhs = &f->v[sv->b];
+        unsigned s_fp = ((unsigned)sv->aux & 32u);
+        unsigned l_fp = (load_aux & 32u);
+        if (!s_fp && !l_fp && rhs->op == AIR_IMM && air_int_width(load_type)) {
+          return (AirMssaResult){1, rhs->imm & aa_mask_width(lacc->width)};
+        }
+        if (s_fp == l_fp && lacc->width == 8u && rhs->op == AIR_VGET &&
+            rhs->imm < f->nvars && rhs->imm < 64u &&
+            !(vset_seen & (UINT64_C(1) << rhs->imm))) {
+          /* Also verify var wasn't overwritten after sv in d->blk. */
+          int clob = 0;
+          const AirBlock *db = &f->block[d->blk];
+          for (unsigned j = d->val_idx + 1; j < db->end && j < f->nv; j++)
+            if (f->v[j].op == AIR_VSET && f->v[j].imm == rhs->imm) { clob = 1; break; }
+          AirType vty = f->vars[rhs->imm].type;
+          if (!clob && ((l_fp != 0) == (air_is_float_type(vty) != 0)) &&
+              (vty == load_type || (!l_fp && air_int_width(vty) == 64 && air_int_width(load_type) == 64)))
+            return (AirMssaResult){2, rhs->imm};
+        }
+        return none;
+      }
+      if (air_aa_access_disjoint(lacc, &d->acc)) {
+        cur_def = d->prev;
+        continue;
+      }
+      return none;
+    }
+    return none;
+  }
+  return none;
+}
+
+static unsigned air_aa_sparse_mssa_rle(AirFunction *f, const AirAaFacts *facts) {
+  if (!f || !facts || !f->use_cfg_analysis || f->has_setjmp ||
+      f->nb <= 1 || f->nb > 64 || !f->nv || f->nv > 2048)
+    return 0;
+  /* Quick exit if neither frame_no_escape nor any clean restrict root exists. */
+  int any_clean_root = 0;
+  for (unsigned r = 0; r < facts->nroots; r++)
+    if (facts->root_clean && facts->root_clean[r]) { any_clean_root = 1; break; }
+  if (!facts->frame_no_escape && !any_clean_root) return 0;
+
+  uint64_t preds[64] = {0};
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    uint64_t bit = UINT64_C(1) << k;
+    if (b->exit == AIR_NEXT) {
+      if (k + 1 < f->nb) preds[k + 1] |= bit;
+    } else if (b->exit == AIR_JMP) {
+      if (b->target < f->nb) preds[b->target] |= bit;
+    } else if (b->exit == AIR_JNZ) {
+      if (b->target < f->nb) preds[b->target] |= bit;
+      if (k + 1 < f->nb) preds[k + 1] |= bit;
+    } else if (b->exit == AIR_SWITCH && b->target < f->nswitches) {
+      const AirSwitch *sw = &f->switches[b->target];
+      if (sw->default_block < f->nb) preds[sw->default_block] |= bit;
+      for (unsigned ci = 0; ci < sw->count; ci++) {
+        unsigned t = f->switch_cases[sw->start + ci].block;
+        if (t < f->nb) preds[t] |= bit;
+      }
+    } else if (b->exit == AIR_JMPI) {
+      return 0;
+    }
+  }
+  for (unsigned i = 0; i < f->nv; i++) {
+    AirOp op = f->v[i].op;
+    if (op == AIR_LADDR || op == AIR_STACK_ALLOC || op == AIR_WASM_TRY ||
+        op == AIR_WASM_LONGJMP)
+      return 0;
+  }
+
+  AirMssaDef defs[256];
+  unsigned ndefs = 1; /* 0 = LiveOnEntry */
+  uint16_t blk_entry_def[64] = {0}, blk_exit_def[64] = {0};
+  uint64_t vset_kill[64] = {0};
+  uint16_t val_prev_def_off[64] = {0}; /* block start def for second pass */
+  for (unsigned k = 0; k < f->nb; k++) {
+    uint64_t pm = preds[k];
+    unsigned np = (unsigned)__builtin_popcountll(pm);
+    uint16_t cur = 0;
+    if (k == 0 || np == 0) {
+      cur = 0;
+    } else if (np == 1) {
+      unsigned p = (unsigned)__builtin_ctzll(pm);
+      /* If pred appears later in array (non-RPO), conservatively use MemPhi. */
+      cur = (p < k) ? blk_exit_def[p] : (uint16_t)(256u + k);
+    } else {
+      cur = (uint16_t)(256u + k);
+    }
+    blk_entry_def[k] = cur;
+    val_prev_def_off[k] = cur;
+    const AirBlock *b = &f->block[k];
+    for (unsigned i = b->start; i < b->end && i < f->nv; i++) {
+      const AirValue *v = &f->v[i];
+      if (v->op == AIR_VSET) {
+        if (v->imm < 64u) vset_kill[k] |= UINT64_C(1) << v->imm;
+      } else if (v->op == AIR_STORE) {
+        if (ndefs >= 256u) return 0;
+        AirMssaDef d = {0};
+        d.prev = cur; d.blk = (uint16_t)k; d.val_idx = i;
+        if (!air_mem_is_volatile(v) && !air_mem_has_unknown_mode(v) &&
+            air_aa_access(facts, f, i, &d.acc)) {
+          d.is_store = 1;
+        } else {
+          d.is_clobber_all = 1;
+        }
+        defs[ndefs] = d;
+        cur = (uint16_t)ndefs++;
+      } else if (v->op == AIR_CALL) {
+        if (ndefs >= 256u) return 0;
+        const AirCall *cr = aa_call_record(f, v);
+        AirMssaDef d = {0};
+        d.prev = cur; d.blk = (uint16_t)k; d.val_idx = i;
+        d.is_call = 1;
+        d.is_ro_call = (cr && cr->mem_read_only) ? 1 : 0;
+        defs[ndefs] = d;
+        cur = (uint16_t)ndefs++;
+      } else if (v->op != AIR_LOAD && v->op != AIR_NOP && v->op != AIR_VGET &&
+                 air_value_memory_barrier(f, v)) {
+        if (ndefs >= 256u) return 0;
+        AirMssaDef d = {0};
+        d.prev = cur; d.blk = (uint16_t)k; d.val_idx = i;
+        d.is_clobber_all = 1;
+        defs[ndefs] = d;
+        cur = (uint16_t)ndefs++;
+      }
+    }
+    blk_exit_def[k] = cur;
+  }
+
+  /* Prune trivial MemPhis where all predecessors share the exact same exit def. */
+  for (unsigned k = 1; k < f->nb; k++) {
+    if (blk_entry_def[k] != (uint16_t)(256u + k)) continue;
+    uint64_t pm = preds[k];
+    if (!pm) continue;
+    uint16_t common = 0xFFFFu;
+    int same = 1;
+    while (pm) {
+      unsigned p = (unsigned)__builtin_ctzll(pm);
+      pm &= pm - 1u;
+      if (common == 0xFFFFu) common = blk_exit_def[p];
+      else if (blk_exit_def[p] != common) { same = 0; break; }
+    }
+    if (same && common != 0xFFFFu && common != (uint16_t)(256u + k)) {
+      blk_entry_def[k] = common;
+      val_prev_def_off[k] = common;
+      for (unsigned d = 1; d < ndefs; d++)
+        if (defs[d].blk == k && defs[d].prev == (uint16_t)(256u + k))
+          defs[d].prev = common;
+    }
+  }
+
+  /* Lazy bounded queries for cross-block loads on private or clean-restrict roots.
+   * When PGO counts are attached, skip proven-zero cold blocks completely. */
+  unsigned folded = 0;
+  for (unsigned k = 1; k < f->nb; k++) {
+    if (!preds[k]) continue;
+    if (f->block_counts && f->block_counts[k] == 0) continue;
+    uint16_t cur = val_prev_def_off[k];
+    uint64_t local_vset = 0;
+    const AirBlock *b = &f->block[k];
+    unsigned d_cursor = 1;
+    while (d_cursor < ndefs && defs[d_cursor].blk < k) d_cursor++;
+    for (unsigned i = b->start; i < b->end && i < f->nv; i++) {
+      AirValue *v = &f->v[i];
+      if (v->op == AIR_VSET && v->imm < 64u) {
+        local_vset |= UINT64_C(1) << v->imm;
+      } else if (d_cursor < ndefs && defs[d_cursor].blk == k &&
+                 defs[d_cursor].val_idx == i) {
+        cur = (uint16_t)d_cursor++;
+      } else if (v->op == AIR_LOAD) {
+        if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) continue;
+        AirAaAccess lacc;
+        if (!air_aa_access(facts, f, i, &lacc)) continue;
+        /* Only query private frame slots or clean exact restrict param roots. */
+        if (!(lacc.frame_private || (lacc.root_clean && lacc.exact))) continue;
+        unsigned budget = 16u;
+        AirMssaResult res = air_mssa_query(
+            f, facts, &lacc, (unsigned)v->aux, v->type, cur, defs, preds,
+            blk_exit_def, vset_kill, local_vset, 0, &budget);
+        if (res.kind == 1) {
+          uint64_t norm = aa_extend_const(res.val, lacc.width,
+                                          (((unsigned)v->aux >> 4) & 1u) != 0);
+          v->op = AIR_IMM;
+          v->a = 0; v->b = 0; v->c = 0; v->aux = 0;
+          v->imm = norm;
+          folded++;
+        } else if (res.kind == 2 && res.val < f->nvars) {
+          v->op = AIR_VGET;
+          v->a = 0; v->b = 0; v->c = 0; v->aux = 0;
+          v->imm = res.val;
+          f->vars[res.val].uses++;
+          folded++;
         }
       }
     }
@@ -818,7 +1388,9 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
                                      unsigned *forwarded) {
   if (forwarded) *forwarded = 0;
   if (!f || !f->v || !f->nv || !f->nb || !f->block || f->has_setjmp) return 1;
-  unsigned count = air_aa_cross_block_const_rle(f, facts);
+  AirAaEnvOpts aa_opts = air_aa_env_opts();
+  unsigned count = aa_opts.no_xblk_rle ? 0u : air_aa_cross_block_slot_rle(f, facts);
+  if (!aa_opts.no_mssa) count += air_aa_sparse_mssa_rle(f, facts);
   unsigned *replacement = aa_array(f->nv, sizeof *replacement);
   if (!replacement) return 0;
   for (unsigned k = 0; k < f->nb; k++) {
@@ -1068,11 +1640,14 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
     if (replacement[i]) f->v[i].op = AIR_NOP;
   free(replacement);
 
-  /* Backwards local full-overwrite DSE on non-escaping private frame slots
-   * (d.txt P1): suppress an earlier store completely overwritten later in the
-   * same block with no intervening read, call, or barrier. Partial overlaps
-   * and external/escaping slots are never dropped. */
-  if (facts && facts->frame_no_escape) {
+  /* #2 Whole-function private-slot bitset DSE (catches intra-block and
+   * cross-block dead stores over disjoint private slots with conservative call
+   * kills and zero generic alias search). Falls back to per-block overwrite
+   * DSE for >64 blocks. */
+  unsigned dse_removed = 0;
+  if (!aa_opts.no_bitset_dse && facts && facts->frame_no_escape && f->nb <= 64) {
+    dse_removed += air_aa_bitset_private_dse(f, facts);
+  } else if (!aa_opts.no_bitset_dse && facts && facts->frame_no_escape) {
     for (unsigned k = 0; k < f->nb; k++) {
       const AirBlock *b = &f->block[k];
       AirFrameRange killed[32];
@@ -1220,6 +1795,6 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
     }
   }
 
-  if (forwarded) *forwarded = count;
+  if (forwarded) *forwarded = count ? count : dse_removed;
   return 1;
 }

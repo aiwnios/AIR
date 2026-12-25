@@ -100,6 +100,15 @@ typedef struct {
 /* Keep CirInst within one 64-byte cacheline (align 8, no long double padding):
    CIR_FCONST stores raw IEEE/10B x87 bits in imm/hi, and op-specific payloads
    share the trailing 16-byte union. */
+/* Declaration-level escape/scalar classification preserved on CIR_LOCAL.subop
+ * (source-only metadata, zero struct growth on 64-byte CirInst). */
+enum {
+  CIR_LOCAL_NO_ESCAPE  = 1u << 0, /* AST proved: address never taken / never escapes */
+  CIR_LOCAL_SCALAR     = 1u << 1, /* AST proved: exact-width non-volatile/atomic scalar */
+  CIR_LOCAL_SINGLE_DEF = 1u << 2, /* AST proved: never mutated after initializer */
+  CIR_LOCAL_ADDR_TAKEN = 1u << 3, /* AST proved: address taken / escaped */
+};
+
 typedef struct {
   SrcLoc loc;         /* 16 B */
   CirType type;       /* 16 B: result type, or stored/copied type for STORE/COPY */
@@ -186,6 +195,7 @@ typedef struct {
   CirId *inline_homes;
   size_t ninline_homes, inline_home_cap;
   bool inline_residency;
+  bool has_escape_facts; /* true when CIR_LOCAL.subop carries AST escape classification */
   unsigned early_source_assumes; /* native source-only branch proofs */
 } CirFn;
 

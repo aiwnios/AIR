@@ -823,6 +823,85 @@ static void test_rse_dse_and_cross_block_const_rle(void) {
     }
     air_aa_facts_dispose(&facts);
   }
+
+  /* 4. #3 Cross-block VGET RLE (single-pred edge + join) + VSET clobber negative
+   *    + #2 Cross-block bitset DSE (dead store before overwrite/exit). */
+  for (int clobber_var = 0; clobber_var < 2; clobber_var++) {
+    AirVar vars[1] = {{.type = AIR_U64, .uses = 1}};
+    AirValue v[] = {
+      /* bb0: slot[-8] = VGET(var0); jnz arg0 -> bb2 else bb1 */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},                    /* 0 */
+      {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8},  /* 1 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},                   /* 2 */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 1, .b = 2, .aux = 8},  /* 3 */
+      /* bb1: optionally VSET(var0, 99); next bb2 */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 99},                   /* 4 */
+      {.op = clobber_var ? AIR_VSET : AIR_NOP, .type = AIR_U64, .a = 4, .imm = 0}, /* 5 */
+      /* bb2: load slot[-8] -> ret */
+      {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8},  /* 6 */
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 6, .aux = 8},           /* 7 */
+    };
+    AirBlock bbs[] = {
+      {.start = 0, .end = 4, .exit = AIR_JNZ, .result = 0, .target = 2},
+      {.start = 4, .end = 6, .exit = AIR_NEXT},
+      {.start = 6, .end = 8, .exit = AIR_RET, .result = 7},
+    };
+    AirFunction f = {.v = v, .nv = 8, .vcap = 8, .block = bbs, .nb = 3, .bcap = 3,
+                     .vars = vars, .nvars = 1, .varcap = 1,
+                     .frame_size = 16, .argc = 1, .cir_frame_private = 1};
+    AirAaFacts facts = {0};
+    assert(air_aa_facts_build(&f, &facts));
+    assert(facts.frame_no_escape == 1);
+    unsigned fwd = 0;
+    assert(air_aa_eliminate_redundant_loads(&f, &facts, &fwd));
+    if (!clobber_var) {
+      /* Join load replaced by AIR_VGET(0), and dead store v[3] swept by #2 bitset DSE! */
+      assert(f.v[7].op == AIR_VGET && f.v[7].imm == 0);
+      assert(f.v[3].op == AIR_NOP);
+    } else {
+      /* VSET(0) on arm bb1 kills VGET(0) reaching bb2: load & store must survive! */
+      assert(f.v[7].op == AIR_LOAD);
+      assert(f.v[3].op == AIR_STORE);
+    }
+    air_aa_facts_dispose(&facts);
+  }
+
+  /* 5. #5 Cheap Sparse MemorySSA: cross-block load through clean restrict ptr
+   *    across a disjoint store to a second restrict ptr in an intervening block,
+   *    plus non-restrict aliasing negative control. */
+  for (int use_restrict = 0; use_restrict < 2; use_restrict++) {
+    uint8_t prestrict[2] = {(uint8_t)use_restrict, (uint8_t)use_restrict};
+    AirValue v[] = {
+      /* bb0: *p = 777; next bb1 */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},                    /* 0: p */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 777},                  /* 1 */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 1, .aux = 8},  /* 2: *p = 777 */
+      /* bb1: *q = 888; next bb2 */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 1},                    /* 3: q */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 888},                  /* 4 */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 3, .b = 4, .aux = 8},  /* 5: *q = 888 */
+      /* bb2: return *p */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},                    /* 6: p */
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 6, .aux = 8},           /* 7: *p */
+    };
+    AirBlock bbs[] = {
+      {.start = 0, .end = 3, .exit = AIR_NEXT},
+      {.start = 3, .end = 6, .exit = AIR_NEXT},
+      {.start = 6, .end = 8, .exit = AIR_RET, .result = 7},
+    };
+    AirFunction f = {.v = v, .nv = 8, .vcap = 8, .block = bbs, .nb = 3, .bcap = 3,
+                     .param_restrict = prestrict, .argc = 2, .use_cfg_analysis = 1};
+    AirAaFacts facts = {0};
+    assert(air_aa_facts_build(&f, &facts));
+    unsigned fwd = 0;
+    assert(air_aa_eliminate_redundant_loads(&f, &facts, &fwd));
+    if (use_restrict) {
+      assert(fwd >= 1 && f.v[7].op == AIR_IMM && f.v[7].imm == 777u);
+    } else {
+      assert(f.v[7].op == AIR_LOAD);
+    }
+    air_aa_facts_dispose(&facts);
+  }
 }
 
 int main(void) {

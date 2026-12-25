@@ -576,6 +576,7 @@ typedef struct AirFunction {
   uint8_t x64_realign_rsp; /* accept 8-byte incoming stack, keep outgoing stack 16-byte aligned */
   uint8_t x64_no_sse, x64_no_x87; /* prohibit compiler-generated FP/SIMD instructions */
   uint8_t use_cfg_analysis;  /* Enable bounded CFG refinement in RISC layout. */
+  uint8_t cir_frame_private; /* #1: Frontend proved all local frame slots non-escaping. */
   uint16_t target_features;  /* AIR_FEATURE_*; zero keeps baseline ISA. */
   uint8_t has_setjmp;        /* Calls setjmp/getcontext: frame must outlive tail calls. */
   uint16_t e2k_code_page_offset; /* RX entry mod 4096; keep congruent at load. */

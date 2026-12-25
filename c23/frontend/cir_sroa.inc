@@ -27,6 +27,7 @@ typedef struct {
   CirType ptr_ty;
   bool disqualified;
   unsigned nslices;
+  unsigned ncopies;
   CirSroaSlice slices[CIR_SROA_MAX_SLICES];
 } CirSroaCand;
 
@@ -132,11 +133,15 @@ static bool cir_sroa_function(CirFn *fn, unsigned *locals_split_out,
   CirSroaCand cands[CIR_SROA_MAX_CANDS];
   unsigned ncands = 0;
 
-  /* Collect entry-block CIR_LOCAL candidates (4..128 bytes). */
+  /* Collect entry-block CIR_LOCAL candidates (4..128 bytes).
+   * When CIR carries declaration-level escape facts, skip escaping objects
+   * and already-scalar locals immediately without re-proving escape. */
   const CirBlock *entry = &fn->blocks[0];
   for (size_t k = 0; k < entry->len && ncands < CIR_SROA_MAX_CANDS; k++) {
     const CirInst *i = &entry->inst[k];
     if (i->op != CIR_LOCAL || !i->id || i->id >= max_id) continue;
+    if (i->subop & (CIR_LOCAL_ADDR_TAKEN | CIR_LOCAL_SCALAR))
+      continue;
     if (i->imm < 4 || i->imm > CIR_SROA_MAX_BYTES) continue;
     cands[ncands++] = (CirSroaCand){
         .local_id = i->id,
@@ -230,6 +235,22 @@ static bool cir_sroa_function(CirFn *fn, unsigned *locals_split_out,
           cands[root_cand[i->a]].disqualified = true;
         continue;
       }
+      if (i->op == CIR_COPY) {
+        /* #4 Restricted SROA copy-slicing: allow whole-object copy INTO a
+         * non-escaping aggregate candidate (dst = *ext_src) when src is not
+         * derived from any SROA candidate and non-volatile/atomic. */
+        int16_t dc = (i->a && i->a < max_id) ? root_cand[i->a] : -1;
+        int16_t sc = (i->b && i->b < max_id) ? root_cand[i->b] : -1;
+        if (dc >= 0 && sc < 0 && ptr_off[i->a] == 0 &&
+            !(i->type.flags & (CIR_VOLATILE | CIR_ATOMIC | CIR_SEG_MASK)) &&
+            i->type.size == cands[dc].local_size && cands[dc].ncopies < 4) {
+          cands[dc].ncopies++;
+          continue;
+        }
+        cir_sroa_disqualify_if(i->a, root_cand, max_id, cands);
+        cir_sroa_disqualify_if(i->b, root_cand, max_id, cands);
+        continue;
+      }
       /* Any other instruction touching a candidate pointer disqualifies it. */
       cir_sroa_disqualify_if(i->a, root_cand, max_id, cands);
       cir_sroa_disqualify_if(i->b, root_cand, max_id, cands);
@@ -251,7 +272,8 @@ static bool cir_sroa_function(CirFn *fn, unsigned *locals_split_out,
   for (unsigned c = 0; c < ncands; c++) {
     CirSroaCand *cd = &cands[c];
     if (cd->disqualified || cd->nslices == 0 ||
-        (cd->nslices == 1 && cd->slices[0].size == cd->local_size)) {
+        (cd->nslices == 1 && cd->slices[0].size == cd->local_size) ||
+        (cd->ncopies > 0 && cd->nslices > 8)) {
       cd->disqualified = true;
       continue;
     }
@@ -320,6 +342,7 @@ static bool cir_sroa_function(CirFn *fn, unsigned *locals_split_out,
         CirId nid = fn->next_id++;
         eb->inst[pos++] = (CirInst){
             .op = CIR_LOCAL,
+            .subop = CIR_LOCAL_NO_ESCAPE | CIR_LOCAL_SCALAR,
             .id = nid,
             .type = cd->ptr_ty,
             .imm = cd->slices[s].size,
@@ -333,6 +356,78 @@ static bool cir_sroa_function(CirFn *fn, unsigned *locals_split_out,
 
   for (size_t b = 0; b < fn->len; b++) {
     CirBlock *bb = &fn->blocks[b];
+    /* Pre-count extra instructions needed for expanded CIR_COPY(dst, ext_src). */
+    size_t extra = 0;
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *inst = &bb->inst[k];
+      if (inst->op == CIR_COPY && inst->a && inst->a < max_id &&
+          root_cand[inst->a] >= 0 && !cands[root_cand[inst->a]].disqualified) {
+        extra += (size_t)cands[root_cand[inst->a]].nslices * 4u;
+      }
+    }
+    if (extra) {
+      size_t need = bb->len + extra;
+      if (need > bb->cap) {
+        size_t ncap = bb->cap ? bb->cap : 16;
+        while (ncap < need) ncap *= 2;
+        CirInst *np = realloc(bb->inst, ncap * sizeof *bb->inst);
+        if (!np) { free(root_cand); free(ptr_off); free(cval); free(chas); return false; }
+        bb->inst = np;
+        bb->cap = ncap;
+      }
+      /* Copy into temp buffer when expanding so we never overwrite unread tail. */
+      CirInst *old = malloc(bb->len * sizeof *old);
+      if (!old) { free(root_cand); free(ptr_off); free(cval); free(chas); return false; }
+      memcpy(old, bb->inst, bb->len * sizeof *old);
+      size_t old_len = bb->len, out = 0;
+      CirType u64_ty = {.kind = CIR_INT, .flags = CIR_UNSIGNED, .bits = 64, .size = 8, .align = 8};
+      for (size_t k = 0; k < old_len; k++) {
+        CirInst inst = old[k];
+        if (inst.id && inst.id < max_id && root_cand[inst.id] >= 0 &&
+            !cands[root_cand[inst.id]].disqualified &&
+            (inst.op == CIR_LOCAL || inst.op == CIR_PTRADD || inst.op == CIR_CAST))
+          continue;
+        if (inst.op == CIR_COPY && inst.a && inst.a < max_id &&
+            root_cand[inst.a] >= 0 && !cands[root_cand[inst.a]].disqualified) {
+          const CirSroaCand *cd = &cands[root_cand[inst.a]];
+          for (unsigned s = 0; s < cd->nslices; s++) {
+            const CirSroaSlice *sl = &cd->slices[s];
+            CirId sptr = inst.b;
+            if (sl->off != 0) {
+              CirId off_id = fn->next_id++;
+              bb->inst[out++] = (CirInst){.op = CIR_CONST, .id = off_id, .type = u64_ty,
+                                          .imm = (uint64_t)sl->off, .loc = inst.loc};
+              CirId ptr_id = fn->next_id++;
+              bb->inst[out++] = (CirInst){.op = CIR_PTRADD, .id = ptr_id, .type = cd->ptr_ty,
+                                          .a = inst.b, .b = off_id, .loc = inst.loc};
+              sptr = ptr_id;
+            }
+            CirId ld_id = fn->next_id++;
+            bb->inst[out++] = (CirInst){.op = CIR_LOAD, .id = ld_id, .type = sl->ty,
+                                        .a = sptr, .loc = inst.loc};
+            bb->inst[out++] = (CirInst){.op = CIR_STORE, .id = 0, .type = sl->ty,
+                                        .a = sl->new_local, .b = ld_id, .loc = inst.loc};
+          }
+          continue;
+        }
+        if ((inst.op == CIR_LOAD || inst.op == CIR_STORE) &&
+            inst.a && inst.a < max_id && root_cand[inst.a] >= 0 &&
+            !cands[root_cand[inst.a]].disqualified) {
+          const CirSroaCand *cd = &cands[root_cand[inst.a]];
+          int64_t off = ptr_off[inst.a];
+          for (unsigned s = 0; s < cd->nslices; s++) {
+            if (cd->slices[s].off == off) {
+              inst.a = cd->slices[s].new_local;
+              break;
+            }
+          }
+        }
+        bb->inst[out++] = inst;
+      }
+      free(old);
+      bb->len = out;
+      continue;
+    }
     size_t out = 0;
     for (size_t k = 0; k < bb->len; k++) {
       CirInst inst = bb->inst[k];
