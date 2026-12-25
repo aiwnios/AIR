@@ -29,7 +29,10 @@ cmake --build build --target airpl test_air_apl -j
 | `]jit` | Re-enable AIR JIT |
 | `--io=0` / `--io=1` / `]io 0` / `]io 1` | Set index origin `⎕IO` (default `0`) |
 | `--ct=<val>` / `]ct <val>` | Set comparison tolerance `⎕CT` (default `1e¯14`, matching Dyalog; `0` = exact IEEE) |
-| `--no-bignum` / `]bignum` | Toggle automatic `I64 → BIG` arbitrary-precision overflow promotion (default `on`; `off` promotes to `F64`) |
+| `--no-bignum` / `]bignum` | Toggle automatic `I64 → BIG` and `F64 → BIGF` arbitrary-precision promotion (default `on`) |
+| `--prec=<bits>` / `]prec <bits>` | Set arbitrary-precision `APL_BIGF` mantissa precision in bits (default `256` ≈ 77 digits) |
+| `--no-tiered` / `]tiered` | Toggle AIR's multi-tier JIT (`T0` baseline → `T1` SSA/sched → `T2` PGO/e-graph, default `on`) |
+| `]type <expr>` | Print upfront inferred type, `[lo..hi]` range, bit-width, overflow flags, and working-set byte estimate |
 | `]autoconv` | Toggle automatic ASCII keyword → APL glyph conversion on Space in the REPL (default `on`) |
 | `--stats` / `]stats` | Print JIT compile count, cache hits, SIMD runs, rank-cell runs, idiom hits, and compile time |
 | `Ctrl+?` / `F1` / `Alt+?` / `]help` | Pop up the boxed quick-reference card in the REPL |
@@ -205,14 +208,15 @@ Modeled after `AIRRules`, [`tools/gen_apl_idioms.py`](../tools/gen_apl_idioms.py
 
 ### Readable Whitney-Inspired C Macro DSL (`apl/apl_dsl.h`)
 
-Array runtimes repeat the same structural patterns everywhere (shape loops, strided indexing, `AplElem` dispatch, status propagation, and tolerant comparisons). Rather than obscuring C behind single-letter macro soup, [`apl/apl_dsl.h`](apl_dsl.h) captures the productive core cleanly:
+Array runtimes repeat the same structural patterns everywhere (shape loops, strided indexing, `AplElem` dispatch, status propagation, refcount-1 ownership checks, and tolerant comparisons). Rather than obscuring C behind single-letter macro soup, [`apl/apl_dsl.h`](apl_dsl.h) captures the productive core cleanly and is used throughout `apl/*.c`:
 
-- **Variadic counted loops**: `DO(n, ...)`, `DOK(k, n, ...)`, `DO_REV(n, ...)` (for right-to-left folds) and `APL_OFF(a, idx)` for fast contiguous/strided byte offsets.
-- **Error & domain guards**: `TRY(...)`, `TRY_OR(expr, cleanup)`, `CHECK(cond, code, ...)`, `CHECK_FINITE(v, op)`.
-- **Single source of truth element table**: `APL_ELEM_X(X)` drives `apl_elem_size()` and element metadata for all 7 representations (`BOOL`, `I64`, `F64`, `C128`, `CHAR`, `BIG`, `BOX`).
-- **Typed element loop generators**: `APL_MAP_F64`, `APL_ZIP_F64`, `APL_ZIP_C128`, plus inline `⎕CT` and `AplC128` math helpers.
+- **Variadic counted loops & bounds**: `DO(n, ...)`, `DOK(k, n, ...)`, `DO_RANGE(k, lo, hi, ...)`, `DO_REV(n, ...)`, `FOR_RANK(a, ...)`, `MIN2`/`MAX2`/`SWAP_T`, `APL_OFF`, `APL_OFF_BCAST`.
+- **Typed accessors & ownership predicates**: `PTR_*`/`AT_*` for all 8 element types, `IS_SCALAR`/`IS_VEC`/`IS_MAT`/`IS_INT`/`IS_EXACT_INT`/`IS_NUM`, and `IS_OWNED(a)` (refcount-1 exclusive contiguous ownership for zero-allocation in-place mutation).
+- **Error & domain guards**: `TRY(...)`, `TRY_OR(expr, ...)`, `CHECK`, `CHECK_OOM`, `CHECK_DOMAIN`, `CHECK_LENGTH`, `CHECK_RANK`, `CHECK_FINITE`.
+- **Single source of truth element table**: `APL_ELEM_X(X)` drives `apl_elem_size()`, `apl_elem_name()`, and dispatch for all 8 representations (`BOOL`, `I64`, `F64`, `C128`, `CHAR`, `BIG`, `BIGF`, `BOX`).
+- **Typed element loop generators**: `APL_MAP_F64`, `APL_ZIP_F64`, `APL_ZIP_C128`, `APL_ZIP_BIGF`, plus inline `⎕CT` and `AplC128` math helpers.
 
-### Data Types & Zero-Dependency Automatic Bignums
+### Data Types, Smart Memory Reuse, Upfront Type Inference & Tiered AIR JIT
 
 | `AplElem` | Storage | Notes |
 |---|---|---|
@@ -221,8 +225,14 @@ Array runtimes repeat the same structural patterns everywhere (shape loops, stri
 | `APL_F64` | `double` (8B) | 2-wide SSE2 `AIR_V128` SIMD + inline `⎕CT` comparison in AIR JIT |
 | `APL_C128` | `{double re, im}` (16B) | `3J4` literals, `+` conjugate, `\|` real magnitude, `¯1⋆0.5→0J1`, `⍟¯1→0Jπ` |
 | `APL_CHAR` | `uint32_t` (4B UTF-32) | `'a'` rank-0 scalar, `''` space-fill prototype, UTF-8 printing, direct idiom sort |
-| `APL_BIG` | refcounted `AplBig*` | Pure-C base-`2^32` arbitrary-precision integers (zero external libs); auto-promoted on `I64` `+ - × ⋆` overflow and >18-digit literals |
-| `APL_BOX` | nested `AplArray` | `⊂`, `⊃`, `≡`, ragged `f¨`, Dyalog stranding `(1 2) (3 4 5)`, scalar pervasion, Unicode `┌───┬───┐` box printing |
+| `APL_BIG` | refcounted `AplBig*` | Pure-C base-`2^32` integers (Karatsuba multiply + Knuth Alg D divmod, zero external libs); exact `BIG÷BIG` squeezes back to `I64` when divisible |
+| `APL_BIGF` | refcounted `AplBigFloat*` | Pure-C arbitrary-precision binary float (256-bit default, Cody-Waite `exp`, Newton `sqrt`, exact `pow`/`div`); auto-promoted on `F64` overflow (`1e308 × 10`, `⋆ 1000`, `2.0 ⋆ 2000`) |
+| `APL_BOX` | nested `AplArray` | `⊂`, `⊃`, `≡`, ragged `f¨`, Dyalog stranding `(1 2) (3 4 5)`, scalar pervasion, auto-unboxing when homogeneous simple scalars, Unicode `┌───┬───┐` box printing |
+
+- **Apter/Co-dfns flat tree storage**: `AplAst` and `AplDag` are flat contiguous index-addressed slabs (zero heap-chased tree pointers).
+- **Per-line memory planning + O(1) size-class buffer pool + refcount-1 in-place reuse**: Before executing a statement, `apl_infer_expr()` estimates element type, bit-width, overflow, and peak working-set bytes (Star `ε(s)` shape-size algebra), pre-warming `AplCtx.pool` (flat 20×8 power-of-2 slabs `64B..32MB`, zero linked lists). Exclusively owned temporaries (`IS_OWNED(a)` / `refs == 1`, ngn/k & J `ACIPISOK` style) mutate their buffer **in place** via `apl_alloc_reuse()`.
+- **Auto-unboxing & type squeezing (`apl_squeeze`)**: Automatically narrows `APL_BIG → I64 → BOOL` when values fit in 64 bits and unboxes `APL_BOX` arrays of compatible simple scalars back to flat dense storage so downstream ops stay on the V128 JIT path.
+- **AIR Multi-Tier JIT (`air_tier_compile`)**: Kernels compile directly through AIR's `T0 → T1 → T2` tiered JIT with strict W^X `RW→RX` pages (`t0_threshold=2`, `t1_threshold=6`, `direct_patch=1`); workloads `>= 4096` elements promote straight to `T2` so huge vectors never incur T0/T1 overhead.
 
 ### Key Data-Structure Choices
 

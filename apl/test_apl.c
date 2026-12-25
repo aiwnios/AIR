@@ -512,13 +512,60 @@ int main(int argc, char **argv) {
   for (int i = 0; i < iters; ++i) must_exec(&jit, "BV (+⍤0 1) BM");
   double jit_rbias = (clock_ms() - t0) / iters;
 
-  printf("AIRPL_TEST_PASS (compiles=%llu cache_hits=%llu jit_runs=%llu simd_runs=%llu rank_runs=%llu fused_ops=%llu compile_ms=%.2f)\n",
+  /* 4f. Upfront type inference, auto-squeeze, O(1) pool, rc=1 inplace, & AIR tiering */
+  {
+    AplAst ast; AplExprId root = 0; AplTypeFact tf;
+    assert(apl_parse(&jit, "2 ⋆ 128", &ast, &root) == APL_OK);
+    apl_infer_expr(&jit, &ast, root, &tf);
+    assert(tf.known_elem && tf.elem == APL_BIG && tf.overflows_i64);
+    apl_ast_dispose(&ast);
+
+    assert(apl_parse(&jit, "1e308 × 10", &ast, &root) == APL_OK);
+    apl_infer_expr(&jit, &ast, root, &tf);
+    assert(tf.known_elem && tf.elem == APL_BIGF && tf.overflows_f64);
+    apl_ast_dispose(&ast);
+
+    assert(apl_parse(&jit, "⋆ 1000", &ast, &root) == APL_OK);
+    apl_infer_expr(&jit, &ast, root, &tf);
+    assert(tf.known_elem && tf.elem == APL_BIGF && tf.overflows_f64);
+    apl_ast_dispose(&ast);
+
+    assert(apl_parse(&jit, "I + J × 3", &ast, &root) == APL_OK);
+    apl_infer_expr(&jit, &ast, root, &tf);
+    assert(tf.known_elem && tf.elem == APL_I64 && tf.exact_range && !tf.overflows_i64);
+    apl_ast_dispose(&ast);
+
+    /* Verify auto-squeeze: BIG -> I64 and BOX(scalars) -> flat dense I64! */
+    AplArray sq; bool hv = false;
+    assert(apl_eval_line(&jit, "(2 ⋆ 100) - (2 ⋆ 100) - 5", &sq, &hv) == APL_OK && hv);
+    assert(sq.elem == APL_I64 && apl_read_i64_at(&sq, sq.origin) == 5);
+    apl_release(&sq);
+
+    assert(apl_eval_line(&jit, "⊃¨ (⊂ 10) (⊂ 20) (⊂ 30)", &sq, &hv) == APL_OK && hv);
+    assert(sq.elem == APL_I64 && sq.count == 3);
+    apl_release(&sq);
+
+    /* Verify AIR multi-tier promotion (T0 -> T1 -> T2) on repeated small kernel! */
+    for (int k = 0; k < 12; ++k) must_exec(&jit, "+/ A + B");
+    assert(jit.stats.t0_compiles > 0);
+    assert(jit.stats.t1_promos > 0);
+    assert(jit.stats.t2_promos > 0);
+    assert(jit.stats.pool_hits > 0);
+    assert(ref.stats.inplace_reuses > 0);
+  }
+
+  printf("AIRPL_TEST_PASS (compiles=%llu[t0=%llu t1=%llu t2=%llu] hits=%llu jit=%llu simd=%llu rank=%llu pool=%llu inplace=%llu sq=%llu compile=%.2fms)\n",
          (unsigned long long)jit.stats.jit_compiles,
+         (unsigned long long)jit.stats.t0_compiles,
+         (unsigned long long)jit.stats.t1_promos,
+         (unsigned long long)jit.stats.t2_promos,
          (unsigned long long)jit.stats.jit_cache_hits,
          (unsigned long long)jit.stats.jit_runs,
          (unsigned long long)jit.stats.simd_runs,
          (unsigned long long)jit.stats.rank_runs,
-         (unsigned long long)jit.stats.fused_ops,
+         (unsigned long long)jit.stats.pool_hits,
+         (unsigned long long)ref.stats.inplace_reuses,
+         (unsigned long long)jit.stats.squeezes,
          jit.stats.compile_ms);
   printf("  SAXPY (200k F64, V128):      ref=%.2fms  air_jit=%.2fms  speedup=%.1fx\n",
          ref_saxpy, jit_saxpy, ref_saxpy / (jit_saxpy > 0.001 ? jit_saxpy : 0.001));

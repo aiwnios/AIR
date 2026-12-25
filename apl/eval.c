@@ -193,7 +193,7 @@ static AplStatus eval_big_monad(AplCtx *ctx, uint8_t prim, const AplArray *y,
                                 AplArray *out) {
   if (prim == APL_P_MUL) {
     TRY(apl_alloc(ctx, APL_I64, y->rank, y->extent, out));
-    int64_t *dst = out->owner ? (int64_t *)out->owner->data : NULL;
+    int64_t *dst = PTR_I64(out);
     DO(y->count, {
       AplBig *b = apl_read_big_at(y, APL_OFF(y, i));
       dst[i] = (b->len == 0) ? 0 : (b->neg ? -1 : 1);
@@ -203,28 +203,70 @@ static AplStatus eval_big_monad(AplCtx *ctx, uint8_t prim, const AplArray *y,
     return APL_OK;
   }
   TRY(apl_alloc(ctx, APL_BIG, y->rank, y->extent, out));
-  AplBig **dst = out->owner ? (AplBig **)out->owner->data : NULL;
+  AplBig **dst = PTR_BIG(out);
   DO(y->count, {
     AplBig *b = apl_read_big_at(y, APL_OFF(y, i));
-    AplBig *r = NULL;
-    if (prim == APL_P_SUB) r = apl_big_neg(b);
-    else if (prim == APL_P_MOD) r = apl_big_abs(b);
-    else r = apl_big_retain(b); /* +, ⌊, ⌈ are identity on integers */
+    AplBig *r = (prim == APL_P_SUB) ? apl_big_neg(b)
+              : (prim == APL_P_MOD) ? apl_big_abs(b)
+              : apl_big_retain(b); /* +, ⌊, ⌈ are identity on integers */
     apl_big_release(b);
     if (!r) { apl_release(out); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL"); }
+    dst[i] = r;
+  });
+  return apl_squeeze(ctx, out);
+}
+
+static AplStatus eval_bigf_monad(AplCtx *ctx, uint8_t prim, const AplArray *y,
+                                 AplArray *out) {
+  uint32_t prec = ctx->bigf_prec;
+  if (prim == APL_P_MUL) {
+    TRY(apl_alloc(ctx, APL_I64, y->rank, y->extent, out));
+    int64_t *dst = PTR_I64(out);
+    DO(y->count, {
+      AplBigFloat *bf = apl_read_bigf_at(y, APL_OFF(y, i), prec);
+      dst[i] = (!bf || !bf->mant || bf->mant->len == 0) ? 0 : (bf->neg ? -1 : 1);
+      apl_bigf_release(bf);
+    });
+    apl_update_i64_range(out);
+    return APL_OK;
+  }
+  TRY(apl_alloc(ctx, APL_BIGF, y->rank, y->extent, out));
+  AplBigFloat **dst = PTR_BIGF(out);
+  DO(y->count, {
+    AplBigFloat *r = NULL;
+    if (prim == APL_P_POW && y->elem <= APL_F64) {
+      r = apl_bigf_exp_f64(apl_read_f64_at(y, APL_OFF(y, i)), prec);
+    } else {
+      AplBigFloat *bf = apl_read_bigf_at(y, APL_OFF(y, i), prec);
+      if (bf) {
+        if (prim == APL_P_ADD)      r = apl_bigf_retain(bf);
+        else if (prim == APL_P_SUB) r = apl_bigf_neg(bf);
+        else if (prim == APL_P_MOD) r = apl_bigf_abs(bf);
+        else if (prim == APL_P_DIV) {
+          AplBigFloat *one = apl_bigf_from_f64(1.0, prec);
+          r = one ? apl_bigf_div(one, bf, prec) : NULL;
+          apl_bigf_release(one);
+        } else if (prim == APL_P_POW) {
+          r = apl_bigf_exp_f64(apl_bigf_to_f64(bf), prec);
+        }
+        apl_bigf_release(bf);
+      }
+    }
+    if (!r) { apl_release(out); return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: bigfloat monadic op"); }
     dst[i] = r;
   });
   return APL_OK;
 }
 
-static AplStatus eval_scalar_monad(AplCtx *ctx, uint8_t prim, const AplArray *y,
-                                   AplArray *out) {
+static AplStatus eval_scalar_monad_ex(AplCtx *ctx, uint8_t prim,
+                                      const AplArray *y, AplArray *reuse_y,
+                                      AplArray *out) {
   /* Dyalog scalar pervasion into nested/boxed arrays. */
   if (y->elem == APL_BOX) {
     AplArray *items = (AplArray *)calloc((size_t)(y->count ? y->count : 1), sizeof(AplArray));
-    CHECK(items != NULL, APL_ERR_OOM, "WS FULL");
+    CHECK_OOM(items);
     DO(y->count, {
-      const AplArray *inner = (const AplArray *)(y->owner->data + APL_OFF(y, i));
+      const AplArray *inner = &AT_BOX(y, APL_OFF(y, i));
       AplStatus st = eval_scalar_monad(ctx, prim, inner, &items[i]);
       if (st != APL_OK) { DOK(k, i, apl_release(&items[k])); free(items); return st; }
     });
@@ -233,36 +275,47 @@ static AplStatus eval_scalar_monad(AplCtx *ctx, uint8_t prim, const AplArray *y,
     free(items);
     return st;
   }
-  CHECK(y->elem != APL_CHAR, APL_ERR_DOMAIN, "DOMAIN ERROR: scalar numeric op on character array");
+  CHECK_DOMAIN(y->elem != APL_CHAR, "DOMAIN ERROR: scalar numeric op on character array");
   if (prim == APL_P_NOT) {
-    TRY(apl_alloc(ctx, APL_BOOL, y->rank, y->extent, out));
+    bool do_inplace = (reuse_y != NULL && y->elem == APL_BOOL && IS_OWNED(reuse_y));
+    TRY(apl_alloc_reuse(ctx, APL_BOOL, y->rank, y->extent,
+                        do_inplace ? reuse_y : NULL, out));
+    uint8_t *dst = PTR_BOOL(out);
     DO(y->count, {
-      double v = apl_read_f64_at(y, APL_OFF(y, i));
+      double v = do_inplace ? (double)dst[i] : apl_read_f64_at(y, APL_OFF(y, i));
       if (v != 0.0 && v != 1.0) {
         apl_release(out);
         return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: '~' requires boolean 0/1");
       }
-      out->owner->data[i] = (v == 0.0) ? 1u : 0u;
+      dst[i] = (v == 0.0) ? 1u : 0u;
     });
     apl_update_i64_range(out);
     return APL_OK;
   }
   if (y->elem == APL_C128)
     return eval_c128_monad(ctx, prim, y, out);
+  if (y->elem == APL_BIGF)
+    return eval_bigf_monad(ctx, prim, y, out);
   if (y->elem == APL_BIG &&
       (prim == APL_P_ADD || prim == APL_P_SUB || prim == APL_P_MUL ||
        prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD))
     return eval_big_monad(ctx, prim, y, out);
+  if (y->elem == APL_BIG && prim == APL_P_DIV)
+    return eval_bigf_monad(ctx, prim, y, out);
 
-  bool stay_i64 = (y->elem == APL_BOOL || y->elem == APL_I64) &&
+  bool stay_i64 = IS_INT(y->elem) &&
                   (prim == APL_P_ADD || prim == APL_P_SUB || prim == APL_P_MUL ||
                    prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD);
   if (stay_i64) {
-    TRY(apl_alloc(ctx, APL_I64, y->rank, y->extent, out));
+    bool safe_inplace = (reuse_y != NULL && y->elem == APL_I64 && IS_OWNED(reuse_y) &&
+                         (prim != APL_P_SUB && prim != APL_P_MOD ? true :
+                          (y->owner->range_known && y->owner->lo > INT64_MIN)));
+    TRY(apl_alloc_reuse(ctx, APL_I64, y->rank, y->extent,
+                        safe_inplace ? reuse_y : NULL, out));
     bool overflowed = false;
-    int64_t *dst = out->owner ? (int64_t *)out->owner->data : NULL;
+    int64_t *dst = PTR_I64(out);
     DO(y->count, {
-      int64_t v = apl_read_i64_at(y, APL_OFF(y, i));
+      int64_t v = safe_inplace ? dst[i] : apl_read_i64_at(y, APL_OFF(y, i));
       int64_t r = v;
       if (prim == APL_P_SUB) {
         if (v == INT64_MIN) { overflowed = true; break; }
@@ -286,20 +339,32 @@ static AplStatus eval_scalar_monad(AplCtx *ctx, uint8_t prim, const AplArray *y,
   /* Dyalog: natural log of negative real promotes seamlessly to complex C128. */
   if (prim == APL_P_LOG) {
     bool any_neg = false;
-    DO(y->count, {
-      double v = apl_read_f64_at(y, APL_OFF(y, i));
-      if (v < 0.0) { any_neg = true; break; }
-    });
+    DO(y->count, if (apl_read_f64_at(y, APL_OFF(y, i)) < 0.0) { any_neg = true; break; });
     if (any_neg) return eval_c128_monad(ctx, prim, y, out);
   }
-  TRY(apl_alloc(ctx, APL_F64, y->rank, y->extent, out));
-  double *dst = out->owner ? (double *)out->owner->data : NULL;
+  /* Auto-promote overflowing exp(y) (e.g. `⋆ 1000`) to arbitrary-precision BIGF! */
+  if (prim == APL_P_POW && ctx->auto_bignum) {
+    bool any_huge = false;
+    DO(y->count, if (apl_read_f64_at(y, APL_OFF(y, i)) > 709.0) { any_huge = true; break; });
+    if (any_huge) return eval_bigf_monad(ctx, prim, y, out);
+  }
+  bool safe_f64_inplace = (reuse_y != NULL && y->elem == APL_F64 && IS_OWNED(reuse_y) &&
+                           (prim == APL_P_ADD || prim == APL_P_SUB || prim == APL_P_MUL ||
+                            prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD));
+  TRY(apl_alloc_reuse(ctx, APL_F64, y->rank, y->extent,
+                      safe_f64_inplace ? reuse_y : NULL, out));
+  double *dst = PTR_F64(out);
   DO(y->count, {
-    double v = apl_read_f64_at(y, APL_OFF(y, i));
+    double v = safe_f64_inplace ? dst[i] : apl_read_f64_at(y, APL_OFF(y, i));
     AplStatus st = scalar_monad_f64(ctx, prim, v, &dst[i]);
     if (st != APL_OK) { apl_release(out); return st; }
   });
   return APL_OK;
+}
+
+static AplStatus eval_scalar_monad(AplCtx *ctx, uint8_t prim, const AplArray *y,
+                                   AplArray *out) {
+  return eval_scalar_monad_ex(ctx, prim, y, NULL, out);
 }
 
 /* Dyalog dense scalar conformity: equal shapes, or either operand is a
@@ -382,10 +447,10 @@ static AplStatus eval_big_dyad(AplCtx *ctx, uint8_t prim, uint8_t rank,
                                const uint64_t *ext, const AplArray *x, bool xs,
                                const AplArray *y, bool ys, AplArray *out) {
   TRY(apl_alloc(ctx, APL_BIG, rank, ext, out));
-  AplBig **dst = out->owner ? (AplBig **)out->owner->data : NULL;
+  AplBig **dst = PTR_BIG(out);
   DO(out->count, {
-    AplBig *a = apl_read_big_at(x, xs ? x->origin : APL_OFF(x, i));
-    AplBig *b = apl_read_big_at(y, ys ? y->origin : APL_OFF(y, i));
+    AplBig *a = apl_read_big_at(x, APL_OFF_BCAST(x, xs, i));
+    AplBig *b = apl_read_big_at(y, APL_OFF_BCAST(y, ys, i));
     AplBig *r = NULL;
     switch (prim) {
     case APL_P_ADD: r = apl_big_add(a, b); break;
@@ -410,14 +475,90 @@ static AplStatus eval_big_dyad(AplCtx *ctx, uint8_t prim, uint8_t rank,
     if (!r) { apl_release(out); return apl_set_err(ctx, APL_ERR_LIMIT, "LIMIT ERROR: bignum overflow/OOM"); }
     dst[i] = r;
   });
+  return apl_squeeze(ctx, out);
+}
+
+static AplStatus eval_bigf_dyad(AplCtx *ctx, uint8_t prim, uint8_t rank,
+                                const uint64_t *ext, const AplArray *x, bool xs,
+                                const AplArray *y, bool ys, AplArray *out) {
+  uint32_t prec = ctx->bigf_prec;
+  TRY(apl_alloc(ctx, APL_BIGF, rank, ext, out));
+  AplBigFloat **dst = PTR_BIGF(out);
+  DO(out->count, {
+    AplBigFloat *a = apl_read_bigf_at(x, APL_OFF_BCAST(x, xs, i), prec);
+    AplBigFloat *b = apl_read_bigf_at(y, APL_OFF_BCAST(y, ys, i), prec);
+    AplBigFloat *r = NULL;
+    if (a && b) {
+      switch (prim) {
+      case APL_P_ADD: r = apl_bigf_add(a, b, prec); break;
+      case APL_P_SUB: r = apl_bigf_sub(a, b, prec); break;
+      case APL_P_MUL: r = apl_bigf_mul(a, b, prec); break;
+      case APL_P_DIV: r = apl_bigf_div(a, b, prec); break;
+      case APL_P_MIN: r = apl_bigf_cmp(a, b) <= 0 ? apl_bigf_retain(a) : apl_bigf_retain(b); break;
+      case APL_P_MAX: r = apl_bigf_cmp(a, b) >= 0 ? apl_bigf_retain(a) : apl_bigf_retain(b); break;
+      case APL_P_POW: {
+        double ev = apl_bigf_to_f64(b);
+        if (isfinite(ev) && floor(ev) == ev && fabs(ev) < 1e7) {
+          r = apl_bigf_pow_i64(a, (int64_t)ev, prec);
+        } else if (ev == 0.5 && !a->neg) {
+          r = apl_bigf_sqrt(a, prec);
+        }
+        break;
+      }
+      default: break;
+      }
+    }
+    apl_bigf_release(a); apl_bigf_release(b);
+    if (!r) { apl_release(out); return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: bigfloat dyadic op"); }
+    dst[i] = r;
+  });
   return APL_OK;
+}
+
+/* Exact division for bignums using Knuth Algorithm D: if EVERY element divides
+ * with remainder 0 (e.g. `(fact 50) ÷ (fact 48)`), returns exact APL_BIG
+ * (auto-squeezed to I64); otherwise returns exact-precision APL_BIGF (or F64
+ * if finite and auto_bignum is off). */
+static AplStatus eval_big_div(AplCtx *ctx, uint8_t rank, const uint64_t *ext,
+                              const AplArray *x, bool xs, const AplArray *y,
+                              bool ys, AplArray *out) {
+  TRY(apl_alloc(ctx, APL_BIG, rank, ext, out));
+  AplBig **dst = PTR_BIG(out);
+  bool all_exact = true;
+  DO(out->count, {
+    AplBig *a = apl_read_big_at(x, APL_OFF_BCAST(x, xs, i));
+    AplBig *b = apl_read_big_at(y, APL_OFF_BCAST(y, ys, i));
+    if (b->len == 0) {
+      bool az = (a->len == 0);
+      apl_big_release(a); apl_big_release(b);
+      if (az) { dst[i] = apl_big_from_i64(1); continue; } /* Dyalog 0 ÷ 0 = 1 */
+      apl_release(out);
+      return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: divide by zero");
+    }
+    AplBig *q = NULL, *r = NULL;
+    bool ok = apl_big_divmod(a, b, &q, &r);
+    apl_big_release(a); apl_big_release(b);
+    if (!ok) { apl_release(out); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL"); }
+    if (r->len != 0) {
+      apl_big_release(q); apl_big_release(r);
+      all_exact = false;
+      break;
+    }
+    apl_big_release(r);
+    dst[i] = q;
+  });
+  if (all_exact) return apl_squeeze(ctx, out);
+  apl_release(out);
+  return eval_bigf_dyad(ctx, APL_P_DIV, rank, ext, x, xs, y, ys, out);
 }
 
 static AplStatus read_scalar_elem(AplCtx *ctx, const AplArray *a, int64_t off,
                                   AplArray *out);
 
-static AplStatus eval_scalar_dyad(AplCtx *ctx, uint8_t prim, const AplArray *x,
-                                  const AplArray *y, AplArray *out) {
+static AplStatus eval_scalar_dyad_ex(AplCtx *ctx, uint8_t prim,
+                                     const AplArray *x, AplArray *reuse_x,
+                                     const AplArray *y, AplArray *reuse_y,
+                                     AplArray *out) {
   uint8_t rank = 0;
   uint64_t ext[APL_MAX_RANK];
   bool xs = false, ys = false;
@@ -474,26 +615,39 @@ static AplStatus eval_scalar_dyad(AplCtx *ctx, uint8_t prim, const AplArray *x,
       return APL_OK;
     }
     TRY(apl_alloc(ctx, APL_BOOL, rank, ext, out));
-    if ((x->elem == APL_BIG || y->elem == APL_BIG) &&
-        x->elem != APL_F64 && y->elem != APL_F64) {
+    if (x->elem == APL_BIGF || y->elem == APL_BIGF) {
+      uint32_t prec = ctx->bigf_prec;
       DO(out->count, {
-        AplBig *bx = apl_read_big_at(x, xs ? x->origin : APL_OFF(x, i));
-        AplBig *by = apl_read_big_at(y, ys ? y->origin : APL_OFF(y, i));
+        AplBigFloat *bx = apl_read_bigf_at(x, APL_OFF_BCAST(x, xs, i), prec);
+        AplBigFloat *by = apl_read_bigf_at(y, APL_OFF_BCAST(y, ys, i), prec);
+        bool eq = (bx && by) ? apl_bigf_ct_eq(bx, by, ctx->ct) : false;
+        int c = (bx && by) ? apl_bigf_cmp(bx, by) : 0;
+        apl_bigf_release(bx); apl_bigf_release(by);
+        bool b = (prim == APL_P_EQ) ? eq : (prim == APL_P_NE) ? !eq
+               : (prim == APL_P_LT) ? (c < 0 && !eq) : (prim == APL_P_LE) ? (c <= 0 || eq)
+               : (prim == APL_P_GT) ? (c > 0 && !eq) : (c >= 0 || eq);
+        PTR_BOOL(out)[i] = b ? 1u : 0u;
+      });
+    } else if ((x->elem == APL_BIG || y->elem == APL_BIG) &&
+               x->elem != APL_F64 && y->elem != APL_F64) {
+      DO(out->count, {
+        AplBig *bx = apl_read_big_at(x, APL_OFF_BCAST(x, xs, i));
+        AplBig *by = apl_read_big_at(y, APL_OFF_BCAST(y, ys, i));
         int c = apl_big_cmp(bx, by);
         apl_big_release(bx); apl_big_release(by);
         bool b = (prim == APL_P_LT) ? (c < 0) : (prim == APL_P_LE) ? (c <= 0)
                : (prim == APL_P_EQ) ? (c == 0) : (prim == APL_P_GE) ? (c >= 0)
                : (prim == APL_P_GT) ? (c > 0) : (c != 0);
-        out->owner->data[i] = b ? 1u : 0u;
+        PTR_BOOL(out)[i] = b ? 1u : 0u;
       });
     } else {
       bool use_f64 = (x->elem == APL_F64 || y->elem == APL_F64);
       DO(out->count, {
-        int64_t ox = xs ? x->origin : APL_OFF(x, i);
-        int64_t oy = ys ? y->origin : APL_OFF(y, i);
+        int64_t ox = APL_OFF_BCAST(x, xs, i);
+        int64_t oy = APL_OFF_BCAST(y, ys, i);
         bool b = use_f64 ? scalar_cmp_f64(prim, apl_read_f64_at(x, ox), apl_read_f64_at(y, oy), ctx->ct)
                          : scalar_cmp_i64(prim, apl_read_i64_at(x, ox), apl_read_i64_at(y, oy));
-        out->owner->data[i] = b ? 1u : 0u;
+        PTR_BOOL(out)[i] = b ? 1u : 0u;
       });
     }
     apl_update_i64_range(out);
@@ -522,37 +676,44 @@ static AplStatus eval_scalar_dyad(AplCtx *ctx, uint8_t prim, const AplArray *x,
   if (x->elem == APL_C128 || y->elem == APL_C128)
     return eval_c128_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
 
-  /* Exact arbitrary-precision integer arithmetic when either arg is APL_BIG
-   * (and neither is F64) or when integer `x ⋆ y` has a large non-negative exp. */
-  bool both_int = (x->elem == APL_BOOL || x->elem == APL_I64 || x->elem == APL_BIG) &&
-                  (y->elem == APL_BOOL || y->elem == APL_I64 || y->elem == APL_BIG);
-  if (both_int && (x->elem == APL_BIG || y->elem == APL_BIG) &&
-      (prim == APL_P_ADD || prim == APL_P_SUB || prim == APL_P_MUL ||
-       prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD ||
-       prim == APL_P_POW)) {
-    bool ok_pow = true;
-    if (prim == APL_P_POW) {
-      DO(out->count ? out->count : 1, {
-        if (i >= (ys ? 1 : y->count)) break;
-        AplBig *by = apl_read_big_at(y, ys ? y->origin : APL_OFF(y, i));
-        if (by->neg) ok_pow = false;
-        apl_big_release(by);
-        if (!ok_pow) break;
-      });
+  if (x->elem == APL_BIGF || y->elem == APL_BIGF)
+    return eval_bigf_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
+
+  /* Exact arbitrary-precision integer arithmetic when either arg is APL_BIG. */
+  bool both_int = IS_EXACT_INT(x->elem) && IS_EXACT_INT(y->elem);
+  if (both_int && (x->elem == APL_BIG || y->elem == APL_BIG)) {
+    if (prim == APL_P_DIV)
+      return eval_big_div(ctx, rank, ext, x, xs, y, ys, out);
+    if (prim == APL_P_ADD || prim == APL_P_SUB || prim == APL_P_MUL ||
+        prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD ||
+        prim == APL_P_POW) {
+      bool ok_pow = true;
+      if (prim == APL_P_POW) {
+        DO(ys ? 1 : y->count, {
+          AplBig *by = apl_read_big_at(y, APL_OFF_BCAST(y, ys, i));
+          if (by->neg) ok_pow = false;
+          apl_big_release(by);
+          if (!ok_pow) break;
+        });
+      }
+      if (ok_pow) return eval_big_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
     }
-    if (ok_pow) return eval_big_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
   }
+  /* Mixed APL_BIG with F64 promotes to high-precision APL_BIGF when auto_bignum is on. */
+  if (ctx->auto_bignum && (x->elem == APL_BIG || y->elem == APL_BIG) &&
+      (prim == APL_P_ADD || prim == APL_P_SUB || prim == APL_P_MUL ||
+       prim == APL_P_DIV || prim == APL_P_MIN || prim == APL_P_MAX))
+    return eval_bigf_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
 
   /* Integer power `I64 ⋆ non-negative I64` promotes to exact APL_BIG on overflow! */
   if (ctx->auto_bignum && prim == APL_P_POW &&
-      (x->elem == APL_BOOL || x->elem == APL_I64) &&
-      (y->elem == APL_BOOL || y->elem == APL_I64)) {
+      IS_INT(x->elem) && IS_INT(y->elem)) {
     bool all_nonneg_int = true, needs_big = false;
     uint64_t total = 1;
     DO(rank, total *= ext[i]);
     DO(total, {
-      int64_t vx = apl_read_i64_at(x, xs ? x->origin : APL_OFF(x, i));
-      int64_t vy = apl_read_i64_at(y, ys ? y->origin : APL_OFF(y, i));
+      int64_t vx = apl_read_i64_at(x, APL_OFF_BCAST(x, xs, i));
+      int64_t vy = apl_read_i64_at(y, APL_OFF_BCAST(y, ys, i));
       if (vy < 0) { all_nonneg_int = false; break; }
       if (vy > 62 && vx != 0 && vx != 1 && vx != -1) needs_big = true;
       else if (vy >= 2 && vx != 0 && vx != 1 && vx != -1) {
@@ -564,17 +725,36 @@ static AplStatus eval_scalar_dyad(AplCtx *ctx, uint8_t prim, const AplArray *x,
       return eval_big_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
   }
 
-  bool try_i64 = (x->elem == APL_BOOL || x->elem == APL_I64) &&
-                 (y->elem == APL_BOOL || y->elem == APL_I64) &&
+  bool try_i64 = IS_INT(x->elem) && IS_INT(y->elem) &&
                  (prim == APL_P_ADD || prim == APL_P_SUB || prim == APL_P_MUL ||
                   prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD);
   if (try_i64) {
-    TRY(apl_alloc(ctx, APL_I64, rank, ext, out));
+    /* Interval check: if bounds prove overflow-free, enable refcount-1 in-place reuse! */
+    bool proven_safe = (prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD);
+    if (!proven_safe && x->owner && y->owner && x->owner->range_known && y->owner->range_known) {
+      int64_t r0, r1, r2, r3;
+      int64_t xl = x->owner->lo, xh = x->owner->hi, yl = y->owner->lo, yh = y->owner->hi;
+      if (prim == APL_P_ADD)
+        proven_safe = !__builtin_add_overflow(xl, yl, &r0) && !__builtin_add_overflow(xh, yh, &r1);
+      else if (prim == APL_P_SUB)
+        proven_safe = !__builtin_sub_overflow(xl, yh, &r0) && !__builtin_sub_overflow(xh, yl, &r1);
+      else if (prim == APL_P_MUL)
+        proven_safe = !__builtin_mul_overflow(xl, yl, &r0) && !__builtin_mul_overflow(xl, yh, &r1) &&
+                      !__builtin_mul_overflow(xh, yl, &r2) && !__builtin_mul_overflow(xh, yh, &r3);
+    }
+    AplArray *rcand = NULL;
+    if (proven_safe) {
+      if (!xs && reuse_x && x->elem == APL_I64 && IS_OWNED(reuse_x)) rcand = reuse_x;
+      else if (!ys && reuse_y && y->elem == APL_I64 && IS_OWNED(reuse_y)) rcand = reuse_y;
+    }
+    bool reuse_xi = (rcand != NULL && rcand == reuse_x);
+    bool reuse_yi = (rcand != NULL && rcand == reuse_y);
+    TRY(apl_alloc_reuse(ctx, APL_I64, rank, ext, rcand, out));
     bool overflowed = false;
-    int64_t *dst = out->owner ? (int64_t *)out->owner->data : NULL;
+    int64_t *dst = PTR_I64(out);
     DO(out->count, {
-      int64_t vx = apl_read_i64_at(x, xs ? x->origin : APL_OFF(x, i));
-      int64_t vy = apl_read_i64_at(y, ys ? y->origin : APL_OFF(y, i));
+      int64_t vx = reuse_xi ? dst[i] : apl_read_i64_at(x, APL_OFF_BCAST(x, xs, i));
+      int64_t vy = reuse_yi ? dst[i] : apl_read_i64_at(y, APL_OFF_BCAST(y, ys, i));
       if (!checked_i64_dyad(prim, vx, vy, &dst[i])) {
         overflowed = true;
         break;
@@ -596,22 +776,55 @@ static AplStatus eval_scalar_dyad(AplCtx *ctx, uint8_t prim, const AplArray *x,
     uint64_t total = 1;
     DO(rank, total *= ext[i]);
     DO(total, {
-      double vx = apl_read_f64_at(x, xs ? x->origin : APL_OFF(x, i));
-      double vy = apl_read_f64_at(y, ys ? y->origin : APL_OFF(y, i));
+      double vx = apl_read_f64_at(x, APL_OFF_BCAST(x, xs, i));
+      double vy = apl_read_f64_at(y, APL_OFF_BCAST(y, ys, i));
       if (vx < 0.0 && floor(vy) != vy) { needs_c128 = true; break; }
     });
     if (needs_c128) return eval_c128_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
   }
 
-  TRY(apl_alloc(ctx, APL_F64, rank, ext, out));
-  double *dst = out->owner ? (double *)out->owner->data : NULL;
+  /* Refcount-1 in-place reuse on F64 when op cannot overflow to BIGF (min/max)
+   * or when auto_bignum is off; otherwise allocate from O(1) pool so F64->BIGF
+   * overflow promotion can replay cleanly from untouched inputs. */
+  bool f64_safe_inplace = (prim == APL_P_MIN || prim == APL_P_MAX || !ctx->auto_bignum);
+  AplArray *fcand = NULL;
+  if (f64_safe_inplace) {
+    if (!xs && reuse_x && x->elem == APL_F64 && IS_OWNED(reuse_x)) fcand = reuse_x;
+    else if (!ys && reuse_y && y->elem == APL_F64 && IS_OWNED(reuse_y)) fcand = reuse_y;
+  }
+  bool reuse_fx = (fcand != NULL && fcand == reuse_x);
+  bool reuse_fy = (fcand != NULL && fcand == reuse_y);
+  TRY(apl_alloc_reuse(ctx, APL_F64, rank, ext, fcand, out));
+  double *dst = PTR_F64(out);
+  bool f64_overflow = false;
   DO(out->count, {
-    double vx = apl_read_f64_at(x, xs ? x->origin : APL_OFF(x, i));
-    double vy = apl_read_f64_at(y, ys ? y->origin : APL_OFF(y, i));
+    double vx = reuse_fx ? dst[i] : apl_read_f64_at(x, APL_OFF_BCAST(x, xs, i));
+    double vy = reuse_fy ? dst[i] : apl_read_f64_at(y, APL_OFF_BCAST(y, ys, i));
     AplStatus st = scalar_dyad_f64(ctx, prim, vx, vy, &dst[i]);
-    if (st != APL_OK) { apl_release(out); return st; }
+    if (st != APL_OK) {
+      /* Promote finite-input F64 overflow (`1e308 * 10`, `2.0 ** 2000`) to BIGF! */
+      if (ctx->auto_bignum && isfinite(vx) && isfinite(vy) &&
+          !(prim == APL_P_DIV && vy == 0.0) &&
+          (prim == APL_P_ADD || prim == APL_P_SUB || prim == APL_P_MUL ||
+           prim == APL_P_DIV || prim == APL_P_POW)) {
+        f64_overflow = true;
+        break;
+      }
+      apl_release(out);
+      return st;
+    }
   });
+  if (f64_overflow) {
+    apl_release(out);
+    ctx->err[0] = 0;
+    return eval_bigf_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
+  }
   return APL_OK;
+}
+
+static AplStatus eval_scalar_dyad(AplCtx *ctx, uint8_t prim, const AplArray *x,
+                                  const AplArray *y, AplArray *out) {
+  return eval_scalar_dyad_ex(ctx, prim, x, NULL, y, NULL, out);
 }
 
 /* ---- Dyalog reduce (`f/`, `f⌿`) and scan (`f\`, `f⍀`) ---- */
@@ -641,20 +854,22 @@ static AplStatus reduce_identity(AplCtx *ctx, uint8_t prim, uint8_t elem,
 static AplStatus read_scalar_elem(AplCtx *ctx, const AplArray *a, int64_t off,
                                   AplArray *out) {
   if (a->elem == APL_BOX) {
-    const AplArray *inner = (const AplArray *)(a->owner->data + off);
-    *out = *inner;
+    *out = AT_BOX(a, off);
     apl_retain(out);
     return APL_OK;
   }
-  if (a->elem == APL_CHAR) {
-    uint32_t cp = 0; memcpy(&cp, a->owner->data + off, 4);
-    return apl_scalar_char(ctx, cp, out);
-  }
+  if (a->elem == APL_CHAR) return apl_scalar_char(ctx, AT_CHAR(a, off), out);
   if (a->elem == APL_C128) return apl_scalar_c128(ctx, apl_read_c128_at(a, off), out);
   if (a->elem == APL_BIG) {
     AplBig *b = apl_read_big_at(a, off);
     AplStatus st = apl_scalar_big(ctx, b, out);
     apl_big_release(b);
+    return st;
+  }
+  if (a->elem == APL_BIGF) {
+    AplBigFloat *bf = apl_read_bigf_at(a, off, ctx->bigf_prec);
+    AplStatus st = apl_scalar_bigf(ctx, bf, out);
+    apl_bigf_release(bf);
     return st;
   }
   if (a->elem == APL_F64) return apl_scalar_f64(ctx, apl_read_f64_at(a, off), out);
@@ -671,7 +886,7 @@ static AplStatus pack_elements_to_array(AplCtx *ctx, uint8_t rank,
                                         AplArray *out) {
   if (count == 0) return apl_alloc(ctx, APL_I64, rank, ext, out);
   bool all_simple_scalar = true, any_char = false, any_num = false;
-  bool any_c128 = false, any_f64 = false, any_big = false, any_i64 = false;
+  bool any_c128 = false, any_bigf = false, any_f64 = false, any_big = false, any_i64 = false;
   DO(count, {
     const AplArray *it = &items[i];
     if (it->rank != 0 || it->elem == APL_BOX) { all_simple_scalar = false; break; }
@@ -679,6 +894,7 @@ static AplStatus pack_elements_to_array(AplCtx *ctx, uint8_t rank,
     else {
       any_num = true;
       if (it->elem == APL_C128) any_c128 = true;
+      else if (it->elem == APL_BIGF) any_bigf = true;
       else if (it->elem == APL_F64) any_f64 = true;
       else if (it->elem == APL_BIG) any_big = true;
       else if (it->elem == APL_I64) any_i64 = true;
@@ -687,37 +903,31 @@ static AplStatus pack_elements_to_array(AplCtx *ctx, uint8_t rank,
   if (all_simple_scalar && !(any_char && any_num)) {
     uint8_t elem = any_char ? APL_CHAR
                  : any_c128 ? APL_C128
+                 : (any_bigf || (any_big && any_f64)) ? APL_BIGF
                  : any_f64  ? APL_F64
                  : any_big  ? APL_BIG
                  : any_i64  ? APL_I64 : APL_BOOL;
     TRY(apl_alloc(ctx, elem, rank, ext, out));
     DO(count, {
       const AplArray *it = &items[i];
-      if (elem == APL_CHAR) {
-        uint32_t cp = 0; memcpy(&cp, it->owner->data + it->origin, 4);
-        ((uint32_t *)out->owner->data)[i] = cp;
-      } else if (elem == APL_C128) {
-        ((AplC128 *)out->owner->data)[i] = apl_read_c128_at(it, it->origin);
-      } else if (elem == APL_F64) {
-        ((double *)out->owner->data)[i] = apl_read_f64_at(it, it->origin);
-      } else if (elem == APL_BIG) {
-        ((AplBig **)out->owner->data)[i] = apl_read_big_at(it, it->origin);
-      } else if (elem == APL_I64) {
-        ((int64_t *)out->owner->data)[i] = apl_read_i64_at(it, it->origin);
-      } else {
-        out->owner->data[i] = (uint8_t)apl_read_i64_at(it, it->origin);
-      }
+      if (elem == APL_CHAR)      PTR_CHAR(out)[i] = AT_CHAR(it, it->origin);
+      else if (elem == APL_C128) PTR_C128(out)[i] = apl_read_c128_at(it, it->origin);
+      else if (elem == APL_BIGF) PTR_BIGF(out)[i] = apl_read_bigf_at(it, it->origin, ctx->bigf_prec);
+      else if (elem == APL_F64)  PTR_F64(out)[i]  = apl_read_f64_at(it, it->origin);
+      else if (elem == APL_BIG)  PTR_BIG(out)[i]  = apl_read_big_at(it, it->origin);
+      else if (elem == APL_I64)  PTR_I64(out)[i]  = apl_read_i64_at(it, it->origin);
+      else                       PTR_BOOL(out)[i] = (uint8_t)apl_read_i64_at(it, it->origin);
     });
     apl_update_i64_range(out);
     return APL_OK;
   }
   TRY(apl_alloc(ctx, APL_BOX, rank, ext, out));
-  AplArray *dst = (AplArray *)out->owner->data;
+  AplArray *dst = PTR_BOX(out);
   DO(count, {
     dst[i] = items[i];
     apl_retain(&dst[i]);
   });
-  return APL_OK;
+  return apl_squeeze(ctx, out);
 }
 
 /* General Dyalog `f¨` (each): supports simple and nested/ragged arrays. */
@@ -1579,7 +1789,11 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
     AplArray y;
     AplStatus st = apl_eval_ref(ctx, ast, n->b, &y);
     if (st != APL_OK) return st;
-    st = apply_monad(ctx, ast, n->a, &y, out);
+    const AplNode *fn = &ast->nodes[n->a];
+    if (fn->kind == APL_N_PRIM && is_scalar_prim(fn->prim))
+      st = eval_scalar_monad_ex(ctx, fn->prim, &y, &y, out);
+    else
+      st = apply_monad(ctx, ast, n->a, &y, out);
     apl_release(&y);
     return st;
   }
@@ -1590,7 +1804,11 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
     if (st != APL_OK) return st;
     st = apl_eval_ref(ctx, ast, n->a, &x);
     if (st != APL_OK) { apl_release(&y); return st; }
-    st = apply_dyad(ctx, ast, n->b, &x, &y, out);
+    const AplNode *fn = &ast->nodes[n->b];
+    if (fn->kind == APL_N_PRIM && is_scalar_prim(fn->prim) && fn->prim != APL_P_NOT)
+      st = eval_scalar_dyad_ex(ctx, fn->prim, &x, &x, &y, &y, out);
+    else
+      st = apply_dyad(ctx, ast, n->b, &x, &y, out);
     apl_release(&x);
     apl_release(&y);
     return st;
@@ -1635,6 +1853,199 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
   }
 }
 
+/* ============================================================================
+ * Upfront Algebraic Type, Range, Bit-Width & Shape-Size Inference
+ * (Star ε(s) shape algebra + J/CBQN type-lattice join/narrowing)
+ *
+ * Runs O(AST) BEFORE executing a statement so the planner knows from the start:
+ *  1) Expected element type (`BOOL`/`I64`/`F64`/`BIG`/`BIGF`/`C128`/`CHAR`/`BOX`)
+ *  2) Whether exact integer bit-width exceeds 63 bits (`overflows_i64 -> BIG`)
+ *     or F64 magnitude exceeds DBL_MAX (`overflows_f64 -> BIGF`)
+ *  3) Estimated peak working-set bytes to pre-warm the O(1) size-class pool!
+ * ============================================================================ */
+
+static uint32_t i64_range_bits(int64_t lo, int64_t hi) {
+  uint64_t alo = lo < 0 ? (uint64_t)(-(lo + 1)) + 1u : (uint64_t)lo;
+  uint64_t ahi = hi < 0 ? (uint64_t)(-(hi + 1)) + 1u : (uint64_t)hi;
+  uint64_t m = MAX2(alo, ahi);
+  return m == 0 ? 1u : (64u - (uint32_t)__builtin_clzll(m));
+}
+
+static void infer_from_array(const AplArray *a, AplTypeFact *out) {
+  memset(out, 0, sizeof *out);
+  out->elem = a->elem;
+  out->known_elem = true;
+  out->known_shape = true;
+  out->rank = a->rank;
+  out->count = a->count;
+  out->est_bytes = a->count * apl_elem_size(a->elem);
+  if (a->elem == APL_BOOL) {
+    out->exact_range = true; out->lo = 0; out->hi = 1; out->max_bits = 1;
+  } else if (a->elem == APL_I64 && a->owner && a->owner->range_known) {
+    out->exact_range = true; out->lo = a->owner->lo; out->hi = a->owner->hi;
+    out->max_bits = i64_range_bits(out->lo, out->hi);
+  } else if (a->elem == APL_BIG) {
+    out->overflows_i64 = true;
+    out->max_bits = 128;
+    if (a->count > 0 && a->owner)
+      out->max_bits = MAX2(64u, apl_big_bitlen(AT_BIG(a, a->origin)));
+  } else if (a->elem == APL_BIGF) {
+    out->overflows_f64 = true;
+  }
+}
+
+void apl_infer_expr(const AplCtx *ctx, const AplAst *ast, AplExprId id,
+                    AplTypeFact *out) {
+  memset(out, 0, sizeof *out);
+  if (!id || id >= ast->len) return;
+  const AplNode *n = &ast->nodes[id];
+  switch (n->kind) {
+  case APL_N_LITERAL:
+    infer_from_array(&n->lit, out);
+    return;
+  case APL_N_VAR: {
+    AplBinding *b = apl_lookup_var(ctx, n->name, n->name_hash);
+    if (b && !b->is_func) infer_from_array(&b->val, out);
+    return;
+  }
+  case APL_N_ASSIGN:
+    if (!(n->flags & 1)) apl_infer_expr(ctx, ast, n->a, out);
+    return;
+  case APL_N_MONAD: {
+    AplTypeFact fy;
+    apl_infer_expr(ctx, ast, n->b, &fy);
+    const AplNode *fn = &ast->nodes[n->a];
+    if (fn->kind == APL_N_PRIM) {
+      uint8_t p = fn->prim;
+      if (p == APL_P_IOTA && fy.exact_range && fy.hi >= 0) {
+        out->known_elem = true; out->elem = APL_I64;
+        out->known_shape = true; out->rank = 1; out->count = (uint64_t)fy.hi;
+        out->exact_range = true; out->lo = ctx->io; out->hi = ctx->io + fy.hi - 1;
+        out->max_bits = i64_range_bits(out->lo, out->hi);
+        out->est_bytes = out->count * 8u;
+        return;
+      }
+      if (p == APL_P_POW && fy.known_elem && fy.exact_range && fy.hi > 709) {
+        *out = fy; out->elem = APL_BIGF; out->overflows_f64 = true;
+        out->est_bytes = fy.est_bytes * 2u;
+        return;
+      }
+      if (is_scalar_prim(p) && fy.known_elem) {
+        *out = fy;
+        if (p == APL_P_NOT) out->elem = APL_BOOL;
+        else if (p == APL_P_DIV || p == APL_P_POW || p == APL_P_LOG) {
+          if (fy.elem <= APL_F64) out->elem = APL_F64;
+        }
+        out->est_bytes = fy.est_bytes + (fy.known_shape ? fy.count * apl_elem_size(out->elem) : 0);
+        return;
+      }
+    }
+    if (fn->kind == APL_N_DERIVED1 &&
+        (fn->mod == APL_OP_REDUCE || fn->mod == APL_OP_REDUCE1) && fy.known_elem) {
+      *out = fy;
+      out->known_shape = fy.known_shape && fy.rank > 0;
+      if (out->known_shape) { out->rank = fy.rank - 1; out->count = fy.rank == 1 ? 1 : fy.count; }
+      return;
+    }
+    *out = fy;
+    return;
+  }
+  case APL_N_DYAD: {
+    AplTypeFact fx, fy;
+    apl_infer_expr(ctx, ast, n->a, &fx);
+    apl_infer_expr(ctx, ast, n->c, &fy);
+    const AplNode *fn = &ast->nodes[n->b];
+    uint64_t cnt = (fx.known_shape && fy.known_shape) ? MAX2(fx.count, fy.count) : 0;
+    uint8_t rk = (fx.known_shape && fy.known_shape) ? MAX2(fx.rank, fy.rank) : 0;
+    out->known_shape = fx.known_shape && fy.known_shape;
+    out->count = cnt; out->rank = rk;
+    out->est_bytes = fx.est_bytes + fy.est_bytes;
+    if (fn->kind == APL_N_PRIM && is_scalar_prim(fn->prim) && fx.known_elem && fy.known_elem) {
+      uint8_t p = fn->prim;
+      out->known_elem = true;
+      if (is_cmp_prim(p) || is_logic_prim(p)) {
+        out->elem = APL_BOOL;
+        out->exact_range = true; out->lo = 0; out->hi = 1; out->max_bits = 1;
+      } else if (fx.elem == APL_C128 || fy.elem == APL_C128) {
+        out->elem = APL_C128;
+      } else if (fx.elem == APL_BIGF || fy.elem == APL_BIGF ||
+                 fx.overflows_f64 || fy.overflows_f64) {
+        out->elem = APL_BIGF; out->overflows_f64 = true;
+      } else if (fx.elem == APL_BIG || fy.elem == APL_BIG ||
+                 fx.overflows_i64 || fy.overflows_i64) {
+        out->elem = (fx.elem == APL_F64 || fy.elem == APL_F64) ? APL_BIGF : APL_BIG;
+        out->overflows_i64 = (out->elem == APL_BIG);
+        out->overflows_f64 = (out->elem == APL_BIGF);
+      } else if (IS_INT(fx.elem) && IS_INT(fy.elem)) {
+        if (p == APL_P_POW && fx.exact_range && fy.exact_range && fy.lo >= 0) {
+          uint32_t base_b = fx.max_bits;
+          uint64_t est_b = (uint64_t)base_b * (uint64_t)fy.hi;
+          if (est_b >= 63u && (fx.lo < -1 || fx.hi > 1)) {
+            out->elem = ctx->auto_bignum ? APL_BIG : APL_F64;
+            out->overflows_i64 = ctx->auto_bignum;
+            out->max_bits = est_b > 524288u ? 524288u : (uint32_t)est_b;
+          } else {
+            out->elem = APL_F64;
+          }
+        } else if (p == APL_P_ADD || p == APL_P_SUB || p == APL_P_MUL) {
+          int64_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+          bool ov = false;
+          if (fx.exact_range && fy.exact_range) {
+            if (p == APL_P_ADD) {
+              ov = __builtin_add_overflow(fx.lo, fy.lo, &r0) || __builtin_add_overflow(fx.hi, fy.hi, &r1);
+              if (!ov) { out->exact_range = true; out->lo = r0; out->hi = r1; }
+            } else if (p == APL_P_SUB) {
+              ov = __builtin_sub_overflow(fx.lo, fy.hi, &r0) || __builtin_sub_overflow(fx.hi, fy.lo, &r1);
+              if (!ov) { out->exact_range = true; out->lo = r0; out->hi = r1; }
+            } else {
+              ov = __builtin_mul_overflow(fx.lo, fy.lo, &r0) || __builtin_mul_overflow(fx.lo, fy.hi, &r1) ||
+                   __builtin_mul_overflow(fx.hi, fy.lo, &r2) || __builtin_mul_overflow(fx.hi, fy.hi, &r3);
+              if (!ov) {
+                out->exact_range = true;
+                out->lo = MIN2(MIN2(r0, r1), MIN2(r2, r3));
+                out->hi = MAX2(MAX2(r0, r1), MAX2(r2, r3));
+              }
+            }
+            if (out->exact_range) out->max_bits = i64_range_bits(out->lo, out->hi);
+          }
+          if (ov && ctx->auto_bignum) {
+            out->elem = APL_BIG; out->overflows_i64 = true;
+            out->max_bits = (p == APL_P_MUL) ? (fx.max_bits + fy.max_bits) : (MAX2(fx.max_bits, fy.max_bits) + 1u);
+          } else {
+            out->elem = APL_I64;
+          }
+        } else if (p == APL_P_DIV || p == APL_P_LOG || p == APL_P_POW) {
+          out->elem = APL_F64;
+        } else {
+          out->elem = APL_I64;
+        }
+      } else {
+        out->elem = APL_F64;
+        /* Detect obvious F64 overflow upfront (e.g. `1e308 * 10`, `2.0 ** 2000`). */
+        if (ctx->auto_bignum && p == APL_P_POW && fy.exact_range && fy.hi > 1024 &&
+            fx.elem == APL_F64 && ast->nodes[n->a].kind == APL_N_LITERAL &&
+            ast->nodes[n->a].lit.count == 1 &&
+            fabs(apl_read_f64_at(&ast->nodes[n->a].lit, ast->nodes[n->a].lit.origin)) >= 2.0) {
+          out->elem = APL_BIGF; out->overflows_f64 = true;
+        } else if (ctx->auto_bignum && p == APL_P_MUL &&
+                   ast->nodes[n->a].kind == APL_N_LITERAL && ast->nodes[n->c].kind == APL_N_LITERAL &&
+                   ast->nodes[n->a].lit.count == 1 && ast->nodes[n->c].lit.count == 1) {
+          double va = apl_read_f64_at(&ast->nodes[n->a].lit, ast->nodes[n->a].lit.origin);
+          double vb = apl_read_f64_at(&ast->nodes[n->c].lit, ast->nodes[n->c].lit.origin);
+          if (isfinite(va) && isfinite(vb) && !isfinite(va * vb)) {
+            out->elem = APL_BIGF; out->overflows_f64 = true;
+          }
+        }
+      }
+      if (out->known_shape) out->est_bytes += out->count * apl_elem_size(out->elem);
+    }
+    return;
+  }
+  default:
+    return;
+  }
+}
+
 static AplStatus eval_single_stmt(AplCtx *ctx, const char *src, AplArray *out,
                                   bool *has_value) {
   if (has_value) *has_value = false;
@@ -1650,6 +2061,21 @@ static AplStatus eval_single_stmt(AplCtx *ctx, const char *src, AplArray *out,
     apl_ast_dispose(&ast);
     return st;
   }
+
+  /* Upfront per-line type, range, bit-width & memory-budget planning. */
+  AplExprId target_id = (rn->kind == APL_N_ASSIGN) ? rn->a : root;
+  AplTypeFact fact;
+  apl_infer_expr(ctx, &ast, target_id, &fact);
+  if (fact.est_bytes >= 256u) {
+    ctx->stats.planned_bytes += fact.est_bytes;
+    if (fact.known_shape && fact.count >= 64u)
+      apl_pool_prewarm(ctx, fact.count * apl_elem_size(fact.known_elem ? fact.elem : APL_F64), 2);
+  }
+  if (fact.overflows_i64 && ctx->auto_bignum) ctx->stats.inferred_big++;
+  if (fact.overflows_f64 && ctx->auto_bignum) ctx->stats.inferred_bigf++;
+  bool skip_jit = (fact.known_elem && fact.elem > APL_F64) ||
+                  fact.overflows_i64 || fact.overflows_f64;
+
   if (rn->kind == APL_N_ASSIGN && !(rn->flags & 1)) {
     AplArray val;
     bool handled = false;
@@ -1665,7 +2091,7 @@ static AplStatus eval_single_stmt(AplCtx *ctx, const char *src, AplArray *out,
         return st;
       }
     }
-    if (ctx->use_jit) {
+    if (ctx->use_jit && !skip_jit) {
       st = apl_try_eval_jit(ctx, &ast, rn->a, &val, &handled);
       if (handled && st == APL_OK) {
         st = apl_bind_array(ctx, rn->name, &val);
@@ -1695,7 +2121,7 @@ static AplStatus eval_single_stmt(AplCtx *ctx, const char *src, AplArray *out,
       return st;
     }
   }
-  if (ctx->use_jit) {
+  if (ctx->use_jit && !skip_jit) {
     st = apl_try_eval_jit(ctx, &ast, root, out, &handled);
     if (handled) {
       if (st == APL_OK && has_value) *has_value = true;

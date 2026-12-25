@@ -37,7 +37,8 @@ typedef enum {
   APL_C128 = 3, /* 16B: complex double {re, im} (e.g. 3J4) */
   APL_CHAR = 4, /* 4B: UTF-32 Unicode scalar value ('hello') */
   APL_BIG  = 5, /* 8B: refcounted AplBig* arbitrary-precision integer */
-  APL_BOX  = 6, /* sizeof(AplArray): nested/boxed array element (⊂, ragged ¨) */
+  APL_BIGF = 6, /* 8B: refcounted AplBigFloat* arbitrary-precision float */
+  APL_BOX  = 7, /* sizeof(AplArray): nested/boxed array element (⊂, ragged ¨) */
 } AplElem;
 
 typedef struct AplBig {
@@ -46,6 +47,20 @@ typedef struct AplBig {
   uint32_t len;   /* active base-2^32 limbs (0 == numeric zero) */
   uint32_t limbs[];
 } AplBig;
+
+/* Arbitrary-precision binary floating point: (-1)^neg * mant * 2^exp2.
+ * `mant` is normalized so its top bit aligns with `prec_bits`, or NULL/zero
+ * when value == 0. Promotes transparently on F64 overflow (1e308 * 10, *1000). */
+typedef struct AplBigFloat {
+  uint32_t refs;
+  uint8_t neg;
+  uint32_t prec;  /* mantissa precision in bits (default 256) */
+  int64_t exp2;   /* binary exponent applied to mant */
+  AplBig *mant;   /* non-negative exact integer mantissa (NULL == 0.0) */
+} AplBigFloat;
+
+typedef struct AplCtx AplCtx;
+typedef struct AirTierEntry AirTierEntry;
 
 typedef enum {
   APL_OK = 0,
@@ -61,17 +76,19 @@ typedef enum {
   APL_ERR_UNSUPPORTED,
 } AplStatus;
 
-/* Refcounted homogeneous payload buffer.
+/* Refcounted homogeneous payload buffer backed by AplCtx's size-class pool.
  * Storing lazy exact min/max bounds (`lo`, `hi`) on integer buffers lets the
  * AIR emitter prove I64 pointwise/reduction loops overflow-free without adding
- * per-element overflow branches inside hot loops. `nelems` tracks initialized
- * element slots so APL_BIG / APL_BOX buffers release owned children cleanly. */
+ * per-element overflow branches inside hot loops. When `refs` drops to 0,
+ * pooled buffers return straight to `pool_ctx->pool` (O(1), zero malloc/free). */
 typedef struct AplBuf {
   uint32_t refs;
   uint8_t elem;
   uint8_t range_known; /* 1 if lo..hi bounds every element in this buffer */
+  uint8_t pool_bucket; /* 0..APL_POOL_BUCKETS-1, or 0xFF if unpooled */
+  AplCtx *pool_ctx;    /* owning context pool (NULL if detached/unpooled) */
   size_t cap_bytes;
-  uint64_t nelems;     /* initialized elements (used by APL_BIG / APL_BOX free) */
+  uint64_t nelems;     /* initialized elements (used by BIG/BIGF/BOX release) */
   int64_t lo, hi;
   uint8_t data[];
 } AplBuf;
@@ -218,6 +235,7 @@ typedef struct {
   uint8_t key_bytes[96]; /* canonical structural key (never includes extents) */
   void *code_rx;
   size_t code_size;
+  AirTierEntry *tier_entry; /* non-NULL when compiled through AIR's T0/T1/T2 JIT */
   uint64_t calls;
   uint8_t kind;          /* 0=map, 1=reduce, 2=matmul, 3=scan, 4=compress */
 } AplKernelEntry;
@@ -232,11 +250,46 @@ typedef struct {
   uint64_t idiom_runs;
   uint64_t ref_fallbacks;
   uint64_t fused_ops;
+  uint64_t pool_hits;      /* O(1) recycled buffer allocations (zero malloc) */
+  uint64_t inplace_reuses; /* refcount-1 in-place buffer mutations */
+  uint64_t squeezes;       /* auto-unbox / narrowing squeezes (BOX->flat, BIG->I64) */
+  uint64_t inferred_big;   /* expressions statically routed to APL_BIG upfront */
+  uint64_t inferred_bigf;  /* expressions statically routed to APL_BIGF upfront */
+  uint64_t t0_compiles;    /* AIR Tier-0 baseline compiles */
+  uint64_t t1_promos;      /* AIR Tier-1 warm optimizing promotions */
+  uint64_t t2_promos;      /* AIR Tier-2 hot PGO/e-graph promotions */
+  uint64_t planned_bytes;  /* cumulative per-line working-set bytes predicted */
   double compile_ms;
 } AplStats;
 
+/* Upfront algebraic type, range, bit-width & shape-size inference fact
+ * (inspired by Star's ε(s) shape algebra + J/CBQN type lattice). */
+typedef struct {
+  uint8_t elem;         /* predicted AplElem (BOOL..BOX) */
+  bool known_elem;      /* true if element representation is statically known */
+  bool exact_range;     /* true if [lo, hi] bounds exact I64 output */
+  int64_t lo, hi;
+  uint32_t max_bits;    /* upper bound on integer magnitude bit-width */
+  bool overflows_i64;   /* statically predicted to exceed 63-bit signed integer */
+  bool overflows_f64;   /* statically predicted to exceed IEEE-754 DBL_MAX */
+  bool known_shape;     /* true if rank + total element count are known upfront */
+  uint8_t rank;
+  uint64_t count;
+  uint64_t est_bytes;   /* estimated peak working bytes for this subtree */
+} AplTypeFact;
+
+/* Flat power-of-2 size-class buffer recycling pool (64B .. 32MB, zero linked lists). */
+#define APL_POOL_MIN_SHIFT 6   /* 64 bytes */
+#define APL_POOL_BUCKETS   20  /* 2^6 (64B) .. 2^25 (32MB) */
+#define APL_POOL_SLOTS     8
+
+typedef struct {
+  AplBuf *slots[APL_POOL_BUCKETS][APL_POOL_SLOTS];
+  uint8_t count[APL_POOL_BUCKETS];
+} AplBufPool;
+
 #define APL_BLOOM_WORDS 64
-#define APL_MAX_DFN_DEPTH 64
+#define APL_MAX_DFN_DEPTH 256
 #define APL_MAX_DFN_LOCALS 16
 
 typedef struct {
@@ -272,14 +325,19 @@ typedef struct AplCtx {
   uint32_t dfn_depth;
   bool dfn_returned;
 
+  /* Flat power-of-2 buffer pool for zero-malloc per-line & loop reuse. */
+  AplBufPool pool;
+
   /* Language & codegen policy. */
   int io;                /* ⎕IO index origin: 0 (default) or 1 */
   double ct;             /* ⎕CT comparison tolerance: 1e-14 (Dyalog default), 0 = exact */
+  uint32_t bigf_prec;    /* BigFloat mantissa precision in bits (default 256) */
   bool fast_math;        /* opt-in wrapping I64 & skip post-kernel finiteness checks */
   bool strict_fp_fold;   /* opt-in strict scalar right-fold FP reductions (default: false = Dyalog SIMD) */
-  bool auto_bignum;      /* auto-promote overflowing I64 -> exact AplBig (default: true) */
+  bool auto_bignum;      /* auto-promote overflowing I64->BIG and F64->BIGF (default: true) */
   bool dyalog_promote;   /* fallback: promote I64 overflow to F64 when auto_bignum=false */
   bool use_jit;          /* enable AIR JIT fusion (1 default, 0 for ref oracle) */
+  bool use_tiered_jit;   /* use AIR's multi-tier T0->T1->T2 JIT (1 default) */
   bool use_idioms;       /* enable APLcart/Dyalog idiom rewrites (1 default) */
   bool force_jit;        /* bypass tiny-array threshold (for differential tests) */
   uint64_t jit_min_elems;/* threshold above which JIT compiles (default 64) */
@@ -293,19 +351,27 @@ void apl_ctx_init(AplCtx *ctx);
 void apl_ctx_dispose(AplCtx *ctx);
 AplStatus apl_set_err(AplCtx *ctx, AplStatus st, const char *fmt, ...);
 
-/* Array runtime (array.c) */
+/* Array runtime & memory pool (array.c) */
 size_t apl_elem_size(uint8_t elem);
+const char *apl_elem_name(uint8_t elem);
 AplArray apl_empty_array(void);
 void apl_retain(AplArray *a);
 void apl_release(AplArray *a);
+void apl_pool_prewarm(AplCtx *ctx, size_t bytes, uint8_t slots);
+void apl_pool_drain(AplCtx *ctx);
 AplStatus apl_alloc(AplCtx *ctx, uint8_t elem, uint8_t rank,
                     const uint64_t *extent, AplArray *out);
+AplStatus apl_alloc_reuse(AplCtx *ctx, uint8_t elem, uint8_t rank,
+                          const uint64_t *extent, AplArray *reuse_cand,
+                          AplArray *out);
+AplStatus apl_squeeze(AplCtx *ctx, AplArray *a);
 AplStatus apl_scalar_bool(AplCtx *ctx, uint8_t v, AplArray *out);
 AplStatus apl_scalar_i64(AplCtx *ctx, int64_t v, AplArray *out);
 AplStatus apl_scalar_f64(AplCtx *ctx, double v, AplArray *out);
 AplStatus apl_scalar_c128(AplCtx *ctx, AplC128 v, AplArray *out);
 AplStatus apl_scalar_char(AplCtx *ctx, uint32_t cp, AplArray *out);
 AplStatus apl_scalar_big(AplCtx *ctx, AplBig *b, AplArray *out);
+AplStatus apl_scalar_bigf(AplCtx *ctx, AplBigFloat *bf, AplArray *out);
 AplStatus apl_clone_contiguous(AplCtx *ctx, const AplArray *in, AplArray *out);
 AplStatus apl_promote_elem(AplCtx *ctx, const AplArray *in, uint8_t target_elem,
                            AplArray *out);
@@ -315,13 +381,14 @@ double apl_read_f64_at(const AplArray *a, int64_t byte_off);
 int64_t apl_read_i64_at(const AplArray *a, int64_t byte_off);
 AplC128 apl_read_c128_at(const AplArray *a, int64_t byte_off);
 AplBig *apl_read_big_at(const AplArray *a, int64_t byte_off);
+AplBigFloat *apl_read_bigf_at(const AplArray *a, int64_t byte_off, uint32_t prec);
 bool apl_is_same_shape(const AplArray *a, const AplArray *b);
 bool apl_arrays_equal(const AplArray *a, const AplArray *b, double tol);
 bool apl_arrays_match(const AplArray *a, const AplArray *b, double ct);
 int64_t apl_array_depth(const AplArray *a);
 void apl_print(FILE *out, const AplArray *a);
 
-/* Zero-dependency arbitrary-precision bignum engine (bignum.c) */
+/* Zero-dependency arbitrary-precision bignum & bigfloat engine (bignum.c) */
 AplBig *apl_big_retain(AplBig *b);
 void apl_big_release(AplBig *b);
 AplBig *apl_big_from_u64(uint64_t v);
@@ -329,6 +396,7 @@ AplBig *apl_big_from_i64(int64_t v);
 AplBig *apl_big_from_dec(const char *digits, size_t n, bool neg);
 AplBig *apl_big_neg(const AplBig *a);
 AplBig *apl_big_abs(const AplBig *a);
+uint32_t apl_big_bitlen(const AplBig *a);
 int apl_big_cmp(const AplBig *a, const AplBig *b);
 double apl_big_to_f64(const AplBig *b);
 bool apl_big_to_i64(const AplBig *b, int64_t *out);
@@ -336,9 +404,34 @@ uint64_t apl_big_hash(const AplBig *b);
 AplBig *apl_big_add(const AplBig *a, const AplBig *b);
 AplBig *apl_big_sub(const AplBig *a, const AplBig *b);
 AplBig *apl_big_mul(const AplBig *a, const AplBig *b);
+bool apl_big_divmod(const AplBig *num, const AplBig *den,
+                    AplBig **q_out, AplBig **r_out);
 AplBig *apl_big_pow_u64(const AplBig *base, uint64_t exp);
 AplBig *apl_big_mod_euclid(const AplBig *d, const AplBig *x);
 void apl_big_print(FILE *out, const AplBig *b);
+
+AplBigFloat *apl_bigf_retain(AplBigFloat *bf);
+void apl_bigf_release(AplBigFloat *bf);
+AplBigFloat *apl_bigf_from_f64(double v, uint32_t prec);
+AplBigFloat *apl_bigf_from_big(const AplBig *b, uint32_t prec);
+AplBigFloat *apl_bigf_neg(const AplBigFloat *a);
+AplBigFloat *apl_bigf_abs(const AplBigFloat *a);
+int apl_bigf_cmp(const AplBigFloat *a, const AplBigFloat *b);
+bool apl_bigf_ct_eq(const AplBigFloat *a, const AplBigFloat *b, double ct);
+double apl_bigf_to_f64(const AplBigFloat *bf);
+uint64_t apl_bigf_hash(const AplBigFloat *bf);
+AplBigFloat *apl_bigf_add(const AplBigFloat *a, const AplBigFloat *b, uint32_t prec);
+AplBigFloat *apl_bigf_sub(const AplBigFloat *a, const AplBigFloat *b, uint32_t prec);
+AplBigFloat *apl_bigf_mul(const AplBigFloat *a, const AplBigFloat *b, uint32_t prec);
+AplBigFloat *apl_bigf_div(const AplBigFloat *a, const AplBigFloat *b, uint32_t prec);
+AplBigFloat *apl_bigf_pow_i64(const AplBigFloat *base, int64_t exp, uint32_t prec);
+AplBigFloat *apl_bigf_exp_f64(double x, uint32_t prec);
+AplBigFloat *apl_bigf_sqrt(const AplBigFloat *a, uint32_t prec);
+void apl_bigf_print(FILE *out, const AplBigFloat *bf);
+
+/* Upfront type, range, bit-width & memory-budget inference (eval.c) */
+void apl_infer_expr(const AplCtx *ctx, const AplAst *ast, AplExprId id,
+                    AplTypeFact *out);
 
 /* Workspace bindings (array.c) */
 uint32_t apl_hash_name(const char *s);

@@ -16,9 +16,13 @@
 
 static void print_stats(const AplCtx *ctx) {
   fprintf(stderr,
-          "[airpl] jit_compiles=%llu cache_hits=%llu jit_runs=%llu "
-          "simd_runs=%llu rank_runs=%llu idiom_runs=%llu ref_fallbacks=%llu fused_ops=%llu compile_ms=%.2f\n",
+          "[airpl] jit=%llu(t0=%llu t1=%llu t2=%llu) hits=%llu runs=%llu simd=%llu "
+          "rank=%llu idioms=%llu ref=%llu fused=%llu pool=%llu inplace=%llu squeeze=%llu "
+          "inf_big=%llu inf_bigf=%llu plan=%lluB compile=%.2fms\n",
           (unsigned long long)ctx->stats.jit_compiles,
+          (unsigned long long)ctx->stats.t0_compiles,
+          (unsigned long long)ctx->stats.t1_promos,
+          (unsigned long long)ctx->stats.t2_promos,
           (unsigned long long)ctx->stats.jit_cache_hits,
           (unsigned long long)ctx->stats.jit_runs,
           (unsigned long long)ctx->stats.simd_runs,
@@ -26,6 +30,12 @@ static void print_stats(const AplCtx *ctx) {
           (unsigned long long)ctx->stats.idiom_runs,
           (unsigned long long)ctx->stats.ref_fallbacks,
           (unsigned long long)ctx->stats.fused_ops,
+          (unsigned long long)ctx->stats.pool_hits,
+          (unsigned long long)ctx->stats.inplace_reuses,
+          (unsigned long long)ctx->stats.squeezes,
+          (unsigned long long)ctx->stats.inferred_big,
+          (unsigned long long)ctx->stats.inferred_bigf,
+          (unsigned long long)ctx->stats.planned_bytes,
           ctx->stats.compile_ms);
 }
 
@@ -73,10 +83,40 @@ static bool handle_meta(AplCtx *ctx, const char *line) {
   } else if (!strncmp(line, "]bignum", 7)) {
     ctx->auto_bignum = !ctx->auto_bignum;
     printf("auto_bignum: %s\n", ctx->auto_bignum ? "on" : "off");
+  } else if (!strncmp(line, "]prec", 5)) {
+    const char *p = line + 5;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p) {
+      unsigned long v = strtoul(p, NULL, 10);
+      ctx->bigf_prec = v < 64u ? 64u : (v > 4096u ? 4096u : (uint32_t)v);
+    }
+    printf("bigfloat precision: %u bits (~%u decimal digits)\n",
+           ctx->bigf_prec, (unsigned)(ctx->bigf_prec * 0.30103));
+  } else if (!strncmp(line, "]tiered", 7)) {
+    ctx->use_tiered_jit = !ctx->use_tiered_jit;
+    printf("tiered_jit: %s\n", ctx->use_tiered_jit ? "on (AIR T0->T1->T2)" : "off (single-tier)");
+  } else if (!strncmp(line, "]type", 5)) {
+    const char *p = line + 5;
+    while (*p == ' ' || *p == '\t') ++p;
+    AplAst ast; AplExprId root = 0;
+    if (apl_parse(ctx, p, &ast, &root) == APL_OK && root) {
+      AplTypeFact f;
+      apl_infer_expr(ctx, &ast, root, &f);
+      printf("inferred: elem=%s rank=%u count=%llu range=%s[%lld..%lld] bits=%u ov_i64=%d ov_f64=%d est=%lluB\n",
+             f.known_elem ? apl_elem_name(f.elem) : "dyn",
+             f.rank, (unsigned long long)f.count,
+             f.exact_range ? "" : "~",
+             (long long)f.lo, (long long)f.hi,
+             f.max_bits, f.overflows_i64 ? 1 : 0, f.overflows_f64 ? 1 : 0,
+             (unsigned long long)f.est_bytes);
+      apl_ast_dispose(&ast);
+    } else {
+      printf("parse error: %s\n", ctx->err);
+    }
   } else if (!strncmp(line, "]stats", 6)) {
     print_stats(ctx);
   } else {
-    puts("commands: ]help ]fast ]strict ]strict-fp ]idioms ]jit ]ref ]io 0|1 ]ct <val> ]bignum ]autoconv ]stats");
+    puts("commands: ]help ]fast ]strict ]strict-fp ]idioms ]jit ]tiered ]ref ]io 0|1 ]ct <v> ]bignum ]prec <bits> ]type <expr> ]autoconv ]stats");
   }
   return true;
 }
@@ -116,10 +156,14 @@ int main(int argc, char **argv) {
       double v = strtod(argv[i] + 5, NULL);
       ctx.ct = v < 0.0 ? 0.0 : v;
     } else if (!strcmp(argv[i], "--no-bignum")) ctx.auto_bignum = false;
-    else if (!strcmp(argv[i], "--stats")) show_stats = true;
+    else if (!strcmp(argv[i], "--no-tiered")) ctx.use_tiered_jit = false;
+    else if (!strncmp(argv[i], "--prec=", 7)) {
+      unsigned long v = strtoul(argv[i] + 7, NULL, 10);
+      ctx.bigf_prec = v < 64u ? 64u : (v > 4096u ? 4096u : (uint32_t)v);
+    } else if (!strcmp(argv[i], "--stats")) show_stats = true;
     else if (!strcmp(argv[i], "-e") && i + 1 < argc) expr = argv[++i];
     else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-      puts("usage: airpl [--fast|--strict-fp] [--no-idioms] [--ref] [--io=0|1] [--ct=<val>] [--no-bignum] [--stats] [-e expr | file]");
+      puts("usage: airpl [--fast|--strict-fp] [--no-idioms] [--no-tiered] [--ref] [--io=0|1] [--ct=<val>] [--no-bignum] [--prec=<bits>] [--stats] [-e expr | file]");
       apl_ctx_dispose(&ctx);
       return 0;
     } else {

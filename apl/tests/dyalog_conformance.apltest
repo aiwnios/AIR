@@ -271,3 +271,17 @@ expect: ('cat' 'dog' 'fox') ⍳ (⊂ 'dog') == 1
 expect: ('cat' 'dog' 'fox') ⍳ (⊂ 'owl') == 3
 expect: (⊃ ,/ (1 2) (3 4 5)) ≡ 1 2 3 4 5 == 1
 expect: (⌽ (1 2) (3 4 5)) ≡ (3 4 5) (1 2) == 1
+
+# ---- 15. Karatsuba, Knuth Alg D, Auto-Squeeze & Arbitrary-Precision BigFloat ----
+expect: (fact 50) ÷ (fact 48) == 2450
+expect: (fact 100) ÷ (fact 98) == 9900
+expect: (2 ⋆ 100) | (7 + 2 ⋆ 200) == 7
+expect: (2 ⋆ 1000) × (2 ⋆ 1000) == 2 ⋆ 2000
+expect: (2 ⋆ 100) - (2 ⋆ 100) - 5 == 5
+expect: (1e308 × 10) ÷ 1e308 == 10.0
+expect: (1e308 × 10) > 1e308 == 1
+expect: (1e308 × 10) = (10 × 1e308) == 1
+expect: (⋆ 1000) ÷ (⋆ 999) == 2.718281828459045
+expect: (2.0 ⋆ 2000) ÷ (2.0 ⋆ 1998) == 4.0
+expect: (((1e308 × 10) ⋆ 0.5) × ((1e308 × 10) ⋆ 0.5)) = (1e308 × 10) == 1
+expect: ⊃¨ (⊂ 1) (⊂ 2) (⊂ 3) == 1 2 3

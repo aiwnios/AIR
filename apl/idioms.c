@@ -96,22 +96,22 @@ static AplStatus apl_idiom_sort(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
   uint64_t n = out->count;
   if (n >= 2) {
     if (out->elem == APL_F64) {
-      double *p = (double *)out->owner->data;
+      double *p = PTR_F64(out);
       if (desc) apl_dir_sort_f64_desc(p, (size_t)n);
       else apl_dir_sort_f64_asc(p, (size_t)n);
     } else if (out->elem == APL_I64) {
-      int64_t *p = (int64_t *)out->owner->data;
+      int64_t *p = PTR_I64(out);
       if (desc) apl_dir_sort_i64_desc(p, (size_t)n);
       else apl_dir_sort_i64_asc(p, (size_t)n);
     } else if (out->elem == APL_CHAR) {
-      uint32_t *p = (uint32_t *)out->owner->data;
+      uint32_t *p = PTR_CHAR(out);
       if (desc) apl_dir_sort_u32_desc(p, (size_t)n);
       else apl_dir_sort_u32_asc(p, (size_t)n);
     } else {
       /* Canonical bool vector: O(n) counting sort! */
-      uint8_t *p = out->owner->data;
+      uint8_t *p = PTR_BOOL(out);
       uint64_t ones = 0;
-      for (uint64_t i = 0; i < n; ++i) ones += p[i];
+      DO(n, ones += p[i]);
       uint64_t zeros = n - ones;
       if (desc) {
         memset(p, 1, (size_t)ones);
@@ -142,22 +142,22 @@ static AplStatus apl_idiom_argext(AplCtx *ctx, const AplAst *ast, AplExprId x_id
   uint64_t best = 0;
   if (x.elem == APL_F64) {
     double bv = apl_read_f64_at(&x, x.origin);
-    for (uint64_t i = 1; i < x.count; ++i) {
-      double v = apl_read_f64_at(&x, (int64_t)apl_linear_to_offset(&x, i));
+    DO_RANGE(i, 1, x.count, {
+      double v = apl_read_f64_at(&x, APL_OFF(&x, i));
       if (is_max ? (v > bv) : (v < bv)) { bv = v; best = i; }
-    }
+    });
   } else if (x.elem == APL_CHAR) {
-    uint32_t bv = *(const uint32_t *)(x.owner->data + x.origin);
-    for (uint64_t i = 1; i < x.count; ++i) {
-      uint32_t v = *(const uint32_t *)(x.owner->data + apl_linear_to_offset(&x, i));
+    uint32_t bv = AT_CHAR(&x, x.origin);
+    DO_RANGE(i, 1, x.count, {
+      uint32_t v = AT_CHAR(&x, APL_OFF(&x, i));
       if (is_max ? (v > bv) : (v < bv)) { bv = v; best = i; }
-    }
+    });
   } else {
     int64_t bv = apl_read_i64_at(&x, x.origin);
-    for (uint64_t i = 1; i < x.count; ++i) {
-      int64_t v = apl_read_i64_at(&x, (int64_t)apl_linear_to_offset(&x, i));
+    DO_RANGE(i, 1, x.count, {
+      int64_t v = apl_read_i64_at(&x, APL_OFF(&x, i));
       if (is_max ? (v > bv) : (v < bv)) { bv = v; best = i; }
-    }
+    });
   }
   apl_release(&x);
   st = apl_scalar_i64(ctx, (int64_t)best + ctx->io, out);
@@ -482,14 +482,14 @@ static AplStatus apl_idiom_quant_cmp(AplCtx *ctx, const AplAst *ast, bool is_all
   uint64_t n = (x.rank == 1) ? x.extent[0] : y.extent[0];
   bool res = is_all;
   bool use_f64 = (x.elem == APL_F64 || y.elem == APL_F64);
-  for (uint64_t i = 0; i < n; ++i) {
-    int64_t ox = xs ? x.origin : (int64_t)apl_linear_to_offset(&x, i);
-    int64_t oy = ys ? y.origin : (int64_t)apl_linear_to_offset(&y, i);
+  DO(n, {
+    int64_t ox = APL_OFF_BCAST(&x, xs, i);
+    int64_t oy = APL_OFF_BCAST(&y, ys, i);
     bool c = use_f64 ? idiom_cmp_f64_ct(cmp_prim, apl_read_f64_at(&x, ox), apl_read_f64_at(&y, oy), ctx->ct)
                      : idiom_cmp_i64(cmp_prim, apl_read_i64_at(&x, ox), apl_read_i64_at(&y, oy));
     if (is_all && !c) { res = false; break; }
     if (!is_all && c) { res = true; break; }
-  }
+  });
   apl_release(&x);
   apl_release(&y);
   st = apl_scalar_bool(ctx, res ? 1u : 0u, out);

@@ -25,6 +25,7 @@
 #endif
 #include "apl.h"
 #include "air/cpu.h"
+#include "air/tier.h"
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
@@ -138,12 +139,69 @@ static void *publish_rx_code(const uint8_t *bytes, size_t size, size_t *mapped_s
   return mem;
 }
 
+typedef struct {
+  void *ptr;
+  size_t size;
+} AplTierAlloc;
+
+static size_t apl_page_round(size_t sz) {
+  size_t ps = 4096;
+  return sz ? ((sz + ps - 1) & ~(ps - 1)) : ps;
+}
+
+static void *apl_tier_alloc_code(void *vctx, size_t size, size_t align,
+                                 uint8_t **rw_out, void **exec_out) {
+  (void)vctx; (void)align;
+  size_t map_sz = apl_page_round(size);
+  void *mem = mmap(NULL, map_sz, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mem == MAP_FAILED) return NULL;
+  AplTierAlloc *h = (AplTierAlloc *)malloc(sizeof *h);
+  if (!h) { munmap(mem, map_sz); return NULL; }
+  h->ptr = mem;
+  h->size = map_sz;
+  *rw_out = (uint8_t *)mem;
+  *exec_out = mem;
+  return h;
+}
+
+static void apl_tier_free_code(void *vctx, void *handle) {
+  (void)vctx;
+  AplTierAlloc *h = (AplTierAlloc *)handle;
+  if (!h) return;
+  munmap(h->ptr, h->size);
+  free(h);
+}
+
+static void apl_tier_flush_code(void *vctx, uint8_t *rw, void *exec, size_t size) {
+  (void)vctx;
+  size_t map_sz = apl_page_round(size);
+  (void)mprotect(rw, map_sz, PROT_READ | PROT_EXEC);
+#if defined(__aarch64__) || defined(__riscv)
+  __builtin___clear_cache((char *)exec, (char *)exec + size);
+#else
+  (void)exec;
+#endif
+}
+
+static void apl_tier_on_promote(void *vctx, const char *name, uint8_t from_tier,
+                                uint8_t to_tier, void *exec,
+                                const AirTierPromoteStats *stats) {
+  (void)name; (void)from_tier; (void)exec; (void)stats;
+  AplCtx *ctx = (AplCtx *)vctx;
+  if (!ctx) return;
+  if (to_tier == 1) ctx->stats.t1_promos++;
+  else if (to_tier >= 2) ctx->stats.t2_promos++;
+}
+
 void apl_jit_cache_dispose(AplCtx *ctx) {
   if (!ctx || !ctx->kernels) return;
-  for (uint32_t i = 0; i < ctx->kernel_cap; ++i) {
-    if (ctx->kernels[i].code_rx)
+  DO(ctx->kernel_cap, {
+    if (ctx->kernels[i].tier_entry)
+      air_tier_entry_free(ctx->kernels[i].tier_entry);
+    else if (ctx->kernels[i].code_rx)
       munmap(ctx->kernels[i].code_rx, ctx->kernels[i].code_size);
-  }
+  });
   free(ctx->kernels);
   ctx->kernels = NULL;
   ctx->kernel_cap = 0;
@@ -185,7 +243,8 @@ static void cache_grow(AplCtx *ctx) {
 }
 
 static void cache_insert(AplCtx *ctx, const uint8_t *key, uint32_t klen,
-                         uint64_t khash, void *rx, size_t rx_sz, uint8_t kind) {
+                         uint64_t khash, void *rx, size_t rx_sz,
+                         AirTierEntry *te, uint8_t kind) {
   if (!ctx->kernel_cap || ctx->kernel_len * 10 >= ctx->kernel_cap * 6)
     cache_grow(ctx);
   if (!ctx->kernel_cap || klen > sizeof(ctx->kernels[0].key_bytes)) return;
@@ -199,6 +258,7 @@ static void cache_insert(AplCtx *ctx, const uint8_t *key, uint32_t klen,
   memcpy(e->key_bytes, key, klen);
   e->code_rx = rx;
   e->code_size = rx_sz;
+  e->tier_entry = te;
   e->calls = 1;
   e->kind = kind;
   ctx->kernel_len++;
@@ -815,13 +875,53 @@ typedef int64_t (*AplKernelFn)(void *dst, const void *const *ptrs,
                                const int64_t *strides, uint64_t n,
                                uint64_t m, uint64_t k);
 
-static AplKernelFn compile_and_cache(AplCtx *ctx, AirBuilder *ab,
-                                     const uint8_t *key, uint32_t klen,
-                                     uint64_t khash, uint8_t kkind) {
+static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
+                                        const uint8_t *key, uint32_t klen,
+                                        uint64_t khash, uint8_t kkind,
+                                        uint64_t work_elems) {
   double t0 = now_ms();
-  AirMachineCode mc = {0};
+  AirTarget tgt = host_air_target();
   AirCompileError err = {0};
-  int ok = air_compile_detailed(host_air_target(), &ab->f, &mc, NULL, &err);
+
+  /* Tap directly into AIR's multi-tier JIT (T0 baseline -> T1 fast sched + SSA
+   * -> T2 hot PGO + e-graph). Small kernels start at ultra-fast T0 and promote
+   * on countdown; large workloads (>= 4096 elems) promote straight to T2! */
+  if (ctx->use_tiered_jit && air_tier_supported(tgt)) {
+    AirTierHost host;
+    air_tier_host_init(&host);
+    air_tier_host_set_ctx(&host, ctx);
+    air_tier_host_set_alloc_code(&host, apl_tier_alloc_code);
+    air_tier_host_set_free_code(&host, apl_tier_free_code);
+    air_tier_host_set_flush_code(&host, apl_tier_flush_code);
+    air_tier_host_set_on_promote(&host, apl_tier_on_promote);
+
+    AirTierConfig cfg;
+    air_tier_config_init(&cfg);
+    air_tier_config_set_t0_threshold(&cfg, 2);
+    air_tier_config_set_t1_threshold(&cfg, 6);
+    air_tier_config_set_direct_patch(&cfg, 1);
+    /* Disable VPlan inside pre-vectorized APL kernels (which already emit
+     * direct register-SSA AIR_V128 loops) to keep T1/T2 compile ultra-fast. */
+    air_tier_config_set_vectorize_loops(&cfg, -1);
+
+    AirTierEntry *te = air_tier_compile_ex(tgt, &ab->f, NULL, 0,
+                                           &cfg, sizeof cfg, &host, sizeof host,
+                                           &err);
+    if (te) {
+      ctx->stats.t0_compiles++;
+      if (work_elems >= 4096u) {
+        (void)air_tier_promote(te, 2);
+      }
+      void *entry = air_tier_entry_code(te);
+      ctx->stats.compile_ms += now_ms() - t0;
+      ctx->stats.jit_compiles++;
+      cache_insert(ctx, key, klen, khash, entry, 0, te, kkind);
+      return (AplKernelFn)(uintptr_t)entry;
+    }
+  }
+
+  AirMachineCode mc = {0};
+  int ok = air_compile_detailed(tgt, &ab->f, &mc, NULL, &err);
   ctx->stats.compile_ms += now_ms() - t0;
   if (!ok || !mc.bytes || !mc.size) {
     free(mc.bytes);
@@ -832,8 +932,26 @@ static AplKernelFn compile_and_cache(AplCtx *ctx, AirBuilder *ab,
   free(mc.bytes);
   if (!rx) return NULL;
   ctx->stats.jit_compiles++;
-  cache_insert(ctx, key, klen, khash, rx, rx_sz, kkind);
+  cache_insert(ctx, key, klen, khash, rx, rx_sz, NULL, kkind);
   return (AplKernelFn)(uintptr_t)rx;
+}
+
+static inline AplKernelFn cache_hit_fn(AplCtx *ctx, AplKernelEntry *ce,
+                                       uint64_t work_elems) {
+  ce->calls++;
+  ctx->stats.jit_cache_hits++;
+  if (ce->tier_entry) {
+    if (work_elems >= 4096u && air_tier_entry_level(ce->tier_entry) < 2)
+      (void)air_tier_promote(ce->tier_entry, 2);
+    ce->code_rx = air_tier_entry_code(ce->tier_entry);
+  }
+  return (AplKernelFn)(uintptr_t)ce->code_rx;
+}
+
+static AplKernelFn compile_and_cache(AplCtx *ctx, AirBuilder *ab,
+                                     const uint8_t *key, uint32_t klen,
+                                     uint64_t khash, uint8_t kkind) {
+  return compile_and_cache_ex(ctx, ab, key, klen, khash, kkind, 0);
 }
 
 static uint32_t build_dag_key(uint8_t *buf, size_t cap, uint8_t kkind,
@@ -1045,9 +1163,7 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, klen, kh);
   if (ce) {
-    ce->calls++;
-    ctx->stats.jit_cache_hits++;
-    fn = (AplKernelFn)(uintptr_t)ce->code_rx;
+    fn = cache_hit_fn(ctx, ce, d->count);
   } else {
     AirBuilder ab;
     ab_init(&ab, 4);
@@ -1136,7 +1252,7 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
       ab.f.block[b_head].target = b_body;
     }
 
-    fn = compile_and_cache(ctx, &ab, key, klen, kh, KERN_MAP);
+    fn = compile_and_cache_ex(ctx, &ab, key, klen, kh, KERN_MAP, d->count);
     ab_dispose(&ab);
     if (!fn) return APL_OK;
   }
@@ -1230,9 +1346,7 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, klen, kh);
   if (ce) {
-    ce->calls++;
-    ctx->stats.jit_cache_hits++;
-    fn = (AplKernelFn)(uintptr_t)ce->code_rx;
+    fn = cache_hit_fn(ctx, ce, d->count);
   } else {
     AirBuilder ab;
     ab_init(&ab, 4);
@@ -1364,7 +1478,7 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       ab.f.block[b_head].target = b_body;
     }
 
-    fn = compile_and_cache(ctx, &ab, key, klen, kh, KERN_REDUCE);
+    fn = compile_and_cache_ex(ctx, &ab, key, klen, kh, KERN_REDUCE, d->count);
     ab_dispose(&ab);
     if (!fn) return APL_OK;
   }
@@ -1410,9 +1524,7 @@ static AplStatus run_jit_scan(AplCtx *ctx, uint8_t sprim, const AplDag *d,
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, klen, kh);
   if (ce) {
-    ce->calls++;
-    ctx->stats.jit_cache_hits++;
-    fn = (AplKernelFn)(uintptr_t)ce->code_rx;
+    fn = cache_hit_fn(ctx, ce, d->count);
   } else {
     AirBuilder ab;
     ab_init(&ab, 4);
@@ -1456,7 +1568,7 @@ static AplStatus run_jit_scan(AplCtx *ctx, uint8_t sprim, const AplDag *d,
     ab_seal(&ab, b_body, AIR_JMP, 0, b_head);
     ab.f.block[b_head].target = b_body;
 
-    fn = compile_and_cache(ctx, &ab, key, klen, kh, KERN_SCAN);
+    fn = compile_and_cache_ex(ctx, &ab, key, klen, kh, KERN_SCAN, d->count);
     ab_dispose(&ab);
     if (!fn) return APL_OK;
   }
@@ -1495,9 +1607,7 @@ static AplStatus run_jit_compress(AplCtx *ctx, const AplDag *d, int mask_id,
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, klen, kh);
   if (ce) {
-    ce->calls++;
-    ctx->stats.jit_cache_hits++;
-    fn = (AplKernelFn)(uintptr_t)ce->code_rx;
+    fn = cache_hit_fn(ctx, ce, d->count);
   } else {
     AirBuilder ab;
     ab_init(&ab, 4);
@@ -1538,7 +1648,7 @@ static AplStatus run_jit_compress(AplCtx *ctx, const AplDag *d, int mask_id,
     ab_seal(&ab, b_body, AIR_JMP, 0, b_head);
     ab.f.block[b_head].target = b_body;
 
-    fn = compile_and_cache(ctx, &ab, key, klen, kh, KERN_COMPRESS);
+    fn = compile_and_cache_ex(ctx, &ab, key, klen, kh, KERN_COMPRESS, d->count);
     ab_dispose(&ab);
     if (!fn) return APL_OK;
   }
@@ -1608,9 +1718,7 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, 5, kh);
   if (ce) {
-    ce->calls++;
-    ctx->stats.jit_cache_hits++;
-    fn = (AplKernelFn)(uintptr_t)ce->code_rx;
+    fn = cache_hit_fn(ctx, ce, 4096u);
   } else {
     AirBuilder ab;
     ab_init(&ab, 6);
@@ -1735,7 +1843,7 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
     ab.f.block[b_jhead].target = b_jbody;
     ab.f.block[b_khead].target = b_kbody;
 
-    fn = compile_and_cache(ctx, &ab, key, 5, kh, KERN_MATMUL);
+    fn = compile_and_cache_ex(ctx, &ab, key, 5, kh, KERN_MATMUL, M * N * K);
     ab_dispose(&ab);
     if (!fn) return APL_OK;
   }
@@ -1791,9 +1899,7 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, 5, kh);
   if (ce) {
-    ce->calls++;
-    ctx->stats.jit_cache_hits++;
-    fn = (AplKernelFn)(uintptr_t)ce->code_rx;
+    fn = cache_hit_fn(ctx, ce, 4096u);
   } else {
     AirBuilder ab;
     ab_init(&ab, 6);
@@ -1952,7 +2058,7 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
       ab.f.block[b_chead].target = b_cbody;
     }
 
-    fn = compile_and_cache(ctx, &ab, key, 5, kh, KERN_RANK_RED2D);
+    fn = compile_and_cache_ex(ctx, &ab, key, 5, kh, KERN_RANK_RED2D, R * C);
     ab_dispose(&ab);
     if (!fn) return APL_OK;
   }
@@ -2015,9 +2121,7 @@ static AplStatus run_jit_rank_map2d(AplCtx *ctx, uint8_t prim, const AplArray *v
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, 6, kh);
   if (ce) {
-    ce->calls++;
-    ctx->stats.jit_cache_hits++;
-    fn = (AplKernelFn)(uintptr_t)ce->code_rx;
+    fn = cache_hit_fn(ctx, ce, R * C);
   } else {
     AirBuilder ab;
     ab_init(&ab, 6);
@@ -2198,7 +2302,7 @@ static AplStatus run_jit_rank_map2d(AplCtx *ctx, uint8_t prim, const AplArray *v
       ab.f.block[b_chead].target = b_cbody;
     }
 
-    fn = compile_and_cache(ctx, &ab, key, 6, kh, KERN_RANK_MAP2D);
+    fn = compile_and_cache_ex(ctx, &ab, key, 6, kh, KERN_RANK_MAP2D, R * C);
     ab_dispose(&ab);
     if (!fn) return APL_OK;
   }

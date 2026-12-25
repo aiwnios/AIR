@@ -24,25 +24,87 @@
 #define DOK(k, n, ...) \
   for (uint64_t k = 0, _do_n_##k = (uint64_t)(n); k < _do_n_##k; ++k) { __VA_ARGS__; }
 
+#define DO_RANGE(k, lo, hi, ...) \
+  for (uint64_t k = (uint64_t)(lo), _dr_hi_##k = (uint64_t)(hi); k < _dr_hi_##k; ++k) { __VA_ARGS__; }
+
 /* Reverse counted loop for Dyalog right-to-left folds (`i = n-1 .. 0`). */
 #define DO_REV(n, ...) \
   for (uint64_t i = (uint64_t)(n); i-- > 0; ) { __VA_ARGS__; }
 
-/* Fast-path strided/contiguous offset helper for an AplArray `a` at index `i`. */
+/* Iterate over axes `d = 0 .. rank-1` of array `a`. */
+#define FOR_RANK(a, ...) \
+  for (uint8_t d = 0; d < (a)->rank; ++d) { __VA_ARGS__; }
+
+#define MIN2(a, b) ((a) < (b) ? (a) : (b))
+#define MAX2(a, b) ((a) > (b) ? (a) : (b))
+#define SWAP_T(T, a, b) do { T _sw = (a); (a) = (b); (b) = _sw; } while (0)
+
+/* Fast-path strided/contiguous byte offset helpers. */
 #define APL_OFF(a, idx) \
   ((a)->contiguous ? ((a)->origin + (int64_t)(idx) * (int64_t)apl_elem_size((a)->elem)) \
                    : (int64_t)apl_linear_to_offset((a), (idx)))
+
+#define APL_OFF_BCAST(a, is_sc, idx) \
+  ((is_sc) ? (a)->origin : APL_OFF((a), (idx)))
+
+/* ---- Typed Array Accessors & Ownership Predicates ---- */
+
+#define PTR_BOOL(a) ((uint8_t *)((a)->owner ? (a)->owner->data : NULL))
+#define PTR_I64(a)  ((int64_t *)((a)->owner ? (a)->owner->data : NULL))
+#define PTR_F64(a)  ((double *)((a)->owner ? (a)->owner->data : NULL))
+#define PTR_C128(a) ((AplC128 *)((a)->owner ? (a)->owner->data : NULL))
+#define PTR_CHAR(a) ((uint32_t *)((a)->owner ? (a)->owner->data : NULL))
+#define PTR_BIG(a)  ((AplBig **)((a)->owner ? (a)->owner->data : NULL))
+#define PTR_BIGF(a) ((AplBigFloat **)((a)->owner ? (a)->owner->data : NULL))
+#define PTR_BOX(a)  ((AplArray *)((a)->owner ? (a)->owner->data : NULL))
+
+#define AT_BOOL(a, off) (*(const uint8_t *)((a)->owner->data + (off)))
+#define AT_I64(a, off)  (*(const int64_t *)((a)->owner->data + (off)))
+#define AT_F64(a, off)  (*(const double *)((a)->owner->data + (off)))
+#define AT_C128(a, off) (*(const AplC128 *)((a)->owner->data + (off)))
+#define AT_CHAR(a, off) (*(const uint32_t *)((a)->owner->data + (off)))
+#define AT_BIG(a, off)  (*(AplBig *const *)((a)->owner->data + (off)))
+#define AT_BIGF(a, off) (*(AplBigFloat *const *)((a)->owner->data + (off)))
+#define AT_BOX(a, off)  (*(const AplArray *)((a)->owner->data + (off)))
+
+#define IS_SCALAR(a) ((a)->count == 1)
+#define IS_VEC(a)    ((a)->rank == 1)
+#define IS_MAT(a)    ((a)->rank == 2)
+#define IS_EMPTY(a)  ((a)->count == 0)
+
+/* Refcount-1 exclusive ownership check (J `ACIPISOK` / ngn/k `rc==1` style):
+ * safe to mutate the backing buffer in place with zero allocation! */
+#define IS_OWNED(a) \
+  ((a) != NULL && (a)->owner != NULL && (a)->owner->refs == 1u && \
+   (a)->contiguous && (a)->origin == 0)
+
+#define IS_INT(e)       ((e) == APL_BOOL || (e) == APL_I64)
+#define IS_EXACT_INT(e) ((e) == APL_BOOL || (e) == APL_I64 || (e) == APL_BIG)
+#define IS_REAL(e)      ((e) <= APL_F64 || (e) == APL_BIG || (e) == APL_BIGF)
+#define IS_NUM(e)       ((e) != APL_CHAR && (e) != APL_BOX)
 
 /* ---- Status propagation & domain guards ---- */
 
 #define TRY(expr) \
   do { AplStatus _st = (expr); if (_st != APL_OK) return _st; } while (0)
 
-#define TRY_OR(expr, cleanup) \
-  do { AplStatus _st = (expr); if (_st != APL_OK) { cleanup; return _st; } } while (0)
+#define TRY_OR(expr, ...) \
+  do { AplStatus _st = (expr); if (_st != APL_OK) { __VA_ARGS__; return _st; } } while (0)
 
 #define CHECK(cond, code, ...) \
   do { if (!(cond)) return apl_set_err(ctx, (code), __VA_ARGS__); } while (0)
+
+#define CHECK_OOM(ptr) \
+  CHECK((ptr) != NULL, APL_ERR_OOM, "WS FULL")
+
+#define CHECK_DOMAIN(cond, ...) \
+  CHECK((cond), APL_ERR_DOMAIN, __VA_ARGS__)
+
+#define CHECK_LENGTH(cond, ...) \
+  CHECK((cond), APL_ERR_LENGTH, __VA_ARGS__)
+
+#define CHECK_RANK(cond, ...) \
+  CHECK((cond), APL_ERR_RANK, __VA_ARGS__)
 
 #define CHECK_FINITE(v, opname) \
   CHECK(isfinite(v), APL_ERR_DOMAIN, "DOMAIN ERROR: non-finite result in %s", (opname))
@@ -161,18 +223,19 @@ static inline AplC128 c128_pow(AplC128 x, AplC128 y) {
 /* ---- X-Macro Table for Primitive Elements ----
  * X(ENUM, C_TYPE, SIZE_BYTES, NAME) */
 #define APL_ELEM_X(X) \
-  X(APL_BOOL, uint8_t,   1,                "bool") \
-  X(APL_I64,  int64_t,   8,                "i64")  \
-  X(APL_F64,  double,    8,                "f64")  \
-  X(APL_C128, AplC128,   sizeof(AplC128),  "c128") \
-  X(APL_CHAR, uint32_t,  4,                "char") \
-  X(APL_BIG,  AplBig *,  sizeof(AplBig *), "big")  \
-  X(APL_BOX,  AplArray,  sizeof(AplArray), "box")
+  X(APL_BOOL, uint8_t,       1,                     "bool") \
+  X(APL_I64,  int64_t,       8,                     "i64")  \
+  X(APL_F64,  double,        8,                     "f64")  \
+  X(APL_C128, AplC128,       sizeof(AplC128),       "c128") \
+  X(APL_CHAR, uint32_t,      4,                     "char") \
+  X(APL_BIG,  AplBig *,      sizeof(AplBig *),      "big")  \
+  X(APL_BIGF, AplBigFloat *, sizeof(AplBigFloat *), "bigf") \
+  X(APL_BOX,  AplArray,      sizeof(AplArray),      "box")
 
 /* ---- Concise Typed Element Loop Generators ----
  * Generate homogeneous dense loops without duplicating indexing boilerplate. */
 #define APL_MAP_F64(dst_arr, src_arr, expr_using_v) do { \
-  double *_dst = (dst_arr)->owner ? (double *)(dst_arr)->owner->data : NULL; \
+  double *_dst = PTR_F64(dst_arr); \
   DO((src_arr)->count, \
      double v = apl_read_f64_at((src_arr), APL_OFF((src_arr), i)); \
      double _r = (expr_using_v); \
@@ -181,22 +244,33 @@ static inline AplC128 c128_pow(AplC128 x, AplC128 y) {
 } while (0)
 
 #define APL_ZIP_F64(dst_arr, x_arr, xs, y_arr, ys, expr_using_xy) do { \
-  double *_dst = (dst_arr)->owner ? (double *)(dst_arr)->owner->data : NULL; \
+  double *_dst = PTR_F64(dst_arr); \
   DO((dst_arr)->count, \
-     double x = apl_read_f64_at((x_arr), (xs) ? (x_arr)->origin : APL_OFF((x_arr), i)); \
-     double y = apl_read_f64_at((y_arr), (ys) ? (y_arr)->origin : APL_OFF((y_arr), i)); \
+     double x = apl_read_f64_at((x_arr), APL_OFF_BCAST((x_arr), (xs), i)); \
+     double y = apl_read_f64_at((y_arr), APL_OFF_BCAST((y_arr), (ys), i)); \
      double _r = (expr_using_xy); \
      CHECK_FINITE(_r, "scalar op"); \
      _dst[i] = _r); \
 } while (0)
 
 #define APL_ZIP_C128(dst_arr, x_arr, xs, y_arr, ys, expr_using_xy) do { \
-  AplC128 *_dst = (dst_arr)->owner ? (AplC128 *)(dst_arr)->owner->data : NULL; \
+  AplC128 *_dst = PTR_C128(dst_arr); \
   DO((dst_arr)->count, \
-     AplC128 x = apl_read_c128_at((x_arr), (xs) ? (x_arr)->origin : APL_OFF((x_arr), i)); \
-     AplC128 y = apl_read_c128_at((y_arr), (ys) ? (y_arr)->origin : APL_OFF((y_arr), i)); \
+     AplC128 x = apl_read_c128_at((x_arr), APL_OFF_BCAST((x_arr), (xs), i)); \
+     AplC128 y = apl_read_c128_at((y_arr), APL_OFF_BCAST((y_arr), (ys), i)); \
      AplC128 _r = (expr_using_xy); \
-     CHECK(c128_is_finite(_r), APL_ERR_DOMAIN, "DOMAIN ERROR: non-finite complex result"); \
+     CHECK_DOMAIN(c128_is_finite(_r), "DOMAIN ERROR: non-finite complex result"); \
+     _dst[i] = _r); \
+} while (0)
+
+#define APL_ZIP_BIGF(dst_arr, x_arr, xs, y_arr, ys, prec, fn_call) do { \
+  AplBigFloat **_dst = PTR_BIGF(dst_arr); \
+  DO((dst_arr)->count, \
+     AplBigFloat *bx = apl_read_bigf_at((x_arr), APL_OFF_BCAST((x_arr), (xs), i), (prec)); \
+     AplBigFloat *by = apl_read_bigf_at((y_arr), APL_OFF_BCAST((y_arr), (ys), i), (prec)); \
+     AplBigFloat *_r = (bx && by) ? (fn_call) : NULL; \
+     apl_bigf_release(bx); apl_bigf_release(by); \
+     if (!_r) { apl_release(dst_arr); return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR"); } \
      _dst[i] = _r); \
 } while (0)
 
