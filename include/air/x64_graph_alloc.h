@@ -20,6 +20,7 @@
 #endif
 
 enum {
+  X64G_VALUE_LIMIT = 262144,
   X64G_EDGE_BUDGET = 1048576,
   X64G_MOVE_CAP = 16,
   X64G_SPLIT_DISTANCE = 128,
@@ -89,7 +90,14 @@ static inline const int *x64g_mv_cptr(const X64GNode *n) {
 static int *x64g_pool_alloc(X64GNodes *g, unsigned count) {
   X64GIntChunk *c = g->pool;
   if (!c || count > c->cap - c->used) {
-    unsigned cap = g->pool_next_cap ? g->pool_next_cap : 4096;
+    /* The inline arrays already cover eight neighbors per node. Scale the
+     * first overflow arena to the graph, not the maximal 16 KiB slab, and
+     * retain the old geometric growth for dense or unusually large graphs. */
+    unsigned cap = g->pool_next_cap;
+    if (!cap) {
+      cap = g->len < 256u ? 16u * g->len : 4096u;
+      if (cap < 128u) cap = 128u;
+    }
     if (cap < count) cap = count;
     if (cap > (UINT_MAX - (unsigned)sizeof(X64GIntChunk)) / (unsigned)sizeof(int))
       return NULL;
@@ -107,13 +115,7 @@ static int *x64g_pool_alloc(X64GNodes *g, unsigned count) {
 }
 
 static int x64g_nodes_add(X64GNodes *g, int cls) {
-  if (g->len == g->cap) {
-    unsigned nc = g->cap ? g->cap * 2 : 64;
-    X64GNode *p = (X64GNode *)realloc(g->n, (size_t)nc * sizeof *p);
-    if (!p) return -1;
-    g->n = p;
-    g->cap = nc;
-  }
+  if (g->len >= g->cap) return -1;
   X64GNode *n = &g->n[g->len];
   *n = (X64GNode){0};
   n->cls = (uint8_t)cls;
@@ -328,7 +330,7 @@ typedef struct {
   int *node_of_value;
   X64GNodes g;
   X64GSeg *segs;
-  unsigned nsegs, segcap;
+  unsigned nsegs;
   int *calls;
   unsigned ncalls, callcap;
   uint8_t *call_parallel;
@@ -340,17 +342,20 @@ typedef struct {
   unsigned *weight;
 } X64GGraph;
 
-static int x64g_seg_add(X64GGraph *gr, unsigned start, unsigned end, int node) {
-  if (end <= start) return 1;
-  if (gr->nsegs == gr->segcap) {
-    unsigned nc = gr->segcap ? gr->segcap * 2 : 512;
-    X64GSeg *p = (X64GSeg *)realloc(gr->segs, (size_t)nc * sizeof *p);
-    if (!p) return 0;
-    gr->segs = p;
-    gr->segcap = nc;
-  }
-  gr->segs[gr->nsegs++] = (X64GSeg){start, end, node};
-  return 1;
+/* The eligibility pass counts the exact nonempty ranges before allocating.
+ * Each range has one node and one segment, in the same source order. */
+static int x64g_prepare_ranges(X64GGraph *gr, unsigned count) {
+  if (!count) return 1;
+  if (count > X64G_VALUE_LIMIT) return 0;
+  gr->g.n = (X64GNode *)malloc((size_t)count * sizeof *gr->g.n);
+  if (!gr->g.n) return 0;
+  gr->g.cap = count;
+  gr->segs = (X64GSeg *)malloc((size_t)count * sizeof *gr->segs);
+  return gr->segs != NULL; /* caller owns both allocations on all exits */
+}
+
+static inline unsigned x64g_range_start(const AirFunction *f, unsigned i) {
+  return f->v[i].op == AIR_CALL ? i + 1 : i;
 }
 
 static int x64g_push_pos(int **arr, unsigned *len, unsigned *cap, int pos) {
@@ -431,7 +436,7 @@ static int x64g_eligible(const AirFunction *f, const AirAllocation *a,
                          const X64Layout *L) {
   if (!f->nv || !f->nb) return 0;
   if (!f->is_aot && !(f->x64_opt_flags & AIR_X64_OPT_GRAPH_FAST_AOT)) return 0;
-  if (f->nv > 262144u || f->nb > 65536u) return 0;
+  if (f->nv > X64G_VALUE_LIMIT || f->nb > 65536u) return 0;
   if (f->npins || f->has_setjmp || f->x64_gnu_setjmp ||
       f->is_vararg || f->sysv_ret_abi || f->x64_no_sse || f->x64_no_x87)
     return 0;
@@ -738,8 +743,8 @@ static int x64g_run(X64GGraph *gr) {
      * with every operand of the same instruction. A call result is different:
      * it is produced after all arguments are read, so it starts past the
      * call and may use the caller-saved registers the call itself clobbers. */
-    unsigned start = f->v[i].op == AIR_CALL ? i + 1 : i;
-    unsigned end = a->last[i] > start ? a->last[i] : start;
+    unsigned start = x64g_range_start(f, i);
+    unsigned end = a->last[i];
     if (end <= start) continue;
     int cls = air_is_float_type(f->v[i].type) ? 1 : 0;
     int id = x64g_nodes_add(&gr->g, cls);
@@ -751,6 +756,7 @@ static int x64g_run(X64GGraph *gr) {
     n->start = start;
     n->end = end;
     gr->node_of_value[i] = id;
+    gr->segs[gr->nsegs++] = (X64GSeg){start, end, id};
   }
   nn = gr->g.len;
   if (!nn) {
@@ -762,12 +768,6 @@ static int x64g_run(X64GGraph *gr) {
   }
 
   /* Interference from the live ranges. */
-  for (unsigned i = 0; i < f->nv; i++) {
-    int id = gr->node_of_value[i];
-    if (id < 0) continue;
-    X64GNode *n = &gr->g.n[id];
-    if (!x64g_seg_add(gr, n->start, n->end, id)) goto done;
-  }
   if (!x64g_sweep(&gr->g, gr->segs, gr->nsegs)) goto done;
 
   /* Copy-like moves: SSA copies and variable get/set pairs. */
@@ -1176,10 +1176,12 @@ static int x64_graph_allocate(const AirFunction *f, AirAllocation *a, X64Layout 
     gr.xmask |= (uint16_t)(1u << (unsigned)r);
     gr.xpal[gr.xnpal++] = r;
   }
+  unsigned nranges = 0;
   int has_gpr = 0, has_xmm = 0;
   for (unsigned i = 0; i < f->nv; i++) {
     if (x64g_skip_value(f, a, i)) continue;
     if (air_is_float_type(f->v[i].type)) has_xmm = 1; else has_gpr = 1;
+    nranges += a->last[i] > x64g_range_start(f, i);
   }
   if ((has_gpr && !gr.gnpal) || (has_xmm && !gr.xnpal)) return 0;
 
@@ -1215,6 +1217,7 @@ static int x64_graph_allocate(const AirFunction *f, AirAllocation *a, X64Layout 
     }
   }
 
+  if (!x64g_prepare_ranges(&gr, nranges)) goto done;
   ok = x64g_run(&gr);
 
 done:

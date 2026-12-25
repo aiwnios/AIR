@@ -2518,7 +2518,7 @@ static int aegraph_optimize_region(AirFunction *f,
                                    unsigned block_idx,
                                    unsigned win_lo, unsigned win_hi,
                                    const AirSchedTarget *t,
-                                   const unsigned *block_last_use,
+                                   const unsigned *window_last_use, unsigned snapshot_hi,
                                    AeGraph **ae_scratch,
                                    unsigned *saved_out,
                                    AirSchedStats *stats) {
@@ -2613,9 +2613,8 @@ static int aegraph_optimize_region(AirFunction *f,
 
   AirBlock *b = &f->block[block_idx];
   uint8_t needed_out[SCHED_WINDOW_FULL];
-  unsigned win_blk_off = win_lo - b->start;
   for (unsigned i = 0; i < n; i++)
-    needed_out[i] = block_last_use[win_blk_off + i] > win_hi;
+    needed_out[i] = window_last_use[i] > snapshot_hi;
 
   AirValue out_v[SCHED_WINDOW_FULL];
   unsigned orig_to_out[SCHED_WINDOW_FULL];
@@ -4195,6 +4194,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
     int use_egraph = (mode == AIR_SCHED_MODE_EGRAPH) && (is_hot || f->is_aot);
     int bidir = (mode >= AIR_SCHED_MODE_FULL && is_hot);
     unsigned win_max = bidir ? SCHED_WINDOW_FULL : SCHED_WINDOW_FAST;
+    unsigned eg_win_max = (is_hot || f->is_aot) ? SCHED_WINDOW_FULL : win_max;
     int boost_exit = (b->exit == AIR_JNZ && !air_pgo_branch_biased(f, k));
 
     compute_block_last_use(f, b, last_use);
@@ -4204,6 +4204,12 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
      * accesses, bounds checks). E-graph and scheduling still optimize the
      * surrounding regions independently. Never move an access or trap across. */
     if (use_egraph) {
+      /* Edits only shrink or reorder the already-visited prefix. Definitions
+       * in the unvisited suffix and all of their later users (including call
+       * operands and the block exit) shift left by the same amount. Compare
+       * both IDs in the initial snapshot's coordinates; rebuild liveness
+       * once below before list scheduling the rewritten block. */
+      const unsigned snapshot_len = len;
       unsigned pos_in_blk = 0;
       while (pos_in_blk < len && ok) {
         if (classify_mem(f, &f->v[b->start + pos_in_blk]) == MEM_BARRIER) {
@@ -4215,12 +4221,14 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
                classify_mem(f, &f->v[b->start + reg_end]) != MEM_BARRIER)
           reg_end++;
         for (unsigned ws = pos_in_blk; ws < reg_end && ok; ) {
-          unsigned we = ws + win_max < reg_end ? ws + win_max : reg_end;
+          unsigned we = ws + eg_win_max < reg_end ? ws + eg_win_max : reg_end;
           unsigned saved = 0;
           if (we - ws >= 4) {
+            unsigned shift = snapshot_len - len;
             int eg_rc = aegraph_optimize_region(f, k,
                                                b->start + ws, b->start + we,
-                                               tgt, last_use, &eg_scratch,
+                                               tgt, last_use + ws + shift,
+                                               b->start + we + shift, &eg_scratch,
                                                &saved, stats);
             if (eg_rc < 0) { ok = 0; break; }
             if (eg_rc > 0) {
@@ -4229,10 +4237,6 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
                 compacted += saved;
                 len -= saved;
                 reg_end -= saved;
-                /* Only rescan last_use mid-loop if another AEGraph region follows
-                 * in this block; the post-loop pass refreshes it once for list sched. */
-                if (we - saved < len)
-                  compute_block_last_use(f, b, last_use);
               }
             }
           }

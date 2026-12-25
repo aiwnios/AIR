@@ -211,16 +211,38 @@ static const char *floats =
   "2 = fadd f64 0 1 0 0 0\n3 = fmul f64 2 0 0 0 0\n"
   "4 = fsub f64 1 3 0 0 0\nret 4\n";
 
+static void pool_first_chunk(void) {
+  /* No arena is needed for inline neighbors. Small overflow lists should
+   * not reserve a large-graph slab; a single large request still fits. */
+  X64GNodes small = {.len = 19}, big = {.len = 256}, bulk = {.len = 1};
+  assert(!small.pool && !big.pool);
+  int *first = x64g_pool_alloc(&small, 24);
+  assert(first && small.pool->cap < 4096);
+  *first = 123;
+  unsigned capacity = small.pool->cap;
+  assert(x64g_pool_alloc(&small, capacity) && small.pool->next);
+  assert(*first == 123);  /* old adjacency remains stable after arena growth */
+  assert(x64g_pool_alloc(&big, 24) && big.pool->cap == 4096);
+  assert(x64g_pool_alloc(&bulk, 1024) && bulk.pool->cap >= 1024);
+  x64g_nodes_dispose(&small);
+  x64g_nodes_dispose(&big);
+  x64g_nodes_dispose(&bulk);
+}
+
 /* A value live across many short, pairwise-disjoint ranges is perfectly
  * colorable even though it has far more than 128 neighbors. */
 static void wide_star(void) {
   enum { N = 300 };
   X64GGraph g = {0};
-  X64GSeg segs[N + 1];
+  assert(x64g_prepare_ranges(&g, 0) && !g.g.n && !g.segs);
+  assert(!x64g_prepare_ranges(&g, X64G_VALUE_LIMIT + 1u));
+  assert(x64g_prepare_ranges(&g, N + 1) && g.g.cap == N + 1);
+  X64GSeg *segs = g.segs;
   for (int i = 0; i <= N; i++) {
     assert(x64g_nodes_add(&g.g, 0) == i);
     segs[i] = (X64GSeg){i ? (unsigned)i : 0, i ? (unsigned)i + 1 : N + 1, i};
   }
+  assert(x64g_nodes_add(&g.g, 0) == -1);
   assert(x64g_sweep(&g.g, segs, N + 1));
   assert(g.g.n[0].nadj == N);
   int stack[N + 1];
@@ -234,6 +256,7 @@ static void wide_star(void) {
   x64g_select(&g, stack, sp);
   assert(!g.g.n[0].spilled);
   for (unsigned i = 1; i <= N; i++) assert(!g.g.n[i].spilled && g.g.n[i].color != g.g.n[0].color);
+  free(g.segs);
   x64g_nodes_dispose(&g.g);
 }
 
@@ -365,6 +388,7 @@ static void graph_var_home_targets(void) {
   x64vh_reuse(&f,&a,&l); assert(home[1]==3);
 }
 int main(void) {
+  pool_first_chunk();
   graph_label_admission();
   graph_var_home_targets();
   assert(check(pressure, 1).graph_merges);

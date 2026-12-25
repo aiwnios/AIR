@@ -276,6 +276,73 @@ static void test_pgo_gating(void) {
   assert(st.blocks_hot == 1);
 }
 
+/* Without PGO or AOT, blocks_hot observes the lexical backedge mask.
+ * Make only the selected block long enough to schedule so its individual
+ * bit (not just the total population) has a public-path oracle. */
+static void check_loop_mask(const AirBlock *shape, unsigned n) {
+  enum { CAP = 257 };
+  assert(n && n <= CAP);
+  uint8_t expected[CAP] = {0};
+  for (unsigned i = 0; i < n; ++i)
+    if (shape[i].exit == AIR_JMP || shape[i].exit == AIR_JNZ)
+      for (unsigned j = shape[i].target; j <= i; ++j) expected[j] = 1;
+
+  for (unsigned probe = 0; probe < n; ++probe) {
+    AirBlock blocks[CAP];
+    AirValue values[CAP + 3];
+    unsigned nv = 0;
+    for (unsigned i = 0; i < n; ++i) {
+      blocks[i] = shape[i];
+      blocks[i].start = nv;
+      unsigned len = i == probe ? 4 : 1;
+      for (unsigned j = 0; j < len; ++j)
+        values[nv++] = (AirValue){.op=AIR_IMM, .type=AIR_U64, .imm=j};
+      blocks[i].end = nv;
+      blocks[i].result = nv - 1;
+      if (blocks[i].exit == AIR_JMPI)
+        values[nv-1] = (AirValue){.op=AIR_LADDR, .type=AIR_U64, .imm=0};
+    }
+    AirSwitch sw = {.default_block=0};
+    AirFunction f = {.v=values, .nv=nv, .vcap=nv, .block=blocks, .nb=n, .bcap=n,
+                     .switches=&sw, .nswitches=1, .switchcap=1};
+    AirSchedStats st;
+    assert(air_valid(&f));
+    assert(air_schedule(&f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_FAST, &st));
+    assert(st.blocks_scheduled == 1 && st.blocks_hot == expected[probe]);
+  }
+}
+
+static void test_loop_mask(void) {
+  AirBlock b[257] = {0};
+  b[0].exit = AIR_RET;
+  check_loop_mask(b, 1);
+  b[0].exit = AIR_JMP; /* self-loop on entry */
+  check_loop_mask(b, 1);
+  for (unsigned i = 0; i < 257; ++i) b[i] = (AirBlock){.exit=AIR_RET};
+  b[0] = (AirBlock){.exit=AIR_JMP, .target=5};   /* forward, not hot */
+  b[4] = (AirBlock){.exit=AIR_JNZ, .target=2};
+  b[7] = (AirBlock){.exit=AIR_JMP, .target=3};   /* crossing */
+  b[8] = (AirBlock){.exit=AIR_JNZ, .target=2};   /* containing */
+  b[10] = (AirBlock){.exit=AIR_JMPI};             /* not a direct backedge */
+  b[11] = (AirBlock){.exit=AIR_SWITCH};           /* table index, not target */
+  b[255] = (AirBlock){.exit=AIR_JMP, .target=255};
+  check_loop_mask(b, 256); /* stack/heap boundary and two disjoint ranges */
+  b[256] = (AirBlock){.exit=AIR_JMP, .target=253};
+  check_loop_mask(b, 257);
+
+  uint32_t seed = 0x7aac4c77u;
+  for (unsigned trial = 0; trial < 64; ++trial) {
+    unsigned n = 2 + trial % 32;
+    for (unsigned i = 0; i < n; ++i) {
+      seed = seed * 1664525u + 1013904223u;
+      AirExit op = (AirExit)(seed % AIR_EXIT_COUNT);
+      if (i + 1 == n && (op == AIR_NEXT || op == AIR_JNZ)) op = AIR_JMP;
+      b[i] = (AirBlock){.exit=op, .target=op == AIR_SWITCH ? 0 : (seed >> 8) % n};
+    }
+    check_loop_mask(b, n);
+  }
+}
+
 /* 4. Strict safety guard: nasms > 0 or npins > 0 MUST bypass scheduling. */
 static void test_can_schedule_bypass(void) {
   AirValue v[] = {
@@ -1152,6 +1219,51 @@ static void test_egraph_shared_call_suffix(void) {
   assert(v[args[0].val].op == AIR_ARG && v[args[0].val].imm == 1);
   assert(v[args[1].val].op == AIR_ARG && v[args[1].val].imm == 2);
   assert(c[0].vargc_val == args[1].val && c[1].vargc_val == args[1].val);
+}
+
+/* A window-wide shrink, then another shrinking window on each side of a
+ * barrier. Shared call metadata and the exit keep distinct tail values live. */
+static void test_egraph_suffix_liveness(void) {
+  enum { W = 256, N = W + 10 };
+  AirValue v[N] = {
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0}, {.op=AIR_ARG,.type=AIR_U64,.imm=1}
+  };
+  for (unsigned i=2;i<W;++i)
+    v[i]=(AirValue){.op=AIR_COPY,.type=AIR_U64,.a=1};
+  v[W]   = (AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=7};
+  v[W+1] = (AirValue){.op=AIR_ADD,.type=AIR_U64,.a=W-1,.b=W};
+  v[W+2] = (AirValue){.op=AIR_COPY,.type=AIR_U64,.a=W+1};
+  v[W+3] = (AirValue){.op=AIR_COPY,.type=AIR_U64,.a=W+2};
+  v[W+4] = (AirValue){.op=AIR_CALL,.type=AIR_U64,.a=0};
+  v[W+5] = (AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=17};
+  v[W+6] = (AirValue){.op=AIR_XOR,.type=AIR_U64,.a=W+4,.b=W+5};
+  v[W+7] = (AirValue){.op=AIR_COPY,.type=AIR_U64,.a=W+6};
+  v[W+8] = (AirValue){.op=AIR_COPY,.type=AIR_U64,.a=W+7};
+  v[W+9] = (AirValue){.op=AIR_CALL,.type=AIR_U64,.a=0};
+  AirCall c={.nargs=1,.is_vararg=1,.has_vargc_val=1,.vargc_val=W};
+  AirCallArg a={.val=W+3};
+  AirBlock b={.end=N,.exit=AIR_RET,.result=W+8};
+  uint8_t pf[2]={0};
+  AirFunction f={.v=v,.nv=N,.vcap=N,.block=&b,.nb=1,.bcap=1,
+    .calls=&c,.ncalls=1,.callcap=1,.call_args=&a,.ncall_args=1,.call_argcap=1,
+    .argc=2,.param_f64=pf,.is_aot=1};
+  AirSchedStats st;
+  assert(air_valid(&f));
+  assert(air_schedule(&f,NULL,AIR_TARGET_X64_SYSV,AIR_SCHED_MODE_EGRAPH,&st));
+  assert(air_valid(&f) && st.egraph_nodes_saved==W+2);
+  assert(v[a.val].op == AIR_ADD && v[c.vargc_val].op == AIR_IMM && v[c.vargc_val].imm == 7);
+  unsigned lhs = v[a.val].a, rhs = v[a.val].b;
+  assert((lhs == c.vargc_val && v[rhs].op == AIR_ARG && v[rhs].imm == 1) ||
+         (rhs == c.vargc_val && v[lhs].op == AIR_ARG && v[lhs].imm == 1));
+  assert(v[b.result].op == AIR_XOR);
+  unsigned ncalls = 0, first = N;
+  for (unsigned i = 0; i < f.nv; ++i) if (v[i].op == AIR_CALL) {
+    assert(i > a.val && i > c.vargc_val && v[v[i].a].op == AIR_ARG && !v[v[i].a].imm);
+    if (!ncalls++) first = i;
+  }
+  lhs = v[b.result].a; rhs = v[b.result].b;
+  assert(ncalls == 2 && ((lhs == first && v[rhs].op == AIR_IMM && v[rhs].imm == 17) ||
+                         (rhs == first && v[lhs].op == AIR_IMM && v[lhs].imm == 17)));
 }
 
 /* Several earlier rewrites leave cumulative gaps. A later PGO-cold block
@@ -2094,6 +2206,7 @@ int main(void) {
   test_cir_hazard_certificate_win();
   test_affine_offset_wraparound();
   test_pgo_gating();
+  test_loop_mask();
   test_can_schedule_bypass();
   test_closed_label_schedule();
   test_egraph_saturation_and_apter64();
@@ -2107,6 +2220,7 @@ int main(void) {
   test_egraph_external_immediate_tag();
   test_egraph_slide_cold_shared_calls();
   test_egraph_shared_call_suffix();
+  test_egraph_suffix_liveness();
   test_aux_guard_and_cyclic_acyclic_extraction();
   test_egraph_semantic_noop_check();
   test_arg_pin_and_i32_width_guard();
