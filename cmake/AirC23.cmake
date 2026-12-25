@@ -194,6 +194,10 @@ if(AIR_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_pgo.py"
     "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
   set_tests_properties(air_c23_native_pgo PROPERTIES TIMEOUT 90)
+  add_test(NAME air_c23_native_sroa_inline_combines COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_sroa_inline_combines.py"
+    "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+  set_tests_properties(air_c23_native_sroa_inline_combines PROPERTIES TIMEOUT 90)
   add_test(NAME air_c23_host_allocator COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/host_allocator.py"
     "$<TARGET_FILE:aircc>" "$<TARGET_FILE:airc23-fe>" "$<BOOL:${AIR_USE_MIMALLOC}>")

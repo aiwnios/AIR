@@ -331,12 +331,14 @@ static void export_if(Fn *s,unsigned from,CirId id) {
   if(!id)return;
   Value *v=&s->values[id];if(v->block!=from)v->exported=true;
 }
-/* Only complete ordinary integer/pointer loads and stores are candidates.
-   Odd-width integers, _Bool, atomics, floats, and aggregate slot pieces use
-   other storage/normalization contracts. */
+/* Complete ordinary integer/pointer and IEEE f32/f64 loads and stores are
+   candidates. Odd-width integers, _Bool, atomics, x87/f16 floats, and
+   aggregate slot pieces use other storage/normalization contracts. */
 static bool forwarded_type(CirType t){
-  return (t.kind==CIR_INT||t.kind==CIR_PTR)&&!(t.flags&~CIR_UNSIGNED)&&
-         (t.bits==8||t.bits==16||t.bits==32||t.bits==64)&&t.size==t.bits/8;
+  if((t.kind==CIR_INT||t.kind==CIR_PTR)&&!(t.flags&~CIR_UNSIGNED)&&
+     (t.bits==8||t.bits==16||t.bits==32||t.bits==64)&&t.size==t.bits/8)
+    return true;
+  return t.kind==CIR_FLOAT&&!t.flags&&(t.bits==32||t.bits==64)&&t.size==t.bits/8;
 }
 static bool same_forwarded_type(CirType a,CirType b){
   return a.kind==b.kind&&a.bits==b.bits&&a.size==b.size&&a.flags==b.flags;
@@ -650,6 +652,7 @@ static unsigned scalar_mem_aux(CirType t,unsigned width,bool load) {
 #include "cir_air_overflow.inc"
 #include "cir_air_atomic.inc"
 #include "cir_air_shared.inc"
+#include "cir_sroa.inc"
 static unsigned widen_abi(Fn *s,unsigned p,CirType t){
   if(awide(t))return whome(s,wnorm(s,wread(s,p),t),t);
   return p;
@@ -1192,7 +1195,8 @@ static void plan_block_provenance(Fn *s){
   /* These independent compile-time experiments may bypass lower(). */
   return;
 #endif
-  if((!s->block_provenance&&!s->inline_local)||!s->forward_local_stores||!s->rematerialize_frame||
+  if((!s->block_provenance&&!s->inline_local&&!s->scoped_mem2reg)||
+     !s->forward_local_stores||!s->rematerialize_frame||
      c->next_id>65536)return;
   Home *homes=calloc(c->next_id,sizeof *homes);
   if(!homes)return;
@@ -1208,7 +1212,13 @@ static void plan_block_provenance(Fn *s){
       if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
       Value *v=&s->values[i->a];
       bool epoch=s->inline_local&&s->inline_local[i->a];
-      if(!v->private_bytes||v->entry_writer||(!s->block_provenance&&!epoch))continue;
+      if(!v->private_bytes||v->entry_writer)continue;
+      if(!s->block_provenance&&!epoch){
+        if(!s->scoped_mem2reg||i->type.kind!=CIR_FLOAT){
+          homes[i->a].block=UINT_MAX;
+          continue;
+        }
+      }
       Home *h=&homes[i->a];
       if(h->block==UINT_MAX)continue;
       if(!h->block){
@@ -3502,6 +3512,8 @@ static bool requires_sysv_short_quad(CirType t){
   return t.kind==CIR_FLOAT&&(t.bits==16||t.bits==128);
 }
 
+#include "cir_inline.inc"
+
 static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_source_file_asm,bool **touched_out){
   verify_cir_for_air(m,options);
   bool *touched=m->len?fe_alloc(m->len*sizeof(*touched)):NULL;
@@ -3542,7 +3554,14 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
   /* Capture the raw module's assembler presence before x87 adds trusted
      helper text. Do not expose this attestation in the direct API. */
   *no_source_file_asm=!m->file_asm.len;
-  return cir_lower_x87(m,touched);
+  bool changed=false;
+  if(options&&options->scoped_mem2reg&&!options->async_unwind&&
+     options->target!=CIR_TARGET_WASM32&&options->target!=CIR_TARGET_WASM64){
+    changed|=cir_inline_module(m,touched);
+    changed|=cir_sroa_module(m,touched);
+  }
+  changed|=cir_lower_x87(m,touched);
+  return changed;
 }
 
 /* Failed emission must not leave a truncated artifact. The exit-time hook

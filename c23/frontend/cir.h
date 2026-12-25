@@ -173,7 +173,7 @@ typedef struct {
   unsigned alignment;
   uint16_t lto_sig;
   bool internal, variadic, weak, has_alloca, ms_abi, gnu_setjmp;
-  bool retain, maybe_unused_private, private_unplaced, noipa;
+  bool retain, maybe_unused_private, private_unplaced, noipa, noinline;
   unsigned char x64_isa;
   /* Set only on this source definition. No type/ABI or CIR wire meaning. */
   bool source_restrict_byte_pair;

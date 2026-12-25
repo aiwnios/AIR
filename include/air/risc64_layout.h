@@ -1257,6 +1257,8 @@ static void risc_save_ssa(RiscLayout *l, int load) {
 static void risc_prologue(RiscLayout *l) {
   AirRiscCode *s = l->s;
   risc_addr(s, l->sp, l->sp, -(int64_t)l->size, l->tmp);
+  s->pair_allow = 1;
+  s->pair_fence = s->len;
   risc_stack(l, 0, l->fp, l->saved, 0);
   risc_stack(l, 0, l->link, l->saved + 8, 0);
   for (unsigned i = 0; i < l->nframe_regs; i++)
@@ -1287,6 +1289,7 @@ static void risc_prologue(RiscLayout *l) {
       for (unsigned r = 0; r < 8; r++)
         risc_stack(l, 0, r, l->va + 64 + r * 16, 1);
   }
+  s->pair_allow = 0;
   /* Caller() walks [fp] and [fp + 8], independently of HolyC frame slots. */
   risc_addr(s, l->fp, l->sp, l->saved, l->tmp);
 }
@@ -1360,6 +1363,9 @@ static void risc_return(RiscLayout *l) {
 }
 
 static void risc_epilogue_body(RiscLayout *l) {
+  AirRiscCode *s = l->s;
+  s->pair_allow = 1;
+  s->pair_fence = s->len;
   for (int i = 0; i < l->f->npins; i++) {
     unsigned reg = (unsigned)l->f->pin_regs[i];
     if (risc_callee_saved(l, reg))
@@ -1370,6 +1376,7 @@ static void risc_epilogue_body(RiscLayout *l) {
   risc_save_ssa(l, 1);
   risc_stack(l, 1, l->fp, l->saved, 0);
   risc_stack(l, 1, l->link, l->saved + 8, 0);
+  s->pair_allow = 0;
   risc_addr(l->s, l->sp, l->sp, l->size, l->tmp);
 }
 
@@ -1838,7 +1845,11 @@ static int risc_direct_value(RiscLayout *l, unsigned id) {
                              l->f->v[v->b].type == AIR_F64 && l->a->reg[v->b] >= 0;
     unsigned reg = fp ? (unsigned)l->a->reg[load ? id : v->b]
                       : load ? dst : risc_operand(l, v->b, l->t1);
+    int can_pair = !air_mem_is_volatile(v);
+    if (can_pair) s->pair_allow = 1;
     risc_mem(s, load, reg, base, off, v->aux & 15, fp, v->aux & 16, l->tmp);
+    s->pair_allow = 0;
+    if (!can_pair) s->pair_fence = s->len;
     if (!load || fp) return 1;
     break;
   }
@@ -2944,6 +2955,8 @@ static int risc_emit_blocks(RiscLayout *l, int frameless, int keep_value_offsets
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     off->block[k] = s->len;
+    s->pair_fence = s->len;
+    s->pair_allow = 0;
     unsigned tail_idx = ~0u;
     if (b->exit == AIR_RET && b->result >= b->start && b->result < b->end &&
         f->v[b->result].op == AIR_CALL && risc_tail_call_eligible(l, &f->v[b->result])) {

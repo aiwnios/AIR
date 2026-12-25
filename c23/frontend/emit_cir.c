@@ -1175,6 +1175,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
     /* Keep debug-visible ordinary functions unless optimized and the source
        actually referenced them. A prior caller may disappear after folding. */
     c.f->noipa=cnoipa(v);
+    c.f->noinline=v->attrs&&v->attrs->noinline;
     c.f->private_unplaced=v->internal&&!v->asm_name&&!v->link_alias&&!c.f->noipa&&
       !(v->attrs&&(v->attrs->used||v->attrs->retain||v->attrs->weak||v->attrs->section||v->attrs->alias));
     c.f->maybe_unused_private=v->internal&&(v->inline_hint||

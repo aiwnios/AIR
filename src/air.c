@@ -88,7 +88,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
       int wide=(f->v[i].imm & 32u)!=0;
       int x64_ok=(target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64) &&
                  !f->x64_no_sse &&
-                 (!wide || (f->target_features & AIR_CPU_AVX2)) &&
+                 (!wide || (f->target_features & AIR_FEATURE_AVX2)) &&
                  (strict || (f->target_features & (AIR_FEATURE_X64_FMA3_AOT | AIR_FEATURE_FMA3)));
       int arm_ok=(target==AIR_TARGET_AARCH64) && !wide;
       int wasm_ok=(target==AIR_TARGET_WASM64 || target==AIR_TARGET_WASM32) &&
@@ -152,6 +152,11 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
         f->x64_frame_base_disp = use_packed ? packed.x64_frame_base_disp : widened.x64_frame_base_disp;
         return 1;
       }
+      static int cv_rej_trace = -1;
+      if (cv_rej_trace < 0) cv_rej_trace = getenv("AIR_CV_REJECT_TRACE") != NULL;
+      if (cv_rej_trace)
+        fprintf(stderr, "AIR_CV_ROLLBACK err=%s\n",
+                (error && error->message) ? error->message : "(null)");
       if (error) *error=(AirCompileError){0}; /* Optional opt-in transform. */
     }
   }
