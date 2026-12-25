@@ -515,6 +515,17 @@ static int mem_may_alias(const AirAaFacts *aa, const MemAccess *a,
                           (AirFrameRange){b->off, b->width, b->is_frame});
 }
 
+/* Proven same/overlapping memory location (exact RAW/WAW hazard) vs uncertain
+ * may-alias sequencing edge (Open64-style OoO priority latency separation). */
+static int mem_must_alias(const AirAaFacts *aa, const MemAccess *a,
+                          const MemAccess *b) {
+  if (a->is_frame && b->is_frame)
+    return air_aa_ranges_overlap((AirFrameRange){a->off, a->width, 1},
+                                 (AirFrameRange){b->off, b->width, 1});
+  if (aa) return air_aa_access_same_location(aa, &a->acc, &b->acc);
+  return 0;
+}
+
 /* Count dependence edges dropped only because AirAaFacts proved the pair
  * disjoint; frame-range drops keep their historical (uncounted) path. */
 static int mem_may_alias_counted(const AirAaFacts *aa, const MemAccess *a,
@@ -3288,7 +3299,8 @@ static int schedule_window_apter64(const AirFunction *f,
       for (unsigned s = 0; s < nstores; s++)
         if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
-          APTER_ADD_EDGE(stores[s].node, i, 1, 0);
+          APTER_ADD_EDGE(stores[s].node, i,
+                         (t->prefer_latency || mem_must_alias(aa, &ma, &stores[s])) ? 1 : 0, 0);
       if (nloads < SCHED_APTER_MAX) loads[nloads++] = ma;
     } else if (mk == MEM_STORE) {
       MemAccess ma = make_mem_access(f, aa, gid, i);
@@ -3296,7 +3308,8 @@ static int schedule_window_apter64(const AirFunction *f,
       for (unsigned s = 0; s < nstores; s++)
         if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
-          APTER_ADD_EDGE(stores[s].node, i, 1, 0);
+          APTER_ADD_EDGE(stores[s].node, i,
+                         (t->prefer_latency || mem_must_alias(aa, &ma, &stores[s])) ? 1 : 0, 0);
       for (unsigned l = 0; l < nloads; l++)
         if (mem_may_alias_counted(aa, &ma, &loads[l], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + loads[l].node, win_lo + i, stats))
@@ -3886,7 +3899,8 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       for (unsigned s = 0; s < nstores && ok; s++)
         if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
-          ok = dag_add_edge(&d, stores[s].node, i, 1);
+          ok = dag_add_edge(&d, stores[s].node, i,
+                            (t->prefer_latency || mem_must_alias(aa, &ma, &stores[s])) ? 1 : 0);
       if (nloads < SCHED_MEM_TRACK_MAX) loads[nloads++] = ma;
     } else if (mk == MEM_STORE) {
       MemAccess ma = make_mem_access(f, aa, gid, i);
@@ -3894,7 +3908,8 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       for (unsigned s = 0; s < nstores && ok; s++)
         if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
-          ok = dag_add_edge(&d, stores[s].node, i, 1);
+          ok = dag_add_edge(&d, stores[s].node, i,
+                            (t->prefer_latency || mem_must_alias(aa, &ma, &stores[s])) ? 1 : 0);
       for (unsigned l = 0; l < nloads && ok; l++)
         if (mem_may_alias_counted(aa, &ma, &loads[l], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + loads[l].node, win_lo + i, stats))

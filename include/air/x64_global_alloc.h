@@ -160,17 +160,36 @@ static void x64_color_spill_words(const AirFunction *f,AirAllocation *a,const in
   free(mem);
 }
 
-/* Bounded cost hint only. Fused operands and call arguments can be
- * implicit here, so never use these estimates to shorten a lifetime.
- * The actual split covers the full post-fusion interval. */
+/* Exact block-local machine-relevant next-use scan (libFirm-style scoring).
+ * Covers ordinary operands, AIR_CALL indirect targets and call arguments,
+ * folded addressing-mode base/index operands, and block exit values.
+ * Used for eviction scoring only; never shortens a post-fusion lifetime. */
 static unsigned x64_next_direct_use(const AirFunction *f, const AirAllocation *a,
                                      unsigned id, unsigned from, unsigned end) {
   for (unsigned i = from; i < end; i++) {
     if (!a->last[i]) continue;
     const AirValue *v = &f->v[i];
+    if (v->op == AIR_CALL) {
+      if (v->aux >= 0 && (unsigned)v->aux < f->ncalls) {
+        const AirCall *c = &f->calls[(unsigned)v->aux];
+        if (!c->is_short && v->a == id) return i;
+        if (c->has_vargc_val && c->vargc_val == id) return i;
+        for (unsigned j = 0; j < c->nargs; j++)
+          if (f->call_args[c->arg_start + j].val == id) return i;
+      }
+      continue;
+    }
     int n = air_arity(v->op);
     if ((n >= 1 && v->a == id) || (n >= 2 && v->b == id) ||
         (n == 3 && v->c == id)) return i;
+    if ((v->op == AIR_LOAD || v->op == AIR_STORE) && v->a < f->nv) {
+      int sp = a->spill[v->a];
+      if (sp == X64_DISP_ADDRESS || sp == X64_SCALED_ADDRESS ||
+          sp == X64_INDEX_ADDRESS || sp == X64_STRUCT_ADDRESS) {
+        const AirValue *av = &f->v[v->a];
+        if (av->a == id || av->b == id) return i;
+      }
+    }
   }
   return end;
 }
@@ -423,7 +442,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
     if (pick < 0) {
       int victim = -1, victim_remat = 0;
       unsigned farthest = 0;
-      unsigned limit = p + 8 < u->end ? p + 8 : u->end;
+      unsigned limit = p + 64 < u->end ? p + 64 : u->end;
       if (limit > f->nv) limit = f->nv;
       int remat_evict = !is_fpr && (f->x64_opt_flags & AIR_X64_OPT_REMAT) != 0 &&
                         !L->abi.explicit_profile && !f->x64_debug &&

@@ -8,6 +8,7 @@ Verifies:
   3. Stale-source fingerprint rejection (modified function misses cleanly).
   4. Exact output parity with GCC across baseline, instrumented, and PGO-use.
 """
+import json
 import os
 import re
 import subprocess as sp
@@ -90,10 +91,16 @@ with tempfile.TemporaryDirectory(prefix="air-native-pgo-") as tmp:
     assert prof.read_bytes()[:8] == b"AIPGO001"
 
     # 3. Build PGO-use binary and verify match + automatic ICACHE_SWITCH activation
-    r_use_vm = run([aircc, "-O3", f"-fprofile-use={prof}", "-c", vm_c, "-o", d / "vm.use.o"], env=env_trace)
+    #    + structured AIR_OPT_REPORT JSONL output.
+    opt_rep = d / "opt_report.jsonl"
+    env_rep = {**env_trace, "AIR_OPT_REPORT": str(opt_rep)}
+    r_use_vm = run([aircc, "-O3", f"-fprofile-use={prof}", "-c", vm_c, "-o", d / "vm.use.o"], env=env_rep)
     r_use_main = run([aircc, "-O3", f"-fprofile-use={prof}", "-c", main_c, "-o", d / "main.use.o"], env=env_trace)
     assert "matched=1 missed=0 icache_switch_auto=1" in r_use_vm.stderr, r_use_vm.stderr
     assert "matched=1 missed=0" in r_use_main.stderr, r_use_main.stderr
+    rows = [json.loads(line) for line in opt_rep.read_text().splitlines() if line.strip()]
+    vm_row = next(r for r in rows if r["fn"] == "dispatch_vm")
+    assert vm_row["pgo_matched"] == 1 and vm_row["pgo_switch_auto"] == 1 and vm_row["pgo_entry"] > 0, vm_row
 
     # Explicit --no-air-icache-switch must override automatic PGO switch layout.
     r_no_sw = run([aircc, "-O3", f"-fprofile-use={prof}", "--no-air-icache-switch",

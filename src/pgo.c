@@ -335,6 +335,39 @@ int air_pgo_profile_find(const AirPgoProfile *prof, const char *name,
   return air_pgo_profile_find_ex(prof, name, 0, nblocks, counts_out, NULL, NULL);
 }
 
+int air_pgo_profile_find_by_name(const AirPgoProfile *prof, const char *name,
+                                 uint64_t *entry_count_out,
+                                 unsigned *nblocks_out,
+                                 uint64_t *counts_buf, unsigned buf_cap) {
+  if (!prof || !name || !*name) return 0;
+  AirPgoProfile *mprof = (AirPgoProfile *)(uintptr_t)prof;
+  pgo_lock(&mprof->lock);
+  int match = -1;
+  for (unsigned i = 0; i < prof->count; i++) {
+    if (!strcmp(prof->entries[i].name, name)) {
+      if (match >= 0) {
+        /* Ambiguous multi-TU static symbol name: decline rather than guess. */
+        pgo_unlock(&mprof->lock);
+        return 0;
+      }
+      match = (int)i;
+    }
+  }
+  int found = 0;
+  if (match >= 0) {
+    const AirPgoEntry *e = &prof->entries[match];
+    if (entry_count_out) *entry_count_out = e->nblocks ? e->counts[0] : 0;
+    if (nblocks_out) *nblocks_out = e->nblocks;
+    if (counts_buf && buf_cap && e->nblocks) {
+      unsigned ncopy = e->nblocks < buf_cap ? e->nblocks : buf_cap;
+      memcpy(counts_buf, e->counts, (size_t)ncopy * sizeof *counts_buf);
+    }
+    found = 1;
+  }
+  pgo_unlock(&mprof->lock);
+  return found;
+}
+
 static int pgo_load_into_unlocked(AirPgoProfile *dst, const char *path) {
   FILE *fp = fopen(path, "rb");
   if (!fp) return 0;
@@ -807,14 +840,12 @@ uint64_t air_pgo_fn_fingerprint(const AirFunction *f, const char *name,
     h = fp_u8(h, c->is_self_tail);
     h = fp_u8(h, c->is_sibling_tail);
     h = fp_u8(h, c->sysv_ret_abi);
-    h = fp_u32(h, (uint32_t)c->short_data_idx);
     h = fp_u32(h, (uint32_t)c->vargc_imm);
     h = fp_u32(h, c->vargc_val);
     h = fp_u32(h, (uint32_t)c->sysv_ret_offset);
     h = fp_u8(h, c->x64_skip_rax_setup);
     h = fp_u8(h, c->x64_ms_abi);
     h = fp_u8(h, c->x64_tls_gd);
-    h = fp_u32(h, (uint32_t)c->tls_gd_data_idx);
     h = fp_u32(h, c->vararg_fixed);
   }
   h = fp_u32(h, f->ncall_args);
@@ -871,7 +902,10 @@ uint64_t air_pgo_fn_fingerprint(const AirFunction *f, const char *name,
     h = fp_u32(h, v->a);
     h = fp_u32(h, v->b);
     h = fp_u32(h, v->c);
-    h = fp_u32(h, (uint32_t)v->aux);
+    /* Exclude TU-order symbol indices on DATA_ADDR/SHORT_ADDR so function
+     * layout reordering and edits to unrelated neighbors keep stable hashes. */
+    if (v->op != AIR_DATA_ADDR && v->op != AIR_SHORT_ADDR)
+      h = fp_u32(h, (uint32_t)v->aux);
     if (v->op != AIR_IMM || !imm_is_callee || !imm_is_callee[i])
       h = fp_u64(h, v->imm);
   }

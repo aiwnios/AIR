@@ -690,12 +690,50 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
         unsigned wnrd = 0;
         int whw = 0;
         if (air_aa_wide_op_accesses(facts, f, i, wrds, &wnrd, &wwr, &whw)) {
+          /* CompCert-style copy equation transport: when a small aggregate
+           * copy moves between proven non-overlapping compiler-frame ranges,
+           * shift any fully contained pre-copy source equations to the
+           * destination before invalidating destination entries. Never keep
+           * the source addr ID (UINT_MAX disables the addr-ID shortcut). */
+          AaLoad shifted[16];
+          unsigned nshifted = 0;
+          if (v->op == AIR_MEMCPY_SMALL && wnrd == 1 && whw &&
+              wrds[0].frame.known && wwr.frame.known &&
+              wrds[0].frame.width && wwr.frame.width == wrds[0].frame.width &&
+              air_aa_access_disjoint(&wrds[0], &wwr)) {
+            int64_t s_lo = wrds[0].frame.offset;
+            int64_t s_hi = s_lo + (int64_t)wrds[0].frame.width;
+            int64_t delta = wwr.frame.offset - s_lo;
+            for (unsigned j = 0; j < navail && nshifted < 16; j++) {
+              const AaLoad *e = &avail[j];
+              if (!e->acc.frame.known || !e->width) continue;
+              int64_t e_lo = e->acc.frame.offset;
+              int64_t e_hi = e_lo + (int64_t)e->width;
+              if (e_lo < s_lo || e_hi > s_hi) continue;
+              AirAaAccess dacc = wwr;
+              dacc.frame.offset = e_lo + delta;
+              dacc.frame.width = e->width;
+              dacc.width = e->width;
+              dacc.is_store = 0;
+              dacc.type_tag = 0;
+              shifted[nshifted++] = (AaLoad){
+                  e->value, UINT_MAX, e->width, e->aux, e->type, dacc,
+                  e->narrow_store};
+            }
+          }
           if (whw) {
             unsigned kept = 0;
             for (unsigned j = 0; j < navail; j++)
               if (air_aa_access_disjoint(&avail[j].acc, &wwr))
                 avail[kept++] = avail[j];
             navail = kept;
+          }
+          for (unsigned j = 0; j < nshifted; j++) {
+            if (navail == AA_AVAIL_MAX) {
+              memmove(avail, avail + 1, (AA_AVAIL_MAX - 1) * sizeof *avail);
+              navail--;
+            }
+            avail[navail++] = shifted[j];
           }
         } else {
           navail = 0;

@@ -92,6 +92,14 @@ int air_pgo_profile_add_ex(AirPgoProfile *prof, const char *name,
 int air_pgo_profile_find(const AirPgoProfile *prof, const char *name,
                          unsigned nblocks, uint64_t *counts_out);
 
+/* Thread-safe name-only lookup for module-level call-edge layout planning.
+ * Rejects ambiguous duplicate names across TUs (returns 0 if >1 entry matches).
+ * Copies min(e->nblocks, buf_cap) block counts into counts_buf if non-NULL. */
+int air_pgo_profile_find_by_name(const AirPgoProfile *prof, const char *name,
+                                 uint64_t *entry_count_out,
+                                 unsigned *nblocks_out,
+                                 uint64_t *counts_buf, unsigned buf_cap);
+
 /* Extended thread-safe lookup matching (name, nblocks, cfg_hash) (or
  * cfg_hash == 0 wildcard). Under the profile lock, copies nblocks entries into
  * caller-owned `counts_out` (if non-NULL) and `branch_prob_out` (if non-NULL;

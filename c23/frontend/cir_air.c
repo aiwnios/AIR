@@ -2672,20 +2672,24 @@ static unsigned fn_layout_align_log2(void){
 }
 
 static double fn_layout_cold_percent(void){
-  const char *v=getenv("AIR_FN_LAYOUT_COLD");
-  if(!v||!*v)return 1.0;
-  double d=strtod(v,NULL);
-  if(!(d>=0))return 0;
-  return d>100?100:d;
+  static int init=0;
+  static double cached=1.0;
+  if(!init){
+    init=1;
+    const char *v=getenv("AIR_FN_LAYOUT_COLD");
+    if(v&&*v){
+      double d=strtod(v,NULL);
+      cached=!(d>=0)?0.0:(d>100.0?100.0:d);
+    }
+  }
+  return cached;
 }
 
-/* Plan the physical order of the module's functions. Weights come from PGO
- * entry counts when the caller has them; the C23 frontend has no profile at
- * this commit, so it derives static weights: each call site contributes
- * 2^loop_depth, and that call flow propagates from external entry points
- * (call frequency x loop depth). Unreachable functions end with weight zero
- * and land in the cold section. Returns 1 when a plan was built. */
-static int fn_layout_plan_module(const CirModule *m,AirFnLayoutPlan *plan){
+/* Plan the physical order of the module's functions. When a PGO profile is
+ * loaded, measured entry counts and per-block call counts drive call-edge
+ * affinity directly (falling back to static 2^loop_depth for unmatched
+ * functions; unknown is never treated as zero). Returns 1 when a plan was built. */
+static int fn_layout_plan_module(const CirModule *m,const AirPgoProfile *pgo,AirFnLayoutPlan *plan){
   unsigned n=(unsigned)m->len;
   if(n<2)return 0;
   unsigned cap=16;
@@ -2693,11 +2697,13 @@ static int fn_layout_plan_module(const CirModule *m,AirFnLayoutPlan *plan){
   unsigned *slots=calloc(cap,sizeof *slots);
   double *base=calloc(n,sizeof *base),*outf=calloc(n,sizeof *outf);
   double *w=malloc(n*sizeof *w),*nw=malloc(n*sizeof *nw);
+  uint8_t *has_pgo=calloc(n,1);
   FnCallSite *sites=NULL;
   unsigned nsites=0,csites=0;
   AirFnLayoutEdge *edges=NULL;
   AirFnLayoutNode *nodes=NULL;
-  int ok=slots&&base&&outf&&w&&nw;
+  uint64_t *pgo_blk=pgo?malloc(AIR_PGO_MAX_INSTRUMENT_BLOCKS*sizeof *pgo_blk):NULL;
+  int ok=slots&&base&&outf&&w&&nw&&has_pgo&&(!pgo||pgo_blk);
   if(ok){
     for(unsigned j=0;j<n;j++){
       const char *name=m->fns[j]->name;
@@ -2706,16 +2712,32 @@ static int fn_layout_plan_module(const CirModule *m,AirFnLayoutPlan *plan){
       slots[at]=j+1;
     }
   }
+  unsigned pgo_hits=0;
   for(unsigned j=0;ok&&j<n;j++){
     const CirFn *f=m->fns[j];
     unsigned *depth=cir_block_loop_depth(f);
-    base[j]=(!f->internal||!strcmp(f->name,"main"))?1.0:0.0;
+    uint64_t pgo_entry=0;
+    unsigned pgo_nb=0;
+    if(pgo&&air_pgo_profile_find_by_name(pgo,f->name,&pgo_entry,&pgo_nb,
+                                         pgo_blk,AIR_PGO_MAX_INSTRUMENT_BLOCKS)){
+      has_pgo[j]=1;
+      pgo_hits++;
+      base[j]=(double)pgo_entry;
+    }else{
+      base[j]=(!f->internal||!strcmp(f->name,"main"))?1.0:0.0;
+    }
     for(size_t b=0;b<f->len&&ok;b++)
       for(size_t k=0;k<f->blocks[b].len;k++){
         const CirInst *in=&f->blocks[b].inst[k];
         if(in->op!=CIR_CALL)continue;
         unsigned d=depth?(depth[b+1]>6?6:depth[b+1]):0;
-        double factor=(double)(1u<<d);
+        double factor;
+        if(has_pgo[j]){
+          if(b<pgo_nb)factor=(double)pgo_blk[b];
+          else factor=(double)pgo_entry*(double)(1u<<d);
+        }else{
+          factor=(double)(1u<<d);
+        }
         outf[j]+=factor;
         const char *sym=in->sym;
         if(!sym)continue;
@@ -2734,18 +2756,20 @@ static int fn_layout_plan_module(const CirModule *m,AirFnLayoutPlan *plan){
       }
     free(depth);
   }
-  /* Propagate call flow from the entry points; damping keeps recursion
-   * convergent. 0.85 mirrors a page-rank-style fixed point. */
+  /* Propagate call flow from entry points (or keep measured PGO entry weights
+   * directly when most functions carry real counts). */
   if(ok){
     for(unsigned j=0;j<n;j++)w[j]=base[j];
-    for(unsigned iter=0;iter<8;iter++){
-      memcpy(nw,base,n*sizeof *nw);
-      for(unsigned k=0;k<nsites;k++){
-        const FnCallSite *s=&sites[k];
-        if(outf[s->caller]>0)
-          nw[s->callee]+=0.85*w[s->caller]*s->factor/outf[s->caller];
+    if(!pgo_hits){
+      for(unsigned iter=0;iter<8;iter++){
+        memcpy(nw,base,n*sizeof *nw);
+        for(unsigned k=0;k<nsites;k++){
+          const FnCallSite *s=&sites[k];
+          if(outf[s->caller]>0)
+            nw[s->callee]+=0.85*w[s->caller]*s->factor/outf[s->caller];
+        }
+        double *tmp=w;w=nw;nw=tmp;
       }
-      double *tmp=w;w=nw;nw=tmp;
     }
   }
   if(ok){
@@ -2756,15 +2780,16 @@ static int fn_layout_plan_module(const CirModule *m,AirFnLayoutPlan *plan){
   if(ok){
     for(unsigned k=0;k<nsites;k++){
       const FnCallSite *s=&sites[k];
-      double flow=outf[s->caller]>0?w[s->caller]*s->factor/outf[s->caller]:0;
+      double flow=has_pgo[s->caller]?s->factor:
+                  (outf[s->caller]>0?w[s->caller]*s->factor/outf[s->caller]:0);
       edges[k]=(AirFnLayoutEdge){s->caller,s->callee,flow};
     }
     for(unsigned j=0;j<n;j++)nodes[j]=(AirFnLayoutNode){w[j],cir_fn_size_estimate(m->fns[j])};
     ok=air_fn_layout_plan(nodes,n,edges,nsites,fn_layout_align_log2(),
-                          fn_layout_cold_percent(),plan);
+                          pgo?0.0:fn_layout_cold_percent(),plan);
   }
-  free(slots);free(base);free(outf);free(w);free(nw);free(sites);
-  free(edges);free(nodes);
+  free(slots);free(base);free(outf);free(w);free(nw);free(has_pgo);
+  free(pgo_blk);free(sites);free(edges);free(nodes);
   return ok;
 }
 
@@ -2903,7 +2928,20 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
               options->pgo_use_path,(unsigned long long)pgo_prof.build_id,
               (unsigned long long)options->pgo_build_id);
   }
-  bool pgo_trace=getenv("AIR_PGO_TRACE")!=NULL;
+  static int pgo_trace_cached=-1;
+  if(pgo_trace_cached<0)pgo_trace_cached=getenv("AIR_PGO_TRACE")!=NULL;
+  bool pgo_trace=pgo_trace_cached!=0;
+  static int opt_report_init=0;
+  static const char *opt_report_path=NULL;
+  if(!opt_report_init){
+    opt_report_init=1;
+    const char *rp=getenv("AIR_OPT_REPORT");
+    if(rp&&*rp)opt_report_path=rp;
+  }
+  FILE *opt_report_fp=NULL;
+  if(opt_report_path){
+    opt_report_fp=!strcmp(opt_report_path,"-")?stderr:fopen(opt_report_path,"a");
+  }
   unsigned pgo_matched=0,pgo_missed=0,pgo_sw_enabled=0;
   CirPgoRec *pgo_recs=NULL;
   unsigned npgo_recs=0,cap_pgo_recs=0;
@@ -2914,11 +2952,12 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
    * would cross reordered buffers) and placement proofs keep source order. */
   AirFnLayoutPlan fnplan;
   memset(&fnplan,0,sizeof fnplan);
-  bool fn_layout=options&&options->air_fn_layout&&mod_target==CIR_TARGET_X86_64&&
+  bool fn_layout=options&&(options->air_fn_layout||pgo_use_loaded)&&
+    mod_target==CIR_TARGET_X86_64&&
     !wasm_target&&!verify_placement&&!options->debug_input&&m->len>1;
   for(size_t j=0;fn_layout&&j<m->len;j++)
     if(m->fns[j]->section||m->fns[j]->retain||options->function_sections)fn_layout=false;
-  if(fn_layout&&!fn_layout_plan_module(m,&fnplan))fn_layout=false;
+  if(fn_layout&&!fn_layout_plan_module(m,pgo_use_loaded?&pgo_prof:NULL,&fnplan))fn_layout=false;
   for(size_t oi=0;oi<m->len;oi++) {
     size_t j=fn_layout?fnplan.order[oi]:oi;
     CirTarget fn_target=mod_target;
@@ -3226,10 +3265,14 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     } else {
     AirMachineCode code={0};AirRelocs rel={0};AirCompileError err={0};
     AirPgoHints pgo_hints={0};
-    bool pgo_pop_sym=false;
+    bool pgo_pop_sym=false,fn_pgo_matched=false,fn_pgo_sw_auto=false;
+    uint64_t fn_pgo_entry=0;
+    if(opt_report_fp&&!s.f.x64_opt_stats)s.f.x64_opt_stats=&shared_stats;
     if(pgo_use_loaded){
       if(air_pgo_attach(&s.f,&pgo_prof,s.src->name,&pgo_hints)){
         pgo_matched++;
+        fn_pgo_matched=true;
+        fn_pgo_entry=pgo_hints.block_counts?pgo_hints.block_counts[0]:0;
         /* Proven cold function (0 entry executions in matching profile):
          * move to .text.unlikely so hot functions pack densely in L1i. */
         if(pgo_hints.block_counts&&pgo_hints.block_counts[0]==0&&
@@ -3246,6 +3289,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
           if(s.f.nswitches>0&&!options->x64_icache_switch_explicit_off){
             s.f.x64_opt_flags|=AIR_X64_OPT_ICACHE_SWITCH;
             pgo_sw_enabled++;
+            fn_pgo_sw_auto=true;
           }
         }
       }else{
@@ -3333,6 +3377,18 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         fprintf(out,"\t# AIR x64 %s: spill_slots=%u remat_values=%u\n",s.src->name,
                 shared_stats.spill_slots,shared_stats.remat_values);
     }
+    if(opt_report_fp){
+      fprintf(opt_report_fp,
+              "{\"fn\":\"%s\",\"blocks\":%u,\"values\":%u,\"code_bytes\":%u,"
+              "\"spills\":%u,\"remats\":%u,\"pgo_matched\":%d,\"pgo_entry\":%llu,"
+              "\"pgo_switch_auto\":%d,\"cold_section\":%d,"
+              "\"icache_aligned\":%u,\"icache_pad\":%u}\n",
+              s.src->name,s.f.nb,s.f.nv,(unsigned)code.size,
+              shared_stats.spill_slots,shared_stats.remat_values,
+              fn_pgo_matched?1:0,(unsigned long long)fn_pgo_entry,
+              fn_pgo_sw_auto?1:0,s.cold_text?1:0,
+              shared_stats.icache_aligned,shared_stats.icache_pad_bytes);
+    }
     function_output(out,&s,&code,&rel,j);
     if(pgo_pop_sym)s.symbols->len--;
     air_machine_code_dispose(&code);air_relocs_dispose(&rel);
@@ -3346,6 +3402,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       free(hazard_certs);
     }
   }
+  if(opt_report_fp&&opt_report_fp!=stderr)fclose(opt_report_fp);
   if(fn_layout)air_fn_layout_plan_dispose(&fnplan);
   air_cir_free(&shared_cir);
   if(wasm_target){

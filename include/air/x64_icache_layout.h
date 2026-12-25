@@ -834,6 +834,21 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
   }
 
   /* ---- Edge weights ---- */
+  /* Compute block in-degrees when PGO counts and switches are present so
+   * single-predecessor switch targets recover exact edge flow instead of
+   * uniform division across all switch cases. */
+  uint32_t *sw_indeg = NULL;
+  if (have_counts && cfg && f->nswitches) {
+    sw_indeg = (uint32_t *)calloc(nb, sizeof *sw_indeg);
+    if (sw_indeg) {
+      for (unsigned u = 0; u < nb; u++) {
+        unsigned tmp[2], ns;
+        const unsigned *sv = air_x64_icache_succ_view(f, cfg, u, tmp, &ns);
+        for (unsigned j = 0; j < ns; j++)
+          if (sv[j] < nb) sw_indeg[sv[j]]++;
+      }
+    }
+  }
   unsigned nedges = 0;
   for (unsigned k = 0; k < nb; k++) {
     const AirBlock *b = &f->block[k];
@@ -859,6 +874,31 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
         if (weight[b->target] > 0)
           edges[nedges++] = (AirX64IcacheEdge){k, b->target, taken};
       }
+    } else if (have_counts && cfg && b->exit == AIR_SWITCH && sw_indeg) {
+      unsigned tmp[2], ns;
+      const unsigned *s = air_x64_icache_succ_view(f, cfg, k, tmp, &ns);
+      double exact_sum = 0.0, shared_sum = 0.0;
+      for (unsigned j = 0; j < ns; j++) {
+        unsigned t = s[j];
+        if (t >= nb || weight[t] <= 0) continue;
+        if (sw_indeg[t] == 1u) exact_sum += weight[t];
+        else shared_sum += weight[t];
+      }
+      double rem_w = weight[k] > exact_sum ? weight[k] - exact_sum : 0.0;
+      for (unsigned j = 0; j < ns; j++) {
+        unsigned t = s[j];
+        if (t >= nb || weight[t] <= 0) continue;
+        double ew;
+        if (sw_indeg[t] == 1u) {
+          ew = weight[t] < weight[k] ? weight[t] : weight[k];
+        } else if (shared_sum > 0.0 && rem_w > 0.0) {
+          ew = rem_w * (weight[t] / shared_sum);
+          if (ew > weight[t]) ew = weight[t];
+        } else {
+          ew = ns ? weight[k] / (double)ns : 0.0;
+        }
+        if (ew > 0.0) edges[nedges++] = (AirX64IcacheEdge){k, t, ew};
+      }
     } else {
       unsigned tmp[2],ns;
       const unsigned *s=air_x64_icache_succ_view(f,cfg,k,tmp,&ns);
@@ -868,6 +908,7 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
           edges[nedges++] = (AirX64IcacheEdge){k, s[j], w};
     }
   }
+  free(sw_indeg);
   x64i_edge_sort(edges, nedges);
 
   /* ---- Chain build ---- */

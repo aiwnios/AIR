@@ -651,11 +651,54 @@ static void test_wide_op_aa_and_dse(void) {
   air_aa_facts_dispose(&f2);
 }
 
+/* CompCert-style copy equation transport across non-overlapping AIR_MEMCPY_SMALL
+ * on compiler-proven frame intervals, plus overlapping negative control. */
+static void test_memcpy_equation_transport(void) {
+  AirValue v[] = {
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-32}, /* 0: src [-32,-16) */
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-16}, /* 1: dst [-16,0) */
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 77},                   /* 2 */
+    {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 2, .aux = 8},  /* 3: src[0] = 77 */
+    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 1, .b = 0, .imm = 16}, /* 4: dst = src */
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 1, .aux = 8},           /* 5: load dst[0] -> fwd 77 */
+  };
+  AirBlock bb = {.start = 0, .end = 6, .exit = AIR_RET, .result = 5};
+  AirFunction f = {.v = v, .nv = 6, .vcap = 6, .block = &bb, .nb = 1, .bcap = 1,
+                   .frame_size = 32,
+                   .x64_opt_flags = AIR_X64_OPT_STRICT_ALIAS | AIR_X64_OPT_VECTOR_AA};
+  AirAaFacts facts = {0};
+  assert(air_aa_facts_build(&f, &facts));
+  unsigned fwd = 0;
+  assert(air_aa_eliminate_redundant_loads(&f, &facts, &fwd));
+  assert(fwd == 1 && f.v[5].op == AIR_NOP && bb.result == 2);
+  air_aa_facts_dispose(&facts);
+
+  /* Negative control: overlapping copy [-24,-8) <- [-32,-16) must NOT transport. */
+  AirValue v2[] = {
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-32}, /* 0 */
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-24}, /* 1 */
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 77},                   /* 2 */
+    {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 2, .aux = 8},  /* 3 */
+    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 1, .b = 0, .imm = 16}, /* 4: overlaps */
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 1, .aux = 8},           /* 5 */
+  };
+  AirBlock bb2 = {.start = 0, .end = 6, .exit = AIR_RET, .result = 5};
+  AirFunction f2 = {.v = v2, .nv = 6, .vcap = 6, .block = &bb2, .nb = 1, .bcap = 1,
+                    .frame_size = 32,
+                    .x64_opt_flags = AIR_X64_OPT_STRICT_ALIAS | AIR_X64_OPT_VECTOR_AA};
+  assert(air_aa_facts_build(&f2, &facts));
+  fwd = 0;
+  assert(air_aa_eliminate_redundant_loads(&f2, &facts, &fwd));
+  assert(fwd == 0 && f2.v[5].op == AIR_LOAD);
+  air_aa_facts_dispose(&facts);
+}
+
 int main(void) {
   test_c_scalar_classes();
   test_v128_explicit_ranges();
   test_v128_schedule();
   test_wide_op_aa_and_dse();
+  test_memcpy_equation_transport();
   test_overlap();
   test_equal();
   test_contains();
