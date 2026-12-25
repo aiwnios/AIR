@@ -4267,7 +4267,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
 
       int prev_zf = zf_val;
       zf_val = -1;
-      if (fn_has_ymm && (ymm_dirty || fn_has_v256_var) &&
+      if (fn_has_ymm && (ymm_dirty || fn_has_v256_var || s->use_vex_sse) &&
           (v->op == AIR_CALL || v->op == AIR_RAW_ASM)) {
         /* Always clean upper YMM/ZMM state at ABI/inline-asm boundaries so
          * legacy SSE callers/callees never suffer AVX-SSE transition stalls. */
@@ -6969,7 +6969,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     off->end[k] = s->len;
     if (b->exit == AIR_RET) {
       if (!tail_returned) {
-        if (fn_has_ymm && (ymm_dirty || fn_has_v256_var)) {
+        if (fn_has_ymm && (ymm_dirty || fn_has_v256_var || s->use_vex_sse)) {
           x64_vzeroupper(s);
           ymm_dirty = 0;
         }

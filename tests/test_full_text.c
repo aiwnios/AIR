@@ -96,6 +96,55 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f u64 f64\nblock 0\n"
         "0 = arg f64 0 0 0 0 0\n1 = imm u64 0 0 0 0 0\n"
         "2 = v128_splat_rr v128 0 0 0 0 8\nret 1\n");
+    if (op == AIR_V256_FMADD_RR)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 v256 v256\nblock 0\n"
+        "0 = arg v256 0 0 0 0 0\n1 = arg v256 0 0 0 0 1\n"
+        "2 = v256_fmadd_rr v256 0 1 1 0 8\nret 0\n");
+    if (op == AIR_VEC_CMP_MASK)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 v128 v128\nblock 0\n"
+        "0 = arg v128 0 0 0 0 0\n1 = arg v128 0 0 0 0 1\n"
+        "2 = vec_cmp_mask u64 0 1 0 %d 8\nret 2\n",
+        (int)(AIR_CC_SGT | AIR_CMP_MASK_FP));
+    if (op == AIR_SVEC_VL)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64\nblock 0\n"
+        "0 = imm u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 0\n"
+        "2 = svec_vl u64 0 0 0 0 %d\nret 2\n", (int)AIR_F64);
+    if (op == AIR_SVEC_SETVL)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 0\n"
+        "2 = svec_setvl u64 0 0 0 0 %d\nret 2\n", (int)AIR_F64);
+    if (op == AIR_SVEC_LOAD)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 0\n"
+        "2 = svec_load svec 0 0 0 0 %d\nret 0\n", (int)AIR_F64);
+    if (op == AIR_SVEC_STORE)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64 svec\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = arg svec 0 0 0 0 1\n"
+        "2 = svec_store u64 0 1 0 0 %d\nret 0\n", (int)AIR_F64);
+    if (op == AIR_SVEC_SPLAT)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 f64\nblock 0\n"
+        "0 = arg f64 0 0 0 0 0\n1 = imm u64 0 0 0 0 0\n"
+        "2 = svec_splat svec 0 0 0 0 %d\nret 1\n", (int)AIR_F64);
+    if (op == AIR_SVEC_LANE)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 svec svec\nblock 0\n"
+        "0 = arg svec 0 0 0 0 0\n1 = arg svec 0 0 0 0 1\n"
+        "2 = svec_lane svec 0 1 0 %d %d\nret 0\n", (int)AIR_LANE_FADD, (int)AIR_F64);
+    if (op == AIR_SVEC_FMADD)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 svec svec\nblock 0\n"
+        "0 = arg svec 0 0 0 0 0\n1 = arg svec 0 0 0 0 1\n"
+        "2 = svec_fmadd svec 0 1 1 0 %d\nret 0\n", (int)AIR_F64);
+    if (op == AIR_SVEC_REDUCE)
+      n = snprintf(text,sizeof text,"air 3\nfn f f64 svec\nblock 0\n"
+        "0 = arg svec 0 0 0 0 0\n1 = imm u64 0 0 0 0 0\n"
+        "2 = svec_reduce f64 0 0 0 %d %d\nret 2\n", (int)AIR_LANE_FADD, (int)AIR_F64);
+    if (op == AIR_SVEC_CMP_MASK)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 svec svec\nblock 0\n"
+        "0 = arg svec 0 0 0 0 0\n1 = arg svec 0 0 0 0 1\n"
+        "2 = svec_cmp_mask u64 0 1 0 %d %d\nret 2\n", (int)AIR_CC_SGT, (int)AIR_F64);
+    if (op == AIR_SVEC_EXTRACT)
+      n = snprintf(text,sizeof text,"air 3\nfn f f64 svec\nblock 0\n"
+        "0 = arg svec 0 0 0 0 0\n1 = imm u64 0 0 0 0 0\n"
+        "2 = svec_extract f64 0 1 0 0 %d\nret 2\n", (int)AIR_F64);
     if (op == AIR_X64_PAUSE)
       n = snprintf(text,sizeof text,"air 3\nfn f u64\nblock 0\n"
         "0 = imm u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"

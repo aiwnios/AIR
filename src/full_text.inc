@@ -17,16 +17,22 @@ const char *air_exit_name(AirExit exit) {
   return (unsigned)exit < AIR_EXIT_COUNT ? names[exit] : NULL;
 }
 
-static int full_type(const char *s, AirType *t) {
+static int full_type_vb(const char *s, AirType *t, uint8_t *vb) {
+  if (vb) *vb = 0;
   if (word(s,"f32")) { *t = AIR_F32; return 1; }
   if (word(s,"f64")) { *t = AIR_F64; return 1; }
-  if (word(s,"svec") || word(s,"v128") || word(s,"v256") || word(s,"v512")) {
-    *t = AIR_SVEC; return 1;
-  }
+  if (word(s,"svec")) { *t = AIR_SVEC; if (vb) *vb = 0; return 1; }
+  if (word(s,"v128")) { *t = AIR_SVEC; if (vb) *vb = 16; return 1; }
+  if (word(s,"v256")) { *t = AIR_SVEC; if (vb) *vb = 32; return 1; }
+  if (word(s,"v512")) { *t = AIR_SVEC; if (vb) *vb = 64; return 1; }
   static const char *names[] = {"i8","u8","i16","u16","i32","u32"};
   for (unsigned j=0;j<sizeof names/sizeof names[0];j++)
     if (word(s,names[j])) { *t=(AirType)(AIR_I8+j); return 1; }
   return type(s,t);
+}
+
+static int full_type(const char *s, AirType *t) {
+  return full_type_vb(s, t, NULL);
 }
 
 static int signed_aux(const char *s, int *out) {
@@ -142,7 +148,7 @@ static const char *full_value(Program *p, int n, char **w) {
   unsigned id;
   AirValue v = {.line=(int)p->line};
   if (n != 9 || !number(w[0],FULL_MAX_VALUES,&id) || id != f->nv ||
-      !word(w[1],"=") || !full_type(w[3],&v.type) || !number(w[4],FULL_MAX_VALUES,&v.a) ||
+      !word(w[1],"=") || !full_type_vb(w[3],&v.type,&v.vec_bytes) || !number(w[4],FULL_MAX_VALUES,&v.a) ||
       !number(w[5],FULL_MAX_VALUES,&v.b) || !number(w[6],FULL_MAX_VALUES,&v.c) ||
       !signed_aux(w[7],&v.aux) ||
       !literal(w[8],*w[8]=='-' ? AIR_I64 : AIR_U64,&v.imm))
