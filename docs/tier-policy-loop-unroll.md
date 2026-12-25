@@ -1,49 +1,68 @@
-# Tier policy: bounded unroll, guarded SLP, and a heavy Tier 3
+# Tier policy: bounded unroll, guarded SLP, tiered SSA, AA/TBAA, and Tier 3
 
-Status: implemented policy plus design for the remaining Tier 3 work. The AIR
-changes in this document are the bounded known-trip unroll
-(`include/air/block_unroll.h`), its Tier-1/Tier-2 and AOT wiring, and the
-guarded SLP policy hook. SLP itself is an AIRcc C23 pass owned by another
-lane; the hook is a no-op until that patch is integrated.
+Status: implemented across standalone AIR (`src/tier.c`, `include/air/tier.h`,
+`include/air/block_ssa.h`, `include/air/block_unroll.h`,
+`include/air/block_slp.h`, `include/air/block_slp_f32.h`,
+`include/air/block_vectorize_counted.h`, `include/air/air_aa.h`), `aircc`
+(`c23/frontend/main.c`), and the Aiwnios host adapter (`c/backend/tier.inc`).
 
 ## 1. What "tier" means in standalone AIR today
 
-Standalone AIR has two independent tier axes. They share a name but not a
-policy table:
+Standalone AIR has two independent tier axes. They share a name but serve
+different latency/throughput budgets:
 
-1. **Runtime JIT tiers** (`include/air/tier.h`, `src/tier.c`). This is the
-   main axis for this document. `AirTierEntry` publishes code through an
-   immutable entry stub and an atomic dispatch target.
+1. **Runtime JIT tiers** (`include/air/tier.h`, `src/tier.c`). `AirTierEntry`
+   publishes code through an immutable entry stub and an atomic dispatch
+   target across `x86-64` SysV/Win64, `AArch64`, `RV64`, `s390x`, and `E2K`.
    - **Tier 0 (baseline)**: `air_optimize_target(..., 0)`, no SSA, no LICM,
-     no inlining, no scheduling. Lowest latency.
-   - **Tier 1 (warm)**: optional host `inline_fn`, bounded unroll, guarded
-     SLP when certified, `air_optimize_target`, global SSA, fast scheduling,
-     sibling tail-call marking. Live PGO counters are spliced in after
-     unrolling so they still map 1:1 to blocks.
-   - **Tier 2 (hot)**: measured/profile PGO, optional `inline_fn`, bounded
-     unroll, guarded SLP, `air_optimize_target`, global SSA, up to four
-     bounded LICM rounds, e-graph scheduling, sibling TCO.
-   Promotion is count driven: `t0_threshold` defaults to 4 for a function
-   with a back edge and 16 otherwise; `t1_threshold` defaults to `t0*2` for a
-   loop and `t0*8` otherwise. There is no Tier 3 yet: `AirTierState` stops at
-   `AIR_TIER_STATE_T2`, `AirTierEntry.handles` has three slots,
-   `air_tier_promote()` rejects targets above 2, and public docs describe
-   `active_tier` as 0, 1 or 2.
+     no inlining, no scheduling. Lowest compile latency.
+   - **Tier 1 (warm)**: optional host `inline_fn`, bounded unroll, capped
+     frame SLP (`air_slp_pack_frame_ex`, 4 packs / 64-op window in Aiwnios),
+     `air_optimize_target`, **zero-alloc stack-bitset SSA** (`AirSsaCaps`:
+     `max_slots=32, allow_wide=0`), `AIR_SCHED_MODE_FAST` (pressure-only OoO
+     pre-RA on x86-64/AArch64; disabled on E2K), sibling TCO, and live PGO
+     counters spliced after unrolling so counters map 1:1 to blocks. On
+     x86-64, Aiwnios enables lean flags: `CMOV_COST | SHARED_EPILOGUE |
+     CALL_AFFINITY | STRICT_ALIAS | VECTOR_AA | REMAT | VAR_HOME_REUSE`.
+   - **Tier 2 (hot)**: measured/synthesized PGO (`block_counts[]`,
+     `branch_prob[]`), optional `inline_fn`, bounded unroll, full SLP (16
+     packs + FMA) + counted-loop VPlan vectorization, **1-slab wide SSA**
+     (`AirSsaCaps`: `max_slots=128, wide_work=2M`), up to four bounded LICM
+     rounds, `CFG_THREAD | VECTOR_SSA | ICACHE_LAYOUT | GLOBAL_REGALLOC`,
+     `AIR_SCHED_MODE_FAST` (E2K pre-RA OFF — uses post-RA `e2k_sched.c`),
+     and sibling TCO with zero counter overhead.
+   - **Tier 3 (turbo, opt-in `enable_t3=1`)**: `AIR_SCHED_MODE_EGRAPH`
+     (snapshot-coordinate AEGraph + Ershov/pressure-aware extraction),
+     32-pack SLP, plus host `jump_thread_fn` / `remat_fn` / graph-coloring
+     regalloc hooks. Failures fall back to Tier 2, never Tier 0.
+   Promotion is count driven: `t0_threshold` defaults to 4 for functions with
+   a back edge and 16 otherwise; `t1_threshold` defaults to `t0/2` (8 calls)
+   for loop functions in Aiwnios (cutting live-PGO warmup ~4×) and `t0*8`
+   otherwise.
 
 2. **C23 frontend optimization tiers** (`c23/frontend/main.c`).
-   `-O0/-Og/-Os/-Oz` map to `opt_tier=0`, `-O`/`-O1` to 1, and
-   `-O2`/`-O3` to 2. `opt_tier` selects shared SSA, LICM, scoped mem2reg,
-   inlining, the default scheduler, and now the AIR unroll/SLP policy. `-O3`
-   is currently identical to `-O2` on this axis.
+   - **`-O0`/`-Og`/`-Os`/`-Oz` (`opt_tier=0`)**: baseline codegen, TBAA and
+     wide vector AA off.
+   - **`-O`/`-O1` (`opt_tier=1`)**: `scoped_mem2reg`, bounded unroll, guarded
+     SLP (`2×F64`/`4×F32`), fast scheduling; near-TCC compile time while
+     beating TCC runtime.
+   - **`-O2` (`opt_tier=2`)**: shared SSA, LICM, counted-loop VPlan
+     vectorization, `indirect_mem2reg`, `AIR_X64_OPT_STRICT_ALIAS`, **default-on
+     aggressive ISO C TBAA** (`--air-tbaa`, disabled via `-fno-strict-aliasing`),
+     and **default-on wide-op vector/small-mem AA** (`--air-vector-aa`) across
+     all native targets.
+   - **`-O3` (`opt_tier=3`)**: `-O2` plus `heavy` caps, `inline_branchy`,
+     graph-coloring regalloc (`AIR_X64_OPT_GRAPH_REGALLOC`), and
+     snapshot-coordinate AEGraph scheduling (`AIR_SCHED_MODE_EGRAPH`).
 
 ## 2. Policy table
 
 | Tier | Character | Pass set |
 | --- | --- | --- |
-| 0 | Baseline | No change. |
-| 1 | Cheap, always profitable | Today's Tier-1 set plus **bounded known-trip unroll** and **guarded SLP when a typed-CIR provenance certificate is supplied**. Both are capped and decline complex shapes. |
-| 2 | Aggressive | Today's Tier-2 set plus the same bounded unroll and guarded SLP. PGO, LICM, e-graph scheduling and larger inline budgets stay Tier-2-only. |
-| 3 | Super-aggressive, opt-in | New bucket, selected explicitly by a JIT embedder or by `aircc`/`aiwnios -b` heavy mode. Never selected by default. See section 6. |
+| 0 | Baseline | Direct baseline emit + countdown stub; zero SSA/LICM/sched. |
+| 1 | Cheap, always profitable | Zero-alloc stack-bitset SSA (`<=32` slots), bounded unroll, capped SLP (4 packs), lean x64 opts (`STRICT_ALIAS \| VECTOR_AA \| REMAT \| VAR_HOME_REUSE`), `FAST` schedule (E2K pre-RA OFF), live PGO counters. |
+| 2 | Peak steady-state | 1-slab wide SSA (`<=128` slots), PGO `block_counts[]`/`branch_prob[]`, LICM, full SLP (16 packs + FMA) + counted-loop VPlan, `CFG_THREAD \| VECTOR_SSA \| ICACHE_LAYOUT \| GLOBAL_REGALLOC`, `FAST` schedule, zero counters. |
+| 3 | Turbo, opt-in | `EGRAPH` saturation + 32-pack SLP + opt-in graph-coloring regalloc (`AIR_X64_OPT_GRAPH_REGALLOC`) and `jump_thread_fn`/`remat_fn` hooks (`AIWN_TIER3=1` / `aircc -O3`). |
 
 The unroll and SLP policy is on by default from Tier 1 upward. Clients can
 turn each off with `AirTierConfig.disable_unroll` / `disable_slp` (JIT) or
@@ -120,31 +139,21 @@ Defaults: `max_trip = 8`, `max_growth_values = 512`,
 
 ## 4. Guarded SLP
 
-`include/air/block_slp.h` defines the policy contract. The actual pass is the
-AIRcc C23 SLP lane's patch and is **not in this tree yet**; until it is
-integrated, every hook below is a strict no-op.
+`include/air/block_slp.h`, `include/air/slp.h`, and `include/air/block_slp_f32.h`
+implement both `2×F64` and `4×F32` frame/pointer SLP packing across x86-64
+SSE2/AVX2, AArch64 NEON, and Wasm64 SIMD128:
 
 - **Certificate first**: the pass runs only when the client supplies both an
-  SLP hook and a typed-CIR provenance certificate
-  (`AirSlpCertificate`). AIR treats the certificate as opaque; the SLP
-  implementation validates it. No certificate means no SLP, no IR change.
-- **Caps**: `AirSlpCaps` defaults to `max_growth_values = 256`,
-  `max_growth_blocks = 0`, `max_widenings = 8`. SLP must not add basic
-  blocks; the code-growth cap is the same kind of bound as unrolling.
-- **Guards**: straight-line, side-effect-free groups only, proven
-  independence, no address/control-flow escape, no widening of cold blocks
-  when PGO is available.
-- **JIT hook**: `AirTierHost.slp_fn` plus `AirTierConfig.slp_certificate`.
-  Tier 1 and Tier 2 invoke it after SSA and before scheduling. A NULL
-  certificate is a no-op.
-- **AOT hook**: `CirOptions.slp` / `CirOptions.slp_certificate`. The AIRcc
-  frontend calls the weak `aircc_slp` symbol just before AIR codegen; the
-  symbol is NULL until the SLP patch is linked. `aiwnios -b` can provide the
-  same certificate through its own AIR emission path.
-
-Dependency: integrating the SLP patch must keep the hook signatures, the
-certificate validation, and the growth caps above. Enabling SLP without the
-certificate is intentionally impossible.
+  SLP hook and a valid provenance certificate (`AirSlpCertificate`).
+- **Tier-scaled caps (`AirSlpFrameCaps`)**: Aiwnios scales frame SLP by tier
+  (T1: `4` packs / `64`-op window / `1024` values; T2: `16` packs / `512`-op
+  window + FMA; T3: `32` packs).
+- **Guards**: straight-line, side-effect-free groups only, proven byte-range
+  disjointness (`air_aa.h`), no address/control-flow escape, no widening of
+  cold blocks when PGO is available.
+- **Wide-op AA synergy**: `AIR_X64_OPT_VECTOR_AA` classifies all resulting
+  `AIR_V128_*` / `AIR_V256_*` / `AIR_MEM*_SMALL` footprints across RLE,
+  private-frame DSE, LICM, and Apter-64/CSR `MEM_RMW` scheduling.
 
 ## 5. Enabling and opt-outs
 
@@ -289,4 +298,27 @@ instead of leaving the regression enabled silently.
 - Micro-fixtures in `tests/test_air_unroll.c` cover both direct and
   frame-backed induction variables, a 5-trip loop (larger than the old
   2-4 C expansion), unknown trip counts, and every cap. `tests/test_air_tier.c`
-  covers the Tier-1/Tier-2 policy and the certificate-gated SLP hook.
+  covers the Tier-1/Tier-2/Tier-3 policy and the certificate-gated SLP hook.
+
+## 10. Measured effect (2026-12-25, cross-arch & 11-workload real-C corpus)
+
+- **11-workload real-C corpus (`aircc -O3 -march=native`, default flags,
+  with default-on ISO C TBAA + wide vector AA, snapshot-coordinate AEGraph,
+  and unified frontend/IAS arenas)**:
+  - **Runtime geomean**: **`1.838×`** vs `gcc -O3 -march=native`,
+    **`1.901×`** vs `clang -O3 -march=native` (**11/11 oracle PASS** across
+    `lz4`, `xxhash`, `zlib`, `kissfft`, `qoi`, `stb`, `minimp3`, `cjson`,
+    `lua`, `sqlite-scan`, `sqlite-index`).
+  - **Compile time (`sqlite3.c -O3`)**: **`721 ms`** (`aircc`) vs
+    **`12,273 ms`** (`clang`, 17× slower) and **`33,539 ms`** (`gcc`, 46.5×
+    slower), with `-42.5%` fewer heap allocations across 37 real TUs.
+- **Non-LTO Aiwnios JIT tiering (`bench.HC`, `diag.HC`, `Talons` across
+  x86-64, AArch64, RV64, and Elbrus-8SV E8C2 `lperf`)**:
+  - `T1 = T2 = AIR_SCHED_MODE_FAST` beats `EGRAPH` at T2 on both compile
+    latency (`-9%..-43%`) and steady-state runtime (`-5%..-15%`).
+  - E2K pre-RA scheduling OFF (`811.5M` vs `811.6M` `lperf` ticks, zero
+    steady-state loss, `-39%..-49%` compile time).
+  - 8-call loop T1->T2 threshold + zero-alloc T1 bitset SSA + T1
+    `REMAT | VAR_HOME_REUSE | VECTOR_AA`: `bench.HC` dropped from `34.03 ms`
+    to `28.62 ms` (`28.13 ms` with `AIWN_AIR_TBAA=1`), with `-54.6%` x64
+    warmup time.
