@@ -1859,12 +1859,6 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
   p_next(p);
   /* Collect member widths first: GNU permits "packed" after the closing
      brace, and it changes allocation-unit placement of preceding members. */
-  typedef struct Member Member;
-  struct Member {
-    Field *field; bool bit,post_packed;
-    unsigned pack,post_alignment; Member *next;
-  };
-  Member *members=NULL,**mtail=&members;
   FieldIndex *index=NULL;
   size_t field_count=0;
   bool promoted=false;
@@ -1911,10 +1905,10 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
       bool flex=ft->kind==TY_ARRAY && ft->incomplete;
       if(ft->kind==TY_FN || (ft->incomplete&&!flex))fe_error(first.loc,"member has incomplete or function type");
       Field *f=fe_alloc(sizeof *f); *f=(Field){.name=fn,.type=ft,.bit_width=(unsigned)width,.attrs=member_attrs};
-      Member *m=fe_alloc(sizeof *m);
-      *m=(Member){.field=f,.bit=bit,.pack=first.pack,.post_packed=post.packed,
-                  .post_alignment=post.alignment};
-      *mtail=m;mtail=&m->next;
+      f->pending.bit=bit;f->pending.pack=first.pack;f->pending.packed=post.packed;
+      /* expect_alignment accepts only zero or powers of two in unsigned range.
+         Encoding zero separately retains the distinction between absent and 1. */
+      if(post.alignment)f->pending.align_log_plus_1=1+__builtin_ctz(post.alignment);
       index=index_member(index,t->fields,f,field_count++,first.loc);
       if(!fn&&!bit)promoted=true;
       *tail=f; tail=&f->next;
@@ -1928,40 +1922,43 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
   /* Promoted names require a recursive search to diagnose ambiguity. */
   if(promoted)free(index);
   else t->field_index=index;
-  if(!members)p_pedantic(p,start.loc,k==TY_UNION?"union has no members":"struct has no members");
+  if(!field_count)p_pedantic(p,start.loc,k==TY_UNION?"union has no members":"struct has no members");
   if(gnu_attribute(p))parse_attributes(p,&att,true,NULL,&att.diagnostics,ALIAS_TYPE);
   fe_attr_validate(p,att.diagnostics,ATTR_TAG_DEF);
-  for(Member *m=members;m;m=m->next) {
-    Field *f=m->field;Type *ft=f->type;unsigned width=f->bit_width;
+  for(Field *f=t->fields;f;f=f->next) {
+    Type *ft=f->type;unsigned width=f->bit_width;
     Attrs fa=final_attrs(ft);
     /* A field's own attribute is queryable. Neither a packed containing
        record nor pragma pack decorates its individual field declarations. */
-    if((fa.packed&&!fa.type_alias)||m->post_packed)
+    if((fa.packed&&!fa.type_alias)||f->pending.packed)
       fe_attr_merge(&f->attrs,&(FeAttrs){.loc=start.loc,.packed=true});
-    bool packed=att.packed||fa.packed||m->post_packed;
+    bool packed=att.packed||fa.packed||f->pending.packed;
     unsigned a=packed?1:ft->align,requested=fa.type_alias?0:fa.alignment;
     /* Alignment of the typedef is part of the member type. Unlike an
        aligned attribute on the member itself, it does not defeat packed. */
-    if(m->post_alignment>requested)requested=m->post_alignment;
+    if(f->pending.align_log_plus_1) {
+      unsigned post_alignment=1u<<(f->pending.align_log_plus_1-1);
+      if(post_alignment>requested)requested=post_alignment;
+    }
     if(requested>a)a=requested;
-    if(m->pack && m->pack<a)a=m->pack;
+    if(f->pending.pack && f->pending.pack<a)a=f->pending.pack;
     f->alignment=a;
     /* GNU pack caps member alignment, but bit-fields become consecutive
        bits even when the cap equals the natural alignment. */
-    if(m->pack)packed=true;
+    if(f->pending.pack)packed=true;
     /* On SysV x86, unnamed bit-fields reserve bits and obey the same
        allocation-unit boundaries, but do not raise aggregate alignment.
        This applies to nonzero widths in structs and unions as well. */
-    if((!m->bit||f->name)&&a>maxalign)maxalign=a;
+    if((!f->pending.bit||f->name)&&a>maxalign)maxalign=a;
     size_t startbit=k==TY_UNION?0:endbits,finish;
-    if(m->bit) {
+    if(f->pending.bit) {
       /* A GNU alignment attribute moves the start of this field, not just
          the end of the record. It leaves the base type's storage unit
          intact. A pragma-pack cap applies to nonzero-width fields only. */
       unsigned storage_align=fa.unaltered_alignment&&!fa.type_alias?
                               fa.unaltered_alignment:ft->align;
       size_t unit=(size_t)storage_align*8;
-      if(width&&m->pack&&requested>m->pack)requested=m->pack;
+      if(width&&f->pending.pack&&requested>f->pending.pack)requested=f->pending.pack;
       if(requested)startbit=roundup(startbit,(size_t)requested*8);
       if(!width || (!packed&&startbit%unit+width>ft->size*8))startbit=roundup(startbit,unit);
       if(packed) { f->offset=startbit/8;f->bit_offset=(unsigned)(startbit%8); }

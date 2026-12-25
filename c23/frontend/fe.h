@@ -213,17 +213,13 @@ typedef struct Stmt Stmt;
 enum { FE_FN_REPRODUCIBLE=1, FE_FN_UNSEQUENCED=2 };
 enum { FE_ADDR_FLAT, FE_ADDR_FS, FE_ADDR_GS };
 struct Type {
+  /* Group byte-sized properties before the naturally aligned type links. */
   TypeKind kind;
   unsigned size,align,bits,rank;
   unsigned float_family; /* 0 standard, otherwise _FloatN identity */
   bool uns,is_const,is_volatile,is_atomic,is_restrict,incomplete,vararg,prototype,is_plain_char;
   bool vla_star; /* complete, variable dimension with unspecified prototype bound */
   bool prototype_vla_star; /* [*] occurs in this function's own parameter scope */
-  Type *base; /* pointer/array element or function result */
-  size_t count; /* constant array length */
-  Expr *vla_count; /* evaluated bound of this array dimension, if any */
-  Expr *typeof_operand; /* a variably modified expression evaluated with this type */
-  Var *params; /* function parameter declarations, parameter order */
   bool explicit_int_sign; /* signed keyword provenance, inherited by typedefs only */
   bool transparent_union; /* GNU: fixed parameter ABI is the first member. */
   bool ms_abi, explicit_x64_abi;
@@ -231,16 +227,26 @@ struct Type {
   unsigned char fn_effects; /* Observed attribute metadata, not optimization facts. */
   bool old_style; /* function definition uses default-promoted legacy ABI */
   bool enum_fixed; /* Explicit underlying type, including a forward declaration. */
+  bool structural_tag;
   bool posit_signature; /* private ABI: scalar posit return or parameter */
+  Type *base; /* pointer/array element or function result */
+  size_t count; /* constant array length */
+  Expr *vla_count; /* evaluated bound of this array dimension, if any */
+  Expr *typeof_operand; /* a variably modified expression evaluated with this type */
+  Var *params; /* function parameter declarations, parameter order */
   Field *fields;
   FieldIndex *field_index; /* Direct lookup for wide records without promoted names. */
-  Type *tag_identity; const char *tag_name; bool structural_tag;
+  Type *tag_identity; const char *tag_name;
   FeAttrs *tag_attrs; /* Canonical tagged entity, not a type qualifier. */
 };
 static inline bool fe_vla_dimension(const Type *t) {
   return t->kind==TY_ARRAY&&(t->vla_count||t->vla_star);
 }
-struct Field { const char *name; Type *type; size_t offset; unsigned bit_width,bit_offset,alignment; Field *next; FeAttrs *attrs; };
+struct Field { const char *name; Type *type; size_t offset; unsigned bit_width,bit_offset,alignment;
+  /* Only inspected while completing a record: keep deferred layout input with
+     the field, not in a second pointer-linked allocation. Fits LP64 padding. */
+  struct { unsigned char pack,align_log_plus_1; bool bit,packed; } pending;
+  Field *next; FeAttrs *attrs; };
 /* An unnamed scalar member is a layout-only bit-field. Anonymous
    structs/unions remain real subobjects and participate in initialization. */
 static inline bool fe_field_is_padding(const Field *f) {
@@ -248,32 +254,34 @@ static inline bool fe_field_is_padding(const Field *f) {
 }
 typedef enum { V_OBJECT,V_FUNCTION,V_TYPEDEF,V_ENUM,V_MODULE_ASM,V_GLOBAL_RSP,V_AUTO_PENDING } VarKind;
 struct Var {
-  VarKind kind; const char *name; Type *type; SrcLoc loc;
-  SrcLoc tls_definition_loc; /* first non-tentative C23 TLS definition */
-  bool defined,local,internal,external,tls,is_constexpr,checking_constexpr_initializer,auto_zero;
-  uint64_t enum_value,enum_value_hi;
-  FeAttrs *attrs;
-  bool inline_definition,inline_def_gnu,inline_def_extern,inline_file_external,inline_only;
-  unsigned unused_check,link_alignment; bool referenced,inline_hint,native_live,block_static;
+  /* Keep the common declaration/type/identity links together; rare payloads follow. */
+  VarKind kind; unsigned unused_check;
+  const char *name; Type *type; SrcLoc loc;
   Var *next; /* declarations, locals, or parameters */
+  FeAttrs *attrs;
   Var *locals; /* function local declarations, excludes parameters */
   Var *lexical_owner; /* automatic object's function, or nested function's parent */
-  unsigned capture_slot,capture_count; /* one-based object slot; count on its owning function */
-  bool has_nested; /* this definition needs a private enclosing frame */
-  unsigned char x64_isa; /* function target ISA permissions, independent of macros */
-  bool parameter_register; /* spelling on the definition, for va_start diagnostics */
-  bool inferred_vm; /* capture the initializer's variable type after evaluating it */
+  uint64_t enum_value,enum_value_hi;
+  SrcLoc tls_definition_loc; /* first non-tentative C23 TLS definition */
   Type *declared_param_type; /* before array/function parameter adjustment */
   Type *definition_type; /* actual formal parameter objects, not a prior prototype */
   Stmt *body; Expr *initializer;
-  unsigned char native_truth,truth_writes; /* uniform integer truth after a dominating write */
-  bool truth_seen,truth_dominated;
-  bool ieee_fma_builtin; /* explicit primitive, only when errno is not required */
-  bool native_immediate_alias; /* entry local used only as a proven asm immediate */
   const char *asm_name; /* optional linkage spelling, independent of C lookup */
   const char *register_name; /* GNU block-scope asm register, or canonical RSP spelling for V_GLOBAL_RSP */
   Var *cleanup_fn; /* GNU cleanup: direct function taking this automatic object's address */
   Var *link_alias; /* validated GNU alias target (no storage or body on the alias) */
+  unsigned capture_slot,capture_count; /* one-based object slot; count on its owning function */
+  unsigned link_alignment; bool referenced,inline_hint,native_live,block_static;
+  bool defined,local,internal,external,tls,is_constexpr,checking_constexpr_initializer,auto_zero;
+  bool inline_definition,inline_def_gnu,inline_def_extern,inline_file_external,inline_only;
+  bool has_nested; /* this definition needs a private enclosing frame */
+  unsigned char x64_isa; /* function target ISA permissions, independent of macros */
+  bool parameter_register; /* spelling on the definition, for va_start diagnostics */
+  bool inferred_vm; /* capture the initializer's variable type after evaluating it */
+  unsigned char native_truth,truth_writes; /* uniform integer truth after a dominating write */
+  bool truth_seen,truth_dominated;
+  bool ieee_fma_builtin; /* explicit primitive, only when errno is not required */
+  bool native_immediate_alias; /* entry local used only as a proven asm immediate */
 };
 /* Derived posit object types are not admitted yet. A function can carry
    a posit only in its immediate result and fixed by-value parameters. */
@@ -291,23 +299,23 @@ typedef enum {
 enum { FE_ATOMIC_GNU_FETCH=1, FE_ATOMIC_FETCH_NEW=2 };
 typedef struct FeNoDiscard FeNoDiscard;
 
-/* Keep Expr within 80 B (align 8, no long double padding): X_FLOAT stores raw
+/* Keep the expression header and child links together (no long double padding): X_FLOAT stores raw
    IEEE/10B x87 bits in integer/real_exponent, nodiscard metadata lives out-of-line
    on X_CALL, and mutually exclusive AST payloads share a 16-byte union. */
 struct Expr {
   uint8_t kind; /* ExprKind */
-  bool ordinary_alloca, constexpr_literal;
-  bool fp_implicit_cast; /* same-precision arithmetic conversion, no cast boundary */
-  bool posit_bits; /* X_CAST: bit-preserving posit representation boundary. */
-  bool non_lvalue_initializer; /* GNU cast to union, not a compound literal. */
-  bool register_compound; /* register compound literal or its indexed subobject. */
-  bool real_raw; /* X_FLOAT: raw NaN payload bits; X_CLEAR_PADDING: volatile flag */
-  bool static_const_definition_seen; /* X_VAR: initialized definition visible at this use. */
+  bool ordinary_alloca:1,constexpr_literal:1;
+  bool fp_implicit_cast:1; /* same-precision arithmetic conversion, no cast boundary */
+  bool posit_bits:1; /* X_CAST: bit-preserving posit representation boundary. */
+  bool non_lvalue_initializer:1; /* GNU cast to union, not a compound literal. */
+  bool register_compound:1; /* register compound literal or its indexed subobject. */
+  bool real_raw:1; /* X_FLOAT: raw NaN payload bits; X_CLEAR_PADDING: volatile flag */
+  bool static_const_definition_seen:1; /* X_VAR: initialized definition visible at this use. */
   uint16_t real_exponent; /* X_FLOAT: x87 sign/exponent */
   uint16_t posit_op; /* X_POSIT_MATH: elementary function selector */
   Type *type;
-  SrcLoc loc;
   Expr *a,*b,*next; /* next is argument/initializer list; call a=callee,b=args */
+  SrcLoc loc;
   const Expr *range_init; /* shared immutable value recipe for a GNU range */
   size_t index; /* position of this node in its parent aggregate initializer */
   union {
@@ -346,14 +354,16 @@ typedef struct {
 } FeAsm;
 typedef enum { S_EMPTY,S_BLOCK,S_EXPR,S_DECL,S_RETURN,S_IF,S_WHILE,S_DO,S_FOR,S_BREAK,S_CONTINUE,S_GOTO,S_LABEL,S_SWITCH,S_CASE,S_DEFAULT,S_ASM } StmtKind;
 struct Stmt {
-  StmtKind kind; SrcLoc loc; Stmt *next,*body,*other,*initial;
-  Expr *expr,*step; Var *var; const char *label;
-  const Stmt *named_target; /* enclosing loop/switch for C2Y break or continue */
-  FeAsm *assembly;
+  /* Keep flags in the natural alignment gap after kind. */
+  StmtKind kind;
   bool lexical_scope; /* S_BLOCK with braces or an iteration scope; not a declaration group */
   bool address_taken; /* reference through GNU &&label */
   bool case_empty; /* still reachable by fallthrough, not by switch selection */
   bool explicit_fallthrough; /* validated C23 null statement */
+  SrcLoc loc; Stmt *next,*body,*other,*initial;
+  Expr *expr,*step; Var *var; const char *label;
+  const Stmt *named_target; /* enclosing loop/switch for C2Y break or continue */
+  FeAsm *assembly;
 };
 typedef struct Scope Scope;
 enum { FE_TYPE_SLOTS=128 };

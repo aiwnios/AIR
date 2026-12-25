@@ -17,6 +17,21 @@ with tempfile.TemporaryDirectory() as td:
             body = f"struct {{ int other_{depth}_{i}; }}; int pad_{depth}_{i}; struct {{ {body} }};"
         lines += [f"struct D{depth} {{ {body} }};",
                   f"static struct D{depth} v{depth} = {{.value={depth+7}}};"]
+    # Wide and nested records retain their own per-field layout input; a late
+    # packed attribute changes the placement of members already parsed.
+    for n in (7,8,9,16,17,32,33,65):
+        lines += [f"struct W{n} {{ char lead;",
+                  f"struct {{ char c; unsigned v; }} __attribute__((packed)) inner;"]
+        lines += [f"unsigned x{i};" for i in range(n)]
+        lines += ["} __attribute__((packed));",
+                  f"_Static_assert(sizeof(struct W{n})==6+4*{n}, \"size\");",
+                  f"_Static_assert(__builtin_offsetof(struct W{n},x{n-1})==6+4*{n-1}, \"offset\");"]
+    # The compact alignment code must distinguish no attribute from aligned(1),
+    # and decode stronger powers of two without truncation.
+    lines += ["struct A { char a; int b __attribute__((aligned(1)));",
+              "  char c __attribute__((aligned(256))); } __attribute__((packed));",
+              "_Static_assert(__builtin_offsetof(struct A,b)==1, \"packed member\");",
+              "_Static_assert(__builtin_offsetof(struct A,c)==256, \"aligned member\");"]
     lines += ["static inline int add_home(int x) { int y=x+1; return y*2; }",
               "static int many(int x) {"]
     # Large binding namespace, AST slabs, >64 virtual homes and >128
