@@ -104,14 +104,15 @@ cmake --build "$h/win64" --target airc
 Optional: build the test-only CLI around the production IAS function on
 both Linux hosts. This API probe is not a shipped standalone assembler
 binary. The Wine result below covers `airc.exe`; the
-[separate Windows IAS fixture](../../../c23/ias/PARSER.md#assembler-host-portability)
+[separate Windows IAS fixture](../../../tools/assemblair/PARSER.md#assembler-host-portability)
 checks MinGW-hosted ELF assembly.
 
 ```sh
-ias=c23/ias
+ias=tools/assemblair
 for tool in gcc riscv64-linux-gnu-gcc; do
   "$tool" -std=gnu11 -O2 "$f/ias_cli.c" "$ias/ias.c" "$ias/ias_elf.c" \
-    "$ias/ias_x64.c" "$ias/ias_cfi.c" "$ias/ias_dwarf.c" -o "$h/ias-$tool"
+    "$ias/ias_x64.c" "$ias/x64_encode.c" "$ias/target_aarch64.c" \
+    "$ias/target_rv64.c" "$ias/ias_cfi.c" "$ias/ias_dwarf.c" -o "$h/ias-$tool"
 done
 python3 "$f/portable_hosts.py" --native "$tools/airc" --rv64 "$h/rv64/airc" \
   --win64 "$h/win64/airc.exe" --native-ias "$h/ias-gcc" \

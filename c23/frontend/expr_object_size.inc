@@ -73,7 +73,7 @@ typedef struct {BosObject *head,*tail;} BosPaths;
 
 static BosPaths bos_pointer(Expr *,bool);
 static bool bos_runtime_extent(Type *t){
-    for(;t->kind==TY_ARRAY;t=t->base)if(t->vla_count)return true;
+    for(;t->kind==TY_ARRAY;t=t->base)if(fe_type_vla_count(t))return true;
     return false;
 }
 static BosPaths bos_root(Expr *e,Var *v){
@@ -118,8 +118,8 @@ static uint64_t bos_flex_size(BosObject *o,Expr *e){
     size_t ordinal=0;
     for(Field *f=record->fields;f&&f!=member;f=f->next)ordinal++;
     Expr *x=init->a;
-    while(x&&x->index<ordinal)x=x->next;
-    return x&&x->index==ordinal?x->type->size:0;
+    while(x&&fe_expr_index(x)<ordinal)x=x->next;
+    return x&&fe_expr_index(x)==ordinal?x->type->size:0;
 }
 static BosPaths bos_narrow(BosPaths base,Expr *e,bool strict){
     Type *t=e->type;

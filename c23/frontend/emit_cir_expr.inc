@@ -58,7 +58,7 @@ static bool ctbaa_is_clean_lvalue(const Expr *e) {
     if (e->kind == X_VAR) {
       const Var *v = e->var;
       return v && v->kind == V_OBJECT &&
-        !v->link_alias && !v->asm_name && !v->register_name;
+        !fe_var_link_alias(v) && !fe_var_asm_name(v) && !fe_var_register_name(v);
     }
     if (e->kind == X_FIELD) {
       if (!e->a || !e->a->type) return false;
@@ -524,7 +524,7 @@ static const Expr *cfma_unwrap(const Expr *e) {
 }
 static bool cfma_auto_object(const Var *v) {
   return v->kind==V_OBJECT&&v->local&&!v->external&&!v->block_static&&!v->tls&&
-         !v->register_name&&!v->type->is_volatile&&!v->type->is_atomic;
+         !fe_var_register_name(v)&&!v->type->is_volatile&&!v->type->is_atomic;
 }
 static bool cfma_leaf(const CL *c,const Expr *e,unsigned width) {
   e=cfma_unwrap(e);
@@ -587,8 +587,8 @@ static CV cexpr(CL *c,const Expr *e){
   case X_VLA_COUNT:
     if(e->of_type->vla_star)fe_error(l,"unspecified prototype array bound cannot be evaluated");
     ceval_extent_operand(c,e->a);
-    ctypeof_eval(c,e->of_type->typeof_operand);
-    return ccast(c,c->u64,cbound(c,e->of_type->vla_count,false),t,l);
+    ctypeof_eval(c,fe_type_typeof_operand(e->of_type));
+    return ccast(c,c->u64,cbound(c,fe_type_vla_count(e->of_type),false),t,l);
   case X_COMPLEX_VALUE:
     p=ctmp(c,t,l);
     a=cexpr(c,e->a);b=cexpr(c,e->b);

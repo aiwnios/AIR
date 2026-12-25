@@ -79,7 +79,7 @@ Type *fe_builtin_va_list(void) {
   if (target == FE_TARGET_AARCH64) {
     /* AAPCS64 __va_list: stack, gr_top, vr_top, gr_offs, vr_offs. */
     Type *rec = type_new(TY_STRUCT, 32, 8);
-    rec->tag_identity = rec; rec->tag_name = "__va_list";
+    fe_type_set_tag(rec, rec, "__va_list");
     Type *i32 = fe_integer(32, true, 3);
     const char *const names[] = {"__stack", "__gr_top", "__vr_top",
                                  "__gr_offs", "__vr_offs"};
@@ -98,7 +98,7 @@ Type *fe_builtin_va_list(void) {
   /* SysV AMD64 psABI, as an array (not pointer or bare record). The array
      reliably adjusts to a cursor pointer at a function parameter. */
   Type *cursor=type_new(TY_STRUCT,24,8);
-  cursor->tag_identity=cursor;cursor->tag_name="__va_list_tag";
+  fe_type_set_tag(cursor,cursor,"__va_list_tag");
   Type *u32=fe_integer(32,true,3);
   const char *const names[]={"gp_offset","fp_offset","overflow_arg_area","reg_save_area"};
   Field **next=&cursor->fields;
@@ -542,20 +542,20 @@ void p_init_type_words(Parser *p) {
     [BARE_TYPEOF]=fe_bare_typeof(o), [BARE_INLINE]=fe_bare_inline(o)
   };
   enum { count=sizeof type_words/sizeof *type_words };
-  _Static_assert(count<=FE_TYPE_SLOTS/2 && count<=UCHAR_MAX,"grow the type word index");
+  _Static_assert(count<=FE_DECL_KEYWORD_SLOTS/2 && count<=UCHAR_MAX,"grow the decl keyword index");
   for(unsigned i=0;i<count;i++){
     if(!enabled[type_words[i].dialect])continue;
-    unsigned slot=fe_name_hash(type_words[i].name)%FE_TYPE_SLOTS;
-    while(p->type_index[slot])slot=(slot+1)%FE_TYPE_SLOTS;
-    p->type_index[slot]=i+1;
+    unsigned slot=fe_name_hash(type_words[i].name)%FE_DECL_KEYWORD_SLOTS;
+    while(p->decl_keyword_slots[slot])slot=(slot+1)%FE_DECL_KEYWORD_SLOTS;
+    p->decl_keyword_slots[slot]=i+1;
   }
 }
 static TypeWord type_keyword(Parser *p,const char *name) {
-  unsigned slot=fe_name_hash(name)%FE_TYPE_SLOTS;
-  while(p->type_index[slot]){
-    unsigned i=p->type_index[slot]-1;
+  unsigned slot=fe_name_hash(name)%FE_DECL_KEYWORD_SLOTS;
+  while(p->decl_keyword_slots[slot]){
+    unsigned i=p->decl_keyword_slots[slot]-1;
     if(!strcmp(type_words[i].name,name))return type_words[i].word;
-    slot=(slot+1)%FE_TYPE_SLOTS;
+    slot=(slot+1)%FE_DECL_KEYWORD_SLOTS;
   }
   return W_NONE;
 }
@@ -664,7 +664,8 @@ static const char *type_spelling(Type *t,unsigned depth){
   case TY_PTR:return type_join(qualifier_spelling(t->base,depth-1)," *");
   case TY_STRUCT:case TY_UNION:case TY_ENUM:{
     const char *k=t->kind==TY_STRUCT?"struct":t->kind==TY_UNION?"union":"enum";
-    return t->tag_name?type_join(type_join(k," "),t->tag_name):k;
+    const char *tn=fe_type_tag_name(t);
+    return tn?type_join(type_join(k," "),tn):k;
   }
   case TY_FN:{
     const char *s=type_join(qualifier_spelling(t->base,depth-1)," (");
@@ -898,15 +899,21 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
         FeAttrs *leading=attrs.diagnostics,*legacy=NULL;attrs.diagnostics=NULL;
         parse_attributes(p,&attrs,false,NULL,&legacy,alias_site);
         FeAttrs *post=attrs.diagnostics;
-        if(post&&(post->nodiscard||post->noreturn_at.path||post->deprecated||post->maybe_unused_at.path)){
-          FeAttrs misplaced={.nodiscard=post->nodiscard,.nodiscard_at=post->nodiscard_at,
-                             .noreturn_at=post->noreturn_at,
-                             .deprecated=post->deprecated,.deprecated_at=post->deprecated_at,
-                             .maybe_unused=post->maybe_unused_at.path!=NULL,.maybe_unused_at=post->maybe_unused_at};
+        FeAttrDiag *pd=post?post->diag:NULL;
+        if(post&&(post->nodiscard||(pd&&pd->noreturn_at.path)||post->deprecated||(pd&&pd->maybe_unused_at.path))){
+          FeAttrDiag md={.nodiscard_at=pd?pd->nodiscard_at:(SrcLoc){0},
+                         .noreturn_at=pd?pd->noreturn_at:(SrcLoc){0},
+                         .deprecated_at=pd?pd->deprecated_at:(SrcLoc){0},
+                         .maybe_unused_at=pd?pd->maybe_unused_at:(SrcLoc){0}};
+          FeAttrs misplaced={.nodiscard=post->nodiscard,.deprecated=post->deprecated,
+                             .maybe_unused=pd&&pd->maybe_unused_at.path!=NULL,.diag=&md};
           fe_attr_validate(p,&misplaced,ATTR_TYPE_ONLY);
-          post->nodiscard=NULL;post->noreturn_at=(SrcLoc){0};post->deprecated=NULL;
-          if(post->maybe_unused_at.path)post->maybe_unused=false;
-          post->maybe_unused_at=(SrcLoc){0};
+          post->nodiscard=NULL;post->deprecated=NULL;
+          if(pd){
+            pd->noreturn_at=(SrcLoc){0};
+            if(pd->maybe_unused_at.path)post->maybe_unused=false;
+            pd->maybe_unused_at=(SrcLoc){0};
+          }
         }
         attrs.diagnostics=leading;fe_attr_merge(&attrs.diagnostics,post);
         fe_attr_merge(&attrs.diagnostics,legacy);
@@ -1051,7 +1058,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
           Type *u=strip_decl_align?type_without_decl_align(special,decl):clone_final_type(special);
           u->explicit_int_sign=false;
           if(unqual||value_unqual)u->is_const=u->is_volatile=u->is_atomic=u->is_restrict=false;
-          if(vm_operand)u->typeof_operand=vm_operand;
+          if(vm_operand)fe_type_set_typeof_operand(u,vm_operand);
           special=u;
         }
       }
@@ -1060,7 +1067,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
       if(seen)break;
       Var *v=p_lookup(p,t.text);
       if(!v || v->kind!=V_TYPEDEF) break;
-      fe_attr_deprecated(p,v->attrs,t);
+      fe_attr_deprecated(p,fe_var_attrs(v),t);
       special=v->type; type_alias=t; seen=true;
     }
     p_next(p);
@@ -1158,7 +1165,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
     attrs.standard_align=(Tok){0};q=0;
   }
   if(attrs.introduced_tag&&(sc&SC_CONSTEXPR))
-    underspecified_tag(attrs.introduced_tag->kind,attrs.introduced_tag->tag_name,
+    underspecified_tag(attrs.introduced_tag->kind,fe_type_tag_name(attrs.introduced_tag),
                        attrs.defines_tag,attrs.tag_loc,literal?"'constexpr' compound literal":"underspecified object declaration");
   if(storage) *storage=sc;
   else if(sc) fe_error(start.loc,"storage class not allowed in type name");
@@ -1311,8 +1318,8 @@ static void parameters(Parser *p,Shape *d) {
     if(fe_posit_signature(pt))fe_error(start.loc,"posit functions cannot be used as callback parameters");
     if(pt->address_space)fe_error(start.loc,"address-space-qualified parameter storage is unsupported");
     fe_attr_validate(p,a,ATTR_OBJECT);
-    if(a&&a->cleanup.text&&(!p->options||!p->options->no_attributes))
-      fe_warn(a->cleanup.loc,"cleanup attribute ignored on parameter [-Wattributes]");
+    if(a&&a->has_cleanup&&a->diag&&a->diag->cleanup.text&&(!p->options||!p->options->no_attributes))
+      fe_warn(a->diag->cleanup.loc,"cleanup attribute ignored on parameter [-Wattributes]");
     if(a&&(a->section||a->used||a->retain||a->weak||a->alias))fe_error(a->loc,"linkage attributes cannot apply to a function parameter");
     /* The unnamed, unqualified sole void parameter denotes an empty
        prototype, not an ordinary object parameter. Its constraints also
@@ -1347,7 +1354,9 @@ static void parameters(Parser *p,Shape *d) {
     pt=fe_adjust_parameter(pt);
     if(pt->kind==TY_POSIT)d->posit_params=true;
     Var *v=fe_alloc(sizeof *v);
-    *v=(Var){.kind=V_OBJECT,.name=name,.type=pt,.loc=start.loc,.local=true,.declared_param_type=declared,.parameter_register=(sc&SC_REGISTER)!=0,.attrs=a};
+    *v=(Var){.kind=V_OBJECT,.name=name,.type=pt,.loc=start.loc,.local=true,.parameter_register=(sc&SC_REGISTER)!=0};
+    if(declared&&declared!=pt)fe_var_rare_ensure(v)->declared_param_type=declared;
+    if(a)fe_var_rare_ensure(v)->attrs=a;
     *next=v; next=&v->next; if(name) p_bind(p,v);
   } while(p_accept(p,","));
   p_expect(p,")");p_leave(p);
@@ -1384,7 +1393,8 @@ static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
        not the function, array or pointed-to type being built there. */
     if(a->diagnostics){
       FeAttrs *at=a->diagnostics;
-      bool function_noipa=appertains&&appertains->k==TY_FN&&at->noipa_at.path;
+      FeAttrDiag *ad=at->diag;
+      bool function_noipa=appertains&&appertains->k==TY_FN&&at->noipa;
       /* In the opt-in AIR LLVM route, do not lose an ordinary GNU inlining
          policy written after the declared function's parameter suffix.
          A derived function-pointer type is not itself a function symbol. */
@@ -1392,18 +1402,21 @@ static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
         c->has_entity&&appertains&&appertains->k==TY_FN&&(at->always_inline||at->noinline);
       if(function_inline&&appertains!=c->head)
         fe_error(at->loc,"AIR LLVM: inlining attributes on a derived function type are unsupported");
-      if(at->cleanup.text||at->section||at->used||at->retain||at->weak||
+      if(at->has_cleanup||at->section||at->used||at->retain||at->weak||
          at->returns_twice||at->visibility||at->ctor_priority||at->dtor_priority||function_noipa||function_inline){
-        FeAttrs link={.loc=at->loc,.cleanup=at->cleanup,.section=at->section,
+        FeAttrDiag ldg={.cleanup=at->has_cleanup&&ad?ad->cleanup:(Tok){0},
+                        .noipa_at=function_noipa&&ad?ad->noipa_at:(SrcLoc){0}};
+        FeAttrs link={.loc=at->loc,.section=at->section,
+                      .diag=(at->has_cleanup||function_noipa)?&ldg:NULL,
                       .used=at->used,.retain=at->retain,.weak=at->weak,.returns_twice=at->returns_twice,
-                      .visibility=at->visibility,.noipa_at=function_noipa?at->noipa_at:(SrcLoc){0},
+                      .visibility=at->visibility,.noipa=function_noipa,.has_cleanup=at->has_cleanup,
                       .always_inline=function_inline&&at->always_inline,
                       .noinline=function_inline&&at->noinline,
                       .ctor_priority=at->ctor_priority,.dtor_priority=at->dtor_priority};
-        if(function_noipa)at->noipa_at=(SrcLoc){0};
+        if(function_noipa){at->noipa=false;if(ad)ad->noipa_at=(SrcLoc){0};}
         if(function_inline)at->always_inline=at->noinline=false;
         at->section=NULL;at->used=at->retain=at->weak=at->returns_twice=false;
-        at->visibility=FE_VIS_NONE;at->cleanup=(Tok){0};at->ctor_priority=at->dtor_priority=0;
+        at->visibility=FE_VIS_NONE;at->has_cleanup=false;if(ad)ad->cleanup=(Tok){0};at->ctor_priority=at->dtor_priority=0;
         fe_attr_merge(&previous,&link);
       }
     }
@@ -1532,7 +1545,7 @@ static Type *apply(Shape *s,Type *base,bool default_ms_abi) {
   if(inner->incomplete||inner->kind==TY_FN) fe_error(s->loc,"array element must be a complete object type");
   if(inner->size && s->count>UINT_MAX/inner->size) fe_error(s->loc,"array object exceeds size limit");
   Type *t=type_new(TY_ARRAY,inner->size*s->count,inner->align);
-  t->base=inner;t->count=s->count;t->vla_count=s->bound;t->vla_star=s->vla_star;
+  t->base=inner;t->count=s->count;fe_type_set_vla_count(t,s->bound);t->vla_star=s->vla_star;
   t->incomplete=s->unspecified;return qualify(t,s->q);
 }
 static inline bool simple_decl_term(const Tok *t) {
@@ -1732,25 +1745,27 @@ static bool compare_types(Type *a,Type *b,bool skipq,bool strict,bool anon,Compa
     return !i&&!j;
   }
   case TY_ENUM:case TY_STRUCT:case TY_UNION:{
-    if(a->tag_identity && a->tag_identity==b->tag_identity)return true;
+    Type *aid=fe_type_tag_identity(a),*bid=fe_type_tag_identity(b);
+    if(aid && aid==bid)return true;
     if(!anon) {
       /* A structurally compatible tag from a different scope is still a
          distinct type for typedef and same-scope member redeclarations. */
+      const char *an=fe_type_tag_name(a),*bn=fe_type_tag_name(b);
       if(strict)return false;
-      if(!a->structural_tag||!b->structural_tag||!a->tag_name||!b->tag_name||strcmp(a->tag_name,b->tag_name))return false;
+      if(!a->structural_tag||!b->structural_tag||!an||!bn||strcmp(an,bn))return false;
       if(a->incomplete||b->incomplete){
         /* An active definition is not an opaque forward declaration.
            A different-scope tag cannot match it before its members or
            enumerators are known. The same tag already matched by identity. */
         for(ActiveTag *p=active_tags;p;p=p->outer)
-          if((a->incomplete&&p->tag==a->tag_identity)||
-             (b->incomplete&&p->tag==b->tag_identity))return false;
+          if((a->incomplete&&p->tag==aid)||
+             (b->incomplete&&p->tag==bid))return false;
         return true;
       }
     }
     if(a->align!=b->align || a->size!=b->size)return false;
     if(a->kind==TY_ENUM){
-      EnumDef *x=enum_definition(a->tag_identity),*y=enum_definition(b->tag_identity);
+      EnumDef *x=enum_definition(aid),*y=enum_definition(bid);
       if(!x||!y)return false;
       if(!!x->fixed!=!!y->fixed || (x->fixed&&!compare_types(x->fixed,y->fixed,false,strict,false,stack)))return false;
       size_t nx=0,ny=0;
@@ -1817,7 +1832,7 @@ static Type *tagged(Parser *p,TypeKind k,const char *name,bool defining,bool loc
   if(defining && t)for(ActiveTag *a=active_tags;a;a=a->outer)if(a->tag==t)fe_error(loc,"nested redefinition of tag '%s'",name);
   if(defining && !c23(p) && t && !t->incomplete && (k!=TY_ENUM || enum_definition(t)))fe_error(loc,"redefinition of tag '%s'",name);
   if(!t) {
-    t=type_new(k,0,1);t->incomplete=true;t->tag_identity=t;t->tag_name=name;t->structural_tag=c23(p);
+    t=type_new(k,0,1);t->incomplete=true;fe_type_set_tag(t,t,name);t->structural_tag=c23(p);
     if(name&&!incompatible)p_bind_tag(p,name,t);
   }
   if(introduced&&spec){spec->introduced_tag=t;spec->tag_loc=loc;spec->defines_tag=defining;}
@@ -1889,7 +1904,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
   tag_declarator_attrs(&att,outer,declaration,pre_used,pre_retain);
   fe_attr_validate(p,att.diagnostics,defining?ATTR_TAG_DEF:declaration?ATTR_TAG_DECL:ATTR_TYPE_ONLY);
   bool repeated=defining&&!tag->incomplete;
-  if(declaration&&!repeated)fe_attr_merge(&tag->tag_attrs,att.diagnostics);
+  if(declaration&&!repeated)fe_attr_merge(&fe_type_tag_ensure(tag)->attrs,att.diagnostics);
   else if(!declaration&&name)fe_attr_deprecated(p,fe_tag_attrs(tag),start);
   if(!defining)return tag;
   Type *t=repeated?type_new(k,0,1):tag;
@@ -1981,7 +1996,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
     }
     if(requested>a)a=requested;
     if(f->pending.pack && f->pending.pack<a)a=f->pending.pack;
-    f->alignment=a;
+    fe_field_set_alignment(f,a);
     /* GNU pack caps member alignment, but bit-fields become consecutive
        bits even when the cap equals the natural alignment. */
     if(f->pending.pack)packed=true;
@@ -2025,11 +2040,11 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
       fe_semantic_error(start.loc,"redefinition of struct or union '%s' with incompatible members",name);
       return tag;
     }
-    fe_attr_merge(&tag->tag_attrs,att.diagnostics);
+    fe_attr_merge(&fe_type_tag_ensure(tag)->attrs,att.diagnostics);
     Field *one=tag->fields,*two=t->fields;
     for(;one&&two;one=one->next,two=two->next)fe_attr_merge(&one->attrs,two->attrs);
   }
-  if(att.packed)fe_attr_merge(&tag->tag_attrs,&(FeAttrs){.loc=start.loc,.packed=true});
+  if(att.packed)fe_attr_merge(&fe_type_tag_ensure(tag)->attrs,&(FeAttrs){.loc=start.loc,.packed=true});
   if(att.transparent.text)mark_transparent(tag,att.transparent);
   fe_reflect_record(tag,start.loc);
   complete_qualifiers(tag);return tag;
@@ -2132,7 +2147,7 @@ static Type *enum_type(Parser *p,Attrs *outer) {
          recovery type lets sizeof and similar enclosing expressions
          continue checking without finalizing that earlier definition. */
       Type *recovery=type_new(TY_ENUM,0,1);
-      recovery->tag_identity=current;recovery->tag_name=name;
+      fe_type_set_tag(recovery,current,name);
       recovery->structural_tag=current->structural_tag;
       enum_layout(recovery,fe_integer(32,false,3));
       return recovery;
@@ -2147,7 +2162,7 @@ static Type *enum_type(Parser *p,Attrs *outer) {
   Type *t=tagged(p,TY_ENUM,name,defining,defining||(fixed&&declaration),start.loc,outer);
   tag_declarator_attrs(&att,outer,declaration,pre_used,pre_retain);
   fe_attr_validate(p,att.diagnostics,defining?ATTR_TAG_DEF:declaration?ATTR_TAG_DECL:ATTR_TYPE_ONLY);
-  if(declaration&&!defining)fe_attr_merge(&t->tag_attrs,att.diagnostics);
+  if(declaration&&!defining)fe_attr_merge(&fe_type_tag_ensure(t)->attrs,att.diagnostics);
   else if(!declaration&&name)fe_attr_deprecated(p,fe_tag_attrs(t),start);
   EnumDef *old=enum_definition(t);
   if(selecting.nested_without_fixed){
@@ -2172,8 +2187,8 @@ static Type *enum_type(Parser *p,Attrs *outer) {
     fe_semantic_error(start.loc,"%s",conflict);
     /* Keep the established tag and its enumerators intact. Finish parsing
        the mismatched declaration using a separate recovery type. */
-    Type *recovery=type_new(TY_ENUM,0,1);recovery->tag_identity=recovery;
-    recovery->tag_name=name;recovery->structural_tag=c23(p);recovery->incomplete=true;
+    Type *recovery=type_new(TY_ENUM,0,1);fe_type_set_tag(recovery,recovery,name);
+    recovery->structural_tag=c23(p);recovery->incomplete=true;
     t=recovery;old=NULL;
   }
   Type *base=fixed?fixed:t->base?t->base:fe_integer(32,false,3);
@@ -2291,7 +2306,7 @@ static Type *enum_type(Parser *p,Attrs *outer) {
         if(c23(p))p_bind_enumerator(p,v);
         else p_bind(p,v);
       }
-      fe_attr_merge(&v->attrs,ea.diagnostics);
+      if(ea.diagnostics)fe_attr_merge(&fe_var_rare_ensure(v)->attrs,ea.diagnostics);
       Enumerator *entry=fe_alloc(sizeof *entry);*entry=(Enumerator){v,ed->values};ed->values=entry;
       if(slot)*slot=entry;
       ++seen.count;
@@ -2302,13 +2317,13 @@ static Type *enum_type(Parser *p,Attrs *outer) {
     p_expect(p,"}");active_tags=active.outer;
     if(gnu_attribute(p))parse_attributes(p,&att,true,NULL,&att.diagnostics,ALIAS_TYPE);
     fe_attr_validate(p,att.diagnostics,ATTR_TAG_DEF);
-    fe_attr_merge(&t->tag_attrs,att.diagnostics);
+    fe_attr_merge(&fe_type_tag_ensure(t)->attrs,att.diagnostics);
     if(old) {
       size_t nold=0,nnew=0;for(Enumerator *e=old->values;e;e=e->next)nold++;for(Enumerator *e=ed->values;e;e=e->next)nnew++;
       if(conflict_at.path||(nold!=nnew&&!recovering_range))
         fe_semantic_error(conflict_at.path?conflict_at:start.loc,"conflicting redefinition of enum '%s'",name);
     }
-    if(att.packed)fe_attr_merge(&t->tag_attrs,&(FeAttrs){.loc=start.loc,.packed=true});
+    if(att.packed)fe_attr_merge(&fe_type_tag_ensure(t)->attrs,&(FeAttrs){.loc=start.loc,.packed=true});
     if(!fixed&&!old) {
       bool uns=!down.negative;
       bool narrow=att.packed||(p->options&&p->options->short_enums);

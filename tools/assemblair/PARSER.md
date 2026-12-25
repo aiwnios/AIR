@@ -37,7 +37,7 @@ From the monorepo root, qualify the same assembler API in a Linux and
 MinGW-built test wrapper (Wine runs the PE build):
 
 ```sh
-ias=c23/ias
+ias=tools/assemblair
 probe=tests/c23/rv64-abi/ias_cli.c
 w=$(mktemp -d)
 build_probe() {
@@ -45,7 +45,8 @@ build_probe() {
   out=$2
   shift 2
   "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror "$@" "$probe" \
-    "$ias/ias.c" "$ias/ias_elf.c" "$ias/ias_x64.c" \
+    "$ias/ias.c" "$ias/ias_elf.c" "$ias/ias_x64.c" "$ias/x64_encode.c" \
+    "$ias/target_aarch64.c" "$ias/target_rv64.c" \
     "$ias/ias_cfi.c" "$ias/ias_dwarf.c" -o "$out"
 }
 build_probe gcc "$w/ias"

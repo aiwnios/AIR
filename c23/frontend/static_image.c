@@ -145,7 +145,7 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
     }
     if(e->kind==X_INIT_LIST){
         if(t->kind==TY_ARRAY||t->kind==TY_VECTOR){for(Expr *x=e->a;x;x=x->next){
-                size_t i=x->index;
+                size_t i=fe_expr_index(x);
                 if(i>=t->count)fe_error(x->loc,"excess array elements");
                 object(im,off+i*t->base->size,t->base,x);}
         }else if(t->kind==TY_STRUCT||t->kind==TY_UNION){
@@ -157,7 +157,8 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
                     while(f&&fe_field_is_padding(f))f=f->next;
                 }else{
                     f=t->fields;
-                    for(size_t k=0;k<x->index&&f;k++)f=f->next;
+                    size_t xi=fe_expr_index(x);
+                    for(size_t k=0;k<xi&&f;k++)f=f->next;
                 }
                 if(!f)fe_error(x->loc,"excess record members");
                 if(fe_field_is_padding(f))continue;
@@ -181,8 +182,8 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
     }
     if(t->kind==TY_STRUCT||t->kind==TY_UNION||t->kind==TY_ARRAY||t->kind==TY_VECTOR){
         while(e->kind==X_CAST)e=e->a;
-        if(e->kind==X_VAR && e->var->initializer && (e->var->is_constexpr || !strncmp(e->var->name,".c23.compound.",14))){
-            object(im,off,t,e->var->initializer);return;}
+        if(e->kind==X_VAR && fe_var_initializer(e->var) && (e->var->is_constexpr || !strncmp(e->var->name,".c23.compound.",14))){
+            object(im,off,t,fe_var_initializer(e->var));return;}
         fe_nonconstant(e->loc,"aggregate initializer is not a constant object");
     }
     if(t->kind==TY_FLOAT){floating(dst,t,e);return;}
@@ -209,8 +210,8 @@ size_t fe_static_storage_size(Type *t,const Expr *e){
         while(last&&last->next){last=last->next;ordinal++;}
         if(last&&last->type->kind==TY_ARRAY&&last->type->incomplete){
             Expr *x=e->a;
-            while(x&&x->index<ordinal)x=x->next;
-            if(x&&x->index==ordinal){
+            while(x&&fe_expr_index(x)<ordinal)x=x->next;
+            if(x&&fe_expr_index(x)==ordinal){
                 /* GNU ELF storage extends the nominal ABI size by the
                    initialized byte count, even if the tail starts within the
                    record's padding. The initializer writes at last->offset. */
@@ -255,7 +256,7 @@ bool fe_check_compound_image(Type *t,Expr *e){
     compound_check=previous;
     return true;
 }
-const char *fe_link_name(const Var *v){return v->asm_name?v->asm_name:v->name;}
+const char *fe_link_name(const Var *v){const char *an=fe_var_asm_name(v);return an?an:v->name;}
 
 const char *cir_c_label(CirModule *m,const Var *fn,const char *label){
     (void)m;
@@ -393,7 +394,7 @@ bool cir_static_asm_address(CirModule *m,Expr *e,const char **name,int64_t *adde
 }
 void cir_static_objects(CirModule *m,const Var *globals){
     for(const Var *v=globals;v;v=v->next){
-        if(v->kind!=V_OBJECT||!v->defined||v->external||v->link_alias)continue;
+        if(v->kind!=V_OBJECT||!v->defined||v->external||fe_var_link_alias(v))continue;
         if(v->block_static&&!v->native_live){
             /* Dropping storage must not suppress invalid static-initializer
                diagnostics or generate orphan literal/label symbols. */
@@ -410,10 +411,12 @@ void cir_static_objects(CirModule *m,const Var *globals){
         d.array_object=v->type->kind==TY_ARRAY;
         Type *t=v->type;while(t->kind==TY_ARRAY)t=t->base;
         d.readonly=t->is_const||v->is_constexpr;
-        d.section=v->attrs?v->attrs->section:NULL;
-        d.retain=v->attrs&&v->attrs->retain;
-        d.weak=v->attrs&&v->attrs->weak;
-        if(v->link_alignment>d.align)d.align=v->link_alignment;
+        const FeAttrs *va=fe_var_attrs(v);
+        d.section=va?va->section:NULL;
+        d.retain=va&&va->retain;
+        d.weak=va&&va->weak;
+        unsigned la=fe_var_link_alignment(v);
+        if(la>d.align)d.align=la;
         if(v->initializer){
             FeStaticImage image=fe_static_image(v->type,v->initializer);d.bytes=image.bytes;d.size=image.len;
             size_t n=0;for(FeStaticRef *p=image.references;p;p=p->next)n++;

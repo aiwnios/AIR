@@ -1,6 +1,6 @@
 /* Final placement proof: assemble only the authored assembly and AIR's
    own native bytes, then compare the actual span offsets in ELF. */
-#include "../ias/ias.h"
+#include "../../tools/assemblair/ias.h"
 #include <elf.h>
 #include <errno.h>
 #include <sys/types.h>

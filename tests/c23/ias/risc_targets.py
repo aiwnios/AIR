@@ -17,7 +17,7 @@ import tempfile
 from collections import Counter
 
 ROOT = Path(__file__).resolve().parents[3]
-IAS = ROOT / "c23" / "ias"
+IAS = ROOT / "tools" / "assemblair"
 TARGETS = {
     "aarch64": {"triple": "aarch64-linux-gnu", "flag": 1 << 8,
                 "gas": "aarch64-linux-gnu-as", "objcopy": "aarch64-linux-gnu-objcopy",
@@ -38,6 +38,7 @@ def run(argv, **kw):
 def build_ias(work):
     cc = os.environ.get("CC", "cc")
     srcs = [IAS / n for n in ("ias.c", "ias_cfi.c", "ias_dwarf.c", "ias_x64.c",
+                             "x64_encode.c", "target_aarch64.c", "target_rv64.c",
                              "ias_elf.c")]
     (work / "ias_cli.c").write_text(
         '#include "ias.h"\n#include <stdlib.h>\n'

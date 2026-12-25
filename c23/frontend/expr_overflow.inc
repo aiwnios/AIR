@@ -1,6 +1,6 @@
-static Expr *overflow_builtin(Parser *p,Tok token){
+static Expr *overflow_builtin(Parser *p,Tok token,const char *suffix){
     CirOverflow op;unsigned rank;bool unsigned_alias;
-    if(!overflow_name(token.text,&op,&rank,&unsigned_alias))return NULL;
+    if(!overflow_name_suffix(suffix,&op,&rank,&unsigned_alias))return NULL;
     p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,",");
     Expr *b=p_value(p_assignment(p));p_expect(p,",");
     Expr *out=p_value(p_assignment(p));p_expect(p,")");

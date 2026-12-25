@@ -22,7 +22,7 @@ static int query_attr_name(Tok t) {
 
 static const FeAttrs *query_decl_attributes(const Expr *e){
     for(;e;){
-        if(e->kind==X_VAR)return e->var->attrs;
+        if(e->kind==X_VAR)return fe_var_attrs(e->var);
         if(e->kind==X_FIELD)return e->field->attrs;
         if(e->kind==X_DEREF&&e->a->kind==X_ADDR)e=e->a->a;
         else if(e->kind==X_CAST&&fe_types_compatible(e->type,e->a->type,true))e=e->a;
@@ -34,8 +34,8 @@ static bool query_attributes(const FeAttrs *a,HasAttr kind,const char *arg) {
     if(!a)return false;
     const char *str=NULL;
     switch(kind){
-    case HA_NOINLINE:return a->noinline||a->noipa_at.path!=NULL;
-    case HA_NOIPA:return a->noipa_at.path!=NULL;
+    case HA_NOINLINE:return a->noinline||a->noipa;
+    case HA_NOIPA:return a->noipa;
     case HA_ALWAYS_INLINE:return a->always_inline;
     case HA_RETURNS_TWICE:return a->returns_twice;
     case HA_PACKED:return a->packed;

@@ -117,12 +117,13 @@ EXACT = {
 }
 
 def outputs(args, wd, rows, typed_route):
-    ias = args.source_root / "c23/ias"
+    ias = args.source_root / "tools/assemblair"
     probe = wd / ("probe-typed" if typed_route else "probe-direct")
-    sources = [Path(__file__).with_name("x64_text_probe.c"), ias / "ias_x64.c"]
+    sources = [Path(__file__).with_name("x64_text_probe.c"),
+               ias / "ias_x64.c", ias / "x64_encode.c"]
     flags = []
     if typed_route:
-        sources.append(args.source_root / "tools/assemblair/assemblair.c")
+        sources.append(ias / "assemblair.c")
         flags.append("-DAIR_EXPERIMENTAL_ASSEMBLAIR=1")
     sp.run([args.cc, "-std=c11", "-O2", "-I", ias, *flags, *sources, "-o", probe],
            check=True, timeout=90)

@@ -1,5 +1,5 @@
 #include "assemblair.h"
-#include "../../c23/ias/ias_x64.h"
+#include "x64_encode.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>

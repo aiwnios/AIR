@@ -90,11 +90,11 @@ static bool cunroll_eligible(const Stmt *);
 static bool cdirect_scalar_type(Type *);
 static CB cuser(CL *,const char *,int,SrcLoc);
 
-static const char *linkname(const Var *v){return v->asm_name?v->asm_name:v->name;}
+static const char *linkname(const Var *v){const char *an=fe_var_asm_name(v);return an?an:v->name;}
 /* Treat this definition and its call sites as opaque to each other. AIR
    does not clone/merge functions; the body-sensitive alternatives and
    private call-site facts below are the native IPA that needs a barrier. */
-static bool cnoipa(const Var *v){return v->attrs&&v->attrs->noipa_at.path;}
+static bool cnoipa(const Var *v){const FeAttrs *a=fe_var_attrs(v);return a&&a->noipa;}
 static CV ci(CL *c,CirInst i){
   if(c->ended)fe_error(i.loc,"internal: instruction after C IR terminator");
   return cir_push(c->f,c->block,i);
@@ -118,8 +118,8 @@ static CV cv(CL *c,CirOp op,Type *t,CV a,CV b,SrcLoc at){
 static bool live_may_emit_asm_stmt(const Stmt *s);
 static bool cstmt_has_label(const Stmt *s){
   for(;s;s=s->next){
-    if(s->kind==S_LABEL||s->kind==S_CASE||s->kind==S_DEFAULT||s->label)return true;
-    if(cstmt_has_label(s->initial)||cstmt_has_label(s->body)||cstmt_has_label(s->other))return true;
+    if(s->kind==S_LABEL||s->kind==S_CASE||s->kind==S_DEFAULT||s->has_named_control||fe_stmt_label(s))return true;
+    if(cstmt_has_label(fe_stmt_initial(s))||cstmt_has_label(s->body)||cstmt_has_label(fe_stmt_other(s)))return true;
   }
   return false;
 }
@@ -268,7 +268,7 @@ static CV ctmp(CL *c,Type *t,SrcLoc l){
 static CV cframe_for(CL *c,const Var *owner,SrcLoc at){
   if(owner==c->fn&&c->frame)return c->frame;
   CV frame=c->parent_frame;
-  for(const Var *f=c->fn->lexical_owner;f&&frame;f=f->lexical_owner){
+  for(const Var *f=fe_var_lexical_owner(c->fn);f&&frame;f=fe_var_lexical_owner(f)){
     if(f==owner)return frame;
     frame=cload(c,c->ptr,frame,at);
   }
@@ -397,13 +397,14 @@ static CHome *cfind_home(CL *c,const Var *v){
    frame. Never retain this binding across a change to the inline scope. */
 static CV chome_resolved(CL *c,const Var *v,const CHome *h){
   if(v->kind==V_GLOBAL_RSP)fe_error(v->loc,"reserved stack register has no object address");
-  if(v->kind==V_FUNCTION&&v->lexical_owner)
+  if(v->kind==V_FUNCTION&&fe_var_lexical_owner(v))
     fe_error(v->loc,"nested function '%s' can only be called directly",v->name);
   if(v->local){
     if(h){if(h->value_only)fe_error(v->loc,"internal: address requested for inline value");return h->ptr;}
-    if(v->capture_slot&&v->lexical_owner&&v->lexical_owner!=c->fn){
+    unsigned cslot=fe_var_capture_slot(v);
+    if(cslot&&v->lexical_owner&&v->lexical_owner!=c->fn){
       CV frame=cframe_for(c,v->lexical_owner,v->loc);
-      return cload(c,c->ptr,cframe_slot(c,frame,v->capture_slot,v->loc),v->loc);
+      return cload(c,c->ptr,cframe_slot(c,frame,cslot,v->loc),v->loc);
     }
     fe_error(v->loc,"use of undeclared C IR local '%s'",v->name?v->name:"<unnamed>");
   }
@@ -449,8 +450,8 @@ static void cbind(CL *c,Var *v){
      * escape without X_ADDR via array-member decay, CIR_BY_MEMORY call args,
      * sret slots, or CIR_COPY. */
     uint8_t flags=0;
-    if(v->cir_addr_taken||v->capture_slot||v->register_name||
-       v->cleanup_fn||(v->attrs&&v->attrs->cleanup.kind!=T_EOF)){
+    if(v->cir_addr_taken||(v->rare&&(v->rare->capture_slot||v->rare->register_name||
+       v->rare->cleanup_fn||(v->rare->attrs&&v->rare->attrs->has_cleanup)))){
       flags=CIR_LOCAL_ADDR_TAKEN;
     }else if(v->type&&(cdirect_scalar_type(v->type)||
              (v->type->kind==TY_FLOAT&&!v->type->is_volatile&&!v->type->is_atomic))){
@@ -485,13 +486,15 @@ static void cbuild_frame(CL *c,const Type *ft){
   if(!c->fn->has_nested)return;
   SrcLoc at=c->fn->loc;
   c->frame=ci(c,(CirInst){.op=CIR_LOCAL,.type=cir_type(c->ptr),
-    .imm=((uint64_t)c->fn->capture_count+1)*c->ptr->size,.hi=c->ptr->align,.loc=at});
+    .imm=((uint64_t)fe_var_capture_count(c->fn)+1)*c->ptr->size,.hi=c->ptr->align,.loc=at});
   CV parent=c->parent_frame?c->parent_frame:cint(c,c->ptr,0,at);
   cstore(c,c->ptr,c->frame,parent,at);
   const Var *lists[]={ft->params,c->fn->locals};
-  for(unsigned i=0;i<2;i++)for(const Var *v=lists[i];v;v=v->next)
-    if(v->capture_slot)
-      cstore(c,c->ptr,cframe_slot(c,c->frame,v->capture_slot,at),chome(c,v),at);
+  for(unsigned i=0;i<2;i++)for(const Var *v=lists[i];v;v=v->next){
+    unsigned cslot=fe_var_capture_slot(v);
+    if(cslot)
+      cstore(c,c->ptr,cframe_slot(c,c->frame,cslot,at),chome(c,v),at);
+  }
 }
 
 static CV cstring(CL *c,const Expr *e){
@@ -542,15 +545,16 @@ static void check_vector128_abi(const Type *t,const Type *fn,SrcLoc at){
    which only exist when its configured body uses them. Do not treat
    interposable definitions or parameter-bound evaluation as no-ops. */
 static bool cempty_call(CL *c,const Var *v,Type *ft,const Expr *args){
-  if(!v->body||v->inline_only||v->link_alias||cnoipa(v)||
+  const FeAttrs *va=fe_var_attrs(v);
+  if(!v->body||v->inline_only||fe_var_link_alias(v)||cnoipa(v)||
      (!v->internal&&!c->m->kernel_image)||
-     (v->attrs&&(v->attrs->weak||v->attrs->alias||v->attrs->returns_twice))||
+     (va&&(va->weak||va->alias||va->returns_twice))||
      !ft->prototype||ft->vararg||ft->base->kind!=TY_VOID||
      !fe_types_compatible(ft,v->type,true))return false;
   if(v->body->kind!=S_BLOCK||v->body->body||v->body->next)return false;
   for(Var *p=v->type->params;p;p=p->next)
     if(!cinline_scalar(p->type)||p->type->is_volatile||p->type->is_atomic||
-       p_is_vm(p->declared_param_type?p->declared_param_type:p->type))return false;
+       p_is_vm(fe_var_declared_param_type(p)))return false;
   /* Admit only literals and simple address expressions. Any other input
      (including calls, volatile reads or VLA casts) keeps the whole call. */
   for(const Expr *arg=args;arg;arg=arg->next){
@@ -578,12 +582,13 @@ static CV ccall(CL *c,const Expr *e){
   if(!direct&&e->a->kind==X_VAR&&!c->inline_active&&ft->prototype&&!ft->vararg&&!ft->ms_abi){
     CCallback *p=ccallback_slot(c->callbacks,e->a->var);
     if(p&&p->target&&p->param->lexical_owner==c->fn&&
-       fe_types_compatible(ft,p->target->definition_type?p->target->definition_type:p->target->type,false)){
+       fe_types_compatible(ft,fe_var_definition_type(p->target),false)){
       direct=p->target;callback=true;
     }
   }
   unsigned missing=direct?(direct->x64_isa&~c->fn->x64_isa):0;
-  if(missing&&direct->body&&direct->attrs&&direct->attrs->always_inline)
+  const FeAttrs *da=direct?fe_var_attrs(direct):NULL;
+  if(missing&&direct->body&&da&&da->always_inline)
     fe_error(e->loc,"cannot inline '%s' into a function without the %s target option",direct->name,
              (missing&FE_X64_CRC32)?"crc32":(missing&FE_X64_BMI)?"bmi":"bmi2");
   CInlinePlan inl;
@@ -600,16 +605,16 @@ static CV ccall(CL *c,const Expr *e){
     for(const Var *param=ft->params;param;param=param->next)++nfixed;
   if(direct){
     const Var *callee=direct;
-    lexical_owner=callee->lexical_owner;
+    lexical_owner=fe_var_lexical_owner(callee);
     if(!lexical_owner&&cempty_call(c,callee,ft,e->b))return 0;
-    if(e->ordinary_alloca&&!callee->defined&&!callee->internal&&!callee->asm_name&&
-       !(callee->attrs&&(callee->attrs->weak||callee->attrs->alias)))
+    if(e->ordinary_alloca&&!callee->defined&&!callee->internal&&!fe_var_asm_name(callee)&&
+       !(da&&(da->weak||da->alias)))
       return calloca(c,e->b,e->loc);
     i.sym=linkname(callee);
-    if((callee->attrs&&callee->attrs->returns_twice)||cir_setjmp_symbol_arity(i.sym))
+    if((da&&da->returns_twice)||cir_setjmp_symbol_arity(i.sym))
       i.call_flags|=CIR_CALL_RETURNS_TWICE;
     if(!lexical_owner&&callee->internal&&callee->body&&!cnoipa(callee)&&
-       !(callee->attrs&&(callee->attrs->weak||callee->attrs->alias))&&
+       !(da&&(da->weak||da->alias))&&
        fe_types_compatible(ft,callee->type,true))
       i.call_flags|=CIR_CALL_PRIVATE_DIRECT;
   }
@@ -617,8 +622,8 @@ static CV ccall(CL *c,const Expr *e){
   size_t nargs=lexical_owner?1:0;
   for(const Expr *p=e->b;p;p=p->next)++nargs;
   if(direct&&!lexical_owner&&!c->m->freestanding_memory&&c->m->inline_small&&
-     !direct->defined&&!direct->internal&&!direct->asm_name&&
-     !(direct->attrs&&(direct->attrs->weak||direct->attrs->alias))&&
+     !direct->defined&&!direct->internal&&!fe_var_asm_name(direct)&&
+     !(da&&(da->weak||da->alias))&&
      i.sym&&!strcmp(i.sym,"memcpy")&&nargs==3&&!cir_variadic(&i)){
     const Expr *e0=e->b,*e1=e0->next,*e2=e1->next;
     if(e0->type->kind==TY_PTR&&e1->type->kind==TY_PTR&&fe_is_integer(e2->type)){
@@ -716,8 +721,9 @@ static int cstatic_truth_depth(const Expr *e,unsigned calls){
     if(target->kind==X_VAR&&target->var->kind==V_FUNCTION){
       const Var *v=target->var;
       const Stmt *r=v->body&&v->body->kind==S_BLOCK?v->body->body:NULL;
-      if(v->internal&&v->inline_hint&&!v->link_alias&&!cnoipa(v)&&
-         !(v->attrs&&(v->attrs->weak||v->attrs->alias))&&r&&
+      const FeAttrs *va=fe_var_attrs(v);
+      if(v->internal&&v->inline_hint&&!fe_var_link_alias(v)&&!cnoipa(v)&&
+         !(va&&(va->weak||va->alias))&&r&&
          fe_types_compatible(e->type,v->type->base,false)){
         /* A selected entry guard may return before any remaining statements.
            We infer only the return's truth; evaluate the complete call (and
@@ -759,8 +765,8 @@ typedef struct CInitOnce {
 } CInitOnce;
 static void cinit_inner(CL *,Type *,CV,const Expr *,CInitOnce **);
 static CV cinit_value(CL *c,Type *t,const Expr *e,CInitOnce **cache){
-  if(!e->range_init)return cexpr(c,e);
-  const Expr *key=e->range_init;
+  const Expr *key=fe_expr_range_init(e);
+  if(!key)return cexpr(c,e);
   for(CInitOnce *a=*cache;a;a=a->next)if(a->expr==key)return a->value;
   CV value;
   if(t->kind==TY_ARRAY||crecord(t)){
@@ -774,11 +780,11 @@ static CV cinit_value(CL *c,Type *t,const Expr *e,CInitOnce **cache){
   return value;
 }
 static void cinit_inner(CL *c,Type *t,CV p,const Expr *e,CInitOnce **cache){
-  if(e->range_init){cstore(c,t,p,cinit_value(c,t,e,cache),e->loc);return;}
+  if(e->has_range_init){cstore(c,t,p,cinit_value(c,t,e,cache),e->loc);return;}
   /* A local string-initialized array compound literal has its own
      writable object. The AST's object wrapper contains a whole-array
      string payload with the exact array type, not an element initializer. */
-  if(t->kind==TY_ARRAY&&e->kind==X_INIT_LIST&&e->a&&e->a->index==0&&
+  if(t->kind==TY_ARRAY&&e->kind==X_INIT_LIST&&e->a&&fe_expr_index(e->a)==0&&
      e->a->kind==X_STRING&&!e->a->next&&e->a->type==t)e=e->a;
   if(e->kind==X_STRING&&t->kind==TY_ARRAY){czero(c,t,p,e->loc);
     for(size_t j=0;j<t->size&&j<e->len;j++)cstore(c,c->u8,cptroff(c,p,cint(c,c->i64,j,e->loc),e->loc),
@@ -801,7 +807,8 @@ static void cinit_inner(CL *c,Type *t,CV p,const Expr *e,CInitOnce **cache){
   }
   czero(c,t,p,e->loc);
   for(const Expr *x=e->a;x;x=x->next){
-    if(t->kind==TY_ARRAY||t->kind==TY_VECTOR){CV dst=cptroff(c,p,cint(c,c->i64,x->index*t->base->size,x->loc),x->loc);
+    size_t xi=fe_expr_index(x);
+    if(t->kind==TY_ARRAY||t->kind==TY_VECTOR){CV dst=cptroff(c,p,cint(c,c->i64,xi*t->base->size,x->loc),x->loc);
       cinit_inner(c,t->base,dst,x,cache);}
     else{
       Field *f;
@@ -810,7 +817,7 @@ static void cinit_inner(CL *c,Type *t,CV p,const Expr *e,CInitOnce **cache){
         if(!f){f=t->fields;while(f&&fe_field_is_padding(f))f=f->next;}
       }else{
         f=t->fields;
-        for(size_t k=0;k<x->index&&f;k++)f=f->next;
+        for(size_t k=0;k<xi&&f;k++)f=f->next;
       }
       if(!f)fe_error(x->loc,"excess record initializer");
       if(fe_field_is_padding(f))continue;
@@ -862,7 +869,7 @@ static void cdecl(CL *c,const Stmt *s){
     if(v->type->size<=128)czero_widths(c,v->type,object,v->loc,vol);
     else cauto_clear(c,object,cint(c,c->u64,v->type->size,v->loc),vol,v->loc);
   }
-  if(v->cleanup_fn&&!cvla(v->type))(void)center_lifetime(c,s);
+  if(fe_var_cleanup_fn(v)&&!cvla(v->type))(void)center_lifetime(c,s);
 }
 static bool clvalue(const Expr *e){
   switch(e->kind){case X_VAR:case X_DEREF:case X_INDEX:case X_FIELD:case X_INIT_LIST:return true;default:return false;}
@@ -915,7 +922,7 @@ static CV casm_full(CL *c,const Stmt *s,const CInlinePlan *inl,const char *text,
     if(!isout&&casm_decays_input(p->constraint))e=p_value((Expr*)e);
     CirAsmOperand *item=&o->ops[j++];
     *item=(CirAsmOperand){.name=p->name,.constraint=p->constraint,.type=cir_type(e->type),.output=!!isout,
-      .fixed_register=e->kind==X_VAR?e->var->register_name:NULL};
+      .fixed_register=e->kind==X_VAR?fe_var_register_name(e->var):NULL};
     if(!isout&&casm_gpr_only(item->constraint)&&
        (e->type->kind==TY_STRUCT||e->type->kind==TY_UNION)){
       /* GCC's small record inputs use one integer register containing
@@ -1112,7 +1119,7 @@ static void cprune_unreachable(CirFn *f){
 /* Only source definitions can supply this fact. It says nothing about
    arbitrary derived pointers or other contexts the function can call. */
 static bool crestrict_byte_param(const Var *v,bool read){
-  const Type *t=v->declared_param_type;
+  const Type *t=fe_var_declared_param_type(v);
   if(!t||t!=v->type||t->kind!=TY_PTR||!t->is_restrict||t->is_const||
      t->is_volatile||t->is_atomic||t->address_space)return false;
   t=t->base;
@@ -1121,7 +1128,7 @@ static bool crestrict_byte_param(const Var *v,bool read){
          (read||!t->is_const);
 }
 static bool crestrict_byte_pair(const Var *v,const Type *ft){
-  if(v->lexical_owner||ft->old_style||ft->vararg||ft->base->kind!=TY_VOID)return false;
+  if(fe_var_lexical_owner(v)||ft->old_style||ft->vararg||ft->base->kind!=TY_VOID)return false;
   const Stmt *body=v->body&&v->body->kind==S_BLOCK?v->body->body:NULL;
   if(!body||body->kind!=S_FOR)return false;
   if(body->next&&(body->next->kind!=S_RETURN||body->next->expr||body->next->next))
@@ -1188,7 +1195,7 @@ static void cscan_type_mut(const Type *t,bool *has_barrier,bool *locals_barrier)
 static void cscan_stmt_mut(const Stmt *s,bool *has_barrier,bool *locals_barrier);
 static void cscan_expr_mut(const Expr *e,bool *has_barrier,bool *locals_barrier){
   for(;e;e=e->next){
-    if(e->range_init)cscan_expr_mut(e->range_init,has_barrier,locals_barrier);
+    if(e->has_range_init)cscan_expr_mut(fe_expr_range_init(e),has_barrier,locals_barrier);
     if(fe_expr_of_type(e))cscan_type_mut(fe_expr_of_type(e),has_barrier,locals_barrier);
     switch((ExprKind)e->kind){
     case X_VAR:
@@ -1225,7 +1232,8 @@ static void cscan_expr_mut(const Expr *e,bool *has_barrier,bool *locals_barrier)
     case X_CALL:
       if(e->a&&e->a->kind==X_VAR&&e->a->var){
         const Var *cv=e->a->var;
-        if((cv->attrs&&cv->attrs->returns_twice)||
+        const FeAttrs *cva=fe_var_attrs(cv);
+        if((cva&&cva->returns_twice)||
            (cv->name&&(!strcmp(cv->name,"setjmp")||!strcmp(cv->name,"_setjmp")||
                        !strcmp(cv->name,"sigsetjmp")||!strcmp(cv->name,"__sigsetjmp"))))
           *has_barrier=true;
@@ -1235,7 +1243,8 @@ static void cscan_expr_mut(const Expr *e,bool *has_barrier,bool *locals_barrier)
         while(target&&(target->kind==X_CAST||target->kind==X_ADDR))target=target->a;
         if(target&&target->kind==X_VAR&&target->var){
           const Var *cv=target->var;
-          if((cv->attrs&&cv->attrs->returns_twice)||
+          const FeAttrs *cva=fe_var_attrs(cv);
+          if((cva&&cva->returns_twice)||
              (cv->name&&(!strcmp(cv->name,"setjmp")||!strcmp(cv->name,"_setjmp")||
                          !strcmp(cv->name,"sigsetjmp")||!strcmp(cv->name,"__sigsetjmp"))))
             *locals_barrier=true;
@@ -1267,22 +1276,23 @@ static void cscan_stmt_mut(const Stmt *s,bool *has_barrier,bool *locals_barrier)
     if(s->kind==S_DECL&&s->var&&s->var->initializer)
       cscan_expr_mut(s->var->initializer,has_barrier,locals_barrier);
     if(s->expr)cscan_expr_mut(s->expr,has_barrier,locals_barrier);
-    if(s->step)cscan_expr_mut(s->step,has_barrier,locals_barrier);
-    if(s->initial)cscan_stmt_mut(s->initial,has_barrier,locals_barrier);
+    if(fe_stmt_step(s))cscan_expr_mut(fe_stmt_step(s),has_barrier,locals_barrier);
+    if(fe_stmt_initial(s))cscan_stmt_mut(fe_stmt_initial(s),has_barrier,locals_barrier);
     if(s->body)cscan_stmt_mut(s->body,has_barrier,locals_barrier);
-    if(s->other)cscan_stmt_mut(s->other,has_barrier,locals_barrier);
+    if(fe_stmt_other(s))cscan_stmt_mut(fe_stmt_other(s),has_barrier,locals_barrier);
   }
 }
 
 static void cscan_type_mut(const Type *t,bool *has_barrier,bool *locals_barrier){
-  for(;t;t=t->base){
-    if(t->vla_count)cscan_expr_mut(t->vla_count,has_barrier,locals_barrier);
-    if(t->typeof_operand)cscan_expr_mut(t->typeof_operand,has_barrier,locals_barrier);
+  for(;t&&(t->kind==TY_ARRAY||t->kind==TY_PTR||t->kind==TY_FN);t=t->base){
+    Expr *vc=fe_type_vla_count(t),*to=fe_type_typeof_operand(t);
+    if(vc)cscan_expr_mut(vc,has_barrier,locals_barrier);
+    if(to)cscan_expr_mut(to,has_barrier,locals_barrier);
   }
 }
 
 static bool cbyte_loop_wrapper_candidate(const CirModule *m,const Var *fn,const Type *ft){
-  if(!m->native_byte_loops||ft->old_style||ft->vararg||ft->base->kind!=TY_VOID||fn->lexical_owner)
+  if(!m->native_byte_loops||ft->old_style||ft->vararg||ft->base->kind!=TY_VOID||fe_var_lexical_owner(fn))
     return false;
   unsigned np=0;
   for(const Var *p=ft->params;p;p=p->next){
@@ -1306,7 +1316,7 @@ static bool croot_init_ok(const Expr *e,const Var *v,unsigned *budget){
   for(;e;e=e->next){
     if(!*budget)return false;
     --*budget;
-    if(e->range_init||!e->type||p_is_vm(e->type))return false;
+    if(e->has_range_init||!e->type||p_is_vm(e->type))return false;
     switch((ExprKind)e->kind){
     case X_VAR:if(e->var==v)return false;break;
     case X_INT:case X_FLOAT:case X_STRING:break;
@@ -1326,7 +1336,8 @@ static bool croot_init_ok(const Expr *e,const Var *v,unsigned *budget){
       if(!target||target->kind!=X_VAR||!target->var||
          target->var->kind!=V_FUNCTION)return false;
       const Var *callee=target->var;
-      if((callee->attrs&&callee->attrs->returns_twice)||
+      const FeAttrs *ca=fe_var_attrs(callee);
+      if((ca&&ca->returns_twice)||
          (callee->name&&(!strcmp(callee->name,"setjmp")||!strcmp(callee->name,"_setjmp")||
                          !strcmp(callee->name,"sigsetjmp")||!strcmp(callee->name,"__sigsetjmp"))))
         return false;
@@ -1351,12 +1362,12 @@ static bool cmark_entry_locals(const Stmt *s,CMemOriginCensus *census,unsigned *
     if(s->kind!=S_DECL||!s->var)return false;
     Var *v=s->var;
     if(v->kind!=V_OBJECT||!v->local||p_is_vm(v->type)||v->inferred_vm||
-       v->cleanup_fn||(v->attrs&&v->attrs->cleanup.kind!=T_EOF))return false;
+       fe_var_cleanup_fn(v)||(fe_var_attrs(v)&&fe_var_attrs(v)->has_cleanup))return false;
     unsigned init_budget=128;
     if(v->initializer&&!croot_init_ok(v->initializer,v,&init_budget))return false;
     if(!v->initializer||v->native_immediate_alias||v->cir_mutated_or_addr||
        !cdirect_scalar_type(v->type)||v->type->is_volatile||v->type->is_atomic||
-       v->type->address_space||v->capture_slot||v->register_name)continue;
+       v->type->address_space||fe_var_capture_slot(v)||fe_var_register_name(v))continue;
     v->cir_direct_scalar=true;
     if(census)census->locals_direct++;
   }
@@ -1373,7 +1384,7 @@ static bool cclassify_direct_scalars(const CirModule *m,const Var *fn,const Type
   bool *local_barrier_out=enable_direct&&m->direct_scalar_locals?&local_barrier:NULL;
   if(!fn_barrier||census){
     for(const Var *p=ft->params;p;p=p->next){
-      cscan_type_mut(p->declared_param_type?p->declared_param_type:p->type,&fn_barrier,local_barrier_out);
+      cscan_type_mut(fe_var_declared_param_type(p),&fn_barrier,local_barrier_out);
     }
     for(const Var *l=fn->locals;l;l=l->next)cscan_type_mut(l->type,&fn_barrier,local_barrier_out);
     cscan_stmt_mut(fn->body,&fn_barrier,local_barrier_out);
@@ -1385,8 +1396,9 @@ static bool cclassify_direct_scalars(const CirModule *m,const Var *fn,const Type
       if(census)census->params_rej_type++;
       continue;
     }
-    if(p->type->is_volatile||p->type->is_atomic||p->capture_slot||
-       p->register_name||p->cleanup_fn||(p->attrs&&p->attrs->cleanup.kind!=T_EOF)){
+    if(p->type->is_volatile||p->type->is_atomic||
+       (p->rare&&(p->rare->capture_slot||p->rare->register_name||p->rare->cleanup_fn||
+                  (p->rare->attrs&&p->rare->attrs->has_cleanup)))){
       if(census)census->params_rej_qual++;
       continue;
     }
@@ -1408,7 +1420,7 @@ static bool cclassify_direct_scalars(const CirModule *m,const Var *fn,const Type
       if(l->kind!=V_OBJECT||!l->local)continue;
       census->locals_total++;
       if(!fn_barrier&&!l->cir_mutated_or_addr&&cdirect_scalar_type(l->type)&&
-         !l->type->is_volatile&&!l->type->is_atomic&&!l->capture_slot&&!l->cleanup_fn)
+         !l->type->is_volatile&&!l->type->is_atomic&&!fe_var_capture_slot(l)&&!fe_var_cleanup_fn(l))
         census->locals_readonly_scalar++;
     }
   }
@@ -1430,32 +1442,36 @@ void fe_lower_cir(CirModule *m,Var *globals){
   for(const Var *v=globals;v;v=v->next){
     /* The later native CIR byte rules decline modules with file assembly. */
     if(v->kind==V_MODULE_ASM)m->native_byte_loops=false;
-    if((v->kind==V_FUNCTION||v->kind==V_OBJECT)&&!v->internal&&v->attrs&&v->attrs->visibility)
-      cir_add_visibility(m,(CirVisibility){linkname(v),v->attrs->visibility,
-        v->attrs->weak&&!v->defined},v->loc);
+    const FeAttrs *va=fe_var_attrs(v);
+    if((v->kind==V_FUNCTION||v->kind==V_OBJECT)&&!v->internal&&va&&va->visibility)
+      cir_add_visibility(m,(CirVisibility){linkname(v),va->visibility,
+        va->weak&&!v->defined},v->loc);
   }
   for(const Var *v=globals;v;v=v->next){
     fe_reflect_declaration(v);
     if(v->kind==V_MODULE_ASM){fe_strpush(&m->file_asm,v->initializer->str_bytes);continue;}
-    if(v->link_alias || (v->attrs&&v->attrs->weak&&!v->defined)){
-      cir_add_link(m,(CirLink){.name=linkname(v),.target=v->link_alias?linkname(v->link_alias):NULL,
-                             .internal=v->internal,.weak=v->attrs->weak});
+    const FeAttrs *va=fe_var_attrs(v);
+    const Var *la=fe_var_link_alias(v);
+    if(la || (va&&va->weak&&!v->defined)){
+      cir_add_link(m,(CirLink){.name=linkname(v),.target=la?linkname(la):NULL,
+                             .internal=v->internal,.weak=va&&va->weak});
     }
-    if(v->kind==V_FUNCTION&&(v->native_live||v->link_alias)&&v->attrs){
-      if(v->attrs->ctor_priority)cstartup_entry(m,v,v->attrs->ctor_priority,false,startup++);
-      if(v->attrs->dtor_priority)cstartup_entry(m,v,v->attrs->dtor_priority,true,startup++);
+    if(v->kind==V_FUNCTION&&(v->native_live||la)&&va){
+      if(va->ctor_priority)cstartup_entry(m,v,va->ctor_priority,false,startup++);
+      if(va->dtor_priority)cstartup_entry(m,v,va->dtor_priority,true,startup++);
     }
     if(v->kind!=V_FUNCTION||!v->native_live)continue;
-    Type *ft=v->definition_type?v->definition_type:v->type;
+    Type *ft=fe_var_definition_type(v);
+    const Var *vowner=fe_var_lexical_owner(v);
     if(!complex_abi_supported(ft->base,ft))fe_error(v->loc,"native complex function result ABI is not implemented");
     for(Var *p=ft->params;p;p=p->next)if(!complex_abi_supported(p->type,ft))
       fe_error(p->loc,"native complex parameter ABI is not implemented");
     check_vector128_abi(ft->base,ft,v->loc);
     for(const Var *p=ft->params;p;p=p->next)check_vector128_abi(p->type,ft,p->loc);
     Type *pointer=fe_ptr(fe_basic(TY_VOID,0));
-    size_t n=v->lexical_owner?1:0;for(Var *p=ft->params;p;p=p->next)++n;
+    size_t n=vowner?1:0;for(Var *p=ft->params;p;p=p->next)++n;
     CirType *params=n?fe_alloc(n*sizeof(*params)):NULL;size_t j=0;
-    if(v->lexical_owner)params[j++]=cir_type(pointer);
+    if(vowner)params[j++]=cir_type(pointer);
     for(Var *p=ft->params;p;p=p->next)params[j++]=cir_type(p->type->transparent_union?p->type->fields->type:
         ft->old_style?fe_default_arg_type(p->type):p->type);
     CHome inline_homes[C_HOME_INLINE];
@@ -1472,7 +1488,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
       for(size_t j=0;j<n;j++)aggregate|=params[j].kind==CIR_AGG;
       if(aggregate){
         uint32_t *shape=fe_alloc((n+1)*sizeof *shape);shape[0]=cir_llvm_shape(ft->base);
-        size_t j=v->lexical_owner?2:1;
+        size_t j=vowner?2:1;
         for(Var *p=ft->params;p;p=p->next)shape[j++]=cir_llvm_shape(p->type);
         c.f->llvm_shapes=shape;
       }
@@ -1486,30 +1502,32 @@ void fe_lower_cir(CirModule *m,Var *globals){
     if(n){
       c.f->param_restrict=fe_alloc(n);
       memset(c.f->param_restrict,0,n);
-      size_t rj=v->lexical_owner?1:0;
+      size_t rj=vowner?1:0;
       for(Var *p=ft->params;p;p=p->next,++rj)
         c.f->param_restrict[rj]=p->type->kind==TY_PTR&&p->type->is_restrict;
     }
     c.f->loc=v->loc;
     c.f->ms_abi=ft->ms_abi;
-    c.f->section=v->attrs?v->attrs->section:NULL;
-    c.f->retain=v->attrs&&v->attrs->retain;
+    c.f->section=va?va->section:NULL;
+    c.f->retain=va&&va->retain;
     /* Keep debug-visible ordinary functions unless optimized and the source
        actually referenced them. A prior caller may disappear after folding. */
     c.f->noipa=cnoipa(v);
-    c.f->noinline=v->attrs&&v->attrs->noinline;
-    c.f->private_unplaced=v->internal&&!v->asm_name&&!v->link_alias&&!c.f->noipa&&
-      !(v->attrs&&(v->attrs->used||v->attrs->retain||v->attrs->weak||v->attrs->section||v->attrs->alias));
+    c.f->noinline=va&&va->noinline;
+    const char *van=fe_var_asm_name(v);
+    c.f->private_unplaced=v->internal&&!van&&!la&&!c.f->noipa&&
+      !(va&&(va->used||va->retain||va->weak||va->section||va->alias));
     c.f->maybe_unused_private=v->internal&&(v->inline_hint||
-      (m->prune_orphan_statics&&v->referenced&&!v->asm_name))&&
-      !(v->attrs&&(v->attrs->used||v->attrs->retain||v->attrs->section));
-    c.f->weak=v->attrs&&v->attrs->weak;
-    c.f->alignment=v->link_alignment>ft->align?v->link_alignment:ft->align;
+      (m->prune_orphan_statics&&v->referenced&&!van))&&
+      !(va&&(va->used||va->retain||va->section));
+    c.f->weak=va&&va->weak;
+    unsigned vla=fe_var_link_alignment(v);
+    c.f->alignment=vla>ft->align?vla:ft->align;
     c.block=cblock(&c);
     c.fn_escape_barrier=cclassify_direct_scalars(m,v,ft,direct_scalar_opt!=0,census_ptr);
     c.f->has_escape_facts=!c.fn_escape_barrier;
     j=0;
-    if(v->lexical_owner){
+    if(vowner){
       c.parent_frame=ci(&c,(CirInst){.op=CIR_PARAM,.type=params[j],.imm=j,.loc=v->loc});
       ++j;
     }
@@ -1535,7 +1553,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
       else cbind(&c,l);
     }
     cbuild_frame(&c,ft);
-    for(Var *p=ft->params;p;p=p->next)ccapture(&c,p->declared_param_type?p->declared_param_type:p->type);
+    for(Var *p=ft->params;p;p=p->next)ccapture(&c,fe_var_declared_param_type(p));
     cscanregions(&c,v->body,NULL);
     cplan_cross_asm(&c,v->body,globals);
     cstmt(&c,v->body);

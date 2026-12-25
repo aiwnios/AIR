@@ -1,5 +1,5 @@
 /* Test-only driver for the production ELF assembler API. */
-#include "../../../c23/ias/ias.h"
+#include "../../../tools/assemblair/ias.h"
 int main(int argc, char **argv) {
   if(argc!=3)return 2;
   FILE *in=fopen(argv[1],"rb");

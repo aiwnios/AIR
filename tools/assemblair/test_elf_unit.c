@@ -1,17 +1,10 @@
 #include "elf_emit.h"
-#include "../../c23/ias/ias_elf.h"
-#include "../../c23/ias/ias_elf_wire.h"
+#include "ias_elf.h"
+#include "ias_elf_wire.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* Not part of the production whitelist: exercise rejection of familiar
- * wire relocation values even when the host has no <elf.h>. */
-enum {
-    R_AARCH64_CONDBR19 = 280,
-    R_RISCV_BRANCH = 16, R_RISCV_CALL = 18, R_RISCV_CALL_PLT = 19
-};
 
 static const char *g_tmpdir = NULL;
 static unsigned g_tmp_seq = 0;
@@ -291,7 +284,7 @@ static void test_ias_elf_write_ex_rejects(void) {
 
     const struct IasElfTarget bad_targets[] = {
         { 999, ELFOSABI_NONE, 0, 0 },                   /* invalid machine */
-        { EM_X86_64, 3, 0, 0 },                         /* non-zero osabi */
+        { EM_X86_64, 99, 0, 0 },                        /* unsupported osabi */
         { EM_X86_64, ELFOSABI_NONE, 1, 0 },             /* non-zero abi_version */
         { EM_X86_64, ELFOSABI_NONE, 0, 1 },             /* non-zero flags for x64 */
         { EM_AARCH64, ELFOSABI_NONE, 0, 1 },            /* non-zero flags for aarch64 */
@@ -316,7 +309,7 @@ static void test_ias_elf_write_ex_rejects(void) {
         struct IasElfTarget a64_target = { EM_AARCH64, ELFOSABI_NONE, 0, 0 };
         struct IasElfTarget rv_target = { EM_RISCV, ELFOSABI_NONE, 0, EF_RISCV_FLOAT_ABI_DOUBLE };
 
-        const uint32_t bad_a64_types[] = { 1, R_AARCH64_CONDBR19 };
+        const uint32_t bad_a64_types[] = { 1, 999 };
         for (size_t i = 0; i < sizeof(bad_a64_types) / sizeof(bad_a64_types[0]); ++i) {
             struct IasElfReloc r = { 0, 0, bad_a64_types[i], 0, 0, 0};
             FILE *fp = open_scratch(path, sizeof path);
@@ -326,7 +319,7 @@ static void test_ias_elf_write_ex_rejects(void) {
             CHECK(file_size_and_remove(fp, path) == 0);
         }
 
-        const uint32_t bad_rv_types[] = { 1, R_RISCV_BRANCH, R_RISCV_CALL, R_RISCV_CALL_PLT };
+        const uint32_t bad_rv_types[] = { 0, 999 };
         for (size_t i = 0; i < sizeof(bad_rv_types) / sizeof(bad_rv_types[0]); ++i) {
             struct IasElfReloc r = { 0, 0, bad_rv_types[i], 0, 0, 0};
             FILE *fp = open_scratch(path, sizeof path);

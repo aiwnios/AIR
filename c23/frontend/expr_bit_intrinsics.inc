@@ -28,10 +28,7 @@ static uint64_t fold_bits(FeBitOp op,uint64_t v,unsigned width) {
     default:abort();
     }
 }
-static Expr *bit_intrinsic(Parser *p,Tok t) {
-    unsigned width,rank;
-    FeBitOp op=fe_bit_intrinsic(t.text,&width,&rank);
-    if(!op)return NULL;
+static Expr *bit_intrinsic_op(Parser *p,Tok t,FeBitOp op,unsigned width,unsigned rank) {
     if(op==FE_BIT_FIRST_LEADING_ONE){
         p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,")");
         Type *src=a->type,*res=fe_integer(32,true,3);
@@ -59,4 +56,10 @@ static Expr *bit_intrinsic(Parser *p,Tok t) {
         if((op!=FE_BIT_BSR32&&op!=FE_BIT_BSR64)||value)return integer(t.loc,res,fold_bits(op,value,width));
     }
     Expr *eout=mk(X_BIT_INTRINSIC,res,t.loc,e,NULL);eout->integer=op;return eout;
+}
+static Expr *bit_intrinsic(Parser *p,Tok t,const char *suffix) {
+    unsigned width,rank;
+    FeBitOp op=fe_bit_intrinsic_suffix(suffix,&width,&rank);
+    if(!op)return NULL;
+    return bit_intrinsic_op(p,t,op,width,rank);
 }

@@ -964,59 +964,198 @@ static unsigned feature(PP *p, Tok op, Seq a) {
     if (fe_eq(op,"__has_extension"))return p->opt->c2y||!p->opt->pedantic_errors;
   }
   if (fe_eq(op, "__has_builtin")) {
-    if (gnu)
+    if (gnu || t.text[0] != '_' || t.text[1] != '_')
       return 0;
-    /* The canonical builtin (and the old private spelling retained for
-       preprocessed sources) describe an ABI capability, not output mode. */
-    if(fe_eq(t,"__builtin_va_arg")||fe_eq(t,"__builtin_air_llvm_va_arg"))
-      return p->opt->target==FE_TARGET_X86_64;
-    if(p->opt->posit_types&&fe_posit_repr_builtin(t,NULL))return 1;
-    if(fe_eq(t,"__builtin_ia32_movntdq"))return !p->opt->no_sse && !p->opt->no_sse2;
-    if(fe_x64_crc32(t.text))return (p->x64_isa&FE_X64_CRC32)!=0;
-    unsigned bmi=fe_x64_bmi(t.text);
-    if(bmi)return (p->x64_isa&(air_x64_bmi_operation(bmi)<=AIR_BMI_BEXTR?FE_X64_BMI:FE_X64_BMI2))!=0;
-    if(fe_x64_counter(t.text)||fe_x64_rotate(t.text)||fe_x64_flags(t.text)||fe_x64_carry(t.text))return 1;
-    if (fe_bit_intrinsic(t.text, NULL, NULL) || fe_overflow_builtin(t.text) ||
-        fe_memory_builtin(t.text) || fe_string_builtin(t.text) || fe_math_builtin(t.text,NULL) || fe_gnu_atomic_fetch(t.text,NULL) ||
-        fe_sync_builtin(t.text) || fe_sized_atomic(t.text).width)
-      return 1;
-    const char *names[] = {"__builtin_offsetof",
-                           "__builtin_types_compatible_p",
-                           "__builtin_has_attribute",
-                           "__builtin_choose_expr",
-                           "__builtin_expect",
-                           "__builtin_expect_with_probability",
-                           "__builtin_alloca", "__builtin_setjmp", "__builtin_longjmp",
-                           "__builtin_frame_address",
-                           "__builtin_prefetch", "__builtin_ia32_pause",
-                           "__builtin_return_address",
-                           "__builtin_extract_return_addr",
-                           "__builtin_constant_p",
-                           "__builtin_object_size",
-                           "__builtin_clear_padding", "__builtin___clear_cache", "__builtin_malloc",
-                           "__builtin_printf",
-                           "__builtin_FILE", "__builtin_FILE_NAME", "__builtin_FUNCTION",
-                           "__builtin_LINE", "__builtin_COLUMN",
-                           "__atomic_load_n", "__atomic_store_n", "__atomic_exchange_n",
-                           "__atomic_compare_exchange_n",
-                           "__atomic_load", "__atomic_store", "__atomic_exchange",
-                           "__atomic_compare_exchange",
-                           "__atomic_always_lock_free", "__atomic_is_lock_free",
-                           "__atomic_test_and_set", "__atomic_clear",
-                           "__atomic_thread_fence", "__atomic_signal_fence",
-                           "__builtin_inff", "__builtin_nanf", "__builtin_huge_val", "__builtin_huge_valf", "__builtin_huge_vall", "__builtin_isnan", "__builtin_isfinite", "__builtin_signbit", "__builtin_fabsf", "__builtin_fabs", "__builtin_fabsl",
-                           "__builtin_isinf", "__builtin_isinf_sign", "__builtin_fpclassify",
-                           "__builtin_abs", "__builtin_labs", "__builtin_llabs", "__builtin_assume_aligned",
-                           "__builtin_memrchr", "__builtin_rawmemchr",
-                           "__builtin_crealf", "__builtin_creal", "__builtin_creall",
-                           "__builtin_cimagf", "__builtin_cimag", "__builtin_cimagl",
-                           "__builtin_unreachable",
-                           "__builtin_va_start", "__builtin_c23_va_start",
-                           "__builtin_va_copy", "__builtin_va_end",
-                           NULL};
-    for (size_t j = 0; names[j]; j++)
-      if (fe_eq(t, names[j]))
+    switch (t.text[2]) {
+    case 's': {
+      if (strncmp(t.text, "__sync_", 7))
+        return 0;
+      const char *s = t.text + 7;
+      return fe_sync_builtin_suffix(s) || fe_sized_atomic_suffix(s, true).width;
+    }
+    case 'a': {
+      if (strncmp(t.text, "__atomic_", 9))
+        return 0;
+      const char *s = t.text + 9;
+      size_t len = strlen(s);
+      if (len && s[len - 1] >= '1' && s[len - 1] <= '8')
+        return fe_sized_atomic_suffix(s, false).width != 0;
+      if (fe_gnu_atomic_fetch_len(s, len, NULL))
         return 1;
+      switch (s[0]) {
+      case 'a':
+        return !strcmp(s, "always_lock_free");
+      case 'c':
+        return !strcmp(s, "clear") || !strcmp(s, "compare_exchange") ||
+               !strcmp(s, "compare_exchange_n");
+      case 'e':
+        return !strcmp(s, "exchange") || !strcmp(s, "exchange_n");
+      case 'i':
+        return !strcmp(s, "is_lock_free");
+      case 'l':
+        return !strcmp(s, "load") || !strcmp(s, "load_n");
+      case 's':
+        return !strcmp(s, "signal_fence") || !strcmp(s, "store") ||
+               !strcmp(s, "store_n");
+      case 't':
+        return !strcmp(s, "test_and_set") || !strcmp(s, "thread_fence");
+      default:
+        return 0;
+      }
+    }
+    case 'b': {
+      if (strncmp(t.text, "__builtin_", 10))
+        return 0;
+      const char *s = t.text + 10;
+      switch (s[0]) {
+      case '_':
+        return !strcmp(s, "__clear_cache");
+      case 'C':
+        return !strcmp(s, "COLUMN");
+      case 'F':
+        return !strcmp(s, "FILE") || !strcmp(s, "FILE_NAME") ||
+               !strcmp(s, "FUNCTION");
+      case 'L':
+        return !strcmp(s, "LINE");
+      case 'a':
+        if (!strcmp(s, "abs") || !strcmp(s, "alloca") ||
+            !strcmp(s, "assume_aligned"))
+          return 1;
+        if (!strncmp(s, "air_", 4)) {
+          /* The canonical builtin (and the old private spelling retained for
+             preprocessed sources) describe an ABI capability, not output mode. */
+          if (!strcmp(s + 4, "llvm_va_arg"))
+            return p->opt->target == FE_TARGET_X86_64;
+          if (fe_posit_repr_builtin_suffix(s, NULL))
+            return p->opt->posit_types != 0;
+          return 0;
+        }
+        return fe_overflow_builtin_suffix(s);
+      case 'b':
+        return fe_bit_intrinsic_suffix(s, NULL, NULL) != FE_BIT_NONE;
+      case 'c':
+        if (!strcmp(s, "c23_va_start") || !strcmp(s, "choose_expr") ||
+            !strcmp(s, "clear_padding") || !strcmp(s, "constant_p"))
+          return 1;
+        if (!strncmp(s, "cimag", 5) || !strncmp(s, "creal", 5)) {
+          const char *tail = s + 5;
+          return !tail[0] || ((tail[0] == 'f' || tail[0] == 'l') && !tail[1]);
+        }
+        return fe_bit_intrinsic_suffix(s, NULL, NULL) != FE_BIT_NONE;
+      case 'e':
+        if (!strncmp(s, "expect", 6))
+          return !s[6] || !strcmp(s + 6, "_with_probability");
+        return !strcmp(s, "extract_return_addr");
+      case 'f':
+        if (!strncmp(s, "fabs", 4)) {
+          const char *tail = s + 4;
+          return !tail[0] || ((tail[0] == 'f' || tail[0] == 'l') && !tail[1]);
+        }
+        if (!strcmp(s, "fpclassify") || !strcmp(s, "frame_address"))
+          return 1;
+        return fe_bit_intrinsic_suffix(s, NULL, NULL) != FE_BIT_NONE;
+      case 'h':
+        if (!strcmp(s, "has_attribute"))
+          return 1;
+        if (!strncmp(s, "huge_val", 8)) {
+          const char *tail = s + 8;
+          return !tail[0] || ((tail[0] == 'f' || tail[0] == 'l') && !tail[1]);
+        }
+        return 0;
+      case 'i':
+        if (!strncmp(s, "ia32_", 5)) {
+          const char *x = s + 5;
+          switch (x[0]) {
+          case 'a':
+          case 's':
+            return fe_x64_carry_suffix(x) != 0;
+          case 'b': {
+            if (fe_bit_ia32_suffix(x, NULL, NULL))
+              return 1;
+            unsigned bmi = fe_x64_bmi_suffix(x);
+            return bmi
+                       ? (p->x64_isa & (air_x64_bmi_operation(bmi) <= AIR_BMI_BEXTR
+                                            ? FE_X64_BMI
+                                            : FE_X64_BMI2)) != 0
+                       : 0;
+          }
+          case 'c':
+            return fe_x64_crc32_suffix(x) ? (p->x64_isa & FE_X64_CRC32) != 0 : 0;
+          case 'm':
+            return !strcmp(x, "movntdq") ? (!p->opt->no_sse && !p->opt->no_sse2)
+                                         : 0;
+          case 'p': {
+            if (!strcmp(x, "pause"))
+              return 1;
+            unsigned bmi = fe_x64_bmi_suffix(x);
+            return bmi
+                       ? (p->x64_isa & (air_x64_bmi_operation(bmi) <= AIR_BMI_BEXTR
+                                            ? FE_X64_BMI
+                                            : FE_X64_BMI2)) != 0
+                       : 0;
+          }
+          case 'r':
+            return fe_x64_counter_suffix(x) || fe_x64_rotate_suffix(x) ||
+                   fe_x64_flags_suffix(x);
+          case 't': {
+            unsigned bmi = fe_x64_bmi_suffix(x);
+            return bmi
+                       ? (p->x64_isa & (air_x64_bmi_operation(bmi) <= AIR_BMI_BEXTR
+                                            ? FE_X64_BMI
+                                            : FE_X64_BMI2)) != 0
+                       : 0;
+          }
+          case 'w':
+            return fe_x64_flags_suffix(x) != 0;
+          default:
+            return 0;
+          }
+        }
+        return !strcmp(s, "inff") || !strcmp(s, "isnan") ||
+               !strcmp(s, "isfinite") || !strcmp(s, "isinf") ||
+               !strcmp(s, "isinf_sign");
+      case 'l':
+        if (!strcmp(s, "labs") || !strcmp(s, "llabs") || !strcmp(s, "longjmp"))
+          return 1;
+        return fe_math_builtin_suffix(s, NULL) != 0;
+      case 'm':
+        if (!strcmp(s, "malloc") || !strcmp(s, "memrchr"))
+          return 1;
+        return fe_memory_builtin_suffix(s) || fe_overflow_builtin_suffix(s);
+      case 'n':
+        return !strcmp(s, "nanf") || fe_math_builtin_suffix(s, NULL) != 0;
+      case 'o':
+        return !strcmp(s, "offsetof") || !strcmp(s, "object_size");
+      case 'p':
+        if (!strcmp(s, "prefetch") || !strcmp(s, "printf"))
+          return 1;
+        return fe_bit_intrinsic_suffix(s, NULL, NULL) != FE_BIT_NONE;
+      case 'r':
+        return !strcmp(s, "rawmemchr") || !strcmp(s, "return_address");
+      case 's':
+        if (!strcmp(s, "setjmp") || !strcmp(s, "signbit"))
+          return 1;
+        return fe_memory_builtin_suffix(s) || fe_string_builtin_suffix(s) ||
+               fe_overflow_builtin_suffix(s) ||
+               fe_bit_intrinsic_suffix(s, NULL, NULL) != FE_BIT_NONE;
+      case 't':
+        return !strcmp(s, "types_compatible_p");
+      case 'u':
+        return !strcmp(s, "unreachable") || fe_overflow_builtin_suffix(s);
+      case 'v':
+        if (s[1] != 'a' || s[2] != '_')
+          return 0;
+        if (!strcmp(s + 3, "arg"))
+          return p->opt->target == FE_TARGET_X86_64;
+        return !strcmp(s + 3, "start") || !strcmp(s + 3, "copy") ||
+               !strcmp(s + 3, "end");
+      default:
+        return 0;
+      }
+    }
+    default:
+      return 0;
+    }
   }
   if (fe_eq(op, "__has_attribute") || (gnu && cattribute)) {
     return named(t,"cleanup") || named(t,"deprecated") || named(t, "packed") || named(t, "aligned") || named(t, "mode") || named(t,"section") || named(t,"used") || named(t,"retain") || named(t,"weak") || named(t,"alias") || named(t,"uninitialized") || named(t,"gnu_inline") || named(t,"visibility") || named(t,"noipa") || named(t,"unused") || named(t,"constructor") || named(t,"destructor");

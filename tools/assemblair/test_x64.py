@@ -41,7 +41,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         d=Path(tmp)
         run('cc','-std=c17','-Wall','-Wextra','-Werror','-shared','-fPIC','-O2',
-            str(SRC/'ias_x64.c'),'-o',str(d/'enc.so'))
+            str(SRC/'ias_x64.c'),str(SRC/'x64_encode.c'),'-o',str(d/'enc.so'))
         enc=C.CDLL(str(d/'enc.so')).air_ias_x64_encode
         enc.argtypes=[C.c_char_p,C.POINTER(Insn)]
         def emit(s):

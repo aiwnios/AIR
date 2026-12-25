@@ -35,7 +35,7 @@ static void ccases(CL *c,const Stmt *s,CSwitch *w){
       CCase *x=fe_alloc(sizeof(*x));*x=(CCase){.s=s,.block=cblock(c),.next=w->cases};w->cases=x;
       if(s->kind==S_DEFAULT){if(w->def)fe_error(s->loc,"duplicate default");w->def=x;}
     }
-    ccases(c,s->body,w);ccases(c,s->other,w);
+    ccases(c,s->body,w);ccases(c,fe_stmt_other(s),w);
   }
 }
 /* Match AIR's signed word order. AIR already normalizes narrow integer
@@ -111,8 +111,8 @@ static void cdispatch_chain(CL *c,CSwitch *w,CV v,Type *t){
 static bool cflat_no_entry(const Stmt *s){
   for(;s;s=s->next){
     if(s->kind==S_LABEL||s->kind==S_CASE||s->kind==S_DEFAULT||s->kind==S_SWITCH)return false;
-    if(s->kind==S_DECL&&s->var&&(cvla(s->var->type)||s->var->cleanup_fn))return false;
-    if(!cflat_no_entry(s->body)||!cflat_no_entry(s->other)||!cflat_no_entry(s->initial))return false;
+    if(s->kind==S_DECL&&s->var&&(cvla(s->var->type)||fe_var_cleanup_fn(s->var)))return false;
+    if(!cflat_no_entry(s->body)||!cflat_no_entry(fe_stmt_other(s))||!cflat_no_entry(fe_stmt_initial(s)))return false;
   }
   return true;
 }
@@ -255,15 +255,16 @@ static bool cunroll_addr_expr(const Expr *e,const Var *v){
 }
 static bool cunroll_addr_stmt(const Stmt *s,const Var *v){
   for(;s;s=s->next){
-    if(cunroll_addr_expr(s->expr,v)||cunroll_addr_expr(s->step,v)||
-       (s->var&&cunroll_addr_expr(s->var->initializer,v))||
-       cunroll_addr_stmt(s->initial,v)||cunroll_addr_stmt(s->body,v)||
-       cunroll_addr_stmt(s->other,v))return true;
+    const Var *sv=fe_stmt_var(s);
+    if(cunroll_addr_expr(s->expr,v)||cunroll_addr_expr(fe_stmt_step(s),v)||
+       (sv&&cunroll_addr_expr(sv->initializer,v))||
+       cunroll_addr_stmt(fe_stmt_initial(s),v)||cunroll_addr_stmt(s->body,v)||
+       cunroll_addr_stmt(fe_stmt_other(s),v))return true;
   }
   return false;
 }
 static int64_t cexact_loop(const Stmt *s,unsigned *cost,CExactIndex *index){
-  if(s->kind!=S_FOR||s->label)return 0;
+  if(s->kind!=S_FOR||s->has_named_control)return 0;
   const Stmt *d=s->initial;
   if(d&&d->kind==S_BLOCK&&!d->next)d=d->body;
   if(!d||d->next)return 0;
@@ -277,7 +278,7 @@ static int64_t cexact_loop(const Stmt *s,unsigned *cost,CExactIndex *index){
     v=d->expr->a->var;init_expr=d->expr->b;outer_var=true;
   }else return 0;
   const Expr *test=s->expr,*step=s->step;
-  if(v->kind!=V_OBJECT||!v->local||v->tls||v->register_name||!cunroll_int(v->type)||
+  if(v->kind!=V_OBJECT||!v->local||v->tls||fe_var_register_name(v)||!cunroll_int(v->type)||
      !test||!cunroll_var(test->a,v)||!step||!cunroll_var(step->a,v))return 0;
   int64_t lo,hi,n=0;
   if(index){
@@ -317,7 +318,8 @@ static bool cunroll_normal_expr(const Expr *e,unsigned *budget){
       if(!target||target->kind!=X_VAR||target->var->kind!=V_FUNCTION)return false;
       const Var *fn=target->var;
       const char *name=linkname(fn);
-      if((fn->attrs&&fn->attrs->returns_twice)||strstr(name,"setjmp")||strstr(name,"longjmp"))return false;
+      const FeAttrs *fa=fe_var_attrs(fn);
+      if((fa&&fa->returns_twice)||strstr(name,"setjmp")||strstr(name,"longjmp"))return false;
     }
     if(!cunroll_normal_expr(e->a,budget)||!cunroll_normal_expr(e->b,budget)||
        !cunroll_normal_expr(fe_expr_c(e),budget))return false;
@@ -328,12 +330,13 @@ static bool cunroll_normal_function(const Stmt *s,unsigned *budget){
   for(;s;s=s->next){
     if(!*budget)return false;
     --*budget;
+    const Var *sv=fe_stmt_var(s);
     if(s->kind==S_ASM||s->kind==S_GOTO||
-       (s->var&&(s->var->cleanup_fn||p_is_vm(s->var->type)||
-                 !cunroll_normal_expr(s->var->initializer,budget))))return false;
-    if(!cunroll_normal_expr(s->expr,budget)||!cunroll_normal_expr(s->step,budget)||
-       !cunroll_normal_function(s->initial,budget)||!cunroll_normal_function(s->body,budget)||
-       !cunroll_normal_function(s->other,budget))return false;
+       (sv&&(fe_var_cleanup_fn(sv)||p_is_vm(sv->type)||
+                 !cunroll_normal_expr(sv->initializer,budget))))return false;
+    if(!cunroll_normal_expr(s->expr,budget)||!cunroll_normal_expr(fe_stmt_step(s),budget)||
+       !cunroll_normal_function(fe_stmt_initial(s),budget)||!cunroll_normal_function(s->body,budget)||
+       !cunroll_normal_function(fe_stmt_other(s),budget))return false;
   }
   return true;
 }
@@ -353,16 +356,17 @@ static bool cunroll_scalar_expr(const Expr *e,const Var *v){
         return false;
       const Expr *tgt=e->a;
       while(tgt&&(tgt->kind==X_CAST||tgt->kind==X_ADDR))tgt=tgt->a;
+      const FeAttrs *ta=tgt&&tgt->kind==X_VAR?fe_var_attrs(tgt->var):NULL;
       if(!tgt||tgt->kind!=X_VAR||tgt->var->kind!=V_FUNCTION||!tgt->var->internal||
-         !tgt->var->body||tgt->var->has_nested||!tgt->var->attrs||
-         !tgt->var->attrs->always_inline||tgt->var->attrs->returns_twice)return false;
+         !tgt->var->body||tgt->var->has_nested||!ta||
+         !ta->always_inline||ta->returns_twice)return false;
       if(!cunroll_scalar_expr(e->b,v))return false;
       continue;
     }
     if(!((fe_is_integer(t)&&t->bits<=64)||t->kind==TY_FLOAT||t->kind==TY_PTR||t->kind==TY_ARRAY))return false;
     switch(e->kind){
     case X_VAR:
-      if(e->var->kind!=V_OBJECT||e->var->register_name)return false;
+      if(e->var->kind!=V_OBJECT||fe_var_register_name(e->var))return false;
       break;
     case X_INT:case X_FLOAT:case X_DEREF:case X_FIELD:case X_INDEX:case X_CAST:
     case X_NEG:case X_BNOT:case X_NOT:case X_ADD:case X_SUB:case X_MUL:
@@ -398,8 +402,8 @@ static bool cbyte_index(const Expr *e,const Var *base,const Var *iv){
 }
 static bool cprefer_native_byte_wrapper(CL *c,const Stmt *s,const CExactIndex *iv,int64_t n){
   if(!c->m->native_byte_loops||n!=8||iv->start!=0||iv->step!=1||iv->outer_var||
-     s->expr->kind!=X_LT||c->inline_active||c->fn->lexical_owner)return false;
-  const Type *ft=c->fn->definition_type?c->fn->definition_type:c->fn->type;
+     s->expr->kind!=X_LT||c->inline_active||fe_var_lexical_owner(c->fn))return false;
+  const Type *ft=fe_var_definition_type(c->fn);
   if(ft->old_style||ft->vararg||ft->base->kind!=TY_VOID)return false;
   const Stmt *outer=c->fn->body&&c->fn->body->kind==S_BLOCK?c->fn->body->body:NULL;
   if(outer!=s||(s->next&&(s->next->kind!=S_RETURN||s->next->expr||s->next->next)))return false;
@@ -429,7 +433,7 @@ static bool cunroll_for(CL *c,const Stmt *s){
   /* The node budget is the code-growth cap; the trip cap keeps one loop from
      consuming all of it even when each iteration is tiny. */
   if(n<2||n>(int64_t)c->unroll_max_trip||(uint64_t)n*cost>c->unroll_budget||
-     iv.index->cleanup_fn||iv.index->native_immediate_alias||iv.index->block_static||
+     fe_var_cleanup_fn(iv.index)||iv.index->native_immediate_alias||iv.index->block_static||
      iv.index->is_constexpr||iv.index->inferred_vm||
      (iv.outer_var&&cunroll_addr_stmt(c->fn->body,iv.index))||
      !cunroll_scalar_body(s->body,iv.index))return false;
@@ -547,7 +551,7 @@ static void cstmt(CL *c,const Stmt *s){
     case S_DECL:cdecl(c,s);break;
     case S_RETURN:{
       if(c->m->tail_cond_returns&&!c->inline_return&&!c->f->ms_abi&&!c->f->variadic&&
-         !c->active&&!c->fn->has_nested&&!c->fn->lexical_owner&&
+         !c->active&&!c->fn->has_nested&&!fe_var_lexical_owner(c->fn)&&
          s->expr&&ctail_identity(s->expr)->kind==X_COND&&ctail_cond_arm(s->expr,8)){
         ctail_cond_return(c,s->expr,s->expr->type,s->loc,8);
         break;
@@ -602,7 +606,7 @@ static void cstmt(CL *c,const Stmt *s){
       CB oldb=c->brk,oldc=c->cont,body=cblock(c),test=cblock(c),end=cblock(c);
       CRegion *outer=c->active,*oldbr=c->breakregion,*oldcr=c->contregion;
       CB step=s->kind==S_FOR?cblock(c):test;c->brk=end;c->cont=step;
-      cstmt(c,s->initial);
+      cstmt(c,fe_stmt_initial(s));
       c->breakregion=c->contregion=c->active;
       if(c->peel_budget){
         unsigned cost=0;
@@ -612,14 +616,14 @@ static void cstmt(CL *c,const Stmt *s){
              body, and step for all subsequent iterations. */
           c->peel_budget-=cost;
           cstmt(c,s->body);
-          (void)cexpr(c,s->step);
+          (void)cexpr(c,fe_stmt_step(s));
         }
       }
       cjump(c,s->kind==S_DO?body:test,s->loc);
       cplace(c,test,s->loc);if(s->expr)cstatement_condition(c,s->expr,body,end,s->loc);else cjump(c,body,s->loc);
       CNamedControl named={s,end,step,c->contregion,c->named};
       cplace(c,body,s->loc);
-      if(s->label)c->named=&named;
+      if(s->has_named_control)c->named=&named;
       cstmt(c,s->body);c->named=named.outer;
       cjump(c,step,s->loc);
       if(s->kind==S_FOR){cplace(c,step,s->loc);if(s->step)cexpr(c,s->step);cjump(c,test,s->loc);}
@@ -659,7 +663,7 @@ static void cstmt(CL *c,const Stmt *s){
       cjump(c,x->block,s->loc);cplace(c,x->block,s->loc);cstmt(c,s->body);break;
     }
     case S_SWITCH:{
-      if(!s->label&&cconstant_switch(c,s))break;
+      if(!s->has_named_control&&cconstant_switch(c,s))break;
       CV v=cexpr(c,s->expr);CB end=cblock(c),oldb=c->brk;CSwitch w={.prev=c->sw};ccases(c,s->body,&w);c->sw=&w;c->brk=end;
       CRegion *oldbr=c->breakregion;c->breakregion=c->active;
       Type *t=s->expr->type;
@@ -668,7 +672,7 @@ static void cstmt(CL *c,const Stmt *s){
         cdispatch_chain(c,&w,v,t);
       CNamedControl named={s,end,CNO,c->breakregion,c->named};
       cjump(c,fallback,s->loc);
-      if(s->label)c->named=&named;
+      if(s->has_named_control)c->named=&named;
       cstmt(c,s->body);c->named=named.outer;
       cjump(c,end,s->loc);cplace(c,end,s->loc);
       c->sw=w.prev;c->brk=oldb;c->breakregion=oldbr;break;

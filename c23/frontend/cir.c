@@ -95,7 +95,7 @@ static size_t first_block_capacity(CirId block,CirOp first){
 static unsigned old_llvm_shape(const Type *t) {
   if(!t||t->kind!=TY_STRUCT||t->incomplete||t->size!=16||t->align!=8||
      t->is_volatile||t->is_atomic||t->address_space||t->transparent_union||
-     (t->tag_attrs&&t->tag_attrs->packed))return CIR_LLVM_SHAPE_NONE;
+     (fe_tag_attrs(t)&&fe_tag_attrs(t)->packed))return CIR_LLVM_SHAPE_NONE;
   const Field *a=t->fields,*b=a?a->next:NULL;
   if(!a||!b||b->next||!a->name||!b->name||a->offset||b->offset!=8||
      a->pending.bit||b->pending.bit||a->bit_width||b->bit_width||
@@ -171,7 +171,7 @@ static bool llvm_shape_scan(const Type *t,unsigned off,LlvmShapeLane lanes[2],un
 static bool llvm_union_pieces(const Type *t,unsigned pieces[2],unsigned *opaque,unsigned depth){
   CirType ct=cir_type(t);
   if(!ct.abi||ct.abi==AIR_ABI_SSE128||ct.flags||t->size>16||depth>32||
-     (t->tag_attrs&&t->tag_attrs->packed))return false;
+     (fe_tag_attrs(t)&&fe_tag_attrs(t)->packed))return false;
   const Field *selected=NULL;
   for(const Field *f=t->fields;f;f=f->next){
     if(!f->name||f->offset||f->type->size>t->size||f->pending.packed||f->pending.bit||f->bit_width||f->bit_offset)return false;
@@ -222,7 +222,7 @@ static bool llvm_union_pieces(const Type *t,unsigned pieces[2],unsigned *opaque,
 static bool llvm_shape_scan(const Type *t,unsigned off,LlvmShapeLane lanes[2],unsigned depth){
   if(depth>32||!t->size||t->size>16||off>16-t->size||!t->align||off%t->align)return false;
   if(t->kind==TY_STRUCT){
-    if(t->tag_attrs&&t->tag_attrs->packed)return false;
+    if(fe_tag_attrs(t)&&fe_tag_attrs(t)->packed)return false;
     for(const Field *f=t->fields;f;f=f->next){
       if(!f->name||f->pending.packed||f->pending.bit||f->bit_width||f->bit_offset||
          f->offset>t->size||f->type->size>t->size-f->offset||
@@ -256,7 +256,7 @@ static const Type *llvm_sseup_leaf(const Type *t){
   for(unsigned depth=0;depth<32;depth++){
     if(t->kind==TY_VECTOR)return t;
     if(t->kind==TY_STRUCT&&t->fields&&!t->fields->next&&!t->fields->offset&&
-       t->fields->type->size==t->size&&!(t->tag_attrs&&t->tag_attrs->packed))t=t->fields->type;
+       t->fields->type->size==t->size&&!(fe_tag_attrs(t)&&fe_tag_attrs(t)->packed))t=t->fields->type;
     else if(t->kind==TY_ARRAY&&t->count==1&&t->base->size==t->size)t=t->base;
     else return NULL;
   }return NULL;

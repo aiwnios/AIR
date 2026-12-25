@@ -321,3 +321,103 @@ bool fe_digraph_eq(const char *text,const char *s) {
   }
   return !text[2]&&s[0]==canonical&&!s[1];
 }
+
+/* Rare side tables for Expr nodes with GNU range_init recipes or >32-bit
+   aggregate initializer indices, keeping hot Expr at 72 bytes. */
+typedef struct { const Expr *key; const Expr *recipe; } FeRangeEntry;
+typedef struct { const Expr *key; size_t index; } FeLargeIdxEntry;
+static FeRangeEntry *fe_range_tab;
+static size_t fe_range_cap, fe_range_len;
+static FeLargeIdxEntry *fe_lidx_tab;
+static size_t fe_lidx_cap, fe_lidx_len;
+
+static size_t expr_ptr_hash(const Expr *e) {
+  uintptr_t x = (uintptr_t)e;
+  x ^= x >> 16;
+  x *= (uintptr_t)UINT64_C(0x9e3779b97f4a7c15);
+  return (size_t)(x ^ (x >> 16));
+}
+
+const Expr *fe_expr_get_range_init_slow(const Expr *e) {
+  if (!fe_range_tab) return NULL;
+  size_t mask = fe_range_cap - 1, idx = expr_ptr_hash(e) & mask;
+  for (;;) {
+    if (!fe_range_tab[idx].key) return NULL;
+    if (fe_range_tab[idx].key == e) return fe_range_tab[idx].recipe;
+    idx = (idx + 1) & mask;
+  }
+}
+
+void fe_expr_set_range_init_slow(Expr *e, const Expr *recipe) {
+  if (!fe_range_tab || fe_range_len * 10 >= fe_range_cap * 6) {
+    size_t ncap = fe_range_cap ? fe_range_cap * 2 : 64;
+    FeRangeEntry *ntab = calloc(ncap, sizeof *ntab);
+    if (!ntab) fe_error((SrcLoc){0}, "out of memory");
+    size_t nmask = ncap - 1;
+    for (size_t i = 0; i < fe_range_cap; ++i) {
+      if (!fe_range_tab[i].key) continue;
+      size_t j = expr_ptr_hash(fe_range_tab[i].key) & nmask;
+      while (ntab[j].key) j = (j + 1) & nmask;
+      ntab[j] = fe_range_tab[i];
+    }
+    free(fe_range_tab);
+    fe_range_tab = ntab;
+    fe_range_cap = ncap;
+  }
+  size_t mask = fe_range_cap - 1, idx = expr_ptr_hash(e) & mask;
+  for (;;) {
+    if (!fe_range_tab[idx].key) {
+      fe_range_tab[idx].key = e;
+      fe_range_tab[idx].recipe = recipe;
+      fe_range_len++;
+      return;
+    }
+    if (fe_range_tab[idx].key == e) {
+      fe_range_tab[idx].recipe = recipe;
+      return;
+    }
+    idx = (idx + 1) & mask;
+  }
+}
+
+size_t fe_expr_get_large_index_slow(const Expr *e) {
+  if (!fe_lidx_tab) return 0;
+  size_t mask = fe_lidx_cap - 1, idx = expr_ptr_hash(e) & mask;
+  for (;;) {
+    if (!fe_lidx_tab[idx].key) return 0;
+    if (fe_lidx_tab[idx].key == e) return fe_lidx_tab[idx].index;
+    idx = (idx + 1) & mask;
+  }
+}
+
+void fe_expr_set_large_index_slow(Expr *e, size_t value) {
+  if (!fe_lidx_tab || fe_lidx_len * 10 >= fe_lidx_cap * 6) {
+    size_t ncap = fe_lidx_cap ? fe_lidx_cap * 2 : 64;
+    FeLargeIdxEntry *ntab = calloc(ncap, sizeof *ntab);
+    if (!ntab) fe_error((SrcLoc){0}, "out of memory");
+    size_t nmask = ncap - 1;
+    for (size_t i = 0; i < fe_lidx_cap; ++i) {
+      if (!fe_lidx_tab[i].key) continue;
+      size_t j = expr_ptr_hash(fe_lidx_tab[i].key) & nmask;
+      while (ntab[j].key) j = (j + 1) & nmask;
+      ntab[j] = fe_lidx_tab[i];
+    }
+    free(fe_lidx_tab);
+    fe_lidx_tab = ntab;
+    fe_lidx_cap = ncap;
+  }
+  size_t mask = fe_lidx_cap - 1, idx = expr_ptr_hash(e) & mask;
+  for (;;) {
+    if (!fe_lidx_tab[idx].key) {
+      fe_lidx_tab[idx].key = e;
+      fe_lidx_tab[idx].index = value;
+      fe_lidx_len++;
+      return;
+    }
+    if (fe_lidx_tab[idx].key == e) {
+      fe_lidx_tab[idx].index = value;
+      return;
+    }
+    idx = (idx + 1) & mask;
+  }
+}

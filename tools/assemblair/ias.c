@@ -5,6 +5,7 @@
 #include "ias_elf.h"
 #include "ias_elf_wire.h"
 #include "ias_x64.h"
+#include "targets.h"
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -47,6 +48,7 @@ typedef struct {
   Expr ex;
   unsigned line;
   int pushed_side, absolute_only;
+  unsigned char target_fixup; /* AssemblairTargetFixupKind for AArch64/RV64 */
   int64_t dot;      /* coefficient of '.' in ex.k, 0 when absent */
   uint64_t dot_off; /* '.' value when the expression was parsed */
 } Fix;
@@ -535,7 +537,7 @@ static void fixup(As *a, Expr e, int type, int width, uint64_t offset,
   int side = a->depth && a->current != a->stack[0] &&
              !(a->sec[a->current].s.flags & SHF_EXECINSTR);
   Fix *z = a->fix + a->nf++;
-  *z = (Fix){a->current, width, type, raw, offset, e, a->line, side, 0, 0, 0};
+  *z = (Fix){a->current, width, type, raw, offset, e, a->line, side, 0, 0, 0, 0};
   z->dot = e.dot;
   z->dot_off = a->dot_off;
   if (e.dot) {
@@ -1411,7 +1413,41 @@ static int rv_reg(As *a, char **p) {
     die(a, 1, "RV64 register out of range");
   return (int)n;
 }
+static void risc_instruction(As *a, char *s) {
+  uint32_t word = 0;
+  AssemblairTargetFixup fx = {0};
+  char err[160] = {0};
+  bool ok = a->machine == EM_AARCH64
+      ? assemblair_aarch64_ex(s, &word, &fx, err, sizeof err)
+      : assemblair_rv64_ex(s, &word, &fx, err, sizeof err);
+  if (!ok)
+    die(a, 1, "unsupported %s instruction: %.120s",
+        a->machine == EM_AARCH64 ? "AArch64" : "RV64", s);
+  unsigned char b[4];
+  little(b, word, 4);
+  uint64_t off = a->sec[a->current].s.size;
+  if (fx.kind != ASSEMBLAIR_FIXUP_NONE) {
+    char *p = fx.symbol;
+    int id = nameref(a, &p);
+    end(a, p);
+    a->sym[id].referenced = 1;
+    int elf_kind = 0;
+    switch (fx.kind) {
+    case ASSEMBLAIR_FIXUP_AARCH64_BRANCH26: elf_kind = R_AARCH64_JUMP26; break;
+    case ASSEMBLAIR_FIXUP_AARCH64_CALL26: elf_kind = R_AARCH64_CALL26; break;
+    case ASSEMBLAIR_FIXUP_AARCH64_COND19: elf_kind = R_AARCH64_CONDBR19; break;
+    case ASSEMBLAIR_FIXUP_RV64_JAL21: elf_kind = R_RISCV_JAL; break;
+    case ASSEMBLAIR_FIXUP_RV64_BRANCH13: elf_kind = R_RISCV_BRANCH; break;
+    default: die(a, -1, "unsupported target fixup kind"); return;
+    }
+    fixup(a, (Expr){id, -1, (uint64_t)fx.addend, 0}, elf_kind, 4, off, 0);
+    a->fix[a->nf - 1].target_fixup = (unsigned char)fx.kind;
+  }
+  append_code(a, b, 4);
+}
 static int rv_instruction(As *a, char *s) {
+  if (!strstr(s, "%pcrel_hi(") && !strstr(s, "%pcrel_lo("))
+    return 0;
   char *p = s;
   if (!strncmp(p, "auipc", 5) && isspace((unsigned char)p[5])) {
     p += 5;
@@ -1524,8 +1560,15 @@ static void statement(As *a, char *s) {
       directive(a, s, p);
       return;
     }
-    if (a->machine == EM_RISCV && rv_instruction(a, s))
+    if (a->machine == EM_AARCH64) {
+      risc_instruction(a, s);
       return;
+    }
+    if (a->machine == EM_RISCV) {
+      if (!rv_instruction(a, s))
+        risc_instruction(a, s);
+      return;
+    }
     AirIasX64Insn ins = {0};
     int k = air_ias_x64_encode(s, &ins);
     if (k != 1 && mov_absolute_immediate(a, s, &ins))
@@ -1608,6 +1651,7 @@ static int byte_line(As *a, char *p) {
 static void line(As *a, char *s) {
   char *start = s;
   int q = 0;
+  int at_start = 1;
   for (;; s++) {
     int c = *s;
     if (q && c == '\\' && s[1]) {
@@ -1616,7 +1660,11 @@ static void line(As *a, char *s) {
     }
     if (c == '"')
       q = !q;
-    if (!c || (!q && (c == '#' || c == ';'))) {
+    /* On AArch64, '#' prefixes immediates (#0, #16); only '//' or a leading
+       '#' (such as preprocessor markers) starts a comment. */
+    int comment = !q && ((c == '/' && s[1] == '/') ||
+                         (c == '#' && (a->machine != EM_AARCH64 || at_start)));
+    if (!c || comment || (!q && c == ';')) {
       if (!c && q)
         die(a, -1, "unterminated quoted string");
       *s = 0;
@@ -1633,7 +1681,11 @@ static void line(As *a, char *s) {
       if (c != ';')
         return;
       start = s + 1;
+      at_start = 1;
+      continue;
     }
+    if (!isspace((unsigned char)c))
+      at_start = 0;
   }
 }
 static int temporary_symbol(const Symbol *s) {
@@ -1703,6 +1755,14 @@ static int deferred_measurement_literal(const As *a, const Fix *f, int type,
     return 0;
   const char *suffix = plus->s.name + sizeof prefix - 1;
   return *suffix && !*decimal_end(suffix);
+}
+static int section_has_rv_align(const As *a, int sec) {
+  if (a->machine != EM_RISCV)
+    return 0;
+  for (size_t i = 0; i < a->nf; i++)
+    if (a->fix[i].sec == sec && a->fix[i].type == R_RISCV_ALIGN)
+      return 1;
+  return 0;
 }
 static size_t resolve_fixes(As *a) {
   size_t nr = 0;
@@ -1799,6 +1859,23 @@ static size_t resolve_fixes(As *a) {
           value < UINT64_C(0xffffffff80000000))
         die(a, -1, "absolute signed displacement does not fit 32 bits");
       store_local(a, f, value, 0);
+      continue;
+    }
+    if (!f->explicit_reloc && f->target_fixup && plus->defined &&
+        plus->s.section == f->sec && plus->s.bind == STB_LOCAL &&
+        !(a->machine == EM_RISCV && a->opt_relax &&
+          section_has_rv_align(a, f->sec))) {
+      int64_t delta = (int64_t)(k + plus->s.value - f->off);
+      char err[160] = {0};
+      bool ok = a->machine == EM_AARCH64
+          ? assemblair_aarch64_apply_fixup(
+                (uint8_t *)a->sec[f->sec].s.data + f->off, 4, delta,
+                (AssemblairTargetFixupKind)f->target_fixup, err, sizeof err)
+          : assemblair_rv64_apply_fixup(
+                (uint8_t *)a->sec[f->sec].s.data + f->off, 4, delta,
+                (AssemblairTargetFixupKind)f->target_fixup, err, sizeof err);
+      if (!ok)
+        die(a, -1, "%s", err[0] ? err : "branch target out of range");
       continue;
     }
     if (!f->explicit_reloc && plus->s.section == f->sec &&
@@ -2094,7 +2171,7 @@ static int relax_one(As *a, size_t index) {
   return 1;
 }
 static void relax_branches(As *a) {
-  if (a->no_relax)
+  if (a->machine != EM_X86_64 || a->no_relax)
     return;
   /* Pair .Lair_c23_asm_span_<serial>_{b,e} labels. */
   for (size_t i = 0; i < a->ny; i++) {
