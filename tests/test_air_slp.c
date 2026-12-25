@@ -257,6 +257,26 @@ int main(int argc, char **argv) {
   F();
   x.b.result = x.ld[1];
   NO();
+  /* Frontend low-bit folding may leave a dead normalization chain on a
+   * packed load. Its dead edges don't count as sharing; a returned chain
+   * does. Leave all values unchanged when any live wrapper vetoes packing. */
+  for (unsigned live = 0; live <= 1; ++live) {
+    F();
+    unsigned first = x.pad[0], second = x.pad[1];
+    x.v[first] = (AirValue){.op = AIR_SEXT, .type = AIR_I64, .a = x.ld[0], .aux = 4};
+    x.v[second] = (AirValue){.op = AIR_ZEXT, .type = AIR_U64, .a = first, .aux = 4};
+    if (live)
+      x.b.result = second;
+    assert(air_valid(&x.f));
+    if (live) {
+      NO();
+    } else {
+      assert(air_slp_pack_frame(AIR_TARGET_X64_SYSV, &x.f, cert) == 1);
+      assert(air_valid(&x.f));
+      assert(x.v[x.ld[0]].op == AIR_NOP && x.v[first].op == AIR_NOP &&
+             x.v[second].op == AIR_NOP);
+    }
+  }
   F();
   x.b.result = x.st[1];
   NO();

@@ -80,6 +80,9 @@ static int frame_off(const AirFunction *f, unsigned id, unsigned depth,
   *off += v->op == AIR_ADD ? k : -k;
   return 1;
 }
+static int extension(const AirValue *v) {
+  return v->op == AIR_SEXT || v->op == AIR_ZEXT;
+}
 static void use(uint8_t *u, unsigned id) {
   if (u[id] < 2)
     u[id]++;
@@ -103,7 +106,11 @@ static int private_uses(const AirFunction *f, uint8_t *uses) {
     unsigned operands[3] = {v->a, v->b, v->c}, mask = 0;
     for (int j = 0; j < n; j++) {
       unsigned id = operands[j];
-      use(uses, id);
+      /* Defer these pure unary edges until we know whether the extension
+       * itself is live. CIR low-bit lowering can leave dead wrappers over
+       * loads which otherwise have just one (packable) use. */
+      if (!extension(v))
+        use(uses, id);
       if (ptr[id])
         mask |= 1u << j;
     }
@@ -143,6 +150,14 @@ static int private_uses(const AirFunction *f, uint8_t *uses) {
       if (ptr[id])
         return 0;
     }
+  /* Value operands precede their users. Walk just extension edges in
+   * reverse order, keeping any wrapper reached through another live
+   * wrapper, a block result, or a non-extension instruction. */
+  for (unsigned i = f->nv; i--;) {
+    const AirValue *v = &f->v[i];
+    if (extension(v) && uses[i])
+      use(uses, v->a);
+  }
   return 1;
 }
 static int lane(const AirFunction *f, const uint8_t *uses, unsigned id, Lane *p,
@@ -369,6 +384,16 @@ unsigned air_slp_pack_frame_ex(AirTarget target, AirFunction *f, unsigned cert,
           i = next - 1;
         }
       }
+  }
+  /* Remove an orphaned pure wrapper only when its input was erased by a
+   * committed pack. Forward order also detaches chains of such wrappers.
+   * No-pack and genuinely shared (including exit-live) inputs stay intact. */
+  if (packs) {
+    for (unsigned i = 0; i < f->nv; i++) {
+      AirValue *v = &f->v[i];
+      if (!uses[i] && extension(v) && f->v[v->a].op == AIR_NOP)
+        *v = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+    }
   }
   return packs;
 }
