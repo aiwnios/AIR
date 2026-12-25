@@ -223,6 +223,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_flow_test",
+    size = "small",
+    srcs = ["tests/test_air_flow.c", "c23/frontend/cir_air_pre.inc"],
+    deps = [":air"],
+)
+
+cc_test(
     name = "air_cfg_test",
     size = "small",
     srcs = ["tests/test_air_cfg.c"],

@@ -297,6 +297,7 @@ static inline int air_aa_frame_offset_ex(const AirAaFacts *fa,
       if (p->b < f->nv && f->v[p->b].op == AIR_IMM) { imm_id = p->b; addr = p->a; }
       else if (sign > 0 && p->a < f->nv && f->v[p->a].op == AIR_IMM) { imm_id = p->a; addr = p->b; }
       else return 0;
+      if (f->v[imm_id].symbol_kind) return 0;
       int64_t imm = (int64_t)f->v[imm_id].imm;
       if (sign > 0) {
         if ((imm > 0 && extra > INT64_MAX - imm) ||

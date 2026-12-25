@@ -3,7 +3,7 @@
  * Surviving phis lower through the existing AirVar stores on predecessor
  * paths, so they require neither critical-edge splitting nor global regalloc. */
 #pragma once
-#include "block_cfg.h"
+#include "block_flow.h"
 #include "closed_elf_labels.h"
 #include <limits.h>
 
@@ -46,7 +46,7 @@ static int air_ssa_indirect_targets(const AirFunction *f, unsigned **out,
   for(unsigned k=0;k<f->nb;k++) indirect|=f->block[k].exit==AIR_JMPI;
   if(!indirect) return !f->nasms;
   if(f->has_setjmp||f->x64_gnu_setjmp||f->npins||f->bc_fail_fn||
-     !f->nb||f->nb>65536u||f->nv>65536u||!air_valid(f)) return 0;
+     !f->nb||f->nb>AIR_MAX_BLOCKS||(f->nv>65536u&&!air_flow_enabled())||!air_valid(f)) return 0;
   int certified=f->nasms!=0;
   if(certified&&(!f->is_aot||!f->asms||f->nasms>f->nb))return 0;
   unsigned *dest=calloc(f->nb,sizeof *dest);
@@ -198,13 +198,15 @@ static AirSsaFact air_ssa_meet(AirSsaFact a, AirSsaFact b) {
   return (AirSsaFact){.kind = AIR_SSA_VARYING};
 }
 
-static AirSsaFact air_ssa_fact(const AirFunction *f, unsigned name,
-                              const AirSsaFact *phi, int frame) {
+static AirSsaFact air_ssa_fact_indexed(const AirFunction *f, unsigned name,
+                                       const AirSsaFact *phi, int frame,
+                                       const unsigned *writes) {
   if (name < AIR_SSA_DEF_BASE) return (AirSsaFact){.kind = AIR_SSA_VARYING};
   unsigned at = name - AIR_SSA_DEF_BASE;
   if (at >= f->nv) return phi[at - f->nv];
   const AirValue *store = &f->v[at];
   const AirValue *src = &f->v[frame ? store->b : store->a];
+  if (src->symbol_kind) return (AirSsaFact){.kind = AIR_SSA_VARYING};
   /* This is the address of the relocation slot, never the mutable value
    * loaded from it. Its symbol id and addend must match at every join.
    * Do not duplicate FRAME_ADDR here: even a directly foldable frame
@@ -216,7 +218,9 @@ static AirSsaFact air_ssa_fact(const AirFunction *f, unsigned name,
   /* A slot that is never written has one value for the whole function, so
    * reading it at the join is the same value both arms copied. */
   int stable_slot = 0;
-  if (src->op == AIR_VGET) {
+  if (src->op == AIR_VGET && writes) {
+    stable_slot = src->imm < f->nvars && !writes[src->imm];
+  } else if (src->op == AIR_VGET) {
     stable_slot = 1;
     for (unsigned j = 0; j < f->nv; j++)
       if (f->v[j].op == AIR_VSET && (unsigned)f->v[j].imm == src->imm) {
@@ -229,6 +233,11 @@ static AirSsaFact air_ssa_fact(const AirFunction *f, unsigned name,
     return (AirSsaFact){.kind = AIR_SSA_VARYING};
   return (AirSsaFact){.kind = AIR_SSA_KNOWN, .imm = src->imm,
                       .type = src->type, .root = src->op, .aux = address ? src->aux : 0};
+}
+
+static inline AirSsaFact air_ssa_fact(const AirFunction *f, unsigned name,
+                                      const AirSsaFact *phi, int frame) {
+  return air_ssa_fact_indexed(f,name,phi,frame,NULL);
 }
 
 static int air_ssa_phi_facts(const AirFunction *f, const AirSsaEdges *g,

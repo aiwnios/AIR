@@ -1,4 +1,7 @@
 #include "private.h"
+#if !AIR_X64_WIN64
+#include "air/block_cross_ssa.h"
+#endif
 #include "air/block_sched.h"
 #include "air/block_aa.h"
 #include "air/x64_layout.h"
@@ -120,7 +123,8 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRe
 
 #define X64_INTERNAL_VALID(fn) ((fn)->skip_verify || air_valid(fn))
 
-int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
+static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
+                          AirCompileError *error, AirCrossRequest *cross) {
   if (!x64_validate_fn(f, error)) return 0;
   (void)air_rewrite_loop_idioms(f);
   AirAllocation a = {0};
@@ -128,7 +132,7 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
   AirSchedMode sched_mode = air_native_sched_mode(f, sched_target);
   int ok = air_optimize(f, &a);
   if (f->x64_opt_stats) *f->x64_opt_stats = (AirX64OptStats){0};
-  if (ok && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA)) {
+  if (ok && !cross && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA)) {
     AirSsaStats ssa = air_global_ssa_policy(f, &a, 0);
     if (f->x64_opt_stats) {
       f->x64_opt_stats->ssa_slots = ssa.slots;
@@ -149,7 +153,7 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
   }
   if (ok && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_LICM)) {
     /* One bounded hoist, and no speculation of C memory (even private
-       frame storage). Level 1 also excludes call/switch-bearing functions. */
+       frame storage). The opt-in wide path admits calls and switches. */
     unsigned hoisted = air_licm_policy(f, &a, 1, 0) != 0;
     if (f->x64_opt_stats) f->x64_opt_stats->licm_hoists = hoisted;
     if (hoisted) ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
@@ -234,9 +238,32 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
             tbaa_stats.apter64_regions+tbaa_stats.csr_regions,
             tbaa_stats.tbaa_edges_skipped,vranges);
   }
+#if !AIR_X64_WIN64
+  /* No renumbering between constructing SSA and destroying it for RA.
+   * Keep the scheduled function intact on any unsupported input or OOM. */
+  AirCrossLower lowered = {0};
+  AirFunction *scheduled = f;
+  if (ok && cross && f->is_aot && f->nb > AIR_CFG_MAX_BLOCKS) {
+    AirCross x = {0};
+    if (air_cross_build(&x, f, cross) && air_cross_lower(&x, &lowered) &&
+        air_reserve_values(&lowered.out, &a)) {
+      f = &lowered.out;
+      for (unsigned b = 0; b < f->nb; b++) air_liveness_block(f, &a, f->block+b);
+      cross->applied = 1;
+    }
+    air_cross_free(&x);
+  }
+#endif
   if (ok && f->ncalls) (void)air_mark_sibling_tail_calls(f);
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);
+#if !AIR_X64_WIN64
+  if (f != scheduled) {
+    scheduled->x64_frame_base_disp = f->x64_frame_base_disp;
+    f = scheduled;
+  }
+  air_cross_dispose(&lowered);
+#endif
   air_release_allocation(&a);
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
   if(ok && f==&guarded)entry->x64_frame_base_disp=guarded.x64_frame_base_disp;
@@ -244,3 +271,13 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
 #endif
   return ok;
 }
+
+int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
+  return x64_entry_impl(f, out, relocs, error, NULL);
+}
+#if !AIR_X64_WIN64
+int air_compile_x64_sysv_cross(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
+                               AirCompileError *error, AirCrossRequest *cross) {
+  return x64_entry_impl(f, out, relocs, error, cross);
+}
+#endif

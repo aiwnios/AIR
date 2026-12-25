@@ -2464,6 +2464,29 @@ static int air_promote_block_local_slots(AirFunction *f, AirAllocation *a) {
   return (int)promoted;
 }
 
+static inline int air_reserve_values(const AirFunction *f, AirAllocation *alloc) {
+  if (f->nv > alloc->cap) {
+    unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
+    unsigned *last = (unsigned *)malloc(nc * sizeof *last);
+    int *reg = (int *)malloc(nc * sizeof *reg);
+    int *spill = (int *)malloc(nc * sizeof *spill);
+    if (!last || !reg || !spill) {
+      free(last);
+      free(reg);
+      free(spill);
+      return 0;
+    }
+    free(alloc->last);
+    free(alloc->reg);
+    free(alloc->spill);
+    alloc->last = last;
+    alloc->reg = reg;
+    alloc->spill = spill;
+    alloc->cap = nc;
+  }
+  return 1;
+}
+
 /* Cheap per-block optimization pass:
  * 1. Copy & identity propagation (x+0, x-0, x*1, x|0, x^0, x&-1, COPY).
  * 2. Integer constant folding and same-SSA-value identities.
@@ -2495,25 +2518,9 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
   }
   /* Complete preflight before modifying the caller's liveness/inputs.
      In particular PGO may be optimizing a tentative IR splice. */
-  if (f->nv > alloc->cap) {
-    unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
-    unsigned *last = (unsigned *)malloc(nc * sizeof *last);
-    int *reg = (int *)malloc(nc * sizeof *reg);
-    int *spill = (int *)malloc(nc * sizeof *spill);
-    if (!last || !reg || !spill) {
-      free(last);
-      free(reg);
-      free(spill);
-      air_optimizer_scratch_dispose(&temporary);
-      return 0;
-    }
-    free(alloc->last);
-    free(alloc->reg);
-    free(alloc->spill);
-    alloc->last = last;
-    alloc->reg = reg;
-    alloc->spill = spill;
-    alloc->cap = nc;
+  if (!air_reserve_values(f, alloc)) {
+    air_optimizer_scratch_dispose(&temporary);
+    return 0;
   }
   if (f->nv) memset(alloc->last, 0, f->nv * sizeof *alloc->last);
   unsigned *source=buffer->source;

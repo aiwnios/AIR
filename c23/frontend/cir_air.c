@@ -5,6 +5,7 @@
    external IR, or external C frontend participates in this pass. */
 #include "air/slp.h"
 #include "air/block_gvn.h"
+#include "air/cross_source.h"
 #include "air/block_sccp.h"
 #include "air/block_vplan_early.h"
 #include "cir.h"
@@ -148,6 +149,7 @@ typedef struct {
   SrcLoc *debug_locs;unsigned ndebug_locs,debug_loc_cap;
   DebugRow *debug_rows;unsigned ndebug_rows,debug_row_cap;
   AirCirArena *shared_cir;
+  bool cross;
   const AirCirNode *cur_shared_node;
   int32_t cur_shared_id;      /* CIR node currently being lowered, 0 outside */
   unsigned shared_mem_tag;    /* transient source scalar LOAD/STORE class */
@@ -1285,6 +1287,44 @@ static bool invert_for_fallthrough(const Fn *s,const CirInst *term,CirId next){
   return s->prefer_c_fallthrough&&term->yes==next&&term->no!=next;
 }
 #include "cir_air_mem2reg.inc"
+/* The packed CIR planner deliberately bounds its block and slot sets.
+ * Recover remaining entry-initialized scalars without another CFG solve.
+ * local_use already excluded every escape, partial access and qualifier.
+ * A full store before the first read in entry dominates all other reads. */
+static void cross_entry_locals(Fn *s){
+  typedef struct { CirType type; bool reject,read,crosses; } Candidate;
+  const CirFn *c=s->src;
+  Candidate *plan=calloc(c->next_id,sizeof *plan);
+  if(!plan)return;
+  for(size_t b=0;b<c->len;b++){
+    const CirBlock *block=&c->blocks[b];
+    for(size_t k=0;k<block->len;k++){
+      const CirInst *i=&block->inst[k];
+      if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
+      Value *v=&s->values[i->a];
+      if(v->block!=1||!v->private_bytes||v->virtual_local||v->entry_writer)continue;
+      Candidate *p=plan+i->a;
+      if(!p->type.kind){
+        if(b||i->op!=CIR_STORE)p->reject=true;
+        p->type=i->type;
+      }
+      if(!same_forwarded_type(p->type,i->type)||i->type.abi||
+         (i->op==CIR_STORE&&!same_forwarded_type(i->type,s->values[i->b].type)))
+        p->reject=true;
+      p->read|=i->op==CIR_LOAD;
+      p->crosses|=b!=0;
+    }
+  }
+  for(unsigned id=1;id<c->next_id;id++){
+    Candidate *p=plan+id;
+    if(p->reject||!p->read||!p->crosses)continue;
+    Value *v=s->values+id;
+    v->type=p->type;v->virtual_local=true;v->exported=false;
+    ++s->promoted_locals;
+  }
+  free(plan);
+}
+
 #include "cir_air_scoped_mem2reg.inc"
 
 /* Typed block-local reaching definitions. The whole-function use walk in
@@ -1503,6 +1543,7 @@ static void prepare(Fn *s) {
   if(s->promote_entry_locals){
     if(s->scoped_mem2reg)plan_scoped_mem2reg(s);
     else if(s->scalar_mem2reg)plan_scalar_mem2reg(s);
+    if(s->cross)cross_entry_locals(s);
   }
   for(unsigned n=1;n<c->next_id;n++){
     Value *v=&s->values[n];
@@ -3121,6 +3162,12 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.forward_local_stores=options->forward_local_stores&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       s.scalar_mem2reg=options->scalar_mem2reg&&c23_passes_safe(s.src,options,false,false);
       s.dispatch_only_provenance=options->block_provenance==CIR_HOME_BLOCK_DISPATCH;
+      if(s.target==CIR_TARGET_X86_64&&options->schedule!=CIR_SCHEDULE_FAST&&
+         s.src->len>AIR_CFG_MAX_BLOCKS&&
+         !s.src->ms_abi&&!options->pgo_gen_path&&!options->pgo_use_path){
+        const char *mode=getenv("AIR_CROSS_SSA");
+        s.cross=mode&&!strcmp(mode,"1")&&c23_passes_safe(s.src,options,false,false);
+      }
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
       s.dispatch_homes=options->dispatch_homes&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.block_provenance=options->block_provenance&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
@@ -3243,20 +3290,27 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(s.verbose_asm&&s.scoped_mem2reg)
       fprintf(out,"\t%s AIR scoped C mem2reg %s: locals=%u\n",
               s.target==CIR_TARGET_X86_64?"#":"//",s.src->name,s.promoted_locals);
-    if(options&&options->dom_gvn&&s.f.is_aot&&s.target==CIR_TARGET_X86_64&&
+    /* Profile fingerprints are taken later. Keep new transforms out of
+       both generation and use, including a failed profile lookup. */
+    s.cross=s.cross&&s.f.is_aot&&s.f.nb>AIR_CFG_MAX_BLOCKS;
+    AirFlow pass_flow={0};
+    AirFlow *wide_flow=options&&!options->pgo_gen_path&&!options->pgo_use_path&&
+        !s.src->ms_abi?&pass_flow:NULL;
+    if(!s.cross&&options&&options->dom_gvn&&s.f.is_aot&&s.target==CIR_TARGET_X86_64&&
        !options->debug_input&&!options->async_unwind&&!s.src->noipa&&
        s.code_model!=CIR_ABSOLUTE_KERNEL) {
-      unsigned reused=air_gvn_existing_slots(&s.f);
+      unsigned reused=air_gvn_cached(&s.f,0,wide_flow);
       if(s.verbose_asm)fprintf(out,"\t# AIR dom-GVN %s: reused=%u\n",s.src->name,reused);
     }
-    if(options&&options->simple_pre&&s.target==CIR_TARGET_X86_64&&s.f.is_aot&&
+    if(!s.cross&&options&&options->simple_pre&&s.target==CIR_TARGET_X86_64&&s.f.is_aot&&
        !options->async_unwind&&!options->debug_input&&!s.src->ms_abi&&
        !s.src->noipa&&s.code_model!=CIR_ABSOLUTE_KERNEL){
       CirAirPre plan;
-      if(cir_air_simple_pre(&s.f,&plan)&&s.verbose_asm)
+      if(cir_air_simple_pre(&s.f,&plan,wide_flow)&&s.verbose_asm)
         fprintf(out,"\t# AIR simple PRE %s: saved=bb%u inserted=bb%u join=bb%u slot=%u\n",
           s.src->name,plan.present,plan.missing,plan.entry,s.f.nvars-1);
     }
+    air_flow_free(&pass_flow);
     AirX64OptStats shared_stats={0};
     /* V128 memory-home SSA can be requested without shared SSA/LICM. Attach
        the same borrowed stats block so its counters are reported below. */
@@ -3276,7 +3330,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->shared_ssa&&(!options->leaf_ssa||
          (!s.f.ncalls&&s.f.nb<=12&&s.f.nv<=192&&s.f.nvars<=24)))
         s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_SSA;
-      if(options->shared_licm&&!s.f.nswitches&&!indirect_ssa) {
+      if(options->shared_licm&&(!s.f.nswitches||(wide_flow&&air_flow_enabled()))&&!indirect_ssa) {
         if(s.promoted_locals&&s.f.ncalls&&!s.scoped_mem2reg)
           s.f.x64_opt_flags|=AIR_X64_OPT_PRIVATE_SCALE_LICM;
         else if(!s.f.ncalls)
@@ -3459,7 +3513,30 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
          different requested target is a silent miscompile. */
       default: fe_error((SrcLoc){0},"CIR backend: no AIR target for this CIR target");air_target=AIR_TARGET_X64_SYSV;break;
     }
-    if(!air_compile_detailed(air_target,&s.f,&code,&rel,&err)){
+    AirCrossRequest request={0};
+    AirCrossSource *sources=NULL;
+    if(s.cross){
+      sources=calloc(s.f.nvars?s.f.nvars:1,sizeof *sources);
+      if(sources){
+        for(unsigned id=1;id<s.src->next_id;id++){
+          Value *v=&s.values[id];
+          if((v->virtual_local||v->exported)&&v->var<s.f.nvars)
+            sources[v->var]=(AirCrossSource){id,(uint32_t)v->shared_node,
+                                              word(&s,v->type),v->virtual_local,
+                                              v->type.bits,!!(v->type.flags&CIR_UNSIGNED)};
+        }
+        request=(AirCrossRequest){.source=sources,.count=s.f.nvars,
+                                  .gvn=options->dom_gvn,.pre=options->simple_pre};
+      }
+    }
+    int compiled=sources?air_compile_cross(&s.f,&code,&rel,&err,&request):
+                         air_compile_detailed(air_target,&s.f,&code,&rel,&err);
+    if(sources&&getenv("AIR_CROSS_SSA_TRACE"))
+      fprintf(stderr,"cross %s applied=%d locals=%u phis=%u inputs=%u gvn=%u pre=%u splits=%u\n",
+              s.src->name,request.applied,request.promoted,request.phis,request.inputs,
+              request.reused,request.partial,request.splits);
+    free(sources);
+    if(!compiled){
       air_pgo_hints_free(&pgo_hints);
       SrcLoc l=s.at;if(err.line)l.line=err.line;
       fe_error(l,"CIR to AIR: %s: %s",s.src->name,err.message?err.message:"backend failure");
