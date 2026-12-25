@@ -1,0 +1,122 @@
+/* AIRPL interactive REPL and command-line runner.
+ *
+ * Usage:
+ *   airpl                    interactive REPL (UTF-8 APL glyphs or ASCII)
+ *   airpl -e '<expr>'        evaluate expression(s) and print result
+ *   airpl [flags] file.apl   execute script line by line
+ * Flags:
+ *   --fast   opt-in associative FP reductions & wrapping I64
+ *   --ref    disable AIR JIT (run scalar reference evaluator only)
+ *   --io=1   set ⎕IO←1 (default ⎕IO←0)
+ *   --stats  print JIT compilation/fusion statistics on exit */
+#include "apl.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void print_stats(const AplCtx *ctx) {
+  fprintf(stderr,
+          "[airpl] jit_compiles=%llu cache_hits=%llu jit_runs=%llu "
+          "ref_fallbacks=%llu fused_ops=%llu compile_ms=%.2f\n",
+          (unsigned long long)ctx->stats.jit_compiles,
+          (unsigned long long)ctx->stats.jit_cache_hits,
+          (unsigned long long)ctx->stats.jit_runs,
+          (unsigned long long)ctx->stats.ref_fallbacks,
+          (unsigned long long)ctx->stats.fused_ops,
+          ctx->stats.compile_ms);
+}
+
+static bool handle_meta(AplCtx *ctx, const char *line) {
+  while (*line == ' ' || *line == '\t') ++line;
+  if (*line != ']') return false;
+  if (!strncmp(line, "]fast", 5)) {
+    ctx->fast_math = true;
+    puts("mode: fast (associative FP reductions, wrapping I64)");
+  } else if (!strncmp(line, "]strict", 7)) {
+    ctx->fast_math = false;
+    puts("mode: strict (Dyalog right-fold, checked I64, finite F64)");
+  } else if (!strncmp(line, "]jit", 4)) {
+    ctx->use_jit = true;
+    puts("jit: on");
+  } else if (!strncmp(line, "]ref", 4)) {
+    ctx->use_jit = false;
+    puts("jit: off (reference evaluator)");
+  } else if (!strncmp(line, "]io 1", 5)) {
+    ctx->io = 1;
+    puts("⎕IO ← 1");
+  } else if (!strncmp(line, "]io 0", 5)) {
+    ctx->io = 0;
+    puts("⎕IO ← 0");
+  } else if (!strncmp(line, "]stats", 6)) {
+    print_stats(ctx);
+  } else {
+    puts("commands: ]fast ]strict ]jit ]ref ]io 0 ]io 1 ]stats");
+  }
+  return true;
+}
+
+static int run_line(AplCtx *ctx, const char *line, bool print_result) {
+  if (handle_meta(ctx, line)) return 0;
+  AplArray res;
+  bool has_val = false;
+  AplStatus st = apl_eval_line(ctx, line, &res, &has_val);
+  if (st != APL_OK) {
+    fprintf(stderr, "%s\n", ctx->err[0] ? ctx->err : "ERROR");
+    return 1;
+  }
+  if (has_val) {
+    if (print_result) apl_print(stdout, &res);
+    apl_release(&res);
+  }
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  AplCtx ctx;
+  apl_ctx_init(&ctx);
+  bool show_stats = false;
+  const char *expr = NULL;
+  const char *script = NULL;
+
+  for (int i = 1; i < argc; ++i) {
+    if (!strcmp(argv[i], "--fast")) ctx.fast_math = true;
+    else if (!strcmp(argv[i], "--ref")) ctx.use_jit = false;
+    else if (!strcmp(argv[i], "--force-jit")) ctx.force_jit = true;
+    else if (!strcmp(argv[i], "--io=1")) ctx.io = 1;
+    else if (!strcmp(argv[i], "--io=0")) ctx.io = 0;
+    else if (!strcmp(argv[i], "--stats")) show_stats = true;
+    else if (!strcmp(argv[i], "-e") && i + 1 < argc) expr = argv[++i];
+    else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+      puts("usage: airpl [--fast] [--ref] [--io=0|1] [--stats] [-e expr | file]");
+      apl_ctx_dispose(&ctx);
+      return 0;
+    } else {
+      script = argv[i];
+    }
+  }
+
+  int rc = 0;
+  if (expr) {
+    rc = run_line(&ctx, expr, true);
+  } else if (script) {
+    FILE *f = fopen(script, "r");
+    if (!f) { perror(script); apl_ctx_dispose(&ctx); return 1; }
+    char buf[4096];
+    while (fgets(buf, sizeof buf, f)) {
+      if (run_line(&ctx, buf, false) != 0) { rc = 1; break; }
+    }
+    fclose(f);
+  } else {
+    char buf[4096];
+    fputs("AIRPL (Dyalog-referenced APL + trains on AIR; ]stats, ]fast, ]strict)\n", stdout);
+    for (;;) {
+      fputs("      ", stdout);
+      fflush(stdout);
+      if (!fgets(buf, sizeof buf, stdin)) break;
+      (void)run_line(&ctx, buf, true);
+    }
+  }
+  if (show_stats) print_stats(&ctx);
+  apl_ctx_dispose(&ctx);
+  return rc;
+}

@@ -1882,6 +1882,24 @@ if(AIR_BUILD_TESTS)
   target_compile_definitions(test_air_local_bootstrap PRIVATE AIR_FORCE_BOOTSTRAP_RULES=1)
   add_test(NAME air_local_bootstrap COMMAND test_air_local_bootstrap)
 
+  # Original Dyalog-referenced dense APL prototype frontend (`apl/`) targeting AIR.
+  add_library(airpl_core STATIC
+    apl/array.c
+    apl/parse.c
+    apl/eval.c
+    apl/air_jit.c
+  )
+  target_include_directories(airpl_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/apl")
+  target_link_libraries(airpl_core PUBLIC AIR::air)
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(airpl_core PUBLIC m)
+  endif()
+  add_executable(airpl apl/main.c)
+  target_link_libraries(airpl PRIVATE airpl_core)
+  add_executable(test_air_apl apl/test_apl.c)
+  target_link_libraries(test_air_apl PRIVATE airpl_core)
+  add_test(NAME air_apl COMMAND test_air_apl)
+
   # Checked-in generated tables must match their generators. The generators
   # live in the monorepo root tools/ directory, which a standalone AIR export
   # does not have, so skip the checks there.
@@ -1911,7 +1929,7 @@ if(AIR_BUILD_TESTS)
   # write is inside assert() otherwise exits successfully with an empty
   # artifact. Product targets keep the build type's flags.
   set(AIR_PRODUCT_TARGETS air air_headers air_optimizer_rule_adapter
-    aircc_posit aircc_host_allocator airc aircc airc23-fe airc23_wasi_core airc23_native_core airc23_fe_embedded airfmt)
+    aircc_posit aircc_host_allocator airc aircc airc23-fe airc23_wasi_core airc23_native_core airc23_fe_embedded airfmt airpl_core airpl)
   get_property(air_directory_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
   foreach(air_target IN LISTS air_directory_targets)
     if(air_target IN_LIST AIR_PRODUCT_TARGETS)
