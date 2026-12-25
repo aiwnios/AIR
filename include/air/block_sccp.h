@@ -294,3 +294,135 @@ static AirSccpStats air_sccp(AirFunction *f) {
   free(vl); free(in); free(out); free(exec_in);
   return st;
 }
+
+/* Indirect native dispatch needs a sparse worklist rather than the old
+ * 64-block bitset. Keep the existing SCCP implementation/selector intact.
+ * The target union is conservative even for mutable label tables. All
+ * lattice changes are monotone; no IR edits occur until convergence. */
+enum { AIR_INDIRECT_SCCP_BLOCKS=4096, AIR_INDIRECT_SCCP_VARS=512,
+       AIR_INDIRECT_SCCP_CELLS=1<<20, AIR_INDIRECT_SCCP_WORK=1<<24 };
+
+static inline AirSccpLat air_sccp_indirect_eval(const AirFunction *f,
+    const AirValue *v,const AirSccpLat *vl,const AirSccpLat *state) {
+  /* Do not interpret narrow/FP truth values, partial-register state,
+   * type-changing copies, or op-specific aux encodings as 64-bit folds. */
+  if(air_int_width(v->type)!=64||v->symbol_kind)return air_sccp_over();
+  switch(v->op){
+  case AIR_IMM:case AIR_VGET:case AIR_ARG:case AIR_COPY:case AIR_SELECT:
+  case AIR_ADD:case AIR_SUB:case AIR_MUL:case AIR_AND:case AIR_OR:case AIR_XOR:
+  case AIR_BNOT:case AIR_NEG:case AIR_ZERO:case AIR_SHL:case AIR_SHR:case AIR_SAR:
+  case AIR_SEXT:case AIR_ZEXT:case AIR_ICMP:break;
+  default:return air_sccp_over();
+  }
+  if(v->op==AIR_VGET){
+    AirSccpLat l=state[v->imm];
+    return l.kind==AIR_SCCP_CONST&&l.type!=v->type?air_sccp_over():l;
+  }
+  int arity=air_arity(v->op);
+  if(arity>=1&&air_int_width(f->v[v->a].type)!=64)return air_sccp_over();
+  if(arity>=2&&air_int_width(f->v[v->b].type)!=64)return air_sccp_over();
+  if(arity>=3&&air_int_width(f->v[v->c].type)!=64)return air_sccp_over();
+  if(v->op==AIR_SELECT&&(f->v[v->b].type!=v->type||f->v[v->c].type!=v->type))
+    return air_sccp_over();
+  if(v->op==AIR_COPY&&f->v[v->a].type!=v->type)return air_sccp_over();
+  if(v->aux&&v->op!=AIR_ICMP&&v->op!=AIR_SEXT&&v->op!=AIR_ZEXT&&v->op!=AIR_ARG&&
+     v->op!=AIR_IMM&&v->op!=AIR_VGET)return air_sccp_over();
+  return air_sccp_eval(f,v,vl,state);
+}
+
+typedef struct {
+  AirSccpLat *in;
+  unsigned *queue,head,tail,count,nb,nvar;
+  uint8_t *queued,*ever;
+  unsigned budget;
+} AirSccpIndirectWork;
+
+static inline int air_sccp_indirect_edge(AirSccpIndirectWork *w,unsigned to,
+    const AirSccpLat *state) {
+  if(to>=w->nb||w->budget<w->nvar+1)return 0;
+  w->budget-=w->nvar+1;
+  int change=!w->ever[to];
+  w->ever[to]=1;
+  AirSccpLat *in=w->in+(size_t)to*w->nvar;
+  for(unsigned s=0;s<w->nvar;s++)change|=air_sccp_join(&in[s],state[s]);
+  if(change&&!w->queued[to]){
+    w->queued[to]=1;w->queue[w->tail]=to;
+    w->tail=(w->tail+1)%w->nb;++w->count;
+  }
+  return 1;
+}
+
+static AirSccpStats air_sccp_indirect(AirFunction *f) {
+  AirSccpStats st={0};
+  if(!f||!f->nb||f->nb>AIR_INDIRECT_SCCP_BLOCKS||f->nvars>AIR_INDIRECT_SCCP_VARS||
+     (size_t)f->nb*f->nvars>AIR_INDIRECT_SCCP_CELLS||f->x64_cfi||f->x64_debug||
+     f->block_counts||f->branch_prob||f->ncir_hazard_certs)return st;
+  unsigned *targets=NULL,nt=0;
+  if(!air_ssa_indirect_targets(f,&targets,&nt)||!nt){free(targets);return st;}
+  unsigned nb=f->nb,nvar=f->nvars;
+  AirSccpLat *vl=calloc(f->nv?f->nv:1,sizeof *vl);
+  AirSccpIndirectWork w={.nb=nb,.nvar=nvar,.budget=AIR_INDIRECT_SCCP_WORK};
+  w.in=calloc((size_t)nb*(nvar?nvar:1),sizeof *w.in);
+  w.queue=calloc(nb,sizeof *w.queue);
+  w.queued=calloc(nb,1);w.ever=calloc(nb,1);
+  if(!vl||!w.in||!w.queue||!w.queued||!w.ever)goto done;
+  for(unsigned s=0;s<nvar;s++)w.in[s]=air_sccp_over();
+  w.queue[0]=0;w.count=1;w.tail=1%nb;w.queued[0]=w.ever[0]=1;
+  while(w.count){
+    unsigned k=w.queue[w.head];w.head=(w.head+1)%nb;--w.count;w.queued[k]=0;
+    const AirBlock *b=&f->block[k];
+    if(w.budget<b->end-b->start+nvar+1)goto done;
+    w.budget-=b->end-b->start+nvar+1;
+    AirSccpLat state[AIR_INDIRECT_SCCP_VARS];
+    memcpy(state,w.in+(size_t)k*nvar,nvar*sizeof *state);
+    for(unsigned i=b->start;i<b->end;i++){
+      const AirValue *v=&f->v[i];
+      if(v->op==AIR_WASM_TRY||v->op==AIR_WASM_LONGJMP||v->op==AIR_WASM_AOT_YIELD)goto done;
+      (void)air_sccp_join(&vl[i],air_sccp_indirect_eval(f,v,vl,state));
+      if(v->op==AIR_VSET){
+        AirSccpLat l=vl[v->a];
+        state[v->imm]=l.kind==AIR_SCCP_CONST&&l.type!=f->vars[v->imm].type?air_sccp_over():l;
+      }
+    }
+#define EDGE(t) do{if(!air_sccp_indirect_edge(&w,(t),state))goto done;}while(0)
+    switch(b->exit){
+    case AIR_RET:case AIR_TRAP:break;
+    case AIR_NEXT:EDGE(k+1);break;
+    case AIR_JMP:EDGE(b->target);break;
+    case AIR_JNZ:{
+      AirSccpLat c=vl[b->result];
+      if(c.kind==AIR_SCCP_CONST&&air_int_width(c.type)==64)EDGE(c.imm?b->target:k+1);
+      else{EDGE(k+1);EDGE(b->target);}
+      break;
+    }
+    case AIR_SWITCH:{
+      const AirSwitch *sw=&f->switches[b->target];
+      EDGE(sw->default_block);
+      for(unsigned j=0;j<sw->count;j++)EDGE(f->switch_cases[sw->start+j].block);
+      break;
+    }
+    case AIR_JMPI:
+      for(unsigned j=0;j<nt;j++)EDGE(targets[j]);
+      break;
+    default:goto done;
+    }
+#undef EDGE
+  }
+  for(unsigned k=0;k<nb;k++)if(w.ever[k]){
+    AirBlock *b=&f->block[k];++st.blocks;
+    if(b->exit==AIR_JNZ&&vl[b->result].kind==AIR_SCCP_CONST&&
+       air_int_width(vl[b->result].type)==64){
+      b->target=vl[b->result].imm?b->target:k+1;b->exit=AIR_JMP;++st.branches;
+    }
+    for(unsigned i=b->start;i<b->end;i++){
+      AirValue *v=&f->v[i];
+      if(vl[i].kind!=AIR_SCCP_CONST||vl[i].type!=v->type||
+         v->op==AIR_IMM||v->op==AIR_VSET||v->op==AIR_RAW_ASM||
+         v->op==AIR_ARG||v->op==AIR_NOP)continue;
+      v->op=AIR_IMM;v->imm=vl[i].imm;v->a=v->b=v->c=0;v->aux=0;++st.folds;
+    }
+  }
+done:
+  free(targets);free(vl);free(w.in);free(w.queue);free(w.queued);free(w.ever);
+  return st;
+}

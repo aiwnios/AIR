@@ -13,7 +13,12 @@ typedef struct {
   int *user;
   unsigned start, end;
   int ready;
+  int certified_labels; /* validated once by the optimizer, not a public flag */
 } AirLocalUses;
+
+static inline int air_local_can_combine(const AirFunction *f,const AirLocalUses *u) {
+  return air_can_schedule(f) || (u && u->certified_labels);
+}
 
 static void air_local_note_use(AirLocalUses *u, unsigned id, unsigned at) {
   int *owner=&u->user[id];
@@ -462,7 +467,7 @@ static inline int air_local_minmax(const AirFunction *f, const AirValue *v,
  * shared condition and the exact arm swap; this wrapper commits the edit and
  * keeps both operands' uses. */
 static inline int air_local_minmax_pair(AirFunction *f, AirLocalUses *uses,
-                                        unsigned i) {  if (!air_can_schedule(f)) return 0;
+                                        unsigned i) {  if (!air_local_can_combine(f,uses)) return 0;
   unsigned outer = i;
   unsigned x = UINT32_MAX, y = UINT32_MAX;
   (void)x;
@@ -553,7 +558,7 @@ static inline int air_local_minmax_pair(AirFunction *f, AirLocalUses *uses,
  * form is x != 0) for every selector c. Only the selected operand changes. */
 static inline int air_local_select_neg_zero(AirFunction *f, AirLocalUses *uses,
                                             unsigned i) {
-  if (!air_can_schedule(f) || f->v[i].op != AIR_ICMP) return 0;
+  if (!air_local_can_combine(f,uses) || f->v[i].op != AIR_ICMP) return 0;
   unsigned outer = i;
   unsigned value = UINT32_MAX;
   (void)value;
@@ -1156,7 +1161,7 @@ static inline int air_local_fold_common_word_masks(AirFunction *f, const AirBloc
                                                    AirLocalUses *uses, unsigned i) {
   AirValue *v=&f->v[i], *l=&f->v[v->a], *r=&f->v[v->b];
   if (v->a<blk->start || v->b<blk->start || l->type!=v->type || r->type!=v->type ||
-      !air_can_schedule(f)) return 0;
+      !air_local_can_combine(f,uses)) return 0;
   unsigned x=l->a, y=r->a, lm=l->b, rm=r->b;
   if (f->v[x].op==AIR_IMM) { unsigned t=x; x=lm; lm=t; }
   if (f->v[y].op==AIR_IMM) { unsigned t=y; y=rm; rm=t; }
@@ -1199,7 +1204,7 @@ static inline int air_local_selected_power_shifts(unsigned width, uint64_t yes,
 static inline void air_local_fold_selected_udiv(AirFunction *f, const AirBlock *blk,
                                                 AirLocalUses *uses, unsigned i) {
   AirValue *v=&f->v[i], *sel=&f->v[v->b];
-  if (!air_can_schedule(f) || v->aux || !air_int_width(v->type) ||
+  if (!air_local_can_combine(f,uses) || v->aux || !air_int_width(v->type) ||
       air_int_signed(v->type) ||
       f->v[v->a].type!=v->type || v->b<blk->start || sel->op!=AIR_SELECT ||
       sel->type!=v->type || sel->b<blk->start || sel->c<blk->start ||
@@ -1233,7 +1238,7 @@ static inline int air_local_fold_one_hot_compare(AirFunction *f, const AirBlock 
                                                 AirLocalUses *uses, unsigned i) {
   AirValue *v=&f->v[i], *rhs=&f->v[v->b];
   const AirValue *masked=&f->v[v->a];
-  if (!air_can_schedule(f) || masked->op!=AIR_AND || rhs->op!=AIR_IMM ||
+  if (!air_local_can_combine(f,uses) || masked->op!=AIR_AND || rhs->op!=AIR_IMM ||
       masked->type!=rhs->type) return 0;
   const AirValue *x=&f->v[masked->a], *mask=&f->v[masked->b];
   if (x->op==AIR_IMM) { const AirValue *t=x; x=mask; mask=t; }
@@ -1274,7 +1279,7 @@ static inline int air_local_compact_shifted_mask(unsigned width, AirCc cc,
 static inline int air_local_fold_shifted_mask_compare(AirFunction *f, const AirBlock *blk,
                                                       AirLocalUses *uses, unsigned i) {
   AirValue *v=&f->v[i], *bits=&f->v[v->a], *rhs=&f->v[v->b];
-  if (!air_can_schedule(f) || bits->op!=AIR_AND || rhs->op!=AIR_IMM ||
+  if (!air_local_can_combine(f,uses) || bits->op!=AIR_AND || rhs->op!=AIR_IMM ||
       bits->type!=rhs->type || v->a<blk->start) return 0;
   unsigned shift=bits->a, mask=bits->b;
   if (f->v[shift].op==AIR_IMM) { unsigned t=shift; shift=mask; mask=t; }
@@ -1332,7 +1337,7 @@ static inline int air_local_fold_truth_shift_mask(AirFunction *f, const AirBlock
    * most one ZERO around the AND. Keep that chain and the existing branch
    * edges; only move the mask. The inverted spelling starts with the
    * native full-width case. */
-  if (blk->exit!=AIR_JNZ || !air_can_schedule(f)) return 0;
+  if (blk->exit!=AIR_JNZ || !air_local_can_combine(f,uses)) return 0;
   int inverted=0, chained=0;
   unsigned zero_node=UINT32_MAX;
   for (unsigned cur=blk->result; cur!=i; ) {
@@ -1829,7 +1834,7 @@ static inline int air_local_fold_sign_bit_zero(AirFunction *f, const AirBlock *b
   const AirValue *word=&f->v[cmp->a], *zero=&f->v[cmp->b];
   /* Zero has the same 64-bit carrier in signed and unsigned AIR; C
    * lowering may elide an integral cast and expose a signed zero here. */
-  if (cmp->a<blk->start || air_int_width(zero->type)!=64 || !air_can_schedule(f)) return 0;
+  if (cmp->a<blk->start || air_int_width(zero->type)!=64 || !air_local_can_combine(f,uses)) return 0;
   unsigned operand=word->a, mask=word->b;
   if (f->v[operand].op==AIR_IMM) { unsigned t=operand; operand=mask; mask=t; }
   const AirValue *m=&f->v[mask], *x=&f->v[operand];
@@ -1883,7 +1888,7 @@ static inline int air_local_fold_zero32_bit(AirFunction *f, const AirBlock *blk,
   const AirValue *zero=&f->v[cmp->b];
   /* Keep the native masked-branch fusion opportunities. */
   if (blk->exit==AIR_JNZ || cmp->a<blk->start || air_int_width(zero->type)!=64 ||
-      !air_can_schedule(f)) return 0;
+      !air_local_can_combine(f,uses)) return 0;
   unsigned operand=word->a, mask=word->b;
   if (f->v[operand].op==AIR_IMM) { unsigned t=operand; operand=mask; mask=t; }
   const AirValue *m=&f->v[mask], *x=&f->v[operand];

@@ -3,7 +3,9 @@
  * A label is a zero-byte block-entry anchor and carries no value indices.
  * Attest every raw record exactly once. Never infer closure from its spelling. */
 #pragma once
-#include "block_ir.h"
+#include "ir.h"
+#include <stdlib.h>
+#include <string.h>
 
 static inline int air_closed_elf_labels_after_valid(const AirFunction *f,unsigned *dest) {
   if(!f->is_aot||!f->nasms||!f->asms||f->nasms>f->nb)return 0;

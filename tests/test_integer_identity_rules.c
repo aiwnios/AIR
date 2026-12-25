@@ -3566,7 +3566,34 @@ static void check_opaque_known_nonnegative(void) {
   assert(air_valid(&f));
 }
 
+static void check_label_combine(unsigned variant){
+  AirRawAsm ra={.x64_fragment=AIR_X64_FRAGMENT_ELF_LABEL,.nrelocs=1};
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_RAW_ASM,.type=AIR_U64,.imm=AIR_X64_CLOSED_LABEL_MARK},
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=32},
+    {.op=AIR_AND,.type=AIR_U64,.a=2,.b=3},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=32},
+    {.op=AIR_ICMP,.type=AIR_U64,.a=4,.b=5,.aux=AIR_CC_EQ}
+  };
+  AirBlock b[]={{.end=1,.exit=AIR_JMPI,.result=0},
+                {.start=1,.end=7,.exit=AIR_RET,.result=6}};
+  AirFunction f={.v=v,.nv=7,.block=b,.nb=2,.argc=1,.asms=&ra,.nasms=1,
+    .is_aot=1,.x64_opt_flags=AIR_X64_OPT_LABEL_COMBINE};
+  if(variant==1)f.x64_opt_flags=0;
+  if(variant==2)v[1].imm=AIR_X64_GRAPH_LABEL_MARK;
+  if(variant==3)f.has_setjmp=1;
+  AirAllocation a={0};
+  assert(air_valid(&f)&&air_optimize(&f,&a)&&air_valid(&f));
+  assert(v[1].op==AIR_RAW_ASM);
+  assert(v[6].op==AIR_ICMP&&v[6].aux==(variant?AIR_CC_EQ:AIR_CC_NE));
+  assert(v[5].imm==(variant?32:0));
+  free(a.last);free(a.reg);free(a.spill);
+}
+
 int main(void) {
+  for(unsigned i=0;i<4;i++)check_label_combine(i);
   check_opaque_known_nonnegative();
   check_canonical_boolean_result();
   check_extension_fold_u32();

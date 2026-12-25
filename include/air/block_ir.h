@@ -1393,6 +1393,7 @@ static unsigned air_remove_unreachable_blocks(AirFunction *f, AirAllocation *all
 
 #include "edge_placement.h"
 #include "frame_reload.h"
+#include "closed_elf_labels.h"
 #include "local_combine.h"
 
 /* Canonical integer logical negation. Generated combines can introduce ZERO
@@ -2308,6 +2309,12 @@ static int air_promote_block_local_slots(AirFunction *f, AirAllocation *a) {
  * 5. Fold branches on single-entry edges, then thread jumps. */
 static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
                                        int allow_frame_reload, AirOptimizerScratch *scratch) {
+  /* Only the formerly gated block-local integer identities are admitted.
+     Do not change the default scheduler, alias, or CFG gates. */
+  int label_combine=(f->x64_opt_flags&AIR_X64_OPT_LABEL_COMBINE) &&
+    !f->npins&&!f->has_setjmp&&!f->x64_gnu_setjmp&&!f->x64_debug&&!f->x64_cfi&&
+    !f->bc_fail_fn&&!f->ncir_hazard_certs&&air_valid(f)&&
+    air_closed_elf_labels_after_valid(f,NULL);
   int reload=AIR_ENABLE_FRAME_RELOAD && allow_frame_reload && air_reload_frame_enabled(f);
   int reload_extended=reload && !air_reload_may_loop(f);
   if (reload && !reload_extended) reload=air_reload_private_frame(f);
@@ -2426,7 +2433,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     unsigned forward_from = b->start;
     unsigned block_last_vset = UINT32_MAX;
     AirReloadCache cache;
-    AirLocalUses local={alloc->reg,b->start,b->end,0};
+    AirLocalUses local={alloc->reg,b->start,b->end,0,label_combine};
     cache.count=cache.next=0;
     if (++cse_epoch == 0) {
       memset(cse_gen, 0, sizeof cse_gen);

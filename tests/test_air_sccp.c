@@ -120,7 +120,133 @@ static void check_unreachable_phi(void) {
   assert(v[5].op == AIR_IMM && v[5].imm == 7);
 }
 
+/* Both finite targets participate in the meet. A genuine indirect source
+ * that changes a slot must invalidate the optimistic constant. */
+static void check_indirect_sccp(unsigned variant) {
+  AirRawAsm asms[2]={{.x64_fragment=AIR_X64_FRAGMENT_ELF_LABEL,.nrelocs=1},
+                     {.x64_fragment=AIR_X64_FRAGMENT_ELF_LABEL,.nrelocs=1,.reloc_start=1}};
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=21},
+    {.op=AIR_VSET,.type=AIR_U64,.a=1},
+    {.op=AIR_RAW_ASM,.type=AIR_U64,.imm=AIR_X64_CLOSED_LABEL_MARK},
+    {.op=AIR_VGET,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=22},
+    {.op=AIR_VSET,.type=AIR_U64,.a=5},
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_RAW_ASM,.type=AIR_U64,.imm=AIR_X64_CLOSED_LABEL_MARK,.aux=1},
+    {.op=AIR_VGET,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=3},
+    {.op=AIR_ADD,.type=AIR_U64,.a=9,.b=10}
+  };
+  AirBlock b[]={{.end=3,.exit=AIR_JMPI,.result=0},
+    {.start=3,.end=8,.exit=AIR_RET,.result=4},
+    {.start=8,.end=12,.exit=AIR_RET,.result=11}};
+  AirVar slots[1]={{.type=AIR_U64}};
+  AirFunction f={.v=v,.nv=12,.block=b,.nb=3,.vars=slots,.nvars=1,.argc=1,
+    .asms=asms,.nasms=2,.is_aot=1};
+  if(variant==1){b[1].exit=AIR_JMPI;b[1].result=7;} /* cyclic union, conflicting incoming values */
+  if(variant==2)v[8].imm=AIR_X64_GRAPH_LABEL_MARK;
+  AirValue copy[12];memcpy(copy,v,sizeof v);
+  assert(air_valid(&f));
+  AirSccpStats st=air_sccp_indirect(&f);
+  assert(air_valid(&f));
+  if(!variant)assert(st.folds==3&&v[4].imm==21&&v[9].imm==21&&v[11].imm==24&&v[11].op==AIR_IMM);
+  else if(variant==1)assert(!st.folds&&v[9].op==AIR_VGET&&v[11].op==AIR_ADD);
+  else assert(!st.folds&&!st.blocks&&!memcmp(copy,v,sizeof v));
+}
+static void check_wide_indirect_sccp(int unknown) {
+  enum {N=128,M=N+2};
+  AirValue v[M];AirBlock b[N];memset(v,0,sizeof v);memset(b,0,sizeof b);
+  v[0]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=123};
+  v[1]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=0};
+  v[2]=(AirValue){.op=unknown?AIR_ARG:AIR_LADDR,.type=AIR_U64,.aux=unknown?0:1};
+  b[0]=(AirBlock){.end=3,.exit=AIR_JMPI,.result=2};
+  for(unsigned k=1;k<N;k++){
+    v[k+2]=(AirValue){.op=AIR_VGET,.type=AIR_U64};
+    b[k]=(AirBlock){.start=k+2,.end=k+3,.exit=k+1<N?AIR_NEXT:AIR_RET,.result=k+2};
+  }
+  AirVar slots[1]={{.type=AIR_U64}};
+  AirFunction f={.v=v,.nv=M,.block=b,.nb=N,.vars=slots,.nvars=1,.argc=1};
+  assert(air_valid(&f));
+  AirSccpStats st=air_sccp_indirect(&f);
+  assert(air_valid(&f));
+  assert(st.folds==(unknown?0:N-1)&&st.blocks==(unknown?0:N));
+  for(unsigned k=1;k<N;k++)assert(v[k+2].op==(unknown?AIR_VGET:AIR_IMM));
+}
+
+static uint32_t sc_rng=0x5badb00b;
+static unsigned sc_pick(unsigned n){sc_rng=sc_rng*1664525u+1013904223u;return (sc_rng>>8)%n;}
+static uint64_t sc_eval(const AirFunction *f,uint64_t arg,int *ended){
+  uint64_t vals[128]={0},slot=0;unsigned k=0;
+  *ended=0;
+  for(unsigned steps=0;steps<128;steps++){
+    const AirBlock *b=&f->block[k];
+    for(unsigned i=b->start;i<b->end;i++){
+      const AirValue *v=&f->v[i];
+      switch(v->op){
+      case AIR_ARG: vals[i]=arg;break;
+      case AIR_IMM: vals[i]=v->imm;break;
+      case AIR_ADD: vals[i]=vals[v->a]+vals[v->b];break;
+      case AIR_XOR: vals[i]=vals[v->a]^vals[v->b];break;
+      case AIR_VGET: vals[i]=slot;break;
+      case AIR_VSET: slot=vals[v->a];break;
+      case AIR_LADDR: vals[i]=(unsigned)v->aux;break;
+      case AIR_SELECT: vals[i]=vals[v->a]?vals[v->b]:vals[v->c];break;
+      case AIR_NOP:break;
+      default:assert(0);
+      }
+    }
+    switch(b->exit){
+    case AIR_RET:*ended=1;return vals[b->result];
+    case AIR_JMP:k=b->target;break;
+    case AIR_JMPI:k=(unsigned)vals[b->result];break;
+    case AIR_JNZ:k=vals[b->result]?b->target:k+1;break;
+    case AIR_NEXT:++k;break;
+    default:assert(0);
+    }
+    assert(k<f->nb);
+  }
+  return 0;
+}
+static void check_random_indirect_sccp(void){
+  unsigned folds=0;
+  for(unsigned trial=0;trial<2000;trial++){
+    AirValue v[128]={0},old[128];AirBlock b[16]={0},ob[16];AirVar slot={.type=AIR_U64};
+    for(unsigned k=0;k<16;k++){
+      unsigned i=8*k;
+      v[i]=(AirValue){.op=AIR_ARG,.type=AIR_U64};
+      v[i+1]=(AirValue){.op=k&&sc_pick(2)?AIR_VGET:AIR_IMM,.type=AIR_U64,.imm=sc_pick(8)};
+      if(v[i+1].op==AIR_VGET)v[i+1].imm=0;
+      v[i+2]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=sc_pick(8)};
+      v[i+3]=(AirValue){.op=sc_pick(2)?AIR_ADD:AIR_XOR,.type=AIR_U64,.a=i+1,.b=i+2};
+      v[i+4]=(AirValue){.op=sc_pick(2)||!k?AIR_VSET:AIR_NOP,.type=AIR_U64,.a=i+3};
+      v[i+5]=(AirValue){.op=AIR_LADDR,.type=AIR_U64,.aux=sc_pick(16)};
+      v[i+6]=(AirValue){.op=AIR_LADDR,.type=AIR_U64,.aux=sc_pick(16)};
+      v[i+7]=(AirValue){.op=AIR_SELECT,.type=AIR_U64,.a=i,.b=i+5,.c=i+6};
+      AirExit exit=k==15?AIR_RET:k==0?AIR_JMPI:
+          (AirExit[]){AIR_RET,AIR_JMP,AIR_JMPI,AIR_NEXT,AIR_JNZ}[sc_pick(5)];
+      b[k]=(AirBlock){.start=i,.end=i+8,.exit=exit,.target=sc_pick(16),
+                       .result=exit==AIR_JMPI?i+7:i+3};
+    }
+    AirFunction f={.v=v,.nv=128,.block=b,.nb=16,.vars=&slot,.nvars=1,.argc=1};
+    assert(air_valid(&f));memcpy(old,v,sizeof old);memcpy(ob,b,sizeof ob);
+    AirFunction orig=f;orig.v=old;orig.block=ob;
+    AirSccpStats st=air_sccp_indirect(&f);folds+=st.folds;
+    assert(air_valid(&f));
+    for(unsigned arg=0;arg<8;arg++){
+      int eo,en;
+      uint64_t a=sc_eval(&orig,arg,&eo),x=sc_eval(&f,arg,&en);
+      assert(eo==en&&a==x);
+    }
+  }
+  assert(folds);
+}
+
 int main(void) {
+  check_random_indirect_sccp();
+  for(unsigned i=0;i<3;i++)check_indirect_sccp(i);
+  check_wide_indirect_sccp(0);check_wide_indirect_sccp(1);
   check_lattice();
   check_fold_rules();
   check_branch_fold(0);

@@ -1,4 +1,4 @@
-"""Finite computed-goto SSA and label scheduling: GCC differential checks."""
+"""Finite computed-goto optimization controls: GCC differential checks."""
 from pathlib import Path
 import subprocess as sp
 import sys
@@ -27,6 +27,19 @@ join:
     if (++step<n) goto dispatch;
     return x^step;
 }
+unsigned long reuse(unsigned long x, unsigned long y, unsigned i) {
+    static void *t[]={&&a,&&b};
+    unsigned long z=x*y;
+    goto *t[i&1];
+a: return z+x*y;
+b: return z+1;
+}
+unsigned long mask(unsigned long x, unsigned i) {
+    static void *t[]={&&a,&&b};
+    goto *t[i&1];
+a: return (x&32)==32;
+b: return (x&128)==128;
+}
 unsigned relative(unsigned x) {
     static const long offsets[]={&&a-&&base,&&b-&&base,&&c-&&base};
     unsigned k=x%3u, y=x+1u;
@@ -41,6 +54,7 @@ driver = r"""
 #include <stdio.h>
 extern unsigned walk(unsigned,unsigned,void***);
 extern unsigned relative(unsigned);
+extern unsigned long reuse(unsigned long,unsigned long,unsigned),mask(unsigned long,unsigned);
 int main(void) {
     void **tab;
     if(walk(0,0,&tab)) return 1;
@@ -53,6 +67,8 @@ int main(void) {
       for(unsigned i=0;i<1024;i++){
         h=h*33u+walk(i%37u,i*1664525u+1013904223u,0);
         h=h*33u+relative(i);
+        h=h*33u+(unsigned)reuse(i*1664525ul+1, 0x1234567887654321ul+i,i);
+        h=h*33u+(unsigned)mask(i,i>>3);
       }
     }
     printf("%u\n",h);
@@ -60,6 +76,11 @@ int main(void) {
 """
 ssa = "--air-indirect-ssa"
 sched = "--air-label-sched"
+combine = "--air-label-combine"
+sccp = "--air-indirect-sccp"
+gvn = "--air-indirect-gvn"
+all_flags=(ssa,sched,combine,sccp,gvn)
+off=tuple("--no-"+x[2:] for x in all_flags)
 with tempfile.TemporaryDirectory() as td:
     p=Path(td)
     (p/"unit.c").write_text(source)
@@ -72,21 +93,23 @@ with tempfile.TemporaryDirectory() as td:
         return (p/"unit.o").read_bytes()
     for tier in ("-O2","-O3"):
         default=obj(tier)
-        assert default==obj(tier,ssa,"--no-air-indirect-ssa",sched,"--no-air-label-sched")
-        for flags in ((ssa,), (sched,), (ssa,sched)):
+        assert default==obj(tier,*all_flags,*off)
+        for flags in ((ssa,), (sched,), (combine,), (sccp,), (gvn,), (ssa,sched), all_flags):
             obj(tier,*flags)
             run("gcc","-O2","driver.c","unit.o","-o","app")
             assert run("./app")==expected,(tier,flags)
+        run(cc,"-std=gnu11",tier,gvn,"-fverbose-asm","-S","unit.c","-o","unit.s")
+        assert "AIR indirect GVN reuse: reused=1" in (p/"unit.s").read_text()
         for veto in ("-g","-fasynchronous-unwind-tables"):
-            assert obj(tier,veto)==obj(tier,veto,ssa,sched),(tier,veto)
-        # A genuine raw-asm op vetoes both passes for the dispatch function.
+            assert obj(tier,veto)==obj(tier,veto,*all_flags),(tier,veto)
+        # A genuine raw-asm op vetoes these passes for the dispatch function.
         # The independent relative-label function may still be optimized.
         obj(tier,"-DOPAQUE")
         base=run("objdump","-dr","--disassemble=walk","unit.o")
-        obj(tier,"-DOPAQUE",ssa,sched)
+        obj(tier,"-DOPAQUE",*all_flags)
         assert base==run("objdump","-dr","--disassemble=walk","unit.o"),tier
         run("gcc","-O2","driver.c","unit.o","-o","app")
         assert run("./app")==expected
     for tier in ("-O0","-O1"):
-        assert obj(tier)==obj(tier,ssa,sched)
+        assert obj(tier)==obj(tier,*all_flags)
     print("24 permutations × 1,024 mutable dispatches and relative labels:",expected.strip())

@@ -3,7 +3,7 @@
  * compiler slot only after its sole defining VSET, in its dominance scope.
  * Never introduce an inter-block operand, materialization, or memory read. */
 #pragma once
-#include "block_cfg.h"
+#include "block_ssa.h"
 
 enum { AIR_GVN_NV=512, AIR_GVN_SLOTS=128, AIR_GVN_HASH=1024, AIR_GVN_PROBES=16 };
 typedef struct {
@@ -38,7 +38,7 @@ static inline void air_gvn_visit(AirFunction *f, AirGvn *g, unsigned block) {
   for(unsigned i=b->start;i<b->end;i++) {
     AirValue *v=&f->v[i];unsigned id=i+1;
     g->name[i]=(uint16_t)id; /* opaque definitions always get distinct names */
-    if(!air_int_width(v->type) && v->type!=AIR_BOOL)continue;
+    if(v->symbol_kind||(!air_int_width(v->type) && v->type!=AIR_BOOL))continue;
     if(v->op==AIR_VSET || v->op==AIR_VGET) {
       unsigned s=(unsigned)v->imm;
       if(g->stores[s]!=1 || f->vars[s].type!=v->type)continue;
@@ -102,21 +102,63 @@ static inline void air_gvn_visit(AirFunction *f, AirGvn *g, unsigned block) {
   }
 }
 
-static inline unsigned air_gvn_existing_slots(AirFunction *f) {
+/* For indirect graphs, derive dominance by exact finite-set intersection
+ * rather than assuming a reducible graph. Any block on a cycle is excluded
+ * from the once-defined carrier cohort, including irreducible SCCs. */
+static inline int air_gvn_indirect_cfg(const AirFunction *f,AirCfg *cfg,uint64_t *loops) {
+  unsigned *targets=NULL,nt=0;
+  if(!air_ssa_indirect_targets(f,&targets,&nt)||!nt){free(targets);return 0;}
+  AirSsaEdges g;
+  int ok=air_ssa_edges_targets(f,&g,targets,nt);free(targets);
+  if(!ok)return 0;
+  uint64_t dom[AIR_CFG_MAX_BLOCKS]={0},reach[AIR_CFG_MAX_BLOCKS]={0};
+  cfg->reachable=g.reachable;cfg->idom[0]=0;*loops=0;
+  for(unsigned k=0;k<f->nb;k++)if(g.reachable&air_cfg_bit(k)){
+    dom[k]=k?g.reachable:1;reach[k]=g.succ[k]&g.reachable;
+  }
+  int changed=1;
+  for(unsigned round=0;changed&&round<AIR_CFG_MAX_BLOCKS;round++){
+    changed=0;
+    for(unsigned k=1;k<f->nb;k++)if(g.reachable&air_cfg_bit(k)){
+      uint64_t pred=g.pred[k]&g.reachable,meet=g.reachable;
+      while(pred)meet&=dom[air_cfg_take(&pred)];
+      meet|=air_cfg_bit(k);changed|=meet!=dom[k];dom[k]=meet;
+    }
+  }
+  if(changed)return 0;
+  for(unsigned k=0;k<f->nb;k++)if(g.reachable&air_cfg_bit(k))
+    for(unsigned j=0;j<f->nb;j++)if(reach[j]&air_cfg_bit(k))reach[j]|=reach[k];
+  for(unsigned k=0;k<f->nb;k++)if(g.reachable&air_cfg_bit(k)){
+    if(reach[k]&air_cfg_bit(k))*loops|=air_cfg_bit(k);
+    if(k){
+      uint64_t strict=dom[k]&~air_cfg_bit(k);
+      unsigned best=0,depth=0;
+      while(strict){unsigned p=air_cfg_take(&strict),d=__builtin_popcountll(dom[p]);
+        if(d>depth){depth=d;best=p;}}
+      if(!depth)return 0;
+      cfg->idom[k]=(uint8_t)best;
+    }
+  }
+  return 1;
+}
+
+static inline unsigned air_gvn_existing_slots_policy(AirFunction *f,int indirect) {
   if(!f || f->nb<2 || f->nb>AIR_CFG_MAX_BLOCKS || !f->nv || f->nv>AIR_GVN_NV ||
      !f->nvars || f->nvars>AIR_GVN_SLOTS || !f->vars || !f->block || !f->v ||
-     f->nasms || f->npins || f->ncalls || f->has_setjmp || f->nswitches ||
+     (!indirect&&f->nasms) || f->npins || f->ncalls || f->has_setjmp || f->nswitches ||
      f->ncir_hazard_certs || f->block_counts || f->branch_prob ||
      f->x64_cfi || f->x64_debug || f->is_vararg || !air_valid(f))return 0;
   AirCfg cfg;
-  if(!air_cfg_analyze_predecessors(f,&cfg,NULL))return 0;
+  uint64_t loops=0;
+  if(indirect){if(!air_gvn_indirect_cfg(f,&cfg,&loops))return 0;}
+  else if(!air_cfg_analyze_predecessors(f,&cfg,NULL))return 0;
   AirGvn g={0};
   /* A single syntactic store in a loop can have many dynamic values. Only
    * number snapshots assigned outside every natural loop. Such a definition
    * executes at most once in an admitted reducible CFG. Reuse inside a loop
    * is fine if a dominating, once-defined carrier already holds the result. */
-  uint64_t loops=0, headers=cfg.headers;
-  while(headers)loops|=cfg.members[air_cfg_take(&headers)];
+  if(!indirect){uint64_t headers=cfg.headers;
+    while(headers)loops|=cfg.members[air_cfg_take(&headers)];}
   uint64_t blocks=cfg.reachable;
   while(blocks){
     unsigned k=air_cfg_take(&blocks);
@@ -131,4 +173,11 @@ static inline unsigned air_gvn_existing_slots(AirFunction *f) {
   }
   air_gvn_visit(f,&g,0);
   return g.replacements;
+}
+
+static inline unsigned air_gvn_existing_slots(AirFunction *f) {
+  return air_gvn_existing_slots_policy(f,0);
+}
+static inline unsigned air_gvn_indirect_existing_slots(AirFunction *f) {
+  return air_gvn_existing_slots_policy(f,1);
 }

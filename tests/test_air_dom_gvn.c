@@ -7,7 +7,30 @@
 /* Params snapshotted in addressless slots; on the second arm multiply
    reversed operands and compare against an independent unsigned oracle. */
 #define V(OP,A,B,I) (AirValue){.op=AIR_##OP,.type=AIR_U64,.a=A,.b=B,.imm=I}
+static void check_indirect_gvn(unsigned variant){
+  AirValue v[]={
+    V(ARG,0,0,0),V(ARG,0,0,1),V(VSET,0,0,0),V(VSET,1,0,1),
+    V(MUL,0,1,0),V(VSET,4,0,2),
+    {.op=AIR_LADDR,.type=AIR_U64,.aux=1},{.op=AIR_LADDR,.type=AIR_U64,.aux=2},
+    {.op=AIR_SELECT,.type=AIR_U64,.a=0,.b=6,.c=7},
+    V(IMM,0,0,7),
+    V(VGET,0,0,1),V(VGET,0,0,0),V(MUL,10,11,0)};
+  AirBlock b[]={{.end=9,.exit=AIR_JMPI,.result=8},
+                {.start=9,.end=10,.exit=AIR_RET,.result=9},
+                {.start=10,.end=13,.exit=AIR_RET,.result=12}};
+  AirVar vars[]={{AIR_U64,2},{AIR_U64,2},{AIR_U64,1}};
+  AirFunction f={.v=v,.nv=13,.block=b,.nb=3,.vars=vars,.nvars=3,.argc=2,.is_aot=1};
+  if(variant==1)v[6].aux=0; /* entry executes on a cycle; no once-defined carrier */
+  if(variant==2)b[0].result=0; /* unproved jump */
+  assert(air_valid(&f));
+  assert(!air_gvn_existing_slots(&f));
+  assert(air_gvn_indirect_existing_slots(&f)==(variant==0));
+  assert(air_valid(&f));
+  assert(v[12].op==(variant?AIR_MUL:AIR_VGET));
+}
+
 int main(void) {
+  for(unsigned i=0;i<3;i++)check_indirect_gvn(i);
   AirValue original[]={
     V(ARG,0,0,0),V(ARG,0,0,1),V(VSET,0,0,0),V(VSET,1,0,1),
     V(MUL,0,1,0),V(VSET,4,0,2),
