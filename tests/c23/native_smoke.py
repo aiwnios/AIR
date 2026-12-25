@@ -500,8 +500,8 @@ void *alloca(unsigned long n) { return (void*)(n+70); }
             if flags != ("-O2",): continue
             shape = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=fixed_frame_probe",
                         "fixed-frame-remat", stdout=sp.PIPE).stdout
-            addresses = [line.split("(%rbp),%rdi")[0].split()[-1]
-                         for line in shape.splitlines() if "lea" in line and "(%rbp),%rdi" in line]
+            addresses = [line.split("(%rbp),%")[0].split()[-1]
+                         for line in shape.splitlines() if "lea" in line and "(%rbp),%" in line]
             assert any(addresses.count(addr) >= 2 for addr in addresses), shape
             # Each true branch must retain its store, and the join must
             # reload the same slot instead of just returning a saved GPR.

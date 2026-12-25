@@ -2968,14 +2968,17 @@ static unsigned sched_accept_or_revert(unsigned *order_out, unsigned n,
                                        int is_apter64, AirSchedStats *stats) {
   int ex_before = rp_excess((int)before_gpr, (int)before_fpr, t);
   int ex_after = rp_excess((int)after_gpr, (int)after_fpr, t);
-  /* Prefer identity on ties: an equal-score permutation saves zero cycles and
-   * zero registers while risking x86 cmp+jcc macrofusion and memory folding. */
-  int better = (ex_after < ex_before) ||
-               (ex_after == ex_before &&
-                (after_cyc < before_cyc ||
-                 (after_cyc == before_cyc &&
-                  (after_gpr + after_fpr) < (before_gpr + before_fpr))));
-  if (!better) {
+  /* On OoO targets with zero excess pressure, prefer identity on exact ties
+   * unless latency or pressure strictly improves; on in-order targets keep the
+   * latency-ordered tie-break so FULL vs FAST modes remain distinct. */
+  int revert = ex_after > ex_before ||
+               (ex_after == ex_before && after_cyc > before_cyc &&
+                (after_gpr + after_fpr) >= (before_gpr + before_fpr));
+  if (!revert && !t->prefer_latency && ex_after == ex_before &&
+      after_cyc == before_cyc &&
+      (after_gpr + after_fpr) >= (before_gpr + before_fpr))
+    revert = 1;
+  if (revert) {
     for (unsigned i = 0; i < n; i++) order_out[i] = i;
     after_gpr = before_gpr;
     after_fpr = before_fpr;

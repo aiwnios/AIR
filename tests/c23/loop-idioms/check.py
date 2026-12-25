@@ -43,11 +43,11 @@ def run(argv, expect=0):
 
 
 def function_bytes(asm):
-    """Map each emitted function to its encoded byte count."""
-    sizes = {}
+    """Map each emitted function to its encoded bytes."""
+    out = {}
     for name, body in re.findall(r'^"([^"]+)":\n(.*?)^\t\.size', asm, re.M | re.S):
-        sizes[name] = len(re.findall(r"0x[0-9a-f]{2}", body))
-    return sizes
+        out[name] = bytes.fromhex("".join(re.findall(r"0x([0-9a-f]{2})", body)))
+    return out
 
 
 def main():
@@ -87,7 +87,8 @@ def main():
         for fn in sorted(POSITIVE):
             check(stock[fn] != rule[fn], f"{fn} was admitted but its code did not change")
         for fn in sorted(CONTROL):
-            check(stock[fn] == rule[fn], f"control {fn} changed ({stock[fn]} -> {rule[fn]})")
+            check(stock[fn] == rule[fn],
+                  f"control {fn} changed ({len(stock[fn])} -> {len(rule[fn])} bytes)")
         check(disabled == stock_asm, "the last-wins disable did not restore stock code")
 
         run([aircc, "-O0", ON, "-c", source, "-o", work / "denied.o"],

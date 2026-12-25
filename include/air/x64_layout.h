@@ -1235,6 +1235,9 @@ static inline int x64_outgoing_arg_reg(const AirFunction *f, const AirAllocation
     return -1;
   for (unsigned j = 0; j < c->nargs; j++)
     if (f->call_args[c->arg_start + j].val == id) return L->abi.int_args[j];
+  /* Indirect callee: avoid stealing arg0 (%rdi) from the call's arguments. */
+  if (!c->is_short && f->v[end - 1].a == id)
+    return c->nargs < L->abi.n_int_args ? L->abi.int_args[L->abi.n_int_args - 1] : 10;
   return -1;
 }
 
