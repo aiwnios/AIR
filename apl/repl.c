@@ -16,6 +16,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "apl.h"
+#include "air/cpu.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,9 +79,35 @@ static const AplSymEntry g_syms[] = {
   {"⍵", "omega",     "omega right arg dfn w",                     "dfn right arg",        1},
   {"⍺", "alpha",     "alpha left arg dfn a",                      "dfn left arg",         1},
   {"∇", "rec",       "rec del self recurse dfn",                  "dfn self-recursion",   1},
+  {"⎕", "quad",      "quad ct io system var tolerance origin",    "system var (⎕CT/⎕IO)", 1},
   {"⍝", "//",        "comment lamp note",                         "line comment",         0},
 };
 #define NUM_SYMS (sizeof(g_syms) / sizeof(g_syms[0]))
+
+Z const char *repl_simd_tag(V) {
+#if defined(__x86_64__) || defined(_M_X64)
+  unsigned f = air_cpu_features();
+  if (f & AIR_CPU_AVX512F) R "AVX-512F";
+  if (f & AIR_CPU_AVX2)    R "AVX2";
+  R "SSE2";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  R "NEON";
+#elif defined(__riscv)
+  R "RV64";
+#else
+  R "scalar";
+#endif
+}
+
+Z V repl_show_refcard(V) {
+  fputs("\r\n\x1b[2K", stdout);
+  apl_print_refcard(stdout);
+  fputs("\x1b[2mPress any key to return...\x1b[0m", stdout);
+  fflush(stdout);
+  unsigned char dummy = 0;
+  (void)read(STDIN_FILENO, &dummy, 1);
+  fputs("\r\x1b[2K", stdout);
+}
 
 /* Fuzzy + prefix matcher: exact ASCII > ASCII prefix > keyword word prefix >
  * ordered subsequence match (prefers consecutive runs). Returns 0 on miss. */
@@ -207,24 +234,61 @@ static bool inside_braces(const char *buf, size_t cur) {
   return d > 0;
 }
 
+/* Compute visible terminal columns ignoring ANSI CSI SGR escapes (`\x1b[...m`). */
+Z size_t utf8_vis_cols(const char *s) {
+  size_t cols = 0;
+  for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+    if (*p == 0x1b && p[1] == '[') {
+      p += 2;
+      while (*p && !((*p >= '@' && *p <= '~'))) ++p;
+      if (!*p) break;
+      continue;
+    }
+    if ((*p & 0xC0) != 0x80) cols++;
+  }
+  R cols;
+}
+
 void apl_print_refcard(FILE *out) {
-  fputs(
-      "\n"
-      "\x1b[1;36m╭─────────────────────── AIRPL Quick Reference (Dyalog + ASCII) ───────────────────────╮\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m \x1b[1mScalar & Logic\x1b[0m    +  -  ×(*)  ÷(%)  ⋆(**)  ⍟(ln)  ⌊(min)  ⌈(max)  |(abs/mod)       \x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m                   <  ≤(<=)  =  ≥(>=)  >  ≠(!=)  ∧(and)  ∨(or)  ~(not)  ¯(neg lit)    \x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m \x1b[1mStructural\x1b[0m        ⍴(rho) shape/reshape   ⍳(iota) range / X⍳Y index-of   ,(ravel/cat) \x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m                   ⍉(tr) transpose   ⌽(rev) reverse/rot   ≢(tally)   ↑(take)  ↓(drop) \x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m                   ⊃(first/disclose)  ⊂(box)  ≡(match/depth)  ⍬(zilde)  ⍋/⍒ grade \x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m \x1b[1mLiterals & Types\x1b[0m  'str' chars  '' escape  3J4 complex  auto-bignum  (1 2)(3 4) nest  \x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m \x1b[1mOperators\x1b[0m         f/ reduce  f\\ scan  A/Y compress  f⍨(self)  f¨(each)  f⍤r(rank)    \x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m                   f.g inner (A +.× B)   ∘.g(o.g) outer   f∘g(beside)   ←(<-) assign  \x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m \x1b[1mTrains & Dfns\x1b[0m     (f g) atop   (f g h) fork   (A g h) A-train   mean ← (+/ ÷ ≢)      \x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m                   { ⍵(w)  ⍺(a)  ∇(rec)  cond : expr ⋄ ... }   fact ← {⍵≤1:1 ⋄ ⍵×∇⍵-1}\x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m \x1b[1mREPL Keys\x1b[0m         \x1b[33mTab\x1b[0m convert ASCII→glyph  \x1b[33mSpace\x1b[0m auto-glyph (]autoconv)  \x1b[33m↑/↓\x1b[0m history   \x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m                   \x1b[33mCtrl+?\x1b[0m / \x1b[33mF1\x1b[0m / \x1b[33m]help\x1b[0m refcard  \x1b[33m]ct ]bignum ]fast ]strict-fp ]io ]stats\x1b[0m \x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m╰──────────────────────────────────────────────────────────────────────────────────────╯\x1b[0m\n",
-      out);
+  static const char *const rows[] = {
+    " \x1b[1mScalar & Logic\x1b[0m    +  -  ×(*)  ÷(%)  ⋆(**)  ⍟(ln)  ⌊(min)  ⌈(max)  |(abs/mod)",
+    "                   <  ≤(<=)  =  ≥(>=)  >  ≠(!=)  ∧(and)  ∨(or)  ~(not)  ¯(neg lit)",
+    " \x1b[1mStructural\x1b[0m        ⍴(rho) shape/reshape  ⍳(iota) range/index-of  , cat  ⍪(table) cat1",
+    "                   ⍉(tr)  ⌽(rev)  ⊖(rev1)  ≢(tally)  ↑(take)  ↓(drop)  ∊(in/enlist)",
+    "                   ⊃(first/disclose)  ⊂(box)  ≡(match/depth)  ⍬(zilde)  ⍋/⍒ grade",
+    " \x1b[1mTypes & SysVars\x1b[0m   BIT I8..I64 F64 C128(3J4) CHAR('s') BIG BIGF BOX  ⎕IO←0  ⎕CT←1e¯14",
+    " \x1b[1mOperators\x1b[0m         f/ f⌿ reduce  f\\ f⍀ scan  M/Y compress  f⍨(self)  f¨(each)  f⍤r",
+    "                   f.g inner (A +.× B)   ∘.g(o.g) outer   f∘g(beside)   ←(<-) assign",
+    " \x1b[1mTrains & Dfns\x1b[0m     (f g) atop   (f g h) fork   (A g h) A-train   mean ← (+/ ÷ ≢)",
+    "                   { ⍵(w)  ⍺(a)  ∇(rec)  cond : expr ⋄ ... }  fact ← {⍵≤1:1 ⋄ ⍵×∇⍵-1}",
+    " \x1b[1mREPL & Bench\x1b[0m      \x1b[33mTab\x1b[0m ASCII→glyph  \x1b[33mSpace\x1b[0m auto-glyph (]autoconv)  \x1b[33m]bench\x1b[0m  \x1b[33m]type\x1b[0m",
+    "                   \x1b[33mCtrl+?\x1b[0m/\x1b[33mF1\x1b[0m/\x1b[33m]help\x1b[0m  \x1b[33m]ct ]io ]bignum ]prec ]fast ]strict-fp ]idioms ]stats\x1b[0m",
+  };
+  const char *title = " AIRPL Quick Reference (Dyalog + ASCII) ";
+  size_t inner = 86;
+  DO(sizeof rows / sizeof rows[0], {
+    size_t w = utf8_vis_cols(rows[i]) + 1;
+    if (w > inner) inner = w;
+  });
+  size_t tw = utf8_vis_cols(title);
+  size_t lbar = (inner > tw) ? (inner - tw) / 2 : 0;
+  size_t rbar = (inner > tw + lbar) ? (inner - tw - lbar) : 0;
+
+  fputs("\n\x1b[1;36m╭", out);
+  DO(lbar, fputs("─", out));
+  fputs(title, out);
+  DO(rbar, fputs("─", out));
+  fputs("╮\x1b[0m\n", out);
+  DO(sizeof rows / sizeof rows[0], {
+    size_t w = utf8_vis_cols(rows[i]);
+    fputs("\x1b[1;36m│\x1b[0m", out);
+    fputs(rows[i], out);
+    DOK(p, inner - w, fputc(' ', out));
+    fputs("\x1b[1;36m│\x1b[0m\n", out);
+  });
+  fputs("\x1b[1;36m╰", out);
+  DO(inner, fputs("─", out));
+  fputs("╯\x1b[0m\n", out);
   fflush(out);
 }
 
@@ -304,11 +368,12 @@ static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
     }
   } else {
     int n = snprintf(left_plain, sizeof left_plain,
-                     "%s · ⎕IO←%d · ⎕CT←%.0e · %s · big:%s",
+                     "%s · ⎕IO←%d · ⎕CT←%.0e · %s(%s) · big:%s",
                      ctx->fast_math ? "fast" : (ctx->strict_fp_fold ? "strict-fp" : "dyalog"),
                      ctx->io,
                      ctx->ct,
                      ctx->use_jit ? "jit" : "ref",
+                     repl_simd_tag(),
                      ctx->auto_bignum ? "on" : "off");
     (void)autoconv;
     if (n > 0) {
@@ -363,8 +428,9 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
   size_t hist_len = 0;
   bool autoconv = true;
 
-  fputs("\x1b[1;36mAIRPL\x1b[0m \x1b[2m(Dyalog-referenced APL + trains + V128 AIR JIT · type ASCII or UTF-8 · Ctrl+? help)\x1b[0m\n",
-        stdout);
+  fprintf(stdout,
+          "\x1b[1;36mAIRPL\x1b[0m \x1b[2m(Dyalog-referenced APL + trains + %s AIR_SVEC JIT + 44 idioms · Ctrl+? help)\x1b[0m\n",
+          repl_simd_tag());
   fflush(stdout);
 
   char buf[REPL_LINE_CAP];
@@ -398,13 +464,7 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
         submit = true;
         break;
       } else if (ch == 31) { /* Ctrl+? (POSIX Ctrl+_/Ctrl+? = 0x1F) */
-        fputs("\r\n\x1b[2K", stdout);
-        apl_print_refcard(stdout);
-        fputs("\x1b[2mPress any key to return...\x1b[0m", stdout);
-        fflush(stdout);
-        unsigned char dummy = 0;
-        (void)read(STDIN_FILENO, &dummy, 1);
-        fputs("\r\x1b[2K", stdout);
+        repl_show_refcard();
       } else if (ch == 9) { /* Tab: convert ASCII token to top fuzzy/prefix APL glyph */
         size_t ts = 0;
         size_t tlen = active_ascii_token(buf, cur, &ts);
@@ -468,24 +528,11 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
         unsigned char s1 = 0;
         if (read(STDIN_FILENO, &s1, 1) == 1) {
           if (s1 == '?') { /* Alt+? -> refcard */
-            fputs("\r\n\x1b[2K", stdout);
-            apl_print_refcard(stdout);
-            fputs("\x1b[2mPress any key to return...\x1b[0m", stdout);
-            fflush(stdout);
-            unsigned char dummy = 0;
-            (void)read(STDIN_FILENO, &dummy, 1);
-            fputs("\r\x1b[2K", stdout);
+            repl_show_refcard();
           } else if (s1 == 'O') {
             unsigned char s2 = 0;
-            if (read(STDIN_FILENO, &s2, 1) == 1 && s2 == 'P') { /* F1 */
-              fputs("\r\n\x1b[2K", stdout);
-              apl_print_refcard(stdout);
-              fputs("\x1b[2mPress any key to return...\x1b[0m", stdout);
-              fflush(stdout);
-              unsigned char dummy = 0;
-              (void)read(STDIN_FILENO, &dummy, 1);
-              fputs("\r\x1b[2K", stdout);
-            }
+            if (read(STDIN_FILENO, &s2, 1) == 1 && s2 == 'P') /* F1 */
+              repl_show_refcard();
           } else if (s1 == '[') {
             unsigned char s2 = 0;
             if (read(STDIN_FILENO, &s2, 1) == 1) {
