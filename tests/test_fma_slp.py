@@ -76,14 +76,76 @@ static int check{n}(void) {{
 """
 
 
+def check_typed(work, cc):
+    # For featureless output, NEON supports both modes; SSE2 only supports
+    # separately rounded mul+add. Neither RV64GC nor NEON has the 256-bit form.
+    text = work / "typed.air"
+    def source(width, mode):
+        return f"""fn packed u64 u64 u64 u64
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = arg u64 0 0 0 0 2
+3 = v128_fma_accum_mem u64 0 1 2 {width} {mode}
+ret 3
+"""
+    for width, mode in ((1, 0), (4, 2)):
+        text.write_text(source(width, mode))
+        assert sp.run([AIR, "check", text], capture_output=True, timeout=30).returncode
+    assembly = {"aarch64": [".text"], "x64-sysv": [".text"]}
+    for width in (4, 8):
+        for mode in (0, 1, 32, 33):
+            text.write_text(source(width, mode))
+            run(AIR, "check", text)
+            for target in ("aarch64", "rv64", "x64-sysv"):
+                out = work / f"{target}-{width}-{mode}.bin"
+                p = sp.run([AIR, "emit", target, text, out], capture_output=True, timeout=30)
+                accepted = mode < 32 and (target == "aarch64" or (target == "x64-sysv" and mode == 1))
+                if not accepted:
+                    assert p.returncode and not out.exists() and b"unsupported on target" in p.stderr, (target, width, mode, p.stderr)
+                    continue
+                assert p.returncode == 0 and out.stat().st_size, (target, width, mode, p.stderr)
+                symbol = f"{'split' if mode else 'fused'}{width}"
+                assembly[target] += [".p2align 2", f".globl {symbol}", f"{symbol}:", f'.incbin "{out}"']
+                if target == "aarch64":
+                    code = out.read_bytes()
+                    assert len(code) % 4 == 0
+                    # Decode vector opcodes/arrangements but ignore register allocation.
+                    words = [int.from_bytes(code[i:i+4], "little") & 0xFFE0FC00 for i in range(0, len(code), 4)]
+                    size = (width == 8) << 22
+                    ops = [words.count(op | size) for op in (0x4E20CC00, 0x6E20DC00, 0x4E20D400)]
+                    assert ops == ([1, 0, 0] if not mode else [0, 1, 1]), (width, mode, ops)
+
+    # The same oracle runs natively for baseline SSE2 split rounding and
+    # under QEMU for NEON. NEON admission and shape above do not depend on
+    # cross-tool availability.
+    oracle = Path(__file__).with_name("packed_fma_oracle.c").resolve()
+    for target, asm in assembly.items():
+        cross = target == "aarch64"
+        compiler = shutil.which("aarch64-linux-gnu-gcc") if cross else cc
+        runner = shutil.which("qemu-aarch64") if cross else None
+        if cross and (not compiler or not runner or not Path(run(compiler, "-print-file-name=libm.a").strip()).is_file()):
+            print("AArch64 typed opcode matrix passed; execution not run (cross GCC/QEMU/static libm unavailable)")
+            continue
+        harness = work / f"{target}.S"
+        harness.write_text("\n".join(asm) + "\n")
+        for width in (4, 8):
+            exe = work / f"{target}-{width}.exe"
+            run(compiler, "-O2", "-frounding-math", "-ffp-contract=off", "-fno-builtin",
+                "-Wl,-z,noexecstack", *(["-static", "-DHAS_FUSED"] if cross else []),
+                f"-DLANE_BYTES={width}", harness, oracle, "-lm", "-o", exe)
+            run(*([runner] if cross else []), exe)
+        print(f"{target}: packed typed F32/F64 results, sticky flags, overlapping inputs and returned pointer")
+
+
 def main():
     cc,objdump=shutil.which("gcc"),shutil.which("objdump")
     if not cc or not objdump:
         return 77
     with tempfile.TemporaryDirectory(prefix="air-fma-slp-") as tmp:
         work=Path(tmp)
-        f,obj,oracle,exe,text,bin=(work/name for name in
-            ("expr.c","expr.o","oracle.c","test","typed.air","typed.bin"))
+        check_typed(work, cc)
+        f,obj,oracle,exe=(work/name for name in ("expr.c","expr.o","oracle.c","test"))
         kinds=("packed","independent","overlap","reverse","volatile")
         f.write_text("\n".join(function(ty,n,kind) for ty,n in (("float",4),("double",2))
                                for kind in kinds)+"\n")
@@ -129,21 +191,6 @@ int main(void) {
             rc=sp.run([exe],timeout=30).returncode
             if rc==77:return rc
             assert rc==0,(extra,rc)
-        sample="""fn packed u64 u64 u64 u64
-block 0
-0 = arg u64 0 0 0 0 0
-1 = arg u64 0 0 0 0 1
-2 = arg u64 0 0 0 0 2
-3 = v128_fma_accum_mem u64 0 1 2 4 0
-ret 3
-"""
-        text.write_text(sample)
-        run(AIR,"check",text)
-        for t in ("aarch64","rv64","x64-sysv"):
-            p=sp.run([AIR,"emit",t,text,bin],capture_output=True,timeout=30)
-            assert p.returncode and not bin.exists(),(t,p.stderr)
-        text.write_text(sample.replace(" 0 1 2 4 0"," 0 1 2 1 0"))
-        assert sp.run([AIR,"check",text],capture_output=True,timeout=30).returncode
     print("x64: packed VFMADD231PS/PD, typed gate, scalar declines, lane results and sticky flags")
     return 0
 
