@@ -1868,6 +1868,13 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
                                                      : air_unroll_caps_t1();
     tier_unroll_function(te, &f, &pre_stats, NULL, NULL, &t1_caps,
                          pre_stats.vectorized_loops ? NULL : &pgo_orig_map);
+    /* Straight-line 2xF64 / 4xF32 SLP has a sub-microsecond fast-reject when
+     * no float stores exist and rewrites in-place for HolyC F64/F32 math. */
+    if (te->vectorize_loops >= 0 &&
+        tier_slp_f32_function(te, &f, &pre_stats, NULL, NULL) > 0) {
+      free(pgo_orig_map);
+      pgo_orig_map = NULL;
+    }
   }
 
   if (ok && te->enable_live_pgo >= 0 && !pre_stats.vectorized_loops && f.nb > 0) {
