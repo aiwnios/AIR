@@ -712,7 +712,7 @@ static int x64_global_block_supported(const AirFunction *f,unsigned k) {
 static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout *L,
                                const int *gp,int ng,const int *xp,int nx,
                                const int *cs,int nc,
-                               int leaf_vars, unsigned *leaf_reserved, unsigned incoming,
+                               int fixed_homes, unsigned *leaf_reserved, unsigned incoming,
                                unsigned char **regions) {
   if (AIR_X64_WIN64 || !f->nv || f->nv>131072 || !f->nb || f->nb>AIR_MAX_BLOCKS ||
       f->sysv_ret_abi || L->opaque_asm || f->npins || f->x64_gnu_setjmp || f->has_setjmp || f->is_vararg) return 0;
@@ -766,8 +766,8 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
      * variable maps as well, so a failed scan leaves classic homes intact. */
     int homes[256], slots[256];
     uint64_t active[64];
-    int use_classic_holes = !region && !leaf_vars && f->nvars && f->nvars <= 64 && f->nb <= 64 && a->var_slots;
-    int use_wide_holes = !use_classic_holes && !leaf_vars && f->nvars && f->nvars <= 256 && f->nb <= 512 && a->var_slots;
+    int use_classic_holes = !region && !fixed_homes && f->nvars && f->nvars <= 64 && f->nb <= 64 && a->var_slots;
+    int use_wide_holes = !use_classic_holes && !fixed_homes && f->nvars && f->nvars <= 256 && f->nb <= 512 && a->var_slots;
     int wide_changed = 0;
     size_t var_bytes = (size_t)f->nvars * sizeof *homes;
     if (use_classic_holes) {

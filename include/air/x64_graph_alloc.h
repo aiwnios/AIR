@@ -131,7 +131,7 @@ static int x64g_adj_has(const X64GNode *n, int to) {
 }
 
 static int x64g_adj_add(X64GNodes *g, X64GNode *n, int to) {
-  /* Callers insert only new edges. No per-node forced-spill cutoff. */
+  /* Multi-segment callers compact repeated edges before contraction. */
   if (!n->adj) {
     if (n->nadj < X64G_ADJ_INLINE) {
       n->adj_inline[n->nadj++] = to;
@@ -290,9 +290,8 @@ static int x64g_sweep(X64GNodes *g, X64GSeg *segs, unsigned nsegs) {
     for (int a = head; a >= 0; a = next[a]) {
       if (g->n[segs[a].node].cls != cls) continue;
       X64GNode *nu = &g->n[segs[s].node], *na = &g->n[segs[a].node];
-      /* One interval per original node, hence each overlap occurs once.
-       * Bound the whole graph, not the degree of a long but cheap live
-       * range. Decline transactionally rather than dropping a conflict. */
+      /* Charge every overlap, even when two SSA values also interfere
+       * in other blocks. The sparse caller deduplicates before coloring. */
       if (++edges > X64G_EDGE_BUDGET || !x64g_adj_add(g, nu, segs[a].node) ||
           !x64g_adj_add(g, na, segs[s].node)) {
         ok = 0;

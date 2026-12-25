@@ -3525,7 +3525,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                                               word(&s,v->type),v->virtual_local,
                                               v->type.bits,!!(v->type.flags&CIR_UNSIGNED)};
         }
+        const char *alloc=getenv("AIR_CROSS_SSA_ALLOC");
         request=(AirCrossRequest){.source=sources,.count=s.f.nvars,
+                                  .allocate=alloc&&!strcmp(alloc,"1"),
                                   .gvn=options->dom_gvn,.pre=options->simple_pre};
       }
     }
@@ -3535,6 +3537,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       fprintf(stderr,"cross %s applied=%d locals=%u phis=%u inputs=%u gvn=%u pre=%u splits=%u\n",
               s.src->name,request.applied,request.promoted,request.phis,request.inputs,
               request.reused,request.partial,request.splits);
+    if(sources&&request.allocate&&getenv("AIR_CROSS_SSA_TRACE"))
+      fprintf(stderr,"cross-alloc %s allocated=%d trivial=%u ranges=%u residents=%u merged=%u stack=%u copies=%u\n",
+              s.src->name,request.allocated,request.trivial,request.ranges,request.residents,
+              request.merged,request.stack,request.copies);
     free(sources);
     if(!compiled){
       air_pgo_hints_free(&pgo_hints);

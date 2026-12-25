@@ -1398,7 +1398,8 @@ static inline int x64_verify_allocation(const AirFunction *f,
                                         const X64Layout *L);
 
 static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
-                              X64Layout *L, X64ArgScratch *scratch, int classic) {
+                              X64Layout *L, X64ArgScratch *scratch, int classic,
+                              const int *assigned, unsigned nassigned) {
   air_allocation_segments_dispose(a);
   L->n_multi_addresses=0;
   memset(L, 0, sizeof *L);
@@ -1519,18 +1520,32 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
      keep the existing hottest-first callee-saved assignment. */
   int homes[AIR_COPY_SLOTS];
   unsigned used = UINT32_MAX, leaf_reserved = 0;
-  int leaf_vars = x64_leaf_var_homes(f, a, L, incoming_gpr_mask, homes, &used, &leaf_reserved);
+  int leaf_vars = !assigned && x64_leaf_var_homes(f, a, L, incoming_gpr_mask, homes, &used, &leaf_reserved);
+  /* The SSA solver owns this location prefix. Its registers must be
+   * absent from both local palettes and from frame/variable promotion.
+   * In particular, a spilled XMM interval crossing a call must not be
+   * independently re-promoted by the ordinary hot-variable heuristic. */
+  unsigned assigned_xmm = 0;
+  if (assigned) {
+    if (L->abi.explicit_profile || nassigned > f->nvars) return 0;
+    for (unsigned i = 0; i < nassigned; i++) {
+      int r = assigned[i];
+      if (r < 0) continue;
+      if (air_is_xmm_type(f->vars[i].type)) assigned_xmm |= 1u << r;
+      else a->saved_gprs |= (uint16_t)(1u << r);
+    }
+  }
   int avail_cs[AIR_X64_MAX_ABI_GPRS], n_cs = 0;
   /* The view may name more callee-saved registers than the native descriptor
    * (up to AIR_X64_MAX_ABI_GPRS); the array matches the view capacity. */
   for (unsigned i = 0; i < L->abi.n_callee_gprs && n_cs < AIR_X64_MAX_ABI_GPRS; i++) {
     int r = L->abi.callee_gprs[i];
-    if (!f->x64_gnu_setjmp && !(L->pinned_mask & (1u << (unsigned)r)) &&
+    if (!f->x64_gnu_setjmp && !((L->pinned_mask | a->saved_gprs) & (1u << (unsigned)r)) &&
         (unsigned)r != L->tmp0 && (unsigned)r != L->tmp1 && (unsigned)r != L->tmp2)
       avail_cs[n_cs++] = r;
   }
   for (unsigned v = 0; v < f->nvars; v++) {
-    a->var_reg[v] = leaf_vars ? homes[v] : -1;
+    a->var_reg[v] = v < nassigned ? assigned[v] : leaf_vars ? homes[v] : -1;
     a->var_slot[v] = -1;
   }
   air_plan_native_operands(f, a, 1);
@@ -1565,7 +1580,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       for (int i = 0; i < 10; i++) {
         int r = sysv_xmm_vars[i];
         if ((unsigned)r != x64_xmm_tmp0 && (unsigned)r != x64_xmm_tmp1 &&
-            !(incoming_xmm_mask & (1u << (unsigned)r)))
+            !((incoming_xmm_mask | assigned_xmm) & (1u << (unsigned)r)))
           avail_xmm_vars[n_xmm_vars++] = r;
       }
     }
@@ -1592,7 +1607,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   for (int c = 0; c < n_cs; c++) {
     int best = -1;
     unsigned best_uses = 0;
-    for (unsigned v = 0; v < f->nvars; v++) {
+    for (unsigned v = nassigned; v < f->nvars; v++) {
       if (a->var_reg[v] >= 0 || air_is_xmm_type(f->vars[v].type) ||
           (leaf_vars && !(used & (1u << v)))) continue;
       unsigned count = leaf_vars ? loop_uses[v] : weighted ?
@@ -1607,7 +1622,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     int best_unweighted = -1;
     unsigned best_unweighted_uses = 0;
     if (weighted && f->x64_opt_stats) {
-      for (unsigned v = 0; v < f->nvars; v++) {
+      for (unsigned v = nassigned; v < f->nvars; v++) {
         if (a->var_reg[v] >= 0 || air_is_xmm_type(f->vars[v].type)) continue;
         if (f->vars[v].uses > best_unweighted_uses) {
           best_unweighted_uses = f->vars[v].uses;
@@ -1648,16 +1663,16 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
    * even when the segmented sweep only handles part of the function. */
   if (((f->x64_opt_flags & AIR_X64_OPT_VAR_HOME_REUSE) ||
        ((f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) &&
-        (f->nb > 64 || f->nvars > 64))) && !classic && !leaf_vars)
+        (f->nb > 64 || f->nvars > 64))) && !classic && !leaf_vars && !assigned)
     x64vh_reuse_checked(f, a, L, (f->x64_select & AIR_X64_SELECT_LABEL_MASK)
                               ? &block_entry_labels : NULL);
   /* Promote hottest AIR_F64 AirVars to XMM registers (callee-saved xmm6..15 on
    * Win64; caller-saved xmm4..13 in call-free SysV functions). */
-  uint16_t xmm_var_mask = 0;
+  uint16_t xmm_var_mask = (uint16_t)assigned_xmm;
   for (int c = 0; c < n_xmm_vars; c++) {
     int best = -1;
     unsigned best_uses = 0;
-    for (unsigned v = 0; v < f->nvars; v++) {
+    for (unsigned v = nassigned; v < f->nvars; v++) {
       if (a->var_reg[v] >= 0 || !air_is_xmm_type(f->vars[v].type) ||
           (leaf_vars && !(used & (1u << v)))) continue;
       unsigned count = weighted ? (unsigned)a->var_slot[v] : f->vars[v].uses;
@@ -1753,9 +1768,9 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   unsigned char *regions=NULL;
   int global_alloc = (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) != 0 &&
       x64_global_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
-                          cs_ssa, n_cs_ssa, leaf_vars, &leaf_reserved, incoming_gpr_mask, &regions);
+                          cs_ssa, n_cs_ssa, leaf_vars || assigned, &leaf_reserved, incoming_gpr_mask, &regions);
   if (global_alloc) {
-    if (!regions) x64_plan_join_moves(f,a,L);
+    if (!regions && !assigned) x64_plan_join_moves(f,a,L);
     x64_bind_slot_results(f, a, L, leaf_reserved);
   }
 
@@ -2549,7 +2564,7 @@ static inline int x64_verify_allocation(const AirFunction *f,
 
 static inline int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
                                          X64Layout *L, X64ArgScratch *scratch) {
-  return x64_allocate_mode(f,a,L,scratch,0);
+  return x64_allocate_mode(f,a,L,scratch,0,NULL,0);
 }
 
 static inline int x64_allocate(const AirFunction *f, AirAllocation *a, X64Layout *L) {

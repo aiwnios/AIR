@@ -590,11 +590,12 @@ static void x64_bind_slot_reads(const AirFunction *f, AirAllocation *a,
   for (unsigned k = 0; k < f->nb; k++) {
     if (region && !region[k]) continue;
     const AirBlock *b = &f->block[k];
-    unsigned write[2][16];
+    unsigned write[2][16], call = UINT_MAX;
     memset(write, 0xff, sizeof write);
     for (unsigned i = b->end; i-- > b->start;) {
       const AirValue *v = &f->v[i];
       int r, xmm = 0;
+      if (v->op == AIR_CALL || v->op == AIR_BOUNDS_CHECK) call = i;
       if (v->op == AIR_VSET || v->op == AIR_VGET) {
         AirType type = f->vars[v->imm].type;
         if (v->op == AIR_VGET && v->type != type) continue;
@@ -604,7 +605,9 @@ static void x64_bind_slot_reads(const AirFunction *f, AirAllocation *a,
         if (v->op == AIR_LOAD && air_is_xmm_type(v->type)) continue;
         r = x64_promoted_frame_reg(f, l, v->a);
       } else continue;
-      /* SysV XMM variable homes are reserved only in call-free functions. */
+      /* A phi can die at a VGET whose local snapshot outlives a call.
+       * Keep that snapshot in the ordinary split/spill allocator. */
+      if (xmm && a->last[i] > call) continue;
       if (r < 0 || (!xmm && !(stable & (1u << r)))) continue;
       if (v->op == AIR_VSET || v->op == AIR_STORE) {
         write[xmm][r] = i;

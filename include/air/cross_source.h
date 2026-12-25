@@ -14,6 +14,8 @@ typedef struct {
   int gvn, pre;
   unsigned promoted, phis, inputs, reused, partial, splits;
   int applied;
+  int allocate, allocated;
+  unsigned trivial, ranges, residents, merged, stack, copies;
 } AirCrossRequest;
 
 int air_compile_cross(AirFunction *, AirMachineCode *, AirRelocs *,
