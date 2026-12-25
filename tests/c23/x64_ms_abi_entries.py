@@ -272,8 +272,17 @@ def main():
         test_lowered_helpers(air,gcc,d,probe)
         for source,label in NEG:
             unit.write_text(source)
-            bad=sp.run([air,'-std=gnu11','-O2','-c',unit,'-o',obj],capture_output=True,text=True)
-            assert bad.returncode!=0 and label in bad.stderr,(source,label,bad.stderr)
+            invalid=d/'invalid.o'
+            bad=sp.run([air,'-std=gnu11','-O2','-c',unit,'-o',invalid],capture_output=True,text=True)
+            assert bad.returncode!=0 and label in bad.stderr and not invalid.exists(),(source,label,bad.stderr)
+        # Skipping redundant IR shape verification must not turn a native
+        # entry-contract error into an object (or even textual assembly).
+        unit.write_text('__attribute__((ms_abi)) void *f(void){return __builtin_return_address(0);}')
+        for opt in ('--air-skip-verify','--air-verify'):
+            for mode in ('--emit-air-obj','--emit-air-asm'):
+                bad=sp.run([air.with_name('airc23-fe'),'-O2',opt,mode,'-o',invalid,unit],
+                           capture_output=True,text=True)
+                assert bad.returncode and 'return-address' in bad.stderr and not invalid.exists(),(opt,mode,bad.stderr)
         print(outputs[0].decode().strip(),f'({len(NEG)} rejected cases)')
         unit.write_text(GPR_UNIT);host.write_text(GPR_HOST)
         gpr_outputs=[]
@@ -294,9 +303,9 @@ def main():
         assert len(set(gpr_outputs))==1,gpr_outputs
         for source,label in GPR_NEG:
             unit.write_text(source)
-            bad=sp.run([air,'-std=gnu11','-O2','-mgeneral-regs-only','-c',unit,'-o',obj],
+            bad=sp.run([air,'-std=gnu11','-O2','-mgeneral-regs-only','-c',unit,'-o',invalid],
                        capture_output=True,text=True)
-            assert bad.returncode!=0 and label in bad.stderr,(source,label,bad.stderr)
+            assert bad.returncode!=0 and label in bad.stderr and not invalid.exists(),(source,label,bad.stderr)
         print(gpr_outputs[0].decode().strip(),f'({len(GPR_NEG)} rejected cases)')
     return 0
 

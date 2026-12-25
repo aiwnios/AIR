@@ -258,6 +258,16 @@ def main():
                           capture_output=True,text=True,timeout=30)
             assert result.returncode and diag in result.stderr, (i,result.stderr)
             assert not (p/'invalid.o').exists()
+        # The VLA is independently valid; only combining it with a GNU
+        # capture in the same function is outside the native contract.
+        # Declaring the VLA after the capture also must not bypass the check.
+        unit=p/'after.c'; out=p/'after.o'
+        unit.write_text('int f(long *p,int n){ if (__builtin_setjmp(p)) return 1; char a[n]; a[0]=2; return a[0]; }')
+        fe=pathlib.Path(air).with_name('airc23-fe')
+        for opt in ('--air-skip-verify','--air-verify'):
+            for mode in ('--emit-air-obj','--emit-air-asm'):
+                r=sp.run([fe,'-O2',opt,mode,'-o',out,unit],capture_output=True,text=True)
+                assert r.returncode and 'with a VLA' in r.stderr and not out.exists(),(opt,mode,r.stderr)
     return 0
 
 if __name__ == '__main__':
