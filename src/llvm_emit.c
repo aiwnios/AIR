@@ -180,9 +180,39 @@ static int llvm_c_signed(AirLlvmCType t) {
          t == AIR_LLVM_C_I32 || t == AIR_LLVM_C_I64;
 }
 static int llvm_c_fp(AirLlvmCType t) {
+  if(air_lc_tag(t)==AIR_LC_PIECE){unsigned q=air_lc_piece(t,0);return q>=AIR_LC_V16I8?AIR_ARG_XMM128:q>=AIR_LC_FLOAT?AIR_ARG_F64:0;}
   return t == AIR_LLVM_C_F32 || t == AIR_LLVM_C_F64;
 }
+static int llvm_c_byval(AirLlvmCType t){return t==AIR_LLVM_C_BYVAL16||t==AIR_LLVM_C_I128_STACK||air_lc_tag(t)==AIR_LC_BYVAL;}
+static unsigned llvm_c_mem_size(AirLlvmCType t){return t==AIR_LLVM_C_BYVAL16||t==AIR_LLVM_C_I128_STACK?16:air_lc_size(t);}
+static unsigned llvm_c_mem_align(AirLlvmCType t){return t==AIR_LLVM_C_BYVAL16?8:t==AIR_LLVM_C_I128_STACK?16:air_lc_align(t);}
+static const char *llvm_c_piece_name(unsigned p){
+  static const char *const names[]={NULL,"i8","i16","i24","i32","i40","i48","i56","i64","ptr","float","double","<2 x float>","<16 x i8>","<8 x i16>","<4 x i32>","<2 x i64>","<4 x float>","<2 x double>"};
+  return p<sizeof names/sizeof *names?names[p]:NULL;
+}
+static int llvm_c_reg_valid(AirLlvmCType t){
+  unsigned n=air_lc_size(t),a=air_lc_align(t),p=air_lc_piece(t,0),q=air_lc_piece(t,1);
+  if(!n||n>16||!a||a>16||(a&(a-1))||!llvm_c_piece_name(p)||t!=air_lc_reg(n,a,p,q))return 0;
+  if(p>=AIR_LC_V16I8)return n==16&&!q;
+  return a<=8&&air_lc_piece_size(p)<=n&&((n<=8&&!q)||
+    (n>8&&q<AIR_LC_V16I8&&llvm_c_piece_name(q)&&air_lc_piece_size(q)<=n-8));
+}
+static int llvm_c_mem_valid(AirLlvmCType t){
+  unsigned n=llvm_c_mem_size(t),a=llvm_c_mem_align(t);
+  return n&&n<=AIR_SMALL_COPY_MAX&&a&&a<=16&&!(a&(a-1));
+}
 const char *air_llvm_c_type_name(AirLlvmCType t) {
+  unsigned tag=air_lc_tag(t);
+  if(tag==AIR_LC_REG){
+    if(!llvm_c_reg_valid(t))return NULL;
+    unsigned p=air_lc_piece(t,0),q=air_lc_piece(t,1);
+    if(!q)return llvm_c_piece_name(p);
+    static _Thread_local char aggregate[80];
+    snprintf(aggregate,sizeof aggregate,"{ %s, %s }",llvm_c_piece_name(p),llvm_c_piece_name(q));
+    return aggregate;
+  }
+  if(tag==AIR_LC_MEM||tag==AIR_LC_BYVAL||tag==AIR_LC_SRET)return llvm_c_mem_valid(t)?"ptr":NULL;
+  if(tag==AIR_LC_PIECE)return t==(AirLlvmCType)(AIR_LC_PIECE|air_lc_piece(t,0))?llvm_c_piece_name(air_lc_piece(t,0)):NULL;
   switch (t) {
   case AIR_LLVM_C_VOID: return "void";
   case AIR_LLVM_C_BOOL: return "i1";
@@ -193,7 +223,9 @@ const char *air_llvm_c_type_name(AirLlvmCType t) {
   case AIR_LLVM_C_PTR: return "ptr";
   case AIR_LLVM_C_F32: return "float";
   case AIR_LLVM_C_F64: return "double";
+  case AIR_LLVM_C_I128:case AIR_LLVM_C_U128:
   case AIR_LLVM_C_PAIR: return "{ i64, i64 }";
+  case AIR_LLVM_C_I128_STACK:return "ptr";
   case AIR_LLVM_C_I64_I32: return "{ i64, i32 }";
   case AIR_LLVM_C_PTR_I32: return "{ ptr, i32 }";
   case AIR_LLVM_C_BYVAL16: return "ptr";
@@ -201,7 +233,14 @@ const char *air_llvm_c_type_name(AirLlvmCType t) {
   }
 }
 const char *air_llvm_c_ext_attr(AirLlvmCType t) {
+  if(t==AIR_LLVM_C_I128_STACK)return "byval(i128) align 16";
   if(t==AIR_LLVM_C_BYVAL16)return "byval([16 x i8]) align 8";
+  if(air_lc_tag(t)==AIR_LC_BYVAL||air_lc_tag(t)==AIR_LC_SRET){
+    static _Thread_local char attr[80];unsigned a=llvm_c_mem_align(t);
+    if(air_lc_tag(t)==AIR_LC_BYVAL&&a<8)a=8;
+    snprintf(attr,sizeof attr,"%s([%u x i8]) align %u",air_lc_tag(t)==AIR_LC_BYVAL?"byval":"sret",llvm_c_mem_size(t),a);
+    return attr;
+  }
   unsigned n = llvm_c_int_bits(t);
   return n && n < 32 ? (llvm_c_signed(t) ? "signext" : "zeroext") : "";
 }
@@ -225,52 +264,78 @@ int air_llvm_c_promoted_vararg(AirLlvmCType t) {
          t == AIR_LLVM_C_PTR || t == AIR_LLVM_C_F64;
 }
 int air_llvm_c_is_aggregate(AirLlvmCType t) {
-  return t==AIR_LLVM_C_PAIR||t==AIR_LLVM_C_I64_I32||t==AIR_LLVM_C_PTR_I32;
+  return t==AIR_LLVM_C_PAIR||t==AIR_LLVM_C_I64_I32||t==AIR_LLVM_C_PTR_I32||air_lc_tag(t)==AIR_LC_REG||air_lc_tag(t)==AIR_LC_MEM;
 }
+int air_llvm_c_is_i128(AirLlvmCType t){return t==AIR_LLVM_C_I128||t==AIR_LLVM_C_U128;}
+static int llvm_c_address_return(AirLlvmCType t){return air_llvm_c_is_aggregate(t)||air_llvm_c_is_i128(t);}
 static AirLlvmCType llvm_c_piece(AirLlvmCType t,unsigned lane) {
-  return lane?(t==AIR_LLVM_C_PAIR?AIR_LLVM_C_U64:AIR_LLVM_C_U32):
+  if(air_lc_tag(t)==AIR_LC_REG)return (AirLlvmCType)(AIR_LC_PIECE|air_lc_piece(t,lane));
+  return lane?((t==AIR_LLVM_C_PAIR||air_llvm_c_is_i128(t))?AIR_LLVM_C_U64:AIR_LLVM_C_U32):
     (t==AIR_LLVM_C_PTR_I32?AIR_LLVM_C_PTR:AIR_LLVM_C_U64);
+}
+static unsigned llvm_c_pieces(AirLlvmCType t){return air_lc_tag(t)==AIR_LC_REG?(air_lc_piece(t,1)?2:1):2;}
+static unsigned llvm_c_ret_abi(AirLlvmCType t){
+  if(air_lc_tag(t)==AIR_LC_REG){
+    unsigned p=air_lc_piece(t,0),q=air_lc_piece(t,1);
+    return p>=AIR_LC_V16I8?AIR_ABI_SSE128:air_lc_piece_class(p)|(air_lc_piece_class(q)<<2);
+  }
+  return llvm_c_address_return(t)?AIR_ABI_INTEGER|(AIR_ABI_INTEGER<<2):0;
 }
 int air_llvm_c_flatten_signature(const AirLlvmCSignature *s,
     AirLlvmCSignature *flat,AirLlvmCType params[64]) {
   if(!s||!flat||!params||s->argc>64||(s->argc&&!s->params)||
-     !air_llvm_c_type_name(s->result)||s->result==AIR_LLVM_C_BYVAL16||
-     (s->variadic!=0&&s->variadic!=1)||s->fixed_argc>s->argc||
-     (!s->variadic&&s->fixed_argc)||
-     ((s->variadic||s->returns_twice)&&air_llvm_c_is_aggregate(s->result))||
+     !air_llvm_c_type_name(s->result)||llvm_c_byval(s->result)||air_lc_tag(s->result)==AIR_LC_SRET||air_lc_tag(s->result)==AIR_LC_PIECE||
+     (s->variadic!=0&&s->variadic!=1)||s->fixed_argc>s->argc||(!s->variadic&&s->fixed_argc)||
+     ((s->variadic||s->returns_twice)&&llvm_c_address_return(s->result))||
      (s->returns_twice!=0&&s->returns_twice!=1)||(s->returns_twice&&s->variadic))return 0;
-  unsigned gp=0,n=0;
+  unsigned gp=0,sse=0,n=0;AirLlvmCType result=s->result;
+  if(air_lc_tag(result)==AIR_LC_MEM){
+    params[n++]=air_lc_memory(AIR_LC_SRET,air_lc_size(result),air_lc_align(result));gp++;
+    result=AIR_LLVM_C_VOID;
+  }
   for(unsigned j=0;j<s->argc;j++){
     AirLlvmCType t=s->params[j];
-    if(!air_llvm_c_type_name(t)||t==AIR_LLVM_C_VOID||t==AIR_LLVM_C_BYVAL16)return 0;
-    if(air_llvm_c_is_aggregate(t)){
-      if(s->variadic||s->returns_twice||n==64)return 0;
-      if(gp<=4){
-        if(n>62)return 0;
-        params[n++]=llvm_c_piece(t,0);params[n++]=llvm_c_piece(t,1);gp+=2;
-      }else params[n++]=AIR_LLVM_C_BYVAL16; /* no partial GP consumption */
+    if(!air_llvm_c_type_name(t)||t==AIR_LLVM_C_VOID||llvm_c_byval(t)||air_lc_tag(t)==AIR_LC_SRET||air_lc_tag(t)==AIR_LC_PIECE||n==64)return 0;
+    if(air_llvm_c_is_i128(t)){
+      if(s->variadic||s->returns_twice)return 0;
+      if(gp<=4){if(n>62)return 0;params[n++]=AIR_LLVM_C_U64;params[n++]=AIR_LLVM_C_U64;gp+=2;}
+      else params[n++]=AIR_LLVM_C_I128_STACK; /* all-or-stack, preserve leftover GP register */
+    }else if(air_llvm_c_is_aggregate(t)){
+      if(s->variadic||s->returns_twice)return 0;
+      if(air_lc_tag(t)==AIR_LC_MEM){params[n++]=air_lc_memory(AIR_LC_BYVAL,air_lc_size(t),air_lc_align(t));continue;}
+      unsigned lanes=llvm_c_pieces(t),ng=0,ns=0;
+      for(unsigned k=0;k<lanes;k++){if(llvm_c_fp(llvm_c_piece(t,k)))ns++;else ng++;}
+      if(gp+ng<=6&&sse+ns<=8){
+        if(n+lanes>64)return 0;
+        for(unsigned k=0;k<lanes;k++)params[n++]=llvm_c_piece(t,k);
+        gp+=ng;sse+=ns;
+      }else if(air_lc_tag(t)==AIR_LC_REG){
+        unsigned a=air_lc_align(t);if(air_lc_piece(t,0)>=AIR_LC_V16I8)a=16;
+        params[n++]=air_lc_memory(AIR_LC_BYVAL,air_lc_size(t),a);
+      }else params[n++]=AIR_LLVM_C_BYVAL16;
     }else{
-      if(n==64)return 0;
       params[n++]=t;
-      if(!llvm_c_fp(t)&&gp<6)gp++;
+      if(llvm_c_fp(t)){if(sse<8)sse++;}else if(gp<6)gp++;
     }
   }
-  *flat=*s;flat->params=params;flat->argc=n;return 1;
+  *flat=*s;flat->result=result;flat->params=params;flat->argc=n;return 1;
 }
 static int llvm_c_signature_valid(const AirLlvmCSignature *s, unsigned argc) {
-  if (!s || s->argc != argc || argc > 64 || (!air_llvm_c_type_name(s->result)||s->result==AIR_LLVM_C_BYVAL16) ||
+  if (!s || s->argc != argc || argc > 64 || (!air_llvm_c_type_name(s->result)||llvm_c_byval(s->result)||air_lc_tag(s->result)==AIR_LC_SRET||air_lc_tag(s->result)==AIR_LC_PIECE||air_lc_tag(s->result)==AIR_LC_MEM) ||
       (argc && !s->params) || (s->variadic != 0 && s->variadic != 1) ||
       s->fixed_argc > argc || (!s->variadic && s->fixed_argc) ||
-      ((s->variadic||s->returns_twice)&&air_llvm_c_is_aggregate(s->result)) ||
+      ((s->variadic||s->returns_twice)&&llvm_c_address_return(s->result)) ||
       (s->returns_twice != 0 && s->returns_twice != 1) || (s->returns_twice && s->variadic))
     return 0;
   for (unsigned j = 0; j < argc; ++j)
-    if (s->params[j] == AIR_LLVM_C_VOID || ((s->returns_twice||s->variadic) && s->params[j]==AIR_LLVM_C_BYVAL16) || air_llvm_c_is_aggregate(s->params[j]) || !air_llvm_c_type_name(s->params[j]) ||
+    if (s->params[j] == AIR_LLVM_C_VOID || ((s->returns_twice||s->variadic) && (llvm_c_byval(s->params[j])||air_lc_tag(s->params[j])==AIR_LC_SRET||air_lc_tag(s->params[j])==AIR_LC_PIECE)) || llvm_c_address_return(s->params[j]) || (air_lc_tag(s->params[j])==AIR_LC_SRET&&(j||s->result!=AIR_LLVM_C_VOID)) || !air_llvm_c_type_name(s->params[j]) ||
         (s->variadic && j >= s->fixed_argc && !air_llvm_c_promoted_vararg(s->params[j])))
       return 0;
   return 1;
 }
 static int llvm_c_carrier_matches(AirLlvmCType t, AirType a) {
+  if(t==AIR_LLVM_C_I128_STACK)return air_int_width(a)==64;
+  if(air_lc_tag(t)==AIR_LC_PIECE){unsigned fp=llvm_c_fp(t);return fp==AIR_ARG_F64?a==AIR_F64:air_int_width(a)==64;}
   if (t == AIR_LLVM_C_F32) return a == AIR_F32;
   if (t == AIR_LLVM_C_F64) return a == AIR_F64;
   return a == AIR_BOOL || air_int_width(a) != 0;
@@ -288,11 +353,23 @@ static void lb_c_abi_type(AirLlvmBuf *b, AirLlvmCType t, int result) {
 static int lb_c_from_abi(AirLlvmBuf *b, unsigned dst, AirLlvmCType t,
                          AirType carrier, const char *source) {
   if (t == AIR_LLVM_C_VOID || !llvm_c_carrier_matches(t, carrier)) return 0;
-  if (llvm_c_fp(t)) {
+  if(air_lc_tag(t)==AIR_LC_PIECE){
+    unsigned p=air_lc_piece(t,0),n=air_lc_piece_size(p);const char *ty=llvm_c_piece_name(p);
+    if(p>=AIR_LC_V16I8){
+      lb_printf(b,"  %%avh%u = alloca %s, align 16\n  store %s %s, ptr %%avh%u, align 16\n  %%v%u = ptrtoint ptr %%avh%u to i64\n",dst,ty,ty,source,dst,dst,dst);
+    }else if(p==AIR_LC_PTR)lb_printf(b,"  %%v%u = ptrtoint ptr %s to i64\n",dst,source);
+    else if(p==AIR_LC_DOUBLE)lb_printf(b,"  %%v%u = select i1 true, double %s, double %s\n",dst,source,source);
+    else if(p==AIR_LC_FLOAT){
+      lb_printf(b,"  %%avl%u = bitcast float %s to i32\n  %%avw%u = zext i32 %%avl%u to i64\n  %%v%u = bitcast i64 %%avw%u to double\n",dst,source,dst,dst,dst,dst);
+    }else if(p==AIR_LC_V2F32){
+      lb_printf(b,"  %%avw%u = bitcast <2 x float> %s to i64\n  %%v%u = bitcast i64 %%avw%u to double\n",dst,source,dst,dst);
+    }else if(n==8)lb_printf(b,"  %%v%u = add i64 %s, 0\n",dst,source);
+    else lb_printf(b,"  %%v%u = zext %s %s to i64\n",dst,ty,source);
+  }else if (llvm_c_fp(t)) {
     const char *ty = air_llvm_c_type_name(t);
     lb_printf(b, "  %%v%u = select i1 true, %s %s, %s %s\n",
               dst, ty, source, ty, source);
-  } else if (t == AIR_LLVM_C_PTR || t==AIR_LLVM_C_BYVAL16) {
+  } else if (t == AIR_LLVM_C_PTR || llvm_c_byval(t)||air_lc_tag(t)==AIR_LC_SRET) {
     lb_printf(b, "  %%v%u = ptrtoint ptr %s to i64\n", dst, source);
   } else if (llvm_c_int_bits(t) == 64) {
     lb_printf(b, "  %%v%u = add i64 %s, 0\n", dst, source);
@@ -310,9 +387,22 @@ static int lb_c_from_abi(AirLlvmBuf *b, unsigned dst, AirLlvmCType t,
 static int lb_c_to_abi(AirLlvmBuf *b, char *out, size_t cap, unsigned tmp,
                        AirLlvmCType t, unsigned src, AirType carrier) {
   if (t == AIR_LLVM_C_VOID || !llvm_c_carrier_matches(t, carrier)) return 0;
-  if (llvm_c_fp(t) || llvm_c_int_bits(t) == 64) {
+  if(air_lc_tag(t)==AIR_LC_PIECE){
+    unsigned p=air_lc_piece(t,0),n=air_lc_piece_size(p);const char *ty=llvm_c_piece_name(p);
+    if(p>=AIR_LC_V16I8){
+      lb_printf(b,"  %%cavp%u = inttoptr i64 %%v%u to ptr\n  %%cab%u = load %s, ptr %%cavp%u, align 1\n",tmp,src,tmp,ty,tmp);
+    }else if(p==AIR_LC_PTR)lb_printf(b,"  %%cab%u = inttoptr i64 %%v%u to ptr\n",tmp,src);
+    else if(p==AIR_LC_DOUBLE||p==8){snprintf(out,cap,"%%v%u",src);return 1;}
+    else if(p==AIR_LC_FLOAT){
+      lb_printf(b,"  %%cavw%u = bitcast double %%v%u to i64\n  %%cavl%u = trunc i64 %%cavw%u to i32\n  %%cab%u = bitcast i32 %%cavl%u to float\n",tmp,src,tmp,tmp,tmp,tmp);
+    }else if(p==AIR_LC_V2F32){
+      lb_printf(b,"  %%cavw%u = bitcast double %%v%u to i64\n  %%cab%u = bitcast i64 %%cavw%u to <2 x float>\n",tmp,src,tmp,tmp);
+    }else if(n<8)lb_printf(b,"  %%cab%u = trunc i64 %%v%u to %s\n",tmp,src,ty);
+    else return 0;
+    snprintf(out,cap,"%%cab%u",tmp);
+  }else if (llvm_c_fp(t) || llvm_c_int_bits(t) == 64) {
     snprintf(out, cap, "%%v%u", src);
-  } else if (t == AIR_LLVM_C_PTR || t==AIR_LLVM_C_BYVAL16) {
+  } else if (t == AIR_LLVM_C_PTR || llvm_c_byval(t)||air_lc_tag(t)==AIR_LC_SRET) {
     lb_printf(b, "  %%cab%u = inttoptr i64 %%v%u to ptr\n", tmp, src);
     snprintf(out, cap, "%%cab%u", tmp);
   } else {
@@ -358,21 +448,21 @@ static const char *llvm_c_check_fn(const AirFunction *f,
     return "typed C LLVM: unsupported function symbol spelling";
   if (opts->win64_cc || opts->tls_fs_segment || opts->tls_aarch64_x28 ||
       f->has_setjmp || f->npins || f->nasms ||
-      f->x64_realign_rsp || f->sysv_ret_abi!=(air_llvm_c_is_aggregate(sig->result)?(AIR_ABI_INTEGER|(AIR_ABI_INTEGER<<2)):0))
+      f->x64_realign_rsp || f->sysv_ret_abi!=llvm_c_ret_abi(sig->result))
     return "typed C LLVM: unsupported function ABI, nonlocal, TLS or asm state";
   if (f->ret_f64 != llvm_c_fp(sig->result))
     return "typed C LLVM: result ABI disagrees with AIR";
   for (unsigned j = 0; j < f->argc; ++j) {
     AirStackArg a=f->param_stack?f->param_stack[j]:(AirStackArg){0};
-    bool byval=sig->params[j]==AIR_LLVM_C_BYVAL16;
+    bool byval=llvm_c_byval(sig->params[j]);
     if ((f->param_f64 ? f->param_f64[j] : 0) != llvm_c_fp(sig->params[j]) ||
-        (byval?(a.size!=16||a.align!=8):(a.size!=0)))
+        (byval?(a.size!=llvm_c_mem_size(sig->params[j])||a.align!=llvm_c_mem_align(sig->params[j])):(a.size!=0)))
       return "typed C LLVM: parameter ABI disagrees with AIR";
   }
   int va_checked=0;
   for (unsigned i = 0; i < f->nv; ++i) {
     const AirValue *v = f->v + i;
-    if(!va_checked&&(v->op==AIR_C_REG_GUARD||air_is_f80_semantic(v->op)||v->op==AIR_VA_ARG||v->op==AIR_VA_COPY||v->op==AIR_VA_END||
+    if(!va_checked&&(v->op==AIR_C_REG_GUARD||air_is_f80_semantic(v->op)||air_is_i128_semantic(v->op)||v->op==AIR_VA_ARG||v->op==AIR_VA_COPY||v->op==AIR_VA_END||
                      v->op==AIR_SYSV_VA_START)){
       if(!air_valid(f))return "invalid AIR semantic operation or function";
       va_checked=1;
@@ -405,8 +495,8 @@ static const char *llvm_c_emit_call(AirLlvmBuf *b, unsigned *tmp_seq,
   if (sig->variadic != c->is_vararg ||
       c->vararg_fixed != (sig->variadic ? sig->fixed_argc : 0))
     return "typed C LLVM: variadic call prefix disagrees with AIR";
-  bool aggregate=air_llvm_c_is_aggregate(sig->result);
-  if (c->sysv_ret_abi!=(aggregate?(AIR_ABI_INTEGER|(AIR_ABI_INTEGER<<2)):0)||c->ret_f64 != llvm_c_fp(sig->result) ||
+  bool aggregate=llvm_c_address_return(sig->result);
+  if (c->sysv_ret_abi!=llvm_c_ret_abi(sig->result)||c->ret_f64 != llvm_c_fp(sig->result) ||
       !llvm_c_carrier_matches(sig->result, v->type))
     return "typed C LLVM: call result disagrees with AIR";
   char callee[224], args[64][32];
@@ -440,8 +530,8 @@ static const char *llvm_c_emit_call(AirLlvmBuf *b, unsigned *tmp_seq,
   }
   for (unsigned j = 0; j < c->nargs; ++j) {
     const AirCallArg *a = &f->call_args[c->arg_start + j];
-    bool byval=sig->params[j]==AIR_LLVM_C_BYVAL16;
-    if ((byval?(a->on_stack.size!=16||a->on_stack.align!=8):(a->on_stack.size!=0)) ||
+    bool byval=llvm_c_byval(sig->params[j]);
+    if ((byval?(a->on_stack.size!=llvm_c_mem_size(sig->params[j])||a->on_stack.align!=llvm_c_mem_align(sig->params[j])):(a->on_stack.size!=0)) ||
         a->val >= i || a->is_f64 != llvm_c_fp(sig->params[j]) ||
         !lb_c_to_abi(b, args[j], sizeof(args[j]), ++*tmp_seq, sig->params[j],
                      a->val, f->v[a->val].type))
@@ -449,7 +539,7 @@ static const char *llvm_c_emit_call(AirLlvmBuf *b, unsigned *tmp_seq,
     if(byval){
       /* A packed containing object can underalign this address. Materialize
        * private aligned storage before passing a byval align 8 pointer. */
-      lb_printf(b,"  call void @llvm.memmove.p0.p0.i64(ptr %%abv%u, ptr %s, i64 16, i1 false)\n",j,args[j]);
+      lb_printf(b,"  call void @llvm.memmove.p0.p0.i64(ptr %%abv%u, ptr %s, i64 %u, i1 false)\n",j,args[j],llvm_c_mem_size(sig->params[j]));
       snprintf(args[j],sizeof args[j],"%%abv%u",j);
     }
   }
@@ -487,14 +577,20 @@ static const char *llvm_c_emit_call(AirLlvmBuf *b, unsigned *tmp_seq,
   /* Native AIR represents an effect-only void call with a word placeholder;
    * the source signature producer guarantees that C does not read it as
    * an actual return value. Preserve a well-defined AIR placeholder. */
-  if (sig->result == AIR_LLVM_C_VOID) lb_printf(b, "  %%v%u = add i64 0, 0\n", i);
+  if (sig->result == AIR_LLVM_C_VOID){
+    if(sig->argc&&air_lc_tag(sig->params[0])==AIR_LC_SRET){
+      if(!lb_c_from_abi(b,i,AIR_LLVM_C_PTR,v->type,args[0]))return "invalid sret result pointer";
+    }else lb_printf(b, "  %%v%u = add i64 0, 0\n", i);
+  }
   else if(aggregate){
     int64_t off=(int64_t)f->frame_size+c->sysv_ret_offset;
     if(off<0||off+16>f->frame_size||c->sysv_ret_offset>=0)
       return "typed C LLVM: aggregate call result home out of frame";
     const char *rt=air_llvm_c_type_name(sig->result);
     lb_printf(b,"  %%arh%u = getelementptr i8, ptr %%frame, i64 %lld\n",i,(long long)off);
-    for(unsigned lane=0;lane<2;lane++){
+    unsigned lanes=llvm_c_pieces(sig->result);
+    if(lanes==1)lb_printf(b,"  store %s %%cr%u, ptr %%arh%u, align 1\n",rt,i,i);
+    else for(unsigned lane=0;lane<lanes;lane++){
       const char *ty=air_llvm_c_type_name(llvm_c_piece(sig->result,lane));
       lb_printf(b,"  %%are%u_%u = extractvalue %s %%cr%u, %u\n"
                   "  %%arp%u_%u = getelementptr i8, ptr %%arh%u, i64 %u\n"
@@ -588,16 +684,18 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
   /* Reusable private byval temporaries, one per physical argument slot.
    * Their lifetime is this C function, not an iteration of a call loop. */
   if(sig){
-    uint64_t byval_slots=0;
+    unsigned byval_size[64]={0};
     for(unsigned j=0;j<f->ncalls;j++){
       const AirCall *c=&f->calls[j];
       if(c->nargs>64||c->arg_start>f->ncall_args||c->nargs>f->ncall_args-c->arg_start)continue;
       for(unsigned k=0;k<c->nargs;k++)
-        if(f->call_args[c->arg_start+k].on_stack.size)
-          byval_slots|=UINT64_C(1)<<k;
+        if(f->call_args[c->arg_start+k].on_stack.size>byval_size[k])
+          byval_size[k]=f->call_args[c->arg_start+k].on_stack.size;
     }
-    for(unsigned j=0;j<64;j++)if(byval_slots&(UINT64_C(1)<<j))
-      lb_printf(&buf,"  %%abv%u = alloca [16 x i8], align 8\n",j);
+    for(unsigned j=0;j<64;j++)if(byval_size[j]){
+      if(byval_size[j]>AIR_SMALL_COPY_MAX){err="oversized byval home";break;}
+      lb_printf(&buf,"  %%abv%u = alloca [%u x i8], align 16\n",j,byval_size[j]);
+    }
   }
   /* Virtual slot allocas */
   for (unsigned s = 0; s < f->nvars; ++s) {
@@ -1119,6 +1217,37 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
                          v->op==AIR_SYSV_VA_START?"start":"end",i);
           lb_printf(&buf,"  %%v%u = add i64 0, 0\n",i);
         }
+        break;
+      }
+      case AIR_I128_BIN:case AIR_I128_SHIFT:case AIR_I128_FROM:case AIR_I128_TO:case AIR_I128_CMP:{
+        if(!sig){err="i128 requires typed C LLVM";break;}
+        lb_printf(&buf,"  %%ixap%u = inttoptr i64 %%v%u to ptr\n",i,v->a);
+        if(v->op==AIR_I128_FROM){
+          const char *op=v->aux==AIR_I128_SIGNED?"sext":v->aux==AIR_I128_UNSIGNED?"zext":
+            v->aux==AIR_I128_FP_SIGNED?"fptosi":"fptoui";
+          lb_printf(&buf,"  %%ixr%u = %s %s %%v%u to i128\n",i,op,llvm_val_type(f->v[v->b].type),v->b);
+        }else if(v->op==AIR_I128_TO){
+          lb_printf(&buf,"  %%ixa%u = load i128, ptr %%ixap%u, align 1\n",i,i);
+          if(v->aux==AIR_I128_TRUTH)lb_printf(&buf,"  %%ixnz%u = icmp ne i128 %%ixa%u, 0\n  %%v%u = zext i1 %%ixnz%u to i64\n",i,i,i,i);
+          else lb_printf(&buf,"  %%v%u = %s i128 %%ixa%u to %s\n",i,v->aux==AIR_I128_TRUNC?"trunc":v->aux==AIR_I128_FP_SIGNED?"sitofp":"uitofp",i,llvm_val_type(vt));
+        }else{
+          lb_printf(&buf,"  %%ixbp%u = inttoptr i64 %%v%u to ptr\n  %%ixb%u = load i128, ptr %%ixbp%u, align 1\n",i,v->b,i,i);
+          if(v->op==AIR_I128_CMP){
+            lb_printf(&buf,"  %%ixa%u = load i128, ptr %%ixap%u, align 1\n  %%ixcmp%u = icmp %s i128 %%ixa%u, %%ixb%u\n  %%v%u = zext i1 %%ixcmp%u to i64\n",i,i,i,llvm_icmp_pred(v->aux),i,i,i,i);
+          }else if(v->op==AIR_I128_BIN&&v->aux>=AIR_I128_NEG){
+            if(v->aux==AIR_I128_NEG)lb_printf(&buf,"  %%ixr%u = sub i128 0, %%ixb%u\n",i,i);
+            else lb_printf(&buf,"  %%ixr%u = xor i128 %%ixb%u, -1\n",i,i);
+          }else{
+            if(v->op==AIR_I128_SHIFT&&(v->aux&AIR_I128_SHIFT_WORD))
+              lb_printf(&buf,"  %%ixc%u = zext i64 %%v%u to i128\n",i,v->c);
+            else lb_printf(&buf,"  %%ixcp%u = inttoptr i64 %%v%u to ptr\n  %%ixc%u = load i128, ptr %%ixcp%u, align 1\n",i,v->c,i,i);
+            const char *bin[]={"add","sub","mul","udiv","sdiv","urem","srem","and","or","xor"};
+            const char *shift[]={"shl","lshr","ashr"};
+            lb_printf(&buf,"  %%ixr%u = %s i128 %%ixb%u, %%ixc%u\n",i,v->op==AIR_I128_BIN?bin[v->aux]:shift[v->aux&~AIR_I128_SHIFT_WORD],i,i);
+          }
+        }
+        if(v->op!=AIR_I128_TO&&v->op!=AIR_I128_CMP)
+          lb_printf(&buf,"  store i128 %%ixr%u, ptr %%ixap%u, align 1\n  %%v%u = add i64 %%v%u, 0\n",i,i,i,v->a);
         break;
       }
       case AIR_F80_LITERAL:case AIR_F80_BIN:case AIR_F80_FROM:case AIR_F80_TO:case AIR_F80_CMP:{
@@ -1768,13 +1897,18 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
     case AIR_RET: {
       if (sig) {
         if (sig->result == AIR_LLVM_C_VOID) lb_printf(&buf, "  ret void\n");
-        else if(air_llvm_c_is_aggregate(sig->result)){
+        else if(llvm_c_address_return(sig->result)){
           if(blk->result>=f->nv||air_int_width(f->v[blk->result].type)!=64){
             err="typed C LLVM: invalid aggregate return home";break;
           }
           const char *rt=air_llvm_c_type_name(sig->result);
           lb_printf(&buf,"  %%rrh%u = inttoptr i64 %%v%u to ptr\n",k,blk->result);
-          for(unsigned lane=0;lane<2;lane++){
+          unsigned lanes=llvm_c_pieces(sig->result);
+          if(lanes==1){
+            lb_printf(&buf,"  %%rre%u_0 = load %s, ptr %%rrh%u, align 1\n  ret %s %%rre%u_0\n",k,rt,k,rt,k);
+            break;
+          }
+          for(unsigned lane=0;lane<lanes;lane++){
             const char *ty=air_llvm_c_type_name(llvm_c_piece(sig->result,lane));
             lb_printf(&buf,"  %%rrp%u_%u = getelementptr i8, ptr %%rrh%u, i64 %u\n"
                           "  %%rre%u_%u = load %s, ptr %%rrp%u_%u, align 1\n",

@@ -137,6 +137,17 @@ static void all_opcodes(void) {
         "2 = %s %s 0 %d %d %d %s\nret 0\n",name,carrier,b,c,kind,bits);
       break;
     }
+    case AIR_I128_BIN: case AIR_I128_SHIFT: case AIR_I128_FROM:
+    case AIR_I128_TO: case AIR_I128_CMP: {
+      int b=op!=AIR_I128_TO, c=op==AIR_I128_BIN||op==AIR_I128_SHIFT;
+      int kind=op==AIR_I128_FROM?AIR_I128_UNSIGNED:
+               op==AIR_I128_TO?AIR_I128_TRUNC:
+               op==AIR_I128_SHIFT?(AIR_I128_SHIFT_WORD|AIR_I128_SHL):0;
+      n=snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
+        "2 = %s u64 0 %d %d %d 0\nret 0\n",name,b,c,kind);
+      break;
+    }
     default: break;
     }
     assert(n>0 && n<(int)sizeof text);
@@ -217,7 +228,20 @@ static void semantic_text(void) {
      "6 = f80_bin u64 2 3 5 0 0\n"
      "7 = f80_cmp u64 6 3 0 4 0\n"
      "8 = f80_to u64 6 0 0 1 0\nret 8\n",
-     "0xK3FFF8000000000000001", {.result=AIR_LLVM_C_U64}}
+     "0xK3FFF8000000000000001", {.result=AIR_LLVM_C_U64}},
+    {"air 3\nfn f u64\nframe 48 0 0\nblock 0\n"
+     "0 = frame_addr u64 0 0 0 0 -16\n"
+     "1 = frame_addr u64 0 0 0 0 -32\n"
+     "2 = frame_addr u64 0 0 0 0 -48\n"
+     "3 = imm u64 0 0 0 0 7\n"
+     "4 = imm u64 0 0 0 0 2\n"
+     "5 = i128_from u64 0 3 0 1 0\n"
+     "6 = i128_from u64 1 4 0 1 0\n"
+     "7 = i128_bin u64 2 5 6 2 0\n"
+     "8 = i128_shift u64 2 7 4 4 0\n"
+     "9 = i128_cmp u64 8 6 0 8 0\n"
+     "10 = i128_to u64 8 0 0 5 0\nret 10\n",
+     "mul i128", {.result=AIR_LLVM_C_U64}}
   };
   AirLlvmOptions opt={.fn_name="f"};
   for (unsigned i=0;i<sizeof cases/sizeof cases[0];++i) {
@@ -232,6 +256,8 @@ static void semantic_text(void) {
     if (i==0) assert(strstr(ir,"@llvm.va_copy.p0(") && strstr(ir,"@llvm.va_end.p0("));
     if (i==2) assert(strstr(ir,"fadd x86_fp80") && strstr(ir,"sitofp i64") &&
                      strstr(ir,"fcmp ogt x86_fp80") && strstr(ir,"fptoui x86_fp80"));
+    if (i==3) assert(strstr(ir,"zext i64") && strstr(ir,"shl i128") &&
+                     strstr(ir,"icmp ugt i128") && strstr(ir,"trunc i128"));
     free(ir); ir=NULL;
     assert(air_emit_llvm_fn_str(&ir,&len,f,&opt,NULL) && !ir);
     AirMachineCode mc={0}; AirCompileError ce={0};
@@ -247,7 +273,10 @@ static void semantic_text(void) {
     "va_end u64 0 1 0 0 0", "c_reg_guard u64 0 0 0 16 1",
     "f80_literal u64 0 0 0 65536 0", "f80_bin u64 0 1 1 5 0",
     "f80_from u64 0 1 0 2 0", "f80_to u64 0 0 0 0 0",
-    "f80_cmp u64 0 1 0 6 0"
+    "f80_cmp u64 0 1 0 6 0",
+    "i128_bin u64 0 1 1 12 0", "i128_shift u64 0 1 1 7 0",
+    "i128_from u64 0 1 0 4 0", "i128_to u64 0 0 0 1 0",
+    "i128_cmp u64 0 1 0 10 0"
   };
   for (unsigned i=0;i<sizeof invalid/sizeof invalid[0];++i) {
     char text[256];

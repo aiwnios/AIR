@@ -869,7 +869,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
   if(i->op==CIR_OVERFLOW){
     unsigned a=get(s,i->a),b=get(s,i->b);return lower_overflow(s,i,a,b);
   }
-  unsigned wide_result=0;if(wlower(s,i,&wide_result))return wide_result;
+  unsigned wide_result=0;if(wllvm(s,i,&wide_result)||wlower(s,i,&wide_result))return wide_result;
   CirType t=i->type,l=i->a?s->values[i->a].type:(CirType){0};
   unsigned a=i->a?get(s,i->a):0,b=i->b?get(s,i->b):0;
   if(s->llvm_module&&(llvm_ext_type(t)||llvm_ext_type(l))){

@@ -660,7 +660,7 @@ static CV ccall(CL *c,const Expr *e){
     for(size_t j=0;j<nargs;j++)aggregate|=call->arg_types[j].kind==CIR_AGG;
     if(aggregate){
       if(!call)call=fe_alloc(sizeof *call);
-      unsigned char *shape=fe_alloc(nargs+1);
+      uint32_t *shape=fe_alloc((nargs+1)*sizeof *shape);
       shape[0]=cir_llvm_shape(e->type);
       size_t j=lexical_owner?2:1;
       for(const Expr *p=e->b;p;p=p->next)shape[j++]=cir_llvm_shape(p->type);
@@ -842,7 +842,7 @@ static void cdecl(CL *c,const Stmt *s){
      declarations that compute and capture those bounds. */
   if(!v->inferred_vm)ccapture(c,v->type);
   if(!v->local||v->kind!=V_OBJECT)return;
-  CHome *home=c->inline_active?cfind_home(c,v):NULL;
+  CHome *home=(c->inline_active||v->cir_direct_scalar)?cfind_home(c,v):NULL;
   if(home&&home->value_only){
     CV value=cexpr(c,v->initializer);
     home->value=ccast(c,v->initializer->type,value,v->type,v->loc);
@@ -1154,7 +1154,7 @@ static void cstartup_entry(CirModule *m,const Var *v,unsigned encoded,bool fini,
 typedef struct {
   uint64_t params_total, params_direct;
   uint64_t params_rej_mut_addr, params_rej_type, params_rej_qual, params_rej_barrier;
-  uint64_t locals_total, locals_readonly_scalar;
+  uint64_t locals_total, locals_readonly_scalar, locals_direct;
 } CMemOriginCensus;
 
 static bool cdirect_scalar_type(Type *t){
@@ -1184,43 +1184,43 @@ static void cscan_mark_lvalue(const Expr *e,bool addr_taken){
   }
 }
 
-static void cscan_type_mut(const Type *t,bool *has_barrier);
-static void cscan_stmt_mut(const Stmt *s,bool *has_barrier);
-static void cscan_expr_mut(const Expr *e,bool *has_barrier){
+static void cscan_type_mut(const Type *t,bool *has_barrier,bool *locals_barrier);
+static void cscan_stmt_mut(const Stmt *s,bool *has_barrier,bool *locals_barrier);
+static void cscan_expr_mut(const Expr *e,bool *has_barrier,bool *locals_barrier){
   for(;e;e=e->next){
-    if(e->range_init)cscan_expr_mut(e->range_init,has_barrier);
-    if(fe_expr_of_type(e))cscan_type_mut(fe_expr_of_type(e),has_barrier);
+    if(e->range_init)cscan_expr_mut(e->range_init,has_barrier,locals_barrier);
+    if(fe_expr_of_type(e))cscan_type_mut(fe_expr_of_type(e),has_barrier,locals_barrier);
     switch((ExprKind)e->kind){
     case X_VAR:
       break;
     case X_INDEX:
-      cscan_expr_mut(e->a,has_barrier);
-      cscan_expr_mut(e->b,has_barrier);
+      cscan_expr_mut(e->a,has_barrier,locals_barrier);
+      cscan_expr_mut(e->b,has_barrier,locals_barrier);
       break;
     case X_ADDR:
       cscan_mark_lvalue(e->a,true);
-      cscan_expr_mut(e->a,has_barrier);
+      cscan_expr_mut(e->a,has_barrier,locals_barrier);
       break;
     case X_ASSIGN:
     case X_PREINC:case X_PREDEC:case X_POSTINC:case X_POSTDEC:
       cscan_mark_lvalue(e->a,false);
-      cscan_expr_mut(e->a,has_barrier);
-      cscan_expr_mut(e->b,has_barrier);
-      cscan_expr_mut(fe_expr_c(e),has_barrier);
+      cscan_expr_mut(e->a,has_barrier,locals_barrier);
+      cscan_expr_mut(e->b,has_barrier,locals_barrier);
+      cscan_expr_mut(fe_expr_c(e),has_barrier,locals_barrier);
       break;
     case X_VA_START:case X_VA_COPY:case X_VA_END:case X_VA_ARG:
     case X_CLEAR_PADDING:case X_ATOMIC:
       cscan_mark_lvalue(e->a,true);
       cscan_mark_lvalue(e->b,true);
-      cscan_expr_mut(e->a,has_barrier);
-      cscan_expr_mut(e->b,has_barrier);
-      cscan_expr_mut(fe_expr_c(e),has_barrier);
+      cscan_expr_mut(e->a,has_barrier,locals_barrier);
+      cscan_expr_mut(e->b,has_barrier,locals_barrier);
+      cscan_expr_mut(fe_expr_c(e),has_barrier,locals_barrier);
       break;
     case X_GNU_SETJMP:case X_GNU_LONGJMP:case X_LABEL_ADDR:
     case X_FRAME_ADDRESS:case X_RETURN_ADDRESS:case X_ALLOCA:
       *has_barrier=true;
-      cscan_expr_mut(e->a,has_barrier);
-      cscan_expr_mut(e->b,has_barrier);
+      cscan_expr_mut(e->a,has_barrier,locals_barrier);
+      cscan_expr_mut(e->b,has_barrier,locals_barrier);
       break;
     case X_CALL:
       if(e->a&&e->a->kind==X_VAR&&e->a->var){
@@ -1230,38 +1230,54 @@ static void cscan_expr_mut(const Expr *e,bool *has_barrier){
                        !strcmp(cv->name,"sigsetjmp")||!strcmp(cv->name,"__sigsetjmp"))))
           *has_barrier=true;
       }
-      cscan_expr_mut(e->a,has_barrier);
-      cscan_expr_mut(e->b,has_barrier);
+      if(locals_barrier&&!*locals_barrier){
+        const Expr *target=e->a;
+        while(target&&(target->kind==X_CAST||target->kind==X_ADDR))target=target->a;
+        if(target&&target->kind==X_VAR&&target->var){
+          const Var *cv=target->var;
+          if((cv->attrs&&cv->attrs->returns_twice)||
+             (cv->name&&(!strcmp(cv->name,"setjmp")||!strcmp(cv->name,"_setjmp")||
+                         !strcmp(cv->name,"sigsetjmp")||!strcmp(cv->name,"__sigsetjmp"))))
+            *locals_barrier=true;
+        }
+      }
+      cscan_expr_mut(e->a,has_barrier,locals_barrier);
+      cscan_expr_mut(e->b,has_barrier,locals_barrier);
       break;
     case X_STMT_EXPR:
-      cscan_stmt_mut(fe_expr_statements(e),has_barrier);
+      cscan_stmt_mut(fe_expr_statements(e),has_barrier,locals_barrier);
       break;
     default:
-      cscan_expr_mut(e->a,has_barrier);
-      cscan_expr_mut(e->b,has_barrier);
-      cscan_expr_mut(fe_expr_c(e),has_barrier);
+      cscan_expr_mut(e->a,has_barrier,locals_barrier);
+      cscan_expr_mut(e->b,has_barrier,locals_barrier);
+      cscan_expr_mut(fe_expr_c(e),has_barrier,locals_barrier);
       break;
     }
   }
 }
 
-static void cscan_stmt_mut(const Stmt *s,bool *has_barrier){
+static void cscan_stmt_mut(const Stmt *s,bool *has_barrier,bool *locals_barrier){
   for(;s;s=s->next){
     if(s->kind==S_ASM){*has_barrier=true;continue;}
+    /* A static label table can hide label-address expressions outside the
+     * function AST. Computed goto still acts as a local-binding barrier.
+     * Keep this separate from existing parameter and escape classification
+     * so opt-out behavior stays byte-identical. */
+    if(locals_barrier&&s->kind==S_GOTO&&s->expr)*locals_barrier=true;
     if(s->kind==S_DECL&&s->var&&s->var->initializer)
-      cscan_expr_mut(s->var->initializer,has_barrier);
-    if(s->expr)cscan_expr_mut(s->expr,has_barrier);
-    if(s->step)cscan_expr_mut(s->step,has_barrier);
-    if(s->initial)cscan_stmt_mut(s->initial,has_barrier);
-    if(s->body)cscan_stmt_mut(s->body,has_barrier);
-    if(s->other)cscan_stmt_mut(s->other,has_barrier);
+      cscan_expr_mut(s->var->initializer,has_barrier,locals_barrier);
+    if(s->expr)cscan_expr_mut(s->expr,has_barrier,locals_barrier);
+    if(s->step)cscan_expr_mut(s->step,has_barrier,locals_barrier);
+    if(s->initial)cscan_stmt_mut(s->initial,has_barrier,locals_barrier);
+    if(s->body)cscan_stmt_mut(s->body,has_barrier,locals_barrier);
+    if(s->other)cscan_stmt_mut(s->other,has_barrier,locals_barrier);
   }
 }
 
-static void cscan_type_mut(const Type *t,bool *has_barrier){
+static void cscan_type_mut(const Type *t,bool *has_barrier,bool *locals_barrier){
   for(;t;t=t->base){
-    if(t->vla_count)cscan_expr_mut(t->vla_count,has_barrier);
-    if(t->typeof_operand)cscan_expr_mut(t->typeof_operand,has_barrier);
+    if(t->vla_count)cscan_expr_mut(t->vla_count,has_barrier,locals_barrier);
+    if(t->typeof_operand)cscan_expr_mut(t->typeof_operand,has_barrier,locals_barrier);
   }
 }
 
@@ -1279,18 +1295,88 @@ static bool cbyte_loop_wrapper_candidate(const CirModule *m,const Var *fn,const 
          (!outer->next||(outer->next->kind==S_RETURN&&!outer->next->expr&&!outer->next->next));
 }
 
+/* The initial local pilot needs no new CFG or escape reconstruction.
+ * Only declarations in the uninterrupted entry prefix qualify. Every
+ * preceding initializer must be an ordinary expression that cannot jump
+ * into/out of a statement expression or evaluate a variably modified type.
+ * Ordinary direct calls are allowed, except returns-twice/nonlocal forms.
+ * The existing whole-function mutation/address walk provides the other
+ * proof; don't infer addresslessness from a const qualifier. */
+static bool croot_init_ok(const Expr *e,const Var *v,unsigned *budget){
+  for(;e;e=e->next){
+    if(!*budget)return false;
+    --*budget;
+    if(e->range_init||!e->type||p_is_vm(e->type))return false;
+    switch((ExprKind)e->kind){
+    case X_VAR:if(e->var==v)return false;break;
+    case X_INT:case X_FLOAT:case X_STRING:break;
+    case X_CAST:if(e->of_type)return false;break;
+    case X_ADDR:case X_DEREF:case X_FIELD:case X_INDEX:
+    case X_NEG:case X_BNOT:case X_NOT:case X_ADD:case X_SUB:case X_MUL:
+    case X_DIV:case X_MOD:case X_SHL:case X_SHR:case X_AND:case X_XOR:case X_OR:
+    case X_LT:case X_LE:case X_GT:case X_GE:case X_EQ:case X_NE:
+    case X_LAND:case X_LOR:case X_COMMA:case X_COND:
+    case X_ASSIGN:case X_PREINC:case X_PREDEC:case X_POSTINC:case X_POSTDEC:break;
+    case X_CALL:{
+      const Expr *target=e->a;
+      while(target&&(target->kind==X_CAST||target->kind==X_ADDR)){
+        if(target->kind==X_CAST&&target->of_type)return false;
+        target=target->a;
+      }
+      if(!target||target->kind!=X_VAR||!target->var||
+         target->var->kind!=V_FUNCTION)return false;
+      const Var *callee=target->var;
+      if((callee->attrs&&callee->attrs->returns_twice)||
+         (callee->name&&(!strcmp(callee->name,"setjmp")||!strcmp(callee->name,"_setjmp")||
+                         !strcmp(callee->name,"sigsetjmp")||!strcmp(callee->name,"__sigsetjmp"))))
+        return false;
+      break;
+    }
+    default:return false;
+    }
+    if(!croot_init_ok(e->a,v,budget)||!croot_init_ok(e->b,v,budget)||
+       !croot_init_ok(fe_expr_c(e),v,budget))return false;
+  }
+  return true;
+}
+static bool cmark_entry_locals(const Stmt *s,CMemOriginCensus *census,unsigned *budget){
+  for(;s;s=s->next){
+    if(!*budget)return false;
+    --*budget;
+    if(s->kind==S_EMPTY)continue;
+    if(s->kind==S_BLOCK&&!s->lexical_scope){
+      if(!cmark_entry_locals(s->body,census,budget))return false;
+      continue;
+    }
+    if(s->kind!=S_DECL||!s->var)return false;
+    Var *v=s->var;
+    if(v->kind!=V_OBJECT||!v->local||p_is_vm(v->type)||v->inferred_vm||
+       v->cleanup_fn||(v->attrs&&v->attrs->cleanup.kind!=T_EOF))return false;
+    unsigned init_budget=128;
+    if(v->initializer&&!croot_init_ok(v->initializer,v,&init_budget))return false;
+    if(!v->initializer||v->native_immediate_alias||v->cir_mutated_or_addr||
+       !cdirect_scalar_type(v->type)||v->type->is_volatile||v->type->is_atomic||
+       v->type->address_space||v->capture_slot||v->register_name)continue;
+    v->cir_direct_scalar=true;
+    if(census)census->locals_direct++;
+  }
+  return true;
+}
+
 static bool cclassify_direct_scalars(const CirModule *m,const Var *fn,const Type *ft,
                                      bool enable_direct,CMemOriginCensus *census){
   for(Var *p=ft->params;p;p=p->next){p->cir_addr_taken=false;p->cir_mutated_or_addr=false;p->cir_direct_scalar=false;}
   for(Var *l=fn->locals;l;l=l->next){l->cir_addr_taken=false;l->cir_mutated_or_addr=false;l->cir_direct_scalar=false;}
   bool fn_barrier=ft->vararg||fn->has_nested||
                   cbyte_loop_wrapper_candidate(m,fn,ft);
+  bool local_barrier=false;
+  bool *local_barrier_out=enable_direct&&m->direct_scalar_locals?&local_barrier:NULL;
   if(!fn_barrier||census){
     for(const Var *p=ft->params;p;p=p->next){
-      cscan_type_mut(p->declared_param_type?p->declared_param_type:p->type,&fn_barrier);
+      cscan_type_mut(p->declared_param_type?p->declared_param_type:p->type,&fn_barrier,local_barrier_out);
     }
-    for(const Var *l=fn->locals;l;l=l->next)cscan_type_mut(l->type,&fn_barrier);
-    cscan_stmt_mut(fn->body,&fn_barrier);
+    for(const Var *l=fn->locals;l;l=l->next)cscan_type_mut(l->type,&fn_barrier,local_barrier_out);
+    cscan_stmt_mut(fn->body,&fn_barrier,local_barrier_out);
   }
   for(Var *p=ft->params;p;p=p->next){
     if(census)census->params_total++;
@@ -1312,6 +1398,10 @@ static bool cclassify_direct_scalars(const CirModule *m,const Var *fn,const Type
       p->cir_direct_scalar=true;
       if(census)census->params_direct++;
     }
+  }
+  if(enable_direct&&m->direct_scalar_locals&&!fn_barrier&&!local_barrier&&fn->body&&fn->body->kind==S_BLOCK){
+    unsigned budget=128;
+    (void)cmark_entry_locals(fn->body->body,census,&budget);
   }
   if(census){
     for(Var *l=fn->locals;l;l=l->next){
@@ -1381,7 +1471,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
       bool aggregate=c.f->result.kind==CIR_AGG;
       for(size_t j=0;j<n;j++)aggregate|=params[j].kind==CIR_AGG;
       if(aggregate){
-        unsigned char *shape=fe_alloc(n+1);shape[0]=cir_llvm_shape(ft->base);
+        uint32_t *shape=fe_alloc((n+1)*sizeof *shape);shape[0]=cir_llvm_shape(ft->base);
         size_t j=v->lexical_owner?2:1;
         for(Var *p=ft->params;p;p=p->next)shape[j++]=cir_llvm_shape(p->type);
         c.f->llvm_shapes=shape;
@@ -1440,7 +1530,10 @@ void fe_lower_cir(CirModule *m,Var *globals){
         if(ft->old_style)a=ccast(&c,fe_default_arg_type(p->type),a,p->type,p->loc);
         cstore(&c,p->type,chome(&c,p),a,p->loc);
       }}
-    for(Var *l=v->locals;l;l=l->next)if(!l->native_immediate_alias&&!cvla(l->type))cbind(&c,l);
+    for(Var *l=v->locals;l;l=l->next)if(!l->native_immediate_alias&&!cvla(l->type)){
+      if(l->cir_direct_scalar)cbind_value(&c,l,0); /* initialized by its entry-prefix cdecl */
+      else cbind(&c,l);
+    }
     cbuild_frame(&c,ft);
     for(Var *p=ft->params;p;p=p->next)ccapture(&c,p->declared_param_type?p->declared_param_type:p->type);
     cscanregions(&c,v->body,NULL);
@@ -1460,7 +1553,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
   free(callbacks);
   if(census_ptr)
     fprintf(stderr,
-            "AIR_MEM_ORIGIN_CENSUS params=%llu direct=%llu rej_mut_addr=%llu rej_type=%llu rej_qual=%llu rej_barrier=%llu locals=%llu locals_ro_scalar=%llu\n",
+            "AIR_MEM_ORIGIN_CENSUS params=%llu direct=%llu rej_mut_addr=%llu rej_type=%llu rej_qual=%llu rej_barrier=%llu locals=%llu locals_ro_scalar=%llu locals_direct=%llu\n",
             (unsigned long long)census.params_total,
             (unsigned long long)census.params_direct,
             (unsigned long long)census.params_rej_mut_addr,
@@ -1468,7 +1561,8 @@ void fe_lower_cir(CirModule *m,Var *globals){
             (unsigned long long)census.params_rej_qual,
             (unsigned long long)census.params_rej_barrier,
             (unsigned long long)census.locals_total,
-            (unsigned long long)census.locals_readonly_scalar);
+            (unsigned long long)census.locals_readonly_scalar,
+            (unsigned long long)census.locals_direct);
   cprivate_bool_branches(m);
   cprune_unused_private_definitions(m);
   cprune_unused_private_data(m,globals);

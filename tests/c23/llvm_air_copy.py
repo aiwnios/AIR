@@ -93,8 +93,8 @@ negatives={
  "volatile_src":"struct S{int x;}; void f(struct S*d,volatile struct S*s){*d=*s;}",
  "volatile_big":"struct S{char x[304];}; void f(volatile struct S*d,struct S*s){*d=*s;}",
  "atomic":"struct S{int x;}; void f(_Atomic(struct S)*d,struct S*s){*d=*s;}",
- "by_value":"struct S{int x;}; int f(struct S s){return s.x;}",
- "sret":"struct S{char x[33];}; struct S f(struct S*p){return *p;}",
+ "by_value":"union S{void*p;long i;}; long f(union S s){return s.i;}",
+ "sret":"struct S{char x[129];}; struct S f(struct S*p){return *p;}",
  "extended":"long double f(long double x){return x+1;}",
 }
 with tempfile.TemporaryDirectory() as td:

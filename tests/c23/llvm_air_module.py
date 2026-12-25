@@ -75,7 +75,7 @@ negatives = {
     "tls": "_Thread_local int x; int f(void){return x;}",
     "indirect_aggregate_tail": "struct A{int a;}; int f(int (*p)(int,...),int x){struct A a={4};return p(x,a);}",
     "unprototyped": "int f(int (*p)()){return p(2);}",
-    "aggregate": "struct S{int a;}; struct S f(struct S x){return x;}",
+    "aggregate": "union S{void*p;long i;}; union S f(union S x){return x;}",
     "asm": 'int f(void){__asm__("nop");return 1;}',
     "weak": "__attribute__((weak)) int x; int f(void){return x;}",
     "stack_align": "int f(int *p){_Alignas(32) int x=*p; return x;}",

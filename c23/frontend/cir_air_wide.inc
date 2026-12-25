@@ -3,6 +3,7 @@
    little-endian 64-bit limbs, never a pointer into the user's object. */
 typedef struct {unsigned lo,hi;} WPair;
 static bool awide(CirType t){return t.kind==CIR_INT&&t.bits>64&&t.bits<=128;}
+static bool llvm_i128_type(CirType t){return t.kind==CIR_INT&&t.bits==128&&t.size==16&&t.align==16&&!t.abi&&!(t.flags&~CIR_UNSIGNED);}
 static unsigned wop(Fn *s,AirOp op,unsigned a,unsigned b){return put(s,op,AIR_U64,a,b,0,0);}
 static unsigned wcmp(Fn *s,AirCc cc,unsigned a,unsigned b){return put(s,AIR_ICMP,AIR_U64,a,b,cc,0);}
 static unsigned wsel(Fn *s,unsigned cond,unsigned x,unsigned y){
@@ -150,6 +151,51 @@ static WPair watomic_wpair(Fn *s,const char *name,unsigned *args,CirType *types,
                            size_t argc,CirType ret){
   unsigned slot=call(s,name,0,args,types,argc,ret,false,0);
   return wread(s,slot);
+}
+/* Typed LLVM receives whole i128 arithmetic without rediscovering the
+ * source type from two words. Retain the same immutable address-carried
+ * representation and exact ABI transport as native wide lowering. */
+static bool wllvm(Fn *s,const CirInst *i,unsigned *result){
+  if(!s->llvm_module||i->op==CIR_CALL||i->op==CIR_PARAM)return false;
+  CirType t=i->type,l=i->a?s->values[i->a].type:(CirType){0},r=i->b?s->values[i->b].type:(CirType){0};
+  bool tw=llvm_i128_type(t),lw=llvm_i128_type(l),rw=llvm_i128_type(r);
+  if(!tw&&!lw&&!rw)return false;
+  unsigned a=i->a?get(s,i->a):0,b=i->b?get(s,i->b):0,d,v;
+  switch(i->op){
+  case CIR_CONST:*result=whome(s,(WPair){rawimm(s,i->imm),rawimm(s,i->hi)},t);return true;
+  case CIR_LOAD:d=frame(s,16,16);*result=put(s,AIR_MEMCPY_SMALL,AIR_U64,d,a,0,16);return true;
+  case CIR_STORE:put(s,AIR_MEMCPY_SMALL,AIR_U64,a,b,0,16);*result=0;return true;
+  case CIR_CAST:
+    if(tw){
+      d=frame(s,16,16);
+      *result=lw?put(s,AIR_MEMCPY_SMALL,AIR_U64,d,a,0,16):
+        put(s,AIR_I128_FROM,AIR_U64,d,a,fp(l)?(uns(t)?AIR_I128_FP_UNSIGNED:AIR_I128_FP_SIGNED):
+            uns(l)?AIR_I128_UNSIGNED:AIR_I128_SIGNED,0);
+    }else{
+      *result=normalize(s,put(s,AIR_I128_TO,(t.flags&CIR_BOOL)?AIR_U64:word(s,t),a,0,
+          (t.flags&CIR_BOOL)?AIR_I128_TRUTH:fp(t)?(uns(l)?AIR_I128_FP_UNSIGNED:AIR_I128_FP_SIGNED):AIR_I128_TRUNC,0),t);
+    }
+    return true;
+  case CIR_ADD:case CIR_SUB:case CIR_MUL:case CIR_DIV:case CIR_MOD:case CIR_AND:case CIR_OR:case CIR_XOR:case CIR_NEG:case CIR_BNOT:
+    d=frame(s,16,16);v=put(s,AIR_I128_BIN,AIR_U64,d,a,
+      i->op==CIR_ADD?AIR_I128_ADD:i->op==CIR_SUB?AIR_I128_SUB:i->op==CIR_MUL?AIR_I128_MUL:
+      i->op==CIR_DIV?(uns(t)?AIR_I128_UDIV:AIR_I128_SDIV):i->op==CIR_MOD?(uns(t)?AIR_I128_UREM:AIR_I128_SREM):
+      i->op==CIR_AND?AIR_I128_AND:i->op==CIR_OR?AIR_I128_OR:i->op==CIR_XOR?AIR_I128_XOR:
+      i->op==CIR_NEG?AIR_I128_NEG:AIR_I128_NOT,0);
+    s->f.v[v].c=i->op==CIR_NEG||i->op==CIR_BNOT?a:b;*result=v;return true;
+  case CIR_SHL:case CIR_SHR:
+    if(!lw){ /* Defined C word shifts have a word-sized, in-range count. */
+      unsigned count=put(s,AIR_I128_TO,AIR_U64,b,0,AIR_I128_TRUNC,0);
+      *result=normalize(s,wop(s,i->op==CIR_SHL?AIR_SHL:uns(t)?AIR_SHR:AIR_SAR,a,count),t);return true;
+    }
+    d=frame(s,16,16);v=put(s,AIR_I128_SHIFT,AIR_U64,d,a,
+       (i->op==CIR_SHL?AIR_I128_SHL:uns(t)?AIR_I128_LSHR:AIR_I128_ASHR)|(rw?0:AIR_I128_SHIFT_WORD),0);
+    s->f.v[v].c=b;*result=v;return true;
+  case CIR_EQ:case CIR_NE:case CIR_LT:case CIR_LE:case CIR_GT:case CIR_GE:
+    *result=put(s,AIR_I128_CMP,AIR_U64,a,b,i->op==CIR_EQ?AIR_CC_EQ:i->op==CIR_NE?AIR_CC_NE:
+         (int)(uns(l)?AIR_CC_ULT:AIR_CC_SLT)+(int)(i->op-CIR_LT),0);return true;
+  default:fe_error(i->loc,"unsupported typed i128 CIR instruction");
+  }
 }
 /* Returns true when all instruction effects and the result are handled. */
 static bool wlower(Fn *s,const CirInst *i,unsigned *result){

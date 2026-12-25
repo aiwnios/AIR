@@ -98,6 +98,14 @@ typedef enum {
  * Native and VM refuse these pre-native semantic operations. */
 typedef enum { AIR_F80_ADD=0,AIR_F80_SUB,AIR_F80_MUL,AIR_F80_DIV,AIR_F80_NEG } AirF80Bin;
 typedef enum { AIR_F80_SIGNED=0,AIR_F80_UNSIGNED,AIR_F80_FLOAT,AIR_F80_TRUTH } AirF80Cast;
+/* i128 binary/shift ops read two complete 16B homes before storing a
+ * complete result; unary bin uses c=b. Shift rhs can be a word (flag set).
+ * From/To retain exact signedness for integer/float conversions. */
+typedef enum { AIR_I128_ADD=0,AIR_I128_SUB,AIR_I128_MUL,AIR_I128_UDIV,AIR_I128_SDIV,
+  AIR_I128_UREM,AIR_I128_SREM,AIR_I128_AND,AIR_I128_OR,AIR_I128_XOR,AIR_I128_NEG,AIR_I128_NOT } AirI128Bin;
+typedef enum { AIR_I128_SHL=0,AIR_I128_LSHR,AIR_I128_ASHR,AIR_I128_SHIFT_WORD=4 } AirI128Shift;
+typedef enum { AIR_I128_SIGNED=0,AIR_I128_UNSIGNED,AIR_I128_FP_SIGNED,AIR_I128_FP_UNSIGNED,
+  AIR_I128_TRUTH,AIR_I128_TRUNC } AirI128Cast;
 typedef enum {
 #define AIR_OPCODE(symbol, name) symbol,
 #include "opcodes.def"
@@ -106,6 +114,9 @@ typedef enum {
 } AirOp;
 static inline int air_is_f80_semantic(AirOp op) {
   return op>=AIR_F80_LITERAL && op<=AIR_F80_CMP;
+}
+static inline int air_is_i128_semantic(AirOp op) {
+  return op>=AIR_I128_BIN && op<=AIR_I128_CMP;
 }
 
 typedef enum {

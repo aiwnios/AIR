@@ -1315,7 +1315,7 @@ AirInterpretStatus air_vm_add_function(AirBcVm *vm,
       AirOp op = fn->v[k].op;
       /* These are pre-native semantic C operations, not a bytecode
        * cursor ABI. Refuse before publishing/executing the function. */
-      if (op == AIR_C_REG_GUARD || air_is_f80_semantic(op) || op == AIR_VA_ARG || op == AIR_VA_COPY || op == AIR_VA_END) {
+      if (op == AIR_C_REG_GUARD || air_is_f80_semantic(op) || air_is_i128_semantic(op) || op == AIR_VA_ARG || op == AIR_VA_COPY || op == AIR_VA_END) {
         free(e->arity); e->arity = NULL;
         return AIR_INTERPRET_UNSUPPORTED;
       }

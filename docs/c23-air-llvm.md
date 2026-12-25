@@ -44,13 +44,23 @@ memmove remains an ordinary call; it does not obtain the marker. Volatile or
 atomic whole-object copies, underproven alignment/layout and unbounded size
 remain rejected. The existing AIR_MEMCPY_SMALL contract stays 1..128 bytes.
 
-Three exact source-proven 16-byte/align8 SysV two-INTEGER record shapes
-are supported in fixed signatures and calls: i64+i64, i64+i32, pointer+i32.
-LLVM emits the physical two-piece or whole-stack byval ABI plan, without
-guessing from native register assignment. Source layout must remain
-ordinary named fields at offsets 0/8, not packed/nested/qualified or
-bitfields. Aggregate variadics and returns-twice aggregate combinations
-are intentionally excluded. Label-derived computed goto supports proved
+Fixed aggregate signatures and calls use source-proven SysV eightbyte
+classes and exact field coercions. Register-class records support admitted
+ordinary nonoverlapping scalar fields, mixed INTEGER/SSE lanes, and the
+16-byte SSEUP vector case. Memory-class records up to 128 bytes include
+ordinary nested memory layouts and packed unaligned records. The physical
+signature accounts for the implicit sret GP slot, independently counts GP
+and SSE registers, and rolls all lanes back to byval memory if either bank
+is exhausted. The emitter retains source-aligned private byval copies and
+reconstructs exact return homes. No ABI is guessed from machine register
+assignment. The recursive register-class proof also admits supported
+nested records, fixed arrays and unions whose alternate members have a
+consistent source-proven eightbyte coercion. Incompatible pointer/integer
+alternatives, unresolved SSE lane shapes, bitfields, qualified/volatile/
+atomic fields, x87 aggregate ABI, objects exceeding this bounded ABI size,
+and over-alignment remain outside this checkpoint.
+Aggregate variadics and aggregate returns-twice are intentionally excluded.
+Label-derived computed goto supports proved
 function-local immutable target tables, explicit blockaddress and bounded
 indirectbr destinations, not arbitrary integer-to-code pointers.
 Hosted direct fixed-scalar external returns-twice declarations and calls
@@ -67,7 +77,7 @@ Fixed-prototype scalar indirect variadic calls carry the exact declared prefix
 and source-promoted scalar tail in the same LLVM function type as direct
 variadics. Old-style calls, aggregate/extended variadic arguments and indirect
 returns-twice remain unsupported. Other aggregate and extended ABI values
-(including i128 and x87), unsupported atomic/TLS/assembly/linkage/attribute
+(notably x87 arguments/results), unsupported atomic/TLS/assembly/linkage/attribute
 forms, over-aligned local frame slots, dynamic VLAs, and unsupported
 targets still receive explicit diagnostics. Native AIR support for a
 feature does not establish LLVM emission support. The regression tests
@@ -92,3 +102,59 @@ strictly ordered and all targets valid; GNU range cases remain outside this
 source subset. The common LLVM emitter also validates raw AIR descriptor
 extents, key ordering/overlap and targets, and independently bounds the total
 number of expanded keys. Neither native switch policy nor wire IDs change.
+
+
+### Fixed SysV 128-bit scalar integers
+
+Exact signed/unsigned CIR integers of width128, size16 and alignment16 are
+admitted for ordinary storage, arithmetic, shifts, comparisons, casts and
+fixed scalar calls. Native address-carried wide homes remain unchanged; the
+typed LLVM route emits explicit whole-i128 semantic AIR operations instead
+of rediscovering source width from limb instructions. Integer conversions
+truncate or extend the exact source representation; FP conversions use
+LLVM i128 conversions for defined C values. The existing mathematical
+overflow lowering is admitted for source-proven wide integer operands and
+result storage. These pre-native ops have no AIRBC mapping; non-LLVM code
+generators and VM reject them. Native wide lowering remains unchanged.
+
+For hosted x86-64 SysV the logical signature distinguishes signed/unsigned
+i128 from records. Return is two INTEGER eightbytes. With two GP registers
+available the parameter becomes two i64 pieces; otherwise the complete
+argument is passed as an explicit `ptr byval(i128) align 16` memory value,
+leaving an unassigned GP register available to subsequent scalar arguments.
+This follows the [x86-64 psABI classification and passing
+rules](https://gitlab.com/x86-psABIs/x86-64-ABI/-/blob/master/x86-64-ABI/low-level-sys-info.tex).
+Clang19's ordinary i128 memory IR was observed to disagree with GCC14 and
+native AIR on a five-GP-then-i128-then-scalar signature (following scalar
+goes to stack instead of the available GP register). That pre-existing
+cross-compiler mismatch is not emulated. Unaffected Clang19 signatures
+remain interoperable. Wide varargs/returns-twice, volatile/atomic wide
+objects, other widths/alignments, and F80↔i128 casts remain outside this
+initial typed LLVM subset. No out-of-range C shifts or integer cast result
+are promised.
+
+The i128 and aggregate classifiers share **one** physical plan. A hidden
+sret slot consumes one GP register before ordinary arguments; register
+aggregates consume all required GP/SSE slots or none; an i128 consumes two
+GP slots or one aligned byval memory argument, never a partial GP pair.
+The mixed-ABI regression compares separate translation units in both
+directions against GCC and native AIR, including after hidden sret, full
+SSE exhaustion, and a two-INTEGER record after five used GP registers.
+Clang19 is also tested where its independently observed five-GP i128
+disagreement does not apply. This is a fixed-signature SysV checkpoint,
+not an assertion of all aggregate/extended C ABI coverage.
+### Experimental direct entry-local binding
+
+`AIR_EXPERIMENTAL_DIRECT_LOCALS=1` (default off) additionally binds eligible
+read-only scalar entry-prefix locals directly to their already-converted
+initializer CIR value. It is the same source policy for native and typed
+LLVM output, limited to O1+ without debug and subordinate to
+`AIR_NO_DIRECT_SCALAR=1`. No backend or serialized IR field is required.
+The whole-function object mutation/address scan and bounded uninterrupted
+declaration-prefix proof are retained: uninitialized, non-scalar,
+volatile/atomic, escaped, captured, register-bound or cleanup objects
+do not qualify; computed goto (including static label tables), nested
+functions, returns-twice/nonlocal barriers, and unsupported initializer
+forms conservatively block the applicable bindings. The local-only
+computed-goto/wrapped call veto does not alter the existing parameter
+classification. `AIR_MEM_ORIGIN_CENSUS=1` reports `locals_direct`.

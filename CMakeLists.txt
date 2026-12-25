@@ -462,6 +462,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_llvm_air_f80 COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_f80.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_llvm_air_f80 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_llvm_air_i128 COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_i128.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_air_i128 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     add_test(NAME air_c23_llvm_large_switch COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_large_switch.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_llvm_large_switch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -486,6 +489,15 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_llvm_air_labels COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_labels.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_llvm_air_labels PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_llvm_general_aggregate_transport COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_general_aggregate_transport.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_general_aggregate_transport PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
+    add_test(NAME air_c23_llvm_air_mixed_abi COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_mixed_abi.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_air_mixed_abi PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    add_test(NAME air_c23_llvm_nested_aggregate_transport COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_nested_aggregate_transport.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_nested_aggregate_transport PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
     add_test(NAME air_c23_llvm_empty_reg_guard COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_empty_reg_guard.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_llvm_empty_reg_guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
@@ -1018,6 +1030,11 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/scoped_mem2reg_default.py" "$<TARGET_FILE:aircc>")
     if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
        AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND AIR_C23_GCC_REFERENCE)
+      add_test(NAME air_c23_direct_entry_locals COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct_entry_locals.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_direct_entry_locals_shared COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct_entry_locals_shared.py" "$<TARGET_FILE:aircc>" --gcc "${AIR_C23_GCC_REFERENCE}")
+      set_tests_properties(air_c23_direct_entry_locals_shared PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
       add_test(NAME air_c23_scalar_tbaa COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/scalar_tbaa.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
     endif()
@@ -1181,6 +1198,9 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_f80_semantic tests/test_air_f80_semantic.c)
   target_link_libraries(test_air_f80_semantic PRIVATE AIR::air)
   add_test(NAME air_f80_semantic COMMAND test_air_f80_semantic)
+  add_executable(test_air_i128_semantic tests/test_air_i128_semantic.c)
+  target_link_libraries(test_air_i128_semantic PRIVATE AIR::air)
+  add_test(NAME air_i128_semantic COMMAND test_air_i128_semantic)
   add_executable(test_air_llvm_inline_policy tests/test_air_llvm_inline_policy.c)
   target_link_libraries(test_air_llvm_inline_policy PRIVATE AIR::air)
   add_test(NAME air_llvm_inline_policy COMMAND test_air_llvm_inline_policy)

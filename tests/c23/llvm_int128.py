@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Native AIR i128 ABI oracle and explicit typed LLVM rejection.
-The sole LLVM exporter currently supports scalar ABI widths up to 64 bits.
-Retain the complete i128 fixture in native tests until that capability lands.
+"""Native AIR i128 ABI oracle, including varargs, atomics and large aggregates.
+The checked LLVM route admits fixed scalar i128; this mixed fixture intentionally
+retains unsupported varargs, atomics and larger aggregate cases.
 """
 import shutil
 import subprocess as sp
@@ -170,7 +170,7 @@ def main():
         invoke([clang, *ref, "-latomic", "-o", "reference"], d)
         expected = invoke([str(d / "reference")], d)
         # Retain this complete fixture as an independent native AIR oracle.
-        # Typed AIR LLVM does not yet admit i128/aggregate ABI or atomics.
+        # Typed LLVM still does not admit wide varargs/large aggregate ABI or wide atomics.
         objects=[]
         for name in names:
             obj=name+".air.o"
@@ -184,7 +184,7 @@ def main():
                 out=d/("rejected"+ext)
                 r=sp.run([aircc,"-std=gnu11","-O2","-emit-llvm",stage,name,"-o",str(out)],cwd=d,capture_output=True,text=True,timeout=60)
                 assert r.returncode and not out.exists() and r.stderr.strip(),(name,r.stderr)
-    print("Native AIR i128 fixture matches all-Clang; LLVM wide ABI explicitly rejected")
+    print("Native AIR i128 fixture matches all-Clang; unsupported mixed wide ABI explicitly rejected")
     return 0
 
 

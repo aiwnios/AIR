@@ -66,6 +66,7 @@ static bool cl_fn_visibility(const CirModule *m,const char *s,bool internal,
  * reject atomic/segmented/aggregate/extended scalar carriers in this pilot. */
 #define CL_BODY_F80 ((AirLlvmCType)255)
 static bool cl_type(CirType t,bool voidok,bool abi,AirLlvmCType *out){
+  if(llvm_i128_type(t)){*out=uns(t)?AIR_LLVM_C_U128:AIR_LLVM_C_I128;return true;}
   if(llvm_ext_type(t)&&!abi){*out=CL_BODY_F80;return true;}
   if(t.abi||(t.flags&~(CIR_UNSIGNED|CIR_BOOL|CIR_VOLATILE)))return false;
   if(t.kind==CIR_VOID){if(!voidok||t.bits||t.size||t.flags)return false;*out=AIR_LLVM_C_VOID;return true;}
@@ -86,8 +87,19 @@ static bool cl_type(CirType t,bool voidok,bool abi,AirLlvmCType *out){
   default:return false;
   }
 }
-static bool cl_abi_type(CirType t,unsigned char shape,bool voidok,AirLlvmCType *out){
+static bool cl_abi_type(CirType t,uint32_t shape,bool voidok,AirLlvmCType *out){
   if(t.kind!=CIR_AGG)return cl_type(t,voidok,true,out)&&shape==CIR_LLVM_SHAPE_NONE;
+  AirLlvmCType ct=(AirLlvmCType)shape;unsigned tag=air_lc_tag(ct);
+  if(tag==AIR_LC_REG||tag==AIR_LC_MEM){
+    if(air_lc_size(ct)!=t.size||air_lc_align(ct)!=t.align||!air_llvm_c_type_name(ct))return false;
+    if(tag==AIR_LC_MEM){if(t.abi||t.flags!=CIR_BY_MEMORY)return false;}
+    else{
+      unsigned lo=air_lc_piece(ct,0),hi=air_lc_piece(ct,1);
+      unsigned abi=lo>=AIR_LC_V16I8?AIR_ABI_SSE128:air_lc_piece_class(lo)|(air_lc_piece_class(hi)<<2);
+      if(t.flags||t.abi!=abi)return false;
+    }
+    *out=ct;return true;
+  }
   if(t.size!=16||t.align!=8||t.abi!=(AIR_ABI_INTEGER|(AIR_ABI_INTEGER<<2))||t.flags)return false;
   switch(shape){
   case CIR_LLVM_SHAPE_PAIR:*out=AIR_LLVM_C_PAIR;return true;
@@ -96,13 +108,13 @@ static bool cl_abi_type(CirType t,unsigned char shape,bool voidok,AirLlvmCType *
   default:return false;
   }
 }
-static const unsigned char *cl_call_shapes(const CLModule *x,const CirInst *i){
+static const uint32_t *cl_call_shapes(const CLModule *x,const CirInst *i){
   uint32_t id=i->call?i->call->llvm_shape_index:0;
   if(!id||id>x->m->llvm_ncall_shapes)return NULL;
   const CirLLVMCallShape *s=x->m->llvm_call_shapes+id-1;
   return s->count==cir_nargs(i)+1?s->shapes:NULL;
 }
-static bool cl_signature(CLFunction *s,CirType result,const CirType *p,size_t n,bool variadic,const unsigned char *shape){
+static bool cl_signature(CLFunction *s,CirType result,const CirType *p,size_t n,bool variadic,const uint32_t *shape){
   AirLlvmCType r,params[CL_MAX_ARGS];
   if(n>CL_MAX_ARGS||(n&&!p)||!cl_abi_type(result,shape?shape[0]:0,true,&r))return false;
   for(size_t j=0;j<n;j++)if(!cl_abi_type(p[j],shape?shape[j+1]:0,false,params+j))return false;
@@ -196,9 +208,9 @@ static const char *cl_fn_sig(CLModule *x,CLFunction *s){
   if(rt){
     /* Both independent lanes intentionally exclude aggregate returns-twice.
      * Enforce this on the logical source signature BEFORE flattening i64 words. */
-    if(air_llvm_c_is_aggregate(s->sig.result))return "unsupported aggregate returns-twice result";
+    if(air_llvm_c_is_aggregate(s->sig.result)||air_llvm_c_is_i128(s->sig.result))return "unsupported aggregate/i128 returns-twice result";
     for(unsigned j=0;j<s->sig.argc;j++)
-      if(air_llvm_c_is_aggregate(s->params[j]))return "unsupported aggregate returns-twice argument";
+      if(air_llvm_c_is_aggregate(s->params[j])||air_llvm_c_is_i128(s->params[j]))return "unsupported aggregate/i128 returns-twice argument";
   }
   s->sig.returns_twice=rt;
   return NULL;
@@ -231,7 +243,7 @@ static const char *cl_actual_signature(const CLModule *x,const CirInst *i,AirLlv
   const CirType *pt=cir_arg_types(i);
   if(n>CL_MAX_ARGS||fixed>n||(n&&(!pt||!cir_args(i)))||(!variadic&&fixed))
     return "invalid scalar source argument table";
-  const unsigned char *shape=cl_call_shapes(x,i);
+  const uint32_t *shape=cl_call_shapes(x,i);
   AirLlvmCType result;
   if(!cl_abi_type(i->type,shape?shape[0]:0,true,&result))return "unsupported scalar or exact aggregate call result";
   for(size_t j=0;j<n;j++){
@@ -304,6 +316,32 @@ static const char *cl_validate_body_values(CLModule *x,const CirFn *f,const AirL
          !((i->op==CIR_PARAM||i->op==CIR_CALL)&&i->type.kind==CIR_AGG&&
            i->id&&values[i->id]==AIR_LLVM_C_PTR))
         return "unsupported non-scalar instruction type";
+      const bool iw=air_llvm_c_is_i128(type);
+      const bool aw=i->a&&i->a<f->next_id&&air_llvm_c_is_i128(values[i->a]);
+      const bool bw=i->b&&i->b<f->next_id&&air_llvm_c_is_i128(values[i->b]);
+      if(iw||aw||bw){
+        const AirLlvmCType at=i->a&&i->a<f->next_id?values[i->a]:AIR_LLVM_C_VOID;
+        const AirLlvmCType bt=i->b&&i->b<f->next_id?values[i->b]:AIR_LLVM_C_VOID;
+        bool ai=at>=AIR_LLVM_C_BOOL&&at<=AIR_LLVM_C_U64,bi=bt>=AIR_LLVM_C_BOOL&&bt<=AIR_LLVM_C_U64;
+        bool ti=type>=AIR_LLVM_C_BOOL&&type<=AIR_LLVM_C_U64;
+        bool supported=false;
+        switch(i->op){
+        case CIR_PARAM:case CIR_CONST:supported=iw;break;
+        case CIR_CALL:supported=iw&&!aw&&!bw;break;
+        case CIR_LOAD:supported=iw&&at==AIR_LLVM_C_PTR;break;
+        case CIR_STORE:supported=iw&&bw&&at==AIR_LLVM_C_PTR;break;
+        case CIR_CAST:supported=(iw&&(aw||ai||at==AIR_LLVM_C_F32||at==AIR_LLVM_C_F64))||
+                       (aw&&(ti||type==AIR_LLVM_C_F32||type==AIR_LLVM_C_F64));break;
+        case CIR_ADD:case CIR_SUB:case CIR_MUL:case CIR_DIV:case CIR_MOD:case CIR_AND:case CIR_OR:case CIR_XOR:supported=iw&&aw&&bw;break;
+        case CIR_SHL:case CIR_SHR:supported=(iw&&aw&&(bw||bi))||(ti&&ai&&bw);break;
+        case CIR_NEG:case CIR_BNOT:supported=iw&&aw;break;
+        case CIR_EQ:case CIR_NE:case CIR_LT:case CIR_LE:case CIR_GT:case CIR_GE:supported=ti&&aw&&bw;break;
+        case CIR_BRANCH:case CIR_RETURN:supported=aw&&!bw;break;
+        case CIR_OVERFLOW:supported=(aw||ai)&&(bw||bi)&&type==AIR_LLVM_C_BOOL;break;
+        default:break;
+        }
+        if(!supported)return "unsupported typed i128 ABI or operation";
+      }
       const bool ext=type==CL_BODY_F80&&i->op!=CIR_COPY;
       const bool aext=i->a&&i->a<f->next_id&&values[i->a]==CL_BODY_F80;
       const bool bext=i->b&&i->b<f->next_id&&values[i->b]==CL_BODY_F80;
@@ -347,6 +385,20 @@ static const char *cl_validate_body_values(CLModule *x,const CirFn *f,const AirL
            values[i->asm_data->ops[0].address]!=AIR_LLVM_C_PTR)
           return "unsupported typed LLVM inline assembler";
         break;
+      case CIR_OVERFLOW:{
+        const CirCall *oc=i->call;AirLlvmCType dt;
+        if(!i->a||!i->b||i->a>=f->next_id||i->b>=f->next_id||
+           !oc||oc->nargs!=1||!oc->args||!oc->arg_types||!oc->args[0]||
+           oc->args[0]>=f->next_id||values[oc->args[0]]!=AIR_LLVM_C_PTR||
+           i->subop>C_OV_MUL||type!=AIR_LLVM_C_BOOL||
+           oc->arg_types[0].kind!=CIR_INT||(oc->arg_types[0].flags&(CIR_VOLATILE|CIR_ATOMIC))||
+           !cl_type(oc->arg_types[0],false,false,&dt)||
+           (!aw&&!bw&&!air_llvm_c_is_i128(dt))||
+           !(aw||(values[i->a]>=AIR_LLVM_C_BOOL&&values[i->a]<=AIR_LLVM_C_U64))||
+           !(bw||(values[i->b]>=AIR_LLVM_C_BOOL&&values[i->b]<=AIR_LLVM_C_U64)))
+          return "unsupported typed i128 overflow operation";
+        break;
+      }
       case CIR_COPY:
         if(!cl_copy_type(i->type)||i->id||!i->a||!i->b||
            i->a>=f->next_id||i->b>=f->next_id||
@@ -408,9 +460,9 @@ static const char *cl_validate_body(CLModule *x,const CirFn *f){
     if(!i->id)continue;
     if(i->id>=f->next_id){why="invalid CIR value ID";break;}
     if(cl_type(i->type,true,false,values+i->id))continue;
-    AirLlvmCType aggregate;unsigned char shape=0;
+    AirLlvmCType aggregate;uint32_t shape=0;
     if(i->op==CIR_PARAM&&i->imm<f->nparams&&f->llvm_shapes)shape=f->llvm_shapes[i->imm+1];
-    if(i->op==CIR_CALL){const unsigned char *s=cl_call_shapes(x,i);if(s)shape=s[0];}
+    if(i->op==CIR_CALL){const uint32_t *s=cl_call_shapes(x,i);if(s)shape=s[0];}
     if((i->op!=CIR_PARAM&&i->op!=CIR_CALL)||!cl_abi_type(i->type,shape,false,&aggregate)||
        !air_llvm_c_is_aggregate(aggregate)){why="unsupported non-scalar instruction type";break;}
     values[i->id]=AIR_LLVM_C_PTR; /* exact source aggregate home address */

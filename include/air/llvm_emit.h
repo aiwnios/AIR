@@ -84,8 +84,37 @@ typedef enum AirLlvmCType {
   AIR_LLVM_C_PTR, AIR_LLVM_C_F32, AIR_LLVM_C_F64,
   /* Exact source coercions for 16-byte, align-8, two-INTEGER records.
    * The flat physical plan uses BYVAL16 only on complete GP rollback. */
-  AIR_LLVM_C_PAIR, AIR_LLVM_C_I64_I32, AIR_LLVM_C_PTR_I32, AIR_LLVM_C_BYVAL16
+  AIR_LLVM_C_PAIR, AIR_LLVM_C_I64_I32, AIR_LLVM_C_PTR_I32, AIR_LLVM_C_BYVAL16,
+  AIR_LLVM_C_I128, AIR_LLVM_C_U128, AIR_LLVM_C_I128_STACK
 } AirLlvmCType;
+
+/* Packed source ABI descriptors; no machine AIR or wire format change.
+ * Integer pieces use byte widths 1..8, then exact pointer/FP/vector types. */
+enum {
+  AIR_LC_REG = 0x10000000, AIR_LC_MEM = 0x20000000,
+  AIR_LC_BYVAL = 0x30000000, AIR_LC_SRET = 0x40000000,
+  AIR_LC_PIECE = 0x50000000, AIR_LC_TAG = 0x70000000,
+  AIR_LC_PTR = 9, AIR_LC_FLOAT, AIR_LC_DOUBLE, AIR_LC_V2F32,
+  AIR_LC_V16I8, AIR_LC_V8I16, AIR_LC_V4I32, AIR_LC_V2I64,
+  AIR_LC_V4F32, AIR_LC_V2F64
+};
+static inline AirLlvmCType air_lc_reg(unsigned size,unsigned align,unsigned lo,unsigned hi){
+  return (AirLlvmCType)(AIR_LC_REG | (align<<15) | (size<<10) | (hi<<5) | lo);
+}
+static inline AirLlvmCType air_lc_memory(unsigned tag,unsigned size,unsigned align){
+  return (AirLlvmCType)(tag | (size<<5) | align);
+}
+static inline unsigned air_lc_tag(AirLlvmCType t){return ((unsigned)t)&AIR_LC_TAG;}
+static inline unsigned air_lc_size(AirLlvmCType t){
+  return air_lc_tag(t)==AIR_LC_REG?((unsigned)t>>10)&31:((unsigned)t&~AIR_LC_TAG)>>5;
+}
+static inline unsigned air_lc_align(AirLlvmCType t){
+  return air_lc_tag(t)==AIR_LC_REG?((unsigned)t>>15)&31:(unsigned)t&31;
+}
+static inline unsigned air_lc_piece(AirLlvmCType t,unsigned lane){return ((unsigned)t>>(lane*5))&31;}
+static inline unsigned air_lc_piece_class(unsigned p){return !p?0:p<=AIR_LC_PTR?AIR_ABI_INTEGER:AIR_ABI_SSE;}
+static inline unsigned air_lc_piece_size(unsigned p){return p<=8?p:p==AIR_LC_FLOAT?4:p>=AIR_LC_V16I8?16:8;}
+
 
 /* Only the typed C definition consumes this source-level optimization
  * policy. It is not a calling-convention property. Zero preserves old output. */
@@ -129,6 +158,7 @@ const char *air_llvm_c_visibility_spelling(AirLlvmCVisibility v);
 /* Whether t is an ordinary C scalar after default argument promotions. */
 int air_llvm_c_promoted_vararg(AirLlvmCType t);
 int air_llvm_c_is_aggregate(AirLlvmCType t);
+int air_llvm_c_is_i128(AirLlvmCType t);
 /* Produce a physical slot signature from source-proven logical types.
  * Same all-or-stack GP/SSE bank policy as native CIR→AIR. Aggregate
  * variadics intentionally remain outside this bounded profile. */
