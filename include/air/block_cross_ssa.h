@@ -1,0 +1,824 @@
+#pragma once
+#include "block_gvn.h"
+#include "cross_source.h"
+
+/* IDs are one based. Initial definitions retain scheduled AIR index + 1.
+ * Zero means no reaching definition, never an implicit zero initializer. */
+typedef struct {
+  AirBlockId block;
+  AirSlotId slot;
+  AirValueId id;
+  uint32_t first, count, next;
+} AirCrossPhi;
+typedef struct {
+  AirBlockId pred;
+  uint32_t edge;
+  AirValueId value;
+  /* PRE may materialize one pure two-input expression on this edge. */
+  AirValueId lhs, rhs;
+} AirCrossInput;
+typedef struct {
+  AirType type;
+  AirValueId root, name;
+  AirBlockId block;
+  AirSlotId home;
+  uint32_t phi;
+} AirCrossValue;
+typedef struct {
+  uint32_t to, next;
+} AirCrossLink;
+typedef struct {
+  AirFlow graph;
+  const AirFunction *f;
+  AirCrossRequest *request;
+  AirCrossValue *value;
+  AirCrossPhi *phi;
+  AirCrossInput *input;
+  AirValueId max_id;
+  uint8_t *live;
+  unsigned np, ni, pcap, icap, vcap, budget;
+  uint32_t *head, *edge, *eligible;
+} AirCross;
+
+/* A value may be assigned to several locals. Ask for the origin of
+ * the particular definition/use, before following its canonical root. */
+static inline const AirCrossSource *air_cross_origin(const AirCross *x, AirValueId id) {
+  AirSlotId slot;
+  if (!id || id > x->max_id)
+    return NULL;
+  if (id > x->f->nv) {
+    if (!x->live[id])
+      return NULL;
+    unsigned p = x->value[id].phi;
+    if (!p)
+      return NULL;
+    slot = x->phi[p].slot;
+  } else {
+    const AirValue *v = &x->f->v[id - 1];
+    if (v->op != AIR_VSET && v->op != AIR_VGET)
+      return NULL;
+    slot = v->imm;
+  }
+  return slot < x->request->count && x->eligible[slot] ? x->request->source + slot : NULL;
+}
+
+static inline void air_cross_free(AirCross *x) {
+  air_flow_free(&x->graph);
+  free(x->live);
+  free(x->value);
+  free(x->phi);
+  free(x->input);
+  free(x->head);
+  *x = (AirCross){0};
+}
+
+static inline void *air_cross_reserve(void *old, unsigned *cap, unsigned need, size_t stride) {
+  if (need <= *cap)
+    return old;
+  if (need > 2 * AIR_MAX_VALUES)
+    return NULL;
+  unsigned n = *cap ? *cap : 16;
+  while (n < need)
+    n *= 2;
+  void *p = realloc(old, n * stride);
+  if (p)
+    *cap = n;
+  return p;
+}
+#define AIR_CROSS_GROW(array, capacity, need)                                                      \
+  do {                                                                                             \
+    void *grown = air_cross_reserve(array, &(capacity), need, sizeof *(array));                    \
+    if (!grown)                                                                                    \
+      goto fail;                                                                                   \
+    (array) = grown;                                                                               \
+  } while (0)
+
+static inline int air_cross_phi(AirCross *x, AirBlockId b, AirSlotId slot, AirValueId id) {
+  AirFlow *g = &x->graph;
+  unsigned n = g->roff[b + 1] - g->roff[b];
+  if (!air_flow_charge(&x->budget, n + 1))
+    return 0;
+  AIR_CROSS_GROW(x->phi, x->pcap, x->np + 2);
+  AIR_CROSS_GROW(x->input, x->icap, x->ni + n);
+  if (!id) {
+    id = x->f->nv + x->np + 1;
+    AIR_CROSS_GROW(x->value, x->vcap, id + 1);
+    x->value[id] = (AirCrossValue){x->f->vars[slot].type, id, id, b, 0, 0};
+  }
+  unsigned p = ++x->np;
+  x->phi[p] = (AirCrossPhi){b, slot, id, x->ni, n, x->head[b]};
+  x->value[id].phi = x->head[b] = p;
+  for (unsigned j = g->roff[b]; j < g->roff[b + 1]; j++)
+    x->input[x->ni++] = (AirCrossInput){.pred = g->from[j], .edge = x->edge[j]};
+  return 1;
+fail:
+  return 0;
+}
+
+/* Sparse DF lists. Paths for a join share their suffix, so stop at
+ * the first runner already visited for this join. */
+static inline int air_cross_place(AirCross *x) {
+  const AirFunction *f = x->f;
+  AirFlow *g = &x->graph;
+  unsigned n = g->n, m = f->nv, s = f->nvars;
+  uint32_t *buf = calloc(6 * n + m + s, sizeof *buf);
+  AirCrossLink *df = NULL;
+  unsigned used = 0, cap = 0;
+  if (!buf)
+    return 0;
+  uint32_t *seen = buf, *front = seen + n, *def = front + n, *live = def + n, *placed = live + n,
+           *work = placed + n, *link = work + n, *access = link + m;
+  if (g->roff[1])
+    goto fail;
+  for (unsigned b = 0; b < n; b++) {
+    if (g->roff[b + 1] - g->roff[b] < 2)
+      continue;
+    for (unsigned j = g->roff[b]; j < g->roff[b + 1]; j++) {
+      for (unsigned a = g->from[j]; a != g->idom[b] && seen[a] != b + 1; a = g->idom[a]) {
+        if (!air_flow_charge(&x->budget, 1))
+          goto fail;
+        seen[a] = b + 1;
+        AIR_CROSS_GROW(df, cap, used + 2);
+        df[++used] = (AirCrossLink){b, front[a]};
+        front[a] = used;
+      }
+    }
+  }
+  for (unsigned i = m; i--;) {
+    const AirValue *v = f->v + i;
+    if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v))
+      goto fail;
+    if (!g->reachable[g->block[i]]) {
+      x->value[i + 1] = (AirCrossValue){v->type, i + 1, i + 1, g->block[i], 0, 0};
+      continue;
+    }
+    if (v->op != AIR_VGET && v->op != AIR_VSET)
+      continue;
+    unsigned a = v->imm;
+    if (v->type != f->vars[a].type || v->aux || v->symbol_kind ||
+        (v->op == AIR_VSET && f->v[v->a].type != v->type) ||
+        (!air_int_width(v->type) && v->type != AIR_F64 && v->type != AIR_BOOL))
+      x->eligible[a] = 0;
+    link[i] = access[a];
+    access[a] = i + 1;
+  }
+  for (unsigned a = 0; a < s; a++) {
+    if (!x->eligible[a] || !access[a])
+      continue;
+    if (x->request->source[a].local)
+      x->request->promoted++;
+    unsigned stamp = a + 1, nd = 0, nl = 0;
+    for (unsigned k = access[a]; k; k = link[k - 1]) {
+      unsigned b = g->block[k - 1];
+      if (def[b] == stamp)
+        continue;
+      if (f->v[k - 1].op == AIR_VSET) {
+        def[b] = stamp;
+        work[nd++] = b;
+      } else if (live[b] != stamp) {
+        live[b] = stamp;
+        g->queue[nl++] = b;
+      }
+    }
+    while (nl) {
+      unsigned b = g->queue[--nl];
+      if (!air_flow_charge(&x->budget, 1 + g->roff[b + 1] - g->roff[b]))
+        goto fail;
+      for (unsigned j = g->roff[b]; j < g->roff[b + 1]; j++) {
+        unsigned pred = g->from[j];
+        if (live[pred] != stamp && def[pred] != stamp) {
+          live[pred] = stamp;
+          g->queue[nl++] = pred;
+        }
+      }
+    }
+    while (nd) {
+      unsigned b = work[--nd];
+      for (unsigned j = front[b]; j; j = df[j].next) {
+        if (!air_flow_charge(&x->budget, 1))
+          goto fail;
+        unsigned t = df[j].to;
+        if (live[t] != stamp || placed[t] == stamp)
+          continue;
+        if (!air_cross_phi(x, t, a, 0))
+          goto fail;
+        placed[t] = stamp;
+        if (def[t] != stamp)
+          work[nd++] = t;
+      }
+    }
+  }
+  free(df);
+  free(buf);
+  return 1;
+fail:
+  free(df);
+  free(buf);
+  return 0;
+}
+
+static inline int air_cross_binary(const AirValue *v) {
+  if (v->aux || v->symbol_kind || !air_int_width(v->type))
+    return 0;
+  switch (v->op) {
+  case AIR_ADD:
+  case AIR_SUB:
+  case AIR_MUL:
+  case AIR_AND:
+  case AIR_OR:
+  case AIR_XOR:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+/* A congruence class is not a definition. Search a bounded chain for
+ * an actual dominating instance, including sibling instances for PRE. */
+static inline AirValueId air_cross_find(AirCross *x, const uint32_t *prev, AirValueId id,
+                                        AirBlockId b) {
+  for (unsigned i = 0; id && i < AIR_GVN_PROBES; i++, id = prev[id])
+    if (air_flow_dominates(&x->graph, x->value[id].block, b))
+      return id;
+  return 0;
+}
+static inline int air_cross_literal(AirCross *x, unsigned id) {
+  if (!id || id > x->f->nv)
+    return 0;
+  const AirValue *v = &x->f->v[id - 1];
+  return v->op == AIR_IMM && !v->symbol_kind && !v->aux;
+}
+static inline void air_cross_number(AirCross *x, AirGvn *vn, uint32_t *last, uint32_t *prev,
+                                    unsigned id) {
+  AirCrossValue *d = x->value + id;
+  const AirValue *v = x->f->v + id - 1;
+  AirGvnKey key = {.op = v->op, .type = v->type};
+  if (air_cross_literal(x, id))
+    key.imm = v->imm;
+  else if (air_cross_binary(v)) {
+    key.lhs = x->value[v->a + 1].name;
+    key.rhs = x->value[v->b + 1].name;
+    if (v->op != AIR_SUB && key.lhs > key.rhs) {
+      unsigned tmp = key.lhs;
+      key.lhs = key.rhs;
+      key.rhs = tmp;
+    }
+  } else
+    return;
+  d->name = air_gvn_intern(vn, key, id);
+  if (v->op == AIR_IMM)
+    return;
+  unsigned leader = air_cross_find(x, prev, last[d->name], d->block);
+  if (leader && x->request->gvn) {
+    d->root = leader;
+
+  } else {
+    prev[id] = last[d->name];
+    last[d->name] = id;
+  }
+}
+static inline int air_cross_pre(AirCross *x, uint32_t *last, uint32_t *prev) {
+  const AirFunction *f = x->f;
+  AirFlow *g = &x->graph;
+  for (unsigned i = 0; i < f->nv; i++) {
+    const AirValue *v = f->v + i;
+    AirCrossValue *d = x->value + i + 1;
+    unsigned b = d->block, j = g->roff[b];
+    if (!g->reachable[b] || d->root != i + 1 || !air_cross_binary(v) || g->cyclic[b] ||
+        g->roff[b + 1] - j != 2)
+      continue;
+    unsigned a = x->value[v->a + 1].root, c = x->value[v->b + 1].root;
+    unsigned have[2];
+    for (unsigned k = 0; k < 2; k++)
+      have[k] = air_cross_find(x, prev, last[d->name], g->from[j + k]);
+    if (!have[0] && !have[1])
+      continue;
+    unsigned missing = have[0] ? 1 : 0, pred = g->from[j + missing];
+    if (!have[missing] &&
+        ((!air_cross_literal(x, a) && !air_flow_dominates(g, x->value[a].block, pred)) ||
+         (!air_cross_literal(x, c) && !air_flow_dominates(g, x->value[c].block, pred))))
+      continue;
+    /* Reuse the old ID for the phi. Earlier aliases still refer to it. */
+    if (!air_cross_phi(x, b, AIR_FLOW_NONE, i + 1))
+      return 0;
+    for (unsigned k = 0; k < 2; k++) {
+      AirCrossInput *in = x->input + x->ni - 2 + k;
+      in->value = have[k];
+      if (!have[k]) {
+        /* One synthetic typed edge definition per partially available
+         * expression. The phi itself keeps the original join ID. */
+        in->value = f->nv + x->np;
+        AIR_CROSS_GROW(x->value, x->vcap, in->value + 1);
+        x->value[in->value] = (AirCrossValue){v->type, in->value, x->value[i + 1].name, pred, 0, 0};
+        in->lhs = a;
+        in->rhs = c;
+      }
+    }
+    x->request->partial++;
+  }
+  return 1;
+fail:
+  return 0;
+}
+
+static inline int air_cross_rename(AirCross *x) {
+  const AirFunction *f = x->f;
+  AirFlow *g = &x->graph;
+  unsigned m = f->nv, n = g->n, h = 16;
+  while (h < 2 * m)
+    h *= 2;
+  AirGvn vn = {.mask = h - 1};
+  unsigned *buf = calloc(h + 3 * (m + 1) + x->np + f->nvars + g->off[n], sizeof *buf);
+  if (!buf)
+    return 0;
+  vn.keys = calloc(m + 1, sizeof *vn.keys);
+  if (!vn.keys)
+    goto fail;
+  vn.hash = buf;
+  unsigned *last = buf + h, *prev = last + m + 1, *undo = prev + m + 1, *cur = undo + m + 1 + x->np,
+           *ordinal = cur + f->nvars;
+  for (unsigned b = 0; b < n; b++)
+    for (unsigned j = g->roff[b]; j < g->roff[b + 1]; j++)
+      ordinal[x->edge[j]] = j - g->roff[b];
+  unsigned top = 0, b = 0;
+  for (;;) {
+    g->queue[top++] = b;
+    g->tail[b] = g->child[b];
+    for (unsigned p = x->head[b]; p; p = x->phi[p].next) {
+      AirCrossPhi *phi = x->phi + p;
+      undo[phi->id] = cur[phi->slot];
+      cur[phi->slot] = phi->id;
+    }
+    const AirBlock *bb = &f->block[b];
+    for (unsigned i = bb->start; i < bb->end; i++) {
+      const AirValue *v = f->v + i;
+      unsigned id = i + 1;
+      AirCrossValue *d = &x->value[id];
+      *d = (AirCrossValue){v->type, id, id, b, 0, 0};
+      if ((v->op == AIR_VSET || v->op == AIR_VGET) && x->eligible[v->imm]) {
+        unsigned slot = v->imm;
+        if (v->op == AIR_VSET) {
+          undo[id] = cur[slot];
+          cur[slot] = x->value[v->a + 1].root;
+        }
+        if (!cur[slot])
+          goto fail;
+        d->root = cur[slot];
+        d->name = x->value[d->root].name;
+      } else if (v->op == AIR_COPY && !v->aux && !v->symbol_kind && v->type == f->v[v->a].type) {
+        d->root = x->value[v->a + 1].root;
+        d->name = x->value[d->root].name;
+      } else if (x->request->gvn || x->request->pre)
+        air_cross_number(x, &vn, last, prev, id);
+    }
+    for (unsigned e = g->off[b]; e < g->off[b + 1]; e++)
+      for (unsigned p = x->head[g->to[e]]; p; p = x->phi[p].next) {
+        AirCrossPhi *phi = x->phi + p;
+        if (!cur[phi->slot])
+          goto fail;
+        x->input[phi->first + ordinal[e]].value = cur[phi->slot];
+      }
+    /* Restore versions on the way out, without recursion or a slot
+     * snapshot per block. Each assignment is its own undo record. */
+    while (top) {
+      b = g->queue[top - 1];
+      unsigned child = g->tail[b];
+      if (child != AIR_FLOW_NONE) {
+        g->tail[b] = g->next[child];
+        b = child;
+        break;
+      }
+      bb = f->block + b;
+      for (unsigned i = bb->end; i-- > bb->start;) {
+        const AirValue *v = f->v + i;
+        if (v->op == AIR_VSET && x->eligible[v->imm])
+          cur[v->imm] = undo[i + 1];
+      }
+      for (unsigned p = x->head[b]; p; p = x->phi[p].next)
+        cur[x->phi[p].slot] = undo[x->phi[p].id];
+      top--;
+    }
+    if (!top)
+      break;
+  }
+  if (x->request->pre && !air_cross_pre(x, last, prev))
+    goto fail;
+  free(buf);
+  free(vn.keys);
+  return 1;
+fail:
+  free(buf);
+  free(vn.keys);
+  return 0;
+}
+
+/* A reference count would keep a dead cycle of loop phis alive. Start
+ * from the same observable roots as block liveness, except that promoted
+ * writes have become SSA definitions. Keep use sites distinct from their
+ * canonical values so a dead alias never requests an allocator home. */
+enum { AIR_CROSS_LIVE = 1, AIR_CROSS_USE = 2 };
+static inline void air_cross_mark(AirCross *x, AirValueId *stack, unsigned *top, AirValueId id,
+                                  unsigned flags) {
+  if (!x->live[id])
+    stack[(*top)++] = id;
+  x->live[id] |= AIR_CROSS_LIVE | flags;
+}
+
+static inline int air_cross_prune(AirCross *x) {
+  const AirFunction *f = x->f;
+  x->max_id = f->nv + x->np;
+  x->live = calloc(x->max_id + 1, sizeof *x->live);
+  AirValueId *stack = malloc(x->max_id * sizeof *stack);
+  if (!stack || !x->live) {
+    free(stack);
+    return 0;
+  }
+  unsigned top = 0;
+#define CROSS_USE(i) air_cross_mark(x, stack, &top, (i) + 1, AIR_CROSS_USE)
+  for (unsigned b = 0; b < f->nb; b++) {
+    const AirBlock *bb = f->block + b;
+    if (!x->graph.reachable[b]) {
+      /* These blocks were deliberately excluded from renaming. */
+      memset(x->live + bb->start + 1, AIR_CROSS_LIVE, bb->end - bb->start);
+      continue;
+    }
+    if (air_exit_has_value(bb->exit))
+      CROSS_USE(bb->result);
+    for (unsigned i = bb->start; i < bb->end; i++) {
+      const AirValue *v = f->v + i;
+      if (v->op == AIR_VSET && x->eligible[v->imm])
+        continue;
+      if (air_has_side_effect(v->op) && !air_rem_is_nontrapping(f, v))
+        CROSS_USE(i);
+    }
+  }
+  /* Each definition enters the stack at most once. Call descriptor work
+   * was bounded by air_flow_safe and phi inputs by the placement budget. */
+  while (top) {
+    AirValueId id = stack[--top];
+    const AirCrossValue *d = x->value + id;
+    if (d->root != id) {
+      if (air_cross_binary(f->v + id - 1))
+        x->request->reused++;
+      air_cross_mark(x, stack, &top, d->root, 0);
+      continue;
+    }
+    if (d->phi) {
+      const AirCrossPhi *phi = x->phi + d->phi;
+      for (unsigned j = 0; j < phi->count; j++) {
+        const AirCrossInput *in = x->input + phi->first + j;
+        if (in->lhs) {
+          /* Synthetic PRE definitions have no original instruction. */
+          x->live[in->value] = AIR_CROSS_LIVE;
+          air_cross_mark(x, stack, &top, in->lhs, 0);
+          air_cross_mark(x, stack, &top, in->rhs, 0);
+        } else {
+          air_cross_mark(x, stack, &top, in->value, 0);
+        }
+      }
+      continue;
+    }
+    const AirValue *v = f->v + id - 1;
+    if (v->op == AIR_CALL) {
+      const AirCall *c = f->calls + v->aux;
+      if (!c->is_short)
+        CROSS_USE(v->a);
+      for (unsigned j = 0; j < c->nargs; j++)
+        CROSS_USE(f->call_args[c->arg_start + j].val);
+      if (c->has_vargc_val)
+        CROSS_USE(c->vargc_val);
+    } else {
+      int ar = air_arity(v->op);
+      if (ar >= 1)
+        CROSS_USE(v->a);
+      if (ar >= 2)
+        CROSS_USE(v->b);
+      if (ar == 3)
+        CROSS_USE(v->c);
+    }
+  }
+#undef CROSS_USE
+  free(stack);
+
+  /* Compact before planning edges or homes. Keep SSA IDs stable and
+   * rebuild only the indices into the two packed phi arrays. */
+  unsigned np = 0, ni = 0;
+  memset(x->head, 0, f->nb * sizeof *x->head);
+  for (unsigned p = 1; p <= x->np; p++) {
+    AirCrossPhi phi = x->phi[p];
+    if (!x->live[phi.id]) {
+      x->value[phi.id].phi = 0;
+      if (phi.slot == AIR_FLOW_NONE)
+        x->request->partial--;
+      continue;
+    }
+    if (ni != phi.first)
+      memmove(x->input + ni, x->input + phi.first, phi.count * sizeof *x->input);
+    phi.first = ni;
+    ni += phi.count;
+    phi.next = x->head[phi.block];
+    x->phi[++np] = phi;
+    x->value[phi.id].phi = x->head[phi.block] = np;
+  }
+  x->request->phis = x->np = np;
+  x->request->inputs = x->ni = ni;
+  return 1;
+}
+
+static inline int air_cross_build(AirCross *x, const AirFunction *f, AirCrossRequest *r) {
+  if (!r || (r->count && !r->source) || !air_flow_prepare(f, &x->graph))
+    return 0;
+  AirFlow *g = &x->graph;
+  unsigned n = g->n, e = g->off[n];
+  x->f = f;
+  x->request = r;
+  x->budget = 32 * (f->nv + n + e);
+  x->head = calloc(n + e + f->nvars, sizeof *x->head);
+  if (!x->head)
+    return 0;
+  x->edge = x->head + n;
+  x->eligible = x->edge + e;
+  for (unsigned a = 0; a < r->count && a < f->nvars; a++)
+    x->eligible[a] = r->source[a].cir && r->source[a].type == f->vars[a].type;
+  memcpy(g->tail, g->roff, n * sizeof *g->tail);
+  for (unsigned j = 0; j < e; j++)
+    x->edge[g->tail[g->to[j]]++] = j;
+  /* Restrict incoming edges to reachable predecessors before walking
+   * idoms. Keep forward ordinals stable for switch and branch rewriting. */
+  unsigned kept = 0;
+  for (unsigned b = 0; b < n; b++) {
+    unsigned start = g->roff[b];
+    g->roff[b] = kept;
+    for (unsigned j = start; j < g->roff[b + 1]; j++)
+      if (g->reachable[g->from[j]]) {
+        g->from[kept] = g->from[j];
+        x->edge[kept++] = x->edge[j];
+      }
+  }
+  g->roff[n] = kept;
+  AIR_CROSS_GROW(x->value, x->vcap, f->nv + 1);
+  return air_cross_place(x) && air_cross_rename(x) && air_cross_prune(x);
+fail:
+  return 0;
+}
+#undef AIR_CROSS_GROW
+
+/* Only the allocator adapter assigns homes. All source reads of one
+ * edge precede all destination writes, including on loop backedges. */
+typedef struct {
+  AirCross *x;
+  AirFunction out;
+  uint32_t *map, *scratch;
+  int overflow;
+} AirCrossLower;
+static inline void air_cross_dispose(AirCrossLower *l) {
+  AirFunction *o = &l->out;
+  free(o->v);
+  free(o->block);
+  free(o->vars);
+  free(o->calls);
+  free(o->call_args);
+  free(o->switches);
+  free(o->switch_cases);
+  free(l->map);
+  *l = (AirCrossLower){0};
+}
+static inline void air_cross_home(AirCrossLower *l, unsigned id) {
+  AirCrossValue *d = l->x->value + id;
+  if (!d->home) {
+    l->out.vars[l->out.nvars].type = d->type;
+    d->home = ++l->out.nvars;
+  }
+}
+static inline unsigned air_cross_emit(AirCrossLower *l, AirValue v) {
+  AirFunction *o = &l->out;
+  if (o->nv == o->vcap) {
+    l->overflow = 1;
+    return 0;
+  }
+  if (v.op == AIR_VSET || v.op == AIR_VGET)
+    o->vars[v.imm].uses++;
+  o->v[o->nv] = v;
+  return o->nv++;
+}
+static inline unsigned air_cross_read(AirCrossLower *l, unsigned id) {
+  AirCrossValue *d = l->x->value + id;
+  if (air_cross_literal(l->x, id))
+    return air_cross_emit(l, l->x->f->v[id - 1]);
+  return air_cross_emit(l, (AirValue){.op = AIR_VGET, .type = d->type, .imm = d->home - 1});
+}
+/* A predecessor with a single exit can pass a local register directly. */
+static inline int air_cross_local_input(AirCross *x, unsigned pred, unsigned id) {
+  return !x->value[id].phi && x->value[id].block == pred &&
+         x->graph.off[pred + 1] - x->graph.off[pred] == 1;
+}
+static inline unsigned air_cross_input_read(AirCrossLower *l, unsigned pred, unsigned id) {
+  return air_cross_local_input(l->x, pred, id) ? l->map[id - 1] : air_cross_read(l, id);
+}
+
+static inline void air_cross_copies(AirCrossLower *l, unsigned e, unsigned ordinal) {
+  AirCross *x = l->x;
+  unsigned first = x->head[x->graph.to[e]];
+  for (unsigned p = first; p; p = x->phi[p].next) {
+    const AirCrossInput *in = x->input + x->phi[p].first + ordinal;
+    if (in->value == x->phi[p].id)
+      continue;
+    if (!in->lhs)
+      l->scratch[p] = air_cross_input_read(l, in->pred, in->value);
+    else {
+      AirValue expr = x->f->v[x->phi[p].id - 1];
+      expr.a = air_cross_input_read(l, in->pred, in->lhs);
+      expr.b = air_cross_input_read(l, in->pred, in->rhs);
+      l->scratch[p] = air_cross_emit(l, expr);
+    }
+  }
+  for (unsigned p = first; p; p = x->phi[p].next) {
+    if (x->input[x->phi[p].first + ordinal].value == x->phi[p].id)
+      continue;
+    AirCrossValue *d = x->value + x->phi[p].id;
+    air_cross_emit(
+        l, (AirValue){.op = AIR_VSET, .type = d->type, .a = l->scratch[p], .imm = d->home - 1});
+  }
+}
+
+static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
+  const AirFunction *f = x->f;
+  AirFlow *g = &x->graph;
+  unsigned m = f->nv, n = g->n, edges = g->off[n], nb = n, ns = 0, nc = 0;
+  unsigned bound = 2 * m + 4 * x->ni;
+  /* Many aliases vanish. Only actual emitted size is an AIR limit. */
+  if (bound > AIR_MAX_VALUES)
+    bound = AIR_MAX_VALUES;
+  l->x = x;
+  l->map = calloc(m + x->np + 1 + n + 3 * edges + f->nvars, sizeof *l->map);
+  if (!l->map)
+    return 0;
+  l->scratch = l->map + m;
+  unsigned *block = l->scratch + x->np + 1, *split = block + n, *ordinal = split + edges,
+           *moves = ordinal + edges, *opaque = moves + edges;
+  for (unsigned p = 1; p <= x->np; p++) {
+    AirCrossPhi *phi = x->phi + p;
+    for (unsigned j = 0; j < phi->count; j++) {
+      AirCrossInput *in = x->input + phi->first + j;
+      if (in->value != phi->id)
+        moves[in->edge] = 1;
+    }
+  }
+  for (unsigned b = 0; b < n; b++) {
+    for (unsigned j = g->roff[b]; j < g->roff[b + 1]; j++)
+      ordinal[x->edge[j]] = j - g->roff[b];
+    if (f->block[b].exit == AIR_SWITCH) {
+      ns++;
+      nc += g->off[b + 1] - g->off[b] - 1;
+    }
+    if (g->reachable[b] && g->off[b + 1] - g->off[b] > 1)
+      for (unsigned e = g->off[b]; e < g->off[b + 1]; e++)
+        if (moves[e])
+          nb++;
+  }
+  if (nb > AIR_MAX_BLOCKS)
+    return 0;
+  /* Only a split fallthrough must immediately follow its predecessor.
+   * Keep all other edge blocks out of the original layout. */
+  unsigned next = 0;
+  for (unsigned b = 0; b < n; b++) {
+    block[b] = next++;
+    unsigned e = g->off[b];
+    if (g->reachable[b] && f->block[b].exit == AIR_JNZ && moves[e])
+      split[e] = next++;
+  }
+  unsigned extra = next;
+  for (unsigned b = 0; b < n; b++)
+    if (g->reachable[b] && g->off[b + 1] - g->off[b] > 1)
+      for (unsigned e = g->off[b]; e < g->off[b + 1]; e++)
+        if (!split[e] && moves[e])
+          split[e] = extra++;
+  AirFunction *o = &l->out;
+  *o = *f;
+  o->nv = o->nvars = o->nswitch_cases = o->nswitches = 0;
+  o->nb = nb;
+  o->vcap = bound;
+  o->bcap = nb;
+  o->varcap = m + x->np + f->nvars;
+  o->switchcap = ns;
+  o->switch_casecap = nc;
+  o->callcap = f->ncalls;
+  o->call_argcap = f->ncall_args;
+  o->v = malloc(bound * sizeof *o->v);
+  o->block = calloc(nb, sizeof *o->block);
+  o->vars = calloc(o->varcap, sizeof *o->vars);
+  o->switches = calloc(ns, sizeof *o->switches);
+  o->switch_cases = calloc(nc, sizeof *o->switch_cases);
+  o->calls = malloc(f->ncalls * sizeof *o->calls);
+  o->call_args = malloc(f->ncall_args * sizeof *o->call_args);
+  if (!o->v || !o->block || !o->vars || (ns && !o->switches) || (nc && !o->switch_cases) ||
+      (f->ncalls && !o->calls) || (f->ncall_args && !o->call_args))
+    return 0;
+  for (unsigned i = 0; i < m; i++)
+    if (x->live[i + 1] && (f->v[i].op == AIR_VSET || f->v[i].op == AIR_VGET) &&
+        (!g->reachable[g->block[i]] || !x->eligible[f->v[i].imm]))
+      opaque[f->v[i].imm] = 1;
+  for (unsigned a = 0; a < f->nvars; a++)
+    if (opaque[a]) {
+      opaque[a] = o->nvars;
+      o->vars[o->nvars++].type = f->vars[a].type;
+    }
+  for (unsigned p = 1; p <= x->np; p++)
+    air_cross_home(l, x->phi[p].id);
+  for (unsigned j = 0; j < x->ni; j++) {
+    AirCrossInput *in = x->input + j;
+    unsigned src[] = {in->lhs ? 0 : in->value, in->lhs, in->rhs};
+    for (unsigned k = 0; k < 3; k++)
+      if (src[k] && !air_cross_literal(x, src[k]) && !air_cross_local_input(x, in->pred, src[k]))
+        air_cross_home(l, src[k]);
+  }
+  for (unsigned i = 0; i < m; i++) {
+    unsigned id = x->value[i + 1].root;
+    if (x->live[i + 1] && f->v[i].op != AIR_VSET && x->value[id].block != g->block[i] &&
+        !air_cross_literal(x, id))
+      air_cross_home(l, id);
+  }
+  unsigned *map = l->map;
+  for (unsigned b = 0; b < n; b++) {
+    const AirBlock *old = f->block + b;
+    AirBlock *bb = o->block + block[b];
+    *bb = *old;
+    bb->start = o->nv;
+    for (unsigned i = old->start; i < old->end; i++) {
+      AirValue v = f->v[i];
+      unsigned id = x->value[i + 1].root;
+      AirCrossValue *d = x->value + id;
+      if (!x->live[i + 1] || (d->phi && !(x->live[i + 1] & AIR_CROSS_USE)))
+        continue;
+      if (id != i + 1 || d->phi) {
+        map[i] = d->block == b && !d->phi ? map[id - 1] : air_cross_read(l, id);
+        continue;
+      }
+      int ar = air_arity(v.op);
+      if (ar >= 1 || (v.op == AIR_CALL && !f->calls[v.aux].is_short))
+        v.a = map[v.a];
+      if (ar >= 2)
+        v.b = map[v.b];
+      if (ar == 3)
+        v.c = map[v.c];
+      if (v.op == AIR_VGET || v.op == AIR_VSET)
+        v.imm = opaque[v.imm];
+      map[i] = air_cross_emit(l, v);
+      if (d->home)
+        air_cross_emit(
+            l, (AirValue){.op = AIR_VSET, .type = d->type, .a = map[i], .imm = d->home - 1});
+    }
+    if (air_exit_has_value(bb->exit))
+      bb->result = map[old->result];
+    unsigned first = g->off[b], end = g->off[b + 1];
+    if (g->reachable[b] && end - first == 1)
+      air_cross_copies(l, first, ordinal[first]);
+    bb->end = o->nv;
+    if (bb->exit == AIR_SWITCH) {
+      AirSwitch sw = f->switches[old->target];
+      unsigned start = sw.start;
+      sw.start = o->nswitch_cases;
+      sw.default_block = split[first] ? split[first] : block[g->to[first]];
+      for (unsigned k = 0; k < sw.count; k++) {
+        unsigned e = first + 1 + k;
+        AirSwitchCase c = f->switch_cases[start + k];
+        c.block = split[e] ? split[e] : block[g->to[e]];
+        o->switch_cases[o->nswitch_cases++] = c;
+      }
+      bb->target = o->nswitches;
+      o->switches[o->nswitches++] = sw;
+    } else if (bb->exit == AIR_JMP || bb->exit == AIR_JNZ) {
+      unsigned e = end - 1;
+      bb->target = split[e] ? split[e] : block[g->to[e]];
+    }
+    if (bb->exit == AIR_JNZ && split[first]) {
+      AirBlock *edge = o->block + split[first];
+      edge->start = o->nv;
+      air_cross_copies(l, first, ordinal[first]);
+      edge->end = o->nv;
+      edge->exit = AIR_JMP;
+      edge->target = block[g->to[first]];
+    }
+  }
+  for (unsigned e = 0; e < edges; e++)
+    if (split[e] >= next) {
+      AirBlock *edge = o->block + split[e];
+      edge->start = o->nv;
+      air_cross_copies(l, e, ordinal[e]);
+      edge->end = o->nv;
+      edge->exit = AIR_JMP;
+      edge->target = block[g->to[e]];
+    }
+  for (unsigned i = 0; i < f->ncalls; i++) {
+    o->calls[i] = f->calls[i];
+    if (o->calls[i].has_vargc_val)
+      o->calls[i].vargc_val = map[f->calls[i].vargc_val];
+  }
+  for (unsigned i = 0; i < f->ncall_args; i++) {
+    o->call_args[i] = f->call_args[i];
+    if (f->call_args[i].val < m)
+      o->call_args[i].val = map[f->call_args[i].val];
+  }
+  x->request->splits = nb - n;
+  return !l->overflow && air_valid(o);
+}

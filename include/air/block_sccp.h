@@ -124,6 +124,7 @@ static inline AirSccpLat air_sccp_eval(const AirFunction *f, const AirValue *v,
                                        const AirSccpLat *state) {
   AirSccpLat x = {0}, y = {0}, z = {0};
   int arity = air_arity(v->op);
+  if (v->symbol_kind) return air_sccp_over();
   if (v->op == AIR_IMM)
     return air_sccp_const(v->type, v->imm);
   if (v->op == AIR_VGET)
@@ -207,9 +208,13 @@ static inline int air_sccp_edge(const AirFunction *f, const AirBlock *b,
   }
 }
 
+static inline AirSccpStats air_sccp_wide(AirFunction *f,int indirect);
+
 /* Bounded SCCP. Returns the number of rewritten values. */
 static inline AirSccpStats air_sccp(AirFunction *f) {
   AirSccpStats st = {0};
+  if(f && (f->nb>AIR_CFG_MAX_BLOCKS||f->nvars>AIR_SCCP_MAX_VARS) && air_flow_enabled())
+    return air_sccp_wide(f,0);
   if (!f || !air_can_schedule(f) || f->nb > AIR_CFG_MAX_BLOCKS ||
       f->nvars > AIR_SCCP_MAX_VARS || f->nb > 64)
     return st;
@@ -358,8 +363,145 @@ static inline int air_sccp_indirect_edge(AirSccpIndirectWork *w,unsigned to,
   return 1;
 }
 
+static inline AirSccpStats air_sccp_commit(AirFunction *f, const AirSccpLat *vl,
+                                           const uint8_t *ever) {
+  AirSccpStats st = {0};
+  for (unsigned k = 0; k < f->nb; k++)
+    if (ever[k]) {
+      AirBlock *b = &f->block[k];
+      ++st.blocks;
+      if (b->exit == AIR_JNZ && vl[b->result].kind == AIR_SCCP_CONST &&
+          air_int_width(vl[b->result].type) == 64) {
+        b->target = vl[b->result].imm ? b->target : k + 1;
+        b->exit = AIR_JMP;
+        ++st.branches;
+      }
+      for (unsigned i = b->start; i < b->end; i++) {
+        AirValue *v = &f->v[i];
+        if (vl[i].kind != AIR_SCCP_CONST || vl[i].type != v->type || v->op == AIR_IMM ||
+            v->op == AIR_VSET || v->op == AIR_RAW_ASM || v->op == AIR_ARG || v->op == AIR_NOP)
+          continue;
+        v->op = AIR_IMM;
+        v->imm = vl[i].imm;
+        v->a = v->b = v->c = 0;
+        v->aux = 0;
+        ++st.folds;
+      }
+    }
+  return st;
+}
+
+/* For mutable slots require a store on every incoming path. A bounded
+ * backwards search fails closed on cycles, long paths and entry reads. */
+static inline int air_sccp_initialized(const AirFunction *f, const AirFlow *g, AirBlockId k,
+                                       AirValueId end, AirSlotId slot, unsigned *budget) {
+  if (!air_flow_charge(budget, 1))
+    return 0;
+  while (end > f->block[k].start) {
+    if (!air_flow_charge(budget, 1))
+      return 0;
+    const AirValue *v = f->v + --end;
+    if (v->op == AIR_VSET && v->imm == slot)
+      return 1;
+  }
+  if (!k)
+    return 0;
+  for (unsigned j = g->roff[k]; j < g->roff[k + 1]; j++) {
+    unsigned p = g->from[j];
+    if (!air_flow_charge(budget, 1))
+      return 0;
+    if (g->reachable[p] &&
+        (p >= f->nb || !air_sccp_initialized(f, g, p, f->block[p].end, slot, budget)))
+      return 0;
+  }
+  return 1;
+}
+
+/* Sparse executable-block worklist. Each slot joins all executable
+ * definitions, so overwritten values can lose precision but never exclude
+ * a reaching definition. Each rise notifies subscribers at most twice. */
+static inline AirSccpStats air_sccp_wide(AirFunction *f, int indirect) {
+  AirSccpStats st = {0};
+  AirFlow g = {0};
+  AirSccpLat *vl = NULL;
+  unsigned top = 0, m = f->nv, s = f->nvars;
+  if (!(indirect ? air_flow_indirect(f, &g) : air_flow_prepare(f, &g)))
+    goto done;
+  vl = calloc(1, (m + s) * sizeof *vl + (m + 2 * s) * sizeof(AirValueId) + g.n);
+  if (!vl)
+    goto done;
+  AirSccpLat *state = vl + m;
+  AirValueId *writer = (AirValueId *)(state + s), *head = writer + s, *link = head + s;
+  uint8_t *ever = (uint8_t *)(link + m);
+  air_flow_writers(f, &g, writer);
+  for (unsigned i = 0; i < m; i++)
+    if (f->v[i].op == AIR_VGET) {
+      AirSlotId slot = f->v[i].imm;
+      unsigned k = g.block[i], def = writer[slot] - 1, steps = 48;
+      int initialized = def != AIR_FLOW_NONE ? air_flow_dominates(&g, g.block[def], k) &&
+                                                   (g.block[def] != k || def < i)
+                                             : air_sccp_initialized(f, &g, k, i, slot, &steps);
+      if (!initialized) {
+        vl[i] = air_sccp_over();
+        continue;
+      }
+      link[i] = head[slot];
+      head[slot] = i + 1;
+    }
+  unsigned budget = 16 * (m + g.n + g.off[g.n]);
+  ever[0] = 1;
+  air_flow_push(&g, &top, 0);
+  while (top) {
+    unsigned k = g.queue[--top];
+    g.queued[k] = 0;
+    const AirBlock hub = {.exit = AIR_NEXT};
+    const AirBlock *b = k < f->nb ? f->block + k : &hub;
+    if (!air_flow_charge(&budget, 1 + b->end - b->start + g.off[k + 1] - g.off[k]))
+      goto done;
+    for (unsigned i = b->start; i < b->end; i++) {
+      const AirValue *v = f->v + i;
+      if (v->op == AIR_VSET) {
+        AirSlotId slot = v->imm;
+        if (!head[slot])
+          continue;
+        AirSccpLat l = vl[v->a];
+        if (l.kind == AIR_SCCP_CONST && l.type != f->vars[slot].type)
+          l = air_sccp_over();
+        if (air_sccp_join(&state[slot], l))
+          for (unsigned p = head[slot]; p; p = link[p - 1]) {
+            unsigned use = g.block[p - 1];
+            if (ever[use] && (use != k || p - 1 < i))
+              air_flow_push(&g, &top, use);
+          }
+        continue;
+      }
+      if (vl[i].kind == AIR_SCCP_OVER)
+        continue;
+      air_sccp_join(&vl[i], air_sccp_indirect_eval(f, v, vl, state));
+    }
+    for (unsigned j = g.off[k]; j < g.off[k + 1]; j++) {
+      unsigned t = g.to[j];
+      if (b->exit == AIR_JNZ && vl[b->result].kind == AIR_SCCP_CONST &&
+          t != (vl[b->result].imm ? b->target : k + 1))
+        continue;
+      if (!ever[t]) {
+        ever[t] = 1;
+        air_flow_push(&g, &top, t);
+      }
+    }
+  }
+  st = air_sccp_commit(f, vl, ever);
+done:
+  free(vl);
+  air_flow_free(&g);
+  return st;
+}
+
 static inline AirSccpStats air_sccp_indirect(AirFunction *f) {
   AirSccpStats st={0};
+  if(f && (f->nb>AIR_INDIRECT_SCCP_BLOCKS||f->nvars>AIR_INDIRECT_SCCP_VARS||
+     (size_t)f->nb*f->nvars>AIR_INDIRECT_SCCP_CELLS) && air_flow_enabled())
+    return air_sccp_wide(f,1);
   if(!f||!f->nb||f->nb>AIR_INDIRECT_SCCP_BLOCKS||f->nvars>AIR_INDIRECT_SCCP_VARS||
      (size_t)f->nb*f->nvars>AIR_INDIRECT_SCCP_CELLS||f->x64_cfi||f->x64_debug||
      f->block_counts||f->branch_prob||f->ncir_hazard_certs)return st;
@@ -429,20 +571,7 @@ static inline AirSccpStats air_sccp_indirect(AirFunction *f) {
     }
 #undef EDGE
   }
-  for(unsigned k=0;k<nb;k++)if(w.ever[k]){
-    AirBlock *b=&f->block[k];++st.blocks;
-    if(b->exit==AIR_JNZ&&vl[b->result].kind==AIR_SCCP_CONST&&
-       air_int_width(vl[b->result].type)==64){
-      b->target=vl[b->result].imm?b->target:k+1;b->exit=AIR_JMP;++st.branches;
-    }
-    for(unsigned i=b->start;i<b->end;i++){
-      AirValue *v=&f->v[i];
-      if(vl[i].kind!=AIR_SCCP_CONST||vl[i].type!=v->type||
-         v->op==AIR_IMM||v->op==AIR_VSET||v->op==AIR_RAW_ASM||
-         v->op==AIR_ARG||v->op==AIR_NOP)continue;
-      v->op=AIR_IMM;v->imm=vl[i].imm;v->a=v->b=v->c=0;v->aux=0;++st.folds;
-    }
-  }
+  st=air_sccp_commit(f,vl,w.ever);
 done:
   free(targets);free(vl);free(w.in);free(w.queue);free(w.queued);free(w.ever);
   return st;

@@ -9,6 +9,7 @@
 #pragma once
 #include "air_aa.h"
 #include "block_ir.h"
+#include "block_flow.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,6 +88,23 @@ static inline const AirCall *aa_call_record(const AirFunction *f,
   if (c->has_vargc_val && c->vargc_val >= f->nv)
     return NULL;
   return c;
+}
+
+/* The caller spills register results into its own frame even if the
+ * callee is read-only and no frame pointer escapes. Use the same padded
+ * home as air_valid_ex, including both COMPLEX_X87 lanes. */
+static inline int aa_call_writes_home(const AirCall *call, AirFrameRange access) {
+  if (!call) return 1;
+  if (!call->sysv_ret_abi) return 0;
+  unsigned size = call->sysv_ret_abi == AIR_ABI_COMPLEX_X87 ? 32u : 16u;
+  AirFrameRange home = {call->sysv_ret_offset, size, 1};
+  return !access.known || air_aa_ranges_overlap(home, access);
+}
+
+/* A table symbol's imm is only a placeholder. Numeric facts cannot carry
+ * its identity through masking, extension or a meet. */
+static inline int aa_numeric_imm(const AirValue *v) {
+  return v->op == AIR_IMM && v->symbol_kind == AIR_SYMBOL_NONE;
 }
 
 /* Identify AirVars that have a single AIR_VSET in the entry block (block 0)
@@ -371,7 +389,7 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
           root = r;
           off = aa_value_offset(&fa, base);
           exact = aa_value_exact(&fa, base);
-          if (exact && other < nv && f->v[other].op == AIR_IMM) {
+          if (exact && other < nv && aa_numeric_imm(&f->v[other])) {
             int64_t imm = (int64_t)f->v[other].imm;
             if (is_sub && ra) imm = -imm;
             if ((imm > 0 && off > INT64_MAX - imm) ||
@@ -542,7 +560,7 @@ static inline int aa_same_addr_expr(const AirFunction *f, const AirBlock *b,
   while (f->v[y].op == AIR_COPY && f->v[y].a < f->nv) y = f->v[y].a;
   if (x == y) return 1;
   const AirValue *vx = &f->v[x], *vy = &f->v[y];
-  if (vx->op != vy->op || vx->type != vy->type) return 0;
+  if (vx->op != vy->op || vx->type != vy->type || vx->symbol_kind || vy->symbol_kind) return 0;
   switch (vx->op) {
   case AIR_IMM:
   case AIR_ARG:
@@ -613,7 +631,7 @@ static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
         air_mem_has_unknown_mode(v) || v->b >= f->nv)
       continue;
     const AirValue *rhs = &f->v[v->b];
-    int ok_imm = !((unsigned)v->aux & 32u) && rhs->op == AIR_IMM;
+    int ok_imm = !((unsigned)v->aux & 32u) && aa_numeric_imm(rhs);
     int ok_vget = rhs->op == AIR_VGET && rhs->imm < f->nvars && rhs->imm < 64 &&
                   (((unsigned)v->aux & 15u) == 8u);
     if (!ok_imm && !ok_vget) continue;
@@ -679,7 +697,7 @@ static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
         if (!air_aa_frame_offset_ex(facts, f, v->a, &soff)) continue;
         AirFrameRange sr = {soff, sw, 1};
         int is_const_int = !((unsigned)v->aux & 32u) && v->b < f->nv &&
-                           f->v[v->b].op == AIR_IMM;
+                           aa_numeric_imm(&f->v[v->b]);
         int is_vget8 = sw == 8u && v->b >= b->start && v->b < i &&
                        f->v[v->b].op == AIR_VGET &&
                        f->v[v->b].imm < f->nvars && f->v[v->b].imm < 64 &&
@@ -705,8 +723,15 @@ static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
             b_gen[k][s] = 0;
           }
         }
-      } else if (v->op == AIR_CALL || v->op == AIR_LOAD || v->op == AIR_VGET ||
-                 v->op == AIR_NOP) {
+      } else if (v->op == AIR_CALL) {
+        const AirCall *call = aa_call_record(f, v);
+        if (!call || call->sysv_ret_abi)
+          for (unsigned s = 0; s < nslots; s++)
+            if (aa_call_writes_home(call, (AirFrameRange){slots[s].off, slots[s].width, 1})) {
+              b_kill[k][s] = 1;
+              b_gen[k][s] = 0;
+            }
+      } else if (v->op == AIR_LOAD || v->op == AIR_VGET || v->op == AIR_NOP) {
       } else {
         unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
         int hw = 0;
@@ -855,7 +880,13 @@ static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
           AirFrameRange tr = {slots[s].off, slots[s].width, 1};
           if (air_aa_ranges_overlap(sr, tr)) cur_st[s] = 3;
         }
-      } else if (v->op == AIR_CALL || v->op == AIR_VGET || v->op == AIR_NOP) {
+      } else if (v->op == AIR_CALL) {
+        const AirCall *call = aa_call_record(f, v);
+        if (!call || call->sysv_ret_abi)
+          for (unsigned s = 0; s < nslots; s++)
+            if (aa_call_writes_home(call, (AirFrameRange){slots[s].off, slots[s].width, 1}))
+              cur_st[s] = 3;
+      } else if (v->op == AIR_VGET || v->op == AIR_NOP) {
       } else {
         unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
         int hw = 0;
@@ -1142,7 +1173,6 @@ typedef struct {
   uint32_t val_idx;       /* AIR_STORE / AIR_CALL / barrier index */
   uint8_t is_store;       /* 1 if non-volatile AIR_STORE with classified acc */
   uint8_t is_call;        /* 1 if AIR_CALL */
-  uint8_t is_ro_call;     /* 1 if mem_read_only call */
   uint8_t is_clobber_all; /* 1 if unknown write/volatile/barrier */
   AirAaAccess acc;
 } AirMssaDef;
@@ -1152,48 +1182,87 @@ typedef struct {
   uint64_t val; /* masked imm or var_id */
 } AirMssaResult;
 
+/* Wide chains store one link per value and one exit per block. A link
+ * names value i+1, phi nv+1+k or zero (live on entry). Classify stores
+ * lazily with the same AA facts and query budget as the compact path. */
+typedef struct {
+  AirFlow graph;
+  uint32_t *prev,*exit,*last_set;
+} AirMssaWide;
+
 static AirMssaResult air_mssa_query(const AirFunction *f, const AirAaFacts *facts,
                                     const AirAaAccess *lacc, unsigned load_aux,
-                                    AirType load_type, uint16_t cur_def,
+                                    AirType load_type, uint32_t cur_def,
                                     const AirMssaDef *defs,
                                     const uint64_t *preds,
                                     const uint16_t *blk_exit_def,
                                     const uint64_t *vset_blocks,
                                     uint64_t vset_seen,
                                     uint64_t visited_phis,
-                                    unsigned *steps_left) {
+                                    unsigned *steps_left,const AirMssaWide *wide) {
   AirMssaResult none = {0, 0};
   while (cur_def != 0) {
     if (*steps_left == 0) return none;
     (*steps_left)--;
-    if (cur_def >= 256u) {
-      unsigned pb = cur_def - 256u;
-      if (pb >= f->nb || pb >= 64u) return none;
-      if (visited_phis & (UINT64_C(1) << pb)) return none; /* loop phi: refuse */
-      uint64_t pm = preds[pb];
-      unsigned np = (unsigned)__builtin_popcountll(pm);
-      if (!np || np > 4u) return none;
-      visited_phis |= UINT64_C(1) << pb;
-      AirMssaResult acc_res = {0, 0};
-      uint64_t tmp = pm;
-      while (tmp) {
-        unsigned p = (unsigned)__builtin_ctzll(tmp);
-        tmp &= tmp - 1u;
+    unsigned base = wide ? f->nv + 1 : 256;
+    if (cur_def >= base) {
+      unsigned pb = cur_def - base;
+      if (pb >= f->nb)
+        return none;
+      const AirFlow *g = wide ? &wide->graph : NULL;
+      uint64_t pm = 0;
+      unsigned np;
+      if (g) {
+        np = g->roff[pb + 1] - g->roff[pb];
+      } else {
+        if (visited_phis & (UINT64_C(1) << pb))
+          return none;
+        visited_phis |= UINT64_C(1) << pb;
+        pm = preds[pb];
+        np = __builtin_popcountll(pm);
+      }
+      /* The shared decreasing step counter also bounds cyclic wide phis. */
+      if (!np || np > *steps_left || (!g && np > 4))
+        return none;
+      AirMssaResult acc_res = {0};
+      for (unsigned j = 0; j < np; j++) {
+        unsigned p = g ? g->from[g->roff[pb] + j] : air_cfg_take(&pm);
         AirMssaResult pr = air_mssa_query(
-            f, facts, lacc, load_aux, load_type, blk_exit_def[p], defs, preds,
-            blk_exit_def, vset_blocks, vset_seen, visited_phis,
-            steps_left);
-        if (!pr.kind) return none;
-        if (!acc_res.kind) acc_res = pr;
-        else if (acc_res.kind != pr.kind || acc_res.val != pr.val) return none;
+            f, facts, lacc, load_aux, load_type, wide ? wide->exit[p] : blk_exit_def[p], defs,
+            preds, blk_exit_def, vset_blocks, vset_seen, visited_phis, steps_left, wide);
+        if (!pr.kind)
+          return none;
+        if (!acc_res.kind)
+          acc_res = pr;
+        else if (acc_res.kind != pr.kind || acc_res.val != pr.val)
+          return none;
       }
       return acc_res;
     }
-    const AirMssaDef *d = &defs[cur_def];
+    AirMssaDef temp;
+    const AirMssaDef *d;
+    if (wide) {
+      unsigned i = cur_def - 1;
+      const AirValue *v = f->v + i;
+      temp = (AirMssaDef){.val_idx = i};
+      if (v->op == AIR_CALL) {
+        temp.is_call = 1;
+      } else {
+        if (v->op != AIR_STORE || air_mem_is_volatile(v) || air_mem_has_unknown_mode(v) ||
+            !air_aa_access(facts, f, i, &temp.acc))
+          return none;
+        temp.is_store = 1;
+      }
+      d = &temp;
+    } else
+      d = &defs[cur_def];
+    unsigned previous = wide ? wide->prev[d->val_idx] : d->prev;
     if (d->is_clobber_all) return none;
     if (d->is_call) {
-      if (d->is_ro_call || (lacc->frame_private && facts->frame_no_escape)) {
-        cur_def = d->prev;
+      const AirCall *call = aa_call_record(f, &f->v[d->val_idx]);
+      if (!call || aa_call_writes_home(call, lacc->frame)) return none;
+      if (call->mem_read_only || (lacc->frame_private && facts->frame_no_escape)) {
+        cur_def = previous;
         continue;
       }
       return none;
@@ -1207,8 +1276,22 @@ static AirMssaResult air_mssa_query(const AirFunction *f, const AirAaFacts *fact
         const AirValue *rhs = &f->v[sv->b];
         unsigned s_fp = ((unsigned)sv->aux & 32u);
         unsigned l_fp = (load_aux & 32u);
-        if (!s_fp && !l_fp && rhs->op == AIR_IMM && air_int_width(load_type)) {
+        if (!s_fp && !l_fp && aa_numeric_imm(rhs) && air_int_width(load_type)) {
           return (AirMssaResult){1, rhs->imm & aa_mask_width(lacc->width)};
+        }
+        if(wide){
+          /* All writes must precede the read in the store's own block.
+           * A cyclic writer may execute again before reaching the load. */
+          if(s_fp==l_fp&&lacc->width==8u&&rhs->op==AIR_VGET&&
+             rhs->type==load_type&&
+             f->vars[rhs->imm].type==load_type&&
+             ((l_fp!=0)==(air_is_float_type(load_type)!=0))){
+            unsigned def=wide->last_set[rhs->imm];
+            if(!def || (def<=sv->b && wide->graph.block[def-1]==wide->graph.block[sv->b] &&
+                        !wide->graph.cyclic[wide->graph.block[def-1]]))
+              return (AirMssaResult){2,rhs->imm};
+          }
+          return none;
         }
         if (s_fp == l_fp && lacc->width == 8u && rhs->op == AIR_VGET &&
             rhs->imm < f->nvars && rhs->imm < 64u &&
@@ -1227,7 +1310,7 @@ static AirMssaResult air_mssa_query(const AirFunction *f, const AirAaFacts *fact
         return none;
       }
       if (air_aa_access_disjoint(lacc, &d->acc)) {
-        cur_def = d->prev;
+        cur_def = previous;
         continue;
       }
       return none;
@@ -1237,7 +1320,78 @@ static AirMssaResult air_mssa_query(const AirFunction *f, const AirAaFacts *fact
   return none;
 }
 
+static inline unsigned air_mssa_wide(AirFunction *f, const AirAaFacts *facts) {
+  AirMssaWide w = {0};
+  AirFlow *g = &w.graph;
+  unsigned folded = 0, base = f->nv + 1;
+  if (!air_flow_prepare(f, g))
+    goto done;
+  w.prev = calloc(f->nv + f->nb + f->nvars, sizeof *w.prev);
+  if (!w.prev)
+    goto done;
+  w.exit = w.prev + f->nv;
+  w.last_set = w.exit + f->nb;
+  for (unsigned k = 0; k < f->nb; k++) {
+    if (!g->reachable[k])
+      continue;
+    unsigned cur = 0;
+    if (k) {
+      cur = base + k;
+      if (g->roff[k + 1] == g->roff[k] + 1) {
+        unsigned p = g->from[g->roff[k]];
+        if (p < k)
+          cur = w.exit[p];
+      }
+    }
+    for (unsigned i = f->block[k].start; i < f->block[k].end; i++) {
+      const AirValue *v = f->v + i;
+      if (v->op == AIR_STACK_ALLOC)
+        goto done;
+      w.prev[i] = cur;
+      if (v->op == AIR_VSET) {
+        unsigned prior = w.last_set[v->imm];
+        w.last_set[v->imm] =
+            (prior == AIR_FLOW_NONE || (prior && g->block[prior - 1] != k)) ? AIR_FLOW_NONE : i + 1;
+      } else if (v->op == AIR_STORE || v->op == AIR_CALL ||
+                 (v->op == AIR_LOAD
+                      ? (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v))
+                      : (v->op != AIR_NOP && v->op != AIR_VGET && air_value_memory_barrier(f, v))))
+        cur = i + 1;
+    }
+    w.exit[k] = cur;
+  }
+  for (unsigned i = 0; i < f->nv; i++) {
+    AirValue *v = f->v + i;
+    if (v->op != AIR_LOAD || !w.prev[i] || air_mem_is_volatile(v) || air_mem_has_unknown_mode(v))
+      continue;
+    AirAaAccess acc;
+    if (!air_aa_access(facts, f, i, &acc) || !(acc.frame_private || (acc.root_clean && acc.exact)))
+      continue;
+    unsigned budget = 16;
+    AirMssaResult r = air_mssa_query(f, facts, &acc, v->aux, v->type, w.prev[i], NULL, NULL, NULL,
+                                     NULL, 0, 0, &budget, &w);
+    if (!r.kind)
+      continue;
+    if (r.kind == 1)
+      r.val = aa_extend_const(r.val, acc.width, ((unsigned)v->aux & 16) != 0);
+    else
+      f->vars[r.val].uses++;
+    *v = (AirValue){.op = r.kind == 1 ? AIR_IMM : AIR_VGET,
+                    .type = v->type,
+                    .imm = r.val,
+                    .line = v->line,
+                    .debug_location = v->debug_location};
+    folded++;
+  }
+done:
+  free(w.prev);
+  air_flow_free(g);
+  return folded;
+}
+
 static unsigned air_aa_sparse_mssa_rle(AirFunction *f, const AirAaFacts *facts) {
+  if(f&&facts&&f->use_cfg_analysis&&f->nb>1&&(f->nb>64||f->nv>2048)&&air_flow_enabled())
+    return air_mssa_wide(f,facts);
   if (!f || !facts || !f->use_cfg_analysis || f->has_setjmp ||
       f->nb <= 1 || f->nb > 64 || !f->nv || f->nv > 2048)
     return 0;
@@ -1302,7 +1456,7 @@ static unsigned air_aa_sparse_mssa_rle(AirFunction *f, const AirAaFacts *facts) 
       if (v->op == AIR_VSET) {
         if (v->imm < 64u) vset_blocks[v->imm] |= UINT64_C(1) << k;
       } else if (v->op == AIR_STORE) {
-        if (ndefs >= 256u) return 0;
+        if (ndefs >= 256u) return air_flow_enabled()?air_mssa_wide(f,facts):0;
         AirMssaDef d = {0};
         d.prev = cur; d.blk = (uint16_t)k; d.val_idx = i;
         if (!air_mem_is_volatile(v) && !air_mem_has_unknown_mode(v) &&
@@ -1314,17 +1468,15 @@ static unsigned air_aa_sparse_mssa_rle(AirFunction *f, const AirAaFacts *facts) 
         defs[ndefs] = d;
         cur = (uint16_t)ndefs++;
       } else if (v->op == AIR_CALL) {
-        if (ndefs >= 256u) return 0;
-        const AirCall *cr = aa_call_record(f, v);
+        if (ndefs >= 256u) return air_flow_enabled()?air_mssa_wide(f,facts):0;
         AirMssaDef d = {0};
         d.prev = cur; d.blk = (uint16_t)k; d.val_idx = i;
         d.is_call = 1;
-        d.is_ro_call = (cr && cr->mem_read_only) ? 1 : 0;
         defs[ndefs] = d;
         cur = (uint16_t)ndefs++;
       } else if (v->op != AIR_LOAD && v->op != AIR_NOP && v->op != AIR_VGET &&
                  air_value_memory_barrier(f, v)) {
-        if (ndefs >= 256u) return 0;
+        if (ndefs >= 256u) return air_flow_enabled()?air_mssa_wide(f,facts):0;
         AirMssaDef d = {0};
         d.prev = cur; d.blk = (uint16_t)k; d.val_idx = i;
         d.is_clobber_all = 1;
@@ -1384,7 +1536,7 @@ static unsigned air_aa_sparse_mssa_rle(AirFunction *f, const AirAaFacts *facts) 
         unsigned budget = 16u;
         AirMssaResult res = air_mssa_query(
             f, facts, &lacc, (unsigned)v->aux, v->type, cur, defs, preds,
-            blk_exit_def, vset_blocks, local_vset, 0, &budget);
+            blk_exit_def, vset_blocks, local_vset, 0, &budget,NULL);
         if (res.kind == 1) {
           uint64_t norm = aa_extend_const(res.val, lacc.width,
                                           (((unsigned)v->aux >> 4) & 1u) != 0);
@@ -1507,8 +1659,8 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
               same_store = 1;
               break;
             }
-            if (!v_is_fp && e->value < f->nv && f->v[e->value].op == AIR_IMM &&
-                f->v[v->b].op == AIR_IMM) {
+            if (!v_is_fp && e->value < f->nv && aa_numeric_imm(&f->v[e->value]) &&
+                aa_numeric_imm(&f->v[v->b])) {
               uint64_t mask = aa_mask_width(acc.width);
               if ((f->v[e->value].imm & mask) == (f->v[v->b].imm & mask)) {
                 same_store = 1;
@@ -1614,6 +1766,13 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
       } else if (v->op == AIR_CALL) {
         const AirCall *cr = aa_call_record(f, v);
         if (!cr || !cr->mem_read_only) navail = 0;
+        else if (cr->sysv_ret_abi) {
+          unsigned kept = 0;
+          for (unsigned j = 0; j < navail; j++)
+            if (!aa_call_writes_home(cr, avail[j].acc.frame))
+              avail[kept++] = avail[j];
+          navail = kept;
+        }
       } else if (air_value_memory_barrier(f, v) || v->op == AIR_X64_PAUSE) {
         /* Calls, atomics, memory-touching asm, stack changes and opaque
          * effects may touch anything the facts do not model. Memory-transparent

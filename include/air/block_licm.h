@@ -1,7 +1,7 @@
 /* Small, speculative LICM for AIR's block-local SSA. Keep cross-block
  * results in a compiler-owned virtual slot, not a foreign SSA value. */
 #pragma once
-#include "block_cfg.h"
+#include "block_flow.h"
 #include "air_aa.h"
 
 enum { AIR_LICM_VALUES = 512, AIR_LICM_NODES = 12, AIR_LICM_SLOTS = 24 };
@@ -16,6 +16,9 @@ typedef struct {
   const unsigned char *stable_var;
   const AirLicmSlot *slots;
   unsigned nslots, stable_frame, start, level;
+  const AirFlow *graph;
+  const AirValueId *writer;
+  AirBlockId pre;
   unsigned ids[AIR_LICM_NODES], count, cost, reads, frame_reads, budget;
 } AirLicmExpr;
 
@@ -130,9 +133,14 @@ static int air_licm_collect(AirLicmExpr *e, unsigned id) {
   if (e->count == AIR_LICM_NODES) return 0;
   const AirValue *v = &e->f->v[id];
   int cost = air_licm_cost(e->f, v, e->level);
+  if(e->graph && (v->symbol_kind || v->op==AIR_LOAD || v->op==AIR_SDIV ||
+     v->op==AIR_UDIV || v->op==AIR_SMOD || v->op==AIR_UMOD))return 0;
   if (cost < 0 || air_is_float_type(v->type)) return 0;
   if (v->op == AIR_VGET) {
-    if (!e->stable_var[v->imm]) return 0;
+    if(e->graph){
+      AirValueId def=e->writer[v->imm];
+      if(!def || !air_flow_dominates(e->graph,e->graph->block[def-1],e->pre))return 0;
+    }else if (!e->stable_var[v->imm]) return 0;
     e->reads++;
   } else if (v->op == AIR_LOAD) {
     const AirValue *addr = &e->f->v[v->a];
@@ -236,13 +244,22 @@ static int air_licm_rewrite(AirFunction *f, unsigned pre, unsigned body,
     if (v->op == AIR_CALL) {
       AirCall *c = &f->calls[v->aux];
       if (!c->is_short) v->a += added;
-      for (unsigned j = 0; j < c->nargs; j++)
-        f->call_args[c->arg_start + j].val += added;
-      if (c->has_vargc_val) c->vargc_val += added;
+      if(!e->graph){
+        for (unsigned j = 0; j < c->nargs; j++)
+          f->call_args[c->arg_start + j].val += added;
+        if (c->has_vargc_val) c->vargc_val += added;
+      }
     }
     if (n >= 1) v->a += added;
     if (n >= 2) v->b += added;
     if (n == 3) v->c += added;
+  }
+  if(e->graph){
+    /* Descriptors and argument spans may be shared. Shift each ID once. */
+    for(unsigned j=0;j<f->ncall_args;j++)
+      if(f->call_args[j].val>=cut)f->call_args[j].val+=added;
+    for(unsigned j=0;j<f->ncalls;j++)
+      if(f->calls[j].has_vargc_val&&f->calls[j].vargc_val>=cut)f->calls[j].vargc_val+=added;
   }
   memcpy(f->v + cut, clone, added * sizeof *clone);
   for (unsigned k = pre + 1; k < f->nb; k++) {
@@ -259,7 +276,9 @@ static int air_licm_rewrite(AirFunction *f, unsigned pre, unsigned body,
   unsigned shift = body > pre ? added : 0;
   AirValue *old = &f->v[root + shift];
   *old = (AirValue){.op = AIR_VGET, .type = type, .vec_bytes = vb, .imm = slot, .line = old->line};
-  air_licm_remove_unused_inputs(f, body, shift, e);
+  /* Wide candidates are pure. Only the small path can leave dead
+   * potentially trapping inputs which require the special cleanup. */
+  if(!e->graph)air_licm_remove_unused_inputs(f, body, shift, e);
   return 1;
 }
 
@@ -301,10 +320,60 @@ static inline void air_licm_address_uses(const AirFunction *f,
   }
 }
 
+static inline int air_licm_wide(AirFunction *f, AirAllocation *a, unsigned level, int scales_only) {
+  AirFlow g = {0};
+  int changed = 0;
+  AirValueId *writer = NULL;
+  if (!f->nvars || f->nv > AIR_MAX_VALUES - AIR_LICM_NODES - 1 || f->nvars >= AIR_MAX_VALUES ||
+      !air_flow_prepare(f, &g))
+    goto done;
+  writer = calloc(1, f->nvars * sizeof *writer + (scales_only ? f->nv : 0));
+  if (!writer)
+    goto done;
+  air_flow_writers(f, &g, writer);
+  unsigned char *address = (unsigned char *)(writer + f->nvars);
+  if (scales_only)
+    air_licm_address_uses(f, a, address);
+  for (unsigned k = 0; k < g.n; k++) {
+    if (!g.cyclic[k])
+      continue;
+    AirBlockId pre = g.pre[g.component[k]];
+    if (pre == AIR_FLOW_NONE)
+      continue;
+    const AirBlock *b = f->block + k;
+    for (unsigned i = b->end; i > b->start;) {
+      const AirValue *v = f->v + --i;
+      if (!a->last[i] || air_licm_cost(f, v, level) <= 0 ||
+          (b->exit == AIR_JNZ && i == b->result) ||
+          (scales_only && (!address[i] || !air_licm_scaled_var(f, v))))
+        continue;
+      AirLicmExpr e = {.f = f,
+                       .graph = &g,
+                       .writer = writer,
+                       .pre = pre,
+                       .start = b->start,
+                       .level = level,
+                       .budget = 3 * AIR_LICM_NODES};
+      if (air_licm_collect(&e, i) && e.reads && e.cost >= 2) {
+        changed = air_licm_rewrite(f, pre, k, &e);
+        goto done;
+      }
+    }
+  }
+done:
+  free(writer);
+  air_flow_free(&g);
+  return changed;
+}
+
 /* Run after folding/threading and liveness. One bounded rewrite per scan.
  * No new edges, arbitrary loads, FP environment effects or physical pins. */
 static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAllocation *a,
                                                      unsigned level, int frame_slots, int scales_only) {
+  if(f->nb>=2 && (f->nb>AIR_CFG_MAX_BLOCKS || f->nv>AIR_LICM_VALUES ||
+     f->nvars>AIR_LICM_VALUES || f->ncall_args>2*AIR_LICM_VALUES ||
+     f->nswitch_cases>AIR_LICM_VALUES) &&
+     air_flow_enabled())return air_licm_wide(f,a,level,scales_only);
   if (f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_LICM_VALUES ||
       f->nvars > AIR_LICM_VALUES || f->ncall_args > 2 * AIR_LICM_VALUES ||
       (level < 2 && f->ncalls) ||
@@ -358,8 +427,8 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
         /* Calls never access compiler-owned virtual slots. They may change
          * memory, so a call inside this loop disables frame-load speculation. */
         if (inside && v->op == AIR_CALL) {
-          if (level >= 3 && (f->calls[v->aux].frame_read_only ||
-                             f->calls[v->aux].mem_read_only))
+          if (level >= 3 && !f->calls[v->aux].sysv_ret_abi &&
+              (f->calls[v->aux].frame_read_only || f->calls[v->aux].mem_read_only))
             read_only_calls++;
           else modified = UINT32_MAX;
         }

@@ -212,6 +212,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_literal_pool COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/literal-pool/check.py" "$<TARGET_FILE:airc23-fe>")
     endif()
+    add_test(NAME air_c23_cross_ssa COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/cross_ssa.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_cross_ssa PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_native_volatile COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_volatile.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_native_volatile PROPERTIES SKIP_RETURN_CODE 77)
@@ -1930,7 +1933,7 @@ if(AIR_BUILD_TESTS)
       "-DNATIVE=${AIR_TEXT_NATIVE}" ${AIR_TEXT_RUN_ARGS}
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/text.cmake")
   endif()
-  set(AIR_TESTS air_cfg air_inline air_sort air_sort_merge air_ssa risc_offsets risc_frame_vars arm64_logical_fields)
+  set(AIR_TESTS air_cfg air_flow air_inline air_sort air_sort_merge air_ssa risc_offsets risc_frame_vars arm64_logical_fields)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
       list(APPEND AIR_TESTS arm64_isel)

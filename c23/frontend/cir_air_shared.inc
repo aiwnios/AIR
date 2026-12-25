@@ -299,7 +299,7 @@ static AirCirNode *shared_node_at(Fn *s, const CirInst *i, size_t flat, uint32_t
     return NULL;
   if (s->shared_map[flat])
     return air_cir_node(a, (int32_t)s->shared_map[flat]);
-  if (!shared_node_used((CirOp)i->op))
+  if (!shared_node_used((CirOp)i->op) && !(s->cross && i->op == CIR_LOCAL && s->values[i->id].virtual_local))
     return NULL;
   AirCirNode *n = air_cir_new(a, cir_op_to_shared(i->op),
                              cir_type_to_shared(i->type));
