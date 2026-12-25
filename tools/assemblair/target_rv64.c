@@ -61,7 +61,7 @@ static bool rv_control_operand(AsmScan *s,AirRv64ControlKind kind,
         delta=0;
         symbolic=true;
     }
-    AirRv64Control enc;
+    AirRv64Control enc = {0};
     if (!rv_control_status(kind,air_rv64_control_emit(kind,f3,rs1_rd,rs2,delta,symbolic,&enc),
                            err,err_cap)) return false;
     *word=enc.word;

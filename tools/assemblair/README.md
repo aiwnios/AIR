@@ -260,7 +260,7 @@ python3 tools/gen_x64_opcodes.py generate-vex
 python3 tools/gen_x64_opcodes.py generate-vex --check
 ```
 
-The generated `c23/ias/x64_vex_forms.c` is checked in for bootstrap
+The generated `tools/assemblair/x64_vex_forms.c` is checked in for bootstrap
 and compiled into IAS. Builds need neither Python nor the CSV at runtime. Each
 registered vector descriptor has register and multiple memory examples
 in the GNU/LLVM byte oracle, for both standalone spellings and native IAS.
@@ -564,7 +564,7 @@ assemblair rv64 program.s --elf --export entry --extern ext_fn -o program.o
 raw source-file (`<source> -o <output>`) and one-statement modes are unchanged.
 
 - **Shared writer:** Emission reuses the existing AIR integrated assembler
-  ELF writer (`c23/ias/ias_elf.c`, via `ias_elf_write_ex`)
+  ELF writer (`tools/assemblair/ias_elf.c`, via `ias_elf_write_ex`)
   through `elf_emit.c`. No second ELF serializer or machine emitter is
   introduced. `ias_elf_write` remains unchanged for AMD64 callers (including
   AIRcc). In `ias_elf_write_ex`, supported relocations are:

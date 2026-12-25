@@ -10,7 +10,7 @@
 #include "cir.h"
 #include "cir_llvm.h"
 #include "air/llvm_emit.h"
-#include "../ias/ias.h"
+#include "../../tools/assemblair/ias.h"
 #include "wasm_module.h"
 #include "air/air.h"
 #include "air/bytecode.h"

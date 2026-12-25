@@ -23,7 +23,9 @@ int main(int argc,char **v) {
 ''')
         cc = os.environ.get('CC','cc')
         run([cc,'-std=c11','-O2','-Wall','-Wextra','-Werror','-I',here,
-             here/'ias.c',here/'ias_cfi.c',here/'ias_dwarf.c',here/'ias_x64.c',here/'ias_elf.c',wd/'main.c','-o',wd/'ias'])
+             here/'ias.c',here/'ias_cfi.c',here/'ias_dwarf.c',here/'ias_x64.c',
+             here/'x64_encode.c',here/'target_aarch64.c',here/'target_rv64.c',
+             here/'ias_elf.c',wd/'main.c','-o',wd/'ias'])
         asm=wd/'fixture.s'
         asm.write_text('''.text
 .globl f

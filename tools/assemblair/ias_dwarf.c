@@ -2,7 +2,7 @@
  * Source-level types and objects are not present in the input; the CU is
  * intentionally minimal, so GDB can consume its statement table and ranges. */
 #include "ias_dwarf.h"
-/* Relative so the standalone c23/ias test builds (no -I include) still work. */
+/* Relative so standalone assemblair test builds (no -I include) still work. */
 #include "../../include/air/sort.h"
 #include <stdio.h>
 #include <stdlib.h>

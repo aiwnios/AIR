@@ -21,7 +21,7 @@
 #include "debug_flags.h"
 #ifndef AIR_C23_WASI_HOST
 #include "e2k_pack.h"
-#include "ias/ias.h"
+#include "../tools/assemblair/ias.h"
 #endif
 #include "native_foreign_link.h"
 #include "posit_runtime.h"
@@ -1203,7 +1203,10 @@ static int assemble_internal(const Options *o, const char *input, const char *ou
     if (!in) error("cannot read assembly input",input);
     FILE *out=fopen(output,"wb");
     if (!out) error("cannot create assembler object",output);
-    int status=air_ias_assemble(in,out,source_name,0,reason,reason_cap);
+    unsigned ias_flags =
+        o->target == TARGET_AARCH64 ? AIR_IAS_TARGET_AARCH64
+        : o->target == TARGET_RV64 ? AIR_IAS_TARGET_RV64 : 0;
+    int status=air_ias_assemble(in,out,source_name,ias_flags,reason,reason_cap);
     if (in!=stdin) fclose(in);
     int flush=fclose(out);
     if (!status && flush) status=-1;
@@ -1223,10 +1226,7 @@ static void assemble_external(const Options *o,InputKind kind,
 /* Dispatch AIR native assembly without conflating it with LLVM emission. */
 static void assemble_native(const Options *o,InputKind kind,
                             const char *assembly,const char *object) {
-    /* Raw assembly is GNU syntax; the RISC IAS subset only covers AIR's own
-       text. C source on RISC reaches this function through the direct-object
-       path, which never passes ASM_INPUT. */
-    if(o->integrated_as && !(kind==ASM_INPUT && o->target!=TARGET_X86_64)) {
+    if(o->integrated_as) {
         if(o->debug&&(kind==ASM_INPUT||kind==ASM_CPP))
             error("integrated assembly does not generate source-level DWARF for raw assembly",assembly);
         char reason[512]={0};

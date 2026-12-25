@@ -231,7 +231,7 @@ with tempfile.TemporaryDirectory(prefix="assemblair-memory-") as tmp:
 
     unit = where/"memory_validation.c"
     run(host, "-std=c11", "-O2", str(unit), "-I"+str(where), str(where/"assemblair.c"),
-        str(where.parents[1] / "c23" / "ias" / "ias_x64.c"), "-o", "validate")
+        str(where/"x64_encode.c"), "-o", "validate")
     run(str(wd/"validate"))
 
     def function(name, dialect, *seq):

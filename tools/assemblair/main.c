@@ -4,6 +4,7 @@
  * with --elf, a relocatable little-endian ELF64 object via IAS's ELF writer. */
 #include "assemblair.h"
 #include "elf_emit.h"
+#include "ias.h"
 #include "source.h"
 #include "targets.h"
 #include <inttypes.h>
@@ -19,12 +20,13 @@
 static void print_usage(void) {
     fputs("usage: assemblair (att|holyc|aarch64|rv64|s390x|e2k) 'one instruction'\n"
           "       assemblair (att|holyc|aarch64|rv64|s390x|e2k) <source> -o <output>\n"
-          "       assemblair (att|holyc|aarch64|rv64) <source> --elf [--export <symbol>] [--extern <symbol>]... -o <output>\n",
+          "       assemblair (att|holyc|aarch64|rv64) <source> --elf [--export <symbol>] [--extern <symbol>]... -o <output>\n"
+          "       assemblair (att|aarch64|rv64) <source> --gas -o <output>\n",
           stderr);
 }
 
 static bool is_option_token(const char *s) {
-    return !strcmp(s, "-o") || !strcmp(s, "--elf") ||
+    return !strcmp(s, "-o") || !strcmp(s, "--elf") || !strcmp(s, "--gas") ||
            !strcmp(s, "--export") || !strcmp(s, "--extern");
 }
 
@@ -63,6 +65,47 @@ static bool read_all_stream(FILE *fp, char **out_buf, size_t *out_len) {
     *out_buf = buf;
     *out_len = len;
     return true;
+}
+
+static int run_gas_file(AssemblairTarget target, const char *in_path,
+                        const char *out_path) {
+    bool use_stdin = !strcmp(in_path, "-");
+    const char *display_name = use_stdin ? "<stdin>" : in_path;
+#ifdef _WIN32
+    if (use_stdin && _setmode(_fileno(stdin), _O_BINARY) < 0) {
+        fputs("<stdin>: cannot read binary input\n", stderr);
+        return 1;
+    }
+#endif
+    FILE *in_fp = use_stdin ? stdin : fopen(in_path, "rb");
+    if (!in_fp) {
+        fprintf(stderr, "%s: cannot read input\n", in_path);
+        return 1;
+    }
+    FILE *out_fp = fopen(out_path, "wb");
+    if (!out_fp) {
+        if (!use_stdin) fclose(in_fp);
+        fprintf(stderr, "%s: cannot write output\n", out_path);
+        return 1;
+    }
+    unsigned flags = target == ASSEMBLAIR_TARGET_AARCH64 ? AIR_IAS_TARGET_AARCH64
+                   : target == ASSEMBLAIR_TARGET_RV64 ? AIR_IAS_TARGET_RV64
+                   : AIR_IAS_TARGET_X64;
+    char err[512] = {0};
+    int rc = air_ias_assemble(in_fp, out_fp, display_name, flags, err, sizeof err);
+    if (!use_stdin) fclose(in_fp);
+    int close_rc = fclose(out_fp);
+    if (rc != 0) {
+        remove(out_path);
+        fprintf(stderr, "%s\n", err[0] ? err : "GAS assembly failed");
+        return 1;
+    }
+    if (close_rc != 0) {
+        remove(out_path);
+        fprintf(stderr, "%s: cannot write output\n", out_path);
+        return 1;
+    }
+    return 0;
 }
 
 static int run_source_file(AssemblairTarget target, const char *in_path,
@@ -160,6 +203,7 @@ int main(int argc, char **argv) {
         size_t extern_count = 0;
         size_t extern_cap = 0;
         bool emit_elf = false;
+        bool gas_mode = false;
         for (int i = 2; i < argc; ++i) {
             const char *arg = argv[i];
             if (!strcmp(arg, "-o")) {
@@ -170,6 +214,9 @@ int main(int argc, char **argv) {
             } else if (!strcmp(arg, "--elf")) {
                 if (emit_elf) { free(extern_syms); print_usage(); return 2; }
                 emit_elf = true;
+            } else if (!strcmp(arg, "--gas")) {
+                if (gas_mode) { free(extern_syms); print_usage(); return 2; }
+                gas_mode = true;
             } else if (!strcmp(arg, "--export")) {
                 if (export_sym || i + 1 >= argc) { free(extern_syms); print_usage(); return 2; }
                 const char *val = argv[++i];
@@ -210,6 +257,22 @@ int main(int argc, char **argv) {
             free(extern_syms);
             print_usage();
             return 2;
+        }
+        if (gas_mode) {
+            if (emit_elf || export_sym || extern_count > 0) {
+                free(extern_syms);
+                fputs("--gas cannot be combined with --elf, --export, or --extern\n", stderr);
+                print_usage();
+                return 2;
+            }
+            if (target != ASSEMBLAIR_TARGET_ATT && target != ASSEMBLAIR_TARGET_AARCH64 &&
+                target != ASSEMBLAIR_TARGET_RV64) {
+                free(extern_syms);
+                fprintf(stderr, "--gas is not supported for %s\n", argv[1]);
+                return 2;
+            }
+            free(extern_syms);
+            return run_gas_file(target, in_path, out_path);
         }
         if (export_sym && !emit_elf) {
             free(extern_syms);

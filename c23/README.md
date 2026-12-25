@@ -8,8 +8,8 @@ typed CIR, and CIR-to-AIR lowering. AIR machine backends remain shared in
 
 The driver uses the native integrated assembler or GNU as, according to its
 existing options, and routes linking through the selected host linker driver.
-[`ias/`](ias) is the same source used by the standalone Assemblair tool and
-the HolyC native ELF writer. There is no alternate copy in a tools tree.
+[`../tools/assemblair/`](../tools/assemblair) is the unified assembler source
+used by AIRcc, the standalone Assemblair tool, and the HolyC native ELF writer.
 
 For the root native build, `aircc -std=holyc --jit` selects the paired
 Aiwnios HolyC compiler and runs its matched HCRT directly.

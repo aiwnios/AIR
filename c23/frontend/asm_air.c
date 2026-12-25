@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "asm_air.h"
-#include "../ias/ias.h"
-#include "../ias/ias_x64.h"
+#include "../../tools/assemblair/ias.h"
+#include "../../tools/assemblair/x64_encode.h"
 #include "../../tools/assemblair/assemblair_ir.h"
 #include <ctype.h>
 #include <elf.h>

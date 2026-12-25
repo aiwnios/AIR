@@ -27,8 +27,10 @@ if(AIR_BUILD_TESTS)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
 endif()
 set(AIRC23_SRC "${CMAKE_CURRENT_SOURCE_DIR}/c23/frontend")
-set(AIRC23_IAS c23/ias/ias.c c23/ias/ias_elf.c c23/ias/ias_x64.c
-  c23/ias/ias_cfi.c c23/ias/ias_dwarf.c)
+set(AIRC23_IAS tools/assemblair/ias.c tools/assemblair/ias_elf.c
+  tools/assemblair/ias_x64.c tools/assemblair/x64_encode.c
+  tools/assemblair/target_aarch64.c tools/assemblair/target_rv64.c
+  tools/assemblair/ias_cfi.c tools/assemblair/ias_dwarf.c)
 set(AIRC23_FE_CORE
   "${AIRC23_SRC}/common.c"
   "${AIRC23_SRC}/attributes.c" "${AIRC23_SRC}/lex.c" "${AIRC23_SRC}/pp.c" "${AIRC23_SRC}/types.c"
@@ -248,21 +250,21 @@ if(AIR_BUILD_TESTS)
     set_tests_properties(air_c23_int128 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   endif()
   add_executable(air_assemblair_effects tools/assemblair/check_effects.c
-    tools/assemblair/effects.c tools/assemblair/assemblair.c c23/ias/ias_x64.c)
+    tools/assemblair/effects.c tools/assemblair/assemblair.c tools/assemblair/x64_encode.c)
   target_compile_features(air_assemblair_effects PRIVATE c_std_11)
   add_test(NAME air_assemblair_effects COMMAND "$<TARGET_FILE:air_assemblair_effects>")
   add_executable(air_assemblair_contract tools/assemblair/check_contract.c
-    tools/assemblair/contract.c tools/assemblair/effects.c tools/assemblair/assemblair.c c23/ias/ias_x64.c)
+    tools/assemblair/contract.c tools/assemblair/effects.c tools/assemblair/assemblair.c tools/assemblair/x64_encode.c)
   target_compile_features(air_assemblair_contract PRIVATE c_std_11)
   add_test(NAME air_assemblair_contract COMMAND "$<TARGET_FILE:air_assemblair_contract>")
   include(tools/assemblair/AssemblairSources.cmake)
   add_executable(air_assemblair_inline_cfg tests/test_air_assemblair_inline_cfg.c
-    ${ASSEMBLAIR_INLINE_SOURCES} tools/assemblair/contract.c c23/ias/ias_x64.c)
+    ${ASSEMBLAIR_INLINE_SOURCES} tools/assemblair/contract.c)
   target_compile_features(air_assemblair_inline_cfg PRIVATE c_std_11)
   target_include_directories(air_assemblair_inline_cfg PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   add_test(NAME air_assemblair_inline_cfg COMMAND air_assemblair_inline_cfg)
   add_executable(air_assemblair_probe tools/assemblair/probe.c tools/assemblair/assemblair.c
-    c23/ias/ias_x64.c)
+    tools/assemblair/x64_encode.c)
   target_compile_features(air_assemblair_probe PRIVATE c_std_11)
   add_test(NAME air_assemblair_typed_slice COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/check.py" "$<TARGET_FILE:air_assemblair_probe>"
@@ -274,14 +276,28 @@ if(AIR_BUILD_TESTS)
   # ~12 s CPU but 26-55 s wall on a loaded shared host; 90 s timed out in a
   # full parallel run. Keep a wide margin like the Posit tests.
   set_tests_properties(air_assemblair_typed_memory PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(air_assemblair_cli tools/assemblair/main.c
+    tools/assemblair/elf_emit.c tools/assemblair/contract.c
+    ${ASSEMBLAIR_INLINE_SOURCES}
+    tools/assemblair/ias.c tools/assemblair/ias_elf.c
+    tools/assemblair/ias_x64.c tools/assemblair/ias_cfi.c
+    tools/assemblair/ias_dwarf.c)
+  target_compile_features(air_assemblair_cli PRIVATE c_std_11)
+  target_include_directories(air_assemblair_cli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  add_test(NAME air_assemblair_unified_parity COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/tests/unified_parity.py"
+    --aircc "$<TARGET_FILE:aircc>"
+    --assemblair "$<TARGET_FILE:air_assemblair_cli>"
+    --cc "${CMAKE_C_COMPILER}")
+  set_tests_properties(air_assemblair_unified_parity PROPERTIES TIMEOUT 180)
   add_test(NAME air_c23_ias COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/ias/check.py" "$<TARGET_FILE:aircc>" --extended)
   find_program(AIR_C23_IAS_AS as)
   if(AIR_C23_IAS_AS)
     add_test(NAME air_c23_ias_parser COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/test_parser.py")
+      "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/test_parser.py")
     add_test(NAME air_c23_ias_x64 COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/test_x64.py")
+      "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/test_x64.py")
     add_test(NAME air_c23_ias_risc_targets COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/ias/risc_targets.py")
     set_tests_properties(air_c23_ias_risc_targets PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -333,7 +349,7 @@ if(AIR_BUILD_TESTS)
     find_program(AIR_C23_IAS_ADDR2LINE addr2line)
     if(AIR_C23_IAS_ADDR2LINE)
       add_test(NAME air_c23_ias_dwarf COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/test_dwarf.py")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/test_dwarf.py")
     endif()
   endif()
   find_program(AIR_C23_IAS_GCC gcc)
@@ -349,16 +365,16 @@ if(AIR_BUILD_TESTS)
   if(AIR_C23_IAS_AS AND AIR_C23_IAS_READELF)
     add_test(NAME air_c23_ias_cfi COMMAND ${CMAKE_COMMAND} -E env
       "CC=${CMAKE_C_COMPILER}"
-      sh "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/tests/cfi_interop.sh")
+      sh "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/tests/cfi_interop.sh")
   endif()
   add_test(NAME air_c23_ias_x64_text_parity COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/tests/x64_text_parity.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/tests/x64_text_parity.py"
     --cc "${CMAKE_C_COMPILER}" --source-root "${CMAKE_CURRENT_SOURCE_DIR}")
   set_tests_properties(air_c23_ias_x64_text_parity PROPERTIES TIMEOUT 300)
   if(AIR_C23_IAS_GCC AND AIR_C23_IAS_CLANG AND AIR_C23_IAS_READELF AND AIR_C23_IAS_LD)
     add_test(NAME air_c23_ias_elf_interop COMMAND ${CMAKE_COMMAND} -E env
       "CC=${CMAKE_C_COMPILER}" "GCC=${AIR_C23_IAS_GCC}" "CLANG=${AIR_C23_IAS_CLANG}"
-      sh "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/tests/elf_interop.sh")
+      sh "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/tests/elf_interop.sh")
   endif()
 endif()
 install(TARGETS aircc airfmt RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")

@@ -133,8 +133,6 @@ cc_library(
 cc_library(
     name = "assemblair_holyc_host",
     srcs = [
-        "c23/ias/ias_x64.c",
-        "c23/ias/ias_x64.h",
         "src/e2k_encode.c",
         "src/e2k_encode.h",
         "src/e2k_opcodes.inc",
@@ -159,13 +157,15 @@ cc_library(
         "tools/assemblair/target_s390x.c",
         "tools/assemblair/target_scan.h",
         "tools/assemblair/targets.h",
+        "tools/assemblair/x64_encode.c",
+        "tools/assemblair/x64_encode.h",
     ],
     hdrs = [
         "tools/assemblair/holyc_host.h",
     ],
     textual_hdrs = [
-        "c23/ias/x64_legacy_forms.c",
-        "c23/ias/x64_vex_forms.c",
+        "tools/assemblair/x64_legacy_forms.c",
+        "tools/assemblair/x64_vex_forms.c",
     ],
     includes = ["tools/assemblair"],
     deps = [":air_codegen", ":headers"],
@@ -1102,13 +1102,94 @@ AIRCC_HOST_ALLOCATOR = select({
     "//conditions:default": ["//vendor/mimalloc:host_override"],
 })
 AIRCC_ASM = [
-    "c23/ias/ias.c",
-    "c23/ias/ias_cfi.c",
-    "c23/ias/ias_dwarf.c",
-    "c23/ias/ias_elf.c",
-    "c23/ias/ias_x64.c",
+    "tools/assemblair/ias.c",
+    "tools/assemblair/ias_cfi.c",
+    "tools/assemblair/ias_dwarf.c",
+    "tools/assemblair/ias_elf.c",
+    "tools/assemblair/ias_x64.c",
+    "tools/assemblair/target_aarch64.c",
+    "tools/assemblair/target_rv64.c",
+    "tools/assemblair/x64_encode.c",
 ]
-AIRCC_ASM_TABLES = ["c23/ias/x64_legacy_forms.c", "c23/ias/x64_vex_forms.c"]
+AIRCC_ASM_TABLES = [
+    "tools/assemblair/aarch64_forms.inc",
+    "tools/assemblair/x64_legacy_forms.c",
+    "tools/assemblair/x64_vex_forms.c",
+]
+
+cc_library(
+    name = "assemblair_lib",
+    srcs = [
+        "src/e2k_decode.h",
+        "src/e2k_decode.inc",
+        "src/e2k_encode.c",
+        "src/e2k_encode.h",
+        "src/e2k_opcodes.inc",
+        "tools/assemblair/assemblair.c",
+        "tools/assemblair/contract.c",
+        "tools/assemblair/contract.h",
+        "tools/assemblair/e2k_source_rows.inc",
+        "tools/assemblair/effects.c",
+        "tools/assemblair/effects.h",
+        "tools/assemblair/elf_emit.c",
+        "tools/assemblair/ias.c",
+        "tools/assemblair/ias_cfi.c",
+        "tools/assemblair/ias_cfi.h",
+        "tools/assemblair/ias_dwarf.c",
+        "tools/assemblair/ias_dwarf.h",
+        "tools/assemblair/ias_elf.c",
+        "tools/assemblair/ias_elf.h",
+        "tools/assemblair/ias_elf_wire.h",
+        "tools/assemblair/ias_x64.c",
+        "tools/assemblair/ias_x64.h",
+        "tools/assemblair/inline_asm.c",
+        "tools/assemblair/s390x_scalar_rows.inc",
+        "tools/assemblair/source.c",
+        "tools/assemblair/target_aarch64.c",
+        "tools/assemblair/target_e2k.c",
+        "tools/assemblair/target_fixup.c",
+        "tools/assemblair/target_rv64.c",
+        "tools/assemblair/target_s390x.c",
+        "tools/assemblair/target_scan.h",
+        "tools/assemblair/x64_encode.c",
+        "tools/assemblair/x64_encode.h",
+    ],
+    hdrs = [
+        "tools/assemblair/assemblair.h",
+        "tools/assemblair/assemblair_ir.h",
+        "tools/assemblair/elf_emit.h",
+        "tools/assemblair/ias.h",
+        "tools/assemblair/source.h",
+        "tools/assemblair/targets.h",
+    ],
+    textual_hdrs = AIRCC_ASM_TABLES,
+    includes = ["tools/assemblair"],
+    deps = [":headers"],
+)
+
+cc_binary(
+    name = "assemblair",
+    srcs = ["tools/assemblair/main.c"],
+    deps = [":assemblair_lib"],
+)
+
+py_test(
+    name = "assemblair_unified_parity_test",
+    size = "medium",
+    srcs = ["tools/assemblair/tests/unified_parity.py"],
+    main = "tools/assemblair/tests/unified_parity.py",
+    args = [
+        "--assemblair",
+        "$(rootpath :assemblair)",
+        "--aircc",
+        "$(rootpath :aircc)",
+    ],
+    data = [
+        ":aircc",
+        ":assemblair",
+    ],
+    target_compatible_with = AIRCC_NATIVE,
+)
 
 cc_library(
     name = "aircc_internal_headers",
@@ -1116,7 +1197,6 @@ cc_library(
         "c23/*.h",
         "c23/abi/**/*.h",
         "c23/frontend/*.h",
-        "c23/ias/*.h",
         "tools/assemblair/*.h",
     ]),
     textual_hdrs = AIRCC_ASM_TABLES + ["src/abi_profile.c"] + glob([
