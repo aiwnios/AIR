@@ -971,6 +971,11 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/dispatch_homes.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_scoped_mem2reg_default COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/scoped_mem2reg_default.py" "$<TARGET_FILE:aircc>")
+    if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+       AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND AIR_C23_GCC_REFERENCE)
+      add_test(NAME air_c23_scalar_tbaa COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/scalar_tbaa.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+    endif()
     add_test(NAME air_c23_native_preprocessing COMMAND "${CMAKE_COMMAND}" -E env
       "AIRC23_INCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/c23/frontend/include"
       "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_pp.py"

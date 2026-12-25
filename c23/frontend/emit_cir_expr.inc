@@ -48,8 +48,56 @@ static void cbits_shift_left(uint64_t *lo,uint64_t *hi,unsigned n){
   else if(n>=64){*hi=*lo<<(n-64);*lo=0;}
   else {*hi=(*hi<<n)|(*lo>>(64-n));*lo<<=n;}
 }
+/* Classify only ordinary source lvalues, not generated object-representation
+   accesses. Preserve integer width compatible signed/unsigned families
+   together, as well as a direct declared-storage attestation. Two indirect
+   pointers alone cannot prove disjointness: allocated storage has no declared
+   type and the effective type of a write may change. */
+static bool ctbaa_declared_root(const Expr *e) {
+  if(!e)return false;
+  if(e->kind==X_VAR) {
+    const Var *v=e->var;
+    return v&&v->kind==V_OBJECT&&(v->local||v->internal)&&
+      !v->link_alias&&!v->asm_name&&!v->register_name;
+  }
+  if(e->kind==X_INDEX) {
+    const Expr *base=e->a;
+    /* Array decay is allowed, but never a cast from another element type. */
+    if(base&&base->kind==X_CAST&&base->a&&base->a->type->kind==TY_ARRAY&&
+       base->type->kind==TY_PTR&&
+       fe_types_compatible(base->type->base,base->a->type->base,true))
+      base=base->a;
+    return base&&base->type->kind==TY_ARRAY&&ctbaa_declared_root(base);
+  }
+  return false;
+}
+static unsigned ctbaa_access(CL *c,const Expr *e) {
+  if(!c->m->scalar_tbaa||!e||!e->type)return 0;
+  Type *t=e->type;
+  if(t->is_volatile||t->is_atomic||t->address_space||t->incomplete)return 0;
+  bool declared=ctbaa_declared_root(e);
+  if(!declared) {
+    /* Aggregate-member and union paths, and visible pointer casts, remain
+       unknown. Indirect accesses can only prove disjointness when paired
+       with a classified declared-object lvalue. */
+    if(e->kind!=X_DEREF&&e->kind!=X_INDEX)return 0;
+    if(!e->a||e->a->kind==X_CAST||e->a->kind==X_FIELD||
+       e->a->kind==X_ADDR)return 0;
+  }
+  unsigned cls=0;
+  if(t->kind==TY_INT&&t->rank>=2&&t->rank<=5&&t->bits==8*t->size)
+    cls=t->size==2?AIR_AA_C_INT16:t->size==4?AIR_AA_C_INT32:t->size==8?AIR_AA_C_INT64:0;
+  if(t->kind==TY_FLOAT&&!t->float_family&&t->bits==8*t->size)
+    cls=t->size==4?AIR_AA_C_FLOAT32:t->size==8?AIR_AA_C_FLOAT64:0;
+  return cls?(AIR_AA_C_SCALAR_TAG|cls|(declared?AIR_AA_C_DECLARED:0)):0;
+}
 static CV cfield_read(CL *c,const Expr *e,CV p){
-  if(e->kind!=X_FIELD||!e->field->bit_width)return cload(c,e->type,p,e->loc);
+  if(e->kind!=X_FIELD||!e->field->bit_width){
+    unsigned tag=ctbaa_access(c,e);
+    if(!tag)return cload(c,e->type,p,e->loc);
+    CirType t=cir_type(e->type);
+    return ci(c,(CirInst){.op=CIR_LOAD,.type=t,.a=p,.imm=tag,.loc=e->loc});
+  }
   unsigned width=e->field->bit_width,off=e->field->bit_offset;
   bool wide=width>64||off+width>64;
   Type *u=wide?fe_integer(128,true,6):c->u64;
@@ -125,7 +173,11 @@ static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
     }
     return ccast(c,u,truncated,lhs->type,l);
   }
-  cstore(c,lhs->type,p,v,lhs->loc);return v;
+  unsigned tag=ctbaa_access(c,lhs);
+  if(tag)ci(c,(CirInst){.op=CIR_STORE,.type=cir_type(lhs->type),.a=p,.b=v,
+                       .imm=tag,.loc=lhs->loc});
+  else cstore(c,lhs->type,p,v,lhs->loc);
+  return v;
 }
 static CV cbinary_values(CL *c,ExprKind k,Type *x,Type *y,CV a,CV b,Type *result,SrcLoc at){
   if((k==X_ADD||k==X_SUB)&&(cpointer(x)||cpointer(y))){

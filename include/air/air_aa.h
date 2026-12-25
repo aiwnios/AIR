@@ -109,17 +109,20 @@ static inline AirAaUse air_aa_derive_use(const AirValue *v,
   case AIR_SELECT:
     return da ? AIR_AA_USE_ESCAPE : AIR_AA_USE_DERIVED;
   case AIR_LOAD:
+  case AIR_V128_LOAD:
   case AIR_BOUNDS_CHECK:
   case AIR_MEMSET_SMALL:
   case AIR_STRLEN:
     /* Only operand a exists and is used purely as a memory address. */
     return AIR_AA_USE_NONE;
   case AIR_STORE:
+  case AIR_V128_STORE:
   case AIR_ATOMIC_RMW:
   case AIR_BITOP:
     /* Address a is safe; storing a frame pointer (b) into memory escapes. */
     return db ? AIR_AA_USE_ESCAPE : AIR_AA_USE_NONE;
   case AIR_ATOMIC_CAS:
+  case AIR_V128_BIN_RR:
     /* Address a is safe; comparing/storing a frame pointer (b/c) escapes. */
     return (db || dc) ? AIR_AA_USE_ESCAPE : AIR_AA_USE_NONE;
   case AIR_MEMCPY_SMALL:
@@ -154,10 +157,12 @@ static inline unsigned air_aa_escape_operands(const AirValue *v,
   case AIR_SELECT:
     return da ? 1u : 0u;
   case AIR_STORE:
+  case AIR_V128_STORE:
   case AIR_ATOMIC_RMW:
   case AIR_BITOP:
     return db ? 2u : 0u;
   case AIR_ATOMIC_CAS:
+  case AIR_V128_BIN_RR:
     return (db ? 2u : 0u) | (dc ? 4u : 0u);
   default:
     return (da ? 1u : 0u) | (db ? 2u : 0u) | (dc ? 4u : 0u);
@@ -249,8 +254,9 @@ typedef struct {
   unsigned width;
   int exact;
   int is_store;
-  /* Frontend type class carried in AIR LOAD/STORE imm (0 = unknown). Two
-   * different nonzero classes never alias; see the frontend's alias_class(). */
+  /* Frontend type class carried in AIR LOAD/STORE imm (0 = unknown). Legacy
+   * nonzero classes are disjoint when unequal; marked C classes additionally
+   * require declared-object provenance (see air_aa_type_disjoint). */
   uint32_t type_tag;
   /* The root is a restrict permission that stayed non-escaping. Folded in
    * here so the disjointness query needs no fact table. */
@@ -313,13 +319,207 @@ static inline int air_aa_frame_offset(const AirFunction *f, unsigned addr,
   return air_aa_frame_offset_ex(NULL, f, addr, offset);
 }
 
-/* Classify one AIR_LOAD/AIR_STORE. The address may be a COPY, ADD or SUB
- * chain over a direct frame address or a rooted pointer. */
+/* Classify a wide (16B/32B/small-mem) address into frame range + restrict root.
+ * Requires AIR_X64_OPT_VECTOR_AA so legacy callers without wide-AA stay unchanged.
+ * Returns 1 when either a proven frame interval or a clean restrict root is known. */
+static inline int air_aa_wide_addr_access(const AirAaFacts *fa,
+                                          const AirFunction *f,
+                                          unsigned addr, unsigned width,
+                                          int is_store, AirAaAccess *out) {
+  if (!f || addr >= f->nv || !width ||
+      !(f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA))
+    return 0;
+  AirAaAccess a = {air_aa_unknown(), 0, 0, width, 0, is_store, 0, 0, 0};
+  int64_t off = 0;
+  if (air_aa_frame_offset_ex(fa, f, addr, &off) &&
+      off <= -(int64_t)width && off >= -(int64_t)f->frame_size) {
+    a.frame = (AirFrameRange){off, width, 1};
+    if (fa && fa->frame_no_escape) a.frame_private = 1;
+  }
+  a.root = air_aa_facts_root(fa, addr);
+  a.exact = air_aa_facts_exact(fa, addr);
+  a.offset = air_aa_facts_offset(fa, addr);
+  a.root_clean = air_aa_facts_clean(fa, a.root);
+  if (!a.frame.known && !a.root_clean) return 0;
+  if (out) *out = a;
+  return 1;
+}
+
+/* Separately proved vector frame footprint (16B/32B single-address ops). */
+static inline int air_aa_v128_frame_access_ex(const AirAaFacts *fa,
+                                              const AirFunction *f,
+                                              unsigned id, AirFrameRange *out) {
+  if (!f || id >= f->nv || !(f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA)) return 0;
+  const AirValue *v = &f->v[id];
+  if (v->op != AIR_V128_LOAD && v->op != AIR_V128_STORE) return 0;
+  int64_t off;
+  if (!air_aa_frame_offset_ex(fa, f, v->a, &off) ||
+      off > -16 || off < -(int64_t)f->frame_size)
+    return 0;
+  if (out) *out = (AirFrameRange){off, 16, 1};
+  return 1;
+}
+
+static inline int air_aa_v128_frame_access(const AirFunction *f, unsigned id,
+                                           AirFrameRange *out) {
+  return air_aa_v128_frame_access_ex(NULL, f, id, out);
+}
+
+/* Internal helper: extract raw (addr_id, byte_width) footprints for any wide
+ * vector or small-memory op independent of AIR_X64_OPT_VECTOR_AA (used both
+ * by air_aa_wide_op_accesses and by private-frame DSE soundness checks). */
+static inline int air_aa_wide_op_raw(const AirValue *v,
+                                     unsigned read_addrs[3],
+                                     unsigned read_widths[3],
+                                     unsigned *nreads_out,
+                                     unsigned *write_addr_out,
+                                     unsigned *write_width_out,
+                                     int *has_write_out) {
+  unsigned nr = 0;
+  int hw = 0;
+  unsigned wa = 0, ww = 0;
+  switch (v->op) {
+  case AIR_V128_LOAD:
+    read_addrs[nr] = v->a; read_widths[nr++] = 16u;
+    break;
+  case AIR_V128_STORE:
+  case AIR_V128_BIN_RR:
+    wa = v->a; ww = 16u; hw = 1;
+    break;
+  case AIR_V128_BIN_MEM:
+    wa = v->a; ww = 16u; hw = 1;
+    read_addrs[nr] = v->b; read_widths[nr++] = 16u;
+    read_addrs[nr] = v->c; read_widths[nr++] = 16u;
+    break;
+  case AIR_V128_FMA_ACCUM_MEM:
+    wa = v->a; ww = 16u; hw = 1;
+    read_addrs[nr] = v->a; read_widths[nr++] = 16u;
+    read_addrs[nr] = v->b; read_widths[nr++] = 16u;
+    read_addrs[nr] = v->c; read_widths[nr++] = 16u;
+    break;
+  case AIR_X64_V256_CMP:
+    wa = v->a; ww = 32u; hw = 1;
+    read_addrs[nr] = v->b; read_widths[nr++] = 32u;
+    read_addrs[nr] = v->c; read_widths[nr++] = 32u;
+    break;
+  case AIR_V128_LANE_MEM:
+  case AIR_V256_LANE_MEM: {
+    unsigned vb = (v->op == AIR_V256_LANE_MEM) ? 32u : 16u;
+    unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+    int acc = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
+    if (lane == AIR_LANE_SPLAT) {
+      unsigned sw = (unsigned)v->imm;
+      if (sw != 1u && sw != 2u && sw != 4u && sw != 8u) return 0;
+      wa = v->a; ww = vb; hw = 1;
+      read_addrs[nr] = v->b; read_widths[nr++] = sw;
+    } else if (lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S) {
+      unsigned sw = (unsigned)v->imm & 15u, dw = ((unsigned)v->imm >> 4) & 15u;
+      if (!sw || !dw || dw <= sw || (vb % dw)) return 0;
+      wa = v->a; ww = vb; hw = 1;
+      read_addrs[nr] = v->b; read_widths[nr++] = (vb / dw) * sw;
+    } else if (lane == AIR_LANE_NARROW) {
+      unsigned sw = (unsigned)v->imm & 15u, dw = ((unsigned)v->imm >> 4) & 15u;
+      if (!sw || !dw || sw <= dw || (vb % sw)) return 0;
+      wa = v->a; ww = (vb / sw) * dw; hw = 1;
+      read_addrs[nr] = v->b; read_widths[nr++] = vb;
+    } else if (lane == AIR_LANE_ADDW32_LO || lane == AIR_LANE_ADDW32_HI) {
+      wa = v->a; ww = vb; hw = 1;
+      read_addrs[nr] = v->b; read_widths[nr++] = vb;
+      if (acc) { read_addrs[nr] = v->a; read_widths[nr++] = vb; }
+    } else if (lane == AIR_LANE_SHL || lane == AIR_LANE_SHR ||
+               lane == AIR_LANE_SAR) {
+      if (acc) return 0;
+      wa = v->a; ww = vb; hw = 1;
+      read_addrs[nr] = v->b; read_widths[nr++] = vb;
+      read_addrs[nr] = v->c; read_widths[nr++] = 8u;
+    } else {
+      wa = v->a; ww = vb; hw = 1;
+      read_addrs[nr] = v->b; read_widths[nr++] = vb;
+      read_addrs[nr] = v->c; read_widths[nr++] = vb;
+      if (acc) { read_addrs[nr] = v->a; read_widths[nr++] = vb; }
+    }
+    break;
+  }
+  case AIR_MEMSET_SMALL: {
+    unsigned n = (unsigned)v->imm;
+    if (!n || n > 128u) return 0;
+    wa = v->a; ww = n; hw = 1;
+    break;
+  }
+  case AIR_MEMCPY_SMALL: {
+    unsigned n = (unsigned)v->imm;
+    if (!n || n > 128u) return 0;
+    wa = v->a; ww = n; hw = 1;
+    read_addrs[nr] = v->b; read_widths[nr++] = n;
+    break;
+  }
+  case AIR_MEMCMP_SMALL: {
+    unsigned n = (unsigned)v->imm;
+    if (!n || n > 128u) return 0;
+    read_addrs[nr] = v->a; read_widths[nr++] = n;
+    read_addrs[nr] = v->b; read_widths[nr++] = n;
+    break;
+  }
+  default:
+    return 0;
+  }
+  if (nreads_out) *nreads_out = nr;
+  if (write_addr_out) *write_addr_out = wa;
+  if (write_width_out) *write_width_out = ww;
+  if (has_write_out) *has_write_out = hw;
+  return 1;
+}
+
+/* Classify every memory footprint (reads + optional write) of a wide vector
+ * or small-memory op (V128_LOAD/STORE/BIN_RR/BIN_MEM/LANE_MEM/FMA_ACCUM_MEM,
+ * V256_LANE_MEM, X64_V256_CMP, MEMSET/MEMCPY/MEMCMP_SMALL). Returns 1 only
+ * when EVERY footprint of the op is proven (known frame range or clean
+ * restrict root), keeping unproven pointer ops conservatively opaque. */
+static inline int air_aa_wide_op_accesses(const AirAaFacts *fa,
+                                          const AirFunction *f, unsigned id,
+                                          AirAaAccess reads[3],
+                                          unsigned *nreads_out,
+                                          AirAaAccess *write_out,
+                                          int *has_write_out) {
+  if (nreads_out) *nreads_out = 0;
+  if (has_write_out) *has_write_out = 0;
+  if (!f || id >= f->nv || !(f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA))
+    return 0;
+  unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
+  int hw = 0;
+  if (!air_aa_wide_op_raw(&f->v[id], raddr, rw, &nr, &wa, &ww, &hw))
+    return 0;
+  AirAaAccess wr = {air_aa_unknown(), 0, 0, 0, 0, 0, 0, 0, 0};
+  if (hw && !air_aa_wide_addr_access(fa, f, wa, ww, 1, &wr)) return 0;
+  for (unsigned r = 0; r < nr; r++) {
+    if (!air_aa_wide_addr_access(fa, f, raddr[r], rw[r], 0, &reads[r]))
+      return 0;
+  }
+  if (nreads_out) *nreads_out = nr;
+  if (write_out && hw) *write_out = wr;
+  if (has_write_out) *has_write_out = hw;
+  return 1;
+}
+
+/* Classify one AIR_LOAD/AIR_STORE (or single-address V128_LOAD/STORE/BIN_RR
+ * or MEMSET_SMALL under AIR_X64_OPT_VECTOR_AA). The address may be a COPY,
+ * ADD or SUB chain over a direct frame address or a rooted pointer. */
 static inline int air_aa_access(const AirAaFacts *fa, const AirFunction *f,
                                 unsigned id, AirAaAccess *out) {
   if (!f || id >= f->nv) return 0;
   const AirValue *v = &f->v[id];
-  if (v->op != AIR_LOAD && v->op != AIR_STORE) return 0;
+  if (v->op != AIR_LOAD && v->op != AIR_STORE) {
+    if (v->op == AIR_V128_LOAD || v->op == AIR_V128_STORE ||
+        v->op == AIR_V128_BIN_RR)
+      return air_aa_wide_addr_access(fa, f, v->a, 16u,
+                                     v->op != AIR_V128_LOAD, out);
+    if (v->op == AIR_MEMSET_SMALL) {
+      unsigned n = (unsigned)v->imm;
+      if (!n || n > 128u) return 0;
+      return air_aa_wide_addr_access(fa, f, v->a, n, 1, out);
+    }
+    return 0;
+  }
   unsigned width = (unsigned)v->aux & 15u;
   if (width != 1 && width != 2 && width != 4 && width != 8) return 0;
   AirAaAccess a = {air_aa_unknown(), 0, 0, width, 0, v->op == AIR_STORE,
@@ -337,12 +537,34 @@ static inline int air_aa_access(const AirAaFacts *fa, const AirFunction *f,
   return 1;
 }
 
+/* Source-native C scalar classes carry a declared-storage attestation.
+ * A write through an unknown allocation pointer may establish effective type,
+ * so don't infer disjointness between two such pointers. The legacy AIR
+ * producer contract (different nonzero unmarked tags) remains unchanged.
+ * Marked and unmarked namespaces never prove disjointness with each other. */
+#define AIR_AA_C_SCALAR_TAG UINT32_C(0x80000000)
+#define AIR_AA_C_DECLARED   UINT32_C(0x40000000)
+enum { AIR_AA_C_INT16=1, AIR_AA_C_INT32, AIR_AA_C_INT64,
+       AIR_AA_C_FLOAT32, AIR_AA_C_FLOAT64 };
+static inline int air_aa_type_disjoint(uint32_t a,uint32_t b) {
+  if(!a||!b)return 0;
+  if((a|b)&AIR_AA_C_SCALAR_TAG) {
+    if(!(a&AIR_AA_C_SCALAR_TAG)||!(b&AIR_AA_C_SCALAR_TAG)||
+       !((a|b)&AIR_AA_C_DECLARED))return 0;
+    uint32_t ac=a&~(AIR_AA_C_SCALAR_TAG|AIR_AA_C_DECLARED);
+    uint32_t bc=b&~(AIR_AA_C_SCALAR_TAG|AIR_AA_C_DECLARED);
+    return ac>=AIR_AA_C_INT16&&ac<=AIR_AA_C_FLOAT64&&
+           bc>=AIR_AA_C_INT16&&bc<=AIR_AA_C_FLOAT64&&ac!=bc;
+  }
+  return a!=b;
+}
+
 /* Stable, reusable alias query for the scheduler, redundant-load elimination,
  * CFG/PRE lanes and vectorization legality. Allocation-free and independent of
  * any analysis state: the facts are already folded into the two accesses.
  *
  * Returns 1 only with a proof that a and b cannot name the same bytes:
- *   - different nonzero source type classes;
+ *   - disjoint source type classes (C requires declared-storage evidence);
  *   - disjoint known frame byte ranges;
  *   - distinct clean restrict roots where at least one access writes;
  *   - one root at exact, non-overlapping constant offsets.
@@ -351,7 +573,7 @@ static inline int air_aa_access(const AirAaFacts *fa, const AirFunction *f,
 static inline int air_aa_access_disjoint(const AirAaAccess *a,
                                          const AirAaAccess *b) {
   if (!a->width || !b->width) return 0;
-  if (a->type_tag && b->type_tag && a->type_tag != b->type_tag) return 1;
+  if (air_aa_type_disjoint(a->type_tag,b->type_tag)) return 1;
   if (a->frame.known && b->frame.known &&
       !air_aa_ranges_overlap(a->frame, b->frame)) return 1;
   if ((a->frame_private && !b->frame.known) ||

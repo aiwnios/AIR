@@ -467,6 +467,7 @@ static uint8_t value_reg_class(const AirValue *v, int is_live) {
  *     to MEM_TRAP in both directions so signal/try fault identity is preserved. */
 typedef struct {
   unsigned node;
+  uint32_t tbaa_tag; /* scalar source class separate from legacy frame/root facts */
   uint8_t is_frame;
   uint8_t width;
   int64_t off;
@@ -475,15 +476,35 @@ typedef struct {
 
 static MemAccess make_mem_access(const AirFunction *f, const AirAaFacts *aa,
                                  unsigned global_idx, unsigned local_idx) {
-  MemAccess m = {local_idx, 0, 0, 0, {0}};
+  MemAccess m = {.node=local_idx};
+  const AirValue *v=&f->v[global_idx];
+  if(aa&&(v->op==AIR_LOAD||v->op==AIR_STORE)){
+    unsigned width=(unsigned)v->aux&15u;
+    if((v->imm&AIR_AA_C_SCALAR_TAG)&&
+       (width==1||width==2||width==4||width==8))m.tbaa_tag=(uint32_t)v->imm;
+  }
   AirFrameRange range;
-  if (!air_aa_mem_range(f, global_idx, &range)) return m;
-  m.is_frame = 1;
-  m.width = (uint8_t)range.width;
-  m.off = range.offset;
-  /* The derived-address walk is opt-in: without facts the historical
-   * direct-AIR_FRAME_ADDR answer must stay byte-identical. */
-  if (aa) (void)air_aa_access(aa, f, global_idx, &m.acc);
+  int is_frame = air_aa_mem_range(f, global_idx, &range) ||
+                 air_aa_v128_frame_access_ex(aa, f, global_idx, &range);
+  if (is_frame) {
+    m.is_frame = 1;
+    m.width = (uint8_t)range.width;
+    m.off = range.offset;
+  }
+  /* Populate AirAaAccess when AirAaFacts exist: covers frame ranges,
+   * restrict-rooted scalar/wide accesses, private-frame disambiguation, and
+   * wide ops (V128_LOAD/STORE/BIN_RR, MEMSET_SMALL) under VECTOR_AA. */
+  if (aa && (is_frame || (f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA) ||
+             v->op == AIR_LOAD || v->op == AIR_STORE)) {
+    if (air_aa_access(aa, f, global_idx, &m.acc) && !m.is_frame &&
+        m.acc.frame.known &&
+        (v->op == AIR_V128_LOAD || v->op == AIR_V128_STORE ||
+         v->op == AIR_V128_BIN_RR || v->op == AIR_MEMSET_SMALL)) {
+      m.is_frame = 1;
+      m.width = (uint8_t)m.acc.frame.width;
+      m.off = m.acc.frame.offset;
+    }
+  }
   return m;
 }
 
@@ -499,6 +520,14 @@ static int mem_may_alias(const AirAaFacts *aa, const MemAccess *a,
 static int mem_may_alias_counted(const AirAaFacts *aa, const MemAccess *a,
                                  const MemAccess *b, AirSchedStats *stats) {
   int may = mem_may_alias(aa, a, b);
+  if(aa&&air_aa_type_disjoint(a->tbaa_tag,b->tbaa_tag)){
+    /* Count tag-only proofs (not already-disjoint exact frame ranges). */
+    if(stats){
+      AirAaAccess x=a->acc,y=b->acc;x.type_tag=y.type_tag=0;
+      if(air_aa_access_may_alias(aa,&x,&y))stats->tbaa_edges_skipped++;
+    }
+    may=0;
+  }
   if (aa && !may && stats) stats->aa_edges_skipped++;
   return may;
 }
@@ -3277,7 +3306,7 @@ static int schedule_window_apter64(const AirFunction *f,
        * or CIR hazard certificate) already depends on every prior load and
        * store in the window, so later accesses only need an edge to this store.
        * This keeps memory-heavy blocks O(N) instead of O(N^2). */
-      if (!cert && !ma.is_frame && (!aa || (!ma.acc.root_clean && !ma.acc.type_tag))) {
+      if (!cert && !ma.is_frame && (!aa || (!ma.acc.root_clean && !ma.acc.type_tag && !ma.tbaa_tag))) {
         nloads = 0;
         nstores = 0;
         stores[nstores++] = ma;
@@ -3297,13 +3326,49 @@ static int schedule_window_apter64(const AirFunction *f,
         if (!replaced && nstores < SCHED_APTER_MAX) stores[nstores++] = ma;
       }
     } else if (mk == MEM_RMW) {
-      MemAccess ma = {0};
-      ma.node = i;
-      APTER_ADD_EDGE(last_trap, i, 1, 0);
-      for (unsigned s = 0; s < nstores; s++) APTER_ADD_EDGE(stores[s].node, i, 1, 0);
-      for (unsigned l = 0; l < nloads; l++) APTER_ADD_EDGE(loads[l].node, i, 0, 1);
-      nloads = 0; nstores = 0;
-      stores[nstores++] = ma;
+      AirAaAccess wrds[3], wwr = {0};
+      unsigned wnrd = 0;
+      int whw = 0;
+      int wide_ok = aa &&
+          air_aa_wide_op_accesses(aa, f, win_lo + i, wrds, &wnrd, &wwr, &whw) &&
+          nstores + (unsigned)whw <= SCHED_APTER_MAX &&
+          nloads + wnrd <= SCHED_APTER_MAX;
+      if (wide_ok) {
+        APTER_ADD_EDGE(last_trap, i, 1, 0);
+        for (unsigned s = 0; s < nstores; s++) {
+          int may = (whw && !air_aa_access_disjoint(&stores[s].acc, &wwr));
+          for (unsigned r = 0; !may && r < wnrd; r++)
+            if (!air_aa_access_disjoint(&stores[s].acc, &wrds[r])) may = 1;
+          if (may) APTER_ADD_EDGE(stores[s].node, i, 1, 0);
+          else if (stats) stats->aa_edges_skipped++;
+        }
+        if (whw) {
+          for (unsigned l = 0; l < nloads; l++) {
+            if (!air_aa_access_disjoint(&loads[l].acc, &wwr))
+              APTER_ADD_EDGE(loads[l].node, i, 0, 1);
+            else if (stats)
+              stats->aa_edges_skipped++;
+          }
+          MemAccess wma = {.node = i, .is_frame = (uint8_t)wwr.frame.known,
+                           .width = (uint8_t)wwr.width,
+                           .off = wwr.frame.offset, .acc = wwr};
+          stores[nstores++] = wma;
+        }
+        for (unsigned r = 0; r < wnrd; r++) {
+          MemAccess rma = {.node = i, .is_frame = (uint8_t)wrds[r].frame.known,
+                           .width = (uint8_t)wrds[r].width,
+                           .off = wrds[r].frame.offset, .acc = wrds[r]};
+          loads[nloads++] = rma;
+        }
+      } else {
+        MemAccess ma = {0};
+        ma.node = i;
+        APTER_ADD_EDGE(last_trap, i, 1, 0);
+        for (unsigned s = 0; s < nstores; s++) APTER_ADD_EDGE(stores[s].node, i, 1, 0);
+        for (unsigned l = 0; l < nloads; l++) APTER_ADD_EDGE(loads[l].node, i, 0, 1);
+        nloads = 0; nstores = 0;
+        stores[nstores++] = ma;
+      }
     } else if (mk == MEM_TRAP) {
       APTER_ADD_EDGE(last_trap, i, 1, 0);
       for (unsigned s = 0; s < nstores; s++) APTER_ADD_EDGE(stores[s].node, i, 1, 0);
@@ -3832,7 +3897,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
           ok = dag_add_edge(&d, loads[l].node, i, 0);
       /* Transitive collapse: opaque store subsumes all prior loads/stores,
        * keeping large CSR windows O(N) instead of O(N^2) in edges and time. */
-      if (!cert && !ma.is_frame && (!aa || (!ma.acc.root_clean && !ma.acc.type_tag))) {
+      if (!cert && !ma.is_frame && (!aa || (!ma.acc.root_clean && !ma.acc.type_tag && !ma.tbaa_tag))) {
         nloads = 0;
         nstores = 0;
         stores[nstores++] = ma;
@@ -3851,12 +3916,48 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
         if (!replaced && nstores < SCHED_MEM_TRACK_MAX) stores[nstores++] = ma;
       }
     } else if (mk == MEM_RMW) {
-      MemAccess ma = {0};
-      ma.node = i;
-      if (last_trap != SCHED_NONE) ok = dag_add_edge(&d, last_trap, i, 1);
-      for (unsigned s = 0; s < nstores && ok; s++) ok = dag_add_edge(&d, stores[s].node, i, 1);
-      for (unsigned l = 0; l < nloads && ok; l++) ok = dag_add_edge(&d, loads[l].node, i, 0);
-      nloads = 0; nstores = 0; stores[nstores++] = ma;
+      AirAaAccess wrds[3], wwr = {0};
+      unsigned wnrd = 0;
+      int whw = 0;
+      int wide_ok = aa &&
+          air_aa_wide_op_accesses(aa, f, win_lo + i, wrds, &wnrd, &wwr, &whw) &&
+          nstores + (unsigned)whw <= SCHED_MEM_TRACK_MAX &&
+          nloads + wnrd <= SCHED_MEM_TRACK_MAX;
+      if (wide_ok) {
+        if (last_trap != SCHED_NONE) ok = dag_add_edge(&d, last_trap, i, 1);
+        for (unsigned s = 0; s < nstores && ok; s++) {
+          int may = (whw && !air_aa_access_disjoint(&stores[s].acc, &wwr));
+          for (unsigned r = 0; !may && r < wnrd; r++)
+            if (!air_aa_access_disjoint(&stores[s].acc, &wrds[r])) may = 1;
+          if (may) ok = dag_add_edge(&d, stores[s].node, i, 1);
+          else if (stats) stats->aa_edges_skipped++;
+        }
+        if (whw) {
+          for (unsigned l = 0; l < nloads && ok; l++) {
+            if (!air_aa_access_disjoint(&loads[l].acc, &wwr))
+              ok = dag_add_edge(&d, loads[l].node, i, 0);
+            else if (stats)
+              stats->aa_edges_skipped++;
+          }
+          MemAccess wma = {.node = i, .is_frame = (uint8_t)wwr.frame.known,
+                           .width = (uint8_t)wwr.width,
+                           .off = wwr.frame.offset, .acc = wwr};
+          stores[nstores++] = wma;
+        }
+        for (unsigned r = 0; r < wnrd; r++) {
+          MemAccess rma = {.node = i, .is_frame = (uint8_t)wrds[r].frame.known,
+                           .width = (uint8_t)wrds[r].width,
+                           .off = wrds[r].frame.offset, .acc = wrds[r]};
+          loads[nloads++] = rma;
+        }
+      } else {
+        MemAccess ma = {0};
+        ma.node = i;
+        if (last_trap != SCHED_NONE) ok = dag_add_edge(&d, last_trap, i, 1);
+        for (unsigned s = 0; s < nstores && ok; s++) ok = dag_add_edge(&d, stores[s].node, i, 1);
+        for (unsigned l = 0; l < nloads && ok; l++) ok = dag_add_edge(&d, loads[l].node, i, 0);
+        nloads = 0; nstores = 0; stores[nstores++] = ma;
+      }
     } else if (mk == MEM_TRAP) {
       if (last_trap != SCHED_NONE) ok = dag_add_edge(&d, last_trap, i, 1);
       for (unsigned s = 0; s < nstores && ok; s++) ok = dag_add_edge(&d, stores[s].node, i, 1);

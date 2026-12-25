@@ -207,7 +207,20 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
     }
   }
 #endif
-  ok = ok && air_schedule_with_target(f, &a, &tgt, sched_mode, NULL);
+  /* Trace only: avoid forcing extra score replays in normal builds. */
+  AirSchedStats tbaa_stats={0};
+  int tbaa_trace=getenv("AIR_TBAA_TRACE")!=NULL;
+  ok = ok && air_schedule_with_target(f, &a, &tgt, sched_mode,
+                                      tbaa_trace ? &tbaa_stats : NULL);
+  if(tbaa_trace){
+    unsigned vranges=0;
+    for(unsigned vi=0;vi<f->nv;vi++)
+      if(air_aa_v128_frame_access(f,vi,NULL))vranges++;
+    fprintf(stderr,"TBAA_AA forwarded=%u edges=%u regions=%u type_edges=%u vector_ranges=%u\n",
+            tbaa_stats.aa_loads_forwarded,tbaa_stats.aa_edges_skipped,
+            tbaa_stats.apter64_regions+tbaa_stats.csr_regions,
+            tbaa_stats.tbaa_edges_skipped,vranges);
+  }
   if (ok && f->ncalls) (void)air_mark_sibling_tail_calls(f);
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);

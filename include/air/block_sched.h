@@ -127,6 +127,7 @@ typedef struct {
   unsigned cert_edges_skipped; /* conservative alias edges dropped by proof */
   unsigned aa_loads_forwarded; /* redundant loads eliminated by AirAaFacts */
   unsigned aa_edges_skipped; /* memory dependence edges dropped by AirAaFacts */
+  unsigned tbaa_edges_skipped; /* additional distinct scalar-source type proofs */
 } AirSchedStats;
 
 /* Return the scheduling model for a target architecture. */

@@ -7,6 +7,7 @@
 #include "x64_builtin.h"
 #include "memory_builtin.h"
 #include "air/small_copy.h"
+#include "air/air_aa.h"
 #include "air/small_fill.h"
 #include "../posit_runtime.h"
 #include "air/posit_math.h"

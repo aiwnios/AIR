@@ -110,7 +110,7 @@ typedef struct {
   uint8_t lto_sig_hi; /*  1 B: CIR_CALL LTO signature high byte */
   union {             /* 16 B op-specific payload */
     struct { CirId yes, no; };                           /* JUMP, BRANCH, LABEL_ADDR */
-    struct { uint64_t imm, hi; };                        /* CONST, FCONST, LOCAL, PARAM, VLA_ALLOC, BIT_INTRINSIC, FRAME/RETURN_ADDRESS, ATOMIC_OP */
+    struct { uint64_t imm, hi; };                        /* CONST, FCONST, LOCAL, PARAM, VLA_ALLOC, BIT_INTRINSIC, FRAME/RETURN_ADDRESS, ATOMIC_OP; LOAD/STORE source alias class (imm) */
     struct { const char *sym; union { const CirCall *call; uint64_t sym_imm; }; }; /* SYMBOL, TLS_ADDR, LABEL_MARK, CALL, OVERFLOW */
     const CirType *va_type;                              /* VA_ARG: out-of-line requested object type */
     CirAsm *asm_data;                                    /* ASM */
@@ -251,6 +251,7 @@ typedef struct {
   bool inline_branchy; /* experimental direct branch-only leaves */
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */
+  bool scalar_tbaa; /* source-only, opt-in scalar alias provenance; never serialized */
   bool native_byte_loops; /* preserve exact source wrapper shape for native CIR rules */
   bool unroll_loops,peel_loops,trace_tails; /* enable bounded exact-trip C loop expansion */
   unsigned unroll_max_trip, unroll_budget; /* 0 = defaults (8 trips / 96 nodes) */
@@ -309,6 +310,7 @@ typedef struct {
   bool heavy; /* AOT heavy mode: aggressive unroll caps and Tier-3 bucket */
   const struct AirSlpCertificate *slp_certificate; /* typed-CIR provenance; NULL = no-op */
   bool air_multi_address;
+  bool vector_aa; /* independent native x64 vector frame-range experiment */
   bool air_remat, air_cfg_thread, air_cmov, air_local_slots, air_shared_epilogue, air_icache_layout, air_fn_layout, air_strict_aliasing, air_skip_verify, indirect_mem2reg, indirect_ssa, label_sched, label_combine, indirect_sccp, indirect_gvn, opt_stats;
   bool x64_icache_elf_entry; /* already opted-in native SysV C ELF layout only */
   bool x64_icache_selective16; /* independent native ELF placement pilot */

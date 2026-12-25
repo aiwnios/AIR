@@ -165,6 +165,34 @@ static inline uint8_t aa_frame_no_escape(const AirFunction *f, const AirAaFacts 
         escaped = 1;
       continue;
     }
+    if (f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA) {
+      unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
+      int hw = 0;
+      if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw)) {
+        if ((v->op == AIR_V128_STORE && v->b < f->nv && taint[v->b]) ||
+            (v->op == AIR_V128_BIN_RR &&
+             ((v->b < f->nv && taint[v->b]) || (v->c < f->nv && taint[v->c])))) {
+          escaped = 1;
+          continue;
+        }
+        if (hw && wa < f->nv && taint[wa] &&
+            !air_aa_frame_offset_ex(fa, f, wa, NULL)) {
+          escaped = 1;
+          continue;
+        }
+        for (unsigned r = 0; r < nr; r++) {
+          if (raddr[r] < f->nv && taint[raddr[r]] &&
+              !air_aa_frame_offset_ex(fa, f, raddr[r], NULL)) {
+            escaped = 1;
+            break;
+          }
+        }
+        if (!escaped && hw && v->op != AIR_V128_STORE &&
+            wa < f->nv && taint[wa])
+          taint[i] = 1;
+        continue;
+      }
+    }
     if (v->op == AIR_CALL) {
       const AirCall *c = aa_call_record(f, v);
       if (!c) { escaped = 1; break; }
@@ -649,6 +677,29 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
         }
       } else if (v->op == AIR_VSET) {
         /* A compiler-owned virtual slot is not ordinary memory. */
+      } else if ((f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA) &&
+                 (v->op == AIR_V128_LOAD || v->op == AIR_MEMCMP_SMALL)) {
+        /* Read-only wide memory ops cannot invalidate cached scalar loads. */
+      } else if ((f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA) &&
+                 (v->op == AIR_V128_STORE || v->op == AIR_V128_BIN_RR ||
+                  v->op == AIR_V128_BIN_MEM || v->op == AIR_V128_LANE_MEM ||
+                  v->op == AIR_V256_LANE_MEM || v->op == AIR_X64_V256_CMP ||
+                  v->op == AIR_V128_FMA_ACCUM_MEM ||
+                  v->op == AIR_MEMSET_SMALL || v->op == AIR_MEMCPY_SMALL)) {
+        AirAaAccess wrds[3], wwr;
+        unsigned wnrd = 0;
+        int whw = 0;
+        if (air_aa_wide_op_accesses(facts, f, i, wrds, &wnrd, &wwr, &whw)) {
+          if (whw) {
+            unsigned kept = 0;
+            for (unsigned j = 0; j < navail; j++)
+              if (air_aa_access_disjoint(&avail[j].acc, &wwr))
+                avail[kept++] = avail[j];
+            navail = kept;
+          }
+        } else {
+          navail = 0;
+        }
       } else if (air_value_memory_barrier(f, v) || v->op == AIR_X64_PAUSE) {
         /* Calls, atomics, memory-touching asm, stack changes and opaque
          * effects may touch anything the facts do not model. Memory-transparent
@@ -705,13 +756,37 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
     int overflow = 0;
     for (unsigned i = 0; i < f->nv && !overflow; i++) {
       const AirValue *v = &f->v[i];
-      if (v->op != AIR_LOAD) continue;
-      int64_t roff = 0;
-      if (!air_aa_frame_offset_ex(facts, f, v->a, &roff)) continue;
-      unsigned rw = (unsigned)v->aux & 15u;
-      if (!rw) rw = 8u;
-      if (nreads < 128) read_ranges[nreads++] = (AirFrameRange){roff, rw, 1};
-      else overflow = 1;
+      if (v->op == AIR_LOAD) {
+        int64_t roff = 0;
+        if (!air_aa_frame_offset_ex(facts, f, v->a, &roff)) continue;
+        unsigned rw = (unsigned)v->aux & 15u;
+        if (!rw) rw = 8u;
+        if (nreads < 128) read_ranges[nreads++] = (AirFrameRange){roff, rw, 1};
+        else overflow = 1;
+        continue;
+      }
+      unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
+      int hw = 0;
+      if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw)) {
+        for (unsigned r = 0; r < nr && !overflow; r++) {
+          int64_t roff = 0;
+          if (!air_aa_frame_offset_ex(facts, f, raddr[r], &roff)) continue;
+          if (nreads < 128)
+            read_ranges[nreads++] = (AirFrameRange){roff, rw[r], 1};
+          else
+            overflow = 1;
+        }
+        continue;
+      }
+      if (v->op == AIR_MEMCHR || v->op == AIR_STRLEN ||
+          v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
+          v->op == AIR_BITOP || v->op == AIR_X64_ATOMIC_LOAD ||
+          v->op == AIR_X64_ATOMIC_EXCHANGE ||
+          v->op == AIR_X64_V128_CMP || v->op == AIR_X64_V128_MOVEMASK ||
+          v->op == AIR_X64_V128_SHR_BYTES || v->op == AIR_X64_V128_MOVNTDQ ||
+          v->op == AIR_X64_V256_MOVEMASK) {
+        overflow = 1;
+      }
     }
     if (!overflow) {
       for (unsigned i = 0; i < f->nv; i++) {

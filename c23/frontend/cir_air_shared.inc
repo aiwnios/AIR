@@ -452,8 +452,10 @@ static bool cir_try_lower_shared_apter(Fn *s, const CirInst *i,
   AirCirType lhs_ty = i->a ? cir_type_to_shared(s->values[i->a].type)
                            : air_cir_type_void();
   s->cur_shared_id = sn->idx;
+  s->shared_mem_tag=(i->op==CIR_LOAD||i->op==CIR_STORE)?(unsigned)i->imm:0;
   bool lowered = air_cir_lower_node(s, cir_emit_scalar, &policy, sn, lhs_ty, a, b, 0, result);
   s->cur_shared_id = 0;
+  s->shared_mem_tag=0;
   if (!lowered)
     return false;
 

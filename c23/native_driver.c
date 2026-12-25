@@ -314,7 +314,8 @@ static const char *const frontend_flags[]={
     "--air-loop-idioms","--no-air-loop-idioms",
     "--air-loop-vectorize","--no-air-loop-vectorize",
     "--air-frame-slp","--no-air-frame-slp",
-    "--air-strict-aliasing","--no-air-strict-aliasing",
+    "--air-strict-aliasing","--no-air-strict-aliasing","--air-tbaa","--no-air-tbaa","-fstrict-aliasing",
+    "--air-vector-aa","--no-air-vector-aa",
     "--air-lowbits-operands","--no-air-lowbits-operands",
     "--air-rotate-idioms","--no-air-rotate-idioms",
     "--air-inline-branchy","--no-air-inline-branchy",
@@ -1623,6 +1624,8 @@ static void help(void) {
          "  --air-local-slots                      Promote private block-local frame slots\n"
          "  --air-shared-epilogue                  Share one x64 return epilogue\n"
          "  --[no-]air-strict-aliasing             Proven alias facts and load forwarding (default at -O2+)\n"
+         "  --[no-]air-tbaa                        Experimental source scalar alias classes (default off)\n"
+         "  --[no-]air-vector-aa                   Experimental proven 16B vector frame ranges (default off)\n"
          "  --air-indirect-mem2reg / --no-air-...   CIR mem2reg across computed gotos (-O2 default)\n"
          "  --[no-]air-indirect-ssa                Finite computed-goto SSA target analysis (-O2+, opt-in)\n"
          "  --[no-]air-label-sched                 Schedule verified block-entry ELF labels (-O2+, opt-in)\n"

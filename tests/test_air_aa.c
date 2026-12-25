@@ -507,7 +507,155 @@ static void test_frame_no_escape(void) {
   air_aa_facts_dispose(&facts);
 }
 
+static void test_v128_explicit_ranges(void) {
+  AirValue vals[]={
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-32},
+    {.op=AIR_V128_LOAD,.type=AIR_V128,.a=0},
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-16},
+    {.op=AIR_V128_STORE,.type=AIR_U64,.a=2,.b=1},
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-24},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=4,.aux=8,.imm=2},
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_V128_LOAD,.type=AIR_V128,.a=6},
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-8},
+    {.op=AIR_V128_STORE,.type=AIR_U64,.a=8,.b=1},
+    {.op=AIR_V256_LANE_MEM,.type=AIR_U64,.a=0,.b=2,.c=4},
+    {.op=AIR_VGET,.type=AIR_V128,.imm=1}
+  };
+  AirFunction f={.v=vals,.nv=sizeof vals/sizeof vals[0],.frame_size=32};
+  AirAaAccess a,b,c;
+  assert(!air_aa_access(NULL,&f,1,&a)); /* OFF exactly as before */
+  f.x64_opt_flags=AIR_X64_OPT_VECTOR_AA;
+  assert(air_aa_access(NULL,&f,1,&a)&&a.width==16&&!a.is_store&&!a.type_tag);
+  assert(air_aa_access(NULL,&f,3,&b)&&b.width==16&&b.is_store&&!b.type_tag);
+  assert(air_aa_access_disjoint(&a,&b));
+  assert(air_aa_access(NULL,&f,5,&c)&&c.width==8&&c.type_tag==2);
+  assert(!air_aa_access_disjoint(&a,&c)); /* overlapping upper vector lane */
+  assert(air_aa_access_disjoint(&b,&c));
+  assert(!air_aa_access(NULL,&f,7,&c)); /* arbitrary pointer */
+  assert(!air_aa_access(NULL,&f,9,&c)); /* 16 bytes exceed the declared frame */
+  assert(!air_aa_access(NULL,&f,10,&c)); /* multi-address recipe */
+  assert(!air_aa_access(NULL,&f,11,&c)); /* named home, not pointer memory */
+}
+/* The scheduler sees the explicit footprint; the off arm cannot release
+ * these edges since vector accesses had no frame interval. */
+static void test_v128_schedule(void) {
+  const AirValue seed[]={
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-32},
+    {.op=AIR_V128_LOAD,.type=AIR_V128,.a=0},
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-16},
+    {.op=AIR_V128_STORE,.type=AIR_U64,.a=2,.b=1},
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-24},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=4,.aux=8}
+  };
+  unsigned edges[2]={0};
+  for(unsigned arm=0;arm<2;arm++){
+    AirValue v[sizeof seed/sizeof seed[0]];memcpy(v,seed,sizeof seed);
+    AirBlock bb={.start=0,.end=sizeof seed/sizeof seed[0],.exit=AIR_RET,.result=5};
+    AirFunction f={.v=v,.nv=sizeof seed/sizeof seed[0],.vcap=sizeof seed/sizeof seed[0],
+                   .block=&bb,.nb=1,.bcap=1,.frame_size=32,
+                   .x64_opt_flags=AIR_X64_OPT_STRICT_ALIAS|(arm?AIR_X64_OPT_VECTOR_AA:0)};
+    AirSchedStats stats={0};
+    assert(air_valid(&f));
+    assert(air_schedule(&f,NULL,AIR_TARGET_X64_SYSV,AIR_SCHED_MODE_FULL,&stats));
+    assert(air_valid(&f));
+    edges[arm]=stats.aa_edges_skipped;
+  }
+  assert(edges[1]>edges[0]);
+}
+static void test_c_scalar_classes(void){
+  uint32_t i=AIR_AA_C_SCALAR_TAG|AIR_AA_C_INT32;
+  uint32_t j=AIR_AA_C_SCALAR_TAG|AIR_AA_C_INT64;
+  uint32_t d=AIR_AA_C_SCALAR_TAG|AIR_AA_C_FLOAT64;
+  assert(!air_aa_type_disjoint(i,j));
+  assert(!air_aa_type_disjoint(i,d)); /* unknown allocation effective type */
+  assert(air_aa_type_disjoint(i|AIR_AA_C_DECLARED,j));
+  assert(air_aa_type_disjoint(i|AIR_AA_C_DECLARED,d));
+  assert(!air_aa_type_disjoint(i|AIR_AA_C_DECLARED,i)); /* signed counterparts */
+  assert(!air_aa_type_disjoint(i|AIR_AA_C_DECLARED,0)); /* char, union, may_alias */
+  assert(!air_aa_type_disjoint(i|AIR_AA_C_DECLARED,2)); /* legacy namespace */
+  assert(air_aa_type_disjoint(1,2)); /* existing producer contract */
+}
+static void test_wide_op_aa_and_dse(void) {
+  /* 1. Multi-footprint wide ops (V256_LANE_MEM, V128_LANE_MEM, MEMCPY_SMALL)
+   *    on clean restrict roots + frame ranges, plus scheduler MEM_RMW edge
+   *    skipping across disjoint unrolled 32B chunks. */
+  AaFixture *x = fx_new(3);
+  x->prestrict[0] = x->prestrict[1] = x->prestrict[2] = 1;
+  x->f.x64_opt_flags = AIR_X64_OPT_STRICT_ALIAS | AIR_X64_OPT_VECTOR_AA;
+  unsigned a0 = fx_emit(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0});
+  unsigned a1 = fx_emit(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 1});
+  unsigned a2 = fx_emit(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 2});
+  unsigned c32 = fx_imm(x, 32);
+  unsigned d1 = fx_emit(x, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = a0, .b = c32});
+  unsigned s1 = fx_emit(x, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = a1, .b = c32});
+  unsigned t1 = fx_emit(x, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = a2, .b = c32});
+  unsigned v0 = fx_emit(x, (AirValue){.op = AIR_V256_LANE_MEM, .type = AIR_U64,
+                                      .a = a0, .b = a1, .c = a2,
+                                      .aux = AIR_LANE_FADD, .imm = 4});
+  unsigned v1 = fx_emit(x, (AirValue){.op = AIR_V256_LANE_MEM, .type = AIR_U64,
+                                      .a = d1, .b = s1, .c = t1,
+                                      .aux = AIR_LANE_FADD, .imm = 4});
+  x->blocks[0].exit = AIR_RET;
+  x->blocks[0].result = v1;
+
+  AirAaFacts facts = {0};
+  assert(air_aa_facts_build(&x->f, &facts));
+  AirAaAccess r0[3], w0, r1[3], w1;
+  unsigned nr0 = 0, nr1 = 0;
+  int hw0 = 0, hw1 = 0;
+  assert(air_aa_wide_op_accesses(&facts, &x->f, v0, r0, &nr0, &w0, &hw0));
+  assert(air_aa_wide_op_accesses(&facts, &x->f, v1, r1, &nr1, &w1, &hw1));
+  assert(hw0 && hw1 && nr0 == 2 && nr1 == 2 && w0.width == 32 && w1.width == 32);
+  /* Chunk 0 [0..32) and Chunk 1 [32..64) on clean restrict roots are disjoint. */
+  assert(air_aa_access_disjoint(&w0, &w1));
+  assert(air_aa_access_disjoint(&w0, &r1[0]));
+  assert(air_aa_access_disjoint(&w0, &r1[1]));
+  assert(air_aa_access_disjoint(&r0[0], &w1));
+  assert(air_aa_access_disjoint(&r0[1], &w1));
+  air_aa_facts_dispose(&facts);
+
+  AirSchedStats st = {0};
+  assert(air_valid(&x->f));
+  assert(air_schedule(&x->f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_FULL, &st));
+  assert(st.aa_edges_skipped > 0);
+  free(x);
+
+  /* 2. RLE preserves cached scalar loads across disjoint wide V128_STORE /
+   *    MEMCPY_SMALL, AND private-frame DSE never drops a frame store read by
+   *    a wide V128_LOAD on the same frame interval. */
+  AirValue v[] = {
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-32}, /* 0: vec slot [-32,-16) */
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-16}, /* 1: dst vec [-16,0) */
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-40}, /* 2: scalar [-40,-32) */
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 42},                   /* 3 */
+    {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 3, .aux = 8},  /* 4: init [-32,-24) */
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 2, .aux = 8},           /* 5: load scalar */
+    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 1, .b = 0, .imm = 16}, /* 6: reads [-32,-16), writes [-16,0) */
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 2, .aux = 8},           /* 7: redundant scalar load across disjoint memcpy */
+    {.op = AIR_ADD, .type = AIR_U64, .a = 5, .b = 7},              /* 8 */
+  };
+  AirBlock bb = {.start = 0, .end = 9, .exit = AIR_RET, .result = 8};
+  AirFunction f = {.v = v, .nv = 9, .vcap = 9, .block = &bb, .nb = 1, .bcap = 1,
+                   .frame_size = 40,
+                   .x64_opt_flags = AIR_X64_OPT_STRICT_ALIAS | AIR_X64_OPT_VECTOR_AA};
+  AirAaFacts f2 = {0};
+  assert(air_aa_facts_build(&f, &f2));
+  assert(f2.frame_no_escape == 1);
+  unsigned fwd = 0;
+  assert(air_aa_eliminate_redundant_loads(&f, &f2, &fwd));
+  /* Redundant load [7] was forwarded across disjoint MEMCPY_SMALL [6]... */
+  assert(fwd == 1 && f.v[7].op == AIR_NOP);
+  /* ...and store [4] into [-32,-24) MUST survive because MEMCPY_SMALL [6] reads [-32,-16)! */
+  assert(f.v[4].op == AIR_STORE);
+  air_aa_facts_dispose(&f2);
+}
+
 int main(void) {
+  test_c_scalar_classes();
+  test_v128_explicit_ranges();
+  test_v128_schedule();
+  test_wide_op_aa_and_dse();
   test_overlap();
   test_equal();
   test_contains();

@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "air/air_aa.h"
 /* Translate the C frontend's storage-and-CFG IR directly into AIR. No AST,
    external IR, or external C frontend participates in this pass. */
 #include "air/slp.h"
@@ -142,6 +143,7 @@ typedef struct {
   AirCirArena *shared_cir;
   const AirCirNode *cur_shared_node;
   int32_t cur_shared_id;      /* CIR node currently being lowered, 0 outside */
+  unsigned shared_mem_tag;    /* transient source scalar LOAD/STORE class */
   int32_t *shared_air_ids;     /* CIR node id -> first AIR value id, or -1 */
   uint32_t *shared_map;       /* flat CIR position -> staged shared node, 0 none */
   uint32_t shared_lowered_count;
@@ -271,6 +273,7 @@ static unsigned put(Fn *s,AirOp op,AirType type,unsigned a,unsigned b,int aux,ui
 static unsigned rawimm(Fn *s,uint64_t n){return put(s,AIR_IMM,AIR_U64,0,0,0,n);}
 static unsigned cir_emit_scalar(void *ctx,AirValue v) {
   Fn *s=ctx;
+  if(s->shared_mem_tag&&(v.op==AIR_LOAD||v.op==AIR_STORE))v.imm=s->shared_mem_tag;
   unsigned id=put(s,v.op,v.type,v.a,v.b,v.aux,v.imm);
   /* First emitted value of a shared node is its memory/result op; keep it
      for the scheduler hazard certificate (0 is a valid AIR value id). */
@@ -1028,7 +1031,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
     unsigned n=mem_width(s,t);
     unsigned mode=scalar_mem_aux(t,n,true);
     if(t.flags&CIR_VOLATILE)mode|=AIR_MEM_VOLATILE;
-    a=put(s,AIR_LOAD,at,a,0,(int)mode,0);
+    a=put(s,AIR_LOAD,at,a,0,(int)mode,i->imm);
     /* The native x64 load already extends its entire integer storage.
        Keep the explicit normalize for padded _BitInt, _Bool, special
        address spaces and accesses with observable memory effects. */
@@ -1047,7 +1050,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
     if(t.flags&CIR_ATOMIC){axchg(s,t,a,b);return 0;}
     unsigned mode=scalar_mem_aux(t,n,false);
     if(t.flags&CIR_VOLATILE)mode|=AIR_MEM_VOLATILE;
-    put(s,AIR_STORE,AIR_U64,a,b,(int)mode,0);
+    put(s,AIR_STORE,AIR_U64,a,b,(int)mode,i->imm);
     if(s->forward_local_stores&&s->values[i->a].private_bytes&&
        same_forwarded_type(t,s->values[i->b].type)){
       s->stored_local=i->a;s->stored_value=b;s->stored_type=t;
@@ -2949,6 +2952,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->air_local_slots)s.f.x64_opt_flags|=AIR_X64_OPT_LOCAL_SLOTS;
       if(options->air_shared_epilogue&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_SHARED_EPILOGUE;
       if(options->air_icache_layout&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_ICACHE_LAYOUT;
+      if(options->vector_aa&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_AA;
       if(options->air_strict_aliasing)s.f.x64_opt_flags|=AIR_X64_OPT_STRICT_ALIAS;
       if(options->air_skip_verify)s.f.skip_verify=1;
       if(s.verbose_asm)
@@ -3135,6 +3139,19 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(getenv("AIR_VPLAN_EARLY_TRACE"))
         fprintf(stderr,"VPLAN_EARLY %s source_edges=%u constants=%u branches=%u blocks=%u nv=%u nb=%u\n",
                 s.src->name,s.src->early_source_assumes,es.constants,es.branches,es.blocks_removed,s.f.nv,s.f.nb);
+    }
+    if(getenv("AIR_TBAA_TRACE")){
+      unsigned loads=0,stores=0,ints=0,floats=0;
+      for(unsigned vi=0;vi<s.f.nv;vi++){
+        const AirValue *v=&s.f.v[vi];
+        if((v->op!=AIR_LOAD&&v->op!=AIR_STORE)||!v->imm)continue;
+        if(v->op==AIR_LOAD)loads++;else stores++;
+        unsigned cls=(unsigned)v->imm&~(AIR_AA_C_SCALAR_TAG|AIR_AA_C_DECLARED);
+        if(cls>=AIR_AA_C_INT16&&cls<=AIR_AA_C_INT64)ints++;
+        else if(cls==AIR_AA_C_FLOAT32||cls==AIR_AA_C_FLOAT64)floats++;
+      }
+      fprintf(stderr,"TBAA %s loads=%u stores=%u integer=%u float=%u\n",
+              s.src->name,loads,stores,ints,floats);
     }
     if(wasm_target){
       /* Two-pass lowering: retain the AirFunction so every signature in the

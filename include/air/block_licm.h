@@ -360,20 +360,29 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
           if (level >= 3 && f->calls[v->aux].frame_read_only) read_only_calls++;
           else modified = UINT32_MAX;
         }
-        if (ns && (v->op == AIR_STORE || v->op == AIR_MEMCPY_SMALL ||
-                   v->op == AIR_MEMSET_SMALL) && f->v[v->a].op == AIR_FRAME_ADDR) {
-          int64_t off = (int64_t)f->v[v->a].imm;
-          unsigned width = v->op == AIR_STORE ? v->aux & 15 : (unsigned)v->imm;
-          AirFrameRange access = {off, width, 1};
-          for (unsigned slot = 0; slot < ns; slot++) {
-            int64_t base = slots[slot].offset;
-            AirFrameRange slot_range = {base, slots[slot].width, 1};
-            if (inside) {
-              if (air_aa_ranges_overlap(access, slot_range))
-                modified |= 1u << slot;
-            } else if (air_aa_ranges_contains(access, slot_range) &&
-                       (base < 0 || (v->op == AIR_STORE && k == 0 && f->v[v->b].op == AIR_ARG))) {
-              initialized |= 1u << slot;
+        if (ns) {
+          unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
+          int hw = 0;
+          int64_t off = 0;
+          if (v->op == AIR_STORE && air_aa_frame_offset(f, v->a, &off)) {
+            ww = (unsigned)v->aux & 15u;
+            hw = 1;
+          } else if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw) &&
+                     hw && !air_aa_frame_offset(f, wa, &off)) {
+            hw = 0;
+          }
+          if (hw) {
+            AirFrameRange access = {off, ww, 1};
+            for (unsigned slot = 0; slot < ns; slot++) {
+              int64_t base = slots[slot].offset;
+              AirFrameRange slot_range = {base, slots[slot].width, 1};
+              if (inside) {
+                if (air_aa_ranges_overlap(access, slot_range))
+                  modified |= 1u << slot;
+              } else if (air_aa_ranges_contains(access, slot_range) &&
+                         (base < 0 || (v->op == AIR_STORE && k == 0 && f->v[v->b].op == AIR_ARG))) {
+                initialized |= 1u << slot;
+              }
             }
           }
         }
