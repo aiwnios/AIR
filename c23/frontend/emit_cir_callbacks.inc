@@ -13,11 +13,12 @@ struct CCallbacks {
 };
 
 static bool ccallback_private(const Var *v){
-  if(v->kind!=V_FUNCTION||!v->internal||!v->native_live||!v->body||v->inline_only||v->lexical_owner||
-     v->has_nested||v->asm_name||v->link_alias||cnoipa(v)||v->x64_isa||
-     (v->attrs&&(v->attrs->weak||v->attrs->alias||v->attrs->used||v->attrs->retain||
-                 v->attrs->section||v->attrs->returns_twice)))return false;
-  const Type *ft=v->definition_type?v->definition_type:v->type;
+  const FeAttrs *va=fe_var_attrs(v);
+  if(v->kind!=V_FUNCTION||!v->internal||!v->native_live||!v->body||v->inline_only||fe_var_lexical_owner(v)||
+     v->has_nested||fe_var_asm_name(v)||fe_var_link_alias(v)||cnoipa(v)||v->x64_isa||
+     (va&&(va->weak||va->alias||va->used||va->retain||
+                 va->section||va->returns_twice)))return false;
+  const Type *ft=fe_var_definition_type(v);
   return ft->prototype&&!ft->vararg&&!ft->old_style&&!ft->ms_abi;
 }
 static bool ccallback_pointer(const Type *t){
@@ -65,8 +66,8 @@ static void ccallback_expr(CCallbacks *c,const Expr *e,const Var *fn){
 static void ccallback_stmt(CCallbacks *,const Stmt *,const Var *);
 static void ccallback_type(CCallbacks *c,const Type *t,const Var *fn){
   for(;t&&(t->kind==TY_PTR||t->kind==TY_ARRAY||t->kind==TY_FN);t=t->base){
-    ccallback_expr(c,t->typeof_operand,fn);
-    ccallback_expr(c,t->vla_count,fn);
+    ccallback_expr(c,fe_type_typeof_operand(t),fn);
+    ccallback_expr(c,fe_type_vla_count(t),fn);
   }
 }
 static void ccallback_call(CCallbacks *c,const Expr *e,const Var *fn){
@@ -81,7 +82,7 @@ static void ccallback_call(CCallbacks *c,const Expr *e,const Var *fn){
      understood direct call, ccallback_one invalidates all its slots. */
   const Var *param=NULL;
   if(callee->kind==V_FUNCTION&&ccallback_private(callee)){
-    Type *ft=callee->definition_type?callee->definition_type:callee->type;
+    Type *ft=fe_var_definition_type(callee);
     if(fe_types_compatible(e->a->type->base,ft,false))param=ft->params;
     else ccallback_escape(c,callee);
   }
@@ -111,21 +112,23 @@ static void ccallback_one(CCallbacks *c,const Expr *e,const Var *fn){
 static void ccallback_stmt(CCallbacks *c,const Stmt *s,const Var *fn){
   for(;s&&c->nodes;s=s->next){
     if(!ccallback_enter(c))return;
-    if(s->assembly){
-      if(*s->assembly->text){c->nodes=0;--c->nesting;return;}
-      for(const FeAsmArg *a=s->assembly->inputs;a;a=a->next)ccallback_expr(c,a->expr,fn);
-      for(const FeAsmArg *a=s->assembly->outputs;a;a=a->next)ccallback_expr(c,a->expr,fn);
+    const FeAsm *as=fe_stmt_assembly(s);
+    if(as){
+      if(*as->text){c->nodes=0;--c->nesting;return;}
+      for(const FeAsmArg *a=as->inputs;a;a=a->next)ccallback_expr(c,a->expr,fn);
+      for(const FeAsmArg *a=as->outputs;a;a=a->next)ccallback_expr(c,a->expr,fn);
     }
-    if(s->var){
-      ccallback_escape(c,s->var->cleanup_fn);
-      ccallback_type(c,s->var->type,fn);
-      ccallback_expr(c,s->var->initializer,fn);
+    const Var *sv=fe_stmt_var(s);
+    if(sv){
+      ccallback_escape(c,fe_var_cleanup_fn(sv));
+      ccallback_type(c,sv->type,fn);
+      ccallback_expr(c,fe_var_initializer(sv),fn);
     }
     ccallback_expr(c,s->expr,fn);
-    ccallback_expr(c,s->step,fn);
-    ccallback_stmt(c,s->initial,fn);
+    ccallback_expr(c,fe_stmt_step(s),fn);
+    ccallback_stmt(c,fe_stmt_initial(s),fn);
     ccallback_stmt(c,s->body,fn);
-    ccallback_stmt(c,s->other,fn);
+    ccallback_stmt(c,fe_stmt_other(s),fn);
     --c->nesting;
   }
 }
@@ -134,7 +137,7 @@ static CCallbacks *ccallbacks(Var *globals){
   for(const Var *f=globals;f;f=f->next){
     if(f->kind==V_MODULE_ASM){free(c);return NULL;}
     if(!ccallback_private(f))continue;
-    const Type *ft=f->definition_type?f->definition_type:f->type;
+    const Type *ft=fe_var_definition_type(f);
     for(const Var *p=ft->params;p;p=p->next)if(ccallback_pointer(p->type)&&cinline_cfg_local(p,f)){
       if(!c)c=fe_alloc(sizeof *c);
       if(c->count==CCALLBACK_SLOTS){free(c);return NULL;}
@@ -144,14 +147,15 @@ static CCallbacks *ccallbacks(Var *globals){
   if(!c)return NULL;
   c->nodes=CCALLBACK_NODES;
   for(const Var *v=globals;v&&c->nodes;v=v->next){
-    ccallback_escape(c,v->link_alias);
-    if(v->asm_name)for(unsigned j=0;j<c->count;j++)
-      if(!strcmp(v->asm_name,c->slots[j].param->lexical_owner->name))c->slots[j].invalid=true;
-    ccallback_expr(c,v->initializer,NULL);
-    if(!v->body)continue;
-    const Type *ft=v->definition_type?v->definition_type:v->type;
+    ccallback_escape(c,fe_var_link_alias(v));
+    const char *an=fe_var_asm_name(v);
+    if(an)for(unsigned j=0;j<c->count;j++)
+      if(!strcmp(an,c->slots[j].param->lexical_owner->name))c->slots[j].invalid=true;
+    ccallback_expr(c,fe_var_initializer(v),NULL);
+    if(!fe_var_body(v))continue;
+    const Type *ft=fe_var_definition_type(v);
     for(const Var *p=ft->params;p;p=p->next)
-      ccallback_type(c,p->declared_param_type?p->declared_param_type:p->type,v);
+      ccallback_type(c,fe_var_declared_param_type(p),v);
     ccallback_stmt(c,v->body,v);
   }
   if(!c->nodes){free(c);return NULL;}

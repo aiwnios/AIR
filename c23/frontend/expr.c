@@ -61,7 +61,7 @@ static Type *usize(void){unsigned b=fe_pointer_width();return fe_integer(b,true,
    aligned, preserves NaN payloads, and does not grow with x87 padding. */
 static void expr_set_real(Expr *e,long double x){
 #if LDBL_MANT_DIG == 64 && defined(__x86_64__)
-    e->integer=0;e->real_exponent=0;
+    e->integer=0;e->real_hi=0;
     if(e->type->bits==32){
         float v=(float)x;uint32_t u=0;memcpy(&u,&v,4);e->integer=u;
     }else if(e->type->bits==64){
@@ -152,7 +152,7 @@ Expr *p_convert(Expr *e,Type *t){
     return cast;
 }
 bool p_nested_designator(const Expr *e){
-    return e->kind==X_VAR&&e->var->kind==V_FUNCTION&&e->var->lexical_owner;
+    return e->kind==X_VAR&&e->var->kind==V_FUNCTION&&fe_var_lexical_owner(e->var);
 }
 /* An incomplete object's location and type can be used without its value.
    For example, &*p and typeof(*p) remain valid for a forward-declared tag. */
@@ -161,9 +161,10 @@ void p_require_complete_value(const Expr *e){
         fe_semantic_error(e->loc,"nested function '%s' can only be called directly",e->var->name);
     Type *t=e->type;
     if(!t->incomplete||t->kind==TY_ARRAY||t->kind==TY_VOID||!lv(e))return;
-    if(t->tag_name){
+    const char *tn=fe_type_tag_name(t);
+    if(tn){
         const char *tag=t->kind==TY_STRUCT?"struct":t->kind==TY_UNION?"union":"enum";
-        fe_semantic_error(e->loc,"incomplete type '%s %s' where a complete type is required",tag,t->tag_name);
+        fe_semantic_error(e->loc,"incomplete type '%s %s' where a complete type is required",tag,tn);
     }else fe_semantic_error(e->loc,"incomplete type where a complete type is required");
 }
 /* Preserve storage provenance through direct member access, but stop at
@@ -812,7 +813,7 @@ static bool atomic_underaligned_object(Expr *e,unsigned width,unsigned depth){
     /* A nested member can inherit reduced alignment from an outer field.
        Array decay and subscripting must not erase that field provenance. */
     while(e->kind==X_FIELD){
-        if(e->field->alignment<width)return true;
+        if(fe_field_alignment(e->field)<width)return true;
         e=e->a;
     }
     if(e->kind==X_INDEX||e->kind==X_DEREF)
@@ -882,8 +883,9 @@ static Expr *gnu_atomic_lock_free(Parser *p,Tok op){
     *a=(Var){.kind=V_OBJECT,.type=count,.next=b,.loc=op.loc};
     *b=(Var){.kind=V_OBJECT,.type=pt,.loc=op.loc};
     fn->base=r;fn->prototype=true;fn->params=a;
-    *callee=(Var){.kind=V_FUNCTION,.name=op.text,.asm_name="__atomic_is_lock_free",
+    *callee=(Var){.kind=V_FUNCTION,.name=op.text,
                   .type=fn,.loc=op.loc,.external=true};
+    fe_var_rare_ensure(callee)->asm_name="__atomic_is_lock_free";
     Expr *target=mk(X_VAR,fn,op.loc,NULL,NULL);target->var=callee;
     size->next=p_convert(address,pt);
     return mk(X_CALL,r,op.loc,target,size);
@@ -1189,7 +1191,7 @@ static void c23_va_start_tail(Parser *p,Tok t){
         p_next(p);
         if(fe_eq(p_peek(p),")")){
             if(!warn)return;
-            Var *last=p->function->definition_type->params;
+            Var *last=fe_var_definition_type(p->function)->params;
             while(last&&last->next)last=last->next;
             if(!last||p_lookup(p,first.text)!=last)
                 fe_warn(t.loc,"optional second parameter of 'va_start' not last named argument [-Wvarargs]");
@@ -1312,7 +1314,7 @@ static void value_bits(unsigned char *mask,size_t start,size_t n) {
 }
 static void padding_mask(Type *t,unsigned char *mask,size_t start,bool *vol,SrcLoc at) {
     *vol|=t->is_volatile;
-    if(t->incomplete||t->is_atomic||t->vla_count)
+    if(t->incomplete||t->is_atomic||fe_type_vla_count(t))
         fe_error(at,"clear_padding requires complete fixed-size non-atomic members");
     if(t->kind==TY_ARRAY){
         if(!t->base->size)return;
@@ -1378,8 +1380,9 @@ static Expr *library_designator(Tok t,const char *symbol,Type *result,
         *link=param;link=&param->next;
     }
     Var *callee=fe_alloc(sizeof(*callee));
-    *callee=(Var){.kind=V_FUNCTION,.name=t.text,.asm_name=symbol,
+    *callee=(Var){.kind=V_FUNCTION,.name=t.text,
                   .type=fn,.loc=t.loc,.external=true};
+    if(symbol)fe_var_rare_ensure(callee)->asm_name=symbol;
     Expr *e=mk(X_VAR,fn,t.loc,NULL,NULL);e->var=callee;return e;
 }
 
@@ -1641,7 +1644,7 @@ static Expr *builtin(Parser *p,Tok t){
         if(constexpr_arithmetic(a)){
             Expr *r=mk(X_FLOAT,f,t.loc,NULL,NULL);
             uint64_t bits;uint16_t exp;
-            if(p_raw_real(a,&bits,&exp)){r->integer=bits;r->real_exponent=exp;r->real_raw=true;}
+            if(p_raw_real(a,&bits,&exp)){r->integer=bits;r->real_hi=0;r->real_exponent=exp;r->real_raw=true;}
             else expr_set_real(r,p_const_real(NULL,a));
             if(f->bits==80)r->real_exponent&=0x7fff;
             else r->integer&=(UINT64_C(1)<<(f->bits-1))-1;
@@ -1740,7 +1743,7 @@ static Expr *builtin(Parser *p,Tok t){
         e->real_raw=true;
         e->integer=payload|(width==32?UINT64_C(0x7f800000):
                             width==64?UINT64_C(0x7ff0000000000000):UINT64_C(1)<<63);
-        e->real_exponent=width==80?0x7fff:0;
+        e->real_hi=0;e->real_exponent=width==80?0x7fff:0;
         return e;
     }
     if(fe_eq(t,"__builtin_complex")){
@@ -1984,18 +1987,19 @@ static Expr *primary(Parser *p){
         if(v->checking_constexpr_initializer)
             fe_semantic_error(t.loc,"underspecified '%s' referenced in its initializer",t.text);
         v->referenced=true;
-        fe_attr_deprecated(p,v->attrs,t);
+        fe_attr_deprecated(p,fe_var_attrs(v),t);
         if(v->kind==V_ENUM)
             return integer_wide(t.loc,v->type,((FoldWord)v->enum_value_hi<<64)|v->enum_value);
-        if(p->function&&p->function->lexical_owner&&v->local&&v->kind==V_OBJECT&&
+        if(p->function&&fe_var_lexical_owner(p->function)&&v->local&&v->kind==V_OBJECT&&
            v->lexical_owner&&v->lexical_owner!=p->function){
-            if(v->register_name||p_is_vm(v->type))
+            if(fe_var_register_name(v)||p_is_vm(v->type))
                 fe_error(t.loc,"variably modified or fixed-register nested function capture is not supported");
-            if(!v->capture_slot)v->capture_slot=++v->lexical_owner->capture_count;
+            if(!fe_var_capture_slot(v))
+                fe_var_rare_ensure(v)->capture_slot=++fe_var_rare_ensure(v->lexical_owner)->capture_count;
         }
         Expr *e=mk(X_VAR,view?view:v->type,t.loc,NULL,NULL);e->var=v;
         if(v->internal&&v->type->is_const)
-            e->static_const_definition_seen=v->defined&&v->initializer;
+            e->static_const_definition_seen=v->defined&&fe_var_initializer(v);
         return e;
     }
     fe_error(t.loc,"expected expression, found '%s'",t.text);
@@ -2188,7 +2192,7 @@ static Expr *postfix(Parser *p,Expr *a){
             Expr *fn=posit_direct?p_convert(a,fe_ptr(a->type)):nested?decay(a):p_value(a);
             Type *ft=fn->type;if(ptr(ft))ft=ft->base;
             if(ft->kind!=TY_FN)fe_error(t.loc,"called expression is not a function");
-            if(nested&&p_is_vm(ft->base)&&p->function!=a->var->lexical_owner)
+            if(nested&&p_is_vm(ft->base)&&p->function!=fe_var_lexical_owner(a->var))
                 fe_error(t.loc,"variably modified nested function result requires its declaring function");
             Expr *raw=NULL,**raw_tail=&raw;unsigned raw_count=0;
             if(!p_accept(p,")")){do{Expr *x=p_value(p_assignment(p));
@@ -2294,7 +2298,7 @@ static Type *compound_or_cast_type(Parser *p,unsigned *sc){
 }
 /* A pointer to a VLA is variably modified but is not itself a VLA. */
 static bool init_vla(Type *t){
-    for(;t&&t->kind==TY_ARRAY;t=t->base)if(t->vla_count)return true;
+    for(;t&&t->kind==TY_ARRAY;t=t->base)if(fe_type_vla_count(t))return true;
     return false;
 }
 static bool empty_braces(Parser *p){
@@ -2467,9 +2471,9 @@ static Expr *unary_inner(Parser *p){
                                 operand->var->kind==V_FUNCTION;
             if(named_function||ty->kind==TY_ARRAY||(!ty->incomplete&&ty->kind!=TY_VOID&&ty->kind!=TY_FN)){
                 unsigned alignment=ty->align;
-                if(fe_expr_field(operand)&&fe_expr_field(operand)->alignment)alignment=fe_expr_field(operand)->alignment;
-                else if(operand->kind==X_VAR&&operand->var->link_alignment>alignment)
-                    alignment=operand->var->link_alignment;
+                if(fe_expr_field(operand)&&fe_field_alignment(fe_expr_field(operand)))alignment=fe_field_alignment(fe_expr_field(operand));
+                else if(operand->kind==X_VAR&&fe_var_link_alignment(operand->var)>alignment)
+                    alignment=fe_var_link_alignment(operand->var);
                 return integer(t.loc,usize(),alignment);
             }
         }
@@ -2522,7 +2526,7 @@ static Expr *unary_inner(Parser *p){
                 return p_convert(integer(t.loc,sint(),0),fe_ptr(a->type));
             }
             if((!lv(a)&&a->type->kind!=TY_FN)||
-               (a->kind==X_VAR&&a->var->register_name))fe_error(t.loc,"not addressable");
+               (a->kind==X_VAR&&fe_var_register_name(a->var)))fe_error(t.loc,"not addressable");
             return mk(X_ADDR,fe_ptr(a->type),t.loc,a,NULL);
         }
         a=p_value(a);
@@ -2822,7 +2826,7 @@ static Type *conditional_composite(Type *a,Type *b,const ConditionalPair *seen){
     switch(a->kind){
     case TY_ENUM:case TY_STRUCT:case TY_UNION:{
         if(a->incomplete||b->incomplete)return a->incomplete?b:a;
-        if(a->kind==TY_ENUM||a->tag_identity==b->tag_identity)return a;
+        if(a->kind==TY_ENUM||fe_type_tag_identity(a)==fe_type_tag_identity(b))return a;
         /* Register the new record before walking its fields: a recursive
            pointer member needs to keep the completed composite as well. */
         for(const ConditionalPair *p=seen;p;p=p->outer)
@@ -2975,7 +2979,7 @@ Expr *p_assignment(Parser *p){
     return e;
 }
 static Expr *nested_type_ref(Parser *p,Expr *e,bool pointer){
-    if(p_is_vm(e->type->base)&&p->function!=e->var->lexical_owner)
+    if(p_is_vm(e->type->base)&&p->function!=fe_var_lexical_owner(e->var))
         fe_error(e->loc,"variably modified nested function type requires its declaring function");
     ++p->nested_typeof_refs;
     return mk(X_NESTED_TYPE_REF,pointer?fe_ptr(e->type):e->type,e->loc,NULL,NULL);
@@ -3045,7 +3049,7 @@ static Expr *constant_object(Expr *e){
             return integer(e->loc,e->type,v);
         }
         if(init->kind!=X_INIT_LIST)return NULL;
-        Expr *x=init->a;while(x&&x->index!=i)x=x->next;return x?constant_aggregate_value(x):zero(e->type,e->loc);
+        Expr *x=init->a;while(x&&fe_expr_index(x)!=i)x=x->next;return x?constant_aggregate_value(x):zero(e->type,e->loc);
     }
     if(e->kind==X_VAR && e->var->is_constexpr){
         Expr *value=e->var->initializer;
@@ -3075,8 +3079,8 @@ static Expr *constant_object(Expr *e){
         }
         size_t ordinal=0;
         for(Field *f=e->a->type->fields;f&&f!=e->field;f=f->next)ordinal++;
-        while(x&&x->index<ordinal)x=x->next;
-        if(x&&x->index!=ordinal)x=NULL;
+        while(x&&fe_expr_index(x)<ordinal)x=x->next;
+        if(x&&fe_expr_index(x)!=ordinal)x=NULL;
         return x?constant_aggregate_value(x):zero(e->type,e->loc);
     }return NULL;
 }
@@ -3088,8 +3092,8 @@ bool p_constant_complex_parts(Expr *e,Expr **real,Expr **imag){
     Expr *source=NULL;
     if(e->kind==X_CAST)source=e->a;
     else if(e->kind==X_INIT_LIST&&e->a&&!e->a->next)source=e->a;
-    else if(e->kind==X_VAR&&e->var->initializer&&!strncmp(e->var->name,".c23.compound.",14))
-        source=e->var->initializer;
+    else if(e->kind==X_VAR&&fe_var_initializer(e->var)&&!strncmp(e->var->name,".c23.compound.",14))
+        source=fe_var_initializer(e->var);
     else if(e->kind==X_VAR||e->kind==X_FIELD||e->kind==X_INDEX)source=constant_object(e);
     if(!source||source==e||!p_constant_complex_parts(source,real,imag))return false;
     *real=p_convert(*real,e->type->base);
@@ -3398,10 +3402,11 @@ static FoldWord fold_integer(Parser *p,Expr *e,const StaticIntRead *read){
                objects in static data initializers. Limit this extension to
                integral objects with stable, non-volatile static storage.
                An ordinary const object is still not an ICE. */
+            const FeAttrs *va=fe_var_attrs(v);
             if(v->kind==V_OBJECT&&v->internal&&v->defined&&!v->local&&!v->tls&&v->initializer&&
                fe_is_integer(v->type)&&v->type->is_const&&!v->type->is_volatile&&!v->type->is_atomic&&
                !v->type->address_space&&!e->type->is_volatile&&!e->type->is_atomic&&
-               !(v->attrs&&(v->attrs->weak||v->attrs->alias))){
+               !(va&&(va->weak||va->alias))){
                 for(const StaticIntRead *r=read;r;r=r->parent)
                     if(r->var==v)fe_nonconstant(e->loc,"cyclic static const initializer");
                 StaticIntRead next={v,read};
@@ -3609,32 +3614,32 @@ static void init_write(Expr *root,Cursor *c,Expr *item,SrcLoc at){
             list->field=m.field;
         }
         Expr **slot=level==0&&next?next:&list->a;
-        while(*slot&&(*slot)->index<m.index)slot=&(*slot)->next;
+        while(*slot&&fe_expr_index(*slot)<m.index)slot=&(*slot)->next;
         if(level+1==c->n){
-            item->index=m.index;
-            if(*slot&&(*slot)->index==m.index)item->next=(*slot)->next;
+            fe_expr_set_index(item,m.index);
+            if(*slot&&fe_expr_index(*slot)==m.index)item->next=(*slot)->next;
             else item->next=*slot;
             *slot=item;
             if(flat_array){c->next_slot=&item->next;c->next_index=m.index+1;}
         }else{
             Expr *old=*slot;
-            if(!old||old->index!=m.index||old->kind!=X_INIT_LIST||old->range_init){
+            if(!old||fe_expr_index(old)!=m.index||old->kind!=X_INIT_LIST||old->has_range_init){
                 Expr *newlist=mk(X_INIT_LIST,t,at,NULL,NULL);
-                newlist->index=m.index;
-                if(old&&old->index==m.index){
+                fe_expr_set_index(newlist,m.index);
+                if(old&&fe_expr_index(old)==m.index){
                     newlist->next=old->next;
                     /* A constant string is an array image. Preserve its
                        unmodified elements in a later nested designator.
                        A saved runtime aggregate instead initializes this
                        whole object, so a nested override replaces it. */
-                    if(t->kind==TY_ARRAY&&old->kind==X_STRING&&!old->range_init){
+                    if(t->kind==TY_ARRAY&&old->kind==X_STRING&&!old->has_range_init){
                         unsigned width=t->base->size;
                         Expr **entry=&newlist->a;
                         for(size_t i=0;i<old->len;i+=width){
                             uint64_t word=0;
                             for(unsigned j=0;j<width;j++)word|=(uint64_t)(unsigned char)old->str_bytes[i+j]<<(8*j);
                             Expr *image=integer(old->loc,t->base,word);
-                            image->index=i/width;
+                            fe_expr_set_index(image,i/width);
                             *entry=image;entry=&image->next;
                         }
                     }
@@ -3648,9 +3653,9 @@ static bool range_constant(Expr *e);
 static const Expr *range_constant_object(const Expr *e){
     const Expr *x=e;
     while(x->kind==X_CAST)x=x->a;
-    if(x->kind==X_VAR&&x->var->initializer&&
+    if(x->kind==X_VAR&&fe_var_initializer(x->var)&&
        (x->var->is_constexpr||!strncmp(x->var->name,".c23.compound.",14)))
-        return x->var->initializer;
+        return fe_var_initializer(x->var);
     return NULL;
 }
 /* GNU stores a nonconstant range initializer as one saved value. In
@@ -3670,7 +3675,8 @@ static bool range_constant(Expr *e){
 }
 static Expr *range_clone(const Expr *e){
     Expr *r=fe_alloc(sizeof(*r));*r=*e;r->next=NULL;
-    if(e->kind==X_INIT_LIST&&!e->range_init){
+    fe_expr_clone_meta(r,e);
+    if(e->kind==X_INIT_LIST&&!e->has_range_init){
         /* Descendant overrides must not modify another member of the range
            or the original immutable recipe. Non-list expressions are pure
            AST shapes and can share their non-initializer children. */
@@ -3686,7 +3692,8 @@ static void range_write(Expr *root,Cursor *c,size_t level,const Expr *value,
         Expr *item;
         if(saved){
             item=fe_alloc(sizeof(*item));*item=*value;
-            item->next=NULL;item->range_init=saved;
+            item->next=NULL;item->has_range_init=0;item->large_index=0;
+            fe_expr_set_range_init(item,saved);
         }else item=range_clone(value);
         init_write(root,c,item,at);return;
     }
@@ -3853,7 +3860,7 @@ static Expr *initializer(Parser *p,Type *t,bool flex_allowed,bool exact,bool sta
         for(size_t lane=0;!p_accept(p,"}");lane++){
             if(lane==t->count)fe_error(p_peek(p).loc,"excess vector initializer lanes");
             *tail=initializer(p,t->base,false,exact,static_duration,true);
-            (*tail)->index=lane;tail=&(*tail)->next;
+            fe_expr_set_index(*tail,lane);tail=&(*tail)->next;
             if(!p_accept(p,",")){p_expect(p,"}");break;}
         }
         return list;
@@ -3960,14 +3967,14 @@ static Expr *initializer(Parser *p,Type *t,bool flex_allowed,bool exact,bool sta
         size_t ordinal=0;
         for(Field *f=t->fields;f!=c.flex_field;f=f->next)ordinal++;
         Expr *tail=list->a;
-        while(tail&&tail->index<ordinal)tail=tail->next;
-        if(tail&&tail->index==ordinal){
+        while(tail&&fe_expr_index(tail)<ordinal)tail=tail->next;
+        if(tail&&fe_expr_index(tail)==ordinal){
             p_pedantic(p,tail->loc,"initialization of a flexible array member is a GNU extension");
             /* Multiple clauses may grow the final initializer beyond an
                earlier braced value. Count its completed shape, not the tag. */
             size_t count=0;
             if(tail->kind==X_STRING)count=tail->len/c.flex_array->base->size;
-            else if(tail->kind==X_INIT_LIST)for(Expr *e=tail->a;e;e=e->next)if(e->index+1>count)count=e->index+1;
+            else if(tail->kind==X_INIT_LIST)for(Expr *e=tail->a;e;e=e->next)if(fe_expr_index(e)+1>count)count=fe_expr_index(e)+1;
             else fe_error(tail->loc,"invalid flexible array member initializer");
             complete_array(c.flex_array,count,tail->loc);tail->type=c.flex_array;
         }

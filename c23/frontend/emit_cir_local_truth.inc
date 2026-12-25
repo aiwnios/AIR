@@ -3,7 +3,7 @@
    all direct writes have the same truth. Never remove any expression. */
 static bool live_alternate_entry(const Stmt *,bool);
 static bool ctvar(const Var *v){
-  return v&&v->kind==V_OBJECT&&v->local&&!v->capture_slot&&!v->register_name&&fe_is_integer(v->type)&&
+  return v&&v->kind==V_OBJECT&&v->local&&!fe_var_capture_slot(v)&&!fe_var_register_name(v)&&fe_is_integer(v->type)&&
     !v->type->is_volatile&&!v->type->is_atomic;
 }
 static void ctwrite(Var *v,const Expr *value,bool dominates){
@@ -29,8 +29,9 @@ static void cttype(const Type *t,bool *jump){
   for(;t&&(t->kind==TY_PTR||t->kind==TY_ARRAY||t->kind==TY_FN);t=t->base){
     /* Native type capture evaluates a typeof VM operand before its array
        bound. Its reads, writes and escapes constrain local truth as well. */
-    if(t->typeof_operand)ctexpr(t->typeof_operand,false,jump);
-    if(t->vla_count)ctexpr(t->vla_count,false,jump);
+    Expr *to=fe_type_typeof_operand(t),*vc=fe_type_vla_count(t);
+    if(to)ctexpr(to,false,jump);
+    if(vc)ctexpr(vc,false,jump);
   }
 }
 static void ctexpr(const Expr *e,bool escape,bool *jump){
@@ -51,8 +52,9 @@ static void ctexpr(const Expr *e,bool escape,bool *jump){
 }
 static void ctstmt(const Stmt *s,bool top,bool *jump){
   for(;s;s=s->next){
-    if(s->kind==S_GOTO||(s->assembly&&s->assembly->labels.len))*jump=true;
-    Var *v=s->var;
+    const FeAsm *as=fe_stmt_assembly(s);
+    if(s->kind==S_GOTO||(as&&as->labels.len))*jump=true;
+    Var *v=fe_stmt_var(s);
     if(v){
       cttype(v->type,jump);
       if(v->initializer){
@@ -68,21 +70,22 @@ static void ctstmt(const Stmt *s,bool top,bool *jump){
       /* A direct name on the LHS cannot alias any other object. */
       ctexpr(e->a,false,jump);
     }else ctexpr(e,false,jump);
-    ctexpr(s->step,false,jump);
-    if(s->assembly){
-      for(const FeAsmArg *a=s->assembly->inputs;a;a=a->next)ctexpr(a->expr,true,jump);
-      for(const FeAsmArg *a=s->assembly->outputs;a;a=a->next)ctexpr(a->expr,true,jump);
+    ctexpr(fe_stmt_step(s),false,jump);
+    if(as){
+      for(const FeAsmArg *a=as->inputs;a;a=a->next)ctexpr(a->expr,true,jump);
+      for(const FeAsmArg *a=as->outputs;a;a=a->next)ctexpr(a->expr,true,jump);
     }
-    ctstmt(s->initial,false,jump);
+    ctstmt(fe_stmt_initial(s),false,jump);
     int arm=s->kind==S_IF?cstatic_truth(s->expr):-1;
     if(arm!=0||live_alternate_entry(s->body,false))
       ctstmt(s->body,top&&s->kind==S_BLOCK&&!s->lexical_scope,jump);
-    if(arm!=1||live_alternate_entry(s->other,false))ctstmt(s->other,false,jump);
+    const Stmt *other=fe_stmt_other(s);
+    if(arm!=1||live_alternate_entry(other,false))ctstmt(other,false,jump);
   }
 }
 static void clocal_truth(const Var *fn){
   if(!fn->body||fn->body->kind!=S_BLOCK)return;
-  Type *ft=fn->definition_type?fn->definition_type:fn->type;
+  Type *ft=fe_var_definition_type(fn);
   Var *lists[]={fn->locals,ft->params};
   if(!lists[0]&&!lists[1])return;
   for(unsigned n=0;n<3;n++){
@@ -91,7 +94,7 @@ static void clocal_truth(const Var *fn){
       v->truth_writes=i?3:0;v->truth_seen=false;v->truth_dominated=false;
     }
     for(Var *v=ft->params;v;v=v->next)
-      cttype(v->declared_param_type?v->declared_param_type:v->type,&jump);
+      cttype(fe_var_declared_param_type(v),&jump);
     ctstmt(fn->body->body,true,&jump);
     for(unsigned i=0;i<2;i++)for(Var *v=lists[i];v;v=v->next)
       if(!v->native_truth&&v->truth_dominated&&(v->truth_writes==1||v->truth_writes==2)){

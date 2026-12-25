@@ -665,7 +665,7 @@ static void typed_expr(Source *s, SeenExpr *seen, const Expr *root, bool dump) {
       puts("}");
     }
     const Expr *next[] = {
-      e->a, e->b, e->next, fe_expr_c(e), e->range_init
+      e->a, e->b, e->next, fe_expr_c(e), fe_expr_range_init(e)
     };
     for (size_t k = 0; k < sizeof next / sizeof *next; k++) {
       if (next[k]) {
@@ -942,7 +942,7 @@ static void semantics(Source *s, FeOptions *options, bool dump, bool allow_wrap,
     for (Var *v = program; v; v = v->next) {
       dump_decl(s, v, "file", NULL, decl_id++);
       if (v->kind == V_FUNCTION) {
-        const Type *ft = v->definition_type ? v->definition_type : v->type;
+        const Type *ft = fe_var_definition_type(v);
         if (ft && ft->kind == TY_FN) {
           for (Var *p = ft->params; p; p = p->next)
             dump_decl(s, p, "parameter", v->name, decl_id++);
@@ -957,15 +957,15 @@ static void semantics(Source *s, FeOptions *options, bool dump, bool allow_wrap,
     const Stmt *st = trace.data[i].stmt;
     if (st) {
       typed_expr(s, &seen, st->expr, dump);
-      typed_expr(s, &seen, st->step, dump);
-      if (st->var)
-        typed_expr(s, &seen, st->var->initializer, dump);
+      typed_expr(s, &seen, fe_stmt_step(st), dump);
+      if (fe_stmt_var(st))
+        typed_expr(s, &seen, fe_var_initializer(fe_stmt_var(st)), dump);
     }
   }
   for (Var *v = program; v; v = v->next) {
-    typed_expr(s, &seen, v->initializer, dump);
-    for (Var *l = v->locals; l; l = l->next)
-      typed_expr(s, &seen, l->initializer, dump);
+    typed_expr(s, &seen, fe_var_initializer(v), dump);
+    for (Var *l = fe_var_locals(v); l; l = l->next)
+      typed_expr(s, &seen, fe_var_initializer(l), dump);
   }
   free(seen.slots);
   options->parse_observe = NULL;

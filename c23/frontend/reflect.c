@@ -127,14 +127,14 @@ static AirReflectType *reflect_entry(const Type *t,bool cache) {
     r->element=c_reflect(t->base);
     r->count=t->count;
     r->stride=t->base?t->base->size:0;
-    if(t->incomplete||t->vla_count||t->vla_star)r->flags|=AIR_REFLECT_INCOMPLETE|AIR_REFLECT_FLEXIBLE;
+    if(t->incomplete||fe_type_vla_count(t)||t->vla_star)r->flags|=AIR_REFLECT_INCOMPLETE|AIR_REFLECT_FLEXIBLE;
     break;
   case TY_COMPLEX:
     r->element=c_reflect(t->base);
     break;
   case TY_STRUCT: case TY_UNION:
     if(t->incomplete)r->flags|=AIR_REFLECT_INCOMPLETE;
-    if(t->tag_attrs&&t->tag_attrs->packed)r->flags|=AIR_REFLECT_PACKED;
+    if(fe_tag_attrs(t)&&fe_tag_attrs(t)->packed)r->flags|=AIR_REFLECT_PACKED;
     if(!t->incomplete) {
       unsigned n=0;
       for(const Field *f=t->fields;f;f=f->next)++n;
@@ -186,7 +186,7 @@ static AirReflectTypeId ensure_reg_type_id(const Type *t, const char *name_opt) 
   ReflectEntry *e=cached_entry(t);
   if (e && e->reg_id) return e->reg_id;
   AirReflectRegistry *reg=&c_reflect_reg;
-  const char *name=(name_opt && *name_opt) ? name_opt : t->tag_name;
+  const char *name=(name_opt && *name_opt) ? name_opt : fe_type_tag_name(t);
   /* Distinct parameter pointer types often share one completed record.
    * Reuse its exact frontend ID, not a tag spelling or layout; a pointer
    * captured before the record was completed must keep its old description.
@@ -216,7 +216,7 @@ void fe_reflect_record(const Type *t,SrcLoc loc) {
   AirReflectType *r=c_reflect(t);
   if(!air_reflect_type_valid(r)) {
     fe_error(loc,"record '%s' has inconsistent shared layout metadata",
-             t->tag_name?t->tag_name:"<anonymous>");
+             fe_type_tag_name(t)?fe_type_tag_name(t):"<anonymous>");
     return;
   }
   /* Publish complete struct/union/enum layouts into the shared AirReflectRegistry
@@ -224,7 +224,7 @@ void fe_reflect_record(const Type *t,SrcLoc loc) {
    * classification through the same ID-indexed format as HolyC. */
 #if defined(AIR_ENABLE_REFLECTION)
   if(c_reflect_collect && !t->incomplete)
-    (void)ensure_reg_type_id(t, t->tag_name);
+    (void)ensure_reg_type_id(t, fe_type_tag_name(t));
 #endif
 }
 
@@ -261,7 +261,7 @@ void fe_reflect_declaration(const Var *v) {
   if(v->kind==V_TYPEDEF) {
     (void)ensure_reg_type_id(v->type, v->name);
   } else if(v->kind==V_ENUM) {
-    AirReflectTypeId enum_id = ensure_reg_type_id(v->type, v->type->tag_name);
+    AirReflectTypeId enum_id = ensure_reg_type_id(v->type, fe_type_tag_name(v->type));
     if(enum_id) {
       AirReflectEnumValue ev = {.name=v->name, .value=(int64_t)v->enum_value};
       if (!air_reflect_add_enum_values(reg, enum_id, &ev, 1)) reflect_failed();

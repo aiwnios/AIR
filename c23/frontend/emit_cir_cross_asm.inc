@@ -50,15 +50,17 @@ static void cross_scan(CrossScan *d,const Stmt *s,bool nested_expr){
       *r=(CAsmLink){.s=s,.prev_linear=prev};
       *d->tail=r;d->tail=&r->next;d->last=r;d->count++;prev=r;
     }else prev=NULL;
-    cross_expr(d,s->expr);cross_expr(d,s->step);
-    if(s->var){if(p_is_vm(s->var->type)){d->unsafe=true;return;}
-      cross_expr(d,s->var->initializer);}
-    if(s->assembly){
-      for(const FeAsmArg *a=s->assembly->outputs;a;a=a->next)cross_expr(d,a->expr);
-      for(const FeAsmArg *a=s->assembly->inputs;a;a=a->next)cross_expr(d,a->expr);
+    cross_expr(d,s->expr);cross_expr(d,fe_stmt_step(s));
+    const Var *sv=fe_stmt_var(s);
+    if(sv){if(p_is_vm(sv->type)){d->unsafe=true;return;}
+      cross_expr(d,sv->initializer);}
+    const FeAsm *as=fe_stmt_assembly(s);
+    if(as){
+      for(const FeAsmArg *a=as->outputs;a;a=a->next)cross_expr(d,a->expr);
+      for(const FeAsmArg *a=as->inputs;a;a=a->next)cross_expr(d,a->expr);
     }
-    cross_scan(d,s->initial,nested_expr);
-    cross_scan(d,s->body,nested_expr);cross_scan(d,s->other,nested_expr);
+    cross_scan(d,fe_stmt_initial(s),nested_expr);
+    cross_scan(d,s->body,nested_expr);cross_scan(d,fe_stmt_other(s),nested_expr);
     /* C labels wrap their first statement in the AST. Once that exact
        asm executes, its following unlabeled sibling is still adjacent. */
     const Stmt *l=s;
@@ -182,17 +184,19 @@ static bool cross_analyze(CAsmLink *r){
 static bool cross_other_expr(const Expr *,const char *);
 static bool cross_other_use(const Stmt *s,const char *name){
   for(;s;s=s->next){
-    if(s->assembly){
-      if(cross_refs(s->assembly->text,name))return true;
-      for(const FeAsmArg *a=s->assembly->inputs;a;a=a->next)
+    const FeAsm *as=fe_stmt_assembly(s);
+    if(as){
+      if(cross_refs(as->text,name))return true;
+      for(const FeAsmArg *a=as->inputs;a;a=a->next)
         if(cross_other_expr(a->expr,name))return true;
-      for(const FeAsmArg *a=s->assembly->outputs;a;a=a->next)
+      for(const FeAsmArg *a=as->outputs;a;a=a->next)
         if(cross_other_expr(a->expr,name))return true;
     }
-    if(cross_other_expr(s->expr,name)||cross_other_expr(s->step,name)||
-       (s->var&&cross_other_expr(s->var->initializer,name))||
-       cross_other_use(s->initial,name)||cross_other_use(s->body,name)||
-       cross_other_use(s->other,name))return true;
+    const Var *sv=fe_stmt_var(s);
+    if(cross_other_expr(s->expr,name)||cross_other_expr(fe_stmt_step(s),name)||
+       (sv&&cross_other_expr(sv->initializer,name))||
+       cross_other_use(fe_stmt_initial(s),name)||cross_other_use(s->body,name)||
+       cross_other_use(fe_stmt_other(s),name))return true;
   }
   return false;
 }
@@ -203,9 +207,9 @@ static bool cross_other_expr(const Expr *e,const char *name){
   return false;
 }
 static void cplan_cross_asm(CL *c,const Stmt *s,const Var *globals){
-  Type *ft=c->fn->definition_type?c->fn->definition_type:c->fn->type;
+  Type *ft=fe_var_definition_type(c->fn);
   for(const Var *v=ft->params;v;v=v->next)
-    if(p_is_vm(v->declared_param_type?v->declared_param_type:v->type))return;
+    if(p_is_vm(fe_var_declared_param_type(v)))return;
   CrossScan d={0};d.tail=&d.head;
   cross_scan(&d,s,false);
   if(d.unsafe||d.count<2)return;

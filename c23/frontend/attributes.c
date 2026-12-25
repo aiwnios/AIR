@@ -135,7 +135,7 @@ void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
       fe_semantic_error(open.loc,"'%s' attribute does not take any arguments",name.text);
       p_skip_attr_args(p);
     }
-    a->noreturn_at=name.loc;return;
+    fe_attr_diag_ensure(a)->noreturn_at=name.loc;return;
   }
   if(kind==ATTR_FALLTHROUGH){
     Tok open=p_peek(p);
@@ -143,14 +143,15 @@ void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
       fe_semantic_error(open.loc,"'fallthrough' attribute does not take any arguments");
       p_skip_attr_args(p);return;
     }
-    if(a->fallthrough_at.path)fe_warn(name.loc,"'fallthrough' attribute specified multiple times [-Wattributes]");
-    else a->fallthrough_at=name.loc;
+    FeAttrDiag *dg=fe_attr_diag_ensure(a);
+    if(dg->fallthrough_at.path)fe_warn(name.loc,"'fallthrough' attribute specified multiple times [-Wattributes]");
+    else dg->fallthrough_at=name.loc;
     return;
   }
   if(kind==ATTR_CLEANUP){
     p_expect(p,"(");Tok callback=p_next(p);
     if(callback.kind!=T_IDENT)fe_error(callback.loc,"cleanup argument must name a function");
-    p_expect(p,")");a->cleanup=callback;return;
+    p_expect(p,")");fe_attr_diag_ensure(a)->cleanup=callback;a->has_cleanup=true;return;
   }
   if(kind==ATTR_CONSTRUCTOR||kind==ATTR_DESTRUCTOR){
     const char *what=kind==ATTR_CONSTRUCTOR?"constructor":"destructor";
@@ -164,8 +165,8 @@ void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
       if(priority<=100&&(!p->options||!p->options->no_attributes))
         fe_warn(e->loc,"%s priorities from 0 to 100 are reserved for the implementation",what);
     }
-    unsigned *slot=kind==ATTR_CONSTRUCTOR?&a->ctor_priority:&a->dtor_priority;
-    unsigned encoded=(unsigned)priority+1;
+    uint32_t *slot=kind==ATTR_CONSTRUCTOR?&a->ctor_priority:&a->dtor_priority;
+    uint32_t encoded=(uint32_t)priority+1;
     if(*slot&&*slot!=encoded)fe_error(name.loc,"conflicting %s priorities",what);
     *slot=encoded;
     return;
@@ -174,7 +175,7 @@ void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
     /* GCC's const call promise need not change generated code. Keep its
        application separate from genuinely unrecognized scoped attributes. */
     if(p_accept(p,"("))p_skip_attr_args(p);
-    if(!p->options||!p->options->no_attributes)a->gnu_const=name.loc;
+    if(!p->options||!p->options->no_attributes)fe_attr_diag_ensure(a)->gnu_const=name.loc;
     return;
   }
   if(kind==ATTR_SECTION||kind==ATTR_ALIAS||kind==ATTR_VISIBILITY){
@@ -220,7 +221,7 @@ void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
       fe_semantic_error(name.loc,"'%s' attribute does not take any arguments",name.text);
       p_skip_attr_args(p);return;
     }
-    a->noipa_at=name.loc;return;
+    fe_attr_diag_ensure(a)->noipa_at=name.loc;a->noipa=true;return;
   }
   if(kind==ATTR_NOINLINE){
     if(fe_eq(p_peek(p),"("))fe_error(name.loc,"noinline takes no attribute arguments");
@@ -236,7 +237,7 @@ void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
       p_skip_attr_args(p);return;
     }
     a->maybe_unused=true;
-    if(fe_eq(name,"maybe_unused")||fe_eq(name,"__maybe_unused__"))a->maybe_unused_at=name.loc;
+    if(fe_eq(name,"maybe_unused")||fe_eq(name,"__maybe_unused__"))fe_attr_diag_ensure(a)->maybe_unused_at=name.loc;
     return;
   }
   bool deprecated=kind==ATTR_DEPRECATED||kind==ATTR_LEGACY_DEPRECATED;
@@ -245,27 +246,34 @@ void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
   const char **slot=deprecated?&a->deprecated:&a->nodiscard;
   if(!*slot || (!**slot && *r)){
     *slot=r;
-    if(kind==ATTR_NODISCARD)a->nodiscard_at=name.loc;
-    else a->deprecated_at=name.loc;
+    if(kind==ATTR_NODISCARD)fe_attr_diag_ensure(a)->nodiscard_at=name.loc;
+    else fe_attr_diag_ensure(a)->deprecated_at=name.loc;
   }
 }
 void fe_attr_merge(FeAttrs **out,FeAttrs *a) {
   if(!a)return;
   FeAttrs *d=attrs_at(out,a->loc);
-  if(a->gnu_const.path)d->gnu_const=a->gnu_const;
-  if(a->noreturn_at.path)d->noreturn_at=a->noreturn_at;
-  if(a->noipa_at.path)d->noipa_at=a->noipa_at;
-  if(a->fallthrough_at.path)d->fallthrough_at=a->fallthrough_at;
-  if(a->cleanup.text)d->cleanup=a->cleanup;
-  if(a->deprecated && (!d->deprecated || !*d->deprecated)){
-    d->deprecated=a->deprecated;d->deprecated_at=a->deprecated_at;
+  const FeAttrDiag *ad=a->diag;
+  if(ad){
+    FeAttrDiag *dd=fe_attr_diag_ensure(d);
+    if(ad->gnu_const.path)dd->gnu_const=ad->gnu_const;
+    if(ad->noreturn_at.path)dd->noreturn_at=ad->noreturn_at;
+    if(ad->noipa_at.path){dd->noipa_at=ad->noipa_at;d->noipa=true;}
+    if(ad->fallthrough_at.path)dd->fallthrough_at=ad->fallthrough_at;
+    if(ad->cleanup.text){dd->cleanup=ad->cleanup;d->has_cleanup=true;}
+    if(ad->maybe_unused_at.path)dd->maybe_unused_at=ad->maybe_unused_at;
   }
-  if(a->maybe_unused_at.path)d->maybe_unused_at=a->maybe_unused_at;
+  if(a->deprecated && (!d->deprecated || !*d->deprecated)){
+    d->deprecated=a->deprecated;
+    if(ad)fe_attr_diag_ensure(d)->deprecated_at=ad->deprecated_at;
+  }
   if(a->nodiscard && (!d->nodiscard || !*d->nodiscard)){
-    d->nodiscard=a->nodiscard;d->nodiscard_at=a->nodiscard_at;
+    d->nodiscard=a->nodiscard;
+    if(ad)fe_attr_diag_ensure(d)->nodiscard_at=ad->nodiscard_at;
   }
   d->packed|=a->packed;
   d->maybe_unused|=a->maybe_unused;d->used|=a->used;d->retain|=a->retain;d->weak|=a->weak;d->always_inline|=a->always_inline;d->noinline|=a->noinline;d->gnu_inline|=a->gnu_inline;d->uninitialized|=a->uninitialized;d->returns_twice|=a->returns_twice;
+  d->noipa|=a->noipa;d->has_cleanup|=a->has_cleanup;
   if(a->ctor_priority){
     if(d->ctor_priority&&d->ctor_priority!=a->ctor_priority)
       fe_error(a->loc,"conflicting constructor priorities");
@@ -303,8 +311,9 @@ static void attr_appertainment(Parser *p,SrcLoc at,const char *name,const char *
 }
 void fe_attr_validate(Parser *p,FeAttrs *a,FeAttrTarget target) {
   if(!a)return;
-  if(a->fallthrough_at.path&&target!=ATTR_NULL_STATEMENT){
-    SrcLoc at=a->fallthrough_at;
+  FeAttrDiag *dg=a->diag;
+  if(dg&&dg->fallthrough_at.path&&target!=ATTR_NULL_STATEMENT){
+    SrcLoc at=dg->fallthrough_at;
     if(target==ATTR_FILE_ATTR_DECL){
       const FeOptions *o=p->options;
       if(!o||!o->no_attributes){
@@ -313,23 +322,23 @@ void fe_attr_validate(Parser *p,FeAttrs *a,FeAttrTarget target) {
         else fe_warn(at,"'fallthrough' attribute at top level [-Wattributes]");
       }
     }else fe_attr_ignored(p,(Tok){0},(Tok){.text="fallthrough",.loc=at});
-    a->fallthrough_at=(SrcLoc){0};
+    dg->fallthrough_at=(SrcLoc){0};
   }
   if(target==ATTR_FILE_ATTR_DECL||target==ATTR_NULL_STATEMENT)target=ATTR_STATEMENT;
-  if(a->noipa_at.path&&target!=ATTR_FUNCTION){
+  if(dg&&dg->noipa_at.path&&target!=ATTR_FUNCTION){
     if(!p->options||!p->options->no_attributes)
-      fe_warn(a->noipa_at,"'noipa' attribute ignored [-Wattributes]");
-    a->noipa_at=(SrcLoc){0};
+      fe_warn(dg->noipa_at,"'noipa' attribute ignored [-Wattributes]");
+    dg->noipa_at=(SrcLoc){0};a->noipa=false;
   }
-  if(a->gnu_const.path&&target!=ATTR_FUNCTION)
-    fe_warn(a->gnu_const,"'const' attribute ignored [-Wattributes]");
+  if(dg&&dg->gnu_const.path&&target!=ATTR_FUNCTION)
+    fe_warn(dg->gnu_const,"'const' attribute ignored [-Wattributes]");
   if(a->gnu_inline && target!=ATTR_FUNCTION)
     fe_error(a->loc,"gnu_inline requires a function declaration");
   if((a->ctor_priority||a->dtor_priority)&&target!=ATTR_FUNCTION)
     fe_error(a->loc,"constructor and destructor attributes require a function declaration");
   if(a->returns_twice && target!=ATTR_FUNCTION)
     fe_error(a->loc,"returns_twice requires a function declaration");
-  if(a->cleanup.text&&target!=ATTR_OBJECT)fe_warn(a->cleanup.loc,"cleanup attribute ignored on non-object declaration [-Wattributes]");
+  if(a->has_cleanup&&dg&&dg->cleanup.text&&target!=ATTR_OBJECT)fe_warn(dg->cleanup.loc,"cleanup attribute ignored on non-object declaration [-Wattributes]");
   if(a->uninitialized && target!=ATTR_OBJECT)
     fe_error(a->loc,"uninitialized attribute requires an automatic object");
   if((a->used||a->retain) && target!=ATTR_FUNCTION && target!=ATTR_OBJECT)
@@ -343,22 +352,22 @@ void fe_attr_validate(Parser *p,FeAttrs *a,FeAttrTarget target) {
   if(a->section && target!=ATTR_FUNCTION && target!=ATTR_OBJECT)
     fe_error(a->loc,"section requires a function or static-storage object declaration");
   if(a->nodiscard && target!=ATTR_FUNCTION && target!=ATTR_TAG_DEF){
-    attr_appertainment(p,a->nodiscard_at,"nodiscard",
+    attr_appertainment(p,dg?dg->nodiscard_at:a->loc,"nodiscard",
       "can only be applied to functions or to structure, union or enumeration types",target);
     a->nodiscard=NULL;
   }
-  if(a->noreturn_at.path&&target!=ATTR_FUNCTION){
-    attr_appertainment(p,a->noreturn_at,"noreturn","can only be applied to functions",target);
-    a->noreturn_at=(SrcLoc){0};
+  if(dg&&dg->noreturn_at.path&&target!=ATTR_FUNCTION){
+    attr_appertainment(p,dg->noreturn_at,"noreturn","can only be applied to functions",target);
+    dg->noreturn_at=(SrcLoc){0};
   }
   if(a->deprecated && (target==ATTR_LABEL || target==ATTR_TYPE_ONLY || target==ATTR_STATEMENT)){
-    fe_attr_ignored(p,(Tok){0},(Tok){.text="deprecated",.loc=a->deprecated_at});
-    a->deprecated=NULL;a->deprecated_at=(SrcLoc){0};
+    fe_attr_ignored(p,(Tok){0},(Tok){.text="deprecated",.loc=dg?dg->deprecated_at:a->loc});
+    a->deprecated=NULL;if(dg)dg->deprecated_at=(SrcLoc){0};
   }
   if(a->maybe_unused && (target==ATTR_TYPE_ONLY || target==ATTR_STATEMENT)){
-    SrcLoc where=a->maybe_unused_at.path?a->maybe_unused_at:a->loc;
+    SrcLoc where=dg&&dg->maybe_unused_at.path?dg->maybe_unused_at:a->loc;
     fe_attr_ignored(p,(Tok){0},(Tok){.text="maybe_unused",.loc=where});
-    a->maybe_unused=false;a->maybe_unused_at=(SrcLoc){0};
+    a->maybe_unused=false;if(dg)dg->maybe_unused_at=(SrcLoc){0};
   }
 }
 void fe_attr_deprecated(Parser *p,FeAttrs *a,Tok use) {
@@ -366,9 +375,10 @@ void fe_attr_deprecated(Parser *p,FeAttrs *a,Tok use) {
     fe_warn(use.loc,"'%s' is deprecated%s%s [-Wdeprecated-declarations]",use.text,
             *a->deprecated?": ":"",a->deprecated);
 }
-FeAttrs *fe_tag_attrs(Type *t) {
-  if(t->kind!=TY_STRUCT && t->kind!=TY_UNION && t->kind!=TY_ENUM)return NULL;
-  return (t->tag_identity?t->tag_identity:t)->tag_attrs;
+FeAttrs *fe_tag_attrs(const Type *t) {
+  if(!fe_type_is_tag(t)||!t->tag)return NULL;
+  const Type *canon=t->tag->identity?t->tag->identity:t;
+  return canon->tag?canon->tag->attrs:t->tag->attrs;
 }
 /* Capture the diagnostic at the call site. A later redeclaration can
    change the callee's attributes, but cannot change this snapshot. */
@@ -383,7 +393,8 @@ void fe_attr_call(Parser *p,Expr *call,const Expr *callee) {
   while(callee && (callee->kind==X_CAST || callee->kind==X_ADDR || callee->kind==X_DEREF))
     callee=callee->a;
   Var *direct=callee&&callee->kind==X_VAR&&callee->var->kind==V_FUNCTION?callee->var:NULL;
-  const char *reason=direct&&direct->attrs?direct->attrs->nodiscard:NULL;
+  FeAttrs *da=direct?fe_var_attrs(direct):NULL;
+  const char *reason=da?da->nodiscard:NULL;
   bool from_type=!reason;
   if(from_type){
     FeAttrs *a=fe_tag_attrs(call->type);
@@ -401,7 +412,7 @@ static void check_stmts(Stmt *s);
 static void check_expr(Expr *e,bool discarded);
 static void check_vm(Type *t) {
   for(;t && (t->kind==TY_ARRAY || t->kind==TY_PTR);t=t->base)
-    check_expr(t->vla_count,false);
+    check_expr(fe_type_vla_count(t),false);
 }
 static void check_expr(Expr *e,bool discarded) {
   if(!e)return;
@@ -412,8 +423,9 @@ static void check_expr(Expr *e,bool discarded) {
       if(e->nodiscard->from_type){
         const Type *t=e->type;
         const char *kind=t->kind==TY_STRUCT?"struct":t->kind==TY_UNION?"union":"enum";
+        const char *tn=fe_type_tag_name(t);
         fe_warn(e->loc,"ignoring return value of type '%s %s' from nodiscard call%s%s",
-                t->tag_name?kind:"anonymous",t->tag_name?t->tag_name:kind,*r?": ":"",r);
+                tn?kind:"anonymous",tn?tn:kind,*r?": ":"",r);
       }else
         fe_warn(e->loc,"ignoring return value of nodiscard call%s%s",*r?": ":"",r);
       if(e->nodiscard->declaration.path)fe_note(e->nodiscard->declaration,"declared here");
@@ -445,13 +457,14 @@ static void check_stmts(Stmt *s) {
       check_vm(s->var->type);
       check_expr(s->var->initializer,false);
     }
-    if(s->assembly){
-      for(FeAsmArg *a=s->assembly->inputs;a;a=a->next)check_expr(a->expr,false);
-      for(FeAsmArg *a=s->assembly->outputs;a;a=a->next)check_expr(a->expr,false);
+    const FeAsm *as=fe_stmt_assembly(s);
+    if(as){
+      for(FeAsmArg *a=as->inputs;a;a=a->next)check_expr(a->expr,false);
+      for(FeAsmArg *a=as->outputs;a;a=a->next)check_expr(a->expr,false);
     }
     check_expr(s->expr,s->kind==S_EXPR);
-    check_expr(s->step,s->kind==S_FOR);
-    check_stmts(s->initial);check_stmts(s->body);check_stmts(s->other);
+    check_expr(fe_stmt_step(s),s->kind==S_FOR);
+    check_stmts(fe_stmt_initial(s));check_stmts(s->body);check_stmts(fe_stmt_other(s));
   }
 }
 void fe_attr_discarded(Parser *p,Stmt *s) {

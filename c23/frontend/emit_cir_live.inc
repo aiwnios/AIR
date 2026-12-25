@@ -87,18 +87,19 @@ static bool live_may_emit_asm_stmt(const Stmt *s);
 static bool live_may_emit_asm_expr(const Expr *e);
 static void live_type(CReach *r,const Type *t) {
   for(;t&&(t->kind==TY_PTR||t->kind==TY_ARRAY||t->kind==TY_FN);t=t->base){
-    if(t->typeof_operand)live_expr(r,t->typeof_operand);
-    if(t->vla_count){
-      if(!r->conservative&&live_may_emit_asm_expr(t->vla_count))r->need_conservative=true;
-      live_expr(r,t->vla_count);
+    Expr *to=fe_type_typeof_operand(t),*vc=fe_type_vla_count(t);
+    if(to)live_expr(r,to);
+    if(vc){
+      if(!r->conservative&&live_may_emit_asm_expr(vc))r->need_conservative=true;
+      live_expr(r,vc);
     }
   }
 }
 static void live_expr(CReach *r,const Expr *e) {
   for(;e;e=e->next){
     if(e->kind==X_VLA_COUNT){
-      live_expr(r,e->a);live_expr(r,e->of_type->typeof_operand);
-      live_expr(r,e->of_type->vla_count);
+      live_expr(r,e->a);live_expr(r,fe_type_typeof_operand(e->of_type));
+      live_expr(r,fe_type_vla_count(e->of_type));
       continue;
     }
     if(cshort_plain(e)){
@@ -140,39 +141,42 @@ static bool live_alternate_entry(const Stmt *s,bool nested_switch){
   for(;s;s=s->next){
     if(s->kind==S_LABEL||s->kind==S_ASM||
        (!nested_switch&&(s->kind==S_CASE||s->kind==S_DEFAULT)))return true;
-    if(live_alternate_entry(s->initial,nested_switch)||
+    if(live_alternate_entry(fe_stmt_initial(s),nested_switch)||
        live_alternate_entry(s->body,nested_switch||s->kind==S_SWITCH)||
-       live_alternate_entry(s->other,nested_switch))return true;
+       live_alternate_entry(fe_stmt_other(s),nested_switch))return true;
   }
   return false;
 }
 static void live_stmt(CReach *r,const Stmt *s) {
   for(;s;s=s->next){
-    live_expr(r,s->expr);live_expr(r,s->step);
-    if(s->var){
-      if(s->var->cleanup_fn)live_ref(r,s->var->cleanup_fn);
-      live_type(r,s->var->type);
-      if(!s->var->block_static)live_expr(r,s->var->initializer);
+    live_expr(r,s->expr);live_expr(r,fe_stmt_step(s));
+    const Var *sv=fe_stmt_var(s);
+    if(sv){
+      if(fe_var_cleanup_fn(sv))live_ref(r,fe_var_cleanup_fn(sv));
+      live_type(r,sv->type);
+      if(!sv->block_static)live_expr(r,sv->initializer);
     }
-    if(s->assembly){
+    const FeAsm *as=fe_stmt_assembly(s);
+    if(as){
       r->need_conservative=true;
-      live_asm(r,s->assembly->text);
-      for(FeAsmArg *a=s->assembly->inputs;a;a=a->next)live_expr(r,a->expr);
-      for(FeAsmArg *a=s->assembly->outputs;a;a=a->next)live_expr(r,a->expr);
+      live_asm(r,as->text);
+      for(FeAsmArg *a=as->inputs;a;a=a->next)live_expr(r,a->expr);
+      for(FeAsmArg *a=as->outputs;a;a=a->next)live_expr(r,a->expr);
     }
     int truth=!r->conservative&&s->kind==S_IF?cstatic_truth(s->expr):-1;
-    live_stmt(r,s->initial);
+    live_stmt(r,fe_stmt_initial(s));
     if(truth!=0||live_alternate_entry(s->body,false))live_stmt(r,s->body);
     else if(live_may_emit_asm_stmt(s->body))r->need_conservative=true;
-    if(truth!=1||live_alternate_entry(s->other,false))live_stmt(r,s->other);
-    else if(live_may_emit_asm_stmt(s->other))r->need_conservative=true;
+    const Stmt *other=fe_stmt_other(s);
+    if(truth!=1||live_alternate_entry(other,false))live_stmt(r,other);
+    else if(live_may_emit_asm_stmt(other))r->need_conservative=true;
   }
 }
 static bool live_may_emit_asm_stmt(const Stmt *s);
 static bool live_may_emit_asm_expr(const Expr *e);
 static bool live_may_emit_asm_type(const Type *t){
   for(;t&&(t->kind==TY_ARRAY||t->kind==TY_PTR||t->kind==TY_FN);t=t->base)
-    if(live_may_emit_asm_expr(t->vla_count))return true;
+    if(live_may_emit_asm_expr(fe_type_vla_count(t)))return true;
   return false;
 }
 static bool live_may_emit_asm_expr(const Expr *e){
@@ -186,9 +190,12 @@ static bool live_may_emit_asm_expr(const Expr *e){
   return false;
 }
 static bool live_may_emit_asm_stmt(const Stmt *s){
-  for(;s;s=s->next)if(s->assembly||live_may_emit_asm_expr(s->expr)||live_may_emit_asm_expr(s->step)||
-    (s->var&&(live_may_emit_asm_type(s->var->type)||live_may_emit_asm_expr(s->var->initializer)))||
-    live_may_emit_asm_stmt(s->initial)||live_may_emit_asm_stmt(s->body)||live_may_emit_asm_stmt(s->other))return true;
+  for(;s;s=s->next){
+    const Var *sv=fe_stmt_var(s);
+    if(fe_stmt_assembly(s)||live_may_emit_asm_expr(s->expr)||live_may_emit_asm_expr(fe_stmt_step(s))||
+      (sv&&(live_may_emit_asm_type(sv->type)||live_may_emit_asm_expr(sv->initializer)))||
+      live_may_emit_asm_stmt(fe_stmt_initial(s))||live_may_emit_asm_stmt(s->body)||live_may_emit_asm_stmt(fe_stmt_other(s)))return true;
+  }
   return false;
 }
 static void live_definitions(Var *globals) {
@@ -196,20 +203,21 @@ static void live_definitions(Var *globals) {
   size_t named=0;
   for(Var *v=globals;v;v=v->next)if((v->kind==V_FUNCTION&&v->body)||scoped_storage(v)){
     r.cap++;v->native_live=false;
-    if(scoped_storage(v)&&v->asm_name)named++;
+    if(scoped_storage(v)&&fe_var_asm_name(v))named++;
   }
   r.work=r.cap?fe_alloc(r.cap*sizeof *r.work):NULL;
   r.named_data=named?fe_alloc(named*sizeof *r.named_data):NULL;
   if(named)for(Var *v=globals;v;v=v->next)
-    if(scoped_storage(v)&&v->asm_name)r.named_data[r.nnamed++]=v;
+    if(scoped_storage(v)&&fe_var_asm_name(v))r.named_data[r.nnamed++]=v;
   for(Var *v=globals;v;v=v->next){
-    live_ref(&r,v->link_alias);
+    live_ref(&r,fe_var_link_alias(v));
+    const FeAttrs *va=fe_var_attrs(v);
     if(v->kind==V_FUNCTION){
-      if(!v->lexical_owner&&(!v->internal||!v->inline_hint||(v->attrs&&(v->attrs->used||v->attrs->retain||v->attrs->ctor_priority||v->attrs->dtor_priority))))live_fn(&r,v);
+      if(!fe_var_lexical_owner(v)&&(!v->internal||!v->inline_hint||(va&&(va->used||va->retain||va->ctor_priority||va->dtor_priority))))live_fn(&r,v);
     }else if(v->kind==V_MODULE_ASM)live_asm(&r,v->initializer->str_bytes);
     else if(scoped_storage(v)){
       /* A chosen ELF section can itself be a linker-visible use. */
-      if(v->attrs&&(v->attrs->used||v->attrs->retain||v->attrs->section))live_queue(&r,v);
+      if(va&&(va->used||va->retain||va->section))live_queue(&r,v);
     }else if(v->kind==V_OBJECT&&v->defined&&!v->external)
       live_expr(&r,v->initializer);
   }
@@ -219,7 +227,7 @@ static void live_definitions(Var *globals) {
       /* A live object carries its own relocation dependencies. */
       r.conservative=true;live_expr(&r,v->initializer);continue;
     }
-    Type *ft=v->definition_type?v->definition_type:v->type;
+    Type *ft=fe_var_definition_type(v);
     /* If CIR lowering must retain unreachable assembler fragments, that
        function's AST liveness must also retain otherwise dead references.
        Rather than pre-scanning the whole body, walk once and replay the walk
@@ -228,16 +236,16 @@ static void live_definitions(Var *globals) {
     r.conservative=false;
     r.need_conservative=false;
     for(Var *p=ft->params;p&&!r.conservative;p=p->next)
-      r.conservative=live_may_emit_asm_type(p->declared_param_type?p->declared_param_type:p->type);
+      r.conservative=live_may_emit_asm_type(fe_var_declared_param_type(p));
     for(Var *p=ft->params;p;p=p->next)
-      live_type(&r,p->declared_param_type?p->declared_param_type:p->type);
+      live_type(&r,fe_var_declared_param_type(p));
     clocal_truth(v);
     cinline_aliases(v);
     live_stmt(&r,v->body);
     if(r.need_conservative&&!r.conservative){
       r.conservative=true;
       for(Var *p=ft->params;p;p=p->next)
-        live_type(&r,p->declared_param_type?p->declared_param_type:p->type);
+        live_type(&r,fe_var_declared_param_type(p));
       live_stmt(&r,v->body);
     }
   }

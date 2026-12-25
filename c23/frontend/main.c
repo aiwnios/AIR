@@ -63,8 +63,9 @@ static int llvm_inline_attr_order(const void *a,const void *b){
   return strcmp(((const CirLLVMInlineAttr *)a)->name,((const CirLLVMInlineAttr *)b)->name);
 }
 static unsigned llvm_inline_attr_policy(const Var *v){
-  return !v->attrs?0:(v->attrs->always_inline?CIR_LLVM_INLINE_ALWAYS:0)|
-                      (v->attrs->noinline?CIR_LLVM_INLINE_NEVER:0);
+  const FeAttrs *a=fe_var_attrs(v);
+  return !a?0:(a->always_inline?CIR_LLVM_INLINE_ALWAYS:0)|
+              (a->noinline?CIR_LLVM_INLINE_NEVER:0);
 }
 static void llvm_collect_inline_attrs(CirModule *m,const Var *program){
   size_t n=0,marked=0;
@@ -79,7 +80,7 @@ static void llvm_collect_inline_attrs(CirModule *m,const Var *program){
     fe_error((SrcLoc){0},"AIR LLVM: too many function attributes");
   CirLLVMInlineAttr *attrs=fe_alloc(n*sizeof(*attrs));size_t j=0;
   for(const Var *v=program;v;v=v->next)if(v->kind==V_FUNCTION&&v->name)
-    attrs[j++]=(CirLLVMInlineAttr){v->asm_name?v->asm_name:v->name,llvm_inline_attr_policy(v)};
+    attrs[j++]=(CirLLVMInlineAttr){fe_var_asm_name(v)?fe_var_asm_name(v):v->name,llvm_inline_attr_policy(v)};
   qsort(attrs,n,sizeof(*attrs),llvm_inline_attr_order);
   size_t kept=0;
   for(size_t k=0;k<n;){
@@ -1196,7 +1197,7 @@ int main(int argc,char **argv) {
          an ABI after its identifying metadata has been erased. */
       if(v->kind==V_FUNCTION&&v->defined){
         const Type *t=v->type;
-        if(!t||t->kind!=TY_FN||!t->prototype||t->old_style||v->lexical_owner)
+        if(!t||t->kind!=TY_FN||!t->prototype||t->old_style||fe_var_lexical_owner(v))
           fe_error(v->loc,"AIR LLVM requires a fixed C prototype and no nested function: %s",v->name);
         if(t->base->address_space)
           fe_error(v->loc,"AIR LLVM does not support address-space results: %s",v->name);
@@ -1205,10 +1206,11 @@ int main(int argc,char **argv) {
             fe_error(v->loc,"AIR LLVM does not support this parameter ABI: %s",v->name);
       }
       if(v->kind==V_OBJECT&&!v->defined&&!v->internal&&!v->tls&&v->name)
-        fe_strpush(&module.llvm_external_objects,v->asm_name?v->asm_name:v->name);
-      if(v->attrs&&(v->attrs->used||v->attrs->retain||
-         (v->kind==V_FUNCTION&&(v->attrs->noipa_at.path||
-          (v->attrs->returns_twice&&v->defined&&!v->inline_only)))))
+        fe_strpush(&module.llvm_external_objects,fe_var_asm_name(v)?fe_var_asm_name(v):v->name);
+      const FeAttrs *va=fe_var_attrs(v);
+      if(va&&(va->used||va->retain||
+         (v->kind==V_FUNCTION&&(va->noipa||
+          (va->returns_twice&&v->defined&&!v->inline_only)))))
         fe_error(v->loc,"LLVM emission does not support this symbol attribute: %s",
                  v->name?v->name:"<anonymous>");
     }

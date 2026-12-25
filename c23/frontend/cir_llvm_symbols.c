@@ -66,11 +66,12 @@ static const char *prototype_types(CirLLVMPrototype *p,const Var *v,bool hosted)
   const Type *t=v->type;
   if(!t||t->kind!=TY_FN||!t->prototype||t->old_style)return "requires a C function prototype";
   p->variadic=t->vararg;
-  if(t->ms_abi||v->x64_isa||v->lexical_owner)return "has an unsupported calling convention or target ABI";
-  if(v->link_alias||(v->attrs&&(v->attrs->alias||v->attrs->weak)))
+  const FeAttrs *va=fe_var_attrs(v);
+  if(t->ms_abi||v->x64_isa||fe_var_lexical_owner(v))return "has an unsupported calling convention or target ABI";
+  if(fe_var_link_alias(v)||(va&&(va->alias||va->weak)))
     return "has unsupported weak or alias linkage";
   unsigned known=cir_setjmp_symbol_arity(p->name);
-  p->returns_twice=known||(v->attrs&&v->attrs->returns_twice);
+  p->returns_twice=known||(va&&va->returns_twice);
   if(p->returns_twice&&(!hosted||p->variadic))
     return "unsupported non-hosted or variadic returns-twice declaration";
   p->result=cir_type(t->base);
@@ -101,7 +102,8 @@ void cir_llvm_collect_prototypes(CirModule *m,const Var *globals,bool hosted){
   if(n>SIZE_MAX/sizeof(CirLLVMPrototype))fe_error((SrcLoc){0},"too many LLVM function declarations");
   CirLLVMPrototype *p=fe_alloc(n*sizeof *p);m->llvm_prototypes=p;m->llvm_nprototypes=n;
   for(const Var *v=globals;v;v=v->next)if(external_fn(v)){
-    p->name=v->asm_name?v->asm_name:v->name;p->unsupported=prototype_types(p,v,hosted);p++;
+    const char *an=fe_var_asm_name(v);
+    p->name=an?an:v->name;p->unsupported=prototype_types(p,v,hosted);p++;
   }
   llvm_proto_sort(m->llvm_prototypes,n);
 }

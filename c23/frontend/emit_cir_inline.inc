@@ -41,7 +41,7 @@ static bool cinline_decls(const Stmt *s){
     if(s->kind==S_EMPTY)continue;
     if(s->kind==S_BLOCK&&!s->lexical_scope&&cinline_decls(s->body))continue;
     if(s->kind!=S_DECL||!s->var||s->var->kind!=V_OBJECT||!s->var->local||
-       s->var->initializer||s->var->cleanup_fn||p_is_vm(s->var->type))
+       s->var->initializer||fe_var_cleanup_fn(s->var)||p_is_vm(s->var->type))
       return false;
   }
   return true;
@@ -80,7 +80,7 @@ static Expr *cinline_operand(const Expr *e,const CInlinePlan *p,unsigned *used,b
   Expr *c=cinline_operand(ec,p,used,false);
   if(a==e->a&&b==e->b&&c==ec)return (Expr*)e;
   Expr *copy=fe_alloc(sizeof(*copy));
-  *copy=*e;copy->a=a;copy->b=b;
+  *copy=*e;fe_expr_clone_meta(copy,e);copy->a=a;copy->b=b;
   if(fe_expr_has_c((ExprKind)copy->kind))copy->c=c;
   copy->next=NULL;
   return copy;
@@ -147,9 +147,10 @@ static bool cinline_forward_plan(const Expr *call,CInlinePlan *p,bool allow_stat
   while(t->kind==X_CAST||t->kind==X_ADDR)t=t->a;
   if(t->kind!=X_VAR||t->var->kind!=V_FUNCTION)return false;
   const Var *f=t->var;
-  if(f->has_nested||!f->internal||(!f->inline_hint&&!allow_static)||!f->body||f->body->kind!=S_BLOCK||f->asm_name||f->link_alias||cnoipa(f)||
-     (f->attrs&&(f->attrs->weak||f->attrs->noinline||f->attrs->section||f->attrs->alias||f->attrs->returns_twice)))return false;
-  Type *ft=f->definition_type?f->definition_type:f->type;
+  const FeAttrs *fa=fe_var_attrs(f);
+  if(f->has_nested||!f->internal||(!f->inline_hint&&!allow_static)||!f->body||f->body->kind!=S_BLOCK||fe_var_asm_name(f)||fe_var_link_alias(f)||cnoipa(f)||
+     (fa&&(fa->weak||fa->noinline||fa->section||fa->alias||fa->returns_twice)))return false;
+  Type *ft=fe_var_definition_type(f);
   Type *ct=call->a->type;if(ct->kind==TY_PTR)ct=ct->base;
   if(!ft->prototype||ft->vararg||ft->old_style||!cinline_scalar(ft->base)||
      !fe_types_compatible(ct,ft,false))return false;
@@ -158,8 +159,9 @@ static bool cinline_forward_plan(const Expr *call,CInlinePlan *p,bool allow_stat
   const Expr *e=r->expr;while(e->kind==X_CAST)e=e->a;
   if(e->kind!=X_CALL||e->ordinary_alloca||!cinline_scalar(e->type))return false;
   const Expr *target=e->a;while(target->kind==X_CAST||target->kind==X_ADDR)target=target->a;
+  const FeAttrs *ta=target->kind==X_VAR?fe_var_attrs(target->var):NULL;
   if(target->kind!=X_VAR||target->var->kind!=V_FUNCTION||target->var->internal||target->var->body||
-     (target->var->attrs&&target->var->attrs->returns_twice))return false;
+     (ta&&ta->returns_twice))return false;
   const char *name=linkname(target->var);
   if(!strncmp(name,"__builtin_",10)||!strncmp(name,"__air_",6)||!strcmp(name,"setjmp")||
      !strcmp(name,"_setjmp")||!strcmp(name,"sigsetjmp")||!strcmp(name,"__sigsetjmp"))return false;
@@ -167,7 +169,7 @@ static bool cinline_forward_plan(const Expr *call,CInlinePlan *p,bool allow_stat
   const Expr *actual=call->b;
   for(const Var *v=ft->params;v;v=v->next){
     if(!actual||p->nparams==CINLINE_PARAMS||!cinline_scalar(v->type)||v->type->is_volatile||
-       v->type->is_atomic||p_is_vm(v->type)||(v->declared_param_type&&p_is_vm(v->declared_param_type)))return false;
+       v->type->is_atomic||p_is_vm(v->type)||p_is_vm(fe_var_declared_param_type(v)))return false;
     size_t n=p->nparams++;p->params[n]=v;p->args[n]=actual;actual=actual->next;
   }
   if(actual)return false;
@@ -207,11 +209,11 @@ static bool cinline_cfg_wide(Type *t){
     !t->is_volatile&&!t->is_atomic&&!t->address_space&&!p_is_vm(t);
 }
 static bool cinline_cfg_local(const Var *v,const Var *fn){
-  if(!v||!v->local||v->lexical_owner!=fn||v->kind!=V_OBJECT||v->register_name||
-     v->capture_slot||v->cleanup_fn||v->inferred_vm||
+  if(!v||!v->local||v->lexical_owner!=fn||v->kind!=V_OBJECT||
+     (v->rare&&(v->rare->register_name||v->rare->capture_slot||v->rare->cleanup_fn))||v->inferred_vm||
      (!cinline_cfg_type(v->type)&&!cinline_cfg_wide(v->type)))return false;
   for(const Type *t=v->type;t;t=t->kind==TY_PTR?t->base:NULL)
-    if(t->typeof_operand)return false;
+    if(fe_type_typeof_operand(t))return false;
   return true;
 }
 static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool native,bool tiny,bool spec){
@@ -268,8 +270,9 @@ static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool n
     if(!native||tiny)return false;
     const Expr *target=e->a;
     while(target->kind==X_CAST||target->kind==X_ADDR)target=target->a;
-    if(target->kind!=X_VAR||target->var->kind!=V_FUNCTION||target->var->lexical_owner||
-       (target->var->attrs&&target->var->attrs->returns_twice))return false;
+    const FeAttrs *ta=target->kind==X_VAR?fe_var_attrs(target->var):NULL;
+    if(target->kind!=X_VAR||target->var->kind!=V_FUNCTION||fe_var_lexical_owner(target->var)||
+       (ta&&ta->returns_twice))return false;
     if(!spec&&(!target->var->internal||!target->var->body)){
       const char *nm=linkname(target->var);
       if(strcmp(nm,"memcpy")&&strcmp(nm,"memset")&&strcmp(nm,"memmove"))return false;
@@ -324,7 +327,8 @@ static bool cinline_gnu_forward_arg(const Expr *e,const Var *fn,unsigned *budget
   return cinline_cfg_expr(e->a,fn,budget,false,false,false);
 }
 static bool cinline_gnu_forward_return(const Var *fn,const Expr *e){
-  if(!fn->inline_def_gnu||fn->locals||fn->attrs->noinline||fn->attrs->returns_twice)return false;
+  const FeAttrs *fa=fe_var_attrs(fn);
+  if(!fn->inline_def_gnu||fn->locals||fa->noinline||fa->returns_twice)return false;
   unsigned budget=64;
   while(e&&e->kind==X_CAST&&cinline_cfg_type(e->type)&&!fe_expr_of_type(e)){
     if(!budget)return false;
@@ -336,10 +340,11 @@ static bool cinline_gnu_forward_return(const Var *fn,const Expr *e){
   if(ft->kind==TY_PTR)ft=ft->base;
   if(ft->kind!=TY_FN||!ft->prototype||ft->vararg||ft->ms_abi)return false;
   if(target->kind==X_CAST&&!fe_expr_of_type(target))target=target->a;
+  const FeAttrs *ta=target->kind==X_VAR?fe_var_attrs(target->var):NULL;
   if(target->kind!=X_VAR||target->var->kind!=V_FUNCTION||target->var==fn||
-     target->var->internal||target->var->inline_only||target->var->lexical_owner||
+     target->var->internal||target->var->inline_only||fe_var_lexical_owner(target->var)||
      !fe_types_compatible(target->var->type,ft,false)||
-     (target->var->attrs&&target->var->attrs->returns_twice))return false;
+     (ta&&ta->returns_twice))return false;
   const char *name=linkname(target->var);
   if(!strncmp(name,"__builtin_",10)||!strncmp(name,"__air_",6)||!strcmp(name,"setjmp")||
      !strcmp(name,"_setjmp")||!strcmp(name,"sigsetjmp")||!strcmp(name,"__sigsetjmp"))return false;
@@ -349,8 +354,8 @@ static bool cinline_gnu_forward_return(const Var *fn,const Expr *e){
 }
 static bool cinline_cfg_body(const Stmt *s,const Var *fn,unsigned *budget,bool native,bool tiny,bool spec){
   for(;s;s=s->next){
-    if(!*budget||s->named_target)return false;
-    if(s->label&&(!spec||s->address_taken))return false;
+    if(!*budget||fe_stmt_named_target(s))return false;
+    if((fe_stmt_label(s)||s->has_named_control)&&(!spec||s->address_taken))return false;
     --*budget;
     switch(s->kind){
     case S_EMPTY:case S_BLOCK:case S_EXPR:case S_IF:break;
@@ -367,21 +372,22 @@ static bool cinline_cfg_body(const Stmt *s,const Var *fn,unsigned *budget,bool n
       if(!cinline_cfg_local(s->var,fn)||!cinline_cfg_expr(s->var->initializer,fn,budget,native,tiny,spec))return false;
       break;
     case S_RETURN:{
-      const Type *ft=fn->definition_type?fn->definition_type:fn->type;
+      const Type *ft=fe_var_definition_type(fn);
       if(!s->expr&&ft->base->kind!=TY_VOID)return false;
       break;
     }
     default:return false;
     }
-    if(!cinline_cfg_expr(s->expr,fn,budget,native,tiny,spec)||!cinline_cfg_expr(s->step,fn,budget,native,tiny,spec)||
-       !cinline_cfg_body(s->initial,fn,budget,native,tiny,spec)||!cinline_cfg_body(s->body,fn,budget,native,tiny,spec)||
-       !cinline_cfg_body(s->other,fn,budget,native,tiny,spec))return false;
+    if(!cinline_cfg_expr(s->expr,fn,budget,native,tiny,spec)||!cinline_cfg_expr(fe_stmt_step(s),fn,budget,native,tiny,spec)||
+       !cinline_cfg_body(fe_stmt_initial(s),fn,budget,native,tiny,spec)||!cinline_cfg_body(s->body,fn,budget,native,tiny,spec)||
+       !cinline_cfg_body(fe_stmt_other(s),fn,budget,native,tiny,spec))return false;
   }
   return true;
 }
 static bool cinline_cfg_plan(const Var *fn,const Type *ft){
-  if(!fn->inline_only||!fn->inline_def_gnu||fn->attrs->noinline||fn->attrs->returns_twice||
-     fn->asm_name||!cinline_cfg_type(ft->base))return false;
+  const FeAttrs *fa=fe_var_attrs(fn);
+  if(!fn->inline_only||!fn->inline_def_gnu||fa->noinline||fa->returns_twice||
+     fe_var_asm_name(fn)||!cinline_cfg_type(ft->base))return false;
   unsigned home_budget=8,nodes=128;
   for(const Var *v=fn->locals;v;v=v->next)
     if(!home_budget--||!cinline_cfg_local(v,fn))return false;
@@ -399,10 +405,11 @@ static bool cinline_plan(const Expr *call,CInlinePlan *p){
   while(target->kind==X_CAST||target->kind==X_ADDR)target=target->a;
   if(target->kind!=X_VAR||target->var->kind!=V_FUNCTION)return false;
   const Var *fn=target->var;
-  if(fn->lexical_owner||fn->has_nested||!fn->body||(!fn->internal&&!fn->inline_only)||!fn->inline_hint||!fn->attrs||!fn->attrs->always_inline||
-     fn->attrs->weak||fn->attrs->section||fn->attrs->alias||fn->link_alias||cnoipa(fn))
+  const FeAttrs *fa=fe_var_attrs(fn);
+  if(fe_var_lexical_owner(fn)||fn->has_nested||!fn->body||(!fn->internal&&!fn->inline_only)||!fn->inline_hint||!fa||!fa->always_inline||
+     fa->weak||fa->section||fa->alias||fe_var_link_alias(fn)||cnoipa(fn))
     return false;
-  Type *definition=fn->definition_type?fn->definition_type:fn->type;
+  Type *definition=fe_var_definition_type(fn);
   if(definition->old_style||!fe_types_compatible(ft,definition,false)||!cinline_scalar(definition->base))
     return false;
   if(fn->body->kind!=S_BLOCK)return false;
@@ -424,7 +431,7 @@ static bool cinline_plan(const Expr *call,CInlinePlan *p){
   const Expr *arg=call->b;
   for(const Var *v=definition->params;v;v=v->next){
     if(!arg||p->nparams==CINLINE_PARAMS||!cinline_scalar(v->type)||
-       p_is_vm(v->type)||(v->declared_param_type&&p_is_vm(v->declared_param_type))||
+       p_is_vm(v->type)||p_is_vm(fe_var_declared_param_type(v))||
        v->type->is_atomic||v->type->is_volatile)
       return false;
     size_t n=p->nparams++;
@@ -507,7 +514,7 @@ static bool cinline_branchy_body(const Stmt *s,const Var *fn,unsigned *left,
                                 unsigned *branches,bool *returns){
   *returns=false;
   for(;s;s=s->next){
-    if(!*left||s->label||s->named_target)return false;
+    if(!*left||fe_stmt_label(s)||s->has_named_control||fe_stmt_named_target(s))return false;
     --*left;
     bool a=false,b=false;
     switch(s->kind){
@@ -546,14 +553,15 @@ static bool cinline_must_return(const Stmt *s){
   return false;
 }
 static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callback,CInlinePlan *p){
-  if(!fn||!fn->internal||!fn->body||fn==c->fn||fn->lexical_owner||fn->has_nested||
-     fn->asm_name||fn->link_alias||fn->capture_count||cnoipa(fn)||cnoipa(c->fn)||
-     (fn->attrs&&(fn->attrs->noinline||fn->attrs->returns_twice||fn->attrs->weak||
-                  fn->attrs->section||fn->attrs->alias)))return false;
+  const FeAttrs *fa=fn?fe_var_attrs(fn):NULL;
+  if(!fn||!fn->internal||!fn->body||fn==c->fn||fe_var_lexical_owner(fn)||fn->has_nested||
+     fe_var_asm_name(fn)||fe_var_link_alias(fn)||fe_var_capture_count(fn)||cnoipa(fn)||cnoipa(c->fn)||
+     (fa&&(fa->noinline||fa->returns_twice||fa->weak||
+                  fa->section||fa->alias)))return false;
   /* Exact callback proof is unchanged. Honor original always_inline on
      its private target only under the explicit opt-in, with the bounded
      ordinary forced-body path (not the newer large direct-call spec path). */
-  const bool forced=fn->attrs&&fn->attrs->always_inline&&
+  const bool forced=fa&&fa->always_inline&&
     (!callback||c->m->inline_proven_callbacks);
   const bool hinted=!callback&&fn->inline_hint;
   if(!forced&&!c->m->inline_small)return false;
@@ -561,7 +569,7 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
   for(const CInlineActive *a=c->inline_active;a;a=a->parent)
     if(a->fn==fn||++depth==8)return false;
   Type *ft=call->a->type;if(ft->kind==TY_PTR)ft=ft->base;
-  Type *definition=fn->definition_type?fn->definition_type:fn->type;
+  Type *definition=fe_var_definition_type(fn);
   if(!ft->prototype||ft->vararg||ft->ms_abi||definition->old_style||
      !fe_types_compatible(ft,definition,false)||!cinline_cfg_type(ft->base)||
      fn->body->kind!=S_BLOCK)return false;
@@ -585,7 +593,7 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
   const Expr *arg=call->b;
   for(const Var *v=definition->params;v;v=v->next){
     if(!arg||p->nparams==CINLINE_PARAMS||!cinline_cfg_type(v->type)||
-       !cinline_cfg_local(v,fn)||p_is_vm(v->declared_param_type?v->declared_param_type:v->type))return false;
+       !cinline_cfg_local(v,fn)||p_is_vm(fe_var_declared_param_type(v)))return false;
     p->params[p->nparams]=v;p->args[p->nparams++]=arg;arg=arg->next;
   }
   if(arg)return false;
@@ -619,7 +627,7 @@ static bool cinline_alias_uses(const Stmt *,const Var *,bool *);
 static bool cinline_alias_expr(const Expr *,const Var *,bool *);
 static bool cinline_alias_type(const Type *t,const Var *v,bool *used){
   for(;t&&(t->kind==TY_PTR||t->kind==TY_ARRAY);t=t->base)
-    if(!cinline_alias_expr(t->vla_count,v,used))return false;
+    if(!cinline_alias_expr(fe_type_vla_count(t),v,used))return false;
   return true;
 }
 static bool cinline_alias_expr(const Expr *e,const Var *v,bool *used){
@@ -653,17 +661,19 @@ static bool cinline_alias_expr(const Expr *e,const Var *v,bool *used){
 }
 static bool cinline_alias_uses(const Stmt *s,const Var *v,bool *used){
   for(;s;s=s->next){
-    if(!cinline_alias_expr(s->expr,v,used)||!cinline_alias_expr(s->step,v,used)||
-       (s->var&&(!cinline_alias_type(s->var->type,v,used)||
-                !cinline_alias_expr(s->var->initializer,v,used))))return false;
-    if(s->assembly){
-      for(const FeAsmArg *a=s->assembly->inputs;a;a=a->next)
+    const Var *sv=fe_stmt_var(s);
+    if(!cinline_alias_expr(s->expr,v,used)||!cinline_alias_expr(fe_stmt_step(s),v,used)||
+       (sv&&(!cinline_alias_type(sv->type,v,used)||
+                !cinline_alias_expr(sv->initializer,v,used))))return false;
+    const FeAsm *as=fe_stmt_assembly(s);
+    if(as){
+      for(const FeAsmArg *a=as->inputs;a;a=a->next)
         if(!cinline_alias_expr(a->expr,v,used))return false;
-      for(const FeAsmArg *a=s->assembly->outputs;a;a=a->next)
+      for(const FeAsmArg *a=as->outputs;a;a=a->next)
         if(!cinline_alias_expr(a->expr,v,used))return false;
     }
-    if(!cinline_alias_uses(s->initial,v,used)||!cinline_alias_uses(s->body,v,used)||
-       !cinline_alias_uses(s->other,v,used))return false;
+    if(!cinline_alias_uses(fe_stmt_initial(s),v,used)||!cinline_alias_uses(s->body,v,used)||
+       !cinline_alias_uses(fe_stmt_other(s),v,used))return false;
   }
   return true;
 }
@@ -682,8 +692,9 @@ static bool cinline_alias_prefix(const Stmt *s,const Stmt *body){
     if(s->kind!=S_DECL||!s->var||p_is_vm(s->var->type)||
        !cinline_expr(s->var->initializer))return false;
     Var *v=s->var;
-    if(v->kind!=V_OBJECT||!v->local||v->capture_slot||v->cleanup_fn||v->type->kind!=TY_PTR||
-       v->type->is_volatile||v->type->is_atomic||v->register_name||
+    if(v->kind!=V_OBJECT||!v->local||
+       (v->rare&&(v->rare->capture_slot||v->rare->cleanup_fn||v->rare->register_name))||
+       v->type->kind!=TY_PTR||v->type->is_volatile||v->type->is_atomic||
        !v->initializer||!fe_static_asm_addressable(v->initializer))continue;
     bool used=false;
     v->native_immediate_alias=true;
@@ -731,8 +742,8 @@ static CV cinline_goto(CL *c,const Expr *call,const CInlinePlan *p,CV which){
 }
 static bool cinline_has_return(const Stmt *s){
   for(;s;s=s->next)
-    if(s->kind==S_RETURN||cinline_has_return(s->initial)||
-       cinline_has_return(s->body)||cinline_has_return(s->other))return true;
+    if(s->kind==S_RETURN||cinline_has_return(fe_stmt_initial(s))||
+       cinline_has_return(s->body)||cinline_has_return(fe_stmt_other(s)))return true;
   return false;
 }
 /* Admission already excludes hidden entry/exit, cleanup and escaping
@@ -746,13 +757,13 @@ static bool cinline_single_tail_return(const Stmt *s){
       for(s=s->next;s;s=s->next)if(s->kind!=S_EMPTY)return false;
       return true;
     }
-    if(cinline_has_return(s->initial)||cinline_has_return(s->body)||
-       cinline_has_return(s->other))return false;
+    if(cinline_has_return(fe_stmt_initial(s))||cinline_has_return(s->body)||
+       cinline_has_return(fe_stmt_other(s)))return false;
   }
   return false;
 }
 static CV cinline_cfg_lower(CL *c,const Expr *call,const CInlinePlan *p){
-  Type *ft=p->fn->definition_type?p->fn->definition_type:p->fn->type;
+  Type *ft=fe_var_definition_type(p->fn);
   CV direct=0;
   bool single=ft->base->kind!=TY_VOID&&cinline_single_tail_return(p->fn->body->body);
   CInlineReturn result={.type=ft->base,.call_type=call->type};
@@ -821,10 +832,13 @@ static bool cinline_var_written(const Expr *e,const Var *v){
   return false;
 }
 static bool cinline_body_writes(const Stmt *s,const Var *v){
-  for(;s;s=s->next)if(cinline_var_written(s->expr,v)||cinline_var_written(s->step,v)||
-     (s->var&&cinline_var_written(s->var->initializer,v))||
-     cinline_body_writes(s->initial,v)||cinline_body_writes(s->body,v)||
-     cinline_body_writes(s->other,v))return true;
+  for(;s;s=s->next){
+    const Var *sv=fe_stmt_var(s);
+    if(cinline_var_written(s->expr,v)||cinline_var_written(fe_stmt_step(s),v)||
+       (sv&&cinline_var_written(sv->initializer,v))||
+       cinline_body_writes(fe_stmt_initial(s),v)||cinline_body_writes(s->body,v)||
+       cinline_body_writes(fe_stmt_other(s),v))return true;
+  }
   return false;
 }
 static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){

@@ -18,7 +18,8 @@ static AirReflectTypeId named_pointer(Type *p,const char *name) {
 }
 int main(void) {
   /* Even an ON library must not collect during a normal compile. */
-  Type plain={.kind=TY_STRUCT,.tag_name="Default",.size=4,.bits=32,.align=4};
+  FeTypeTag plain_tag={.name="Default"};
+  Type plain={.kind=TY_STRUCT,.tag=&plain_tag,.size=4,.bits=32,.align=4};
   Var decl={.kind=V_TYPEDEF,.name="Default",.type=&plain};
   fe_reflect_record(&plain,(SrcLoc){0});
   fe_reflect_declaration(&decl);
@@ -26,7 +27,8 @@ int main(void) {
   fe_reflect_start();
   Type integer={.kind=TY_INT,.size=4,.bits=32,.align=4};
   Field member={.name="v",.type=&integer};
-  Type record={.kind=TY_STRUCT,.tag_name="Tag",.incomplete=true,.align=1};
+  FeTypeTag record_tag={.name="Tag"};
+  Type record={.kind=TY_STRUCT,.tag=&record_tag,.incomplete=true,.align=1};
   Type prior={.kind=TY_PTR,.size=8,.align=8,.base=&record};
   unsigned lanes[2];
   CHECK(fe_reflect_abi(&prior,lanes)); /* Capture incomplete pointee only. */

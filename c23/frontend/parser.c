@@ -211,8 +211,9 @@ void p_enter(Parser *p) {
 bool p_file_scope(Parser *p) { return p->scope && !p->scope->parent; }
 static void warn_unused_binding(Parser *p,Binding *b) {
   Var *v=b->var;
+  const FeAttrs *va=fe_var_attrs(v);
   if(v->unused_check && v->unused_check!=UNUSED_CONST_RECORDED && !v->referenced &&
-     !(v->attrs && v->attrs->maybe_unused) && fe_attr_enabled(p->options,v->unused_check))
+     !(va && va->maybe_unused) && fe_attr_enabled(p->options,v->unused_check))
     fe_warn(v->loc,"unused %s '%s'",v->unused_check==FE_UNUSED_PARAMETER?"parameter":"variable",b->name);
 }
 /* File-scope read-only objects have their own GCC diagnostic. Level 1
@@ -259,8 +260,9 @@ void p_leave(Parser *p) {
     for(UnusedConst *a=leaving->ctx->unused_consts;a;){
       UnusedConst *next=a->next;
       Var *v=a->var;
+      const FeAttrs *va=fe_var_attrs(v);
       if(a->loc.path&&!v->referenced&&
-         !(v->attrs&&(v->attrs->maybe_unused||v->attrs->used||v->attrs->retain)))
+         !(va&&(va->maybe_unused||va->used||va->retain)))
         fe_warn(a->loc,"'%s' defined but not used [-Wunused-const-variable=]",v->name);
       free(a);a=next;
     }
@@ -373,7 +375,7 @@ static Stmt *statement(StmtKind k,SrcLoc l) {
 static Var *variable(VarKind k,const char *name,Type *t,SrcLoc l) {
   static Var *next;static unsigned left;
   if(!left){left=128;next=fe_alloc(left*sizeof *next);}
-  Var *v=next++;--left;v->kind=k;v->name=name;v->type=t;v->loc=l;v->link_alignment=t?t->align:0;return v;
+  Var *v=next++;--left;v->kind=k;v->name=name;v->type=t;v->loc=l;fe_var_set_link_alignment(v,t?t->align:0);return v;
 }
 static void append_global(Parser *p,Var *v) {
   Context *ctx=p->scope->ctx; *ctx->global_tail=v; ctx->global_tail=&v->next;
@@ -402,11 +404,14 @@ static Var *global(Parser *p,VarKind k,const char *name,Type *t,SrcLoc loc,unsig
     }
     if (k==V_OBJECT && v->tls!=!!(sc&SC_TLS))
       fe_error(loc,"thread-local storage disagrees with prior declaration of '%s'",name);
-    if(t->align>v->link_alignment)v->link_alignment=t->align;
+    if(t->align>fe_var_link_alignment(v))fe_var_set_link_alignment(v,t->align);
     if ((sc&SC_STATIC) && !v->internal) fe_error(loc,"static declaration follows external declaration of '%s'",name);
     unsigned effects=v->type->fn_effects|t->fn_effects;
+    Type *old_type=v->type;
     if ((v->type->incomplete && !t->incomplete) || (k==V_FUNCTION && t->prototype && (!v->defined || !v->type->prototype))) v->type=t;
     if(k==V_FUNCTION)v->type=fe_function_effects(v->type,effects);
+    if(k==V_FUNCTION && v->defined && v->type!=old_type && !(v->rare && v->rare->definition_type))
+      fe_var_rare_ensure(v)->definition_type=old_type;
     if (p->scope==file) bind(file->ctx,&file->names,name)->var=v;
     return v;
   }
@@ -578,7 +583,8 @@ static void old_parameters(Parser *p,Type *t){
         fe_error(start,"invalid type for old-style parameter '%s'",name);
       if(declared->kind==TY_POSIT||fe_posit_signature(declared))
         fe_error(start,"posit functions require a fixed prototype");
-      param->declared_param_type=declared;param->type=fe_adjust_parameter(declared);
+      param->type=fe_adjust_parameter(declared);
+      if(declared!=param->type)fe_var_rare_ensure(param)->declared_param_type=declared;
       if(param->type->incomplete)fe_error(start,"incomplete type for old-style parameter '%s'",name);
       p_bind(p,param);
     }while(p_accept(p,","));
@@ -592,7 +598,7 @@ static void old_parameters(Parser *p,Type *t){
     if(o->warn_missing_param_type>0||(!o->warn_missing_param_type&&o->wextra))
       fe_group_warn(param->loc,o->missing_param_type_severity,
                     "type of '%s' defaults to 'int' [-Wmissing-parameter-type]",param->name);
-    param->type=param->declared_param_type=fe_integer(32,false,3);
+    param->type=fe_integer(32,false,3);
   }
   p_leave(p);
 }
@@ -616,7 +622,7 @@ static bool ms_entry_source_scalar(Type *t,bool result){
 }
 static void function_body(Parser *p,Var *v,Type *t,SrcLoc loc) {
   if(t->ms_abi){
-    if(!t->prototype||t->old_style||t->vararg||v->lexical_owner)
+    if(!t->prototype||t->old_style||t->vararg||fe_var_lexical_owner(v))
       fe_error(loc,"ms_abi definition requires a non-variadic fixed prototype");
     if(!ms_entry_source_scalar(t->base,true))
       fe_error(loc,"ms_abi definition requires a scalar or void result");
@@ -631,7 +637,8 @@ static void function_body(Parser *p,Var *v,Type *t,SrcLoc loc) {
   t=fe_function_effects(t,v->type->fn_effects);
   if(!t->old_style||!v->type->prototype)v->type=t;
   Var *caller=p->function;
-  v->definition_type=t;v->defined=true;v->external=false;p->function=v;
+  if(t!=v->type)fe_var_rare_ensure(v)->definition_type=t;
+  v->defined=true;v->external=false;p->function=v;
   Context *c=p->scope->ctx;
   Label *outer_labels=c->labels; Jump *outer_indirect=c->indirect;
   Switch *outer_switch=c->sw; NamedControl *outer_named=c->named;
@@ -706,8 +713,9 @@ static Expr *infer_object(Parser *p,Type *placeholder,Type **result,const char *
 /* GNU cleanup behaves as a call with &object at lifetime exit. Keep the
    resolved declaration (not just the spelling) so shadows don't retarget it. */
 static void bind_cleanup(Parser *p,Var *v,unsigned sc){
-  if(!v->attrs||!v->attrs->cleanup.text)return;
-  Tok a=v->attrs->cleanup;
+  const FeAttrs *va=fe_var_attrs(v);
+  if(!va||!va->has_cleanup||!va->diag||!va->diag->cleanup.text)return;
+  Tok a=va->diag->cleanup;
   if(sc&SC_REGISTER)fe_error(a.loc,"address of register variable '%s' requested by cleanup",v->name);
   Var *fn=p_lookup(p,a.text);
   if(!fn||fn->kind!=V_FUNCTION)fe_error(a.loc,"cleanup argument '%s' is not a function",a.text);
@@ -721,7 +729,7 @@ static void bind_cleanup(Parser *p,Var *v,unsigned sc){
     fe_error(a.loc,"cleanup function '%s' has incompatible pointer parameter for '%s'",fn->name,v->name);
   if((src->is_const&&!dst->is_const)||(src->is_volatile&&!dst->is_volatile)||(src->is_atomic&&!dst->is_atomic))
     fe_warn(a.loc,"cleanup function '%s' discards qualifiers from '%s'",fn->name,v->name);
-  fn->referenced=true;v->referenced=true;v->cleanup_fn=fn;
+  fn->referenced=true;v->referenced=true;fe_var_rare_ensure(v)->cleanup_fn=fn;
   VM *entry=fe_alloc(sizeof(*entry));entry->previous=p->scope->vm;p->scope->vm=entry;
 }
 static void init_object(Parser *p,Var *v) {
@@ -746,15 +754,17 @@ static const char *asm_label(Parser *p) {
 }
 static void set_asm_name(Var *v,const char *label,SrcLoc loc) {
   if (!label) return;
-  if (v->asm_name && strcmp(v->asm_name,label)) fe_error(loc,"conflicting assembler labels for '%s'",v->name);
-  v->asm_name=label;
+  const char *prev=fe_var_asm_name(v);
+  if (prev && strcmp(prev,label)) fe_error(loc,"conflicting assembler labels for '%s'",v->name);
+  fe_var_rare_ensure(v)->asm_name=label;
 }
 static void merge_link_attrs(Var *v,FeAttrs *attrs) {
-  fe_attr_merge(&v->attrs,attrs);
-  if(!v->attrs)return;
-  if(v->attrs->weak && v->internal)fe_error(v->attrs->loc,"weak declaration '%s' must have external linkage",v->name);
-  if(v->attrs->alias&&(v->body||v->initializer))
-    fe_error(v->attrs->loc,"'%s' cannot have both a definition and an alias target",v->name);
+  if(attrs)fe_attr_merge(&fe_var_rare_ensure(v)->attrs,attrs);
+  const FeAttrs *va=fe_var_attrs(v);
+  if(!va)return;
+  if(va->weak && v->internal)fe_error(va->loc,"weak declaration '%s' must have external linkage",v->name);
+  if(va->alias&&(fe_var_body(v)||fe_var_initializer(v)))
+    fe_error(va->loc,"'%s' cannot have both a definition and an alias target",v->name);
 }
 static void bind_global_rsp(Parser *p,const char *name,Type *t,FeAttrs *attrs,SrcLoc loc){
   fe_attr_validate(p,attrs,ATTR_OBJECT);
@@ -771,8 +781,8 @@ static void bind_global_rsp(Parser *p,const char *name,Type *t,FeAttrs *attrs,Sr
   }
   if(find(&p->scope->ctx->linkage,name))
     fe_error(loc,"reserved stack register '%s' conflicts with an ELF symbol",name);
-  Var *v=variable(V_GLOBAL_RSP,name,t,loc);v->register_name="rsp";
-  fe_attr_merge(&v->attrs,attrs);
+  Var *v=variable(V_GLOBAL_RSP,name,t,loc);fe_var_rare_ensure(v)->register_name="rsp";
+  if(attrs)fe_attr_merge(&fe_var_rare_ensure(v)->attrs,attrs);
   p_bind(p,v);
   /* Keep same-TU conflicting extern declarations visible to global(), but
      deliberately do not append any relocatable symbol or static storage. */
@@ -960,7 +970,7 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
       VM *vm=fe_alloc(sizeof(*vm)); vm->previous=p->scope->vm; p->scope->vm=vm;
     }
     if(t->kind==TY_POSIT&&!(sc&SC_TYPEDEF)&&
-       (file||(sc&(SC_STATIC|SC_EXTERN|SC_TLS|SC_CONSTEXPR))||t->is_atomic||(attrs&&attrs->cleanup.text)))
+       (file||(sc&(SC_STATIC|SC_EXTERN|SC_TLS|SC_CONSTEXPR))||t->is_atomic||(attrs&&attrs->has_cleanup)))
       fe_error(loc,"posit objects require non-atomic automatic storage in this experiment");
     if(file && register_name){
       bind_global_rsp(p,name,t,attrs,loc);
@@ -968,7 +978,7 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
       if(t->kind==TY_FN&&t->old_style)
         fe_error(loc,"parameter names (without types) in function declaration");
       fe_attr_validate(p,attrs,ATTR_TYPEDEF);
-      Var *alias=type_alias(p,name,t,loc);fe_attr_merge(&alias->attrs,attrs);
+      Var *alias=type_alias(p,name,t,loc);if(attrs)fe_attr_merge(&fe_var_rare_ensure(alias)->attrs,attrs);
       if (p_is_vm(t)) {
         /* Typedef formation evaluates variable bounds once even if the
          * declared type is subsequently used for multiple objects. */
@@ -994,18 +1004,19 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
           Stmt *init=statement(S_DECL,loc);init->var=capture;out->body=init;
         }
         for(Var *param=t->params;param;param=param->next)
-          if(p_is_vm(param->declared_param_type?param->declared_param_type:param->type))
+          if(p_is_vm(fe_var_declared_param_type(param)))
             fe_error(param->loc,"variably modified nested function parameters are not supported");
         fe_attr_validate(p,attrs,ATTR_FUNCTION);
         if(attrs&&(attrs->alias||attrs->weak||attrs->used||attrs->retain||attrs->section||
                    attrs->visibility||attrs->always_inline||attrs->ctor_priority||attrs->dtor_priority))
           fe_error(loc,"linkage or always-inline attributes on a nested function are not supported");
         Var *v=variable(V_FUNCTION,name,t,loc);
-        v->internal=true;v->lexical_owner=p->function;v->x64_isa=p->function->x64_isa;
+        v->internal=true;v->x64_isa=p->function->x64_isa;
         size_t len=strlen(name)+64;
         char *symbol=fe_alloc(len);
         snprintf(symbol,len,".c23.nested.%u.%s",p->scope->ctx->unique++,name);
-        v->asm_name=symbol;v->attrs=attrs;
+        FeVarRare *vr=fe_var_rare_ensure(v);
+        vr->nested_owner=p->function;vr->asm_name=symbol;vr->attrs=attrs;
         p->function->has_nested=true;
         p_bind(p,v);append_global(p,v);
         function_body(p,v,t,loc);
@@ -1043,7 +1054,7 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
       }
       fe_attr_validate(p,attrs,ATTR_FUNCTION);
       if(attrs&&attrs->nodiscard&&t->base->kind==TY_VOID&&(!p->options||!p->options->no_attributes))
-        fe_warn(attrs->nodiscard_at,"'nodiscard' attribute applied to '%s' with void return type [-Wattributes]",name);
+        fe_warn(attrs->diag?attrs->diag->nodiscard_at:attrs->loc,"'nodiscard' attribute applied to '%s' with void return type [-Wattributes]",name);
       if(attrs&&attrs->alias&&!file)fe_error(attrs->loc,"alias declarations require file scope");
       if(attrs&&(attrs->ctor_priority||attrs->dtor_priority)){
         if(!file)fe_error(attrs->loc,"constructor and destructor attributes require file scope");
@@ -1058,14 +1069,15 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
       if (!file) p_bind(p,v);
       if (fe_eq(p_peek(p),"{")) {
         if (!file || !first) fe_error(loc,"function definition not allowed here");
-        if(v->attrs&&v->attrs->alias)fe_error(loc,"'%s' cannot have both a definition and an alias target",name);
+        const FeAttrs *va=fe_var_attrs(v);
+        if(va&&va->alias)fe_error(loc,"'%s' cannot have both a definition and an alias target",name);
         bool inl=!!(sc&SC_INLINE),ext=!!(sc&SC_EXTERN);
-        bool gnu=(v->attrs&&v->attrs->gnu_inline)||
+        bool gnu=(va&&va->gnu_inline)||
           (p->options&&(p->options->gnu89_inline>0||
             (!p->options->gnu89_inline&&p->options->standard_year<1999)));
         if(v->body&&v->inline_def_gnu&&v->inline_definition&&v->inline_def_extern&&
            !v->internal&&!(inl&&gnu&&ext)){
-          if(v->attrs&&v->attrs->always_inline)
+          if(va&&va->always_inline)
             fe_error(loc,"replacement of an always_inline GNU inline body is unsupported");
           /* With no forced inlining, calls may choose the ordinary
              external definition instead of the prior inline-only body. */
@@ -1076,8 +1088,8 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
       }
     } else {
       fe_attr_validate(p,attrs,ATTR_OBJECT);
-      if(attrs&&attrs->cleanup.text&&(file||(sc&(SC_STATIC|SC_EXTERN|SC_TLS)))&&(!p->options||!p->options->no_attributes))
-        fe_warn(attrs->cleanup.loc,"cleanup attribute ignored for non-automatic object [-Wattributes]");
+      if(attrs&&attrs->has_cleanup&&attrs->diag&&attrs->diag->cleanup.text&&(file||(sc&(SC_STATIC|SC_EXTERN|SC_TLS)))&&(!p->options||!p->options->no_attributes))
+        fe_warn(attrs->diag->cleanup.loc,"cleanup attribute ignored for non-automatic object [-Wattributes]");
       if(attrs&&attrs->uninitialized&&(file||(sc&(SC_STATIC|SC_EXTERN|SC_TLS))))
         fe_warn(attrs->loc,"uninitialized attribute ignored for non-automatic object");
       if(attrs&&(attrs->section||attrs->used||attrs->retain||attrs->weak||attrs->alias)&&!file&&!(sc&(SC_STATIC|SC_EXTERN)))
@@ -1130,18 +1142,19 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
         /* C23: a file-scope TLS object without extern is a definition, even
            without an initializer. Unlike an ordinary tentative definition it
            must already have a complete composite type, and cannot be repeated. */
+        const FeAttrs *va=fe_var_attrs(v);
         bool tls_def=file&&v->tls&&p->options&&p->options->c23&&
-          (!(sc&SC_EXTERN)||has_init)&&!(v->attrs&&v->attrs->alias);
+          (!(sc&SC_EXTERN)||has_init)&&!(va&&va->alias);
         if(tls_def&&v->defined){
           fe_semantic_error(loc,"redefinition of '%s'",name);
-          fe_note(v->tls_definition_loc,"previous definition of '%s'",name);
+          fe_note(v->rare?v->rare->tls_definition_loc:(SrcLoc){0},"previous definition of '%s'",name);
           if(has_init&&!inferred){
             Var recovery=*v;recovery.initializer=NULL;init_object(p,&recovery);
           }
           first=false;continue;
         }
         if(tls_def){
-          v->tls_definition_loc=loc;
+          fe_var_rare_ensure(v)->tls_definition_loc=loc;
           if(!has_init&&v->type->incomplete){
             if(v->internal&&v->type->kind==TY_ARRAY&&p->options->pedantic_errors)
               fe_semantic_error(loc,"array size missing in '%s'",name);
@@ -1150,7 +1163,7 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
         }
         if (has_init) {
           if (!file) fe_error(loc,"block-scope extern object cannot have initializer");
-          if(v->attrs&&v->attrs->alias)fe_error(loc,"'%s' cannot have both a definition and an alias target",name);
+          if(va&&va->alias)fe_error(loc,"'%s' cannot have both a definition and an alias target",name);
           if (inferred) {
             if(sc&SC_EXTERN)fe_warn(loc,"'%s' initialized and declared 'extern'",name);
             v->initializer=inferred;
@@ -1161,13 +1174,15 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
           v->defined=true; v->external=false;
         } else if (!(sc&SC_EXTERN)) { v->defined=true; v->external=false; }
       } else {
-        v=variable(V_OBJECT,name,t,loc);v->register_name=register_name;
+        v=variable(V_OBJECT,name,t,loc);if(register_name)fe_var_rare_ensure(v)->register_name=register_name;
         p_bind(p,v);set_asm_name(v,asm_name,loc);
-        fe_attr_merge(&v->attrs,attrs);v->unused_check=FE_UNUSED_VARIABLE;
+        if(attrs)fe_attr_merge(&fe_var_rare_ensure(v)->attrs,attrs);
+        v->unused_check=FE_UNUSED_VARIABLE;
         if (sc&SC_STATIC) {
           size_t n=strlen(name)+64; char *symbol=fe_alloc(n);
           snprintf(symbol,n,".c23.static.%u.%s",p->scope->ctx->unique++,name);
-          if(v->attrs&&v->attrs->weak)fe_error(loc,"weak declaration '%s' must have external linkage",name);
+          const FeAttrs *va=fe_var_attrs(v);
+          if(va&&va->weak)fe_error(loc,"weak declaration '%s' must have external linkage",name);
           v->name=symbol; v->internal=true; v->tls=!!(sc&SC_TLS);
           v->block_static=true; append_global(p,v);
         } else {
@@ -1686,8 +1701,8 @@ static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
   if(fe_eq(t,"__label__"))fe_error(t.loc,"local label declarations must precede all block declarations and statements");
   Stmt *s=statement(S_EMPTY,t.loc);
   if (p_accept(p,";")) {
-    if(label_attrs&&label_attrs->fallthrough_at.path){
-      SrcLoc at=label_attrs->fallthrough_at;
+    if(label_attrs&&label_attrs->diag&&label_attrs->diag->fallthrough_at.path){
+      SrcLoc at=label_attrs->diag->fallthrough_at;
       if(!c->sw||c->stmt_expr!=c->sw->expr)fe_semantic_error(at,"invalid use of attribute 'fallthrough'");
       else {s->loc=at;s->explicit_fallthrough=true;c->sw->has_fallthrough=true;}
     }
@@ -1854,7 +1869,7 @@ static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
           fe_semantic_error(n.loc,"label of 'continue' refers to a switch statement");
         else {
           l->named_used=true;
-          f->target->label=l->key;
+          f->target->has_named_control=true;
           s->named_target=f->target;
         }
       }
@@ -1881,10 +1896,12 @@ static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
   p_expect(p,";"); return s;
 }
 static const char *linked_name(const Var *v) {
-  return v->asm_name?v->asm_name:v->name;
+  const char *an=fe_var_asm_name(v);
+  return an?an:v->name;
 }
 static bool has_alias(const Var *v) {
-  return v->attrs && v->attrs->alias;
+  const FeAttrs *va=fe_var_attrs(v);
+  return va && va->alias;
 }
 static bool is_alias_target(const Var *v) {
   return (v->kind==V_OBJECT||v->kind==V_FUNCTION)&&(v->defined||has_alias(v));
@@ -1894,51 +1911,54 @@ static void link_aliases(Parser *p) {
      Probe the common C spelling first and scan for explicit asm labels
      only when necessary. Every target must be defined in this unit. */
   for(Var *v=p->globals;v;v=v->next)if(has_alias(v)){
-    const char *name=v->attrs->alias;Binding *b=find(&p->scope->ctx->linkage,name);
+    const FeAttrs *va=fe_var_attrs(v);
+    const char *name=va->alias;Binding *b=find(&p->scope->ctx->linkage,name);
     Var *target=b&&is_alias_target(b->var)&&!strcmp(linked_name(b->var),name)?b->var:NULL;
     if(!target)for(Var *x=p->globals;x;x=x->next)
       if(is_alias_target(x)&&!strcmp(linked_name(x),name)){target=x;break;}
-    if(!target)fe_error(v->attrs->loc,"alias '%s' names undefined symbol '%s'",v->name,name);
+    if(!target)fe_error(va->loc,"alias '%s' names undefined symbol '%s'",v->name,name);
     if(fe_posit_signature(target->type))
-      fe_error(v->attrs->loc,"posit function cannot be exposed through an ELF alias");
+      fe_error(va->loc,"posit function cannot be exposed through an ELF alias");
     if(!strcmp(linked_name(v),name))
-      fe_error(v->attrs->loc,"alias '%s' names its own assembler symbol",v->name);
+      fe_error(va->loc,"alias '%s' names its own assembler symbol",v->name);
     if(v->kind!=target->kind || v->tls!=target->tls)
-      fe_error(v->attrs->loc,"alias '%s' has a different symbol kind from '%s'",v->name,name);
-    v->link_alias=target;
+      fe_error(va->loc,"alias '%s' has a different symbol kind from '%s'",v->name,name);
+    fe_var_rare_ensure(v)->link_alias=target;
   }
-  for(Var *v=p->globals;v;v=v->next)if(v->link_alias){
+  for(Var *v=p->globals;v;v=v->next)if(fe_var_link_alias(v)){
+    const FeAttrs *va=fe_var_attrs(v);
     Var *slow=v,*fast=v;
-    while(fast->link_alias&&fast->link_alias->link_alias){
-      slow=slow->link_alias;fast=fast->link_alias->link_alias;
-      if(slow==fast)fe_error(v->attrs->loc,"cyclic alias starting at '%s'",v->name);
+    while(fe_var_link_alias(fast)&&fe_var_link_alias(fe_var_link_alias(fast))){
+      slow=fe_var_link_alias(slow);fast=fe_var_link_alias(fe_var_link_alias(fast));
+      if(slow==fast)fe_error(va->loc,"cyclic alias starting at '%s'",v->name);
     }
     Var *target=v;
-    while(target->link_alias)target=target->link_alias;
+    while(fe_var_link_alias(target))target=fe_var_link_alias(target);
     /* Flatten chains, even across weak intermediate names: overriding an
        intermediate alias at link time must not change this alias's value. */
     for(Var *x=v;x!=target;){
-      Var *next=x->link_alias;x->link_alias=target;x=next;
+      Var *next=fe_var_link_alias(x);fe_var_rare_ensure(x)->link_alias=target;x=next;
     }
-    if(v->attrs->section&&(!target->attrs||!target->attrs->section||
-                          strcmp(v->attrs->section,target->attrs->section)))
-      fe_error(v->attrs->loc,"alias '%s' must use the same section as its target",v->name);
+    const FeAttrs *ta=fe_var_attrs(target);
+    if(va->section&&(!ta||!ta->section||
+                          strcmp(va->section,ta->section)))
+      fe_error(va->loc,"alias '%s' must use the same section as its target",v->name);
     if(v->kind==V_FUNCTION&&(v->type->ms_abi||target->type->ms_abi)&&
        (!v->type->prototype||!target->type->prototype||
         !fe_types_compatible(v->type,target->type,true)))
-      fe_error(v->attrs->loc,"ms_abi alias '%s' requires the same calling convention and prototype as its target",v->name);
+      fe_error(va->loc,"ms_abi alias '%s' requires the same calling convention and prototype as its target",v->name);
     if(v->kind==V_OBJECT){
-      if(v->link_alignment>target->link_alignment)
-        fe_error(v->attrs->loc,"alias '%s' requires greater alignment than its target",v->name);
+      if(fe_var_link_alignment(v)>fe_var_link_alignment(target))
+        fe_error(va->loc,"alias '%s' requires greater alignment than its target",v->name);
       if(v->type->incomplete&&fe_types_compatible(v->type,target->type,true))v->type=target->type;
-      if(v->type->incomplete)fe_error(v->attrs->loc,"alias '%s' has incomplete type",v->name);
+      if(v->type->incomplete)fe_error(va->loc,"alias '%s' has incomplete type",v->name);
     }
     /* An alias definition emits no extra storage or body, but a retained
        alias must retain the defining section of the actual symbol. */
-    if(v->attrs->retain){
-      FeAttrs retain={.loc=v->attrs->loc,.retain=true};fe_attr_merge(&target->attrs,&retain);
+    if(va->retain){
+      FeAttrs retain={.loc=va->loc,.retain=true};fe_attr_merge(&fe_var_rare_ensure(target)->attrs,&retain);
     }
-    if(v->attrs->used||!v->internal)target->referenced=true;
+    if(va->used||!v->internal)target->referenced=true;
     v->defined=true;
   }
 }
@@ -1980,13 +2000,14 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
     declaration(&p,true);
   }
   if(p.nodiscard_calls)
-    for (Var *v=p.globals;v;v=v->next) fe_attr_value(&p,v->initializer);
+    for (Var *v=p.globals;v;v=v->next) fe_attr_value(&p,fe_var_initializer(v));
   for (Var *v=p.globals;v;v=v->next) {
-    if(fe_posit_signature(v->type)&&v->referenced&&!v->body)
+    if(fe_posit_signature(v->type)&&v->referenced&&!fe_var_body(v))
       fe_error(v->loc,"referenced posit function must be defined in this translation unit");
     if(v->kind==V_FUNCTION&&v->body&&!v->internal&&v->inline_definition){
       v->inline_only=v->inline_def_gnu?v->inline_def_extern:!v->inline_file_external;
-      if(v->inline_only&&v->attrs&&(v->attrs->ctor_priority||v->attrs->dtor_priority))
+      const FeAttrs *va=fe_var_attrs(v);
+      if(v->inline_only&&va&&(va->ctor_priority||va->dtor_priority))
         fe_error(v->loc,"constructor or destructor definition must emit an out-of-line body");
       if(v->inline_only){v->defined=false;v->external=true;}
     }
@@ -2001,7 +2022,7 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
   link_aliases(&p);
   if(options&&options->hosted&&options->x64_default_ms_abi){
     for(const Var *v=p.globals;v;v=v->next)
-      if(v->kind==V_FUNCTION&&!v->internal&&(v->defined||v->link_alias)&&
+      if(v->kind==V_FUNCTION&&!v->internal&&(v->defined||fe_var_link_alias(v))&&
          v->type->ms_abi&&!strcmp(linked_name(v),"main"))
         fe_error(v->loc,"hosted ELF main requires sysv_abi with -mabi=ms");
   }

@@ -116,12 +116,14 @@ static void cprune_unused_private_data(CirModule *m,const Var *globals){
   /* Pins, explicit metadata and asm spellings root storage even when no C
      instruction names it. */
   for(const Var *v=globals;v;v=v->next){
-    if(v->attrs&&(v->attrs->used||v->attrs->retain||v->attrs->section||
-                  v->attrs->weak||v->attrs->alias||v->attrs->visibility))
+    if(!v->rare)continue;
+    const FeAttrs *va=v->rare->attrs;
+    if(va&&(va->used||va->retain||va->section||
+                  va->weak||va->alias||va->visibility))
       clink_symbol(&l,linkname(v));
-    if(v->register_name)clink_symbol(&l,linkname(v));
-    if(v->asm_name)clink_symbol(&l,v->asm_name);
-    if(v->link_alias){clink_symbol(&l,linkname(v));clink_symbol(&l,linkname(v->link_alias));}
+    if(v->rare->register_name)clink_symbol(&l,linkname(v));
+    if(v->rare->asm_name)clink_symbol(&l,v->rare->asm_name);
+    if(v->rare->link_alias){clink_symbol(&l,linkname(v));clink_symbol(&l,linkname(v->rare->link_alias));}
   }
   for(size_t j=0;j<m->file_asm.len;j++)clink_asm(&l,m->file_asm.data[j]);
   for(size_t j=0;j<m->nlinks;j++){

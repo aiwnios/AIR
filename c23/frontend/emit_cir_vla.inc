@@ -35,8 +35,9 @@ static void ctypeof_eval(CL *c,const Expr *expr){
 }
 static void ccapture(CL *c,Type *t){
   for(;t&&(t->kind==TY_ARRAY||t->kind==TY_PTR||t->kind==TY_FN);t=t->base){
-    ctypeof_eval(c,t->typeof_operand);
-    if(t->vla_count)(void)cbound(c,t->vla_count,true);
+    Expr *to=fe_type_typeof_operand(t),*vc=fe_type_vla_count(t);
+    ctypeof_eval(c,to);
+    if(vc)(void)cbound(c,vc,true);
   }
 }
 static CV cextent(CL *c,Type *t,Type *as,SrcLoc at){
@@ -45,8 +46,9 @@ static CV cextent(CL *c,Type *t,Type *as,SrcLoc at){
     return cint(c,as,t->size,at);
   }
   if(t->vla_star)fe_error(at,"unspecified prototype array bound cannot be evaluated");
-  ctypeof_eval(c,t->typeof_operand);
-  CV n=t->vla_count?ccast(c,c->u64,cbound(c,t->vla_count,false),as,at):cint(c,as,t->count,at);
+  ctypeof_eval(c,fe_type_typeof_operand(t));
+  Expr *vc=fe_type_vla_count(t);
+  CV n=vc?ccast(c,c->u64,cbound(c,vc,false),as,at):cint(c,as,t->count,at);
   CV unit=cextent(c,t->base,as,at);
   return cbinary(c,X_MUL,as,n,unit,at);
 }
@@ -61,7 +63,7 @@ static CRegion *cregion(CL *c,const Stmt *s,CRegion *parent){
 }
 static CRegion *cscanregions(CL *c,const Stmt *s,CRegion *active){
   for(;s;s=s->next){
-    if(s->kind==S_DECL&&s->var&&s->var->local&&s->var->kind==V_OBJECT&&(cvla(s->var->type)||s->var->cleanup_fn)){
+    if(s->kind==S_DECL&&s->var&&s->var->local&&s->var->kind==V_OBJECT&&(cvla(s->var->type)||fe_var_cleanup_fn(s->var))){
       active=cregion(c,s,active);
     }else if(s->kind==S_BLOCK){
       CRegion *end=cscanregions(c,s->body,active);
@@ -75,19 +77,21 @@ static CRegion *cscanregions(CL *c,const Stmt *s,CRegion *active){
         r->label=s->label;
       }
       CRegion *end=cscanregions(c,s->body,active);
-      cscanregions(c,s->other,active);
+      cscanregions(c,fe_stmt_other(s),active);
       if(s->kind==S_LABEL||s->kind==S_CASE||s->kind==S_DEFAULT)active=end;
     }
   }
   return active;
 }
 static bool chas_cleanup(const CL *c){
-  for(const CRegion *r=c->active;r;r=r->parent)
-    if(r->stmt->var&&r->stmt->var->cleanup_fn)return true;
+  for(const CRegion *r=c->active;r;r=r->parent){
+    Var *v=fe_stmt_var(r->stmt);
+    if(v&&fe_var_cleanup_fn(v))return true;
+  }
   return false;
 }
 static void ccleanup_call(CL *c,Var *v,SrcLoc at){
-  Var *fn=v->cleanup_fn;
+  Var *fn=fe_var_cleanup_fn(v);
   Expr callee={.kind=X_VAR,.type=fn->type,.var=fn,.loc=at};
   Expr object={.kind=X_VAR,.type=v->type,.var=v,.loc=at};
   Expr pointer={.kind=X_ADDR,.type=fe_ptr(v->type),.a=&object,.loc=at};
@@ -101,8 +105,8 @@ static void cunwind(CL *c,CRegion *dest,SrcLoc at){
   if(c->ended)return;
   CV restore=0;
   for(r=c->active;r!=dest;r=r->parent){
-    Var *v=r->stmt->var;
-    if(v&&v->cleanup_fn){
+    Var *v=fe_stmt_var(r->stmt);
+    if(v&&fe_var_cleanup_fn(v)){
       /* Restore younger VLA regions before the callback but retain this
          object's storage until after its own callback returns. */
       if(restore)ci(c,(CirInst){.op=CIR_STACK_RESTORE,.a=restore,.loc=at});
