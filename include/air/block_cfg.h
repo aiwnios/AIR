@@ -362,11 +362,19 @@ static inline unsigned air_cfg_thread_jumps(AirFunction *f, unsigned budget,
   int can_prune = !f->nasms;
   for (unsigned k = 0; k < nb && can_prune; k++)
     if (f->block[k].exit == AIR_JMPI) can_prune = 0;
+  uint64_t before_buf[8], after_buf[8];
+  unsigned stack_buf[512];
   uint64_t *before = NULL;
   unsigned *stack = NULL;
   if (can_prune && words) {
-    before = (uint64_t *)calloc(words, sizeof *before);
-    stack = (unsigned *)malloc((size_t)nb * sizeof *stack);
+    if (words <= 8 && nb <= 512) {
+      memset(before_buf, 0, words * sizeof *before_buf);
+      before = before_buf;
+      stack = stack_buf;
+    } else {
+      before = (uint64_t *)calloc(words, sizeof *before);
+      stack = (unsigned *)malloc((size_t)nb * sizeof *stack);
+    }
     if (!before || !stack) { can_prune = 0; }
     else air_cfg_reachable_set(f, before, stack);
   }
@@ -394,7 +402,8 @@ static inline unsigned air_cfg_thread_jumps(AirFunction *f, unsigned budget,
     }
   }
   if (rewrites && can_prune && before) {
-    uint64_t *after = (uint64_t *)calloc(words, sizeof *after);
+    uint64_t *after = words <= 8 ? (memset(after_buf, 0, words * sizeof *after_buf), after_buf)
+                                 : (uint64_t *)calloc(words, sizeof *after);
     if (after) {
       air_cfg_reachable_set(f, after, stack);
       unsigned pruned = 0;
@@ -407,10 +416,10 @@ static inline unsigned air_cfg_thread_jumps(AirFunction *f, unsigned budget,
         pruned++;
       }
       if (pruned_out) *pruned_out = pruned;
-      free(after);
+      if (after != after_buf) free(after);
     }
   }
-  free(before);
-  free(stack);
+  if (before != before_buf) free(before);
+  if (stack != stack_buf) free(stack);
   return rewrites;
 }

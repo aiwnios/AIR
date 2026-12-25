@@ -1,3 +1,6 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "fe.h"
 #include <errno.h>
 #include <setjmp.h>
@@ -38,6 +41,41 @@ char *fe_copy(const char *text,size_t bytes) {
   memcpy(p,text,bytes);
   p[bytes]=0;
   return p;
+}
+
+/* Unified stable byte-packed spelling arena shared by source lexing, PP
+ * relex/generated spellings, and short decoded string literals. Chunks are
+ * never reallocated, so returned pointers stay valid across token moves and
+ * across fe_error() longjmp exits in in-process aircc. */
+typedef struct FeSpellChunk {
+  struct FeSpellChunk *next;
+  size_t used, cap;
+  char data[];
+} FeSpellChunk;
+
+static FeSpellChunk *fe_spell_head;
+static size_t fe_spell_next_cap = 32768;
+char *fe_spell_cur;
+char *fe_spell_end;
+
+char *fe_spell_alloc_slow(size_t bytes) {
+  if (bytes == 0) bytes = 1;
+  size_t cap = fe_spell_next_cap;
+  if (cap < bytes) cap = bytes;
+  if (cap > SIZE_MAX - sizeof(FeSpellChunk))
+    fe_error((SrcLoc){0},"string too large");
+  FeSpellChunk *c = malloc(sizeof(FeSpellChunk) + cap);
+  if (!c) fe_error((SrcLoc){0},"out of memory");
+  c->next = fe_spell_head;
+  c->used = bytes;
+  c->cap = cap;
+  fe_spell_head = c;
+  if (fe_spell_next_cap < 262144) fe_spell_next_cap *= 2;
+  if (cap - bytes >= (size_t)(fe_spell_end - fe_spell_cur)) {
+    fe_spell_cur = c->data + bytes;
+    fe_spell_end = c->data + cap;
+  }
+  return c->data;
 }
 
 static size_t grow(size_t cap) {

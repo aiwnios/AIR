@@ -129,8 +129,8 @@ static char *scratch_buffer(PpScratch *s, size_t length) {
 static void scratch_release(PpScratch *s, char *p) {
   if (p != s->bytes) free(p);
 }
-static char *scratch_take(PpScratch *s, char *p) {
-  return p == s->bytes ? fe_copy(p, strlen(p)) : p;
+static const char *scratch_take(PpScratch *s, char *p) {
+  return p == s->bytes ? fe_spell_save(p, strlen(p)) : p;
 }
 static char *scratch_concat(PpScratch *s, const char *a, size_t na,
                             bool slash, const char *b) {
@@ -143,7 +143,7 @@ static char *scratch_concat(PpScratch *s, const char *a, size_t na,
 }
 static char *join(const char *a, const char *b) {
   size_t n = strlen(a), m = strlen(b);
-  char *s = fe_alloc(string_sum(string_sum(n, m), 1));
+  char *s = fe_spell_alloc(string_sum(string_sum(n, m), 1));
   memcpy(s, a, n);
   memcpy(s + n, b, m + 1);
   return s;
@@ -348,7 +348,7 @@ static int param(Macro *m, Tok t) {
 static const char *num(uint64_t u) {
   char s[48];
   int n = snprintf(s, sizeof s, "%" PRIu64, u);
-  return fe_copy(s, (size_t)n);
+  return fe_spell_save(s, (size_t)n);
 }
 /* GCC checks maps in reverse option order and splits at the last '='.
    Match the spelling, not a canonicalized path or a directory component:
@@ -369,7 +369,7 @@ const char *fe_source_basename(const char *path) {
 }
 static char *quote(const char *s) {
   size_t len = strlen(s);
-  char *out = fe_alloc(len * 4 + 3), *w = out;
+  char *out = fe_spell_alloc(len * 4 + 3), *w = out;
   *w++ = '"';
   for (; *s; s++) {
     unsigned char c = (unsigned char)*s;
@@ -392,7 +392,7 @@ static const char *stringify(Seq a) {
   size_t len = 0;
   for (PToken *n = a.first; n; n = n->next)
     len += 2 * strlen(fe_spelling(n->t)) + 1;
-  char *out = fe_alloc(len + 3), *w = out;
+  char *out = fe_spell_alloc(len + 3), *w = out;
   *w++ = '"';
   for (PToken *n = a.first; n; n = n->next) {
     if (n != a.first && n->t.spaced)
@@ -1399,7 +1399,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
              not swallow the remaining tokens on the expansion line. */
           if(u.text[1]=='/'){
             size_t len=strlen(u.text);
-            char *text=fe_alloc(2*len+3),*w=text;
+            char *text=fe_spell_alloc(2*len+3),*w=text;
             *w++='/';*w++='*';
             for(const char *q=u.text+2;*q;++q){
               *w++=*q;if(*q=='*'&&q[1]=='/')*w++=' ';
@@ -2219,7 +2219,7 @@ static EmbedArgs embed_args(PP *p, PToken *v, bool probe) {
     const char *s = key.text;
     size_t len = strlen(s);
     if (len >= 4 && !strncmp(s, "__", 2) && !strcmp(s + len - 2, "__"))
-      s = fe_copy(s + 2, len - 4);
+      s = fe_spell_save(s + 2, len - 4);
     bool prefixed = v && fe_eq(v->t, "::");
     if (prefixed) {
       if (!v->next || v->next->t.kind != T_IDENT)
@@ -2227,7 +2227,7 @@ static EmbedArgs embed_args(PP *p, PToken *v, bool probe) {
       const char *part = v->next->t.text;
       size_t m = strlen(part);
       if (m >= 4 && !strncmp(part, "__", 2) && !strcmp(part + m - 2, "__"))
-        part = fe_copy(part + 2, m - 4);
+        part = fe_spell_save(part + 2, m - 4);
       s = join(join(s, "::"), part);
       v = v->next->next;
     }
@@ -2410,7 +2410,7 @@ static const char *file_key(const char *path) {
   char buf[96];
   int n = snprintf(buf, sizeof buf, "%ju:%ju", (uintmax_t)st.st_dev,
                    (uintmax_t)st.st_ino);
-  return fe_copy(buf, (size_t)n);
+  return fe_spell_save(buf, (size_t)n);
 }
 typedef struct IfLevel {
   bool active, taken, outer, seen_else;
@@ -2445,7 +2445,7 @@ static const char *plain(Tok *d, size_t n) {
   size_t bytes = 1;
   for (size_t j = 0; j < n; ++j)
     bytes += strlen(fe_spelling(d[j])) + 1;
-  char *s = fe_alloc(bytes), *w = s;
+  char *s = fe_spell_alloc(bytes), *w = s;
   for (size_t j = 0; j < n; ++j) {
     if (j && d[j].spaced)
       *w++ = ' ';
@@ -2567,7 +2567,12 @@ static void process(PP *p, const char *path, const char *input, int idir,
   p->timestamp = NULL;
   p->system_header = inherit_system || (idir >= 0 && (size_t)idir >=
       p->opt->quote_dirs.len + p->opt->include_dirs.len);
-  Tokens lex = fe_lex_source(path,input ? input : fe_read(path),p->opt->assembler_cpp,p->opt->keep_comments);
+  /* Release raw source buffers right after lexing: every token spelling is
+   * already copied into the stable spelling arena or .rodata. */
+  char *owned = input ? NULL : fe_read(path);
+  Tokens lex = fe_lex_source(path, owned ? owned : input,
+                             p->opt->assembler_cpp, p->opt->keep_comments);
+  free(owned);
   if (!g) {
     unsigned k = hashname(key);
     g = fe_alloc(sizeof *g);
@@ -2829,7 +2834,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
         if (t.kind != T_STRING || *t.text != '"')
           fe_error(t.loc, "#line filename must be an ordinary string literal");
         size_t len = strlen(t.text);
-        char *decoded = fe_alloc(len), *w = decoded;
+        char *decoded = fe_spell_alloc(len), *w = decoded;
         for (const char *r = t.text + 1; *r != '"';) {
           bool numeric;
           uint32_t u = literal_char(&r, t, p->opt->gnu, UINT8_MAX, &numeric);
@@ -3495,7 +3500,7 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
         if (*slot) *slot = (*slot)->next;
       } else {
         const char *eq = strchr(s, '=');
-        from_string(p, eq ? join(join(fe_copy(s, (size_t)(eq-s)), " "), eq+1)
+        from_string(p, eq ? join(join(fe_spell_save(s, (size_t)(eq-s)), " "), eq+1)
                           : join(s, " 1"));
       }
     }
@@ -3507,7 +3512,7 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
     if (!f) resolve(p, path, s, false, false, INCLUDE_NO_ORIGIN, &found, &f);
     if (!f)
       fe_error((SrcLoc){path, 1, 1}, "cannot find forced include %s", s);
-    process(p, f, fe_read(f), found, &out, false, false);
+    process(p, f, NULL, found, &out, false, false);
   }
   process(p, path, input, INCLUDE_NO_ORIGIN, &out, true, false);
   while (p->free_blocks) {

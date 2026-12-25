@@ -3073,6 +3073,50 @@ static void eval_order_apter64(const uint64_t *operands, const uint64_t *succs,
   *cycles_out = iss.cyc + 1;
 }
 
+/* Reusable per-function scratch for AirVar dependency tracking across
+ * scheduling windows (eliminates per-window malloc/calloc/free cycles). */
+typedef struct {
+  unsigned *var_last;
+  uint64_t *var_readers;
+  unsigned *var_reader_head;
+  unsigned cap;
+  unsigned var_last_buf[64];
+  uint64_t var_readers_buf[64];
+  unsigned var_reader_head_buf[64];
+} SchedVarScratch;
+
+static void sched_var_scratch_init(SchedVarScratch *s) {
+  s->var_last = s->var_last_buf;
+  s->var_readers = s->var_readers_buf;
+  s->var_reader_head = s->var_reader_head_buf;
+  s->cap = 64;
+}
+
+static int sched_var_scratch_ensure(SchedVarScratch *s, unsigned nvars) {
+  if (nvars <= s->cap) return 1;
+  unsigned *nl = (unsigned *)malloc(nvars * sizeof *nl);
+  uint64_t *nr = (uint64_t *)malloc(nvars * sizeof *nr);
+  unsigned *nh = (unsigned *)malloc(nvars * sizeof *nh);
+  if (!nl || !nr || !nh) {
+    free(nl); free(nr); free(nh);
+    return 0;
+  }
+  if (s->var_last != s->var_last_buf) free(s->var_last);
+  if (s->var_readers != s->var_readers_buf) free(s->var_readers);
+  if (s->var_reader_head != s->var_reader_head_buf) free(s->var_reader_head);
+  s->var_last = nl;
+  s->var_readers = nr;
+  s->var_reader_head = nh;
+  s->cap = nvars;
+  return 1;
+}
+
+static void sched_var_scratch_free(SchedVarScratch *s) {
+  if (s->var_last != s->var_last_buf) free(s->var_last);
+  if (s->var_readers != s->var_readers_buf) free(s->var_readers);
+  if (s->var_reader_head != s->var_reader_head_buf) free(s->var_reader_head);
+}
+
 static int schedule_window_apter64(const AirFunction *f,
                                    const AirAllocation *alloc,
                                    const AirAaFacts *aa,
@@ -3080,6 +3124,7 @@ static int schedule_window_apter64(const AirFunction *f,
                                    unsigned win_hi, const AirSchedTarget *t,
                                    const unsigned *block_last_use,
                                    int bidirectional, int boost_exit,
+                                   SchedVarScratch *vs,
                                    unsigned *order_out, AirSchedStats *stats,
                                    unsigned *cycles_out) {
   unsigned n = win_hi - win_lo;
@@ -3107,6 +3152,7 @@ static int schedule_window_apter64(const AirFunction *f,
       (t->hazard_certs && block_idx < t->nhazard_certs)
           ? &t->hazard_certs[block_idx] : NULL;
 
+  unsigned min_v = f->nvars, max_v = 0;
   for (unsigned i = 0; i < n; i++) {
     unsigned gid = win_lo + i;
     const AirValue *v = &f->v[gid];
@@ -3115,6 +3161,11 @@ static int schedule_window_apter64(const AirFunction *f,
     top_ready_cyc[i] = bot_ready_cyc[i] = 0;
     init_rem[i] = 0;
     live_out[i] = 0;
+    if ((v->op == AIR_VGET || v->op == AIR_VSET) && f->nvars) {
+      unsigned vid = (unsigned)v->imm;
+      if (vid < min_v) min_v = vid;
+      if (vid >= max_v) max_v = vid + 1u;
+    }
     int live = !alloc || !alloc->last || alloc->last[gid] != 0;
     rc[i] = value_reg_class(v, live);
     unit[i] = (uint8_t)op_unit(v, t);
@@ -3125,23 +3176,15 @@ static int schedule_window_apter64(const AirFunction *f,
     }
   }
 
-  /* Zero heap alloc when nvars <= 64 and unique per-instruction ops <= 32. */
-  unsigned var_last_stack[64];
-  uint64_t var_readers_stack[64];
-  unsigned *var_last = var_last_stack;
-  uint64_t *var_readers = var_readers_stack;
-  if (f->nvars > 64) {
-    var_last = (unsigned *)malloc(f->nvars * sizeof *var_last);
-    var_readers = (uint64_t *)calloc(f->nvars, sizeof *var_readers);
-    if (!var_last || !var_readers) {
-      free(var_last);
-      free(var_readers);
-      return 0;
-    }
-  } else {
-    memset(var_readers_stack, 0, f->nvars * sizeof *var_readers_stack);
+  unsigned *var_last = NULL;
+  uint64_t *var_readers = NULL;
+  if (min_v < max_v) {
+    if (!sched_var_scratch_ensure(vs, f->nvars)) return 0;
+    var_last = vs->var_last;
+    var_readers = vs->var_readers;
+    memset(var_readers + min_v, 0, (max_v - min_v) * sizeof *var_readers);
+    for (unsigned v = min_v; v < max_v; v++) var_last[v] = SCHED_NONE;
   }
-  for (unsigned v = 0; v < f->nvars; v++) var_last[v] = SCHED_NONE;
 
   SchedOpBuf op_buf;
   op_buf_init(&op_buf);
@@ -3265,7 +3308,6 @@ static int schedule_window_apter64(const AirFunction *f,
 #undef APTER_ADD_EDGE
 
   op_buf_free(&op_buf);
-  if (f->nvars > 64) { free(var_last); free(var_readers); }
 
   unsigned max_path = 0;
   for (unsigned i = 0; i < n; i++) {
@@ -3680,6 +3722,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
                                unsigned win_hi, const AirSchedTarget *t,
                                const unsigned *block_last_use,
                                int bidirectional, int boost_exit,
+                               SchedVarScratch *vs,
                                unsigned *order_out, AirSchedStats *stats,
                                unsigned *cycles_out) {
   unsigned n = win_hi - win_lo;
@@ -3693,9 +3736,15 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       (t->hazard_certs && block_idx < t->nhazard_certs)
           ? &t->hazard_certs[block_idx] : NULL;
 
+  unsigned min_v = f->nvars, max_v = 0;
   for (unsigned i = 0; i < n; i++) {
     unsigned gid = win_lo + i;
     const AirValue *v = &f->v[gid];
+    if ((v->op == AIR_VGET || v->op == AIR_VSET) && f->nvars) {
+      unsigned vid = (unsigned)v->imm;
+      if (vid < min_v) min_v = vid;
+      if (vid >= max_v) max_v = vid + 1u;
+    }
     int live = !alloc || !alloc->last || alloc->last[gid] != 0;
     uint8_t lo = block_last_use[win_blk_off + i] > win_hi;
     nodes[i] = (SchedNode){
@@ -3706,16 +3755,16 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     };
   }
 
-  unsigned *var_last_set = NULL, *var_reader_head = NULL, *var_reader_next = NULL;
-  if (f->nvars) {
-    var_last_set = (unsigned *)malloc(f->nvars * sizeof *var_last_set);
-    var_reader_head = (unsigned *)malloc(f->nvars * sizeof *var_reader_head);
-    var_reader_next = (unsigned *)malloc(n * sizeof *var_reader_next);
-    if (!var_last_set || !var_reader_head || !var_reader_next) {
-      free(var_last_set); free(var_reader_head); free(var_reader_next);
-      return 0;
+  unsigned var_reader_next[SCHED_WINDOW_FULL];
+  unsigned *var_last_set = NULL, *var_reader_head = NULL;
+  if (min_v < max_v) {
+    if (!sched_var_scratch_ensure(vs, f->nvars)) return 0;
+    var_last_set = vs->var_last;
+    var_reader_head = vs->var_reader_head;
+    for (unsigned v = min_v; v < max_v; v++) {
+      var_last_set[v] = SCHED_NONE;
+      var_reader_head[v] = SCHED_NONE;
     }
-    for (unsigned v = 0; v < f->nvars; v++) { var_last_set[v] = SCHED_NONE; var_reader_head[v] = SCHED_NONE; }
     for (unsigned i = 0; i < n; i++) var_reader_next[i] = SCHED_NONE;
   }
 
@@ -3809,7 +3858,6 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       last_trap = i;
     }
   }
-  free(var_last_set); free(var_reader_head); free(var_reader_next);
   op_buf_free(&op_buf);
   if (!ok) {
     win_ops_free(&win_ops);
@@ -4091,6 +4139,8 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
   }
 
   AeGraph *eg_scratch = NULL;
+  SchedVarScratch var_scratch;
+  sched_var_scratch_init(&var_scratch);
   int ok = 1;
   unsigned compacted = 0;
   for (unsigned k = 0; k < f->nb; k++) {
@@ -4271,11 +4321,11 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
         if (wlen <= SCHED_APTER_MAX) {
           ok = schedule_window_apter64(f, alloc, aa, k, b->start + ws, b->start + we,
                                        tgt, last_use, bidir, boost_exit,
-                                       order, stats, cyc_ptr);
+                                       &var_scratch, order, stats, cyc_ptr);
         } else {
           ok = schedule_window_csr(f, alloc, aa, k, b->start + ws, b->start + we,
                                    tgt, last_use, bidir, boost_exit,
-                                   order, stats, cyc_ptr);
+                                   &var_scratch, order, stats, cyc_ptr);
         }
         /* A released edge is only kept when the final evaluated schedule is
          * strictly better than the one the conservative DAG would produce. */
@@ -4288,11 +4338,11 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
           if (wlen <= SCHED_APTER_MAX)
             ok = schedule_window_apter64(f, alloc, aa, k, b->start + ws, b->start + we,
                                          &base, last_use, bidir, boost_exit,
-                                         order_alt, NULL, &cyc_alt);
+                                         &var_scratch, order_alt, NULL, &cyc_alt);
           else
             ok = schedule_window_csr(f, alloc, aa, k, b->start + ws, b->start + we,
                                      &base, last_use, bidir, boost_exit,
-                                     order_alt, NULL, &cyc_alt);
+                                     &var_scratch, order_alt, NULL, &cyc_alt);
           if (ok && cyc_alt <= cyc)
             memcpy(order, order_alt, wlen * sizeof *order);
         }
@@ -4336,6 +4386,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
     if (alloc && alloc->last)
       memset(alloc->last + f->nv, 0, (size_t)compacted * sizeof *alloc->last);
   }
+  sched_var_scratch_free(&var_scratch);
   free(eg_scratch);
   if (in_loop != in_loop_buf) free(in_loop);
   if (old_to_new != old_to_new_buf) free(old_to_new);

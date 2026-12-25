@@ -136,7 +136,7 @@ static bool contextual_header(const Tokens *v, size_t bol) {
  * NUL-terminated bytes; reserve on demand, not proportional to huge comments.
  * A short synthetic input (e.g. ##) must not commit an entire page. */
 /* Single-byte ASCII tokens account for ~44% of all tokens; reuse immutable
-   2-byte strings in .rodata so they never touch SpellPool or memcpy. */
+   2-byte strings in .rodata so they never touch the spelling arena or memcpy. */
 #define FE_C4(x) {(char)(x),0},{(char)((x)+1),0},{(char)((x)+2),0},{(char)((x)+3),0}
 #define FE_C16(x) FE_C4(x),FE_C4((x)+4),FE_C4((x)+8),FE_C4((x)+12)
 static const char single_byte_text[128][2]={
@@ -145,21 +145,6 @@ static const char single_byte_text[128][2]={
 };
 #undef FE_C16
 #undef FE_C4
-
-typedef struct { char *next; size_t left, chunk; } SpellPool;
-static const char *save_spelling(SpellPool *pool,const char *s,size_t n) {
-  if(n==SIZE_MAX)fe_error((SrcLoc){0},"token too large");
-  size_t need=n+1;
-  if(pool->left<need) {
-    pool->left=need>pool->chunk?need:pool->chunk;
-    pool->next=malloc(pool->left);
-    if(!pool->next)fe_error((SrcLoc){0},"out of memory");
-  }
-  char *out=pool->next;
-  memcpy(out,s,n); out[n]=0;
-  pool->next+=need; pool->left-=need;
-  return out;
-}
 
 /* 1 = ASCII identifier-start [A-Za-z_], 2 = ASCII digit [0-9]. */
 static const unsigned char lex_char_tab[256] = {
@@ -181,7 +166,6 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
     if (est > (2u << 20)) est = 2u << 20;
     fe_reserve_tokens(&v, est);
   }
-  SpellPool spell={.chunk=s.length<2048?2*s.length:(s.length<16384?4096:32768)};
   const char *text=s.borrowed?s.borrowed:s.text;
   size_t next_line=s.count>1?s.off[1]:SIZE_MAX;
   size_t line_start=0;
@@ -292,7 +276,7 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
       if(stop!='.' && stop!='\'' && stop!='+' && stop!='-' && stop<128) {
         size_t len=(size_t)(q-p);
         Tok *t=fe_append_token(&v);
-        *t=(Tok){.kind=T_NUMBER,.text=len==1?single_byte_text[c]:save_spelling(&spell,p,len),
+        *t=(Tok){.kind=T_NUMBER,.text=len==1?single_byte_text[c]:fe_spell_save(p,len),
                  .loc=loc,.spaced=spaced};
         i+=len; spaced=false; continue;
       }
@@ -305,7 +289,7 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
       if(stop<128 && stop!='\\' && stop!='$' &&
          !(len<=2 && (stop=='\'' || stop=='"'))) {
         Tok *t=fe_append_token(&v);
-        *t=(Tok){.kind=T_IDENT,.text=len==1?single_byte_text[c]:save_spelling(&spell,p,len),
+        *t=(Tok){.kind=T_IDENT,.text=len==1?single_byte_text[c]:fe_spell_save(p,len),
                  .loc=loc,.spaced=spaced};
         i+=len; spaced=false; continue;
       }
@@ -322,7 +306,7 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
     }
     if(tk.kind==AIR_LEX_COMMENT) {
       if(tk.flags&AIR_LEX_F_UNTERMINATED)fe_error(loc,"unterminated block comment");
-      if(keep_comments) fe_push(&v,(Tok){.kind=T_COMMENT,.text=save_spelling(&spell,p,tk.len),.loc=loc,.spaced=spaced});
+      if(keep_comments) fe_push(&v,(Tok){.kind=T_COMMENT,.text=fe_spell_save(p,tk.len),.loc=loc,.spaced=spaced});
       /* C23 tokens other than block comments stop before a newline.
          For borrowed text, count those hidden newlines at the consumer. */
       if(s.borrowed && p[1]=='*'){
@@ -338,7 +322,7 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
       for (q=p+1; *q && *q!='\n' && *q!=closer; ++q) {}
       if (*q==closer && q!=p+1) {
         size_t len=(size_t)(q+1-p);
-        fe_push(&v,(Tok){.kind=T_HEADER,.text=save_spelling(&spell,p,len),.loc=loc,.spaced=spaced});
+        fe_push(&v,(Tok){.kind=T_HEADER,.text=fe_spell_save(p,len),.loc=loc,.spaced=spaced});
         i+=len; spaced=false; continue;
       }
     }
@@ -367,7 +351,7 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
     Tok *t=fe_append_token(&v);
     *t=(Tok){.kind=kind,.loc=loc,.spaced=spaced};
     if(extended)validate_name(t,p,len);
-    if(!t->text)t->text=len==1 && c<128 ? single_byte_text[c] : save_spelling(&spell,p,len);
+    if(!t->text)t->text=len==1 && c<128 ? single_byte_text[c] : fe_spell_save(p,len);
     i+=len; spaced=false;
   }
   free(s.text); free(s.off); return v;

@@ -54,6 +54,11 @@ typedef struct { int sec; uint64_t off; } CfiSite;
 typedef struct { int sec; uint64_t start, pad, align; unsigned fill; int code, explicit_fill; } AlignSite;
 typedef struct { int sec; uint64_t rel8, target; } ShortBranch;
 typedef struct { int sec, begin_sym, end_sym; } Span;
+typedef struct IasStrChunk {
+  struct IasStrChunk *next;
+  size_t used, cap;
+  char data[];
+} IasStrChunk;
 typedef struct {
   struct IasCfi *cfi;
   struct IasDwarfFile *files;
@@ -102,6 +107,8 @@ typedef struct {
   /* GNU property note state, accumulated from textual instructions only
      (machine-code .byte runs are data to the assembler, as they are to GAS). */
   uint32_t note_isa, note_feat;
+  IasStrChunk *str_chunks;
+  size_t str_next_cap;
   char *buf, *error;
   size_t bufcap, errcap;
   const char *file;
@@ -147,8 +154,25 @@ static size_t grow(As *a, size_t need, size_t old) {
     }                                                                          \
   } while (0)
 static char *dupstr(As *a, const char *s) {
-  size_t len = strlen(s)+1;
-  return memcpy(resize(a, NULL, len, 1), s, len);
+  size_t len = strlen(s) + 1;
+  IasStrChunk *c = a->str_chunks;
+  if (!c || len > c->cap - c->used) {
+    size_t cap = a->str_next_cap ? a->str_next_cap : 16384;
+    if (cap < len) cap = len;
+    if (cap > SIZE_MAX - sizeof(IasStrChunk))
+      die(a, -1, "assembly too large");
+    c = malloc(sizeof(IasStrChunk) + cap);
+    if (!c) die(a, -1, "out of memory");
+    c->next = a->str_chunks;
+    c->used = 0;
+    c->cap = cap;
+    a->str_chunks = c;
+    a->str_next_cap = cap < 131072 ? cap * 2 : 131072;
+  }
+  char *out = c->data + c->used;
+  memcpy(out, s, len);
+  c->used += len;
+  return out;
 }
 static uint32_t hashname(const char *p) {
   uint32_t h = 2166136261u;
@@ -2368,15 +2392,14 @@ int air_ias_assemble(FILE *in, FILE *out, const char *input_name,
     finish(a, out);
   }
   int status = a->status;
-  for (size_t i = 0; i < a->ns; i++) {
-    free((char *)a->sec[i].s.name);
+  for (size_t i = 0; i < a->ns; i++)
     free((void *)a->sec[i].s.data);
-  }
-  for (size_t i = 0; i < a->ny; i++)
-    free((char *)a->sym[i].s.name);
   ias_cfi_free(a->cfi);
-  for (size_t i = 0; i < a->nfiles; i++)
-    free((void *)a->files[i].path);
+  while (a->str_chunks) {
+    IasStrChunk *next = a->str_chunks->next;
+    free(a->str_chunks);
+    a->str_chunks = next;
+  }
   free(a->files);
   free(a->rows);
   free(a->debug_secs);

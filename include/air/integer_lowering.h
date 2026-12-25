@@ -514,16 +514,28 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
   w->nv=0;
   w->ncalls=0;
   w->ncall_args=0;
-  w->vcap=f->nv > 64 ? f->nv : 64;
-  w->v=malloc(w->vcap*sizeof *w->v);
+  w->v=NULL;
+  w->vcap=0;
   w->block=malloc(f->nb*sizeof *w->block);
   w->bcap=f->nb;
   w->vars=f->nvars ? malloc(f->nvars*sizeof *w->vars) : NULL;
   w->varcap=f->nvars;
-  unsigned ca=0, calls=0;
+  unsigned ca=0, calls=0, extra=0;
   int predicate_only_plan = 0;
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v = &f->v[i];
+    /* Pre-size w->v from legalization headroom during this existing scan so
+     * narrow_emit() avoids repeated geometric reallocs on narrow/div heavy IR. */
+    if (narrow_int(v->type)) extra += 1;
+    if (v->op == AIR_SDIV || v->op == AIR_SMOD ||
+        v->op == AIR_UDIV || v->op == AIR_UMOD) {
+      extra += 12;
+    } else if (v->op == AIR_ICMP || v->op == AIR_SAR ||
+               v->op == AIR_I2F || v->op == AIR_COPY || v->op == AIR_VSET) {
+      int ar = air_arity(v->op);
+      if (ar >= 1 && narrow_int(f->v[v->a].type)) extra += 1;
+      if (ar >= 2 && narrow_int(f->v[v->b].type)) extra += 1;
+    }
     if (!predicate_only_plan && v->op == AIR_ICMP &&
         (air_is_rem(f->v[v->a].op) || air_is_rem(f->v[v->b].op))) {
       AirLiteralArith lit;
@@ -537,6 +549,12 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
     }
     ca+=n; calls++;
   }
+  unsigned tail_extra = ca > AIR_MAX_VALUES - f->nb ? AIR_MAX_VALUES : ca + f->nb;
+  if (extra > AIR_MAX_VALUES - tail_extra) extra = AIR_MAX_VALUES;
+  else extra += tail_extra;
+  w->vcap = f->nv > AIR_MAX_VALUES - extra ? AIR_MAX_VALUES : f->nv + extra;
+  if (w->vcap < 64) w->vcap = 64;
+  w->v = malloc(w->vcap * sizeof *w->v);
   w->calls=calls ? malloc(calls*sizeof *w->calls) : NULL;
   w->call_args=ca ? malloc(ca*sizeof *w->call_args) : NULL;
   w->callcap=calls; w->call_argcap=ca;

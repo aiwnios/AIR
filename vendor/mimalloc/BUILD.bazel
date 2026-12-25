@@ -15,8 +15,6 @@ cc_library(
         "MI_STATIC_LIB",
         "MI_MALLOC_OVERRIDE=1",
         "MI_DEBUG=0",
-        "MI_DEFAULT_ALLOW_THP=0",
-        "MI_DEFAULT_ARENA_EAGER_COMMIT=0",
     ],
     target_compatible_with = ["@platforms//cpu:x86_64", "@platforms//os:linux"],
     visibility = ["//:__pkg__"],

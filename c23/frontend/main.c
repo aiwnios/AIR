@@ -986,7 +986,8 @@ int main(int argc,char **argv) {
     fe_reflect_start();
   }
 #endif
-  Tokens t=fe_pp(in,fe_read(in),&o);
+  /* Let fe_pp() read and immediately free the raw source buffer after lexing. */
+  Tokens t=fe_pp(in,NULL,&o);
   if (dep) {
     FILE *f=fe_open_output(depout ? depout : dep_only ? out : "-");
     fputs(target ? target : "input.o",f); fputc(':',f);
@@ -1019,6 +1020,10 @@ int main(int argc,char **argv) {
     fe_error((SrcLoc){0},"--air-distinct-unreachable requires source-native AIR (no LLVM/AIRBC serialization)");
   if(syntax)o.unused_const=-1; /* GCC diagnoses unused file objects when emitting. */
   Var *program=fe_parse(&t,&o);
+  /* Release the flat PP token stream at the parse->CIR boundary; AST nodes
+   * only reference spelling-arena strings and SrcLoc paths, never Tok slots. */
+  free(t.data);
+  t=(Tokens){0};
   if (fe_semantic_failed()) return 1;
   if (syntax) return 0;
   if(debug)cir_options.debug_input=in;

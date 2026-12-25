@@ -111,6 +111,8 @@ static inline uint32_t fe_name_hash(const char *s) {
 }
 void *fe_alloc(size_t bytes);
 char *fe_copy(const char *text,size_t bytes);
+extern char *fe_spell_cur, *fe_spell_end;
+char *fe_spell_alloc_slow(size_t bytes);
 char *fe_read(const char *filename);
 FILE *fe_open_output(const char *filename);
 Tok *fe_grow_tokens(Tokens *v);
@@ -124,6 +126,22 @@ void fe_strpush(Strs *v,const char *s);
 const char *fe_macro_path(const FeOptions *o,const char *path);
 const char *fe_source_basename(const char *path);
 _Noreturn void fe_error(SrcLoc loc,const char *fmt,...);
+static inline char *fe_spell_alloc(size_t bytes) {
+  if (!bytes) bytes = 1;
+  if ((size_t)(fe_spell_end - fe_spell_cur) >= bytes) {
+    char *out = fe_spell_cur;
+    fe_spell_cur += bytes;
+    return out;
+  }
+  return fe_spell_alloc_slow(bytes);
+}
+static inline const char *fe_spell_save(const char *text,size_t bytes) {
+  if (bytes == SIZE_MAX) fe_error((SrcLoc){0},"string too large");
+  char *out = fe_spell_alloc(bytes + 1);
+  if (bytes) memcpy(out,text,bytes);
+  out[bytes]=0;
+  return out;
+}
 /* For a fully parsed construct with a safe typed recovery, keep checking
    later source. The frontend must never emit after this diagnostic. */
 void fe_semantic_error(SrcLoc loc,const char *fmt,...);

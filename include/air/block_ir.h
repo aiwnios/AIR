@@ -1626,6 +1626,8 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
    * strictly valid, then unreachable-block cleanup drops the emptied arms. */
   if (f->npins || f->ncalls || !f->nv ||
       !(f->x64_opt_flags & AIR_X64_OPT_CFG_THREAD)) return;
+  AirValue out_buf[256];
+  AirValue *out_v = NULL;
   for (unsigned k = 0; k < f->nb; k++) {
     AirBlock *head = &f->block[k];
     if (head->exit != AIR_JNZ || k + 1 >= f->nb ||
@@ -1672,9 +1674,12 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
     if (!pure) continue;
 
     /* Total value count stays identical: (n1-1)+(n2-1)+2 == n1+n2.
-     * Copy back into caller's f->v buffer (which may be stack-allocated). */
-    AirValue *out_v = (AirValue *)malloc((size_t)f->nv * sizeof *out_v);
-    if (!out_v) break;
+     * Reuse one whole-function buffer across all folded diamonds. */
+    if (!out_v) {
+      out_v = f->nv <= 256 ? out_buf
+                           : (AirValue *)malloc((size_t)f->nv * sizeof *out_v);
+      if (!out_v) break;
+    }
     uint64_t slot = vset_no->imm;
     unsigned val_no_orig = vset_no->a, val_yes_orig = vset_yes->a;
     unsigned no_lo = no->start, yes_lo = yes->start, line = head->line;
@@ -1739,7 +1744,6 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
       }
     }
     memcpy(f->v, out_v, (size_t)cur * sizeof *out_v);
-    free(out_v);
     f->nv = cur;
     if (fall_tramp) {
       f->block[fall_k].exit = AIR_TRAP;
@@ -1752,6 +1756,7 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
     for (unsigned b = 0; b < f->nb; b++)
       air_liveness_block(f, a, &f->block[b]);
   }
+  if (out_v && out_v != out_buf) free(out_v);
 }
 
 /* Merge unconditional single-predecessor block edges (A -> B with pred[B] == 1)
@@ -1774,6 +1779,8 @@ static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a
   for (unsigned k = 0; k < f->nb; k++)
     if (f->block[k].exit == AIR_JMPI) return;
 
+  AirValue out_buf[256];
+  AirValue *out_v = NULL;
   for (unsigned round = 0; round < 4u; round++) {
     memset(pred, 0, f->nb * sizeof *pred);
     pred[0] = 1; /* Keep entry block 0 as a distinct root. */
@@ -1802,8 +1809,11 @@ static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a
     }
     if (src_k == UINT32_MAX) break;
 
-    AirValue *out_v = (AirValue *)malloc((size_t)f->nv * sizeof *out_v);
-    if (!out_v) break;
+    if (!out_v) {
+      out_v = f->nv <= 256 ? out_buf
+                           : (AirValue *)malloc((size_t)f->nv * sizeof *out_v);
+      if (!out_v) break;
+    }
 
     AirBlock *bt = &f->block[dst_k];
     unsigned dst_lo = bt->start, dst_hi = bt->end;
@@ -1882,11 +1892,11 @@ static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a
       }
     }
     memcpy(f->v, out_v, (size_t)cur * sizeof *out_v);
-    free(out_v);
     f->nv = cur;
     for (unsigned b = 0; b < f->nb; b++)
       air_liveness_block(f, a, &f->block[b]);
   }
+  if (out_v && out_v != out_buf) free(out_v);
 }
 
 static void air_merge_single_pred_blocks(AirFunction *f, AirAllocation *a,

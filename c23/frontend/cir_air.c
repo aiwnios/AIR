@@ -2454,14 +2454,14 @@ static void wasm_emit_body(RetainedWasmFn *u,AirWasmModule *wm,WasmDataLayout *w
     SrcLoc l=u->at;if(berr.line)l.line=berr.line;
     fe_error(l,"C23 to Wasm: %s: %s",u->name,berr.message?berr.message:"backend failure");
   }
-  AirReloc *object_relocs=NULL;
+  AirReloc *object_relocs = (object && brel.count)
+      ? malloc(brel.count * sizeof *object_relocs) : NULL;
+  if (object && brel.count && !object_relocs)
+    fe_error((SrcLoc){0},"C23 to Wasm: out of memory for object relocations");
   unsigned nobject_relocs=0;
   for(size_t r=0;r<brel.count;r++){
     AirReloc *rr=&brel.items[r];
     if(rr->kind==AIR_RELOC_WASM_FUNC&&object){
-      AirReloc *grown=realloc(object_relocs,(nobject_relocs+1)*sizeof *grown);
-      if(!grown)fe_error((SrcLoc){0},"C23 to Wasm: out of memory for object relocations");
-      object_relocs=grown;
       /* Record the final symbol-table index: undefined imports first, then
          the defined slots (3 is the frame allocator). */
       unsigned frame_sym=symbol(names,"__air_frame_cell",false);
@@ -2477,9 +2477,6 @@ static void wasm_emit_body(RetainedWasmFn *u,AirWasmModule *wm,WasmDataLayout *w
       continue;
     }
     if(object&&(rr->kind==AIR_RELOC_WASM_TABLE||rr->kind==AIR_RELOC_WASM_TYPE)){
-      AirReloc *grown=realloc(object_relocs,(nobject_relocs+1)*sizeof *grown);
-      if(!grown)fe_error((SrcLoc){0},"C23 to Wasm: out of memory for object relocations");
-      object_relocs=grown;
       unsigned target=rr->id;
       if(rr->kind==AIR_RELOC_WASM_TABLE){
         unsigned leading=nimports+(wasi?1u:0u);
@@ -2503,9 +2500,6 @@ static void wasm_emit_body(RetainedWasmFn *u,AirWasmModule *wm,WasmDataLayout *w
           fe_error((SrcLoc){0},"C23 to Wasm: cannot retain external data symbol '%s'",sym);
         di=(unsigned)idx-1u;
       }
-      AirReloc *grown=realloc(object_relocs,(nobject_relocs+1)*sizeof *grown);
-      if(!grown)fe_error((SrcLoc){0},"C23 to Wasm: out of memory for object relocations");
-      object_relocs=grown;
       object_relocs[nobject_relocs++]=(AirReloc){AIR_RELOC_WASM_MEMADDR,rr->site,
         di,rr->addend,rr->count};
       continue;

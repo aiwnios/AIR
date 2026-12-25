@@ -541,15 +541,27 @@ static uint32_t escape(const char **pp,SrcLoc at){
     }
     *pp=q;return val;
 }
-static void putbyte(unsigned char **buf,size_t *len,size_t *cap,unsigned val){
-    if(*len+1>=*cap){*cap*=2;unsigned char *grown=realloc(*buf,*cap);if(!grown)fe_error((SrcLoc){0},"out of memory");*buf=grown;}
+static void putbyte(unsigned char **buf,unsigned char *scratch,size_t *len,size_t *cap,unsigned val){
+    if(*len+1>=*cap){
+        size_t ncap=*cap*2;
+        unsigned char *grown;
+        if(*buf==scratch){
+            grown=malloc(ncap);
+            if(!grown)fe_error((SrcLoc){0},"out of memory");
+            if(*len)memcpy(grown,scratch,*len);
+        }else{
+            grown=realloc(*buf,ncap);
+            if(!grown)fe_error((SrcLoc){0},"out of memory");
+        }
+        *buf=grown;*cap=ncap;
+    }
     (*buf)[(*len)++]=(unsigned char)val;
 }
-static void utf8(unsigned char **buf,size_t *len,size_t *cap,uint32_t x){
+static void utf8(unsigned char **buf,unsigned char *scratch,size_t *len,size_t *cap,uint32_t x){
     unsigned n=x<128?1:x<2048?2:x<65536?3:4;
-    if(n==1){putbyte(buf,len,cap,x);return;}
-    putbyte(buf,len,cap,((0xffu<<(8-n))&255u)|(x>>(6*(n-1))));
-    while(--n)putbyte(buf,len,cap,128|((x>>(6*(n-1)))&63));
+    if(n==1){putbyte(buf,scratch,len,cap,x);return;}
+    putbyte(buf,scratch,len,cap,((0xffu<<(8-n))&255u)|(x>>(6*(n-1))));
+    while(--n)putbyte(buf,scratch,len,cap,128|((x>>(6*(n-1)))&63));
 }
 static unsigned encoding(Tok t,char delim){
     const char *q=strchr(t.text,delim);if(!q)fe_error(t.loc,"bad literal spelling");
@@ -568,8 +580,12 @@ static uint32_t source_char(const char **pp,SrcLoc at){
     *pp=(const char *)p;return c;
 }
 static Expr *literal(Parser *p,Tok t){
-    bool str=t.kind==T_STRING; char delim=str?'"':'\'';size_t cap=32,len=0;unsigned char *buf=malloc(cap);
-    if(!buf)fe_error(t.loc,"out of memory");
+    /* 32-byte inline scratch avoids heap allocs for all character literals
+       and packs short string literals directly into the spelling arena. */
+    bool str=t.kind==T_STRING; char delim=str?'"':'\'';
+    unsigned char scratch[32];
+    size_t cap=sizeof scratch,len=0;
+    unsigned char *buf=scratch;
     SrcLoc start=t.loc;unsigned enc=encoding(t,delim);
     /* Concatenation determines the encoding for all components, even an
        ordinary string preceding its first wide neighbor. */
@@ -588,9 +604,10 @@ static Expr *literal(Parser *p,Tok t){
         /* Consume the malformed sequence once. A typed empty recovery node
            lets parsing continue, but the error prevents all codegen. */
         while(p_peek(p).kind==T_STRING)p_next(p);
-        memset(buf,0,elem->size);
+        char *empty=fe_spell_alloc(elem->size);
+        memset(empty,0,elem->size);
         Expr *e=mk(X_STRING,array(elem,1),start,NULL,NULL);
-        e->str_bytes=(const char *)buf;e->len=elem->size;return e;
+        e->str_bytes=empty;e->len=elem->size;return e;
     }
     unsigned unit=elem->size;uint64_t v=0;
     bool utf8_char=!str&&enc==8;
@@ -604,24 +621,27 @@ static Expr *literal(Parser *p,Tok t){
             if(unicode&&(x>0x10ffff||(x>=0xd800&&x<=0xdfff))){
                 if(!utf8_char)fe_error(t.loc,"invalid Unicode scalar");
                 fe_semantic_error(t.loc,"invalid Unicode scalar in character literal");
-                free(buf);return integer(start,elem,0);
+                if(buf!=scratch)free(buf);
+                return integer(start,elem,0);
             }
             if(unit==1 && unicode){
                 if(utf8_char&&x>127){
                     fe_semantic_error(t.loc,"character not encodable in a single code unit");
-                    free(buf);return integer(start,elem,0);
+                    if(buf!=scratch)free(buf);
+                    return integer(start,elem,0);
                 }
-                size_t old=len;utf8(&buf,&len,&cap,x);
+                size_t old=len;utf8(&buf,scratch,&len,&cap,x);
                 for(size_t k=old;k<len;k++)v=(v<<8)|buf[k];
             }else{
                 if(unit==1&&x>255){
                     if(!utf8_char)fe_error(t.loc,"escape out of range for byte literal");
                     fe_semantic_error(t.loc,"%s escape sequence out of range",spelling[1]=='x'?"hex":"octal");
-                    free(buf);return integer(start,elem,0);
+                    if(buf!=scratch)free(buf);
+                    return integer(start,elem,0);
                 }
                 if(unit==2 && x>65535){if(!str||!unicode)fe_error(t.loc,"character does not fit one UTF-16 code unit");x-=0x10000;
-                    unsigned hi=0xd800+(x>>10);putbyte(&buf,&len,&cap,hi);putbyte(&buf,&len,&cap,hi>>8);x=0xdc00+(x&1023);}
-                for(unsigned j=0;j<unit;j++)putbyte(&buf,&len,&cap,x>>(j*8));
+                    unsigned hi=0xd800+(x>>10);putbyte(&buf,scratch,&len,&cap,hi);putbyte(&buf,scratch,&len,&cap,hi>>8);x=0xdc00+(x&1023);}
+                for(unsigned j=0;j<unit;j++)putbyte(&buf,scratch,&len,&cap,x>>(j*8));
                 v=unit==1?(v<<8)|(unsigned char)x:x;
             }
         }
@@ -629,7 +649,8 @@ static Expr *literal(Parser *p,Tok t){
         if(!str||p_peek(p).kind!=T_STRING)break;
         t=p_next(p);
     }
-    if(!str){free(buf);
+    if(!str){
+        if(buf!=scratch)free(buf);
         if(!len){
             fe_semantic_error(start,"empty character constant");
             return integer(start,enc?elem:sint(),0);
@@ -643,8 +664,16 @@ static Expr *literal(Parser *p,Tok t){
            obtained from plain char in this target's execution encoding. */
         if(!enc && len==1 && !elem->uns && (v&128))v|=~UINT64_C(255);
         return integer(start,enc?elem:sint(),v);}
-    for(unsigned j=0;j<unit;j++)putbyte(&buf,&len,&cap,0);
-    Expr *e=mk(X_STRING,array(elem,len/unit),start,NULL,NULL);e->str_bytes=(const char*)buf;e->len=len;return e;
+    for(unsigned j=0;j<unit;j++)putbyte(&buf,scratch,&len,&cap,0);
+    const char *final_bytes;
+    if(buf==scratch){
+        char *packed=fe_spell_alloc(len);
+        memcpy(packed,scratch,len);
+        final_bytes=packed;
+    }else{
+        final_bytes=(const char *)buf;
+    }
+    Expr *e=mk(X_STRING,array(elem,len/unit),start,NULL,NULL);e->str_bytes=final_bytes;e->len=len;return e;
 }
 static Expr *cast(Parser *p);
 static Expr *unary(Parser *p);

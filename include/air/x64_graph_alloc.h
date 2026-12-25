@@ -19,13 +19,27 @@
 #include "sort.h"
 #endif
 
-enum { X64G_EDGE_BUDGET = 1048576, X64G_MOVE_CAP = 16, X64G_SPLIT_DISTANCE = 128 };
+enum {
+  X64G_EDGE_BUDGET = 1048576,
+  X64G_MOVE_CAP = 16,
+  X64G_SPLIT_DISTANCE = 128,
+  X64G_ADJ_INLINE = 8,
+  X64G_MV_INLINE = 4
+};
+
+typedef struct X64GIntChunk {
+  struct X64GIntChunk *next;
+  unsigned used, cap;
+  int data[];
+} X64GIntChunk;
 
 typedef struct {
   int *adj;
   unsigned nadj, adjcap;
   int *mv;
-  unsigned nmv, mvcap;
+  unsigned nmv;
+  int adj_inline[X64G_ADJ_INLINE];
+  int mv_inline[X64G_MV_INLINE];
   uint64_t cost;
   unsigned id;        /* AIR value id */
   unsigned start, end; /* bounding live range, for spill-slot reuse */
@@ -48,12 +62,49 @@ typedef struct {
 typedef struct {
   X64GNode *n;
   unsigned len, cap;
+  X64GIntChunk *pool;
+  unsigned pool_next_cap;
 } X64GNodes;
 
 typedef struct {
   unsigned start, end;
   int node;
 } X64GSeg;
+
+/* Relocation-safe accessors: inline buffers carry no self-pointers so g->n
+ * can be realloc'd freely while low-degree nodes do zero heap allocations. */
+static inline int *x64g_adj_ptr(X64GNode *n) {
+  return n->adj ? n->adj : n->adj_inline;
+}
+static inline const int *x64g_adj_cptr(const X64GNode *n) {
+  return n->adj ? n->adj : n->adj_inline;
+}
+static inline int *x64g_mv_ptr(X64GNode *n) {
+  return n->mv ? n->mv : n->mv_inline;
+}
+static inline const int *x64g_mv_cptr(const X64GNode *n) {
+  return n->mv ? n->mv : n->mv_inline;
+}
+
+static int *x64g_pool_alloc(X64GNodes *g, unsigned count) {
+  X64GIntChunk *c = g->pool;
+  if (!c || count > c->cap - c->used) {
+    unsigned cap = g->pool_next_cap ? g->pool_next_cap : 4096;
+    if (cap < count) cap = count;
+    if (cap > (UINT_MAX - (unsigned)sizeof(X64GIntChunk)) / (unsigned)sizeof(int))
+      return NULL;
+    c = (X64GIntChunk *)malloc(sizeof(X64GIntChunk) + (size_t)cap * sizeof(int));
+    if (!c) return NULL;
+    c->next = g->pool;
+    c->used = 0;
+    c->cap = cap;
+    g->pool = c;
+    g->pool_next_cap = cap < 32768 ? cap * 2 : 32768;
+  }
+  int *out = c->data + c->used;
+  c->used += count;
+  return out;
+}
 
 static int x64g_nodes_add(X64GNodes *g, int cls) {
   if (g->len == g->cap) {
@@ -71,17 +122,30 @@ static int x64g_nodes_add(X64GNodes *g, int cls) {
 }
 
 static int x64g_adj_has(const X64GNode *n, int to) {
+  const int *adj = x64g_adj_cptr(n);
   for (unsigned i = 0; i < n->nadj; i++)
-    if (n->adj[i] == to) return 1;
+    if (adj[i] == to) return 1;
   return 0;
 }
 
-static int x64g_adj_add(X64GNode *n, int to) {
+static int x64g_adj_add(X64GNodes *g, X64GNode *n, int to) {
   /* Callers insert only new edges. No per-node forced-spill cutoff. */
-  if (n->nadj == n->adjcap) {
-    unsigned nc = n->adjcap ? n->adjcap * 2 : 8;
-    int *p = (int *)realloc(n->adj, (size_t)nc * sizeof *p);
+  if (!n->adj) {
+    if (n->nadj < X64G_ADJ_INLINE) {
+      n->adj_inline[n->nadj++] = to;
+      return 1;
+    }
+    unsigned nc = 24;
+    int *p = x64g_pool_alloc(g, nc);
     if (!p) return 0;
+    memcpy(p, n->adj_inline, X64G_ADJ_INLINE * sizeof *p);
+    n->adj = p;
+    n->adjcap = nc;
+  } else if (n->nadj == n->adjcap) {
+    unsigned nc = n->adjcap * 2;
+    int *p = x64g_pool_alloc(g, nc);
+    if (!p) return 0;
+    memcpy(p, n->adj, (size_t)n->nadj * sizeof *p);
     n->adj = p;
     n->adjcap = nc;
   }
@@ -92,32 +156,37 @@ static int x64g_adj_add(X64GNode *n, int to) {
 /* Drop one interference edge, if it is present. Used when an operand dies at
  * its instruction and the result may legitimately be written over it. */
 static void x64g_adj_del(X64GNode *n, int to) {
+  int *adj = x64g_adj_ptr(n);
   for (unsigned i = 0; i < n->nadj; i++)
-    if (n->adj[i] == to) {
-      n->adj[i] = n->adj[--n->nadj];
+    if (adj[i] == to) {
+      adj[i] = adj[--n->nadj];
       return;
     }
 }
 
-static void x64g_move_add(X64GNode *n, int to) {
+static void x64g_move_add(X64GNodes *g, X64GNode *n, int to) {
   if (to < 0 || n->nmv >= X64G_MOVE_CAP) return;
+  int *mv = x64g_mv_ptr(n);
   for (unsigned i = 0; i < n->nmv; i++)
-    if (n->mv[i] == to) return;
-  if (n->nmv == n->mvcap) {
-    unsigned nc = n->mvcap ? n->mvcap * 2 : 4;
-    if (nc > X64G_MOVE_CAP) nc = X64G_MOVE_CAP;
-    int *p = (int *)realloc(n->mv, (size_t)nc * sizeof *p);
+    if (mv[i] == to) return;
+  if (!n->mv) {
+    if (n->nmv < X64G_MV_INLINE) {
+      n->mv_inline[n->nmv++] = to;
+      return;
+    }
+    int *p = x64g_pool_alloc(g, X64G_MOVE_CAP);
     if (!p) return;
+    memcpy(p, n->mv_inline, X64G_MV_INLINE * sizeof *p);
     n->mv = p;
-    n->mvcap = nc;
   }
   n->mv[n->nmv++] = to;
 }
 
 static void x64g_nodes_dispose(X64GNodes *g) {
-  for (unsigned i = 0; i < g->len; i++) {
-    free(g->n[i].adj);
-    free(g->n[i].mv);
+  while (g->pool) {
+    X64GIntChunk *next = g->pool->next;
+    free(g->pool);
+    g->pool = next;
   }
   free(g->n);
   memset(g, 0, sizeof *g);
@@ -222,8 +291,8 @@ static int x64g_sweep(X64GNodes *g, X64GSeg *segs, unsigned nsegs) {
       /* One interval per original node, hence each overlap occurs once.
        * Bound the whole graph, not the degree of a long but cheap live
        * range. Decline transactionally rather than dropping a conflict. */
-      if (++edges > X64G_EDGE_BUDGET || !x64g_adj_add(nu, segs[a].node) ||
-          !x64g_adj_add(na, segs[s].node)) {
+      if (++edges > X64G_EDGE_BUDGET || !x64g_adj_add(g, nu, segs[a].node) ||
+          !x64g_adj_add(g, na, segs[s].node)) {
         ok = 0;
         goto cleanup;
       }
@@ -437,8 +506,9 @@ static int x64g_simplify(X64GGraph *gr, int *stack, unsigned *sp_out,
       state[v] = 2;
       stack[sp++] = v;
       X64GNode *n = &gr->g.n[v];
+      const int *adj = x64g_adj_cptr(n);
       for (unsigned j = 0; j < n->nadj; j++) {
-        int u = n->adj[j];
+        int u = adj[j];
         if (state[u] || gr->g.n[u].fixed) continue;
         unsigned ku = gr->g.n[u].cls ? (unsigned)gr->xnpal : (unsigned)gr->gnpal;
         if (--deg[u] + (unsigned)__builtin_popcount((unsigned)gr->g.n[u].forbid) < ku) {
@@ -481,8 +551,9 @@ static int x64g_simplify(X64GGraph *gr, int *stack, unsigned *sp_out,
     state[best] = 2;
     stack[sp++] = best;
     X64GNode *n = &gr->g.n[best];
+    const int *adj = x64g_adj_cptr(n);
     for (unsigned j = 0; j < n->nadj; j++) {
-      int u = n->adj[j];
+      int u = adj[j];
       if (!state[u] && !gr->g.n[u].fixed && deg[u]) {
         unsigned ku = gr->g.n[u].cls ? gr->xnpal : gr->gnpal;
         if (--deg[u] + (unsigned)__builtin_popcount(gr->g.n[u].forbid) < ku) {
@@ -506,8 +577,9 @@ static void x64g_select(X64GGraph *gr, const int *stack, unsigned sp) {
     int v = stack[si];
     X64GNode *n = &gr->g.n[v];
     unsigned used = n->forbid;
+    const int *adj = x64g_adj_cptr(n);
     for (unsigned j = 0; j < n->nadj; j++) {
-      int u = n->adj[j];
+      int u = adj[j];
       if (gr->g.n[u].color >= 0) used |= 1u << (unsigned)gr->g.n[u].color;
     }
     int pick = -1;
@@ -515,8 +587,9 @@ static void x64g_select(X64GGraph *gr, const int *stack, unsigned sp) {
     if (n->pref >= 0 && ((palmask >> n->pref) & 1) &&
         !(used & (1u << (unsigned)n->pref)))
       pick = n->pref;
+    const int *mv = x64g_mv_cptr(n);
     for (unsigned j = 0; pick < 0 && j < n->nmv; j++) {
-      int u = n->mv[j];
+      int u = mv[j];
       while(gr->g.n[u].alias>=0)u=gr->g.n[u].alias;
       int c = gr->g.n[u].color;
       /* A hint may name a register outside the palette (a promoted variable
@@ -562,7 +635,7 @@ static int x64g_coalesce(X64GGraph *gr) {
   if (!seen) return 0;
   for (unsigned i = 0; i < g->len; i++)
     for (unsigned j = 0; j < g->n[i].nmv; j++) {
-      int x = x64g_root(g, (int)i), y = x64g_root(g, g->n[i].mv[j]);
+      int x = x64g_root(g, (int)i), y = x64g_root(g, x64g_mv_cptr(&g->n[i])[j]);
       if (x == y) continue;
       if (g->n[x].nadj < g->n[y].nadj) {
         int t = x;
@@ -578,8 +651,9 @@ static int x64g_coalesce(X64GGraph *gr) {
       unsigned high = 0;
       for (int z = 0; z < 2 && high < k; z++) {
         X64GNode *v = z ? b : a;
+        const int *vadj = x64g_adj_cptr(v);
         for (unsigned e = 0; e < v->nadj && high < k; e++) {
-          int nb = v->adj[e];
+          int nb = vadj[e];
           if (seen[nb] == stamp) continue;
           seen[nb] = stamp;
           X64GNode *u = &g->n[nb];
@@ -587,13 +661,15 @@ static int x64g_coalesce(X64GGraph *gr) {
         }
       }
       if (high >= k) continue;
-      for (unsigned e = 0; e < a->nadj; e++) seen[a->adj[e]] = stamp + 1;
+      const int *aadj = x64g_adj_cptr(a);
+      for (unsigned e = 0; e < a->nadj; e++) seen[aadj[e]] = stamp + 1;
+      const int *badj = x64g_adj_cptr(b);
       for (unsigned e = 0; e < b->nadj; e++) {
-        int nb = b->adj[e];
+        int nb = badj[e];
         X64GNode *u = &g->n[nb];
         x64g_adj_del(u, y);
         if (seen[nb] != stamp + 1) {
-          if (!x64g_adj_add(u, x) || !x64g_adj_add(a, nb)) {
+          if (!x64g_adj_add(g, u, x) || !x64g_adj_add(g, a, nb)) {
             free(seen);
             return 0;
           }
@@ -608,7 +684,8 @@ static int x64g_coalesce(X64GGraph *gr) {
       a->cost += b->cost;
       a->split_call = -1; /* A union may contain distinct call boundaries. */
       if (a->pref < 0) a->pref = b->pref;
-      for (unsigned e = 0; e < b->nmv; e++) x64g_move_add(a, b->mv[e]);
+      const int *bmv = x64g_mv_cptr(b);
+      for (unsigned e = 0; e < b->nmv; e++) x64g_move_add(g, a, bmv[e]);
     }
   free(seen);
   return 1;
@@ -701,8 +778,8 @@ static int x64g_run(X64GGraph *gr) {
     if (v->op == AIR_COPY) {
       int src = gr->node_of_value[v->a];
       if (src >= 0 && gr->g.n[src].cls == gr->g.n[id].cls) {
-        x64g_move_add(&gr->g.n[id], src);
-        x64g_move_add(&gr->g.n[src], id);
+        x64g_move_add(&gr->g, &gr->g.n[id], src);
+        x64g_move_add(&gr->g, &gr->g.n[src], id);
       }
     }
   }
@@ -734,8 +811,8 @@ static int x64g_run(X64GGraph *gr) {
       if (c->end != i + 1 || c->cls != gr->g.n[id].cls) continue;
       x64g_adj_del(&gr->g.n[id], cid);
       x64g_adj_del(c, id);
-      x64g_move_add(&gr->g.n[id], cid);
-      x64g_move_add(c, id);
+      x64g_move_add(&gr->g, &gr->g.n[id], cid);
+      x64g_move_add(&gr->g, c, id);
     }
   }
 
@@ -864,9 +941,10 @@ static int x64g_run(X64GGraph *gr) {
         air_is_float_type(f->vars[v->imm].type) || gr->g.n[id].fixed)
       continue;
     X64GNode *n = &gr->g.n[id];
+    const int *adj = x64g_adj_cptr(n);
     int legal = 1;
     for (unsigned e = 0; e < n->nadj; e++) {
-      X64GNode *u = &gr->g.n[n->adj[e]];
+      X64GNode *u = &gr->g.n[adj[e]];
       if (u->fixed && u->color == home) legal = 0;
     }
     if (legal) {
@@ -941,8 +1019,9 @@ static int x64g_run(X64GGraph *gr) {
     X64GNode *n = &gr->g.n[i];
     if (!n->spilled || n->alias >= 0 || n->uses < 3 || n->split_call < 0) continue;
     unsigned avail = (n->cls ? xm : gm) & ~(n->hard | 1u);
+    const int *adj = x64g_adj_cptr(n);
     for (unsigned e = 0; e < n->nadj && avail; e++) {
-      int c = gr->g.n[n->adj[e]].color;
+      int c = gr->g.n[adj[e]].color;
       if (c >= 0) avail &= ~(1u << c);
     }
     if (avail) {

@@ -118,8 +118,7 @@ if(AIR_USE_MIMALLOC)
   target_include_directories(aircc_host_allocator PRIVATE "${AIR_MIMALLOC_SOURCE}/include")
   target_compile_features(aircc_host_allocator PRIVATE c_std_11)
   target_compile_definitions(aircc_host_allocator PRIVATE
-    MI_STATIC_LIB MI_MALLOC_OVERRIDE=1 MI_DEBUG=0
-    MI_DEFAULT_ALLOW_THP=0 MI_DEFAULT_ARENA_EAGER_COMMIT=0)
+    MI_STATIC_LIB MI_MALLOC_OVERRIDE=1 MI_DEBUG=0)
   set_target_properties(aircc_host_allocator PROPERTIES POSITION_INDEPENDENT_CODE ON)
   foreach(host_tool IN ITEMS aircc airc23-fe airfmt)
     target_sources(${host_tool} PRIVATE $<TARGET_OBJECTS:aircc_host_allocator>)
