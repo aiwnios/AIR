@@ -131,6 +131,12 @@ def wrapper(conf_path, args):
         flags.insert(0, "-fno-integrated-as")
     command = [conf["cc"], *flags]
     env = os.environ.copy()
+    # Audited builds deliberately require a separately executed, hashed
+    # airc23-fe and consumption of its direct assembly output. Normal
+    # single-TU AIRcc can use the embedded frontend; request the observable
+    # subprocess route rather than weakening the provenance check.
+    if conf["trace"]:
+        env["AIRCC_NO_INPROC"] = "1"
     r = {
         "cwd": os.getcwd(),
         "argv": command,

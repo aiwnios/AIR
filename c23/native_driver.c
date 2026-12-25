@@ -859,7 +859,10 @@ static int run_capture(const Options *o, const Args *cmd, char **diagnostic) {
     *diagnostic=NULL;
     if (o->dry || o->verbose) print_command(cmd);
     if (o->dry) return 0;
-    const char *log=joinpath(tempdir,"child-stderr.log");
+    /* The default single-TU route can reach this external frontend before
+       any other scratch path exists (e.g. -v or AIRCC_NO_INPROC). Lazily
+       create the directory and register the diagnostic file for cleanup. */
+    const char *log=scratch_path("child-stderr",".log");
     int fd=open(log,O_WRONLY|O_CREAT|O_TRUNC,0600);
     if (fd<0) error("cannot create diagnostic capture",strerror(errno));
     pid_t pid=fork();

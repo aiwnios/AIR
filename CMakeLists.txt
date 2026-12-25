@@ -377,6 +377,10 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_driver COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/c23/native_driver_test.py" "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+      add_test(NAME air_c23_native_capture COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_capture.py" "$<TARGET_FILE:aircc>")
+    endif()
     add_test(NAME air_c23_march_native COMMAND "${CMAKE_CURRENT_BINARY_DIR}/aircc"
       -march=native -fsyntax-only "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/march_smoke.c")
     add_test(NAME air_c23_march_unknown COMMAND "${CMAKE_CURRENT_BINARY_DIR}/aircc"
