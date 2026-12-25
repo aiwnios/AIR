@@ -1219,15 +1219,20 @@ int main(int argc,char **argv) {
                          o.target==FE_TARGET_X86_64;
   module.native_byte_loops=native_byte_loops;
   {
-    static int env_inited = 0, no_direct_scalar = 0, mem_origin_census = 0;
+    static int env_inited = 0, no_direct_scalar = 0, mem_origin_census = 0, direct_locals = 0;
     if(!env_inited){
       const char *e1=getenv("AIR_NO_DIRECT_SCALAR");
       const char *e2=getenv("AIR_MEM_ORIGIN_CENSUS");
+      const char *e3=getenv("AIR_EXPERIMENTAL_DIRECT_LOCALS");
       no_direct_scalar=(e1&&*e1&&strcmp(e1,"0")!=0)?1:0;
       mem_origin_census=(e2&&*e2&&strcmp(e2,"0")!=0)?1:0;
+      direct_locals=(e3&&*e3&&strcmp(e3,"0")!=0)?1:0;
       env_inited=1;
     }
     module.direct_scalar_params=(opt_tier>=1&&!debug&&!no_direct_scalar);
+    /* Keep local binding a shared source opt-in, independent of the output
+       backend, using the same proven scalar parameter policy. */
+    module.direct_scalar_locals=module.direct_scalar_params&&direct_locals;
     module.mem_origin_census=(mem_origin_census!=0);
   }
   fe_lower_cir(&module,program);

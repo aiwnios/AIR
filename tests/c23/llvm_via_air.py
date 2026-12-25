@@ -136,11 +136,11 @@ negative = {
     # The retired direct exporter accepted i128. Successful
     # fallback would violate the pilot's explicit ABI scope.
     "indirect_aggregate_tail": ("struct A{int a;}; int f(int (*p)(int,...),int x){struct A a={4};return p(x,a);}", True),
-    "int128": ("__int128 f(__int128 x){return x+1;}", True),
+    "int128_variadic": ("extern int g(int,...); int f(__int128 x){return g(1,x);}", True),
     "unprototyped": ("int f(int (*p)()){return p(2);}", False),
-    "aggregate": ("struct S{int x;}; struct S f(struct S x){return x;}", False),
+    "aggregate": ("union S{void*p;long i;}; union S f(union S x){return x;}", False),
     "long_double": ("long double f(long double x){return x+1.0L;}", False),
-    "vector": ("typedef int V __attribute__((vector_size(16))); V f(V x){return x;}", False),
+    "vector": ("typedef int V __attribute__((vector_size(16))); V f(V x){return x+x;}", False),
     "tls": ("_Thread_local int x; int *f(void){return &x;}", False),
     "asm": ('int f(int x){asm volatile("nop" : "+r"(x));return x;}', False),
     "ms_abi": ("__attribute__((ms_abi)) int f(int x){return x;}", False),

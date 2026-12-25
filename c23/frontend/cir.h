@@ -207,7 +207,7 @@ typedef struct {
   bool inline_residency;
   bool has_escape_facts; /* true when CIR_LOCAL.subop carries AST escape classification */
   unsigned early_source_assumes; /* native source-only branch proofs */
-  const unsigned char *llvm_shapes; /* source result, then logical params; opt-in side facts */
+  const uint32_t *llvm_shapes; /* source result, then logical params; opt-in side facts */
 } CirFn;
 
 typedef struct {
@@ -247,13 +247,13 @@ typedef struct {
   const CirType *params;
   size_t nparams;
   bool variadic, returns_twice; /* exact source attribute or checked hosted setjmp ABI */
-  const unsigned char *llvm_shapes; /* result followed by params */
+  const uint32_t *llvm_shapes; /* result followed by params */
 } CirLLVMPrototype;
 /* Source-only ordinary function inlining policy for the opt-in AIR LLVM
  * module. Not part of C calling convention, and never serialized. */
 enum { CIR_LLVM_INLINE_ALWAYS=1, CIR_LLVM_INLINE_NEVER=2 };
 typedef struct { const char *name; unsigned policy; } CirLLVMInlineAttr;
-typedef struct { const unsigned char *shapes; size_t count; } CirLLVMCallShape;
+typedef struct { const uint32_t *shapes; size_t count; } CirLLVMCallShape;
 typedef enum { CIR_BYTES_UNKNOWN, CIR_BYTES_LITTLE, CIR_BYTES_BIG } CirByteOrder;
 typedef struct {
   CirFn **fns;
@@ -295,6 +295,7 @@ typedef struct {
   bool inline_residency; /* native callback home policies */
   bool direct_scalar_params; /* d.txt P1: bind read-only scalar params directly */
   bool mem_origin_census; /* d.txt P0: print declaration-level origin census */
+  bool direct_scalar_locals; /* experimental shared entry-prefix read-only locals */
 } CirModule;
 
 typedef enum {
@@ -369,8 +370,8 @@ CirFn *cir_function(CirModule *m, const char *name, CirType result,
                     const CirType *params, size_t nparams, bool internal, bool variadic);
 CirId cir_block(CirFn *fn);
 enum { CIR_LLVM_SHAPE_NONE, CIR_LLVM_SHAPE_PAIR, CIR_LLVM_SHAPE_I64_I32, CIR_LLVM_SHAPE_PTR_I32 };
-unsigned char cir_llvm_shape(const Type *t);
-uint32_t cir_llvm_call_shapes(CirModule *m,const unsigned char *shapes,size_t n);
+uint32_t cir_llvm_shape(const Type *t);
+uint32_t cir_llvm_call_shapes(CirModule *m,const uint32_t *shapes,size_t n);
 CirCall *cir_call_alloc(size_t nargs, size_t nfixed, bool with_types);
 /* LTO word signature from lowered types (0 when a type has no exact code). */
 unsigned cir_lto_word_signature(CirType ret, const CirType *args, size_t nargs);

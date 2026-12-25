@@ -77,7 +77,7 @@ static const char *prototype_types(CirLLVMPrototype *p,const Var *v,bool hosted)
   if(t->base->address_space)return "has an unsupported function result address space";
   for(const Var *v=t->params;v;v=v->next)
     if(++p->nparams>LLVM_SOURCE_ARGS)return "exceeds the LLVM argument count limit";
-  unsigned char *shape=fe_alloc(p->nparams+1);p->llvm_shapes=shape;
+  uint32_t *shape=fe_alloc((p->nparams+1)*sizeof *shape);p->llvm_shapes=shape;
   shape[0]=cir_llvm_shape(t->base);
   if(!p->nparams)return known?"unsupported hosted setjmp prototype":NULL;
   CirType *params=fe_alloc(p->nparams*sizeof *params);p->params=params;

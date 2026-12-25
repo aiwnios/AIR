@@ -80,6 +80,8 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     if(f->v[i].op==AIR_C_REG_GUARD)
       return air_compile_fail(error,"semantic C register guard requires typed LLVM lowering",
                               (unsigned)f->v[i].line);
+    if (air_is_i128_semantic(f->v[i].op))
+      return air_compile_fail(error,"semantic i128 requires typed LLVM lowering",(unsigned)f->v[i].line);
     if (air_is_f80_semantic(f->v[i].op))
       return air_compile_fail(error,"semantic F80 requires typed LLVM lowering",(unsigned)f->v[i].line);
     if (f->v[i].op==AIR_VA_ARG || f->v[i].op==AIR_VA_COPY || f->v[i].op==AIR_VA_END)

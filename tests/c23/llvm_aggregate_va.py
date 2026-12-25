@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix="air-aggregate-va-") as work:
         run(cc,obj,str(named_peer),"-o",exe)
         run(exe)
     rejected=(
-        "struct S{int a,b;}; struct S by_value(struct S x){return x;}",
+        "union S{void*p;long i;}; union S by_value(union S x){return x;}",
         "extern void target(int,...); void f(void){struct S{_Alignas(32) int a;} x={1}; target(0,x);}",
         "extern void target(int,...); void f(void){typedef float V __attribute__((vector_size(16)));"
         " struct S{V x;} s={{1,2,3,4}}; target(0,s);}",

@@ -1,5 +1,7 @@
 #include "cir.h"
 #include "air/scalar_storage.h"
+#include "air/llvm_emit.h"
+#include "air/small_copy.h"
 #include "air/x64_bmi.h"
 #include <limits.h>
 #include <stdlib.h>
@@ -90,7 +92,7 @@ static size_t first_block_capacity(CirId block,CirOp first){
 /* Narrow exact source coercions, not inferred from CirType. Two ordinary
  * named fields at offsets 0/8; no bitfields, nested/packed/qualified layouts.
  * Size/alignment/class are rechecked at the LLVM adapter boundary. */
-unsigned char cir_llvm_shape(const Type *t) {
+static unsigned old_llvm_shape(const Type *t) {
   if(!t||t->kind!=TY_STRUCT||t->incomplete||t->size!=16||t->align!=8||
      t->is_volatile||t->is_atomic||t->address_space||t->transparent_union||
      (t->tag_attrs&&t->tag_attrs->packed))return CIR_LLVM_SHAPE_NONE;
@@ -109,9 +111,184 @@ unsigned char cir_llvm_shape(const Type *t) {
   if(x->kind==TY_PTR&&x->size==8&&x->align==8&&y32)return CIR_LLVM_SHAPE_PTR_I32;
   return CIR_LLVM_SHAPE_NONE;
 }
-uint32_t cir_llvm_call_shapes(CirModule *m,const unsigned char *shapes,size_t n) {
+/* Only source-proven plain storage may enter this transport. Memory-class
+ * aggregates may contain nested ordinary arrays/records. */
+static bool llvm_plain_storage(const Type *t,unsigned depth){
+  if(!t||depth>32||t->incomplete||t->is_volatile||t->is_atomic||t->address_space||
+     t->transparent_union||!t->size||!t->align||t->align>16)return false;
+  switch(t->kind){
+  case TY_INT:case TY_ENUM:case TY_BOOL:return t->size<=8;
+  case TY_PTR:return t->size==8;
+  case TY_FLOAT:return t->bits==32||t->bits==64;
+  case TY_ARRAY:return t->count&&llvm_plain_storage(t->base,depth+1);
+  case TY_STRUCT:case TY_UNION:
+    for(const Field *f=t->fields;f;f=f->next){
+      if(f->pending.bit||f->bit_width||f->bit_offset||!llvm_plain_storage(f->type,depth+1))return false;
+    }return t->fields!=NULL;
+  case TY_VECTOR:return t->size==16&&llvm_plain_storage(t->base,depth+1);
+  default:return false;
+  }
+}
+static unsigned llvm_vector_piece(const Type *t){
+  if(t->kind!=TY_VECTOR||t->size!=16||!t->base)return 0;
+  if(t->base->kind==TY_FLOAT)return t->base->bits==32?AIR_LC_V4F32:t->base->bits==64?AIR_LC_V2F64:0;
+  if(t->base->kind!=TY_INT)return 0;
+  switch(t->base->size){case 1:return AIR_LC_V16I8;case 2:return AIR_LC_V8I16;
+    case 4:return AIR_LC_V4I32;case 8:return AIR_LC_V2I64;default:return 0;}
+}
+/* A source lane is described before choosing an LLVM ABI coercion. Keep
+ * the first exact leaf, number of leaves and occupied bytes; padding is
+ * never mistaken for a second register. Union branches are examined
+ * independently and admitted only if all alternatives fit the coercion. */
+typedef struct {unsigned first,first_off,count,nfloat,last;bool opaque;} LlvmShapeLane;
+static bool llvm_shape_add(LlvmShapeLane lanes[2],unsigned off,unsigned piece){
+  if(piece==AIR_LC_V2F32)return llvm_shape_add(lanes,off,AIR_LC_FLOAT)&&llvm_shape_add(lanes,off+4,AIR_LC_FLOAT);
+  unsigned n=air_lc_piece_size(piece),j=off/8,a=off%8;
+  if(!piece||piece>=AIR_LC_V16I8||j>1||a+n>8)return false;
+  LlvmShapeLane *l=lanes+j;
+  if(l->count&&a<l->last)return false;
+  if(!l->count){l->first=piece;l->first_off=a;}
+  l->count++;l->nfloat+=piece==AIR_LC_FLOAT||piece==AIR_LC_DOUBLE;l->last=a+n;return true;
+}
+static unsigned llvm_shape_piece(const LlvmShapeLane *l,unsigned cls,unsigned width){
+  if(!cls)return l->count?UINT_MAX:0;
+  if(!l->count||!width||width>8||l->last>width)return UINT_MAX;
+  if(cls==AIR_ABI_SSE){
+    if(l->nfloat!=l->count||l->first_off)return UINT_MAX;
+    if(l->count==1)return l->first;
+    if(l->count==2&&l->first==AIR_LC_FLOAT&&l->last==8)return AIR_LC_V2F32;
+    return UINT_MAX;
+  }
+  if(cls!=AIR_ABI_INTEGER)return UINT_MAX;
+  if(l->count==1&&!l->first_off&&!l->opaque&&l->first<=AIR_LC_PTR)return l->first;
+  return width;
+}
+static bool llvm_shape_scan(const Type *t,unsigned off,LlvmShapeLane lanes[2],unsigned depth);
+/* Native source classification proves merged SysV classes; this helper
+ * additionally proves the exact observable lane widths. Ambiguous pointer
+ * reinterpretation and union SSE alternatives where the selected source
+ * layout discards live high bits remain outside the profile. */
+static bool llvm_union_pieces(const Type *t,unsigned pieces[2],unsigned *opaque,unsigned depth){
+  CirType ct=cir_type(t);
+  if(!ct.abi||ct.abi==AIR_ABI_SSE128||ct.flags||t->size>16||depth>32||
+     (t->tag_attrs&&t->tag_attrs->packed))return false;
+  const Field *selected=NULL;
+  for(const Field *f=t->fields;f;f=f->next){
+    if(!f->name||f->offset||f->type->size>t->size||f->pending.packed||f->pending.bit||f->bit_width||f->bit_offset)return false;
+    if(!selected||f->type->align>selected->type->align||
+       (f->type->align==selected->type->align&&f->type->size>selected->type->size))selected=f;
+  }
+  if(!selected)return false;
+  unsigned same[2]={0},chosen[2]={0},maxsize[2]={0},seen[2]={0},pointer[2]={0},nonptr[2]={0};
+  for(const Field *f=t->fields;f;f=f->next){
+    LlvmShapeLane alt[2]={{0}};
+    if(!llvm_shape_scan(f->type,0,alt,depth+1))return false;
+    for(unsigned j=0;j<2;j++){
+      unsigned cls=(ct.abi>>(j*2))&3;
+      if(!alt[j].count)continue; /* Alternative has no live bytes in this lane. */
+      if(!cls||f->type->size<=j*8)return false;
+      unsigned w=f->type->size-j*8;if(w>8)w=8;
+      unsigned own=alt[j].count==alt[j].nfloat?AIR_ABI_SSE:AIR_ABI_INTEGER;
+      unsigned piece=llvm_shape_piece(alt+j,own,w);
+      if(!piece||piece==UINT_MAX)return false;
+      if(!seen[j]++)same[j]=piece;else if(same[j]!=piece)same[j]=UINT_MAX;
+      unsigned sz=air_lc_piece_size(piece);if(sz>maxsize[j])maxsize[j]=sz;
+      pointer[j]+=piece==AIR_LC_PTR;nonptr[j]+=piece!=AIR_LC_PTR;
+      if(f==selected){
+        chosen[j]=piece;
+        if(opaque&&(alt[j].count>1||alt[j].opaque))*opaque|=1u<<j;
+      }
+    }
+  }
+  for(unsigned j=0;j<2;j++){
+    unsigned cls=(ct.abi>>(j*2))&3;
+    if(!cls){pieces[j]=0;continue;}
+    if(!chosen[j]||!seen[j]||(pointer[j]&&nonptr[j]))return false;
+    if(cls==AIR_ABI_INTEGER){
+      unsigned w=t->size-j*8;if(w>8)w=8;
+      if(same[j]!=UINT_MAX&&same[j]&&same[j]<=AIR_LC_PTR)pieces[j]=same[j];
+      else if(!pointer[j])pieces[j]=w;
+      else return false;
+    }else if(cls==AIR_ABI_SSE){
+      if(!chosen[j]||chosen[j]<AIR_LC_FLOAT||air_lc_piece_size(chosen[j])<maxsize[j])return false;
+      /* Compilers agree on full-width double vs paired float alternatives
+       * when the maximum-alignment member proves the selected type. */
+      if(same[j]==UINT_MAX&&chosen[j]!=AIR_LC_DOUBLE&&chosen[j]!=AIR_LC_V2F32)return false;
+      pieces[j]=chosen[j];
+    }else return false;
+  }
+  return true;
+}
+static bool llvm_shape_scan(const Type *t,unsigned off,LlvmShapeLane lanes[2],unsigned depth){
+  if(depth>32||!t->size||t->size>16||off>16-t->size||!t->align||off%t->align)return false;
+  if(t->kind==TY_STRUCT){
+    if(t->tag_attrs&&t->tag_attrs->packed)return false;
+    for(const Field *f=t->fields;f;f=f->next){
+      if(!f->name||f->pending.packed||f->pending.bit||f->bit_width||f->bit_offset||
+         f->offset>t->size||f->type->size>t->size-f->offset||
+         !llvm_shape_scan(f->type,off+f->offset,lanes,depth+1))return false;
+    }return true;
+  }
+  if(t->kind==TY_ARRAY){
+    if(!t->base||!t->base->size||t->count>16/t->base->size||t->size!=t->count*t->base->size)return false;
+    for(unsigned j=0;j<t->count;j++)if(!llvm_shape_scan(t->base,off+j*t->base->size,lanes,depth+1))return false;
+    return true;
+  }
+  if(t->kind==TY_UNION){
+    unsigned p[2],opaque=0;if(!llvm_union_pieces(t,p,&opaque,depth+1))return false;
+    for(unsigned j=0;j<2;j++)if(p[j]){
+      if(!llvm_shape_add(lanes,off+j*8,p[j]))return false;
+      /* A composite selected union member is not one narrow scalar leaf.
+       * Preserve the complete enclosing INTEGER eightbyte span, including
+       * any trailing padding, rather than invent a narrower LLVM type. */
+      if((opaque&(1u<<j))&&p[j]<=8)lanes[(off+j*8)/8].opaque=true;
+    }
+    return true;
+  }
+  unsigned piece=0;
+  if(t->kind==TY_PTR)piece=AIR_LC_PTR;
+  else if(t->kind==TY_FLOAT)piece=t->bits==32?AIR_LC_FLOAT:t->bits==64?AIR_LC_DOUBLE:0;
+  else if(t->kind==TY_BOOL)piece=1;
+  else if((t->kind==TY_INT||t->kind==TY_ENUM)&&t->bits==8*t->size&&t->size<=8)piece=t->size;
+  return piece&&llvm_shape_add(lanes,off,piece);
+}
+static const Type *llvm_sseup_leaf(const Type *t){
+  for(unsigned depth=0;depth<32;depth++){
+    if(t->kind==TY_VECTOR)return t;
+    if(t->kind==TY_STRUCT&&t->fields&&!t->fields->next&&!t->fields->offset&&
+       t->fields->type->size==t->size&&!(t->tag_attrs&&t->tag_attrs->packed))t=t->fields->type;
+    else if(t->kind==TY_ARRAY&&t->count==1&&t->base->size==t->size)t=t->base;
+    else return NULL;
+  }return NULL;
+}
+uint32_t cir_llvm_shape(const Type *t){
+  unsigned old=old_llvm_shape(t);if(old)return old;
+  if(!t||(t->kind!=TY_STRUCT&&t->kind!=TY_UNION&&t->kind!=TY_VECTOR)||
+     !llvm_plain_storage(t,0)||t->size>AIR_SMALL_COPY_MAX)return 0;
+  CirType ct=cir_type(t);
+  if(ct.kind!=CIR_AGG||(ct.flags&~CIR_BY_MEMORY))return 0;
+  if((ct.flags&CIR_BY_MEMORY)&&!ct.abi)return air_lc_memory(AIR_LC_MEM,t->size,t->align);
+  if(ct.abi==AIR_ABI_SSE128&&t->size==16){
+    const Type *v=llvm_sseup_leaf(t);unsigned p=v?llvm_vector_piece(v):0;
+    return p?air_lc_reg(16,t->align,p,0):0;
+  }
+  if(t->align>8||t->size>16||!ct.abi)return 0;
+  unsigned pieces[2]={0};
+  if(t->kind==TY_UNION){if(!llvm_union_pieces(t,pieces,NULL,0))return 0;}
+  else {
+    LlvmShapeLane lanes[2]={{0}};
+    if(!llvm_shape_scan(t,0,lanes,0))return 0;
+    for(unsigned j=0;j<2;j++){
+      unsigned cls=(ct.abi>>(j*2))&3;
+      unsigned w=t->size>j*8?t->size-j*8:0;if(w>8)w=8;
+      pieces[j]=llvm_shape_piece(lanes+j,cls,w);if(pieces[j]==UINT_MAX)return 0;
+    }
+  }
+  return pieces[0]?air_lc_reg(t->size,t->align,pieces[0],pieces[1]):0;
+}
+uint32_t cir_llvm_call_shapes(CirModule *m,const uint32_t *shapes,size_t n) {
   if(m->llvm_ncall_shapes>=UINT32_MAX)fe_error((SrcLoc){0},"too many LLVM call ABI descriptors");
-  unsigned char *copy=fe_alloc(n);memcpy(copy,shapes,n);
+  uint32_t *copy=fe_alloc(n*sizeof *copy);memcpy(copy,shapes,n*sizeof *copy);
   m->llvm_call_shapes=grow(m->llvm_call_shapes,&m->llvm_call_shape_cap,m->llvm_ncall_shapes,sizeof *m->llvm_call_shapes);
   m->llvm_call_shapes[m->llvm_ncall_shapes++]=(CirLLVMCallShape){copy,n};
   return (uint32_t)m->llvm_ncall_shapes;

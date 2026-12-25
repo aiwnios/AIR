@@ -166,6 +166,13 @@ AIR_OPCODE(AIR_F80_FROM, f80_from)
 AIR_OPCODE(AIR_F80_TO, f80_to)
 AIR_OPCODE(AIR_F80_CMP, f80_cmp)
 
+/* Typed C i128, 16B home with full little-endian 128-bit payload. */
+AIR_OPCODE(AIR_I128_BIN, i128_bin)
+AIR_OPCODE(AIR_I128_SHIFT, i128_shift)
+AIR_OPCODE(AIR_I128_FROM, i128_from)
+AIR_OPCODE(AIR_I128_TO, i128_to)
+AIR_OPCODE(AIR_I128_CMP, i128_cmp)
+
 /* Pure register-SSA 128-bit packed lane ops (no memory traffic):
  * LANE_RR: type=AIR_V128, a=lhs(AIR_V128), b=rhs(AIR_V128), aux=AirVecLaneOp,
  *          imm=lane bytes (1/2/4/8; 4/8 for FP).

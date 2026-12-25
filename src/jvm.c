@@ -1379,7 +1379,7 @@ static int is_symbol(const Jvm *j,unsigned value) {
 static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t nmethods,size_t nimports,
                                size_t nglobals,size_t nblobs,int native_memory,unsigned *line) {
   const AirFunction *f=m->function;
-  for(unsigned i=0;i<f->nv;i++)if(f->v[i].op==AIR_C_REG_GUARD||air_is_f80_semantic(f->v[i].op))return "semantic C register guard or F80 requires typed LLVM lowering";
+  for(unsigned i=0;i<f->nv;i++)if(f->v[i].op==AIR_C_REG_GUARD||air_is_f80_semantic(f->v[i].op)||air_is_i128_semantic(f->v[i].op))return "semantic C register guard, F80 or i128 requires typed LLVM lowering";
   static const char escape[]="unsupported JVM module symbol use or escape";
   static const char void_use[]="JVM void call result is used as a value";
   if ((!m->calls && m->ncalls) || m->ncalls>f->nv ||

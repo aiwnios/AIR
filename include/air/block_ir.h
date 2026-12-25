@@ -117,7 +117,7 @@ static inline int air_arity(AirOp op) {
   case AIR_C_REG_GUARD:
   case AIR_VA_ARG:
   case AIR_VA_END:
-  case AIR_F80_LITERAL:case AIR_F80_TO:
+  case AIR_F80_LITERAL:case AIR_F80_TO:case AIR_I128_TO:
   case AIR_STACK_RESTORE:
   case AIR_COPY:
   case AIR_VSET:
@@ -182,7 +182,7 @@ static inline int air_arity(AirOp op) {
   case AIR_ATOMIC_RMW:
   case AIR_BITOP:
   case AIR_VA_COPY:
-  case AIR_F80_FROM:case AIR_F80_CMP:
+  case AIR_F80_FROM:case AIR_F80_CMP:case AIR_I128_FROM:case AIR_I128_CMP:
   case AIR_MEMCPY_SMALL:
   case AIR_MEMCMP_SMALL:
   case AIR_V128_STORE:
@@ -191,7 +191,7 @@ static inline int air_arity(AirOp op) {
     return 2;
   case AIR_SELECT:
   case AIR_FMA:
-  case AIR_F80_BIN:
+  case AIR_F80_BIN:case AIR_I128_BIN:case AIR_I128_SHIFT:
   case AIR_MEMCHR:
   case AIR_V128_BIN_MEM:
   case AIR_V128_LANE_MEM:
@@ -217,6 +217,7 @@ static inline int air_arity(AirOp op) {
 */
 static inline int air_has_side_effect(AirOp op) {
   switch (op) {
+  case AIR_I128_BIN:case AIR_I128_SHIFT:case AIR_I128_FROM:case AIR_I128_TO:case AIR_I128_CMP:
   case AIR_F80_LITERAL:case AIR_F80_BIN:case AIR_F80_FROM:case AIR_F80_TO:case AIR_F80_CMP:
   case AIR_FMA: /* May update the floating-point environment. */
   case AIR_STACK_ALLOC:
@@ -341,6 +342,10 @@ static int air_f32_operands_valid(const AirFunction *f, const AirValue *v, int a
   switch (v->op) {
   case AIR_F80_FROM: return !single && air_int_width(a)==64 && b==AIR_F32 && v->aux==AIR_F80_FLOAT;
   case AIR_F80_TO: return single && air_int_width(a)==64 && v->aux==AIR_F80_FLOAT;
+  case AIR_I128_FROM: return !single && air_int_width(a)==64 && b==AIR_F32 &&
+      (v->aux==AIR_I128_FP_SIGNED||v->aux==AIR_I128_FP_UNSIGNED);
+  case AIR_I128_TO: return single && air_int_width(a)==64 &&
+      (v->aux==AIR_I128_FP_SIGNED||v->aux==AIR_I128_FP_UNSIGNED);
   case AIR_IMM: return single && v->imm <= UINT32_MAX;
   case AIR_ARG: return single && f->param_f64 && f->param_f64[v->imm];
   case AIR_CALL: return single && f->calls[v->aux].ret_f64;
@@ -636,6 +641,33 @@ static int air_valid_ex(const AirFunction *f, int image) {
         return 0;
       if (arity == 3 && !air_operand_defined(f, b->start, i, v->c))
         return 0;
+      if (air_is_i128_semantic(v->op)) {
+        if (air_int_width(f->v[v->a].type)!=64 || v->imm ||
+            (v->op!=AIR_I128_TO&&v->type!=AIR_U64) ||
+            (arity<2&&v->b)||(arity<3&&v->c)) return 0;
+        switch(v->op){
+        case AIR_I128_BIN:
+          if((unsigned)v->aux>AIR_I128_NOT||air_int_width(f->v[v->b].type)!=64||
+             air_int_width(f->v[v->c].type)!=64||(v->aux>=AIR_I128_NEG&&v->b!=v->c))return 0;
+          break;
+        case AIR_I128_SHIFT:
+          if((unsigned)(v->aux&~AIR_I128_SHIFT_WORD)>AIR_I128_ASHR||
+             air_int_width(f->v[v->b].type)!=64||air_int_width(f->v[v->c].type)!=64)return 0;
+          break;
+        case AIR_I128_FROM:
+          if((unsigned)v->aux>AIR_I128_FP_UNSIGNED||
+             (v->aux>=AIR_I128_FP_SIGNED?!air_is_float_type(f->v[v->b].type):air_int_width(f->v[v->b].type)!=64))return 0;
+          break;
+        case AIR_I128_TO:
+          if((unsigned)v->aux<AIR_I128_FP_SIGNED||(unsigned)v->aux>AIR_I128_TRUNC||
+             (v->aux<=AIR_I128_FP_UNSIGNED?!air_is_float_type(v->type):air_int_width(v->type)!=64))return 0;
+          break;
+        case AIR_I128_CMP:
+          if((unsigned)v->aux>AIR_CC_UGE||air_int_width(f->v[v->b].type)!=64)return 0;
+          break;
+        default:return 0;
+        }
+      }
       if (air_is_f80_semantic(v->op)) {
         if (air_int_width(f->v[v->a].type)!=64 ||
             (v->op!=AIR_F80_TO&&v->type!=AIR_U64) ||

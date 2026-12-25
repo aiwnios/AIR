@@ -98,11 +98,11 @@ int main(void){
 }
 '''
 negatives={
- "sse":"struct S{long x; double y;};struct S f(struct S x){return x;}",
- "sret":"struct S{long x,y,z;};struct S f(struct S x){return x;}",
+ "sse":"union S{struct{float x;double y;} a;struct{double x;float y;} b;};union S f(union S x){return x;}",
+ "sret":"struct S{long x[17];};struct S f(struct S x){return x;}",
  "bitfield":"struct S{long x;unsigned y:31;};struct S f(struct S x){return x;}",
  "packed":"struct __attribute__((packed)) S{long x;int y;};struct S f(struct S x){return x;}",
- "union":"union S{long x[2];double v[2];};union S f(union S x){return x;}",
+ "union":"union S{void*p;long i;};union S f(union S x){return x;}",
  "variadic":"struct S{long x,y;}; long f(int n,struct S x,...){return x.x;}",
  "volatile_source":"struct S{long x;volatile long y;};struct S f(struct S x){return x;}",
 }
