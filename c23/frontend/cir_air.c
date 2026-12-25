@@ -123,7 +123,8 @@ typedef struct {
   unsigned dispatch_promoted;
   unsigned inner_promoted,inline_epochs;
   uint8_t *inline_local;
-  bool inner_mem2reg,rotate_idioms;
+  bool inner_mem2reg,rotate_idioms,lowbits_operands;
+  unsigned lowbits_edges;
   bool rematerialize_frame;
   bool wasm_table; /* function address taken or indirect call lowered */
   bool wasm_object; /* relocatable Wasm object output */
@@ -757,6 +758,22 @@ static bool lower_rotate(Fn *s,const CirBlock *b,size_t k,unsigned *out){
   *out=put(s,AIR_X64_ROR_IMM,AIR_U64,get(s,r->a),0,(int)((w<<8)|rc),0);
   return true;
 }
+/* Narrow wrapping arithmetic observes only its low result-width bits from
+   each input. A sign/zero extension retaining at least those bits can be
+   bypassed on this use without changing its other, full-width consumers.
+   Do not move or repeat its source (which may be an observable load/call).
+   The result's usual signed/unsigned normalization remains in place. */
+static unsigned lowbits_operand(Fn *s,unsigned id,unsigned bytes){
+  for(unsigned n=0;n<4;n++){
+    const AirValue *v=&s->f.v[id];
+    if((v->op!=AIR_ZEXT&&v->op!=AIR_SEXT)||(v->aux!=1&&v->aux!=2&&v->aux!=4)||
+       (unsigned)v->aux<bytes||v->a>=id||
+       air_int_width(v->type)!=64||air_int_width(s->f.v[v->a].type)!=64)break;
+    id=v->a;
+    if(s->verbose_asm)s->lowbits_edges++;
+  }
+  return id;
+}
 static unsigned lower(Fn *s,const CirInst *i) {
   if(s->stored_local){
     bool forward=i->op==CIR_LOAD&&s->stored_local==i->a&&same_forwarded_type(s->stored_type,i->type);
@@ -797,6 +814,12 @@ static unsigned lower(Fn *s,const CirInst *i) {
   unsigned wide_result=0;if(wlower(s,i,&wide_result))return wide_result;
   CirType t=i->type,l=i->a?s->values[i->a].type:(CirType){0};
   unsigned a=i->a?get(s,i->a):0,b=i->b?get(s,i->b):0;
+  if(s->lowbits_operands&&t.kind==CIR_INT&&!(t.flags&~CIR_UNSIGNED)&&
+     (t.bits==8||t.bits==16||t.bits==32)&&t.size==t.bits/8&&
+     (i->op==CIR_ADD||i->op==CIR_SUB||i->op==CIR_MUL||
+      i->op==CIR_AND||i->op==CIR_OR||i->op==CIR_XOR)){
+    a=lowbits_operand(s,a,t.size);b=lowbits_operand(s,b,t.size);
+  }
   /* Retain a direct frame operand for constant interior offsets. Otherwise
    * the native allocator sees a general pointer expression and cannot fold
    * the load/store into a single frame-relative access. The original memory
@@ -1218,7 +1241,8 @@ static void prepare(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;
   bool private_frame_only=false,large_switch=false;
   unsigned label_blocks=0;
-  bool indirect_dispatch=false;
+  bool indirect_dispatch=false,lowbits_may_cycle=false;
+  const bool guard_lowbits=s->lowbits_operands&&f->loop_vectorize;
   s->at=c->loc;
   if(s->target!=CIR_TARGET_X86_64){
     if(c->variadic&&!(s->target==CIR_TARGET_AARCH64||s->target==CIR_TARGET_RV64))fe_error(c->loc,"variadic function definitions are not supported for this target");
@@ -1237,7 +1261,22 @@ static void prepare(Fn *s) {
   for(size_t j=0;j<c->len;j++){
     const CirBlock *b=&c->blocks[j];s->blockmap[j+1]=f->nb++;
     const CirInst *term=&b->inst[b->len-1];
-    if(s->dispatch_only_provenance){
+    /* Keep normalized producer shapes intact when they may feed a counted
+       loop matcher. This is a profitability veto, not an arithmetic proof.
+       An ELF-marked computed-goto body is already ineligible for counted-loop SIMD. */
+    if(guard_lowbits&&!lowbits_may_cycle){
+      unsigned id=(unsigned)j+1;
+      if(term->op==CIR_INDIRECT_JUMP||
+         (term->op==CIR_JUMP&&term->yes<=id)||
+         (term->op==CIR_BRANCH&&(term->yes<=id||term->no<=id)))
+        lowbits_may_cycle=true;
+      if(term->op==CIR_SWITCH){
+        if(!term->dispatch||term->dispatch->fallback<=id)lowbits_may_cycle=true;
+        else for(size_t n=0;n<term->dispatch->count;n++)
+          if(term->dispatch->cases[n].target<=id){lowbits_may_cycle=true;break;}
+      }
+    }
+    if(s->dispatch_only_provenance||guard_lowbits){
       /* Shape is a profitability selector, not evidence about indirect edges.
          plan_block_provenance still verifies the actual uses and label positions. */
       label_blocks += b->len && b->inst[0].op==CIR_LABEL_MARK;
@@ -1285,6 +1324,8 @@ static void prepare(Fn *s) {
         s->promote_entry_locals=false;
     }
   }
+  if(guard_lowbits&&lowbits_may_cycle&&!(label_blocks&&indirect_dispatch))
+    s->lowbits_operands=false;
   if(f->nb>AIR_MAX_BLOCKS)fe_error(s->at,"AIR block limit exceeded");
   f->block=calloc(f->nb,sizeof *f->block); f->bcap=f->nb;
   for(size_t j=0;j<c->len;j++)for(size_t k=0;k<c->blocks[j].len;k++){
@@ -2855,6 +2896,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
       s.dispatch_homes=options->dispatch_homes&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.block_provenance=options->block_provenance&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
+      s.lowbits_operands=options->lowbits_operands&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&
+        !options->debug_input&&!options->async_unwind&&!s.src->noipa&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       s.rotate_idioms=options->rotate_idioms&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&
         !options->debug_input&&!options->async_unwind&&!s.src->noipa&&!(options->loop_vectorize&&options->use_avx);
       s.inner_mem2reg=options->inner_mem2reg&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
@@ -2918,6 +2961,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     translate(&s);
     if(s.verbose_asm&&s.target==CIR_TARGET_X86_64)
       fprintf(out,"\t# AIR lowered %s: values=%u\n",s.src->name,s.f.nv);
+    if(s.verbose_asm&&s.lowbits_edges)fprintf(out,"\t# AIR low-bits operands %s: bypassed=%u\n",s.src->name,s.lowbits_edges);
     if(s.direct_frame_offsets)
       fprintf(out,"\t# AIR direct frame offsets %s: %u\n",s.src->name,s.direct_frame_offsets);
     if(s.src->ms_abi&&s.f.x64_no_sse)require_ms_entry_gpr_body(s.src);

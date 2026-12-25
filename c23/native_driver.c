@@ -314,6 +314,7 @@ static const char *const frontend_flags[]={
     "--air-loop-idioms","--no-air-loop-idioms",
     "--air-loop-vectorize","--no-air-loop-vectorize",
     "--air-frame-slp","--no-air-frame-slp",
+    "--air-lowbits-operands","--no-air-lowbits-operands",
     "--air-rotate-idioms","--no-air-rotate-idioms",
     "--air-inline-branchy","--no-air-inline-branchy",
     "--air-icache-align16","--no-air-icache-align16",
@@ -1613,6 +1614,7 @@ static void help(void) {
          "  --air-global-ssa / --no-air-global-ssa   Small leaves at -O1, guarded at -O2/-O3\n"
          "  --air-licm / --no-air-licm               Guarded pure loop hoisting at -O2/-O3\n"
          "  --air-remat / --no-air-remat             Rematerialize cheap spills (default at -O1+)\n"
+         "  --[no-]air-lowbits-operands              Narrow-result integer operand lowering (x64 SysV, default at -O2+)\n"
          "  --air-multi-address / --no-air-multi-address  Experimental pressure-neutral address reuse\n"
          "  --air-cfg-thread / --no-air-cfg-thread   Bounded CFG threading (default at -O1+)\n"
          "  --air-cmov                             Cost-model SELECT branch/cmov choice\n"

@@ -314,6 +314,7 @@ typedef struct {
   bool x64_icache_selective16; /* independent native ELF placement pilot */
   bool x64_icache_switch; /* native ELF explicit-switch placement */
   bool x64_icache_cold16; /* allow proved cold single-entry preheaders */
+  bool lowbits_operands;
   bool rotate_idioms; /* native x64 constant-count rotate selector */
   bool air_cfg_cleanup; /* remove blocks unreachable after CFG/slot folding */
   

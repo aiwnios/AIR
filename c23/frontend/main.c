@@ -117,6 +117,7 @@ int main(int argc,char **argv) {
   int fma_seq=-1, bmi_seq=-1, bmi2_seq=-1;
   int inline_small=-1;
   int rotate_idioms=-1;
+  bool lowbits_operands=true;
   bool inline_branchy=false,inline_proven_callbacks=false;
   bool inline_residency=false;
   bool fixed_memory_builtins=false,freestanding_memory=false;
@@ -437,6 +438,8 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"--air-c-inline-residency")) inline_residency=true;
     else if (!strcmp(a,"--no-air-c-inline-residency")) inline_residency=false;
     else if (!strcmp(a,"--no-air-inline-branchy")) inline_branchy=false;
+    else if (!strcmp(a,"--air-lowbits-operands")) lowbits_operands=true;
+    else if (!strcmp(a,"--no-air-lowbits-operands")) lowbits_operands=false;
     else if (!strcmp(a,"--air-rotate-idioms")) rotate_idioms=1;
     else if (!strcmp(a,"--no-air-rotate-idioms")) rotate_idioms=0;
     else if (!strcmp(a,"-finline-small-functions")) inline_small=1;
@@ -678,6 +681,7 @@ int main(int argc,char **argv) {
   cir_options.heavy=(heavy||opt_tier>=3)&&!kernel;
   /* Enable scoped_mem2reg from -O1 so -O1 promotes locals out of the stack
      (beating tcc at runtime) while skipping heavier -O2/-O3 passes. */
+  cir_options.lowbits_operands=opt_tier>=2&&lowbits_operands;
   cir_options.rotate_idioms=opt_tier>=2&&rotate_idioms>0;
   cir_options.scoped_mem2reg=opt_tier>=1 &&
     (scoped_mem2reg>0 || (!scoped_mem2reg && !cir_options.scalar_mem2reg));

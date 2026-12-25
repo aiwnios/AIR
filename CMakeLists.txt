@@ -837,6 +837,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_branchy_inline COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/branchy_inline.py"
         "$<TARGET_FILE:aircc>")
+      add_test(NAME air_c23_lowbits_operands COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/lowbits_operands.py"
+        "$<TARGET_FILE:aircc>")
       add_test(NAME air_c23_rotate_idioms COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/rotate_idioms.py"
         "$<TARGET_FILE:aircc>")
