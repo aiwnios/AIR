@@ -1,0 +1,101 @@
+#ifndef AIR_C23_DRIVER_OPTIONS_H
+#define AIR_C23_DRIVER_OPTIONS_H
+
+#include <string.h>
+#include "../include/air/abi_profile.h"
+
+/* ABI architecture, diagnostic name, canonical triple, accepted aliases. */
+#define C23_TARGETS(X) \
+  X(X86_64, "x86_64", "x86_64-unknown-linux-gnu", "x86_64-linux-gnu", "x86_64") \
+  X(AARCH64, "AArch64", "aarch64-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-none-elf", "aarch64") \
+  X(RV64, "RV64", "riscv64-linux-gnu", "riscv64-unknown-linux-gnu", "riscv64-none-elf", "riscv64") \
+  X(S390X, "s390x", "s390x-linux-gnu", "s390x-unknown-linux-gnu", "s390x") \
+  X(E2K, "E2K", "e2k-linux-gnu", "e2k-unknown-linux-gnu", "e2k") \
+  X(AIRBC, "AIRBC", "airbc", "airbc-none") \
+  X(WASM32, "wasm32", "wasm32-wasi", "wasm32-unknown-wasi", "wasm32") \
+  X(WASM64, "wasm64", "wasm64-wasi", "wasm64-unknown-wasi", "wasm64")
+
+typedef struct {
+  AirAbiArch arch;
+  const char *name, *triple, *aliases[4];
+} C23Target;
+
+static const C23Target c23_targets[] = {
+#define TARGET(arch, name, triple, ...) [AIR_ARCH_##arch] = {AIR_ARCH_##arch, name, triple, {__VA_ARGS__, NULL}},
+  C23_TARGETS(TARGET)
+#undef TARGET
+};
+
+static inline const C23Target *c23_target(const char *spelling) {
+  for (size_t i = 0; i < sizeof(c23_targets)/sizeof(*c23_targets); ++i) {
+    const C23Target *t = &c23_targets[i];
+    if (!strcmp(spelling, t->triple)) return t;
+    for (size_t j = 0; t->aliases[j]; ++j)
+      if (!strcmp(spelling, t->aliases[j])) return t;
+  }
+  return NULL;
+}
+
+#define C23_X64_SELECTORS(X) \
+  X("frame-xor", AIR_X64_SELECT_FRAME_XOR) \
+  X("narrow-eq-mem", AIR_X64_SELECT_NARROW_EQ_MEM) \
+  X("label-dispatch", AIR_X64_SELECT_LABEL_DISPATCH) \
+  X("graph-leaf-remat", AIR_X64_SELECT_GRAPH_LEAF_REMAT) \
+  X("label-mask", AIR_X64_SELECT_LABEL_MASK)
+
+/* Forwarded as written. The third column distinguishes explicit disable
+   from the default for options with three states. */
+#define C23_FRONTEND_TOGGLES(X) \
+  X("c-private-copy-loop", private_copy_loop, false) \
+  X("loop-idioms", loop_idioms, 0) \
+  X("loop-vectorize", loop_vectorize, 0) \
+  X("frame-slp", frame_slp, -1) \
+  X("strict-aliasing", air_strict_aliasing, -1) \
+  X("tbaa", scalar_tbaa, 0) \
+  X("vector-aa", vector_aa, 0) \
+  X("lowbits-operands", lowbits_operands, false) \
+  X("rotate-idioms", rotate_idioms, 0) \
+  X("inline-branchy", inline_branchy, 0) \
+  X("icache-align16", cir_options.x64_icache_selective16, false) \
+  X("icache-align16-cold-entry", cir_options.x64_icache_cold16, false) \
+  X("vplan-early-canonicalize", vplan_early_canonicalize, 0) \
+  X("vplan-paired-reduce", vplan_paired_reduce, 0) \
+  X("distinct-unreachable", distinct_unreachable, 0) \
+  X("inline-proven-callbacks", inline_proven_callbacks, 0) \
+  X("c-inline-residency", inline_residency, 0) \
+  X("c-inner-mem2reg", inner_mem2reg, false) \
+  X("graph-labels", graph_labels, false) \
+  X("fixed-memory-builtins", fixed_memory_builtins, false) \
+  X("freestanding-memory", freestanding_memory, false) \
+  X("graph-regalloc", graph_regalloc, 0) \
+  X("call-affinity", call_affinity, false) \
+  X("c-block-provenance", block_provenance, -1) \
+  X("c-dispatch-homes", cir_options.dispatch_homes, false) \
+  X("var-home-reuse", var_home_reuse, -1) \
+  X("vector-ssa", vector_ssa, 0)
+
+/* The driver forwards only the final setting, in this order. PAIR has
+   driver and frontend fields, ON enables a CirOptions field of the same name. */
+#define C23_DRIVER_OPTIONS(PAIR, ON) \
+  PAIR("c-scoped-mem2reg", scoped_mem2reg, scoped_mem2reg, -1) \
+  PAIR("global-ssa", shared_ssa, shared_ssa, -1) \
+  PAIR("licm", shared_licm, shared_licm, -1) \
+  PAIR("multi-address", air_multi_address, air_multi_address, 0) \
+  PAIR("remat", air_remat, air_remat, -1) \
+  PAIR("cfg-thread", air_cfg_thread, air_cfg_thread, -1) \
+  ON("cmov", air_cmov) \
+  ON("local-slots", air_local_slots) \
+  ON("shared-epilogue", air_shared_epilogue) \
+  PAIR("cfg-cleanup", air_cfg_cleanup, air_cfg_cleanup, 0) \
+  PAIR("icache-layout", air_icache_layout, cir_options.air_icache_layout, false) \
+  PAIR("fn-layout", air_fn_layout, cir_options.air_fn_layout, false) \
+  PAIR("indirect-mem2reg", indirect_mem2reg, indirect_mem2reg, -1) \
+  PAIR("indirect-ssa", indirect_ssa, indirect_ssa, -1) \
+  PAIR("label-sched", label_sched, label_sched, -1) \
+  PAIR("label-combine", label_combine, label_combine, -1) \
+  PAIR("indirect-sccp", indirect_sccp, indirect_sccp, -1) \
+  PAIR("indirect-gvn", indirect_gvn, indirect_gvn, -1) \
+  ON("opt-stats", opt_stats) \
+  PAIR("global-regalloc", global_regalloc, global_regalloc, -1)
+
+#endif

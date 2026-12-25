@@ -50,10 +50,39 @@ static void clink_asm(CLinkLive *l,const char *text){
     if(!l->marked[j]&&(all||asm_spells_name(text,l->names[i].name)))clink_mark(l,j);
   }
 }
+static CLinkLive clink_create(size_t n){
+  return (CLinkLive){.names=fe_alloc(n*sizeof(CLinkFn)),.queue=fe_alloc(n*sizeof(size_t)),
+                     .marked=fe_alloc(n*sizeof(bool))};
+}
+static void clink_free(CLinkLive *l){
+  free(l->names);free(l->queue);free(l->marked);
+}
+static void clink_relocs(CLinkLive *l,const CirData *d){
+  for(size_t k=0;k<d->nrelocs;k++){
+    clink_symbol(l,d->relocs[k].symbol);
+    clink_symbol(l,d->relocs[k].subtract);
+  }
+}
+static void clink_function_roots(CLinkLive *l,const CirModule *m){
+  clink_name_sort(l->names,l->count);
+  for(size_t j=0;j<m->file_asm.len;j++)clink_asm(l,m->file_asm.data[j]);
+  for(size_t j=0;j<m->nlinks;j++)clink_symbol(l,m->links[j].target);
+  for(size_t j=0;j<m->ndata;j++)clink_relocs(l,&m->data[j]);
+}
+static void clink_inline_asm(CLinkLive *l,const CirAsm *a){
+  clink_asm(l,a->text);
+  for(size_t k=0;k<a->nops;k++)clink_symbol(l,a->ops[k].symbol);
+}
+static void clink_function_refs(CLinkLive *l,const CirFn *f){
+  for(size_t b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
+    const CirInst *in=&f->blocks[b].inst[k];
+    clink_symbol(l,cir_symbol(in));
+    if(in->op==CIR_ASM)clink_inline_asm(l,in->asm_data);
+  }
+}
 static void cprune_unused_private_definitions(CirModule *m){
   if(!m->len)return;
-  CLinkLive l={.names=fe_alloc(m->len*sizeof *l.names),
-               .queue=fe_alloc(m->len*sizeof *l.queue),.marked=fe_alloc(m->len*sizeof *l.marked)};
+  CLinkLive l=clink_create(m->len);
   for(size_t j=0;j<m->len;j++){
     const CirFn *f=m->fns[j];
     if(!f->maybe_unused_private){clink_mark(&l,j);continue;}
@@ -69,30 +98,13 @@ static void cprune_unused_private_definitions(CirModule *m){
     if(alternate_entry)clink_mark(&l,j);
     else l.names[l.count++]=(CLinkFn){f->name,j};
   }
-  if(!l.count){free(l.names);free(l.queue);free(l.marked);return;}
-  clink_name_sort(l.names,l.count);
-  for(size_t j=0;j<m->file_asm.len;j++)clink_asm(&l,m->file_asm.data[j]);
-  for(size_t j=0;j<m->nlinks;j++)clink_symbol(&l,m->links[j].target);
-  for(size_t j=0;j<m->ndata;j++)for(size_t k=0;k<m->data[j].nrelocs;k++){
-    const CirReloc *r=&m->data[j].relocs[k];
-    clink_symbol(&l,r->symbol);clink_symbol(&l,r->subtract);
-  }
-  for(size_t head=0;head<l.tail;head++){
-    const CirFn *f=m->fns[l.queue[head]];
-    for(size_t b=0;b<f->len;b++)for(size_t i=0;i<f->blocks[b].len;i++){
-      const CirInst *in=&f->blocks[b].inst[i];
-      clink_symbol(&l,cir_symbol(in));
-      if(in->op==CIR_ASM){
-        const CirAsm *a=in->asm_data;
-        clink_asm(&l,a->text);
-        for(size_t k=0;k<a->nops;k++)clink_symbol(&l,a->ops[k].symbol);
-      }
-    }
-  }
+  if(!l.count){clink_free(&l);return;}
+  clink_function_roots(&l,m);
+  for(size_t head=0;head<l.tail;head++)clink_function_refs(&l,m->fns[l.queue[head]]);
   size_t out=0;
   for(size_t j=0;j<m->len;j++)if(l.marked[j])m->fns[out++]=m->fns[j];
   m->len=out;
-  free(l.names);free(l.queue);free(l.marked);
+  clink_free(&l);
 }
 
 /* Same liveness contract as the function prune above, applied to global data:
@@ -102,16 +114,14 @@ static void cprune_unused_private_definitions(CirModule *m){
    dropped there no longer keep their data alive. */
 static void cprune_unused_private_data(CirModule *m,const Var *globals){
   if(!m->prune_orphan_statics||!m->ndata)return;
-  CLinkLive l={.names=fe_alloc(m->ndata*sizeof *l.names),
-               .queue=fe_alloc(m->ndata*sizeof *l.queue),
-               .marked=fe_alloc(m->ndata*sizeof *l.marked)};
+  CLinkLive l=clink_create(m->ndata);
   for(size_t j=0;j<m->ndata;j++){
     const CirData *d=&m->data[j];
     bool private_candidate=d->internal&&!d->retain&&!d->weak&&!d->section&&!d->tls;
     if(!private_candidate){clink_mark(&l,j);continue;}
     l.names[l.count++]=(CLinkFn){d->name,j};
   }
-  if(!l.count){free(l.names);free(l.queue);free(l.marked);return;}
+  if(!l.count){clink_free(&l);return;}
   clink_name_sort(l.names,l.count);
   /* Pins, explicit metadata and asm spellings root storage even when no C
      instruction names it. */
@@ -132,27 +142,10 @@ static void cprune_unused_private_data(CirModule *m,const Var *globals){
   for(size_t j=0;j<m->nvisibility;j++)clink_symbol(&l,m->visibility[j].name);
   for(size_t j=0;j<m->llvm_external_objects.len;j++)clink_symbol(&l,m->llvm_external_objects.data[j]);
   for(size_t j=0;j<m->llvm_nprototypes;j++)clink_symbol(&l,m->llvm_prototypes[j].name);
-  for(size_t j=0;j<m->len;j++){
-    const CirFn *f=m->fns[j];
-    for(size_t b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
-      const CirInst *in=&f->blocks[b].inst[k];
-      clink_symbol(&l,cir_symbol(in));
-      if(in->op==CIR_ASM){
-        const CirAsm *a=in->asm_data;
-        clink_asm(&l,a->text);
-        for(size_t o=0;o<a->nops;o++)clink_symbol(&l,a->ops[o].symbol);
-      }
-    }
-  }
-  for(size_t head=0;head<l.tail;head++){
-    const CirData *d=&m->data[l.queue[head]];
-    for(size_t k=0;k<d->nrelocs;k++){
-      clink_symbol(&l,d->relocs[k].symbol);
-      clink_symbol(&l,d->relocs[k].subtract);
-    }
-  }
+  for(size_t j=0;j<m->len;j++)clink_function_refs(&l,m->fns[j]);
+  for(size_t head=0;head<l.tail;head++)clink_relocs(&l,&m->data[l.queue[head]]);
   size_t out=0;
   for(size_t j=0;j<m->ndata;j++)if(l.marked[j])m->data[out++]=m->data[j];
   m->ndata=out;
-  free(l.names);free(l.queue);free(l.marked);
+  clink_free(&l);
 }

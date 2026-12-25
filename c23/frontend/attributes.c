@@ -199,45 +199,34 @@ void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
     if(*slot&&strcmp(*slot,e->str_bytes))fe_error(first.loc,"conflicting %s attribute names",what);
     *slot=e->str_bytes;return;
   }
-  if(kind==ATTR_USED || kind==ATTR_RETAIN || kind==ATTR_WEAK){
-    if(fe_eq(p_peek(p),"("))fe_error(name.loc,"%s takes no attribute arguments",name.text);
-    if(kind==ATTR_USED)a->used=true;else if(kind==ATTR_RETAIN)a->retain=true;else a->weak=true;
+  /* Preserve the original spelling for used/retain/weak diagnostics. */
+  const char *flag=NULL;
+  switch(kind){
+  case ATTR_USED:          flag=name.text;a->used=true;break;
+  case ATTR_RETAIN:        flag=name.text;a->retain=true;break;
+  case ATTR_WEAK:          flag=name.text;a->weak=true;break;
+  case ATTR_UNINITIALIZED: flag="uninitialized";a->uninitialized=true;break;
+  case ATTR_RETURNS_TWICE: flag="returns_twice";a->returns_twice=true;break;
+  case ATTR_GNU_INLINE:    flag="gnu_inline";a->gnu_inline=true;break;
+  case ATTR_NOINLINE:      flag="noinline";a->noinline=true;break;
+  case ATTR_ALWAYS_INLINE: flag="always_inline";a->always_inline=true;break;
+  default:break;
+  }
+  if(flag){
+    if(fe_eq(p_peek(p),"("))fe_error(name.loc,"%s takes no attribute arguments",flag);
     return;
   }
-  if(kind==ATTR_UNINITIALIZED){
-    if(fe_eq(p_peek(p),"("))fe_error(name.loc,"uninitialized takes no attribute arguments");
-    a->uninitialized=true;return;
-  }
-  if(kind==ATTR_RETURNS_TWICE){
-    if(fe_eq(p_peek(p),"("))fe_error(name.loc,"returns_twice takes no attribute arguments");
-    a->returns_twice=true;return;
-  }
-  if(kind==ATTR_GNU_INLINE){
-    if(fe_eq(p_peek(p),"("))fe_error(name.loc,"gnu_inline takes no attribute arguments");
-    a->gnu_inline=true;return;
-  }
-  if(kind==ATTR_NOIPA){
+  if(kind==ATTR_NOIPA||kind==ATTR_MAYBE_UNUSED){
     if(p_accept(p,"(")){
       fe_semantic_error(name.loc,"'%s' attribute does not take any arguments",name.text);
       p_skip_attr_args(p);return;
     }
-    fe_attr_diag_ensure(a)->noipa_at=name.loc;a->noipa=true;return;
-  }
-  if(kind==ATTR_NOINLINE){
-    if(fe_eq(p_peek(p),"("))fe_error(name.loc,"noinline takes no attribute arguments");
-    a->noinline=true;return;
-  }
-  if(kind==ATTR_ALWAYS_INLINE){
-    if(fe_eq(p_peek(p),"("))fe_error(name.loc,"always_inline takes no attribute arguments");
-    a->always_inline=true;return;
-  }
-  if(kind==ATTR_MAYBE_UNUSED){
-    if(p_accept(p,"(")){
-      fe_semantic_error(name.loc,"'%s' attribute does not take any arguments",name.text);
-      p_skip_attr_args(p);return;
+    if(kind==ATTR_NOIPA){
+      fe_attr_diag_ensure(a)->noipa_at=name.loc;a->noipa=true;
+    }else{
+      a->maybe_unused=true;
+      if(fe_eq(name,"maybe_unused")||fe_eq(name,"__maybe_unused__"))fe_attr_diag_ensure(a)->maybe_unused_at=name.loc;
     }
-    a->maybe_unused=true;
-    if(fe_eq(name,"maybe_unused")||fe_eq(name,"__maybe_unused__"))fe_attr_diag_ensure(a)->maybe_unused_at=name.loc;
     return;
   }
   bool deprecated=kind==ATTR_DEPRECATED||kind==ATTR_LEGACY_DEPRECATED;

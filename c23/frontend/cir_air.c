@@ -3776,14 +3776,9 @@ static void fail_output(FILE *out,const char *path){
   pending_output=NULL;
 }
 
-FILE *cir_compile_air(CirModule *m,const CirOptions *options,const char *path){
-  bool no_source_file_asm=false;
-  bool *touched=NULL;
-  bool rewritten=prepare_cir_for_air(m,options,&no_source_file_asm,&touched);
-  FILE *out=fe_open_output(path);
-  /* A no-op legalization leaves the verified input unchanged. Re-check only
-     the functions the x87 legalizer actually rewrote: module tables are not
-     touched by it, and a full re-verify of every function is wasted work. */
+static void recheck_rewritten(const CirModule *m,const CirOptions *options,bool rewritten,bool *touched){
+  /* The passes leave module tables intact. When available, use the change
+     set to verify only rewritten functions. */
   if(rewritten){
     if(touched){
       if(!options->air_skip_verify)
@@ -3791,6 +3786,10 @@ FILE *cir_compile_air(CirModule *m,const CirOptions *options,const char *path){
     }else cir_verify(m);
   }
   free(touched);
+}
+
+static FILE *emit_prepared_file(FILE *out,const char *path,const CirModule *m,
+                                const CirOptions *options,bool no_source_file_asm){
   if(out!=stdout)begin_output(path);
   emit_verified_air(out,m,options,no_source_file_asm);
   if(out!=stdout){
@@ -3798,6 +3797,15 @@ FILE *cir_compile_air(CirModule *m,const CirOptions *options,const char *path){
     finish_output();
   }
   return out;
+}
+
+FILE *cir_compile_air(CirModule *m,const CirOptions *options,const char *path){
+  bool no_source_file_asm=false;
+  bool *touched=NULL;
+  bool rewritten=prepare_cir_for_air(m,options,&no_source_file_asm,&touched);
+  FILE *out=fe_open_output(path);
+  recheck_rewritten(m,options,rewritten,touched);
+  return emit_prepared_file(out,path,m,options,no_source_file_asm);
 }
 
 /* The scalar wire format has a numbered word-argument ABI, with neither
@@ -3965,13 +3973,7 @@ FILE *cir_compile_air_object(CirModule *m,const CirOptions *options,
                              const char *input_name,const char *path){
   bool no_source_file_asm=false, *touched=NULL;
   bool rewritten=prepare_cir_for_air(m,options,&no_source_file_asm,&touched);
-  if(rewritten){
-    if(touched){
-      if(!options->air_skip_verify)
-        for(size_t k=0;k<m->len;k++)if(touched[k])cir_verify_function(m->fns[k]);
-    }else cir_verify(m);
-  }
-  free(touched);
+  recheck_rewritten(m,options,rewritten,touched);
   char *asm_text=NULL;size_t asm_len=0;
   FILE *asm_mem=open_memstream(&asm_text,&asm_len);
   if(!asm_mem)fe_error((SrcLoc){0},"cannot buffer AIR assembly for integrated assembler");
@@ -4003,20 +4005,8 @@ FILE *cir_compile_wasm_module(CirModule *m,const CirOptions *options,const char 
     fe_error((SrcLoc){0},"Wasm module output requires a Wasm target");
   bool no_source_file_asm=false, *touched=NULL;
   bool rewritten=prepare_cir_for_air(m,options,&no_source_file_asm,&touched);
-  if(rewritten){
-    if(touched){
-      if(!options->air_skip_verify)
-        for(size_t k=0;k<m->len;k++)if(touched[k])cir_verify_function(m->fns[k]);
-    }else cir_verify(m);
-  }
-  free(touched);
+  recheck_rewritten(m,options,rewritten,touched);
   FILE *out=!strcmp(path,"-")?stdout:fopen(path,"wb");
   if(!out)fe_error((SrcLoc){0},"%s: %s",path,strerror(errno));
-  if(out!=stdout)begin_output(path);
-  emit_verified_air(out,m,options,no_source_file_asm);
-  if(out!=stdout){
-    if(fflush(out)){ fail_output(out,path); fe_error((SrcLoc){0},"output write failed"); }
-    finish_output();
-  }
-  return out;
+  return emit_prepared_file(out,path,m,options,no_source_file_asm);
 }

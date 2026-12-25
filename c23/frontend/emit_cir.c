@@ -36,7 +36,7 @@ static inline int chome_less(CHomeEntry a,CHomeEntry b){return a.key<b.key;}
 AIR_DEFINE_SORT(chome_sort,CHomeEntry,chome_less)
 #endif
 typedef struct CLabel {const char *name;CB block;bool defined;struct CLabel *next;} CLabel;
-typedef struct CCase {const Stmt *s;CB block;struct CCase *next;} CCase;
+typedef struct CCase {const Stmt *s;CB block;bool shared_return;struct CCase *next;} CCase;
 typedef struct CNamedControl {
   const Stmt *stmt; CB br,cont; CRegion *scope; struct CNamedControl *outer;
 } CNamedControl;
