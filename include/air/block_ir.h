@@ -1364,38 +1364,92 @@ static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
   }
 }
 
-/* Bounded unreachable-block elimination for small functions. Reachability
- * follows every explicit edge plus LADDR targets (a computed jump may enter a
- * labelled block). JMPI or raw asm makes the target set unknown, so those
- * functions are declined. Surviving blocks and values are compacted in order
- * and every block/value reference is renumbered. This runs after branch and
- * switch folding, where whole diamonds routinely become dead, and never
- * deletes a block that is reachable from the entry. */
-static unsigned air_remove_unreachable_blocks_policy(AirFunction *f, AirAllocation *alloc,
-                                                      unsigned cap) {
+/* Local folding and copy propagation can leave the same return in blocks
+ * with quite different dead instructions. Only the result may still be live:
+ * liveness also roots stores, calls, volatile accesses and possible traps.
+ * Keep implicit fallthrough destinations in place and use them preferentially
+ * as representatives. Other incoming edges are explicit and can be remapped. */
+static uint64_t air_shared_returns(const AirFunction *f, const AirAllocation *a,
+                                   uint64_t returns, uint64_t fallthrough,
+                                   unsigned *redirect) {
+  unsigned char slots[64] = {0}; /* block + 1, zero for an empty bucket */
+  uint64_t merged = 0;
+  while (returns) {
+    uint64_t fixed = returns & fallthrough;
+    unsigned k = (unsigned)__builtin_ctzll(fixed ? fixed : returns);
+    uint64_t bit = UINT64_C(1) << k;
+    returns &= ~bit;
+    const AirBlock *b = &f->block[k];
+    const AirValue *v = &f->v[b->result];
+    if ((v->op != AIR_IMM && v->op != AIR_ARG && v->op != AIR_VGET) ||
+        (!air_int_width(v->type) && v->type != AIR_BOOL) ||
+        v->symbol_kind != AIR_SYMBOL_NONE) continue;
+    unsigned i = b->start;
+    while (i < b->end && (i == b->result || !a->last[i])) ++i;
+    if (i != b->end) continue;
+
+    /* A collision can only miss a merge. Folded immediates may still have
+     * operand indices or aux bits from the original arithmetic operation. */
+    unsigned slot = (unsigned)(v->imm ^ (v->imm >> 32) ^ (v->op * 17u)) & 63;
+    if (slots[slot] && !fixed) {
+      unsigned other = slots[slot] - 1;
+      const AirValue *r = &f->v[f->block[other].result];
+      if (v->op == r->op && v->type == r->type && v->imm == r->imm &&
+          (v->op == AIR_IMM || v->aux == r->aux)) {
+        redirect[k] = other;
+        merged |= bit;
+        continue;
+      }
+    }
+    slots[slot] = (unsigned char)(k + 1);
+  }
+  return merged;
+}
+
+/* Compact reachable blocks in order and renumber every block/value reference.
+ * Only the shared optimizer supplies up-to-date liveness for return merging.
+ * LADDR keeps labelled blocks rooted, JMPI and raw asm have unknown edges. */
+static unsigned air_compact_blocks(AirFunction *f, AirAllocation *alloc,
+                                    unsigned cap, int merge_returns) {
   enum { AIR_UNREACH_CAP = 128 };
   if (!f->block || f->nb <= 1 || cap > AIR_UNREACH_CAP || f->nb > cap || f->nasms ||
+      (f->nswitches && !f->switches) || (f->nswitch_cases && !f->switch_cases) ||
       f->x64_gnu_setjmp || f->block_counts || f->branch_prob ||
       f->ncir_hazard_certs || f->e2k_blocks ||
       (f->x64_opt_flags & AIR_X64_OPT_NO_CFG_CLEANUP))
     return 0;
   for (unsigned k = 0; k < f->nb; k++)
     if (f->block[k].exit == AIR_JMPI) return 0;
+  merge_returns = merge_returns && f->nb <= 64 && !f->has_setjmp &&
+      !f->x64_debug && !f->x64_cfi && !f->cir_hazard_certs &&
+      !f->sysv_ret_abi && !f->ret_f64 && alloc && alloc->last;
+  uint64_t returns = 0, fallthrough = 0;
   uint64_t reach[2] = {0,0};
   unsigned stack[AIR_UNREACH_CAP], depth = 0;
 #define AIR_UNREACH_MARK(i) do { unsigned _i = (i); \
     if (_i < f->nb && !(reach[_i >> 6] & (UINT64_C(1) << (_i & 63)))) { \
       reach[_i >> 6] |= UINT64_C(1) << (_i & 63); stack[depth++] = _i; } } while (0)
   AIR_UNREACH_MARK(0);
-  for (unsigned i = 0; i < f->nv; i++)
-    if (f->v[i].op == AIR_LADDR) AIR_UNREACH_MARK((unsigned)f->v[i].aux);
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (f->v[i].op == AIR_LADDR) {
+      AIR_UNREACH_MARK((unsigned)f->v[i].aux);
+      merge_returns = 0;
+    }
+    if (f->v[i].op == AIR_WASM_TRY) merge_returns = 0;
+  }
   while (depth) {
     unsigned k = stack[--depth];
     const AirBlock *b = &f->block[k];
     switch (b->exit) {
     case AIR_JMP: AIR_UNREACH_MARK(b->target); break;
-    case AIR_JNZ: AIR_UNREACH_MARK(b->target); AIR_UNREACH_MARK(k + 1); break;
-    case AIR_NEXT: AIR_UNREACH_MARK(k + 1); break;
+    case AIR_JNZ: AIR_UNREACH_MARK(b->target); /* fall through */
+    case AIR_NEXT:
+      AIR_UNREACH_MARK(k + 1);
+      if (merge_returns) fallthrough |= UINT64_C(1) << (k + 1);
+      break;
+    case AIR_RET:
+      if (merge_returns) returns |= UINT64_C(1) << k;
+      break;
     case AIR_SWITCH: {
       const AirSwitch *sw = &f->switches[b->target];
       AIR_UNREACH_MARK(sw->default_block);
@@ -1403,22 +1457,33 @@ static unsigned air_remove_unreachable_blocks_policy(AirFunction *f, AirAllocati
         AIR_UNREACH_MARK(f->switch_cases[sw->start + j].block);
       break;
     }
-    default: break; /* RET and TRAP */
+    default: break; /* TRAP */
     }
   }
 #undef AIR_UNREACH_MARK
+  /* The traversal stack is now free for the old-to-representative map. */
+  uint64_t merged = 0;
+  if (returns & (returns - 1)) {
+    merged = air_shared_returns(f, alloc, returns, fallthrough, stack);
+    reach[0] &= ~merged;
+  }
   unsigned old_nb = f->nb, keep = (unsigned)(__builtin_popcountll(reach[0]) + __builtin_popcountll(reach[1]));
   if (keep == old_nb) return 0;
 
   unsigned bmap[AIR_UNREACH_CAP], newnb = 0;
   for (unsigned k = 0; k < old_nb; k++)
     bmap[k] = (reach[k >> 6] & (UINT64_C(1) << (k & 63))) ? newnb++ : UINT32_MAX;
+  while (merged) {
+    unsigned k = (unsigned)__builtin_ctzll(merged);
+    bmap[k] = bmap[stack[k]];
+    merged &= merged - 1;
+  }
   unsigned *vmap = malloc((f->nv ? f->nv : 1) * sizeof *vmap);
   if (!vmap) return 0;
   unsigned w = 0;
   newnb = 0;
   for (unsigned k = 0; k < old_nb; k++) {
-    if (bmap[k] == UINT32_MAX) continue;
+    if (!(reach[k >> 6] & (UINT64_C(1) << (k & 63)))) continue;
     AirBlock nbk = f->block[k];
     unsigned start = w;
     for (unsigned i = f->block[k].start; i < f->block[k].end; i++) {
@@ -1442,15 +1507,20 @@ static unsigned air_remove_unreachable_blocks_policy(AirFunction *f, AirAllocati
     nbk.end = w;
     if (air_exit_has_value(nbk.exit)) nbk.result = vmap[nbk.result];
     if (nbk.exit == AIR_JMP || nbk.exit == AIR_JNZ) nbk.target = bmap[nbk.target];
+    if (merge_returns && nbk.exit == AIR_JNZ && nbk.target == newnb + 1) {
+      nbk.exit = AIR_NEXT;
+      nbk.target = nbk.result = 0;
+    }
     f->block[newnb++] = nbk;
   }
   for (unsigned j = 0; j < f->nswitches; j++) {
-    AirSwitch *sw = &f->switches[j];
-    sw->default_block = bmap[sw->default_block] == UINT32_MAX ? 0 : bmap[sw->default_block];
-    for (unsigned i = 0; i < sw->count; i++) {
-      unsigned *t = &f->switch_cases[sw->start + i].block;
-      *t = bmap[*t] == UINT32_MAX ? 0 : bmap[*t];
-    }
+    unsigned *t = &f->switches[j].default_block;
+    *t = *t < old_nb && bmap[*t] != UINT32_MAX ? bmap[*t] : 0;
+  }
+  /* Multiple switches may share case rows. Remap each physical row once. */
+  for (unsigned i = 0; i < f->nswitch_cases; i++) {
+    unsigned *t = &f->switch_cases[i].block;
+    *t = *t < old_nb && bmap[*t] != UINT32_MAX ? bmap[*t] : 0;
   }
   free(vmap);
   f->nb = newnb;
@@ -1464,7 +1534,11 @@ static unsigned air_remove_unreachable_blocks_policy(AirFunction *f, AirAllocati
 
 /* Legacy callers retain the original 64-block policy. Only source-owned
  * early normalization after explicit UB-edge proofs may request 128. */
-static unsigned air_remove_unreachable_blocks(AirFunction *f, AirAllocation *alloc) {
+static inline unsigned air_remove_unreachable_blocks_policy(AirFunction *f, AirAllocation *alloc,
+                                                             unsigned cap) {
+  return air_compact_blocks(f,alloc,cap,0);
+}
+static inline unsigned air_remove_unreachable_blocks(AirFunction *f, AirAllocation *alloc) {
   return air_remove_unreachable_blocks_policy(f,alloc,64);
 }
 
@@ -2974,7 +3048,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     air_prune_unread_slot_writes(f, alloc);
   if (f->nb > 1)
     air_merge_single_pred_blocks(f, alloc, source);
-  (void)air_remove_unreachable_blocks(f, alloc);
+  (void)air_compact_blocks(f,alloc,64,1);
   air_optimizer_scratch_dispose(&temporary);
   return 1;
 }

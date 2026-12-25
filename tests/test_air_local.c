@@ -45,6 +45,91 @@ static void release(AirAllocation a) {
   free(a.last); free(a.reg); free(a.spill);
 }
 
+/* No frontend involved: 6*7 and 40+2 become 42 only after AIR folding.
+ * The two dispatches share physical case rows, including a range. */
+static void folded_switch_returns(void) {
+  AirValue v[] = {
+    {.op=AIR_ARG}, {.op=AIR_ARG}, IMM(42),
+    IMM(6), IMM(7), {.op=AIR_MUL,.a=3,.b=4},
+    IMM(40), IMM(2), {.op=AIR_ADD,.a=6,.b=7}, IMM(9)
+  };
+  AirBlock b[] = {
+    BLOCK(0,1,AIR_SWITCH,0,0), BLOCK(1,2,AIR_SWITCH,1,1),
+    BLOCK(2,3,AIR_RET,2,0), BLOCK(3,6,AIR_RET,5,0),
+    BLOCK(6,9,AIR_RET,8,0), BLOCK(9,10,AIR_RET,9,0)
+  };
+  AirSwitch sw[] = {{.count=3,.default_block=1}, {.count=3,.default_block=4}};
+  AirSwitchCase cases[] = {{.key=0,.block=2}, {.key=1,.span=2,.block=3}, {.key=4,.block=5}};
+  AirFunction f = {.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=ARRAY_SIZE(b),.argc=1,
+                   .switches=sw,.nswitches=2,.switch_cases=cases,.nswitch_cases=3};
+  AirAllocation a = {0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  assert(f.nb==4 && f.nv==4 && sw[0].default_block==1 && sw[1].default_block==2);
+  assert(cases[0].block==2 && cases[1].block==2 && cases[1].span==2 && cases[2].block==3);
+  assert(v[b[2].result].imm==42 && v[b[3].result].imm==9);
+  assert(air_optimize(&f,&a) && air_valid(&f) && f.nb==4);
+  release(a);
+}
+
+/* The later return must win: block 62 falls through to it after changing
+ * the slot. The earlier switch edge must still read the entry value. */
+static void fallthrough_slot_returns(void) {
+  AirValue v[] = {{.op=AIR_ARG}, VSET(0), VGET, IMM(7), VSET(3), VGET};
+  AirBlock b[64] = {BLOCK(0,2,AIR_SWITCH,0,0), BLOCK(2,3,AIR_RET,2,0)};
+  for (unsigned k=2; k<62; ++k) b[k]=(AirBlock)BLOCK(3,3,AIR_TRAP,0,0);
+  b[62]=(AirBlock)BLOCK(3,5,AIR_NEXT,0,0);
+  b[63]=(AirBlock)BLOCK(5,6,AIR_RET,5,0);
+  AirSwitch sw = {.count=1,.default_block=62};
+  AirSwitchCase row = {.key=1,.block=1};
+  AirVar var = {.type=AIR_I64};
+  AirFunction f = {.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=ARRAY_SIZE(b),.argc=1,
+                   .vars=&var,.nvars=1,.switches=&sw,.nswitches=1,
+                   .switch_cases=&row,.nswitch_cases=1};
+  AirAllocation a = {0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  assert(f.nb==3 && row.block==2 && sw.default_block==1);
+  assert(b[1].exit==AIR_NEXT && v[b[1].end-1].op==AIR_VSET);
+  assert(b[2].exit==AIR_RET && v[b[2].result].op==AIR_VGET);
+  release(a);
+}
+
+static void conditional_returns(void) {
+  for (int mode=0; mode<9; ++mode) {
+    AirValue v[] = {
+      {.op=AIR_ARG}, IMM(42), {.op=AIR_ARG}, IMM(42), {.op=AIR_NOP}
+    };
+    AirBlock b[] = {
+      BLOCK(0,1,AIR_JNZ,0,2), BLOCK(1,2,AIR_RET,1,0), BLOCK(2,5,AIR_RET,3,0)
+    };
+    AirFunction f = {.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=ARRAY_SIZE(b),.argc=1};
+    switch (mode) {
+    case 0: break;
+    case 1: /* Both results become argument 0 after the identity rewrite. */
+      v[1]=(AirValue){.op=AIR_ARG};
+      v[3].imm=0;
+      v[4]=(AirValue){.op=AIR_ADD,.a=2,.b=3};
+      b[2].result=4;
+      break;
+    case 2: v[4]=(AirValue){.op=AIR_STORE,.a=2,.b=3,.aux=8}; break;
+    case 3: v[4]=(AirValue){.op=AIR_LOAD,.a=2,.aux=8|AIR_MEM_VOLATILE}; break;
+    case 4: v[4]=(AirValue){.op=AIR_UDIV,.a=3,.b=2}; break;
+    case 5: v[3].type=AIR_U64; break;
+    case 6: v[3].symbol_kind=AIR_SYMBOL_WASM_TABLE; break;
+    case 7: f.x64_opt_flags=AIR_X64_OPT_NO_CFG_CLEANUP; break;
+    case 8: v[4]=(AirValue){.op=AIR_LADDR,.aux=2}; break;
+    }
+    AirAllocation a = {0};
+    assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+    if (mode<2) {
+      assert(f.nb==2 && b[0].exit==AIR_NEXT && b[1].exit==AIR_RET && !a.last[0]);
+      assert(v[b[1].result].op==(mode ? AIR_ARG : AIR_IMM));
+    } else {
+      assert(f.nb==3 && b[0].exit==AIR_JNZ && b[0].target==2);
+    }
+    release(a);
+  }
+}
+
 /* The forward scan sees the latch before the lower-numbered header. A
  * second liveness pass must carry the high destination slot across b4 to b3. */
 static void wide_copy_coalescing(int write_src) {
@@ -2693,6 +2778,9 @@ static void and_all_bits_width(void) {
 }
 
 int main(void) {
+  folded_switch_returns();
+  fallthrough_slot_returns();
+  conditional_returns();
   and_all_bits_width();
   known_bits_sext();
   known_bits_signed_compare();
