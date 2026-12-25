@@ -651,6 +651,7 @@ static size_t tier_emit_slowpath(AirTarget target, uint8_t *dst, size_t cap,
 static int tier_codegen(AirTarget target, AirFunction *f, AirAllocation *alloc,
                         AirMachineCode *code, AirRelocs *relocs, AirCompileError *error) {
   switch (target) {
+#ifndef AIR_E2K_ONLY
   case AIR_TARGET_X64_SYSV:
     return air_codegen_x64_sysv(f, alloc, code, relocs, error);
   case AIR_TARGET_X64_WIN64:
@@ -661,6 +662,7 @@ static int tier_codegen(AirTarget target, AirFunction *f, AirAllocation *alloc,
     return air_codegen_risc(1, f, alloc, code, relocs, error);
   case AIR_TARGET_S390X:
     return air_codegen_s390x(f, alloc, code, relocs, error);
+#endif
   default:
     return air_compile_fail(error, "unsupported tiering target", 0);
   }
@@ -1286,7 +1288,12 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
           air_pgo_hints_free(&live_hints);
           have_real_pgo = 0;
         }
-        if (!air_valid(opt_f) || !air_optimize_target(opt_f, &alloc, 1))
+      }
+      /* Run air_optimize_target once CFG_THREAD is active so diamond-folding
+       * and single-pred block merging fire even when slp_fn enabled the flag. */
+      if (threaded || !(te->f.x64_opt_flags & AIR_X64_OPT_CFG_THREAD)) {
+        if ((!opt_f->skip_verify && !air_valid(opt_f)) ||
+            !air_optimize_target(opt_f, &alloc, 1))
           ok = 0;
       }
     }

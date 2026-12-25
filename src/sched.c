@@ -4215,7 +4215,10 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
                 compacted += saved;
                 len -= saved;
                 reg_end -= saved;
-                compute_block_last_use(f, b, last_use);
+                /* Only rescan last_use mid-loop if another AEGraph region follows
+                 * in this block; the post-loop pass refreshes it once for list sched. */
+                if (we - saved < len)
+                  compute_block_last_use(f, b, last_use);
               }
             }
           }
