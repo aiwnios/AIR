@@ -33,6 +33,7 @@ join:
 DRIVER = """
 unsigned long bridged(unsigned sel, unsigned long a, unsigned long b);
 unsigned long folded(unsigned sel, unsigned long a, unsigned long b);
+unsigned long changed(unsigned sel, unsigned long a, unsigned long b);
 int main(void) {
   static const unsigned long v[] = {0, 1, 7, 8, 9, 10, 1UL << 63, ~0UL};
   for (unsigned s = 0; s < 2; s++)
@@ -42,6 +43,11 @@ int main(void) {
         unsigned long expected = x < 9 ? x : (s ? 49153 : 49154);
         if (bridged(s, v[i], v[j]) != expected) return 1;
         if (folded(s, v[i], v[j]) != expected) return 2;
+        if (!s && x < 9) {
+          x ^= 8;
+          expected = x < 9 ? x : 49155;
+        }
+        if (changed(s, v[i], v[j]) != expected) return 3;
       }
   return 0;
 }
@@ -58,6 +64,9 @@ def main():
         (root / "probe.c").write_text(
             SOURCE.replace("NAME", "bridged").replace("RESULT", "if (x < 9) return x; return 49155;")
             + SOURCE.replace("NAME", "folded").replace("RESULT", "return x;")
+            # An intervening write invalidates an otherwise-identical predicate.
+            + SOURCE.replace("NAME", "changed").replace("bridge2:", "bridge2: x ^= 8;")
+                    .replace("RESULT", "if (x < 9) return x; return 49155;")
         )
         (root / "driver.c").write_text(DRIVER)
         env = dict(os.environ, AIRCC_CLANG="/no/external/clang")
@@ -78,7 +87,8 @@ def main():
         # Keep both initial compares, but eliminate the third one at the
         # join: the manually folded control has exactly two on the baseline.
         assert (counts.get("bridged"), counts.get("folded")) == (2, 2), counts
-        print("native C23 repeated join: 2 compares in each variant, 128 execution cases")
+        print("native C23 repeated join: 2 compares in pure join/control; "
+              "128 execution cases per variant including a writing bridge")
     return 0
 
 

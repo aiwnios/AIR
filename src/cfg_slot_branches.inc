@@ -115,7 +115,10 @@ static void air_rewrite_slot_branches(AirFunction *f, AirAllocation *a) {
     air_rewrite_phi_edges(f,a);
     return;
   }
-  uint64_t maybe_forwarded=f->skip_verify?0:(all_multiple&forwarded);
+  /* skip_verify elides redundant verifier work, not the join optimization.
+   * Candidate discovery is structural; the one admitted attempt still
+   * validates the function, proves all incoming arms, and rechecks on commit. */
+  uint64_t maybe_forwarded=all_multiple&forwarded;
   while (all_multiple) {
     unsigned join=air_cfg_take(&all_multiple);
     AirEdgeTest repeated;

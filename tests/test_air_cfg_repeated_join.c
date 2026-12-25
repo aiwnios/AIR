@@ -161,10 +161,12 @@ static const char bridged_src[] =
 static void bridged_test(void) {
   unsigned last[32];
   AirAllocation a={.last=last,.cap=32};
-  for (unsigned invert=0;invert<2;invert++) {
+  for (unsigned mode=0;mode<4;mode++) {
+    unsigned invert=mode&1, trusted=mode>>1;
     AirTextProgram *p=parse_fixture(bridged_src);
     AirTextProgram *m=parse_fixture(bridged_src);
     AirFunction *f=air_text_function(p), *machine=air_text_function(m);
+    f->skip_verify=machine->skip_verify=trusted;
     if (invert) f->v[16].aux=machine->v[16].aux=AIR_CC_UGE;
     AirCfgRepeatedTest proof;
     assert(air_cfg_prove_repeated_test(f,BR_JOIN,&proof) && proof.truth==!invert);
