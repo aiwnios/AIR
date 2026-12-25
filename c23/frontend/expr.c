@@ -1280,13 +1280,6 @@ static Expr *fpclassify_builtin(Parser *p,Tok t){
     if(constexpr_arithmetic(a))return integer(t.loc,sint(),table[constant_fpclass(a,shape)]);
     Expr *e=mk(X_FPCLASSIFY,sint(),t.loc,a,NULL);e->fpclasses=table;return e;
 }
-static bool float_width_suffix(const char *suffix,unsigned *bits){
-    if(!suffix[0])*bits=64;
-    else if(suffix[0]=='f'&&!suffix[1])*bits=32;
-    else if(suffix[0]=='l'&&!suffix[1])*bits=80;
-    else return false;
-    return true;
-}
 static uint64_t nan_payload(Parser *p,Tok t){
     Expr *e=p_assignment(p);
     if(e->kind!=X_STRING||e->type->base->size!=1)
@@ -1432,7 +1425,7 @@ static Expr *vector_builtin(Parser *p,Tok t,ExprKind kind){
 }
 static Expr *x64_bmi_expr(Parser *p,Tok t,unsigned bmi){
     unsigned width=air_x64_bmi_width(bmi),op=air_x64_bmi_operation(bmi);
-    unsigned isa=op<=AIR_BMI_BEXTR?FE_X64_BMI:FE_X64_BMI2;
+    unsigned isa=fe_x64_bmi_isa(bmi);
     /* At file scope, typeof/sizeof/_Generic can inspect the signature
        under the pragma without producing any machine instruction. */
     unsigned available=p->function?p->function->x64_isa:t.x64_isa;
@@ -1729,8 +1722,8 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
     case 'b':
         return bit_intrinsic(p,t,s);
     case 'c':
-        if(!strncmp(s,"cimag",5)&&float_width_suffix(s+5,&width))return complex_part_builtin(p,t,true,width);
-        if(!strncmp(s,"creal",5)&&float_width_suffix(s+5,&width))return complex_part_builtin(p,t,false,width);
+        if(!strncmp(s,"cimag",5)&&fe_float_width_suffix(s+5,&width))return complex_part_builtin(p,t,true,width);
+        if(!strncmp(s,"creal",5)&&fe_float_width_suffix(s+5,&width))return complex_part_builtin(p,t,false,width);
         if(!strcmp(s,"complex")){
             p_expect(p,"(");Expr *re=p_value(p_assignment(p));p_expect(p,",");
             Expr *im=p_value(p_assignment(p));p_expect(p,")");
@@ -1796,7 +1789,7 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
                   !p->options->no_sse));
             return e;
         }
-        if(!strncmp(s,"fabs",4)&&float_width_suffix(s+4,&width)){
+        if(!strncmp(s,"fabs",4)&&fe_float_width_suffix(s+4,&width)){
             Type *f=width==80?fe_long_double(p->options):fe_basic(TY_FLOAT,width);
             p_expect(p,"(");Expr *a=assign_in(p,p_assignment(p),f);p_expect(p,")");
             if(constexpr_arithmetic(a)){
@@ -1815,7 +1808,7 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
         return bit_intrinsic(p,t,s);
     case 'h':
         if(!strcmp(s,"has_attribute"))return has_attribute_builtin(p,t);
-        if(!strncmp(s,"huge_val",8)&&float_width_suffix(s+8,&width))
+        if(!strncmp(s,"huge_val",8)&&fe_float_width_suffix(s+8,&width))
             return float_special_builtin(p,t,false,false,width);
         return NULL;
     case 'i':
@@ -1873,7 +1866,7 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
             }
             return NULL;
         }
-        if(s[1]=='n'&&s[2]=='f'&&float_width_suffix(s+3,&width))
+        if(s[1]=='n'&&s[2]=='f'&&fe_float_width_suffix(s+3,&width))
             return float_special_builtin(p,t,false,false,width);
         return NULL;
     case 'l':
@@ -1906,9 +1899,9 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
     }
     case 'n':
         if(s[1]=='a'&&s[2]=='n'){
-            if(s[3]=='s'&&float_width_suffix(s+4,&width))
+            if(s[3]=='s'&&fe_float_width_suffix(s+4,&width))
                 return float_special_builtin(p,t,false,true,width);
-            if(float_width_suffix(s+3,&width))
+            if(fe_float_width_suffix(s+3,&width))
                 return float_special_builtin(p,t,true,false,width);
             return NULL;
         }
@@ -2018,65 +2011,24 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
     default:return NULL;
     }
 }
-/* Dispatch builtins with the "__atomic_" prefix already stripped. */
 static Expr *gnu_atomic_builtin(Parser *p,Tok t,const char *s){
-    size_t len=strlen(s);
-    if(len&&s[len-1]>='1'&&s[len-1]<='8'){
-        FeSizedAtomic sized=fe_sized_atomic_suffix(s,false);
-        if(!sized.width)return NULL;
-        return atomic_builtin(p,t,sized.op,!sized.fetch?ATOMIC_GNU_N:
-            sized.return_new?ATOMIC_GNU_FETCH_NEW:ATOMIC_GNU_FETCH,sized.width);
-    }
-    bool return_new=false;
-    const char *fetch=fe_gnu_atomic_fetch_len(s,len,&return_new);
-    if(fetch)return atomic_builtin(p,t,fetch,return_new?ATOMIC_GNU_FETCH_NEW:ATOMIC_GNU_FETCH,0);
-    switch(s[0]){
-    case 'a':
-        return !strcmp(s,"always_lock_free")?gnu_atomic_lock_free(p,t):NULL;
-    case 'c':
-        if(!strcmp(s,"clear"))return gnu_atomic_flag(p,t,true);
-        if(!strncmp(s,"compare_exchange",16)){
-            if(!s[16])return gnu_atomic_generic(p,t);
-            if(s[16]=='_'&&s[17]=='n'&&!s[18])return atomic_builtin(p,t,"compare_exchange",ATOMIC_GNU_N,0);
-        }
-        return NULL;
-    case 'e':
-        if(!strncmp(s,"exchange",8)){
-            if(!s[8])return gnu_atomic_generic(p,t);
-            if(s[8]=='_'&&s[9]=='n'&&!s[10])return atomic_builtin(p,t,"exchange",ATOMIC_GNU_N,0);
-        }
-        return NULL;
-    case 'i':
-        return !strcmp(s,"is_lock_free")?gnu_atomic_lock_free(p,t):NULL;
-    case 'l':
-        if(!strncmp(s,"load",4)){
-            if(!s[4])return gnu_atomic_generic(p,t);
-            if(s[4]=='_'&&s[5]=='n'&&!s[6])return atomic_builtin(p,t,"load",ATOMIC_GNU_N,0);
-        }
-        return NULL;
-    case 's':
-        if(!strcmp(s,"signal_fence"))return atomic_builtin(p,t,s,ATOMIC_GNU_N,0);
-        if(!strncmp(s,"store",5)){
-            if(!s[5])return gnu_atomic_generic(p,t);
-            if(s[5]=='_'&&s[6]=='n'&&!s[7])return atomic_builtin(p,t,"store",ATOMIC_GNU_N,0);
-        }
-        return NULL;
-    case 't':
-        if(!strcmp(s,"test_and_set"))return gnu_atomic_flag(p,t,false);
-        if(!strcmp(s,"thread_fence"))return atomic_builtin(p,t,s,ATOMIC_GNU_N,0);
-        return NULL;
+    const char *op;
+    unsigned width;
+    switch(fe_atomic_suffix(s,&op,&width)){
+    case FE_ATOMIC_FORM_N:return atomic_builtin(p,t,op,ATOMIC_GNU_N,width);
+    case FE_ATOMIC_FORM_FETCH:return atomic_builtin(p,t,op,ATOMIC_GNU_FETCH,width);
+    case FE_ATOMIC_FORM_FETCH_NEW:return atomic_builtin(p,t,op,ATOMIC_GNU_FETCH_NEW,width);
+    case FE_ATOMIC_FORM_GENERIC:return gnu_atomic_generic(p,t);
+    case FE_ATOMIC_FORM_LOCK_FREE:return gnu_atomic_lock_free(p,t);
+    case FE_ATOMIC_FORM_CLEAR:return gnu_atomic_flag(p,t,true);
+    case FE_ATOMIC_FORM_TEST_SET:return gnu_atomic_flag(p,t,false);
     default:return NULL;
     }
 }
-/* Dispatch builtins with the "__sync_" prefix already stripped. */
 static Expr *sync_atomic_builtin(Parser *p,Tok t,const char *s){
-    size_t len=strlen(s);
-    if(len&&s[len-1]>='1'&&s[len-1]<='8'){
-        FeSizedAtomic sized=fe_sized_atomic_suffix(s,true);
-        return sized.sync?gnu_sync_builtin(p,t,sized.sync,sized.width):NULL;
-    }
-    const FeSyncBuiltin *sync=fe_sync_builtin_len(s,len);
-    return sync?gnu_sync_builtin(p,t,sync,0):NULL;
+    unsigned width;
+    const FeSyncBuiltin *sync=fe_sync_suffix(s,&width);
+    return sync?gnu_sync_builtin(p,t,sync,width):NULL;
 }
 static Expr *builtin(Parser *p,Tok t){
     if(t.text[1]!='_')return fe_eq(t,"_Generic")?generic(p,t):NULL;

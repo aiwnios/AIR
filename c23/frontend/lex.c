@@ -545,6 +545,31 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
 #undef LEX_NEXT_SLOT
 }
 
+static inline size_t skip_inactive_comment(const FeLexCursor *cur, size_t i,
+                                           size_t *line, size_t *line_start) {
+  const char *text = cur->text, *start = text + i + 2;
+  if (text[i + 1] == '/') {
+    const char *nl = strchr(start, '\n');
+    return nl ? (size_t)(nl - text) : cur->length;
+  }
+  const char *end = start;
+  for (;;) {
+    const char *star = strchr(end, '*');
+    if (!star)
+      fe_error((SrcLoc){cur->path, (unsigned)*line + 1, (unsigned)(i - *line_start) + 1},
+               "unterminated block comment");
+    if (star[1] == '/') { end = star + 2; break; }
+    end = star + 1;
+  }
+  if (cur->borrowed) {
+    const char *nl;
+    while ((nl = memchr(start, '\n', (size_t)(end - start))) != NULL) {
+      ++*line; start = nl + 1; *line_start = (size_t)(start - text);
+    }
+  }
+  return (size_t)(end - text);
+}
+
 /* Skip non-directive lines inside inactive #if/#ifdef branches without
  * interning identifiers or allocating tokens. Block comments and quoted
  * literals are still scanned so a '#' inside them cannot prematurely match a
@@ -578,28 +603,8 @@ bool fe_lex_skip_inactive_line(FeLexCursor *cur, Tokens *dst, unsigned *end_line
         cur->next_line = next_line; cur->eof = true;
         return false;
       }
-      if (c == '/' && text[i + 1] == '/') {
-        const char *nl = strchr(text + i + 2, '\n');
-        i = nl ? (size_t)(nl - text) : cur->length;
-        continue;
-      }
-      if (c == '/' && text[i + 1] == '*') {
-        const char *cc = text + i + 2;
-        for (;;) {
-          const char *st = strchr(cc, '*');
-          if (!st)
-            fe_error((SrcLoc){cur->path, (unsigned)line + 1, (unsigned)(i - line_start) + 1},
-                     "unterminated block comment");
-          if (st[1] == '/') { cc = st + 2; break; }
-          cc = st + 1;
-        }
-        if (borrowed) {
-          const char *from = text + i + 2, *nl;
-          while ((nl = memchr(from, '\n', (size_t)(cc - from))) != NULL) {
-            ++line; from = nl + 1; line_start = (size_t)(from - text);
-          }
-        }
-        i = (size_t)(cc - text);
+      if (c == '/' && (text[i + 1] == '/' || text[i + 1] == '*')) {
+        i = skip_inactive_comment(cur, i, &line, &line_start);
         bol_comment_hit = true;
         continue;
       }
@@ -628,28 +633,8 @@ bool fe_lex_skip_inactive_line(FeLexCursor *cur, Tokens *dst, unsigned *end_line
         cur->next_line = next_line; cur->eof = true;
         return false;
       }
-      if (c == '/' && text[i + 1] == '/') {
-        const char *nl = strchr(text + i + 2, '\n');
-        i = nl ? (size_t)(nl - text) : cur->length;
-        continue;
-      }
-      if (c == '/' && text[i + 1] == '*') {
-        const char *cc = text + i + 2;
-        for (;;) {
-          const char *st = strchr(cc, '*');
-          if (!st)
-            fe_error((SrcLoc){cur->path, (unsigned)line + 1, (unsigned)(i - line_start) + 1},
-                     "unterminated block comment");
-          if (st[1] == '/') { cc = st + 2; break; }
-          cc = st + 1;
-        }
-        if (borrowed) {
-          const char *from = text + i + 2, *nl;
-          while ((nl = memchr(from, '\n', (size_t)(cc - from))) != NULL) {
-            ++line; from = nl + 1; line_start = (size_t)(from - text);
-          }
-        }
-        i = (size_t)(cc - text);
+      if (c == '/' && (text[i + 1] == '/' || text[i + 1] == '*')) {
+        i = skip_inactive_comment(cur, i, &line, &line_start);
         continue;
       }
       if (c == '"' || c == '\'') {

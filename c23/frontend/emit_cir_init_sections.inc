@@ -18,20 +18,14 @@ static void cinherit_kernel_init_section(CirModule *m){
   bool any=false;for(size_t j=0;j<m->len;j++)
     if(m->fns[j]->section&&!strcmp(m->fns[j]->section,".init.text")){any=true;break;}
   if(!any)return;
-  CLinkLive pin={.names=fe_alloc(m->len*sizeof *pin.names),
-                 .marked=fe_alloc(m->len*sizeof *pin.marked),.queue=fe_alloc(m->len*sizeof *pin.queue)};
+  CLinkLive pin=clink_create(m->len);
   CInitEdge **calls=fe_alloc(m->len*sizeof *calls);unsigned char *life=fe_alloc(m->len);
   size_t *q=fe_alloc(2*m->len*sizeof *q);
   for(size_t j=0;j<m->len;j++){
     const CirFn *f=m->fns[j];
     if(f->private_unplaced)pin.names[pin.count++]=(CLinkFn){f->name,j};
   }
-  clink_name_sort(pin.names,pin.count);
-  for(size_t j=0;j<m->nlinks;j++)clink_symbol(&pin,m->links[j].target);
-  for(size_t j=0;j<m->file_asm.len;j++)clink_asm(&pin,m->file_asm.data[j]);
-  for(size_t j=0;j<m->ndata;j++)for(size_t k=0;k<m->data[j].nrelocs;k++){
-    const CirReloc *r=&m->data[j].relocs[k];clink_symbol(&pin,r->symbol);clink_symbol(&pin,r->subtract);
-  }
+  clink_function_roots(&pin,m);
   for(size_t j=0;j<m->len;j++){
     const CirFn *f=m->fns[j];
     for(size_t b=0;b<f->len;b++)for(size_t n=0;n<f->blocks[b].len;n++){
@@ -43,8 +37,8 @@ static void cinherit_kernel_init_section(CirModule *m){
       }else clink_symbol(&pin,sym);
       if(i->op==CIR_LABEL_MARK&&f->private_unplaced)clink_mark(&pin,j);
       if(i->op==CIR_ASM){
-        const CirAsm *a=i->asm_data;clink_asm(&pin,a->text);
-        for(size_t k=0;k<a->nops;k++)clink_symbol(&pin,a->ops[k].symbol);
+        const CirAsm *a=i->asm_data;
+        clink_inline_asm(&pin,a);
         /* Opaque templates can export another entry or side-section metadata
            referring to the containing function without spelling its name. */
         if(f->private_unplaced&&!cdiscardable_dead_asm(a))clink_mark(&pin,j);
@@ -68,5 +62,5 @@ static void cinherit_kernel_init_section(CirModule *m){
     if(m->fns[j]->private_unplaced&&life[j]==1)m->fns[j]->section=".init.text";
     while(calls[j]){CInitEdge *e=calls[j];calls[j]=e->next;free(e);}
   }
-  free(q);free(life);free(calls);free(pin.names);free(pin.marked);free(pin.queue);
+  free(q);free(life);free(calls);clink_free(&pin);
 }

@@ -55,8 +55,7 @@ static int cbtruth(const CBoolValue *v,CV id,const unsigned char *params,size_t 
 }
 static void cprivate_bool_branches(CirModule *m){
   if(!m->len)return;
-  CLinkLive escape={.names=fe_alloc(m->len*sizeof *escape.names),
-                    .queue=fe_alloc(m->len*sizeof *escape.queue),.marked=fe_alloc(m->len*sizeof *escape.marked)};
+  CLinkLive escape=clink_create(m->len);
   unsigned char **facts=fe_alloc(m->len*sizeof *facts);
   for(size_t j=0;j<m->len;j++){
     const CirFn *f=m->fns[j];bool candidate=false;
@@ -71,12 +70,7 @@ static void cprivate_bool_branches(CirModule *m){
     facts[j]=fe_alloc(f->nparams*sizeof **facts);
   }
   if(!escape.count)goto done;
-  clink_name_sort(escape.names,escape.count);
-  for(size_t j=0;j<m->nlinks;j++)clink_symbol(&escape,m->links[j].target);
-  for(size_t j=0;j<m->file_asm.len;j++)clink_asm(&escape,m->file_asm.data[j]);
-  for(size_t j=0;j<m->ndata;j++)for(size_t k=0;k<m->data[j].nrelocs;k++){
-    const CirReloc *r=&m->data[j].relocs[k];clink_symbol(&escape,r->symbol);clink_symbol(&escape,r->subtract);
-  }
+  clink_function_roots(&escape,m);
   for(size_t j=0;j<m->len;j++){
     const CirFn *f=m->fns[j];CBoolValue *v=NULL;
     for(size_t b=0;b<f->len;b++)for(size_t n=0;n<f->blocks[b].len;n++){
@@ -97,10 +91,7 @@ static void cprivate_bool_branches(CirModule *m){
           }
         }
       }else clink_symbol(&escape,sym);
-      if(i->op==CIR_ASM){
-        clink_asm(&escape,i->asm_data->text);
-        for(size_t k=0;k<i->asm_data->nops;k++)clink_symbol(&escape,i->asm_data->ops[k].symbol);
-      }
+      if(i->op==CIR_ASM)clink_inline_asm(&escape,i->asm_data);
     }
     free(v);
   }
@@ -120,5 +111,5 @@ static void cprivate_bool_branches(CirModule *m){
   }
 done:
   for(size_t j=0;j<m->len;j++)free(facts[j]);
-  free(facts);free(escape.names);free(escape.queue);free(escape.marked);
+  free(facts);clink_free(&escape);
 }

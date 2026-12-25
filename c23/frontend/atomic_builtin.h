@@ -55,19 +55,6 @@ static inline const char *fe_gnu_atomic_fetch_len(const char *s, size_t len,
   return canonical[idx];
 }
 
-static inline const char *fe_gnu_atomic_fetch_suffix(const char *s,
-                                                     bool *return_new) {
-  return fe_gnu_atomic_fetch_len(s, strlen(s), return_new);
-}
-
-/* Share the exact supported GNU fetch spellings with __has_builtin. */
-static inline const char *fe_gnu_atomic_fetch(const char *name,
-                                              bool *return_new) {
-  if (strncmp(name, "__atomic_", 9))
-  return NULL;
-  return fe_gnu_atomic_fetch_suffix(name + 9, return_new);
-}
-
 typedef enum {
   FE_SYNC_FETCH, FE_SYNC_FETCH_NEW, FE_SYNC_VALUE_CAS, FE_SYNC_BOOL_CAS,
   FE_SYNC_EXCHANGE, FE_SYNC_RELEASE, FE_SYNC_FENCE
@@ -137,103 +124,70 @@ static inline const FeSyncBuiltin *fe_sync_builtin_len(const char *s,
   }
 }
 
-static inline const FeSyncBuiltin *fe_sync_builtin_suffix(const char *s) {
-  return fe_sync_builtin_len(s, strlen(s));
+/* The parser and __has_builtin must accept exactly the same widths.
+   Strip a fixed-mode suffix in place, keeping the original spelling intact. */
+static inline unsigned fe_atomic_width(const char *s, size_t *len) {
+  size_t n = *len;
+  if (n >= 3 && s[n-2] == '_' && strchr("1248", s[n-1])) {
+    *len -= 2;
+    return s[n-1] - '0';
+  }
+  if (n >= 4 && !memcmp(s+n-3, "_16", 3)) {
+    *len -= 3;
+    return 16;
+  }
+  return 0;
 }
 
-static inline const FeSyncBuiltin *fe_sync_builtin(const char *name) {
-  if (strncmp(name, "__sync_", 7))
-  return NULL;
-  return fe_sync_builtin_suffix(name + 7);
-}
-
-/* The GNU fixed-mode entry points deliberately take a void pointer.
-   Match only exact public operation names and supported widths. */
-typedef struct {
-  unsigned width;
-  const char *op;
-  const FeSyncBuiltin *sync;
-  bool fetch, return_new;
-} FeSizedAtomic;
-
-static inline FeSizedAtomic fe_sized_atomic_suffix(const char *s, bool sync) {
-  FeSizedAtomic b = {0};
+static inline const FeSyncBuiltin *fe_sync_suffix(const char *s, unsigned *width) {
   size_t len = strlen(s);
-  unsigned width = 0;
-  size_t stem_len = 0;
-  if (len >= 3 && s[len - 2] == '_') {
-    switch (s[len - 1]) {
-      case '1' :
-      width = 1;
-      break;
-      case '2' :
-      width = 2;
-      break;
-      case '4' :
-      width = 4;
-      break;
-      case '8' :
-      width = 8;
-      break;
-      default :
-      return b;
-    }
-    stem_len = len - 2;
-  } else if (len >= 4 && s[len - 3] == '_' && s[len - 2] == '1' &&
-             s[len - 1] == '6') {
-    width = 16;
-    stem_len = len - 3;
-  } else {
-    return b;
-  }
-  if (sync) {
-    /* AIR's native legacy sync operations only support <= 64 bits. */
-    if (width == 16)
-    return b;
-    const FeSyncBuiltin *sb = fe_sync_builtin_len(s, stem_len);
-    if (!sb || sb->kind == FE_SYNC_FENCE)
-    return b;
-    b.sync = sb;
-    b.op = sb->op;
-  } else {
-    b.op = fe_gnu_atomic_fetch_len(s, stem_len, &b.return_new);
-    if (b.op) {
-      b.fetch = true;
-    } else {
-      switch (stem_len) {
-        case 4 :
-        if (!memcmp(s, "load", 4))
-        b.op = "load";
-        break;
-        case 5 :
-        if (!memcmp(s, "store", 5))
-        b.op = "store";
-        break;
-        case 8 :
-        if (!memcmp(s, "exchange", 8))
-        b.op = "exchange";
-        break;
-        case 16 :
-        if (!memcmp(s, "compare_exchange", 16))
-        b.op = "compare_exchange";
-        break;
-        default :
-        break;
-      }
-      if (!b.op)
-      return b;
-    }
-  }
-  b.width = width;
-  return b;
+  *width = fe_atomic_width(s, &len);
+  if (*width == 16) return NULL;
+  const FeSyncBuiltin *b = fe_sync_builtin_len(s, len);
+  return *width && b && b->kind == FE_SYNC_FENCE ? NULL : b;
 }
 
-static inline FeSizedAtomic fe_sized_atomic(const char *name) {
-  if (!strncmp(name, "__sync_", 7))
-  return fe_sized_atomic_suffix(name + 7, true);
-  if (!strncmp(name, "__atomic_", 9))
-  return fe_sized_atomic_suffix(name + 9, false);
-  FeSizedAtomic b = {0};
-  return b;
+typedef enum {
+  FE_ATOMIC_FORM_NONE, FE_ATOMIC_FORM_N, FE_ATOMIC_FORM_GENERIC, FE_ATOMIC_FORM_FETCH,
+  FE_ATOMIC_FORM_FETCH_NEW, FE_ATOMIC_FORM_LOCK_FREE, FE_ATOMIC_FORM_CLEAR, FE_ATOMIC_FORM_TEST_SET
+} FeAtomicForm;
+
+static inline const char *fe_atomic_access(const char *s, size_t len) {
+  switch (len) {
+    case 4: return !memcmp(s, "load", 4) ? "load" : NULL;
+    case 5: return !memcmp(s, "store", 5) ? "store" : NULL;
+    case 8: return !memcmp(s, "exchange", 8) ? "exchange" : NULL;
+    case 16: return !memcmp(s, "compare_exchange", 16) ? "compare_exchange" : NULL;
+    default: return NULL;
+  }
+}
+
+/* Fixed-width GNU operations use the scalar (_n) calling convention.
+   Only unsuffixed names can denote a generic operation, fence or flag. */
+static inline FeAtomicForm fe_atomic_suffix(const char *s, const char **op, unsigned *width) {
+  size_t len = strlen(s);
+  *width = fe_atomic_width(s, &len);
+  bool return_new;
+  *op = fe_gnu_atomic_fetch_len(s, len, &return_new);
+  if (*op) return return_new ? FE_ATOMIC_FORM_FETCH_NEW : FE_ATOMIC_FORM_FETCH;
+  bool scalar = !*width && len >= 2 && s[len-2] == '_' && s[len-1] == 'n';
+  *op = fe_atomic_access(s, scalar ? len-2 : len);
+  if (*op) return *width || scalar ? FE_ATOMIC_FORM_N : FE_ATOMIC_FORM_GENERIC;
+  if (*width) return FE_ATOMIC_FORM_NONE;
+  switch (s[0]) {
+    case 'a': return !strcmp(s, "always_lock_free") ? FE_ATOMIC_FORM_LOCK_FREE : FE_ATOMIC_FORM_NONE;
+    case 'i': return !strcmp(s, "is_lock_free") ? FE_ATOMIC_FORM_LOCK_FREE : FE_ATOMIC_FORM_NONE;
+    case 'c': return !strcmp(s, "clear") ? FE_ATOMIC_FORM_CLEAR : FE_ATOMIC_FORM_NONE;
+    case 't':
+      if (!strcmp(s, "test_and_set")) return FE_ATOMIC_FORM_TEST_SET;
+      if (strcmp(s, "thread_fence")) return FE_ATOMIC_FORM_NONE;
+      break;
+    case 's':
+      if (strcmp(s, "signal_fence")) return FE_ATOMIC_FORM_NONE;
+      break;
+    default: return FE_ATOMIC_FORM_NONE;
+  }
+  *op = s;
+  return FE_ATOMIC_FORM_N;
 }
 #endif

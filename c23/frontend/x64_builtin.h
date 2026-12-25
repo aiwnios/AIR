@@ -3,6 +3,11 @@
 
 #  include <string.h>
 #  include "air/x64_bmi.h"
+#  include "fe.h"
+
+static inline unsigned fe_x64_bmi_isa(unsigned mode) {
+  return air_x64_bmi_operation(mode) <= AIR_BMI_BEXTR ? FE_X64_BMI : FE_X64_BMI2;
+}
 
 /* The *_suffix helpers expect the substring following "__builtin_ia32_". */
 

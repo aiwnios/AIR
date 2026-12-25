@@ -1,6 +1,13 @@
 #ifndef AIR_C23_MATH_BUILTIN_H
 #  define AIR_C23_MATH_BUILTIN_H
 #  include <string.h>
+#  include <stdbool.h>
+
+static inline bool fe_float_width_suffix(const char *s, unsigned *width) {
+  unsigned bits = !*s ? 64 : s[1] ? 0 : *s == 'f' ? 32 : *s == 'l' ? 80 : 0;
+  if (width) *width = bits;
+  return bits != 0;
+}
 
 /* Hosted math entry points with same-precision real arguments/results.
    The target's libm controls rounding, traps and errno as for a normal call. */
@@ -24,15 +31,7 @@ static inline unsigned fe_math_builtin_suffix(const char *s, unsigned *width) {
   } else {
     return 0;
   }
-  unsigned bits = !tail[0] ? 64
-  : tail[0] == 'f' && !tail[1] ? 32
-  : tail[0] == 'l' && !tail[1] ? 80
-  : 0;
-  if (!bits)
-  return 0;
-  if (width)
-  *width = bits;
-  return arity;
+  return fe_float_width_suffix(tail, width) ? arity : 0;
 }
 
 static inline unsigned fe_math_builtin(const char *spelling, unsigned *width) {

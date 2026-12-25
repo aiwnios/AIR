@@ -25,7 +25,7 @@
 #endif
 #include "native_foreign_link.h"
 #include "posit_runtime.h"
-#include "../include/air/abi_profile.h"
+#include "driver_options.h"
 #include "../src/abi_profile.c"
 
 #ifndef AIRCC_LIBEXEC_REL
@@ -41,28 +41,10 @@ typedef struct { InputKind kind; const char *path; } Input;
 typedef enum { LINK, OBJECT, ASSEMBLY, SYNTAX, PREPROCESS, DEPENDENCIES, DUMP_CIR } Stage;
 typedef enum { LTO_OFF, LLVM_LTO_THIN, LLVM_LTO_FULL } LtoMode;
 typedef enum {
-    TARGET_X86_64 = 0,
-    TARGET_AARCH64 = 1,
-    TARGET_RV64 = 2,
-    TARGET_S390X = 3,
-    TARGET_E2K = 4,
-    TARGET_AIRBC = 5,
-    TARGET_WASM32 = 6,
-    TARGET_WASM64 = 7
+#define TARGET(arch, ...) TARGET_##arch = AIR_ARCH_##arch,
+    C23_TARGETS(TARGET)
+#undef TARGET
 } TargetKind;
-static AirAbiArch target_to_abi_arch(TargetKind t) {
-    switch (t) {
-        case TARGET_AARCH64: return AIR_ARCH_AARCH64;
-        case TARGET_RV64: return AIR_ARCH_RV64;
-        case TARGET_S390X: return AIR_ARCH_S390X;
-        case TARGET_E2K: return AIR_ARCH_E2K;
-        case TARGET_AIRBC: return AIR_ARCH_AIRBC;
-        case TARGET_WASM32: return AIR_ARCH_WASM32;
-        case TARGET_WASM64: return AIR_ARCH_WASM64;
-        case TARGET_X86_64:
-        default: return AIR_ARCH_X86_64;
-    }
-}
 typedef struct {
     Args frontend, assembler_flags, dep_targets;
     Input *inputs;
@@ -310,38 +292,13 @@ static const char *const frontend_flags[]={
     "-dM","-C","-fasm","-fno-asm","-fgnu89-inline","-fno-gnu89-inline","-fshort-wchar","-fno-short-wchar","-fshort-enums","-fno-short-enums","-nostdinc","-ffreestanding","-fhosted",
     "-fsignaling-nans","-fno-signaling-nans","-fmath-errno","-fno-math-errno",
     "-fno-trapping-math","-ftrapping-math",
-    "--air-c-private-copy-loop","--no-air-c-private-copy-loop",
-    "--air-loop-idioms","--no-air-loop-idioms",
-    "--air-loop-vectorize","--no-air-loop-vectorize",
-    "--air-frame-slp","--no-air-frame-slp",
-    "--air-strict-aliasing","--no-air-strict-aliasing","--air-tbaa","--no-air-tbaa","-fstrict-aliasing",
-    "--air-vector-aa","--no-air-vector-aa",
-    "--air-lowbits-operands","--no-air-lowbits-operands",
-    "--air-rotate-idioms","--no-air-rotate-idioms",
-    "--air-inline-branchy","--no-air-inline-branchy",
-    "--air-icache-align16","--no-air-icache-align16",
-    "--air-icache-switch","--no-air-icache-switch",
-    "--air-icache-align16-cold-entry","--no-air-icache-align16-cold-entry",
-    "--air-vplan-early-canonicalize","--no-air-vplan-early-canonicalize",
-    "--air-vplan-paired-reduce","--no-air-vplan-paired-reduce",
-    "--air-distinct-unreachable","--no-air-distinct-unreachable",
-    "--air-inline-proven-callbacks","--no-air-inline-proven-callbacks",
-    "--air-c-inline-residency","--no-air-c-inline-residency",
-    "--air-c-inner-mem2reg","--no-air-c-inner-mem2reg",
-    "--air-graph-labels","--no-air-graph-labels",
-    "--air-fixed-memory-builtins","--no-air-fixed-memory-builtins",
-    "--air-freestanding-memory","--no-air-freestanding-memory",
-    "--air-graph-regalloc","--no-air-graph-regalloc",
-    "--air-call-affinity","--no-air-call-affinity",
-    "--air-c-block-provenance","--no-air-c-block-provenance",
-    "--air-x64-frame-xor","--no-air-x64-frame-xor",
-    "--air-x64-narrow-eq-mem","--no-air-x64-narrow-eq-mem",
-    "--air-x64-label-dispatch","--no-air-x64-label-dispatch",
-    "--air-x64-graph-leaf-remat","--no-air-x64-graph-leaf-remat",
-    "--air-x64-label-mask","--no-air-x64-label-mask",
-    "--air-c-dispatch-homes","--no-air-c-dispatch-homes",
-    "--air-var-home-reuse","--no-air-var-home-reuse",
-    "--air-vector-ssa","--no-air-vector-ssa",
+#define FLAG(name, field, off) "--air-" name, "--no-air-" name,
+    C23_FRONTEND_TOGGLES(FLAG)
+#undef FLAG
+#define SELECT(name, bit) "--air-x64-" name, "--no-air-x64-" name,
+    C23_X64_SELECTORS(SELECT)
+#undef SELECT
+    "--air-icache-switch","--no-air-icache-switch","-fstrict-aliasing",
     "-funsigned-bitfields","-fsigned-bitfields","-fno-unsigned-bitfields","-fno-signed-bitfields",
     "-fPIC","-fpic","-fPIE","-fpie","-fno-PIC","-fno-pic","-fno-PIE","-fno-pie",
     "-mcmodel=small","-mcmodel=kernel","-mgeneral-regs-only","-mno-sse","-msse","-mno-sse2","-msse2",
@@ -391,39 +348,11 @@ static void parse(Options *o, const Args *a) {
         else if (prefix(s,"--air-linker=")) { o->linker=s+13; o->explicit_linker=true; }
         else if (prefix(s,"--target=") || eq(s,"-target")) {
             const char *triple=prefix(s,"--target=")?s+9:required(a,&i,s);
-            if (eq(triple,"x86_64-unknown-linux-gnu") || eq(triple,"x86_64-linux-gnu") || eq(triple,"x86_64")) {
-                o->target_triple="x86_64-unknown-linux-gnu";
-                o->target=TARGET_X86_64;
-            } else if (eq(triple,"aarch64-linux-gnu") || eq(triple,"aarch64-unknown-linux-gnu") ||
-                       eq(triple,"aarch64-none-elf") || eq(triple,"aarch64")) {
-                o->target_triple="aarch64-linux-gnu";
-                o->target=TARGET_AARCH64;
-            } else if (eq(triple,"riscv64-linux-gnu") || eq(triple,"riscv64-unknown-linux-gnu") ||
-                       eq(triple,"riscv64-none-elf") || eq(triple,"riscv64")) {
-                o->target_triple="riscv64-linux-gnu";
-                o->target=TARGET_RV64;
-            } else if (eq(triple,"s390x-linux-gnu") || eq(triple,"s390x-unknown-linux-gnu") ||
-                       eq(triple,"s390x")) {
-                o->target_triple="s390x-linux-gnu";
-                o->target=TARGET_S390X;
-            } else if (eq(triple,"e2k-linux-gnu") || eq(triple,"e2k-unknown-linux-gnu") ||
-                       eq(triple,"e2k")) {
-                o->target_triple="e2k-linux-gnu";
-                o->target=TARGET_E2K;
-            } else if (eq(triple,"airbc") || eq(triple,"airbc-none")) {
-                o->target_triple="airbc";
-                o->target=TARGET_AIRBC;
-            } else if (eq(triple,"wasm32-wasi") || eq(triple,"wasm32-unknown-wasi") ||
-                       eq(triple,"wasm32")) {
-                o->target_triple="wasm32-wasi";
-                o->target=TARGET_WASM32;
-            } else if (eq(triple,"wasm64-wasi") || eq(triple,"wasm64-unknown-wasi") ||
-                       eq(triple,"wasm64")) {
-                o->target_triple="wasm64-wasi";
-                o->target=TARGET_WASM64;
-            } else {
+            const C23Target *t=c23_target(triple);
+            if (!t)
                 error("unsupported target triple (supported: x86_64-unknown-linux-gnu, aarch64-linux-gnu, riscv64-linux-gnu, s390x-linux-gnu, e2k-linux-gnu, airbc, wasm32-wasi, wasm64-wasi)",triple);
-            }
+            o->target_triple=t->triple;
+            o->target=(TargetKind)t->arch;
         }
         else if (prefix(s,"--airbc-entry=")) {
             const char *name=s+sizeof("--airbc-entry=")-1;
@@ -445,45 +374,16 @@ static void parse(Options *o, const Args *a) {
                 error("--air-schedule expects fast, full or egraph",NULL);
         } else if (eq(s,"--wasm-object"))
             o->wasm_object=true;
-        else if (eq(s,"--air-global-ssa") || eq(s,"--no-air-global-ssa"))
-            o->shared_ssa=eq(s,"--air-global-ssa")?1:-1;
-        else if (eq(s,"--air-multi-address") || eq(s,"--no-air-multi-address"))
-            o->air_multi_address=eq(s,"--air-multi-address")?1:-1;
-        else if (eq(s,"--air-remat") || eq(s,"--no-air-remat"))
-            o->air_remat=eq(s,"--air-remat")?1:-1;
-        else if (eq(s,"--air-cfg-thread") || eq(s,"--no-air-cfg-thread"))
-            o->air_cfg_thread=eq(s,"--air-cfg-thread")?1:-1;
-        else if (eq(s,"--air-cmov")) o->air_cmov=true;
-        else if (eq(s,"--air-local-slots")) o->air_local_slots=true;
-        else if (eq(s,"--air-shared-epilogue")) o->air_shared_epilogue=true;
-        else if (eq(s,"--air-cfg-cleanup") || eq(s,"--no-air-cfg-cleanup"))
-            o->air_cfg_cleanup=eq(s,"--air-cfg-cleanup")?1:-1;
-        else if (eq(s,"--air-icache-layout") || eq(s,"--no-air-icache-layout"))
-            o->air_icache_layout=eq(s,"--air-icache-layout")?1:-1;
-        else if (eq(s,"--air-fn-layout") || eq(s,"--no-air-fn-layout"))
-            o->air_fn_layout=eq(s,"--air-fn-layout")?1:-1;
-        else if (eq(s,"--air-indirect-mem2reg") || eq(s,"--no-air-indirect-mem2reg"))
-            o->indirect_mem2reg=eq(s,"--air-indirect-mem2reg")?1:-1;
-        else if(eq(s,"--air-indirect-ssa")||eq(s,"--no-air-indirect-ssa"))
-            o->indirect_ssa=eq(s,"--air-indirect-ssa")?1:-1;
-        else if(eq(s,"--air-label-sched")||eq(s,"--no-air-label-sched"))
-            o->label_sched=eq(s,"--air-label-sched")?1:-1;
-        else if(eq(s,"--air-label-combine")||eq(s,"--no-air-label-combine"))
-            o->label_combine=eq(s,"--air-label-combine")?1:-1;
-        else if(eq(s,"--air-indirect-sccp")||eq(s,"--no-air-indirect-sccp"))
-            o->indirect_sccp=eq(s,"--air-indirect-sccp")?1:-1;
-        else if(eq(s,"--air-indirect-gvn")||eq(s,"--no-air-indirect-gvn"))
-            o->indirect_gvn=eq(s,"--air-indirect-gvn")?1:-1;
-        else if (eq(s,"--air-opt-stats")) o->opt_stats=true;
+#define PARSE_PAIR(name, field, dest, off) \
+        else if (eq(s,"--air-" name)) o->field=1; \
+        else if (eq(s,"--no-air-" name)) o->field=-1;
+#define PARSE_ON(name, field) else if (eq(s,"--air-" name)) o->field=true;
+        C23_DRIVER_OPTIONS(PARSE_PAIR, PARSE_ON)
+#undef PARSE_PAIR
+#undef PARSE_ON
         else if (eq(s,"--air-c-mem2reg") || eq(s,"--no-air-c-mem2reg"))
             o->scalar_mem2reg=eq(s,"--air-c-mem2reg");
-        else if (eq(s,"--air-c-scoped-mem2reg") || eq(s,"--no-air-c-scoped-mem2reg"))
-            o->scoped_mem2reg=eq(s,"--air-c-scoped-mem2reg")?1:-1;
-        else if (eq(s,"--air-licm") || eq(s,"--no-air-licm"))
-            o->shared_licm=eq(s,"--air-licm")?1:-1;
         else if (eq(s,"--air-dom-gvn") || eq(s,"--air-simple-pre")) push(&o->frontend,s);
-        else if (eq(s,"--air-global-regalloc") || eq(s,"--no-air-global-regalloc"))
-            o->global_regalloc=eq(s,"--air-global-regalloc")?1:-1;
         else if (eq(s,"-c") || eq(s,"-S") || eq(s,"-fsyntax-only") || eq(s,"-E")) {
             Stage next=eq(s,"-c")?OBJECT:eq(s,"-S")?ASSEMBLY:eq(s,"-E")?PREPROCESS:SYNTAX;
             if (next>o->stage) o->stage=next;
@@ -656,7 +556,7 @@ static void parse(Options *o, const Args *a) {
         if (o->target == TARGET_RV64 && abi_spec &&
             !strncmp(abi_spec, "lp64", 4) && strncmp(abi_spec, "lp64d", 5))
             error("RV64 target only supports -mabi=lp64d", o->x64_abi);
-        if (air_abi_profile_parse(abi_spec, target_to_abi_arch(o->target), o->holyc?1:0,
+        if (air_abi_profile_parse(abi_spec, (AirAbiArch)o->target, o->holyc?1:0,
                                   &o->abi_profile, abi_err, sizeof(abi_err)) != 0) {
             error(abi_err[0]?abi_err:"invalid -mabi= specification", o->x64_abi);
         }
@@ -688,7 +588,7 @@ static void parse(Options *o, const Args *a) {
         if (o->abi_profile.arch != AIR_ARCH_S390X)
             error("unsupported -mabi= option for s390x",o->x64_abi);
         o->x64_abi=NULL;
-    } else if (o->x64_abi && o->abi_profile.arch != target_to_abi_arch(o->target)) {
+    } else if (o->x64_abi && o->abi_profile.arch != (AirAbiArch)o->target) {
         error("unsupported -mabi= option for this target",o->x64_abi);
     }
     if(o->memory_profile){
@@ -728,13 +628,7 @@ static void parse(Options *o, const Args *a) {
     if (o->sysroot && o->target == TARGET_X86_64)
         error("--sysroot is only supported for cross targets", o->sysroot);
     if (o->target != TARGET_X86_64) {
-        const char *tname =
-            o->target == TARGET_RV64 ? "RV64" :
-            o->target == TARGET_S390X ? "s390x" :
-            o->target == TARGET_E2K ? "E2K" :
-            o->target == TARGET_AIRBC ? "AIRBC" :
-            o->target == TARGET_WASM32 ? "wasm32" :
-            o->target == TARGET_WASM64 ? "wasm64" : "AArch64";
+        const char *tname=c23_targets[o->target].name;
         /* Cross targets fail closed on unsupported modes and never inherit
            host x86-64 headers, assembler, linker, or runtime archives. */
         if (o->lto!=LTO_OFF && o->stage<=ASSEMBLY)
@@ -747,7 +641,7 @@ static void parse(Options *o, const Args *a) {
             o->integrated_as=false;
         }
         if (o->debug) error("DWARF debug emission (-g) is not yet supported for this target",tname);
-        if (o->mode16 || (o->x64_abi && o->abi_profile.arch != target_to_abi_arch(o->target)))
+        if (o->mode16 || (o->x64_abi && o->abi_profile.arch != (AirAbiArch)o->target))
             error("x86-specific mode/ABI option is not supported for this target",tname);
         if (!o->explicit_as) {
             o->assembler =
@@ -783,39 +677,15 @@ static void parse(Options *o, const Args *a) {
     if(o->slp==0)push(&o->frontend,"-fno-slp-vectorize");
     else if(o->slp>0)push(&o->frontend,"-fslp-vectorize");
     if(o->scalar_mem2reg&&o->optimize)push(&o->frontend,"--air-c-mem2reg");
-    if(o->scoped_mem2reg)
-        push(&o->frontend,o->scoped_mem2reg>0?"--air-c-scoped-mem2reg":"--no-air-c-scoped-mem2reg");
     if(o->shared_ssa>0&&!o->basic_opt&&!o->optimize)
         error("--air-global-ssa requires -O1, -O2 or -O3",NULL);
     if(o->shared_licm>0&&!o->optimize)error("--air-licm requires -O2 or -O3",NULL);
-    if(o->shared_ssa)
-        push(&o->frontend,o->shared_ssa>0?"--air-global-ssa":"--no-air-global-ssa");
-    if(o->shared_licm)
-        push(&o->frontend,o->shared_licm>0?"--air-licm":"--no-air-licm");
-    if(o->air_multi_address) push(&o->frontend,o->air_multi_address>0?"--air-multi-address":"--no-air-multi-address");
-    if(o->air_remat) push(&o->frontend,o->air_remat>0?"--air-remat":"--no-air-remat");
-    if(o->air_cfg_thread)
-        push(&o->frontend,o->air_cfg_thread>0?"--air-cfg-thread":"--no-air-cfg-thread");
-    if(o->air_cmov) push(&o->frontend,"--air-cmov");
-    if(o->air_local_slots) push(&o->frontend,"--air-local-slots");
-    if(o->air_shared_epilogue) push(&o->frontend,"--air-shared-epilogue");
-    if(o->air_cfg_cleanup>0) push(&o->frontend,"--air-cfg-cleanup");
-    else if(o->air_cfg_cleanup<0) push(&o->frontend,"--no-air-cfg-cleanup");
-    if(o->air_icache_layout)
-        push(&o->frontend,o->air_icache_layout>0?"--air-icache-layout":"--no-air-icache-layout");
-    if(o->air_fn_layout)
-        push(&o->frontend,o->air_fn_layout>0?"--air-fn-layout":"--no-air-fn-layout");
-    if(o->indirect_mem2reg)
-        push(&o->frontend,o->indirect_mem2reg>0?"--air-indirect-mem2reg":"--no-air-indirect-mem2reg");
-    if(o->indirect_ssa)
-        push(&o->frontend,o->indirect_ssa>0?"--air-indirect-ssa":"--no-air-indirect-ssa");
-    if(o->label_sched)push(&o->frontend,o->label_sched>0?"--air-label-sched":"--no-air-label-sched");
-    if(o->label_combine)push(&o->frontend,o->label_combine>0?"--air-label-combine":"--no-air-label-combine");
-    if(o->indirect_sccp)push(&o->frontend,o->indirect_sccp>0?"--air-indirect-sccp":"--no-air-indirect-sccp");
-    if(o->indirect_gvn)push(&o->frontend,o->indirect_gvn>0?"--air-indirect-gvn":"--no-air-indirect-gvn");
-    if(o->opt_stats) push(&o->frontend,"--air-opt-stats");
-    if(o->global_regalloc)
-        push(&o->frontend,o->global_regalloc>0?"--air-global-regalloc":"--no-air-global-regalloc");
+#define FORWARD_PAIR(name, field, dest, off) \
+    if(o->field) push(&o->frontend,o->field>0?"--air-" name:"--no-air-" name);
+#define FORWARD_ON(name, field) if(o->field) push(&o->frontend,"--air-" name);
+    C23_DRIVER_OPTIONS(FORWARD_PAIR, FORWARD_ON)
+#undef FORWARD_PAIR
+#undef FORWARD_ON
     if (!o->schedule) o->schedule=o->optimize?"egraph":"fast";
     if(o->sibling_calls>0 ||
        (o->sibling_at_level && !o->sibling_calls && o->sibling_default))

@@ -968,40 +968,14 @@ static unsigned feature(PP *p, Tok op, Seq a) {
       return 0;
     switch (t.text[2]) {
     case 's': {
-      if (strncmp(t.text, "__sync_", 7))
-        return 0;
-      const char *s = t.text + 7;
-      return fe_sync_builtin_suffix(s) || fe_sized_atomic_suffix(s, true).width;
+      unsigned width;
+      return !strncmp(t.text, "__sync_", 7) && fe_sync_suffix(t.text + 7, &width);
     }
     case 'a': {
-      if (strncmp(t.text, "__atomic_", 9))
-        return 0;
-      const char *s = t.text + 9;
-      size_t len = strlen(s);
-      if (len && s[len - 1] >= '1' && s[len - 1] <= '8')
-        return fe_sized_atomic_suffix(s, false).width != 0;
-      if (fe_gnu_atomic_fetch_len(s, len, NULL))
-        return 1;
-      switch (s[0]) {
-      case 'a':
-        return !strcmp(s, "always_lock_free");
-      case 'c':
-        return !strcmp(s, "clear") || !strcmp(s, "compare_exchange") ||
-               !strcmp(s, "compare_exchange_n");
-      case 'e':
-        return !strcmp(s, "exchange") || !strcmp(s, "exchange_n");
-      case 'i':
-        return !strcmp(s, "is_lock_free");
-      case 'l':
-        return !strcmp(s, "load") || !strcmp(s, "load_n");
-      case 's':
-        return !strcmp(s, "signal_fence") || !strcmp(s, "store") ||
-               !strcmp(s, "store_n");
-      case 't':
-        return !strcmp(s, "test_and_set") || !strcmp(s, "thread_fence");
-      default:
-        return 0;
-      }
+      unsigned width;
+      const char *name;
+      return !strncmp(t.text, "__atomic_", 9) &&
+             fe_atomic_suffix(t.text + 9, &name, &width) != FE_ATOMIC_FORM_NONE;
     }
     case 'b': {
       if (strncmp(t.text, "__builtin_", 10))
@@ -1037,30 +1011,24 @@ static unsigned feature(PP *p, Tok op, Seq a) {
         if (!strcmp(s, "c23_va_start") || !strcmp(s, "choose_expr") ||
             !strcmp(s, "clear_padding") || !strcmp(s, "constant_p"))
           return 1;
-        if (!strncmp(s, "cimag", 5) || !strncmp(s, "creal", 5)) {
-          const char *tail = s + 5;
-          return !tail[0] || ((tail[0] == 'f' || tail[0] == 'l') && !tail[1]);
-        }
+        if (!strncmp(s, "cimag", 5) || !strncmp(s, "creal", 5))
+          return fe_float_width_suffix(s + 5, NULL);
         return fe_bit_intrinsic_suffix(s, NULL, NULL) != FE_BIT_NONE;
       case 'e':
         if (!strncmp(s, "expect", 6))
           return !s[6] || !strcmp(s + 6, "_with_probability");
         return !strcmp(s, "extract_return_addr");
       case 'f':
-        if (!strncmp(s, "fabs", 4)) {
-          const char *tail = s + 4;
-          return !tail[0] || ((tail[0] == 'f' || tail[0] == 'l') && !tail[1]);
-        }
+        if (!strncmp(s, "fabs", 4))
+          return fe_float_width_suffix(s + 4, NULL);
         if (!strcmp(s, "fpclassify") || !strcmp(s, "frame_address"))
           return 1;
         return fe_bit_intrinsic_suffix(s, NULL, NULL) != FE_BIT_NONE;
       case 'h':
         if (!strcmp(s, "has_attribute"))
           return 1;
-        if (!strncmp(s, "huge_val", 8)) {
-          const char *tail = s + 8;
-          return !tail[0] || ((tail[0] == 'f' || tail[0] == 'l') && !tail[1]);
-        }
+        if (!strncmp(s, "huge_val", 8))
+          return fe_float_width_suffix(s + 8, NULL);
         return 0;
       case 'i':
         if (!strncmp(s, "ia32_", 5)) {
@@ -1069,42 +1037,22 @@ static unsigned feature(PP *p, Tok op, Seq a) {
           case 'a':
           case 's':
             return fe_x64_carry_suffix(x) != 0;
-          case 'b': {
-            if (fe_bit_ia32_suffix(x, NULL, NULL))
-              return 1;
+          case 'b':
+          case 'p':
+          case 't': {
+            if (x[0] == 'b' && fe_bit_ia32_suffix(x, NULL, NULL)) return 1;
+            if (x[0] == 'p' && !strcmp(x, "pause")) return 1;
             unsigned bmi = fe_x64_bmi_suffix(x);
-            return bmi
-                       ? (p->x64_isa & (air_x64_bmi_operation(bmi) <= AIR_BMI_BEXTR
-                                            ? FE_X64_BMI
-                                            : FE_X64_BMI2)) != 0
-                       : 0;
+            return bmi && (p->x64_isa & fe_x64_bmi_isa(bmi));
           }
           case 'c':
             return fe_x64_crc32_suffix(x) ? (p->x64_isa & FE_X64_CRC32) != 0 : 0;
           case 'm':
             return !strcmp(x, "movntdq") ? (!p->opt->no_sse && !p->opt->no_sse2)
                                          : 0;
-          case 'p': {
-            if (!strcmp(x, "pause"))
-              return 1;
-            unsigned bmi = fe_x64_bmi_suffix(x);
-            return bmi
-                       ? (p->x64_isa & (air_x64_bmi_operation(bmi) <= AIR_BMI_BEXTR
-                                            ? FE_X64_BMI
-                                            : FE_X64_BMI2)) != 0
-                       : 0;
-          }
           case 'r':
             return fe_x64_counter_suffix(x) || fe_x64_rotate_suffix(x) ||
                    fe_x64_flags_suffix(x);
-          case 't': {
-            unsigned bmi = fe_x64_bmi_suffix(x);
-            return bmi
-                       ? (p->x64_isa & (air_x64_bmi_operation(bmi) <= AIR_BMI_BEXTR
-                                            ? FE_X64_BMI
-                                            : FE_X64_BMI2)) != 0
-                       : 0;
-          }
           case 'w':
             return fe_x64_flags_suffix(x) != 0;
           default:

@@ -365,35 +365,36 @@ static void trap_body(WBuf *b) {
   wb_byte(b, W_END);
 }
 
-const char *air_wasm_module_finish(AirWasmModule *m, FILE *out) {
-  if (!m || !out) return "invalid Wasm module output";
+typedef struct {
+  size_t guests;
+  unsigned trap_t, frame_t;
+  uint64_t frame_base, pages;
+  const AirWasmFunction *main_fn;
+} WasmLayout;
 
+static const char *prepare_output(AirWasmModule *m, int object, WasmLayout *layout, WBuf *type) {
   uint32_t max_sym = 0;
   for (size_t i = 0; i < m->nfuncs; ++i)
     if (m->funcs[i].sym_id > max_sym) max_sym = m->funcs[i].sym_id;
   for (size_t i = 0; i < m->ntargets; ++i) {
     const AirWasmFunction *fn = find_function(m, m->targets[i]);
     if (!fn) {
+      if (object) return "Wasm object output needs every call target defined";
       snprintf(m->error, sizeof m->error,
                "Wasm emission: call to undefined function '%s'", m->target_names[i]);
       return m->error;
     }
     if (m->targets[i] > max_sym) max_sym = m->targets[i];
   }
-  size_t guests = (size_t)max_sym + 1;
+  layout->guests = (size_t)max_sym + 1;
   unsigned wasi = m->wasi ? 1u : 0u;
-  unsigned guest_base = wasi + 5u;
 
   /* Reserved types: a trap (no result), the frame cell and proc_exit. */
   AirWasmModuleType t = {.nparams = 0, .nresults = 0};
-  unsigned trap_t = type_add(m, &t);
+  layout->trap_t = type_add(m, &t);
   t = (AirWasmModuleType){.nparams = 0, .nresults = 1, .ret = AIR_I64};
-  unsigned frame_t = type_add(m, &t);
-  /* proc_exit is a true (i32) -> () import, written as raw bytes after the
-     shared type list (the AIR type vocabulary has no i32 word). */
-  unsigned exit_t = UINT32_MAX, start_t = trap_t;
-  if (wasi) exit_t = (unsigned)m->ntypes;
-  if (trap_t == UINT32_MAX || frame_t == UINT32_MAX)
+  layout->frame_t = type_add(m, &t);
+  if (layout->trap_t == UINT32_MAX || layout->frame_t == UINT32_MAX)
     return "Wasm emission: cannot add reserved types";
 
   const AirWasmFunction *main_fn = wasi ? find_function_named(m, "main") : NULL;
@@ -406,46 +407,65 @@ const char *air_wasm_module_finish(AirWasmModule *m, FILE *out) {
   frame_base = (frame_base + 4095u) & ~UINT64_C(4095);
   uint64_t needed = frame_base + AIR_WASM_FRAME_STACK;
   uint64_t pages = (needed + 65535u) / 65536u;
-  if (pages < 16) pages = 16;
+  layout->pages = pages < 16 ? 16 : pages;
+  layout->frame_base = frame_base;
+  layout->main_fn = main_fn;
+
+  wb_uleb(type, m->ntypes + wasi);
+  for (size_t i = 0; i < m->ntypes; ++i) {
+    const AirWasmModuleType *mt = &m->types[i];
+    wb_byte(type, 0x60);
+    wb_uleb(type, mt->nparams);
+    for (unsigned j = 0; j < mt->nparams; ++j) wb_byte(type, wasm_valtype(mt->params[j]));
+    wb_uleb(type, mt->nresults);
+    if (mt->nresults) wb_byte(type, wasm_valtype(mt->ret));
+  }
+  /* proc_exit takes a raw i32, outside the AIR word type vocabulary. */
+  if (wasi) { wb_byte(type, 0x60); wb_uleb(type, 1); wb_byte(type, W_I32); wb_uleb(type, 0); }
+
+  return NULL;
+}
+
+static void import_proc_exit(WBuf *imp, unsigned type_index) {
+  wb_uleb(imp, 22); wb_write(imp, "wasi_snapshot_preview1", 22);
+  wb_uleb(imp, 9); wb_write(imp, "proc_exit", 9);
+  wb_byte(imp, 0x00); wb_uleb(imp, type_index);
+}
+
+const char *air_wasm_module_finish(AirWasmModule *m, FILE *out) {
+  if (!m || !out) return "invalid Wasm module output";
 
   WBuf type = {0}, imp = {0}, func = {0}, table = {0}, mem = {0}, glob = {0};
   WBuf exp = {0}, elem = {0}, code = {0}, body = {0};
-  const char *error = NULL;
+  WasmLayout layout;
+  const char *error = prepare_output(m, 0, &layout, &type);
+  if (error) return error;
+  unsigned wasi = m->wasi ? 1u : 0u;
+  unsigned guest_base = wasi + 5u;
 
-  wb_uleb(&type, m->ntypes + wasi);
-  for (size_t i = 0; i < m->ntypes; ++i) {
-    const AirWasmModuleType *mt = &m->types[i];
-    wb_byte(&type, 0x60);
-    wb_uleb(&type, mt->nparams);
-    for (unsigned j = 0; j < mt->nparams; ++j) wb_byte(&type, wasm_valtype(mt->params[j]));
-    wb_uleb(&type, mt->nresults);
-    if (mt->nresults) wb_byte(&type, wasm_valtype(mt->ret));
-  }
-  if (wasi) { wb_byte(&type, 0x60); wb_uleb(&type, 1); wb_byte(&type, W_I32); wb_uleb(&type, 0); }
-
-  size_t defined = 5 + guests + wasi;
+  size_t defined = 5 + layout.guests + wasi;
   wb_uleb(&func, defined);
-  for (unsigned j = 0; j < 5; ++j) wb_uleb(&func, j == 3 ? frame_t : trap_t);
-  for (size_t sid = 0; sid < guests; ++sid) {
+  for (unsigned j = 0; j < 5; ++j) wb_uleb(&func, j == 3 ? layout.frame_t : layout.trap_t);
+  for (size_t sid = 0; sid < layout.guests; ++sid) {
     const AirWasmFunction *fn = find_function(m, (uint32_t)sid);
-    wb_uleb(&func, fn ? fn->type_index : trap_t);
+    wb_uleb(&func, fn ? fn->type_index : layout.trap_t);
   }
-  if (wasi) wb_uleb(&func, start_t);
+  if (wasi) wb_uleb(&func, layout.trap_t);
 
   if (m->table) {
     wb_uleb(&table, 1);
     wb_byte(&table, W_FUNC_REF);
     wb_byte(&table, 0x04); /* table64 */
-    wb_uleb(&table, (uint64_t)AIR_WASM_TABLE_BASE + guests);
+    wb_uleb(&table, (uint64_t)AIR_WASM_TABLE_BASE + layout.guests);
   }
 
   wb_uleb(&mem, 1);
   wb_byte(&mem, m->memory64 ? 0x04 : 0x00); /* memory64 or memory32 */
-  wb_uleb(&mem, pages);
+  wb_uleb(&mem, layout.pages);
 
   wb_uleb(&glob, 1);
   wb_byte(&glob, W_I64); wb_byte(&glob, 1);
-  wb_byte(&glob, 0x42); wb_sleb(&glob, (int64_t)frame_base); wb_byte(&glob, W_END);
+  wb_byte(&glob, 0x42); wb_sleb(&glob, (int64_t)layout.frame_base); wb_byte(&glob, W_END);
 
   wb_uleb(&exp, m->nfuncs + 1 + wasi);
   for (size_t i = 0; i < m->nfuncs; ++i) {
@@ -459,15 +479,15 @@ const char *air_wasm_module_finish(AirWasmModule *m, FILE *out) {
   wb_byte(&exp, 0x02); wb_uleb(&exp, 0);
   if (wasi) {
     wb_uleb(&exp, 6); wb_write(&exp, "_start", 6);
-    wb_byte(&exp, 0x00); wb_uleb(&exp, guest_base + (uint32_t)guests);
+    wb_byte(&exp, 0x00); wb_uleb(&exp, guest_base + (uint32_t)layout.guests);
   }
 
   if (m->table) {
     wb_uleb(&elem, 1);
     wb_uleb(&elem, 0); /* active, table 0 */
     wb_byte(&elem, 0x42); wb_sleb(&elem, AIR_WASM_TABLE_BASE); wb_byte(&elem, W_END);
-    wb_uleb(&elem, guests);
-    for (size_t sid = 0; sid < guests; ++sid) {
+    wb_uleb(&elem, layout.guests);
+    for (size_t sid = 0; sid < layout.guests; ++sid) {
       const AirWasmFunction *fn = find_function(m, (uint32_t)sid);
       wb_uleb(&elem, fn ? guest_base + sid : wasi + 0u);
     }
@@ -477,14 +497,14 @@ const char *air_wasm_module_finish(AirWasmModule *m, FILE *out) {
   for (unsigned j = 0; j < 5; ++j) {
     body.len = 0; body.failed = 0;
     if (j == 3 && m->need_frame)
-      frame_allocator_body(&body, frame_base, NULL, NULL, 0, AIR_WASM_MIN_FRAME_BASE,
+      frame_allocator_body(&body, layout.frame_base, NULL, NULL, 0, AIR_WASM_MIN_FRAME_BASE,
                            m->memory64);
     else trap_body(&body);
     if (body.failed) { error = "Wasm emission: out of memory"; goto done; }
     wb_uleb(&code, body.len);
     wb_write(&code, body.data, body.len);
   }
-  for (size_t sid = 0; sid < guests; ++sid) {
+  for (size_t sid = 0; sid < layout.guests; ++sid) {
     const AirWasmFunction *fn = find_function(m, (uint32_t)sid);
     body.len = 0; body.failed = 0;
     if (!fn) trap_body(&body);
@@ -498,8 +518,8 @@ const char *air_wasm_module_finish(AirWasmModule *m, FILE *out) {
   if (wasi) {
     body.len = 0; body.failed = 0;
     wb_uleb(&body, 0); /* no locals */
-    wb_byte(&body, 0x10); wb_uleb(&body, guest_base + main_fn->sym_id);
-    const AirWasmModuleType *mt = &m->types[main_fn->type_index];
+    wb_byte(&body, 0x10); wb_uleb(&body, guest_base + layout.main_fn->sym_id);
+    const AirWasmModuleType *mt = &m->types[layout.main_fn->type_index];
     if (mt->nresults == 1 && wasm_valtype(mt->ret) == W_I64) wb_byte(&body, 0xa7);
     else if (!(mt->nresults == 1 && wasm_valtype(mt->ret) == W_I32)) {
       error = "WASI _start requires main to return i32 or i64";
@@ -518,9 +538,7 @@ const char *air_wasm_module_finish(AirWasmModule *m, FILE *out) {
     wb_section(&final, 1, &type);
     if (wasi) {
       wb_uleb(&imp, 1);
-      wb_uleb(&imp, 22); wb_write(&imp, "wasi_snapshot_preview1", 22);
-      wb_uleb(&imp, 9); wb_write(&imp, "proc_exit", 9);
-      wb_byte(&imp, 0x00); wb_uleb(&imp, exit_t);
+      import_proc_exit(&imp, (unsigned)m->ntypes);
       wb_section(&final, 2, &imp);
     }
     wb_section(&final, 3, &func);
@@ -577,59 +595,20 @@ enum { WASM_SYM_DATA = 0x01 };
 const char *air_wasm_module_finish_object(AirWasmModule *m, FILE *out) {
   if (!m || !out) return "invalid Wasm object output";
 
-  uint32_t max_sym = 0;
-  for (size_t i = 0; i < m->nfuncs; ++i)
-    if (m->funcs[i].sym_id > max_sym) max_sym = m->funcs[i].sym_id;
-  for (size_t i = 0; i < m->ntargets; ++i) {
-    if (!find_function(m, m->targets[i]))
-      return "Wasm object output needs every call target defined";
-    if (m->targets[i] > max_sym) max_sym = m->targets[i];
-  }
-  size_t guests = (size_t)max_sym + 1;
-
-  AirWasmModuleType t = {.nparams = 0, .nresults = 0};
-  unsigned trap_t = type_add(m, &t);
-  t = (AirWasmModuleType){.nparams = 0, .nresults = 1, .ret = AIR_I64};
-  unsigned frame_t = type_add(m, &t);
-  if (trap_t == UINT32_MAX || frame_t == UINT32_MAX)
-    return "Wasm emission: cannot add reserved types";
-  unsigned wasi = m->wasi ? 1u : 0u;
-  const AirWasmFunction *main_fn = wasi ? find_function_named(m, "main") : NULL;
-  if (wasi && !main_fn) return "WASI output requires a defined main function";
-  /* proc_exit is a true (i32) -> () import appended after the shared types. */
-  unsigned exit_t = (unsigned)m->ntypes;
-  if (wasi && m->types[main_fn->type_index].nparams != 0)
-    return "WASI output requires main with no parameters";
-
-  uint64_t frame_base = m->data_base + m->data_size + AIR_WASM_FRAME_STRIDE;
-  if (frame_base < AIR_WASM_MIN_FRAME_BASE) frame_base = AIR_WASM_MIN_FRAME_BASE;
-  frame_base = (frame_base + 4095u) & ~UINT64_C(4095);
-  uint64_t needed = frame_base + AIR_WASM_FRAME_STACK;
-  uint64_t pages = (needed + 65535u) / 65536u;
-  if (pages < 16) pages = 16;
-
   WBuf type = {0}, imp = {0}, func = {0}, glob = {0}, code = {0}, body = {0};
   WBuf symtab = {0}, relcode = {0};
   unsigned nrelcode = 0;
-  const char *error = NULL;
-
-  wb_uleb(&type, m->ntypes + wasi);
-  for (size_t i = 0; i < m->ntypes; ++i) {
-    const AirWasmModuleType *mt = &m->types[i];
-    wb_byte(&type, 0x60);
-    wb_uleb(&type, mt->nparams);
-    for (unsigned j = 0; j < mt->nparams; ++j) wb_byte(&type, wasm_valtype(mt->params[j]));
-    wb_uleb(&type, mt->nresults);
-    if (mt->nresults) wb_byte(&type, wasm_valtype(mt->ret));
-  }
-  if (wasi) { wb_byte(&type, 0x60); wb_uleb(&type, 1); wb_byte(&type, W_I32); wb_uleb(&type, 0); }
+  WasmLayout layout;
+  const char *error = prepare_output(m, 1, &layout, &type);
+  if (error) return error;
+  unsigned wasi = m->wasi ? 1u : 0u;
 
   wb_uleb(&imp, 2 + (m->table ? 1u : 0u) + m->nimports + wasi);
   wb_uleb(&imp, 3); wb_write(&imp, "env", 3);
   wb_uleb(&imp, 16); wb_write(&imp, "__linear_memory", 16);
   wb_byte(&imp, 0x02); /* memory */
   wb_byte(&imp, m->memory64 ? 0x04 : 0x00); /* memory64 or memory32 */
-  wb_uleb(&imp, pages);
+  wb_uleb(&imp, layout.pages);
   if (m->table) {
     wb_uleb(&imp, 3); wb_write(&imp, "env", 3);
     wb_uleb(&imp, 25); wb_write(&imp, "__indirect_function_table", 25);
@@ -651,9 +630,7 @@ const char *air_wasm_module_finish_object(AirWasmModule *m, FILE *out) {
     wb_uleb(&imp, im->type_index);
   }
   if (wasi) {
-    wb_uleb(&imp, 22); wb_write(&imp, "wasi_snapshot_preview1", 22);
-    wb_uleb(&imp, 9); wb_write(&imp, "proc_exit", 9);
-    wb_byte(&imp, 0x00); wb_uleb(&imp, exit_t);
+    import_proc_exit(&imp, (unsigned)m->ntypes);
   }
 
   unsigned func_imports = (unsigned)m->nimports + wasi;
@@ -661,20 +638,20 @@ const char *air_wasm_module_finish_object(AirWasmModule *m, FILE *out) {
      functions). A trap stub is added only when the element segment has a
      hole. */
   int hole = 0;
-  for (size_t sid = 0; sid < guests; ++sid)
+  for (size_t sid = 0; sid < layout.guests; ++sid)
     if (!find_function(m, (uint32_t)sid)) { hole = 1; break; }
-  unsigned slots = 1 + (unsigned)guests + (hole ? 1u : 0u);
+  unsigned slots = 1 + (unsigned)layout.guests + (hole ? 1u : 0u);
   unsigned guest_base = func_imports + 1u;
   unsigned defined = slots + wasi;
   wb_uleb(&func, defined);
   for (unsigned j = 0; j < slots; ++j) {
-    if (j == 0) wb_uleb(&func, frame_t);
-    else if (j - 1 < guests) {
+    if (j == 0) wb_uleb(&func, layout.frame_t);
+    else if (j - 1 < layout.guests) {
       const AirWasmFunction *fn = find_function(m, j - 1);
-      wb_uleb(&func, fn ? fn->type_index : trap_t);
-    } else wb_uleb(&func, trap_t); /* hole stub */
+      wb_uleb(&func, fn ? fn->type_index : layout.trap_t);
+    } else wb_uleb(&func, layout.trap_t); /* hole stub */
   }
-  if (wasi) wb_uleb(&func, trap_t); /* _start: () -> () */
+  if (wasi) wb_uleb(&func, layout.trap_t); /* _start: () -> () */
 
   size_t ndata = m->ndata_symbols;
   /* The stack global follows functions, table and data. */
@@ -685,7 +662,7 @@ const char *air_wasm_module_finish_object(AirWasmModule *m, FILE *out) {
   for (unsigned j = 0; j < slots; ++j) {
     body.len = 0; body.failed = 0;
     unsigned gsites[16], ngsites = 0;
-    const AirWasmFunction *gf = (j >= 1 && j - 1 < guests) ? find_function(m, j - 1) : NULL;
+    const AirWasmFunction *gf = (j >= 1 && j - 1 < layout.guests) ? find_function(m, j - 1) : NULL;
     if (gf) {
       wb_write(&body, gf->code, gf->size);
       if (body.failed) { error = "Wasm emission: out of memory"; goto done; }
@@ -747,7 +724,7 @@ const char *air_wasm_module_finish_object(AirWasmModule *m, FILE *out) {
     unsigned site1 = (unsigned)body.len;
     for (unsigned i = 0; i < 4; i++) wb_byte(&body, 0x80);
     wb_byte(&body, 0x00); /* padded main index, patched by reloc */
-    const AirWasmModuleType *mt = &m->types[main_fn->type_index];
+    const AirWasmModuleType *mt = &m->types[layout.main_fn->type_index];
     if (mt->nresults == 1 && wasm_valtype(mt->ret) == W_I64) wb_byte(&body, 0xa7);
     else if (!(mt->nresults == 1 && wasm_valtype(mt->ret) == W_I32)) {
       error = "WASI _start requires main to return i32 or i64"; goto done;
@@ -763,7 +740,7 @@ const char *air_wasm_module_finish_object(AirWasmModule *m, FILE *out) {
     wb_write(&code, body.data, body.len);
     wb_byte(&relcode, R_WASM_FUNCTION_INDEX_LEB);
     wb_uleb(&relcode, base + site1);
-    wb_uleb(&relcode, guest_base + main_fn->sym_id);
+    wb_uleb(&relcode, guest_base + layout.main_fn->sym_id);
     nrelcode++;
     wb_byte(&relcode, R_WASM_FUNCTION_INDEX_LEB);
     wb_uleb(&relcode, base + site2);
@@ -785,7 +762,7 @@ const char *air_wasm_module_finish_object(AirWasmModule *m, FILE *out) {
     wb_uleb(&symtab, (unsigned)m->nimports);
   }
   for (unsigned j = 0; j < slots; ++j) {
-    const AirWasmFunction *fn = (j >= 1 && j - 1 < guests)
+    const AirWasmFunction *fn = (j >= 1 && j - 1 < layout.guests)
         ? find_function(m, j - 1) : NULL;
     char stub[32];
     snprintf(stub, sizeof stub, "__air_stub_%u", j);

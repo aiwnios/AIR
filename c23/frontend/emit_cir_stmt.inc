@@ -29,14 +29,47 @@ static void casm_statement(CL *c,const Stmt *s){
     cplace(c,next,s->loc);
   }
 }
-static void ccases(CL *c,const Stmt *s,CSwitch *w){
+/* Only share direct integer literal returns with the same conversion. In
+   particular an explicit cast may capture VLA bounds and cannot be skipped. */
+static const Expr *ccase_literal(const Stmt *body, const Type *result){
+  if(!body||body->kind!=S_RETURN||body->next)return NULL;
+  const Expr *e=body->expr;
+  if(!e||e->type!=result)return NULL;
+  if(e->kind==X_CAST&&!e->of_type&&!e->posit_bits)e=e->a;
+  return e->kind==X_INT&&e->type->kind==TY_INT&&e->type->bits<=64?e:NULL;
+}
+enum { C_RETURN_BUCKETS=64 };
+static void ccases(CL *c,const Stmt *s,CSwitch *w,CCase **returns){
   for(;s;s=s->next){if(s->kind==S_SWITCH)continue;
     if(s->kind==S_CASE||s->kind==S_DEFAULT){
-      CCase *x=fe_alloc(sizeof(*x));*x=(CCase){.s=s,.block=cblock(c),.next=w->cases};w->cases=x;
+      CCase *x=fe_alloc(sizeof(*x));
+      x->s=s;x->next=w->cases;w->cases=x;
       if(s->kind==S_DEFAULT){if(w->def)fe_error(s->loc,"duplicate default");w->def=x;}
+      const Type *result=c->fn->type->base;
+      const Expr *e=returns?ccase_literal(s->body,result):NULL;
+      if(e){
+        /* Bounded work even for large sparse switches. A collision simply
+           misses an optimization. Keep the original dispatch order. */
+        CCase **slot=&returns[e->integer % C_RETURN_BUCKETS];
+        const Expr *prev=*slot?ccase_literal((*slot)->s->body,result):NULL;
+        if(prev&&prev->integer==e->integer&&prev->type->bits==e->type->bits&&
+           prev->type->uns==e->type->uns){
+          x->block=(*slot)->block;x->shared_return=true;
+        }else *slot=x;
+      }
+      if(!x->shared_return)x->block=cblock(c);
     }
-    ccases(c,s->body,w);ccases(c,fe_stmt_other(s),w);
+    ccases(c,s->body,w,returns);ccases(c,fe_stmt_other(s),w,returns);
   }
+}
+/* Keep the scratch table off the recursive cstmt stack. */
+static __attribute__((noinline)) void ccollect_cases(CL *c,const Stmt *body,CSwitch *w){
+  Type *result=c->fn->type->base;
+  if(c->m->merge_switch_returns&&!c->regions&&!c->active&&!c->inline_return&&
+     fe_is_integer(result)&&result->bits<=64){
+    CCase *returns[C_RETURN_BUCKETS]={0};
+    ccases(c,body,w,returns);
+  }else ccases(c,body,w,NULL);
 }
 /* Match AIR's signed word order. AIR already normalizes narrow integer
  * values; unsigned 64-bit selectors need a sign-bit bias on both sides.
@@ -660,11 +693,13 @@ static void cstmt(CL *c,const Stmt *s){
     case S_CASE:case S_DEFAULT:{
       CCase *x=c->sw?c->sw->cases:NULL;while(x&&x->s!=s)x=x->next;
       if(!x)fe_error(s->loc,"case outside switch");
-      cjump(c,x->block,s->loc);cplace(c,x->block,s->loc);cstmt(c,s->body);break;
+      cjump(c,x->block,s->loc); /* Preserve fallthrough into a shared return. */
+      if(!x->shared_return){cplace(c,x->block,s->loc);cstmt(c,s->body);}
+      break;
     }
     case S_SWITCH:{
       if(!s->has_named_control&&cconstant_switch(c,s))break;
-      CV v=cexpr(c,s->expr);CB end=cblock(c),oldb=c->brk;CSwitch w={.prev=c->sw};ccases(c,s->body,&w);c->sw=&w;c->brk=end;
+      CV v=cexpr(c,s->expr);CB end=cblock(c),oldb=c->brk;CSwitch w={.prev=c->sw};ccollect_cases(c,s->body,&w);c->sw=&w;c->brk=end;
       CRegion *oldbr=c->breakregion;c->breakregion=c->active;
       Type *t=s->expr->type;
       CB fallback=w.def?w.def->block:end;
