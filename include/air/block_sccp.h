@@ -337,6 +337,12 @@ typedef struct {
   unsigned budget;
 } AirSccpIndirectWork;
 
+/* OVER is absorbing and UNSEEN contributes nothing. In dispatch loops
+ * almost every live slot has already reached OVER; skip the full meet. */
+static inline int air_sccp_indirect_join(AirSccpLat *at,AirSccpLat from) {
+  if(at->kind==AIR_SCCP_OVER||from.kind==AIR_SCCP_UNSEEN)return 0;
+  return air_sccp_join(at,from);
+}
 static inline int air_sccp_indirect_edge(AirSccpIndirectWork *w,unsigned to,
     const AirSccpLat *state) {
   if(to>=w->nb||w->budget<w->nvar+1)return 0;
@@ -344,7 +350,7 @@ static inline int air_sccp_indirect_edge(AirSccpIndirectWork *w,unsigned to,
   int change=!w->ever[to];
   w->ever[to]=1;
   AirSccpLat *in=w->in+(size_t)to*w->nvar;
-  for(unsigned s=0;s<w->nvar;s++)change|=air_sccp_join(&in[s],state[s]);
+  for(unsigned s=0;s<w->nvar;s++)change|=air_sccp_indirect_join(&in[s],state[s]);
   if(change&&!w->queued[to]){
     w->queued[to]=1;w->queue[w->tail]=to;
     w->tail=(w->tail+1)%w->nb;++w->count;
@@ -368,6 +374,12 @@ static AirSccpStats air_sccp_indirect(AirFunction *f) {
   if(!vl||!w.in||!w.queue||!w.queued||!w.ever)goto done;
   for(unsigned s=0;s<nvar;s++)w.in[s]=air_sccp_over();
   w.queue[0]=0;w.count=1;w.tail=1%nb;w.queued[0]=w.ever[0]=1;
+  /* Every conservative JMPI successor set is identical. Join the state
+   * once per source into a shared virtual fan-out node; distribute a
+   * monotone update only when that union actually changes. This is the
+   * same edge meet, without a dense sources × destinations × slots scan. */
+  AirSccpLat indirect_state[AIR_INDIRECT_SCCP_VARS]={0};
+  int indirect_seen=0;
   while(w.count){
     unsigned k=w.queue[w.head];w.head=(w.head+1)%nb;--w.count;w.queued[k]=0;
     const AirBlock *b=&f->block[k];
@@ -378,7 +390,9 @@ static AirSccpStats air_sccp_indirect(AirFunction *f) {
     for(unsigned i=b->start;i<b->end;i++){
       const AirValue *v=&f->v[i];
       if(v->op==AIR_WASM_TRY||v->op==AIR_WASM_LONGJMP||v->op==AIR_WASM_AOT_YIELD)goto done;
-      (void)air_sccp_join(&vl[i],air_sccp_indirect_eval(f,v,vl,state));
+      if(vl[i].kind!=AIR_SCCP_OVER&&
+         !(v->op==AIR_IMM&&vl[i].kind==AIR_SCCP_CONST))
+        (void)air_sccp_indirect_join(&vl[i],air_sccp_indirect_eval(f,v,vl,state));
       if(v->op==AIR_VSET){
         AirSccpLat l=vl[v->a];
         state[v->imm]=l.kind==AIR_SCCP_CONST&&l.type!=f->vars[v->imm].type?air_sccp_over():l;
@@ -401,9 +415,16 @@ static AirSccpStats air_sccp_indirect(AirFunction *f) {
       for(unsigned j=0;j<sw->count;j++)EDGE(f->switch_cases[sw->start+j].block);
       break;
     }
-    case AIR_JMPI:
-      for(unsigned j=0;j<nt;j++)EDGE(targets[j]);
+    case AIR_JMPI:{
+      if(w.budget<nvar+1)goto done;
+      w.budget-=nvar+1;
+      int change=!indirect_seen;indirect_seen=1;
+      for(unsigned s=0;s<nvar;s++)
+        change|=air_sccp_indirect_join(&indirect_state[s],state[s]);
+      if(change)for(unsigned j=0;j<nt;j++)
+        if(!air_sccp_indirect_edge(&w,targets[j],indirect_state))goto done;
       break;
+    }
     default:goto done;
     }
 #undef EDGE

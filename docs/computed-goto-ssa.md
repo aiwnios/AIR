@@ -36,8 +36,9 @@ change the generic CFG API.
   tier clones.
 * `--air-indirect-sccp` uses the same finite target proof and a separate,
   bounded sparse worklist (4,096 blocks, 512 slots, 1,048,576 lattice
-  cells, 16,777,216 work units). Each indirect edge conservatively carries
-  the merged state to every possible target. Only proven full-width
+  cells, 16,777,216 work units). A shared virtual fan-out state joins all
+  reached indirect sources and distributes only monotone changes to every
+  possible target, avoiding a dense sources × targets × slots scan. Only proven full-width
   integer constants and direct conditional branches are rewritten; no
   indirect edge, address-taken block or assembly record is removed.
   Work-budget exhaustion/allocation failure leaves the function untouched.
