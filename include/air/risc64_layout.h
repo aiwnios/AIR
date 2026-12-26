@@ -367,7 +367,7 @@ static void risc_plan_args(RiscLayout *l) {
 enum {
   AIR_MSUB_FUSED = -3, AIR_CMP_JNZ_FUSED = -4,
   AIR_ARM_INDEX_LHS = -10, AIR_ARM_INDEX_RHS = -11, AIR_ARM_INDEX_PART = -12,
-  AIR_RISC_DISP_ADDR = -13
+  AIR_RISC_DISP_ADDR = -13, AIR_ARM_LD1R_FUSED = -14
 };
 
 static AirCc risc_swap_cc(AirCc cc) {
@@ -447,13 +447,16 @@ static void risc_plan_disp_addrs(const AirFunction *f, AirAllocation *a, int rv)
     for (unsigned i = b->start; i < b->end; i++) {
       if (!a->last[i]) continue;
       const AirValue *mem = &f->v[i];
-      if (mem->op != AIR_LOAD && mem->op != AIR_STORE) continue;
-      unsigned width = (unsigned)mem->aux & 15;
+      int is_vec = !rv && (mem->op == AIR_V128_LOAD || mem->op == AIR_V128_STORE) &&
+                   air_val_vec_bytes(mem) == 16u &&
+                   (mem->op != AIR_V128_LOAD || mem->aux == 0);
+      if (mem->op != AIR_LOAD && mem->op != AIR_STORE && !is_vec) continue;
+      unsigned width = is_vec ? 16u : ((unsigned)mem->aux & 15u);
       /* Keep volatile accessed through its explicit scalar address for now.
        * The register-offset planner also excludes the marker. */
-      if ((mem->aux & ~63) || (width != 1 && width != 2 && width != 4 && width != 8))
+      if (!is_vec && ((mem->aux & ~63) || (width != 1 && width != 2 && width != 4 && width != 8)))
         continue;
-      if (mem->op == AIR_STORE && mem->a == mem->b) continue;
+      if ((mem->op == AIR_STORE || mem->op == AIR_V128_STORE) && mem->a == mem->b) continue;
       unsigned add_id = mem->a;
       if (add_id < b->start || add_id >= i) continue;
       const AirValue *add = &f->v[add_id];
@@ -467,9 +470,10 @@ static void risc_plan_disp_addrs(const AirFunction *f, AirAllocation *a, int rv)
       if (air_int_width(f->v[base].type) != 64 || f->v[base].op == AIR_FRAME_ADDR)
         continue;
       int64_t off = (int64_t)f->v[imm_id].imm;
-      int ok = rv ? (off >= -2048 && off <= 2047)
-                  : ((off >= 0 && off % (int64_t)width == 0 && off / (int64_t)width < 4096) ||
-                     (off >= -256 && off < 256));
+      int ok = is_vec ? (off >= 0 && (off & 15) == 0 && (off >> 4) < 4096)
+             : rv     ? (off >= -2048 && off <= 2047)
+                      : ((off >= 0 && off % (int64_t)width == 0 && off / (int64_t)width < 4096) ||
+                         (off >= -256 && off < 256));
       if (!ok) continue;
       a->last[add_id] = 0;
       a->spill[add_id] = AIR_RISC_DISP_ADDR;
@@ -486,6 +490,44 @@ static void risc_plan_arm_values(const AirFunction *f, AirAllocation *a) {
       const AirValue *v = &f->v[i];
       if (v->op == AIR_LOAD || v->op == AIR_STORE) {
         if (f->v[v->a].op == AIR_ADD) arm_plan_index(f, a, i);
+        continue;
+      }
+      /* Fuse single-use F64 AIR_LOAD -> AIR_V128_SPLAT_RR into AArch64
+       * `ld1r {vd.2d}, [ptr]` when no intervening store/clobber can alias. */
+      if (v->op == AIR_V128_SPLAT_RR && air_val_vec_bytes(v) == 16u &&
+          (unsigned)v->imm == 8u) {
+        unsigned lid = v->a;
+        if (lid >= b->start && lid < i && a->last[lid] == i + 1) {
+          const AirValue *ld = &f->v[lid];
+          if (ld->op == AIR_LOAD && ld->type == AIR_F64 &&
+              (ld->aux & 15) == 8 && (ld->aux & 32) && !air_mem_is_volatile(ld) &&
+              f->v[ld->a].op != AIR_FRAME_ADDR &&
+              a->spill[ld->a] != AIR_RISC_DISP_ADDR &&
+              a->spill[ld->a] != AIR_ARM_INDEX_LHS &&
+              a->spill[ld->a] != AIR_ARM_INDEX_RHS) {
+            int ok = 1;
+            for (unsigned j = lid + 1; j < i; j++) {
+              if (!a->last[j]) continue;
+              const AirValue *u = &f->v[j];
+              if (risc_clobbers(u->op) || u->op == AIR_STORE ||
+                  u->op == AIR_V128_STORE || u->op == AIR_MEMCPY_SMALL ||
+                  u->op == AIR_MEMSET_SMALL || u->op == AIR_ATOMIC_RMW ||
+                  u->op == AIR_ATOMIC_CAS) {
+                ok = 0; break;
+              }
+              int n = air_arity(u->op);
+              if ((n >= 1 && u->a == lid) || (n >= 2 && u->b == lid) ||
+                  (n == 3 && u->c == lid)) {
+                ok = 0; break;
+              }
+            }
+            if (ok) {
+              a->last[lid] = 0;
+              a->spill[lid] = AIR_ARM_LD1R_FUSED;
+              air_mark_use(a, ld->a, i + 1);
+            }
+          }
+        }
         continue;
       }
       if (v->op != AIR_SUB || v->a == v->b || air_is_f64_type(v->type)) continue;
@@ -1173,6 +1215,7 @@ static int risc_allocate(RiscLayout *l) {
       a->reg[i] = -1;
       if (a->spill[i] == AIR_FRAME_FOLDED || a->spill[i] == AIR_MSUB_FUSED ||
           a->spill[i] == AIR_CMP_JNZ_FUSED || a->spill[i] == AIR_RISC_DISP_ADDR ||
+          a->spill[i] == AIR_ARM_LD1R_FUSED ||
           a->last[i] <= i + 1 || f->v[i].op == AIR_IMM) continue;
       if (f->v[i].op == AIR_VGET && risc_vget_can_alias(l, b, i)) {
         a->reg[i] = a->var_reg[f->v[i].imm];
@@ -2259,17 +2302,39 @@ static int risc_vec_value(RiscLayout *l, unsigned id) {
   case AIR_V128_LOAD:
     if (air_val_vec_bytes(v) != 16u || v->aux != 0) return 0;
     {
-      unsigned ptr = risc_operand(l, v->a, l->t0);
-      risc_word(s, 0x3dc00000u | (ptr << 5) | dst); /* ldr qd, [ptr] */
+      unsigned ptr;
+      uint32_t imm12 = 0;
+      const AirValue *addr = &l->f->v[v->a];
+      if (addr->op == AIR_ADD && l->a->spill[v->a] == AIR_RISC_DISP_ADDR) {
+        int rhs_imm = l->f->v[addr->b].op == AIR_IMM;
+        unsigned base_id = rhs_imm ? addr->a : addr->b;
+        unsigned imm_id  = rhs_imm ? addr->b : addr->a;
+        ptr = risc_operand(l, base_id, l->t0);
+        imm12 = (uint32_t)((int64_t)l->f->v[imm_id].imm >> 4) & 0xfffu;
+      } else {
+        ptr = risc_operand(l, v->a, l->t0);
+      }
+      risc_word(s, 0x3dc00000u | (imm12 << 10) | (ptr << 5) | dst); /* ldr qd, [ptr, #imm12*16] */
       risc_vec_result(l, id, dst);
     }
     return 1;
   case AIR_V128_STORE:
     if (air_val_vec_bytes(v) != 16u) return 0;
     {
-      unsigned ptr = risc_operand(l, v->a, l->t0);
+      unsigned ptr;
+      uint32_t imm12 = 0;
+      const AirValue *addr = &l->f->v[v->a];
+      if (addr->op == AIR_ADD && l->a->spill[v->a] == AIR_RISC_DISP_ADDR) {
+        int rhs_imm = l->f->v[addr->b].op == AIR_IMM;
+        unsigned base_id = rhs_imm ? addr->a : addr->b;
+        unsigned imm_id  = rhs_imm ? addr->b : addr->a;
+        ptr = risc_operand(l, base_id, l->t0);
+        imm12 = (uint32_t)((int64_t)l->f->v[imm_id].imm >> 4) & 0xfffu;
+      } else {
+        ptr = risc_operand(l, v->a, l->t0);
+      }
       unsigned src = risc_vec_operand(l, v->b, 28u);
-      risc_word(s, 0x3d800000u | (ptr << 5) | src); /* str qs, [ptr] */
+      risc_word(s, 0x3d800000u | (imm12 << 10) | (ptr << 5) | src); /* str qs, [ptr, #imm12*16] */
     }
     return 1;
   case AIR_V128_SPLAT_RR:
@@ -2277,7 +2342,10 @@ static int risc_vec_value(RiscLayout *l, unsigned id) {
     {
       unsigned width = (unsigned)v->imm;
       AirType st = l->f->v[v->a].type;
-      if (st == AIR_F64) {
+      if (l->a->spill[v->a] == AIR_ARM_LD1R_FUSED) {
+        unsigned ptr = risc_operand(l, l->f->v[v->a].a, l->t0);
+        risc_word(s, 0x4d40cc00u | (ptr << 5) | dst); /* ld1r {vd.2d}, [ptr] */
+      } else if (st == AIR_F64) {
         unsigned sa = risc_float_operand(l, v->a, 28u);
         risc_word(s, 0x4e080400u | (sa << 5) | dst); /* dup vd.2d, vs.d[0] */
       } else {

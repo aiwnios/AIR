@@ -1108,6 +1108,7 @@ static AplStatus eval_scalar_dyad_ex(AplCtx *ctx, uint8_t prim,
   TRY(apl_alloc_reuse(ctx, APL_F64, rank, ext, fcand, out));
   double *dst = PTR_F64(out);
   bool f64_overflow = false;
+  uint32_t max_exp = 0;
   DO(out->count, {
     double vx = reuse_fx ? dst[i] : apl_read_f64_at(x, APL_OFF_BCAST(x, xs, i));
     double vy = reuse_fy ? dst[i] : apl_read_f64_at(y, APL_OFF_BCAST(y, ys, i));
@@ -1124,12 +1125,21 @@ static AplStatus eval_scalar_dyad_ex(AplCtx *ctx, uint8_t prim,
       apl_release(out);
       return st;
     }
+    uint64_t bits;
+    memcpy(&bits, &dst[i], sizeof bits);
+    uint32_t b = (uint32_t)((bits >> 52) & 2047u);
+    if (b > max_exp) max_exp = b;
   });
   if (f64_overflow) {
     apl_release(out);
     ctx->err[0] = 0;
     return eval_bigf_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
   }
+  /* Cache the owner-wide finite magnitude exponent in O(1) so downstream JIT
+   * maps (e.g. `2.5×x+y` on `x←0.5+⍳N`) prove finiteness without an in-loop
+   * NaN/Inf accumulator or extra input scan. */
+  if (max_exp < 2047u)
+    apl_f64_set_bound(out, max_exp > 1022u ? (int)max_exp - 1022 : 0);
   return APL_OK;
 }
 

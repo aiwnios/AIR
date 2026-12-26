@@ -1185,7 +1185,8 @@ static unsigned ab_emit_dag_svec_nr(AirBuilder *ab, const AplDag *d,
     const DagNode *n = &d->nodes[i];
     if (n->kind == D_LEAF) {
       uint8_t l = n->leaf_idx;
-      nv[i] = d->leaves[l].is_scalar ? VG(splat_v[l]) : SLD(et, ADD(VG(ptr_v[l]), boff));
+      if (d->leaves[l].is_scalar) nv[i] = VG(splat_v[l]);
+      else nv[i] = SLD(et, boff == UINT_MAX ? VG(ptr_v[l]) : ADD(VG(ptr_v[l]), boff));
     } else if (n->kind == D_MONAD) {
       unsigned va = nv[n->a];
       if (n->prim == APL_P_ADD) nv[i] = va;
@@ -1360,12 +1361,19 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
       ab_hoist_svec_scalars_ex(ab, d, out_elem, ptr_v, spl_v, allow_recip ? rec_v : NULL);
       const unsigned *rvp = allow_recip ? rec_v : NULL;
       unsigned vl = SVL(et), vl4 = SHL(vl, I(2));
-      unsigned v_vl = VI64(), n4b_v = VI64(), n1_v = VI64(), bo_v = VI64();
+      unsigned v_vl = VI64(), n4_v = VI64(), n1_v = VI64();
+      unsigned dp_v = VI64(), dp_end_v = VI64(), lp_v[DAG_MAX_LEAVES];
       unsigned v_chk = 0, s_chk = 0;
+      unsigned n4 = BAND(VG(n_v), SUB(I(0), vl4));
       VS(v_vl, vl);
-      VS(n4b_v, SHL(BAND(VG(n_v), SUB(I(0), vl4)), I(3)));
+      VS(n4_v, n4);
       VS(n1_v, BAND(VG(n_v), SUB(I(0), vl)));
-      VS(bo_v, I(0));
+      VS(dp_v, VG(dst_v));
+      VS(dp_end_v, ADD(VG(dst_v), SHL(n4, I(3))));
+      DO(d->nleaves, {
+        if (!d->leaves[i].is_scalar) { lp_v[i] = VI64(); VS(lp_v[i], VG(ptr_v[i])); }
+        else lp_v[i] = ptr_v[i];
+      });
       if (inline_fin) {
         /* IEEE-754 additive finiteness accumulator: any ±Inf or NaN lane makes
          * the sum non-finite (rchk - rchk != 0.0) without paying 2 extra FMAs
@@ -1377,8 +1385,8 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
       }
       END_NEXT(ent);
 
-      BLK(vh4);   END_JNZ(vh4,   ULT(VG(bo_v), VG(n4b_v)));
-      BLK(seti);  VS(i_v, SHR(VG(bo_v), I(3))); END_NEXT(seti);
+      BLK(vh4);   END_JNZ(vh4,   ULT(VG(dp_v), VG(dp_end_v)));
+      BLK(seti);  VS(i_v, VG(n4_v)); END_NEXT(seti);
       BLK(vh1);   END_JNZ(vh1,   ULT(VG(i_v), VG(n1_v)));
       BLK(thead); END_JNZ(thead, ULT(VG(i_v), VG(n_v)));
       BLK(exit);
@@ -1390,40 +1398,34 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
         END_RET(exit, I(0));
       }
 
-      /* 4x unrolled length-agnostic vector body (4*VL elements per iter) with
-       * constant-foldable SVL byte strides and native L1 read prefetch hints. */
+      /* 4x unrolled length-agnostic pointer-stepped vector body (4*VL elems/iter):
+       * stepping base pointers by 4*vbytes lets lanes 1..3 fold constant 1x/2x/3x
+       * byte displacements directly into [ptr + imm] on x64 and AArch64. */
       BLK(vb4);
       unsigned vb_c  = SHL(SVL(et), I(3));
       unsigned vb2_c = SHL(vb_c, I(1));
       unsigned vb3_c = ADD(vb2_c, vb_c);
       unsigned vb4_c = SHL(vb_c, I(2));
-      unsigned bo0 = VG(bo_v);
-      unsigned dp = VG(dst_v);
-      if (host_air_target() != AIR_TARGET_RV64) {
-        unsigned p_off = ADD(bo0, I(512));
-        DO(d->nleaves, {
-          if (!d->leaves[i].is_scalar)
-            PREF(ADD(VG(ptr_v[i]), p_off), 3);
-        });
-      }
+      unsigned dp = VG(dp_v);
       unsigned vn0[DAG_MAX_NODES], vn1[DAG_MAX_NODES], vn2[DAG_MAX_NODES], vn3[DAG_MAX_NODES];
-      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo0, ptr_v, spl_v, rvp, vn0);
-      SST(et, ADD(dp, bo0), vn0[root_id]);
-      unsigned bo1 = ADD(bo0, vb_c);
-      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo1, ptr_v, spl_v, rvp, vn1);
-      SST(et, ADD(dp, bo1), vn1[root_id]);
-      unsigned bo2 = ADD(bo0, vb2_c);
-      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo2, ptr_v, spl_v, rvp, vn2);
-      SST(et, ADD(dp, bo2), vn2[root_id]);
-      unsigned bo3 = ADD(bo0, vb3_c);
-      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo3, ptr_v, spl_v, rvp, vn3);
-      SST(et, ADD(dp, bo3), vn3[root_id]);
+      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, UINT_MAX, lp_v, spl_v, rvp, vn0);
+      SST(et, dp, vn0[root_id]);
+      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, vb_c, lp_v, spl_v, rvp, vn1);
+      SST(et, ADD(dp, vb_c), vn1[root_id]);
+      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, vb2_c, lp_v, spl_v, rvp, vn2);
+      SST(et, ADD(dp, vb2_c), vn2[root_id]);
+      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, vb3_c, lp_v, spl_v, rvp, vn3);
+      SST(et, ADD(dp, vb3_c), vn3[root_id]);
       if (inline_fin) {
         unsigned p01 = SLANE(AIR_LANE_FADD, AIR_F64, vn0[root_id], vn1[root_id]);
         unsigned p23 = SLANE(AIR_LANE_FADD, AIR_F64, vn2[root_id], vn3[root_id]);
         VS(v_chk, SLANE(AIR_LANE_FADD, AIR_F64, VG(v_chk), SLANE(AIR_LANE_FADD, AIR_F64, p01, p23)));
       }
-      VS(bo_v, ADD(bo0, vb4_c));
+      VS(dp_v, ADD(dp, vb4_c));
+      DO(d->nleaves, {
+        if (!d->leaves[i].is_scalar)
+          VS(lp_v[i], ADD(VG(lp_v[i]), vb4_c));
+      });
       END_JMP(vb4, vh4);
 
       BLK(vb1);
@@ -1578,13 +1580,30 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
       ab_hoist_svec_scalars(ab, d, out_elem, ptr_v, spl_v);
       unsigned vl = SVL(aty), vl4 = SHL(vl, I(2));
-      unsigned v_vl = VI64(), n4b_v = VI64(), n1_v = VI64();
-      unsigned bo_v = VI64(), i_v = VI64();
+      unsigned v_vl = VI64(), n4_v = VI64(), n1_v = VI64(), i_v = VI64();
+      unsigned lp_v[DAG_MAX_LEAVES], end_v = VI64();
       unsigned vacc0_v = VSVEC(), vacc1_v = VSVEC(), vacc2_v = VSVEC(), vacc3_v = VSVEC();
       unsigned acc_v = VAR(aty);
+      unsigned n4 = BAND(VG(n_v), SUB(I(0), vl4));
+      int l0 = -1;
       VS(v_vl, vl);
-      VS(n4b_v, SHL(BAND(VG(n_v), SUB(I(0), vl4)), I(3)));
+      VS(n4_v, n4);
       VS(n1_v, BAND(VG(n_v), SUB(I(0), vl)));
+      DO(d->nleaves, {
+        if (!d->leaves[i].is_scalar) {
+          lp_v[i] = VI64();
+          VS(lp_v[i], VG(ptr_v[i]));
+          if (l0 < 0) l0 = (int)i;
+        } else lp_v[i] = ptr_v[i];
+      });
+      unsigned bo_v = 0;
+      if (l0 >= 0) {
+        VS(end_v, ADD(VG(ptr_v[l0]), SHL(n4, I(3))));
+      } else {
+        bo_v = VI64();
+        VS(bo_v, I(0));
+        VS(end_v, SHL(n4, I(3)));
+      }
       /* Seed neutral identity (or element 0 for min/max) so any runtime VL works! */
       unsigned init_s;
       if (rprim == APL_P_ADD)      init_s = (out_elem == APL_F64) ? F(0.0) : I(0);
@@ -1597,11 +1616,10 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       unsigned vinit = SSPLAT(aty, init_s);
       VS(vacc0_v, vinit); VS(vacc1_v, vinit);
       VS(vacc2_v, vinit); VS(vacc3_v, vinit);
-      VS(bo_v, I(0));
       END_NEXT(ent);
 
-      BLK(vh4);  END_JNZ(vh4, ULT(VG(bo_v), VG(n4b_v)));
-      BLK(seti); VS(i_v, SHR(VG(bo_v), I(3))); END_NEXT(seti);
+      BLK(vh4);  END_JNZ(vh4, ULT(VG(l0 >= 0 ? lp_v[l0] : bo_v), VG(end_v)));
+      BLK(seti); VS(i_v, VG(n4_v)); END_NEXT(seti);
       BLK(vh1);  END_JNZ(vh1, ULT(VG(i_v), VG(n1_v)));
 
       BLK(hmerge);
@@ -1613,50 +1631,42 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       BLK(thead); END_JNZ(thead, ULT(VG(i_v), VG(n_v)));
       BLK(exit);  ST_E(out_elem, VG(dst_v), VG(acc_v)); END_RET(exit, I(0));
 
-      /* 4-accumulator 4*VL scalable vector loop hides 4-cycle FMA/FADD latency
-       * across dual SIMD pipelines. Re-emitting SVL(aty) inside vb4 lets
-       * air_specialize_svec + air_optimize constant-fold the 1x/2x/3x/4x byte
-       * strides into immediate displacements (zero stride AirVar reloads). */
+      /* 4-accumulator 4*VL pointer-stepped vector loop hides 4-cycle FMA/FADD
+       * latency across dual SIMD pipelines while folding 1x/2x/3x byte
+       * displacements directly into [ptr + imm] on x64 and AArch64. */
       BLK(vb4);
       unsigned vb_c  = SHL(SVL(aty), I(3));
       unsigned vb2_c = SHL(vb_c, I(1));
       unsigned vb3_c = ADD(vb2_c, vb_c);
       unsigned vb4_c = SHL(vb_c, I(2));
-      unsigned bo0 = VG(bo_v);
-      if (host_air_target() != AIR_TARGET_RV64) {
-        unsigned p_off = ADD(bo0, I(512));
-        DO(d->nleaves, {
-          if (!d->leaves[i].is_scalar)
-            PREF(ADD(VG(ptr_v[i]), p_off), 3);
-        });
-      }
       unsigned b0[DAG_MAX_NODES], b1[DAG_MAX_NODES], b2[DAG_MAX_NODES], b3[DAG_MAX_NODES];
       if (fuse_fma) {
-        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo0, ptr_v, spl_v, b0);
+        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, UINT_MAX, lp_v, spl_v, b0);
         VS(vacc0_v, SFMADD(AIR_F64, b0[rn->a], b0[rn->b], VG(vacc0_v)));
-        unsigned bo1 = ADD(bo0, vb_c);
-        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo1, ptr_v, spl_v, b1);
+        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, vb_c, lp_v, spl_v, b1);
         VS(vacc1_v, SFMADD(AIR_F64, b1[rn->a], b1[rn->b], VG(vacc1_v)));
-        unsigned bo2 = ADD(bo0, vb2_c);
-        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo2, ptr_v, spl_v, b2);
+        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, vb2_c, lp_v, spl_v, b2);
         VS(vacc2_v, SFMADD(AIR_F64, b2[rn->a], b2[rn->b], VG(vacc2_v)));
-        unsigned bo3 = ADD(bo0, vb3_c);
-        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo3, ptr_v, spl_v, b3);
+        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, vb3_c, lp_v, spl_v, b3);
         VS(vacc3_v, SFMADD(AIR_F64, b3[rn->a], b3[rn->b], VG(vacc3_v)));
       } else {
-        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, bo0, ptr_v, spl_v, b0);
+        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, UINT_MAX, lp_v, spl_v, b0);
         VS(vacc0_v, SLANE(rlop, aty, VG(vacc0_v), b0[root_id]));
-        unsigned bo1 = ADD(bo0, vb_c);
-        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, bo1, ptr_v, spl_v, b1);
+        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, vb_c, lp_v, spl_v, b1);
         VS(vacc1_v, SLANE(rlop, aty, VG(vacc1_v), b1[root_id]));
-        unsigned bo2 = ADD(bo0, vb2_c);
-        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, bo2, ptr_v, spl_v, b2);
+        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, vb2_c, lp_v, spl_v, b2);
         VS(vacc2_v, SLANE(rlop, aty, VG(vacc2_v), b2[root_id]));
-        unsigned bo3 = ADD(bo0, vb3_c);
-        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, bo3, ptr_v, spl_v, b3);
+        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, vb3_c, lp_v, spl_v, b3);
         VS(vacc3_v, SLANE(rlop, aty, VG(vacc3_v), b3[root_id]));
       }
-      VS(bo_v, ADD(bo0, vb4_c));
+      if (l0 >= 0) {
+        DO(d->nleaves, {
+          if (!d->leaves[i].is_scalar)
+            VS(lp_v[i], ADD(VG(lp_v[i]), vb4_c));
+        });
+      } else {
+        VS(bo_v, ADD(VG(bo_v), vb4_c));
+      }
       END_JMP(vb4, vh4);
 
       BLK(vb1);
