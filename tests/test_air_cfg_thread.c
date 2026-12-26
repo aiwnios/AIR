@@ -91,6 +91,125 @@ static void jmp_chain(void) {
   assert(air_valid(&f));
 }
 
+/* A conditional reload must see stores from the head, not the value used
+ * to evaluate the condition. Keep a positive store-free control as well. */
+enum ReturnEffect { RET_PURE, RET_SCALAR_STORE, RET_VECTOR_STORE, RET_VECTOR_MEM };
+static void return_fixture(AirFunction *f, AirBlock b[3], AirVar *slot,
+                           uint8_t abi[2], enum ReturnEffect effect) {
+  AirValue *v = calloc(16, sizeof *v);
+  assert(v);
+  v[0] = (AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=0};
+  v[1] = (AirValue){.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0};
+  v[2] = (AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=1};
+  v[3] = (AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=0,.aux=8};
+  if (effect == RET_SCALAR_STORE) {
+    v[4] = (AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=2,.aux=8};
+    v[5] = (AirValue){.op=AIR_STORE,.type=AIR_U64,.a=0,.b=4,.aux=8};
+  } else if (effect == RET_VECTOR_STORE) {
+    v[4] = (AirValue){.op=AIR_V128_LOAD,.type=AIR_SVEC,.a=2,.vec_bytes=16};
+    v[5] = (AirValue){.op=AIR_V128_STORE,.type=AIR_U64,.a=0,.b=4};
+  } else if (effect == RET_VECTOR_MEM) {
+    v[5] = (AirValue){.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=0,.b=2,.c=2,.aux=AIR_VEC_OR};
+  }
+  v[6] = (AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=0};
+  v[7] = (AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=0};
+  v[8] = (AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=7,.aux=8};
+  b[0] = (AirBlock){.start=0,.end=6,.exit=AIR_JNZ,.result=3,.target=2};
+  b[1] = (AirBlock){.start=6,.end=7,.exit=AIR_RET,.result=6};
+  b[2] = (AirBlock){.start=7,.end=9,.exit=AIR_RET,.result=8};
+  *slot = (AirVar){.type=AIR_U64};
+  abi[0] = abi[1] = 0;
+  *f = (AirFunction){.v=v,.nv=9,.vcap=16,.block=b,.nb=3,.vars=slot,.nvars=1,
+                     .argc=2,.param_f64=abi,.x64_opt_flags=AIR_X64_OPT_CFG_THREAD};
+  assert(air_valid(f));
+}
+
+static void check_return_load_cse(void) {
+  for (enum ReturnEffect kind=RET_PURE; kind<=RET_VECTOR_MEM; ++kind) {
+    AirFunction f; AirBlock b[3]; AirVar slot; uint8_t abi[2];
+    return_fixture(&f,b,&slot,abi,kind);
+    AirAllocation a = {0};
+    assert(air_reserve_values(&f,&a));
+    unsigned folded = air_convert_ret_diamonds(&f,&a);
+    assert(folded == (kind == RET_PURE ? 1u : 0u));
+    assert(air_valid(&f));
+    assert(f.block[0].exit == (kind == RET_PURE ? AIR_RET : AIR_JNZ));
+    if (kind == RET_PURE) {
+      unsigned loads=0, selects=0;
+      for (unsigned i=0;i<f.nv;i++) {
+        loads += f.v[i].op == AIR_LOAD;
+        selects += f.v[i].op == AIR_SELECT;
+      }
+      assert(loads==1 && selects==1);
+    }
+    free(f.v); free(a.last); free(a.reg); free(a.spill);
+  }
+}
+
+/* The member-offset version of a normal unsigned three-way comparator:
+ * if (a[1] < b[1]) return -1; return a[1] > b[1]; */
+static void comparator_fixture(AirFunction *f, AirBlock b[3], AirVar slots[2],
+                               uint8_t abi[2]) {
+  static const AirValue values[] = {
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0},
+    {.op=AIR_VSET,.type=AIR_U64,.a=1,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=8},
+    {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=4,.aux=AIR_ADD_FIELD_HINT},
+    {.op=AIR_ADD,.type=AIR_U64,.a=4,.b=1},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=5,.aux=8},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=6,.aux=8},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.a=7,.b=8,.aux=AIR_CC_ULT},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=0},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=8},
+    {.op=AIR_ADD,.type=AIR_U64,.a=12,.b=10},
+    {.op=AIR_ADD,.type=AIR_U64,.a=11,.b=12},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=13,.aux=8},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=14,.aux=8},
+    {.op=AIR_ICMP,.type=AIR_I64,.a=15,.b=16,.aux=AIR_CC_UGT},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=UINT64_MAX},
+  };
+  unsigned n = sizeof values / sizeof *values;
+  AirValue *v=malloc((n+1)*sizeof *v); assert(v);
+  memcpy(v,values,sizeof values);
+  b[0]=(AirBlock){.start=0,.end=10,.exit=AIR_JNZ,.result=9,.target=2};
+  b[1]=(AirBlock){.start=10,.end=18,.exit=AIR_RET,.result=17};
+  b[2]=(AirBlock){.start=18,.end=19,.exit=AIR_RET,.result=18};
+  slots[0]=slots[1]=(AirVar){.type=AIR_U64};
+  abi[0]=abi[1]=0;
+  *f=(AirFunction){.v=v,.nv=n,.vcap=n+1,.block=b,.nb=3,.vars=slots,.nvars=2,
+                   .argc=2,.param_f64=abi,.x64_opt_flags=AIR_X64_OPT_CFG_THREAD};
+  assert(air_valid(f));
+}
+
+static void check_return_comparator(void) {
+  /* Exact ordinary address keys fold. Volatile reloads and typed/symbolic
+   * offsets which are not plain word literals must decline the proof. */
+  for (unsigned variant=0; variant<5; ++variant) {
+    AirFunction f; AirBlock b[3]; AirVar slots[2]; uint8_t abi[2];
+    comparator_fixture(&f,b,slots,abi);
+    if (variant==1) f.v[15].aux |= AIR_MEM_VOLATILE;
+    if (variant==2) f.v[12].type=AIR_U32;
+    if (variant==3) f.v[12].symbol_kind=AIR_SYMBOL_WASM_TABLE;
+    if (variant==4) slots[0].type=AIR_U32;
+    assert(air_valid(&f));
+    /* The pass does its own allocation preflight, including at the exact
+     * capacity boundary. Force it to reserve rather than rely on a caller. */
+    AirAllocation a={0};
+    f.vcap=f.nv;
+    assert(air_convert_ret_diamonds(&f,&a)==(variant==0 ? 1u : 0u));
+    assert(air_valid(&f));
+    if (variant==0) {
+      unsigned loads=0;
+      for (unsigned i=0;i<f.nv;i++) loads+=f.v[i].op==AIR_LOAD;
+      assert(loads==2 && a.cap>=f.nv);
+    }
+    free(f.v); free(a.last); free(a.reg); free(a.spill);
+  }
+}
+
 #if defined(__linux__) && defined(__x86_64__)
 #include <sys/mman.h>
 
@@ -126,14 +245,64 @@ static void execute_identical(void) {
   }
   assert(thread_len < plain_len);
 }
+/* Exercise the same IR through the actual native optimizer/allocator and
+ * generated code, with CFG threading both disabled and enabled. */
+static void execute_return_load_cse(void) {
+  for (enum ReturnEffect kind=RET_PURE; kind<=RET_VECTOR_MEM; ++kind) {
+    for (unsigned enabled=0; enabled<2; ++enabled) {
+      AirFunction f; AirBlock b[3]; AirVar slot; uint8_t abi[2];
+      return_fixture(&f,b,&slot,abi,kind);
+      f.x64_opt_flags=enabled ? AIR_X64_OPT_CFG_THREAD : 0;
+      AirMachineCode code={0}; AirCompileError error={0};
+      assert(air_compile_detailed(AIR_TARGET_X64_SYSV,&f,&code,NULL,&error));
+      void *page=mmap(NULL,code.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+      assert(page!=MAP_FAILED);
+      memcpy(page,code.bytes,code.size);
+      assert(!mprotect(page,code.size,PROT_READ|PROT_EXEC));
+      uint64_t (*fn)(uint64_t*,uint64_t*)=page;
+      for (unsigned zero=0;zero<2;++zero) {
+        uint64_t dst[2]={zero?0:11,22}, src[2]={99,88};
+        uint64_t got=fn(dst,src);
+        assert(got==(zero ? 0 : kind==RET_PURE ? 11 : 99));
+        assert(dst[0]==(kind==RET_PURE ? (zero?0:11) : 99));
+        assert(dst[1]==(kind>=RET_VECTOR_STORE ? 88 : 22));
+      }
+      assert(!munmap(page,code.size)); air_machine_code_dispose(&code); free(f.v);
+    }
+  }
+}
+
+static void execute_return_comparator(void) {
+  for (unsigned enabled=0; enabled<2; ++enabled) {
+    AirFunction f; AirBlock b[3]; AirVar slots[2]; uint8_t abi[2];
+    comparator_fixture(&f,b,slots,abi);
+    f.x64_opt_flags=enabled ? AIR_X64_OPT_CFG_THREAD : 0;
+    AirMachineCode code={0}; AirCompileError error={0};
+    assert(air_compile_detailed(AIR_TARGET_X64_SYSV,&f,&code,NULL,&error));
+    void *page=mmap(NULL,code.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(page!=MAP_FAILED);
+    memcpy(page,code.bytes,code.size);
+    assert(!mprotect(page,code.size,PROT_READ|PROT_EXEC));
+    int64_t (*fn)(const uint64_t*,const uint64_t*)=page;
+    const uint64_t lhs[2]={42,UINT64_C(0x8000000000000000)};
+    const uint64_t low[2]={42,7}, equal[2]={1,lhs[1]}, high[2]={42,UINT64_MAX};
+    assert(fn(lhs,low)==1 && fn(lhs,equal)==0 && fn(lhs,high)==-1);
+    assert(!munmap(page,code.size)); air_machine_code_dispose(&code); free(f.v);
+  }
+}
+
 #endif
 
 int main(void) {
   thread_switch_fixture();
   thread_budget();
   jmp_chain();
+  check_return_load_cse();
+  check_return_comparator();
 #if defined(__linux__) && defined(__x86_64__)
   execute_identical();
+  execute_return_load_cse();
+  execute_return_comparator();
 #endif
   puts("air_cfg_thread: ok");
   return 0;

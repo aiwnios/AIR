@@ -2258,6 +2258,27 @@ static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a
 
 static inline int air_reserve_values(const AirFunction *f, AirAllocation *alloc);
 
+/* Load reuse needs a stronger proof than "no known scalar store". Only
+ * admit operations whose memory behaviour is understood here; vector memory
+ * arithmetic, atomics, semantic ops on address-carried homes and new opcodes
+ * are opaque. VSET updates a private virtual slot, not addressable memory. */
+static inline int air_ret_load_transparent(const AirValue *v) {
+  if (v->op == AIR_LOAD)
+    return !air_mem_is_volatile(v) && !air_mem_has_unknown_mode(v);
+  return v->op == AIR_VSET || air_diamond_pure_op(v->op);
+}
+
+static inline int air_ret_scalar_arg(const AirFunction *f, const AirValue *v) {
+  return v->op == AIR_ARG && air_int_width(v->type) == 64 && !v->aux &&
+         v->imm < f->argc && (!f->param_f64 || !f->param_f64[v->imm]) &&
+         (!f->param_stack || !f->param_stack[v->imm].size);
+}
+
+static inline int air_ret_plain_disp(const AirValue *v) {
+  return v->op == AIR_IMM && air_int_width(v->type) == 64 && !v->aux &&
+         v->symbol_kind == AIR_SYMBOL_NONE;
+}
+
 static inline int air_ret_load_key(const AirFunction *f, unsigned ld_id,
                                    const int *arg_of_var, unsigned n_arg_vars,
                                    unsigned *arg_out, int64_t *disp_out) {
@@ -2266,22 +2287,27 @@ static inline int air_ret_load_key(const AirFunction *f, unsigned ld_id,
     return 0;
   unsigned addr = v->a;
   int64_t disp = 0;
-  if (f->v[addr].op == AIR_ADD) {
-    if (f->v[f->v[addr].b].op == AIR_IMM) {
-      disp = (int64_t)f->v[f->v[addr].b].imm;
-      addr = f->v[addr].a;
-    } else if (f->v[f->v[addr].a].op == AIR_IMM) {
-      disp = (int64_t)f->v[f->v[addr].a].imm;
-      addr = f->v[addr].b;
+  const AirValue *address = &f->v[addr];
+  if (air_int_width(address->type) != 64) return 0;
+  if (address->op == AIR_ADD) {
+    if (address->aux && address->aux != AIR_ADD_FIELD_HINT) return 0;
+    if (air_ret_plain_disp(&f->v[address->b])) {
+      disp = (int64_t)f->v[address->b].imm;
+      addr = address->a;
+    } else if (air_ret_plain_disp(&f->v[address->a])) {
+      disp = (int64_t)f->v[address->a].imm;
+      addr = address->b;
     }
   }
   const AirValue *base = &f->v[addr];
-  if (base->op == AIR_ARG) {
+  if (air_ret_scalar_arg(f, base)) {
     *arg_out = (unsigned)base->imm;
     *disp_out = disp;
     return 1;
   }
-  if (base->op == AIR_VGET && base->imm < n_arg_vars && arg_of_var[base->imm] >= 0) {
+  if (base->op == AIR_VGET && !base->aux && air_int_width(base->type) == 64 &&
+      base->imm < n_arg_vars && base->type == f->vars[base->imm].type &&
+      arg_of_var[base->imm] >= 0) {
     *arg_out = (unsigned)arg_of_var[base->imm];
     *disp_out = disp;
     return 1;
@@ -2307,19 +2333,24 @@ static unsigned air_convert_ret_diamonds(AirFunction *f, AirAllocation *a) {
   for (unsigned i = 0; i < f->nv; i++) {
     AirOp op = f->v[i].op;
     if (op == AIR_LADDR) return 0;
-    if (op == AIR_STORE || op == AIR_ATOMIC_RMW || op == AIR_ATOMIC_CAS ||
-        op == AIR_BITOP || op == AIR_MEMCPY_SMALL || op == AIR_MEMSET_SMALL ||
-        op == AIR_STACK_ALLOC || op == AIR_STACK_RESTORE)
-      no_writes = 0;
-    if (op == AIR_VSET && f->v[i].imm < n_arg_vars) {
-      unsigned slot = (unsigned)f->v[i].imm;
-      if (i < f->block[0].end && f->v[f->v[i].a].op == AIR_ARG && arg_of_var[slot] == -1)
-        arg_of_var[slot] = (int)f->v[f->v[i].a].imm;
+    const AirValue *v = &f->v[i];
+    if (!air_ret_load_transparent(v)) no_writes = 0;
+    if (op == AIR_VSET && v->imm < n_arg_vars) {
+      unsigned slot = (unsigned)v->imm;
+      const AirValue *arg = &f->v[v->a];
+      if (i < f->block[0].end && !v->aux && arg_of_var[slot] == -1 &&
+          air_ret_scalar_arg(f, arg) && v->type == arg->type &&
+          v->type == f->vars[slot].type)
+        arg_of_var[slot] = (int)arg->imm;
       else
         arg_of_var[slot] = -2;
+    } else if (op == AIR_VGET && v->imm < n_arg_vars &&
+               i < f->block[0].end && arg_of_var[v->imm] == -1) {
+      /* Do not equate an entry read before initialization with the argument. */
+      arg_of_var[v->imm] = -2;
     }
   }
-  unsigned pred[64] = {0};
+  unsigned pred[64] = {1}; /* Entry has an implicit predecessor. */
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     if (b->exit == AIR_JMPI || b->exit == AIR_SWITCH) return 0;
@@ -2413,10 +2444,15 @@ static unsigned air_convert_ret_diamonds(AirFunction *f, AirAllocation *a) {
         unsigned ncap = f->vcap * 2u;
         if (ncap < f->nv + 1u) ncap = f->nv + 1u;
         AirValue *nv = (AirValue *)realloc(f->v, (size_t)ncap * sizeof *nv);
-        if (!nv) break;
+        if (!nv) goto finish;
         f->v = nv;
         f->vcap = ncap;
       }
+      /* Reserve all fallible storage before modifying blocks, operands or
+       * liveness. A failed fold leaves the original logical IR intact. */
+      AirFunction required = *f;
+      required.nv++;
+      if (!air_reserve_values(&required, a)) goto finish;
       unsigned no_lo = no->start, yes_lo = yes->start, line = head->line;
       unsigned no_res_off = no->result - no_lo;
       unsigned yes_res_off = yes->result - yes_lo;
@@ -2491,7 +2527,6 @@ static unsigned air_convert_ret_diamonds(AirFunction *f, AirAllocation *a) {
       }
       memcpy(f->v, out_v, (size_t)cur * sizeof *out_v);
       f->nv = cur;
-      if (!air_reserve_values(f, a)) return folded;
       if (fall_tramp) {
         f->block[fall_k].exit = AIR_TRAP;
         f->block[fall_k].target = 0;
@@ -2504,6 +2539,7 @@ static unsigned air_convert_ret_diamonds(AirFunction *f, AirAllocation *a) {
     }
     if (!did) break;
   }
+finish:
   if (folded) {
     memset(a->last, 0, (size_t)f->nv * sizeof *a->last);
     for (unsigned b = 0; b < f->nb; b++)
