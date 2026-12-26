@@ -809,6 +809,15 @@ cc_test(
     deps = [":air"],
 )
 
+cc_test(
+    name = "air_svec_test",
+    size = "small",
+    srcs = ["tests/test_svec.c"],
+    linkopts = ["-lm"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [":air"],
+)
+
 cc_binary(
     name = "bench_air_jit_vectorize",
     srcs = ["tests/bench_air_jit_vectorize.c"],

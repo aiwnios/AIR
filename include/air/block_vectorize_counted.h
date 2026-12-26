@@ -4702,7 +4702,10 @@ static int air_vp_emit_init(AirFunction *w, const AirFunction *f,
   for (unsigned i = 0; i < p->nbcasts; ++i) {
     const AirVpBcast *bc = &p->bcasts[i];
     int64_t base_off = p->scratch + bc->scratch_off;
-    if (p->hreduce && !bc->is_shift_count && !bc->clamp_max && bc->val_id != UINT_MAX &&
+    /* This memory-based splat writes at most 32 bytes. A ZMM plan must
+     * initialize all 64 bytes via the full-width path below. */
+    if (p->vector_bytes != 64u && p->hreduce && !bc->is_shift_count &&
+        !bc->clamp_max && bc->val_id != UINT_MAX &&
         !bc->xor_signbit && f->v[bc->val_id].op == AIR_LOAD &&
         ((unsigned)f->v[bc->val_id].aux & 15u) == bc->width) {
       unsigned src_addr = air_vp_clone(w, f, f->v[bc->val_id].a, p, 0);

@@ -310,7 +310,10 @@ static int air_lower_svec_copy(AirTarget target, const AirFunction *f, AirFuncti
   if (is_rr_mode) {
     for (unsigned i = 0; i < f->nv; i++) {
       AirOp op = f->v[i].op;
-      if (op == AIR_SVEC_REDUCE || op == AIR_SVEC_EXTRACT) need_scratch = 1;
+      /* The shared scratch allocation must hold the maximum requirement
+       * across the function, regardless of the ordering of operations. */
+      if (!need_scratch && (op == AIR_SVEC_REDUCE || op == AIR_SVEC_EXTRACT))
+        need_scratch = 1;
       if (op == AIR_SVEC_CMP_MASK) {
         AirType et = (AirType)f->v[i].imm;
         unsigned eb = air_svec_elem_bytes(et);
@@ -319,7 +322,7 @@ static int air_lower_svec_copy(AirTarget target, const AirFunction *f, AirFuncti
              (mode == AIR_SVEC_MODE_X64_V128 && eb == 8)))
           need_scratch = 2; /* two vectors for lane-by-lane compare */
       }
-      if (op == AIR_SVEC_SPLAT && mode == AIR_SVEC_MODE_X64_V128 &&
+      if (!need_scratch && op == AIR_SVEC_SPLAT && mode == AIR_SVEC_MODE_X64_V128 &&
           air_svec_elem_bytes((AirType)f->v[i].imm) < 4)
         need_scratch = 1;
       if (op == AIR_SVEC_LANE && f->v[i].aux == AIR_LANE_MUL &&

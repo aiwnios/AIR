@@ -9,6 +9,7 @@
  *     RV64 (scalar fallback), and Wasm64 (SIMD128 MEM_V128) succeeds cleanly. */
 #include "air/air.h"
 #include "air/cpu.h"
+#include "air/block_svec.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -266,7 +267,114 @@ static void build_scan_i16_i32(B *b, unsigned features, int no_sse) {
   b->f.block[b_th].target = b_tb;
 }
 
+/* A late one-vector consumer must not shrink a two-vector scratch request.
+ * Check the lowered frame bounds independently of the executing host/ISA. */
+static int test_svec_scratch(void) {
+  static const struct {
+    AirTarget target;
+    unsigned features, bytes, host_features;
+    AirSvecMode mode;
+  } modes[]={
+    {AIR_TARGET_X64_SYSV,0,16,AIR_CPU_SSE2,AIR_SVEC_MODE_X64_V128},
+    {AIR_TARGET_X64_SYSV,AIR_FEATURE_AVX2,32,AIR_CPU_AVX2,AIR_SVEC_MODE_X64_V256},
+    {AIR_TARGET_X64_SYSV,AIR_FEATURE_AVX2|AIR_FEATURE_AVX512F,64,AIR_CPU_AVX512F,AIR_SVEC_MODE_X64_V512},
+    {AIR_TARGET_AARCH64,0,16,0,AIR_SVEC_MODE_A64_NEON},
+  };
+  int ok=1;
+  for (unsigned m=0;m<sizeof modes/sizeof *modes;++m) {
+    /* REDUCE and EXTRACT both use one scratch vector after I64 MUL. SSE2's
+     * narrow SPLAT also uses one after the two-vector I16 MUL fallback. */
+    unsigned cases=modes[m].mode==AIR_SVEC_MODE_X64_V128 ? 3u : 2u;
+    for (unsigned c=0;c<cases;++c) {
+      B b;
+      b_init(&b,1,modes[m].features,0);
+      AirType et=c==2 ? AIR_U16 : AIR_I64;
+      unsigned blk=bb_new(&b);
+      unsigned arg=be(&b,AIR_ARG,AIR_I64,0,0,0,0,0);
+      unsigned v=be(&b,AIR_SVEC_LOAD,AIR_SVEC,arg,0,0,0,et);
+      unsigned sq=be(&b,AIR_SVEC_LANE,AIR_SVEC,v,v,0,AIR_LANE_MUL,et);
+      unsigned ret;
+      if (c==0) {
+        ret=be(&b,AIR_SVEC_REDUCE,AIR_I64,sq,0,0,AIR_LANE_ADD,et);
+      } else if (c==1) {
+        ret=be(&b,AIR_SVEC_EXTRACT,AIR_I64,sq,bi(&b,1),0,0,et);
+      } else {
+        unsigned spl=be(&b,AIR_SVEC_SPLAT,AIR_SVEC,bi(&b,7),0,0,0,et);
+        unsigned sum=be(&b,AIR_SVEC_LANE,AIR_SVEC,sq,spl,0,AIR_LANE_ADD,et);
+        be(&b,AIR_SVEC_STORE,AIR_I64,arg,sum,0,0,et);
+        ret=bi(&b,0);
+      }
+      bb_end(&b,blk,AIR_RET,ret,0);
+      AirFunction lowered={0};
+      if (!air_valid(&b.f) ||
+          air_svec_target_mode(modes[m].target,&b.f)!=modes[m].mode ||
+          !air_lower_svec_copy(modes[m].target,&b.f,&lowered)) {
+        fprintf(stderr,"SVEC scratch: could not lower mode=%d case=%u\n",modes[m].mode,c);
+        b_free(&b);
+        return 0;
+      }
+      /* The scratch store ranges must all lie in [-frame_size,0). */
+      int64_t first=0, second=0;
+      int good=air_valid(&lowered);
+      for (unsigned i=0;i<lowered.nv;++i) {
+        const AirValue *op=&lowered.v[i];
+        if (op->op!=AIR_V128_STORE || lowered.v[op->a].op!=AIR_FRAME_ADDR) continue;
+        int64_t off=(int64_t)lowered.v[op->a].imm;
+        unsigned bytes=air_val_vec_bytes(&lowered.v[op->b]);
+        if (bytes!=modes[m].bytes || off<-(int64_t)lowered.frame_size ||
+            off>-(int64_t)bytes) good=0;
+        if (!first) first=off;
+        else if (off!=first) second=off;
+      }
+      good &= first && second && llabs(first-second)>=(int64_t)modes[m].bytes;
+      if (!good) {
+        fprintf(stderr,"SVEC scratch out of bounds: mode=%d case=%u frame=%d offsets=%lld,%lld\n",
+                modes[m].mode,c,lowered.frame_size,(long long)first,(long long)second);
+        ok=0;
+      }
+      air_free_svec_copy(&lowered);
+      if (good && !compile_rx(modes[m].target,&b.f,NULL)) ok=0;
+      /* Exercise the same lowered kernel natively where the ISA is available. */
+      int run=0;
+#if defined(__x86_64__) || defined(_M_X64)
+      run=modes[m].target==AIR_TARGET_X64_SYSV && (air_cpu_features()&modes[m].host_features);
+#elif defined(__aarch64__)
+      run=modes[m].target==AIR_TARGET_AARCH64;
+#endif
+      if (good && run) {
+        uint64_t data[8]={2,3,5,7,11,13,17,19};
+        uint64_t expect=9;
+        if (c==0) {
+          expect=0;
+          for (unsigned i=0;i<modes[m].bytes/8;++i) expect+=data[i]*data[i];
+        } else if (c==2) {
+          expect=0;
+        }
+        size_t size=0;
+        typedef uint64_t (*Kernel)(uint64_t *);
+        Kernel fn=(Kernel)(uintptr_t)compile_rx(modes[m].target,&b.f,&size);
+        if (!fn) ok=0;
+        else {
+          uint64_t actual=fn(data);
+          munmap((void *)(uintptr_t)fn,size);
+          if (c==2) {
+            uint16_t want[8]={11,7,7,7,16,7,7,7};
+            if (memcmp(data,want,sizeof want)) good=0;
+          }
+          if (actual!=expect || !good) {
+            fprintf(stderr,"SVEC scratch runtime mismatch: mode=%d case=%u\n",modes[m].mode,c);
+            ok=0;
+          }
+        }
+      }
+      b_free(&b);
+    }
+  }
+  return ok;
+}
+
 int main(void) {
+  if (!test_svec_scratch()) return 36;
   enum { N = 37 }; /* non-power-of-two to exercise vector + tail */
   double x[N], y[N], out_avx[N], out_sse[N], out_sq_avx[N], out_sq_sse[N];
   double ref_sum = 0.0;

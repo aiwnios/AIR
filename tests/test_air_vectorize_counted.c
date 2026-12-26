@@ -1225,10 +1225,80 @@ static void guard_page_reduce_start(Fx *x) {
 }
 #endif
 
+/* Force private frame-load broadcasts through both AVX2 and AVX-512 plans.
+ * Keep the load in the input IR rather than relying on front-end promotion. */
+static void test_invariant_frame_fill(unsigned real) {
+  const unsigned width=8;
+  for (unsigned zmm=0; zmm<=1; ++zmm) {
+    Fx x;
+    begin(&x,1);
+    x.f.frame_size=8;
+    x.f.cir_frame_private=1;
+    x.f.target_features=AIR_FEATURE_AVX2|AIR_FEATURE_SSE4_1|
+                         (zmm ? AIR_FEATURE_AVX512F : 0);
+    ST(&x,E(&x,AIR_FRAME_ADDR,AIR_U64,0,0,0,0,(uint64_t)-8),ARG(&x,4),width);
+    entry_blocks(&x,0);
+    unsigned i=GET(&x,0), addr=ADDR(&x,ARG(&x,0),OFF(&x,i,width));
+    unsigned val=LD(&x,E(&x,AIR_FRAME_ADDR,AIR_U64,0,0,0,0,(uint64_t)-8),width,0);
+    ST(&x,addr,val,width);
+    body_end(&x);
+    assert(air_valid(&x.f));
+    AirFunction w={0};
+    unsigned features=AIR_CPU_SSE2|AIR_CPU_SSE4_1|AIR_CPU_AVX|AIR_CPU_AVX2|
+                      (zmm ? AIR_CPU_AVX512F : 0);
+    assert(air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,features));
+    unsigned copies=0, full_bcast=0;
+    for (unsigned k=0;k<w.nv;++k) {
+      const AirValue *v=&w.v[k];
+      if (zmm) {
+        copies+=v->op==AIR_V128_LOAD && air_val_vec_bytes(v)==64;
+        full_bcast+=v->op==AIR_V128_SPLAT_RR && air_val_vec_bytes(v)==64;
+      } else {
+        copies+=v->op==AIR_V256_LANE_MEM && v->aux==AIR_LANE_OR;
+        full_bcast+=v->op==AIR_V256_LANE_MEM && v->aux==AIR_LANE_SPLAT;
+      }
+    }
+    assert(copies);
+    w.loop_vectorize=0;
+    AirMachineCode code={0};
+    assert(air_compile_copy(AIR_TARGET_X64_SYSV,&w,&code));
+#if defined(__linux__) && defined(__x86_64__)
+    if ((real&AIR_CPU_AVX2) && (!zmm || (real&AIR_CPU_AVX512F))) {
+      void *entry=exec_code(&code);
+      Call5 call=(Call5)entry;
+      const uint64_t sizes[]={0,1,7,16,63,64,65,257};
+      const uint64_t value=UINT64_C(0x8877665544332211);
+      for (unsigned s=0;s<sizeof sizes/sizeof *sizes;++s) {
+        uint8_t got[257*8+32], want[sizeof got];
+        memset(got,0xA5,sizeof got);
+        memcpy(want,got,sizeof got);
+        for (unsigned j=0;j<sizes[s];++j)
+          memcpy(want+8+j*width,&value,width);
+        uint64_t ret=call(got+8,NULL,NULL,sizes[s],value);
+        if (ret!=sizes[s] || memcmp(got,want,sizeof got)) {
+          unsigned wrong=0;
+          for (unsigned j=0;j<sizes[s];++j)
+            wrong+=memcmp(got+8+j*width,want+8+j*width,width)!=0;
+          fprintf(stderr,"invariant fill: ZMM=%u n=%llu wrong=%u\n",zmm,(unsigned long long)sizes[s],wrong);
+          assert(0);
+        }
+      }
+      assert(!munmap(entry,code.size));
+    }
+#else
+    (void)real;
+#endif
+    assert(full_bcast);
+    air_machine_code_dispose(&code);
+    air_vectorize_dispose(&x.f,&w);
+  }
+}
+
 int main(void) {
   Fx x;
   ordinary_signed_bounds();
   unsigned real = air_cpu_features();
+  test_invariant_frame_fill(real);
   build_two_fills(&x);
   {
     AirCvPolicy one = {4,4096,1,4096}, many = {4,4096,4,8192};
