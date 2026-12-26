@@ -5,6 +5,9 @@ It pairs **Dyalog APL semantics (`⎕IO ← 1`, `⎕CT ← 1e¯14`), trains, dfn
 
 ---
 
+Compatibility coverage, known gaps, and evaluation-order modes are listed in
+[COMPATIBILITY.md](COMPATIBILITY.md).
+
 ## Quick Start
 
 From an AIR build directory (e.g. `build/`):
@@ -15,7 +18,7 @@ cmake --build build --target airpl test_air_apl test_air_svec -j
 ./build/airpl -e '+/ iota 100'             # one-shot expression
 ./build/airpl --stats script.apl           # print JIT, SIMD, pool, and idiom counters
 ./build/test_air_svec                      # multi-ISA AIR_SVEC + AVX-512F/AVX2/SSE2/NEON/Wasm64 suite
-./build/test_air_apl apl/tests/*.apltest   # 637x3-mode (REF/JIT/STRICT) Dyalog/CBQN/Uiua/growler-k suite
+./build/test_air_apl apl/tests/*.apltest   # run each fixture in reference, JIT, and strict-FP modes
 python3 tools/bench_apl_cross.py --arch x64 --airpl ./build/airpl --cbqn ~/devel/CBQN/BQN
 ```
 
@@ -23,8 +26,9 @@ python3 tools/bench_apl_cross.py --arch x64 --airpl ./build/airpl --cbqn ~/devel
 
 | Flag / Command | Effect |
 |---|---|
-| *(default)* / `]strict` | **Dyalog-fast**: `AIR_SVEC` SIMD for maps, `+/`, `×/`, `⌊/`, `⌈/`, `+\`, `+.×`, tolerant `⎕CT` filters, guarded `÷`, and rank-cell loops; checked `I64 → BIG/F64` overflow & finite `F64` (`-/` always exact right-fold) |
+| *(default)* / `]strict` | **Checked SIMD** (may reassociate floating-point sums and products): `AIR_SVEC` SIMD for maps, `+/`, `×/`, `⌊/`, `⌈/`, `+\`, `+.×`, tolerant `⎕CT` filters, guarded `÷`, and rank-cell loops; checked `I64 → BIG/F64` overflow & finite `F64` (`-/` always exact right-fold) |
 | `--strict-fp` / `]strict-fp` | Opt-in scalar right-to-left FP reduction order (`0.0` ULP right-fold) & exact `vdivpd` |
+| `--dyalog-fold` / `]dyalog-fold` | Ordered left-to-right addition and multiplication on simple binary64 vectors (other reductions keep their existing rules) |
 | `--fast` / `]fast` | Opt-in wrapping `I64`, hoisted `1/s` reciprocals, and unchecked FP finiteness |
 | `--no-idioms` / `]idioms` | Toggle compiled 47-rule APLcart/Dyalog idiom recognizer (default `on`) |
 | `--cross-ssa` / `--no-cross-ssa` / `]cross-ssa` | Toggle AIR Cross-SSA SIMD codegen (default `on` on x86-64 SysV & AIR Tier-2+) |
@@ -95,10 +99,10 @@ Every primitive and operator works interchangeably in **standard UTF-8 APL** or 
 | `,` | `,` | ravel to 1D (zero-copy if contiguous) | catenate along last axis |
 | `⍪` | `table` | table (ensure rank ≥ 2, e.g. `N` → `N×1`) | catenate along first axis (stack rows) |
 | `∊` | `in` | enlist (flatten nested/multi-dim array to 1D) | membership (`X ∊ Y`, Bloom-accelerated `O(n+m)`) |
-| `⍉` | `tr` | reverse axes (zero-copy view) | — |
+| `⍉` | `tr` | reverse axes (zero-copy view) | permute axes or take generalized diagonals |
 | `⌽` | `rev` | reverse last axis (zero-copy view) | rotate last axis |
 | `⊖` | `rev1` | reverse first axis (zero-copy view) | rotate first axis |
-| `≢` | `tally` | leading-axis extent (`1` for scalar) | — |
+| `≢` | `tally` | leading-axis extent (`1` for scalar) | structural not-match |
 | `⍋` | `grade` / `gradeup` | stable ascending grade permutation | — |
 | `⍒` | `gradedown` | stable descending grade permutation | — |
 | `↑` | `take` | first element | take (zero-pads if `|X| > extent`) |
