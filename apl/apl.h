@@ -500,6 +500,7 @@ AplStatus apl_op_catenate_first(AplCtx *ctx, const AplArray *x, const AplArray *
 AplStatus apl_op_enlist(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_member(AplCtx *ctx, const AplArray *x, const AplArray *y,
                         AplArray *out);
+AplStatus apl_op_transpose_axes(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out);
 AplStatus apl_op_transpose(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_reverse(AplCtx *ctx, const AplArray *y, int axis, AplArray *out);
 AplStatus apl_op_rotate(AplCtx *ctx, const AplArray *x, const AplArray *y,

@@ -1,0 +1,56 @@
+# Original examples derived from Dyalog 20.0 Take / Drop / Dyadic Transpose / Not Match.
+io: 1
+setup: M ← 3 4 ⍴ ⍳12
+expect: 2↑M == 2 4⍴⍳8
+expect: ¯1↑M == 1 4⍴9 10 11 12
+expect: 1↓M == 2 4⍴5 6 7 8 9 10 11 12
+expect: ¯2↓M == 1 4⍴⍳4
+expect: ⍴8↓M == 0 4
+expect: (1 2↑M) + 10 == 1 2⍴11 12
+expect: (1 ¯2↑M) + 1 == 1 2⍴4 5
+expect: 4↑2 2⍴'abcd' == 4 2⍴'abcd    '
+expect: ¯4↑2 2⍴'abcd' == 4 2⍴'    abcd'
+expect: ⍴(0 3↑'z') == 0 3
+expect: 2 3↑9 == 2 3⍴9 0 0 0 0 0
+expect: ¯2 ¯2↑'y' == 2 2⍴'   y'
+expect: 0 0↓7 == 1 1⍴7
+expect: ⍴(1 0↓7) == 0 1
+expect: ⍬↑M == M
+expect: ⍬↓M == M
+expect: ⍬↑9 == 9
+expect: ⍬↓'z' == 'z'
+expect: 2 1⍉M == ⍉M
+expect: 1 1⍉M == 1 6 11
+expect: 1 1⍉⌽M == 4 7 10
+expect: 1 1⍉⊖M == 9 6 3
+expect: 1 1⍉(2 3⍴'abcdef') == 'ae'
+expect: 1 1⍉(3 3⍴1J2 2J3 3J4 4J5) == 1J2 1J2 1J2
+expect: 2 3 1⍉2 2 3⍴⍳12 == 3 2 2⍴1 4 7 10 2 5 8 11 3 6 9 12
+expect: ⍴(1 1 2⍉0 3 4⍴1) == 0 4
+expect: 1 1⍉(12 12⍴(⍳144)>70) == 0 0 0 0 0 0 1 1 1 1 1 1
+expect: ⍬⍉9 == 9
+expect: 1⍉1 2 3 == 1 2 3
+expect: (1 2)≢1 3 == 1
+expect: (⊂'abc')≢⊂'abc' == 0
+expect: (1 4)≢1 2⍴1 4 == 1
+expect_err: (1 2⍴1 1)⍉M => RANK
+expect_err: 1⍉M => LENGTH
+expect_err: 2 2⍉M => DOMAIN
+expect_err: 0 1⍉M => DOMAIN
+expect_err: 'ab'⍉M => DOMAIN
+expect_err: (1.5 2)⍉M => DOMAIN
+expect_err: 'a'↑M => DOMAIN
+expect_err: 'a'↓M => DOMAIN
+expect_err: (1 2 3)↑M => LENGTH
+expect_err: (1 2 3)↓M => LENGTH
+expect_err: (9⍴1)↑2 => LIMIT
+expect_err: (9⍴1)↓2 => LIMIT
+io: 0
+expect: 0 0⍉2 4⍴⍳8 == 0 5
+expect: (2 0 1⍉2 3 2⍴⍳12) == 3 2 2⍴0 6 1 7 2 8 3 9 4 10 5 11
+expect: ,1↓2 2 2⍴⍳12 == 4 5 6 7
+expect: ⍴(¯1 0↓2 3 2⍴⍳12) == 1 3 2
+expect: 0 0⍉2 3⍴(1 2)(3 4) == (1 2)(1 2)
+expect: 3↑(1 2)(3 4 5) == (1 2)(3 4 5)(0 0)
+expect: ¯3↑('cat')('dog') == ('   ')('cat')('dog')
+expect: ⍴(¯9223372036854775808↓1 2 3) == 1⍴0

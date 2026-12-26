@@ -937,6 +937,23 @@ static bool read_exact_int(const AplArray *a, uint64_t idx, int64_t *out) {
   return true;
 }
 
+/* Axis arguments must denote integral numeric values, not character codes or
+ * boxed descriptor bytes. Preserve exact BIG conversion at the representation
+ * boundary; other exact-valued real scalars follow the ordinary F64 rule. */
+static bool read_axis_integer(const AplArray *a, uint64_t i, int64_t *out) {
+  if (IS_INT(a->elem) || a->elem == APL_F64) return read_exact_int(a, i, out);
+  int64_t off = APL_OFF(a, i);
+  if (a->elem == APL_BIG) return apl_big_to_i64(AT_BIG(a, off), out);
+  if (a->elem == APL_C128) {
+    AplC128 v = apl_read_c128_at(a, off);
+    if (v.im != 0.0 || !isfinite(v.re) || trunc(v.re) != v.re ||
+        v.re < -0x1p63 || v.re >= 0x1p63) return false;
+    *out = (int64_t)v.re;
+    return true;
+  }
+  return false;
+}
+
 AplStatus apl_op_iota(AplCtx *ctx, const AplArray *y, AplArray *out) {
   if (y->rank != 0 && !(y->rank == 1 && y->count == 1))
     return apl_set_err(ctx, APL_ERR_RANK, "RANK ERROR: iota expects non-negative scalar integer");
@@ -1343,6 +1360,54 @@ AplStatus apl_op_transpose(AplCtx *ctx, const AplArray *y, AplArray *out) {
   return APL_OK;
 }
 
+/* X[i] names the destination axis of source axis i. Repeated labels select
+ * a diagonal: same coordinate on both axes, hence min extent and summed
+ * strides (in bits for APL_BIT and bytes otherwise). */
+AplStatus apl_op_transpose_axes(AplCtx *ctx, const AplArray *x,
+                                const AplArray *y, AplArray *out) {
+  CHECK_RANK(x->rank <= 1, "RANK ERROR: transpose axes must be scalar or vector");
+  CHECK_LENGTH(x->count == y->rank, "LENGTH ERROR: one label per axis required");
+  uint8_t axes[APL_MAX_RANK], rank = 0;
+  unsigned seen = 0;
+  bool identity = true;
+  for (uint8_t i = 0; i < y->rank; i++) {
+    int64_t label;
+    CHECK_DOMAIN(read_axis_integer(x, i, &label) &&
+                 label >= ctx->io && label < (int)y->rank + ctx->io,
+                 "DOMAIN ERROR: invalid transpose axis");
+    uint8_t ax = (uint8_t)(label - ctx->io);
+    axes[i] = ax;
+    seen |= 1u << ax;
+    if (ax >= rank) rank = ax + 1;
+    if (ax != i) identity = false;
+  }
+  CHECK_DOMAIN(seen == (1u << rank) - 1u, "DOMAIN ERROR: missing transpose axis");
+  if (identity) { *out = *y; apl_retain(out); return APL_OK; }
+  uint64_t ext[APL_MAX_RANK] = {0};
+  int64_t strides[APL_MAX_RANK] = {0};
+  seen = 0;
+  for (uint8_t i = 0; i < y->rank; i++) {
+    uint8_t ax = axes[i];
+    if (!(seen & (1u << ax)) || y->extent[i] < ext[ax]) ext[ax] = y->extent[i];
+    seen |= 1u << ax;
+  }
+  if (!y->count) return apl_alloc(ctx, y->elem, rank, ext, out);
+  for (uint8_t i = 0; i < y->rank; i++) {
+    uint8_t ax = axes[i];
+    /* Singleton axes never contribute to an address. */
+    if (ext[ax] > 1) strides[ax] += y->stride[i];
+  }
+  *out = *y;
+  apl_retain(out);
+  out->rank = rank;
+  out->count = 1;
+  out->contiguous = 0;
+  for (uint8_t i = 0; i < rank; i++) {
+    out->extent[i] = ext[i]; out->stride[i] = strides[i]; out->count *= ext[i];
+  }
+  return APL_OK;
+}
+
 AplStatus apl_op_reverse(AplCtx *ctx, const AplArray *y, int axis, AplArray *out) {
   (void)ctx;
   *out = *y;
@@ -1499,30 +1564,68 @@ AplStatus apl_op_first(AplCtx *ctx, const AplArray *y, AplArray *out) {
   return apl_scalar_i64(ctx, apl_read_i64_at(y, y->origin), out);
 }
 
+/* Derive a fill item from a *present* nested item, keeping shape and
+ * character vs numeric leaves. Empty boxed arrays currently carry no
+ * independent prototype descriptor; that representation is outside this path. */
+static AplStatus prototype_like(AplCtx *ctx, const AplArray *src, unsigned depth, AplArray *out) {
+  CHECK(depth <= 64, APL_ERR_LIMIT, "LIMIT ERROR: nested take fill too deep");
+  TRY(apl_alloc(ctx, src->elem, src->rank, src->extent, out));
+  if (!out->count) return APL_OK;
+  if (src->elem == APL_BOX) {
+    for (uint64_t i = 0; i < src->count; i++) {
+      AplStatus st = prototype_like(ctx, &AT_BOX(src, APL_OFF(src, i)), depth + 1,
+                                    &PTR_BOX(out)[i]);
+      if (st != APL_OK) { apl_release(out); return st; }
+    }
+  } else {
+    apl_fill_proto(src->elem, out->owner->data, out->count);
+    if (IS_INT(src->elem)) RANGE_SET(out, 0, 0);
+  }
+  return APL_OK;
+}
+
 AplStatus apl_op_take(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out) {
   CHECK_RANK(x->rank <= 1, "RANK ERROR: take left arg must be scalar or vector");
-  AplArray yv = *y; bool ys = (y->rank == 0);
-  if (ys) {
-    yv.rank = (B)(x->count ? x->count : 1);
+  CHECK(x->count <= APL_MAX_RANK, APL_ERR_LIMIT, "RANK LIMIT: too many take axes");
+  if (x->count == 0) { *out = *y; apl_retain(out); return APL_OK; }
+  AplArray yv = *y;
+  if (!yv.rank) {
+    yv.rank = (B)x->count;
     FOR_RANK(&yv, { yv.extent[d] = 1; yv.stride[d] = 0; });
     yv.contiguous = 0;
   }
-  CHECK_LENGTH(x->count == yv.rank, "LENGTH ERROR: take count must match rank");
+  CHECK_LENGTH(x->count <= yv.rank, "LENGTH ERROR: too many take counts");
   J req[APL_MAX_RANK]; UJ ext[APL_MAX_RANK];
+  bool within = true, full_trailing = true, empty = false;
   FOR_RANK(&yv, {
-    CHECK_DOMAIN(read_exact_int(x, d, &req[d]), "DOMAIN ERROR: take requires integer count");
+    req[d] = (J)yv.extent[d];
+    if (d < x->count) {
+      CHECK_DOMAIN(read_axis_integer(x, d, &req[d]), "DOMAIN ERROR: take requires integer count");
+      CHECK(req[d] != INT64_MIN, APL_ERR_LIMIT, "WS FULL: take extent too large");
+    }
     ext[d] = (UJ)(req[d] < 0 ? -req[d] : req[d]);
+    if (ext[d] > yv.extent[d]) within = false;
+    if (d && ext[d] != yv.extent[d]) full_trailing = false;
+    if (!ext[d]) empty = true;
   });
-  /* Uiua CowSlice-style O(1) zero-copy slice for contiguous in-bounds 1D take. */
-  if (!ys && IS_VEC(&yv) && yv.contiguous && ext[0] && ext[0] <= yv.extent[0]) {
-    *out = yv; apl_retain(out);
-    if (req[0] < 0) out->origin += (J)(yv.extent[0] - ext[0]) * yv.stride[0];
-    out->extent[0] = out->count = ext[0];
+  if (empty) return apl_alloc(ctx, yv.elem, yv.rank, ext, out);
+  if (within) {
+    *out = yv; apl_retain(out); out->count = 1;
+    FOR_RANK(&yv, {
+      if (req[d] < 0) out->origin += (J)(yv.extent[d] - ext[d]) * yv.stride[d];
+      out->extent[d] = ext[d]; out->count *= ext[d];
+    });
+    out->contiguous = yv.contiguous && full_trailing;
     if (ctx) ctx->stats.zcopy_slices++;
     R APL_OK;
   }
   TRY(apl_alloc(ctx, yv.elem, yv.rank, ext, out));
   P(!out->count, APL_OK);
+  AplArray box_fill = {0};
+  if (yv.elem == APL_BOX && yv.count) {
+    AplStatus st = prototype_like(ctx, &AT_BOX(&yv, yv.origin), 0, &box_fill);
+    if (st != APL_OK) { apl_release(out); return st; }
+  }
   DO(out->count, {
     UJ rem = i; bool ok = true; J off = yv.origin;
     DOK_REV(d, yv.rank, {
@@ -1533,26 +1636,43 @@ AplStatus apl_op_take(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArra
     });
     if (ok && yv.owner) apl_copy_at(out, i, &yv, off);
     else if (yv.elem == APL_BIT) apl_set_bit(out->owner->data, i, 0);
+    else if (yv.elem == APL_BOX && yv.count) {
+      PTR_BOX(out)[i] = box_fill; apl_retain(&PTR_BOX(out)[i]);
+    }
     else apl_fill_proto(yv.elem, out->owner->data + i * apl_elem_size(yv.elem), 1);
   });
+  apl_release(&box_fill);
   apl_update_i64_range(out);
   R APL_OK;
 }
 
 AplStatus apl_op_drop(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out) {
   CHECK_RANK(x->rank <= 1, "RANK ERROR: drop left arg must be scalar or vector");
-  CHECK_LENGTH(x->count == y->rank, "LENGTH ERROR: drop count must match rank");
+  CHECK(x->count <= APL_MAX_RANK, APL_ERR_LIMIT, "RANK LIMIT: too many drop axes");
+  if (x->count == 0) { *out = *y; apl_retain(out); return APL_OK; }
+  AplArray yv = *y;
+  if (!yv.rank) {
+    yv.rank = (B)x->count;
+    FOR_RANK(&yv, { yv.extent[d] = 1; yv.stride[d] = 0; });
+    yv.contiguous = 0;
+  }
+  CHECK_LENGTH(x->count <= yv.rank, "LENGTH ERROR: too many drop counts");
   UJ ext[APL_MAX_RANK], tot = 1; J st[APL_MAX_RANK];
-  FOR_RANK(y, {
-    J k = 0; CHECK_DOMAIN(read_exact_int(x, d, &k), "DOMAIN ERROR: drop requires integer count");
-    UJ dr = (UJ)(k < 0 ? -k : k);
-    ext[d] = dr >= y->extent[d] ? 0 : y->extent[d] - dr;
-    st[d] = k >= 0 ? (J)dr : 0; tot *= ext[d];
+  bool full_trailing = true;
+  FOR_RANK(&yv, {
+    J k = 0;
+    if (d < x->count) {
+      CHECK_DOMAIN(read_axis_integer(x, d, &k), "DOMAIN ERROR: drop requires integer count");
+    }
+    UJ dr = k < 0 ? 0u - (UJ)k : (UJ)k;
+    ext[d] = dr >= yv.extent[d] ? 0 : yv.extent[d] - dr;
+    st[d] = k > 0 ? k : 0; tot *= ext[d];
+    if (d && ext[d] != yv.extent[d]) full_trailing = false;
   });
-  P(!tot, apl_alloc(ctx, y->elem, y->rank, ext, out));
-  *out = *y; apl_retain(out);
-  out->count = tot; out->contiguous = (y->contiguous && y->rank <= 1);
-  FOR_RANK(y, { out->origin += st[d] * y->stride[d]; out->extent[d] = ext[d]; });
+  P(!tot, apl_alloc(ctx, yv.elem, yv.rank, ext, out));
+  *out = yv; apl_retain(out);
+  out->count = tot; out->contiguous = yv.contiguous && full_trailing;
+  FOR_RANK(&yv, { out->origin += st[d] * yv.stride[d]; out->extent[d] = ext[d]; });
   if (ctx) ctx->stats.zcopy_slices++;
   R APL_OK;
 }

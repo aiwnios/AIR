@@ -2237,6 +2237,8 @@ static AplStatus apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
       return eval_scalar_dyad(ctx, fn->prim, x, y, out);
     switch (fn->prim) {
     case APL_P_RHO:       return apl_op_reshape(ctx, x, y, out);
+    case APL_P_TRANSPOSE: return apl_op_transpose_axes(ctx, x, y, out);
+    case APL_P_TALLY:     return apl_scalar_bool(ctx, !apl_arrays_match(x, y, ctx->ct), out);
     case APL_P_IOTA:      return apl_op_index_of(ctx, x, y, out);
     case APL_P_COMMA:     return apl_op_catenate(ctx, x, y, out);
     case APL_P_CATFIRST:  return apl_op_catenate_first(ctx, x, y, out);
