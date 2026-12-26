@@ -70,7 +70,26 @@ void cum_counts_u32(uint32_t *out, const uint32_t *in, size_t n) {
     out[i] = out[i - 1] + in[i];
 }
 
+/* 8 is a byte displacement outside the scale, not eight elements. */
+void outer_shift_direct(unsigned char *base, size_t n, uint64_t k) {
+  for (size_t i = 0; i < n; ++i)
+    ((uint64_t *)(void *)(base + ((i << 3) + 8)))[1] =
+      *(uint64_t *)(void *)(base + ((i << 3) + 8)) + k;
+}
+
 /* ---- Negative controls: must NOT activate loop-forward ---- */
+void neg_split_scaled(unsigned char *base, size_t n, uint64_t k) {
+  for (size_t i = 0; i < n; ++i)
+    *(uint64_t *)(void *)(base + ((i + 9) << 3)) =
+      *(uint64_t *)(void *)(base + ((i << 3) + 8)) + k;
+}
+void neg_saved_iv(uint64_t *a, size_t n, uint64_t k) {
+  for (size_t i = 0; i < n;) {
+    uint64_t x = a[i] + k;
+    a[i++] = x;
+  }
+}
+
 void neg_volatile(volatile uint64_t *a, size_t n, uint64_t k) {
   for (size_t i = 0; i < n; i++)
     a[i + 1] = a[i] + k;
@@ -135,6 +154,9 @@ void delta_decode_u8(uint8_t *, const uint8_t *, size_t);
 void ptr_step_i32(int32_t *, size_t, int32_t);
 uint64_t prefix_xor_sum(uint64_t *, size_t, uint64_t);
 void cum_counts_u32(uint32_t *, const uint32_t *, size_t);
+void outer_shift_direct(unsigned char *, size_t, uint64_t);
+void neg_split_scaled(unsigned char *, size_t, uint64_t);
+void neg_saved_iv(uint64_t *, size_t, uint64_t);
 void neg_volatile(volatile uint64_t *, size_t, uint64_t);
 void neg_alias_write(uint64_t *, uint64_t *, size_t, uint64_t);
 void neg_call(uint64_t *, size_t, void (*)(uint64_t *));
@@ -226,6 +248,14 @@ int main(void) {
     cum_counts_u32(co, ci, n + 1);
     h = fnv(h, co, (n + 1) * sizeof(uint32_t));
 
+    for (unsigned kind = 0; kind < 3; ++kind) {
+      for (unsigned j = 0; j < 64; ++j) a64[j] = 67u * j + 13u;
+      if (!kind) outer_shift_direct((unsigned char *)a64,n,5);
+      else if (kind == 1) neg_split_scaled((unsigned char *)a64,n,5);
+      else neg_saved_iv(a64,n,5);
+      h = fnv(h, a64, sizeof a64);
+    }
+
     /* Negative controls */
     volatile uint64_t va[64];
     va[0] = 9;
@@ -303,13 +333,13 @@ def main():
         expected_pos = (
             "prefix_u64", "delta_decode_i32", "delta_decode_i32_idx1",
             "delta_decode_i16", "delta_decode_u16", "delta_decode_i8",
-            "delta_decode_u8", "ptr_step_i32", "prefix_xor_sum", "cum_counts_u32",
+            "delta_decode_u8", "ptr_step_i32", "prefix_xor_sum", "cum_counts_u32", "outer_shift_direct",
         )
         for name in expected_pos:
             assert f"loop-forward {name} " in on_err, f"expected activation for {name}:\n{on_err}"
         for name in ("neg_volatile", "neg_alias_write", "neg_call",
                      "neg_stride2", "neg_branch", "neg_mixed_width",
-                     "neg_i32_vs_i64_bound"):
+                     "neg_i32_vs_i64_bound", "neg_split_scaled", "neg_saved_iv"):
             assert f"loop-forward {name} " not in on_err, f"unexpected activation for {name}:\n{on_err}"
     return 0
 
