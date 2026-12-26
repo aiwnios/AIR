@@ -2,7 +2,9 @@
  * changing it must not change arithmetic, memory width or multiply-used values. */
 #undef NDEBUG
 #include "air/air.h"
+#include "air/x64_layout.h"
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 
@@ -420,7 +422,305 @@ static void test_extended_addrmodes(AirTarget abi) {
   }
 }
 
+/* Verify generalized x64_bind_slot_results (post-VSET live use, plus negative
+ * clobber/overlap safety) and terminal X64_RET_RAX across local & global RA. */
+static void test_slot_result_and_ret_rax(void) {
+  static const unsigned alloc_flags[] = {0, AIR_X64_OPT_GLOBAL_REGALLOC};
+  for (unsigned ai = 0; ai < AIR_ARRAY_COUNT(alloc_flags); ai++) {
+    /* Case 1: ++p; sum += *p in a loop (def stays live past VSET) + terminal return in RAX. */
+    {
+      AirVar vars[3] = {{.type=AIR_U64,.uses=4},{.type=AIR_U64,.uses=4},{.type=AIR_U64,.uses=4}};
+      AirValue v[] = {
+        /* block 0: p = arg0, n = arg1, acc = 0 */
+        {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+        {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+        {.op=AIR_IMM,.type=AIR_U64,.imm=0},
+        {.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0},
+        {.op=AIR_VSET,.type=AIR_U64,.a=1,.imm=1},
+        {.op=AIR_VSET,.type=AIR_U64,.a=2,.imm=2},
+        /* block 1: if (n == 0) goto 3 */
+        {.op=AIR_VGET,.type=AIR_U64,.imm=1},
+        {.op=AIR_IMM,.type=AIR_U64,.imm=0},
+        {.op=AIR_ICMP,.type=AIR_U64,.a=6,.b=7,.aux=AIR_CC_NE},
+        /* block 2: p2 = p + 1; VSET(p, p2); byte = LOAD1(p2); acc += byte; n -= 1; goto 1 */
+        {.op=AIR_VGET,.type=AIR_U64,.imm=0},
+        {.op=AIR_IMM,.type=AIR_U64,.imm=1},
+        {.op=AIR_ADD,.type=AIR_U64,.a=9,.b=10},
+        {.op=AIR_VSET,.type=AIR_U64,.a=11,.imm=0},
+        {.op=AIR_LOAD,.type=AIR_U64,.a=11,.aux=1},
+        {.op=AIR_VGET,.type=AIR_U64,.imm=2},
+        {.op=AIR_ADD,.type=AIR_U64,.a=14,.b=13},
+        {.op=AIR_VSET,.type=AIR_U64,.a=15,.imm=2},
+        {.op=AIR_VGET,.type=AIR_U64,.imm=1},
+        {.op=AIR_SUB,.type=AIR_U64,.a=17,.b=10},
+        {.op=AIR_VSET,.type=AIR_U64,.a=18,.imm=1},
+        /* block 3: return acc + 7 (terminal ADD -> X64_RET_RAX) */
+        {.op=AIR_VGET,.type=AIR_U64,.imm=2},
+        {.op=AIR_IMM,.type=AIR_U64,.imm=7},
+        {.op=AIR_ADD,.type=AIR_U64,.a=20,.b=21},
+      };
+      AirBlock b[] = {
+        {.start=0,.end=6,.exit=AIR_NEXT},
+        {.start=6,.end=9,.exit=AIR_JNZ,.result=8,.target=2},
+        {.start=9,.end=20,.exit=AIR_JMP,.target=1},
+        {.start=20,.end=23,.exit=AIR_RET,.result=22},
+      };
+      /* Swap block 1 JNZ fallthrough -> block 3 cleanly by adding JMP 3 in block 1? Wait:
+         JNZ target=2 falls through to block 2! So put exit in block 2, loop body in block 3. */
+      b[1] = (AirBlock){.start=6,.end=9,.exit=AIR_JNZ,.result=8,.target=3};
+      b[2] = (AirBlock){.start=20,.end=23,.exit=AIR_RET,.result=22};
+      b[3] = (AirBlock){.start=9,.end=20,.exit=AIR_JMP,.target=1};
+      /* Keep value ranges monotonic with block indices: reorder v into block order! */
+      AirValue vo[23];
+      memcpy(vo, v, 9 * sizeof *vo);
+      memcpy(vo + 9, v + 20, 3 * sizeof *vo);
+      vo[11].a = 9; vo[11].b = 10;
+      memcpy(vo + 12, v + 9, 11 * sizeof *vo);
+      for (unsigned j = 12; j < 23; j++) {
+        int ar = air_arity(vo[j].op);
+        if (ar >= 1) vo[j].a += 3;
+        if (ar >= 2) vo[j].b += 3;
+      }
+      b[2] = (AirBlock){.start=9,.end=12,.exit=AIR_RET,.result=11};
+      b[3] = (AirBlock){.start=12,.end=23,.exit=AIR_JMP,.target=1};
+      uint8_t abi_arg[2] = {0, 0};
+      AirFunction f = {.v=vo,.nv=23,.vcap=23,.block=b,.nb=4,.bcap=4,
+                       .vars=vars,.nvars=3,.varcap=3,.argc=2,.param_cap=2,
+                       .param_f64=abi_arg,.x64_opt_flags=alloc_flags[ai]};
+      assert(air_valid(&f));
+      AirAllocation a = {0}; X64Layout L = {0};
+      assert(air_optimize(&f, &a) && x64_allocate(&f, &a, &L));
+      assert(a.spill[11] == X64_RET_RAX);
+      /* p2 (value 14) must be bound directly to p's register home despite post-VSET LOAD use! */
+      assert(a.var_reg[0] >= 0 && a.reg[14] == a.var_reg[0]);
+      free(L.arg_is_reg); free(L.arg_loc); x64_layout_free_plans(&L);
+      free(a.last); free(a.reg); free(a.spill); free(a.var_reg); free(a.var_slot);
+      air_allocation_segments_dispose(&a);
+
+      AirMachineCode mc = {0};
+      assert(air_compile_copy(AIR_TARGET_X64_SYSV, &f, &mc));
+      void *mem = mmap(NULL, mc.size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+      assert(mem != MAP_FAILED);
+      memcpy(mem, mc.bytes, mc.size);
+      assert(!mprotect(mem, mc.size, PROT_READ|PROT_EXEC));
+      uint64_t (*fn)(const uint8_t *, uint64_t) = mem;
+      uint8_t buf[8] = {99, 10, 20, 30, 40, 50, 60, 70};
+      assert(fn(buf, 0) == 7);
+      assert(fn(buf, 4) == 7 + 10 + 20 + 30 + 40);
+      assert(fn(buf, 7) == 7 + 10 + 20 + 30 + 40 + 50 + 60 + 70);
+      assert(!munmap(mem, mc.size));
+      air_machine_code_dispose(&mc);
+    }
+
+    /* Case 2 (negative safety): second VSET overwrites var while def is still live;
+     * and earlier VGET still live past def. Both must produce exact results! */
+    {
+      AirVar vars[1] = {{.type=AIR_U64,.uses=6}};
+      AirValue v[] = {
+        /* block 0 */
+        {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+        {.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0},
+        /* block 1: old = VGET(0); v2 = old + 10; VSET(0, v2); VSET(0, old + 100);
+         * return old*1000 + v2*10 + VGET(0) */
+        {.op=AIR_VGET,.type=AIR_U64,.imm=0},       /* 2: old */
+        {.op=AIR_IMM,.type=AIR_U64,.imm=10},       /* 3 */
+        {.op=AIR_ADD,.type=AIR_U64,.a=2,.b=3},     /* 4: v2 = old + 10 */
+        {.op=AIR_VSET,.type=AIR_U64,.a=4,.imm=0},  /* 5 */
+        {.op=AIR_IMM,.type=AIR_U64,.imm=100},      /* 6 */
+        {.op=AIR_ADD,.type=AIR_U64,.a=2,.b=6},     /* 7: old + 100 */
+        {.op=AIR_VSET,.type=AIR_U64,.a=7,.imm=0},  /* 8 */
+        {.op=AIR_VGET,.type=AIR_U64,.imm=0},       /* 9: old + 100 */
+        {.op=AIR_IMM,.type=AIR_U64,.imm=1000},     /* 10 */
+        {.op=AIR_MUL,.type=AIR_U64,.a=2,.b=10},    /* 11: old * 1000 */
+        {.op=AIR_MUL,.type=AIR_U64,.a=4,.b=3},     /* 12: v2 * 10 */
+        {.op=AIR_ADD,.type=AIR_U64,.a=11,.b=12},   /* 13 */
+        {.op=AIR_ADD,.type=AIR_U64,.a=13,.b=9},    /* 14 */
+      };
+      AirBlock b[] = {
+        {.start=0,.end=2,.exit=AIR_JMP,.target=1},
+        {.start=2,.end=15,.exit=AIR_RET,.result=14},
+      };
+      uint8_t abi_arg[1] = {0};
+      AirFunction f = {.v=v,.nv=15,.vcap=15,.block=b,.nb=2,.bcap=2,
+                       .vars=vars,.nvars=1,.varcap=1,.argc=1,.param_cap=1,
+                       .param_f64=abi_arg,.x64_opt_flags=alloc_flags[ai]};
+      assert(air_valid(&f));
+      AirMachineCode mc = {0};
+      assert(air_compile_copy(AIR_TARGET_X64_SYSV, &f, &mc));
+      void *mem = mmap(NULL, mc.size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+      assert(mem != MAP_FAILED);
+      memcpy(mem, mc.bytes, mc.size);
+      assert(!mprotect(mem, mc.size, PROT_READ|PROT_EXEC));
+      uint64_t (*fn)(uint64_t) = mem;
+      for (uint64_t x = 0; x < 20; x++) {
+        uint64_t exp = x * 1000 + (x + 10) * 10 + (x + 100);
+        assert(fn(x) == exp);
+      }
+      assert(!munmap(mem, mc.size));
+      air_machine_code_dispose(&mc);
+    }
+  }
+}
+
+/* Verify dead frame-storage reclamation + broadened SysV frameless leaf
+ * promotion (switch + store + ZEXT(AIR_ARG) + dead frame_size = 16). */
+static void test_frameless_switch_leaf_and_dead_frame(void) {
+  AirVar vars[3] = {{.type=AIR_U64,.uses=3},{.type=AIR_U64,.uses=3},{.type=AIR_U64,.uses=3}};
+  AirSwitchCase cases[2] = {{.key=1,.block=1,.span=0},{.key=2,.block=2,.span=0}};
+  AirSwitch sw[1] = {{.start=0,.count=2,.default_block=3}};
+  AirValue v[] = {
+    /* block 0: capture incoming args first (matching cir_air.c entry layout),
+     * then ZEXT/VSET into AirVars and switch(ZEXT4(arg3)). */
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},        /* 0: arg0 */
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},        /* 1: arg1 */
+    {.op=AIR_ARG,.type=AIR_U64,.imm=2},        /* 2: arg2 */
+    {.op=AIR_ARG,.type=AIR_U64,.imm=3},        /* 3: arg3 */
+    {.op=AIR_ZEXT,.type=AIR_U64,.a=0,.aux=4},  /* 4: zext(arg0) */
+    {.op=AIR_VSET,.type=AIR_U64,.a=4,.imm=0},  /* 5: var0 */
+    {.op=AIR_ZEXT,.type=AIR_U64,.a=1,.aux=4},  /* 6: zext(arg1) */
+    {.op=AIR_VSET,.type=AIR_U64,.a=6,.imm=1},  /* 7: var1 */
+    {.op=AIR_VSET,.type=AIR_U64,.a=2,.imm=2},  /* 8: var2 */
+    {.op=AIR_ZEXT,.type=AIR_U64,.a=3,.aux=4},  /* 9: zext(arg3) */
+    /* block 1: ((uint32_t*)v2)[v1] = (uint32_t)v0; ret 1 */
+    {.op=AIR_VGET,.type=AIR_U64,.imm=2},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=2},
+    {.op=AIR_SHL,.type=AIR_U64,.a=11,.b=12},
+    {.op=AIR_ADD,.type=AIR_U64,.a=10,.b=13},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=0},
+    {.op=AIR_STORE,.type=AIR_U64,.a=14,.b=15,.aux=4},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=1},
+    /* block 2: ((uint16_t*)v2)[v1] = (uint16_t)v0; ret 2 */
+    {.op=AIR_VGET,.type=AIR_U64,.imm=2},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=1},
+    {.op=AIR_SHL,.type=AIR_U64,.a=19,.b=20},
+    {.op=AIR_ADD,.type=AIR_U64,.a=18,.b=21},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=0},
+    {.op=AIR_STORE,.type=AIR_U64,.a=22,.b=23,.aux=2},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=2},
+    /* block 3: ret 0 */
+    {.op=AIR_IMM,.type=AIR_U64,.imm=0},
+  };
+  AirBlock b[] = {
+    {.start=0,.end=10,.exit=AIR_SWITCH,.result=9,.target=0},
+    {.start=10,.end=18,.exit=AIR_RET,.result=17},
+    {.start=18,.end=26,.exit=AIR_RET,.result=25},
+    {.start=26,.end=27,.exit=AIR_RET,.result=26},
+  };
+  uint8_t abi_arg[4] = {0, 0, 0, 0};
+  AirFunction f = {.v=v,.nv=27,.vcap=27,.block=b,.nb=4,.bcap=4,
+                   .switches=sw,.nswitches=1,.switchcap=1,
+                   .switch_cases=cases,.nswitch_cases=2,.switch_casecap=2,
+                   .vars=vars,.nvars=3,.varcap=3,.argc=4,.param_cap=4,
+                   .param_f64=abi_arg,.frame_size=16,.cir_frame_private=1 /* dead promoted locals */};
+  assert(air_valid(&f));
+  AirAllocation a = {0}; X64Layout L = {0};
+  assert(air_optimize(&f, &a) && x64_allocate(&f, &a, &L));
+  /* Verify IR metadata populated by air_liveness_block. */
+  assert(a.uses != NULL && a.block_flags != NULL);
+  assert((a.block_flags[0] & (AIR_BLK_VALID | AIR_BLK_HAS_VSET)) == (AIR_BLK_VALID | AIR_BLK_HAS_VSET));
+  assert((a.block_flags[1] & (AIR_BLK_VALID | AIR_BLK_HAS_ADDR_OP | AIR_BLK_HAS_LOAD_STORE)) ==
+         (AIR_BLK_VALID | AIR_BLK_HAS_ADDR_OP | AIR_BLK_HAS_LOAD_STORE));
+  assert(!(a.block_flags[0] & AIR_BLK_HAS_FRAME_ADDR));
+  /* Dead frame_size=16 must be reclaimed -> frameless with 0 callee-saved pushes! */
+  assert(L.leaf_noframe == 1);
+  assert(L.n_saved_gprs == 0);
+  free(L.arg_is_reg); free(L.arg_loc); x64_layout_free_plans(&L);
+  free(a.last); free(a.reg); free(a.spill); free(a.var_reg); free(a.var_slot);
+  air_allocation_segments_dispose(&a);
+
+  AirMachineCode mc = {0};
+  assert(air_compile_copy(AIR_TARGET_X64_SYSV, &f, &mc));
+  assert(mc.size > 0 && mc.bytes[0] != 0x55 /* no push rbp */);
+  void *mem = mmap(NULL, mc.size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+  assert(mem != MAP_FAILED);
+  memcpy(mem, mc.bytes, mc.size);
+  assert(!mprotect(mem, mc.size, PROT_READ|PROT_EXEC));
+  uint64_t (*fn)(uint64_t, uint64_t, void *, uint64_t) = mem;
+  uint32_t out32[4] = {0};
+  uint16_t out16[4] = {0};
+  assert(fn(0xdeadbeefULL | (0x1234ULL << 32), 2, out32, 1) == 1);
+  assert(out32[2] == 0xdeadbeefU);
+  assert(fn(0x12345678ULL, 3, out16, 2) == 2);
+  assert(out16[3] == 0x5678U);
+  assert(fn(0, 0, out32, 99) == 0);
+  assert(!munmap(mem, mc.size));
+  air_machine_code_dispose(&mc);
+}
+
+/* A value without segments still owns reg[value], even in a function with
+ * segmented allocation. Keep the old index alive until its address use. */
+static void test_slot_result_mixed_segments(void) {
+  AirVar var={.type=AIR_U64};
+  AirValue v[]={{.op=AIR_VGET,.type=AIR_U64},{.op=AIR_IMM,.type=AIR_U64,.imm=1},
+     {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=1},{.op=AIR_ADD,.type=AIR_U64,.a=0,.b=1},
+     {.op=AIR_VSET,.type=AIR_U64,.a=2}};
+  AirBlock b={.end=5,.exit=AIR_RET,.result=3};
+  AirFunction f={.v=v,.nv=5,.vars=&var,.nvars=1,.block=&b,.nb=1};
+  unsigned last[]={4,4,5,6,5},off[]={0,0,0,1,1,1};
+  int reg[]={12,-1,2,3,-1},spill[]={-1,-1,-1,-1,-1},vr=12;
+  AirSegment sg={.start=2,.end=5,.reg=2,.spill=-1};
+  AirAllocation a={.last=last,.reg=reg,.spill=spill,.var_reg=&vr,
+      .saved_gprs=1u<<12,.seg_off=off,.segments=&sg};
+  X64Layout l={0};
+  x64_bind_slot_results(&f,&a,&l,0);
+  assert(reg[2]==2 && sg.reg==2); /* old index survives in R12 */
+  v[3].a=2;last[0]=3; /* old index dies at the def; rebinding is legal */
+  x64_bind_slot_results(&f,&a,&l,0);
+  assert(reg[2]==12 && sg.reg==12);
+}
+
+/* frame_sub only measures fixed storage. Every return after a dynamic stack
+ * allocation must restore RSP even when dead frame reclamation eliminated the
+ * last fixed slot. Exercise both exits and both x64 calling conventions. */
+static void test_dynamic_return(AirTarget abi,int dynamic,int fixed) {
+  uint8_t param[1]={0};
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=37},
+    {.op=AIR_STACK_ALLOC,.type=AIR_U64,.a=1,.aux=32},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=0x94},
+    {.op=AIR_STORE,.type=AIR_U64,.a=2,.b=3,.aux=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=67},
+    {.op=AIR_STACK_ALLOC,.type=AIR_U64,.a=5,.aux=64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=17},
+    {.op=AIR_STORE,.type=AIR_U64,.a=6,.b=7,.aux=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=33},
+  };
+  if(!dynamic) v[2].op=v[4].op=v[6].op=v[8].op=AIR_NOP;
+  AirBlock blocks[]={{.end=5,.exit=AIR_JNZ,.result=0,.target=2},
+                     {.start=5,.end=9,.exit=AIR_RET,.result=7},
+                     {.start=9,.end=10,.exit=AIR_RET,.result=9}};
+  AirFunction f={.v=v,.nv=10,.vcap=10,.block=blocks,.nb=3,.bcap=3,
+                 .param_f64=param,.argc=1,.param_cap=1,.frame_size=16,
+                 .cir_frame_private=1,.extra_frame=fixed?32:0};
+  assert(air_valid(&f));
+  if(abi==AIR_TARGET_X64_SYSV) {
+    AirAllocation a={0};X64Layout l={0};
+    assert(air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
+    assert(!!l.dynamic_stack==dynamic && (l.frame_sub>0)==fixed);
+    assert(!!l.leaf_noframe==(!dynamic&&!fixed));
+    free(l.arg_is_reg);free(l.arg_loc);x64_layout_free_plans(&l);
+    free(a.last);free(a.reg);free(a.spill);free(a.var_reg);free(a.var_slot);
+    air_allocation_segments_dispose(&a);
+  }
+  AirMachineCode mc={0};assert(air_compile_copy(abi,&f,&mc));
+  void *p=mmap(NULL,mc.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(p!=MAP_FAILED);memcpy(p,mc.bytes,mc.size);assert(!mprotect(p,mc.size,PROT_READ|PROT_EXEC));
+  uint64_t (*fn)(uint64_t)=p;
+  uint64_t (__attribute__((ms_abi)) *volatile ms)(uint64_t)=p;
+  for(unsigned n=0;n<16;n++){unsigned x=n&1;assert((abi==AIR_TARGET_X64_SYSV?fn(x):ms(x))==(x?33u:17u));}
+  assert(!munmap(p,mc.size));air_machine_code_dispose(&mc);
+}
+
 int main(void) {
+  for (int abi=AIR_TARGET_X64_SYSV;abi<=AIR_TARGET_X64_WIN64;abi++)
+    for(int dynamic=0;dynamic<2;dynamic++)for(int fixed=0;fixed<2;fixed++)
+      test_dynamic_return(abi,dynamic,fixed);
+  test_slot_result_and_ret_rax();
+  test_slot_result_mixed_segments();
+  test_frameless_switch_leaf_and_dead_frame();
   static const unsigned shifts[]={0,1,3,4,63};
   static const uint64_t edges[]={0,INT32_MAX,UINT64_C(1)<<31,
     UINT64_MAX-UINT32_C(2147483647),UINT64_C(1)<<63,UINT64_MAX};

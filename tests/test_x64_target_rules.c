@@ -151,7 +151,22 @@ int main(void) {
       {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=1}
     };
     AirMachineCode mc = compile_one(v, 3, 1);
-    assert(count_byte(&mc, 0x8d) == 0); /* destructive ADD */
+    /* At a return the destination is RAX: LEA fuses the add and move. */
+    const uint8_t terminal[] = {0x48,0x8d,0x47,5,0xc3};
+    assert(mc.size == sizeof terminal && !memcmp(mc.bytes,terminal,sizeof terminal));
+    air_machine_code_dispose(&mc);
+  }
+  {
+    AirValue v[] = {
+      {.op=AIR_ARG,.type=AIR_U64},
+      {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=5},
+      {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=2},
+      {.op=AIR_STORE,.type=AIR_U64,.a=1,.b=3,.aux=8},
+      {.op=AIR_IMM,.type=AIR_U64}
+    };
+    AirMachineCode mc = compile_one(v, 6, 2);
+    assert(count_byte(&mc,0x8d)==0 && count_byte(&mc,0x83)>=1); /* destructive ADD */
     air_machine_code_dispose(&mc);
   }
   /* Register ADD with two live sources uses one LEA instead of MOV+ADD. */

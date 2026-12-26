@@ -2534,6 +2534,7 @@ static void eg_slide_block(AirFunction *f, AirBlock *b, AirAllocation *alloc,
     for (unsigned gid = start; gid < end; gid++) {
       unsigned lv = alloc->last[gid];
       alloc->last[gid - delta] = lv > delta ? lv - delta : 0;
+      if (alloc->uses) alloc->uses[gid - delta] = alloc->uses[gid];
     }
   }
 }
@@ -4536,8 +4537,11 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
 
   if (compacted) {
     f->nv -= compacted;
-    if (alloc && alloc->last)
+    if (alloc && alloc->last) {
       memset(alloc->last + f->nv, 0, (size_t)compacted * sizeof *alloc->last);
+      if (alloc->uses)
+        memset(alloc->uses + f->nv, 0, (size_t)compacted * sizeof *alloc->uses);
+    }
   }
   sched_var_scratch_free(&var_scratch);
   free(eg_scratch);

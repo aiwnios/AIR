@@ -106,10 +106,13 @@ with tempfile.TemporaryDirectory() as work:
      assert metrics.get(name,(0,0))[1]==0,(tier,mode,name,metrics)
    if mode in ('base','explicit-off','no-proven'): assert not metrics,(tier,mode,metrics)
    obj=p/'fixture.o';run(cc,tier,*flags,'-c',c,'-o',obj)
-   if mode=='base':baseline=obj.read_bytes()
+   lowered=int(re.search(r'# AIR lowered closed_owner: values=(\d+)',asm.read_text())[1])
+   if mode=='base':baseline=obj.read_bytes();base_values=lowered
    if mode=='res':
     res_bytes=obj.read_bytes()
-    assert res_bytes!=baseline,(tier,mode,metrics)
+    # The backend may coalesce both versions to identical bytes. Require
+    # direct evidence that residency removed IR in the intended function.
+    assert lowered<base_values,(tier,mode,lowered,base_values,metrics)
    if mode=='default':assert obj.read_bytes()==res_bytes
    if mode=='explicit-off':assert obj.read_bytes()==baseline
    print(tier,mode,metrics,expected.decode().strip(),flush=True)

@@ -334,11 +334,17 @@ static void verify_structural_invariants(const AirFunction *f,
   if (alloc && alloc->last) {
     unsigned *exp_last = (unsigned *)calloc(orig_nv ? orig_nv : 1, sizeof *exp_last);
     assert(exp_last);
-    AirAllocation exp_alloc = {.last = exp_last};
+    uint16_t *uses=calloc(orig_nv?orig_nv:1,sizeof *uses), *flags=calloc(f->nb,sizeof *flags);
+    assert(uses && flags);
+    AirAllocation exp_alloc = {.last=exp_last,.uses=uses,.block_flags=flags,.bcap=f->nb};
     for (unsigned k = 0; k < f->nb; k++)
       air_liveness_block(f, &exp_alloc, &f->block[k]);
-    for (unsigned i = 0; i < f->nv; i++)
+    for (unsigned i = 0; i < f->nv; i++) {
       assert(alloc->last[i] == exp_last[i]);
+      if(alloc->uses)assert(alloc->uses[i]==uses[i]);
+    }
+    if(alloc->block_flags)for(unsigned k=0;k<f->nb;k++)assert(alloc->block_flags[k]==flags[k]);
+    free(uses);free(flags);
     free(exp_last);
   }
 }
@@ -656,7 +662,7 @@ static void generate_fuzz_func(uint64_t *rng, unsigned iter, FuzzFuncBuf *buf) {
 #if defined(__linux__) && defined(__x86_64__)
 typedef int64_t (*JitFn4)(int64_t, int64_t, int64_t *, int64_t (*)(int64_t, ...));
 
-static void *compile_x64_jit(const AirFunction *f, size_t *sz_out) {
+static void *compile_x64_jit(const AirFunction *f, size_t *sz_out, int cached) {
   AirFunction w = *f;
   w.v = (AirValue *)malloc(f->nv * sizeof *f->v);
   w.block = (AirBlock *)malloc(f->nb * sizeof *f->block);
@@ -684,11 +690,15 @@ static void *compile_x64_jit(const AirFunction *f, size_t *sz_out) {
   AirOffsets off = {0};
   X64Stream code = {0};
   /* Compute liveness without mutating IR so we test the ALREADY-scheduled IR. */
-  a.cap = w.nv;
-  a.last = (unsigned *)calloc(w.nv, sizeof *a.last);
-  a.reg = (int *)calloc(w.nv, sizeof *a.reg);
-  a.spill = (int *)calloc(w.nv, sizeof *a.spill);
-  assert(a.last && a.reg && a.spill);
+  if (cached) {
+    assert(air_reserve_values(&w,&a));
+  } else {
+    a.cap = w.nv;
+    a.last = (unsigned *)calloc(w.nv, sizeof *a.last);
+    a.reg = (int *)calloc(w.nv, sizeof *a.reg);
+    a.spill = (int *)calloc(w.nv, sizeof *a.spill);
+    assert(a.last && a.reg && a.spill);
+  }
   for (unsigned k = 0; k < w.nb; k++) air_liveness_block(&w, &a, &w.block[k]);
   for (unsigned i = 0; i < w.nv; i++)
     if (w.v[i].op == AIR_CALL) a.has_calls = 1;
@@ -704,6 +714,8 @@ static void *compile_x64_jit(const AirFunction *f, size_t *sz_out) {
   *sz_out = code.len;
 
   free(code.bytes);
+  x64_layout_free_plans(&layout);
+  air_allocation_segments_dispose(&a);
   free(layout.arg_is_reg);
   free(layout.arg_loc);
   free(off.value); free(off.end); free(off.block);
@@ -737,14 +749,16 @@ static void test_fused_select_address_use_regression(void) {
   AirFunction f = {.v=v,.nv=AIR_ARRAY_COUNT(v),.vcap=AIR_ARRAY_COUNT(v),
     .block=&b,.nb=1,.bcap=1,.argc=1,.param_f64=pf64,.is_aot=1};
   assert(air_valid(&f));
-  size_t sz = 0;
-  JitFn4 j = (JitFn4)compile_x64_jit(&f, &sz);
-  int64_t cell = 0;
-  for (int64_t x = -8; x <= 8; ++x) {
-    int64_t expected = 31 + x * 8 + (x < 0 ? x : 0);
-    assert(j(x, 0, &cell, fuzz_vararg_cb) == expected);
+  for (int cached=0;cached<2;cached++) {
+    size_t sz = 0;
+    JitFn4 j = (JitFn4)compile_x64_jit(&f, &sz, cached);
+    int64_t cell = 0;
+    for (int64_t x = -8; x <= 8; ++x) {
+      int64_t expected = 31 + x * 8 + (x < 0 ? x : 0);
+      assert(j(x, 0, &cell, fuzz_vararg_cb) == expected);
+    }
+    assert(munmap((void *)j, sz) == 0);
   }
-  assert(munmap((void *)j, sz) == 0);
 #endif
 }
 
@@ -822,11 +836,7 @@ int main(void) {
     for (int mi = 0; mi < 4; mi++) {
       clone_fuzz_func(base, work);
       AirAllocation alloc = {0};
-      alloc.cap = orig_nv;
-      alloc.last = (unsigned *)calloc(orig_nv, sizeof *alloc.last);
-      alloc.reg = (int *)malloc(orig_nv * sizeof *alloc.reg);
-      alloc.spill = (int *)malloc(orig_nv * sizeof *alloc.spill);
-      assert(alloc.last && alloc.reg && alloc.spill);
+      assert(air_reserve_values(&work->f,&alloc));
       for (unsigned k = 0; k < work->f.nb; k++)
         air_liveness_block(&work->f, &alloc, &work->f.block[k]);
 
@@ -844,7 +854,7 @@ int main(void) {
       /* Differential evaluation: exact interpreter oracle + native x86-64 JIT. */
 #if defined(__linux__) && defined(__x86_64__)
       size_t jit_sz = 0;
-      JitFn4 jit_fn = (JitFn4)compile_x64_jit(&work->f, &jit_sz);
+      JitFn4 jit_fn = (JitFn4)compile_x64_jit(&work->f, &jit_sz, (iter+mi)&1);
 #endif
       for (int t = 0; t < 2; t++) {
         int64_t cell_interp = (int64_t)(0x1122334455667788ULL ^ (uint64_t)t ^ ((uint64_t)iter << 8));

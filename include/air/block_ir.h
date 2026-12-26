@@ -23,13 +23,33 @@ typedef struct {
   uint8_t load;
 } AirSegMove;
 
+/* Per-block summary flags populated by air_liveness_block for O(1) pass gating. */
+enum {
+  AIR_BLK_HAS_CALL       = 1u << 0,
+  AIR_BLK_HAS_BARRIER    = 1u << 1, /* RAW_ASM, BOUNDS_CHECK, PAUSE, WASM_TRY/LONGJMP/YIELD */
+  AIR_BLK_HAS_ADDR_OP    = 1u << 2, /* ADD, SUB, SHL, MUL, FRAME_ADDR */
+  AIR_BLK_HAS_DIV        = 1u << 3, /* SDIV, UDIV, SMOD, UMOD, UMULHI */
+  AIR_BLK_HAS_VAR_SHIFT  = 1u << 4, /* SHL/SHR/SAR with non-IMM shift count */
+  AIR_BLK_HAS_VSET       = 1u << 5, /* AIR_VSET */
+  AIR_BLK_HAS_SVEC       = 1u << 6, /* type == AIR_SVEC */
+  AIR_BLK_HAS_PIN        = 1u << 7, /* PIN_GET, PIN_SET, PIN_ADDR */
+  AIR_BLK_HAS_FMA        = 1u << 8, /* AIR_FMA */
+  AIR_BLK_HAS_DYN_STACK  = 1u << 9, /* STACK_ALLOC, STACK_RESTORE */
+  AIR_BLK_HAS_VA_START   = 1u << 10, /* AIR_SYSV_VA_START */
+  AIR_BLK_HAS_LOAD_STORE = 1u << 11, /* AIR_LOAD, AIR_STORE */
+  AIR_BLK_HAS_FRAME_ADDR = 1u << 12, /* AIR_FRAME_ADDR */
+  AIR_BLK_VALID          = 1u << 15  /* block_flags & uses populated by air_liveness_block */
+};
+
 typedef struct {
-  unsigned *last;   /* 0 denotes dead definition */
+  unsigned *last;   /* 0 denotes dead definition; slab also backs uses & block_flags */
   int *reg;         /* physical target register, -1 if spilled/imm */
   int *spill;       /* spill slot index if reg == -1 */
   int *var_reg;     /* callee-saved physical reg for AirVar, -1 if stack slot */
   int *var_slot;    /* stack slot index for AirVar if var_reg == -1 */
-  unsigned cap, var_cap;
+  uint16_t *uses;        /* exact saturating intra-block use counts (owned by last slab) */
+  uint16_t *block_flags; /* per-block AIR_BLK_HAS_* bitmask (owned by last slab) */
+  unsigned cap, var_cap, bcap;
   unsigned slots;       /* spill slots for block-local SSA values */
   unsigned var_slots;   /* stack slots for unpromoted AirVars */
   uint16_t saved_gprs;  /* bitmask of callee-saved GPRs used by this function */
@@ -1406,30 +1426,73 @@ static void air_mark_use(AirAllocation *alloc, unsigned id, unsigned at) {
   if (alloc->last[id] < at) alloc->last[id] = at;
 }
 
+static inline void air_liveness_use(AirAllocation *alloc, unsigned id, unsigned at) {
+  if (alloc->last[id] < at) alloc->last[id] = at;
+  if (alloc->uses && alloc->uses[id] < UINT16_MAX) alloc->uses[id]++;
+}
+
 static void air_liveness_block(const AirFunction *f, AirAllocation *alloc,
                                const AirBlock *b) {
-  if (b->end > b->start)
+  if (b->end > b->start) {
     memset(alloc->last + b->start, 0, (b->end - b->start) * sizeof *alloc->last);
+    if (alloc->uses)
+      memset(alloc->uses + b->start, 0, (b->end - b->start) * sizeof *alloc->uses);
+  }
   if (air_exit_has_value(b->exit))
-    air_mark_use(alloc, b->result, b->end + 1);
+    air_liveness_use(alloc, b->result, b->end + 1);
+  uint16_t bf = 0;
   for (unsigned i = b->end; i-- > b->start;) {
     const AirValue *v = &f->v[i];
     if (!alloc->last[i] && air_has_side_effect(v->op) &&
         !air_rem_is_nontrapping(f, v))
       alloc->last[i] = i + 1;
     if (!alloc->last[i]) continue;
-    if (v->op == AIR_CALL) {
+    if (v->type == AIR_SVEC) bf |= AIR_BLK_HAS_SVEC;
+    switch (v->op) {
+    case AIR_CALL: {
+      bf |= AIR_BLK_HAS_CALL;
       const AirCall *c = &f->calls[v->aux];
-      if (!c->is_short) air_mark_use(alloc, v->a, i + 1);
+      if (!c->is_short) air_liveness_use(alloc, v->a, i + 1);
       for (unsigned j = 0; j < c->nargs; j++)
-        air_mark_use(alloc, f->call_args[c->arg_start + j].val, i + 1);
-      if (c->has_vargc_val) air_mark_use(alloc, c->vargc_val, i + 1);
+        air_liveness_use(alloc, f->call_args[c->arg_start + j].val, i + 1);
+      if (c->has_vargc_val) air_liveness_use(alloc, c->vargc_val, i + 1);
       continue;
     }
+    case AIR_RAW_ASM: case AIR_BOUNDS_CHECK: case AIR_X64_PAUSE:
+    case AIR_WASM_TRY: case AIR_WASM_LONGJMP: case AIR_WASM_AOT_YIELD:
+      bf |= AIR_BLK_HAS_BARRIER; break;
+    case AIR_ADD: case AIR_SUB: case AIR_MUL:
+      bf |= AIR_BLK_HAS_ADDR_OP; break;
+    case AIR_FRAME_ADDR:
+      bf |= AIR_BLK_HAS_ADDR_OP | AIR_BLK_HAS_FRAME_ADDR; break;
+    case AIR_SHL: case AIR_SHR: case AIR_SAR:
+      if (v->op == AIR_SHL) bf |= AIR_BLK_HAS_ADDR_OP;
+      if (v->b < f->nv && f->v[v->b].op != AIR_IMM) bf |= AIR_BLK_HAS_VAR_SHIFT;
+      break;
+    case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD: case AIR_UMULHI:
+      bf |= AIR_BLK_HAS_DIV; break;
+    case AIR_VSET:
+      bf |= AIR_BLK_HAS_VSET; break;
+    case AIR_PIN_GET: case AIR_PIN_SET: case AIR_PIN_ADDR:
+      bf |= AIR_BLK_HAS_PIN; break;
+    case AIR_FMA:
+      bf |= AIR_BLK_HAS_FMA; break;
+    case AIR_STACK_ALLOC: case AIR_STACK_RESTORE:
+      bf |= AIR_BLK_HAS_DYN_STACK; break;
+    case AIR_SYSV_VA_START:
+      bf |= AIR_BLK_HAS_VA_START; break;
+    case AIR_LOAD: case AIR_STORE:
+      bf |= AIR_BLK_HAS_LOAD_STORE; break;
+    default: break;
+    }
     int n = air_arity(v->op);
-    if (n >= 1) air_mark_use(alloc, v->a, i + 1);
-    if (n >= 2) air_mark_use(alloc, v->b, i + 1);
-    if (n == 3) air_mark_use(alloc, v->c, i + 1);
+    if (n >= 1) air_liveness_use(alloc, v->a, i + 1);
+    if (n >= 2) air_liveness_use(alloc, v->b, i + 1);
+    if (n == 3) air_liveness_use(alloc, v->c, i + 1);
+  }
+  if (alloc->block_flags && f->block && b >= f->block) {
+    size_t idx = (size_t)(b - f->block);
+    if (idx < alloc->bcap) alloc->block_flags[idx] = bf | AIR_BLK_VALID;
   }
 }
 
@@ -2137,7 +2200,19 @@ static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a
     if (f->block[k].exit == AIR_JMPI) return;
 
   AirValue out_buf[256];
+  unsigned last_buf[256];
+  uint16_t uses_buf[256];
+  unsigned merge_buf[64];
+  uint8_t absorbed_buf[64];
   AirValue *out_v = NULL;
+  unsigned *out_last = NULL;
+  uint16_t *out_uses = NULL;
+  unsigned *merge_dst = f->nb <= 64 ? merge_buf
+                                    : (unsigned *)malloc((size_t)f->nb * sizeof *merge_dst);
+  uint8_t *absorbed = f->nb <= 64 ? absorbed_buf
+                                  : (uint8_t *)malloc((size_t)f->nb * sizeof *absorbed);
+  if (!merge_dst || !absorbed) goto cleanup;
+
   for (unsigned round = 0; round < 4u; round++) {
     memset(pred, 0, f->nb * sizeof *pred);
     pred[0] = 1; /* Keep entry block 0 as a distinct root. */
@@ -2149,51 +2224,47 @@ static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a
       if ((b->exit == AIR_NEXT || b->exit == AIR_JNZ) && k + 1 < f->nb)
         pred[k + 1]++;
     }
-    unsigned src_k = UINT32_MAX, dst_k = UINT32_MAX;
+    for (unsigned k = 0; k < f->nb; k++) { merge_dst[k] = UINT32_MAX; absorbed[k] = 0; }
+    unsigned nmerges = 0;
     for (unsigned k = 0; k < f->nb; k++) {
+      if (absorbed[k]) continue;
       const AirBlock *bk = &f->block[k];
       unsigned t = bk->exit == AIR_JMP ? bk->target
                  : bk->exit == AIR_NEXT ? k + 1 : UINT32_MAX;
-      if (t >= f->nb || t == k || pred[t] != 1) continue;
+      if (t >= f->nb || t == k || pred[t] != 1 || absorbed[t] ||
+          merge_dst[t] != UINT32_MAX) continue;
       /* Never absorb an empty trap block, a JNZ (depends on fallthrough t+1),
        * or grow a block past scheduler cap. */
       const AirBlock *bt = &f->block[t];
       if (bt->exit == AIR_JNZ || (bt->exit == AIR_TRAP && bt->start == bt->end)) continue;
       if ((bk->end - bk->start) + (bt->end - bt->start) > 256u) continue;
-      src_k = k;
-      dst_k = t;
-      break;
+      merge_dst[k] = t;
+      absorbed[t] = 1;
+      nmerges++;
     }
-    if (src_k == UINT32_MAX) break;
+    if (!nmerges) break;
 
     if (!out_v) {
-      out_v = f->nv <= 256 ? out_buf
-                           : (AirValue *)malloc((size_t)f->nv * sizeof *out_v);
-      if (!out_v) break;
+      if (f->nv <= 256) {
+        out_v = out_buf;
+        out_last = last_buf;
+        out_uses = uses_buf;
+      } else {
+        out_v = (AirValue *)malloc((size_t)f->nv * sizeof *out_v);
+        out_last = (unsigned *)malloc((size_t)f->nv * sizeof *out_last);
+        out_uses = a->uses ? (uint16_t *)malloc((size_t)f->nv * sizeof *out_uses) : NULL;
+        if (!out_v || !out_last || (a->uses && !out_uses)) break;
+      }
     }
 
-    AirBlock *bt = &f->block[dst_k];
-    unsigned dst_lo = bt->start, dst_hi = bt->end;
-    AirExit dst_exit = bt->exit;
-    unsigned dst_target = bt->target, dst_res = bt->result;
-    if (dst_exit == AIR_NEXT && dst_k + 1 < f->nb) {
-      dst_exit = AIR_JMP;
-      dst_target = dst_k + 1;
-    }
-
+    /* Snapshot absorbed blocks' original ranges and exits before mutating f->block. */
     unsigned cur = 0;
     for (unsigned b = 0; b < f->nb; b++) {
       AirBlock *blk = &f->block[b];
+      if (absorbed[b]) continue;
       unsigned old_lo = blk->start, old_hi = blk->end;
-      if (b == dst_k) {
-        blk->start = cur;
-        blk->end = cur;
-        blk->exit = AIR_TRAP;
-        blk->target = 0;
-        blk->result = 0;
-        continue;
-      }
       unsigned new_lo = cur;
+      unsigned dk = merge_dst[b];
       for (unsigned j = old_lo; j < old_hi; j++) {
         AirValue mv = f->v[j];
         if (mv.op == AIR_CALL && f->calls && mv.aux >= 0 && (unsigned)mv.aux < f->ncalls) {
@@ -2212,9 +2283,22 @@ static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a
           if (ar >= 2 && mv.b >= old_lo && mv.b < old_hi) mv.b = new_lo + (mv.b - old_lo);
           if (ar == 3 && mv.c >= old_lo && mv.c < old_hi) mv.c = new_lo + (mv.c - old_lo);
         }
+        if (dk == UINT32_MAX) {
+          unsigned lv = a->last[j];
+          out_last[cur] = lv ? (new_lo + (lv - old_lo)) : 0;
+          if (out_uses && a->uses) out_uses[cur] = a->uses[j];
+        }
         out_v[cur++] = mv;
       }
-      if (b == src_k) {
+      if (dk != UINT32_MAX) {
+        const AirBlock *bt = &f->block[dk];
+        unsigned dst_lo = bt->start, dst_hi = bt->end;
+        AirExit dst_exit = bt->exit;
+        unsigned dst_target = bt->target, dst_res = bt->result;
+        if (dst_exit == AIR_NEXT && dk + 1 < f->nb) {
+          dst_exit = AIR_JMP;
+          dst_target = dk + 1;
+        }
         unsigned dst_new_lo = cur;
         for (unsigned j = dst_lo; j < dst_hi; j++) {
           AirValue mv = f->v[j];
@@ -2248,12 +2332,32 @@ static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a
         blk->end = cur;
       }
     }
+    /* Empty out absorbed blocks after all readers have consumed their ranges. */
+    for (unsigned b = 0; b < f->nb; b++) {
+      if (!absorbed[b]) continue;
+      AirBlock *blk = &f->block[b];
+      unsigned pos = (b > 0) ? f->block[b - 1].end : 0;
+      blk->start = pos;
+      blk->end = pos;
+      blk->exit = AIR_TRAP;
+      blk->target = 0;
+      blk->result = 0;
+      if (a->block_flags && b < a->bcap) a->block_flags[b] = AIR_BLK_VALID;
+    }
     memcpy(f->v, out_v, (size_t)cur * sizeof *out_v);
+    memcpy(a->last, out_last, (size_t)cur * sizeof *out_last);
+    if (out_uses && a->uses) memcpy(a->uses, out_uses, (size_t)cur * sizeof *out_uses);
     f->nv = cur;
     for (unsigned b = 0; b < f->nb; b++)
-      air_liveness_block(f, a, &f->block[b]);
+      if (merge_dst[b] != UINT32_MAX)
+        air_liveness_block(f, a, &f->block[b]);
   }
+cleanup:
+  if (merge_dst && merge_dst != merge_buf) free(merge_dst);
+  if (absorbed && absorbed != absorbed_buf) free(absorbed);
   if (out_v && out_v != out_buf) free(out_v);
+  if (out_last && out_last != last_buf) free(out_last);
+  if (out_uses && out_uses != uses_buf) free(out_uses);
 }
 
 static inline int air_reserve_values(const AirFunction *f, AirAllocation *alloc);
@@ -2963,24 +3067,40 @@ static int air_promote_block_local_slots(AirFunction *f, AirAllocation *a) {
 }
 
 static inline int air_reserve_values(const AirFunction *f, AirAllocation *alloc) {
-  if (f->nv > alloc->cap) {
-    unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
-    unsigned *last = (unsigned *)malloc(nc * sizeof *last);
-    int *reg = (int *)malloc(nc * sizeof *reg);
-    int *spill = (int *)malloc(nc * sizeof *spill);
+  if (f->nv>AIR_MAX_VALUES || f->nb>AIR_MAX_BLOCKS) return 0;
+  /* Legacy callers can lend preallocated value arrays with no summary slab.
+   * Keep those buffers when capacity suffices. The cache is optional. */
+  if (alloc->last && !alloc->uses && f->nv <= alloc->cap) return 1;
+  int need_val = f->nv > alloc->cap || !alloc->last;
+  int need_blk = f->nb > alloc->bcap || !alloc->block_flags;
+  if (need_val || need_blk) {
+    unsigned nc = need_val ? (f->nv < 256 ? 256 : f->nv * 2) : alloc->cap;
+    if (nc < 256) nc = 256;
+    unsigned nbc = need_blk ? (f->nb < 64 ? 64 : f->nb * 2) : alloc->bcap;
+    if (nbc < 64) nbc = 64;
+    size_t slab_bytes = (size_t)nc * sizeof(unsigned) +
+                        ((size_t)nc + (size_t)nbc) * sizeof(uint16_t);
+    unsigned *last = (unsigned *)malloc(slab_bytes);
+    int *reg = need_val ? (int *)malloc(nc * sizeof *reg) : alloc->reg;
+    int *spill = need_val ? (int *)malloc(nc * sizeof *spill) : alloc->spill;
     if (!last || !reg || !spill) {
       free(last);
-      free(reg);
-      free(spill);
+      if (need_val) { free(reg); free(spill); }
       return 0;
     }
     free(alloc->last);
-    free(alloc->reg);
-    free(alloc->spill);
+    if (need_val) {
+      free(alloc->reg);
+      free(alloc->spill);
+      alloc->reg = reg;
+      alloc->spill = spill;
+    }
     alloc->last = last;
-    alloc->reg = reg;
-    alloc->spill = spill;
+    alloc->uses = (uint16_t *)(last + nc);
+    alloc->block_flags = alloc->uses + nc;
+    memset(alloc->block_flags, 0, (size_t)nbc * sizeof *alloc->block_flags);
     alloc->cap = nc;
+    alloc->bcap = nbc;
   }
   return 1;
 }
@@ -3584,6 +3704,7 @@ static inline void air_try_fuse_integer_select(const AirFunction *f,
                                                AirAllocation *a, unsigned i) {
   const AirValue *v = &f->v[i], *cmp = &f->v[v->a];
   if (cmp->op != AIR_ICMP || i - v->a > 64 || a->last[v->a] != i + 1 ||
+      (a->uses && a->uses[v->a] != 1) ||
       v->b == v->a || v->c == v->a ||
       air_is_float_type(v->type) || air_is_float_type(cmp->type) ||
       air_is_float_type(f->v[v->b].type) || air_is_float_type(f->v[v->c].type) ||
@@ -3592,19 +3713,22 @@ static inline void air_try_fuse_integer_select(const AirFunction *f,
   /* Bound the fusion window by live intervening ops (not dead NOP/COPY slots
    * left by if-conversion) so added live ranges stay bounded while allowing
    * chained return-diamond comparators to fuse ICMP -> SELECT cleanly. */
-  unsigned live_gap = 0;
-  for (unsigned j = v->a + 1; j < i; j++) {
-    const AirValue *u = &f->v[j];
-    if (u->op == AIR_CALL || u->op == AIR_RAW_ASM || u->op == AIR_X64_PAUSE || u->op == AIR_BOUNDS_CHECK)
-      return;
-    int n = air_arity(u->op);
-    if ((n >= 1 && u->a == v->a) || (n >= 2 && u->b == v->a) ||
-        (n == 3 && u->c == v->a)) return;
-    if (a->last[j] && u->op != AIR_NOP && u->op != AIR_IMM) {
-      if (++live_gap > 12) return;
+  if (v->a + 1u < i) {
+    unsigned live_gap = 0;
+    for (unsigned j = v->a + 1; j < i; j++) {
+      const AirValue *u = &f->v[j];
+      if (u->op == AIR_CALL || u->op == AIR_RAW_ASM || u->op == AIR_X64_PAUSE || u->op == AIR_BOUNDS_CHECK)
+        return;
+      int n = air_arity(u->op);
+      if ((n >= 1 && u->a == v->a) || (n >= 2 && u->b == v->a) ||
+          (n == 3 && u->c == v->a)) return;
+      if (a->last[j] && u->op != AIR_NOP && u->op != AIR_IMM) {
+        if (++live_gap > 12) return;
+      }
     }
   }
   a->last[v->a] = 0;
+  if (a->uses) a->uses[v->a] = 0;
   a->spill[v->a] = AIR_CMP_SELECT_FUSED;
   air_mark_use(a, cmp->a, i + 1);
   air_mark_use(a, cmp->b, i + 1);
