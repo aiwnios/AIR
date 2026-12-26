@@ -125,11 +125,17 @@ static inline unsigned air_sort_node_power(size_t n, size_t s1, size_t n1,
     for (size_t i = 1u; i < n; i++) {                                          \
       NAME##_elem_t key = arr[i];                                              \
       if (!(LESS(key, arr[i - 1u]))) continue;                                 \
+      if (LESS(key, arr[0])) {                                                 \
+        memmove(arr + 1u, arr, i * sizeof(NAME##_elem_t));                     \
+        arr[0] = key;                                                          \
+        continue;                                                              \
+      }                                                                        \
+      /* arr[0] <= key guarantees an unguarded inner loop (zero j>0 check). */ \
       size_t j = i;                                                            \
       do {                                                                     \
         arr[j] = arr[j - 1u];                                                  \
         j--;                                                                   \
-      } while (j > 0u && (LESS(key, arr[j - 1u])));                            \
+      } while (LESS(key, arr[j - 1u]));                                        \
       arr[j] = key;                                                            \
     }                                                                          \
   }                                                                            \
@@ -272,10 +278,115 @@ static inline unsigned air_sort_node_power(size_t n, size_t s1, size_t n1,
     NAME##_merge(arr, mid, n - mid, scratch);                                  \
   }                                                                            \
                                                                                \
-  /* Branchless stable Fluxsort partitioning (E2K VLIW prioritized).           \
+  /* 4-way load-batched branchless partition: loading 4 elements ahead breaks  \
+   * store-to-load aliasing when dst_l == src, preserving strict stability. */ \
+  static inline size_t NAME##_flux_part_le(const NAME##_elem_t *src,           \
+                                           size_t len, NAME##_elem_t pivot,    \
+                                           NAME##_elem_t *dst_l,               \
+                                           NAME##_elem_t *dst_r) {             \
+    NAME##_elem_t *pl = dst_l, *pr = dst_r;                                    \
+    size_t i = 0u;                                                             \
+    for (; i + 4u <= len; i += 4u) {                                           \
+      NAME##_elem_t v0 = src[i], v1 = src[i + 1u],                             \
+                    v2 = src[i + 2u], v3 = src[i + 3u];                        \
+      int le0 = !(LESS(pivot, v0)), le1 = !(LESS(pivot, v1));                  \
+      int le2 = !(LESS(pivot, v2)), le3 = !(LESS(pivot, v3));                  \
+      *pl = v0; pl += le0; *pr = v0; pr += !le0;                               \
+      *pl = v1; pl += le1; *pr = v1; pr += !le1;                               \
+      *pl = v2; pl += le2; *pr = v2; pr += !le2;                               \
+      *pl = v3; pl += le3; *pr = v3; pr += !le3;                               \
+    }                                                                          \
+    for (; i < len; i++) {                                                     \
+      NAME##_elem_t v = src[i];                                                \
+      int le = !(LESS(pivot, v));                                              \
+      *pl = v; pl += le; *pr = v; pr += !le;                                   \
+    }                                                                          \
+    return (size_t)(pl - dst_l);                                               \
+  }                                                                            \
+                                                                               \
+  static inline size_t NAME##_flux_part_lt(const NAME##_elem_t *src,           \
+                                           size_t len, NAME##_elem_t pivot,    \
+                                           NAME##_elem_t *dst_l,               \
+                                           NAME##_elem_t *dst_r) {             \
+    NAME##_elem_t *pl = dst_l, *pr = dst_r;                                    \
+    size_t i = 0u;                                                             \
+    for (; i + 4u <= len; i += 4u) {                                           \
+      NAME##_elem_t v0 = src[i], v1 = src[i + 1u],                             \
+                    v2 = src[i + 2u], v3 = src[i + 3u];                        \
+      int lt0 = (LESS(v0, pivot)) != 0, lt1 = (LESS(v1, pivot)) != 0;          \
+      int lt2 = (LESS(v2, pivot)) != 0, lt3 = (LESS(v3, pivot)) != 0;          \
+      *pl = v0; pl += lt0; *pr = v0; pr += !lt0;                               \
+      *pl = v1; pl += lt1; *pr = v1; pr += !lt1;                               \
+      *pl = v2; pl += lt2; *pr = v2; pr += !lt2;                               \
+      *pl = v3; pl += lt3; *pr = v3; pr += !lt3;                               \
+    }                                                                          \
+    for (; i < len; i++) {                                                     \
+      NAME##_elem_t v = src[i];                                                \
+      int lt = (LESS(v, pivot)) != 0;                                          \
+      *pl = v; pl += lt; *pr = v; pr += !lt;                                   \
+    }                                                                          \
+    return (size_t)(pl - dst_l);                                               \
+  }                                                                            \
+                                                                               \
+  static void NAME##_fluxsort(NAME##_elem_t *arr, size_t len,                  \
+                              NAME##_elem_t *buf, unsigned depth);             \
+                                                                               \
+  /* Ping-pong companion: sorts src[0..len) directly into dst[0..len) using    \
+   * src[0..len) as scratch, eliminating redundant right-half memcpy traffic. */\
+  static void NAME##_fluxsort_to(NAME##_elem_t *src, size_t len,               \
+                                 NAME##_elem_t *dst, unsigned depth) {         \
+    while (len > 24u) {                                                        \
+      if (depth == 0u) {                                                       \
+        memcpy(dst, src, len * sizeof(NAME##_elem_t));                         \
+        NAME##_mergesort(dst, len, src);                                       \
+        return;                                                                \
+      }                                                                        \
+      NAME##_elem_t pivot = NAME##_pick_pivot(src, len);                       \
+      size_t n_left = NAME##_flux_part_le(src, len, pivot, dst, src);          \
+      size_t n_right = len - n_left;                                           \
+      if (n_left == 0u) {                                                      \
+        memcpy(dst, src, len * sizeof(NAME##_elem_t));                         \
+        NAME##_mergesort(dst, len, src);                                       \
+        return;                                                                \
+      }                                                                        \
+      if (n_right == 0u || n_left < (len >> 3) || n_right < (len >> 3)) {      \
+        size_t n_lt = NAME##_flux_part_lt(dst, n_left, pivot, dst,             \
+                                          src + n_right);                      \
+        size_t n_eq = n_left - n_lt;                                           \
+        if (n_eq > 0u)                                                         \
+          memcpy(dst + n_lt, src + n_right, n_eq * sizeof(NAME##_elem_t));     \
+        depth--;                                                               \
+        if (n_lt <= n_right) {                                                 \
+          if (n_lt > 1u) NAME##_fluxsort(dst, n_lt, src + n_right, depth);     \
+          dst += n_left;                                                       \
+          len = n_right;                                                       \
+        } else {                                                               \
+          if (n_right > 0u) NAME##_fluxsort_to(src, n_right, dst + n_left, depth); \
+          NAME##_fluxsort(dst, n_lt, src, depth);                              \
+          return;                                                              \
+        }                                                                      \
+        continue;                                                              \
+      }                                                                        \
+      depth--;                                                                 \
+      if (n_left <= n_right) {                                                 \
+        NAME##_fluxsort(dst, n_left, src + n_right, depth);                    \
+        dst += n_left;                                                         \
+        len = n_right;                                                         \
+      } else {                                                                 \
+        NAME##_fluxsort_to(src, n_right, dst + n_left, depth);                 \
+        NAME##_fluxsort(dst, n_left, src, depth);                              \
+        return;                                                                \
+      }                                                                        \
+    }                                                                          \
+    if (len > 0u) memcpy(dst, src, len * sizeof(NAME##_elem_t));               \
+    if (len <= 5u) NAME##_sort_small5(dst, len);                               \
+    else NAME##_insertion_sort(dst, len);                                      \
+  }                                                                            \
+                                                                               \
+  /* Branchless stable ping-pong Fluxsort partitioning (E2K VLIW prioritized). \
    * Writes <= pivot in-place into arr and > pivot into buf with zero          \
-   * data-dependent branches. Falls back to stable mergesort if depth_limit    \
-   * is exhausted (guaranteed O(n log n) worst case). */                       \
+   * data-dependent branches and zero right-half memcpy between levels.        \
+   * Falls back to stable mergesort if depth_limit is exhausted. */            \
   static void NAME##_fluxsort(NAME##_elem_t *arr, size_t len,                  \
                               NAME##_elem_t *buf, unsigned depth) {            \
     while (len > 24u) {                                                        \
@@ -284,59 +395,39 @@ static inline unsigned air_sort_node_power(size_t n, size_t s1, size_t n1,
         return;                                                                \
       }                                                                        \
       NAME##_elem_t pivot = NAME##_pick_pivot(arr, len);                       \
-      NAME##_elem_t *pl = arr;                                                 \
-      NAME##_elem_t *pr = buf;                                                 \
-      for (size_t i = 0u; i < len; i++) {                                      \
-        NAME##_elem_t v = arr[i];                                              \
-        int le = !(LESS(pivot, v));                                            \
-        *pl = v;                                                               \
-        pl += le;                                                              \
-        *pr = v;                                                               \
-        pr += !le;                                                             \
-      }                                                                        \
-      size_t n_left = (size_t)(pl - arr);                                      \
-      size_t n_right = (size_t)(pr - buf);                                     \
-      if (n_right > 0u)                                                        \
-        memcpy(arr + n_left, buf, n_right * sizeof(NAME##_elem_t));            \
+      size_t n_left = NAME##_flux_part_le(arr, len, pivot, arr, buf);          \
+      size_t n_right = len - n_left;                                           \
       if (n_left == 0u) {                                                      \
+        memcpy(arr, buf, len * sizeof(NAME##_elem_t));                         \
         NAME##_mergesort(arr, len, buf);                                       \
         return;                                                                \
       }                                                                        \
       if (n_right == 0u || n_left < (len >> 3) || n_right < (len >> 3)) {      \
         /* Peel elements equal to pivot out of the left partition using a      \
          * second branchless strict-< pass (O(n) on all-equal/few-unique). */  \
-        NAME##_elem_t *p_lt = arr;                                             \
-        NAME##_elem_t *p_eq = buf;                                             \
-        for (size_t i = 0u; i < n_left; i++) {                                 \
-          NAME##_elem_t v = arr[i];                                            \
-          int lt = (LESS(v, pivot)) != 0;                                      \
-          *p_lt = v;                                                           \
-          p_lt += lt;                                                          \
-          *p_eq = v;                                                           \
-          p_eq += !lt;                                                         \
-        }                                                                      \
-        size_t n_lt = (size_t)(p_lt - arr);                                    \
-        size_t n_eq = (size_t)(p_eq - buf);                                    \
+        size_t n_lt = NAME##_flux_part_lt(arr, n_left, pivot, arr,             \
+                                          buf + n_right);                      \
+        size_t n_eq = n_left - n_lt;                                           \
         if (n_eq > 0u)                                                         \
-          memcpy(arr + n_lt, buf, n_eq * sizeof(NAME##_elem_t));               \
+          memcpy(arr + n_lt, buf + n_right, n_eq * sizeof(NAME##_elem_t));     \
         depth--;                                                               \
         if (n_lt <= n_right) {                                                 \
-          if (n_lt > 1u) NAME##_fluxsort(arr, n_lt, buf, depth);               \
-          arr += n_left;                                                       \
-          len = n_right;                                                       \
+          if (n_lt > 1u) NAME##_fluxsort(arr, n_lt, buf + n_right, depth);     \
+          if (n_right > 0u) NAME##_fluxsort_to(buf, n_right, arr + n_left, depth); \
+          return;                                                              \
         } else {                                                               \
-          if (n_right > 1u) NAME##_fluxsort(arr + n_left, n_right, buf, depth);\
+          if (n_right > 0u) NAME##_fluxsort_to(buf, n_right, arr + n_left, depth); \
           len = n_lt;                                                          \
         }                                                                      \
         continue;                                                              \
       }                                                                        \
       depth--;                                                                 \
       if (n_left <= n_right) {                                                 \
-        NAME##_fluxsort(arr, n_left, buf, depth);                              \
-        arr += n_left;                                                         \
-        len = n_right;                                                         \
+        NAME##_fluxsort(arr, n_left, buf + n_right, depth);                    \
+        NAME##_fluxsort_to(buf, n_right, arr + n_left, depth);                 \
+        return;                                                                \
       } else {                                                                 \
-        NAME##_fluxsort(arr + n_left, n_right, buf, depth);                    \
+        NAME##_fluxsort_to(buf, n_right, arr + n_left, depth);                 \
         len = n_left;                                                          \
       }                                                                        \
     }                                                                          \

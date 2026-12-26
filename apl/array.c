@@ -1695,6 +1695,136 @@ AIR_DEFINE_SORT(apl_sort_bigf_desc, AplGradeBigF, APL_GBIGF_DESC)
 AIR_DEFINE_SORT(apl_sort_row_asc,   AplGradeRow,  APL_GROW_ASC)
 AIR_DEFINE_SORT(apl_sort_row_desc,  AplGradeRow,  APL_GROW_DESC)
 
+/* O(n + span) stable counting grade for bounded integer/char/bool vectors.
+ * Ascending prefix-sums left-to-right; descending prefix-sums right-to-left,
+ * and both scatter in forward index order so equal keys preserve original order. */
+Z bool apl_grade_count(const AplArray *y, bool desc, J io, J *dst) {
+  UJ n = y->extent[0];
+  P(n < 64u, false);
+  J lo = 0, hi = 0;
+  if (y->owner && y->owner->range_known) {
+    lo = y->owner->lo; hi = y->owner->hi;
+  } else {
+    lo = hi = apl_read_i64_at(y, APL_OFF(y, 0));
+    DO(n, {
+      J v = apl_read_i64_at(y, APL_OFF(y, i));
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    });
+  }
+  UJ span = (UJ)hi - (UJ)lo + 1u;
+  P(span == 0u || span > 262144u, false);
+  uint32_t stk[4096];
+  uint32_t *cnt = span <= 4096u ? stk : (uint32_t *)calloc((size_t)span, sizeof *cnt);
+  P(!cnt, false);
+  if (span <= 4096u) memset(stk, 0, (size_t)span * sizeof *stk);
+  if (y->contiguous && y->elem == APL_I64) {
+    const J *p = PTR_I64(y);
+    DO(n, cnt[(UJ)p[i] - (UJ)lo]++);
+  } else if (y->contiguous && y->elem == APL_I32) {
+    const int32_t *p = PTR_I32(y);
+    DO(n, cnt[(UJ)(J)p[i] - (UJ)lo]++);
+  } else if (y->contiguous && y->elem == APL_I16) {
+    const int16_t *p = PTR_I16(y);
+    DO(n, cnt[(UJ)(J)p[i] - (UJ)lo]++);
+  } else if (y->contiguous && y->elem == APL_I8) {
+    const int8_t *p = PTR_I8(y);
+    DO(n, cnt[(UJ)(J)p[i] - (UJ)lo]++);
+  } else {
+    DO(n, cnt[(UJ)apl_read_i64_at(y, APL_OFF(y, i)) - (UJ)lo]++);
+  }
+  uint32_t acc = 0;
+  if (!desc) {
+    DO(span, { uint32_t c = cnt[i]; cnt[i] = acc; acc += c; });
+  } else {
+    for (UJ i = span; i-- > 0u;) { uint32_t c = cnt[i]; cnt[i] = acc; acc += c; }
+  }
+  if (y->contiguous && y->elem == APL_I64) {
+    const J *p = PTR_I64(y);
+    DO(n, dst[cnt[(UJ)p[i] - (UJ)lo]++] = (J)i + io);
+  } else if (y->contiguous && y->elem == APL_I32) {
+    const int32_t *p = PTR_I32(y);
+    DO(n, dst[cnt[(UJ)(J)p[i] - (UJ)lo]++] = (J)i + io);
+  } else if (y->contiguous && y->elem == APL_I16) {
+    const int16_t *p = PTR_I16(y);
+    DO(n, dst[cnt[(UJ)(J)p[i] - (UJ)lo]++] = (J)i + io);
+  } else if (y->contiguous && y->elem == APL_I8) {
+    const int8_t *p = PTR_I8(y);
+    DO(n, dst[cnt[(UJ)(J)p[i] - (UJ)lo]++] = (J)i + io);
+  } else {
+    DO(n, dst[cnt[(UJ)apl_read_i64_at(y, APL_OFF(y, i)) - (UJ)lo]++] = (J)i + io);
+  }
+  if (cnt != stk) free(cnt);
+  R true;
+}
+
+/* Stable 8-bit LSD radix grade for general I8..I64, CHAR, and finite F64.
+ * Single pre-scan builds all 8 byte histograms and skips invariant byte passes
+ * (e.g. 32-bit ranges run 2-4 passes instead of 8). Bitwise inversion (~key)
+ * reverses descending key order while preserving ascending index stability. */
+Z bool apl_grade_radix(const AplArray *y, bool desc, J io, J *dst) {
+  UJ n = y->extent[0];
+  P(n < 128u || n > (UJ)UINT32_MAX, false);
+  bool is_f64 = (y->elem == APL_F64);
+  UJ bytes = n * (2u * sizeof(UJ) + 2u * sizeof(uint32_t));
+  B *raw = (B *)malloc((size_t)bytes);
+  P(!raw, false);
+  UJ *k0 = (UJ *)raw;
+  UJ *k1 = k0 + n;
+  uint32_t *id0 = (uint32_t *)(k1 + n);
+  uint32_t *id1 = id0 + n;
+  uint32_t hist[8][256];
+  memset(hist, 0, sizeof hist);
+  UJ flip = desc ? ~UINT64_C(0) : UINT64_C(0);
+
+  if (is_f64) {
+    DO(n, {
+      double d = apl_read_f64_at(y, APL_OFF(y, i));
+      if (isnan(d)) { free(raw); R false; }
+      if (d == 0.0) d = 0.0; /* canonicalize -0.0 == +0.0 for stability */
+      UJ b = 0; memcpy(&b, &d, sizeof b);
+      UJ mask = (b >> 63) ? ~UINT64_C(0) : (UINT64_C(1) << 63);
+      UJ k = (b ^ mask) ^ flip;
+      k0[i] = k; id0[i] = (uint32_t)i;
+      hist[0][k & 255u]++;         hist[1][(k >> 8) & 255u]++;
+      hist[2][(k >> 16) & 255u]++; hist[3][(k >> 24) & 255u]++;
+      hist[4][(k >> 32) & 255u]++; hist[5][(k >> 40) & 255u]++;
+      hist[6][(k >> 48) & 255u]++; hist[7][(k >> 56) & 255u]++;
+    });
+  } else {
+    DO(n, {
+      J v = apl_read_i64_at(y, APL_OFF(y, i));
+      UJ k = ((UJ)v ^ (UINT64_C(1) << 63)) ^ flip;
+      k0[i] = k; id0[i] = (uint32_t)i;
+      hist[0][k & 255u]++;         hist[1][(k >> 8) & 255u]++;
+      hist[2][(k >> 16) & 255u]++; hist[3][(k >> 24) & 255u]++;
+      hist[4][(k >> 32) & 255u]++; hist[5][(k >> 40) & 255u]++;
+      hist[6][(k >> 48) & 255u]++; hist[7][(k >> 56) & 255u]++;
+    });
+  }
+
+  UJ *ck = k0, *nk = k1;
+  uint32_t *ci = id0, *ni = id1;
+  DO(8, {
+    unsigned sh = (unsigned)(i * 8u);
+    if (hist[i][(ck[0] >> sh) & 255u] == (uint32_t)n) continue;
+    uint32_t acc = 0;
+    uint32_t *hp = hist[i];
+    for (unsigned b = 0; b < 256u; b++) { uint32_t c = hp[b]; hp[b] = acc; acc += c; }
+    for (UJ j = 0; j < n; j++) {
+      UJ k = ck[j];
+      uint32_t pos = hp[(k >> sh) & 255u]++;
+      nk[pos] = k;
+      ni[pos] = ci[j];
+    }
+    UJ *tk = ck; ck = nk; nk = tk;
+    uint32_t *ti = ci; ci = ni; ni = ti;
+  });
+  DO(n, dst[i] = (J)ci[i] + io);
+  free(raw);
+  R true;
+}
+
 AplStatus apl_op_grade(AplCtx *ctx, const AplArray *y, bool descending,
                        AplArray *out) {
   CHECK_RANK(y->rank > 0, "RANK ERROR: grade requires rank >= 1");
@@ -1727,13 +1857,15 @@ AplStatus apl_op_grade(AplCtx *ctx, const AplArray *y, bool descending,
       if (ctx) ctx->stats.sorted_hits++;
       return APL_OK;
     }
-    if (y->elem == APL_F64)
-      APL_GRADE_RUN(AplGradeF64, apl_sort_f64_asc, apl_sort_f64_desc, apl_read_f64_at(y, APL_OFF(y, i)));
-    else if (y->elem == APL_BIG)
+    if (y->elem == APL_F64) {
+      if (!apl_grade_radix(y, descending, io, dst))
+        APL_GRADE_RUN(AplGradeF64, apl_sort_f64_asc, apl_sort_f64_desc, apl_read_f64_at(y, APL_OFF(y, i)));
+    } else if (y->elem == APL_BIG)
       APL_GRADE_RUN(AplGradeBig, apl_sort_big_asc, apl_sort_big_desc, AT_BIG(y, APL_OFF(y, i)));
     else if (y->elem == APL_BIGF)
       APL_GRADE_RUN(AplGradeBigF, apl_sort_bigf_asc, apl_sort_bigf_desc, AT_BIGF(y, APL_OFF(y, i)));
-    else
+    else if (!apl_grade_count(y, descending, io, dst) &&
+             !apl_grade_radix(y, descending, io, dst))
       APL_GRADE_RUN(AplGradeI64, apl_sort_i64_asc, apl_sort_i64_desc, apl_read_i64_at(y, APL_OFF(y, i)));
   } else {
     uint64_t row_len = y->count / n;
