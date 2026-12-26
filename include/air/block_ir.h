@@ -2256,6 +2256,262 @@ static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a
   if (out_v && out_v != out_buf) free(out_v);
 }
 
+static inline int air_reserve_values(const AirFunction *f, AirAllocation *alloc);
+
+static inline int air_ret_load_key(const AirFunction *f, unsigned ld_id,
+                                   const int *arg_of_var, unsigned n_arg_vars,
+                                   unsigned *arg_out, int64_t *disp_out) {
+  const AirValue *v = &f->v[ld_id];
+  if (v->op != AIR_LOAD || air_mem_is_volatile(v) || air_mem_has_unknown_mode(v))
+    return 0;
+  unsigned addr = v->a;
+  int64_t disp = 0;
+  if (f->v[addr].op == AIR_ADD) {
+    if (f->v[f->v[addr].b].op == AIR_IMM) {
+      disp = (int64_t)f->v[f->v[addr].b].imm;
+      addr = f->v[addr].a;
+    } else if (f->v[f->v[addr].a].op == AIR_IMM) {
+      disp = (int64_t)f->v[f->v[addr].a].imm;
+      addr = f->v[addr].b;
+    }
+  }
+  const AirValue *base = &f->v[addr];
+  if (base->op == AIR_ARG) {
+    *arg_out = (unsigned)base->imm;
+    *disp_out = disp;
+    return 1;
+  }
+  if (base->op == AIR_VGET && base->imm < n_arg_vars && arg_of_var[base->imm] >= 0) {
+    *arg_out = (unsigned)arg_of_var[base->imm];
+    *disp_out = disp;
+    return 1;
+  }
+  return 0;
+}
+
+/* Pure 2-arm AIR_RET if-conversion (e.g. min/max/clamp/3-way comparators:
+ * `if (a < b) return -1; if (a > b) return 1; return 0;`, including struct
+ * field comparators whose second branch reloads an already-loaded field in a
+ * store-free, call-free leaf). Walks bottom-up so chained comparators collapse
+ * into a single branchless CMOV/CSEL/select block with zero mispredictions. */
+static unsigned air_convert_ret_diamonds(AirFunction *f, AirAllocation *a) {
+  if (!f->vcap || f->nb < 3 || f->nb > 64 || f->nv > 256 ||
+      f->npins || f->ncalls || f->nasms || f->ret_f64 ||
+      f->has_setjmp || f->x64_gnu_setjmp ||
+      !(f->x64_opt_flags & AIR_X64_OPT_CFG_THREAD))
+    return 0;
+  int no_writes = 1;
+  int arg_of_var[64];
+  unsigned n_arg_vars = f->nvars < 64u ? f->nvars : 64u;
+  for (unsigned v = 0; v < n_arg_vars; v++) arg_of_var[v] = -1;
+  for (unsigned i = 0; i < f->nv; i++) {
+    AirOp op = f->v[i].op;
+    if (op == AIR_LADDR) return 0;
+    if (op == AIR_STORE || op == AIR_ATOMIC_RMW || op == AIR_ATOMIC_CAS ||
+        op == AIR_BITOP || op == AIR_MEMCPY_SMALL || op == AIR_MEMSET_SMALL ||
+        op == AIR_STACK_ALLOC || op == AIR_STACK_RESTORE)
+      no_writes = 0;
+    if (op == AIR_VSET && f->v[i].imm < n_arg_vars) {
+      unsigned slot = (unsigned)f->v[i].imm;
+      if (i < f->block[0].end && f->v[f->v[i].a].op == AIR_ARG && arg_of_var[slot] == -1)
+        arg_of_var[slot] = (int)f->v[f->v[i].a].imm;
+      else
+        arg_of_var[slot] = -2;
+    }
+  }
+  unsigned pred[64] = {0};
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_JMPI || b->exit == AIR_SWITCH) return 0;
+    if (b->exit == AIR_JMP || b->exit == AIR_JNZ) pred[b->target]++;
+    if (b->exit == AIR_NEXT || b->exit == AIR_JNZ) pred[k + 1]++;
+  }
+  AirValue out_v[320];
+  unsigned folded = 0;
+  for (unsigned pass = 0; pass < 4; pass++) {
+    int did = 0;
+    for (unsigned k = f->nb; k-- > 0;) {
+      AirBlock *head = &f->block[k];
+      if (head->exit != AIR_JNZ || k + 1 >= f->nb ||
+          air_pgo_branch_biased(f, k) ||
+          air_is_float_type(f->v[head->result].type))
+        continue;
+      unsigned yes_k = head->target;
+      unsigned fall_k = k + 1;
+      unsigned no_k = fall_k;
+      int fall_tramp = 0;
+      if (fall_k < f->nb && pred[fall_k] == 1 &&
+          f->block[fall_k].start == f->block[fall_k].end &&
+          f->block[fall_k].exit == AIR_JMP) {
+        no_k = f->block[fall_k].target;
+        fall_tramp = 1;
+      }
+      if (yes_k >= f->nb || no_k >= f->nb || yes_k == no_k ||
+          yes_k == k || no_k == k || pred[yes_k] != 1 || pred[no_k] != 1)
+        continue;
+      AirBlock *yes = &f->block[yes_k], *no = &f->block[no_k];
+      if (yes->exit != AIR_RET || no->exit != AIR_RET) continue;
+      unsigned n1 = no->end - no->start, n2 = yes->end - yes->start;
+      if (n1 < 1 || n1 > 16 || n2 < 1 || n2 > 16) continue;
+      if (f->nv + 1u > 320u) continue;
+      AirType rtype = f->v[no->result].type;
+      if ((rtype != AIR_I64 && rtype != AIR_U64) ||
+          f->v[yes->result].type != rtype)
+        continue;
+      /* Collect non-volatile arg-based loads already executed in `head`. */
+      unsigned hld_id[8], hld_arg[8], nhld = 0;
+      int64_t hld_disp[8];
+      if (no_writes) {
+        for (unsigned j = head->start; j < head->end && nhld < 8u; j++) {
+          if (air_ret_load_key(f, j, arg_of_var, n_arg_vars,
+                               &hld_arg[nhld], &hld_disp[nhld])) {
+            hld_id[nhld++] = j;
+          }
+        }
+      }
+      unsigned no_cse[16], yes_cse[16];
+      int pure = 1;
+      for (unsigned j = 0; j < n1 && pure; j++) {
+        no_cse[j] = UINT32_MAX;
+        unsigned id = no->start + j;
+        AirOp op = f->v[id].op;
+        if (air_diamond_pure_op(op) && op != AIR_ARG) continue;
+        unsigned la; int64_t ld;
+        if (no_writes && nhld && air_ret_load_key(f, id, arg_of_var, n_arg_vars, &la, &ld)) {
+          for (unsigned h = 0; h < nhld; h++) {
+            const AirValue *hv = &f->v[hld_id[h]];
+            if (hld_arg[h] == la && hld_disp[h] == ld &&
+                hv->aux == f->v[id].aux && hv->type == f->v[id].type) {
+              no_cse[j] = hld_id[h] - head->start;
+              break;
+            }
+          }
+        }
+        if (no_cse[j] == UINT32_MAX) pure = 0;
+      }
+      for (unsigned j = 0; j < n2 && pure; j++) {
+        yes_cse[j] = UINT32_MAX;
+        unsigned id = yes->start + j;
+        AirOp op = f->v[id].op;
+        if (air_diamond_pure_op(op) && op != AIR_ARG) continue;
+        unsigned la; int64_t ld;
+        if (no_writes && nhld && air_ret_load_key(f, id, arg_of_var, n_arg_vars, &la, &ld)) {
+          for (unsigned h = 0; h < nhld; h++) {
+            const AirValue *hv = &f->v[hld_id[h]];
+            if (hld_arg[h] == la && hld_disp[h] == ld &&
+                hv->aux == f->v[id].aux && hv->type == f->v[id].type) {
+              yes_cse[j] = hld_id[h] - head->start;
+              break;
+            }
+          }
+        }
+        if (yes_cse[j] == UINT32_MAX) pure = 0;
+      }
+      if (!pure) continue;
+
+      if (f->nv + 1u > f->vcap) {
+        unsigned ncap = f->vcap * 2u;
+        if (ncap < f->nv + 1u) ncap = f->nv + 1u;
+        AirValue *nv = (AirValue *)realloc(f->v, (size_t)ncap * sizeof *nv);
+        if (!nv) break;
+        f->v = nv;
+        f->vcap = ncap;
+      }
+      unsigned no_lo = no->start, yes_lo = yes->start, line = head->line;
+      unsigned no_res_off = no->result - no_lo;
+      unsigned yes_res_off = yes->result - yes_lo;
+      unsigned cur = 0;
+      for (unsigned b = 0; b < f->nb; b++) {
+        AirBlock *blk = &f->block[b];
+        unsigned old_lo = blk->start, old_hi = blk->end;
+        if (b == no_k || b == yes_k) {
+          blk->start = cur;
+          blk->end = cur;
+          blk->exit = AIR_TRAP;
+          blk->target = 0;
+          blk->result = 0;
+          continue;
+        }
+        unsigned new_lo = cur;
+        for (unsigned j = old_lo; j < old_hi; j++) {
+          AirValue mv = f->v[j];
+          int ar = air_arity(mv.op);
+          if (ar >= 1 && mv.a >= old_lo && mv.a < old_hi) mv.a = new_lo + (mv.a - old_lo);
+          if (ar >= 2 && mv.b >= old_lo && mv.b < old_hi) mv.b = new_lo + (mv.b - old_lo);
+          if (ar == 3 && mv.c >= old_lo && mv.c < old_hi) mv.c = new_lo + (mv.c - old_lo);
+          out_v[cur++] = mv;
+        }
+        if (b == k) {
+          unsigned cond_id = new_lo + (blk->result - old_lo);
+          unsigned no_dst = cur;
+          for (unsigned j = 0; j < n1; j++) {
+            if (no_cse[j] != UINT32_MAX) {
+              out_v[cur++] = (AirValue){.op = AIR_COPY, .type = f->v[no_lo + j].type,
+                                        .a = new_lo + no_cse[j], .line = line};
+              continue;
+            }
+            AirValue mv = f->v[no_lo + j];
+            int ar = air_arity(mv.op);
+            if (ar >= 1 && mv.a >= no_lo) mv.a = no_dst + (mv.a - no_lo);
+            if (ar >= 2 && mv.b >= no_lo) mv.b = no_dst + (mv.b - no_lo);
+            if (ar == 3 && mv.c >= no_lo) mv.c = no_dst + (mv.c - no_lo);
+            out_v[cur++] = mv;
+          }
+          unsigned yes_dst = cur;
+          for (unsigned j = 0; j < n2; j++) {
+            if (yes_cse[j] != UINT32_MAX) {
+              out_v[cur++] = (AirValue){.op = AIR_COPY, .type = f->v[yes_lo + j].type,
+                                        .a = new_lo + yes_cse[j], .line = line};
+              continue;
+            }
+            AirValue mv = f->v[yes_lo + j];
+            int ar = air_arity(mv.op);
+            if (ar >= 1 && mv.a >= yes_lo) mv.a = yes_dst + (mv.a - yes_lo);
+            if (ar >= 2 && mv.b >= yes_lo) mv.b = yes_dst + (mv.b - yes_lo);
+            if (ar == 3 && mv.c >= yes_lo) mv.c = yes_dst + (mv.c - yes_lo);
+            out_v[cur++] = mv;
+          }
+          unsigned sel_id = cur++;
+          out_v[sel_id] = (AirValue){.op = AIR_SELECT, .type = rtype,
+                                     .a = cond_id,
+                                     .b = yes_dst + yes_res_off,
+                                     .c = no_dst + no_res_off,
+                                     .line = line};
+          blk->start = new_lo;
+          blk->end = cur;
+          blk->exit = AIR_RET;
+          blk->target = 0;
+          blk->result = sel_id;
+        } else {
+          if (air_exit_has_value(blk->exit))
+            blk->result = new_lo + (blk->result - old_lo);
+          blk->start = new_lo;
+          blk->end = cur;
+        }
+      }
+      memcpy(f->v, out_v, (size_t)cur * sizeof *out_v);
+      f->nv = cur;
+      if (!air_reserve_values(f, a)) return folded;
+      if (fall_tramp) {
+        f->block[fall_k].exit = AIR_TRAP;
+        f->block[fall_k].target = 0;
+        pred[fall_k] = 0;
+      }
+      pred[no_k] = 0;
+      pred[yes_k] = 0;
+      folded++;
+      did = 1;
+    }
+    if (!did) break;
+  }
+  if (folded) {
+    memset(a->last, 0, (size_t)f->nv * sizeof *a->last);
+    for (unsigned b = 0; b < f->nb; b++)
+      air_liveness_block(f, a, &f->block[b]);
+  }
+  return folded;
+}
+
 static void air_merge_single_pred_blocks(AirFunction *f, AirAllocation *a,
                                          unsigned *pred) {
   air_merge_single_pred_blocks_policy(f,a,pred,f&&(f->x64_opt_flags&AIR_X64_OPT_CFG_THREAD));
@@ -3261,6 +3517,11 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     air_prune_unread_slot_writes(f, alloc);
   if (f->nb > 1)
     air_merge_single_pred_blocks(f, alloc, source);
+  if (air_convert_ret_diamonds(f, alloc)) {
+    (void)air_compact_blocks(f, alloc, 64, 1);
+    air_optimizer_scratch_dispose(&temporary);
+    return air_optimize_target_scratch(f, alloc, allow_frame_reload, scratch);
+  }
   (void)air_compact_blocks(f,alloc,64,1);
   air_optimizer_scratch_dispose(&temporary);
   return 1;
@@ -3418,8 +3679,20 @@ static inline unsigned air_collect_partial_scalar_frame_slots(
       int ok8 = !air_mem_is_volatile(v) && !air_mem_has_unknown_mode(v) &&
                 w == 8u && (off & 7) == 0 && (local || arg_home) && !is_f32;
       if (!ok8) all_cov = 0;
-      if (nspans >= 256u) return 0;
-      spans[nspans++] = (FrameSpan){off, off + (int64_t)w, (uint8_t)ok8, (uint8_t)is_f64};
+      int64_t hi = off + (int64_t)w;
+      unsigned dup = nspans;
+      for (unsigned s = 0; s < nspans; s++) {
+        if (spans[s].lo == off && spans[s].hi == hi && spans[s].ok8 == (uint8_t)ok8) {
+          dup = s;
+          break;
+        }
+      }
+      if (dup < nspans) {
+        spans[dup].is_f64 &= (uint8_t)is_f64;
+      } else {
+        if (nspans >= 256u) return 0;
+        spans[nspans++] = (FrameSpan){off, hi, (uint8_t)ok8, (uint8_t)is_f64};
+      }
     } else if (v->op != AIR_FRAME_ADDR) {
       unsigned ar = air_arity(v->op);
       for (unsigned k = 0; k < ar; k++) {
@@ -3431,8 +3704,18 @@ static inline unsigned air_collect_partial_scalar_frame_slots(
               v->op == AIR_MEMCMP_SMALL)
             span = (int64_t)(v->imm ? v->imm : 16);
           all_cov = 0;
-          if (nspans >= 256u) return 0;
-          spans[nspans++] = (FrameSpan){off, off + span, 0, 0};
+          int64_t hi = off + span;
+          unsigned dup = nspans;
+          for (unsigned s = 0; s < nspans; s++) {
+            if (spans[s].lo == off && spans[s].hi == hi && spans[s].ok8 == 0) {
+              dup = s;
+              break;
+            }
+          }
+          if (dup == nspans) {
+            if (nspans >= 256u) return 0;
+            spans[nspans++] = (FrameSpan){off, hi, 0, 0};
+          }
         }
       }
     }
@@ -3570,6 +3853,47 @@ static inline unsigned air_promote_scalar_frame_slots(AirFunction *f) {
         v->imm = vid;
         v->type = f->v[v->a].type;
       }
+    }
+  }
+  /* If every live consumer of AIR_FRAME_ADDR was promoted (and no inline asm,
+   * extra frame, aggregate sret, or dynamic stack allocation needs the frame),
+   * drop dead AIR_FRAME_ADDR ops and clear frame_size + neg_span so call-free
+   * leaves stay frameless and eligible for caller-saved leaf var homes. */
+  if (!f->nasms && !f->extra_frame) {
+    int frame_live = 0;
+    for (unsigned i = 0; i < f->nv && !frame_live; i++) {
+      const AirValue *v = &f->v[i];
+      if (v->op == AIR_STACK_ALLOC || v->op == AIR_STACK_SAVE ||
+          v->op == AIR_STACK_RESTORE || v->op == AIR_SYSV_VA_START ||
+          v->op == AIR_WASM_TRY || v->op == AIR_WASM_LONGJMP) {
+        frame_live = 1;
+        break;
+      }
+      int ar = air_arity(v->op);
+      if (ar >= 1 && f->v[v->a].op == AIR_FRAME_ADDR) frame_live = 1;
+      if (ar >= 2 && f->v[v->b].op == AIR_FRAME_ADDR) frame_live = 1;
+      if (ar == 3 && f->v[v->c].op == AIR_FRAME_ADDR) frame_live = 1;
+      if (v->op == AIR_CALL && f->calls && v->aux >= 0 && (unsigned)v->aux < f->ncalls) {
+        const AirCall *c = &f->calls[v->aux];
+        if (c->sysv_ret_abi) frame_live = 1;
+        if (!c->is_short && f->v[v->a].op == AIR_FRAME_ADDR) frame_live = 1;
+        for (unsigned j = 0; j < c->nargs && !frame_live; j++)
+          if (f->v[f->call_args[c->arg_start + j].val].op == AIR_FRAME_ADDR)
+            frame_live = 1;
+      }
+    }
+    for (unsigned k = 0; k < f->nb && !frame_live; k++) {
+      const AirBlock *b = &f->block[k];
+      if (air_exit_has_value(b->exit) && f->v[b->result].op == AIR_FRAME_ADDR)
+        frame_live = 1;
+    }
+    if (!frame_live) {
+      for (unsigned i = 0; i < f->nv; i++) {
+        if (f->v[i].op == AIR_FRAME_ADDR)
+          f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_I64, .line = f->v[i].line};
+      }
+      f->frame_size = 0;
+      f->neg_span = 0;
     }
   }
   free(a.last); free(a.spill);
