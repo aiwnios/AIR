@@ -282,6 +282,7 @@ typedef struct {
   uint64_t t1_promos;      /* AIR Tier-1 warm optimizing compiles/promotions */
   uint64_t t2_promos;      /* AIR Tier-2 hot PGO/e-graph promotions */
   uint64_t t3_promos;      /* AIR Tier-3 aggressive unroll/LICM/e-graph promotions */
+  uint64_t cross_ssa_hits; /* kernels compiled via AIR_CROSS_SSA / AIR_CROSS_SSA_SIMD */
   uint64_t sorted_hits;    /* O(1)/O(log n) shortcuts from APL_FL_ASC/DSC flags */
   uint64_t zcopy_slices;   /* Uiua-style O(1) zero-copy take/drop slices */
   uint64_t planned_bytes;  /* cumulative per-line working-set bytes predicted */
@@ -367,6 +368,9 @@ typedef struct AplCtx {
   bool dyalog_promote;   /* fallback: promote I64 overflow to F64 when auto_bignum=false */
   bool use_jit;          /* enable AIR JIT fusion (1 default, 0 for ref oracle) */
   bool use_tiered_jit;   /* use AIR's multi-tier T0->T1->T2 JIT (1 default) */
+  bool use_cross_ssa;    /* opt-out on x64 SysV / opt-in on AArch64: AirCross */
+  bool use_cross_ssa_simd; /* enable typed SIMD residency in AirCross */
+  bool cross_ssa_explicit; /* explicitly toggled via CLI/env */
   bool use_idioms;       /* enable APLcart/Dyalog idiom rewrites (1 default) */
   bool force_jit;        /* bypass tiny-array threshold (for differential tests) */
   bool quad_printed;     /* true iff top-level `⎕←` already printed the statement result */
@@ -534,6 +538,8 @@ bool apl_probe_safe(AplCtx *ctx, const AplAst *ast, AplExprId id);
 /* Fused AIR JIT compiler & dispatcher (air_jit.c) */
 AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
                            AplArray *out, bool *handled);
+bool apl_jit_run_starts(AplCtx *ctx, const AplArray *x, AplArray *out,
+                        uint64_t *k_out);
 void apl_jit_cache_dispose(AplCtx *ctx);
 
 /* Compiled APLcart / Dyalog idiom recognizer (idioms.c + idioms_gen.h) */

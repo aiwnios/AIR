@@ -451,6 +451,17 @@ static AplStatus apl_match_and_run_idiom(AplCtx *ctx, const AplAst *ast,
       AplStatus st = apl_idiom_where(ctx, ast, ast->nodes[id].a, ast->nodes[ast->nodes[id].c].b, false, out, handled);
       if (*handled) return st;
     }
+    /* idiom diff_with_end (idioms.rules:278) */
+    if ((ast->nodes[id].a && ast->nodes[ast->nodes[id].a].kind == APL_N_DYAD) &&
+        apl_ast_is_scalar_lit(ast, ast->nodes[ast->nodes[id].a].a, (double)(1)) &&
+        (ast->nodes[ast->nodes[id].a].b && ast->nodes[ast->nodes[ast->nodes[id].a].b].kind == APL_N_PRIM && ast->nodes[ast->nodes[ast->nodes[id].a].b].prim == APL_P_DROP) &&
+        (ast->nodes[ast->nodes[id].a].c && ast->nodes[ast->nodes[ast->nodes[id].a].c].kind == APL_N_DYAD) &&
+        (ast->nodes[ast->nodes[ast->nodes[id].a].c].b && ast->nodes[ast->nodes[ast->nodes[ast->nodes[id].a].c].b].kind == APL_N_PRIM && ast->nodes[ast->nodes[ast->nodes[ast->nodes[id].a].c].b].prim == APL_P_COMMA) &&
+        (ast->nodes[id].b && ast->nodes[ast->nodes[id].b].kind == APL_N_PRIM && ast->nodes[ast->nodes[id].b].prim == APL_P_SUB) &&
+        apl_ast_same_expr(ast, ast->nodes[ast->nodes[ast->nodes[id].a].c].a, ast->nodes[id].c)) {
+      AplStatus st = apl_idiom_diff_with_end(ctx, ast, ast->nodes[ast->nodes[ast->nodes[id].a].c].a, ast->nodes[ast->nodes[ast->nodes[id].a].c].c, out, handled);
+      if (*handled) return st;
+    }
     break;
   }
   default:

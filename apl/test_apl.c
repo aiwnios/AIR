@@ -635,13 +635,41 @@ int main(int argc, char **argv) {
     assert(jit.stats.sorted_hits >= 2);
     assert(jit.stats.zcopy_slices >= 2);
 
-    /* Verify AIR Tier 1 -> Tier 2 -> Tier 3 progression (no interpreted/T0 tier)! */
+    /* Verify AirCross SIMD (default on x86-64 SysV) AND AIR Tier 1 -> Tier 2 ->
+     * Tier 3 progression when Cross-SSA is opted out. */
     for (int k = 0; k < 20; ++k) must_exec(&jit, "+/ A + B");
-    assert(jit.stats.t1_promos > 0);
-    assert(jit.stats.t2_promos > 0);
-    assert(jit.stats.t3_promos > 0);
     assert(jit.stats.pool_hits > 0);
     assert(ref.stats.inplace_reuses > 0);
+    if (jit.use_cross_ssa) {
+      /* Verify tiered progression in a separate context with Cross-SSA off. */
+      AplCtx tctx;
+      apl_ctx_init(&tctx);
+      tctx.io = 0;
+      tctx.use_cross_ssa = false;
+      tctx.use_cross_ssa_simd = false;
+      must_exec(&tctx, "TA <- 1.5 + 0.25 * iota 256");
+      must_exec(&tctx, "TB <- 2.0 + 0.5 * rev iota 256");
+      for (int k = 0; k < 20; ++k) must_exec(&tctx, "+/ TA + TB");
+      assert(tctx.stats.t1_promos > 0);
+      assert(tctx.stats.t2_promos > 0);
+      assert(tctx.stats.t3_promos > 0);
+      apl_ctx_dispose(&tctx);
+    } else {
+      assert(jit.stats.t1_promos > 0);
+      assert(jit.stats.t2_promos > 0);
+      assert(jit.stats.t3_promos > 0);
+    }
+
+    /* Verify sorted & unsorted run_starts + diff_with_end (`(1↓p,≢s)-p`)! */
+    must_exec(&ref, "HR <- 500 | 7919 * iota 4000");
+    must_exec(&jit, "HR <- 500 | 7919 * iota 4000");
+    must_exec(&ref, "HS <- HR[grade HR]");
+    must_exec(&jit, "HS <- HR[grade HR]");
+    diff_check(&ref, &jit, "(1 , (1↓HS) ≠ ¯1↓HS) / ⍳≢HS", false);
+    diff_check(&ref, &jit, "(1 , (1↓HR) ≠ ¯1↓HR) / ⍳≢HR", false);
+    must_exec(&ref, "HP <- (1 , (1↓HS) ≠ ¯1↓HS) / ⍳≢HS");
+    must_exec(&jit, "HP <- (1 , (1↓HS) ≠ ¯1↓HS) / ⍳≢HS");
+    diff_check(&ref, &jit, "(1↓HP,≢HS) - HP", false);
 
     /* Fuzz-found edge cases: empty arrays (zero-byte owner), empty idioms,
      * deep nesting depth guard, RAM-aware WS FULL cap, and quad/stranding. */

@@ -827,6 +827,62 @@ Z AplStatus apl_idiom_run_starts(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
   TRY_H_REL(apl_alloc(ctx, oe, 1, ext, out), &x);
 
   if (x.contiguous && x.elem >= APL_I8 && x.elem <= APL_I64) {
+    /* On exact sorted integer vectors (APL_FL_ASC / APL_FL_DSC, never set from
+     * approximate tolerant order), sp[a] == sp[b] implies every intermediate
+     * element equals sp[a]. Bentley-Yao galloping + branchless binary search
+     * locates k run boundaries in O(k log(n/k)) loads with minimal mispredicts
+     * (fast-falling back to linear when runs are short). */
+    bool is_sorted_int = (x.owner->flags & (APL_FL_ASC | APL_FL_DSC)) != 0;
+    if (is_sorted_int && n >= 64) {
+      #define APL_RSTARTS_SORTED(DT, ST) do { \
+        const ST *sp = (const ST *)(x.owner->data + x.origin); \
+        DT *dp = (DT *)out->owner->data; \
+        UJ i = 0, hint = 0; \
+        while (i < n) { \
+          dp[k++] = (DT)(io + (J)i); \
+          ST v = sp[i]; \
+          if (hint >= 2 && i + hint <= n && sp[i + hint - 1] == v && \
+              (i + hint == n || sp[i + hint] != v)) { \
+            i += hint; \
+            continue; \
+          } \
+          UJ lo = i + 1; \
+          if (lo >= n) break; \
+          if (sp[lo] != v) { hint = 1; i = lo; continue; } \
+          /* Exponential gallop to bracket the run end [lo, hi]. */ \
+          UJ step = 4; \
+          while (lo + step < n && sp[lo + step] == v) { lo += step; step <<= 1; } \
+          UJ hi = (lo + step < n) ? (lo + step) : n; \
+          /* Branchless binary search for first index in (lo, hi] != v. */ \
+          while (hi - lo > 1) { \
+            UJ mid = lo + ((hi - lo) >> 1); \
+            bool eq = (sp[mid] == v); \
+            lo = eq ? mid : lo; \
+            hi = eq ? hi : mid; \
+          } \
+          hint = hi - i; \
+          i = hi; \
+        } \
+      } while (0)
+      #define APL_RS_I8(ST)  APL_RSTARTS_SORTED(I8, ST)
+      #define APL_RS_H(ST)   APL_RSTARTS_SORTED(H,  ST)
+      #define APL_RS_W(ST)   APL_RSTARTS_SORTED(W,  ST)
+      #define APL_RS_J(ST)   APL_RSTARTS_SORTED(J,  ST)
+      SW(oe) {
+        CS(APL_I8,  DISPATCH_NARROW(x.elem, APL_RS_I8));
+        CS(APL_I16, DISPATCH_NARROW(x.elem, APL_RS_H));
+        CS(APL_I32, DISPATCH_NARROW(x.elem, APL_RS_W));
+        CD          DISPATCH_NARROW(x.elem, APL_RS_J);
+      }
+      #undef APL_RS_I8
+      #undef APL_RS_H
+      #undef APL_RS_W
+      #undef APL_RS_J
+      #undef APL_RSTARTS_SORTED
+      ctx->stats.sorted_hits++;
+    } else if (ctx->use_jit && n >= 64 && apl_jit_run_starts(ctx, &x, out, &k)) {
+      /* filled by AIR_SVEC JIT */
+    } else {
     /* SWAR 16-byte chunk-skip: on sorted/run-heavy arrays (`Histogram`), ~95%
      * of 16-byte spans have `sp[i-1..i+step-2] == sp[i..i+step-1]`, skipping
      * whole runs in two XORs + one branch (~0.2 cycles/element, portable C). */
@@ -862,6 +918,7 @@ Z AplStatus apl_idiom_run_starts(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
     #undef APL_RSTARTS_W
     #undef APL_RSTARTS_J
     #undef APL_RSTARTS_DT
+    }
   } else if (x.elem == APL_F64) {
     E prev = apl_read_f64_at(&x, APL_OFF(&x, 0));
     apl_write_i64_at(out, k++, io);
@@ -946,6 +1003,94 @@ Z AplStatus apl_idiom_run_mask(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
   }
   REL(x);
   RANGE_SET(out, 0, 1);
+  IDIOM_DONE(APL_OK);
+}
+
+/* ---- Sentinel-terminated adjacent differences: `(1↓P,N) - P` ---- */
+
+Z AplStatus apl_idiom_diff_with_end(AplCtx *ctx, const AplAst *ast,
+                                    AplExprId p_id, AplExprId n_id,
+                                    AplArray *out, bool *handled) {
+  AplArray p, nv;
+  TRY_H(apl_eval_opt(ctx, ast, p_id, &p));
+  if (!IS_VEC(&p) || !p.count || !p.contiguous ||
+      p.elem < APL_I8 || p.elem > APL_I64) {
+    REL(p);
+    R APL_OK;
+  }
+  AplStatus st = apl_eval_opt(ctx, ast, n_id, &nv);
+  if (st != APL_OK) { REL(p); *handled = true; R st; }
+  if (nv.rank != 0 || nv.count != 1 || nv.elem < APL_BOOL || nv.elem > APL_I64) {
+    REL(p); REL(nv);
+    R APL_OK;
+  }
+  UJ k = p.count;
+  J end_val = apl_read_i64_at(&nv, nv.origin);
+  REL(nv);
+
+  /* Fast proven-safe narrow path when `P` is ascending with known bounds
+   * (the common `Histogram` case where `P` came from `run_starts`!). */
+  bool fast_asc = p.owner->range_known && (p.owner->flags & APL_FL_ASC) &&
+                  p.owner->lo >= 0 && end_val >= p.owner->hi;
+  J max_span = fast_asc ? (end_val - p.owner->lo) : 0;
+  if (fast_asc && max_span >= 0) {
+    B oe = (k >= 64) ? apl_narrow_int_elem(0, max_span, k) : APL_I64;
+    UJ ext[1] = {k};
+    TRY_H_REL(apl_alloc(ctx, oe, 1, ext, out), &p);
+    J lo = max_span, hi = 0;
+    #define APL_DIFF_END(DT, ST) do { \
+      const ST *sp = (const ST *)(p.owner->data + p.origin); \
+      DT *dp = (DT *)out->owner->data; \
+      for (UJ i = 0; i + 1 < k; ++i) { \
+        J d = (J)sp[i + 1] - (J)sp[i]; \
+        dp[i] = (DT)d; if (d < lo) lo = d; if (d > hi) hi = d; \
+      } \
+      J dl = end_val - (J)sp[k - 1]; \
+      dp[k - 1] = (DT)dl; if (dl < lo) lo = dl; if (dl > hi) hi = dl; \
+    } while (0)
+    #define APL_DE_I8(ST)  APL_DIFF_END(I8, ST)
+    #define APL_DE_H(ST)   APL_DIFF_END(H,  ST)
+    #define APL_DE_W(ST)   APL_DIFF_END(W,  ST)
+    #define APL_DE_J(ST)   APL_DIFF_END(J,  ST)
+    SW(oe) {
+      CS(APL_I8,  DISPATCH_NARROW(p.elem, APL_DE_I8));
+      CS(APL_I16, DISPATCH_NARROW(p.elem, APL_DE_H));
+      CS(APL_I32, DISPATCH_NARROW(p.elem, APL_DE_W));
+      CD          DISPATCH_NARROW(p.elem, APL_DE_J);
+    }
+    #undef APL_DE_I8
+    #undef APL_DE_H
+    #undef APL_DE_W
+    #undef APL_DE_J
+    #undef APL_DIFF_END
+    REL(p);
+    RANGE_SET(out, lo, hi);
+    IDIOM_DONE(APL_OK);
+  }
+
+  /* General integer path with exact overflow checking (falls back to eval_ref
+   * on signed 64-bit overflow so bignum/Dyalog promotion stays exact). */
+  UJ ext[1] = {k};
+  TRY_H_REL(apl_alloc(ctx, APL_I64, 1, ext, out), &p);
+  J *dp = PTR_I64(out), lo = INT64_MAX, hi = INT64_MIN;
+  bool ov = false;
+  for (UJ i = 0; i + 1 < k; ++i) {
+    J a = apl_read_i64_at(&p, APL_OFF(&p, i + 1));
+    J b = apl_read_i64_at(&p, APL_OFF(&p, i));
+    J d = 0;
+    if (ckd_sub(&d, a, b)) { ov = true; break; }
+    dp[i] = d;
+    if (d < lo) lo = d;
+    if (d > hi) hi = d;
+  }
+  if (!ov) {
+    J b = apl_read_i64_at(&p, APL_OFF(&p, k - 1)), d = 0;
+    if (ckd_sub(&d, end_val, b)) ov = true;
+    else { dp[k - 1] = d; if (d < lo) lo = d; if (d > hi) hi = d; }
+  }
+  REL(p);
+  if (ov) { REL(*out); R APL_OK; }
+  RANGE_SET(out, lo, hi);
   IDIOM_DONE(APL_OK);
 }
 

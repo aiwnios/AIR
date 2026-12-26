@@ -272,3 +272,10 @@ idiom where_iota
   match dyad($m, COMPRESS, monad(IOTA, $n))
   action apl_idiom_where(ctx, ast, $m, $n, false, out, handled)
 end
+
+# Sentinel-terminated adjacent differences: (1↓P,N) - P -> single-pass run
+# lengths without allocating or widening the intermediate `P,N` vector.
+idiom diff_with_end
+  match dyad(dyad(lit(1), DROP, dyad($p, COMMA, $n)), SUB, $p)
+  action apl_idiom_diff_with_end(ctx, ast, $p, $n, out, handled)
+end

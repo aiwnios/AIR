@@ -44,13 +44,14 @@ static double main_now_ms(void) {
 
 static void print_stats(const AplCtx *ctx) {
   fprintf(stderr,
-          "[airpl] jit=%llu(t1=%llu t2=%llu t3=%llu) hits=%llu runs=%llu simd=%llu "
+          "[airpl] jit=%llu(t1=%llu t2=%llu t3=%llu xssa=%llu) hits=%llu runs=%llu simd=%llu "
           "rank=%llu idioms=%llu ref=%llu fused=%llu pool=%llu inplace=%llu squeeze=%llu "
           "sorted=%llu zcopy=%llu inf_big=%llu inf_bigf=%llu plan=%lluB compile=%.2fms\n",
           (unsigned long long)ctx->stats.jit_compiles,
           (unsigned long long)ctx->stats.t1_promos,
           (unsigned long long)ctx->stats.t2_promos,
           (unsigned long long)ctx->stats.t3_promos,
+          (unsigned long long)ctx->stats.cross_ssa_hits,
           (unsigned long long)ctx->stats.jit_cache_hits,
           (unsigned long long)ctx->stats.jit_runs,
           (unsigned long long)ctx->stats.simd_runs,
@@ -125,6 +126,15 @@ static bool handle_meta(AplCtx *ctx, const char *line) {
   } else if (!strncmp(line, "]tiered", 7)) {
     ctx->use_tiered_jit = !ctx->use_tiered_jit;
     printf("tiered_jit: %s\n", ctx->use_tiered_jit ? "on (AIR T0->T1->T2)" : "off (single-tier)");
+  } else if (!strncmp(line, "]cross-ssa", 10)) {
+    bool next = !ctx->use_cross_ssa;
+    ctx->use_cross_ssa = next;
+    ctx->use_cross_ssa_simd = next;
+    ctx->cross_ssa_explicit = true;
+    apl_jit_cache_dispose(ctx);
+    printf("cross_ssa: %s\n",
+           next ? "on (AIR_CROSS_SSA + AIR_CROSS_SSA_SIMD; kernel cache cleared)"
+                : "off (default AIR tiered JIT; kernel cache cleared)");
   } else if (!strncmp(line, "]type", 5)) {
     const char *p = line + 5;
     while (*p == ' ' || *p == '\t') ++p;
@@ -156,30 +166,39 @@ static bool handle_meta(AplCtx *ctx, const char *line) {
     if (n > 10000) n = 10000;
     while (*endp == ' ' || *endp == '\t') ++endp;
     if (!*endp) { puts("usage: ]bench [iters] <expr>"); return true; }
-    /* Warm up once (compiles & caches JIT kernel before timing). */
-    AplArray res; bool hv = false;
-    if (apl_eval_line(ctx, endp, &res, &hv) != APL_OK) {
-      fprintf(stderr, "%s\n", ctx->err[0] ? ctx->err : "ERROR");
+    /* Parse once outside the timed loop (matching CBQN/kdb+ loop timing) and
+     * warm up once so JIT compilation is separated from steady-state runtime. */
+    AplAst ast; AplExprId root = 0;
+    if (apl_parse(ctx, endp, &ast, &root) != APL_OK || !root) {
+      fprintf(stderr, "%s\n", ctx->err[0] ? ctx->err : "PARSE ERROR");
+      apl_ast_dispose(&ast);
       return true;
     }
-    if (hv) apl_release(&res);
+    AplArray res;
+    if (apl_eval_opt(ctx, &ast, root, &res) != APL_OK) {
+      fprintf(stderr, "%s\n", ctx->err[0] ? ctx->err : "ERROR");
+      apl_ast_dispose(&ast);
+      return true;
+    }
+    apl_release(&res);
     double *ts = (double *)malloc((size_t)n * sizeof *ts);
-    if (!ts) return true;
+    if (!ts) { apl_ast_dispose(&ast); return true; }
     double sum = 0.0;
     for (long i = 0; i < n; ++i) {
       double t0 = main_now_ms();
-      AplStatus st = apl_eval_line(ctx, endp, &res, &hv);
+      AplStatus st = apl_eval_opt(ctx, &ast, root, &res);
       double dt = main_now_ms() - t0;
       if (st != APL_OK) {
         fprintf(stderr, "%s\n", ctx->err[0] ? ctx->err : "ERROR");
-        free(ts); return true;
+        free(ts); apl_ast_dispose(&ast); return true;
       }
-      if (i == n - 1 && hv) {
+      if (i == n - 1) {
         printf("result: "); apl_print(stdout, &res);
       }
-      if (hv) apl_release(&res);
+      apl_release(&res);
       ts[i] = dt; sum += dt;
     }
+    apl_ast_dispose(&ast);
     sort_bench_ms(ts, (size_t)n);
     printf("BENCH median=%.4fms min=%.4fms mean=%.4fms (n=%ld)\n",
            ts[n / 2], ts[0], sum / (double)n, n);
@@ -187,7 +206,7 @@ static bool handle_meta(AplCtx *ctx, const char *line) {
   } else if (!strncmp(line, "]stats", 6)) {
     print_stats(ctx);
   } else {
-    puts("commands: ]help ]fast ]strict ]strict-fp ]idioms ]jit ]tiered ]ref ]io 0|1 ]ct <v> ]bignum ]prec <bits> ]type <expr> ]autoconv ]stats");
+    puts("commands: ]help ]fast ]strict ]strict-fp ]idioms ]jit ]tiered ]cross-ssa ]ref ]io 0|1 ]ct <v> ]bignum ]prec <bits> ]type <expr> ]autoconv ]stats");
   }
   return true;
 }
@@ -270,13 +289,16 @@ int main(int argc, char **argv) {
       ctx.ct = v < 0.0 ? 0.0 : v;
     } else if (!strcmp(argv[i], "--no-bignum")) ctx.auto_bignum = false;
     else if (!strcmp(argv[i], "--no-tiered")) ctx.use_tiered_jit = false;
+    else if (!strcmp(argv[i], "--cross-ssa")) { ctx.use_cross_ssa = true; ctx.use_cross_ssa_simd = true; ctx.cross_ssa_explicit = true; }
+    else if (!strcmp(argv[i], "--cross-ssa-scalar")) { ctx.use_cross_ssa = true; ctx.use_cross_ssa_simd = false; ctx.cross_ssa_explicit = true; }
+    else if (!strcmp(argv[i], "--no-cross-ssa")) { ctx.use_cross_ssa = false; ctx.use_cross_ssa_simd = false; ctx.cross_ssa_explicit = true; }
     else if (!strncmp(argv[i], "--prec=", 7)) {
       unsigned long v = strtoul(argv[i] + 7, NULL, 10);
       ctx.bigf_prec = v < 64u ? 64u : (v > 4096u ? 4096u : (uint32_t)v);
     } else if (!strcmp(argv[i], "--stats")) show_stats = true;
     else if (!strcmp(argv[i], "-e") && i + 1 < argc) expr = argv[++i];
     else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-      puts("usage: airpl [--fast|--strict-fp] [--no-idioms] [--no-tiered] [--ref] [--io=0|1] [--ct=<val>] [--no-bignum] [--prec=<bits>] [--stats] [-e expr | file]");
+      puts("usage: airpl [--fast|--strict-fp] [--no-idioms] [--no-tiered] [--cross-ssa|--cross-ssa-scalar|--no-cross-ssa] [--ref] [--io=0|1] [--ct=<val>] [--no-bignum] [--prec=<bits>] [--stats] [-e expr | file]");
       apl_ctx_dispose(&ctx);
       return 0;
     } else {

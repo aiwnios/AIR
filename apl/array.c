@@ -49,6 +49,32 @@ AplStatus apl_set_err(AplCtx *ctx, AplStatus st, const char *fmt, ...) {
   return st;
 }
 
+/* Hoist AIR_CROSS_SSA / AIR_CROSS_SSA_SIMD once per process so context init
+ * and hot JIT compilation never repeat getenv() lookups.
+ * Return bitmask: bit 0 = cross_ssa, bit 1 = cross_ssa_simd, bit 2 = explicit.
+ * Default is opt-out (enabled on x86-64 SysV: 1.6x faster JIT compile and
+ * faster SIMD reductions; disable with AIR_CROSS_SSA=0 or --no-cross-ssa). */
+static unsigned apl_env_cross_ssa_mask(void) {
+  static int cached = -1;
+  int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+  if (v < 0) {
+    unsigned m = 3u; /* default ON (x64 SysV opt-out; AArch64 requires explicit) */
+    const char *e1 = getenv("AIR_CROSS_SSA");
+    const char *e2 = getenv("AIR_CROSS_SSA_SIMD");
+    if (e1) {
+      if (!strcmp(e1, "0")) m = 4u;
+      else if (!strcmp(e1, "1")) m = 5u | ((e2 && !strcmp(e2, "0")) ? 0u : 2u);
+    }
+    if (e2) {
+      if (!strcmp(e2, "0")) m &= ~2u;
+      else if (!strcmp(e2, "1")) m |= 7u;
+    }
+    v = (int)m;
+    __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+  }
+  return (unsigned)v;
+}
+
 void apl_ctx_init(AplCtx *ctx) {
   memset(ctx, 0, sizeof *ctx);
   ctx->io = 1;           /* Dyalog APL default index origin (⎕IO←1) */
@@ -60,6 +86,12 @@ void apl_ctx_init(AplCtx *ctx) {
   ctx->dyalog_promote = true;
   ctx->use_jit = true;
   ctx->use_tiered_jit = true;
+  {
+    unsigned xm = apl_env_cross_ssa_mask();
+    ctx->use_cross_ssa = (xm & 1u) != 0;
+    ctx->use_cross_ssa_simd = (xm & 2u) != 0;
+    ctx->cross_ssa_explicit = (xm & 4u) != 0;
+  }
   ctx->use_idioms = true;
   ctx->force_jit = false;
   ctx->jit_min_elems = 2; /* drop interpreted tier for dense arrays: compile straight to AIR T1-T3 */

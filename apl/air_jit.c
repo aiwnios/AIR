@@ -35,6 +35,7 @@
 #include "apl.h"
 #include "air_dsl.h"
 #include "air/cpu.h"
+#include "air/cross_source.h"
 #include "air/tier.h"
 #include <float.h>
 #include <math.h>
@@ -54,6 +55,7 @@ typedef enum {
   KERN_RANK_MAP2D = 6,
   KERN_RANK_RED2D_DAG = 7,
   KERN_STENCIL_BIT = 8,
+  KERN_RUN_STARTS = 9,
 } KernKind;
 
 typedef enum {
@@ -863,6 +865,70 @@ static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
   AirTarget tgt = host_air_target();
   AirCompileError err = {0};
 
+  /* Opt-in AirCross / typed SIMD SSA compilation (`--cross-ssa`, `]cross-ssa`,
+   * or AIR_CROSS_SSA{,_SIMD}=1): allocates cross-block vector/scalar SSA homes
+   * directly into resident XMM/YMM/ZMM (x64 SysV) or NEON Q (AArch64) regs. */
+  if (ctx->use_cross_ssa &&
+      (tgt == AIR_TARGET_X64_SYSV ||
+       (tgt == AIR_TARGET_AARCH64 && ctx->cross_ssa_explicit))) {
+    AirFunction xf = ab->f;
+    AirMachineCode mc = {0};
+    xf.is_aot = 1;
+    /* Avoid EGRAPH scheduling on x86-64 (OoO x64 prefers fast/full scheduling
+     * for both lower compile latency and better steady-state ILP). */
+    xf.native_schedule_full = 1;
+    int ok = 0, applied = 0;
+    if (tgt == AIR_TARGET_X64_SYSV) {
+      /* Expose every private scalar AirVar to AirCross so x64_cross_alloc
+       * colors both resident ZMM/YMM/XMM homes and callee-saved GPRs together
+       * (without this, scalar loop counters fall back to stack homes). */
+      AirCrossSource src_stack[64];
+      AirCrossSource *srcs = (xf.nvars <= 64u)
+          ? src_stack
+          : (AirCrossSource *)calloc(xf.nvars, sizeof *srcs);
+      AirCrossRequest creq = {.allocate = 1};
+      if (srcs) {
+        if (xf.nvars <= 64u) memset(srcs, 0, xf.nvars * sizeof *srcs);
+        for (unsigned a = 0; a < xf.nvars; ++a) {
+          AirType vt = xf.vars[a].type;
+          if (vt == AIR_I64 || vt == AIR_U64 || vt == AIR_F64 || vt == AIR_BOOL) {
+            srcs[a] = (AirCrossSource){
+                .cir = a + 1u, .type = vt, .local = 1,
+                .bits = (vt == AIR_BOOL) ? 1u : 64u,
+                .is_unsigned = (vt == AIR_U64 || vt == AIR_BOOL) ? 1u : 0u};
+          }
+        }
+        creq.source = srcs;
+        creq.count = xf.nvars;
+      }
+      xf.x64_opt_flags |= AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_VECTOR_SSA |
+                          AIR_X64_OPT_CFG_THREAD | AIR_X64_OPT_VIRTUAL_LICM |
+                          AIR_X64_OPT_NO_EGRAPH;
+      ok = ctx->use_cross_ssa_simd
+               ? air_compile_cross_simd(&xf, &mc, NULL, &err, &creq)
+               : air_compile_cross(&xf, &mc, NULL, &err, &creq);
+      applied = creq.applied;
+      if (srcs && srcs != src_stack) free(srcs);
+    } else {
+      ok = air_compile_detailed(tgt, &xf, &mc, NULL, &err);
+      applied = ok;
+    }
+    if (ok && mc.bytes && mc.size) {
+      size_t rx_sz = 0;
+      void *rx = publish_rx_code(mc.bytes, mc.size, &rx_sz);
+      free(mc.bytes);
+      if (rx) {
+        ctx->stats.compile_ms += now_ms() - t0;
+        ctx->stats.jit_compiles++;
+        if (applied) ctx->stats.cross_ssa_hits++;
+        cache_insert(ctx, key, klen, khash, rx, rx_sz, NULL, kkind);
+        return (AplKernelFn)(uintptr_t)rx;
+      }
+    } else {
+      free(mc.bytes);
+    }
+  }
+
   /* Tap directly into AIR's optimizing multi-tier JIT (Tier 1 -> Tier 2 -> Tier 3):
    * skips unoptimized baseline T0 completely by promoting immediately to T1
    * (SSA + fast Apter-64 scheduling), auto-promoting on countdown to T2 (live
@@ -1480,11 +1546,13 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES], spl_v[DAG_MAX_LEAVES];
       ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
       ab_hoist_svec_scalars(ab, d, out_elem, ptr_v, spl_v);
-      unsigned vl = SVL(aty), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3));
-      unsigned v_vl = VI64(), v_vl2 = VI64(), v_vb = VI64(), n2_v = VI64(), n1_v = VI64();
-      unsigned i_v = VI64(), vacc0_v = VSVEC(), vacc1_v = VSVEC(), acc_v = VAR(aty);
-      VS(v_vl, vl); VS(v_vl2, vl2); VS(v_vb, vbytes);
-      VS(n2_v, BAND(VG(n_v), SUB(I(0), vl2)));
+      unsigned vl = SVL(aty), vl4 = SHL(vl, I(2));
+      unsigned v_vl = VI64(), n4b_v = VI64(), n1_v = VI64();
+      unsigned bo_v = VI64(), i_v = VI64();
+      unsigned vacc0_v = VSVEC(), vacc1_v = VSVEC(), vacc2_v = VSVEC(), vacc3_v = VSVEC();
+      unsigned acc_v = VAR(aty);
+      VS(v_vl, vl);
+      VS(n4b_v, SHL(BAND(VG(n_v), SUB(I(0), vl4)), I(3)));
       VS(n1_v, BAND(VG(n_v), SUB(I(0), vl)));
       /* Seed neutral identity (or element 0 for min/max) so any runtime VL works! */
       unsigned init_s;
@@ -1496,36 +1564,62 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
         init_s = n0[root_id];
       }
       unsigned vinit = SSPLAT(aty, init_s);
-      VS(vacc0_v, vinit); VS(vacc1_v, vinit); VS(i_v, I(0));
+      VS(vacc0_v, vinit); VS(vacc1_v, vinit);
+      VS(vacc2_v, vinit); VS(vacc3_v, vinit);
+      VS(bo_v, I(0));
       END_NEXT(ent);
 
-      BLK(vh2); END_JNZ(vh2, ULT(VG(i_v), VG(n2_v)));
-      BLK(vh1); END_JNZ(vh1, ULT(VG(i_v), VG(n1_v)));
+      BLK(vh4);  END_JNZ(vh4, ULT(VG(bo_v), VG(n4b_v)));
+      BLK(seti); VS(i_v, SHR(VG(bo_v), I(3))); END_NEXT(seti);
+      BLK(vh1);  END_JNZ(vh1, ULT(VG(i_v), VG(n1_v)));
 
       BLK(hmerge);
-      VS(acc_v, SRED(rlop, aty, SLANE(rlop, aty, VG(vacc0_v), VG(vacc1_v))));
+      unsigned m01 = SLANE(rlop, aty, VG(vacc0_v), VG(vacc1_v));
+      unsigned m23 = SLANE(rlop, aty, VG(vacc2_v), VG(vacc3_v));
+      VS(acc_v, SRED(rlop, aty, SLANE(rlop, aty, m01, m23)));
       END_NEXT(hmerge);
 
       BLK(thead); END_JNZ(thead, ULT(VG(i_v), VG(n_v)));
       BLK(exit);  ST_E(out_elem, VG(dst_v), VG(acc_v)); END_RET(exit, I(0));
 
-      /* Dual-accumulator 2*VL scalable vector loop hides FADD/FMA latency. */
-      BLK(vb2);
-      unsigned iv = VG(i_v), bo0 = SHL(iv, I(3)), bo1 = ADD(bo0, VG(v_vb));
-      unsigned b0[DAG_MAX_NODES], b1[DAG_MAX_NODES];
+      /* 4-accumulator 4*VL scalable vector loop hides 4-cycle FMA/FADD latency
+       * across dual SIMD pipelines. Re-emitting SVL(aty) inside vb4 lets
+       * air_specialize_svec + air_optimize constant-fold the 1x/2x/3x/4x byte
+       * strides into immediate displacements (zero stride AirVar reloads). */
+      BLK(vb4);
+      unsigned vb_c  = SHL(SVL(aty), I(3));
+      unsigned vb2_c = SHL(vb_c, I(1));
+      unsigned vb3_c = ADD(vb2_c, vb_c);
+      unsigned vb4_c = SHL(vb_c, I(2));
+      unsigned bo0 = VG(bo_v);
+      unsigned b0[DAG_MAX_NODES], b1[DAG_MAX_NODES], b2[DAG_MAX_NODES], b3[DAG_MAX_NODES];
       if (fuse_fma) {
         (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo0, ptr_v, spl_v, b0);
-        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo1, ptr_v, spl_v, b1);
         VS(vacc0_v, SFMADD(AIR_F64, b0[rn->a], b0[rn->b], VG(vacc0_v)));
+        unsigned bo1 = ADD(bo0, vb_c);
+        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo1, ptr_v, spl_v, b1);
         VS(vacc1_v, SFMADD(AIR_F64, b1[rn->a], b1[rn->b], VG(vacc1_v)));
+        unsigned bo2 = ADD(bo0, vb2_c);
+        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo2, ptr_v, spl_v, b2);
+        VS(vacc2_v, SFMADD(AIR_F64, b2[rn->a], b2[rn->b], VG(vacc2_v)));
+        unsigned bo3 = ADD(bo0, vb3_c);
+        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo3, ptr_v, spl_v, b3);
+        VS(vacc3_v, SFMADD(AIR_F64, b3[rn->a], b3[rn->b], VG(vacc3_v)));
       } else {
         (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, bo0, ptr_v, spl_v, b0);
-        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, bo1, ptr_v, spl_v, b1);
         VS(vacc0_v, SLANE(rlop, aty, VG(vacc0_v), b0[root_id]));
+        unsigned bo1 = ADD(bo0, vb_c);
+        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, bo1, ptr_v, spl_v, b1);
         VS(vacc1_v, SLANE(rlop, aty, VG(vacc1_v), b1[root_id]));
+        unsigned bo2 = ADD(bo0, vb2_c);
+        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, bo2, ptr_v, spl_v, b2);
+        VS(vacc2_v, SLANE(rlop, aty, VG(vacc2_v), b2[root_id]));
+        unsigned bo3 = ADD(bo0, vb3_c);
+        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, bo3, ptr_v, spl_v, b3);
+        VS(vacc3_v, SLANE(rlop, aty, VG(vacc3_v), b3[root_id]));
       }
-      VS(i_v, ADD(iv, VG(v_vl2)));
-      END_JMP(vb2, vh2);
+      VS(bo_v, ADD(bo0, vb4_c));
+      END_JMP(vb4, vh4);
 
       BLK(vb1);
       unsigned iv1 = VG(i_v), bo1s = SHL(iv1, I(3)), b1s[DAG_MAX_NODES];
@@ -1546,7 +1640,7 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       VS(i_v, ADD(it, I(1)));
       END_JMP(tbody, thead);
 
-      PATCH(vh2, vb2); PATCH(vh1, vb1); PATCH(thead, tbody);
+      PATCH(vh4, vb4); PATCH(vh1, vb1); PATCH(thead, tbody);
     } else {
       BLK(ent);
       unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES];
@@ -3899,4 +3993,147 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
     return st;
   }
   return APL_OK;
+}
+
+/* ---- Kernel 9: Portable AIR_SVEC Run-Starts Scanner (`(1,(1↓X)≠¯1↓X)/⍳≢X`) ----
+ * Compares adjacent 64-bit chunks across the host's native vector width
+ * (AVX-512F ZMM 64B = 32xI16 / AVX2 YMM 32B / SSE2 & AArch64 NEON 16B / RV64)
+ * via SCMPM(NE, I64), skipping identical runs in a single branch and scanning
+ * only differing 8-byte words branchlessly with zero target-specific #ifdefs. */
+bool apl_jit_run_starts(AplCtx *ctx, const AplArray *x, AplArray *out,
+                        uint64_t *k_out) {
+  if (!ctx || !ctx->use_jit || !x || !out || !k_out || !x->contiguous || x->count < 2)
+    return false;
+  uint8_t se = x->elem, oe = out->elem;
+  if (se < APL_I8 || se > APL_I64 || oe < APL_I8 || oe > APL_I64)
+    return false;
+
+  uint8_t key[8] = {KERN_RUN_STARTS, se, oe, 0, 0, 0, 0, 0};
+  uint64_t kh = fnv64(key, 3);
+  AplKernelFn fn = NULL;
+  AplKernelEntry *ce = cache_lookup(ctx, key, 3, kh);
+  if (ce) {
+    fn = cache_hit_fn(ctx, ce, x->count);
+  } else {
+    unsigned esz = (unsigned)apl_elem_size(se);
+    unsigned esh = (se == APL_I8) ? 0u : (se == APL_I16) ? 1u : (se == APL_I32) ? 2u : 3u;
+    unsigned osh = (oe == APL_I8) ? 0u : (oe == APL_I16) ? 1u : (oe == APL_I32) ? 2u : 3u;
+    unsigned per8 = 8u / esz;
+
+    AB_BEGIN(5);
+    BLK(ent);
+    unsigned a_dst = ARG(0), a_src = ARG(1), a_n = ARG(3), a_io = ARG(4);
+    unsigned dst_v = VI64(), src_v = VI64(), n_v = VI64(), io_v = VI64();
+    unsigned i_v = VI64(), k_v = VI64(), m_v = VI64();
+    unsigned v_vstep = VI64(), nvec_v = VI64();
+    VS(dst_v, a_dst); VS(src_v, a_src); VS(n_v, a_n); VS(io_v, a_io);
+    unsigned vl8 = SVL(AIR_I64);
+    unsigned vstep = (esh < 3u) ? SHL(vl8, I((int64_t)(3u - esh))) : vl8;
+    VS(v_vstep, vstep);
+    ST_E(oe, a_dst, a_io);
+    VS(k_v, I(1));
+    VS(i_v, I(1));
+    END_JNZ(ent, ULT(vstep, a_n));
+
+    BLK(skip_vec); ab_seal(ab, b_skip_vec, AIR_JMP, 0, 0);
+
+    BLK(vprep);
+    VS(nvec_v, SUB(ADD(VG(n_v), I(1)), VG(v_vstep)));
+    END_NEXT(vprep);
+
+    /* Hot vector compare: 1x SCMPM(NE, I64) checks a full vector width (up to 64B). */
+    BLK(vb);
+    unsigned iv = VG(i_v);
+    unsigned bo = esh ? SHL(iv, I(esh)) : iv;
+    unsigned sptr = VG(src_v);
+    unsigned vprev = SLD(AIR_I64, ADD(sptr, SUB(bo, I(esz))));
+    unsigned vcur  = SLD(AIR_I64, ADD(sptr, bo));
+    unsigned m = SCMPM(AIR_CC_NE, AIR_I64, vprev, vcur);
+    VS(m_v, m);
+    END_JNZ(vb, INE(m, I(0)));
+
+    /* All-equal fast path: advance by full vector step directly back to vb. */
+    BLK(vzero);
+    unsigned iz = ADD(VG(i_v), VG(v_vstep));
+    VS(i_v, iz);
+    END_JNZ(vzero, ULT(iz, VG(nvec_v)));
+    BLK(vzero_end); ab_seal(ab, b_vzero_end, AIR_JMP, 0, 0);
+
+    /* Transition hit: jump straight to each set bit of the 8-bit lane mask via
+     * portable branchless CTZ (lsb = m & -m) and clear with m &= m - 1, so a
+     * single transition per 64B cache line executes exactly 1 iteration. */
+    BLK(vh_word);
+    unsigned mv = VG(m_v);
+    unsigned lsb = BAND(mv, SUB(I(0), mv));
+    unsigned tz = BOR(BOR(SHL(INE(BAND(lsb, I(0xF0)), I(0)), I(2)),
+                          SHL(INE(BAND(lsb, I(0xCC)), I(0)), I(1))),
+                      INE(BAND(lsb, I(0xAA)), I(0)));
+    unsigned w_base = ADD(VG(i_v), (esh < 3u) ? SHL(tz, I((int64_t)(3u - esh))) : tz);
+    unsigned w_dst = VG(dst_v), w_src = VG(src_v), w_io = VG(io_v);
+    if (per8 == 1u) {
+      /* For 64-bit elements, a set bit proves src[w_base] != src[w_base - 1]. */
+      unsigned kv = VG(k_v);
+      ST_E(oe, ADD(w_dst, osh ? SHL(kv, I(osh)) : kv), ADD(w_io, w_base));
+      VS(k_v, ADD(kv, I(1)));
+    } else {
+      for (unsigned j = 0; j < per8; ++j) {
+        unsigned idx_j = j ? ADD(w_base, I(j)) : w_base;
+        unsigned off_j = esh ? SHL(idx_j, I(esh)) : idx_j;
+        unsigned a_j = LD_E(se, ADD(w_src, SUB(off_j, I(esz))));
+        unsigned b_j = LD_E(se, ADD(w_src, off_j));
+        unsigned ne_j = INE(a_j, b_j);
+        unsigned kv = VG(k_v);
+        ST_E(oe, ADD(w_dst, osh ? SHL(kv, I(osh)) : kv), ADD(w_io, idx_j));
+        VS(k_v, ADD(kv, ne_j));
+      }
+    }
+    unsigned m_next = BAND(mv, SUB(mv, I(1)));
+    VS(m_v, m_next);
+    END_JNZ(vh_word, INE(m_next, I(0)));
+
+    BLK(vh_done);
+    unsigned inext = ADD(VG(i_v), VG(v_vstep));
+    VS(i_v, inext);
+    END_JNZ(vh_done, ULT(inext, VG(nvec_v)));
+    BLK(vh_end); ab_seal(ab, b_vh_end, AIR_JMP, 0, 0);
+
+    /* Branchless scalar tail for remaining < vstep elements. */
+    BLK(thead); END_JNZ(thead, ULT(VG(i_v), VG(n_v)));
+    BLK(exit);  END_RET(exit, VG(k_v));
+
+    BLK(tbody);
+    unsigned it = VG(i_v);
+    unsigned toff = esh ? SHL(it, I(esh)) : it;
+    unsigned ts = VG(src_v);
+    unsigned ta = LD_E(se, ADD(ts, SUB(toff, I(esz))));
+    unsigned tb = LD_E(se, ADD(ts, toff));
+    unsigned tne = INE(ta, tb);
+    unsigned tk = VG(k_v);
+    ST_E(oe, ADD(VG(dst_v), osh ? SHL(tk, I(osh)) : tk), ADD(VG(io_v), it));
+    VS(k_v, ADD(tk, tne));
+    VS(i_v, ADD(it, I(1)));
+    END_JMP(tbody, thead);
+
+    PATCH(ent, vprep);
+    PATCH(skip_vec, thead);
+    PATCH(vb, vh_word);
+    PATCH(vzero, vb);
+    PATCH(vzero_end, thead);
+    PATCH(vh_word, vh_word);
+    PATCH(vh_done, vb);
+    PATCH(vh_end, thead);
+    PATCH(thead, tbody);
+
+    fn = compile_and_cache_ex(ctx, ab, key, 3, kh, KERN_RUN_STARTS, x->count);
+    AB_END();
+    if (!fn) return false;
+  }
+
+  const void *src_ptr = x->owner->data + x->origin;
+  int64_t k = fn(out->owner->data, (const void *const *)src_ptr, NULL,
+                 x->count, (uint64_t)(int64_t)ctx->io, 0);
+  *k_out = (uint64_t)k;
+  ctx->stats.jit_runs++;
+  ctx->stats.simd_runs++;
+  return true;
 }
