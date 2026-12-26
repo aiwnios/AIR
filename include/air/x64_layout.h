@@ -4126,9 +4126,35 @@ static inline int x64_try_fold_mem_alu(const AirFunction *f,
   return 1;
 }
 
+/* Keep the original data vector in the paired-multiply kernel instead of
+ * loading it again after extracting the high key dwords. The first version
+ * loans a single unused caller-saved XMM in native SysV AOT functions with
+ * no abstract FP/vector homes at all. The ordinary two-scratch allocation
+ * and its fallback are unchanged; no callee-save or new spill is required.
+ * Check lazily only when a live paired multiply actually reaches emission. */
+static int x64_pair_keep_x_reg(const AirFunction *f, const X64Layout *L) {
+  if (!(f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) ||
+      !(f->x64_select & AIR_X64_SELECT_PAIR_KEEP_X) || AIR_X64_WIN64 ||
+      L->abi.explicit_profile || L->classic_pop || !f->is_aot || f->x64_no_sse ||
+      f->nasms || f->npins || f->ncalls || f->is_vararg ||
+      f->has_setjmp || f->x64_gnu_setjmp || f->ret_f64 || f->sysv_ret_abi)
+    return -1;
+  for (unsigned j = 0; j < f->argc; ++j)
+    if (f->param_f64[j]) return -1;
+  for (unsigned j = 0; j < f->nvars; ++j)
+    if (air_is_xmm_type(f->vars[j].type)) return -1;
+  for (unsigned j = 0; j < f->nv; ++j)
+    if (air_is_xmm_type(f->v[j].type)) return -1;
+  /* No typed SIMD/FP values, incoming XMM arguments, or explicit ABI
+   * clobbers can own this native caller-saved register. */
+  if (x64_xmm_tmp0 == 13 || x64_xmm_tmp1 == 13) return -1;
+  return 13;
+}
+
 static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
                              X64Layout *L, AirOffsets *off, X64Stream *s,
                              int keep_value_offsets) {
+  int pair_keep_x = -2; /* unchecked; -1 means no loan */
   L->remat_off = off;
   if (keep_value_offsets && f->nv > off->vcap) {
     unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
@@ -5590,9 +5616,16 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if(lane==AIR_LANE_PAIR_MUL32){
             x64_pd_op(s,0xef,y,x); /* key = X XOR Y */
             /* PMULUDQ reads only dwords 0 and 2: select key dwords 1 and 3. */
-            x64_pd_op_imm(s,0x70,x,y,0xf5);
-            x64_pd_op(s,0xf4,y,x); /* PMULUDQ low/high dwords, full qword product */
-            x64_movdqu_ldst(s,x,src,0,0); /* no store yet; preserve overlap semantics */
+            if (pair_keep_x == -2) {
+              pair_keep_x = x64_pair_keep_x_reg(f,L);
+              if (pair_keep_x >= 0 && getenv("AIR_CV_TRACE"))
+                fprintf(stderr,"AIR_X64_PAIR_KEEP_X xmm=%d\n",pair_keep_x);
+            }
+            unsigned hi = pair_keep_x >= 0 ? (unsigned)pair_keep_x : x;
+            x64_pd_op_imm(s,0x70,hi,y,0xf5);
+            x64_pd_op(s,0xf4,y,hi); /* PMULUDQ low/high dwords, full qword product */
+            if (hi == x)
+              x64_movdqu_ldst(s,x,src,0,0); /* no store yet; preserve overlap semantics */
           }
           x64_pd_op_imm(s,0x70,x,x,0x4e); /* swap adjacent qwords */
           x64_pd_op(s,0xd4,y,x);

@@ -7,9 +7,10 @@
 #include "air/block_vectorize_counted.h"
 #if defined(__x86_64__) && defined(__linux__)
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
-typedef struct { AirFunction f; AirValue v[128]; AirBlock b[8]; AirVar slots[2]; uint8_t abi[3]; } Fx;
+typedef struct { AirFunction f; AirValue v[128]; AirBlock b[8]; AirVar slots[2]; uint8_t abi[4]; } Fx;
 static unsigned e(Fx *x,AirOp op,AirType type,unsigned a,unsigned b,int aux,uint64_t imm) {
  unsigned i=x->f.nv++;assert(i<128);x->v[i]=(AirValue){.op=op,.type=type,.a=a,.b=b,.aux=aux,.imm=imm};return i;
 }
@@ -59,27 +60,93 @@ static uint64_t next(uint64_t *s){*s^=*s<<13;*s^=*s>>7;*s^=*s<<17;return *s;}
 static void raw_op(void){
  for(unsigned mode=0;mode<2;mode++)for(unsigned aot=0;aot<2;aot++)for(unsigned vex=0;vex<2;vex++){
   if(vex&&!__builtin_cpu_supports("avx"))continue;
-  Fx x;begin(&x,0);x.f.loop_vectorize=0;x.f.is_aot=aot;x.f.use_avx=vex;
-  unsigned d=arg(&x,0),u=arg(&x,1),v=arg(&x,2);
-  unsigned r=e(&x,AIR_V128_LANE_MEM,AIR_U64,d,u,(mode?AIR_LANE_PAIR_MUL32:AIR_LANE_PAIR_ADD64)|AIR_LANE_ACCUMULATE,8);
-  x.v[r].c=v;block(&x,AIR_RET,r,0);assert(air_valid(&x.f));
-  x.v[r].aux&=~AIR_LANE_ACCUMULATE;assert(!air_valid(&x.f));x.v[r].aux|=AIR_LANE_ACCUMULATE;
-  x.v[r].imm=4;assert(!air_valid(&x.f));x.v[r].imm=8;
-  x.v[r].op=AIR_V256_LANE_MEM;assert(!air_valid(&x.f));x.v[r].op=AIR_V128_LANE_MEM;
-  AirMachineCode mc={0};assert(!air_compile_copy(AIR_TARGET_AARCH64,&x.f,&mc));
-  assert(!air_compile_copy(AIR_TARGET_WASM64,&x.f,&mc));
-  x.f.x64_no_sse=1;assert(!air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&mc));x.f.x64_no_sse=0;
-  Fn fn=compile(&x.f,&mc);uint64_t seed=UINT64_C(0xe14b376de9a2c153);
-  for(unsigned k=0;k<1024;k++){
-   unsigned char got[112],want[112];for(unsigned j=0;j<sizeof got;j+=8){uint64_t q=next(&seed);memcpy(got+j,&q,8);}memcpy(want,got,sizeof got);
-   unsigned da=k%24,ua=(k*7)%48,va=(k*13)%72;
-   uint64_t D[2],X[2],Y[2];memcpy(D,want+da,16);memcpy(X,want+ua,16);memcpy(Y,want+va,16);
-   for(unsigned j=0;j<2;j++){uint64_t key=X[j]^Y[j];D[j]+=X[j^1]+(mode?(uint64_t)(uint32_t)key*(key>>32):Y[j]);}
-   memcpy(want+da,D,16);assert(fn(got+da,got+ua,got+va)==(uint64_t)(uintptr_t)(got+da));assert(!memcmp(got,want,sizeof got));
+  AirMachineCode base={0};
+  for(unsigned keep=0;keep<2;keep++){
+   Fx x;begin(&x,0);x.f.loop_vectorize=0;x.f.is_aot=aot;x.f.use_avx=vex;
+   if(keep){x.f.x64_opt_flags=AIR_X64_OPT_AGGRESSIVE_AOT;x.f.x64_select=AIR_X64_SELECT_PAIR_KEEP_X;}
+   unsigned d=arg(&x,0),u=arg(&x,1),v=arg(&x,2);
+   unsigned r=e(&x,AIR_V128_LANE_MEM,AIR_U64,d,u,(mode?AIR_LANE_PAIR_MUL32:AIR_LANE_PAIR_ADD64)|AIR_LANE_ACCUMULATE,8);
+   x.v[r].c=v;block(&x,AIR_RET,r,0);assert(air_valid(&x.f));
+   x.v[r].aux&=~AIR_LANE_ACCUMULATE;assert(!air_valid(&x.f));x.v[r].aux|=AIR_LANE_ACCUMULATE;
+   x.v[r].imm=4;assert(!air_valid(&x.f));x.v[r].imm=8;
+   x.v[r].op=AIR_V256_LANE_MEM;assert(!air_valid(&x.f));x.v[r].op=AIR_V128_LANE_MEM;
+   AirMachineCode mc={0};assert(!air_compile_copy(AIR_TARGET_AARCH64,&x.f,&mc));
+   assert(!air_compile_copy(AIR_TARGET_WASM64,&x.f,&mc));
+   x.f.x64_no_sse=1;assert(!air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&mc));x.f.x64_no_sse=0;
+   Fn fn=compile(&x.f,&mc);uint64_t seed=UINT64_C(0xe14b376de9a2c153);
+   if(!keep){assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&base));assert(base.size==mc.size&&!memcmp(base.bytes,mc.bytes,mc.size));}
+   else if(mode&&aot)assert(mc.size<base.size);
+   else assert(mc.size==base.size&&!memcmp(mc.bytes,base.bytes,mc.size));
+   for(unsigned k=0;k<1024;k++){
+    unsigned char got[112],want[112];for(unsigned j=0;j<sizeof got;j+=8){uint64_t q=next(&seed);memcpy(got+j,&q,8);}memcpy(want,got,sizeof got);
+    /* Independent offsets, with an explicit sweep of adjacent partial
+     * overlap and unaligned boundaries, not one correlated modulo cycle. */
+    unsigned da=(unsigned)(next(&seed)%97),ua=(unsigned)(next(&seed)%97),va=(unsigned)(next(&seed)%97);
+    if(k<128){da=48;ua=48-(k%32)/2+(k%2?16:0);va=48+(k%32)/2-(k%2?16:0);}
+    uint64_t D[2],X[2],Y[2];memcpy(D,want+da,16);memcpy(X,want+ua,16);memcpy(Y,want+va,16);
+    for(unsigned j=0;j<2;j++){uint64_t key=X[j]^Y[j];D[j]+=X[j^1]+(mode?(uint64_t)(uint32_t)key*(key>>32):Y[j]);}
+    memcpy(want+da,D,16);assert(fn(got+da,got+ua,got+va)==(uint64_t)(uintptr_t)(got+da));assert(!memcmp(got,want,sizeof got));
+   }
+   /* The 16-byte source/destination spans touch protected page edges. */
+   long pg=sysconf(_SC_PAGESIZE);assert(pg>=112);
+   unsigned char *guard=mmap(NULL,3*(size_t)pg,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);assert(guard!=MAP_FAILED);
+   assert(!mprotect(guard+pg,(size_t)pg,PROT_READ|PROT_WRITE));
+   for(unsigned k=0;k<8;k++){
+    unsigned char *g=guard+pg+(k&1?(size_t)pg-112:0),want[112];
+    for(unsigned j=0;j<112;j++)g[j]=(uint8_t)next(&seed);memcpy(want,g,112);
+    unsigned da=(k&2)?96:0,ua=(k&4)?96:0,va=(k&2)?1:95;
+    uint64_t D[2],X[2],Y[2];memcpy(D,want+da,16);memcpy(X,want+ua,16);memcpy(Y,want+va,16);
+    for(unsigned j=0;j<2;j++){uint64_t key=X[j]^Y[j];D[j]+=X[j^1]+(mode?(uint64_t)(uint32_t)key*(key>>32):Y[j]);}
+    memcpy(want+da,D,16);assert(fn(g+da,g+ua,g+va)==(uint64_t)(uintptr_t)(g+da));assert(!memcmp(g,want,112));
+   }
+   assert(!munmap(guard,3*(size_t)pg));
+   printf("raw pair mode=%u aot=%u vex=%u keep=%u code=%zu exact=1032\n",mode,aot,vex,keep,mc.size);
+   assert(!munmap((void*)fn,mc.size));air_machine_code_dispose(&mc);
   }
-  printf("raw pair mode=%u aot=%u vex=%u exact=1024\n",mode,aot,vex);
-  assert(!munmap((void*)fn,mc.size));air_machine_code_dispose(&mc);
+  air_machine_code_dispose(&base);
  }
+
+}
+
+/* A live typed FP argument/result makes this deliberately conservative loan
+ * ineligible; verify that opt-in leaves the exact original native bytes. */
+static void keep_x_fp_fallback(void){
+ Fx x;begin(&x,0);x.f.loop_vectorize=0;x.f.is_aot=1;x.f.argc=4;x.f.ret_f64=1;x.abi[3]=1;
+ unsigned d=arg(&x,0),u=arg(&x,1),v=arg(&x,2),fp=e(&x,AIR_ARG,AIR_F64,0,0,0,3);
+ unsigned r=e(&x,AIR_V128_LANE_MEM,AIR_U64,d,u,AIR_LANE_PAIR_MUL32|AIR_LANE_ACCUMULATE,8);x.v[r].c=v;
+ block(&x,AIR_RET,fp,0);assert(air_valid(&x.f));
+ AirMachineCode a={0},b={0};assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&a));
+ x.f.x64_opt_flags=AIR_X64_OPT_AGGRESSIVE_AOT;x.f.x64_select=AIR_X64_SELECT_PAIR_KEEP_X;assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&b));
+ assert(a.size==b.size&&!memcmp(a.bytes,b.bytes,a.size));
+ void *p=mmap(NULL,b.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);assert(p!=MAP_FAILED);
+ memcpy(p,b.bytes,b.size);assert(!mprotect(p,b.size,PROT_READ|PROT_EXEC));
+ double (*fn)(void*,void*,void*,double)=p;
+ for(unsigned i=0;i<128;i++){uint64_t d0[2]={i,i+7},x0[2]={i+2,i+3},y0[2]={i+4,i+9};double z=i*0.25-9;assert(fn(d0,x0,y0,z)==z);assert(d0[0]==i+x0[1]&&d0[1]==i+7+x0[0]);}
+ assert(!munmap(p,b.size));air_machine_code_dispose(&a);air_machine_code_dispose(&b);
+
+}
+/* The return and all formal parameters are integer, but a live FP
+ * intermediate spans the paired operation and must prevent the loan. */
+static void keep_x_scalar_fp_fallback(void){
+ Fx x;begin(&x,0);x.f.loop_vectorize=0;x.f.is_aot=1;
+ unsigned d=arg(&x,0),u=arg(&x,1),v=arg(&x,2);
+ unsigned fp=e(&x,AIR_LOAD,AIR_F64,u,0,8|32,0);
+ unsigned r=e(&x,AIR_V128_LANE_MEM,AIR_U64,d,u,AIR_LANE_PAIR_MUL32|AIR_LANE_ACCUMULATE,8);x.v[r].c=v;
+ unsigned val=e(&x,AIR_FADD,AIR_F64,fp,fp,0,0);
+ e(&x,AIR_STORE,AIR_F64,op(&x,AIR_ADD,d,imm(&x,16)),val,8|32,0);block(&x,AIR_RET,r,0);assert(air_valid(&x.f));
+ AirMachineCode a={0},b={0};assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&a));
+ x.f.x64_opt_flags=AIR_X64_OPT_AGGRESSIVE_AOT;x.f.x64_select=AIR_X64_SELECT_PAIR_KEEP_X;Fn fn=compile(&x.f,&b);
+ assert(a.size==b.size&&!memcmp(a.bytes,b.bytes,a.size));
+ for(unsigned i=0;i<128;i++){
+  uint64_t dd[3]={i,i+7,0},xx[2]={0,i+3},yy[2]={i+4,i+9};double z=i*0.25-9;memcpy(xx,&z,8);
+  uint64_t k0=xx[0]^yy[0],k1=xx[1]^yy[1];
+  assert(fn(dd,xx,yy)==(uint64_t)(uintptr_t)dd);
+  assert(dd[0]==i+xx[1]+(uint64_t)(uint32_t)k0*(k0>>32));
+  assert(dd[1]==i+7+xx[0]+(uint64_t)(uint32_t)k1*(k1>>32));
+  double got;memcpy(&got,dd+2,8);assert(got==z*2);
+ }
+ assert(!munmap((void*)fn,b.size));air_machine_code_dispose(&a);air_machine_code_dispose(&b);
+
 }
 static void run(void){
  for(unsigned aot=0;aot<2;aot++)for(unsigned mul=0;mul<2;mul++)for(unsigned trip=64;trip<=66;trip+=2){
@@ -100,6 +167,6 @@ static void run(void){
 #endif
 int main(void){eligibility();
 #if defined(__x86_64__) && defined(__linux__)
-raw_op();run();
+raw_op();keep_x_fp_fallback();keep_x_scalar_fp_fallback();run();
 #endif
 return 0;}

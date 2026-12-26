@@ -1034,6 +1034,10 @@ int main(int argc,char **argv) {
       defaults|=AIR_X64_SELECT_LABEL_MASK;
       built|=AIR_X64_SELECT_LABEL_MASK;
     }
+    if(cir_options.aggressive_aot) {
+      defaults|=AIR_X64_SELECT_PAIR_KEEP_X;
+      built|=AIR_X64_SELECT_PAIR_KEEP_X;
+    }
     cir_options.x64_select=(uint8_t)((defaults|select_enable)&~select_disable&built);
     if(opt_tier==3 && cir_options.graph_regalloc && cir_options.air_remat &&
        !(select_disable & AIR_X64_SELECT_GRAPH_LEAF_REMAT) && !debug && !cir_options.async_unwind)
