@@ -137,11 +137,15 @@ static void boundary(void) {
  * words needed by the planner on the scheduled function and fail only
  * that calloc in a fresh compilation. The original adapter must then
  * produce the same bytes as if it had been explicitly requested. */
-static size_t fail_words;
+static size_t fail_words, fail_bytes;
 void *__real_calloc(size_t count, size_t size);
 void *__wrap_calloc(size_t count, size_t size) {
   if (fail_words && count == fail_words && size == sizeof(unsigned)) {
     fail_words = 0;
+    return NULL;
+  }
+  if (fail_bytes && count == fail_bytes && size == 1) {
+    fail_bytes = 0;
     return NULL;
   }
   return __real_calloc(count, size);
@@ -805,7 +809,214 @@ static void vector_fallback(void) {
   }
 }
 
+static void loop_loan(unsigned cnt) {
+  AirValue v[2048]; AirBlock b[8]; AirVar slots[64]; AirCrossSource source[64];
+  unsigned n = 0, start, sum, a, t, k, i, nn = 4+cnt;
+  for (unsigned j=0;j<nn;j++) { slots[j]=(AirVar){AIR_U64,16}; source[j]=(AirCrossSource){j+1,j+100,AIR_U64,1,64,1}; }
+#define ADD(OP,A,B,I) (v[n]=V(OP,A,B,I), n++)
+#define GET(S) ADD(VGET,0,0,S)
+#define SET(S,X) ADD(VSET,X,0,S)
+#define IMM(X) ADD(IMM,0,0,X)
+#define BLOCK(ID,EX,RES,TGT) (b[ID]=(AirBlock){.start=start,.end=n,.exit=EX,.result=RES,.target=TGT},start=n)
+  start=0;
+  a=ADD(ARG,0,0,0); SET(0,a); a=ADD(ARG,0,0,1); SET(1,a); a=ADD(ARG,0,0,2); SET(2,a);
+  for(unsigned j=0;j<cnt;j++){a=GET(1);t=IMM(j+3);k=ADD(MUL,a,t,0);SET(4+j,k);}
+  BLOCK(0,AIR_NEXT,0,0);
+  i=GET(0); BLOCK(1,AIR_JNZ,i,3);
+  sum=IMM(0); for(unsigned j=0;j<cnt;j++){a=GET(4+j);sum=ADD(ADD,sum,a,0);}SET(3,sum); a=IMM(17);SET(0,a); BLOCK(2,AIR_JMP,0,4);
+  for(unsigned j=0;j<cnt;j++){a=GET(4+j);t=GET(4+j);k=ADD(MUL,a,t,0);a=GET(4+j);t=GET(0);a=ADD(ADD,a,t,0);t=ADD(ADD,k,a,0);SET(4+j,t);}
+  a=GET(0);t=IMM(1);k=ADD(SUB,a,t,0);SET(0,k);BLOCK(3,AIR_JMP,0,1);
+  BLOCK(4,AIR_NEXT,0,0);
+  i=GET(0);BLOCK(5,AIR_JNZ,i,7);
+  sum=GET(3);BLOCK(6,AIR_RET,sum,0);
+  a=GET(2);t=GET(3);sum=ADD(ADD,a,t,0);a=GET(2);sum=ADD(XOR,sum,a,0);SET(3,sum);
+  a=GET(0);t=IMM(1);k=ADD(SUB,a,t,0);SET(0,k);BLOCK(7,AIR_JMP,0,5);
+  AirFunction f={.is_aot=1,.block=b,.nb=8,.v=v,.nv=n,.vars=slots,.nvars=nn,.argc=3,.param_f64=(uint8_t[]){0,0,0}};
+  assert(air_valid(&f));
+  size_t base_len = 0;
+  uint8_t *base_bytes = NULL;
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    assert(!setenv("AIR_CROSS_SSA_LOOP_LOANS", mode ? "1" : "0", 1));
+    AirCrossRequest r = {.count=nn, .source=source, .allocate=1};
+    AirCross x = {0}; AirCrossLower l = {0};
+    assert(air_cross_build(&x, &f, &r));
+    if (mode == 2) fail_bytes = 2*f.nb + (x.max_id+1);
+    assert(x64_cross_plan(&x,&l));
+    assert(!fail_bytes);
+    assert(!!l.loan_id == (mode == 1));
+    if (mode == 1) {
+      assert(l.loan_pre == 4 && l.loan_members[5] && l.loan_members[7]);
+      assert(!l.loan_members[0] && !l.loan_members[1] && !l.loan_members[2] && !l.loan_members[3] && !l.loan_members[4] && !l.loan_members[6]);
+      assert(x.value[l.loan_id].home && l.regs[x.value[l.loan_id].home-1] < 0 && l.regs[l.loan_home-1]>=0);
+    }
+    assert(air_cross_lower(&x,&l) && air_valid(&l.out));
+    AirAllocation alloc={0}; AirOffsets off={0}; X64Layout layout={0}; X64Stream code={0};
+    assert(air_reserve_values(&l.out,&alloc));
+    for (unsigned k=0;k<l.out.nb;k++) air_liveness_block(&l.out,&alloc,&l.out.block[k]);
+    X64Holes holes={.out=l.live_out,.loan_read=l.loan_read};
+    assert(x64_allocate_mode(&l.out,&alloc,&layout,NULL,0,l.regs,l.nlocations,&holes));
+    assert(x64_verify_allocation(&l.out,&alloc,&layout));
+    assert(x64_generate_mode(&l.out,&alloc,&layout,&off,&code,0));
+    if (!mode) {
+      base_len=code.len; base_bytes=malloc(base_len); assert(base_bytes); memcpy(base_bytes,code.bytes,base_len);
+    } else if (mode == 2) assert(base_len==code.len && !memcmp(base_bytes,code.bytes,base_len));
+    void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(page!=MAP_FAILED); memcpy(page,code.bytes,code.len); assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+    uint64_t (*fn)(uint64_t,uint64_t,uint64_t)=page;
+    for (unsigned ntry=0;ntry<128;ntry++) {
+      uint64_t seed=UINT64_C(0xb516fdce)*ntry+1, in=UINT64_C(0xfaeeffaaaa9213)*ntry;
+      uint64_t expected=0;
+      for(unsigned j=0;j<cnt;j++) {
+        uint64_t a=seed*(j+3);
+        for (unsigned m=ntry;m;m--) a=a*a+a+m;
+        expected+=a;
+      }
+      for(unsigned m=0;m<17;m++) expected=(expected+in)^in;
+      assert(fn(ntry,seed,in)==expected);
+    }
+    assert(!munmap(page,code.len));
+    dispose_code(&code,&holes,&layout,&off,&alloc);
+    air_cross_dispose(&l); air_cross_free(&x);
+  }
+  free(base_bytes);
+  unsetenv("AIR_CROSS_SSA_LOOP_LOANS");
+#undef ADD
+#undef GET
+#undef SET
+#undef IMM
+#undef BLOCK
+}
+
+static __attribute__((noinline)) void loan_clobber_call(void){
+  __asm__ volatile("xor %%r11,%%r11; xor %%r10,%%r10; xor %%r9,%%r9; xor %%r8,%%r8; xor %%rdi,%%rdi; xor %%rsi,%%rsi; xor %%eax,%%eax; xor %%edx,%%edx; xor %%ecx,%%ecx; pxor %%xmm8,%%xmm8" ::: "cc","r11","r10","r8","r9","rdi","rsi","rax","rcx","rdx","xmm8");
+}
+static void loop_loan_phi_call(unsigned cnt, unsigned flags) {
+  AirValue v[2048]; AirBlock b[11]; AirVar slots[64]; AirCrossSource source[64];
+  unsigned n = 0, start, sum, a, t, k, i, nn = 4+cnt;
+  for (unsigned j=0;j<nn;j++) { slots[j]=(AirVar){AIR_U64,16}; source[j]=(AirCrossSource){j+1,j+100,AIR_U64,1,64,1}; }
+#define ADD(OP,A,B,I) (v[n]=V(OP,A,B,I), n++)
+#define GET(S) ADD(VGET,0,0,S)
+#define SET(S,X) ADD(VSET,X,0,S)
+#define IMM(X) ADD(IMM,0,0,X)
+#define BLOCK(ID,EX,RES,TGT) (b[(ID)+3]=(AirBlock){.start=start,.end=n,.exit=EX,.result=RES,.target=(TGT)+3},start=n)
+  AirCall call={0};
+  start=0;
+  a=ADD(ARG,0,0,0);t=IMM(1);k=ADD(AND,a,t,0); b[0]=(AirBlock){.start=start,.end=n,.exit=AIR_JNZ,.result=k,.target=2}; start=n;
+  a=ADD(ARG,0,0,2);t=IMM(11);k=ADD(ADD,a,t,0);SET(2,k); b[1]=(AirBlock){.start=start,.end=n,.exit=AIR_JMP,.target=3};start=n;
+  a=ADD(ARG,0,0,2);t=IMM(23);k=ADD(ADD,a,t,0);SET(2,k); b[2]=(AirBlock){.start=start,.end=n,.exit=AIR_NEXT};start=n;
+  a=ADD(ARG,0,0,0); SET(0,a); a=ADD(ARG,0,0,1); SET(1,a);
+  for(unsigned j=0;j<cnt;j++){a=GET(1);t=IMM(j+3);k=ADD(MUL,a,t,0);SET(4+j,k);}
+  BLOCK(0,AIR_NEXT,0,0);
+  i=GET(0); BLOCK(1,AIR_JNZ,i,3);
+  sum=IMM(0); for(unsigned j=0;j<cnt;j++){a=GET(4+j);sum=ADD(ADD,sum,a,0);}SET(3,sum); a=IMM(17);SET(0,a); BLOCK(2,AIR_JMP,0,4);
+  for(unsigned j=0;j<cnt;j++){a=GET(4+j);t=GET(4+j);k=ADD(MUL,a,t,0);a=GET(4+j);t=GET(0);a=ADD(ADD,a,t,0);t=ADD(ADD,k,a,0);SET(4+j,t);}
+  a=GET(0);t=IMM(1);k=ADD(SUB,a,t,0);SET(0,k);BLOCK(3,AIR_JMP,0,1);
+  BLOCK(4,AIR_NEXT,0,0);
+  i=GET(0);BLOCK(5,AIR_JNZ,i,7);
+  sum=GET(3);BLOCK(6,AIR_RET,sum,0);
+  a=GET(2);t=GET(3);sum=ADD(ADD,a,t,0); k=IMM((uintptr_t)loan_clobber_call); ADD(CALL,k,0,0);a=GET(2);sum=ADD(XOR,sum,a,0);SET(3,sum);
+  a=GET(0);t=IMM(1);k=ADD(SUB,a,t,0);SET(0,k);BLOCK(7,AIR_JMP,0,5);
+  AirFunction f={.is_aot=1,.block=b,.nb=11,.calls=&call,.ncalls=1,.x64_opt_flags=flags,.v=v,.nv=n,.vars=slots,.nvars=nn,.argc=3,.param_f64=(uint8_t[]){0,0,0}};
+  assert(air_valid(&f));
+  size_t base_len = 0;
+  uint8_t *base_bytes = NULL;
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    assert(!setenv("AIR_CROSS_SSA_LOOP_LOANS", mode ? "1" : "0", 1));
+    AirCrossRequest r = {.count=nn, .source=source, .allocate=1};
+    AirCross x = {0}; AirCrossLower l = {0};
+    assert(air_cross_build(&x, &f, &r));
+    if (mode == 2) fail_bytes = 2*f.nb + (x.max_id+1);
+    assert(x64_cross_plan(&x,&l));
+    assert(!fail_bytes);
+    assert(!!l.loan_id == (mode == 1));
+    if (mode == 1) {
+      assert(l.loan_pre==7 && l.loan_members[8] && l.loan_members[10]); assert(x.value[l.loan_id].phi);
+      assert(x.value[l.loan_id].home && l.regs[x.value[l.loan_id].home-1] < 0 && l.regs[l.loan_home-1]>=0);
+    }
+    assert(air_cross_lower(&x,&l) && air_valid(&l.out));
+    AirAllocation alloc={0}; AirOffsets off={0}; X64Layout layout={0}; X64Stream code={0};
+    assert(air_reserve_values(&l.out,&alloc));
+    for (unsigned k=0;k<l.out.nb;k++) air_liveness_block(&l.out,&alloc,&l.out.block[k]);
+    X64Holes holes={.out=l.live_out,.loan_read=l.loan_read};
+    assert(x64_allocate_mode(&l.out,&alloc,&layout,NULL,0,l.regs,l.nlocations,&holes));
+    if(mode==1) {
+      unsigned m=l.loan_read-1; assert(l.loan_read && m+1<l.out.nv);
+      assert(alloc.reg[m]==alloc.var_reg[l.out.v[m+1].imm] && alloc.spill[m]==-1);
+      if(alloc.seg_off) { assert(alloc.seg_off[m+1]-alloc.seg_off[m]==1); assert(alloc.segments[alloc.seg_off[m]].reg==alloc.reg[m]); }
+    }
+    assert(x64_verify_allocation(&l.out,&alloc,&layout));
+    assert(x64_generate_mode(&l.out,&alloc,&layout,&off,&code,0));
+    if (!mode) {
+      base_len=code.len; base_bytes=malloc(base_len); assert(base_bytes); memcpy(base_bytes,code.bytes,base_len);
+    } else if (mode == 2) assert(base_len==code.len && !memcmp(base_bytes,code.bytes,base_len));
+    void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(page!=MAP_FAILED); memcpy(page,code.bytes,code.len); assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+    uint64_t (*fn)(uint64_t,uint64_t,uint64_t)=page;
+    for (unsigned ntry=0;ntry<128;ntry++) {
+      uint64_t seed=UINT64_C(0xb516fdce)*ntry+1, in=UINT64_C(0xfaeeffaaaa9213)*ntry;
+      uint64_t expected=0;
+      for(unsigned j=0;j<cnt;j++) {
+        uint64_t a=seed*(j+3);
+        for (unsigned m=ntry;m;m--) a=a*a+a+m;
+        expected+=a;
+      }
+      for(unsigned m=0;m<17;m++) expected=(expected+in+((ntry&1)?23:11))^(in+((ntry&1)?23:11));
+      assert(fn(ntry,seed,in)==expected);
+    }
+    assert(!munmap(page,code.len));
+    dispose_code(&code,&holes,&layout,&off,&alloc);
+    air_cross_dispose(&l); air_cross_free(&x);
+  }
+  free(base_bytes);
+  unsetenv("AIR_CROSS_SSA_LOOP_LOANS");
+#undef ADD
+#undef GET
+#undef SET
+#undef IMM
+#undef BLOCK
+}
+
+
+/* Regional global allocation leaves the two-instruction preheader in the
+ * local allocator while retaining a segment table for another region. */
+static void loop_loan_region(void) {
+  AirValue v[] = {V(ARG,0,0,0),V(VSET,0,0,0),V(VGET,0,0,0),V(VSET,2,0,1),
+                  V(VGET,0,0,1),V(IMM,0,0,1),V(ADD,4,5,0),V(COPY,6,0,0)};
+  AirBlock b[257] = {{.start=0,.end=2,.exit=AIR_NEXT},
+                    {.start=2,.end=4,.exit=AIR_NEXT},
+                    {.start=4,.end=8,.exit=AIR_RET,.result=7}};
+  for (unsigned i=3;i<257;i++) b[i]=(AirBlock){.start=8,.end=8,.exit=AIR_TRAP};
+  AirVar slots[2]={{AIR_U64,16},{AIR_U64,16}};
+  AirFunction f={.is_aot=1,.block=b,.nb=257,.v=v,.nv=8,.vars=slots,.nvars=2,
+                 .argc=1,.param_f64=(uint8_t[]){0},.x64_opt_flags=AIR_X64_OPT_GLOBAL_REGALLOC};
+  assert(air_valid(&f));
+  AirAllocation a={0}; AirOffsets off={0}; X64Layout layout={0}; X64Stream code={0};
+  int regs[]={-1,12}; unsigned live[257]={0}; live[1]=1u<<12;
+  X64Holes holes={.out=live,.loan_read=3};
+  assert(air_reserve_values(&f,&a));
+  for(unsigned i=0;i<f.nb;i++) air_liveness_block(&f,&a,f.block+i);
+  assert(x64_allocate_mode(&f,&a,&layout,NULL,0,regs,2,&holes));
+  assert(a.seg_off && a.seg_off[3]==a.seg_off[2]);
+  assert(a.reg[2]==12 && a.spill[2]==-1);
+  assert(x64_verify_allocation(&f,&a,&layout));
+  assert(x64_generate_mode(&f,&a,&layout,&off,&code,0));
+  void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page!=MAP_FAILED);memcpy(page,code.bytes,code.len);assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+  uint64_t (*fn)(uint64_t)=page;
+  for(unsigned i=0;i<128;i++){uint64_t x=(uint64_t)i*UINT64_C(0xb792c541);assert(fn(x)==x+1);}
+  assert(!munmap(page,code.len));dispose_code(&code,&holes,&layout,&off,&a);
+}
+
 int main(void) {
+  loop_loan_region();
+  const unsigned loan_alloc_modes[] = {0, AIR_X64_OPT_GLOBAL_REGALLOC, AIR_X64_OPT_GRAPH_REGALLOC};
+  for (unsigned i = 0; i < 3; ++i) {
+    loop_loan_phi_call(12, loan_alloc_modes[i]);
+    loop_loan_phi_call(24, loan_alloc_modes[i]);
+  }
+  loop_loan(6);
+  loop_loan(12);
+  loop_loan(24);
   for (unsigned w = 16; w <= 64; w *= 2) {
     if (w == 32 && !__builtin_cpu_supports("avx2")) continue;
     if (w == 64 && !__builtin_cpu_supports("avx512f")) continue;

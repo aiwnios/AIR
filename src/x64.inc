@@ -169,7 +169,7 @@ static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCod
   for (unsigned b = 0; b < l.out.nb; b++)
     air_liveness_block(&l.out, &a, l.out.block + b);
   if (l.out.ncalls) (void)air_mark_sibling_tail_calls(&l.out);
-  X64Holes holes = {.out = l.live_out, .simd = simd};
+  X64Holes holes = {.out = l.live_out, .simd = simd, .loan_read = l.loan_read};
   if (!x64_codegen_assigned(&l.out, &a, &code, relocs ? &refs : NULL, NULL,
                             l.regs, l.nlocations, &holes)) {
     if (f->x64_opt_stats) *f->x64_opt_stats = stats;

@@ -57,8 +57,9 @@ typedef uint64_t(*Fn)(void*,void*,void*);
 static Fn compile(AirFunction*f,AirMachineCode*m){assert(air_compile_copy(AIR_TARGET_X64_SYSV,f,m)&&m->size);void *p=mmap(NULL,m->size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);assert(p!=MAP_FAILED);memcpy(p,m->bytes,m->size);assert(!mprotect(p,m->size,PROT_READ|PROT_EXEC));return (Fn)p;}
 static uint64_t next(uint64_t *s){*s^=*s<<13;*s^=*s>>7;*s^=*s<<17;return *s;}
 static void raw_op(void){
- for(unsigned mode=0;mode<2;mode++)for(unsigned aot=0;aot<2;aot++){
-  Fx x;begin(&x,0);x.f.loop_vectorize=0;x.f.is_aot=aot;
+ for(unsigned mode=0;mode<2;mode++)for(unsigned aot=0;aot<2;aot++)for(unsigned vex=0;vex<2;vex++){
+  if(vex&&!__builtin_cpu_supports("avx"))continue;
+  Fx x;begin(&x,0);x.f.loop_vectorize=0;x.f.is_aot=aot;x.f.use_avx=vex;
   unsigned d=arg(&x,0),u=arg(&x,1),v=arg(&x,2);
   unsigned r=e(&x,AIR_V128_LANE_MEM,AIR_U64,d,u,(mode?AIR_LANE_PAIR_MUL32:AIR_LANE_PAIR_ADD64)|AIR_LANE_ACCUMULATE,8);
   x.v[r].c=v;block(&x,AIR_RET,r,0);assert(air_valid(&x.f));
@@ -76,7 +77,7 @@ static void raw_op(void){
    for(unsigned j=0;j<2;j++){uint64_t key=X[j]^Y[j];D[j]+=X[j^1]+(mode?(uint64_t)(uint32_t)key*(key>>32):Y[j]);}
    memcpy(want+da,D,16);assert(fn(got+da,got+ua,got+va)==(uint64_t)(uintptr_t)(got+da));assert(!memcmp(got,want,sizeof got));
   }
-  printf("raw pair mode=%u aot=%u exact=1024\n",mode,aot);
+  printf("raw pair mode=%u aot=%u vex=%u exact=1024\n",mode,aot,vex);
   assert(!munmap((void*)fn,mc.size));air_machine_code_dispose(&mc);
  }
 }
