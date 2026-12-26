@@ -1407,7 +1407,10 @@ static void x64_plan_address_modes(const AirFunction *f, AirAllocation *a, X64La
       const AirValue *v = &f->v[id];
       bar_ps[j + 1] = bar_ps[j] + (uint16_t)x64_addr_hard_barrier(v->op);
       call_ps[j + 1] = call_ps[j] + (uint16_t)(v->op == AIR_CALL);
-      if (!a->last[id]) continue;
+      /* A fused ICMP has no materialized result, but SELECT still reads both
+       * of its operands. Count those uses so address formation cannot delete
+       * a value needed later by the fused comparison. */
+      if (!a->last[id] && a->spill[id] != AIR_CMP_SELECT_FUSED) continue;
       if (v->op == AIR_CALL) {
         const AirCall *c = &f->calls[v->aux];
         if (!c->is_short && v->a >= b->start && v->a < b->end)

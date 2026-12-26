@@ -717,6 +717,37 @@ static void *compile_x64_jit(const AirFunction *f, size_t *sz_out) {
 }
 #endif
 
+/* Address-mode formation must not absorb a scaled value whose second use
+ * is an ICMP fused into SELECT (the compare's standalone last[] is zero). */
+static void test_fused_select_address_use_regression(void) {
+#if defined(__linux__) && defined(__x86_64__)
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_I64,.imm=0},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=8},
+    {.op=AIR_MUL,.type=AIR_I64,.a=0,.b=1},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.a=2,.b=0,.aux=AIR_CC_SLT},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=0},
+    {.op=AIR_SELECT,.type=AIR_I64,.a=3,.b=0,.c=4},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=31},
+    {.op=AIR_ADD,.type=AIR_I64,.a=5,.b=6},
+    {.op=AIR_ADD,.type=AIR_I64,.a=7,.b=2},
+  };
+  AirBlock b = {.start=0,.end=AIR_ARRAY_COUNT(v),.exit=AIR_RET,.result=8};
+  uint8_t pf64[1] = {0};
+  AirFunction f = {.v=v,.nv=AIR_ARRAY_COUNT(v),.vcap=AIR_ARRAY_COUNT(v),
+    .block=&b,.nb=1,.bcap=1,.argc=1,.param_f64=pf64,.is_aot=1};
+  assert(air_valid(&f));
+  size_t sz = 0;
+  JitFn4 j = (JitFn4)compile_x64_jit(&f, &sz);
+  int64_t cell = 0;
+  for (int64_t x = -8; x <= 8; ++x) {
+    int64_t expected = 31 + x * 8 + (x < 0 ? x : 0);
+    assert(j(x, 0, &cell, fuzz_vararg_cb) == expected);
+  }
+  assert(munmap((void *)j, sz) == 0);
+#endif
+}
+
 static void test_i32_child_width_regression(void) {
   AirValue v[] = {
     {.op = AIR_ARG, .type = AIR_I32, .imm = 0},
@@ -751,6 +782,7 @@ static unsigned parse_env_u(const char *name, unsigned def) {
 
 int main(void) {
   test_i32_child_width_regression();
+  test_fused_select_address_use_regression();
 
   uint64_t budget_ms = parse_env_u("AIR_SCHED_FUZZ_MS", 2000u);
   unsigned max_iters = parse_env_u("AIR_SCHED_FUZZ_ITERS", 0u);
