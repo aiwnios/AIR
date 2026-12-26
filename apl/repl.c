@@ -166,8 +166,8 @@ static int repl_read_byte(unsigned char *out) {
         vk == VK_LWIN || vk == VK_RWIN || vk == VK_CAPITAL || vk == VK_SCROLL)
       continue;
     if (vk == VK_F1) { wterm_push_str("\x1bOP"); continue; }
-    if (vk == VK_LEFT) { wterm_push_str("\x1b[D"); continue; }
-    if (vk == VK_RIGHT) { wterm_push_str("\x1b[C"); continue; }
+    if (vk == VK_LEFT) { wterm_push_str(ctrl ? "\x1b[1;5D" : "\x1b[D"); continue; }
+    if (vk == VK_RIGHT) { wterm_push_str(ctrl ? "\x1b[1;5C" : "\x1b[C"); continue; }
     if (vk == VK_UP) { wterm_push_str("\x1b[A"); continue; }
     if (vk == VK_DOWN) { wterm_push_str("\x1b[B"); continue; }
     if (vk == VK_HOME) { wterm_push_str("\x1b[H"); continue; }
@@ -199,6 +199,73 @@ static int repl_read_byte(unsigned char *out) {
   return read(STDIN_FILENO, out, 1) == 1 ? 1 : 0;
 }
 #endif
+
+/* Interpret a whole CSI or SS3 key, including unknown parameter lists. A
+ * suffix such as ";5D" must never end up in the APL expression. */
+enum { RK_EOF = -1, RK_IGNORE = 256, RK_LEFT, RK_RIGHT, RK_UP, RK_DOWN,
+       RK_HOME, RK_END, RK_DELETE, RK_WORD_LEFT, RK_WORD_RIGHT, RK_HELP,
+       RK_PASTE, RK_END_PASTE };
+
+static int repl_read_key(int pending) {
+  unsigned char ch;
+  if (pending >= 0) ch = (unsigned char)pending;
+  else if (!repl_read_byte(&ch)) return RK_EOF;
+  while (ch == 27) {
+    if (!repl_read_byte(&ch)) return RK_EOF;
+    if (ch == '?') return RK_HELP;
+    if (ch == 'b' || ch == 'f') return ch == 'b' ? RK_WORD_LEFT : RK_WORD_RIGHT;
+    if (ch != '[' && ch != 'O') continue; /* standalone Escape, keep next key */
+    char params[16];
+    size_t n = 0;
+    bool long_seq = false;
+    while (repl_read_byte(&ch)) {
+      if (ch < 32 || ch >= 127) break; /* a new control key or UTF-8 lead */
+      if (ch < 0x40) {
+        if (n + 1 < sizeof params) params[n++] = (char)ch;
+        else long_seq = true;
+        continue;
+      }
+      if (long_seq || ch > 0x7e) return RK_IGNORE;
+      params[n] = 0;
+      if (!strcmp(params, "1;5") && (ch == 'D' || ch == 'C'))
+        return ch == 'D' ? RK_WORD_LEFT : RK_WORD_RIGHT;
+      if (ch == '~') {
+        if (!strcmp(params,"1") || !strcmp(params,"7")) return RK_HOME;
+        if (!strcmp(params,"4") || !strcmp(params,"8")) return RK_END;
+        if (!strcmp(params,"3")) return RK_DELETE;
+        if (!strcmp(params,"11")) return RK_HELP;
+        if (!strcmp(params,"200")) return RK_PASTE;
+        if (!strcmp(params,"201")) return RK_END_PASTE;
+      }
+      if (n) return RK_IGNORE;
+      switch (ch) {
+      case 'A': return RK_UP; case 'B': return RK_DOWN;
+      case 'C': return RK_RIGHT; case 'D': return RK_LEFT;
+      case 'H': return RK_HOME; case 'F': return RK_END;
+      case 'P': return RK_HELP; default: return RK_IGNORE;
+      }
+    }
+    if (ch >= 32 && ch < 127) return RK_EOF; /* EOF in parameter list */
+  }
+  return ch;
+}
+
+/* Return a complete scalar's bytes, zero for invalid input, or -1 on EOF.
+ * Preserve the first noncontinuation byte as the next input event. */
+static int repl_utf8(unsigned char lead, unsigned char seq[4], int *pending) {
+  if (lead < 0xc2 || lead > 0xf4) return 0;
+  int n = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+  seq[0] = lead;
+  for (int i = 1; i < n; ++i) {
+    unsigned char c;
+    if (!repl_read_byte(&c)) return -1;
+    if ((c & 0xc0) != 0x80) { *pending = c; return 0; }
+    seq[i] = c;
+  }
+  if ((lead == 0xe0 && seq[1] < 0xa0) || (lead == 0xed && seq[1] >= 0xa0) ||
+      (lead == 0xf0 && seq[1] < 0x90) || (lead == 0xf4 && seq[1] >= 0x90)) return 0;
+  return n;
+}
 
 typedef struct {
   const char *glyph;     /* UTF-8 APL glyph */
@@ -367,6 +434,18 @@ static size_t utf8_next_char(const char *buf, size_t len, size_t pos) {
   return pos;
 }
 
+/* Use whitespace-delimited words; never land inside a UTF-8 codepoint. */
+static size_t repl_word_left(const char *buf, size_t cur) {
+  while (cur && buf[cur-1] == ' ') --cur;
+  while (cur && buf[cur-1] != ' ') cur = utf8_prev_char(buf, cur);
+  return cur;
+}
+static size_t repl_word_right(const char *buf, size_t len, size_t cur) {
+  while (cur < len && buf[cur] == ' ') ++cur;
+  while (cur < len && buf[cur] != ' ') cur = utf8_next_char(buf, len, cur);
+  return cur;
+}
+
 static int term_cols(void) {
 #ifdef _WIN32
   CONSOLE_SCREEN_BUFFER_INFO scrn;
@@ -374,12 +453,12 @@ static int term_cols(void) {
       GetConsoleScreenBufferInfo(g_wterm.h_out, &scrn)) {
     /* Use visible viewport (srWindow), not scrollback width (dwSize.X). */
     int w = (int)(scrn.srWindow.Right - scrn.srWindow.Left + 1);
-    if (w >= 40) return w;
+    if (w > 0) return w;
   }
   return 80;
 #else
   struct winsize ws;
-  if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40)
+  if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
     return (int)ws.ws_col;
   return 80;
 #endif
@@ -388,6 +467,18 @@ static int term_cols(void) {
 /* Find the ASCII word or multi-char ASCII operator immediately before `cur`. */
 static size_t active_ascii_token(const char *buf, size_t cur, size_t *tok_start) {
   if (cur == 0) { *tok_start = 0; return 0; }
+  /* Literal text and comment contents are never completion candidates. */
+  bool quoted = false;
+  for (size_t i = 0; i < cur; i++) {
+    if (buf[i] == '\'') {
+      if (quoted && i + 1 < cur && buf[i+1] == '\'') i++;
+      else quoted = !quoted;
+    } else if (!quoted && ((i + 1 < cur && buf[i] == '/' && buf[i+1] == '/') ||
+                           (i + 3 <= cur && !memcmp(buf + i, "⍝", 3)))) {
+      *tok_start = cur; return 0;
+    }
+  }
+  if (quoted) { *tok_start = cur; return 0; }
   /* Check 2-char ASCII operator tokens (`<-`, `<=`, `>=`, `!=`, `**`, `o.`). */
   if (cur >= 2) {
     const char *p = buf + cur - 2;
@@ -493,9 +584,19 @@ static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
                                   size_t len, size_t cur, bool autoconv,
                                   int tab_idx) {
   int cols = term_cols();
-  /* 1. Prompt line: `      <buf>` */
-  fputs("\r\x1b[2K\x1b[36m      \x1b[0m", stdout);
-  fwrite(buf, 1, len, stdout);
+  /* One visible row even for long input. APL glyphs occupy one column
+   * under the editor's existing codepoint width convention. */
+  int indent = cols >= 10 ? 6 : 0;
+  int width = cols - indent - 1;
+  if (width < 1) width = 1;
+  size_t start = cur;
+  for (int i = 0; i < width && start; ++i) start = utf8_prev_char(buf, start);
+  size_t end = start;
+  for (int i = 0; i < width && end < len; ++i) end = utf8_next_char(buf, len, end);
+  fputs("\r\x1b[2K\x1b[36m", stdout);
+  for (int i = 0; i < indent; ++i) putchar(' ');
+  fputs("\x1b[0m", stdout);
+  fwrite(buf + start, 1, end - start, stdout);
 
   /* 2. Status / live fuzzy suggestion bar on the line immediately below. */
   fputs("\r\n\x1b[2K", stdout);
@@ -517,7 +618,7 @@ static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
   const char *right_hint = "Ctrl+? help · Tab→glyph";
   size_t right_vis = utf8_cols(right_hint, strlen(right_hint));
   int budget = cols - (int)right_vis - 3;
-  if (budget < 12) budget = 12;
+  if (budget < 12) { right_hint = ""; right_vis = 0; budget = cols - 1; }
 
   char left_plain[512];
   size_t left_vis = 0;
@@ -531,13 +632,14 @@ static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
                        i ? "  " : "", e->glyph, e->ascii, e->brief);
       if (n <= 0) break;
       size_t ivis = utf8_cols(item, (size_t)n);
-      if ((int)(left_vis + ivis) > budget) {
+      bool brief = (int)(left_vis + ivis) <= budget;
+      if (!brief) {
         /* Try shorter `glyph ascii` form if full description won't fit. */
         n = snprintf(item, sizeof item, "%s%s %s", i ? "  " : "", e->glyph, e->ascii);
         ivis = utf8_cols(item, (size_t)n);
         if ((int)(left_vis + ivis) > budget) break;
       }
-      if ((int)i == sel) {
+      if ((int)i == sel && brief) {
         fputs(i ? "  " : "", stdout);
         fprintf(stdout, "\x1b[1;36m%s\x1b[0m \x1b[33m%s\x1b[0m\x1b[2m(%s)\x1b[0m",
                 e->glyph, e->ascii, e->brief);
@@ -587,13 +689,45 @@ static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
   }
 
   /* Move cursor back up to the prompt line at exact visual column `6 + cur_cols`. */
-  size_t ccol = 6 + utf8_cols(buf, cur);
-  fprintf(stdout, "\x1b[1A\r\x1b[%zuC", ccol);
+  size_t ccol = (size_t)indent + utf8_cols(buf + start, cur - start);
+  fputs("\x1b[1A\r", stdout);
+  if (ccol) fprintf(stdout, "\x1b[%zuC", ccol);
   fflush(stdout);
 }
 
 #define REPL_HIST_MAX 128
 #define REPL_LINE_CAP 4096
+
+/* Bracketed paste inserts literal text, never submits a line or invokes a
+ * shortcut. Keep it atomic: an oversized paste leaves the draft unchanged. */
+static int repl_paste(char *buf, size_t *len, size_t *cur) {
+  char paste[REPL_LINE_CAP];
+  size_t n = 0, room = REPL_LINE_CAP - 1 - *len;
+  bool reject = false, cr = false;
+  int pending = -1;
+  for (;;) {
+    int ch = repl_read_key(pending);
+    pending = -1;
+    if (ch == RK_EOF) return 0;
+    if (ch == RK_END_PASTE) break;
+    unsigned char seq[4];
+    int k = 1;
+    if (ch == '\n' && cr) { cr = false; continue; }
+    cr = ch == '\r';
+    if (ch == '\n' || ch == '\r' || ch == '\t') seq[0] = ' ';
+    else if (ch >= 32 && ch < 127) seq[0] = (unsigned char)ch;
+    else if (ch >= 0xc2 && ch <= 0xf4) {
+      k = repl_utf8((unsigned char)ch, seq, &pending);
+      if (k < 0) return 0;
+    } else continue;
+    if ((size_t)k > room - n) reject = true;
+    if (!reject) { memcpy(paste + n, seq, (size_t)k); n += (size_t)k; }
+  }
+  if (reject) { putchar('\a'); return 1; }
+  memmove(buf + *cur + n, buf + *cur, *len - *cur + 1);
+  memcpy(buf + *cur, paste, n); *cur += n; *len += n;
+  return 1;
+}
 
 int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
 #ifdef _WIN32
@@ -652,30 +786,28 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
     size_t len = 0, cur = 0;
     buf[0] = 0;
     int hist_pos = (int)hist_len;
+    char draft[REPL_LINE_CAP];
+    size_t draft_len = 0, draft_cur = 0;
     int tab_idx = -1;
 
 #ifdef _WIN32
     wterm_set_raw(1);
 #else
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw_tio);
+    tcsetattr(STDIN_FILENO, TCSANOW, &raw_tio);
 #endif
+    fputs("\x1b[?2004h", stdout);
     render_prompt_and_bar(ctx, buf, len, cur, autoconv, tab_idx);
 
     bool eof = false;
     bool submit = false;
     int pending_ch = -1;
     while (!eof && !submit) {
-      unsigned char ch = 0;
-      if (pending_ch >= 0) {
-        ch = (unsigned char)pending_ch;
-        pending_ch = -1;
-      } else if (!repl_read_byte(&ch)) {
-        eof = true;
-        break;
-      }
+      int ch = repl_read_key(pending_ch);
+      pending_ch = -1;
+      if (ch == RK_EOF) { eof = true; break; }
 
-      if (ch == 4) { /* Ctrl+D */
-        if (len == 0) { eof = true; break; }
+      if (ch == 4 || ch == RK_DELETE) { /* Ctrl+D or Delete */
+        if (ch == 4 && len == 0) { eof = true; break; }
         if (cur < len) {
           size_t nxt = utf8_next_char(buf, len, cur);
           memmove(buf + cur, buf + nxt, len - nxt + 1);
@@ -683,11 +815,11 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
         }
         tab_idx = -1;
       } else if (ch == 3) { /* Ctrl+C: clear current line */
-        len = 0; cur = 0; buf[0] = 0; tab_idx = -1;
+        len = 0; cur = 0; buf[0] = 0; tab_idx = -1; hist_pos = (int)hist_len;
       } else if (ch == 13 || ch == 10) { /* Enter */
         submit = true;
         break;
-      } else if (ch == 31) { /* Ctrl+? (POSIX Ctrl+_/Ctrl+? = 0x1F) */
+      } else if (ch == 31 || ch == RK_HELP) { /* Ctrl+? (POSIX Ctrl+_/Ctrl+? = 0x1F) */
         repl_show_refcard();
       } else if (ch == 9) { /* Tab: convert ASCII token to top fuzzy/prefix APL glyph */
         size_t ts = 0;
@@ -737,9 +869,9 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
           cur = prev;
         }
         tab_idx = -1;
-      } else if (ch == 1) { /* Ctrl+A Home */
+      } else if (ch == 1 || ch == RK_HOME) { /* Ctrl+A Home */
         cur = 0;
-      } else if (ch == 5) { /* Ctrl+E End */
+      } else if (ch == 5 || ch == RK_END) { /* Ctrl+E End */
         cur = len;
       } else if (ch == 11) { /* Ctrl+K kill to end */
         buf[cur] = 0; len = cur;
@@ -748,56 +880,32 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
         len -= cur; cur = 0;
       } else if (ch == 12) { /* Ctrl+L clear screen */
         fputs("\x1b[2J\x1b[H", stdout);
-      } else if (ch == 27) { /* Escape sequence (arrows, F1, Alt+?) */
-        unsigned char s1 = 0;
-        if (repl_read_byte(&s1)) {
-          if (s1 == '?') { /* Alt+? -> refcard */
-            repl_show_refcard();
-          } else if (s1 == 'O') {
-            unsigned char s2 = 0;
-            if (repl_read_byte(&s2) && s2 == 'P') /* F1 */
-              repl_show_refcard();
-          } else if (s1 == '[') {
-            unsigned char s2 = 0;
-            if (repl_read_byte(&s2)) {
-              if (s2 == 'D') { /* Left */
-                cur = utf8_prev_char(buf, cur);
-              } else if (s2 == 'C') { /* Right */
-                cur = utf8_next_char(buf, len, cur);
-              } else if (s2 == 'A') { /* Up history */
-                if (hist_pos > 0) {
-                  hist_pos--;
-                  len = strlen(hist[hist_pos]);
-                  memcpy(buf, hist[hist_pos], len + 1);
-                  cur = len;
-                }
-              } else if (s2 == 'B') { /* Down history */
-                if (hist_pos + 1 < (int)hist_len) {
-                  hist_pos++;
-                  len = strlen(hist[hist_pos]);
-                  memcpy(buf, hist[hist_pos], len + 1);
-                  cur = len;
-                } else {
-                  hist_pos = (int)hist_len;
-                  len = 0; cur = 0; buf[0] = 0;
-                }
-              } else if (s2 == 'H') {
-                cur = 0;
-              } else if (s2 == 'F') {
-                cur = len;
-              } else if (s2 == '3') { /* Delete `\x1b[3~` */
-                unsigned char tilde = 0;
-                (void)repl_read_byte(&tilde);
-                if (cur < len) {
-                  size_t nxt = utf8_next_char(buf, len, cur);
-                  memmove(buf + cur, buf + nxt, len - nxt + 1);
-                  len -= (nxt - cur);
-                }
-              }
-            }
+      } else if (ch == RK_LEFT || ch == 2) {
+        cur = utf8_prev_char(buf, cur);
+      } else if (ch == RK_RIGHT || ch == 6) {
+        cur = utf8_next_char(buf, len, cur);
+      } else if (ch == RK_WORD_LEFT || ch == RK_WORD_RIGHT || ch == 23) {
+        size_t next = ch == RK_WORD_RIGHT ? repl_word_right(buf, len, cur) : repl_word_left(buf, cur);
+        if (ch == 23) { memmove(buf + next, buf + cur, len - cur + 1); len -= cur - next; }
+        cur = next;
+      } else if (ch == RK_UP || ch == 16) {
+        if (hist_pos > 0) {
+          if (hist_pos == (int)hist_len) {
+            memcpy(draft, buf, len + 1); draft_len = len; draft_cur = cur;
+          }
+          --hist_pos;
+          len = strlen(hist[hist_pos]); memcpy(buf, hist[hist_pos], len + 1); cur = len;
+        }
+      } else if (ch == RK_DOWN || ch == 14) {
+        if (hist_pos < (int)hist_len) {
+          if (++hist_pos == (int)hist_len) {
+            memcpy(buf, draft, draft_len + 1); len = draft_len; cur = draft_cur;
+          } else {
+            len = strlen(hist[hist_pos]); memcpy(buf, hist[hist_pos], len + 1); cur = len;
           }
         }
-        tab_idx = -1;
+      } else if (ch == RK_PASTE) {
+        if (!repl_paste(buf, &len, &cur)) { eof = true; break; }
       } else if (ch >= 32 && ch < 127) {
         if (len + 2 < sizeof buf) {
           memmove(buf + cur + 1, buf + cur, len - cur + 1);
@@ -807,27 +915,14 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
         }
         tab_idx = -1;
       } else if (ch >= 0xC2 && ch <= 0xF4) {
-        /* Validate UTF-8 continuation bytes so a truncated/corrupt lead byte
-         * never swallows a following control byte (\r, Ctrl+C, Ctrl+D, ESC). */
-        unsigned char seq[4] = {ch, 0, 0, 0};
-        size_t slen = (ch < 0xE0) ? 2 : (ch < 0xF0) ? 3 : 4;
-        bool valid = true;
-        for (size_t k = 1; k < slen; ++k) {
-          unsigned char b = 0;
-          if (!repl_read_byte(&b)) { valid = false; eof = true; break; }
-          if ((b & 0xC0u) != 0x80u) {
-            pending_ch = (int)b;
-            valid = false;
-            break;
-          }
-          seq[k] = b;
-        }
-        if (eof) break;
-        if (valid && len + slen + 1 < sizeof buf) {
+        unsigned char seq[4];
+        int n = repl_utf8((unsigned char)ch, seq, &pending_ch);
+        if (n < 0) { eof = true; break; }
+        size_t slen = (size_t)n;
+        if (slen && len + slen < sizeof buf) {
           memmove(buf + cur + slen, buf + cur, len - cur + 1);
           memcpy(buf + cur, seq, slen);
-          len += slen;
-          cur += slen;
+          len += slen; cur += slen;
         }
         tab_idx = -1;
       }
@@ -835,6 +930,7 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
       render_prompt_and_bar(ctx, buf, len, cur, autoconv, tab_idx);
     }
 
+    fputs("\x1b[?2004l", stdout);
     /* Clear the suggestion bar below the prompt and restore cooked TTY mode. */
     fputs("\r\n\x1b[2K\x1b[1A\r\x1b[2K", stdout);
     if (!eof) {
@@ -846,7 +942,7 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
 #ifdef _WIN32
     wterm_set_raw(0);
 #else
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_tio);
+    tcsetattr(STDIN_FILENO, TCSANOW, &orig_tio);
 #endif
 
     if (eof) { fputc('\n', stdout); break; }
@@ -864,12 +960,13 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
 
     /* Push to flat history ring buffer. */
     if (hist_len == 0 || strcmp(hist[hist_len - 1], buf) != 0) {
-      if (hist_len == REPL_HIST_MAX) {
+      char *saved = strdup(buf);
+      if (saved && hist_len == REPL_HIST_MAX) {
         free(hist[0]);
         memmove(&hist[0], &hist[1], (REPL_HIST_MAX - 1) * sizeof(char *));
         hist_len--;
       }
-      hist[hist_len++] = strdup(buf);
+      if (saved) hist[hist_len++] = saved;
     }
 
     (void)exec_line(ctx, buf, true);

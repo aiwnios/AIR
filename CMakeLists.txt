@@ -2054,6 +2054,10 @@ if(AIR_BUILD_TESTS)
            "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/frontend_semantics.apltest"
            "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/structural_axes.apltest")
   if(Python3_Interpreter_FOUND)
+    if(UNIX)
+      add_test(NAME air_apl_repl_pty COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/repl_pty.py" "$<TARGET_FILE:airpl>")
+    endif()
     add_test(NAME air_apl_frontend_effect_trace
       COMMAND "${Python3_EXECUTABLE}"
               "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/frontend_effect_trace.py"
