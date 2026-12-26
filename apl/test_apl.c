@@ -309,6 +309,94 @@ static void test_f64_magnitude_cache(void) {
   apl_ctx_dispose(&ctx);
 }
 
+/* Check observable fold bits and the selected implementation in the same
+ * warm context; a cached native kernel is not an input certificate. */
+static void check_grid_result(AplCtx *ctx, const char *expr, double expected, bool vector) {
+  AplArray res; bool hv = false;
+  uint64_t before = ctx->stats.simd_runs;
+  assert(apl_eval_line(ctx, expr, &res, &hv) == APL_OK && hv && res.rank == 0);
+  assert(res.elem == APL_F64);
+  double got = apl_read_f64_at(&res, res.origin);
+  if (memcmp(&got, &expected, sizeof got) || (ctx->stats.simd_runs > before) != vector) {
+    fprintf(stderr, "grid %s got=%a expected=%a SIMD=%d expected=%d\n", expr, got,
+            expected, ctx->stats.simd_runs > before, vector);
+    exit(1);
+  }
+  apl_release(&res);
+}
+
+static void test_exact_sum_grid(void) {
+  AplCtx ctx; apl_ctx_init(&ctx);
+  ctx.dyalog_vector_fold = true; ctx.force_jit = true; ctx.use_idioms = false;
+  uint64_t ext[] = {96};
+  AplArray a, b;
+  assert(apl_alloc(&ctx, APL_F64, 1, ext, &a) == APL_OK);
+  assert(apl_alloc(&ctx, APL_F64, 1, ext, &b) == APL_OK);
+  assert(apl_bind_array(&ctx, "V", &a) == APL_OK);
+  assert(apl_bind_array(&ctx, "W", &b) == APL_OK);
+  double dot=0, sum=0;
+  for (int i=0; i<96; ++i) {
+    PTR_F64(&a)[i] = i-31.75; PTR_F64(&b)[i] = 0.125*(i+1);
+    sum+=PTR_F64(&a)[i]; dot+=PTR_F64(&a)[i]*PTR_F64(&b)[i];
+  }
+  check_grid_result(&ctx, "+/V", sum, true);
+  check_grid_result(&ctx, "+/V×W", dot, true);
+  check_grid_result(&ctx, "+/V+W", sum+0.125*96*97/2, true);
+  assert(a.owner->flags & APL_FL_GRID);
+  AplArray view=a; view.origin+=8*16; view.extent[0]=view.count=32;
+  assert(apl_bind_array(&ctx,"Slice",&view)==APL_OK);
+  check_grid_result(&ctx,"+/Slice",32*(-31.75+16+15.5),true);
+
+  /* Full, previously cacheable owner now holds values that cannot be
+   * reassociated. All writes below use the ordinary checked element copy. */
+  const double trials[][3] = {{1e100,-1e100,1}, {0x1p52,1,-0x1p52}, {0x1p52,1,1},
+                              {DBL_MAX*0.5,-DBL_MAX*0.5,0},
+                              {-0.0,-0.0,-0.0},
+                              {DBL_TRUE_MIN,DBL_TRUE_MIN,DBL_TRUE_MIN}};
+  for (size_t t=0; t<sizeof trials / sizeof trials[0]; ++t) {
+    double expected=trials[t][0];
+    for (unsigned i=0; i<96; ++i) {
+      AplArray v; assert(apl_scalar_f64(&ctx,trials[t][i%3],&v)==APL_OK);
+      apl_copy_at(&a,i,&v,v.origin); apl_release(&v);
+      if (i) expected+=trials[t][i%3];
+    }
+    assert(!(a.owner->flags & APL_FL_GRID));
+    check_grid_result(&ctx,"+/V",expected,false);
+  }
+  /* A large conservative difference bound makes its squared sum exceed
+   * the static cap, but the actual nonnegative reduction stays below it. */
+  for (unsigned i=0; i<96; ++i) {
+    AplArray x, y; double value = 1048576 + 0.25*i;
+    assert(apl_scalar_f64(&ctx,value,&x)==APL_OK);
+    assert(apl_scalar_f64(&ctx,value-0.125,&y)==APL_OK);
+    apl_copy_at(&a,i,&x,x.origin); apl_copy_at(&b,i,&y,y.origin);
+    apl_release(&x); apl_release(&y);
+  }
+  check_grid_result(&ctx,"+/(V-W)×(V-W)",1.5,true);
+  /* Individually admissible normal grids must not authenticate a mapped
+   * subnormal; products by zero with negative inputs can generate -0. */
+  for (unsigned t=0; t<2; ++t) {
+    AplArray x,y;
+    assert(apl_scalar_f64(&ctx,t ? -1.0 : 0x1p-600,&x)==APL_OK);
+    assert(apl_scalar_f64(&ctx,t ? 0.0 : 0x1p-423,&y)==APL_OK);
+    for (unsigned i=0; i<96; ++i) { apl_copy_at(&a,i,&x,x.origin); apl_copy_at(&b,i,&y,y.origin); }
+    apl_release(&x); apl_release(&y);
+    check_grid_result(&ctx,"+/V×W",t ? -0.0 : 96.0*0x1p-1023,false);
+  }
+  /* Fresh ownership (both allocation paths) clears the grid, even if the
+   * payload allocation is reused at the same address. */
+  apl_release(&a); apl_release(&b);
+  AplArray block, reused; assert(apl_alloc(&ctx,APL_F64,1,ext,&block)==APL_OK);
+  block.owner->flags |= APL_FL_GRID; block.owner->f64_grid = 42;
+  AplBuf *old = block.owner;
+  assert(apl_alloc_reuse(&ctx,APL_F64,1,ext,&block,&reused)==APL_OK && reused.owner==old);
+  assert(!(reused.owner->flags & APL_FL_GRID));
+  reused.owner->flags |= APL_FL_GRID; apl_release(&reused);
+  assert(apl_alloc(&ctx,APL_F64,1,ext,&block)==APL_OK);
+  assert(!(block.owner->flags & APL_FL_GRID)); apl_release(&block);
+  apl_ctx_dispose(&ctx);
+}
+
 /* Keep the same topology prefix and node count but change the last unary
  * primitive. The old 96-byte serializer silently omitted this node. */
 static void test_complete_dag_key(void) {
@@ -414,6 +502,7 @@ static void test_default_vector_order(void) {
 
 int main(int argc, char **argv) {
   test_f64_magnitude_cache();
+  test_exact_sum_grid();
   test_complete_dag_key();
   test_default_vector_order();
   AplCtx ref, jit;

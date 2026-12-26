@@ -104,7 +104,10 @@ typedef struct AplBuf {
   AplCtx *pool_ctx;    /* owning context pool (NULL if detached/unpooled) */
   size_t cap_bytes;
   uint64_t nelems;     /* initialized elements (used by BIG/BIGF/BOX release) */
-  int64_t lo;
+  union {
+    int64_t lo;       /* integer range lower bound */
+    uint64_t f64_grid; /* cached normalized grid, meaningful only with APL_FL_GRID */
+  };
   union {
     int64_t hi; /* only meaningful for integer range_known */
     /* Only valid for F64 with APL_FL_F64_BOUND and !range_known.

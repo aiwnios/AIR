@@ -38,6 +38,7 @@
 #include "air/cross_source.h"
 #include "air/tier.h"
 #include <float.h>
+#include <fenv.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1567,6 +1568,136 @@ static unsigned ab_emit_reduce_step(AirBuilder *ab, uint8_t rprim, uint8_t out_e
        : SELI(IC(rprim == APL_P_MIN ? AIR_CC_SLT : AIR_CC_SGT, lhs, rhs), lhs, rhs);
 }
 
+/* A value in Grid is an integer times 2^q, with absolute integer units <= m.
+ * Bound *all* mapped values and *all* partial sums, not merely the answer.
+ * Refuse subnormal intermediates and signed-zero ambiguity. A failed trial
+ * only selects the normal ordered implementation, never an approximate one. */
+#define GRID_MAX ((UINT64_C(1) << 53) - 1)
+typedef struct { uint64_t m; int q; bool neg, zero; } SumGrid;
+
+static bool grid_fits(SumGrid g) {
+  return g.m <= GRID_MAX && g.q >= -1022 && g.q <= 1023 &&
+         (!g.m || g.q + 63 - (int)__builtin_clzll(g.m) <= 1023);
+}
+
+static bool grid_leaf(const AplArray *a, SumGrid *g) {
+  if (!a->owner || !a->count) return false;
+  if (IS_INT(a->elem) && a->count == 1) {
+    int64_t x = apl_read_i64_at(a, a->origin);
+    *g = (SumGrid){i64_magnitude(x), 0, x < 0, x == 0};
+    return grid_fits(*g);
+  }
+  if (a->elem != APL_F64 || a->owner->elem != APL_F64 || !a->contiguous ||
+      a->owner->range_known || sizeof(double) != sizeof(uint64_t)) return false;
+  AplBuf *b = a->owner;
+  if (b->flags & APL_FL_GRID) {
+    if (!b->f64_grid) return false;
+    *g = (SumGrid){b->f64_grid & GRID_MAX, (int)(b->f64_grid >> 53) - 1023,
+                   !!(b->flags & APL_FL_GRID_NEG), !!(b->flags & APL_FL_GRID_ZERO)};
+    return true;
+  }
+  /* A subview can use the owner's conservative certificate. Never cache a
+   * subview's facts as global, or scan outside the initialized logical view. */
+  bool full = a->origin == 0 && a->count == b->nelems;
+  if (!full && a->count != 1) return false;
+  uint64_t max_bits = 0;
+  int grid = 1023;
+  bool neg = false, zero = false, ok = true;
+  const uint8_t *p = b->data + a->origin;
+  for (uint64_t i = 0; i < a->count; i++) {
+    uint64_t bits;
+    memcpy(&bits, p + 8*i, 8);
+    uint64_t mag = bits & UINT64_C(0x7fffffffffffffff);
+    if (!mag) {
+      if (bits) { ok = false; break; } /* negative zero */
+      zero = true; continue;
+    }
+    int biased = (int)(mag >> 52);
+    if (!biased || biased == 2047) { ok = false; break; }
+    uint64_t mant = (mag & (UINT64_C(0xfffffffffffff))) | (UINT64_C(1) << 52);
+    int q = biased - 1075 + (int)__builtin_ctzll(mant);
+    if (q < grid) grid = q;
+    if (mag > max_bits) max_bits = mag;
+    if (grid < -1022 || (int)(max_bits >> 52) - 1023 - grid >= 53) {
+      ok = false; break;
+    }
+    neg |= bits >> 63;
+  }
+  uint64_t m = 0;
+  if (ok && max_bits) {
+    uint64_t mant = (max_bits & UINT64_C(0xfffffffffffff)) | (UINT64_C(1) << 52);
+    /* The early bit-width check guarantees shift is in [0,52]. */
+    m = mant >> (grid - ((int)(max_bits >> 52) - 1075));
+  }
+  if (!max_bits) grid = 0;
+  if (full) {
+    b->f64_grid = ok ? (((uint64_t)(grid + 1023) << 53) | m) : 0;
+    b->flags |= APL_FL_GRID;
+    if (neg) b->flags |= APL_FL_GRID_NEG;
+    if (zero) b->flags |= APL_FL_GRID_ZERO;
+  }
+  *g = (SumGrid){m, grid, neg, zero};
+  return ok;
+}
+
+static bool grid_add_bound(SumGrid a, SumGrid b, SumGrid *g) {
+  if (!a.m) { *g=b; return true; }
+  if (!b.m) { *g=a; return true; }
+  if (a.q < b.q) { SumGrid tmp=a; a=b; b=tmp; }
+  unsigned shift = (unsigned)(a.q - b.q);
+  if (shift >= 53 || a.m > ((GRID_MAX - b.m) >> shift)) return false;
+  g->m=(a.m << shift) + b.m; g->q=b.q;
+  return true;
+}
+
+static bool dag_sum_grid(const AplDag *d, int root, double *post_limit) {
+  *post_limit = 0.0;
+#if FLT_RADIX == 2 && DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 && !defined(__FAST_MATH__)
+  if (d->count < 32 || !dag_can_vec(d, root) || fegetround() != FE_TONEAREST) return false;
+  SumGrid gs[DAG_MAX_NODES];
+  for (int i=0; i<=root; ++i) {
+    const DagNode *n=&d->nodes[i];
+    SumGrid *v=&gs[i];
+    if (n->kind == D_LEAF) {
+      if (!grid_leaf(&d->leaves[n->leaf_idx].arr, v)) return false;
+    } else if (n->kind == D_MONAD && n->prim == APL_P_ADD) {
+      *v=gs[n->a];
+    } else if (n->kind == D_DYAD) {
+      SumGrid a=gs[n->a], b=gs[n->b];
+      if (n->prim == APL_P_ADD || n->prim == APL_P_SUB) {
+        if (!grid_add_bound(a,b,v)) return false;
+        v->neg=a.neg || (n->prim == APL_P_SUB ? b.m!=0 : b.neg);
+        v->zero=true; /* cancellation possible; in round-to-nearest it yields +0 */
+      } else if (n->prim == APL_P_MUL) {
+        if (n->a != n->b && ((a.neg && b.zero) || (b.neg && a.zero))) return false;
+        if (a.m && b.m > GRID_MAX / a.m) return false;
+        *v=(SumGrid){a.m*b.m, a.q+b.q, n->a!=n->b && (a.neg||b.neg), a.zero||b.zero};
+      } else return false;
+      if (!grid_fits(*v)) return false;
+    } else return false;
+  }
+  SumGrid g=gs[root];
+  if (!g.m || d->count <= GRID_MAX/g.m) {
+    g.m *= d->count;
+    return grid_fits(g);
+  }
+  /* For nonnegative terms a provisional result strictly below 2^53 grid
+   * units is also a complete certificate. Every subtotal is monotone: once
+   * a partial computation reaches that exact cutoff, no further nonnegative
+   * addition or correctly rounded merge can return below it. Therefore all
+   * intermediate sums of an accepted result were representable, including
+   * every left-fold prefix. Keep a factor-of-two margin against FP overflow
+   * even in a rejected trial. Never publish an uncertified native result. */
+  int top = g.q + 63 - (int)__builtin_clzll(g.m);
+  int count_bits = 64 - (int)__builtin_clzll(d->count - 1);
+  if (g.neg || g.q + 53 > 1023 || top + count_bits > 1021) return false;
+  *post_limit = ldexp(1.0, g.q + 53);
+  return true;
+#else
+  (void)d; (void)root; return false;
+#endif
+}
+
 static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
                                 int root_id, AplArray *out, bool *handled) {
   if (!d->has_domain || d->rank != 1 || d->count < 2) return APL_OK;
@@ -1590,14 +1721,17 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
                  (rprim == APL_P_ADD || rprim == APL_P_MUL);
   bool forward = (!ctx->strict_fp_fold || out_elem == APL_I64) && rprim != APL_P_SUB;
   int rlop = prim_to_vec_dyad_op(rprim, out_elem);
-  bool use_vec = !ordered && forward && rlop >= 0 && d->count >= 4 && dag_can_vec(d, root_id);
+  double post_limit = 0.0;
+  bool exact_sum = ordered && rprim == APL_P_ADD && dag_sum_grid(d, root_id, &post_limit);
+select_fold_kernel: ;
+  bool use_vec = (!ordered || exact_sum) && forward && rlop >= 0 && d->count >= 4 && dag_can_vec(d, root_id);
   /* Small pointwise maps on contiguous F64 operands can share one byte offset
    * across all leaves, including a scalar broadcast. Never use packed offsets
    * on general views. Cap unrolling to keep native code size under control. */
-  bool ordered_packed = ordered && d->nnodes <= 8 && d->nleaves <= 4 && dag_can_vec(d, root_id);
+  bool ordered_packed = ordered && !exact_sum && d->nnodes <= 8 && d->nleaves <= 4 && dag_can_vec(d, root_id);
   bool root_mul = rn->kind == D_DYAD && rn->prim == APL_P_MUL &&
       root_id == (int)(d->nnodes - 1);
-  bool allow_fma = use_vec && !ctx->strict_fp_fold && out_elem == APL_F64 &&
+  bool allow_fma = use_vec && !ordered && !ctx->strict_fp_fold && out_elem == APL_F64 &&
       ((rprim == APL_P_ADD && root_mul) || dag_has_fma_candidate(d)) &&
       (ctx->fast_math || dag_proves_finite(d));
   bool fuse_fma = allow_fma && rprim == APL_P_ADD && root_mul;
@@ -1798,6 +1932,12 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   int64_t strides[DAG_MAX_LEAVES];
   prepare_leaf_args(d, ptrs, strides);
   (void)fn(out->owner->data, ptrs, strides, d->count, 0, 0);
+  if (post_limit && !(PTR_F64(out)[0] < post_limit)) {
+    apl_release(out);
+    post_limit = 0.0;
+    exact_sum = false;
+    goto select_fold_kernel; /* Same DAG, ordered scalar code/key, at most once. */
+  }
   if (!ctx->fast_math && !verify_f64_array_finite(out)) {
     apl_release(out);
     return APL_OK;

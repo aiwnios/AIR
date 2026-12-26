@@ -201,15 +201,19 @@ ZI void apl_copy_elem(B elem, void *dst, const void *src) {
   }
 }
 
+/* Writers to an already published F64 owner must invalidate both cached
+ * facts before changing any element. Fresh/reused slabs reset all flags. */
+static void invalidate_f64_facts(AplBuf *b) {
+  b->flags &= (uint8_t)~(APL_FL_F64_BOUND | APL_FL_GRID | APL_FL_GRID_NEG | APL_FL_GRID_ZERO);
+  b->f64_bound = 0;
+}
+
 void apl_copy_at(AplArray *dst, UJ di, const AplArray *src, J soff) {
   if (dst->elem == APL_BIT) {
     apl_set_bit(dst->owner->data, di, AT_BIT(src, soff));
     R;
   }
-  if (dst->elem == APL_F64) {
-    dst->owner->flags &= (uint8_t)~APL_FL_F64_BOUND;
-    dst->owner->f64_bound = 0;
-  }
+  if (dst->elem == APL_F64) invalidate_f64_facts(dst->owner);
   size_t esz = apl_elem_size(dst->elem);
   apl_copy_elem(dst->elem, dst->owner->data + di * esz, src->owner->data + soff);
 }
@@ -1204,7 +1208,10 @@ static AplStatus write_converted_elem(AplCtx *ctx, AplArray *dst, uint64_t di,
   }
   if (dst->elem == APL_C128)      PTR_C128(dst)[di] = apl_read_c128_at(src, soff);
   else if (dst->elem == APL_BIGF) PTR_BIGF(dst)[di] = apl_read_bigf_at(src, soff, ctx ? ctx->bigf_prec : 256u);
-  else if (dst->elem == APL_F64)  PTR_F64(dst)[di]  = apl_read_f64_at(src, soff);
+  else if (dst->elem == APL_F64) {
+    invalidate_f64_facts(dst->owner);
+    PTR_F64(dst)[di] = apl_read_f64_at(src, soff);
+  }
   else if (dst->elem == APL_BIG)  PTR_BIG(dst)[di]  = apl_read_big_at(src, soff);
   else                            apl_write_i64_at(dst, di, apl_read_i64_at(src, soff));
   return APL_OK;
