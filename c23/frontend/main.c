@@ -122,6 +122,14 @@ static bool dir_prefix(const char *s,const char *dir) {
   return len && !strncmp(s,dir,len) && (dir[len-1]=='/' || s[len]=='/');
 }
 
+/* CLI overrides a legacy variable (including explicitly disabling it).
+ * Without either, only the explicitly selected aggressive tier opts in. */
+static bool native_cross_option(int cli,const char *legacy,bool aggressive) {
+  if(cli>=0)return cli!=0;
+  const char *v=getenv(legacy);
+  return v ? !strcmp(v,"1") : aggressive;
+}
+
 #ifdef AIRC23_FE_EMBEDDED_MAIN
 int airc23_fe_main(int argc,char **argv) {
 #else
@@ -171,6 +179,7 @@ int main(int argc,char **argv) {
   int block_provenance=0; /* unset: dispatch-only at -O3 */
   bool inner_mem2reg=false;
   bool graph_labels=false;
+  int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   int air_cfg_cleanup=-1; /* Tier default; explicit on/off overrides the final -O. */
   int indirect_mem2reg=0, indirect_ssa=0, label_sched=0, label_combine=0, indirect_sccp=0, indirect_gvn=0;
@@ -1061,6 +1070,26 @@ int main(int argc,char **argv) {
     if(opt_tier==3 && cir_options.graph_regalloc && cir_options.air_remat &&
        !(select_disable & AIR_X64_SELECT_GRAPH_LEAF_REMAT) && !debug && !cir_options.async_unwind)
       cir_options.x64_select |= AIR_X64_SELECT_GRAPH_LEAF_REMAT;
+  }
+  /* Explicit aggressive mode is the local `heavy` parser state, NOT
+   * cir_options.heavy (ordinary -O3 also uses the existing heavy caps).
+   * Native-only policy attestation lets explicit opt-outs win even when an
+   * inherited environment requests the legacy experiment. */
+  bool native_cross_x64=o.target==FE_TARGET_X86_64&&active_abi.preset==AIR_ABI_SYSV&&
+                        !o.x64_default_ms_abi&&!o.assembler_i386;
+  bool native_cross_a64=o.target==FE_TARGET_AARCH64&&active_abi.preset==AIR_ABI_AAPCS64;
+  if((native_cross_x64||native_cross_a64)&&is_native_air&&!emit_wasm){
+    bool aggressive=cir_options.aggressive_aot&&!o.holyc&&!o.jit&&!kernel&&!debug&&!cir_options.async_unwind&&
+                    !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+    cir_options.features_valid=true;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SSA,
+      native_cross_option(cross_ssa,"AIR_CROSS_SSA",aggressive));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_ALLOC,
+      native_cross_option(cross_alloc,"AIR_CROSS_SSA_ALLOC",aggressive));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SIMD,
+      native_cross_option(cross_simd,"AIR_CROSS_SSA_SIMD",aggressive));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_LOOP_LOANS,
+      native_cross_x64&&native_cross_option(cross_loop_loans,"AIR_CROSS_SSA_LOOP_LOANS",aggressive));
   }
   /* A custom RISC profile may move arguments or saved registers into the
      jump scratch or across the epilogue. Leave those tail calls alone. */

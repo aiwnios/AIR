@@ -88,5 +88,34 @@ def main():
             assert (root / '0.o').read_bytes() == (root / '1.o').read_bytes()
 
 
+        # Explicit aggressive tier enables the actual large-function cross
+        # allocator without any environment knobs. CLI wins over legacy env,
+        # and either off spelling is distinct from "not specified".
+        keys=('AIR_CROSS_SSA','AIR_CROSS_SSA_ALLOC','AIR_CROSS_SSA_SIMD','AIR_CROSS_SSA_LOOP_LOANS')
+        clean=dict(os.environ, AIR_CROSS_SSA_TRACE='1')
+        for key in keys: clean.pop(key,None)
+        legacy_on=dict(clean, **{k:'1' for k in keys})
+        legacy_off=dict(clean, **{k:'0' for k in keys})
+        def policy(label, flags, env, allocated, crossed):
+            log=run(cc,*flags,'-c','unit.c','-o',label+'.o',env=env).stderr
+            assert bool(re.search(rb'cross graph[0-9]+ applied=',log)) == crossed, log
+            assert bool(re.search(rb'cross-alloc graph[0-9]+ allocated=1 ',log)) == allocated, log
+            run('gcc','-no-pie',label+'.o','main.c','-o','test')
+            assert run('./test').stdout==ref, (label,flags)
+            return (root/(label+'.o')).read_bytes()
+        ordinary=policy('ordinary',['-O3'],clean,False,False)
+        assert ordinary==policy('explicit-off',['-O3','--no-air-cross-ssa'],legacy_on,False,False)
+        assert ordinary==policy('last-tier',['-O3-aggressive','-O3'],clean,False,False)
+        agg=policy('agg',['-O3-aggressive'],clean,True,True)
+        assert agg==policy('alias',['--air-tier3'],clean,True,True)
+        assert agg==policy('cli-on',['-O3-aggressive','--air-cross-ssa','--air-cross-alloc',
+            '--air-cross-simd','--air-cross-loop-loans'],legacy_off,True,True)
+        policy('alloc-off',['--air-tier3','--no-air-cross-alloc'],legacy_on,False,True)
+        agg_off=policy('agg-off',['--air-tier3','--no-air-cross-ssa'],clean,False,False)
+        assert agg_off==policy('ssa-off',['--air-tier3','--no-air-cross-ssa'],legacy_on,False,False)
+        assert ordinary==policy('last-off',['-O3','--air-cross-ssa','--no-air-cross-ssa'],legacy_on,False,False)
+        print('aggressive cross allocator policy/precedence: PASS')
+
+
 if __name__ == '__main__':
     main()

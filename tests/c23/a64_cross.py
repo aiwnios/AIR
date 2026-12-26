@@ -132,3 +132,21 @@ with tempfile.TemporaryDirectory() as work:
                 assert 'cross-a64' not in log
             run(GCC, '-static', 'main.o', 'smash.o', 'generated.o', 'unit.o', '-o', 'check')
             run(QEMU, './check')
+
+    clean=dict(os.environ,AIR_CROSS_SSA_TRACE='1')
+    for key in ('AIR_CROSS_SSA','AIR_CROSS_SSA_ALLOC','AIR_CROSS_SSA_SIMD','AIR_CROSS_SSA_LOOP_LOANS'):
+        clean.pop(key,None)
+    off=dict(clean,AIR_CROSS_SSA='0',AIR_CROSS_SSA_ALLOC='0',AIR_CROSS_SSA_SIMD='0')
+    def policy(label,opts,mode,expected):
+        obj=label+'.o'
+        log=run(CC,'--target=aarch64-linux-gnu',*opts,'-c','kernels.c','-o',obj,mode=mode).stderr
+        assert ('cross-a64 blocks=' in log)==expected,log
+        run(GCC,'-static','main.o','smash.o','generated.o',obj,'-o','check')
+        run(QEMU,'./check')
+        return (root/obj).read_bytes()
+    normal=policy('policy-base',['-O3'],clean,False)
+    agg=policy('policy-aggressive',['-O3-aggressive'],clean,True)
+    assert agg==policy('policy-explicit',['-O3-aggressive','--air-cross-ssa','--air-cross-alloc','--air-cross-simd'],off,True)
+    agg_off=policy('policy-agg-off',['--air-tier3','--no-air-cross-alloc'],clean,False)
+    assert agg_off==policy('policy-off',['--air-tier3','--no-air-cross-alloc'],env,False)
+    print('AArch64 aggressive cross policy/precedence: PASS')

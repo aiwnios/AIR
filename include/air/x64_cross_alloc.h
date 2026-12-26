@@ -322,9 +322,8 @@ done:
  * across an irreducible/multi-entry loop. The original memory home is never
  * overwritten by the loan. */
 static void x64_cross_loop_loan(X64CrossRanges *r, AirCross *x, AirCrossLower *l) {
-  const char *enabled = getenv("AIR_CROSS_SSA_LOOP_LOANS");
-  if (!enabled || strcmp(enabled, "1")) return;
   const AirFunction *f = x->f;
+  if (!air_native_cross_enabled(f,AIR_OPT_FEATURE_CROSS_LOOP_LOANS,"AIR_CROSS_SSA_LOOP_LOANS")) return;
   AirFlow *g = &x->graph;
   X64GGraph *gr = &r->gr;
   unsigned n = g->n, size = x->max_id + 1;

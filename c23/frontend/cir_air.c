@@ -3189,6 +3189,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(options&&options->vector_ssa&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_SSA;
     if(options){s.f.target_features|=options->target_features;if(options->use_avx)s.f.use_avx=1;if(options->march_explicit)s.f.march_explicit=1;}
     if(options) {
+      if(options->features_valid&&
+         (s.target==CIR_TARGET_X86_64||s.target==CIR_TARGET_AARCH64)) {
+        air_function_set_features(&s.f,options->features);
+      }
       s.code_model=options->code_model;
       s.function_sections=options->function_sections;
       if(s.src->ms_abi&&(options->kernel_stack8||s.code_model==CIR_ABSOLUTE_KERNEL||s.target!=CIR_TARGET_X86_64))
@@ -3211,8 +3215,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(s.target==CIR_TARGET_X86_64&&options->schedule!=CIR_SCHEDULE_FAST&&
          s.src->len>AIR_CFG_MAX_BLOCKS&&
          !s.src->ms_abi&&!options->pgo_gen_path&&!options->pgo_use_path){
-        const char *mode=getenv("AIR_CROSS_SSA");
-        s.cross=mode&&!strcmp(mode,"1")&&c23_passes_safe(s.src,options,false,false);
+        s.cross=air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_SSA,"AIR_CROSS_SSA")&&
+                c23_passes_safe(s.src,options,false,false);
       }
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
       s.dispatch_homes=options->dispatch_homes&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
@@ -3580,21 +3584,19 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                                               word(&s,v->type),v->virtual_local,
                                               v->type.bits,!!(v->type.flags&CIR_UNSIGNED)};
         }
-        const char *alloc=getenv("AIR_CROSS_SSA_ALLOC");
+
         request=(AirCrossRequest){.source=sources,.count=s.f.nvars,
-                                  .allocate=alloc&&!strcmp(alloc,"1"),
+                                  .allocate=air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_ALLOC,"AIR_CROSS_SSA_ALLOC"),
                                   .gvn=options->dom_gvn,.pre=options->simple_pre};
       }
     }
     bool simd=false;
     if (air_target==AIR_TARGET_X64_SYSV && s.f.is_aot && s.f.loop_vectorize &&
         !s.src->ms_abi && !options->pgo_gen_path && !options->pgo_use_path) {
-      const char *vec=getenv("AIR_CROSS_SSA_SIMD");
-      if (vec && !strcmp(vec,"1")) {
-        const char *mode=getenv("AIR_CROSS_SSA"), *alloc=getenv("AIR_CROSS_SSA_ALLOC");
-        simd=mode&&!strcmp(mode,"1")&&alloc&&!strcmp(alloc,"1")&&
-             c23_passes_safe(s.src,options,false,false);
-      }
+      simd=air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_SIMD,"AIR_CROSS_SSA_SIMD")&&
+           air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_SSA,"AIR_CROSS_SSA")&&
+           air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_ALLOC,"AIR_CROSS_SSA_ALLOC")&&
+           c23_passes_safe(s.src,options,false,false);
     }
     int compiled=0;
     if(loop_cache&&!sources&&!s.src->ms_abi&&s.f.is_aot&&
@@ -3604,6 +3606,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(air_loop_cache_plan(&s.f,&plan)&&air_function_clone(&s.f,&trial)){
         trial.x64_opt_flags=s.f.x64_opt_flags;
         trial.x64_icache_entry_align=s.f.x64_icache_entry_align;
+        if(s.f.x64_opt_flags&AIR_OPT_FEATURES)
+          trial.features=s.f.features;
         trial.x64_opt_stats=s.f.x64_opt_stats;
         AirX64OptStats saved={0};
         if(trial.x64_opt_stats)saved=*trial.x64_opt_stats;

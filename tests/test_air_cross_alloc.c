@@ -835,16 +835,24 @@ static void loop_loan(unsigned cnt) {
   assert(air_valid(&f));
   size_t base_len = 0;
   uint8_t *base_bytes = NULL;
-  for (unsigned mode = 0; mode < 3; ++mode) {
-    assert(!setenv("AIR_CROSS_SSA_LOOP_LOANS", mode ? "1" : "0", 1));
+  for (unsigned mode = 0; mode < 5; ++mode) {
+    /* Old direct callers keep the env contract. A resolved producer
+     * policy must override the opposite inherited environment. */
+    const int loan = mode == 1 || mode == 4;
+    if(mode>=3) {
+      AirFeatures features={0};
+      assert(air_features_set(&features,AIR_OPT_FEATURE_CROSS_LOOP_LOANS,loan));
+      air_function_set_features(&f,features);
+    }
+    assert(!setenv("AIR_CROSS_SSA_LOOP_LOANS", (mode==4||mode==0)?"0":"1", 1));
     AirCrossRequest r = {.count=nn, .source=source, .allocate=1};
     AirCross x = {0}; AirCrossLower l = {0};
     assert(air_cross_build(&x, &f, &r));
     if (mode == 2) fail_bytes = 2*f.nb + (x.max_id+1);
     assert(x64_cross_plan(&x,&l));
     assert(!fail_bytes);
-    assert(!!l.loan_id == (mode == 1));
-    if (mode == 1) {
+    assert(!!l.loan_id == loan);
+    if (loan) {
       assert(l.loan_pre == 4 && l.loan_members[5] && l.loan_members[7]);
       assert(!l.loan_members[0] && !l.loan_members[1] && !l.loan_members[2] && !l.loan_members[3] && !l.loan_members[4] && !l.loan_members[6]);
       assert(x.value[l.loan_id].home && l.regs[x.value[l.loan_id].home-1] < 0 && l.regs[l.loan_home-1]>=0);
@@ -859,7 +867,7 @@ static void loop_loan(unsigned cnt) {
     assert(x64_generate_mode(&l.out,&alloc,&layout,&off,&code,0));
     if (!mode) {
       base_len=code.len; base_bytes=malloc(base_len); assert(base_bytes); memcpy(base_bytes,code.bytes,base_len);
-    } else if (mode == 2) assert(base_len==code.len && !memcmp(base_bytes,code.bytes,base_len));
+    } else if (mode == 2 || mode == 3) assert(base_len==code.len && !memcmp(base_bytes,code.bytes,base_len));
     void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(page!=MAP_FAILED); memcpy(page,code.bytes,code.len); assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
     uint64_t (*fn)(uint64_t,uint64_t,uint64_t)=page;
@@ -920,16 +928,24 @@ static void loop_loan_phi_call(unsigned cnt, unsigned flags) {
   assert(air_valid(&f));
   size_t base_len = 0;
   uint8_t *base_bytes = NULL;
-  for (unsigned mode = 0; mode < 3; ++mode) {
-    assert(!setenv("AIR_CROSS_SSA_LOOP_LOANS", mode ? "1" : "0", 1));
+  for (unsigned mode = 0; mode < 5; ++mode) {
+    /* Old direct callers keep the env contract. A resolved producer
+     * policy must override the opposite inherited environment. */
+    const int loan = mode == 1 || mode == 4;
+    if(mode>=3) {
+      AirFeatures features={0};
+      assert(air_features_set(&features,AIR_OPT_FEATURE_CROSS_LOOP_LOANS,loan));
+      air_function_set_features(&f,features);
+    }
+    assert(!setenv("AIR_CROSS_SSA_LOOP_LOANS", (mode==4||mode==0)?"0":"1", 1));
     AirCrossRequest r = {.count=nn, .source=source, .allocate=1};
     AirCross x = {0}; AirCrossLower l = {0};
     assert(air_cross_build(&x, &f, &r));
     if (mode == 2) fail_bytes = 2*f.nb + (x.max_id+1);
     assert(x64_cross_plan(&x,&l));
     assert(!fail_bytes);
-    assert(!!l.loan_id == (mode == 1));
-    if (mode == 1) {
+    assert(!!l.loan_id == loan);
+    if (loan) {
       assert(l.loan_pre==7 && l.loan_members[8] && l.loan_members[10]); assert(x.value[l.loan_id].phi);
       assert(x.value[l.loan_id].home && l.regs[x.value[l.loan_id].home-1] < 0 && l.regs[l.loan_home-1]>=0);
     }
@@ -939,7 +955,7 @@ static void loop_loan_phi_call(unsigned cnt, unsigned flags) {
     for (unsigned k=0;k<l.out.nb;k++) air_liveness_block(&l.out,&alloc,&l.out.block[k]);
     X64Holes holes={.out=l.live_out,.loan_read=l.loan_read};
     assert(x64_allocate_mode(&l.out,&alloc,&layout,NULL,0,l.regs,l.nlocations,&holes));
-    if(mode==1) {
+    if(loan) {
       unsigned m=l.loan_read-1; assert(l.loan_read && m+1<l.out.nv);
       assert(alloc.reg[m]==alloc.var_reg[l.out.v[m+1].imm] && alloc.spill[m]==-1);
       if(alloc.seg_off) { assert(alloc.seg_off[m+1]-alloc.seg_off[m]==1); assert(alloc.segments[alloc.seg_off[m]].reg==alloc.reg[m]); }
@@ -948,7 +964,7 @@ static void loop_loan_phi_call(unsigned cnt, unsigned flags) {
     assert(x64_generate_mode(&l.out,&alloc,&layout,&off,&code,0));
     if (!mode) {
       base_len=code.len; base_bytes=malloc(base_len); assert(base_bytes); memcpy(base_bytes,code.bytes,base_len);
-    } else if (mode == 2) assert(base_len==code.len && !memcmp(base_bytes,code.bytes,base_len));
+    } else if (mode == 2 || mode == 3) assert(base_len==code.len && !memcmp(base_bytes,code.bytes,base_len));
     void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(page!=MAP_FAILED); memcpy(page,code.bytes,code.len); assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
     uint64_t (*fn)(uint64_t,uint64_t,uint64_t)=page;

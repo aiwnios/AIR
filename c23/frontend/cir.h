@@ -2,6 +2,7 @@
 #define AIR_C23_CIR_H
 
 #include "fe.h"
+#include "air/features.h"
 #include "bit_intrinsics.h"
 #include "overflow_builtin.h"
 #include <string.h>
@@ -362,6 +363,8 @@ typedef struct {
   bool air_cfg_cleanup; /* remove blocks unreachable after CFG/slot folding */
   
   bool dom_gvn, simple_pre; /* independent opt-in AOT experiments */
+  bool features_valid;
+  AirFeatures features; /* resolved per TU; producer capabilities, not ISA */
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;
   unsigned fn_align_log2; /* 0 is default 16, otherwise log2(alignment)+1 */

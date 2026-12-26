@@ -255,6 +255,39 @@ static void test_function_domains(void) {
        x.f.target_features = (uint16_t)(AIR_FEATURE_KNOWN_MASK + 1u));
   CASE("function x64_opt_flags bit 20", x.f.x64_opt_flags = 1u << 20);
   { Fx x; base(&x); x.f.is_aot=1; x.f.x64_opt_flags=AIR_X64_OPT_AGGRESSIVE_AOT; assert(air_valid(&x.f)); }
+  /* Optimization IDs are checked before indexing/shifting. Marked and
+   * explicitly empty are distinct from unmarked legacy descriptors. */
+  { Fx x; base(&x); x.f.features.words[0]=UINT64_MAX;
+    check(&x,1,"unmarked features ignored");
+    assert(!air_function_feature_enabled(&x.f,AIR_OPT_FEATURE_CROSS_SSA));
+    x.f.x64_opt_flags=AIR_OPT_FEATURES|AIR_X64_OPT_AGGRESSIVE_AOT;
+    check(&x,0,"marked features invalid bits");
+    AirFeatures features={0};
+    for (unsigned id=0;id<AIR_OPT_FEATURE_COUNT;id++) {
+      assert(air_features_set(&features,(AirOptFeatureId)id,1));
+      assert(air_features_test(&features,(AirOptFeatureId)id));
+    }
+    assert(air_features_valid(&features));
+    AirFeatures save=features;
+    assert(!air_features_set(&features,(AirOptFeatureId)-1,1));
+    assert(!air_features_set(&features,AIR_OPT_FEATURE_COUNT,1));
+    assert(!air_features_set(&features,(AirOptFeatureId)64,1));
+    assert(!air_features_test(&features,(AirOptFeatureId)64));
+    assert(!memcmp(&features,&save,sizeof features));
+    assert(air_features_set(&features,AIR_OPT_FEATURE_CROSS_SIMD,0));
+    assert(!air_features_test(&features,AIR_OPT_FEATURE_CROSS_SIMD));
+    air_function_set_features(&x.f,features);
+    check(&x,1,"marked features policy");
+    assert(air_function_feature_enabled(&x.f,AIR_OPT_FEATURE_CROSS_SSA));
+    assert(!air_function_feature_enabled(&x.f,AIR_OPT_FEATURE_CROSS_SIMD));
+    AirFunction copy={0}; assert(air_function_clone(&x.f,&copy));
+    assert(!(copy.x64_opt_flags&(AIR_OPT_FEATURES|AIR_X64_OPT_AGGRESSIVE_AOT)));
+    for (unsigned i=0;i<AIR_OPT_FEATURE_WORDS;i++) assert(!copy.features.words[i]);
+    air_function_free(&copy);
+    air_function_set_features(&x.f,(AirFeatures){0});
+    assert(x.f.x64_opt_flags & AIR_OPT_FEATURES);
+    check(&x,1,"explicit empty features policy");
+  }
   CASE("function npins=33", x.f.npins = 33);
   CASE("function pin_regs=32", do { x.f.npins = 1; x.f.pin_regs[0] = 32; } while (0));
   CASE("function frame_size=-1", x.f.frame_size = -1);

@@ -1,0 +1,47 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+/* Stable IDs, not masks. Explicit optimization requests are independent of
+ * the target's ISA capability promise and the JIT promotion/tier policy.
+ * Reserve the IDs agreed with native producers before wiring consumers;
+ * this enum is not a serialized record and must grow by appending IDs. */
+typedef enum {
+  AIR_OPT_FEATURE_CROSS_SSA = 0,
+  AIR_OPT_FEATURE_CROSS_ALLOC,
+  AIR_OPT_FEATURE_CROSS_SIMD,
+  AIR_OPT_FEATURE_CROSS_LOOP_LOANS,
+  AIR_OPT_FEATURE_CROSS_SNAPSHOTS,
+  AIR_OPT_FEATURE_VECTOR_SSA,
+  AIR_OPT_FEATURE_KEEP_X,
+  AIR_OPT_FEATURE_STRIPE_TILE,
+  AIR_OPT_FEATURE_RETAINED_PRIVATE,
+  AIR_OPT_FEATURE_IMMUTABLE_EXPORTS,
+  AIR_OPT_FEATURE_DIRECT_ENTRY_LOCALS,
+  AIR_OPT_FEATURE_DIRECT_RISC_FRAME,
+  AIR_OPT_FEATURE_COUNT
+} AirOptFeatureId;
+enum { AIR_OPT_FEATURE_WORDS = (AIR_OPT_FEATURE_COUNT + 63) / 64 };
+typedef struct { uint64_t words[AIR_OPT_FEATURE_WORDS]; } AirFeatures;
+
+static inline int air_features_test(const AirFeatures *features, AirOptFeatureId id) {
+  unsigned n = (unsigned)id;
+  return features && n < AIR_OPT_FEATURE_COUNT &&
+      (features->words[n / 64] & (UINT64_C(1) << (n % 64))) != 0;
+}
+/* Return false for invalid IDs without modifying the record. */
+static inline int air_features_set(AirFeatures *features, AirOptFeatureId id, int on) {
+  unsigned n = (unsigned)id;
+  if (!features || n >= AIR_OPT_FEATURE_COUNT) return 0;
+  uint64_t mask = UINT64_C(1) << (n % 64);
+  if (on) features->words[n / 64] |= mask;
+  else features->words[n / 64] &= ~mask;
+  return 1;
+}
+/* Only the final word may have unused bits. Avoid shifting by 64 at an
+ * exact boundary; future multiword growth needs no helper changes. */
+static inline int air_features_valid(const AirFeatures *features) {
+  if (!features) return 0;
+  unsigned rem = AIR_OPT_FEATURE_COUNT % 64;
+  return !rem || !(features->words[AIR_OPT_FEATURE_WORDS - 1] >> rem);
+}
