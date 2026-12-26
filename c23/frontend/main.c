@@ -716,7 +716,7 @@ int main(int argc,char **argv) {
   /* Tier 2+ gets the bounded allocator extras by default; -O1 stays lean
      (scoped_mem2reg + direct local codegen) for fast compiles. */
   int allocator_tier=opt_tier>=2||cir_options.schedule>=CIR_SCHEDULE_EGRAPH;
-  cir_options.air_multi_address=air_multi_address!=0;
+  cir_options.air_multi_address=air_multi_address>0||(air_multi_address==0&&allocator_tier);
   cir_options.air_remat=air_remat>0||(air_remat==0&&allocator_tier);
   cir_options.air_cfg_thread=air_cfg_thread>0||(air_cfg_thread==0&&allocator_tier);
   /* Proven frame-range / exact-address / C-restrict alias facts and same-block

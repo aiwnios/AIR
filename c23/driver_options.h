@@ -103,7 +103,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   PAIR("c-scoped-mem2reg", scoped_mem2reg, scoped_mem2reg, -1) \
   PAIR("global-ssa", shared_ssa, shared_ssa, -1) \
   PAIR("licm", shared_licm, shared_licm, -1) \
-  PAIR("multi-address", air_multi_address, air_multi_address, 0) \
+  PAIR("multi-address", air_multi_address, air_multi_address, -1) \
   PAIR("remat", air_remat, air_remat, -1) \
   PAIR("cfg-thread", air_cfg_thread, air_cfg_thread, -1) \
   ON("cmov", air_cmov) \

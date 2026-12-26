@@ -124,6 +124,7 @@ static int x64_var_region_split_try(AirFunction *f, const AirAllocation *ba_in,
     if (f->x64_opt_stats) *f->x64_opt_stats = pre_stats;
     free(bl.arg_is_reg);
     free(bl.arg_loc);
+    x64_layout_free_plans(&bl);
     if (!have_ba) {
       air_release_allocation(&ba_local);
       return 0;

@@ -165,6 +165,7 @@ static void x64_color_spill_words(const AirFunction *f,AirAllocation *a,const in
  * folded addressing-mode base/index operands, and block exit values.
  * Used for eviction scoring only; never shortens a post-fusion lifetime. */
 static unsigned x64_next_direct_use(const AirFunction *f, const AirAllocation *a,
+                                     const X64Layout *L,
                                      unsigned id, unsigned from, unsigned end) {
   for (unsigned i = from; i < end; i++) {
     if (!a->last[i]) continue;
@@ -182,6 +183,14 @@ static unsigned x64_next_direct_use(const AirFunction *f, const AirAllocation *a
     int n = air_arity(v->op);
     if ((n >= 1 && v->a == id) || (n >= 2 && v->b == id) ||
         (n == 3 && v->c == id)) return i;
+    if (L && L->n_addr_plans) {
+      const X64AddrPlan *ap = x64_addr_plan_at(L, i, 0);
+      if (ap && (ap->base == id || ap->index == id)) return i;
+      if (v->op == AIR_MEMCPY_SMALL) {
+        const X64AddrPlan *ap1 = x64_addr_plan_at(L, i, 1);
+        if (ap1 && (ap1->base == id || ap1->index == id)) return i;
+      }
+    }
     if ((v->op == AIR_LOAD || v->op == AIR_STORE) && v->a < f->nv) {
       int sp = a->spill[v->a];
       if (sp == X64_DISP_ADDRESS || sp == X64_SCALED_ADDRESS ||
@@ -472,7 +481,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
         int old_remat = remat_evict && a->spill[old->value] == -1 &&
                         f->v[old->value].op != AIR_PIN_ADDR &&
                         x64_remat_cost(f, old->value) != 0;
-        unsigned next = x64_next_direct_use(f, a, old->value, p, limit);
+        unsigned next = x64_next_direct_use(f, a, L, old->value, p, limit);
         if (victim < 0 || old_remat > victim_remat ||
             (old_remat == victim_remat &&
              (next > farthest ||
@@ -486,7 +495,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
         X64Unit *old = &us.u[holder[victim]];
         unsigned from = old->start == old->value ? old->start + 1 : old->start;
         if (p - from > 32) from = p - 32;
-        if (x64_next_direct_use(f, a, old->value, from, p) < p) {
+        if (x64_next_direct_use(f, a, L, old->value, from, p) < p) {
           cuts++;
           old->cut = p;
           old->prefix_reg = (int8_t)victim;

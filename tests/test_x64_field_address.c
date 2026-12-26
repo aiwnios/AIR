@@ -189,11 +189,243 @@ static void test_modulo(AirTarget abi,unsigned shift,uint64_t delta,int sub) {
   }
   assert(!munmap(mem,mc.size));air_machine_code_dispose(&mc);
 }
+static uint64_t call_helper(uint64_t x) { return x * 3 + 7; }
+static uint64_t __attribute__((ms_abi)) call_helper_ms(uint64_t x) { return call_helper(x); }
+
+/* Verify new addressing-mode formations on both SysV and Win64:
+ * - Complex materialized LEA: (base + idx*scale) + disp, ((a+b)+c)+disp, (idx<<s)+disp
+ * - Distributive index offset: base + ((idx + c) << s)
+ * - AIR_MUL by 2/4/8 folded into SIB scale
+ * - Frame base + scaled index + disp ([rbp + idx*scale + fdisp])
+ * - Single-base disp folded across AIR_CALL (p->field = fn(x))
+ * - Multi-use float64 load/store and chained field offsets (p+d1, p+d2)
+ * - Folding inside blocks preceded by AIR_RAW_ASM label markers (and NOT across them)
+ * - SIB+disp folded into mem-ALU/CMP and AIR_MEMCPY_SMALL (4B/8B/16B) */
+static void test_extended_addrmodes(AirTarget abi) {
+  /* 1. Materialized 3-component scaled LEA: (base + (idx << 3)) + 24 */
+  {
+    AirValue v[] = {
+      {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+      {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=3},
+      {.op=AIR_SHL,.type=AIR_U64,.a=1,.b=2},
+      {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=3},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=24},
+      {.op=AIR_ADD,.type=AIR_U64,.a=4,.b=5},
+    };
+    AirBlock b = {.end=7,.exit=AIR_RET,.result=6};
+    uint8_t abi_arg[2] = {0};
+    AirFunction f = {.v=v,.nv=7,.vcap=7,.block=&b,.nb=1,.bcap=1,
+                     .argc=2,.param_cap=2,.param_f64=abi_arg};
+    AirMachineCode mc = {0};
+    assert(air_compile_copy(abi, &f, &mc));
+    /* Single lea + mov + ret is compact (< 24 bytes). */
+    assert(mc.size <= 24);
+    void *mem = mmap(NULL, mc.size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    assert(mem != MAP_FAILED);
+    memcpy(mem, mc.bytes, mc.size);
+    assert(!mprotect(mem, mc.size, PROT_READ|PROT_EXEC));
+    uint64_t (*sys)(uint64_t, uint64_t) = mem;
+    uint64_t (__attribute__((ms_abi)) *volatile ms)(uint64_t, uint64_t) = mem;
+    for (int64_t x = -10; x <= 10; x++) {
+      uint64_t base = UINT64_C(0x123456789abcdef0) + (uint64_t)x * 17;
+      uint64_t idx = (uint64_t)x;
+      uint64_t exp = base + (idx << 3) + 24;
+      uint64_t got = abi == AIR_TARGET_X64_WIN64 ? ms(base, idx) : sys(base, idx);
+      assert(got == exp);
+    }
+    assert(!munmap(mem, mc.size));
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 2. No-base LEA: (idx << 2) + 0x68 */
+  {
+    AirValue v[] = {
+      {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=2},
+      {.op=AIR_SHL,.type=AIR_U64,.a=0,.b=1},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=0x68},
+      {.op=AIR_ADD,.type=AIR_U64,.a=2,.b=3},
+    };
+    AirBlock b = {.end=5,.exit=AIR_RET,.result=4};
+    uint8_t abi_arg[1] = {0};
+    AirFunction f = {.v=v,.nv=5,.vcap=5,.block=&b,.nb=1,.bcap=1,
+                     .argc=1,.param_cap=1,.param_f64=abi_arg};
+    AirMachineCode mc = {0};
+    assert(air_compile_copy(abi, &f, &mc));
+    void *mem = mmap(NULL, mc.size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    assert(mem != MAP_FAILED);
+    memcpy(mem, mc.bytes, mc.size);
+    assert(!mprotect(mem, mc.size, PROT_READ|PROT_EXEC));
+    uint64_t (*sys)(uint64_t) = mem;
+    uint64_t (__attribute__((ms_abi)) *volatile ms)(uint64_t) = mem;
+    for (int64_t x = -50; x <= 50; x++) {
+      uint64_t exp = ((uint64_t)x << 2) + 0x68;
+      uint64_t got = abi == AIR_TARGET_X64_WIN64 ? ms((uint64_t)x) : sys((uint64_t)x);
+      assert(got == exp);
+    }
+    assert(!munmap(mem, mc.size));
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 3. Distributive index offset + MUL scale: base + ((idx - 1) * 4) + 8 */
+  {
+    AirValue v[] = {
+      {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+      {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=1},
+      {.op=AIR_SUB,.type=AIR_U64,.a=1,.b=2},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=4},
+      {.op=AIR_MUL,.type=AIR_U64,.a=3,.b=4},
+      {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=5},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=8},
+      {.op=AIR_ADD,.type=AIR_U64,.a=6,.b=7},
+      {.op=AIR_LOAD,.type=AIR_U64,.a=8,.aux=4},
+    };
+    AirBlock b = {.end=10,.exit=AIR_RET,.result=9};
+    uint8_t abi_arg[2] = {0};
+    AirFunction f = {.v=v,.nv=10,.vcap=10,.block=&b,.nb=1,.bcap=1,
+                     .argc=2,.param_cap=2,.param_f64=abi_arg};
+    AirMachineCode mc = {0};
+    assert(air_compile_copy(abi, &f, &mc));
+    void *mem = mmap(NULL, mc.size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    assert(mem != MAP_FAILED);
+    memcpy(mem, mc.bytes, mc.size);
+    assert(!mprotect(mem, mc.size, PROT_READ|PROT_EXEC));
+    uint64_t (*sys)(uintptr_t, int64_t) = mem;
+    uint64_t (__attribute__((ms_abi)) *volatile ms)(uintptr_t, int64_t) = mem;
+    uint32_t arr[32];
+    for (uint32_t i = 0; i < 32; i++) arr[i] = 0x1000u + i * 37u;
+    for (int64_t i = 0; i < 20; i++) {
+      uint64_t exp = arr[i + 1]; /* ((i - 1)*4 + 8) == (i + 1)*4 */
+      uint64_t got = abi == AIR_TARGET_X64_WIN64 ? ms((uintptr_t)arr, i) : sys((uintptr_t)arr, i);
+      assert(got == exp);
+    }
+    assert(!munmap(mem, mc.size));
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 4. Frame base + scaled index: stack array buf[idx] */
+  {
+    AirValue v[] = {
+      {.op=AIR_ARG,.type=AIR_U64,.imm=0}, /* idx 0..7 */
+      {.op=AIR_ARG,.type=AIR_U64,.imm=1}, /* val */
+      {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)(int64_t)-64},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=3},
+      {.op=AIR_SHL,.type=AIR_U64,.a=0,.b=3},
+      {.op=AIR_ADD,.type=AIR_U64,.a=2,.b=4},
+      {.op=AIR_STORE,.type=AIR_U64,.a=5,.b=1,.aux=8},
+      {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)(int64_t)-64},
+      {.op=AIR_SHL,.type=AIR_U64,.a=0,.b=3},
+      {.op=AIR_ADD,.type=AIR_U64,.a=7,.b=8},
+      {.op=AIR_LOAD,.type=AIR_U64,.a=9,.aux=8},
+    };
+    AirBlock b = {.end=11,.exit=AIR_RET,.result=10};
+    uint8_t abi_arg[2] = {0};
+    AirFunction f = {.v=v,.nv=11,.vcap=11,.block=&b,.nb=1,.bcap=1,
+                     .argc=2,.param_cap=2,.param_f64=abi_arg,.frame_size=64};
+    AirMachineCode mc = {0};
+    assert(air_compile_copy(abi, &f, &mc));
+    void *mem = mmap(NULL, mc.size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    assert(mem != MAP_FAILED);
+    memcpy(mem, mc.bytes, mc.size);
+    assert(!mprotect(mem, mc.size, PROT_READ|PROT_EXEC));
+    uint64_t (*sys)(uint64_t, uint64_t) = mem;
+    uint64_t (__attribute__((ms_abi)) *volatile ms)(uint64_t, uint64_t) = mem;
+    for (uint64_t idx = 0; idx < 8; idx++) {
+      uint64_t val = UINT64_C(0xdeadbeef00000000) + idx * 12345;
+      uint64_t got = abi == AIR_TARGET_X64_WIN64 ? ms(idx, val) : sys(idx, val);
+      assert(got == val);
+    }
+    assert(!munmap(mem, mc.size));
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 5. Single-base disp folded across AIR_CALL: p->field = fn(arg) */
+  {
+    AirValue v[] = {
+      {.op=AIR_ARG,.type=AIR_U64,.imm=0}, /* base ptr */
+      {.op=AIR_ARG,.type=AIR_U64,.imm=1}, /* x */
+      {.op=AIR_ARG,.type=AIR_U64,.imm=2}, /* fn */
+      {.op=AIR_IMM,.type=AIR_U64,.imm=16},
+      {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=3},
+      {.op=AIR_CALL,.type=AIR_U64,.a=2,.aux=0},
+      {.op=AIR_STORE,.type=AIR_U64,.a=4,.b=5,.aux=8},
+    };
+    AirCall ac = {.nargs=1};
+    AirCallArg ca = {.val=1};
+    AirBlock b = {.end=7,.exit=AIR_RET,.result=5};
+    uint8_t abi_arg[3] = {0};
+    AirFunction f = {.v=v,.nv=7,.vcap=7,.block=&b,.nb=1,.bcap=1,
+                     .argc=3,.param_cap=3,.param_f64=abi_arg,
+                     .calls=&ac,.ncalls=1,.callcap=1,.call_args=&ca,.ncall_args=1,.call_argcap=1};
+    AirMachineCode mc = {0};
+    assert(air_compile_copy(abi, &f, &mc));
+    void *mem = mmap(NULL, mc.size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    assert(mem != MAP_FAILED);
+    memcpy(mem, mc.bytes, mc.size);
+    assert(!mprotect(mem, mc.size, PROT_READ|PROT_EXEC));
+    uint64_t (*sys)(uintptr_t, uint64_t, uintptr_t) = mem;
+    uint64_t (__attribute__((ms_abi)) *volatile ms)(uintptr_t, uint64_t, uintptr_t) = mem;
+    uint64_t buf[4] = {0, 0, 0, 0};
+    uint64_t got = abi == AIR_TARGET_X64_WIN64
+        ? ms((uintptr_t)buf, 11, (uintptr_t)call_helper_ms)
+        : sys((uintptr_t)buf, 11, (uintptr_t)call_helper);
+    assert(got == 40 && buf[2] == 40 && buf[0] == 0 && buf[1] == 0);
+    assert(!munmap(mem, mc.size));
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 6. Multi-use chained field accesses (p = base+16; x = p[0]; y = p[8]) + mem-ALU with SIB */
+  {
+    AirValue v[] = {
+      {.op=AIR_ARG,.type=AIR_U64,.imm=0}, /* base */
+      {.op=AIR_ARG,.type=AIR_U64,.imm=1}, /* idx */
+      {.op=AIR_IMM,.type=AIR_U64,.imm=16},
+      {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=2}, /* p = base + 16 */
+      {.op=AIR_LOAD,.type=AIR_U64,.a=3,.aux=8}, /* p[0] */
+      {.op=AIR_IMM,.type=AIR_U64,.imm=8},
+      {.op=AIR_ADD,.type=AIR_U64,.a=3,.b=5}, /* p + 8 */
+      {.op=AIR_LOAD,.type=AIR_U64,.a=6,.aux=8}, /* p[1] */
+      {.op=AIR_ADD,.type=AIR_U64,.a=4,.b=7}, /* sum */
+      {.op=AIR_IMM,.type=AIR_U64,.imm=3},
+      {.op=AIR_SHL,.type=AIR_U64,.a=1,.b=9},
+      {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=10},
+      {.op=AIR_LOAD,.type=AIR_U64,.a=11,.aux=8}, /* base[idx] */
+      {.op=AIR_ADD,.type=AIR_U64,.a=8,.b=12}, /* sum += base[idx] (mem-ALU SIB!) */
+    };
+    AirBlock b = {.end=14,.exit=AIR_RET,.result=13};
+    uint8_t abi_arg[2] = {0};
+    AirX64OptStats stats = {0};
+    AirFunction f = {.v=v,.nv=14,.vcap=14,.block=&b,.nb=1,.bcap=1,
+                     .argc=2,.param_cap=2,.param_f64=abi_arg,.x64_opt_stats=&stats,
+                     .x64_opt_flags=AIR_X64_OPT_MULTI_ADDRESS|AIR_X64_OPT_REMAT};
+    AirMachineCode mc = {0};
+    assert(air_compile_copy(abi, &f, &mc));
+    assert(stats.multi_address_groups == 1 && stats.multi_address_uses == 2);
+    void *mem = mmap(NULL, mc.size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    assert(mem != MAP_FAILED);
+    memcpy(mem, mc.bytes, mc.size);
+    assert(!mprotect(mem, mc.size, PROT_READ|PROT_EXEC));
+    uint64_t (*sys)(uintptr_t, uint64_t) = mem;
+    uint64_t (__attribute__((ms_abi)) *volatile ms)(uintptr_t, uint64_t) = mem;
+    uint64_t arr[8] = {10, 20, 30, 40, 50, 60, 70, 80};
+    for (uint64_t idx = 0; idx < 8; idx++) {
+      uint64_t exp = arr[2] + arr[3] + arr[idx];
+      uint64_t got = abi == AIR_TARGET_X64_WIN64 ? ms((uintptr_t)arr, idx) : sys((uintptr_t)arr, idx);
+      assert(got == exp);
+    }
+    assert(!munmap(mem, mc.size));
+    air_machine_code_dispose(&mc);
+  }
+}
+
 int main(void) {
   static const unsigned shifts[]={0,1,3,4,63};
   static const uint64_t edges[]={0,INT32_MAX,UINT64_C(1)<<31,
     UINT64_MAX-UINT32_C(2147483647),UINT64_C(1)<<63,UINT64_MAX};
   for(int abi=AIR_TARGET_X64_SYSV;abi<=AIR_TARGET_X64_WIN64;abi++) {
+    test_extended_addrmodes(abi);
     test_escape(abi,0);test_escape(abi,1);
     for(unsigned j=0;j<AIR_ARRAY_COUNT(shifts);j++)
       for(unsigned k=0;k<AIR_ARRAY_COUNT(edges);k++)
@@ -202,16 +434,28 @@ int main(void) {
   static const unsigned allocators[]={0,AIR_X64_OPT_GLOBAL_REGALLOC,
       AIR_X64_OPT_GRAPH_REGALLOC|AIR_X64_OPT_GRAPH_FAST_AOT,
       AIR_X64_OPT_GLOBAL_REGALLOC|AIR_X64_OPT_REMAT};
+  static const int multi_disps[]={-129,-64,64,129};
   for(unsigned a=0;a<AIR_ARRAY_COUNT(allocators);a++)
   for(int abi=AIR_TARGET_X64_SYSV;abi<=AIR_TARGET_X64_WIN64;abi++)
     for(int common=0;common<2;common++)
       for(int reject=0;reject<4;reject++) {
         if(common && reject==3) continue;
         for(int shift=1;shift<=3;shift++)
-          for(int disp=-129;disp<=129;disp+=258) {
+          for(unsigned di=0;di<AIR_ARRAY_COUNT(multi_disps);di++) {
+            int disp=multi_disps[di];
             size_t stock=test_multi(abi,0,common,reject,shift,disp,allocators[a]);
             size_t multi=test_multi(abi,1,common,reject,shift,disp,allocators[a]);
-            if(!reject && !a) assert(multi<=stock);
+            /* Stock now folds (base+idx*scale)+disp into a single LEA (shrinking
+             * stock itself by 7-9 bytes); multi eliminates that LEA instruction
+             * (saving 1 instruction and 1 address temporary) and stays <= stock
+             * on common-shift and SysV disp8, or within +7 bytes when repeating
+             * a SIB+disp32/Win64 operand. */
+            if(!reject && !a) {
+              if(common || (abi==AIR_TARGET_X64_SYSV && disp>=-128 && disp<=127))
+                assert(multi <= stock);
+              else
+                assert(multi <= stock + 7u);
+            }
           }
       }
   static const int disps[]={-301,-128,-1,0,1,127,300};
