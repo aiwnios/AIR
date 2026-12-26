@@ -12,6 +12,8 @@ EMIT = str(Path(sys.argv[2]).resolve())
 GCC = 'aarch64-linux-gnu-gcc'
 QEMU = 'qemu-aarch64'
 if not shutil.which(GCC) or not shutil.which(QEMU):
+    if os.environ.get("AIR_REQUIRE_A64_CROSS") == "1":
+        raise SystemExit("required AArch64 GCC or QEMU unavailable")
     print("AArch64 GCC or QEMU unavailable, skipping execution")
     sys.exit(0)
 
