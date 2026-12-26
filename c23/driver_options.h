@@ -48,6 +48,8 @@ static inline const C23Target *c23_target(const char *spelling) {
 /* Forwarded as written. The third column distinguishes explicit disable
    from the default for options with three states. */
 #define C23_FRONTEND_TOGGLES(X) \
+  X("c-sroa-copy-out", sroa_copy_out, false) \
+  X("c-sroa-snapshot", sroa_snapshot, false) \
   X("c-private-copy-loop", private_copy_loop, false) \
   X("c-direct-risc-frame-offsets", direct_risc_frame_offsets, 0) \
   X("loop-idioms", loop_idioms, 0) \

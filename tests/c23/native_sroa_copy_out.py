@@ -1,0 +1,208 @@
+"""Exercise the private two-word copy-out proof through the native driver."""
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import tempfile
+
+ON = "--air-c-sroa-copy-out"
+OFF = "--no-air-c-sroa-copy-out"
+
+HEADER = r"""
+typedef unsigned long U;
+typedef struct { U a, b; } Pair;
+typedef struct { const char *p; U pos; } Error;
+typedef struct { U a[2]; } Array;
+"""
+
+POSITIVE = r"""
+__attribute__((noinline))
+void snapshot(Pair *dst, U x) {
+    Pair local;
+    local.b = x + 3;
+    local.a = x ^ 55;
+    *dst = local;
+}
+
+__attribute__((noinline))
+void indices(Array *dst, U x) {
+    Array v;
+    v.a[0] = x;
+    v.a[1] = x + 1;
+    v.a[(_Bool)2] = x + 3;
+    *dst = v;
+}
+
+__attribute__((noinline))
+U checked(U x) {
+    Array v;
+    v.a[0] = x;
+    v.a[1] = x + 1;
+    __builtin_add_overflow(x, 2UL, v.a);
+    return 10 * v.a[0] + v.a[1];
+}
+
+__attribute__((noinline))
+U truth_index(U x) {
+    U v[2];
+    v[0] = x; v[1] = x + 1;
+    v[(_Bool)2] = x + 3;
+    return 10 * v[0] + v[1];
+}
+
+__attribute__((noinline))
+void report(Error *dst, const char *s, U n, const char **end) {
+    Error e;
+    if (!s) return;
+    e.p = s;
+    e.pos = 0;
+    if (n < 7) e.pos = n;
+    else if (n != 9) e.pos = 6;
+    if (end) *end = e.p + e.pos;
+    *dst = e;
+}
+
+#include <stdio.h>
+int main(void) {
+    const char *s = "abcdefg";
+    for (U i = 0; i < 16; ++i) {
+        Pair p;
+        Array a;
+        Error e;
+        const char *end = s;
+        snapshot(&p, i);
+        indices(&a, i);
+        report(&e, s, i, i & 1 ? &end : 0);
+        printf("%lu %lu %lu %lu\n", a.a[0], a.a[1], checked(i), truth_index(i));
+        printf("%lu %lu %d %lu %ld\n", p.a, p.b, e.p == s, e.pos, end - s);
+    }
+}
+"""
+
+# Every function here must keep its original object code. The uninitialized
+# branch is compile-only, to check that the pass cannot invent a missing store.
+NEGATIVE = r"""
+extern void mutate(U *);
+extern void consume(Pair);
+extern U *published;
+void escape(Pair *dst, U x) {
+    Pair v;
+    v.a = x; v.b = x + 1; mutate(&v.b); *dst = v;
+}
+void publish(Pair *dst, U x) {
+    Pair v;
+    v.a = x; v.b = x + 1; published = &v.a; *dst = v;
+}
+void by_value(Pair *dst, U x) {
+    Pair v;
+    v.a = x; v.b = x + 1; consume(v); *dst = v;
+}
+Pair returned(Pair *dst, U x) {
+    Pair v;
+    v.a = x; v.b = x + 1; *dst = v; return v;
+}
+void missing(Pair *dst, U x) {
+    Pair v;
+    v.a = x; if (x) v.b = x + 1; *dst = v;
+}
+void twice(Pair *dst, U x) {
+    Pair v;
+    v.a = x; v.b = x + 1; dst[0] = v; dst[1] = v;
+}
+void from_memory(Pair *dst, const Pair *src) {
+    Pair v = *src;
+    v.a++; v.b++; *dst = v;
+}
+void overlap(Pair *dst, U x) {
+    Pair v;
+    v.a = x; v.b = x + 1; ((unsigned char *)&v)[3] = 9; *dst = v;
+}
+typedef struct { U a; unsigned b; } Padded;
+void padding(Padded *dst, U x) {
+    Padded v;
+    v.a = x; v.b = x + 1; *dst = v;
+}
+void indexed(Array *dst, U x) {
+    Array v;
+    v.a[0] = x; v.a[1] = x + 1; v.a[x & 1]++; *dst = v;
+}
+void decay(Array *dst, U x) {
+    Array v;
+    v.a[0] = x; v.a[1] = x + 1; mutate(v.a); *dst = v;
+}
+void compare(Array *dst, U **shared, U **expected, U x) {
+    Array v;
+    v.a[0] = x; v.a[1] = x + 1;
+    __atomic_compare_exchange_n(shared, expected, v.a, 0, 5, 5);
+    *dst = v;
+}
+void overflow(Array *dst, U x) {
+    Array v;
+    v.a[0] = x; v.a[1] = x + 1;
+    __builtin_add_overflow(x, 2UL, v.a);
+    *dst = v;
+}
+typedef struct { volatile U a; U b; } Vol;
+void vol(Vol *dst, U x) {
+    Vol v;
+    v.a = x; v.b = x + 1; *dst = v;
+}
+typedef struct { _Atomic(U) a; U b; } Atom;
+void atom(Atom *dst, U x) {
+    Atom v;
+    v.a = x; v.b = x + 1; *dst = v;
+}
+"""
+
+
+def main(aircc, host):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        src, obj, app = (root / name for name in ("cases.c", "cases.o", "app"))
+
+        def compile_obj(*args):
+            sp.run([aircc, *args, "-c", src, "-o", obj], check=True)
+            return obj.read_bytes()
+
+        def run(cc, *args):
+            sp.run([cc, *args, "-o", app], check=True)
+            return sp.check_output([app])
+
+        def accesses(name):
+            asm = sp.check_output(["objdump", "-d", "--no-show-raw-insn",
+                                   "--disassemble=" + name, obj], text=True)
+            assert f"<{name}>:" in asm
+            return sum("(" in line and not re.search(r"\b(lea|nop)", line)
+                       for line in asm.splitlines() if "\t" in line)
+
+        src.write_text(HEADER + POSITIVE)
+        for tier in ("-O0", "-O2", "-O3"):
+            ref = run(host, tier, src)
+            base = compile_obj(tier)
+            assert compile_obj(tier, ON, OFF) == base == compile_obj(tier, OFF)
+            before = {name: accesses(name) for name in ("snapshot", "indices", "report")}
+            assert run(aircc, obj) == ref
+            enabled = compile_obj(tier, ON)
+            assert compile_obj(tier, OFF, ON) == enabled
+            assert run(aircc, obj) == ref
+            if tier == "-O0":
+                assert base == enabled
+            else:
+                for name, count in before.items():
+                    assert accesses(name) < count, (tier, name)
+                assert compile_obj(tier, "-g", ON) == compile_obj(tier, "-g", OFF)
+                no_scope = "--no-air-c-scoped-mem2reg"
+                assert compile_obj(tier, no_scope, ON) == compile_obj(tier, no_scope, OFF)
+
+        src.write_text(HEADER + POSITIVE.split("#include", 1)[0])
+        for flags in (("-O1",), ("-O3", "-fasynchronous-unwind-tables"),
+                      ("-O3", "-ffreestanding", "--target=aarch64-linux-gnu")):
+            assert compile_obj(*flags, ON) == compile_obj(*flags, OFF), flags
+
+        src.write_text(HEADER + NEGATIVE)
+        for tier in ("-O2", "-O3"):
+            assert compile_obj(tier, ON) == compile_obj(tier, OFF), tier
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

@@ -157,8 +157,8 @@ int main(int argc,char **argv) {
   bool explicit_long_double=false,explicit_x64_isa=false,explicit_mabi=false;
   bool explicit_target_isa=false; /* any -m ISA/feature selection */
   bool signaling_nans=false,optimize_switches=false,exceptions=false;
-  bool private_copy_loop=false;
   bool unroll_jam=false;
+  bool private_copy_loop=false,sroa_copy_out=false,sroa_snapshot=false;
   int direct_risc_frame_offsets=-1; /* aggressive C AOT only by default */
   int loop_idioms=-1; /* -1: default on where eligible; 0/1 explicit. */
   int frame_slp=0; /* Default on in optimizing native x64 AOT modes. */
@@ -1119,6 +1119,12 @@ int main(int argc,char **argv) {
     cir_options.features_valid=true;
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_UNROLL_JAM,
       native_cross_x64&&aggressive&&!explicit_mabi&&cir_options.air_unroll&&unroll_jam);
+    bool sroa_eligible=native_cross_x64&&opt_tier>=2&&!debug&&!cir_options.no_sse&&
+      !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_SROA_COPY_OUT,
+      sroa_eligible&&sroa_copy_out);
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_SROA_SNAPSHOT,
+      sroa_eligible&&sroa_snapshot);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_ICACHE_TUNING,
       native_cross_x64&&icache_tuning);
     cir_options.x64_void_return=aggressive&&native_cross_x64&&!explicit_mabi&&x64_void_return;
@@ -1233,6 +1239,11 @@ int main(int argc,char **argv) {
     module.direct_scalar_locals=air_features_test(&cir_options.features,AIR_OPT_FEATURE_DIRECT_ENTRY_LOCALS);
     module.mem_origin_census=census&&*census&&strcmp(census,"0")!=0;
   }
+  /* Three live words are a separate profitability decision. At O2 only
+     eliminate single-word staging, leaving aggregate copies intact. */
+  module.sroa_record_snapshot=opt_tier==3&&cir_options.scoped_mem2reg&&
+    !cir_options.async_unwind&&!module.lto&&
+    air_features_test(&cir_options.features,AIR_OPT_FEATURE_C_SROA_SNAPSHOT);
   fe_lower_cir(&module,program);
   /* Reuse upstream branch/empty-forwarder discovery, but admit only
      explicit source UB terminators in the source-owned proof path. */

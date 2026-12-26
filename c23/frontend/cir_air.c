@@ -681,6 +681,7 @@ static unsigned scalar_mem_aux(CirType t,unsigned width,bool load) {
 #include "cir_air_overflow.inc"
 #include "cir_air_atomic.inc"
 #include "cir_air_shared.inc"
+static unsigned cir_block_succs(const CirFn *, unsigned, unsigned *, unsigned);
 #include "cir_sroa.inc"
 static unsigned widen_abi(Fn *s,unsigned p,CirType t){
   if(awide(t))return whome(s,wnorm(s,wread(s,p),t),t);
@@ -4022,7 +4023,11 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
   if(options&&options->scoped_mem2reg&&!options->async_unwind&&
      options->target!=CIR_TARGET_WASM32&&options->target!=CIR_TARGET_WASM64){
     changed|=cir_inline_module(m,touched);
-    changed|=cir_sroa_module(m,touched);
+    const AirFeatures *sroa=options->features_valid&&options->target==CIR_TARGET_X86_64&&!m->lto
+      ? &options->features : NULL;
+    changed|=cir_sroa_module(m,touched,
+      air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_COPY_OUT),
+      air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_SNAPSHOT));
   }
   changed|=cir_lower_x87(m,touched);
   return changed;

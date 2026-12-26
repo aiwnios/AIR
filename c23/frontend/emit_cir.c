@@ -252,6 +252,18 @@ static void cstore(CL *c,Type *t,CV p,CV v,SrcLoc at){
   cv(c,crecord(t)||t->kind==TY_ARRAY?CIR_COPY:CIR_STORE,t,p,v,at);
 }
 static CV cptroff(CL *c,CV p,CV n,SrcLoc l){return cv(c,CIR_PTRADD,c->ptr,p,n,l);}
+/* CIR_COPY carries top-level qualifiers only. Bound the member walk and
+ * stop at pointers, whose pointees are outside the copied representation. */
+static bool cplain_snapshot_type(const Type *t,unsigned *budget){
+  if(!t||!*budget||t->incomplete||t->address_space||t->is_volatile||t->is_atomic)
+    return false;
+  --*budget;
+  if(t->kind==TY_ARRAY)return cplain_snapshot_type(t->base,budget);
+  if(t->kind==TY_STRUCT||t->kind==TY_UNION)
+    for(const Field *f=t->fields;f;f=f->next)
+      if(!cplain_snapshot_type(f->type,budget))return false;
+  return true;
+}
 static CV ctmp(CL *c,Type *t,SrcLoc l){
   if(t->incomplete)fe_error(l,"incomplete type in fixed C IR local");
   size_t align=t->align;
@@ -259,6 +271,10 @@ static CV ctmp(CL *c,Type *t,SrcLoc l){
      automatic storage to bytes. Other emitters retain their old layout. */
   if(c->m->llvm_source_name&&t->kind==TY_ARRAY&&t->size>=16&&align<16)align=16;
   CirInst loc_inst={.op=CIR_LOCAL,.type=cir_type(c->ptr),.imm=t->size?t->size:1,.hi=align,.loc=l};
+  if(c->m->sroa_record_snapshot&&t->kind==TY_STRUCT&&t->size==24&&align==8){
+    unsigned budget=32;
+    if(cplain_snapshot_type(t,&budget))loc_inst.subop|=CIR_LOCAL_PLAIN_RECORD;
+  }
   if(c->block>1&&!c->m->llvm_source_name)
     return cir_push_entry_local(c->f,loc_inst);
   return ci(c,loc_inst);

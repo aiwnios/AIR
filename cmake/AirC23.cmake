@@ -200,6 +200,14 @@ if(AIR_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_sroa_inline_combines.py"
     "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
   set_tests_properties(air_c23_native_sroa_inline_combines PROPERTIES TIMEOUT 90)
+  add_test(NAME air_c23_native_sroa_copy_out COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_sroa_copy_out.py"
+    "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+  set_tests_properties(air_c23_native_sroa_copy_out PROPERTIES TIMEOUT 90)
+  add_test(NAME air_c23_native_sroa_snapshot COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_sroa_snapshot.py"
+    "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+  set_tests_properties(air_c23_native_sroa_snapshot PROPERTIES TIMEOUT 90)
   add_test(NAME air_c23_host_allocator COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/host_allocator.py"
     "$<TARGET_FILE:aircc>" "$<TARGET_FILE:airc23-fe>" "$<BOOL:${AIR_USE_MIMALLOC}>")

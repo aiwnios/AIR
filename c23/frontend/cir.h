@@ -111,6 +111,7 @@ enum {
   CIR_LOCAL_SCALAR     = 1u << 1, /* AST proved: exact-width non-volatile/atomic scalar */
   CIR_LOCAL_SINGLE_DEF = 1u << 2, /* AST proved: never mutated after initializer */
   CIR_LOCAL_ADDR_TAKEN = 1u << 3, /* AST proved: address taken / escaped */
+  CIR_LOCAL_PLAIN_RECORD = 1u << 4, /* No volatile, atomic or segmented subobjects. */
 };
 
 typedef struct {
@@ -298,6 +299,7 @@ typedef struct {
   bool direct_scalar_params; /* d.txt P1: bind read-only scalar params directly */
   bool mem_origin_census; /* d.txt P0: print declaration-level origin census */
   bool direct_scalar_locals; /* experimental shared entry-prefix read-only locals */
+  bool sroa_record_snapshot; /* source-only request for record qualifier facts */
 } CirModule;
 
 typedef enum {

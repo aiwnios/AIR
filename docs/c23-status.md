@@ -50,6 +50,23 @@ Optimization policy in the public driver:
   and excludes locals live across calls. Disable it with
   `--no-air-c-scoped-mem2reg`. Explicit `--air-c-mem2reg` selects the legacy
   pass unless scoped promotion is explicitly requested.
+- `--air-c-sroa-copy-out` opts into scalar replacement of a private
+  16-byte local copied out once by ordinary struct assignment. It requires
+  two fully initialized 64-bit integer or pointer fields, no address escape
+  and no incoming aggregate copy. The stores remain at the assignment.
+  This requires scoped promotion on native x86-64 SysV C at `-O2` or
+  `-O3` without debug, asynchronous unwind, LTO or PGO.
+  `--no-air-c-sroa-copy-out` restores the default.
+- `--air-c-sroa-snapshot` is an independent opt-in with the same target
+  and scoped promotion requirements. It removes a private unsigned
+  64-bit store staged for a single eight-byte copy at `-O2` and `-O3`.
+  At `-O3` it can also keep a private 24-byte struct in three unsigned
+  words between assignments, including a swap or updates to entire
+  aligned unsigned words in nested members. It reads the original words
+  before intervening assignments and skips words fully overwritten
+  before copy-out. Escapes, calls in the sequence, partial-word stores,
+  volatile or atomic members and unproven offsets retain storage.
+  `--no-air-c-sroa-snapshot` restores the default.
 - At `-O2`/`-O3` on native x86-64, small automatic `const` aggregates
   initialized at entry may have their byte reads folded before inlining.
   The fold uses target byte order and exact integral member layout, not
