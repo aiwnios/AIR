@@ -107,6 +107,7 @@ typedef struct {
   bool exported,entry_candidate,entry_read,virtual_local;
   uint8_t private_bytes;
   bool entry_pointer, reject_pointer, block_value;
+  bool reg_ret_candidate, align_call_result;
   CirType type;
 } Value;
 struct AsmPlacement;
@@ -422,6 +423,39 @@ static void local_use(Fn *s,const CirInst *i){
   if(ca)for(size_t n=0;n<ca->nops;n++){
     s->values[ca->ops[n].address].private_bytes=0;
     s->values[ca->ops[n].value].private_bytes=0;
+  }
+}
+static void call_result_use(Fn *s,const CirInst *i){
+  /* Register-returned aggregates spill into an 8-byte-aligned private home.
+     Copy into a naturally aligned home if any use can expose or require the
+     object's address (such as decaying an array member inside a returned
+     vector wrapper), while keeping ordinary value-only returns zero-copy. */
+  if(i->a&&s->values[i->a].reg_ret_candidate&&
+     !(i->op==CIR_RETURN&&byref(s->src->result)))
+    s->values[i->a].align_call_result=true;
+  if(i->b&&s->values[i->b].reg_ret_candidate&&i->op!=CIR_COPY)
+    s->values[i->b].align_call_result=true;
+  const CirType *ctypes=cir_arg_types(i);
+  for(size_t n=0;n<cir_nargs(i);n++){
+    CirId id=cir_arg(i,n);
+    if(!id||!s->values[id].reg_ret_candidate)continue;
+    CirType at=ctypes?ctypes[n]:s->values[id].type;
+    if(i->op!=CIR_CALL||!byref(at))
+      s->values[id].align_call_result=true;
+  }
+  const CirAsm *ca=cir_assembly(i);
+  if(ca)for(size_t n=0;n<ca->nops;n++){
+    const CirAsmOperand *o=ca->ops+n;
+    if(o->address&&s->values[o->address].reg_ret_candidate)
+      s->values[o->address].align_call_result=true;
+    if(o->value&&s->values[o->value].reg_ret_candidate){
+      bool vec_in=!s->f.x64_no_sse&&!o->output&&!o->address&&
+        !strcmp(o->constraint,"x")&&o->type.kind==CIR_AGG&&
+        air_x64_vec_abi_bytes(o->type.abi)==o->type.size&&
+        (o->type.size==16||(o->type.size==32&&s->f.use_avx))&&
+        !(o->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK));
+      if(!vec_in)s->values[o->value].align_call_result=true;
+    }
   }
 }
 static unsigned frame(Fn *s,uint64_t size,uint64_t align) {
@@ -1316,6 +1350,10 @@ static unsigned lower(Fn *s,const CirInst *i) {
         s->f.calls[s->f.ncalls-1].mem_read_only=1;
         s->f.calls[s->f.ncalls-1].frame_read_only=1;
       }
+      if(s->values[i->id].align_call_result){
+        unsigned aligned=frame(s,t.size,t.align);
+        x=copy_object(s,t,aligned,x);
+      }
       out=x;
     }
     if(s->llvm_module&&s->f.ncalls==llvm_before+1&&llvm_before<s->llvm_call_cap)
@@ -1511,6 +1549,9 @@ static void prepare(Fn *s) {
           v->private_bytes=(uint8_t)i->imm;
           v->entry_candidate=j==0&&s->promote_entry_locals;
         }
+        if(i->op==CIR_CALL&&!cir_ms_abi(i)&&s->target!=CIR_TARGET_AIRBC&&
+           i->type.kind==CIR_AGG&&reg_abi(i->type)&&i->type.align>8)
+          v->reg_ret_candidate=true;
       }
       if(i->op==CIR_CALL&&s->source_heat_hints&&i->sym&&i->call&&i->call->source_cold){
         if(!s->cold_blocks)s->cold_blocks=fe_alloc(c->len+1);
@@ -1577,6 +1618,7 @@ static void prepare(Fn *s) {
   f->block=calloc(f->nb,sizeof *f->block); f->bcap=f->nb;
   for(size_t j=0;j<c->len;j++)for(size_t k=0;k<c->blocks[j].len;k++){
     const CirInst *i=&c->blocks[j].inst[k];export_if(s,j+1,i->a);export_if(s,j+1,i->b);
+    call_result_use(s,i);
     if(s->forward_local_stores)local_use(s,i);
     if(large_switch&&s->scoped_mem2reg)dispatch_pointer_use(s,j==0,i);
     if(s->promote_entry_locals)entry_local_use(s,j+1,i);
@@ -1925,7 +1967,7 @@ static void translate(Fn *s) {
         s->args[p]=frame(s,1,c->params[p].align);
       }else if(s->param_abi[p]&&!air_x64_vec_abi_bytes(s->param_abi[p])){
         unsigned abi=s->param_abi[p],slot=s->param_slot[p];
-        unsigned home=frame(s,16,8);
+        unsigned home=frame(s,16,c->params[p].align>8?c->params[p].align:8);
         for(unsigned j=0;abi;abi>>=2,j++)if(abi&3){
           unsigned x=words[slot++];
           put(s,AIR_STORE,AIR_U64,byte_offset(s,home,j*8),x,(abi&3)==AIR_ABI_SSE?40:8,0);
@@ -2072,7 +2114,7 @@ static void translate(Fn *s) {
     case CIR_RETURN:
       out->exit=term_exit;out->result=term_value&&!empty_abi(c->result)?get(s,term_value):rawimm(s,0);
       if(f->sysv_ret_abi&&!air_x87_result_slots(f->sysv_ret_abi)){
-        unsigned dst=frame(s,16,8);
+        unsigned dst=frame(s,air_x64_result_home_bytes(f->sysv_ret_abi),8);
         out->result=copy_object(s,c->result,dst,out->result);
       }else if(s->memret){
         unsigned dst=s->retbuf;

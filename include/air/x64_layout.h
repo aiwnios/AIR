@@ -3336,7 +3336,13 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   int have_xmm_home=0;
   for(unsigned j=0;j<x64_abi.n_arg_xmms;j++)if(L->xmm_arg_home[j]){
     have_xmm_home=1;
-    off=(off+15)&~15;off+=(L->ymm_arg_mask&(1u<<j))?32:16;L->xmm_arg_home[j]=-off;
+    off=(off+15)&~15;
+    /* A YMM argument home can escape directly under -fconserve-stack.
+     * Reserve 64 bytes (32 + 31 rounded to 16) so a runtime round-up to
+     * 32 stays inside the slot while keeping `off` 16-byte aligned for
+     * va_base_disp, frame_base_disp, and scalar_home_base. */
+    off+=(L->ymm_arg_mask&(1u<<j))?64:16;
+    L->xmm_arg_home[j]=-off;
   }
   if(have_va){off=(off+15)&~15;off+=176;L->va_base_disp=-off;}
   /* HolyC frame: [frame_base - frame_size .. frame_base + neg_span + 16].
@@ -5604,7 +5610,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   x64_cfi(f,SIZE_MAX,0,0);
   if(f->x64_debug)f->x64_debug(f->x64_debug_context,SIZE_MAX,0);
   /* ---- Prologue ---- */
-  if (!x64_ensure(s, 256 + 9 * (unsigned)__builtin_popcount(L->scalar_home_mask))) return 0;
+  if (!x64_ensure(s, 384 + 9 * (unsigned)__builtin_popcount(L->scalar_home_mask))) return 0;
   if (!L->leaf_noframe) {
     x64_push(s, 5 /* rbp */);
     x64_cfi(f,s->len,-2,0);
@@ -5678,13 +5684,19 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   }
 
 #if !AIR_X64_WIN64
-  for(unsigned j=0;j<x64_abi.n_arg_xmms;j++)if(L->xmm_arg_home[j]){
-    if(L->ymm_arg_mask&(1u<<j))x64_ymm_store(s,j,5,L->xmm_arg_home[j]);
-    else x64_movdqu_ldst(s,j,5,L->xmm_arg_home[j],1);
-  }
   if(L->va_base_disp) {
     for(unsigned j=L->va_gp;j<L->abi.n_int_args;j++)
       x64_store_mem(s,5,L->va_base_disp+(int)(j*8),(unsigned)L->abi.int_args[j],8);
+  }
+  for(unsigned j=0;j<x64_abi.n_arg_xmms;j++)if(L->xmm_arg_home[j]){
+    if(L->ymm_arg_mask&(1u<<j)){
+      unsigned tmp=L->tmp0;
+      x64_lea_disp(s,tmp,5,L->xmm_arg_home[j]+31);
+      x64_alu_imm32(s,4 /* and */,tmp,-32);
+      x64_ymm_store(s,j,tmp,0);
+    }else x64_movdqu_ldst(s,j,5,L->xmm_arg_home[j],1);
+  }
+  if(L->va_base_disp) {
     /* Saving all remaining SSE slots is valid even when AL is zero. It
        avoids a branch and captures the entire 128-bit register image. */
     for(unsigned j=L->va_sse;!f->x64_no_sse && j<8;j++){
@@ -5908,8 +5920,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         if(air_x64_vec_arg_bytes(f->param_f64[idx]) || (f->param_stack && f->param_stack[idx].size)) {
           unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:L->tmp0;
           int d=L->arg_loc[idx];
+          bool ymm_home=air_x64_vec_arg_bytes(f->param_f64[idx])&&L->arg_is_reg[idx]&&
+                        f->param_f64[idx]==AIR_ARG_YMM256;
           if(air_x64_vec_arg_bytes(f->param_f64[idx])&&L->arg_is_reg[idx])d=L->xmm_arg_home[d];
-          x64_lea_disp(s,dst,5,d);x64_store_result_gpr(s,a,L,i,dst);
+          x64_lea_disp(s,dst,5,ymm_home?d+31:d);
+          if(ymm_home)x64_alu_imm32(s,4 /* and */,dst,-32);
+          x64_store_result_gpr(s,a,L,i,dst);
         } else if (air_is_xmm_type(v->type)) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           if (L->arg_is_reg[idx]) {

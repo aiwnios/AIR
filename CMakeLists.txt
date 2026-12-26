@@ -677,6 +677,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_sysv_overaligned COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/sysv-overaligned/check.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+      add_test(NAME air_c23_native_ymm_residue COMMAND sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64-ymm-residue/check.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     endif()
     add_test(NAME air_c23_native_gnu_v4sf_sysv COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-v4sf-sysv/check.sh"
