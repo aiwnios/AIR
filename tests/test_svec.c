@@ -578,6 +578,34 @@ int main(void) {
       }
     }
   }
+  /* Regression: AIR_V128_STORE to frame scratch (32B AVX2 / 64B AVX-512F)
+   * followed by scalar lane reads under AIR_X64_OPT_VECTOR_AA + FULL sched
+   * must keep lanes 2..7 ordered after the vector store (air_aa.h width). */
+  if (air_cpu_features() & (AIR_CPU_AVX2 | AIR_CPU_AVX512F)) {
+    unsigned feat = AIR_FEATURE_AVX2 | AIR_FEATURE_FMA3;
+    if (air_cpu_features() & AIR_CPU_AVX512F) feat |= AIR_FEATURE_AVX512F;
+    B b; build_saxpy_sum(&b, feat, 0);
+    b.f.is_aot = 1;
+    b.f.native_schedule_full = 1;
+    b.f.x64_opt_flags = AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_VECTOR_AA |
+                        AIR_X64_OPT_NO_EGRAPH;
+    size_t sz = 0;
+    SaxpyFn fn = (SaxpyFn)(uintptr_t)compile_rx(AIR_TARGET_X64_SYSV, &b.f, &sz);
+    b_free(&b);
+    if (!fn) return 24;
+    double x[16], y[16], o[16], got = 0.0, want = 0.0;
+    for (int i = 0; i < 16; i++) {
+      x[i] = (double)(1u << (i & 7));
+      y[i] = 0.5 * (double)i;
+      want += 2.5 * x[i] + y[i];
+    }
+    (void)fn(o, x, y, 16, &got);
+    munmap((void *)(uintptr_t)fn, sz);
+    if (fabs(got - want) > 1e-9) {
+      fprintf(stderr, "VECTOR_AA wide-store reduce mismatch: got=%.12g want=%.12g\n", got, want);
+      return 25;
+    }
+  }
 #elif defined(__aarch64__)
   /* Native AArch64 NEON Q-register execution (VL=2 F64): saxpy_sum (fmla +
    * reduce) and cmp_sqrt (fcmgt + umov bitmask + abs + fsqrt + setvl). */

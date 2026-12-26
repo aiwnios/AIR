@@ -577,7 +577,7 @@ static inline int air_cross_vectors(const AirFunction *f) {
     switch (v->op) {
     case AIR_VGET: case AIR_VSET: case AIR_COPY:
     case AIR_V128_LOAD: case AIR_V128_STORE: case AIR_V128_LANE_RR:
-    case AIR_V128_SPLAT_RR:
+    case AIR_V128_SPLAT_RR: case AIR_V256_FMADD_RR:
       break;
     default:
       return 0;

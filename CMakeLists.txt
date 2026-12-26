@@ -121,7 +121,7 @@ add_library(air STATIC src/abi_profile.c src/air.c src/slp.c src/cpu.c src/bc_vm
 # Independently selectable and disabled until native/corpus validation.
 # Only this backend's shared optimizer is affected, not RISC or cheap JIT.
 option(AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST "x64 AOT: prove direct repeated tests over backward-layout edges" OFF)
-option(AIR_EXPERIMENTAL_GUARDED_UNROLL "x64 AOT: unroll proved counted loops retaining cold trap edges" OFF)
+option(AIR_EXPERIMENTAL_GUARDED_UNROLL "x64 AOT: unroll proved counted loops retaining cold trap edges" ON)
 option(AIR_EXPERIMENTAL_C23_HOME_VECTOR "C23: sorted vector for large local-home binding stacks" ON)
 if(AIR_EXPERIMENTAL_C23_HOME_VECTOR)
   set_property(SOURCE c23/frontend/emit_cir.c APPEND PROPERTY COMPILE_DEFINITIONS AIR_EXPERIMENTAL_C23_HOME_VECTOR=1)

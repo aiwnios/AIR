@@ -357,18 +357,30 @@ static inline int air_aa_wide_addr_access(const AirAaFacts *fa,
   return 1;
 }
 
-/* Separately proved vector frame footprint (16B/32B single-address ops). */
+/* Exact byte footprint for a register-SSA vector load/store (16B/32B/64B).
+ * AIR_V128_STORE may carry its concrete width on either the store itself or
+ * its stored vector operand; hardcoding 16B lets the scheduler hoist scalar
+ * reads from lanes 2..7 above a 32B/64B vector store to frame scratch. */
+static inline unsigned air_aa_vec_op_width(const AirFunction *f, const AirValue *v) {
+  unsigned w = air_val_vec_bytes(v);
+  if (!w && v->op == AIR_V128_STORE && f && v->b < f->nv)
+    w = air_val_vec_bytes(&f->v[v->b]);
+  return w ? w : 16u;
+}
+
+/* Separately proved vector frame footprint (16B/32B/64B single-address ops). */
 static inline int air_aa_v128_frame_access_ex(const AirAaFacts *fa,
                                               const AirFunction *f,
                                               unsigned id, AirFrameRange *out) {
   if (!f || id >= f->nv || !(f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA)) return 0;
   const AirValue *v = &f->v[id];
   if (v->op != AIR_V128_LOAD && v->op != AIR_V128_STORE) return 0;
+  unsigned w = air_aa_vec_op_width(f, v);
   int64_t off;
   if (!air_aa_frame_offset_ex(fa, f, v->a, &off) ||
-      off > -16 || off < -(int64_t)f->frame_size)
+      off > -(int64_t)w || off < -(int64_t)f->frame_size)
     return 0;
-  if (out) *out = (AirFrameRange){off, 16, 1};
+  if (out) *out = (AirFrameRange){off, w, 1};
   return 1;
 }
 
@@ -527,7 +539,8 @@ static inline int air_aa_access(const AirAaFacts *fa, const AirFunction *f,
   if (v->op != AIR_LOAD && v->op != AIR_STORE) {
     if (v->op == AIR_V128_LOAD || v->op == AIR_V128_STORE ||
         v->op == AIR_V128_BIN_RR)
-      return air_aa_wide_addr_access(fa, f, v->a, 16u,
+      return air_aa_wide_addr_access(fa, f, v->a,
+                                     v->op == AIR_V128_BIN_RR ? 16u : air_aa_vec_op_width(f, v),
                                      v->op != AIR_V128_LOAD, out);
     if (v->op == AIR_MEMSET_SMALL) {
       unsigned n = (unsigned)v->imm;
