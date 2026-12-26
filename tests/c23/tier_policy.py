@@ -29,7 +29,11 @@ with TemporaryDirectory() as tmp:
                                    text=True, cwd=tmp)
         asm = run("-fverbose-asm", "-S", "-o", "-")
         expected = f"AIR AOT policy exact: bounded-unroll={unroll} certified-slp-request={slp} heavy={heavy}"
-        assert expected in asm and ("# AIR graph-regalloc " in asm) == graph, args
+        # Only the last optimization-level spelling determines the explicit
+        # aggressive experiment policy; heavy caps are still on at plain O3.
+        last_level = next(a for a in reversed(args.split()) if a.startswith("-O") or a == "--air-tier3")
+        aggressive = int(last_level in ("--air-tier3", "-O3-aggressive"))
+        assert expected + f" aggressive={aggressive}" in asm and ("# AIR graph-regalloc " in asm) == graph, args
         cir = run("--emit-cir", "-o", "-")
         body = cir.split("function @exact(", 1)[1].split("\n}", 1)[0]
         assert ("branch " not in body) == bool(unroll), args

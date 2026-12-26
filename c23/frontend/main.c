@@ -614,6 +614,7 @@ int main(int argc,char **argv) {
     !kernel&&!cir_options.async_unwind;
   cir_options.slp=(slp>0||(slp<0&&(opt_tier>=2||heavy)))&&!kernel;
   cir_options.heavy=(heavy||opt_tier>=3)&&!kernel;
+  cir_options.aggressive_aot=heavy&&!kernel;
   /* Enable scoped_mem2reg from -O1 so -O1 promotes locals out of the stack
      (beating tcc at runtime) while skipping heavier -O2/-O3 passes. */
   cir_options.lowbits_operands=opt_tier>=2&&lowbits_operands;
