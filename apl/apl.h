@@ -196,6 +196,7 @@ typedef enum {
   APL_P_COMPRESS,   /* / (dyadic with array left operand: replicate/compress) */
   APL_P_COMPRESS1,  /* ⌿ (dyadic first-axis replicate/compress) */
   APL_P_FOREIGN_CALL,   /* AIRPL-specific explicit ⎕FCALL binding */
+  APL_P_WHERE,      /* ⍸ Where */
 } AplPrim;
 
 typedef enum {
@@ -496,6 +497,7 @@ AplStatus apl_bind_func(AplCtx *ctx, const char *name, const AplAst *src,
 
 /* Structural array operations (array.c) */
 AplStatus apl_op_iota(AplCtx *ctx, const AplArray *y, AplArray *out);
+AplStatus apl_op_where(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_shape(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_reshape(AplCtx *ctx, const AplArray *x, const AplArray *y,
                          AplArray *out);

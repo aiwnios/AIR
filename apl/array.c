@@ -957,6 +957,68 @@ static bool read_axis_integer(const AplArray *a, uint64_t i, int64_t *out) {
   return false;
 }
 
+/* Where replicates each row-major coordinate by the multiplicity in Y.
+ * Rank-one coordinates are simple indices; other ranks use enclosed vectors
+ * of coordinates (including an empty coordinate for a scalar). */
+AplStatus apl_op_where(AplCtx *ctx, const AplArray *y, AplArray *out) {
+  CHECK_DOMAIN(y->elem != APL_CHAR && y->elem != APL_BOX,
+               "DOMAIN ERROR: Where expects non-negative integer counts");
+  bool bitvec = y->rank == 1 && y->elem == APL_BIT && y->contiguous &&
+                (y->origin & 63) == 0 && y->count;
+  const uint64_t *bits = bitvec ? PTR_BIT(y) + (y->origin >> 6) : NULL;
+  uint64_t total = 0;
+  if (bits) {
+    uint64_t nw = apl_bit_words(y->count);
+    for (uint64_t w = 0; w < nw; ++w)
+      total += (unsigned)__builtin_popcountll(bits[w] & (w+1 == nw ? BIT_TAIL(y->count) : ~UINT64_C(0)));
+  } else {
+    for (uint64_t i = 0; i < y->count; ++i) {
+      int64_t n;
+      CHECK_DOMAIN(read_axis_integer(y, i, &n) && n >= 0,
+                   "DOMAIN ERROR: Where expects non-negative integer counts");
+      CHECK(!ckd_add(&total, total, (uint64_t)n), APL_ERR_LIMIT, "WS FULL: Where result too large");
+    }
+  }
+  TRY(apl_alloc(ctx, y->rank == 1 ? APL_I64 : APL_BOX, 1, &total, out));
+  if (!total) return APL_OK;
+  uint64_t dst = 0;
+  if (bits) {
+    uint64_t nw = apl_bit_words(y->count);
+    for (uint64_t w = 0; w < nw; ++w) {
+      uint64_t v = bits[w] & (w+1 == nw ? BIT_TAIL(y->count) : ~UINT64_C(0));
+      while (v) {
+        PTR_I64(out)[dst++] = ctx->io + (int64_t)(w*64 + (unsigned)__builtin_ctzll(v));
+        v &= v-1;
+      }
+    }
+  } else {
+    for (uint64_t i = 0; i < y->count; ++i) {
+      int64_t n = 0;
+      (void)read_axis_integer(y, i, &n);  /* validated in the size pass */
+      if (n == 0) continue;
+      if (y->rank == 1) {
+        for (int64_t k = 0; k < n; ++k) PTR_I64(out)[dst++] = (int64_t)i + ctx->io;
+      } else {
+        uint64_t len = y->rank, pos = i;
+        AplArray coord;
+        AplStatus st = apl_alloc(ctx, APL_I64, 1, &len, &coord);
+        if (st != APL_OK) { apl_release(out); return st; }
+        for (int d = (int)y->rank-1; d >= 0; --d) {
+          PTR_I64(&coord)[d] = (int64_t)(pos % y->extent[d]) + ctx->io;
+          pos /= y->extent[d];
+        }
+        PTR_BOX(out)[dst++] = coord; /* transfer the first reference */
+        for (int64_t k = 1; k < n; ++k) { PTR_BOX(out)[dst++] = coord; apl_retain(&coord); }
+      }
+    }
+  }
+  if (y->rank == 1) {
+    SET_FL(out, APL_FL_ASC);
+    RANGE_SET(out, PTR_I64(out)[0], PTR_I64(out)[dst-1]);
+  }
+  return APL_OK;
+}
+
 AplStatus apl_op_iota(AplCtx *ctx, const AplArray *y, AplArray *out) {
   if (y->rank != 0 && !(y->rank == 1 && y->count == 1))
     return apl_set_err(ctx, APL_ERR_RANK, "RANK ERROR: iota expects non-negative scalar integer");

@@ -2148,6 +2148,7 @@ static AplStatus apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     if (is_scalar_prim(fn->prim)) return eval_scalar_monad(ctx, fn->prim, y, out);
     switch (fn->prim) {
     case APL_P_RHO:       return apl_op_shape(ctx, y, out);
+    case APL_P_WHERE:     return apl_op_where(ctx, y, out);
     case APL_P_IOTA:      return apl_op_iota(ctx, y, out);
     case APL_P_COMMA:     return apl_op_ravel(ctx, y, out);
     case APL_P_CATFIRST:  return apl_op_table(ctx, y, out);
