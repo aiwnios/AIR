@@ -204,7 +204,8 @@ static int x64_simd_result(const AirFunction *f, const AirAllocation *a, unsigne
   if (v->op == AIR_V256_FMADD_RR)
     return (v->vec_bytes >= 32 && r >= 0 && r != a->reg[v->a] && r != a->reg[v->b]) ? r : -1;
   if (v->op != AIR_V128_LANE_RR || v->aux == AIR_LANE_SCAN_ADD ||
-      v->aux == AIR_LANE_SPLAT_LAST)
+      v->aux == AIR_LANE_SPLAT_LAST || v->aux == AIR_LANE_PAIR_ADD64 ||
+      v->aux == AIR_LANE_PAIR_MUL32)
     return -1;
   return v->vec_bytes >= 32 || r == a->reg[v->a] ? r : -1;
 }

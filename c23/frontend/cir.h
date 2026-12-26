@@ -343,6 +343,7 @@ typedef struct {
   bool air_unroll; /* bounded known-trip loop unroll before AIR codegen */
   bool slp; /* select guarded SLP when the AIRcc SLP pass is linked */
   bool heavy; /* AOT heavy mode: aggressive unroll caps and Tier-3 bucket */
+  bool aggressive_aot; /* explicit -O3-aggressive / --air-tier3, not ordinary -O3 */
   const struct AirSlpCertificate *slp_certificate; /* typed-CIR provenance; NULL = no-op */
   bool air_multi_address;
   bool vector_aa; /* independent native x64 vector frame-range experiment */

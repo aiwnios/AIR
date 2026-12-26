@@ -3238,6 +3238,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         s.f.native_schedule_full=1;
       s.f.enable_unroll=options->air_unroll;
       s.f.heavy_opt=options->heavy;
+      if(options->aggressive_aot&&s.f.is_aot&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi)
+        s.f.x64_opt_flags|=AIR_X64_OPT_AGGRESSIVE_AOT;
       /* The remaining AIR_X64_OPT_* policy bits are consumed by x86-64
        * codegen only; do not set them for other targets. LOCAL_SLOTS is
        * implemented in the shared optimizer and stays target-independent. */
@@ -3252,9 +3254,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->air_strict_aliasing)s.f.x64_opt_flags|=AIR_X64_OPT_STRICT_ALIAS;
       if(options->air_skip_verify)s.f.skip_verify=1;
       if(s.verbose_asm)
-        fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u\n",
+        fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u aggressive=%u\n",
                 s.src->name,(unsigned)s.f.enable_unroll,(unsigned)options->slp,
-                (unsigned)s.f.heavy_opt);
+                (unsigned)s.f.heavy_opt,!!(s.f.x64_opt_flags&AIR_X64_OPT_AGGRESSIVE_AOT));
     }
     translate(&s);
     if(s.verbose_asm&&s.target==CIR_TARGET_X86_64)

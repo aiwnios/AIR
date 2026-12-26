@@ -25,7 +25,9 @@ enum {
   AIR_X64_SELECT_LABEL_DISPATCH = 4u,
   /* C O3 AOT policy, independent of the scheduling tier. Requires REMAT. */
   AIR_X64_SELECT_GRAPH_LEAF_REMAT = 8u,
-  AIR_X64_SELECT_LABEL_MASK = 16u
+  AIR_X64_SELECT_LABEL_MASK = 16u,
+  /* Individually disable the aggressive AOT paired-stripe transform. */
+  AIR_X64_SELECT_PAIR_TILE = 64u
 };
 
 #ifndef AIR_EXPERIMENTAL_E2K_SSA
@@ -170,7 +172,9 @@ typedef enum {
   /* Two qword pairs; all three 16-byte spans snapshotted before store.
    * D[j] += X[j^1] + Y[j] (PAIR_ADD64), or
    * D[j] += X[j^1] + lo32(X[j]^Y[j])*hi32(X[j]^Y[j]) (PAIR_MUL32).
-   * Requires ACCUMULATE flag; these modes consume both b and c. */
+   * Requires ACCUMULATE flag; these modes consume both b and c.
+   * On a typed V128_LANE_RR these same lanes are pure contributions
+   * from X,Y (no implicit D, no ACCUMULATE, 2 x u64 only). */
   AIR_LANE_PAIR_ADD64=30, AIR_LANE_PAIR_MUL32=31,
   /* Packed IEEE-754 min/max/sqrt and intra-vector prefix scan / splat-last
    * for register-SSA V128/V256/V512 & AIR_SVEC ops (placed above the
@@ -506,6 +510,9 @@ enum {
   /* AOT/hot tiers: whole-function linear scan with lifetime holes in place
    * of the per-block register scan. JIT/fast tiers keep the per-block scan. */
   AIR_X64_OPT_GLOBAL_REGALLOC = 131072u,
+  /* Explicit aggressive native AOT policy. Ordinary -O3 still uses the
+   * historical heavy_opt caps without selecting additional experiments. */
+  AIR_X64_OPT_AGGRESSIVE_AOT = 1u << 18,
   /* Bounded, pressure-neutral effective-address reuse across integer memory consumers. */
   AIR_X64_OPT_MULTI_ADDRESS = 1u << 19,
   /* A producer certifies the ELF entry alignment byte in AirFunction.
@@ -527,7 +534,7 @@ enum {
 };
 /* Contiguous legacy bits through GLOBAL_REGALLOC, followed by sparse opt-ins. */
 #define AIR_X64_OPT_KNOWN_MASK \
-  ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC | ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC - 1u) | AIR_X64_OPT_MULTI_ADDRESS | AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH | AIR_X64_OPT_LABEL_SCHED | AIR_X64_OPT_LABEL_COMBINE | AIR_X64_OPT_VECTOR_AA)
+  ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC | ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC - 1u) | AIR_X64_OPT_AGGRESSIVE_AOT | AIR_X64_OPT_MULTI_ADDRESS | AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH | AIR_X64_OPT_LABEL_SCHED | AIR_X64_OPT_LABEL_COMBINE | AIR_X64_OPT_VECTOR_AA)
 /* Producer attestation in the unused immediate of a compiler-owned RAW_ASM
  * ELF label. Every indirect C jump targets one such label or an AIR_LADDR.
  * Unknown/untagged producers keep the all-block successor approximation.

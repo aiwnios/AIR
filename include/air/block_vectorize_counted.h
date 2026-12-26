@@ -6127,6 +6127,8 @@ typedef struct {
   char lines[AIR_VP_TRIAL_LOOPS][256];
 } AirVpTrial;
 
+#include "block_vectorize_pair_tile.h"
+
 static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan *p,
                           int resident, AirVpTrial *trial) {
   unsigned vec_blks = p->is_countdown
@@ -6524,7 +6526,11 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
       best.scratch = -(int64_t)(f->frame_size + (int)best.scratch_bytes);
     }
   }
-  return air_vp_execute(f, w, &best, resident, trial);
+  int emitted = air_vp_execute(f, w, &best, resident, trial);
+  if (emitted && !trial && target == AIR_TARGET_X64_SYSV && best.nrecipes == 1 &&
+      (best.recipes[0].lane == AIR_LANE_PAIR_ADD64 || best.recipes[0].lane == AIR_LANE_PAIR_MUL32))
+    air_pt_try(f, w, &best);
+  return emitted;
 }
 
 static inline int air_cv_policy_mode(const AirFunction *f, AirFunction *w, AirTarget target,

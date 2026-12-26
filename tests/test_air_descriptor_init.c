@@ -253,7 +253,8 @@ static void test_function_domains(void) {
   CASE("function x64_select bit 128", x.f.x64_select = 128);
   CASE("function target_features unknown bit",
        x.f.target_features = (uint16_t)(AIR_FEATURE_KNOWN_MASK + 1u));
-  CASE("function x64_opt_flags bit 18", x.f.x64_opt_flags = 1u << 18);
+  CASE("function x64_opt_flags bit 20", x.f.x64_opt_flags = 1u << 20);
+  { Fx x; base(&x); x.f.is_aot=1; x.f.x64_opt_flags=AIR_X64_OPT_AGGRESSIVE_AOT; assert(air_valid(&x.f)); }
   CASE("function npins=33", x.f.npins = 33);
   CASE("function pin_regs=32", do { x.f.npins = 1; x.f.pin_regs[0] = 32; } while (0));
   CASE("function frame_size=-1", x.f.frame_size = -1);
