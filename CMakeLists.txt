@@ -230,6 +230,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_tier_policy COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/tier_policy.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_tier_policy PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_fn_layout_policy COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/fn_layout_policy.py" "$<TARGET_FILE:aircc>" "gcc")
+    set_tests_properties(air_c23_fn_layout_policy PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_global_regalloc COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/global_regalloc_policy.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_global_regalloc PROPERTIES SKIP_RETURN_CODE 77)

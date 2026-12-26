@@ -42,7 +42,8 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("label-dispatch", AIR_X64_SELECT_LABEL_DISPATCH) \
   X("graph-leaf-remat", AIR_X64_SELECT_GRAPH_LEAF_REMAT) \
   X("label-mask", AIR_X64_SELECT_LABEL_MASK) \
-  X("pair-tile", AIR_X64_SELECT_PAIR_TILE)
+  X("pair-tile", AIR_X64_SELECT_PAIR_TILE) \
+  X("pair-keep-x", AIR_X64_SELECT_PAIR_KEEP_X)
 
 /* Forwarded as written. The third column distinguishes explicit disable
    from the default for options with three states. */
@@ -75,6 +76,8 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("var-home-reuse", var_home_reuse, -1) \
   X("retain-values", retain_values, false) \
   X("retain-exports", retain_exports, false) \
+  X("direct-scalar", direct_scalar, false) \
+  X("direct-locals", direct_locals, 0) \
   X("vector-ssa", vector_ssa, 0)
 
 /* The driver forwards only the final setting, in this order. PAIR has

@@ -141,7 +141,9 @@ int main(int argc,char **argv) {
   int loop_idioms=-1; /* -1: default on where eligible; 0/1 explicit. */
   int frame_slp=0; /* Default on in optimizing native x64 AOT modes. */
   int loop_vectorize=-1; /* -1: default on for AOT -O2/-O3; 0/1 explicit. */
-  int vector_ssa=0; /* Opt-in V128 memory-home SSA. */
+  int vector_ssa=-1; /* Default on only for explicit aggressive AOT; 0/1 override. */
+  bool direct_scalar=true;
+  int direct_locals=-1; /* Read-only entry locals: explicit aggressive default. */
   const char *march=NULL;
   int march_seq=-1, avx_on_seq=-1, avx_off_seq=-1, avx2_on_seq=-1, avx2_off_seq=-1, opt_seq=0;
   int fma_seq=-1, bmi_seq=-1, bmi2_seq=-1;
@@ -393,6 +395,18 @@ int main(int argc,char **argv) {
       char *end;const char *v=strchr(a,'=')+1;unsigned long n=strtoul(v,&end,10);
       if(end==v||*end||n>4096||(n&&(n&(n-1))))fe_error((SrcLoc){0},"function alignment must be a power of two from 1 to 4096");
       cir_options.fn_align_log2=1;for(;n>1;n>>=1)cir_options.fn_align_log2++;
+    }
+    else if(pref(a,"--air-fn-layout-align=")){
+      char *end;const char *v=strchr(a,'=')+1;unsigned long n=strtoul(v,&end,10);
+      if(end==v||*end||!n||n>4096||(n&(n-1)))
+        fe_error((SrcLoc){0},"function layout alignment must be a power of two from 1 to 4096");
+      cir_options.fn_layout_align_log2=1;for(;n>1;n>>=1)cir_options.fn_layout_align_log2++;
+    }
+    else if(pref(a,"--air-fn-layout-cold=")){
+      char *end;const char *v=strchr(a,'=')+1;double n=strtod(v,&end);
+      if(end==v||*end||!(n>=0.0&&n<=100.0))
+        fe_error((SrcLoc){0},"function layout cold threshold must be a percentage from 0 to 100");
+      cir_options.fn_layout_cold_percent=n;cir_options.fn_layout_cold_set=true;
     }
     else if(!strcmp(a,"-Wno-frame-larger-than"))
       cir_options.warn_frame_gt=UINT32_MAX; /* disabled */
@@ -831,7 +845,8 @@ int main(int argc,char **argv) {
     if(loop_vectorize>0&&!vector_eligible)
       fe_error((SrcLoc){0},"--air-loop-vectorize requires native source AIR without debug or LTO");
     cir_options.loop_vectorize=loop_vectorize!=0&&vector_eligible;
-    cir_options.vector_ssa=vector_ssa!=0;
+    cir_options.vector_ssa=vector_ssa>0 ||
+      (vector_ssa<0&&cir_options.aggressive_aot&&vector_eligible&&o.target==FE_TARGET_X86_64);
   }
   {
     AirIsaFeatures isa={0};
@@ -1038,8 +1053,8 @@ int main(int argc,char **argv) {
       built|=AIR_X64_SELECT_LABEL_MASK;
     }
     if (cir_options.aggressive_aot) {
-      defaults |= AIR_X64_SELECT_PAIR_TILE;
-      built |= AIR_X64_SELECT_PAIR_TILE;
+      defaults |= AIR_X64_SELECT_PAIR_TILE | AIR_X64_SELECT_PAIR_KEEP_X;
+      built |= AIR_X64_SELECT_PAIR_TILE | AIR_X64_SELECT_PAIR_KEEP_X;
     }
     cir_options.x64_select=(uint8_t)((defaults|select_enable)&~select_disable&built);
     if(opt_tier==3 && cir_options.graph_regalloc && cir_options.air_remat &&
@@ -1105,21 +1120,13 @@ int main(int argc,char **argv) {
   module.merge_switch_returns=opt_tier>=2&&!debug&&!kernel&&is_native_air&&
                               !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
   {
-    static int env_inited = 0, no_direct_scalar = 0, mem_origin_census = 0, direct_locals = 0;
-    if(!env_inited){
-      const char *e1=getenv("AIR_NO_DIRECT_SCALAR");
-      const char *e2=getenv("AIR_MEM_ORIGIN_CENSUS");
-      const char *e3=getenv("AIR_EXPERIMENTAL_DIRECT_LOCALS");
-      no_direct_scalar=(e1&&*e1&&strcmp(e1,"0")!=0)?1:0;
-      mem_origin_census=(e2&&*e2&&strcmp(e2,"0")!=0)?1:0;
-      direct_locals=(e3&&*e3&&strcmp(e3,"0")!=0)?1:0;
-      env_inited=1;
-    }
-    module.direct_scalar_params=(opt_tier>=1&&!debug&&!no_direct_scalar);
-    /* Keep local binding a shared source opt-in, independent of the output
-       backend, using the same proven scalar parameter policy. */
-    module.direct_scalar_locals=module.direct_scalar_params&&direct_locals;
-    module.mem_origin_census=(mem_origin_census!=0);
+    const char *census=getenv("AIR_MEM_ORIGIN_CENSUS"); /* diagnostics only */
+    module.direct_scalar_params=(opt_tier>=1&&!debug&&direct_scalar);
+    /* Keep original typed entry values instead of manufacturing homes.
+       Both native and LLVM producers use this explicit source policy. */
+    module.direct_scalar_locals=module.direct_scalar_params&&
+      (direct_locals>0||(direct_locals<0&&cir_options.aggressive_aot));
+    module.mem_origin_census=census&&*census&&strcmp(census,"0")!=0;
   }
   fe_lower_cir(&module,program);
   /* Reuse upstream branch/empty-forwarder discovery, but admit only

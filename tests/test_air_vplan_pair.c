@@ -62,8 +62,8 @@ static void raw_op(void){
   if(vex&&!__builtin_cpu_supports("avx"))continue;
   AirMachineCode base={0};
   for(unsigned keep=0;keep<2;keep++){
-   assert(!setenv("AIR_X64_PAIR_KEEP_X",keep?"1":"0",1));
    Fx x;begin(&x,0);x.f.loop_vectorize=0;x.f.is_aot=aot;x.f.use_avx=vex;
+   if(keep){x.f.x64_opt_flags=AIR_X64_OPT_AGGRESSIVE_AOT;x.f.x64_select=AIR_X64_SELECT_PAIR_KEEP_X;}
    unsigned d=arg(&x,0),u=arg(&x,1),v=arg(&x,2);
    unsigned r=e(&x,AIR_V128_LANE_MEM,AIR_U64,d,u,(mode?AIR_LANE_PAIR_MUL32:AIR_LANE_PAIR_ADD64)|AIR_LANE_ACCUMULATE,8);
    x.v[r].c=v;block(&x,AIR_RET,r,0);assert(air_valid(&x.f));
@@ -105,48 +105,6 @@ static void raw_op(void){
   }
   air_machine_code_dispose(&base);
  }
- assert(!unsetenv("AIR_X64_PAIR_KEEP_X"));
-}
-
-/* A live typed FP argument/result makes this deliberately conservative loan
- * ineligible; verify that opt-in leaves the exact original native bytes. */
-static void keep_x_fp_fallback(void){
- Fx x;begin(&x,0);x.f.loop_vectorize=0;x.f.is_aot=1;x.f.argc=4;x.f.ret_f64=1;x.abi[3]=1;
- unsigned d=arg(&x,0),u=arg(&x,1),v=arg(&x,2),fp=e(&x,AIR_ARG,AIR_F64,0,0,0,3);
- unsigned r=e(&x,AIR_V128_LANE_MEM,AIR_U64,d,u,AIR_LANE_PAIR_MUL32|AIR_LANE_ACCUMULATE,8);x.v[r].c=v;
- block(&x,AIR_RET,fp,0);assert(air_valid(&x.f));
- AirMachineCode a={0},b={0};assert(!setenv("AIR_X64_PAIR_KEEP_X","0",1));assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&a));
- assert(!setenv("AIR_X64_PAIR_KEEP_X","1",1));assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&b));
- assert(a.size==b.size&&!memcmp(a.bytes,b.bytes,a.size));
- void *p=mmap(NULL,b.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);assert(p!=MAP_FAILED);
- memcpy(p,b.bytes,b.size);assert(!mprotect(p,b.size,PROT_READ|PROT_EXEC));
- double (*fn)(void*,void*,void*,double)=p;
- for(unsigned i=0;i<128;i++){uint64_t d0[2]={i,i+7},x0[2]={i+2,i+3},y0[2]={i+4,i+9};double z=i*0.25-9;assert(fn(d0,x0,y0,z)==z);assert(d0[0]==i+x0[1]&&d0[1]==i+7+x0[0]);}
- assert(!munmap(p,b.size));air_machine_code_dispose(&a);air_machine_code_dispose(&b);
- assert(!unsetenv("AIR_X64_PAIR_KEEP_X"));
-}
-/* The return and all formal parameters are integer, but a live FP
- * intermediate spans the paired operation and must prevent the loan. */
-static void keep_x_scalar_fp_fallback(void){
- Fx x;begin(&x,0);x.f.loop_vectorize=0;x.f.is_aot=1;
- unsigned d=arg(&x,0),u=arg(&x,1),v=arg(&x,2);
- unsigned fp=e(&x,AIR_LOAD,AIR_F64,u,0,8|32,0);
- unsigned r=e(&x,AIR_V128_LANE_MEM,AIR_U64,d,u,AIR_LANE_PAIR_MUL32|AIR_LANE_ACCUMULATE,8);x.v[r].c=v;
- unsigned val=e(&x,AIR_FADD,AIR_F64,fp,fp,0,0);
- e(&x,AIR_STORE,AIR_F64,op(&x,AIR_ADD,d,imm(&x,16)),val,8|32,0);block(&x,AIR_RET,r,0);assert(air_valid(&x.f));
- AirMachineCode a={0},b={0};assert(!setenv("AIR_X64_PAIR_KEEP_X","0",1));assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&a));
- assert(!setenv("AIR_X64_PAIR_KEEP_X","1",1));Fn fn=compile(&x.f,&b);
- assert(a.size==b.size&&!memcmp(a.bytes,b.bytes,a.size));
- for(unsigned i=0;i<128;i++){
-  uint64_t dd[3]={i,i+7,0},xx[2]={0,i+3},yy[2]={i+4,i+9};double z=i*0.25-9;memcpy(xx,&z,8);
-  uint64_t k0=xx[0]^yy[0],k1=xx[1]^yy[1];
-  assert(fn(dd,xx,yy)==(uint64_t)(uintptr_t)dd);
-  assert(dd[0]==i+xx[1]+(uint64_t)(uint32_t)k0*(k0>>32));
-  assert(dd[1]==i+7+xx[0]+(uint64_t)(uint32_t)k1*(k1>>32));
-  double got;memcpy(&got,dd+2,8);assert(got==z*2);
- }
- assert(!munmap((void*)fn,b.size));air_machine_code_dispose(&a);air_machine_code_dispose(&b);
- assert(!unsetenv("AIR_X64_PAIR_KEEP_X"));
 }
 /* Pure register term, combining it with a separately snapshotted D. */
 static void raw_rr(void){
@@ -180,6 +138,48 @@ static void raw_rr(void){
   }
   assert(!munmap((void*)fn,mc.size));air_machine_code_dispose(&mc);
  }
+}
+
+
+/* A live typed FP argument/result makes this deliberately conservative loan
+ * ineligible; verify that opt-in leaves the exact original native bytes. */
+static void keep_x_fp_fallback(void){
+ Fx x;begin(&x,0);x.f.loop_vectorize=0;x.f.is_aot=1;x.f.argc=4;x.f.ret_f64=1;x.abi[3]=1;
+ unsigned d=arg(&x,0),u=arg(&x,1),v=arg(&x,2),fp=e(&x,AIR_ARG,AIR_F64,0,0,0,3);
+ unsigned r=e(&x,AIR_V128_LANE_MEM,AIR_U64,d,u,AIR_LANE_PAIR_MUL32|AIR_LANE_ACCUMULATE,8);x.v[r].c=v;
+ block(&x,AIR_RET,fp,0);assert(air_valid(&x.f));
+ AirMachineCode a={0},b={0};assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&a));
+ x.f.x64_opt_flags=AIR_X64_OPT_AGGRESSIVE_AOT;x.f.x64_select=AIR_X64_SELECT_PAIR_KEEP_X;assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&b));
+ assert(a.size==b.size&&!memcmp(a.bytes,b.bytes,a.size));
+ void *p=mmap(NULL,b.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);assert(p!=MAP_FAILED);
+ memcpy(p,b.bytes,b.size);assert(!mprotect(p,b.size,PROT_READ|PROT_EXEC));
+ double (*fn)(void*,void*,void*,double)=p;
+ for(unsigned i=0;i<128;i++){uint64_t d0[2]={i,i+7},x0[2]={i+2,i+3},y0[2]={i+4,i+9};double z=i*0.25-9;assert(fn(d0,x0,y0,z)==z);assert(d0[0]==i+x0[1]&&d0[1]==i+7+x0[0]);}
+ assert(!munmap(p,b.size));air_machine_code_dispose(&a);air_machine_code_dispose(&b);
+
+}
+/* The return and all formal parameters are integer, but a live FP
+ * intermediate spans the paired operation and must prevent the loan. */
+static void keep_x_scalar_fp_fallback(void){
+ Fx x;begin(&x,0);x.f.loop_vectorize=0;x.f.is_aot=1;
+ unsigned d=arg(&x,0),u=arg(&x,1),v=arg(&x,2);
+ unsigned fp=e(&x,AIR_LOAD,AIR_F64,u,0,8|32,0);
+ unsigned r=e(&x,AIR_V128_LANE_MEM,AIR_U64,d,u,AIR_LANE_PAIR_MUL32|AIR_LANE_ACCUMULATE,8);x.v[r].c=v;
+ unsigned val=e(&x,AIR_FADD,AIR_F64,fp,fp,0,0);
+ e(&x,AIR_STORE,AIR_F64,op(&x,AIR_ADD,d,imm(&x,16)),val,8|32,0);block(&x,AIR_RET,r,0);assert(air_valid(&x.f));
+ AirMachineCode a={0},b={0};assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&a));
+ x.f.x64_opt_flags=AIR_X64_OPT_AGGRESSIVE_AOT;x.f.x64_select=AIR_X64_SELECT_PAIR_KEEP_X;Fn fn=compile(&x.f,&b);
+ assert(a.size==b.size&&!memcmp(a.bytes,b.bytes,a.size));
+ for(unsigned i=0;i<128;i++){
+  uint64_t dd[3]={i,i+7,0},xx[2]={0,i+3},yy[2]={i+4,i+9};double z=i*0.25-9;memcpy(xx,&z,8);
+  uint64_t k0=xx[0]^yy[0],k1=xx[1]^yy[1];
+  assert(fn(dd,xx,yy)==(uint64_t)(uintptr_t)dd);
+  assert(dd[0]==i+xx[1]+(uint64_t)(uint32_t)k0*(k0>>32));
+  assert(dd[1]==i+7+xx[0]+(uint64_t)(uint32_t)k1*(k1>>32));
+  double got;memcpy(&got,dd+2,8);assert(got==z*2);
+ }
+ assert(!munmap((void*)fn,b.size));air_machine_code_dispose(&a);air_machine_code_dispose(&b);
+
 }
 /* A nested stripe fixture: all indices/bases are private SSA slots; the
  * external arrays may overlap arbitrarily. bad selects a structural veto. */

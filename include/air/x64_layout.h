@@ -4133,8 +4133,8 @@ static inline int x64_try_fold_mem_alu(const AirFunction *f,
  * and its fallback are unchanged; no callee-save or new spill is required.
  * Check lazily only when a live paired multiply actually reaches emission. */
 static int x64_pair_keep_x_reg(const AirFunction *f, const X64Layout *L) {
-  const char *enabled = getenv("AIR_X64_PAIR_KEEP_X");
-  if (!enabled || strcmp(enabled, "1") || AIR_X64_WIN64 ||
+  if (!(f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) ||
+      !(f->x64_select & AIR_X64_SELECT_PAIR_KEEP_X) || AIR_X64_WIN64 ||
       L->abi.explicit_profile || L->classic_pop || !f->is_aot || f->x64_no_sse ||
       f->nasms || f->npins || f->ncalls || f->is_vararg ||
       f->has_setjmp || f->x64_gnu_setjmp || f->ret_f64 || f->sysv_ret_abi)
@@ -5618,7 +5618,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             /* PMULUDQ reads only dwords 0 and 2: select key dwords 1 and 3. */
             if (pair_keep_x == -2) {
               pair_keep_x = x64_pair_keep_x_reg(f,L);
-              if (pair_keep_x >= 0 && getenv("AIR_X64_PAIR_KEEP_X_TRACE"))
+              if (pair_keep_x >= 0 && getenv("AIR_CV_TRACE"))
                 fprintf(stderr,"AIR_X64_PAIR_KEEP_X xmm=%d\n",pair_keep_x);
             }
             unsigned hi = pair_keep_x >= 0 ? (unsigned)pair_keep_x : x;

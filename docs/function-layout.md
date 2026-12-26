@@ -106,11 +106,12 @@ Sensitivity-bias experiments do not use this extension. Explicit off
 | Control | Meaning |
 | --- | --- |
 | `--air-fn-layout` / `--no-air-fn-layout` | Enable/disable the pass (frontend and aircc driver). |
-| `AIR_FN_LAYOUT_ALIGN` | Hot entry alignment in bytes, capped at 4096 (default 64). `16` reproduces the ordinary function alignment; use it to separate ordering effects from alignment effects. |
-| `AIR_FN_LAYOUT_COLD` | Cold threshold as a percentage of the hottest weight (default 1). `0` disables the cold split. |
+| `--air-fn-layout-align=BYTES` | Hot entry alignment in bytes, a power of two from 1 to 4096 (default 64). `16` reproduces the ordinary function alignment; use it to separate ordering effects from alignment effects. |
+| `--air-fn-layout-cold=PERCENT` | Cold threshold as a percentage of the hottest weight, from 0 to 100 (default 1). `0` disables the cold split. |
 
-The environment knobs are read only when the pass is enabled; they exist to
-reproduce the alignment-perturbation measurements.
+The typed numeric options are read only when the pass is enabled. Repeated
+options use the last value; no process-wide optimization environment is read.
+These replace `AIR_FN_LAYOUT_ALIGN` and `AIR_FN_LAYOUT_COLD`.
 
 ## Measurement
 

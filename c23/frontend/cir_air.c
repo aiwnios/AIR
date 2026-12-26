@@ -158,7 +158,8 @@ typedef struct {
   int32_t cur_shared_id;      /* CIR node currently being lowered, 0 outside */
   unsigned shared_mem_tag;    /* transient source scalar LOAD/STORE class */
   int32_t *shared_air_ids;     /* CIR node id -> first AIR value id, or -1 */
-  uint32_t *shared_map;       /* flat CIR position -> staged shared node, 0 none */
+  uint32_t *shared_map;       /* full-staged RISC flat-position map */
+  uint32_t shared_lazy_flat, shared_lazy_node; /* x64 consumes CIR in one monotone visit */
   uint32_t shared_lowered_count;
 #if AIR_EXPERIMENTAL_SHARED_CIR_COLUMNS
   AirCirScalarColumns *shared_columns;
@@ -2869,34 +2870,12 @@ static unsigned cir_fn_size_estimate(const CirFn *fn){
   return bytes>UINT_MAX?UINT_MAX:(unsigned)bytes;
 }
 
-static unsigned fn_layout_align_log2(void){
-  const char *v=getenv("AIR_FN_LAYOUT_ALIGN");
-  if(!v||!*v)return 6; /* hot entries on a 64-byte line by default */
-  unsigned long a=strtoul(v,NULL,10);
-  unsigned l=0;
-  while(l<12&&(1ul<<l)<a)l++;
-  return l;
-}
-
-static double fn_layout_cold_percent(void){
-  static int init=0;
-  static double cached=1.0;
-  if(!init){
-    init=1;
-    const char *v=getenv("AIR_FN_LAYOUT_COLD");
-    if(v&&*v){
-      double d=strtod(v,NULL);
-      cached=!(d>=0)?0.0:(d>100.0?100.0:d);
-    }
-  }
-  return cached;
-}
-
 /* Plan the physical order of the module's functions. When a PGO profile is
  * loaded, measured entry counts and per-block call counts drive call-edge
  * affinity directly (falling back to static 2^loop_depth for unmatched
  * functions; unknown is never treated as zero). Returns 1 when a plan was built. */
-static int fn_layout_plan_module(const CirModule *m,const AirPgoProfile *pgo,AirFnLayoutPlan *plan){
+static int fn_layout_plan_module(const CirModule *m,const AirPgoProfile *pgo,
+                                 const CirOptions *options,AirFnLayoutPlan *plan){
   unsigned n=(unsigned)m->len;
   if(n<2)return 0;
   unsigned cap=16;
@@ -2992,8 +2971,9 @@ static int fn_layout_plan_module(const CirModule *m,const AirPgoProfile *pgo,Air
       edges[k]=(AirFnLayoutEdge){s->caller,s->callee,flow};
     }
     for(unsigned j=0;j<n;j++)nodes[j]=(AirFnLayoutNode){w[j],cir_fn_size_estimate(m->fns[j])};
-    ok=air_fn_layout_plan(nodes,n,edges,nsites,fn_layout_align_log2(),
-                          pgo?0.0:fn_layout_cold_percent(),plan);
+    unsigned align=options->fn_layout_align_log2?options->fn_layout_align_log2-1:6;
+    double cold=options->fn_layout_cold_set?options->fn_layout_cold_percent:1.0;
+    ok=air_fn_layout_plan(nodes,n,edges,nsites,align,pgo?0.0:cold,plan);
   }
   free(slots);free(base);free(outf);free(w);free(nw);free(has_pgo);
   free(pgo_blk);free(sites);free(edges);free(nodes);
@@ -3180,7 +3160,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     !wasm_target&&!verify_placement&&!options->debug_input&&m->len>1;
   for(size_t j=0;fn_layout&&j<m->len;j++)
     if(m->fns[j]->section||m->fns[j]->retain||options->function_sections)fn_layout=false;
-  if(fn_layout&&!fn_layout_plan_module(m,pgo_use_loaded?&pgo_prof:NULL,&fnplan))fn_layout=false;
+  if(fn_layout&&!fn_layout_plan_module(m,pgo_use_loaded?&pgo_prof:NULL,options,&fnplan))fn_layout=false;
   for(size_t oi=0;oi<m->len;oi++) {
     size_t j=fn_layout?fnplan.order[oi]:oi;
     CirTarget fn_target=mod_target;
@@ -3296,9 +3276,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->air_strict_aliasing)s.f.x64_opt_flags|=AIR_X64_OPT_STRICT_ALIAS;
       if(options->air_skip_verify)s.f.skip_verify=1;
       if(s.verbose_asm)
-        fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u aggressive=%u\n",
+        fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u aggressive=%u vector-ssa=%u\n",
                 s.src->name,(unsigned)s.f.enable_unroll,(unsigned)options->slp,
-                (unsigned)s.f.heavy_opt,!!(s.f.x64_opt_flags&AIR_X64_OPT_AGGRESSIVE_AOT));
+                (unsigned)s.f.heavy_opt,!!(s.f.x64_opt_flags&AIR_X64_OPT_AGGRESSIVE_AOT),
+                !!(s.f.x64_opt_flags&AIR_X64_OPT_VECTOR_SSA));
     }
     translate(&s);
     if(retain_trace){

@@ -450,7 +450,8 @@ static void parse(Options *o, const Args *a) {
         }
         else if (among(s,frontend_flags) || prefix(s,"-ffp-contract=") || eq(s,"-Wunused-const-variable") ||
                  prefix(s,"-Wunused-const-variable=") || prefix(s,"-Wno-") || prefix(s,"-falign-functions=") ||
-                 prefix(s,"-fmin-function-alignment=") || prefix(s,"-Wframe-larger-than=")) {
+                 prefix(s,"-fmin-function-alignment=") || prefix(s,"-Wframe-larger-than=") ||
+                 prefix(s,"--air-fn-layout-align=") || prefix(s,"--air-fn-layout-cold=")) {
             if (eq(s,"-ffreestanding")) o->freestanding=true;
             else if (eq(s,"-fhosted")) o->freestanding=false;
             else if (eq(s,"--air-freestanding-memory")) o->memory_profile=true;
@@ -1503,6 +1504,8 @@ static void help(void) {
          "  --air-freestanding-memory               Use bundled memory/string ABI (-ffreestanding, x64 SysV user mode)\n"
          "  --[no-]air-fixed-memory-builtins        Native x86-64 fixed-size explicit memory builtins (off by default)\n"
          "  --[no-]air-graph-regalloc                Native x86-64 graph allocator (default at -O3 only)\n"
+         "  --air-fn-layout-align=BYTES      Hot function alignment, power of two (default 64)\n"
+         "  --air-fn-layout-cold=PERCENT     Cold function split threshold, 0 to 100 (default 1)\n"
          "  --air-schedule=fast|full|egraph   E-graph at -O2/-O3; full skips e-graph rewrites\n"
          "  --air-tier3, -O3-aggressive      AOT heavy mode: Tier-3 unroll/SLP caps\n"
          "  --no-air-retain-values / --no-air-retain-exports   Disable private or exported word reuse under -O3-aggressive\n"

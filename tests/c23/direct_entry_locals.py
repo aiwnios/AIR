@@ -69,9 +69,11 @@ int main(void) {
 }
 """
 
-def env(on, census=False):
-    return dict(os.environ, AIR_EXPERIMENTAL_DIRECT_LOCALS=str(int(on)),
-                AIR_MEM_ORIGIN_CENSUS=str(int(census)), AIR_NO_DIRECT_SCALAR="0")
+def env(census=False):
+    return dict(os.environ, AIR_MEM_ORIGIN_CENSUS=str(int(census)))
+
+def flags(on):
+    return ["--air-direct-locals" if on else "--no-air-direct-locals"]
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
@@ -85,14 +87,14 @@ with tempfile.TemporaryDirectory() as tmp:
         for enabled in (False, True):
             obj = root / f"{tier}-{enabled}.o"
             out = root / f"{tier}-{enabled}"
-            result = subprocess.run([cc, "-std=gnu2x", tier, "-c", src, "-o", obj],
-                                    env=env(enabled, True), check=True,
+            result = subprocess.run([cc, "-std=gnu2x", tier, *flags(enabled), "-c", src, "-o", obj],
+                                    env=env(True), check=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             match = re.search(r"locals_direct=(\d+)", result.stderr)
             assert match is not None, result.stderr
             accepted = int(match[1])
             assert (accepted > 0) == (enabled and tier != "-O0"), (tier, accepted)
-            subprocess.run([cc, obj, "-o", out], env=env(enabled), check=True)
+            subprocess.run([cc, obj, "-o", out], env=env(), check=True)
             assert subprocess.check_output([out]) == expected, (tier, enabled)
             objects.append(obj.read_bytes())
         if tier == "-O0":
@@ -104,11 +106,9 @@ unsigned f(unsigned x){ unsigned a=x+7,b=a*3; return a+b; }
 unsigned g(unsigned x){ unsigned a=x+1; unsigned *p=&a; *p+=2; return a; }
 """)
     def dump(enabled, disable_all=False):
-        e = env(enabled)
-        if disable_all:
-            e["AIR_NO_DIRECT_SCALAR"] = "1"
+        opts = flags(enabled) + (["--no-air-direct-scalar"] if disable_all else [])
         return subprocess.check_output(
-            [cc, "-O2", "--emit-cir", clean, "-o", "-"], env=e, text=True)
+            [cc, "-O2", *opts, "--emit-cir", clean, "-o", "-"], env=env(), text=True)
     def counts(text, name):
         body = re.search(r"function @" + name + r"\([^}]+}", text)[0]
         return tuple(len(re.findall(p, body, re.M)) for p in
@@ -121,4 +121,11 @@ unsigned g(unsigned x){ unsigned a=x+1; unsigned *p=&a; *p+=2; return a; }
     assert counts(before, "g") == (2, 3, 3)
     assert counts(after, "g") == (1, 2, 2)
     assert dump(False, True) == dump(True, True)
-    print("direct entry locals: GCC outputs match O0/O1/O2/O3; exact CIR storage and disable guards pass")
+    # Explicit aggressive mode is the default enable; a typed veto keeps
+    # the original representation. Ordinary O3 remains off by default.
+    def cir_mode(*opts):
+        return subprocess.check_output([cc,*opts,"--emit-cir",clean,"-o","-"],env=env(),text=True)
+    assert counts(cir_mode("-O3-aggressive"),"f") == (0,0,0)
+    assert counts(cir_mode("--air-tier3","--no-air-direct-locals"),"f") == (2,3,2)
+    assert counts(cir_mode("-O3"),"f") == (2,3,2)
+    print("direct entry locals: GCC outputs match O0/O1/O2/O3; explicit aggressive default and typed disable guards pass")

@@ -67,10 +67,10 @@ int main(void){
 def run(cmd,env=None):
  q=sp.run([str(x) for x in cmd],env=env,capture_output=True,timeout=180)
  assert q.returncode==0,(cmd,q.returncode,q.stderr.decode(errors='replace'));return q
-def env(value=None,disable=False,census=False):
- e=dict(os.environ);e.pop("AIR_EXPERIMENTAL_DIRECT_LOCALS",None);e["AIR_NO_DIRECT_SCALAR"]=str(int(disable));e["AIR_MEM_ORIGIN_CENSUS"]=str(int(census))
- if value is not None:e["AIR_EXPERIMENTAL_DIRECT_LOCALS"]=str(value)
- return e
+def env(census=False):
+ return dict(os.environ,AIR_MEM_ORIGIN_CENSUS=str(int(census)))
+def opts(value=None,disable=False):
+ return ([] if value is None else ["--air-direct-locals" if value else "--no-air-direct-locals"])+(["--no-air-direct-scalar"] if disable else [])
 with tempfile.TemporaryDirectory(prefix='air-shared-locals-') as tmp:
  d=Path(tmp);s=d/'test.c';s.write_text(source);exe=d/'app'
  expected=[]
@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix='air-shared-locals-') as tmp:
   for backend,ext,flags in [('native','o',['-c']),('llvm','ll',['-S','-emit-llvm'])]:
    outs={}
    for tag,val,disabled in [('default',None,False),('off',0,False),('on',1,False),('kill0',0,True),('kill1',1,True)]:
-    obj=d/f'{backend}-{tag}.{ext}';q=run([cc,'-std=gnu2x',tier,*flags,s,'-o',obj],env=env(val,disabled,True))
+    obj=d/f'{backend}-{tag}.{ext}';q=run([cc,'-std=gnu2x',tier,*opts(val,disabled),*flags,s,'-o',obj],env=env(True))
     accepted=int(re.search(r'locals_direct=(\d+)',q.stderr.decode())[1])
     assert (accepted>0)==(tag=='on' and tier!='-O0'),(backend,tier,tag,accepted)
     outs[tag]=obj.read_bytes()
@@ -97,7 +97,7 @@ with tempfile.TemporaryDirectory(prefix='air-shared-locals-') as tmp:
     obj=d/f'baseline.{ext}';run([Path(a.baseline).resolve(),'-std=gnu2x',tier,*flags,s,'-o',obj],env=env())
     assert obj.read_bytes()==outs['off'],('baseline mismatch',backend,tier)
    print(tier,backend,'default/off and kill-switch exact; on/off GCC+Clang matched',flush=True)
- def dump(v):return run([cc,'-std=gnu2x','-O2','--emit-cir',s,'-o','-'],env=env(v)).stdout.decode()
+ def dump(v):return run([cc,'-std=gnu2x','-O2',*opts(v),'--emit-cir',s,'-o','-'],env=env()).stdout.decode()
  before,after=dump(0),dump(1)
  def counts(t,name):
   body=re.search(r'function @'+name+r'\([^}]+}',t)[0]
@@ -111,7 +111,7 @@ with tempfile.TemporaryDirectory(prefix='air-shared-locals-') as tmp:
  debug=d/'debug.c';debug.write_text('unsigned f(unsigned x){unsigned y=x+1;return y;}')
  debug_objects=[]
  for val in (0,1):
-  o=d/'debug.o';q=run([cc,'-O2','-g','-c',debug,'-o',o],env=env(val,False,True))
+  o=d/'debug.o';q=run([cc,'-O2',*opts(val),'-g','-c',debug,'-o',o],env=env(True))
   assert int(re.search(r'locals_direct=(\d+)',q.stderr.decode())[1])==0
   debug_objects.append(o.read_bytes())
  assert debug_objects[0]==debug_objects[1]
@@ -119,7 +119,7 @@ with tempfile.TemporaryDirectory(prefix='air-shared-locals-') as tmp:
  # direct-parameter scanner sees a cast/address wrapper rather than X_VAR.
  wrapped=d/'wrapped.c'
  wrapped.write_text('extern int twice_fn(void) __attribute__((returns_twice)); unsigned f(unsigned x){unsigned y=x+1;int r=((int(*)(void))&twice_fn)();return y+(unsigned)r;}')
- d0=run([cc,'-O2','--emit-cir',wrapped,'-o','-'],env=env(0)).stdout.decode()
- d1=run([cc,'-O2','--emit-cir',wrapped,'-o','-'],env=env(1)).stdout.decode()
+ d0=run([cc,'-O2',*opts(0),'--emit-cir',wrapped,'-o','-'],env=env()).stdout.decode()
+ d1=run([cc,'-O2',*opts(1),'--emit-cir',wrapped,'-o','-'],env=env()).stdout.decode()
  assert counts(d0,'f')==counts(d1,'f')
  print('shared proof: direct scalar homes reduced; statement-expression, computed goto, returns_twice and debug barriers unchanged')

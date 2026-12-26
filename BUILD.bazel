@@ -1424,6 +1424,7 @@ cc_test(
     for name, args in [
         ("loop_cache", ["$(rootpath :aircc)", "gcc"]),
         ("loop_forward", ["$(rootpath :aircc)", "gcc"]),
+        ("fn_layout_policy", ["$(rootpath :aircc)", "gcc"]),
         ("call_affinity", ["$(rootpath :aircc)", "gcc"]),
         ("cross_alloc", ["$(rootpath :aircc)"]),
         ("cross_simd", ["$(rootpath :aircc)"]),

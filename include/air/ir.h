@@ -26,6 +26,8 @@ enum {
   /* C O3 AOT policy, independent of the scheduling tier. Requires REMAT. */
   AIR_X64_SELECT_GRAPH_LEAF_REMAT = 8u,
   AIR_X64_SELECT_LABEL_MASK = 16u,
+  /* Explicit aggressive native AOT, individually suppressible. */
+  AIR_X64_SELECT_PAIR_KEEP_X = 32u,
   /* Individually disable the aggressive AOT paired-stripe transform. */
   AIR_X64_SELECT_PAIR_TILE = 64u
 };
