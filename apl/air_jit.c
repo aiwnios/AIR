@@ -1323,12 +1323,20 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
   if (!dag_finiteness_guard(ctx, d, 0)) return APL_OK;
   uint8_t out_elem = d->nodes[root_id].elem;
   bool use_vec = dag_can_vec(d, root_id);
+  /* When all input leaves already carry cached APL_FL_F64_BOUND facts that
+   * prove the DAG output finite (<= 2^1023, proved in apl/proofs/Backend.v),
+   * skip the in-loop additive finiteness accumulator and post-scan completely:
+   * halves FP instructions on SAXPY / linear maps with zero soundness loss. */
+  int pre_exp = 0;
+  bool pre_finite = !ctx->fast_math && out_elem == APL_F64 &&
+                    dag_proves_finite_bound(d, false, root_id, &pre_exp);
   /* Checked pointwise maps use the same separately rounded multiply/add in
    * vector and scalar cleanup lanes. Explicit --fast permits contraction. */
   bool allow_fma = use_vec && ctx->fast_math && !ctx->strict_fp_fold;
   bool allow_recip = use_vec && ctx->fast_math && !ctx->strict_fp_fold &&
                      dag_can_hoist_recip(d, out_elem);
-  uint8_t extra = (uint8_t)((use_vec ? 1 : 0) | (allow_fma ? 4 : 0) | (allow_recip ? 8 : 0));
+  uint8_t extra = (uint8_t)((use_vec ? 1 : 0) | (allow_fma ? 4 : 0) |
+                            (allow_recip ? 8 : 0) | (pre_finite ? 16 : 0));
   uint8_t key[96];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_MAP, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
@@ -1347,16 +1355,17 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
 
     if (use_vec) {
       AirType et = apl_to_air_elem(out_elem);
-      bool inline_fin = (!ctx->fast_math && out_elem == APL_F64);
+      bool inline_fin = (!ctx->fast_math && !pre_finite && out_elem == APL_F64);
       unsigned spl_v[DAG_MAX_LEAVES], rec_v[DAG_MAX_LEAVES];
       ab_hoist_svec_scalars_ex(ab, d, out_elem, ptr_v, spl_v, allow_recip ? rec_v : NULL);
       const unsigned *rvp = allow_recip ? rec_v : NULL;
-      unsigned vl = SVL(et), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3));
-      unsigned v_vl = VI64(), v_vl2 = VI64(), v_vb = VI64(), n2_v = VI64(), n1_v = VI64();
+      unsigned vl = SVL(et), vl4 = SHL(vl, I(2));
+      unsigned v_vl = VI64(), n4b_v = VI64(), n1_v = VI64(), bo_v = VI64();
       unsigned v_chk = 0, s_chk = 0;
-      VS(v_vl, vl); VS(v_vl2, vl2); VS(v_vb, vbytes);
-      VS(n2_v, BAND(VG(n_v), SUB(I(0), vl2)));
+      VS(v_vl, vl);
+      VS(n4b_v, SHL(BAND(VG(n_v), SUB(I(0), vl4)), I(3)));
       VS(n1_v, BAND(VG(n_v), SUB(I(0), vl)));
+      VS(bo_v, I(0));
       if (inline_fin) {
         /* IEEE-754 additive finiteness accumulator: any ±Inf or NaN lane makes
          * the sum non-finite (rchk - rchk != 0.0) without paying 2 extra FMAs
@@ -1368,7 +1377,8 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
       }
       END_NEXT(ent);
 
-      BLK(vh2);   END_JNZ(vh2,   ULT(VG(i_v), VG(n2_v)));
+      BLK(vh4);   END_JNZ(vh4,   ULT(VG(bo_v), VG(n4b_v)));
+      BLK(seti);  VS(i_v, SHR(VG(bo_v), I(3))); END_NEXT(seti);
       BLK(vh1);   END_JNZ(vh1,   ULT(VG(i_v), VG(n1_v)));
       BLK(thead); END_JNZ(thead, ULT(VG(i_v), VG(n_v)));
       BLK(exit);
@@ -1380,21 +1390,41 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
         END_RET(exit, I(0));
       }
 
-      /* 2x unrolled length-agnostic vector body (2*VL elements per iter). */
-      BLK(vb2);
-      unsigned iv = VG(i_v), bo0 = SHL(iv, I(3)), bo1 = ADD(bo0, VG(v_vb));
-      unsigned vn0[DAG_MAX_NODES], vn1[DAG_MAX_NODES];
-      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo0, ptr_v, spl_v, rvp, vn0);
-      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo1, ptr_v, spl_v, rvp, vn1);
+      /* 4x unrolled length-agnostic vector body (4*VL elements per iter) with
+       * constant-foldable SVL byte strides and native L1 read prefetch hints. */
+      BLK(vb4);
+      unsigned vb_c  = SHL(SVL(et), I(3));
+      unsigned vb2_c = SHL(vb_c, I(1));
+      unsigned vb3_c = ADD(vb2_c, vb_c);
+      unsigned vb4_c = SHL(vb_c, I(2));
+      unsigned bo0 = VG(bo_v);
       unsigned dp = VG(dst_v);
-      SST(et, ADD(dp, bo0), vn0[root_id]);
-      SST(et, ADD(dp, bo1), vn1[root_id]);
-      if (inline_fin) {
-        unsigned psum = SLANE(AIR_LANE_FADD, AIR_F64, vn0[root_id], vn1[root_id]);
-        VS(v_chk, SLANE(AIR_LANE_FADD, AIR_F64, VG(v_chk), psum));
+      if (host_air_target() != AIR_TARGET_RV64) {
+        unsigned p_off = ADD(bo0, I(512));
+        DO(d->nleaves, {
+          if (!d->leaves[i].is_scalar)
+            PREF(ADD(VG(ptr_v[i]), p_off), 3);
+        });
       }
-      VS(i_v, ADD(iv, VG(v_vl2)));
-      END_JMP(vb2, vh2);
+      unsigned vn0[DAG_MAX_NODES], vn1[DAG_MAX_NODES], vn2[DAG_MAX_NODES], vn3[DAG_MAX_NODES];
+      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo0, ptr_v, spl_v, rvp, vn0);
+      SST(et, ADD(dp, bo0), vn0[root_id]);
+      unsigned bo1 = ADD(bo0, vb_c);
+      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo1, ptr_v, spl_v, rvp, vn1);
+      SST(et, ADD(dp, bo1), vn1[root_id]);
+      unsigned bo2 = ADD(bo0, vb2_c);
+      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo2, ptr_v, spl_v, rvp, vn2);
+      SST(et, ADD(dp, bo2), vn2[root_id]);
+      unsigned bo3 = ADD(bo0, vb3_c);
+      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo3, ptr_v, spl_v, rvp, vn3);
+      SST(et, ADD(dp, bo3), vn3[root_id]);
+      if (inline_fin) {
+        unsigned p01 = SLANE(AIR_LANE_FADD, AIR_F64, vn0[root_id], vn1[root_id]);
+        unsigned p23 = SLANE(AIR_LANE_FADD, AIR_F64, vn2[root_id], vn3[root_id]);
+        VS(v_chk, SLANE(AIR_LANE_FADD, AIR_F64, VG(v_chk), SLANE(AIR_LANE_FADD, AIR_F64, p01, p23)));
+      }
+      VS(bo_v, ADD(bo0, vb4_c));
+      END_JMP(vb4, vh4);
 
       BLK(vb1);
       unsigned iv1 = VG(i_v), bo1s = SHL(iv1, I(3)), vn1s[DAG_MAX_NODES];
@@ -1414,7 +1444,7 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
       VS(i_v, ADD(it, I(1)));
       END_JMP(tbody, thead);
 
-      PATCH(vh2, vb2); PATCH(vh1, vb1); PATCH(thead, tbody);
+      PATCH(vh4, vb4); PATCH(vh1, vb1); PATCH(thead, tbody);
     } else {
       END_NEXT(ent);
       BLK(head); END_JNZ(head, ULT(VG(i_v), VG(n_v)));
@@ -1441,17 +1471,18 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
   prepare_leaf_args(d, ptrs, strides);
   int64_t nonfin = fn(out->owner->data, ptrs, strides, d->count, 0, 0);
   if (!ctx->fast_math && out_elem == APL_F64) {
-    if ((!use_vec || nonfin != 0) && !verify_f64_array_finite(out)) {
-      apl_release(out);
-      return APL_OK; /* replay on ref evaluator for exact DOMAIN ERROR */
-    }
-    /* The vector map already checks finiteness in its emitted loop.
-     * Derive a reusable conservative bound when all inputs have facts;
-     * never add a bulk read to an otherwise unguarded producer. */
-    if (!(out->owner->flags & APL_FL_F64_BOUND)) {
-      int exp;
-      if (dag_proves_finite_bound(d, false, root_id, &exp))
-        apl_f64_set_bound(out, exp);
+    if (pre_finite) {
+      apl_f64_set_bound(out, pre_exp);
+    } else {
+      if ((!use_vec || nonfin != 0) && !verify_f64_array_finite(out)) {
+        apl_release(out);
+        return APL_OK; /* replay on ref evaluator for exact DOMAIN ERROR */
+      }
+      if (!(out->owner->flags & APL_FL_F64_BOUND)) {
+        int exp;
+        if (dag_proves_finite_bound(d, false, root_id, &exp))
+          apl_f64_set_bound(out, exp);
+      }
     }
   }
   if (d->nodes[root_id].range_ok && out->owner && out_elem != APL_F64) {
@@ -1592,6 +1623,13 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       unsigned vb3_c = ADD(vb2_c, vb_c);
       unsigned vb4_c = SHL(vb_c, I(2));
       unsigned bo0 = VG(bo_v);
+      if (host_air_target() != AIR_TARGET_RV64) {
+        unsigned p_off = ADD(bo0, I(512));
+        DO(d->nleaves, {
+          if (!d->leaves[i].is_scalar)
+            PREF(ADD(VG(ptr_v[i]), p_off), 3);
+        });
+      }
       unsigned b0[DAG_MAX_NODES], b1[DAG_MAX_NODES], b2[DAG_MAX_NODES], b3[DAG_MAX_NODES];
       if (fuse_fma) {
         (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo0, ptr_v, spl_v, b0);
@@ -2243,91 +2281,164 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
     VS(v_m, a_m); VS(v_n, a_n); VS(v_k, a_k); VS(v_i, I(0));
 
     if (mode == 1) {
-      /* Mode 1 (i-k-j): contiguous L1-resident C[i,:] and B[k,:], 2*VL F64s/iter. */
-      unsigned vl = SVL(AIR_F64), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3));
-      unsigned v_vl = VI64(), v_vl2 = VI64(), v_vb = VI64();
-      unsigned v_n2 = VI64(), v_n1 = VI64(), v_crow = VI64(), v_arow = VI64(), v_brow = VI64();
-      unsigned v_sa = VF64(), v_va = VSVEC();
-      VS(v_vl, vl); VS(v_vl2, vl2); VS(v_vb, vbytes);
-      VS(v_n2, BAND(a_n, SUB(I(0), vl2))); VS(v_n1, BAND(a_n, SUB(I(0), vl)));
+      /* Mode 1: 4-row x VL register-blocked i-j-k microkernel.
+       * Holds 4 row accumulators (c0..c3) in resident ZMM/NEON Q registers
+       * across the entire K loop (zero C loads/stores in k-loop, 4x B reuse). */
+      unsigned vl = SVL(AIR_F64);
+      unsigned v_vl = VI64(), v_m4 = VI64(), v_n1 = VI64(), v_n8 = VI64();
+      unsigned v_a0 = VI64(), v_c0 = VI64(), v_ak = VI64(), v_bp = VI64();
+      unsigned v_vc0 = VSVEC(), v_vc1 = VSVEC(), v_vc2 = VSVEC(), v_vc3 = VSVEC();
+      unsigned v_sc0 = VF64(), v_sc1 = VF64(), v_sc2 = VF64(), v_sc3 = VF64();
+      VS(v_vl, vl);
+      VS(v_m4, BAND(a_m, SUB(I(0), I(4))));
+      VS(v_n1, BAND(a_n, SUB(I(0), vl)));
+      VS(v_n8, SHL(a_n, I(3)));
       END_NEXT(ent);
 
-      BLK(ihead); END_JNZ(ihead, ULT(VG(v_i), VG(v_m)));
-      BLK(done);  END_RET(done, I(0));
+      /* ---- 4-row blocked main loop: i = 0, 4, 8, ... < m4 ---- */
+      BLK(i4head); END_JNZ(i4head, ULT(VG(v_i), VG(v_m4)));
+      /* Remainder < 4 rows fall through to single-row ihead below. */
+      BLK(ihead);  END_JNZ(ihead, ULT(VG(v_i), VG(v_m)));
+      BLK(done);   END_RET(done, I(0));
 
+      BLK(i4body);
+      unsigned ii4 = VG(v_i);
+      VS(v_a0, ADD(VG(v_a), MUL(ii4, VG(v_as0))));
+      VS(v_c0, MUL(ii4, VG(v_n8)));
+      VS(v_j, I(0));
+      END_NEXT(i4body);
+
+      BLK(j4head); END_JNZ(j4head, ULT(VG(v_j), VG(v_n1)));
+      BLK(j4thead); END_JNZ(j4thead, ULT(VG(v_j), VG(v_n)));
+      BLK(i4next); VS(v_i, ADD(VG(v_i), I(4))); END_JMP(i4next, i4head);
+
+      /* Vector 4xVL tile: 4 resident vector accumulators across k = 0..K-1. */
+      BLK(j4body);
+      unsigned z4 = SSPLAT(AIR_F64, F(0.0));
+      VS(v_vc0, z4); VS(v_vc1, z4); VS(v_vc2, z4); VS(v_vc3, z4);
+      VS(v_ak, VG(v_a0));
+      VS(v_bp, ADD(VG(v_b), SHL(VG(v_j), I(3))));
+      VS(v_kk, I(0));
+      END_NEXT(j4body);
+
+      BLK(k4head); END_JNZ(k4head, ULT(VG(v_kk), VG(v_k)));
+
+      BLK(j4store);
+      unsigned cp0 = ADD(VG(v_dst), ADD(VG(v_c0), SHL(VG(v_j), I(3))));
+      unsigned n8s = VG(v_n8);
+      unsigned cp1 = ADD(cp0, n8s), cp2 = ADD(cp1, n8s), cp3 = ADD(cp2, n8s);
+      SST(AIR_F64, cp0, VG(v_vc0));
+      SST(AIR_F64, cp1, VG(v_vc1));
+      SST(AIR_F64, cp2, VG(v_vc2));
+      SST(AIR_F64, cp3, VG(v_vc3));
+      VS(v_j, ADD(VG(v_j), VG(v_vl)));
+      END_JMP(j4store, j4head);
+
+      BLK(k4body);
+      unsigned ak0 = VG(v_ak), as0 = VG(v_as0);
+      unsigned ak1 = ADD(ak0, as0), ak2 = ADD(ak1, as0), ak3 = ADD(ak2, as0);
+      unsigned bp = VG(v_bp);
+      unsigned vb = SLD(AIR_F64, bp);
+      VS(v_vc0, SFMADD(AIR_F64, SSPLAT(AIR_F64, LDF(ak0)), vb, VG(v_vc0)));
+      VS(v_vc1, SFMADD(AIR_F64, SSPLAT(AIR_F64, LDF(ak1)), vb, VG(v_vc1)));
+      VS(v_vc2, SFMADD(AIR_F64, SSPLAT(AIR_F64, LDF(ak2)), vb, VG(v_vc2)));
+      VS(v_vc3, SFMADD(AIR_F64, SSPLAT(AIR_F64, LDF(ak3)), vb, VG(v_vc3)));
+      VS(v_ak, ADD(ak0, VG(v_as1)));
+      VS(v_bp, ADD(bp, VG(v_bs0)));
+      VS(v_kk, ADD(VG(v_kk), I(1)));
+      END_JMP(k4body, k4head);
+
+      /* Scalar column tail for 4-row block when N % VL != 0. */
+      BLK(j4tbody);
+      VS(v_sc0, F(0.0)); VS(v_sc1, F(0.0)); VS(v_sc2, F(0.0)); VS(v_sc3, F(0.0));
+      VS(v_ak, VG(v_a0));
+      VS(v_bp, ADD(VG(v_b), SHL(VG(v_j), I(3))));
+      VS(v_kk, I(0));
+      END_NEXT(j4tbody);
+
+      BLK(k4thead); END_JNZ(k4thead, ULT(VG(v_kk), VG(v_k)));
+
+      BLK(j4tstore);
+      unsigned tp0 = ADD(VG(v_dst), ADD(VG(v_c0), SHL(VG(v_j), I(3))));
+      unsigned tn8 = VG(v_n8);
+      unsigned tp1 = ADD(tp0, tn8), tp2 = ADD(tp1, tn8), tp3 = ADD(tp2, tn8);
+      STF(tp0, VG(v_sc0)); STF(tp1, VG(v_sc1)); STF(tp2, VG(v_sc2)); STF(tp3, VG(v_sc3));
+      VS(v_j, ADD(VG(v_j), I(1)));
+      END_JMP(j4tstore, j4thead);
+
+      BLK(k4tbody);
+      unsigned tak0 = VG(v_ak), tas0 = VG(v_as0);
+      unsigned tak1 = ADD(tak0, tas0), tak2 = ADD(tak1, tas0), tak3 = ADD(tak2, tas0);
+      unsigned tbp = VG(v_bp), sb = LDF(tbp);
+      VS(v_sc0, FADD(VG(v_sc0), FMUL(LDF(tak0), sb)));
+      VS(v_sc1, FADD(VG(v_sc1), FMUL(LDF(tak1), sb)));
+      VS(v_sc2, FADD(VG(v_sc2), FMUL(LDF(tak2), sb)));
+      VS(v_sc3, FADD(VG(v_sc3), FMUL(LDF(tak3), sb)));
+      VS(v_ak, ADD(tak0, VG(v_as1)));
+      VS(v_bp, ADD(tbp, VG(v_bs0)));
+      VS(v_kk, ADD(VG(v_kk), I(1)));
+      END_JMP(k4tbody, k4thead);
+
+      /* ---- Remainder < 4 rows: 1-row x VL register-blocked loop ---- */
       BLK(ibody);
-      unsigned ii = VG(v_i);
-      unsigned arow = ADD(VG(v_a), MUL(ii, VG(v_as0)));
-      unsigned crow = IDX8(VG(v_dst), MUL(ii, VG(v_n)));
-      unsigned a0 = LDF(arow);
-      VS(v_arow, arow); VS(v_crow, crow); VS(v_brow, VG(v_b));
-      VS(v_sa, a0); VS(v_va, SSPLAT(AIR_F64, a0)); VS(v_j, I(0));
+      unsigned ii1 = VG(v_i);
+      VS(v_a0, ADD(VG(v_a), MUL(ii1, VG(v_as0))));
+      VS(v_c0, MUL(ii1, VG(v_n8)));
+      VS(v_j, I(0));
       END_NEXT(ibody);
 
-      BLK(j0h2); END_JNZ(j0h2, ULT(VG(v_j), VG(v_n2)));
-      BLK(j0h1); END_JNZ(j0h1, ULT(VG(v_j), VG(v_n1)));
-      BLK(j0ht); END_JNZ(j0ht, ULT(VG(v_j), VG(v_n)));
-      BLK(kinit); VS(v_kk, I(1)); END_NEXT(kinit);
+      BLK(j1head);  END_JNZ(j1head, ULT(VG(v_j), VG(v_n1)));
+      BLK(j1thead); END_JNZ(j1thead, ULT(VG(v_j), VG(v_n)));
+      BLK(inext);   VS(v_i, ADD(VG(v_i), I(1))); END_JMP(inext, ihead);
 
-      BLK(khead); END_JNZ(khead, ULT(VG(v_kk), VG(v_k)));
-      BLK(inext); VS(v_i, ADD(VG(v_i), I(1))); END_JMP(inext, ihead);
+      BLK(j1body);
+      VS(v_vc0, SSPLAT(AIR_F64, F(0.0)));
+      VS(v_ak, VG(v_a0));
+      VS(v_bp, ADD(VG(v_b), SHL(VG(v_j), I(3))));
+      VS(v_kk, I(0));
+      END_NEXT(j1body);
 
-      BLK(kbody);
-      unsigned kk = VG(v_kk);
-      unsigned ak = LDF(ADD(VG(v_arow), MUL(kk, VG(v_as1))));
-      VS(v_sa, ak); VS(v_va, SSPLAT(AIR_F64, ak));
-      VS(v_brow, ADD(VG(v_b), MUL(kk, VG(v_bs0))));
-      VS(v_j, I(0));
-      END_NEXT(kbody);
+      BLK(k1head); END_JNZ(k1head, ULT(VG(v_kk), VG(v_k)));
 
-      BLK(jh2); END_JNZ(jh2, ULT(VG(v_j), VG(v_n2)));
-      BLK(jh1); END_JNZ(jh1, ULT(VG(v_j), VG(v_n1)));
-      BLK(jht); END_JNZ(jht, ULT(VG(v_j), VG(v_n)));
-      BLK(knext); VS(v_kk, ADD(VG(v_kk), I(1))); END_JMP(knext, khead);
+      BLK(j1store);
+      SST(AIR_F64, ADD(VG(v_dst), ADD(VG(v_c0), SHL(VG(v_j), I(3)))), VG(v_vc0));
+      VS(v_j, ADD(VG(v_j), VG(v_vl)));
+      END_JMP(j1store, j1head);
 
-      BLK(j0b2);
-      unsigned j0 = VG(v_j), bo0 = SHL(j0, I(3)), bo1 = ADD(bo0, VG(v_vb));
-      unsigned va0 = VG(v_va), cr0 = VG(v_crow), br0 = VG(v_brow);
-      SST(AIR_F64, ADD(cr0, bo0), SLANE(AIR_LANE_FMUL, AIR_F64, va0, SLD(AIR_F64, ADD(br0, bo0))));
-      SST(AIR_F64, ADD(cr0, bo1), SLANE(AIR_LANE_FMUL, AIR_F64, va0, SLD(AIR_F64, ADD(br0, bo1))));
-      VS(v_j, ADD(j0, VG(v_vl2)));
-      END_JMP(j0b2, j0h2);
+      BLK(k1body);
+      unsigned rak = VG(v_ak), rbp = VG(v_bp);
+      VS(v_vc0, SFMADD(AIR_F64, SSPLAT(AIR_F64, LDF(rak)), SLD(AIR_F64, rbp), VG(v_vc0)));
+      VS(v_ak, ADD(rak, VG(v_as1)));
+      VS(v_bp, ADD(rbp, VG(v_bs0)));
+      VS(v_kk, ADD(VG(v_kk), I(1)));
+      END_JMP(k1body, k1head);
 
-      BLK(j0b1);
-      unsigned j1 = VG(v_j), bo1s = SHL(j1, I(3));
-      SST(AIR_F64, ADD(VG(v_crow), bo1s), SLANE(AIR_LANE_FMUL, AIR_F64, VG(v_va), SLD(AIR_F64, ADD(VG(v_brow), bo1s))));
-      VS(v_j, ADD(j1, VG(v_vl)));
-      END_JMP(j0b1, j0h1);
+      BLK(j1tbody);
+      VS(v_sc0, F(0.0));
+      VS(v_ak, VG(v_a0));
+      VS(v_bp, ADD(VG(v_b), SHL(VG(v_j), I(3))));
+      VS(v_kk, I(0));
+      END_NEXT(j1tbody);
 
-      BLK(j0bt);
-      unsigned jt0 = VG(v_j), bot0 = SHL(jt0, I(3));
-      STF(ADD(VG(v_crow), bot0), FMUL(VG(v_sa), LDF(ADD(VG(v_brow), bot0))));
-      VS(v_j, ADD(jt0, I(1)));
-      END_JMP(j0bt, j0ht);
+      BLK(k1thead); END_JNZ(k1thead, ULT(VG(v_kk), VG(v_k)));
 
-      BLK(jb2);
-      unsigned jj = VG(v_j), b0 = SHL(jj, I(3)), b1 = ADD(b0, VG(v_vb));
-      unsigned va = VG(v_va), cr = VG(v_crow), br = VG(v_brow);
-      unsigned c0p = ADD(cr, b0), c1p = ADD(cr, b1);
-      SST(AIR_F64, c0p, SFMADD(AIR_F64, va, SLD(AIR_F64, ADD(br, b0)), SLD(AIR_F64, c0p)));
-      SST(AIR_F64, c1p, SFMADD(AIR_F64, va, SLD(AIR_F64, ADD(br, b1)), SLD(AIR_F64, c1p)));
-      VS(v_j, ADD(jj, VG(v_vl2)));
-      END_JMP(jb2, jh2);
+      BLK(j1tstore);
+      STF(ADD(VG(v_dst), ADD(VG(v_c0), SHL(VG(v_j), I(3)))), VG(v_sc0));
+      VS(v_j, ADD(VG(v_j), I(1)));
+      END_JMP(j1tstore, j1thead);
 
-      BLK(jb1);
-      unsigned jj1 = VG(v_j), b1s = SHL(jj1, I(3)), cp1 = ADD(VG(v_crow), b1s);
-      SST(AIR_F64, cp1, SFMADD(AIR_F64, VG(v_va), SLD(AIR_F64, ADD(VG(v_brow), b1s)), SLD(AIR_F64, cp1)));
-      VS(v_j, ADD(jj1, VG(v_vl)));
-      END_JMP(jb1, jh1);
+      BLK(k1tbody);
+      unsigned rtak = VG(v_ak), rtbp = VG(v_bp);
+      VS(v_sc0, FADD(VG(v_sc0), FMUL(LDF(rtak), LDF(rtbp))));
+      VS(v_ak, ADD(rtak, VG(v_as1)));
+      VS(v_bp, ADD(rtbp, VG(v_bs0)));
+      VS(v_kk, ADD(VG(v_kk), I(1)));
+      END_JMP(k1tbody, k1thead);
 
-      BLK(jbt);
-      unsigned jjt = VG(v_j), bt = SHL(jjt, I(3)), cpt = ADD(VG(v_crow), bt);
-      STF(cpt, FADD(LDF(cpt), FMUL(VG(v_sa), LDF(ADD(VG(v_brow), bt)))));
-      VS(v_j, ADD(jjt, I(1)));
-      END_JMP(jbt, jht);
-
-      PATCH(ihead, ibody); PATCH(j0h2, j0b2); PATCH(j0h1, j0b1); PATCH(j0ht, j0bt);
-      PATCH(khead, kbody); PATCH(jh2, jb2); PATCH(jh1, jb1); PATCH(jht, jbt);
+      PATCH(i4head, i4body); PATCH(j4head, j4body); PATCH(k4head, k4body);
+      PATCH(j4thead, j4tbody); PATCH(k4thead, k4tbody);
+      PATCH(ihead, ibody); PATCH(j1head, j1body); PATCH(k1head, k1body);
+      PATCH(j1thead, j1tbody); PATCH(k1thead, k1tbody);
     } else if (mode == 2) {
       /* Mode 2 (i-j-k): A[i,:] and B[:,j] are contiguous along k (e.g. `X +.× ⍉X`). */
       unsigned vl = SVL(AIR_F64), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3));
@@ -2499,13 +2610,13 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
     VS(v_c, a_c); VS(v_r, a_r); VS(v_i, I(0));
 
     if (use_vec) {
-      unsigned vl = SVL(aty), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3)), vbytes2 = SHL(vl2, I(3));
-      unsigned v_vl = VI64(), v_vb = VI64(), v_vb2 = VI64(), v_c2b = VI64();
-      unsigned v_c2 = VI64(), v_c1 = VI64(), v_p = VI64(), v_pend = VI64();
-      unsigned v_va0 = VSVEC(), v_va1 = VSVEC();
-      VS(v_vl, vl); VS(v_vb, vbytes); VS(v_vb2, vbytes2);
-      unsigned c2 = BAND(a_c, SUB(I(0), vl2));
-      VS(v_c2, c2); VS(v_c2b, SHL(c2, I(3))); VS(v_c1, BAND(a_c, SUB(I(0), vl)));
+      unsigned vl = SVL(aty), vl4 = SHL(vl, I(2));
+      unsigned v_vl = VI64(), v_c4b = VI64(), v_c4 = VI64(), v_c1 = VI64();
+      unsigned v_p = VI64(), v_pend = VI64();
+      unsigned v_va0 = VSVEC(), v_va1 = VSVEC(), v_va2 = VSVEC(), v_va3 = VSVEC();
+      VS(v_vl, vl);
+      unsigned c4 = BAND(a_c, SUB(I(0), vl4));
+      VS(v_c4, c4); VS(v_c4b, SHL(c4, I(3))); VS(v_c1, BAND(a_c, SUB(I(0), vl)));
       END_NEXT(ent);
 
       BLK(rhead); END_JNZ(rhead, ULT(VG(v_i), VG(v_r)));
@@ -2515,19 +2626,22 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
       unsigned rptr = ADD(VG(v_base), MUL(VG(v_i), VG(v_s0)));
       VS(v_row, rptr);
       VS(v_p, rptr);
-      VS(v_pend, ADD(rptr, VG(v_c2b)));
+      VS(v_pend, ADD(rptr, VG(v_c4b)));
       unsigned init_s = (rprim == APL_P_ADD) ? (out_elem == APL_F64 ? F(0.0) : I(0))
                       : (rprim == APL_P_MUL) ? (out_elem == APL_F64 ? F(1.0) : I(1))
                                              : LD_E(out_elem, rptr);
       unsigned vinit = SSPLAT(aty, init_s);
-      VS(v_va0, vinit); VS(v_va1, vinit); VS(v_j, VG(v_c2));
+      VS(v_va0, vinit); VS(v_va1, vinit); VS(v_va2, vinit); VS(v_va3, vinit);
+      VS(v_j, VG(v_c4));
       END_NEXT(rbody);
 
-      BLK(vh2); END_JNZ(vh2, ULT(VG(v_p), VG(v_pend)));
+      BLK(vh4); END_JNZ(vh4, ULT(VG(v_p), VG(v_pend)));
       BLK(vh1); END_JNZ(vh1, ULT(VG(v_j), VG(v_c1)));
 
       BLK(hmerge);
-      VS(v_acc, SRED(rlop, aty, SLANE(rlop, aty, VG(v_va0), VG(v_va1))));
+      unsigned m01 = SLANE(rlop, aty, VG(v_va0), VG(v_va1));
+      unsigned m23 = SLANE(rlop, aty, VG(v_va2), VG(v_va3));
+      VS(v_acc, SRED(rlop, aty, SLANE(rlop, aty, m01, m23)));
       END_NEXT(hmerge);
 
       BLK(thead); END_JNZ(thead, ULT(VG(v_j), VG(v_c)));
@@ -2538,13 +2652,19 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
       VS(v_i, ADD(ii, I(1)));
       END_JMP(rstore, rhead);
 
-      /* Pointer-stepped dual-accumulator inner loop eliminates per-iter SHL+ADD. */
-      BLK(vb2);
+      /* Pointer-stepped 4-accumulator inner loop with constant-foldable strides. */
+      BLK(vb4);
+      unsigned vb_c  = SHL(SVL(aty), I(3));
+      unsigned vb2_c = SHL(vb_c, I(1));
+      unsigned vb3_c = ADD(vb2_c, vb_c);
+      unsigned vb4_c = SHL(vb_c, I(2));
       unsigned rp = VG(v_p);
       VS(v_va0, SLANE(rlop, aty, VG(v_va0), SLD(aty, rp)));
-      VS(v_va1, SLANE(rlop, aty, VG(v_va1), SLD(aty, ADD(rp, VG(v_vb)))));
-      VS(v_p, ADD(rp, VG(v_vb2)));
-      END_JMP(vb2, vh2);
+      VS(v_va1, SLANE(rlop, aty, VG(v_va1), SLD(aty, ADD(rp, vb_c))));
+      VS(v_va2, SLANE(rlop, aty, VG(v_va2), SLD(aty, ADD(rp, vb2_c))));
+      VS(v_va3, SLANE(rlop, aty, VG(v_va3), SLD(aty, ADD(rp, vb3_c))));
+      VS(v_p, ADD(rp, vb4_c));
+      END_JMP(vb4, vh4);
 
       BLK(vb1);
       unsigned j1 = VG(v_j);
@@ -2559,7 +2679,7 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
       VS(v_j, ADD(jt, I(1)));
       END_JMP(tbody, thead);
 
-      PATCH(rhead, rbody); PATCH(vh2, vb2); PATCH(vh1, vb1); PATCH(thead, tbody);
+      PATCH(rhead, rbody); PATCH(vh4, vb4); PATCH(vh1, vb1); PATCH(thead, tbody);
     } else {
       END_NEXT(ent);
       BLK(rhead); END_JNZ(rhead, ULT(VG(v_i), VG(v_r)));

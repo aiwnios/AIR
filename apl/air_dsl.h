@@ -229,6 +229,9 @@ static inline void ab_store_elem(AirBuilder *ab, uint8_t elem, unsigned addr, un
 #define SRED(op, et, v)       ab_emit(ab, AIR_SVEC_REDUCE,   (et),     (v), 0,   0,   (op), (et))
 #define SEXT(et, v, idx)      ab_emit(ab, AIR_SVEC_EXTRACT,  ((et)==AIR_F64?AIR_F64:(et)==AIR_F32?AIR_F32:AIR_I64), (v), (idx),0, 0, (et))
 
+/* Native prefetch hint (x86-64 PREFETCHNTA/T0/T1/T2, AArch64 PRFM). */
+#define PREF(addr, aux) ((void)ab_emit(ab, AIR_PREFETCH, AIR_U64, (addr), 0, 0, (aux), 0))
+
 /* Basic-block framing & forward target patching */
 #define BLK(name)          unsigned b_##name = ab_begin_block(ab)
 #define END_NEXT(name)     ab_seal(ab, b_##name, AIR_NEXT, 0,     0)
