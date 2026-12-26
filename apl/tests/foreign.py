@@ -58,4 +58,27 @@ run(binding('i32','i32(i32)',path='/nonexistent-airpl-ffi-fixture'),'42',err='no
 run(binding('does_not_exist','i32()'),'42',err='not found')
 run(binding('a-b','i32(i32)','i32'),'42',err='ASCII identifiers')
 run(['--ffi','i32'],'',err='usage: --ffi')
+# The piped REPL continues after errors: a rejected argument must not mutate the fixture.
+q = subprocess.run([exe,*bindings], input="'set' ⎕FCALL 42\n'set' ⎕FCALL 1.5\n'get' ⎕FCALL ⍬\n",
+                   text=True, capture_output=True, timeout=5)
+assert q.returncode == 0 and q.stdout.strip() == '42' and 'DOMAIN ERROR' in q.stderr, (q.stdout,q.stderr)
+checks += 1
+
+# Start the real editor with an authorized binding and submit a Unicode expression.
+import os, pty, select, time
+master, slave = pty.openpty()
+child = subprocess.Popen([exe,*bindings], stdin=slave, stdout=slave, stderr=slave)
+def until(needle):
+    seen = bytearray(); deadline = time.monotonic() + 6
+    while needle not in seen:
+        left = deadline - time.monotonic()
+        assert left > 0 and select.select([master],[],[],left)[0], (needle,bytes(seen[-256:]))
+        data = os.read(master,8192); assert data; seen.extend(data)
+try:
+    until(b'\x1b[?2004h'); os.write(master, "'mix' ⎕FCALL 2 3.5 4\r".encode())
+    until(b'\r\n16\r\n'); os.write(master,b'\x04'); assert child.wait(timeout=5) == 0
+finally:
+    if child.poll() is None: child.kill(); child.wait()
+    os.close(master); os.close(slave)
+checks += 1
 print(f'enabled native calls: {checks} checks passed')
