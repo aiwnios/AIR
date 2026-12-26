@@ -1823,6 +1823,66 @@ static AplStatus eval_rank_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
   return st;
 }
 
+/* A speculative matcher can evaluate child expressions before discovering
+ * that its kernel is unsuitable, then the ordinary evaluator replays them.
+ * Both idiom and JIT entry points use this transitive effect gate. It is not
+ * a proof of totality: pure numeric/domain errors still use the ordinary
+ * evaluator when the matcher cannot handle them. */
+static bool probe_safe_d(AplCtx *ctx, const AplAst *ast, AplExprId id,
+                         unsigned depth) {
+  if (!id || id >= ast->len || depth > 64) return false;
+  const AplNode *n = &ast->nodes[id];
+  switch (n->kind) {
+  case APL_N_LITERAL: case APL_N_PRIM:
+    return true;
+  case APL_N_DFN_ARG:
+    return n->flags < 2;
+  case APL_N_VAR: {
+    /* Named functions are always resolved in the global function binding.
+     * A same-named local must not hide an effectful function from this gate. */
+    AplBinding *b = apl_lookup_var(ctx, n->name, n->name_hash);
+    if (b && b->is_func)
+      return probe_safe_d(ctx, &b->fn_ast, b->fn_root, depth + 1);
+    if (ctx->dfn_depth) {
+      const AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+      for (uint8_t i = 0; i < fr->nlocals; ++i)
+        if (fr->locals[i].hash == n->name_hash &&
+            strcmp(fr->locals[i].name, n->name) == 0)
+          return !fr->locals[i].is_lazy ||
+              probe_safe_d(ctx, fr->locals[i].lazy_ast,
+                           fr->locals[i].lazy_expr, depth + 1);
+    }
+    return b != NULL || strcmp(n->name, "⎕IO") == 0 ||
+                        strcmp(n->name, "⎕CT") == 0;
+  }
+  case APL_N_DERIVED1:
+    return probe_safe_d(ctx, ast, n->a, depth + 1);
+  case APL_N_DERIVED2:
+    /* Outer product carries only the right function operand. */
+    return (n->mod == APL_OP_OUTER ||
+            probe_safe_d(ctx, ast, n->a, depth + 1)) &&
+           probe_safe_d(ctx, ast, n->b, depth + 1);
+  case APL_N_STRAND:
+    return probe_safe_d(ctx, ast, n->a, depth + 1) &&
+           (!n->b || probe_safe_d(ctx, ast, n->b, depth + 1));
+  case APL_N_INDEX: case APL_N_TRAIN2: case APL_N_MONAD:
+    return probe_safe_d(ctx, ast, n->a, depth + 1) &&
+           probe_safe_d(ctx, ast, n->b, depth + 1);
+  case APL_N_DYAD: case APL_N_TRAIN3:
+    return probe_safe_d(ctx, ast, n->a, depth + 1) &&
+           probe_safe_d(ctx, ast, n->b, depth + 1) &&
+           probe_safe_d(ctx, ast, n->c, depth + 1);
+  /* A dfn call may contain assignments or recurse. Enter its ordinary frame
+   * once; pure expressions inside that frame remain eligible for fusion. */
+  default:
+    return false;
+  }
+}
+
+bool apl_probe_safe(AplCtx *ctx, const AplAst *ast, AplExprId id) {
+  return probe_safe_d(ctx, ast, id, 0);
+}
+
 /* ---- General Dfn Lazy Pointwise Local Inlining ----
  * Defers pure pointwise array assignments (`dx←⍺-mx`, `res←⍵-b0+b1×⍺`) inside
  * dfn sequences so downstream AIR JIT reductions/maps fuse them directly into
@@ -1942,7 +2002,8 @@ static bool dfn_can_defer_local(const AplCtx *ctx, const AplDfnFrame *fr,
       return false; /* already bound; keep eager overwrite */
   bool has_op = false, has_arr = false;
   AplExprId rm_x = 0;
-  bool is_rm = apl_match_run_mask_arg(ast, as->a, &rm_x);
+  bool is_rm = apl_match_run_mask_arg(ast, as->a, &rm_x) &&
+               apl_probe_safe((AplCtx *)ctx, ast, rm_x);
   if (!is_rm && (!dfn_expr_pure_pointwise(ctx, fr, ast, as->a, 0, &has_op, &has_arr) || !has_op || !has_arr))
     return false;
   int uses = 0;

@@ -20,6 +20,7 @@
 #include "apl.h"
 #include "air/sort.h"
 #include <math.h>
+#include <float.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -170,8 +171,71 @@ void apl_copy_at(AplArray *dst, UJ di, const AplArray *src, J soff) {
     apl_set_bit(dst->owner->data, di, AT_BIT(src, soff));
     R;
   }
+  if (dst->elem == APL_F64) {
+    dst->owner->flags &= (uint8_t)~APL_FL_F64_BOUND;
+    dst->owner->f64_bound = 0;
+  }
   size_t esz = apl_elem_size(dst->elem);
   apl_copy_elem(dst->elem, dst->owner->data + di * esz, src->owner->data + soff);
+}
+
+/* Bounds belong to the initialized owner, not to an arbitrary view or a
+ * cached JIT kernel. Positive facts remain valid under any view; a failed
+ * scan (including NaN/Inf) is never cached, so a finite subview can succeed.
+ * AIRPL buffers have single-threaded, non-atomic ownership. */
+static bool f64_full_owner(const AplArray *a) {
+  return a->owner && a->elem == APL_F64 && a->owner->elem == APL_F64 &&
+         a->contiguous && a->origin == 0 && a->count == a->owner->nelems;
+}
+
+void apl_f64_set_bound(const AplArray *a, int exp) {
+  if (f64_full_owner(a) && !a->owner->range_known && exp >= 0 && exp <= 1024) {
+    a->owner->f64_bound = exp + 1;
+    a->owner->flags |= APL_FL_F64_BOUND;
+  }
+}
+
+bool apl_f64_magnitude_exp(const AplArray *a, bool scan, int *out) {
+  if (!a->count) { *out = 0; return true; }
+  if (!a->owner || a->elem != APL_F64) return false;
+  if (a->owner->elem == APL_F64 && !a->owner->range_known &&
+      (a->owner->flags & APL_FL_F64_BOUND) &&
+      a->owner->f64_bound > 0 && a->owner->f64_bound <= 1025) {
+    *out = (int)a->owner->f64_bound - 1;
+    return true;
+  }
+  if (!scan && a->count != 1) return false;
+  int e = 0;
+#if FLT_RADIX == 2 && DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024
+  /* The unsigned biased exponent (sign and fraction discarded) is
+   * monotone in magnitude. Max=2047 detects every NaN/Inf without a
+   * data-dependent branch in the unit-stride loop. Exponent 1023 gives
+   * a slightly loose but safe bound of 2 even for exactly 1. */
+  if (sizeof(double) == sizeof(uint64_t) && a->contiguous) {
+    const uint8_t *p = a->owner->data + a->origin;
+    uint32_t max_exp = 0;
+    for (uint64_t i = 0; i < a->count; ++i) {
+      uint64_t bits;
+      memcpy(&bits, p + i * sizeof(double), sizeof bits);
+      uint32_t b = (uint32_t)((bits >> 52) & 2047u);
+      if (b > max_exp) max_exp = b;
+    }
+    if (max_exp == 2047) return false;
+    e = max_exp > 1022 ? (int)max_exp - 1022 : 0;
+  } else
+#endif
+  {
+    double max_abs = 0;
+    for (uint64_t i = 0; i < a->count; ++i) {
+      double v = fabs(apl_read_f64_at(a, (int64_t)apl_linear_to_offset(a, i)));
+      if (!(v <= DBL_MAX)) return false;
+      if (v > max_abs) max_abs = v;
+    }
+    if (max_abs > 1.0) (void)frexp(max_abs, &e);
+  }
+  apl_f64_set_bound(a, e);
+  *out = e;
+  return true;
 }
 
 Z void apl_fill_proto(B elem, void *dst, UJ count) {
@@ -361,6 +425,7 @@ AplStatus apl_alloc_reuse(AplCtx *ctx, uint8_t elem, uint8_t rank,
       if (elem == APL_BIT && prev_elem != APL_BIT) memset(buf->data + bytes - 8, 0, 8);
       buf->elem = elem;
       buf->range_known = 0;
+      buf->f64_bound = 0;
       buf->flags = 0;
       buf->nelems = count;
       apl_init_array_desc(out, buf, elem, rank, extent, count);
@@ -599,6 +664,9 @@ AplStatus apl_clone_contiguous(AplCtx *ctx, const AplArray *in, AplArray *out) {
     DO(in->count, apl_copy_at(out, i, in, APL_OFF(in, i)));
   }
   if (in->owner && in->owner->range_known) RANGE_SET(out, in->owner->lo, in->owner->hi);
+  if (in->elem == APL_F64 && in->owner && !in->owner->range_known &&
+      (in->owner->flags & APL_FL_F64_BOUND))
+    apl_f64_set_bound(out, (int)in->owner->f64_bound - 1);
   R APL_OK;
 }
 

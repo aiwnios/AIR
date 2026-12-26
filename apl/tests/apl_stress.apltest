@@ -189,3 +189,39 @@ expect_idiom: ∧/ (¯1↓RS) ≥ 1↓RS == 0
 expect_idiom: ∧/ (1↓(5 5 5 5)) = ¯1↓(5 5 5 5) == 1
 expect_idiom: ∧/ (1↓RS) = ¯1↓RS == 0
 
+
+# Fused numeric backend: intermediate promotion/error must be visible to
+# comparisons, min/max, scan and compress, not just final finite output.
+ct: 1e-14
+bignum: 1
+setup: HX ← 10⍴1e308
+expect: +/1e308=HX×HX == 0
+expect: +/1e308=HX+HX == 0
+expect: +/1e308=HX-¯1e308 == 0
+expect: +/(HX+HX)=(HX+HX) == 10
+expect: +/(HX+HX)<(HX×HX) == 10
+expect: +/1e308=1e308⌊HX×HX == 10
+expect: +/0=1÷HX×HX == 0
+expect: +\1e308=HX×HX == 10⍴0
+expect: +/(1e308=HX×HX)/⍳10 == 0
+setup: HN ← 10⍴¯1e308
+expect: +/1e308=HN+HN == 0
+setup: HM ← 4 4⍴1e308
+expect: +/1e308=HM×HM == 4⍴0
+ct: 0
+expect: +/(HX+HX)=(HX×HX) == 0
+expect: +/(HX+HX)=(HX+HX) == 10
+ct: 1e-14
+# One overflowing lane promotes the entire primitive even if discarded.
+bignum: 0
+expect_err: (10⍴0)/HX×HX => DOMAIN
+expect_err: +/1e308=HX×HX => DOMAIN
+expect_err: +\1e308=HX×HX => DOMAIN
+bignum: 1
+# Exact scalar/vector-tail agreement in checked pointwise maps.
+setup: FMA9 ← 9⍴1.0000000074505806
+expect: ¯1+FMA9×0.9999999925494194 == 9⍴0
+setup: FMA17 ← 17⍴1.0000000074505806
+expect: ¯1+FMA17×0.9999999925494194 == 17⍴0
+setup: MINV ← 10⍴¯9223372036854775808
+expect: +/MINV == ¯92233720368547758080

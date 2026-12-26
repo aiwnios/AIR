@@ -1,0 +1,69 @@
+# AIRPL frontend transformation guards: all checked in REF/JIT/STRICT modes.
+io: 1
+ct: 1e-14
+
+# Selectors retain the selected descriptor, not the domain of dead DAG leaves.
+setup: SV←⍳256
+expect: SV⊢42 == 42
+expect: 42⊣SV == 42
+expect: SV⊣42 == SV
+expect: 42⊢SV == SV
+expect: ⍴SV⊢42 == ⍴42
+expect: ⍴42⊣SV == ⍴42
+setup: MX←2 3⍴⍳6
+setup: SS←1 1⍴7
+expect: MX⊢SS == SS
+expect: ⍴MX⊢SS == 1 1
+expect: SV(+/⊢)42 == 42
+expect: 42(+/⊣)SV == 42
+expect: 1+(SV⊢42) == 43
+expect: SV⊢0⍴0 == 0⍴0
+expect: SV⊢1 0⍴0 == 1 0⍴0
+
+# An optimizer probe must not duplicate/reorder assignments before fallback.
+expect: A←0 ⋄ Z←+/ (A←A+1) ⋄ A == 1
+expect: A←0 ⋄ Z←⌽(A←A+1) ⋄ A == 1
+expect: A←0 ⋄ Z←+/⌽(A←A+1) ⋄ A == 1
+expect: A←0 ⋄ Z←(⌽(A←1+10×A))+(⌽(A←2+10×A)) ⋄ A == 21
+expect: A←0 ⋄ Z←(⌽(A←1+10×A))+(A←2+10×A) ⋄ A == 21
+expect: A←0 ⋄ Z←(⌽(A←A+1))⊢(A←A+10) ⋄ A == 11
+
+# A rank specification is scalar or vector, never an arbitrary matrix.
+setup: M←3 4⍴⍳12
+setup: VX←⍳3
+setup: RS←1 1⍴1
+expect_err: +/⍤RS M => LENGTH
+setup: RS←1 2⍴0 1
+expect_err: VX (+⍤RS) M => LENGTH
+setup: RS←1 1 2⍴0 1
+expect_err: VX (+⍤RS) M => LENGTH
+expect: +/⍤1 M == 10 26 42
+expect: VX (+⍤0 1) M == 3 4⍴2 3 4 5 7 8 9 10 12 13 14 15
+
+# Default CT has real nontransitive witnesses. Check count and exact first value.
+setup: UX←1.5 1.50000000000001 1.50000000000002
+expect_idiom: ((UX⍳UX)=⍳≢UX)/UX == 1⍴1.5
+expect_idiom: 1,(1↓UX)≠¯1↓UX == 1 0 0
+expect_idiom: (1,(1↓UX)≠¯1↓UX)/⍳≢UX == 1⍴1
+setup: DX←1.50000000000001 1.5
+expect_idiom: ∧/(¯1↓DX)≤1↓DX == 1
+expect: ⊃⍋DX == 2
+setup: AX←1.5 1.50000000000001
+expect_idiom: ∧/(¯1↓AX)≥1↓AX == 1
+expect: ⊃⍒AX == 2
+
+ct: 0.1
+setup: UX←1 1.08 1.16
+expect_idiom: ((UX⍳UX)=⍳≢UX)/UX == 1⍴1
+expect_idiom: 1,(1↓UX)≠¯1↓UX == 1 0 0
+expect_idiom: (1,(1↓UX)≠¯1↓UX)/⍳≢UX == 1⍴1
+setup: DX←1.08 1
+expect_idiom: ∧/(¯1↓DX)≤1↓DX == 1
+expect: ⊃⍋DX == 2
+setup: AX←1 1.08
+expect_idiom: ∧/(¯1↓AX)≥1↓AX == 1
+expect: ⊃⍒AX == 2
+# Flag learned by a tolerant check must not change behavior when CT changes.
+ct: 0
+expect: ∧/(¯1↓DX)≤1↓DX == 0
+expect: ∧/(¯1↓AX)≥1↓AX == 0

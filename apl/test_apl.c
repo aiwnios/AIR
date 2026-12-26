@@ -25,6 +25,7 @@
 #include "apl.h"
 #include <assert.h>
 #include <math.h>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -263,7 +264,53 @@ static int run_conformance_file(const char *path) {
   return 0;
 }
 
+/* Owner-bound cache: check reloads, views (including negative stride),
+ * nonfinite values outside the selected view, and both reuse paths. */
+static void test_f64_magnitude_cache(void) {
+  AplCtx ctx;
+  apl_ctx_init(&ctx);
+  AplArray a, scalar, reused;
+  uint64_t ext[] = {4};
+  int e;
+  assert(apl_alloc(&ctx, APL_F64, 1, ext, &a) == APL_OK);
+  double *p = PTR_F64(&a);
+  p[0] = -0.0; p[1] = DBL_TRUE_MIN; p[2] = -4.5; p[3] = 3.0;
+  assert(!apl_f64_magnitude_exp(&a, false, &e));
+  assert(apl_f64_magnitude_exp(&a, true, &e) && e == 3);
+  assert(apl_f64_magnitude_exp(&a, false, &e) && e == 3);
+  AplArray view = a;
+  view.origin = 24; view.count = 2; view.extent[0] = 2;
+  view.stride[0] = -8; view.contiguous = 0;
+  assert(apl_f64_magnitude_exp(&view, false, &e) && e == 3);
+  assert(apl_scalar_f64(&ctx, INFINITY, &scalar) == APL_OK);
+  apl_copy_at(&a, 0, &scalar, scalar.origin);
+  assert(!a.owner->f64_bound);
+  assert(!apl_f64_magnitude_exp(&a, true, &e));
+  assert(apl_f64_magnitude_exp(&view, true, &e) && e == 3);
+  assert(!a.owner->f64_bound); /* view fact must not poison owner */
+  apl_release(&scalar);
+  assert(apl_scalar_f64(&ctx, DBL_MAX, &scalar) == APL_OK);
+  apl_copy_at(&a, 0, &scalar, scalar.origin);
+  assert(apl_f64_magnitude_exp(&a, true, &e) && e == 1024);
+  apl_release(&scalar);
+  AplBuf *old = a.owner;
+  assert(apl_alloc_reuse(&ctx, APL_F64, 1, ext, &a, &reused) == APL_OK);
+  assert(reused.owner == old && !reused.owner->f64_bound);
+  p = PTR_F64(&reused);
+  p[0] = p[1] = p[2] = p[3] = 0.125;
+  assert(apl_f64_magnitude_exp(&reused, true, &e) && e == 0);
+  apl_release(&reused);
+  assert(apl_alloc(&ctx, APL_F64, 1, ext, &a) == APL_OK);
+  assert(!a.owner->f64_bound);
+  p = PTR_F64(&a);
+  p[0] = NAN; p[1] = p[2] = p[3] = 1.0;
+  assert(!apl_f64_magnitude_exp(&a, true, &e));
+  apl_release(&a);
+  apl_ctx_dispose(&ctx);
+}
+
 int main(int argc, char **argv) {
+  test_f64_magnitude_cache();
   AplCtx ref, jit;
   apl_ctx_init(&ref);
   apl_ctx_init(&jit);

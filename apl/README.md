@@ -50,6 +50,19 @@ When running in a TTY, `airpl` provides a raw-mode UTF-8 line editor:
 
 ---
 
+**Checked numeric fusion.** An overflowing F64 intermediate must be promoted
+(or produce a DOMAIN error with bignum disabled) before a consumer can mask
+it. The JIT checks potentially masking DAGs before running them, using
+conservative magnitude bounds from current leaf data; if proof fails, it
+materializes the intermediate using the normal evaluator. The ordinary
+unmasked pointwise loop does not need an additional input scan and still
+checks the final buffer. Checked pointwise maps use separately rounded
+multiply/add in vector lanes and cleanup lanes; explicit `--fast` may
+contract them. Default relaxed reductions and inner products still allow
+reassociation; FMA is admitted only after proving the products finite
+(unchecked in `--fast`). Strict FP retains the reference reduction order.
+
+
 ## Syntax Reference
 
 Every primitive and operator works interchangeably in **standard UTF-8 APL** or **clean ASCII** (never J digraphs). Evaluation is strictly **right-to-left** with equal precedence for all functions, matching Dyalog APL.

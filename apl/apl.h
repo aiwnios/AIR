@@ -99,12 +99,18 @@ typedef struct AplBuf {
   uint32_t refs;
   uint8_t elem;
   uint8_t range_known; /* 1 if lo..hi bounds every element in this buffer */
-  uint8_t flags;       /* APL_FL_SQUEEZED | APL_FL_ASC | APL_FL_DSC */
+  uint8_t flags;       /* APL_FL_SQUEEZED | APL_FL_ASC | APL_FL_DSC | APL_FL_F64_BOUND */
   uint8_t pool_bucket; /* 0..APL_POOL_BUCKETS-1, or 0xFF if unpooled */
   AplCtx *pool_ctx;    /* owning context pool (NULL if detached/unpooled) */
   size_t cap_bytes;
   uint64_t nelems;     /* initialized elements (used by BIG/BIGF/BOX release) */
-  int64_t lo, hi;
+  int64_t lo;
+  union {
+    int64_t hi; /* only meaningful for integer range_known */
+    /* Only valid for F64 with APL_FL_F64_BOUND and !range_known.
+     * Stores 1 + conservative owner exponent, without growing AplBuf. */
+    int64_t f64_bound;
+  };
   uint8_t data[];
 } AplBuf;
 
@@ -462,6 +468,10 @@ void apl_infer_expr(const AplCtx *ctx, const AplAst *ast, AplExprId id,
 size_t apl_buf_bytes(B elem, UJ count);
 void apl_write_i64_at(AplArray *dst, UJ di, J v);
 void apl_copy_at(AplArray *dst, UJ di, const AplArray *src, J soff);
+/* A successful bound proves every element finite and |value| <= 2^exp.
+ * scan=false allows existing owner facts and a scalar load, never a bulk pass. */
+bool apl_f64_magnitude_exp(const AplArray *a, bool scan, int *out);
+void apl_f64_set_bound(const AplArray *a, int exp);
 
 /* Workspace bindings (array.c) */
 uint32_t apl_hash_name(const char *s);
@@ -515,6 +525,11 @@ AplStatus apl_eval_opt(AplCtx *ctx, const AplAst *ast, AplExprId id,
                        AplArray *out);
 AplStatus apl_eval_line(AplCtx *ctx, const char *src, AplArray *out,
                         bool *has_value);
+
+/* An optimizer may probe/replay only expressions without observable effects.
+ * Unknown/recursive calls, assignment, and control flow are conservatively
+ * rejected. Ordinary evaluation can still optimize their pure children. */
+bool apl_probe_safe(AplCtx *ctx, const AplAst *ast, AplExprId id);
 
 /* Fused AIR JIT compiler & dispatcher (air_jit.c) */
 AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,

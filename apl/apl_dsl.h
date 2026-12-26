@@ -116,6 +116,7 @@ static inline bool apl_interval_mul(int64_t xl, int64_t xh, int64_t yl, int64_t 
 #define APL_FL_SQUEEZED ((uint8_t)(1u << 0)) /* already in minimal narrowest rep */
 #define APL_FL_ASC      ((uint8_t)(1u << 1)) /* known sorted ascending (1D view) */
 #define APL_FL_DSC      ((uint8_t)(1u << 2)) /* known sorted descending (1D view) */
+#define APL_FL_F64_BOUND ((uint8_t)(1u << 3)) /* finite owner-wide exponent in f64_bound */
 #define HAS_FL(a, fl)   ((a)->owner && ((a)->owner->flags & (fl)) && (a)->contiguous)
 #define SET_FL(a, fl)   do { if ((a)->owner) (a)->owner->flags |= (fl); } while (0)
 #define CLR_FL(a, fl)   do { if ((a)->owner) (a)->owner->flags &= (uint8_t)~(fl); } while (0)

@@ -585,8 +585,12 @@ static int dag_apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     return dag_apply_dyad(ctx, &b->fn_ast, b->fn_root, x_dag, y_dag, d);
   }
   if (fn->kind == APL_N_PRIM) {
-    if (fn->prim == APL_P_RIGHT) return y_dag;
-    if (fn->prim == APL_P_LEFT)  return x_dag;
+    /* The DAG domain records all registered leaves, not only those
+     * reachable from its result. A dyadic selector can discard the only
+     * nonsingleton and change rank/shape. Its ordinary implementation is
+     * zero-copy and preserves evaluation of both operands. Do not represent
+     * this shape-changing operation as a pointwise DAG alias. */
+    if (fn->prim == APL_P_RIGHT || fn->prim == APL_P_LEFT) return -1;
     /* Algebraic strength reduction: `X ⋆ 2` -> `X × X` so squared norms
      * (`+/ X ⋆ 2`) fuse into 2-wide V128 mulpd instead of scalar pow(). */
     if (fn->prim == APL_P_POW && d->nodes[y_dag].kind == D_LEAF) {
@@ -976,11 +980,9 @@ static void prepare_leaf_args(const AplDag *d, const void **ptrs, int64_t *strid
 }
 
 static bool verify_f64_array_finite(const AplArray *a) {
-  if (a->elem != APL_F64 || !a->owner) return true;
-  const double *p = (const double *)(a->owner->data + a->origin);
-  for (uint64_t i = 0; i < a->count; ++i)
-    if (!isfinite(p[i])) return false;
-  return true;
+  int exp;
+  return a->elem != APL_F64 || !a->owner ||
+         apl_f64_magnitude_exp(a, true, &exp);
 }
 
 /* ---- Target-independent scalable SIMD (AIR_SVEC: RVV / std::simd style) ----
@@ -1161,25 +1163,89 @@ static unsigned ab_emit_dag_svec(AirBuilder *ab, const AplDag *d,
   return ab_emit_dag_svec_nr(ab, d, te, allow_fma, d->nnodes, boff, ptr_v, splat_v, NULL, nv);
 }
 
-/* Verify that any division or sqrt node in `d` cannot have its NaN/Inf masked
- * by a downstream min/max/comparison/logic op before verify_f64_array_finite. */
-static bool dag_div_is_finite_guarded(const AplCtx *ctx, const AplDag *d) {
-  if (ctx->fast_math) return true;
-  bool has_div[DAG_MAX_NODES];
+/* A finite final buffer is not evidence that every primitive was finite.
+ * BIGF promotion (or DOMAIN ERROR with bignum disabled) happens before the next
+ * primitive. Comparisons, min/max, division and filtering can erase Inf/NaN.
+ * Check only DAGs where an intermediate could disappear; common plain maps
+ * retain the existing post-kernel finite check and need no extra input pass. */
+static bool dag_needs_finite_proof(const AplDag *d, uint64_t discarded) {
+  bool risky[DAG_MAX_NODES];
   for (uint8_t i = 0; i < d->nnodes; ++i) {
     const DagNode *n = &d->nodes[i];
-    bool hd = false;
-    if (n->kind == D_MONAD)
-      hd = (n->prim == APL_P_DIV || n->prim == APL_P_POW) || has_div[n->a];
-    else if (n->kind == D_DYAD)
-      hd = (n->prim == APL_P_DIV) || has_div[n->a] || has_div[n->b];
-    if (hd && (n->prim == APL_P_MIN || n->prim == APL_P_MAX ||
-               (n->prim >= APL_P_LT && n->prim <= APL_P_NE) ||
-               n->prim == APL_P_AND || n->prim == APL_P_OR || n->prim == APL_P_NOT))
-      return false;
-    has_div[i] = hd;
+    bool child = n->kind != D_LEAF &&
+        (risky[n->a] || (n->kind == D_DYAD && risky[n->b]));
+    bool may_mask = n->prim == APL_P_MIN || n->prim == APL_P_MAX ||
+        n->prim == APL_P_DIV || (n->prim >= APL_P_LT && n->prim <= APL_P_NE) ||
+        n->prim == APL_P_AND || n->prim == APL_P_OR || n->prim == APL_P_NOT;
+    if (child && may_mask) return true;
+    bool creates = n->kind != D_LEAF && n->elem == APL_F64 &&
+        (n->prim == APL_P_DIV || n->prim == APL_P_POW ||
+         (n->kind == D_DYAD && (n->prim == APL_P_ADD ||
+          n->prim == APL_P_SUB || n->prim == APL_P_MUL)));
+    risky[i] = child || creates;
+    if (risky[i] && (discarded & (UINT64_C(1) << i))) return true;
   }
+  return false;
+}
+
+/* Conservative powers-of-two magnitude bound |x| <= 2^e, e >= 0.
+ * Scan only when a masked arithmetic producer or FMA requires its proof.
+ * Use current owner facts (invalidated on reuse/write), not assumptions
+ * about a previous invocation of this kernel. All arithmetic on exponents is small signed integer math.
+ * Finite ADD/SUB and MUL with bound e <= 1023 cannot round to infinity; sign,
+ * absolute value and min/max do not increase that bound. Unknown DIV/SQRT
+ * domains are deliberately not proven by a magnitude upper bound alone. */
+static bool array_magnitude_exp(const AplArray *a, int *out) {
+  if (a->elem != APL_F64) { *out = 64; return true; }
+  return apl_f64_magnitude_exp(a, true, out);
+}
+
+static bool dag_proves_finite_bound(const AplDag *d, bool scan, int root, int *out) {
+  int bound[DAG_MAX_NODES];
+  for (uint8_t i = 0; i < d->nnodes; ++i) {
+    const DagNode *n = &d->nodes[i];
+    if (n->kind == D_LEAF) {
+      const AplArray *a = &d->leaves[n->leaf_idx].arr;
+      if (a->elem != APL_F64) bound[i] = 64;
+      else if (!apl_f64_magnitude_exp(a, scan, &bound[i])) return false;
+    } else if (n->elem != APL_F64) {
+      bound[i] = 64;
+    } else if (n->prim == APL_P_DIV || n->prim == APL_P_POW) {
+      return false;
+    } else if (n->kind == D_MONAD) {
+      if (n->prim != APL_P_ADD && n->prim != APL_P_SUB && n->prim != APL_P_MOD) return false;
+      bound[i] = bound[n->a];
+    } else {
+      int a = bound[n->a], b = bound[n->b], m = MAX2(a, b);
+      if (n->prim == APL_P_MUL) bound[i] = a + b;
+      else if (n->prim == APL_P_ADD || n->prim == APL_P_SUB) bound[i] = m + 1;
+      else if (n->prim == APL_P_MIN || n->prim == APL_P_MAX) bound[i] = m;
+      else return false;
+      if (bound[i] > 1023) return false;
+    }
+  }
+  *out = bound[root];
   return true;
+}
+
+static bool dag_proves_finite(const AplDag *d) {
+  int exp;
+  return dag_proves_finite_bound(d, true, d->nnodes - 1, &exp);
+}
+
+static bool dag_finiteness_guard(const AplCtx *ctx, const AplDag *d, uint64_t discarded) {
+  return ctx->fast_math || !dag_needs_finite_proof(d, discarded) || dag_proves_finite(d);
+}
+
+static bool dag_has_fma_candidate(const AplDag *d) {
+  for (uint8_t i = 0; i < d->nnodes; ++i) {
+    const DagNode *n = &d->nodes[i];
+    if (n->kind == D_DYAD && n->elem == APL_F64 && n->prim == APL_P_ADD &&
+        ((d->nodes[n->a].kind == D_DYAD && d->nodes[n->a].prim == APL_P_MUL) ||
+         (d->nodes[n->b].kind == D_DYAD && d->nodes[n->b].prim == APL_P_MUL)))
+      return true;
+  }
+  return false;
 }
 
 /* ---- Kernel 1: Fused Pointwise Map (Length-Agnostic AIR_SVEC) ---- */
@@ -1188,10 +1254,12 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
                              AplArray *out, bool *handled) {
   if (!d->has_domain || d->count == 0) return APL_OK;
   if (!ctx->force_jit && d->count < ctx->jit_min_elems) return APL_OK;
-  if (!dag_div_is_finite_guarded(ctx, d)) return APL_OK;
+  if (!dag_finiteness_guard(ctx, d, 0)) return APL_OK;
   uint8_t out_elem = d->nodes[root_id].elem;
   bool use_vec = dag_can_vec(d, root_id);
-  bool allow_fma = use_vec && !ctx->strict_fp_fold;
+  /* Checked pointwise maps use the same separately rounded multiply/add in
+   * vector and scalar cleanup lanes. Explicit --fast permits contraction. */
+  bool allow_fma = use_vec && ctx->fast_math && !ctx->strict_fp_fold;
   bool allow_recip = use_vec && ctx->fast_math && !ctx->strict_fp_fold &&
                      dag_can_hoist_recip(d, out_elem);
   uint8_t extra = (uint8_t)((use_vec ? 1 : 0) | (allow_fma ? 4 : 0) | (allow_recip ? 8 : 0));
@@ -1311,6 +1379,14 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
       apl_release(out);
       return APL_OK; /* replay on ref evaluator for exact DOMAIN ERROR */
     }
+    /* The vector map already checks finiteness in its emitted loop.
+     * Derive a reusable conservative bound when all inputs have facts;
+     * never add a bulk read to an otherwise unguarded producer. */
+    if (!(out->owner->flags & APL_FL_F64_BOUND)) {
+      int exp;
+      if (dag_proves_finite_bound(d, false, root_id, &exp))
+        apl_f64_set_bound(out, exp);
+    }
   }
   if (d->nodes[root_id].range_ok && out->owner && out_elem != APL_F64) {
     out->owner->range_known = 1;
@@ -1326,13 +1402,17 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
 
 /* ---- Kernel 2: Fused Map-Reduce (`+/ A×B`, `A (+/ (×⍨ -)) B`, `+/ A>B`) ---- */
 
+/* Unsigned magnitude handles INT64_MIN without evaluating signed -MIN. */
+static uint64_t i64_magnitude(int64_t v) {
+  return v < 0 ? (uint64_t)(-(v + 1)) + 1u : (uint64_t)v;
+}
+
 static bool prove_reduce_i64_safe(uint8_t rprim, const DagNode *n, uint64_t count) {
   if (!n->range_ok) return false;
   if (rprim == APL_P_MIN || rprim == APL_P_MAX) return true;
   if (rprim == APL_P_ADD || rprim == APL_P_SUB) {
-    int64_t a0 = n->lo == INT64_MIN ? INT64_MAX : (n->lo < 0 ? -n->lo : n->lo);
-    int64_t a1 = n->hi < 0 ? -n->hi : n->hi;
-    int64_t m = a0 > a1 ? a0 : a1;
+    uint64_t a0 = i64_magnitude(n->lo), a1 = i64_magnitude(n->hi);
+    uint64_t m = MAX2(a0, a1);
     return m == 0 || count <= (uint64_t)(INT64_MAX / m);
   }
   return false;
@@ -1365,23 +1445,24 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   if (out_elem == APL_I64 && !ctx->fast_math &&
       !prove_reduce_i64_safe(rprim, rn, d->count))
     return APL_OK;
-  if (!dag_div_is_finite_guarded(ctx, d)) return APL_OK;
-  if (!ctx->fast_math && (rprim == APL_P_MIN || rprim == APL_P_MAX)) {
-    /* minpd/maxpd could mask a NaN from an inner DIV; guard against it. */
-    for (uint8_t i = 0; i < d->nnodes; ++i)
-      if (d->nodes[i].prim == APL_P_DIV) return APL_OK;
-  }
+  uint64_t discarded = (rprim == APL_P_MIN || rprim == APL_P_MAX)
+      ? UINT64_C(1) << root_id : 0;
+  if (!dag_finiteness_guard(ctx, d, discarded)) return APL_OK;
 
   /* Default (Dyalog-fast): length-agnostic forward AIR_SVEC reduction;
    * `-/` keeps exact Dyalog right-fold, and `--strict-fp` restores scalar fold. */
   bool forward = (!ctx->strict_fp_fold || out_elem == APL_I64) && rprim != APL_P_SUB;
   int rlop = prim_to_vec_dyad_op(rprim, out_elem);
   bool use_vec = forward && rlop >= 0 && d->count >= 4 && dag_can_vec(d, root_id);
-  bool fuse_fma = use_vec && !ctx->strict_fp_fold && rprim == APL_P_ADD &&
-                  out_elem == APL_F64 && rn->kind == D_DYAD && rn->prim == APL_P_MUL &&
-                  root_id == (int)(d->nnodes - 1);
+  bool root_mul = rn->kind == D_DYAD && rn->prim == APL_P_MUL &&
+      root_id == (int)(d->nnodes - 1);
+  bool allow_fma = use_vec && !ctx->strict_fp_fold && out_elem == APL_F64 &&
+      ((rprim == APL_P_ADD && root_mul) || dag_has_fma_candidate(d)) &&
+      (ctx->fast_math || dag_proves_finite(d));
+  bool fuse_fma = allow_fma && rprim == APL_P_ADD && root_mul;
   uint8_t extra = (uint8_t)(rprim_code(rprim) | (forward ? 8 : 0) |
-                            (use_vec ? 16 : 0) | (fuse_fma ? 64 : 0));
+                            (use_vec ? 16 : 0) | (allow_fma ? 32 : 0) |
+                            (fuse_fma ? 64 : 0));
   uint8_t key[96];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_REDUCE, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
@@ -1438,8 +1519,8 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
         VS(vacc0_v, SFMADD(AIR_F64, b0[rn->a], b0[rn->b], VG(vacc0_v)));
         VS(vacc1_v, SFMADD(AIR_F64, b1[rn->a], b1[rn->b], VG(vacc1_v)));
       } else {
-        (void)ab_emit_dag_svec(ab, d, out_elem, !ctx->strict_fp_fold, bo0, ptr_v, spl_v, b0);
-        (void)ab_emit_dag_svec(ab, d, out_elem, !ctx->strict_fp_fold, bo1, ptr_v, spl_v, b1);
+        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, bo0, ptr_v, spl_v, b0);
+        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, bo1, ptr_v, spl_v, b1);
         VS(vacc0_v, SLANE(rlop, aty, VG(vacc0_v), b0[root_id]));
         VS(vacc1_v, SLANE(rlop, aty, VG(vacc1_v), b1[root_id]));
       }
@@ -1452,7 +1533,7 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
         (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo1s, ptr_v, spl_v, b1s);
         VS(vacc0_v, SFMADD(AIR_F64, b1s[rn->a], b1s[rn->b], VG(vacc0_v)));
       } else {
-        (void)ab_emit_dag_svec(ab, d, out_elem, !ctx->strict_fp_fold, bo1s, ptr_v, spl_v, b1s);
+        (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, bo1s, ptr_v, spl_v, b1s);
         VS(vacc0_v, SLANE(rlop, aty, VG(vacc0_v), b1s[root_id]));
       }
       VS(i_v, ADD(iv1, VG(v_vl)));
@@ -1533,6 +1614,10 @@ static AplStatus run_jit_scan(AplCtx *ctx, uint8_t sprim, const AplDag *d,
   if (out_elem == APL_I64 && !ctx->fast_math &&
       !prove_reduce_i64_safe(sprim, rn, d->count))
     return APL_OK;
+
+  uint64_t discarded = (sprim == APL_P_MIN || sprim == APL_P_MAX)
+      ? UINT64_C(1) << root_id : 0;
+  if (!dag_finiteness_guard(ctx, d, discarded)) return APL_OK;
 
   /* Narrow prefix-sum output to APL_I32 when exact bounds prove INT32 fit:
    * halves output DRAM bandwidth (e.g. 200k I16 -> I32 is 1.2 MB instead of 3.2 MB). */
@@ -1745,6 +1830,11 @@ static AplStatus run_jit_compress(AplCtx *ctx, const AplDag *d, int mask_id,
   if (!ctx->force_jit && d->count < ctx->jit_min_elems) return APL_OK;
   if (d->nodes[mask_id].elem != APL_BOOL) return APL_OK;
   uint8_t out_elem = d->nodes[val_id].elem;
+
+  /* A rejected lane may contain an overflowing value; inspecting the
+   * compacted output cannot detect it. Check before dropping any lanes. */
+  if (!dag_finiteness_guard(ctx, d, (UINT64_C(1) << mask_id) |
+                                      (UINT64_C(1) << val_id))) return APL_OK;
 
   /* Length-agnostic AIR_SVEC compare-mask compress: vectorizes `lhs OP rhs`
    * on contiguous 64-bit leaves for ANY target VL via SCMPM (1 bit per lane),
@@ -2016,9 +2106,7 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
     int64_t plo = 0, phi = 0;
     if (!apl_interval_mul(a->owner->lo, a->owner->hi, b->owner->lo, b->owner->hi, &plo, &phi))
       return APL_OK;
-    int64_t a0 = plo == INT64_MIN ? INT64_MAX : (plo < 0 ? -plo : plo);
-    int64_t a1 = phi == INT64_MIN ? INT64_MAX : (phi < 0 ? -phi : phi);
-    int64_t pmax = MAX2(a0, a1);
+    uint64_t pmax = MAX2(i64_magnitude(plo), i64_magnitude(phi));
     if (pmax > 0 && K > (uint64_t)(INT64_MAX / pmax)) return APL_OK;
   }
 
@@ -2031,6 +2119,14 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
   if (forward && is_f64 && a->elem == APL_F64 && b->elem == APL_F64) {
     if (b->stride[1] == 8 && N >= 4) mode = 1;
     else if (a->stride[1] == 8 && b->stride[0] == 8 && K >= 4) mode = 2;
+  }
+
+  /* FMA can avoid overflow in the unrounded product. Keep the scalar
+   * multiply/add path if we cannot establish that the products are finite. */
+  if (mode && !ctx->fast_math) {
+    int ea, eb;
+    if (!array_magnitude_exp(a, &ea) || !array_magnitude_exp(b, &eb) ||
+        ea + eb > 1023) mode = 0;
   }
 
   uint8_t key[16] = {KERN_MATMUL, out_elem, a->elem, b->elem, (uint8_t)(forward | (mode << 1))};
@@ -2445,15 +2541,21 @@ static AplStatus run_jit_rank_red2d_dag(AplCtx *ctx, uint8_t rprim, const AplDag
   uint8_t out_elem = (rn->elem == APL_F64) ? APL_F64 : APL_I64;
   if (out_elem == APL_I64 && !ctx->fast_math && !prove_reduce_i64_safe(rprim, rn, nc))
     return APL_OK;
-  if (!dag_div_is_finite_guarded(ctx, d)) return APL_OK;
+  uint64_t discarded = (rprim == APL_P_MIN || rprim == APL_P_MAX)
+      ? UINT64_C(1) << root_id : 0;
+  if (!dag_finiteness_guard(ctx, d, discarded)) return APL_OK;
   if (ctx->strict_fp_fold && out_elem == APL_F64) return APL_OK;
   int rlop = prim_to_vec_dyad_op(rprim, out_elem);
   if (rlop < 0 || !dag_can_vec(d, root_id)) return APL_OK;
 
-  bool fuse_fma = (rprim == APL_P_ADD && out_elem == APL_F64 &&
-                   rn->kind == D_DYAD && rn->prim == APL_P_MUL &&
-                   root_id == (int)(d->nnodes - 1));
-  uint8_t extra = (uint8_t)(rprim_code(rprim) | (fuse_fma ? 64 : 0));
+  bool root_mul = rn->kind == D_DYAD && rn->prim == APL_P_MUL &&
+      root_id == (int)(d->nnodes - 1);
+  bool allow_fma = out_elem == APL_F64 &&
+      ((rprim == APL_P_ADD && root_mul) || dag_has_fma_candidate(d)) &&
+      (ctx->fast_math || dag_proves_finite(d));
+  bool fuse_fma = allow_fma && rprim == APL_P_ADD && root_mul;
+  uint8_t extra = (uint8_t)(rprim_code(rprim) | (allow_fma ? 32 : 0) |
+                            (fuse_fma ? 64 : 0));
   uint8_t key[96];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_RANK_RED2D_DAG, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
@@ -2526,8 +2628,8 @@ static AplStatus run_jit_rank_red2d_dag(AplCtx *ctx, uint8_t rprim, const AplDag
       VS(v_va0, SFMADD(AIR_F64, v0[rn->a], v0[rn->b], VG(v_va0)));
       VS(v_va1, SFMADD(AIR_F64, v1[rn->a], v1[rn->b], VG(v_va1)));
     } else {
-      (void)ab_emit_dag_svec(ab, d, out_elem, true, b0, ptr_v, spl_v, v0);
-      (void)ab_emit_dag_svec(ab, d, out_elem, true, b1, ptr_v, spl_v, v1);
+      (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, b0, ptr_v, spl_v, v0);
+      (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, b1, ptr_v, spl_v, v1);
       VS(v_va0, SLANE(rlop, aty, VG(v_va0), v0[root_id]));
       VS(v_va1, SLANE(rlop, aty, VG(v_va1), v1[root_id]));
     }
@@ -2540,7 +2642,7 @@ static AplStatus run_jit_rank_red2d_dag(AplCtx *ctx, uint8_t rprim, const AplDag
       (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, b1s, ptr_v, spl_v, v1s);
       VS(v_va0, SFMADD(AIR_F64, v1s[rn->a], v1s[rn->b], VG(v_va0)));
     } else {
-      (void)ab_emit_dag_svec(ab, d, out_elem, true, b1s, ptr_v, spl_v, v1s);
+      (void)ab_emit_dag_svec(ab, d, out_elem, allow_fma, b1s, ptr_v, spl_v, v1s);
       VS(v_va0, SLANE(rlop, aty, VG(v_va0), v1s[root_id]));
     }
     VS(v_j, ADD(j1, VG(v_vl)));
@@ -3314,7 +3416,10 @@ static AplStatus try_eval_bit_stencil_dfn(AplCtx *ctx, const AplAst *ast,
   memset(&P, 0, sizeof P);
   for (int i = 0; i < nstmts - 1; ++i) {
     const AplNode *sn = &ast->nodes[stmts[i]];
-    if (sn->kind != APL_N_ASSIGN || sn->flags != 0) R APL_OK;
+    /* Only local assignments are compiled into the stencil plan. System
+     * assignments (including quad output) have observable effects. */
+    if (sn->kind != APL_N_ASSIGN || sn->flags != 0 ||
+        strncmp(sn->name, "⎕", 3) == 0) R APL_OK;
     int8_t dr = 0, dc = 0;
     StVar nv = {.name = sn->name, .hash = sn->name_hash};
     if (st_eval_shift(ctx, ast, sn->a, &P, &dr, &dc, 0)) {
@@ -3507,6 +3612,11 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
     }
   }
 
+  /* All other probes may evaluate arbitrary subexpressions and replay on
+   * fallback. Reject effects before any such evaluation. The stencil plan
+   * above processes only validated local assignments and pure bit operations. */
+  if (!apl_probe_safe(ctx, ast, id)) return APL_OK;
+
   /* Case 1: Monadic reduce / scan (`f/ expr`, `f\ expr`), or 2-train atop
    * `(f/ g) y` where `f/` is the outer verb! */
   if (n->kind == APL_N_MONAD) {
@@ -3549,7 +3659,7 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
           last->nodes[lfn->a].kind == APL_N_PRIM) {
         AplArray rspec;
         if (apl_eval_ref(ctx, fast, fn->b, &rspec) == APL_OK) {
-          bool is_rank1 = (rspec.count == 1 &&
+          bool is_rank1 = (rspec.rank <= 1 && rspec.count == 1 &&
                            apl_read_i64_at(&rspec, rspec.origin) == 1);
           apl_release(&rspec);
           if (is_rank1) {
@@ -3719,10 +3829,10 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
         AplArray rspec;
         if (apl_eval_ref(ctx, fast, fn->b, &rspec) == APL_OK) {
           int64_t lr = -99, rr = -99;
-          if (rspec.count == 2) {
+          if (rspec.rank <= 1 && rspec.count == 2) {
             lr = apl_read_i64_at(&rspec, (int64_t)apl_linear_to_offset(&rspec, 0));
             rr = apl_read_i64_at(&rspec, (int64_t)apl_linear_to_offset(&rspec, 1));
-          } else if (rspec.count == 3) {
+          } else if (rspec.rank <= 1 && rspec.count == 3) {
             lr = apl_read_i64_at(&rspec, (int64_t)apl_linear_to_offset(&rspec, 1));
             rr = apl_read_i64_at(&rspec, (int64_t)apl_linear_to_offset(&rspec, 2));
           }

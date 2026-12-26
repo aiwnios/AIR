@@ -317,7 +317,10 @@ Z AplStatus apl_idiom_unique(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
     E *kept = PTR_F64(&tmp); UJ w = 0;
     DO(n, {
       E v = apl_read_f64_at(&x, APL_OFF(&x, i)); bool seen = false;
-      DOK(k, w, if (apl_ct_eq(v, kept[k], ctx->ct)) { seen = true; break; });
+      /* Tolerant equality is not transitive: index-of checks every prior
+       * input, including elements removed from the result. */
+      DOK(k, i, if (apl_ct_eq(apl_read_f64_at(&x, APL_OFF(&x, k)), v,
+                              ctx->ct)) { seen = true; break; });
       if (!seen) kept[w++] = v;
     });
     REL(x); tmp.extent[0] = tmp.count = w; *out = tmp;
@@ -622,12 +625,16 @@ Z AplStatus apl_idiom_adj_order(AplCtx *ctx, const AplAst *ast, AplExprId x_id, 
   if (n <= 1) { REL(x); IDIOM_DONE(apl_scalar_bool(ctx, 1u, out)); }
   if (cmp_prim == APL_P_LE && HAS_FL(&x, APL_FL_ASC)) { REL(x); IDIOM_DONE(apl_scalar_bool(ctx, 1u, out)); }
   if (cmp_prim == APL_P_GE && HAS_FL(&x, APL_FL_DSC)) { REL(x); IDIOM_DONE(apl_scalar_bool(ctx, 1u, out)); }
-  bool ok = true;
+  bool ok = true, exact_order = true;
   if (x.elem == APL_F64) {
     E prev = apl_read_f64_at(&x, APL_OFF(&x, 0));
     DO_RANGE(i, 1, n, {
       E cur = apl_read_f64_at(&x, APL_OFF(&x, i));
       if (!idiom_cmp_f64_ct(cmp_prim, prev, cur, ctx->ct)) { ok = false; break; }
+      /* ASC/DSC are exact-order facts consumed by grade, sort and argext,
+       * independently of the tolerance used to answer this query. */
+      if (cmp_prim == APL_P_LE && !(prev <= cur)) exact_order = false;
+      if (cmp_prim == APL_P_GE && !(prev >= cur)) exact_order = false;
       prev = cur;
     });
   } else if (x.contiguous && x.elem >= APL_I8 && x.elem <= APL_I64) {
@@ -647,7 +654,8 @@ Z AplStatus apl_idiom_adj_order(AplCtx *ctx, const AplAst *ast, AplExprId x_id, 
       prev = cur;
     });
   }
-  if (ok && x.owner && x.contiguous && x.origin == 0 && x.count == x.owner->nelems) {
+  if (ok && exact_order && x.owner && x.contiguous &&
+      x.origin == 0 && x.count == x.owner->nelems) {
     if (cmp_prim == APL_P_LE) SET_FL(&x, APL_FL_ASC);
     else if (cmp_prim == APL_P_GE) SET_FL(&x, APL_FL_DSC);
   }
@@ -859,7 +867,8 @@ Z AplStatus apl_idiom_run_starts(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
     apl_write_i64_at(out, k++, io);
     DO_RANGE(i, 1, n, {
       E cur = apl_read_f64_at(&x, APL_OFF(&x, i));
-      if (!apl_ct_eq(cur, prev, ctx->ct)) { apl_write_i64_at(out, k++, io + (J)i); prev = cur; }
+      if (!apl_ct_eq(cur, prev, ctx->ct)) apl_write_i64_at(out, k++, io + (J)i);
+      prev = cur;
     });
   } else if (x.elem == APL_CHAR) {
     C prev = AT_CHAR(&x, APL_OFF(&x, 0));
@@ -918,7 +927,8 @@ Z AplStatus apl_idiom_run_mask(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
       E prev = apl_read_f64_at(&x, APL_OFF(&x, 0));
       DO_RANGE(i, 1, n, {
         E cur = apl_read_f64_at(&x, APL_OFF(&x, i));
-        if (!apl_ct_eq(cur, prev, ctx->ct)) { bw[i >> 6] |= 1ULL << (i & 63); prev = cur; }
+        if (!apl_ct_eq(cur, prev, ctx->ct)) bw[i >> 6] |= 1ULL << (i & 63);
+        prev = cur;
       });
     } else if (x.elem == APL_CHAR) {
       C prev = AT_CHAR(&x, APL_OFF(&x, 0));
@@ -945,6 +955,6 @@ Z AplStatus apl_idiom_run_mask(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
 AplStatus apl_try_eval_idiom(AplCtx *ctx, const AplAst *ast, AplExprId id,
                              AplArray *out, bool *handled) {
   *handled = false;
-  P(!id || id >= ast->len, APL_OK);
+  P(!id || id >= ast->len || !apl_probe_safe(ctx, ast, id), APL_OK);
   R apl_match_and_run_idiom(ctx, ast, id, out, handled);
 }
