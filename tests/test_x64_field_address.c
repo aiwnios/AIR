@@ -448,13 +448,15 @@ int main(void) {
             /* Stock now folds (base+idx*scale)+disp into a single LEA (shrinking
              * stock itself by 7-9 bytes); multi eliminates that LEA instruction
              * (saving 1 instruction and 1 address temporary) and stays <= stock
-             * on common-shift and SysV disp8, or within +7 bytes when repeating
-             * a SIB+disp32/Win64 operand. */
+             * on common-shift and SysV disp8, or within +8 bytes when repeating
+             * a SIB+disp32/Win64 operand. MOVZX r32 saves an additional byte
+             * in stock's low-register non-SIB load, unlike a SIB form that
+             * still needs a REX index/base extension. */
             if(!reject && !a) {
               if(common || (abi==AIR_TARGET_X64_SYSV && disp>=-128 && disp<=127))
                 assert(multi <= stock);
               else
-                assert(multi <= stock + 7u);
+                assert(multi <= stock + 8u);
             }
           }
       }
