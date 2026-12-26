@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Offline, reproducible projection of a pinned APLcart snapshot. No evaluator or HTTP client."""
+import argparse
+import collections
+import csv
+import hashlib
+from pathlib import Path
+import re
+import unicodedata
+
+PIN = "ecb15db9011e7afe2da73c4092646d9b2b215c1a"
+SHA = "805fc2cbe69813969b69e0fea51be26eca8a5a93ff96fc8aa7a7ec37577ff983"
+LICENSE_SHA = "dbc83f362d54389673eba0647cd1c01d7a2e794c77d78ed5e4095584ec1ce9c2"
+GROUP = 8
+# Never include raw external actions, FFI, GUI, user commands, or opaque
+# interpreter extensions. Keep their source row, class, category and description.
+META_CLASS = {"GUI Object", "I-beam", "System", "Non-syntax"}
+META_CAT = {"System", "System Command", "System Function", "User command",
+            "Native Files", "Graphical Output", "Action", "Input & Selection"}
+CAUTION = (1055, 1131, 1642, 1681, 1682, 1845, 1921, 2484)
+# Keep a neutral catalogue marker for these reviewed topics; no syntax, URL,
+# description or keywords are redistributed for them. Do not extrapolate
+# this allow-list/projection to future upstream revisions without re-auditing.
+def symbols(s, category):
+    # Search aliases only, never shown as an invocation or inserted. Quoted
+    # arguments, namespace paths, host command lines etc. are not retained.
+    names = re.findall(r'⎕[A-Za-z]{1,24}', s)
+    cmd = re.match(r'^([)\]][A-Za-z][A-Za-z0-9_]{0,40})\b', s)
+    if cmd: names.append(cmd.group(1))
+    if category == 'Error Message':
+        m = re.match(r'^(\d+)::', s) or re.search(r"'(\d+)$", s)
+        if m: names.append('error ' + m.group(1))
+    return ' '.join(dict.fromkeys(names))
+
+def ranges(ids):
+    spans = []
+    for value in ids:
+        if spans and value == spans[-1][1] + 1: spans[-1][1] = value
+        else: spans.append([value,value])
+    return ', '.join(str(a) if a == b else f'{a}–{b}' for a,b in spans)
+
+def flat(s):
+    return ' '.join(''.join(' ' if unicodedata.category(c) in {'Cc','Cf','Zl','Zp'} else c for c in s).split())
+
+def cstr(s):
+    return '"' + s.replace('\\','\\\\').replace('"','\\"').replace('?','\\?') + '"'
+
+def checked(p, sha):
+    raw = p.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sha:
+        raise ValueError(f'{p}: unexpected revision; refusing to import')
+    return raw
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('table', type=Path)
+    ap.add_argument('license', type=Path)
+    ap.add_argument('--check', action='store_true')
+    ns = ap.parse_args()
+    checked(ns.license, LICENSE_SHA)
+    raw = checked(ns.table, SHA)
+    rows = list(csv.DictReader(raw.decode().splitlines(), delimiter='\t', quoting=csv.QUOTE_NONE))
+    if len(rows) != 3770 or list(rows[0]) != 'SYNTAX DESCRIPTION CLASS TYPE GROUP CATEGORY KEYWORDS TIO DOCS'.split():
+        raise ValueError('unexpected catalogue schema')
+    pools, pool_sizes, offsets, hidden, limited = [], [], [], [], []
+    reasons = collections.defaultdict(list)
+    for i, r in enumerate(rows):
+        if i % GROUP == 0:
+            pools.append([]); pool_sizes.append(0)
+            offset = 0
+        rowid = i+2
+        pat, desc, cls, typ, group, cat, tags = (flat(r[k]) for k in ('SYNTAX','DESCRIPTION','CLASS','TYPE','GROUP','CATEGORY','KEYWORDS'))
+        if rowid in CAUTION:
+            hidden.append((rowid,cat))
+            pat,desc,tags,typ,group = '', 'Reference entry (text omitted)', '', '', ''
+        elif cls in META_CLASS or cat in META_CAT or any(x in pat for x in ('⎕','⌶','⍎','://')) or pat.startswith((']',')')):
+            limited.append(rowid)
+            # Do not leak suppressed bodies via upstream aliases; retain only
+            # bounded standalone identifiers for discoverability.
+            reason = ('Class: ' + cls if cls in META_CLASS else 'Category: ' + cat if cat in META_CAT
+                      else 'System, I-beam, execute, URL or session marker in syntax')
+            reasons[reason].append(rowid)
+            tags, pat = symbols(pat,cat), ''
+        # Do not propagate links, hyperlinks or textual URL examples.
+        desc = re.sub(r'https?://\S+', '[link omitted]', desc)
+        tags = re.sub(r'https?://\S+', '', tags)
+        fields = [pat,desc,' · '.join(x for x in (cls,cat,typ,group) if x),tags]
+        # Treat these as *data*, never terminal escape sequences. Reject any
+        # unexpectedly surviving control in addition to sanitation in flat().
+        if any(unicodedata.category(c) in {'Cc','Cf','Zl','Zp'} for s in fields for c in s):
+            raise ValueError(f'non-printing character at row {rowid}')
+        if any(len(s.encode()) > 1024 for s in fields):
+            raise ValueError(f'oversized field at row {rowid}')
+        offsets.append(offset)
+        offset += sum(len(s.encode())+1 for s in fields)
+        pool_sizes[-1] = offset + 1
+        if offset > 4094: raise ValueError('literal exceeds portable page size')
+        pools[-1].append(' '.join(cstr(v) + ' "\\0"' for v in fields))
+    out = ['/* Generated by tools/gen_aplcart_reference.py; do not edit. See apl/APLCART.md. */',
+           f'#define CART_REF_COUNT {len(rows)}u', f'#define CART_REF_PAGE_ROWS {GROUP}u']
+    # Offset-only read-only storage: no pointer relocation table at startup,
+    # no heap, and no overlong literal on compilers with small string limits.
+    out += ['#include <stddef.h>', 'struct CartRefStorage {']
+    out.extend(f'  char p{i}[{size}];' for i,size in enumerate(pool_sizes))
+    out += ['};', 'static const struct CartRefStorage cart_ref_storage = {']
+    for lines in pools: out.extend([*lines, ','])
+    out += ['};', 'static const uint32_t cart_ref_pages[] = {']
+    out.extend(f'  offsetof(struct CartRefStorage, p{i}),' for i in range(len(pools)))
+    out += ['};','static const uint16_t cart_ref_offsets[CART_REF_COUNT] = {']
+    out.extend('  ' + ', '.join(map(str,offsets[j:j+16])) + ',' for j in range(0,len(offsets),16))
+    out += ['};','']
+    absent = sum(not r['SYNTAX'] for r in rows)
+    categories=collections.Counter(r['CATEGORY'] for r in rows)
+    classes=collections.Counter(r['CLASS'] for r in rows)
+    audit = ['# APLcart catalogue projection', '',
+       f'Pinned upstream revision: `{PIN}`. Count: **{len(rows)}** records, {len(classes)} classes, {len(categories)} categories.',
+       '', 'All source row IDs (one-based TSV line numbers including its header) are represented. '
+       'Reference mode cannot insert or execute any of these records, including rows also present in the curated catalogue. '
+       f'The reference is deliberately not a byte-for-byte redistribution of table.tsv. All filtering is an AIRPL editorial choice, not a license exclusion or an assessment that these records are malicious. {absent} upstream records lack syntax. '
+       'All TIO/DOCS URLs are excluded, formatting/control characters neutralised, and no upstream fonts or web scripts are shipped.',
+       '', f'- {len(rows)-len(limited)-len(hidden)} records include display-only syntax, description, classification and aliases.',
+       f'- {len(limited)} records retain a description and classification but no pattern or upstream keyword text. Where available, a bounded bare symbol, command name or error number is kept as a search alias, not an invocation. Search by description, name, category, class or source row (e.g. `#469`).',
+       f'- {len(hidden)} additional records retain only a neutral label, source ID and class/category: seven rows matched the conservative review screen for factorisation/cipher topics and one concerns music play-list generation. No original text or aliases from these rows are distributed. Use their source IDs to locate them.',
+       '', '## Neutral records', '', '| Source row | Category |','|---:|---|',
+       *[f'| {i} | {c} |' for i,c in hidden], '', '## Description-only source IDs', '',
+       'Rules are applied in order: first the eight neutral rows above, then class, then category, then syntax marker. The broad final rule intentionally includes harmless Dyalog system/diagnostic syntax; it is not evidence that these functions are unsafe or unsupported. Ranges are inclusive.', '',
+       *[f'- **{kind}** ({len(ids)}): {ranges(ids)}' for kind,ids in sorted(reasons.items())], '', '## Categories', '', '| Category | Rows |', '|---|---:|',
+       *[f'| {k} | {v} |' for k,v in sorted(categories.items())], '',
+       '## Classes', '', '| Class | Rows |', '|---|---:|',
+       *[f'| {k} | {v} |' for k,v in sorted(classes.items())], '']
+    root = Path(__file__).resolve().parents[1]
+    for name,data in [('apl/repl_aplcart_reference.inc','\n'.join(out)),
+                      ('apl/third_party/aplcart/INDEX.md','\n'.join(audit))]:
+        dest = root/name
+        if ns.check:
+            if dest.read_bytes() != data.encode(): raise SystemExit(f'out of date: {dest}')
+        else: dest.write_bytes(data.encode())
+    print(f'{len(rows)} source IDs; {len(rows)-len(limited)-len(hidden)} display syntax, {len(limited)} descriptions only, {len(hidden)} neutral.')
+if __name__ == '__main__': main()

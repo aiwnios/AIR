@@ -564,7 +564,7 @@ void apl_print_refcard(FILE *out) {
     "                   f.g inner (A +.× B)   ∘.g(o.g) outer   f∘g(beside)   ←(<-) assign",
     " \x1b[1mTrains & Dfns\x1b[0m     (f g) atop   (f g h) fork   (A g h) A-train   mean ← (+/ ÷ ≢)",
     "                   { ⍵(w)  ⍺(a)  ∇(rec)  cond : expr ⋄ ... }  fact ← {⍵≤1:1 ⋄ ⍵×∇⍵-1}",
-    " \x1b[1mAPLcart\x1b[0m           Ctrl+G searches offline idioms; Enter: example, Tab: template",
+    " \x1b[1mAPLcart\x1b[0m           Ctrl+G: examples, then Ctrl+R: full read-only reference",
     " \x1b[1mREPL & Bench\x1b[0m      \x1b[33mTab\x1b[0m ASCII→glyph  \x1b[33mSpace\x1b[0m auto-glyph (]autoconv)  \x1b[33m]bench\x1b[0m  \x1b[33m]type\x1b[0m",
     "                   \x1b[33mCtrl+?\x1b[0m/\x1b[33mF1\x1b[0m/\x1b[33m]help\x1b[0m  \x1b[33m]ct ]io ]bignum ]prec ]fast ]strict-fp ]idioms ]stats\x1b[0m",
   };
@@ -885,6 +885,68 @@ static void cart_row(const char *text, int width) {
   fputs("\r\n", stdout);
 }
 
+/* Reference-only data lives in read-only pages. Normal editing and the
+ * runnable subset never walk these rows, and full records cannot be inserted. */
+#include "repl_aplcart_reference.inc"
+typedef struct { const char *syntax, *desc, *kind, *tags; } CartRef;
+static CartRef cart_ref_row(unsigned i) {
+  const char *p = (const char *)&cart_ref_storage + cart_ref_pages[i / CART_REF_PAGE_ROWS] + cart_ref_offsets[i];
+  CartRef r;
+  r.syntax = p; p += strlen(p) + 1;
+  r.desc = p; p += strlen(p) + 1;
+  r.kind = p; p += strlen(p) + 1;
+  r.tags = p;
+  return r;
+}
+
+static size_t cart_ref_filter(const char *q, size_t n, uint16_t *ids, size_t prev, bool narrow) {
+  if (n && q[0] == '#') {
+    unsigned id = 0;
+    for (size_t j = 1; j < n; j++) {
+      if (q[j] < '0' || q[j] > '9' || id > CART_REF_COUNT + 1) return 0;
+      id = id * 10 + (unsigned)(q[j] - '0');
+    }
+    if (id < 2 || id > CART_REF_COUNT + 1) return 0;
+    ids[0] = (uint16_t)(id - 2); return 1;
+  }
+  size_t count = 0, end = narrow ? prev : CART_REF_COUNT;
+  for (size_t j = 0; j < end; j++) {
+    unsigned i = narrow ? ids[j] : (unsigned)j;
+    if (n) {
+      CartRef r = cart_ref_row(i);
+      bool match = true;
+      for (size_t k = 0; k < n;) {
+        while (k < n && q[k] == ' ') ++k;
+        if (k == n) break;
+        size_t first = k;
+        while (k < n && q[k] != ' ') ++k;
+        size_t len = k - first;
+        if (!cart_part(r.desc, q+first, len) && !cart_part(r.syntax, q+first, len) &&
+            !cart_part(r.kind, q+first, len) && !cart_part(r.tags, q+first, len)) {
+          match = false; break;
+        }
+      }
+      if (!match) continue;
+    }
+    ids[count++] = (uint16_t)i;
+  }
+  return count;
+}
+
+/* Source fields may be longer than a terminal row. Display them as data;
+ * never pass them to printf as format strings or to the editor/evaluator. */
+static void cart_detail_field(const char *label, const char *text, int width) {
+  fputs("\x1b[36m", stdout); cart_row(label, width); fputs("\x1b[0m", stdout);
+  size_t pos = 0, n = strlen(text);
+  do {
+    size_t end = pos;
+    for (int c = 0; c < width && end < n; ++c) end = utf8_next_char(text, n, end);
+    fwrite(text + pos, 1, end - pos, stdout); fputs("\r\n", stdout);
+    if (end == pos) break;
+    pos = end;
+  } while (pos < n);
+}
+
 /* Search owns a separate query and a temporary screen. Only a successful
  * explicit acceptance can touch the user's draft, and it never submits. */
 static int cart_palette(char *buf, size_t *len, size_t *cur, int *next_key) {
@@ -898,6 +960,8 @@ static int cart_palette(char *buf, size_t *len, size_t *cur, int *next_key) {
   if (!nm) { start = cursor; qlen = 0; nm = cart_find("", 0, matches, CART_COUNT); }
   memcpy(query, buf + start, qlen);
   size_t selected = 0;
+  bool reference = false, details = false;
+  uint16_t ref_ids[CART_REF_COUNT]; /* untouched until full catalogue selected */
   int ok = 1, pending = -1;
   fputs("\x1b[?1049h", stdout);
   for (;;) {
@@ -905,36 +969,63 @@ static int cart_palette(char *buf, size_t *len, size_t *cur, int *next_key) {
     size_t page = cart_page_size(), first = (selected / page) * page;
     char line[256];
     fputs("\x1b[H\x1b[J", stdout);
-    snprintf(line, sizeof line, "APLcart | %zu/%zu matches (offline)", nm, CART_COUNT);
+    if (reference) snprintf(line, sizeof line, "APLcart reference | %zu/%u matches (read-only)", nm, CART_REF_COUNT);
+    else snprintf(line, sizeof line, "APLcart | %zu/%zu matches (offline)", nm, CART_COUNT);
     cart_row(line, width);
     snprintf(line, sizeof line, "Find: %s", query);
     cart_row(line, width);
     if (!nm) cart_row("No matches", width);
-    for (size_t j = first; j < nm && j - first < page; j++) {
-      const CartEntry *e = &cart[matches[j].idx];
-      snprintf(line, sizeof line, "%c %s  %s", j == selected ? '>' : ' ', e->label, e->pattern);
+    if (reference && details && nm) {
+      unsigned id = ref_ids[selected];
+      CartRef r = cart_ref_row(id);
+      snprintf(line, sizeof line, "Source row #%u (reference only)", id + 2);
       cart_row(line, width);
+      cart_detail_field("Description", r.desc, width);
+      cart_detail_field("Classification", r.kind, width);
+      cart_detail_field("Source pattern", *r.syntax ? r.syntax : "[syntax not distributed]", width);
+    } else {
+      for (size_t j = first; j < nm && j - first < page; j++) {
+        if (reference) {
+          unsigned id = ref_ids[j];
+          snprintf(line, sizeof line, "%c #%u %s", j == selected ? '>' : ' ', id+2, cart_ref_row(id).desc);
+        } else {
+          const CartEntry *e = &cart[matches[j].idx];
+          snprintf(line, sizeof line, "%c %s  %s", j == selected ? '>' : ' ', e->label, e->pattern);
+        }
+        cart_row(line, width);
+      }
+      if (nm && !reference) {
+        snprintf(line, sizeof line, "Insert: (%s)", cart[matches[selected].idx].example);
+        cart_row(line, width);
+      }
     }
-    if (nm) {
-      snprintf(line, sizeof line, "Insert: (%s)", cart[matches[selected].idx].example);
-      cart_row(line, width);
-    }
-    cart_clip("↑/↓ select | Enter example | Tab template | Ctrl-U clear | Esc cancel", width);
+    if (reference)
+      cart_clip("Read only | Enter details/list | ^R examples | ^U clear | Esc close", width);
+    else
+      cart_clip("^R all references | Enter example | Tab template | ^U clear | Esc close", width);
     fflush(stdout);
     int ch = repl_read_key_mode(pending, next_key); pending = -1;
     if (ch == RK_EOF) { ok = 0; break; }
     if (ch == RK_ESCAPE || ch == 3 || ch == 7 || ch == 4) break;
+    if (ch == 18) { /* Ctrl+R toggles vetted examples / full read-only reference. */
+      reference = !reference; selected = 0; details = false;
+      nm = reference ? cart_ref_filter(query, qlen, ref_ids, 0, false)
+                     : cart_find(query, qlen, matches, CART_COUNT);
+      continue;
+    }
     if (ch == RK_UP || ch == 16) { if (selected) selected--; continue; }
     if (ch == RK_DOWN || ch == 14) { if (selected+1 < nm) selected++; continue; }
     if (ch == RK_HOME) { selected = 0; continue; }
     if (ch == RK_END) { selected = nm ? nm - 1 : 0; continue; }
     if (ch == 13 || ch == 10 || ch == 9) {
       if (!nm) continue;
+      if (reference) { if (ch != 9) details = !details; continue; }
       const CartEntry *e = &cart[matches[selected].idx];
       snprintf(line, sizeof line, "(%s)", ch == 9 ? e->pattern : e->example);
       if (!repl_replace_range(buf, len, cur, REPL_LINE_CAP, start, cursor, line)) putchar('\a');
       break;
     }
+    size_t old_len = qlen;
     if (ch == 21) { qlen = 0; }
     else if (ch == 127 || ch == 8) { qlen = utf8_prev_char(query, qlen); }
     else if (ch == RK_PASTE) {
@@ -948,8 +1039,9 @@ static int cart_palette(char *buf, size_t *len, size_t *cur, int *next_key) {
       if (n < 0) { ok = 0; break; }
       if (qlen + (size_t)n < sizeof query) { memcpy(query + qlen, seq, (size_t)n); qlen += (size_t)n; }
     } else continue;
-    query[qlen] = 0; selected = 0;
-    nm = cart_find(query, qlen, matches, CART_COUNT);
+    query[qlen] = 0; selected = 0; details = false;
+    nm = reference ? cart_ref_filter(query, qlen, ref_ids, nm, qlen > old_len)
+                   : cart_find(query, qlen, matches, CART_COUNT);
   }
   fputs("\x1b[?1049l", stdout); fflush(stdout);
   return ok;
