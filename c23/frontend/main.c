@@ -178,7 +178,7 @@ int main(int argc,char **argv) {
   int block_provenance=0; /* unset: dispatch-only at -O3 */
   bool inner_mem2reg=false;
   bool graph_labels=false;
-  int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_snapshots=-1,cross_direct_exports=-1;
+  int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   int air_cfg_cleanup=-1; /* Tier default; explicit on/off overrides the final -O. */
   int indirect_mem2reg=0, indirect_ssa=0, label_sched=0, label_combine=0, indirect_sccp=0, indirect_gvn=0;
@@ -639,6 +639,8 @@ int main(int argc,char **argv) {
   cir_options.slp=(slp>0||(slp<0&&(opt_tier>=2||heavy)))&&!kernel;
   cir_options.heavy=(heavy||opt_tier>=3)&&!kernel;
   cir_options.aggressive_aot=heavy&&!kernel;
+  cir_options.no_retain_values=!retain_values;
+  cir_options.no_retain_exports=!retain_exports;
   air_features_set(&cir_options.features,AIR_OPT_FEATURE_RETAINED_PRIVATE,
     cir_options.aggressive_aot&&retain_values);
   air_features_set(&cir_options.features,AIR_OPT_FEATURE_IMMUTABLE_EXPORTS,
@@ -856,9 +858,10 @@ int main(int argc,char **argv) {
     if(loop_vectorize>0&&!vector_eligible)
       fe_error((SrcLoc){0},"--air-loop-vectorize requires native source AIR without debug or LTO");
     cir_options.loop_vectorize=loop_vectorize!=0&&vector_eligible;
+    cir_options.vector_ssa=vector_ssa>0 ||
+      (vector_ssa<0&&cir_options.aggressive_aot&&vector_eligible&&o.target==FE_TARGET_X86_64);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_VECTOR_SSA,
-      o.target==FE_TARGET_X86_64&&(vector_ssa>0 ||
-      (vector_ssa<0&&cir_options.aggressive_aot&&vector_eligible)));
+      o.target==FE_TARGET_X86_64&&cir_options.vector_ssa);
   }
   {
     AirIsaFeatures isa={0};
@@ -1080,8 +1083,13 @@ int main(int argc,char **argv) {
   bool native_cross_x64=o.target==FE_TARGET_X86_64&&active_abi.preset==AIR_ABI_SYSV&&
                         !o.x64_default_ms_abi&&!o.assembler_i386;
   bool native_cross_a64=o.target==FE_TARGET_AARCH64&&active_abi.preset==AIR_ABI_AAPCS64;
-  if((native_cross_x64||native_cross_a64)&&is_native_air&&!emit_wasm){
-    bool aggressive=cir_options.aggressive_aot&&!o.holyc&&!o.jit&&!kernel&&!debug&&!cir_options.async_unwind&&
+  bool native_cross_c=is_native_air&&!emit_wasm&&!o.holyc&&!o.jit&&!kernel;
+  cir_options.cross_snapshots&=native_cross_c&&(native_cross_x64||native_cross_a64);
+  cir_options.cross_direct_exports&=native_cross_c&&native_cross_x64;
+  if((o.holyc||o.jit)&&(cross_ssa>=0||cross_alloc>=0||cross_simd>=0||cross_loop_loans>=0))
+    fe_error((SrcLoc){0},"native cross feature switches require native C AOT, not JIT/HolyC");
+  if((native_cross_x64||native_cross_a64)&&native_cross_c){
+    bool aggressive=cir_options.aggressive_aot&&!debug&&!cir_options.async_unwind&&
                     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
     cir_options.features_valid=true;
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SSA,
@@ -1092,11 +1100,12 @@ int main(int argc,char **argv) {
       native_cross_option(cross_simd,aggressive));
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_LOOP_LOANS,
       native_cross_x64&&native_cross_option(cross_loop_loans,aggressive));
-    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SNAPSHOTS,cross_snapshots>0);
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SNAPSHOTS,
+      cir_options.cross_snapshots);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_DIRECT_EXPORTS,
-      native_cross_x64&&cross_direct_exports>0);
-    /* Preserve the selector parser's tier/default/last-option rules; publish
-       these two experimental requests only in the typed descriptor. */
+      cir_options.cross_direct_exports);
+    /* Preserve selector parser tier/default/last-option rules; publish
+       these requests only in the typed descriptor for marked native C. */
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_KEEP_X,
       native_cross_x64&&(cir_options.x64_select&AIR_X64_SELECT_PAIR_KEEP_X));
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_STRIPE_TILE,
@@ -1116,8 +1125,11 @@ int main(int argc,char **argv) {
     fe_error((SrcLoc){0},"--air-c-direct-risc-frame-offsets requires optimized native AArch64/RV64 C without debug, kernel or PGO");
   /* Source normalization on RV64 does not mark its backend with the
      native x64/AArch64 cross policy. The frontend consumes this ID directly. */
+  cir_options.direct_risc_frame_offsets=direct_risc_eligible&&
+    native_cross_option(direct_risc_frame_offsets,cir_options.aggressive_aot);
   air_features_set(&cir_options.features,AIR_OPT_FEATURE_DIRECT_RISC_FRAME,
-    direct_risc_eligible&&native_cross_option(direct_risc_frame_offsets,cir_options.aggressive_aot));
+    cir_options.direct_risc_frame_offsets);
+  if(direct_risc_eligible&&o.target==FE_TARGET_RV64)cir_options.features_valid=true;
   module.tail_cond_returns=cir_options.sibling_calls&&!debug&&!kernel&&
                           !cir_options.async_unwind&&!emit_air_bc&&
                           !emit_wasm&&!o.holyc&&!o.jit&&!o.assembler_i386&&

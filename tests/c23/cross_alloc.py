@@ -72,33 +72,79 @@ def main():
         ref = run('./oracle').stdout
         for level in ('-O2', '-O3'):
             prior = None
-            for mode, snapshot in (('0', None), ('1', None), ('1', False), ('1', True)):
+            for mode, snapshot, direct in (('0',None,None), ('1',None,None),
+                ('1',False,False), ('1',True,False), ('1',False,True), ('1',True,True)):
                 env = dict(os.environ, AIR_CROSS_SSA_TRACE='1')
                 flags = ['--air-cross-ssa', '--air-cross-alloc' if mode == '1' else '--no-air-cross-alloc']
                 if snapshot is not None:
-                    flags.append(('--air-' if snapshot else '--no-air-') + 'cross-snapshots')
+                    flags.append(('--air-' if snapshot else '--no-air-')+'cross-snapshots')
+                if direct is not None:
+                    flags.append(('--air-' if direct else '--no-air-')+'cross-direct-exports')
                 result = run(cc, level, *flags, '-c', 'unit.c', '-o', 'unit.o', env=env)
                 if mode == '1':
                     used = re.findall(rb'cross-alloc graph[0-9]+ allocated=1 .*residents=[1-9]\d* '
                                       rb'merged=[1-9]\d* stack=[1-9]\d*', result.stderr)
                     assert len(used) == count, result.stderr
-                    if snapshot is None:
-                        prior = (root / 'unit.o').read_bytes()
-                    elif not snapshot:
-                        assert prior == (root / 'unit.o').read_bytes()
-                    else:
-                        # This SCC need not contain duplicate reads. The direct
-                        # AIR fixture pins positive reuse; test plan admission here.
-                        assert re.search(rb'cross-snapshot x64 .*reads=[1-9]\d*',result.stderr),result.stderr
-                if not snapshot:
-                    assert b'cross-snapshot ' not in result.stderr
+                    if snapshot is None: prior = (root/'unit.o').read_bytes()
+                    elif not snapshot and not direct: assert prior == (root/'unit.o').read_bytes()
+                    elif snapshot:
+                        assert re.search(rb'cross-snapshot x64 .*reads=[1-9]\d*', result.stderr),result.stderr
+                if not snapshot: assert b'cross-snapshot ' not in result.stderr
+                if not direct:
+                    assert not re.search(rb'cross-placement .*exports=[1-9]\d*',result.stderr)
                 run('gcc', '-no-pie', 'unit.o', 'main.c', '-o', 'test')
-                assert run('./test').stdout == ref, (level, mode, snapshot)
+                assert run('./test').stdout == ref, (level, mode, snapshot, direct)
             for mode in ('0', '1'):
                 flags = ['--air-cross-ssa', '--air-cross-alloc' if mode == '1' else '--no-air-cross-alloc']
                 run(cc, level, *flags, '-fprofile-generate=graph.prof', '-c', 'unit.c',
                     '-o', mode+'.o')
             assert (root / '0.o').read_bytes() == (root / '1.o').read_bytes()
+        clean = dict(os.environ,AIR_CROSS_SSA='0',AIR_CROSS_SSA_ALLOC='0',
+                     AIR_CROSS_SSA_SIMD='0',AIR_CROSS_SSA_TRACE='1')
+        run(cc,'-O3','-c','unit.c','-o','base.o',env=clean)
+        no_trial = run(cc,'-O3','--air-cross-snapshots','--air-cross-direct-exports',
+                       '-c','unit.c','-o','alone.o',env=clean)
+        assert b'cross-snapshot ' not in no_trial.stderr
+        assert b'cross-placement ' not in no_trial.stderr
+        assert (root/'base.o').read_bytes()==(root/'alone.o').read_bytes()
+
+
+
+        # Explicit aggressive tier enables the actual large-function cross
+        # allocator. The native CLI ignores old activation env, even when
+        # no individual switch was supplied. Last explicit switch wins.
+        keys=('AIR_CROSS_SSA','AIR_CROSS_SSA_ALLOC','AIR_CROSS_SSA_SIMD','AIR_CROSS_SSA_LOOP_LOANS')
+        clean=dict(os.environ, AIR_CROSS_SSA_TRACE='1')
+        for key in keys: clean.pop(key,None)
+        legacy_on=dict(clean, **{k:'1' for k in keys})
+        legacy_off=dict(clean, **{k:'0' for k in keys})
+        def policy(label, flags, env, allocated, crossed):
+            log=run(cc,*flags,'-c','unit.c','-o',label+'.o',env=env).stderr
+            assert bool(re.search(rb'cross graph[0-9]+ applied=',log)) == crossed, log
+            assert bool(re.search(rb'cross-alloc graph[0-9]+ allocated=1 ',log)) == allocated, log
+            run('gcc','-no-pie',label+'.o','main.c','-o','test')
+            assert run('./test').stdout==ref, (label,flags)
+            return (root/(label+'.o')).read_bytes()
+        ordinary=policy('ordinary',['-O3'],clean,False,False)
+        assert ordinary==policy('ordinary-legacy-on',['-O3'],legacy_on,False,False)
+        assert ordinary==policy('explicit-off',['-O3','--no-air-cross-ssa'],legacy_on,False,False)
+        assert ordinary==policy('last-tier',['-O3-aggressive','-O3'],clean,False,False)
+        agg=policy('agg',['-O3-aggressive'],clean,True,True)
+        assert agg==policy('agg-legacy-off',['-O3-aggressive'],legacy_off,True,True)
+        assert agg==policy('alias',['--air-tier3'],clean,True,True)
+        assert agg==policy('cli-on',['-O3-aggressive','--air-cross-ssa','--air-cross-alloc',
+            '--air-cross-simd','--air-cross-loop-loans'],legacy_off,True,True)
+        policy('alloc-off',['--air-tier3','--no-air-cross-alloc'],legacy_on,False,True)
+        agg_off=policy('agg-off',['--air-tier3','--no-air-cross-ssa'],clean,False,False)
+        assert agg_off==policy('ssa-off',['--air-tier3','--no-air-cross-ssa'],legacy_on,False,False)
+        assert agg_off==policy('parent-veto',['--air-tier3','--no-air-cross-ssa','--air-cross-snapshots','--air-cross-direct-exports'],clean,False,False)
+        assert ordinary==policy('last-off',['-O3','--air-cross-ssa','--no-air-cross-ssa'],legacy_on,False,False)
+        # Native C parent options do not configure the separate legacy JIT.
+        for mode in ('--jit','-std=holyc'):
+            rejected=subprocess.run([cc,'-O2',mode,'--air-cross-ssa','-c','unit.c','-o','bad.o'],
+                cwd=work,env=clean,capture_output=True,timeout=60)
+            assert rejected.returncode and b'native cross feature switches require native C AOT' in rejected.stderr,rejected.stderr
+        print('aggressive cross allocator policy/precedence: PASS')
 
 
         # Explicit aggressive tier enables the actual large-function cross

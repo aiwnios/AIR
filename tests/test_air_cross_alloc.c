@@ -125,19 +125,24 @@ static void reused_snapshots(void) {
   AirFunction f = {.v=v,.nv=18,.block=b,.nb=4,.vars=vars,.nvars=2,
                    .argc=1,.param_f64=(uint8_t[]){0},.is_aot=1};
   unsigned old_nv=0;
-  for (unsigned mode=0;mode<3;++mode) {
-    AirFeatures features={0};
-    assert(air_features_set(&features,AIR_OPT_FEATURE_CROSS_SNAPSHOTS,mode!=0));
-    air_function_set_features(&f,features);
-    f.is_aot=mode!=2;
+  for (unsigned mode=0;mode<6;++mode) {
+    f.x64_opt_flags=(mode==1||mode==2||mode==4)?AIR_OPT_CROSS_SNAPSHOTS:0;
+    f.features=(AirFeatures){0};
+    f.is_aot=mode!=2&&mode!=5;
+    if(mode>=3){
+      AirFeatures policy={0};
+      air_features_set(&policy,AIR_OPT_FEATURE_CROSS_SNAPSHOTS,mode!=4);
+      air_function_set_features(&f,policy);
+    }
+    unsigned expected=mode==1||mode==3;
     AirCrossRequest r={.source=source,.count=2,.allocate=1};
     AirCross x={0}; AirCrossLower l={.reuse_snapshots=air_cross_snapshot_enabled(&f)};
     assert(air_cross_build(&x,&f,&r)&&r.phis==1);
     assert(x64_cross_plan(&x,&l)&&air_cross_lower(&x,&l));
     if (!mode) old_nv=l.out.nv;
-    assert(l.snapshot_reuses==(mode==1));
-    assert(l.out.nv==old_nv-(mode==1));
-    assert((l.map[10]==l.map[11])==(mode==1));
+    assert(l.snapshot_reuses==expected);
+    assert(l.out.nv==old_nv-expected);
+    assert((l.map[10]==l.map[11])==expected);
     AirAllocation a={0}; AirOffsets off={0}; X64Layout layout={0}; X64Stream code={0};
     assert(air_reserve_values(&l.out,&a));
     for (unsigned j=0;j<l.out.nb;++j) air_liveness_block(&l.out,&a,l.out.block+j);

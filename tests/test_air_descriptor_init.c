@@ -280,8 +280,12 @@ static void test_function_domains(void) {
     check(&x,1,"marked features policy");
     assert(air_function_feature_enabled(&x.f,AIR_OPT_FEATURE_CROSS_SSA));
     assert(!air_function_feature_enabled(&x.f,AIR_OPT_FEATURE_CROSS_SIMD));
+    x.f.x64_opt_flags|=AIR_OPT_CROSS_SNAPSHOTS;
     AirFunction copy={0}; assert(air_function_clone(&x.f,&copy));
-    assert(!(copy.x64_opt_flags&(AIR_OPT_FEATURES|AIR_X64_OPT_AGGRESSIVE_AOT)));
+    assert(!(copy.x64_opt_flags&(AIR_OPT_FEATURES|AIR_OPT_CROSS_SNAPSHOTS)));
+    /* Preserve the legacy aggressive request; current JIT tiers set it
+       independently of the resolved native producer feature record. */
+    assert(copy.x64_opt_flags&AIR_X64_OPT_AGGRESSIVE_AOT);
     for (unsigned i=0;i<AIR_OPT_FEATURE_WORDS;i++) assert(!copy.features.words[i]);
     air_function_free(&copy);
     air_function_set_features(&x.f,(AirFeatures){0});

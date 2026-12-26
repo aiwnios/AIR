@@ -3170,7 +3170,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       .placement=placement[j],.asm_proof=&proof,.shared_cir=&shared_cir,
       .callee_effects=callee_eff.nro?&callee_eff:NULL,
       .direct_risc_frame_offsets=options&&
-        air_features_test(&options->features,AIR_OPT_FEATURE_DIRECT_RISC_FRAME)&&
+        (options->features_valid?air_features_test(&options->features,AIR_OPT_FEATURE_DIRECT_RISC_FRAME):
+                                options->direct_risc_frame_offsets)&&
         (fn_target==CIR_TARGET_AARCH64||fn_target==CIR_TARGET_RV64)&&
         !options->pgo_gen_path&&!options->pgo_use_path&&!options->debug_input&&
         options->code_model!=CIR_ABSOLUTE_KERNEL,
@@ -3187,9 +3188,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(s.f.loop_vectorize&&options->vplan_paired_reduce&&fn_target==CIR_TARGET_X86_64)
       s.f.loop_vectorize|=2;
     if(options&&!options->air_cfg_cleanup)s.f.x64_opt_flags|=AIR_X64_OPT_NO_CFG_CLEANUP;
-    /* Unmarked clients still use the historic library descriptor bit. */
-    if(options&&!options->features_valid&&s.target==CIR_TARGET_X86_64&&
-       air_features_test(&options->features,AIR_OPT_FEATURE_VECTOR_SSA))
+    /* Unmarked clients still use the historic library descriptor bits. */
+    if(options&&!options->features_valid&&options->cross_snapshots&&!s.src->ms_abi&&
+       (fn_target==CIR_TARGET_X86_64||fn_target==CIR_TARGET_AARCH64))
+      s.f.x64_opt_flags|=AIR_OPT_CROSS_SNAPSHOTS;
+    if(options&&!options->features_valid&&s.target==CIR_TARGET_X86_64&&options->vector_ssa)
       s.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_SSA;
     if(options){s.f.target_features|=options->target_features;if(options->use_avx)s.f.use_avx=1;if(options->march_explicit)s.f.march_explicit=1;}
     if(options) {
@@ -3201,6 +3204,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         if(s.src->ms_abi){
           air_features_set(&s.f.features,AIR_OPT_FEATURE_KEEP_X,0);
           air_features_set(&s.f.features,AIR_OPT_FEATURE_STRIPE_TILE,0);
+          air_features_set(&s.f.features,AIR_OPT_FEATURE_CROSS_SNAPSHOTS,0);
         }
       }
       s.code_model=options->code_model;
@@ -3213,8 +3217,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.dispatch_only_provenance=options->block_provenance==CIR_HOME_BLOCK_DISPATCH;
 #if !(AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI || AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE)
       /* Other experimental translators can emit slot operations outside lower(). */
-      bool retain_private=air_features_test(&options->features,AIR_OPT_FEATURE_RETAINED_PRIVATE);
-      bool retain_exports=air_features_test(&options->features,AIR_OPT_FEATURE_IMMUTABLE_EXPORTS);
+      bool retain_private=options->features_valid?
+        air_features_test(&options->features,AIR_OPT_FEATURE_RETAINED_PRIVATE):!options->no_retain_values;
+      bool retain_exports=options->features_valid?
+        air_features_test(&options->features,AIR_OPT_FEATURE_IMMUTABLE_EXPORTS):!options->no_retain_exports;
       if(retain_values&&(retain_private||retain_exports)&&
          s.forward_local_stores&&!s.src->ms_abi&&
          (s.scalar_mem2reg||c23_passes_safe(s.src,options,false,false))){
@@ -3600,7 +3606,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         request=(AirCrossRequest){.source=sources,.count=s.f.nvars,
                                   .allocate=air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_ALLOC,"AIR_CROSS_SSA_ALLOC"),
                                   .gvn=options->dom_gvn,.pre=options->simple_pre,
-                                  .use_direct_exports=air_function_feature_enabled(&s.f,AIR_OPT_FEATURE_CROSS_DIRECT_EXPORTS)};
+                                  .use_direct_exports=air_function_feature_or_legacy(&s.f,AIR_OPT_FEATURE_CROSS_DIRECT_EXPORTS,
+                                                                                    options->cross_direct_exports)};
       }
     }
     bool simd=false;

@@ -41,9 +41,10 @@ this policy; the typed array grows by appending IDs. JIT-specific IDs
 inherited inadvertently from a native AOT record. The helper indexes
 `id / 64`, uses a 64-bit shift by `id % 64` only after bounds checks, and
 validates unused bits in the last word.
-The marker and the separate explicit-aggressive flag are not serialized;
-deferred tier clones clear both. Same-function AOT trial copies preserve
-resolved policy. No global process environment is mutated, no new variable
+The marker and the separate explicit-aggressive flag are not serialized.
+Deferred tier clones clear only the native feature record/marker, preserving
+existing legacy flags (including the current T2/T3 aggressive request).
+Same-function AOT trial copies preserve resolved policy. No global process environment is mutated, no new variable
 is introduced, and no new bytecode/IR record is needed. AAPCS64 retains
 its existing compare-emitted-cost acceptance gate before publishing a
 cross candidate. There is no new unconditional second x64 compile.
@@ -67,12 +68,21 @@ and existing aggressive defaults, not a new unconditional pass sweep.
 
 The marked descriptor has one authoritative request for IDs 5–7: a marked
 empty set vetoes stale legacy request bits. Unmarked library callers retain
-the prior x64 flags/selector behavior (including AIRPL and JIT). IDs 8–11
+the prior x64 flags/selector behavior (including AIRPL and JIT). Native
+C AOT parent switches are rejected in JIT/HolyC CLI modes; the separate
+legacy host policy remains available. Snapshot ID 4 supersedes legacy
+bit 23 only when marked; direct export ID 17 resolves into the existing
+private request, with the old CirOptions field retained for unmarked C. IDs 8–11
 are resolved before their original source-lowering eligibility checks; ID 10
 does not bypass `--no-air-direct-scalar`. RV64 direct frame identity is a
 source query and does not mark its backend with the x64/AArch64 cross policy.
 The paired-multiply and tiling implementations retain all their existing
-legality guards. This is a carrier migration, not a new transform.
+legality guards. Keep-X request resolution occurs once at x64 generation
+entry, while the existing register proof stays lazy at the first live paired
+multiply. Legacy CirOptions source fields remain for unmarked clients.
+This branch migrates feature carriers, not underlying transforms; the
+explicit aggressive cross-chain default is a deliberate policy activation
+change versus independent main's original parent-admission defaults.
 
 ## Holdouts and compatibility
 

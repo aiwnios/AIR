@@ -533,6 +533,14 @@ static void parse(Options *o, const Args *a) {
            instrumentation. Explicit requests to enable hooks still fail. */
         else if (!eq(s,"-pipe") && !eq(s,"-fno-ident") && !eq(s,"-fno-instrument-functions")) error("unsupported option",s);
     }
+    if(o->jit||o->holyc) {
+        static const char *const native_cross_parent_flags[]={
+            "--air-cross-ssa","--no-air-cross-ssa","--air-cross-alloc","--no-air-cross-alloc",
+            "--air-cross-simd","--no-air-cross-simd","--air-cross-loop-loans","--no-air-cross-loop-loans",NULL};
+        for(size_t fi=0;fi<o->frontend.n;fi++)
+            if(among(o->frontend.v[fi],native_cross_parent_flags))
+                error("native cross feature switches require native C AOT, not JIT/HolyC",o->frontend.v[fi]);
+    }
     if (exceptions) error("exception handling is unsupported", "-fexceptions");
     air_c23_warn_debug_options("aircc",ignored_debug);
     if (!*o->fe || !*o->assembler || !*o->linker || !*o->llvm_clang ||
@@ -1503,6 +1511,8 @@ static void help(void) {
          "  --[no-]air-graph-labels                  Admit verified computed-goto labels when graph allocation is on (opt-in)\n"
          "  --air-freestanding-memory               Use bundled memory/string ABI (-ffreestanding, x64 SysV user mode)\n"
          "  --[no-]air-fixed-memory-builtins        Native x86-64 fixed-size explicit memory builtins (off by default)\n"
+         "  --[no-]air-cross-snapshots       Reuse scalar cross-SSA block snapshots (opt-in)\n"
+         "  --[no-]air-cross-direct-exports  Prove immutable exported SSA definitions directly (opt-in)\n"
          "  --[no-]air-graph-regalloc                Native x86-64 graph allocator (default at -O3 only)\n"
          "  --air-fn-layout-align=BYTES      Hot function alignment, power of two (default 64)\n"
          "  --air-fn-layout-cold=PERCENT     Cold function split threshold, 0 to 100 (default 1)\n"
@@ -1514,8 +1524,6 @@ static void help(void) {
          "  --[no-]air-cross-simd            Cross-block typed SIMD residency\n"
          "  --[no-]air-cross-loop-loans      SysV cross-SSA spill reload loan\n"
          "  --[no-]air-c-direct-risc-frame-offsets   Direct typed frame offsets, native AArch64/RV64 C (aggressive default)\n"
-         "  --[no-]air-cross-snapshots       Reuse scalar cross-SSA block snapshots (opt-in)\n"
-         "  --[no-]air-cross-direct-exports  Prove immutable exported SSA definitions directly (opt-in)\n"
          "  --air-global-ssa / --no-air-global-ssa   Opt-in small leaves at -O1; default at -O2/-O3\n"
          "  --air-licm / --no-air-licm               Guarded pure loop hoisting at -O2/-O3\n"
          "  --air-remat / --no-air-remat             Rematerialize cheap spills (default at -O1+)\n"

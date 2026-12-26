@@ -328,6 +328,7 @@ typedef struct {
   bool dispatch_homes; /* Opt-in persistent homes for switch dispatch. */
   bool var_home_reuse; /* Experimental whole-CFG callee-save home sharing. */
   bool graph_labels; /* Admit verified block-leading label dispatch to graph allocation. */
+  bool cross_snapshots, cross_direct_exports; /* Explicit native AOT experiments. */
   bool call_affinity; /* Experimental outgoing SysV GPR hints; off by default. */
   bool inner_mem2reg; /* Private initialized scalar homes defined after entry. */
   bool graph_regalloc; /* Selected native x64 allocation policy (default at -O3 only). */
@@ -336,6 +337,7 @@ typedef struct {
   bool loop_vectorize; /* Opt-in AIR counted-loop vectorization (block_vectorize_counted.h). */
   bool vplan_paired_reduce; /* optional complete-pair integer reductions */
   bool vplan_early_canonicalize; /* target-independent, source-owned AIR before planning */
+  bool vector_ssa; /* legacy unmarked producer request */
   uint16_t target_features; /* AIR_FEATURE_* from -march. */
   bool use_avx; /* -march selected an AVX-capable target. */
   bool march_explicit; /* -march was given (generic included). */
@@ -344,6 +346,7 @@ typedef struct {
   bool slp; /* select guarded SLP when the AIRcc SLP pass is linked */
   bool heavy; /* AOT heavy mode: aggressive unroll caps and Tier-3 bucket */
   bool aggressive_aot; /* explicit -O3-aggressive / --air-tier3, not ordinary -O3 */
+  bool no_retain_values, no_retain_exports; /* legacy unmarked client vetoes */
   const struct AirSlpCertificate *slp_certificate; /* typed-CIR provenance; NULL = no-op */
   bool air_multi_address;
   bool vector_aa; /* independent native x64 vector frame-range experiment */
@@ -370,6 +373,7 @@ typedef struct {
   double fn_layout_cold_percent;
   bool fn_layout_cold_set; /* zero-initialized clients keep the default 1% */
   unsigned warn_frame_gt; /* warn about explicit local area at a lower bound */
+  bool direct_risc_frame_offsets; /* legacy unmarked producer request */
 } CirOptions;
 
 CirType cir_type(const Type *t);
