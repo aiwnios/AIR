@@ -80,12 +80,12 @@ static int x64_validate_fn(const AirFunction *f, AirCompileError *error) {
 
 static int x64_codegen_assigned(AirFunction *f, AirAllocation *a, AirMachineCode *out,
                                 AirRelocs *relocs, AirCompileError *error,
-                                const int *assigned, unsigned nassigned) {
+                                const int *assigned, unsigned nassigned, X64Holes *holes) {
   if (!x64_validate_fn(f, error)) return 0;
   X64Layout layout = {0};
   AirOffsets off = {0};
   X64Stream code = {0};
-  int ok = x64_allocate_mode(f, a, &layout, NULL, 0, assigned, nassigned) &&
+  int ok = x64_allocate_mode(f, a, &layout, NULL, 0, assigned, nassigned, holes) &&
            x64_generate_mode(f, a, &layout, &off, &code, 0) &&
            air_begin_relocs(relocs, f, off.nblob_refs);
   if (ok && f->x64_opt_stats) {
@@ -108,6 +108,7 @@ static int x64_codegen_assigned(AirFunction *f, AirAllocation *a, AirMachineCode
                                       const unsigned *,const unsigned *,const uint8_t *,size_t);
     air_x64_notify_layout(f,a,layout.var_base_disp,off.block,off.end,code.bytes,code.len);
   }
+  if (holes) free(holes->tree);
   free(layout.arg_is_reg);
   free(layout.arg_loc);
   free(off.value);
@@ -128,7 +129,7 @@ static int x64_codegen_assigned(AirFunction *f, AirAllocation *a, AirMachineCode
 
 int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out,
                     AirRelocs *relocs, AirCompileError *error) {
-  return x64_codegen_assigned(f, a, out, relocs, error, NULL, 0);
+  return x64_codegen_assigned(f, a, out, relocs, error, NULL, 0, NULL);
 }
 
 #if !AIR_X64_WIN64
@@ -153,12 +154,17 @@ static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCod
   for (unsigned b = 0; b < l.out.nb; b++)
     air_liveness_block(&l.out, &a, l.out.block + b);
   if (l.out.ncalls) (void)air_mark_sibling_tail_calls(&l.out);
+  X64Holes holes = {.out = l.live_out};
   if (!x64_codegen_assigned(&l.out, &a, &code, relocs ? &refs : NULL, NULL,
-                            l.regs, l.nlocations)) {
+                            l.regs, l.nlocations, &holes)) {
     if (f->x64_opt_stats) *f->x64_opt_stats = stats;
     goto done;
   }
   f->x64_frame_base_disp = l.out.x64_frame_base_disp;
+  trial.hole_local = holes.local;
+  trial.hole_segments = holes.segmented;
+  trial.hole_frames = holes.frames;
+  trial.hole_vars = holes.vars;
   trial.applied = trial.allocated = 1;
   *request = trial;
   *out = code;

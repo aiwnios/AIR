@@ -71,10 +71,11 @@ Turning off both switches can generate different code.
 
 The scope is the same large native AOT functions (more than 64 scheduled
 blocks) as AirCross. Profiled, volatile, indirect-branch, setjmp and
-unsupported ABI cases retain their guards. This policy reserves colors
-for the whole function. The local allocator cannot borrow them in gaps.
-In particular, this can displace an opaque frame local or cause additional
-short-lived spills. Vector and VPlan chains are outside this scalar policy.
+unsupported ABI cases retain their guards. The initial implementation
+reserved colors for the whole function, displacing opaque frame locals
+or short-lived temporaries. The lifetime-hole extension below reuses those
+colors on proven dead intervals. Vector and VPlan chains are still outside
+this scalar policy.
 
 ## What the comparison supports
 
@@ -404,3 +405,57 @@ for the allocator. Prepared source and support file digests follow.
 | tcc/config.h | `fb8eb5412f1eeb5fed22b9e6f2450d9faf588dfb8ac556701a35fb6e123a7b05` |
 | tcc/libtcc1.a | `f440344b13ead46dbbceb2c797191e304b6ea3573a4b997cded7ce8e8a94e0bd` |
 | minimp3/vectors/l3-test45.bit | `384ccca2d558a3505bb2e7c2860e12aa3b651473ace655cda3a2c8cfb1b2fc53` |
+
+
+## Lifetime-hole reuse
+
+The x64 lowerer now carries cross-SSA live-out physical masks into the
+scheduled block coordinates. A backwards physical kill/use scan and a
+forward snapshot-lifetime scan build a bounded range-OR index; local and
+segmented allocation may borrow a cross-SSA color only for a complete
+proven-dead range. Named private homes and eligible frame words may borrow
+colors over whole blocks, with those claims incorporated into the boundary
+masks before temporary allocation. A candidate register is still excluded
+from the ordinary permanent pools. The verifier checks the entire committed
+borrowed range, and failure falls back to the old adapter transactionally.
+
+Register-class aggregate calls write their caller's result home implicitly,
+even when the callee is described as memory-read-only. The frame-promotion
+proof shares the AA padded 16-byte/32-byte footprint rule and blocks
+overlapping words for both existing and hole-based frame promotion. A
+65-block executable regression naturally colors all five callee-saved GPRs:
+both INTEGER/SSE result lanes now preserve the actual call results, and a
+disjoint third word still borrows a register. Separate proof tests cover
+mixed lanes, SSE128, X87 and COMPLEX_X87, including disjoint words.
+
+Reproduce the measurements using three `bazel build -c opt --jobs=16
+//:aircc` builds with their generated `air-c23-include` and other support
+files next to each compiler. The base is `b58b1c88`, previous allocator
+`45efa5ac`, and candidate this extension. Run the existing script with
+`--baseline`, `--previous`, `--candidate`, `--source-root`, `--cpu 4`,
+`--rounds 3 --runs 2`, with the same pinned upstream projects. There are
+24 workload/level cells, 144 matched 8-arm timed trials (1,152 observations),
+including prior-binary A/A controls. Every AIR output equaled the other arms
+and passed the GCC oracle; stock/default/off and cross/legacy object hashes
+were exactly equal. All 110 registered applicable native Bazel tests passed
+fresh with `--jobs=16` (no JDK workload).
+
+Summed project medians, counting SQLite once (peak RSS is maximum project
+median), relative to the first scalar allocator:
+
+| Level | CPU | Wall | Peak RSS | Linked text | Spill slots | Frame operands | Runtime geomean |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| O2 | +2.92% | +2.92% | −0.43% | −0.25% | −3.72% | −1.55% | −0.55% |
+| O3 | +2.16% | +3.46% | −0.45% | −0.15% | −3.42% | −1.02% | +1.56% |
+
+Runtime uses each cell's median of matched new/previous ratios and their
+geometric mean. Example O2 improvements: LZ4 −5.88% (median absolute A/A
+1.07%), zlib −2.72% (A/A 1.36%); SQLite index O3 +7.68% (A/A 4.24%). The
+unchanged-objects xxHash O3 measurement +3.03% is not causal evidence.
+Relative to stock O2, frame operands fell 21.15%, linked text fell 4.00%,
+and runtime geomean improved 1.71%; O3 stock still has fewer frame operands
+(+9.94% with this extension), and runtime geomean is +1.85%. Across levels
+there is no universal runtime improvement or default-promotion justification.
+Keep both opt-in switches and measure slot pressure/compile cost before
+widening activation. These exact measurements were collected before the
+subsequent integration onto main, so do not ascribe them to that newer tree.

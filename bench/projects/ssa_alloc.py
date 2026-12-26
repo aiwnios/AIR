@@ -26,10 +26,10 @@ def build(path, cc, mode, level, spec, trace=False):
         flags.extend(['--air-dom-gvn', '--air-simple-pre', '--air-licm'])
         if trace and mode == 'native':
             env['AIR_CROSS_SSA_TRACE'] = '1'
-        if mode in ('legacy', 'cross', 'native'):
+        if mode in ('legacy', 'cross', 'native', 'prior'):
             env['AIR_CROSS_SSA'] = '1'
-        if mode in ('off', 'legacy', 'native'):
-            env['AIR_CROSS_SSA_ALLOC'] = '1' if mode == 'native' else '0'
+        if mode in ('off', 'legacy', 'native', 'prior'):
+            env['AIR_CROSS_SSA_ALLOC'] = '1' if mode in ('native', 'prior') else '0'
     objs = []
     wall = cpu = peak = 0
     for i, src in enumerate(files + ([CASES / 'bench.c'] if define else [])):
@@ -74,6 +74,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ('baseline', 'candidate', 'source-root'):
         parser.add_argument('--' + key, type=Path, required=True)
+    parser.add_argument('--previous', type=Path, help='previous allocator binary for paired A/A')
     parser.add_argument('--cpu', type=int, required=True)
     parser.add_argument('--rounds', type=positive, default=3)
     parser.add_argument('--runs', type=positive, default=2)
@@ -90,8 +91,10 @@ def main():
     work = dict(WORK, tcc=('tcc', targs))
     writer = csv.writer(sys.stdout, lineterminator='\n')
     writer.writerow(['workload', 'level', 'round', 'mode', 'cpu_ms', 'wall_ms', 'rss_kib',
-                     'text', 'spills', 'frames', 'objects', 'output', 'run', 'runtime_ms'])
+                     'text', 'spills', 'frames', 'objects', 'output', 'run', 'runtime_ms', 'oracle'])
     modes = ['base', 'off', 'cross'] + ([] if args.before else ['legacy', 'native', 'default'])
+    if args.previous:
+        modes.append('prior')
     for project in projects:
         source_pin(root / project, project)
         print(project, file=sys.stderr, flush=True)
@@ -105,6 +108,8 @@ def main():
                         path = Path(tmp) / (mode + str(i))
                         path.mkdir()
                         cc = args.baseline if mode in ('base', 'cross') else args.candidate
+                        if mode == 'prior':
+                            cc = args.previous
                         arms[mode] = build(path, cc.resolve(), mode, level, specs[project], args.trace)
                     for left, right in [('base', 'off'), ('base', 'default'), ('cross', 'legacy')]:
                         if right in arms and arms[left][1][-1] != arms[right][1][-1]:
@@ -117,17 +122,20 @@ def main():
                         if pr == 'minimp3':
                             argv = [*argv, root / 'minimp3/vectors/l3-test45.bit']
                         ref, _ = execute(oracle, argv, pr)
+                        expected = None
                         for j in range(-1, args.runs):
                             order = [*arms, 'aa']
                             if (j + i) % 2:
                                 order.reverse()
                             for arm in order:
-                                exe, metrics = arms[arm if arm != 'aa' else 'cross']
+                                exe, metrics = arms[arm if arm != 'aa' else ('prior' if args.previous else 'cross')]
                                 out, ms = execute(exe, argv, pr)
-                                if not matches(name, out, ref):
-                                    raise RuntimeError((name, level, arm, out, ref))
+                                if expected is None:
+                                    expected = out
+                                if out != expected or not matches(name, out, ref):
+                                    raise RuntimeError((name, level, arm, out, expected, ref))
                                 if j >= 0:
-                                    writer.writerow([name, level, i, arm, *metrics, out, j, round(ms, 4)])
+                                    writer.writerow([name, level, i, arm, *metrics, out, j, round(ms, 4), ref])
                             sys.stdout.flush()
 
 

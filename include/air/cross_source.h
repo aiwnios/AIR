@@ -16,6 +16,7 @@ typedef struct {
   int applied;
   int allocate, allocated;
   unsigned trivial, ranges, residents, merged, stack, copies;
+  unsigned hole_local, hole_segments, hole_frames, hole_vars;
 } AirCrossRequest;
 
 int air_compile_cross(AirFunction *, AirMachineCode *, AirRelocs *,

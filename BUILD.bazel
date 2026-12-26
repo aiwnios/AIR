@@ -1333,6 +1333,55 @@ py_test(
     target_compatible_with = AIRCC_NATIVE,
 )
 
+cc_test(
+    name = "air_cross_alloc_test",
+    size = "small",
+    srcs = ["tests/test_air_cross_alloc.c"],
+    linkopts = ["-Wl,--wrap=calloc"],
+    linkstatic = True,  # Wrap allocator calls inside AIR itself.
+    target_compatible_with = AIRCC_NATIVE,
+    deps = [":air"],
+)
+
+[
+    cc_test(
+        name = name + "_test",
+        size = "small",
+        srcs = ["tests/test_" + name + ".c"],
+        target_compatible_with = AIRCC_NATIVE,
+        deps = [":air"],
+    )
+    for name in [
+        "x64_asm_clobbers",
+        "x64_global_alloc",
+        "x64_graph_alloc",
+        "x64_icall_pinned",
+        "x64_pick_temps",
+        "x64_varargs_register",
+    ]
+]
+
+[
+    py_test(
+        name = "aircc_" + name + "_test",
+        size = "small",
+        srcs = ["tests/c23/" + name + ".py"],
+        main = "tests/c23/" + name + ".py",
+        args = args,
+        data = [":aircc"],
+        target_compatible_with = AIRCC_NATIVE,
+    )
+    for name, args in [
+        ("call_affinity", ["$(rootpath :aircc)", "gcc"]),
+        ("cross_alloc", ["$(rootpath :aircc)"]),
+        ("cross_ssa", ["$(rootpath :aircc)"]),
+        ("global_regalloc_policy", ["$(rootpath :aircc)"]),
+        ("graph_regalloc_diff", ["--aircc", "$(rootpath :aircc)", "--cc", "gcc"]),
+        ("var_home_reuse", ["$(rootpath :aircc)", "gcc"]),
+        ("x64_graph_leaf_remat", ["$(rootpath :aircc)", "gcc"]),
+    ]
+]
+
 py_test(
     name = "aircc_native_volatile_test",
     size = "small",

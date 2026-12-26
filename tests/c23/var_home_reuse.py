@@ -69,6 +69,7 @@ def phases():
 def main():
     if platform.system()!="Linux" or platform.machine() not in ("AMD64","x86_64"): return 77
     aircc, gcc=sys.argv[1:3]
+    aircc = pathlib.Path(aircc).resolve()
     flag="--air-var-home-reuse"
     # Named-home and graph decisions are independent of the O3 global-regalloc
     # default; pin the classic allocator when the graph path is under test.

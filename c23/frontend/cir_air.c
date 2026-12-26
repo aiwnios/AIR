@@ -3538,9 +3538,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
               s.src->name,request.applied,request.promoted,request.phis,request.inputs,
               request.reused,request.partial,request.splits);
     if(sources&&request.allocate&&getenv("AIR_CROSS_SSA_TRACE"))
-      fprintf(stderr,"cross-alloc %s allocated=%d trivial=%u ranges=%u residents=%u merged=%u stack=%u copies=%u\n",
+      fprintf(stderr,"cross-alloc %s allocated=%d trivial=%u ranges=%u residents=%u merged=%u stack=%u copies=%u local=%u segments=%u frames=%u vars=%u\n",
               s.src->name,request.allocated,request.trivial,request.ranges,request.residents,
-              request.merged,request.stack,request.copies);
+              request.merged,request.stack,request.copies,request.hole_local,
+              request.hole_segments,request.hole_frames,request.hole_vars);
     free(sources);
     if(!compiled){
       air_pgo_hints_free(&pgo_hints);

@@ -575,6 +575,8 @@ typedef struct {
   int *regs;
   AirType *types;
   unsigned nlocations;
+  /* Physical liveness at original boundaries and after edge insertion. */
+  unsigned *borders, *live_out;
 } AirCrossLower;
 static inline void air_cross_dispose(AirCrossLower *l) {
   AirFunction *o = &l->out;
@@ -585,6 +587,8 @@ static inline void air_cross_dispose(AirCrossLower *l) {
   free(o->call_args);
   free(o->switches);
   free(o->switch_cases);
+  free(l->borders);
+  free(l->live_out);
   free(l->regs);
   free(l->types);
   free(l->map);
@@ -716,6 +720,23 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       for (unsigned e = g->off[b]; e < g->off[b + 1]; e++)
         if (!split[e] && moves[e])
           split[e] = extra++;
+  if (l->borders) {
+    /* A single successor installs the phi destinations in the predecessor.
+     * A branch still carries the union of its sources to the edge blocks.
+     * Each split, including duplicate switch targets, exits with the
+     * successor entry state. No liveness depends on layout adjacency. */
+    l->live_out = calloc(nb, sizeof *l->live_out);
+    if (!l->live_out)
+      return 0;
+    for (unsigned b = 0; b < n; b++) {
+      unsigned first = g->off[b], end = g->off[b + 1];
+      l->live_out[block[b]] = !g->reachable[b] ? ~0u :
+          end - first == 1 ? l->borders[g->to[first]] : l->borders[n + b];
+      for (unsigned e = first; e < end; e++)
+        if (split[e])
+          l->live_out[split[e]] = l->borders[g->to[e]];
+    }
+  }
   AirFunction *o = &l->out;
   *o = *f;
   o->nv = o->nvars = o->nswitch_cases = o->nswitches = 0;

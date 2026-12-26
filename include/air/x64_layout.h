@@ -413,6 +413,12 @@ typedef struct {
 enum { X64_MULTI_ADDRESS_LIMIT = 64 };
 
 typedef struct {
+  unsigned *out, *tree, n, palette[2];
+  unsigned local, segmented, frames, vars;
+} X64Holes;
+
+typedef struct {
+  X64Holes *holes;
   X64AbiView abi; /* Active ABI: native default or a client profile. */
   uint64_t registered_frame_slots;
   uint8_t frame_regs[X64_FRAME_WORDS];
@@ -1391,6 +1397,7 @@ static int x64_remat_eligible(const AirFunction *f, const AirAllocation *a,
 #include "x64_graph_alloc.h"
 #include "x64_var_homes.h"
 #include "x64_var_holes.h"
+#include "x64_holes.h"
 #include "x64_global_alloc.h"
 
 static inline int x64_verify_allocation(const AirFunction *f,
@@ -1399,10 +1406,11 @@ static inline int x64_verify_allocation(const AirFunction *f,
 
 static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                               X64Layout *L, X64ArgScratch *scratch, int classic,
-                              const int *assigned, unsigned nassigned) {
+                              const int *assigned, unsigned nassigned, X64Holes *holes) {
   air_allocation_segments_dispose(a);
   L->n_multi_addresses=0;
   memset(L, 0, sizeof *L);
+  L->holes = holes;
   x64_abi_view_init(f, &L->abi);
   if (classic) {
     /* Only the bounded classic-I64 definition capture calls this mode.
@@ -1531,6 +1539,19 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     for (unsigned i = 0; i < nassigned; i++) {
       int r = assigned[i];
       if (r < 0) continue;
+      if (r >= 16) return 0;
+      if (holes) {
+        unsigned cls = !!air_is_xmm_type(f->vars[i].type);
+        unsigned bit = 1u << r;
+        if (cls ? r < 8 || r >= 14 || r == x64_xmm_tmp0 || r == x64_xmm_tmp1 ||
+                  (incoming_xmm_mask & bit)
+                : !air_x64_abi_saved_gpr(&x64_abi, r) ||
+                  ((L->pinned_mask | incoming_gpr_mask | AIR_X64_WORD_DIV_FIXED_MASK |
+                    (1u << 1)) & bit) || (unsigned)r == L->tmp0 ||
+                  (unsigned)r == L->tmp1 || (unsigned)r == L->tmp2)
+          return 0;
+        holes->palette[cls] |= bit;
+      }
       if (air_is_xmm_type(f->vars[i].type)) assigned_xmm |= 1u << r;
       else a->saved_gprs |= (uint16_t)(1u << r);
     }
@@ -1550,7 +1571,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   }
   air_plan_native_operands(f, a, 1);
   unsigned frame_weights[X64_FRAME_WORDS] = {0};
-  uint64_t frame_candidates = n_cs ? x64_frame_weights(f, a, frame_weights) : 0;
+  uint64_t frame_candidates = (n_cs || holes) ? x64_frame_weights(f, a, frame_weights) : 0;
 
   /* Build candidate XMM pool for AIR_F64 AirVar promotion:
    * - Win64: callee-saved xmm6..15 (survive calls; saved/restored 16B in frame).
@@ -1655,6 +1676,9 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     a->saved_gprs |= (uint16_t)(1u << (unsigned)avail_cs[c]);
   }
 
+  if (holes && frame_candidates && holes->palette[0])
+    x64_hole_frames(f, a, L, nassigned, frame_candidates);
+
   /* This bit lives only until this allocation returns. Allocation changes
    * homes and liveness scratch, not the scheduled values/blocks or markers. */
   int block_entry_labels = 0;
@@ -1688,6 +1712,9 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     if (AIR_X64_WIN64 || L->abi.explicit_profile)
       a->saved_xmms |= (uint16_t)(1u << (unsigned)r);
   }
+
+  if (holes && nassigned < f->nvars)
+    x64_hole_vars(f, a, holes, nassigned);
 
   for (unsigned v = 0; v < f->nvars; v++) {
     if (a->var_reg[v] < 0 && (!leaf_vars || (used & (1u << v)))) {
@@ -1762,6 +1789,9 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     }
   x64_plan_masked_branches(f, a, L, classic, block_entry_labels);
 
+  if (holes && !x64_holes_build(f, a, holes, nassigned))
+    return 0;
+
   /* Opt-in whole-function linear scan. It fills the same reg/spill/
    * saved_gprs/slots fields as the scan below and declines (returning 0)
    * without touching them when the function does not fit the model. */
@@ -1816,7 +1846,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   for (unsigned k = 0; k < f->nb && !graph_done && (!global_alloc || regions); k++) {
     const AirBlock *b = &f->block[k];
     if(regions && regions[k])continue;
-    unsigned g_until[16] = {0}, x_until[16] = {0};
+    unsigned g_until[16] = {0}, x_until[16] = {0}, loan_until[32] = {0};
     unsigned slots = 0;
 
     /* Only the entry prefix can still depend on uncaptured ABI registers. */
@@ -2091,6 +2121,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
             if (spare < 0) spare = cs;
           }
           if (pick < 0) pick = spare;
+          if (pick < 0 && holes && !air_is_xmm_type(v->type))
+            pick = x64_hole_local(holes, v->type, i, end_use, loan_until);
           if (pick >= 0) {
             a->reg[i] = pick;
             cs_until[pick] = end_use;
@@ -2212,6 +2244,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           g_until[pick] = end_use;
         }
       }
+      if (holes && a->reg[i] < 0 && !crosses_call)
+        a->reg[i] = x64_hole_local(holes, v->type, i, end_use, loan_until);
       if (a->reg[i] < 0) {
         if (x64_remat_eligible(f, a, i)) {
           a->spill[i] = X64_REMAT;
@@ -2467,7 +2501,8 @@ static inline int x64_verify_allocation(const AirFunction *f,
             return 0;
           }
           if (sg->reg >= 0) {
-            if (sg->reg >= 16) return 0;
+            if (sg->reg >= 16 || !x64_hole_valid(f, a, L, i, sg->start, sg->end, sg->reg))
+              return 0;
             uint16_t bit = (uint16_t)(1u << (unsigned)sg->reg);
             if ((is_xmm ? forbidden_xmm : forbidden_gpr) & bit) {
               fprintf(stderr, "AIR_ALLOC_VERIFY fail: forbidden seg reg=%d v=%u\n", sg->reg, i);
@@ -2508,7 +2543,7 @@ static inline int x64_verify_allocation(const AirFunction *f,
       int r = a->reg[i];
       unsigned end = a->last[i];
       if (r >= 0) {
-        if (r >= 16) return 0;
+        if (r >= 16 || !x64_hole_valid(f, a, L, i, i, end, r)) return 0;
         uint16_t bit = (uint16_t)(1u << (unsigned)r);
         if ((is_xmm ? forbidden_xmm : forbidden_gpr) & bit) {
           fprintf(stderr, "AIR_ALLOC_VERIFY fail: forbidden reg=%d v=%u op=%d\n", r, i, (int)v->op);
@@ -2564,7 +2599,7 @@ static inline int x64_verify_allocation(const AirFunction *f,
 
 static inline int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
                                          X64Layout *L, X64ArgScratch *scratch) {
-  return x64_allocate_mode(f,a,L,scratch,0,NULL,0);
+  return x64_allocate_mode(f,a,L,scratch,0,NULL,0,NULL);
 }
 
 static inline int x64_allocate(const AirFunction *f, AirAllocation *a, X64Layout *L) {

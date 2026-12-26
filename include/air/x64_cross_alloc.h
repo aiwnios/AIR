@@ -276,6 +276,29 @@ static int x64_cross_color(X64GGraph *gr, AirCross *x, AirCrossLower *l) {
       v->spill = (int)place;
     d->home = place;
   }
+  /* Reuse the sorted interference sweep, before discarding its sparse
+   * ranges. Entry includes phi definitions. Exit includes incoming-edge
+   * uses, even when a coalesced transfer emits no instructions at all. */
+  unsigned nb = x->f->nb, b = 0;
+  l->borders = calloc(2 * nb, sizeof *l->borders);
+  if (!l->borders)
+    goto done;
+  for (unsigned i = 0; i < gr->nsegs; i++) {
+    X64GSeg s = gr->segs[i];
+    while (b + 1 < nb && s.start >= x->f->block[b + 1].start + 2 * (b + 1))
+      ++b;
+    const AirBlock *bb = &x->f->block[b];
+    if (s.start < bb->start + 2 * b || s.end > bb->end + 2 * b + 2)
+      goto done;
+    X64GNode *root = g->n + x64g_root(g, s.node);
+    if (root->color < 0)
+      continue;
+    unsigned bit = 1u << (root->color + 16 * root->cls);
+    if (s.start == bb->start + 2 * b)
+      l->borders[b] |= bit;
+    if (s.end == bb->end + 2 * b + 2)
+      l->borders[nb + b] |= bit;
+  }
   x->request->ranges = gr->nsegs;
   ok = 1;
 done:
