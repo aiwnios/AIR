@@ -3972,9 +3972,10 @@ static inline int x64_is_zero_emit_node(const AirFunction *f,
          sp == X64_INDEX_ADDRESS || sp == X64_STRUCT_ADDRESS;
 }
 
-/* Absorb an unaligned, full-width RHS load into the very next lane op.
- * Its only possible use is that RHS. Both the base and LHS are already in
- * registers and no segment move may intervene. SSE2 memory ALU needs alignment. */
+/* Absorb an unaligned, full-width RHS load into the very next lane or FMA op.
+ * Its only possible use is that operand. Both the base and register operand(s)
+ * are already in registers and no segment move may intervene. SSE2 memory ALU
+ * needs alignment, so this is restricted to AVX2 (32B) and AVX-512F (64B). */
 static inline int x64_vec_mem_rhs(const AirFunction *f, const AirAllocation *a,
                                   const AirBlock *b, unsigned i) {
   const AirValue *m = f->v + i;
@@ -3983,11 +3984,27 @@ static inline int x64_vec_mem_rhs(const AirFunction *f, const AirAllocation *a,
       !((w == 32 && (f->target_features & AIR_FEATURE_AVX2)) ||
         (w == 64 && (f->target_features & AIR_FEATURE_AVX512F)))) return 0;
   const AirValue *v = m + 1;
-  return v->op == AIR_V128_LANE_RR && v->b == i && v->a != i &&
-         v->vec_bytes == w && (v->imm == 4 || v->imm == 8) &&
-         (v->aux == AIR_LANE_ADD || v->aux == AIR_LANE_XOR) &&
-         !x64_is_zero_emit_node(f, a, i + 1) && !x64_has_seg_move_at(f, a, i + 1) &&
-         x64_reg_at(a, m->a, i) >= 0 && x64_reg_at(a, v->a, i + 1) >= 0;
+  if (v->vec_bytes != w || (v->imm != 4 && v->imm != 8) ||
+      x64_is_zero_emit_node(f, a, i + 1) || x64_has_seg_move_at(f, a, i + 1) ||
+      x64_reg_at(a, m->a, i) < 0)
+    return 0;
+  if (v->op == AIR_V128_LANE_RR && v->b == i && v->a != i &&
+      x64_reg_at(a, v->a, i + 1) >= 0) {
+    return v->aux == AIR_LANE_ADD || v->aux == AIR_LANE_XOR ||
+           v->aux == AIR_LANE_FADD || v->aux == AIR_LANE_FSUB ||
+           v->aux == AIR_LANE_FMUL || v->aux == AIR_LANE_FMIN ||
+           v->aux == AIR_LANE_FMAX;
+  }
+  if (v->op == AIR_V256_FMADD_RR && v->c != i &&
+      (w == 64 || (f->target_features & AIR_FEATURE_FMA3)) &&
+      ((v->b == i && v->a != i) || (v->a == i && v->b != i))) {
+    unsigned other = (v->b == i) ? v->a : v->b;
+    int dst = a->reg[i + 1];
+    int oreg = x64_reg_at(a, other, i + 1);
+    int creg = x64_reg_at(a, v->c, i + 1);
+    return dst >= 0 && oreg >= 0 && creg >= 0 && dst != oreg;
+  }
+  return 0;
 }
 
 /* Fold an immediately preceding (modulo zero-emit folded address/imm nodes)
@@ -6074,11 +6091,21 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         if (i == vec_mem_at) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           unsigned lhs = (unsigned)x64_reg_at(a, v->a, i);
-          unsigned op = v->aux == AIR_LANE_XOR ? 0xef : v->imm == 8 ? 0xd4 : 0xfe;
+          unsigned pp = 1u, wbit = (v->imm == 8) ? 1u : 0u, op = 0;
+          switch ((unsigned)v->aux) {
+          case AIR_LANE_ADD:  op = (v->imm == 8) ? 0xd4u : 0xfeu; break;
+          case AIR_LANE_XOR:  op = 0xefu; wbit = 1u; break;
+          case AIR_LANE_FADD: op = 0x58u; pp = (v->imm == 4) ? 0u : 1u; break;
+          case AIR_LANE_FSUB: op = 0x5cu; pp = (v->imm == 4) ? 0u : 1u; break;
+          case AIR_LANE_FMUL: op = 0x59u; pp = (v->imm == 4) ? 0u : 1u; break;
+          case AIR_LANE_FMIN: op = 0x5du; pp = (v->imm == 4) ? 0u : 1u; break;
+          case AIR_LANE_FMAX: op = 0x5fu; pp = (v->imm == 4) ? 0u : 1u; break;
+          default: s->failed = 1; break;
+          }
           if (vb == 32) {
-            x64_ymm_op_mem(s, dst, lhs, vec_base, 1, op);
+            x64_ymm_op_mem(s, dst, lhs, vec_base, pp, op);
           } else {
-            x64_evex512(s, dst, lhs, vec_base, 1, 1, op != 0xfe);
+            x64_evex512(s, dst, lhs, vec_base, pp, 1, wbit);
             x64_put(s, op, 1);
             x64_evex_mem_disp(s, dst, vec_base, 0);
           }
@@ -6295,6 +6322,24 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         unsigned vb=air_val_vec_bytes(v);
         unsigned pp=(v->imm==4)?0u:1u;
         unsigned w=(v->imm==8)?1u:0u;
+        if (i == vec_mem_at) {
+          /* Fold adjacent unaligned vector load into vfmadd231{ps,pd} dst, reg, [base]. */
+          unsigned other = (v->b == i - 1u) ? v->a : v->b;
+          unsigned oreg = (unsigned)x64_reg_at(a, other, i);
+          unsigned creg = (unsigned)x64_reg_at(a, v->c, i);
+          x64_vec_mov(s, vb, dst, creg);
+          if (vb == 64u) {
+            x64_evex512(s, dst, oreg, vec_base, 1, 2, w);
+            x64_put(s, 0xb8, 1);
+            x64_evex_mem_disp(s, dst, vec_base, 0);
+          } else {
+            x64_vex256_map_w(s, dst, oreg, vec_base, 1, 2, w);
+            x64_put(s, 0xb8, 1);
+            x64_mem_disp(s, dst, vec_base, 0);
+          }
+          x64_store_result_vec(s, a, L, i, vb, dst);
+          break;
+        }
         unsigned m1=x64_read_xmm(s,f,a,L,v->a,x64_xmm_tmp0);
         unsigned m2=x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp1);
         int c_reg, c_spill;
