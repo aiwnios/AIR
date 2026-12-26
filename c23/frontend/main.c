@@ -155,6 +155,7 @@ int main(int argc,char **argv) {
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
   int unroll_loops=-1; /* -1 default: bounded unroll from -O1. */
   int slp=-1; /* -1 default: guarded SLP from -O1 when the SLP lane is linked */
+  bool retain_values=true,retain_exports=true;
   bool heavy=false; /* AOT heavy mode: Tier-3 bucket and aggressive caps */
   unsigned pic_level=0, opt_tier=0;
   int air_multi_address=0;
@@ -615,6 +616,8 @@ int main(int argc,char **argv) {
   cir_options.slp=(slp>0||(slp<0&&(opt_tier>=2||heavy)))&&!kernel;
   cir_options.heavy=(heavy||opt_tier>=3)&&!kernel;
   cir_options.aggressive_aot=heavy&&!kernel;
+  cir_options.no_retain_values=!retain_values;
+  cir_options.no_retain_exports=!retain_exports;
   /* Enable scoped_mem2reg from -O1 so -O1 promotes locals out of the stack
      (beating tcc at runtime) while skipping heavier -O2/-O3 passes. */
   cir_options.lowbits_operands=opt_tier>=2&&lowbits_operands;
