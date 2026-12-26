@@ -52,14 +52,17 @@ with tempfile.TemporaryDirectory() as td:
     policy(["-O3", "-fasynchronous-unwind-tables"], 7)
 
 
-    # Test just this bit so other independent aggressive selectors can vary.
-    for flags, expected in (
-        (["-O3-aggressive"], True), (["--air-tier3"], True),
-        (["-O3-aggressive", "--no-air-x64-pair-tile"], False),
-        (["-O3-aggressive", "--no-air-x64-pair-tile", "--air-x64-pair-tile"], True),
-        (["--air-tier3", "-O3", "--air-x64-pair-tile"], False),
-        (["-O2", "--air-x64-pair-tile"], False),
-    ):
-        masks = selected(flags)
-        assert bool(int(masks["probe"], 16) & 64) == expected, (flags, masks)
-        assert masks["ms_probe"] == "0", (flags, masks)
+    # Typed pair controls retain existing selector spelling, tier and last-one-wins.
+    for name, bit in (("pair-tile",64),("pair-keep-x",32)):
+        on, off = "--air-x64-"+name, "--no-air-x64-"+name
+        for flags, expected in (
+            (["-O3-aggressive"], True), (["--air-tier3"], True),
+            (["-O3-aggressive", off], False),
+            (["-O3-aggressive", off, on], True),
+            (["-O3-aggressive", on, off], False),
+            (["--air-tier3", "-O3", on], False),
+            (["-O2", on], False),
+        ):
+            masks = selected(flags)
+            assert bool(int(masks["probe"], 16) & bit) == expected, (flags, masks)
+            assert masks["ms_probe"] == "0", (flags, masks)

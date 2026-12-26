@@ -639,8 +639,10 @@ int main(int argc,char **argv) {
   cir_options.slp=(slp>0||(slp<0&&(opt_tier>=2||heavy)))&&!kernel;
   cir_options.heavy=(heavy||opt_tier>=3)&&!kernel;
   cir_options.aggressive_aot=heavy&&!kernel;
-  cir_options.no_retain_values=!retain_values;
-  cir_options.no_retain_exports=!retain_exports;
+  air_features_set(&cir_options.features,AIR_OPT_FEATURE_RETAINED_PRIVATE,
+    cir_options.aggressive_aot&&retain_values);
+  air_features_set(&cir_options.features,AIR_OPT_FEATURE_IMMUTABLE_EXPORTS,
+    cir_options.aggressive_aot&&retain_exports);
   /* Enable scoped_mem2reg from -O1 so -O1 promotes locals out of the stack
      (beating tcc at runtime) while skipping heavier -O2/-O3 passes. */
   cir_options.lowbits_operands=opt_tier>=2&&lowbits_operands;
@@ -854,8 +856,9 @@ int main(int argc,char **argv) {
     if(loop_vectorize>0&&!vector_eligible)
       fe_error((SrcLoc){0},"--air-loop-vectorize requires native source AIR without debug or LTO");
     cir_options.loop_vectorize=loop_vectorize!=0&&vector_eligible;
-    cir_options.vector_ssa=vector_ssa>0 ||
-      (vector_ssa<0&&cir_options.aggressive_aot&&vector_eligible&&o.target==FE_TARGET_X86_64);
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_VECTOR_SSA,
+      o.target==FE_TARGET_X86_64&&(vector_ssa>0 ||
+      (vector_ssa<0&&cir_options.aggressive_aot&&vector_eligible)));
   }
   {
     AirIsaFeatures isa={0};
@@ -1092,6 +1095,13 @@ int main(int argc,char **argv) {
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SNAPSHOTS,cross_snapshots>0);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_DIRECT_EXPORTS,
       native_cross_x64&&cross_direct_exports>0);
+    /* Preserve the selector parser's tier/default/last-option rules; publish
+       these two experimental requests only in the typed descriptor. */
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_KEEP_X,
+      native_cross_x64&&(cir_options.x64_select&AIR_X64_SELECT_PAIR_KEEP_X));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_STRIPE_TILE,
+      native_cross_x64&&(cir_options.x64_select&AIR_X64_SELECT_PAIR_TILE));
+    cir_options.x64_select&=(uint8_t)~(AIR_X64_SELECT_PAIR_KEEP_X|AIR_X64_SELECT_PAIR_TILE);
   }
   /* A custom RISC profile may move arguments or saved registers into the
      jump scratch or across the epilogue. Leave those tail calls alone. */
@@ -1104,8 +1114,10 @@ int main(int argc,char **argv) {
     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
   if(direct_risc_frame_offsets>0&&!direct_risc_eligible)
     fe_error((SrcLoc){0},"--air-c-direct-risc-frame-offsets requires optimized native AArch64/RV64 C without debug, kernel or PGO");
-  cir_options.direct_risc_frame_offsets=direct_risc_eligible&&
-    (direct_risc_frame_offsets>0||(direct_risc_frame_offsets<0&&cir_options.aggressive_aot));
+  /* Source normalization on RV64 does not mark its backend with the
+     native x64/AArch64 cross policy. The frontend consumes this ID directly. */
+  air_features_set(&cir_options.features,AIR_OPT_FEATURE_DIRECT_RISC_FRAME,
+    direct_risc_eligible&&native_cross_option(direct_risc_frame_offsets,cir_options.aggressive_aot));
   module.tail_cond_returns=cir_options.sibling_calls&&!debug&&!kernel&&
                           !cir_options.async_unwind&&!emit_air_bc&&
                           !emit_wasm&&!o.holyc&&!o.jit&&!o.assembler_i386&&
@@ -1163,8 +1175,9 @@ int main(int argc,char **argv) {
     module.direct_scalar_params=(opt_tier>=1&&!debug&&direct_scalar);
     /* Keep original typed entry values instead of manufacturing homes.
        Both native and LLVM producers use this explicit source policy. */
-    module.direct_scalar_locals=module.direct_scalar_params&&
-      (direct_locals>0||(direct_locals<0&&cir_options.aggressive_aot));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_DIRECT_ENTRY_LOCALS,
+      module.direct_scalar_params&&native_cross_option(direct_locals,cir_options.aggressive_aot));
+    module.direct_scalar_locals=air_features_test(&cir_options.features,AIR_OPT_FEATURE_DIRECT_ENTRY_LOCALS);
     module.mem_origin_census=census&&*census&&strcmp(census,"0")!=0;
   }
   fe_lower_cir(&module,program);

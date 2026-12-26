@@ -382,6 +382,15 @@ static void check_exec_differential(void) {
 #endif
 
 int main(void) {
+  AirFunction policy={0};AirFeatures requested={0};
+  policy.x64_opt_flags=AIR_X64_OPT_VECTOR_SSA;
+  assert(air_function_vector_ssa_enabled(&policy));
+  air_function_set_features(&policy,requested);
+  assert(!air_function_vector_ssa_enabled(&policy)); /* marked veto wins */
+  policy.x64_opt_flags&=~(uint32_t)AIR_X64_OPT_VECTOR_SSA;
+  air_features_set(&requested,AIR_OPT_FEATURE_VECTOR_SSA,1);
+  air_function_set_features(&policy,requested);
+  assert(air_function_vector_ssa_enabled(&policy));
   check_forward();
   check_merge(0);
   check_merge(1);

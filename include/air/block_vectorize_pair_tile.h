@@ -193,7 +193,7 @@ static unsigned air_pt_bad(AirFunction *w,unsigned j,unsigned n,unsigned d,unsig
 static void air_pt_try(const AirFunction *f,AirFunction *w,const AirVpPlan *p) {
   enum { EXTRA=192 };
   if (!f->is_aot || !(f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) ||
-      !(f->x64_select & AIR_X64_SELECT_PAIR_TILE) ||
+      !air_function_pair_tile_enabled(f) ||
       f->nasms || f->npins || f->ncalls ||
       f->nswitches || f->has_setjmp || f->x64_gnu_setjmp || f->is_vararg ||
       f->x64_cfi || f->x64_debug || f->block_counts || f->branch_prob ||

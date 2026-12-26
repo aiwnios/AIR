@@ -1513,6 +1513,7 @@ static void help(void) {
          "  --[no-]air-cross-alloc           Cross-SSA allocation\n"
          "  --[no-]air-cross-simd            Cross-block typed SIMD residency\n"
          "  --[no-]air-cross-loop-loans      SysV cross-SSA spill reload loan\n"
+         "  --[no-]air-c-direct-risc-frame-offsets   Direct typed frame offsets, native AArch64/RV64 C (aggressive default)\n"
          "  --[no-]air-cross-snapshots       Reuse scalar cross-SSA block snapshots (opt-in)\n"
          "  --[no-]air-cross-direct-exports  Prove immutable exported SSA definitions directly (opt-in)\n"
          "  --air-global-ssa / --no-air-global-ssa   Opt-in small leaves at -O1; default at -O2/-O3\n"

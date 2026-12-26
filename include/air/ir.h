@@ -717,6 +717,26 @@ typedef struct AirFunction {
 static inline int air_function_feature_enabled(const AirFunction *f, AirOptFeatureId id) {
   return f && (f->x64_opt_flags & AIR_OPT_FEATURES) && air_features_test(&f->features,id);
 }
+/* Migrated feature consumers use a legacy request only for unmarked
+ * producers. A marked empty feature set is an explicit veto. */
+static inline int air_function_feature_or_legacy(const AirFunction *f, AirOptFeatureId id,
+                                                int legacy_requested) {
+  return f && (unsigned)id<AIR_OPT_FEATURE_COUNT &&
+    ((f->x64_opt_flags & AIR_OPT_FEATURES)
+      ? air_function_feature_enabled(f,id) : !!legacy_requested);
+}
+static inline int air_function_vector_ssa_enabled(const AirFunction *f) {
+  return f && air_function_feature_or_legacy(f,AIR_OPT_FEATURE_VECTOR_SSA,
+                                           f->x64_opt_flags&AIR_X64_OPT_VECTOR_SSA);
+}
+static inline int air_function_pair_keep_x_enabled(const AirFunction *f) {
+  return f && air_function_feature_or_legacy(f,AIR_OPT_FEATURE_KEEP_X,
+                                           f->x64_select&AIR_X64_SELECT_PAIR_KEEP_X);
+}
+static inline int air_function_pair_tile_enabled(const AirFunction *f) {
+  return f && air_function_feature_or_legacy(f,AIR_OPT_FEATURE_STRIPE_TILE,
+                                           f->x64_select&AIR_X64_SELECT_PAIR_TILE);
+}
 static inline void air_function_set_features(AirFunction *f, AirFeatures features) {
   f->features=features;
   f->x64_opt_flags |= AIR_OPT_FEATURES;

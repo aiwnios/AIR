@@ -30,8 +30,8 @@ through `AirFunction.features` (`AirFeatures`, a checked word array of
 indexed optimization IDs, and marker `AIR_OPT_FEATURES`). This is not
 `target_features` (the issuer's ISA capability promise), nor
 `AirTierConfig` (JIT promotion policy). Unmarked producers retain the
-old environment behavior; new typed producers do not read activation
-environment at the backend. The field is appended: prior field offsets
+old environment behavior; for these cross-SSA feature IDs, marked
+producers do not read activation environment at the backend. The field is appended: prior field offsets
 are unchanged, but `AirFunction` size grows, so library and consumers
 (including the Aiwnios vendor) must be rebuilt together. No new serialized
 record or host process-global state is introduced. Additional feature
@@ -48,23 +48,51 @@ is introduced, and no new bytecode/IR record is needed. AAPCS64 retains
 its existing compare-emitted-cost acceptance gate before publishing a
 cross candidate. There is no new unconditional second x64 compile.
 
+## Other resolved native and source features
+
+The following IDs intentionally preserve the feature-specific admissions
+and existing aggressive defaults, not a new unconditional pass sweep.
+
+| Feature ID | CLI / preserved default |
+|---|---|
+| 4 Cross snapshots | `--[no-]air-cross-snapshots`, explicit opt-in only |
+| 5 Vector SSA | `--[no-]air-vector-ssa`, existing explicit aggressive x64 default |
+| 6 Keep XMM input | `--[no-]air-x64-pair-keep-x`, existing aggressive native SysV selector |
+| 7 Paired stripe tile | `--[no-]air-x64-pair-tile`, existing aggressive native SysV selector |
+| 8 Retained private values | `--[no-]air-retain-values`, existing aggressive eligible native source default |
+| 9 Immutable exported words | `--[no-]air-retain-exports`, existing aggressive eligible native source default |
+| 10 Direct entry locals | `--[no-]air-direct-locals`, existing aggressive default and separate direct-scalar prerequisite |
+| 11 Direct frame address | `--[no-]air-c-direct-risc-frame-offsets`, explicit aggressive native AArch64/RV64 C default |
+| 17 Direct cross exports | `--[no-]air-cross-direct-exports`, explicit SysV x64 opt-in only |
+
+The marked descriptor has one authoritative request for IDs 5–7: a marked
+empty set vetoes stale legacy request bits. Unmarked library callers retain
+the prior x64 flags/selector behavior (including AIRPL and JIT). IDs 8–11
+are resolved before their original source-lowering eligibility checks; ID 10
+does not bypass `--no-air-direct-scalar`. RV64 direct frame identity is a
+source query and does not mark its backend with the x64/AArch64 cross policy.
+The paired-multiply and tiling implementations retain all their existing
+legality guards. This is a carrier migration, not a new transform.
+
 ## Holdouts and compatibility
 
 * `AIR_LOOP_CACHE` stays explicitly experimental, **not** part of the
   aggressive tier. The conservative alias guard in c7be8db does not prove
   the complete planner profitable or ready for automatic admission.
-* `AIR_WIDE_FLOW` and `AIR_EXPERIMENTAL_DIRECT_LOCALS` remain their
-  historical opt-in experiments. The former changes global CFG/dataflow
-  scope; the latter changes source-local identity across output backends.
-  Neither is implicitly added by this policy. Future independent evidence
-  can move their explicit controls to the same CLI policy table.
-* `AIR_NO_DIRECT_SCALAR`, `AIR_NO_BITSET_DSE`, `AIR_NO_XBLK_RLE`, and
-  `AIR_NO_MSSA` are existing ablation/compatibility switches for already
-  enabled behavior, not aggressive features. Leave them unchanged here.
-* `AIR_X64_ICACHE_ALIGN`, `AIR_X64_ICACHE_PAD`, `AIR_FN_LAYOUT_ALIGN` and
-  `AIR_FN_LAYOUT_COLD` are numeric knobs for existing explicit layout
-  experiments. They do not enable layout themselves. Do not silently
-  activate branch-relaxation/line-fit or any not-yet-merged optimization.
+* `AIR_LOOP_FORWARD` remains the existing individually opt-in planner,
+  not part of this aggressive policy. Its same-function trial clone
+  preserves the marked feature array, just like the loop-cache trial.
+* `AIR_WIDE_FLOW`, `AIR_NO_BITSET_DSE`, `AIR_NO_XBLK_RLE`, and
+  `AIR_NO_MSSA` remain existing activation/ablation paths. Reserved IDs
+  12–16 and 18–19 (including tier SCCP, loop-cache and scheduler hazard
+  certificate policy) are not activated by this integration; further
+  behavior changes need separate review.
+* Existing layout numeric tuning remains independent of this array:
+  `AIR_X64_ICACHE_ALIGN` and `AIR_X64_ICACHE_PAD`, and the already
+  published `--air-fn-layout-align=BYTES` and
+  `--air-fn-layout-cold=PERCENT`. They do not enable layout themselves.
+  Do not silently activate branch-relaxation/line-fit or any other
+  unreviewed optimization.
 * Trace, verification, census, report paths, toolchain overrides and PGO
   output path variables do not select a new optimization. No change.
 * `AIR_TIER_CROSS_SSA` and the separate APL context's existing cross-SSA

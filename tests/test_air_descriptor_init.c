@@ -287,6 +287,25 @@ static void test_function_domains(void) {
     air_function_set_features(&x.f,(AirFeatures){0});
     assert(x.f.x64_opt_flags & AIR_OPT_FEATURES);
     check(&x,1,"explicit empty features policy");
+    x.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_SSA;
+    x.f.x64_select=AIR_X64_SELECT_PAIR_KEEP_X|AIR_X64_SELECT_PAIR_TILE;
+    assert(!air_function_vector_ssa_enabled(&x.f));
+    assert(!air_function_pair_keep_x_enabled(&x.f));
+    assert(!air_function_pair_tile_enabled(&x.f));
+    x.f.x64_opt_flags&=~(uint32_t)AIR_OPT_FEATURES;
+    assert(air_function_vector_ssa_enabled(&x.f));
+    assert(air_function_pair_keep_x_enabled(&x.f));
+    assert(air_function_pair_tile_enabled(&x.f));
+    x.f.x64_opt_flags&=~(uint32_t)AIR_X64_OPT_VECTOR_SSA;x.f.x64_select=0;
+    AirFeatures typed={0};
+    air_features_set(&typed,AIR_OPT_FEATURE_VECTOR_SSA,1);
+    air_features_set(&typed,AIR_OPT_FEATURE_KEEP_X,1);
+    air_features_set(&typed,AIR_OPT_FEATURE_STRIPE_TILE,1);
+    air_function_set_features(&x.f,typed);
+    assert(air_function_vector_ssa_enabled(&x.f));
+    assert(air_function_pair_keep_x_enabled(&x.f));
+    assert(air_function_pair_tile_enabled(&x.f));
+    assert(!air_function_feature_or_legacy(&x.f,AIR_OPT_FEATURE_COUNT,1));
   }
   CASE("function npins=33", x.f.npins = 33);
   CASE("function pin_regs=32", do { x.f.npins = 1; x.f.pin_regs[0] = 32; } while (0));

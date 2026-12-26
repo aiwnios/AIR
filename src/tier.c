@@ -1322,7 +1322,7 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
   if (ok) tier_slp_function(te, opt_f, &stats, NULL, NULL);
   if (ok && (te->target_arch == AIR_TARGET_X64_SYSV ||
              te->target_arch == AIR_TARGET_X64_WIN64)) {
-    if (opt_f->x64_opt_flags & AIR_X64_OPT_VECTOR_SSA) {
+    if (air_function_vector_ssa_enabled(opt_f)) {
       AirVSsaStats vs = air_vector_ssa_policy(opt_f, &alloc);
       stats.vssa_rewrites += vs.forwards + vs.copies_dead + vs.reg_phis;
       if (vs.forwards || vs.copies_dead || vs.reg_phis)
@@ -1606,7 +1606,7 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
     stats.remats += te->host.remat_fn(te->host.ctx, opt_f);
   if (ok && (te->target_arch == AIR_TARGET_X64_SYSV ||
              te->target_arch == AIR_TARGET_X64_WIN64)) {
-    if (opt_f->x64_opt_flags & AIR_X64_OPT_VECTOR_SSA) {
+    if (air_function_vector_ssa_enabled(opt_f)) {
       AirVSsaStats vs = air_vector_ssa_policy(opt_f, &alloc);
       stats.vssa_rewrites += vs.forwards + vs.copies_dead + vs.reg_phis;
       if (vs.forwards || vs.copies_dead || vs.reg_phis) late_ir_changed = 1;

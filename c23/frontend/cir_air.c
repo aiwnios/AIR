@@ -3169,7 +3169,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       .target=fn_target,.fn_align=fn_target!=CIR_TARGET_X86_64?2:4,
       .placement=placement[j],.asm_proof=&proof,.shared_cir=&shared_cir,
       .callee_effects=callee_eff.nro?&callee_eff:NULL,
-      .direct_risc_frame_offsets=options&&options->direct_risc_frame_offsets&&
+      .direct_risc_frame_offsets=options&&
+        air_features_test(&options->features,AIR_OPT_FEATURE_DIRECT_RISC_FRAME)&&
         (fn_target==CIR_TARGET_AARCH64||fn_target==CIR_TARGET_RV64)&&
         !options->pgo_gen_path&&!options->pgo_use_path&&!options->debug_input&&
         options->code_model!=CIR_ABSOLUTE_KERNEL,
@@ -3186,12 +3187,21 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(s.f.loop_vectorize&&options->vplan_paired_reduce&&fn_target==CIR_TARGET_X86_64)
       s.f.loop_vectorize|=2;
     if(options&&!options->air_cfg_cleanup)s.f.x64_opt_flags|=AIR_X64_OPT_NO_CFG_CLEANUP;
-    if(options&&options->vector_ssa&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_SSA;
+    /* Unmarked clients still use the historic library descriptor bit. */
+    if(options&&!options->features_valid&&s.target==CIR_TARGET_X86_64&&
+       air_features_test(&options->features,AIR_OPT_FEATURE_VECTOR_SSA))
+      s.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_SSA;
     if(options){s.f.target_features|=options->target_features;if(options->use_avx)s.f.use_avx=1;if(options->march_explicit)s.f.march_explicit=1;}
     if(options) {
       if(options->features_valid&&
          (s.target==CIR_TARGET_X86_64||s.target==CIR_TARGET_AARCH64)) {
         air_function_set_features(&s.f,options->features);
+        /* Per-function ms_abi is not admitted for these two native SysV
+           selector requests, matching the prior x64_select gating. */
+        if(s.src->ms_abi){
+          air_features_set(&s.f.features,AIR_OPT_FEATURE_KEEP_X,0);
+          air_features_set(&s.f.features,AIR_OPT_FEATURE_STRIPE_TILE,0);
+        }
       }
       s.code_model=options->code_model;
       s.function_sections=options->function_sections;
@@ -3203,11 +3213,13 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.dispatch_only_provenance=options->block_provenance==CIR_HOME_BLOCK_DISPATCH;
 #if !(AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI || AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE)
       /* Other experimental translators can emit slot operations outside lower(). */
-      if(retain_values&&(!options->no_retain_values||!options->no_retain_exports)&&
+      bool retain_private=air_features_test(&options->features,AIR_OPT_FEATURE_RETAINED_PRIVATE);
+      bool retain_exports=air_features_test(&options->features,AIR_OPT_FEATURE_IMMUTABLE_EXPORTS);
+      if(retain_values&&(retain_private||retain_exports)&&
          s.forward_local_stores&&!s.src->ms_abi&&
          (s.scalar_mem2reg||c23_passes_safe(s.src,options,false,false))){
-        s.retain_private_values=!options->no_retain_values;
-        s.retain_exports=!options->no_retain_exports;
+        s.retain_private_values=retain_private;
+        s.retain_exports=retain_exports;
       }
 #else
       (void)retain_values;
@@ -3288,7 +3300,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u aggressive=%u vector-ssa=%u\n",
                 s.src->name,(unsigned)s.f.enable_unroll,(unsigned)options->slp,
                 (unsigned)s.f.heavy_opt,!!(s.f.x64_opt_flags&AIR_X64_OPT_AGGRESSIVE_AOT),
-                !!(s.f.x64_opt_flags&AIR_X64_OPT_VECTOR_SSA));
+                air_function_vector_ssa_enabled(&s.f));
     }
     translate(&s);
     if(retain_trace){
@@ -3373,7 +3385,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     AirX64OptStats shared_stats={0};
     /* V128 memory-home SSA can be requested without shared SSA/LICM. Attach
        the same borrowed stats block so its counters are reported below. */
-    if(s.target==CIR_TARGET_X86_64&&options&&options->vector_ssa&&
+    if(s.target==CIR_TARGET_X86_64&&options&&air_function_vector_ssa_enabled(&s.f)&&
        (s.verbose_asm||options->opt_stats))s.f.x64_opt_stats=&shared_stats;
     if(s.target==CIR_TARGET_X86_64&&options&&options->global_regalloc)
       s.f.x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
@@ -3638,6 +3650,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(air_loop_forward_plan(&s.f,&lfplan)&&air_function_clone(&s.f,&trial)){
         trial.x64_opt_flags=s.f.x64_opt_flags;
         trial.x64_icache_entry_align=s.f.x64_icache_entry_align;
+        if(s.f.x64_opt_flags&AIR_OPT_FEATURES)
+          trial.features=s.f.features;
         trial.x64_opt_stats=s.f.x64_opt_stats;
         AirX64OptStats saved={0};
         if(trial.x64_opt_stats)saved=*trial.x64_opt_stats;
@@ -3680,15 +3694,19 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       fe_error(l,"CIR to AIR: %s: %s",s.src->name,err.message?err.message:"backend failure");
     }
     air_pgo_hints_free(&pgo_hints);
-    if(options && options->opt_stats && s.target==CIR_TARGET_X86_64)
-      fprintf(out,"\t# AIR x64 selectors %s: requested=0x%x\n",s.src->name,(unsigned)s.f.x64_select);
+    if(options && options->opt_stats && s.target==CIR_TARGET_X86_64){
+      unsigned requested=s.f.x64_select;
+      if(air_function_pair_keep_x_enabled(&s.f))requested|=AIR_X64_SELECT_PAIR_KEEP_X;
+      if(air_function_pair_tile_enabled(&s.f))requested|=AIR_X64_SELECT_PAIR_TILE;
+      fprintf(out,"\t# AIR x64 selectors %s: requested=0x%x\n",s.src->name,requested);
+    }
     if(s.f.x64_opt_stats){
       if(s.f.x64_opt_flags&AIR_X64_OPT_VIRTUAL_SSA)
         fprintf(out,"\t# AIR SSA %s: slots=%u folds=%u dead=%u\n",
                 s.src->name,shared_stats.ssa_slots,shared_stats.ssa_folds,shared_stats.ssa_dead);
       if(s.f.x64_opt_flags&(AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))
         fprintf(out,"\t# AIR LICM %s: hoists=%u\n",s.src->name,shared_stats.licm_hoists);
-      if(s.f.x64_opt_flags&AIR_X64_OPT_VECTOR_SSA)
+      if(air_function_vector_ssa_enabled(&s.f))
         fprintf(out,"\t# AIR vector-ssa %s: homes=%u forwards=%u dead=%u reg-phis=%u\n",
                 s.src->name,shared_stats.vssa_homes,shared_stats.vssa_forwards,
                 shared_stats.vssa_copies_dead,shared_stats.vssa_reg_phis);
