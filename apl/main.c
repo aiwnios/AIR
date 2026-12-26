@@ -76,14 +76,21 @@ static bool handle_meta(AplCtx *ctx, const char *line) {
   if (!strncmp(line, "]help", 5) || !strncmp(line, "]?", 2)) {
     apl_print_refcard(stdout);
   } else if (!strncmp(line, "]fast", 5)) {
+    ctx->dyalog_vector_fold = false;
     ctx->fast_math = true;
     ctx->strict_fp_fold = false;
     puts("mode: fast (V128 SIMD reductions, wrapping I64, unchecked FP)");
   } else if (!strncmp(line, "]strict-fp", 10)) {
+    ctx->dyalog_vector_fold = false;
     ctx->strict_fp_fold = true;
     ctx->fast_math = false;
     puts("mode: strict-fp (scalar right-fold FP reductions, checked I64)");
+  } else if (!strncmp(line, "]dyalog-fold", 12)) {
+    ctx->dyalog_vector_fold = true;
+    ctx->strict_fp_fold = ctx->fast_math = false;
+    puts("mode: dyalog-fold (left-to-right simple F64 vector sums and products)");
   } else if (!strncmp(line, "]strict", 7)) {
+    ctx->dyalog_vector_fold = false;
     ctx->fast_math = false;
     ctx->strict_fp_fold = false;
     puts("mode: default (Dyalog-fast V128 SIMD, checked I64, finite F64)");
@@ -206,7 +213,7 @@ static bool handle_meta(AplCtx *ctx, const char *line) {
   } else if (!strncmp(line, "]stats", 6)) {
     print_stats(ctx);
   } else {
-    puts("commands: ]help ]fast ]strict ]strict-fp ]idioms ]jit ]tiered ]cross-ssa ]ref ]io 0|1 ]ct <v> ]bignum ]prec <bits> ]type <expr> ]autoconv ]stats");
+    puts("commands: ]help ]fast ]strict ]strict-fp ]dyalog-fold ]idioms ]jit ]tiered ]cross-ssa ]ref ]io 0|1 ]ct <v> ]bignum ]prec <bits> ]type <expr> ]autoconv ]stats");
   }
   return true;
 }
@@ -277,8 +284,9 @@ int main(int argc, char **argv) {
   const char *script = NULL;
 
   for (int i = 1; i < argc; ++i) {
-    if (!strcmp(argv[i], "--fast")) { ctx.fast_math = true; ctx.strict_fp_fold = false; }
-    else if (!strcmp(argv[i], "--strict-fp")) { ctx.strict_fp_fold = true; ctx.fast_math = false; }
+    if (!strcmp(argv[i], "--fast")) { ctx.fast_math = true; ctx.strict_fp_fold = ctx.dyalog_vector_fold = false; }
+    else if (!strcmp(argv[i], "--strict-fp")) { ctx.strict_fp_fold = true; ctx.fast_math = ctx.dyalog_vector_fold = false; }
+    else if (!strcmp(argv[i], "--dyalog-fold")) { ctx.dyalog_vector_fold = true; ctx.fast_math = ctx.strict_fp_fold = false; }
     else if (!strcmp(argv[i], "--no-idioms")) ctx.use_idioms = false;
     else if (!strcmp(argv[i], "--ref")) ctx.use_jit = false;
     else if (!strcmp(argv[i], "--force-jit")) ctx.force_jit = true;
@@ -298,7 +306,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[i], "--stats")) show_stats = true;
     else if (!strcmp(argv[i], "-e") && i + 1 < argc) expr = argv[++i];
     else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-      puts("usage: airpl [--fast|--strict-fp] [--no-idioms] [--no-tiered] [--cross-ssa|--cross-ssa-scalar|--no-cross-ssa] [--ref] [--io=0|1] [--ct=<val>] [--no-bignum] [--prec=<bits>] [--stats] [-e expr | file]");
+      puts("usage: airpl [--fast|--strict-fp|--dyalog-fold] [--no-idioms] [--no-tiered] [--cross-ssa|--cross-ssa-scalar|--no-cross-ssa] [--ref] [--io=0|1] [--ct=<val>] [--no-bignum] [--prec=<bits>] [--stats] [-e expr | file]");
       apl_ctx_dispose(&ctx);
       return 0;
     } else {

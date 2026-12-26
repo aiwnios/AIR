@@ -365,6 +365,7 @@ typedef struct AplCtx {
   double ct;             /* ⎕CT comparison tolerance: 1e-14 (Dyalog default), 0 = exact */
   uint32_t bigf_prec;    /* BigFloat mantissa precision in bits (default 256) */
   bool fast_math;        /* opt-in wrapping I64 & skip post-kernel finiteness checks */
+  bool dyalog_vector_fold; /* ordered primitive +/ and ×/ on simple F64 vectors */
   bool strict_fp_fold;   /* opt-in strict scalar right-fold FP reductions (default: false = Dyalog SIMD) */
   bool auto_bignum;      /* auto-promote overflowing I64->BIG and F64->BIGF (default: true) */
   bool dyalog_promote;   /* fallback: promote I64 overflow to F64 when auto_bignum=false */

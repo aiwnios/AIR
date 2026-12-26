@@ -762,7 +762,15 @@ Z AplStatus apl_idiom_sum_filter(AplCtx *ctx, const AplAst *ast, AplExprId m_id,
   }
   if (v.elem == APL_F64) {
     E acc = 0.0;
-    if (!ctx->fast_math) {
+    if (ctx->dyalog_vector_fold) {
+      bool seeded = false;
+      DO(n, if (apl_read_i64_at(&m, APL_OFF(&m, i))) {
+        E z = apl_read_f64_at(&v, APL_OFF(&v, i));
+        acc = seeded ? acc + z : z;
+        seeded = true;
+      });
+      if (!isfinite(acc)) { REL2(m, v); return APL_OK; }
+    } else if (!ctx->fast_math) {
       /* Preserve exact Dyalog right-to-left FP summation in --strict-fp mode. */
       DO_REV(n, if (apl_read_i64_at(&m, APL_OFF(&m, i))) acc += apl_read_f64_at(&v, APL_OFF(&v, i)));
     } else if (m.elem == APL_BIT && m.contiguous && (m.origin & 63) == 0 && v.contiguous) {

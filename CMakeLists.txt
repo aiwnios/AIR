@@ -2058,6 +2058,8 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_apl_repl_pty COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/repl_pty.py" "$<TARGET_FILE:airpl>")
     endif()
+    add_test(NAME air_apl_fold_order COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/fold_order.py" "$<TARGET_FILE:airpl>")
     add_test(NAME air_apl_frontend_effect_trace
       COMMAND "${Python3_EXECUTABLE}"
               "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/frontend_effect_trace.py"

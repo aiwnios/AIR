@@ -1424,25 +1424,29 @@ static AplStatus eval_reduce(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     return st;
   }
 
-  /* General exact right-fold over each cell slice along `ax`. */
+  /* Dyalog specifies a left fold for primitive sums/products of simple
+   * vectors. All other cases here retain the existing right fold. */
+  bool left = ctx->dyalog_vector_fold && y->rank == 1 && y->elem == APL_F64 &&
+              (prim == APL_P_ADD || prim == APL_P_MUL);
   AplArray *cell_res = (AplArray *)calloc((size_t)ncells, sizeof(AplArray));
   if (!cell_res) return apl_set_err(ctx, APL_ERR_OOM, "WS FULL");
   for (uint64_t o = 0; o < outer; ++o) {
     for (uint64_t j = 0; j < inner; ++j) {
       uint64_t ci = o * inner + j;
-      uint64_t last_lin = (o * rlen + (rlen - 1)) * inner + j;
+      uint64_t seed = (o * rlen + (left ? 0 : rlen - 1)) * inner + j;
       AplArray acc;
-      AplStatus st = read_scalar_elem(ctx, y, (int64_t)apl_linear_to_offset(y, last_lin), &acc);
+      AplStatus st = read_scalar_elem(ctx, y, (int64_t)apl_linear_to_offset(y, seed), &acc);
       if (st != APL_OK) {
         for (uint64_t k = 0; k < ci; ++k) apl_release(&cell_res[k]);
         free(cell_res);
         return st;
       }
-      for (uint64_t r = rlen - 1; r-- > 0;) {
+      for (uint64_t k = 1; k < rlen; ++k) {
+        uint64_t r = left ? k : rlen - 1 - k;
         uint64_t lin = (o * rlen + r) * inner + j;
-        AplArray lhs, next;
+        AplArray lhs = {0}, next;
         st = read_scalar_elem(ctx, y, (int64_t)apl_linear_to_offset(y, lin), &lhs);
-        if (st == APL_OK) st = apply_dyad(ctx, ast, fn_id, &lhs, &acc, &next);
+        if (st == APL_OK) st = apply_dyad(ctx, ast, fn_id, left ? &acc : &lhs, left ? &lhs : &acc, &next);
         apl_release(&lhs);
         apl_release(&acc);
         if (st != APL_OK) {

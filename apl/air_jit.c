@@ -1580,9 +1580,11 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
 
   /* Default (Dyalog-fast): length-agnostic forward AIR_SVEC reduction;
    * `-/` keeps exact Dyalog right-fold, and `--strict-fp` restores scalar fold. */
+  bool ordered = ctx->dyalog_vector_fold && out_elem == APL_F64 &&
+                 (rprim == APL_P_ADD || rprim == APL_P_MUL);
   bool forward = (!ctx->strict_fp_fold || out_elem == APL_I64) && rprim != APL_P_SUB;
   int rlop = prim_to_vec_dyad_op(rprim, out_elem);
-  bool use_vec = forward && rlop >= 0 && d->count >= 4 && dag_can_vec(d, root_id);
+  bool use_vec = !ordered && forward && rlop >= 0 && d->count >= 4 && dag_can_vec(d, root_id);
   bool root_mul = rn->kind == D_DYAD && rn->prim == APL_P_MUL &&
       root_id == (int)(d->nnodes - 1);
   bool allow_fma = use_vec && !ctx->strict_fp_fold && out_elem == APL_F64 &&
