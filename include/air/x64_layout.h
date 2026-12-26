@@ -5572,8 +5572,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           x64_movdqu_ldst(s,y,rhs,0,0);
           if(lane==AIR_LANE_PAIR_MUL32){
             x64_pd_op(s,0xef,y,x); /* key = X XOR Y */
-            x64_pd_op(s,0x6f,x,y);
-            x64_pshift_imm(s,0x73,2,x,32); /* upper dword in each qword */
+            /* PMULUDQ reads only dwords 0 and 2: select key dwords 1 and 3. */
+            x64_pd_op_imm(s,0x70,x,y,0xf5);
             x64_pd_op(s,0xf4,y,x); /* PMULUDQ low/high dwords, full qword product */
             x64_movdqu_ldst(s,x,src,0,0); /* no store yet; preserve overlap semantics */
           }
