@@ -870,9 +870,9 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
                   air_slp_f32_grow_v(w, pre_len + blen + tail_len + 48)) {
                 if (w->nvars && w->vars)
                   memcpy(new_vars, w->vars, (size_t)w->nvars * sizeof *new_vars);
-                new_vars[v_dst] = (AirVar){AIR_U64, 2};
-                new_vars[v_src] = (AirVar){AIR_U64, 2};
-                new_vars[v_c]   = (AirVar){AIR_F32, 2};
+                new_vars[v_dst] = (AirVar){.type = AIR_U64, .uses = 2, .vec_bytes = 0};
+                new_vars[v_src] = (AirVar){.type = AIR_U64, .uses = 2, .vec_bytes = 0};
+                new_vars[v_c]   = (AirVar){.type = AIR_F32, .uses = 2, .vec_bytes = 0};
                 /* Layout:
                  *   AIR_JMP: guard_bk, scal_bk, simd_bk
                  *   AIR_JNZ: guard_bk, scal_bk, scal_fall(JMP bk+1), simd_bk, simd_fall(JMP bk+1) */
