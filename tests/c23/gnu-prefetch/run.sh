@@ -21,10 +21,12 @@ for args in 'p,n,0' 'p,0,n' 'p,-1,0' 'p,2,3' 'p,0,4' 'p,0,-1'; do
 done
 # Cross-native hints are advertised by __has_builtin as well. AArch64 has
 # baseline PRFM; base RV64 need not implement Zicbop and drops the hint but
-# must retain the observable pointer-expression evaluation.
+# must retain the observable pointer-expression evaluation. This header-free
+# test can compile without a target sysroot; link and execute with cross
+# toolchains whenever they are installed.
 for opt in -O0 -O2; do
-    "$cc" -std=gnu11 "$opt" --target=aarch64-linux-gnu -c "$base/test.c" -o "$tmp/a64.o"
-    "$cc" -std=gnu11 "$opt" --target=riscv64-linux-gnu -c "$base/test.c" -o "$tmp/rv.o"
+    "$cc" -std=gnu11 "$opt" -ffreestanding --target=aarch64-linux-gnu -c "$base/test.c" -o "$tmp/a64.o"
+    "$cc" -std=gnu11 "$opt" -ffreestanding --target=riscv64-linux-gnu -c "$base/test.c" -o "$tmp/rv.o"
     if command -v aarch64-linux-gnu-objdump >/dev/null 2>&1; then
         aarch64-linux-gnu-objdump -d "$tmp/a64.o" >"$tmp/a64.dis"
         for hint in pldl1keep pldl1strm pldl2keep pldl3keep pstl1keep pstl1strm pstl2keep pstl3keep; do
