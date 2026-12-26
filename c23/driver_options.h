@@ -72,6 +72,8 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("c-block-provenance", block_provenance, -1) \
   X("c-dispatch-homes", cir_options.dispatch_homes, false) \
   X("var-home-reuse", var_home_reuse, -1) \
+  X("retain-values", retain_values, false) \
+  X("retain-exports", retain_exports, false) \
   X("vector-ssa", vector_ssa, 0)
 
 /* The driver forwards only the final setting, in this order. PAIR has

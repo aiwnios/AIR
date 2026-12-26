@@ -42,6 +42,12 @@ U immutable_word(U n,U p) {
     while(n--){ if(z&1) z=(v*z+p)^(v-p); else z=(z*v-p)^(v+p); }
     return z;
 }
+U immutable_memory(U *p,U n) {
+    U snapshot=*p;
+    U changed=bump(p,n);
+    if(n&1) return snapshot*(snapshot^7)+changed+*p;
+    return snapshot+(snapshot^changed)+*p;
+}
 U escaped_only(U p) {
     U x=p;
     U before=x;
@@ -53,13 +59,14 @@ U volatile_guard(U p) { volatile U a=p; a+=3; return a+a; }
 driver = r"""
 #include <stdio.h>
 typedef unsigned long U;
-extern U retain_join(U,U),retain_call(U,U),immutable_word(U,U),escaped_only(U),volatile_guard(U);
+extern U retain_join(U,U),retain_call(U,U),immutable_word(U,U),immutable_memory(U*,U),escaped_only(U),volatile_guard(U);
 U bump(U *p,U a){ *p=(*p*7)^a; return *p+13; }
 int main(void){
     U s=19;
     for(U j=0;j<256;j++){
         s=s*1664525+1013904223;
-        printf("%lu %lu %lu %lu %lu\n",retain_join(j%23,s),retain_call(j%17,s),immutable_word(j%11,s),
+        U t=s;
+        printf("%lu %lu %lu %lu %lu %lu\n",retain_join(j%23,s),retain_call(j%17,s),immutable_word(j%11,s),immutable_memory(&t,j),
                escaped_only(s),volatile_guard(s));
     }
 }
@@ -90,6 +97,18 @@ with tempfile.TemporaryDirectory() as temp:
         assert (writes,slots) == old[name][3:5] and old[name][5]-values == hits+exports
     assert new["immutable_word"][-1] > 0, new
     assert not new["volatile_guard"][0] and not new["escaped_only"][1], new
+    # Independent vetoes, including last-one-wins and no accidental promotion
+    # at ordinary -O3 even when both positive spellings are supplied.
+    no_private="--no-air-retain-values"
+    no_export="--no-air-retain-exports"
+    orig,c=build("-O3-aggressive",no_private,no_export)
+    assert orig==plain and not any(x[1] or x[-1] for x in c.values()), c
+    _,c=build("-O3-aggressive",no_private)
+    assert not any(x[1] for x in c.values()) and c["immutable_word"][-1]>0, c
+    _,c=build("-O3-aggressive",no_export)
+    assert not any(x[-1] for x in c.values()) and c["retain_join"][1]>0, c
+    assert build("-O3-aggressive",no_private,"--air-retain-values")[0]==heavy
+    assert build("-O3","--air-retain-values","--air-retain-exports")[0]==plain
     alias,other = build("--air-tier3")
     assert heavy == alias and other == new
     for level in ("-O2","-O3","-O3-aggressive","--air-tier3"):
@@ -115,3 +134,7 @@ with tempfile.TemporaryDirectory() as temp:
         off,_=build("-O3")
         on,counts=build("-O3-aggressive")
         assert on == off and counts["g"][1] == 0, (src,counts)
+
+    for name in ("retain_join", "retain_call", "immutable_word", "immutable_memory"):
+        print(f"{name}: private={new[name][1]} exports={new[name][-1]} "
+              f"VGET={old[name][2]}->{new[name][2]} raw AIR={old[name][5]}->{new[name][5]}")

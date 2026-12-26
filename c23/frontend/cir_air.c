@@ -151,7 +151,7 @@ typedef struct {
   SrcLoc *debug_locs;unsigned ndebug_locs,debug_loc_cap;
   DebugRow *debug_rows;unsigned ndebug_rows,debug_row_cap;
   AirCirArena *shared_cir;
-  bool cross,retain_private_values;
+  bool cross,retain_private_values,retain_exports;
   unsigned retained_reads,retained_exports;
   const AirCirNode *cur_shared_node;
   int32_t cur_shared_id;      /* CIR node currently being lowered, 0 outside */
@@ -336,7 +336,7 @@ static unsigned get(Fn *s,CirId id) {
   /* save() assigned this immutable CIR result its own compiler slot.
      Keep one local read per consuming block, not one per operand.
      A memory load's result is a snapshot, never a reusable memory read. */
-  if(s->retain_private_values && v->exported && !v->virtual_local && !v->block_value &&
+  if(s->retain_exports && v->exported && !v->virtual_local && !v->block_value &&
      !v->entry_writer && v->type.kind==CIR_INT && v->type.bits==64 && v->type.size==8 &&
      !v->type.abi && !(v->type.flags&~CIR_UNSIGNED)){
     if(v->materialized_block==s->cur){++s->retained_exports;return v->av;}
@@ -3208,8 +3208,12 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.dispatch_only_provenance=options->block_provenance==CIR_HOME_BLOCK_DISPATCH;
 #if !(AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI || AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE)
       /* Other experimental translators can emit slot operations outside lower(). */
-      s.retain_private_values=retain_values&&s.forward_local_stores&&!s.src->ms_abi&&
-        (s.scalar_mem2reg||c23_passes_safe(s.src,options,false,false));
+      if(retain_values&&(!options->no_retain_values||!options->no_retain_exports)&&
+         s.forward_local_stores&&!s.src->ms_abi&&
+         (s.scalar_mem2reg||c23_passes_safe(s.src,options,false,false))){
+        s.retain_private_values=!options->no_retain_values;
+        s.retain_exports=!options->no_retain_exports;
+      }
 #else
       (void)retain_values;
 #endif
