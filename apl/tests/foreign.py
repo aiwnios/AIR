@@ -61,6 +61,10 @@ with tempfile.TemporaryDirectory() as td:
         assert q.returncode==0 and q.stdout.strip().splitlines()==['1','1','0','2'],(mode,q.stdout,q.stderr)
         checks+=1
 
+# A foreign counter makes RHS / column / row order and replay observable.
+for cfg in (['--ref'], ['--force-jit'], ['--force-jit','--no-idioms']):
+    run(cfg+bindings, "M←3 3⍴0 ⋄ M[('step' ⎕FCALL ⍬);('step' ⎕FCALL ⍬)]←'step' ⎕FCALL ⍬ ⋄ ⎕←M[3;2] ⋄ ⎕←'get' ⎕FCALL ⍬", '1\n3')
+
 run([], "'i32' ⎕FCALL 42",err='no startup FFI')
 for sig in ('i32(void)','unknown()','i32(i64,)','i32(i64)x','ptr(i32)','i32('+','.join(['i32']*17)+')'):
     run(binding('i32',sig),'42',err='invalid FFI signature')

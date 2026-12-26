@@ -58,4 +58,11 @@ for cfg in ([], ['--ref'], ['--force-jit']):
                                  ('+∘⊢/1e100 ¯1e100 1', '0')]:
         p=subprocess.run([exe,*cfg,'-e',expression],text=True,capture_output=True,check=True)
         assert p.stdout.strip()==expected,(cfg,expression,p.stdout)
+# Index writes detach a shared vector. A SIMD grid certificate from the old
+# owner must not bless the new cancellation-sensitive values on a warm cache.
+with tempfile.NamedTemporaryFile(mode='w',suffix='.apl') as f:
+    f.write('V←0.5+⍳128\nOld←V\n⎕←+/V\nV[⍳128]←128⍴1e100 ¯1e100 1 0\n⎕←+/V\n⎕←+/Old\n'); f.flush()
+    for cfg in (['--ref'],['--force-jit'],['--force-jit','--no-idioms']):
+        p=subprocess.run([exe,*cfg,f.name],text=True,capture_output=True,check=True)
+        assert p.stdout.strip().splitlines()==['8320','1','8320'],(cfg,p.stdout)
 print("default/explicit/legacy folding, complex vectors and warm policy switching: PASS")
