@@ -255,6 +255,62 @@ static void test_function_domains(void) {
        x.f.target_features = (uint16_t)(AIR_FEATURE_KNOWN_MASK + 1u));
   CASE("function x64_opt_flags bit 20", x.f.x64_opt_flags = 1u << 20);
   { Fx x; base(&x); x.f.is_aot=1; x.f.x64_opt_flags=AIR_X64_OPT_AGGRESSIVE_AOT; assert(air_valid(&x.f)); }
+  /* Optimization IDs are checked before indexing/shifting. Marked and
+   * explicitly empty are distinct from unmarked legacy descriptors. */
+  { Fx x; base(&x); x.f.features.words[0]=UINT64_MAX;
+    check(&x,1,"unmarked features ignored");
+    assert(!air_function_feature_enabled(&x.f,AIR_OPT_FEATURE_CROSS_SSA));
+    x.f.x64_opt_flags=AIR_OPT_FEATURES|AIR_X64_OPT_AGGRESSIVE_AOT;
+    check(&x,0,"marked features invalid bits");
+    AirFeatures features={0};
+    for (unsigned id=0;id<AIR_OPT_FEATURE_COUNT;id++) {
+      assert(air_features_set(&features,(AirOptFeatureId)id,1));
+      assert(air_features_test(&features,(AirOptFeatureId)id));
+    }
+    assert(air_features_valid(&features));
+    AirFeatures save=features;
+    assert(!air_features_set(&features,(AirOptFeatureId)-1,1));
+    assert(!air_features_set(&features,AIR_OPT_FEATURE_COUNT,1));
+    assert(!air_features_set(&features,(AirOptFeatureId)64,1));
+    assert(!air_features_test(&features,(AirOptFeatureId)64));
+    assert(!memcmp(&features,&save,sizeof features));
+    assert(air_features_set(&features,AIR_OPT_FEATURE_CROSS_SIMD,0));
+    assert(!air_features_test(&features,AIR_OPT_FEATURE_CROSS_SIMD));
+    air_function_set_features(&x.f,features);
+    check(&x,1,"marked features policy");
+    assert(air_function_feature_enabled(&x.f,AIR_OPT_FEATURE_CROSS_SSA));
+    assert(!air_function_feature_enabled(&x.f,AIR_OPT_FEATURE_CROSS_SIMD));
+    x.f.x64_opt_flags|=AIR_OPT_CROSS_SNAPSHOTS;
+    AirFunction copy={0}; assert(air_function_clone(&x.f,&copy));
+    assert(!(copy.x64_opt_flags&(AIR_OPT_FEATURES|AIR_OPT_CROSS_SNAPSHOTS)));
+    /* Preserve the legacy aggressive request; current JIT tiers set it
+       independently of the resolved native producer feature record. */
+    assert(copy.x64_opt_flags&AIR_X64_OPT_AGGRESSIVE_AOT);
+    for (unsigned i=0;i<AIR_OPT_FEATURE_WORDS;i++) assert(!copy.features.words[i]);
+    air_function_free(&copy);
+    air_function_set_features(&x.f,(AirFeatures){0});
+    assert(x.f.x64_opt_flags & AIR_OPT_FEATURES);
+    check(&x,1,"explicit empty features policy");
+    x.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_SSA;
+    x.f.x64_select=AIR_X64_SELECT_PAIR_KEEP_X|AIR_X64_SELECT_PAIR_TILE;
+    assert(!air_function_vector_ssa_enabled(&x.f));
+    assert(!air_function_pair_keep_x_enabled(&x.f));
+    assert(!air_function_pair_tile_enabled(&x.f));
+    x.f.x64_opt_flags&=~(uint32_t)AIR_OPT_FEATURES;
+    assert(air_function_vector_ssa_enabled(&x.f));
+    assert(air_function_pair_keep_x_enabled(&x.f));
+    assert(air_function_pair_tile_enabled(&x.f));
+    x.f.x64_opt_flags&=~(uint32_t)AIR_X64_OPT_VECTOR_SSA;x.f.x64_select=0;
+    AirFeatures typed={0};
+    air_features_set(&typed,AIR_OPT_FEATURE_VECTOR_SSA,1);
+    air_features_set(&typed,AIR_OPT_FEATURE_KEEP_X,1);
+    air_features_set(&typed,AIR_OPT_FEATURE_STRIPE_TILE,1);
+    air_function_set_features(&x.f,typed);
+    assert(air_function_vector_ssa_enabled(&x.f));
+    assert(air_function_pair_keep_x_enabled(&x.f));
+    assert(air_function_pair_tile_enabled(&x.f));
+    assert(!air_function_feature_or_legacy(&x.f,AIR_OPT_FEATURE_COUNT,1));
+  }
   CASE("function npins=33", x.f.npins = 33);
   CASE("function pin_regs=32", do { x.f.npins = 1; x.f.pin_regs[0] = 32; } while (0));
   CASE("function frame_size=-1", x.f.frame_size = -1);

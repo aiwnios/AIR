@@ -1,12 +1,13 @@
 # Experimental scalar AirCross snapshots
 
 `--air-cross-snapshots` is an independent typed native AOT AirCross
-allocation option. It does not activate that trial. On this legacy-policy
-branch the pre-existing AirCross experimental selector still controls
-admission: `AIR_CROSS_SSA=1 AIR_CROSS_SSA_ALLOC=1 aircc -O2 --air-cross-snapshots`
-for SysV x86-64 or AArch64. No new environment selector is introduced.
-`--no-air-cross-snapshots` explicitly disables it. Ordinary O2/O3 and
-explicit aggressive mode are unchanged unless this experimental option is selected. The x64 large-CFG and
+allocation option. It does not activate that trial. In the typed-policy
+branch, use `aircc -O2 --air-cross-ssa --air-cross-alloc --air-cross-snapshots`
+for SysV x86-64 or AArch64. The separately published independent main
+algorithm uses the original parent admission environment for historical
+compatibility. No new environment selector is introduced.
+`--no-air-cross-snapshots` explicitly disables it. This snapshot algorithm
+remains opt-in in ordinary O2/O3 and explicit aggressive mode. The x64 large-CFG and
 AArch64 candidate-admission gates are unchanged. JIT, the interpreter,
 wire formats, and the x64 rollback adapter are unchanged.
 
@@ -52,7 +53,10 @@ Both flags are default-off, including explicit aggressive AOT. Neither
 changes parent AirCross trial admission. The existing diagnostic
 `AIR_CROSS_SSA_TRACE=1` reports `cross-placement` applied, exports, reads,
 rejected, and steps (charged placement budget units, not elapsed time).
-The snapshot feature uses an existing descriptor bitfield (bit 23),
-without adding an AirFunction field, and is cleared across deferred tier
-clones. The direct proof uses its private AirCrossRequest, not the
-AirFunction descriptor.
+A marked native producer uses feature ID 4 instead of the standalone
+legacy descriptor bit 23; unmarked producers retain bit 23 and explicit
+marked veto wins. Both carriers are cleared across deferred tier clones.
+The direct proof keeps its private AirCrossRequest; marked C producers
+resolve feature ID 17 into that existing request, unmarked clients keep
+their legacy CirOptions bool. The separate feature-mapping branch adds no
+algorithm or change to these default-off policies.

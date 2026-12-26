@@ -119,15 +119,15 @@ with tempfile.TemporaryDirectory() as work:
     assert 'neon=2 spilled=0' in log and 'neon=0 spilled=2' in log, log
     run(GCC, '-O2', '-c', 'main.c', 'smash.s', 'generated.s')
     for level in ('-O2', '-O3'):
-        for compiler, opts, mode in [
-            (GCC, [], env),
-            (CC, ['--target=aarch64-linux-gnu'], dict(env, AIR_CROSS_SSA_ALLOC='0')),
-            (CC, ['--target=aarch64-linux-gnu'], env),
-            (CC, ['--target=aarch64-linux-gnu','--no-air-cross-snapshots'], env),
-            (CC, ['--target=aarch64-linux-gnu','--air-cross-snapshots'], env),
+        for compiler, opts, enabled in [
+            (GCC, [], False),
+            (CC, ['--target=aarch64-linux-gnu','--air-cross-ssa','--no-air-cross-alloc','--air-cross-simd'], False),
+            (CC, ['--target=aarch64-linux-gnu','--air-cross-ssa','--air-cross-alloc','--air-cross-simd'], True),
+            (CC, ['--target=aarch64-linux-gnu','--air-cross-ssa','--air-cross-alloc','--air-cross-simd','--no-air-cross-snapshots'], True),
+            (CC, ['--target=aarch64-linux-gnu','--air-cross-ssa','--air-cross-alloc','--air-cross-simd','--air-cross-snapshots'], True),
         ]:
-            log = run(compiler, level, *opts, '-c', 'kernels.c', '-o', 'unit.o', mode=mode).stderr
-            if compiler == CC and mode == env:
+            log = run(compiler, level, *opts, '-c', 'kernels.c', '-o', 'unit.o').stderr
+            if enabled:
                 assert re.search(r'cross-a64 .*resident_phis=[1-9]', log), log
                 assert re.search(r'cross-a64 .*fp=[1-9]', log), log
                 if '--air-cross-snapshots' in opts:
@@ -141,3 +141,23 @@ with tempfile.TemporaryDirectory() as work:
                 assert 'cross-a64' not in log
             run(GCC, '-static', 'main.o', 'smash.o', 'generated.o', 'unit.o', '-o', 'check')
             run(QEMU, './check')
+
+    clean=dict(os.environ,AIR_CROSS_SSA_TRACE='1')
+    for key in ('AIR_CROSS_SSA','AIR_CROSS_SSA_ALLOC','AIR_CROSS_SSA_SIMD','AIR_CROSS_SSA_LOOP_LOANS'):
+        clean.pop(key,None)
+    off=dict(clean,AIR_CROSS_SSA='0',AIR_CROSS_SSA_ALLOC='0',AIR_CROSS_SSA_SIMD='0')
+    def policy(label,opts,mode,expected):
+        obj=label+'.o'
+        log=run(CC,'--target=aarch64-linux-gnu',*opts,'-c','kernels.c','-o',obj,mode=mode).stderr
+        assert ('cross-a64 blocks=' in log)==expected,log
+        run(GCC,'-static','main.o','smash.o','generated.o',obj,'-o','check')
+        run(QEMU,'./check')
+        return (root/obj).read_bytes()
+    normal=policy('policy-base',['-O3'],clean,False)
+    assert normal==policy('policy-base-legacy-on',['-O3'],env,False)
+    agg=policy('policy-aggressive',['-O3-aggressive'],clean,True)
+    assert agg==policy('policy-aggressive-legacy-off',['-O3-aggressive'],off,True)
+    assert agg==policy('policy-explicit',['-O3-aggressive','--air-cross-ssa','--air-cross-alloc','--air-cross-simd'],off,True)
+    agg_off=policy('policy-agg-off',['--air-tier3','--no-air-cross-alloc'],clean,False)
+    assert agg_off==policy('policy-off',['--air-tier3','--no-air-cross-alloc'],env,False)
+    print('AArch64 aggressive cross policy/precedence: PASS')

@@ -4133,8 +4133,7 @@ static inline int x64_try_fold_mem_alu(const AirFunction *f,
  * and its fallback are unchanged; no callee-save or new spill is required.
  * Check lazily only when a live paired multiply actually reaches emission. */
 static int x64_pair_keep_x_reg(const AirFunction *f, const X64Layout *L) {
-  if (!(f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) ||
-      !(f->x64_select & AIR_X64_SELECT_PAIR_KEEP_X) || AIR_X64_WIN64 ||
+  if (!(f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) || AIR_X64_WIN64 ||
       L->abi.explicit_profile || L->classic_pop || !f->is_aot || f->x64_no_sse ||
       f->nasms || f->npins || f->ncalls || f->is_vararg ||
       f->has_setjmp || f->x64_gnu_setjmp || f->ret_f64 || f->sysv_ret_abi)
@@ -4154,7 +4153,11 @@ static int x64_pair_keep_x_reg(const AirFunction *f, const X64Layout *L) {
 static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
                              X64Layout *L, AirOffsets *off, X64Stream *s,
                              int keep_value_offsets) {
-  int pair_keep_x = -2; /* unchecked; -1 means no loan */
+  /* Resolve the feature request once at generation entry, not during
+   * individual paired emissions. Keep the expensive register proof lazy. */
+  int pair_keep_x = (!AIR_X64_WIN64 && f->is_aot &&
+      (f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) &&
+      air_function_pair_keep_x_enabled(f)) ? -2 : -1;
   L->remat_off = off;
   if (keep_value_offsets && f->nv > off->vcap) {
     unsigned nc = f->nv < 256 ? 256 : f->nv * 2;

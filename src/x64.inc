@@ -222,7 +222,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     }
     if (ssa.folds || ssa.dead) ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
   }
-  if (ok && (f->x64_opt_flags & AIR_X64_OPT_VECTOR_SSA)) {
+  if (ok && air_function_vector_ssa_enabled(f)) {
     AirVSsaStats vs = air_vector_ssa_policy(f, &a);
     if (f->x64_opt_stats) {
       f->x64_opt_stats->vssa_homes = vs.homes;

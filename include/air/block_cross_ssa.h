@@ -880,7 +880,8 @@ static inline void air_cross_copies(AirCrossLower *l, unsigned e, unsigned ordin
 }
 
 static inline int air_cross_snapshot_enabled(const AirFunction *f) {
-  return f->is_aot && (f->x64_opt_flags & AIR_OPT_CROSS_SNAPSHOTS);
+  return f->is_aot && air_function_feature_or_legacy(f,AIR_OPT_FEATURE_CROSS_SNAPSHOTS,
+                                                    f->x64_opt_flags&AIR_OPT_CROSS_SNAPSHOTS);
 }
 
 static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {

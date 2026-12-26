@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include "air/hazard_certificate.h"
 #include "abi_profile.h"
+#include "features.h"
 
 /* Native producer policy, not a scheduler/JIT tier or an ISA capability.
  * A zero-initialized AirFunction never selects these optional matchers.
@@ -515,6 +516,10 @@ enum {
   /* Explicit aggressive native AOT policy. Ordinary -O3 still uses the
    * historical heavy_opt caps without selecting additional experiments. */
   AIR_X64_OPT_AGGRESSIVE_AOT = 1u << 18,
+  /* A producer resolved its per-function optimization features explicitly.
+   * Unmarked descriptors retain legacy producer behavior. This is not an
+   * ISA capability or a scheduling/tier selector. */
+  AIR_OPT_FEATURES = 1u << 22,
   /* Bounded, pressure-neutral effective-address reuse across integer memory consumers. */
   AIR_X64_OPT_MULTI_ADDRESS = 1u << 19,
   /* Explicit native AOT AirCross scalar snapshot reuse (x64 and A64).
@@ -539,7 +544,7 @@ enum {
 };
 /* Contiguous legacy bits through GLOBAL_REGALLOC, followed by sparse opt-ins. */
 #define AIR_X64_OPT_KNOWN_MASK \
-  ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC | ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC - 1u) | AIR_X64_OPT_AGGRESSIVE_AOT | AIR_X64_OPT_MULTI_ADDRESS | AIR_OPT_CROSS_SNAPSHOTS | AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH | AIR_X64_OPT_LABEL_SCHED | AIR_X64_OPT_LABEL_COMBINE | AIR_X64_OPT_VECTOR_AA)
+  ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC | ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC - 1u) | AIR_X64_OPT_AGGRESSIVE_AOT | AIR_OPT_FEATURES | AIR_X64_OPT_MULTI_ADDRESS | AIR_OPT_CROSS_SNAPSHOTS | AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH | AIR_X64_OPT_LABEL_SCHED | AIR_X64_OPT_LABEL_COMBINE | AIR_X64_OPT_VECTOR_AA)
 /* Producer attestation in the unused immediate of a compiler-owned RAW_ASM
  * ELF label. Every indirect C jump targets one such label or an AIR_LADDR.
  * Unknown/untagged producers keep the all-block successor approximation.
@@ -703,7 +708,42 @@ typedef struct AirFunction {
    * scope and then to the target's native descriptor. No ownership transfer,
    * including when copying the IR. */
   const AirAbiProfile *abi_profile;
+  /* Resolved optimization requests. Appended to preserve prior field
+   * offsets, but AirFunction's public size grows; rebuild consumers and
+   * library together. Not serialized, never a hardware capability. */
+  AirFeatures features;
 } AirFunction;
+
+/* Typed consumers do not infer features from ISA. A zero feature record
+ * still carries an explicit policy when marked. Invalid reserved bits are
+ * rejected by air_valid(), just as for other descriptor options. */
+static inline int air_function_feature_enabled(const AirFunction *f, AirOptFeatureId id) {
+  return f && (f->x64_opt_flags & AIR_OPT_FEATURES) && air_features_test(&f->features,id);
+}
+/* Migrated feature consumers use a legacy request only for unmarked
+ * producers. A marked empty feature set is an explicit veto. */
+static inline int air_function_feature_or_legacy(const AirFunction *f, AirOptFeatureId id,
+                                                int legacy_requested) {
+  return f && (unsigned)id<AIR_OPT_FEATURE_COUNT &&
+    ((f->x64_opt_flags & AIR_OPT_FEATURES)
+      ? air_function_feature_enabled(f,id) : !!legacy_requested);
+}
+static inline int air_function_vector_ssa_enabled(const AirFunction *f) {
+  return f && air_function_feature_or_legacy(f,AIR_OPT_FEATURE_VECTOR_SSA,
+                                           f->x64_opt_flags&AIR_X64_OPT_VECTOR_SSA);
+}
+static inline int air_function_pair_keep_x_enabled(const AirFunction *f) {
+  return f && air_function_feature_or_legacy(f,AIR_OPT_FEATURE_KEEP_X,
+                                           f->x64_select&AIR_X64_SELECT_PAIR_KEEP_X);
+}
+static inline int air_function_pair_tile_enabled(const AirFunction *f) {
+  return f && air_function_feature_or_legacy(f,AIR_OPT_FEATURE_STRIPE_TILE,
+                                           f->x64_select&AIR_X64_SELECT_PAIR_TILE);
+}
+static inline void air_function_set_features(AirFunction *f, AirFeatures features) {
+  f->features=features;
+  f->x64_opt_flags |= AIR_OPT_FEATURES;
+}
 
 /* Zero a function descriptor before filling it in. Every optional pointer and
  * scalar is then NULL/zero, which is the documented "not requested" value. */

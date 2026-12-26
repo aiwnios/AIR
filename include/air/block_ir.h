@@ -509,6 +509,8 @@ static int air_function_descriptor_valid(const AirFunction *f) {
                         AIR_X64_SELECT_PAIR_TILE))
     return 0;
   if (f->x64_opt_flags & ~(uint32_t)AIR_X64_OPT_KNOWN_MASK) return 0;
+  if ((f->x64_opt_flags & AIR_OPT_FEATURES) &&
+      !air_features_valid(&f->features)) return 0;
   if (f->target_features & ~(uint16_t)AIR_FEATURE_KNOWN_MASK) return 0;
   if (!air_sysv_ret_valid(f->sysv_ret_abi, f->ret_f64)) return 0;
   if (f->npins < 0 || f->npins > 32) return 0;

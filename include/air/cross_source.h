@@ -1,5 +1,17 @@
 #pragma once
 #include "air.h"
+#include <stdlib.h>
+#include <string.h>
+
+/* Native producers resolve policies once per TU, never modify the process
+ * environment. Unmarked library/tier callers retain the old exact-1 knobs.
+ * A NULL legacy name denotes a typed-only option. */
+static inline int air_native_cross_enabled(const AirFunction *f,AirOptFeatureId id,const char *legacy) {
+  if (f->x64_opt_flags & AIR_OPT_FEATURES)
+    return air_function_feature_enabled(f,id);
+  const char *value=legacy?getenv(legacy):NULL;
+  return value && !strcmp(value,"1");
+}
 
 /* Stable identities across AIR scheduling. Apter indices refer to the
  * producer's existing arena, never to pointers into a growable array. */
