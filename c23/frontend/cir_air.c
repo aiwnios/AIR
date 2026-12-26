@@ -5,6 +5,8 @@
    external IR, or external C frontend participates in this pass. */
 #include "air/slp.h"
 #include "air/block_gvn.h"
+#include "air/block_loop_cache.h"
+#include "air/tier.h"
 #include "air/cross_source.h"
 #include "air/block_sccp.h"
 #include "air/block_vplan_early.h"
@@ -3122,6 +3124,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   if(opt_report_path){
     opt_report_fp=!strcmp(opt_report_path,"-")?stderr:fopen(opt_report_path,"a");
   }
+  const char *lc_mode=getenv("AIR_LOOP_CACHE");
+  bool loop_cache=lc_mode&&!strcmp(lc_mode,"1")&&options&&!m->lto&&options->global_regalloc&&
+      !options->pgo_gen_path&&!options->pgo_use_path&&!verify_placement&&
+      mod_target==CIR_TARGET_X86_64&&!wasm_target;
   unsigned pgo_matched=0,pgo_missed=0,pgo_sw_enabled=0;
   CirPgoRec *pgo_recs=NULL;
   unsigned npgo_recs=0,cap_pgo_recs=0;
@@ -3548,7 +3554,37 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
              c23_passes_safe(s.src,options,false,false);
       }
     }
-    int compiled=simd?air_compile_cross_simd(&s.f,&code,&rel,&err,sources?&request:NULL):
+    int compiled=0;
+    if(loop_cache&&!sources&&!s.src->ms_abi&&s.f.is_aot&&
+       s.f.nb<=AIR_CFG_MAX_BLOCKS&&s.f.nv<=AIR_LC_VALUES&&
+       c23_passes_safe(s.src,options,false,false)){
+      AirLoopCache plan; AirFunction trial;
+      if(air_loop_cache_plan(&s.f,&plan)&&air_function_clone(&s.f,&trial)){
+        trial.x64_opt_flags=s.f.x64_opt_flags;
+        trial.x64_icache_entry_align=s.f.x64_icache_entry_align;
+        trial.x64_opt_stats=s.f.x64_opt_stats;
+        AirX64OptStats saved={0};
+        if(trial.x64_opt_stats)saved=*trial.x64_opt_stats;
+        if(air_loop_cache_apply(&trial,&plan)){
+          AirMachineCode tc={0};AirRelocs tr={0};
+          /* For small functions the C adapter uses its existing virtual-home
+           * allocator. Do not invent a source identity or change the global
+           * AirCross size gate to force experimental allocator activation. */
+          compiled=simd?air_compile_cross_simd(&trial,&tc,&tr,NULL,NULL):
+                        air_compile_detailed(air_target,&trial,&tc,&tr,NULL);
+          if(compiled){
+            code=tc;rel=tr;s.f.x64_frame_base_disp=trial.x64_frame_base_disp;
+            if(getenv("AIR_LOOP_CACHE_TRACE"))
+              fprintf(stderr,"loop-cache %s header=%u reads=%u writes=%u exits=%u seed=%s\n",
+                  s.src->name,plan.head,plan.reads,plan.writes,__builtin_popcountll(plan.exits),
+                  plan.move?"header":"existing");
+          }else{air_machine_code_dispose(&tc);air_relocs_dispose(&tr);}
+        }
+        if(!compiled&&trial.x64_opt_stats)*trial.x64_opt_stats=saved;
+        air_function_free(&trial);
+      }
+    }
+    if(!compiled)compiled=simd?air_compile_cross_simd(&s.f,&code,&rel,&err,sources?&request:NULL):
                  sources?air_compile_cross(&s.f,&code,&rel,&err,&request):
                          air_compile_detailed(air_target,&s.f,&code,&rel,&err);
     if(sources&&getenv("AIR_CROSS_SSA_TRACE"))
