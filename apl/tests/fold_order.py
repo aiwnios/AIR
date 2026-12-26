@@ -52,4 +52,10 @@ for cfg in ([], ['--ref'], ['--force-jit'], ['--force-jit','--no-idioms']):
     code='V←'+apl(values)+'\nW←'+apl(factors)+'\n+/V×W\n'
     p=subprocess.run([exe,*cfg],input=code,text=True,capture_output=True,check=True)
     assert float(p.stdout.strip().splitlines()[-1].replace('¯','-'))==0.,(cfg,p.stdout)
+# Renaming a primitive is not composition with a second function.
+for cfg in ([], ['--ref'], ['--force-jit']):
+    for expression, expected in [('add←+ ⋄ add/1e100 ¯1e100 1', '1'),
+                                 ('+∘⊢/1e100 ¯1e100 1', '0')]:
+        p=subprocess.run([exe,*cfg,'-e',expression],text=True,capture_output=True,check=True)
+        assert p.stdout.strip()==expected,(cfg,expression,p.stdout)
 print("default/explicit/legacy folding, complex vectors and warm policy switching: PASS")

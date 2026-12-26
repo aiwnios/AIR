@@ -1302,6 +1302,20 @@ static AplStatus eval_each_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
   return st;
 }
 
+/* A renamed primitive remains the same operation. Resolve only bare names,
+ * never a dfn or train: e.g. (+∘⊢)/ is not the primitive +/ special case. */
+static uint8_t reduction_primitive(AplCtx *ctx, const AplAst *ast, AplExprId id) {
+  for (unsigned depth = 0; depth < 32 && id && id < ast->len; ++depth) {
+    const AplNode *n = &ast->nodes[id];
+    if (n->kind == APL_N_PRIM) return n->prim;
+    if (n->kind != APL_N_VAR) break;
+    AplBinding *b = apl_lookup_var(ctx, n->name, n->name_hash);
+    if (!b || !b->is_func) break;
+    ast = &b->fn_ast; id = b->fn_root;
+  }
+  return APL_P_NONE;
+}
+
 static AplStatus eval_reduce(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
                              const AplArray *y, int axis, AplArray *out) {
   if (y->rank == 0) return apl_clone_contiguous(ctx, y, out);
@@ -1312,7 +1326,7 @@ static AplStatus eval_reduce(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
   for (int d = 0, w = 0; d < (int)y->rank; ++d)
     if (d != ax) oext[w++] = y->extent[d];
 
-  uint8_t prim = (ast->nodes[fn_id].kind == APL_N_PRIM) ? ast->nodes[fn_id].prim : APL_P_NONE;
+  uint8_t prim = reduction_primitive(ctx, ast, fn_id);
 
   /* Fast typed scalar-primitive reduction path (preserves exact right-fold). */
   if (rlen == 0) {
