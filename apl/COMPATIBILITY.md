@@ -32,3 +32,5 @@ interpretations explicit. An opt-in Dyalog runtime harness should compare
 shape, element type/prototype, values and error classes, not formatted output
 alone. Full conformance would require a versioned language and system-facility
 coverage matrix and independent oracle.
+
+For application-level blockers, see [Project coverage](PROJECT-COVERAGE.md).
