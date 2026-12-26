@@ -274,7 +274,88 @@ static void build_holyc_program(AirCirArena *a, int32_t ids[16]) {
   memcpy(ids, out, sizeof(out));
 }
 
+/* The final compare is a shared operation, but dialect operand legalization
+ * and result carriers are not interchangeable. Current HolyC air_emit_cmp
+ * uses either-unsigned for mixed integer operands and performs FP conversions
+ * first. Only homogeneous, already-legalized operands are admitted here.
+ * RT_FUNC ordered comparisons are also excluded: the adapter represents a
+ * function pointer as unsigned while the legacy raw_unsigned omits RT_FUNC.
+ */
+static void check_homogeneous_scalar_compare(void) {
+  static const struct {
+    int raw;
+    unsigned bits;
+    bool uns, fp, ptr;
+  } types[] = {
+    {AIR_CIR_HC_RT_I8i, 8, false, false, false},
+    {AIR_CIR_HC_RT_U8i, 8, true, false, false},
+    {AIR_CIR_HC_RT_I16i, 16, false, false, false},
+    {AIR_CIR_HC_RT_U16i, 16, true, false, false},
+    {AIR_CIR_HC_RT_I32i, 32, false, false, false},
+    {AIR_CIR_HC_RT_U32i, 32, true, false, false},
+    {AIR_CIR_HC_RT_I64i, 64, false, false, false},
+    {AIR_CIR_HC_RT_U64i, 64, true, false, false},
+    {AIR_CIR_HC_RT_PTR, 64, true, false, true},
+    {AIR_CIR_HC_RT_F64, 64, false, true, false},
+  };
+  static const struct {
+    AirCirOp op;
+    int hc_op, signed_cc, unsigned_cc;
+  } comparisons[] = {
+    {AIR_CIR_OP_EQ, AIR_CIR_HC_IC_EQ_EQ, AIR_CC_EQ, AIR_CC_EQ},
+    {AIR_CIR_OP_NE, AIR_CIR_HC_IC_NE, AIR_CC_NE, AIR_CC_NE},
+    {AIR_CIR_OP_LT, AIR_CIR_HC_IC_LT, AIR_CC_SLT, AIR_CC_ULT},
+    {AIR_CIR_OP_LE, AIR_CIR_HC_IC_LE, AIR_CC_SLE, AIR_CC_ULE},
+    {AIR_CIR_OP_GT, AIR_CIR_HC_IC_GT, AIR_CC_SGT, AIR_CC_UGT},
+    {AIR_CIR_OP_GE, AIR_CIR_HC_IC_GE, AIR_CC_SGE, AIR_CC_UGE},
+  };
+  AirCirLowerPolicy cp = air_cir_policy_c23_x64();
+  AirCirLowerPolicy hp = air_cir_policy_holyc_x64();
+  for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); ++t) {
+    AirCirType ct = types[t].fp ? air_cir_type_float(types[t].bits)
+                  : types[t].ptr ? air_cir_type_ptr()
+                  : air_cir_type_int(types[t].bits, types[t].uns);
+    AirCirType ht = air_cir_type_from_holyc_raw(types[t].raw);
+    assert(same_type(ct, ht));
+    for (size_t k = 0; k < sizeof(comparisons) / sizeof(comparisons[0]); ++k) {
+      AirCirArena c, h;
+      air_cir_init(&c, AIR_CIR_DIALECT_C23);
+      air_cir_init(&h, AIR_CIR_DIALECT_HOLYC);
+      uint32_t cb = air_cir_block_add(&c, 1), hb = air_cir_block_add(&h, 1);
+      AirCirNode *ca = air_cir_new(&c, AIR_CIR_OP_PARAM, ct);
+      AirCirNode *cc = air_cir_new(&c, AIR_CIR_OP_PARAM, ct);
+      AirCirNode *ha = air_cir_new(&h, AIR_CIR_OP_PARAM, ht);
+      AirCirNode *hh = air_cir_new(&h, AIR_CIR_OP_PARAM, ht);
+      ca->block = cc->block = cb; air_cir_emit(&c, ca); air_cir_emit(&c, cc);
+      ha->block = hh->block = hb; air_cir_emit(&h, ha); air_cir_emit(&h, hh);
+      AirCirNode *cn = air_cir_new(&c, comparisons[k].op, air_cir_type_int(32, false));
+      cn->block = cb; cn->a = ca->idx; cn->b = cc->idx; air_cir_emit(&c, cn);
+      AirCirNode *hn = air_cir_stage_holyc_node(&h, hb,
+          (AirCirHolycNodeDesc){.idx = 43, .op = comparisons[k].hc_op,
+                               .raw = AIR_CIR_HC_RT_I64i},
+          ha->idx, hh->idx, 0);
+      assert(hn && hn->source_id == 43 && hn->a == ha->idx && hn->b == hh->idx);
+      assert(cn->op == hn->op);
+      assert(same_effects(air_cir_compute_effects(&c, cn),
+                          air_cir_compute_effects(&h, hn)));
+      EmitLog cl = {0}, hl = {0};
+      unsigned cr = 999, hr = 999;
+      assert(air_cir_lower_node(&cl, record_emit, &cp, cn, ct, 21, 22, 0, &cr));
+      assert(air_cir_lower_node(&hl, record_emit, &hp, hn, ht, 21, 22, 0, &hr));
+      assert(cl.n == 1 && hl.n == 1 && cr == hr);
+      AirValue cv = cl.v[0], hv = hl.v[0];
+      int expected = types[t].uns ? comparisons[k].unsigned_cc : comparisons[k].signed_cc;
+      assert(cv.op == (types[t].fp ? AIR_FCMP : AIR_ICMP) && hv.op == cv.op);
+      assert(cv.aux == expected && hv.aux == expected);
+      assert(cv.a == 21 && hv.a == cv.a && cv.b == 22 && hv.b == cv.b);
+      assert(cv.type == AIR_U64 && hv.type == AIR_I64);
+      air_cir_free(&c); air_cir_free(&h);
+    }
+  }
+}
+
 int main(void) {
+  check_homogeneous_scalar_compare();
   AirCirArena c23, hc;
   int32_t c_ids[16], h_ids[16];
   build_c23_program(&c23, c_ids);
