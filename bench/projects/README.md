@@ -73,3 +73,95 @@ Each translation unit records separate compile wall time and child user/system C
 Runtime is the original internal `BENCH` clock (monotonic elapsed except Lua `os.clock`, process CPU); an additional external process wall/child CPU measurement is recorded separately and includes setup. Every timed result must match GCC of the same selected optimization level (exact checksum/output except floating-point KISS FFT, relative tolerance `2e-6`). This is workload-level comparison, not a full upstream test suite or proof. Compiler order in timed rounds uses the original deterministic shuffle seed; the first four rounds include GCC A/A pairs by default. Invalid runs are retained with diagnostics but excluded from speed summaries, and the script exits nonzero if any selected build/check/run fails. Runtime comparisons use medians of within-round ratios only for complete matching arms; the equal-weight geometric mean is computed only across all selected successful workloads of an optimization tier. Ratios above 1 are slower. Examine A/A noise and workload-specific numbers before interpreting a change.
 
 `results.json` contains exact pins, source/tool/object/executable hashes, generated support artifact hashes, workload selection, all compile/TU/link metrics, oracle checks, warmups, raw runtime/A/A runs, per-workload and compile summaries, and complete-suite geomeans. `commands.json` contains exact invocations; per-build logs and intermediates appear under the requested output directory. The terminal prints compile tables, correctness decisions, and runtime summaries. No CSV or checked-in result artifacts are used. Retain the output directory separately if sharing evidence.
+
+## Additional optional real-project benchmarks
+
+These runners preserve the original default 11-workload matrix. They pin upstream sources and use project-provided drivers where available; supplementary deterministic correctness workloads are documented separately.
+
+- [LMDB, PCRE2, libxml2](memory_libs/README.md): `memory_libs/run.py`, including upstream `mtest`/`mdb_stat`, `pcre2test`, and `xmllint` tools.
+- [Git, Valkey, CPython](large_apps/README.md): `large_apps/driver.py`, including Git's `t/perf`, `valkey-benchmark`, and pinned pyperformance workloads.
+- Box2D v3.0.0: see the native SIMDe and upstream benchmark options below.
+
+Prepare or build each independently, or use the unified `bench/projects/suite.py` entrypoint to list, prepare, build, and run any combination of all 17 pinned projects (`core`, `box2d`, `memory_libs`, `large_apps`) while still delegating to each suite's authoritative runner:
+
+```sh
+python3 -B bench/projects/suite.py list
+python3 -B bench/projects/suite.py prepare --source-root /tmp/air-bench-src \
+    --suite all --with-upstream --build-support --jobs 2
+python3 -B bench/projects/suite.py run --source-root /tmp/air-bench-src \
+    --out /tmp/air-bench-out --aircc "$PWD/bazel-bin/aircc" \
+    --suite all --mode smoke --opt O2 --upstream
+```
+
+Use `--project cpython --project box2d ...` or `--suite large_apps` to select a subset, `--mode build-only` to compile without running workloads, `--mode full --rounds 5 --cpu N` for full timing measurements, and `--dry-run` to inspect the exact command plan. No benchmark runs automatically or changes the default `run.py` suite.
+
+## Optional: Box2D 3.0.0 with bundled SIMDe
+
+This separate Linux x86-64 runner does not change the default 11-workload matrix.
+Box2D v3.0.0 (MIT) vendors SIMDe 0.8.0 (MIT; git tree
+`8570e3c1c237057bb0299d835a5f0366a166075b`). Later Box2D releases no
+longer contain this dependency. Fetch only the pinned upstream project:
+
+```sh
+python3 bench/projects/prepare.py --source-root /tmp/air-projects --project box2d
+python3 bench/projects/box2d.py --source-root /tmp/air-projects --out /tmp/box2d-O2 \
+  --cc "$PWD/build/aircc" --cc clang --opt O2 --isa avx2 --rounds 5
+```
+
+GCC is the mandatory reference; `--gcc` sets its path. Omit `--cc` for GCC
+alone. Repeat with a **new output directory** for `--opt O3`. One logical CPU
+is chosen from the available affinity mask, or set `--cpu N`. AVX2 requires a
+capable host. `--isa sse2` uses SIMDe's emulated eight-float solver. `--isa
+nonative` also disables native SIMDe dispatch, but is **not a scalar engine**:
+compiler vector extensions and autovectorization may remain. No identical
+scalar-only switch exists in this release. In the non-native mode only, every
+compiler gets `-include stdatomic.h`: this old SIMDe snapshot references
+`atomic_thread_fence(memory_order_seq_cst)` on its C11 fallback path without
+including the standard header. Native AVX2/SSE2 commands do not change.
+
+All 35 tracked engine C files must compile with the selected compiler; the
+runner keeps first diagnostics per TU and never substitutes GCC-built engine
+objects. Every arm reuses fixed GCC-built drivers and unchanged upstream
+release scene setup, with GCC as final linker. No graphics, enkiTS, upstream
+launcher or C++ code is needed. This is a separate benchmark harness, **not**
+the upstream benchmark executable or unit suite.
+
+LargePyramid, ManyPyramids and JointGrid each run on one worker, at 1/60 s,
+four substeps, one warmup, eight measured steps. Their oracles check final
+move-event transform float bits and world counts. The fourth workload performs
+65,536 seeded broadphase overlap queries on ManyPyramids and checks all
+per-query hit counts. Every timed run must match the recorded reference exactly;
+also inspect the mandatory GCC reference. Harness timings exclude world creation
+and warmup; RSS is process high-water KiB, not incremental solver allocation.
+Results include raw paired GCC A/A samples, compiler executable and object
+digests, compiler commands, individual TU CPU/wall/RSS, engine .text size,
+wall/CPU per step or query and engine allocation counters. Failed or partial
+builds have no executable or timing estimate. Keep output external to both
+checkouts; toolchain compatibility failures are useful results.
+
+### Build Box2D's own benchmark (do not run it yet)
+
+```sh
+python3 bench/projects/prepare.py --source-root /tmp/air-projects --project box2d --project enkits
+python3 bench/projects/box2d.py --source-root /tmp/air-projects --out /tmp/box2d-official \
+    --upstream-benchmark --build-only --cc "$PWD/build/aircc" --opt O2 --isa avx2
+```
+
+This optional path builds Box2D's actual `benchmark/main.c` and all five original
+release scenes (JointGrid, LargePyramid, ManyPyramids, Smash and Tumbler).
+The selected C compiler builds **all 35 engine C files and all six launcher/scene
+C files**. Only enkiTS's two C++ scheduler files and the final link use the host
+C++ compiler (`--cxx`, default G++). The scheduler is pinned to
+`c947c2c4acfc1af535a28ab0bc9af0081242305c` instead of fetching a moving
+branch. On Linux the stock v3.0.0 launcher literally says `(int)return sysconf`;
+the build verifies that exact occurrence and swaps the tokens to
+`return (int)sysconf` in a **generated copy only**. Source hashes for both
+files and the archive/driver are recorded. No pristine checkout is edited.
+
+`--build-only` skips the supplementary timing harness. The upstream executable
+is **never run automatically**, even if `--upstream-benchmark` is set. Use the
+printed `cd … && ./box2d-upstream-benchmark -t=1` command later; the original
+program writes its CSV files in its working directory. Do **not** invoke it
+with `-h` as a dry run: this release prints help and then proceeds into the
+benchmarks. Its own timings/counters are distinct from the supplemental fixed
+oracle workloads above; building or printing its path is not a timing result.

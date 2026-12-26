@@ -1,0 +1,97 @@
+# Large application benchmarks (optional, Linux x86-64)
+
+This directory adds **Git, Valkey and CPython** without adding them to the
+default AIRcc project matrix. Use `upstream` for the projects' **own**
+benchmarks. Use `run` for supplementary correctness probes. No scores or
+third-party source trees are committed here. No benchmark or server runs on
+checkout. Executing `prepare` is the only step that downloads anything.
+
+| Application | Official release and immutable commit | Primary workload |
+|---|---|---|
+| Git | 2.48.1, `f93ff170b93a1782659637824b25923245ac9dd1` | Unmodified `t/perf/p0001-rev-list.sh`, `p4000-diff-algorithms.sh`, `p5302-pack-index.sh` (history, patch generation, index-pack). Uses Git's own best-of-N format and shell test helpers. |
+| Valkey | 8.0.2, `d6a2f561e2751d4ab246ad084e4fa185526fa479` | The release's `valkey-benchmark` client: SET/GET, random keyspace, 64-byte values, fixed seed 47937, one client, pipeline 1. Captures upstream CSV throughput and latency percentiles. |
+| CPython | 3.13.2, `4f8bb3947cfbc20f970ff9d9531e1132a9e95396` | Unmodified **pyperformance 1.12.0** Richards, DeltaBlue and n-body drivers (commit `74a5b03b4b97b51ae793d19691933852177d579f`). Run by each built Python, not the host interpreter. |
+
+## Run later
+
+From the AIR checkout (paths below are examples; `OUT` and `CACHE` must
+be **outside the checkout**):
+
+```sh
+D=bench/projects/large_apps/driver.py
+CACHE=/tmp/air-app-sources
+OUT=/tmp/air-app-runs
+AIRCC=/absolute/path/to/aircc
+A=git                      # or valkey, cpython
+python3 "$D" prepare --cache "$CACHE" --app "$A"
+python3 "$D" build --cache "$CACHE" --out "$OUT/$A-gcc" --app "$A" \
+    --label gcc-O2 --cc gcc --opt O2 --jobs 1
+python3 "$D" build --cache "$CACHE" --out "$OUT/$A-air" --app "$A" \
+    --label air-O2 --cc "$AIRCC" --opt O2 --jobs 1
+python3 "$D" upstream --cache "$CACHE" --reference "$OUT/$A-gcc" \
+    --candidate "$OUT/$A-air" --out "$OUT/$A-official" --scale smoke --rounds 1
+```
+
+Every build and results directory must be new. Source archives, dependencies
+and benchmarks are verified by SHA-256 (`sources.json`, `support.json`) and
+each arm gets a fresh extraction. Reference-only runs omit `--candidate`.
+Choose `--scale full --rounds 5` and optionally `--cpu N` on an idle host
+for actual measurement. **Smoke is not a performance result.** A reference
+build is required; any failed or mismatched build cannot be used for timings.
+
+### Prerequisites and what is measured
+
+* Linux x86-64, GNU make, GNU binutils, Perl, a normal native build toolchain
+  and libc development headers, zlib development files, host Git, Python
+  3.12+ for the runner. Install GNU time at `/usr/bin/time` for Git t/perf.
+  CPython's normal build dependencies are needed, including those for modules
+  imported by pyperf. No system-wide installation is performed by this runner.
+* Git builds the release's `all`, `t/helper/test-tool` and `GIT-BUILD-OPTIONS`
+  targets. The raw `.result` files and per-script logs are retained. The
+  release's fixed GCC-built Git creates a deterministic, local fast-import
+  repository with **24 commits** (smoke) or **1,024** (full). Both versions
+  operate on identical history; the fixture's input hash and HEAD are logged.
+  This synthetic history is not the Git or Linux project history.
+* Valkey builds both server and upstream benchmark with `MALLOC=libc`, TLS and
+  systemd disabled. A **single reference-built upstream client** drives every
+  arm. A fresh server is started per round in a private temporary directory,
+  TCP port 0 (disabled), Unix socket permissions 0700, persistence disabled.
+  Each operation issues 4,096 (smoke) or 1,048,576 (full) requests with a key
+  range of that size; random requests do **not** imply all distinct keys are
+  resident. Latency includes local client and transport, not just server CPU.
+* CPython builds its normal executable **and extension modules** with
+  `--without-ensurepip --disable-test-modules`. The pyperformance scripts are
+  executed directly, not the whole suite. Pure pyperf 2.9.0 and its psutil
+  6.1.1 manylinux x86-64 abi3 helper wheel are pinned, unpacked outside the
+  source tree, and identical for both arms. psutil is a fixed instrumentation
+  dependency, **not** presented as AIR-compiled app code. No virtualenv
+  bootstrap, pip or metadata download occurs while running. Raw pyperf JSON
+  contains upstream measurements/metadata. `--rounds` sets pyperf worker
+  process count. Full scale uses calibrated loops, five measured values and
+  one warmup per worker. Smoke fixes loops and values to one.
+* The compiler wrapper records actual compiler arguments, exit status, cwd,
+  per-process CPU/wall/RSS, compiler/binary digests, exact make/configure
+  stages, successful C compile count, selected generated build support files
+  and `.text*` bytes. Stage wall/CPU includes helpers and configuration.
+  Per-invocation sums are not parallel elapsed time. The wrapper never
+  substitutes GCC after a failed candidate compile. System libraries and
+  host build tools are ordinary shared dependencies. `compiler.jsonl` includes
+  failed feature probes; the **stage's exit status**, not every probe, decides
+  build success. Failure receipts and logs are kept. Different upstream
+  drivers report different metrics; **do not average them into one score**.
+
+### Supplementary correctness and timing
+
+```sh
+python3 "$D" run --reference "$OUT/$A-gcc" --candidate "$OUT/$A-air" \
+    --out "$OUT/$A-check" --scale smoke --rounds 1
+```
+
+These **additional** tests are original: Git hashes actual rev-list, diff and
+pack-objects output; the Valkey client checks every SET/GET reply and key
+count using an isolated Unix socket; Python executes deterministic dictionary
+and graph workloads. Each case must match its reference digest before any
+speed data are accepted. Seeded shuffled A/A/B rounds report per-case raw
+samples and median within-round ratios. Official project benchmarks are kept
+separate. Cloud fluctuations make fine speed rankings unreliable; report
+the exact CPU/toolchain, affinity, host load, A/A spread and scale.

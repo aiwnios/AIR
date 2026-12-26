@@ -1,0 +1,15 @@
+{
+  "pyperformance.tar.gz": {
+    "tag": "1.12.0", "commit": "74a5b03b4b97b51ae793d19691933852177d579f",
+    "url": "https://codeload.github.com/python/pyperformance/tar.gz/74a5b03b4b97b51ae793d19691933852177d579f",
+    "sha256":"09b164c0d51bc2163c1b4198b029ef135699637f50026c7778ae55691a435aa0"
+  },
+  "pyperf-2.9.0-py3-none-any.whl": {
+    "url":"https://files.pythonhosted.org/packages/19/29/ce5d2dcb095debb3bed0654950c45207a7d138e194abef0ded4b86de1dc1/pyperf-2.9.0-py3-none-any.whl",
+    "sha256":"215673fb60f3fbbc6c7a90b609b0806d8466fded8dd502bf5731e2b92506076e"
+  },
+  "psutil-6.1.1-cp36-abi3-manylinux_2_12_x86_64.manylinux2010_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl": {
+    "url":"https://files.pythonhosted.org/packages/9c/39/0f88a830a1c8a3aba27fededc642da37613c57cbff143412e3536f89784f/psutil-6.1.1-cp36-abi3-manylinux_2_12_x86_64.manylinux2010_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+    "sha256":"97f7cb9921fbec4904f522d972f0c0e1f4fabbdd4e0287813b21215074a0f160"
+  }
+}

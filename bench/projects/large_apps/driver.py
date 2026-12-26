@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Opt-in, offline-after-prepare native Git, Valkey and CPython benchmarks (Linux)."""
+import argparse
+import hashlib
+import json
+import os
+import platform
+import resource
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PINS = json.loads((HERE / "sources.json").read_text())
+BIN = {"git": "git", "valkey": "src/valkey-server", "cpython": "python"}
+GENERATED = {"git": ["GIT-BUILD-OPTIONS", "GIT-VERSION-FILE", "command-list.h", "config-list.h"],
+             "valkey": ["src/release.h", "src/.make-settings"],
+             "cpython": ["Makefile", "pyconfig.h", "Modules/config.c"]}
+
+
+def digest(p):
+    with open(p, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def write(p, data):
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+    tmp.replace(p)
+
+
+def outside(path):
+    path = path.resolve()
+    repo = HERE.parents[2]
+    if path == repo or repo in path.parents:
+        raise ValueError(f"{path}: keep data and outputs outside AIR")
+    return path
+
+
+def pin_archive(root, app):
+    f = root / (app + ".tar.gz")
+    if not f.is_file() or digest(f) != PINS[app]["tar_sha256"]:
+        raise ValueError(f"missing/mismatched pinned archive {f}; use prepare")
+    return f
+
+
+def prepare_support(root):
+    for name,pin in json.loads((HERE/"support.json").read_text()).items():
+        file=root/name
+        if not file.exists():
+            tmp=root/(name+".part")
+            with urllib.request.urlopen(pin["url"],timeout=90) as src, tmp.open("xb") as dst:
+                shutil.copyfileobj(src,dst)
+            if digest(tmp)!=pin["sha256"]: raise ValueError(f"{name}: support hash mismatch")
+            tmp.rename(file)
+        if digest(file)!=pin["sha256"]: raise ValueError(f"{name}: support hash mismatch")
+
+
+def prepare(root, apps):
+    root.mkdir(exist_ok=True, parents=True)
+    for app in apps:
+        f = root / (app + ".tar.gz")
+        if not f.exists():
+            pin = PINS[app]
+            tmp = f.with_suffix(".part")
+            with urllib.request.urlopen(f"https://codeload.github.com/{pin['project']}/tar.gz/{pin['commit']}", timeout=90) as src, tmp.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+            if digest(tmp) != pin["tar_sha256"]:
+                raise ValueError(f"upstream archive SHA mismatch; will not unpack {tmp}")
+            tmp.rename(f)
+        pin_archive(root, app)
+        if app=="cpython": prepare_support(root)
+        print(f"{app} {PINS[app]['tag']} {PINS[app]['commit']}", flush=True)
+
+
+def measure(cmd, cwd, env, log, timeout):
+    with open(log, "wb") as stream:
+        r = resource.getrusage(resource.RUSAGE_CHILDREN)
+        start = time.perf_counter()
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            code = 124
+        s = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return dict(command=cmd, cwd=str(cwd), log=str(log), rc=code, wall_s=time.perf_counter()-start,
+                child_user_s=s.ru_utime-r.ru_utime, child_sys_s=s.ru_stime-r.ru_stime)
+
+
+def wrapper(out, cc):
+    # A wrapper records actual compiler subprocesses, not configure's idea of the tool.
+    w = out / "cc-log"
+    w.write_text(f"#!{sys.executable}\n" + """import os,subprocess,sys,time,json\nfrom pathlib import Path\n""" +
+        f"cc={str(cc)!r}\nlog={str(out/'compiler.jsonl')!r}\n" + """
+start=time.perf_counter()
+p=subprocess.Popen([cc,*sys.argv[1:]])
+_, status, r=os.wait4(p.pid,0)
+p.returncode=os.waitstatus_to_exitcode(status)
+row=dict(argv=sys.argv[1:],cwd=os.getcwd(),rc=p.returncode,wall_s=time.perf_counter()-start,
+         user_s=r.ru_utime,sys_s=r.ru_stime,rss_kib=r.ru_maxrss)
+fd=os.open(log,os.O_WRONLY|os.O_APPEND|os.O_CREAT,0o600)
+os.write(fd,(json.dumps(row)+'\\n').encode()); os.close(fd)
+raise SystemExit(p.returncode if p.returncode>=0 else 128-p.returncode)
+""")
+    w.chmod(0o755)
+    return str(w)
+
+
+def recipes(app, cc, opt, jobs):
+    flag = "-" + opt
+    if app == "git":
+        return [["make", f"-j{jobs}", "V=1", "NO_CURL=YesPlease", "NO_EXPAT=YesPlease",
+                 "NO_GETTEXT=YesPlease", "NO_TCLTK=YesPlease", "NO_PERL=YesPlease", "NO_PYTHON=YesPlease",
+                 "NO_OPENSSL=YesPlease", "NO_ICONV=YesPlease", f"CC={cc}", f"CFLAGS={flag}", "all", "t/helper/test-tool", "GIT-BUILD-OPTIONS"]]
+    if app == "valkey":
+        return [["make", f"-j{jobs}", "V=1", "MALLOC=libc", "BUILD_TLS=no", "USE_SYSTEMD=no",
+                 "BUILD_WITH_MODULES=no", f"CC={cc}", f"OPT={flag}", f"OPTIMIZATION={flag}", f"CFLAGS={flag}", "valkey-server", "valkey-benchmark"]]
+    return [["./configure", "--without-ensurepip", "--disable-test-modules"], ["make", f"-j{jobs}", "all"]]
+
+
+def native_artifacts(src):
+    # Ensure no binary objects from an upstream distribution were accidentally linked.
+    return sorted(str(p.relative_to(src)) for ext in ("*.o","*.a","*.so") for p in src.rglob(ext))
+
+
+def app_build(a):
+    cache = outside(a.cache)
+    out = outside(a.out)
+    if any(c not in "/-_.abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" for c in str(out)):
+        raise ValueError("use a shell/make-safe output path without spaces")
+    arch = pin_archive(cache, a.app)
+    cc_found = shutil.which(a.cc)
+    if not cc_found:
+        raise ValueError(f"compiler not found: {a.cc}")
+    cc = Path(cc_found).absolute()
+    out.mkdir(parents=True, exist_ok=False)
+    with tarfile.open(arch) as ar:
+        ar.extractall(out / "unpacked", filter="data")
+    roots = list((out / "unpacked").iterdir())
+    if len(roots) != 1 or not roots[0].is_dir():
+        raise ValueError("unexpected archive layout")
+    src = roots[0]
+    debris = native_artifacts(src)
+    if debris:
+        raise ValueError(f"archive includes build artifacts: {debris}")
+    w = wrapper(out, cc)
+    home = out / "home"
+    home.mkdir()
+    env = {"HOME": str(home), "PATH": os.environ["PATH"], "LC_ALL":"C", "TZ":"UTC",
+           "CC":w, "CFLAGS":"-"+a.opt, "SOURCE_DATE_EPOCH":"1700000000", "PYTHONHASHSEED":"0",
+           "GIT_CONFIG_NOSYSTEM":"1", "GIT_CONFIG_GLOBAL":"/dev/null", "CONFIG_SITE":"/dev/null"}
+    report = dict(app=a.app, label=a.label, pin=PINS[a.app], opt=a.opt, jobs=a.jobs, src=str(src),
+                  compiler=str(cc), compiler_sha256=digest(cc),
+                  version=subprocess.check_output([cc, "--version"], text=True).splitlines()[0],
+                  platform=platform.platform(), driver_sha256=digest(__file__), env=env, stages=[], status="building")
+    receipt = out / "build.json"
+    write(receipt,report)
+    for i, cmd in enumerate(recipes(a.app,w,a.opt,a.jobs)):
+        rec=measure(cmd,src,env,out/f"stage-{i}.log",a.timeout)
+        report["stages"].append(rec)
+        write(receipt,report)
+        if rec["rc"]: break
+    records=[json.loads(line) for line in (out/"compiler.jsonl").read_text().splitlines()] if (out/"compiler.jsonl").exists() else []
+    compiled=[r for r in records if r["rc"] == 0 and "-c" in r["argv"] and any(x.endswith(".c") for x in r["argv"])]
+    report.update(compiler_calls=len(records),compile_c_calls=len(compiled),compile_child_cpu_s=sum(r["user_s"]+r["sys_s"] for r in compiled),
+                  compile_child_wall_sum_s=sum(r["wall_s"] for r in compiled),peak_compiler_kib=max((r["rss_kib"] for r in records),default=None),
+                  generated={p:digest(src/p) for p in GENERATED[a.app] if (src/p).is_file()})
+    binary=src/BIN[a.app]
+    ok=all(r["rc"]==0 for r in report["stages"]) and binary.is_file() and bool(compiled)
+    if ok:
+        size = subprocess.run(["size","-A",str(binary)],capture_output=True,check=True,text=True)
+        text=sum(int(c[1]) for ln in size.stdout.splitlines() if len(c:=ln.split())>=3 and c[0].startswith(".text"))
+        report.update(binary=str(binary),binary_sha256=digest(binary),binary_bytes=binary.stat().st_size,text_bytes=text)
+    report["status"]="ok" if ok else "build_failed"
+    write(receipt,report)
+    print(f"{a.app}: {report['status']}; {len(compiled)} C compilation actions. {receipt}",flush=True)
+    return 0 if ok else 1
+
+
+def positive(s):
+    n=int(s)
+    if n<1: raise argparse.ArgumentTypeError("must be >= 1")
+    return n
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    sp=p.add_subparsers(dest="action",required=True)
+    q=sp.add_parser("prepare",help="only networked step; verify or fetch exact tarballs")
+    q.add_argument("--cache",required=True,type=Path);q.add_argument("--app",choices=PINS,action="append")
+    q=sp.add_parser("build",help="fresh pinned source build, no fallback compiler")
+    q.add_argument("--cache",required=True,type=Path);q.add_argument("--out",required=True,type=Path)
+    q.add_argument("--app",choices=PINS,required=True);q.add_argument("--cc",required=True)
+    q.add_argument("--label",required=True);q.add_argument("--opt",choices=["O0","O1","O2","O3"],default="O2")
+    q.add_argument("--jobs",type=positive,default=1);q.add_argument("--timeout",type=positive,default=3600,help="seconds per build stage")
+    q=sp.add_parser("upstream",help="recommended: actual project-provided benchmarks")
+    q.add_argument("--reference",type=Path,required=True);q.add_argument("--candidate",type=Path)
+    q.add_argument("--out",type=Path,required=True);q.add_argument("--cache",type=Path,required=True)
+    q.add_argument("--rounds",type=positive,default=3);q.add_argument("--scale",choices=["smoke","full"],default="smoke")
+    q.add_argument("--cpu",type=int)
+    q=sp.add_parser("run",help="supplementary custom correctness workloads and A/A/B rounds")
+    q.add_argument("--reference",type=Path,required=True);q.add_argument("--candidate",type=Path)
+    q.add_argument("--out",type=Path,required=True);q.add_argument("--rounds",type=positive,default=3)
+    q.add_argument("--scale",choices=["smoke","full"],default="smoke");q.add_argument("--cpu",type=int)
+    args=p.parse_args()
+    if args.action=="prepare": prepare(outside(args.cache),args.app or list(PINS))
+    elif args.action=="build": return app_build(args)
+    elif args.action=="upstream":
+        from upstream import official
+        return official(args)
+    else:
+        from workloads import compare
+        return compare(args)
+    return 0
+
+
+if __name__=="__main__":
+    sys.exit(main())
