@@ -364,6 +364,9 @@ typedef struct {
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;
   unsigned fn_align_log2; /* 0 is default 16, otherwise log2(alignment)+1 */
+  unsigned fn_layout_align_log2; /* 0 is default 64, otherwise log2(alignment)+1 */
+  double fn_layout_cold_percent;
+  bool fn_layout_cold_set; /* zero-initialized clients keep the default 1% */
   unsigned warn_frame_gt; /* warn about explicit local area at a lower bound */
 } CirOptions;
 

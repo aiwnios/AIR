@@ -395,6 +395,18 @@ int main(int argc,char **argv) {
       if(end==v||*end||n>4096||(n&&(n&(n-1))))fe_error((SrcLoc){0},"function alignment must be a power of two from 1 to 4096");
       cir_options.fn_align_log2=1;for(;n>1;n>>=1)cir_options.fn_align_log2++;
     }
+    else if(pref(a,"--air-fn-layout-align=")){
+      char *end;const char *v=strchr(a,'=')+1;unsigned long n=strtoul(v,&end,10);
+      if(end==v||*end||!n||n>4096||(n&(n-1)))
+        fe_error((SrcLoc){0},"function layout alignment must be a power of two from 1 to 4096");
+      cir_options.fn_layout_align_log2=1;for(;n>1;n>>=1)cir_options.fn_layout_align_log2++;
+    }
+    else if(pref(a,"--air-fn-layout-cold=")){
+      char *end;const char *v=strchr(a,'=')+1;double n=strtod(v,&end);
+      if(end==v||*end||!(n>=0.0&&n<=100.0))
+        fe_error((SrcLoc){0},"function layout cold threshold must be a percentage from 0 to 100");
+      cir_options.fn_layout_cold_percent=n;cir_options.fn_layout_cold_set=true;
+    }
     else if(!strcmp(a,"-Wno-frame-larger-than"))
       cir_options.warn_frame_gt=UINT32_MAX; /* disabled */
     else if(pref(a,"-Wframe-larger-than=")){
