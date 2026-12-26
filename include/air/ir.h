@@ -307,9 +307,31 @@ static inline unsigned air_var_vec_bytes(const AirVar *vr) {
 typedef struct {
   unsigned size, align; /* nonzero size supplies a SysV stack-by-value block */
 } AirStackArg;
+/* SysV MEMORY-class arguments occupy eightbyte slots; their base, not
+ * just the first word of the call frame, must meet the type's alignment.
+ * Keep raw descriptor sizes/padding inside the existing 16 MiB area budget. */
+enum { AIR_SYSV_ARG_AREA_LIMIT = 1u << 24 };
+static inline unsigned air_sysv_arg_slot(unsigned slot, unsigned align) {
+  unsigned mask = align > 8 ? align / 8 - 1 : 0;
+  return (slot + mask) & ~mask;
+}
+static inline int air_sysv_stack_arg_valid(AirStackArg arg) {
+  return arg.align && !(arg.align & (arg.align - 1)) &&
+         arg.align <= AIR_SYSV_ARG_AREA_LIMIT && arg.size <= AIR_SYSV_ARG_AREA_LIMIT;
+}
+static inline int air_sysv_stack_arg_budget(AirStackArg arg, unsigned *used) {
+  unsigned pad = arg.align > 16 ? arg.align : 16;
+  if (!air_sysv_stack_arg_valid(arg) || *used > AIR_SYSV_ARG_AREA_LIMIT - pad ||
+      arg.size > AIR_SYSV_ARG_AREA_LIMIT - pad - *used) return 0;
+  *used += arg.size + pad;
+  return 1;
+}
 /* SysV XMM128 arguments are addresses of 16 bytes, not scalar FP values.
  * AIR_ARG likewise yields an address to the callee's private register home. */
-enum { AIR_ARG_F64=1, AIR_ARG_XMM128=2 };
+enum { AIR_ARG_F64=1, AIR_ARG_XMM128=2, AIR_ARG_YMM256=3 };
+static inline unsigned air_x64_vec_arg_bytes(unsigned a) {
+  return a==AIR_ARG_XMM128?16u:a==AIR_ARG_YMM256?32u:0u;
+}
 typedef struct {
   unsigned val;
   uint8_t is_f64;
@@ -322,7 +344,13 @@ typedef struct {
  * COMPLEX_X87, with ST0/ST1 at offsets 0/16 of a 32-byte home. The whole
  * marker SSE128 means SSE/SSEUP returned together in XMM0.
  * These are not eightbyte classes. All forms are x86-64 SysV only. */
-enum { AIR_ABI_INTEGER=1, AIR_ABI_SSE=2, AIR_ABI_X87=3, AIR_ABI_COMPLEX_X87=7, AIR_ABI_SSE128=16 };
+enum { AIR_ABI_INTEGER=1, AIR_ABI_SSE=2, AIR_ABI_X87=3, AIR_ABI_COMPLEX_X87=7, AIR_ABI_SSE128=16, AIR_ABI_AVX256=32 };
+static inline unsigned air_x64_vec_abi_bytes(unsigned abi){
+  return abi==AIR_ABI_SSE128?16u:abi==AIR_ABI_AVX256?32u:0u;
+}
+static inline unsigned air_x64_result_home_bytes(unsigned abi){
+  return abi==AIR_ABI_AVX256||abi==AIR_ABI_COMPLEX_X87?32u:16u;
+}
 static inline unsigned air_x87_result_slots(unsigned abi) {
   return abi==AIR_ABI_COMPLEX_X87?2u:abi==AIR_ABI_X87?1u:0u;
 }

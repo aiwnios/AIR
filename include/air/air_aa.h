@@ -77,7 +77,7 @@ static inline int air_aa_ranges_overlap(AirFrameRange a, AirFrameRange b) {
 static inline int aa_call_writes_home(const AirCall *call, AirFrameRange access) {
   if (!call) return 1;
   if (!call->sysv_ret_abi) return 0;
-  unsigned size = call->sysv_ret_abi == AIR_ABI_COMPLEX_X87 ? 32u : 16u;
+  unsigned size = air_x64_result_home_bytes(call->sysv_ret_abi);
   AirFrameRange home = {call->sysv_ret_offset, size, 1};
   return !access.known || air_aa_ranges_overlap(home, access);
 }

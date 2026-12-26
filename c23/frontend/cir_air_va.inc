@@ -12,7 +12,7 @@ static void va_store(Fn *s,unsigned p,unsigned value,unsigned bytes) {
 }
 static unsigned va_regabi(CirType t) {
   unsigned a=reg_abi(t);
-  if(a==CIR_ABI_X87||bymemory(t))return 0;
+  if(a==CIR_ABI_X87||a==CIR_ABI_AVX256||bymemory(t))return 0;
   if(a)return a;
   if(t.kind==CIR_FLOAT)return t.bits<=64?AIR_ABI_SSE:0;
   if(t.kind==CIR_INT||t.kind==CIR_PTR)return AIR_ABI_INTEGER;
@@ -20,7 +20,10 @@ static unsigned va_regabi(CirType t) {
 }
 static unsigned va_arg_address(Fn *s,unsigned cursor,CirType t) {
   if(!t.size)return frame(s,1,t.align);
-  if(t.align>16)fe_error(s->at,"va_arg with stack alignment above 16 is not yet supported");
+  if(t.abi==CIR_ABI_AVX256)t.align=32;
+  if(!air_sysv_stack_arg_valid((AirStackArg){.size=t.size,.align=t.align}) ||
+     (t.align>16 && (s->target!=CIR_TARGET_X86_64 || s->llvm_module)))
+    fe_error(s->at,"unsupported size or alignment for SysV va_arg");
   unsigned abi=va_regabi(t),ngp=0;
   bool whole_xmm=abi==AIR_ABI_SSE128;
   unsigned nsse=whole_xmm;

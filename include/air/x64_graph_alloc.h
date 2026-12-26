@@ -449,7 +449,7 @@ static int x64g_eligible(const AirFunction *f, const AirAllocation *a,
     if (v->op == AIR_SYSV_VA_START || (v->op == AIR_RAW_ASM && !indirect) ||
         v->op == AIR_PIN_GET || v->op == AIR_PIN_SET || v->op == AIR_PIN_ADDR)
       return 0;
-    if (v->op == AIR_ARG && f->param_f64[v->imm] == AIR_ARG_XMM128) return 0;
+    if (v->op == AIR_ARG && air_x64_vec_arg_bytes(f->param_f64[v->imm])) return 0;
   }
   return 1;
 }
@@ -868,7 +868,7 @@ static int x64g_run(X64GGraph *gr) {
     if (id < 0 || f->v[i].op != AIR_ARG) continue;
     unsigned arg = f->v[i].imm;
     if (arg >= f->argc || !gr->L->arg_is_reg[arg] ||
-        f->param_f64[arg] == AIR_ARG_XMM128)
+        air_x64_vec_arg_bytes(f->param_f64[arg]))
       continue;
     int r = gr->L->arg_loc[arg];
     if (r < 0 || r >= 16) continue;

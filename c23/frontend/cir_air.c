@@ -236,7 +236,7 @@ static unsigned alloc_regabi(AbiBank *b,CirType t){
   if(empty_abi(t))return 0;
   unsigned abi=reg_abi(t),gp=0,sse=0;
   if(air_x87_result_slots(abi))return 0; /* x87 values use memory on input. */
-  if(abi==AIR_ABI_SSE128){if(b->sse==8)return 0;b->sse++;return abi;}
+  if(air_x64_vec_abi_bytes(abi)){if(b->sse==8)return 0;b->sse++;return abi;}
   if(abi){
     for(unsigned a=abi;a;a>>=2){gp+=(a&3)==AIR_ABI_INTEGER;sse+=(a&3)==AIR_ABI_SSE;}
     if(b->gp+gp>6||b->sse+sse>8)return 0; /* rollback the complete object */
@@ -448,7 +448,9 @@ static unsigned cast(Fn *s,unsigned a,CirType from,CirType to) {
   return normalize(s,a,to);
 }
 static AirStackArg memory_arg(Fn *s,CirType t){
-  if(t.align>16 || !t.size || t.size>INT_MAX/4)fe_error(s->at,"unsupported alignment or size for SysV memory argument");
+  if(t.abi==AIR_ABI_AVX256)t.align=32;
+  if(!t.size || !air_sysv_stack_arg_valid((AirStackArg){.size=t.size,.align=t.align}) ||
+     (t.align>16 && (s->target!=CIR_TARGET_X86_64 || s->llvm_module)))fe_error(s->at,"unsupported alignment or size for SysV memory argument");
   /* Even typedefs with reduced object alignment need a full aligned
      SSEUP carrier when no XMM register is available. */
   return (AirStackArg){.size=t.size,.align=t.abi==AIR_ABI_SSE128?16:t.align};
@@ -604,7 +606,7 @@ static unsigned call(Fn *s,const char *sym,unsigned addr,unsigned *args,CirType 
   }else if(abi){
     /* The ABI spill uses the raw frame displacement. x87 loads/stores
        do not require a 16-byte aligned temporary. */
-    result=frame(s,abi==AIR_ABI_COMPLEX_X87?32:16,8);
+    result=frame(s,air_x64_result_home_bytes(abi),8);
     result_slot=(int32_t)f->v[result].imm;
     ret=ptr_type();
   }
@@ -612,9 +614,9 @@ static unsigned call(Fn *s,const char *sym,unsigned addr,unsigned *args,CirType 
   for(size_t i=0;i<argc;i++){
     /* Evaluation already happened in CIR; zero-sized values use no ABI slot. */
     if(empty_abi(types[i]))continue;
-    (void)word(s,types[i]);unsigned a=alloc_regabi(&bank,types[i]);
-    if(a==AIR_ABI_SSE128){
-      arg_push(s,(AirCallArg){.val=args[i],.is_f64=AIR_ARG_XMM128});
+    (void)word(s,types[i]);unsigned a=variadic&&i>=nfixed&&types[i].abi==AIR_ABI_AVX256?0:alloc_regabi(&bank,types[i]);
+    if(air_x64_vec_abi_bytes(a)){
+      arg_push(s,(AirCallArg){.val=args[i],.is_f64=a==AIR_ABI_AVX256?AIR_ARG_YMM256:AIR_ARG_XMM128});
     }else if(a){
       for(unsigned j=0;a;a>>=2,j++)if(a&3){
         unsigned x=read_abi_word(s,args[i],8*j,types[i].size-8*j,a&3);
@@ -1640,8 +1642,8 @@ static void prepare(Fn *s) {
     CirType t=c->params[p];if(empty_abi(t))continue;
     unsigned abi=alloc_regabi(&bank,t);
     s->param_slot[p]=f->argc;s->param_abi[p]=abi;
-    if(abi==AIR_ABI_SSE128){
-      f->param_f64[f->argc++]=AIR_ARG_XMM128;
+    if(air_x64_vec_abi_bytes(abi)){
+      f->param_f64[f->argc++]=abi==AIR_ABI_AVX256?AIR_ARG_YMM256:AIR_ARG_XMM128;
     }else if(abi){
       for(unsigned a=abi;a;a>>=2)if(a&3)f->param_f64[f->argc++]=(a&3)==AIR_ABI_SSE;
     }else{
@@ -1911,7 +1913,7 @@ static void translate(Fn *s) {
       for(size_t p=0;p<c->nparams;p++){
         if(empty_abi(c->params[p]))continue;
         unsigned abi=s->param_abi[p],slot=s->param_slot[p];
-        if(abi==AIR_ABI_SSE128){
+        if(air_x64_vec_abi_bytes(abi)){
           s->args[p]=put(s,AIR_ARG,AIR_U64,0,0,0,slot);
         }else if(abi){
           for(unsigned a=abi;a;a>>=2)if(a&3){
@@ -1921,7 +1923,7 @@ static void translate(Fn *s) {
       }
       for(size_t p=0;p<c->nparams;p++)if(empty_abi(c->params[p])) {
         s->args[p]=frame(s,1,c->params[p].align);
-      }else if(s->param_abi[p]&&s->param_abi[p]!=AIR_ABI_SSE128){
+      }else if(s->param_abi[p]&&!air_x64_vec_abi_bytes(s->param_abi[p])){
         unsigned abi=s->param_abi[p],slot=s->param_slot[p];
         unsigned home=frame(s,16,8);
         for(unsigned j=0;abi;abi>>=2,j++)if(abi&3){

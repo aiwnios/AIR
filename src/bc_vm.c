@@ -129,8 +129,6 @@ typedef struct {
   uint64_t outgoing_stack;/* Bytes of caller argument block below entry_sp */
   uint64_t *args;
   size_t nargs, args_cap;
-  uint8_t *arg_f64;       /* Per-argument SSE class from the call site */
-  size_t arg_f64_cap;
   uint64_t *scratch;
   size_t nscratch, scratch_cap;
   AirVmSlot *slots;
@@ -588,7 +586,6 @@ static void frame_clear(AirVmFrame *fr) {
 /* Release a frame's owned buffers (VM teardown only). */
 static void frame_release(AirVmFrame *fr) {
   free(fr->args);
-  free(fr->arg_f64);
   free(fr->scratch);
   free(fr->slots);
   memset(fr, 0, sizeof *fr);
@@ -2219,7 +2216,7 @@ static void vm_classify_fixed_arg(const AirFunction *f, unsigned i,
                                   unsigned *gi, unsigned *xi, unsigned *st) {
   if (f->param_stack && f->param_stack[i].size) {
     AirStackArg m = f->param_stack[i];
-    if (m.align >= 16) *st = (*st + 1u) & ~1u;
+    *st = air_sysv_arg_slot(*st, m.align);
     *st += (m.size + 7u) / 8u;
   } else if (f->param_f64 && f->param_f64[i]) {
     if (*xi < 8) {
@@ -2240,7 +2237,7 @@ static void vm_classify_fixed_arg(const AirFunction *f, unsigned i,
 static void vm_classify_call_arg(const AirCallArg *ca,
                                  unsigned *gi, unsigned *xi, unsigned *st) {
   if (ca->on_stack.size) {
-    if (ca->on_stack.align >= 16) *st = (*st + 1u) & ~1u;
+    *st = air_sysv_arg_slot(*st, ca->on_stack.align);
     *st += (ca->on_stack.size + 7u) / 8u;
   } else if (ca->is_f64) {
     if (*xi < 8) {
@@ -2273,7 +2270,15 @@ static AirInterpretStatus vm_prepare_call_block(AirBcVm *vm,
   *bytes_out = 0;
   if (sret_home_out) *sret_home_out = 0;
   unsigned gi = 0, xi = 0, st = 0;
-  for (size_t j = 0; j < nargs; ++j) vm_classify_call_arg(&metas[j], &gi, &xi, &st);
+  unsigned alignment = 16, budget = 0;
+  for (size_t j = 0; j < nargs; ++j) {
+    if (metas[j].on_stack.size &&
+        (metas[j].is_f64 || !air_sysv_stack_arg_budget(metas[j].on_stack, &budget)))
+      return AIR_INTERPRET_INVALID;
+    vm_classify_call_arg(&metas[j], &gi, &xi, &st);
+    if (metas[j].on_stack.size && metas[j].on_stack.align > alignment)
+      alignment = metas[j].on_stack.align;
+  }
   if (!st && !need_va_scratch && !sret_home_out) return AIR_INTERPRET_OK;
   if (need_va_scratch && !st) st = 1; /* overflow_arg_area stays writable */
   size_t block = align_up(16u + (size_t)st * 8u, 16u);
@@ -2282,6 +2287,11 @@ static AirInterpretStatus vm_prepare_call_block(AirBcVm *vm,
   if (vm->guest_sp < vm->stack_floor + total)
     return AIR_INTERPRET_MEMORY_BOUNDS;
   uint64_t saved = vm->guest_sp;
+  /* base+16 is ABI slot zero, after a synthetic return-address hole.
+   * Include the high-end padding in the restored size on every exit. */
+  total += (size_t)((saved - total + 16u) & (alignment - 1u));
+  if (vm->guest_sp < vm->stack_floor + total)
+    return AIR_INTERPRET_MEMORY_BOUNDS;
   vm->guest_sp -= total;
   uint64_t base = vm->guest_sp;
   memset(vm->mem_base + (size_t)base, 0, total);
@@ -2291,7 +2301,7 @@ static AirInterpretStatus vm_prepare_call_block(AirBcVm *vm,
   for (size_t j = 0; j < nargs; ++j) {
     const AirCallArg *ca = &metas[j];
     if (ca->on_stack.size) {
-      if (ca->on_stack.align >= 16) st = (st + 1u) & ~1u;
+      st = air_sysv_arg_slot(st, ca->on_stack.align);
       for (unsigned k = 0; k < ca->on_stack.size;) {
         unsigned rem = ca->on_stack.size - k;
         unsigned width = rem >= 8 ? 8u : rem >= 4 ? 4u : rem >= 2 ? 2u : 1u;
@@ -2332,7 +2342,7 @@ static AirInterpretStatus vm_prepare_call_block(AirBcVm *vm,
 
 static int vm_frame_init(AirBcVm *vm, AirVmFrame *fr, unsigned fn_idx,
                          const uint64_t *args, size_t argc,
-                         const uint8_t *arg_f64, uint64_t sret_dst,
+                         const AirCallArg *metas, uint64_t sret_dst,
                          uint64_t outgoing_stack) {
   const AirFunction *f = vm->func_table[fn_idx].fn;
   const AirVmFuncEntry *entry = &vm->func_table[fn_idx];
@@ -2380,7 +2390,10 @@ static int vm_frame_init(AirBcVm *vm, AirVmFrame *fr, unsigned fn_idx,
     unsigned g = fr->va_gp, x = fr->va_sse;
     for (size_t i = f->argc; i < argc; ++i) {
       uint64_t val = args ? args[i] : 0;
-      if (arg_f64 && arg_f64[i]) {
+      /* A MEMORY-class vararg takes no GP or SSE register: its pointer
+       * on the VM operand stack is not an implicit pointer argument. */
+      if (metas[i].on_stack.size) continue;
+      if (metas[i].is_f64) {
         if (x < 8) {
           write_le(vm->mem_base + (size_t)(fr->va_reg_save + 48u + (uint64_t)x * 16u), 8, val);
           ++x;
@@ -2400,12 +2413,6 @@ static int vm_frame_init(AirBcVm *vm, AirVmFrame *fr, unsigned fn_idx,
     fr->args = grown;
     fr->args_cap = argc;
   }
-  if (argc > fr->arg_f64_cap) {
-    uint8_t *grown = realloc(fr->arg_f64, argc * sizeof *grown);
-    if (!grown) goto fail;
-    fr->arg_f64 = grown;
-    fr->arg_f64_cap = argc;
-  }
   if (max_local > fr->scratch_cap) {
     uint64_t *grown = realloc(fr->scratch, max_local * sizeof *grown);
     if (!grown) goto fail;
@@ -2422,7 +2429,18 @@ static int vm_frame_init(AirBcVm *vm, AirVmFrame *fr, unsigned fn_idx,
   fr->nscratch = max_local;
   fr->nslots = f->nvars;
   if (argc && args) memcpy(fr->args, args, argc * sizeof *fr->args);
-  if (argc && arg_f64) memcpy(fr->arg_f64, arg_f64, argc * sizeof *fr->arg_f64);
+  if (f->param_stack && outgoing_stack) {
+    /* AIR_ARG for a by-value parameter denotes the callee's writable
+     * stack copy, never the caller's possibly unaligned source object. */
+    unsigned g = 0, x = 0, slot = 0;
+    for (unsigned i = 0; i < f->argc; ++i) {
+      if (metas[i].on_stack.size) {
+        unsigned first = air_sysv_arg_slot(slot, metas[i].on_stack.align);
+        fr->args[i] = fr->entry_sp + 16u + (uint64_t)first * 8u;
+      }
+      vm_classify_call_arg(&metas[i], &g, &x, &slot);
+    }
+  }
   /* Slots carry an initialized flag, so stale words from a previous
    * activation must be cleared. Scratch entries are written before they are
    * read by valid AIR (block-local SSA); stale words are never observable. */
@@ -2507,7 +2525,7 @@ static AirInterpretStatus vm_consume_fuel(AirBcVm *vm, int bounded) {
 static AirInterpretStatus vm_copy_sret(AirBcVm *vm, unsigned abi,
                                        uint64_t src, uint64_t dst) {
   unsigned x87 = air_x87_result_slots(abi);
-  uint8_t buf[16];
+  uint8_t buf[32];
   if (x87) {
     for (unsigned j = 0; j < x87; ++j) {
       AirInterpretStatus st = air_vm_read(vm, src + j * 16u, buf, 10);
@@ -2517,10 +2535,11 @@ static AirInterpretStatus vm_copy_sret(AirBcVm *vm, unsigned abi,
     }
     return AIR_INTERPRET_OK;
   }
-  if (abi == AIR_ABI_SSE128) {
-    AirInterpretStatus st = air_vm_read(vm, src, buf, 16);
+  if (air_x64_vec_abi_bytes(abi)) {
+    unsigned n=air_x64_vec_abi_bytes(abi);
+    AirInterpretStatus st = air_vm_read(vm, src, buf, n);
     if (st != AIR_INTERPRET_OK) return st;
-    return air_vm_write(vm, dst, buf, 16);
+    return air_vm_write(vm, dst, buf, n);
   }
   for (unsigned j = 0; j < 2; ++j, abi >>= 2) {
     unsigned cls = abi & 3u;
@@ -2605,11 +2624,15 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
   AirInterpretStatus prep = vm_prepare_call_block(
       vm, metas, args, argc, ee->uses_va_start, &block_bytes,
       ee->fn->sysv_ret_abi ? &sret_home : NULL);
-  if (metas != inline_metas) free(metas);
-  if (prep != AIR_INTERPRET_OK) return prep;
+  if (prep != AIR_INTERPRET_OK) {
+    if (metas != inline_metas) free(metas);
+    return prep;
+  }
   uint64_t saved_sp = vm->guest_sp + block_bytes;
-  if (!vm_frame_init(vm, &frames[vm->depth], entry, args, argc, NULL,
-                     sret_home, block_bytes)) {
+  int ok = vm_frame_init(vm, &frames[vm->depth], entry, args, argc, metas,
+                         sret_home, block_bytes);
+  if (metas != inline_metas) free(metas);
+  if (!ok) {
     vm->guest_sp = saved_sp;
     return AIR_INTERPRET_NO_MEMORY;
   }
@@ -3269,31 +3292,24 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         size_t ncall = call->nargs + sret_slots;
         enum { INLINE_CALL_ARGS = 16 };
         uint64_t inline_args[INLINE_CALL_ARGS];
-        uint8_t inline_f64[INLINE_CALL_ARGS];
         uint64_t *heap_args = ncall > INLINE_CALL_ARGS
                             ? calloc(ncall, sizeof *heap_args) : NULL;
-        uint8_t *heap_f64 = ncall > INLINE_CALL_ARGS
-                            ? calloc(ncall, sizeof *heap_f64) : NULL;
-        if (ncall > INLINE_CALL_ARGS && (!heap_args || !heap_f64)) {
-          free(heap_args); free(heap_f64);
+        if (ncall > INLINE_CALL_ARGS && !heap_args) {
           status = AIR_INTERPRET_NO_MEMORY;
           goto cleanup;
         }
         uint64_t *call_args = heap_args ? heap_args : inline_args;
-        uint8_t *arg_f64 = heap_f64 ? heap_f64 : inline_f64;
         if (sret_slots) {
           call_args[0] = sret_home;
-          arg_f64[0] = 0;
         }
         for (unsigned j = 0; j < call->nargs; ++j) {
           const AirCallArg *ca = &f->call_args[call->arg_start + j];
           if (ca->val < b->start || ca->val >= b->end) {
-            free(heap_args); free(heap_f64);
+            free(heap_args);
             status = AIR_INTERPRET_INVALID;
             goto cleanup;
           }
           call_args[j + sret_slots] = scratch[ca->val - bstart];
-          arg_f64[j + sret_slots] = ca->is_f64;
         }
 
         fr->next_val = i + 1u;
@@ -3303,7 +3319,7 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         if (ce->import_idx != AIR_VM_IMPORT_NONE) {
           status = air_vm_call_import(vm, (unsigned)ce->import_idx,
                                       call_args, ncall, &x);
-          free(heap_args); free(heap_f64);
+          free(heap_args);
           if (status == AIR_INTERPRET_UNWIND || vm->unwinding) {
             status = apply_unwind(vm);
             if (status != AIR_INTERPRET_OK) goto cleanup;
@@ -3317,7 +3333,7 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         if (jit_possible && maybe_try_jit(vm, callee_idx)) {
           ++vm->last_jit_hits;
           status = vm_entry_load(ce)(vm, call_args, ncall, &x);
-          free(heap_args); free(heap_f64);
+          free(heap_args);
           if (status == AIR_INTERPRET_UNWIND || vm->unwinding) {
             status = apply_unwind(vm);
             if (status != AIR_INTERPRET_OK) goto cleanup;
@@ -3331,30 +3347,30 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
 
         ++vm->last_interp_calls;
         if (vm->depth >= vm->max_depth) {
-          free(heap_args); free(heap_f64);
+          free(heap_args);
           status = AIR_INTERPRET_CALL_DEPTH;
           goto cleanup;
         }
         uint64_t block_bytes = 0;
         status = vm_prepare_call_block(vm,
-                                       &f->call_args[call->arg_start],
+                                       call->nargs ? &f->call_args[call->arg_start] : NULL,
                                        call_args + sret_slots, call->nargs,
                                        ce->uses_va_start,
                                        &block_bytes, NULL);
         if (status != AIR_INTERPRET_OK) {
-          free(heap_args); free(heap_f64);
+          free(heap_args);
           goto cleanup;
         }
         uint64_t saved_sp = vm->guest_sp + block_bytes;
         if (!vm_frame_init(vm, &frames[vm->depth], callee_idx,
                            call_args + sret_slots, call->nargs,
-                           arg_f64 + sret_slots, sret_home, block_bytes)) {
+                           call->nargs ? &f->call_args[call->arg_start] : NULL, sret_home, block_bytes)) {
           vm->guest_sp = saved_sp;
-          free(heap_args); free(heap_f64);
+          free(heap_args);
           status = AIR_INTERPRET_NO_MEMORY;
           goto cleanup;
         }
-        free(heap_args); free(heap_f64);
+        free(heap_args);
         ++vm->depth;
         called = 1;
         break;

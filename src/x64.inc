@@ -21,7 +21,7 @@
 
 static int no_fp_abi(const AirFunction *f, unsigned abi, int floating) {
   if(f->x64_no_x87 && air_x87_result_slots(abi))return 0;
-  if(f->x64_no_sse && (floating || abi==AIR_ABI_SSE128 || (!air_x87_result_slots(abi) &&
+  if(f->x64_no_sse && (floating || air_x64_vec_abi_bytes(abi) || (!air_x87_result_slots(abi) &&
       ((abi&3)==AIR_ABI_SSE || (abi>>2)==AIR_ABI_SSE))))return 0;
   return 1;
 }

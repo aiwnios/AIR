@@ -216,8 +216,8 @@ static int air_tco_call_matches_self(const AirFunction *f, unsigned call_id,
   if (c->is_vararg || c->nargs != f->argc) return 0;
   if (c->ret_f64 != (uint8_t)(f->ret_f64 != 0)) return 0;
   for (unsigned j = 0; j < f->argc; j++) {
-    if((f->param_f64&&f->param_f64[j]==AIR_ARG_XMM128)||
-       f->call_args[c->arg_start+j].is_f64==AIR_ARG_XMM128)return 0;
+    if((f->param_f64&&air_x64_vec_arg_bytes(f->param_f64[j]))||
+       air_x64_vec_arg_bytes(f->call_args[c->arg_start+j].is_f64))return 0;
     uint8_t pf = f->param_f64 ? (uint8_t)(f->param_f64[j] != 0) : 0;
     if ((uint8_t)(f->call_args[c->arg_start + j].is_f64 != 0) != pf)
       return 0;
