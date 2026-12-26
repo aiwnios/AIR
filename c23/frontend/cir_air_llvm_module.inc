@@ -366,6 +366,7 @@ static const char *cl_validate_body_values(CLModule *x,const CirFn *f,const AirL
       case CIR_ADD:case CIR_SUB:case CIR_MUL:case CIR_DIV:case CIR_MOD:case CIR_SHL:case CIR_SHR:
       case CIR_AND:case CIR_OR:case CIR_XOR:case CIR_NEG:case CIR_BNOT:
       case CIR_EQ:case CIR_NE:case CIR_LT:case CIR_LE:case CIR_GT:case CIR_GE:case CIR_PTRADD:
+      case CIR_PREFETCH: /* Optional hint dropped by CIR->AIR LLVM lowering. */
       case CIR_JUMP:case CIR_BRANCH:case CIR_RETURN:case CIR_UNREACHABLE:case CIR_SOURCE_UNREACHABLE:
         break;
       case CIR_LABEL_MARK:

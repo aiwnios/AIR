@@ -26,7 +26,8 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils clang lld llvm ninja-build strace tcl
+          sudo apt-get install -y --no-install-recommends binutils clang lld llvm ninja-build strace tcl \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
       - name: Build native AIRcc
         run: |
           gcc --version
@@ -34,7 +35,7 @@ jobs:
           cmake -S . -B build-aircc -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DAIR_BUILD_C23=ON -DAIR_BUILD_TESTS=ON
           cmake --build build-aircc --parallel 2 --target \
-            aircc airc airc23-fe airdb air_c23_asm_register_effects_test air_c23_pp_probe air_c23_small_string air_c23_scoped_scratch
+            aircc airc airc23-fe airdb air_c23_asm_register_effects_test air_c23_pp_probe air_c23_small_string air_c23_scoped_scratch test_a64_cross
       - name: Verify LLVM Thin and Full LTO across translation units
         env:
           AIR_REQUIRE_LLVM_LTO: '1'
@@ -49,6 +50,8 @@ jobs:
           ctest --test-dir build-aircc -R '^air_c23_ias_llvm_bypass$' \
             --output-on-failure --no-tests=error --output-junit aircc-ias-llvm.xml
       - name: Run C23 and ABI tests
+        env:
+          AIR_REQUIRE_A64_CROSS: '1'
         run: |
           mkdir -p aircc-ci-receipts
           ctest --test-dir build-aircc -R '^air_c23_' -E '^air_c23_(llvm_multilink|ias_llvm_bypass)$' --parallel 2 \

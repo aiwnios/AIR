@@ -4,6 +4,7 @@
 #pragma once
 #include "emitters/x86_64.h"
 #include "x64_abi_profile.h"
+#include "x64_reduce.h"
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_x64_div_roles.h>
 #  include <air/rules/rewrite_target.h>
@@ -414,7 +415,7 @@ enum { X64_MULTI_ADDRESS_LIMIT = 64 };
 
 typedef struct {
   unsigned *out, *tree, n, palette[2];
-  unsigned local, segmented, frames, vars;
+  unsigned local, segmented, frames, vars, simd;
 } X64Holes;
 
 typedef struct {
@@ -2018,7 +2019,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           v->op == AIR_VSET || v->op == AIR_PIN_SET || v->op == AIR_STORE ||
           v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
           v->op == AIR_BOUNDS_CHECK || v->op == AIR_RAW_ASM || v->op == AIR_X64_PAUSE ||
-          v->op == AIR_X64_V128_MOVNTDQ)
+          v->op == AIR_PREFETCH || v->op == AIR_X64_V128_MOVNTDQ)
         continue;
 
       /* A side-effect-only RMW has no result register or spill slot. */
@@ -2522,7 +2523,7 @@ static inline int x64_verify_allocation(const AirFunction *f,
       const AirValue *v = &f->v[i];
       if (v->op == AIR_NOP || v->op == AIR_IMM ||
           v->op == AIR_STORE || v->op == AIR_VSET || v->op == AIR_PIN_SET ||
-          v->op == AIR_RAW_ASM || v->op == AIR_X64_PAUSE ||
+          v->op == AIR_RAW_ASM || v->op == AIR_X64_PAUSE || v->op == AIR_PREFETCH ||
           v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
           v->op == AIR_V128_STORE || v->op == AIR_V128_BIN_MEM ||
           v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM ||
@@ -2668,6 +2669,74 @@ static inline void x64_vec_store(X64Stream *s, unsigned vb, unsigned reg,
   if (vb == 64u) x64_zmm_store(s, reg, base, disp);
   else if (vb == 32u) x64_ymm_store(s, reg, base, disp);
   else x64_movdqu_ldst(s, reg, base, disp, 1);
+}
+
+/* Fold into the two reserved SIMD temporaries. A spill reload can alias x,
+ * so read src into t first. A register-resident src may still be live. */
+static inline void x64_reduce(X64Stream *s, unsigned vb, unsigned src, unsigned dst,
+                              AirType elem, int is_xor) {
+  unsigned x = x64_xmm_tmp0, t = x64_xmm_tmp1;
+  unsigned op = is_xor ? 0xef : 0xd4; /* pxor or paddq */
+  if (!is_xor && elem == AIR_U32) {
+    /* REDUCE returns a full U64 sum. Pair zero-extended dwords before
+     * folding qwords so carries survive until the scalar consumer. */
+    if (vb == 64) {
+      x64_zmm_op_imm(s, 2, t, src, 1, 1, 1, 0x73, 32); /* vpsrlq */
+      x64_zmm_op_imm(s, 6, x, src, 1, 1, 1, 0x73, 32); /* vpsllq */
+      x64_zmm_op_imm(s, 2, x, x, 1, 1, 1, 0x73, 32);
+      x64_zmm_op(s, x, x, t, 1, 1, 1, op);
+    } else if (vb == 32) {
+      x64_ymm_op_imm(s, 2, t, src, 1, 0x73, 32);
+      x64_ymm_op_imm(s, 6, x, src, 1, 0x73, 32);
+      x64_ymm_op_imm(s, 2, x, x, 1, 0x73, 32);
+      x64_ymm_op(s, x, x, t, 1, op);
+    } else {
+      x64_pd_op_imm(s, 0x70, t, src, 0xb1); /* swap adjacent dwords */
+      x64_movapd(s, x, src);
+      x64_pshift_imm(s, 0x73, 2, t, 32);
+      x64_pshift_imm(s, 0x73, 2, x, 32);
+      x64_pd_op(s, op, x, t);
+    }
+    src = x;
+  }
+  if (vb == 64) {
+    /* AVX-512F vshufi32x4: exchange 256-bit halves, then adjacent
+     * 128-bit quarters. No DQ, VL or BW requirement. */
+    x64_zmm_op_imm(s, t, src, src, 1, 3, 0, 0x43, 0x4e);
+    x64_zmm_op(s, x, src, t, 1, 1, 1, op);
+    x64_zmm_op_imm(s, t, x, x, 1, 3, 0, 0x43, 0xb1);
+    x64_zmm_op(s, x, x, t, 1, 1, 1, op);
+    src = x;
+  } else if (vb == 32) {
+    x64_vex256_map(s, t, src, src, 1, 3);
+    x64_put(s, 0x46, 1); /* vperm2i128 */
+    x64_put(s, x64_modrm(t, src), 1);
+    x64_put(s, 0x01, 1);
+    x64_ymm_op(s, x, src, t, 1, op);
+    src = x;
+  }
+  x64_pd_op_imm(s, 0x70, t, src, 0x4e); /* swap qwords */
+  x64_pd_op(s, op, t, src);
+  unsigned width = air_svec_elem_bytes(elem);
+  if (is_xor && width < 8) {
+    x64_pd_op_imm(s, 0x70, x, t, 0xb1);
+    x64_pd_op(s, op, t, x);
+    for (unsigned step = 2; step >= width; step /= 2) {
+      if (vb == 32) {
+        x64_ymm_op_imm(s, 2, x, t, 1, 0x73, step * 8);
+      } else {
+        x64_movapd(s, x, t);
+        x64_pshift_imm(s, 0x73, 2, x, step * 8);
+      }
+      x64_pd_op(s, op, t, x);
+    }
+  }
+  x64_movq_f2i(s, dst, t, vb > 16);
+  /* Sign extension distributes over XOR, so extend just the final lane. */
+  if (is_xor && width < 8) {
+    if (air_int_signed(elem)) x64_sext(s, dst, dst, width);
+    else x64_zext(s, dst, dst, width);
+  }
 }
 
 /* Home changes scheduled for one value position: saves run before reloads. */
@@ -3903,6 +3972,24 @@ static inline int x64_is_zero_emit_node(const AirFunction *f,
          sp == X64_INDEX_ADDRESS || sp == X64_STRUCT_ADDRESS;
 }
 
+/* Absorb an unaligned, full-width RHS load into the very next lane op.
+ * Its only possible use is that RHS. Both the base and LHS are already in
+ * registers and no segment move may intervene. SSE2 memory ALU needs alignment. */
+static inline int x64_vec_mem_rhs(const AirFunction *f, const AirAllocation *a,
+                                  const AirBlock *b, unsigned i) {
+  const AirValue *m = f->v + i;
+  unsigned w = m->vec_bytes;
+  if (m->op != AIR_V128_LOAD || i + 1 >= b->end || m->aux || a->last[i] != i + 2 ||
+      !((w == 32 && (f->target_features & AIR_FEATURE_AVX2)) ||
+        (w == 64 && (f->target_features & AIR_FEATURE_AVX512F)))) return 0;
+  const AirValue *v = m + 1;
+  return v->op == AIR_V128_LANE_RR && v->b == i && v->a != i &&
+         v->vec_bytes == w && (v->imm == 4 || v->imm == 8) &&
+         (v->aux == AIR_LANE_ADD || v->aux == AIR_LANE_XOR) &&
+         !x64_is_zero_emit_node(f, a, i + 1) && !x64_has_seg_move_at(f, a, i + 1) &&
+         x64_reg_at(a, m->a, i) >= 0 && x64_reg_at(a, v->a, i + 1) >= 0;
+}
+
 /* Fold an immediately preceding (modulo zero-emit folded address/imm nodes)
  * single-use integer AIR_LOAD into an x86-64 register-memory ALU or CMP
  * instruction (OMR-style memory operand formation). Preserves exact fault
@@ -4308,7 +4395,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     /* Adjacent indexed accesses can share a materialized literal base.
      * Track the emitted offset, not IR adjacency: dead address nodes emit
      * nothing, but any intervening instruction invalidates the scratch. */
-    unsigned base_end = UINT_MAX;
+    unsigned base_end = UINT_MAX, vec_mem_at = UINT_MAX, vec_base = 0;
     uint64_t base_literal = 0;
     X64StoreLiteral store_literal = {.end=UINT_MAX};
     for (unsigned i = b->start; i < b->end; i++) {
@@ -5937,38 +6024,19 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_SVEC_REDUCE: {
-        /* Fixed YMM input from a typed VPlan. Leave the input live even
-         * when the scalar seed still needs it. A spill reload uses x. */
-        if (v->type != AIR_U64 || v->aux != AIR_LANE_ADD ||
-            (v->imm != AIR_U32 && v->imm != AIR_U64) ||
-            air_val_vec_bytes(f->v + v->a) != 32 || !(f->target_features & AIR_FEATURE_AVX2)) {
-          s->failed = 1;
-          break;
-        }
-        unsigned x = x64_xmm_tmp0, t = x64_xmm_tmp1;
-        unsigned src = x64_read_xmm(s, f, a, L, v->a, x);
-        if (v->imm == AIR_U32) {
-          /* Sum the two unsigned dwords in each qword without losing
-           * carries. The scalar consumer owns any final truncation. */
-          x64_ymm_op_imm(s, 2, t, src, 1, 0x73, 32); /* vpsrlq */
-          x64_ymm_op_imm(s, 6, x, src, 1, 0x73, 32); /* vpsllq */
-          x64_ymm_op_imm(s, 2, x, x, 1, 0x73, 32);
-          x64_ymm_op(s, x, x, t, 1, 0xd4);
-          src = x;
-        }
-        x64_vex256_map(s, t, src, src, 1, 3);
-        x64_put(s, 0x46, 1); /* vperm2i128, exchange halves */
-        x64_put(s, 0xc0u | ((t & 7u) << 3) | (src & 7u), 1);
-        x64_put(s, 0x01, 1);
-        x64_ymm_op(s, x, src, t, 1, 0xd4);
-        x64_ymm_op_imm(s, t, 0, x, 1, 0x70, 0x4e); /* swap qwords */
-        x64_ymm_op(s, x, x, t, 1, 0xd4);
+        if (!x64_can_reduce(f, v)) { s->failed = 1; break; }
+        unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-        x64_movq_f2i(s, dst, x, 1);
+        x64_reduce(s, f->v[v->a].vec_bytes, src, dst, (AirType)v->imm, v->aux == AIR_LANE_XOR);
         x64_store_result_gpr(s, a, L, i, dst);
         break;
       }
       case AIR_V128_LOAD: {
+        if (L->holes && L->holes->simd && x64_vec_mem_rhs(f, a, b, i)) {
+          vec_mem_at = i + 1;
+          vec_base = (unsigned)x64_reg_at(a, v->a, i);
+          break;
+        }
         unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
         unsigned addr=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
         unsigned vb=air_val_vec_bytes(v);
@@ -6003,6 +6071,20 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_V128_LANE_RR: {
         unsigned vb = air_val_vec_bytes(v);
+        if (i == vec_mem_at) {
+          unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
+          unsigned lhs = (unsigned)x64_reg_at(a, v->a, i);
+          unsigned op = v->aux == AIR_LANE_XOR ? 0xef : v->imm == 8 ? 0xd4 : 0xfe;
+          if (vb == 32) {
+            x64_ymm_op_mem(s, dst, lhs, vec_base, 1, op);
+          } else {
+            x64_evex512(s, dst, lhs, vec_base, 1, 1, op != 0xfe);
+            x64_put(s, op, 1);
+            x64_evex_mem_disp(s, dst, vec_base, 0);
+          }
+          x64_store_result_vec(s, a, L, i, vb, dst);
+          break;
+        }
         if (vb == 64u) {
           /* Pure AVX-512F EVEX.512 register-SSA lane op (zmm0..zmm15).
            * Uses vpandq/vporq/vpxorq/vpandnq (AVX-512F) rather than vandpd (AVX-512DQ). */
@@ -7023,6 +7105,17 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (c->ret_f64) x64_store_result_xmm(s, a, L, i, x64_ret_xmm(L, 0));
           else x64_store_result_gpr(s, a, L, i, x64_ret_gpr(L, 0));
         }
+        break;
+      }
+      case AIR_PREFETCH: {
+        /* Baseline x86-64 uses the same SSE cache hint for reads and writes.
+         * Encoding: 0F 18 /0..3 (NTA, T0, T1, T2), no architectural load. */
+        static const unsigned hint[4] = {0,3,2,1};
+        unsigned tag=hint[v->aux&3];
+        unsigned addr=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        x64_put_rex_opt(s,0,tag,0,addr);
+        x64_put(s,0x180fu,2);
+        x64_mem_disp(s,tag,addr,0);
         break;
       }
       case AIR_X64_PAUSE:

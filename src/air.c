@@ -162,17 +162,19 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     }
   if (relocs && (relocs->items || relocs->count))
     return air_compile_fail(error,"relocation output must be empty",0);
-  /* Portable length-agnostic scalable SIMD (`AIR_SVEC`): specialize to target
-   * width (AVX2 V256, SSE2 V128, NEON/Wasm MEM_V128, or VL=1 scalar) before
-   * downstream optimization and target codegen. */
-  /* The private VPlan re-entry can contain a REDUCE whose input already
-   * has a concrete width. The typed backend validates that exact form.
-   * All incoming portable SVEC still goes through specialization here. */
+  int typed = 0;
+  if (simd && vectorize)
+    for (unsigned i = 0; i < f->nvars; ++i)
+      typed |= f->vars[i].type == AIR_SVEC;
+  /* Portable input always specializes first. Private VPlan and retained
+   * REDUCE nodes re-enter with concrete widths checked by the typed backend. */
   if ((!simd || vectorize) && air_has_svec(f)) {
     AirFunction lowered;
-    if (!air_lower_svec_copy(target, f, &lowered))
+    if (!air_lower_svec_copy_mode(target, f, &lowered, typed))
       return air_compile_fail(error, "scalable SIMD legalization failed", 0);
-    int ok = compile_impl(target, &lowered, out, relocs, error, legalize, vectorize, 0, simd ? cross : NULL, simd);
+    if (typed && air_has_svec(&lowered)) vectorize = 0;
+    int ok = compile_impl(target, &lowered, out, relocs, error, legalize,
+                          vectorize, 0, simd ? cross : NULL, simd);
     if (ok) f->x64_frame_base_disp = lowered.x64_frame_base_disp;
     air_free_svec_copy(&lowered);
     return ok;
@@ -180,9 +182,6 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   if (simd && vectorize) {
     /* The trial's AirVars are private. Reserve bounded space once for all
      * selected plans; subsequent VPlan copies borrow this same array. */
-    int typed = 0;
-    for (unsigned i = 0; i < f->nvars; ++i)
-      typed |= f->vars[i].type == AIR_SVEC;
     if (!typed) {
       if (!f->loop_vectorize || f->nvars > AIR_MAX_VALUES - AIR_VP_TRIAL_SLOTS) return 0;
       AirVar *vars = realloc(f->vars, (f->nvars + AIR_VP_TRIAL_SLOTS) * sizeof *vars);

@@ -19,6 +19,7 @@
 
 #include "ir.h"
 #include "block_ir.h"
+#include "x64_reduce.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -233,7 +234,8 @@ static void air_free_svec_copy(AirFunction *f) {
 
 /* Lower every AIR_SVEC type/operation in `f` into a target-legalized copy `out`.
  * On failure, cleans up `out` and returns 0. */
-static int air_lower_svec_copy(AirTarget target, const AirFunction *f, AirFunction *out) {
+static int air_lower_svec_copy_mode(AirTarget target, const AirFunction *f, AirFunction *out,
+                                    int typed) {
   memset(out, 0, sizeof *out);
   if (!f || !f->v || !f->block || !f->nb) return 0;
 
@@ -307,13 +309,15 @@ static int air_lower_svec_copy(AirTarget target, const AirFunction *f, AirFuncti
   int need_scratch = 0;
   int is_rr_mode = (mode == AIR_SVEC_MODE_X64_V512 || mode == AIR_SVEC_MODE_X64_V256 ||
                     mode == AIR_SVEC_MODE_X64_V128 || mode == AIR_SVEC_MODE_A64_NEON);
+  int keep_folds = typed && target == AIR_TARGET_X64_SYSV && f->is_aot;
   if (is_rr_mode) {
     for (unsigned i = 0; i < f->nv; i++) {
       AirOp op = f->v[i].op;
       /* The shared scratch allocation must hold the maximum requirement
        * across the function, regardless of the ordering of operations. */
-      if (!need_scratch && (op == AIR_SVEC_REDUCE || op == AIR_SVEC_EXTRACT))
-        need_scratch = 1;
+      if (!need_scratch && (op == AIR_SVEC_EXTRACT || op == AIR_SVEC_REDUCE))
+        need_scratch = !(op == AIR_SVEC_REDUCE && keep_folds &&
+                         x64_can_reduce_width(f, &f->v[i], vbytes));
       if (op == AIR_SVEC_CMP_MASK) {
         AirType et = (AirType)f->v[i].imm;
         unsigned eb = air_svec_elem_bytes(et);
@@ -550,6 +554,12 @@ static int air_lower_svec_copy(AirTarget target, const AirFunction *f, AirFuncti
               goto fail_buf;
           }
         } else if (v->op == AIR_SVEC_REDUCE) {
+          if (keep_folds && x64_can_reduce_width(f, v, vbytes)) {
+            AirValue nv = *v;
+            nv.a = ma;
+            if (!svec_emit(&buf, nv, &map[i])) goto fail_buf;
+            continue;
+          }
           unsigned fa, st;
           if (!svec_emit(&buf, (AirValue){.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)scratch0_off,.line=ln}, &fa)) goto fail_buf;
           if (!svec_emit(&buf, (AirValue){.op=op_st,.type=vec_ty,.vec_bytes=vec_vb,.a=fa,.b=ma,.line=ln}, &st)) goto fail_buf;
@@ -738,4 +748,8 @@ fail:
   free(mem_val_off);
   air_free_svec_copy(out);
   return 0;
+}
+
+static inline int air_lower_svec_copy(AirTarget target, const AirFunction *f, AirFunction *out) {
+  return air_lower_svec_copy_mode(target, f, out, 0);
 }

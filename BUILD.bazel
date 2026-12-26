@@ -1404,6 +1404,7 @@ cc_test(
         ("call_affinity", ["$(rootpath :aircc)", "gcc"]),
         ("cross_alloc", ["$(rootpath :aircc)"]),
         ("cross_simd", ["$(rootpath :aircc)"]),
+        ("cross_sums", ["$(rootpath :aircc)"]),
         ("cross_ssa", ["$(rootpath :aircc)"]),
         ("global_regalloc_policy", ["$(rootpath :aircc)"]),
         ("graph_regalloc_diff", ["--aircc", "$(rootpath :aircc)", "--cc", "gcc"]),

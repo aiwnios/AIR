@@ -40,7 +40,8 @@ typedef enum {
   CIR_SWITCH, CIR_VECTOR_CMP, CIR_VECTOR_MOVEMASK, CIR_VECTOR_SHR_BYTES, CIR_X64_CRC32, CIR_GNU_SETJMP, CIR_GNU_LONGJMP, CIR_VECTOR_BITWISE, CIR_X64_BMI, CIR_VECTOR_MOVNTDQ, CIR_X64_PAUSE,
   /* Source __builtin_unreachable (UB on execution), not a genuine trap.
      Appended internal code; no existing opcode IDs or serialized formats change. */
-  CIR_SOURCE_UNREACHABLE
+  CIR_SOURCE_UNREACHABLE,
+  CIR_PREFETCH /* a=pointer; imm=(rw << 2) | locality; no result */
 } CirOp;
 
 

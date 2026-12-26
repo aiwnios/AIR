@@ -5,6 +5,7 @@
 #include "air/x64_abi_profile.h"
 #include "air/llvm_emit.h"
 #include "air/bytecode.h"
+#include "air/interpret.h"
 #include <stdlib.h>
 #include <assert.h>
 #include <stdio.h>
@@ -145,6 +146,10 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f f64 svec\nblock 0\n"
         "0 = arg svec 0 0 0 0 0\n1 = imm u64 0 0 0 0 0\n"
         "2 = svec_extract f64 0 1 0 0 %d\nret 2\n", (int)AIR_F64);
+    if (op == AIR_PREFETCH)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
+        "2 = prefetch u64 0 0 0 7 0\nret 1\n");
     if (op == AIR_X64_PAUSE)
       n = snprintf(text,sizeof text,"air 3\nfn f u64\nblock 0\n"
         "0 = imm u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
@@ -537,6 +542,40 @@ static void run_pause(AirTarget target,const AirMachineCode *code) {
 }
 #endif
 
+static void explicit_prefetch(void) {
+  const char *prefix = "air 3\nfn pf u64 u64\nblock 0\n"
+                       "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n";
+  const char *bad[] = {
+    "2 = prefetch u64 0 0 0 8 0\nret 1\n",
+    "2 = prefetch i64 0 0 0 7 0\nret 1\n",
+    "2 = prefetch u64 0 0 0 7 1\nret 1\n",
+    "2 = prefetch u64 0 1 0 7 0\nret 1\n",
+    "2 = prefetch u64 0 0 0 7 0\nret 2\n",
+    "2 = prefetch u64 0 0 0 7 0\n3 = add u64 1 2 0 0 0\nret 3\n",
+  };
+  char buf[512];
+  for (size_t i=0;i<sizeof bad/sizeof *bad;i++) {
+    snprintf(buf,sizeof buf,"%s%s",prefix,bad[i]);
+    assert(!air_text_parse(buf,strlen(buf),NULL));
+  }
+  snprintf(buf,sizeof buf,"%s2 = prefetch u64 0 0 0 7 0\nret 1\n",prefix);
+  AirTextProgram *p=air_text_parse(buf,strlen(buf),NULL);
+  assert(p);
+  const AirFunction *f=air_text_function(p);
+  assert(f->v[2].op==AIR_PREFETCH && f->v[2].aux==7);
+  uint64_t arg=0, result=89;
+  assert(air_interpret_scalar(f,&arg,1,100,&result)==AIR_INTERPRET_UNSUPPORTED);
+  assert(result==89);
+  AirBytecodeBuffer bc={0}; AirBytecodeError error={0};
+  assert(air_bytecode_encode(f,&bc,&error)==AIR_BYTECODE_UNSUPPORTED);
+  assert(!bc.bytes && !bc.size);
+  char *out=NULL; size_t len=0;
+  AirLlvmOptions opts={.fn_name="pf"};
+  const char *why=air_emit_llvm_fn_str(&out,&len,f,&opts,NULL);
+  assert(why && strstr(why,"prefetch") && !out && !len);
+  air_text_free(p);
+}
+
 static void explicit_x64_pause(void) {
   const char *text="air 3\nfn spin u64 u64\nblock 0\n"
     "0 = arg u64 0 0 0 0 0\n"
@@ -777,6 +816,7 @@ int main(void) {
   explicit_segments();
   explicit_atomic_exchange();
   explicit_x64_pause();
+  explicit_prefetch();
   relocs();
   diagnostics();
   risc_leaf_frames();

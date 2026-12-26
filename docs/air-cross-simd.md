@@ -31,12 +31,13 @@ scalar traces still report functions with a CIR source table.
   virtual slots for invariants and independent unrolled accumulators.
   Intra-chunk temporaries stay in the existing register recipe path.
   Up to 16 selected plans and four unrolled chunks per plan are supported.
-* The horizontal exit combines the unrolled values at full width. YMM
-  integer sums finish in registers. Other supported reductions store
-  one final vector for the existing scalar lane extractor. The
+* The horizontal exit combines the unrolled values at full width.
+  [Register folds](air-cross-folds.md) finish resident integer sums and
+  XOR in registers on SSE2, AVX2 and AVX-512F. The
   [project reduction follow-up](air-cross-reductions.md) covers the exact
   promotion, extension, access width and instruction-selection rules.
-  There is no accumulator stack traffic inside a successfully colored loop.
+  [Portable folds and vector load selection](air-cross-svec.md) covers
+  typed SVEC inputs and adjacent integer memory operands.
   Pressure and calls can still require real spills.
 * Unproven graphs keep their existing recipes. Examples include signed
   widening reductions, paired memory RMW, mixed memory consumers, masks, and

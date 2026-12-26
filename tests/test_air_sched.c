@@ -18,6 +18,7 @@
 #include "air/air.h"
 #include "air/block_ir.h"
 #include "air/block_sched.h"
+#include "air/block_aa.h"
 #include "air/x64_layout.h"
 
 #if defined(__linux__) && defined(__x86_64__)
@@ -230,6 +231,51 @@ static void test_hazards_and_memory_barriers(void) {
   assert(cell1 == 17 && cell2 == 17);
   assert(munmap((void *)fn_off, sz_off) == 0);
   assert(munmap((void *)fn_full, sz_full) == 0);
+#endif
+}
+
+/* A native prefetch has one address dependency, but cannot publish a
+ * pointer, kill alias facts, or fence ordinary architectural memory. */
+static void test_prefetch_effect(void) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-8},
+    {.op=AIR_PREFETCH,.type=AIR_U64,.a=0,.aux=3},
+    {.op=AIR_PREFETCH,.type=AIR_U64,.a=1,.aux=7},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=23},
+    {.op=AIR_STORE,.type=AIR_U64,.a=1,.b=4,.aux=8},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=1,.aux=8},
+    {.op=AIR_STORE,.type=AIR_U64,.a=0,.b=6,.aux=8},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=0,.aux=8},
+  };
+  AirBlock b={.start=0,.end=AIR_ARRAY_COUNT(v),.exit=AIR_RET,.result=8};
+  uint8_t abi[1]={0}, restrict_arg[1]={1};
+  AirFunction f={.v=v,.nv=AIR_ARRAY_COUNT(v),.block=&b,.nb=1,.argc=1,.param_f64=abi,.param_restrict=restrict_arg,
+                 .frame_size=8,.is_aot=1,.cir_frame_private=1};
+  assert(air_valid(&f));
+  assert(air_arity(AIR_PREFETCH)==1 && air_has_side_effect(AIR_PREFETCH));
+  assert(!air_value_memory_barrier(&f,&v[2]));
+  AirAaFacts facts={0};
+  assert(air_aa_facts_build(&f,&facts));
+  assert(facts.frame_no_escape && facts.value_root[0] &&
+         facts.root_clean[facts.value_root[0]-1]);
+  air_aa_facts_dispose(&facts);
+  const AirTarget targets[]={AIR_TARGET_X64_SYSV,AIR_TARGET_X64_WIN64,
+                            AIR_TARGET_AARCH64,AIR_TARGET_RV64};
+  for (unsigned i=0;i<AIR_ARRAY_COUNT(targets);++i) {
+    AirMachineCode mc={0};
+    assert(air_compile_copy(targets[i],&f,&mc));
+    air_machine_code_dispose(&mc);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  for (unsigned i=0;i<2;++i) {
+    size_t sz=0;
+    int64_t (*fn)(int64_t *)=(int64_t (*)(int64_t *))
+        compile_x64_exec(&f,i?AIR_SCHED_MODE_FULL:AIR_SCHED_MODE_OFF,&sz,NULL);
+    int64_t cell=0;
+    assert(fn(&cell)==23 && cell==23);
+    assert(!munmap((void *)fn,sz));
+  }
 #endif
 }
 
@@ -2202,6 +2248,7 @@ int main(void) {
   test_wide_call_across_window_boundaries();
   test_pressure_reduction_and_parity();
   test_hazards_and_memory_barriers();
+  test_prefetch_effect();
   test_cir_hazard_certificate();
   test_cir_hazard_certificate_win();
   test_affine_offset_wraparound();

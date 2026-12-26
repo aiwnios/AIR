@@ -227,6 +227,9 @@ typedef struct {
   int cond_invert;     /* 1 when then_blk is the false/fallthrough arm. */
   int is_search;       /* 1 for early-exit search loop. */
   int is_countdown;    /* 1 for post-tested `do { ... } while (--n)` pointer loop. */
+  int reverse_index;   /* Pre-tested --n followed by base[n]. */
+  int columns;         /* Four interleaved byte sums, count is in bytes. */
+  unsigned column_slot[4];
   int ptr_backward;    /* 1 for `*--p` backward pointer stride in countdown loop. */
   unsigned ptr_slot;   /* Pointer IV AirVar slot in countdown loop. */
   unsigned loop_exit;  /* Post-loop exit block (taken when countdown hits 0). */
@@ -3621,6 +3624,223 @@ static unsigned air_vp_typed_sum(const AirFunction *f, unsigned set, unsigned ac
   return src == load ? (full ? 8u : 4u) : 0;
 }
 
+/* Typed reduction trials only. Require block-local integer expressions and
+ * ordinary AirVars. In particular, even an unused trapping operation, store,
+ * volatile access or call would make skipping scalar prefixes observable. */
+static int air_vp_sum_ops(const AirFunction *f, unsigned blk, int header) {
+  const AirBlock *b = f->block + blk;
+  if (b->end - b->start > (header ? 24u : 256u)) return 0;
+  for (unsigned i = b->start; i < b->end; ++i) {
+    const AirValue *v = f->v + i;
+    if (v->symbol_kind || air_int_width(v->type) != 64) return 0;
+    switch (v->op) {
+    case AIR_IMM:
+      if (v->aux) return 0;
+      break;
+    case AIR_VGET: case AIR_VSET:
+      if (v->aux || v->imm >= f->nvars || f->vars[v->imm].type != v->type ||
+          (v->op == AIR_VSET && (header || v->a < b->start || v->a >= i))) return 0;
+      break;
+    case AIR_ICMP:
+      if (!header || v->a < b->start || v->a >= i || v->b < b->start || v->b >= i)
+        return 0;
+      break;
+    case AIR_ADD: case AIR_SUB: case AIR_MUL:
+      if (header || v->aux || v->a < b->start || v->a >= i || v->b < b->start || v->b >= i)
+        return 0;
+      break;
+    case AIR_LOAD: case AIR_ZEXT: case AIR_SEXT:
+      if (header || v->a < b->start || v->a >= i ||
+          (v->op == AIR_LOAD && (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v))))
+        return 0;
+      break;
+    default: return 0;
+    }
+  }
+  return 1;
+}
+
+static int air_vp_sum_update(const AirFunction *f, unsigned set, AirOp op, uint64_t step) {
+  const AirValue *s = f->v + set, *v = f->v + s->a;
+  return s->type == AIR_U64 && v->op == op && v->type == AIR_U64 &&
+         f->v[v->a].op == AIR_VGET && f->v[v->a].imm == s->imm &&
+         f->v[v->b].op == AIR_IMM && f->v[v->b].imm == step;
+}
+
+/* Return the exact set of byte offsets in a modulo-32 sum. Each subtree
+ * must be disjoint, including across terms of a single column. */
+static int air_vp_column_terms(const AirFunction *f, const AirVpPlan *p,
+                               unsigned id, unsigned update, unsigned *mask,
+                               unsigned depth) {
+  if (depth > 24) return 0;
+  const AirValue *v = f->v + id;
+  if (v->op == AIR_ADD)
+    return air_vp_column_terms(f, p, v->a, update, mask, depth + 1) &&
+           air_vp_column_terms(f, p, v->b, update, mask, depth + 1);
+  if (((v->op == AIR_ZEXT || v->op == AIR_SEXT) && v->aux == 4) ||
+      (v->op == AIR_ZEXT && v->aux == 1 && f->v[v->a].op == AIR_LOAD))
+    return air_vp_column_terms(f, p, v->a, update, mask, depth + 1);
+  if (v->op != AIR_LOAD || v->aux != 1 || v->type != AIR_U64) return 0;
+  const AirValue *addr = f->v + v->a;
+  if (addr->op != AIR_ADD || f->v[addr->a].op != AIR_VGET ||
+      f->v[addr->a].imm != p->ptr_slot || (addr->a > update) != p->ptr_backward ||
+      f->v[addr->b].op != AIR_IMM || f->v[addr->b].imm >= 16) return 0;
+  unsigned bit = 1u << f->v[addr->b].imm;
+  if (*mask & bit) return 0;
+  *mask |= bit;
+  return 1;
+}
+
+/* Four interleaved byte streams cover the whole group. Eight widened lanes
+ * preserve residue modulo four across every unroll and backedge. */
+static int air_vp_build_columns(const AirFunction *f, AirVpPlan *p, const unsigned *sets,
+                                unsigned load) {
+  /* The C frontend canonicalizes p -= 16 to p + (-16). */
+  p->ptr_backward = air_vp_sum_update(f, sets[0], AIR_SUB, 16) ||
+                    air_vp_sum_update(f, sets[0], AIR_ADD, UINT64_C(0) - 16);
+  unsigned ptr_set = sets[p->ptr_backward ? 0 : 4];
+  if (!p->ptr_backward && !air_vp_sum_update(f, ptr_set, AIR_ADD, 16)) return 0;
+  p->ptr_slot = f->v[ptr_set].imm;
+  unsigned covered = 0;
+  for (unsigned j = 0; j < 4; ++j) {
+    const AirValue *s = f->v + sets[j + p->ptr_backward];
+    int wrapped = 0;
+    const AirValue *add = f->v + air_vp_wrap32_core(f, s->a, &wrapped);
+    if (!wrapped || s->type != AIR_U64 || add->op != AIR_ADD ||
+        f->v[add->a].op != AIR_VGET || f->v[add->a].imm != s->imm) return 0;
+    unsigned mask = 0;
+    if (!air_vp_column_terms(f, p, add->b, ptr_set, &mask, 0) ||
+        (covered & mask) || !(mask & 15u)) return 0;
+    unsigned col = __builtin_ctz(mask);
+    if (mask != (0x1111u << col)) return 0;
+    p->column_slot[col] = s->imm;
+    covered |= mask;
+  }
+  if (covered != 0xffffu) return 0;
+  unsigned base = f->v[f->v[ptr_set].a].a;
+  unsigned ai = air_vp_add_access(p, f, NULL, 0, base, 1, 0, 0, 0, load);
+  if (ai == UINT_MAX) return 0;
+  p->nreds = p->needs_scratch = 1;
+  p->reds[0] = (AirVpRed){.acc_slot = p->column_slot[0], .width = 4, .lane = AIR_LANE_ADD};
+  return air_vp_emit_recipe(p, (AirVpRecipe){
+      .kind = AIR_VPR_REDUCE, .dst = {AIR_VPO_ACC, 0}, .lhs = {AIR_VPO_MEM, ai},
+      .width = 4, .src_width = 1, .lane = AIR_LANE_ADD}) && air_vp_check_legality(f, p);
+}
+
+/* One load per sum, no dependence through another accumulator, limit or
+ * address. Read-only streams may overlap. All recipes own the same VF. */
+static int air_vp_indexed_sums(const AirFunction *f, const AirAaFacts *facts, int have_aa,
+                               AirVpPlan *p, const unsigned *sets, const unsigned *loads,
+                               unsigned count, unsigned decrement) {
+  for (unsigned j = 0; j < count; ++j) {
+    unsigned set = sets[j], slot = f->v[set].imm, ld = loads[j];
+    unsigned width = (unsigned)f->v[ld].aux & 15u;
+    int sign = (f->v[ld].aux & 16) != 0;
+    if ((width != 1 && width != 2 && width != 4 && width != 8) ||
+        f->v[ld].aux != (int)(width + 16 * sign)) return 0;
+    const AirValue *addr = f->v + f->v[ld].a;
+    if (addr->op != AIR_ADD || f->v[addr->a].op != AIR_VGET ||
+        f->v[addr->a].type != AIR_U64 || !air_vp_cloneable(f, addr->a, p, 0)) return 0;
+    unsigned ix = addr->b;
+    if (f->v[ix].op == AIR_MUL && f->v[f->v[ix].b].op == AIR_IMM &&
+        f->v[f->v[ix].b].imm == width) ix = f->v[ix].a;
+    else if (width != 1) return 0;
+    if ((p->reverse_index && ix <= decrement) || f->v[ix].op != AIR_VGET || f->v[ix].imm != p->index)
+      return 0;
+
+    unsigned acc = UINT_MAX;
+    for (unsigned i = f->block[p->body].start; i < set; ++i)
+      if (f->v[i].op == AIR_VGET && f->v[i].imm == slot) acc = i;
+    if (acc == UINT_MAX) return 0;
+    unsigned sw = air_vp_typed_sum(f, set, acc, ld, width, sign);
+    if (!sw && !sign && (width == 4 || width == 8) &&
+        f->v[ld].type == AIR_U64 && f->v[set].type == AIR_U64) {
+      int wrapped = 0;
+      const AirValue *add = f->v + air_vp_wrap32_core(f, f->v[set].a, &wrapped);
+      if (wrapped != (width == 4) || add->op != AIR_ADD || add->a != acc ||
+          (wrapped ? air_vp_wrap32_core(f, add->b, NULL) : add->b) != ld) return 0;
+      sw = width;
+    }
+    if (!sw || (j && p->reds[0].width != sw)) return 0;
+    unsigned ai = air_vp_add_access(p, f, facts, have_aa, addr->a, width, sign, 0, 0, ld);
+    if (ai == UINT_MAX) return 0;
+    p->reds[j] = (AirVpRed){.acc_slot = slot, .width = sw, .lane = AIR_LANE_ADD,
+                             .is_signed = sign, .wrap32_sum = sw == 4};
+    ++p->nreds;
+    if (!air_vp_emit_recipe(p, (AirVpRecipe){
+          .kind = AIR_VPR_REDUCE, .dst = {AIR_VPO_ACC, j}, .lhs = {AIR_VPO_MEM, ai},
+          .width = sw, .src_width = width < sw ? width : 0,
+          .lane = AIR_LANE_ADD, .is_signed = sign})) return 0;
+  }
+  p->needs_scratch = 1;
+  return air_vp_check_legality(f, p);
+}
+
+static int air_vp_match_sums(const AirFunction *f, const AirVpCfg *cfg,
+                             const AirAaFacts *facts, int have_aa, unsigned head,
+                             AirVpPlan *p, int forward) {
+  const AirBlock *h = f->block + head;
+  unsigned rel;
+  int invert;
+  if (h->exit != AIR_JNZ || !h->target || h->target == head + 1 ||
+      !air_vp_sum_ops(f, head, 1) || !air_cv_relation(f, h->result, &rel, &invert) ||
+      invert) return 0;
+  const AirValue *cmp = f->v + rel, *idx = f->v + cmp->a, *limit = f->v + cmp->b;
+  if (idx->op != AIR_VGET || idx->type != AIR_U64) return 0;
+  unsigned body = h->target;
+  const AirBlock *b = f->block + body;
+  if (forward) {
+    if (cmp->aux != AIR_CC_ULT || limit->op != AIR_VGET || limit->type != AIR_U64 ||
+        p->has_start || p->has_if_conv || p->is_search || p->iv_narrow_sign ||
+        p->index != idx->imm || p->body != body || p->latch == body ||
+        p->nmembers != 3 || !air_vp_sum_ops(f, p->latch, 0)) return 0;
+    unsigned init = air_vec_find_set(f, p->pre, p->index);
+    if (init == UINT_MAX || f->v[init].op != AIR_IMM || f->v[init].imm ||
+        f->v[init].symbol_kind) return 0;
+    const AirBlock *l = f->block + p->latch;
+    for (unsigned i = l->start; i < l->end; ++i)
+      if (f->v[i].op == AIR_LOAD || (f->v[i].op == AIR_VSET &&
+          (f->v[i].imm != p->index || !air_vp_sum_update(f, i, AIR_ADD, 1)))) return 0;
+  } else {
+    unsigned preds[3];
+    int columns = cmp->aux == AIR_CC_UGE && limit->imm == 16;
+    if (limit->op != AIR_IMM || (!columns && !(cmp->aux == AIR_CC_UGT && !limit->imm)) ||
+        b->exit != AIR_JMP || b->target != head || !air_vp_cfg_pred_is1(cfg, body, head) ||
+        air_vp_cfg_preds(cfg, head, preds, 3) != 2) return 0;
+    unsigned pre = preds[0] == body ? preds[1] : preds[0];
+    if (pre == head || f->block[pre].exit != AIR_JMP || f->block[pre].target != head ||
+        !air_vp_cfg_dominates(cfg, f, pre, head)) return 0;
+    *p = (AirVpPlan){.fn = f, .head = head, .body = body, .latch = body, .pre = pre,
+                     .index = idx->imm, .columns = columns, .reverse_index = !columns};
+    if (!air_vp_cfg_natural_loop(cfg, f, head, body, p->members, &p->nmembers) ||
+        p->nmembers != 2) return 0;
+  }
+  /* Only the column plan bypasses the fixed-size scalar cost scratch. */
+  if ((!p->columns && b->end - b->start > AIR_CV_MAX_BODY) ||
+      !air_vp_sum_ops(f, body, 0)) return 0;
+  unsigned sets[6], loads[16], ns = 0, nl = 0;
+  for (unsigned i = b->start; i < b->end; ++i) {
+    const AirValue *v = f->v + i;
+    if (v->op == AIR_VSET) {
+      if (ns == 6 || (forward && v->imm == p->index)) return 0;
+      for (unsigned j = 0; j < ns; ++j)
+        if (f->v[sets[j]].imm == v->imm) return 0;
+      sets[ns++] = i;
+    } else if (v->op == AIR_LOAD) {
+      if (nl == 16) return 0;
+      loads[nl++] = i;
+    }
+  }
+  if (p->columns)
+    return ns == 6 && nl == 16 && f->v[sets[5]].imm == p->index &&
+           air_vp_sum_update(f, sets[5], AIR_SUB, 16) && air_vp_build_columns(f, p, sets, loads[0]);
+  if (nl < (forward ? 2u : 1u) || nl > AIR_VP_MAX_REDS || ns != nl + !forward) return 0;
+  if (!forward && (f->v[sets[0]].imm != p->index ||
+                   !air_vp_sum_update(f, sets[0], AIR_SUB, 1))) return 0;
+  return air_vp_indexed_sums(f, facts, have_aa, p, sets + !forward, loads, nl,
+                             forward ? 0 : sets[0]);
+}
+
 /* Build recipes for a straight-line loop body (multi-statement maps, fills,
  * mixed-width conversions, reductions, any/all masks, early-exit search). */
 static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
@@ -4347,6 +4567,10 @@ static int air_vp_select_vf_uf(AirVpPlan *p, const AirVpTargetModel *tm,
     for (unsigned ui = 0; ui < 3; ++ui) {
       unsigned uf = ufs[ui];
       if (uf > max_uf) continue;
+      /* Consume whole 16-byte groups with the eight-lane widening load.
+       * Bound the total number of loop-carried SIMD registers. */
+      if (p->columns && (vf != 8 || uf < 2)) continue;
+      if (p->nreds * uf > 4u) continue;
       if (single_iter_vec && uf != 1u) continue;
       unsigned step = vf * uf;
       unsigned est_vals = air_vp_estimate_values(p, vb, uf);
@@ -4380,6 +4604,7 @@ static int air_vp_select_vf_uf(AirVpPlan *p, const AirVpTargetModel *tm,
       unsigned min_trip = (break_iters > min_chunks ? break_iters : min_chunks) * step;
       if (!p->has_const_trip && min_trip < step * AIR_CV_MIN_CHUNKS)
         min_trip = step * AIR_CV_MIN_CHUNKS;
+      if (p->columns && min_trip < 64) min_trip = 64;
       if (single_iter_vec) min_trip = 2u;
 
       uint64_t N = p->has_const_trip ? p->const_trip : 256u;
@@ -4497,7 +4722,7 @@ static void air_vp_emit_guard(AirFunction *w, const AirFunction *f,
                               const AirVpPlan *p, unsigned *fail_out) {
   int forced = 0;
   unsigned n;
-  if (p->is_countdown) {
+  if (p->is_countdown || p->columns || p->reverse_index) {
     n = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = p->index});
     if (p->iv_narrow_sign == 2)
       n = air_vec_emit(w, (AirValue){.op = AIR_ZEXT, .type = AIR_U64, .a = n, .aux = 4});
@@ -4515,8 +4740,9 @@ static void air_vp_emit_guard(AirFunction *w, const AirFunction *f,
                                            .a = fail, .b = _c}); \
   } while (0)
 
-  if (p->is_countdown) {
-    uint64_t max_count = UINT64_MAX / p->max_width;
+  if (p->is_countdown || p->columns) {
+    unsigned stride = p->columns ? 1u : p->max_width;
+    uint64_t max_count = UINT64_MAX / stride;
     if (p->iv_narrow_sign == 1 && max_count > (uint64_t)INT32_MAX)
       max_count = (uint64_t)INT32_MAX;
     if (p->iv_narrow_sign == 2 && max_count > (uint64_t)UINT32_MAX)
@@ -4529,7 +4755,7 @@ static void air_vp_emit_guard(AirFunction *w, const AirFunction *f,
         .aux = AIR_CC_UGT}));
     unsigned ptr = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = p->ptr_slot});
     unsigned ext = air_vec_emit(w, (AirValue){.op = AIR_MUL, .type = AIR_U64, .a = n,
-        .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->max_width})});
+        .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = stride})});
     if (p->ptr_backward) {
       VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
           .a = ptr, .b = ext, .aux = AIR_CC_ULT}));
@@ -4789,7 +5015,9 @@ static int air_vp_resident_ok(const AirVpPlan *p) {
     if (r->kind == AIR_VPR_REDUCE) {
       const AirVpRed *rd = p->reds + r->dst.idx;
       if (rd->madd || rd->widen_sum || r->lhs.kind != AIR_VPO_MEM ||
-          (rd->lane != AIR_LANE_ADD && rd->lane != AIR_LANE_XOR))
+          (rd->lane == AIR_LANE_ADD ? !(rd->width == 8 ||
+                                       (rd->width == 4 && (rd->wrap32_sum || p->columns)))
+                                    : rd->lane != AIR_LANE_XOR))
         return 0;
     } else if (r->kind == AIR_VPR_FILL) {
       if (r->lhs.kind != AIR_VPO_BCAST || r->dst.kind != AIR_VPO_MEM) return 0;
@@ -5035,11 +5263,28 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
                                   const AirVpPlan *p, int resident) {
   unsigned i = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
                                           .imm = p->index});
+  /* A complete descending chunk owns [remaining-step, remaining).
+   * Addition modulo the lane width permits visiting those elements in
+   * ascending address order. Leave the low tail for the scalar header. */
+  unsigned ptr = UINT_MAX, next_ptr = UINT_MAX;
+  if (p->reverse_index || p->columns) {
+    unsigned step = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->step});
+    i = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = i, .b = step});
+    if (p->columns) {
+      ptr = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = p->ptr_slot});
+      next_ptr = air_vec_emit(w, (AirValue){.op = p->ptr_backward ? AIR_SUB : AIR_ADD,
+                                            .type = AIR_U64, .a = ptr, .b = step});
+    }
+  }
   /* Precompute scaled index i * (width * unroll_lanes) for every access stride. */
   unsigned ul = p->unroll_lanes ? p->unroll_lanes : 1u;
   unsigned idx_off[5] = {UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX};
   unsigned acc_ptr[AIR_VP_MAX_ACCESSES];
   for (unsigned a = 0; a < p->naccesses; ++a) {
+    if (p->columns) {
+      acc_ptr[a] = p->ptr_backward ? next_ptr : ptr;
+      continue;
+    }
     acc_ptr[a] = UINT_MAX;
     if (p->accesses[a].is_inv_vec || p->accesses[a].is_scalar_splat) continue;
     unsigned stride = p->accesses[a].width * ul;
@@ -5452,6 +5697,12 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
       }
     }
   }
+  if (p->reverse_index || p->columns) {
+    if (p->columns)
+      air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = next_ptr, .imm = p->ptr_slot});
+    air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = i, .imm = p->index});
+    return i;
+  }
   unsigned step = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
                                              .imm = p->step});
   unsigned next = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64,
@@ -5558,9 +5809,22 @@ static void air_vp_emit_fold_one_scalar(AirFunction *w, const AirVpPlan *p,
                              .imm = rd->acc_slot});
 }
 
-static int air_vp_ymm_fold(const AirVpPlan *p, const AirVpRed *rd) {
-  return p->vector_bytes == 32 && rd->lane == AIR_LANE_ADD &&
-         (rd->width == 8 || (rd->width == 4 && rd->wrap32_sum));
+/* Only the exit crosses from vector to scalar. Lane j and lane j+4
+ * contribute to the same seed. Never reduce across different columns. */
+static void air_vp_emit_columns(AirFunction *w, const AirVpPlan *p) {
+  for (unsigned j = 0; j < 4; ++j) {
+    unsigned slot = p->column_slot[j];
+    unsigned sum = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = slot});
+    for (unsigned k = j; k < 8; k += 4) {
+      unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+          .imm = (uint64_t)(p->scratch + 4 * (int64_t)k)});
+      unsigned val = air_vec_emit(w, (AirValue){.op = AIR_LOAD, .type = AIR_U64,
+                                                 .a = addr, .aux = 4});
+      sum = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = sum, .b = val});
+    }
+    sum = air_vec_emit(w, (AirValue){.op = AIR_ZEXT, .type = AIR_U64, .a = sum, .aux = 4});
+    air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = sum, .imm = slot});
+  }
 }
 
 static void air_vp_emit_fold(AirFunction *w, const AirVpPlan *p, int resident) {
@@ -5576,23 +5840,29 @@ static void air_vp_emit_fold(AirFunction *w, const AirVpPlan *p, int resident) {
         av = air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC,
             .vec_bytes = p->vector_bytes, .a = av, .b = next, .aux = rd->lane, .imm = rd->width});
       }
-      if (air_vp_ymm_fold(p, rd)) {
-        AirType type = rd->is_signed ? AIR_I64 : AIR_U64;
-        unsigned part = air_vec_emit(w, (AirValue){.op = AIR_SVEC_REDUCE, .type = AIR_U64,
-            .a = av, .aux = AIR_LANE_ADD, .imm = rd->width == 4 ? AIR_U32 : AIR_U64});
-        unsigned seed = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = type, .imm = rd->acc_slot});
-        unsigned sum = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = seed, .b = part});
-        if (rd->wrap32_sum)
-          sum = air_vec_emit(w, (AirValue){.op = rd->is_signed ? AIR_SEXT : AIR_ZEXT,
-                                           .type = type, .a = sum, .aux = 4});
-        air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = type, .a = sum, .imm = rd->acc_slot});
+      /* The column plan represents four independent modulo-32 partial sums,
+       * not one horizontal sum. Materialize only the final vector, then
+       * combine matching residue lanes into their own scalar seeds. */
+      if (p->columns) {
+        unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+            .imm = (uint64_t)(p->scratch + rd->scratch_off)});
+        air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
+            .vec_bytes = p->vector_bytes, .a = addr, .b = av});
+        air_vp_emit_columns(w, p);
         continue;
       }
-      unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
-          .imm = (uint64_t)(p->scratch + rd->scratch_off)});
-      air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
-          .vec_bytes = p->vector_bytes, .a = addr, .b = av});
-      air_vp_emit_fold_one_scalar(w, p, rd, 1);
+      AirType type = rd->is_signed ? AIR_I64 : AIR_U64;
+      AirType elem = rd->width == 8 ? AIR_U64 : rd->width == 4 ? AIR_U32 :
+                     rd->width == 2 ? AIR_U16 : AIR_U8;
+      unsigned part = air_vec_emit(w, (AirValue){.op = AIR_SVEC_REDUCE, .type = AIR_U64,
+          .a = av, .aux = rd->lane, .imm = elem});
+      unsigned seed = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = type, .imm = rd->acc_slot});
+      unsigned result = air_vec_emit(w, (AirValue){
+          .op = rd->lane == AIR_LANE_XOR ? AIR_XOR : AIR_ADD, .type = AIR_U64, .a = seed, .b = part});
+      if (rd->wrap32_sum)
+        result = air_vec_emit(w, (AirValue){.op = rd->is_signed ? AIR_SEXT : AIR_ZEXT,
+                                            .type = type, .a = result, .aux = 4});
+      air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = type, .a = result, .imm = rd->acc_slot});
       continue;
     }
     int aligned_mem_ops = (rd->lane == AIR_LANE_MIN_S || rd->lane == AIR_LANE_MAX_S) &&
@@ -5778,7 +6048,15 @@ static int air_vp_emit_vec_blocks(AirFunction *w, const AirFunction *f,
   } else {
     unsigned next = air_vp_emit_chunk(w, f, p, resident);
     if (next == UINT_MAX) return 0;
-    if (p->has_const_trip && p->const_trip == p->step) {
+    if (p->reverse_index || p->columns) {
+      unsigned more = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+          .a = next, .aux = AIR_CC_UGE,
+          .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->step})});
+      w->block[w->nb++] = (AirBlock){start, w->nv, more, vec, AIR_JNZ, 0};
+      start = w->nv;
+      air_vp_emit_fold(w, p, resident);
+      w->block[w->nb++] = (AirBlock){start, w->nv, 0, scalar_header, AIR_JMP, 0};
+    } else if (p->has_const_trip && p->const_trip == p->step) {
       /* Exact single vector execution: no backedge loop needed! */
       unsigned after = p->nreds ? (w->nb + 1) : scalar_header;
       if (!p->nreds && p->append_mode) {
@@ -6045,6 +6323,9 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
       const char *shape = p->is_countdown ? "countdown" :
                           p->is_search ? "search" :
                           p->has_if_conv ? "ifconv" :
+                          p->columns ? (p->ptr_backward ? "reverse-columns" : "columns") :
+                          p->reverse_index ? "reverse-reduce" :
+                          p->nreds > 1 ? "multi-reduce" :
                           p->nreds ? "reduce" :
                           (p->nrecipes==1&&(p->recipes[0].lane==AIR_LANE_PAIR_ADD64||p->recipes[0].lane==AIR_LANE_PAIR_MUL32)) ? "paired-reduce" :
                           (p->max_width != p->min_width) ? "mixed" :
@@ -6141,7 +6422,8 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
     AirVpPlan p = {0};
     int prebuilt = 0;
     if (!air_vp_match_cfg(f, &cfg, h, &p)) {
-      if (air_vp_match_countdown(f, &cfg, &aa_facts, have_aa, h, &p)) {
+      if (air_vp_match_countdown(f, &cfg, &aa_facts, have_aa, h, &p) ||
+          (trial && air_vp_match_sums(f, &cfg, &aa_facts, have_aa, h, &p, 0))) {
         prebuilt = 1;
       } else {
         if (trace_rej) {
@@ -6173,6 +6455,13 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
     }
     p.sse2_const_mul = tm.is_x64 && !tm.has_mul32;
     int ok = prebuilt;
+    if (trial && !ok && !p.has_if_conv && !p.is_search) {
+      AirVpPlan sums = p;
+      if (air_vp_match_sums(f, &cfg, &aa_facts, have_aa, h, &sums, 1)) {
+        p = sums;
+        ok = 1;
+      }
+    }
     if(!ok&&(f->loop_vectorize&2u)&&tm.is_x64&&(tm.features&AIR_CPU_SSE2)){
       AirVpPlan pair=p;
       if(air_vp_build_pair(f,&aa_facts,have_aa,&pair)){p=pair;ok=1;}
@@ -6186,7 +6475,9 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
                 h, f->nb, f->nv, f->block[p.body].end - f->block[p.body].start);
       continue;
     }
-    p.scalar_iter_cost = air_vp_estimate_scalar_cost(f, &p, &tm);
+    /* Column VF and trip count use bytes, one load and add per byte. */
+    p.scalar_iter_cost = p.columns ? tm.sc_load + tm.sc_alu
+                                   : air_vp_estimate_scalar_cost(f, &p, &tm);
     if (!air_vp_select_vf_uf(&p, &tm, policy, rem_func_budget)) {
       if (trace_rej)
         fprintf(stderr, "AIR_CV_REJECT reason=cost_or_budget head=%u nb=%u nv=%u recipes=%u\n",
@@ -6219,17 +6510,19 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
   int resident = trial && air_vp_resident_ok(&best);
   /* The legacy memory fold cannot implement a typed widening load or
    * restore a signed accumulator. Never send these recipes to it. */
+  if (!resident && (best.columns || best.reverse_index || best.nreds > 1)) return 0;
   if (!resident && best.nreds &&
       (best.recipes[0].src_width || (best.reds[0].wrap32_sum && best.reds[0].is_signed)))
     return 0;
   if (resident) {
-    best.scratch_bytes = 0;
-    for (unsigned i = 0; i < best.nreds; ++i) {
-      best.reds[i].scratch_off = best.scratch_bytes;
-      if (!air_vp_ymm_fold(&best, best.reds + i))
-        best.scratch_bytes += best.vector_bytes;
+    /* Ordinary resident folds need no frame. The four-column fold alone
+     * needs one final 32-byte store; its independent seeds must not alias
+     * the existing scalar frame or be collapsed into a horizontal sum. */
+    best.scratch_bytes = best.columns ? best.vector_bytes : 0;
+    if (best.columns) {
+      best.reds[0].scratch_off = 0;
+      best.scratch = -(int64_t)(f->frame_size + (int)best.scratch_bytes);
     }
-    best.scratch = -(int64_t)(f->frame_size + (int)best.scratch_bytes);
   }
   return air_vp_execute(f, w, &best, resident, trial);
 }

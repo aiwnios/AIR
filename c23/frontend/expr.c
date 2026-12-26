@@ -1942,21 +1942,21 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
         if(!strcmp(s,"prefetch")){
             p_expect(p,"(");Expr *address=p_value(p_assignment(p));
             if(!ptr(address->type)&&!nullvalue(address))fe_error(address->loc,"prefetch address must be a pointer");
-            unsigned locality=3;
+            unsigned rw=0,locality=3;
             for(unsigned arg=1;arg<=2&&p_accept(p,",");arg++){
                 Expr *option=p_assignment(p);
                 if(!fe_is_integer(option->type)||!p_is_ice(option))
                     fe_error(option->loc,"prefetch control argument must be an integer constant");
                 uint64_t value=p_const(p,option);
                 if(value>(arg==1?1u:3u))fe_error(option->loc,"prefetch control argument is out of range");
-                if(arg==2)locality=(unsigned)value;
+                if(arg==1)rw=(unsigned)value;else locality=(unsigned)value;
             }
             p_expect(p,")");
             if(ptr(address->type)&&address->type->base->address_space)
                 fe_error(t.loc,"prefetch in an x86 named address space is unsupported");
             Type *v=fe_basic(TY_VOID,0);
             Expr *e=mk(X_PREFETCH,v,t.loc,p_convert(address,fe_ptr(v)),NULL);
-            e->integer=locality;return e;
+            e->integer=(rw<<2)|locality;return e;
         }
         return bit_intrinsic(p,t,s);
     case 'r':

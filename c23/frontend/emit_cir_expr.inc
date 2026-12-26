@@ -813,17 +813,11 @@ static CV cexpr(CL *c,const Expr *e){
   case X_X64_PAUSE:
     ci(c,(CirInst){.op=CIR_X64_PAUSE,.loc=l});
     return 0;
-  case X_PREFETCH:{
-    /* Baseline x86-64 uses the same SSE hint for read/write, like GCC
-       without optional PREFETCHW. The hint has no architectural memory
-       output and must never turn into a load of the requested address. */
-    static const char *text[]={"prefetchnta (%0)","prefetcht2 (%0)","prefetcht1 (%0)","prefetcht0 (%0)"};
-    CirAsm *a=fe_alloc(sizeof(*a));
-    CirAsmOperand *op=fe_alloc(sizeof(*op));
-    *op=(CirAsmOperand){.constraint="r",.type=cir_type(e->a->type),.value=cexpr(c,e->a)};
-    *a=(CirAsm){.text=text[e->integer],.extended=true,.is_volatile=true,.ops=op,.nops=1,.serial=++*c->asmserial};
-    ci(c,(CirInst){.op=CIR_ASM,.asm_data=a,.loc=l});return 0;
-  }
+  case X_PREFETCH:
+    /* Preserve the address evaluation, but model the instruction itself as a
+       non-faulting hint, not an opaque inline-assembly statement. */
+    a=cexpr(c,e->a);
+    ci(c,(CirInst){.op=CIR_PREFETCH,.a=a,.imm=e->integer,.loc=l});return 0;
   case X_CLEAR_PADDING:return cclear_padding(c,e);
   case X_MEM_BUILTIN:return cmemory_builtin(c,e);
   case X_OVERFLOW:{
