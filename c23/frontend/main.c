@@ -178,7 +178,7 @@ int main(int argc,char **argv) {
   int block_provenance=0; /* unset: dispatch-only at -O3 */
   bool inner_mem2reg=false;
   bool graph_labels=false;
-  int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1;
+  int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_snapshots=-1,cross_direct_exports=-1;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   int air_cfg_cleanup=-1; /* Tier default; explicit on/off overrides the final -O. */
   int indirect_mem2reg=0, indirect_ssa=0, label_sched=0, label_combine=0, indirect_sccp=0, indirect_gvn=0;
@@ -1089,6 +1089,9 @@ int main(int argc,char **argv) {
       native_cross_option(cross_simd,aggressive));
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_LOOP_LOANS,
       native_cross_x64&&native_cross_option(cross_loop_loans,aggressive));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SNAPSHOTS,cross_snapshots>0);
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_DIRECT_EXPORTS,
+      native_cross_x64&&cross_direct_exports>0);
   }
   /* A custom RISC profile may move arguments or saved registers into the
      jump scratch or across the epilogue. Leave those tail calls alone. */

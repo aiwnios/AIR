@@ -71,16 +71,29 @@ def main():
         run('gcc', '-O2', 'unit.c', 'main.c', '-o', 'oracle')
         ref = run('./oracle').stdout
         for level in ('-O2', '-O3'):
-            for mode in ('0', '1'):
+            prior = None
+            for mode, snapshot in (('0', None), ('1', None), ('1', False), ('1', True)):
                 env = dict(os.environ, AIR_CROSS_SSA_TRACE='1')
                 flags = ['--air-cross-ssa', '--air-cross-alloc' if mode == '1' else '--no-air-cross-alloc']
+                if snapshot is not None:
+                    flags.append(('--air-' if snapshot else '--no-air-') + 'cross-snapshots')
                 result = run(cc, level, *flags, '-c', 'unit.c', '-o', 'unit.o', env=env)
                 if mode == '1':
                     used = re.findall(rb'cross-alloc graph[0-9]+ allocated=1 .*residents=[1-9]\d* '
                                       rb'merged=[1-9]\d* stack=[1-9]\d*', result.stderr)
                     assert len(used) == count, result.stderr
+                    if snapshot is None:
+                        prior = (root / 'unit.o').read_bytes()
+                    elif not snapshot:
+                        assert prior == (root / 'unit.o').read_bytes()
+                    else:
+                        # This SCC need not contain duplicate reads. The direct
+                        # AIR fixture pins positive reuse; test plan admission here.
+                        assert re.search(rb'cross-snapshot x64 .*reads=[1-9]\d*',result.stderr),result.stderr
+                if not snapshot:
+                    assert b'cross-snapshot ' not in result.stderr
                 run('gcc', '-no-pie', 'unit.o', 'main.c', '-o', 'test')
-                assert run('./test').stdout == ref, (level, mode)
+                assert run('./test').stdout == ref, (level, mode, snapshot)
             for mode in ('0', '1'):
                 flags = ['--air-cross-ssa', '--air-cross-alloc' if mode == '1' else '--no-air-cross-alloc']
                 run(cc, level, *flags, '-fprofile-generate=graph.prof', '-c', 'unit.c',
@@ -96,10 +109,11 @@ def main():
         for key in keys: clean.pop(key,None)
         legacy_on=dict(clean, **{k:'1' for k in keys})
         legacy_off=dict(clean, **{k:'0' for k in keys})
-        def policy(label, flags, env, allocated, crossed):
+        def policy(label, flags, env, allocated, crossed, snapshots=False):
             log=run(cc,*flags,'-c','unit.c','-o',label+'.o',env=env).stderr
             assert bool(re.search(rb'cross graph[0-9]+ applied=',log)) == crossed, log
             assert bool(re.search(rb'cross-alloc graph[0-9]+ allocated=1 ',log)) == allocated, log
+            assert bool(re.search(rb'cross-snapshot x64 .*reads=[1-9]\d*',log)) == snapshots,log
             run('gcc','-no-pie',label+'.o','main.c','-o','test')
             assert run('./test').stdout==ref, (label,flags)
             return (root/(label+'.o')).read_bytes()
@@ -107,9 +121,12 @@ def main():
         assert ordinary==policy('ordinary-legacy-on',['-O3'],legacy_on,False,False)
         assert ordinary==policy('explicit-off',['-O3','--no-air-cross-ssa'],legacy_on,False,False)
         assert ordinary==policy('last-tier',['-O3-aggressive','-O3'],clean,False,False)
+        assert ordinary==policy('snapshots-alone',['-O3','--air-cross-snapshots'],clean,False,False)
         agg=policy('agg',['-O3-aggressive'],clean,True,True)
         assert agg==policy('agg-legacy-off',['-O3-aggressive'],legacy_off,True,True)
         assert agg==policy('alias',['--air-tier3'],clean,True,True)
+        policy('aggressive-snapshots',['-O3-aggressive','--air-cross-snapshots'],clean,True,True,True)
+        assert agg==policy('aggressive-snapshots-off',['-O3-aggressive','--air-cross-snapshots','--no-air-cross-snapshots'],clean,True,True)
         assert agg==policy('cli-on',['-O3-aggressive','--air-cross-ssa','--air-cross-alloc',
             '--air-cross-simd','--air-cross-loop-loans'],legacy_off,True,True)
         policy('alloc-off',['--air-tier3','--no-air-cross-alloc'],legacy_on,False,True)

@@ -208,7 +208,7 @@ static uint64_t dag_result(const AirFunction *f, uint64_t x) {
 
 /* Random forward CFGs with live and dead stores, data-dependent paths,
  * constant predicates, repeated switch targets and conflicting joins. */
-static void random_dag(void) {
+static void random_dag(int direct) {
   enum { MAX = 120 };
   AirBlock b[MAX];
   AirValue v[MAX * 8];
@@ -224,6 +224,7 @@ static void random_dag(void) {
                    .vars = slots,
                    .nvars = 4,
                    .argc = 1,
+                   .is_aot = direct,
                    .switches = sw,
                    .switch_cases = cases};
   for (unsigned k = 0; k < n; k++) {
@@ -250,7 +251,7 @@ static void random_dag(void) {
         b[k].exit = AIR_RET;
         b[k].result = start + 2;
       } else {
-        unsigned dst = rnd() % 4;
+        unsigned dst = rnd() % (direct ? 3 : 4);
         v[m++] = V(VSET, start + 1 + rnd() % 2, 0, dst);
         slots[dst].uses++;
         v[m++] = V(ARG, 0, 0, 0);
@@ -282,6 +283,10 @@ static void random_dag(void) {
   AirCrossSource sources[4];
   for (unsigned a = 0; a < 4; a++)
     sources[a] = (AirCrossSource){a + 1, a + 1, AIR_U64, 1, 64, 1};
+  if (direct) {
+    sources[3].local = 0; /* Exactly one dominating initialization. */
+    sources[0].local = 0; /* Intentionally false export hint, often multiwriter. */
+  }
   AirCrossRequest r = {.source = sources, .count = 4, .gvn = 1, .pre = 1};
   AirCross cross = {0};
   AirCrossLower l = {0};
@@ -290,6 +295,13 @@ static void random_dag(void) {
     assert(expected[i] == dag_result(&l.out, i));
   air_cross_dispose(&l);
   air_cross_free(&cross);
+  if (direct) {
+    r = (AirCrossRequest){.source=sources,.count=4,.gvn=1,.pre=1,.use_direct_exports=1};
+    assert(air_cross_build(&cross,&f,&r)&&air_cross_lower(&cross,&l));
+    if (slots[3].uses>1) assert(cross.direct[3] == 8 && r.direct_exports);
+    for (unsigned i=0;i<8;i++) assert(expected[i] == dag_result(&l.out,i));
+    air_cross_dispose(&l);air_cross_free(&cross);
+  }
   air_gvn_existing_slots(&f);
   assert(air_sccp(&f).blocks && air_valid(&f));
   for (unsigned x = 0; x < 8; x++)
@@ -707,6 +719,94 @@ static void cross_loop(void) {
   air_cross_free(&x);
 }
 
+/* Immutable export metadata is only an admission hint. A single exact
+ * dominating writer can bypass mutable dataflow; a falsely marked export
+ * with two writers must still produce an ordinary join phi. */
+static void direct_exports(void) {
+  AirValue v[] = {V(ARG,0,0,0),V(VSET,0,0,0),
+    V(VGET,0,0,0),V(IMM,0,0,7),V(ADD,2,3,0),V(VSET,4,0,1),
+    V(VGET,0,0,0),V(IMM,0,0,11),V(ADD,6,7,0),V(VSET,8,0,1),
+    V(VGET,0,0,1),V(VGET,0,0,0),V(ADD,10,11,0)};
+  AirBlock b[] = {{.end=2,.exit=AIR_JNZ,.result=0,.target=2},
+    {.start=2,.end=6,.exit=AIR_JMP,.target=3},
+    {.start=6,.end=10,.exit=AIR_NEXT},
+    {.start=10,.end=13,.exit=AIR_RET,.result=12}};
+  AirVar slots[]={{AIR_U64,4},{AIR_U64,3}};
+  AirCrossSource source[]={{1,42,AIR_U64,0,64,1},{2,43,AIR_U64,0,64,1}};
+  AirFunction f={.v=v,.nv=13,.block=b,.nb=4,.vars=slots,.nvars=2,
+                 .argc=1,.is_aot=1};
+  unsigned old_steps=0;
+  for (unsigned mode=0;mode<3;++mode) {
+    f.is_aot=mode!=2;
+    AirCrossRequest r={.source=source,.count=2,.gvn=1,.pre=1,.use_direct_exports=mode!=0};
+    AirCross x={0};AirCrossLower l={0};
+    assert(air_cross_build(&x,&f,&r)&&r.phis==1);
+    if (!mode) old_steps=r.placement_steps;
+    assert(r.direct_exports==(mode==1)&&r.direct_reads==(mode==1?3:0));
+    assert(r.direct_rejected==(mode==1));
+    if (mode==1) {
+      assert(x.direct[0]==2&&!x.direct[1]&&r.placement_steps<old_steps);
+      assert(x.value[3].root==1&&x.value[7].root==1&&x.value[12].root==1);
+      assert(air_cross_origin(&x,3)==source&&air_cross_origin(&x,11)==source+1);
+    } else assert(!x.direct && r.placement_steps==old_steps);
+    assert(air_cross_lower(&x,&l));
+    for (unsigned i=0;i<32;++i) assert(interpret(&l.out,i)==2*i+(i?11:7));
+    air_cross_dispose(&l);air_cross_free(&x);
+  }
+  /* A chain with only an immutable export avoids frontier construction
+   * entirely, even where empty joins remain in the graph. */
+  AirValue one[]={V(ARG,0,0,0),V(VSET,0,0,0),V(VGET,0,0,0),V(VGET,0,0,0),V(ADD,2,3,0)};
+  AirBlock diamond[]={{.end=2,.exit=AIR_JNZ,.result=0,.target=2},
+    {.start=2,.end=2,.exit=AIR_JMP,.target=3},
+    {.start=2,.end=2,.exit=AIR_NEXT},
+    {.start=2,.end=5,.exit=AIR_RET,.result=4}};
+  f=(AirFunction){.v=one,.nv=5,.block=diamond,.nb=4,.vars=slots,.nvars=1,.argc=1,.is_aot=1};
+  for(unsigned mode=0;mode<2;++mode){
+    AirCrossRequest r={.source=source,.count=1,.use_direct_exports=mode};
+    AirCross x={0};AirCrossLower l={0};
+    assert(air_cross_build(&x,&f,&r)&&!r.phis);
+    if(!mode) old_steps=r.placement_steps;
+    else assert(r.direct_exports==1&&r.direct_reads==2&&!r.placement_steps&&old_steps);
+    assert(air_cross_lower(&x,&l));for(unsigned i=0;i<32;++i)assert(interpret(&l.out,i)==2*i);
+    air_cross_dispose(&l);air_cross_free(&x);
+  }
+  /* Source-marked local, one writer, no fast path. */
+  source[0].local=1; AirCrossRequest r={.source=source,.count=1,.use_direct_exports=1};
+  AirCross x={0};assert(air_cross_build(&x,&f,&r)&&!r.direct_exports&&r.promoted==1);
+  air_cross_free(&x);source[0].local=0;
+  /* A read before its only writer, and a writer on only one arm of a
+   * diamond, cannot prove a reaching definition. Both must fail normal
+   * SSA construction as well; the fast path never invents a zero. */
+  AirValue before[]={V(ARG,0,0,0),V(VGET,0,0,0),V(VSET,0,0,0)};
+  AirBlock only={.end=3,.exit=AIR_RET,.result=1};
+  AirValue skipped[]={V(ARG,0,0,0),V(IMM,0,0,99),V(VSET,1,0,0),V(VGET,0,0,0)};
+  AirBlock skip[]={{.end=1,.exit=AIR_JNZ,.result=0,.target=2},
+    {.start=1,.end=3,.exit=AIR_NEXT},{.start=3,.end=4,.exit=AIR_RET,.result=3}};
+  for(unsigned bad=0;bad<2;++bad)for(unsigned mode=0;mode<2;++mode){
+    f=(AirFunction){.v=bad?skipped:before,.nv=bad?4:3,.block=bad?skip:&only,
+                     .nb=bad?3:1,.vars=slots,.nvars=1,.argc=1,.is_aot=1};
+    r=(AirCrossRequest){.source=source,.count=1,.use_direct_exports=mode};
+    assert(air_valid(&f)&&!air_cross_build(&x,&f,&r));
+    assert(!r.direct_exports&&r.direct_rejected==mode);air_cross_free(&x);
+  }
+  /* A static single writer executes each loop iteration. Its value is
+   * current for all dominated reads; the mutable induction variable still
+   * needs a backedge phi. */
+  AirValue lv[]={V(ARG,0,0,0),V(VSET,0,0,0),V(VGET,0,0,0),V(IMM,0,0,1),V(ADD,2,3,0),V(VSET,4,0,1),
+    V(VGET,0,0,1),V(VGET,0,0,1),V(IMM,0,0,2),V(SUB,7,8,0),V(VSET,9,0,0)};
+  AirBlock lb[]={{.end=2,.exit=AIR_NEXT},{.start=2,.end=6,.exit=AIR_JNZ,.result=2,.target=3},
+    {.start=6,.end=7,.exit=AIR_RET,.result=6},{.start=7,.end=11,.exit=AIR_JMP,.target=1}};
+  source[0].local=1;
+  f=(AirFunction){.v=lv,.nv=11,.block=lb,.nb=4,.vars=slots,.nvars=2,.argc=1,.is_aot=1};
+  for(unsigned mode=0;mode<2;++mode){
+    r=(AirCrossRequest){.source=source,.count=2,.use_direct_exports=mode};
+    AirCrossLower l={0};assert(air_cross_build(&x,&f,&r)&&r.phis==1);
+    assert(r.direct_exports==mode&&r.direct_reads==2*mode);
+    assert(air_cross_lower(&x,&l));for(unsigned i=0;i<32;++i)assert(interpret(&l.out,i)==1);
+    air_cross_dispose(&l);air_cross_free(&x);
+  }
+}
+
 static void cross_expressions(void) {
   /* No virtual slots at all. The add is available in one predecessor,
    * and the xor in the entry dominates the repeated xor at the join. */
@@ -768,6 +868,7 @@ static void cross_dead_pre(void) {
 
 int main(void) {
   cross_loop();
+  direct_exports();
   cross_expressions();
   cross_dead_pre();
   select_wide(0);
@@ -792,7 +893,9 @@ int main(void) {
   for (unsigned i = 0; i < 500; i++)
     random_program();
   for (unsigned i = 0; i < 250; i++)
-    random_dag();
+    random_dag(0);
+  for (unsigned i = 0; i < 250; i++)
+    random_dag(1);
   boundary();
   memory();
   motion();

@@ -29,6 +29,8 @@ typedef struct {
   int allocate, allocated;
   unsigned trivial, ranges, residents, merged, stack, copies;
   unsigned hole_local, hole_segments, hole_frames, hole_vars;
+  int use_direct_exports;
+  unsigned direct_exports, direct_reads, direct_rejected, placement_steps;
 } AirCrossRequest;
 
 /* Private SysV experiment. A NULL request retains the normal small-function

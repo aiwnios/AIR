@@ -123,11 +123,16 @@ with tempfile.TemporaryDirectory() as work:
             (GCC, [], False),
             (CC, ['--target=aarch64-linux-gnu','--air-cross-ssa','--no-air-cross-alloc','--air-cross-simd'], False),
             (CC, ['--target=aarch64-linux-gnu','--air-cross-ssa','--air-cross-alloc','--air-cross-simd'], True),
+            (CC, ['--target=aarch64-linux-gnu','--air-cross-ssa','--air-cross-alloc','--air-cross-simd','--air-cross-snapshots'],True),
         ]:
             log = run(compiler, level, *opts, '-c', 'kernels.c', '-o', 'unit.o').stderr
             if enabled:
                 assert re.search(r'cross-a64 .*resident_phis=[1-9]', log), log
                 assert re.search(r'cross-a64 .*fp=[1-9]', log), log
+                if '--air-cross-snapshots' in opts:
+                    assert re.search(r'cross-snapshot a64 .*reused=[1-9]\d*',log),log
+                else:
+                    assert 'cross-snapshot ' not in log
             else:
                 assert 'cross-a64' not in log
             run(GCC, '-static', 'main.o', 'smash.o', 'generated.o', 'unit.o', '-o', 'check')
@@ -137,16 +142,19 @@ with tempfile.TemporaryDirectory() as work:
     for key in ('AIR_CROSS_SSA','AIR_CROSS_SSA_ALLOC','AIR_CROSS_SSA_SIMD','AIR_CROSS_SSA_LOOP_LOANS'):
         clean.pop(key,None)
     off=dict(clean,AIR_CROSS_SSA='0',AIR_CROSS_SSA_ALLOC='0',AIR_CROSS_SSA_SIMD='0')
-    def policy(label,opts,mode,expected):
+    def policy(label,opts,mode,expected,snapshots=False):
         obj=label+'.o'
         log=run(CC,'--target=aarch64-linux-gnu',*opts,'-c','kernels.c','-o',obj,mode=mode).stderr
         assert ('cross-a64 blocks=' in log)==expected,log
+        assert bool(re.search(r'cross-snapshot a64 .*reused=[1-9]\d*',log))==snapshots,log
         run(GCC,'-static','main.o','smash.o','generated.o',obj,'-o','check')
         run(QEMU,'./check')
         return (root/obj).read_bytes()
     normal=policy('policy-base',['-O3'],clean,False)
     assert normal==policy('policy-base-legacy-on',['-O3'],env,False)
     agg=policy('policy-aggressive',['-O3-aggressive'],clean,True)
+    policy('policy-snapshots',['-O3-aggressive','--air-cross-snapshots'],clean,True,True)
+    assert agg==policy('policy-snapshots-off',['-O3-aggressive','--air-cross-snapshots','--no-air-cross-snapshots'],clean,True)
     assert agg==policy('policy-aggressive-legacy-off',['-O3-aggressive'],off,True)
     assert agg==policy('policy-explicit',['-O3-aggressive','--air-cross-ssa','--air-cross-alloc','--air-cross-simd'],off,True)
     agg_off=policy('policy-agg-off',['--air-tier3','--no-air-cross-alloc'],clean,False)

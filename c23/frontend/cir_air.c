@@ -3587,7 +3587,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
 
         request=(AirCrossRequest){.source=sources,.count=s.f.nvars,
                                   .allocate=air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_ALLOC,"AIR_CROSS_SSA_ALLOC"),
-                                  .gvn=options->dom_gvn,.pre=options->simple_pre};
+                                  .gvn=options->dom_gvn,.pre=options->simple_pre,
+                                  .use_direct_exports=air_function_feature_enabled(&s.f,AIR_OPT_FEATURE_CROSS_DIRECT_EXPORTS)};
       }
     }
     bool simd=false;
@@ -3663,6 +3664,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       fprintf(stderr,"cross %s applied=%d locals=%u phis=%u inputs=%u gvn=%u pre=%u splits=%u\n",
               s.src->name,request.applied,request.promoted,request.phis,request.inputs,
               request.reused,request.partial,request.splits);
+    if(sources&&getenv("AIR_CROSS_SSA_TRACE"))
+      fprintf(stderr,"cross-placement %s applied=%d exports=%u reads=%u rejected=%u steps=%u\n",
+              s.src->name,request.applied,request.direct_exports,request.direct_reads,
+              request.direct_rejected,request.placement_steps);
     if(sources&&request.allocate&&getenv("AIR_CROSS_SSA_TRACE"))
       fprintf(stderr,"cross-alloc %s allocated=%d trivial=%u ranges=%u residents=%u merged=%u stack=%u copies=%u local=%u segments=%u frames=%u vars=%u\n",
               s.src->name,request.allocated,request.trivial,request.ranges,request.residents,

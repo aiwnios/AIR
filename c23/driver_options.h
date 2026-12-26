@@ -71,6 +71,8 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("cross-alloc", cross_alloc, 0) \
   X("cross-simd", cross_simd, 0) \
   X("cross-loop-loans", cross_loop_loans, 0) \
+  X("cross-snapshots", cross_snapshots, 0) \
+  X("cross-direct-exports", cross_direct_exports, 0) \
   X("graph-labels", graph_labels, false) \
   X("fixed-memory-builtins", fixed_memory_builtins, false) \
   X("freestanding-memory", freestanding_memory, false) \
