@@ -296,10 +296,23 @@ static void shared_node_tables(Fn *s, AirCirNode *n, const CirInst *i) {
    no shared lowering consumer reads this instruction. */
 static AirCirNode *shared_node_at(Fn *s, const CirInst *i, size_t flat, uint32_t bid) {
   AirCirArena *a = s->shared_cir;
-  if (!a || !s->shared_map)
-    return NULL;
-  if (s->shared_map[flat])
-    return air_cir_node(a, (int32_t)s->shared_map[flat]);
+  if (!a) return NULL;
+  const bool lazy = s->target == CIR_TARGET_X86_64;
+  if (lazy) {
+    /* translate() visits each instruction once in increasing flat position;
+       a SWITCH terminator is the final position of that same block. Retain
+       the last node for repeated use, not a dense per-instruction array.
+       Stable producer node IDs are still stored on s->values[]. */
+    if (flat == s->shared_lazy_flat)
+      return s->shared_lazy_node ? air_cir_node(a, (int32_t)s->shared_lazy_node) : NULL;
+    if (flat < s->shared_lazy_flat || flat > INT32_MAX)
+      fe_error(i->loc, "out-of-order lazy shared CIR staging");
+    s->shared_lazy_flat = (uint32_t)flat;
+    s->shared_lazy_node = 0;
+  } else {
+    if (!s->shared_map) return NULL;
+    if (s->shared_map[flat]) return air_cir_node(a, (int32_t)s->shared_map[flat]);
+  }
   if (!shared_node_used((CirOp)i->op) && !(s->cross && i->op == CIR_LOCAL && s->values[i->id].virtual_local))
     return NULL;
   AirCirNode *n = air_cir_new(a, cir_op_to_shared(i->op),
@@ -307,7 +320,8 @@ static AirCirNode *shared_node_at(Fn *s, const CirInst *i, size_t flat, uint32_t
   if (!n)
     fe_error(i->loc, "out of memory staging shared CIR node");
   shared_node_fill(s, n, i, bid);
-  s->shared_map[flat] = (uint32_t)n->idx;
+  if (lazy) s->shared_lazy_node = (uint32_t)n->idx;
+  else s->shared_map[flat] = (uint32_t)n->idx;
   if (i->id)
     s->values[i->id].shared_node = n->idx;
   shared_node_tables(s, n, i);
@@ -335,18 +349,26 @@ static void cir_stage_shared_function(Fn *s) {
   if (total > (size_t)INT32_MAX)
     fe_error(s->at, "shared CIR instruction count overflow");
 
-  air_cir_reserve(a, (int32_t)total + 1);
-  s->shared_air_ids = malloc(((size_t)total + 1) * sizeof(*s->shared_air_ids));
-  s->shared_map = calloc((size_t)total + 1, sizeof(*s->shared_map));
-  if (!s->shared_air_ids || !s->shared_map)
-    fe_error(s->at, "out of memory staging shared CIR value map");
-  for (size_t i = 0; i <= total; ++i)
-    s->shared_air_ids[i] = -1;
+  const bool lazy = s->target == CIR_TARGET_X86_64;
+  if (!lazy) {
+    air_cir_reserve(a, (int32_t)total + 1);
+    s->shared_air_ids = malloc(((size_t)total + 1) * sizeof(*s->shared_air_ids));
+    s->shared_map = calloc((size_t)total + 1, sizeof(*s->shared_map));
+    if (!s->shared_air_ids || !s->shared_map)
+      fe_error(s->at, "out of memory staging shared CIR value map");
+    for (size_t i = 0; i <= total; ++i)
+      s->shared_air_ids[i] = -1;
+  } else {
+    /* The shared hazard certificate is RISC-only. x64 needs neither its
+       reverse AIR-ID map nor eager node chunks for unused instructions.
+       air_cir_new() grows stable chunks on demand; reset retains them. */
+    s->shared_lazy_flat = s->shared_lazy_node = 0;
+  }
   for (size_t j = 0; j < c->len; ++j)
     if (!air_cir_block_add(a, (uint32_t)(j + 1)))
       fe_error(s->at, "out of memory allocating shared CIR block");
 
-  if (s->target == CIR_TARGET_X86_64)
+  if (lazy)
     return; /* shared_node_at() materializes what lowering asks for */
 
   /* Full staging for targets whose hazard certificate needs the arena. */

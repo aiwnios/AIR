@@ -156,7 +156,8 @@ typedef struct {
   int32_t cur_shared_id;      /* CIR node currently being lowered, 0 outside */
   unsigned shared_mem_tag;    /* transient source scalar LOAD/STORE class */
   int32_t *shared_air_ids;     /* CIR node id -> first AIR value id, or -1 */
-  uint32_t *shared_map;       /* flat CIR position -> staged shared node, 0 none */
+  uint32_t *shared_map;       /* full-staged RISC flat-position map */
+  uint32_t shared_lazy_flat, shared_lazy_node; /* x64 consumes CIR in one monotone visit */
   uint32_t shared_lowered_count;
 #if AIR_EXPERIMENTAL_SHARED_CIR_COLUMNS
   AirCirScalarColumns *shared_columns;
