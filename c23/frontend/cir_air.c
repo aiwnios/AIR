@@ -6,6 +6,7 @@
 #include "air/slp.h"
 #include "air/block_gvn.h"
 #include "air/block_loop_cache.h"
+#include "air/block_loop_forward.h"
 #include "air/tier.h"
 #include "air/cross_source.h"
 #include "air/block_sccp.h"
@@ -3128,6 +3129,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   bool loop_cache=lc_mode&&!strcmp(lc_mode,"1")&&options&&!m->lto&&options->global_regalloc&&
       !options->pgo_gen_path&&!options->pgo_use_path&&!verify_placement&&
       mod_target==CIR_TARGET_X86_64&&!wasm_target;
+  const char *lf_mode=getenv("AIR_LOOP_FORWARD");
+  bool loop_forward=lf_mode&&!strcmp(lf_mode,"1")&&options&&!m->lto&&
+      options->global_regalloc&&!options->pgo_gen_path&&!options->pgo_use_path&&
+      !verify_placement&&!wasm_target;
+  bool loop_forward_trace=loop_forward&&getenv("AIR_LOOP_FORWARD_TRACE")!=NULL;
   unsigned pgo_matched=0,pgo_missed=0,pgo_sw_enabled=0;
   CirPgoRec *pgo_recs=NULL;
   unsigned npgo_recs=0,cap_pgo_recs=0;
@@ -3579,6 +3585,32 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                   s.src->name,plan.head,plan.reads,plan.writes,__builtin_popcountll(plan.exits),
                   plan.move?"header":"existing");
           }else{air_machine_code_dispose(&tc);air_relocs_dispose(&tr);}
+        }
+        if(!compiled&&trial.x64_opt_stats)*trial.x64_opt_stats=saved;
+        air_function_free(&trial);
+      }
+    }
+    if(!compiled&&loop_forward&&!sources&&!s.src->ms_abi&&s.f.is_aot&&
+       s.f.nb+2<=AIR_CFG_MAX_BLOCKS&&s.f.nv<=AIR_LF_VALUES&&
+       c23_passes_safe(s.src,options,false,false)){
+      AirLoopForward lfplan; AirFunction trial;
+      if(air_loop_forward_plan(&s.f,&lfplan)&&air_function_clone(&s.f,&trial)){
+        trial.x64_opt_flags=s.f.x64_opt_flags;
+        trial.x64_icache_entry_align=s.f.x64_icache_entry_align;
+        trial.x64_opt_stats=s.f.x64_opt_stats;
+        AirX64OptStats saved={0};
+        if(trial.x64_opt_stats)saved=*trial.x64_opt_stats;
+        if(air_loop_forward_apply(&trial,&lfplan)){
+          AirMachineCode tc={0}; AirRelocs tr={0};
+          compiled=simd?air_compile_cross_simd(&trial,&tc,&tr,NULL,NULL):
+                        air_compile_detailed(air_target,&trial,&tc,&tr,NULL);
+          if(compiled){
+            code=tc; rel=tr; s.f.x64_frame_base_disp=trial.x64_frame_base_disp;
+            if(loop_forward_trace)
+              fprintf(stderr,"loop-forward %s header=%u body=%u width=%u step=%lld reads=%u sext4=%d\n",
+                  s.src->name,lfplan.head,lfplan.body_entry,lfplan.width,
+                  (long long)lfplan.iv_step,lfplan.nreads,lfplan.iv_sext4);
+          }else{air_machine_code_dispose(&tc); air_relocs_dispose(&tr);}
         }
         if(!compiled&&trial.x64_opt_stats)*trial.x64_opt_stats=saved;
         air_function_free(&trial);

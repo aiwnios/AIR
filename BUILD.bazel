@@ -867,6 +867,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_loop_forward_test",
+    size = "small",
+    srcs = ["tests/test_air_loop_forward.c"],
+    deps = [":air"],
+)
+
+cc_test(
     name = "air_loop_test",
     size = "small",
     srcs = ["tests/test_air_loop.c"],
@@ -1409,6 +1416,7 @@ cc_test(
     )
     for name, args in [
         ("loop_cache", ["$(rootpath :aircc)", "gcc"]),
+        ("loop_forward", ["$(rootpath :aircc)", "gcc"]),
         ("call_affinity", ["$(rootpath :aircc)", "gcc"]),
         ("cross_alloc", ["$(rootpath :aircc)"]),
         ("cross_simd", ["$(rootpath :aircc)"]),
