@@ -21,6 +21,7 @@
 #  include <time.h>
 #endif
 #include "apl.h"
+#include "foreign.h"
 #include "air/sort.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -287,6 +288,16 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--unordered-fold")) ctx.dyalog_vector_fold = ctx.strict_fp_fold = ctx.fast_math = false;
     else if (!strcmp(argv[i], "--dyalog-fold")) { ctx.dyalog_vector_fold = true; ctx.fast_math = ctx.strict_fp_fold = false; }
     else if (!strcmp(argv[i], "--no-idioms")) ctx.use_idioms = false;
+    else if (!strcmp(argv[i], "--ffi")) {
+      if (argc - i <= 4) {
+        fputs("usage: --ffi ALIAS /absolute/library SYMBOL 'RESULT(ARG,...)'\n", stderr);
+        apl_ctx_dispose(&ctx); return 1;
+      }
+      if (apl_foreign_bind(&ctx, argv[i+1], argv[i+2], argv[i+3], argv[i+4]) != APL_OK) {
+        fprintf(stderr, "%s\n", ctx.err); apl_ctx_dispose(&ctx); return 1;
+      }
+      i += 4;
+    }
     else if (!strcmp(argv[i], "--ref")) ctx.use_jit = false;
     else if (!strcmp(argv[i], "--force-jit")) ctx.force_jit = true;
     else if (!strcmp(argv[i], "--io=1")) ctx.io = 1;
@@ -306,6 +317,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "-e") && i + 1 < argc) expr = argv[++i];
     else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
       puts("usage: airpl [--fast|--strict-fp|--dyalog-fold|--unordered-fold] [--no-idioms] [--no-tiered] [--cross-ssa|--cross-ssa-scalar|--no-cross-ssa] [--ref] [--io=0|1] [--ct=<val>] [--no-bignum] [--prec=<bits>] [--stats] [-e expr | file]");
+      puts("optional FFI: --ffi ALIAS /absolute/library SYMBOL 'RESULT(ARG,...)' (trusted native code only)");
       apl_ctx_dispose(&ctx);
       return 0;
     } else {

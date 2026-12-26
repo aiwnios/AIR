@@ -18,6 +18,7 @@
 #  include <unistd.h>
 #endif
 #include "apl.h"
+#include "foreign.h"
 #include "air/sort.h"
 #include <math.h>
 #include <float.h>
@@ -107,6 +108,7 @@ void apl_pool_drain(AplCtx *ctx) {
 
 void apl_ctx_dispose(AplCtx *ctx) {
   if (!ctx) return;
+  apl_foreign_dispose(ctx);
   apl_jit_cache_dispose(ctx);
   DO(ctx->var_cap, {
     if (!ctx->vars[i].name) continue;

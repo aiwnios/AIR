@@ -6,6 +6,7 @@
  *     complex/rare operators (e.g. non-associative right-fold scans, general
  *     rank/inner-product fallbacks, overflow replay). */
 #include "apl.h"
+#include "foreign.h"
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
@@ -1858,8 +1859,11 @@ static bool probe_safe_d(AplCtx *ctx, const AplAst *ast, AplExprId id,
   if (!id || id >= ast->len || depth > 64) return false;
   const AplNode *n = &ast->nodes[id];
   switch (n->kind) {
-  case APL_N_LITERAL: case APL_N_PRIM:
+  case APL_N_LITERAL:
     return true;
+  case APL_N_PRIM:
+    /* Native calls may have effects; speculative replay would execute them twice. */
+    return n->prim != APL_P_FOREIGN_CALL;
   case APL_N_DFN_ARG:
     return n->flags < 2;
   case APL_N_VAR: {
@@ -2251,6 +2255,7 @@ static AplStatus apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     if (is_scalar_prim(fn->prim) && fn->prim != APL_P_NOT)
       return eval_scalar_dyad(ctx, fn->prim, x, y, out);
     switch (fn->prim) {
+    case APL_P_FOREIGN_CALL: return apl_foreign_call(ctx, x, y, out);
     case APL_P_RHO:       return apl_op_reshape(ctx, x, y, out);
     case APL_P_TRANSPOSE: return apl_op_transpose_axes(ctx, x, y, out);
     case APL_P_TALLY:     return apl_scalar_bool(ctx, !apl_arrays_match(x, y, ctx->ct), out);

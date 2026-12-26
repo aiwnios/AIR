@@ -373,6 +373,9 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
       if (isalpha((unsigned char)*r))
         while (isalnum((unsigned char)*r) || *r == '_') ++r;
       t.kind = TOK_IDENT;
+      if (match_kw(q, (size_t)(r - q), "FCALL")) {
+        t.kind = TOK_PRIM; t.sub = APL_P_FOREIGN_CALL;
+      }
       t.len = (size_t)(r - p);
       ts[len++] = t;
       p = r;

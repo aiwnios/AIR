@@ -195,6 +195,7 @@ typedef enum {
   APL_P_GRADE_DOWN, /* ⍒ gradedown grade down (descending permutation) */
   APL_P_COMPRESS,   /* / (dyadic with array left operand: replicate/compress) */
   APL_P_COMPRESS1,  /* ⌿ (dyadic first-axis replicate/compress) */
+  APL_P_FOREIGN_CALL,   /* AIRPL-specific explicit ⎕FCALL binding */
 } AplPrim;
 
 typedef enum {
@@ -381,6 +382,7 @@ typedef struct AplCtx {
 
   AplStats stats;
   char err[256];
+  struct AplForeignBinding *foreign; /* startup-authorized handle list, NULL by default */
 } AplCtx;
 
 /* Direct C callers may set older fast_math/strict_fp_fold fields independently. */
