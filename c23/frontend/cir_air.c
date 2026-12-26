@@ -152,7 +152,7 @@ typedef struct {
   DebugRow *debug_rows;unsigned ndebug_rows,debug_row_cap;
   AirCirArena *shared_cir;
   bool cross,retain_private_values;
-  unsigned retained_reads;
+  unsigned retained_reads,retained_exports;
   const AirCirNode *cur_shared_node;
   int32_t cur_shared_id;      /* CIR node currently being lowered, 0 outside */
   unsigned shared_mem_tag;    /* transient source scalar LOAD/STORE class */
@@ -331,6 +331,18 @@ static unsigned get(Fn *s,CirId id) {
       v->av=put(s,AIR_FRAME_ADDR,AIR_U64,0,0,0,(uint64_t)(int64_t)v->fixed_frame_offset);
       v->materialized_block=s->cur;
     }
+    return v->av;
+  }
+  /* save() assigned this immutable CIR result its own compiler slot.
+     Keep one local read per consuming block, not one per operand.
+     A memory load's result is a snapshot, never a reusable memory read. */
+  if(s->retain_private_values && v->exported && !v->virtual_local && !v->block_value &&
+     !v->entry_writer && v->type.kind==CIR_INT && v->type.bits==64 && v->type.size==8 &&
+     !v->type.abi && !(v->type.flags&~CIR_UNSIGNED)){
+    if(v->materialized_block==s->cur){++s->retained_exports;return v->av;}
+    ++s->f.vars[v->var].uses;
+    v->av=put(s,AIR_VGET,word(s,v->type),0,0,0,v->var);
+    v->materialized_block=s->cur;
     return v->av;
   }
   s->f.vars[v->var].uses++;
@@ -3282,8 +3294,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(retain_trace){
       unsigned reads=0,writes=0;
       for(unsigned vi=0;vi<s.f.nv;vi++){reads+=s.f.v[vi].op==AIR_VGET;writes+=s.f.v[vi].op==AIR_VSET;}
-      fprintf(stderr,"retain-values %s enabled=%u retained=%u vget=%u vset=%u vars=%u nv=%u\n",
-              s.src->name,(unsigned)s.retain_private_values,s.retained_reads,reads,writes,s.f.nvars,s.f.nv);
+      fprintf(stderr,"retain-values %s enabled=%u retained=%u vget=%u vset=%u vars=%u nv=%u exports_retained=%u\n",
+              s.src->name,(unsigned)s.retain_private_values,s.retained_reads,reads,writes,s.f.nvars,s.f.nv,s.retained_exports);
     }
     if(s.verbose_asm&&s.target==CIR_TARGET_X86_64)
       fprintf(out,"\t# AIR lowered %s: values=%u\n",s.src->name,s.f.nv);

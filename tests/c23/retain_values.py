@@ -37,6 +37,11 @@ U retain_call(U n, U p) {
     }
     return sum ^ a ^ escaped;
 }
+U immutable_word(U n,U p) {
+    U v=p*7+3, z=17;
+    while(n--){ if(z&1) z=(v*z+p)^(v-p); else z=(z*v-p)^(v+p); }
+    return z;
+}
 U escaped_only(U p) {
     U x=p;
     U before=x;
@@ -48,13 +53,13 @@ U volatile_guard(U p) { volatile U a=p; a+=3; return a+a; }
 driver = r"""
 #include <stdio.h>
 typedef unsigned long U;
-extern U retain_join(U,U),retain_call(U,U),escaped_only(U),volatile_guard(U);
+extern U retain_join(U,U),retain_call(U,U),immutable_word(U,U),escaped_only(U),volatile_guard(U);
 U bump(U *p,U a){ *p=(*p*7)^a; return *p+13; }
 int main(void){
     U s=19;
     for(U j=0;j<256;j++){
         s=s*1664525+1013904223;
-        printf("%lu %lu %lu %lu\n",retain_join(j%23,s),retain_call(j%17,s),
+        printf("%lu %lu %lu %lu %lu\n",retain_join(j%23,s),retain_call(j%17,s),immutable_word(j%11,s),
                escaped_only(s),volatile_guard(s));
     }
 }
@@ -72,7 +77,7 @@ with tempfile.TemporaryDirectory() as temp:
         env = dict(os.environ, AIR_C23_RETAIN_TRACE="1")
         proc = run(cc,level,*args,"-c","unit.c","-o","unit.o",env=env)
         counts = {}
-        pat = r"retain-values (\w+) enabled=(\d+) retained=(\d+) vget=(\d+) vset=(\d+) vars=(\d+) nv=(\d+)"
+        pat = r"retain-values (\w+) enabled=(\d+) retained=(\d+) vget=(\d+) vset=(\d+) vars=(\d+) nv=(\d+) exports_retained=(\d+)"
         for name,*nums in re.findall(pat,proc.stderr.decode()):
             counts[name] = tuple(map(int,nums))
         return (d/"unit.o").read_bytes(),counts
@@ -80,9 +85,10 @@ with tempfile.TemporaryDirectory() as temp:
     heavy,new = build("-O3-aggressive")
     assert old and new and not any(r[0] for r in old.values())
     for name in ("retain_join","retain_call"):
-        gate,hits,reads,writes,slots,values = new[name]
-        assert gate and hits and old[name][2]-reads == hits, (name,old[name],new[name])
-        assert (writes,slots) == old[name][3:5] and old[name][5]-values == hits
+        gate,hits,reads,writes,slots,values,exports = new[name]
+        assert gate and hits and old[name][2]-reads == hits+exports, (name,old[name],new[name])
+        assert (writes,slots) == old[name][3:5] and old[name][5]-values == hits+exports
+    assert new["immutable_word"][-1] > 0, new
     assert not new["volatile_guard"][0] and not new["escaped_only"][1], new
     alias,other = build("--air-tier3")
     assert heavy == alias and other == new
