@@ -779,16 +779,16 @@ static AirCc prim_to_air_cc(uint8_t prim) {
 
 /* Emit the entire fused DAG inside the current loop body at index `idx_val`.
  * Leaf pointers/strides are read from entry-hoisted AirVars (never raw ARG). */
-static unsigned ab_emit_dag(AirBuilder *ab, const AplDag *d, unsigned idx_val,
-                            const unsigned *ptr_vars, const unsigned *stride_vars,
-                            unsigned *nv) {
+static unsigned ab_emit_dag_at(AirBuilder *ab, const AplDag *d, unsigned pos,
+                               const unsigned *ptr_vars, const unsigned *stride_vars,
+                               bool byte_offset, unsigned *nv) {
   DO(d->nnodes, {
     const DagNode *n = &d->nodes[i];
     if (n->kind == D_LEAF) {
       uint8_t l = n->leaf_idx;
       unsigned base = VG(ptr_vars[l]);
       unsigned addr = d->leaves[l].is_scalar ? base
-                    : ADD(base, MUL(idx_val, VG(stride_vars[l])));
+                    : ADD(base, byte_offset ? pos : MUL(pos, VG(stride_vars[l])));
       nv[i] = LD_E(n->elem, addr);
     } else if (n->kind == D_MONAD) {
       unsigned va = nv[n->a];
@@ -848,6 +848,12 @@ static unsigned ab_emit_dag(AirBuilder *ab, const AplDag *d, unsigned idx_val,
     }
   });
   return nv[d->nnodes - 1];
+}
+
+static unsigned ab_emit_dag(AirBuilder *ab, const AplDag *d, unsigned idx,
+                            const unsigned *ptr_vars, const unsigned *stride_vars,
+                            unsigned *nv) {
+  return ab_emit_dag_at(ab, d, idx, ptr_vars, stride_vars, false, nv);
 }
 
 /* Emit block-0 parameter hoisting: dst, n, and each leaf's (ptr, stride). */
@@ -1585,8 +1591,10 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   bool forward = (!ctx->strict_fp_fold || out_elem == APL_I64) && rprim != APL_P_SUB;
   int rlop = prim_to_vec_dyad_op(rprim, out_elem);
   bool use_vec = !ordered && forward && rlop >= 0 && d->count >= 4 && dag_can_vec(d, root_id);
-  bool ordered_leaf = ordered && rn->kind == D_LEAF &&
-                      d->leaves[rn->leaf_idx].arr.contiguous;
+  /* Small pointwise maps on contiguous F64 operands can share one byte offset
+   * across all leaves, including a scalar broadcast. Never use packed offsets
+   * on general views. Cap unrolling to keep native code size under control. */
+  bool ordered_packed = ordered && d->nnodes <= 8 && d->nleaves <= 4 && dag_can_vec(d, root_id);
   bool root_mul = rn->kind == D_DYAD && rn->prim == APL_P_MUL &&
       root_id == (int)(d->nnodes - 1);
   bool allow_fma = use_vec && !ctx->strict_fp_fold && out_elem == APL_F64 &&
@@ -1595,7 +1603,7 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   bool fuse_fma = allow_fma && rprim == APL_P_ADD && root_mul;
   uint8_t extra = (uint8_t)(rprim_code(rprim) | (forward ? 8 : 0) |
                             (use_vec ? 16 : 0) | (allow_fma ? 32 : 0) |
-                            (fuse_fma ? 64 : 0) | (ordered_leaf ? 128 : 0));
+                            (fuse_fma ? 64 : 0) | (ordered_packed ? 128 : 0));
   uint8_t key[DAG_KEY_MAX];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_REDUCE, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
@@ -1723,31 +1731,31 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       END_JMP(tbody, thead);
 
       PATCH(vh4, vb4); PATCH(vh1, vb1); PATCH(thead, tbody);
-    } else if (ordered_leaf) {
+    } else if (ordered_packed) {
       /* One accumulator, four consecutive elements. Unrolling only address
        * generation and the loop branch must not produce a partial-sum tree. */
       BLK(ent);
       unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES];
       ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
-      unsigned pv = VI64(), end4 = VI64(), end1 = VI64(), acc = VAR(AIR_F64);
-      unsigned base = VG(ptr_v[rn->leaf_idx]), n = VG(n_v);
-      unsigned first = ADD(base, I(8));
-      VS(acc, LD_E(APL_F64, base)); VS(pv, first);
-      VS(end4, ADD(first, SHL(BAND(SUB(n, I(1)), I(-4)), I(3))));
-      VS(end1, ADD(base, SHL(n, I(3)))); END_NEXT(ent);
-      BLK(h4); END_JNZ(h4, ULT(VG(pv), VG(end4)));
-      BLK(h1); END_JNZ(h1, ULT(VG(pv), VG(end1)));
+      unsigned pos = VI64(), end4 = VI64(), end1 = VI64(), acc = VAR(AIR_F64);
+      unsigned n = VG(n_v), terms[DAG_MAX_NODES];
+      ab_emit_dag_at(ab, d, I(0), ptr_v, str_v, true, terms);
+      VS(acc, terms[root_id]); VS(pos, I(8));
+      VS(end4, ADD(I(8), SHL(BAND(SUB(n, I(1)), I(-4)), I(3))));
+      VS(end1, SHL(n, I(3))); END_NEXT(ent);
+      BLK(h4); END_JNZ(h4, ULT(VG(pos), VG(end4)));
+      BLK(h1); END_JNZ(h1, ULT(VG(pos), VG(end1)));
       BLK(exit); ST_E(APL_F64, VG(dst_v), VG(acc)); END_RET(exit, I(0));
-      BLK(b4);
-      unsigned p = VG(pv), a = VG(acc);
+      BLK(b4); unsigned p = VG(pos), a = VG(acc);
       for (unsigned j = 0; j < 4; ++j) {
-        unsigned v = LD_E(APL_F64, j == 0 ? p : ADD(p, I(8 * j)));
-        a = ab_emit_reduce_step(ab, rprim, APL_F64, a, v);
+        ab_emit_dag_at(ab, d, j == 0 ? p : ADD(p, I(8 * j)), ptr_v, str_v, true, terms);
+        a = ab_emit_reduce_step(ab, rprim, APL_F64, a, terms[root_id]);
       }
-      VS(acc, a); VS(pv, ADD(p, I(32))); END_JMP(b4, h4);
-      BLK(b1); unsigned q = VG(pv), v = LD_E(APL_F64, q);
-      VS(acc, ab_emit_reduce_step(ab, rprim, APL_F64, VG(acc), v));
-      VS(pv, ADD(q, I(8))); END_JMP(b1, h1);
+      VS(acc, a); VS(pos, ADD(p, I(32))); END_JMP(b4, h4);
+      BLK(b1); unsigned q = VG(pos);
+      ab_emit_dag_at(ab, d, q, ptr_v, str_v, true, terms);
+      VS(acc, ab_emit_reduce_step(ab, rprim, APL_F64, VG(acc), terms[root_id]));
+      VS(pos, ADD(q, I(8))); END_JMP(b1, h1);
       PATCH(h4, b4); PATCH(h1, b1);
     } else {
       BLK(ent);
@@ -3967,14 +3975,17 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
     }
 
     if (fn->kind == APL_N_DERIVED1 &&
-        (fn->mod == APL_OP_REDUCE || fn->mod == APL_OP_SCAN) &&
+        (fn->mod == APL_OP_REDUCE || fn->mod == APL_OP_REDUCE1 || fn->mod == APL_OP_SCAN) &&
         fast->nodes[fn->a].kind == APL_N_PRIM) {
       AplDag d;
       memset(&d, 0, sizeof d);
       int r = dag_build_expr(ctx, ast, n->b, &d);
       AplStatus st = APL_OK;
       if (r >= 0) {
-        if (fn->mod == APL_OP_REDUCE) {
+        if (fn->mod == APL_OP_REDUCE1) {
+          /* First and last axis coincide only on a vector. */
+          if (d.rank == 1) st = run_jit_reduce(ctx, fast->nodes[fn->a].prim, &d, r, out, handled);
+        } else if (fn->mod == APL_OP_REDUCE) {
           if (d.rank == 2 && d.nnodes >= 2)
             st = run_jit_rank_red2d_dag(ctx, fast->nodes[fn->a].prim, &d, r, out, handled);
           else

@@ -379,6 +379,33 @@ static void test_default_vector_order(void) {
           apl_release(&got);
         }
       }
+      if (!op) {
+        AplArray w;
+        assert(apl_alloc(&ref, APL_F64, 1, &n, &w) == APL_OK);
+        double *q = PTR_F64(&w);
+        for (uint64_t i = 0; i < n; ++i) {
+          seed = 1664525u * seed + 1013904223u;
+          q[i] = 0.75 + ldexp((double)(int32_t)seed, -38);
+        }
+        assert(apl_bind_array(&ref, "W", &w) == APL_OK);
+        assert(apl_bind_array(&jit, "W", &w) == APL_OK);
+        volatile double acc = p[0] * q[0];
+        for (uint64_t i = 1; i < n; ++i) {
+          volatile double term = p[i] * q[i]; /* materialized map rounds before fold */
+          acc += term;
+        }
+        double expected = acc;
+        AplCtx *cs[] = {&ref, &jit};
+        for (unsigned c = 0; c < 2; ++c) {
+          bool has = false; AplArray got;
+          assert(apl_eval_line(cs[c], "+/V×W", &got, &has) == APL_OK && has);
+          assert(got.rank == 0 && got.elem == APL_F64);
+          double x = apl_read_f64_at(&got, got.origin);
+          assert(memcmp(&x, &expected, sizeof x) == 0);
+          apl_release(&got);
+        }
+        apl_release(&w);
+      }
       apl_release(&v);
     }
   }

@@ -43,4 +43,13 @@ for cfg in ([], ['--ref'], ['--force-jit'], ['--no-idioms']):
     assert p.stdout.strip()=='1J3',(cfg,p.stdout)
     p=subprocess.run([exe,*cfg,'-e','+⌿1e100J1 ¯1e100J1 1J1'],text=True,capture_output=True,check=True)
     assert p.stdout.strip()=='1J3',(cfg,p.stdout)
+# Rounded inner product vs an accidentally contracted FMA: (1+b)(1-b)
+# rounds to 1 with b=2^-27, but fma(1+b,1-b,-1) yields -2^-54.
+for cfg in ([], ['--ref'], ['--force-jit'], ['--force-jit','--no-idioms']):
+    n=37
+    values=[-1.,1.+2.**-27]+[0.]*(n-2)
+    factors=[1.,1.-2.**-27]+[1.]*(n-2)
+    code='V←'+apl(values)+'\nW←'+apl(factors)+'\n+/V×W\n'
+    p=subprocess.run([exe,*cfg],input=code,text=True,capture_output=True,check=True)
+    assert float(p.stdout.strip().splitlines()[-1].replace('¯','-'))==0.,(cfg,p.stdout)
 print("default/explicit/legacy folding, complex vectors and warm policy switching: PASS")
