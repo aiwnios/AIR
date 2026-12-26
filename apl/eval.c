@@ -2587,6 +2587,30 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
     REL2(x, y);
     return st;
   }
+  case APL_N_INDEX_AXES: {
+    AplExprId ids[APL_MAX_RANK];
+    const AplArray *subs[APL_MAX_RANK] = {0};
+    AplArray values[APL_MAX_RANK] = {0}, y = {0};
+    unsigned nsubs = 0;
+    for (AplExprId k = n->b; k; k = ast->nodes[k].b) {
+      if (nsubs >= APL_MAX_RANK || ast->nodes[k].kind != APL_N_SUBSCRIPT)
+        return apl_set_err(ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: invalid index list");
+      ids[nsubs++] = ast->nodes[k].a;
+    }
+    /* Evaluate all index expressions once, from right to left, before X. */
+    AplStatus st = APL_OK;
+    for (unsigned j = nsubs; j-- && st == APL_OK;) {
+      if (ids[j]) {
+        st = apl_eval_opt(ctx, ast, ids[j], &values[j]);
+        if (st == APL_OK) subs[j] = &values[j];
+      }
+    }
+    if (st == APL_OK) st = apl_eval_opt(ctx, ast, n->a, &y);
+    if (st == APL_OK) st = apl_op_index_axes(ctx, &y, nsubs, subs, out);
+    for (unsigned j = 0; j < nsubs; ++j) if (subs[j]) apl_release(&values[j]);
+    apl_release(&y);
+    return st;
+  }
   case APL_N_INDEX: {
     AplArray y, idx;
     TRY(apl_eval_opt(ctx, ast, n->b, &idx));

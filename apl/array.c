@@ -1749,21 +1749,118 @@ AplStatus apl_op_drop(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArra
   R APL_OK;
 }
 
+/* A simple bracket indexes one axis per selector. Nested (choose/reach)
+ * indexing is a different operation and must not interpret a boxed descriptor
+ * or a character code as an integer coordinate. */
+static AplStatus index_coord(AplCtx *ctx, const AplArray *s, uint64_t i,
+                             uint64_t extent, uint64_t *coord) {
+  int64_t k;
+  CHECK_DOMAIN(read_axis_integer(s, i, &k), "DOMAIN ERROR: subscript must be an integer");
+  CHECK(k >= ctx->io && (uint64_t)(k - ctx->io) < extent, APL_ERR_INDEX,
+        "INDEX ERROR: subscript %lld out of range", (long long)k);
+  *coord = (uint64_t)(k - ctx->io);
+  return APL_OK;
+}
+
+typedef struct {
+  uint8_t rank;
+  uint64_t ext[APL_MAX_RANK];  /* concatenated shapes of the selectors */
+  uint64_t items[APL_MAX_RANK]; /* flattened size of each selector */
+  bool all_omitted;
+} AplIndexPlan;
+
+static AplStatus index_plan(AplCtx *ctx, const AplArray *y, unsigned n,
+                            const AplArray *const *subs, AplIndexPlan *p) {
+  CHECK_RANK(n == y->rank, "RANK ERROR: one subscript required per axis");
+  memset(p, 0, sizeof *p);
+  p->all_omitted = true;
+  for (unsigned d = 0; d < n; ++d) {
+    const AplArray *s = subs[d];
+    unsigned nr = s ? s->rank : 1;
+    CHECK(nr + p->rank <= APL_MAX_RANK, APL_ERR_LIMIT, "RANK LIMIT: index result rank exceeds %d", APL_MAX_RANK);
+    if (!s) {
+      p->ext[p->rank++] = p->items[d] = y->extent[d];
+      continue;
+    }
+    p->all_omitted = false;
+    CHECK_DOMAIN(s->elem != APL_CHAR && s->elem != APL_BOX, "DOMAIN ERROR: expected simple numeric subscript");
+    for (unsigned k = 0; k < nr; ++k) p->ext[p->rank++] = s->extent[k];
+    p->items[d] = s->count;
+    DO(s->count, { uint64_t k; TRY(index_coord(ctx, s, i, y->extent[d], &k)); });
+  }
+  return APL_OK;
+}
+
+/* The prevalidated mixed-radix gather drives both selection and (on a
+ * detached row-major destination) indexed replacement.  Signed strides
+ * correctly include reversed views and packed-bit origins are in bits. */
+static int64_t index_offset(AplCtx *ctx, const AplArray *y,
+                            const AplIndexPlan *p, const AplArray *const *subs,
+                            uint64_t linear) {
+  int64_t off = y->origin;
+  for (unsigned d = y->rank; d-- > 0;) {
+    uint64_t q = linear % p->items[d]; linear /= p->items[d];
+    if (subs[d]) {
+      int64_t k = 0;
+      (void)read_axis_integer(subs[d], q, &k);
+      q = (uint64_t)(k - ctx->io);
+    }
+    off += (int64_t)q * y->stride[d];
+  }
+  return off;
+}
+
+AplStatus apl_op_index_axes(AplCtx *ctx, const AplArray *y, unsigned n,
+                            const AplArray *const *subs, AplArray *out) {
+  AplIndexPlan p;
+  TRY(index_plan(ctx, y, n, subs, &p));
+  if (p.all_omitted) { *out = *y; apl_retain(out); return APL_OK; }
+  TRY(apl_alloc(ctx, y->elem, p.rank, p.ext, out));
+  DO(out->count, apl_copy_at(out, i, y, index_offset(ctx, y, &p, subs, i)));
+  if (IS_INT(y->elem) && y->owner && y->owner->range_known) RANGE_SET(out, y->owner->lo, y->owner->hi);
+  return APL_OK;
+}
+
+/* Choose: each enclosed simple coordinate selects one element. This covers
+ * the coordinate vectors returned by Where on higher-rank arrays, not reach
+ * paths through nested elements. */
+static AplStatus choose_offset(AplCtx *ctx, const AplArray *y, const AplArray *coord,
+                               int64_t *off) {
+  CHECK_RANK(coord->rank <= 1, "RANK ERROR: coordinate must be a scalar or vector");
+  CHECK_LENGTH(coord->count == y->rank, "LENGTH ERROR: coordinate must address every axis");
+  CHECK_DOMAIN(coord->elem != APL_BOX && coord->elem != APL_CHAR,
+               "DOMAIN ERROR: expected a simple numeric coordinate");
+  *off = y->origin;
+  for (unsigned d = 0; d < y->rank; ++d) {
+    uint64_t k; TRY(index_coord(ctx, coord, d, y->extent[d], &k));
+    *off += (int64_t)k * y->stride[d];
+  }
+  return APL_OK;
+}
+
 AplStatus apl_op_index(AplCtx *ctx, const AplArray *y, const AplArray *idx, AplArray *out) {
-  CHECK_RANK(IS_VEC(y), "RANK ERROR: Y[I] prototype supports rank-1 target");
-  /* Prevalidate all indices before allocating to preserve exact error order. */
-  DO(idx->count, {
-    J k = 0; CHECK_DOMAIN(read_exact_int(idx, i, &k), "DOMAIN ERROR: index must be integer");
-    k -= (J)ctx->io;
-    CHECK(k >= 0 && (UJ)k < y->extent[0], APL_ERR_INDEX,
-          "INDEX ERROR: index %lld out of range [0..%llu)", (long long)k, (unsigned long long)y->extent[0]);
-  });
+  if (idx->elem == APL_BOX) {
+    TRY(apl_alloc(ctx, y->elem, idx->rank, idx->extent, out));
+    DO(idx->count, {
+      int64_t off = 0;
+      AplStatus st = choose_offset(ctx, y, &AT_BOX(idx, APL_OFF(idx, i)), &off);
+      if (st != APL_OK) { apl_release(out); return st; }
+      apl_copy_at(out, i, y, off);
+    });
+    if (IS_INT(y->elem) && y->owner && y->owner->range_known) RANGE_SET(out, y->owner->lo, y->owner->hi);
+    return APL_OK;
+  }
+  CHECK_RANK(IS_VEC(y), "RANK ERROR: one subscript required per axis");
+  CHECK_DOMAIN(idx->elem != APL_CHAR && idx->elem != APL_BOX, "DOMAIN ERROR: expected simple numeric subscript");
   TRY(apl_alloc(ctx, y->elem, idx->rank, idx->extent, out));
-  P(!out->count, APL_OK);
-  DO(idx->count, { J k = 0; (V)read_exact_int(idx, i, &k);
-                   apl_copy_at(out, i, y, y->origin + (k - (J)ctx->io) * y->stride[0]); });
-  if (y->owner && y->owner->range_known) RANGE_SET(out, y->owner->lo, y->owner->hi);
-  R APL_OK;
+  DO(idx->count, {
+    uint64_t k;
+    AplStatus st = index_coord(ctx, idx, i, y->extent[0], &k);
+    if (st != APL_OK) { apl_release(out); return st; }
+    apl_copy_at(out, i, y, y->origin + (int64_t)k * y->stride[0]);
+  });
+  if (IS_INT(y->elem) && y->owner && y->owner->range_known) RANGE_SET(out, y->owner->lo, y->owner->hi);
+  return APL_OK;
 }
 
 AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,

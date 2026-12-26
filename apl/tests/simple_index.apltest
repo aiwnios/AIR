@@ -1,0 +1,48 @@
+# Dyalog 20 Simple and Choose Indexing (original examples).
+io: 1
+setup: M←3 4⍴⍳12
+expect: M[3;2] == 10
+expect: M[;] == M
+expect: M[2;] == 5 6 7 8
+expect: M[;2] == 2 6 10
+expect: M[3 1;4 2] == 2 2⍴12 10 4 2
+expect: M[1 1;4 2 4] == 2 3⍴4 2 4 4 2 4
+expect: M[2 2⍴1 2 3 2; 1 4] == 2 2 2⍴1 4 5 8 9 12 5 8
+expect: M[;2 2⍴3 1 2 4] == 3 2 2⍴3 1 2 4 7 5 6 8 11 9 10 12
+expect: ⍴M[⍬;1 2] == 0 2
+expect: ⍴M[1;0 2⍴⍳0] == 0 2
+expect: M[;4][2] == 8
+expect: M[M[1;3];M[1;2]] == 10
+expect: (⍉M)[4 1;3] == 12 9
+expect: (⌽M)[2;1 4] == 8 5
+expect: (⊖M)[2 3;] == 2 4⍴5 6 7 8 1 2 3 4
+expect: (2 3⍴'abcdef')[2 1;3 2] == 2 2⍴'fecb'
+expect: (2 2⍴(1 2)(3 4)(5 6)(7 8))[;2] == (3 4)(7 8)
+expect: (12 12⍴(⍳144)>70)[10 2;3 4] == 2 2⍴1 1 0 0
+expect: (2 2 3⍴⍳12)[;2;3 1] == 2 2⍴6 4 12 10
+expect: (⍳8)[] == ⍳8
+expect: M[⊂2 4] == 8
+expect: M[(2 3)(1 4)(3 1)] == 7 4 9
+expect: M[2 2⍴⊂1 4] == 2 2⍴4
+expect: 'x'[3⍴⊂⍬] == 'xxx'
+expect: ({⍵[2;3]}M) == 7
+expect: (M[(q←q+1);q←1]) == 5
+expect: q == 2
+expect: M[;4] ⋄ M[1;2] == 2
+expect_err: M[1] => RANK
+expect_err: M[1;1;1] => RANK
+expect_err: M[1;5] => INDEX
+expect_err: M[1;¯1] => INDEX
+expect_err: M[2;'a'] => DOMAIN
+expect_err: M[1.2;1] => DOMAIN
+expect_err: M[1⋄1] => SYNTAX
+expect_err: M[1;]⋄M[; => SYNTAX
+expect_err: (⍳8)['x'] => DOMAIN
+expect_err: (⍳8)[¯9223372036854775808] => INDEX
+expect_err: M[⊂1 2 3] => LENGTH
+io: 0
+expect: M[0;0] == 1
+expect: M[;0] == 1 5 9
+expect: M[(0 0)(2 3)] == 1 12
+expect: M[0 0;2 1] == 2 2⍴3 2 3 2
+expect_err: M[3;0] => INDEX

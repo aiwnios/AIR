@@ -153,6 +153,8 @@ typedef enum {
   APL_N_DYAD,       /* x fn y */
   APL_N_INDEX,      /* y[i] (vector / scalar indexing) */
   APL_N_STRAND,     /* general nested strand `(1 2) (3 4 5)` -> APL_BOX vector */
+  APL_N_INDEX_AXES, /* X[s1;s2;...] with a linked list of axis selectors in b */
+  APL_N_SUBSCRIPT,  /* a: optional selector (zero means full axis); b: next */
 } AplNodeKind;
 
 typedef enum {
@@ -535,6 +537,8 @@ AplStatus apl_op_first(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_enclose(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_index(AplCtx *ctx, const AplArray *y, const AplArray *idx,
                        AplArray *out);
+AplStatus apl_op_index_axes(AplCtx *ctx, const AplArray *y, unsigned n,
+                            const AplArray *const *selectors, AplArray *out);
 AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,
                           int axis, AplArray *out);
 AplStatus apl_op_grade(AplCtx *ctx, const AplArray *y, bool descending,
