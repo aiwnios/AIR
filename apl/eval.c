@@ -21,6 +21,11 @@ static bool is_scalar_prim(uint8_t prim) {
   return prim >= APL_P_ADD && prim <= APL_P_NOT;
 }
 
+/* Monadic ≠ classifies major cells; dyadic ≠ remains scalar inequality. */
+static bool is_scalar_monad(uint8_t prim) {
+  return is_scalar_prim(prim) && prim != APL_P_NE;
+}
+
 static bool is_cmp_prim(uint8_t prim) {
   return prim >= APL_P_LT && prim <= APL_P_NE;
 }
@@ -2145,9 +2150,12 @@ static AplStatus apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     return apply_monad(ctx, &b->fn_ast, b->fn_root, y, out);
   }
   if (fn->kind == APL_N_PRIM) {
-    if (is_scalar_prim(fn->prim)) return eval_scalar_monad(ctx, fn->prim, y, out);
+    if (is_scalar_monad(fn->prim)) return eval_scalar_monad(ctx, fn->prim, y, out);
     switch (fn->prim) {
     case APL_P_RHO:       return apl_op_shape(ctx, y, out);
+    case APL_P_NE:
+    case APL_P_NUB_COUNT: return apl_op_unique(ctx, y, true, out);
+    case APL_P_UNIQUE:    return apl_op_unique(ctx, y, false, out);
     case APL_P_WHERE:     return apl_op_where(ctx, y, out);
     case APL_P_IOTA:      return apl_op_iota(ctx, y, out);
     case APL_P_COMMA:     return apl_op_ravel(ctx, y, out);
@@ -2257,6 +2265,7 @@ static AplStatus apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
       return eval_scalar_dyad(ctx, fn->prim, x, y, out);
     switch (fn->prim) {
     case APL_P_FOREIGN_CALL: return apl_foreign_call(ctx, x, y, out);
+    case APL_P_NUB_COUNT: return apl_op_count_in(ctx, x, y, out);
     case APL_P_RHO:       return apl_op_reshape(ctx, x, y, out);
     case APL_P_TRANSPOSE: return apl_op_transpose_axes(ctx, x, y, out);
     case APL_P_TALLY:     return apl_scalar_bool(ctx, !apl_arrays_match(x, y, ctx->ct), out);
@@ -2511,7 +2520,7 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
     AplArray y;
     TRY(apl_eval_opt(ctx, ast, n->b, &y));
     const AplNode *fn = &ast->nodes[n->a];
-    AplStatus st = (fn->kind == APL_N_PRIM && is_scalar_prim(fn->prim))
+    AplStatus st = (fn->kind == APL_N_PRIM && is_scalar_monad(fn->prim))
                  ? eval_scalar_monad_ex(ctx, fn->prim, &y, &y, out)
                  : apply_monad(ctx, ast, n->a, &y, out);
     REL(y);
@@ -2643,7 +2652,7 @@ void apl_infer_expr(const AplCtx *ctx, const AplAst *ast, AplExprId id,
         out->est_bytes = fy.est_bytes * 2u;
         return;
       }
-      if (is_scalar_prim(p) && fy.known_elem) {
+      if (is_scalar_monad(p) && fy.known_elem) {
         *out = fy;
         if (p == APL_P_NOT) out->elem = APL_BOOL;
         else if (p == APL_P_DIV || p == APL_P_POW || p == APL_P_LOG) {

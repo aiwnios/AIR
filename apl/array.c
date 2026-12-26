@@ -2088,6 +2088,123 @@ static inline uint64_t apl_mix64(uint64_t x) {
   return x;
 }
 
+/* A mixed vector is stored as boxes even for its simple scalar items. Do
+ * not confuse representation with nesting when comparing an item from a
+ * heterogeneous vector to a simple scalar from a homogeneous vector. */
+static bool set_items_equal(const AplArray *a, int64_t oa, const AplArray *b, int64_t ob, double ct) {
+  if ((a->elem == APL_BOX) != (b->elem == APL_BOX)) {
+    if (b->elem == APL_BOX) return set_items_equal(b, ob, a, oa, ct);
+    const AplArray *v = &AT_BOX(a, oa);
+    if (v->rank || !v->count || v->elem == APL_BOX) return false;
+    return set_items_equal(v, v->origin, b, ob, ct);
+  }
+  /* Match for set membership treats negative and positive zero alike. */
+  if (ct == 0.0 && (a->elem == APL_F64 || b->elem == APL_F64) &&
+      a->elem <= APL_F64 && b->elem <= APL_F64)
+    return apl_read_f64_at(a, oa) == apl_read_f64_at(b, ob);
+  return apl_elems_equal(a, oa, b, ob, ct);
+}
+
+/* Compare major cells without materializing either cell. Two nonempty
+ * arrays can be different signed-stride views of the same backing store. */
+static bool same_major(const AplArray *a, uint64_t row_a,
+                       const AplArray *b, uint64_t row_b, uint64_t items, double ct) {
+  for (uint64_t k = 0; k < items; ++k) {
+    int64_t oa = APL_OFF(a, row_a*items+k), ob = APL_OFF(b, row_b*items+k);
+    if (!set_items_equal(a, oa, b, ob, ct)) return false;
+  }
+  return true;
+}
+
+/* Stable classification of exact integer and character major cells. The
+ * hash only selects candidates, never decides equality. Keep indices in
+ * the table, not full row copies. General tolerant equality is not an
+ * equivalence relation, so it must compare *all* earlier rows instead. */
+static AplStatus unique_mask(AplCtx *ctx, const AplArray *y, AplArray *mask) {
+  uint64_t rows = y->rank ? y->extent[0] : 1;
+  TRY(apl_alloc(ctx, APL_BOOL, 1, &rows, mask));
+  if (!rows) return APL_OK;
+  uint8_t *dst = PTR_BOOL(mask);
+  uint64_t items = y->count/rows;
+  if (!items) {
+    memset(dst, 0, (size_t)rows); dst[0] = 1;
+  } else if (rows >= 16 && (IS_INT(y->elem) || y->elem == APL_CHAR)) {
+    size_t cap = 32;
+    /* A mask is already live; don't build a table that exceeds the ordinary
+     * per-array workspace budget, even for narrow/packed input. */
+    while (rows > cap/2) {
+      if (cap > SIZE_MAX / 2 / sizeof(uint64_t)) {
+        apl_release(mask); return apl_set_err(ctx, APL_ERR_LIMIT, "WS FULL: unique index too large");
+      }
+      cap *= 2;
+    }
+    if (cap > APL_ARRAY_FAST_BYTES/sizeof(uint64_t) &&
+        cap > apl_array_mem_limit_bytes()/sizeof(uint64_t)) {
+      apl_release(mask); return apl_set_err(ctx, APL_ERR_LIMIT, "WS FULL: unique index too large");
+    }
+    uint64_t *slots = calloc(cap, sizeof(*slots));
+    if (!slots) { apl_release(mask); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL: unique index"); }
+    for (uint64_t i = 0; i < rows; ++i) {
+      uint64_t hash = 0;
+      for (uint64_t k = 0; k < items; ++k)
+        hash = apl_mix64(hash ^ (uint64_t)apl_read_i64_at(y, APL_OFF(y,i*items+k)));
+      size_t pos = (size_t)hash & (cap-1);
+      while (slots[pos] && !same_major(y, i, y, slots[pos]-1, items, ctx->ct))
+        pos = (pos+1) & (cap-1);
+      dst[i] = !slots[pos];
+      if (dst[i]) slots[pos] = i+1;
+    }
+    free(slots);
+  } else {
+    for (uint64_t i = 0; i < rows; ++i) {
+      uint64_t j = 0;
+      while (j < i && !same_major(y, i, y, j, items, ctx->ct)) ++j;
+      dst[i] = j == i;
+    }
+  }
+  RANGE_BOOL(mask);
+  return APL_OK;
+}
+
+AplStatus apl_op_unique(AplCtx *ctx, const AplArray *y, bool mask_only, AplArray *out) {
+  if (mask_only) return unique_mask(ctx, y, out);
+  AplArray mask;
+  TRY(unique_mask(ctx, y, &mask));
+  AplStatus st = apl_op_compress(ctx, &mask, y, 0, out);
+  apl_release(&mask);
+  return st;
+}
+
+/* Extended Count In: for equal positive ranks, count occurrences of each
+ * left major cell among the right major cells. In the vector domain scalar
+ * arguments count as singleton vectors. Other mixed ranks involve upstream
+ * rank-extension rules; reject rather than silently flattening. */
+AplStatus apl_op_count_in(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out) {
+  CHECK_RANK(x->rank == y->rank || (x->rank <= 1 && y->rank <= 1),
+             "RANK ERROR: Count In supports equal ranks or scalars/vectors");
+  uint64_t nx = x->rank ? x->extent[0] : 1, ny = y->rank ? y->extent[0] : 1;
+  TRY(apl_alloc(ctx, APL_I64, 1, &nx, out));
+  if (!nx) return APL_OK;
+  uint64_t items = x->count/nx;
+  bool conform = true;
+  for (uint8_t d = 1; d < x->rank; ++d)
+    if (x->extent[d] != y->extent[d]) conform = false;
+  /* Match distinguishes empty character cells from empty numeric cells. */
+  if (!items && (x->elem == APL_CHAR) != (y->elem == APL_CHAR)) conform = false;
+  int64_t *dst = PTR_I64(out);
+  for (uint64_t i = 0; i < nx; ++i) {
+    int64_t n = 0;
+    if (conform) {
+      if (!items) n = (int64_t)ny;
+      else for (uint64_t j = 0; j < ny; ++j)
+        n += same_major(x, i, y, j, items, ctx->ct);
+    }
+    dst[i] = n;
+  }
+  RANGE_SET(out, 0, (int64_t)ny);
+  return APL_OK;
+}
+
 typedef struct {
   uint64_t key;
   uint64_t idx_plus1; /* 0 = empty slot; otherwise 1-based first match in X */
