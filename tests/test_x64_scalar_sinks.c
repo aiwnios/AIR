@@ -109,6 +109,7 @@ static void uses(void) {
   v[2].type=AIR_I64;b.result=2;assert(!x64_store_only_loads(&f,&L,&b).load32);
   b.result=5;b.end=64;assert(x64_store_only_loads(&f,&L,&b).load32==4);
   b.end=65;assert(!x64_store_only_loads(&f,&L,&b).load32);
+  assert(x64_block_use_bit(&b,63)==(UINT64_C(1)<<63) && !x64_block_use_bit(&b,64));
 }
 
 static void width_uses(void) {

@@ -4513,7 +4513,7 @@ static int x64_cmp_var_copy(const AirFunction *f, const AirAllocation *a,
  * is a real memory store of no more than the defined width; opaque operands,
  * promoted homes, live normalizations and wider observations veto. */
 static inline uint64_t x64_block_use_bit(const AirBlock *b,unsigned id) {
-  return id>=b->start && id<b->end ? UINT64_C(1)<<(id-b->start) : 0;
+  return id>=b->start && id<b->end && id-b->start<64 ? UINT64_C(1)<<(id-b->start) : 0;
 }
 typedef struct { uint64_t load8,load16,load32,cmp8; } X64LowStoreSinks;
 static X64LowStoreSinks x64_store_only_loads(const AirFunction *f,const X64Layout *L,const AirBlock *b) {
@@ -5992,7 +5992,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           cmp_val = (int)i;
         }
         if (flags_copy >= 0 && i == b->result) break;
-        if (a->reg[i]>=0 && (low_sinks.cmp8&x64_block_use_bit(b,i)))
+        if (low_sinks.cmp8 && a->reg[i]>=0 && (low_sinks.cmp8&x64_block_use_bit(b,i)))
           x64_setcc_byte(s,x64_cc_from_air((AirCc)v->aux),dst);
         else x64_setcc(s, x64_cc_from_air((AirCc)v->aux), dst);
         x64_store_result_gpr(s, a, L, i, dst);
@@ -6213,7 +6213,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         }
         int width = v->aux & 0xf;
         int is_signed = (v->aux >> 4) & 1;
-        uint64_t load_bit=x64_block_use_bit(b,i);
+        uint64_t load_bit=(low_sinks.load8|low_sinks.load16|low_sinks.load32)?x64_block_use_bit(b,i):0;
         int byte_low=a->reg[i]>=0 && (low_sinks.load8&load_bit)!=0;
         if ((low_sinks.load8|low_sinks.load16|low_sinks.load32)&load_bit) is_signed=0;
         int is_f64 = (v->aux >> 5) & 1;
