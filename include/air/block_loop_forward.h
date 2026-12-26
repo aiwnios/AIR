@@ -25,7 +25,7 @@ typedef struct {
   unsigned base_pos; /* original AirValue index of base node */
   uint64_t base_imm; /* original imm for FRAME_ADDR / DATA_ADDR */
   int has_iv;
-  unsigned iv_slot;
+  unsigned iv_slot, iv_get; /* source VGET, not the later address use */
   int iv_sext4;      /* 1 iff IV expression passed through 32-bit AIR_SEXT */
   int64_t scale;     /* byte stride per IV unit (power of 2: 1,2,4,8) */
   int64_t off;       /* constant byte offset from base + iv*scale */
@@ -99,13 +99,27 @@ static inline int air_lf_imm64(const AirFunction *f, unsigned id, int64_t *out) 
   return 1;
 }
 
-/* Extract a scaled index term `(iv + iv_off) * scale` from `id`.
+/* Pointer arithmetic may wrap in AIR, but this proof uses signed byte
+ * offsets. On an unrepresentable offset, decline instead of overflowing. */
+static inline int air_lf_add_offset(int64_t *sum, int64_t c, int subtract) {
+  if (subtract) {
+    if (c == INT64_MIN) return 0;
+    c = -c;
+  }
+  if ((c > 0 && *sum > INT64_MAX - c) || (c < 0 && *sum < INT64_MIN - c)) return 0;
+  *sum += c;
+  return 1;
+}
+
+/* Extract a scaled index term `iv * scale + byte_off` from `id`.
  * Accepts 64-bit IVs directly or 32-bit sign-extended IVs (AIR_SEXT aux=4),
  * declining unsigned 32-bit ZEXT over ADD to avoid wrap-around mismatches. */
 static inline int air_lf_parse_scaled_iv(const AirFunction *f, unsigned id,
                                          unsigned *iv_slot, int64_t *scale_out,
-                                         int64_t *iv_off_out, int *sext4_out) {
-  int64_t scale = 1, iv_off = 0;
+                                         int64_t *byte_off_out, int *sext4_out,
+                                         unsigned *iv_get_out) {
+  int64_t scale = 1, byte_off = 0;
+  unsigned sext_bias = 0;
   int sext4 = 0;
   unsigned cur = id;
   for (unsigned d = 0; d < 8; d++) {
@@ -115,7 +129,7 @@ static inline int air_lf_parse_scaled_iv(const AirFunction *f, unsigned id,
     if (v->op == AIR_SHL) {
       int64_t sh = 0;
       if (!air_lf_imm64(f, v->b, &sh) || sh < 0 || sh > 3) return 0;
-      if (scale > (INT64_MAX >> sh)) return 0;
+      if (sext4 || scale > (8 >> sh)) return 0;
       scale <<= sh;
       cur = v->a;
       continue;
@@ -123,11 +137,11 @@ static inline int air_lf_parse_scaled_iv(const AirFunction *f, unsigned id,
     if (v->op == AIR_MUL) {
       int64_t k = 0;
       if (air_lf_imm64(f, v->b, &k) && (k == 1 || k == 2 || k == 4 || k == 8)) {
-        if (scale > INT64_MAX / k) return 0;
+        if (sext4 || scale > 8 / k) return 0;
         scale *= k; cur = v->a; continue;
       }
       if (air_lf_imm64(f, v->a, &k) && (k == 1 || k == 2 || k == 4 || k == 8)) {
-        if (scale > INT64_MAX / k) return 0;
+        if (sext4 || scale > 8 / k) return 0;
         scale *= k; cur = v->b; continue;
       }
       return 0;
@@ -140,22 +154,23 @@ static inline int air_lf_parse_scaled_iv(const AirFunction *f, unsigned id,
     if (v->op == AIR_ADD || v->op == AIR_SUB) {
       int64_t c = 0;
       if (air_lf_imm64(f, v->b, &c)) {
-        if (v->op == AIR_SUB) {
-          if (c == INT64_MIN) return 0;
-          c = -c;
-        }
         if (c < -4096 || c > 4096) return 0;
-        iv_off += c;
+        if (v->op == AIR_SUB) c = -c;
         cur = v->a;
-        continue;
-      }
-      if (v->op == AIR_ADD && air_lf_imm64(f, v->a, &c)) {
+      } else if (v->op == AIR_ADD && air_lf_imm64(f, v->a, &c)) {
         if (c < -4096 || c > 4096) return 0;
-        iv_off += c;
         cur = v->b;
-        continue;
+      } else return 0;
+      /* Walking outside-in: a constant is multiplied only by scales
+       * already crossed. (i<<3)+8 and (i+8)<<3 differ by 56 bytes. */
+      byte_off += scale * c; /* <=8 terms, scale<=8, |c|<=4096 */
+      if (sext4) {
+        /* In the proved i32 interval, only i and i+/-1 are allowed
+         * beneath a cast. Do not commute a scale through truncation. */
+        sext_bias += (unsigned)(c < 0 ? -c : c);
+        if (sext_bias > 1) return 0;
       }
-      return 0;
+      continue;
     }
     if (v->op == AIR_VGET) {
       if (v->imm >= f->nvars || v->aux || v->type != f->vars[v->imm].type)
@@ -163,7 +178,8 @@ static inline int air_lf_parse_scaled_iv(const AirFunction *f, unsigned id,
       if (scale != 1 && scale != 2 && scale != 4 && scale != 8) return 0;
       *iv_slot = (unsigned)v->imm;
       *scale_out = scale;
-      *iv_off_out = iv_off;
+      *byte_off_out = byte_off;
+      *iv_get_out = cur;
       *sext4_out = sext4;
       return 1;
     }
@@ -182,11 +198,12 @@ static inline int air_lf_parse_base(const AirFunction *f, unsigned id, AirLfAddr
     if (v->op == AIR_ADD || v->op == AIR_SUB) {
       int64_t c = 0;
       if (air_lf_imm64(f, v->b, &c)) {
-        extra += (v->op == AIR_ADD) ? c : -c;
+        if (!air_lf_add_offset(&extra, c, v->op == AIR_SUB)) return 0;
         cur = v->a; continue;
       }
       if (v->op == AIR_ADD && air_lf_imm64(f, v->a, &c)) {
-        extra += c; cur = v->b; continue;
+        if (!air_lf_add_offset(&extra, c, 0)) return 0;
+        cur = v->b; continue;
       }
       return 0;
     }
@@ -196,8 +213,7 @@ static inline int air_lf_parse_base(const AirFunction *f, unsigned id, AirLfAddr
       out->base_arg = (v->op == AIR_DATA_ADDR) ? (unsigned)v->aux : 0u;
       out->base_pos = cur;
       out->base_imm = v->imm;
-      out->off += extra;
-      return 1;
+      return air_lf_add_offset(&out->off, extra, 0);
     }
     if (v->op == AIR_VGET) {
       if (v->imm >= f->nvars || v->aux || v->type != f->vars[v->imm].type)
@@ -206,16 +222,14 @@ static inline int air_lf_parse_base(const AirFunction *f, unsigned id, AirLfAddr
       out->base_op = AIR_VGET;
       out->base_arg = (unsigned)v->imm;
       out->base_pos = cur;
-      out->off += extra;
-      return 1;
+      return air_lf_add_offset(&out->off, extra, 0);
     }
     if (v->op == AIR_ARG) {
       out->has_base = 1;
       out->base_op = AIR_ARG;
       out->base_arg = (unsigned)v->imm;
       out->base_pos = cur;
-      out->off += extra;
-      return 1;
+      return air_lf_add_offset(&out->off, extra, 0);
     }
     return 0;
   }
@@ -238,29 +252,32 @@ static inline int air_lf_parse_addr(const AirFunction *f, unsigned id,
     if (v->op == AIR_ADD || v->op == AIR_SUB) {
       int64_t c = 0;
       if (air_lf_imm64(f, v->b, &c)) {
-        off += (v->op == AIR_ADD) ? c : -c;
+        if (!air_lf_add_offset(&off, c, v->op == AIR_SUB)) return 0;
         cur = v->a; continue;
       }
       if (v->op == AIR_ADD && air_lf_imm64(f, v->a, &c)) {
-        off += c; cur = v->b; continue;
+        if (!air_lf_add_offset(&off, c, 0)) return 0;
+        cur = v->b; continue;
       }
       if (v->op == AIR_ADD) {
         /* Try both (base + scaled_iv) and (scaled_iv + base). */
         for (int side = 0; side < 2; side++) {
           unsigned b_id = side ? v->b : v->a;
           unsigned i_id = side ? v->a : v->b;
-          unsigned iv = 0;
-          int64_t sc = 0, iv_off = 0;
+          unsigned iv = 0, iv_get = 0;
+          int64_t sc = 0, byte_off = 0;
           int sx = 0;
-          if (!air_lf_parse_scaled_iv(f, i_id, &iv, &sc, &iv_off, &sx))
+          if (!air_lf_parse_scaled_iv(f, i_id, &iv, &sc, &byte_off, &sx, &iv_get))
             continue;
           if (have_iv && iv != expected_iv) continue;
           AirLfAddr cand = {0};
-          cand.off = off + iv_off * sc;
+          cand.off = off;
+          if (!air_lf_add_offset(&cand.off, byte_off, 0)) continue;
           if (!air_lf_parse_base(f, b_id, &cand)) continue;
           if (cand.base_op == AIR_VGET && cand.base_arg == iv) continue;
           cand.has_iv = 1;
           cand.iv_slot = iv;
+          cand.iv_get = iv_get;
           cand.scale = sc;
           cand.iv_sext4 = sx;
           *out = cand;
@@ -276,6 +293,7 @@ static inline int air_lf_parse_addr(const AirFunction *f, unsigned id,
       out->has_base = 0;
       out->has_iv = 1;
       out->iv_slot = (unsigned)v->imm;
+      out->iv_get = cur;
       out->scale = 1;
       out->off = off;
       return 1;
@@ -296,7 +314,8 @@ static inline int air_lf_same_base(const AirLfAddr *a, const AirLfAddr *b) {
 
 static inline int air_lf_same_addr(const AirLfAddr *a, const AirLfAddr *b) {
   return air_lf_same_base(a, b) && a->has_iv == b->has_iv &&
-         a->iv_slot == b->iv_slot && a->scale == b->scale && a->off == b->off;
+         a->iv_slot == b->iv_slot && a->scale == b->scale && a->off == b->off &&
+         a->iv_sext4 == b->iv_sext4;
 }
 
 /* Verify that `vset_id` is `VSET(iv_slot, ADD(VGET(iv_slot), IMM(step)))`
@@ -372,9 +391,8 @@ static inline int air_lf_val_is_i32_bound(const AirFunction *f, unsigned pre,
 
 /* For a 32-bit signed IV (`int i`), verify the loop header guards `i` with a
  * signed upper-bound test (`i < lim` or `lim > i`) against a proven 32-bit
- * upper bound (`<= INT32_MAX`), and when a negative IV offset is used (e.g.
- * `a[i - 1]`), verify the preheader initializes `i >= -min_iv_off` so neither
- * `i + 1` nor `i + min_iv_off` can wrap 32-bit signed boundaries. */
+ * upper bound (`<= INT32_MAX`) and a nonnegative constant initial IV. The
+ * caller requires step=1 and at most one unit of bias under a cast. */
 static inline int air_lf_iv32_safe(const AirFunction *f, unsigned head,
                                    unsigned pre, uint64_t body_mask,
                                    unsigned iv_slot, int header_exit_taken,
@@ -433,8 +451,10 @@ static inline int air_lf_iv32_safe(const AirFunction *f, unsigned head,
   if (!iv_lt_bound || !air_lf_val_is_i32_bound(f, pre, bound_raw, body_mask))
     return 0;
 
-  if (min_iv_off < 0) {
-    /* Require a visible non-negative initial seed in the preheader (`i >= -min_iv_off`). */
+  {
+    /* Together with step=1 and the signed upper bound, a visible in-range
+     * seed proves each active IV lies in [0,INT32_MAX-1]. This makes every
+     * admitted SEXT(i+/-1) exact. Also keep the negative-index guard. */
     const AirBlock *pb = &f->block[pre];
     int found_init = 0;
     for (unsigned end = pb->end; end > pb->start;) {
@@ -445,8 +465,8 @@ static inline int air_lf_iv32_safe(const AirFunction *f, unsigned head,
         while (f->v[src].op == AIR_COPY ||
                (f->v[src].op == AIR_SEXT && f->v[src].aux == 4))
           src = f->v[src].a;
-        if (air_lf_imm64(f, src, &init_v) && init_v >= -min_iv_off &&
-            init_v <= INT32_MAX - 1)
+        if (air_lf_imm64(f, src, &init_v) && init_v >= 0 && init_v <= INT32_MAX - 1 &&
+            (min_iv_off >= 0 || (min_iv_off != INT64_MIN && init_v >= -min_iv_off)))
           found_init = 1;
         break;
       }
@@ -536,7 +556,7 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
 
   /* Flatten body chain value indices in exact execution order and verify
    * every instruction is in the safe allowlist. */
-  unsigned body_ids[AIR_LF_VALUES];
+  uint16_t body_ids[AIR_LF_VALUES], body_pos[AIR_LF_VALUES];
   unsigned nbody = 0;
   for (unsigned ci = 0; ci < p->nchain; ci++) {
     const AirBlock *cb = &f->block[p->chain[ci]];
@@ -547,7 +567,8 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
           (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)))
         return 0;
       if (nbody >= AIR_LF_VALUES) return 0;
-      body_ids[nbody++] = i;
+      body_pos[i] = (uint16_t)nbody;
+      body_ids[nbody++] = (uint16_t)i;
     }
   }
 
@@ -601,8 +622,12 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
       AirLfAddr cand;
       if (!air_lf_parse_addr(f, st->a, iv_slot, 1, &cand)) continue;
       if (!air_lf_same_base(&ld_a, &cand) || cand.scale != ld_a.scale) continue;
-      int64_t expected_diff = (si < iv_set_pos) ? (int64_t)w : 0;
-      if (cand.off - ld_a.off != expected_diff) continue;
+      /* A store after the increment can still use an address formed from
+       * the old IV (e.g. a[i++]=v). Compare its defining VGET in body
+       * execution order, not the STORE instruction or physical block ID. */
+      int64_t expected_off = ld_a.off;
+      if (body_pos[cand.iv_get] < iv_set_pos && !air_lf_add_offset(&expected_off, w, 0)) continue;
+      if (cand.off != expected_off) continue;
       st_pos = si;
       st_a = cand;
       break;
@@ -613,7 +638,7 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
      * preheader init proof when accessing negative offsets like a[i-1]). */
     if (iv_sext4 || ld_a.iv_sext4 || st_a.iv_sext4) {
       int64_t min_iv_off = (ld_a.off < st_a.off ? ld_a.off : st_a.off) / ld_a.scale;
-      if (!air_lf_iv32_safe(f, h, p->pre, cfg->members[h], iv_slot,
+      if (iv_step != 1 || !air_lf_iv32_safe(f, h, p->pre, cfg->members[h], iv_slot,
                             p->header_exit_taken, min_iv_off))
         continue;
     }

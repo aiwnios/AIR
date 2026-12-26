@@ -186,7 +186,117 @@ static void test_basic_and_negatives(void) {
   v[24] = saved24;
 }
 
+/* Independent expression evaluator exercises constants on either side of
+ * scales without relying on one frontend's chosen tree or config. */
+static void test_affine_expression(void) {
+  const uint64_t inputs[] = {0, 1, 23, UINT64_MAX - 2};
+  AirValue v[16]; AirVar var = {.type = AIR_U64};
+  AirFunction f = {.v = v, .vars = &var, .nvars = 1};
+  uint32_t rng = 7169;
+  for (unsigned t = 0; t < 1024; ++t) {
+    uint64_t value[N(inputs)]; memcpy(value, inputs, sizeof value);
+    unsigned n = 1, id = 0, scale = 1;
+    v[0] = (AirValue)V(VGET,U64,0,0,0,0);
+    for (unsigned k = 0; k < 6; ++k) {
+      rng = rng * 1664525u + 1013904223u;
+      unsigned op = (rng >> 12) & 3;
+      if (scale == 8) op &= 1;
+      int c = op == 3 ? 1 : op == 2 ? 2 : (int)((rng >> 20) % 97u) - 48;
+      unsigned im = n++; v[im] = (AirValue)V(IMM,U64,0,0,(uint64_t)c,0);
+      int swap = (op == 0 || op == 2) && (rng & 32);
+      v[n] = (AirValue){.op = (AirOp[]){AIR_ADD,AIR_SUB,AIR_MUL,AIR_SHL}[op],
+                        .type = AIR_U64, .a = swap ? im : id, .b = swap ? id : im};
+      id = n++;
+      if (op >= 2) scale *= 2;
+      for (unsigned j = 0; j < N(inputs); ++j) {
+        if (op == 0) value[j] += (uint64_t)c;
+        else if (op == 1) value[j] -= (uint64_t)c;
+        else value[j] *= 2;
+      }
+    }
+    unsigned slot, get; int sx; int64_t sc, off;
+    f.nv = n;
+    assert(air_lf_parse_scaled_iv(&f,id,&slot,&sc,&off,&sx,&get));
+    assert(!slot && !get && !sx && sc == (int64_t)scale);
+    for (unsigned j = 0; j < N(inputs); ++j)
+      assert(value[j] == inputs[j] * (uint64_t)sc + (uint64_t)off);
+  }
+  /* Never move truncation across a multiply; signed-bias proof is only
+   * for i or i+/-1 and representable signed byte offsets. */
+  v[0] = (AirValue)V(VGET,U64,0,0,0,0); v[1] = (AirValue)V(IMM,U64,0,0,2,0);
+  v[2] = (AirValue)V(MUL,U64,0,1,0,0); v[3] = (AirValue)V(SEXT,I64,2,0,0,4);
+  unsigned slot, get; int sx; int64_t sc, off;
+  assert(!air_lf_parse_scaled_iv(&f,3,&slot,&sc,&off,&sx,&get));
+  v[2].op = AIR_ADD;
+  assert(!air_lf_parse_scaled_iv(&f,3,&slot,&sc,&off,&sx,&get));
+  off = INT64_MAX; assert(!air_lf_add_offset(&off,1,0));
+  off = INT64_MIN; assert(!air_lf_add_offset(&off,1,1));
+  off = 0; assert(!air_lf_add_offset(&off,INT64_MIN,1));
+}
+
+/* Aligned 64-bit addresses. OUTER is a real recurrence with a constant added
+ * after scaling. SPLIT looks similar but writes eight elements ahead. STALE
+ * stores through an address saved before the increment; FRESH uses the new IV. */
+enum { LF_OUTER, LF_SPLIT, LF_STALE, LF_FRESH };
+static void test_affine_order(unsigned which) {
+  AirValue *orig; AirBlock *orig_b;
+  AirFunction f=build_i8_prefix(&orig,&orig_b);
+  AirValue v[64]; AirBlock b[4];
+  memcpy(v,orig,12*sizeof *v); memcpy(b,orig_b,sizeof b);
+  f.v=v; f.block=b; unsigned n=12;
+#define PUT(op,ty,x,y,i,m) (v[n]=(AirValue)V(op,ty,x,y,i,m),n++)
+  unsigned base=PUT(VGET,U64,0,0,0,0), iv=PUT(VGET,U64,0,0,3,0);
+  unsigned sh=PUT(IMM,U64,0,0,3,0), eight=PUT(IMM,U64,0,0,8,0);
+  unsigned scaled=PUT(SHL,U64,iv,sh,0,0), offset=PUT(ADD,U64,scaled,eight,0,0);
+  unsigned addr=PUT(ADD,U64,base,offset,0,0), ld=PUT(LOAD,U64,addr,0,0,8);
+  unsigned k=PUT(IMM,U64,0,0,5,0), val=PUT(ADD,U64,ld,k,0,0);
+  unsigned one=PUT(IMM,U64,0,0,1,0), next=PUT(ADD,U64,iv,one,0,0);
+  unsigned dest=addr;
+  if(which==LF_OUTER) dest=PUT(ADD,U64,addr,eight,0,0);
+  if(which==LF_SPLIT){
+    unsigned nine=PUT(IMM,U64,0,0,9,0), j=PUT(ADD,U64,iv,nine,0,0);
+    unsigned off=PUT(SHL,U64,j,sh,0,0); dest=PUT(ADD,U64,base,off,0,0);
+  }
+  if(which==LF_FRESH||which==LF_STALE){
+    PUT(VSET,U64,next,0,3,0);
+    if(which==LF_FRESH){
+      unsigned j=PUT(VGET,U64,0,0,3,0), s=PUT(SHL,U64,j,sh,0,0);
+      unsigned off=PUT(ADD,U64,s,eight,0,0); dest=PUT(ADD,U64,base,off,0,0);
+    }
+  }
+  PUT(STORE,U64,dest,val,0,8);
+  if(which==LF_OUTER||which==LF_SPLIT) PUT(VSET,U64,next,0,3,0);
+#undef PUT
+  b[3].end=f.nv=n; assert(air_valid(&f));
+  AirLoopForward p; int planned=air_loop_forward_plan(&f,&p);
+  int should_forward=which==LF_OUTER||which==LF_FRESH;
+  assert(planned==should_forward);
+  AirFunction transformed={0};
+  if(planned){
+    assert(p.ld_addr.off==8);
+    assert(air_function_clone(&f,&transformed));
+    assert(air_loop_forward_apply(&transformed,&p));
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  for(int mode=0;mode<=planned;mode++) {
+    AirMachineCode mc={0}; assert(air_compile_copy(AIR_TARGET_X64_SYSV,mode?&transformed:&f,&mc));
+    void *rx=mmap(0,mc.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(rx!=MAP_FAILED);memcpy(rx,mc.bytes,mc.size);assert(!mprotect(rx,mc.size,PROT_READ|PROT_EXEC));
+    int64_t (*fn)(uint64_t *,uint64_t,int64_t)=rx;
+    for(unsigned trips=0;trips<=40;trips++){
+      uint64_t a[64], ref[64]; for(unsigned j=0;j<64;j++) a[j]=ref[j]=67*j+13;
+      for(unsigned j=0;j<trips;j++)ref[j+(which==LF_SPLIT?9:which==LF_STALE?1:2)]=ref[j+1]+5;
+      assert(fn(a,trips,5)==0);assert(!memcmp(a,ref,sizeof a));
+    }
+    assert(!munmap(rx,mc.size));air_machine_code_dispose(&mc);
+  }
+#endif
+  if(planned) air_function_free(&transformed);
+}
+
 int main(void) {
+  test_affine_expression();
+  for(unsigned i=0;i<4;i++)test_affine_order(i);
   test_basic_and_negatives();
   puts("AIR loop forward: OK");
   return 0;
