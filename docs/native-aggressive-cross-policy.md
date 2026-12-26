@@ -86,21 +86,22 @@ change versus independent main's original parent-admission defaults.
 
 ## Holdouts and compatibility
 
-* `AIR_LOOP_CACHE` stays explicitly experimental, **not** part of the
-  aggressive tier. The conservative alias guard in c7be8db does not prove
+* `--air-loop-cache` stays explicitly experimental, **not** part of the
+  aggressive tier; `--no-air-loop-cache` disables it. The conservative alias guard in c7be8db does not prove
   the complete planner profitable or ready for automatic admission.
-* `AIR_LOOP_FORWARD` remains the existing individually opt-in planner,
+* `--air-loop-forward` remains the corrected, individually opt-in planner,
   not part of this aggressive policy. Its same-function trial clone
   preserves the marked feature array, just like the loop-cache trial.
+* `--no-air-sched-hazard-cert` is a veto of the existing RISC scheduler
+  certificate; the default remains on. Both controls resolve per TU.
 * `AIR_WIDE_FLOW`, `AIR_NO_BITSET_DSE`, `AIR_NO_XBLK_RLE`, and
   `AIR_NO_MSSA` remain existing activation/ablation paths. Reserved IDs
-  12–16 and 18–19 (including tier SCCP, loop-cache and scheduler hazard
-  certificate policy) are not activated by this integration; further
-  behavior changes need separate review.
-* Existing layout numeric tuning remains independent of this array:
-  `AIR_X64_ICACHE_ALIGN` and `AIR_X64_ICACHE_PAD`, and the already
-  published `--air-fn-layout-align=BYTES` and
-  `--air-fn-layout-cold=PERCENT`. They do not enable layout themselves.
+  12–16 (including tier SCCP) require separate behavior reviews.
+* `--air-x64-icache-align=BYTES` and `--air-x64-icache-pad=BYTES` tune
+  an already active x64 I-cache layout; the legacy numeric environment
+  variables no longer affect generation. The function-layout controls
+  `--air-fn-layout-align=BYTES` and `--air-fn-layout-cold=PERCENT` remain
+  independent. Numeric options do not activate layout themselves.
   Do not silently activate branch-relaxation/line-fit or any other
   unreviewed optimization.
 * Trace, verification, census, report paths, toolchain overrides and PGO

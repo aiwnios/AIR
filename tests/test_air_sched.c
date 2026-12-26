@@ -599,7 +599,7 @@ static void test_cir_hazard_certificate(void) {
 /* 5c. Measured win: many ready candidates plus one false alias. The store
  * through p is conservatively ordered before every load through q; the
  * certificate proves the pairs independent, the chosen order changes and the
- * estimated critical path shrinks. AIR_SCHED_HAZARD_CERT_OFF=1 is the same
+ * estimated critical path shrinks. --no-air-sched-hazard-cert is the same
  * control at the C frontend (no certificate is attached there). */
 typedef struct {
   AirValue v[80];

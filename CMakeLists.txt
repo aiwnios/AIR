@@ -247,10 +247,16 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/loop_cache.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_loop_cache PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_x64_scalar_sinks COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_scalar_sinks.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_x64_scalar_sinks PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_loop_forward COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/loop_forward.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_loop_forward PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_sched_hazard_policy COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/sched_hazard_policy.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_sched_hazard_policy PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_call_affinity COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/call_affinity.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
@@ -1746,6 +1752,9 @@ if(AIR_BUILD_TESTS)
   add_test(NAME air_stack_machine_abi COMMAND test_stack_machine_abi)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING
      AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
+    add_executable(test_x64_scalar_sinks tests/test_x64_scalar_sinks.c)
+    target_link_libraries(test_x64_scalar_sinks PRIVATE AIR::air)
+    add_test(NAME air_x64_scalar_sinks COMMAND test_x64_scalar_sinks)
     add_executable(test_x64_frame_xor tests/test_x64_frame_xor.c)
     target_link_libraries(test_x64_frame_xor PRIVATE AIR::air)
     add_test(NAME air_x64_frame_xor COMMAND test_x64_frame_xor)

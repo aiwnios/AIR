@@ -611,6 +611,11 @@ typedef struct AirFunction {
   unsigned argc, param_cap;
   int ret_f64;
   uint8_t sysv_ret_abi; /* AIR_RET consumes the padded result's address */
+  /* C definition has a true void result. A typed option alone is not proof.
+   * Former padding; only read when the separate VOID_RETURN feature is set.
+   * Not serialized; deferred snapshots clear it, same-function AOT trials
+   * explicitly carry the original witness. */
+  uint8_t c_void_result;
   int is_vararg;
   int is_aot;
   uint8_t enable_unroll; /* Run bounded known-trip loop unroll before codegen. */
@@ -631,6 +636,7 @@ typedef struct AirFunction {
   uint32_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
   uint8_t native_schedule_full; /* AOT only: full native scheduler without e-graph. */
   uint8_t x64_select; /* AIR_X64_SELECT_*; per producer, not serialized. */
+  AirX64IcacheTuning x64_icache_tuning; /* old padding: read only with ICACHE_TUNING */
   AirX64OptStats *x64_opt_stats; /* Optional borrowed pre-scheduler statistics. */
   /* Optional x64 encoder-native DWARF state stream. A negative register
      sets CFA (rsp-entry= -1, rsp-after-push= -2, rbp= -3) or is one of
@@ -743,6 +749,18 @@ static inline int air_function_pair_tile_enabled(const AirFunction *f) {
 static inline void air_function_set_features(AirFunction *f, AirFeatures features) {
   f->features=features;
   f->x64_opt_flags |= AIR_OPT_FEATURES;
+}
+
+/* A general/deferred clone clears producer policy. A synchronous trial of
+ * the same function restores the marked record, including its typed payload. */
+static inline void air_function_restore_trial_features(AirFunction *dst, const AirFunction *src) {
+  if (src->x64_opt_flags & AIR_OPT_FEATURES) {
+    air_function_set_features(dst,src->features);
+    if (air_features_test(&src->features,AIR_OPT_FEATURE_ICACHE_TUNING))
+      dst->x64_icache_tuning=src->x64_icache_tuning;
+    if (air_features_test(&src->features,AIR_OPT_FEATURE_VOID_RETURN))
+      dst->c_void_result=src->c_void_result;
+  }
 }
 
 /* Zero a function descriptor before filling it in. Every optional pointer and

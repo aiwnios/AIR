@@ -306,29 +306,39 @@ def main():
         src.write_text(CASES)
         oracle.write_text(ORACLE)
 
-        def run(cc, value, verify=False):
+        def run(cc, value=(), verify=False, tier="-O3", poison=False):
             env = dict(os.environ, AIR_LOOP_FORWARD_TRACE="1")
+            for key in ("AIR_CROSS_SSA","AIR_CROSS_SSA_ALLOC","AIR_CROSS_SSA_SIMD","AIR_LOOP_FORWARD"):
+                env.pop(key, None)
             if verify:
                 env["AIR_ALLOC_VERIFY"] = "1"
-            if value is None:
-                env.pop("AIR_LOOP_FORWARD", None)
-            else:
-                env["AIR_LOOP_FORWARD"] = value
-            cp = sp.run([cc, "-O3", "-fno-asynchronous-unwind-tables", "-c", src, "-o", obj],
+            if poison:
+                env["AIR_LOOP_FORWARD"] = "1"
+            args = [] if cc == host else ["--no-air-cross-ssa", "--no-air-cross-alloc", "--no-air-cross-simd"]
+            cp = sp.run([cc, tier, "-fno-asynchronous-unwind-tables", *args, *value, "-c", src, "-o", obj],
                         env=env, capture_output=True, check=True, text=True)
             sp.run([host, "-O2", obj, oracle, "-o", exe], check=True)
             return obj.read_bytes(), sp.check_output([exe], text=True).strip(), cp.stderr
 
-        ref_out = run(host, None)[1]
-        unset_b, unset_out, unset_err = run(aircc, None)
-        off_b, off_out, off_err = run(aircc, "0")
-        on_b, on_out, on_err = run(aircc, "1", verify=True)
+        ref_out = run(host)[1]
+        unset_b, unset_out, unset_err = run(aircc)
+        off_b, off_out, off_err = run(aircc, ("--no-air-loop-forward",))
+        on_b, on_out, on_err = run(aircc, ("--air-loop-forward",), verify=True)
 
-        assert unset_b == off_b, "default-off object bytes must match AIR_LOOP_FORWARD=0"
-        assert on_b != off_b, "AIR_LOOP_FORWARD=1 must change generated code"
+        assert unset_b == off_b, "default-off object bytes must match typed disable"
+        assert on_b != off_b, "explicit loop forwarding must change generated code"
         assert unset_out == off_out == on_out == ref_out, (
             f"output mismatch: ref={ref_out} off={off_out} on={on_out}")
         assert "loop-forward" not in unset_err + off_err
+        assert run(aircc, poison=True)[0] == off_b
+        assert run(aircc, ("--air-loop-forward", "--no-air-loop-forward"))[0] == off_b
+        assert run(aircc, ("--no-air-loop-forward", "--air-loop-forward"))[0] == on_b
+        aggressive = run(aircc, tier="-O3-aggressive")
+        aggressive_off = run(aircc, ("--no-air-loop-forward",), tier="-O3-aggressive")
+        aggressive_on = run(aircc, ("--air-loop-forward",), tier="-O3-aggressive", verify=True)
+        assert aggressive[0] == aggressive_off[0] and "loop-forward" not in aggressive[2]
+        assert aggressive[1] == aggressive_off[1] == aggressive_on[1] == ref_out
+        assert "loop-forward prefix_u64 " in aggressive_on[2]
 
         expected_pos = (
             "prefix_u64", "delta_decode_i32", "delta_decode_i32_idx1",

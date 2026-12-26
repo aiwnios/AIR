@@ -3133,12 +3133,22 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   if(opt_report_path){
     opt_report_fp=!strcmp(opt_report_path,"-")?stderr:fopen(opt_report_path,"a");
   }
-  const char *lc_mode=getenv("AIR_LOOP_CACHE");
-  bool loop_cache=lc_mode&&!strcmp(lc_mode,"1")&&options&&!m->lto&&options->global_regalloc&&
+  /* Resolve TU policy once. In particular a generic option/feature record
+   * may request the load selector, but cannot certify a void result. */
+  AirFeatures native_features=options?options->features:(AirFeatures){0};
+  bool scalar_sinks=options&&options->features_valid&&options->aggressive_aot&&
+      mod_target==CIR_TARGET_X86_64&&!m->lto&&local_pic&&m->nlinks<=32&&!verify_placement;
+  bool void_request=scalar_sinks&&options->x64_void_return;
+  bool narrow_request=scalar_sinks&&air_features_test(&native_features,AIR_OPT_FEATURE_NARROW_STORE_LOAD);
+  air_features_set(&native_features,AIR_OPT_FEATURE_VOID_RETURN,0);
+  air_features_set(&native_features,AIR_OPT_FEATURE_NARROW_STORE_LOAD,0);
+  bool loop_cache=options&&air_features_test(&options->features,AIR_OPT_FEATURE_LOOP_CACHE)&&
+      !m->lto&&options->global_regalloc&&
       !options->pgo_gen_path&&!options->pgo_use_path&&!verify_placement&&
       mod_target==CIR_TARGET_X86_64&&!wasm_target;
-  const char *lf_mode=getenv("AIR_LOOP_FORWARD");
-  bool loop_forward=lf_mode&&!strcmp(lf_mode,"1")&&options&&!m->lto&&
+  const bool sched_hazard_cert=mod_target!=CIR_TARGET_X86_64&&
+      !(options&&air_features_test(&options->features,AIR_OPT_FEATURE_NO_SCHED_HAZARD_CERT));
+  bool loop_forward=options&&air_features_test(&options->features,AIR_OPT_FEATURE_LOOP_FORWARD)&&!m->lto&&
       options->global_regalloc&&!options->pgo_gen_path&&!options->pgo_use_path&&
       !verify_placement&&!wasm_target;
   bool loop_forward_trace=loop_forward&&getenv("AIR_LOOP_FORWARD_TRACE")!=NULL;
@@ -3198,7 +3208,30 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(options) {
       if(options->features_valid&&
          (s.target==CIR_TARGET_X86_64||s.target==CIR_TARGET_AARCH64)) {
-        air_function_set_features(&s.f,options->features);
+        AirFeatures features=native_features;
+        if((void_request||narrow_request)&&!s.src->ms_abi&&!s.src->variadic&&!s.src->weak){
+          bool scalar=s.src->result.kind==CIR_VOID||s.src->result.kind==CIR_PTR||
+                      (s.src->result.kind==CIR_INT&&s.src->result.bits<=64);
+          /* local_pic distinguishes compiler-owned x87 helpers from any
+           * source assembly that can redefine symbol binding. Only a link
+           * involving this definition precludes its source-type proof. */
+          for(size_t k=0;scalar&&k<m->nlinks;k++){
+            const CirLink *link=&m->links[k];
+            if(!strcmp(link->name,s.src->name)||(link->target&&!strcmp(link->target,s.src->name)))scalar=false;
+          }
+          for(size_t p=0;scalar&&p<s.src->nparams;p++){
+            CirType t=s.src->params[p];
+            if(t.kind!=CIR_PTR&&(t.kind!=CIR_INT||t.bits>64))scalar=false;
+          }
+          if(scalar){
+            /* Never drop an integer or sret result. Only the native selector
+             * consumes this certificate; shared AIR_RET remains unchanged. */
+            s.f.c_void_result=(uint8_t)(void_request&&s.src->result.kind==CIR_VOID);
+            air_features_set(&features,AIR_OPT_FEATURE_VOID_RETURN,s.f.c_void_result);
+            air_features_set(&features,AIR_OPT_FEATURE_NARROW_STORE_LOAD,narrow_request);
+          }
+        }
+        air_function_set_features(&s.f,features);
         /* Per-function ms_abi is not admitted for these two native SysV
            selector requests, matching the prior x64_select gating. */
         if(s.src->ms_abi){
@@ -3206,6 +3239,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
           air_features_set(&s.f.features,AIR_OPT_FEATURE_STRIPE_TILE,0);
           air_features_set(&s.f.features,AIR_OPT_FEATURE_CROSS_SNAPSHOTS,0);
         }
+        if(air_features_test(&options->features,AIR_OPT_FEATURE_ICACHE_TUNING))
+          s.f.x64_icache_tuning=options->x64_icache_tuning;
       }
       s.code_model=options->code_model;
       s.function_sections=options->function_sections;
@@ -3324,8 +3359,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     /* Project the shared hazard graph onto AIR value ids for the pre-RA
        scheduler (used by RISC targets; x86-64 never runs it). */
     AirCirHazardCertificate *hazard_certs=NULL;
-    if(s.target!=CIR_TARGET_X86_64&&s.shared_cir&&s.shared_air_ids&&
-       !getenv("AIR_SCHED_HAZARD_CERT_OFF")&&air_cir_analyze_hazards(s.shared_cir)){
+    if(sched_hazard_cert&&s.shared_cir&&s.shared_air_ids&&
+       air_cir_analyze_hazards(s.shared_cir)){
       hazard_certs=calloc(s.f.nb,sizeof *hazard_certs);
       if(hazard_certs){
         for(unsigned jb=1;jb<=s.src->len;jb++){
@@ -3626,8 +3661,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(air_loop_cache_plan(&s.f,&plan)&&air_function_clone(&s.f,&trial)){
         trial.x64_opt_flags=s.f.x64_opt_flags;
         trial.x64_icache_entry_align=s.f.x64_icache_entry_align;
-        if(s.f.x64_opt_flags&AIR_OPT_FEATURES)
-          trial.features=s.f.features;
+        air_function_restore_trial_features(&trial,&s.f);
         trial.x64_opt_stats=s.f.x64_opt_stats;
         AirX64OptStats saved={0};
         if(trial.x64_opt_stats)saved=*trial.x64_opt_stats;
@@ -3657,8 +3691,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(air_loop_forward_plan(&s.f,&lfplan)&&air_function_clone(&s.f,&trial)){
         trial.x64_opt_flags=s.f.x64_opt_flags;
         trial.x64_icache_entry_align=s.f.x64_icache_entry_align;
-        if(s.f.x64_opt_flags&AIR_OPT_FEATURES)
-          trial.features=s.f.features;
+        air_function_restore_trial_features(&trial,&s.f);
         trial.x64_opt_stats=s.f.x64_opt_stats;
         AirX64OptStats saved={0};
         if(trial.x64_opt_stats)saved=*trial.x64_opt_stats;

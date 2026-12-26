@@ -2,7 +2,7 @@
 """Verify C ELF entry contracts and actual hot-header addresses after linking."""
 from pathlib import Path
 import os, re, subprocess as sp, sys, tempfile
-cc=sys.argv[1]
+cc=str(Path(sys.argv[1]).resolve())
 host=os.environ.get('HOST_CC','cc')
 src=r'''
 /* Fuel bounds every edge, including the two self loops. The physical header
@@ -57,7 +57,28 @@ with tempfile.TemporaryDirectory() as td:
     declarations='\n'.join('extern unsigned '+f+'(unsigned,const unsigned*,unsigned);' for n in names for f in (n,n+'_ref'))
     checks='\n'.join('if('+n+'(i%61,p,s)!='+n+'_ref(i%61,p,s))return 1;'for n in names)
     h.write_text(declarations+'\nint main(void){unsigned p[64],s=7;for(unsigned i=0;i<64;i++)p[i]=s=s*33u+i;for(unsigned i=0;i<4096;i++){s=s*1664525u+1013904223u;'+checks+'}return 0;}')
-    env=dict(os.environ,AIR_X64_ICACHE_ALIGN='64',AIR_X64_ICACHE_PAD='0')
+    env=dict(os.environ)
+    env.pop('AIR_X64_ICACHE_ALIGN',None);env.pop('AIR_X64_ICACHE_PAD',None)
+    def obj_bytes(*flags,environment=env):
+        obj=t/'policy.o';run(cc,*flags,'-c',c,'-o',obj,env=environment);return obj.read_bytes()
+    align='--air-x64-icache-align=';pad='--air-x64-icache-pad='
+    tune=[align+'16',pad+'64'];plain=['-O2','-falign-functions=16'];active=[*plain,'--air-icache-layout']
+    assert obj_bytes(*plain)==obj_bytes(*plain,*tune)
+    assert obj_bytes(*active,align+'64',pad+'0')==obj_bytes(*active)
+    assert obj_bytes(*active,align+'0')==obj_bytes(*active,align+'8')
+    assert obj_bytes(*active,align+'17')==obj_bytes(*active,align+'32')
+    assert obj_bytes(*active,align+'33')==obj_bytes(*active,align+'64')
+    assert obj_bytes(*active,align+'4096',pad+'999')==obj_bytes(*active,align+'64',pad+'64')
+    assert obj_bytes(*active,align+'8',pad+'0',*tune)==obj_bytes(*active,*tune)
+    assert obj_bytes(*active,*tune)!=obj_bytes(*active,align+'8')
+    assert obj_bytes(*active)==obj_bytes(*active,environment=dict(env,AIR_X64_ICACHE_ALIGN='8',AIR_X64_ICACHE_PAD='64'))
+    for invalid in [align+'-1',align+'16junk',align+'',pad+'+5',pad+'0x10',pad+' 4',pad+'4 ']:
+        cp=sp.run([cc,'-c',invalid,c,'-o',t/'invalid.o'],capture_output=True)
+        assert cp.returncode and b'invalid I-cache byte count' in cp.stderr,invalid
+    # Tuning the x64 backend is inert on other native/serialized targets.
+    for target in ('aarch64-linux-gnu','riscv64-linux-gnu','wasm32-wasi'):
+        flags=['--target='+target,'-ffreestanding','-O2']
+        assert obj_bytes(*flags)==obj_bytes(*flags,*tune),target
     seen={};entries=0
     for g in (1,8,16,32,64):
         flags=['-O2','--air-icache-layout','-falign-functions='+str(g)]

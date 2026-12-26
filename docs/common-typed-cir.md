@@ -141,7 +141,7 @@ reorderability queries over the analyzed hazard graph.
 scheduler-facing projection of that graph: `air_cir_build_hazard_certificate()`
 maps the block's CIR node ids to AIR value ids (recorded during lowering in
 `c23/frontend/cir_air.c`), keeps the direct hazard edges and closes
-them transitively. `AIR_SCHED_HAZARD_CERT_OFF=1` disables certificate
+them transitively. `--no-air-sched-hazard-cert` disables certificate
 production for before/after measurements. AIR's pre-RA scheduler consumes it
 through `AirSchedTarget.hazard_certs` in both the Apter-64 and the CSR
 windows: a memory pair is only reordered when both values are mapped and the
@@ -153,7 +153,7 @@ Measured on RV64 (unit fixtures in `tests/test_air_sched.c`): a 51-value
 block with one false alias releases 12 edges, the chosen order changes and the
 scheduler's critical-path estimate drops from 47 to 42 cycles; a 67-value
 block releases 16 edges in the CSR window with 63 -> 58 cycles. At the C level
-(`AIR_SCHED_HAZARD_CERT_OFF=1` as control) the effect on code size is small and
+(`--no-air-sched-hazard-cert` as control) the effect on code size is small and
 mixed - `tests/emit_jvm_address_providers.c` loses 2 instructions / 8 text
 bytes while `tests/c23/frontend/gnu_nested_direct.c` gains 2 / 8 - so the
 certificate is not yet a guaranteed codegen win; runtime results are

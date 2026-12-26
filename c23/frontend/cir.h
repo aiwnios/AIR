@@ -365,7 +365,9 @@ typedef struct {
   
   bool dom_gvn, simple_pre; /* independent opt-in AOT experiments */
   bool features_valid;
+  bool x64_void_return; /* Request only. The result certificate is per definition. */
   AirFeatures features; /* resolved per TU; producer capabilities, not ISA */
+  AirX64IcacheTuning x64_icache_tuning;
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;
   unsigned fn_align_log2; /* 0 is default 16, otherwise log2(alignment)+1 */

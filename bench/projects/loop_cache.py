@@ -46,8 +46,10 @@ def main():
                 obj = args.gcc_object
             else:
                 env = {k:v for k,v in os.environ.items() if not k.startswith("AIR_")}
-                env.update(AIR_LOOP_CACHE="1" if mode=="on" else "0", AIR_LOOP_CACHE_TRACE="1")
-                log = run(cc, *flags, "-c", src, "-o", obj, env=env).stderr
+                env.update(AIR_LOOP_CACHE_TRACE="1")
+                opts = (["--air-loop-cache" if mode=="on" else "--no-air-loop-cache"]
+                        if mode in ("on", "off") else [])
+                log = run(cc, *flags, *opts, "-c", src, "-o", obj, env=env).stderr
                 if mode=="on":
                     print(log, file=sys.stderr)
             print(mode, sha256(obj), run("size", obj).stdout, file=sys.stderr)

@@ -429,6 +429,7 @@ typedef struct {
   unsigned tmp0, tmp1, tmp2; /* 3 non-pinned scratch GPRs */
   int saved_gpr_list[AIR_X64_MAX_SAVED_GPRS+4]; /* classic saves four more than native SysV */
   uint16_t classic_pop;
+  uint8_t void_return, narrow_store_load; /* Resolved at native layout admission. */
   int n_saved_gprs;
   int saved_gpr_bytes;
   int saved_xmm_list[AIR_X64_MAX_SAVED_XMMS];
@@ -1423,6 +1424,13 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   memset(L, 0, sizeof *L);
   L->holes = holes;
   x64_abi_view_init(f, &L->abi);
+  if (!AIR_X64_WIN64 && !classic && !assigned && !f->abi_profile && !L->abi.explicit_profile &&
+      f->is_aot && (f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) &&
+      !f->is_vararg && !f->sysv_ret_abi && !f->ret_f64 && !f->npins && !f->nasms &&
+      !f->has_setjmp && !f->x64_gnu_setjmp && !f->x64_cfi && !f->x64_debug && !f->bc_fail_fn) {
+    L->void_return=(uint8_t)(air_function_feature_enabled(f,AIR_OPT_FEATURE_VOID_RETURN)&&f->c_void_result==1);
+    L->narrow_store_load=(uint8_t)air_function_feature_enabled(f,AIR_OPT_FEATURE_NARROW_STORE_LOAD);
+  }
   if (classic) {
     /* Only the bounded classic-I64 definition capture calls this mode.
      * Ordinary C/HolyC entry and call lowering stay under the native profile. */
@@ -1814,7 +1822,10 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
    * block-local allocator where vector spills receive full-width homes. */
   int has_v128_val = 0;
   for (unsigned i = 0; i < f->nv; i++) {
-    if (f->v[i].type == AIR_SVEC) { has_v128_val = 1; break; }
+    if (f->v[i].type == AIR_SVEC) { has_v128_val = 1; L->void_return=L->narrow_store_load=0; break; }
+    /* Raw physical register observers need not declare a pin slot. */
+    if ((L->void_return||L->narrow_store_load) && (f->v[i].op==AIR_PIN_GET ||
+        f->v[i].op==AIR_PIN_SET || f->v[i].op==AIR_PIN_ADDR)) L->void_return=L->narrow_store_load=0;
   }
   for (unsigned v = 0; !has_v128_val && v < f->nvars; v++) {
     if (f->vars[v].type == AIR_SVEC) has_v128_val = 1;
@@ -3727,42 +3738,15 @@ static unsigned *x64_pgo_block_order(const AirFunction *f) {
 
 /* ---- I-cache-aware layout helpers (AIR_X64_OPT_ICACHE_LAYOUT) ---- */
 
-/* Cap for hot loop-header alignment: 64B (one cache line) by default,
- * overridable to reproduce the alignment-sensitivity measurements. The
- * environment is read once per process into globals (not per call);
- * x64_icache_env_reset() makes tests re-read it. Read only when the
- * opt-in flag is set, so the default pipeline never consults it. */
-static unsigned x64_icache_align_env, x64_icache_pad_env;
-static int x64_icache_env_ready;
-static void x64_icache_env_read(void) {
-  if (x64_icache_env_ready) return;
-  x64_icache_env_ready = 1;
-  unsigned align = 6;
-  const char *v = getenv("AIR_X64_ICACHE_ALIGN");
-  if (v && *v) {
-    unsigned long n = strtoul(v, NULL, 10);
-    if (n < 16) align = 0;
-    else {
-      unsigned log2 = 0;
-      while (log2 < 6 && (1ul << log2) < n) log2++;
-      align = log2 > 6 ? 6 : log2;
-    }
-  }
-  x64_icache_align_env = align;
-  unsigned pad = 0;
-  v = getenv("AIR_X64_ICACHE_PAD");
-  if (v && *v) {
-    unsigned long n = strtoul(v, NULL, 10);
-    pad = n > 64 ? 64 : (unsigned)n;
-  }
-  x64_icache_pad_env = pad;
+/* Resolve once at layout admission. Direct generator clients may bypass
+ * air_valid(); untagged old padding and invalid tagged payloads both use
+ * the historical defaults, never an unchecked shift or padding count. */
+static inline AirX64IcacheTuning x64_icache_tuning(const AirFunction *f) {
+  if (air_function_feature_enabled(f,AIR_OPT_FEATURE_ICACHE_TUNING) &&
+      air_x64_icache_tuning_valid(f->x64_icache_tuning))
+    return f->x64_icache_tuning;
+  return (AirX64IcacheTuning){0};
 }
-static inline void x64_icache_env_reset(void) { x64_icache_env_ready = 0; }
-static unsigned x64_icache_align_log2(void) { x64_icache_env_read(); return x64_icache_align_env; }
-/* Experimental phase perturbation: extra dead NOPs before each aligned
- * header. Zero unless explicitly requested; used to check that a measured
- * effect survives placement shifts. */
-static unsigned x64_icache_pad_bias(void) { x64_icache_env_read(); return x64_icache_pad_env; }
 
 /* Intel-recommended multi-byte NOPs. Padding must decode cheaply even when a
  * cold predecessor makes it reachable. */
@@ -3814,6 +3798,54 @@ static int x64_cmp_var_copy(const AirFunction *f, const AirAllocation *a,
           f->v[j].op == AIR_PIN_ADDR) { *pins_ok = 0; break; }
   }
   return *pins_ok ? copy : -1;
+}
+
+/* A signed 32-bit load still reads the same four bytes at its original
+ * position. Only replace MOVSXD with MOV r32 if the sole use of the loaded
+ * AIR value is the low word of an actual 32-bit store. Walk all operands,
+ * not last[] alone: an earlier full-width use must veto. Refuse opaque
+ * consumers; neither byte width, event ordering, nor AIR types are changed. */
+static inline uint64_t x64_block_use_bit(const AirBlock *b,unsigned id) {
+  return id>=b->start && id<b->end ? UINT64_C(1)<<(id-b->start) : 0;
+}
+static uint64_t x64_store_only_loads(const AirFunction *f,const X64Layout *L,const AirBlock *b) {
+  if(b->end>f->nv || b->end-b->start>64) return 0;
+  uint64_t loads=0,stores=0,reject=air_exit_has_value(b->exit)?x64_block_use_bit(b,b->result):0;
+  uint64_t uses=reject;
+  /* AIR values are local and every operand must precede its consumer. Walk
+   * backwards so uses is the complete syntactic use set (exit included) of
+   * later nodes. Never infer sole use or deadness from allocator last[]. */
+  for(unsigned i=b->end;i-- > b->start;) {
+    const AirValue *v=&f->v[i];
+    const uint64_t bit=x64_block_use_bit(b,i);
+    if(v->op==AIR_LOAD && v->aux==(4|16) && air_int_width(v->type)==64)
+      loads|=bit;
+    if(v->op==AIR_CALL||v->op==AIR_RAW_ASM||v->op==AIR_PIN_GET||v->op==AIR_PIN_SET||
+       v->op==AIR_PIN_ADDR) return 0;
+    int n=air_arity(v->op);
+    if(n<0 || (n>=1&&(v->a<b->start||v->a>=i)) || (n>=2&&(v->b<b->start||v->b>=i)) ||
+       (n==3&&(v->c<b->start||v->c>=i))) return 0;
+    if(n>=1) {
+      uint64_t lhs=x64_block_use_bit(b,v->a);
+      /* Direct C scalar locals may leave SEXT32(load32s) after consumers
+       * have been redirected to the load. An unreferenced pure normalization
+       * observes nothing; a used one still vetoes, even if its user is dead. */
+      if(v->op!=AIR_SEXT || v->aux!=4 || air_int_width(v->type)!=64 || (uses&bit) ||
+         f->v[v->a].op!=AIR_LOAD || f->v[v->a].aux!=(4|16) || air_int_width(f->v[v->a].type)!=64)
+        reject|=lhs;
+      uses|=lhs;
+    }
+    if(n>=2) {
+      uint64_t rhs=x64_block_use_bit(b,v->b);
+      uses|=rhs;
+      if(v->op==AIR_STORE && v->aux==4 && x64_promoted_frame_reg(f,L,v->a)<0) {
+        reject|=stores&rhs; /* independently require exactly one sink */
+        stores|=rhs;
+      } else reject|=rhs;
+    }
+    if(n==3) {uint64_t third=x64_block_use_bit(b,v->c);uses|=third;reject|=third;}
+  }
+  return loads&stores&~reject;
 }
 
 /* MOVZX r,[p]; CMP r,imm; JE/JNE -> CMP byte/word [p],imm; JE/JNE.
@@ -4188,8 +4220,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   AirX64IcachePlan icache = {0};
   int icache_on = (f->x64_opt_flags & AIR_X64_OPT_ICACHE_LAYOUT) != 0;
   unsigned *pgo_order = NULL;
+  unsigned icache_bias = 0;
   if (icache_on) {
-    if (air_x64_icache_plan_build(f, x64_icache_align_log2(), &icache))
+    AirX64IcacheTuning t = x64_icache_tuning(f);
+    unsigned align = t.align_plus1 ? t.align_plus1 - 1u : 6u;
+    icache_bias = t.pad;
+    if (air_x64_icache_plan_build(f, align, &icache))
       pgo_order = icache.order;
   } else {
     pgo_order = x64_pgo_block_order(f);
@@ -4210,7 +4246,6 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   /* The hottest aligned header is the only one that receives the
    * experimental phase bias. */
   unsigned icache_bias_block = UINT32_MAX;
-  unsigned icache_bias = icache_on ? x64_icache_pad_bias() : 0;
   if (icache_on && icache.align_log2 && icache.weight) {
     double best = -1;
     for (unsigned k = 0; k < f->nb; k++)
@@ -4462,6 +4497,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     }
 
     int eq_mem_load = x64_narrow_eq_load(f,a,L,b,fused_cmp);
+    uint64_t store_only_loads=L->narrow_store_load?x64_store_only_loads(f,L,b):0;
 
     /* Adjacent indexed accesses can share a materialized literal base.
      * Track the emitted offset, not IR adjacency: dead address nodes emit
@@ -5263,6 +5299,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         }
         int width = v->aux & 0xf;
         int is_signed = (v->aux >> 4) & 1;
+        if(store_only_loads && (store_only_loads & x64_block_use_bit(b,i))) is_signed=0;
         int is_f64 = (v->aux >> 5) & 1;
         const X64MultiAddress *multi=x64_multi_address_at(L,i);
         if(multi) {
@@ -7327,7 +7364,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             x64_mov(s, ret_g, gr);
             x64_movq_i2f(s, ret_x, ret_g, f->use_avx);
           }
-        } else {
+        } else if (!(L->void_return && f->v[b->result].op==AIR_IMM &&
+                     f->v[b->result].type==AIR_U64 && !f->v[b->result].imm &&
+                     f->v[b->result].symbol_kind==AIR_SYMBOL_NONE)) {
           unsigned gr = x64_read_gpr(s, f, a, L, b->result, ret_g);
           x64_mov(s, ret_g, gr);
         }

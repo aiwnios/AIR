@@ -147,32 +147,30 @@ static void check_btb_windows(void) {
 static void code_fixture(AirValue *v, AirBlock *b, AirFunction *f) {
   static uint8_t abi[1];
   static AirVar vars[1];
-  /* 0 entry:  v0 = ARG n; v1..v8 = v[i-1] + v[i-1]; v9 = VSET var0 = v8; JMP 1
-   * 1 header: v10 = VGET var0; v11 = 0; v12 = v10 > v11;    JNZ 3 else 2
-   * 2 body:   v13 = VGET var0; v14 = 1; v15 = v13 - v14;
-   *           v16 = VSET var0 = v15;                        JMP 1
-   * 3 exit:   v17 = 10;                                   RET 17
-   * 4 cold:   v18 = 99;                                   RET 18 */
+  /* The two distinct final entry ops make the header fall near a real
+   * line boundary. The numeric A/B/A fixture below observes actual pad. */
   v[0] = (AirValue){.op=AIR_ARG, .type=AIR_I64, .imm=0};
   for (unsigned i = 1; i <= 8; i++)
     v[i] = (AirValue){.op=AIR_ADD, .type=AIR_I64, .a=i - 1, .b=i - 1};
-  v[9] = (AirValue){.op=AIR_VSET, .type=AIR_I64, .a=8, .imm=0};
-  v[10] = (AirValue){.op=AIR_VGET, .type=AIR_I64, .imm=0};
-  v[11] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=0};
-  v[12] = (AirValue){.op=AIR_ICMP, .type=AIR_I64, .a=10, .b=11, .aux=AIR_CC_SGT};
-  v[13] = (AirValue){.op=AIR_VGET, .type=AIR_I64, .imm=0};
-  v[14] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=1};
-  v[15] = (AirValue){.op=AIR_SUB, .type=AIR_I64, .a=13, .b=14};
-  v[16] = (AirValue){.op=AIR_VSET, .type=AIR_I64, .a=15, .imm=0};
-  v[17] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=10};
-  v[18] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=99};
-  b[0] = (AirBlock){.start=0, .end=10, .exit=AIR_JMP, .target=1};
-  b[1] = (AirBlock){.start=10, .end=13, .exit=AIR_JNZ, .result=12, .target=3};
-  b[2] = (AirBlock){.start=13, .end=17, .exit=AIR_JMP, .target=1};
-  b[3] = (AirBlock){.start=17, .end=18, .exit=AIR_RET, .result=17};
-  b[4] = (AirBlock){.start=18, .end=19, .exit=AIR_RET, .result=18};
+  v[9] = (AirValue){.op=AIR_XOR, .type=AIR_I64, .a=8, .b=0};
+  v[10] = (AirValue){.op=AIR_ADD, .type=AIR_I64, .a=9, .b=9};
+  v[11] = (AirValue){.op=AIR_VSET, .type=AIR_I64, .a=10, .imm=0};
+  v[12] = (AirValue){.op=AIR_VGET, .type=AIR_I64, .imm=0};
+  v[13] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=0};
+  v[14] = (AirValue){.op=AIR_ICMP, .type=AIR_I64, .a=12, .b=13, .aux=AIR_CC_SGT};
+  v[15] = (AirValue){.op=AIR_VGET, .type=AIR_I64, .imm=0};
+  v[16] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=1};
+  v[17] = (AirValue){.op=AIR_SUB, .type=AIR_I64, .a=15, .b=16};
+  v[18] = (AirValue){.op=AIR_VSET, .type=AIR_I64, .a=17, .imm=0};
+  v[19] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=10};
+  v[20] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=99};
+  b[0] = (AirBlock){.start=0, .end=12, .exit=AIR_JMP, .target=1};
+  b[1] = (AirBlock){.start=12, .end=15, .exit=AIR_JNZ, .result=14, .target=3};
+  b[2] = (AirBlock){.start=15, .end=19, .exit=AIR_JMP, .target=1};
+  b[3] = (AirBlock){.start=19, .end=20, .exit=AIR_RET, .result=19};
+  b[4] = (AirBlock){.start=20, .end=21, .exit=AIR_RET, .result=20};
   vars[0] = (AirVar){.type=AIR_I64, .uses=4};
-  *f = (AirFunction){.v=v, .nv=19, .block=b, .nb=5, .vars=vars, .nvars=1,
+  *f = (AirFunction){.v=v, .nv=21, .block=b, .nb=5, .vars=vars, .nvars=1,
                      .argc=1, .param_f64=abi};
 }
 
@@ -206,7 +204,11 @@ static int64_t execute_at(Compiled *c, int64_t arg, unsigned phase) {
   uint8_t *entry = (uint8_t *)page + phase;
   memcpy(entry, c->code.bytes, c->code.len);
   assert(!mprotect(page, len, PROT_READ|PROT_EXEC));
+#if AIR_X64_WIN64
+  int64_t (__attribute__((ms_abi)) *fn)(int64_t) = (void *)entry;
+#else
   int64_t (*fn)(int64_t) = (void *)entry;
+#endif
   int64_t r = fn(arg);
   assert(!munmap(page, len));
   return r;
@@ -215,7 +217,7 @@ static int64_t execute(Compiled *c, int64_t arg) { return execute_at(c,arg,0); }
 #endif
 
 static void check_code(void) {
-  AirValue v[19]; AirBlock b[5]; AirFunction f;
+  AirValue v[21]; AirBlock b[5]; AirFunction f;
   Compiled off = {0};
   code_fixture(v, b, &f);
   compile(&f, 0, &off);
@@ -296,41 +298,50 @@ static void check_code(void) {
   }
 }
 
-/* The two experiment overrides are only consulted by the opt-in layout
- * pass; check their parsing, clamping and defaults directly. */
-static void check_env_overrides(void) {
-  assert(!unsetenv("AIR_X64_ICACHE_ALIGN"));
-  x64_icache_env_reset();
-  assert(x64_icache_align_log2() == 6); /* v2 default: 64-byte lines */
-  assert(!setenv("AIR_X64_ICACHE_ALIGN", "8", 1));
-  x64_icache_env_reset();
-  assert(x64_icache_align_log2() == 0); /* below the 16-byte floor */
-  assert(!setenv("AIR_X64_ICACHE_ALIGN", "16", 1));
-  x64_icache_env_reset();
-  assert(x64_icache_align_log2() == 4);
-  assert(!setenv("AIR_X64_ICACHE_ALIGN", "32", 1));
-  x64_icache_env_reset();
-  assert(x64_icache_align_log2() == 5);
-  assert(!setenv("AIR_X64_ICACHE_ALIGN", "64", 1));
-  x64_icache_env_reset();
-  assert(x64_icache_align_log2() == 6);
-  assert(!setenv("AIR_X64_ICACHE_ALIGN", "4096", 1));
-  x64_icache_env_reset();
-  assert(x64_icache_align_log2() == 6); /* capped at 64 bytes */
-  assert(!unsetenv("AIR_X64_ICACHE_ALIGN"));
-  x64_icache_env_reset();
-
-  assert(!unsetenv("AIR_X64_ICACHE_PAD"));
-  x64_icache_env_reset();
-  assert(x64_icache_pad_bias() == 0);
-  assert(!setenv("AIR_X64_ICACHE_PAD", "5", 1));
-  x64_icache_env_reset();
-  assert(x64_icache_pad_bias() == 5);
-  assert(!setenv("AIR_X64_ICACHE_PAD", "999", 1));
-  x64_icache_env_reset();
-  assert(x64_icache_pad_bias() == 64); /* capped */
-  assert(!unsetenv("AIR_X64_ICACHE_PAD"));
-  x64_icache_env_reset();
+/* A raw embedders' input can contain any value in the old padding. A
+ * feature record carrying other bits does not attest the tuning payload. */
+static void check_typed_tuning(void) {
+  AirValue v[21]; AirBlock b[5]; AirFunction f;
+  code_fixture(v,b,&f);
+  AirFeatures none={0}, tune={0};
+  assert(air_features_set(&tune,AIR_OPT_FEATURE_ICACHE_TUNING,1));
+  for (unsigned a=0;a<256;a++) for (unsigned p=0;p<256;p++) {
+    f.x64_icache_tuning=(AirX64IcacheTuning){(uint8_t)a,(uint8_t)p};
+    f.x64_opt_flags=AIR_X64_OPT_ICACHE_LAYOUT;
+    f.features=tune; /* feature bit alone is not attestation */
+    AirX64IcacheTuning resolved=x64_icache_tuning(&f);
+    assert(!resolved.align_plus1 && !resolved.pad);
+    air_function_set_features(&f,none);
+    resolved=x64_icache_tuning(&f);
+    assert(!resolved.align_plus1 && !resolved.pad);
+    air_function_set_features(&f,tune);
+    resolved=x64_icache_tuning(&f);
+    int valid=(a==0||a==1||a==5||a==6||a==7)&&p<=64;
+    assert(air_x64_icache_tuning_valid(f.x64_icache_tuning)==valid);
+    assert(resolved.align_plus1==(valid?a:0) && resolved.pad==(valid?p:0));
+  }
+  /* Use actual generator calls in A/B/A order within one process. A
+   * deferred clone loses tuning; same-function trials explicitly restore
+   * it. With layout off, two different marked payloads emit the same code. */
+  for (unsigned layout=0;layout<=1;layout++){
+    Compiled c[3]={0};
+    for (unsigned j=0;j<3;j++){
+      code_fixture(v,b,&f);
+      air_function_set_features(&f,tune);
+      f.x64_icache_tuning=(AirX64IcacheTuning){j==1?1:7,j==1?0:64};
+      unsigned flags=f.x64_opt_flags|(layout?AIR_X64_OPT_ICACHE_LAYOUT:0);
+      compile(&f,flags,&c[j]);
+#if defined(__linux__) && defined(__x86_64__)
+      assert(execute(&c[j],3)==10);
+#endif
+    }
+    assert(c[0].code.len==c[2].code.len&&!memcmp(c[0].code.bytes,c[2].code.bytes,c[0].code.len));
+    if(!layout)assert(c[0].code.len==c[1].code.len&&!memcmp(c[0].code.bytes,c[1].code.bytes,c[0].code.len));
+#if !AIR_X64_WIN64
+    else assert(c[0].code.len!=c[1].code.len); /* real SysV padding selection */
+#endif
+    for(unsigned j=0;j<3;j++)release(&c[j]);
+  }
 }
 
 /* Independent start/end line enumeration for every guaranteed residue.
@@ -461,7 +472,7 @@ int main(void) {
   check_planner();
   check_btb_windows();
   check_code();
-  check_env_overrides();
+  check_typed_tuning();
   printf("air_x64_icache_layout: ok\n");
   return 0;
 }

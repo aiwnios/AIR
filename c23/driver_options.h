@@ -73,6 +73,11 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("cross-loop-loans", cross_loop_loans, 0) \
   X("cross-snapshots", cir_options.cross_snapshots, false) \
   X("cross-direct-exports", cir_options.cross_direct_exports, false) \
+  X("loop-cache", loop_cache, false) \
+  X("loop-forward", loop_forward, false) \
+  X("x64-void-return", x64_void_return, false) \
+  X("x64-narrow-store-load", x64_narrow_store_load, false) \
+  X("sched-hazard-cert", sched_hazard_cert, false) \
   X("graph-labels", graph_labels, false) \
   X("fixed-memory-builtins", fixed_memory_builtins, false) \
   X("freestanding-memory", freestanding_memory, false) \

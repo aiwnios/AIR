@@ -451,7 +451,8 @@ static void parse(Options *o, const Args *a) {
         else if (among(s,frontend_flags) || prefix(s,"-ffp-contract=") || eq(s,"-Wunused-const-variable") ||
                  prefix(s,"-Wunused-const-variable=") || prefix(s,"-Wno-") || prefix(s,"-falign-functions=") ||
                  prefix(s,"-fmin-function-alignment=") || prefix(s,"-Wframe-larger-than=") ||
-                 prefix(s,"--air-fn-layout-align=") || prefix(s,"--air-fn-layout-cold=")) {
+                 prefix(s,"--air-fn-layout-align=") || prefix(s,"--air-fn-layout-cold=") ||
+                 prefix(s,"--air-x64-icache-align=") || prefix(s,"--air-x64-icache-pad=")) {
             if (eq(s,"-ffreestanding")) o->freestanding=true;
             else if (eq(s,"-fhosted")) o->freestanding=false;
             else if (eq(s,"--air-freestanding-memory")) o->memory_profile=true;
@@ -1507,6 +1508,12 @@ static void help(void) {
          "  --air-fe=PATH, --air-as=PATH, --air-linker=PATH, --air-runtime=PATH\n"
          "  --[no-]air-c-dispatch-homes              Promote hot private switch locals across calls (opt-in)\n"
          "  --[no-]air-var-home-reuse                Reuse disjoint integer variable homes (opt-in)\n"
+         "  --[no-]air-loop-cache                    Private loop scalar cache (explicit opt-in)\n"
+         "  --air-x64-icache-align=N / --air-x64-icache-pad=N  Tune active x64 I-cache layout (default 64/0)\n"
+         "  --[no-]air-loop-forward                  Loop recurrence forwarding (explicit opt-in)\n"
+         "  --[no-]air-x64-void-return               Omit synthetic zero results for native C void returns (aggressive)\n"
+         "  --[no-]air-x64-narrow-store-load         Select native load width for a single low-dword sink (aggressive)\n"
+         "  --[no-]air-sched-hazard-cert             RISC shared-CIR scheduler certificate (default on)\n"
          "  --[no-]air-call-affinity                 Prefer outgoing SysV integer argument registers (opt-in)\n"
          "  --[no-]air-graph-labels                  Admit verified computed-goto labels when graph allocation is on (opt-in)\n"
          "  --air-freestanding-memory               Use bundled memory/string ABI (-ffreestanding, x64 SysV user mode)\n"

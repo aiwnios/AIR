@@ -1,0 +1,100 @@
+"""Exercise native C void-result attestation and low-dword sink selection."""
+from pathlib import Path
+import platform
+import re
+import subprocess as sp
+import sys
+from tempfile import TemporaryDirectory
+
+if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+    sys.exit(77)
+cc, host = str(Path(sys.argv[1]).resolve()), sys.argv[2]
+void, narrow = "--air-x64-void-return", "--air-x64-narrow-store-load"
+no_void, no_narrow = void.replace("--", "--no-"), narrow.replace("--", "--no-")
+source = r"""
+void swap(int *a,int *b){ int t=*a; *a=*b; *b=t; }
+int *retn(int *x) {return x;}
+int retzero(void){return 0;}
+void nothing(void){}
+long extend(const int *x){return *x;}
+long both(const int *x,int *y){int s=*x;*y=s;return s;}
+void observable(void (*cb)(int*),int *p){cb(p);}
+void vol(volatile int *a,int *b){*b=*a;}
+void atom(_Atomic int *a,int *b){*b=*a;}
+void narrow16(const short *a,short *b){*b=*a;}
+void widen(const int *a,long *b){*b=*a;}
+int asflag(const int *a,int *b){int q=*a;*b=q;return q<0;}
+"""
+abi_source=r"""
+struct big { long a,b,c; }; struct big agg(struct big *x){return *x;}
+struct mixed { double a; long b; }; struct mixed mixed(struct mixed *s){return *s;}
+double fpret(double a){return a;} long double ldret(long double a){return a;}
+void u(double x){} void takes_struct(struct big x){}
+"""
+oracle=r"""
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
+void swap(int*,int*),nothing(void),observable(void(*)(int*),int*),vol(volatile int*,int*),atom(_Atomic int*,int*),narrow16(const short*,short*),widen(const int*,long*);
+int *retn(int*),retzero(void),asflag(const int*,int*);long extend(const int*),both(const int*,int*);
+static void mutate(int *p){*p^=0x5a5a;}
+int main(void){
+ size_t n=(size_t)sysconf(_SC_PAGESIZE);char*p=mmap(0,n*2,3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);if(p==MAP_FAILED||mprotect(p+n,n,PROT_NONE))return 1;
+ int *edge=(int*)(p+n-4);uint32_t a=0xcafef00d,b=0x85ec32ad;
+ for(int i=0;i<4096;i++){a=a*1664525u+1013904223u;b=b*69069u+1u;*edge=(int)a;int x=(int)b,y=0;swap(edge,&x);if(*edge!=(int)b||x!=(int)a)return 2;swap(edge,edge);if(*edge!=(int)b)return 3;
+ if(extend(edge)!=(long)(int)b||both(edge,&y)!=(long)(int)b||y!=(int)b||retzero()||retn(edge)!=edge)return 4;
+ if(asflag(edge,&y)!=((int)b<0)||y!=(int)b)return 5;vol(edge,&y);if(y!=(int)b)return 6;
+ _Atomic int v=(int)b;atom(&v,&y);if(y!=(int)b)return 7;long w=0;widen(edge,&w);if(w!=(long)(int)b)return 8;
+ short q=(short)b,z=0;narrow16(&q,&z);if(z!=q)return 9;nothing();observable(mutate,edge);if(*edge!=((int)b^0x5a5a))return 10;}
+ return munmap(p,n*2)!=0;}
+"""
+with TemporaryDirectory() as td:
+    d=Path(td); src=d/'input.c'; ref=d/'oracle.c'; obj=d/'out.o'; exe=d/'test'
+    src.write_text(source); ref.write_text(oracle)
+    def build(args, checks=False):
+        sp.run([cc,'-fno-asynchronous-unwind-tables',*args,'-c',src,'-o',obj],check=True,capture_output=True)
+        if checks:
+            sp.run([host,'-O2',obj,ref,'-o',exe],check=True)
+            sp.run([exe],check=True)
+        return obj.read_bytes()
+    def body(name):
+        s=sp.check_output(['objdump','-d','-Mintel','--no-show-raw-insn','--disassemble='+name,obj],text=True)
+        return tuple(v.strip() for v in re.findall(r'^\s*[0-9a-f]+:\s+([^\n]+)',s,re.M))
+    controls={}; names=('swap','nothing','retzero','retn','extend','both','vol','atom','narrow16','widen','asflag')
+    for v,n in [(False,False),(True,False),(False,True),(True,True)]:
+        build(['-O3-aggressive',void if v else no_void,narrow if n else no_narrow],True)
+        controls[v,n]={k:body(k) for k in names}
+    for v in [False,True]:
+        for n in [False,True]:
+            c=controls[v,n]; swap=c['swap']; assert sum('movsxd' in x for x in swap)==(0 if n else 2),swap
+            assert any(re.match(r'xor\s+eax,eax',x) for x in c['nothing'])!=v,c['nothing']
+            assert c['nothing'][-1]=='ret'
+            for k in ('retzero','retn','extend','both','asflag'):
+                assert c[k]==controls[False,False][k],(k,c[k])
+            for k in ('vol','atom','narrow16','widen'):
+                assert c[k]==controls[v,False][k],(k,c[k])
+    for locals_flag in ('--air-direct-locals','--no-air-direct-locals'):
+        build(['-O3-aggressive',locals_flag,void,narrow],True)
+        assert not any('movsxd' in x for x in body('swap')),locals_flag
+        build(['-O3-aggressive',locals_flag,void,no_narrow],True)
+        assert sum('movsxd' in x for x in body('swap'))==2,locals_flag
+    default=build(['-O3-aggressive']); assert default==build(['--air-tier3',void,narrow]);
+    assert default==build(['-O3-aggressive',no_void,void,no_narrow,narrow]);
+    for opts in (['-O0'],['-O2'],['-O3'],['-O3-aggressive','-O3'],['-O3-aggressive','--air-schedule=fast'],
+                 ['-O3-aggressive','-g'],['-O3-aggressive','-fasynchronous-unwind-tables'],['-O3-aggressive','-mabi=ms'],['-O3-aggressive','-mabi=sysv']):
+        assert build([*opts,void,narrow])==build([*opts,no_void,no_narrow]),opts
+    src.write_text(abi_source)
+    assert build(['-O3-aggressive',void,narrow])==build(['-O3-aggressive',no_void,no_narrow])
+    src.write_text('void u(void){} extern void v(void) __attribute__((alias("u")));')
+    assert build(['-O3-aggressive',void,narrow])==build(['-O3-aggressive',no_void,no_narrow])
+    src.write_text('void u(void){} extern void alias(void) __attribute__((alias("u"))); void independent(void){}')
+    build(['-O3-aggressive',no_void,no_narrow]); target,other=body('u'),body('independent')
+    build(['-O3-aggressive',void,narrow]); assert body('u')==target and body('independent')!=other
+    src.write_text('void swap(int*a,int*b){int t=*a;*a=*b;*b=t;}')
+    for target in ['aarch64-linux-gnu','riscv64-linux-gnu','wasm32-wasi','wasm64-wasi']:
+        opts=['-O3-aggressive','-ffreestanding','--target='+target]
+        if target.startswith('wasm'):opts.append('--wasm-object')
+        assert build([*opts,void,narrow])==build([*opts,no_void,no_narrow]),target
+print('x64 scalar sinks: independent selectors, native oracles, ABI and cross-target vetoes passed')

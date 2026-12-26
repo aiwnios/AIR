@@ -122,6 +122,19 @@ static bool dir_prefix(const char *s,const char *dir) {
   return len && !strncmp(s,dir,len) && (dir[len-1]=='/' || s[len]=='/');
 }
 
+/* Parse unsigned decimal and saturate at the layout experiment's 64-byte
+ * maximum. Validate the entire spelling even after saturation. */
+static unsigned icache_bytes(const char *arg) {
+  const char *v=strchr(arg,'=')+1;
+  if(!*v)fe_error((SrcLoc){0},"invalid I-cache byte count: %s",arg);
+  unsigned n=0;
+  for(;*v;v++){
+    if(*v<'0'||*v>'9')fe_error((SrcLoc){0},"invalid I-cache byte count: %s",arg);
+    if(n<64){n=n*10+(unsigned)(*v-'0');if(n>64)n=64;}
+  }
+  return n;
+}
+
 /* Only explicit CLI and tier policy select native C features. The old
  * activation variables are compatibility inputs for unmarked library
  * producers, not inputs to a newly resolved C compiler invocation. */
@@ -179,6 +192,9 @@ int main(int argc,char **argv) {
   bool inner_mem2reg=false;
   bool graph_labels=false;
   int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1;
+  bool loop_cache=false,loop_forward=false,sched_hazard_cert=true;
+  bool icache_tuning=false;
+  bool x64_void_return=true,x64_narrow_store_load=true;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   int air_cfg_cleanup=-1; /* Tier default; explicit on/off overrides the final -O. */
   int indirect_mem2reg=0, indirect_ssa=0, label_sched=0, label_combine=0, indirect_sccp=0, indirect_gvn=0;
@@ -371,6 +387,14 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--air-dom-gvn"))cir_options.dom_gvn=true;
     else if(!strcmp(a,"--air-simple-pre"))cir_options.simple_pre=true;
     else if(x64_selector_option(a,&select_enable,&select_disable)) { /* consumed */ }
+    else if(pref(a,"--air-x64-icache-align=")){
+      unsigned n=icache_bytes(a);
+      cir_options.x64_icache_tuning.align_plus1=n<16?1:n==16?5:n<=32?6:7;
+      icache_tuning=true;
+    }
+    else if(pref(a,"--air-x64-icache-pad=")){
+      cir_options.x64_icache_tuning.pad=(uint8_t)icache_bytes(a);icache_tuning=true;
+    }
     else if(!strcmp(a,"--air-icache-switch")){cir_options.x64_icache_switch=true;cir_options.x64_icache_switch_explicit_off=false;}
     else if(!strcmp(a,"--no-air-icache-switch")){cir_options.x64_icache_switch=false;cir_options.x64_icache_switch_explicit_off=true;}
     else if(!strcmp(a,"-fprofile-generate")||!strcmp(a,"--air-pgo-gen"))cir_options.pgo_gen_path="default.airpgo";
@@ -1092,6 +1116,11 @@ int main(int argc,char **argv) {
     bool aggressive=cir_options.aggressive_aot&&!debug&&!cir_options.async_unwind&&
                     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
     cir_options.features_valid=true;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_ICACHE_TUNING,
+      native_cross_x64&&icache_tuning);
+    cir_options.x64_void_return=aggressive&&native_cross_x64&&!explicit_mabi&&x64_void_return;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_NARROW_STORE_LOAD,
+        aggressive&&native_cross_x64&&!explicit_mabi&&x64_narrow_store_load);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SSA,
       native_cross_option(cross_ssa,aggressive));
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_ALLOC,
@@ -1112,6 +1141,12 @@ int main(int argc,char **argv) {
       native_cross_x64&&(cir_options.x64_select&AIR_X64_SELECT_PAIR_TILE));
     cir_options.x64_select&=(uint8_t)~(AIR_X64_SELECT_PAIR_KEEP_X|AIR_X64_SELECT_PAIR_TILE);
   }
+  /* These are frontend-consumed feature requests, not ISA properties.
+   * The certificate veto applies also to RV64 and other RISC producers,
+   * independently of the cross-SSA feature-record attestation above. */
+  air_features_set(&cir_options.features,AIR_OPT_FEATURE_LOOP_CACHE,loop_cache);
+  air_features_set(&cir_options.features,AIR_OPT_FEATURE_LOOP_FORWARD,loop_forward);
+  air_features_set(&cir_options.features,AIR_OPT_FEATURE_NO_SCHED_HAZARD_CERT,!sched_hazard_cert);
   /* A custom RISC profile may move arguments or saved registers into the
      jump scratch or across the epilogue. Leave those tail calls alone. */
   bool native_risc_tail=(o.target==FE_TARGET_AARCH64&&active_abi.preset==AIR_ABI_AAPCS64)||

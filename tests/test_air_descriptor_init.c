@@ -281,13 +281,24 @@ static void test_function_domains(void) {
     assert(air_function_feature_enabled(&x.f,AIR_OPT_FEATURE_CROSS_SSA));
     assert(!air_function_feature_enabled(&x.f,AIR_OPT_FEATURE_CROSS_SIMD));
     x.f.x64_opt_flags|=AIR_OPT_CROSS_SNAPSHOTS;
+    x.f.x64_icache_tuning=(AirX64IcacheTuning){4,0};
+    check(&x,0,"marked malformed I-cache alignment");
+    x.f.x64_icache_tuning=(AirX64IcacheTuning){6,65};
+    check(&x,0,"marked malformed I-cache bias");
+    x.f.x64_icache_tuning=(AirX64IcacheTuning){6,63};
+    check(&x,1,"tagged numeric tuning does not require active layout");
     AirFunction copy={0}; assert(air_function_clone(&x.f,&copy));
     assert(!(copy.x64_opt_flags&(AIR_OPT_FEATURES|AIR_OPT_CROSS_SNAPSHOTS)));
     /* Preserve the legacy aggressive request; current JIT tiers set it
        independently of the resolved native producer feature record. */
     assert(copy.x64_opt_flags&AIR_X64_OPT_AGGRESSIVE_AOT);
     for (unsigned i=0;i<AIR_OPT_FEATURE_WORDS;i++) assert(!copy.features.words[i]);
+    assert(!copy.x64_icache_tuning.align_plus1 && !copy.x64_icache_tuning.pad);
+    air_function_restore_trial_features(&copy,&x.f);
+    assert(air_function_feature_enabled(&copy,AIR_OPT_FEATURE_ICACHE_TUNING));
+    assert(copy.x64_icache_tuning.align_plus1==6&&copy.x64_icache_tuning.pad==63);
     air_function_free(&copy);
+    x.f.x64_icache_tuning=(AirX64IcacheTuning){0xff,0xff};
     air_function_set_features(&x.f,(AirFeatures){0});
     assert(x.f.x64_opt_flags & AIR_OPT_FEATURES);
     check(&x,1,"explicit empty features policy");

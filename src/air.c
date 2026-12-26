@@ -407,8 +407,7 @@ int air_compile_cross_simd(AirFunction *f, AirMachineCode *out, AirRelocs *reloc
     AirX64OptStats saved = {0};
     w.x64_opt_flags = f->x64_opt_flags;
     w.x64_icache_entry_align = f->x64_icache_entry_align;
-    if(f->x64_opt_flags&AIR_OPT_FEATURES)
-      w.features=f->features;
+    air_function_restore_trial_features(&w,f);
     w.x64_opt_stats = f->x64_opt_stats;
     if (w.x64_opt_stats) saved = *w.x64_opt_stats;
     AirCrossRequest trial = cross ? *cross : (AirCrossRequest){.allocate = 1};

@@ -101,6 +101,22 @@ The same 16B span gain, all-phase 64B guard and total32 cap remain.
 Sensitivity-bias experiments do not use this extension. Explicit off
 `--no-air-icache-align16-cold-entry` restores strict mode.
 
+## Numeric I-cache layout controls
+
+Native x64 SysV C accepts `--air-x64-icache-align=BYTES` and
+`--air-x64-icache-pad=BYTES`. They tune an already active block-layout
+pass (explicit or PGO), not function layout or the ELF entry guarantee.
+Alignment defaults to 64 bytes: values below 16 disable header padding,
+16–64 round up to a power of two, and larger values saturate at 64.
+The experimental extra header bias defaults to 0 and saturates at 64.
+Inputs are unsigned decimal; the last value of each option wins.
+
+Direct x64 generators continue to honor their existing layout flag.
+Unmarked producers use 64/0, ignoring old descriptor padding.
+A producer using typed features can initialize `x64_icache_tuning`
+and explicitly set `AIR_OPT_FEATURE_ICACHE_TUNING`. No numeric policy
+is read from the environment, serialized, or retained by deferred clones.
+
 ## Controls
 
 | Control | Meaning |

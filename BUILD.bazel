@@ -425,6 +425,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_descriptor_init_test",
+    size = "small",
+    srcs = ["tests/test_air_descriptor_init.c"],
+    deps = [":air"],
+)
+
+cc_test(
     name = "air_sched_test",
     size = "small",
     srcs = ["tests/test_air_sched.c"],
@@ -1402,6 +1409,7 @@ cc_test(
         deps = [":air"],
     )
     for name in [
+        "x64_scalar_sinks",
         "x64_asm_clobbers",
         "x64_global_alloc",
         "x64_graph_alloc",
@@ -1423,8 +1431,11 @@ cc_test(
     )
     for name, args in [
         ("loop_cache", ["$(rootpath :aircc)", "gcc"]),
+        ("x64_scalar_sinks", ["$(rootpath :aircc)", "gcc"]),
         ("loop_forward", ["$(rootpath :aircc)", "gcc"]),
         ("fn_layout_policy", ["$(rootpath :aircc)", "gcc"]),
+        ("sched_hazard_policy", ["$(rootpath :aircc)"]),
+        ("x64_icache_entry", ["$(rootpath :aircc)"]),
         ("call_affinity", ["$(rootpath :aircc)", "gcc"]),
         ("cross_alloc", ["$(rootpath :aircc)"]),
         ("cross_simd", ["$(rootpath :aircc)"]),
@@ -1437,6 +1448,14 @@ cc_test(
         ("x64_graph_leaf_remat", ["$(rootpath :aircc)", "gcc"]),
     ]
 ]
+
+cc_test(
+    name = "x64_icache_layout_test",
+    size = "small",
+    srcs = ["tests/test_x64_icache_layout.c"],
+    target_compatible_with = AIRCC_NATIVE,
+    deps = [":air"],
+)
 
 py_test(
     name = "aircc_native_volatile_test",

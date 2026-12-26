@@ -27,10 +27,26 @@ typedef enum {
   AIR_OPT_FEATURE_CROSS_DIRECT_EXPORTS,
   AIR_OPT_FEATURE_LOOP_CACHE,
   AIR_OPT_FEATURE_NO_SCHED_HAZARD_CERT,
+  /* Reserved for the independent resident phi-edge transfer experiment. */
+  AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS,
+  AIR_OPT_FEATURE_LOOP_FORWARD,
+  AIR_OPT_FEATURE_ICACHE_TUNING,
+  /* Requires the separate native C void-result witness. */
+  AIR_OPT_FEATURE_VOID_RETURN,
+  AIR_OPT_FEATURE_NARROW_STORE_LOAD,
   AIR_OPT_FEATURE_COUNT
 } AirOptFeatureId;
 enum { AIR_OPT_FEATURE_WORDS = (AIR_OPT_FEATURE_COUNT + 63) / 64 };
 typedef struct { uint64_t words[AIR_OPT_FEATURE_WORDS]; } AirFeatures;
+
+/* Payload for ICACHE_TUNING, not a layout enable or ELF placement proof.
+ * align_plus1: 0 = default 64B, 1 = no header alignment, 5/6/7 = 16/32/64B.
+ * pad: extra dead bytes for the placement-sensitivity experiment (0..64). */
+typedef struct { uint8_t align_plus1, pad; } AirX64IcacheTuning;
+static inline int air_x64_icache_tuning_valid(AirX64IcacheTuning t) {
+  return (t.align_plus1 <= 1 || (t.align_plus1 >= 5 && t.align_plus1 <= 7)) &&
+         t.pad <= 64;
+}
 
 static inline int air_features_test(const AirFeatures *features, AirOptFeatureId id) {
   unsigned n = (unsigned)id;
