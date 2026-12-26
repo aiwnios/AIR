@@ -203,6 +203,36 @@ static unsigned x64_next_direct_use(const AirFunction *f, const AirAllocation *a
   return end;
 }
 
+/* A single address argument can be made directly in its ABI register after
+ * the call mover has consumed all register sources. Only avoid intervals
+ * split at an earlier call. Keep ordinary call affinity for a single piece.
+ * Liveness counts each argument, target and variadic count separately. */
+static int x64_global_arg_remat(const AirFunction *f, const AirAllocation *a,
+                                const X64Layout *L, unsigned blk, unsigned id) {
+  unsigned end = a->last[id];
+  if (!end || end > f->block[blk].end || f->v[end - 1].op != AIR_CALL ||
+      !a->block_flags || blk >= a->bcap || !(a->block_flags[blk] & AIR_BLK_VALID) ||
+      !a->uses || a->uses[id] != 1) return 0;
+  const AirValue *v = &f->v[end - 1];
+  const AirCall *c = &f->calls[v->aux];
+  if (c->x64_ms_abi || c->x64_tls_gd || c->sysv_ret_abi || c->is_sibling_tail ||
+      c->has_vargc_val || (!c->is_short && v->a == id) ||
+      c->nargs > AIR_X64_MAX_GPR_ARGS + AIR_X64_MAX_XMM_ARGS)
+    return 0;
+  unsigned gpr = 0;
+  int found = 0;
+  for (unsigned j = 0; j < c->nargs; j++) {
+    const AirCallArg *arg = &f->call_args[c->arg_start + j];
+    if (arg->on_stack.size || arg->is_f64 == AIR_ARG_XMM128) return 0;
+    if (arg->val == id) {
+      if (arg->is_f64 || gpr >= L->abi.n_int_args) return 0;
+      found = 1;
+    }
+    if (!arg->is_f64) gpr++;
+  }
+  return found;
+}
+
 /* Allocate every value of one function. Returns 0 to leave the function to
  * the per-block scan (no state is modified in that case).
  *
@@ -256,7 +286,10 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
   /* AIR value IDs are local to a block. Use the backend-planned last
    * read: fused addressing/conditions may consume an operand later than
    * its apparent IR use. Only named AirVars carry values over CFG edges. */
-  unsigned blk=0;
+  int remat_on = (f->x64_opt_flags & AIR_X64_OPT_REMAT) != 0 &&
+                 !L->abi.explicit_profile && !f->x64_debug && !f->x64_cfi &&
+                 !f->nasms;
+  unsigned blk = 0, remats = 0;
   for (unsigned v=0; v<f->nv; ++v) {
     while(blk+1<f->nb && v>=f->block[blk].end)blk++;
     if ((region && !region[blk]) || a->reg[v] >= 0 || x64_global_skips_value(f,a,v)) continue;
@@ -271,6 +304,13 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
         if (c == UINT_MAX || c >= e) break;
         if (c + 1 >= e) break;      /* dies at the call: no split needed */
         if (c + 1 >= block_end) break; /* reload would land on the exit */
+        if (cur == v && remat_on && !L->classic_pop && a->spill[v] == -1 &&
+            (f->v[v].op == AIR_DATA_ADDR || f->v[v].op == AIR_FRAME_ADDR) &&
+            x64_global_arg_remat(f, a, L, blk, v)) {
+          a->spill[v] = X64_REMAT;
+          remats++;
+          break;
+        }
         X64Unit u = {.reg = -1, .spill = -1, .prev = piece_last[v]};
         u.value = v;
         u.start = cur;
@@ -284,6 +324,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
         cur = c + 1;
         after = 1;
       }
+      if (a->spill[v] == X64_REMAT) continue;
       X64Unit u = {.reg = -1, .spill = -1, .prev = piece_last[v]};
       u.value = v;
       u.start = cur;
@@ -469,9 +510,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
       unsigned farthest = 0;
       unsigned limit = p + 64 < u->end ? p + 64 : u->end;
       if (limit > f->nv) limit = f->nv;
-      int remat_evict = !is_fpr && (f->x64_opt_flags & AIR_X64_OPT_REMAT) != 0 &&
-                        !L->abi.explicit_profile && !f->x64_debug &&
-                        !f->x64_cfi && !f->nasms;
+      int remat_evict = !is_fpr && remat_on;
       for (int r = 0; r < 16; r++) {
         if (holder[r] < 0 || (is_fpr ? busy_x[r] : busy_g[r]) > p ||
             (forbid & (1u << r)) ||
@@ -551,9 +590,6 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
   }
   unsigned *pieces = malloc((size_t)maxpieces * sizeof *pieces);
   if (!pieces) goto done;
-  int remat_on = (f->x64_opt_flags & AIR_X64_OPT_REMAT) != 0 &&
-                 !L->abi.explicit_profile && !f->x64_debug && !f->x64_cfi &&
-                 !f->nasms;
   unsigned remat_budget = 1u << 20;
   for (unsigned v = 0; v < f->nv; v++) {
     unsigned np = 0;
@@ -593,7 +629,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
       for (unsigned j = 0; j < np; j++)
         if (us.u[pieces[j]].reg < 0 && us.u[pieces[j]].spill >= 0)
           us.u[pieces[j]].spill = X64_REMAT;
-      L->remat_values++;
+      remats++;
     }
     /* A value can have several homes over its lifetime. A save before a
        reload is enough to bridge any change; the spill slot is the only
@@ -684,6 +720,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
   a->move_cap = npend;
   a->slots = nslots;
   x64_color_spill_words(f,a,slot_of);
+  L->remat_values += remats;
   ok = 1;
 
 done:

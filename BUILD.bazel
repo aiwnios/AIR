@@ -1444,6 +1444,7 @@ cc_test(
         ("retain_values", ["$(rootpath :aircc)"]),
         ("cross_ssa", ["$(rootpath :aircc)"]),
         ("global_regalloc_policy", ["$(rootpath :aircc)"]),
+        ("x64_global_arg_remat", ["$(rootpath :aircc)", "gcc"]),
         ("graph_regalloc_diff", ["--aircc", "$(rootpath :aircc)", "--cc", "gcc"]),
         ("var_home_reuse", ["$(rootpath :aircc)", "gcc"]),
         ("x64_graph_leaf_remat", ["$(rootpath :aircc)", "gcc"]),

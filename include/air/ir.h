@@ -477,8 +477,8 @@ enum {
    * Keep an explicit graph choice independent of scheduling without
    * widening library JIT eligibility or changing its default. */
   AIR_X64_OPT_GRAPH_FAST_AOT = 32u,
-  /* Recompute cheap spilled values (address constants) at each use instead
-   * of reserving a spill slot. Zero keeps the ordinary spill path. x86-64 only. */
+  /* Recompute cheap spilled addresses at use. The global x86-64 allocator
+   * can also form single-use addresses directly in call argument registers. */
   AIR_X64_OPT_REMAT = 64u,
   /* Thread CFG edges through transparent forwarder chains beyond the
    * always-on local forwarding, with a bounded number of rewrites. x86-64 only. */
