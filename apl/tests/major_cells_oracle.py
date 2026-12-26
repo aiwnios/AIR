@@ -71,6 +71,16 @@ def check(exe):
                 raise AssertionError((flags, i, labels[i:i+1], out[i:i+1], p.stderr[-500:]))
             print(' '.join(flags),len(labels),'checks passed')
 
+    # g's output is observable: right argument before left, one call per
+    # operand for Over; monadic Behind must not evaluate its argument twice.
+    script = "g←{⎕←⍵ ⋄ ⍵}\n⎕←5 (-⍥g) 3\n⎕←8 (g⍛-) 5\n⎕←(g⍛+) 4\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        f=Path(tmp)/'effects.apl';f.write_text(script, encoding='utf-8')
+        for flags in (['--ref'],['--force-jit'],['--force-jit','--strict-fp']):
+            p=subprocess.run([exe,*flags,str(f)],capture_output=True,text=True,check=True)
+            assert p.stdout.splitlines()==['3','5','2','8','3','4','8'],(flags,p.stdout,p.stderr)
+        print('Over and Behind side-effect order/count: PASS')
+
 
 if __name__ == '__main__':
     check(sys.argv[1])

@@ -454,6 +454,8 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
     case 0x2368: t.kind = TOK_MOP; t.sub = APL_OP_COMMUTE; break;       /* ⍨ */
     case 0x00A8: t.kind = TOK_MOP; t.sub = APL_OP_EACH; break;          /* ¨ */
     case '.': t.kind = TOK_DOP; t.sub = APL_OP_INNER; break;
+    case 0x2365: t.kind = TOK_DOP; t.sub = APL_OP_OVER; break;          /* ⍥ */
+    case 0x235B: t.kind = TOK_DOP; t.sub = APL_OP_BEHIND; break;        /* ⍛ */
     case 0x2364: t.kind = TOK_DOP; t.sub = APL_OP_RANK; break;          /* ⍤ */
     default:
       free(ts);
@@ -833,8 +835,18 @@ static AplStatus parse_segment_inner(Parser *P, TokKind stop_tok, ParseItem *out
       if (nitems == 0)
         return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: dyadic operator missing left operand");
       ParseItem rhs;
-      AplStatus st = parse_atom(P, &rhs);
-      if (st != APL_OK) return st;
+      bool composition = mod == APL_OP_OVER || mod == APL_OP_BEHIND;
+      /* As the right function operand, / or ⌿ is replicate, not reduce. */
+      if (composition && P->pos < P->len && P->toks[P->pos].kind == TOK_MOP &&
+          (P->toks[P->pos].sub == APL_OP_REDUCE || P->toks[P->pos].sub == APL_OP_REDUCE1)) {
+        uint8_t p = P->toks[P->pos++].sub == APL_OP_REDUCE ? APL_P_COMPRESS : APL_P_COMPRESS1;
+        rhs = (ParseItem){ITEM_FN, ast_add(P->ast, (AplNode){.kind=APL_N_PRIM,.prim=p})};
+      } else {
+        AplStatus st = parse_atom(P, &rhs);
+        if (st != APL_OK) return st;
+      }
+      if (composition && (items[nitems-1].cls != ITEM_FN || rhs.cls != ITEM_FN))
+        return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: composition needs function operands");
       items[nitems - 1] = (ParseItem){
           ITEM_FN,
           ast_add(P->ast, (AplNode){

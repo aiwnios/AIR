@@ -217,6 +217,8 @@ typedef enum {
   APL_OP_OUTER,     /* ∘.g / o.g */
   APL_OP_RANK,      /* f⍤r / f rank r */
   APL_OP_BESIDE,    /* f∘g / A∘f / f∘B */
+  APL_OP_OVER,      /* f⍥g, preprocess both arguments with g */
+  APL_OP_BEHIND,    /* f⍛g, preprocess the left argument with f */
 } AplMod;
 
 /* MDH per-axis combine laws governing whether an axis may be tiled, vectorized,

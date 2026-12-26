@@ -565,7 +565,11 @@ static int dag_apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
       return dag_apply_monad(ctx, ast, fn->a, y_dag, d);
     return -1;
   }
-  if (fn->kind == APL_N_DERIVED2 && fn->mod == APL_OP_BESIDE) {
+  if (fn->kind == APL_N_DERIVED2 && fn->mod == APL_OP_BEHIND) {
+    int fy = dag_apply_monad(ctx, ast, fn->a, y_dag, d);
+    return dag_apply_dyad(ctx, ast, fn->b, fy, y_dag, d);
+  }
+  if (fn->kind == APL_N_DERIVED2 && (fn->mod == APL_OP_BESIDE || fn->mod == APL_OP_OVER)) {
     if (fn->flags & 1) {
       int a_dag = dag_build_expr(ctx, ast, fn->a, d);
       return dag_apply_dyad(ctx, ast, fn->b, a_dag, y_dag, d);
@@ -622,9 +626,15 @@ static int dag_apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
       return dag_apply_dyad(ctx, ast, fn->a, x_dag, y_dag, d);
     return -1;
   }
-  if (fn->kind == APL_N_DERIVED2 && fn->mod == APL_OP_BESIDE && !fn->flags) {
+  if (fn->kind == APL_N_DERIVED2 && fn->mod == APL_OP_BEHIND) {
+    int fx = dag_apply_monad(ctx, ast, fn->a, x_dag, d);
+    return dag_apply_dyad(ctx, ast, fn->b, fx, y_dag, d);
+  }
+  if (fn->kind == APL_N_DERIVED2 && !fn->flags && (fn->mod == APL_OP_BESIDE || fn->mod == APL_OP_OVER)) {
     int gy = dag_apply_monad(ctx, ast, fn->b, y_dag, d);
-    return dag_apply_dyad(ctx, ast, fn->a, x_dag, gy, d);
+    if (gy < 0) return -1;
+    int gx = fn->mod == APL_OP_OVER ? dag_apply_monad(ctx, ast, fn->b, x_dag, d) : x_dag;
+    return dag_apply_dyad(ctx, ast, fn->a, gx, gy, d);
   }
   if (fn->kind == APL_N_TRAIN2) {
     int xgy = dag_apply_dyad(ctx, ast, fn->b, x_dag, y_dag, d);

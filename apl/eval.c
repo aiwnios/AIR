@@ -2132,6 +2132,34 @@ static AplStatus eval_dfn(AplCtx *ctx, const AplAst *ast, AplExprId dfn_id,
 
 /* ---- Function application (primitives, derived operators, Dyalog trains) ---- */
 
+/* Modern Dyalog forms: monadic Behind uses Y twice, but evaluates it
+ * once. For dyadic Over, g Y is evaluated before g X; dfns can observe
+ * this order. Release all intermediate arrays on failure. */
+static AplStatus apply_composition(AplCtx *ctx, const AplAst *ast, const AplNode *fn,
+                                   const AplArray *x, const AplArray *y, AplArray *out) {
+  AplArray lhs, rhs;
+  if (fn->mod == APL_OP_BEHIND) {
+    TRY(apply_monad(ctx, ast, fn->a, x ? x : y, &lhs));
+    AplStatus st = apply_dyad(ctx, ast, fn->b, &lhs, y, out);
+    apl_release(&lhs);
+    return st;
+  }
+  TRY(apply_monad(ctx, ast, fn->b, y, &rhs));
+  AplStatus st;
+  if (x) {
+    st = apply_monad(ctx, ast, fn->b, x, &lhs);
+    if (st == APL_OK) {
+      st = apply_dyad(ctx, ast, fn->a, &lhs, &rhs, out);
+      apl_release(&lhs);
+    }
+  } else {
+    st = apply_monad(ctx, ast, fn->a, &rhs, out);
+  }
+  apl_release(&rhs);
+  return st;
+}
+
+
 static AplStatus apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
                              const AplArray *y, AplArray *out) {
   const AplNode *fn = &ast->nodes[fn_id];
@@ -2189,6 +2217,8 @@ static AplStatus apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     }
   }
   if (fn->kind == APL_N_DERIVED2) {
+    if (fn->mod == APL_OP_OVER || fn->mod == APL_OP_BEHIND)
+      return apply_composition(ctx, ast, fn, NULL, y, out);
     if (fn->mod == APL_OP_RANK)
       return eval_rank_monad(ctx, ast, fn->a, fn->b, y, out);
     if (fn->mod == APL_OP_BESIDE) {
@@ -2297,6 +2327,8 @@ static AplStatus apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     return apl_set_err(ctx, APL_ERR_UNSUPPORTED, "unsupported dyadic use of monadic operator");
   }
   if (fn->kind == APL_N_DERIVED2) {
+    if (fn->mod == APL_OP_OVER || fn->mod == APL_OP_BEHIND)
+      return apply_composition(ctx, ast, fn, x, y, out);
     if (fn->mod == APL_OP_OUTER) return eval_outer(ctx, ast, fn->b, x, y, out);
     if (fn->mod == APL_OP_INNER) return eval_inner(ctx, ast, fn->a, fn->b, x, y, out);
     if (fn->mod == APL_OP_RANK)  return eval_rank_dyad(ctx, ast, fn->a, fn->b, x, y, out);
