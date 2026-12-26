@@ -49,6 +49,18 @@ for mode in ([], ['--ref','--no-idioms'], ['--force-jit'], ['--force-jit','--no-
         assert q.returncode==0 and q.stdout.strip().splitlines()==['35712','11','1','13'],(mode,q.stdout,q.stderr)
         checks+=1
 
+# The F64 ordered-fold kernels can specialize these vector shapes, but must never
+# duplicate their nested effectful operand while proving a pattern or falling back.
+with tempfile.TemporaryDirectory() as td:
+    script = Path(td)/'fold-effects.apl'
+    script.write_text("'set' ⎕FCALL 0\nV←384⍴1e100 ¯1e100 1\nT←{'step' ⎕FCALL ⍬}\n"
+                      "⎕←+/V×T 0\n⎕←'get' ⎕FCALL ⍬\nP←1e¯200 1e¯200 1e200,253⍴1\n"
+                      "⎕←×/P×1+0×T 0\n⎕←'get' ⎕FCALL ⍬\n")
+    for mode in (['--ref'],['--force-jit'],['--force-jit','--no-idioms']):
+        q=subprocess.run([exe,*bindings,'--dyalog-fold',*mode,str(script)],capture_output=True,text=True,timeout=5)
+        assert q.returncode==0 and q.stdout.strip().splitlines()==['1','1','0','2'],(mode,q.stdout,q.stderr)
+        checks+=1
+
 run([], "'i32' ⎕FCALL 42",err='no startup FFI')
 for sig in ('i32(void)','unknown()','i32(i64,)','i32(i64)x','ptr(i32)','i32('+','.join(['i32']*17)+')'):
     run(binding('i32',sig),'42',err='invalid FFI signature')
