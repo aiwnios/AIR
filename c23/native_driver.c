@@ -1555,6 +1555,7 @@ static void help(void) {
          "  --[no-]air-label-combine               Local combines on verified label functions (-O2+, opt-in)\n"
          "  --[no-]air-indirect-sccp               Bounded indirect-edge constant propagation (-O2+, opt-in)\n"
          "  --[no-]air-indirect-gvn                Dominator reuse across proven indirect edges (-O2+, opt-in)\n"
+         "  --air-x64-bucket-layout                 Opt-in bounded native x64 block placement\n"
          "  --air-opt-stats                         Print per-function x64 spill statistics\n"
          "  --[no-]air-global-regalloc            Whole-function x64 register allocation (default at -O3)\n\n"
          "Linux x86-64 SysV. Links use GNU binutils and the system GCC link driver.");

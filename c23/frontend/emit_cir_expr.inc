@@ -458,6 +458,7 @@ static bool cshort_plain(const Expr *e){
    used as C values need the merge slot in cexpr. Keep the leaf truth
    conversion, e.g. for pointers, signed zero, and unordered floats. */
 static void ccondition(CL *c,const Expr *e,CB yes,CB no,SrcLoc at){
+  if(e->source_truth){ctest_known(c,e,cexpr(c,e),yes,no,at);return;}
   switch(e->kind){
   case X_LAND:case X_LOR:{
     bool either=e->kind==X_LOR;

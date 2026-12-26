@@ -224,6 +224,8 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
       else if(vendor && attr_name(w,"constructor"))fe_attr_parse(p,&a->diagnostics,ATTR_CONSTRUCTOR,w);
       else if(vendor && attr_name(w,"destructor"))fe_attr_parse(p,&a->diagnostics,ATTR_DESTRUCTOR,w);
       else if(vendor && attr_name(w,"gnu_inline"))fe_attr_parse(p,&a->diagnostics,ATTR_GNU_INLINE,w);
+      else if(vendor && attr_name(w,"hot"))fe_attr_parse(p,&a->diagnostics,ATTR_HOT,w);
+      else if(vendor && attr_name(w,"cold"))fe_attr_parse(p,&a->diagnostics,ATTR_COLD,w);
       else if(vendor && attr_name(w,"noinline"))fe_attr_parse(p,&a->diagnostics,ATTR_NOINLINE,w);
       else if(vendor && attr_name(w,"noipa"))fe_attr_parse(p,&a->diagnostics,ATTR_NOIPA,w);
       else if(vendor && attr_name(w,"always_inline"))fe_attr_parse(p,&a->diagnostics,ATTR_ALWAYS_INLINE,w);
@@ -275,8 +277,7 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
         /* Do not diagnose known standard spellings whose placement/codegen
            policy is not implemented here. GNU legacy annotations likewise
            retain their historic permissiveness. */
-        bool gnu_hint=vendor&&(attr_name(w,"pure")||
-          attr_name(w,"cold")||attr_name(w,"hot"));
+        bool gnu_hint=vendor&&attr_name(w,"pure");
         if(bracket&&!gnu_hint)fe_attr_ignored(p,scope,w);
         if(p_accept(p,"("))p_skip_attr_args(p);
       }
@@ -1394,6 +1395,7 @@ static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
     if(a->diagnostics){
       FeAttrs *at=a->diagnostics;
       FeAttrDiag *ad=at->diag;
+      bool function_heat=c->has_entity&&appertains&&appertains==c->head&&appertains->k==TY_FN&&at->heat;
       bool function_noipa=appertains&&appertains->k==TY_FN&&at->noipa;
       /* In the opt-in AIR LLVM route, do not lose an ordinary GNU inlining
          policy written after the declared function's parameter suffix.
@@ -1403,17 +1405,18 @@ static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
       if(function_inline&&appertains!=c->head)
         fe_error(at->loc,"AIR LLVM: inlining attributes on a derived function type are unsupported");
       if(at->has_cleanup||at->section||at->used||at->retain||at->weak||
-         at->returns_twice||at->visibility||at->ctor_priority||at->dtor_priority||function_noipa||function_inline){
+         at->returns_twice||at->visibility||at->ctor_priority||at->dtor_priority||function_noipa||function_inline||function_heat){
         FeAttrDiag ldg={.cleanup=at->has_cleanup&&ad?ad->cleanup:(Tok){0},
                         .noipa_at=function_noipa&&ad?ad->noipa_at:(SrcLoc){0}};
         FeAttrs link={.loc=at->loc,.section=at->section,
                       .diag=(at->has_cleanup||function_noipa)?&ldg:NULL,
                       .used=at->used,.retain=at->retain,.weak=at->weak,.returns_twice=at->returns_twice,
                       .visibility=at->visibility,.noipa=function_noipa,.has_cleanup=at->has_cleanup,
-                      .always_inline=function_inline&&at->always_inline,
+                      .heat=function_heat?at->heat:FE_HEAT_NONE,.always_inline=function_inline&&at->always_inline,
                       .noinline=function_inline&&at->noinline,
                       .ctor_priority=at->ctor_priority,.dtor_priority=at->dtor_priority};
         if(function_noipa){at->noipa=false;if(ad)ad->noipa_at=(SrcLoc){0};}
+        if(function_heat)at->heat=FE_HEAT_NONE;
         if(function_inline)at->always_inline=at->noinline=false;
         at->section=NULL;at->used=at->retain=at->weak=at->returns_twice=false;
         at->visibility=FE_VIS_NONE;at->has_cleanup=false;if(ad)ad->cleanup=(Tok){0};at->ctor_priority=at->dtor_priority=0;

@@ -1451,6 +1451,14 @@ cc_test(
 ]
 
 cc_test(
+    name = "x64_bucket_layout_test",
+    size = "small",
+    srcs = ["tests/test_x64_bucket_layout.c"],
+    target_compatible_with = AIRCC_NATIVE,
+    deps = [":air"],
+)
+
+cc_test(
     name = "x64_icache_layout_test",
     size = "small",
     srcs = ["tests/test_x64_icache_layout.c"],

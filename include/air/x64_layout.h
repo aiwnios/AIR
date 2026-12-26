@@ -4656,6 +4656,38 @@ static unsigned *x64_pgo_block_order(const AirFunction *f) {
   return order;
 }
 
+/* O1+ explicit-hint-only trace. No hints means no CFG walk and no allocation.
+ * Keep entry first, never move an already visited block, and preserve lexical
+ * fallthrough on all unannotated JNZs. Switches, label addresses, asm and
+ * address-sensitive/unwind sites retain their original order. */
+static unsigned *x64_source_block_order(const AirFunction *f) {
+  if(!air_function_feature_enabled(f,AIR_OPT_FEATURE_SOURCE_HINTS)||!f->source_hints||
+     f->block_counts||f->branch_prob||f->nb<2||f->nswitches||f->nasms||
+     f->has_setjmp||f->x64_cfi||f->x64_debug)return NULL;
+  int useful=0;
+  for(unsigned k=0;k<f->nb;k++){
+    if(f->block[k].exit==AIR_JMPI)return NULL;
+    if(air_source_taken_hint(f,k)>501&&f->block[k].target!=k+1)useful=1;
+  }
+  if(!useful)return NULL;
+  for(unsigned v=0;v<f->nv;v++)if(f->v[v].op==AIR_LADDR)return NULL;
+  unsigned *order=malloc((size_t)f->nb*sizeof *order);
+  unsigned char *seen=calloc(f->nb,1);
+  if(!order||!seen){free(order);free(seen);return NULL;}
+  unsigned n=0;int changed=0;
+  for(unsigned seed=0;seed<f->nb;seed++){
+    unsigned k=seed;
+    while(k<f->nb&&!seen[k]){
+      changed|=n!=k;order[n++]=k;seen[k]=1;
+      const AirBlock *b=&f->block[k];
+      if(b->exit==AIR_JNZ&&air_source_taken_hint(f,k)>501&&!seen[b->target])k=b->target;
+      else if(b->exit==AIR_NEXT||b->exit==AIR_JNZ)k++;
+      else break;
+    }
+  }
+  free(seen);if(!changed){free(order);return NULL;}return order;
+}
+
 /* ---- I-cache-aware layout helpers (AIR_X64_OPT_ICACHE_LAYOUT) ---- */
 
 /* Resolve once at layout admission. Direct generator clients may bypass
@@ -5313,8 +5345,25 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   AirX64IcachePlan icache = {0};
   int icache_on = (f->x64_opt_flags & AIR_X64_OPT_ICACHE_LAYOUT) != 0;
   unsigned *pgo_order = NULL;
+  int source_order = 0;
   unsigned icache_bias = 0;
-  if (icache_on) {
+  int bucket=0;
+  if (air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_BUCKET_LAYOUT)) {
+    /* Independent typed producer witness. On accepted layout use the same
+     * ownership and weight path as the existing icache planner. On veto keep
+     * independently selected legacy/PGO/source-only behavior untouched. */
+    unsigned align=f->x64_icache_entry_align;
+    int eligible=!AIR_X64_WIN64&&!L->abi.explicit_profile&&align&&align<=64&&!(align&(align-1));
+    for(unsigned k=0;eligible&&k<f->nb;k++)
+      if(f->block[k].exit==AIR_JNZ&&a->spill[f->block[k].result]==AIR_MASKED_BRANCH_FUSED)
+        eligible=0;
+    if(eligible&&air_x64_bucket_plan_build(f,&icache)){
+      bucket=1;icache_on=1;pgo_order=icache.order;
+    }
+  }
+  if(bucket) {
+    /* No padding or old-policy retry after admission. */
+  } else if (icache_on) {
     AirX64IcacheTuning t = x64_icache_tuning(f);
     unsigned align = t.align_plus1 ? t.align_plus1 - 1u : 6u;
     icache_bias = t.pad;
@@ -5322,10 +5371,14 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       pgo_order = icache.order;
   } else {
     pgo_order = x64_pgo_block_order(f);
+    if(!pgo_order){pgo_order=x64_source_block_order(f);source_order=pgo_order!=NULL;}
   }
   if (pgo_order && f->x64_opt_stats) {
     for (unsigned i = 0; i < f->nb; i++)
-      if (pgo_order[i] != i) f->x64_opt_stats->pgo_blocks_moved++;
+      if(pgo_order[i]!=i){
+        if(source_order)f->x64_opt_stats->source_blocks_moved++;
+        else f->x64_opt_stats->pgo_blocks_moved++;
+      }
     if (icache_on) {
       f->x64_opt_stats->icache_fallthroughs = icache.fallthroughs;
       f->x64_opt_stats->icache_fallthroughs_before = icache.fallthroughs_before;
@@ -8709,7 +8762,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned site = x64_jmp_rel32(s);
           if (pgo_nfix < f->nb * 2u)
             pgo_fix[pgo_nfix++] = (X64PgoFixup){site, b->target};
-          if (f->x64_opt_stats) f->x64_opt_stats->pgo_extra_jmps++;
+          if (f->x64_opt_stats&&!source_order) f->x64_opt_stats->pgo_extra_jmps++;
         }
       } else if (b->target != k + 1) {
         (void)x64_jmp_rel32(s);
@@ -8721,8 +8774,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
                    next_k == b->target &&
                    (icache_on && icache.weight
                         ? icache.weight[b->target] > icache.weight[k + 1]
-                        : f->block_counts &&
-                              f->block_counts[b->target] > f->block_counts[k + 1]);
+                        : f->block_counts ? f->block_counts[b->target] > f->block_counts[k + 1]
+                                           : air_source_taken_hint(f,k)>501);
       unsigned site;
       if (a->spill[b->result] == AIR_MASKED_BRANCH_FUSED) {
         x64_emit_masked_branch(s, f, a, L, b);
@@ -8755,14 +8808,17 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         if (pgo_nfix < f->nb * 2u)
           pgo_fix[pgo_nfix++] = (X64PgoFixup){site, invert ? k + 1 : b->target};
         if (invert) {
-          if (f->x64_opt_stats) f->x64_opt_stats->pgo_branch_inverted++;
+          if(f->x64_opt_stats){
+            if(source_order)f->x64_opt_stats->source_inverted++;
+            else f->x64_opt_stats->pgo_branch_inverted++;
+          }
         } else if (next_k != k + 1) {
           /* Keep the not-taken edge correct when the fallthrough block was
            * moved out of line. */
           unsigned js = x64_jmp_rel32(s);
           if (pgo_nfix < f->nb * 2u)
             pgo_fix[pgo_nfix++] = (X64PgoFixup){js, k + 1};
-          if (f->x64_opt_stats) f->x64_opt_stats->pgo_extra_jmps++;
+          if (f->x64_opt_stats&&!source_order) f->x64_opt_stats->pgo_extra_jmps++;
         }
       }
     } else if (b->exit == AIR_NEXT) {
@@ -8770,7 +8826,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         unsigned site = x64_jmp_rel32(s);
         if (pgo_nfix < f->nb * 2u)
           pgo_fix[pgo_nfix++] = (X64PgoFixup){site, k + 1};
-        if (f->x64_opt_stats) f->x64_opt_stats->pgo_extra_jmps++;
+        if (f->x64_opt_stats&&!source_order) f->x64_opt_stats->pgo_extra_jmps++;
       }
     } else if (b->exit == AIR_SWITCH) {
       /* Reordered switches never use an implicit fallthrough. This also

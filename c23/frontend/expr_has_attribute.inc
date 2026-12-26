@@ -3,13 +3,13 @@
  * rest instead of producing an unconditional false (or claiming support). */
 typedef enum {
     HA_REPRODUCIBLE, HA_UNSEQUENCED, HA_NOINLINE, HA_NOIPA, HA_ALWAYS_INLINE,
-    HA_RETURNS_TWICE, HA_PACKED, HA_USED, HA_RETAIN, HA_WEAK, HA_SECTION, HA_ALIAS, HA_VISIBILITY
+    HA_RETURNS_TWICE, HA_PACKED, HA_USED, HA_RETAIN, HA_WEAK, HA_HOT, HA_COLD, HA_SECTION, HA_ALIAS, HA_VISIBILITY
 } HasAttr;
 
 static int query_attr_name(Tok t) {
     static const char *names[] = {
         "reproducible", "unsequenced", "noinline", "noipa", "always_inline",
-        "returns_twice", "packed", "used", "retain", "weak", "section", "alias", "visibility"
+        "returns_twice", "packed", "used", "retain", "weak", "hot", "cold", "section", "alias", "visibility"
     };
     const char *p=t.text;size_t len=strlen(p);
     if(len>4&&p[0]=='_'&&p[1]=='_'&&p[len-2]=='_'&&p[len-1]=='_'){
@@ -42,6 +42,8 @@ static bool query_attributes(const FeAttrs *a,HasAttr kind,const char *arg) {
     case HA_USED:return a->used;
     case HA_RETAIN:return a->retain;
     case HA_WEAK:return a->weak;
+    case HA_HOT:return a->heat==FE_HEAT_HOT;
+    case HA_COLD:return a->heat==FE_HEAT_COLD;
     case HA_SECTION:str=a->section;break;
     case HA_ALIAS:str=a->alias;break;
     case HA_VISIBILITY:{

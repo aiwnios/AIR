@@ -256,6 +256,7 @@ int air_function_clone(const AirFunction *src, AirFunction *dst) {
   dst->x64_opt_flags &= ~(uint32_t)(AIR_OPT_FEATURES | AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH | AIR_X64_OPT_LABEL_SCHED | AIR_X64_OPT_LABEL_COMBINE | AIR_OPT_CROSS_SNAPSHOTS);
   dst->x64_icache_entry_align = 0;
   dst->features=(AirFeatures){0};
+  dst->source_hints=NULL; /* borrowed only during synchronous native compilation */
   dst->x64_icache_tuning=(AirX64IcacheTuning){0};
   dst->c_void_result=0;
   dst->x64_cfi = NULL;

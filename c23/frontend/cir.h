@@ -97,6 +97,7 @@ typedef struct {
   CirType *arg_types;  /* source argument types; aggregate IDs carry addresses */
   unsigned nargs, nfixed; /* source-language fixed prefix for a variadic call */
   bool native_ieee_fma; /* transient opt-in; explicit builtin serializes as libm */
+  bool source_cold; /* direct GNU cold callee, not an effect, never serialized */
   bool contracted_expression; /* ordinary expression; requires native FMA, never libm */
   uint32_t llvm_shape_index; /* LLVM-only side table, 1-based; uses LP64 padding */
 } CirCall;
@@ -123,7 +124,7 @@ typedef struct {
   uint8_t call_flags; /*  1 B: CIR_CALL_* flags */
   uint8_t lto_sig_hi; /*  1 B: CIR_CALL LTO signature high byte */
   union {             /* 16 B op-specific payload */
-    struct { CirId yes, no; };                           /* JUMP, BRANCH, LABEL_ADDR */
+    struct { CirId yes, no; uint16_t source_truth; };                           /* JUMP, BRANCH, LABEL_ADDR */
     struct { uint64_t imm, hi; };                        /* CONST, FCONST, LOCAL, PARAM, VLA_ALLOC, BIT_INTRINSIC, FRAME/RETURN_ADDRESS, ATOMIC_OP; LOAD/STORE source alias class (imm) */
     struct { const char *sym; union { const CirCall *call; uint64_t sym_imm; }; }; /* SYMBOL, TLS_ADDR, LABEL_MARK, CALL, OVERFLOW */
     const CirType *va_type;                              /* VA_ARG: out-of-line requested object type */
@@ -199,6 +200,7 @@ typedef struct {
   unsigned char x64_isa;
   /* Set only on this source definition. No type/ABI or CIR wire meaning. */
   bool source_restrict_byte_pair;
+  uint8_t source_heat; /* FeHeat, native source only; not serialized */
   /* Per-parameter `restrict` qualifiers from the source prototype. Native
    * source lowering only: not part of the CIR type/ABI and not serialized. */
   uint8_t *param_restrict;
@@ -322,7 +324,7 @@ typedef struct {
   bool fp_no_traps, fma_frame_slp; /* opt-in, not blanket fast-math */
   bool frame_pointer, no_sse, no_x87, verbose_asm, kernel_stack8, skip_rax_setup;
   bool async_unwind, sibling_calls, forward_local_stores, prefer_c_fallthrough;
-  bool function_sections, data_sections;
+  bool function_sections, data_sections, source_heat_hints;
   bool shared_ssa, leaf_ssa, shared_licm, scalar_mem2reg, scoped_mem2reg;
   /* Same-block private definitions: explicit all, automatic dispatch, or off. */
   uint8_t block_provenance;
