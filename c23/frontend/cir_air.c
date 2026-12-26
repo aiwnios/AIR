@@ -3158,7 +3158,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   bool retain_values=options&&options->aggressive_aot&&!m->lto&&
     !verify_placement&&!wasm_target&&mod_target==CIR_TARGET_X86_64&&
     options->schedule!=CIR_SCHEDULE_FAST&&!options->pgo_gen_path&&!options->pgo_use_path;
-  bool retain_trace=getenv("AIR_C23_RETAIN_TRACE")!=NULL;
+  bool retain_trace=getenv("AIR_SHARED_CIR_TRACE")!=NULL;
   unsigned pgo_matched=0,pgo_missed=0,pgo_sw_enabled=0;
   CirPgoRec *pgo_recs=NULL;
   unsigned npgo_recs=0,cap_pgo_recs=0;

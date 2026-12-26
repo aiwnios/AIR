@@ -24,7 +24,7 @@ atomic or escaped storage. Debug/CFI, PGO, FAST scheduling and the other
 unsupported modes retain the ordinary path. Neither changes serialized AIR
 or introduces a frontend analysis allocation.
 
-`AIR_C23_RETAIN_TRACE=1` prints diagnostic counts per function immediately
+`AIR_SHARED_CIR_TRACE=1` prints diagnostic counts per function immediately
 after translation: private and immutable hits, raw VGET/VSET counts, slot
 count and total AIR values. It does not activate the policy. The
 `air_c23_retain_values` CTest checks the option matrix and compares native

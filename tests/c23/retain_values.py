@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory() as temp:
     run("gcc","-O2","unit.c","driver.c","-o","oracle")
     oracle = run("./oracle").stdout
     def build(level, *args):
-        env = dict(os.environ, AIR_C23_RETAIN_TRACE="1")
+        env = dict(os.environ, AIR_SHARED_CIR_TRACE="1")
         proc = run(cc,level,*args,"-c","unit.c","-o","unit.o",env=env)
         counts = {}
         pat = r"retain-values (\w+) enabled=(\d+) retained=(\d+) vget=(\d+) vset=(\d+) vars=(\d+) nv=(\d+) exports_retained=(\d+)"
