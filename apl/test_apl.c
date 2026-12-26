@@ -26,6 +26,7 @@
 #include <assert.h>
 #include <math.h>
 #include <float.h>
+#include <fenv.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -325,6 +326,14 @@ static void check_grid_result(AplCtx *ctx, const char *expr, double expected, bo
   apl_release(&res);
 }
 
+static bool test_has_trial_env(void) {
+#if defined(FE_INEXACT) && defined(FE_TONEAREST) && !defined(AIRPL_NO_TRIAL_FENV)
+  fenv_t original;
+  if (feholdexcept(&original) == 0) { assert(fesetenv(&original) == 0); return true; }
+#endif
+  return false;
+}
+
 static void test_exact_sum_grid(void) {
   AplCtx ctx; apl_ctx_init(&ctx);
   ctx.dyalog_vector_fold = true; ctx.force_jit = true; ctx.use_idioms = false;
@@ -372,7 +381,7 @@ static void test_exact_sum_grid(void) {
     apl_copy_at(&a,i,&x,x.origin); apl_copy_at(&b,i,&y,y.origin);
     apl_release(&x); apl_release(&y);
   }
-  check_grid_result(&ctx,"+/(V-W)×(V-W)",1.5,true);
+  check_grid_result(&ctx,"+/(V-W)×(V-W)",1.5,test_has_trial_env());
   /* Individually admissible normal grids must not authenticate a mapped
    * subnormal; products by zero with negative inputs can generate -0. */
   for (unsigned t=0; t<2; ++t) {
@@ -395,6 +404,50 @@ static void test_exact_sum_grid(void) {
   assert(apl_alloc(&ctx,APL_F64,1,ext,&block)==APL_OK);
   assert(!(block.owner->flags & APL_FL_GRID)); apl_release(&block);
   apl_ctx_dispose(&ctx);
+}
+
+/* A tentative lane sum can round even when the final ordered path is exact.
+ * Space the four terms so AVX512, AVX2 and SSE2 SIMD all combine (H+1)+H in
+ * one lane, while the ordered prefix first cancels the opposite low bits. */
+static void test_trial_fenv(void) {
+#if defined(FE_INEXACT) && defined(FE_DIVBYZERO) && defined(FE_TONEAREST)
+  fenv_t original;
+  if (feholdexcept(&original) != 0) return;
+  assert(fesetround(FE_TONEAREST) == 0);
+  AplCtx ctx; apl_ctx_init(&ctx);
+  ctx.dyalog_vector_fold = true; ctx.force_jit = true;
+  ctx.use_idioms = ctx.use_tiered_jit = false;
+  uint64_t n=128; AplArray a;
+  assert(apl_alloc(&ctx,APL_F64,1,&n,&a)==APL_OK);
+  double *v=PTR_F64(&a), h=0x1p52;
+  memset(v,0,(size_t)n*sizeof *v);
+  v[0]=h+1; v[1]=h-1; v[32]=h; v[33]=h;
+  assert(apl_bind_array(&ctx,"V",&a)==APL_OK);
+  check_grid_result(&ctx,"+/V",4*h,false); /* warm both kernel paths */
+  assert(feclearexcept(FE_ALL_EXCEPT)==0);
+  assert(feraiseexcept(FE_DIVBYZERO)==0);
+  check_grid_result(&ctx,"+/V",4*h,false);
+  assert((fetestexcept(FE_INEXACT | FE_DIVBYZERO)) == FE_DIVBYZERO);
+#if defined(__GLIBC__) && (defined(__x86_64__) || defined(__i386__))
+  /* GNU libc additionally lets us test the trap-control restoration itself.
+   * This section uses only a warmed path with an exactly representable result. */
+  extern int feenableexcept(int), fedisableexcept(int), fegetexcept(void);
+  if (feenableexcept(FE_INEXACT) != -1) {
+    check_grid_result(&ctx,"+/V",4*h,false);
+    assert(fegetexcept() & FE_INEXACT);
+    assert(fedisableexcept(FE_INEXACT) != -1);
+  }
+#endif
+  /* Genuine inexact from the ordered replay must remain observable. */
+  AplArray x; assert(apl_scalar_f64(&ctx,2.0,&x)==APL_OK);
+  apl_copy_at(&a,1,&x,x.origin); apl_release(&x);
+  volatile double acc=v[0]; for (unsigned i=1;i<n;i++) acc+=v[i];
+  assert(feclearexcept(FE_ALL_EXCEPT)==0);
+  check_grid_result(&ctx,"+/V",acc,false);
+  assert(fetestexcept(FE_INEXACT) != 0);
+  apl_release(&a); apl_ctx_dispose(&ctx);
+  assert(fesetenv(&original)==0);
+#endif
 }
 
 /* Keep the same topology prefix and node count but change the last unary
@@ -503,6 +556,7 @@ static void test_default_vector_order(void) {
 int main(int argc, char **argv) {
   test_f64_magnitude_cache();
   test_exact_sum_grid();
+  test_trial_fenv();
   test_complete_dag_key();
   test_default_vector_order();
   AplCtx ref, jit;

@@ -30,7 +30,11 @@ license to reassociate general floating-point expressions.
    cutoff. Every subsequent addition/merge is monotone. An accepted result
    therefore had no rounded intermediate, and its left-fold prefixes cannot
    reach the cutoff either. A conservative exponent precheck excludes even
-   potential speculative overflow. On rejection, discard the provisional
+   potential speculative overflow. A provisional trial, including its cold
+   kernel compilation, runs with the prior floating environment saved and
+   exceptions masked. Restore sticky flags and trap controls before publishing
+   or replaying; a failed setup selects the ordered path and a failed restore
+   is an error. On rejection, discard the provisional
    result and rerun once with the ordered kernel. The underlying result is not
    cached – changing a leaf's values can change which path is permitted.
 

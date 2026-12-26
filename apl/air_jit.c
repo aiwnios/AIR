@@ -1662,7 +1662,7 @@ static bool grid_add_bound(SumGrid a, SumGrid b, SumGrid *g) {
 
 static bool dag_sum_grid(const AplDag *d, int root, double *post_limit) {
   *post_limit = 0.0;
-#if FLT_RADIX == 2 && DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 && !defined(__FAST_MATH__)
+#if defined(FE_TONEAREST) && FLT_RADIX == 2 && DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 && !defined(__FAST_MATH__)
   if (d->count < 32 || !dag_can_vec(d, root) || fegetround() != FE_TONEAREST) return false;
   SumGrid gs[DAG_MAX_NODES];
   for (int i=0; i<=root; ++i) {
@@ -1708,6 +1708,24 @@ static bool dag_sum_grid(const AplDag *d, int root, double *post_limit) {
 #endif
 }
 
+/* A provisional computation must not leak traps or sticky status to the
+ * eventual ordered path (including observers in an explicitly bound FFI).
+ * Save before trying feholdexcept: a failed setup need not be atomic. Keep
+ * ordinary non-speculative kernels entirely outside this save/restore path. */
+static AplStatus finish_grid_trial(AplCtx *ctx, bool *handled, fenv_t *original,
+                                   bool held, AplStatus status) {
+#if defined(FE_INEXACT) && defined(FE_TONEAREST) && !defined(AIRPL_NO_TRIAL_FENV)
+  if (held && fesetenv(original) != 0) {
+    *handled = true; /* Never silently retry with unknown FP controls. */
+    return apl_set_err(ctx, APL_ERR_UNSUPPORTED,
+                       "SYSTEM ERROR: could not restore floating-point environment");
+  }
+#else
+  (void)ctx; (void)handled; (void)original; (void)held;
+#endif
+  return status;
+}
+
 static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
                                 int root_id, AplArray *out, bool *handled) {
   if (!d->has_domain || d->rank != 1 || d->count < 2) return APL_OK;
@@ -1733,6 +1751,21 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   int rlop = prim_to_vec_dyad_op(rprim, out_elem);
   double post_limit = 0.0;
   bool exact_sum = ordered && rprim == APL_P_ADD && dag_sum_grid(d, root_id, &post_limit);
+  fenv_t original;
+  bool held = false;
+  if (post_limit) {
+#if defined(FE_INEXACT) && defined(FE_TONEAREST) && !defined(AIRPL_NO_TRIAL_FENV)
+    if (fegetenv(&original) == 0) {
+      fenv_t tmp;
+      if (feholdexcept(&tmp) == 0) held = true;
+      else {
+        AplStatus restore = finish_grid_trial(ctx, handled, &original, true, APL_OK);
+        if (restore != APL_OK) return restore;
+      }
+    }
+#endif
+    if (!held) { post_limit = 0.0; exact_sum = false; }
+  }
 select_fold_kernel: ;
   bool use_vec = (!ordered || exact_sum) && forward && rlop >= 0 && d->count >= 4 && dag_can_vec(d, root_id);
   /* Small pointwise maps on contiguous F64 operands can share one byte offset
@@ -1751,7 +1784,7 @@ select_fold_kernel: ;
   uint8_t key[DAG_KEY_MAX];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_REDUCE, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
-  if (!klen) return APL_OK;
+  if (!klen) return finish_grid_trial(ctx, handled, &original, held, APL_OK);
   uint64_t kh = fnv64(key, klen);
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, klen, kh);
@@ -1933,20 +1966,27 @@ select_fold_kernel: ;
 
     fn = compile_and_cache_ex(ctx, ab, key, klen, kh, KERN_REDUCE, d->count);
     AB_END();
-    if (!fn) return APL_OK;
+    if (!fn) return finish_grid_trial(ctx, handled, &original, held, APL_OK);
   }
 
   AplStatus st = apl_alloc(ctx, out_elem, 0, NULL, out);
-  if (st != APL_OK) { *handled = true; return st; }
+  if (st != APL_OK) { *handled = true; return finish_grid_trial(ctx, handled, &original, held, st); }
   const void *ptrs[DAG_MAX_LEAVES];
   int64_t strides[DAG_MAX_LEAVES];
   prepare_leaf_args(d, ptrs, strides);
   (void)fn(out->owner->data, ptrs, strides, d->count, 0, 0);
-  if (post_limit && !(PTR_F64(out)[0] < post_limit)) {
-    apl_release(out);
-    post_limit = 0.0;
-    exact_sum = false;
-    goto select_fold_kernel; /* Same DAG, ordered scalar code/key, at most once. */
+  if (held) {
+    double actual = PTR_F64(out)[0];
+    bool accepted = actual >= 0.0 && actual < post_limit;
+    st = finish_grid_trial(ctx, handled, &original, true, APL_OK);
+    held = false;
+    if (st != APL_OK) { apl_release(out); return st; }
+    if (!accepted) {
+      apl_release(out);
+      post_limit = 0.0;
+      exact_sum = false;
+      goto select_fold_kernel; /* Retry outside hold; genuine flags/traps are retained. */
+    }
   }
   if (!ctx->fast_math && !verify_f64_array_finite(out)) {
     apl_release(out);
