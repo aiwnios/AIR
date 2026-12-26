@@ -79,6 +79,12 @@ static inline int air_lc_disjoint(const AirFunction *f,const AirAaFacts *fa,
   /* Distinct TBAA labels do not establish an invariant address. Require
    * frame/root evidence for other writes even in strict-aliasing builds. */
   a.type_tag=b.type_tag=0;
+  /* A shared restrict-root identity is not sufficient here: exact
+   * offsets may come from pointer homes whose immutability is not proved
+   * by this loop planner. Until that provenance is independently checked,
+   * decline same-root offset disjointness. Known frame ranges and different
+   * clean restrict roots still use the ordinary byte-range/root proof. */
+  if(a.root&&a.root==b.root)a.exact=b.exact=0;
   return air_aa_access_disjoint(&a,&b);
 }
 static inline int air_lc_match(const AirFunction *f,const AirAaFacts *fa,
