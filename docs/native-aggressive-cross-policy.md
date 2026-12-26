@@ -94,6 +94,9 @@ change versus independent main's original parent-admission defaults.
   single ordinary in-place update with disjoint row spans. The two
   counters must each run 2–64 iterations. The original loop remains the
   fallback if the proof, private copy, verification, or code generation fails.
+* [Inline constant dispatch](inline-constant-dispatch.md) requires native
+  x86-64 SysV C, `-O3-aggressive` and `--air-inline-constant-dispatch`.
+  Use `--no-air-inline-constant-dispatch` to veto it.
 * [Dominated facts](dominated-facts.md) requires both `-O3-aggressive` and
   `--air-dominated-facts` on x86-64 SysV. The explicit veto is
   `--no-air-dominated-facts`.

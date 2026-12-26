@@ -3817,6 +3817,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     }
     air_pgo_hints_free(&pgo_hints);
     if(options && options->opt_stats && s.target==CIR_TARGET_X86_64){
+      if(s.src->constant_dispatches||s.src->constant_tests)
+        fprintf(out,"\t# AIR constant dispatch %s: sites=%u tests=%u\n",
+                s.src->name,s.src->constant_dispatches,s.src->constant_tests);
       unsigned requested=s.f.x64_select;
       if(air_function_pair_keep_x_enabled(&s.f))requested|=AIR_X64_SELECT_PAIR_KEEP_X;
       if(air_function_pair_tile_enabled(&s.f))requested|=AIR_X64_SELECT_PAIR_TILE;

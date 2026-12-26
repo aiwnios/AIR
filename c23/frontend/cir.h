@@ -211,6 +211,7 @@ typedef struct {
   size_t ninline_homes, inline_home_cap;
   bool inline_residency;
   bool has_escape_facts; /* true when CIR_LOCAL.subop carries AST escape classification */
+  unsigned constant_dispatches,constant_tests; /* source-only call-site count */
   unsigned early_source_assumes; /* native source-only branch proofs */
   const uint32_t *llvm_shapes; /* source result, then logical params; opt-in side facts */
 } CirFn;
@@ -284,6 +285,7 @@ typedef struct {
   bool freestanding_memory; /* explicit out-of-line memory ABI; native ELF only */
   bool fixed_memory_builtins; /* native x86-64 opt-in; compiler option, not serialized */
   bool optimize_switches, merge_switch_returns;
+  bool inline_constant_dispatch; /* native source-only opt-in */
   bool inline_branchy; /* experimental direct branch-only leaves */
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */

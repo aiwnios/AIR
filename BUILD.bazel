@@ -1438,6 +1438,7 @@ cc_test(
     )
     for name, args in [
         ("loop_cache", ["$(rootpath :aircc)", "gcc"]),
+        ("inline_constant_dispatch", ["$(rootpath :aircc)", "gcc"]),
         ("dominated_facts", ["$(rootpath :aircc)", "gcc"]),
         ("x64_scalar_sinks", ["$(rootpath :aircc)", "gcc"]),
         ("loop_forward", ["$(rootpath :aircc)", "gcc"]),

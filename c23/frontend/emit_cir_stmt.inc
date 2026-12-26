@@ -159,9 +159,12 @@ static bool cconstant_switch(CL *c,const Stmt *s){
   Type *t=s->expr->type;
   if(c->cross_named||!s->body||s->body->kind!=S_BLOCK||!t->bits||t->bits>64)return false;
   bool ice=p_is_ice(s->expr);
-  if(!ice&&cstatic_truth(s->expr)!=0)return false;
+  const CInlinePlan *plan=c->inline_active?c->inline_active->plan:NULL;
+  bool known=plan&&plan->dispatch==s;
+  if(!ice&&!known&&cstatic_truth(s->expr)!=0)return false;
   uint64_t zero=t->uns?0:UINT64_C(1)<<(t->bits-1);
   uint64_t value=ice?ccase_order(s->expr,t):zero;
+  if(known)value=zero^plan->dispatch_key; /* same signed order as ccase_order */
   const Stmt *chosen=NULL,*fallback=NULL;
   for(const Stmt *q=s->body->body;q;q=q->next){
     const Stmt *k=q;
@@ -178,6 +181,7 @@ static bool cconstant_switch(CL *c,const Stmt *s){
       if(!cflat_no_entry(&single))return false;
     }
   }
+  if(known)c->f->constant_dispatches++;
   if(!ice)(void)cexpr(c,s->expr); /* Preserve calls, arguments and volatile reads. */
   if(!chosen)chosen=fallback;
   if(!chosen)return true;

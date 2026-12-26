@@ -194,6 +194,7 @@ int main(int argc,char **argv) {
   bool inner_mem2reg=false;
   bool graph_labels=false;
   int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_edge_transfers=-1,regional_split=-1;
+  bool inline_constant_dispatch=false;
   bool dominated_facts=false,loop_cache=false,loop_forward=false,sched_hazard_cert=true;
   bool icache_tuning=false;
   bool x64_scalar_fp_mem=false;
@@ -1123,6 +1124,10 @@ int main(int argc,char **argv) {
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_X64_BUCKET_LAYOUT,
       native_cross_x64&&!explicit_mabi&&x64_bucket_layout&&opt_tier>=1&&
       !debug&&!cir_options.async_unwind&&!cir_options.pgo_gen_path);
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_INLINE_CONSTANT_DISPATCH,
+      native_cross_x64&&aggressive&&!explicit_mabi&&inline_constant_dispatch&&
+      module.inline_small&&!module.lto&&!dump_cir);
+    module.inline_constant_dispatch=air_features_test(&cir_options.features,AIR_OPT_FEATURE_C_INLINE_CONSTANT_DISPATCH);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_UNROLL_JAM,
       native_cross_x64&&aggressive&&!explicit_mabi&&cir_options.air_unroll&&unroll_jam);
     bool sroa_eligible=native_cross_x64&&opt_tier>=2&&!debug&&!cir_options.no_sse&&

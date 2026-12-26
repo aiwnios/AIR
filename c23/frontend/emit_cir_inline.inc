@@ -6,7 +6,9 @@
  * extents, external labels or observable frame intrinsics.
  * Admission and reachability use the same proof. */
 enum { CINLINE_PARAMS=16, CINLINE_ASM_OPERANDS=30, CINLINE_EDGES=8 };
-typedef struct {
+typedef struct CInlinePlan {
+  const Stmt *dispatch;
+  uint32_t dispatch_key;
   const Var *fn,*params[CINLINE_PARAMS];
   const Expr *args[CINLINE_PARAMS];
   const Stmt *assembly,*ret,*effect,*edge[CINLINE_EDGES];
@@ -552,6 +554,78 @@ static bool cinline_must_return(const Stmt *s){
     return tail->other&&cinline_must_return(tail->body)&&cinline_must_return(tail->other);
   return false;
 }
+/* Follow only bit-preserving transfers through read-only native parameter
+ * homes. Never rely on the heuristic constant-argument count for a key.
+ * Caller locals must be unaliased const objects with an independently
+ * evaluable initializer. The actual call arguments still execute normally. */
+static bool cinline_dispatch_type(Type *t){
+  return cinline_cfg_type(t)&&fe_is_integer(t)&&t->bits==32;
+}
+static bool croot_init_ok(const Expr *,const Var *,unsigned *);
+static bool cinline_dispatch_key(CL *c,const Expr *e,uint32_t *key){
+  const CInlineActive *frame=c->inline_active;
+  for(unsigned depth=0;depth<8;depth++){
+    for(unsigned casts=0;e&&e->kind==X_CAST;casts++){
+      if(casts==4||fe_expr_of_type(e)||!cinline_dispatch_type(e->type))return false;
+      e=e->a;
+    }
+    if(!e||!cinline_dispatch_type(e->type))return false;
+    if(e->kind==X_INT){*key=(uint32_t)e->integer;return true;}
+    if(e->kind==X_NEG&&e->a->kind==X_INT&&cinline_dispatch_type(e->a->type)){
+      *key=0u-(uint32_t)e->a->integer;
+      return true;
+    }
+    if(e->kind!=X_VAR||!e->var||!cinline_dispatch_type(e->var->type))return false;
+    const Var *v=e->var;
+    if(!frame){
+      uint64_t lo,hi;unsigned budget=48;
+      if(c->fn_escape_barrier||!cinline_cfg_local(v,c->fn)||!v->type->is_const||
+         v->cir_mutated_or_addr||v->cir_addr_taken||!v->initializer||
+         !cinline_dispatch_type(v->initializer->type)||!croot_init_ok(v->initializer,v,&budget)||
+         !p_try_integer_words(v->initializer,&lo,&hi))return false;
+      *key=(uint32_t)lo;
+      return true;
+    }
+    const CInlinePlan *p=frame->plan;
+    if(!p->native||frame->callback_origin)return false;
+    size_t i=0;
+    while(i<p->nparams&&p->params[i]!=v)i++;
+    if(i==p->nparams)return false;
+    CHome *h=cfind_home(c,v);
+    if(!h||!h->value_only)return false;
+    e=p->args[i];
+    frame=frame->parent;
+  }
+  return false;
+}
+static bool cinline_body_writes(const Stmt *,const Var *);
+/* Admit a single flat dispatch with small, call-free arms. Reuse the
+ * ordinary tiny-body whitelist, not the large template's relaxed rules. */
+static bool cinline_dispatch_plan(CL *c,CInlinePlan *p,const Stmt *s,unsigned *left){
+  if(c->cross_named||s->next||s->has_named_control||fe_stmt_label(s)||
+     !s->body||s->body->kind!=S_BLOCK||!cinline_dispatch_type(s->expr->type))return false;
+  const Expr *sel=s->expr;
+  if(sel->kind==X_CAST&&!fe_expr_of_type(sel))sel=sel->a;
+  if(sel->kind!=X_VAR||!cinline_dispatch_type(sel->type))return false;
+  size_t i=0;
+  while(i<p->nparams&&p->params[i]!=sel->var)i++;
+  if(i==p->nparams||!cinline_dispatch_type(sel->var->type)||
+     !cinline_dispatch_key(c,p->args[i],&p->dispatch_key))return false;
+  for(const Stmt *q=s->body->body;q;q=q->next){
+    const Stmt *k=q;
+    while(k&&(k->kind==S_CASE||k->kind==S_DEFAULT)){
+      if(!*left||k->has_named_control||fe_stmt_label(k))return false;
+      --*left;
+      k=k->body;
+    }
+    if(!k)continue;
+    Stmt arm=*k;arm.next=NULL;
+    if(!cinline_cfg_body(&arm,p->fn,left,true,true,false))return false;
+  }
+  if(cinline_body_writes(s,sel->var))return false;
+  p->dispatch=s;
+  return true;
+}
 static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callback,CInlinePlan *p){
   const FeAttrs *fa=fn?fe_var_attrs(fn):NULL;
   if(!fn||!fn->internal||!fn->body||fn==c->fn||fe_var_lexical_owner(fn)||fn->has_nested||
@@ -604,6 +678,12 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
   unsigned max=spec?6144:forced?384:hinted?112:80;
   unsigned left=max;
   bool ordinary=(forced||hinted||nhomes<=8)&&cinline_cfg_body(body,fn,&left,true,callback&&!forced,spec);
+  if(!ordinary&&c->m->inline_constant_dispatch&&forced&&!callback&&!spec&&
+     ft->base->kind==TY_VOID&&body&&body->kind==S_SWITCH&&
+     (!c->inline_active||(c->inline_active->plan->native&&!c->inline_active->callback_origin))){
+    max=left=128;
+    ordinary=cinline_dispatch_plan(c,p,body,&left);
+  }
   if(!ordinary){
     unsigned branches=0;bool returns=false;
     max=left=256;
@@ -613,6 +693,13 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
   }
   if(!p->branchy&&ft->base->kind!=TY_VOID&&!cinline_must_return(body))return false;
   unsigned cost=max-left+2*(unsigned)p->nparams+2;
+  /* Charging all arms of a folded switch displaces unrelated inlines.
+     Cap these leaves independently, including parameters and setup. */
+  if(p->dispatch){
+    if(cost>768-c->dispatch_cost)return false;
+    c->dispatch_cost+=cost;
+    return true;
+  }
   /* Tiny always_inline helpers (e.g. unaligned read32/write32, hash, ctz)
    * are smaller than a call site and should never starve inside a caller;
    * specialized always_inline templates fold most of their body away. */
@@ -852,7 +939,7 @@ static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){
   size_t outer_count=c->home_count;
 #endif
   CInlineActive active={p->fn,c->inline_active,p->callback_origin||
-    (c->inline_active&&c->inline_active->callback_origin)};
+    (c->inline_active&&c->inline_active->callback_origin),p};
   if(active.callback_origin){
     c->f->inline_residency|=c->m->inline_residency;
   }

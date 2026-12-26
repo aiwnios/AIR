@@ -49,7 +49,12 @@ typedef struct {
   Type *type,*call_type;
   CV *direct; /* sole trailing return, no result join */
 } CInlineReturn;
-typedef struct CInlineActive { const Var *fn; const struct CInlineActive *parent; bool callback_origin; } CInlineActive;
+typedef struct CInlineActive {
+  const Var *fn;
+  const struct CInlineActive *parent;
+  bool callback_origin;
+  const struct CInlinePlan *plan; /* valid while lowering this call */
+} CInlineActive;
 typedef struct {
   CirModule *m;CirFn *f;const Var *fn;CB block,brk,cont;bool ended;
   CRegion *regions,*active,*breakregion,*contregion;CDim *dims;CTypeEval *typeofs;
@@ -57,7 +62,7 @@ typedef struct {
   const CInlineReturn *inline_return;
   const CInlineActive *inline_active;
   CCallbacks *callbacks;
-  unsigned inline_budget;
+  unsigned inline_budget,dispatch_cost;
   CAsmLink *crossasm;CV cross_home[16];bool cross_named;
   unsigned unroll_budget,unroll_max_trip,peel_budget,trace_budget;
   CV frame,parent_frame;
@@ -765,6 +770,17 @@ static int cstatic_truth_depth(const Expr *e,unsigned calls){
 static int cstatic_truth(const Expr *e){return cstatic_truth_depth(e,4);}
 static void ctest_known(CL *c,const Expr *e,CV value,CB yes,CB no,SrcLoc at){
   int truth=cstatic_truth(e);
+  /* The comparison was already evaluated. Only select its successor,
+     including when it is one operand of a short-circuit expression. */
+  if(truth<0&&c->m->inline_constant_dispatch&&c->inline_active&&
+     c->inline_active->plan->native&&!c->inline_active->callback_origin&&
+     (e->kind==X_EQ||e->kind==X_NE)){
+    uint32_t a,b;
+    if(cinline_dispatch_key(c,e->a,&a)&&cinline_dispatch_key(c,e->b,&b)){
+      truth=(a==b)==(e->kind==X_EQ);
+      c->f->constant_tests++;
+    }
+  }
   if(truth>=0)cjump(c,truth?yes:no,at);
   else {
     /* Only follow casts which preserve zero versus nonzero. No arithmetic
