@@ -151,7 +151,8 @@ typedef struct {
   SrcLoc *debug_locs;unsigned ndebug_locs,debug_loc_cap;
   DebugRow *debug_rows;unsigned ndebug_rows,debug_row_cap;
   AirCirArena *shared_cir;
-  bool cross;
+  bool cross,retain_private_values;
+  unsigned retained_reads;
   const AirCirNode *cur_shared_node;
   int32_t cur_shared_id;      /* CIR node currently being lowered, 0 outside */
   unsigned shared_mem_tag;    /* transient source scalar LOAD/STORE class */
@@ -860,10 +861,24 @@ static unsigned lower(Fn *s,const CirInst *i) {
   if(i->op==CIR_LOCAL&&s->values[i->id].virtual_local)return 0;
   if((i->op==CIR_LOAD||i->op==CIR_STORE)&&s->values[i->a].virtual_local){
     Value *v=&s->values[i->a];
-    s->f.vars[v->var].uses++;
     AirType type=word(s,v->type);
-    if(i->op==CIR_LOAD)return put(s,AIR_VGET,type,0,0,0,v->var);
+    /* Only an addressless, fully private scalar selected by the existing
+       planner. The stamp is a CIR block ID (starts at one); the remembered
+       AIR value can be zero. Fixed-frame and block_value metadata never
+       apply to a virtual local. Do not transport AIR IDs across blocks. */
+    bool retain=s->retain_private_values && v->private_bytes==8 &&
+      v->type.kind==CIR_INT && v->type.bits==64 && !v->type.abi &&
+      !(v->type.flags&~CIR_UNSIGNED);
+    if(i->op==CIR_LOAD){
+      if(retain && v->materialized_block==s->cur){++s->retained_reads;return v->av;}
+      ++s->f.vars[v->var].uses;
+      unsigned a=put(s,AIR_VGET,type,0,0,0,v->var);
+      if(retain){v->materialized_block=s->cur;v->av=a;}
+      return a;
+    }
     unsigned value=normalize(s,get(s,i->b),v->type);
+    if(retain){v->materialized_block=s->cur;v->av=value;}
+    ++s->f.vars[v->var].uses;
     put(s,AIR_VSET,type,value,0,0,v->var);
     return 0;
   }
@@ -3128,6 +3143,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   bool loop_cache=lc_mode&&!strcmp(lc_mode,"1")&&options&&!m->lto&&options->global_regalloc&&
       !options->pgo_gen_path&&!options->pgo_use_path&&!verify_placement&&
       mod_target==CIR_TARGET_X86_64&&!wasm_target;
+  bool retain_values=options&&options->aggressive_aot&&!m->lto&&
+    !verify_placement&&!wasm_target&&mod_target==CIR_TARGET_X86_64&&
+    options->schedule!=CIR_SCHEDULE_FAST&&!options->pgo_gen_path&&!options->pgo_use_path;
+  bool retain_trace=getenv("AIR_C23_RETAIN_TRACE")!=NULL;
   unsigned pgo_matched=0,pgo_missed=0,pgo_sw_enabled=0;
   CirPgoRec *pgo_recs=NULL;
   unsigned npgo_recs=0,cap_pgo_recs=0;
@@ -3175,6 +3194,13 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.forward_local_stores=options->forward_local_stores&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       s.scalar_mem2reg=options->scalar_mem2reg&&c23_passes_safe(s.src,options,false,false);
       s.dispatch_only_provenance=options->block_provenance==CIR_HOME_BLOCK_DISPATCH;
+#if !(AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI || AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE)
+      /* Other experimental translators can emit slot operations outside lower(). */
+      s.retain_private_values=retain_values&&s.forward_local_stores&&!s.src->ms_abi&&
+        (s.scalar_mem2reg||c23_passes_safe(s.src,options,false,false));
+#else
+      (void)retain_values;
+#endif
       if(s.target==CIR_TARGET_X86_64&&options->schedule!=CIR_SCHEDULE_FAST&&
          s.src->len>AIR_CFG_MAX_BLOCKS&&
          !s.src->ms_abi&&!options->pgo_gen_path&&!options->pgo_use_path){
@@ -3253,6 +3279,12 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                 (unsigned)s.f.heavy_opt,!!(s.f.x64_opt_flags&AIR_X64_OPT_AGGRESSIVE_AOT));
     }
     translate(&s);
+    if(retain_trace){
+      unsigned reads=0,writes=0;
+      for(unsigned vi=0;vi<s.f.nv;vi++){reads+=s.f.v[vi].op==AIR_VGET;writes+=s.f.v[vi].op==AIR_VSET;}
+      fprintf(stderr,"retain-values %s enabled=%u retained=%u vget=%u vset=%u vars=%u nv=%u\n",
+              s.src->name,(unsigned)s.retain_private_values,s.retained_reads,reads,writes,s.f.nvars,s.f.nv);
+    }
     if(s.verbose_asm&&s.target==CIR_TARGET_X86_64)
       fprintf(out,"\t# AIR lowered %s: values=%u\n",s.src->name,s.f.nv);
     if(s.verbose_asm&&s.lowbits_edges)fprintf(out,"\t# AIR low-bits operands %s: bypassed=%u\n",s.src->name,s.lowbits_edges);

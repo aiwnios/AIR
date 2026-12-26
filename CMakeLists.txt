@@ -214,6 +214,9 @@ if(AIR_BUILD_TESTS)
     endif()
     add_test(NAME air_c23_cross_ssa COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/cross_ssa.py" "$<TARGET_FILE:aircc>")
+    add_test(NAME air_c23_retain_values COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/retain_values.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_retain_values PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_cross_alloc COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/cross_alloc.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_cross_simd COMMAND "${Python3_EXECUTABLE}" -B
