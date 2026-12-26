@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from native_cross_policy import cross_options
 
 CASES = Path(__file__).resolve().parent / "cases"
 
@@ -37,8 +38,8 @@ def measure(directory, cc, mode, level, project, src, runs, cross=False):
     report = directory / "report.jsonl"
     if cross:
         env["AIR_OPT_REPORT"] = str(report)
-    if mode == "on":
-        env["AIR_CROSS_SSA" if cross else "AIR_WIDE_FLOW"] = "1"
+    if mode == "on" and not cross:
+        env["AIR_WIDE_FLOW"] = "1"
 
     def run(cmd):
         result = subprocess.run(cmd, cwd=directory, env=env, capture_output=True, timeout=180)
@@ -48,6 +49,8 @@ def measure(directory, cc, mode, level, project, src, runs, cross=False):
         return result
 
     opts = ["-std=gnu11", level, "-D_GNU_SOURCE", "--air-dom-gvn", "--air-simple-pre", "--air-licm"]
+    if cross:
+        cross_options(cc, opts, env, ssa=mode == "on")
     objects = [directory / (p.stem + ".o") for p in files]
     def cpu():
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)

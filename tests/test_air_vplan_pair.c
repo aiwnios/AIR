@@ -60,10 +60,16 @@ static uint64_t next(uint64_t *s){*s^=*s<<13;*s^=*s>>7;*s^=*s<<17;return *s;}
 static void raw_op(void){
  for(unsigned mode=0;mode<2;mode++)for(unsigned aot=0;aot<2;aot++)for(unsigned vex=0;vex<2;vex++){
   if(vex&&!__builtin_cpu_supports("avx"))continue;
-  AirMachineCode base={0};
-  for(unsigned keep=0;keep<2;keep++){
+  AirMachineCode base={0},legacy={0};
+  for(unsigned keep=0;keep<4;keep++){
    Fx x;begin(&x,0);x.f.loop_vectorize=0;x.f.is_aot=aot;x.f.use_avx=vex;
-   if(keep){x.f.x64_opt_flags=AIR_X64_OPT_AGGRESSIVE_AOT;x.f.x64_select=AIR_X64_SELECT_PAIR_KEEP_X;}
+   if(keep)x.f.x64_opt_flags=AIR_X64_OPT_AGGRESSIVE_AOT;
+   if(keep==1||keep==3)x.f.x64_select=AIR_X64_SELECT_PAIR_KEEP_X;
+   if(keep>=2){
+    AirFeatures features={0};
+    air_features_set(&features,AIR_OPT_FEATURE_KEEP_X,keep==2);
+    air_function_set_features(&x.f,features);
+   }
    unsigned d=arg(&x,0),u=arg(&x,1),v=arg(&x,2);
    unsigned r=e(&x,AIR_V128_LANE_MEM,AIR_U64,d,u,(mode?AIR_LANE_PAIR_MUL32:AIR_LANE_PAIR_ADD64)|AIR_LANE_ACCUMULATE,8);
    x.v[r].c=v;block(&x,AIR_RET,r,0);assert(air_valid(&x.f));
@@ -75,8 +81,12 @@ static void raw_op(void){
    x.f.x64_no_sse=1;assert(!air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&mc));x.f.x64_no_sse=0;
    Fn fn=compile(&x.f,&mc);uint64_t seed=UINT64_C(0xe14b376de9a2c153);
    if(!keep){assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&base));assert(base.size==mc.size&&!memcmp(base.bytes,mc.bytes,mc.size));}
-   else if(mode&&aot)assert(mc.size<base.size);
-   else assert(mc.size==base.size&&!memcmp(mc.bytes,base.bytes,mc.size));
+   else if(keep==1||keep==2){
+    if(mode&&aot)assert(mc.size<base.size);
+    else assert(mc.size==base.size&&!memcmp(mc.bytes,base.bytes,mc.size));
+    if(keep==1)assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&legacy));
+    else assert(mc.size==legacy.size&&!memcmp(mc.bytes,legacy.bytes,mc.size));
+   }else assert(mc.size==base.size&&!memcmp(mc.bytes,base.bytes,mc.size));
    for(unsigned k=0;k<1024;k++){
     unsigned char got[112],want[112];for(unsigned j=0;j<sizeof got;j+=8){uint64_t q=next(&seed);memcpy(got+j,&q,8);}memcpy(want,got,sizeof got);
     /* Independent offsets, with an explicit sweep of adjacent partial
@@ -103,7 +113,7 @@ static void raw_op(void){
    printf("raw pair mode=%u aot=%u vex=%u keep=%u code=%zu exact=1032\n",mode,aot,vex,keep,mc.size);
    assert(!munmap((void*)fn,mc.size));air_machine_code_dispose(&mc);
   }
-  air_machine_code_dispose(&base);
+  air_machine_code_dispose(&legacy);air_machine_code_dispose(&base);
  }
 }
 /* Pure register term, combining it with a separately snapshotted D. */
@@ -263,9 +273,26 @@ static void tile_test(void){
    assert(!terms(&w));free(w.v);free(w.block);
   }
  }
+ /* Explicit marked policy is authoritative over a stale legacy bit. */
+ AirMachineCode off={0},veto={0},legacy={0},typed={0};AirFeatures features={0};
+ nest(&x,0);x.f.x64_opt_flags|=AIR_X64_OPT_AGGRESSIVE_AOT;
+ assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&off));
  nest(&x,0);x.f.x64_opt_flags|=AIR_X64_OPT_AGGRESSIVE_AOT;x.f.x64_select|=AIR_X64_SELECT_PAIR_TILE;
+ air_function_set_features(&x.f,features);
+ assert(air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2));
+ assert(!terms(&w));free(w.v);free(w.block);
+ assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&veto));
+ assert(off.size==veto.size&&!memcmp(off.bytes,veto.bytes,off.size));
+ air_machine_code_dispose(&off);air_machine_code_dispose(&veto);
+ nest(&x,0);x.f.x64_opt_flags|=AIR_X64_OPT_AGGRESSIVE_AOT;x.f.x64_select|=AIR_X64_SELECT_PAIR_TILE;
+ assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&legacy));
+ nest(&x,0);x.f.x64_opt_flags|=AIR_X64_OPT_AGGRESSIVE_AOT;
+ air_features_set(&features,AIR_OPT_FEATURE_STRIPE_TILE,1);air_function_set_features(&x.f,features);
  assert(air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2));
  assert(air_valid(&w)&&terms(&w)==8);free(w.v);free(w.block);
+ assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&typed));
+ assert(legacy.size==typed.size&&!memcmp(legacy.bytes,typed.bytes,typed.size));
+ air_machine_code_dispose(&legacy);air_machine_code_dispose(&typed);
  typedef uint64_t(*NestFn)(void*,void*,void*,uint64_t);
  NestFn fn=(NestFn)compile(&x.f,&mc);uint64_t seed=UINT64_C(0xacce551bd920);
  for(unsigned test=0;test<256;test++){

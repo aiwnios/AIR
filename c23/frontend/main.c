@@ -122,6 +122,13 @@ static bool dir_prefix(const char *s,const char *dir) {
   return len && !strncmp(s,dir,len) && (dir[len-1]=='/' || s[len]=='/');
 }
 
+/* Only explicit CLI and tier policy select native C features. The old
+ * activation variables are compatibility inputs for unmarked library
+ * producers, not inputs to a newly resolved C compiler invocation. */
+static bool native_cross_option(int cli,bool aggressive) {
+  return cli>=0 ? cli!=0 : aggressive;
+}
+
 #ifdef AIRC23_FE_EMBEDDED_MAIN
 int airc23_fe_main(int argc,char **argv) {
 #else
@@ -138,6 +145,7 @@ int main(int argc,char **argv) {
   bool explicit_target_isa=false; /* any -m ISA/feature selection */
   bool signaling_nans=false,optimize_switches=false,exceptions=false;
   bool private_copy_loop=false;
+  int direct_risc_frame_offsets=-1; /* aggressive C AOT only by default */
   int loop_idioms=-1; /* -1: default on where eligible; 0/1 explicit. */
   int frame_slp=0; /* Default on in optimizing native x64 AOT modes. */
   int loop_vectorize=-1; /* -1: default on for AOT -O2/-O3; 0/1 explicit. */
@@ -170,6 +178,7 @@ int main(int argc,char **argv) {
   int block_provenance=0; /* unset: dispatch-only at -O3 */
   bool inner_mem2reg=false;
   bool graph_labels=false;
+  int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_snapshots=-1,cross_direct_exports=-1;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   int air_cfg_cleanup=-1; /* Tier default; explicit on/off overrides the final -O. */
   int indirect_mem2reg=0, indirect_ssa=0, label_sched=0, label_combine=0, indirect_sccp=0, indirect_gvn=0;
@@ -630,8 +639,10 @@ int main(int argc,char **argv) {
   cir_options.slp=(slp>0||(slp<0&&(opt_tier>=2||heavy)))&&!kernel;
   cir_options.heavy=(heavy||opt_tier>=3)&&!kernel;
   cir_options.aggressive_aot=heavy&&!kernel;
-  cir_options.no_retain_values=!retain_values;
-  cir_options.no_retain_exports=!retain_exports;
+  air_features_set(&cir_options.features,AIR_OPT_FEATURE_RETAINED_PRIVATE,
+    cir_options.aggressive_aot&&retain_values);
+  air_features_set(&cir_options.features,AIR_OPT_FEATURE_IMMUTABLE_EXPORTS,
+    cir_options.aggressive_aot&&retain_exports);
   /* Enable scoped_mem2reg from -O1 so -O1 promotes locals out of the stack
      (beating tcc at runtime) while skipping heavier -O2/-O3 passes. */
   cir_options.lowbits_operands=opt_tier>=2&&lowbits_operands;
@@ -845,8 +856,9 @@ int main(int argc,char **argv) {
     if(loop_vectorize>0&&!vector_eligible)
       fe_error((SrcLoc){0},"--air-loop-vectorize requires native source AIR without debug or LTO");
     cir_options.loop_vectorize=loop_vectorize!=0&&vector_eligible;
-    cir_options.vector_ssa=vector_ssa>0 ||
-      (vector_ssa<0&&cir_options.aggressive_aot&&vector_eligible&&o.target==FE_TARGET_X86_64);
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_VECTOR_SSA,
+      o.target==FE_TARGET_X86_64&&(vector_ssa>0 ||
+      (vector_ssa<0&&cir_options.aggressive_aot&&vector_eligible)));
   }
   {
     AirIsaFeatures isa={0};
@@ -1061,12 +1073,51 @@ int main(int argc,char **argv) {
        !(select_disable & AIR_X64_SELECT_GRAPH_LEAF_REMAT) && !debug && !cir_options.async_unwind)
       cir_options.x64_select |= AIR_X64_SELECT_GRAPH_LEAF_REMAT;
   }
+  /* Explicit aggressive mode is the local `heavy` parser state, NOT
+   * cir_options.heavy (ordinary -O3 also uses the existing heavy caps).
+   * A marked native C policy ignores legacy activation environment, with
+   * explicit CLI enabling/disabling individual features. */
+  bool native_cross_x64=o.target==FE_TARGET_X86_64&&active_abi.preset==AIR_ABI_SYSV&&
+                        !o.x64_default_ms_abi&&!o.assembler_i386;
+  bool native_cross_a64=o.target==FE_TARGET_AARCH64&&active_abi.preset==AIR_ABI_AAPCS64;
+  if((native_cross_x64||native_cross_a64)&&is_native_air&&!emit_wasm){
+    bool aggressive=cir_options.aggressive_aot&&!o.holyc&&!o.jit&&!kernel&&!debug&&!cir_options.async_unwind&&
+                    !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+    cir_options.features_valid=true;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SSA,
+      native_cross_option(cross_ssa,aggressive));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_ALLOC,
+      native_cross_option(cross_alloc,aggressive));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SIMD,
+      native_cross_option(cross_simd,aggressive));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_LOOP_LOANS,
+      native_cross_x64&&native_cross_option(cross_loop_loans,aggressive));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SNAPSHOTS,cross_snapshots>0);
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_DIRECT_EXPORTS,
+      native_cross_x64&&cross_direct_exports>0);
+    /* Preserve the selector parser's tier/default/last-option rules; publish
+       these two experimental requests only in the typed descriptor. */
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_KEEP_X,
+      native_cross_x64&&(cir_options.x64_select&AIR_X64_SELECT_PAIR_KEEP_X));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_STRIPE_TILE,
+      native_cross_x64&&(cir_options.x64_select&AIR_X64_SELECT_PAIR_TILE));
+    cir_options.x64_select&=(uint8_t)~(AIR_X64_SELECT_PAIR_KEEP_X|AIR_X64_SELECT_PAIR_TILE);
+  }
   /* A custom RISC profile may move arguments or saved registers into the
      jump scratch or across the epilogue. Leave those tail calls alone. */
   bool native_risc_tail=(o.target==FE_TARGET_AARCH64&&active_abi.preset==AIR_ABI_AAPCS64)||
                         (o.target==FE_TARGET_RV64&&active_abi.preset==AIR_ABI_LP64D);
   if((o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64)&&
      (!native_risc_tail||o.holyc||o.jit))cir_options.sibling_calls=false;
+  bool direct_risc_eligible=native_risc_tail&&opt_tier>=2&&!debug&&!kernel&&
+    !o.holyc&&!o.jit&&!emit_llvm_ir&&!emit_air_bc&&!emit_wasm&&
+    !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+  if(direct_risc_frame_offsets>0&&!direct_risc_eligible)
+    fe_error((SrcLoc){0},"--air-c-direct-risc-frame-offsets requires optimized native AArch64/RV64 C without debug, kernel or PGO");
+  /* Source normalization on RV64 does not mark its backend with the
+     native x64/AArch64 cross policy. The frontend consumes this ID directly. */
+  air_features_set(&cir_options.features,AIR_OPT_FEATURE_DIRECT_RISC_FRAME,
+    direct_risc_eligible&&native_cross_option(direct_risc_frame_offsets,cir_options.aggressive_aot));
   module.tail_cond_returns=cir_options.sibling_calls&&!debug&&!kernel&&
                           !cir_options.async_unwind&&!emit_air_bc&&
                           !emit_wasm&&!o.holyc&&!o.jit&&!o.assembler_i386&&
@@ -1124,8 +1175,9 @@ int main(int argc,char **argv) {
     module.direct_scalar_params=(opt_tier>=1&&!debug&&direct_scalar);
     /* Keep original typed entry values instead of manufacturing homes.
        Both native and LLVM producers use this explicit source policy. */
-    module.direct_scalar_locals=module.direct_scalar_params&&
-      (direct_locals>0||(direct_locals<0&&cir_options.aggressive_aot));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_DIRECT_ENTRY_LOCALS,
+      module.direct_scalar_params&&native_cross_option(direct_locals,cir_options.aggressive_aot));
+    module.direct_scalar_locals=air_features_test(&cir_options.features,AIR_OPT_FEATURE_DIRECT_ENTRY_LOCALS);
     module.mem_origin_census=census&&*census&&strcmp(census,"0")!=0;
   }
   fe_lower_cir(&module,program);

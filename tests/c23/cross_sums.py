@@ -202,13 +202,11 @@ with tempfile.TemporaryDirectory() as work:
         for arch, feature, reg in [('x86-64', 'sse2', 'xmm'), ('haswell', 'avx2', 'ymm'),
                                    ('skylake-avx512', 'avx512f', 'zmm')]:
             for mode in ('default', 'off', 'native', 'novec'):
-                env = dict(os.environ, AIR_CROSS_SSA='1', AIR_CROSS_SSA_ALLOC='1',
-                           AIR_ALLOC_VERIFY='1', AIR_CV_TRACE='1', AIR_CROSS_SSA_TRACE='1')
-                if mode == 'default':
-                    env.pop('AIR_CROSS_SSA_SIMD', None)
-                else:
-                    env['AIR_CROSS_SSA_SIMD'] = '0' if mode == 'off' else '1'
-                opts = ['--no-air-loop-vectorize'] if mode == 'novec' else []
+                env = dict(os.environ, AIR_ALLOC_VERIFY='1', AIR_CV_TRACE='1', AIR_CROSS_SSA_TRACE='1')
+                opts = ['--air-cross-ssa', '--air-cross-alloc']
+                if mode != 'default':
+                    opts.append('--no-air-cross-simd' if mode == 'off' else '--air-cross-simd')
+                if mode == 'novec': opts.append('--no-air-loop-vectorize')
                 obj = mode + '.o'
                 proc = sp.run([cc, level, '-march=' + arch, *opts, '-c', 'unit.c', '-o', obj],
                               env=env, cwd=root, check=True, capture_output=True, text=True)

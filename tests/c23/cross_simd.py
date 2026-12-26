@@ -168,13 +168,11 @@ with tempfile.TemporaryDirectory() as work:
         for arch, feature, reg in [('x86-64', 'sse2', 'xmm'), ('haswell', 'avx2', 'ymm'),
                                    ('skylake-avx512', 'avx512f', 'zmm')]:
             for mode in ('default', 'off', 'native', 'novec'):
-                env = dict(os.environ, AIR_CROSS_SSA='1', AIR_CROSS_SSA_ALLOC='1',
-                           AIR_CROSS_SSA_TRACE='1', AIR_ALLOC_VERIFY='1', AIR_CROSS_SSA_SIMD='1')
-                if mode == 'default':
-                    del env['AIR_CROSS_SSA_SIMD']
-                elif mode == 'off':
-                    env['AIR_CROSS_SSA_SIMD'] = '0'
-                opts = ['--no-air-loop-vectorize'] if mode == 'novec' else []
+                env = dict(os.environ, AIR_CROSS_SSA_TRACE='1', AIR_ALLOC_VERIFY='1')
+                opts = ['--air-cross-ssa', '--air-cross-alloc']
+                if mode != 'default':
+                    opts.append('--no-air-cross-simd' if mode == 'off' else '--air-cross-simd')
+                if mode == 'novec': opts.append('--no-air-loop-vectorize')
                 obj = mode + '.o'
                 proc = sp.run([cc, level, '-march=' + arch, *opts, '-c', 'unit.c', '-o', obj],
                               env=env, cwd=root, check=True, capture_output=True, text=True)
@@ -221,3 +219,31 @@ with tempfile.TemporaryDirectory() as work:
                 if feature in flags and mode != 'default':
                     sp.run(['gcc', '-O0', '-no-pie', 'main.c', obj, '-o', 'check'], cwd=root, check=True)
                     sp.run(['./check'], cwd=root, check=True)
+
+    # Resolved native policy ignores old activation environment, including
+    # the default when no explicit feature switch was given.
+    keys=('AIR_CROSS_SSA','AIR_CROSS_SSA_ALLOC','AIR_CROSS_SSA_SIMD','AIR_CROSS_SSA_LOOP_LOANS')
+    clean=dict(os.environ,AIR_CROSS_SSA_TRACE='1',AIR_ALLOC_VERIFY='1')
+    for key in keys: clean.pop(key,None)
+    legacy_on=dict(clean,**{k:'1' for k in keys})
+    legacy_off=dict(clean,**{k:'0' for k in keys})
+    def policy(label,opts,env,expected):
+        obj=label+'.o'
+        proc=sp.run([cc,'-march=x86-64',*opts,'-c','unit.c','-o',obj],
+                    env=env,cwd=root,check=True,capture_output=True,text=True)
+        lines=[s for s in proc.stderr.splitlines() if s.startswith('cross-simd ')]
+        assert bool(lines)==expected,proc.stderr
+        sp.run(['gcc','-O0','-no-pie','main.c',obj,'-o','check'],cwd=root,check=True)
+        sp.run(['./check'],cwd=root,check=True)
+        return (root/obj).read_bytes()
+    ordinary=policy('policy-base',['-O3'],clean,False)
+    assert ordinary==policy('policy-base-legacy-on',['-O3'],legacy_on,False)
+    agg=policy('policy-tier3',['--air-tier3'],clean,True)
+    assert agg==policy('policy-tier3-legacy-off',['--air-tier3'],legacy_off,True)
+    assert agg==policy('policy-cli',['-O3-aggressive','--air-cross-ssa','--air-cross-alloc',
+        '--air-cross-simd','--air-cross-loop-loans'],legacy_off,True)
+    agg_off=policy('policy-tier3-off',['--air-tier3','--no-air-cross-ssa'],clean,False)
+    assert agg_off==policy('policy-no-simd',['-O3-aggressive','--no-air-cross-simd'],legacy_on,False)
+    assert agg_off==policy('policy-no-alloc',['-O3-aggressive','--no-air-cross-alloc'],legacy_on,False)
+    assert agg_off==policy('policy-no-ssa',['-O3-aggressive','--no-air-cross-ssa'],legacy_on,False)
+    print('aggressive cross SIMD policy/precedence: PASS')

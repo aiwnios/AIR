@@ -49,6 +49,7 @@ static inline const C23Target *c23_target(const char *spelling) {
    from the default for options with three states. */
 #define C23_FRONTEND_TOGGLES(X) \
   X("c-private-copy-loop", private_copy_loop, false) \
+  X("c-direct-risc-frame-offsets", direct_risc_frame_offsets, 0) \
   X("loop-idioms", loop_idioms, 0) \
   X("loop-vectorize", loop_vectorize, 0) \
   X("frame-slp", frame_slp, -1) \
@@ -66,6 +67,12 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("inline-proven-callbacks", inline_proven_callbacks, 0) \
   X("c-inline-residency", inline_residency, 0) \
   X("c-inner-mem2reg", inner_mem2reg, false) \
+  X("cross-ssa", cross_ssa, 0) \
+  X("cross-alloc", cross_alloc, 0) \
+  X("cross-simd", cross_simd, 0) \
+  X("cross-loop-loans", cross_loop_loans, 0) \
+  X("cross-snapshots", cross_snapshots, 0) \
+  X("cross-direct-exports", cross_direct_exports, 0) \
   X("graph-labels", graph_labels, false) \
   X("fixed-memory-builtins", fixed_memory_builtins, false) \
   X("freestanding-memory", freestanding_memory, false) \

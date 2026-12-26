@@ -2,6 +2,7 @@
 #define AIR_C23_CIR_H
 
 #include "fe.h"
+#include "air/features.h"
 #include "bit_intrinsics.h"
 #include "overflow_builtin.h"
 #include <string.h>
@@ -335,7 +336,6 @@ typedef struct {
   bool loop_vectorize; /* Opt-in AIR counted-loop vectorization (block_vectorize_counted.h). */
   bool vplan_paired_reduce; /* optional complete-pair integer reductions */
   bool vplan_early_canonicalize; /* target-independent, source-owned AIR before planning */
-  bool vector_ssa; /* Opt-in V128 memory-home SSA (block_ssa.h). */
   uint16_t target_features; /* AIR_FEATURE_* from -march. */
   bool use_avx; /* -march selected an AVX-capable target. */
   bool march_explicit; /* -march was given (generic included). */
@@ -344,7 +344,6 @@ typedef struct {
   bool slp; /* select guarded SLP when the AIRcc SLP pass is linked */
   bool heavy; /* AOT heavy mode: aggressive unroll caps and Tier-3 bucket */
   bool aggressive_aot; /* explicit -O3-aggressive / --air-tier3, not ordinary -O3 */
-  bool no_retain_values, no_retain_exports; /* opt-outs; never enable outside aggressive AOT */
   const struct AirSlpCertificate *slp_certificate; /* typed-CIR provenance; NULL = no-op */
   bool air_multi_address;
   bool vector_aa; /* independent native x64 vector frame-range experiment */
@@ -362,6 +361,8 @@ typedef struct {
   bool air_cfg_cleanup; /* remove blocks unreachable after CFG/slot folding */
   
   bool dom_gvn, simple_pre; /* independent opt-in AOT experiments */
+  bool features_valid;
+  AirFeatures features; /* resolved per TU; producer capabilities, not ISA */
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;
   unsigned fn_align_log2; /* 0 is default 16, otherwise log2(alignment)+1 */

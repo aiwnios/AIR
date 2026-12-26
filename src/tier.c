@@ -253,8 +253,9 @@ int air_function_clone(const AirFunction *src, AirFunction *dst) {
    * the initial compilation frame across deferred Tier 1 / Tier 2 compiles. */
   dst->x64_opt_stats = NULL;
   /* A deferred compilation has a new code address, not the C ELF entry. */
-  dst->x64_opt_flags &= ~(uint32_t)(AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH | AIR_X64_OPT_LABEL_SCHED | AIR_X64_OPT_LABEL_COMBINE);
+  dst->x64_opt_flags &= ~(uint32_t)(AIR_X64_OPT_AGGRESSIVE_AOT | AIR_OPT_FEATURES | AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH | AIR_X64_OPT_LABEL_SCHED | AIR_X64_OPT_LABEL_COMBINE);
   dst->x64_icache_entry_align = 0;
+  dst->features=(AirFeatures){0};
   dst->x64_cfi = NULL;
   dst->x64_cfi_context = NULL;
   dst->x64_debug = NULL;
@@ -1328,7 +1329,7 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
   if (ok) tier_slp_function(te, opt_f, &stats, NULL, NULL);
   if (ok && (te->target_arch == AIR_TARGET_X64_SYSV ||
              te->target_arch == AIR_TARGET_X64_WIN64)) {
-    if (opt_f->x64_opt_flags & AIR_X64_OPT_VECTOR_SSA) {
+    if (air_function_vector_ssa_enabled(opt_f)) {
       AirVSsaStats vs = air_vector_ssa_policy(opt_f, &alloc);
       stats.vssa_rewrites += vs.forwards + vs.copies_dead + vs.reg_phis;
       if (vs.forwards || vs.copies_dead || vs.reg_phis)
@@ -1618,7 +1619,7 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
     stats.remats += te->host.remat_fn(te->host.ctx, opt_f);
   if (ok && (te->target_arch == AIR_TARGET_X64_SYSV ||
              te->target_arch == AIR_TARGET_X64_WIN64)) {
-    if (opt_f->x64_opt_flags & AIR_X64_OPT_VECTOR_SSA) {
+    if (air_function_vector_ssa_enabled(opt_f)) {
       AirVSsaStats vs = air_vector_ssa_policy(opt_f, &alloc);
       stats.vssa_rewrites += vs.forwards + vs.copies_dead + vs.reg_phis;
       if (vs.forwards || vs.copies_dead || vs.reg_phis) late_ir_changed = 1;

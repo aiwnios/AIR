@@ -804,6 +804,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_frame_offset COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/frame-offset/check.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_risc_frame_offset COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/frame-offset/risc.py" "$<TARGET_FILE:aircc>")
+      set_tests_properties(air_c23_risc_frame_offset PROPERTIES TIMEOUT 180)
       add_test(NAME air_c23_native_gnu_ms_abi COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-ms-abi/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")

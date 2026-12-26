@@ -144,7 +144,7 @@ static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCod
                          AirRelocs *relocs, int simd) {
   AirCrossRequest trial = *request;
   AirCross x = {0};
-  AirCrossLower l = {0};
+  AirCrossLower l = {.reuse_snapshots = air_cross_snapshot_enabled(f)};
   AirAllocation a = {0};
   AirX64OptStats stats = {0};
   AirMachineCode code = {0};
@@ -181,6 +181,9 @@ static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCod
   trial.hole_frames = holes.frames;
   trial.hole_vars = holes.vars;
   trial.applied = trial.allocated = 1;
+  if (l.snapshots && getenv("AIR_CROSS_SSA_TRACE"))
+    fprintf(stderr, "cross-snapshot x64 blocks=%u reads=%u reused=%u values=%u->%u\n",
+            f->nb, l.snapshot_reads, l.snapshot_reuses, f->nv, l.out.nv);
   if (simd && getenv("AIR_CROSS_SSA_TRACE"))
     fprintf(stderr, "cross-simd xmm=%u ymm=%u zmm=%u phis=%u spilled=%u copies=%u splits=%u\n",
             widths[0], widths[1], widths[2], phis, spills, trial.copies, trial.splits);
@@ -219,7 +222,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     }
     if (ssa.folds || ssa.dead) ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
   }
-  if (ok && (f->x64_opt_flags & AIR_X64_OPT_VECTOR_SSA)) {
+  if (ok && air_function_vector_ssa_enabled(f)) {
     AirVSsaStats vs = air_vector_ssa_policy(f, &a);
     if (f->x64_opt_stats) {
       f->x64_opt_stats->vssa_homes = vs.homes;

@@ -38,11 +38,6 @@ int air_codegen_risc(int rv, AirFunction *f, AirAllocation *a, AirMachineCode *o
   return risc_codegen_mode(rv, f, a, out, relocs, error, 0);
 }
 
-static int arm_cross_enabled(const char *key) {
-  const char *value = getenv(key);
-  return value && !strcmp(value, "1");
-}
-
 /* AirCross operates on the scheduled private slots. Its edge adapter reads
  * every input before writing any phi destination. The RISC graph then colors
  * the resulting SSA locations together, with block-local snapshots handled
@@ -52,8 +47,8 @@ static void arm_cross_try_mode(const AirFunction *f, const AirAllocation *base,
                                AirMachineCode *out, AirRelocs *relocs, int force) {
   if (!f->nvars || f->nb < 2 || f->nb > 512 || f->nvars > 256)
     return;
-  if (!force && (!f->is_aot || !arm_cross_enabled("AIR_CROSS_SSA") ||
-                 !arm_cross_enabled("AIR_CROSS_SSA_ALLOC")))
+  if (!force && (!f->is_aot || !air_native_cross_enabled(f,AIR_OPT_FEATURE_CROSS_SSA,"AIR_CROSS_SSA") ||
+                 !air_native_cross_enabled(f,AIR_OPT_FEATURE_CROSS_ALLOC,"AIR_CROSS_SSA_ALLOC")))
     return;
   int simd = 0;
   for (unsigned i = 0; i < f->nvars; ++i) {
@@ -64,7 +59,7 @@ static void arm_cross_try_mode(const AirFunction *f, const AirAllocation *base,
     } else if (v->type != AIR_U64 && v->type != AIR_I64 &&
                v->type != AIR_F64 && v->type != AIR_BOOL) return;
   }
-  if (simd && !force && !arm_cross_enabled("AIR_CROSS_SSA_SIMD")) return;
+  if (simd && !force && !air_native_cross_enabled(f,AIR_OPT_FEATURE_CROSS_SIMD,"AIR_CROSS_SSA_SIMD")) return;
   for (unsigned i = 0; i < f->nv; ++i) {
     const AirValue *v = f->v + i;
     if (v->type == AIR_SVEC && (!simd || v->vec_bytes != 16)) return;
@@ -81,7 +76,7 @@ static void arm_cross_try_mode(const AirFunction *f, const AirAllocation *base,
 
   AirCrossRequest request = {.allocate = 1};
   AirCross x = {0};
-  AirCrossLower l = {0};
+  AirCrossLower l = {.reuse_snapshots = air_cross_snapshot_enabled(f)};
   AirAllocation a = {0};
   AirMachineCode code = {0};
   AirRelocs refs = {0};
@@ -108,6 +103,9 @@ static void arm_cross_try_mode(const AirFunction *f, const AirAllocation *base,
     phis += !!d->phi;
   }
   unsigned before = base->slots + base->var_slots, after = a.slots + a.var_slots;
+  if (l.snapshots && getenv("AIR_CROSS_SSA_TRACE"))
+    fprintf(stderr, "cross-snapshot a64 blocks=%u reads=%u reused=%u values=%u->%u\n",
+            f->nb, l.snapshot_reads, l.snapshot_reuses, f->nv, l.out.nv);
   /* Account for actual edge code, saves and spills. Require a strict
    * improvement in one measure without growing the other. */
   if ((!gp && !fp && !neon) || code.size > out->size || after > before ||

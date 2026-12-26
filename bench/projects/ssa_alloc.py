@@ -12,6 +12,7 @@ import time
 
 from run import CASES, PROJECTS, WORK, matches, positive, project_specs, sha256, source_pin
 from wide_flow import workload
+from native_cross_policy import cross_options
 
 
 def build(path, cc, mode, level, spec, trace=False, simd_march=None, support=()):
@@ -27,19 +28,20 @@ def build(path, cc, mode, level, spec, trace=False, simd_march=None, support=())
         flags.extend(extra)
         env['AIR_OPT_REPORT'] = str(report)
         flags.extend(['--air-dom-gvn', '--air-simple-pre', '--air-licm'])
+        simd = None
         if simd_march:
             flags.append('-march=' + simd_march)
-            env['AIR_CROSS_SSA_SIMD'] = '1' if mode == 'native' else '0'
+            simd = mode == 'native'
             if mode == 'scalar':
                 mode = 'prior'
         if trace and mode == 'native':
             env['AIR_CROSS_SSA_TRACE'] = '1'
             if simd_march:
                 env['AIR_CV_TRACE'] = '1'
-        if mode in ('legacy', 'cross', 'native', 'prior'):
-            env['AIR_CROSS_SSA'] = '1'
-        if mode in ('off', 'legacy', 'native', 'prior'):
-            env['AIR_CROSS_SSA_ALLOC'] = '1' if mode in ('native', 'prior') else '0'
+        cross_options(cc, flags, env,
+                      ssa=True if mode in ('legacy', 'cross', 'native', 'prior') else None,
+                      alloc=mode in ('native', 'prior') if mode in ('off', 'legacy', 'native', 'prior') else None,
+                      simd=simd)
     objs = []
     wall = cpu = peak = 0
     for i, src in enumerate(files + ([CASES / 'bench.c'] if define else [])):
