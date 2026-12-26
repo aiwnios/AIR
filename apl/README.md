@@ -42,7 +42,7 @@ python3 tools/bench_apl_cross.py --arch x64 --airpl ./build/airpl --cbqn ~/devel
 | `]type <expr>` | Print upfront inferred type, `[lo..hi]` range, bit-width, overflow flags, and working-set byte estimate |
 | `]autoconv` | Toggle automatic ASCII keyword → APL glyph conversion on Space in the REPL (default `on`) |
 | `--stats` / `]stats` | Print JIT compile counts (`t1`/`t2`/`t3`), hits, SIMD runs, rank runs, pool hits, idiom hits, and compile time |
-| `Ctrl-G` | Search offline APLcart entries. In the curated palette, Enter inserts a literal example, and Tab inserts a named template; neither executes it. |
+| `Ctrl-G` / `Ctrl-R` in palette | Search 30 verified APLcart examples/templates; Enter or Tab inserts without execution. Inside the palette Ctrl-R switches to the read-only catalogue covering all 3,770 source row IDs; it never inserts or executes references. |
 | `--ffi ALIAS /absolute/library SYMBOL SIGNATURE` | Register a trusted fixed-signature scalar native function at startup (optional native POSIX libffi build only). |
 | `Ctrl+?` / `F1` / `Alt+?` / `]help` | Pop up the boxed quick-reference card in the REPL |
 
