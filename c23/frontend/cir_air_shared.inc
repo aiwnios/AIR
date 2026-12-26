@@ -6,6 +6,7 @@
  * C23 opcodes) and lowers C23 integer/pointer scalar arithmetic, shifts,
  * comparisons, and scalar loads/stores through the shared air_cir_lower_node()
  * consumer with byte-identical AIR output. */
+#include "air/cir_frame_address.h"
 
 static AirCirType cir_type_to_shared(CirType t) {
   uint8_t kind = AIR_CIR_TY_VOID;
@@ -434,6 +435,25 @@ static void cir_stage_shared_function(Fn *s) {
   }
 }
 
+/* Preserve typed constant interior frame addresses directly as AIR_FRAME_ADDR.
+ * The RISC displacement planner otherwise deliberately rejects FRAME_ADDR as
+ * an ADD base and downstream AA/slot recognition has to recover the chain.
+ * This is exact pointer arithmetic, not an alias or escape certificate:
+ * require current immutable AIR operands, never VGET or loaded pointer homes.
+ * RISC native frames are fixed (alloca/VLA are unsupported); both offsets
+ * must lie inside the already allocated logical negative frame extent. */
+static bool cir_try_risc_frame_ptradd(Fn *s, const AirCirNode *n,
+                                      unsigned a, unsigned b, unsigned *out) {
+  uint64_t sum;
+  if(!air_cir_frame_ptradd_offset(n,&s->f,a,b,&sum))return false;
+  if(!s->f.v[b].imm){*out=a;return true;} /* do not map two CIR nodes to one AIR ID */
+  s->cur_shared_id=n->idx;
+  *out=cir_emit_scalar(s,(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=sum});
+  s->cur_shared_id=0;
+  if(s->verbose_asm)s->direct_frame_offsets++;
+  return true;
+}
+
 static bool cir_try_lower_shared_apter(Fn *s, const CirInst *i,
                                        unsigned a, unsigned b,
                                        unsigned *result) {
@@ -465,6 +485,11 @@ static bool cir_try_lower_shared_apter(Fn *s, const CirInst *i,
     break;
   default:
     return false;
+  }
+
+  if(s->direct_risc_frame_offsets&&cir_try_risc_frame_ptradd(s,sn,a,b,result)){
+    s->shared_lowered_count++;
+    return true;
   }
 
   /* The x64 profile emits x86-only segment/atomic ops. Other targets keep the

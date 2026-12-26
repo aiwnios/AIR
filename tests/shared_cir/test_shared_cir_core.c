@@ -13,6 +13,7 @@
  *   5. Verifier acceptance & rejection cases.
  *   6. Shared lowering consumer (air_cir_lower_node) under C23 and HolyC policies. */
 #include "air/cir.h"
+#include "air/cir_frame_address.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -863,7 +864,42 @@ static void test_prefetch_effects_and_validation(void) {
   air_cir_free(&a);
 }
 
+static void test_frame_ptradd_current_identity(void) {
+  AirCirNode n={.op=AIR_CIR_OP_PTRADD,.value_type=air_cir_type_ptr()};
+  AirValue v[2]={{.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-48},
+                 {.op=AIR_IMM,.type=AIR_I64,.imm=16}};
+  AirFunction f={.v=v,.nv=2,.frame_size=64};
+  uint64_t out=0;
+  assert(air_cir_frame_ptradd_offset(&n,&f,0,1,&out)&&out==(uint64_t)-32);
+  v[1].imm=(uint64_t)-16;
+  assert(air_cir_frame_ptradd_offset(&n,&f,0,1,&out)&&out==(uint64_t)-64);
+  v[1].imm=0;
+  assert(air_cir_frame_ptradd_offset(&n,&f,0,1,&out)&&out==(uint64_t)-48);
+#define REJECT() do{out=123;assert(!air_cir_frame_ptradd_offset(&n,&f,0,1,&out)&&out==123);}while(0)
+  v[1].imm=48; REJECT(); /* frame-base / one-past */
+  v[1].imm=49; REJECT(); /* positive */
+  v[1].imm=(uint64_t)-17; REJECT(); /* below allocated extent */
+  v[1].imm=UINT64_C(1)<<63; REJECT();
+  v[1].imm=16; f.frame_size=32; REJECT(); /* original identity invalidated */
+  f.frame_size=64; v[0].imm=(uint64_t)-32;
+  assert(air_cir_frame_ptradd_offset(&n,&f,0,1,&out)&&out==(uint64_t)-16);
+  v[0].op=AIR_VGET; REJECT(); /* never retain a previous offset on a mutable slot */
+  v[0].op=AIR_LOAD; REJECT();
+  v[0].op=AIR_ADD; REJECT();
+  v[0].op=AIR_FRAME_ADDR; v[0].type=AIR_I64; REJECT();
+  v[0].type=AIR_U64; v[1].op=AIR_VGET; REJECT();
+  v[1].op=AIR_IMM;v[1].symbol_kind=AIR_SYMBOL_WASM_TABLE;REJECT();
+  v[1].symbol_kind=AIR_SYMBOL_NONE;v[1].type=AIR_I32;REJECT();
+  v[1].type=AIR_I64;n.value_type.addr_space=AIR_CIR_AS_FS;REJECT();
+  n.value_type.addr_space=AIR_CIR_AS_FLAT;n.value_type.flags=AIR_CIR_TF_ATOMIC;REJECT();
+  n.value_type.flags=0;n.op=AIR_CIR_OP_ADD;REJECT();
+  n.op=AIR_CIR_OP_PTRADD;f.nv=1;REJECT();
+  f.nv=2;assert(air_cir_frame_ptradd_offset(&n,&f,0,1,&out)&&out==(uint64_t)-16);
+#undef REJECT
+}
+
 int main(void) {
+  test_frame_ptradd_current_identity();
   test_apter_slabs_and_order();
   test_opcodes_and_effects();
   test_prefetch_effects_and_validation();
