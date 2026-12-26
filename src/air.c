@@ -47,7 +47,7 @@ static int air_target_no_sse(const AirFunction *f, AirTarget target) {
 
 static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
                         AirRelocs *relocs, AirCompileError *error, int legalize, int vectorize,
-                        int input_verified, AirCrossRequest *cross) {
+                        int input_verified, AirCrossRequest *cross, int simd) {
   (void)cross;
   if (!compile_inputs_valid(f,out,relocs != NULL)) return air_compile_fail(error,"invalid compile inputs",0);
   if (f->abi_profile) {
@@ -169,10 +169,36 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     AirFunction lowered;
     if (!air_lower_svec_copy(target, f, &lowered))
       return air_compile_fail(error, "scalable SIMD legalization failed", 0);
-    int ok = compile_impl(target, &lowered, out, relocs, error, legalize, vectorize, 0, NULL);
+    int ok = compile_impl(target, &lowered, out, relocs, error, legalize, vectorize, 0, simd ? cross : NULL, simd);
     if (ok) f->x64_frame_base_disp = lowered.x64_frame_base_disp;
     air_free_svec_copy(&lowered);
     return ok;
+  }
+  if (simd && vectorize) {
+    /* The trial's AirVars are private. Reserve bounded space once for all
+     * selected plans; subsequent VPlan copies borrow this same array. */
+    int typed = 0;
+    for (unsigned i = 0; i < f->nvars; ++i)
+      typed |= f->vars[i].type == AIR_SVEC;
+    if (!typed) {
+      if (!f->loop_vectorize || f->nvars > AIR_MAX_VALUES - AIR_VP_TRIAL_SLOTS) return 0;
+      AirVar *vars = realloc(f->vars, (f->nvars + AIR_VP_TRIAL_SLOTS) * sizeof *vars);
+      if (!vars) return 0;
+      f->vars = vars;
+      f->varcap = f->nvars + AIR_VP_TRIAL_SLOTS;
+      AirFunction widened;
+      AirVpTrial trial = {.count = 0};
+      if (!air_cv_counted_mode(f, &widened, target, &trial)) return 0;
+      int ok = widened.nvars > f->nvars &&
+          compile_impl(target, &widened, out, relocs, error, legalize, 0, 1, cross, 1);
+      if (ok) {
+        f->x64_frame_base_disp = widened.x64_frame_base_disp;
+        for (unsigned i = 0; i < trial.count; ++i) fputs(trial.lines[i], stderr);
+      }
+      air_vectorize_dispose(f, &widened);
+      return ok;
+    }
+    vectorize = 0;
   }
   /* Counted-loop vectorization runs before scalar unroll so vectorizable
    * counted loops get SIMD widening rather than being shadowed by scalar
@@ -182,7 +208,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     if (air_vectorize_counted_loop(f,&widened,target)) {
       AirFunction packed;
       int use_packed = widened.is_aot && air_slp_f32_pack(&widened, &packed, target);
-      int ok=compile_impl(target, use_packed ? &packed : &widened,out,relocs,error,legalize,0,1,NULL);
+      int ok=compile_impl(target, use_packed ? &packed : &widened,out,relocs,error,legalize,0,1,NULL,0);
       if (use_packed) {
         if (packed.vars != widened.vars) free((void *)packed.vars);
         free(packed.v);
@@ -211,7 +237,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
                                       : air_unroll_caps_default();
     AirUnrollStats stats;
     if (air_unroll_loop(f, &unrolled, &caps, &stats)) {
-      int ok = compile_impl(target, &unrolled, out, relocs, error, legalize, 0, 1,NULL);
+      int ok = compile_impl(target, &unrolled, out, relocs, error, legalize, 0, 1,NULL,0);
       free(unrolled.v);
       free(unrolled.block);
       if (ok) {
@@ -227,7 +253,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
      ) {
     AirFunction widened;
     if (air_vectorize_frame_copy_policy(f,&widened,1)) {
-      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1,NULL);
+      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1,NULL,0);
       free(widened.v);
       free(widened.block);
       if (ok) {
@@ -242,7 +268,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
       (target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64 || target==AIR_TARGET_AARCH64)) {
     AirFunction widened;
     if (air_vectorize_frame_copy(f,&widened)) {
-      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1,NULL);
+      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1,NULL,0);
       free(widened.v);
       free(widened.block);
       if (ok) {
@@ -258,7 +284,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   if (vectorize && f->is_aot && f->loop_vectorize && !air_target_no_sse(f, target)) {
     AirFunction packed;
     if (air_slp_f32_pack(f, &packed, target)) {
-      int ok = compile_impl(target, &packed, out, relocs, error, legalize, 0, 1,NULL);
+      int ok = compile_impl(target, &packed, out, relocs, error, legalize, 0, 1,NULL,0);
       if (packed.vars != f->vars) free((void *)packed.vars);
       free(packed.v);
       free(packed.block);
@@ -272,7 +298,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   if (legalize && air_needs_integer_lowering(f)) {
     AirFunction legalized;
     if (air_lower_integer_copy(target,f,&legalized)) {
-      int ok=compile_impl(target,&legalized,out,relocs,error,0,0,1,cross);
+      int ok=compile_impl(target,&legalized,out,relocs,error,0,0,1,cross,simd);
       /* The machine bytes use this finalized frame layout, not the copy's
          initial input state. Native frame-backed asm relocations still
          reference the original function after the temporary copy is freed. */
@@ -313,7 +339,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   switch (target) {
 #if !defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY
   case AIR_TARGET_X64_SYSV:
-    if (cross) return air_compile_x64_sysv_cross(f,out,relocs,error,cross);
+    if (cross) return air_compile_x64_sysv_cross(f,out,relocs,error,cross,simd);
     return air_compile_x64_sysv(f,out,relocs,error);
   case AIR_TARGET_X64_WIN64: return air_compile_x64_win64(f,out,relocs,error);
   case AIR_TARGET_AARCH64: return air_compile_risc(0,f,out,relocs,error);
@@ -344,7 +370,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
 
 static int compile(AirTarget target, AirFunction *f, AirMachineCode *out,
                    AirRelocs *relocs, AirCompileError *error) {
-  return compile_impl(target,f,out,relocs,error,1,1,0,NULL);
+  return compile_impl(target,f,out,relocs,error,1,1,0,NULL,0);
 }
 
 int air_compile(AirTarget target, AirFunction *f, AirMachineCode *out) {
@@ -358,7 +384,33 @@ int air_compile_relocatable(AirTarget target, AirFunction *f, AirMachineCode *ou
 int air_compile_cross(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                       AirCompileError *error, AirCrossRequest *cross) {
   if (error) *error=(AirCompileError){0};
-  return compile_impl(AIR_TARGET_X64_SYSV,f,out,relocs,error,1,1,0,cross);
+  return compile_impl(AIR_TARGET_X64_SYSV,f,out,relocs,error,1,1,0,cross,0);
+}
+
+int air_compile_cross_simd(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
+                           AirCompileError *error, AirCrossRequest *cross) {
+  AirFunction w;
+  if (error) *error = (AirCompileError){0};
+  if (compile_inputs_valid(f, out, relocs != NULL) && f->is_aot && !f->x64_no_sse &&
+      !f->nasms && (!cross || cross->allocate) && air_flow_safe(f) &&
+      air_function_clone(f, &w)) {
+    /* Scheduling, optimization and vectorization may all mutate the input.
+     * Retain the observer identity and restore its counters on rejection. */
+    AirX64OptStats saved = {0};
+    w.x64_opt_flags = f->x64_opt_flags;
+    w.x64_icache_entry_align = f->x64_icache_entry_align;
+    w.x64_opt_stats = f->x64_opt_stats;
+    if (w.x64_opt_stats) saved = *w.x64_opt_stats;
+    AirCrossRequest trial = cross ? *cross : (AirCrossRequest){.allocate = 1};
+    int ok = compile_impl(AIR_TARGET_X64_SYSV, &w, out, relocs, NULL, 1, 1, 0, &trial, 1);
+    if (ok) {
+      f->x64_frame_base_disp = w.x64_frame_base_disp;
+      if (cross) *cross = trial;
+    } else if (f->x64_opt_stats) *f->x64_opt_stats = saved;
+    air_function_free(&w);
+    if (ok) return 1;
+  }
+  return air_compile_cross(f, out, relocs, error, cross);
 }
 
 int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *out,

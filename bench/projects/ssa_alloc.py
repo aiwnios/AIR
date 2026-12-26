@@ -14,7 +14,7 @@ from run import CASES, PROJECTS, WORK, matches, positive, project_specs, sha256,
 from wide_flow import workload
 
 
-def build(path, cc, mode, level, spec, trace=False):
+def build(path, cc, mode, level, spec, trace=False, simd_march=None):
     define, inc, files, extra = spec
     env = {k: v for k, v in os.environ.items() if not k.startswith('AIR_')}
     report = path / 'report'
@@ -24,6 +24,11 @@ def build(path, cc, mode, level, spec, trace=False):
     else:
         env['AIR_OPT_REPORT'] = str(report)
         flags.extend(['--air-dom-gvn', '--air-simple-pre', '--air-licm'])
+        if simd_march:
+            flags.append('-march=' + simd_march)
+            env['AIR_CROSS_SSA_SIMD'] = '1' if mode == 'native' else '0'
+            if mode == 'scalar':
+                mode = 'prior'
         if trace and mode == 'native':
             env['AIR_CROSS_SSA_TRACE'] = '1'
         if mode in ('legacy', 'cross', 'native', 'prior'):
@@ -53,6 +58,9 @@ def build(path, cc, mode, level, spec, trace=False):
     exe = path / 'exe'
     subprocess.run(['gcc', '-no-pie', *objs, '-lm', '-ldl', '-lpthread', '-o', exe], check=True)
     size = int(subprocess.check_output(['size', exe]).splitlines()[1].split()[0])
+    if simd_march:
+        sections = subprocess.check_output(['size', '-A', exe]).splitlines()
+        size = next(int(row.split()[1]) for row in sections if row.startswith(b'.text '))
     spills = frames = 0
     if mode != 'gcc':
         spills = sum(json.loads(line)['spills'] for line in report.read_text().splitlines())
@@ -81,7 +89,12 @@ def main():
     parser.add_argument('--before', action='store_true', help='pre-change baseline with A/A')
     parser.add_argument('--trace', action='store_true', help='diagnostic native trace on stderr')
     parser.add_argument('--project', action='append', choices=(*PROJECTS, 'tcc'))
+    parser.add_argument('--simd-march', help='compare scalar allocator with SIMD at this -march; report linked .text')
     args = parser.parse_args()
+    if args.simd_march:
+        if args.before or args.previous:
+            parser.error('--simd-march uses --baseline as the scalar allocator control')
+        args.previous = args.baseline
     os.sched_setaffinity(0, {args.cpu})
     root = args.source_root.resolve()
     projects = args.project or ['sqlite', 'lua', 'tcc', *PROJECTS[:-2]]
@@ -95,6 +108,8 @@ def main():
     modes = ['base', 'off', 'cross'] + ([] if args.before else ['legacy', 'native', 'default'])
     if args.previous:
         modes.append('prior')
+    if args.simd_march:
+        modes = ['prior', 'scalar', 'native']
     for project in projects:
         source_pin(root / project, project)
         print(project, file=sys.stderr, flush=True)
@@ -110,8 +125,8 @@ def main():
                         cc = args.baseline if mode in ('base', 'cross') else args.candidate
                         if mode == 'prior':
                             cc = args.previous
-                        arms[mode] = build(path, cc.resolve(), mode, level, specs[project], args.trace)
-                    for left, right in [('base', 'off'), ('base', 'default'), ('cross', 'legacy')]:
+                        arms[mode] = build(path, cc.resolve(), mode, level, specs[project], args.trace, args.simd_march)
+                    for left, right in [('base', 'off'), ('base', 'default'), ('cross', 'legacy'), ('prior', 'scalar')]:
                         if right in arms and arms[left][1][-1] != arms[right][1][-1]:
                             raise RuntimeError(f'{project} {level} {right} object mismatch')
                     for name, (pr, argv) in work.items():

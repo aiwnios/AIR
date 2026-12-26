@@ -74,8 +74,8 @@ blocks) as AirCross. Profiled, volatile, indirect-branch, setjmp and
 unsupported ABI cases retain their guards. The initial implementation
 reserved colors for the whole function, displacing opaque frame locals
 or short-lived temporaries. The lifetime-hole extension below reuses those
-colors on proven dead intervals. Vector and VPlan chains are still outside
-this scalar policy.
+colors on proven dead intervals. Vector and VPlan chains have a separate
+[opt-in policy](air-cross-simd.md).
 
 ## What the comparison supports
 
@@ -463,5 +463,7 @@ subsequent integration onto main, so do not ascribe them to that newer tree.
 After integration with the unified `AIR_SVEC` representation, both scalar
 AirCross adapters conservatively decline functions containing a vector value
 or vector home. Vector width is not yet part of the scalar home key; treating
-V128/V256/V512 as interchangeable would be incorrect. Such functions use
-ordinary code generation until the vector-aware SSA milestone is complete.
+V128/V256/V512 as interchangeable would be incorrect. Such functions still use
+ordinary code generation by default. The separate
+[SIMD trial](air-cross-simd.md) validates concrete widths and keys each
+physical register or spill handle by both type and width.

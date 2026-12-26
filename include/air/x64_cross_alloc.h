@@ -5,6 +5,12 @@
 #include "block_cross_ssa.h"
 #include "x64_layout.h"
 
+/* Different views of one SIMD register interfere in a single class,
+ * but only equal views can share a handle, spill slot or phi move. */
+static unsigned x64_cross_key(const AirCrossValue *d) {
+  return d->bytes ? AIR_TYPE_COUNT + (d->bytes == 16 ? 0 : d->bytes == 32 ? 1 : 2) : d->type;
+}
+
 static unsigned x64_cross_root(AirCross *x, unsigned id) {
   while (x->value[id].root != id) {
     unsigned next = x->value[id].root;
@@ -34,7 +40,7 @@ static int x64_cross_collapse(AirCross *x) {
         unsigned id = x64_cross_root(x, in->value);
         if (id == phi->id)
           continue;
-        if (in->lhs || (same && id != same) || x->value[id].type != d->type) {
+        if (in->lhs || (same && id != same) || x64_cross_key(x->value + id) != x64_cross_key(d)) {
           same = 0;
           break;
         }
@@ -122,9 +128,9 @@ static int x64_cross_range(X64CrossRanges *r, AirCross *x, unsigned id, unsigned
   X64GGraph *gr = &r->gr;
   AirFlow *g = &x->graph;
   const AirCrossValue *d = x->value + id;
-  if (!air_int_width(d->type) && d->type != AIR_BOOL && d->type != AIR_F64)
+  if (!air_int_width(d->type) && d->type != AIR_BOOL && d->type != AIR_F64 && !d->bytes)
     return 0;
-  int node = x64g_nodes_add(&gr->g, d->type == AIR_F64);
+  int node = x64g_nodes_add(&gr->g, air_is_xmm_type(d->type));
   if (node < 0)
     return 0;
   gr->node_of_value[id] = node;
@@ -214,7 +220,8 @@ static int x64_cross_color(X64GGraph *gr, AirCross *x, AirCrossLower *l) {
     for (unsigned j = 0; j < phi->count; j++) {
       AirCrossInput *in = x->input + phi->first + j;
       int b = gr->node_of_value[in->value];
-      if (!in->lhs && b >= 0 && a != b && x->value[phi->id].type == x->value[in->value].type) {
+      if (!in->lhs && b >= 0 && a != b &&
+          x64_cross_key(x->value + phi->id) == x64_cross_key(x->value + in->value)) {
         x64g_move_add(g, g->n + a, b);
         x64g_move_add(g, g->n + b, a);
       }
@@ -225,10 +232,10 @@ static int x64_cross_color(X64GGraph *gr, AirCross *x, AirCrossLower *l) {
   x64g_select(gr, stack, sp);
   /* The adapter needs a typed handle for each physical location, never
    * one stack slot per SSA name. Contracted spills share a single slot. */
-  unsigned loc[AIR_TYPE_COUNT][16] = {{0}}, spills[AIR_TYPE_COUNT] = {0};
+  unsigned loc[AIR_TYPE_COUNT + 3][16] = {{0}}, spills[AIR_TYPE_COUNT + 3] = {0};
   l->regs = malloc(n * sizeof *l->regs);
-  l->types = malloc(n * sizeof *l->types);
-  if (!l->regs || !l->types)
+  l->locations = malloc(n * sizeof *l->locations);
+  if (!l->regs || !l->locations)
     goto done;
   memset(seen, 0, n * sizeof *seen);
   for (unsigned i = 0; i < n; i++) {
@@ -236,9 +243,9 @@ static int x64_cross_color(X64GGraph *gr, AirCross *x, AirCrossLower *l) {
     AirCrossValue *d = x->value + g->n[i].id;
     if (v != g->n + i)
       x->request->merged++;
-    unsigned place;
+    unsigned place, key = x64_cross_key(d);
     if (v->color >= 0) {
-      place = loc[d->type][v->color];
+      place = loc[key][v->color];
       x->request->residents++;
     } else {
       if (!g->n[i].uses)
@@ -256,20 +263,20 @@ static int x64_cross_color(X64GGraph *gr, AirCross *x, AirCrossLower *l) {
         if (spill >= 0)
           seen[spill - 1] = i + 1;
       }
-      place = spills[d->type];
+      place = spills[key];
       while (place && seen[place - 1] == i + 1)
         place = stack[place - 1];
     }
     if (!place) {
-      l->types[l->nlocations] = d->type;
+      l->locations[l->nlocations] = (AirVar){.type = d->type, .vec_bytes = d->bytes};
       l->regs[l->nlocations] = v->color;
       place = ++l->nlocations;
       if (v->color < 0) {
-        stack[place - 1] = spills[d->type];
-        spills[d->type] = place;
+        stack[place - 1] = spills[key];
+        spills[key] = place;
         x->request->stack++;
       } else {
-        loc[d->type][v->color] = place;
+        loc[key][v->color] = place;
       }
     }
     if (v->color < 0)

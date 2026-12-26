@@ -36,7 +36,8 @@ destination. It splits branching edges carrying copies, remaps calls and
 switches, verifies the private output and refreshes liveness before allocation.
 
 Profiles, setjmp, volatile accesses and computed goto exclude the experiment.
-Functions cloned by optional vector transformations retain the normal pipeline.
+Functions cloned by optional vector transformations retain the normal pipeline
+unless the [typed SIMD allocator](air-cross-simd.md) accepts a private trial.
 Failed SSA construction, budget exhaustion or rejected lowering keeps the
 scheduled AIR. The experiment bypasses the older virtual-slot solve and the
 earlier carrier-based GVN/PRE when selected, so falling back at allocation

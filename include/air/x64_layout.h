@@ -1404,6 +1404,16 @@ static inline int x64_verify_allocation(const AirFunction *f,
                                         const AirAllocation *a,
                                         const X64Layout *L);
 
+/* A snapshot live through a call needs the same full-width storage as
+ * a pressure spill. Slot indices are in eight-byte units. */
+static int x64_temp_slot(unsigned *slots, const AirValue *v) {
+  unsigned n = v->type == AIR_SVEC ? air_val_vec_bytes(v) / 8 : 1;
+  *slots = (*slots + n - 1) & ~(n - 1);
+  int slot = (int)*slots;
+  *slots += n;
+  return slot;
+}
+
 static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                               X64Layout *L, X64ArgScratch *scratch, int classic,
                               const int *assigned, unsigned nassigned, X64Holes *holes) {
@@ -2125,6 +2135,12 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
          * callee-saved register: calls preserve it, so no spill/reload is
          * needed at either side. Values that die at the call are not worth
          * a prologue save. */
+        /* A typed cross-block snapshot cannot use a saved GPR or the
+         * ordinary one-word call spill. Keep the legacy scan unchanged. */
+        if (holes && v->type == AIR_SVEC) {
+          a->spill[i] = x64_temp_slot(&slots, v);
+          continue;
+        }
         if (!air_is_float_type(v->type) && end_use > call_pos + 1) {
           int pick = -1, spare = -1;
           for (int ci = 0; ci < n_cs_ssa; ci++) {
@@ -2154,6 +2170,13 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       }
 
       if (air_is_xmm_type(v->type)) {
+        if (holes && v->type == AIR_SVEC && i + 1 < b->end) {
+          int r = x64_simd_result(f, a, i);
+          if (r >= 0 && (holes->palette[1] & (1u << r))) {
+            a->reg[i] = r;
+            continue;
+          }
+        }
         /* Reuse a dead operand register in-place to eliminate redundant moves. */
         int coalesced = 0;
         if (v->op == AIR_COPY || v->op == AIR_FNEG || v->op == AIR_FABS ||
@@ -2266,14 +2289,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         if (x64_remat_eligible(f, a, i)) {
           a->spill[i] = X64_REMAT;
           L->remat_values++;
-        } else if (v->type == AIR_SVEC) {
-          /* Reserve aligned 8-byte slots for 128/256/512-bit vector spills. */
-          unsigned nslots = air_val_vec_bytes(v) >> 3;
-          while (slots & (nslots - 1u)) slots++;
-          a->spill[i] = (int)slots;
-          slots += nslots;
         } else {
-          a->spill[i] = (int)(slots++);
+          a->spill[i] = x64_temp_slot(&slots, v);
         }
       }
     }
@@ -2609,7 +2626,8 @@ static inline int x64_verify_allocation(const AirFunction *f,
             }
         }
       } else if (sp >= 0) {
-        if ((unsigned)sp >= a->slots) {
+        unsigned need = v->type == AIR_SVEC ? air_val_vec_bytes(v) / 8 : 1;
+        if ((unsigned)sp >= a->slots || need > a->slots - (unsigned)sp) {
           fprintf(stderr, "AIR_ALLOC_VERIFY fail: spill=%d >= slots=%u v=%u\n", sp, a->slots, i);
           return 0;
         }

@@ -141,7 +141,7 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out,
  * rejected plan. In particular sibling marking changes call records,
  * and a failed local allocation must not leave the retry stale stats. */
 static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
-                         AirRelocs *relocs) {
+                         AirRelocs *relocs, int simd) {
   AirCrossRequest trial = *request;
   AirCross x = {0};
   AirCrossLower l = {0};
@@ -150,9 +150,20 @@ static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCod
   AirMachineCode code = {0};
   AirRelocs refs = {0};
   int ok = 0;
-  if (!air_cross_build(&x, f, &trial) || !x64_cross_plan(&x, &l) ||
+  if (!air_cross_build_mode(&x, f, &trial, simd) || !x64_cross_plan(&x, &l) ||
       !air_cross_lower(&x, &l) || !air_reserve_values(&l.out, &a))
     goto done;
+  unsigned widths[3] = {0}, spills = 0, phis = 0;
+  if (simd) {
+    for (unsigned i = 1; i <= x.max_id; ++i) {
+      const AirCrossValue *d = x.value + i;
+      if (!d->bytes || !d->home) continue;
+      if (l.regs[d->home - 1] < 0) ++spills;
+      else ++widths[d->bytes == 16 ? 0 : d->bytes == 32 ? 1 : 2];
+      phis += !!d->phi;
+    }
+    if (!widths[0] && !widths[1] && !widths[2] && !spills) goto done;
+  }
   /* Preserve the stats pointer used to match the layout observer. */
   if (f->x64_opt_stats) stats = *f->x64_opt_stats;
   for (unsigned b = 0; b < l.out.nb; b++)
@@ -170,6 +181,9 @@ static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCod
   trial.hole_frames = holes.frames;
   trial.hole_vars = holes.vars;
   trial.applied = trial.allocated = 1;
+  if (simd && getenv("AIR_CROSS_SSA_TRACE"))
+    fprintf(stderr, "cross-simd xmm=%u ymm=%u zmm=%u phis=%u spilled=%u copies=%u splits=%u\n",
+            widths[0], widths[1], widths[2], phis, spills, trial.copies, trial.splits);
   *request = trial;
   *out = code;
   if (relocs) *relocs = refs;
@@ -185,8 +199,11 @@ done:
 #define X64_INTERNAL_VALID(fn) ((fn)->skip_verify || air_valid(fn))
 
 static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
-                          AirCompileError *error, AirCrossRequest *cross) {
+                          AirCompileError *error, AirCrossRequest *cross, int simd) {
   if (!x64_validate_fn(f, error)) return 0;
+#if !AIR_X64_WIN64
+  if (simd && (!air_flow_safe(f) || !air_cross_vectors(f))) return 0;
+#endif
   (void)air_rewrite_loop_idioms(f);
   AirAllocation a = {0};
   AirTarget sched_target = AIR_X64_WIN64 ? AIR_TARGET_X64_WIN64 : AIR_TARGET_X64_SYSV;
@@ -261,7 +278,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
   AirFunction guarded={0};
   AirFunction *entry=f;
-  if(ok && !AIR_X64_WIN64 && f->is_aot && f->enable_unroll &&
+  if(ok && !simd && !AIR_X64_WIN64 && f->is_aot && f->enable_unroll &&
       (f->x64_opt_flags&AIR_X64_OPT_GLOBAL_REGALLOC)) {
     AirUnrollCaps caps=air_unroll_caps_default();
     AirUnrollStats stats;
@@ -304,8 +321,8 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
    * Keep the scheduled function intact on any unsupported input or OOM. */
   AirCrossLower lowered = {0};
   AirFunction *scheduled = f;
-  if (ok && cross && f->is_aot && f->nb > AIR_CFG_MAX_BLOCKS) {
-    if (cross->allocate && x64_cross_try(f, cross, out, relocs)) {
+  if (ok && cross && f->is_aot && (simd || f->nb > AIR_CFG_MAX_BLOCKS)) {
+    if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd)) {
       air_release_allocation(&a);
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
       if (f == &guarded) entry->x64_frame_base_disp = f->x64_frame_base_disp;
@@ -313,6 +330,10 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       free(guarded.block);
 #endif
       return 1;
+    }
+    if (simd) {
+      air_release_allocation(&a);
+      return 0; /* The caller owns a pristine pre-vectorization retry. */
     }
     AirCross x = {0};
     if (air_cross_build(&x, f, cross) && air_cross_lower(&x, &lowered) &&
@@ -343,11 +364,11 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
 }
 
 int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
-  return x64_entry_impl(f, out, relocs, error, NULL);
+  return x64_entry_impl(f, out, relocs, error, NULL, 0);
 }
 #if !AIR_X64_WIN64
 int air_compile_x64_sysv_cross(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
-                               AirCompileError *error, AirCrossRequest *cross) {
-  return x64_entry_impl(f, out, relocs, error, cross);
+                               AirCompileError *error, AirCrossRequest *cross, int simd) {
+  return x64_entry_impl(f, out, relocs, error, cross, simd);
 }
 #endif

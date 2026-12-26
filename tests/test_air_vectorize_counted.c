@@ -4,6 +4,7 @@
 #include "air/air.h"
 #include "air/block_vectorize_counted.h"
 #include "air/cpu.h"
+#include "air/cross_source.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -1263,28 +1264,36 @@ static void test_invariant_frame_fill(unsigned real) {
     AirMachineCode code={0};
     assert(air_compile_copy(AIR_TARGET_X64_SYSV,&w,&code));
 #if defined(__linux__) && defined(__x86_64__)
-    if ((real&AIR_CPU_AVX2) && (!zmm || (real&AIR_CPU_AVX512F))) {
-      void *entry=exec_code(&code);
-      Call5 call=(Call5)entry;
-      const uint64_t sizes[]={0,1,7,16,63,64,65,257};
-      const uint64_t value=UINT64_C(0x8877665544332211);
-      for (unsigned s=0;s<sizeof sizes/sizeof *sizes;++s) {
-        uint8_t got[257*8+32], want[sizeof got];
-        memset(got,0xA5,sizeof got);
-        memcpy(want,got,sizeof got);
-        for (unsigned j=0;j<sizes[s];++j)
-          memcpy(want+8+j*width,&value,width);
-        uint64_t ret=call(got+8,NULL,NULL,sizes[s],value);
-        if (ret!=sizes[s] || memcmp(got,want,sizeof got)) {
-          unsigned wrong=0;
+    AirMachineCode resident={0};
+    AirCrossRequest request={.allocate=1};
+    assert(air_compile_cross_simd(&x.f,&resident,NULL,NULL,&request));
+    assert(request.allocated && request.residents && !request.stack);
+    for (unsigned mode=0;mode<2;++mode) {
+      AirMachineCode *mc=mode ? &resident : &code;
+      if ((real&AIR_CPU_AVX2) && (!zmm || (real&AIR_CPU_AVX512F))) {
+        void *entry=exec_code(mc);
+        Call5 call=(Call5)entry;
+        const uint64_t sizes[]={0,1,7,16,63,64,65,257};
+        const uint64_t value=UINT64_C(0x8877665544332211);
+        for (unsigned s=0;s<sizeof sizes/sizeof *sizes;++s) {
+          uint8_t got[257*8+32], want[sizeof got];
+          memset(got,0xA5,sizeof got);
+          memcpy(want,got,sizeof got);
           for (unsigned j=0;j<sizes[s];++j)
-            wrong+=memcmp(got+8+j*width,want+8+j*width,width)!=0;
-          fprintf(stderr,"invariant fill: ZMM=%u n=%llu wrong=%u\n",zmm,(unsigned long long)sizes[s],wrong);
-          assert(0);
+            memcpy(want+8+j*width,&value,width);
+          uint64_t ret=call(got+8,NULL,NULL,sizes[s],value);
+          if (ret!=sizes[s] || memcmp(got,want,sizeof got)) {
+            unsigned wrong=0;
+            for (unsigned j=0;j<sizes[s];++j)
+              wrong+=memcmp(got+8+j*width,want+8+j*width,width)!=0;
+            fprintf(stderr,"invariant fill: ZMM=%u n=%llu wrong=%u\n",zmm,(unsigned long long)sizes[s],wrong);
+            assert(0);
+          }
         }
+        assert(!munmap(entry,mc->size));
       }
-      assert(!munmap(entry,code.size));
     }
+    air_machine_code_dispose(&resident);
 #else
     (void)real;
 #endif

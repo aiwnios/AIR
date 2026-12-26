@@ -3531,7 +3531,18 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                                   .gvn=options->dom_gvn,.pre=options->simple_pre};
       }
     }
-    int compiled=sources?air_compile_cross(&s.f,&code,&rel,&err,&request):
+    bool simd=false;
+    if (air_target==AIR_TARGET_X64_SYSV && s.f.is_aot && s.f.loop_vectorize &&
+        !s.src->ms_abi && !options->pgo_gen_path && !options->pgo_use_path) {
+      const char *vec=getenv("AIR_CROSS_SSA_SIMD");
+      if (vec && !strcmp(vec,"1")) {
+        const char *mode=getenv("AIR_CROSS_SSA"), *alloc=getenv("AIR_CROSS_SSA_ALLOC");
+        simd=mode&&!strcmp(mode,"1")&&alloc&&!strcmp(alloc,"1")&&
+             c23_passes_safe(s.src,options,false,false);
+      }
+    }
+    int compiled=simd?air_compile_cross_simd(&s.f,&code,&rel,&err,sources?&request:NULL):
+                 sources?air_compile_cross(&s.f,&code,&rel,&err,&request):
                          air_compile_detailed(air_target,&s.f,&code,&rel,&err);
     if(sources&&getenv("AIR_CROSS_SSA_TRACE"))
       fprintf(stderr,"cross %s applied=%d locals=%u phis=%u inputs=%u gvn=%u pre=%u splits=%u\n",

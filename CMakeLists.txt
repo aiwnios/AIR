@@ -216,7 +216,9 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/cross_ssa.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_cross_alloc COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/cross_alloc.py" "$<TARGET_FILE:aircc>")
-    set_tests_properties(air_c23_cross_ssa air_c23_cross_alloc PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_cross_simd COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/cross_simd.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_cross_ssa air_c23_cross_alloc air_c23_cross_simd PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_native_volatile COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_volatile.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_native_volatile PROPERTIES SKIP_RETURN_CODE 77)

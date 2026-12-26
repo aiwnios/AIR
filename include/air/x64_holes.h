@@ -189,6 +189,24 @@ static int x64_hole_local(X64Holes *h, AirType type, unsigned start, unsigned en
   return -1;
 }
 
+/* The physical kill is the very next instruction. Earlier snapshots
+ * spanning it already have independent homes. The hole index reserves
+ * this instruction too. SSE writes its left input, while full-width
+ * VEX/EVEX binary operations read both operands before writing dst. */
+static int x64_simd_result(const AirFunction *f, const AirAllocation *a, unsigned i) {
+  const AirValue *v = f->v + i, *set = v + 1;
+  if (v->type != AIR_SVEC || i + 1 >= f->nv || a->last[i] != i + 2 ||
+      set->op != AIR_VSET || set->a != i || set->vec_bytes != v->vec_bytes)
+    return -1;
+  int r = a->var_reg[set->imm];
+  if (v->op == AIR_V128_LOAD || v->op == AIR_V128_SPLAT_RR)
+    return r;
+  if (v->op != AIR_V128_LANE_RR || v->aux == AIR_LANE_SCAN_ADD ||
+      v->aux == AIR_LANE_SPLAT_LAST)
+    return -1;
+  return v->vec_bytes >= 32 || r == a->reg[v->a] ? r : -1;
+}
+
 /* The generic verifier permits overlapping aliases of a stable home.
  * A temporary in a hole is not such an alias. Check its entire committed
  * segment, exempting only the actual home read or fused home definition. */
@@ -202,6 +220,7 @@ static int x64_hole_valid(const AirFunction *f, const AirAllocation *a, const X6
   if (v->op == AIR_VGET && a->var_reg[v->imm] == reg &&
       cls == !!air_is_xmm_type(f->vars[v->imm].type))
     return 1;
+  if (cls && x64_simd_result(f, a, i) == reg) return 1;
   if (!cls && v->op == AIR_LOAD && x64_promoted_frame_reg(f, l, v->a) == reg)
     return 1;
   if (!cls && i + 1 < f->nv && a->last[i] == i + 2) {

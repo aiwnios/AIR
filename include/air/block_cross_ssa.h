@@ -23,6 +23,7 @@ typedef struct {
   AirBlockId block;
   AirSlotId home;
   uint32_t phi;
+  uint8_t bytes; /* concrete SIMD width, zero for scalars */
 } AirCrossValue;
 typedef struct {
   uint32_t to, next;
@@ -103,7 +104,8 @@ static inline int air_cross_phi(AirCross *x, AirBlockId b, AirSlotId slot, AirVa
   if (!id) {
     id = x->f->nv + x->np + 1;
     AIR_CROSS_GROW(x->value, x->vcap, id + 1);
-    x->value[id] = (AirCrossValue){x->f->vars[slot].type, id, id, b, 0, 0};
+    x->value[id] = (AirCrossValue){x->f->vars[slot].type, id, id, b, 0, 0,
+                                     air_var_vec_bytes(x->f->vars + slot)};
   }
   unsigned p = ++x->np;
   x->phi[p] = (AirCrossPhi){b, slot, id, x->ni, n, x->head[b]};
@@ -149,7 +151,7 @@ static inline int air_cross_place(AirCross *x) {
     if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v))
       goto fail;
     if (!g->reachable[g->block[i]]) {
-      x->value[i + 1] = (AirCrossValue){v->type, i + 1, i + 1, g->block[i], 0, 0};
+      x->value[i + 1] = (AirCrossValue){v->type, i + 1, i + 1, g->block[i], 0, 0, air_val_vec_bytes(v)};
       continue;
     }
     if (v->op != AIR_VGET && v->op != AIR_VSET)
@@ -157,7 +159,8 @@ static inline int air_cross_place(AirCross *x) {
     unsigned a = v->imm;
     if (v->type != f->vars[a].type || v->aux || v->symbol_kind ||
         (v->op == AIR_VSET && f->v[v->a].type != v->type) ||
-        (!air_int_width(v->type) && v->type != AIR_F64 && v->type != AIR_BOOL))
+        (!air_int_width(v->type) && v->type != AIR_F64 && v->type != AIR_BOOL &&
+         v->type != AIR_SVEC))
       x->eligible[a] = 0;
     link[i] = access[a];
     access[a] = i + 1;
@@ -165,7 +168,7 @@ static inline int air_cross_place(AirCross *x) {
   for (unsigned a = 0; a < s; a++) {
     if (!x->eligible[a] || !access[a])
       continue;
-    if (x->request->source[a].local)
+    if (a < x->request->count && x->request->source[a].local)
       x->request->promoted++;
     unsigned stamp = a + 1, nd = 0, nl = 0;
     for (unsigned k = access[a]; k; k = link[k - 1]) {
@@ -309,7 +312,7 @@ static inline int air_cross_pre(AirCross *x, uint32_t *last, uint32_t *prev) {
          * expression. The phi itself keeps the original join ID. */
         in->value = f->nv + x->np;
         AIR_CROSS_GROW(x->value, x->vcap, in->value + 1);
-        x->value[in->value] = (AirCrossValue){v->type, in->value, x->value[i + 1].name, pred, 0, 0};
+        x->value[in->value] = (AirCrossValue){v->type, in->value, x->value[i + 1].name, pred, 0, 0, 0};
         in->lhs = a;
         in->rhs = c;
       }
@@ -354,7 +357,7 @@ static inline int air_cross_rename(AirCross *x) {
       const AirValue *v = f->v + i;
       unsigned id = i + 1;
       AirCrossValue *d = &x->value[id];
-      *d = (AirCrossValue){v->type, id, id, b, 0, 0};
+      *d = (AirCrossValue){v->type, id, id, b, 0, 0, air_val_vec_bytes(v)};
       if ((v->op == AIR_VSET || v->op == AIR_VGET) && x->eligible[v->imm]) {
         unsigned slot = v->imm;
         if (v->op == AIR_VSET) {
@@ -525,17 +528,71 @@ static inline int air_cross_prune(AirCross *x) {
   return 1;
 }
 
-static inline int air_cross_build(AirCross *x, const AirFunction *f, AirCrossRequest *r) {
-  /* The scalar sidecar keys homes by AirType only. A unified vector may
-   * also carry 16/32/64-byte width metadata: do not reconstruct those
-   * homes with the scalar adapter or lend their registers yet. */
+/* Typed virtual slots are private by construction. Validate every access
+ * before renaming: the ordinary verifier also accepts legacy scalar views
+ * of vector homes. Those, scalable widths and destructive BIN_RR are not
+ * interchangeable with full-width SSA snapshots. */
+static inline int air_cross_vectors(const AirFunction *f) {
+  unsigned slots = 0;
+  if (f->x64_no_sse) return 0;
+  for (unsigned a = 0; a < f->nvars; ++a)
+    if (f->vars[a].type == AIR_SVEC) {
+      unsigned w = f->vars[a].vec_bytes;
+      if (w != 16 && w != 32 && w != 64) return 0;
+      ++slots;
+    }
+  for (unsigned i = 0; i < f->nv; ++i) {
+    const AirValue *v = f->v + i;
+    unsigned w = air_val_vec_bytes(v);
+    if (v->op == AIR_V128_BIN_RR || (v->op >= AIR_SVEC_VL && v->op <= AIR_SVEC_EXTRACT))
+      return 0;
+    if (v->op == AIR_V128_LOAD && !w) return 0;
+    if (v->op == AIR_V128_STORE &&
+        (!air_val_vec_bytes(f->v + v->b) || (w && w != air_val_vec_bytes(f->v + v->b))))
+      return 0;
+    if (v->op == AIR_V128_SPLAT_RR && w == 16 && v->imm < 4) return 0;
+    if (v->op == AIR_CALL) {
+      const AirCall *call = f->calls + v->aux;
+      for (unsigned j = 0; j < call->nargs; ++j)
+        if (f->v[f->call_args[call->arg_start + j].val].type == AIR_SVEC) return 0;
+    }
+    if (v->op == AIR_VGET || v->op == AIR_VSET) {
+      if (w != air_var_vec_bytes(f->vars + v->imm) ||
+          (w && (v->aux || v->symbol_kind)) ||
+          (v->op == AIR_VSET && w != air_val_vec_bytes(f->v + v->a)))
+        return 0;
+    }
+    if (v->op == AIR_COPY && w != air_val_vec_bytes(f->v + v->a)) return 0;
+    if (!w) continue;
+    if (!v->vec_bytes || (w != 16 && !(w == 32 && (f->target_features & AIR_FEATURE_AVX2)) &&
+                         !(w == 64 && (f->target_features & AIR_FEATURE_AVX512F))))
+      return 0;
+    switch (v->op) {
+    case AIR_VGET: case AIR_VSET: case AIR_COPY:
+    case AIR_V128_LOAD: case AIR_V128_STORE: case AIR_V128_LANE_RR:
+    case AIR_V128_SPLAT_RR:
+      break;
+    default:
+      return 0;
+    }
+  }
+  for (unsigned b = 0; b < f->nb; ++b)
+    if (air_exit_has_value(f->block[b].exit) && f->v[f->block[b].result].type == AIR_SVEC)
+      return 0;
+  return slots != 0;
+}
+
+static inline int air_cross_build_mode(AirCross *x, const AirFunction *f, AirCrossRequest *r,
+                                       int simd) {
   if (!f || !r || (r->count && !r->source) || f->nv > AIR_MAX_VALUES ||
       f->nvars > AIR_MAX_VALUES || (f->nv && !f->v) || (f->nvars && !f->vars)) return 0;
-  for (unsigned i = 0; i < f->nv; ++i)
-    if (f->v[i].type == AIR_SVEC) return 0;
-  for (unsigned i = 0; i < f->nvars; ++i)
-    if (f->vars[i].type == AIR_SVEC) return 0;
-  if (!air_flow_prepare(f, &x->graph)) return 0;
+  if (!simd) {
+    for (unsigned i = 0; i < f->nv; ++i)
+      if (f->v[i].type == AIR_SVEC) return 0;
+    for (unsigned i = 0; i < f->nvars; ++i)
+      if (f->vars[i].type == AIR_SVEC) return 0;
+  }
+  if (!air_flow_prepare(f, &x->graph) || (simd && !air_cross_vectors(f))) return 0;
   AirFlow *g = &x->graph;
   unsigned n = g->n, e = g->off[n];
   x->f = f;
@@ -548,6 +605,9 @@ static inline int air_cross_build(AirCross *x, const AirFunction *f, AirCrossReq
   x->eligible = x->edge + e;
   for (unsigned a = 0; a < r->count && a < f->nvars; a++)
     x->eligible[a] = r->source[a].cir && r->source[a].type == f->vars[a].type;
+  if (simd)
+    for (unsigned a = 0; a < f->nvars; a++)
+      if (f->vars[a].type == AIR_SVEC) x->eligible[a] = 1;
   memcpy(g->tail, g->roff, n * sizeof *g->tail);
   for (unsigned j = 0; j < e; j++)
     x->edge[g->tail[g->to[j]]++] = j;
@@ -571,6 +631,10 @@ fail:
 }
 #undef AIR_CROSS_GROW
 
+static inline int air_cross_build(AirCross *x, const AirFunction *f, AirCrossRequest *r) {
+  return air_cross_build_mode(x, f, r, 0);
+}
+
 /* Only the allocator adapter assigns homes. All source reads of one
  * edge precede all destination writes, including on loop backedges. */
 typedef struct {
@@ -581,7 +645,7 @@ typedef struct {
   /* Optional precolored prefix. One entry describes a physical location,
    * shared by disjoint SSA ranges. Negative registers denote actual spills. */
   int *regs;
-  AirType *types;
+  AirVar *locations;
   unsigned nlocations;
   /* Physical liveness at original boundaries and after edge insertion. */
   unsigned *borders, *live_out;
@@ -598,7 +662,7 @@ static inline void air_cross_dispose(AirCrossLower *l) {
   free(l->borders);
   free(l->live_out);
   free(l->regs);
-  free(l->types);
+  free(l->locations);
   free(l->map);
   *l = (AirCrossLower){0};
 }
@@ -628,7 +692,7 @@ static inline unsigned air_cross_read(AirCrossLower *l, unsigned id) {
     l->overflow = 1;
     return 0;
   }
-  return air_cross_emit(l, (AirValue){.op = AIR_VGET, .type = d->type, .imm = d->home - 1});
+  return air_cross_emit(l, (AirValue){.op = AIR_VGET, .type = d->type, .vec_bytes = d->bytes, .imm = d->home - 1});
 }
 /* A predecessor with a single exit can pass a local register directly. */
 static inline int air_cross_local_input(AirCross *x, unsigned pred, unsigned id) {
@@ -669,7 +733,7 @@ static inline void air_cross_copies(AirCrossLower *l, unsigned e, unsigned ordin
       continue;
     AirCrossValue *d = x->value + x->phi[p].id;
     air_cross_emit(
-        l, (AirValue){.op = AIR_VSET, .type = d->type, .a = l->scratch[p], .imm = d->home - 1});
+        l, (AirValue){.op = AIR_VSET, .type = d->type, .vec_bytes = d->bytes, .a = l->scratch[p], .imm = d->home - 1});
   }
 }
 
@@ -769,7 +833,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   if (l->nlocations > o->varcap - f->nvars)
     return 0;
   for (unsigned i = 0; i < l->nlocations; i++)
-    o->vars[o->nvars++].type = l->types[i];
+    o->vars[o->nvars++] = l->locations[i];
   for (unsigned i = 0; i < m; i++)
     if (x->live[i + 1] && (f->v[i].op == AIR_VSET || f->v[i].op == AIR_VGET) &&
         (!g->reachable[g->block[i]] || !x->eligible[f->v[i].imm]))
@@ -777,7 +841,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   for (unsigned a = 0; a < f->nvars; a++)
     if (opaque[a]) {
       opaque[a] = o->nvars;
-      o->vars[o->nvars++].type = f->vars[a].type;
+      o->vars[o->nvars++] = (AirVar){.type = f->vars[a].type, .vec_bytes = f->vars[a].vec_bytes};
     }
   if (!l->regs) {
     for (unsigned p = 1; p <= x->np; p++)
@@ -824,7 +888,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       map[i] = air_cross_emit(l, v);
       if (d->home)
         air_cross_emit(
-            l, (AirValue){.op = AIR_VSET, .type = d->type, .a = map[i], .imm = d->home - 1});
+            l, (AirValue){.op = AIR_VSET, .type = d->type, .vec_bytes = d->bytes, .a = map[i], .imm = d->home - 1});
     }
     if (air_exit_has_value(bb->exit))
       bb->result = map[old->result];
