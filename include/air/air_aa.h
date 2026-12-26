@@ -71,6 +71,17 @@ static inline int air_aa_ranges_overlap(AirFrameRange a, AirFrameRange b) {
   return !(a_end <= b.offset || b_end <= a.offset);
 }
 
+/* The caller spills register results into its own frame even if the
+ * callee is read-only and no frame pointer escapes. Use the same padded
+ * home as air_valid_ex, including both COMPLEX_X87 lanes. */
+static inline int aa_call_writes_home(const AirCall *call, AirFrameRange access) {
+  if (!call) return 1;
+  if (!call->sysv_ret_abi) return 0;
+  unsigned size = call->sysv_ret_abi == AIR_ABI_COMPLEX_X87 ? 32u : 16u;
+  AirFrameRange home = {call->sysv_ret_offset, size, 1};
+  return !access.known || air_aa_ranges_overlap(home, access);
+}
+
 /* 1 if both locations are known and describe the same offset and width. */
 static inline int air_aa_ranges_equal(AirFrameRange a, AirFrameRange b) {
   return a.known && b.known && a.offset == b.offset && a.width == b.width;

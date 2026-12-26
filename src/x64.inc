@@ -5,6 +5,9 @@
 #include "air/block_sched.h"
 #include "air/block_aa.h"
 #include "air/x64_layout.h"
+#if !AIR_X64_WIN64
+#include "air/x64_cross_alloc.h"
+#endif
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
 #include "air/block_tco.h"
@@ -79,12 +82,14 @@ static int x64_validate_fn(const AirFunction *f, AirCompileError *error) {
   return 1;
 }
 
-int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
+static int x64_codegen_assigned(AirFunction *f, AirAllocation *a, AirMachineCode *out,
+                                AirRelocs *relocs, AirCompileError *error,
+                                const int *assigned, unsigned nassigned, X64Holes *holes) {
   if (!x64_validate_fn(f, error)) return 0;
   X64Layout layout = {0};
   AirOffsets off = {0};
   X64Stream code = {0};
-  int ok = x64_allocate(f, a, &layout) &&
+  int ok = x64_allocate_mode(f, a, &layout, NULL, 0, assigned, nassigned, holes) &&
            x64_generate_mode(f, a, &layout, &off, &code, 0) &&
            air_begin_relocs(relocs, f, off.nblob_refs);
   if (ok && f->x64_opt_stats) {
@@ -107,6 +112,7 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRe
                                       const unsigned *,const unsigned *,const uint8_t *,size_t);
     air_x64_notify_layout(f,a,layout.var_base_disp,off.block,off.end,code.bytes,code.len);
   }
+  if (holes) free(holes->tree);
   free(layout.arg_is_reg);
   free(layout.arg_loc);
   free(off.value);
@@ -124,6 +130,57 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRe
   *out = (AirMachineCode){code.bytes, code.len};
   return 1;
 }
+
+int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out,
+                    AirRelocs *relocs, AirCompileError *error) {
+  return x64_codegen_assigned(f, a, out, relocs, error, NULL, 0, NULL);
+}
+
+#if !AIR_X64_WIN64
+/* Nothing borrowed from the scheduled function may be mutated by a
+ * rejected plan. In particular sibling marking changes call records,
+ * and a failed local allocation must not leave the retry stale stats. */
+static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
+                         AirRelocs *relocs) {
+  AirCrossRequest trial = *request;
+  AirCross x = {0};
+  AirCrossLower l = {0};
+  AirAllocation a = {0};
+  AirX64OptStats stats = {0};
+  AirMachineCode code = {0};
+  AirRelocs refs = {0};
+  int ok = 0;
+  if (!air_cross_build(&x, f, &trial) || !x64_cross_plan(&x, &l) ||
+      !air_cross_lower(&x, &l) || !air_reserve_values(&l.out, &a))
+    goto done;
+  /* Preserve the stats pointer used to match the layout observer. */
+  if (f->x64_opt_stats) stats = *f->x64_opt_stats;
+  for (unsigned b = 0; b < l.out.nb; b++)
+    air_liveness_block(&l.out, &a, l.out.block + b);
+  if (l.out.ncalls) (void)air_mark_sibling_tail_calls(&l.out);
+  X64Holes holes = {.out = l.live_out};
+  if (!x64_codegen_assigned(&l.out, &a, &code, relocs ? &refs : NULL, NULL,
+                            l.regs, l.nlocations, &holes)) {
+    if (f->x64_opt_stats) *f->x64_opt_stats = stats;
+    goto done;
+  }
+  f->x64_frame_base_disp = l.out.x64_frame_base_disp;
+  trial.hole_local = holes.local;
+  trial.hole_segments = holes.segmented;
+  trial.hole_frames = holes.frames;
+  trial.hole_vars = holes.vars;
+  trial.applied = trial.allocated = 1;
+  *request = trial;
+  *out = code;
+  if (relocs) *relocs = refs;
+  ok = 1;
+done:
+  air_release_allocation(&a);
+  air_cross_dispose(&l);
+  air_cross_free(&x);
+  return ok;
+}
+#endif
 
 #define X64_INTERNAL_VALID(fn) ((fn)->skip_verify || air_valid(fn))
 
@@ -248,6 +305,15 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   AirCrossLower lowered = {0};
   AirFunction *scheduled = f;
   if (ok && cross && f->is_aot && f->nb > AIR_CFG_MAX_BLOCKS) {
+    if (cross->allocate && x64_cross_try(f, cross, out, relocs)) {
+      air_release_allocation(&a);
+#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+      if (f == &guarded) entry->x64_frame_base_disp = f->x64_frame_base_disp;
+      free(guarded.v);
+      free(guarded.block);
+#endif
+      return 1;
+    }
     AirCross x = {0};
     if (air_cross_build(&x, f, cross) && air_cross_lower(&x, &lowered) &&
         air_reserve_values(&lowered.out, &a)) {

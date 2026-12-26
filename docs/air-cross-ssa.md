@@ -40,8 +40,11 @@ Functions cloned by optional vector transformations retain the normal pipeline.
 Failed SSA construction, budget exhaustion or rejected lowering keeps the
 scheduled AIR. The experiment bypasses the older virtual-slot solve and the
 earlier carrier-based GVN/PRE when selected, so falling back at allocation
-can still change optimization decisions. General phi coalescing and
-allocator-native global SSA live ranges remain open work.
+can still change optimization decisions. For sparse SSA ranges, coalescing and
+register-resident transfers, enable the separate
+[allocator experiment](air-ssa-allocation.md) with `AIR_CROSS_SSA_ALLOC=1`
+alongside `AIR_CROSS_SSA=1`. The historical measurements below predate
+that allocator and dead-phi pruning.
 
 ## Validation
 

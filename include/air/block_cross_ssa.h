@@ -570,6 +570,13 @@ typedef struct {
   AirFunction out;
   uint32_t *map, *scratch;
   int overflow;
+  /* Optional precolored prefix. One entry describes a physical location,
+   * shared by disjoint SSA ranges. Negative registers denote actual spills. */
+  int *regs;
+  AirType *types;
+  unsigned nlocations;
+  /* Physical liveness at original boundaries and after edge insertion. */
+  unsigned *borders, *live_out;
 } AirCrossLower;
 static inline void air_cross_dispose(AirCrossLower *l) {
   AirFunction *o = &l->out;
@@ -580,6 +587,10 @@ static inline void air_cross_dispose(AirCrossLower *l) {
   free(o->call_args);
   free(o->switches);
   free(o->switch_cases);
+  free(l->borders);
+  free(l->live_out);
+  free(l->regs);
+  free(l->types);
   free(l->map);
   *l = (AirCrossLower){0};
 }
@@ -605,6 +616,10 @@ static inline unsigned air_cross_read(AirCrossLower *l, unsigned id) {
   AirCrossValue *d = l->x->value + id;
   if (air_cross_literal(l->x, id))
     return air_cross_emit(l, l->x->f->v[id - 1]);
+  if (!d->home) {
+    l->overflow = 1;
+    return 0;
+  }
   return air_cross_emit(l, (AirValue){.op = AIR_VGET, .type = d->type, .imm = d->home - 1});
 }
 /* A predecessor with a single exit can pass a local register directly. */
@@ -616,12 +631,21 @@ static inline unsigned air_cross_input_read(AirCrossLower *l, unsigned pred, uns
   return air_cross_local_input(l->x, pred, id) ? l->map[id - 1] : air_cross_read(l, id);
 }
 
+/* Only after coloring can a transfer become a no-op. Unassigned
+ * operands (including rematerialized literals) never compare equal. */
+static inline int air_cross_move(const AirCross *x, const AirCrossPhi *phi,
+                                 const AirCrossInput *in) {
+  const AirCrossValue *d = x->value + phi->id;
+  return d->root == phi->id && in->value != phi->id &&
+         (in->lhs || !d->home || d->home != x->value[in->value].home);
+}
+
 static inline void air_cross_copies(AirCrossLower *l, unsigned e, unsigned ordinal) {
   AirCross *x = l->x;
   unsigned first = x->head[x->graph.to[e]];
   for (unsigned p = first; p; p = x->phi[p].next) {
     const AirCrossInput *in = x->input + x->phi[p].first + ordinal;
-    if (in->value == x->phi[p].id)
+    if (!air_cross_move(x, x->phi + p, in))
       continue;
     if (!in->lhs)
       l->scratch[p] = air_cross_input_read(l, in->pred, in->value);
@@ -633,7 +657,7 @@ static inline void air_cross_copies(AirCrossLower *l, unsigned e, unsigned ordin
     }
   }
   for (unsigned p = first; p; p = x->phi[p].next) {
-    if (x->input[x->phi[p].first + ordinal].value == x->phi[p].id)
+    if (!air_cross_move(x, x->phi + p, x->input + x->phi[p].first + ordinal))
       continue;
     AirCrossValue *d = x->value + x->phi[p].id;
     air_cross_emit(
@@ -660,8 +684,11 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
     AirCrossPhi *phi = x->phi + p;
     for (unsigned j = 0; j < phi->count; j++) {
       AirCrossInput *in = x->input + phi->first + j;
-      if (in->value != phi->id)
+      if (air_cross_move(x, phi, in)) {
         moves[in->edge] = 1;
+        if (l->regs)
+          x->request->copies++;
+      }
     }
   }
   for (unsigned b = 0; b < n; b++) {
@@ -693,6 +720,23 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       for (unsigned e = g->off[b]; e < g->off[b + 1]; e++)
         if (!split[e] && moves[e])
           split[e] = extra++;
+  if (l->borders) {
+    /* A single successor installs the phi destinations in the predecessor.
+     * A branch still carries the union of its sources to the edge blocks.
+     * Each split, including duplicate switch targets, exits with the
+     * successor entry state. No liveness depends on layout adjacency. */
+    l->live_out = calloc(nb, sizeof *l->live_out);
+    if (!l->live_out)
+      return 0;
+    for (unsigned b = 0; b < n; b++) {
+      unsigned first = g->off[b], end = g->off[b + 1];
+      l->live_out[block[b]] = !g->reachable[b] ? ~0u :
+          end - first == 1 ? l->borders[g->to[first]] : l->borders[n + b];
+      for (unsigned e = first; e < end; e++)
+        if (split[e])
+          l->live_out[split[e]] = l->borders[g->to[e]];
+    }
+  }
   AirFunction *o = &l->out;
   *o = *f;
   o->nv = o->nvars = o->nswitch_cases = o->nswitches = 0;
@@ -714,6 +758,10 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   if (!o->v || !o->block || !o->vars || (ns && !o->switches) || (nc && !o->switch_cases) ||
       (f->ncalls && !o->calls) || (f->ncall_args && !o->call_args))
     return 0;
+  if (l->nlocations > o->varcap - f->nvars)
+    return 0;
+  for (unsigned i = 0; i < l->nlocations; i++)
+    o->vars[o->nvars++].type = l->types[i];
   for (unsigned i = 0; i < m; i++)
     if (x->live[i + 1] && (f->v[i].op == AIR_VSET || f->v[i].op == AIR_VGET) &&
         (!g->reachable[g->block[i]] || !x->eligible[f->v[i].imm]))
@@ -723,20 +771,22 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       opaque[a] = o->nvars;
       o->vars[o->nvars++].type = f->vars[a].type;
     }
-  for (unsigned p = 1; p <= x->np; p++)
-    air_cross_home(l, x->phi[p].id);
-  for (unsigned j = 0; j < x->ni; j++) {
-    AirCrossInput *in = x->input + j;
-    unsigned src[] = {in->lhs ? 0 : in->value, in->lhs, in->rhs};
-    for (unsigned k = 0; k < 3; k++)
-      if (src[k] && !air_cross_literal(x, src[k]) && !air_cross_local_input(x, in->pred, src[k]))
-        air_cross_home(l, src[k]);
-  }
-  for (unsigned i = 0; i < m; i++) {
-    unsigned id = x->value[i + 1].root;
-    if (x->live[i + 1] && f->v[i].op != AIR_VSET && x->value[id].block != g->block[i] &&
-        !air_cross_literal(x, id))
-      air_cross_home(l, id);
+  if (!l->regs) {
+    for (unsigned p = 1; p <= x->np; p++)
+      air_cross_home(l, x->phi[p].id);
+    for (unsigned j = 0; j < x->ni; j++) {
+      AirCrossInput *in = x->input + j;
+      unsigned src[] = {in->lhs ? 0 : in->value, in->lhs, in->rhs};
+      for (unsigned k = 0; k < 3; k++)
+        if (src[k] && !air_cross_literal(x, src[k]) && !air_cross_local_input(x, in->pred, src[k]))
+          air_cross_home(l, src[k]);
+    }
+    for (unsigned i = 0; i < m; i++) {
+      unsigned id = x->value[i + 1].root;
+      if (x->live[i + 1] && f->v[i].op != AIR_VSET && x->value[id].block != g->block[i] &&
+          !air_cross_literal(x, id))
+        air_cross_home(l, id);
+    }
   }
   unsigned *map = l->map;
   for (unsigned b = 0; b < n; b++) {

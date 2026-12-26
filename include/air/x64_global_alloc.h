@@ -211,7 +211,8 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
   int *slot_of = (int *)malloc((size_t)f->nv * sizeof *slot_of);
   X64UnitSet us = {0};
   X64PendingMove *pend = NULL;
-  uint16_t cs_mask = 0;
+  const X64Holes *holes = L->holes;
+  uint16_t cs_mask = holes ? holes->palette[0] : 0;
   for (int j=0; j<n_cs; ++j) cs_mask |= (uint16_t)(1u<<cs_pool[j]);
   unsigned ncall = 0, ndiv = 0, nshift = 0, npend = 0, pend_cap = 0, nslots = 0;
   if (!bw || !piece_last || !slot_of) goto done;
@@ -348,7 +349,11 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
        x64_parallel_call_ok(f,L,&f->calls[f->v[c].aux]))
       crosses=0; /* Parallel copies safely marshal integer last uses. */
     int need_cs = crosses;
-    unsigned forbid = 0;
+    /* Restrict every path to a register, including continuing a segment,
+     * inheriting an operand and evicting the old holder. A split cannot
+     * bridge a call in an XMM register. */
+    unsigned available = x64_hole_free(holes, !!is_fpr, p, u->end);
+    unsigned forbid = holes ? holes->palette[!!is_fpr] & ~available : 0;
     if (!is_fpr) {
       if (x64_has_in_range(divs, ndiv, u->start, u->end)) forbid |= AIR_X64_WORD_DIV_FIXED_MASK;
       if (x64_has_in_range(shifts, nshift, u->start, u->end)) forbid |= 1u << 1;
@@ -439,6 +444,16 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
     /* Prefer a rematerializable occupant (zero spill store/slot) or a
      * long-lived occupant with no immediate read. If its register already
      * served a use, spill only the remaining suffix. */
+    if (pick < 0 && available && !(is_fpr && need_cs)) {
+      const unsigned *busy = is_fpr ? busy_x : busy_g;
+      for (; available; available &= available - 1) {
+        unsigned r = __builtin_ctz(available);
+        if (holder[r] < 0 && busy[r] <= p && !(forbid & (1u << r))) {
+          pick = r;
+          break;
+        }
+      }
+    }
     if (pick < 0) {
       int victim = -1, victim_remat = 0;
       unsigned farthest = 0;
@@ -712,7 +727,7 @@ static int x64_global_block_supported(const AirFunction *f,unsigned k) {
 static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout *L,
                                const int *gp,int ng,const int *xp,int nx,
                                const int *cs,int nc,
-                               int leaf_vars, unsigned *leaf_reserved, unsigned incoming,
+                               int fixed_homes, unsigned *leaf_reserved, unsigned incoming,
                                unsigned char **regions) {
   if (AIR_X64_WIN64 || !f->nv || f->nv>131072 || !f->nb || f->nb>AIR_MAX_BLOCKS ||
       f->sysv_ret_abi || L->opaque_asm || f->npins || f->x64_gnu_setjmp || f->has_setjmp || f->is_vararg) return 0;
@@ -766,8 +781,8 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
      * variable maps as well, so a failed scan leaves classic homes intact. */
     int homes[256], slots[256];
     uint64_t active[64];
-    int use_classic_holes = !region && !leaf_vars && f->nvars && f->nvars <= 64 && f->nb <= 64 && a->var_slots;
-    int use_wide_holes = !use_classic_holes && !leaf_vars && f->nvars && f->nvars <= 256 && f->nb <= 512 && a->var_slots;
+    int use_classic_holes = !region && !fixed_homes && f->nvars && f->nvars <= 64 && f->nb <= 64 && a->var_slots;
+    int use_wide_holes = !use_classic_holes && !fixed_homes && f->nvars && f->nvars <= 256 && f->nb <= 512 && a->var_slots;
     int wide_changed = 0;
     size_t var_bytes = (size_t)f->nvars * sizeof *homes;
     if (use_classic_holes) {
@@ -785,6 +800,13 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
     x64_bind_slot_reads(f, &t, L, *leaf_reserved, region);
     ok=x64_global_allocate_impl(f,&t,L,gp,ng,xp,nx,cs,nc,region);
     if(ok) {
+      if (L->holes)
+        for (unsigned i = 0; i < f->nv; i++)
+          for (unsigned j = t.seg_off[i]; j < t.seg_off[i+1]; j++) {
+            int r = t.segments[j].reg;
+            if (r >= 0 && (L->holes->palette[!!air_is_xmm_type(f->v[i].type)] & (1u << r)))
+              L->holes->segmented++;
+          }
       if (t.var_reg == homes) {
         if (!L->abi.explicit_profile && !L->classic_pop) {
           unsigned available = 0;

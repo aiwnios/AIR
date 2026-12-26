@@ -1,4 +1,5 @@
 #pragma once
+#include "air_aa.h"
 
 /* Bound both scratch memory and the must-def fixed point. Only the first
  * 512 bytes below the HolyC frame base are eligible. Other disjoint frame
@@ -37,8 +38,19 @@ static uint64_t x64_frame_weights(const AirFunction *f, const AirAllocation *a,
     uint32_t block_w = f->block_counts ? f->block_counts[k] : (hot ? 8u : 1u);
     defs[k] = needs[k] = 0;
     for (unsigned i = b->start; i < b->end; i++) {
-      if (!a->last[i]) continue;
       const AirValue *v = &f->v[i];
+      /* Aggregate results write the caller's frame in the emitter, not
+       * through an explicit AIR_STORE, even for read-only callees. Never
+       * promote overlapping words; disjoint words remain eligible. */
+      if (v->op == AIR_CALL) {
+        if (!f->calls || v->aux < 0 || (unsigned)v->aux >= f->ncalls) return 0;
+        const AirCall *call = &f->calls[v->aux];
+        if (call->sysv_ret_abi)
+          for (unsigned slot = 0; slot < X64_FRAME_WORDS; slot++)
+            if (aa_call_writes_home(call, (AirFrameRange){-8 * (int64_t)(slot + 1), 8, 1}))
+              blocked |= UINT64_C(1) << slot;
+      }
+      if (!a->last[i]) continue;
       if (air_native_frame_address_escapes(f, a, i) || v->op == AIR_LADDR ||
           v->op == AIR_BOUNDS_CHECK ||
           v->op == AIR_WASM_TRY || v->op == AIR_WASM_LONGJMP) return 0;

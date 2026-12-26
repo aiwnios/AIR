@@ -170,7 +170,7 @@ def main():
     args = ap.parse_args()
     if platform.system() != "Linux" or platform.machine().lower() not in ("x86_64", "amd64"):
         return 77
-    aircc = args.aircc
+    aircc = args.aircc.resolve()
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         for name, src in CASES.items():
