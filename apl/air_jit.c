@@ -44,6 +44,7 @@
 
 #define DAG_MAX_NODES 64
 #define DAG_MAX_LEAVES 12
+#define DAG_KEY_MAX (8u + sizeof(double) + DAG_MAX_LEAVES + 4u * DAG_MAX_NODES)
 
 typedef enum {
   KERN_MAP = 0,
@@ -248,6 +249,8 @@ static void apl_tier_on_promote(void *vctx, const char *name, uint8_t from_tier,
 void apl_jit_cache_dispose(AplCtx *ctx) {
   if (!ctx || !ctx->kernels) return;
   DO(ctx->kernel_cap, {
+    if (ctx->kernels[i].key_len > sizeof ctx->kernels[i].key_bytes)
+      free(ctx->kernels[i].long_key);
     if (ctx->kernels[i].tier_entry)
       air_tier_entry_free(ctx->kernels[i].tier_entry);
     else if (ctx->kernels[i].code_rx)
@@ -275,7 +278,7 @@ static AplKernelEntry *cache_lookup(AplCtx *ctx, const uint8_t *key, uint32_t kl
     AplKernelEntry *e = &ctx->kernels[idx];
     if (!e->code_rx) return NULL;
     if (e->key_hash == khash && e->key_len == klen &&
-        memcmp(e->key_bytes, key, klen) == 0)
+        memcmp(klen <= sizeof e->key_bytes ? e->key_bytes : e->long_key, key, klen) == 0)
       return e;
     idx = (idx + 1) & mask;
   }
@@ -297,26 +300,35 @@ static void cache_grow(AplCtx *ctx) {
   ctx->kernel_cap = ncap;
 }
 
-static void cache_insert(AplCtx *ctx, const uint8_t *key, uint32_t klen,
+static bool cache_insert(AplCtx *ctx, const uint8_t *key, uint32_t klen,
                          uint64_t khash, void *rx, size_t rx_sz,
                          AirTierEntry *te, uint8_t kind) {
   if (!ctx->kernel_cap || ctx->kernel_len * 10 >= ctx->kernel_cap * 6)
     cache_grow(ctx);
-  if (!ctx->kernel_cap || klen > sizeof(ctx->kernels[0].key_bytes)) return;
+  /* Leave an empty lookup sentinel even when a growth allocation fails. */
+  if (!ctx->kernel_cap || ctx->kernel_len + 1 >= ctx->kernel_cap || !klen || klen > DAG_KEY_MAX)
+    return false;
   ctx->kernel_bloom[kbloom_word(khash)] |= kbloom_mask(khash);
   uint32_t mask = ctx->kernel_cap - 1;
   uint32_t idx = (uint32_t)khash & mask;
   while (ctx->kernels[idx].code_rx) idx = (idx + 1) & mask;
   AplKernelEntry *e = &ctx->kernels[idx];
+  if (klen > sizeof e->key_bytes) {
+    e->long_key = (uint8_t *)malloc(klen);
+    if (!e->long_key) return false;
+    memcpy(e->long_key, key, klen);
+  } else {
+    memcpy(e->key_bytes, key, klen);
+  }
   e->key_hash = khash;
   e->key_len = klen;
-  memcpy(e->key_bytes, key, klen);
   e->code_rx = rx;
   e->code_size = rx_sz;
   e->tier_entry = te;
   e->calls = 1;
   e->kind = kind;
   ctx->kernel_len++;
+  return true;
 }
 
 /* ---- Flat DAG builder with train expansion, CSE, and I64 range proofs ---- */
@@ -857,6 +869,25 @@ typedef int64_t (*AplKernelFn)(void *dst, const void *const *ptrs,
                                const int64_t *strides, uint64_t n,
                                uint64_t m, uint64_t k);
 
+/* A native kernel is owned by a cache entry. If the table or a long key
+ * cannot be allocated, release the native mapping and let the caller use
+ * the ordinary evaluator rather than leaking it or using an incomplete key. */
+static AplKernelFn cache_own_kernel(AplCtx *ctx, const uint8_t *key, uint32_t klen,
+                                    uint64_t hash, void *rx, size_t size,
+                                    AirTierEntry *tier, uint8_t kind) {
+  if (rx && cache_insert(ctx, key, klen, hash, rx, size, tier, kind))
+    return (AplKernelFn)(uintptr_t)rx;
+  if (tier) air_tier_entry_free(tier);
+  else if (rx) {
+#ifdef _WIN32
+    VirtualFree(rx, 0, MEM_RELEASE);
+#else
+    munmap(rx, size);
+#endif
+  }
+  return NULL;
+}
+
 static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
                                         const uint8_t *key, uint32_t klen,
                                         uint64_t khash, uint8_t kkind,
@@ -921,8 +952,7 @@ static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
         ctx->stats.compile_ms += now_ms() - t0;
         ctx->stats.jit_compiles++;
         if (applied) ctx->stats.cross_ssa_hits++;
-        cache_insert(ctx, key, klen, khash, rx, rx_sz, NULL, kkind);
-        return (AplKernelFn)(uintptr_t)rx;
+        return cache_own_kernel(ctx, key, klen, khash, rx, rx_sz, NULL, kkind);
       }
     } else {
       free(mc.bytes);
@@ -973,8 +1003,7 @@ static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
       void *entry = air_tier_entry_code(te);
       ctx->stats.compile_ms += now_ms() - t0;
       ctx->stats.jit_compiles++;
-      cache_insert(ctx, key, klen, khash, entry, 0, te, kkind);
-      return (AplKernelFn)(uintptr_t)entry;
+      return cache_own_kernel(ctx, key, klen, khash, entry, 0, te, kkind);
     }
   }
 
@@ -990,8 +1019,7 @@ static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
   free(mc.bytes);
   if (!rx) return NULL;
   ctx->stats.jit_compiles++;
-  cache_insert(ctx, key, klen, khash, rx, rx_sz, NULL, kkind);
-  return (AplKernelFn)(uintptr_t)rx;
+  return cache_own_kernel(ctx, key, klen, khash, rx, rx_sz, NULL, kkind);
 }
 
 static inline AplKernelFn cache_hit_fn(AplCtx *ctx, AplKernelEntry *ce,
@@ -1011,7 +1039,9 @@ static uint32_t build_dag_key(uint8_t *buf, size_t cap, uint8_t kkind,
                               uint8_t extra_op, uint8_t out_elem, bool fast,
                               const AplDag *d, int root_a, int root_b) {
   uint32_t pos = 0;
-  if (cap < 16) return 0;
+  size_t need = 8u + (d->ct > 0.0 ? sizeof d->ct : 0u)
+              + d->nleaves + 4u * d->nnodes;
+  if (need > cap) return 0;
   buf[pos++] = kkind;
   buf[pos++] = extra_op;
   buf[pos++] = out_elem;
@@ -1020,15 +1050,15 @@ static uint32_t build_dag_key(uint8_t *buf, size_t cap, uint8_t kkind,
   buf[pos++] = d->nleaves;
   buf[pos++] = (uint8_t)(root_a >= 0 ? root_a : 255);
   buf[pos++] = (uint8_t)(root_b >= 0 ? root_b : 255);
-  if (d->ct > 0.0 && pos + 8 <= cap) {
-    memcpy(buf + pos, &d->ct, 8);
-    pos += 8;
+  if (d->ct > 0.0) {
+    memcpy(buf + pos, &d->ct, sizeof d->ct);
+    pos += sizeof d->ct;
   }
-  for (uint8_t l = 0; l < d->nleaves && pos + 2 < cap; ++l)
+  for (uint8_t l = 0; l < d->nleaves; ++l)
     buf[pos++] = (uint8_t)((d->leaves[l].elem & 7u) | (d->leaves[l].is_scalar << 3));
-  for (uint8_t i = 0; i < d->nnodes && pos + 5 < cap; ++i) {
+  for (uint8_t i = 0; i < d->nnodes; ++i) {
     const DagNode *n = &d->nodes[i];
-    buf[pos++] = (uint8_t)((n->kind & 3u) | ((n->elem & 3u) << 2));
+    buf[pos++] = (uint8_t)((n->kind & 3u) | (n->elem << 2));
     buf[pos++] = n->prim;
     buf[pos++] = n->kind == D_LEAF ? n->leaf_idx : n->a;
     buf[pos++] = n->b;
@@ -1338,7 +1368,7 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
                      dag_can_hoist_recip(d, out_elem);
   uint8_t extra = (uint8_t)((use_vec ? 1 : 0) | (allow_fma ? 4 : 0) |
                             (allow_recip ? 8 : 0) | (pre_finite ? 16 : 0));
-  uint8_t key[96];
+  uint8_t key[DAG_KEY_MAX];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_MAP, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
   if (!klen) return APL_OK;
@@ -1562,7 +1592,7 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   uint8_t extra = (uint8_t)(rprim_code(rprim) | (forward ? 8 : 0) |
                             (use_vec ? 16 : 0) | (allow_fma ? 32 : 0) |
                             (fuse_fma ? 64 : 0));
-  uint8_t key[96];
+  uint8_t key[DAG_KEY_MAX];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_REDUCE, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
   if (!klen) return APL_OK;
@@ -1799,7 +1829,7 @@ static AplStatus run_jit_scan(AplCtx *ctx, uint8_t sprim, const AplDag *d,
                 d->leaves[0].arr.contiguous &&
                 ((d->leaves[0].elem == APL_F64) == (out_elem == APL_F64)) &&
                 d->count >= 8 && (out_elem != APL_F64 || !ctx->strict_fp_fold));
-  uint8_t key[96];
+  uint8_t key[DAG_KEY_MAX];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_SCAN,
                                 (uint8_t)(sprim | (vec_scan ? 128 : tree4 ? 64 : 0)),
                                 out_elem, ctx->fast_math, d, root_id, -1);
@@ -1998,7 +2028,7 @@ static AplStatus run_jit_compress(AplCtx *ctx, const AplDag *d, int mask_id,
       use_vec = true;
   }
 
-  uint8_t key[96];
+  uint8_t key[DAG_KEY_MAX];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_COMPRESS, use_vec ? 1 : 0, out_elem,
                                 ctx->fast_math, d, mask_id, val_id);
   if (!klen) return APL_OK;
@@ -2780,7 +2810,7 @@ static AplStatus run_jit_rank_red2d_dag(AplCtx *ctx, uint8_t rprim, const AplDag
   bool fuse_fma = allow_fma && rprim == APL_P_ADD && root_mul;
   uint8_t extra = (uint8_t)(rprim_code(rprim) | (allow_fma ? 32 : 0) |
                             (fuse_fma ? 64 : 0));
-  uint8_t key[96];
+  uint8_t key[DAG_KEY_MAX];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_RANK_RED2D_DAG, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
   if (!klen) return APL_OK;

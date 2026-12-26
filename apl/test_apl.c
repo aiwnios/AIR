@@ -309,8 +309,35 @@ static void test_f64_magnitude_cache(void) {
   apl_ctx_dispose(&ctx);
 }
 
+/* Keep the same topology prefix and node count but change the last unary
+ * primitive. The old 96-byte serializer silently omitted this node. */
+static void test_complete_dag_key(void) {
+  AplCtx ref, jit;
+  apl_ctx_init(&ref); apl_ctx_init(&jit);
+  ref.use_jit = ref.use_idioms = jit.use_idioms = false;
+  jit.force_jit = true;
+  must_exec(&ref, "V←⍳256"); must_exec(&jit, "V←⍳256");
+  char expr[128];
+  size_t n = 0;
+  expr[n++] = '+'; expr[n++] = '(';
+  for (int i = 0; i < 22; i++) { expr[n++] = '-'; expr[n++] = '('; }
+  expr[n++] = 'V';
+  for (int i = 0; i < 23; i++) expr[n++] = ')';
+  expr[n] = 0;
+  diff_check(&ref, &jit, expr, true);
+  expr[0] = '-';
+  diff_check(&ref, &jit, expr, true);
+  uint64_t compiled = jit.stats.jit_compiles, hits = jit.stats.jit_cache_hits;
+  expr[0] = '+';
+  diff_check(&ref, &jit, expr, true);
+  assert(compiled == 2 && jit.stats.jit_compiles == compiled);
+  assert(jit.stats.jit_cache_hits == hits + 1);
+  apl_ctx_dispose(&jit); apl_ctx_dispose(&ref);
+}
+
 int main(int argc, char **argv) {
   test_f64_magnitude_cache();
+  test_complete_dag_key();
   AplCtx ref, jit;
   apl_ctx_init(&ref);
   apl_ctx_init(&jit);

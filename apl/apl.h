@@ -255,7 +255,9 @@ typedef struct {
 typedef struct {
   uint64_t key_hash;
   uint32_t key_len;
-  uint8_t key_bytes[96]; /* canonical structural key (never includes extents) */
+  /* Common keys stay inline. Only unusually large fused DAGs own a suffix-
+   * inclusive heap key; key_len selects the active member. */
+  union { uint8_t key_bytes[96]; uint8_t *long_key; };
   void *code_rx;
   size_t code_size;
   AirTierEntry *tier_entry; /* non-NULL when compiled through AIR's T0/T1/T2 JIT */
