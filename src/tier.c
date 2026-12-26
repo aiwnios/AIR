@@ -432,21 +432,24 @@ static int tier_emit_stub_s390x(uint8_t *dst, size_t max_len, AirTierEntry *te) 
 static int tier_emit_prefix_x64(uint8_t *dst, size_t prefix_off, size_t max_len,
                                 size_t slow_off, int32_t *counter_ptr) {
   X64Stream s = {.bytes = dst + prefix_off, .cap = (unsigned)max_len};
-  /* Clamp negative values just like the RISC/s390x prefixes: if the counter is
-   * already <= 0, skip the decrement so concurrent callers while compiling
-   * cannot wrap INT32_MIN back to positive. */
+  /* Clamp-safe register countdown: sign-extend *counter_ptr into r10,
+   * decrement in register, skip the store if already < 0 (jl slow) so
+   * concurrent callers while compiling can never underflow INT32_MIN, store
+   * the decremented count (including 0 on the triggering call; MOV preserves
+   * flags), and branch to slowpath on == 0 (je slow). */
   x64_imm(&s, 11, (uint64_t)(uintptr_t)counter_ptr);
-  x64_alu_mem_imm32(&s, 7 /* cmp */, 11, 0, 0, 4);
-  unsigned jle_pre = x64_jcc_rel32(&s, 0xe /* jle */);
-  x64_alu_mem_imm32(&s, 5 /* sub */, 11, 0, 1, 4);
-  unsigned jle_post = x64_jcc_rel32(&s, 0xe /* jle */);
+  x64_load_mem(&s, 10, 11, 0, 4, 1);
+  x64_alu_imm32(&s, 5 /* sub */, 10, 1);
+  unsigned jl_slow = x64_jcc_rel32(&s, 0xc /* jl */);
+  x64_store_mem(&s, 11, 0, 10, 4);
+  unsigned je_slow = x64_jcc_rel32(&s, 0x4 /* je */);
   if (s.failed || s.len > max_len) return 0;
-  int64_t d1 = (int64_t)slow_off - (int64_t)(prefix_off + jle_pre + 4);
-  int64_t d2 = (int64_t)slow_off - (int64_t)(prefix_off + jle_post + 4);
+  int64_t d1 = (int64_t)slow_off - (int64_t)(prefix_off + jl_slow + 4);
+  int64_t d2 = (int64_t)slow_off - (int64_t)(prefix_off + je_slow + 4);
   if (d1 < INT32_MIN || d1 > INT32_MAX || d2 < INT32_MIN || d2 > INT32_MAX)
     return 0;
-  tier_write_le32(dst + prefix_off + jle_pre, (int32_t)d1);
-  tier_write_le32(dst + prefix_off + jle_post, (int32_t)d2);
+  tier_write_le32(dst + prefix_off + jl_slow, (int32_t)d1);
+  tier_write_le32(dst + prefix_off + je_slow, (int32_t)d2);
   while (s.len < max_len) x64_nop(&s);
   return !s.failed;
 }
@@ -2040,11 +2043,11 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
     }
   }
 
-  if (ok && te->enable_live_pgo >= 0 && !pre_stats.vectorized_loops && f.nb > 0) {
+  if (ok && te->enable_live_pgo >= 0 && !pre_stats.vectorized_loops && f.nb > 1) {
     ctrs = (uint64_t *)calloc(f.nb, sizeof *ctrs);
     if (ctrs) {
       unsigned used = 0;
-      if (air_pgo_instrument_direct(&f, ctrs, f.nb, &used) && used == f.nb) {
+      if (air_pgo_instrument_direct_relaxed(&f, ctrs, f.nb, &used) && used == f.nb) {
         ctrs_nb = f.nb;
       } else {
         free(ctrs);

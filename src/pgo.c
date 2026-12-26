@@ -1086,10 +1086,10 @@ static int pgo_instrument_cb(AirFunction *f,
                              unsigned (*emit_counter_ptr)(void *ctx, AirFunction *f,
                                                           unsigned block_idx),
                              void *ctx, AirAllocation *alloc,
-                             AirOptimizerScratch *scratch) {
+                             AirOptimizerScratch *scratch, int atomic) {
   if (!f || !f->block || !f->nb || !emit_counter_ptr) return 0;
   if (!f->skip_verify && !air_valid(f)) return 0;
-  if (f->nv > AIR_MAX_VALUES || f->nb > (AIR_MAX_VALUES - f->nv) / 5u)
+  if (f->nv > AIR_MAX_VALUES || f->nb > (AIR_MAX_VALUES - f->nv) / 6u)
     return 0;
 
   unsigned old_nv = f->nv;
@@ -1159,16 +1159,28 @@ static int pgo_instrument_cb(AirFunction *f,
     int line = ob->line;
     unsigned v_one = air_pgo_emit_value(&out, (AirValue){
         .op = AIR_IMM, .type = AIR_U64, .imm = 1u, .line = line});
-    AirValue rmw;
-    /* One atomic add per block entry: plain LOAD/ADD/STORE races when several
-     * threads execute the same instrumented function and silently loses
-     * counts. AIR_ATOMIC_RMW is portable across every AIR backend. */
-    if (v_one == UINT32_MAX ||
-        !air_rmw_value(AIR_U64, v_ptr, v_one,
-                       (AirRmw){.op = AIR_RMW_ADD, .bytes = 8,
-                                .signed_old = false}, &rmw) ||
-        air_pgo_emit_value(&out, rmw) == UINT32_MAX)
-      goto fail;
+    if (v_one == UINT32_MAX) goto fail;
+    if (atomic) {
+      AirValue rmw;
+      /* Exact atomic add for AOT multi-threaded training sessions. */
+      if (!air_rmw_value(AIR_U64, v_ptr, v_one,
+                         (AirRmw){.op = AIR_RMW_ADD, .bytes = 8,
+                                  .signed_old = false}, &rmw) ||
+          air_pgo_emit_value(&out, rmw) == UINT32_MAX)
+        goto fail;
+    } else {
+      /* Fast non-atomic increment for Tier-1 JIT live-PGO heuristic counters:
+       * avoids a ~20-cycle LOCK/barrier stall on every basic block entry. */
+      unsigned v_cur = air_pgo_emit_value(&out, (AirValue){
+          .op = AIR_LOAD, .type = AIR_U64, .a = v_ptr, .aux = 8, .line = line});
+      unsigned v_inc = v_cur == UINT32_MAX ? UINT32_MAX : air_pgo_emit_value(&out, (AirValue){
+          .op = AIR_ADD, .type = AIR_U64, .a = v_cur, .b = v_one, .line = line});
+      if (v_inc == UINT32_MAX ||
+          air_pgo_emit_value(&out, (AirValue){
+              .op = AIR_STORE, .type = AIR_U64, .a = v_ptr, .b = v_inc,
+              .aux = 8, .line = line}) == UINT32_MAX)
+        goto fail;
+    }
 
     for (; i < old_end; i++) {
       AirValue v = f->v[i];
@@ -1230,7 +1242,7 @@ int air_pgo_instrument_cb(AirFunction *f,
                           unsigned (*emit_counter_ptr)(void *ctx, AirFunction *f,
                                                        unsigned block_idx),
                           void *ctx) {
-  return pgo_instrument_cb(f, emit_counter_ptr, ctx, NULL, NULL);
+  return pgo_instrument_cb(f, emit_counter_ptr, ctx, NULL, NULL, 1);
 }
 
 typedef struct {
@@ -1256,7 +1268,18 @@ int air_pgo_instrument_direct(AirFunction *f, uint64_t *counters,
   if (used_out) *used_out = 0;
   if (!f || !counters || !f->nb || f->nb > max_counters) return 0;
   AirPgoDirectCtx dc = {.counters = counters, .max_counters = max_counters};
-  if (!air_pgo_instrument_cb(f, pgo_emit_direct_ptr, &dc))
+  if (!pgo_instrument_cb(f, pgo_emit_direct_ptr, &dc, NULL, NULL, 1))
+    return 0;
+  if (used_out) *used_out = f->nb;
+  return 1;
+}
+
+int air_pgo_instrument_direct_relaxed(AirFunction *f, uint64_t *counters,
+                                      unsigned max_counters, unsigned *used_out) {
+  if (used_out) *used_out = 0;
+  if (!f || !counters || !f->nb || f->nb > max_counters) return 0;
+  AirPgoDirectCtx dc = {.counters = counters, .max_counters = max_counters};
+  if (!pgo_instrument_cb(f, pgo_emit_direct_ptr, &dc, NULL, NULL, 0))
     return 0;
   if (used_out) *used_out = f->nb;
   return 1;
@@ -1865,11 +1888,11 @@ int air_pgo_instrument_fn(
 
   int inst_ok = 0;
   if (emit_counter_ptr) {
-    inst_ok = pgo_instrument_cb(f, emit_counter_ptr, ctx, alloc, opt_scratch);
+    inst_ok = pgo_instrument_cb(f, emit_counter_ptr, ctx, alloc, opt_scratch, 1);
   } else if (data_idx >= 0) {
     AirPgoCounterPtrCtx pctx = {.data_idx = data_idx};
     inst_ok = pgo_instrument_cb(f, air_pgo_emit_counter_ptr, &pctx,
-                              alloc, opt_scratch);
+                              alloc, opt_scratch, 1);
   }
   pgo_map_finish(map, base_idx, nb, inst_ok);
   return inst_ok;

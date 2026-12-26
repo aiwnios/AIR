@@ -186,6 +186,10 @@ int air_pgo_instrument_cb(AirFunction *f,
  * increments for b = 0..f->nb-1 (requires f->nb <= max_counters). */
 int air_pgo_instrument_direct(AirFunction *f, uint64_t *counters,
                               unsigned max_counters, unsigned *used_out);
+/* Non-atomic variant for Tier-1 JIT live-PGO heuristic counters: avoids
+ * per-block LOCK/barrier stalls while preserving single-thread exactness. */
+int air_pgo_instrument_direct_relaxed(AirFunction *f, uint64_t *counters,
+                                      unsigned max_counters, unsigned *used_out);
 
 /* ---- AOT block-map, counter-session & LE serialization ---- */
 
