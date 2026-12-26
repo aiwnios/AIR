@@ -315,6 +315,131 @@ done:
   return ok;
 }
 
+/* A separate, bounded post-coloring pass. A spill remains authoritative
+ * everywhere; reload once on a dedicated preheader edge and use an existing
+ * callee-saved color only where it was unused by *all* assigned SSA ranges.
+ * Do not change phi-edge reads, merge homes, add a saved register, or borrow
+ * across an irreducible/multi-entry loop. The original memory home is never
+ * overwritten by the loan. */
+static void x64_cross_loop_loan(X64CrossRanges *r, AirCross *x, AirCrossLower *l) {
+  const char *enabled = getenv("AIR_CROSS_SSA_LOOP_LOANS");
+  if (!enabled || strcmp(enabled, "1")) return;
+  const AirFunction *f = x->f;
+  AirFlow *g = &x->graph;
+  X64GGraph *gr = &r->gr;
+  unsigned n = g->n, size = x->max_id + 1;
+  if (n > 512 || !n || !l->borders || f->nv > 32768) return;
+  unsigned *busy = calloc(n, sizeof *busy);
+  uint8_t *flags = calloc((size_t)2*n + (size_t)size, 1);
+  if (!busy || !flags) { free(busy); free(flags); return; }
+  uint8_t *member = flags, *best = flags + n, *at_pre = best + n;
+  unsigned b = 0, colors = 0, best_score = 0, best_id = 0, best_home = 0, best_pre = 0;
+  /* Index existing handles once; selecting a typed color must not rescan
+   * every lowered location for each candidate value. */
+  unsigned typed_colors[2] = {0, 0}, handles[2][16] = {{0}};
+  for (unsigned j = 0; j < l->nlocations; ++j) {
+    int reg = l->regs[j];
+    AirType type = l->locations[j].type;
+    if (reg < 0 || reg >= 16 || (type != AIR_U64 && type != AIR_I64)) continue;
+    unsigned t = type == AIR_I64;
+    colors |= 1u << reg;
+    typed_colors[t] |= 1u << reg;
+    if (!handles[t][reg]) handles[t][reg] = j+1;
+  }
+  for (unsigned i = 0; i < gr->nsegs; ++i) {
+    X64GSeg seg = gr->segs[i];
+    while (b + 1 < n && seg.start >= f->block[b+1].start + 2*(b+1)) ++b;
+    X64GNode *node = gr->g.n + x64g_root(&gr->g, seg.node);
+    if (!node->cls && node->color >= 0) busy[b] |= 1u << node->color;
+  }
+  unsigned budget = 8 * (f->nv + n + g->off[n]), attempts = 0, free_loops = 0, spills_at_pre = 0, eligible = 0;
+  for (unsigned h = 1; h < n && attempts < 24 && budget; ++h) {
+    unsigned count, pre;
+    if (!air_flow_loop(g, h, &budget, &count, &pre) || pre == AIR_FLOW_NONE ||
+        count > 128 || g->off[pre+1] - g->off[pre] != 1 || g->to[g->off[pre]] != h)
+      continue;
+    ++attempts;
+    memset(member, 0, n);
+    unsigned available = colors & ~busy[pre];
+    for (unsigned k = 0; k < count; ++k) {
+      b = g->queue[k]; member[b] = 1; available &= ~busy[b];
+      if (!air_flow_dominates(g, h, b)) available = 0;
+    }
+    if (member[pre]) continue;
+    /* A dominated natural body may still have an unusual incoming edge.
+     * Enforce one real region entry; appended split blocks are covered by
+     * the lowerer's boundary-mask propagation. */
+    for (unsigned k = 0; k < count && available; ++k) {
+      b = g->queue[k];
+      if (!air_flow_charge(&budget, g->roff[b+1] - g->roff[b])) {
+        budget = 0; available = 0; break;
+      }
+      for (unsigned j = g->roff[b]; j < g->roff[b+1]; ++j)
+        if (!member[g->from[j]] && !(b == h && g->from[j] == pre)) { available = 0; break; }
+    }
+    if (!available || !air_flow_charge(&budget, gr->nsegs + size)) continue;
+    ++free_loops;
+    memset(at_pre, 0, size);
+    unsigned out = f->block[pre].end + 2*pre + 2;
+    for (unsigned i = 0; i < gr->nsegs; ++i) {
+      X64GSeg seg = gr->segs[i];
+      if (seg.end == out && seg.start >= f->block[pre].start + 2*pre)
+        at_pre[gr->g.n[seg.node].id] = 1;
+    }
+    for (unsigned id = 1; id < size; ++id) {
+      const AirCrossValue *d = x->value + id;
+      if (!at_pre[id] || d->root != id || !d->home ||
+          d->home > l->nlocations || l->regs[d->home-1] >= 0 ||
+          (d->type != AIR_U64 && d->type != AIR_I64) || member[d->block] ||
+          !air_flow_dominates(g, d->block, pre)) continue;
+      ++spills_at_pre;
+      unsigned score = 0, hot = 0, sole = 0;
+      for (unsigned j = r->first[id]; j; j = r->uses[j].next) {
+        if (!air_flow_charge(&budget, 1)) { budget = 0; break; }
+        unsigned use = r->uses[j].block;
+        /* Phi transfers intentionally continue reading the original spill.
+         * Count only ordinary reads that lowering actually replaces. */
+        if (!member[use] || r->uses[j].end == f->block[use].end + 2*use + 2) continue;
+        ++score; sole = use;
+      }
+      /* One load site can still be worthwhile when it is on every
+       * backedge path. Only check this for a sole use, and charge all
+       * predecessors including duplicate switch edges. */
+      if (score == 1 && air_flow_charge(&budget, g->roff[h+1] - g->roff[h])) {
+        hot = 1;
+        for (unsigned e = g->roff[h]; e < g->roff[h+1]; ++e)
+          if (member[g->from[e]] && !air_flow_dominates(g, sole, g->from[e])) { hot = 0; break; }
+      }
+      if (score && (score >= 2 || hot) && budget) ++eligible;
+      if (!score || (score < 2 && !hot) || score <= best_score || !budget) continue;
+      unsigned t = d->type == AIR_I64, picks = available & typed_colors[t];
+      if (!picks) continue;
+      if (!air_flow_charge(&budget, n)) { budget = 0; break; }
+      unsigned reg = (unsigned)__builtin_ctz(picks);
+      best_score = score; best_id = id; best_home = handles[t][reg]; best_pre = pre;
+      memcpy(best, member, n);
+    }
+  }
+  if (getenv("AIR_CROSS_SSA_TRACE"))
+    fprintf(stderr, "cross-loop-census blocks=%u loops=%u free=%u spills=%u eligible=%u\n", n, attempts, free_loops, spills_at_pre, eligible);
+  if (best_id) {
+    l->loan_members = malloc(n);
+    if (l->loan_members) {
+      memcpy(l->loan_members, best, n);
+      l->loan_id = best_id; l->loan_home = best_home; l->loan_pre = best_pre;
+      unsigned bit = 1u << l->regs[best_home-1];
+      l->borders[n + best_pre] |= bit;
+      for (b = 0; b < n; ++b) if (best[b]) {
+        l->borders[b] |= bit;
+        l->borders[n+b] |= bit;
+      }
+      if (getenv("AIR_CROSS_SSA_TRACE"))
+        fprintf(stderr, "cross-loop-loan value=%u reg=%d pre=%u reads=%u\n", best_id, l->regs[best_home-1], best_pre, best_score);
+    }
+  }
+  free(busy); free(flags);
+}
+
 static int x64_cross_plan(AirCross *x, AirCrossLower *l) {
   X64CrossRanges r = {0};
   X64GGraph *gr = &r.gr;
@@ -359,6 +484,7 @@ static int x64_cross_plan(AirCross *x, AirCrossLower *l) {
     if (r.first[id] && !x64_cross_range(&r, x, id, &capacity))
       goto done;
   ok = x64_cross_color(gr, x, l);
+  if (ok) x64_cross_loop_loan(&r, x, l);
 done:
   free(r.first);
   free(r.uses);

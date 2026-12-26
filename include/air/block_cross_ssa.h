@@ -667,6 +667,10 @@ typedef struct {
   unsigned nlocations;
   /* Physical liveness at original boundaries and after edge insertion. */
   unsigned *borders, *live_out;
+  /* Optional immutable spill reload loan, using an already allocated
+   * physical handle. Only ordinary reads in certified loop members use it. */
+  unsigned loan_id, loan_home, loan_pre, loan_read;
+  uint8_t *loan_members;
 } AirCrossLower;
 static inline void air_cross_dispose(AirCrossLower *l) {
   AirFunction *o = &l->out;
@@ -679,6 +683,7 @@ static inline void air_cross_dispose(AirCrossLower *l) {
   free(o->switch_cases);
   free(l->borders);
   free(l->live_out);
+  free(l->loan_members);
   free(l->regs);
   free(l->locations);
   free(l->map);
@@ -759,7 +764,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   const AirFunction *f = x->f;
   AirFlow *g = &x->graph;
   unsigned m = f->nv, n = g->n, edges = g->off[n], nb = n, ns = 0, nc = 0;
-  unsigned bound = 2 * m + 4 * x->ni;
+  unsigned bound = 2 * m + 4 * x->ni + (l->loan_id ? 2 : 0);
   /* Many aliases vanish. Only actual emitted size is an AIR limit. */
   if (bound > AIR_MAX_VALUES)
     bound = AIR_MAX_VALUES;
@@ -891,7 +896,10 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       if (!x->live[i + 1] || (d->phi && !(x->live[i + 1] & AIR_CROSS_USE)))
         continue;
       if (id != i + 1 || d->phi) {
-        map[i] = d->block == b && !d->phi ? map[id - 1] : air_cross_read(l, id);
+        if (l->loan_id == id && l->loan_members && l->loan_members[b])
+          map[i] = air_cross_emit(l, (AirValue){.op = AIR_VGET, .type = d->type, .imm = l->loan_home - 1});
+        else
+          map[i] = d->block == b && !d->phi ? map[id - 1] : air_cross_read(l, id);
         continue;
       }
       int ar = air_arity(v.op);
@@ -911,6 +919,12 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
     if (air_exit_has_value(bb->exit))
       bb->result = map[old->result];
     unsigned first = g->off[b], end = g->off[b + 1];
+    if (l->loan_id && b == l->loan_pre) {
+      AirCrossValue *d = x->value + l->loan_id;
+      unsigned value = air_cross_read(l, l->loan_id);
+      l->loan_read = value + 1;
+      air_cross_emit(l, (AirValue){.op = AIR_VSET, .type = d->type, .a = value, .imm = l->loan_home - 1});
+    }
     if (g->reachable[b] && end - first == 1)
       air_cross_copies(l, first, ordinal[first]);
     bb->end = o->nv;

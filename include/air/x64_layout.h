@@ -415,7 +415,7 @@ enum { X64_MULTI_ADDRESS_LIMIT = 64 };
 
 typedef struct {
   unsigned *out, *tree, n, palette[2];
-  unsigned local, segmented, frames, vars, simd;
+  unsigned local, segmented, frames, vars, simd, loan_read;
 } X64Holes;
 
 typedef struct {
@@ -2298,6 +2298,31 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     if (slots > a->slots) a->slots = slots;
   }
   } /* !global_alloc */
+
+  /* A loan's preheader read is the sole input of the immediately following
+   * write to an already-saved register certified free at both instructions.
+   * Bind the load directly into that home, not a local temp followed by MOV. */
+  if (holes && holes->loan_read && holes->loan_read < f->nv) {
+    unsigned i = holes->loan_read - 1;
+    const AirValue *v = f->v + i, *set = v + 1;
+    unsigned ns = a->seg_off ? a->seg_off[i+1] - a->seg_off[i] : 0;
+    if (v->op == AIR_VGET && set->op == AIR_VSET && set->a == i &&
+        a->last[i] == i+2 && v->imm < nassigned && set->imm < nassigned &&
+        a->var_reg[v->imm] < 0 && a->var_reg[set->imm] >= 0 &&
+        v->type == f->vars[set->imm].type && !air_is_xmm_type(v->type) &&
+        ns <= 1 && a->spill[i] >= -1) {
+      int reg = a->var_reg[set->imm];
+      a->reg[i] = reg; a->spill[i] = -1;
+      if (ns) {
+        AirSegment *s = &a->segments[a->seg_off[i]];
+        s->reg = reg; s->spill = -1;
+      }
+      if (getenv("AIR_CROSS_SSA_TRACE"))
+        fprintf(stderr, "cross-loop-bind value=%u reg=%d segments=%u\n", i, reg, ns);
+    } else if (getenv("AIR_CROSS_SSA_TRACE")) {
+      fprintf(stderr, "cross-loop-bind declined value=%u last=%u ops=%u/%u segments=%u\n", i, a->last[i], (unsigned)v->op, (unsigned)set->op, ns);
+    }
+  }
 
   /* 5. Compute outgoing call stack-argument space & final stack frame layout. */
   unsigned max_stack_args = 0;
