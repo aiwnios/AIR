@@ -193,6 +193,11 @@ with tempfile.TemporaryDirectory() as work:
                         assert not re.search(r'\bv?mov\w*\s+[XYZ]MMWORD PTR', body), body
                         assert re.search(r'\bv?pshufd\s+.*0x4e', body), body
                         assert re.search(r'\bv?movq\s+r\w+,xmm', body), body
+                        if reg != 'xmm':
+                            op = 'vpxorq?' if name == 'xors' else 'vpadd[qd]'
+                            assert re.search(r'\b' + op + r'\s+[^\n]+,[YZ]MMWORD PTR', body), body
+                        else:
+                            assert not re.search(r'\b(?:padd[qd]|pxor)\s+[^\n]+,XMMWORD PTR', body), body
                         if reg == 'zmm':
                             assert body.count('vshufi32x4') == 2, body
                         elif reg == 'ymm':

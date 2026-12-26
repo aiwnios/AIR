@@ -415,7 +415,7 @@ enum { X64_MULTI_ADDRESS_LIMIT = 64 };
 
 typedef struct {
   unsigned *out, *tree, n, palette[2];
-  unsigned local, segmented, frames, vars;
+  unsigned local, segmented, frames, vars, simd;
 } X64Holes;
 
 typedef struct {
@@ -2732,7 +2732,11 @@ static inline void x64_reduce(X64Stream *s, unsigned vb, unsigned src, unsigned 
     }
   }
   x64_movq_f2i(s, dst, t, vb > 16);
-  if (is_xor && width < 8) x64_zext(s, dst, dst, width);
+  /* Sign extension distributes over XOR, so extend just the final lane. */
+  if (is_xor && width < 8) {
+    if (air_int_signed(elem)) x64_sext(s, dst, dst, width);
+    else x64_zext(s, dst, dst, width);
+  }
 }
 
 /* Home changes scheduled for one value position: saves run before reloads. */
@@ -3968,6 +3972,24 @@ static inline int x64_is_zero_emit_node(const AirFunction *f,
          sp == X64_INDEX_ADDRESS || sp == X64_STRUCT_ADDRESS;
 }
 
+/* Absorb an unaligned, full-width RHS load into the very next lane op.
+ * Its only possible use is that RHS. Both the base and LHS are already in
+ * registers and no segment move may intervene. SSE2 memory ALU needs alignment. */
+static inline int x64_vec_mem_rhs(const AirFunction *f, const AirAllocation *a,
+                                  const AirBlock *b, unsigned i) {
+  const AirValue *m = f->v + i;
+  unsigned w = m->vec_bytes;
+  if (m->op != AIR_V128_LOAD || i + 1 >= b->end || m->aux || a->last[i] != i + 2 ||
+      !((w == 32 && (f->target_features & AIR_FEATURE_AVX2)) ||
+        (w == 64 && (f->target_features & AIR_FEATURE_AVX512F)))) return 0;
+  const AirValue *v = m + 1;
+  return v->op == AIR_V128_LANE_RR && v->b == i && v->a != i &&
+         v->vec_bytes == w && (v->imm == 4 || v->imm == 8) &&
+         (v->aux == AIR_LANE_ADD || v->aux == AIR_LANE_XOR) &&
+         !x64_is_zero_emit_node(f, a, i + 1) && !x64_has_seg_move_at(f, a, i + 1) &&
+         x64_reg_at(a, m->a, i) >= 0 && x64_reg_at(a, v->a, i + 1) >= 0;
+}
+
 /* Fold an immediately preceding (modulo zero-emit folded address/imm nodes)
  * single-use integer AIR_LOAD into an x86-64 register-memory ALU or CMP
  * instruction (OMR-style memory operand formation). Preserves exact fault
@@ -4373,7 +4395,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     /* Adjacent indexed accesses can share a materialized literal base.
      * Track the emitted offset, not IR adjacency: dead address nodes emit
      * nothing, but any intervening instruction invalidates the scratch. */
-    unsigned base_end = UINT_MAX;
+    unsigned base_end = UINT_MAX, vec_mem_at = UINT_MAX, vec_base = 0;
     uint64_t base_literal = 0;
     X64StoreLiteral store_literal = {.end=UINT_MAX};
     for (unsigned i = b->start; i < b->end; i++) {
@@ -6010,6 +6032,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_V128_LOAD: {
+        if (L->holes && L->holes->simd && x64_vec_mem_rhs(f, a, b, i)) {
+          vec_mem_at = i + 1;
+          vec_base = (unsigned)x64_reg_at(a, v->a, i);
+          break;
+        }
         unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
         unsigned addr=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
         unsigned vb=air_val_vec_bytes(v);
@@ -6044,6 +6071,20 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_V128_LANE_RR: {
         unsigned vb = air_val_vec_bytes(v);
+        if (i == vec_mem_at) {
+          unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
+          unsigned lhs = (unsigned)x64_reg_at(a, v->a, i);
+          unsigned op = v->aux == AIR_LANE_XOR ? 0xef : v->imm == 8 ? 0xd4 : 0xfe;
+          if (vb == 32) {
+            x64_ymm_op_mem(s, dst, lhs, vec_base, 1, op);
+          } else {
+            x64_evex512(s, dst, lhs, vec_base, 1, 1, op != 0xfe);
+            x64_put(s, op, 1);
+            x64_evex_mem_disp(s, dst, vec_base, 0);
+          }
+          x64_store_result_vec(s, a, L, i, vb, dst);
+          break;
+        }
         if (vb == 64u) {
           /* Pure AVX-512F EVEX.512 register-SSA lane op (zmm0..zmm15).
            * Uses vpandq/vporq/vpxorq/vpandnq (AVX-512F) rather than vandpd (AVX-512DQ). */

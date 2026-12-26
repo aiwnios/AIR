@@ -36,6 +36,8 @@ scalar traces still report functions with a CIR source table.
   XOR in registers on SSE2, AVX2 and AVX-512F. The
   [project reduction follow-up](air-cross-reductions.md) covers the exact
   promotion, extension, access width and instruction-selection rules.
+  [Portable folds and vector load selection](air-cross-svec.md) covers
+  typed SVEC inputs and adjacent integer memory operands.
   Pressure and calls can still require real spills.
 * Unproven graphs keep their existing recipes. Examples include signed
   widening reductions, paired memory RMW, mixed memory consumers, masks, and
