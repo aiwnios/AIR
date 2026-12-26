@@ -188,6 +188,7 @@ typedef struct {
   unsigned sp, fp, link, t0, t1, t2, t3, tmp, int_ret, fp_ret;
   unsigned spill, vars, pins, args, frame, saved, pin_addrs, pin_calls, va, size;
   unsigned nframe_regs, rv_ssa_saved_mask;
+  int cross; /* Private, edge-lowered AArch64 SSA trial. */
   unsigned nhomed_args;
   uint32_t arg_live_mask;
   uint32_t var_gpr_mask, var_fpr_mask;
@@ -551,6 +552,26 @@ static inline int risc_is_fp_bank(int rv, AirType t) {
   return t == AIR_F64 || risc_is_vec_type(rv, t);
 }
 
+/* Check SSA assignments before releasing the edge-lowered graph. X and W
+ * share a color. D and Q share a color, but no full Q survives a call. */
+static int arm_cross_colors_ok(const RiscLayout *l, const uint64_t *interf,
+                               const uint64_t *crosses_call, unsigned nw) {
+  const AirFunction *f = l->f;
+  for (unsigned i = 0; i < f->nvars; ++i) {
+    int reg = l->a->var_reg[i];
+    if (reg < 0) continue;
+    int fp = risc_is_fp_bank(0, f->vars[i].type);
+    uint32_t saved = fp ? l->var_cs_fpr_mask : l->var_cs_gpr_mask;
+    if (reg >= 32 || (f->vars[i].type == AIR_SVEC && (saved & (1u << reg)))) return 0;
+    if ((crosses_call[i >> 6] & (UINT64_C(1) << (i & 63))) && !(saved & (1u << reg)))
+      return 0;
+    for (unsigned j = 0; j < i; ++j)
+      if (reg == l->a->var_reg[j] && fp == risc_is_fp_bank(0, f->vars[j].type) &&
+          (interf[i * nw + (j >> 6)] & (UINT64_C(1) << (j & 63)))) return 0;
+  }
+  return 1;
+}
+
 /* Assign hot AirVars to leaf caller-saved regs (zero save/restore) or
  * callee-saved GPRs/FPRs (safe across calls). Keeps x28 (ARM64 TLS) and x18
  * untouched, and excludes all ABI arg/return/scratch/SSA-pool registers.
@@ -630,7 +651,7 @@ static int risc_promote_vars(RiscLayout *l) {
       else frame_gpr_used |= 1u << l->frame_regs[i].reg;
     }
     int leaf_free = (f->ncalls == 0 && !f->is_vararg && !f->npins);
-    if (leaf_free) {
+    if (leaf_free || l->cross) {
       RiscArgs used = {0};
       for (unsigned i = 0; i < f->argc; i++)
         risc_arg(&l->abi, l->s->rv, &used, f->param_f64[i]);
@@ -642,6 +663,17 @@ static int risc_promote_vars(RiscLayout *l) {
         unsigned fstart = used.fi < 1 ? 1u : used.fi;
         for (unsigned r = fstart; r <= 7; r++) leaf_fpr[nleaf_fpr++] = 10u + r;
       } else {
+        /* In a cross trial, exclude the union of incoming and outgoing
+         * argument registers. This also covers indirect calls and copies
+         * during argument setup before the actual BL/BLR clobber. */
+        for (unsigned c = 0; l->cross && c < f->ncalls; ++c) {
+          const AirCall *call = f->calls + c;
+          RiscArgs args = {0};
+          for (unsigned j = 0; j < call->nargs; ++j)
+            risc_arg(&l->abi, 0, &args, f->call_args[call->arg_start + j].is_f64);
+          if (used.gi < args.gi) used.gi = args.gi;
+          if (used.fi < args.fi) used.fi = args.fi;
+        }
         /* x1..x7 unused by args/ret; d24..d27, d31 + unused d1..d7 (d30 is MEMCMP). */
         unsigned gstart = used.gi < 1 ? 1u : used.gi;
         for (unsigned r = gstart; r <= 7; r++) leaf_gpr[nleaf_gpr++] = r;
@@ -767,6 +799,10 @@ static int risc_promote_vars(RiscLayout *l) {
             }
           }
         }
+        if (l->cross && changed) {
+          free(gen); free(kill); free(live_in); free(live_out); free(interf);
+          goto graph_failed;
+        }
         /* Build pairwise interference and call-crossing bitsets. */
         for (unsigned k = 0; k < f->nb; k++) {
           const AirBlock *b = &f->block[k];
@@ -814,6 +850,8 @@ static int risc_promote_vars(RiscLayout *l) {
       }
     }
 
+    /* Never silently downgrade an SSA allocation on graph OOM. */
+    if (l->cross && !use_graph) goto graph_failed;
     unsigned ig = 0, ifp = 0, icg = 0, icf = 0;
     /* Greedy descending-weight assignment (graph-colored when use_graph=1). */
     for (unsigned step = 0; step < f->nvars; step++) {
@@ -853,7 +891,7 @@ static int risc_promote_vars(RiscLayout *l) {
               forbidden |= 1u << (unsigned)a->var_reg[nb];
           }
         }
-        int xcall = !leaf_free || ((crosses_call[best >> 6] & (1ULL << (best & 63))) != 0);
+        int xcall = (!leaf_free && !l->cross) || ((crosses_call[best >> 6] & (1ULL << (best & 63))) != 0);
         int chosen = -1, chosen_cs = 0;
         if (is_fp) {
           if (!xcall) {
@@ -948,7 +986,9 @@ static int risc_promote_vars(RiscLayout *l) {
         }
       }
     }
+    int valid = !l->cross || arm_cross_colors_ok(l, interf, crosses_call, nw);
     free(interf);
+    if (!valid) goto graph_failed;
   }
   for (unsigned v = 0; v < f->nvars; v++) {
     if (w[v] && a->var_reg[v] < 0) {
@@ -965,6 +1005,11 @@ static int risc_promote_vars(RiscLayout *l) {
   if (w != wstack) free(w);
   if (uses != ustack) free(uses);
   return 1;
+graph_failed:
+  if (in_loop != in_loop_stack) free(in_loop);
+  if (w != wstack) free(w);
+  if (uses != ustack) free(uses);
+  return 0;
 }
 
 static int risc_vget_can_alias(const RiscLayout *l, const AirBlock *b, unsigned id) {
@@ -1046,7 +1091,11 @@ static void risc_coalesce_vset_block(const RiscLayout *l, const AirBlock *b) {
     if (a->spill[prod] < -1) continue; /* fused/folded */
     int vfp = risc_is_fp_bank(l->s->rv, f->vars[sv->imm].type);
     int vvec = risc_is_vec_type(l->s->rv, f->vars[sv->imm].type);
-    if (!risc_op_direct_dst_ok(&f->v[prod], vfp, vvec)) continue;
+    /* A typed argument can be delivered straight into its SSA location.
+     * The same no-intervening-write and previous-read checks apply. */
+    if (!(l->cross && f->v[prod].op == AIR_ARG && !vvec &&
+          f->v[prod].type == f->vars[sv->imm].type) &&
+        !risc_op_direct_dst_ok(&f->v[prod], vfp, vvec)) continue;
     int is_cs = vfp ? ((l->var_cs_fpr_mask & (1u << vreg)) != 0)
                     : ((l->var_cs_gpr_mask & (1u << vreg)) != 0);
     int ok = 1;
@@ -3362,10 +3411,11 @@ static int risc_abi_fixed_roles_ok(const RiscLayout *l, const char **reason) {
   return 1;
 }
 
-static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets *off,
+static int risc_generate_trial(const AirFunction *f, AirAllocation *a, AirOffsets *off,
                               AirRiscCode *s, const char **reason, int allow_frameless,
-                              int keep_value_offsets) {
-  RiscLayout l = {.s=s, .f=f, .a=a, .off=off};
+                              int keep_value_offsets, int cross) {
+  RiscLayout l = {.s=s, .f=f, .a=a, .off=off, .cross=cross};
+  if (cross && (s->rv || f->nvars > 256 || f->nb > 512)) return 0;
   s->failed = 0;
   s->len = 0;
   /* Covers both the public compiler and the trusted layout/tier callers.
@@ -3394,6 +3444,7 @@ static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets
     l.t3 = scratch[3]; l.tmp = scratch[4];
   }
   risc_abi_view_init(f, s->rv, &l.abi);
+  if (cross && l.abi.explicit_profile) return 0;
   l.int_ret = l.abi.int_ret;
   l.fp_ret = l.abi.fp_ret;
   if (!risc_abi_fixed_roles_ok(&l, reason)) return 0;
@@ -3515,6 +3566,12 @@ static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets
 }
 
 /* The embedded caller walks the frame chain even for leaf functions. */
+static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets *off,
+                              AirRiscCode *s, const char **reason, int allow_frameless,
+                              int keep_value_offsets) {
+  return risc_generate_trial(f, a, off, s, reason, allow_frameless, keep_value_offsets, 0);
+}
+
 static inline int risc_generate(const AirFunction *f, AirAllocation *a, AirOffsets *off,
                                 AirRiscCode *s, const char **reason) {
   return risc_generate_mode(f, a, off, s, reason, 0, 1);
