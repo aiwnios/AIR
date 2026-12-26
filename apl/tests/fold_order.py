@@ -1,5 +1,4 @@
 """Finite F64 vector reduction order; compare with explicitly ordered binary64."""
-import os
 import subprocess
 import sys
 import tempfile
@@ -22,7 +21,7 @@ vectors = [
     ('×', [1e-200,1e-200,1e200] + [1.]*61)]
 # Lines shorter than the runner's script-line limit.
 for args in (['--ref'],['--force-jit'],['--force-jit','--no-idioms']):
-    for flag,left in [('--dyalog-fold',True),('--strict-fp',False)]:
+    for flags,left in [([],True),(['--dyalog-fold'],True),(['--strict-fp'],False)]:
         expected=[]
         with tempfile.NamedTemporaryFile(mode='w',suffix='.apl') as f:
             for op,vs in vectors:
@@ -31,11 +30,17 @@ for args in (['--ref'],['--force-jit'],['--force-jit','--no-idioms']):
                     f.write(f"⎕←{op}{symbol}V\n")
                     expected.append(fold(vs,op,left))
             f.flush()
-            p=subprocess.run([exe,*args,flag,f.name],text=True,capture_output=True,check=True)
+            p=subprocess.run([exe,*args,*flags,f.name],text=True,capture_output=True,check=True)
             got=[float(v.replace("¯","-")) for v in p.stdout.splitlines()]
-            assert got==expected,(args,flag,got,expected)
+            assert got==expected,(args,flags,got,expected)
 # Mode switching in a warm session; scalar forward/backward keys must not collide.
 p = subprocess.run([exe,'--force-jit'],input="V←1e100 ¯1e100 1\n]strict-fp\n+/V\n]dyalog-fold\n+/V\n]strict-fp\n+/V\n",
                    capture_output=True,text=True,check=True)
 assert [v.strip() for v in p.stdout.splitlines() if v.strip() in ('0','1')]==['0','1','0'],p.stdout
-print("12 vector fold controls per mode and warm policy switching: PASS")
+# First-axis form and complex scalars take the same unqualified vector order.
+for cfg in ([], ['--ref'], ['--force-jit'], ['--no-idioms']):
+    p=subprocess.run([exe,*cfg,'-e','+/1e100J1 ¯1e100J1 1J1'],text=True,capture_output=True,check=True)
+    assert p.stdout.strip()=='1J3',(cfg,p.stdout)
+    p=subprocess.run([exe,*cfg,'-e','+⌿1e100J1 ¯1e100J1 1J1'],text=True,capture_output=True,check=True)
+    assert p.stdout.strip()=='1J3',(cfg,p.stdout)
+print("default/explicit/legacy folding, complex vectors and warm policy switching: PASS")

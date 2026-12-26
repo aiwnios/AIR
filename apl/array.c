@@ -82,6 +82,7 @@ void apl_ctx_init(AplCtx *ctx) {
   ctx->bigf_prec = 256u; /* 256-bit BigFloat precision (~77 decimal digits) */
   ctx->fast_math = false;
   ctx->strict_fp_fold = false;
+  ctx->dyalog_vector_fold = true;
   ctx->auto_bignum = true;
   ctx->dyalog_promote = true;
   ctx->use_jit = true;

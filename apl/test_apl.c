@@ -335,9 +335,60 @@ static void test_complete_dag_key(void) {
   apl_ctx_dispose(&jit); apl_ctx_dispose(&ref);
 }
 
+/* Exercise the public APL evaluator but compare raw binary64 bytes, not its
+ * decimal display or tolerant match. Include signed zero, reverse views and
+ * lengths on both sides of the ordered native kernel's unroll boundaries. */
+static void test_default_vector_order(void) {
+  AplCtx ref, jit;
+  apl_ctx_init(&ref); apl_ctx_init(&jit);
+  ref.use_jit = ref.use_idioms = jit.use_idioms = false;
+  jit.force_jit = true;
+  uint32_t seed = 62521;
+  for (int op = 0; op < 2; ++op) {
+    for (unsigned trial = 0; trial < 80; ++trial) {
+      uint64_t n = trial < 16 ? trial + 1 : 197;
+      AplArray v;
+      assert(apl_alloc(&ref, APL_F64, 1, &n, &v) == APL_OK);
+      double *p = PTR_F64(&v);
+      for (uint64_t i = 0; i < n; ++i) {
+        seed = 1664525u * seed + 1013904223u;
+        if (trial % 9 == 0) p[i] = -0.0;
+        else if (op) p[i] = ((seed >> 31) ? -1.0 : 1.0) * (1.0 + ldexp((double)(seed % 4096), -28));
+        else p[i] = ldexp((double)(int32_t)seed, (int)((seed >> 15) % 121u) - 60);
+      }
+      assert(apl_bind_array(&ref, "V", &v) == APL_OK);
+      assert(apl_bind_array(&jit, "V", &v) == APL_OK);
+      for (int rev = 0; rev < 2; ++rev) {
+        const char *expr = op ? (rev ? "×/⌽V" : "×/V") : (rev ? "+/⌽V" : "+/V");
+        volatile double acc = p[rev ? n-1 : 0];
+        for (uint64_t i = 1; i < n; ++i) {
+          double item = p[rev ? n-1-i : i];
+          acc = op ? acc * item : acc + item;
+        }
+        double expected = acc;
+        AplCtx *cs[] = {&ref, &jit};
+        for (unsigned c = 0; c < 2; ++c) {
+          bool has = false; AplArray got;
+          assert(apl_eval_line(cs[c], expr, &got, &has) == APL_OK && has);
+          assert(got.rank == 0 && got.elem == APL_F64);
+          double x = apl_read_f64_at(&got, got.origin);
+          if (memcmp(&x, &expected, sizeof x) != 0) {
+            fprintf(stderr, "unexpected ordered fold: %s n=%llu got=%a want=%a\n",
+                    expr, (unsigned long long)n, x, expected); abort();
+          }
+          apl_release(&got);
+        }
+      }
+      apl_release(&v);
+    }
+  }
+  apl_ctx_dispose(&jit); apl_ctx_dispose(&ref);
+}
+
 int main(int argc, char **argv) {
   test_f64_magnitude_cache();
   test_complete_dag_key();
+  test_default_vector_order();
   AplCtx ref, jit;
   apl_ctx_init(&ref);
   apl_ctx_init(&jit);
@@ -447,10 +498,12 @@ int main(int argc, char **argv) {
   /* Verify strict-fp opt-in preserves exact IEEE-754 right-fold cancellation! */
   must_exec(&ref, "Canc2 <- ¯1e16 1e16 1.0");
   must_exec(&jit, "Canc2 <- ¯1e16 1e16 1.0");
-  jit.strict_fp_fold = true;
+  assert_scalar_f64(&ref, "+/ Canc2", 1.0, 0.0);
+  assert_scalar_f64(&jit, "+/ Canc2", 1.0, 0.0);
+  ref.strict_fp_fold = jit.strict_fp_fold = true;
   diff_check(&ref, &jit, "+/ Canc2", true);
   assert_scalar_f64(&jit, "+/ Canc2", 0.0, 0.0);
-  jit.strict_fp_fold = false;
+  ref.strict_fp_fold = jit.strict_fp_fold = false;
 
   /* Verify default-on guarded V128 division (`A ÷ B`, `0÷0=1`, `x÷0` DOMAIN ERROR)
    * and `X ⋆ 2` -> `X × X` V128 strength reduction! */

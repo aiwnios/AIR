@@ -1578,13 +1578,15 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       ? UINT64_C(1) << root_id : 0;
   if (!dag_finiteness_guard(ctx, d, discarded)) return APL_OK;
 
-  /* Default (Dyalog-fast): length-agnostic forward AIR_SVEC reduction;
-   * `-/` keeps exact Dyalog right-fold, and `--strict-fp` restores scalar fold. */
-  bool ordered = ctx->dyalog_vector_fold && out_elem == APL_F64 &&
+  /* Only the checked throughput policy permits reassociating rounded sums
+   * and products; subtraction and strict-fp keep the previous right fold. */
+  bool ordered = apl_ordered_vector_fold(ctx) && out_elem == APL_F64 &&
                  (rprim == APL_P_ADD || rprim == APL_P_MUL);
   bool forward = (!ctx->strict_fp_fold || out_elem == APL_I64) && rprim != APL_P_SUB;
   int rlop = prim_to_vec_dyad_op(rprim, out_elem);
   bool use_vec = !ordered && forward && rlop >= 0 && d->count >= 4 && dag_can_vec(d, root_id);
+  bool ordered_leaf = ordered && rn->kind == D_LEAF &&
+                      d->leaves[rn->leaf_idx].arr.contiguous;
   bool root_mul = rn->kind == D_DYAD && rn->prim == APL_P_MUL &&
       root_id == (int)(d->nnodes - 1);
   bool allow_fma = use_vec && !ctx->strict_fp_fold && out_elem == APL_F64 &&
@@ -1593,7 +1595,7 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   bool fuse_fma = allow_fma && rprim == APL_P_ADD && root_mul;
   uint8_t extra = (uint8_t)(rprim_code(rprim) | (forward ? 8 : 0) |
                             (use_vec ? 16 : 0) | (allow_fma ? 32 : 0) |
-                            (fuse_fma ? 64 : 0));
+                            (fuse_fma ? 64 : 0) | (ordered_leaf ? 128 : 0));
   uint8_t key[DAG_KEY_MAX];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_REDUCE, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
@@ -1721,6 +1723,32 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       END_JMP(tbody, thead);
 
       PATCH(vh4, vb4); PATCH(vh1, vb1); PATCH(thead, tbody);
+    } else if (ordered_leaf) {
+      /* One accumulator, four consecutive elements. Unrolling only address
+       * generation and the loop branch must not produce a partial-sum tree. */
+      BLK(ent);
+      unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES];
+      ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
+      unsigned pv = VI64(), end4 = VI64(), end1 = VI64(), acc = VAR(AIR_F64);
+      unsigned base = VG(ptr_v[rn->leaf_idx]), n = VG(n_v);
+      unsigned first = ADD(base, I(8));
+      VS(acc, LD_E(APL_F64, base)); VS(pv, first);
+      VS(end4, ADD(first, SHL(BAND(SUB(n, I(1)), I(-4)), I(3))));
+      VS(end1, ADD(base, SHL(n, I(3)))); END_NEXT(ent);
+      BLK(h4); END_JNZ(h4, ULT(VG(pv), VG(end4)));
+      BLK(h1); END_JNZ(h1, ULT(VG(pv), VG(end1)));
+      BLK(exit); ST_E(APL_F64, VG(dst_v), VG(acc)); END_RET(exit, I(0));
+      BLK(b4);
+      unsigned p = VG(pv), a = VG(acc);
+      for (unsigned j = 0; j < 4; ++j) {
+        unsigned v = LD_E(APL_F64, j == 0 ? p : ADD(p, I(8 * j)));
+        a = ab_emit_reduce_step(ab, rprim, APL_F64, a, v);
+      }
+      VS(acc, a); VS(pv, ADD(p, I(32))); END_JMP(b4, h4);
+      BLK(b1); unsigned q = VG(pv), v = LD_E(APL_F64, q);
+      VS(acc, ab_emit_reduce_step(ab, rprim, APL_F64, VG(acc), v));
+      VS(pv, ADD(q, I(8))); END_JMP(b1, h1);
+      PATCH(h4, b4); PATCH(h1, b1);
     } else {
       BLK(ent);
       unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES];

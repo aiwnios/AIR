@@ -762,7 +762,7 @@ Z AplStatus apl_idiom_sum_filter(AplCtx *ctx, const AplAst *ast, AplExprId m_id,
   }
   if (v.elem == APL_F64) {
     E acc = 0.0;
-    if (ctx->dyalog_vector_fold) {
+    if (apl_ordered_vector_fold(ctx)) {
       bool seeded = false;
       DO(n, if (apl_read_i64_at(&m, APL_OFF(&m, i))) {
         E z = apl_read_f64_at(&v, APL_OFF(&v, i));

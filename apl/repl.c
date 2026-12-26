@@ -656,7 +656,7 @@ static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
   } else {
     int n = snprintf(left_plain, sizeof left_plain,
                      "%s · ⎕IO←%d · ⎕CT←%.0e · %s(%s) · big:%s",
-                     ctx->fast_math ? "fast" : (ctx->strict_fp_fold ? "strict-fp" : ctx->dyalog_vector_fold ? "dyalog-fold" : "default"),
+                     ctx->fast_math ? "fast" : (ctx->strict_fp_fold ? "strict-fp" : ctx->dyalog_vector_fold ? "default" : "unordered-fold"),
                      ctx->io,
                      ctx->ct,
                      ctx->use_jit ? "jit" : "ref",

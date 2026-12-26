@@ -1426,8 +1426,19 @@ static AplStatus eval_reduce(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
 
   /* Dyalog specifies a left fold for primitive sums/products of simple
    * vectors. All other cases here retain the existing right fold. */
-  bool left = ctx->dyalog_vector_fold && y->rank == 1 && y->elem == APL_F64 &&
+  bool left = apl_ordered_vector_fold(ctx) && y->rank == 1 &&
+              y->elem != APL_BOX && y->elem != APL_CHAR &&
               (prim == APL_P_ADD || prim == APL_P_MUL);
+  /* A held, contiguous F64 vector needs no per-element array allocation or
+   * scalar dispatch. Seed with the first value (including -0.0). If overflow
+   * produced a nonfinite, replay via the usual promotion/error rules. */
+  if (left && y->elem == APL_F64 && y->contiguous) {
+    const double *v = (const double *)(y->owner->data + y->origin);
+    double acc = v[0];
+    if (prim == APL_P_ADD) { for (uint64_t i = 1; i < rlen; ++i) acc += v[i]; }
+    else                   { for (uint64_t i = 1; i < rlen; ++i) acc *= v[i]; }
+    if (isfinite(acc)) return apl_scalar_f64(ctx, acc, out);
+  }
   AplArray *cell_res = (AplArray *)calloc((size_t)ncells, sizeof(AplArray));
   if (!cell_res) return apl_set_err(ctx, APL_ERR_OOM, "WS FULL");
   for (uint64_t o = 0; o < outer; ++o) {
