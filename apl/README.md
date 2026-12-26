@@ -6,7 +6,7 @@ It pairs **Dyalog APL semantics (`⎕IO ← 1`, `⎕CT ← 1e¯14`), trains, dfn
 ---
 
 Compatibility coverage, known gaps, and evaluation-order modes are listed in
-[COMPATIBILITY.md](COMPATIBILITY.md).
+[COMPATIBILITY.md](COMPATIBILITY.md). See also [bracket indexing and named-array updates](INDEXING.md), [supported Dyalog/Extended functions and operators](EXTENDED.md), [offline APLcart search](APLCART.md) and [optional typed native calls](FOREIGN.md).
 
 ## Quick Start
 
@@ -42,6 +42,8 @@ python3 tools/bench_apl_cross.py --arch x64 --airpl ./build/airpl --cbqn ~/devel
 | `]type <expr>` | Print upfront inferred type, `[lo..hi]` range, bit-width, overflow flags, and working-set byte estimate |
 | `]autoconv` | Toggle automatic ASCII keyword → APL glyph conversion on Space in the REPL (default `on`) |
 | `--stats` / `]stats` | Print JIT compile counts (`t1`/`t2`/`t3`), hits, SIMD runs, rank runs, pool hits, idiom hits, and compile time |
+| `Ctrl-G` | Search offline APLcart entries. In the curated palette, Enter inserts a literal example, and Tab inserts a named template; neither executes it. |
+| `--ffi ALIAS /absolute/library SYMBOL SIGNATURE` | Register a trusted fixed-signature scalar native function at startup (optional native POSIX libffi build only). |
 | `Ctrl+?` / `F1` / `Alt+?` / `]help` | Pop up the boxed quick-reference card in the REPL |
 
 ### Interactive REPL Experience
@@ -63,9 +65,12 @@ materializes the intermediate using the normal evaluator. The ordinary
 unmasked pointwise loop does not need an additional input scan and still
 checks the final buffer. Checked pointwise maps use separately rounded
 multiply/add in vector lanes and cleanup lanes; explicit `--fast` may
-contract them. Default relaxed reductions and inner products still allow
-reassociation; FMA is admitted only after proving the products finite
-(unchecked in `--fast`). Strict FP retains the reference reduction order.
+contract them. Ordinary primitive sums/products on simple numeric vectors
+follow left-to-right order. For binary64 sums, the [exact-grid proof](proofs/ExactSum.md)
+may permit SIMD when every accepted result is identical, not merely close.
+Otherwise contiguous F64 reductions use one ordered accumulator. The explicit
+`--unordered-fold` option restores checked throughput mode. General inner
+products and other qualified forms have separate rules.
 
 
 ## Syntax Reference
