@@ -118,6 +118,32 @@ with tempfile.TemporaryDirectory() as tmp:
     for p in ("-0.1","1.01","x*0.1"):
         bad=sp.run([cc,"-O2",f"-DPRED=__builtin_expect_with_probability(x,1,{p})","-c","probe.c","-o","bad.o"],capture_output=True,text=True)
         assert bad.returncode and "probability" in bad.stderr,p
+    # A forward-declared multi-block helper with a zero-argument cold call
+    # must survive the CIR inliner (not just the AST inliner). The old clone
+    # mistook cir_call_alloc(0)'s canonical NULL for failure after splitting
+    # the caller's CFG, leaving partially built, empty instruction blocks.
+    pathlib.Path("cold-inline.c").write_text("""
+extern int ice(void) __attribute__((cold));
+static int helper(int x);
+int cold_inline(int x){return helper(x)+1;}
+static int helper(int x){if(x)goto alt;return x+13;alt:return ice()+11;}
+""")
+    pathlib.Path("cold-host.c").write_text("""
+extern int cold_inline(int);
+int calls;
+int ice(void){++calls;return 9;}
+int main(void){return cold_inline(0)!=14||calls||
+ cold_inline(7)!=21||calls!=1;}
+""")
+    for tier in ("-O2","-O3"):
+        for disabled in (False,True):
+            flags=[tier]+(["--no-air-source-heat-hints"] if disabled else [])
+            run(cc,*flags,"-c","cold-inline.c","-o","cold-inline.o")
+            asm=run("objdump","-dr","--disassemble=cold_inline","cold-inline.o").stdout
+            assert re.search(r"R_X86_64_\w+\s+ice\b",asm),asm
+            run(host,"cold-host.c","cold-inline.o","-o","cold-test")
+            run("./cold-test")
+
     # Train exclusively on the path contradicting the source hint; compare the
     # actual selected native order rather than asserting only a match counter.
     pathlib.Path("train.c").write_text("""
