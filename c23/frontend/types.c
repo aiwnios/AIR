@@ -151,7 +151,7 @@ static bool oneof(Tok t,const char *const *words) {
 typedef struct FunctionEffectAttr FunctionEffectAttr;
 struct FunctionEffectAttr { Tok token; FunctionEffectAttr *next; };
 typedef struct {
-  unsigned alignment,unaltered_alignment,standard_alignment; bool packed,type_alias;
+  unsigned alignment,unaltered_alignment,standard_alignment,vector_bytes; bool packed,type_alias;
   Tok mode,transparent,call_abi,standard_align,gnu_effect_at,vector_at;
   FunctionEffectAttr *standard_effect_at,*leading_effect_at;
   unsigned standard_effects,gnu_effects;
@@ -246,9 +246,9 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
         p_expect(p,"(");a->mode=p_next(p);p_expect(p,")");
       } else if(vendor && attr_name(w,"vector_size")) {
         p_expect(p,"(");uint64_t size=constant(p);p_expect(p,")");
-        if(size!=16||!p->options||p->options->no_sse||p->options->no_sse2)
-          fe_error(w.loc,"native vector_size requires 16 bytes and SSE on x86-64 SysV");
-        a->vector_at=w;
+        if((size!=8&&size!=16&&size!=32)||!p->options||(size==32&&(!p->options->march_avx||fe_current_target!=FE_TARGET_X86_64))||p->options->no_sse||p->options->no_sse2)
+          fe_error(w.loc,"native vector_size requires 8/16 bytes with SSE or 32 bytes with AVX on x86-64 SysV");
+        a->vector_at=w;a->vector_bytes=(unsigned)size;
       } else if(!foreign&&(attr_name(w,"reproducible")||attr_name(w,"unsequenced"))) {
         /* Retain the attached type property without making an optimizer
            assumption about bodies or calls. Placement is checked below. */
@@ -388,11 +388,11 @@ static Type *apply_call_abi(Type *t,Tok at) {
   else r->base=apply_call_abi(r->base,at);
   return r;
 }
-static Type *apply_vector128(Type *t,Tok at) {
+static Type *apply_vector(Type *t,Tok at,unsigned bytes) {
   if(t->kind==TY_VECTOR)return t;
   Type *r=fe_alloc(sizeof(*r));*r=*t;
   if(t->kind==TY_PTR||t->kind==TY_FN||t->kind==TY_ARRAY){
-    r->base=apply_vector128(t->base,at);
+    r->base=apply_vector(t->base,at,bytes);
     if(t->kind==TY_ARRAY){
       r->align=r->base->align;
       /* A nested zero-length array has a zero-size element type; the
@@ -407,11 +407,11 @@ static Type *apply_vector128(Type *t,Tok at) {
     (t->bits==8||t->bits==16||t->bits==32||t->bits==64);
   bool floating=t->kind==TY_FLOAT&&!t->float_family&&(t->bits==32||t->bits==64);
   if(!(integer||floating)||t->is_atomic)
-    fe_error(at.loc,"native vector_size(16) requires plain 8/16/32/64-bit integer, float or double lanes");
+    fe_error(at.loc,"native vector_size requires plain 8/16/32/64-bit integer, float or double lanes");
   Type *lane=fe_alloc(sizeof(*lane));*lane=*t;
   lane->is_const=lane->is_volatile=lane->is_restrict=false;
   r->kind=TY_VECTOR;r->base=lane;
-  r->align=r->size=16;r->bits=128;r->count=128/t->bits;
+  r->align=r->size=bytes;r->bits=8*bytes;r->count=r->bits/t->bits;
   return r;
 }
 static Type *clone_final_type(Type *t);
@@ -449,7 +449,7 @@ static Type *apply_attrs(Type *t,Attrs a) {
     r->is_const=t->is_const;r->is_volatile=t->is_volatile;r->is_atomic=t->is_atomic;t=r;
     }
   }
-  if(a.vector_at.text)t=apply_vector128(t,a.vector_at);
+  if(a.vector_at.text)t=apply_vector(t,a.vector_at,a.vector_bytes);
   if(a.alignment || a.packed || a.standard_align.text) {
     a.unaltered_alignment=t->align;
     /* C23 6.7.6 forbids reducing an object or member's alignment below its
@@ -660,7 +660,7 @@ static const char *type_spelling(Type *t,unsigned depth){
     default:return "integer type";
     }
   case TY_FLOAT:return t->bits==32?"float":t->bits==64&&!t->rank?"double":"long double";
-  case TY_VECTOR:return "128-bit vector";
+  case TY_VECTOR:return t->size==32?"256-bit vector":t->size==8?"64-bit vector":"128-bit vector";
   case TY_POSIT:return t->bits==32?"_Posit32":"_Posit64";
   case TY_PTR:return type_join(qualifier_spelling(t->base,depth-1)," *");
   case TY_STRUCT:case TY_UNION:case TY_ENUM:{

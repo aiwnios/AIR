@@ -901,6 +901,77 @@ static void test_conformance(void) {
 
 /* ---- variadic traversal (AIR_SYSV_VA_START) ------------------------- */
 
+/* The source is intentionally unaligned. AIR_ARG must refer to the callee's
+ * writable stack copy; a variadic MEMORY argument must not occupy a GP slot. */
+static void test_overaligned_memory_abi(void) {
+  AirBcVm *vm = new_vm(NULL);
+  uint64_t buf, out, saved_sp = vm->guest_sp;
+  CHECK(air_vm_alloc(vm, 96, 16, &buf) == AIR_INTERPRET_OK);
+  uint64_t src = buf + 1;
+  CHECK(air_vm_store_scalar(vm, src, 8, 0, 0x8100) == AIR_INTERPRET_OK);
+  AirValue fv[] = {
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=63},
+    {.op=AIR_AND,.type=AIR_U64,.a=0,.b=1},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=0,.aux=8},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=23},
+    {.op=AIR_STORE,.type=AIR_U64,.a=0,.b=4,.aux=8},
+    {.op=AIR_OR,.type=AIR_U64,.a=2,.b=3}
+  };
+  AirBlock fb[] = {{.start=0,.end=7,.exit=AIR_RET,.result=6}};
+  AirFunction fixed = LIT(fv,fb);
+  AirStackArg mem[] = {{.size=64,.align=64}};
+  uint8_t gp[1]={0};
+  fixed.argc=1; fixed.param_stack=mem; fixed.param_f64=gp;
+  unsigned fi=add_fn(vm,&fixed,"aligned_arg");
+  for (int i=0;i<3;i++) {
+    CHECK(air_vm_exec(vm,fi,&src,1,0,&out,NULL)==AIR_INTERPRET_OK && out==0x8100);
+    CHECK(air_vm_load_scalar(vm,src,8,0,0,&out)==AIR_INTERPRET_OK && out==0x8100);
+    CHECK(vm->guest_sp==saved_sp);
+  }
+
+  /* u64(n,...): read the aggregate at overflow_arg_area and the next GP at
+   * reg_save_area+8; both should still match after a nested call. */
+  AirValue av[] = {
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)(int64_t)-32},
+    {.op=AIR_SYSV_VA_START,.type=AIR_U64,.a=0},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=8},
+    {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=2},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=3,.aux=8},             /* overflow ptr */
+    {.op=AIR_LOAD,.type=AIR_U64,.a=4,.aux=8},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=63},
+    {.op=AIR_AND,.type=AIR_U64,.a=4,.b=6},               /* alignment residue */
+    {.op=AIR_ADD,.type=AIR_U64,.a=3,.b=2},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=8,.aux=8},             /* register save area */
+    {.op=AIR_ADD,.type=AIR_U64,.a=9,.b=2},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=10,.aux=8},
+    {.op=AIR_OR,.type=AIR_U64,.a=5,.b=7},
+    {.op=AIR_XOR,.type=AIR_U64,.a=12,.b=11}
+  };
+  AirBlock ab[]={{.start=0,.end=14,.exit=AIR_RET,.result=13}};
+  AirFunction va=LIT(av,ab);
+  va.argc=1; va.is_vararg=1; va.frame_size=32;
+  unsigned vi=add_fn(vm,&va,"aligned_va");
+  AirValue cv[]={
+    {.op=AIR_IMM,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=src},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=0x10000},
+    {.op=AIR_CALL,.type=AIR_U64,.aux=0}
+  };
+  AirBlock cb[]={{.start=0,.end=4,.exit=AIR_RET,.result=3}};
+  AirCall call={.is_short=1,.short_data_idx=(int)vi,.nargs=3};
+  AirCallArg args[]={{.val=0},{.val=1,.on_stack={64,64}},{.val=2}};
+  AirFunction caller=LIT(cv,cb);
+  caller.calls=&call; caller.ncalls=1; caller.call_args=args; caller.ncall_args=3;
+  unsigned ci=add_fn(vm,&caller,"aligned_caller");
+  CHECK(air_vm_exec(vm,ci,NULL,0,0,&out,NULL)==AIR_INTERPRET_OK && out==0x18100);
+  CHECK(vm->guest_sp==saved_sp);
+  args[1].on_stack.align=24;
+  CHECK(air_vm_exec(vm,ci,NULL,0,0,&out,NULL)==AIR_INTERPRET_INVALID);
+  CHECK(vm->guest_sp==saved_sp);
+  air_vm_free(vm);
+}
+
 static void test_va_start(void) {
   AirBcVm *vm = new_vm(NULL);
 
@@ -2707,6 +2778,7 @@ int main(int argc, char **argv) {
   test_v128();
   test_segments();
   test_va_start();
+  test_overaligned_memory_abi();
   test_stack_and_sret();
   test_pins();
   test_threads();

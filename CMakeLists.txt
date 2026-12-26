@@ -664,6 +664,12 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_sse2_movntdq.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_native_sse2_movntdq PROPERTIES SKIP_RETURN_CODE 77)
+    if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+       AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+      add_test(NAME air_c23_native_sysv_overaligned COMMAND sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/sysv-overaligned/check.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    endif()
     add_test(NAME air_c23_native_gnu_v4sf_sysv COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-v4sf-sysv/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")

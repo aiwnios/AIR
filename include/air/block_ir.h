@@ -416,7 +416,7 @@ static int air_f32_operands_valid(const AirFunction *f, const AirValue *v, int a
 static int air_sysv_ret_valid(unsigned abi, int floating) {
   if(!abi)return 1;
   if(floating)return 0;
-  if(air_x87_result_slots(abi)||abi==AIR_ABI_SSE128)return 1;
+  if(air_x87_result_slots(abi)||air_x64_vec_abi_bytes(abi))return 1;
   return abi<=15 && (abi&3) && (abi&3)!=3 && (abi>>2)!=3;
 }
 
@@ -534,7 +534,7 @@ static int air_function_descriptor_valid(const AirFunction *f) {
        (air_features_test(&f->features,AIR_OPT_FEATURE_ICACHE_TUNING) &&
         !air_x64_icache_tuning_valid(f->x64_icache_tuning)))) return 0;
   if (f->target_features & ~(uint16_t)AIR_FEATURE_KNOWN_MASK) return 0;
-  if (!air_sysv_ret_valid(f->sysv_ret_abi, f->ret_f64)) return 0;
+  if (!air_sysv_ret_valid(f->sysv_ret_abi, f->ret_f64) || (f->sysv_ret_abi==AIR_ABI_AVX256&&!f->use_avx)) return 0;
   if (f->npins < 0 || f->npins > 32) return 0;
   for (int i = 0; i < f->npins; i++)
     if (f->pin_regs[i] < 0 || f->pin_regs[i] > 31) return 0;
@@ -547,7 +547,7 @@ static int air_function_descriptor_valid(const AirFunction *f) {
   if (f->e2k_code_page_offset >= 4096 || (f->e2k_code_page_offset & 7)) return 0;
   if (f->param_f64)
     for (unsigned j = 0; j < f->argc; j++)
-      if (f->param_f64[j] > AIR_ARG_XMM128) return 0;
+      if (f->param_f64[j] > AIR_ARG_YMM256 || (f->param_f64[j]==AIR_ARG_YMM256&&!f->use_avx)) return 0;
   if (f->param_restrict)
     for (unsigned j = 0; j < f->argc; j++)
       if (f->param_restrict[j] > 1) return 0;
@@ -605,7 +605,7 @@ static int air_valid_ex(const AirFunction *f, int image) {
    * even when no AIR_CALL names the descriptor. */
   for (unsigned j = 0; j < f->ncalls; j++) {
     const AirCall *c = &f->calls[j];
-    if (!air_call_descriptor_valid_ex(c, image)) return 0;
+    if (!air_call_descriptor_valid_ex(c, image) || (c->sysv_ret_abi==AIR_ABI_AVX256&&!f->use_avx)) return 0;
     if (c->arg_start > f->ncall_args ||
         c->nargs > f->ncall_args - c->arg_start ||
         c->vararg_fixed > c->nargs || (!c->is_vararg && c->vararg_fixed))
@@ -613,10 +613,9 @@ static int air_valid_ex(const AirFunction *f, int image) {
     if (c->has_vargc_val && c->vargc_val >= f->nv) return 0;
     for (unsigned a = 0; a < c->nargs; a++) {
       const AirCallArg *arg = &f->call_args[c->arg_start + a];
-      if (arg->val >= f->nv || arg->is_f64 > AIR_ARG_XMM128) return 0;
+      if (arg->val >= f->nv || arg->is_f64 > AIR_ARG_YMM256 || (arg->is_f64==AIR_ARG_YMM256&&!f->use_avx)) return 0;
       if (arg->on_stack.size &&
-          (arg->is_f64 || !arg->on_stack.align || arg->on_stack.align > 16 ||
-           (arg->on_stack.align & (arg->on_stack.align - 1))))
+          (arg->is_f64 || !air_sysv_stack_arg_valid(arg->on_stack)))
         return 0;
     }
   }
@@ -628,9 +627,7 @@ static int air_valid_ex(const AirFunction *f, int image) {
   if(f->param_stack)for(unsigned j=0;j<f->argc;j++) {
     AirStackArg a=f->param_stack[j];
     if(!a.size)continue;
-    if(f->param_f64[j] || !a.align || a.align>16 || (a.align&(a.align-1)) ||
-       mem_params>(1u<<24)-16 || a.size>(1u<<24)-16-mem_params) return 0;
-    mem_params+=a.size+16;
+    if(f->param_f64[j] || !air_sysv_stack_arg_budget(a,&mem_params)) return 0;
   }
   /* air_f32_operands_valid() rejects only values whose result, operands or
    * accessed variable is F32.  Scan for any F32 once (sequential, cheap)
@@ -673,7 +670,7 @@ static int air_valid_ex(const AirFunction *f, int image) {
           (v->aux <= 0 || (v->aux & (v->aux-1)) || v->type != AIR_U64)) return 0;
       if (v->op == AIR_ARG && v->imm >= f->argc)
         return 0;
-      if(v->op==AIR_ARG&&f->param_f64&&f->param_f64[v->imm]==AIR_ARG_XMM128&&v->type!=AIR_U64)
+      if(v->op==AIR_ARG&&f->param_f64&&air_x64_vec_arg_bytes(f->param_f64[v->imm])&&v->type!=AIR_U64)
         return 0;
       if ((v->op == AIR_ICMP && (unsigned)v->aux > AIR_CC_UGE) ||
           (v->op == AIR_FCMP && (unsigned)v->aux >= AIR_CC_ULT))
@@ -1052,7 +1049,7 @@ static int air_valid_ex(const AirFunction *f, int image) {
         if(c->x64_tls_gd && (c->nargs || c->is_self_tail || v->type!=AIR_U64 ||
                             f->npins))
           return 0;
-        int home_size=c->sysv_ret_abi==AIR_ABI_COMPLEX_X87?32:16;
+        int home_size=(int)air_x64_result_home_bytes(c->sysv_ret_abi);
         if(c->sysv_ret_abi && (c->sysv_ret_offset>-home_size ||
                               -(int64_t)c->sysv_ret_offset>f->frame_size))return 0;
         if (!c->is_short && !air_operand_defined(f, b->start, i, v->a))
@@ -1065,13 +1062,11 @@ static int air_valid_ex(const AirFunction *f, int image) {
           const AirCallArg *arg = &f->call_args[c->arg_start + j];
           AirStackArg a=arg->on_stack;
           if(a.size){
-            if(arg->is_f64 || !a.align || a.align>16 || (a.align&(a.align-1)) ||
-               mem_args>(1u<<24)-16 || a.size>(1u<<24)-16-mem_args) return 0;
-            mem_args+=a.size+16;
+            if(arg->is_f64 || !air_sysv_stack_arg_budget(a,&mem_args)) return 0;
           }
           if (!air_operand_defined(f, b->start, i, arg->val))
             return 0;
-          if(arg->is_f64==AIR_ARG_XMM128&&air_int_width(f->v[arg->val].type)!=64)
+          if(air_x64_vec_arg_bytes(arg->is_f64)&&air_int_width(f->v[arg->val].type)!=64)
             return 0;
           if (f->v[arg->val].type == AIR_F32 &&
               (!arg->is_f64 || (c->is_vararg && j>=c->vararg_fixed)))

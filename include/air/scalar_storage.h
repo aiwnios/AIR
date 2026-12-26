@@ -343,6 +343,8 @@ static inline int air_reflect_abi_walk(const AirReflectType *t,unsigned offset,
         return 0;
     return 1;
   case AIR_REFLECT_VECTOR:
+    if(t->size==8 && offset%8==0 && offset/8<2)
+      return air_reflect_abi_merge(&lanes[offset/8],AIR_REFLECT_ABI_SSE);
     return !offset && t->size == 16 && air_reflect_abi_merge(&lanes[0], 2) &&
            air_reflect_abi_merge(&lanes[1], 5);
   default: {

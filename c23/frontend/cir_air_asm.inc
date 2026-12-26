@@ -63,10 +63,11 @@ static unsigned lower_asm(Fn *s,const CirInst *i) {
       ((*constraint>='0'&&*constraint<='9')||*constraint=='[');
     bool vector_xmm=!f->x64_no_sse&&
       (o->output?(!strcmp(constraint,"=x")||!strcmp(constraint,"+x")):!strcmp(constraint,"x"))&&
-      ((o->type.kind==CIR_AGG&&o->type.size==16&&o->type.abi==AIR_ABI_SSE128&&
+      ((o->type.kind==CIR_AGG&&air_x64_vec_abi_bytes(o->type.abi)==o->type.size&&
+        (o->type.size==16||(o->type.size==32&&f->use_avx))&&
         !(o->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK)))||
        (o->type.kind==CIR_FLOAT&&(o->type.bits==32||o->type.bits==64)));
-    unsigned bits=o->type.kind==CIR_AGG?0:o->type.bits;
+    unsigned bits=o->type.kind==CIR_AGG?vector_xmm?o->type.size*8:0:o->type.bits;
     if(tied_aggregate)bits=8*mem_width(s,o->type);
     ops[j]=(AirCAsmOperand){.name=o->name,.constraint=o->constraint,.bits=bits,
       .fixed_register=o->fixed_register,.object=o->address,.stack_pointer=o->stack_pointer,

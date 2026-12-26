@@ -278,7 +278,10 @@ static bool symbolic_lea_source(const Text *t,const char *tail){
 static void xmm_move(Text *t,const AirCAsmOperand *o,int pin,unsigned xmm,bool store){
   unsigned bytes=o->bits?o->bits/8:16;
   const char *r=names[pin][3];
-  if(bytes==16){
+  if(bytes==32){
+    if(store)print(t,"\nvmovdqu %%ymm%u, (%%%s)\n",xmm,r);
+    else print(t,"vmovdqu (%%%s), %%ymm%u\n",r,xmm);
+  }else if(bytes==16){
     if(store)print(t,"\nmovdqu %%xmm%u, (%%%s)\n",xmm,r);
     else print(t,"movdqu (%%%s), %%xmm%u\n",r,xmm);
   }else if(bytes==4){
@@ -337,8 +340,8 @@ static void render_operand(Text *t,const AirCAsmOperand *o,const AirCAsmBinding 
     if(mod=='n')v=0-v;
     if(o->is_unsigned && mod!='n')print(t,"%" PRIu64,v);else print(t,"%" PRId64,(int64_t)v);
   }else if(b->loc==ASM_XMM_VECTOR){
-    if(mod&&mod!='x')fe_error(t->loc,"unsupported 128-bit XMM operand modifier");
-    print(t,"%%xmm%u",b->xmm);
+    if(mod&&mod!='x'&&!(mod=='t'&&o->bits==256))fe_error(t->loc,"unsupported SIMD register modifier");
+    print(t,o->bits==256&&mod!='x'?"%%ymm%u":"%%xmm%u",b->xmm);
   }else if(b->loc==ASM_FRAME_MEMORY){
     if(mod)fe_error(t->loc,"unsupported asm frame memory modifier");
     print(t,"%s(%%rbp)",o->frame_symbol);

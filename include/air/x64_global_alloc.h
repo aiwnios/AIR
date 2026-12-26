@@ -364,7 +364,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
     for (unsigned i = b0->start; i < b0->end; i++) {
       const AirValue *v = &f->v[i];
       if (v->op == AIR_ARG && a->last[i] && L->arg_is_reg[v->imm] &&
-          f->param_f64[v->imm] != AIR_ARG_XMM128)
+          !air_x64_vec_arg_bytes(f->param_f64[v->imm]))
         last_arg_pos = i + 1;
     }
     for (unsigned i = 0; i < f->argc; i++) {
@@ -421,7 +421,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
     }
     const AirValue *def=&f->v[u->value];
     if(pick<0 && !need_cs && p==u->value && def->op==AIR_ARG &&
-       L->arg_is_reg[def->imm] && !f->param_stack && f->param_f64[def->imm]!=AIR_ARG_XMM128) {
+       L->arg_is_reg[def->imm] && !f->param_stack && !air_x64_vec_arg_bytes(f->param_f64[def->imm])) {
       int r=L->arg_loc[def->imm];
       const int *pool=is_fpr?xmm_pool:gpr_pool; int count=is_fpr?nxmm:ngpr;
       /* Reading one's own still-reserved input does not overwrite another
