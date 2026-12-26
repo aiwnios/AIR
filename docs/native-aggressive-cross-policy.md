@@ -4,19 +4,18 @@
 experiment tier. Ordinary `-O3` still selects its existing heavy unroll/SLP
 caps, but does **not** implicitly select these cross-block experiments.
 
-| Switch (with `--no-air-...` counterpart) | Existing legacy variable | Where applicable |
+| Switch (with `--no-air-...` counterpart) | Historical unmarked producer variable | Where applicable |
 |---|---|---|
 | `--air-cross-ssa` | `AIR_CROSS_SSA` | SysV x64 large eligible source CFGs; AArch64 candidate admission |
 | `--air-cross-alloc` | `AIR_CROSS_SSA_ALLOC` | Allocation of those cross-block ranges |
 | `--air-cross-simd` | `AIR_CROSS_SSA_SIMD` | Existing typed SIMD residency paths (x64/AArch64) |
 | `--air-cross-loop-loans` | `AIR_CROSS_SSA_LOOP_LOANS` | SysV x64 immutable spill reload loan after cross coloring |
 
-Explicit CLI wins over legacy environment, including an explicit disable;
-last explicit switch wins. For compatibility, when the CLI is absent a
-present legacy variable still enables only for the exact string `1` and
-otherwise disables that option. In the absence of both sources, these
-options default on only for the explicit aggressive native SysV x64 /
-AAPCS64 C mode (loans are x64-only). The default experiment policy declines
+Current native C compiler invocations use explicit CLI and tier policy
+only: last explicit switch wins, inherited activation variables in the
+middle column no longer change native C compilation. Without an explicit
+switch these options default on only for the explicit aggressive native
+SysV x64 / AAPCS64 C mode (loans are x64-only). The default experiment policy declines
 JIT/HolyC, LLVM, AIRBC, other targets/ABIs, kernel, debug, unwind and PGO
 modes. Existing per-function proof and eligibility gates are unchanged;
 requesting a pass never forces it to run. The parent cross-SSA/allocator
@@ -35,9 +34,11 @@ old environment behavior; new typed producers do not read activation
 environment at the backend. The field is appended: prior field offsets
 are unchanged, but `AirFunction` size grows, so library and consumers
 (including the Aiwnios vendor) must be rebuilt together. No new serialized
-record or host process-global state is introduced. Feature IDs 4–11
-are reserved for separate reviewed implementations, not enabled by this
-policy; the typed array grows by appending IDs. The helper indexes
+record or host process-global state is introduced. Additional feature
+IDs are reserved for separate reviewed implementations, not enabled by
+this policy; the typed array grows by appending IDs. JIT-specific IDs
+(such as TIER_SCCP) must be resolved from typed tier configuration, not
+inherited inadvertently from a native AOT record. The helper indexes
 `id / 64`, uses a 64-bit shift by `id % 64` only after bounds checks, and
 validates unused bits in the last word.
 The marker and the separate explicit-aggressive flag are not serialized;
@@ -69,9 +70,12 @@ cross candidate. There is no new unconditional second x64 compile.
 * `AIR_TIER_CROSS_SSA` and the separate APL context's existing cross-SSA
   configuration are JIT/runtime policy, outside native C AOT. They retain
   their documented behavior. Old unmarked native library calls can still
-  use the legacy cross variables, but new C tests should use the CLI;
-  legacy environment paths can be retired only after those other producers
-  are migrated and compatibility is deliberately dropped.
+  use the legacy cross variables. Current C tests and benchmarks use the
+  CLI; benchmark adapters retain old variables only for historical binaries
+  which fail a cached switch capability probe outside timed builds. Old
+  test/document recipes that use env toggles describe pre-migration
+  versions. Legacy library/JIT environment paths can be retired only after
+  those other producers are migrated and compatibility deliberately dropped.
 
 An aggressive request is not a speed claim. Compare it to the same
 explicit aggressive tier with its individual pass opt-outs, verify every

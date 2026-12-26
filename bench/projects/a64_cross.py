@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from run import CASES, positive, sha256, source_pin
+from native_cross_policy import cross_options
 
 
 def run(*cmd, **kwargs):
@@ -25,8 +26,8 @@ def metrics(obj):
 
 def build(cc, flags, src, obj, mode, trace=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('AIR_')}
-    env.update(AIR_CROSS_SSA='1', AIR_CROSS_SSA_ALLOC='1' if mode == 'on' else '0',
-               AIR_CROSS_SSA_SIMD='1')
+    flags = list(flags)
+    cross_options(cc, flags, env, ssa=True, alloc=mode == 'on', simd=True)
     if trace:
         env['AIR_CROSS_SSA_TRACE'] = '1'
     timing = obj.with_suffix('.time')

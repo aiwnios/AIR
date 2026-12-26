@@ -72,9 +72,9 @@ def main():
         ref = run('./oracle').stdout
         for level in ('-O2', '-O3'):
             for mode in ('0', '1'):
-                env = dict(os.environ, AIR_CROSS_SSA='1', AIR_CROSS_SSA_TRACE='1',
-                           AIR_CROSS_SSA_ALLOC=mode)
-                result = run(cc, level, '-c', 'unit.c', '-o', 'unit.o', env=env)
+                env = dict(os.environ, AIR_CROSS_SSA_TRACE='1')
+                flags = ['--air-cross-ssa', '--air-cross-alloc' if mode == '1' else '--no-air-cross-alloc']
+                result = run(cc, level, *flags, '-c', 'unit.c', '-o', 'unit.o', env=env)
                 if mode == '1':
                     used = re.findall(rb'cross-alloc graph[0-9]+ allocated=1 .*residents=[1-9]\d* '
                                       rb'merged=[1-9]\d* stack=[1-9]\d*', result.stderr)
@@ -82,15 +82,15 @@ def main():
                 run('gcc', '-no-pie', 'unit.o', 'main.c', '-o', 'test')
                 assert run('./test').stdout == ref, (level, mode)
             for mode in ('0', '1'):
-                env = dict(os.environ, AIR_CROSS_SSA='1', AIR_CROSS_SSA_ALLOC=mode)
-                run(cc, level, '-fprofile-generate=graph.prof', '-c', 'unit.c',
-                    '-o', mode+'.o', env=env)
+                flags = ['--air-cross-ssa', '--air-cross-alloc' if mode == '1' else '--no-air-cross-alloc']
+                run(cc, level, *flags, '-fprofile-generate=graph.prof', '-c', 'unit.c',
+                    '-o', mode+'.o')
             assert (root / '0.o').read_bytes() == (root / '1.o').read_bytes()
 
 
         # Explicit aggressive tier enables the actual large-function cross
-        # allocator without any environment knobs. CLI wins over legacy env,
-        # and either off spelling is distinct from "not specified".
+        # allocator. The native CLI ignores old activation env, even when
+        # no individual switch was supplied. Last explicit switch wins.
         keys=('AIR_CROSS_SSA','AIR_CROSS_SSA_ALLOC','AIR_CROSS_SSA_SIMD','AIR_CROSS_SSA_LOOP_LOANS')
         clean=dict(os.environ, AIR_CROSS_SSA_TRACE='1')
         for key in keys: clean.pop(key,None)
@@ -104,9 +104,11 @@ def main():
             assert run('./test').stdout==ref, (label,flags)
             return (root/(label+'.o')).read_bytes()
         ordinary=policy('ordinary',['-O3'],clean,False,False)
+        assert ordinary==policy('ordinary-legacy-on',['-O3'],legacy_on,False,False)
         assert ordinary==policy('explicit-off',['-O3','--no-air-cross-ssa'],legacy_on,False,False)
         assert ordinary==policy('last-tier',['-O3-aggressive','-O3'],clean,False,False)
         agg=policy('agg',['-O3-aggressive'],clean,True,True)
+        assert agg==policy('agg-legacy-off',['-O3-aggressive'],legacy_off,True,True)
         assert agg==policy('alias',['--air-tier3'],clean,True,True)
         assert agg==policy('cli-on',['-O3-aggressive','--air-cross-ssa','--air-cross-alloc',
             '--air-cross-simd','--air-cross-loop-loans'],legacy_off,True,True)

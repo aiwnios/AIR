@@ -122,12 +122,11 @@ static bool dir_prefix(const char *s,const char *dir) {
   return len && !strncmp(s,dir,len) && (dir[len-1]=='/' || s[len]=='/');
 }
 
-/* CLI overrides a legacy variable (including explicitly disabling it).
- * Without either, only the explicitly selected aggressive tier opts in. */
-static bool native_cross_option(int cli,const char *legacy,bool aggressive) {
-  if(cli>=0)return cli!=0;
-  const char *v=getenv(legacy);
-  return v ? !strcmp(v,"1") : aggressive;
+/* Only explicit CLI and tier policy select native C features. The old
+ * activation variables are compatibility inputs for unmarked library
+ * producers, not inputs to a newly resolved C compiler invocation. */
+static bool native_cross_option(int cli,bool aggressive) {
+  return cli>=0 ? cli!=0 : aggressive;
 }
 
 #ifdef AIRC23_FE_EMBEDDED_MAIN
@@ -1073,8 +1072,8 @@ int main(int argc,char **argv) {
   }
   /* Explicit aggressive mode is the local `heavy` parser state, NOT
    * cir_options.heavy (ordinary -O3 also uses the existing heavy caps).
-   * Native-only policy attestation lets explicit opt-outs win even when an
-   * inherited environment requests the legacy experiment. */
+   * A marked native C policy ignores legacy activation environment, with
+   * explicit CLI enabling/disabling individual features. */
   bool native_cross_x64=o.target==FE_TARGET_X86_64&&active_abi.preset==AIR_ABI_SYSV&&
                         !o.x64_default_ms_abi&&!o.assembler_i386;
   bool native_cross_a64=o.target==FE_TARGET_AARCH64&&active_abi.preset==AIR_ABI_AAPCS64;
@@ -1083,13 +1082,13 @@ int main(int argc,char **argv) {
                     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
     cir_options.features_valid=true;
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SSA,
-      native_cross_option(cross_ssa,"AIR_CROSS_SSA",aggressive));
+      native_cross_option(cross_ssa,aggressive));
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_ALLOC,
-      native_cross_option(cross_alloc,"AIR_CROSS_SSA_ALLOC",aggressive));
+      native_cross_option(cross_alloc,aggressive));
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SIMD,
-      native_cross_option(cross_simd,"AIR_CROSS_SSA_SIMD",aggressive));
+      native_cross_option(cross_simd,aggressive));
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_LOOP_LOANS,
-      native_cross_x64&&native_cross_option(cross_loop_loans,"AIR_CROSS_SSA_LOOP_LOANS",aggressive));
+      native_cross_x64&&native_cross_option(cross_loop_loans,aggressive));
   }
   /* A custom RISC profile may move arguments or saved registers into the
      jump scratch or across the epilogue. Leave those tail calls alone. */

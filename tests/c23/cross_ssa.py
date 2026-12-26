@@ -57,9 +57,9 @@ with tempfile.TemporaryDirectory() as work:
     expected = run("./ref")
     for level in ("-O2", "-O3"):
         for mode in ("0", "1"):
-            env = dict(os.environ, AIR_CROSS_SSA="1", AIR_CROSS_SSA_TRACE="1",
-                       AIR_CROSS_SSA_ALLOC=mode)
-            proc = subprocess.run([cc, level, "--air-dom-gvn", "--air-simple-pre", "-c",
+            env = dict(os.environ, AIR_CROSS_SSA_TRACE="1")
+            flags = ["--air-cross-ssa", "--air-cross-alloc" if mode == "1" else "--no-air-cross-alloc"]
+            proc = subprocess.run([cc, level, *flags, "--air-dom-gvn", "--air-simple-pre", "-c",
                                    "unit.c", "-o", "unit.o"], cwd=root, env=env,
                                   stderr=subprocess.PIPE, timeout=60, text=True)
             if proc.returncode or not re.search(r"cross test applied=1 locals=[1-9]\d* phis=[1-9]", proc.stderr):
@@ -74,6 +74,6 @@ with tempfile.TemporaryDirectory() as work:
         (root / "guard.c").write_text("typedef unsigned long U; U guard(U x,U y){" +
                                       prefix + body + "return x;}")
         for mode in ("0", "1"):
-            run(cc, "-O2", "-std=gnu11", "-c", "guard.c", "-o", mode+".o",
-                env=dict(os.environ, AIR_CROSS_SSA=mode, AIR_CROSS_SSA_ALLOC=mode))
+            flags = ["--air-cross-ssa", "--air-cross-alloc"] if mode == "1" else ["--no-air-cross-ssa", "--no-air-cross-alloc"]
+            run(cc, "-O2", "-std=gnu11", *flags, "-c", "guard.c", "-o", mode+".o")
         assert (root / "0.o").read_bytes() == (root / "1.o").read_bytes()

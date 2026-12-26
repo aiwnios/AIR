@@ -119,13 +119,13 @@ with tempfile.TemporaryDirectory() as work:
     assert 'neon=2 spilled=0' in log and 'neon=0 spilled=2' in log, log
     run(GCC, '-O2', '-c', 'main.c', 'smash.s', 'generated.s')
     for level in ('-O2', '-O3'):
-        for compiler, opts, mode in [
-            (GCC, [], env),
-            (CC, ['--target=aarch64-linux-gnu'], dict(env, AIR_CROSS_SSA_ALLOC='0')),
-            (CC, ['--target=aarch64-linux-gnu'], env),
+        for compiler, opts, enabled in [
+            (GCC, [], False),
+            (CC, ['--target=aarch64-linux-gnu','--air-cross-ssa','--no-air-cross-alloc','--air-cross-simd'], False),
+            (CC, ['--target=aarch64-linux-gnu','--air-cross-ssa','--air-cross-alloc','--air-cross-simd'], True),
         ]:
-            log = run(compiler, level, *opts, '-c', 'kernels.c', '-o', 'unit.o', mode=mode).stderr
-            if compiler == CC and mode == env:
+            log = run(compiler, level, *opts, '-c', 'kernels.c', '-o', 'unit.o').stderr
+            if enabled:
                 assert re.search(r'cross-a64 .*resident_phis=[1-9]', log), log
                 assert re.search(r'cross-a64 .*fp=[1-9]', log), log
             else:
@@ -145,7 +145,9 @@ with tempfile.TemporaryDirectory() as work:
         run(QEMU,'./check')
         return (root/obj).read_bytes()
     normal=policy('policy-base',['-O3'],clean,False)
+    assert normal==policy('policy-base-legacy-on',['-O3'],env,False)
     agg=policy('policy-aggressive',['-O3-aggressive'],clean,True)
+    assert agg==policy('policy-aggressive-legacy-off',['-O3-aggressive'],off,True)
     assert agg==policy('policy-explicit',['-O3-aggressive','--air-cross-ssa','--air-cross-alloc','--air-cross-simd'],off,True)
     agg_off=policy('policy-agg-off',['--air-tier3','--no-air-cross-alloc'],clean,False)
     assert agg_off==policy('policy-off',['--air-tier3','--no-air-cross-alloc'],env,False)

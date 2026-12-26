@@ -79,13 +79,14 @@ def main():
         oracle.write_text(ORACLE)
         def run(cc, value, cross=False):
             env = dict(os.environ, AIR_LOOP_CACHE_TRACE="1")
-            for key in ("AIR_CROSS_SSA","AIR_CROSS_SSA_ALLOC","AIR_CROSS_SSA_SIMD"):
-                env[key] = "1" if cross else "0"
+            opts = []
+            if cc == aircc:
+                opts = ["--air-cross-ssa","--air-cross-alloc","--air-cross-simd"] if cross else ["--no-air-cross-ssa","--no-air-cross-alloc","--no-air-cross-simd"]
             if value is None:
                 env.pop("AIR_LOOP_CACHE", None)
             else:
                 env["AIR_LOOP_CACHE"] = value
-            cp = sp.run([cc, "-O3", "-fno-asynchronous-unwind-tables", "-c", src, "-o", obj],
+            cp = sp.run([cc, "-O3", *opts, "-fno-asynchronous-unwind-tables", "-c", src, "-o", obj],
                         env=env, capture_output=True, check=True, text=True)
             sp.run([host, "-O2", obj, oracle, "-o", exe], check=True)
             return obj.read_bytes(), sp.check_output([exe]), cp.stderr
