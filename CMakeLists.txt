@@ -2064,7 +2064,8 @@ if(AIR_BUILD_TESTS)
            "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/apl_stress.apltest"
            "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/growler_k_ported.apltest"
            "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/frontend_semantics.apltest"
-           "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/structural_axes.apltest")
+           "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/structural_axes.apltest"
+           "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/major_cells.apltest")
   if(Python3_Interpreter_FOUND)
     if(UNIX)
       add_test(NAME air_apl_repl_pty COMMAND "${Python3_EXECUTABLE}"
@@ -2078,6 +2079,10 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_apl_ffi_disabled COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/foreign.py" "$<TARGET_FILE:airpl>")
     endif()
+    add_test(NAME air_apl_major_cells_oracle COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/major_cells_oracle.py" "$<TARGET_FILE:airpl>")
+    add_test(NAME air_apl_exact_sum_grid COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/exact_sum_grid.py" "$<TARGET_FILE:airpl>")
     add_test(NAME air_apl_fold_order COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/fold_order.py" "$<TARGET_FILE:airpl>")
     add_test(NAME air_apl_frontend_effect_trace
