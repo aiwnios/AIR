@@ -237,6 +237,10 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/var_home_reuse.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_var_home_reuse PROPERTIES SKIP_RETURN_CODE "77")
+    add_test(NAME air_c23_loop_cache COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/loop_cache.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_loop_cache PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_call_affinity COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/call_affinity.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
@@ -1308,6 +1312,9 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_aarch64_switch_bit.py" "$<TARGET_FILE:airc>")
     set_tests_properties(air_aarch64_switch_bit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
+  add_executable(test_air_loop_cache tests/test_air_loop_cache.c)
+  target_link_libraries(test_air_loop_cache PRIVATE AIR::air)
+  add_test(NAME air_loop_cache COMMAND test_air_loop_cache)
   add_executable(test_air_loop tests/test_air_loop.c)
   target_link_libraries(test_air_loop PRIVATE AIR::air)
   add_test(NAME air_loop COMMAND test_air_loop)
