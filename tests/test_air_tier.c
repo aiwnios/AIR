@@ -1791,6 +1791,74 @@ static void test_t2_vectorize_policy(void) {
   assert(st.alloc_count == st.free_count);
 }
 
+static void test_skip_t0_and_t3_aggressive(void) {
+  AirTarget tgt = host_air_target();
+  AirValue v[64];
+  AirBlock blk[4];
+  uint8_t pf64[1];
+  AirFunction f;
+  build_skewed_branch_fn(&f, v, blk, pf64);
+
+  TestHostState st = {.target = tgt, .live_exec = 1};
+  AirTierHost host;
+  air_tier_host_init(&host);
+  air_tier_host_set_ctx(&host, &st);
+  air_tier_host_set_alloc_code(&host, test_alloc_code);
+  air_tier_host_set_free_code(&host, test_free_code);
+  air_tier_host_set_flush_code(&host, test_flush_code);
+  air_tier_host_set_on_promote(&host, test_on_promote);
+
+  AirTierConfig cfg;
+  air_tier_config_init(&cfg);
+  air_tier_config_set_skip_t0(&cfg, 1);
+  air_tier_config_set_enable_t3(&cfg, 1);
+  air_tier_config_set_t1_threshold(&cfg, 8);
+  air_tier_config_set_t2_threshold(&cfg, 4);
+  air_tier_config_set_direct_patch(&cfg, 1);
+  air_tier_config_set_name(&cfg, "skip_t0_t3_fn");
+
+  AirTierEntry *te = air_tier_compile_ex(tgt, &f, NULL, 0, &cfg, sizeof cfg,
+                                         &host, sizeof host, NULL);
+  assert(te != NULL);
+  /* Started directly at Tier 1 (zero Tier-0 baseline compile). */
+  assert(air_tier_entry_level(te) == 1);
+  assert(air_tier_entry_state(te) == AIR_TIER_STATE_T1);
+  assert(st.alloc_count == 1);
+  unsigned pgo_nb = 0;
+  assert(air_tier_entry_pgo_counters(te, &pgo_nb) != NULL && pgo_nb == 4);
+
+  typedef int64_t (*SkewFn)(int64_t);
+  SkewFn fn;
+  TEST_CAST_FN(fn, air_tier_entry_stub(te));
+
+  /* 8 calls in Tier 1 -> promotes directly to Tier 2 with live PGO. */
+  for (int i = 1; i <= 8; i++)
+    assert(fn((int64_t)i) == (int64_t)i * 3 + 7);
+  assert(air_tier_entry_level(te) == 2);
+  assert(st.promote_count == 1);
+  assert(st.promote_from[0] == 1 && st.promote_to[0] == 2);
+  assert(st.promote_stats[0].pgo_source == AIR_TIER_PGO_LIVE);
+
+  /* 4 calls in Tier 2 -> promotes to Tier 3 (aggressive tier). */
+  for (int i = 1; i <= 4; i++)
+    assert(fn((int64_t)i) == (int64_t)i * 3 + 7);
+  assert(air_tier_entry_level(te) == 3);
+  assert(st.promote_count == 2);
+  assert(st.promote_from[1] == 2 && st.promote_to[1] == 3);
+  assert(fn(0) == 11);
+  assert(fn(9) == 34);
+
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+
+  /* Reject out-of-range skip_t0 flag. */
+  AirTierConfig bad = cfg;
+  bad.skip_t0 = 2;
+  assert(air_tier_compile_ex(tgt, &f, NULL, 0, &bad, sizeof bad,
+                             &host, sizeof host, NULL) == NULL);
+  free(f.vars);
+}
+
 int main(void) {
   test_tier_supported_targets();
   test_function_clone_and_free();
@@ -1804,6 +1872,7 @@ int main(void) {
   test_live_t1_to_t2_measured_pgo();
   test_live_multithread_pgo_concurrent_tsan();
   test_live_pgo_inline_block_split();
+  test_skip_t0_and_t3_aggressive();
 #endif
   test_cross_target_all_five();
   test_failed_promotion_active_tier();

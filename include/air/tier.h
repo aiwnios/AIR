@@ -257,6 +257,9 @@ typedef struct {
    *  3 = Tier-3 only,
    * < 0 = disabled. */
   int cross_ssa;
+  /* Start directly at Tier 1 (warm optimizing + live PGO), skipping the
+   * unoptimized Tier-0 baseline compile and T0->T1 promotion entirely. */
+  uint8_t skip_t0;
 } AirTierConfig;
 
 /* Frozen offsets of the ABI descriptors. Never move these: a caller built
@@ -310,7 +313,8 @@ void air_tier_host_init(AirTierHost *host);
   X(vectorize_loops, int) \
   X(vectorize_unroll, uint8_t) \
   X(vectorize_max_values, uint16_t) \
-  X(cross_ssa, int)
+  X(cross_ssa, int) \
+  X(skip_t0, uint8_t)
 
 #define AIR_TIER_HOST_FIELDS(X) \
   X(ctx, void *) \

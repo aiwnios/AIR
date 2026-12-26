@@ -38,6 +38,7 @@ struct AirTierEntry {
   int t2_sched_mode;
   int t3_sched_mode;
   uint8_t direct_patch;
+  uint8_t skip_t0;
   uint8_t skip_t1;
   uint8_t has_loop;
   uint8_t enable_t3;
@@ -1274,6 +1275,12 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
   AirFunction *opt_f = used_legalized ? &legalized : f;
   if (ok) {
     opt_f->use_cfg_analysis = 1;
+    opt_f->heavy_opt = 1;
+    if (te->target_arch == AIR_TARGET_X64_SYSV ||
+        te->target_arch == AIR_TARGET_X64_WIN64) {
+      opt_f->x64_opt_flags |= AIR_X64_OPT_AGGRESSIVE_AOT | AIR_X64_OPT_REMAT |
+                              AIR_X64_OPT_CFG_THREAD | AIR_X64_OPT_VECTOR_SSA;
+    }
     /* Owner policy: counted-loop vectorization is on at Tier 1 and Tier 2.
        Tier 2 is the aggressive tier: several loops, full unroll, a real
        per-function budget. Run VPlan before scalar unroll so counted SIMD
@@ -1547,6 +1554,12 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
   AirFunction *opt_f = used_legalized ? &legalized : f;
   if (ok) {
     opt_f->use_cfg_analysis = 1;
+    opt_f->heavy_opt = 1;
+    if (te->target_arch == AIR_TARGET_X64_SYSV ||
+        te->target_arch == AIR_TARGET_X64_WIN64) {
+      opt_f->x64_opt_flags |= AIR_X64_OPT_AGGRESSIVE_AOT | AIR_X64_OPT_REMAT |
+                              AIR_X64_OPT_CFG_THREAD | AIR_X64_OPT_VECTOR_SSA;
+    }
     if (te->vectorize_loops >= 0) {
       opt_f->loop_vectorize = 1;
       opt_f->loop_vectorize_unroll =
@@ -2074,8 +2087,8 @@ static int tier_config_import(AirTierConfig *dst, const AirTierConfig *src,
  * patching, and an out-of-range scheduler mode selects a policy by accident. */
 static int tier_config_validate(const AirTierConfig *cfg, AirCompileError *error) {
   if (!cfg) return 1;
-  if (cfg->enable_t3 > 1 || cfg->direct_patch > 1 || cfg->skip_t1 > 1 ||
-      cfg->disable_unroll > 1 || cfg->disable_slp > 1 ||
+  if (cfg->enable_t3 > 1 || cfg->direct_patch > 1 || cfg->skip_t0 > 1 ||
+      cfg->skip_t1 > 1 || cfg->disable_unroll > 1 || cfg->disable_slp > 1 ||
       cfg->disable_jump_thread > 1 || cfg->disable_remat > 1)
     return air_compile_fail(error, "tier config flag field is not 0 or 1", 0);
   if (cfg->t1_sched_mode < -1 || cfg->t1_sched_mode > AIR_SCHED_MODE_EGRAPH ||
@@ -2181,6 +2194,7 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
     te->t3_sched_mode = cfg->t3_sched_mode;
     te->direct_patch = cfg->direct_patch;
     te->dispatch_slot = cfg->dispatch_slot;
+    te->skip_t0 = cfg->skip_t0;
     te->skip_t1 = cfg->skip_t1;
     te->enable_live_pgo = cfg->enable_live_pgo;
     te->pgo_profile = cfg->pgo_profile;
@@ -2266,6 +2280,98 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
         te->blobs[i].bytes = NULL;
       }
     }
+  }
+
+  /* Optional direct-to-Tier-1 startup (skip_t0): bypass the unoptimized Tier-0
+   * baseline compile and publish Tier 1 directly with its entry stub, live-PGO
+   * counters, and T1->T2 countdown prefix. Falls through to Tier 0 on error. */
+  if (te->skip_t0 && !te->skip_t1) {
+    tier_tel_begin(te);
+    AirFunction t1_f = {0};
+    AirTier1Body t1_body = {0};
+    AirTierPromoteStats pre_stats = {0};
+    uint64_t *ctrs = NULL;
+    unsigned ctrs_nb = 0;
+    unsigned *pgo_orig_map = NULL;
+    unsigned orig_nb = 0;
+    int t1_ok = air_function_clone(&te->f, &t1_f);
+    if (t1_ok) {
+      orig_nb = t1_f.nb;
+      (void)air_promote_scalar_frame_slots(&t1_f);
+      if (te->vectorize_loops == 0 || te->vectorize_loops == 1) {
+        t1_f.loop_vectorize = 1;
+        t1_f.loop_vectorize_unroll = te->vectorize_unroll ? te->vectorize_unroll : 2;
+        t1_f.loop_vectorize_max_values =
+            te->vectorize_max_values ? te->vectorize_max_values : 192;
+        t1_f.loop_vectorize_max_loops = 1;
+        t1_f.loop_vectorize_max_total = 512;
+        (void)tier_vectorize_function(te, &t1_f, &pre_stats, NULL, NULL);
+      }
+      AirUnrollCaps t1_caps = te->unroll_caps.max_trip ? te->unroll_caps
+                                                       : air_unroll_caps_t1();
+      tier_unroll_function(te, &t1_f, &pre_stats, NULL, NULL, &t1_caps,
+                           pre_stats.vectorized_loops ? NULL : &pgo_orig_map);
+      if (te->vectorize_loops >= 0 &&
+          tier_slp_f32_function(te, &t1_f, &pre_stats, NULL, NULL) > 0) {
+        free(pgo_orig_map);
+        pgo_orig_map = NULL;
+      }
+      if (te->enable_live_pgo >= 0 && !pre_stats.vectorized_loops && t1_f.nb > 0) {
+        ctrs = (uint64_t *)calloc(t1_f.nb, sizeof *ctrs);
+        if (ctrs) {
+          unsigned used = 0;
+          if (air_pgo_instrument_direct(&t1_f, ctrs, t1_f.nb, &used) && used == t1_f.nb) {
+            ctrs_nb = t1_f.nb;
+          } else {
+            free(ctrs);
+            ctrs = NULL;
+          }
+        }
+      }
+      if (!ctrs) {
+        free(pgo_orig_map);
+        pgo_orig_map = NULL;
+        orig_nb = 0;
+      }
+      if (te->host.inline_fn && t1_f.ncalls)
+        (void)te->host.inline_fn(te->host.ctx, &t1_f);
+      tier_slp_function(te, &t1_f, &pre_stats, NULL, NULL);
+      t1_ok = tier_prepare_body(obs, target, te->t1_sched_mode, te->cross_ssa,
+                                &t1_f, &t1_body);
+    }
+    void *raw_t1 = NULL;
+    void *t1_prefix = NULL;
+    if (t1_ok && t1_body.code.bytes && t1_body.code.size) {
+      t1_prefix = tier_publish(te, &t1_body.code, &t1_body.relocs, 1,
+                               &te->t1_counter, tier_promote_t2, 1,
+                               &raw_t1, NULL, error);
+    }
+    air_tier1_body_dispose(&t1_body);
+    air_function_free(&t1_f);
+    if (t1_prefix) {
+      if (ctrs) {
+        te->pgo_nblocks = ctrs_nb;
+        te->pgo_orig_map = pgo_orig_map;
+        te->pgo_orig_nb = orig_nb;
+        __atomic_store_n(&te->pgo_counters, ctrs, __ATOMIC_RELEASE);
+      } else {
+        free(pgo_orig_map);
+      }
+      tier_tel_record(te, 1, 0, __atomic_load_n(&te->t1_counter, __ATOMIC_RELAXED),
+                      1, AIR_TIER_REASON_NONE);
+      AirTierArchSizes sz = tier_arch_sizes(target);
+      te->entry_stub = (uint8_t *)t1_prefix - sz.stub_bytes;
+      te->tier0_code = raw_t1;
+      __atomic_store_n(&te->tier1_code, raw_t1, __ATOMIC_RELEASE);
+      __atomic_store_n(&te->active_tier, 1, __ATOMIC_RELEASE);
+      __atomic_store_n(&te->target, t1_prefix, __ATOMIC_RELEASE);
+      __atomic_store_n(&te->state, AIR_TIER_STATE_T1, __ATOMIC_RELEASE);
+      if (te->direct_patch && te->dispatch_slot)
+        __atomic_store_n(te->dispatch_slot, t1_prefix, __ATOMIC_RELEASE);
+      return te;
+    }
+    free(ctrs);
+    free(pgo_orig_map);
   }
 
   /* Compile Tier-0 baseline from a clone so te->f stays clean for T1/T2.
