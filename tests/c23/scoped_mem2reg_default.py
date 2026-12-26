@@ -96,7 +96,7 @@ int main(void) {
 """)
     # cursor is promoted by scoped C mem2reg; read-only scalar parameters
     # (start, cb) are already bound directly as CIR_PARAM at CIR creation time.
-    # Also verify the explicit AIR_NO_DIRECT_SCALAR=1 opt-out restores all 3.
+    # Also verify the explicit --no-air-direct-scalar opt-out restores all 3.
     for tier in ("-O2", "-O3"):
         text = build(tier)
         assert promoted(text) >= 1, text

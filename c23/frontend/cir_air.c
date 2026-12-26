@@ -3249,9 +3249,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->air_strict_aliasing)s.f.x64_opt_flags|=AIR_X64_OPT_STRICT_ALIAS;
       if(options->air_skip_verify)s.f.skip_verify=1;
       if(s.verbose_asm)
-        fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u aggressive=%u\n",
+        fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u aggressive=%u vector-ssa=%u\n",
                 s.src->name,(unsigned)s.f.enable_unroll,(unsigned)options->slp,
-                (unsigned)s.f.heavy_opt,!!(s.f.x64_opt_flags&AIR_X64_OPT_AGGRESSIVE_AOT));
+                (unsigned)s.f.heavy_opt,!!(s.f.x64_opt_flags&AIR_X64_OPT_AGGRESSIVE_AOT),
+                !!(s.f.x64_opt_flags&AIR_X64_OPT_VECTOR_SSA));
     }
     translate(&s);
     if(s.verbose_asm&&s.target==CIR_TARGET_X86_64)

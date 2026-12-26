@@ -1154,7 +1154,7 @@ static void cstartup_entry(CirModule *m,const Var *v,unsigned encoded,bool fini,
                            .section=section,.internal=true});
 }
 /* d.txt P0/P1: declaration-level object/mutability classification and optional
- * origin census (AIR_MEM_ORIGIN_CENSUS=1; opt-out AIR_NO_DIRECT_SCALAR=1).
+ * origin census (AIR_MEM_ORIGIN_CENSUS=1; opt-out --no-air-direct-scalar).
  * Walks the function body once to identify exact-width scalar parameters whose
  * address is never taken and which are never mutated after entry, allowing
  * direct CIR_PARAM SSA binding via cbind_value() with zero CIR_LOCAL/LOAD/STORE. */

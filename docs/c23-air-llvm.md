@@ -145,11 +145,11 @@ disagreement does not apply. This is a fixed-signature SysV checkpoint,
 not an assertion of all aggregate/extended C ABI coverage.
 ### Experimental direct entry-local binding
 
-`AIR_EXPERIMENTAL_DIRECT_LOCALS=1` (default off) additionally binds eligible
+`-O3-aggressive` (or `--air-direct-locals` as an explicit override) additionally binds eligible
 read-only scalar entry-prefix locals directly to their already-converted
 initializer CIR value. It is the same source policy for native and typed
 LLVM output, limited to O1+ without debug and subordinate to
-`AIR_NO_DIRECT_SCALAR=1`. No backend or serialized IR field is required.
+`--no-air-direct-scalar`. `--no-air-direct-locals` vetoes just this transformation. No backend or serialized IR field is required.
 The whole-function object mutation/address scan and bounded uninterrupted
 declaration-prefix proof are retained: uninitialized, non-scalar,
 volatile/atomic, escaped, captured, register-bound or cleanup objects
