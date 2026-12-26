@@ -109,10 +109,14 @@ typedef struct {
 /* A frontend can give labels that share a case body separate empty
  * blocks. Compare the effective destinations without mutating case maps
  * or rewriting any address-taken blocks. */
-static inline unsigned air_switch_case_body(const AirFunction *f, unsigned target) {
+static inline unsigned air_switch_case_body_protected(const AirFunction *f, unsigned target,
+                                                        const unsigned *protected_blocks) {
   for (unsigned hops = 0; hops < 8; hops++) {
     const AirBlock *b = &f->block[target];
-    if (b->start != b->end) break;
+    /* A native-private edge may have effects after the final AIR value.
+     * Its exact block identity is then part of the transfer contract, even
+     * when the compatibility value interval is empty. */
+    if (b->start != b->end || (protected_blocks && protected_blocks[target])) break;
     unsigned next;
     if (b->exit == AIR_JMP) next = b->target;
     else if (b->exit == AIR_NEXT) next = target + 1;
@@ -123,21 +127,26 @@ static inline unsigned air_switch_case_body(const AirFunction *f, unsigned targe
   return target;
 }
 
+static inline unsigned air_switch_case_body(const AirFunction *f, unsigned target) {
+  return air_switch_case_body_protected(f, target, NULL);
+}
+
 /* One bounded-storage scan, with early exit for ordinary multiway switches.
  * Only use a short chain when merging really shrinks it. A bit test needs
  * one nondefault destination and a window no wider than one machine word. */
-static inline AirSwitchKind air_switch_compact(const AirFunction *f, const AirBlock *b,
-                                                AirSwitchCompact *out) {
+static inline AirSwitchKind air_switch_compact_protected(const AirFunction *f, const AirBlock *b,
+                                                          AirSwitchCompact *out,
+                                                          const unsigned *protected_blocks) {
   const AirSwitch *sw = &f->switches[b->target];
   if (!sw->count || (sw->count == 1 && !f->switch_cases[sw->start].span))
     return AIR_SWITCH_GENERAL;
   const AirSwitchCase *c = &f->switch_cases[sw->start];
   uint64_t first = 0, last = 0, mask = 0;
   unsigned hit = 0, n = 0, nkeys = 0, nruns = 0;
-  unsigned dft = air_switch_case_body(f, sw->default_block);
+  unsigned dft = air_switch_case_body_protected(f, sw->default_block, protected_blocks);
   int bits = 1;
   for (unsigned j = 0; j < sw->count; j++) {
-    unsigned target = air_switch_case_body(f, c[j].block);
+    unsigned target = air_switch_case_body_protected(f, c[j].block, protected_blocks);
     if (target == dft) continue;
     uint64_t key = c[j].key;
     if (!n) { first = key; hit = target; }
@@ -173,6 +182,11 @@ static inline AirSwitchKind air_switch_compact(const AirFunction *f, const AirBl
     return AIR_SWITCH_RUNS;
   }
   return AIR_SWITCH_GENERAL;
+}
+
+static inline AirSwitchKind air_switch_compact(const AirFunction *f, const AirBlock *b,
+                                                AirSwitchCompact *out) {
+  return air_switch_compact_protected(f, b, out, NULL);
 }
 
 /* Four-byte relative entries, up to 16 KiB/table and at least 50% density.

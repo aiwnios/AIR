@@ -254,6 +254,10 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/loop_forward.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_loop_forward PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_unroll_jam COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/unroll_jam.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_unroll_jam PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_sched_hazard_policy COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/sched_hazard_policy.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_sched_hazard_policy PROPERTIES SKIP_RETURN_CODE 77)
@@ -1989,7 +1993,7 @@ if(AIR_BUILD_TESTS)
     add_test(NAME ${name} COMMAND test_${name})
   endforeach()
   if(TARGET test_air_cross_alloc)
-    target_link_options(test_air_cross_alloc PRIVATE "LINKER:--wrap=calloc")
+    target_link_options(test_air_cross_alloc PRIVATE "LINKER:--wrap=calloc" "LINKER:--wrap=realloc")
     target_link_options(test_a64_cross PRIVATE "LINKER:--wrap=calloc")
     if(TARGET aircc AND Python3_EXECUTABLE)
       add_test(NAME air_c23_a64_cross COMMAND "${Python3_EXECUTABLE}" -B

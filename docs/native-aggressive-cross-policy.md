@@ -86,6 +86,14 @@ change versus independent main's original parent-admission defaults.
 
 ## Holdouts and compatibility
 
+* `--air-unroll-jam` (ID 25) requires `-O3-aggressive` or `--air-tier3`
+  on native x64 SysV C. It defaults off. Both `--no-air-unroll-jam` and
+  `-fno-unroll-loops` disable it. After counted vectorization declines,
+  the scalar unroller can pair two adjacent rows of one rectangular nest.
+  It requires an even outer trip count, constant positive steps, and a
+  single ordinary in-place update with disjoint row spans. The two
+  counters must each run 2–64 iterations. The original loop remains the
+  fallback if the proof, private copy, verification, or code generation fails.
 * `--air-loop-cache` stays explicitly experimental, **not** part of the
   aggressive tier; `--no-air-loop-cache` disables it. The conservative alias guard in c7be8db does not prove
   the complete planner profitable or ready for automatic admission.

@@ -161,6 +161,161 @@ static void reused_snapshots(void) {
   }
 }
 
+/* Native-private phi edges: exact physical parallel semantics, clobbering
+ * calls, zero-trip loops, critical fallthrough and duplicate switch keys.
+ * The disabled plan must reproduce the ordinary allocated bytes. */
+static unsigned edge_rng=12345;
+static unsigned edge_rnd(void){edge_rng^=edge_rng<<13;edge_rng^=edge_rng>>17;edge_rng^=edge_rng<<5;return edge_rng;}
+static void edge_permutations(void){
+  unsigned regs[]={3,12,13,14,15};
+  for(unsigned t=0;t<4096;++t){
+    X64EdgeTransfer e={0};
+    for(unsigned j=0;j<5;++j){
+      unsigned dst=regs[j],src=regs[edge_rnd()%5];
+      if(edge_rnd()%4==0)continue;
+      e.dst_mask|=1u<<dst;e.src_mask|=1u<<src;e.input[dst]=(uint8_t)(src+1);++e.moves;
+    }
+    e.pre=e.src_mask;e.post=e.dst_mask;
+    assert(x64_edge_order(&e,11));
+    uint64_t before[16],after[16];
+    for(unsigned r=0;r<16;++r)before[r]=after[r]=UINT64_C(0xfafedeadbeef0000)+17*r+t;
+    for(unsigned k=0;k<e.nsteps;++k)after[e.steps[k].dst]=after[e.steps[k].src];
+    for(unsigned r=0;r<16;++r)if(e.input[r])assert(after[r]==before[e.input[r]-1]);
+    if(e.src_mask)assert(!x64_edge_order(&e,__builtin_ctz(e.src_mask)));
+  }
+  /* Explicit true three-cycle and fanout, machine instruction order. */
+  X64EdgeTransfer e={.dst_mask=(1u<<3)|(1u<<12)|(1u<<13)|(1u<<14),
+     .src_mask=(1u<<3)|(1u<<12)|(1u<<13),.moves=4};
+  e.input[3]=13;e.input[12]=14;e.input[13]=4;e.input[14]=4;e.pre=e.src_mask;e.post=e.dst_mask;
+  assert(x64_edge_order(&e,11)&&e.ncycles==1&&e.nsteps==5);
+  e.input[14]=17;assert(!x64_edge_order(&e,11));
+}
+static __attribute__((noinline)) void edge_clobber(void){
+  __asm__ volatile("xor %%r11,%%r11; xor %%r10,%%r10; xor %%r9,%%r9; xor %%r8,%%r8; xor %%rdi,%%rdi; xor %%rsi,%%rsi; xor %%eax,%%eax; xor %%edx,%%edx; xor %%ecx,%%ecx" ::: "cc","r11","r10","r9","r8","rdi","rsi","rax","rdx","rcx");
+}
+static unsigned edge_variants_hit,edge_cycles,edge_splits;
+static void edge_swap_loop(unsigned branch,unsigned call){
+  AirValue v[32];AirBlock b[6]={0};unsigned m=0,start=0;
+#define EMIT(OP,A,B,I) (v[m]=V(OP,A,B,I),m++)
+#define GET(S) EMIT(VGET,0,0,S)
+#define SET(S,X) EMIT(VSET,X,0,S)
+#define IMM(X) EMIT(IMM,0,0,X)
+#define BL(K,E,R,T) (b[K]=(AirBlock){.start=start,.end=m,.exit=E,.result=R,.target=T},start=m)
+  unsigned arg=EMIT(ARG,0,0,0);SET(0,arg);unsigned x=IMM(31);SET(1,x);x=IMM(73);SET(2,x);
+  BL(0,AIR_SWITCH,arg,0);
+  unsigned cond=GET(0);BL(1,AIR_JNZ,cond,3);
+  x=GET(1);BL(2,AIR_RET,x,0);
+  x=GET(1);unsigned y=GET(2);SET(1,y);SET(2,x);
+  if(call){unsigned c=IMM((uintptr_t)edge_clobber);EMIT(CALL,c,0,0);}
+  unsigned count=GET(0),one=IMM(1);count=EMIT(SUB,count,one,0);SET(0,count);
+  BL(3,AIR_NEXT,0,0);
+  unsigned nb=5;
+  /* More than 16 distinct physical split destinations force the dense
+   * switch-table path. Every key still has the same logical loop header. */
+  unsigned extra=branch==3?18:2;
+  AirSwitch sw[2]={{0,2,1},{2,extra,1}};
+  AirSwitchCase cases[20]={{.key=1,.block=1},{.key=2,.block=1}};
+  for(unsigned k=0;k<extra;++k)cases[k+2]=(AirSwitchCase){.key=k+3,.block=1};
+  if(branch==1){cond=GET(0);BL(4,AIR_JNZ,cond,1);BL(5,AIR_JMP,0,1);nb=6;}
+  else if(branch>=2){cond=GET(0);BL(4,AIR_SWITCH,cond,1);}
+  else BL(4,AIR_JMP,0,1);
+  AirVar slots[]={{AIR_U64,4},{AIR_U64,4},{AIR_U64,3}};
+  AirFunction f={.block=b,.nb=nb,.v=v,.nv=m,.vars=slots,.nvars=3,.argc=1,.param_f64=(uint8_t[]){0},
+      .switches=sw,.nswitches=branch>=2?2:1,.switch_cases=cases,.nswitch_cases=branch>=2?extra+2:2,.is_aot=1};
+  AirCall c={0};if(call){f.calls=&c;f.ncalls=1;}
+  AirCrossSource source[]={{1,42,AIR_U64,1,64,1},{2,43,AIR_U64,1,64,1},{3,44,AIR_U64,1,64,1}};
+  unsigned old_nv=0,old_nb=0; size_t old_len=0; uint8_t *old_bytes=NULL;
+  for(unsigned mode=0;mode<3;++mode){
+    AirCrossRequest r={.source=source,.count=3,.allocate=1};AirCross x={0};AirCrossLower l={0};X64EdgePlans p={0};
+    assert(air_cross_build(&x,&f,&r)&&x64_cross_plan(&x,&l));
+    if(mode){l.direct_edge=x64_cross_edge_take;l.direct_edge_ctx=&p;if(mode==2)p.disabled=1;}
+    assert(air_cross_lower(&x,&l)&&x64_cross_edges_verify(&l,&p));
+    if(!mode){old_nv=l.out.nv;old_nb=l.out.nb;}else assert(l.out.nb==old_nb);
+    if(mode==1){
+      unsigned moved=0;for(unsigned i=0;i<p.count;++i){
+        X64EdgeTransfer *e=p.edge+i,check; moved+=e->moves;
+        unsigned *pre=l.borders+x.graph.n+e->pred,saved=*pre;
+        *pre&=~e->src_mask;assert(!x64_cross_edge_proof(&l,e->edge,e->ordinal,e->block,e->target,&check));*pre=saved;
+        unsigned d=__builtin_ctz(e->dst_mask),home=e->src_home[d];int save=l.regs[home];l.regs[home]=-1;
+        assert(!x64_cross_edge_proof(&l,e->edge,e->ordinal,e->block,e->target,&check));l.regs[home]=save;
+        assert(x64_cross_edge_proof(&l,e->edge,e->ordinal,e->block,e->target,&check));
+        if(e->moves>1) {
+          unsigned d1=__builtin_ctz(e->dst_mask & ~(1u<<d)),other=e->dst_home[d1];
+          int old=l.regs[other];l.regs[other]=d;
+          assert(!x64_cross_edge_proof(&l,e->edge,e->ordinal,e->block,e->target,&check));l.regs[other]=old;
+          /* Mutate exactly one move's typed source/dest pair to a
+           * floating view: the whole mixed edge must be declined. */
+          unsigned first=x.head[e->succ];int mixed_checked=0;
+          for(unsigned ph=first;ph;ph=x.phi[ph].next) {
+            AirCrossInput *in=x.input+x.phi[ph].first+e->ordinal;
+            AirCrossValue *a=x.value+in->value,*v=x.value+x.phi[ph].id;
+            if(air_cross_move(&x,x.phi+ph,in) && v->home-1==e->dst_home[d]) {
+              AirType ta=a->type,tv=v->type,la=l.locations[a->home-1].type,lv=l.locations[v->home-1].type;
+              a->type=v->type=AIR_F64;l.locations[a->home-1].type=l.locations[v->home-1].type=AIR_F64;
+              assert(!x64_cross_edge_proof(&l,e->edge,e->ordinal,e->block,e->target,&check));
+              a->type=ta;v->type=tv;l.locations[a->home-1].type=la;l.locations[v->home-1].type=lv;
+              mixed_checked=1;break;
+            }
+          }
+          assert(mixed_checked);
+        }
+        assert(l.live_out[e->block]==(e->pre|e->post));
+      }
+      assert(old_nv-l.out.nv==2*moved);
+      edge_variants_hit+=p.count>0;
+    }else if(mode==2){assert(!p.count&&l.out.nv==old_nv);}
+    AirAllocation a={0};AirOffsets o={0};X64Layout lay={0};X64Stream code={0};
+    assert(air_reserve_values(&l.out,&a));for(unsigned k=0;k<l.out.nb;++k)air_liveness_block(&l.out,&a,&l.out.block[k]);
+    X64Holes h={.out=l.live_out,.edge_plans=p.count?&p:NULL};
+    assert(x64_allocate_mode(&l.out,&a,&lay,NULL,0,l.regs,l.nlocations,&h));
+    assert(x64_verify_allocation(&l.out,&a,&lay));
+    if(p.count) {
+      X64EdgeTransfer *e=p.edge; unsigned target=e->target; e->target=e->block;
+      assert(!x64_edge_verify_native(&l.out,&a,&lay)); e->target=target;
+      unsigned saved=h.out[e->block]; h.out[e->block]&=~e->src_mask;
+      assert(!x64_edge_verify_native(&l.out,&a,&lay)); h.out[e->block]=saved;
+      assert(x64_edge_verify_native(&l.out,&a,&lay));
+    }
+    assert(x64_generate_mode(&l.out,&a,&lay,&o,&code,0));
+    if(!mode){old_len=code.len;old_bytes=malloc(old_len);assert(old_bytes);memcpy(old_bytes,code.bytes,old_len);}
+    if(mode==2)assert(code.len==old_len&&!memcmp(code.bytes,old_bytes,old_len));
+    if(mode==1)for(unsigned i=0;i<p.count;++i){edge_cycles+=p.edge[i].ncycles;edge_splits+=p.edge[i].block!=l.block_map[p.edge[i].pred];}
+    void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);assert(page!=MAP_FAILED);
+    memcpy(page,code.bytes,code.len);assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+    uint64_t(*fn)(uint64_t)=page;
+    for(unsigned i=0;i<128;++i)assert(fn(i)==((i&1)?73:31));
+    assert(!munmap(page,code.len));dispose_code(&code,&h,&lay,&o,&a);x64_cross_edges_dispose(&p);air_cross_dispose(&l);air_cross_free(&x);
+  }
+  free(old_bytes);
+  if (!branch && !call) {
+    extern int air_codegen_x64_sysv_cross(AirFunction *,AirAllocation *,AirMachineCode *,AirRelocs *,AirCompileError *);
+    AirMachineCode mc[2]={0};
+    for(unsigned mode=0;mode<2;++mode) {
+      AirFunction jit={0};assert(air_function_clone(&f,&jit));
+      AirFeatures feat={0};assert(air_features_set(&feat,AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS,mode));
+      air_function_set_features(&jit,feat); /* deliberately retain is_aot=1 */
+      AirAllocation a={0};assert(air_reserve_values(&jit,&a));
+      for(unsigned k=0;k<jit.nb;++k)air_liveness_block(&jit,&a,&jit.block[k]);
+      assert(air_codegen_x64_sysv_cross(&jit,&a,&mc[mode],NULL,NULL));
+      free(a.reg);free(a.spill);free(a.last);free(a.var_reg);free(a.var_slot);
+      air_allocation_segments_dispose(&a);air_function_free(&jit);
+    }
+    assert(mc[0].size==mc[1].size&&!memcmp(mc[0].bytes,mc[1].bytes,mc[0].size));
+    for(unsigned i=0;i<2;++i)air_machine_code_dispose(&mc[i]);
+  }
+#undef EMIT
+#undef GET
+#undef SET
+#undef IMM
+#undef BL
+}
+static void edge_transfers(void) {
+  edge_permutations();
+  for(unsigned branch=0;branch<4;++branch)for(unsigned call=0;call<2;++call)
+    edge_swap_loop(branch,call);
+  assert(edge_variants_hit==8&&edge_cycles&&edge_splits);
+}
+
 static void boundary(void) {
   unsigned n = 65536;
   AirValue *v = calloc(n + 5, sizeof *v);
@@ -194,9 +349,18 @@ static void boundary(void) {
  * words needed by the planner on the scheduled function and fail only
  * that calloc in a fresh compilation. The original adapter must then
  * produce the same bytes as if it had been explicitly requested. */
-static size_t fail_words, fail_bytes;
+static size_t fail_words, fail_bytes, edge_fail_words;
+static int edge_fail_armed, edge_alloc_seen, edge_injected;
 void *__real_calloc(size_t count, size_t size);
+void *__real_realloc(void *ptr,size_t size);
+void *__wrap_realloc(void *ptr,size_t size) {
+  if(edge_fail_armed && size==8*sizeof(X64EdgeTransfer))edge_alloc_seen=1;
+  return __real_realloc(ptr,size);
+}
 void *__wrap_calloc(size_t count, size_t size) {
+  if(edge_fail_armed&&edge_alloc_seen&&edge_fail_words&&count==edge_fail_words&&size==sizeof(unsigned)){
+    edge_fail_words=0;edge_injected=1;return NULL;
+  }
   if (fail_words && count == fail_words && size == sizeof(unsigned)) {
     fail_words = 0;
     return NULL;
@@ -207,6 +371,62 @@ void *__wrap_calloc(size_t count, size_t size) {
   }
   return __real_calloc(count, size);
 }
+
+/* A real public AOT trial with >64 blocks and accepted edges. Fail the
+ * hole-tree allocation only after the native plan storage was allocated;
+ * the old allocated (not uncolored) trial must produce identical bytes. */
+static void public_edge_rollback(void){
+ enum { N=72, NB=1+3*N+1 };
+ AirValue v[2048]; AirBlock b[NB]; unsigned m=0,start=0;
+#define E(OP,A,B,I) (v[m]=V(OP,A,B,I),m++)
+#define GET(S) E(VGET,0,0,S)
+#define SET(S,X) E(VSET,X,0,S)
+#define IMM(X) E(IMM,0,0,X)
+#define BL(K,E,R,T) (b[K]=(AirBlock){.start=start,.end=m,.exit=E,.result=R,.target=T},start=m)
+ unsigned x=E(ARG,0,0,0);SET(0,x); x=E(ARG,0,0,1);
+ for(unsigned j=1;j<=3;++j){unsigned k=IMM(j),a=E(ADD,x,k,0);SET(j,a);}
+ BL(0,AIR_NEXT,0,0);
+ for(unsigned i=0;i<N;++i){
+  unsigned h=1+3*i,cond=GET(0);BL(h,AIR_JNZ,cond,h+2);
+  unsigned a=GET(1),y=GET(2),z=GET(3),c=IMM(3),d=E(MUL,y,c,0),e=IMM(7),g=E(MUL,z,e,0),r=E(ADD,a,d,0);
+  r=E(ADD,r,g,0);BL(h+1,AIR_RET,r,0);
+  a=GET(1);y=GET(2);z=GET(3);SET(1,y);SET(2,z);SET(3,a);
+  unsigned fuel=GET(0),one=IMM(1),f=E(SUB,fuel,one,0);SET(0,f);
+  a=GET(1);one=IMM(1);cond=E(AND,a,one,0);BL(h+2,AIR_JNZ,cond,1+3*((i+19)%N));
+ }
+ BL(NB-1,AIR_JMP,0,1);
+ AirVar vars[]={{AIR_U64,4},{AIR_U64,4},{AIR_U64,4},{AIR_U64,4}};
+ AirCrossSource source[]={{1,42,AIR_U64,1,64,1},{2,43,AIR_U64,1,64,1},{3,44,AIR_U64,1,64,1},{4,45,AIR_U64,1,64,1}};
+ AirFunction input={.is_aot=1,.argc=2,.param_f64=(uint8_t[]){0,0},.v=v,.nv=m,.block=b,.nb=NB,.vars=vars,.nvars=4};
+ assert(air_valid(&input));
+ AirMachineCode mc[3]={0};
+ for(unsigned mode=0;mode<3;++mode){
+  AirFunction f={0};assert(air_function_clone(&input,&f));
+  AirFeatures feat={0};assert(air_features_set(&feat,AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS,mode!=0));air_function_set_features(&f,feat);
+  AirCrossRequest r={.source=source,.count=4,.allocate=1};
+  if(mode==2)edge_fail_armed=1;
+  assert(air_compile_cross(&f,&mc[mode],NULL,NULL,&r));
+  edge_fail_armed=0;assert(r.allocated);
+  if(mode==1){
+   AirCross x={0};AirCrossLower l={0};X64EdgePlans p={0};
+   assert(air_cross_build(&x,&f,&r)&&x64_cross_plan(&x,&l));
+   l.direct_edge=x64_cross_edge_take;l.direct_edge_ctx=&p;
+   assert(air_cross_lower(&x,&l)&&x64_cross_edges_verify(&l,&p)&&p.count>0);
+   edge_fail_words=2*l.out.nv;
+   x64_cross_edges_dispose(&p);air_cross_dispose(&l);air_cross_free(&x);
+  }
+  air_function_free(&f);
+ }
+ assert(edge_injected&&edge_alloc_seen&&!edge_fail_words);
+ assert(mc[0].size==mc[2].size&&!memcmp(mc[0].bytes,mc[2].bytes,mc[0].size));
+ for(unsigned i=0;i<3;++i)air_machine_code_dispose(&mc[i]);
+#undef E
+#undef GET
+#undef SET
+#undef IMM
+#undef BL
+}
+
 
 static void fallback(void) {
   enum { N = 82 };
@@ -1129,5 +1349,7 @@ int main(void) {
   loop();
   boundary();
   reused_snapshots();
+  edge_transfers();
+  public_edge_rollback();
   return 0;
 }

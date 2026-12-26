@@ -750,7 +750,8 @@ static inline int air_cross_build(AirCross *x, const AirFunction *f, AirCrossReq
 typedef struct {
   unsigned block, value;
 } AirCrossSnapshot;
-typedef struct {
+typedef struct AirCrossLower AirCrossLower;
+struct AirCrossLower {
   AirCross *x;
   AirFunction out;
   uint32_t *map, *scratch;
@@ -770,7 +771,15 @@ typedef struct {
    * physical handle. Only ordinary reads in certified loop members use it. */
   unsigned loan_id, loan_home, loan_pre, loan_read;
   uint8_t *loan_members;
-} AirCrossLower;
+  /* Optional native consumer of an entire colored phi edge. Null preserves
+   * the compatibility adapter and all shared/portable callers. Return 1
+   * only after recording the actual final transfer block and physical plan;
+   * 0 emits the old copies, -1 rejects this private trial. */
+  int (*direct_edge)(AirCrossLower *, unsigned edge, unsigned ordinal,
+                     unsigned block, unsigned target, void *ctx);
+  void *direct_edge_ctx;
+  const unsigned *block_map, *split_map; /* borrowed from map, native verification only */
+};
 static inline void air_cross_dispose(AirCrossLower *l) {
   AirFunction *o = &l->out;
   free(o->v);
@@ -879,6 +888,18 @@ static inline void air_cross_copies(AirCrossLower *l, unsigned e, unsigned ordin
   }
 }
 
+static inline void air_cross_transfer(AirCrossLower *l, unsigned e, unsigned ordinal,
+                                      unsigned block, unsigned target, int moves) {
+  if (moves && l->direct_edge) {
+    int accepted = l->direct_edge(l, e, ordinal, block, target, l->direct_edge_ctx);
+    if (accepted) {
+      if (accepted < 0) l->overflow = 1;
+      return;
+    }
+  }
+  air_cross_copies(l, e, ordinal);
+}
+
 static inline int air_cross_snapshot_enabled(const AirFunction *f) {
   return f->is_aot && air_function_feature_or_legacy(f,AIR_OPT_FEATURE_CROSS_SNAPSHOTS,
                                                     f->x64_opt_flags&AIR_OPT_CROSS_SNAPSHOTS);
@@ -902,6 +923,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   l->scratch = l->map + m;
   unsigned *block = l->scratch + x->np + 1, *split = block + n, *ordinal = split + edges,
            *moves = ordinal + edges, *opaque = moves + edges;
+  if (l->direct_edge) { l->block_map = block; l->split_map = split; }
   for (unsigned p = 1; p <= x->np; p++) {
     AirCrossPhi *phi = x->phi + p;
     for (unsigned j = 0; j < phi->count; j++) {
@@ -1053,7 +1075,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       air_cross_emit(l, (AirValue){.op = AIR_VSET, .type = d->type, .a = value, .imm = l->loan_home - 1});
     }
     if (g->reachable[b] && end - first == 1)
-      air_cross_copies(l, first, ordinal[first]);
+      air_cross_transfer(l, first, ordinal[first], block[b], block[g->to[first]], moves[first]);
     bb->end = o->nv;
     if (bb->exit == AIR_SWITCH) {
       AirSwitch sw = f->switches[old->target];
@@ -1075,7 +1097,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
     if (bb->exit == AIR_JNZ && split[first]) {
       AirBlock *edge = o->block + split[first];
       edge->start = o->nv;
-      air_cross_copies(l, first, ordinal[first]);
+      air_cross_transfer(l, first, ordinal[first], split[first], block[g->to[first]], moves[first]);
       edge->end = o->nv;
       edge->exit = AIR_JMP;
       edge->target = block[g->to[first]];
@@ -1085,7 +1107,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
     if (split[e] >= next) {
       AirBlock *edge = o->block + split[e];
       edge->start = o->nv;
-      air_cross_copies(l, e, ordinal[e]);
+      air_cross_transfer(l, e, ordinal[e], split[e], block[g->to[e]], moves[e]);
       edge->end = o->nv;
       edge->exit = AIR_JMP;
       edge->target = block[g->to[e]];

@@ -51,6 +51,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("c-private-copy-loop", private_copy_loop, false) \
   X("c-direct-risc-frame-offsets", direct_risc_frame_offsets, 0) \
   X("loop-idioms", loop_idioms, 0) \
+  X("unroll-jam", unroll_jam, false) \
   X("loop-vectorize", loop_vectorize, 0) \
   X("frame-slp", frame_slp, -1) \
   X("strict-aliasing", air_strict_aliasing, -1) \
@@ -73,6 +74,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("cross-loop-loans", cross_loop_loans, 0) \
   X("cross-snapshots", cir_options.cross_snapshots, false) \
   X("cross-direct-exports", cir_options.cross_direct_exports, false) \
+  X("cross-edge-transfers", cross_edge_transfers, 0) \
   X("loop-cache", loop_cache, false) \
   X("loop-forward", loop_forward, false) \
   X("x64-void-return", x64_void_return, false) \

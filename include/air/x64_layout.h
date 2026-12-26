@@ -413,9 +413,27 @@ typedef struct {
 } X64MultiAddress;
 enum { X64_MULTI_ADDRESS_LIMIT = 64 };
 
+/* Native-private complete parallel edge transfer. No block-global AIR
+ * operand or public machine IR. The source/dest home indices survive
+ * assignment verification; the pointer lives only in this x64 trial. */
+typedef struct { uint8_t dst, src; } X64EdgeMove;
+typedef struct {
+  unsigned edge, ordinal, pred, succ, block, target, pre, post;
+  unsigned src_mask, dst_mask, moves;
+  uint8_t input[16]; /* destination color -> source color + 1 */
+  unsigned src_home[16], dst_home[16];
+  X64EdgeMove steps[32];
+  unsigned nsteps, ncycles;
+} X64EdgeTransfer;
+typedef struct {
+  X64EdgeTransfer *edge;
+  unsigned *by_block, count, cap, blocks;
+  int disabled;
+} X64EdgePlans;
 typedef struct {
   unsigned *out, *tree, n, palette[2];
   unsigned local, segmented, frames, vars, simd, loan_read;
+  X64EdgePlans *edge_plans;
 } X64Holes;
 
 typedef struct {
@@ -3468,10 +3486,12 @@ static int x64_emit_switch(X64Stream *s, const AirFunction *f, const AirBlock *b
                            const AirAllocation *a, const X64Layout *l,
                            unsigned next, const unsigned *offs) {
   const AirSwitch *sw = &f->switches[b->target];
-  unsigned dft = air_switch_case_body(f, sw->default_block);
+  const unsigned *protected_blocks = l->holes && l->holes->edge_plans ?
+      l->holes->edge_plans->by_block : NULL;
+  unsigned dft = air_switch_case_body_protected(f, sw->default_block, protected_blocks);
   const AirSwitchCase *c = sw->count ? f->switch_cases + sw->start : NULL;
   AirSwitchCompact compact;
-  AirSwitchKind kind = air_switch_compact(f, b, &compact);
+  AirSwitchKind kind = air_switch_compact_protected(f, b, &compact, protected_blocks);
   AirSwitchPlan p = kind == AIR_SWITCH_GENERAL ? air_switch_plan(f, b) : (AirSwitchPlan){0};
   AirSwitchCluster cluster = {0};
   if (kind == AIR_SWITCH_GENERAL && !p.span) cluster = air_switch_cluster_plan(f, b);
@@ -4182,9 +4202,120 @@ static int x64_pair_keep_x_reg(const AirFunction *f, const X64Layout *L) {
   return 13;
 }
 
+/* Resolve a register-only simultaneous assignment. No integer argument
+ * setup, stack loads, or new virtual homes. A cycle saves one old target
+ * in the reserved scratch and replaces every pending read of that target. */
+static inline int x64_edge_order(X64EdgeTransfer *e, unsigned scratch) {
+  if (!e || scratch >= 16 || (e->dst_mask | e->src_mask) >> 16 ||
+      ((e->dst_mask | e->src_mask | e->pre | e->post) & (1u << scratch)))
+    return 0;
+  unsigned pending = e->dst_mask, sources = 0;
+  uint8_t input[16];
+  memcpy(input, e->input, sizeof input);
+  e->nsteps = e->ncycles = 0;
+  for (unsigned i = 0; i < 16; ++i) {
+    if (!(pending & (1u << i))) { if (input[i]) return 0; continue; }
+    if (!input[i] || input[i] > 16) return 0;
+    sources |= 1u << (input[i] - 1);
+    if (input[i] == i + 1) pending &= ~(1u << i);
+  }
+  if (sources != e->src_mask || (unsigned)__builtin_popcount(e->dst_mask) != e->moves) return 0;
+  while (pending) {
+    unsigned needed = 0;
+    for (unsigned m = pending; m; m &= m - 1)
+      needed |= 1u << (input[__builtin_ctz(m)] - 1);
+    unsigned ready = pending & ~needed;
+    if (!ready) {
+      unsigned d = __builtin_ctz(pending);
+      if (e->nsteps == sizeof e->steps / sizeof *e->steps) return 0;
+      e->steps[e->nsteps++] = (X64EdgeMove){scratch, d};
+      ++e->ncycles;
+      for (unsigned m = pending; m; m &= m - 1) {
+        unsigned j = __builtin_ctz(m);
+        if (input[j] == d + 1) input[j] = scratch + 1;
+      }
+    } else for (unsigned m = ready; m; m &= m - 1) {
+      unsigned d = __builtin_ctz(m);
+      if (e->nsteps == sizeof e->steps / sizeof *e->steps) return 0;
+      e->steps[e->nsteps++] = (X64EdgeMove){d, input[d] - 1};
+      pending &= ~(1u << d);
+    }
+  }
+  /* Mandatory independent symbolic simultaneous-move check, including
+   * untouched live-through registers and scratch disjointness. */
+  unsigned token[16];
+  for (unsigned i = 0; i < 16; ++i) token[i] = i;
+  for (unsigned i = 0; i < e->nsteps; ++i)
+    token[e->steps[i].dst] = token[e->steps[i].src];
+  for (unsigned i = 0; i < 16; ++i) {
+    unsigned bit = 1u << i;
+    if (e->dst_mask & bit) {
+      if (token[i] != (unsigned)e->input[i] - 1) return 0;
+    } else if (((e->pre | e->post) & bit) && token[i] != i) return 0;
+  }
+  return 1;
+}
+
+static inline int x64_edge_scalar(AirType t) {
+  return t == AIR_I64 || t == AIR_U64 || t == AIR_BOOL;
+}
+
+static int x64_edge_verify_native(const AirFunction *f, const AirAllocation *a,
+                                   X64Layout *l) {
+  X64Holes *h = l->holes;
+  X64EdgePlans *p = h ? h->edge_plans : NULL;
+  if (!p) return 1;
+  if (!p->edge || !p->by_block || !p->count || p->count > f->nb ||
+      p->blocks != f->nb || !h->out || !a->var_reg || AIR_X64_WIN64 ||
+      l->abi.explicit_profile || l->opaque_asm || l->phi_moves ||
+      h->simd || h->loan_read || l->tmp2 >= 16 ||
+      f->x64_cfi || f->x64_debug || f->block_counts || f->branch_prob)
+    return 0;
+  for (unsigned b = 0; b < p->blocks; ++b) {
+    unsigned k = p->by_block[b];
+    if (k > p->count || (k && p->edge[k-1].block != b)) return 0;
+  }
+  for (unsigned k = 0; k < p->count; ++k) {
+    X64EdgeTransfer *e = p->edge + k;
+    if (e->block >= f->nb || e->target >= f->nb || p->by_block[e->block] != k+1 ||
+        !e->moves || !e->src_mask || !e->dst_mask ||
+        (e->src_mask & ~e->pre) || (e->dst_mask & ~e->post) ||
+        ((e->post & ~e->dst_mask) & ~e->pre) ||
+        ((e->src_mask | e->dst_mask) & ~h->palette[0]) ||
+        ((e->pre | e->post) & ~h->out[e->block])) return 0;
+    const AirBlock *b = f->block + e->block;
+    if (b->exit == AIR_NEXT ? e->target != e->block+1 :
+        b->exit != AIR_JMP || b->target != e->target) return 0;
+    for (unsigned m = e->dst_mask; m; m &= m-1) {
+      unsigned d = __builtin_ctz(m);
+      if (d >= 16 || !e->input[d] || e->input[d] > 16 ||
+          e->src_home[d] >= f->nvars || e->dst_home[d] >= f->nvars) return 0;
+      unsigned src = e->input[d] - 1;
+      AirType t = f->vars[e->src_home[d]].type;
+      if (!x64_edge_scalar(t) || f->vars[e->dst_home[d]].type != t ||
+          a->var_reg[e->src_home[d]] != (int)src ||
+          a->var_reg[e->dst_home[d]] != (int)d ||
+          !air_x64_abi_saved_gpr(&x64_abi, src) || !air_x64_abi_saved_gpr(&x64_abi, d)) return 0;
+    }
+    if (!x64_edge_order(e, l->tmp2)) return 0;
+  }
+  return 1;
+}
+
+static inline int x64_edge_emit(X64Stream *s, const X64Layout *l, unsigned b) {
+  const X64EdgePlans *p = l->holes ? l->holes->edge_plans : NULL;
+  if (!p || !p->by_block[b]) return 1;
+  const X64EdgeTransfer *e = p->edge + p->by_block[b] - 1;
+  if (!x64_ensure(s, e->nsteps * 4 + 16)) return 0;
+  for (unsigned i = 0; i < e->nsteps; ++i)
+    x64_mov(s, e->steps[i].dst, e->steps[i].src);
+  return !s->failed;
+}
+
 static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
                              X64Layout *L, AirOffsets *off, X64Stream *s,
                              int keep_value_offsets) {
+  if (!x64_edge_verify_native(f, a, L)) return 0;
   /* Resolve the feature request once at generation entry, not during
    * individual paired emissions. Keep the expensive register proof lazy. */
   int pair_keep_x = (!AIR_X64_WIN64 && f->is_aot &&
@@ -7323,6 +7454,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     /* ---- Block Terminator ---- */
     if (!x64_ensure(s, 128)) { return 0; }
     s->value_pos = b->end; /* the exit consumes b->result at the block end */
+    /* Native-private unconditional edge assignments precede the terminator
+     * boundary, so all physical branch/switch fixups see their bytes. */
+    if (!x64_edge_emit(s, L, k)) return 0;
     off->end[k] = s->len;
     if (b->exit == AIR_RET) {
       if (!tail_returned) {

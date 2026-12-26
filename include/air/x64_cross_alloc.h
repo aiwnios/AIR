@@ -439,6 +439,117 @@ static void x64_cross_loop_loan(X64CrossRanges *r, AirCross *x, AirCrossLower *l
   free(busy); free(flags);
 }
 
+/* Proof on the existing colored graph, not on textual or mutable slot
+ * identity. Every nontrivial phi input on this original edge must be
+ * a remote, fully resident scalar transfer with an exact view. */
+static int x64_cross_edge_proof(AirCrossLower *l, unsigned edge, unsigned ordinal,
+                                unsigned block, unsigned target, X64EdgeTransfer *e) {
+  AirCross *x = l->x;
+  AirFlow *g = &x->graph;
+  unsigned n = g->n;
+  if (!l->regs || !l->locations || !l->borders || l->loan_id ||
+      edge >= g->off[n] || block >= l->out.nb || target >= l->out.nb) return 0;
+  unsigned succ = g->to[edge], pred = UINT32_MAX;
+  if (succ >= n) return 0;
+  *e = (X64EdgeTransfer){.edge=edge,.ordinal=ordinal,.succ=succ,.block=block,.target=target};
+  for (unsigned p = x->head[succ]; p; p = x->phi[p].next) {
+    if (p > x->np) return 0;
+    const AirCrossPhi *phi = x->phi + p;
+    if (phi->block != succ || ordinal >= phi->count || phi->first >= x->ni ||
+        ordinal >= x->ni-phi->first || !phi->id || phi->id > x->max_id) return 0;
+    const AirCrossInput *in = x->input + phi->first + ordinal;
+    if (!in->value || in->value > x->max_id || in->edge != edge || in->pred >= n ||
+        edge < g->off[in->pred] || edge >= g->off[in->pred+1] ||
+        !g->reachable[in->pred] || (pred != UINT32_MAX && pred != in->pred)) return 0;
+    pred = in->pred;
+    if (!air_cross_move(x, phi, in)) continue;
+    if (in->lhs || air_cross_local_input(x, pred, in->value) ||
+        air_cross_literal(x, in->value)) return 0;
+    const AirCrossValue *a = x->value + in->value, *d = x->value + phi->id;
+    if (a->root != in->value || d->root != phi->id || !d->phi ||
+        a->bytes || d->bytes || a->type != d->type || !x64_edge_scalar(d->type) ||
+        !a->home || !d->home || a->home > l->nlocations || d->home > l->nlocations)
+      return 0;
+    unsigned ah = a->home - 1, dh = d->home - 1;
+    int src = l->regs[ah], dst = l->regs[dh];
+    if (src < 0 || src >= 16 || dst < 0 || dst >= 16 ||
+        l->locations[ah].type != a->type || l->locations[dh].type != d->type ||
+        l->locations[ah].vec_bytes || l->locations[dh].vec_bytes ||
+        !air_x64_abi_saved_gpr(&x64_abi, (unsigned)src) ||
+        !air_x64_abi_saved_gpr(&x64_abi, (unsigned)dst) ||
+        e->input[dst]) return 0;
+    e->src_mask |= 1u << src; e->dst_mask |= 1u << dst;
+    e->input[dst] = (uint8_t)(src+1);
+    e->src_home[dst] = ah; e->dst_home[dst] = dh;
+    if (++e->moves > 16) return 0;
+  }
+  if (!e->moves || pred == UINT32_MAX) return 0;
+  e->pred = pred;
+  /* Exact original solver boundary states: pre is the predecessor-exit
+   * union on branches, post is the actual successor entry. Live-through
+   * colors cannot be manufactured by this edge assignment. */
+  e->pre = l->borders[n + pred]; e->post = l->borders[succ];
+  return !(e->src_mask & ~e->pre) && !(e->dst_mask & ~e->post) &&
+         !((e->post & ~e->dst_mask) & ~e->pre);
+}
+
+static void x64_cross_edges_dispose(X64EdgePlans *p) {
+  free(p->edge); free(p->by_block); *p = (X64EdgePlans){0};
+}
+
+static int x64_cross_edge_take(AirCrossLower *l, unsigned edge, unsigned ordinal,
+                                 unsigned block, unsigned target, void *ctx) {
+  X64EdgePlans *p = ctx;
+  X64EdgeTransfer entry;
+  if (p->disabled || !l->live_out ||
+      !x64_cross_edge_proof(l, edge, ordinal, block, target, &entry)) return 0;
+  if (l->live_out[block] != entry.post) return -1;
+  if (!p->by_block) {
+    p->blocks = l->out.nb;
+    p->by_block = calloc(p->blocks, sizeof *p->by_block);
+    if (!p->by_block) { p->disabled = 1; return 0; }
+  }
+  if (block >= p->blocks || p->by_block[block]) return -1;
+  if (p->count == p->cap) {
+    unsigned cap = p->cap ? p->cap * 2 : 8;
+    if (cap > p->blocks) cap = p->blocks;
+    if (cap <= p->count) return -1;
+    X64EdgeTransfer *more = realloc(p->edge, cap * sizeof *more);
+    if (!more) { p->disabled = 1; return 0; }
+    p->edge = more; p->cap = cap;
+  }
+  p->edge[p->count] = entry;
+  p->by_block[block] = ++p->count;
+  /* The compatibility VSET used to kill destination colors backwards,
+   * and the VGET protected source colors until that kill. With neither
+   * record present, protect the exact PRE state, not just POST. Reserve
+   * POST too in this first experiment so whole-block frame/var hole
+   * lending cannot take a color at the implicit assignment boundary. */
+  l->live_out[block] = entry.pre | entry.post;
+  return 1;
+}
+
+static int x64_cross_edges_verify(AirCrossLower *l, const X64EdgePlans *p) {
+  if (!p->count) return 1;
+  if (!p->edge || !p->by_block || p->blocks != l->out.nb || !l->block_map || !l->split_map)
+    return 0;
+  for (unsigned k = 0; k < p->count; ++k) {
+    const X64EdgeTransfer *e = p->edge + k;
+    X64EdgeTransfer check;
+    if (!x64_cross_edge_proof(l, e->edge, e->ordinal, e->block, e->target, &check) ||
+        e->pred != check.pred || e->succ != check.succ ||
+        e->pre != check.pre || e->post != check.post || e->src_mask != check.src_mask ||
+        e->dst_mask != check.dst_mask || e->moves != check.moves ||
+        memcmp(e->input, check.input, sizeof e->input) ||
+        memcmp(e->src_home, check.src_home, sizeof e->src_home) ||
+        memcmp(e->dst_home, check.dst_home, sizeof e->dst_home) ||
+        e->block != (l->split_map[e->edge] ? l->split_map[e->edge] : l->block_map[e->pred]) ||
+        e->target != l->block_map[e->succ] || p->by_block[e->block] != k+1 ||
+        l->live_out[e->block] != (e->pre | e->post)) return 0;
+  }
+  return 1;
+}
+
 static int x64_cross_plan(AirCross *x, AirCrossLower *l) {
   X64CrossRanges r = {0};
   X64GGraph *gr = &r.gr;

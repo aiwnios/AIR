@@ -34,6 +34,7 @@ typedef enum {
   /* Requires the separate native C void-result witness. */
   AIR_OPT_FEATURE_VOID_RETURN,
   AIR_OPT_FEATURE_NARROW_STORE_LOAD,
+  AIR_OPT_FEATURE_UNROLL_JAM,
   AIR_OPT_FEATURE_COUNT
 } AirOptFeatureId;
 enum { AIR_OPT_FEATURE_WORDS = (AIR_OPT_FEATURE_COUNT + 63) / 64 };

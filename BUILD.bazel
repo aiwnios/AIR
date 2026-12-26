@@ -1394,7 +1394,7 @@ cc_test(
     name = "air_cross_alloc_test",
     size = "small",
     srcs = ["tests/test_air_cross_alloc.c"],
-    linkopts = ["-Wl,--wrap=calloc"],
+    linkopts = ["-Wl,--wrap=calloc", "-Wl,--wrap=realloc"],
     linkstatic = True,  # Wrap allocator calls inside AIR itself.
     target_compatible_with = AIRCC_NATIVE,
     deps = [":air"],
@@ -1433,6 +1433,7 @@ cc_test(
         ("loop_cache", ["$(rootpath :aircc)", "gcc"]),
         ("x64_scalar_sinks", ["$(rootpath :aircc)", "gcc"]),
         ("loop_forward", ["$(rootpath :aircc)", "gcc"]),
+        ("unroll_jam", ["$(rootpath :aircc)", "gcc"]),
         ("fn_layout_policy", ["$(rootpath :aircc)", "gcc"]),
         ("sched_hazard_policy", ["$(rootpath :aircc)"]),
         ("x64_icache_entry", ["$(rootpath :aircc)"]),

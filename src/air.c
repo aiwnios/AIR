@@ -6,6 +6,9 @@
 #include "air/block_vectorize_counted.h"
 #include "air/block_slp_f32.h"
 #include "air/tier.h"
+#if !defined(__wasm__) && (!defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY)
+#include "unroll_jam.inc"
+#endif
 
 /* Assert builds re-run air_valid() on the output of internal transforms that
  * pass input_verified=1 (they already validated once, so this is a cheap
@@ -240,6 +243,30 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
    * path below runs unchanged. Recursive calls set vectorize=0 so a function
    * is unrolled at most once per compile. */
   if (vectorize && f->enable_unroll) {
+#if !defined(__wasm__) && (!defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY)
+    if (target == AIR_TARGET_X64_SYSV && relocs && !cross && !simd && f->is_aot &&
+        (f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) &&
+        air_function_feature_enabled(f, AIR_OPT_FEATURE_UNROLL_JAM)) {
+      AirFunction trial;
+      if (jam_copy(f, &trial)) {
+        AirX64OptStats stats = {0};
+        if (f->x64_opt_stats) stats = *f->x64_opt_stats;
+        AirMachineCode code = {0};
+        AirRelocs patches = {0};
+        int ok = compile_impl(target, &trial, &code, &patches, NULL, legalize, 0, 1, NULL, 0);
+        if (ok) f->x64_frame_base_disp = trial.x64_frame_base_disp;
+        air_function_free(&trial);
+        if (ok) {
+          *out = code;
+          *relocs = patches;
+          return 1;
+        }
+        air_machine_code_dispose(&code);
+        air_relocs_dispose(&patches);
+        if (f->x64_opt_stats) *f->x64_opt_stats = stats;
+      }
+    }
+#endif
     AirFunction unrolled;
     AirUnrollCaps caps = f->heavy_opt ? air_unroll_caps_aggressive()
                                       : air_unroll_caps_default();

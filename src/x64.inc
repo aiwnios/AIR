@@ -140,18 +140,34 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out,
 /* Nothing borrowed from the scheduled function may be mutated by a
  * rejected plan. In particular sibling marking changes call records,
  * and a failed local allocation must not leave the retry stale stats. */
-static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
-                         AirRelocs *relocs, int simd) {
+static int x64_cross_edge_enabled(const AirFunction *f, const AirCrossRequest *r, int simd) {
+  return f->is_aot && !simd && r->source && r->count && r->allocate &&
+      air_function_feature_enabled(f, AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS) &&
+      !f->nasms && !f->npins && !f->has_setjmp && !f->x64_gnu_setjmp &&
+      !f->x64_cfi && !f->x64_debug && !f->block_counts && !f->branch_prob &&
+      !f->bc_fail_fn && !(f->x64_opt_flags & (AIR_X64_OPT_ICACHE_LAYOUT |
+       AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_LABEL_SCHED | AIR_X64_OPT_LABEL_COMBINE));
+}
+
+static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
+                              AirRelocs *relocs, int simd, int edges, int *attempted) {
   AirCrossRequest trial = *request;
   AirCross x = {0};
   AirCrossLower l = {.reuse_snapshots = air_cross_snapshot_enabled(f)};
+  X64EdgePlans edge_plans = {0};
   AirAllocation a = {0};
   AirX64OptStats stats = {0};
   AirMachineCode code = {0};
   AirRelocs refs = {0};
   int ok = 0;
-  if (!air_cross_build_mode(&x, f, &trial, simd) || !x64_cross_plan(&x, &l) ||
-      !air_cross_lower(&x, &l) || !air_reserve_values(&l.out, &a))
+  if (!air_cross_build_mode(&x, f, &trial, simd) || !x64_cross_plan(&x, &l))
+    goto done;
+  if (edges && !l.loan_id) {
+    l.direct_edge = x64_cross_edge_take;
+    l.direct_edge_ctx = &edge_plans;
+  }
+  if (!air_cross_lower(&x, &l) || !x64_cross_edges_verify(&l, &edge_plans) ||
+      !air_reserve_values(&l.out, &a))
     goto done;
   unsigned widths[3] = {0}, spills = 0, phis = 0;
   if (simd) {
@@ -169,7 +185,8 @@ static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCod
   for (unsigned b = 0; b < l.out.nb; b++)
     air_liveness_block(&l.out, &a, l.out.block + b);
   if (l.out.ncalls) (void)air_mark_sibling_tail_calls(&l.out);
-  X64Holes holes = {.out = l.live_out, .simd = simd, .loan_read = l.loan_read};
+  X64Holes holes = {.out = l.live_out, .simd = simd, .loan_read = l.loan_read,
+                    .edge_plans = edge_plans.count ? &edge_plans : NULL};
   if (!x64_codegen_assigned(&l.out, &a, &code, relocs ? &refs : NULL, NULL,
                             l.regs, l.nlocations, &holes)) {
     if (f->x64_opt_stats) *f->x64_opt_stats = stats;
@@ -181,6 +198,19 @@ static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCod
   trial.hole_frames = holes.frames;
   trial.hole_vars = holes.vars;
   trial.applied = trial.allocated = 1;
+  if (edge_plans.count && getenv("AIR_CROSS_SSA_TRACE")) {
+    unsigned moves=0,steps=0,cycles=0,noops=0,splits=0;
+    for (unsigned k=0;k<edge_plans.count;++k) {
+      const X64EdgeTransfer *e=edge_plans.edge+k;
+      moves+=e->moves; steps+=e->nsteps; cycles+=e->ncycles;
+      splits+=e->block!=l.block_map[e->pred];
+      for(unsigned m=e->dst_mask;m;m&=m-1) {
+        unsigned d=__builtin_ctz(m);noops+=e->input[d]==d+1;
+      }
+    }
+    fprintf(stderr,"cross-edge-transfer x64 edges=%u moves=%u removed=%u machine=%u cycles=%u noops=%u splits=%u\n",
+            edge_plans.count,moves,2*moves,steps,cycles,noops,splits);
+  }
   if (l.snapshots && getenv("AIR_CROSS_SSA_TRACE"))
     fprintf(stderr, "cross-snapshot x64 blocks=%u reads=%u reused=%u values=%u->%u\n",
             f->nb, l.snapshot_reads, l.snapshot_reuses, f->nv, l.out.nv);
@@ -192,10 +222,26 @@ static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCod
   if (relocs) *relocs = refs;
   ok = 1;
 done:
+  if (attempted) *attempted = l.direct_edge && (edge_plans.count != 0 || l.overflow);
+  x64_cross_edges_dispose(&edge_plans);
   air_release_allocation(&a);
   air_cross_dispose(&l);
   air_cross_free(&x);
   return ok;
+}
+
+static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
+                         AirRelocs *relocs, int simd, int native_aot) {
+  int attempted = 0;
+  int edges = native_aot && x64_cross_edge_enabled(f, request, simd);
+  if (x64_cross_try_mode(f, request, out, relocs, simd, edges, &attempted)) return 1;
+  /* A failed native-private plan must not suppress a working ordinary
+   * colored trial. Reconstruct from the pristine scheduled source. */
+  if (attempted) {
+    if (getenv("AIR_CROSS_SSA_TRACE")) fprintf(stderr,"cross-edge-rollback x64\n");
+    return x64_cross_try_mode(f, request, out, relocs, simd, 0, NULL);
+  }
+  return 0;
 }
 #endif
 
@@ -333,7 +379,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       for (unsigned i = 0; i < f->nv; ++i)
         if (f->v[i].op == AIR_NOP)
           f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
-    if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd)) {
+    if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, 1)) {
       air_release_allocation(&a);
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
       if (f == &guarded) entry->x64_frame_base_disp = f->x64_frame_base_disp;
@@ -415,7 +461,7 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
           }
         }
         AirCrossRequest req = {.source = srcs, .count = f->nvars, .allocate = 1};
-        int ok = x64_cross_try(f, &req, out, relocs, simd);
+        int ok = x64_cross_try(f, &req, out, relocs, simd, 0);
         if (srcs != src_stack) free(srcs);
         if (ok) return 1;
       }

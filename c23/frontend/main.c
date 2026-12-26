@@ -158,6 +158,7 @@ int main(int argc,char **argv) {
   bool explicit_target_isa=false; /* any -m ISA/feature selection */
   bool signaling_nans=false,optimize_switches=false,exceptions=false;
   bool private_copy_loop=false;
+  bool unroll_jam=false;
   int direct_risc_frame_offsets=-1; /* aggressive C AOT only by default */
   int loop_idioms=-1; /* -1: default on where eligible; 0/1 explicit. */
   int frame_slp=0; /* Default on in optimizing native x64 AOT modes. */
@@ -191,7 +192,7 @@ int main(int argc,char **argv) {
   int block_provenance=0; /* unset: dispatch-only at -O3 */
   bool inner_mem2reg=false;
   bool graph_labels=false;
-  int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1;
+  int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_edge_transfers=-1;
   bool loop_cache=false,loop_forward=false,sched_hazard_cert=true;
   bool icache_tuning=false;
   bool x64_void_return=true,x64_narrow_store_load=true;
@@ -1116,6 +1117,8 @@ int main(int argc,char **argv) {
     bool aggressive=cir_options.aggressive_aot&&!debug&&!cir_options.async_unwind&&
                     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
     cir_options.features_valid=true;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_UNROLL_JAM,
+      native_cross_x64&&aggressive&&!explicit_mabi&&cir_options.air_unroll&&unroll_jam);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_ICACHE_TUNING,
       native_cross_x64&&icache_tuning);
     cir_options.x64_void_return=aggressive&&native_cross_x64&&!explicit_mabi&&x64_void_return;
@@ -1133,6 +1136,9 @@ int main(int argc,char **argv) {
       cir_options.cross_snapshots);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_DIRECT_EXPORTS,
       cir_options.cross_direct_exports);
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS,
+      native_cross_x64&&native_cross_option(cross_edge_transfers,aggressive)&&
+      !debug&&!cir_options.async_unwind&&!cir_options.pgo_gen_path&&!cir_options.pgo_use_path);
     /* Preserve selector parser tier/default/last-option rules; publish
        these requests only in the typed descriptor for marked native C. */
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_KEEP_X,
