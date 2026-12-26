@@ -1343,6 +1343,26 @@ py_test(
 )
 
 cc_test(
+    name = "a64_cross_test",
+    size = "small",
+    srcs = ["tests/test_a64_cross.c"],
+    linkopts = ["-Wl,--wrap=calloc"],
+    linkstatic = True,
+    target_compatible_with = AIRCC_NATIVE,
+    deps = [":air"],
+)
+
+py_test(
+    name = "aircc_a64_cross_test",
+    size = "small",
+    srcs = ["tests/c23/a64_cross.py"],
+    main = "tests/c23/a64_cross.py",
+    args = ["$(rootpath :aircc)", "$(rootpath :a64_cross_test)"],
+    data = [":aircc", ":a64_cross_test"],
+    target_compatible_with = AIRCC_NATIVE,
+)
+
+cc_test(
     name = "air_cross_alloc_test",
     size = "small",
     srcs = ["tests/test_air_cross_alloc.c"],

@@ -589,8 +589,8 @@ static inline int air_cross_vectors(const AirFunction *f) {
   return slots != 0;
 }
 
-static inline int air_cross_build_mode(AirCross *x, const AirFunction *f, AirCrossRequest *r,
-                                       int simd) {
+static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCrossRequest *r,
+                                        int simd, int private_slots) {
   if (!f || !r || (r->count && !r->source) || f->nv > AIR_MAX_VALUES ||
       f->nvars > AIR_MAX_VALUES || (f->nv && !f->v) || (f->nvars && !f->vars)) return 0;
   if (!simd) {
@@ -612,6 +612,14 @@ static inline int air_cross_build_mode(AirCross *x, const AirFunction *f, AirCro
   x->eligible = x->edge + e;
   for (unsigned a = 0; a < r->count && a < f->nvars; a++)
     x->eligible[a] = r->source[a].cir && r->source[a].type == f->vars[a].type;
+  /* Backends operating on scheduled AIR can rename private machine-word
+   * slots without inventing frontend source identities. Placement checks
+   * every read and write and rejects inconsistent views. */
+  if (private_slots)
+    for (unsigned a = 0; a < f->nvars; a++) {
+      AirType t = f->vars[a].type;
+      x->eligible[a] = t == AIR_I64 || t == AIR_U64 || t == AIR_F64 || t == AIR_BOOL;
+    }
   if (simd)
     for (unsigned a = 0; a < f->nvars; a++)
       if (f->vars[a].type == AIR_SVEC) x->eligible[a] = 1;
@@ -637,6 +645,11 @@ fail:
   return 0;
 }
 #undef AIR_CROSS_GROW
+
+static inline int air_cross_build_mode(AirCross *x, const AirFunction *f, AirCrossRequest *r,
+                                       int simd) {
+  return air_cross_build_slots(x, f, r, simd, 0);
+}
 
 static inline int air_cross_build(AirCross *x, const AirFunction *f, AirCrossRequest *r) {
   return air_cross_build_mode(x, f, r, 0);
@@ -676,7 +689,7 @@ static inline void air_cross_dispose(AirCrossLower *l) {
 static inline void air_cross_home(AirCrossLower *l, unsigned id) {
   AirCrossValue *d = l->x->value + id;
   if (!d->home) {
-    l->out.vars[l->out.nvars].type = d->type;
+    l->out.vars[l->out.nvars] = (AirVar){.type = d->type, .vec_bytes = d->bytes};
     d->home = ++l->out.nvars;
   }
 }
