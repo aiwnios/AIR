@@ -369,6 +369,7 @@ typedef struct {
   double fn_layout_cold_percent;
   bool fn_layout_cold_set; /* zero-initialized clients keep the default 1% */
   unsigned warn_frame_gt; /* warn about explicit local area at a lower bound */
+  bool direct_risc_frame_offsets; /* typed interior PTRADD to direct AIR_FRAME_ADDR */
 } CirOptions;
 
 CirType cir_type(const Type *t);

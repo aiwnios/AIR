@@ -138,6 +138,7 @@ int main(int argc,char **argv) {
   bool explicit_target_isa=false; /* any -m ISA/feature selection */
   bool signaling_nans=false,optimize_switches=false,exceptions=false;
   bool private_copy_loop=false;
+  int direct_risc_frame_offsets=-1; /* aggressive C AOT only by default */
   int loop_idioms=-1; /* -1: default on where eligible; 0/1 explicit. */
   int frame_slp=0; /* Default on in optimizing native x64 AOT modes. */
   int loop_vectorize=-1; /* -1: default on for AOT -O2/-O3; 0/1 explicit. */
@@ -1067,6 +1068,13 @@ int main(int argc,char **argv) {
                         (o.target==FE_TARGET_RV64&&active_abi.preset==AIR_ABI_LP64D);
   if((o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64)&&
      (!native_risc_tail||o.holyc||o.jit))cir_options.sibling_calls=false;
+  bool direct_risc_eligible=native_risc_tail&&opt_tier>=2&&!debug&&!kernel&&
+    !o.holyc&&!o.jit&&!emit_llvm_ir&&!emit_air_bc&&!emit_wasm&&
+    !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+  if(direct_risc_frame_offsets>0&&!direct_risc_eligible)
+    fe_error((SrcLoc){0},"--air-c-direct-risc-frame-offsets requires optimized native AArch64/RV64 C without debug, kernel or PGO");
+  cir_options.direct_risc_frame_offsets=direct_risc_eligible&&
+    (direct_risc_frame_offsets>0||(direct_risc_frame_offsets<0&&cir_options.aggressive_aot));
   module.tail_cond_returns=cir_options.sibling_calls&&!debug&&!kernel&&
                           !cir_options.async_unwind&&!emit_air_bc&&
                           !emit_wasm&&!o.holyc&&!o.jit&&!o.assembler_i386&&

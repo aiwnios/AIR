@@ -49,6 +49,7 @@ static inline const C23Target *c23_target(const char *spelling) {
    from the default for options with three states. */
 #define C23_FRONTEND_TOGGLES(X) \
   X("c-private-copy-loop", private_copy_loop, false) \
+  X("c-direct-risc-frame-offsets", direct_risc_frame_offsets, 0) \
   X("loop-idioms", loop_idioms, 0) \
   X("loop-vectorize", loop_vectorize, 0) \
   X("frame-slp", frame_slp, -1) \

@@ -120,6 +120,7 @@ typedef struct FrameAsmRef {struct FrameAsmRef *next;unsigned raw_index;const ch
 typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
   unsigned direct_frame_offsets;
+  bool direct_risc_frame_offsets; /* opt-in shared typed PTRADD normalization */
   unsigned *blockmap,*args,cur; SrcLoc at; const CirModule *module;
   const char **raw_text;unsigned raw_cap;FrameAsmRef *frame_asm_refs;
   struct RawPhase *raw_phases;
@@ -3168,6 +3169,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       .target=fn_target,.fn_align=fn_target!=CIR_TARGET_X86_64?2:4,
       .placement=placement[j],.asm_proof=&proof,.shared_cir=&shared_cir,
       .callee_effects=callee_eff.nro?&callee_eff:NULL,
+      .direct_risc_frame_offsets=options&&options->direct_risc_frame_offsets&&
+        (fn_target==CIR_TARGET_AARCH64||fn_target==CIR_TARGET_RV64)&&
+        !options->pgo_gen_path&&!options->pgo_use_path&&!options->debug_input&&
+        options->code_model!=CIR_ABSOLUTE_KERNEL,
       .wasm_object=wasm_object};
     if(fn_layout){
       s.cold_text=fnplan.cold[j]!=0;
