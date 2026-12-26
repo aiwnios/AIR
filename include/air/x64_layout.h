@@ -3767,7 +3767,8 @@ static inline int x64_op_uses_ymm(const AirFunction *f, const AirValue *v) {
   if (air_val_vec_bytes(v) >= 32u ||
       v->op == AIR_V256_FMADD_RR ||
       (v->op == AIR_V128_STORE && v->b < f->nv && air_val_vec_bytes(&f->v[v->b]) >= 32u) ||
-      (v->op == AIR_VEC_CMP_MASK && v->a < f->nv && air_val_vec_bytes(&f->v[v->a]) >= 32u) ||
+      ((v->op == AIR_VEC_CMP_MASK || v->op == AIR_SVEC_REDUCE) &&
+       v->a < f->nv && air_val_vec_bytes(&f->v[v->a]) >= 32u) ||
       v->op == AIR_V256_LANE_MEM || v->op == AIR_X64_V256_CMP ||
       v->op == AIR_X64_V256_MOVEMASK)
     return 1;
@@ -5933,6 +5934,38 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         x64_put(s,0xd7,1);
         x64_put(s,(uint8_t)(0xc0u|((dst&7u)<<3)|(x64_xmm_tmp0&7u)),1);
         x64_store_result_gpr(s,a,L,i,dst);
+        break;
+      }
+      case AIR_SVEC_REDUCE: {
+        /* Fixed YMM input from a typed VPlan. Leave the input live even
+         * when the scalar seed still needs it. A spill reload uses x. */
+        if (v->type != AIR_U64 || v->aux != AIR_LANE_ADD ||
+            (v->imm != AIR_U32 && v->imm != AIR_U64) ||
+            air_val_vec_bytes(f->v + v->a) != 32 || !(f->target_features & AIR_FEATURE_AVX2)) {
+          s->failed = 1;
+          break;
+        }
+        unsigned x = x64_xmm_tmp0, t = x64_xmm_tmp1;
+        unsigned src = x64_read_xmm(s, f, a, L, v->a, x);
+        if (v->imm == AIR_U32) {
+          /* Sum the two unsigned dwords in each qword without losing
+           * carries. The scalar consumer owns any final truncation. */
+          x64_ymm_op_imm(s, 2, t, src, 1, 0x73, 32); /* vpsrlq */
+          x64_ymm_op_imm(s, 6, x, src, 1, 0x73, 32); /* vpsllq */
+          x64_ymm_op_imm(s, 2, x, x, 1, 0x73, 32);
+          x64_ymm_op(s, x, x, t, 1, 0xd4);
+          src = x;
+        }
+        x64_vex256_map(s, t, src, src, 1, 3);
+        x64_put(s, 0x46, 1); /* vperm2i128, exchange halves */
+        x64_put(s, 0xc0u | ((t & 7u) << 3) | (src & 7u), 1);
+        x64_put(s, 0x01, 1);
+        x64_ymm_op(s, x, src, t, 1, 0xd4);
+        x64_ymm_op_imm(s, t, 0, x, 1, 0x70, 0x4e); /* swap qwords */
+        x64_ymm_op(s, x, x, t, 1, 0xd4);
+        unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
+        x64_movq_f2i(s, dst, x, 1);
+        x64_store_result_gpr(s, a, L, i, dst);
         break;
       }
       case AIR_V128_LOAD: {

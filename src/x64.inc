@@ -322,6 +322,14 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   AirCrossLower lowered = {0};
   AirFunction *scheduled = f;
   if (ok && cross && f->is_aot && (simd || f->nb > AIR_CFG_MAX_BLOCKS)) {
+    /* Local rewrites can kill a float or vector instruction by replacing
+     * only its opcode. NOP defines no value, but stale result types fail
+     * the F32 or concrete-width checks. Canonicalize on the private trial
+     * before revalidating. Any use of a NOP still fails verification. */
+    if (simd)
+      for (unsigned i = 0; i < f->nv; ++i)
+        if (f->v[i].op == AIR_NOP)
+          f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
     if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd)) {
       air_release_allocation(&a);
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL

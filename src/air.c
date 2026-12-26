@@ -165,7 +165,10 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   /* Portable length-agnostic scalable SIMD (`AIR_SVEC`): specialize to target
    * width (AVX2 V256, SSE2 V128, NEON/Wasm MEM_V128, or VL=1 scalar) before
    * downstream optimization and target codegen. */
-  if (air_has_svec(f)) {
+  /* The private VPlan re-entry can contain a REDUCE whose input already
+   * has a concrete width. The typed backend validates that exact form.
+   * All incoming portable SVEC still goes through specialization here. */
+  if ((!simd || vectorize) && air_has_svec(f)) {
     AirFunction lowered;
     if (!air_lower_svec_copy(target, f, &lowered))
       return air_compile_fail(error, "scalable SIMD legalization failed", 0);

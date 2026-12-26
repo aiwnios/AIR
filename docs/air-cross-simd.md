@@ -31,13 +31,15 @@ scalar traces still report functions with a CIR source table.
   virtual slots for invariants and independent unrolled accumulators.
   Intra-chunk temporaries stay in the existing register recipe path.
   Up to 16 selected plans and four unrolled chunks per plan are supported.
-* The horizontal exit combines the unrolled values at full width. It stores
-  one final vector for the existing scalar lane extractor per reduction.
-  This also preserves the explicit modulo-32 extension before the tail.
+* The horizontal exit combines the unrolled values at full width. YMM
+  integer sums finish in registers. Other supported reductions store
+  one final vector for the existing scalar lane extractor. The
+  [project reduction follow-up](air-cross-reductions.md) covers the exact
+  promotion, extension, access width and instruction-selection rules.
   There is no accumulator stack traffic inside a successfully colored loop.
   Pressure and calls can still require real spills.
-* Unproven graphs keep their existing recipes. Examples include widening
-  reductions, paired memory RMW, mixed memory consumers, masks, and
+* Unproven graphs keep their existing recipes. Examples include signed
+  widening reductions, paired memory RMW, mixed memory consumers, masks, and
   shift-count broadcasts. Purely local chains without a transported
   invariant or reduction do not independently trigger this pass. The
   trial does not run separate SLP packing or scalar unrolling on the
@@ -68,7 +70,7 @@ scalar traces still report functions with a CIR source table.
   Optional plan traces are buffered until success. The private clone and
   repeated planning on rejection are deliberate compile-cost tradeoffs.
 
-## Review evidence on Chopped
+## Initial review evidence on Chopped at `417921a8`
 
 Base `b8c0b4833440b83513025bdeb6b8c401becad81f`. Both compilers used
 `bazel build -c opt --jobs=8 //:aircc`. The base and candidate AIRcc SHA-256

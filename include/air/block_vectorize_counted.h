@@ -197,7 +197,7 @@ typedef struct {
   int lane;             /* AirVecLaneOp (XOR, ADD, MIN_*, MAX_*, ADDW32, MADDW). */
   int is_signed;
   int widen_sum;        /* 32-bit unsigned -> 64-bit lanes (ADDW32). */
-  int wrap32_sum;       /* Explicit zero-extension of each low-32-bit sum. */
+  int wrap32_sum;       /* Restore the low 32 bits with the scalar extension. */
   int madd;             /* 16-bit masked dot product (PMADDWD). */
   int64_t scratch_off;  /* Base offset from plan->scratch. */
   unsigned bytes_total; /* Total scratch bytes for this accumulator. */
@@ -207,7 +207,7 @@ typedef struct {
   AirVpRecipeKind kind;
   AirVpOpnd dst, lhs, rhs;
   unsigned width;       /* Operating lane width (for WIDEN/NARROW: dst_w). */
-  unsigned src_width;   /* For WIDEN/NARROW: src_w. */
+  unsigned src_width;   /* Source width for WIDEN/NARROW and widening REDUCE. */
   int is_signed;        /* For WIDEN (SEXT vs ZEXT) or REDUCE. */
   int lane;             /* AirVecLaneOp, or -1 for AIR_V128_BIN_MEM. */
   AirVecBitOp bit;      /* Bitwise op when lane < 0. */
@@ -3073,7 +3073,7 @@ static unsigned air_vp_estimate_scalar_cost(const AirFunction *f,
  * touched bytes must fit the bytes the chunk owns for that access:
  *   - full-width ops (BIN/FILL/COPY/CMP/MASK/SEARCH/REDUCE) touch vector_bytes,
  *     so the access width must equal max_width;
- *   - WIDEN reads (vec_bytes/width)*src_width and writes vec_bytes, so its
+ *   - WIDEN and widening REDUCE read (vec_bytes/width)*src_width, so the
  *     width must equal max_width and src_width must fit the source access;
  *   - NARROW reads vector_bytes (lhs width == max_width) and writes
  *     (vec_bytes/src_width)*dst_width, which is exactly vf*dst_width iff
@@ -3089,7 +3089,10 @@ static int air_vp_mem_coverage_ok(const AirVpPlan *p) {
     for (unsigned k = 0; k < 3; ++k) {
       if (ops[k].kind != AIR_VPO_MEM) continue;
       unsigned aw = p->accesses[ops[k].idx].width;
-      if (r->kind == AIR_VPR_WIDEN && k == 1) {
+      if (r->kind == AIR_VPR_REDUCE && r->src_width && k == 1) {
+        /* The fused widening load owns exactly VF source elements. */
+        if (r->width != mw || r->src_width != aw || aw >= mw) return 0;
+      } else if (r->kind == AIR_VPR_WIDEN && k == 1) {
         if (r->width != mw || r->src_width > aw) return 0;
       } else if (r->kind == AIR_VPR_NARROW && k == 0) {
         if (r->src_width != mw) return 0;
@@ -3579,10 +3582,49 @@ static unsigned air_vp_wrap32_core(const AirFunction *f, unsigned id, int *wrapp
   return id;
 }
 
+/* Recognize the frontend's exact promotion chains for one load and one
+ * integer accumulator. The outer extension defines the visible high bits
+ * after the nonempty vector prefix. Only strip inner extensions preserving
+ * the low 32 bits. A full 64-bit sum must retain every carry instead. */
+static unsigned air_vp_typed_sum(const AirFunction *f, unsigned set, unsigned acc,
+                                 unsigned load, unsigned width, int sign) {
+  const AirValue *ld = f->v + load;
+  AirType type = sign ? AIR_I64 : AIR_U64;
+  if ((width != 1 && width != 2 && width != 4) || (sign && width != 4) ||
+      ld->type != type || f->vars[f->v[set].imm].type != type ||
+      f->v[acc].type != type || f->v[set].type != type)
+    return 0;
+  unsigned id = f->v[set].a;
+  int full = !sign && width == 4;
+  if (!full) {
+    AirOp ext = sign ? AIR_SEXT : AIR_ZEXT;
+    if (f->v[id].op != ext) return 0;
+    for (unsigned i = 0; i < 8 && f->v[id].op == ext; ++i) {
+      if (f->v[id].aux != 4 || f->v[id].type != type) return 0;
+      id = f->v[id].a;
+    }
+  }
+  const AirValue *add = f->v + id;
+  if (add->op != AIR_ADD || add->type != type) return 0;
+  unsigned src = add->a == acc ? add->b : add->a;
+  if (add->a != acc && add->b != acc) return 0;
+  for (unsigned i = 0; i < 8 && src != load; ++i) {
+    const AirValue *v = f->v + src;
+    if (air_int_width(v->type) != 64) return 0;
+    if (v->op == AIR_ZEXT && !sign && v->aux == (int)width && v->a == load)
+      src = load;
+    else if (!full && (v->op == AIR_ZEXT || v->op == AIR_SEXT) && v->aux == 4)
+      src = v->a;
+    else
+      return 0;
+  }
+  return src == load ? (full ? 8u : 4u) : 0;
+}
+
 /* Build recipes for a straight-line loop body (multi-statement maps, fills,
  * mixed-width conversions, reductions, any/all masks, early-exit search). */
 static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
-                                 int have_aa, AirVpPlan *p) {
+                                 int have_aa, AirVpPlan *p, int typed) {
   const AirBlock *b = &f->block[p->body];
   unsigned loads[48], stores[16], sets[16];
   unsigned nloads = 0, nstores = 0, nsets = 0;
@@ -3801,6 +3843,21 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
           }
         }
       }
+    }
+
+    unsigned sum_width = typed && nsets == 1
+        ? air_vp_typed_sum(f, acc_set, acc_read, loads[0], width, load_signed) : 0;
+    if (sum_width) {
+      unsigned ai = air_vp_add_access(p, f, facts, have_aa, base, width,
+                                      load_signed, 0, 0, loads[0]);
+      if (ai == UINT_MAX) return 0;
+      p->reds[0] = (AirVpRed){.acc_slot = acc_slot, .width = sum_width,
+          .lane = AIR_LANE_ADD, .is_signed = load_signed, .wrap32_sum = sum_width == 4};
+      p->nreds = p->needs_scratch = 1;
+      return air_vp_emit_recipe(p, (AirVpRecipe){
+          .kind = AIR_VPR_REDUCE, .dst = {AIR_VPO_ACC, 0}, .lhs = {AIR_VPO_MEM, ai},
+          .width = sum_width, .src_width = width < sum_width ? width : 0,
+          .lane = AIR_LANE_ADD, .is_signed = load_signed}) && air_vp_check_legality(f, p);
     }
 
     /* Direct reduction: XOR / ADD / MIN / MAX. */
@@ -4043,6 +4100,12 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
   int wide = vec_bytes == 32;
   int zmm = vec_bytes == 64;
   if (wide && !tm->has_avx2) return 0;
+  if (r->kind == AIR_VPR_REDUCE && r->src_width) {
+    /* Only the YMM LOAD form has VPMOVZXBD/WD/DQ in fixed-width AIR. */
+    return tm->is_x64 && wide && !r->is_signed && r->lane == AIR_LANE_ADD &&
+           ((r->width == 4 && (r->src_width == 1 || r->src_width == 2)) ||
+            (r->width == 8 && r->src_width == 4));
+  }
   if (zmm) {
     if (!tm->has_avx512f) return 0;
     /* 64B AVX-512F ZMM path lowers via register-SSA AIR_SVEC (vec_bytes=64):
@@ -4164,6 +4227,9 @@ static unsigned air_vp_recipe_cost(const AirVpTargetModel *tm,
     return tm->vec_cmp + tm->vec_movemask + 6;
   case AIR_VPR_BIN:
   case AIR_VPR_REDUCE:
+    /* The widening load feeds the lane op directly, saving one transfer. */
+    if (r->kind == AIR_VPR_REDUCE && r->src_width)
+      return tm->vec_lane + tm->vec_widen - tm->vec_fill;
     if (r->lane < 0) return tm->vec_bin;
     switch (r->lane) {
     case AIR_LANE_AND: case AIR_LANE_OR: case AIR_LANE_XOR:
@@ -5348,7 +5414,8 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
             unsigned slot = f->nvars + p->nbcasts + r->dst.idx * p->uf + u;
             unsigned av = air_vp_slot(w, AIR_VGET, slot, 0);
             unsigned sv = air_vec_emit(w, (AirValue){.op = AIR_V128_LOAD, .type = AIR_SVEC,
-                .vec_bytes = rr_vb, .a = src});
+                .vec_bytes = rr_vb, .a = src,
+                .aux = r->src_width ? 4 + __builtin_ctz(r->src_width) : 0});
             unsigned rv = air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC,
                 .vec_bytes = rr_vb, .a = av, .b = sv, .aux = rd->lane, .imm = rd->width});
             air_vp_slot(w, AIR_VSET, slot, rv);
@@ -5441,7 +5508,8 @@ static unsigned air_vp_emit_search_chunk(AirFunction *w, const AirFunction *f,
 
 static void air_vp_emit_fold_one_scalar(AirFunction *w, const AirVpPlan *p,
                                         const AirVpRed *rd, unsigned chunks) {
-  unsigned acc = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
+  AirType type = rd->wrap32_sum && rd->is_signed ? AIR_I64 : AIR_U64;
+  unsigned acc = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = type,
                                             .imm = rd->acc_slot});
   int64_t base = p->scratch + rd->scratch_off;
   if (rd->madd) {
@@ -5484,24 +5552,41 @@ static void air_vp_emit_fold_one_scalar(AirFunction *w, const AirVpPlan *p,
     }
   }
   if (rd->wrap32_sum)
-    acc = air_vec_emit(w, (AirValue){.op = AIR_ZEXT, .type = AIR_U64, .a = acc, .aux = 4});
-  air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = acc,
+    acc = air_vec_emit(w, (AirValue){.op = rd->is_signed ? AIR_SEXT : AIR_ZEXT,
+                                     .type = type, .a = acc, .aux = 4});
+  air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = type, .a = acc,
                              .imm = rd->acc_slot});
+}
+
+static int air_vp_ymm_fold(const AirVpPlan *p, const AirVpRed *rd) {
+  return p->vector_bytes == 32 && rd->lane == AIR_LANE_ADD &&
+         (rd->width == 8 || (rd->width == 4 && rd->wrap32_sum));
 }
 
 static void air_vp_emit_fold(AirFunction *w, const AirVpPlan *p, int resident) {
   for (unsigned ri = 0; ri < p->nreds; ++ri) {
     const AirVpRed *rd = &p->reds[ri];
     if (resident) {
-      /* Only XOR and modular ADD pass the recipe check. Combine independent
-       * accumulators at full width, then expose one final vector to the
-       * scalar lane extractor. No horizontal scratch or loop stores. */
+      /* Combine independent accumulators at full width. Only the final
+       * reduction needs to communicate with a scalar register. */
       unsigned base = w->nvars - p->nreds * p->uf + ri * p->uf;
       unsigned av = air_vp_slot(w, AIR_VGET, base, 0);
       for (unsigned u = 1; u < p->uf; ++u) {
         unsigned next = air_vp_slot(w, AIR_VGET, base + u, 0);
         av = air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC,
             .vec_bytes = p->vector_bytes, .a = av, .b = next, .aux = rd->lane, .imm = rd->width});
+      }
+      if (air_vp_ymm_fold(p, rd)) {
+        AirType type = rd->is_signed ? AIR_I64 : AIR_U64;
+        unsigned part = air_vec_emit(w, (AirValue){.op = AIR_SVEC_REDUCE, .type = AIR_U64,
+            .a = av, .aux = AIR_LANE_ADD, .imm = rd->width == 4 ? AIR_U32 : AIR_U64});
+        unsigned seed = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = type, .imm = rd->acc_slot});
+        unsigned sum = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = seed, .b = part});
+        if (rd->wrap32_sum)
+          sum = air_vec_emit(w, (AirValue){.op = rd->is_signed ? AIR_SEXT : AIR_ZEXT,
+                                           .type = type, .a = sum, .aux = 4});
+        air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = type, .a = sum, .imm = rd->acc_slot});
+        continue;
       }
       unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
           .imm = (uint64_t)(p->scratch + rd->scratch_off)});
@@ -6093,7 +6178,7 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
       if(air_vp_build_pair(f,&aa_facts,have_aa,&pair)){p=pair;ok=1;}
     }
     if(!ok)ok=p.has_if_conv ? air_vp_build_if_conv(f, &aa_facts, have_aa, &p)
-                          : air_vp_build_straight(f, &aa_facts, have_aa, &p);
+                          : air_vp_build_straight(f, &aa_facts, have_aa, &p, trial != NULL);
     if (!ok) {
       if (trace_rej)
         fprintf(stderr, "AIR_CV_REJECT reason=%s head=%u nb=%u nv=%u body=%u\n",
@@ -6132,11 +6217,19 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
   if (have_aa) air_aa_facts_dispose(&aa_facts);
   if (!have_best) return 0;
   int resident = trial && air_vp_resident_ok(&best);
+  /* The legacy memory fold cannot implement a typed widening load or
+   * restore a signed accumulator. Never send these recipes to it. */
+  if (!resident && best.nreds &&
+      (best.recipes[0].src_width || (best.reds[0].wrap32_sum && best.reds[0].is_signed)))
+    return 0;
   if (resident) {
-    best.scratch_bytes = best.nreds * best.vector_bytes;
+    best.scratch_bytes = 0;
+    for (unsigned i = 0; i < best.nreds; ++i) {
+      best.reds[i].scratch_off = best.scratch_bytes;
+      if (!air_vp_ymm_fold(&best, best.reds + i))
+        best.scratch_bytes += best.vector_bytes;
+    }
     best.scratch = -(int64_t)(f->frame_size + (int)best.scratch_bytes);
-    for (unsigned i = 0; i < best.nreds; ++i)
-      best.reds[i].scratch_off = i * best.vector_bytes;
   }
   return air_vp_execute(f, w, &best, resident, trial);
 }

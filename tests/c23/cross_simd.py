@@ -11,6 +11,31 @@ if platform.machine() not in ('x86_64', 'amd64') or sys.platform != 'linux':
     sys.exit(77)
 
 KERNELS = r"""
+unsigned long bytesum(const unsigned char *a, unsigned long n, unsigned s) {
+    for (unsigned long i = 0; i < n; ++i) s += a[i];
+    return s;
+}
+unsigned long wordsum(const unsigned short *a, unsigned long n, unsigned s) {
+    for (unsigned long i = 0; i < n; ++i) s = a[i] + s;
+    return s;
+}
+unsigned long fullsum(const unsigned *a, unsigned long n, unsigned long s) {
+    for (unsigned long i = 0; i < n; ++i) s += a[i];
+    return s;
+}
+long signsum(const int *a, int n, int s, float scale, int invert) {
+    float y = invert ? -scale : scale;
+    for (int i = 0; i < n; ++i) s += a[i];
+    return s + (long)y;
+}
+unsigned long truncated(const unsigned short *a, unsigned long n, unsigned s) {
+    for (unsigned long i = 0; i < n; ++i) s += (unsigned char)a[i];
+    return s;
+}
+unsigned long observed(const volatile unsigned char *a, unsigned long n, unsigned s) {
+    for (unsigned long i = 0; i < n; ++i) s += a[i];
+    return s;
+}
 unsigned sum(const unsigned *a, unsigned long n) {
     unsigned s = 0;
     for (unsigned long i = 0; i < n; ++i) s += a[i];
@@ -39,6 +64,49 @@ void reverse(unsigned *d, const unsigned *a, unsigned long n, unsigned v) {
 # the original scalar path and observe preceding writes in iteration order.
 HARNESS = r"""
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+extern unsigned long bytesum(const unsigned char *, unsigned long, unsigned);
+extern unsigned long wordsum(const unsigned short *, unsigned long, unsigned);
+extern unsigned long fullsum(const unsigned *, unsigned long, unsigned long);
+extern long signsum(const int *, int, int, float, int);
+extern unsigned long truncated(const unsigned short *, unsigned long, unsigned);
+extern unsigned long observed(const volatile unsigned char *, unsigned long, unsigned);
+
+/* A load of the full destination width instead of only the source lanes
+ * crosses into PROT_NONE for exact vector trips. Alternate large signed
+ * values to wrap vector partials while every scalar prefix fits in int. */
+static int reductions(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page < 4096) return 10;
+    unsigned char *mem = mmap(0, 8*page, PROT_NONE, MAP_ANONYMOUS|MAP_PRIVATE, -1, 0);
+    if (mem == MAP_FAILED) return 11;
+    for (int i = 0; i < 8; i += 2)
+        if (mprotect(mem+i*page, page, PROT_READ|PROT_WRITE)) return 12;
+    if (signsum(NULL,-1,-9,3.0f,1) != -12) return 13;
+    for (int n = 0; n <= 512; ++n) {
+        unsigned char *b = mem + page - n;
+        unsigned short *w = (unsigned short *)(mem + 3*page) - n;
+        unsigned *d = (unsigned *)(mem + 5*page) - n;
+        int *a = (int *)(mem + 7*page) - n;
+        unsigned sb = ~17u, sw = ~17u, st = ~17u;
+        unsigned long sd = ~7ul;
+        int sa = -5;
+        for (int i = 0; i < n; ++i) {
+            b[i] = i * 41 + n;
+            w[i] = i * 1093 + n;
+            d[i] = ~0u - i;
+            a[i] = (i & 1) ? -1000000001 : 1000000000;
+            sb += b[i]; sw += w[i]; st += (unsigned char)w[i];
+            sd += d[i]; sa += a[i];
+        }
+        if (bytesum(b,n,~17u) != sb || observed(b,n,~17u) != sb) return 14;
+        if (wordsum(w,n,~17u) != sw || truncated(w,n,~17u) != st) return 15;
+        if (fullsum(d,n,~7ul) != sd) return 16;
+        if (signsum(a,n,-5,2.0f,n&1) != sa + (n&1 ? -2 : 2)) return 17;
+    }
+    return munmap(mem,8*page);
+}
 extern unsigned sum(const unsigned *, unsigned long);
 extern unsigned long xors(const unsigned long *, unsigned long);
 extern void chain(unsigned *, const unsigned *, unsigned long, unsigned);
@@ -46,6 +114,8 @@ extern void reverse(unsigned *, const unsigned *, unsigned long, unsigned);
 extern void fill(unsigned *, unsigned long, unsigned);
 extern void floats(double *, const double *, unsigned long, double);
 int main(void) {
+    int result = reductions();
+    if (result) return result;
     unsigned a[540], d[540], want[540], r = 9;
     unsigned long b[540];
     double x[540], y[540];
@@ -101,11 +171,23 @@ with tempfile.TemporaryDirectory() as work:
                               env=env, cwd=root, check=True, capture_output=True, text=True)
                 lines = [s for s in proc.stderr.splitlines() if s.startswith('cross-simd ')]
                 if mode == 'native':
-                    assert len(lines) == 6 and all(re.search(reg + '=[1-9]', s) for s in lines), proc.stderr
-                    assert sum('phis=0 ' not in s for s in lines) == 2
+                    widened = 0 if reg == 'xmm' else 3
+                    assert len(lines) == 7 + widened, proc.stderr
+                    assert sum(bool(re.search(reg + '=[1-9]', s)) for s in lines) == (10 if reg == 'ymm' else 7)
+                    assert sum('phis=0 ' not in s for s in lines) == 3 + widened
                     assert all('spilled=0 ' in s for s in lines)
                     asm = sp.check_output(['objdump', '-d', '-Mintel', obj], cwd=root, text=True)
                     assert re.search(r'\bv?paddd\s+' + reg + r'(?:[89]|1[0-3]),', asm), asm
+                    for name, op in [('bytesum', 'vpmovzxbd'), ('wordsum', 'vpmovzxwd'),
+                                     ('fullsum', 'vpmovzxdq')]:
+                        body = asm.split('<' + name + '>:')[1].split('\n\n')[0]
+                        assert (op in body) == bool(widened), body
+                        if widened:
+                            assert 'vperm2i128' in body and 'vmovq' in body, body
+                            assert not re.search(r'vmov\w*\s+YMMWORD PTR', body), body
+                    for name in ('truncated', 'observed'):
+                        body = asm.split('<' + name + '>:')[1].split('\n\n')[0]
+                        assert 'vpmovzx' not in body, body
                 else:
                     assert not lines
                 if mode == 'off':

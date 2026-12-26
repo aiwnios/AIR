@@ -544,6 +544,13 @@ static inline int air_cross_vectors(const AirFunction *f) {
   for (unsigned i = 0; i < f->nv; ++i) {
     const AirValue *v = f->v + i;
     unsigned w = air_val_vec_bytes(v);
+    if (v->op == AIR_SVEC_REDUCE) {
+      if (v->type != AIR_U64 || air_val_vec_bytes(f->v + v->a) != 32 ||
+          !(f->target_features & AIR_FEATURE_AVX2) ||
+          (v->imm != AIR_U32 && v->imm != AIR_U64) || v->aux != AIR_LANE_ADD)
+        return 0;
+      continue;
+    }
     if (v->op == AIR_V128_BIN_RR || (v->op >= AIR_SVEC_VL && v->op <= AIR_SVEC_EXTRACT))
       return 0;
     if (v->op == AIR_V128_LOAD && !w) return 0;
