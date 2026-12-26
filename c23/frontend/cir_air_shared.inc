@@ -102,6 +102,7 @@ static AirCirOp cir_op_to_shared(uint8_t op) {
   case CIR_X64_BMI:          return AIR_CIR_OP_X64_BMI;
   case CIR_VECTOR_MOVNTDQ:   return AIR_CIR_OP_VECTOR_MOVNTDQ;
   case CIR_X64_PAUSE:        return AIR_CIR_OP_X64_PAUSE;
+  case CIR_PREFETCH:         return AIR_CIR_OP_PREFETCH;
   }
   return AIR_CIR_OP_NOP;
 }
@@ -222,7 +223,7 @@ static void shared_node_fill(Fn *s, AirCirNode *n, const CirInst *i, uint32_t bi
              i->op == CIR_FRAME_ADDRESS || i->op == CIR_RETURN_ADDRESS ||
              i->op == CIR_VECTOR_CMP || i->op == CIR_VECTOR_SHR_BYTES ||
              i->op == CIR_VECTOR_BITWISE || i->op == CIR_X64_CRC32 ||
-             i->op == CIR_X64_BMI) {
+             i->op == CIR_X64_BMI || i->op == CIR_PREFETCH) {
     n->imm = i->imm;
     n->imm_hi = i->hi;
   }

@@ -142,6 +142,7 @@ static inline int air_arity(AirOp op) {
   case AIR_BITCAST_I2F:
   case AIR_BITCAST_F2I:
   case AIR_LOAD:
+  case AIR_PREFETCH:
   case AIR_X64_SEG_LOAD:
   case AIR_X64_ATOMIC_LOAD:
   case AIR_X64_V128_MOVEMASK:
@@ -278,6 +279,7 @@ static inline int air_has_side_effect(AirOp op) {
   case AIR_WASM_AOT_YIELD:
   case AIR_CALL:
   case AIR_RAW_ASM:
+  case AIR_PREFETCH:
   case AIR_X64_PAUSE:
   case AIR_SDIV:
   case AIR_UDIV:
@@ -300,6 +302,7 @@ static inline int air_value_memory_barrier(const AirFunction *f, const AirValue 
     const AirRawAsm *ra = &f->asms[v->aux];
     return !ra->contract || ra->memory != 0;
   }
+  if (v->op == AIR_PREFETCH) return 0;
   return air_has_side_effect(v->op);
 }
 
@@ -325,12 +328,13 @@ static int air_operand(unsigned lo, unsigned use, unsigned id) {
 }
 
 /* Whether a value record defines an SSA result an operand may name.
- * Effect-only records (NOP, VSET, STORE, VA_COPY/VA_END) define nothing. This is the same
+ * Effect-only records (NOP, VSET, STORE, VA_COPY/VA_END, PREFETCH) define nothing.
+ * This is the same
  * contract the scalar interpreters, JVM and AIRBC enforce on operands and
  * block results; the validator must not admit IR they reject. */
 static inline int air_value_has_result(const AirValue *v) {
   return v->op != AIR_NOP && v->op != AIR_VSET && v->op != AIR_STORE &&
-         v->op != AIR_VA_COPY && v->op != AIR_VA_END;
+         v->op != AIR_VA_COPY && v->op != AIR_VA_END && v->op != AIR_PREFETCH;
 }
 
 /* Operand range plus a real definition at the referenced id. */
@@ -1049,6 +1053,9 @@ static int air_valid_ex(const AirFunction *f, int image) {
         if (c->has_vargc_val && !air_operand_defined(f, b->start, i, c->vargc_val))
           return 0;
       }
+      if (v->op == AIR_PREFETCH && (v->type != AIR_U64 || v->b || v->c ||
+                                   v->imm || (unsigned)v->aux > 7 ||
+                                   air_int_width(f->v[v->a].type) != 64)) return 0;
       if (v->op == AIR_X64_PAUSE && (v->type != AIR_U64 || v->a || v->b || v->c ||
                                         v->aux || v->imm)) return 0;
       if (v->op == AIR_RAW_ASM && (unsigned)v->aux >= f->nasms)

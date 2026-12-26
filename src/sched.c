@@ -280,6 +280,7 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
   [AIR_X64_TZCNT] = {1, 1, 1, UNIT_ALU},
   [AIR_X64_BMI] = {1, 1, 1, UNIT_ALU},
   [AIR_X64_CRC32] = {3, 4, 1, UNIT_ALU},
+  [AIR_PREFETCH] = {1, 4, 1, UNIT_MEM}, /* optional non-faulting hint */
   [AIR_X64_PAUSE] = {8, 255, 8, UNIT_ALU}, /* ~65 cycles, capped at 255/4 */
   /* Scalar FP: ADDSD/SUBSD/MULSD, DIVSD, SQRTSD, UCOMISD+SETcc, CVT. */
   [AIR_FADD] = {3, 2, 1, UNIT_FP},

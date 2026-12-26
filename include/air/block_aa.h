@@ -141,7 +141,7 @@ static inline uint8_t aa_frame_no_escape(const AirFunction *f, const AirAaFacts 
   int escaped = 0;
   for (unsigned i = 0; i < f->nv && !escaped; i++) {
     const AirValue *v = &f->v[i];
-    if (v->op == AIR_NOP) continue;
+    if (v->op == AIR_NOP || v->op == AIR_PREFETCH) continue;
     if (v->op == AIR_FRAME_ADDR) { taint[i] = 1; continue; }
     if (v->op == AIR_VGET && fa && fa->var_frame_known &&
         v->imm < fa->nvars && fa->var_frame_known[v->imm]) {
@@ -318,7 +318,7 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
         continue;
       }
       int ar = air_arity(v->op);
-      if (ar >= 1 && v->op != AIR_LOAD && v->op != AIR_STORE &&
+      if (ar >= 1 && v->op != AIR_LOAD && v->op != AIR_STORE && v->op != AIR_PREFETCH &&
           aa_home_overlaps(f, v->a, 8, homes[h].off))
         bad = 1;
       if (ar >= 2 && aa_home_overlaps(f, v->b, 8, homes[h].off))
@@ -486,6 +486,7 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
     case AIR_SELECT:
       continue; /* handled by propagation above */
     case AIR_LOAD:
+    case AIR_PREFETCH: /* address hint does not publish the pointer */
     case AIR_BOUNDS_CHECK:
     case AIR_MEMSET_SMALL:
     case AIR_STRLEN:

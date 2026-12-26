@@ -832,9 +832,41 @@ static void test_hazard_certificate_layout(void) {
   air_cir_free(&a);
 }
 
+static void test_prefetch_effects_and_validation(void) {
+  AirCirArena a;
+  air_cir_init(&a, AIR_CIR_DIALECT_C23);
+  AirCirNode *ptr=air_cir_new(&a,AIR_CIR_OP_PARAM,air_cir_type_ptr());
+  air_cir_emit(&a,ptr);
+  AirCirNode *constant=air_cir_new(&a,AIR_CIR_OP_CONST,air_cir_type_int(64,true));
+  constant->imm=7; air_cir_emit(&a,constant);
+  AirCirNode *hint=air_cir_new(&a,AIR_CIR_OP_PREFETCH,air_cir_type_void());
+  hint->storage_type=air_cir_type_void(); hint->a=ptr->idx; hint->imm=7;
+  air_cir_emit(&a,hint);
+  AirCirEffects fx=air_cir_compute_effects(&a,hint);
+  assert(fx.mem==AIR_CIR_MEM_NONE && fx.ctrl==AIR_CIR_CTRL_NONE &&
+         fx.hazard_flags==AIR_CIR_HAZ_NONE && !fx.reg.gpr_clobber && !fx.reg.fpr_clobber);
+  AirCirVerifyError err={0};
+  assert(air_cir_validate(&a,&err));
+  assert(air_cir_analyze_hazards(&a));
+  assert(!air_cir_may_reorder(&a,ptr->idx,hint->idx));
+  assert(air_cir_may_reorder(&a,constant->idx,hint->idx));
+  hint->imm=8; assert(!air_cir_validate(&a,&err)); hint->imm=7;
+  hint->value_type=air_cir_type_int(64,true); assert(!air_cir_validate(&a,&err));
+  hint->value_type=air_cir_type_void();
+  hint->a=0; assert(!air_cir_validate(&a,&err));
+  hint->a=constant->idx; assert(!air_cir_validate(&a,&err)); hint->a=ptr->idx;
+  hint->b=constant->idx; assert(!air_cir_validate(&a,&err)); hint->b=0;
+  assert(air_cir_validate(&a,&err));
+  AirCirNode *add=air_cir_new(&a,AIR_CIR_OP_ADD,air_cir_type_int(64,true));
+  add->a=hint->idx; add->b=constant->idx; air_cir_emit(&a,add);
+  assert(!air_cir_validate(&a,&err));
+  air_cir_free(&a);
+}
+
 int main(void) {
   test_apter_slabs_and_order();
   test_opcodes_and_effects();
+  test_prefetch_effects_and_validation();
   test_memory_and_ordering_hazards();
   test_volatile_atomic_and_reg_hazards();
   test_validator_rejections();

@@ -197,3 +197,7 @@ AIR_OPCODE(AIR_SVEC_FMADD, svec_fmadd)       /* (a=m1, b=m2, c=addend) -> a*b+c 
 AIR_OPCODE(AIR_SVEC_CMP_MASK, svec_cmp_mask) /* (a=lhs, b=rhs, aux=AirCc) -> 1-bit/lane mask */
 AIR_OPCODE(AIR_SVEC_REDUCE, svec_reduce)     /* (a=vec, aux=AirVecLaneOp) -> scalar */
 AIR_OPCODE(AIR_SVEC_EXTRACT, svec_extract)   /* (a=vec, b=lane_idx) -> scalar */
+
+/* Non-faulting native memory hint. Operand a is an address; aux encodes
+ * (write << 2) | locality. No result or architectural memory clobber. */
+AIR_OPCODE(AIR_PREFETCH, prefetch)

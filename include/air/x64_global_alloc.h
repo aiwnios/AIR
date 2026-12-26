@@ -114,7 +114,7 @@ static int x64_global_skips_value(const AirFunction *f, const AirAllocation *a, 
       v->op == AIR_VSET || v->op == AIR_PIN_SET || v->op == AIR_STORE ||
       v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
       v->op == AIR_BOUNDS_CHECK || v->op == AIR_RAW_ASM ||
-      v->op == AIR_X64_PAUSE || v->op == AIR_X64_V128_MOVNTDQ)
+      v->op == AIR_PREFETCH || v->op == AIR_X64_PAUSE || v->op == AIR_X64_V128_MOVNTDQ)
     return 1;
   if (v->op == AIR_ATOMIC_RMW && a->last[i] == i + 1 &&
       air_rmw_op_valid(air_rmw_decode(v->aux).op))

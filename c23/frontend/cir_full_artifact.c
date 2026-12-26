@@ -123,6 +123,8 @@ static CirType copy_type(IO *s,CirType t){
 }
 static bool same(CirType a,CirType b){return a.kind==b.kind&&a.bits==b.bits&&a.size==b.size&&
   a.align==b.align&&a.flags==b.flags;}
+/* Stable legacy artifact opcode whitelist. Native-only CIR_PREFETCH is not
+ * included: the writer rejects it and the reader rejects unknown wire tags. */
 static const unsigned char ops[]={CIR_PARAM,CIR_CONST,CIR_LOCAL,CIR_SYMBOL,CIR_LOAD,CIR_STORE,CIR_CAST,
   CIR_ADD,CIR_SUB,CIR_MUL,CIR_DIV,CIR_MOD,CIR_SHL,CIR_SHR,CIR_AND,CIR_OR,CIR_XOR,CIR_NEG,CIR_BNOT,
   CIR_EQ,CIR_NE,CIR_LT,CIR_LE,CIR_GT,CIR_GE,CIR_PTRADD,CIR_CALL,CIR_RETURN,

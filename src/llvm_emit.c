@@ -636,6 +636,10 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
       return "vector virtual slot";
   }
   for (unsigned i = 0; i < f->nv; ++i) {
+    /* AIRcc omits optional hints in the LLVM producer path. Direct AIR
+     * clients must not silently get a placeholder result for a native hint. */
+    if (f->v[i].op == AIR_PREFETCH)
+      return "native AIR prefetch hint is unsupported by this LLVM emitter";
     if (f->v[i].type == AIR_SVEC)
       return "vector value";
   }

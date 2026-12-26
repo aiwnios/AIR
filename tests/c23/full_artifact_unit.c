@@ -136,7 +136,23 @@ static int aggregate_copy(void){
   fclose(bad);
   return 0;
 }
+static int native_prefetch_rejected(void){
+  CirType ptr={.kind=CIR_PTR,.bits=64,.size=8,.align=8};
+  CirType i32={.kind=CIR_INT,.bits=32,.size=4,.align=4};
+  CirInst i[]={{.op=CIR_PARAM,.type=ptr,.id=1},
+               {.op=CIR_PREFETCH,.a=1,.imm=7},
+               {.op=CIR_CONST,.type=i32,.id=2,.imm=9},
+               {.op=CIR_RETURN,.a=2}};
+  CirBlock block={.len=4,.inst=i};
+  CirFn fn={.name="hint",.result=i32,.nparams=1,.params=&ptr,.blocks=&block,.len=1,.next_id=3};
+  CirFn *fs[]={&fn};CirModule m={.fns=fs,.len=1,.lto=true,.inline_small=true};
+  FILE *bad=tmpfile();CHECK(bad);
+  const char *why=cir_full_artifact_write(bad,&m);
+  CHECK(why&&strstr(why,"unsupported full CIR opcode")&&ftell(bad)==0);
+  fclose(bad);return 0;
+}
 int main(void){
+  CHECK(!native_prefetch_rejected());
   CHECK(!aggregate_copy());
   CHECK(!callback());
   CHECK(!cfg());
@@ -164,6 +180,7 @@ int main(void){
   size_t ni=sizeof hdr+4+6+5+1+4+2+4+4;
   CHECK(b[ni]==1); /* canonical CONST opcode */
   memcpy(tmp,b,n);tmp[ni]=255;CHECK(rejects(tmp,n));
+  memcpy(tmp,b,n);tmp[ni]=32;CHECK(rejects(tmp,n)); /* No native prefetch wire tag. */
   memcpy(tmp,b,n);tmp[ni+6]=2;CHECK(rejects(tmp,n)); /* first result ID */
   memcpy(tmp,b,n);tmp[ni+10]=1;CHECK(rejects(tmp,n)); /* self input */
   CHECK(!memcmp(b+ni+18,"\xd4\xc3\xb2\xa1\0\0\0\0",8));

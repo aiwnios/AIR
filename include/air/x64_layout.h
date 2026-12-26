@@ -2019,7 +2019,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           v->op == AIR_VSET || v->op == AIR_PIN_SET || v->op == AIR_STORE ||
           v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
           v->op == AIR_BOUNDS_CHECK || v->op == AIR_RAW_ASM || v->op == AIR_X64_PAUSE ||
-          v->op == AIR_X64_V128_MOVNTDQ)
+          v->op == AIR_PREFETCH || v->op == AIR_X64_V128_MOVNTDQ)
         continue;
 
       /* A side-effect-only RMW has no result register or spill slot. */
@@ -2523,7 +2523,7 @@ static inline int x64_verify_allocation(const AirFunction *f,
       const AirValue *v = &f->v[i];
       if (v->op == AIR_NOP || v->op == AIR_IMM ||
           v->op == AIR_STORE || v->op == AIR_VSET || v->op == AIR_PIN_SET ||
-          v->op == AIR_RAW_ASM || v->op == AIR_X64_PAUSE ||
+          v->op == AIR_RAW_ASM || v->op == AIR_X64_PAUSE || v->op == AIR_PREFETCH ||
           v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
           v->op == AIR_V128_STORE || v->op == AIR_V128_BIN_MEM ||
           v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM ||
@@ -7105,6 +7105,17 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (c->ret_f64) x64_store_result_xmm(s, a, L, i, x64_ret_xmm(L, 0));
           else x64_store_result_gpr(s, a, L, i, x64_ret_gpr(L, 0));
         }
+        break;
+      }
+      case AIR_PREFETCH: {
+        /* Baseline x86-64 uses the same SSE cache hint for reads and writes.
+         * Encoding: 0F 18 /0..3 (NTA, T0, T1, T2), no architectural load. */
+        static const unsigned hint[4] = {0,3,2,1};
+        unsigned tag=hint[v->aux&3];
+        unsigned addr=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        x64_put_rex_opt(s,0,tag,0,addr);
+        x64_put(s,0x180fu,2);
+        x64_mem_disp(s,tag,addr,0);
         break;
       }
       case AIR_X64_PAUSE:

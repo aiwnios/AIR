@@ -1431,7 +1431,7 @@ static int risc_can_omit_frame(const RiscLayout *l) {
         if (!l->a->var_reg || f->v[i].imm >= f->nvars || l->a->var_reg[f->v[i].imm] < 0)
           return 0;
         break;
-      case AIR_NOP: case AIR_IMM:
+      case AIR_NOP: case AIR_IMM: case AIR_PREFETCH:
       case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
       case AIR_AND: case AIR_OR: case AIR_XOR:
       case AIR_SHL: case AIR_SHR: case AIR_SAR:
@@ -2713,6 +2713,14 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     if (!risc_blob(l, x, v->aux, (int64_t)v->imm)) return 0;
     if (v->op == AIR_SHORT_ADDR) risc_mem(s, 1, x, x, 0, 8, 0, 0, l->tmp);
     break;
+  case AIR_PREFETCH:
+    if (!s->rv) {
+      /* PRFM: locality 0 = L1STRM, 1..3 = L3/L2/L1 KEEP; bit4 = store. */
+      static const unsigned locality[4]={1,4,2,0};
+      unsigned hint=locality[v->aux&3]|((v->aux&4)?16u:0u);
+      risc_word(s,0xf9800000u|(x<<5)|hint);
+    }
+    return 1;
   case AIR_LADDR:
     risc_relative(s, x, 0);
     break;

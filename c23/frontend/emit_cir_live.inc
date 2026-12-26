@@ -117,7 +117,6 @@ static void live_expr(CReach *r,const Expr *e) {
       else if(live_may_emit_asm_expr(e->b))r->need_conservative=true;
       continue;
     }
-    if(e->kind==X_PREFETCH)r->need_conservative=true;
     if(e->kind==X_CALL){
       CInlinePlan plan;
       if(cinline_plan(e,&plan)){
@@ -182,7 +181,7 @@ static bool live_may_emit_asm_type(const Type *t){
 static bool live_may_emit_asm_expr(const Expr *e){
   for(;e;e=e->next){
     CInlinePlan plan;
-    if(e->kind==X_PREFETCH||(e->kind==X_CALL&&cinline_plan(e,&plan))||
+    if((e->kind==X_CALL&&cinline_plan(e,&plan))||
        live_may_emit_asm_type(fe_expr_of_type(e))||live_may_emit_asm_stmt(fe_expr_statements(e))||
        live_may_emit_asm_expr(e->a)||(e->b!=e->a&&live_may_emit_asm_expr(e->b))||
        live_may_emit_asm_expr(fe_expr_c(e)))return true;

@@ -376,7 +376,7 @@ static int x64g_skip_value(const AirFunction *f, const AirAllocation *a, unsigne
   switch (v->op) {
   case AIR_IMM: case AIR_NOP: case AIR_VSET: case AIR_PIN_SET: case AIR_STORE:
   case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_BOUNDS_CHECK:
-  case AIR_RAW_ASM: case AIR_X64_PAUSE: case AIR_X64_V128_MOVNTDQ:
+  case AIR_RAW_ASM: case AIR_PREFETCH: case AIR_X64_PAUSE: case AIR_X64_V128_MOVNTDQ:
     return 1;
   case AIR_ATOMIC_RMW:
     return a->last[i] == i + 1 && air_rmw_op_valid(air_rmw_decode(v->aux).op);

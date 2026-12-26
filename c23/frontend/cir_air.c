@@ -937,6 +937,13 @@ static unsigned lower(Fn *s,const CirInst *i) {
     if(s->llvm_module)return lower_llvm_reg_guard(s,i);
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"inline assembly is not supported for this target");
     return lower_asm(s,i);
+  case CIR_PREFETCH:
+    /* On targets without a baseline hint instruction or with a different
+       emitter, dropping the hint is legal; the address expression was
+       evaluated above and any observable effects of that evaluation remain. */
+    if(!s->llvm_module&&(s->target==CIR_TARGET_X86_64||s->target==CIR_TARGET_AARCH64))
+      put(s,AIR_PREFETCH,AIR_U64,a,0,(int)i->imm,0);
+    return 0;
   case CIR_X64_PAUSE:
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"x86-64 pause intrinsic is not supported for this target");
     put(s,AIR_X64_PAUSE,AIR_U64,0,0,0,0);return 0;

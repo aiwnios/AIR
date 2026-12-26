@@ -517,6 +517,7 @@ const char *air_cir_op_name(uint16_t op) {
     [AIR_CIR_OP_ASM]                 = "asm",
     [AIR_CIR_OP_RAW_BYTES]           = "raw_bytes",
     [AIR_CIR_OP_X64_PAUSE]           = "x64_pause",
+    [AIR_CIR_OP_PREFETCH]             = "prefetch",
     [AIR_CIR_OP_BIT_INTRINSIC]       = "bit_intrinsic",
     [AIR_CIR_OP_OVERFLOW]            = "overflow",
     [AIR_CIR_OP_ATOMIC_OP]           = "atomic_op",
@@ -932,6 +933,10 @@ AirCirEffects air_cir_compute_effects(const AirCirArena *a, const AirCirNode *n)
     fx.hazard_flags |= AIR_CIR_HAZ_VOLATILE | AIR_CIR_HAZ_MEM_BARRIER |
                        AIR_CIR_HAZ_CTRL_BARRIER | AIR_CIR_HAZ_REG_BARRIER |
                        AIR_CIR_HAZ_ALIAS_UNKNOWN;
+    break;
+
+  case AIR_CIR_OP_PREFETCH:
+    /* No architectural memory, control or register-clobber effect. */
     break;
 
   case AIR_CIR_OP_X64_PAUSE:
@@ -1609,6 +1614,15 @@ bool air_cir_validate(const AirCirArena *a, AirCirVerifyError *err) {
       free(defined);
       return cir_fail(err, id, n->block, "operand node ID out of bounds");
     }
+    if (n->op == AIR_CIR_OP_PREFETCH &&
+        (n->value_type.kind != AIR_CIR_TY_VOID || n->storage_type.kind != AIR_CIR_TY_VOID ||
+         !n->a || n->b || n->c || n->imm > 7 || n->imm_hi ||
+         n->mem_order != AIR_CIR_ORD_NONE || n->home_id || n->aux_index ||
+         n->node_flags || n->subop || n->sym ||
+         air_cir_node(a, n->a)->value_type.kind != AIR_CIR_TY_PTR)) {
+      free(defined);
+      return cir_fail(err, id, n->block, "invalid prefetch operands or control");
+    }
     /* Same-block operands must be defined before use in execution order. */
     const int32_t ops[3] = {n->a, n->b, n->c};
     for (int k = 0; k < 3; ++k) {
@@ -1618,6 +1632,10 @@ bool air_cir_validate(const AirCirArena *a, AirCirVerifyError *err) {
       if (def->op == AIR_CIR_OP_NOP) {
         free(defined);
         return cir_fail(err, id, n->block, "operand references tombstoned node");
+      }
+      if (def->op == AIR_CIR_OP_PREFETCH) {
+        free(defined);
+        return cir_fail(err, id, n->block, "operand references result-less prefetch node");
       }
       if (def->block == n->block && !defined[ops[k]]) {
         free(defined);
