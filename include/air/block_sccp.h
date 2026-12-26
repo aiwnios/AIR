@@ -22,17 +22,13 @@ typedef struct {
 } AirSccpStats;
 
 enum {
-  AIR_SCCP_UNSEEN = 0,
-  AIR_SCCP_CONST = 1,
-  AIR_SCCP_OVER = 2,
+  AIR_SCCP_UNSEEN = AIR_CLAT_UNSEEN,
+  AIR_SCCP_CONST = AIR_CLAT_CONST,
+  AIR_SCCP_OVER = AIR_CLAT_OVER,
   AIR_SCCP_MAX_VARS = 64
 };
 
-typedef struct {
-  uint8_t kind;
-  AirType type;
-  uint64_t imm;
-} AirSccpLat;
+typedef AirConstLat AirSccpLat;
 
 static inline AirSccpLat air_sccp_const(AirType type, uint64_t imm) {
   AirSccpLat l = {.kind = AIR_SCCP_CONST, .type = type, .imm = imm};
@@ -43,70 +39,21 @@ static inline AirSccpLat air_sccp_over(void) {
   return l;
 }
 static inline AirSccpLat air_sccp_meet(AirSccpLat x, AirSccpLat y) {
-  if (x.kind == AIR_SCCP_UNSEEN)
-    return y;
-  if (y.kind == AIR_SCCP_UNSEEN)
-    return x;
-  if (x.kind == AIR_SCCP_CONST && y.kind == AIR_SCCP_CONST &&
-      x.imm == y.imm && x.type == y.type)
-    return x;
-  return air_sccp_over();
+  return air_clat_meet(x, y);
 }
 
-/* Exact, target-independent folds. Returns 0 for every operation whose value
- * would depend on trapping, undefined or target-masked behaviour. */
+/* Exact, target-independent folds via shared air_eval_* in canonicalize.h.
+ * Returns 0 for trapping, out-of-range shift, or target-dependent ops. */
 static inline int air_sccp_fold(AirOp op, int aux, uint64_t a, uint64_t b,
                                 uint64_t *out) {
-  switch (op) {
-  case AIR_COPY: *out = a; return 1;
-  case AIR_ADD: *out = a + b; return 1; /* 64-bit wrap is AIR's integer value */
-  case AIR_SUB: *out = a - b; return 1;
-  case AIR_MUL: *out = a * b; return 1;
-  case AIR_AND: *out = a & b; return 1;
-  case AIR_OR: *out = a | b; return 1;
-  case AIR_XOR: *out = a ^ b; return 1;
-  case AIR_BNOT: *out = ~a; return 1;
-  case AIR_NEG: *out = (uint64_t)0 - a; return 1;
-  case AIR_ZERO: *out = a == 0; return 1;
-  /* The target emitters mask or saturate shifts differently; only fold a
-   * shift whose count is inside the operand width. */
-  case AIR_SHL: if (b >= 64) return 0; *out = a << b; return 1;
-  case AIR_SHR: if (b >= 64) return 0; *out = a >> b; return 1;
-  case AIR_SAR: if (b >= 64) return 0; *out = (uint64_t)((int64_t)a >> b); return 1;
-  case AIR_SEXT: {
-    if (aux != 1 && aux != 2 && aux != 4) return 0;
-    unsigned bits = (unsigned)aux * 8, sh = 64 - bits;
-    *out = (uint64_t)((int64_t)(a << sh) >> sh);
+  if (op == AIR_ICMP) {
+    if ((unsigned)aux > (unsigned)AIR_CC_UGE) return 0;
+    *out = air_eval_icmp_width((AirCc)aux, 64u, a, b);
     return 1;
   }
-  case AIR_ZEXT: {
-    if (aux != 1 && aux != 2 && aux != 4) return 0;
-    unsigned bits = (unsigned)aux * 8;
-    *out = bits == 64 ? a : a & ((UINT64_C(1) << bits) - 1);
-    return 1;
-  }
-  case AIR_ICMP: {
-    int64_t sa = (int64_t)a, sb = (int64_t)b;
-    switch (aux) {
-    case AIR_CC_EQ: *out = a == b; return 1;
-    case AIR_CC_NE: *out = a != b; return 1;
-    case AIR_CC_SLT: *out = sa < sb; return 1;
-    case AIR_CC_SLE: *out = sa <= sb; return 1;
-    case AIR_CC_SGT: *out = sa > sb; return 1;
-    case AIR_CC_SGE: *out = sa >= sb; return 1;
-    case AIR_CC_ULT: *out = a < b; return 1;
-    case AIR_CC_ULE: *out = a <= b; return 1;
-    case AIR_CC_UGT: *out = a > b; return 1;
-    case AIR_CC_UGE: *out = a >= b; return 1;
-    default: return 0;
-    }
-  }
-  /* AIR_SDIV/AIR_SMOD: INT64_MIN / -1 traps and zero divisors are not
-   * representable, so they stay. AIR_UDIV/AIR_UMOD: a zero divisor traps.
-   * AIR_SDIV/AIR_SMOD with a zero divisor likewise. Not folded at all here. */
-  default:
-    return 0;
-  }
+  if (air_eval_bin_width(op, 64u, a, b, 1, out)) return 1;
+  if (op == AIR_X64_ROR_IMM || op == AIR_X64_CTZ) return 0;
+  return air_eval_un(op, aux, a, out);
 }
 
 static inline int air_sccp_enabled(void) {
@@ -209,6 +156,8 @@ static inline int air_sccp_edge(const AirFunction *f, const AirBlock *b,
 }
 
 static inline AirSccpStats air_sccp_wide(AirFunction *f,int indirect);
+static inline AirSccpStats air_sccp_commit(AirFunction *f, const AirSccpLat *vl,
+                                           const uint8_t *ever);
 
 /* Bounded SCCP. Returns the number of rewritten values. */
 static inline AirSccpStats air_sccp(AirFunction *f) {
@@ -269,33 +218,9 @@ static inline AirSccpStats air_sccp(AirFunction *f) {
     }
   }
   /* Rewrite: constants become immediates, constant branches become jumps. */
-  for (unsigned k = 0; k < nb; k++) {
-    if (!(ever & air_cfg_bit(k))) continue;
-    st.blocks++;
-    AirBlock *b = &f->block[k];
-    if (b->exit == AIR_JNZ && vl[b->result].kind == AIR_SCCP_CONST) {
-      b->target = vl[b->result].imm ? b->target : k + 1;
-      b->exit = AIR_JMP;
-      st.branches++;
-    }
-    for (unsigned i = b->start; i < b->end; i++) {
-      AirValue *v = &f->v[i];
-      if (v->op == AIR_IMM || v->op == AIR_ARG || v->op == AIR_VSET ||
-          v->op == AIR_NOP)
-        continue; /* A store still defines the slot for later reads. */
-      /* Only operations air_sccp_fold() (or a phi meet) proved constant
-       * reach this, so calls, raw asm and memory accesses are never
-       * rewritten.  A variable read folds only when the declared and the
-       * proven types agree, as in block_ssa.h. */
-      if (vl[i].kind != AIR_SCCP_CONST) continue;
-      if (v->op == AIR_VGET && vl[i].type != v->type) continue;
-      v->op = AIR_IMM;
-      v->imm = vl[i].imm;
-      v->a = v->b = v->c = 0;
-      v->aux = 0;
-      st.folds++;
-    }
-  }
+  uint8_t ever_arr[64];
+  for (unsigned k = 0; k < nb; k++) ever_arr[k] = (uint8_t)((ever & air_cfg_bit(k)) != 0);
+  st = air_sccp_commit(f, vl, ever_arr);
   free(vl); free(in); free(out); free(exec_in);
   return st;
 }

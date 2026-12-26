@@ -88,22 +88,21 @@ typedef struct {
 
 static AirVpTargetModel air_vp_target_model(AirTarget target, unsigned features) {
   AirVpTargetModel m = {0};
+  AirTargetSimdCaps caps = air_target_simd_caps_from_cpu(target, features);
   m.target = target;
   m.features = features;
-  m.is_x64 = target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64;
-  int is_aarch64 = target == AIR_TARGET_AARCH64;
-  int is_wasm = target == AIR_TARGET_WASM32 || target == AIR_TARGET_WASM64;
-  m.has_sse41 = m.is_x64 && ((features & AIR_CPU_SSE4_1) != 0);
-  m.has_avx2 = m.is_x64 && ((features & AIR_CPU_AVX2) != 0);
-  m.has_avx512f = m.is_x64 && ((features & AIR_CPU_AVX512F) != 0);
-  m.max_vec_bytes = m.has_avx512f ? 64u : (m.has_avx2 ? 32u : 16u);
-  m.has_lane_ops = m.is_x64 || is_aarch64 || is_wasm;
-  m.has_ifconv_cmp = m.has_lane_ops;
-  m.has_cmp_mask = m.is_x64;
-  m.has_neon_mask = is_aarch64;
-  m.has_hreduce = m.has_lane_ops;
-  m.has_mul32 = m.has_sse41 || is_aarch64 || is_wasm;
-  if (m.is_x64) {
+  m.is_x64 = caps.has_cmp_mask;
+  m.has_sse41 = caps.has_sse41;
+  m.has_avx2 = caps.max_vec_bytes >= 32u;
+  m.has_avx512f = caps.max_vec_bytes >= 64u;
+  m.max_vec_bytes = caps.max_vec_bytes ? (unsigned)caps.max_vec_bytes : 16u;
+  m.has_lane_ops = caps.has_lane_ops;
+  m.has_ifconv_cmp = caps.has_ifconv_cmp;
+  m.has_cmp_mask = caps.has_cmp_mask;
+  m.has_neon_mask = caps.has_neon_mask;
+  m.has_hreduce = caps.has_hreduce;
+  m.has_mul32 = caps.has_mul32;
+  if (caps.has_cmp_mask) {
     m.sc_load = 2; m.sc_store = 2; m.sc_alu = 1; m.sc_shift = 2;
     m.sc_mul = 4; m.sc_cmp = 2; m.sc_sel = 2; m.sc_branch = 4; m.sc_loop = 4;
     m.vec_fill = 8; m.vec_bin = 10; m.vec_lane = 10; m.vec_mul = 12;
@@ -111,7 +110,7 @@ static AirVpTargetModel air_vp_target_model(AirTarget target, unsigned features)
     m.vec_widen = 12; m.vec_narrow = 14; m.vec_cmp = 10;
     m.vec_movemask = 6; m.vec_andn = 10;
     m.vec_loop_ovh = 4; m.guard_base = 32; m.guard_pair = 16;
-  } else if (is_aarch64) {
+  } else if (caps.has_neon_mask) {
     m.sc_load = 2; m.sc_store = 2; m.sc_alu = 2; m.sc_shift = 2;
     m.sc_mul = 4; m.sc_cmp = 2; m.sc_sel = 2; m.sc_branch = 4; m.sc_loop = 5;
     m.vec_fill = 8; m.vec_bin = 10; m.vec_lane = 10; m.vec_mul = 12;

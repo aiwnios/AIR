@@ -221,6 +221,12 @@ typedef struct {
   uint8_t vec_bytes;         /* AIR_SVEC width in bytes: 0=scalable, 16=V128, 32=V256, 64=V512 */
 } AirValue;
 
+/* Canonical dead-value scrubber: clears stale vector/FP types and operands so
+ * downstream passes and backends never need ad-hoc AIR_NOP type-cleanup loops. */
+static inline void air_make_nop(AirValue *v) {
+  *v = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+}
+
 /* Pure unsigned 32/64-bit rotate on a word carrier. Narrow output is
  * zero-extended, matching a dword destination on x86-64. */
 static inline bool air_x64_ror_mode_valid(int aux) {

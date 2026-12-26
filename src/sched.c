@@ -859,30 +859,12 @@ static int ae_fits_i32_u32(AirType ty, uint64_t val) {
 static int ae_fold_bin_typed(AirOp op, AirType ty, uint64_t av, uint64_t bv,
                              uint64_t *out) {
   unsigned w = ae_type_width(ty);
-  if (w == 64u) {
-    if ((op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) && bv >= 64u)
-      return 0;
-    *out = air_fold_bin(op, av, bv);
-    return 1;
-  }
+  if (w == 64u)
+    return air_eval_bin_width(op, 64u, av, bv, 1, out);
   if (w == 32u) {
     if (!ae_fits_i32_u32(ty, av) || !ae_fits_i32_u32(ty, bv)) return 0;
-    uint32_t ua = (uint32_t)av, ub = (uint32_t)bv;
-    if ((op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) && ub >= 32u)
-      return 0;
     uint64_t r = 0;
-    switch (op) {
-    case AIR_ADD: r = (uint32_t)(ua + ub); break;
-    case AIR_SUB: r = (uint32_t)(ua - ub); break;
-    case AIR_MUL: r = (uint32_t)(ua * ub); break;
-    case AIR_AND: r = (uint32_t)(ua & ub); break;
-    case AIR_OR:  r = (uint32_t)(ua | ub); break;
-    case AIR_XOR: r = (uint32_t)(ua ^ ub); break;
-    case AIR_SHL: r = (uint32_t)(ua << ub); break;
-    case AIR_SHR: r = (uint32_t)(ua >> ub); break;
-    case AIR_SAR: r = (uint32_t)((int32_t)ua >> ub); break;
-    default: return 0;
-    }
+    if (!air_eval_bin_width(op, 32u, av, bv, 1, &r)) return 0;
     if (ty == AIR_I32 && (r & 0x80000000ULL)) r |= ~0xffffffffULL;
     *out = r;
     return 1;
@@ -1031,78 +1013,86 @@ static inline int ae_boolean_extension(unsigned width, unsigned ext_bytes) {
  * nothing: a zero fill above the width for ZEXT, or a full sign fill with
  * the sign bit itself set for SEXT. Bounded producer walk; a miss is
  * conservative. */
-static int ae_known_nonnegative(const AeGraph *ae, uint16_t id, unsigned depth);
+/* Unified Known-Bits query over the AEGraph, sharing the exact same
+ * AirKnownBits transfer functions as block_ir.h / canonicalize.h. */
+static AirKnownBits ae_known_bits(const AeGraph *ae, uint16_t id, unsigned depth) {
+  if (id == AE_NONE) return air_kb_unknown();
+  const AeNode *n = ae_node(ae, id);
+  if (ae_is_const(n)) return air_kb_const(ae_imm(ae, id));
+  if (ae_is_opaque(n)) return air_kb_unknown();
+  AirOp op = ae_op(n);
+  if (op == AIR_ICMP || op == AIR_FCMP || op == AIR_ZERO || ae_type(n) == AIR_BOOL)
+    return air_kb_bool();
+  if (!depth) {
+    if (op == AIR_ZEXT && (ae_aux(n) == 1 || ae_aux(n) == 2 || ae_aux(n) == 4))
+      return air_kb_zext(air_kb_unknown(), (unsigned)ae_aux(n));
+    if (op == AIR_SEXT && (ae_aux(n) == 1 || ae_aux(n) == 2 || ae_aux(n) == 4))
+      return air_kb_sext(air_kb_unknown(), (unsigned)ae_aux(n));
+    if (op == AIR_SHR && n->b != AE_NONE && ae_is_const(ae_node(ae, n->b)))
+      return air_kb_shr_imm(air_kb_unknown(), (unsigned)ae_imm(ae, n->b));
+    if (op == AIR_SAR && n->b != AE_NONE && ae_is_const(ae_node(ae, n->b)))
+      return air_kb_sar_imm(air_kb_unknown(), (unsigned)ae_imm(ae, n->b));
+    return air_kb_unknown();
+  }
+  switch (op) {
+  case AIR_COPY:
+    return ae_known_bits(ae, n->a, depth - 1u);
+  case AIR_ZEXT:
+    if (n->a != AE_NONE && (ae_aux(n) == 1 || ae_aux(n) == 2 || ae_aux(n) == 4))
+      return air_kb_zext(ae_known_bits(ae, n->a, depth - 1u), (unsigned)ae_aux(n));
+    return air_kb_unknown();
+  case AIR_SEXT:
+    if (n->a != AE_NONE && (ae_aux(n) == 1 || ae_aux(n) == 2 || ae_aux(n) == 4))
+      return air_kb_sext(ae_known_bits(ae, n->a, depth - 1u), (unsigned)ae_aux(n));
+    return air_kb_unknown();
+  case AIR_BNOT:
+    return n->a != AE_NONE ? air_kb_bnot(ae_known_bits(ae, n->a, depth - 1u))
+                           : air_kb_unknown();
+  case AIR_AND:
+    return (n->a != AE_NONE && n->b != AE_NONE)
+               ? air_kb_and(ae_known_bits(ae, n->a, depth - 1u),
+                            ae_known_bits(ae, n->b, depth - 1u))
+               : air_kb_unknown();
+  case AIR_OR:
+    return (n->a != AE_NONE && n->b != AE_NONE)
+               ? air_kb_or(ae_known_bits(ae, n->a, depth - 1u),
+                           ae_known_bits(ae, n->b, depth - 1u))
+               : air_kb_unknown();
+  case AIR_XOR:
+    return (n->a != AE_NONE && n->b != AE_NONE)
+               ? air_kb_xor(ae_known_bits(ae, n->a, depth - 1u),
+                            ae_known_bits(ae, n->b, depth - 1u))
+               : air_kb_unknown();
+  case AIR_SHL:
+    if (n->a != AE_NONE && n->b != AE_NONE && ae_is_const(ae_node(ae, n->b)))
+      return air_kb_shl_imm(ae_known_bits(ae, n->a, depth - 1u),
+                            (unsigned)ae_imm(ae, n->b));
+    return air_kb_unknown();
+  case AIR_SHR:
+    if (n->a != AE_NONE && n->b != AE_NONE && ae_is_const(ae_node(ae, n->b)))
+      return air_kb_shr_imm(ae_known_bits(ae, n->a, depth - 1u),
+                            (unsigned)ae_imm(ae, n->b));
+    return air_kb_unknown();
+  case AIR_SAR:
+    if (n->a != AE_NONE && n->b != AE_NONE && ae_is_const(ae_node(ae, n->b)))
+      return air_kb_sar_imm(ae_known_bits(ae, n->a, depth - 1u),
+                            (unsigned)ae_imm(ae, n->b));
+    return air_kb_unknown();
+  default:
+    return air_kb_unknown();
+  }
+}
 
 static int ae_extension_canonical(const AeGraph *ae, uint16_t id, unsigned bytes,
                                   int sign, unsigned depth) {
   if (id == AE_NONE || !bytes || bytes > 8) return 0;
-  uint64_t mask = bytes == 8 ? UINT64_MAX : (UINT64_C(1) << (bytes * 8)) - 1;
-  uint64_t upper = ~mask, sign_bit = mask ^ (mask >> 1);
-  const AeNode *n = ae_node(ae, id);
-  if (ae_is_const(n)) {
-    uint64_t imm = ae_imm(ae, id), narrow = imm & mask;
-    if (sign && (narrow & sign_bit)) narrow |= upper;
-    return narrow == imm;
-  }
-  AirOp op = ae_op(n);
-  if (op == AIR_ICMP || op == AIR_FCMP || op == AIR_ZERO) return 1; /* 0/1 */
-  if (!depth) return 0;
-  if ((op == AIR_SEXT || op == AIR_ZEXT) && n->a != AE_NONE) {
-    unsigned k = (unsigned)ae_aux(n);
-    if (!k || k > 4) return 0;
-    if (op == AIR_SEXT) {
-      if (sign && k <= bytes) return 1;
-      if (k <= bytes) return 0;
-    } else {
-      if (!sign && k <= bytes) return 1;
-      if (sign && k < bytes) return 1;
-      if (sign && k >= bytes)
-        return ae_known_nonnegative(ae, n->a, depth - 1) &&
-               ae_extension_canonical(ae, n->a, bytes, 0, depth - 1);
-    }
-    return ae_extension_canonical(ae, n->a, bytes, sign, depth - 1);
-  }
-  if ((op == AIR_SAR || op == AIR_SHR) && ae_is_const(ae_node(ae, n->b))) {
-    uint64_t sh = ae_imm(ae, n->b) & 63u;
-    if (op == AIR_SAR) return sign && sh >= 64u - bytes * 8u;
-    return sh >= bytes * 8u; /* result is zero: canonical either way */
-  }
-  if (op == AIR_AND && n->a != AE_NONE && n->b != AE_NONE) {
-    uint16_t mask_id = ae_is_const(ae_node(ae, n->a)) ? n->a
-                     : ae_is_const(ae_node(ae, n->b)) ? n->b : AE_NONE;
-    if (mask_id != AE_NONE) {
-      uint64_t m = ae_imm(ae, mask_id);
-      if ((m & upper) == 0) return !sign || !(m & sign_bit);
-    }
-  }
-  return 0;
+  AirKnownBits kb = ae_known_bits(ae, id, depth);
+  return sign ? air_kb_is_sext(kb, bytes) : air_kb_is_zext(kb, bytes);
 }
 
-/* One bit of the node is known zero, with the same bounded producer walk. */
 static int ae_known_bit_zero(const AeGraph *ae, uint16_t id, unsigned bit,
                              unsigned depth) {
-  if (id == AE_NONE || bit > 63) return 0;
-  uint64_t mask = UINT64_C(1) << bit;
-  const AeNode *n = ae_node(ae, id);
-  if (ae_is_const(n)) return (ae_imm(ae, id) & mask) == 0;
-  AirOp op = ae_op(n);
-  if (op == AIR_ICMP || op == AIR_FCMP || op == AIR_ZERO) return bit != 0;
-  if (op == AIR_ZEXT) return bit >= (unsigned)ae_aux(n) * 8u;
-  if (op == AIR_SHR && ae_is_const(ae_node(ae, n->b)))
-    return bit + (ae_imm(ae, n->b) & 63u) >= 64u;
-  if (!depth) return 0;
-  if (op == AIR_AND && n->a != AE_NONE && n->b != AE_NONE) {
-    uint16_t mask_id = ae_is_const(ae_node(ae, n->a)) ? n->a
-                     : ae_is_const(ae_node(ae, n->b)) ? n->b : AE_NONE;
-    if (mask_id != AE_NONE) return (ae_imm(ae, mask_id) & mask) == 0;
-    return ae_known_bit_zero(ae, n->a, bit, depth - 1) ||
-           ae_known_bit_zero(ae, n->b, bit, depth - 1);
-  }
-  if (op == AIR_SAR && ae_is_const(ae_node(ae, n->b)))
-    return bit + (ae_imm(ae, n->b) & 63u) < 64u &&
-           ae_known_bit_zero(ae, n->a, bit + (unsigned)(ae_imm(ae, n->b) & 63u),
-                             depth - 1);
-  return 0;
+  return air_kb_bit_zero(ae_known_bits(ae, id, depth), bit);
 }
 
 /* Mask operand of an AND with a constant, or AE_NONE. */
@@ -1124,27 +1114,8 @@ static uint16_t ae_shift_count(const AeGraph *ae, uint16_t id, AirOp op) {
   return n->b;
 }
 
-/* Sign bit of the 64-bit word is known zero. */
 static int ae_known_nonnegative(const AeGraph *ae, uint16_t id, unsigned depth) {
-  if (id == AE_NONE) return 0;
-  const AeNode *n = ae_node(ae, id);
-  if (ae_is_const(n)) return (ae_imm(ae, id) >> 63) == 0;
-  /* An opaque node keeps only its opcode tag: its operands are outside this
-   * window and are not bound here, so nothing about its bits is known. */
-  if (ae_is_opaque(n)) return 0;
-  AirOp op = ae_op(n);
-  if (op == AIR_ICMP || op == AIR_FCMP || op == AIR_ZERO || op == AIR_ZEXT)
-    return 1;
-  if (op == AIR_SHR && n->b != AE_NONE && ae_is_const(ae_node(ae, n->b)))
-    return 1;
-  if (!depth) return 0;
-  if (op == AIR_AND && n->a != AE_NONE && n->b != AE_NONE) {
-    if (ae_is_const(ae_node(ae, n->a))) return (ae_imm(ae, n->a) >> 63) == 0;
-    if (ae_is_const(ae_node(ae, n->b))) return (ae_imm(ae, n->b) >> 63) == 0;
-    return ae_known_nonnegative(ae, n->a, depth - 1) &&
-           ae_known_nonnegative(ae, n->b, depth - 1);
-  }
-  return 0;
+  return air_kb_is_nonnegative(ae_known_bits(ae, id, depth));
 }
 
 /* Structural comparison fragment (e-graph context). The fragment fills both
@@ -1422,16 +1393,8 @@ static inline int ae_sub_compare_commutes(unsigned width, AirCc cc, uint64_t amo
 static int ae_fold_icmp_typed(AirCc cc, AirType src_ty, uint64_t av, uint64_t bv,
                               uint64_t *out) {
   unsigned w = ae_type_width(src_ty);
-  if (w == 64u) {
-    *out = air_fold_icmp(cc, av, bv);
-    return 1;
-  }
-  if (w == 32u && ae_fits_i32_u32(src_ty, av) && ae_fits_i32_u32(src_ty, bv)) {
-    uint64_t ea = (cc >= AIR_CC_ULT) ? (uint64_t)(uint32_t)av
-                                     : (uint64_t)(int64_t)(int32_t)(uint32_t)av;
-    uint64_t eb = (cc >= AIR_CC_ULT) ? (uint64_t)(uint32_t)bv
-                                     : (uint64_t)(int64_t)(int32_t)(uint32_t)bv;
-    *out = air_fold_icmp(cc, ea, eb);
+  if (w == 64u || (w == 32u && ae_fits_i32_u32(src_ty, av) && ae_fits_i32_u32(src_ty, bv))) {
+    *out = air_eval_icmp_width(cc, w, av, bv);
     return 1;
   }
   return 0;
@@ -2265,28 +2228,6 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
                                           rewrites);
           }
         }
-      }
-    }
-  }
-
-  /* O(1) distributive factoring: (a << k) + (b << k) -> (a + b) << k */
-  if (op == AIR_ADD && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
-      ae_op(na) == AIR_SHL && ae_op(nb) == AIR_SHL &&
-      ae_type(na) == ty && ae_type(nb) == ty &&
-      na->b != AE_NONE && nb->b != AE_NONE &&
-      ae_is_const(ae_node(ae, na->b)) && ae_is_const(ae_node(ae, nb->b)) &&
-      ae_imm(ae, na->b) == ae_imm(ae, nb->b) &&
-      ae_type_width(ae_type(ae_node(ae, na->a))) == w &&
-      ae_type_width(ae_type(ae_node(ae, nb->a))) == w) {
-    uint16_t sum = ae_simplify_and_intern(ae, AIR_ADD, ty, na->a, nb->a,
-                                          AE_NONE, 0, 0, line, debug_location,
-                                          t, rewrites);
-    if (sum != AE_NONE) {
-      uint16_t kc = ae_make_const(ae, ty, ae_imm(ae, na->b), line);
-      if (kc != AE_NONE) {
-        (*rewrites)++;
-        return ae_simplify_and_intern(ae, AIR_SHL, ty, sum, kc, AE_NONE,
-                                      0, 0, line, debug_location, t, rewrites);
       }
     }
   }

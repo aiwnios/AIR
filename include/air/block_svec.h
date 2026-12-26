@@ -46,74 +46,65 @@ static inline int air_has_svec(const AirFunction *f) {
   return 0;
 }
 
-/* Pure AVX-512F covers 32-bit and 64-bit lanes (F32, F64, I32, U32, I64, U64)
- * without requiring AVX-512BW. Functions using 8/16-bit lanes or AVX2-specific
- * SCAN_ADD/SPLAT_LAST drop smoothly to AVX2 V256. */
-static inline int svec_x64_v512_supported(const AirFunction *f) {
-  if (!(f->target_features & AIR_FEATURE_AVX512F)) return 0;
+/* Capability-driven width/mode selection for portable AIR_SVEC lowering.
+ * Uses AirTargetSimdCaps so ISA feature details stay centralized in simd.h. */
+static inline int svec_uses_widen_or_scan(const AirFunction *f) {
   for (unsigned i = 0; i < f->nv; i++) {
     const AirValue *v = &f->v[i];
-    if (v->op < AIR_SVEC_VL || v->op > AIR_SVEC_EXTRACT) continue;
-    unsigned eb = air_svec_elem_bytes((AirType)v->imm);
-    if (eb < 4) return 0;
-    if (v->op == AIR_SVEC_LOAD && v->aux != 0) return 0;
+    if (v->op == AIR_SVEC_LOAD && v->aux != 0) return 1;
     if (v->op == AIR_SVEC_LANE &&
         (v->aux == AIR_LANE_SCAN_ADD || v->aux == AIR_LANE_SPLAT_LAST))
-      return 0;
+      return 1;
   }
-  return 1;
+  return 0;
 }
 
-/* AArch64 NEON register-SSA mode (128-bit Q-registers) covers all standard
- * fixed-width vector ops, FMA (fmla), and FP/Int compare masks without frame
- * traffic; only widening loads and AVX2-only intra-YMM scan ops drop to scalar. */
-static inline int svec_a64_neon_supported(const AirFunction *f) {
-  for (unsigned i = 0; i < f->nv; i++) {
-    const AirValue *v = &f->v[i];
-    if (v->op == AIR_SVEC_LOAD && v->aux != 0) return 0;
-    if (v->op == AIR_SVEC_LANE &&
-        (v->aux == AIR_LANE_SCAN_ADD || v->aux == AIR_LANE_SPLAT_LAST))
-      return 0;
-  }
-  return 1;
-}
-
-static inline int svec_mem128_supported(AirTarget target, const AirFunction *f) {
-  int is_wasm = (target == AIR_TARGET_WASM32 || target == AIR_TARGET_WASM64) &&
-                (f->target_features & AIR_FEATURE_SIMD128);
-  if (!is_wasm) return 0;
-  if (f->nv > 4096 || f->nvars > 256) return 0;
-  for (unsigned i = 0; i < f->nv; i++) {
-    const AirValue *v = &f->v[i];
-    if (v->op == AIR_SVEC_LOAD && v->aux != 0) return 0;
-    if (v->op == AIR_SVEC_LANE) {
-      unsigned lane = (unsigned)v->aux;
-      if (lane == AIR_LANE_SCAN_ADD || lane == AIR_LANE_SPLAT_LAST) return 0;
-      if (lane == AIR_LANE_MUL && (air_svec_elem_bytes((AirType)v->imm) == 8 ||
-                                   air_svec_elem_bytes((AirType)v->imm) == 1))
+static inline int svec_width_supported(const AirTargetSimdCaps *caps,
+                                       const AirFunction *f,
+                                       unsigned width_bytes) {
+  if (!caps || width_bytes > caps->max_vec_bytes) return 0;
+  if (width_bytes == 64u) {
+    for (unsigned i = 0; i < f->nv; i++) {
+      const AirValue *v = &f->v[i];
+      if (!air_simd_op_is_svec(v->op)) continue;
+      if (air_svec_elem_bytes((AirType)v->imm) < caps->v512_min_elem_bytes) return 0;
+      if (v->op == AIR_SVEC_LOAD && v->aux != 0) return 0;
+      if (v->op == AIR_SVEC_LANE &&
+          (v->aux == AIR_LANE_SCAN_ADD || v->aux == AIR_LANE_SPLAT_LAST))
         return 0;
     }
+    return 1;
   }
-  return 1;
+  if (width_bytes == 32u) return 1;
+  if (width_bytes == 16u) {
+    if (svec_uses_widen_or_scan(f)) return 0;
+    if (!caps->reg_ssa) {
+      if (f->nv > 4096 || f->nvars > 256) return 0;
+      for (unsigned i = 0; i < f->nv; i++) {
+        const AirValue *v = &f->v[i];
+        if (v->op == AIR_SVEC_LANE && (unsigned)v->aux == AIR_LANE_MUL) {
+          unsigned eb = air_svec_elem_bytes((AirType)v->imm);
+          if (!(caps->mem_mul_widths & eb)) return 0;
+        }
+      }
+    }
+    return 1;
+  }
+  return 0;
 }
 
 static inline AirSvecMode air_svec_target_mode(AirTarget target, const AirFunction *f) {
-  if ((target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64) && !f->x64_no_sse) {
-    if (svec_x64_v512_supported(f)) return AIR_SVEC_MODE_X64_V512;
-    if (f->target_features & AIR_FEATURE_AVX2) return AIR_SVEC_MODE_X64_V256;
-    /* SSE2 does not implement intra-YMM SCAN_ADD/SPLAT_LAST or widening loads; use scalar VL=1. */
-    for (unsigned i = 0; i < f->nv; i++) {
-      if ((f->v[i].op == AIR_SVEC_LOAD && f->v[i].aux != 0) ||
-          (f->v[i].op == AIR_SVEC_LANE &&
-           (f->v[i].aux == AIR_LANE_SCAN_ADD || f->v[i].aux == AIR_LANE_SPLAT_LAST)))
-        return AIR_SVEC_MODE_SCALAR;
-    }
-    return AIR_SVEC_MODE_X64_V128;
+  AirTargetSimdCaps caps = air_target_simd_caps(target, f);
+  if (!caps.max_vec_bytes) return AIR_SVEC_MODE_SCALAR;
+  if (caps.reg_ssa) {
+    if (svec_width_supported(&caps, f, 64u)) return AIR_SVEC_MODE_X64_V512;
+    if (svec_width_supported(&caps, f, 32u)) return AIR_SVEC_MODE_X64_V256;
+    if (svec_width_supported(&caps, f, 16u))
+      return caps.has_neon_mask ? AIR_SVEC_MODE_A64_NEON : AIR_SVEC_MODE_X64_V128;
+    return AIR_SVEC_MODE_SCALAR;
   }
-  if (target == AIR_TARGET_AARCH64) {
-    return svec_a64_neon_supported(f) ? AIR_SVEC_MODE_A64_NEON : AIR_SVEC_MODE_SCALAR;
-  }
-  if (svec_mem128_supported(target, f)) return AIR_SVEC_MODE_MEM_V128;
+  if (caps.mem_v128 && svec_width_supported(&caps, f, 16u))
+    return AIR_SVEC_MODE_MEM_V128;
   return AIR_SVEC_MODE_SCALAR;
 }
 
@@ -239,6 +230,7 @@ static int air_lower_svec_copy_mode(AirTarget target, const AirFunction *f, AirF
   memset(out, 0, sizeof *out);
   if (!f || !f->v || !f->block || !f->nb) return 0;
 
+  AirTargetSimdCaps caps = air_target_simd_caps(target, f);
   AirSvecMode mode = air_svec_target_mode(target, f);
   unsigned vbytes = (mode == AIR_SVEC_MODE_X64_V512) ? 64u
                   : (mode == AIR_SVEC_MODE_X64_V256) ? 32u
@@ -607,8 +599,7 @@ static int air_lower_svec_copy_mode(AirTarget target, const AirFunction *f, AirF
         } else if (v->op == AIR_SVEC_FMADD) {
           unsigned da;
           if (!svec_emit(&buf, (AirValue){.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)mem_val_off[i],.line=ln}, &da)) goto fail_buf;
-          if ((target == AIR_TARGET_WASM32 || target == AIR_TARGET_WASM64) &&
-              (f->target_features & AIR_FEATURE_RELAXED_SIMD) && (eb == 4 || eb == 8)) {
+          if (caps.relaxed_fma && (eb == 4 || eb == 8)) {
             /* Single-instruction Wasm Relaxed SIMD f32x4/f64x2.relaxed_madd! */
             unsigned cp, fma;
             if (!svec_emit(&buf, (AirValue){.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=da,.b=mc,.c=mc,.aux=AIR_VEC_OR,.line=ln}, &cp)) goto fail_buf;
@@ -661,8 +652,7 @@ static int air_lower_svec_copy_mode(AirTarget target, const AirFunction *f, AirF
           if (!svec_emit(&buf, (AirValue){.op=AIR_FSQRT,.type=et,.a=ma,.line=ln}, &map[i])) goto fail_buf;
         } else if (lane == AIR_LANE_FADD || lane == AIR_LANE_FSUB ||
                    lane == AIR_LANE_FMUL || lane == AIR_LANE_FDIV) {
-          AirOp fop = lane==AIR_LANE_FADD ? AIR_FADD : lane==AIR_LANE_FSUB ? AIR_FSUB
-                    : lane==AIR_LANE_FMUL ? AIR_FMUL : AIR_FDIV;
+          AirOp fop = air_lane_op_to_scalar(lane);
           if (!svec_emit(&buf, (AirValue){.op=fop,.type=et,.a=ma,.b=mb,.line=ln}, &map[i])) goto fail_buf;
         } else if (lane == AIR_LANE_FMIN || lane == AIR_LANE_FMAX) {
           if (!svec_emit_scalar_combine(&buf, et, lane, ma, mb, ln, &map[i])) goto fail_buf;
@@ -682,7 +672,7 @@ static int air_lower_svec_copy_mode(AirTarget target, const AirFunction *f, AirF
             if (!svec_emit(&buf, (AirValue){.op=AIR_BNOT,.type=AIR_I64,.a=ia,.line=ln}, &na)) goto fail_buf;
             if (!svec_emit(&buf, (AirValue){.op=AIR_AND,.type=AIR_I64,.a=na,.b=ib,.line=ln}, &ir)) goto fail_buf;
           } else {
-            AirOp bop = lane==AIR_LANE_AND ? AIR_AND : lane==AIR_LANE_OR ? AIR_OR : AIR_XOR;
+            AirOp bop = air_lane_op_to_scalar(lane);
             if (!svec_emit(&buf, (AirValue){.op=bop,.type=AIR_I64,.a=ia,.b=ib,.line=ln}, &ir)) goto fail_buf;
           }
           if (!svec_emit(&buf, (AirValue){.op=AIR_BITCAST_I2F,.type=et,.a=ir,.line=ln}, &map[i])) goto fail_buf;
@@ -691,13 +681,12 @@ static int air_lower_svec_copy_mode(AirTarget target, const AirFunction *f, AirF
           if (!svec_emit(&buf, (AirValue){.op=AIR_BNOT,.type=AIR_I64,.a=ma,.line=ln}, &na)) goto fail_buf;
           if (!svec_emit(&buf, (AirValue){.op=AIR_AND,.type=AIR_I64,.a=na,.b=mb,.line=ln}, &map[i])) goto fail_buf;
         } else {
-          AirOp iop = lane==AIR_LANE_ADD ? AIR_ADD : lane==AIR_LANE_SUB ? AIR_SUB
-                    : lane==AIR_LANE_MUL ? AIR_MUL : lane==AIR_LANE_AND ? AIR_AND
-                    : lane==AIR_LANE_OR  ? AIR_OR  : AIR_XOR;
+          AirOp iop = air_lane_op_to_scalar(lane);
+          if (iop == AIR_NOP) iop = AIR_XOR;
           if (!svec_emit(&buf, (AirValue){.op=iop,.type=AIR_I64,.a=ma,.b=mb,.line=ln}, &map[i])) goto fail_buf;
         }
       } else if (v->op == AIR_SVEC_FMADD) {
-        if (target == AIR_TARGET_AARCH64 || target == AIR_TARGET_RV64) {
+        if (caps.scalar_fma) {
           if (!svec_emit(&buf, (AirValue){.op=AIR_FMA,.type=et,.a=ma,.b=mb,.c=mc,.line=ln}, &map[i])) goto fail_buf;
         } else {
           unsigned pr;

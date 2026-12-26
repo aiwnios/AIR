@@ -1,6 +1,8 @@
 /* Shared optimizer and storage used by the target encoders. */
 #pragma once
 #include "ir.h"
+#include "simd.h"
+#include "canonicalize.h"
 #include "x64_bmi.h"
 #include <limits.h>
 #include <stdlib.h>
@@ -354,6 +356,7 @@ static int air_operand(unsigned lo, unsigned use, unsigned id) {
  * block results; the validator must not admit IR they reject. */
 static inline int air_value_has_result(const AirValue *v) {
   return v->op != AIR_NOP && v->op != AIR_VSET && v->op != AIR_STORE &&
+         v->op != AIR_V128_STORE && v->op != AIR_SVEC_STORE &&
          v->op != AIR_VA_COPY && v->op != AIR_VA_END && v->op != AIR_PREFETCH;
 }
 
@@ -855,48 +858,18 @@ static int air_valid_ex(const AirFunction *f, int image) {
            air_int_width(f->v[v->a].type) != 64))
         return 0;
       if (v->op == AIR_V128_LANE_RR) {
-        unsigned lane = (unsigned)v->aux;
         unsigned vb = air_val_vec_bytes(v);
         if (v->type != AIR_SVEC || (vb != 16u && vb != 32u && vb != 64u) ||
             f->v[v->a].type != AIR_SVEC || f->v[v->b].type != AIR_SVEC ||
-            air_val_vec_bytes(&f->v[v->a]) != vb || air_val_vec_bytes(&f->v[v->b]) != vb)
+            air_val_vec_bytes(&f->v[v->a]) != vb || air_val_vec_bytes(&f->v[v->b]) != vb ||
+            !air_simd_lane_rr_valid((unsigned)v->aux, vb, v->imm, v->vec_bytes))
           return 0;
-        if (lane == AIR_LANE_PAIR_ADD64 || lane == AIR_LANE_PAIR_MUL32) {
-          if (v->vec_bytes != 16 || v->imm != 8) return 0;
-        } else if (lane == AIR_LANE_FADD || lane == AIR_LANE_FSUB ||
-            lane == AIR_LANE_FMUL || lane == AIR_LANE_FDIV ||
-            lane == AIR_LANE_FMIN || lane == AIR_LANE_FMAX ||
-            lane == AIR_LANE_FSQRT) {
-          if (v->imm != 4 && v->imm != 8) return 0;
-        } else if (lane == AIR_LANE_SCAN_ADD || lane == AIR_LANE_SPLAT_LAST) {
-          if (vb != 32u || (v->imm != 4 && v->imm != 8)) return 0;
-        } else if (lane == AIR_LANE_MUL) {
-          if (vb == 16u && v->imm != 1 && v->imm != 2 && v->imm != 4) return 0;
-          if (vb == 64u && v->imm != 4) return 0;
-          if (vb == 32u && v->imm != 2 && v->imm != 4) return 0;
-        } else if (lane == AIR_LANE_ADD || lane == AIR_LANE_SUB ||
-                   lane == AIR_LANE_AND || lane == AIR_LANE_OR ||
-                   lane == AIR_LANE_XOR || lane == AIR_LANE_ANDN) {
-          if (vb == 64u && v->imm != 4 && v->imm != 8) return 0;
-          if (v->imm != 1 && v->imm != 2 && v->imm != 4 && v->imm != 8)
-            return 0;
-        } else {
-          return 0;
-        }
       }
       if (v->op == AIR_V128_SPLAT_RR) {
-        AirType st = f->v[v->a].type;
         unsigned vb = air_val_vec_bytes(v);
-        if (v->type != AIR_SVEC || (vb != 16u && vb != 32u && vb != 64u) || v->aux != 0) return 0;
-        if (v->imm == 8) {
-          if (st != AIR_F64 && air_int_width(st) != 64) return 0;
-        } else if (v->imm == 4) {
-          if (st != AIR_F32 && air_int_width(st) < 32) return 0;
-        } else if ((vb == 16u || vb == 32u) && (v->imm == 2 || v->imm == 1)) {
-          if (air_int_width(st) == 0) return 0;
-        } else {
+        if (v->type != AIR_SVEC || v->aux != 0 ||
+            !air_simd_splat_rr_valid(vb, v->imm, f->v[v->a].type))
           return 0;
-        }
       }
       if (v->op == AIR_V256_FMADD_RR) {
         unsigned vb = air_val_vec_bytes(v);
@@ -962,26 +935,10 @@ static int air_valid_ex(const AirFunction *f, int image) {
           if (air_is_float_type(et)) { if (st != et) return 0; }
           else { if (air_int_width(st) == 0) return 0; }
         } else if (v->op == AIR_SVEC_LANE) {
-          unsigned lane = (unsigned)v->aux;
           if (v->type != AIR_SVEC || f->v[v->a].type != AIR_SVEC ||
-              f->v[v->b].type != AIR_SVEC)
+              f->v[v->b].type != AIR_SVEC ||
+              !air_simd_svec_lane_valid((unsigned)v->aux, et))
             return 0;
-          if (lane == AIR_LANE_FADD || lane == AIR_LANE_FSUB ||
-              lane == AIR_LANE_FMUL || lane == AIR_LANE_FDIV ||
-              lane == AIR_LANE_FMIN || lane == AIR_LANE_FMAX ||
-              lane == AIR_LANE_FSQRT) {
-            if (!air_is_float_type(et)) return 0;
-          } else if (lane == AIR_LANE_SCAN_ADD || lane == AIR_LANE_SPLAT_LAST) {
-            if (air_is_float_type(et) || (eb != 4 && eb != 8)) return 0;
-          } else if (lane == AIR_LANE_MUL) {
-            if (air_is_float_type(et) || (eb != 2 && eb != 4 && eb != 8)) return 0;
-          } else if (lane == AIR_LANE_ADD || lane == AIR_LANE_SUB ||
-                     lane == AIR_LANE_AND || lane == AIR_LANE_OR ||
-                     lane == AIR_LANE_XOR || lane == AIR_LANE_ANDN) {
-            /* valid for all lane widths (including bitwise masks on FP regs) */
-          } else {
-            return 0;
-          }
         } else if (v->op == AIR_SVEC_FMADD) {
           if (v->type != AIR_SVEC || f->v[v->a].type != AIR_SVEC ||
               f->v[v->b].type != AIR_SVEC || f->v[v->c].type != AIR_SVEC ||
@@ -1134,39 +1091,9 @@ static inline int air_valid_jvm_image(const AirFunction *f) {
         *out == air_extended_bits(op, val, 0xffffffff);
 */
 static int air_fold_un(AirOp op, int aux, uint64_t val, uint64_t *out) {
-  switch (op) {
-  case AIR_ZERO: *out = !val; return 1;
-  case AIR_NEG:  *out = 0ULL - val; return 1;
-  case AIR_BNOT: *out = ~val; return 1;
-  case AIR_X64_ROR_IMM: if(!air_x64_ror_mode_valid(aux))return 0; *out=air_x64_ror_eval(val,aux);return 1;
-  case AIR_X64_CTZ: {
-    if (aux == 4) val &= UINT32_MAX;
-    unsigned n = 0;
-    if (!val) n = (unsigned)aux * 8;
-    else for (; !(val & 1); val >>= 1) ++n;
-    *out = n;
-    return 1;
-  }
-  case AIR_SEXT:
-    if (aux == 1) {
-      uint64_t b = val & 0xffULL;
-      *out = b >= 0x80ULL ? (b | 0xffffffffffffff00ULL) : b;
-    } else if (aux == 2) {
-      uint64_t h = val & 0xffffULL;
-      *out = h >= 0x8000ULL ? (h | 0xffffffffffff0000ULL) : h;
-    } else {
-      uint64_t w = val & 0xffffffffULL;
-      *out = w >= 0x80000000ULL ? (w | 0xffffffff00000000ULL) : w;
-    }
-    return 1;
-  case AIR_ZEXT:
-    if (aux == 1) *out = val & 0xffULL;
-    else if (aux == 2) *out = val & 0xffffULL;
-    else *out = val & 0xffffffffULL;
-    return 1;
-  default:
-    return 0;
-  }
+  if (op == AIR_COPY) return 0;
+  if ((op == AIR_SEXT || op == AIR_ZEXT) && aux != 1 && aux != 2) aux = 4;
+  return air_eval_un(op, aux, val, out);
 }
 
 /* Exact IEEE-754 power-of-two divisor reciprocal check for F32 and F64.
@@ -1300,45 +1227,15 @@ static int air_fold_fp_un(AirOp op, AirType dst_ty, AirType src_ty,
     ensures op == AIR_XOR ==> \result == (uint64_t)(lhs ^ rhs);
 */
 static uint64_t air_fold_bin(AirOp op, uint64_t lhs, uint64_t rhs) {
-  unsigned s = (unsigned)(rhs % 64u);
-  switch (op) {
-  case AIR_ADD: return lhs + rhs;
-  case AIR_SUB: return lhs - rhs;
-  case AIR_MUL: return lhs * rhs;
-  case AIR_AND: return lhs & rhs;
-  case AIR_OR:  return lhs | rhs;
-  case AIR_XOR: return lhs ^ rhs;
-  case AIR_SHL: return lhs << s;
-  case AIR_SHR: return lhs >> s;
-  case AIR_SAR: {
-    if (s == 0u) return lhs;
-    uint64_t q = lhs >> s;
-    if (lhs >= 0x8000000000000000ULL) q |= (~0ULL) << (64u - s);
-    return q;
-  }
-  default: return 0;
-  }
+  uint64_t out = 0;
+  return air_eval_bin_width(op, 64u, lhs, rhs, 0, &out) ? out : 0;
 }
 
 /*@ assigns \nothing;
     ensures \result == 0 || \result == 1;
 */
 static uint64_t air_fold_icmp(AirCc cc, uint64_t a, uint64_t b) {
-  uint64_t sa = a ^ 0x8000000000000000ULL;
-  uint64_t sb = b ^ 0x8000000000000000ULL;
-  switch (cc) {
-  case AIR_CC_EQ:  return a == b;
-  case AIR_CC_NE:  return a != b;
-  case AIR_CC_SLT: return sa < sb;
-  case AIR_CC_SLE: return sa <= sb;
-  case AIR_CC_SGT: return sa > sb;
-  case AIR_CC_SGE: return sa >= sb;
-  case AIR_CC_ULT: return a < b;
-  case AIR_CC_ULE: return a <= b;
-  case AIR_CC_UGT: return a > b;
-  case AIR_CC_UGE: return a >= b;
-  default: return 0;
-  }
+  return air_eval_icmp_width(cc, 64u, a, b);
 }
 
 /*@ requires \valid(shift_out);
@@ -3146,18 +3043,19 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
   air_place_edge_values(f);
 #endif
   /* Track AirVars initialized in entry block before any read whose every
-     write in the function guarantees narrow zero- or sign-extension. */
+     write in the function guarantees narrow zero- or sign-extension.
+     Store the exact 6-bit KnownBits zext/sext projection (512B vs 12KB)
+     and skip re-evaluating slots already proven non-narrow. */
   enum { AIR_VAR_EXT_CAP = 512 };
   uint8_t var_init[AIR_VAR_EXT_CAP];
-  uint8_t var_zext_w[AIR_VAR_EXT_CAP];
-  uint8_t var_sext_w[AIR_VAR_EXT_CAP];
+  uint8_t var_seen_set[AIR_VAR_EXT_CAP];
+  uint8_t var_ext_mask[AIR_VAR_EXT_CAP];
   unsigned tracked_vars = f->nvars <= AIR_VAR_EXT_CAP ? f->nvars : 0;
   if (tracked_vars) {
     uint8_t var_seen_get[AIR_VAR_EXT_CAP];
     memset(var_init, 0, tracked_vars);
     memset(var_seen_get, 0, tracked_vars);
-    memset(var_zext_w, 0, tracked_vars);
-    memset(var_sext_w, 0, tracked_vars);
+    memset(var_seen_set, 0, tracked_vars);
     for (unsigned i = f->block[0].start; i < f->block[0].end; i++) {
       const AirValue *v = &f->v[i];
       if (v->op == AIR_VGET) var_seen_get[v->imm] = 1;
@@ -3167,36 +3065,14 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     for (unsigned i = 0; i < f->nv; i++) {
       const AirValue *v = &f->v[i];
       if (v->op != AIR_VSET || !var_init[v->imm]) continue;
-      const AirValue *sv = &f->v[v->a];
-      uint8_t zw = 8, sw = 8;
-      if (air_int_width(sv->type) == 64 && air_int_width(f->vars[v->imm].type) == 64) {
-        if (AIR_ENABLE_LOCAL_COMBINE) {
-          AirLocalBits bits = air_local_bits(f, sv);
-          if ((bits.zero | UINT64_C(0xff)) == UINT64_MAX) zw = 1;
-          else if ((bits.zero | UINT64_C(0xffff)) == UINT64_MAX) zw = 2;
-          else if ((bits.zero | UINT64_C(0xffffffff)) == UINT64_MAX) zw = 4;
-        }
-        if (zw == 1) sw = 2;
-        else if (zw == 2) sw = 4;
-        if (sv->op == AIR_SEXT && (sv->aux == 1 || sv->aux == 2 || sv->aux == 4))
-          sw = (uint8_t)sv->aux;
-        else if (sv->op == AIR_LOAD && (sv->aux & 16) && !(sv->aux & ~31)) {
-          unsigned lw = (unsigned)sv->aux & 15u;
-          if (lw == 1 || lw == 2 || lw == 4) sw = (uint8_t)lw;
-        } else if (sv->op == AIR_IMM) {
-          int64_t iv = (int64_t)sv->imm;
-          if (iv >= INT8_MIN && iv <= INT8_MAX) sw = 1;
-          else if (iv >= INT16_MIN && iv <= INT16_MAX) sw = 2;
-          else if (iv >= INT32_MIN && iv <= INT32_MAX) sw = 4;
-        } else if (sv->op == AIR_SAR && f->v[sv->b].op == AIR_IMM) {
-          unsigned sh = (unsigned)(f->v[sv->b].imm & 63u);
-          if (sh >= 56) sw = 1;
-          else if (sh >= 48) sw = 2;
-          else if (sh >= 32) sw = 4;
-        }
-      }
-      if (zw > var_zext_w[v->imm]) var_zext_w[v->imm] = zw;
-      if (sw > var_sext_w[v->imm]) var_sext_w[v->imm] = sw;
+      unsigned slot = (unsigned)v->imm;
+      if (var_seen_set[slot] && !var_ext_mask[slot]) continue;
+      uint8_t mask = (air_int_width(f->v[v->a].type) == 64 &&
+                      air_int_width(f->vars[slot].type) == 64)
+                         ? air_kb_ext_mask(air_kb_value(f, v->a, NULL, 0, 3))
+                         : 0u;
+      var_ext_mask[slot] = var_seen_set[slot] ? (uint8_t)(var_ext_mask[slot] & mask) : mask;
+      var_seen_set[slot] = 1;
     }
   }
   alloc->has_calls = 0;
@@ -3331,6 +3207,20 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
           continue;
         }
       }
+      /* Canonical commutative operand ordering: place IMM on RHS so all
+       * downstream identities, compares, and local combines see one shape. */
+      if (arity == 2 && a->op == AIR_IMM && rhs->op != AIR_IMM) {
+        if (v->op == AIR_ICMP) {
+          unsigned tmp = v->a; v->a = v->b; v->b = tmp;
+          v->aux = (int)air_swap_icmp((AirCc)v->aux);
+          a = &f->v[v->a]; rhs = &f->v[v->b];
+        } else if (air_op_commutes(v->op, v->aux) &&
+                   v->op != AIR_V128_LANE_RR && v->op != AIR_SVEC_LANE &&
+                   v->op != AIR_FCMP && !air_is_float_type(v->type)) {
+          unsigned tmp = v->a; v->a = v->b; v->b = tmp;
+          a = &f->v[v->a]; rhs = &f->v[v->b];
+        }
+      }
       /* HolyC boolifies conditions before negating them. Keep one integer
        * compare so a target can branch on flags or the original operands. */
       if (v->op == AIR_ICMP && rhs->op == AIR_IMM && !rhs->imm &&
@@ -3348,25 +3238,15 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
       }
       /* These conversions reinterpret all 64 bits, including NaN payloads
        * and the sign bit of zero. Numeric conversions are separate opcodes. */
-      if (v->op == AIR_BITCAST_I2F || v->op == AIR_BITCAST_F2I) {
-        if (a->op == AIR_IMM) {
-          v->imm = (v->op == AIR_BITCAST_I2F && v->type == AIR_F32)
-                       ? (a->imm & 0xffffffffULL) : a->imm;
-          v->op = AIR_IMM;
-          continue;
-        }
-        if (((v->op == AIR_BITCAST_I2F && a->op == AIR_BITCAST_F2I) ||
-             (v->op == AIR_BITCAST_F2I && a->op == AIR_BITCAST_I2F)) &&
-            f->v[a->a].type == v->type) {
-          source[i] = a->a;
-          continue;
-        }
+      if ((v->op == AIR_BITCAST_I2F || v->op == AIR_BITCAST_F2I) &&
+          ((v->op == AIR_BITCAST_I2F && a->op == AIR_BITCAST_F2I) ||
+           (v->op == AIR_BITCAST_F2I && a->op == AIR_BITCAST_I2F)) &&
+          f->v[a->a].type == v->type) {
+        source[i] = a->a;
+        continue;
       }
-      if (AIR_ENABLE_LOCAL_COMBINE && (v->op==AIR_ZEXT || v->op==AIR_SEXT)) {
-        /* Generated redundant-extension proofs: an inner extension no wider
-         * than the outer one is dropped. The truncating direction stays
-         * below. */
-        if (a->op == v->op && a->type == v->type &&
+      if (v->op == AIR_ZEXT || v->op == AIR_SEXT) {
+        if (AIR_ENABLE_LOCAL_COMBINE && a->op == v->op && a->type == v->type &&
             (v->aux == 1 || v->aux == 2 || v->aux == 4) &&
             (a->aux == 1 || a->aux == 2 || a->aux == 4)) {
           unsigned width = air_int_width(v->type);
@@ -3380,44 +3260,38 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
         }
         if (a->op == AIR_VGET && tracked_vars &&
             air_int_width(v->type) == 64 && air_int_width(a->type) == 64 &&
-            var_init[a->imm]) {
-          uint8_t known = v->op == AIR_ZEXT ? var_zext_w[a->imm] : var_sext_w[a->imm];
-          if (known && known <= (unsigned)v->aux) {
+            var_init[a->imm] && var_seen_set[a->imm]) {
+          int redundant = air_kb_ext_mask_has(var_ext_mask[a->imm],
+                                              v->op == AIR_SEXT, (unsigned)v->aux);
+          if (redundant) {
             source[i] = v->a;
             continue;
           }
         }
-        unsigned kept=air_local_extend(f,b,&local,&cache,i);
-        if (kept!=i) { source[i]=kept; continue; }
-      }
-      /* Truncation composes with previous extensions. Keep the extension
-       * if it would otherwise change upper bits needed by a consumer/ABI. */
-      if ((v->op == AIR_ZEXT || v->op == AIR_SEXT) &&
-          (a->op == AIR_ZEXT || a->op == AIR_SEXT) &&
-          (v->aux == 1 || v->aux == 2 || v->aux == 4) &&
-          (a->aux == 1 || a->aux == 2 || a->aux == 4)) {
-        if (a->type == v->type && v->aux >= a->aux &&
-            (v->op == a->op || (a->op == AIR_ZEXT && v->aux > a->aux))) {
-          source[i] = v->a;
-          continue;
+        if (AIR_ENABLE_LOCAL_COMBINE) {
+          unsigned kept = air_local_extend(f, b, &local, &cache, i);
+          if (kept != i) { source[i] = kept; continue; }
         }
-        if (v->aux <= a->aux) {
-          v->a = a->a;
-          a = &f->v[v->a];
+        /* Truncation composition across extensions. */
+        if ((a->op == AIR_ZEXT || a->op == AIR_SEXT) &&
+            (v->aux == 1 || v->aux == 2 || v->aux == 4) &&
+            (a->aux == 1 || a->aux == 2 || a->aux == 4)) {
+          if (a->type == v->type && v->aux >= a->aux &&
+              (v->op == a->op || (a->op == AIR_ZEXT && v->aux > a->aux))) {
+            source[i] = v->a;
+            continue;
+          }
+          if (v->aux <= a->aux) {
+            v->a = a->a;
+            a = &f->v[v->a];
+          }
         }
       }
       /* fneg is a sign-bit operation, so cancelling two preserves -0 and
-       * every NaN payload. No reassociation or fast-math identities. */
-      if (v->op == AIR_FNEG) {
-        if (a->op == AIR_FNEG && f->v[a->a].type == v->type) {
-          source[i] = a->a;
-          continue;
-        }
-        if (a->op == AIR_IMM && a->type == v->type && air_is_float_type(v->type)) {
-          v->op = AIR_IMM;
-          v->imm = a->imm ^ (v->type == AIR_F32 ? UINT64_C(1)<<31 : UINT64_C(1)<<63);
-          continue;
-        }
+       * every NaN payload. Constant fneg folds below via air_fold_fp_un. */
+      if (v->op == AIR_FNEG && a->op == AIR_FNEG && f->v[a->a].type == v->type) {
+        source[i] = a->a;
+        continue;
       }
       if (v->op == AIR_FABS && a->op == AIR_FABS && f->v[a->a].type == v->type) {
         source[i] = v->a;
@@ -3526,6 +3400,53 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
         }
 
       }
+      /* Unified register-SSA vector lane canonicalization (shares scalar
+       * algebraic rules via air_lane_op_to_scalar & air_vec_splat_imm). */
+      if ((v->op == AIR_V128_LANE_RR || v->op == AIR_SVEC_LANE) &&
+          v->type == AIR_SVEC) {
+        unsigned lane = (unsigned)v->aux;
+        uint64_t la = 0, lb = 0;
+        unsigned lba = 0, lbb = 0;
+        int ha = air_vec_splat_imm(f, v->a, &la, &lba);
+        int hb = air_vec_splat_imm(f, v->b, &lb, &lbb);
+        if (air_lane_op_commutes(lane) && ha && !hb) {
+          unsigned tmp = v->a; v->a = v->b; v->b = tmp;
+          a = &f->v[v->a]; rhs = &f->v[v->b];
+          int ht = ha; ha = hb; hb = ht;
+          uint64_t lt = la; la = lb; lb = lt;
+          unsigned bt = lba; lba = lbb; lbb = bt;
+        }
+        if (v->a == v->b &&
+            (lane == AIR_LANE_AND || lane == AIR_LANE_OR ||
+             lane == AIR_LANE_MIN_S || lane == AIR_LANE_MIN_U ||
+             lane == AIR_LANE_MAX_S || lane == AIR_LANE_MAX_U)) {
+          source[i] = v->a;
+          continue;
+        }
+        AirOp sop = air_lane_op_to_scalar(lane);
+        if (hb && sop != AIR_NOP && !air_lane_op_is_fp(lane)) {
+          unsigned expected_lb = v->op == AIR_SVEC_LANE
+                                     ? air_svec_elem_bytes((AirType)v->imm) * 8u
+                                     : (unsigned)v->imm * 8u;
+          if (lbb == expected_lb) {
+            AirType lane_ty = air_simd_elem_from_width(lbb / 8u, 0, 0);
+            if (air_is_identity_rhs(sop, lane_ty, lb)) {
+              source[i] = v->a;
+              continue;
+            }
+            if (air_is_zero_rhs(sop, lb)) {
+              source[i] = v->b; /* v & splat(0) or v * splat(0) -> splat(0) */
+              continue;
+            }
+            uint64_t folded = 0;
+            if (ha && lba == expected_lb &&
+                air_eval_bin_width(sop, expected_lb, la, lb, 1, &folded)) {
+              if (folded == la) { source[i] = v->a; continue; }
+              if (folded == lb) { source[i] = v->b; continue; }
+            }
+          }
+        }
+      }
       /* Run the extra patterns only on survivors of the cheap identities.
          No need to rerun local folding: downstream users see the new form. */
       if (AIR_ENABLE_LOCAL_COMBINE &&
@@ -3545,6 +3466,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
         case AIR_NEG: case AIR_BNOT: case AIR_ZERO: case AIR_SEXT:
         case AIR_ZEXT: case AIR_FNEG: case AIR_FABS: case AIR_BITCAST_I2F:
         case AIR_BITCAST_F2I: case AIR_I2F: case AIR_U2F: case AIR_FCONVERT:
+        case AIR_V128_SPLAT_RR: case AIR_SVEC_SPLAT:
           cse_arity = 1;
           break;
         case AIR_ADD: case AIR_MUL: case AIR_AND: case AIR_OR: case AIR_XOR:
@@ -3552,8 +3474,10 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
           cse_arity = 2; cse_comm = 1;
           break;
         case AIR_ICMP:
+        case AIR_V128_LANE_RR:
+        case AIR_SVEC_LANE:
           cse_arity = 2;
-          cse_comm = (v->aux == AIR_CC_EQ || v->aux == AIR_CC_NE);
+          cse_comm = air_op_commutes(cop, v->aux);
           break;
         case AIR_SUB: case AIR_SHL: case AIR_SHR: case AIR_SAR:
         case AIR_FCMP: case AIR_FSUB:
@@ -3569,6 +3493,8 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
           uint32_t h = (uint32_t)cop * 2654435761u ^
                        (uint32_t)v->type * 2246822519u ^
                        (uint32_t)v->aux * 3266489917u ^
+                       (uint32_t)v->vec_bytes * 1597334677u ^
+                       (uint32_t)v->imm * 2869860233u ^
                        oa * 668265263u ^ ob * 374761393u;
           h ^= h >> 16;
           unsigned hit = UINT32_MAX;
@@ -3581,7 +3507,8 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
             }
             unsigned cand = cse_id[slot];
             const AirValue *cv = &f->v[cand];
-            if (cv->op == cop && cv->type == v->type && cv->aux == v->aux) {
+            if (cv->op == cop && cv->type == v->type && cv->aux == v->aux &&
+                cv->vec_bytes == v->vec_bytes && cv->imm == v->imm) {
               unsigned ca = cv->a;
               unsigned cb = cse_arity == 2 ? cv->b : 0u;
               if (cse_comm && ca > cb) { unsigned t = ca; ca = cb; cb = t; }

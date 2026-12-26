@@ -22,22 +22,13 @@ static inline unsigned air_df_arg(const AirFunction *f,const AirDominatedFacts *
 }
 
 /* The C adapter wraps truth values in ZERO and comparisons with numeric
- * zero, including inverted branches for fallthrough. Peel only those. */
+ * zero, including inverted branches for fallthrough. Peel via shared helper. */
 static inline unsigned air_df_unwrap(const AirFunction *f,
                                    unsigned id,unsigned *inverted) {
-  *inverted=0;
-  for(unsigned depth=0;depth<6;depth++){
-    const AirValue *v=&f->v[id];
-    if(air_int_width(v->type)!=64||v->symbol_kind)break;
-    if(v->op==AIR_ZERO){id=v->a;*inverted^=1;continue;}
-    if(v->op!=AIR_ICMP||v->aux>AIR_CC_NE)break;
-    unsigned z=v->b,other=v->a;
-    if(f->v[z].op!=AIR_IMM){z=v->a;other=v->b;}
-    if(!aa_numeric_imm(&f->v[z])||f->v[z].imm||air_int_width(f->v[z].type)!=64)break;
-    id=other;
-    *inverted^=v->aux==AIR_CC_EQ;
-  }
-  return id;
+  int inv=0;
+  unsigned out=air_unwrap_bool_cond(f,id,0,f->nv,&inv);
+  *inverted=(unsigned)inv;
+  return out;
 }
 
 static inline int air_df_analyze(const AirFunction *f,AirDominatedFacts *d){

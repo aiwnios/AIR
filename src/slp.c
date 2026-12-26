@@ -348,17 +348,13 @@ unsigned air_slp_pack_frame_ex(AirTarget target, AirFunction *f, unsigned cert,
                          ? caps->window : WINDOW;
   unsigned max_vals = (caps && caps->max_values && caps->max_values < MAX_VALUES)
                           ? caps->max_values : MAX_VALUES;
-  int is_wasm = (target == AIR_TARGET_WASM64 || target == AIR_TARGET_WASM32);
+  AirTargetSimdCaps scaps = air_target_simd_caps(target, f);
   if (!(cert & AIR_SLP_PLAIN_FRAME) ||
       (cert & ~(AIR_SLP_PLAIN_FRAME | AIR_SLP_LANE_ARITH | AIR_SLP_FMA_NONTRAPPING)) || !f ||
-      (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64 &&
-       target != AIR_TARGET_AARCH64 && !is_wasm) ||
-      (is_wasm && !(f->target_features & AIR_FEATURE_SIMD128)) ||
+      scaps.max_vec_bytes < 16u || !scaps.mem_v128 ||
       !f->v || !f->block || f->argc > 128 || f->nswitches || f->nswitch_cases ||
       !f->nv || f->nv > max_vals || !f->nb || f->nb > MAX_BLOCKS ||
-      f->frame_size < 16 ||
-      ((target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64) &&
-       f->x64_no_sse) || f->x64_gnu_setjmp ||
+      f->frame_size < 16 || f->x64_gnu_setjmp ||
       f->has_setjmp || f->npins || f->ncalls || f->nasms || f->bc_fail_fn ||
       f->is_vararg || f->x64_debug || f->x64_cfi ||
       f->cir_hazard_certs || !air_valid(f))
@@ -366,13 +362,9 @@ unsigned air_slp_pack_frame_ex(AirTarget target, AirFunction *f, unsigned cert,
   uint8_t uses[MAX_VALUES] = {0};
   if (!private_uses(f, uses))
     return 0;
-  /* Shared lane arithmetic lowering is supported on x86-64 SSE2, AArch64 NEON, and Wasm SIMD128. */
   int arith = (cert & AIR_SLP_LANE_ARITH) != 0;
   int fma_ok = (cert & AIR_SLP_FMA_NONTRAPPING) &&
-               ((target == AIR_TARGET_X64_SYSV &&
-                 ((f->target_features & AIR_FEATURE_X64_FMA3_AOT) ||
-                  (!f->is_aot && (f->target_features & AIR_FEATURE_FMA3)))) ||
-                (is_wasm && (f->target_features & AIR_FEATURE_RELAXED_SIMD)));
+               ((scaps.fma_native && scaps.has_cmp_mask) || scaps.relaxed_fma);
   unsigned packs = 0;
   for (unsigned k = 0; k < f->nb && packs < max_packs; k++) {
     const AirBlock *b = &f->block[k];

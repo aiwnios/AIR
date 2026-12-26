@@ -143,7 +143,7 @@ int air_codegen_risc_cross(AirFunction *f, AirAllocation *a, AirMachineCode *out
    * so arm_cross_try_mode validates cleanly (matching x64_entry_impl). */
   for (unsigned i = 0; i < f->nv; ++i)
     if (f->v[i].op == AIR_NOP)
-      f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+      air_make_nop(&f->v[i]);
   int ok = air_codegen_risc(0, f, a, out, relocs, error);
   if (ok) arm_cross_try_mode(f, a, out, relocs, 1);
   return ok;

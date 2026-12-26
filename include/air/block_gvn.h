@@ -82,7 +82,7 @@ static inline void air_gvn_enter(AirFunction *f, AirGvn *g, unsigned block) {
     if(arity==2){
       if(!air_int_width(f->v[v->b].type) && f->v[v->b].type!=AIR_BOOL)continue;
       k.rhs=g->name[v->b];
-      if(v->op!=AIR_SUB && v->op!=AIR_ICMP && k.lhs>k.rhs &&
+      if(air_op_commutes(v->op,v->aux) && k.lhs>k.rhs &&
          f->v[v->a].type==f->v[v->b].type){
         AirValueId t=k.lhs;k.lhs=k.rhs;k.rhs=t;
       }
@@ -161,59 +161,27 @@ done:
   return g.replacements;
 }
 
-/* For indirect graphs, derive dominance by exact finite-set intersection
- * rather than assuming a reducible graph. Any block on a cycle is excluded
- * from the once-defined carrier cohort, including irreducible SCCs. */
-static inline int air_gvn_indirect_cfg(const AirFunction *f,AirCfg *cfg,uint64_t *loops) {
-  unsigned *targets=NULL,nt=0;
-  if(!air_ssa_indirect_targets(f,&targets,&nt)||!nt){free(targets);return 0;}
-  AirSsaEdges g;
-  int ok=air_ssa_edges_targets(f,&g,targets,nt);free(targets);
-  if(!ok)return 0;
-  uint64_t dom[AIR_CFG_MAX_BLOCKS]={0},reach[AIR_CFG_MAX_BLOCKS]={0};
-  cfg->reachable=g.reachable;cfg->idom[0]=0;*loops=0;
-  for(unsigned k=0;k<f->nb;k++)if(g.reachable&air_cfg_bit(k)){
-    dom[k]=k?g.reachable:1;reach[k]=g.succ[k]&g.reachable;
-  }
-  int changed=1;
-  for(unsigned round=0;changed&&round<AIR_CFG_MAX_BLOCKS;round++){
-    changed=0;
-    for(unsigned k=1;k<f->nb;k++)if(g.reachable&air_cfg_bit(k)){
-      uint64_t pred=g.pred[k]&g.reachable,meet=g.reachable;
-      while(pred)meet&=dom[air_cfg_take(&pred)];
-      meet|=air_cfg_bit(k);changed|=meet!=dom[k];dom[k]=meet;
-    }
-  }
-  if(changed)return 0;
-  for(unsigned k=0;k<f->nb;k++)if(g.reachable&air_cfg_bit(k))
-    for(unsigned j=0;j<f->nb;j++)if(reach[j]&air_cfg_bit(k))reach[j]|=reach[k];
-  for(unsigned k=0;k<f->nb;k++)if(g.reachable&air_cfg_bit(k)){
-    if(reach[k]&air_cfg_bit(k))*loops|=air_cfg_bit(k);
-    if(k){
-      uint64_t strict=dom[k]&~air_cfg_bit(k);
-      unsigned best=0,depth=0;
-      while(strict){unsigned p=air_cfg_take(&strict),d=__builtin_popcountll(dom[p]);
-        if(d>depth){depth=d;best=p;}}
-      if(!depth)return 0;
-      cfg->idom[k]=(uint8_t)best;
-    }
-  }
-  return 1;
-}
-
 static inline unsigned air_gvn_cached(AirFunction *f,int indirect,AirFlow *flow) {
+  /* Indirect graphs (JMPI) and large/complex functions use the shared
+   * Lengauer-Tarjan + Kosaraju AirFlow solver instead of an O(N^3) bitset. */
+  if(indirect) {
+    if(!f || f->nb<2 || !f->nvars) return 0;
+    if(flow) return air_gvn_wide(f,1,flow);
+    AirFlow local_flow={0};
+    unsigned n=air_gvn_wide(f,1,&local_flow);
+    air_flow_free(&local_flow);
+    return n;
+  }
   if(flow && f && f->nb>=2 && (f->nb>AIR_CFG_MAX_BLOCKS || f->nv>AIR_GVN_NV ||
      f->nvars>AIR_GVN_SLOTS || f->ncalls || f->nswitches) && air_flow_enabled())
-    return air_gvn_wide(f,indirect,flow);
+    return air_gvn_wide(f,0,flow);
   if(!f || f->nb<2 || f->nb>AIR_CFG_MAX_BLOCKS || !f->nv || f->nv>AIR_GVN_NV ||
      !f->nvars || f->nvars>AIR_GVN_SLOTS || !f->vars || !f->block || !f->v ||
-     (!indirect&&f->nasms) || f->npins || f->ncalls || f->has_setjmp || f->nswitches ||
+     f->nasms || f->npins || f->ncalls || f->has_setjmp || f->nswitches ||
      f->ncir_hazard_certs || f->block_counts || f->branch_prob ||
      f->x64_cfi || f->x64_debug || f->is_vararg || !air_valid(f))return 0;
   AirCfg cfg;
-  uint64_t loops=0;
-  if(indirect){if(!air_gvn_indirect_cfg(f,&cfg,&loops))return 0;}
-  else if(!air_cfg_analyze_predecessors(f,&cfg,NULL))return 0;
+  if(!air_cfg_analyze_predecessors(f,&cfg,NULL))return 0;
   AirGvnKey keys[AIR_GVN_NV+1];
   AirValueId hash[AIR_GVN_HASH]={0},name[AIR_GVN_NV],slot_name[AIR_GVN_SLOTS]={0};
   AirSlotId carrier[AIR_GVN_NV+1]={0};
@@ -225,8 +193,8 @@ static inline unsigned air_gvn_cached(AirFunction *f,int indirect,AirFlow *flow)
    * number snapshots assigned outside every natural loop. Such a definition
    * executes at most once in an admitted reducible CFG. Reuse inside a loop
    * is fine if a dominating, once-defined carrier already holds the result. */
-  if(!indirect){uint64_t headers=cfg.headers;
-    while(headers)loops|=cfg.members[air_cfg_take(&headers)];}
+  uint64_t loops=0, headers=cfg.headers;
+  while(headers)loops|=cfg.members[air_cfg_take(&headers)];
   uint64_t blocks=cfg.reachable;
   while(blocks){
     unsigned k=air_cfg_take(&blocks);

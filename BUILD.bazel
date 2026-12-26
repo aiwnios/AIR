@@ -832,6 +832,13 @@ cc_test(
     deps = [":air"],
 )
 
+cc_test(
+    name = "air_simd_canon_test",
+    size = "small",
+    srcs = ["tests/test_air_simd_canon.c"],
+    deps = [":air"],
+)
+
 cc_binary(
     name = "bench_air_jit_vectorize",
     srcs = ["tests/bench_air_jit_vectorize.c"],

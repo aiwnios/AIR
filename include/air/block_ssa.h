@@ -409,25 +409,44 @@ static void air_ssa_slot(AirFunction *f, const AirSsaEdges *g, uint8_t *access,
   }
 }
 
-static void air_ssa_compact_vars(AirFunction *f) {
-  unsigned uses[AIR_SSA_LIMIT] = {0}, map[AIR_SSA_LIMIT], count = 0;
+static void air_ssa_compact_vars_buf(AirFunction *f, unsigned *buf) {
+  if (!f || !f->nvars) return;
+  unsigned stack_buf[AIR_SSA_LIMIT];
+  unsigned *map = buf;
+  int owned = 0;
+  if (!map) {
+    if (f->nvars <= AIR_SSA_LIMIT) {
+      map = stack_buf;
+    } else {
+      map = (unsigned *)malloc(f->nvars * sizeof *map);
+      if (!map) return;
+      owned = 1;
+    }
+  }
+  memset(map, 0, f->nvars * sizeof *map);
   /* Include unreachable blocks: they are still emitted and must stay valid. */
   for (unsigned i = 0; i < f->nv; i++) {
     const AirValue *v = &f->v[i];
-    if (v->op == AIR_VGET || v->op == AIR_VSET) uses[v->imm]++;
+    if (v->op == AIR_VGET || v->op == AIR_VSET) map[v->imm]++;
   }
+  unsigned count = 0;
   for (unsigned i = 0; i < f->nvars; i++) {
-    if (!uses[i]) continue;
+    unsigned uses = map[i];
+    if (!uses) continue;
     map[i] = count;
-    f->vars[count] = (AirVar){.type = f->vars[i].type, .uses = uses[i],
-                              .vec_bytes = f->vars[i].vec_bytes};
-    count++;
+    f->vars[count++] = (AirVar){.type = f->vars[i].type, .uses = uses,
+                                .vec_bytes = f->vars[i].vec_bytes};
   }
   for (unsigned i = 0; i < f->nv; i++) {
     AirValue *v = &f->v[i];
     if (v->op == AIR_VGET || v->op == AIR_VSET) v->imm = map[v->imm];
   }
   f->nvars = count;
+  if (owned) free(map);
+}
+
+static void air_ssa_compact_vars(AirFunction *f) {
+  air_ssa_compact_vars_buf(f, NULL);
 }
 
 #include "block_ssa_large.h"

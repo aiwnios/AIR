@@ -330,7 +330,7 @@ static inline void air_cross_number(AirCross *x, AirGvn *vn, uint32_t *last, uin
   else if (air_cross_binary(v)) {
     key.lhs = x->value[v->a + 1].name;
     key.rhs = x->value[v->b + 1].name;
-    if (v->op != AIR_SUB && key.lhs > key.rhs) {
+    if (air_op_commutes(v->op, v->aux) && key.lhs > key.rhs) {
       unsigned tmp = key.lhs;
       key.lhs = key.rhs;
       key.rhs = tmp;

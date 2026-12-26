@@ -442,10 +442,7 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
           } else if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw)) {
             if (hw && !air_aa_frame_offset(f, wa, &off)) hw = 0;
           } else if (inside &&
-                     (v->op == AIR_V128_STORE || v->op == AIR_V128_BIN_RR ||
-                      v->op == AIR_V128_BIN_MEM || v->op == AIR_V128_LANE_MEM ||
-                      v->op == AIR_V256_LANE_MEM || v->op == AIR_X64_V256_CMP ||
-                      v->op == AIR_V128_FMA_ACCUM_MEM ||
+                     (air_simd_op_is_vec_store(v->op) ||
                       v->op == AIR_MEMSET_SMALL || v->op == AIR_MEMCPY_SMALL)) {
             modified = UINT32_MAX;
           }

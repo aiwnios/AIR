@@ -399,7 +399,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     if (simd)
       for (unsigned i = 0; i < f->nv; ++i)
         if (f->v[i].op == AIR_NOP)
-          f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+          air_make_nop(&f->v[i]);
     if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, 1)) {
       air_release_allocation(&a);
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL

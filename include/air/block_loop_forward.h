@@ -399,29 +399,9 @@ static inline int air_lf_iv32_safe(const AirFunction *f, unsigned head,
                                    int64_t min_iv_off) {
   const AirBlock *hb = &f->block[head];
   if (hb->exit != AIR_JNZ) return 0;
-  /* Unwrap boolean normalization wrappers (COPY, ZERO, ICMP NE/EQ 0) emitted
-   * by C's `_Bool` truth lowering before inspecting the relational test. */
-  unsigned cid = hb->result;
-  int invert = header_exit_taken;
-  for (unsigned d = 0; d < 4; d++) {
-    const AirValue *cv = &f->v[cid];
-    if (cv->op == AIR_COPY) { cid = cv->a; continue; }
-    if (cv->op == AIR_ZERO) { invert = !invert; cid = cv->a; continue; }
-    if (cv->op == AIR_ICMP && (cv->aux == AIR_CC_NE || cv->aux == AIR_CC_EQ)) {
-      int64_t z = 0;
-      if (air_lf_imm64(f, cv->b, &z) && z == 0) {
-        if (cv->aux == AIR_CC_EQ) invert = !invert;
-        cid = cv->a;
-        continue;
-      }
-      if (air_lf_imm64(f, cv->a, &z) && z == 0) {
-        if (cv->aux == AIR_CC_EQ) invert = !invert;
-        cid = cv->b;
-        continue;
-      }
-    }
-    break;
-  }
+  int inv_wrap = 0;
+  unsigned cid = air_unwrap_bool_cond(f, hb->result, hb->start, hb->end, &inv_wrap);
+  int invert = header_exit_taken ^ inv_wrap;
   const AirValue *cmp = &f->v[cid];
   if (cmp->op != AIR_ICMP) return 0;
   AirCc cc = (AirCc)cmp->aux;

@@ -41,15 +41,13 @@ static unsigned air_vpe_constants(AirFunction *f) {
     if(!air_vpe_literal(&f->v[v->a],&a) ||
        (ar==2&&!air_vpe_literal(&f->v[v->b],&b))) continue;
     switch(v->op) {
-    case AIR_COPY: r=a;break;
-    case AIR_ZEXT:case AIR_SEXT:case AIR_ZERO:
-      if(!air_fold_un(v->op,v->aux,a,&r))continue;
+    case AIR_COPY:case AIR_ZEXT:case AIR_SEXT:case AIR_ZERO:
+      if(!air_eval_un(v->op,v->aux,a,&r))continue;
       break;
     case AIR_ADD:case AIR_SUB:case AIR_MUL:case AIR_AND:case AIR_OR:case AIR_XOR:
-      r=air_fold_bin(v->op,a,b);break;
     case AIR_SHL:case AIR_SHR:case AIR_SAR:
-      if(b>=64)continue;
-      r=air_fold_bin(v->op,a,b);break;
+      if(!air_eval_bin_width(v->op,64u,a,b,1,&r))continue;
+      break;
     case AIR_UDIV:
       /* No signed-overflow/zero-divisor cases. C23 word lowering carries
          exact unsigned values even when a positive literal is I64. */
@@ -57,7 +55,7 @@ static unsigned air_vpe_constants(AirFunction *f) {
       r=a/b;break;
     case AIR_ICMP:
       if(v->aux<0||v->aux>AIR_CC_UGE)continue;
-      r=air_fold_icmp((AirCc)v->aux,a,b);break;
+      r=air_eval_icmp_width((AirCc)v->aux,64u,a,b);break;
     default:continue;
     }
     v->op=AIR_IMM;v->a=v->b=v->c=0;v->aux=0;v->imm=r;

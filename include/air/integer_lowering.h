@@ -16,10 +16,6 @@ typedef struct {
   int negative, is_signed;
 } AirLiteralArith;
 
-static uint64_t air_width_mask(unsigned width) {
-  return UINT64_MAX >> (64-width);
-}
-
 /* Literal arithmetic runs before local folding. See through a small
  * constant expression at its use, rather than running the optimizer twice.
  * A shared budget caps the full walk, not just its maximum depth. */

@@ -583,17 +583,60 @@ static inline int aa_same_addr_expr(const AirFunction *f, const AirBlock *b,
 }
 
 static inline uint64_t aa_mask_width(unsigned width) {
-  return width >= 8u ? UINT64_MAX : ((UINT64_C(1) << (width * 8u)) - 1u);
+  return air_width_mask(width * 8u);
 }
 
 static inline uint64_t aa_extend_const(uint64_t raw, unsigned width, int is_signed) {
-  uint64_t m = aa_mask_width(width);
-  uint64_t u = raw & m;
-  if (is_signed && width > 0u && width < 8u) {
-    uint64_t sign = UINT64_C(1) << (width * 8u - 1u);
-    if (u & sign) u |= ~m;
+  uint64_t out = raw;
+  if (width > 0u && width < 8u &&
+      air_eval_un(is_signed ? AIR_SEXT : AIR_ZEXT, (int)width, raw, &out))
+    return out;
+  return raw & aa_mask_width(width);
+}
+
+/* Shared 64-block CFG edge builder for small-function AA passes (rejects JMPI). */
+static inline int aa_build_small_cfg(const AirFunction *f,
+                                     uint64_t *preds, uint64_t *succs) {
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    uint64_t bit = UINT64_C(1) << k;
+    if (b->exit == AIR_NEXT) {
+      if (k + 1 < f->nb) {
+        if (preds) preds[k + 1] |= bit;
+        if (succs) succs[k] |= UINT64_C(1) << (k + 1);
+      }
+    } else if (b->exit == AIR_JMP) {
+      if (b->target < f->nb) {
+        if (preds) preds[b->target] |= bit;
+        if (succs) succs[k] |= UINT64_C(1) << b->target;
+      }
+    } else if (b->exit == AIR_JNZ) {
+      if (b->target < f->nb) {
+        if (preds) preds[b->target] |= bit;
+        if (succs) succs[k] |= UINT64_C(1) << b->target;
+      }
+      if (k + 1 < f->nb) {
+        if (preds) preds[k + 1] |= bit;
+        if (succs) succs[k] |= UINT64_C(1) << (k + 1);
+      }
+    } else if (b->exit == AIR_SWITCH && b->target < f->nswitches) {
+      const AirSwitch *sw = &f->switches[b->target];
+      if (sw->default_block < f->nb) {
+        if (preds) preds[sw->default_block] |= bit;
+        if (succs) succs[k] |= UINT64_C(1) << sw->default_block;
+      }
+      for (unsigned ci = 0; ci < sw->count; ci++) {
+        unsigned t = f->switch_cases[sw->start + ci].block;
+        if (t < f->nb) {
+          if (preds) preds[t] |= bit;
+          if (succs) succs[k] |= UINT64_C(1) << t;
+        }
+      }
+    } else if (b->exit == AIR_JMPI) {
+      return 0;
+    }
   }
-  return u;
+  return 1;
 }
 
 /* #3 Cross-block RLE over known private frame slots: propagates identical
@@ -637,27 +680,7 @@ static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
   if (!nslots) return 0;
 
   uint64_t preds[64] = {0};
-  for (unsigned k = 0; k < f->nb; k++) {
-    const AirBlock *b = &f->block[k];
-    uint64_t bit = UINT64_C(1) << k;
-    if (b->exit == AIR_NEXT) {
-      if (k + 1 < f->nb) preds[k + 1] |= bit;
-    } else if (b->exit == AIR_JMP) {
-      if (b->target < f->nb) preds[b->target] |= bit;
-    } else if (b->exit == AIR_JNZ) {
-      if (b->target < f->nb) preds[b->target] |= bit;
-      if (k + 1 < f->nb) preds[k + 1] |= bit;
-    } else if (b->exit == AIR_SWITCH && b->target < f->nswitches) {
-      const AirSwitch *sw = &f->switches[b->target];
-      if (sw->default_block < f->nb) preds[sw->default_block] |= bit;
-      for (unsigned ci = 0; ci < sw->count; ci++) {
-        unsigned t = f->switch_cases[sw->start + ci].block;
-        if (t < f->nb) preds[t] |= bit;
-      }
-    } else if (b->exit == AIR_JMPI) {
-      return 0;
-    }
-  }
+  if (!aa_build_small_cfg(f, preds, NULL)) return 0;
 
   /* State: 0 = UNDEF, 1 = CONST, 2 = VGET(var_id), 3 = NAC */
   uint8_t b_kill[64][16] = {{0}}, b_gen[64][16] = {{0}};
@@ -979,26 +1002,7 @@ static unsigned air_aa_bitset_private_dse(AirFunction *f,
   if (!valid_mask) return 0;
 
   uint64_t succs[64] = {0};
-  for (unsigned k = 0; k < f->nb; k++) {
-    const AirBlock *b = &f->block[k];
-    if (b->exit == AIR_NEXT) {
-      if (k + 1 < f->nb) succs[k] |= UINT64_C(1) << (k + 1);
-    } else if (b->exit == AIR_JMP) {
-      if (b->target < f->nb) succs[k] |= UINT64_C(1) << b->target;
-    } else if (b->exit == AIR_JNZ) {
-      if (b->target < f->nb) succs[k] |= UINT64_C(1) << b->target;
-      if (k + 1 < f->nb) succs[k] |= UINT64_C(1) << (k + 1);
-    } else if (b->exit == AIR_SWITCH && b->target < f->nswitches) {
-      const AirSwitch *sw = &f->switches[b->target];
-      if (sw->default_block < f->nb) succs[k] |= UINT64_C(1) << sw->default_block;
-      for (unsigned ci = 0; ci < sw->count; ci++) {
-        unsigned t = f->switch_cases[sw->start + ci].block;
-        if (t < f->nb) succs[k] |= UINT64_C(1) << t;
-      }
-    } else if (b->exit == AIR_JMPI) {
-      return 0;
-    }
-  }
+  if (!aa_build_small_cfg(f, NULL, succs)) return 0;
 
   uint64_t use[64] = {0}, def[64] = {0};
   for (unsigned k = 0; k < f->nb; k++) {
@@ -1392,27 +1396,7 @@ static unsigned air_aa_sparse_mssa_rle(AirFunction *f, const AirAaFacts *facts) 
   if (!facts->frame_no_escape && !any_clean_root) return 0;
 
   uint64_t preds[64] = {0};
-  for (unsigned k = 0; k < f->nb; k++) {
-    const AirBlock *b = &f->block[k];
-    uint64_t bit = UINT64_C(1) << k;
-    if (b->exit == AIR_NEXT) {
-      if (k + 1 < f->nb) preds[k + 1] |= bit;
-    } else if (b->exit == AIR_JMP) {
-      if (b->target < f->nb) preds[b->target] |= bit;
-    } else if (b->exit == AIR_JNZ) {
-      if (b->target < f->nb) preds[b->target] |= bit;
-      if (k + 1 < f->nb) preds[k + 1] |= bit;
-    } else if (b->exit == AIR_SWITCH && b->target < f->nswitches) {
-      const AirSwitch *sw = &f->switches[b->target];
-      if (sw->default_block < f->nb) preds[sw->default_block] |= bit;
-      for (unsigned ci = 0; ci < sw->count; ci++) {
-        unsigned t = f->switch_cases[sw->start + ci].block;
-        if (t < f->nb) preds[t] |= bit;
-      }
-    } else if (b->exit == AIR_JMPI) {
-      return 0;
-    }
-  }
+  if (!aa_build_small_cfg(f, preds, NULL)) return 0;
   for (unsigned i = 0; i < f->nv; i++) {
     AirOp op = f->v[i].op;
     if (op == AIR_LADDR || op == AIR_STACK_ALLOC || op == AIR_WASM_TRY ||

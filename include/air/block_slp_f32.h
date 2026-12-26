@@ -388,23 +388,11 @@ static unsigned air_slp_f32_clone_val(AirFunction *w, const AirValue *orig_v,
  * a 1-instruction overlap guard + SIMD block + scalar fallback block at the
  * end of w (still keeping 0..f->nv-1 and 0..f->nb-1 unshifted). */
 static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget target) {
-  int is_x64 = target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64;
-  /* Register-SSA AIR_V128 values currently bypass x64 global/graph regalloc
-   * (x64_layout.h falls back to block-local RA so 128-bit spills get 16B slots).
-   * Only emit RR chains on small functions (nb <= 6) or when global/graph RA is
-   * disabled; larger multi-block C functions keep global RA + FMA_ACCUM_MEM. */
-  int rr_ok = is_x64 &&
-      (!(f->x64_opt_flags & (AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_GRAPH_REGALLOC)) ||
-       f->nb <= 6);
-  int is_arm64 = target == AIR_TARGET_AARCH64;
-  int is_wasm = target == AIR_TARGET_WASM32 || target == AIR_TARGET_WASM64;
-  /* Strict-IEEE mul-then-add (imm=1 on AIR_V128_FMA_ACCUM_MEM) works on all
-   * x86-64 SSE2/AVX2 and AArch64 NEON with zero scratch store-to-load stalls. */
-  int fma_ok = is_x64 || is_arm64;
   if (!f || !w || !f->v || !f->block || !f->nb || !f->nv) return 0;
-  if (!is_x64 && !is_arm64 && !is_wasm) return 0;
-  if (is_x64 && f->x64_no_sse) return 0;
-  if (is_wasm && !(f->target_features & AIR_FEATURE_SIMD128)) return 0;
+  AirTargetSimdCaps caps = air_target_simd_caps(target, f);
+  if (caps.max_vec_bytes < 16u || !caps.mem_v128) return 0;
+  int rr_ok = air_simd_prefer_reg_ssa(&caps, f, 6u);
+  int fma_ok = caps.strict_fma_mem;
   if (f->nasms || f->x64_gnu_setjmp || f->has_setjmp || f->x64_debug || f->x64_cfi)
     return 0;
   if (f->nv > 32768 || f->nb > AIR_MAX_BLOCKS) return 0;

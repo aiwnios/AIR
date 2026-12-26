@@ -65,8 +65,10 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
       cur=air_ssa_fact_indexed(f,AIR_SSA_DEF_BASE+i,NULL,0,w->writes); w->graph.tail[k]=i+1;
     } else if(v->op==AIR_VGET) {
       if(cur.kind==AIR_SSA_KNOWN && cur.type==v->type &&
-         (cur.root!=AIR_VGET || f->vars[cur.imm].type==v->type)) {
-        *v=(AirValue){.op=cur.root,.aux=cur.aux,.type=v->type,.imm=cur.imm,.line=v->line};
+         (cur.root!=AIR_VGET ||
+          (f->vars[cur.imm].type==v->type && f->vars[cur.imm].vec_bytes==v->vec_bytes))) {
+        *v=(AirValue){.op=cur.root,.aux=cur.aux,.type=v->type,.imm=cur.imm,
+                      .line=v->line,.vec_bytes=v->vec_bytes};
         stats->folds++;
       } else if(!w->graph.tail[k]) {w->exposed[k]=1;}
     }
@@ -90,7 +92,7 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
     }
     if(v->op==AIR_VGET) needed=1;
     else if(v->op==AIR_VSET) {
-      if(!needed && a->last[i]==i+1) {v->op=AIR_NOP; w->writes[slot]--; stats->dead++;}
+      if(!needed && a->last[i]==i+1) {air_make_nop(v); w->writes[slot]--; stats->dead++;}
       needed=0;
     }
   }
@@ -144,14 +146,8 @@ static AirSsaStats air_global_ssa_wide_caps(AirFunction *f, AirAllocation *a,
     done_slots++;
     if(!air_ssa_wide_slot(f,a,&w,slot,&budget,&stats)) break;
   }
-  /* Reuse the now-dead index arrays to compact virtual variables. */
   if(stats.folds||stats.dead) {
-    memset(w.head,0,s*sizeof *w.head);
-    for(unsigned i=0;i<m;i++) if(f->v[i].op==AIR_VGET||f->v[i].op==AIR_VSET) w.head[f->v[i].imm]++;
-    unsigned count=0;
-    for(unsigned i=0;i<s;i++) if(w.head[i]) {unsigned uses=w.head[i];w.head[i]=count;f->vars[count++]=(AirVar){.type=f->vars[i].type,.uses=uses,.vec_bytes=f->vars[i].vec_bytes};}
-    for(unsigned i=0;i<m;i++) if(f->v[i].op==AIR_VGET||f->v[i].op==AIR_VSET) f->v[i].imm=w.head[f->v[i].imm];
-    f->nvars=count;
+    air_ssa_compact_vars_buf(f, w.head);
   }
 done:
   free(targets); air_ssa_wide_free(&w); return stats;
