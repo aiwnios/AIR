@@ -623,6 +623,9 @@ typedef struct AirFunction {
    * Not serialized; deferred snapshots clear it, same-function AOT trials
    * explicitly carry the original witness. */
   uint8_t c_void_result;
+  /* Native C producer permits read-only literals after code and guarantees
+   * at least eight-byte entry alignment. Former padding, feature 37 only. */
+  uint8_t c_fp_literals;
   int is_vararg;
   int is_aot;
   uint8_t enable_unroll; /* Run bounded known-trip loop unroll before codegen. */
@@ -784,6 +787,8 @@ static inline void air_function_restore_trial_features(AirFunction *dst, const A
       dst->source_hints=src->source_hints;
     if (air_features_test(&src->features,AIR_OPT_FEATURE_VOID_RETURN))
       dst->c_void_result=src->c_void_result;
+    if (air_features_test(&src->features,AIR_OPT_FEATURE_X64_SCALAR_FP_MEM))
+      dst->c_fp_literals=src->c_fp_literals;
   }
 }
 

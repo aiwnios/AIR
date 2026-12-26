@@ -4127,23 +4127,20 @@ static int x64_cold_return(const AirFunction *f, unsigned k) {
   return f->block_counts && f->block_counts[k] == 0;
 }
 
-static void x64_emit_fcmp(X64Stream *s, AirCc cc, unsigned dst, unsigned a_xmm,
-                          unsigned b_xmm, unsigned tmp, int single) {
-  /* ucomisd sets ZF=1,PF=1,CF=1 on NaN. */
-  if (cc == AIR_CC_SLT || cc == AIR_CC_SLE) {
-    /* Swap operands so GT/GE (CF=0 && ZF=0 / CF=0) are false on NaN! */
-    x64_ucomis(s, b_xmm, a_xmm, single);
-    x64_setcc(s, cc == AIR_CC_SLT ? 0x7u /* seta */ : 0x3u /* setae */, dst);
-  } else if (cc == AIR_CC_SGT || cc == AIR_CC_SGE) {
-    x64_ucomis(s, a_xmm, b_xmm, single);
-    x64_setcc(s, cc == AIR_CC_SGT ? 0x7u /* seta */ : 0x3u /* setae */, dst);
+static inline int x64_fcmp_swapped(AirCc cc) {
+  /* LT/LE already use GT/GE on reversed inputs to reject unordered. */
+  return cc == AIR_CC_SLT || cc == AIR_CC_SLE;
+}
+
+static void x64_fcmp_result(X64Stream *s, AirCc cc, unsigned dst, unsigned tmp) {
+  /* UCOMIS sets ZF=1,PF=1,CF=1 on NaN. */
+  if (cc == AIR_CC_SLT || cc == AIR_CC_SLE || cc == AIR_CC_SGT || cc == AIR_CC_SGE) {
+    x64_setcc(s, cc == AIR_CC_SLT || cc == AIR_CC_SGT ? 0x7u /* seta */ : 0x3u /* setae */, dst);
   } else if (cc == AIR_CC_EQ) {
-    x64_ucomis(s, a_xmm, b_xmm, single);
     x64_setcc(s, 0x4u /* sete */, dst);
     x64_setcc(s, 0xbu /* setnp */, tmp);
     x64_rr(s, 0x23, dst, tmp); /* and dst, tmp */
   } else { /* AIR_CC_NE */
-    x64_ucomis(s, a_xmm, b_xmm, single);
     x64_setcc(s, 0x5u /* setne */, dst);
     x64_setcc(s, 0xau /* setp */, tmp);
     x64_rr(s, 0x0b, dst, tmp); /* or dst, tmp */
@@ -5193,20 +5190,59 @@ static inline int x64_fold_load_address(const AirFunction *f, const AirAllocatio
   return 1;
 }
 
-/* Only the immediately following scalar RHS may consume this value. No
- * instruction, segment transfer, call or control edge can intervene. Keep
- * the LHS in its register so preparing it cannot disturb the address. */
+/* Use the machine operand order. Unary conversions read exactly their
+ * source width. F32-to-integer starts with the existing widening step. */
+static inline int x64_scalar_source(const AirFunction *f, const AirValue *v,
+                                    unsigned id, unsigned *other) {
+  AirType t = f->v[id].type;
+  *other = UINT_MAX;
+  switch (v->op) {
+  case AIR_FSQRT: return v->a == id && v->type == t;
+  case AIR_FCONVERT: return v->a == id && v->type == (t == AIR_F32 ? AIR_F64 : AIR_F32);
+  case AIR_F2I: case AIR_F2U: return v->a == id && t == AIR_F32;
+  case AIR_FCMP:
+    if (x64_fcmp_swapped((AirCc)v->aux)) {
+      if (v->a != id) return 0;
+      *other = v->b;
+      break;
+    }
+    if (v->b != id) return 0;
+    *other = v->a;
+    break;
+  case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+    if (v->type != t || v->b != id) return 0;
+    *other = v->a;
+    break;
+  default: return 0;
+  }
+  return *other != id && f->v[*other].type == t;
+}
+
+/* The last use must also be the only use. Between the producer and its
+ * consumer accept only holes and independent XMM register moves. Those
+ * cannot change an address register, flags, memory or FP exception state.
+ * Do not infer address stability from equal homes at the endpoints alone. */
 static inline int x64_scalar_mem_rhs(const AirFunction *f, const AirAllocation *a,
                                      const X64Layout *L, const AirBlock *b,
                                      unsigned i, X64MemOpnd *mo) {
   const AirValue *m = f->v + i;
+  unsigned use = a->last[i] - 1;
   if ((m->type != AIR_F32 && m->type != AIR_F64) ||
-      i + 1 >= b->end || a->last[i] != i + 2) return 0;
-  const AirValue *v = m + 1;
-  if ((v->op != AIR_FADD && v->op != AIR_FSUB && v->op != AIR_FMUL && v->op != AIR_FDIV) ||
-      v->type != m->type || v->b != i || v->a == i || f->v[v->a].type != m->type ||
-      x64_is_zero_emit_node(f, a, i + 1) || x64_has_seg_move_at(f, a, i + 1) ||
-      x64_reg_at(a, v->a, i + 1) < 0) return 0;
+      use <= i || use >= b->end || use - i > 6 || x64_is_zero_emit_node(f, a, use))
+    return 0;
+  unsigned other;
+  if (!x64_scalar_source(f, f->v + use, i, &other)) return 0;
+  for (unsigned j = i + 1; j <= use; ++j) {
+    if (x64_has_seg_move_at(f, a, j)) return 0;
+    const AirValue *v = f->v + j;
+    if (j == use || !a->last[j] || v->op == AIR_NOP || v->op == AIR_IMM) continue;
+    if ((v->type != AIR_F32 && v->type != AIR_F64) || a->reg[j] < 0) return 0;
+    if (v->op == AIR_COPY && v->a != i && f->v[v->a].type == v->type &&
+        x64_reg_at(a, v->a, j) >= 0) continue;
+    if (v->op == AIR_VGET && v->imm < f->nvars && f->vars[v->imm].type == v->type &&
+        a->var_reg[v->imm] >= 0) continue;
+    return 0;
+  }
   if (m->op == AIR_VGET) {
     if (m->imm >= f->nvars || f->vars[m->imm].type != m->type ||
         a->var_reg[m->imm] >= 0 || (unsigned)a->var_slot[m->imm] >= a->var_slots)
@@ -5217,27 +5253,101 @@ static inline int x64_scalar_mem_rhs(const AirFunction *f, const AirAllocation *
     mo->disp = x64_var_disp(L, a->var_slot[m->imm]);
     return 1;
   }
-  /* Exact aux excludes volatile, unknown modes and mismatched widths. */
-  return m->op == AIR_LOAD && m->aux == (32 | (m->type == AIR_F32 ? 4 : 8)) &&
-         x64_promoted_frame_reg(f, L, m->a) < 0 &&
-         x64_fold_load_address(f, a, L, i, i + 1, mo);
+  /* Exact aux excludes volatile, unknown modes and mismatched widths.
+   * Keep the other operand resident unless it is a pure immediate. */
+  if (m->op != AIR_LOAD || m->aux != (32 | (m->type == AIR_F32 ? 4 : 8)) ||
+      x64_promoted_frame_reg(f, L, m->a) >= 0 ||
+      !x64_fold_load_address(f, a, L, i, use, mo)) return 0;
+  return other == UINT_MAX || x64_reg_at(a, other, use) >= 0 ||
+         (f->v[other].op == AIR_IMM && mo->base_reg != L->tmp0 && mo->index_reg != (int)L->tmp0);
 }
 
-/* Query the actual home after segment moves, just like x64_read_xmm.
- * Only the low scalar in a private eight-byte slot is consumed. */
+/* Read the actual home after segment moves. Only the low scalar in a
+ * private eight-byte slot is consumed. Never treat a marker as a slot. */
 static inline int x64_scalar_spill_rhs(const AirFunction *f, const AirAllocation *a,
-                                       const X64Layout *L, unsigned i, X64MemOpnd *mo) {
-  const AirValue *v = f->v + i;
-  if ((v->type != AIR_F32 && v->type != AIR_F64) || f->v[v->b].type != v->type ||
-      f->v[v->a].type != v->type || f->v[v->b].op == AIR_IMM) return 0;
+                                       const X64Layout *L, unsigned i, unsigned id,
+                                       X64MemOpnd *mo) {
+  const AirValue *m = f->v + id;
+  unsigned other;
+  if (m->op == AIR_IMM || (m->type != AIR_F32 && m->type != AIR_F64) ||
+      !x64_scalar_source(f, f->v + i, id, &other)) return 0;
   int reg, spill;
-  air_home_at(a, v->b, i, &reg, &spill);
+  air_home_at(a, id, i, &reg, &spill);
   if (reg >= 0 || (unsigned)spill >= a->slots) return 0;
   mo->base_reg = 5; /* rbp */
   mo->index_reg = -1;
   mo->scale = 0;
   mo->disp = x64_spill_disp(L, spill);
   return 1;
+}
+
+static inline void x64_scalar_unary(X64Stream *s, const AirFunction *f, const AirAllocation *a,
+                                    const X64Layout *L, unsigned i, unsigned dst, unsigned op,
+                                    int single, int folded, X64MemOpnd *mo) {
+  unsigned id = f->v[i].a;
+  if (L->scalar_fp_mem && (folded || x64_scalar_spill_rhs(f, a, L, i, id, mo))) {
+    x64_scalar_op_mem(s, op, dst, dst, mo->base_reg, mo->index_reg, mo->scale, mo->disp, single);
+  } else {
+    unsigned src = x64_read_xmm(s, f, a, L, id, dst);
+    x64_scalar_op(s, op, dst, src, single);
+  }
+}
+
+/* Small per-function pool. All references are local RIP displacements,
+ * independent of section placement. A full table falls back to MOVQ. */
+enum { X64_FP_LITERALS = 32, X64_FP_REFS = 128 };
+typedef struct {
+  uint64_t bits[X64_FP_LITERALS];
+  unsigned offset[X64_FP_LITERALS], site[X64_FP_REFS];
+  uint8_t width[X64_FP_LITERALS], slot[X64_FP_REFS];
+  unsigned count, refs;
+} X64FpPool;
+
+static inline int x64_fp_literal(X64Stream *s, X64FpPool *pool, const AirFunction *f,
+                                  const AirAllocation *a, unsigned id, unsigned op,
+                                  unsigned dst, unsigned lhs, int single) {
+  const AirValue *m = f->v + id;
+  unsigned width = single ? 4 : 8;
+  /* A zero has a short register idiom. Do not turn it or a narrow
+   * integer-shaped double into an extra memory read. */
+  if (m->op != AIR_IMM || m->type != (single ? AIR_F32 : AIR_F64) ||
+      !m->imm || (!single && (m->imm <= UINT32_MAX || m->imm >= UINT64_MAX - INT32_MAX)) ||
+      f->c_fp_literals != 1 || pool->refs == X64_FP_REFS ||
+      x64_reg_at(a, id, s->value_pos) >= 0) return 0;
+  unsigned slot = 0;
+  while (slot < pool->count &&
+         (pool->bits[slot] != m->imm || pool->width[slot] != width)) ++slot;
+  if (slot == X64_FP_LITERALS) return 0;
+  if (slot == pool->count) {
+    pool->bits[slot] = m->imm;
+    pool->width[slot] = (uint8_t)width;
+    ++pool->count;
+  }
+  x64_scalar_op_mem(s, op, dst, lhs, X64_SCALAR_RIP, -1, 0, 0, single);
+  pool->site[pool->refs] = s->len - 4;
+  pool->slot[pool->refs++] = (uint8_t)slot;
+  return 1;
+}
+
+static int x64_fp_pool_finish(X64Stream *s, X64FpPool *pool) {
+  if (!pool->count) return 1;
+  if (!x64_ensure(s, 7 + pool->count * 8)) return 0;
+  /* Write doubles first so only the leading pad is needed. No control
+   * edge can fall through the final terminator. Fixups are already done. */
+  for (unsigned w = 8; w >= 4; w /= 2) {
+    for (unsigned i = 0; i < pool->count; ++i) {
+      if (pool->width[i] != w) continue;
+      while (s->len & (w - 1)) x64_nop(s);
+      pool->offset[i] = s->len;
+      x64_put(s, pool->bits[i], w);
+    }
+  }
+  for (unsigned i = 0; i < pool->refs; ++i) {
+    unsigned site = pool->site[i];
+    int64_t d = (int64_t)pool->offset[pool->slot[i]] - site - 4;
+    if (d < 0 || d > INT32_MAX || !x64_patch_rel32(s, site, (int32_t)d)) return 0;
+  }
+  return !s->failed;
 }
 
 /* Keep the original data vector in the paired-multiply kernel instead of
@@ -5383,6 +5493,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   int pair_keep_x = (!AIR_X64_WIN64 && f->is_aot &&
       (f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) &&
       air_function_pair_keep_x_enabled(f)) ? -2 : -1;
+  X64FpPool fp_pool;
+  fp_pool.count = fp_pool.refs = 0;
   L->remat_off = off;
   if (keep_value_offsets && f->nv > off->vcap) {
     unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
@@ -5737,7 +5849,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
 
       if (L->scalar_fp_mem && (v->op == AIR_LOAD || v->op == AIR_VGET) &&
           x64_scalar_mem_rhs(f, a, L, b, i, &scalar_mem)) {
-        scalar_mem_at = i + 1;
+        scalar_mem_at = a->last[i] - 1;
         continue;
       }
       if (v->op == AIR_LOAD) {
@@ -6412,10 +6524,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         unsigned op = v->op == AIR_FADD ? 0x58u : v->op == AIR_FSUB ? 0x5cu
                     : v->op == AIR_FMUL ? 0x59u : 0x5eu;
         if (L->scalar_fp_mem && (i == scalar_mem_at ||
-            x64_scalar_spill_rhs(f, a, L, i, &scalar_mem))) {
+            x64_scalar_spill_rhs(f, a, L, i, v->b, &scalar_mem))) {
           x64_scalar_op_mem(s, op, dst, lhs, scalar_mem.base_reg, scalar_mem.index_reg,
                             scalar_mem.scale, scalar_mem.disp, v->type == AIR_F32);
-        } else {
+        } else if (!L->scalar_fp_mem || !x64_fp_literal(s, &fp_pool, f, a, v->b, op,
+                                                        dst, lhs, v->type == AIR_F32)) {
           unsigned rhs = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp1);
           if (dst == rhs && dst != lhs) {
             x64_movapd(s, x64_xmm_tmp1, rhs);
@@ -6470,26 +6583,34 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         x64_store_result_xmm(s, a, L, i, dst);
         break;
       }
-      case AIR_FSQRT: {
+      case AIR_FSQRT: case AIR_FCONVERT: {
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
-        unsigned src = x64_read_xmm(s, f, a, L, v->a, dst);
-        x64_scalar_op(s, 0x51, dst, src, v->type == AIR_F32);
+        x64_scalar_unary(s, f, a, L, i, dst, v->op == AIR_FSQRT ? 0x51 : 0x5a,
+                         f->v[v->a].type == AIR_F32, i == scalar_mem_at, &scalar_mem);
         x64_store_result_xmm(s, a, L, i, dst);
         break;
       }
       case AIR_FCMP: {
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-        unsigned lhs = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
-        unsigned rhs = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp1);
-        x64_emit_fcmp(s, (AirCc)v->aux, dst, lhs, rhs, L->tmp1, f->v[v->a].type == AIR_F32);
+        AirCc cc = (AirCc)v->aux;
+        int swap = x64_fcmp_swapped(cc), single = f->v[v->a].type == AIR_F32;
+        unsigned src = swap ? v->a : v->b;
+        if (L->scalar_fp_mem && (i == scalar_mem_at ||
+            x64_scalar_spill_rhs(f, a, L, i, src, &scalar_mem))) {
+          unsigned r = x64_read_xmm(s, f, a, L, swap ? v->b : v->a,
+                                    swap ? x64_xmm_tmp1 : x64_xmm_tmp0);
+          x64_scalar_op_mem(s, 0x2e, r, r, scalar_mem.base_reg, scalar_mem.index_reg,
+                            scalar_mem.scale, scalar_mem.disp, single);
+        } else if (!L->scalar_fp_mem || f->v[src].op != AIR_IMM ||
+                   x64_reg_at(a, swap ? v->b : v->a, i) < 0 ||
+                   !x64_fp_literal(s, &fp_pool, f, a, src, 0x2e,
+                                   (unsigned)x64_reg_at(a, swap ? v->b : v->a, i), 0, single)) {
+          unsigned lhs = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
+          unsigned rhs = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp1);
+          x64_ucomis(s, swap ? rhs : lhs, swap ? lhs : rhs, single);
+        }
+        x64_fcmp_result(s, cc, dst, L->tmp1);
         x64_store_result_gpr(s, a, L, i, dst);
-        break;
-      }
-      case AIR_FCONVERT: {
-        unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
-        unsigned src = x64_read_xmm(s, f, a, L, v->a, dst);
-        x64_scalar_op(s, 0x5a, dst, src, v->type == AIR_F64);
-        x64_store_result_xmm(s, a, L, i, dst);
         break;
       }
       case AIR_I2F: {
@@ -6535,10 +6656,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       case AIR_F2I:
       case AIR_F2U: {
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-        unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
+        unsigned src;
         if (f->v[v->a].type == AIR_F32) {
-          x64_scalar_op(s, 0x5a, x64_xmm_tmp0, src, 1); /* cvtss2sd */
           src = x64_xmm_tmp0;
+          x64_scalar_unary(s, f, a, L, i, src, 0x5a, 1, i == scalar_mem_at, &scalar_mem);
+        } else {
+          src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
         }
         unsigned tmp_x = (src == x64_xmm_tmp0) ? x64_xmm_tmp1 : x64_xmm_tmp0;
         x64_emit_f2i_sat(s, dst, src, L->tmp1, tmp_x, v->op == AIR_F2U, f->use_avx);
@@ -8982,7 +9105,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     }
   }
   air_x64_icache_plan_dispose(&icache);
-  return !s->failed && s->len > 0;
+  return !s->failed && s->len > 0 && x64_fp_pool_finish(s, &fp_pool);
 }
 
 /* Embedded consumers may need every offset for debugger line maps. */

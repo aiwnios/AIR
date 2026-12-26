@@ -35,6 +35,18 @@ void ops_{suffix}({kind} *d, const {kind} *x, const {kind} *y, long i) {{
     d[2] = x[2]*y[3];
     d[3] = x[3]/y[0];
 }}
+void cmp_{suffix}(int *d, const {kind} *x, const {kind} *y) {{
+    d[0] = x[0] < y[0]; d[1] = x[1] <= y[1];
+    d[2] = x[2] > y[2]; d[3] = x[3] >= y[3];
+    d[4] = *x == *y; d[5] = *x != *y;
+    d[6] = *x > ({kind})0.625; d[7] = *y < ({kind})1.125;
+}}
+void literal_{suffix}({kind} *d, const {kind} *x) {{
+    d[0] = x[0]+({kind})0.625;
+    d[1] = x[1]-({kind})1.125;
+    d[2] = x[2]*({kind})0.625;
+    d[3] = x[3]/({kind})1.125;
+}}
 """
 # Keep more independent scalar sources live across stores than fit in XMMs.
 source += "void pressure(double *d, const double *x) {\n"
@@ -42,6 +54,12 @@ for i in range(20):
     source += f"  double v{i} = x[{i}];\n"
 for i in range(20):
     source += f"  d[{i}] = x[20] - v{i};\n"
+source += "}\n"
+source += "void cmp_pressure(int *d, const double *x) {\n"
+for i in range(20):
+    source += f"  double v{i} = x[{i}];\n"
+for i in range(20):
+    source += f"  d[{i}] = x[20] > v{i};\n"
 source += "}\n"
 harness = r"""
 #include <stdint.h>
@@ -51,6 +69,11 @@ harness = r"""
 extern void ops_s(float *, const float *, const float *, long);
 extern void ops_d(double *, const double *, const double *, long);
 extern void pressure(double *, const double *);
+extern void cmp_pressure(int *, const double *);
+extern void cmp_s(int *, const float *, const float *);
+extern void cmp_d(int *, const double *, const double *);
+extern void literal_s(float *, const float *);
+extern void literal_d(double *, const double *);
 extern void retain(double *, const double *, const double *);
 extern void across(float *, const float *, float);
 float helper(float x) { return x; }
@@ -77,10 +100,17 @@ int main(void) {
         }
         _mm_setcsr(mx); ops_s(c,a,b,2); result(c,sizeof c);
         _mm_setcsr(mx); ops_d(w,u,v,2); result(w,4*sizeof *w);
+        int comparisons[8];
+        _mm_setcsr(mx); cmp_s(comparisons,a,b); result(comparisons,sizeof comparisons);
+        _mm_setcsr(mx); cmp_d(comparisons,u,v); result(comparisons,sizeof comparisons);
+        _mm_setcsr(mx); literal_s(c,a); result(c,sizeof c);
+        _mm_setcsr(mx); literal_d(w,u); result(w,4*sizeof *w);
         _mm_setcsr(mx); retain(w,u,v); result(w,2*sizeof *w);
         _mm_setcsr(mx); across(c,a,b[0]); result(c,2*sizeof *c);
         for (int k=0; k<21; ++k) memcpy(u+k, g+(j+k)%12, 8);
         _mm_setcsr(mx); pressure(w,u); result(w,sizeof w);
+        int pressure_comparison[20];
+        _mm_setcsr(mx); cmp_pressure(pressure_comparison,u); result(pressure_comparison,sizeof pressure_comparison);
     }
     _mm_setcsr(saved);
     return ferror(stdout);

@@ -3672,6 +3672,12 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         pgo_recs[npgo_recs++]=(CirPgoRec){s.src->name,cnt_name,fp,orig_nb};
       }
     }
+    /* Like inline switch tables, literals require readable native text.
+     * Certify the actual .p2align after layout. Never raise user alignment. */
+    if(air_function_feature_enabled(&s.f,AIR_OPT_FEATURE_X64_SCALAR_FP_MEM)&&
+       s.target==CIR_TARGET_X86_64&&s.fn_align>=3&&!s.src->section&&!s.src->retain&&
+       !s.placement&&!s.src->ms_abi&&!s.f.x64_debug&&!s.f.x64_cfi)
+      s.f.c_fp_literals=1;
     if(air_function_feature_enabled(&s.f,AIR_OPT_FEATURE_X64_BUCKET_LAYOUT)){
       /* Resolve after PGO's source section/entry alignment decisions; do
        * not claim ownership of explicit placement or alter the old pass. */

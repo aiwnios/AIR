@@ -763,23 +763,37 @@ static inline void x64_scalar_store_scaled_disp(X64Stream *s, unsigned base, uns
   }
   x64_mem_scaled_disp(s, src, base, idx, scale, disp);
 }
+enum { X64_SCALAR_RIP = 16 };
 static inline void x64_scalar_op_mem(X64Stream *s, unsigned op, unsigned dst, unsigned lhs,
                                      unsigned base, int index, unsigned scale,
                                      int32_t disp, int single) {
+  int rip = base == X64_SCALAR_RIP && index < 0;
+  if (rip) base = 5;
   unsigned idx = index < 0 ? 0u : (unsigned)index;
   if (dst >= 16 || lhs >= 16 || base >= 16 || idx >= 16 || idx == 4 || scale > 3) {
     s->failed = 1; return;
   }
+  /* UCOMIS has no destination or VEX.vvvv source. The encoded register
+   * is the first input, including for the existing swapped LT/LE lowering. */
+  int cmp = op == 0x2e;
   if (s->use_vex_sse) {
-    x64_vex128_sib_w(s, dst, lhs, base, idx, single ? 2u : 3u, 1, 0);
+    unsigned pp = cmp ? (single ? 0u : 1u) : (single ? 2u : 3u);
+    x64_vex128_sib_w(s, dst, cmp ? 0 : lhs, base, idx, pp, 1, 0);
   } else {
-    x64_movapd(s, dst, lhs);
-    x64_put(s, single ? 0xf3 : 0xf2, 1);
+    if (cmp) {
+      if (!single) x64_put(s, 0x66, 1);
+    } else {
+      x64_movapd(s, dst, lhs);
+      x64_put(s, single ? 0xf3 : 0xf2, 1);
+    }
     x64_put_rex_opt(s, 0, dst, idx, base);
     x64_put(s, 0x0f, 1);
   }
   x64_put(s, op, 1);
-  if (index < 0) x64_mem_disp(s, dst, base, disp);
+  if (rip) {
+    x64_put(s, ((dst & 7u) << 3) | 5u, 1);
+    x64_put(s, 0, 4);
+  } else if (index < 0) x64_mem_disp(s, dst, base, disp);
   else x64_mem_scaled_disp(s, dst, base, idx, scale, disp);
 }
 static inline void x64_scalar_op(X64Stream *s, unsigned op, unsigned dst, unsigned src, int single) {

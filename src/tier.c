@@ -259,6 +259,7 @@ int air_function_clone(const AirFunction *src, AirFunction *dst) {
   dst->source_hints=NULL; /* borrowed only during synchronous native compilation */
   dst->x64_icache_tuning=(AirX64IcacheTuning){0};
   dst->c_void_result=0;
+  dst->c_fp_literals=0;
   dst->x64_cfi = NULL;
   dst->x64_cfi_context = NULL;
   dst->x64_debug = NULL;

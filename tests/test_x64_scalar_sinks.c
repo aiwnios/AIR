@@ -154,7 +154,83 @@ static AirMachineCode compile(AirTarget t,int aot,int aggr,int marked,int mask,i
   assert(air_compile_detailed(t,&f,&mc,&rel,NULL));assert(!rel.count);air_relocs_dispose(&rel);return mc;
 }
 static int same(const AirMachineCode*a,const AirMachineCode*b){return a->size==b->size&&!memcmp(a->bytes,b->bytes,a->size);}
+/* Pin the post-allocation legality proof independently of frontend scheduling.
+ * A register-only FP copy may separate the load from its sole use. */
+static void scalar_fp_operands(void) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_ARG,.type=AIR_F32,.imm=1},
+    {.op=AIR_LOAD,.type=AIR_F32,.aux=36,.a=0},
+    {.op=AIR_COPY,.type=AIR_F32,.a=1},
+    {.op=AIR_FSUB,.type=AIR_F32,.a=3,.b=2}
+  };
+  AirBlock b = {.end=5,.exit=AIR_RET,.result=4};
+  AirFunction f = {.v=v,.nv=5,.block=&b,.nb=1};
+  unsigned last[] = {3,4,5,5,6}, offsets[6]={0};
+  int reg[] = {7,1,2,3,3}, spill[] = {-1,-1,-1,-1,-1};
+  AirAllocation a = {.last=last,.reg=reg,.spill=spill,.slots=2,.move_off=offsets};
+  X64Layout l = {.tmp0=0,.tmp1=10,.tmp2=11};
+  X64MemOpnd mo;
+  assert(x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo) && mo.base_reg==7);
+  /* Preserve actual machine compare operand order, including LT/LE swaps. */
+  v[4].op=AIR_FCMP; v[4].type=AIR_I32; v[4].aux=AIR_CC_SGT;
+  assert(x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo));
+  v[4].aux=AIR_CC_SLT;
+  assert(!x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo));
+  v[4].a=2; v[4].b=3;
+  assert(x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo));
+  v[4].op=AIR_FSUB; v[4].type=AIR_F32; v[4].aux=0; v[4].a=3; v[4].b=2;
+  const AirOp barriers[] = {AIR_STORE,AIR_LOAD,AIR_VSET,AIR_CALL,AIR_RAW_ASM,
+                           AIR_FDIV,AIR_FCMP,AIR_FCONVERT,AIR_BOUNDS_CHECK};
+  for (unsigned j=0;j<AIR_ARRAY_COUNT(barriers);++j) {
+    v[3].op=barriers[j];
+    assert(!x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo));
+  }
+  v[3].op=AIR_COPY;
+  v[3].a=2; assert(!x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo)); /* second use */
+  v[3].a=1;
+  reg[3]=-1; assert(!x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo)); /* copy would store */
+  reg[3]=3;
+  reg[0]=-1; assert(!x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo)); /* scratch address */
+  reg[0]=7;
+  v[2].aux=36|AIR_MEM_VOLATILE; assert(!x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo));
+  v[2].aux=36|128; assert(!x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo));
+  v[2].aux=40; assert(!x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo));
+  v[2].aux=36;
+  a.nmoves=1;
+  offsets[5]=1; assert(!x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo));
+  offsets[4]=1; assert(!x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo));
+  a.nmoves=0;
+  b.end=4; assert(!x64_scalar_mem_rhs(&f,&a,&l,&b,2,&mo));
+  b.end=5;
+  /* The consumer sees the second segment, even though the definition
+   * lives in xmm2. Reject invalid slots and rematerialization markers. */
+  AirSegment seg[] = {{2,4,2,-1},{4,5,-1,1}};
+  unsigned off[] = {0,0,0,2,2,2};
+  a.segments=seg; a.seg_off=off;
+  assert(x64_scalar_spill_rhs(&f,&a,&l,4,2,&mo) && mo.disp==x64_spill_disp(&l,1));
+  seg[1].spill=2; assert(!x64_scalar_spill_rhs(&f,&a,&l,4,2,&mo));
+  seg[1].spill=X64_REMAT; assert(!x64_scalar_spill_rhs(&f,&a,&l,4,2,&mo));
+  /* RIP-relative pool: exact bytes, deduplication, and relocation readback. */
+  a.segments=NULL; a.seg_off=NULL; reg[2]=-1;
+  v[2].op=AIR_IMM; v[2].imm=UINT32_C(0x3f200000);
+  uint8_t bytes[128]; X64Stream st={.bytes=bytes,.cap=sizeof bytes,.value_pos=4};
+  X64FpPool pool={0};
+  assert(!x64_fp_literal(&st,&pool,&f,&a,2,0x58,3,3,1));
+  f.c_fp_literals=1;
+  assert(x64_fp_literal(&st,&pool,&f,&a,2,0x58,3,3,1));
+  assert(x64_fp_literal(&st,&pool,&f,&a,2,0x2e,3,3,1));
+  assert(pool.count==1 && pool.refs==2 && x64_fp_pool_finish(&st,&pool));
+  uint32_t bits; memcpy(&bits,bytes+pool.offset[0],4);
+  assert(bits==UINT32_C(0x3f200000));
+  for (unsigned j=0;j<pool.refs;j++) {
+    int32_t d; memcpy(&d,bytes+pool.site[j],4);
+    assert((int64_t)pool.site[j]+4+d==pool.offset[0]);
+  }
+}
+
 int main(void){
+  scalar_fp_operands();
   zero_extend_encodings();
   uses();
   width_uses();
