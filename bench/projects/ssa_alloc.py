@@ -93,11 +93,11 @@ def main():
     parser.add_argument('--runs', type=positive, default=2)
     parser.add_argument('--before', action='store_true', help='pre-change baseline with A/A')
     parser.add_argument('--trace', action='store_true', help='diagnostic native trace on stderr')
-    parser.add_argument('--project', action='append', choices=(*PROJECTS, 'tcc', 'stbtt', 'libdeflate'))
+    parser.add_argument('--project', action='append', choices=(*PROJECTS, 'tcc', 'stbtt', 'libdeflate', 'delta'))
     parser.add_argument('--simd-march', help='compare scalar allocator with SIMD at this -march; report linked .text')
     parser.add_argument('--simd-previous', type=Path, help='add previous SIMD compiler and repeat it for A/A')
     args = parser.parse_args()
-    if not args.simd_march and (args.simd_previous or set(args.project or ()) & {'libdeflate', 'stbtt'}):
+    if not args.simd_march and (args.simd_previous or set(args.project or ()) & {'libdeflate', 'stbtt', 'delta'}):
         parser.error('the reduction workloads and --simd-previous require --simd-march')
     if args.simd_march:
         if args.before or args.previous:
@@ -118,6 +118,9 @@ def main():
     specs['libdeflate'] = (None, lib, [lib / 'lib/deflate_compress.c', lib / 'lib/utils.c'],
                            ['-U__AVX2__', '-U__SSE2__', '-U__GNUC__'])
     specs['stbtt'] = (None, root / 'stb', [CASES / 'stbtt_impl.c'], [])
+    specs['delta'] = (None, root / 'sqlite', [CASES / 'ssa_sqldiff.c', CASES / 'ssa_rbu.c'], [])
+    work['delta-lit'] = ('delta', ['0', '1024'])
+    work['delta-copy'] = ('delta', ['1', '48'])
     writer = csv.writer(sys.stdout, lineterminator='\n')
     writer.writerow(['workload', 'level', 'round', 'mode', 'cpu_ms', 'wall_ms', 'rss_kib',
                      'text', 'spills', 'frames', 'objects', 'output', 'run', 'runtime_ms', 'oracle'])
@@ -130,7 +133,7 @@ def main():
             modes.append('prev')
     control = 'prev' if args.simd_previous else 'prior' if args.previous else 'cross'
     for project in projects:
-        repo = 'stb' if project == 'stbtt' else project
+        repo = {'stbtt': 'stb', 'delta': 'sqlite'}.get(project, project)
         source_pin(root / repo, repo)
         print(project, file=sys.stderr, flush=True)
         for level in ('-O2', '-O3'):
@@ -142,6 +145,10 @@ def main():
                     subprocess.run(['gcc', '-O2', '-I' + str(specs[project][1]), '-DB_' + project.upper(),
                                     '-c', CASES / 'ssa_reductions.c', '-o', driver], check=True)
                     support = [driver] + (['-lz'] if project == 'libdeflate' else [])
+                if project == 'delta':
+                    driver = Path(tmp) / 'driver.o'
+                    subprocess.run(['gcc', '-O2', '-c', CASES / 'ssa_delta.c', '-o', driver], check=True)
+                    support = [driver, '-lsqlite3']
                 oracle, _ = build(Path(tmp), 'gcc', 'gcc', level, specs[project], support=support)
                 for i in range(args.rounds):
                     arms = {}
