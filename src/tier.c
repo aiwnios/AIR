@@ -70,6 +70,7 @@ struct AirTierEntry {
   int vectorize_loops;          /* >= 0 enables counted-loop vectorization. */
   uint8_t vectorize_unroll;
   uint16_t vectorize_max_values;
+  int cross_ssa;                /* 0=default(T2+), 1=T1+, 2=T2+, 3=T3, <0=off */
   uint64_t *pgo_counters;       /* Live Tier-1 counters (freed at entry_free only). */
   unsigned pgo_nblocks;         /* Number of blocks matching te->pgo_counters. */
   unsigned *pgo_orig_map;       /* Optional T1->pre-unroll block index map. */
@@ -650,16 +651,45 @@ static size_t tier_emit_slowpath(AirTarget target, uint8_t *dst, size_t cap,
   }
 }
 
+/* Hoist AIR_TIER_CROSS_SSA once per process so tier promotions never repeat
+ * getenv(). Default (2) activates Cross-SSA at Tier-2+ (keeping Tier-1 cheap
+ * and preserving live-PGO counters into Tier-2). */
+static int tier_default_cross_ssa(void) {
+  static int cached = -99;
+  int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+  if (v == -99) {
+    v = 2; /* Tier-2+ default */
+    const char *e = getenv("AIR_TIER_CROSS_SSA");
+    if (e && *e) {
+      long p = strtol(e, NULL, 10);
+      if (p < 0) v = -1;
+      else if (p >= 1 && p <= 3) v = (int)p;
+      else if (p == 0) v = -1;
+    }
+    __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+  }
+  return v;
+}
+
+static int tier_want_cross_ssa(int cfg_val, unsigned tier) {
+  if (tier == 0) return 0;
+  int mode = cfg_val ? cfg_val : tier_default_cross_ssa();
+  return mode > 0 && (int)tier >= mode;
+}
+
 static int tier_codegen(AirTarget target, AirFunction *f, AirAllocation *alloc,
-                        AirMachineCode *code, AirRelocs *relocs, AirCompileError *error) {
+                        AirMachineCode *code, AirRelocs *relocs,
+                        AirCompileError *error, int use_cross) {
   switch (target) {
 #ifndef AIR_E2K_ONLY
   case AIR_TARGET_X64_SYSV:
-    return air_codegen_x64_sysv(f, alloc, code, relocs, error);
+    return use_cross ? air_codegen_x64_sysv_cross(f, alloc, code, relocs, error)
+                     : air_codegen_x64_sysv(f, alloc, code, relocs, error);
   case AIR_TARGET_X64_WIN64:
     return air_codegen_x64_win64(f, alloc, code, relocs, error);
   case AIR_TARGET_AARCH64:
-    return air_codegen_risc(0, f, alloc, code, relocs, error);
+    return use_cross ? air_codegen_risc_cross(f, alloc, code, relocs, error)
+                     : air_codegen_risc(0, f, alloc, code, relocs, error);
   case AIR_TARGET_RV64:
     return air_codegen_risc(1, f, alloc, code, relocs, error);
   case AIR_TARGET_S390X:
@@ -672,8 +702,8 @@ static int tier_codegen(AirTarget target, AirFunction *f, AirAllocation *alloc,
 
 static int tier_emit(const AirTierObserver *obs, unsigned tier, AirTarget target,
     AirFunction *f, AirAllocation *a, AirMachineCode *code, AirRelocs *relocs,
-    AirCompileError *error) {
-  if (!obs || !obs->begin) return tier_codegen(target,f,a,code,relocs,error);
+    AirCompileError *error, int use_cross) {
+  if (!obs || !obs->begin) return tier_codegen(target,f,a,code,relocs,error,use_cross);
   AirTierSinks sinks={0};
   obs->begin(obs->ctx,tier,&sinks);
   /* Only AIR-owned, exclusive snapshots reach this path. All callback fields
@@ -683,7 +713,7 @@ static int tier_emit(const AirTierObserver *obs, unsigned tier, AirTarget target
   extern int air_x64_emit_observed(AirTarget,AirFunction *,AirAllocation *,
       AirMachineCode *,AirRelocs *,AirCompileError *,AirX64LayoutObserver,void *);
   int ok=sinks.layout ? air_x64_emit_observed(target,f,a,code,relocs,error,sinks.layout,sinks.ctx)
-                      : tier_codegen(target,f,a,code,relocs,error);
+                      : tier_codegen(target,f,a,code,relocs,error,use_cross);
   f->x64_cfi=NULL; f->x64_cfi_context=NULL;
   f->x64_debug=NULL; f->x64_debug_context=NULL;
   return ok;
@@ -1345,7 +1375,8 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
       ok = air_schedule(opt_f, &alloc, te->target_arch, sm, &stats.sched);
   }
   if (ok && opt_f->ncalls) (void)air_mark_sibling_tail_calls(opt_f);
-  if (ok) ok = tier_emit(&te->observer,2,te->target_arch, opt_f, &alloc, &code, &relocs, NULL);
+  if (ok) ok = tier_emit(&te->observer,2,te->target_arch, opt_f, &alloc, &code, &relocs, NULL,
+                         tier_want_cross_ssa(te->cross_ssa, 2));
 
   void *published = NULL;
   void *raw_t2 = NULL;
@@ -1623,7 +1654,8 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
       ok = air_schedule(opt_f, &alloc, te->target_arch, sm, &stats.sched);
   }
   if (ok && opt_f->ncalls) (void)air_mark_sibling_tail_calls(opt_f);
-  if (ok) ok = tier_emit(&te->observer, 3, te->target_arch, opt_f, &alloc, &code, &relocs, NULL);
+  if (ok) ok = tier_emit(&te->observer, 3, te->target_arch, opt_f, &alloc, &code, &relocs, NULL,
+                         tier_want_cross_ssa(te->cross_ssa, 3));
 
   void *published = NULL;
   if (ok && code.bytes && code.size) {
@@ -1678,7 +1710,7 @@ void air_tier1_body_dispose(AirTier1Body *body) {
 }
 
 static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int sched_mode,
-                           AirFunction *snapshot, AirTier1Body *out) {
+                           int cross_ssa, AirFunction *snapshot, AirTier1Body *out) {
   AirFunction legalized = {0};
   int used_legalized = 0;
   AirAllocation alloc = {0};
@@ -1710,7 +1742,8 @@ static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int s
       ok = air_schedule(opt_f, &alloc, target, sm, &body.stats.sched);
   }
   if (ok && opt_f->ncalls) (void)air_mark_sibling_tail_calls(opt_f);
-  if (ok) ok = tier_emit(obs,1,target, opt_f, &alloc, &body.code, &body.relocs, NULL);
+  if (ok) ok = tier_emit(obs,1,target, opt_f, &alloc, &body.code, &body.relocs, NULL,
+                         tier_want_cross_ssa(cross_ssa, 1));
 
   air_release_allocation(&alloc);
   if (used_legalized) air_free_integer_copy(&legalized);
@@ -1725,7 +1758,7 @@ static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int s
 
 int air_tier1_prepare_body(AirTarget target, int sched_mode,
                            AirFunction *snapshot, AirTier1Body *out) {
-  return tier_prepare_body(NULL,target,sched_mode,snapshot,out);
+  return tier_prepare_body(NULL,target,sched_mode,0,snapshot,out);
 }
 
 /* Keep host-owned code publication, telemetry and failure recovery here.
@@ -1942,7 +1975,7 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
     inlined_calls = te->host.inline_fn(te->host.ctx, &f);
 
   if (ok) tier_slp_function(te, &f, &pre_stats, NULL, NULL);
-  if (ok) (void)tier_prepare_body(&te->observer, te->target_arch, te->t1_sched_mode, &f, &body);
+  if (ok) (void)tier_prepare_body(&te->observer, te->target_arch, te->t1_sched_mode, te->cross_ssa, &f, &body);
   body.stats.inlined_calls = inlined_calls;
   body.stats.slp_widenings += pre_stats.slp_widenings;
   body.stats.unrolled_loops += pre_stats.unrolled_loops;
@@ -2167,6 +2200,7 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
     te->vectorize_loops = cfg->vectorize_loops;
     te->vectorize_unroll = cfg->vectorize_unroll;
     te->vectorize_max_values = cfg->vectorize_max_values;
+    te->cross_ssa = cfg->cross_ssa;
     if (cfg->name) {
       size_t nlen = strlen(cfg->name) + 1u;
       te->name = (char *)tier_dup_mem(cfg->name, nlen);
@@ -2275,7 +2309,7 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
   /* Tier-0 stays the baseline: no SSA/mem2reg here. Scoped mem2reg runs only
    * on the T1/T2 promotion paths (tier_promote_t1_impl/tier_promote_t2_impl)
    * after inlining, where it is bounded and profitable. */
-  if (ok) ok = tier_emit(obs,0,target, opt_f, &alloc, &code, &relocs, error);
+  if (ok) ok = tier_emit(obs,0,target, opt_f, &alloc, &code, &relocs, error, 0);
 
   void *raw_t0 = NULL;
   void *t0_prefix = NULL;

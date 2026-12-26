@@ -379,4 +379,45 @@ int air_compile_x64_sysv_cross(AirFunction *f, AirMachineCode *out, AirRelocs *r
                                AirCompileError *error, AirCrossRequest *cross, int simd) {
   return x64_entry_impl(f, out, relocs, error, cross, simd);
 }
+
+/* Tiered-JIT Cross-SSA codegen on already-optimized/scheduled IR: colors
+ * private scalar machine-word/FP slots together with concrete 16/32/64B
+ * AIR_SVEC homes without re-running optimization or scheduling, falling back
+ * transparently to air_codegen_x64_sysv on any unsupported form. */
+int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode *out,
+                               AirRelocs *relocs, AirCompileError *error) {
+  if (f && f->nvars && f->nb >= 2 && f->nb <= 512 && f->nvars <= 256 &&
+      !f->x64_no_sse && !f->nasms && air_flow_safe(f)) {
+    for (unsigned i = 0; i < f->nv; ++i)
+      if (f->v[i].op == AIR_NOP)
+        f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+    int has_svec = 0;
+    for (unsigned i = 0; i < f->nvars; ++i)
+      if (f->vars[i].type == AIR_SVEC) { has_svec = 1; break; }
+    int simd = has_svec ? air_cross_vectors(f) : 0;
+    if (!has_svec || simd) {
+      AirCrossSource src_stack[64];
+      AirCrossSource *srcs = (f->nvars <= 64u)
+          ? src_stack
+          : (AirCrossSource *)calloc(f->nvars, sizeof *srcs);
+      if (srcs) {
+        if (f->nvars <= 64u) memset(srcs, 0, f->nvars * sizeof *srcs);
+        for (unsigned v = 0; v < f->nvars; ++v) {
+          AirType vt = f->vars[v].type;
+          if (vt == AIR_I64 || vt == AIR_U64 || vt == AIR_F64 || vt == AIR_BOOL) {
+            srcs[v] = (AirCrossSource){
+                .cir = v + 1u, .type = vt, .local = 1,
+                .bits = (vt == AIR_BOOL) ? 1u : 64u,
+                .is_unsigned = (vt == AIR_U64 || vt == AIR_BOOL) ? 1u : 0u};
+          }
+        }
+        AirCrossRequest req = {.source = srcs, .count = f->nvars, .allocate = 1};
+        int ok = x64_cross_try(f, &req, out, relocs, simd);
+        if (srcs != src_stack) free(srcs);
+        if (ok) return 1;
+      }
+    }
+  }
+  return air_codegen_x64_sysv(f, a, out, relocs, error);
+}
 #endif

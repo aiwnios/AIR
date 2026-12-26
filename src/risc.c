@@ -48,10 +48,12 @@ static int arm_cross_enabled(const char *key) {
  * the resulting SSA locations together, with block-local snapshots handled
  * by the ordinary temporaries and spill allocator. Keep the emitted baseline
  * and its relocations intact until the entire candidate has succeeded. */
-static void arm_cross_try(const AirFunction *f, const AirAllocation *base,
-                          AirMachineCode *out, AirRelocs *relocs) {
-  if (!f->is_aot || !f->nvars || f->nb < 2 || f->nb > 512 || f->nvars > 256 ||
-      !arm_cross_enabled("AIR_CROSS_SSA") || !arm_cross_enabled("AIR_CROSS_SSA_ALLOC"))
+static void arm_cross_try_mode(const AirFunction *f, const AirAllocation *base,
+                               AirMachineCode *out, AirRelocs *relocs, int force) {
+  if (!f->nvars || f->nb < 2 || f->nb > 512 || f->nvars > 256)
+    return;
+  if (!force && (!f->is_aot || !arm_cross_enabled("AIR_CROSS_SSA") ||
+                 !arm_cross_enabled("AIR_CROSS_SSA_ALLOC")))
     return;
   int simd = 0;
   for (unsigned i = 0; i < f->nvars; ++i) {
@@ -62,7 +64,7 @@ static void arm_cross_try(const AirFunction *f, const AirAllocation *base,
     } else if (v->type != AIR_U64 && v->type != AIR_I64 &&
                v->type != AIR_F64 && v->type != AIR_BOOL) return;
   }
-  if (simd && !arm_cross_enabled("AIR_CROSS_SSA_SIMD")) return;
+  if (simd && !force && !arm_cross_enabled("AIR_CROSS_SSA_SIMD")) return;
   for (unsigned i = 0; i < f->nv; ++i) {
     const AirValue *v = f->v + i;
     if (v->type == AIR_SVEC && (!simd || v->vec_bytes != 16)) return;
@@ -129,6 +131,18 @@ done:
   air_release_allocation(&a);
   air_cross_dispose(&l);
   air_cross_free(&x);
+}
+
+static void arm_cross_try(const AirFunction *f, const AirAllocation *base,
+                          AirMachineCode *out, AirRelocs *relocs) {
+  arm_cross_try_mode(f, base, out, relocs, 0);
+}
+
+int air_codegen_risc_cross(AirFunction *f, AirAllocation *a, AirMachineCode *out,
+                           AirRelocs *relocs, AirCompileError *error) {
+  int ok = air_codegen_risc(0, f, a, out, relocs, error);
+  if (ok) arm_cross_try_mode(f, a, out, relocs, 1);
+  return ok;
 }
 
 int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {

@@ -250,6 +250,13 @@ typedef struct {
   int vectorize_loops;
   uint8_t vectorize_unroll;      /* 0 = per-tier default (T1 2, T2 4 chunks). */
   uint16_t vectorize_max_values; /* 0 = per-tier default (T1 192, T2 1024 values). */
+  /* Cross-block SSA + typed SIMD residency inside tiered JIT (x64 SysV & AArch64):
+   *  0 = default (Tier-2+; override via AIR_TIER_CROSS_SSA=-1|1|2|3),
+   *  1 = Tier-1+ (all optimizing tiers),
+   *  2 = Tier-2+ only (keeps Tier-1 fast and preserves live-PGO into Tier-2),
+   *  3 = Tier-3 only,
+   * < 0 = disabled. */
+  int cross_ssa;
 } AirTierConfig;
 
 /* Frozen offsets of the ABI descriptors. Never move these: a caller built
@@ -302,7 +309,8 @@ void air_tier_host_init(AirTierHost *host);
   X(telemetry, AirTierTelemetry *) \
   X(vectorize_loops, int) \
   X(vectorize_unroll, uint8_t) \
-  X(vectorize_max_values, uint16_t)
+  X(vectorize_max_values, uint16_t) \
+  X(cross_ssa, int)
 
 #define AIR_TIER_HOST_FIELDS(X) \
   X(ctx, void *) \
