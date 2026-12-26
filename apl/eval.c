@@ -2403,6 +2403,24 @@ static AplStatus apl_assign_global(AplCtx *ctx, const char *name, const AplArray
   return apl_bind_array(ctx, name, val);
 }
 
+/* Plain and indexed assignment use the same local/global name rules. Bind
+ * retains its input on success; callers keep ownership of their expression. */
+static AplStatus bind_value(AplCtx *ctx, const AplNode *name, const AplArray *val) {
+  if (!ctx->dfn_depth || !strncmp(name->name, "⎕", 3))
+    return apl_assign_global(ctx, name->name, val);
+  AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+  unsigned i = 0;
+  while (i < fr->nlocals && (fr->locals[i].hash != name->name_hash ||
+                              strcmp(fr->locals[i].name, name->name))) ++i;
+  if (i == fr->nlocals) {
+    CHECK(i < APL_MAX_DFN_LOCALS, APL_ERR_LIMIT, "LIMIT ERROR: too many local variables in dfn");
+    ++fr->nlocals;
+  } else if (!fr->locals[i].is_lazy) apl_release(&fr->locals[i].val);
+  fr->locals[i] = (AplDfnLocal){name->name, name->name_hash, *val, NULL, 0, false};
+  apl_retain(&fr->locals[i].val);
+  return APL_OK;
+}
+
 AplStatus apl_eval_opt(AplCtx *ctx, const AplAst *ast, AplExprId id,
                        AplArray *out) {
   if (!id || id >= ast->len) return apl_eval_ref(ctx, ast, id, out);
@@ -2513,32 +2531,7 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
       *out = val;
       return APL_OK;
     }
-    if (ctx->dfn_depth > 0 && strncmp(n->name, "⎕", 3) != 0) {
-      /* Assignments inside dfns are strictly local to the active call frame. */
-      AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
-      for (uint8_t i = 0; i < fr->nlocals; ++i) {
-        if (fr->locals[i].hash == n->name_hash &&
-            strcmp(fr->locals[i].name, n->name) == 0) {
-          if (!fr->locals[i].is_lazy) apl_release(&fr->locals[i].val);
-          fr->locals[i].val = val;
-          fr->locals[i].is_lazy = false;
-          fr->locals[i].lazy_ast = NULL;
-          fr->locals[i].lazy_expr = 0;
-          apl_retain(&fr->locals[i].val);
-          *out = val;
-          return APL_OK;
-        }
-      }
-      if (fr->nlocals >= APL_MAX_DFN_LOCALS) {
-        apl_release(&val);
-        return apl_set_err(ctx, APL_ERR_LIMIT, "LIMIT ERROR: too many local variables in dfn");
-      }
-      fr->locals[fr->nlocals++] = (AplDfnLocal){n->name, n->name_hash, val, NULL, 0, false};
-      apl_retain(&val);
-      *out = val;
-      return APL_OK;
-    }
-    TRY_REL(apl_assign_global(ctx, n->name, &val), &val);
+    TRY_REL(bind_value(ctx, n, &val), &val);
     *out = val;
     return APL_OK;
   }
@@ -2587,17 +2580,26 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
     REL2(x, y);
     return st;
   }
-  case APL_N_INDEX_AXES: {
+  case APL_N_INDEX_SET: case APL_N_INDEX_AXES: {
+    /* Indexed assignment evaluates RHS first, then all subscripts (from
+     * right to left), then the named array. No binding changes before the
+     * detached replacement succeeds. The value of the expression is RHS. */
+    const bool replacing = n->kind == APL_N_INDEX_SET;
+    const AplNode *sel = replacing ? &ast->nodes[n->a] : n;
+    AplArray rhs = {0};
+    if (replacing) TRY(apl_eval_opt(ctx, ast, n->b, &rhs));
     AplExprId ids[APL_MAX_RANK];
     const AplArray *subs[APL_MAX_RANK] = {0};
-    AplArray values[APL_MAX_RANK] = {0}, y = {0};
+    AplArray values[APL_MAX_RANK] = {0};
     unsigned nsubs = 0;
-    for (AplExprId k = n->b; k; k = ast->nodes[k].b) {
-      if (nsubs >= APL_MAX_RANK || ast->nodes[k].kind != APL_N_SUBSCRIPT)
+    if (sel->kind == APL_N_INDEX) ids[nsubs++] = sel->b;
+    else for (AplExprId k = sel->b; k; k = ast->nodes[k].b) {
+      if (nsubs >= APL_MAX_RANK || ast->nodes[k].kind != APL_N_SUBSCRIPT) {
+        apl_release(&rhs);
         return apl_set_err(ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: invalid index list");
+      }
       ids[nsubs++] = ast->nodes[k].a;
     }
-    /* Evaluate all index expressions once, from right to left, before X. */
     AplStatus st = APL_OK;
     for (unsigned j = nsubs; j-- && st == APL_OK;) {
       if (ids[j]) {
@@ -2605,10 +2607,22 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
         if (st == APL_OK) subs[j] = &values[j];
       }
     }
-    if (st == APL_OK) st = apl_eval_opt(ctx, ast, n->a, &y);
-    if (st == APL_OK) st = apl_op_index_axes(ctx, &y, nsubs, subs, out);
+    AplArray y;
+    if (st == APL_OK && (st = apl_eval_opt(ctx, ast, sel->a, &y)) == APL_OK) {
+      if (!replacing) st = apl_op_index_axes(ctx, &y, nsubs, subs, out);
+      else {
+        AplArray updated;
+        st = apl_index_replace(ctx, &y, nsubs, subs, &rhs, &updated);
+        if (st == APL_OK) {
+          st = bind_value(ctx, &ast->nodes[sel->a], &updated);
+          apl_release(&updated);
+        }
+      }
+      apl_release(&y);
+    }
     for (unsigned j = 0; j < nsubs; ++j) if (subs[j]) apl_release(&values[j]);
-    apl_release(&y);
+    if (replacing && st == APL_OK) *out = rhs;
+    else apl_release(&rhs);
     return st;
   }
   case APL_N_INDEX: {
@@ -2870,6 +2884,7 @@ static AplStatus eval_single_stmt(AplCtx *ctx, const char *src, AplArray *out,
                   fact.overflows_i64 || fact.overflows_f64;
 
   ctx->quad_printed = false;
+  ctx->shy_result = rn->kind == APL_N_INDEX_SET;
   if (rn->kind == APL_N_ASSIGN && !(rn->flags & 1)) {
     AplArray val;
     bool handled = false;

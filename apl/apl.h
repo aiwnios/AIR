@@ -155,6 +155,7 @@ typedef enum {
   APL_N_STRAND,     /* general nested strand `(1 2) (3 4 5)` -> APL_BOX vector */
   APL_N_INDEX_AXES, /* X[s1;s2;...] with a linked list of axis selectors in b */
   APL_N_SUBSCRIPT,  /* a: optional selector (zero means full axis); b: next */
+  APL_N_INDEX_SET,  /* a: index expression on a named array; b: RHS */
 } AplNodeKind;
 
 typedef enum {
@@ -389,6 +390,7 @@ typedef struct AplCtx {
   bool use_idioms;       /* enable APLcart/Dyalog idiom rewrites (1 default) */
   bool force_jit;        /* bypass tiny-array threshold (for differential tests) */
   bool quad_printed;     /* true iff top-level `⎕←` already printed the statement result */
+  bool shy_result;       /* suppress implicit echo of a bare indexed assignment */
   uint64_t jit_min_elems;/* threshold above which JIT compiles (default 64) */
 
   AplStats stats;
@@ -539,6 +541,8 @@ AplStatus apl_op_index(AplCtx *ctx, const AplArray *y, const AplArray *idx,
                        AplArray *out);
 AplStatus apl_op_index_axes(AplCtx *ctx, const AplArray *y, unsigned n,
                             const AplArray *const *selectors, AplArray *out);
+AplStatus apl_index_replace(AplCtx *ctx, const AplArray *y, unsigned n,
+                            const AplArray *const *subs, const AplArray *rhs, AplArray *updated);
 AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,
                           int axis, AplArray *out);
 AplStatus apl_op_grade(AplCtx *ctx, const AplArray *y, bool descending,

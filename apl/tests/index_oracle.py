@@ -35,11 +35,11 @@ def main(exe):
                     sel = [rng.randrange(size) for _ in range(math.prod(cellshape))]
                     picks.append(sel); output_shape.extend(cellshape)
                     spec.append(array(cellshape,[v + origin for v in sel]))
-            out = []
+            out, positions = [], []
             for coord in itertools.product(*picks):
                 k = 0
                 for extent, c in zip(shape,coord): k = k * extent + c
-                out.append(source[k])
+                out.append(source[k]); positions.append(k)
             src = array(shape,source)
             if trial % 2:  # Negative final stride, keeping the oracle independent of view details.
                 src = '(⌽'+src+')'
@@ -47,6 +47,22 @@ def main(exe):
                     out[i] = v + shape[-1] - 1 - 2 * ((v-1) % shape[-1])
             script.append('⎕←('+src+'['+';'.join(spec)+'])≡'+array(output_shape,out))
             cases += 1
+            # Compare a transactional write with a detached row-major copy. Alternating
+            # cases select scalar extension or a replacement with the exact result shape.
+            if trial % 2:
+                before = [v + shape[-1]-1 - 2*((v-1)%shape[-1]) for v in source]
+            else: before = list(source)
+            after = list(before)
+            replacement = [rng.randrange(11, 99) for _ in out]
+            if trial % 3:
+                rhs = array(output_shape,replacement)
+            else:
+                scalar = rng.randrange(11,99); rhs = str(scalar)
+                replacement = [scalar]*len(positions)
+            for k,v in zip(positions,replacement): after[k] = v
+            script.extend(['X←'+src, 'Old←X', 'X['+';'.join(spec)+']←'+rhs,
+                           '⎕←X≡'+array(shape,after), '⎕←Old≡'+array(shape,before)])
+            cases += 2
     with tempfile.NamedTemporaryFile(mode='w',suffix='.apl') as f:
         f.write('\n'.join(script)+'\n'); f.flush()
         for args in (['--ref'],['--force-jit'],['--force-jit','--strict-fp']):
@@ -56,6 +72,19 @@ def main(exe):
                 bad=next((i for i,v in enumerate(lines) if v!='1'),len(lines))
                 raise AssertionError((args,bad,[x for x in script if x.startswith('⎕←')][bad:bad+1],lines[bad:bad+1]))
             print('simple index:',args,cases,'exact shape/value cases PASS')
+
+    # The outer expression is shy, but can be used or explicitly printed.
+    # The observable trace also catches speculative duplicate evaluation.
+    for args in (['--ref'], ['--force-jit'], ['--force-jit','--no-idioms']):
+        for expr, want in [
+            ('M←2 2⍴0 ⋄ M[2;1]←8',''),
+            ('M←2 2⍴0 ⋄ 3+M[2;1]←8','11'),
+            ('M←2 2⍴0 ⋄ ⎕←M[2;1]←8','8'),
+            ('M←2 2⍴0 ⋄ M[(⎕←2);(⎕←1)]←⎕←7 ⋄ ⎕←M','7\n1\n2\n0 0\n7 0'),
+        ]:
+            got=subprocess.run([exe,*args,'-e',expr],capture_output=True,text=True,check=True)
+            assert got.stdout.strip()==want,(args,expr,got.stdout,want)
+    print('indexed assignment: CLI echo and once-only side effects PASS')
 
 
 if __name__ == '__main__':

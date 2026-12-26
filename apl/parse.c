@@ -884,6 +884,24 @@ static AplStatus parse_segment_inner(Parser *P, TokKind stop_tok, ParseItem *out
       return apl_set_err(P->ctx, APL_ERR_LIMIT, "SYNTAX ERROR: expression too long");
     AplStatus st = parse_atom(P, &items[nitems++]);
     if (st != APL_OK) return st;
+    if (P->pos < P->len && P->toks[P->pos].kind == TOK_ASSIGN) {
+      AplExprId lhs = items[nitems - 1].id;
+      const AplNode *sub = &P->ast->nodes[lhs];
+      if ((sub->kind != APL_N_INDEX && sub->kind != APL_N_INDEX_AXES) ||
+          P->ast->nodes[sub->a].kind != APL_N_VAR ||
+          !strncmp(P->ast->nodes[sub->a].name, "⎕", 3))
+        return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: indexed assignment requires a named array");
+      ++P->pos;
+      ParseItem rhs;
+      st = parse_segment(P, stop_tok, &rhs);
+      if (st != APL_OK) return st;
+      if (rhs.cls != ITEM_VAL)
+        return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: indexed assignment requires an array value");
+      AplExprId set = ast_add(P->ast, (AplNode){.kind = APL_N_INDEX_SET, .a = lhs, .b = rhs.id});
+      if (!set) return apl_set_err(P->ctx, APL_ERR_OOM, "WS FULL: indexed assignment");
+      items[nitems - 1] = (ParseItem){ITEM_VAL, set};
+      break;
+    }
   }
 
   if (nitems == 0)

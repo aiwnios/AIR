@@ -1863,6 +1863,65 @@ AplStatus apl_op_index(AplCtx *ctx, const AplArray *y, const AplArray *idx, AplA
   return APL_OK;
 }
 
+/* Replace one already-initialized element in a detached array. Managed
+ * slots are released before overwriting (including repeated indices). */
+static AplStatus index_write(AplCtx *ctx, AplArray *dst, uint64_t di,
+                             const AplArray *src, int64_t off) {
+  if (dst->elem == APL_BIG) { apl_big_release(PTR_BIG(dst)[di]); PTR_BIG(dst)[di] = NULL; }
+  else if (dst->elem == APL_BIGF) { apl_bigf_release(PTR_BIGF(dst)[di]); PTR_BIGF(dst)[di] = NULL; }
+  else if (dst->elem == APL_BOX) apl_release(&PTR_BOX(dst)[di]);
+  TRY(write_converted_elem(ctx, dst, di, src, off));
+  CHECK((dst->elem != APL_BIG || PTR_BIG(dst)[di]) &&
+        (dst->elem != APL_BIGF || PTR_BIGF(dst)[di]), APL_ERR_OOM, "WS FULL: number conversion");
+  return APL_OK;
+}
+
+AplStatus apl_index_replace(AplCtx *ctx, const AplArray *y, unsigned n,
+                            const AplArray *const *subs, const AplArray *rhs, AplArray *out) {
+  bool choose = n == 1 && subs[0] && subs[0]->elem == APL_BOX;
+  AplIndexPlan p = {0};
+  if (choose) {
+    const AplArray *idx = subs[0]; p.rank = idx->rank;
+    memcpy(p.ext, idx->extent, sizeof p.ext);
+    DO(idx->count, { int64_t off; TRY(choose_offset(ctx, y, &AT_BOX(idx, APL_OFF(idx, i)), &off)); });
+  } else {
+    TRY(index_plan(ctx, y, n, subs, &p));
+  }
+  bool scalar = rhs->rank == 0 || (rhs->rank == 1 && rhs->count == 1);
+  if (!scalar) {
+    CHECK_RANK(rhs->rank == p.rank, "RANK ERROR: replacement rank must match selection");
+    for (unsigned i = 0; i < p.rank; ++i)
+      CHECK_LENGTH(rhs->extent[i] == p.ext[i], "LENGTH ERROR: replacement shape must match selection");
+  }
+  uint64_t count = 1;
+  for (unsigned i = 0; i < p.rank; ++i) {
+    if (!p.ext[i]) { count = 0; break; }
+    CHECK(count <= UINT64_MAX / p.ext[i], APL_ERR_LIMIT, "WS FULL: indexed replacement too large");
+    count *= p.ext[i];
+  }
+  if (!count) { *out = *y; apl_retain(out); return APL_OK; }
+  uint8_t elem = catenate_elem(y->elem, rhs->elem);
+  TRY(apl_alloc(ctx, elem, y->rank, y->extent, out));
+  if (elem == APL_BIT) memset(out->owner->data, 0, apl_buf_bytes(elem, out->count));
+  DO(y->count, {
+    AplStatus st = index_write(ctx, out, i, y, APL_OFF(y, i));
+    if (st != APL_OK) { apl_release(out); return st; }
+  });
+  DO(count, {
+    int64_t off;
+    if (choose) {
+      const AplArray *idx = subs[0];
+      AplStatus st = choose_offset(ctx, out, &AT_BOX(idx, APL_OFF(idx, i)), &off);
+      if (st != APL_OK) { apl_release(out); return st; }
+    } else off = index_offset(ctx, out, &p, subs, i);
+    uint64_t di = (uint64_t)off / apl_elem_size(elem);
+    AplStatus st = index_write(ctx, out, di, rhs, scalar ? rhs->origin : APL_OFF(rhs, i));
+    if (st != APL_OK) { apl_release(out); return st; }
+  });
+  apl_update_i64_range(out);
+  return APL_OK;
+}
+
 AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,
                           int axis, AplArray *out) {
   CHECK_RANK(mask->rank <= 1, "RANK ERROR: replicate mask must be scalar or vector");

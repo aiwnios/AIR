@@ -227,7 +227,7 @@ static int run_line(AplCtx *ctx, const char *line, bool print_result) {
     return 1;
   }
   if (has_val) {
-    if (print_result && !ctx->quad_printed) apl_print(stdout, &res);
+    if (print_result && !ctx->quad_printed && !ctx->shy_result) apl_print(stdout, &res);
     apl_release(&res);
   }
   return 0;
