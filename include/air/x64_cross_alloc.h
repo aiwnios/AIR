@@ -4,6 +4,7 @@
 #pragma once
 #include "block_cross_ssa.h"
 #include "x64_layout.h"
+#include "x64_region_freq.h"
 
 /* Different views of one SIMD register interfere in a single class,
  * but only equal views can share a handle, spill slot or phi move. */
@@ -124,7 +125,8 @@ static int x64_cross_uses(X64CrossRanges *r, AirCross *x) {
 /* One backward walk per definition, stopped at the defining block.
  * Reaching a previously seen block only extends its existing segment.
  * No live-in bitsets or independent CFG construction are needed. */
-static int x64_cross_range(X64CrossRanges *r, AirCross *x, unsigned id, unsigned *capacity) {
+static int x64_cross_range(X64CrossRanges *r, AirCross *x, unsigned id, unsigned *capacity,
+                           const X64RegionFreq *rf) {
   X64GGraph *gr = &r->gr;
   AirFlow *g = &x->graph;
   const AirCrossValue *d = x->value + id;
@@ -137,6 +139,10 @@ static int x64_cross_range(X64CrossRanges *r, AirCross *x, unsigned id, unsigned
   X64GNode *v = gr->g.n + node;
   v->id = id;
   unsigned n = 0;
+  if (rf && x->f->block_counts && d->block < rf->nb) {
+    uint64_t dw = (uint64_t)(x64_rf_block_freq(rf, d->block) * 64.0f + 0.5f);
+    v->cost += dw ? dw : 1u;
+  }
   for (unsigned j = r->first[id]; j; j = r->uses[j].next) {
     unsigned b = r->uses[j].block;
     if (r->stamp[b] != id) {
@@ -146,7 +152,12 @@ static int x64_cross_range(X64CrossRanges *r, AirCross *x, unsigned id, unsigned
     }
     if (r->end[b] < r->uses[j].end)
       r->end[b] = r->uses[j].end;
-    v->cost += g->cyclic[b] ? 8 : 1;
+    if (rf && x->f->block_counts && b < rf->nb) {
+      uint64_t uw = (uint64_t)(x64_rf_block_freq(rf, b) * 64.0f + 0.5f);
+      v->cost += uw ? uw : 1u;
+    } else {
+      v->cost += g->cyclic[b] ? 8 : 1;
+    }
     /* Single-exit predecessors can pass a local operand directly if
      * contraction fails. Only remote reads demand a persistent copy. */
     if (!air_cross_local_input(x, b, id))
@@ -321,16 +332,16 @@ done:
  * Do not change phi-edge reads, merge homes, add a saved register, or borrow
  * across an irreducible/multi-entry loop. The original memory home is never
  * overwritten by the loan. */
-static void x64_cross_loop_loan(X64CrossRanges *r, AirCross *x, AirCrossLower *l) {
+static int x64_cross_loop_loan(X64CrossRanges *r, AirCross *x, AirCrossLower *l) {
   const AirFunction *f = x->f;
-  if (!air_native_cross_enabled(f,AIR_OPT_FEATURE_CROSS_LOOP_LOANS,"AIR_CROSS_SSA_LOOP_LOANS")) return;
+  if (!air_native_cross_enabled(f,AIR_OPT_FEATURE_CROSS_LOOP_LOANS,"AIR_CROSS_SSA_LOOP_LOANS")) return 1;
   AirFlow *g = &x->graph;
   X64GGraph *gr = &r->gr;
   unsigned n = g->n, size = x->max_id + 1;
-  if (n > 512 || !n || !l->borders || f->nv > 32768) return;
+  if (n > 512 || !n || !l->borders || f->nv > 32768) return 1;
   unsigned *busy = calloc(n, sizeof *busy);
   uint8_t *flags = calloc((size_t)2*n + (size_t)size, 1);
-  if (!busy || !flags) { free(busy); free(flags); return; }
+  if (!busy || !flags) { free(busy); free(flags); return 0; }
   uint8_t *member = flags, *best = flags + n, *at_pre = best + n;
   unsigned b = 0, colors = 0, best_score = 0, best_id = 0, best_home = 0, best_pre = 0;
   /* Index existing handles once; selecting a typed color must not rescan
@@ -437,6 +448,834 @@ static void x64_cross_loop_loan(X64CrossRanges *r, AirCross *x, AirCrossLower *l
     }
   }
   free(busy); free(flags);
+  return 1;
+}
+
+/* Append or reuse a typed physical location handle in AirCrossLower. */
+static unsigned x64_cross_add_loc(AirCrossLower *l, unsigned *loc_cap,
+                                  AirType type, uint8_t bytes, int reg) {
+  if (reg >= 0) {
+    for (unsigned j = 0; j < l->nlocations; ++j)
+      if (l->regs[j] == reg && l->locations[j].type == type &&
+          l->locations[j].vec_bytes == bytes)
+        return j + 1u;
+  }
+  if (l->nlocations >= *loc_cap) {
+    unsigned nc = *loc_cap ? *loc_cap * 2u : 16u;
+    if (nc <= l->nlocations) nc = l->nlocations + 16u;
+    int *nr = (int *)realloc(l->regs, (size_t)nc * sizeof *nr);
+    if (!nr) return 0;
+    l->regs = nr;
+    AirVar *nl = (AirVar *)realloc(l->locations, (size_t)nc * sizeof *nl);
+    if (!nl) return 0;
+    l->locations = nl;
+    *loc_cap = nc;
+  }
+  l->locations[l->nlocations] = (AirVar){.type = type, .vec_bytes = bytes};
+  l->regs[l->nlocations] = reg;
+  return ++l->nlocations;
+}
+
+static int x64_cross_push_split(AirCrossLower *l, AirCrossRegionSplit sp) {
+  if (l->nsplits == l->split_cap) {
+    unsigned nc = l->split_cap ? l->split_cap * 2u : 8u;
+    AirCrossRegionSplit *p = (AirCrossRegionSplit *)realloc(l->splits, (size_t)nc * sizeof *p);
+    if (!p) return 0;
+    l->splits = p;
+    l->split_cap = nc;
+  }
+  l->split_of[sp.id] = (int)l->nsplits;
+  l->splits[l->nsplits++] = sp;
+  return 1;
+}
+
+/* Estimate peak simultaneously live block-local integer values in block b,
+ * used to ensure caller-saved regional borrows never starve local temps. */
+static unsigned x64_cross_block_local_pressure(const AirFunction *f, unsigned b) {
+  const AirBlock *bb = &f->block[b];
+  unsigned len = bb->end - bb->start;
+  if (len <= 2u) return len;
+  if (len > 512u) return 6u; /* conservative fallback for huge blocks */
+  unsigned last_use[512];
+  memset(last_use, 0, len * sizeof(unsigned));
+  for (unsigned i = bb->start; i < bb->end; ++i) {
+    const AirValue *v = &f->v[i];
+    int ar = air_arity(v->op);
+    for (int k = 0; k < ar && k < 3; ++k) {
+      unsigned op = k == 0 ? v->a : k == 1 ? v->b : v->c;
+      if (op >= bb->start && op < i) last_use[op - bb->start] = i;
+    }
+    if (v->op == AIR_CALL && v->aux >= 0 && (unsigned)v->aux < f->ncalls) {
+      const AirCall *c = &f->calls[(unsigned)v->aux];
+      if (!c->is_short && v->a >= bb->start && v->a < i) last_use[v->a - bb->start] = i;
+      for (unsigned j = 0; j < c->nargs; ++j) {
+        unsigned av = f->call_args[c->arg_start + j].val;
+        if (av >= bb->start && av < i) last_use[av - bb->start] = i;
+      }
+    }
+  }
+  if (air_exit_has_value(bb->exit) && bb->result >= bb->start && bb->result < bb->end)
+    last_use[bb->result - bb->start] = bb->end;
+  unsigned peak = 0, cur = 0;
+  for (unsigned i = bb->start; i < bb->end; ++i) {
+    for (unsigned j = bb->start; j < i; ++j)
+      if (last_use[j - bb->start] == i) { if (cur) cur--; }
+    const AirValue *v = &f->v[i];
+    if (last_use[i - bb->start] > i && !air_is_xmm_type(v->type) &&
+        v->op != AIR_IMM && v->op != AIR_NOP && v->op != AIR_VSET &&
+        v->op != AIR_STORE && v->op != AIR_FRAME_ADDR) {
+      cur++;
+      if (cur > peak) peak = cur;
+    }
+  }
+  return peak;
+}
+
+typedef struct {
+  unsigned id;
+  float weight;
+} X64CrossSpillCand;
+
+static int x64_cross_cand_cmp(const void *pa, const void *pb) {
+  const X64CrossSpillCand *a = (const X64CrossSpillCand *)pa;
+  const X64CrossSpillCand *b = (const X64CrossSpillCand *)pb;
+  if (a->weight != b->weight) return a->weight > b->weight ? -1 : 1;
+  return a->id < b->id ? -1 : (a->id > b->id ? 1 : 0);
+}
+
+/* Profile-weighted regional live-range splitting and spill eviction, inspired
+ * by FTLC's funcalloc.h. Extends loop loans to general hot CFG regions:
+ *   - Natural loops (single- or multi-entry, and loops with cold call/conflict
+ *     sub-regions punched out).
+ *   - General hot sub-CFGs grown from hot use/def blocks with greedy min-cut
+ *     boundary refinement.
+ *   - Caller-saved GPRs and XMM8..13 inside proven call-free hot regions.
+ *   - Regional spill eviction: evicting or splitting a cold occupant out of a
+ *     hot region when net weighted dynamic spill traffic strictly decreases.
+ *   - Strict cost/traffic acceptance gate rejecting disproportionate plans. */
+static void x64_cross_regional_split(X64CrossRanges *r, AirCross *x, AirCrossLower *l,
+                                     const X64RegionFreq *rf, const X64AbiView *abi) {
+  const AirFunction *f = x->f;
+  if (!rf || !rf->freq || !l->borders) return;
+  if (!air_native_cross_enabled(f, AIR_OPT_FEATURE_REGIONAL_SPLIT, "AIR_REGIONAL_SPLIT"))
+    return;
+  AirFlow *g = &x->graph;
+  X64GGraph *gr = &r->gr;
+  unsigned n = g->n, size = x->max_id + 1u, edges = g->off[n];
+  if (n < 2u || n > 4096u || f->nv > 65536u || !gr->nsegs) return;
+  /* Guard against Win64 or explicit ABI profiles. */
+  if (abi->explicit_profile) return;
+
+  /* Compute incoming argument masks and callee-saved mask matching x64_layout.h. */
+  static const int sysv_arg_gprs[6] = {7, 6, 2, 1, 8, 9};
+  unsigned incoming_gpr = 0, incoming_xmm = 0;
+  unsigned gi = 0, xi = 0;
+  for (unsigned p = 0; p < f->argc; ++p) {
+    if (f->param_f64 && f->param_f64[p]) {
+      if (xi < 8u) incoming_xmm |= 1u << xi;
+      xi++;
+    } else {
+      if (gi < 6u) incoming_gpr |= 1u << (unsigned)sysv_arg_gprs[gi];
+      gi++;
+    }
+  }
+  unsigned cs_gpr_mask = 0;
+  for (unsigned i = 0; i < abi->n_callee_gprs; ++i)
+    cs_gpr_mask |= 1u << abi->callee_gprs[i];
+
+  /* Available caller-saved GPRs in call-free hot regions (excluding incoming args
+   * and scratch rax/r10/r11). Cap to r8/r9 first so rdi/rsi/rdx/rcx stay free
+   * for local temporaries, shifts, divs and call staging. */
+  static const int vol_order[4] = {8, 9, 2, 1};
+  int vol_gprs[4];
+  unsigned n_vol_gprs = 0;
+  unsigned base_local_gprs = 6;
+  for (unsigned i = 0; i < 4u; ++i) {
+    int rr = vol_order[i];
+    if (!(incoming_gpr & (1u << (unsigned)rr)))
+      vol_gprs[n_vol_gprs++] = rr;
+  }
+
+  unsigned used_cs_mask = 0;
+  for (unsigned j = 0; j < l->nlocations; ++j) {
+    int rr = l->regs[j];
+    if (rr >= 0 && !air_is_xmm_type(l->locations[j].type) &&
+        (cs_gpr_mask & (1u << (unsigned)rr)))
+      used_cs_mask |= 1u << (unsigned)rr;
+  }
+
+  /* Build per-block register ownership table and per-value live block CSR. */
+  int *owner = (int *)calloc((size_t)n * 32u, sizeof *owner);
+  unsigned *seg_off = (unsigned *)calloc((size_t)size + 1u, sizeof *seg_off);
+  unsigned *seg_blk = (unsigned *)malloc((size_t)gr->nsegs * sizeof *seg_blk);
+  uint8_t *local_pres = (uint8_t *)calloc(n, 1);
+  uint8_t *vol_used = (uint8_t *)calloc(n, 1);
+  uint8_t *edge_has_phi = (uint8_t *)calloc(edges ? edges : 1u, 1);
+  float *val_phi_w = (float *)calloc(size, sizeof(float));
+  float *val_use_tot = (float *)calloc(size, sizeof(float));
+  uint8_t *live_mark = (uint8_t *)calloc((size_t)5u * n, 1);
+  int *split_of = (int *)malloc((size_t)size * sizeof *split_of);
+  X64CrossSpillCand *cands = (X64CrossSpillCand *)malloc((size_t)size * sizeof *cands);
+  if (!owner || !seg_off || !seg_blk || !local_pres || !vol_used ||
+      !edge_has_phi || !val_phi_w || !val_use_tot || !live_mark || !split_of || !cands) {
+    free(owner); free(seg_off); free(seg_blk); free(local_pres); free(vol_used);
+    free(edge_has_phi); free(val_phi_w); free(val_use_tot); free(live_mark);
+    free(split_of); free(cands);
+    return;
+  }
+  for (unsigned i = 0; i < size; ++i) split_of[i] = -1;
+  uint8_t *cand_R = live_mark + n;
+  uint8_t *best_R = cand_R + n;
+  uint8_t *val_live = best_R + n;
+  uint8_t *tmp_R = val_live + n;
+
+  /* Map each segment to its block and build CSR + owner[]. */
+  {
+    unsigned b = 0;
+    for (unsigned i = 0; i < gr->nsegs; ++i) {
+      X64GSeg seg = gr->segs[i];
+      while (b + 1u < n && seg.start >= f->block[b + 1u].start + 2u * (b + 1u)) ++b;
+      unsigned id = gr->g.n[seg.node].id;
+      if (id < size) seg_off[id + 1u]++;
+      X64GNode *root = gr->g.n + x64g_root(&gr->g, seg.node);
+      if (root->color >= 0) {
+        unsigned pr = (unsigned)root->color + 16u * root->cls;
+        int *slot = &owner[(size_t)b * 32u + pr];
+        if (*slot == 0) *slot = (int)id;
+        else if (*slot != (int)id) *slot = -1;
+      }
+    }
+    for (unsigned id = 1; id <= size; ++id) seg_off[id] += seg_off[id - 1u];
+    unsigned *fill = (unsigned *)malloc((size_t)size * sizeof *fill);
+    if (!fill) {
+      free(owner); free(seg_off); free(seg_blk); free(local_pres); free(vol_used);
+      free(edge_has_phi); free(val_phi_w); free(val_use_tot); free(live_mark);
+      free(split_of); free(cands);
+      return;
+    }
+    memcpy(fill, seg_off, (size_t)size * sizeof *fill);
+    b = 0;
+    for (unsigned i = 0; i < gr->nsegs; ++i) {
+      X64GSeg seg = gr->segs[i];
+      while (b + 1u < n && seg.start >= f->block[b + 1u].start + 2u * (b + 1u)) ++b;
+      unsigned id = gr->g.n[seg.node].id;
+      if (id < size) seg_blk[fill[id]++] = b;
+    }
+    free(fill);
+  }
+  /* Lock registers already claimed by x64_cross_loop_loan. */
+  if (l->loan_id && l->loan_home && l->loan_members) {
+    int lr = l->regs[l->loan_home - 1u];
+    if (lr >= 0 && lr < 16) {
+      owner[(size_t)l->loan_pre * 32u + (unsigned)lr] = -1;
+      for (unsigned b = 0; b < n; ++b)
+        if (l->loan_members[b]) owner[(size_t)b * 32u + (unsigned)lr] = -1;
+    }
+  }
+  for (unsigned b = 0; b < n; ++b)
+    local_pres[b] = (uint8_t)x64_cross_block_local_pressure(f, b);
+
+  /* Record existing phi copy edges and phi copy weights per value. */
+  for (unsigned p = 1; p <= x->np; ++p) {
+    const AirCrossPhi *phi = x->phi + p;
+    if (x->value[phi->id].root != phi->id) continue;
+    for (unsigned j = 0; j < phi->count; ++j) {
+      const AirCrossInput *in = x->input + phi->first + j;
+      float ef = x64_region_edge_freq(f, g, rf, in->pred, phi->block);
+      if (air_cross_move(x, phi, in)) edge_has_phi[in->edge] = 1;
+      else if (!in->lhs && in->value != phi->id && in->value < size && phi->id < size) {
+        /* Coalesced phi edge: evicting either endpoint would uncoalesce it. */
+        val_phi_w[phi->id] += ef;
+        val_phi_w[in->value] += ef;
+      }
+    }
+  }
+
+  /* Precompute natural loops (up to 64 loops) for loop-region & cold-hole candidates. */
+  enum { MAX_LOOPS = 64 };
+  unsigned loop_hdr[MAX_LOOPS], loop_off[MAX_LOOPS + 1];
+  unsigned *loop_mem = NULL;
+  unsigned nloops = 0, loop_cap = 0, loop_used = 0;
+  unsigned loop_budget = 8u * (n + edges + 32u);
+  loop_off[0] = 0;
+  for (unsigned h = 1; h < n && nloops < MAX_LOOPS && loop_budget; ++h) {
+    if (!rf->header[h]) continue;
+    unsigned count = 0;
+    AirBlockId pre = AIR_FLOW_NONE;
+    if (!air_flow_loop(g, h, &loop_budget, &count, &pre) || count > 512u) continue;
+    if (loop_used + count > loop_cap) {
+      unsigned nc = loop_cap ? loop_cap * 2u : 256u;
+      while (nc < loop_used + count) nc *= 2u;
+      unsigned *nm = (unsigned *)realloc(loop_mem, (size_t)nc * sizeof *nm);
+      if (!nm) break;
+      loop_mem = nm;
+      loop_cap = nc;
+    }
+    loop_hdr[nloops] = h;
+    for (unsigned k = 0; k < count; ++k) loop_mem[loop_used++] = g->queue[k];
+    loop_off[++nloops] = loop_used;
+  }
+
+  /* Score every cross-SSA value's dynamic access traffic and collect spilled candidates. */
+  unsigned ncands = 0;
+  double baseline_spill_traffic = 0.0;
+  for (unsigned id = 1; id < size; ++id) {
+    const AirCrossValue *d = x->value + id;
+    if (d->root != id || !d->home || d->home > l->nlocations) continue;
+    if (seg_off[id] == seg_off[id + 1u]) continue;
+    float w = d->block < n ? x64_rf_block_freq(rf, d->block) : 0.0f;
+    for (unsigned j = r->first[id]; j; j = r->uses[j].next)
+      w += x64_rf_block_freq(rf, r->uses[j].block);
+    val_use_tot[id] = w;
+    if (l->regs[d->home - 1u] >= 0) continue;
+    baseline_spill_traffic += (double)w;
+    if (id == l->loan_id || d->bytes) continue;
+    if (!air_int_width(d->type) && d->type != AIR_BOOL && d->type != AIR_F64) continue;
+    if (w > 0.25f) cands[ncands++] = (X64CrossSpillCand){id, w};
+  }
+  if (!ncands) {
+    free(loop_mem);
+    free(owner); free(seg_off); free(seg_blk); free(local_pres); free(vol_used);
+    free(edge_has_phi); free(val_phi_w); free(val_use_tot); free(live_mark);
+    free(split_of); free(cands);
+    return;
+  }
+  qsort(cands, ncands, sizeof *cands, x64_cross_cand_cmp);
+
+  /* Precompute per-block loop membership and fast scratch for cold punching. */
+  uint32_t *blk_stamp = (uint32_t *)calloc(n, sizeof *blk_stamp);
+  uint32_t *loop_has_v = (uint32_t *)calloc(nloops ? nloops : 1u, sizeof *loop_has_v);
+  unsigned *dom_work = (unsigned *)malloc((size_t)n * sizeof *dom_work);
+  if (!blk_stamp || !loop_has_v || !dom_work) {
+    free(blk_stamp); free(loop_has_v); free(dom_work);
+    free(loop_mem);
+    free(owner); free(seg_off); free(seg_blk); free(local_pres); free(vol_used);
+    free(edge_has_phi); free(val_phi_w); free(val_use_tot); free(live_mark);
+    free(split_of); free(cands);
+    return;
+  }
+  uint32_t stamp_gen = 0;
+
+  /* Helper state for location growth and overall acceptance accounting. */
+  unsigned loc_cap = l->nlocations;
+  l->split_of = split_of;
+  l->weighted_spill_before = baseline_spill_traffic;
+  l->weighted_spill_after = baseline_spill_traffic;
+  unsigned total_new_splits = 0;
+  enum { MAX_REGION_SPLITS = 16, MAX_TOTAL_NEW_EDGES = 16, MAX_VICTIMS = 2, MAX_CAND_EVAL = 24 };
+  unsigned budget = 16u * (f->nv + n + edges + 64u);
+  unsigned eval_limit = ncands < MAX_CAND_EVAL ? ncands : MAX_CAND_EVAL;
+
+  for (unsigned ci = 0; ci < eval_limit && l->nsplits < MAX_REGION_SPLITS &&
+       total_new_splits < MAX_TOTAL_NEW_EDGES && budget; ++ci) {
+    unsigned v = cands[ci].id;
+    if (l->split_of[v] >= 0) continue;
+    const AirCrossValue *dv = x->value + v;
+    unsigned cls = !!air_is_xmm_type(dv->type);
+    unsigned s0 = seg_off[v], s1 = seg_off[v + 1u];
+    if (s1 - s0 < 2u || !air_flow_charge(&budget, s1 - s0 + 8u)) continue;
+
+    /* Mark live blocks of v and which blocks actually use/define v. */
+    memset(val_live, 0, n);
+    for (unsigned si = s0; si < s1; ++si) val_live[seg_blk[si]] = 1;
+    ++stamp_gen;
+    if (dv->block < n) blk_stamp[dv->block] = stamp_gen;
+    for (unsigned j = r->first[v]; j; j = r->uses[j].next)
+      blk_stamp[r->uses[j].block] = stamp_gen;
+    /* Pre-filter loops that actually contain at least one use or def of v. */
+    unsigned v_loops[MAX_LOOPS], nv_loops = 0;
+    for (unsigned li = 0; li < nloops; ++li) {
+      unsigned lo = loop_off[li], hi = loop_off[li + 1u];
+      for (unsigned k = lo; k < hi; ++k) {
+        unsigned b = loop_mem[k];
+        if (val_live[b] && blk_stamp[b] == stamp_gen) {
+          v_loops[nv_loops++] = li;
+          break;
+        }
+      }
+    }
+
+    /* Assemble candidate physical registers for this value's class. */
+    int reg_cands[16];
+    unsigned n_reg_cands = 0;
+    if (!cls) {
+      for (unsigned i = 0; i < (unsigned)gr->gnpal; ++i)
+        reg_cands[n_reg_cands++] = gr->gpal[i];
+      for (unsigned i = 0; i < n_vol_gprs; ++i)
+        reg_cands[n_reg_cands++] = vol_gprs[i];
+    } else {
+      for (unsigned i = 0; i < (unsigned)gr->xnpal; ++i) {
+        int xr = gr->xpal[i];
+        if (!(incoming_xmm & (1u << (unsigned)xr)))
+          reg_cands[n_reg_cands++] = xr;
+      }
+    }
+
+    float best_net = 0.0f, best_saved = 0.0f, best_cost = 0.0f;
+    int best_reg = -1;
+    uint8_t best_sad = 0;
+    unsigned best_new_splits = 0;
+    unsigned best_nvictims = 0;
+    unsigned best_victims[MAX_VICTIMS] = {0};
+    uint8_t best_vfull[MAX_VICTIMS] = {0};
+    uint8_t best_vsad[MAX_VICTIMS] = {0};
+
+    for (unsigned ri = 0; ri < n_reg_cands && budget; ++ri) {
+      int reg = reg_cands[ri];
+      unsigned pr = (unsigned)reg + 16u * cls;
+      int is_cs = !cls && ((cs_gpr_mask & (1u << (unsigned)reg)) != 0);
+      float prologue_cost = (is_cs && !(used_cs_mask & (1u << (unsigned)reg))) ? 4.0f : 0.0f;
+
+      /* Evaluate candidate region cand_R[] for (v, reg). */
+      /* We test: (a) natural loops touching v + cold-hole-punched loops,
+       * (b) all legal free blocks of v (cold-conflict / call-hole splitting),
+       * and (c) hot-seed region with greedy boundary refinement. */
+      unsigned ntrials = 2u + 2u * nv_loops;
+      for (unsigned tr = 0; tr < ntrials && budget; ++tr) {
+        /* Clear only v's live blocks in cand_R instead of full O(n) memset. */
+        for (unsigned si = s0; si < s1; ++si) cand_R[seg_blk[si]] = 0;
+        unsigned rcount = 0;
+        if (tr < 2u * nv_loops) {
+          unsigned li = v_loops[tr / 2u];
+          int punch_cold = (int)(tr & 1u);
+          unsigned lo = loop_off[li], hi = loop_off[li + 1u];
+          unsigned hdr = loop_hdr[li];
+          int any_use_in_loop = 0;
+          for (unsigned k = lo; k < hi; ++k) {
+            unsigned b = loop_mem[k];
+            if (!val_live[b]) continue;
+            cand_R[b] = 1;
+            rcount++;
+          }
+          if (!rcount) continue;
+          if (punch_cold) {
+            /* O(|L|) dominator-tree DFS punching of cold call/conflict sub-regions. */
+            unsigned wtop = 0;
+            int punched = 0;
+            for (unsigned k = lo; k < hi; ++k) {
+              unsigned b = loop_mem[k];
+              if (!cand_R[b] || b == hdr) continue;
+              int bad = (!is_cs && rf->has_call[b]) ||
+                        (!cls && reg == 2 && rf->has_div[b]) ||
+                        (!cls && reg == 1 && rf->has_vshift[b]) ||
+                        (!is_cs && !cls && (b == 0 || local_pres[b] + vol_used[b] + 3u > base_local_gprs)) ||
+                        (owner[(size_t)b * 32u + pr] != 0 && rf->loop_freq[b] <= 0.35f);
+              if (bad) {
+                cand_R[b] = 0;
+                rcount--;
+                punched = 1;
+                dom_work[wtop++] = b;
+              }
+            }
+            while (wtop) {
+              unsigned u = dom_work[--wtop];
+              for (unsigned ch = g->child[u]; ch != AIR_FLOW_NONE; ch = g->next[ch]) {
+                if (cand_R[ch]) {
+                  cand_R[ch] = 0;
+                  rcount--;
+                  dom_work[wtop++] = ch;
+                }
+              }
+            }
+            if (!punched || !rcount) continue;
+          }
+          for (unsigned j = r->first[v]; j; j = r->uses[j].next)
+            if (cand_R[r->uses[j].block]) { any_use_in_loop = 1; break; }
+          if (!any_use_in_loop && !cand_R[dv->block]) continue;
+        } else if (tr == 2u * nv_loops) {
+          /* General cold-hole / call-hole split: include every live block of v
+           * where reg is legal and free (keeps v in reg everywhere except the
+           * conflicting or call-clobbered cold blocks!). */
+          for (unsigned si = s0; si < s1; ++si) {
+            unsigned b = seg_blk[si];
+            if (!g->reachable[b]) continue;
+            if (!is_cs && rf->has_call[b]) continue;
+            if (!cls && !is_cs && (b == 0 || (reg == 2 && rf->has_div[b]) ||
+                                   (reg == 1 && rf->has_vshift[b]) ||
+                                   local_pres[b] + vol_used[b] + 3u > base_local_gprs))
+              continue;
+            if (owner[(size_t)b * 32u + pr] != 0) continue;
+            cand_R[b] = 1;
+            rcount++;
+          }
+          if (!rcount) continue;
+        } else {
+          /* Hot-seed region (allows evicting cold occupants in hot blocks) +
+           * greedy min-cut boundary refinement. */
+          float max_f = 0.0f;
+          for (unsigned j = r->first[v]; j; j = r->uses[j].next) {
+            float bf = x64_rf_block_freq(rf, r->uses[j].block);
+            if (bf > max_f) max_f = bf;
+          }
+          if (dv->block < n && x64_rf_block_freq(rf, dv->block) > max_f)
+            max_f = x64_rf_block_freq(rf, dv->block);
+          float thresh = max_f * 0.25f;
+          for (unsigned j = r->first[v]; j; j = r->uses[j].next) {
+            unsigned b = r->uses[j].block;
+            if (!val_live[b] || !g->reachable[b] || cand_R[b]) continue;
+            if (x64_rf_block_freq(rf, b) < thresh) continue;
+            if (!is_cs && rf->has_call[b]) continue;
+            if (!cls && !is_cs && (b == 0 || (reg == 2 && rf->has_div[b]) ||
+                                   (reg == 1 && rf->has_vshift[b]) ||
+                                   local_pres[b] + vol_used[b] + 3u > base_local_gprs))
+              continue;
+            if (owner[(size_t)b * 32u + pr] < 0) continue;
+            cand_R[b] = 1;
+            rcount++;
+          }
+          if (dv->block < n && val_live[dv->block] && g->reachable[dv->block] &&
+              !cand_R[dv->block] && x64_rf_block_freq(rf, dv->block) >= thresh &&
+              (is_cs || !rf->has_call[dv->block]) &&
+              (cls || is_cs || (dv->block != 0 && !(reg == 2 && rf->has_div[dv->block]) &&
+                                !(reg == 1 && rf->has_vshift[dv->block]) &&
+                                local_pres[dv->block] + vol_used[dv->block] + 3u <= base_local_gprs)) &&
+              owner[(size_t)dv->block * 32u + pr] >= 0) {
+            cand_R[dv->block] = 1;
+            rcount++;
+          }
+          if (!rcount) continue;
+          /* Greedy expansion across live connecting blocks to pull boundaries
+           * to lower-frequency edges (FTLC split_gain style, bounded 4 steps). */
+          for (unsigned step = 0; step < 4u && budget; ++step) {
+            int best_y = -1;
+            float best_delta = 0.0f;
+            for (unsigned si = s0; si < s1; ++si) {
+              unsigned y = seg_blk[si];
+              if (cand_R[y] || !g->reachable[y]) continue;
+              if (!is_cs && rf->has_call[y]) continue;
+              if (!cls && !is_cs && (y == 0 || (reg == 2 && rf->has_div[y]) ||
+                                     (reg == 1 && rf->has_vshift[y]) ||
+                                     local_pres[y] + vol_used[y] + 3u > base_local_gprs))
+                continue;
+              if (owner[(size_t)y * 32u + pr] != 0) continue;
+              /* Require adjacency to current cand_R. */
+              float to_in = 0.0f, to_out = 0.0f;
+              int touches = 0;
+              if (y != dv->block) {
+                for (unsigned e = g->roff[y]; e < g->roff[y + 1u]; ++e) {
+                  unsigned p = g->from[e];
+                  if (p == y) continue;
+                  float ef = x64_region_edge_freq(f, g, rf, p, y);
+                  if (cand_R[p]) { to_in += ef; touches = 1; }
+                  else to_out += ef;
+                }
+              }
+              for (unsigned e = g->off[y]; e < g->off[y + 1u]; ++e) {
+                unsigned s = g->to[e];
+                if (s == y || !val_live[s] || s == dv->block) continue;
+                float ef = x64_region_edge_freq(f, g, rf, y, s);
+                if (cand_R[s]) { to_in += ef; touches = 1; }
+                else if (cand_R[dv->block]) to_out += ef;
+              }
+              if (!touches) continue;
+              float delta = to_in - to_out;
+              if (delta > best_delta) { best_delta = delta; best_y = (int)y; }
+            }
+            if (best_y < 0 || !air_flow_charge(&budget, 4u)) break;
+            cand_R[best_y] = 1;
+            rcount++;
+          }
+        }
+
+        /* Verify legality of every block in cand_R and collect any victims. */
+        if (!air_flow_charge(&budget, rcount + 4u)) break;
+        int legal = 1;
+        unsigned victims[MAX_VICTIMS] = {0}, nvictims = 0;
+        for (unsigned si = s0; si < s1 && legal; ++si) {
+          unsigned b = seg_blk[si];
+          if (!cand_R[b]) continue;
+          if (!g->reachable[b]) { legal = 0; break; }
+          if (!is_cs && rf->has_call[b]) { legal = 0; break; }
+          if (!cls && !is_cs) {
+            if (b == 0 || (reg == 2 && rf->has_div[b]) ||
+                (reg == 1 && rf->has_vshift[b]) ||
+                local_pres[b] + vol_used[b] + 3u > base_local_gprs) {
+              legal = 0; break;
+            }
+          }
+          int own = owner[(size_t)b * 32u + pr];
+          if (own < 0) { legal = 0; break; }
+          if (own > 0 && (unsigned)own != v) {
+            unsigned u = (unsigned)own;
+            if (l->split_of[u] >= 0 || u == l->loan_id || x->value[u].bytes) {
+              legal = 0; break;
+            }
+            int dup = 0;
+            for (unsigned k = 0; k < nvictims; ++k) if (victims[k] == u) dup = 1;
+            if (!dup) {
+              if (nvictims >= MAX_VICTIMS) { legal = 0; break; }
+              victims[nvictims++] = u;
+            }
+          }
+        }
+        if (!legal) continue;
+
+        /* Compute exact profile-weighted savings and boundary transfer costs for v. */
+        int def_in_R = dv->block < n && cand_R[dv->block];
+        float saved = def_in_R ? x64_rf_block_freq(rf, dv->block) : 0.0f;
+        for (unsigned j = r->first[v]; j; j = r->uses[j].next)
+          if (cand_R[r->uses[j].block])
+            saved += x64_rf_block_freq(rf, r->uses[j].block);
+        if (saved <= 0.25f + prologue_cost) continue;
+
+        float entry_cost = 0.0f, exit_cost = 0.0f;
+        float multi_pen = f->block_counts ? 0.05f : 0.45f;
+        unsigned entry_splits = 0, exit_splits = 0;
+        for (unsigned si = s0; si < s1; ++si) {
+          unsigned s = seg_blk[si];
+          if (s == dv->block) continue; /* defined at s, not live-in before phis */
+          for (unsigned e = g->roff[s]; e < g->roff[s + 1u]; ++e) {
+            unsigned p = g->from[e];
+            if (!g->reachable[p]) continue;
+            unsigned fe = x->edge[e];
+            int multi = (g->off[p + 1u] - g->off[p]) > 1u && !edge_has_phi[fe];
+            if (!cand_R[p] && cand_R[s]) {
+              float ef = x64_region_edge_freq(f, g, rf, p, s);
+              entry_cost += ef * (multi ? 1.35f : 1.15f) + (multi ? multi_pen : 0.0f);
+              if (multi) entry_splits++;
+            } else if (def_in_R && cand_R[p] && !cand_R[s]) {
+              float ef = x64_region_edge_freq(f, g, rf, p, s);
+              exit_cost += ef * (multi ? 1.35f : 1.15f) + (multi ? multi_pen : 0.0f);
+              if (multi) exit_splits++;
+            }
+          }
+        }
+        uint8_t sad = 0;
+        float xfer = entry_cost;
+        unsigned nsp = entry_splits;
+        if (def_in_R && exit_cost > 0.0f) {
+          float def_store = x64_rf_block_freq(rf, dv->block);
+          if (def_store < exit_cost) {
+            sad = 1;
+            xfer += def_store;
+          } else {
+            xfer += exit_cost;
+            nsp += exit_splits;
+          }
+        }
+        if (saved <= xfer + prologue_cost + 0.25f || nsp > 4u) continue;
+
+        /* Compute exact regional eviction / split loss for every victim u. */
+        float evict_loss = 0.0f;
+        uint8_t vfull[MAX_VICTIMS] = {0}, vsad[MAX_VICTIMS] = {0};
+        for (unsigned k = 0; k < nvictims && legal; ++k) {
+          unsigned u = victims[k];
+          const AirCrossValue *du = x->value + u;
+          unsigned u0 = seg_off[u], u1 = seg_off[u + 1u];
+          if (!air_flow_charge(&budget, u1 - u0 + 4u)) { legal = 0; break; }
+          /* Full eviction cost = spilling u across its entire lifetime. */
+          float full_c = val_use_tot[u] + val_phi_w[u];
+          /* Regional split-out cost = spilling u ONLY inside cand_R, keeping u
+           * in reg outside cand_R (member_u[b] = live(u,b) && !cand_R[b]). */
+          int u_def_out = du->block < n && !cand_R[du->block];
+          float u_in_uses = (du->block < n && cand_R[du->block]) ? x64_rf_block_freq(rf, du->block) : 0.0f;
+          for (unsigned j = r->first[u]; j; j = r->uses[j].next)
+            if (cand_R[r->uses[j].block])
+              u_in_uses += x64_rf_block_freq(rf, r->uses[j].block);
+          /* Without measured PGO counts, only allow live-through eviction
+           * (u has ZERO uses/defs inside cand_R), so static depth guesses can
+           * never evict a real hot-loop resident in favor of a rare nested loop. */
+          if (!f->block_counts && u_in_uses > 0.0f) { legal = 0; break; }
+          /* Mark live blocks of u in tmp_R = live(u) \ cand_R. */
+          for (unsigned ui = u0; ui < u1; ++ui) {
+            unsigned ub = seg_blk[ui];
+            tmp_R[ub] = (uint8_t)(!cand_R[ub]);
+          }
+          float u_save = 0.0f, u_reload = 0.0f;
+          unsigned u_save_sp = 0, u_rel_sp = 0;
+          for (unsigned ui = u0; ui < u1; ++ui) {
+            unsigned s = seg_blk[ui];
+            if (s == du->block) continue;
+            for (unsigned e = g->roff[s]; e < g->roff[s + 1u]; ++e) {
+              unsigned p = g->from[e];
+              if (!g->reachable[p]) continue;
+              unsigned fe = x->edge[e];
+              int multi = (g->off[p + 1u] - g->off[p]) > 1u && !edge_has_phi[fe];
+              if (u_def_out && tmp_R[p] && !tmp_R[s]) {
+                float ef = x64_region_edge_freq(f, g, rf, p, s);
+                u_save += ef * (multi ? 1.35f : 1.15f) + (multi ? multi_pen : 0.0f);
+                if (multi) u_save_sp++;
+              } else if (!tmp_R[p] && tmp_R[s]) {
+                float ef = x64_region_edge_freq(f, g, rf, p, s);
+                u_reload += ef * (multi ? 1.35f : 1.15f) + (multi ? multi_pen : 0.0f);
+                if (multi) u_rel_sp++;
+              }
+            }
+          }
+          for (unsigned ui = u0; ui < u1; ++ui) tmp_R[seg_blk[ui]] = 0;
+          uint8_t usad = 0;
+          float u_xfer = u_reload;
+          unsigned u_sp = u_rel_sp;
+          if (u_def_out && u_save > 0.0f) {
+            float ud = x64_rf_block_freq(rf, du->block);
+            if (ud < u_save) { usad = 1; u_xfer += ud; }
+            else { u_xfer += u_save; u_sp += u_save_sp; }
+          }
+          float split_c = u_in_uses + u_xfer + val_phi_w[u] * 0.5f;
+          if (f->block_counts && full_c <= split_c) {
+            vfull[k] = 1;
+            evict_loss += full_c;
+          } else {
+            vfull[k] = 0;
+            vsad[k] = usad;
+            evict_loss += split_c;
+            nsp += u_sp;
+          }
+        }
+        if (!legal || nsp > 4u) continue;
+
+        /* Strict cost/traffic acceptance gate: require >= 30% net dynamic spill
+         * traffic reduction (50% when evicting an existing register resident). */
+        float total_cost = xfer + evict_loss;
+        float margin = nvictims ? 1.50f : 1.30f;
+        float min_net = f->block_counts ? 0.25f : 1.0f;
+        float net = saved - total_cost - prologue_cost;
+        if (net <= min_net || saved < margin * total_cost + prologue_cost) continue;
+        if (net > best_net) {
+          best_net = net;
+          best_saved = saved;
+          best_cost = total_cost;
+          best_reg = reg;
+          best_sad = sad;
+          best_new_splits = nsp;
+          best_nvictims = nvictims;
+          for (unsigned k = 0; k < nvictims; ++k) {
+            best_victims[k] = victims[k];
+            best_vfull[k] = vfull[k];
+            best_vsad[k] = vsad[k];
+          }
+          memcpy(best_R, cand_R, n);
+        }
+      }
+    }
+
+    if (best_reg < 0 || total_new_splits + best_new_splits > MAX_TOTAL_NEW_EDGES) continue;
+
+    /* Commit the winning regional split (and any victim evictions). */
+    unsigned pr = (unsigned)best_reg + 16u * cls;
+    int is_cs = !cls && ((cs_gpr_mask & (1u << (unsigned)best_reg)) != 0);
+    unsigned reg_home = x64_cross_add_loc(l, &loc_cap, dv->type, dv->bytes, best_reg);
+    if (!reg_home) break;
+
+    int commit_ok = 1;
+    for (unsigned k = 0; k < best_nvictims; ++k) {
+      unsigned u = best_victims[k];
+      AirCrossValue *du = x->value + u;
+      unsigned u0 = seg_off[u], u1 = seg_off[u + 1u];
+      unsigned spill_u = x64_cross_add_loc(l, &loc_cap, du->type, du->bytes, -1);
+      if (!spill_u) { commit_ok = 0; break; }
+      unsigned old_u_home = du->home;
+      if (best_vfull[k]) {
+        for (unsigned ui = u0; ui < u1; ++ui) {
+          unsigned ub = seg_blk[ui];
+          if (owner[(size_t)ub * 32u + pr] == (int)u) owner[(size_t)ub * 32u + pr] = 0;
+        }
+        du->home = spill_u;
+        l->region_evictions++;
+      } else {
+        uint8_t *umem = (uint8_t *)calloc(n, 1);
+        uint8_t *ulive = (uint8_t *)calloc(n, 1);
+        if (!umem || !ulive) { free(umem); free(ulive); commit_ok = 0; break; }
+        for (unsigned ui = u0; ui < u1; ++ui) {
+          unsigned ub = seg_blk[ui];
+          if (ub != du->block) ulive[ub] = 1;
+          if (!best_R[ub]) umem[ub] = 1;
+          else if (owner[(size_t)ub * 32u + pr] == (int)u) owner[(size_t)ub * 32u + pr] = 0;
+        }
+        du->home = spill_u;
+        AirCrossRegionSplit usp = {
+            .id = u,
+            .reg_home = old_u_home,
+            .spill_home = spill_u,
+            .member = umem,
+            .live_in = ulive,
+            .def_in_region = (uint8_t)(du->block < n && umem[du->block]),
+            .store_at_def = best_vsad[k],
+        };
+        if (!x64_cross_push_split(l, usp)) { free(umem); free(ulive); commit_ok = 0; break; }
+        l->region_evictions++;
+      }
+    }
+    if (!commit_ok) break;
+
+    uint8_t *vmem = (uint8_t *)malloc(n);
+    uint8_t *vlive = (uint8_t *)calloc(n, 1);
+    if (!vmem || !vlive) { free(vmem); free(vlive); break; }
+    memcpy(vmem, best_R, n);
+    for (unsigned si = s0; si < s1; ++si) {
+      unsigned b = seg_blk[si];
+      if (b != dv->block) vlive[b] = 1;
+      if (vmem[b]) {
+        owner[(size_t)b * 32u + pr] = (int)v;
+        if (!cls && !is_cs) vol_used[b]++;
+      }
+    }
+    AirCrossRegionSplit vsp = {
+        .id = v,
+        .reg_home = reg_home,
+        .spill_home = dv->home,
+        .member = vmem,
+        .live_in = vlive,
+        .def_in_region = (uint8_t)(dv->block < n && vmem[dv->block]),
+        .store_at_def = best_sad,
+    };
+    if (!x64_cross_push_split(l, vsp)) { free(vmem); free(vlive); break; }
+    if (is_cs) used_cs_mask |= 1u << (unsigned)best_reg;
+    total_new_splits += best_new_splits;
+    l->weighted_spill_after -= (double)(best_saved - best_cost);
+    /* Mark newly split edges so subsequent splits don't double-charge split penalties. */
+    for (unsigned si = s0; si < s1; ++si) {
+      unsigned s = seg_blk[si];
+      if (s == dv->block) continue;
+      for (unsigned e = g->roff[s]; e < g->roff[s + 1u]; ++e) {
+        unsigned p = g->from[e];
+        if ((!vmem[p] && vmem[s]) || (vsp.def_in_region && !vsp.store_at_def && vmem[p] && !vmem[s]))
+          edge_has_phi[x->edge[e]] = 1;
+      }
+    }
+  }
+
+  /* Rebuild physical boundary liveness masks l->borders[0..2*n-1] accurately
+   * from all segments using post-split per-block physical homes. */
+  if (l->nsplits > 0) {
+    memset(l->borders, 0, (size_t)2u * n * sizeof *l->borders);
+    unsigned b = 0;
+    for (unsigned i = 0; i < gr->nsegs; ++i) {
+      X64GSeg seg = gr->segs[i];
+      while (b + 1u < n && seg.start >= f->block[b + 1u].start + 2u * (b + 1u)) ++b;
+      const AirBlock *bb = &f->block[b];
+      unsigned id = gr->g.n[seg.node].id;
+      int idx = (id < size) ? l->split_of[id] : -1;
+      unsigned home = (idx >= 0) ? (l->splits[idx].member[b] ? l->splits[idx].reg_home
+                                                             : l->splits[idx].spill_home)
+                                 : x->value[id].home;
+      if (!home || home > l->nlocations) continue;
+      int rr = l->regs[home - 1u];
+      if (rr < 0) continue;
+      unsigned cls = !!air_is_xmm_type(l->locations[home - 1u].type);
+      unsigned bit = 1u << ((unsigned)rr + 16u * cls);
+      if (seg.start == bb->start + 2u * b) l->borders[b] |= bit;
+      if (seg.end == bb->end + 2u * b + 2u) l->borders[n + b] |= bit;
+    }
+    if (l->loan_id && l->loan_home && l->loan_members) {
+      unsigned bit = 1u << (unsigned)l->regs[l->loan_home - 1u];
+      l->borders[n + l->loan_pre] |= bit;
+      for (unsigned k = 0; k < n; ++k)
+        if (l->loan_members[k]) {
+          l->borders[k] |= bit;
+          l->borders[n + k] |= bit;
+        }
+    }
+  } else {
+    free(l->split_of);
+    l->split_of = NULL;
+  }
+
+  free(blk_stamp); free(loop_has_v); free(dom_work);
+  free(loop_mem);
+  free(owner); free(seg_off); free(seg_blk); free(local_pres); free(vol_used);
+  free(edge_has_phi); free(val_phi_w); free(val_use_tot); free(live_mark);
+  free(cands);
 }
 
 /* Proof on the existing colored graph, not on textual or mutable slot
@@ -553,6 +1392,7 @@ static int x64_cross_edges_verify(AirCrossLower *l, const X64EdgePlans *p) {
 static int x64_cross_plan(AirCross *x, AirCrossLower *l) {
   X64CrossRanges r = {0};
   X64GGraph *gr = &r.gr;
+  X64RegionFreq rf = {0};
   unsigned size = x->max_id + 1, n = x->f->nb, capacity = 0;
   int ok = 0;
   X64AbiView abi;
@@ -589,13 +1429,17 @@ static int x64_cross_plan(AirCross *x, AirCrossLower *l) {
   }
   if (!count || !x64g_prepare_ranges(gr, count))
     goto done;
+  int have_rf = air_native_cross_enabled(x->f, AIR_OPT_FEATURE_REGIONAL_SPLIT, "AIR_REGIONAL_SPLIT") &&
+      x64_region_freq_build(x->f, &x->graph, &rf);
   capacity = count;
   for (unsigned id = 1; id < size; id++)
-    if (r.first[id] && !x64_cross_range(&r, x, id, &capacity))
+    if (r.first[id] && !x64_cross_range(&r, x, id, &capacity, have_rf ? &rf : NULL))
       goto done;
   ok = x64_cross_color(gr, x, l);
-  if (ok) x64_cross_loop_loan(&r, x, l);
+  if (ok && x64_cross_loop_loan(&r, x, l) && have_rf)
+    x64_cross_regional_split(&r, x, l, &rf, &abi);
 done:
+  x64_region_freq_free(&rf);
   free(r.first);
   free(r.uses);
   free(gr->node_of_value);

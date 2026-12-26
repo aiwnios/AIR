@@ -315,8 +315,9 @@ static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a) {
  * completed scan left it idle. Require the register to be free throughout
  * every block touching the slot or carrying it live. Calls exclude the
  * entire block, even when the slot dies before argument setup. */
-static unsigned x64_loop_homes(const AirFunction *f, AirAllocation *a,
-                                const uint64_t *active, unsigned available) {
+static unsigned x64_loop_homes_ex(const AirFunction *f, AirAllocation *a,
+                                   const uint64_t *active, unsigned available,
+                                   int allow_invariant) {
   AirCfg cfg;
   if (!available || !a->var_slots || f->nvars > 64 ||
       !air_cfg_analyze(f, &cfg) || !cfg.headers)
@@ -347,14 +348,20 @@ static unsigned x64_loop_homes(const AirFunction *f, AirAllocation *a,
     for (uint64_t slots = active[k]; slots;)
       legal[air_cfg_take(&slots)] &= ~busy;
   }
-  /* Focus on updates with at least two static loop reads. Promoting
-   * one-use or invariant inputs also lengthens dependency chains. */
+  /* Focus on updates with at least two static loop reads by default. When
+   * profile-weighted regional splitting is enabled, also promote hot
+   * loop-invariant spilled AirVars into idle volatile registers. */
   unsigned picked = 0;
   for (;;) {
     int best = -1;
     for (unsigned v = 0; v < f->nvars; v++) {
-      if (!(updated & (UINT64_C(1) << v)) || !(legal[v] & ~picked) ||
-          reads[v] < 2 || a->var_slot[v] < 0 || air_is_xmm_type(f->vars[v].type))
+      if (!(legal[v] & ~picked) || a->var_slot[v] < 0 ||
+          air_is_xmm_type(f->vars[v].type))
+        continue;
+      if (!allow_invariant &&
+          (!(updated & (UINT64_C(1) << v)) || reads[v] < 2))
+        continue;
+      if (allow_invariant && (!reads[v] || score[v] < 2u))
         continue;
       if (best < 0 || score[v] > score[best]) best = (int)v;
     }
@@ -373,9 +380,14 @@ static unsigned x64_loop_homes(const AirFunction *f, AirAllocation *a,
  * completed global scan left idle across every block where the slot is live.
  * Non-region blocks conservatively clobber all volatile GPRs so mixed functions
  * stay sound under the fallback per-block scan. */
+static inline unsigned x64_loop_homes(const AirFunction *f, AirAllocation *a,
+                                      const uint64_t *active, unsigned available) {
+  return x64_loop_homes_ex(f, a, active, available, 0);
+}
+
 static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
                                     const unsigned char *region,
-                                    unsigned available) {
+                                    unsigned available, int allow_invariant) {
   if (!available || !a->var_slots || !f->nvars || f->nvars > 256 ||
       !f->nb || f->nb > 512 || !a->seg_off || !a->segments)
     return 0;
@@ -520,10 +532,13 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
       int best = -1;
       for (unsigned v = 0; v < f->nvars; v++) {
         uint64_t bit = UINT64_C(1) << (v & 63u);
-        if (!(updated[v >> 6] & bit) || (in[v >> 6] & bit) ||
-            !(legal[v] & ~picked) ||
-            (reads[v] < 2 && !(reads[v] == 1 && act_blocks[v] <= 4)) ||
+        if ((in[v >> 6] & bit) || !(legal[v] & ~picked) ||
             a->var_slot[v] < 0 || air_is_xmm_type(f->vars[v].type))
+          continue;
+        if (!allow_invariant &&
+            (!(updated[v >> 6] & bit) || (reads[v] < 2 && !(reads[v] == 1 && act_blocks[v] <= 4))))
+          continue;
+        if (allow_invariant && (!reads[v] || score[v] < 2u))
           continue;
         if (best < 0 || score[v] > score[best]) best = (int)v;
       }
@@ -596,15 +611,22 @@ static void x64_bind_slot_reads(const AirFunction *f, AirAllocation *a,
                               const X64Layout *l, unsigned leaf_reserved,
                               const unsigned char *region) {
   unsigned stable = a->saved_gprs | leaf_reserved;
+  int regional_on = (f->x64_opt_flags & AIR_OPT_FEATURES)
+      ? air_function_feature_enabled(f, AIR_OPT_FEATURE_REGIONAL_SPLIT)
+      : (getenv("AIR_REGIONAL_SPLIT") && !strcmp(getenv("AIR_REGIONAL_SPLIT"), "1"));
   for (unsigned k = 0; k < f->nb; k++) {
     if (region && !region[k]) continue;
     const AirBlock *b = &f->block[k];
-    unsigned write[2][16], call = UINT_MAX;
+    unsigned write[2][16], call = UINT_MAX, div_pos = UINT_MAX, shift_pos = UINT_MAX;
     memset(write, 0xff, sizeof write);
     for (unsigned i = b->end; i-- > b->start;) {
       const AirValue *v = &f->v[i];
       int r, xmm = 0;
       if (v->op == AIR_CALL || v->op == AIR_BOUNDS_CHECK) call = i;
+      else if (v->op == AIR_SDIV || v->op == AIR_UDIV || v->op == AIR_SMOD ||
+               v->op == AIR_UMOD || v->op == AIR_UMULHI) div_pos = i;
+      else if ((v->op == AIR_SHL || v->op == AIR_SHR || v->op == AIR_SAR) &&
+               v->b < f->nv && f->v[v->b].op != AIR_IMM) shift_pos = i;
       if (v->op == AIR_VSET || v->op == AIR_VGET) {
         AirType type = f->vars[v->imm].type;
         if (v->op == AIR_VGET && v->type != type) continue;
@@ -614,15 +636,18 @@ static void x64_bind_slot_reads(const AirFunction *f, AirAllocation *a,
         if (v->op == AIR_LOAD && air_is_xmm_type(v->type)) continue;
         r = x64_promoted_frame_reg(f, l, v->a);
       } else continue;
-      /* A phi can die at a VGET whose local snapshot outlives a call.
-       * Keep that snapshot in the ordinary split/spill allocator. */
-      if (xmm && a->last[i] > call) continue;
+      /* A phi can die at a VGET whose local snapshot outlives a call or
+       * fixed-register barrier. Keep that snapshot in the ordinary split/spill
+       * allocator whenever the physical home is not preserved across it. */
       if (r < 0 || (!xmm && !(stable & (1u << r)))) continue;
       if (v->op == AIR_VSET || v->op == AIR_STORE) {
         write[xmm][r] = i;
         continue;
       }
       if (!a->last[i] || a->last[i] > write[xmm][r]) continue;
+      if ((xmm || (regional_on && !(a->saved_gprs & (1u << r)))) && a->last[i] > call) continue;
+      if (regional_on && !xmm && (AIR_X64_WORD_DIV_FIXED_MASK & (1u << r)) && a->last[i] > div_pos) continue;
+      if (regional_on && !xmm && r == 1 && a->last[i] > shift_pos) continue;
       /* The second pass only binds new loop homes. A call or an
        * existing split needs its original transition plan. */
       if (a->seg_off) {

@@ -432,7 +432,7 @@ typedef struct {
 } X64EdgePlans;
 typedef struct {
   unsigned *out, *tree, n, palette[2];
-  unsigned local, segmented, frames, vars, simd, loan_read;
+  unsigned local, segmented, frames, vars, simd, loan_read, regional_splits;
   X64EdgePlans *edge_plans;
 } X64Holes;
 
@@ -1590,17 +1590,21 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       if (holes) {
         unsigned cls = !!air_is_xmm_type(f->vars[i].type);
         unsigned bit = 1u << r;
+        int is_saved_gpr = !cls && air_x64_abi_saved_gpr(&x64_abi, r);
+        int is_vol_gpr = holes->regional_splits && !cls && !AIR_X64_WIN64 && !is_saved_gpr &&
+                         (r == 8 || r == 9 || r == 1 || r == 2 || r == 6 || r == 7);
         if (cls ? r < 8 || r >= 14 || r == x64_xmm_tmp0 || r == x64_xmm_tmp1 ||
                   (incoming_xmm_mask & bit)
-                : !air_x64_abi_saved_gpr(&x64_abi, r) ||
-                  ((L->pinned_mask | incoming_gpr_mask | AIR_X64_WORD_DIV_FIXED_MASK |
-                    (1u << 1)) & bit) || (unsigned)r == L->tmp0 ||
-                  (unsigned)r == L->tmp1 || (unsigned)r == L->tmp2)
+                : (!is_saved_gpr && !is_vol_gpr) ||
+                  ((L->pinned_mask | incoming_gpr_mask) & bit) ||
+                  (is_saved_gpr && ((AIR_X64_WORD_DIV_FIXED_MASK | (1u << 1)) & bit)) ||
+                  (unsigned)r == L->tmp0 || (unsigned)r == L->tmp1 || (unsigned)r == L->tmp2)
           return 0;
         holes->palette[cls] |= bit;
       }
       if (air_is_xmm_type(f->vars[i].type)) assigned_xmm |= 1u << r;
-      else a->saved_gprs |= (uint16_t)(1u << r);
+      else if (!holes || !holes->regional_splits || air_x64_abi_saved_gpr(&x64_abi, r)) a->saved_gprs |= (uint16_t)(1u << r);
+      else leaf_reserved |= 1u << (unsigned)r;
     }
   }
   int avail_cs[AIR_X64_MAX_ABI_GPRS], n_cs = 0;
@@ -1730,11 +1734,14 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
    * homes and liveness scratch, not the scheduled values/blocks or markers. */
   int block_entry_labels = 0;
   /* Beyond the small slot graph, use the existing bounded AOT dataflow
-   * before numbering stack slots. These homes are common to every block,
-   * even when the segmented sweep only handles part of the function. */
+   * before numbering stack slots. When assigned[] only holds caller-saved
+   * regional splits (disjoint from callee-saved GPRs), still permit
+   * callee-saved var-hole sharing and loop homes on v >= nassigned. */
+  int cross_assigned = assigned && (!holes || !holes->regional_splits || (holes->palette[0] & a->saved_gprs) != 0 ||
+                                    holes->palette[1] != 0);
   if (((f->x64_opt_flags & AIR_X64_OPT_VAR_HOME_REUSE) ||
        ((f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) &&
-        (f->nb > 64 || f->nvars > 64))) && !classic && !leaf_vars && !assigned)
+        (f->nb > 64 || f->nvars > 64))) && !classic && !leaf_vars && !cross_assigned)
     x64vh_reuse_checked(f, a, L, (f->x64_select & AIR_X64_SELECT_LABEL_MASK)
                               ? &block_entry_labels : NULL);
   /* Promote hottest AIR_F64 AirVars to XMM registers (callee-saved xmm6..15 on
@@ -1861,7 +1868,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   unsigned char *regions=NULL;
   int global_alloc = !has_v128_val && (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) != 0 &&
       x64_global_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
-                          cs_ssa, n_cs_ssa, leaf_vars || assigned, &leaf_reserved, incoming_gpr_mask, &regions);
+                          cs_ssa, n_cs_ssa, leaf_vars || cross_assigned, &leaf_reserved, incoming_gpr_mask, &regions);
   if (global_alloc) {
     if (!regions && !assigned) x64_plan_join_moves(f,a,L);
     x64_bind_slot_results(f, a, L, leaf_reserved);
@@ -2125,7 +2132,9 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         int home_callee_saved = is_f
             ? ((a->saved_xmms & (1u << (unsigned)home)) != 0)
             : ((a->saved_gprs & (1u << (unsigned)home)) != 0);
-        if (!crosses_call || home_callee_saved) {
+        if ((!crosses_call || home_callee_saved) &&
+            (!holes || !holes->regional_splits || is_f || (!((clobbers & 2) && (AIR_X64_WORD_DIV_FIXED_MASK & (1u << (unsigned)home))) &&
+                      !((clobbers & 4) && home == 1)))) {
           int stable = precomputed ? rec->stable_home : (clobbers & X64_STABLE_HOME);
           assert(!precomputed || stable == !!(clobbers & X64_STABLE_HOME));
           if (!precomputed) {
@@ -2191,7 +2200,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           }
           if (pick < 0) pick = spare;
           if (pick < 0 && holes && !air_is_xmm_type(v->type))
-            pick = x64_hole_local(holes, v->type, i, end_use, loan_until);
+            pick = x64_hole_local_mask(holes, v->type, i, end_use, loan_until,
+                holes->regional_splits ? a->saved_gprs : ~0u);
           if (pick >= 0) {
             a->reg[i] = pick;
             cs_until[pick] = end_use;
@@ -2323,8 +2333,14 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           g_until[pick] = end_use;
         }
       }
-      if (holes && a->reg[i] < 0 && !crosses_call)
-        a->reg[i] = x64_hole_local(holes, v->type, i, end_use, loan_until);
+      if (holes && a->reg[i] < 0 && !crosses_call) {
+        unsigned hmask = ~0u;
+        if (holes->regional_splits && !air_is_xmm_type(v->type)) {
+          if (clobbers & 2) hmask &= ~AIR_X64_WORD_DIV_FIXED_MASK;
+          if (clobbers & 4) hmask &= ~(1u << 1);
+        }
+        a->reg[i] = x64_hole_local_mask(holes, v->type, i, end_use, loan_until, hmask);
+      }
       if (a->reg[i] < 0) {
         if (x64_remat_eligible(f, a, i)) {
           a->spill[i] = X64_REMAT;
@@ -2338,9 +2354,10 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   }
   } /* !global_alloc */
 
-  /* A loan's preheader read is the sole input of the immediately following
-   * write to an already-saved register certified free at both instructions.
-   * Bind the load directly into that home, not a local temp followed by MOV. */
+  /* A loan's or regional split's boundary reload (VGET spill -> VSET reg)
+   * is the sole input of the immediately following write to an assigned
+   * register certified free at both instructions. Bind the load directly
+   * into that home, not a local temp followed by MOV. */
   if (holes && holes->loan_read && holes->loan_read < f->nv) {
     unsigned i = holes->loan_read - 1;
     const AirValue *v = f->v + i, *set = v + 1;
@@ -2360,6 +2377,27 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         fprintf(stderr, "cross-loop-bind value=%u reg=%d segments=%u\n", i, reg, ns);
     } else if (getenv("AIR_CROSS_SSA_TRACE")) {
       fprintf(stderr, "cross-loop-bind declined value=%u last=%u ops=%u/%u segments=%u\n", i, a->last[i], (unsigned)v->op, (unsigned)set->op, ns);
+    }
+  }
+  if (holes && holes->regional_splits && f->nv >= 2) {
+    for (unsigned i = 0; i + 1 < f->nv; ++i) {
+      const AirValue *v = f->v + i, *set = v + 1;
+      if (v->op != AIR_VGET || set->op != AIR_VSET || set->a != i ||
+          a->last[i] != i + 2 || v->imm >= nassigned || set->imm >= nassigned)
+        continue;
+      if (a->var_reg[v->imm] >= 0 || a->var_reg[set->imm] < 0 ||
+          v->type != f->vars[set->imm].type || air_is_xmm_type(v->type))
+        continue;
+      unsigned ns = a->seg_off ? a->seg_off[i + 1] - a->seg_off[i] : 0;
+      if (ns > 1 || a->spill[i] < -1) continue;
+      int reg = a->var_reg[set->imm];
+      a->reg[i] = reg;
+      a->spill[i] = -1;
+      if (ns) {
+        AirSegment *s = &a->segments[a->seg_off[i]];
+        s->reg = reg;
+        s->spill = -1;
+      }
     }
   }
 

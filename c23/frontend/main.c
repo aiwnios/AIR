@@ -192,7 +192,7 @@ int main(int argc,char **argv) {
   int block_provenance=0; /* unset: dispatch-only at -O3 */
   bool inner_mem2reg=false;
   bool graph_labels=false;
-  int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_edge_transfers=-1;
+  int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_edge_transfers=-1,regional_split=-1;
   bool loop_cache=false,loop_forward=false,sched_hazard_cert=true;
   bool icache_tuning=false;
   bool x64_void_return=true,x64_narrow_store_load=true;
@@ -1111,7 +1111,7 @@ int main(int argc,char **argv) {
   bool native_cross_c=is_native_air&&!emit_wasm&&!o.holyc&&!o.jit&&!kernel;
   cir_options.cross_snapshots&=native_cross_c&&(native_cross_x64||native_cross_a64);
   cir_options.cross_direct_exports&=native_cross_c&&native_cross_x64;
-  if((o.holyc||o.jit)&&(cross_ssa>=0||cross_alloc>=0||cross_simd>=0||cross_loop_loans>=0))
+  if((o.holyc||o.jit)&&(cross_ssa>=0||cross_alloc>=0||cross_simd>=0||cross_loop_loans>=0||cross_edge_transfers>=0||regional_split>=0))
     fe_error((SrcLoc){0},"native cross feature switches require native C AOT, not JIT/HolyC");
   if((native_cross_x64||native_cross_a64)&&native_cross_c){
     bool aggressive=cir_options.aggressive_aot&&!debug&&!cir_options.async_unwind&&
@@ -1138,6 +1138,8 @@ int main(int argc,char **argv) {
       native_cross_option(cross_simd,aggressive));
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_LOOP_LOANS,
       native_cross_x64&&native_cross_option(cross_loop_loans,aggressive));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_REGIONAL_SPLIT,
+      native_cross_x64&&regional_split>0&&!debug&&!cir_options.async_unwind);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SNAPSHOTS,
       cir_options.cross_snapshots);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_DIRECT_EXPORTS,

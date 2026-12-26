@@ -1300,7 +1300,522 @@ static void loop_loan_region(void) {
   assert(!munmap(page,code.len));dispose_code(&code,&holes,&layout,&off,&a);
 }
 
+static inline unsigned reg_emit_v(AirValue *v, unsigned *n, AirOp op,
+                                  unsigned a, unsigned b, uint64_t imm) {
+  unsigned id = (*n)++;
+  v[id] = (AirValue){.op = op, .type = AIR_U64, .a = a, .b = b, .imm = imm};
+  return id;
+}
+
+/* Profile-weighted regional live-range splitting around a cold call:
+ * 7 live slots saturate the 5 callee-saved GPRs in a hot loop, while a cold
+ * branch inside the loop invokes loan_clobber_call (clobbering all volatile
+ * registers). The spilled value must stay register-resident in the hot
+ * call-free blocks and reload/store only around the cold call boundary. */
+static void regional_cold_call_split(void) {
+  AirValue v[512];
+  AirBlock b[8];
+  AirVar slots[10];
+  AirCrossSource source[10];
+  unsigned n = 0, start = 0;
+  enum { NV = 9 }; /* 0:i, 1:seed, 2:acc, 3..8: 6 live loop values */
+  for (unsigned j = 0; j < NV; ++j) {
+    slots[j] = (AirVar){AIR_U64, 16};
+    source[j] = (AirCrossSource){j + 1, j + 200, AIR_U64, 1, 64, 1};
+  }
+#define ADD(OP, A, B, I) reg_emit_v(v, &n, AIR_##OP, (A), (B), (I))
+#define GET(S) ADD(VGET, 0, 0, S)
+#define SET(S, X) ADD(VSET, X, 0, S)
+#define IMM(X) ADD(IMM, 0, 0, X)
+  AirCall call = {0};
+  /* B0: entry init */
+  unsigned a0 = ADD(ARG, 0, 0, 0), a1 = ADD(ARG, 0, 0, 1), a2 = ADD(ARG, 0, 0, 2);
+  SET(0, a0);
+  SET(1, a1);
+  SET(2, a2);
+  for (unsigned j = 0; j < 6; ++j) {
+    unsigned k = IMM(j * 17 + 5);
+    unsigned t = ADD(ADD, a1, k, 0);
+    SET(3 + j, t);
+  }
+  b[0] = (AirBlock){.start = start, .end = n, .exit = AIR_NEXT};
+  start = n;
+  /* B1: loop header: if (i != 0) goto B3 else fallthrough B2 (ret) */
+  unsigned gi = GET(0);
+  b[1] = (AirBlock){.start = start, .end = n, .exit = AIR_JNZ, .result = gi, .target = 3};
+  start = n;
+  /* B2: exit: sum all live values */
+  unsigned res = GET(2);
+  for (unsigned j = 0; j < 6; ++j) {
+    unsigned xj = GET(3 + j);
+    res = ADD(ADD, res, xj, 0);
+  }
+  b[2] = (AirBlock){.start = start, .end = n, .exit = AIR_RET, .result = res};
+  start = n;
+  /* B3: hot loop body: slots 3..7 each have 5 uses so they saturate all 5
+   * callee-saved GPRs, forcing slot 8 (3 uses in B3 + 2 in B5) to spill.
+   * Keep local expression pressure low (<=2 live locals at once) so caller-saved
+   * GPRs r8/r9 are legal for regional splitting around the cold call in B4. */
+  for (unsigned j = 0; j < 5; ++j) {
+    unsigned a = GET(2);
+    unsigned x = GET(3 + j);
+    a = ADD(ADD, a, x, 0);
+    x = GET(3 + j);
+    a = ADD(XOR, a, x, 0);
+    x = GET(3 + j);
+    a = ADD(ADD, a, x, 0);
+    x = GET(3 + j);
+    a = ADD(XOR, a, x, 0);
+    x = GET(3 + j);
+    a = ADD(ADD, a, x, 0);
+    SET(2, a);
+  }
+  unsigned a8 = GET(2);
+  a8 = ADD(ADD, a8, GET(8), 0);
+  a8 = ADD(XOR, a8, GET(8), 0);
+  a8 = ADD(ADD, a8, GET(8), 0);
+  SET(2, a8);
+  /* Branch to cold call block B4 when (i & 31) == 0, else hot path B5 */
+  unsigned li = GET(0);
+  unsigned m31 = IMM(31);
+  unsigned cond = ADD(AND, li, m31, 0);
+  b[3] = (AirBlock){.start = start, .end = n, .exit = AIR_JNZ, .result = cond, .target = 5};
+  start = n;
+  /* B4: cold call block clobbering all volatile registers */
+  unsigned fn_imm = IMM((uintptr_t)loan_clobber_call);
+  ADD(CALL, fn_imm, 0, 0);
+  unsigned c8 = GET(8), c1 = IMM(7);
+  unsigned c8n = ADD(ADD, c8, c1, 0);
+  SET(8, c8n);
+  b[4] = (AirBlock){.start = start, .end = n, .exit = AIR_NEXT};
+  start = n;
+  /* B5: hot latch: use slot 8 again and decrement i */
+  unsigned a2v = GET(2);
+  a2v = ADD(ADD, a2v, GET(8), 0);
+  a2v = ADD(XOR, a2v, GET(8), 0);
+  SET(2, a2v);
+  unsigned i_cur = GET(0), one = IMM(1);
+  unsigned i_next = ADD(SUB, i_cur, one, 0);
+  SET(0, i_next);
+  b[5] = (AirBlock){.start = start, .end = n, .exit = AIR_JMP, .target = 1};
+  start = n;
+
+  AirFunction f = {.is_aot = 1,
+                   .block = b,
+                   .nb = 6,
+                   .calls = &call,
+                   .ncalls = 1,
+                   .v = v,
+                   .nv = n,
+                   .vars = slots,
+                   .nvars = NV,
+                   .argc = 3,
+                   .param_f64 = (uint8_t[]){0, 0, 0}};
+  assert(air_valid(&f));
+  uint32_t pgo_counts[6] = {10, 10000, 10, 9990, 50, 9990};
+
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    AirFeatures feats = {0};
+    assert(air_features_set(&feats, AIR_OPT_FEATURE_REGIONAL_SPLIT, mode == 1));
+    assert(air_features_set(&feats, AIR_OPT_FEATURE_CROSS_LOOP_LOANS, mode == 2));
+    air_function_set_features(&f, feats);
+    f.block_counts = NULL;
+    AirCrossRequest r = {.count = NV, .source = source, .allocate = 1};
+    AirCross x = {0};
+    AirCrossLower l = {0};
+    assert(air_cross_build(&x, &f, &r));
+    f.block_counts = pgo_counts;
+    assert(x64_cross_plan(&x, &l));
+    if (mode != 1) {
+      assert(l.nsplits == 0);
+    } else {
+      assert(l.nsplits >= 1);
+      assert(l.weighted_spill_after < l.weighted_spill_before);
+    }
+    assert(air_cross_lower(&x, &l) && air_valid(&l.out));
+    AirAllocation alloc = {0};
+    AirOffsets off = {0};
+    X64Layout layout = {0};
+    X64Stream code = {0};
+    assert(air_reserve_values(&l.out, &alloc));
+    for (unsigned k = 0; k < l.out.nb; ++k)
+      air_liveness_block(&l.out, &alloc, &l.out.block[k]);
+    X64Holes holes = {.out = l.live_out, .loan_read = l.loan_read, .regional_splits = l.nsplits};
+    assert(x64_allocate_mode(&l.out, &alloc, &layout, NULL, 0, l.regs, l.nlocations, &holes));
+    assert(x64_verify_allocation(&l.out, &alloc, &layout));
+    assert(x64_generate_mode(&l.out, &alloc, &layout, &off, &code, 0));
+    void *page = mmap(NULL, code.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(page != MAP_FAILED);
+    memcpy(page, code.bytes, code.len);
+    assert(!mprotect(page, code.len, PROT_READ | PROT_EXEC));
+    uint64_t (*fn)(uint64_t, uint64_t, uint64_t) = page;
+    for (unsigned ntry = 0; ntry < 128; ++ntry) {
+      uint64_t seed = UINT64_C(0x9e3779b97f4a7c15) * (ntry + 1);
+      uint64_t init_acc = UINT64_C(0x123456789abcdef) ^ ntry;
+      uint64_t vals[6];
+      for (unsigned j = 0; j < 6; ++j) vals[j] = seed + (j * 17 + 5);
+      uint64_t exp_acc = init_acc;
+      for (uint64_t i = ntry; i != 0; --i) {
+        for (unsigned j = 0; j < 5; ++j) {
+          exp_acc = ((((exp_acc + vals[j]) ^ vals[j]) + vals[j]) ^ vals[j]) + vals[j];
+        }
+        exp_acc = ((exp_acc + vals[5]) ^ vals[5]) + vals[5];
+        if ((i & 31) == 0) vals[5] += 7;
+        exp_acc = (exp_acc + vals[5]) ^ vals[5];
+      }
+      uint64_t expected = exp_acc;
+      for (unsigned j = 0; j < 6; ++j) expected += vals[j];
+      assert(fn(ntry, seed, init_acc) == expected);
+    }
+    assert(!munmap(page, code.len));
+    dispose_code(&code, &holes, &layout, &off, &alloc);
+    air_cross_dispose(&l);
+    air_cross_free(&x);
+  }
+#undef ADD
+#undef GET
+#undef SET
+#undef IMM
+}
+
+/* Profile-weighted regional spill eviction with PGO block counts:
+ * Loop A has 5 values with count 100; Loop B is 1000x hotter (count 100000)
+ * and makes a call while using a spilled value v_hot heavily while Loop A's
+ * values remain live-through (used at exit). With PGO counts, v_hot must evict
+ * a callee-saved occupant across Loop B (regional spill eviction) and reduce
+ * weighted spill traffic while preserving exact semantics. */
+static void regional_pgo_eviction(void) {
+  AirValue v[512];
+  AirBlock b[9];
+  AirVar slots[10];
+  AirCrossSource source[10];
+  unsigned n = 0, start = 0;
+  enum { NV = 9 }; /* 0:i, 1:acc, 2:v_hot, 3..8: 6 callee-saved competitors */
+  for (unsigned j = 0; j < NV; ++j) {
+    slots[j] = (AirVar){AIR_U64, 16};
+    source[j] = (AirCrossSource){j + 1, j + 300, AIR_U64, 1, 64, 1};
+  }
+#define ADD(OP, A, B, I) reg_emit_v(v, &n, AIR_##OP, (A), (B), (I))
+#define GET(S) ADD(VGET, 0, 0, S)
+#define SET(S, X) ADD(VSET, X, 0, S)
+#define IMM(X) ADD(IMM, 0, 0, X)
+  AirCall call = {0};
+  /* B0: entry */
+  unsigned a0 = ADD(ARG, 0, 0, 0), a1 = ADD(ARG, 0, 0, 1), a2 = ADD(ARG, 0, 0, 2);
+  SET(0, a0); SET(1, a1); SET(2, a2);
+  for (unsigned j = 0; j < 6; ++j)
+    SET(3 + j, ADD(ADD, a1, IMM(j * 13 + 9), 0));
+  b[0] = (AirBlock){.start = start, .end = n, .exit = AIR_NEXT}; start = n;
+  /* B1: Loop A header: JNZ -> B3 (body), fallthrough -> B2 (Loop B preheader) */
+  unsigned i1 = GET(0);
+  b[1] = (AirBlock){.start = start, .end = n, .exit = AIR_JNZ, .result = i1, .target = 3}; start = n;
+  /* B2: Loop B preheader */
+  unsigned cntB = ADD(ADD, ADD(ARG, 0, 0, 0), IMM(4), 0);
+  SET(0, cntB);
+  b[2] = (AirBlock){.start = start, .end = n, .exit = AIR_JMP, .target = 4}; start = n;
+  /* B3: Loop A body */
+  unsigned accA = GET(1);
+  for (unsigned j = 0; j < 6; ++j) {
+    unsigned xj = GET(3 + j);
+    accA = ADD(ADD, accA, ADD(ADD, xj, xj, 0), 0);
+    SET(3 + j, ADD(XOR, xj, IMM(j + 1), 0));
+  }
+  SET(1, accA);
+  SET(0, ADD(SUB, GET(0), IMM(1), 0));
+  b[3] = (AirBlock){.start = start, .end = n, .exit = AIR_JMP, .target = 1}; start = n;
+  /* B4: Loop B header: JNZ -> B6 (body), fallthrough -> B5 (ret) */
+  unsigned i2 = GET(0);
+  b[4] = (AirBlock){.start = start, .end = n, .exit = AIR_JNZ, .result = i2, .target = 6}; start = n;
+  /* B5: exit */
+  unsigned outv = GET(1);
+  for (unsigned j = 0; j < 6; ++j) outv = ADD(ADD, outv, GET(3 + j), 0);
+  outv = ADD(XOR, outv, GET(2), 0);
+  b[5] = (AirBlock){.start = start, .end = n, .exit = AIR_RET, .result = outv}; start = n;
+  /* B6: hot Loop B body WITH call */
+  unsigned vh1 = GET(2), ac1 = GET(1);
+  unsigned t1 = ADD(ADD, ac1, vh1, 0);
+  unsigned fn_imm = IMM((uintptr_t)loan_clobber_call);
+  ADD(CALL, fn_imm, 0, 0);
+  unsigned vh2 = GET(2), vh3 = GET(2);
+  t1 = ADD(XOR, t1, vh2, 0);
+  t1 = ADD(ADD, t1, vh3, 0);
+  SET(1, t1);
+  SET(0, ADD(SUB, GET(0), IMM(1), 0));
+  b[6] = (AirBlock){.start = start, .end = n, .exit = AIR_JMP, .target = 4};
+
+  AirFunction f = {.is_aot = 1,
+                   .block = b,
+                   .nb = 7,
+                   .calls = &call,
+                   .ncalls = 1,
+                   .v = v,
+                   .nv = n,
+                   .vars = slots,
+                   .nvars = NV,
+                   .argc = 3,
+                   .param_f64 = (uint8_t[]){0, 0, 0}};
+  assert(air_valid(&f));
+  /* Make Loop A hot enough during initial coloring? Actually with PGO counts
+   * attached before x64_cross_plan, x64_cross_range weights by block_counts, so
+   * test BOTH: (a) Loop A very hot (100000) so Loop A's 5 slots win all 5
+   * callee-saved GPRs, while Loop B is ALSO hot (50000) and v_hot is spilled ->
+   * v_hot must regionally evict a live-through Loop A callee-saved resident in
+   * Loop B! */
+  uint32_t pgo_counts[7] = {10, 100010, 10, 100000, 50010, 10, 50000};
+  AirFeatures feats = {0};
+  assert(air_features_set(&feats, AIR_OPT_FEATURE_REGIONAL_SPLIT, 1));
+  assert(air_features_set(&feats, AIR_OPT_FEATURE_CROSS_LOOP_LOANS, 0));
+  air_function_set_features(&f, feats);
+
+  AirCrossRequest r = {.count = NV, .source = source, .allocate = 1};
+  AirCross x = {0};
+  AirCrossLower l = {0};
+  assert(air_cross_build(&x, &f, &r));
+  f.block_counts = pgo_counts;
+  assert(x64_cross_plan(&x, &l));
+  assert(l.nsplits >= 1 && l.region_evictions >= 1);
+  assert(l.weighted_spill_after < l.weighted_spill_before);
+  assert(air_cross_lower(&x, &l) && air_valid(&l.out));
+
+  AirAllocation alloc = {0};
+  AirOffsets off = {0};
+  X64Layout layout = {0};
+  X64Stream code = {0};
+  assert(air_reserve_values(&l.out, &alloc));
+  for (unsigned k = 0; k < l.out.nb; ++k)
+    air_liveness_block(&l.out, &alloc, &l.out.block[k]);
+  X64Holes holes = {.out = l.live_out, .loan_read = l.loan_read, .regional_splits = l.nsplits};
+  assert(x64_allocate_mode(&l.out, &alloc, &layout, NULL, 0, l.regs, l.nlocations, &holes));
+  assert(x64_verify_allocation(&l.out, &alloc, &layout));
+  assert(x64_generate_mode(&l.out, &alloc, &layout, &off, &code, 0));
+  void *page = mmap(NULL, code.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(page != MAP_FAILED);
+  memcpy(page, code.bytes, code.len);
+  assert(!mprotect(page, code.len, PROT_READ | PROT_EXEC));
+  uint64_t (*fn)(uint64_t, uint64_t, uint64_t) = page;
+  for (unsigned ntry = 0; ntry < 64; ++ntry) {
+    uint64_t seed = UINT64_C(0x517cc1b727220a95) * (ntry + 1);
+    uint64_t vh = UINT64_C(0xdeadbeefcafebabe) ^ (ntry * 97);
+    uint64_t vals[6];
+    for (unsigned j = 0; j < 6; ++j) vals[j] = seed + (j * 13 + 9);
+    uint64_t acc = seed;
+    for (uint64_t k = ntry; k != 0; --k) {
+      for (unsigned j = 0; j < 6; ++j) {
+        acc += vals[j] + vals[j];
+        vals[j] ^= (j + 1);
+      }
+    }
+    for (uint64_t k = ntry + 4; k != 0; --k) {
+      acc = ((acc + vh) ^ vh) + vh;
+    }
+    uint64_t expected = acc;
+    for (unsigned j = 0; j < 6; ++j) expected += vals[j];
+    expected ^= vh;
+    assert(fn(ntry, seed, vh) == expected);
+  }
+  assert(!munmap(page, code.len));
+  dispose_code(&code, &holes, &layout, &off, &alloc);
+  air_cross_dispose(&l);
+  air_cross_free(&x);
+#undef ADD
+#undef GET
+#undef SET
+#undef IMM
+}
+
+/* Rejection gate: a single straight-line spilled use surrounded by a call
+ * cannot beat boundary reload/store transfer cost; the regional splitter must
+ * reject the plan cleanly and match baseline bytes identically. */
+static void regional_reject_unprofitable(void) {
+  AirValue v[256];
+  AirBlock b[4];
+  AirVar slots[8];
+  AirCrossSource source[8];
+  unsigned n = 0, start = 0;
+  enum { NV = 8 };
+  for (unsigned j = 0; j < NV; ++j) {
+    slots[j] = (AirVar){AIR_U64, 16};
+    source[j] = (AirCrossSource){j + 1, j + 400, AIR_U64, 1, 64, 1};
+  }
+#define ADD(OP, A, B, I) reg_emit_v(v, &n, AIR_##OP, (A), (B), (I))
+#define GET(S) ADD(VGET, 0, 0, S)
+#define SET(S, X) ADD(VSET, X, 0, S)
+#define IMM(X) ADD(IMM, 0, 0, X)
+  AirCall call = {0};
+  unsigned a0 = ADD(ARG, 0, 0, 0);
+  for (unsigned j = 0; j < NV; ++j) SET(j, ADD(ADD, a0, IMM(j + 1), 0));
+  b[0] = (AirBlock){.start = start, .end = n, .exit = AIR_JNZ, .result = a0, .target = 2}; start = n;
+  /* B1: call */
+  ADD(CALL, IMM((uintptr_t)loan_clobber_call), 0, 0);
+  b[1] = (AirBlock){.start = start, .end = n, .exit = AIR_JMP, .target = 3}; start = n;
+  /* B2: call */
+  ADD(CALL, IMM((uintptr_t)loan_clobber_call), 0, 0);
+  b[2] = (AirBlock){.start = start, .end = n, .exit = AIR_NEXT}; start = n;
+  /* B3: single use of each slot */
+  unsigned sum = IMM(0);
+  for (unsigned j = 0; j < NV; ++j) sum = ADD(ADD, sum, GET(j), 0);
+  b[3] = (AirBlock){.start = start, .end = n, .exit = AIR_RET, .result = sum};
+
+  AirFunction f = {.is_aot = 1, .block = b, .nb = 4, .calls = &call, .ncalls = 1,
+                   .v = v, .nv = n, .vars = slots, .nvars = NV,
+                   .argc = 1, .param_f64 = (uint8_t[]){0}};
+  assert(air_valid(&f));
+  size_t base_len = 0;
+  uint8_t *base_bytes = NULL;
+  for (unsigned mode = 0; mode < 2; ++mode) {
+    AirFeatures feats = {0};
+    assert(air_features_set(&feats, AIR_OPT_FEATURE_REGIONAL_SPLIT, mode == 1));
+    assert(air_features_set(&feats, AIR_OPT_FEATURE_CROSS_LOOP_LOANS, 0));
+    air_function_set_features(&f, feats);
+    AirCrossRequest r = {.count = NV, .source = source, .allocate = 1};
+    AirCross x = {0};
+    AirCrossLower l = {0};
+    assert(air_cross_build(&x, &f, &r));
+    assert(x64_cross_plan(&x, &l));
+    assert(l.nsplits == 0);
+    assert(air_cross_lower(&x, &l));
+    AirAllocation alloc = {0};
+    AirOffsets off = {0};
+    X64Layout layout = {0};
+    X64Stream code = {0};
+    assert(air_reserve_values(&l.out, &alloc));
+    for (unsigned k = 0; k < l.out.nb; ++k) air_liveness_block(&l.out, &alloc, &l.out.block[k]);
+    X64Holes holes = {.out = l.live_out};
+    assert(x64_allocate_mode(&l.out, &alloc, &layout, NULL, 0, l.regs, l.nlocations, &holes));
+    assert(x64_verify_allocation(&l.out, &alloc, &layout));
+    assert(x64_generate_mode(&l.out, &alloc, &layout, &off, &code, 0));
+    if (mode == 0) {
+      base_len = code.len;
+      base_bytes = malloc(base_len);
+      assert(base_bytes);
+      memcpy(base_bytes, code.bytes, base_len);
+    } else {
+      assert(code.len == base_len && !memcmp(code.bytes, base_bytes, base_len));
+    }
+    dispose_code(&code, &holes, &layout, &off, &alloc);
+    air_cross_dispose(&l);
+    air_cross_free(&x);
+  }
+  free(base_bytes);
+#undef ADD
+#undef GET
+#undef SET
+#undef IMM
+}
+
+/* Non-cross AirVar regional splitting via air_compile_x64_sysv:
+ * A function with 8 AirVars (saturating all 5 callee-saved GPRs) and a cold
+ * clobbering call inside a hot loop splits the spilled AirVar into a
+ * caller-saved GPR in the hot call-free blocks and transfers around the cold
+ * call. Also verifies feature policy precedence over AIR_REGIONAL_SPLIT env. */
+static void var_regional_cold_call_split(void) {
+  AirValue v[512];
+  AirBlock b[6];
+  AirVar slots[9];
+  unsigned n = 0, start = 0;
+  enum { NV = 9 };
+  for (unsigned j = 0; j < NV; ++j) slots[j] = (AirVar){AIR_U64, 16};
+#define ADD(OP, A, B, I) reg_emit_v(v, &n, AIR_##OP, (A), (B), (I))
+#define GET(S) ADD(VGET, 0, 0, S)
+#define SET(S, X) ADD(VSET, X, 0, S)
+#define IMM(X) ADD(IMM, 0, 0, X)
+  AirCall call = {0};
+  unsigned a0 = ADD(ARG, 0, 0, 0), a1 = ADD(ARG, 0, 0, 1), a2 = ADD(ARG, 0, 0, 2);
+  SET(0, a0); SET(1, a1); SET(2, a2);
+  for (unsigned j = 0; j < 6; ++j)
+    SET(3 + j, ADD(ADD, a1, IMM(j * 19 + 3), 0));
+  b[0] = (AirBlock){.start = start, .end = n, .exit = AIR_NEXT}; start = n;
+  unsigned gi = GET(0);
+  b[1] = (AirBlock){.start = start, .end = n, .exit = AIR_JNZ, .result = gi, .target = 3}; start = n;
+  unsigned res = GET(2);
+  for (unsigned j = 0; j < 6; ++j) res = ADD(ADD, res, GET(3 + j), 0);
+  b[2] = (AirBlock){.start = start, .end = n, .exit = AIR_RET, .result = res}; start = n;
+  unsigned acc = GET(2);
+  for (unsigned j = 0; j < 6; ++j) {
+    unsigned xj = GET(3 + j);
+    acc = ADD(ADD, acc, ADD(XOR, ADD(MUL, xj, IMM(j + 5), 0), xj, 0), 0);
+  }
+  acc = ADD(ADD, acc, GET(8), 0);
+  acc = ADD(XOR, acc, GET(8), 0);
+  SET(2, acc);
+  unsigned cond = ADD(AND, GET(0), IMM(15), 0);
+  b[3] = (AirBlock){.start = start, .end = n, .exit = AIR_JNZ, .result = cond, .target = 5}; start = n;
+  ADD(CALL, IMM((uintptr_t)loan_clobber_call), 0, 0);
+  SET(8, ADD(ADD, GET(8), IMM(11), 0));
+  b[4] = (AirBlock){.start = start, .end = n, .exit = AIR_NEXT}; start = n;
+  unsigned a2v = GET(2);
+  a2v = ADD(ADD, a2v, GET(8), 0);
+  a2v = ADD(XOR, a2v, GET(8), 0);
+  SET(2, a2v);
+  SET(0, ADD(SUB, GET(0), IMM(1), 0));
+  b[5] = (AirBlock){.start = start, .end = n, .exit = AIR_JMP, .target = 1};
+
+  uint32_t pgo_counts[6] = {10, 10000, 10, 9990, 40, 9990};
+  AirFunction input = {.is_aot = 1, .block = b, .nb = 6, .calls = &call, .ncalls = 1,
+                       .v = v, .nv = n, .vars = slots, .nvars = NV,
+                       .argc = 3, .param_f64 = (uint8_t[]){0, 0, 0},
+                       .block_counts = pgo_counts};
+  assert(air_valid(&input));
+
+  AirMachineCode mc[3] = {0};
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    /* mode 0: explicit policy OFF (overrides env=1);
+     * mode 1: explicit policy ON (overrides env=0);
+     * mode 2: policy OFF + env=0 (must match mode 0 byte-for-byte). */
+    assert(!setenv("AIR_REGIONAL_SPLIT", mode == 0 ? "1" : "0", 1));
+    assert(!setenv("AIR_CROSS_SSA_LOOP_LOANS", "0", 1));
+    AirFunction f = {0};
+    assert(air_function_clone(&input, &f));
+    f.block_counts = pgo_counts;
+    AirFeatures feats = {0};
+    assert(air_features_set(&feats, AIR_OPT_FEATURE_REGIONAL_SPLIT, mode == 1));
+    assert(air_features_set(&feats, AIR_OPT_FEATURE_CROSS_LOOP_LOANS, 0));
+    air_function_set_features(&f, feats);
+    assert(air_compile(AIR_TARGET_X64_SYSV, &f, &mc[mode]));
+    void *page = mmap(NULL, mc[mode].size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(page != MAP_FAILED);
+    memcpy(page, mc[mode].bytes, mc[mode].size);
+    assert(!mprotect(page, mc[mode].size, PROT_READ | PROT_EXEC));
+    uint64_t (*fn)(uint64_t, uint64_t, uint64_t) = page;
+    for (unsigned ntry = 0; ntry < 64; ++ntry) {
+      uint64_t seed = UINT64_C(0x6c62272e07bb0142) * (ntry + 1);
+      uint64_t init_acc = UINT64_C(0xfeedface12345678) ^ ntry;
+      uint64_t vals[6];
+      for (unsigned j = 0; j < 6; ++j) vals[j] = seed + (j * 19 + 3);
+      uint64_t exp_acc = init_acc;
+      for (uint64_t i = ntry; i != 0; --i) {
+        for (unsigned j = 0; j < 6; ++j)
+          exp_acc += (vals[j] * (j + 5)) ^ vals[j];
+        exp_acc = (exp_acc + vals[5]) ^ vals[5];
+        if ((i & 15) == 0) vals[5] += 11;
+        exp_acc = (exp_acc + vals[5]) ^ vals[5];
+      }
+      uint64_t expected = exp_acc;
+      for (unsigned j = 0; j < 6; ++j) expected += vals[j];
+      assert(fn(ntry, seed, init_acc) == expected);
+    }
+    assert(!munmap(page, mc[mode].size));
+    f.block_counts = NULL;
+    air_function_free(&f);
+  }
+  /* Policy OFF with env=1 must match Policy OFF with env=0 byte-for-byte. */
+  assert(mc[0].size == mc[2].size && !memcmp(mc[0].bytes, mc[2].bytes, mc[0].size));
+  /* Policy ON must actually transform code via regional splitting. */
+  assert(mc[1].size != mc[0].size || memcmp(mc[1].bytes, mc[0].bytes, mc[0].size) != 0);
+  for (unsigned mode = 0; mode < 3; ++mode) air_machine_code_dispose(&mc[mode]);
+  unsetenv("AIR_REGIONAL_SPLIT");
+  unsetenv("AIR_CROSS_SSA_LOOP_LOANS");
+#undef ADD
+#undef GET
+#undef SET
+#undef IMM
+}
+
 int main(void) {
+  regional_cold_call_split();
+  regional_pgo_eviction();
+  regional_reject_unprofitable();
+  var_regional_cold_call_split();
   loop_loan_region();
   const unsigned loan_alloc_modes[] = {0, AIR_X64_OPT_GLOBAL_REGALLOC, AIR_X64_OPT_GRAPH_REGALLOC};
   for (unsigned i = 0; i < 3; ++i) {

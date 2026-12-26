@@ -11,6 +11,9 @@
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
 #include "air/block_tco.h"
+#if !AIR_X64_WIN64
+#include "air/x64_region_split.h"
+#endif
 #include "cfg_slot_branches.inc"
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
 #include "air/block_unroll.h"
@@ -82,18 +85,15 @@ static int x64_validate_fn(const AirFunction *f, AirCompileError *error) {
   return 1;
 }
 
-static int x64_codegen_assigned(AirFunction *f, AirAllocation *a, AirMachineCode *out,
-                                AirRelocs *relocs, AirCompileError *error,
-                                const int *assigned, unsigned nassigned, X64Holes *holes) {
-  if (!x64_validate_fn(f, error)) return 0;
-  X64Layout layout = {0};
+static int x64_generate_allocated(AirFunction *f, AirAllocation *a, X64Layout *layout,
+                                  AirMachineCode *out, AirRelocs *relocs,
+                                  AirCompileError *error, X64Holes *holes) {
   AirOffsets off = {0};
   X64Stream code = {0};
-  int ok = x64_allocate_mode(f, a, &layout, NULL, 0, assigned, nassigned, holes) &&
-           x64_generate_mode(f, a, &layout, &off, &code, 0) &&
+  int ok = x64_generate_mode(f, a, layout, &off, &code, 0) &&
            air_begin_relocs(relocs, f, off.nblob_refs);
   if (ok && f->x64_opt_stats) {
-    f->x64_opt_stats->remat_values = layout.remat_values;
+    f->x64_opt_stats->remat_values = layout->remat_values;
     f->x64_opt_stats->spill_slots = a->slots;
   }
   if (ok && relocs) {
@@ -110,11 +110,11 @@ static int x64_codegen_assigned(AirFunction *f, AirAllocation *a, AirMachineCode
   if (ok && f->x64_opt_stats) {
     extern void air_x64_notify_layout(const AirFunction *,const AirAllocation *,int32_t,
                                       const unsigned *,const unsigned *,const uint8_t *,size_t);
-    air_x64_notify_layout(f,a,layout.var_base_disp,off.block,off.end,code.bytes,code.len);
+    air_x64_notify_layout(f,a,layout->var_base_disp,off.block,off.end,code.bytes,code.len);
   }
   if (holes) free(holes->tree);
-  free(layout.arg_is_reg);
-  free(layout.arg_loc);
+  free(layout->arg_is_reg);
+  free(layout->arg_loc);
   free(off.value);
   free(off.end);
   free(off.block);
@@ -126,9 +126,23 @@ static int x64_codegen_assigned(AirFunction *f, AirAllocation *a, AirMachineCode
                                                    : "x86-64 code generation or relocation failed",
                             code.rejected_line);
   }
-  f->x64_frame_base_disp=layout.frame_base_disp;
+  f->x64_frame_base_disp=layout->frame_base_disp;
   *out = (AirMachineCode){code.bytes, code.len};
   return 1;
+}
+
+static int x64_codegen_assigned(AirFunction *f, AirAllocation *a, AirMachineCode *out,
+                                AirRelocs *relocs, AirCompileError *error,
+                                const int *assigned, unsigned nassigned, X64Holes *holes) {
+  if (!x64_validate_fn(f, error)) return 0;
+  X64Layout layout = {0};
+  if (!x64_allocate_mode(f, a, &layout, NULL, 0, assigned, nassigned, holes)) {
+    if (holes) free(holes->tree);
+    free(layout.arg_is_reg);
+    free(layout.arg_loc);
+    return air_compile_fail(error, "x86-64 code generation or relocation failed", 0);
+  }
+  return x64_generate_allocated(f, a, &layout, out, relocs, error, holes);
 }
 
 int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out,
@@ -162,7 +176,7 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   int ok = 0;
   if (!air_cross_build_mode(&x, f, &trial, simd) || !x64_cross_plan(&x, &l))
     goto done;
-  if (edges && !l.loan_id) {
+  if (edges && !l.loan_id && !l.nsplits) {
     l.direct_edge = x64_cross_edge_take;
     l.direct_edge_ctx = &edge_plans;
   }
@@ -186,7 +200,8 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
     air_liveness_block(&l.out, &a, l.out.block + b);
   if (l.out.ncalls) (void)air_mark_sibling_tail_calls(&l.out);
   X64Holes holes = {.out = l.live_out, .simd = simd, .loan_read = l.loan_read,
-                    .edge_plans = edge_plans.count ? &edge_plans : NULL};
+                    .edge_plans = edge_plans.count ? &edge_plans : NULL,
+                    .regional_splits = l.nsplits};
   if (!x64_codegen_assigned(&l.out, &a, &code, relocs ? &refs : NULL, NULL,
                             l.regs, l.nlocations, &holes)) {
     if (f->x64_opt_stats) *f->x64_opt_stats = stats;
@@ -211,6 +226,10 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
     fprintf(stderr,"cross-edge-transfer x64 edges=%u moves=%u removed=%u machine=%u cycles=%u noops=%u splits=%u\n",
             edge_plans.count,moves,2*moves,steps,cycles,noops,splits);
   }
+  if (l.nsplits && getenv("AIR_CROSS_SSA_TRACE"))
+    fprintf(stderr, "cross-regional-split blocks=%u splits=%u evictions=%u reloads=%u stores=%u traffic=%.1f->%.1f\n",
+            f->nb, l.nsplits, l.region_evictions, l.region_reloads, l.region_stores,
+            l.weighted_spill_before, l.weighted_spill_after);
   if (l.snapshots && getenv("AIR_CROSS_SSA_TRACE"))
     fprintf(stderr, "cross-snapshot x64 blocks=%u reads=%u reused=%u values=%u->%u\n",
             f->nb, l.snapshot_reads, l.snapshot_reuses, f->nv, l.out.nv);
@@ -403,6 +422,38 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   }
 #endif
   if (ok && f->ncalls) (void)air_mark_sibling_tail_calls(f);
+#if !AIR_X64_WIN64
+  if (ok && (!cross || !cross->applied) && x64_var_region_split_eligible(f)) {
+    AirX64OptStats pre_stats = {0};
+    if (f->x64_opt_stats) pre_stats = *f->x64_opt_stats;
+    X64Layout base_layout = {0};
+    int base_ok = x64_allocate_mode(f, &a, &base_layout, NULL, 0, NULL, 0, NULL);
+    if (base_ok && a.var_slots > 0 &&
+        x64_var_region_split_try(f, &a, &pre_stats, out, relocs, x64_codegen_assigned)) {
+      free(base_layout.arg_is_reg);
+      free(base_layout.arg_loc);
+      air_release_allocation(&a);
+#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+      if (f == &guarded) entry->x64_frame_base_disp = guarded.x64_frame_base_disp;
+      free(guarded.v); free(guarded.block);
+#endif
+      return 1;
+    }
+    if (base_ok) {
+      ok = x64_generate_allocated(f, &a, &base_layout, out, relocs, error, NULL);
+    } else {
+      free(base_layout.arg_is_reg);
+      free(base_layout.arg_loc);
+      ok = air_compile_fail(error, "x86-64 code generation or relocation failed", 0);
+    }
+    air_release_allocation(&a);
+#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+    if (ok && f == &guarded) entry->x64_frame_base_disp = guarded.x64_frame_base_disp;
+    free(guarded.v); free(guarded.block);
+#endif
+    return ok;
+  }
+#endif
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);
 #if !AIR_X64_WIN64

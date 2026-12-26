@@ -38,7 +38,7 @@ static void x64_hole_frames(const AirFunction *f, const AirAllocation *a, X64Lay
     }
   }
   for (; candidates; candidates &= candidates - 1) {
-    unsigned slot = __builtin_ctzll(candidates), available = h->palette[0];
+    unsigned slot = __builtin_ctzll(candidates), available = h->palette[0] & (h->regional_splits ? a->saved_gprs : ~0u);
     uint64_t bit = UINT64_C(1) << slot;
     for (unsigned b = 0; b < f->nb; ++b)
       if (used[b] & bit)
@@ -83,7 +83,7 @@ static void x64_hole_vars(const AirFunction *f, AirAllocation *a, X64Holes *h,
       const AirValue *v = f->v + i;
       busy |= x64_hole_bit(f, a, v, prefix);
       if (v->op == AIR_CALL || v->op == AIR_BOUNDS_CHECK)
-        busy |= 0xffff0000u;
+        busy |= 0xffff0000u | (h->regional_splits ? (h->palette[0] & ~a->saved_gprs) : 0u);
     }
     for (unsigned i = bb->start; i < bb->end; ++i) {
       const AirValue *v = f->v + i;
@@ -173,12 +173,12 @@ static unsigned x64_hole_free(const X64Holes *h, unsigned cls, unsigned start, u
   return h->palette[cls] & ~(busy >> (16 * cls));
 }
 
-static int x64_hole_local(X64Holes *h, AirType type, unsigned start, unsigned end,
-                          unsigned *until) {
+static int x64_hole_local_mask(X64Holes *h, AirType type, unsigned start, unsigned end,
+                               unsigned *until, unsigned allowed) {
   if (type == AIR_SVEC)
     return -1;
   unsigned cls = !!air_is_xmm_type(type);
-  for (unsigned mask = x64_hole_free(h, cls, start, end); mask; mask &= mask - 1) {
+  for (unsigned mask = x64_hole_free(h, cls, start, end) & allowed; mask; mask &= mask - 1) {
     unsigned r = __builtin_ctz(mask), index = r + 16 * cls;
     if (until[index] <= start) {
       until[index] = end;
@@ -187,6 +187,11 @@ static int x64_hole_local(X64Holes *h, AirType type, unsigned start, unsigned en
     }
   }
   return -1;
+}
+
+static inline int x64_hole_local(X64Holes *h, AirType type, unsigned start, unsigned end,
+                                 unsigned *until) {
+  return x64_hole_local_mask(h, type, start, end, until, ~0u);
 }
 
 /* The physical kill is the very next instruction. Earlier snapshots

@@ -74,6 +74,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("cross-alloc", cross_alloc, 0) \
   X("cross-simd", cross_simd, 0) \
   X("cross-loop-loans", cross_loop_loans, 0) \
+  X("regional-split", regional_split, 0) \
   X("cross-snapshots", cir_options.cross_snapshots, false) \
   X("cross-direct-exports", cir_options.cross_direct_exports, false) \
   X("cross-edge-transfers", cross_edge_transfers, 0) \

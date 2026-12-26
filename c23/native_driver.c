@@ -537,7 +537,8 @@ static void parse(Options *o, const Args *a) {
     if(o->jit||o->holyc) {
         static const char *const native_cross_parent_flags[]={
             "--air-cross-ssa","--no-air-cross-ssa","--air-cross-alloc","--no-air-cross-alloc",
-            "--air-cross-simd","--no-air-cross-simd","--air-cross-loop-loans","--no-air-cross-loop-loans",NULL};
+            "--air-cross-simd","--no-air-cross-simd","--air-cross-loop-loans","--no-air-cross-loop-loans",
+            "--air-regional-split","--no-air-regional-split",NULL};
         for(size_t fi=0;fi<o->frontend.n;fi++)
             if(among(o->frontend.v[fi],native_cross_parent_flags))
                 error("native cross feature switches require native C AOT, not JIT/HolyC",o->frontend.v[fi]);
@@ -1533,6 +1534,7 @@ static void help(void) {
          "  --[no-]air-cross-alloc           Cross-SSA allocation\n"
          "  --[no-]air-cross-simd            Cross-block typed SIMD residency\n"
          "  --[no-]air-cross-loop-loans      SysV cross-SSA spill reload loan\n"
+         "  --[no-]air-regional-split        Profile-weighted regional live-range splitting\n"
          "  --[no-]air-c-direct-risc-frame-offsets   Direct typed frame offsets, native AArch64/RV64 C (aggressive default)\n"
          "  --[no-]air-cross-edge-transfers  Native resident scalar phi-edge transfers (aggressive default)\n"
          "  --air-global-ssa / --no-air-global-ssa   Opt-in small leaves at -O1; default at -O2/-O3\n"

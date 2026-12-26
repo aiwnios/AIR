@@ -212,7 +212,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
   X64UnitSet us = {0};
   X64PendingMove *pend = NULL;
   const X64Holes *holes = L->holes;
-  uint16_t cs_mask = holes ? holes->palette[0] : 0;
+  uint16_t cs_mask = holes ? (uint16_t)(holes->palette[0] & (holes->regional_splits ? a->saved_gprs : 0xffffu)) : 0;
   for (int j=0; j<n_cs; ++j) cs_mask |= (uint16_t)(1u<<cs_pool[j]);
   unsigned ncall = 0, ndiv = 0, nshift = 0, npend = 0, pend_cap = 0, nslots = 0;
   if (!bw || !piece_last || !slot_of) goto done;
@@ -446,8 +446,9 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
      * served a use, spill only the remaining suffix. */
     if (pick < 0 && available && !(is_fpr && need_cs)) {
       const unsigned *busy = is_fpr ? busy_x : busy_g;
-      for (; available; available &= available - 1) {
-        unsigned r = __builtin_ctz(available);
+      unsigned hole_avail = (holes && holes->regional_splits && !is_fpr && need_cs) ? (available & cs_mask) : available;
+      for (; hole_avail; hole_avail &= hole_avail - 1) {
+        unsigned r = __builtin_ctz(hole_avail);
         if (holder[r] < 0 && busy[r] <= p && !(forbid & (1u << r))) {
           pick = r;
           break;
@@ -811,11 +812,26 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
         if (!L->abi.explicit_profile && !L->classic_pop) {
           unsigned available = 0;
           for (int j = 0; j < ng; j++) available |= 1u << gp[j];
-          available &= ~(incoming | AIR_X64_WORD_DIV_FIXED_MASK | (1u << 1) |
-                         t.saved_gprs | *leaf_reserved);
+          int regional_on = (f->x64_opt_flags & AIR_OPT_FEATURES)
+              ? air_function_feature_enabled(f, AIR_OPT_FEATURE_REGIONAL_SPLIT)
+              : (getenv("AIR_REGIONAL_SPLIT") && !strcmp(getenv("AIR_REGIONAL_SPLIT"), "1"));
+          unsigned fixed_clob = AIR_X64_WORD_DIV_FIXED_MASK | (1u << 1);
+          if (regional_on) {
+            fixed_clob = 0;
+            for (unsigned vi = 0; vi < f->nv; vi++) {
+              AirOp op = f->v[vi].op;
+              if (op == AIR_SDIV || op == AIR_UDIV || op == AIR_SMOD ||
+                  op == AIR_UMOD || op == AIR_UMULHI)
+                fixed_clob |= AIR_X64_WORD_DIV_FIXED_MASK;
+              else if ((op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) &&
+                       f->v[vi].b < f->nv && f->v[f->v[vi].b].op != AIR_IMM)
+                fixed_clob |= 1u << 1;
+            }
+          }
+          available &= ~(incoming | fixed_clob | t.saved_gprs | *leaf_reserved);
           unsigned extra = use_classic_holes
-              ? x64_loop_homes(f, &t, active, available)
-              : x64_loop_homes_wide(f, &t, region, available);
+              ? x64_loop_homes_ex(f, &t, active, available, regional_on)
+              : x64_loop_homes_wide(f, &t, region, available, regional_on);
           if (extra) {
             x64_bind_slot_reads(f, &t, L, extra, use_classic_holes ? NULL : region);
             *leaf_reserved |= extra;
