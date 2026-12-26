@@ -25,7 +25,9 @@ enum {
   AIR_X64_SELECT_LABEL_DISPATCH = 4u,
   /* C O3 AOT policy, independent of the scheduling tier. Requires REMAT. */
   AIR_X64_SELECT_GRAPH_LEAF_REMAT = 8u,
-  AIR_X64_SELECT_LABEL_MASK = 16u
+  AIR_X64_SELECT_LABEL_MASK = 16u,
+  /* Individually disable the aggressive AOT paired-stripe transform. */
+  AIR_X64_SELECT_PAIR_TILE = 64u
 };
 
 #ifndef AIR_EXPERIMENTAL_E2K_SSA
@@ -170,7 +172,9 @@ typedef enum {
   /* Two qword pairs; all three 16-byte spans snapshotted before store.
    * D[j] += X[j^1] + Y[j] (PAIR_ADD64), or
    * D[j] += X[j^1] + lo32(X[j]^Y[j])*hi32(X[j]^Y[j]) (PAIR_MUL32).
-   * Requires ACCUMULATE flag; these modes consume both b and c. */
+   * Requires ACCUMULATE flag; these modes consume both b and c.
+   * On a typed V128_LANE_RR these same lanes are pure contributions
+   * from X,Y (no implicit D, no ACCUMULATE, 2 x u64 only). */
   AIR_LANE_PAIR_ADD64=30, AIR_LANE_PAIR_MUL32=31,
   /* Packed IEEE-754 min/max/sqrt and intra-vector prefix scan / splat-last
    * for register-SSA V128/V256/V512 & AIR_SVEC ops (placed above the

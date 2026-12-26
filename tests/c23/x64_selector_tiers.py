@@ -16,9 +16,12 @@ with tempfile.TemporaryDirectory() as td:
     path = Path(td)
     c, asm = path/"body.c", path/"body.s"
     c.write_text(source)
-    def policy(flags, expected, graph=False, label_mask=False):
+    def selected(flags):
         sp.run([cc, *flags, "--air-opt-stats", "-S", str(c), "-o", str(asm)], check=True)
         masks = dict(re.findall(r"# AIR x64 selectors (\w+): requested=0x([0-9a-f]+)", asm.read_text()))
+        return masks
+    def policy(flags, expected, graph=False, label_mask=False):
+        masks = selected(flags)
         wanted = (expected & built) | (8 if graph else 0) | (16 if label_mask else 0)
         assert int(masks["probe"], 16) == wanted, (flags, masks, wanted)
         assert masks["ms_probe"] == "0", (flags, masks)
@@ -47,3 +50,16 @@ with tempfile.TemporaryDirectory() as td:
     policy(["--no-air-x64-label-mask", "-O3", "--air-x64-label-mask"], 7, graph=True, label_mask=True)
     policy(["-O3", "--no-air-x64-label-mask", "--no-air-x64-graph-leaf-remat"], 7)
     policy(["-O3", "-fasynchronous-unwind-tables"], 7)
+
+
+    # Test just this bit so other independent aggressive selectors can vary.
+    for flags, expected in (
+        (["-O3-aggressive"], True), (["--air-tier3"], True),
+        (["-O3-aggressive", "--no-air-x64-pair-tile"], False),
+        (["-O3-aggressive", "--no-air-x64-pair-tile", "--air-x64-pair-tile"], True),
+        (["--air-tier3", "-O3", "--air-x64-pair-tile"], False),
+        (["-O2", "--air-x64-pair-tile"], False),
+    ):
+        masks = selected(flags)
+        assert bool(int(masks["probe"], 16) & 64) == expected, (flags, masks)
+        assert masks["ms_probe"] == "0", (flags, masks)

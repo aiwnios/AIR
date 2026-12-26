@@ -9,7 +9,7 @@
 #include <sys/mman.h>
 #endif
 
-typedef struct { AirFunction f; AirValue v[128]; AirBlock b[8]; AirVar slots[2]; uint8_t abi[3]; } Fx;
+typedef struct { AirFunction f; AirValue v[128]; AirBlock b[8]; AirVar slots[9]; uint8_t abi[5]; } Fx;
 static unsigned e(Fx *x,AirOp op,AirType type,unsigned a,unsigned b,int aux,uint64_t imm) {
  unsigned i=x->f.nv++;assert(i<128);x->v[i]=(AirValue){.op=op,.type=type,.a=a,.b=b,.aux=aux,.imm=imm};return i;
 }
@@ -81,6 +81,147 @@ static void raw_op(void){
   assert(!munmap((void*)fn,mc.size));air_machine_code_dispose(&mc);
  }
 }
+/* Pure register term, combining it with a separately snapshotted D. */
+static void raw_rr(void){
+ for(unsigned mode=0;mode<2;mode++)for(unsigned same=0;same<2;same++)for(unsigned aot=0;aot<2;aot++){
+  Fx x;begin(&x,0);x.f.loop_vectorize=0;x.f.is_aot=aot;
+  unsigned d=arg(&x,0),xp=arg(&x,1),yp=arg(&x,2);
+  unsigned xv=e(&x,AIR_V128_LOAD,AIR_SVEC,xp,0,0,0);x.v[xv].vec_bytes=16;
+  unsigned yv=e(&x,AIR_V128_LOAD,AIR_SVEC,yp,0,0,0);x.v[yv].vec_bytes=16;
+  unsigned dv=e(&x,AIR_V128_LOAD,AIR_SVEC,d,0,0,0);x.v[dv].vec_bytes=16;
+  unsigned t=e(&x,AIR_V128_LANE_RR,AIR_SVEC,xv,same?xv:yv,mode?AIR_LANE_PAIR_MUL32:AIR_LANE_PAIR_ADD64,8);
+  x.v[t].vec_bytes=16;
+  unsigned sum=e(&x,AIR_V128_LANE_RR,AIR_SVEC,dv,t,AIR_LANE_ADD,8);x.v[sum].vec_bytes=16;
+  e(&x,AIR_V128_STORE,AIR_U64,d,sum,0,0);block(&x,AIR_RET,d,0);
+  assert(air_valid(&x.f));x.v[t].imm=4;assert(!air_valid(&x.f));x.v[t].imm=8;
+  x.v[t].aux|=AIR_LANE_ACCUMULATE;assert(!air_valid(&x.f));x.v[t].aux&=~AIR_LANE_ACCUMULATE;
+  for(unsigned width=32;width<=64;width*=2){
+   x.v[xv].vec_bytes=x.v[yv].vec_bytes=x.v[dv].vec_bytes=x.v[t].vec_bytes=x.v[sum].vec_bytes=width;
+   assert(!air_valid(&x.f));
+  }
+  x.v[xv].vec_bytes=x.v[yv].vec_bytes=x.v[dv].vec_bytes=x.v[t].vec_bytes=x.v[sum].vec_bytes=16;
+  AirMachineCode mc={0};assert(!air_compile_copy(AIR_TARGET_AARCH64,&x.f,&mc));
+  assert(!air_compile_copy(AIR_TARGET_WASM64,&x.f,&mc));
+  x.f.x64_no_sse=1;assert(!air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&mc));x.f.x64_no_sse=0;
+  Fn fn=compile(&x.f,&mc);uint64_t seed=UINT64_C(0x920e61aec0de81);
+  for(unsigned k=0;k<1024;k++){
+   unsigned char got[112],want[112];for(unsigned j=0;j<sizeof got;j+=8){uint64_t q=next(&seed);memcpy(got+j,&q,8);}memcpy(want,got,sizeof got);
+   unsigned da=k%24,xa=(k*7)%48,ya=(k*13)%72;
+   uint64_t D[2],X[2],Y[2];memcpy(D,want+da,16);memcpy(X,want+xa,16);memcpy(Y,want+(same?xa:ya),16);
+   for(unsigned j=0;j<2;j++){uint64_t key=X[j]^Y[j];D[j]+=X[j^1]+(mode?(uint64_t)(uint32_t)key*(key>>32):Y[j]);}
+   memcpy(want+da,D,16);assert(fn(got+da,got+xa,got+ya)==(uint64_t)(uintptr_t)(got+da));assert(!memcmp(got,want,sizeof got));
+  }
+  assert(!munmap((void*)fn,mc.size));air_machine_code_dispose(&mc);
+ }
+}
+/* A nested stripe fixture: all indices/bases are private SSA slots; the
+ * external arrays may overlap arbitrarily. bad selects a structural veto. */
+static unsigned vs(Fx*x,unsigned s){return e(x,AIR_VGET,AIR_U64,0,0,0,s);}
+static void put(Fx*x,unsigned s,unsigned v){e(x,AIR_VSET,AIR_U64,v,0,0,s);}
+static unsigned at(Fx*x,unsigned s,unsigned off){return op(x,AIR_ADD,vs(x,s),off);}
+static unsigned nest_addr(Fx*x,unsigned s,int swapped){
+ unsigned i=vs(x,8);if(swapped)i=op(x,AIR_XOR,i,imm(x,1));
+ return at(x,s,op(x,AIR_MUL,i,imm(x,8)));
+}
+static void nest(Fx*x,int bad){
+ begin(x,1);x->f.nvars=9;x->f.argc=4;for(unsigned a=0;a<9;a++)x->slots[a].type=AIR_U64;
+ for(unsigned a=0;a<4;a++)put(x,2+a,arg(x,a)); /* D,Xroot,Kroot,N -> 2,3,4,5 */
+ put(x,6,vs(x,3));put(x,1,imm(x,0));block(x,AIR_JMP,0,2);
+ put(x,6,at(x,3,op(x,AIR_MUL,vs(x,1),imm(x,bad==1?32:64))));
+ put(x,7,at(x,4,op(x,AIR_MUL,vs(x,1),imm(x,8))));put(x,0,imm(x,0));block(x,AIR_JMP,0,5);
+ unsigned cmp=e(x,AIR_ICMP,AIR_BOOL,vs(x,1),vs(x,5),bad==2?AIR_CC_ULE:AIR_CC_ULT,0);
+ block(x,AIR_JNZ,cmp,1);block(x,AIR_RET,vs(x,bad==3?6:1),0);
+ /* Use the source lowering's separately materialized indexing expressions,
+  * not a pre-CSE synthetic where the legacy pair cost gate intentionally declines. */
+ put(x,8,vs(x,0)); /* inlined scalar-round IV alias, proved by the existing pair matcher */
+ /* Same dead scalar assert predicates emitted by the frontend after the
+  * two pure source assertions; the runtime tile guard cannot rely on them. */
+ (void)e(x,AIR_ICMP,AIR_BOOL,vs(x,8),imm(x,8),AIR_CC_ULT,0);
+ (void)e(x,AIR_ICMP,AIR_BOOL,op(x,AIR_AND,vs(x,2),imm(x,7)),imm(x,0),AIR_CC_EQ,0);
+ unsigned u=ld(x,nest_addr(x,6,0),8),v=ld(x,nest_addr(x,7,0),8),k=op(x,AIR_XOR,u,v);
+ unsigned hi=op(x,AIR_SHR,k,imm(x,32));
+ unsigned term=op(x,AIR_MUL,e(x,AIR_ZEXT,AIR_U64,k,0,4,0),e(x,AIR_ZEXT,AIR_U64,hi,0,4,0));
+ st(x,nest_addr(x,2,1),op(x,AIR_ADD,ld(x,nest_addr(x,2,1),8),u));
+ st(x,nest_addr(x,2,0),op(x,AIR_ADD,ld(x,nest_addr(x,2,0),8),term));
+ put(x,0,op(x,AIR_ADD,vs(x,0),imm(x,1)));block(x,AIR_JMP,0,5);
+ cmp=e(x,AIR_ICMP,AIR_BOOL,vs(x,0),imm(x,8),AIR_CC_ULT,0);block(x,AIR_JNZ,cmp,4);
+ put(x,1,op(x,AIR_ADD,vs(x,1),imm(x,bad==4?2:1)));block(x,AIR_JMP,0,2);
+ assert(air_valid(&x->f));
+}
+static unsigned terms(const AirFunction*f){
+ unsigned n=0;
+ for(unsigned i=0;i<f->nv;i++){
+  n+=f->v[i].op==AIR_V128_LANE_RR && f->v[i].aux==AIR_LANE_PAIR_MUL32;
+ }
+ return n;
+}
+static void tile_guard(void){
+ Fx x;begin(&x,1);x.f.argc=5;x.f.vcap=128;x.f.loop_vectorize=0;
+ unsigned j=arg(&x,0),n=arg(&x,1),d=arg(&x,2),u=arg(&x,3),k=arg(&x,4);
+ unsigned bad=air_pt_bad(&x.f,j,n,d,u,k);block(&x,AIR_RET,bad,0);
+ AirMachineCode mc={0};typedef uint64_t(*Guard)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+ Guard guard=(Guard)compile(&x.f,&mc);
+ assert(!guard(0,2,200,264,264)); /* exactly adjacent; read/read overlaps */
+ assert(guard(0,2,200,73,1000));assert(!guard(0,2,200,72,1000));
+ assert(guard(0,2,200,1000,129));assert(!guard(0,2,200,1000,128));
+ assert(guard(0,1,0,128,256));assert(guard(7,3,0,128,256));
+ assert(!guard(UINT64_MAX-2,UINT64_MAX,0,128,256));
+ assert(guard(UINT64_MAX-1,UINT64_MAX,0,128,256));
+ assert(!guard(0,2,UINT64_MAX-64,128,256));assert(guard(0,2,UINT64_MAX-63,128,256));
+ assert(!guard(0,2,0,UINT64_MAX-128,256));assert(guard(0,2,0,UINT64_MAX-127,256));
+ assert(!guard(0,2,0,128,UINT64_MAX-72));assert(guard(0,2,0,128,UINT64_MAX-71));
+ assert(!munmap((void*)guard,mc.size));air_machine_code_dispose(&mc);
+}
+static void tile_test(void){
+ Fx x;AirFunction w;AirMachineCode mc={0};
+ nest(&x,0);assert(air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2));
+ assert(!terms(&w));free(w.v);free(w.block);
+ /* The selector alone cannot opt ordinary O3 in; the policy alone
+  * cannot ignore an explicit per-feature opt-out. */
+ for(unsigned only=0;only<2;only++){
+  nest(&x,0);
+  if(only)x.f.x64_select|=AIR_X64_SELECT_PAIR_TILE;
+  else x.f.x64_opt_flags|=AIR_X64_OPT_AGGRESSIVE_AOT;
+  assert(air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2));
+  assert(!terms(&w));free(w.v);free(w.block);
+ }
+ /* A tier hint on a non-AOT function must not admit this transform. */
+ nest(&x,0);x.f.is_aot=0;x.f.x64_opt_flags|=AIR_X64_OPT_AGGRESSIVE_AOT;x.f.x64_select|=AIR_X64_SELECT_PAIR_TILE;
+ if(air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2)){
+  assert(!terms(&w));free(w.v);free(w.block);
+ }
+ for(int bad=1;bad<=4;bad++){
+  nest(&x,bad);x.f.x64_opt_flags|=AIR_X64_OPT_AGGRESSIVE_AOT;x.f.x64_select|=AIR_X64_SELECT_PAIR_TILE;
+  if(air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2)){
+   assert(!terms(&w));free(w.v);free(w.block);
+  }
+ }
+ nest(&x,0);x.f.x64_opt_flags|=AIR_X64_OPT_AGGRESSIVE_AOT;x.f.x64_select|=AIR_X64_SELECT_PAIR_TILE;
+ assert(air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2));
+ assert(air_valid(&w)&&terms(&w)==8);free(w.v);free(w.block);
+ typedef uint64_t(*NestFn)(void*,void*,void*,uint64_t);
+ NestFn fn=(NestFn)compile(&x.f,&mc);uint64_t seed=UINT64_C(0xacce551bd920);
+ for(unsigned test=0;test<256;test++){
+  unsigned char got[2048],want[2048];
+  for(unsigned j=0;j<sizeof got;j+=8){uint64_t q=next(&seed);memcpy(got+j,&q,8);}
+  memcpy(want,got,sizeof got);
+  unsigned d=600+(test%15),u=64,k=1744+(test%13),n=(unsigned[]){0,1,2,3,5,16,17}[test%7];
+  switch(test%8){
+  case 1:u=d-64;break; /* D overlaps only the second stripe */
+  case 2:k=d-64;break; /* D overlaps only the last 8 newly read secret bytes */
+  case 3:u=d+64;break; /* exact adjacent boundary */
+  case 4:k=u;break; /* overlapping read-only arrays */
+  case 5:u=d+1;break;case 6:k=d+1;break;case 7:u=d-127;break;
+  }
+  for(unsigned j=0;j<n;j++)for(unsigned i=0;i<8;i++){
+   uint64_t a,b,old;memcpy(&a,want+u+64*j+8*i,8);memcpy(&b,want+k+8*j+8*i,8);
+   uint64_t key=a^b;memcpy(&old,want+d+8*(i^1),8);old+=a;memcpy(want+d+8*(i^1),&old,8);
+   memcpy(&old,want+d+8*i,8);old+=(uint64_t)(uint32_t)key*(key>>32);memcpy(want+d+8*i,&old,8);
+  }
+  assert(fn(got+d,got+u,got+k,n)==n && !memcmp(got,want,sizeof got));
+ }
+ assert(!munmap((void*)fn,mc.size));air_machine_code_dispose(&mc);
+}
 static void run(void){
  for(unsigned aot=0;aot<2;aot++)for(unsigned mul=0;mul<2;mul++)for(unsigned trip=64;trip<=66;trip+=2){
   Fx x;AirMachineCode scalar={0},vector={0};build(&x,0,trip,mul,0,0);x.f.is_aot=aot;Fn a=compile(&x.f,&scalar);
@@ -100,6 +241,6 @@ static void run(void){
 #endif
 int main(void){eligibility();
 #if defined(__x86_64__) && defined(__linux__)
-raw_op();run();
+raw_op();raw_rr();tile_guard();tile_test();run();
 #endif
 return 0;}

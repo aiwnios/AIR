@@ -127,6 +127,12 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
         return air_compile_fail(error,"256-bit register-SSA vector op requires x86-64 AVX2",
                                 (unsigned)f->v[i].line);
     }
+    if (f->v[i].op == AIR_V128_LANE_RR &&
+        (f->v[i].aux == AIR_LANE_PAIR_ADD64 || f->v[i].aux == AIR_LANE_PAIR_MUL32) &&
+        ((target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64) ||
+         f->x64_no_sse || f->v[i].vec_bytes != 16 || f->v[i].imm != 8))
+      return air_compile_fail(error, "paired register contribution requires x86-64 SSE2 and 2 x u64",
+                              (unsigned)f->v[i].line);
     if(f->v[i].op==AIR_V128_LANE_MEM &&
        (((unsigned)f->v[i].aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_ADD64 || ((unsigned)f->v[i].aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_MUL32) &&
        ((target!=AIR_TARGET_X64_SYSV && target!=AIR_TARGET_X64_WIN64)||f->x64_no_sse))

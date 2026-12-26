@@ -505,7 +505,7 @@ static int air_function_descriptor_valid(const AirFunction *f) {
       !(f->x64_opt_flags & AIR_X64_OPT_ICACHE_SELECTIVE16)) return 0;
   if (f->x64_select & ~(AIR_X64_SELECT_FRAME_XOR | AIR_X64_SELECT_NARROW_EQ_MEM |
                         AIR_X64_SELECT_LABEL_DISPATCH | AIR_X64_SELECT_GRAPH_LEAF_REMAT |
-                        AIR_X64_SELECT_LABEL_MASK))
+                        AIR_X64_SELECT_LABEL_MASK | AIR_X64_SELECT_PAIR_TILE))
     return 0;
   if (f->x64_opt_flags & ~(uint32_t)AIR_X64_OPT_KNOWN_MASK) return 0;
   if (f->target_features & ~(uint16_t)AIR_FEATURE_KNOWN_MASK) return 0;
@@ -839,7 +839,9 @@ static int air_valid_ex(const AirFunction *f, int image) {
             f->v[v->a].type != AIR_SVEC || f->v[v->b].type != AIR_SVEC ||
             air_val_vec_bytes(&f->v[v->a]) != vb || air_val_vec_bytes(&f->v[v->b]) != vb)
           return 0;
-        if (lane == AIR_LANE_FADD || lane == AIR_LANE_FSUB ||
+        if (lane == AIR_LANE_PAIR_ADD64 || lane == AIR_LANE_PAIR_MUL32) {
+          if (v->vec_bytes != 16 || v->imm != 8) return 0;
+        } else if (lane == AIR_LANE_FADD || lane == AIR_LANE_FSUB ||
             lane == AIR_LANE_FMUL || lane == AIR_LANE_FDIV ||
             lane == AIR_LANE_FMIN || lane == AIR_LANE_FMAX ||
             lane == AIR_LANE_FSQRT) {

@@ -6113,6 +6113,26 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_V128_LANE_RR: {
         unsigned vb = air_val_vec_bytes(v);
+        if (v->aux == AIR_LANE_PAIR_ADD64 || v->aux == AIR_LANE_PAIR_MUL32) {
+          /* A pure term, not a destructive memory accumulator. The two fixed
+           * temps never alias assigned inputs; delay the result write until both
+           * inputs have been consumed, including when a colored home is shared. */
+          unsigned t = x64_xmm_tmp0, k = x64_xmm_tmp1;
+          unsigned x = x64_read_xmm(s, f, a, L, v->a, t);
+          unsigned y = x64_read_xmm(s, f, a, L, v->b, k);
+          x64_movapd(s, k, y);
+          if (v->aux == AIR_LANE_PAIR_MUL32) {
+            x64_pd_op(s, 0xef, k, x);
+            x64_pd_op_imm(s, 0x70, t, k, 0xf5);
+            x64_pd_op(s, 0xf4, k, t);
+            /* Only a private SSA spill can need reloading, never user memory. */
+            x = x64_read_xmm(s, f, a, L, v->a, t);
+          }
+          x64_pd_op_imm(s, 0x70, t, x, 0x4e);
+          x64_pd_op(s, 0xd4, k, t);
+          x64_store_result_vec(s, a, L, i, vb, k);
+          break;
+        }
         if (i == vec_mem_at) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           unsigned lhs = (unsigned)x64_reg_at(a, v->a, i);

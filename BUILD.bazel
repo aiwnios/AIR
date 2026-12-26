@@ -803,6 +803,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_vplan_pair_test",
+    size = "small",
+    srcs = ["tests/test_air_vplan_pair.c"],
+    deps = [":air"],
+)
+
+cc_test(
     name = "air_vectorize_counted_test",
     size = "small",
     srcs = ["tests/test_air_vectorize_counted.c"],
