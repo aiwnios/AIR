@@ -327,6 +327,7 @@ typedef struct {
   bool dispatch_homes; /* Opt-in persistent homes for switch dispatch. */
   bool var_home_reuse; /* Experimental whole-CFG callee-save home sharing. */
   bool graph_labels; /* Admit verified block-leading label dispatch to graph allocation. */
+  bool cross_snapshots, cross_direct_exports; /* Explicit native AOT experiments. */
   bool call_affinity; /* Experimental outgoing SysV GPR hints; off by default. */
   bool inner_mem2reg; /* Private initialized scalar homes defined after entry. */
   bool graph_regalloc; /* Selected native x64 allocation policy (default at -O3 only). */

@@ -67,6 +67,8 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("inline-proven-callbacks", inline_proven_callbacks, 0) \
   X("c-inline-residency", inline_residency, 0) \
   X("c-inner-mem2reg", inner_mem2reg, false) \
+  X("cross-snapshots", cir_options.cross_snapshots, false) \
+  X("cross-direct-exports", cir_options.cross_direct_exports, false) \
   X("graph-labels", graph_labels, false) \
   X("fixed-memory-builtins", fixed_memory_builtins, false) \
   X("freestanding-memory", freestanding_memory, false) \

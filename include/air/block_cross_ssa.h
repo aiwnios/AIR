@@ -40,6 +40,9 @@ typedef struct {
   uint8_t *live;
   unsigned np, ni, pcap, icap, vcap, budget;
   uint32_t *head, *edge, *eligible;
+  /* Optional certified immutable export writer, one-based scheduled ID.
+   * Never maps a mutable source local, and never changes the AIR wire. */
+  uint32_t *direct;
 } AirCross;
 
 /* A value may be assigned to several locals. Ask for the origin of
@@ -71,6 +74,7 @@ static inline void air_cross_free(AirCross *x) {
   free(x->phi);
   free(x->input);
   free(x->head);
+  free(x->direct);
   *x = (AirCross){0};
 }
 
@@ -120,6 +124,63 @@ fail:
 
 /* Sparse DF lists. Paths for a join share their suffix, so stop at
  * the first runner already visited for this join. */
+static inline int air_cross_frontiers(AirCross *x, unsigned *seen, unsigned *front,
+                                      AirCrossLink **links, unsigned *used, unsigned *cap) {
+  AirFlow *g = &x->graph;
+  AirCrossLink *df = *links;
+  for (unsigned b = 0; b < g->n; b++) {
+    if (g->roff[b + 1] - g->roff[b] < 2)
+      continue;
+    for (unsigned j = g->roff[b]; j < g->roff[b + 1]; j++) {
+      for (unsigned a = g->from[j]; a != g->idom[b] && seen[a] != b + 1; a = g->idom[a]) {
+        if (!air_flow_charge(&x->budget, 1))
+          goto fail;
+        seen[a] = b + 1;
+        AIR_CROSS_GROW(df, *cap, *used + 2);
+        df[++*used] = (AirCrossLink){b, front[a]};
+        front[a] = *used;
+      }
+    }
+  }
+  *links = df;
+  return 1;
+fail:
+  *links = df;
+  return 0;
+}
+
+/* The frontend's exported identity is a hint, not a proof: scheduling,
+ * cloning and other passes may have changed the writer(s). The existing
+ * full-view/type access validation runs first. Require one reachable
+ * writer and strict same-block ordering or block dominance at every read.
+ * Unknown or malformed cases retain the ordinary mutable-slot proof. */
+static inline unsigned air_cross_export_writer(AirCross *x, unsigned a,
+                                                unsigned first, const unsigned *link,
+                                                unsigned *reads) {
+  const AirFunction *f = x->f;
+  const AirFlow *g = &x->graph;
+  if (a >= x->request->count || !x->request->source[a].cir ||
+      x->request->source[a].local || f->vars[a].type == AIR_SVEC)
+    return 0;
+  unsigned writer = 0, nr = 0;
+  for (unsigned k = first; k; k = link[k - 1]) {
+    if (f->v[k - 1].op == AIR_VSET) {
+      if (writer) return 0;
+      writer = k;
+    } else ++nr;
+  }
+  if (!writer || !nr) return 0;
+  unsigned b = g->block[writer - 1];
+  for (unsigned k = first; k; k = link[k - 1]) {
+    if (k == writer) continue;
+    unsigned use = g->block[k - 1];
+    if (use == b ? writer >= k : !air_flow_dominates(g, b, use))
+      return 0;
+  }
+  *reads = nr;
+  return writer;
+}
+
 static inline int air_cross_place(AirCross *x) {
   const AirFunction *f = x->f;
   AirFlow *g = &x->graph;
@@ -133,20 +194,9 @@ static inline int air_cross_place(AirCross *x) {
            *work = placed + n, *link = work + n, *access = link + m;
   if (g->roff[1])
     goto fail;
-  for (unsigned b = 0; b < n; b++) {
-    if (g->roff[b + 1] - g->roff[b] < 2)
-      continue;
-    for (unsigned j = g->roff[b]; j < g->roff[b + 1]; j++) {
-      for (unsigned a = g->from[j]; a != g->idom[b] && seen[a] != b + 1; a = g->idom[a]) {
-        if (!air_flow_charge(&x->budget, 1))
-          goto fail;
-        seen[a] = b + 1;
-        AIR_CROSS_GROW(df, cap, used + 2);
-        df[++used] = (AirCrossLink){b, front[a]};
-        front[a] = used;
-      }
-    }
-  }
+  /* Preserve the original placement path and work budget when disabled. */
+  if (!x->direct && !air_cross_frontiers(x, seen, front, &df, &used, &cap))
+    goto fail;
   for (unsigned i = m; i--;) {
     const AirValue *v = f->v + i;
     if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v))
@@ -166,8 +216,26 @@ static inline int air_cross_place(AirCross *x) {
     link[i] = access[a];
     access[a] = i + 1;
   }
+  if (x->direct) {
+    int mutable = 0;
+    for (unsigned a = 0; a < s; a++) {
+      if (!x->eligible[a] || !access[a]) continue;
+      unsigned reads = 0;
+      x->direct[a] = air_cross_export_writer(x, a, access[a], link, &reads);
+      if (x->direct[a]) {
+        ++x->request->direct_exports;
+        x->request->direct_reads += reads;
+      } else {
+        mutable = 1;
+        if (a < x->request->count && x->request->source[a].cir && !x->request->source[a].local)
+          ++x->request->direct_rejected;
+      }
+    }
+    if (mutable && !air_cross_frontiers(x, seen, front, &df, &used, &cap))
+      goto fail;
+  }
   for (unsigned a = 0; a < s; a++) {
-    if (!x->eligible[a] || !access[a])
+    if (!x->eligible[a] || !access[a] || (x->direct && x->direct[a]))
       continue;
     if (a < x->request->count && x->request->source[a].local)
       x->request->promoted++;
@@ -361,13 +429,24 @@ static inline int air_cross_rename(AirCross *x) {
       *d = (AirCrossValue){v->type, id, id, b, 0, 0, air_val_vec_bytes(v)};
       if ((v->op == AIR_VSET || v->op == AIR_VGET) && x->eligible[v->imm]) {
         unsigned slot = v->imm;
-        if (v->op == AIR_VSET) {
-          undo[id] = cur[slot];
-          cur[slot] = x->value[v->a + 1].root;
+        unsigned writer = x->direct ? x->direct[slot] : 0;
+        if (writer) {
+          if (v->op == AIR_VSET) {
+            if (writer != id) goto fail;
+            d->root = x->value[v->a + 1].root;
+          } else {
+            /* The dominator walk already visited the certified writer. */
+            d->root = x->value[writer].root;
+          }
+          if (!d->root || x->value[d->root].type != d->type) goto fail;
+        } else {
+          if (v->op == AIR_VSET) {
+            undo[id] = cur[slot];
+            cur[slot] = x->value[v->a + 1].root;
+          }
+          if (!cur[slot]) goto fail;
+          d->root = cur[slot];
         }
-        if (!cur[slot])
-          goto fail;
-        d->root = cur[slot];
         d->name = x->value[d->root].name;
       } else if (v->op == AIR_COPY && !v->aux && !v->symbol_kind && v->type == f->v[v->a].type) {
         d->root = x->value[v->a + 1].root;
@@ -395,7 +474,8 @@ static inline int air_cross_rename(AirCross *x) {
       bb = f->block + b;
       for (unsigned i = bb->end; i-- > bb->start;) {
         const AirValue *v = f->v + i;
-        if (v->op == AIR_VSET && x->eligible[v->imm])
+        if (v->op == AIR_VSET && x->eligible[v->imm] &&
+          (!x->direct || !x->direct[v->imm]))
           cur[v->imm] = undo[i + 1];
       }
       for (unsigned p = x->head[b]; p; p = x->phi[p].next)
@@ -608,8 +688,17 @@ static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCr
     return 0;
   x->edge = x->head + n;
   x->eligible = x->edge + e;
+  r->direct_exports = r->direct_reads = r->direct_rejected = r->placement_steps = 0;
   for (unsigned a = 0; a < r->count && a < f->nvars; a++)
     x->eligible[a] = r->source[a].cir && r->source[a].type == f->vars[a].type;
+  /* Don't allocate a proof map or rescan access lists in functions with
+   * only mutable or unsupported source slots. OOM keeps the old path. */
+  if (r->use_direct_exports && f->is_aot)
+    for (unsigned a = 0; a < r->count && a < f->nvars; a++)
+      if (x->eligible[a] && !r->source[a].local && f->vars[a].type != AIR_SVEC) {
+        x->direct = calloc(f->nvars, sizeof *x->direct);
+        break;
+      }
   /* Backends operating on scheduled AIR can rename private machine-word
    * slots without inventing frontend source identities. Placement checks
    * every read and write and rejects inconsistent views. */
@@ -638,7 +727,10 @@ static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCr
   }
   g->roff[n] = kept;
   AIR_CROSS_GROW(x->value, x->vcap, f->nv + 1);
-  return air_cross_place(x) && air_cross_rename(x) && air_cross_prune(x);
+  unsigned before = x->budget;
+  if (!air_cross_place(x)) return 0;
+  r->placement_steps = before - x->budget;
+  return air_cross_rename(x) && air_cross_prune(x);
 fail:
   return 0;
 }
@@ -656,10 +748,17 @@ static inline int air_cross_build(AirCross *x, const AirFunction *f, AirCrossReq
 /* Only the allocator adapter assigns homes. All source reads of one
  * edge precede all destination writes, including on loop backedges. */
 typedef struct {
+  unsigned block, value;
+} AirCrossSnapshot;
+typedef struct {
   AirCross *x;
   AirFunction out;
   uint32_t *map, *scratch;
-  int overflow;
+  /* Optional block-local materialization of immutable cross SSA roots.
+   * This is not keyed by physical home: distinct roots may share a color. */
+  AirCrossSnapshot *snapshots;
+  unsigned snapshot_reads, snapshot_reuses;
+  int reuse_snapshots, overflow;
   /* Optional precolored prefix. One entry describes a physical location,
    * shared by disjoint SSA ranges. Negative registers denote actual spills. */
   int *regs;
@@ -687,6 +786,7 @@ static inline void air_cross_dispose(AirCrossLower *l) {
   free(l->regs);
   free(l->locations);
   free(l->map);
+  free(l->snapshots);
   *l = (AirCrossLower){0};
 }
 static inline void air_cross_home(AirCrossLower *l, unsigned id) {
@@ -718,6 +818,25 @@ static inline unsigned air_cross_read(AirCrossLower *l, unsigned id) {
   return air_cross_emit(l, (AirValue){.op = AIR_VGET, .type = d->type, .vec_bytes = d->bytes, .imm = d->home - 1});
 }
 /* A predecessor with a single exit can pass a local register directly. */
+/* The block-local AIR operand contract still needs a snapshot at the
+ * first use of a cross-block SSA identity, but not at each alias. Never
+ * cache edge transfers or loop loans: their physical inputs can differ.
+ * Local register allocation sees the full snapshot lifetime via map[]. */
+static inline unsigned air_cross_block_read(AirCrossLower *l, unsigned id, unsigned b) {
+  AirCrossValue *d = l->x->value + id;
+  if (!l->snapshots || d->bytes || !d->home ||
+      (d->type != AIR_U64 && d->type != AIR_I64 && d->type != AIR_BOOL && d->type != AIR_F64) ||
+      air_cross_literal(l->x, id) || l->loan_id == id)
+    return air_cross_read(l, id);
+  AirCrossSnapshot *s = l->snapshots + id;
+  if (s->block == b + 1) {
+    ++l->snapshot_reuses;
+    return s->value;
+  }
+  s->block = b + 1;
+  ++l->snapshot_reads;
+  return s->value = air_cross_read(l, id);
+}
 static inline int air_cross_local_input(AirCross *x, unsigned pred, unsigned id) {
   return !x->value[id].phi && x->value[id].block == pred &&
          x->graph.off[pred + 1] - x->graph.off[pred] == 1;
@@ -760,6 +879,10 @@ static inline void air_cross_copies(AirCrossLower *l, unsigned e, unsigned ordin
   }
 }
 
+static inline int air_cross_snapshot_enabled(const AirFunction *f) {
+  return f->is_aot && (f->x64_opt_flags & AIR_OPT_CROSS_SNAPSHOTS);
+}
+
 static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   const AirFunction *f = x->f;
   AirFlow *g = &x->graph;
@@ -769,6 +892,9 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   if (bound > AIR_MAX_VALUES)
     bound = AIR_MAX_VALUES;
   l->x = x;
+  if (l->reuse_snapshots && f->is_aot)
+    /* On allocation failure retain the original adapter, not a second plan. */
+    l->snapshots = calloc(x->max_id + 1, sizeof *l->snapshots);
   l->map = calloc(m + x->np + 1 + n + 3 * edges + f->nvars, sizeof *l->map);
   if (!l->map)
     return 0;
@@ -899,7 +1025,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
         if (l->loan_id == id && l->loan_members && l->loan_members[b])
           map[i] = air_cross_emit(l, (AirValue){.op = AIR_VGET, .type = d->type, .imm = l->loan_home - 1});
         else
-          map[i] = d->block == b && !d->phi ? map[id - 1] : air_cross_read(l, id);
+          map[i] = d->block == b && !d->phi ? map[id - 1] : air_cross_block_read(l, id, b);
         continue;
       }
       int ar = air_arity(v.op);

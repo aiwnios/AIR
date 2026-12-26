@@ -81,7 +81,7 @@ static void arm_cross_try_mode(const AirFunction *f, const AirAllocation *base,
 
   AirCrossRequest request = {.allocate = 1};
   AirCross x = {0};
-  AirCrossLower l = {0};
+  AirCrossLower l = {.reuse_snapshots = air_cross_snapshot_enabled(f)};
   AirAllocation a = {0};
   AirMachineCode code = {0};
   AirRelocs refs = {0};
@@ -108,6 +108,9 @@ static void arm_cross_try_mode(const AirFunction *f, const AirAllocation *base,
     phis += !!d->phi;
   }
   unsigned before = base->slots + base->var_slots, after = a.slots + a.var_slots;
+  if (l.snapshots && getenv("AIR_CROSS_SSA_TRACE"))
+    fprintf(stderr, "cross-snapshot a64 blocks=%u reads=%u reused=%u values=%u->%u\n",
+            f->nb, l.snapshot_reads, l.snapshot_reuses, f->nv, l.out.nv);
   /* Account for actual edge code, saves and spills. Require a strict
    * improvement in one measure without growing the other. */
   if ((!gp && !fp && !neon) || code.size > out->size || after > before ||

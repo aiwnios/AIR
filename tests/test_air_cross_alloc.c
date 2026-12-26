@@ -104,6 +104,56 @@ static void loop(void) {
   }
 }
 
+/* A nontrivial phi has two uses in one block and remains live alongside
+ * an overwrite of the original source slot. An earlier definition is also
+ * used along both mutually exclusive predecessors. Cache by SSA root and
+ * block, never by slot, physical location, or predecessor. */
+static void reused_snapshots(void) {
+  AirValue v[] = {
+    V(ARG,0,0,0), V(VSET,0,0,0),
+    V(VGET,0,0,0), V(IMM,0,0,31), V(ADD,2,3,0), V(VSET,4,0,1),
+    V(VGET,0,0,0), V(IMM,0,0,73), V(ADD,6,7,0), V(VSET,8,0,1),
+    V(VGET,0,0,1), V(VGET,0,0,1), V(ADD,10,11,0),
+    V(IMM,0,0,9), V(ADD,11,13,0), V(VSET,14,0,1), V(VGET,0,0,1), V(ADD,12,16,0)
+  };
+  AirBlock b[] = {{.end=2,.exit=AIR_JNZ,.result=0,.target=2},
+    {.start=2,.end=6,.exit=AIR_JMP,.target=3},
+    {.start=6,.end=10,.exit=AIR_NEXT},
+    {.start=10,.end=18,.exit=AIR_RET,.result=17}};
+  AirVar vars[] = {{AIR_U64,3},{AIR_U64,4}};
+  AirCrossSource source[] = {{1,1,AIR_U64,1,64,1},{2,2,AIR_U64,1,64,1}};
+  AirFunction f = {.v=v,.nv=18,.block=b,.nb=4,.vars=vars,.nvars=2,
+                   .argc=1,.param_f64=(uint8_t[]){0},.is_aot=1};
+  unsigned old_nv=0;
+  for (unsigned mode=0;mode<3;++mode) {
+    f.x64_opt_flags=mode?AIR_OPT_CROSS_SNAPSHOTS:0;
+    f.is_aot=mode!=2;
+    AirCrossRequest r={.source=source,.count=2,.allocate=1};
+    AirCross x={0}; AirCrossLower l={.reuse_snapshots=air_cross_snapshot_enabled(&f)};
+    assert(air_cross_build(&x,&f,&r)&&r.phis==1);
+    assert(x64_cross_plan(&x,&l)&&air_cross_lower(&x,&l));
+    if (!mode) old_nv=l.out.nv;
+    assert(l.snapshot_reuses==(mode==1));
+    assert(l.out.nv==old_nv-(mode==1));
+    assert((l.map[10]==l.map[11])==(mode==1));
+    AirAllocation a={0}; AirOffsets off={0}; X64Layout layout={0}; X64Stream code={0};
+    assert(air_reserve_values(&l.out,&a));
+    for (unsigned j=0;j<l.out.nb;++j) air_liveness_block(&l.out,&a,l.out.block+j);
+    X64Holes holes={.out=l.live_out};
+    assert(x64_allocate_mode(&l.out,&a,&layout,NULL,0,l.regs,l.nlocations,&holes));
+    assert(x64_verify_allocation(&l.out,&a,&layout));
+    assert(x64_generate_mode(&l.out,&a,&layout,&off,&code,0));
+    void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(page!=MAP_FAILED); memcpy(page,code.bytes,code.len);
+    assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+    uint64_t (*fn)(uint64_t)=page;
+    for (unsigned i=0;i<256;++i) assert(fn(i)==3*(i+(i?73:31))+9);
+    assert(!munmap(page,code.len));
+    dispose_code(&code,&holes,&layout,&off,&a);
+    air_cross_dispose(&l); air_cross_free(&x);
+  }
+}
+
 static void boundary(void) {
   unsigned n = 65536;
   AirValue *v = calloc(n + 5, sizeof *v);
@@ -1055,5 +1105,6 @@ int main(void) {
   fallback();
   loop();
   boundary();
+  reused_snapshots();
   return 0;
 }

@@ -3186,6 +3186,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(s.f.loop_vectorize&&options->vplan_paired_reduce&&fn_target==CIR_TARGET_X86_64)
       s.f.loop_vectorize|=2;
     if(options&&!options->air_cfg_cleanup)s.f.x64_opt_flags|=AIR_X64_OPT_NO_CFG_CLEANUP;
+    if(options&&options->cross_snapshots&&!s.src->ms_abi&&
+       (fn_target==CIR_TARGET_X86_64||fn_target==CIR_TARGET_AARCH64))
+      s.f.x64_opt_flags|=AIR_OPT_CROSS_SNAPSHOTS;
     if(options&&options->vector_ssa&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_SSA;
     if(options){s.f.target_features|=options->target_features;if(options->use_avx)s.f.use_avx=1;if(options->march_explicit)s.f.march_explicit=1;}
     if(options) {
@@ -3583,7 +3586,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         const char *alloc=getenv("AIR_CROSS_SSA_ALLOC");
         request=(AirCrossRequest){.source=sources,.count=s.f.nvars,
                                   .allocate=alloc&&!strcmp(alloc,"1"),
-                                  .gvn=options->dom_gvn,.pre=options->simple_pre};
+                                  .gvn=options->dom_gvn,.pre=options->simple_pre,
+                                  .use_direct_exports=options->cross_direct_exports};
       }
     }
     bool simd=false;
@@ -3659,6 +3663,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       fprintf(stderr,"cross %s applied=%d locals=%u phis=%u inputs=%u gvn=%u pre=%u splits=%u\n",
               s.src->name,request.applied,request.promoted,request.phis,request.inputs,
               request.reused,request.partial,request.splits);
+    if(sources&&getenv("AIR_CROSS_SSA_TRACE"))
+      fprintf(stderr,"cross-placement %s applied=%d exports=%u reads=%u rejected=%u steps=%u\n",
+              s.src->name,request.applied,request.direct_exports,request.direct_reads,
+              request.direct_rejected,request.placement_steps);
     if(sources&&request.allocate&&getenv("AIR_CROSS_SSA_TRACE"))
       fprintf(stderr,"cross-alloc %s allocated=%d trivial=%u ranges=%u residents=%u merged=%u stack=%u copies=%u local=%u segments=%u frames=%u vars=%u\n",
               s.src->name,request.allocated,request.trivial,request.ranges,request.residents,

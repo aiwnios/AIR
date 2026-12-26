@@ -1503,6 +1503,8 @@ static void help(void) {
          "  --[no-]air-graph-labels                  Admit verified computed-goto labels when graph allocation is on (opt-in)\n"
          "  --air-freestanding-memory               Use bundled memory/string ABI (-ffreestanding, x64 SysV user mode)\n"
          "  --[no-]air-fixed-memory-builtins        Native x86-64 fixed-size explicit memory builtins (off by default)\n"
+         "  --[no-]air-cross-snapshots       Reuse scalar cross-SSA block snapshots (opt-in)\n"
+         "  --[no-]air-cross-direct-exports  Prove immutable exported SSA definitions directly (opt-in)\n"
          "  --[no-]air-graph-regalloc                Native x86-64 graph allocator (default at -O3 only)\n"
          "  --air-fn-layout-align=BYTES      Hot function alignment, power of two (default 64)\n"
          "  --air-fn-layout-cold=PERCENT     Cold function split threshold, 0 to 100 (default 1)\n"

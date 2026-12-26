@@ -1062,6 +1062,15 @@ int main(int argc,char **argv) {
        !(select_disable & AIR_X64_SELECT_GRAPH_LEAF_REMAT) && !debug && !cir_options.async_unwind)
       cir_options.x64_select |= AIR_X64_SELECT_GRAPH_LEAF_REMAT;
   }
+  /* These independent algorithms do not enable the parent AirCross trial.
+     Keep the legacy trial selector unchanged, and only propagate explicit
+     native C AOT requests in the supported ABIs. */
+  bool native_cross_x64=o.target==FE_TARGET_X86_64&&active_abi.preset==AIR_ABI_SYSV&&
+                        !o.x64_default_ms_abi&&!o.assembler_i386;
+  bool native_cross_a64=o.target==FE_TARGET_AARCH64&&active_abi.preset==AIR_ABI_AAPCS64;
+  bool native_cross_c=is_native_air&&!emit_wasm&&!o.holyc&&!o.jit&&!kernel;
+  cir_options.cross_snapshots&=native_cross_c&&(native_cross_x64||native_cross_a64);
+  cir_options.cross_direct_exports&=native_cross_c&&native_cross_x64;
   /* A custom RISC profile may move arguments or saved registers into the
      jump scratch or across the epilogue. Leave those tail calls alone. */
   bool native_risc_tail=(o.target==FE_TARGET_AARCH64&&active_abi.preset==AIR_ABI_AAPCS64)||

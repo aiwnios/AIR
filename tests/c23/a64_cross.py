@@ -123,11 +123,20 @@ with tempfile.TemporaryDirectory() as work:
             (GCC, [], env),
             (CC, ['--target=aarch64-linux-gnu'], dict(env, AIR_CROSS_SSA_ALLOC='0')),
             (CC, ['--target=aarch64-linux-gnu'], env),
+            (CC, ['--target=aarch64-linux-gnu','--no-air-cross-snapshots'], env),
+            (CC, ['--target=aarch64-linux-gnu','--air-cross-snapshots'], env),
         ]:
             log = run(compiler, level, *opts, '-c', 'kernels.c', '-o', 'unit.o', mode=mode).stderr
             if compiler == CC and mode == env:
                 assert re.search(r'cross-a64 .*resident_phis=[1-9]', log), log
                 assert re.search(r'cross-a64 .*fp=[1-9]', log), log
+                if '--air-cross-snapshots' in opts:
+                    assert re.search(r'cross-snapshot a64 .*reused=[1-9]\d*',log),log
+                else:
+                    assert 'cross-snapshot ' not in log
+                    if '--no-air-cross-snapshots' in opts:
+                        assert prior == (root/'unit.o').read_bytes()
+                    else: prior = (root/'unit.o').read_bytes()
             else:
                 assert 'cross-a64' not in log
             run(GCC, '-static', 'main.o', 'smash.o', 'generated.o', 'unit.o', '-o', 'check')

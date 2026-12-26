@@ -517,6 +517,9 @@ enum {
   AIR_X64_OPT_AGGRESSIVE_AOT = 1u << 18,
   /* Bounded, pressure-neutral effective-address reuse across integer memory consumers. */
   AIR_X64_OPT_MULTI_ADDRESS = 1u << 19,
+  /* Explicit native AOT AirCross scalar snapshot reuse (x64 and A64).
+   * A legacy per-function policy bit, not a wire feature or JIT default. */
+  AIR_OPT_CROSS_SNAPSHOTS = 1u << 23,
   /* A producer certifies the ELF entry alignment byte in AirFunction.
    * Older binaries leave that byte as padding; it must never be inspected
    * unless this distinct bit is set. Not a user-facing layout switch. */
@@ -536,7 +539,7 @@ enum {
 };
 /* Contiguous legacy bits through GLOBAL_REGALLOC, followed by sparse opt-ins. */
 #define AIR_X64_OPT_KNOWN_MASK \
-  ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC | ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC - 1u) | AIR_X64_OPT_AGGRESSIVE_AOT | AIR_X64_OPT_MULTI_ADDRESS | AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH | AIR_X64_OPT_LABEL_SCHED | AIR_X64_OPT_LABEL_COMBINE | AIR_X64_OPT_VECTOR_AA)
+  ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC | ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC - 1u) | AIR_X64_OPT_AGGRESSIVE_AOT | AIR_X64_OPT_MULTI_ADDRESS | AIR_OPT_CROSS_SNAPSHOTS | AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH | AIR_X64_OPT_LABEL_SCHED | AIR_X64_OPT_LABEL_COMBINE | AIR_X64_OPT_VECTOR_AA)
 /* Producer attestation in the unused immediate of a compiler-owned RAW_ASM
  * ELF label. Every indirect C jump targets one such label or an AIR_LADDR.
  * Unknown/untagged producers keep the all-block successor approximation.
