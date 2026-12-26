@@ -30,6 +30,27 @@ static void zero_extend_encodings(void) {
       assert(bytes[first]==0x0f && bytes[first+1]==0x94 && bytes[first+2]==(0xc0|(d&7)));
       if(prefix)assert(bytes[first+3]==rex);
     }
+    if(w==1) {
+      s.len=0; x64_load_byte_low(&s,d,r,0);
+      unsigned tie=d>=4&&d<8&&r<8;
+      unsigned lp=rex!=0x40||(d>=4&&!tie);
+      if(lp)assert(bytes[0]==rex);
+      assert(bytes[lp]==(tie?0x0f:0x8a));
+      unsigned pos=lp+(tie?2:1), mod=(r&7)==5?0x40:0;
+      assert(bytes[pos]==(mod|((d&7)<<3)|(r&7)));
+      assert(s.len==pos+1+((r&7)==4||mod!=0));
+      for(unsigned i=0;i<16;i++)if(i!=4)for(unsigned scale=0;scale<4;scale++) {
+        s.len=0;x64_load_byte_low_scaled(&s,d,r,i,scale,-128);
+        tie=d>=4&&d<8&&r<8&&i<8;
+        unsigned lr=rex+(i>=8)*2;lp=lr!=0x40||(d>=4&&!tie);
+        if(lp)assert(bytes[0]==lr);
+        assert(bytes[lp]==(tie?0x0f:0x8a));
+        pos=lp+(tie?2:1);
+        assert(bytes[pos]==(0x44|((d&7)<<3)));
+        assert(bytes[pos+1]==((scale<<6)|((i&7)<<3)|(r&7)) && bytes[pos+2]==128);
+        assert(!s.failed&&s.len==pos+3);
+      }
+    }
     for (unsigned sign=0;sign<=1;sign++) {
       s.len=0; x64_load_mem(&s,d,r,0,w,sign);
       unsigned mr=rex+(sign?8:0), mp=mr!=0x40;
@@ -60,34 +81,57 @@ static void uses(void) {
     {.op=AIR_IMM,.type=AIR_U64}};
   AirBlock b={.start=0,.end=6,.exit=AIR_RET,.result=5};
   X64Layout L={0}; AirFunction f={.v=v,.nv=66,.block=&b,.nb=1};
-  assert(x64_store_only_loads(&f,&L,&b)==4);
+  assert(x64_store_only_loads(&f,&L,&b).load32==4);
   /* Integrated direct-local lowering leaves dead SEXTs after redirecting
    * the two stores. A single real use of the normalized value vetoes. */
-  v[3]=(AirValue){.op=AIR_SEXT,.type=AIR_I64,.aux=4,.a=2};assert(x64_store_only_loads(&f,&L,&b)==4);
-  b.result=3;assert(!x64_store_only_loads(&f,&L,&b));b.result=5;
-  v[4].b=3;assert(!x64_store_only_loads(&f,&L,&b));v[4].b=2;
+  v[3]=(AirValue){.op=AIR_SEXT,.type=AIR_I64,.aux=4,.a=2};assert(x64_store_only_loads(&f,&L,&b).load32==4);
+  b.result=3;assert(!x64_store_only_loads(&f,&L,&b).load32);b.result=5;
+  v[4].b=3;assert(!x64_store_only_loads(&f,&L,&b).load32);v[4].b=2;
   v[5]=(AirValue){.op=AIR_COPY,.type=AIR_I64,.a=3};b.exit=AIR_NEXT;
-  assert(!x64_store_only_loads(&f,&L,&b)); /* even a dead consumer must reject */
+  assert(!x64_store_only_loads(&f,&L,&b).load32); /* even a dead consumer must reject */
   v[5]=(AirValue){.op=AIR_IMM,.type=AIR_U64};b.exit=AIR_RET;
-  v[3].aux=2;assert(!x64_store_only_loads(&f,&L,&b));
-  v[3]=(AirValue){.op=AIR_COPY,.type=AIR_I64,.a=2};assert(!x64_store_only_loads(&f,&L,&b));
-  v[3]=(AirValue){.op=AIR_SEXT,.type=AIR_I64,.aux=4,.a=5};assert(!x64_store_only_loads(&f,&L,&b));
+  v[3].aux=2;assert(!x64_store_only_loads(&f,&L,&b).load32);
+  v[3]=(AirValue){.op=AIR_COPY,.type=AIR_I64,.a=2};assert(!x64_store_only_loads(&f,&L,&b).load32);
+  v[3]=(AirValue){.op=AIR_SEXT,.type=AIR_I64,.aux=4,.a=5};assert(!x64_store_only_loads(&f,&L,&b).load32);
   /* Ignored fields/absent operands do not become false references to v0. */
-  v[3]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=2,.b=1};assert(!x64_store_only_loads(&f,&L,&b));
-  v[3]=v[4];assert(!x64_store_only_loads(&f,&L,&b)); /* two stores */
-  v[3]=(AirValue){.op=AIR_SELECT,.a=1,.b=1,.c=2};assert(!x64_store_only_loads(&f,&L,&b));
-  v[3]=(AirValue){.op=AIR_CALL};assert(!x64_store_only_loads(&f,&L,&b)); /* opaque descriptor */
-  v[3]=(AirValue){.op=AIR_RAW_ASM};assert(!x64_store_only_loads(&f,&L,&b));
-  v[3]=(AirValue){.op=AIR_PIN_GET};assert(!x64_store_only_loads(&f,&L,&b));
-  v[3]=(AirValue){.op=AIR_NOP};v[4].a=2;assert(!x64_store_only_loads(&f,&L,&b)); /* address */
-  v[4].a=1; v[4].aux=8;assert(!x64_store_only_loads(&f,&L,&b));
-  v[4].aux=4|AIR_MEM_VOLATILE;assert(!x64_store_only_loads(&f,&L,&b));
-  v[4].aux=4;v[2].aux=20|AIR_MEM_VOLATILE;assert(!x64_store_only_loads(&f,&L,&b));
-  v[2].aux=20;v[2].op=AIR_X64_ATOMIC_LOAD;assert(!x64_store_only_loads(&f,&L,&b));
-  v[2].op=AIR_LOAD;v[2].type=AIR_F64;assert(!x64_store_only_loads(&f,&L,&b));
-  v[2].type=AIR_I64;b.result=2;assert(!x64_store_only_loads(&f,&L,&b));
-  b.result=5;b.end=64;assert(x64_store_only_loads(&f,&L,&b)==4);
-  b.end=65;assert(!x64_store_only_loads(&f,&L,&b));
+  v[3]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=2,.b=1};assert(!x64_store_only_loads(&f,&L,&b).load32);
+  v[3]=v[4];assert(x64_store_only_loads(&f,&L,&b).load32==4); /* two low stores */
+  v[3]=(AirValue){.op=AIR_SELECT,.a=1,.b=1,.c=2};assert(!x64_store_only_loads(&f,&L,&b).load32);
+  v[3]=(AirValue){.op=AIR_CALL};assert(!x64_store_only_loads(&f,&L,&b).load32); /* opaque descriptor */
+  v[3]=(AirValue){.op=AIR_RAW_ASM};assert(!x64_store_only_loads(&f,&L,&b).load32);
+  v[3]=(AirValue){.op=AIR_PIN_GET};assert(!x64_store_only_loads(&f,&L,&b).load32);
+  v[3]=(AirValue){.op=AIR_NOP};v[4].a=2;assert(!x64_store_only_loads(&f,&L,&b).load32); /* address */
+  v[4].a=1; v[4].aux=8;assert(!x64_store_only_loads(&f,&L,&b).load32);
+  v[4].aux=4|AIR_MEM_VOLATILE;assert(!x64_store_only_loads(&f,&L,&b).load32);
+  v[4].aux=4;v[2].aux=20|AIR_MEM_VOLATILE;assert(!x64_store_only_loads(&f,&L,&b).load32);
+  v[2].aux=20;v[2].op=AIR_X64_ATOMIC_LOAD;assert(!x64_store_only_loads(&f,&L,&b).load32);
+  v[2].op=AIR_LOAD;v[2].type=AIR_F64;assert(!x64_store_only_loads(&f,&L,&b).load32);
+  v[2].type=AIR_I64;b.result=2;assert(!x64_store_only_loads(&f,&L,&b).load32);
+  b.result=5;b.end=64;assert(x64_store_only_loads(&f,&L,&b).load32==4);
+  b.end=65;assert(!x64_store_only_loads(&f,&L,&b).load32);
+}
+
+static void width_uses(void) {
+  AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},{.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_LOAD,.type=AIR_I64,.a=0},{.op=AIR_STORE,.type=AIR_U64,.a=1,.b=2},
+    {.op=AIR_STORE,.type=AIR_U64,.a=1,.b=2},{.op=AIR_IMM,.type=AIR_U64}};
+  AirBlock b={.end=6,.exit=AIR_RET,.result=5}; X64Layout L={0}; AirFunction f={.v=v,.nv=6,.block=&b,.nb=1};
+  for(unsigned width=1;width<=4;width*=2)for(unsigned sign=0;sign<2;sign++)
+    for(unsigned a=1;a<=8;a*=2)for(unsigned z=1;z<=8;z*=2){
+      v[2].aux=width|(sign?16:0);v[3].aux=a;v[4].aux=z;
+      X64LowStoreSinks p=x64_store_only_loads(&f,&L,&b);
+      assert(p.load8==((width==1&&a<=1&&z<=1)?4:0));
+      assert(p.load16==((width==2&&sign&&a<=2&&z<=2)?4:0));
+      assert(p.load32==((width==4&&sign&&a<=4&&z<=4)?4:0));
+      assert(!p.cmp8);
+      b.result=2;p=x64_store_only_loads(&f,&L,&b);assert(!(p.load8|p.load16|p.load32));b.result=5;
+    }
+  v[2]=(AirValue){.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_EQ,.a=0,.b=1};
+  v[3].aux=v[4].aux=1;assert(x64_store_only_loads(&f,&L,&b).cmp8==4);
+  v[4].aux=2;assert(!x64_store_only_loads(&f,&L,&b).cmp8);
+  v[4].aux=1|AIR_MEM_VOLATILE;assert(!x64_store_only_loads(&f,&L,&b).cmp8);
+  v[4].aux=1;b.result=2;assert(!x64_store_only_loads(&f,&L,&b).cmp8);
+  b.result=5;v[4].a=2;assert(!x64_store_only_loads(&f,&L,&b).cmp8);
 }
 
 static AirMachineCode compile(AirTarget t,int aot,int aggr,int marked,int mask,int nonzero,int proof) {
@@ -112,6 +156,7 @@ static int same(const AirMachineCode*a,const AirMachineCode*b){return a->size==b
 int main(void){
   zero_extend_encodings();
   uses();
+  width_uses();
   for(int target=AIR_TARGET_X64_SYSV;target<=AIR_TARGET_X64_WIN64;target++)
     for(int aot=0;aot<=1;aot++)for(int aggr=0;aggr<=1;aggr++)for(int marked=0;marked<=1;marked++){
       AirMachineCode base=compile(target,aot,aggr,marked,0,0,1);

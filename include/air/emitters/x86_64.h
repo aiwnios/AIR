@@ -282,13 +282,16 @@ static inline void x64_movzx_rr(X64Stream *s, unsigned dst, unsigned src, int wi
   x64_put(s, width == 1 ? 0xb60f : 0xb70f, 2);
   x64_put(s, x64_modrm(dst, src), 1);
 }
-static inline void x64_setcc(X64Stream *s, unsigned cc, unsigned dst) {
+static inline void x64_setcc_byte(X64Stream *s, unsigned cc, unsigned dst) {
   if (dst >= 16) { s->failed = 1; return; }
   if (dst >= 4) x64_put(s, 0x40u | (dst >= 8 ? 1u : 0u), 1);
   x64_put(s, 0x0f, 1);
   x64_put(s, 0x90u | (cc & 15u), 1);
   x64_put(s, 0xc0u | (dst & 7u), 1);
-  x64_movzx_rr(s, dst, dst, 1);
+}
+static inline void x64_setcc(X64Stream *s, unsigned cc, unsigned dst) {
+  x64_setcc_byte(s, cc, dst);
+  if (!s->failed) x64_movzx_rr(s, dst, dst, 1);
 }
 static inline void x64_cmovcc(X64Stream *s, unsigned cc, unsigned dst, unsigned src) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
@@ -486,6 +489,24 @@ static inline void x64_load_scaled_disp(X64Stream *s, unsigned dst, unsigned bas
               : width == 4 && sign ? 0x63 : 0x8b;
   x64_put(s, op, op > 255 ? 2 : 1);
   x64_mem_scaled_disp(s, dst, base, idx, scale, disp);
+}
+/* Only when the result's sole observable bits are the low byte. Prefer
+ * MOVZX if a byte destination needs an otherwise unnecessary REX prefix:
+ * the partial register write then saves no bytes and may add a dependency. */
+static inline void x64_load_byte_low(X64Stream *s, unsigned dst, unsigned base, int32_t disp) {
+  if (dst >= 16 || base >= 16) { s->failed = 1; return; }
+  if (dst >= 4 && dst < 8 && base < 8) { x64_load_mem(s,dst,base,disp,1,0); return; }
+  unsigned rex=x64_rex_w(0,dst,0,base);
+  if (rex!=0x40u || dst>=4) x64_put(s,rex,1);
+  x64_put(s,0x8a,1); x64_mem_disp(s,dst,base,disp);
+}
+static inline void x64_load_byte_low_scaled(X64Stream *s, unsigned dst, unsigned base,
+                                            unsigned idx, unsigned scale, int32_t disp) {
+  if (dst>=16 || base>=16 || idx>=16 || idx==4 || scale>3) { s->failed=1; return; }
+  if (dst>=4 && dst<8 && base<8 && idx<8) { x64_load_scaled_disp(s,dst,base,idx,scale,1,0,disp); return; }
+  unsigned rex=x64_rex_w(0,dst,idx,base);
+  if (rex!=0x40u || dst>=4) x64_put(s,rex,1);
+  x64_put(s,0x8a,1); x64_mem_scaled_disp(s,dst,base,idx,scale,disp);
 }
 static inline void x64_store_scaled_disp(X64Stream *s, unsigned base, unsigned idx,
                                     unsigned scale, unsigned src, int width, int32_t disp) {

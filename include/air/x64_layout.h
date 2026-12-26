@@ -4507,52 +4507,59 @@ static int x64_cmp_var_copy(const AirFunction *f, const AirAllocation *a,
   return *pins_ok ? copy : -1;
 }
 
-/* A signed 32-bit load still reads the same four bytes at its original
- * position. Only replace MOVSXD with MOV r32 if the sole use of the loaded
- * AIR value is the low word of an actual 32-bit store. Walk all operands,
- * not last[] alone: an earlier full-width use must veto. Refuse opaque
- * consumers; neither byte width, event ordering, nor AIR types are changed. */
+/* A low-only load reads the same bytes at the original position, but its
+ * upper register bits need not be sign-extended. A byte-only compare can
+ * likewise omit the normalization after SETcc. Prove every syntactic use
+ * is a real memory store of no more than the defined width; opaque operands,
+ * promoted homes, live normalizations and wider observations veto. */
 static inline uint64_t x64_block_use_bit(const AirBlock *b,unsigned id) {
   return id>=b->start && id<b->end ? UINT64_C(1)<<(id-b->start) : 0;
 }
-static uint64_t x64_store_only_loads(const AirFunction *f,const X64Layout *L,const AirBlock *b) {
-  if(b->end>f->nv || b->end-b->start>64) return 0;
-  uint64_t loads=0,stores=0,reject=air_exit_has_value(b->exit)?x64_block_use_bit(b,b->result):0;
-  uint64_t uses=reject;
-  /* AIR values are local and every operand must precede its consumer. Walk
-   * backwards so uses is the complete syntactic use set (exit included) of
-   * later nodes. Never infer sole use or deadness from allocator last[]. */
+typedef struct { uint64_t load8,load16,load32,cmp8; } X64LowStoreSinks;
+static X64LowStoreSinks x64_store_only_loads(const AirFunction *f,const X64Layout *L,const AirBlock *b) {
+  X64LowStoreSinks out={0};
+  if(b->end>f->nv || b->end-b->start>64) return out;
+  uint64_t l8=0,l16=0,l32=0,c8=0,s8=0,s16=0,s32=0;
+  uint64_t reject=air_exit_has_value(b->exit)?x64_block_use_bit(b,b->result):0,uses=reject;
+  /* AIR values are local and every operand must precede its consumer. The
+   * reverse walk sees all later syntactic uses, including ones hidden by
+   * allocator folding. No last[] inference; no partial-load-width change. */
   for(unsigned i=b->end;i-- > b->start;) {
     const AirValue *v=&f->v[i];
     const uint64_t bit=x64_block_use_bit(b,i);
-    if(v->op==AIR_LOAD && v->aux==(4|16) && air_int_width(v->type)==64)
-      loads|=bit;
+    if(v->op==AIR_LOAD && air_int_width(v->type)==64) {
+      if(v->aux==1||v->aux==(1|16))l8|=bit;
+      if(v->aux==(2|16))l16|=bit;
+      if(v->aux==(4|16))l32|=bit;
+    } else if(v->op==AIR_ICMP)c8|=bit;
     if(v->op==AIR_CALL||v->op==AIR_RAW_ASM||v->op==AIR_PIN_GET||v->op==AIR_PIN_SET||
-       v->op==AIR_PIN_ADDR) return 0;
+       v->op==AIR_PIN_ADDR) return out;
     int n=air_arity(v->op);
     if(n<0 || (n>=1&&(v->a<b->start||v->a>=i)) || (n>=2&&(v->b<b->start||v->b>=i)) ||
-       (n==3&&(v->c<b->start||v->c>=i))) return 0;
+       (n==3&&(v->c<b->start||v->c>=i))) return out;
     if(n>=1) {
       uint64_t lhs=x64_block_use_bit(b,v->a);
-      /* Direct C scalar locals may leave SEXT32(load32s) after consumers
-       * have been redirected to the load. An unreferenced pure normalization
-       * observes nothing; a used one still vetoes, even if its user is dead. */
-      if(v->op!=AIR_SEXT || v->aux!=4 || air_int_width(v->type)!=64 || (uses&bit) ||
-         f->v[v->a].op!=AIR_LOAD || f->v[v->a].aux!=(4|16) || air_int_width(f->v[v->a].type)!=64)
-        reject|=lhs;
+      /* Direct scalar locals may leave dead SEXT or ZEXT after redirecting
+       * the stores to the load. A live normalization still vetoes: other
+       * selector rules can assume the load already performed it. */
+      const AirValue *p=&f->v[v->a];
+      int dead_normalize=(v->op==AIR_SEXT||v->op==AIR_ZEXT) &&
+        (v->aux==1||v->aux==2||v->aux==4) && air_int_width(v->type)==64 && !(uses&bit) &&
+        p->op==AIR_LOAD && p->aux==(v->aux|(v->op==AIR_SEXT?16:0)) && air_int_width(p->type)==64;
+      if(!dead_normalize)reject|=lhs;
       uses|=lhs;
     }
     if(n>=2) {
-      uint64_t rhs=x64_block_use_bit(b,v->b);
-      uses|=rhs;
-      if(v->op==AIR_STORE && v->aux==4 && x64_promoted_frame_reg(f,L,v->a)<0) {
-        reject|=stores&rhs; /* independently require exactly one sink */
-        stores|=rhs;
+      uint64_t rhs=x64_block_use_bit(b,v->b);uses|=rhs;
+      if(v->op==AIR_STORE && (v->aux==1||v->aux==2||v->aux==4) && x64_promoted_frame_reg(f,L,v->a)<0) {
+        if(v->aux==1)s8|=rhs;else if(v->aux==2)s16|=rhs;else s32|=rhs;
       } else reject|=rhs;
     }
-    if(n==3) {uint64_t third=x64_block_use_bit(b,v->c);uses|=third;reject|=third;}
+    if(n==3){uint64_t third=x64_block_use_bit(b,v->c);uses|=third;reject|=third;}
   }
-  return loads&stores&~reject;
+  uint64_t byte=s8&~(s16|s32|reject),word=(s8|s16)&~(s32|reject);
+  out.load8=l8&byte;out.load16=l16&word;out.load32=l32&(s8|s16|s32)&~reject;out.cmp8=c8&byte;
+  return out;
 }
 
 /* MOVZX r,[p]; CMP r,imm; JE/JNE -> CMP byte/word [p],imm; JE/JNE.
@@ -5357,7 +5364,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     }
 
     int eq_mem_load = x64_narrow_eq_load(f,a,L,b,fused_cmp);
-    uint64_t store_only_loads=L->narrow_store_load?x64_store_only_loads(f,L,b):0;
+    X64LowStoreSinks low_sinks={0};
+    if(L->narrow_store_load)low_sinks=x64_store_only_loads(f,L,b);
 
     /* Adjacent indexed accesses can share a materialized literal base.
      * Track the emitted offset, not IR adjacency: dead address nodes emit
@@ -5984,7 +5992,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           cmp_val = (int)i;
         }
         if (flags_copy >= 0 && i == b->result) break;
-        x64_setcc(s, x64_cc_from_air((AirCc)v->aux), dst);
+        if (a->reg[i]>=0 && (low_sinks.cmp8&x64_block_use_bit(b,i)))
+          x64_setcc_byte(s,x64_cc_from_air((AirCc)v->aux),dst);
+        else x64_setcc(s, x64_cc_from_air((AirCc)v->aux), dst);
         x64_store_result_gpr(s, a, L, i, dst);
         break;
       }
@@ -6203,7 +6213,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         }
         int width = v->aux & 0xf;
         int is_signed = (v->aux >> 4) & 1;
-        if(store_only_loads && (store_only_loads & x64_block_use_bit(b,i))) is_signed=0;
+        uint64_t load_bit=x64_block_use_bit(b,i);
+        int byte_low=a->reg[i]>=0 && (low_sinks.load8&load_bit)!=0;
+        if ((low_sinks.load8|low_sinks.load16|low_sinks.load32)&load_bit) is_signed=0;
         int is_f64 = (v->aux >> 5) & 1;
         const X64AddrPlan *ap = x64_addr_plan_at(L, i, 0);
         if (ap && !ap->is_lea) {
@@ -6232,7 +6244,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
               x64_store_result_xmm(s, a, L, i, xdst);
             } else {
               unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-              x64_load_mem(s, dst, base, disp, width, is_signed);
+              if(byte_low) x64_load_byte_low(s,dst,base,disp);
+              else x64_load_mem(s, dst, base, disp, width, is_signed);
               x64_store_result_gpr(s, a, L, i, dst);
             }
           } else {
@@ -6245,7 +6258,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
               x64_store_result_xmm(s, a, L, i, xdst);
             } else {
               unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-              x64_load_scaled_disp(s, dst, base, idx, ap->scale, width, is_signed, disp);
+              if(byte_low) x64_load_byte_low_scaled(s,dst,base,idx,ap->scale,disp);
+              else x64_load_scaled_disp(s, dst, base, idx, ap->scale, width, is_signed, disp);
               x64_store_result_gpr(s, a, L, i, dst);
             }
           }
@@ -6263,7 +6277,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             x64_store_result_xmm(s, a, L, i, dst);
           } else {
             unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-            x64_load_mem(s, dst, 5 /* rbp */, (int32_t)fdisp, width, is_signed);
+            if(byte_low) x64_load_byte_low(s,dst,5,(int32_t)fdisp);
+            else x64_load_mem(s, dst, 5 /* rbp */, (int32_t)fdisp, width, is_signed);
             x64_store_result_gpr(s, a, L, i, dst);
           }
         } else {
@@ -6281,7 +6296,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             x64_store_result_xmm(s, a, L, i, dst);
           } else {
             unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-            x64_load_mem(s, dst, addr, disp, width, is_signed);
+            if(byte_low) x64_load_byte_low(s,dst,addr,disp);
+            else x64_load_mem(s, dst, addr, disp, width, is_signed);
             x64_store_result_gpr(s, a, L, i, dst);
           }
         }

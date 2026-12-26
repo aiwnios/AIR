@@ -22,6 +22,14 @@ void observable(void (*cb)(int*),int *p){cb(p);}
 void vol(volatile int *a,int *b){*b=*a;}
 void atom(_Atomic int *a,int *b){*b=*a;}
 void narrow16(const short *a,short *b){*b=*a;}
+void narrow8(const signed char*a,signed char*b){*b=*a;}
+void narrow8many(const signed char*a,signed char*b,signed char*c){signed char q=*a;*b=q;*c=q;}
+void narrow16many(const short*a,short*b,short*c){short q=*a;*b=q;*c=q;}
+void narrow32many(const int*a,int*b,int*c){int q=*a;*b=q;*c=q;}
+void wider8(const signed char*a,short*b){*b=*a;}
+void cmp8(int a,int b,unsigned char*c){*c=a<b;}
+void cmp16(int a,int b,unsigned short*c){*c=a<b;}
+int cmpboth(int a,int b,unsigned char*c){int q=a<b;*c=q;return q;}
 void widen(const int *a,long *b){*b=*a;}
 int asflag(const int *a,int *b){int q=*a;*b=q;return q<0;}
 """
@@ -38,7 +46,8 @@ oracle=r"""
 #include <sys/mman.h>
 #include <unistd.h>
 void swap(int*,int*),nothing(void),observable(void(*)(int*),int*),vol(volatile int*,int*),atom(_Atomic int*,int*),narrow16(const short*,short*),widen(const int*,long*);
-int *retn(int*),retzero(void),asflag(const int*,int*);long extend(const int*),both(const int*,int*);
+void narrow8(const signed char*,signed char*),narrow8many(const signed char*,signed char*,signed char*),narrow16many(const short*,short*,short*),narrow32many(const int*,int*,int*),wider8(const signed char*,short*),cmp8(int,int,unsigned char*),cmp16(int,int,unsigned short*);
+int cmpboth(int,int,unsigned char*);int *retn(int*),retzero(void),asflag(const int*,int*);long extend(const int*),both(const int*,int*);
 static void mutate(int *p){*p^=0x5a5a;}
 int main(void){
  size_t n=(size_t)sysconf(_SC_PAGESIZE);char*p=mmap(0,n*2,3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);if(p==MAP_FAILED||mprotect(p+n,n,PROT_NONE))return 1;
@@ -47,7 +56,11 @@ int main(void){
  if(extend(edge)!=(long)(int)b||both(edge,&y)!=(long)(int)b||y!=(int)b||retzero()||retn(edge)!=edge)return 4;
  if(asflag(edge,&y)!=((int)b<0)||y!=(int)b)return 5;vol(edge,&y);if(y!=(int)b)return 6;
  _Atomic int v=(int)b;atom(&v,&y);if(y!=(int)b)return 7;long w=0;widen(edge,&w);if(w!=(long)(int)b)return 8;
- short q=(short)b,z=0;narrow16(&q,&z);if(z!=q)return 9;nothing();observable(mutate,edge);if(*edge!=((int)b^0x5a5a))return 10;}
+ short q=(short)b,z=0,h=0;narrow16(&q,&z);if(z!=q)return 9;narrow16many(&q,&z,&h);if(z!=q||h!=q)return 11;
+ signed char *last=(signed char*)(p+n-1),c=(signed char)b,u=0,v8=0;*last=c;narrow8(last,&u);narrow8many(last,&u,&v8);if(u!=c||v8!=c)return 12;wider8(last,&h);if(h!=c)return 13;
+ int mi=0,mj=0;*edge=(int)b;narrow32many(edge,&mi,&mj);if(mi!=(int)b||mj!=(int)b)return 14;
+ unsigned char byte=0;unsigned short word=0;int cmp=(int)a<(int)b;cmp8((int)a,(int)b,&byte);cmp16((int)a,(int)b,&word);if(byte!=cmp||word!=cmp||cmpboth((int)a,(int)b,&byte)!=cmp||byte!=cmp)return 15;
+ nothing();observable(mutate,edge);if(*edge!=((int)b^0x5a5a))return 10;}
  return munmap(p,n*2)!=0;}
 """
 with TemporaryDirectory() as td:
@@ -62,7 +75,7 @@ with TemporaryDirectory() as td:
     def body(name):
         s=sp.check_output(['objdump','-d','-Mintel','--no-show-raw-insn','--disassemble='+name,obj],text=True)
         return tuple(v.strip() for v in re.findall(r'^\s*[0-9a-f]+:\s+([^\n]+)',s,re.M))
-    controls={}; names=('swap','nothing','retzero','retn','extend','both','vol','atom','narrow16','widen','asflag')
+    controls={}; names=('swap','nothing','retzero','retn','extend','both','vol','atom','narrow16','widen','asflag','narrow8','narrow8many','narrow16many','narrow32many','wider8','cmp8','cmp16','cmpboth')
     for v,n in [(False,False),(True,False),(False,True),(True,True)]:
         build(['-O3-aggressive',void if v else no_void,narrow if n else no_narrow],True)
         controls[v,n]={k:body(k) for k in names}
@@ -73,8 +86,11 @@ with TemporaryDirectory() as td:
             assert c['nothing'][-1]=='ret'
             for k in ('retzero','retn','extend','both','asflag'):
                 assert c[k]==controls[False,False][k],(k,c[k])
-            for k in ('vol','atom','narrow16','widen'):
+            for k in ('vol','atom','widen','wider8','cmp16','cmpboth'):
                 assert c[k]==controls[v,False][k],(k,c[k])
+            for k in ('narrow8','narrow8many','narrow16','narrow16many','narrow32many'):
+                assert sum(('movsx' in x) for x in c[k])==(0 if n else 1),(k,c[k])
+            assert sum('movzx' in x for x in c['cmp8'])==(0 if n else 1),c['cmp8']
     for locals_flag in ('--air-direct-locals','--no-air-direct-locals'):
         build(['-O3-aggressive',locals_flag,void,narrow],True)
         assert not any('movsxd' in x for x in body('swap')),locals_flag
