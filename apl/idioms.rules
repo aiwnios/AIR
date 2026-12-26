@@ -249,6 +249,18 @@ idiom run_starts_rl
   action apl_idiom_run_starts(ctx, ast, $x, out, handled)
 end
 
+# Run-start boolean mask: 1 , (1↓X) ≠ ¯1↓X and 1 , (¯1↓X) ≠ 1↓X -> single-pass
+# SWAR 16B chunk-skip directly into packed APL_BIT (zero drops or bit-shift copy).
+idiom run_mask_lr
+  match dyad(lit(1), COMMA, dyad(dyad(lit(1), DROP, $x), NE, dyad(lit(-1), DROP, $x)))
+  action apl_idiom_run_mask(ctx, ast, $x, out, handled)
+end
+
+idiom run_mask_rl
+  match dyad(lit(1), COMMA, dyad(dyad(lit(-1), DROP, $x), NE, dyad(lit(1), DROP, $x)))
+  action apl_idiom_run_mask(ctx, ast, $x, out, handled)
+end
+
 # Boolean where / indices of 1s: M / ⍳≢X and M / ⍳N -> direct bitset ctzll
 # extraction without ever materializing the ⍳N index vector.
 idiom where_tally

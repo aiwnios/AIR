@@ -316,6 +316,9 @@ typedef struct {
   const char *name;
   uint32_t hash;
   AplArray val;
+  const AplAst *lazy_ast; /* non-NULL iff deferred pure pointwise dfn local */
+  AplExprId lazy_expr;
+  bool is_lazy;
 } AplDfnLocal;
 
 /* Flat call frame for dfn execution (zero heap-chased scope chains). */
@@ -349,7 +352,7 @@ typedef struct AplCtx {
   AplBufPool pool;
 
   /* Language & codegen policy. */
-  int io;                /* ⎕IO index origin: 0 (default) or 1 */
+  int io;                /* ⎕IO index origin: 1 (Dyalog default) or 0 */
   double ct;             /* ⎕CT comparison tolerance: 1e-14 (Dyalog default), 0 = exact */
   uint32_t bigf_prec;    /* BigFloat mantissa precision in bits (default 256) */
   bool fast_math;        /* opt-in wrapping I64 & skip post-kernel finiteness checks */
@@ -360,6 +363,7 @@ typedef struct AplCtx {
   bool use_tiered_jit;   /* use AIR's multi-tier T0->T1->T2 JIT (1 default) */
   bool use_idioms;       /* enable APLcart/Dyalog idiom rewrites (1 default) */
   bool force_jit;        /* bypass tiny-array threshold (for differential tests) */
+  bool quad_printed;     /* true iff top-level `⎕←` already printed the statement result */
   uint64_t jit_min_elems;/* threshold above which JIT compiles (default 64) */
 
   AplStats stats;
@@ -429,6 +433,7 @@ bool apl_big_divmod(const AplBig *num, const AplBig *den,
 AplBig *apl_big_pow_u64(const AplBig *base, uint64_t exp);
 AplBig *apl_big_mod_euclid(const AplBig *d, const AplBig *x);
 void apl_big_print(FILE *out, const AplBig *b);
+void apl_big_last_oom(size_t *need_bytes, size_t *limit_bytes);
 
 AplBigFloat *apl_bigf_retain(AplBigFloat *bf);
 void apl_bigf_release(AplBigFloat *bf);
@@ -519,6 +524,7 @@ void apl_jit_cache_dispose(AplCtx *ctx);
 /* Compiled APLcart / Dyalog idiom recognizer (idioms.c + idioms_gen.h) */
 AplStatus apl_try_eval_idiom(AplCtx *ctx, const AplAst *ast, AplExprId id,
                              AplArray *out, bool *handled);
+bool apl_match_run_mask_arg(const AplAst *ast, AplExprId id, AplExprId *x_out);
 
 /* Interactive terminal REPL & refcard (repl.c) */
 void apl_print_refcard(FILE *out);

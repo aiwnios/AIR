@@ -405,7 +405,37 @@ static AplStatus apl_match_and_run_idiom(AplCtx *ctx, const AplAst *ast,
       AplStatus st = apl_idiom_run_starts(ctx, ast, ast->nodes[ast->nodes[ast->nodes[ast->nodes[id].a].c].a].c, out, handled);
       if (*handled) return st;
     }
-    /* idiom where_tally (idioms.rules:254) */
+    /* idiom run_mask_lr (idioms.rules:254) */
+    if (apl_ast_is_scalar_lit(ast, ast->nodes[id].a, (double)(1)) &&
+        (ast->nodes[id].b && ast->nodes[ast->nodes[id].b].kind == APL_N_PRIM && ast->nodes[ast->nodes[id].b].prim == APL_P_COMMA) &&
+        (ast->nodes[id].c && ast->nodes[ast->nodes[id].c].kind == APL_N_DYAD) &&
+        (ast->nodes[ast->nodes[id].c].a && ast->nodes[ast->nodes[ast->nodes[id].c].a].kind == APL_N_DYAD) &&
+        apl_ast_is_scalar_lit(ast, ast->nodes[ast->nodes[ast->nodes[id].c].a].a, (double)(1)) &&
+        (ast->nodes[ast->nodes[ast->nodes[id].c].a].b && ast->nodes[ast->nodes[ast->nodes[ast->nodes[id].c].a].b].kind == APL_N_PRIM && ast->nodes[ast->nodes[ast->nodes[ast->nodes[id].c].a].b].prim == APL_P_DROP) &&
+        (ast->nodes[ast->nodes[id].c].b && ast->nodes[ast->nodes[ast->nodes[id].c].b].kind == APL_N_PRIM && ast->nodes[ast->nodes[ast->nodes[id].c].b].prim == APL_P_NE) &&
+        (ast->nodes[ast->nodes[id].c].c && ast->nodes[ast->nodes[ast->nodes[id].c].c].kind == APL_N_DYAD) &&
+        apl_ast_is_scalar_lit(ast, ast->nodes[ast->nodes[ast->nodes[id].c].c].a, (double)(-1)) &&
+        (ast->nodes[ast->nodes[ast->nodes[id].c].c].b && ast->nodes[ast->nodes[ast->nodes[ast->nodes[id].c].c].b].kind == APL_N_PRIM && ast->nodes[ast->nodes[ast->nodes[ast->nodes[id].c].c].b].prim == APL_P_DROP) &&
+        apl_ast_same_expr(ast, ast->nodes[ast->nodes[ast->nodes[id].c].a].c, ast->nodes[ast->nodes[ast->nodes[id].c].c].c)) {
+      AplStatus st = apl_idiom_run_mask(ctx, ast, ast->nodes[ast->nodes[ast->nodes[id].c].a].c, out, handled);
+      if (*handled) return st;
+    }
+    /* idiom run_mask_rl (idioms.rules:259) */
+    if (apl_ast_is_scalar_lit(ast, ast->nodes[id].a, (double)(1)) &&
+        (ast->nodes[id].b && ast->nodes[ast->nodes[id].b].kind == APL_N_PRIM && ast->nodes[ast->nodes[id].b].prim == APL_P_COMMA) &&
+        (ast->nodes[id].c && ast->nodes[ast->nodes[id].c].kind == APL_N_DYAD) &&
+        (ast->nodes[ast->nodes[id].c].a && ast->nodes[ast->nodes[ast->nodes[id].c].a].kind == APL_N_DYAD) &&
+        apl_ast_is_scalar_lit(ast, ast->nodes[ast->nodes[ast->nodes[id].c].a].a, (double)(-1)) &&
+        (ast->nodes[ast->nodes[ast->nodes[id].c].a].b && ast->nodes[ast->nodes[ast->nodes[ast->nodes[id].c].a].b].kind == APL_N_PRIM && ast->nodes[ast->nodes[ast->nodes[ast->nodes[id].c].a].b].prim == APL_P_DROP) &&
+        (ast->nodes[ast->nodes[id].c].b && ast->nodes[ast->nodes[ast->nodes[id].c].b].kind == APL_N_PRIM && ast->nodes[ast->nodes[ast->nodes[id].c].b].prim == APL_P_NE) &&
+        (ast->nodes[ast->nodes[id].c].c && ast->nodes[ast->nodes[ast->nodes[id].c].c].kind == APL_N_DYAD) &&
+        apl_ast_is_scalar_lit(ast, ast->nodes[ast->nodes[ast->nodes[id].c].c].a, (double)(1)) &&
+        (ast->nodes[ast->nodes[ast->nodes[id].c].c].b && ast->nodes[ast->nodes[ast->nodes[ast->nodes[id].c].c].b].kind == APL_N_PRIM && ast->nodes[ast->nodes[ast->nodes[ast->nodes[id].c].c].b].prim == APL_P_DROP) &&
+        apl_ast_same_expr(ast, ast->nodes[ast->nodes[ast->nodes[id].c].a].c, ast->nodes[ast->nodes[ast->nodes[id].c].c].c)) {
+      AplStatus st = apl_idiom_run_mask(ctx, ast, ast->nodes[ast->nodes[ast->nodes[id].c].a].c, out, handled);
+      if (*handled) return st;
+    }
+    /* idiom where_tally (idioms.rules:266) */
     if ((ast->nodes[id].b && ast->nodes[ast->nodes[id].b].kind == APL_N_PRIM && ast->nodes[ast->nodes[id].b].prim == APL_P_COMPRESS) &&
         (ast->nodes[id].c && ast->nodes[ast->nodes[id].c].kind == APL_N_MONAD) &&
         (ast->nodes[ast->nodes[id].c].a && ast->nodes[ast->nodes[ast->nodes[id].c].a].kind == APL_N_PRIM && ast->nodes[ast->nodes[ast->nodes[id].c].a].prim == APL_P_IOTA) &&
@@ -414,7 +444,7 @@ static AplStatus apl_match_and_run_idiom(AplCtx *ctx, const AplAst *ast,
       AplStatus st = apl_idiom_where(ctx, ast, ast->nodes[id].a, ast->nodes[ast->nodes[ast->nodes[id].c].b].b, true, out, handled);
       if (*handled) return st;
     }
-    /* idiom where_iota (idioms.rules:259) */
+    /* idiom where_iota (idioms.rules:271) */
     if ((ast->nodes[id].b && ast->nodes[ast->nodes[id].b].kind == APL_N_PRIM && ast->nodes[ast->nodes[id].b].prim == APL_P_COMPRESS) &&
         (ast->nodes[id].c && ast->nodes[ast->nodes[id].c].kind == APL_N_MONAD) &&
         (ast->nodes[ast->nodes[id].c].a && ast->nodes[ast->nodes[ast->nodes[id].c].a].kind == APL_N_PRIM && ast->nodes[ast->nodes[ast->nodes[id].c].a].prim == APL_P_IOTA)) {

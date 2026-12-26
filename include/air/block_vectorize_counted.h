@@ -4926,13 +4926,15 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
                                             .a = base, .b = idx_off[slot]});
   }
 
-  /* On x86-64 128-bit and 512-bit (AVX-512F ZMM) VPlan loops, keep pure
-   * AIR_VPR_BIN temp chains in SIMD registers (AIR_V128_LOAD -> LANE_RR ->
-   * STORE with vec_bytes=16 or 64) instead of spilling intermediates to stack
-   * scratch slots. */
+  /* On x86-64 (128-bit XMM / 512-bit AVX-512F ZMM) and AArch64 (128-bit NEON
+   * Q-registers), keep pure AIR_VPR_BIN temp chains in SIMD registers
+   * (AIR_V128_LOAD -> LANE_RR -> STORE) instead of spilling intermediates to
+   * stack scratch slots. */
   int is_zmm = p->vector_bytes == 64u;
+  int is_a64 = !p->is_x64 && !p->wide && p->vector_bytes == 16u &&
+               !(f->target_features & AIR_FEATURE_SIMD128);
   uint8_t rr_vb = is_zmm ? 64u : 16u;
-  int use_rr = is_zmm || (p->is_x64 && !p->wide && !f->x64_no_sse &&
+  int use_rr = is_zmm || is_a64 || (p->is_x64 && !p->wide && !f->x64_no_sse &&
       (!(f->x64_opt_flags & (AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_GRAPH_REGALLOC)) ||
        f->nb <= 6));
   uint8_t temp_need_mem[AIR_VP_MAX_TEMPS] = {0};

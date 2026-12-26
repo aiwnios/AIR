@@ -14,18 +14,32 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <time.h>
+#endif
 #include "apl.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 static double clock_ms(void) {
+#ifdef _WIN32
+  LARGE_INTEGER freq, cnt;
+  QueryPerformanceFrequency(&freq);
+  QueryPerformanceCounter(&cnt);
+  return (double)cnt.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+#endif
 }
 
 static void must_exec(AplCtx *ctx, const char *code) {
@@ -132,6 +146,7 @@ static AplStatus parse_err_kind(const char *s) {
   if (!strncmp(s, "INDEX", 5))  return APL_ERR_INDEX;
   if (!strncmp(s, "VALUE", 5))  return APL_ERR_VALUE;
   if (!strncmp(s, "SYNTAX", 6)) return APL_ERR_SYNTAX;
+  if (!strncmp(s, "LIMIT", 5))  return APL_ERR_LIMIT;
   return APL_ERR_UNSUPPORTED;
 }
 
@@ -252,6 +267,26 @@ int main(int argc, char **argv) {
   AplCtx ref, jit;
   apl_ctx_init(&ref);
   apl_ctx_init(&jit);
+  /* Verify Dyalog default ⎕IO←1 before running legacy 0-origin unit tests. */
+  assert(ref.io == 1 && jit.io == 1);
+  assert_scalar_i64(&jit, "⎕IO", 1);
+  assert_scalar_i64(&jit, "+/ ⍳10", 55);
+  {
+    AplArray big_fac; bool hv = false;
+    assert(apl_eval_line(&jit, "×/ ⍳100000", &big_fac, &hv) == APL_OK && hv);
+    assert(big_fac.elem == APL_BIG && big_fac.count == 1);
+    assert(apl_big_bitlen(PTR_BIG(&big_fac)[0]) == 1516705u);
+    apl_release(&big_fac);
+    /* Adaptive >4 MiB bignum: 2⋆100000000 (~12 MB) succeeds via O(n) bit-shift! */
+    assert(apl_eval_line(&jit, "2 ⋆ 100000000", &big_fac, &hv) == APL_OK && hv);
+    assert(big_fac.elem == APL_BIG && apl_big_bitlen(PTR_BIG(&big_fac)[0]) == 100000001u);
+    apl_release(&big_fac);
+    /* Above 1 GiB / available-RAM ceiling fails in O(1) with exact MB missing. */
+    assert_err(&jit, "2 ⋆ 10000000000", APL_ERR_LIMIT);
+    assert(strstr(jit.err, "MB") != NULL && strstr(jit.err, "short by") != NULL);
+  }
+  ref.io = 0;
+  jit.io = 0;
   ref.use_jit = false;
   ref.use_idioms = false;
   jit.use_jit = true;
@@ -560,6 +595,25 @@ int main(int argc, char **argv) {
     assert(jit.stats.t3_promos > 0);
     assert(jit.stats.pool_hits > 0);
     assert(ref.stats.inplace_reuses > 0);
+
+    /* Fuzz-found edge cases: empty arrays (zero-byte owner), empty idioms,
+     * deep nesting depth guard, RAM-aware WS FULL cap, and quad/stranding. */
+    diff_check(&ref, &jit, "2 | ⍳0", false);
+    diff_check(&ref, &jit, "~ 0 ↑ 0 = 2 | ⍳70", false);
+    assert_scalar_i64(&jit, "+/ (⍳0) = 5", 0);
+    assert_scalar_i64(&jit, "+/ ((⍳0) > 0) / (⍳0)", 0);
+    assert_err(&jit, "999999999999 ⍴ 1", APL_ERR_LIMIT);
+    assert_err(&jit, "⍳999999999999", APL_ERR_LIMIT);
+    {
+      char deep[520];
+      memset(deep, '(', 200);
+      deep[200] = '1';
+      memset(deep + 201, ')', 200);
+      deep[401] = 0;
+      assert_err(&jit, deep, APL_ERR_LIMIT);
+    }
+    must_exec(&jit, "mat <- (1 2 3)(4 5 6)");
+    assert_scalar_i64(&jit, "≢ mat", 2);
   }
 
   printf("AIRPL_TEST_PASS (compiles=%llu[t1=%llu t2=%llu t3=%llu] hits=%llu jit=%llu simd=%llu rank=%llu pool=%llu inplace=%llu sq=%llu sorted=%llu zcopy=%llu compile=%.2fms)\n",

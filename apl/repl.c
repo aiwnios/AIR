@@ -15,16 +15,190 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <io.h>
+#  include <windows.h>
+#  ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#    define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#  endif
+#  ifndef ENABLE_VIRTUAL_TERMINAL_INPUT
+#    define ENABLE_VIRTUAL_TERMINAL_INPUT 0x0200
+#  endif
+#  ifndef ENABLE_EXTENDED_FLAGS
+#    define ENABLE_EXTENDED_FLAGS 0x0080
+#  endif
+#  define repl_strncasecmp _strnicmp
+#else
+#  include <strings.h>
+#  include <sys/ioctl.h>
+#  include <termios.h>
+#  include <unistd.h>
+#  define repl_strncasecmp strncasecmp
+#endif
 #include "apl.h"
 #include "air/cpu.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
-#include <sys/ioctl.h>
-#include <termios.h>
-#include <unistd.h>
+
+#ifdef _WIN32
+/* Windows Console + PowerShell + CMD + MSYS2 TTY abstraction (modeled on
+ * Aiwnios c/tui.c): enables UTF-8 codepages & VT100 output, reads Win32
+ * KEY_EVENT_RECORDs via ReadConsoleInputW, and translates them into the exact
+ * same UTF-8 / ANSI byte stream consumed by the portable REPL line editor. */
+typedef struct {
+  HANDLE h_in, h_out;
+  DWORD old_in_mode, old_out_mode;
+  UINT old_in_cp, old_out_cp;
+  int is_console;
+  int is_msys_pty;
+  unsigned char q[64];
+  size_t qhead, qtail;
+  uint16_t high_surrogate;
+} WinReplTerm;
+
+static WinReplTerm g_wterm = {
+  INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, 0, 0, 0, 0, 0, 0, {0}, 0, 0, 0
+};
+
+static void wterm_push(unsigned char c) {
+  if (g_wterm.qtail < sizeof g_wterm.q) g_wterm.q[g_wterm.qtail++] = c;
+}
+
+static void wterm_push_str(const char *s) {
+  while (*s) wterm_push((unsigned char)*s++);
+}
+
+static void wterm_push_cp(uint32_t cp) {
+  if (cp < 0x80u) {
+    wterm_push((unsigned char)cp);
+  } else if (cp < 0x800u) {
+    wterm_push((unsigned char)(0xC0u | (cp >> 6)));
+    wterm_push((unsigned char)(0x80u | (cp & 0x3Fu)));
+  } else if (cp < 0x10000u) {
+    wterm_push((unsigned char)(0xE0u | (cp >> 12)));
+    wterm_push((unsigned char)(0x80u | ((cp >> 6) & 0x3Fu)));
+    wterm_push((unsigned char)(0x80u | (cp & 0x3Fu)));
+  } else if (cp <= 0x10FFFFu) {
+    wterm_push((unsigned char)(0xF0u | (cp >> 18)));
+    wterm_push((unsigned char)(0x80u | ((cp >> 12) & 0x3Fu)));
+    wterm_push((unsigned char)(0x80u | ((cp >> 6) & 0x3Fu)));
+    wterm_push((unsigned char)(0x80u | (cp & 0x3Fu)));
+  }
+}
+
+static int wterm_detect_msys_pty(HANDLE h) {
+  if (GetFileType(h) != FILE_TYPE_PIPE) return 0;
+  /* Check MSYS2/Cygwin mintty pipe name (`\msys-...-pty` or `\cygwin-...-pty`). */
+  struct { DWORD len; WCHAR name[256]; } info;
+  if (!GetFileInformationByHandleEx(h, FileNameInfo, &info, sizeof info)) return 0;
+  size_t n = info.len / sizeof(WCHAR);
+  if (n >= 255) n = 255;
+  info.name[n] = 0;
+  if ((wcsstr(info.name, L"msys-") || wcsstr(info.name, L"cygwin-")) &&
+      wcsstr(info.name, L"-pty"))
+    return 1;
+  return 0;
+}
+
+static int wterm_init(void) {
+  g_wterm.h_in = GetStdHandle(STD_INPUT_HANDLE);
+  g_wterm.h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+  g_wterm.old_in_cp = GetConsoleCP();
+  g_wterm.old_out_cp = GetConsoleOutputCP();
+  SetConsoleCP(CP_UTF8);
+  SetConsoleOutputCP(CP_UTF8);
+  g_wterm.is_console = (g_wterm.h_in != INVALID_HANDLE_VALUE && g_wterm.h_in != NULL &&
+                        g_wterm.h_out != INVALID_HANDLE_VALUE && g_wterm.h_out != NULL &&
+                        GetConsoleMode(g_wterm.h_in, &g_wterm.old_in_mode) &&
+                        GetConsoleMode(g_wterm.h_out, &g_wterm.old_out_mode));
+  if (g_wterm.is_console) {
+    DWORD out_m = g_wterm.old_out_mode | ENABLE_PROCESSED_OUTPUT |
+                  ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    SetConsoleMode(g_wterm.h_out, out_m);
+    return 1;
+  }
+  g_wterm.is_msys_pty = wterm_detect_msys_pty(g_wterm.h_in);
+  return 0;
+}
+
+static void wterm_set_raw(int raw) {
+  if (!g_wterm.is_console) return;
+  if (raw) {
+    DWORD in_m = ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT;
+    SetConsoleMode(g_wterm.h_in, in_m);
+  } else {
+    SetConsoleMode(g_wterm.h_in, g_wterm.old_in_mode);
+  }
+}
+
+static void wterm_restore_all(void) {
+  if (g_wterm.is_console) {
+    SetConsoleMode(g_wterm.h_out, g_wterm.old_out_mode);
+    SetConsoleMode(g_wterm.h_in, g_wterm.old_in_mode);
+  }
+  if (g_wterm.old_out_cp) SetConsoleOutputCP(g_wterm.old_out_cp);
+  if (g_wterm.old_in_cp) SetConsoleCP(g_wterm.old_in_cp);
+}
+
+static int repl_read_byte(unsigned char *out) {
+  if (!g_wterm.is_console) {
+    DWORD nr = 0;
+    if (!ReadFile(g_wterm.h_in, out, 1, &nr, NULL) || nr == 0) return 0;
+    return 1;
+  }
+  while (g_wterm.qhead == g_wterm.qtail) {
+    g_wterm.qhead = g_wterm.qtail = 0;
+    INPUT_RECORD rec;
+    DWORD nr = 0;
+    if (!ReadConsoleInputW(g_wterm.h_in, &rec, 1, &nr) || nr == 0) return 0;
+    if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
+    KEY_EVENT_RECORD *ke = &rec.Event.KeyEvent;
+    WORD vk = ke->wVirtualKeyCode;
+    WCHAR wc = ke->uChar.UnicodeChar;
+    int ctrl = (ke->dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
+    int alt  = (ke->dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
+    if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU ||
+        vk == VK_LWIN || vk == VK_RWIN || vk == VK_CAPITAL || vk == VK_SCROLL)
+      continue;
+    if (vk == VK_F1) { wterm_push_str("\x1bOP"); continue; }
+    if (vk == VK_LEFT) { wterm_push_str("\x1b[D"); continue; }
+    if (vk == VK_RIGHT) { wterm_push_str("\x1b[C"); continue; }
+    if (vk == VK_UP) { wterm_push_str("\x1b[A"); continue; }
+    if (vk == VK_DOWN) { wterm_push_str("\x1b[B"); continue; }
+    if (vk == VK_HOME) { wterm_push_str("\x1b[H"); continue; }
+    if (vk == VK_END) { wterm_push_str("\x1b[F"); continue; }
+    if (vk == VK_DELETE) { wterm_push_str("\x1b[3~"); continue; }
+    if (vk == VK_BACK) { wterm_push(127); continue; }
+    if (vk == VK_TAB) { wterm_push(9); continue; }
+    if (vk == VK_RETURN) { wterm_push(13); continue; }
+    if (vk == VK_ESCAPE) { wterm_push(27); continue; }
+    if (ctrl && (vk == VK_OEM_2 || wc == 31 || wc == '?')) { wterm_push(31); continue; }
+    if (alt && (wc == '?' || vk == VK_OEM_2)) { wterm_push_str("\x1b?"); continue; }
+    if (ctrl && vk >= 'A' && vk <= 'Z') { wterm_push((unsigned char)(vk - 'A' + 1)); continue; }
+    if (wc >= 0xD800 && wc <= 0xDBFF) { g_wterm.high_surrogate = (uint16_t)wc; continue; }
+    if (wc >= 0xDC00 && wc <= 0xDFFF && g_wterm.high_surrogate) {
+      uint32_t cp = 0x10000u + (((uint32_t)g_wterm.high_surrogate - 0xD800u) << 10) +
+                    ((uint32_t)wc - 0xDC00u);
+      g_wterm.high_surrogate = 0;
+      wterm_push_cp(cp);
+      continue;
+    }
+    g_wterm.high_surrogate = 0;
+    if (wc > 0) wterm_push_cp((uint32_t)wc);
+  }
+  *out = g_wterm.q[g_wterm.qhead++];
+  return 1;
+}
+#else
+static int repl_read_byte(unsigned char *out) {
+  return read(STDIN_FILENO, out, 1) == 1 ? 1 : 0;
+}
+#endif
 
 typedef struct {
   const char *glyph;     /* UTF-8 APL glyph */
@@ -105,7 +279,7 @@ Z V repl_show_refcard(V) {
   fputs("\x1b[2mPress any key to return...\x1b[0m", stdout);
   fflush(stdout);
   unsigned char dummy = 0;
-  (void)read(STDIN_FILENO, &dummy, 1);
+  (void)repl_read_byte(&dummy);
   fputs("\r\x1b[2K", stdout);
 }
 
@@ -114,9 +288,9 @@ Z V repl_show_refcard(V) {
 static int score_sym(const AplSymEntry *e, const char *q, size_t qlen) {
   if (qlen == 0) return 0;
   size_t alen = strlen(e->ascii);
-  if (alen == qlen && strncasecmp(e->ascii, q, qlen) == 0)
+  if (alen == qlen && repl_strncasecmp(e->ascii, q, qlen) == 0)
     return 1000;
-  if (alen > qlen && strncasecmp(e->ascii, q, qlen) == 0)
+  if (alen > qlen && repl_strncasecmp(e->ascii, q, qlen) == 0)
     return 600 - (int)(alen - qlen) * 8;
   /* Word-start prefix in keywords */
   const char *p = e->keywords;
@@ -126,7 +300,7 @@ static int score_sym(const AplSymEntry *e, const char *q, size_t qlen) {
     const char *w = p;
     while (*p && *p != ' ') ++p;
     size_t wlen = (size_t)(p - w);
-    if (wlen >= qlen && strncasecmp(w, q, qlen) == 0)
+    if (wlen >= qlen && repl_strncasecmp(w, q, qlen) == 0)
       return (wlen == qlen ? 500 : 380) - (int)(wlen - qlen) * 4;
   }
   /* Ordered subsequence fuzzy match over ascii + keywords */
@@ -194,10 +368,21 @@ static size_t utf8_next_char(const char *buf, size_t len, size_t pos) {
 }
 
 static int term_cols(void) {
+#ifdef _WIN32
+  CONSOLE_SCREEN_BUFFER_INFO scrn;
+  if (g_wterm.h_out != INVALID_HANDLE_VALUE && g_wterm.h_out != NULL &&
+      GetConsoleScreenBufferInfo(g_wterm.h_out, &scrn)) {
+    /* Use visible viewport (srWindow), not scrollback width (dwSize.X). */
+    int w = (int)(scrn.srWindow.Right - scrn.srWindow.Left + 1);
+    if (w >= 40) return w;
+  }
+  return 80;
+#else
   struct winsize ws;
   if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40)
     return (int)ws.ws_col;
   return 80;
+#endif
 }
 
 /* Find the ASCII word or multi-char ASCII operator immediately before `cur`. */
@@ -256,7 +441,7 @@ void apl_print_refcard(FILE *out) {
     " \x1b[1mStructural\x1b[0m        ⍴(rho) shape/reshape  ⍳(iota) range/index-of  , cat  ⍪(table) cat1",
     "                   ⍉(tr)  ⌽(rev)  ⊖(rev1)  ≢(tally)  ↑(take)  ↓(drop)  ∊(in/enlist)",
     "                   ⊃(first/disclose)  ⊂(box)  ≡(match/depth)  ⍬(zilde)  ⍋/⍒ grade",
-    " \x1b[1mTypes & SysVars\x1b[0m   BIT I8..I64 F64 C128(3J4) CHAR('s') BIG BIGF BOX  ⎕IO←0  ⎕CT←1e¯14",
+    " \x1b[1mTypes & SysVars\x1b[0m   BIT I8..I64 F64 C128(3J4) CHAR('s') BIG BIGF BOX  ⎕IO←1  ⎕CT←1e¯14",
     " \x1b[1mOperators\x1b[0m         f/ f⌿ reduce  f\\ f⍀ scan  M/Y compress  f⍨(self)  f¨(each)  f⍤r",
     "                   f.g inner (A +.× B)   ∘.g(o.g) outer   f∘g(beside)   ←(<-) assign",
     " \x1b[1mTrains & Dfns\x1b[0m     (f g) atop   (f g h) fork   (A g h) A-train   mean ← (+/ ÷ ≢)",
@@ -378,6 +563,15 @@ static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
     (void)autoconv;
     if (n > 0) {
       left_vis = utf8_cols(left_plain, (size_t)n);
+      if ((int)left_vis > budget) {
+        /* Compact status bar for narrow terminals so fields never truncate mid-word. */
+        n = snprintf(left_plain, sizeof left_plain,
+                     "⎕IO←%d · ⎕CT←%.0e · %s · big:%s",
+                     ctx->io, ctx->ct,
+                     ctx->use_jit ? repl_simd_tag() : "ref",
+                     ctx->auto_bignum ? "on" : "off");
+        left_vis = (n > 0) ? utf8_cols(left_plain, (size_t)n) : 0;
+      }
       if ((int)left_vis <= budget)
         fprintf(stdout, "\x1b[2m%s\x1b[0m", left_plain);
       else
@@ -402,6 +596,23 @@ static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
 #define REPL_LINE_CAP 4096
 
 int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
+#ifdef _WIN32
+  if (!wterm_init()) {
+    char buf[REPL_LINE_CAP];
+    if (g_wterm.is_msys_pty) {
+      fprintf(stdout, "AIRPL (Dyalog-referenced APL + %s AIR_SVEC JIT + 46 idioms · ]help)\n",
+              repl_simd_tag());
+      fflush(stdout);
+    }
+    for (;;) {
+      if (g_wterm.is_msys_pty) { fputs("      ", stdout); fflush(stdout); }
+      if (!fgets(buf, sizeof buf, stdin)) break;
+      (void)exec_line(ctx, buf, true);
+    }
+    wterm_restore_all();
+    return 0;
+  }
+#else
   if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
     char buf[REPL_LINE_CAP];
     while (fgets(buf, sizeof buf, stdin)) {
@@ -419,9 +630,12 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
   }
   raw_tio = orig_tio;
   raw_tio.c_iflag &= ~(unsigned)(ICRNL | IXON);
-  raw_tio.c_lflag &= ~(unsigned)(ECHO | ICANON | IEXTEN);
+  /* Disable ISIG so Ctrl+C arrives as 0x03 for line-cancel instead of
+   * terminating the process while the terminal is still in raw mode. */
+  raw_tio.c_lflag &= ~(unsigned)(ECHO | ICANON | IEXTEN | ISIG);
   raw_tio.c_cc[VMIN] = 1;
   raw_tio.c_cc[VTIME] = 0;
+#endif
 
   char *hist[REPL_HIST_MAX];
   memset(hist, 0, sizeof hist);
@@ -429,7 +643,7 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
   bool autoconv = true;
 
   fprintf(stdout,
-          "\x1b[1;36mAIRPL\x1b[0m \x1b[2m(Dyalog-referenced APL + trains + %s AIR_SVEC JIT + 44 idioms · Ctrl+? help)\x1b[0m\n",
+          "\x1b[1;36mAIRPL\x1b[0m \x1b[2m(Dyalog-referenced APL + trains + %s AIR_SVEC JIT + 46 idioms · Ctrl+? help)\x1b[0m\n",
           repl_simd_tag());
   fflush(stdout);
 
@@ -440,15 +654,25 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
     int hist_pos = (int)hist_len;
     int tab_idx = -1;
 
+#ifdef _WIN32
+    wterm_set_raw(1);
+#else
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw_tio);
+#endif
     render_prompt_and_bar(ctx, buf, len, cur, autoconv, tab_idx);
 
     bool eof = false;
     bool submit = false;
+    int pending_ch = -1;
     while (!eof && !submit) {
       unsigned char ch = 0;
-      ssize_t nr = read(STDIN_FILENO, &ch, 1);
-      if (nr <= 0) { eof = true; break; }
+      if (pending_ch >= 0) {
+        ch = (unsigned char)pending_ch;
+        pending_ch = -1;
+      } else if (!repl_read_byte(&ch)) {
+        eof = true;
+        break;
+      }
 
       if (ch == 4) { /* Ctrl+D */
         if (len == 0) { eof = true; break; }
@@ -526,16 +750,16 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
         fputs("\x1b[2J\x1b[H", stdout);
       } else if (ch == 27) { /* Escape sequence (arrows, F1, Alt+?) */
         unsigned char s1 = 0;
-        if (read(STDIN_FILENO, &s1, 1) == 1) {
+        if (repl_read_byte(&s1)) {
           if (s1 == '?') { /* Alt+? -> refcard */
             repl_show_refcard();
           } else if (s1 == 'O') {
             unsigned char s2 = 0;
-            if (read(STDIN_FILENO, &s2, 1) == 1 && s2 == 'P') /* F1 */
+            if (repl_read_byte(&s2) && s2 == 'P') /* F1 */
               repl_show_refcard();
           } else if (s1 == '[') {
             unsigned char s2 = 0;
-            if (read(STDIN_FILENO, &s2, 1) == 1) {
+            if (repl_read_byte(&s2)) {
               if (s2 == 'D') { /* Left */
                 cur = utf8_prev_char(buf, cur);
               } else if (s2 == 'C') { /* Right */
@@ -563,7 +787,7 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
                 cur = len;
               } else if (s2 == '3') { /* Delete `\x1b[3~` */
                 unsigned char tilde = 0;
-                (void)read(STDIN_FILENO, &tilde, 1);
+                (void)repl_read_byte(&tilde);
                 if (cur < len) {
                   size_t nxt = utf8_next_char(buf, len, cur);
                   memmove(buf + cur, buf + nxt, len - nxt + 1);
@@ -574,17 +798,32 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
           }
         }
         tab_idx = -1;
-      } else if (ch >= 32) {
-        /* Insert single ASCII byte or full multi-byte UTF-8 sequence. */
-        unsigned char seq[4] = {ch, 0, 0, 0};
-        size_t slen = 1;
-        if ((ch & 0xE0) == 0xC0) slen = 2;
-        else if ((ch & 0xF0) == 0xE0) slen = 3;
-        else if ((ch & 0xF8) == 0xF0) slen = 4;
-        for (size_t k = 1; k < slen; ++k) {
-          if (read(STDIN_FILENO, &seq[k], 1) != 1) { slen = k; break; }
+      } else if (ch >= 32 && ch < 127) {
+        if (len + 2 < sizeof buf) {
+          memmove(buf + cur + 1, buf + cur, len - cur + 1);
+          buf[cur] = (char)ch;
+          len++;
+          cur++;
         }
-        if (len + slen + 1 < sizeof buf) {
+        tab_idx = -1;
+      } else if (ch >= 0xC2 && ch <= 0xF4) {
+        /* Validate UTF-8 continuation bytes so a truncated/corrupt lead byte
+         * never swallows a following control byte (\r, Ctrl+C, Ctrl+D, ESC). */
+        unsigned char seq[4] = {ch, 0, 0, 0};
+        size_t slen = (ch < 0xE0) ? 2 : (ch < 0xF0) ? 3 : 4;
+        bool valid = true;
+        for (size_t k = 1; k < slen; ++k) {
+          unsigned char b = 0;
+          if (!repl_read_byte(&b)) { valid = false; eof = true; break; }
+          if ((b & 0xC0u) != 0x80u) {
+            pending_ch = (int)b;
+            valid = false;
+            break;
+          }
+          seq[k] = b;
+        }
+        if (eof) break;
+        if (valid && len + slen + 1 < sizeof buf) {
           memmove(buf + cur + slen, buf + cur, len - cur + 1);
           memcpy(buf + cur, seq, slen);
           len += slen;
@@ -604,7 +843,11 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
       fputc('\n', stdout);
     }
     fflush(stdout);
+#ifdef _WIN32
+    wterm_set_raw(0);
+#else
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_tio);
+#endif
 
     if (eof) { fputc('\n', stdout); break; }
     if (len == 0) continue;

@@ -9,6 +9,14 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <unistd.h>
+#endif
 #include "apl.h"
 #include "air/sort.h"
 #include <math.h>
@@ -42,7 +50,7 @@ AplStatus apl_set_err(AplCtx *ctx, AplStatus st, const char *fmt, ...) {
 
 void apl_ctx_init(AplCtx *ctx) {
   memset(ctx, 0, sizeof *ctx);
-  ctx->io = 0;
+  ctx->io = 1;           /* Dyalog APL default index origin (⎕IO←1) */
   ctx->ct = 1e-14;       /* Dyalog default comparison tolerance (⎕CT) */
   ctx->bigf_prec = 256u; /* 256-bit BigFloat precision (~77 decimal digits) */
   ctx->fast_math = false;
@@ -248,6 +256,31 @@ static void apl_init_array_desc(AplArray *out, AplBuf *buf, uint8_t elem,
   });
 }
 
+/* Guard against multi-GB/TB allocations crashing under sanitizers or triggering
+ * the OS OOM killer: allocations <= 4 MiB take the zero-overhead fast path,
+ * while larger allocations verify against 75% of free physical RAM (capped at
+ * 2 GiB) and report exact MB needed vs available on WS FULL. */
+#define APL_ARRAY_FAST_BYTES ((size_t)4u * 1024u * 1024u)
+#define APL_ARRAY_MAX_BYTES  ((size_t)2u * 1024u * 1024u * 1024u)
+
+static size_t apl_array_mem_limit_bytes(void) {
+  size_t hard = APL_ARRAY_MAX_BYTES;
+  size_t avail = 0;
+#ifdef _WIN32
+  MEMORYSTATUSEX ms;
+  ms.dwLength = sizeof ms;
+  if (GlobalMemoryStatusEx(&ms)) avail = (size_t)ms.ullAvailPhys;
+#elif defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
+  long pg = sysconf(_SC_AVPHYS_PAGES), ps = sysconf(_SC_PAGESIZE);
+  if (pg > 0 && ps > 0) avail = (size_t)pg * (size_t)ps;
+#endif
+  if (avail > 0) {
+    size_t budget = (avail / 4u) * 3u;
+    if (budget < hard) return budget;
+  }
+  return hard;
+}
+
 AplStatus apl_alloc(AplCtx *ctx, uint8_t elem, uint8_t rank,
                     const uint64_t *extent, AplArray *out) {
   CHECK(rank <= APL_MAX_RANK, APL_ERR_LIMIT, "RANK LIMIT: rank %u exceeds %u",
@@ -261,6 +294,17 @@ AplStatus apl_alloc(AplCtx *ctx, uint8_t elem, uint8_t rank,
   size_t esz = apl_elem_size(elem);
   CHECK(count <= (SIZE_MAX - sizeof(AplBuf)) / esz, APL_ERR_LIMIT, "WS FULL: allocation too large");
   size_t bytes = apl_buf_bytes(elem, count);
+  if (bytes > APL_ARRAY_FAST_BYTES) {
+    size_t lim = apl_array_mem_limit_bytes();
+    if (bytes > lim) {
+      double need_mb = (double)bytes / (1024.0 * 1024.0);
+      double lim_mb  = (double)lim   / (1024.0 * 1024.0);
+      double miss_mb = (double)(bytes - lim) / (1024.0 * 1024.0);
+      return apl_set_err(ctx, APL_ERR_LIMIT,
+                         "WS FULL: array requires %.1f MB (limit %.1f MB, short by %.1f MB)",
+                         need_mb, lim_mb, miss_mb);
+    }
+  }
   AplBuf *buf = NULL;
   if (bytes > 0) {
     size_t cap = bytes;
@@ -1857,13 +1901,30 @@ static void print_boxed_1d(FILE *out, const AplArray *a) {
   size_t *widths = (size_t *)calloc((size_t)n, sizeof(size_t));
   if (!cells || !widths) { free(cells); free(widths); return; }
   DO(n, {
+    const AplArray *inner = (const AplArray *)(a->owner->data + APL_OFF(a, i));
+#ifdef _WIN32
+    FILE *mf = tmpfile();
+    if (mf) {
+      print_compact_array(mf, inner);
+      long sz = ftell(mf);
+      if (sz > 0) {
+        cells[i] = (char *)malloc((size_t)sz + 1u);
+        if (cells[i]) {
+          rewind(mf);
+          size_t rd = fread(cells[i], 1, (size_t)sz, mf);
+          cells[i][rd] = 0;
+        }
+      }
+      fclose(mf);
+    }
+#else
     size_t sz = 0;
     FILE *mf = open_memstream(&cells[i], &sz);
     if (mf) {
-      const AplArray *inner = (const AplArray *)(a->owner->data + APL_OFF(a, i));
       print_compact_array(mf, inner);
       fclose(mf);
     }
+#endif
     widths[i] = cells[i] ? box_utf8_cols(cells[i]) : 0;
     if (widths[i] == 0) widths[i] = 1;
   });

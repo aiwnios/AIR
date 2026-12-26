@@ -843,7 +843,7 @@ static int air_valid_ex(const AirFunction *f, int image) {
         } else if (lane == AIR_LANE_SCAN_ADD || lane == AIR_LANE_SPLAT_LAST) {
           if (vb != 32u || (v->imm != 4 && v->imm != 8)) return 0;
         } else if (lane == AIR_LANE_MUL) {
-          if (vb == 16u) return 0;
+          if (vb == 16u && v->imm != 1 && v->imm != 2 && v->imm != 4) return 0;
           if (vb == 64u && v->imm != 4) return 0;
           if (vb == 32u && v->imm != 2 && v->imm != 4) return 0;
         } else if (lane == AIR_LANE_ADD || lane == AIR_LANE_SUB ||
@@ -864,7 +864,7 @@ static int air_valid_ex(const AirFunction *f, int image) {
           if (st != AIR_F64 && air_int_width(st) != 64) return 0;
         } else if (v->imm == 4) {
           if (st != AIR_F32 && air_int_width(st) < 32) return 0;
-        } else if (vb == 32u && (v->imm == 2 || v->imm == 1)) {
+        } else if ((vb == 16u || vb == 32u) && (v->imm == 2 || v->imm == 1)) {
           if (air_int_width(st) == 0) return 0;
         } else {
           return 0;
@@ -872,7 +872,7 @@ static int air_valid_ex(const AirFunction *f, int image) {
       }
       if (v->op == AIR_V256_FMADD_RR) {
         unsigned vb = air_val_vec_bytes(v);
-        if (v->type != AIR_SVEC || (vb != 32u && vb != 64u) ||
+        if (v->type != AIR_SVEC || (vb != 16u && vb != 32u && vb != 64u) ||
             f->v[v->a].type != AIR_SVEC || f->v[v->b].type != AIR_SVEC ||
             f->v[v->c].type != AIR_SVEC ||
             air_val_vec_bytes(&f->v[v->a]) != vb ||
@@ -902,7 +902,6 @@ static int air_valid_ex(const AirFunction *f, int image) {
         } else {
           if (v->imm != 1 && v->imm != 2 && v->imm != 4 && v->imm != 8)
             return 0;
-          if (vb == 16u && v->imm == 8) return 0;
           if (vb == 64u && v->imm < 4) return 0;
         }
       }

@@ -24,10 +24,11 @@
 
 typedef enum {
   AIR_SVEC_MODE_SCALAR   = 0, /* VL = 1 lane (universal portable fallback) */
-  AIR_SVEC_MODE_X64_V128 = 1, /* VL_BYTES = 16, register-SSA AIR_V128 */
-  AIR_SVEC_MODE_X64_V256 = 2, /* VL_BYTES = 32, register-SSA AIR_V256 */
-  AIR_SVEC_MODE_MEM_V128 = 3, /* VL_BYTES = 16, frame-backed AIR_V128_LANE_MEM (AArch64/Wasm) */
-  AIR_SVEC_MODE_X64_V512 = 4  /* VL_BYTES = 64, register-SSA AIR_V512 (pure AVX-512F) */
+  AIR_SVEC_MODE_X64_V128 = 1, /* VL_BYTES = 16, register-SSA x86-64 XMM */
+  AIR_SVEC_MODE_X64_V256 = 2, /* VL_BYTES = 32, register-SSA x86-64 YMM */
+  AIR_SVEC_MODE_MEM_V128 = 3, /* VL_BYTES = 16, frame-backed AIR_V128_LANE_MEM (Wasm SIMD128) */
+  AIR_SVEC_MODE_X64_V512 = 4, /* VL_BYTES = 64, register-SSA x86-64 ZMM (pure AVX-512F) */
+  AIR_SVEC_MODE_A64_NEON = 5  /* VL_BYTES = 16, register-SSA AArch64 NEON Q-registers */
 } AirSvecMode;
 
 /* Returns 1 iff `f` contains unlowered portable AIR_SVEC_* operations that
@@ -62,11 +63,24 @@ static inline int svec_x64_v512_supported(const AirFunction *f) {
   return 1;
 }
 
+/* AArch64 NEON register-SSA mode (128-bit Q-registers) covers all standard
+ * fixed-width vector ops, FMA (fmla), and FP/Int compare masks without frame
+ * traffic; only widening loads and AVX2-only intra-YMM scan ops drop to scalar. */
+static inline int svec_a64_neon_supported(const AirFunction *f) {
+  for (unsigned i = 0; i < f->nv; i++) {
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_SVEC_LOAD && v->aux != 0) return 0;
+    if (v->op == AIR_SVEC_LANE &&
+        (v->aux == AIR_LANE_SCAN_ADD || v->aux == AIR_LANE_SPLAT_LAST))
+      return 0;
+  }
+  return 1;
+}
+
 static inline int svec_mem128_supported(AirTarget target, const AirFunction *f) {
-  int is_arm = (target == AIR_TARGET_AARCH64);
   int is_wasm = (target == AIR_TARGET_WASM32 || target == AIR_TARGET_WASM64) &&
                 (f->target_features & AIR_FEATURE_SIMD128);
-  if (!is_arm && !is_wasm) return 0;
+  if (!is_wasm) return 0;
   if (f->nv > 4096 || f->nvars > 256) return 0;
   for (unsigned i = 0; i < f->nv; i++) {
     const AirValue *v = &f->v[i];
@@ -74,14 +88,9 @@ static inline int svec_mem128_supported(AirTarget target, const AirFunction *f) 
     if (v->op == AIR_SVEC_LANE) {
       unsigned lane = (unsigned)v->aux;
       if (lane == AIR_LANE_SCAN_ADD || lane == AIR_LANE_SPLAT_LAST) return 0;
-      if (lane == AIR_LANE_MUL && (!is_wasm || air_svec_elem_bytes((AirType)v->imm) == 8 ||
+      if (lane == AIR_LANE_MUL && (air_svec_elem_bytes((AirType)v->imm) == 8 ||
                                    air_svec_elem_bytes((AirType)v->imm) == 1))
         return 0;
-      if (is_arm && (lane == AIR_LANE_FSQRT || lane == AIR_LANE_FMIN ||
-                     lane == AIR_LANE_FMAX || lane == AIR_LANE_MUL))
-        return 0;
-    } else if (v->op == AIR_SVEC_CMP_MASK) {
-      if (!is_wasm) return 0;
     }
   }
   return 1;
@@ -99,6 +108,9 @@ static inline AirSvecMode air_svec_target_mode(AirTarget target, const AirFuncti
         return AIR_SVEC_MODE_SCALAR;
     }
     return AIR_SVEC_MODE_X64_V128;
+  }
+  if (target == AIR_TARGET_AARCH64) {
+    return svec_a64_neon_supported(f) ? AIR_SVEC_MODE_A64_NEON : AIR_SVEC_MODE_SCALAR;
   }
   if (svec_mem128_supported(target, f)) return AIR_SVEC_MODE_MEM_V128;
   return AIR_SVEC_MODE_SCALAR;
@@ -228,7 +240,8 @@ static int air_lower_svec_copy(AirTarget target, const AirFunction *f, AirFuncti
   AirSvecMode mode = air_svec_target_mode(target, f);
   unsigned vbytes = (mode == AIR_SVEC_MODE_X64_V512) ? 64u
                   : (mode == AIR_SVEC_MODE_X64_V256) ? 32u
-                  : (mode == AIR_SVEC_MODE_X64_V128 || mode == AIR_SVEC_MODE_MEM_V128) ? 16u
+                  : (mode == AIR_SVEC_MODE_X64_V128 || mode == AIR_SVEC_MODE_MEM_V128 ||
+                     mode == AIR_SVEC_MODE_A64_NEON) ? 16u
                   : 0u;
 
   *out = *f;
@@ -292,15 +305,18 @@ static int air_lower_svec_copy(AirTarget target, const AirFunction *f, AirFuncti
   /* Allocate private frame scratch when REDUCE, EXTRACT, SSE2/wide CMP_MASK,
    * or MEM_V128 vector homes require aligned stack backing. */
   int need_scratch = 0;
-  if (mode == AIR_SVEC_MODE_X64_V512 || mode == AIR_SVEC_MODE_X64_V256 ||
-      mode == AIR_SVEC_MODE_X64_V128) {
+  int is_rr_mode = (mode == AIR_SVEC_MODE_X64_V512 || mode == AIR_SVEC_MODE_X64_V256 ||
+                    mode == AIR_SVEC_MODE_X64_V128 || mode == AIR_SVEC_MODE_A64_NEON);
+  if (is_rr_mode) {
     for (unsigned i = 0; i < f->nv; i++) {
       AirOp op = f->v[i].op;
       if (op == AIR_SVEC_REDUCE || op == AIR_SVEC_EXTRACT) need_scratch = 1;
       if (op == AIR_SVEC_CMP_MASK) {
         AirType et = (AirType)f->v[i].imm;
         unsigned eb = air_svec_elem_bytes(et);
-        if (!air_is_float_type(et) && (eb == 2 || (mode == AIR_SVEC_MODE_X64_V128 && eb == 8)))
+        if (!air_is_float_type(et) &&
+            (eb == 2 || (mode == AIR_SVEC_MODE_A64_NEON && eb == 1) ||
+             (mode == AIR_SVEC_MODE_X64_V128 && eb == 8)))
           need_scratch = 2; /* two vectors for lane-by-lane compare */
       }
       if (op == AIR_SVEC_SPLAT && mode == AIR_SVEC_MODE_X64_V128 &&
@@ -427,11 +443,11 @@ static int air_lower_svec_copy(AirTarget target, const AirFunction *f, AirFuncti
         continue;
       }
 
-      /* ---- Mode 1, 2 & 4: Native Register-SSA x86-64 AVX-512F / AVX2 / SSE2 ---- */
-      if (mode == AIR_SVEC_MODE_X64_V512 || mode == AIR_SVEC_MODE_X64_V256 ||
-          mode == AIR_SVEC_MODE_X64_V128) {
+      /* ---- Mode 1, 2, 4 & 5: Native Register-SSA x86-64 (XMM/YMM/ZMM) & AArch64 NEON (Q) ---- */
+      if (is_rr_mode) {
         int is512 = (mode == AIR_SVEC_MODE_X64_V512);
         int is256 = (mode == AIR_SVEC_MODE_X64_V256);
+        int is_a64 = (mode == AIR_SVEC_MODE_A64_NEON);
         int is_wide = is512 || is256;
         AirOp op_ld  = AIR_V128_LOAD;
         AirOp op_st  = AIR_V128_STORE;
@@ -444,7 +460,7 @@ static int air_lower_svec_copy(AirTarget target, const AirFunction *f, AirFuncti
         } else if (v->op == AIR_SVEC_STORE) {
           if (!svec_emit(&buf, (AirValue){.op=op_st,.type=vec_ty,.vec_bytes=vec_vb,.a=ma,.b=mb,.line=ln}, &map[i])) goto fail_buf;
         } else if (v->op == AIR_SVEC_SPLAT) {
-          if (!is_wide && eb < 4) {
+          if (mode == AIR_SVEC_MODE_X64_V128 && eb < 4) {
             /* SSE2 lacks vpbroadcast{b,w}: fill scratch and load 16B SVEC. */
             unsigned fa, sp;
             if (!svec_emit(&buf, (AirValue){.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)scratch0_off,.line=ln}, &fa)) goto fail_buf;
@@ -455,7 +471,7 @@ static int air_lower_svec_copy(AirTarget target, const AirFunction *f, AirFuncti
             if (!svec_emit(&buf, (AirValue){.op=op_spl,.type=vec_ty,.vec_bytes=vec_vb,.a=ma,.imm=eb,.line=ln}, &map[i])) goto fail_buf;
           }
         } else if (v->op == AIR_SVEC_LANE) {
-          if (v->aux == AIR_LANE_MUL && (!is_wide || eb == 8)) {
+          if (v->aux == AIR_LANE_MUL && (mode == AIR_SVEC_MODE_X64_V128 || eb == 8)) {
             /* Lane-wise fallback for I64 mul / SSE2 int mul through frame scratch. */
             unsigned fa0, fa1, s0, s1;
             if (!svec_emit(&buf, (AirValue){.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)scratch0_off,.line=ln}, &fa0)) goto fail_buf;
@@ -483,7 +499,7 @@ static int air_lower_svec_copy(AirTarget target, const AirFunction *f, AirFuncti
               goto fail_buf;
           }
         } else if (v->op == AIR_SVEC_FMADD) {
-          if (is_wide) {
+          if (is_wide || is_a64) {
             if (!svec_emit(&buf, (AirValue){.op=AIR_V256_FMADD_RR,.type=vec_ty,.vec_bytes=vec_vb,.a=ma,.b=mb,.c=mc,.imm=eb,.line=ln}, &map[i]))
               goto fail_buf;
           } else {
@@ -494,7 +510,8 @@ static int air_lower_svec_copy(AirTarget target, const AirFunction *f, AirFuncti
               goto fail_buf;
           }
         } else if (v->op == AIR_SVEC_CMP_MASK) {
-          if (!is_fp && (eb == 2 || (!is_wide && eb == 8))) {
+          if (!is_fp && (eb == 2 || (is_a64 && eb == 1) ||
+                         (mode == AIR_SVEC_MODE_X64_V128 && eb == 8))) {
             /* Spill-and-pack exact 1-bit-per-lane mask for SSE2 64-bit INT / 16-bit INT. */
             unsigned fa0, fa1, s0, s1, acc;
             if (!svec_emit(&buf, (AirValue){.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)scratch0_off,.line=ln}, &fa0)) goto fail_buf;

@@ -1,7 +1,7 @@
 # AIRPL — Dyalog-Referenced APL on AIR
 
 `apl/` is a Dyalog-referenced APL implementation built directly on top of **AIR** (`libair.a`), parallel to `c23/`.
-It pairs **Dyalog APL semantics, trains, dfns, tolerant comparison (`⎕CT ← 1e¯14`), 1-bit packed booleans, narrow integer storage (`I8`–`I64`), nested/boxed arrays, UTF-32 strings, complex numbers, and zero-dependency automatic bignums/bigfloats** with **clean ASCII spellings** (zero J digraphs), an **interactive UTF-8 terminal REPL**, **Whitney-inspired C & IR DSLs (`apl/apl_dsl.h`, `apl/air_dsl.h`)**, a **compiled 44-idiom APLcart recognizer (`apl/idioms.rules`)**, a **Halide-style 2D bit-stencil dfn JIT**, and **portable length-agnostic `AIR_SVEC` SIMD lowering** (AVX-512F EVEX.512, AVX2, SSE2, AArch64 NEON, RV64, and Wasm64 Relaxed SIMD) without introducing a second SSA IR.
+It pairs **Dyalog APL semantics (`⎕IO ← 1`, `⎕CT ← 1e¯14`), trains, dfns, `⎕←` output, 1-bit packed booleans, narrow integer storage (`I8`–`I64`), nested/boxed arrays, UTF-32 strings, complex numbers, and zero-dependency automatic bignums/bigfloats** with **clean ASCII spellings** (zero J digraphs), an **interactive UTF-8 terminal REPL**, **Whitney-inspired C & IR DSLs (`apl/apl_dsl.h`, `apl/air_dsl.h`)**, a **compiled 46-idiom APLcart recognizer (`apl/idioms.rules`)**, **lazy dfn pointwise local fusion**, a **Halide-style 2D bit-stencil dfn JIT**, and **portable length-agnostic `AIR_SVEC` SIMD lowering** (x86-64 AVX-512F EVEX.512, AVX2, SSE2, AArch64 NEON `Q`-registers, RV64, and Wasm64 Relaxed SIMD) without introducing a second SSA IR.
 
 ---
 
@@ -14,8 +14,9 @@ cmake --build build --target airpl test_air_apl test_air_svec -j
 ./build/airpl                              # interactive UTF-8 REPL
 ./build/airpl -e '+/ iota 100'             # one-shot expression
 ./build/airpl --stats script.apl           # print JIT, SIMD, pool, and idiom counters
-./build/test_air_svec                      # multi-ISA AIR_SVEC + AVX-512F/AVX2/SSE2/Wasm64 suite
-./build/test_air_apl apl/tests/*.apltest   # 521x3-mode (REF/JIT/STRICT) differential suite
+./build/test_air_svec                      # multi-ISA AIR_SVEC + AVX-512F/AVX2/SSE2/NEON/Wasm64 suite
+./build/test_air_apl apl/tests/*.apltest   # 637x3-mode (REF/JIT/STRICT) Dyalog/CBQN/Uiua/growler-k suite
+python3 tools/bench_apl_cross.py --arch x64 --airpl ./build/airpl --cbqn ~/devel/CBQN/BQN
 ```
 
 ### CLI Flags & REPL Meta-Commands
@@ -25,9 +26,9 @@ cmake --build build --target airpl test_air_apl test_air_svec -j
 | *(default)* / `]strict` | **Dyalog-fast**: `AIR_SVEC` SIMD for maps, `+/`, `×/`, `⌊/`, `⌈/`, `+\`, `+.×`, tolerant `⎕CT` filters, guarded `÷`, and rank-cell loops; checked `I64 → BIG/F64` overflow & finite `F64` (`-/` always exact right-fold) |
 | `--strict-fp` / `]strict-fp` | Opt-in scalar right-to-left FP reduction order (`0.0` ULP right-fold) & exact `vdivpd` |
 | `--fast` / `]fast` | Opt-in wrapping `I64`, hoisted `1/s` reciprocals, and unchecked FP finiteness |
-| `--no-idioms` / `]idioms` | Toggle compiled 44-rule APLcart/Dyalog idiom recognizer (default `on`) |
+| `--no-idioms` / `]idioms` | Toggle compiled 46-rule APLcart/Dyalog idiom recognizer (default `on`) |
 | `--ref` / `]ref` / `]jit` | Toggle between scalar reference oracle and AIR JIT |
-| `--io=0` / `--io=1` / `]io 0\|1` / `⎕IO ← 0\|1` | Set index origin `⎕IO` (default `0`, live Dyalog system variable) |
+| `--io=0` / `--io=1` / `]io 0\|1` / `⎕IO ← 0\|1` | Set index origin `⎕IO` (default **`1`**, matching Dyalog APL) |
 | `--ct=<val>` / `]ct <val>` / `⎕CT ← <val>` | Set comparison tolerance `⎕CT` (default `1e¯14`, matching Dyalog; `0` = exact IEEE) |
 | `--no-bignum` / `]bignum` | Toggle automatic `I64 → BIG` and `F64 → BIGF` arbitrary-precision promotion (default `on`) |
 | `--prec=<bits>` / `]prec <bits>` | Set arbitrary-precision `APL_BIGF` mantissa precision in bits (default `256` ≈ 77 digits) |
@@ -92,7 +93,7 @@ Every primitive and operator works interchangeably in **standard UTF-8 APL** or 
 | `⊂` | `box` / `enclose` | enclose (no-op on simple scalars, matching Dyalog) | — |
 | `≡` | `match` / `depth` | array nesting depth (`0` scalar, `1` simple, `2+` nested) | deep structural match (`0`/`1`) |
 | `⍬` | `zilde` | empty numeric vector (`0 ⍴ 0`) | — |
-| `⎕IO` / `⎕CT` | `quad` | read system variable | assign index origin (`0`/`1`) or comparison tolerance (`≥ 0`) |
+| `⎕←` / `⎕IO` / `⎕CT` | `quad` | read system variable (`⎕IO`, `⎕CT`) | `⎕←expr` prints and yields `expr` (e.g. `⎕←mat←(1 2 3)(1 2 3)`); assign `⎕IO`/`⎕CT` |
 | `'text'` | `'text'` | character scalar (`'a'`) or UTF-32 vector (`'hello'`, `''` escape, `' '` prototype) | — |
 | `3J4` | `3J4` | complex scalar/vector literal (`¯1.5J¯2.5`, `0J1`) | — |
 | `⊢` / `⊣` | `right` / `left` | identity | return right / left argument |
@@ -129,17 +130,19 @@ UTF-8 / ASCII source
   ▼  parse.c
 Flat AplAst (contiguous node slab, zero linked lists; Dyalog trains + dfns)
   │
-  ├──► idioms.c + idioms_gen.h (44 compiled APLcart/Dyalog rules from idioms.rules)
+  ├──► idioms.c + idioms_gen.h (46 compiled APLcart/Dyalog rules from idioms.rules)
   │
   ├──► air_jit.c (Fused Domain Planner + Halide Bit-Stencil + AIR_SVEC Emitter)
-  │      • Expands trains, ⍨, ∘, and dfn args inline into a flat AplDag (<=64 nodes)
+  │      • Expands trains, ⍨, ∘, dfn args, and lazy pointwise dfn locals inline into AplDag
   │      • Pre-evaluates pure-scalar subexpressions inside vector DAGs once (never
   │        speculating on pure-scalar roots) and deduplicates leaves/nodes via CSE
   │      • Emits portable length-agnostic AIR_SVEC ops (SVL/SLD/SLD_W/SST/SSPLAT/
   │        SLANE/SFMADD/SRED/SCMPM) lowered by include/air/block_svec.h to:
   │          - x86-64 AVX-512F (EVEX.512 ZMM, VL=8 F64) with VEX.128/vzeroupper hygiene
   │          - x86-64 AVX2+FMA3 (YMM, VL=4 F64 / VL=8 I32 widening scan)
-  │          - x86-64 SSE2 (XMM, VL=2 F64), AArch64 NEON, RV64, Wasm64 Relaxed SIMD
+  │          - x86-64 SSE2 (XMM, VL=2 F64)
+  │          - AArch64 NEON register-SSA Q-registers (VL=2 F64, native fmla + umov cmp masks)
+  │          - RV64 scalar VL=1 (fmadd.d + Brent-Kung 4-wide scan), Wasm64 Relaxed SIMD
   │      • Compiles monadic 2D APL_BIT stencil dfns using Halide PartitionLoops +
   │        RotateRegisters + Wallace 3:2 CSA + direct bit-plane predicates
   │      • Caches W^X native code in a flat open-addressed table + 32-bit Bloom filter
@@ -162,13 +165,13 @@ Flat AplAst (contiguous node slab, zero linked lists; Dyalog trains + dfns)
 6. **`KERN_RANK_RED2D` / `KERN_RANK_MAP2D`**: rank-cell fused 2D row reduction (`+/⍤1 M`, `+/ M`) and row broadcast (`V (+⍤0 1) M`) via `AIR_SVEC`.
 7. **`KERN_STENCIL_BIT`**: Halide-style 2D bit-stencil dfn compiler (`life`, `maj4`, arbitrary 2D toroidal cellular automata / morphological filters over packed `APL_BIT` matrices) using 3-region `PartitionLoops`, 3-row `RotateRegisters`, Wallace 3:2 CSA bit-plane adders, and direct bitwise predicate lowering.
 
-### Declarative Idiom Rule Compiler (`apl/idioms.rules` — 44 Rules)
+### Declarative Idiom Rule Compiler (`apl/idioms.rules` — 46 Rules)
 
 [`tools/gen_apl_idioms.py`](../tools/gen_apl_idioms.py) compiles [`apl/idioms.rules`](idioms.rules) into a flat, zero-allocation `switch`-dispatched C matcher ([`apl/idioms_gen.h`](idioms_gen.h), verified by CTest `air_apl_idioms_current`), covering:
 
 - **Sort & top-1**: `Y[⍋Y]` / `Y[⍒Y]` (counting sort on bounded narrow ints, `AIR_DEFINE_SORT` otherwise); `⊃⍒Y` / `↑⍒Y` / `⊃⍋Y` / `↑⍋Y` (`O(n)` argmax/argmin).
 - **Unique & membership**: `((Y⍳Y)=⍳≢Y)/Y` (range-bitset for bounded ints, open-addressed hash + Bloom otherwise); `(X⍳Y)<≢X`, `(X⍳Y)≤≢X`, `∨/ Y∘.=X`.
-- **Partition boundaries & where**: `(1 , (1↓X) ≠ ¯1↓X) / ⍳≢X` (`run_starts` with 16-byte SWAR chunk-skipping); `M / ⍳≢X` & `M / ⍳N` (`ctzll` on `APL_BIT`).
+- **Partition boundaries & where**: `(1 , (1↓X) ≠ ¯1↓X) / ⍳≢X` (`run_starts` with 16-byte SWAR chunk-skipping); `1 , (1↓X) ≠ ¯1↓X` (`run_mask` SWAR packed `APL_BIT`, also fused through single-use lazy dfn locals into `where`); `M / ⍳≢X` & `M / ⍳N` (`ctzll` on `APL_BIT`).
 - **Quantifiers, counts & masked reductions**: `+/ ∧\ B` (leading ones); `∧/ (¯1↓X) ≤ 1↓X` / `≥` / `=` (`O(1)` via `APL_FL_ASC`/`DSC` metadata or `O(n)` early-exit); `∧/ X cmp Y` & `∨/ X cmp Y`; `+/ X cmp Y` (zero-alloc mixed scalar-vector counts); `≢ (M / V)` (popcount); `+/ (M / V)` (zero-alloc masked sum); `⌊ 0.5 + X`; `+/ 0 = d | X`.
 
 ### Data Types & Memory Management
@@ -181,24 +184,29 @@ Flat AplAst (contiguous node slab, zero linked lists; Dyalog trains + dfns)
 | `APL_F64` | `double` (8B) | `AIR_SVEC` SIMD + inline `⎕CT` comparison |
 | `APL_C128` | `{double re, im}` (16B) | `3J4` literals, conjugate, magnitude, `¯1⋆0.5→0J1`, `⍟¯1→0Jπ` |
 | `APL_CHAR` | `uint32_t` (4B UTF-32) | `'a'` scalar, `''` space-fill prototype, UTF-8 printing |
-| `APL_BIG` | refcounted `AplBig*` | Pure-C base-`2^32` bignums (Karatsuba + Knuth Alg D, zero external libs) |
+| `APL_BIG` | refcounted `AplBig*` | Pure-C base-`2^32` bignums (Karatsuba + Knuth Alg D + binary-splitting `×/` product tree + divide-and-conquer decimal print, 4 MiB cap with exact OOM reporting; `×/⍳100000` in ~30 ms) |
 | `APL_BIGF` | refcounted `AplBigFloat*` | Pure-C arbitrary-precision binary float (256-bit default) |
 | `APL_BOX` | nested `AplArray` | `⊂`, `⊃`, `≡`, ragged `f¨`, stranding, scalar pervasion, auto-unboxing |
 
 - **O(1) size-class slab pool + refcount-1 in-place reuse**: `AplCtx.pool` (flat 20×8 power-of-2 slabs `64B..32MB`, zero linked lists) serves fresh allocations in ~15ns without hitting `malloc`/`free`, while `IS_OWNED(a)` (`refs == 1`) reuses buffers in place where safe.
 - **Tiered AIR JIT (`T1 → T2 → T3`)**: Uses AIR's x64 `FAST` scheduler across `T1..T3` (bypassing interpreted T0), promoting large kernels directly to `T3`.
 
-### Performance Snapshot (x86-64 AVX-512F, 15/15 Checksums Verified)
+### Cross-Architecture Performance Snapshot (vs CBQN, Verified Checksums)
 
-Across a 15-workload suite (SAXPY, Dot Product, Sq L2 Dist, Row-Sums, Row-Bias, Matmul, Filter `m/v`, Prefix Sum `+\`, Sort `x[⍋x]`, Unique/Nub, Z-Score Norm, Histogram Bins, Pairwise L2 Dist, Game of Life `10×(64×64)`, and OLS Regression + R²), AIRPL wins **15/15** against both **CBQN** (**3.83× geomean**) and **Uiua** (**16.68× geomean**), including **30.1×** on Matmul, **4.5×** on Game of Life, **4.0×** on OLS, **3.35×** on Prefix Sum, **2.56×** on Z-Score, and **1.53×** on Histogram.
+Reproducible via [`tools/bench_apl_cross.py`](../tools/bench_apl_cross.py) across 12 workloads (SAXPY, Dot Product, Sq-L2 Dist, Prefix Sum `+\`, Row-Sums `+/`, Matmul `+.×`, Filter `m/v`, Sort/Grade, Nub/Unique, Histogram/Runs, OLS + R², Game of Life `10×(64×64)`):
+
+| Architecture | Backend | Geomean vs CBQN | Wins | Highlights |
+|---|---|---:|---:|---|
+| **x86-64** (native) | AVX-512F ZMM + AVX2 scan | **6.12×** | 11/12 | OLS **15.3×**, Filter **12.6×**, Sq-L2 **11.7×**, Nub **10.0×**, Matmul **8.7×** |
+| **AArch64** (`qemu-aarch64`) | NEON Register-SSA `Q`-regs + `fmla` | **2.49×** | **12/12** | Life **21.7×**, Nub **14.3×**, Hist **4.0×**, Scan **3.0×**, OLS **1.11×** |
+| **RV64** (`qemu-riscv64`) | Scalar `VL=1` + `fmadd.d` + `tree4` | **1.76×** | **12/12** | Life **8.0×**, Nub **3.5×**, Filter **2.1×**, Matmul **1.75×**, OLS **1.23×** |
 
 ---
 
 ## Divergences from Dyalog APL
 
-1. **Default `⎕IO ← 0`**: index origin defaults to `0`; switch to Dyalog's `1` anytime with `--io=1`, `]io 1`, or `⎕IO ← 1`.
-2. **Automatic arbitrary-precision integers (on by default)**: `I64` overflow in `+`, `-`, `×`, and non-negative integer `⋆` promotes transparently to exact `APL_BIG` (`fact 50` and `2 ⋆ 128` are exact). Pass `--no-bignum` or `]bignum` for Dyalog's `I64 → F64` promotion.
-3. **Dense JIT boundary**: AIR JIT compiles `BOOL`/`I8..I64`/`F64` kernels (plus `APL_BIT` 2D bit-stencils) natively to machine code; `C128`, `CHAR`, `BIG`, `BIGF`, and `BOX` dispatch cleanly through the reference runtime and compiled idioms.
-4. **Strict finite `F64`**: `NaN`/`±Inf` raise `DOMAIN ERROR` in default/strict modes; OOP classes, namespaces, and `⎕`-system I/O remain out of scope.
-5. **ASCII spellings alongside UTF-8**: lowercase keywords (`iota`, `rho`, `table`, `in`, `tr`, `rev`, `tally`, `grade`, `rank`, `self`, `beside`, `box`, `match`, `zilde`, `quad`, etc.) work alongside UTF-8 without J digraphs; inside `{ ... }`, `w`/`a`/`rec` alias `⍵`/`⍺`/`∇` unless shadowed by local assignment.
-6. **Guarded SIMD division (`÷`)**: pointwise and rank-cell `÷` run vectorized by default; zero divisors produce IEEE `NaN`/`±Inf`, caught by the inline finiteness check and replayed on `eval.c` for exact Dyalog `0÷0=1` or `DOMAIN ERROR`.
+1. **Automatic arbitrary-precision integers (on by default)**: `I64` overflow in `+`, `-`, `×`, `×/`, and non-negative integer `⋆` promotes transparently to exact `APL_BIG` (`×/⍳100000` and `2 ⋆ 128` are exact; runaway allocations report exact MB needed vs the 4 MiB cap). Pass `--no-bignum` or `]bignum` for Dyalog's `I64 → F64` promotion.
+2. **Dense JIT boundary**: AIR JIT compiles `BOOL`/`I8..I64`/`F64` kernels (plus `APL_BIT` 2D bit-stencils) natively to machine code; `C128`, `CHAR`, `BIG`, `BIGF`, and `BOX` dispatch cleanly through the reference runtime and compiled idioms.
+3. **Strict finite `F64`**: `NaN`/`±Inf` raise `DOMAIN ERROR` in default/strict modes; OOP classes, namespaces, and full `⎕`-system file I/O remain out of scope (scalar/array `⎕←`, `⎕IO`, and `⎕CT` are supported).
+4. **ASCII spellings alongside UTF-8**: lowercase keywords (`iota`, `rho`, `table`, `in`, `tr`, `rev`, `tally`, `grade`, `rank`, `self`, `beside`, `box`, `match`, `zilde`, `quad`, etc.) work alongside UTF-8 without J digraphs; inside `{ ... }`, `w`/`a`/`rec` alias `⍵`/`⍺`/`∇` unless shadowed by local assignment.
+5. **Guarded SIMD division (`÷`)**: pointwise and rank-cell `÷` run vectorized by default; zero divisors produce IEEE `NaN`/`±Inf`, caught by the inline finiteness check and replayed on `eval.c` for exact Dyalog `0÷0=1` or `DOMAIN ERROR`.

@@ -9,13 +9,28 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <unistd.h>
+#endif
 #include "apl.h"
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define APL_BIG_MAX_LIMBS 16384u /* ~524,288 bits safety cap against runaway ⋆ */
+/* Adaptive bignum memory policy:
+ * - <= 4 MiB (1M limbs): fast standard Karatsuba / Knuth path, no OS RAM query.
+ * - > 4 MiB up to 1 GiB (268M limbs): upfront available-RAM check (75% of free
+ *   physical RAM, capped at 1 GiB) so huge computations (`2⋆100000000`, `×/⍳200000`)
+ *   succeed cleanly when RAM permits, and impossible requests report exact MB
+ *   needed vs available/limit without thrashing swap. */
+#define APL_BIG_FAST_LIMBS 1048576u    /* 4 MiB fast-path threshold */
+#define APL_BIG_MAX_LIMBS  268435456u  /* 1 GiB hard safety ceiling */
 #define APL_KARATSUBA_MIN 24u
 #define BG   AplBig
 #define BF   AplBigFloat
@@ -24,13 +39,52 @@
 #define B0(a) (!(a) || !(a)->len)
 #define F0(a) (!(a) || !(a)->mant || !(a)->mant->len)
 
+static _Thread_local size_t g_big_oom_need = 0;
+static _Thread_local size_t g_big_oom_limit = 0;
+
+Z size_t big_effective_limit_bytes(V) {
+  size_t hard = sizeof(BG) + (size_t)APL_BIG_MAX_LIMBS * 4u;
+  size_t avail = 0;
+#ifdef _WIN32
+  MEMORYSTATUSEX ms;
+  ms.dwLength = sizeof ms;
+  if (GlobalMemoryStatusEx(&ms)) avail = (size_t)ms.ullAvailPhys;
+#elif defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
+  long pg = sysconf(_SC_AVPHYS_PAGES), ps = sysconf(_SC_PAGESIZE);
+  if (pg > 0 && ps > 0) avail = (size_t)pg * (size_t)ps;
+#endif
+  if (avail > 0) {
+    size_t budget = (avail / 4u) * 3u; /* cap at 75% of currently free RAM */
+    if (budget < hard) R budget;
+  }
+  R hard;
+}
+
+V apl_big_last_oom(size_t *need_bytes, size_t *limit_bytes) {
+  if (need_bytes) *need_bytes = g_big_oom_need;
+  if (limit_bytes) *limit_bytes = g_big_oom_limit;
+}
+
 /* ============================================================================
  * AplBig: Arbitrary-precision signed integers (base 2^32)
  * ============================================================================ */
 
 Z BG *big_alloc(UW len, B neg) {
-  BG *b = (BG *)calloc(1, sizeof(BG) + (size_t)len * 4);
-  P(!b, NULL);
+  size_t need = sizeof(BG) + (size_t)len * 4u;
+  if (len > APL_BIG_FAST_LIMBS) {
+    size_t lim = big_effective_limit_bytes();
+    if (len > APL_BIG_MAX_LIMBS || need > lim) {
+      g_big_oom_need = need;
+      g_big_oom_limit = lim;
+      R NULL;
+    }
+  }
+  BG *b = (BG *)calloc(1, need);
+  if (!b) {
+    g_big_oom_need = need;
+    g_big_oom_limit = 0;
+    R NULL;
+  }
   b->refs = 1; b->neg = neg; b->len = len;
   R b;
 }
@@ -258,15 +312,51 @@ done:
 
 BG *apl_big_mul(const BG *a, const BG *b) {
   P(!a->len || !b->len, big_alloc(0, 0));
-  P((UJ)a->len + (UJ)b->len > APL_BIG_MAX_LIMBS, NULL);
+  UJ sum_limbs = (UJ)a->len + (UJ)b->len;
+  if (sum_limbs > APL_BIG_FAST_LIMBS) {
+    size_t lim = big_effective_limit_bytes();
+    size_t need = (sum_limbs > SIZE_MAX / 4u) ? SIZE_MAX : (sizeof(BG) + (size_t)sum_limbs * 4u);
+    if (sum_limbs > APL_BIG_MAX_LIMBS || need > lim) {
+      g_big_oom_need = need;
+      g_big_oom_limit = lim;
+      R NULL;
+    }
+  }
   BG *r = big_mul_mag(a, b);
   if (r && r->len) r->neg = (B)(a->neg ^ b->neg);
   R r;
 }
 
 BG *apl_big_pow_u64(const BG *base, UJ exp) {
+  P(!exp, apl_big_from_u64(1));
+  P(B0(base), big_alloc(0, 0));
+  UW bl = apl_big_bitlen(base);
+  /* Exact upfront size check against adaptive RAM / 1 GiB cap before allocating. */
+  if (bl > 1u) {
+    UJ lo_bits = (UJ)(bl - 1u);
+    size_t lim = big_effective_limit_bytes();
+    UJ max_limbs = (UJ)((lim > sizeof(BG) ? lim - sizeof(BG) : 0u) / 4u);
+    if (max_limbs > APL_BIG_MAX_LIMBS) max_limbs = APL_BIG_MAX_LIMBS;
+    if (exp > (max_limbs * 32u) / lo_bits) {
+      UJ est_limbs = (exp <= UINT64_MAX / lo_bits) ? ((lo_bits * exp) / 32u + 1u) : (UINT64_MAX / 4u);
+      g_big_oom_need = (est_limbs > (SIZE_MAX - sizeof(BG)) / 4u)
+                     ? SIZE_MAX : (sizeof(BG) + (size_t)est_limbs * 4u);
+      g_big_oom_limit = lim;
+      R NULL;
+    }
+  }
+  /* O(n) power-of-2 fast path: (±2^k)^exp = (±1) << (k * exp) with zero squarings! */
+  if (base->len == 1u && base->limbs[0] > 1u && (base->limbs[0] & (base->limbs[0] - 1u)) == 0u) {
+    UJ k = (UJ)__builtin_ctz(base->limbs[0]);
+    UJ bit = k * exp;
+    UW nlimbs = (UW)(bit / 32u) + 1u;
+    BG *r = big_alloc(nlimbs, (B)(base->neg && (exp & 1u)));
+    P(!r, NULL);
+    r->limbs[bit / 32u] = 1u << (bit & 31u);
+    R r;
+  }
   BG *res = apl_big_from_u64(1);
-  P(!res || !exp, res);
+  P(!res, NULL);
   BG *cur = apl_big_retain((BG *)base);
   while (exp) {
     if (exp & 1u) { BG *nx = apl_big_mul(res, cur); BREL(res); if (!nx) { BREL(cur); R NULL; } res = nx; }
@@ -365,28 +455,83 @@ BG *apl_big_from_dec(const char *digits, size_t n, bool neg) {
   R acc;
 }
 
-V apl_big_print(FILE *out, const BG *b) {
-  if (B0(b)) { fputc('0', out); R; }
-  if (b->neg) fputs("¯", out);
-  UW *cur = (UW *)malloc((size_t)b->len * 4);
+/* Recursive divide-and-conquer base-10^9 printer for huge bignums (> 128 limbs,
+ * e.g. 100000! = 456,574 digits) using O(M(n) log n) splits instead of O(n^2). */
+Z V big_print_small(FILE *out, const BG *b, size_t pad_chunks) {
+  if (B0(b)) {
+    if (pad_chunks == 0) fputc('0', out);
+    else DO(pad_chunks, fputs("000000000", out));
+    R;
+  }
+  UW *cur = (UW *)malloc((size_t)b->len * 4u);
   size_t cap = (size_t)b->len * 2u + 4u, nch = 0;
-  UW *ch = (UW *)malloc(cap * 4);
+  UW *ch = (UW *)malloc(cap * 4u);
   if (!cur || !ch) { free(cur); free(ch); fputs("<OOM>", out); R; }
-  memcpy(cur, b->limbs, (size_t)b->len * 4);
+  memcpy(cur, b->limbs, (size_t)b->len * 4u);
   UW clen = b->len;
   while (clen) {
     UJ rem = 0;
     DO_REV(clen, { UJ v = (rem << 32) | cur[i]; cur[i] = (UW)(v / 1000000000u); rem = v % 1000000000u; });
     while (clen && !cur[clen - 1]) clen--;
-    if (nch == cap) { cap *= 2; ch = (UW *)realloc(ch, cap * 4); }
+    if (nch == cap) { cap *= 2; ch = (UW *)realloc(ch, cap * 4u); }
     ch[nch++] = (UW)rem;
   }
-  if (!nch) fputc('0', out);
-  else {
+  if (pad_chunks > 0) {
+    for (size_t k = pad_chunks; k > nch; --k) fputs("000000000", out);
+    DO_REV(nch, fprintf(out, "%09u", ch[i]));
+  } else if (!nch) {
+    fputc('0', out);
+  } else {
     fprintf(out, "%u", ch[nch - 1]);
     DO_REV(nch - 1, fprintf(out, "%09u", ch[i]));
   }
   free(cur); free(ch);
+}
+
+Z V big_print_dc(FILE *out, const BG *b, BG *const *pows, int lvl, size_t pad_chunks) {
+  if (b->len <= 128u || lvl < 0) {
+    big_print_small(out, b, pad_chunks);
+    R;
+  }
+  while (lvl > 0 && big_cmp_mag(b, pows[lvl]) < 0) {
+    if (pad_chunks > ((size_t)1u << (unsigned)lvl)) break;
+    lvl--;
+  }
+  if (big_cmp_mag(b, pows[lvl]) < 0) {
+    big_print_dc(out, b, pows, lvl - 1, pad_chunks);
+    R;
+  }
+  BG *q = NULL, *r = NULL;
+  if (!big_divmod_mag(b, pows[lvl], &q, &r)) {
+    big_print_small(out, b, pad_chunks);
+    R;
+  }
+  size_t lo_chunks = (size_t)1u << (unsigned)lvl;
+  size_t hi_pad = pad_chunks > lo_chunks ? pad_chunks - lo_chunks : 0;
+  big_print_dc(out, q, pows, lvl - 1, hi_pad);
+  big_print_dc(out, r, pows, lvl - 1, lo_chunks);
+  BREL(q); BREL(r);
+}
+
+V apl_big_print(FILE *out, const BG *b) {
+  if (B0(b)) { fputc('0', out); R; }
+  if (b->neg) fputs("¯", out);
+  if (b->len <= 128u) { big_print_small(out, b, 0); R; }
+  /* Build power table pows[k] = (10^9)^(2^k) up to half the limb width of b. */
+  BG *pows[24];
+  int np = 0;
+  pows[0] = apl_big_from_u64(1000000000u);
+  if (!pows[0]) { big_print_small(out, b, 0); R; }
+  np = 1;
+  while (np < 24 && pows[np - 1]->len * 2u <= b->len) {
+    BG *sq = apl_big_mul(pows[np - 1], pows[np - 1]);
+    if (!sq) break;
+    pows[np++] = sq;
+  }
+  BG *ab = apl_big_abs(b);
+  if (ab) { big_print_dc(out, ab, pows, np - 1, 0); BREL(ab); }
+  else big_print_small(out, b, 0);
+  DO(np, BREL(pows[i]));
 }
 
 /* ============================================================================
@@ -615,12 +760,28 @@ V apl_bigf_print(FILE *out, const BF *bf) {
   BREL(ten); BREL(num); BREL(den); BREL(rem);
   if (!ok || !q) { fputs("<BIGF>", out); R; }
 
-  J dv = 0; char dbuf[32];
+  J dv = 0; char dbuf[64];
   if (apl_big_to_i64(q, &dv)) snprintf(dbuf, sizeof dbuf, "%lld", (long long)dv);
   else {
-    char *mb = NULL; size_t ml = 0;
-    FILE *ms = open_memstream(&mb, &ml); apl_big_print(ms, q); fclose(ms);
-    snprintf(dbuf, sizeof dbuf, "%.31s", mb ? mb : "0"); free(mb);
+    /* Portable base-10^9 format into stack buffer (q has ~17 digits, <= 4 limbs). */
+    UW tmp[8], ch[8]; UW clen = q->len < 8u ? q->len : 8u, nch = 0;
+    memcpy(tmp, q->limbs, (size_t)clen * 4u);
+    while (clen && nch < 8u) {
+      UJ rem = 0;
+      DO_REV(clen, { UJ v = (rem << 32) | tmp[i]; tmp[i] = (UW)(v / 1000000000u); rem = v % 1000000000u; });
+      while (clen && !tmp[clen - 1]) clen--;
+      ch[nch++] = (UW)rem;
+    }
+    size_t pos = 0;
+    if (!nch) dbuf[pos++] = '0';
+    else {
+      pos += (size_t)snprintf(dbuf + pos, sizeof dbuf - pos, "%u", ch[nch - 1]);
+      DO_REV(nch - 1, {
+        if (pos + 10 < sizeof dbuf)
+          pos += (size_t)snprintf(dbuf + pos, sizeof dbuf - pos, "%09u", ch[i]);
+      });
+    }
+    dbuf[pos < sizeof dbuf ? pos : sizeof dbuf - 1] = 0;
   }
   BREL(q);
   size_t dl = strlen(dbuf);

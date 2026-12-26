@@ -23,6 +23,15 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <sys/mman.h>
+#  include <time.h>
+#endif
 #include "apl.h"
 #include "air_dsl.h"
 #include "air/cpu.h"
@@ -31,8 +40,6 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <time.h>
 
 #define DAG_MAX_NODES 64
 #define DAG_MAX_LEAVES 12
@@ -106,15 +113,24 @@ static uint64_t fnv64(const void *data, size_t n) {
 }
 
 static double now_ms(void) {
+#ifdef _WIN32
+  LARGE_INTEGER freq, cnt;
+  QueryPerformanceFrequency(&freq);
+  QueryPerformanceCounter(&cnt);
+  return (double)cnt.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+#endif
 }
 
 /* ---- Native W^X publisher & flat open-addressed kernel cache ---- */
 
 static AirTarget host_air_target(void) {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_WIN32)
+  return AIR_TARGET_X64_WIN64;
+#elif defined(__aarch64__) || defined(_M_ARM64)
   return AIR_TARGET_AARCH64;
 #elif defined(__riscv) && __riscv_xlen == 64
   return AIR_TARGET_RV64;
@@ -127,6 +143,17 @@ static void *publish_rx_code(const uint8_t *bytes, size_t size, size_t *mapped_s
   size_t ps = 4096;
   size_t alloc = (size + ps - 1) & ~(ps - 1);
   if (!alloc) alloc = ps;
+#ifdef _WIN32
+  void *mem = VirtualAlloc(NULL, alloc, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  if (!mem) return NULL;
+  memcpy(mem, bytes, size);
+  DWORD old_prot = 0;
+  if (!VirtualProtect(mem, alloc, PAGE_EXECUTE_READ, &old_prot)) {
+    VirtualFree(mem, 0, MEM_RELEASE);
+    return NULL;
+  }
+  FlushInstructionCache(GetCurrentProcess(), mem, size);
+#else
   void *mem = mmap(NULL, alloc, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mem == MAP_FAILED) return NULL;
@@ -137,6 +164,7 @@ static void *publish_rx_code(const uint8_t *bytes, size_t size, size_t *mapped_s
   }
 #if defined(__aarch64__) || defined(__riscv)
   __builtin___clear_cache((char *)mem, (char *)mem + size);
+#endif
 #endif
   *mapped_sz = alloc;
   return mem;
@@ -156,11 +184,18 @@ static void *apl_tier_alloc_code(void *vctx, size_t size, size_t align,
                                  uint8_t **rw_out, void **exec_out) {
   (void)vctx; (void)align;
   size_t map_sz = apl_page_round(size);
+#ifdef _WIN32
+  void *mem = VirtualAlloc(NULL, map_sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  if (!mem) return NULL;
+  AplTierAlloc *h = (AplTierAlloc *)malloc(sizeof *h);
+  if (!h) { VirtualFree(mem, 0, MEM_RELEASE); return NULL; }
+#else
   void *mem = mmap(NULL, map_sz, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mem == MAP_FAILED) return NULL;
   AplTierAlloc *h = (AplTierAlloc *)malloc(sizeof *h);
   if (!h) { munmap(mem, map_sz); return NULL; }
+#endif
   h->ptr = mem;
   h->size = map_sz;
   *rw_out = (uint8_t *)mem;
@@ -172,18 +207,28 @@ static void apl_tier_free_code(void *vctx, void *handle) {
   (void)vctx;
   AplTierAlloc *h = (AplTierAlloc *)handle;
   if (!h) return;
+#ifdef _WIN32
+  VirtualFree(h->ptr, 0, MEM_RELEASE);
+#else
   munmap(h->ptr, h->size);
+#endif
   free(h);
 }
 
 static void apl_tier_flush_code(void *vctx, uint8_t *rw, void *exec, size_t size) {
   (void)vctx;
   size_t map_sz = apl_page_round(size);
+#ifdef _WIN32
+  DWORD old_prot = 0;
+  (void)VirtualProtect(rw, map_sz, PAGE_EXECUTE_READ, &old_prot);
+  FlushInstructionCache(GetCurrentProcess(), exec, size);
+#else
   (void)mprotect(rw, map_sz, PROT_READ | PROT_EXEC);
 #if defined(__aarch64__) || defined(__riscv)
   __builtin___clear_cache((char *)exec, (char *)exec + size);
 #else
   (void)exec;
+#endif
 #endif
 }
 
@@ -204,7 +249,11 @@ void apl_jit_cache_dispose(AplCtx *ctx) {
     if (ctx->kernels[i].tier_entry)
       air_tier_entry_free(ctx->kernels[i].tier_entry);
     else if (ctx->kernels[i].code_rx)
+#ifdef _WIN32
+      VirtualFree(ctx->kernels[i].code_rx, 0, MEM_RELEASE);
+#else
       munmap(ctx->kernels[i].code_rx, ctx->kernels[i].code_size);
+#endif
   });
   free(ctx->kernels);
   ctx->kernels = NULL;
@@ -597,7 +646,7 @@ static bool ast_is_pure_scalar_expr(const AplCtx *ctx, const AplAst *ast,
       const AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
       for (uint8_t i = 0; i < fr->nlocals; ++i)
         if (fr->locals[i].hash == n->name_hash && !strcmp(fr->locals[i].name, n->name))
-          return fr->locals[i].val.count == 1;
+          return !fr->locals[i].is_lazy && fr->locals[i].val.count == 1;
     }
     const AplBinding *b = apl_lookup_var(ctx, n->name, n->name_hash);
     return (b && !b->is_func && b->val.count == 1);
@@ -642,8 +691,12 @@ static int dag_build_expr_d(AplCtx *ctx, const AplAst *ast, AplExprId id, AplDag
       const AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
       for (uint8_t i = 0; i < fr->nlocals; ++i) {
         if (fr->locals[i].hash == n->name_hash &&
-            strcmp(fr->locals[i].name, n->name) == 0)
+            strcmp(fr->locals[i].name, n->name) == 0) {
+          if (fr->locals[i].is_lazy)
+            return dag_build_expr_d(ctx, fr->locals[i].lazy_ast,
+                                    fr->locals[i].lazy_expr, d, depth + 1);
           return dag_add_leaf(d, &fr->locals[i].val);
+        }
       }
     }
     AplBinding *b = apl_lookup_var(ctx, n->name, n->name_hash);
@@ -1166,16 +1219,18 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
       const unsigned *rvp = allow_recip ? rec_v : NULL;
       unsigned vl = SVL(et), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3));
       unsigned v_vl = VI64(), v_vl2 = VI64(), v_vb = VI64(), n2_v = VI64(), n1_v = VI64();
-      unsigned v_z = 0, v_chk = 0, s_chk = 0;
+      unsigned v_chk = 0, s_chk = 0;
       VS(v_vl, vl); VS(v_vl2, vl2); VS(v_vb, vbytes);
       VS(n2_v, BAND(VG(n_v), SUB(I(0), vl2)));
       VS(n1_v, BAND(VG(n_v), SUB(I(0), vl)));
       if (inline_fin) {
-        /* IEEE-754 finiteness accumulator: finite * 0.0 = 0.0, ±Inf/NaN * 0.0 = NaN.
-         * Checking NaN once at exit eliminates the 2nd DRAM pass of verify_f64_array_finite! */
-        v_z = VSVEC(); v_chk = VSVEC(); s_chk = VF64();
-        unsigned zv = SSPLAT(AIR_F64, F(0.0));
-        VS(v_z, zv); VS(v_chk, zv); VS(s_chk, F(0.0));
+        /* IEEE-754 additive finiteness accumulator: any ±Inf or NaN lane makes
+         * the sum non-finite (rchk - rchk != 0.0) without paying 2 extra FMAs
+         * per loop iteration; rare overflow on huge finite arrays falls back to
+         * exact element-wise verification. */
+        v_chk = VSVEC(); s_chk = VF64();
+        VS(v_chk, SSPLAT(AIR_F64, F(0.0)));
+        VS(s_chk, F(0.0));
       }
       END_NEXT(ent);
 
@@ -1185,7 +1240,8 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
       BLK(exit);
       if (inline_fin) {
         unsigned rchk = FADD(SRED(AIR_LANE_FADD, AIR_F64, VG(v_chk)), VG(s_chk));
-        END_RET(exit, FNE(rchk, rchk)); /* 1 iff any lane was ±Inf or NaN */
+        unsigned rdiff = FSUB(rchk, rchk);
+        END_RET(exit, FNE(rdiff, F(0.0))); /* 1 iff rchk is ±Inf or NaN */
       } else {
         END_RET(exit, I(0));
       }
@@ -1200,9 +1256,8 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
       SST(et, ADD(dp, bo0), vn0[root_id]);
       SST(et, ADD(dp, bo1), vn1[root_id]);
       if (inline_fin) {
-        unsigned zv = VG(v_z);
-        unsigned c0 = SFMADD(AIR_F64, vn0[root_id], zv, VG(v_chk));
-        VS(v_chk, SFMADD(AIR_F64, vn1[root_id], zv, c0));
+        unsigned psum = SLANE(AIR_LANE_FADD, AIR_F64, vn0[root_id], vn1[root_id]);
+        VS(v_chk, SLANE(AIR_LANE_FADD, AIR_F64, VG(v_chk), psum));
       }
       VS(i_v, ADD(iv, VG(v_vl2)));
       END_JMP(vb2, vh2);
@@ -1212,7 +1267,7 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
       (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo1s, ptr_v, spl_v, rvp, vn1s);
       SST(et, ADD(VG(dst_v), bo1s), vn1s[root_id]);
       if (inline_fin)
-        VS(v_chk, SFMADD(AIR_F64, vn1s[root_id], VG(v_z), VG(v_chk)));
+        VS(v_chk, SLANE(AIR_LANE_FADD, AIR_F64, VG(v_chk), vn1s[root_id]));
       VS(i_v, ADD(iv1, VG(v_vl)));
       END_JMP(vb1, vh1);
 
@@ -1221,7 +1276,7 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
       (void)ab_emit_dag(ab, d, it, ptr_v, str_v, sn);
       ST_E(out_elem, IDX8(VG(dst_v), it), sn[root_id]);
       if (inline_fin)
-        VS(s_chk, FADD(VG(s_chk), FMUL(sn[root_id], F(0.0))));
+        VS(s_chk, FADD(VG(s_chk), sn[root_id]));
       VS(i_v, ADD(it, I(1)));
       END_JMP(tbody, thead);
 
@@ -1252,7 +1307,7 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
   prepare_leaf_args(d, ptrs, strides);
   int64_t nonfin = fn(out->owner->data, ptrs, strides, d->count, 0, 0);
   if (!ctx->fast_math && out_elem == APL_F64) {
-    if (use_vec ? (nonfin != 0) : !verify_f64_array_finite(out)) {
+    if ((!use_vec || nonfin != 0) && !verify_f64_array_finite(out)) {
       apl_release(out);
       return APL_OK; /* replay on ref evaluator for exact DOMAIN ERROR */
     }
@@ -1506,7 +1561,10 @@ static AplStatus run_jit_scan(AplCtx *ctx, uint8_t sprim, const AplDag *d,
       else if (ie == APL_I32) wmode = 3;
     }
   }
-  bool vec_scan = (wmode >= 0);
+  /* Only emit AIR_LANE_SCAN_ADD SIMD scan on AVX2 targets; AArch64 and RV64
+   * lower SCAN_ADD to scalar VL=1, where the 4-wide Brent-Kung tree4 kernel
+   * runs ~2x faster with pointer stepping and fewer loop branches. */
+  bool vec_scan = (wmode >= 0) && ((air_cpu_features() & AIR_CPU_AVX2) != 0);
 
   /* 4-wide zero-spill Brent-Kung scan fallback for F64 / non-AVX2 widths. */
   bool tree4 = (!vec_scan && sprim == APL_P_ADD && d->nnodes == 1 &&
@@ -1736,13 +1794,40 @@ static AplStatus run_jit_compress(AplCtx *ctx, const AplDag *d, int mask_id,
       unsigned v_vl = VI64(), v_vl2 = VI64(), v_vlb = VI64();
       unsigned nvec_v = VI64(), allm_v = VI64(), m_v = VI64(), k_v = VI64();
       bool vec_ct = (cmp_elem == APL_F64 && d->ct > 0.0);
-      unsigned v_absm = 0, v_ct = 0, v_absa = 0, v_absb = 0;
+      /* Algebraic threshold hoisting for tolerant order comparisons against a
+       * scalar constant (`0 < ct < 0.5`): `a - b > ct * max(|a|, |b|)` reduces
+       * to a single compare against `b / (1 - ct)` or `b * (1 - ct)` (bit-exact
+       * for b == 0.0!), replacing 6 vector FP ops per chunk with 1 compare. */
+      bool scalar_b = d->leaves[lb].is_scalar && !d->leaves[la].is_scalar;
+      bool scalar_a = d->leaves[la].is_scalar && !d->leaves[lb].is_scalar;
+      bool ct_hoist = vec_ct && d->ct < 0.5 && (scalar_b || scalar_a) &&
+                      (mn->prim == APL_P_GT || mn->prim == APL_P_LT ||
+                       mn->prim == APL_P_GE || mn->prim == APL_P_LE);
+      uint8_t hoist_prim = mn->prim;
+      uint8_t h_vec_leaf = la, h_scl_leaf = lb;
+      if (ct_hoist && scalar_a) {
+        h_vec_leaf = lb; h_scl_leaf = la;
+        hoist_prim = (mn->prim == APL_P_GT) ? APL_P_LT
+                   : (mn->prim == APL_P_LT) ? APL_P_GT
+                   : (mn->prim == APL_P_GE) ? APL_P_LE : APL_P_GE;
+      }
+      unsigned v_absm = 0, v_ct = 0, v_absa = 0, v_absb = 0, v_thresh = 0;
       VS(v_vl, vl);
       VS(v_vl2, vl2);
       VS(v_vlb, SHL(vl, I(3)));
       VS(nvec_v, BAND(VG(n_v), SUB(I(0), vl2)));
       VS(allm_v, SUB(SHL(I(1), vl2), I(1)));
-      if (vec_ct) {
+      if (ct_hoist) {
+        uint8_t se = d->leaves[h_scl_leaf].elem;
+        unsigned sb = TO_F64(LD_E(se, VG(ptr_v[h_scl_leaf])), se);
+        unsigned one_m_ct = F(1.0 - d->ct);
+        unsigned hi_t = FDIV(sb, one_m_ct), lo_t = FMUL(sb, one_m_ct);
+        unsigned thr = (hoist_prim == APL_P_GT || hoist_prim == APL_P_LE)
+                     ? SELF(FC(AIR_CC_SGT, sb, F(0.0)), hi_t, lo_t)
+                     : SELF(FC(AIR_CC_SGE, sb, F(0.0)), lo_t, hi_t);
+        v_thresh = VSVEC();
+        VS(v_thresh, SSPLAT(AIR_F64, thr));
+      } else if (vec_ct) {
         v_absm = VSVEC(); v_ct = VSVEC();
         unsigned am0 = SSPLAT(AIR_I64, U(UINT64_C(0x7FFFFFFFFFFFFFFF)));
         VS(v_absm, am0);
@@ -1765,6 +1850,11 @@ static AplStatus run_jit_compress(AplCtx *ctx, const AplDag *d, int mask_id,
       unsigned m_pair[2];
       for (int u = 0; u < 2; ++u) {
         unsigned bou = (u == 0) ? bo0 : bo1;
+        if (ct_hoist) {
+          unsigned vv = SLD(AIR_F64, ADD(VG(ptr_v[h_vec_leaf]), bou));
+          m_pair[u] = SCMPM(prim_to_air_cc(hoist_prim), AIR_F64, vv, VG(v_thresh));
+          continue;
+        }
         unsigned va = d->leaves[la].is_scalar ? VG(spl_v[la]) : SLD(cmp_et, ADD(VG(ptr_v[la]), bou));
         unsigned vbv = d->leaves[lb].is_scalar ? VG(spl_v[lb]) : SLD(cmp_et, ADD(VG(ptr_v[lb]), bou));
         if (vec_ct) {
@@ -2219,11 +2309,13 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
     VS(v_c, a_c); VS(v_r, a_r); VS(v_i, I(0));
 
     if (use_vec) {
-      unsigned vl = SVL(aty), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3));
-      unsigned v_vl = VI64(), v_vl2 = VI64(), v_vb = VI64();
-      unsigned v_c2 = VI64(), v_c1 = VI64(), v_va0 = VSVEC(), v_va1 = VSVEC();
-      VS(v_vl, vl); VS(v_vl2, vl2); VS(v_vb, vbytes);
-      VS(v_c2, BAND(a_c, SUB(I(0), vl2))); VS(v_c1, BAND(a_c, SUB(I(0), vl)));
+      unsigned vl = SVL(aty), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3)), vbytes2 = SHL(vl2, I(3));
+      unsigned v_vl = VI64(), v_vb = VI64(), v_vb2 = VI64(), v_c2b = VI64();
+      unsigned v_c2 = VI64(), v_c1 = VI64(), v_p = VI64(), v_pend = VI64();
+      unsigned v_va0 = VSVEC(), v_va1 = VSVEC();
+      VS(v_vl, vl); VS(v_vb, vbytes); VS(v_vb2, vbytes2);
+      unsigned c2 = BAND(a_c, SUB(I(0), vl2));
+      VS(v_c2, c2); VS(v_c2b, SHL(c2, I(3))); VS(v_c1, BAND(a_c, SUB(I(0), vl)));
       END_NEXT(ent);
 
       BLK(rhead); END_JNZ(rhead, ULT(VG(v_i), VG(v_r)));
@@ -2232,14 +2324,16 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
       BLK(rbody);
       unsigned rptr = ADD(VG(v_base), MUL(VG(v_i), VG(v_s0)));
       VS(v_row, rptr);
+      VS(v_p, rptr);
+      VS(v_pend, ADD(rptr, VG(v_c2b)));
       unsigned init_s = (rprim == APL_P_ADD) ? (out_elem == APL_F64 ? F(0.0) : I(0))
                       : (rprim == APL_P_MUL) ? (out_elem == APL_F64 ? F(1.0) : I(1))
                                              : LD_E(out_elem, rptr);
       unsigned vinit = SSPLAT(aty, init_s);
-      VS(v_va0, vinit); VS(v_va1, vinit); VS(v_j, I(0));
+      VS(v_va0, vinit); VS(v_va1, vinit); VS(v_j, VG(v_c2));
       END_NEXT(rbody);
 
-      BLK(vh2); END_JNZ(vh2, ULT(VG(v_j), VG(v_c2)));
+      BLK(vh2); END_JNZ(vh2, ULT(VG(v_p), VG(v_pend)));
       BLK(vh1); END_JNZ(vh1, ULT(VG(v_j), VG(v_c1)));
 
       BLK(hmerge);
@@ -2254,11 +2348,12 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
       VS(v_i, ADD(ii, I(1)));
       END_JMP(rstore, rhead);
 
+      /* Pointer-stepped dual-accumulator inner loop eliminates per-iter SHL+ADD. */
       BLK(vb2);
-      unsigned jj = VG(v_j), b0 = SHL(jj, I(3)), rp = VG(v_row);
-      VS(v_va0, SLANE(rlop, aty, VG(v_va0), SLD(aty, ADD(rp, b0))));
-      VS(v_va1, SLANE(rlop, aty, VG(v_va1), SLD(aty, ADD(rp, ADD(b0, VG(v_vb))))));
-      VS(v_j, ADD(jj, VG(v_vl2)));
+      unsigned rp = VG(v_p);
+      VS(v_va0, SLANE(rlop, aty, VG(v_va0), SLD(aty, rp)));
+      VS(v_va1, SLANE(rlop, aty, VG(v_va1), SLD(aty, ADD(rp, VG(v_vb)))));
+      VS(v_p, ADD(rp, VG(v_vb2)));
       END_JMP(vb2, vh2);
 
       BLK(vb1);
@@ -2737,6 +2832,7 @@ static bool collect_bit_stencil_leaf(AplCtx *ctx, const AplAst *ast, AplExprId i
       for (uint8_t li = 0; li < fr->nlocals; ++li) {
         if (fr->locals[li].hash == n->name_hash &&
             strcmp(fr->locals[li].name, n->name) == 0) {
+          if (fr->locals[li].is_lazy) R false;
           a = &fr->locals[li].val;
           break;
         }

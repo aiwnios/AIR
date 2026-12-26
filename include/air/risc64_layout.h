@@ -543,9 +543,19 @@ static void risc_fuse_cmp_jnz(const AirFunction *f, AirAllocation *a) {
   }
 }
 
+static inline int risc_is_vec_type(int rv, AirType t) {
+  return !rv && t == AIR_SVEC;
+}
+
+static inline int risc_is_fp_bank(int rv, AirType t) {
+  return t == AIR_F64 || risc_is_vec_type(rv, t);
+}
+
 /* Assign hot AirVars to leaf caller-saved regs (zero save/restore) or
  * callee-saved GPRs/FPRs (safe across calls). Keeps x28 (ARM64 TLS) and x18
- * untouched, and excludes all ABI arg/return/scratch/SSA-pool registers. */
+ * untouched, and excludes all ABI arg/return/scratch/SSA-pool registers.
+ * On AArch64, 128-bit AIR_SVEC vars use caller-saved Q-regs (leaf_fpr) only,
+ * because AAPCS64 callee-save (v8..v15) preserves only the low 64 bits (D8..D15). */
 static int risc_promote_vars(RiscLayout *l) {
   const AirFunction *f = l->f;
   AirAllocation *a = l->a;
@@ -816,9 +826,10 @@ static int risc_promote_vars(RiscLayout *l) {
       uint32_t best_w = 0;
       for (unsigned v = 0; v < f->nvars; v++) {
         if (!uses[v] || a->var_reg[v] >= 0 || !w[v]) continue;
-        int is_fp = f->vars[v].type == AIR_F64;
+        int is_fp = risc_is_fp_bank(l->s->rv, f->vars[v].type);
+        int is_vec = risc_is_vec_type(l->s->rv, f->vars[v].type);
         if (!use_graph) {
-          int fp_avail = (ifp < nleaf_fpr || icf < ncs_fpr);
+          int fp_avail = (ifp < nleaf_fpr || (!is_vec && icf < ncs_fpr));
           int gp_avail = (ig < nleaf_gpr || icg < ncs_gpr);
           if (!(is_fp ? fp_avail : gp_avail)) continue;
         }
@@ -827,7 +838,8 @@ static int risc_promote_vars(RiscLayout *l) {
       if (best == f->nvars) break;
       uint32_t u = uses[best];
       uses[best] = 0;
-      int is_fp = f->vars[best].type == AIR_F64;
+      int is_fp = risc_is_fp_bank(l->s->rv, f->vars[best].type);
+      int is_vec = risc_is_vec_type(l->s->rv, f->vars[best].type);
       if (use_graph) {
         uint32_t forbidden = 0;
         const uint64_t *ib = interf + (size_t)best * nw;
@@ -837,7 +849,7 @@ static int risc_promote_vars(RiscLayout *l) {
             unsigned nb = (wi << 6) + (unsigned)__builtin_ctzll(m);
             m &= m - 1ULL;
             if (nb < f->nvars && a->var_reg[nb] >= 0 &&
-                (f->vars[nb].type == AIR_F64) == is_fp)
+                risc_is_fp_bank(l->s->rv, f->vars[nb].type) == is_fp)
               forbidden |= 1u << (unsigned)a->var_reg[nb];
           }
         }
@@ -851,7 +863,7 @@ static int risc_promote_vars(RiscLayout *l) {
               }
             }
           }
-          if (chosen < 0 && (best_w >= 4u || u >= 3u)) {
+          if (chosen < 0 && !is_vec && (best_w >= 4u || u >= 3u)) {
             /* Prefer an already-saved callee-saved FPR before opening a new one. */
             for (unsigned i = 0; i < ncs_fpr; i++) {
               unsigned r = cs_fpr[i];
@@ -915,7 +927,7 @@ static int risc_promote_vars(RiscLayout *l) {
           unsigned reg = leaf_fpr[ifp++];
           a->var_reg[best] = (int)reg;
           l->var_fpr_mask |= 1u << reg;
-        } else if (icf < ncs_fpr && (best_w >= 4u || u >= 3u)) {
+        } else if (!is_vec && icf < ncs_fpr && (best_w >= 4u || u >= 3u)) {
           unsigned reg = cs_fpr[icf++];
           a->var_reg[best] = (int)reg;
           l->var_fpr_mask |= 1u << reg;
@@ -939,8 +951,15 @@ static int risc_promote_vars(RiscLayout *l) {
     free(interf);
   }
   for (unsigned v = 0; v < f->nvars; v++) {
-    if (w[v] && a->var_reg[v] < 0)
-      a->var_slot[v] = (int)a->var_slots++;
+    if (w[v] && a->var_reg[v] < 0) {
+      if (risc_is_vec_type(l->s->rv, f->vars[v].type)) {
+        a->var_slots = (a->var_slots + 1u) & ~1u;
+        a->var_slot[v] = (int)a->var_slots;
+        a->var_slots += 2u;
+      } else {
+        a->var_slot[v] = (int)a->var_slots++;
+      }
+    }
   }
   if (in_loop != in_loop_stack) free(in_loop);
   if (w != wstack) free(w);
@@ -953,8 +972,12 @@ static int risc_vget_can_alias(const RiscLayout *l, const AirBlock *b, unsigned 
   const AirAllocation *a = l->a;
   const AirValue *v = &f->v[id];
   if (v->imm >= f->nvars || !a->var_reg || a->var_reg[v->imm] < 0) return 0;
-  int vfp = f->vars[v->imm].type == AIR_F64;
-  if ((v->type == AIR_F64) != vfp || v->type == AIR_F32) return 0;
+  AirType vt = f->vars[v->imm].type;
+  int vfp = risc_is_fp_bank(l->s->rv, vt);
+  if (risc_is_fp_bank(l->s->rv, v->type) != vfp ||
+      risc_is_vec_type(l->s->rv, v->type) != risc_is_vec_type(l->s->rv, vt) ||
+      v->type == AIR_F32)
+    return 0;
   unsigned reg = (unsigned)a->var_reg[v->imm];
   int is_cs = vfp ? ((l->var_cs_fpr_mask & (1u << reg)) != 0)
                   : ((l->var_cs_gpr_mask & (1u << reg)) != 0);
@@ -965,15 +988,25 @@ static int risc_vget_can_alias(const RiscLayout *l, const AirBlock *b, unsigned 
     if (uv->op == AIR_VSET && uv->imm < f->nvars &&
         (uv->imm == v->imm ||
          (a->var_reg[uv->imm] == (int)reg &&
-          (f->vars[uv->imm].type == AIR_F64) == vfp)))
+          risc_is_fp_bank(l->s->rv, f->vars[uv->imm].type) == vfp)))
       return 0;
     if (!is_cs && risc_clobbers(uv->op)) return 0;
   }
   return 1;
 }
 
-static int risc_op_direct_dst_ok(const AirValue *v, int fp_bank) {
+static int risc_op_direct_dst_ok(const AirValue *v, int fp_bank, int is_vec) {
   if (v->type == AIR_F32) return 0;
+  if (is_vec) {
+    if (v->type != AIR_SVEC) return 0;
+    switch (v->op) {
+    case AIR_V128_LOAD: case AIR_V128_SPLAT_RR: case AIR_V128_LANE_RR:
+    case AIR_V256_FMADD_RR: case AIR_COPY:
+      return 1;
+    default:
+      return 0;
+    }
+  }
   if (fp_bank) {
     if (v->type != AIR_F64) return 0;
     switch (v->op) {
@@ -985,7 +1018,7 @@ static int risc_op_direct_dst_ok(const AirValue *v, int fp_bank) {
       return 0;
     }
   }
-  if (v->type == AIR_F64) return 0;
+  if (v->type == AIR_F64 || v->type == AIR_SVEC) return 0;
   switch (v->op) {
   case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
   case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
@@ -1011,8 +1044,9 @@ static void risc_coalesce_vset_block(const RiscLayout *l, const AirBlock *b) {
     unsigned prod = sv->a;
     if (prod < b->start || prod >= u || a->last[prod] != u + 1) continue;
     if (a->spill[prod] < -1) continue; /* fused/folded */
-    int vfp = f->vars[sv->imm].type == AIR_F64;
-    if (!risc_op_direct_dst_ok(&f->v[prod], vfp)) continue;
+    int vfp = risc_is_fp_bank(l->s->rv, f->vars[sv->imm].type);
+    int vvec = risc_is_vec_type(l->s->rv, f->vars[sv->imm].type);
+    if (!risc_op_direct_dst_ok(&f->v[prod], vfp, vvec)) continue;
     int is_cs = vfp ? ((l->var_cs_fpr_mask & (1u << vreg)) != 0)
                     : ((l->var_cs_gpr_mask & (1u << vreg)) != 0);
     int ok = 1;
@@ -1022,7 +1056,7 @@ static void risc_coalesce_vset_block(const RiscLayout *l, const AirBlock *b) {
       if ((jv->op == AIR_VGET || jv->op == AIR_VSET) && jv->imm < f->nvars &&
           (jv->imm == sv->imm ||
            (a->var_reg[jv->imm] == vreg &&
-            (f->vars[jv->imm].type == AIR_F64) == vfp))) {
+            risc_is_fp_bank(l->s->rv, f->vars[jv->imm].type) == vfp))) {
         ok = 0; break;
       }
       if (!is_cs && risc_clobbers(jv->op)) { ok = 0; break; }
@@ -1030,7 +1064,7 @@ static void risc_coalesce_vset_block(const RiscLayout *l, const AirBlock *b) {
     if (!ok) continue;
     for (unsigned g = b->start; g < prod; g++) {
       if (a->last[g] > prod + 1 && f->v[g].op == AIR_VGET &&
-          (f->v[g].type == AIR_F64) == vfp && a->reg[g] == vreg) {
+          risc_is_fp_bank(l->s->rv, f->v[g].type) == vfp && a->reg[g] == vreg) {
         ok = 0; break;
       }
     }
@@ -1098,7 +1132,7 @@ static int risc_allocate(RiscLayout *l) {
       int call_local = a->last[i] <= barrier + 1;
       int hot_block = f->block_counts &&
           (f->block_counts[k] >= 4 || f->block_counts[k] > f->block_counts[0]);
-      if (f->v[i].type == AIR_F64) {
+      if (risc_is_fp_bank(l->s->rv, f->v[i].type)) {
         if (call_local) for (unsigned r = 0; r < sizeof fp_busy / sizeof *fp_busy; r++) {
           if (fp_busy[r] > i + 1) continue;
           a->reg[i] = (l->s->rv ? 0 : 16) + (int)r;
@@ -1128,7 +1162,15 @@ static int risc_allocate(RiscLayout *l) {
           break;
         }
       }
-      if (a->reg[i] < 0) a->spill[i] = (int)slots++;
+      if (a->reg[i] < 0) {
+        if (risc_is_vec_type(l->s->rv, f->v[i].type)) {
+          slots = (slots + 1u) & ~1u;
+          a->spill[i] = (int)slots;
+          slots += 2u;
+        } else {
+          a->spill[i] = (int)slots++;
+        }
+      }
     }
     risc_coalesce_vset_block(l, b);
     if (slots > a->slots) a->slots = slots;
@@ -1140,7 +1182,7 @@ static int risc_allocate(RiscLayout *l) {
   l->frame = risc_align16(out) + risc_align16((unsigned)f->frame_size);
   l->spill = l->frame + risc_align16((unsigned)f->neg_span + 16) +
              risc_align16((unsigned)f->extra_frame);
-  l->vars = l->spill + a->slots * 8;
+  l->vars = risc_align16(l->spill + a->slots * 8);
   l->args = l->vars + a->var_slots * 8;
   l->pins = l->args + l->nhomed_args * 8;
   l->pin_addrs = l->pins + (unsigned)f->npins * 8;
@@ -1350,6 +1392,11 @@ static int risc_can_omit_frame(const RiscLayout *l) {
       case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: case AIR_FCONVERT:
       case AIR_I2F: case AIR_U2F: case AIR_F2I: case AIR_F2U:
       case AIR_BITCAST_I2F: case AIR_BITCAST_F2I: case AIR_FCMP:
+      case AIR_COPY: case AIR_FMA:
+        break;
+      case AIR_V128_LOAD: case AIR_V128_STORE: case AIR_V128_SPLAT_RR:
+      case AIR_V128_LANE_RR: case AIR_V256_FMADD_RR: case AIR_VEC_CMP_MASK:
+        if (l->s->rv) return 0;
         break;
       default: return 0;
       }
@@ -2094,6 +2141,217 @@ static int risc_float_value(RiscLayout *l, unsigned id) {
   return 1;
 }
 
+/* ---- AArch64 Register-SSA NEON 128-bit Q-register emission ----
+ * Uses Q16..Q23 for block-local SSA values, Q1..Q7/Q24..Q27/Q31 for leaf
+ * AirVars, and Q28..Q30 as volatile scratch. Spills/homes are 16-byte aligned. */
+static void risc_vec_stack(RiscLayout *l, int load, unsigned qreg, unsigned off) {
+  AirRiscCode *s = l->s;
+  uint32_t op = load ? 0x3dc00000u : 0x3d800000u; /* ldr/str qt, [xn, #imm12*16] */
+  if ((off & 15u) == 0 && (off >> 4) < 4096u) {
+    risc_word(s, op | ((off >> 4) << 10) | (l->sp << 5) | qreg);
+  } else {
+    risc_addr(s, l->tmp, l->sp, (int64_t)off, l->tmp);
+    risc_word(s, op | (l->tmp << 5) | qreg);
+  }
+}
+
+static void risc_vec_mov(AirRiscCode *s, unsigned dst, unsigned src) {
+  if (dst != src)
+    risc_word(s, 0x4ea01c00u | (src << 16) | (src << 5) | dst); /* orr vd.16b, vs, vs */
+}
+
+static unsigned risc_vec_operand(RiscLayout *l, unsigned id, unsigned scratch) {
+  if (l->a->reg[id] >= 0) return (unsigned)l->a->reg[id];
+  risc_vec_stack(l, 1, scratch, l->spill + (unsigned)l->a->spill[id] * 8);
+  return scratch;
+}
+
+static void risc_vec_result(RiscLayout *l, unsigned id, unsigned reg) {
+  if (l->a->spill[id] >= 0)
+    risc_vec_stack(l, 0, reg, l->spill + (unsigned)l->a->spill[id] * 8);
+}
+
+static int risc_vec_value(RiscLayout *l, unsigned id) {
+  const AirValue *v = &l->f->v[id];
+  AirRiscCode *s = l->s;
+  if (s->rv) return 0;
+  unsigned dst = l->a->reg[id] >= 0 ? (unsigned)l->a->reg[id] : 28u;
+  switch (v->op) {
+  case AIR_VGET:
+    if (v->type != AIR_SVEC) return 0;
+    if (l->a->var_reg && v->imm < l->f->nvars && l->a->var_reg[v->imm] >= 0) {
+      risc_vec_mov(s, dst, (unsigned)l->a->var_reg[v->imm]);
+    } else {
+      unsigned slot = l->a->var_slot ? (unsigned)l->a->var_slot[v->imm] : (unsigned)v->imm;
+      risc_vec_stack(l, 1, dst, l->vars + slot * 8);
+    }
+    risc_vec_result(l, id, dst);
+    return 1;
+  case AIR_VSET:
+    if (v->imm >= l->f->nvars || l->f->vars[v->imm].type != AIR_SVEC) return 0;
+    if (l->a->var_reg && l->a->var_reg[v->imm] >= 0) {
+      unsigned vreg = (unsigned)l->a->var_reg[v->imm];
+      unsigned src = risc_vec_operand(l, v->a, vreg);
+      risc_vec_mov(s, vreg, src);
+    } else {
+      unsigned slot = l->a->var_slot ? (unsigned)l->a->var_slot[v->imm] : (unsigned)v->imm;
+      unsigned src = risc_vec_operand(l, v->a, 28u);
+      risc_vec_stack(l, 0, src, l->vars + slot * 8);
+    }
+    return 1;
+  case AIR_COPY:
+    if (v->type != AIR_SVEC) return 0;
+    {
+      unsigned src = risc_vec_operand(l, v->a, dst);
+      risc_vec_mov(s, dst, src);
+      risc_vec_result(l, id, dst);
+    }
+    return 1;
+  case AIR_V128_LOAD:
+    if (air_val_vec_bytes(v) != 16u || v->aux != 0) return 0;
+    {
+      unsigned ptr = risc_operand(l, v->a, l->t0);
+      risc_word(s, 0x3dc00000u | (ptr << 5) | dst); /* ldr qd, [ptr] */
+      risc_vec_result(l, id, dst);
+    }
+    return 1;
+  case AIR_V128_STORE:
+    if (air_val_vec_bytes(v) != 16u) return 0;
+    {
+      unsigned ptr = risc_operand(l, v->a, l->t0);
+      unsigned src = risc_vec_operand(l, v->b, 28u);
+      risc_word(s, 0x3d800000u | (ptr << 5) | src); /* str qs, [ptr] */
+    }
+    return 1;
+  case AIR_V128_SPLAT_RR:
+    if (air_val_vec_bytes(v) != 16u) return 0;
+    {
+      unsigned width = (unsigned)v->imm;
+      AirType st = l->f->v[v->a].type;
+      if (st == AIR_F64) {
+        unsigned sa = risc_float_operand(l, v->a, 28u);
+        risc_word(s, 0x4e080400u | (sa << 5) | dst); /* dup vd.2d, vs.d[0] */
+      } else {
+        /* Integer scalars and AIR_F32 (held in low 32b of GPR) splat via DUP (general). */
+        unsigned sa = risc_operand(l, v->a, l->t0);
+        risc_word(s, 0x4e000c00u | (width << 16) | (sa << 5) | dst);
+      }
+      risc_vec_result(l, id, dst);
+    }
+    return 1;
+  case AIR_V128_LANE_RR:
+    if (air_val_vec_bytes(v) != 16u) return 0;
+    {
+      unsigned lane = (unsigned)v->aux;
+      unsigned width = (unsigned)v->imm;
+      unsigned sz = (unsigned)__builtin_ctz(width);
+      unsigned va = risc_vec_operand(l, v->a, 28u);
+      unsigned vb = (lane == AIR_LANE_FSQRT) ? 0u : risc_vec_operand(l, v->b, 29u);
+      uint32_t insn = 0;
+      switch (lane) {
+      case AIR_LANE_AND:   insn = 0x4e201c00u | (vb<<16) | (va<<5) | dst; break;
+      case AIR_LANE_ANDN:  insn = 0x4e601c00u | (va<<16) | (vb<<5) | dst; break; /* bic vd, vb, va (~va & vb) */
+      case AIR_LANE_OR:    insn = 0x4ea01c00u | (vb<<16) | (va<<5) | dst; break;
+      case AIR_LANE_XOR:   insn = 0x6e201c00u | (vb<<16) | (va<<5) | dst; break;
+      case AIR_LANE_ADD:   insn = 0x4e208400u | (sz<<22) | (vb<<16) | (va<<5) | dst; break;
+      case AIR_LANE_SUB:   insn = 0x6e208400u | (sz<<22) | (vb<<16) | (va<<5) | dst; break;
+      case AIR_LANE_MUL:
+        if (sz > 2u) return 0;
+        insn = 0x4e209c00u | (sz<<22) | (vb<<16) | (va<<5) | dst;
+        break;
+      case AIR_LANE_FADD:  insn = 0x4e20d400u | ((sz&1u)<<22) | (vb<<16) | (va<<5) | dst; break;
+      case AIR_LANE_FSUB:  insn = 0x4ea0d400u | ((sz&1u)<<22) | (vb<<16) | (va<<5) | dst; break;
+      case AIR_LANE_FMUL:  insn = 0x6e20dc00u | ((sz&1u)<<22) | (vb<<16) | (va<<5) | dst; break;
+      case AIR_LANE_FDIV:  insn = 0x6e20fc00u | ((sz&1u)<<22) | (vb<<16) | (va<<5) | dst; break;
+      case AIR_LANE_FMIN:  insn = 0x4ea0f400u | ((sz&1u)<<22) | (vb<<16) | (va<<5) | dst; break;
+      case AIR_LANE_FMAX:  insn = 0x4e20f400u | ((sz&1u)<<22) | (vb<<16) | (va<<5) | dst; break;
+      case AIR_LANE_FSQRT: insn = 0x6ea1f800u | ((sz&1u)<<22) | (va<<5) | dst; break;
+      default: return 0;
+      }
+      risc_word(s, insn);
+      risc_vec_result(l, id, dst);
+    }
+    return 1;
+  case AIR_V256_FMADD_RR:
+    if (air_val_vec_bytes(v) != 16u || (v->imm != 4 && v->imm != 8)) return 0;
+    {
+      unsigned va = risc_vec_operand(l, v->a, 28u);
+      unsigned vb = risc_vec_operand(l, v->b, 29u);
+      unsigned vc = risc_vec_operand(l, v->c, 30u);
+      unsigned acc = (dst != va && dst != vb) ? dst : 30u;
+      unsigned szbit = (v->imm == 8) ? (1u << 22) : 0u;
+      risc_vec_mov(s, acc, vc);
+      risc_word(s, 0x4e20cc00u | szbit | (vb << 16) | (va << 5) | acc); /* fmla acc, va, vb */
+      risc_vec_mov(s, dst, acc);
+      risc_vec_result(l, id, dst);
+    }
+    return 1;
+  case AIR_VEC_CMP_MASK:
+    if (l->f->v[v->a].type != AIR_SVEC || air_val_vec_bytes(&l->f->v[v->a]) != 16u) return 0;
+    {
+      unsigned cc = (unsigned)v->aux & 15u;
+      int is_fp = ((unsigned)v->aux & (unsigned)AIR_CMP_MASK_FP) != 0;
+      unsigned eb = (unsigned)v->imm;
+      if (eb != 4u && eb != 8u) return 0;
+      unsigned sz = (unsigned)__builtin_ctz(eb);
+      unsigned szbit = (eb == 8u) ? (1u << 22) : 0u;
+      unsigned va = risc_vec_operand(l, v->a, 28u);
+      unsigned vb = risc_vec_operand(l, v->b, 29u);
+      unsigned lhs = va, rhs = vb;
+      int invert = 0;
+      uint32_t cmp_insn = 0;
+      if (is_fp) {
+        switch (cc) {
+        case AIR_CC_EQ:  cmp_insn = 0x4e20e400u | szbit; break; /* fcmeq */
+        case AIR_CC_NE:  cmp_insn = 0x4e20e400u | szbit; invert = 1; break;
+        case AIR_CC_SGT: cmp_insn = 0x6ea0e400u | szbit; break; /* fcmgt */
+        case AIR_CC_SGE: cmp_insn = 0x6e20e400u | szbit; break; /* fcmge */
+        case AIR_CC_SLT: cmp_insn = 0x6ea0e400u | szbit; lhs = vb; rhs = va; break;
+        case AIR_CC_SLE: cmp_insn = 0x6e20e400u | szbit; lhs = vb; rhs = va; break;
+        default: return 0;
+        }
+      } else {
+        switch (cc) {
+        case AIR_CC_EQ:  cmp_insn = 0x6e208c00u | (sz<<22); break; /* cmeq */
+        case AIR_CC_NE:  cmp_insn = 0x6e208c00u | (sz<<22); invert = 1; break;
+        case AIR_CC_SGT: cmp_insn = 0x4e203400u | (sz<<22); break; /* cmgt */
+        case AIR_CC_SGE: cmp_insn = 0x4e203c00u | (sz<<22); break; /* cmge */
+        case AIR_CC_SLT: cmp_insn = 0x4e203400u | (sz<<22); lhs = vb; rhs = va; break;
+        case AIR_CC_SLE: cmp_insn = 0x4e203c00u | (sz<<22); lhs = vb; rhs = va; break;
+        case AIR_CC_UGT: cmp_insn = 0x6e203400u | (sz<<22); break; /* cmhi */
+        case AIR_CC_UGE: cmp_insn = 0x6e203c00u | (sz<<22); break; /* cmhs */
+        case AIR_CC_ULT: cmp_insn = 0x6e203400u | (sz<<22); lhs = vb; rhs = va; break;
+        case AIR_CC_ULE: cmp_insn = 0x6e203c00u | (sz<<22); lhs = vb; rhs = va; break;
+        default: return 0;
+        }
+      }
+      risc_word(s, cmp_insn | (rhs << 16) | (lhs << 5) | 30u);
+      if (invert)
+        risc_word(s, 0x6e205800u | (30u << 5) | 30u); /* mvn v30.16b, v30.16b */
+      unsigned rd = l->a->reg[id] >= 0 ? (unsigned)l->a->reg[id] : l->t0;
+      if (eb == 8u) {
+        risc_word(s, 0x4e083c00u | (30u << 5) | l->t0); /* umov x_t0, v30.d[0] */
+        risc_word(s, 0x4e183c00u | (30u << 5) | l->t1); /* umov x_t1, v30.d[1] */
+        risc_word(s, 0xd37ffc00u | (l->t0 << 5) | l->t0); /* lsr x_t0, x_t0, #63 */
+        risc_word(s, 0xd37ffc00u | (l->t1 << 5) | l->t1); /* lsr x_t1, x_t1, #63 */
+        risc_word(s, 0xaa000400u | (l->t1 << 16) | (l->t0 << 5) | rd); /* orr rd, t0, t1, lsl #1 */
+      } else {
+        for (unsigned j = 0; j < 4u; j++) {
+          unsigned tmp = (j == 0) ? rd : l->t1;
+          risc_word(s, 0x0e043c00u | ((j * 8u) << 16) | (30u << 5) | tmp); /* umov w_tmp, v30.s[j] */
+          risc_word(s, 0x531f7c00u | (tmp << 5) | tmp); /* lsr w_tmp, w_tmp, #31 */
+          if (j > 0)
+            risc_word(s, 0xaa000000u | (l->t1 << 16) | (j << 10) | (rd << 5) | rd); /* orr rd, rd, t1, lsl #j */
+        }
+      }
+      risc_result(l, id, rd);
+    }
+    return 1;
+  default:
+    return 0;
+  }
+}
+
 static void risc_select_cmp(RiscLayout *l, unsigned id) {
   const AirValue *v = &l->f->v[id], *cmp = &l->f->v[v->a];
   AirCc cc = (AirCc)cmp->aux;
@@ -2343,7 +2601,7 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     risc_select_cmp(l, id);
     return 1;
   }
-  if (v->op == AIR_NOP || v->op == AIR_IMM || risc_float_value(l, id) || risc_direct_value(l, id)) return 1;
+  if (v->op == AIR_NOP || v->op == AIR_IMM || risc_vec_value(l, id) || risc_float_value(l, id) || risc_direct_value(l, id)) return 1;
   int fp_inputs = v->op == AIR_FCMP || v->op == AIR_F2I || v->op == AIR_F2U;
   if (!fp_inputs && n >= 1) risc_read(l, v->a, x);
   if (!fp_inputs && n >= 2) risc_read(l, v->b, y);

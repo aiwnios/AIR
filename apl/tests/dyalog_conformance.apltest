@@ -6,6 +6,7 @@
 #   3. Strict-FP AIR JIT (use_idioms=0, strict_fp_fold=1, 0.0 ULP exact)
 
 # ---- 1. Precedence, Scalar Arithmetic & Dyalog Identities ----
+io: 0
 expect: 1 + 2 × 3 == 7
 expect: 1 + 2 * 3 == 7
 expect: 2 × 3 + 4 == 14

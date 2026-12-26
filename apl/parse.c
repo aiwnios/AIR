@@ -367,10 +367,11 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
     if (p[0] == '!' && p[1] == '=') { t.kind = TOK_PRIM; t.sub = APL_P_NE; t.len = 2; ts[len++] = t; p += 2; continue; }
     if (p[0] == '*' && p[1] == '*') { t.kind = TOK_PRIM; t.sub = APL_P_POW; t.len = 2; ts[len++] = t; p += 2; continue; }
 
-    /* Dyalog quad system names (`⎕CT`, `⎕IO`, etc., U+2395 + ASCII letters). */
-    if (cp == 0x2395 && isalpha((unsigned char)*q)) {
+    /* Dyalog quad system names (`⎕`, `⎕CT`, `⎕IO`, etc., U+2395 + optional ASCII letters). */
+    if (cp == 0x2395) {
       const char *r = q;
-      while (isalnum((unsigned char)*r) || *r == '_') ++r;
+      if (isalpha((unsigned char)*r))
+        while (isalnum((unsigned char)*r) || *r == '_') ++r;
       t.kind = TOK_IDENT;
       t.len = (size_t)(r - p);
       ts[len++] = t;
@@ -472,6 +473,7 @@ typedef struct {
   const AplTok *toks;
   size_t len, pos;
   int dfn_depth;
+  int nest_depth;
   uint8_t dfn_shadow[64]; /* bit 0: local `w` assigned; bit 1: local `a` assigned */
 } Parser;
 
@@ -731,7 +733,18 @@ static AplStatus parse_atom(Parser *P, ParseItem *out) {
  *  2. Operator derivation (`f/`, `f\`, `f⍨`, `f.g`, `f⍤r`, `A/B` compress)
  *  3. Dyalog trains (when segment ends in a function) or right-to-left
  *     monadic/dyadic application (when segment ends in a value). */
+static AplStatus parse_segment_inner(Parser *P, TokKind stop_tok, ParseItem *out);
+
 static AplStatus parse_segment(Parser *P, TokKind stop_tok, ParseItem *out) {
+  if (P->nest_depth >= 128)
+    return apl_set_err(P->ctx, APL_ERR_LIMIT, "LIMIT ERROR: expression nesting depth > 128");
+  P->nest_depth++;
+  AplStatus st = parse_segment_inner(P, stop_tok, out);
+  P->nest_depth--;
+  return st;
+}
+
+static AplStatus parse_segment_inner(Parser *P, TokKind stop_tok, ParseItem *out) {
   ParseItem items[128];
   size_t nitems = 0;
 

@@ -6,6 +6,7 @@
 # Every case runs 3-mode differential (ref, default AIR JIT+idioms, strict-fp).
 
 # ---- 1. CBQN flags.bqn & Uiua optimized.ua: Sortedness, Slices & Argext ----
+io: 0
 expect: ⊃ ⍋ 1 2 2 1 == 0
 expect: ⊃ ⍒ 1 2 2 1 == 1
 expect: ⊃ ⍋ 1 2 3 4 5 == 0

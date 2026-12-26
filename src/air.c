@@ -119,7 +119,9 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
           f->x64_no_sse || !(f->target_features & AIR_FEATURE_AVX512F))
         return air_compile_fail(error,"512-bit register-SSA vector op requires x86-64 AVX-512F",
                                 (unsigned)f->v[i].line);
-    } else if(vb == 32u || f->v[i].op==AIR_V256_FMADD_RR) {
+    } else if(vb == 32u ||
+              (f->v[i].op==AIR_V256_FMADD_RR &&
+               !(vb == 16u && target == AIR_TARGET_AARCH64))) {
       if ((target!=AIR_TARGET_X64_SYSV && target!=AIR_TARGET_X64_WIN64) ||
           f->x64_no_sse || !(f->target_features & AIR_FEATURE_AVX2))
         return air_compile_fail(error,"256-bit register-SSA vector op requires x86-64 AVX2",

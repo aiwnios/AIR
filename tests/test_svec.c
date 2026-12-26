@@ -311,9 +311,10 @@ int main(void) {
     b_free(&bc);
   }
 
-#if defined(__x86_64__) || defined(_M_X64)
   typedef int64_t (*SaxpyFn)(double *, const double *, const double *, int64_t, double *);
   typedef int64_t (*CmpFn)(const double *, double *, int64_t);
+
+#if defined(__x86_64__) || defined(_M_X64)
 
   /* 2. Host SSE2 (VL=2) execution */
   {
@@ -467,6 +468,53 @@ int main(void) {
                 i, out_s_avx[i], out_s_sc[i], ref_s[i]);
         return 23;
       }
+    }
+  }
+#elif defined(__aarch64__)
+  /* Native AArch64 NEON Q-register execution (VL=2 F64): saxpy_sum (fmla +
+   * reduce) and cmp_sqrt (fcmgt + umov bitmask + abs + fsqrt + setvl). */
+  {
+    enum { N = 37 };
+    double x[N], y[N], out_neon[N], out_sq_neon[N], ref_sum = 0.0;
+    for (int i = 0; i < N; i++) {
+      x[i] = (i % 3 == 0) ? -(double)(i + 1) * 0.5 : (double)(i + 1) * 0.25;
+      y[i] = (double)(i - 10) * 1.125;
+      ref_sum += 2.5 * x[i] + y[i];
+    }
+    B b; build_saxpy_sum(&b, 0, 0);
+    size_t sz = 0;
+    SaxpyFn fn = (SaxpyFn)(uintptr_t)compile_rx(AIR_TARGET_AARCH64, &b.f, &sz);
+    b_free(&b);
+    if (!fn) return 30;
+    double sum_neon = 0.0;
+    int64_t vl = fn(out_neon, x, y, N, &sum_neon);
+    munmap((void *)(uintptr_t)fn, sz);
+    if (vl != 2 || fabs(sum_neon - ref_sum) > 1e-9) {
+      fprintf(stderr, "AArch64 NEON saxpy mismatch: vl=%lld sum=%.12g ref=%.12g\n",
+              (long long)vl, sum_neon, ref_sum);
+      return 31;
+    }
+    for (int i = 0; i < N; i++) {
+      double exp = 2.5 * x[i] + y[i];
+      if (fabs(out_neon[i] - exp) > 1e-12) return 32;
+    }
+
+    B b2; build_cmp_sqrt(&b2, 0);
+    size_t sz2 = 0;
+    CmpFn fn2 = (CmpFn)(uintptr_t)compile_rx(AIR_TARGET_AARCH64, &b2.f, &sz2);
+    b_free(&b2);
+    if (!fn2) return 33;
+    int64_t r2 = fn2(x, out_sq_neon, N);
+    munmap((void *)(uintptr_t)fn2, sz2);
+    int exp_pos = 0;
+    for (int i = 0; i < (N & ~1); i++) exp_pos += (x[i] > 0.0);
+    if ((r2 >> 8) != exp_pos || (r2 & 0xff) != (N & 1)) {
+      fprintf(stderr, "AArch64 NEON cmp_sqrt mismatch: got cnt=%lld rem=%lld exp=%d/%d\n",
+              (long long)(r2 >> 8), (long long)(r2 & 0xff), exp_pos, N & 1);
+      return 34;
+    }
+    for (int i = 0; i < (N & ~1); i++) {
+      if (fabs(out_sq_neon[i] - sqrt(fabs(x[i]))) > 1e-12) return 35;
     }
   }
 #endif

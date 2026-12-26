@@ -7,25 +7,39 @@
  * Flags:
  *   --fast   opt-in associative FP reductions & wrapping I64
  *   --ref    disable AIR JIT (run scalar reference evaluator only)
- *   --io=1   set ⎕IO←1 (default ⎕IO←0)
+ *   --io=0   set ⎕IO←0 (default ⎕IO←1)
  *   --stats  print JIT compilation/fusion statistics on exit */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <time.h>
 #endif
 #include "apl.h"
 #include "air/sort.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #define MAIN_LT_F64(a, b) ((a) < (b))
 AIR_DEFINE_SORT(sort_bench_ms, double, MAIN_LT_F64)
 
 static double main_now_ms(void) {
+#ifdef _WIN32
+  LARGE_INTEGER freq, cnt;
+  QueryPerformanceFrequency(&freq);
+  QueryPerformanceCounter(&cnt);
+  return (double)cnt.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+#endif
 }
 
 static void print_stats(const AplCtx *ctx) {
@@ -115,16 +129,20 @@ static bool handle_meta(AplCtx *ctx, const char *line) {
     const char *p = line + 5;
     while (*p == ' ' || *p == '\t') ++p;
     AplAst ast; AplExprId root = 0;
-    if (apl_parse(ctx, p, &ast, &root) == APL_OK && root) {
-      AplTypeFact f;
-      apl_infer_expr(ctx, &ast, root, &f);
-      printf("inferred: elem=%s rank=%u count=%llu range=%s[%lld..%lld] bits=%u ov_i64=%d ov_f64=%d est=%lluB\n",
-             f.known_elem ? apl_elem_name(f.elem) : "dyn",
-             f.rank, (unsigned long long)f.count,
-             f.exact_range ? "" : "~",
-             (long long)f.lo, (long long)f.hi,
-             f.max_bits, f.overflows_i64 ? 1 : 0, f.overflows_f64 ? 1 : 0,
-             (unsigned long long)f.est_bytes);
+    if (apl_parse(ctx, p, &ast, &root) == APL_OK) {
+      if (root) {
+        AplTypeFact f;
+        apl_infer_expr(ctx, &ast, root, &f);
+        printf("inferred: elem=%s rank=%u count=%llu range=%s[%lld..%lld] bits=%u ov_i64=%d ov_f64=%d est=%lluB\n",
+               f.known_elem ? apl_elem_name(f.elem) : "dyn",
+               f.rank, (unsigned long long)f.count,
+               f.exact_range ? "" : "~",
+               (long long)f.lo, (long long)f.hi,
+               f.max_bits, f.overflows_i64 ? 1 : 0, f.overflows_f64 ? 1 : 0,
+               (unsigned long long)f.est_bytes);
+      } else {
+        puts("usage: ]type <expr>");
+      }
       apl_ast_dispose(&ast);
     } else {
       printf("parse error: %s\n", ctx->err);
@@ -184,13 +202,55 @@ static int run_line(AplCtx *ctx, const char *line, bool print_result) {
     return 1;
   }
   if (has_val) {
-    if (print_result) apl_print(stdout, &res);
+    if (print_result && !ctx->quad_printed) apl_print(stdout, &res);
     apl_release(&res);
   }
   return 0;
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+  SetConsoleCP(CP_UTF8);
+  SetConsoleOutputCP(CP_UTF8);
+  /* Convert Win32 UTF-16 command line to UTF-8 so `-e '⎕←mat←(1 2 3)(1 2 3)'`
+   * preserves APL Unicode glyphs in CMD, PowerShell, and MSYS2 without shell32. */
+  char **u8_argv = NULL;
+  int u8_argc = 0;
+  {
+    const WCHAR *cmd = GetCommandLineW();
+    if (cmd) {
+      int cap = 16;
+      u8_argv = (char **)calloc((size_t)cap, sizeof(char *));
+      const WCHAR *p = cmd;
+      while (*p && u8_argv) {
+        while (*p == L' ' || *p == L'\t') ++p;
+        if (!*p) break;
+        WCHAR wbuf[4096];
+        size_t wl = 0;
+        int in_q = 0;
+        while (*p && (in_q || (*p != L' ' && *p != L'\t'))) {
+          if (*p == L'"') { in_q = !in_q; ++p; continue; }
+          if (wl + 1 < 4096) wbuf[wl++] = *p;
+          ++p;
+        }
+        wbuf[wl] = 0;
+        int nb = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)wl, NULL, 0, NULL, NULL);
+        char *s = (char *)malloc((size_t)(nb > 0 ? nb : 0) + 1u);
+        if (!s) break;
+        if (nb > 0) WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)wl, s, nb, NULL, NULL);
+        s[nb > 0 ? nb : 0] = 0;
+        if (u8_argc >= cap) {
+          cap *= 2;
+          char **na = (char **)realloc(u8_argv, (size_t)cap * sizeof(char *));
+          if (!na) { free(s); break; }
+          u8_argv = na;
+        }
+        u8_argv[u8_argc++] = s;
+      }
+      if (u8_argc > 0) { argc = u8_argc; argv = u8_argv; }
+    }
+  }
+#endif
   AplCtx ctx;
   apl_ctx_init(&ctx);
   bool show_stats = false;
@@ -240,5 +300,11 @@ int main(int argc, char **argv) {
   }
   if (show_stats) print_stats(&ctx);
   apl_ctx_dispose(&ctx);
+#ifdef _WIN32
+  if (u8_argv) {
+    for (int i = 0; i < u8_argc; ++i) free(u8_argv[i]);
+    free(u8_argv);
+  }
+#endif
   return rc;
 }

@@ -1992,7 +1992,8 @@ if(AIR_BUILD_TESTS)
   add_test(NAME air_apl COMMAND test_air_apl
            "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/dyalog_conformance.apltest"
            "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/cbqn_uiua_ported.apltest"
-           "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/apl_stress.apltest")
+           "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/apl_stress.apltest"
+           "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/growler_k_ported.apltest")
   if(Python3_Interpreter_FOUND)
     add_test(NAME air_apl_idioms_current
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_apl_idioms.py"

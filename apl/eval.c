@@ -278,9 +278,10 @@ static AplStatus eval_scalar_monad_ex(AplCtx *ctx, uint8_t prim,
   CHECK_DOMAIN(y->elem != APL_CHAR, "DOMAIN ERROR: scalar numeric op on character array");
   if (prim == APL_P_NOT) {
     if (y->elem == APL_BIT && y->contiguous && (y->origin & 63) == 0) {
+      UJ n = y->count, nw = apl_bit_words(n);
+      if (n == 0) R apl_alloc(ctx, APL_BIT, y->rank, y->extent, out);
       /* Capture source word pointer before apl_alloc_reuse steals reuse_y->owner. */
       const UJ *src = PTR_BIT(y) + (y->origin >> 6);
-      UJ n = y->count, nw = apl_bit_words(n);
       bool do_in = (reuse_y != NULL && IS_OWNED(reuse_y));
       TRY(apl_alloc_reuse(ctx, APL_BIT, y->rank, y->extent, do_in ? reuse_y : NULL, out));
       UJ *dst = PTR_BIT(out);
@@ -452,6 +453,24 @@ static AplStatus eval_c128_dyad(AplCtx *ctx, uint8_t prim, uint8_t rank,
   return APL_OK;
 }
 
+static AplStatus apl_big_oom_err(AplCtx *ctx) {
+  size_t need = 0, lim = 0;
+  apl_big_last_oom(&need, &lim);
+  if (need > 0 && lim > 0 && need > lim) {
+    double nmb = (double)need / (1024.0 * 1024.0);
+    double lmb = (double)lim / (1024.0 * 1024.0);
+    double miss = (double)(need - lim) / (1024.0 * 1024.0);
+    return apl_set_err(ctx, APL_ERR_LIMIT,
+                       "LIMIT ERROR: bignum requires %.2f MB (limit %.2f MB, short by %.2f MB)",
+                       nmb, lmb, miss);
+  }
+  if (need > 0)
+    return apl_set_err(ctx, APL_ERR_OOM,
+                       "WS FULL: bignum allocation failed (needed %.2f MB)",
+                       (double)need / (1024.0 * 1024.0));
+  return apl_set_err(ctx, APL_ERR_LIMIT, "LIMIT ERROR: bignum overflow/OOM");
+}
+
 static AplStatus eval_big_dyad(AplCtx *ctx, uint8_t prim, uint8_t rank,
                                const uint64_t *ext, const AplArray *x, bool xs,
                                const AplArray *y, bool ys, AplArray *out) {
@@ -481,7 +500,7 @@ static AplStatus eval_big_dyad(AplCtx *ctx, uint8_t prim, uint8_t rank,
     }
     apl_big_release(a);
     apl_big_release(b);
-    if (!r) { apl_release(out); return apl_set_err(ctx, APL_ERR_LIMIT, "LIMIT ERROR: bignum overflow/OOM"); }
+    if (!r) { apl_release(out); return apl_big_oom_err(ctx); }
     dst[i] = r;
   });
   return apl_squeeze(ctx, out);
@@ -970,6 +989,7 @@ static AplStatus eval_scalar_dyad_ex(AplCtx *ctx, uint8_t prim,
     bool reuse_xi = (rcand != NULL && rcand == reuse_x);
     bool reuse_yi = (rcand != NULL && rcand == reuse_y);
     TRY(apl_alloc_reuse(ctx, out_elem, rank, ext, rcand, out));
+    if (tot == 0) R APL_OK;
     /* Fast scalar-modulus path `d | vec` for positive `d` on contiguous ints. */
     if (prim == APL_P_MOD && xs && !ys && y->contiguous && y->elem != APL_BIT &&
         !reuse_yi && have_range && rhi >= 0) {
@@ -1331,6 +1351,67 @@ static AplStatus eval_reduce(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
       if ((sw[i] & exp) != exp) R apl_scalar_bool(ctx, 0, out);
     });
     R apl_scalar_bool(ctx, 1, out);
+  }
+
+  /* Balanced binary-splitting product tree for `×/` on integer vectors:
+   * tries exact I64 first and, on overflow with auto_bignum, switches to
+   * O(M(n) log n) Karatsuba product-tree multiplication (`×/⍳100000` in ~30ms). */
+  if (prim == APL_P_MUL && y->rank == 1 && IS_INT(y->elem) && rlen >= 32 && ctx->auto_bignum) {
+    J iprod = 1;
+    bool ov = false;
+    for (uint64_t i = 0; i < rlen; ++i) {
+      J v = apl_read_i64_at(y, (J)apl_linear_to_offset(y, i));
+      if (v == 0) return apl_scalar_i64(ctx, 0, out);
+      if (!ov && ckd_mul(&iprod, iprod, v)) ov = true;
+    }
+    if (!ov) return apl_scalar_i64(ctx, iprod, out);
+    /* Iterative bottom-up balanced product tree over chunks of up to 16 elems. */
+    size_t nleaves = (size_t)((rlen + 15u) / 16u);
+    AplBig **tree = (AplBig **)calloc(nleaves, sizeof(AplBig *));
+    if (!tree) return apl_set_err(ctx, APL_ERR_OOM, "WS FULL: bignum product tree OOM");
+    bool ok = true;
+    for (size_t bi = 0; bi < nleaves && ok; ++bi) {
+      uint64_t lo = (uint64_t)bi * 16u, hi = lo + 16u < rlen ? lo + 16u : rlen;
+      AplBig *acc = apl_big_from_i64(1);
+      if (!acc) { ok = false; break; }
+      for (uint64_t k = lo; k < hi; ++k) {
+        J v = apl_read_i64_at(y, (J)apl_linear_to_offset(y, k));
+        AplBig *bv = apl_big_from_i64(v);
+        AplBig *nx = bv ? apl_big_mul(acc, bv) : NULL;
+        apl_big_release(bv);
+        apl_big_release(acc);
+        if (!nx) { acc = NULL; ok = false; break; }
+        acc = nx;
+      }
+      tree[bi] = acc;
+    }
+    size_t cur = nleaves;
+    while (ok && cur > 1) {
+      size_t w = 0;
+      for (size_t i = 0; i < cur; i += 2) {
+        if (i + 1 < cur) {
+          AplBig *p = apl_big_mul(tree[i], tree[i + 1]);
+          apl_big_release(tree[i]);
+          apl_big_release(tree[i + 1]);
+          tree[i] = tree[i + 1] = NULL;
+          if (!p) { ok = false; break; }
+          tree[w++] = p;
+        } else {
+          tree[w++] = tree[i];
+          tree[i] = NULL;
+        }
+      }
+      cur = w;
+    }
+    if (!ok) {
+      for (size_t i = 0; i < nleaves; ++i) apl_big_release(tree[i]);
+      free(tree);
+      return apl_big_oom_err(ctx);
+    }
+    AplStatus st = apl_scalar_big(ctx, tree[0], out);
+    apl_big_release(tree[0]);
+    free(tree);
+    return st;
   }
 
   /* General exact right-fold over each cell slice along `ax`. */
@@ -1742,6 +1823,148 @@ static AplStatus eval_rank_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
   return st;
 }
 
+/* ---- General Dfn Lazy Pointwise Local Inlining ----
+ * Defers pure pointwise array assignments (`dx←⍺-mx`, `res←⍵-b0+b1×⍺`) inside
+ * dfn sequences so downstream AIR JIT reductions/maps fuse them directly into
+ * registers without allocating or writing intermediate arrays. Any non-JIT
+ * reference materializes the local on demand once, preserving exact semantics. */
+
+static bool dfn_expr_pure_pointwise(const AplCtx *ctx, const AplDfnFrame *fr,
+                                    const AplAst *ast, AplExprId id, int depth,
+                                    bool *has_op, bool *has_arr) {
+  if (!id || id >= ast->len || depth > 16) return false;
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind == APL_N_LITERAL) {
+    if (n->lit.count > 1) *has_arr = true;
+    return true;
+  }
+  if (n->kind == APL_N_DFN_ARG) {
+    if (n->flags == 0) { if (fr->omega.count > 1) *has_arr = true; return true; }
+    if (n->flags == 1 && fr->has_alpha) { if (fr->alpha.count > 1) *has_arr = true; return true; }
+    return false;
+  }
+  if (n->kind == APL_N_VAR) {
+    if (strncmp(n->name, "⎕", 3) == 0) return false;
+    for (uint8_t i = 0; i < fr->nlocals; ++i) {
+      if (fr->locals[i].hash == n->name_hash && strcmp(fr->locals[i].name, n->name) == 0) {
+        if (fr->locals[i].is_lazy || fr->locals[i].val.count > 1) *has_arr = true;
+        return true;
+      }
+    }
+    AplBinding *b = apl_lookup_var((AplCtx *)ctx, n->name, n->name_hash);
+    if (!b || b->is_func) return false;
+    if (b->val.count > 1) *has_arr = true;
+    return true;
+  }
+  if (n->kind == APL_N_MONAD) {
+    const AplNode *fn = &ast->nodes[n->a];
+    if (fn->kind != APL_N_PRIM) return false;
+    uint8_t p = fn->prim;
+    if (p != APL_P_ADD && p != APL_P_SUB && p != APL_P_MUL && p != APL_P_MIN &&
+        p != APL_P_MAX && p != APL_P_MOD && !(ctx->fast_math && (p == APL_P_DIV || p == APL_P_POW)))
+      return false;
+    *has_op = true;
+    return dfn_expr_pure_pointwise(ctx, fr, ast, n->b, depth + 1, has_op, has_arr);
+  }
+  if (n->kind == APL_N_DYAD) {
+    const AplNode *fn = &ast->nodes[n->b];
+    if (fn->kind != APL_N_PRIM) return false;
+    uint8_t p = fn->prim;
+    if (p != APL_P_ADD && p != APL_P_SUB && p != APL_P_MUL && p != APL_P_MIN &&
+        p != APL_P_MAX && !(ctx->fast_math && (p == APL_P_DIV || p == APL_P_POW)))
+      return false;
+    *has_op = true;
+    return dfn_expr_pure_pointwise(ctx, fr, ast, n->a, depth + 1, has_op, has_arr) &&
+           dfn_expr_pure_pointwise(ctx, fr, ast, n->c, depth + 1, has_op, has_arr);
+  }
+  return false;
+}
+
+static bool dfn_expr_reads_var(const AplAst *ast, AplExprId id, uint32_t hash,
+                               const char *name, int depth) {
+  if (!id || id >= ast->len || depth > 24) return false;
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind == APL_N_VAR)
+    return n->name_hash == hash && strcmp(n->name, name) == 0;
+  if (n->kind == APL_N_MONAD) return dfn_expr_reads_var(ast, n->b, hash, name, depth + 1);
+  if (n->kind == APL_N_DYAD)
+    return dfn_expr_reads_var(ast, n->a, hash, name, depth + 1) ||
+           dfn_expr_reads_var(ast, n->c, hash, name, depth + 1);
+  return false;
+}
+
+static bool dfn_rest_safe_for_lazy(const AplAst *ast, AplExprId id, uint32_t thash,
+                                   const char *tname, AplExprId rhs_id,
+                                   int *uses, int depth) {
+  if (!id || id >= ast->len || depth > 48) return false;
+  const AplNode *n = &ast->nodes[id];
+  switch (n->kind) {
+  case APL_N_LITERAL: case APL_N_PRIM: case APL_N_DFN_ARG:
+    return true;
+  case APL_N_VAR:
+    if (n->name_hash == thash && strcmp(n->name, tname) == 0) (*uses)++;
+    return true;
+  case APL_N_GUARD: case APL_N_DFN:
+    return false;
+  case APL_N_ASSIGN:
+    if (n->flags == 2) return false;
+    if (n->flags == 0 &&
+        ((n->name_hash == thash && strcmp(n->name, tname) == 0) ||
+         dfn_expr_reads_var(ast, rhs_id, n->name_hash, n->name, 0)))
+      return false;
+    return dfn_rest_safe_for_lazy(ast, n->a, thash, tname, rhs_id, uses, depth + 1);
+  case APL_N_SEQ: case APL_N_STRAND: case APL_N_INDEX: case APL_N_TRAIN2: case APL_N_DERIVED2:
+    return dfn_rest_safe_for_lazy(ast, n->a, thash, tname, rhs_id, uses, depth + 1) &&
+           dfn_rest_safe_for_lazy(ast, n->b, thash, tname, rhs_id, uses, depth + 1);
+  case APL_N_MONAD:
+    return dfn_rest_safe_for_lazy(ast, n->a, thash, tname, rhs_id, uses, depth + 1) &&
+           dfn_rest_safe_for_lazy(ast, n->b, thash, tname, rhs_id, uses, depth + 1);
+  case APL_N_DYAD: case APL_N_TRAIN3:
+    return dfn_rest_safe_for_lazy(ast, n->a, thash, tname, rhs_id, uses, depth + 1) &&
+           dfn_rest_safe_for_lazy(ast, n->b, thash, tname, rhs_id, uses, depth + 1) &&
+           dfn_rest_safe_for_lazy(ast, n->c, thash, tname, rhs_id, uses, depth + 1);
+  case APL_N_DERIVED1:
+    return dfn_rest_safe_for_lazy(ast, n->a, thash, tname, rhs_id, uses, depth + 1);
+  default:
+    return false;
+  }
+}
+
+static bool dfn_can_defer_local(const AplCtx *ctx, const AplDfnFrame *fr,
+                                const AplAst *ast, AplExprId assign_id,
+                                const AplExprId *rest, int nrest) {
+  if (!ctx->use_jit || fr->nlocals >= APL_MAX_DFN_LOCALS || nrest <= 0) return false;
+  const AplNode *as = &ast->nodes[assign_id];
+  if (as->kind != APL_N_ASSIGN || as->flags != 0 || strncmp(as->name, "⎕", 3) == 0)
+    return false;
+  for (uint8_t i = 0; i < fr->nlocals; ++i)
+    if (fr->locals[i].hash == as->name_hash && strcmp(fr->locals[i].name, as->name) == 0)
+      return false; /* already bound; keep eager overwrite */
+  bool has_op = false, has_arr = false;
+  AplExprId rm_x = 0;
+  bool is_rm = apl_match_run_mask_arg(ast, as->a, &rm_x);
+  if (!is_rm && (!dfn_expr_pure_pointwise(ctx, fr, ast, as->a, 0, &has_op, &has_arr) || !has_op || !has_arr))
+    return false;
+  int uses = 0;
+  for (int k = 0; k < nrest; ++k) {
+    if (!dfn_rest_safe_for_lazy(ast, rest[k], as->name_hash, as->name, as->a, &uses, 0))
+      return false;
+  }
+  return is_rm ? (uses == 1) : (uses >= 1 && uses <= 4);
+}
+
+static bool dfn_flatten_seq(const AplAst *ast, AplExprId id,
+                            AplExprId *out, int *n, int cap) {
+  if (!id || id >= ast->len) return false;
+  const AplNode *nd = &ast->nodes[id];
+  if (nd->kind == APL_N_SEQ)
+    return dfn_flatten_seq(ast, nd->a, out, n, cap) &&
+           dfn_flatten_seq(ast, nd->b, out, n, cap);
+  if (*n >= cap) return false;
+  out[(*n)++] = id;
+  return true;
+}
+
 /* ---- Dfn lexical frame evaluation (flat call stack, zero linked lists) ---- */
 
 static AplStatus eval_dfn(AplCtx *ctx, const AplAst *ast, AplExprId dfn_id,
@@ -1774,12 +1997,38 @@ static AplStatus eval_dfn(AplCtx *ctx, const AplAst *ast, AplExprId dfn_id,
     st = apl_try_eval_idiom(ctx, ast, body, out, &handled);
   if (!handled && ctx->use_jit)
     st = apl_try_eval_jit(ctx, ast, body, out, &handled);
+  if (!handled && ast->nodes[body].kind == APL_N_SEQ) {
+    /* Flatten the dfn statement sequence so pure pointwise locals (`dx←⍺-mx`,
+     * `res←⍵-b0+b1×⍺`) can see ALL downstream uses regardless of SEQ nesting. */
+    AplExprId stmts[64];
+    int nst = 0;
+    if (dfn_flatten_seq(ast, body, stmts, &nst, 64) && nst >= 2) {
+      handled = true;
+      for (int k = 0; k < nst; ++k) {
+        if (k + 1 < nst &&
+            dfn_can_defer_local(ctx, fr, ast, stmts[k], stmts + k + 1, nst - k - 1)) {
+          const AplNode *as = &ast->nodes[stmts[k]];
+          fr->locals[fr->nlocals++] = (AplDfnLocal){
+              as->name, as->name_hash, apl_empty_array(), ast, as->a, true};
+          continue;
+        }
+        AplArray sv;
+        st = apl_eval_opt(ctx, ast, stmts[k], &sv);
+        if (st != APL_OK) break;
+        if (ctx->dfn_returned || k + 1 == nst) {
+          *out = sv;
+          break;
+        }
+        apl_release(&sv);
+      }
+    }
+  }
   if (!handled)
     st = apl_eval_ref(ctx, ast, body, out);
   ctx->dfn_returned = saved_ret;
 
   for (uint8_t i = 0; i < fr->nlocals; ++i)
-    apl_release(&fr->locals[i].val);
+    if (!fr->locals[i].is_lazy) apl_release(&fr->locals[i].val);
   apl_release(&fr->omega);
   if (fr->has_alpha) apl_release(&fr->alpha);
   ctx->dfn_depth--;
@@ -2059,6 +2308,11 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
       for (uint8_t i = 0; i < fr->nlocals; ++i) {
         if (fr->locals[i].hash == n->name_hash &&
             strcmp(fr->locals[i].name, n->name) == 0) {
+          if (fr->locals[i].is_lazy) {
+            fr->locals[i].is_lazy = false;
+            TRY(apl_eval_opt(ctx, fr->locals[i].lazy_ast, fr->locals[i].lazy_expr,
+                             &fr->locals[i].val));
+          }
           *out = fr->locals[i].val;
           apl_retain(out);
           return APL_OK;
@@ -2100,14 +2354,24 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
     }
     AplArray val;
     TRY(apl_eval_opt(ctx, ast, n->a, &val));
+    if (strcmp(n->name, "⎕") == 0) {
+      /* Dyalog quad output `⎕←expr`: print value to stdout and yield it. */
+      apl_print(stdout, &val);
+      fflush(stdout);
+      *out = val;
+      return APL_OK;
+    }
     if (ctx->dfn_depth > 0 && strncmp(n->name, "⎕", 3) != 0) {
       /* Assignments inside dfns are strictly local to the active call frame. */
       AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
       for (uint8_t i = 0; i < fr->nlocals; ++i) {
         if (fr->locals[i].hash == n->name_hash &&
             strcmp(fr->locals[i].name, n->name) == 0) {
-          apl_release(&fr->locals[i].val);
+          if (!fr->locals[i].is_lazy) apl_release(&fr->locals[i].val);
           fr->locals[i].val = val;
+          fr->locals[i].is_lazy = false;
+          fr->locals[i].lazy_ast = NULL;
+          fr->locals[i].lazy_expr = 0;
           apl_retain(&fr->locals[i].val);
           *out = val;
           return APL_OK;
@@ -2117,7 +2381,7 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
         apl_release(&val);
         return apl_set_err(ctx, APL_ERR_LIMIT, "LIMIT ERROR: too many local variables in dfn");
       }
-      fr->locals[fr->nlocals++] = (AplDfnLocal){n->name, n->name_hash, val};
+      fr->locals[fr->nlocals++] = (AplDfnLocal){n->name, n->name_hash, val, NULL, 0, false};
       apl_retain(&val);
       *out = val;
       return APL_OK;
@@ -2423,6 +2687,7 @@ static AplStatus eval_single_stmt(AplCtx *ctx, const char *src, AplArray *out,
   bool skip_jit = (fact.known_elem && fact.elem > APL_F64) ||
                   fact.overflows_i64 || fact.overflows_f64;
 
+  ctx->quad_printed = false;
   if (rn->kind == APL_N_ASSIGN && !(rn->flags & 1)) {
     AplArray val;
     bool handled = false;
@@ -2433,9 +2698,17 @@ static AplStatus eval_single_stmt(AplCtx *ctx, const char *src, AplArray *out,
     if (!handled)
       st = apl_eval_ref(ctx, &ast, rn->a, &val);
     if (st == APL_OK) {
-      st = apl_assign_global(ctx, rn->name, &val);
-      if (st == APL_OK) { *out = val; if (has_value) *has_value = true; }
-      else apl_release(&val);
+      if (strcmp(rn->name, "⎕") == 0) {
+        apl_print(stdout, &val);
+        fflush(stdout);
+        ctx->quad_printed = true;
+        *out = val;
+        if (has_value) *has_value = true;
+      } else {
+        st = apl_assign_global(ctx, rn->name, &val);
+        if (st == APL_OK) { *out = val; if (has_value) *has_value = true; }
+        else apl_release(&val);
+      }
     }
     apl_ast_dispose(&ast);
     return st;

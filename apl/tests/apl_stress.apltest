@@ -7,6 +7,7 @@
 #   - Complex C128 identities, trains, ⎕CT tolerance boundaries, slice chains
 
 # ---- 1. V128 SIMD Boundary Lengths (map, reduce, scan, compress, reverse) ----
+io: 0
 setup: A1 <- 1.5 + ⍳1
 setup: A2 <- 1.5 + ⍳2
 setup: A3 <- 1.5 + ⍳3
