@@ -529,7 +529,8 @@ static inline int air_cross_build(AirCross *x, const AirFunction *f, AirCrossReq
   /* The scalar sidecar keys homes by AirType only. A unified vector may
    * also carry 16/32/64-byte width metadata: do not reconstruct those
    * homes with the scalar adapter or lend their registers yet. */
-  if (!f || !r || (r->count && !r->source)) return 0;
+  if (!f || !r || (r->count && !r->source) || f->nv > AIR_MAX_VALUES ||
+      f->nvars > AIR_MAX_VALUES || (f->nv && !f->v) || (f->nvars && !f->vars)) return 0;
   for (unsigned i = 0; i < f->nv; ++i)
     if (f->v[i].type == AIR_SVEC) return 0;
   for (unsigned i = 0; i < f->nvars; ++i)

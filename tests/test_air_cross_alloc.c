@@ -443,15 +443,19 @@ static void frame_result_hole(void) {
  * must decline before reconstructing opaque or transported vector homes. */
 static void reject_vector_homes(void) {
   for (unsigned width = 16; width <= 64; width *= 2) {
-    AirValue v = {.op = AIR_IMM, .type = AIR_SVEC, .vec_bytes = width};
+    AirValue values[] = {V(FRAME_ADDR, 0, 0, -128),
+                         {.op = AIR_V128_LOAD, .a = 0, .type = AIR_SVEC, .vec_bytes = width},
+                         V(FRAME_ADDR, 0, 0, -64), V(V128_STORE, 2, 1, 0), V(IMM, 0, 0, 0)};
+    AirBlock block = {.end = 5, .exit = AIR_RET, .result = 4};
     AirVar var = {.type = AIR_SVEC, .vec_bytes = width};
     AirCrossRequest r = {0};
     AirCross x = {0};
-    AirFunction f = {.v = &v, .nv = 1};
-    assert(!air_cross_build(&x, &f, &r));
-    v.type = AIR_U64;
+    AirFunction f = {.v = values, .nv = 5, .block = &block, .nb = 1, .frame_size = 128};
+    assert(air_valid(&f) && !air_cross_build(&x, &f, &r));
+    /* The separate vector-home guard must also reject an unused home. */
+    f.v = values + 4; f.nv = 1; block.end = 1; block.result = 0;
     f.vars = &var; f.nvars = 1;
-    assert(!air_cross_build(&x, &f, &r));
+    assert(air_valid(&f) && !air_cross_build(&x, &f, &r));
     air_cross_free(&x);
   }
 }
