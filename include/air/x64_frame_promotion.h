@@ -4,7 +4,7 @@
 /* Bound both scratch memory and the must-def fixed point. Only the first
  * 512 bytes below the HolyC frame base are eligible. Other disjoint frame
  * accesses are legal, and need not consume any analysis slots. */
-enum { X64_FRAME_WORDS = 64, X64_FRAME_BLOCKS = 96, X64_FRAME_VALUES = 2048,
+enum { X64_FRAME_WORDS = 64, X64_FRAME_BLOCKS = 256, X64_FRAME_VALUES = 4096,
        X64_FRAME_PASSES = 8 };
 
 static int x64_frame_slot(const AirFunction *f, int64_t off) {
@@ -20,22 +20,26 @@ static uint64_t x64_frame_weights(const AirFunction *f, const AirAllocation *a,
   if (f->has_setjmp || f->frame_size < 8 || f->extra_frame || f->nasms || f->npins || f->bc_fail_fn || !f->nb || f->nb > X64_FRAME_BLOCKS ||
       f->nv > X64_FRAME_VALUES || f->nswitches || f->is_vararg) return 0;
   int loop = 0;
+  int ldiff[X64_FRAME_BLOCKS + 1] = {0};
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     if (b->exit == AIR_JMPI || b->exit == AIR_SWITCH) return 0;
-    loop |= (b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k;
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
+      loop = 1;
+      ldiff[b->target]++;
+      ldiff[k + 1u]--;
+    }
   }
   uint64_t defs[X64_FRAME_BLOCKS], needs[X64_FRAME_BLOCKS], in[X64_FRAME_BLOCKS];
   uint64_t blocked = 0, hot_reads = 0, any_reads = 0, writes = 0;
   uint8_t n_ops[X64_FRAME_WORDS] = {0};
-  unsigned header = f->nb;
-  for (unsigned k = f->nb; k-- > 0;) {
+  int ldepth = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k &&
-        b->target < header)
-      header = b->target;
-    int hot = k >= header;
-    uint32_t block_w = f->block_counts ? f->block_counts[k] : (hot ? 8u : 1u);
+    ldepth += ldiff[k];
+    int hot = ldepth > 0;
+    unsigned d = hot ? (ldepth > 4 ? 4u : (unsigned)ldepth) : 0u;
+    uint32_t block_w = f->block_counts ? f->block_counts[k] : (1u << (d * 3u));
     defs[k] = needs[k] = 0;
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
@@ -89,7 +93,6 @@ static uint64_t x64_frame_weights(const AirFunction *f, const AirAllocation *a,
       }
     }
     writes |= defs[k];
-    if (k == header) header = f->nb;
   }
   uint64_t read_cand = loop ? hot_reads : any_reads;
   if (!loop) {

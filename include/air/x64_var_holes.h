@@ -146,24 +146,29 @@ static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a) {
   uint64_t *out = (uint64_t *)calloc(bwords, sizeof *out);
   uint64_t *bad = (uint64_t *)calloc((size_t)f->nvars * nw, sizeof *bad);
   uint32_t *weight = (uint32_t *)calloc(f->nvars, sizeof *weight);
-  uint8_t *in_loop = (uint8_t *)calloc(f->nb, 1);
-  if (!use || !def || !in || !out || !bad || !weight || !in_loop) {
-    free(use); free(def); free(in); free(out); free(bad); free(weight); free(in_loop);
+  int *ldiff = (int *)calloc(f->nb + 1u, sizeof *ldiff);
+  if (!use || !def || !in || !out || !bad || !weight || !ldiff) {
+    free(use); free(def); free(in); free(out); free(bad); free(weight); free(ldiff);
     return 0;
   }
 
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k)
-      for (unsigned j = b->target; j <= k; j++) in_loop[j] = 1;
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
+      ldiff[b->target]++;
+      ldiff[k + 1u]--;
+    }
   }
   uint64_t seen[4] = {0, 0, 0, 0};
   int valid = 1;
+  int ldepth = 0;
   for (unsigned k = 0; k < f->nb && valid; k++) {
     const AirBlock *b = &f->block[k];
     if (b->exit == AIR_JMPI) { valid = 0; break; }
+    ldepth += ldiff[k];
+    unsigned d = ldepth > 0 ? (ldepth > 4 ? 4u : (unsigned)ldepth) : 0u;
     uint32_t bw = (f->block_counts && f->block_counts[k]) ? f->block_counts[k]
-                                                           : (in_loop[k] ? 64u : 1u);
+                                                           : (1u << (d * 3u));
     uint64_t *uk = use + (size_t)k * nw;
     uint64_t *dk = def + (size_t)k * nw;
     for (unsigned i = b->start; i < b->end; i++) {
@@ -228,8 +233,6 @@ static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a) {
       }
     }
     if (changed) valid = 0;
-    for (unsigned wi = 0; wi < nw; wi++)
-      if (in[wi]) valid = 0; /* no uninitialized/external entry slots */
   }
 
   unsigned gained = 0;
@@ -276,7 +279,9 @@ static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a) {
       unsigned best_v = f->nvars;
       uint32_t best_w = 0;
       for (unsigned v = 0; v < f->nvars; v++) {
-        if (a->var_slot[v] < 0 || !(seen[v >> 6] & (UINT64_C(1) << (v & 63u))) ||
+        uint64_t bit = UINT64_C(1) << (v & 63u);
+        if (a->var_slot[v] < 0 || !(seen[v >> 6] & bit) ||
+            (in[v >> 6] & bit) ||
             air_is_float_type(f->vars[v].type) || !weight[v])
           continue;
         if (weight[v] > best_w) { best_w = weight[v]; best_v = v; }
@@ -302,7 +307,7 @@ static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a) {
     if (gained) x64_compact_scalar_slots(f, a);
   }
 
-  free(use); free(def); free(in); free(out); free(bad); free(weight); free(in_loop);
+  free(use); free(def); free(in); free(out); free(bad); free(weight); free(ldiff);
   return (int)gained;
 }
 
@@ -384,9 +389,10 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
   unsigned *legal = (unsigned *)malloc(f->nvars * sizeof *legal);
   unsigned *score = (unsigned *)calloc(f->nvars, sizeof *score);
   unsigned *reads = (unsigned *)calloc(f->nvars, sizeof *reads);
-  if (!use || !def || !in || !out || !diff || !legal || !score || !reads) {
+  unsigned *act_blocks = (unsigned *)calloc(f->nvars, sizeof *act_blocks);
+  if (!use || !def || !in || !out || !diff || !legal || !score || !reads || !act_blocks) {
     free(use); free(def); free(in); free(out);
-    free(diff); free(legal); free(score); free(reads);
+    free(diff); free(legal); free(score); free(reads); free(act_blocks);
     return 0;
   }
   int valid = 1;
@@ -459,8 +465,6 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
       }
     }
     if (changed) valid = 0;
-    for (unsigned wi = 0; wi < nw; wi++)
-      if (in[wi]) valid = 0;
   }
 
   unsigned picked = 0;
@@ -479,7 +483,9 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
       } else {
         for (unsigned i = f->block[k].start; i < f->block[k].end; i++) {
           const AirValue *v = &f->v[i];
-          if (v->op == AIR_CALL || v->op == AIR_MEMCHR)
+          if (v->op == AIR_CALL || v->op == AIR_MEMCHR ||
+              v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
+              v->op == AIR_BOUNDS_CHECK)
             busy = available;
           if (depth && v->op == AIR_VSET && a->last[i])
             updated[v->imm >> 6] |= UINT64_C(1) << (v->imm & 63u);
@@ -494,7 +500,7 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
           }
         }
       }
-      if (busy) {
+      {
         const uint64_t *ik = in + (size_t)k * nw;
         const uint64_t *ok = out + (size_t)k * nw;
         const uint64_t *uk = use + (size_t)k * nw;
@@ -504,7 +510,8 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
           while (act) {
             unsigned v = (wi << 6) + (unsigned)__builtin_ctzll(act);
             act &= act - 1ULL;
-            legal[v] &= ~busy;
+            act_blocks[v]++;
+            if (busy) legal[v] &= ~busy;
           }
         }
       }
@@ -512,8 +519,10 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
     for (;;) {
       int best = -1;
       for (unsigned v = 0; v < f->nvars; v++) {
-        if (!(updated[v >> 6] & (UINT64_C(1) << (v & 63u))) ||
-            !(legal[v] & ~picked) || reads[v] < 2 ||
+        uint64_t bit = UINT64_C(1) << (v & 63u);
+        if (!(updated[v >> 6] & bit) || (in[v >> 6] & bit) ||
+            !(legal[v] & ~picked) ||
+            (reads[v] < 2 && !(reads[v] == 1 && act_blocks[v] <= 4)) ||
             a->var_slot[v] < 0 || air_is_xmm_type(f->vars[v].type))
           continue;
         if (best < 0 || score[v] > score[best]) best = (int)v;
@@ -527,7 +536,7 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
     if (picked) x64_compact_scalar_slots(f, a);
   }
   free(use); free(def); free(in); free(out);
-  free(diff); free(legal); free(score); free(reads);
+  free(diff); free(legal); free(score); free(reads); free(act_blocks);
   return picked;
 }
 

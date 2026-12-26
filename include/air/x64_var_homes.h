@@ -59,7 +59,9 @@ static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X6
                                 int *label_proof) {
   enum { MAX_VARS=2048, MAX_BLOCKS=8192, MAX_SWEEPS=128, MAX_WORD_OPS=32*1024*1024 };
   unsigned n = f->nvars, nb = f->nb, w = (n+63u)/64u;
-  if (AIR_X64_WIN64 || !f->is_aot || !n || n > MAX_VARS || !nb || nb > MAX_BLOCKS ||
+  if (AIR_X64_WIN64 ||
+      (!f->is_aot && !(f->x64_opt_flags & (AIR_X64_OPT_VAR_HOME_REUSE | AIR_X64_OPT_GLOBAL_REGALLOC))) ||
+      !n || n > MAX_VARS || !nb || nb > MAX_BLOCKS ||
       f->nv > 262144u || f->nswitch_cases > 65536u || f->npins || f->has_setjmp ||
       f->x64_gnu_setjmp || f->is_vararg || l->abi.explicit_profile ||
       l->opaque_asm || !a->saved_gprs || (!f->skip_verify && !air_valid(f))) return;
@@ -95,9 +97,26 @@ static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X6
     if ((unsigned)a->var_reg[v]<16 && !air_is_xmm_type(f->vars[v].type))
       occ[a->var_reg[v]][v/64] |= UINT64_C(1)<<(v%64);
   }
+  int *ldiff = NULL;
+  if (!f->block_counts) {
+    ldiff = calloc((size_t)nb + 1u, sizeof *ldiff);
+    if (ldiff) {
+      for (unsigned k = 0; k < nb; k++) {
+        const AirBlock *b = &f->block[k];
+        if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
+          ldiff[b->target]++;
+          ldiff[k + 1u]--;
+        }
+      }
+    }
+  }
+  int ldepth = 0;
   for (unsigned k=0;k<nb;k++) {
     size_t off=(size_t)k*w;
     const AirBlock *b=&f->block[k];
+    if (ldiff) ldepth += ldiff[k];
+    unsigned d = ldepth > 0 ? (ldepth > 4 ? 4u : (unsigned)ldepth) : 0u;
+    uint64_t bw = f->block_counts ? (uint64_t)f->block_counts[k] : (UINT64_C(1) << (d * 3u));
 
     for (unsigned i=b->start;i<b->end;i++) {
       const AirValue *v=&f->v[i];
@@ -110,11 +129,12 @@ static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X6
           air_is_xmm_type(f->vars[v->imm].type)) continue;
       unsigned x=(unsigned)v->imm,j=x/64;
       uint64_t bit=UINT64_C(1)<<(x%64);
-      ord[x].score+=f->block_counts ? f->block_counts[k] : 1u;
+      ord[x].score += bw;
       if (v->op==AIR_VSET) def[off+j]|=bit;
       else { use[off+j]|=bit&~def[off+j]; read[x]=1; }
     }
   }
+  free(ldiff);
   if(ind&&!certified)memset(targets,1,nb);
   for(unsigned k=0;k<nb;k++)nt+=targets[k];
   if(ind&&!nt) { memset(targets,1,nb); nt=nb; } /* Missing target provenance. */
@@ -164,7 +184,8 @@ static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X6
   unsigned reused=0;
   for(unsigned idx=0;idx<n;idx++) {
     unsigned v=ord[idx].id;
-    if(a->var_reg[v]>=0 || !read[v] || !ord[idx].score)continue;
+    if(a->var_reg[v]>=0 || !read[v] || !ord[idx].score ||
+       (in[v/64] & (UINT64_C(1)<<(v%64))))continue;
     unsigned legal=0;
     for(unsigned m=pal;m;m&=m-1) {
       unsigned r=(unsigned)__builtin_ctz(m), j=0;

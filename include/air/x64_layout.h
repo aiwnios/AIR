@@ -629,25 +629,23 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
                              const X64Layout *l, unsigned incoming,
                              int *homes, unsigned *used_out, unsigned *reserved_out) {
   int small_switch = air_small_switch_leaf(f);
+  int loop = 0;
   if (!small_switch) {
     const int small = f->nb <= AIR_COPY_BLOCKS && f->nv <= AIR_COPY_VALUES;
-    /* In bounded acyclic SysV leaves, several returns can run before most
-       locals become live. Keep eligible values in caller-owned registers so
-       these paths need fewer callee-save pushes/pops. Leave the existing
-       three-register allowance for block-local computations intact. */
+    /* In bounded acyclic SysV leaves, keep eligible values in caller-owned
+       registers so call-free leaves stay frameless without callee-save traffic. */
     const int early = !AIR_X64_WIN64 && !f->has_setjmp &&
                       f->nb <= 48 && f->nv <= 512;
     if ((!small && !early) || f->nvars > AIR_COPY_SLOTS ||
         f->ncalls || f->nasms || f->npins || f->nswitches || f->bc_fail_fn || f->is_vararg)
       return 0;
-    int loop = 0;
     unsigned returns = 0;
     for (unsigned k = 0; k < f->nb; k++) {
       const AirBlock *b = &f->block[k];
       loop |= (b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k;
       returns += b->exit == AIR_RET;
     }
-    if (loop ? !small : (!early || returns < 3)) return 0;
+    if (loop ? !small : (!early || (returns < 2 && f->nb >= 4))) return 0;
   }
   if (!f->nvars || f->ret_f64 || f->argc > 4 ||
       f->frame_size || f->extra_frame || f->neg_span) return 0;
@@ -728,10 +726,12 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
     for (unsigned i = 0; i < l->abi.n_ret_gprs; i++)
       spare &= ~(1u << (unsigned)l->abi.ret_gprs[i]);
   }
-  /* Leave registers for block-local computations in loops. The remaining
-     live homes can use callee-saved registers, once per function. */
+  /* Leave registers for block-local computations. Incoming arg regs stay in
+     gpr_pool after block 0, so acyclic leaves only need 1-2 extra spare regs
+     to keep >=3 caller-saved pool regs while staying frameless. */
   unsigned available = (unsigned)__builtin_popcount(spare);
-  for (unsigned k = 0; k < f->nvars && spare && (small_switch || available > 3); k++) {
+  unsigned keep = small_switch ? 0u : (loop ? 3u : (f->argc >= 2 ? 1u : 2u));
+  for (unsigned k = 0; k < f->nvars && spare && available > keep; k++) {
     if (!(used & (1u << k)) || homes[k] >= 0) continue;
     unsigned reg = (unsigned)__builtin_ctz(spare);
     homes[k] = (int)reg;
@@ -1277,34 +1277,44 @@ static inline int x64_outgoing_arg_hint(const AirFunction *f, const AirAllocatio
 /* A backward edge gives a cheap estimate of where slot traffic repeats.
  * Count only live virtual accesses. The lexical range may include cold
  * blocks, so this is a register preference, never a correctness fact. */
+/* Compute per-block loop nesting depth via a backedge difference array so
+ * innermost hot loops outweigh outer loops (1 / 8 / 64 / 512 / 4096) when no
+ * real PGO counts are attached. Only ranks already-valid AirVar candidates. */
 static int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
                                  int *weights) {
-  unsigned last_latch = f->nb;
-  for (unsigned k = f->nb; k-- > 0;) {
+  int has_back = 0;
+  int diff_stk[257];
+  int *diff = f->nb <= 256u ? diff_stk : (int *)calloc(f->nb + 1u, sizeof *diff);
+  if (!diff) return 0;
+  if (diff == diff_stk) memset(diff_stk, 0, (size_t)(f->nb + 1u) * sizeof *diff_stk);
+  for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
-      last_latch = k;
-      break;
+      has_back = 1;
+      diff[b->target]++;
+      diff[k + 1u]--;
     }
   }
-  if (!f->block_counts && last_latch == f->nb) return 0;
+  if (!f->block_counts && !has_back) {
+    if (diff != diff_stk) free(diff);
+    return 0;
+  }
   if (f->block_counts && f->x64_opt_stats) f->x64_opt_stats->pgo_loop_weighted = 1;
   memset(weights, 0, (size_t)f->nvars * sizeof *weights);
-  unsigned header = f->nb;
-  for (unsigned k = f->nb; k-- > 0;) {
-    const AirBlock *b = &f->block[k];
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k &&
-        b->target < header)
-      header = b->target;
-    uint32_t pw = f->block_counts ? f->block_counts[k] : (k >= header ? 8u : 1u);
+  int depth = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    depth += diff[k];
+    unsigned d = depth > 0 ? (depth > 4 ? 4u : (unsigned)depth) : 0u;
+    uint32_t pw = f->block_counts ? f->block_counts[k] : (1u << (d * 3u));
     int weight = pw > (uint32_t)INT_MAX ? INT_MAX : (int)pw;
+    const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
       if (a->last[i] && (v->op == AIR_VGET || v->op == AIR_VSET))
         weights[v->imm] = weights[v->imm] > INT_MAX - weight ? INT_MAX : weights[v->imm] + weight;
     }
-    if (k == header) header = f->nb;
   }
+  if (diff != diff_stk) free(diff);
   return 1;
 }
 
