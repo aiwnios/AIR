@@ -460,7 +460,173 @@ static void reject_vector_homes(void) {
   }
 }
 
+static void clobber_simd(void) {
+  __asm__ volatile("pxor %%xmm8,%%xmm8; pxor %%xmm9,%%xmm9;"
+                   "pxor %%xmm10,%%xmm10; pxor %%xmm11,%%xmm11;"
+                   "pxor %%xmm12,%%xmm12; pxor %%xmm13,%%xmm13"
+                   ::: "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13");
+}
+
+static AirValue vec(AirOp op, unsigned width, unsigned a, unsigned b, unsigned slot) {
+  return (AirValue){.op = op, .type = AIR_SVEC, .vec_bytes = width, .a = a, .b = b, .imm = slot};
+}
+
+/* The three switch arms on the backedge all need the same simultaneous
+ * swaps. Each pair has a different width, competing with a live double.
+ * The exit snapshots half the vectors before an opaque clobber and reads
+ * the other half afterwards. Verify all bytes, including untouched gaps. */
+static void vector_swaps(unsigned pairs, unsigned max_width, int call, int portable) {
+  AirValue v[256];
+  AirBlock blocks[4];
+  AirVar vars[16] = {{AIR_U64, 4}, {AIR_U64, 2}, {AIR_F64, 4}};
+  AirCrossSource source[] = {{1, 0, AIR_U64}, {2, 0, AIR_U64}, {3, 0, AIR_F64}};
+  AirSwitch sw = {0, 2, 1};
+  AirSwitchCase cases[] = {{.key = 1, .block = 1}, {.key = 2, .block = 1}};
+  /* Also exercise a genuine critical fallthrough. On the last iteration
+   * the switch goes straight to the exit, bypassing the header phis. */
+  if (portable) cases[0] = (AirSwitchCase){.key = 0, .block = 2};
+  AirCall callee = {0};
+  unsigned n = 0, count = 2 * pairs, width[12], read[12];
+  v[n++] = V(ARG, 0, 0, 0);
+  v[n++] = V(VSET, 0, 0, 0);
+  v[n++] = V(ARG, 0, 0, 1);
+  v[n++] = V(VSET, 2, 0, 1);
+  v[n++] = (AirValue){.op = AIR_ARG, .type = AIR_F64, .imm = 2};
+  v[n++] = (AirValue){.op = AIR_VSET, .type = AIR_F64, .a = 4, .imm = 2};
+  for (unsigned j = 0; j < count; ++j) {
+    unsigned w = portable ? 0 : max_width >> ((j / 2) % (max_width == 64 ? 3 : max_width / 16));
+    width[j] = w;
+    vars[3 + j] = (AirVar){AIR_SVEC, 4, w};
+    unsigned k = n;
+    v[n++] = V(IMM, 0, 0, j * 64);
+    v[n++] = V(ADD, 2, k, 0);
+    v[n++] = vec(portable ? AIR_SVEC_LOAD : AIR_V128_LOAD, w, k + 1, 0, portable ? AIR_U64 : 0);
+    v[n++] = vec(AIR_VSET, w, k + 2, 0, 3 + j);
+  }
+  blocks[0] = (AirBlock){.end = n, .exit = AIR_NEXT};
+  unsigned start = n;
+  v[n++] = V(VGET, 0, 0, 0);
+  blocks[1] = (AirBlock){.start = start, .end = n, .exit = AIR_JNZ, .result = start, .target = 3};
+  start = n;
+  v[n++] = V(VGET, 0, 0, 1);
+  for (unsigned j = 0; j < count; ++j) {
+    if (call && j == pairs) {
+      unsigned addr = n;
+      v[n++] = V(IMM, 0, 0, (uintptr_t)clobber_simd);
+      v[n++] = V(CALL, addr, 0, 0);
+    }
+    read[j] = n;
+    v[n++] = vec(AIR_VGET, width[j], 0, 0, 3 + j);
+  }
+  for (unsigned j = 0; j < count; ++j) {
+    unsigned k = n;
+    v[n++] = V(IMM, 0, 0, j * 64);
+    v[n++] = V(ADD, start, k, 0);
+    v[n++] = vec(portable ? AIR_SVEC_STORE : AIR_V128_STORE, width[j], k + 1, read[j],
+                 portable ? AIR_U64 : 0);
+  }
+  v[n++] = (AirValue){.op = AIR_VGET, .type = AIR_F64, .imm = 2};
+  blocks[2] = (AirBlock){.start = start, .end = n, .exit = AIR_RET, .result = n - 1};
+  start = n;
+  for (unsigned j = 0; j < count; ++j)
+    v[n++] = vec(AIR_VGET, width[j], 0, 0, 3 + j);
+  for (unsigned j = 0; j < count; ++j)
+    v[n++] = vec(AIR_VSET, width[j], start + (j ^ 1), 0, 3 + j);
+  unsigned k = n;
+  v[n++] = (AirValue){.op = AIR_VGET, .type = AIR_F64, .imm = 2};
+  v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_F64, .imm = UINT64_C(0x3ff0000000000000)};
+  v[n++] = (AirValue){.op = AIR_FADD, .type = AIR_F64, .a = k, .b = k + 1};
+  v[n++] = (AirValue){.op = AIR_VSET, .type = AIR_F64, .a = k + 2, .imm = 2};
+  v[n++] = V(VGET, 0, 0, 0);
+  v[n++] = V(IMM, 0, 0, 1);
+  v[n++] = V(SUB, k + 4, k + 5, 0);
+  v[n++] = V(VSET, k + 6, 0, 0);
+  blocks[3] = (AirBlock){.start = start, .end = n, .exit = AIR_SWITCH, .result = k + 6};
+  AirFunction f = {.v = v, .nv = n, .block = blocks, .nb = 4, .vars = vars, .nvars = 3 + count,
+                   .is_aot = 1, .argc = 3, .param_f64 = (uint8_t[]){0, 0, 1}, .ret_f64 = 1,
+                   .switches = &sw, .nswitches = 1, .switch_cases = cases, .nswitch_cases = 2,
+                   .calls = &callee, .ncalls = call, .use_avx = max_width > 16,
+                   .target_features = (max_width >= 32 ? AIR_FEATURE_AVX2 : 0) |
+                                      (max_width == 64 ? AIR_FEATURE_AVX512F : 0)};
+  assert(air_valid(&f));
+  AirCrossRequest r = {.source = source, .count = 3, .allocate = 1};
+  AirMachineCode mc = {0};
+  assert(air_compile_cross_simd(&f, &mc, NULL, NULL, &r));
+  assert(r.allocated && r.phis >= count && r.splits >= (portable ? 2 : 3) &&
+         r.copies >= (portable ? 2 : 3) * pairs);
+  if (count > 6 || call) assert(r.stack);
+  else assert(!r.stack);
+  void *page = mmap(NULL, mc.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(page != MAP_FAILED);
+  memcpy(page, mc.bytes, mc.size);
+  assert(!mprotect(page, mc.size, PROT_READ | PROT_EXEC));
+  double (*fn)(uint64_t, unsigned char *, double) = page;
+  for (unsigned it = 0; it < 24; ++it) {
+    unsigned char data[769], expected[769];
+    for (unsigned i = 0; i < sizeof data; ++i)
+      data[i] = expected[i] = (i * 13 + (i >> 5) + it) & 255;
+    if (it & 1)
+      for (unsigned j = 0; j < count; ++j)
+        memcpy(expected + 1 + j * 64, data + 1 + (j ^ 1) * 64, portable ? max_width : width[j]);
+    assert(fn(it, data + 1, 0.25) == it + 0.25);
+    assert(!memcmp(data, expected, sizeof data));
+  }
+  assert(!munmap(page, mc.size));
+  air_machine_code_dispose(&mc);
+}
+
+static void vector_fallback(void) {
+  AirValue v[] = {V(ARG, 0, 0, 0), vec(AIR_V128_LOAD, 16, 0, 0, 0),
+                  vec(AIR_VSET, 16, 1, 0, 0), V(ARG, 0, 0, 0),
+                  vec(AIR_VGET, 16, 0, 0, 0), V(IMM, 0, 0, 16), V(ADD, 3, 5, 0),
+                  vec(AIR_V128_STORE, 16, 6, 4, 0), V(IMM, 0, 0, 0)};
+  AirBlock b[] = {{.end = 3, .exit = AIR_NEXT},
+                  {.start = 3, .end = 9, .exit = AIR_RET, .result = 8}};
+  AirVar slot = {AIR_SVEC, 2, 16};
+  AirFunction input = {.v = v, .nv = 9, .block = b, .nb = 2, .vars = &slot, .nvars = 1,
+                       .is_aot = 1, .argc = 1, .param_f64 = (uint8_t[]){0}};
+  AirCrossRequest r = {.allocate = 1};
+  AirMachineCode ref = {0}, out = {0};
+  AirFunction f;
+  assert(air_function_clone(&input, &f));
+  assert(air_compile_cross(&f, &ref, NULL, NULL, &r) && !r.applied);
+  air_function_free(&f);
+  /* Fail after scheduling, then after lowering at the hole index. */
+  size_t words[] = {input.nv + 1 + 2 * input.nb, 2 * input.nv};
+  for (unsigned i = 0; i < 2; ++i) {
+    assert(air_function_clone(&input, &f));
+    fail_words = words[i];
+    assert(air_compile_cross_simd(&f, &out, NULL, NULL, &r));
+    assert(!fail_words && !r.applied && !r.allocated && !r.ranges);
+    assert(out.size == ref.size && !memcmp(out.bytes, ref.bytes, out.size));
+    air_machine_code_dispose(&out);
+    air_function_free(&f);
+  }
+  air_machine_code_dispose(&ref);
+  AirCross x = {0};
+  slot.vec_bytes = 32;
+  assert(!air_cross_build_mode(&x, &input, &r, 1));
+  air_cross_free(&x);
+  for (unsigned w = 16; w <= 64; w *= 2) {
+    slot.vec_bytes = v[1].vec_bytes = v[2].vec_bytes = v[4].vec_bytes = v[7].vec_bytes = w;
+    input.x64_no_sse = w == 16;
+    assert(!air_cross_build_mode(&x, &input, &r, 1));
+    air_cross_free(&x);
+    assert(!air_compile_cross_simd(&input, &out, NULL, NULL, &r));
+    assert(!out.bytes && !r.applied);
+  }
+}
+
 int main(void) {
+  for (unsigned w = 16; w <= 64; w *= 2) {
+    if (w == 32 && !__builtin_cpu_supports("avx2")) continue;
+    if (w == 64 && !__builtin_cpu_supports("avx512f")) continue;
+    vector_swaps(1, w, 0, 0);
+    vector_swaps(5, w, 0, 0);
+    vector_swaps(5, w, 1, 0);
+    vector_swaps(1, w, 0, 1);
+  }
+  vector_fallback();
   reject_vector_homes();
   frame_result_footprints();
   frame_result_hole();

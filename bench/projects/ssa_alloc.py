@@ -14,18 +14,28 @@ from run import CASES, PROJECTS, WORK, matches, positive, project_specs, sha256,
 from wide_flow import workload
 
 
-def build(path, cc, mode, level, spec, trace=False):
+def build(path, cc, mode, level, spec, trace=False, simd_march=None, support=()):
     define, inc, files, extra = spec
     env = {k: v for k, v in os.environ.items() if not k.startswith('AIR_')}
     report = path / 'report'
-    flags = ['-std=gnu11', level, '-D_GNU_SOURCE', '-I' + str(inc), *extra]
+    flags = ['-std=gnu11', level, '-D_GNU_SOURCE', '-I' + str(inc)]
     if mode == 'gcc':
+        # GCC's system headers require its real compiler version.
+        flags.extend(flag for flag in extra if flag != '-U__GNUC__')
         flags.append('-ffp-contract=off')
     else:
+        flags.extend(extra)
         env['AIR_OPT_REPORT'] = str(report)
         flags.extend(['--air-dom-gvn', '--air-simple-pre', '--air-licm'])
+        if simd_march:
+            flags.append('-march=' + simd_march)
+            env['AIR_CROSS_SSA_SIMD'] = '1' if mode == 'native' else '0'
+            if mode == 'scalar':
+                mode = 'prior'
         if trace and mode == 'native':
             env['AIR_CROSS_SSA_TRACE'] = '1'
+            if simd_march:
+                env['AIR_CV_TRACE'] = '1'
         if mode in ('legacy', 'cross', 'native', 'prior'):
             env['AIR_CROSS_SSA'] = '1'
         if mode in ('off', 'legacy', 'native', 'prior'):
@@ -51,8 +61,11 @@ def build(path, cc, mode, level, spec, trace=False):
         peak = max(peak, int(rss.read_text().strip()))
         objs.append(obj)
     exe = path / 'exe'
-    subprocess.run(['gcc', '-no-pie', *objs, '-lm', '-ldl', '-lpthread', '-o', exe], check=True)
+    subprocess.run(['gcc', '-no-pie', *objs, *support, '-lm', '-ldl', '-lpthread', '-o', exe], check=True)
     size = int(subprocess.check_output(['size', exe]).splitlines()[1].split()[0])
+    if simd_march:
+        sections = subprocess.check_output(['size', '-A', exe]).splitlines()
+        size = next(int(row.split()[1]) for row in sections if row.startswith(b'.text '))
     spills = frames = 0
     if mode != 'gcc':
         spills = sum(json.loads(line)['spills'] for line in report.read_text().splitlines())
@@ -80,27 +93,56 @@ def main():
     parser.add_argument('--runs', type=positive, default=2)
     parser.add_argument('--before', action='store_true', help='pre-change baseline with A/A')
     parser.add_argument('--trace', action='store_true', help='diagnostic native trace on stderr')
-    parser.add_argument('--project', action='append', choices=(*PROJECTS, 'tcc'))
+    parser.add_argument('--project', action='append', choices=(*PROJECTS, 'tcc', 'stbtt', 'libdeflate'))
+    parser.add_argument('--simd-march', help='compare scalar allocator with SIMD at this -march; report linked .text')
+    parser.add_argument('--simd-previous', type=Path, help='add previous SIMD compiler and repeat it for A/A')
     args = parser.parse_args()
+    if not args.simd_march and (args.simd_previous or set(args.project or ()) & {'libdeflate', 'stbtt'}):
+        parser.error('the reduction workloads and --simd-previous require --simd-march')
+    if args.simd_march:
+        if args.before or args.previous:
+            parser.error('--simd-march uses --baseline as the scalar allocator control')
+        args.previous = args.baseline
     os.sched_setaffinity(0, {args.cpu})
     root = args.source_root.resolve()
     projects = args.project or ['sqlite', 'lua', 'tcc', *PROJECTS[:-2]]
     specs = project_specs(root, projects)
-    files, flags, targs = workload(root, 'tcc')
-    specs['tcc'] = (None, root / 'tcc', files, flags[1:])
-    work = dict(WORK, tcc=('tcc', targs))
+    work = dict(WORK, libdeflate=('libdeflate', ['48']), stbtt=('stbtt', ['256']))
+    if 'tcc' in projects:
+        files, flags, targs = workload(root, 'tcc')
+        specs['tcc'] = (None, root / 'tcc', files, flags[1:])
+        work['tcc'] = ('tcc', targs)
+    lib = root / 'libdeflate'
+    # Compile generic C matchfinders in every arm. AIRcc cannot use GCC's
+    # intrinsic headers or claim the GCC version required by libdeflate.
+    specs['libdeflate'] = (None, lib, [lib / 'lib/deflate_compress.c', lib / 'lib/utils.c'],
+                           ['-U__AVX2__', '-U__SSE2__', '-U__GNUC__'])
+    specs['stbtt'] = (None, root / 'stb', [CASES / 'stbtt_impl.c'], [])
     writer = csv.writer(sys.stdout, lineterminator='\n')
     writer.writerow(['workload', 'level', 'round', 'mode', 'cpu_ms', 'wall_ms', 'rss_kib',
                      'text', 'spills', 'frames', 'objects', 'output', 'run', 'runtime_ms', 'oracle'])
     modes = ['base', 'off', 'cross'] + ([] if args.before else ['legacy', 'native', 'default'])
     if args.previous:
         modes.append('prior')
+    if args.simd_march:
+        modes = ['prior', 'scalar', 'native']
+        if args.simd_previous:
+            modes.append('prev')
+    control = 'prev' if args.simd_previous else 'prior' if args.previous else 'cross'
     for project in projects:
-        source_pin(root / project, project)
+        repo = 'stb' if project == 'stbtt' else project
+        source_pin(root / repo, repo)
         print(project, file=sys.stderr, flush=True)
         for level in ('-O2', '-O3'):
             with tempfile.TemporaryDirectory() as tmp:
-                oracle, _ = build(Path(tmp), 'gcc', 'gcc', level, specs[project])
+                support = []
+                if project in ('libdeflate', 'stbtt'):
+                    # Keep the identical driver outside all timed library builds.
+                    driver = Path(tmp) / 'driver.o'
+                    subprocess.run(['gcc', '-O2', '-I' + str(specs[project][1]), '-DB_' + project.upper(),
+                                    '-c', CASES / 'ssa_reductions.c', '-o', driver], check=True)
+                    support = [driver] + (['-lz'] if project == 'libdeflate' else [])
+                oracle, _ = build(Path(tmp), 'gcc', 'gcc', level, specs[project], support=support)
                 for i in range(args.rounds):
                     arms = {}
                     first = i % len(modes)
@@ -110,8 +152,14 @@ def main():
                         cc = args.baseline if mode in ('base', 'cross') else args.candidate
                         if mode == 'prior':
                             cc = args.previous
-                        arms[mode] = build(path, cc.resolve(), mode, level, specs[project], args.trace)
-                    for left, right in [('base', 'off'), ('base', 'default'), ('cross', 'legacy')]:
+                        if mode == 'prev':
+                            cc = args.simd_previous
+                        policy = 'native' if mode == 'prev' else mode
+                        if args.trace and policy == 'native':
+                            print(project, level, i, mode, file=sys.stderr, flush=True)
+                        arms[mode] = build(path, cc.resolve(), policy, level, specs[project],
+                                           args.trace, args.simd_march, support)
+                    for left, right in [('base', 'off'), ('base', 'default'), ('cross', 'legacy'), ('prior', 'scalar')]:
                         if right in arms and arms[left][1][-1] != arms[right][1][-1]:
                             raise RuntimeError(f'{project} {level} {right} object mismatch')
                     for name, (pr, argv) in work.items():
@@ -128,7 +176,7 @@ def main():
                             if (j + i) % 2:
                                 order.reverse()
                             for arm in order:
-                                exe, metrics = arms[arm if arm != 'aa' else ('prior' if args.previous else 'cross')]
+                                exe, metrics = arms[control if arm == 'aa' else arm]
                                 out, ms = execute(exe, argv, pr)
                                 if expected is None:
                                     expected = out

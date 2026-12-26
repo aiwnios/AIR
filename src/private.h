@@ -19,7 +19,7 @@ typedef struct {
 int air_compile_wasm_linked(const AirWasmLinkedFunction *funcs, unsigned count,
                             AirMachineCode *out);
 
-int air_compile_x64_sysv_cross(AirFunction *, AirMachineCode *, AirRelocs *, AirCompileError *, AirCrossRequest *);
+int air_compile_x64_sysv_cross(AirFunction *, AirMachineCode *, AirRelocs *, AirCompileError *, AirCrossRequest *, int);
 int air_compile_x64_sysv(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 int air_compile_x64_win64(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);

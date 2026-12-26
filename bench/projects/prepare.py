@@ -18,7 +18,7 @@ def command(args, cwd=None):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source-root", type=Path, required=True)
-    p.add_argument("--project", choices=PROJECTS, action="append", help="repeat to select, default all projects")
+    p.add_argument("--project", choices=(*PROJECTS, "libdeflate"), action="append", help="repeat to select, default all projects")
     p.add_argument("--with-tcc", action="store_true", help="also prepare pinned TinyCC comparator")
     p.add_argument("--verify-only", action="store_true", help="check existing pins without cloning or modifying")
     p.add_argument("--build-support", action="store_true", help="generate SQLite amalgamation and/or build TinyCC")

@@ -19,5 +19,9 @@ typedef struct {
   unsigned hole_local, hole_segments, hole_frames, hole_vars;
 } AirCrossRequest;
 
+/* Private SysV experiment. A NULL request retains the normal small-function
+ * pipeline on rollback, otherwise retry the original scalar request. */
+int air_compile_cross_simd(AirFunction *, AirMachineCode *, AirRelocs *,
+                           AirCompileError *, AirCrossRequest *);
 int air_compile_cross(AirFunction *, AirMachineCode *, AirRelocs *,
                       AirCompileError *, AirCrossRequest *);

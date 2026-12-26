@@ -9,3 +9,4 @@ tcc	3d75aa81765c1231b00a54249e3febb3619f0fb0	https://github.com/TinyCC/tinycc
 xxhash	e626a72bc2321cd320e953a0ccf1584cad60f363	https://github.com/Cyan4973/xxHash
 zlib	51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf	https://github.com/madler/zlib
 cjson	c859b25da02955fef659d658b8f324b5cde87be3	https://github.com/DaveGamble/cJSON
+libdeflate	78051988f96dc8d8916310d8b24021f01bd9e102	https://github.com/ebiggers/libdeflate
