@@ -3260,6 +3260,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->features_valid&&
          (s.target==CIR_TARGET_X86_64||s.target==CIR_TARGET_AARCH64)) {
         AirFeatures features=native_features;
+        if(s.src->ms_abi||m->lto||verify_placement)
+          air_features_set(&features,AIR_OPT_FEATURE_X64_SCALAR_FP_MEM,0);
         if((void_request||narrow_request)&&!s.src->ms_abi&&!s.src->variadic&&!s.src->weak){
           bool scalar=s.src->result.kind==CIR_VOID||s.src->result.kind==CIR_PTR||
                       (s.src->result.kind==CIR_INT&&s.src->result.bits<=64);

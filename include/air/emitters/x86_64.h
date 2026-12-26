@@ -763,6 +763,25 @@ static inline void x64_scalar_store_scaled_disp(X64Stream *s, unsigned base, uns
   }
   x64_mem_scaled_disp(s, src, base, idx, scale, disp);
 }
+static inline void x64_scalar_op_mem(X64Stream *s, unsigned op, unsigned dst, unsigned lhs,
+                                     unsigned base, int index, unsigned scale,
+                                     int32_t disp, int single) {
+  unsigned idx = index < 0 ? 0u : (unsigned)index;
+  if (dst >= 16 || lhs >= 16 || base >= 16 || idx >= 16 || idx == 4 || scale > 3) {
+    s->failed = 1; return;
+  }
+  if (s->use_vex_sse) {
+    x64_vex128_sib_w(s, dst, lhs, base, idx, single ? 2u : 3u, 1, 0);
+  } else {
+    x64_movapd(s, dst, lhs);
+    x64_put(s, single ? 0xf3 : 0xf2, 1);
+    x64_put_rex_opt(s, 0, dst, idx, base);
+    x64_put(s, 0x0f, 1);
+  }
+  x64_put(s, op, 1);
+  if (index < 0) x64_mem_disp(s, dst, base, disp);
+  else x64_mem_scaled_disp(s, dst, base, idx, scale, disp);
+}
 static inline void x64_scalar_op(X64Stream *s, unsigned op, unsigned dst, unsigned src, int single) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
   if (s->use_vex_sse) {

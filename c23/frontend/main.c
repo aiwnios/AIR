@@ -196,6 +196,7 @@ int main(int argc,char **argv) {
   int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_edge_transfers=-1,regional_split=-1;
   bool dominated_facts=false,loop_cache=false,loop_forward=false,sched_hazard_cert=true;
   bool icache_tuning=false;
+  bool x64_scalar_fp_mem=false;
   bool x64_void_return=true,x64_narrow_store_load=true,x64_bucket_layout=false;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   int air_cfg_cleanup=-1; /* Tier default; explicit on/off overrides the final -O. */
@@ -1133,6 +1134,10 @@ int main(int argc,char **argv) {
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_ICACHE_TUNING,
       native_cross_x64&&icache_tuning);
     cir_options.x64_void_return=aggressive&&native_cross_x64&&!explicit_mabi&&x64_void_return;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_X64_SCALAR_FP_MEM,
+      x64_scalar_fp_mem&&native_cross_x64&&opt_tier==3&&cir_options.global_regalloc&&
+      !explicit_mabi&&!kernel&&!cir_options.no_sse&&!debug&&!cir_options.async_unwind&&
+      !cir_options.pgo_gen_path&&!cir_options.pgo_use_path);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_NARROW_STORE_LOAD,
         aggressive&&native_cross_x64&&!explicit_mabi&&x64_narrow_store_load);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SSA,

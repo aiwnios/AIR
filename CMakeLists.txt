@@ -240,6 +240,10 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_global_arg_remat.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_global_arg_remat PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_scalar_fp_mem COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_scalar_fp_mem.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_scalar_fp_mem PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_driver_flags COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/driver_flags.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_driver_flags PROPERTIES SKIP_RETURN_CODE 77)

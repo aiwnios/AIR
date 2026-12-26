@@ -42,6 +42,8 @@ typedef enum {
   AIR_OPT_FEATURE_X64_BUCKET_LAYOUT,
   /* IDs 31..33 reserved for independent frontend and CFG experiments. */
   AIR_OPT_FEATURE_DOMINATED_FACTS = 34,
+  /* IDs 35..36 reserved for separate x64 conversion and load selectors. */
+  AIR_OPT_FEATURE_X64_SCALAR_FP_MEM = 37,
   AIR_OPT_FEATURE_COUNT
 } AirOptFeatureId;
 enum { AIR_OPT_FEATURE_WORDS = (AIR_OPT_FEATURE_COUNT + 63) / 64 };
