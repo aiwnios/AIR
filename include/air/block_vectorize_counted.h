@@ -4789,7 +4789,8 @@ static int air_vp_resident_ok(const AirVpPlan *p) {
     if (r->kind == AIR_VPR_REDUCE) {
       const AirVpRed *rd = p->reds + r->dst.idx;
       if (rd->madd || rd->widen_sum || r->lhs.kind != AIR_VPO_MEM ||
-          (rd->lane != AIR_LANE_ADD && rd->lane != AIR_LANE_XOR))
+          (rd->lane == AIR_LANE_ADD ? !(rd->width == 8 || (rd->width == 4 && rd->wrap32_sum))
+                                    : rd->lane != AIR_LANE_XOR))
         return 0;
     } else if (r->kind == AIR_VPR_FILL) {
       if (r->lhs.kind != AIR_VPO_BCAST || r->dst.kind != AIR_VPO_MEM) return 0;
@@ -5558,11 +5559,6 @@ static void air_vp_emit_fold_one_scalar(AirFunction *w, const AirVpPlan *p,
                              .imm = rd->acc_slot});
 }
 
-static int air_vp_ymm_fold(const AirVpPlan *p, const AirVpRed *rd) {
-  return p->vector_bytes == 32 && rd->lane == AIR_LANE_ADD &&
-         (rd->width == 8 || (rd->width == 4 && rd->wrap32_sum));
-}
-
 static void air_vp_emit_fold(AirFunction *w, const AirVpPlan *p, int resident) {
   for (unsigned ri = 0; ri < p->nreds; ++ri) {
     const AirVpRed *rd = &p->reds[ri];
@@ -5576,23 +5572,18 @@ static void air_vp_emit_fold(AirFunction *w, const AirVpPlan *p, int resident) {
         av = air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC,
             .vec_bytes = p->vector_bytes, .a = av, .b = next, .aux = rd->lane, .imm = rd->width});
       }
-      if (air_vp_ymm_fold(p, rd)) {
-        AirType type = rd->is_signed ? AIR_I64 : AIR_U64;
-        unsigned part = air_vec_emit(w, (AirValue){.op = AIR_SVEC_REDUCE, .type = AIR_U64,
-            .a = av, .aux = AIR_LANE_ADD, .imm = rd->width == 4 ? AIR_U32 : AIR_U64});
-        unsigned seed = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = type, .imm = rd->acc_slot});
-        unsigned sum = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = seed, .b = part});
-        if (rd->wrap32_sum)
-          sum = air_vec_emit(w, (AirValue){.op = rd->is_signed ? AIR_SEXT : AIR_ZEXT,
-                                           .type = type, .a = sum, .aux = 4});
-        air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = type, .a = sum, .imm = rd->acc_slot});
-        continue;
-      }
-      unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
-          .imm = (uint64_t)(p->scratch + rd->scratch_off)});
-      air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
-          .vec_bytes = p->vector_bytes, .a = addr, .b = av});
-      air_vp_emit_fold_one_scalar(w, p, rd, 1);
+      AirType type = rd->is_signed ? AIR_I64 : AIR_U64;
+      AirType elem = rd->width == 8 ? AIR_U64 : rd->width == 4 ? AIR_U32 :
+                     rd->width == 2 ? AIR_U16 : AIR_U8;
+      unsigned part = air_vec_emit(w, (AirValue){.op = AIR_SVEC_REDUCE, .type = AIR_U64,
+          .a = av, .aux = rd->lane, .imm = elem});
+      unsigned seed = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = type, .imm = rd->acc_slot});
+      unsigned result = air_vec_emit(w, (AirValue){
+          .op = rd->lane == AIR_LANE_XOR ? AIR_XOR : AIR_ADD, .type = AIR_U64, .a = seed, .b = part});
+      if (rd->wrap32_sum)
+        result = air_vec_emit(w, (AirValue){.op = rd->is_signed ? AIR_SEXT : AIR_ZEXT,
+                                            .type = type, .a = result, .aux = 4});
+      air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = type, .a = result, .imm = rd->acc_slot});
       continue;
     }
     int aligned_mem_ops = (rd->lane == AIR_LANE_MIN_S || rd->lane == AIR_LANE_MAX_S) &&
@@ -6222,15 +6213,7 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
   if (!resident && best.nreds &&
       (best.recipes[0].src_width || (best.reds[0].wrap32_sum && best.reds[0].is_signed)))
     return 0;
-  if (resident) {
-    best.scratch_bytes = 0;
-    for (unsigned i = 0; i < best.nreds; ++i) {
-      best.reds[i].scratch_off = best.scratch_bytes;
-      if (!air_vp_ymm_fold(&best, best.reds + i))
-        best.scratch_bytes += best.vector_bytes;
-    }
-    best.scratch = -(int64_t)(f->frame_size + (int)best.scratch_bytes);
-  }
+  if (resident) best.scratch_bytes = 0;
   return air_vp_execute(f, w, &best, resident, trial);
 }
 

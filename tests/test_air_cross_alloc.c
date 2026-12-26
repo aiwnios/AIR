@@ -12,6 +12,25 @@
 #define V(OP, A, B, I)                                                                             \
   (AirValue) { .op = AIR_##OP, .type = AIR_U64, .a = A, .b = B, .imm = I }
 
+static void dispose_code(X64Stream *code, X64Holes *holes, X64Layout *layout,
+                         AirOffsets *off, AirAllocation *a) {
+  free(code->bytes);
+  free(holes->tree);
+  free(layout->arg_is_reg);
+  free(layout->arg_loc);
+  free(off->value);
+  free(off->end);
+  free(off->block);
+  free(off->blob_refs);
+  free(off->laddr_refs);
+  free(a->var_reg);
+  free(a->var_slot);
+  free(a->reg);
+  free(a->spill);
+  free(a->last);
+  air_allocation_segments_dispose(a);
+}
+
 static void check_code(AirFunction *f, AirCrossLower *l) {
   AirAllocation a = {0};
   AirOffsets off = {0};
@@ -32,21 +51,7 @@ static void check_code(AirFunction *f, AirCrossLower *l) {
   for (unsigned i = 0; i < 128; i++)
     assert(fn(i) == (i % 2 ? 73 : 31));
   assert(!munmap(page, code.len));
-  free(code.bytes);
-  free(holes.tree);
-  free(layout.arg_is_reg);
-  free(layout.arg_loc);
-  free(off.value);
-  free(off.end);
-  free(off.block);
-  free(off.blob_refs);
-  free(off.laddr_refs);
-  free(a.var_reg);
-  free(a.var_slot);
-  free(a.reg);
-  free(a.spill);
-  free(a.last);
-  air_allocation_segments_dispose(&a);
+  dispose_code(&code, &holes, &layout, &off, &a);
 }
 
 static void loop(void) {
@@ -575,6 +580,76 @@ static void vector_swaps(unsigned pairs, unsigned max_width, int call, int porta
   air_machine_code_dispose(&mc);
 }
 
+/* Exercise the specialized REDUCE directly: the public entry specializes
+ * incoming portable SVEC first. Keep the input live for a later store and
+ * force a full-width spill across a caller-saved clobber in the second arm. */
+static void vector_fold(unsigned w, AirType elem, int lane, int call) {
+  AirValue v[] = {V(ARG, 0, 0, 0), V(ARG, 0, 0, 1), vec(AIR_V128_LOAD, w, 0, 0, 0),
+                  V(IMM, 0, 0, (uintptr_t)clobber_simd), V(CALL, 3, 0, 0),
+                  V(SVEC_REDUCE, 2, 0, elem), vec(AIR_V128_STORE, w, 1, 2, 0)};
+  if (!call) v[3] = v[4] = V(NOP, 0, 0, 0);
+  v[5].aux = lane;
+  AirCall callee = {0};
+  AirBlock b = {.end = 7, .exit = AIR_RET, .result = 5};
+  AirVar slot = {AIR_SVEC, 0, w};
+  AirFunction f = {.v = v, .nv = 7, .block = &b, .nb = 1, .argc = 2,
+                   .is_aot = 1, .param_f64 = (uint8_t[]){0, 0}, .vars = &slot, .nvars = 1,
+                   .calls = &callee, .ncalls = call, .use_avx = w > 16,
+                   .target_features = w == 64 ? AIR_FEATURE_AVX512F : w == 32 ? AIR_FEATURE_AVX2 : 0};
+  assert(air_valid(&f) && air_cross_vectors(&f));
+  AirValue invalid = v[5];
+  invalid.aux = AIR_LANE_MUL;
+  assert(!x64_can_reduce(&f, &invalid));
+  invalid = v[5];
+  invalid.imm = AIR_I32;
+  assert(!x64_can_reduce(&f, &invalid));
+  invalid.imm = AIR_U8;
+  assert(x64_can_reduce(&f, &invalid) == (w < 64 && lane == AIR_LANE_XOR));
+  invalid = v[5];
+  invalid.type = AIR_F64;
+  assert(!x64_can_reduce(&f, &invalid));
+  AirFunction disabled = f;
+  disabled.target_features = 0;
+  disabled.x64_no_sse = w == 16;
+  assert(!x64_can_reduce(&disabled, &v[5]));
+  AirAllocation a = {0};
+  X64Layout l = {0};
+  AirOffsets off = {0};
+  X64Stream code = {0};
+  X64Holes holes = {.out = (unsigned[]){0}};
+  assert(air_reserve_values(&f, &a));
+  air_liveness_block(&f, &a, &b);
+  assert(x64_allocate_mode(&f, &a, &l, NULL, 0, (int[]){-1}, 1, &holes));
+  assert(x64_verify_allocation(&f, &a, &l));
+  assert(call ? a.spill[2] >= 0 : a.reg[2] >= 0);
+  assert(x64_generate_mode(&f, &a, &l, &off, &code, 0));
+  void *page = mmap(NULL, code.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(page != MAP_FAILED);
+  memcpy(page, code.bytes, code.len);
+  assert(!mprotect(page, code.len, PROT_READ | PROT_EXEC));
+  uint64_t (*fn)(const void *, void *) = page;
+  unsigned bytes = air_svec_elem_bytes(elem);
+  unsigned char data[65], copy[65];
+  unsigned state = 17;
+  for (unsigned it = 0; it <= w * 8 + 32; ++it) {
+    for (unsigned i = 0; i < w; ++i) {
+      state = state * 1664525u + 1013904223u;
+      data[1+i] = it < w * 8 ? (i == it / 8 ? 1u << (it % 8) : 0) :
+                  it == w * 8 ? 255 : state >> 24;
+    }
+    uint64_t expected = 0;
+    for (unsigned i = 0; i < w; i += bytes) {
+      uint64_t value = 0;
+      memcpy(&value, data + 1 + i, bytes);
+      expected = lane == AIR_LANE_XOR ? expected ^ value : expected + value;
+    }
+    assert(fn(data + 1, copy + 1) == expected);
+    assert(!memcmp(copy + 1, data + 1, w));
+  }
+  assert(!munmap(page, code.len));
+  dispose_code(&code, &holes, &l, &off, &a);
+}
+
 static void vector_fallback(void) {
   AirValue v[] = {V(ARG, 0, 0, 0), vec(AIR_V128_LOAD, 16, 0, 0, 0),
                   vec(AIR_VSET, 16, 1, 0, 0), V(ARG, 0, 0, 0),
@@ -621,6 +696,16 @@ int main(void) {
   for (unsigned w = 16; w <= 64; w *= 2) {
     if (w == 32 && !__builtin_cpu_supports("avx2")) continue;
     if (w == 64 && !__builtin_cpu_supports("avx512f")) continue;
+    for (int call = 0; call <= 1; ++call) {
+      vector_fold(w, AIR_U64, AIR_LANE_ADD, call);
+      vector_fold(w, AIR_U32, AIR_LANE_ADD, call);
+      vector_fold(w, AIR_U64, AIR_LANE_XOR, call);
+      vector_fold(w, AIR_U32, AIR_LANE_XOR, call);
+      if (w < 64) {
+        vector_fold(w, AIR_U16, AIR_LANE_XOR, call);
+        vector_fold(w, AIR_U8, AIR_LANE_XOR, call);
+      }
+    }
     vector_swaps(1, w, 0, 0);
     vector_swaps(5, w, 0, 0);
     vector_swaps(5, w, 1, 0);

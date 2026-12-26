@@ -59,7 +59,8 @@ feature bit, element and result types and ADD operation. Two reserved
 scratch registers combine pairs of unsigned dwords into qwords, swap
 128-bit halves, then swap qwords and transfer the low result to a GPR.
 Qword input skips the first step. No frame scratch is reserved for these
-folds. Other widths and XOR keep the previous final lane extraction.
+folds. The subsequent [register folds](air-cross-folds.md) extend this
+approach to SSE2, AVX-512F and XOR.
 
 ## Paired measurements on Chopped
 

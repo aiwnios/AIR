@@ -4,6 +4,7 @@
 #pragma once
 #include "emitters/x86_64.h"
 #include "x64_abi_profile.h"
+#include "x64_reduce.h"
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_x64_div_roles.h>
 #  include <air/rules/rewrite_target.h>
@@ -2668,6 +2669,70 @@ static inline void x64_vec_store(X64Stream *s, unsigned vb, unsigned reg,
   if (vb == 64u) x64_zmm_store(s, reg, base, disp);
   else if (vb == 32u) x64_ymm_store(s, reg, base, disp);
   else x64_movdqu_ldst(s, reg, base, disp, 1);
+}
+
+/* Fold into the two reserved SIMD temporaries. A spill reload can alias x,
+ * so read src into t first. A register-resident src may still be live. */
+static inline void x64_reduce(X64Stream *s, unsigned vb, unsigned src, unsigned dst,
+                              AirType elem, int is_xor) {
+  unsigned x = x64_xmm_tmp0, t = x64_xmm_tmp1;
+  unsigned op = is_xor ? 0xef : 0xd4; /* pxor or paddq */
+  if (!is_xor && elem == AIR_U32) {
+    /* REDUCE returns a full U64 sum. Pair zero-extended dwords before
+     * folding qwords so carries survive until the scalar consumer. */
+    if (vb == 64) {
+      x64_zmm_op_imm(s, 2, t, src, 1, 1, 1, 0x73, 32); /* vpsrlq */
+      x64_zmm_op_imm(s, 6, x, src, 1, 1, 1, 0x73, 32); /* vpsllq */
+      x64_zmm_op_imm(s, 2, x, x, 1, 1, 1, 0x73, 32);
+      x64_zmm_op(s, x, x, t, 1, 1, 1, op);
+    } else if (vb == 32) {
+      x64_ymm_op_imm(s, 2, t, src, 1, 0x73, 32);
+      x64_ymm_op_imm(s, 6, x, src, 1, 0x73, 32);
+      x64_ymm_op_imm(s, 2, x, x, 1, 0x73, 32);
+      x64_ymm_op(s, x, x, t, 1, op);
+    } else {
+      x64_pd_op_imm(s, 0x70, t, src, 0xb1); /* swap adjacent dwords */
+      x64_movapd(s, x, src);
+      x64_pshift_imm(s, 0x73, 2, t, 32);
+      x64_pshift_imm(s, 0x73, 2, x, 32);
+      x64_pd_op(s, op, x, t);
+    }
+    src = x;
+  }
+  if (vb == 64) {
+    /* AVX-512F vshufi32x4: exchange 256-bit halves, then adjacent
+     * 128-bit quarters. No DQ, VL or BW requirement. */
+    x64_zmm_op_imm(s, t, src, src, 1, 3, 0, 0x43, 0x4e);
+    x64_zmm_op(s, x, src, t, 1, 1, 1, op);
+    x64_zmm_op_imm(s, t, x, x, 1, 3, 0, 0x43, 0xb1);
+    x64_zmm_op(s, x, x, t, 1, 1, 1, op);
+    src = x;
+  } else if (vb == 32) {
+    x64_vex256_map(s, t, src, src, 1, 3);
+    x64_put(s, 0x46, 1); /* vperm2i128 */
+    x64_put(s, x64_modrm(t, src), 1);
+    x64_put(s, 0x01, 1);
+    x64_ymm_op(s, x, src, t, 1, op);
+    src = x;
+  }
+  x64_pd_op_imm(s, 0x70, t, src, 0x4e); /* swap qwords */
+  x64_pd_op(s, op, t, src);
+  unsigned width = air_svec_elem_bytes(elem);
+  if (is_xor && width < 8) {
+    x64_pd_op_imm(s, 0x70, x, t, 0xb1);
+    x64_pd_op(s, op, t, x);
+    for (unsigned step = 2; step >= width; step /= 2) {
+      if (vb == 32) {
+        x64_ymm_op_imm(s, 2, x, t, 1, 0x73, step * 8);
+      } else {
+        x64_movapd(s, x, t);
+        x64_pshift_imm(s, 0x73, 2, x, step * 8);
+      }
+      x64_pd_op(s, op, t, x);
+    }
+  }
+  x64_movq_f2i(s, dst, t, vb > 16);
+  if (is_xor && width < 8) x64_zext(s, dst, dst, width);
 }
 
 /* Home changes scheduled for one value position: saves run before reloads. */
@@ -5937,34 +6002,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_SVEC_REDUCE: {
-        /* Fixed YMM input from a typed VPlan. Leave the input live even
-         * when the scalar seed still needs it. A spill reload uses x. */
-        if (v->type != AIR_U64 || v->aux != AIR_LANE_ADD ||
-            (v->imm != AIR_U32 && v->imm != AIR_U64) ||
-            air_val_vec_bytes(f->v + v->a) != 32 || !(f->target_features & AIR_FEATURE_AVX2)) {
-          s->failed = 1;
-          break;
-        }
-        unsigned x = x64_xmm_tmp0, t = x64_xmm_tmp1;
-        unsigned src = x64_read_xmm(s, f, a, L, v->a, x);
-        if (v->imm == AIR_U32) {
-          /* Sum the two unsigned dwords in each qword without losing
-           * carries. The scalar consumer owns any final truncation. */
-          x64_ymm_op_imm(s, 2, t, src, 1, 0x73, 32); /* vpsrlq */
-          x64_ymm_op_imm(s, 6, x, src, 1, 0x73, 32); /* vpsllq */
-          x64_ymm_op_imm(s, 2, x, x, 1, 0x73, 32);
-          x64_ymm_op(s, x, x, t, 1, 0xd4);
-          src = x;
-        }
-        x64_vex256_map(s, t, src, src, 1, 3);
-        x64_put(s, 0x46, 1); /* vperm2i128, exchange halves */
-        x64_put(s, 0xc0u | ((t & 7u) << 3) | (src & 7u), 1);
-        x64_put(s, 0x01, 1);
-        x64_ymm_op(s, x, src, t, 1, 0xd4);
-        x64_ymm_op_imm(s, t, 0, x, 1, 0x70, 0x4e); /* swap qwords */
-        x64_ymm_op(s, x, x, t, 1, 0xd4);
+        if (!x64_can_reduce(f, v)) { s->failed = 1; break; }
+        unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-        x64_movq_f2i(s, dst, x, 1);
+        x64_reduce(s, f->v[v->a].vec_bytes, src, dst, (AirType)v->imm, v->aux == AIR_LANE_XOR);
         x64_store_result_gpr(s, a, L, i, dst);
         break;
       }
