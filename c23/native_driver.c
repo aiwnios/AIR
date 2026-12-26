@@ -1510,6 +1510,7 @@ static void help(void) {
          "  --[no-]air-c-dispatch-homes              Promote hot private switch locals across calls (opt-in)\n"
          "  --[no-]air-var-home-reuse                Reuse disjoint integer variable homes (opt-in)\n"
          "  --[no-]air-loop-cache                    Private loop scalar cache (explicit opt-in)\n"
+         "  --[no-]air-dominated-facts              Reuse guarded values in small x64 AOT leaves (opt-in)\n"
          "  --air-x64-icache-align=N / --air-x64-icache-pad=N  Tune active x64 I-cache layout (default 64/0)\n"
          "  --[no-]air-c-sroa-snapshot               Elide short private copy temporaries (x64 O2+, opt-in)\n"
          "  --[no-]air-c-sroa-copy-out               Split private struct copy-outs (x64 O2+, opt-in)\n"

@@ -80,6 +80,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("cross-direct-exports", cir_options.cross_direct_exports, false) \
   X("cross-edge-transfers", cross_edge_transfers, 0) \
   X("loop-cache", loop_cache, false) \
+  X("dominated-facts", dominated_facts, false) \
   X("loop-forward", loop_forward, false) \
   X("x64-void-return", x64_void_return, false) \
   X("x64-narrow-store-load", x64_narrow_store_load, false) \

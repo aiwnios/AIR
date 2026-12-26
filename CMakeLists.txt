@@ -251,6 +251,10 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/loop_cache.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_loop_cache PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_dominated_facts COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/dominated_facts.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_dominated_facts PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_x64_scalar_sinks COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_scalar_sinks.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_x64_scalar_sinks PROPERTIES SKIP_RETURN_CODE 77)
@@ -1347,6 +1351,9 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_loop_cache tests/test_air_loop_cache.c)
   target_link_libraries(test_air_loop_cache PRIVATE AIR::air)
   add_test(NAME air_loop_cache COMMAND test_air_loop_cache)
+  add_executable(test_air_dominated_facts tests/test_air_dominated_facts.c)
+  target_link_libraries(test_air_dominated_facts PRIVATE AIR::air)
+  add_test(NAME air_dominated_facts COMMAND test_air_dominated_facts)
   add_executable(test_air_loop_forward tests/test_air_loop_forward.c)
   target_link_libraries(test_air_loop_forward PRIVATE AIR::air)
   add_test(NAME air_loop_forward COMMAND test_air_loop_forward)

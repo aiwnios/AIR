@@ -881,6 +881,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_dominated_facts_test",
+    size = "small",
+    srcs = ["tests/test_air_dominated_facts.c"],
+    deps = [":air"],
+)
+
+cc_test(
     name = "air_loop_forward_test",
     size = "small",
     srcs = ["tests/test_air_loop_forward.c"],
@@ -1431,6 +1438,7 @@ cc_test(
     )
     for name, args in [
         ("loop_cache", ["$(rootpath :aircc)", "gcc"]),
+        ("dominated_facts", ["$(rootpath :aircc)", "gcc"]),
         ("x64_scalar_sinks", ["$(rootpath :aircc)", "gcc"]),
         ("loop_forward", ["$(rootpath :aircc)", "gcc"]),
         ("unroll_jam", ["$(rootpath :aircc)", "gcc"]),

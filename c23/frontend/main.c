@@ -194,7 +194,7 @@ int main(int argc,char **argv) {
   bool inner_mem2reg=false;
   bool graph_labels=false;
   int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_edge_transfers=-1,regional_split=-1;
-  bool loop_cache=false,loop_forward=false,sched_hazard_cert=true;
+  bool dominated_facts=false,loop_cache=false,loop_forward=false,sched_hazard_cert=true;
   bool icache_tuning=false;
   bool x64_void_return=true,x64_narrow_store_load=true,x64_bucket_layout=false;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
@@ -1164,6 +1164,7 @@ int main(int argc,char **argv) {
    * The certificate veto applies also to RV64 and other RISC producers,
    * independently of the cross-SSA feature-record attestation above. */
   air_features_set(&cir_options.features,AIR_OPT_FEATURE_LOOP_CACHE,loop_cache);
+  air_features_set(&cir_options.features,AIR_OPT_FEATURE_DOMINATED_FACTS,dominated_facts);
   air_features_set(&cir_options.features,AIR_OPT_FEATURE_LOOP_FORWARD,loop_forward);
   air_features_set(&cir_options.features,AIR_OPT_FEATURE_NO_SCHED_HAZARD_CERT,!sched_hazard_cert);
   /* A custom RISC profile may move arguments or saved registers into the

@@ -94,6 +94,9 @@ change versus independent main's original parent-admission defaults.
   single ordinary in-place update with disjoint row spans. The two
   counters must each run 2–64 iterations. The original loop remains the
   fallback if the proof, private copy, verification, or code generation fails.
+* [Dominated facts](dominated-facts.md) requires both `-O3-aggressive` and
+  `--air-dominated-facts` on x86-64 SysV. The explicit veto is
+  `--no-air-dominated-facts`.
 * `--air-loop-cache` stays explicitly experimental, **not** part of the
   aggressive tier; `--no-air-loop-cache` disables it. The conservative alias guard in c7be8db does not prove
   the complete planner profitable or ready for automatic admission.
