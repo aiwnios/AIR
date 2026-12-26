@@ -1167,6 +1167,68 @@ static void tier_slp_function(AirTierEntry *te, AirFunction *f,
   stats->slp_widenings += te->host.slp_fn(te->host.ctx, f, &caps, cert);
 }
 
+static void *tier_wait_initial_body(AirTierEntry *te) {
+  for (;;) {
+    int st = __atomic_load_n(&te->state, __ATOMIC_ACQUIRE);
+    if (st == AIR_TIER_STATE_T1) {
+      void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
+      if (t1) return t1;
+    }
+    if (st == AIR_TIER_STATE_T2 || st == AIR_TIER_STATE_T3) {
+      void *tgt = __atomic_load_n(&te->target, __ATOMIC_ACQUIRE);
+      if (tgt) return tgt;
+    }
+    if (st == AIR_TIER_STATE_COMPILING_T2) {
+      void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
+      if (t1) return t1;
+    }
+    if (st == AIR_TIER_STATE_COMPILING_T3) {
+      void *t2 = __atomic_load_n(&te->tier2_code, __ATOMIC_ACQUIRE);
+      if (t2) return t2;
+    }
+    void *t0 = __atomic_load_n(&te->tier0_code, __ATOMIC_ACQUIRE);
+    if (t0) return t0;
+#if defined(__x86_64__) || defined(_M_X64)
+    __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#endif
+  }
+}
+
+/* Lazy Tier-0 fallback only used when a skip_t0 entry fails its initial
+ * Tier-1/Tier-2 compile, keeping te->handles[0] (the entry stub) intact. */
+static void *tier_compile_t0_fallback(AirTierEntry *te) {
+  void *existing = __atomic_load_n(&te->tier0_code, __ATOMIC_ACQUIRE);
+  if (existing) return existing;
+  if (!te->f.nb) return NULL;
+  AirFunction t0_f = {0};
+  AirFunction legalized = {0};
+  int used_legalized = 0;
+  AirAllocation alloc = {0};
+  AirMachineCode code = {0};
+  AirRelocs relocs = {0};
+  int ok = air_function_clone(&te->f, &t0_f);
+  if (ok) (void)air_promote_scalar_frame_slots(&t0_f);
+  if (ok && !tier_legalize_if_needed(te->target_arch, &t0_f, &legalized, &used_legalized))
+    ok = 0;
+  AirFunction *opt_f = used_legalized ? &legalized : &t0_f;
+  if (ok) ok = air_optimize_target(opt_f, &alloc, 1);
+  if (ok) ok = tier_emit(&te->observer, 0, te->target_arch, opt_f, &alloc, &code, &relocs, NULL, 0);
+  void *pub = NULL;
+  if (ok && code.bytes && code.size) {
+    unsigned slot = te->handles[1] ? 2u : 1u;
+    pub = tier_publish(te, &code, &relocs, 0, NULL, NULL, slot, NULL, NULL, NULL);
+  }
+  air_relocs_dispose(&relocs);
+  air_machine_code_dispose(&code);
+  air_release_allocation(&alloc);
+  if (used_legalized) air_free_integer_copy(&legalized);
+  air_function_free(&t0_f);
+  if (pub) __atomic_store_n(&te->tier0_code, pub, __ATOMIC_RELEASE);
+  return pub;
+}
+
 static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteReason reason) {
   int expected = from_t0 ? AIR_TIER_STATE_T0 : AIR_TIER_STATE_T1;
   if (!__atomic_compare_exchange_n(&te->state, &expected, AIR_TIER_STATE_COMPILING_T2,
@@ -1178,7 +1240,9 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
       return t2 ? t2 : te->tier0_code;
     }
     void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
-    return t1 ? t1 : te->tier0_code;
+    if (t1) return t1;
+    void *t0 = __atomic_load_n(&te->tier0_code, __ATOMIC_ACQUIRE);
+    return t0 ? t0 : tier_wait_initial_body(te);
   }
 
   tier_tel_begin(te);
@@ -1191,7 +1255,8 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
   if (te->enable_t3) {
     if (!air_function_clone(&te->f, &t2_work)) {
       void *fallback = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
-      if (!fallback) fallback = te->tier0_code;
+      if (!fallback) fallback = __atomic_load_n(&te->tier0_code, __ATOMIC_ACQUIRE);
+      if (!fallback) fallback = tier_compile_t0_fallback(te);
       tier_tel_record(te, 2, te->t1_calls, 0, 0, AIR_TIER_REASON_FALLBACK);
       tier_release_snapshot(te);
       tier_publish_target(te, fallback, AIR_TIER_STATE_T2);
@@ -1410,7 +1475,8 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
   /* Keep the snapshot when a Tier-2 countdown can still promote to Tier 3. */
 
   void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
-  void *fallback = t1 ? t1 : te->tier0_code;
+  void *fallback = t1 ? t1 : __atomic_load_n(&te->tier0_code, __ATOMIC_ACQUIRE);
+  if (!published && !fallback) fallback = tier_compile_t0_fallback(te);
   void *final_target = published ? published : fallback;
   if (published) {
     if (have_real_pgo) {
@@ -1834,9 +1900,11 @@ static void *tier_finish_t1(AirTierEntry *te, AirFunction *snapshot, AirTier1Bod
   (void)retryable;
 #endif
 
+  void *fallback = __atomic_load_n(&te->tier0_code, __ATOMIC_ACQUIRE);
+  if (!fallback) fallback = tier_compile_t0_fallback(te);
   tier_release_snapshot(te);
-  tier_publish_target(te, te->tier0_code, AIR_TIER_STATE_T2);
-  return te->tier0_code;
+  tier_publish_target(te, fallback, AIR_TIER_STATE_T2);
+  return fallback;
 }
 
 #if defined(AIR_TIER_OWNER_QUEUE_TEST) && defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__)
@@ -1908,7 +1976,9 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
     }
     if (expected == AIR_TIER_STATE_COMPILING_T2) {
       void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
-      return t1 ? t1 : te->tier0_code;
+      if (t1) return t1;
+      void *t0 = __atomic_load_n(&te->tier0_code, __ATOMIC_ACQUIRE);
+      return t0 ? t0 : tier_wait_initial_body(te);
     }
     if (expected == AIR_TIER_STATE_T2 || expected == AIR_TIER_STATE_T3)
       return __atomic_load_n(&te->target, __ATOMIC_ACQUIRE);
@@ -1916,7 +1986,8 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
       void *t2 = __atomic_load_n(&te->tier2_code, __ATOMIC_ACQUIRE);
       return t2 ? t2 : te->tier0_code;
     }
-    return te->tier0_code;
+    void *t0 = __atomic_load_n(&te->tier0_code, __ATOMIC_ACQUIRE);
+    return t0 ? t0 : tier_wait_initial_body(te);
   }
 
   tier_tel_begin(te);
@@ -2283,96 +2354,54 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
     }
   }
 
-  /* Optional direct-to-Tier-1 startup (skip_t0): bypass the unoptimized Tier-0
-   * baseline compile and publish Tier 1 directly with its entry stub, live-PGO
-   * counters, and T1->T2 countdown prefix. Falls through to Tier 0 on error. */
-  if (te->skip_t0 && !te->skip_t1) {
+  /* Optional skip_t0 startup: emit only the immutable entry stub + ABI-preserving
+   * lazy-promotion trampoline pointing to tier_promote_t1 (zero Tier-0 body
+   * compile). On the first call (when the consumer tries to use Tier 0), the
+   * trampoline promotes directly to Tier 1 (or Tier 2 with skip_t1) and invokes
+   * host.on_promote(0 -> 1/2) normally. */
+  if (te->skip_t0) {
     tier_tel_begin(te);
-    AirFunction t1_f = {0};
-    AirTier1Body t1_body = {0};
-    AirTierPromoteStats pre_stats = {0};
-    uint64_t *ctrs = NULL;
-    unsigned ctrs_nb = 0;
-    unsigned *pgo_orig_map = NULL;
-    unsigned orig_nb = 0;
-    int t1_ok = air_function_clone(&te->f, &t1_f);
-    if (t1_ok) {
-      orig_nb = t1_f.nb;
-      (void)air_promote_scalar_frame_slots(&t1_f);
-      if (te->vectorize_loops == 0 || te->vectorize_loops == 1) {
-        t1_f.loop_vectorize = 1;
-        t1_f.loop_vectorize_unroll = te->vectorize_unroll ? te->vectorize_unroll : 2;
-        t1_f.loop_vectorize_max_values =
-            te->vectorize_max_values ? te->vectorize_max_values : 192;
-        t1_f.loop_vectorize_max_loops = 1;
-        t1_f.loop_vectorize_max_total = 512;
-        (void)tier_vectorize_function(te, &t1_f, &pre_stats, NULL, NULL);
-      }
-      AirUnrollCaps t1_caps = te->unroll_caps.max_trip ? te->unroll_caps
-                                                       : air_unroll_caps_t1();
-      tier_unroll_function(te, &t1_f, &pre_stats, NULL, NULL, &t1_caps,
-                           pre_stats.vectorized_loops ? NULL : &pgo_orig_map);
-      if (te->vectorize_loops >= 0 &&
-          tier_slp_f32_function(te, &t1_f, &pre_stats, NULL, NULL) > 0) {
-        free(pgo_orig_map);
-        pgo_orig_map = NULL;
-      }
-      if (te->enable_live_pgo >= 0 && !pre_stats.vectorized_loops && t1_f.nb > 0) {
-        ctrs = (uint64_t *)calloc(t1_f.nb, sizeof *ctrs);
-        if (ctrs) {
-          unsigned used = 0;
-          if (air_pgo_instrument_direct(&t1_f, ctrs, t1_f.nb, &used) && used == t1_f.nb) {
-            ctrs_nb = t1_f.nb;
-          } else {
-            free(ctrs);
-            ctrs = NULL;
-          }
+    AirTierArchSizes sz = tier_arch_sizes(target);
+    uint8_t slow_buf[384];
+    size_t slow_len = tier_emit_slowpath(target, slow_buf, sizeof slow_buf,
+                                         te, tier_promote_t1);
+    if (slow_len) {
+      size_t slow_off = tier_align_up(sz.stub_bytes, 16);
+      size_t total = tier_align_up(slow_off + slow_len, 16);
+      uint8_t *base_rw = NULL;
+      void *exec = NULL;
+      void *handle = te->host.alloc_code(te->host.ctx, total, 16, &base_rw, &exec);
+      if (handle && base_rw && exec) {
+        memset(base_rw, 0, total);
+        int ok_stub = 0;
+        if (target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64)
+          ok_stub = tier_emit_stub_x64(base_rw, sz.stub_bytes, te);
+        else if (target == AIR_TARGET_AARCH64 || target == AIR_TARGET_RV64)
+          ok_stub = tier_emit_stub_risc(base_rw, sz.stub_bytes,
+                                        target == AIR_TARGET_RV64, te);
+        else if (target == AIR_TARGET_S390X)
+          ok_stub = tier_emit_stub_s390x(base_rw, sz.stub_bytes, te);
+        if (ok_stub) {
+          memcpy(base_rw + slow_off, slow_buf, slow_len);
+          if (te->host.flush_code)
+            te->host.flush_code(te->host.ctx, base_rw, exec, total);
+          void *lazy_target = (uint8_t *)exec + slow_off;
+          te->handles[0] = handle;
+          te->entry_stub = exec;
+          te->tier0_code = NULL;
+          tier_tel_record(te, 0, 0, 0, 1, AIR_TIER_REASON_NONE);
+          __atomic_store_n(&te->active_tier, 0, __ATOMIC_RELEASE);
+          __atomic_store_n(&te->target, lazy_target, __ATOMIC_RELEASE);
+          __atomic_store_n(&te->state, AIR_TIER_STATE_T0, __ATOMIC_RELEASE);
+          if (te->direct_patch && te->dispatch_slot)
+            __atomic_store_n(te->dispatch_slot, lazy_target, __ATOMIC_RELEASE);
+          return te;
         }
+        te->host.free_code(te->host.ctx, handle);
+      } else if (handle) {
+        te->host.free_code(te->host.ctx, handle);
       }
-      if (!ctrs) {
-        free(pgo_orig_map);
-        pgo_orig_map = NULL;
-        orig_nb = 0;
-      }
-      if (te->host.inline_fn && t1_f.ncalls)
-        (void)te->host.inline_fn(te->host.ctx, &t1_f);
-      tier_slp_function(te, &t1_f, &pre_stats, NULL, NULL);
-      t1_ok = tier_prepare_body(obs, target, te->t1_sched_mode, te->cross_ssa,
-                                &t1_f, &t1_body);
     }
-    void *raw_t1 = NULL;
-    void *t1_prefix = NULL;
-    if (t1_ok && t1_body.code.bytes && t1_body.code.size) {
-      t1_prefix = tier_publish(te, &t1_body.code, &t1_body.relocs, 1,
-                               &te->t1_counter, tier_promote_t2, 1,
-                               &raw_t1, NULL, error);
-    }
-    air_tier1_body_dispose(&t1_body);
-    air_function_free(&t1_f);
-    if (t1_prefix) {
-      if (ctrs) {
-        te->pgo_nblocks = ctrs_nb;
-        te->pgo_orig_map = pgo_orig_map;
-        te->pgo_orig_nb = orig_nb;
-        __atomic_store_n(&te->pgo_counters, ctrs, __ATOMIC_RELEASE);
-      } else {
-        free(pgo_orig_map);
-      }
-      tier_tel_record(te, 1, 0, __atomic_load_n(&te->t1_counter, __ATOMIC_RELAXED),
-                      1, AIR_TIER_REASON_NONE);
-      AirTierArchSizes sz = tier_arch_sizes(target);
-      te->entry_stub = (uint8_t *)t1_prefix - sz.stub_bytes;
-      te->tier0_code = raw_t1;
-      __atomic_store_n(&te->tier1_code, raw_t1, __ATOMIC_RELEASE);
-      __atomic_store_n(&te->active_tier, 1, __ATOMIC_RELEASE);
-      __atomic_store_n(&te->target, t1_prefix, __ATOMIC_RELEASE);
-      __atomic_store_n(&te->state, AIR_TIER_STATE_T1, __ATOMIC_RELEASE);
-      if (te->direct_patch && te->dispatch_slot)
-        __atomic_store_n(te->dispatch_slot, t1_prefix, __ATOMIC_RELEASE);
-      return te;
-    }
-    free(ctrs);
-    free(pgo_orig_map);
   }
 
   /* Compile Tier-0 baseline from a clone so te->f stays clean for T1/T2.

@@ -1820,34 +1820,68 @@ static void test_skip_t0_and_t3_aggressive(void) {
   AirTierEntry *te = air_tier_compile_ex(tgt, &f, NULL, 0, &cfg, sizeof cfg,
                                          &host, sizeof host, NULL);
   assert(te != NULL);
-  /* Started directly at Tier 1 (zero Tier-0 baseline compile). */
-  assert(air_tier_entry_level(te) == 1);
-  assert(air_tier_entry_state(te) == AIR_TIER_STATE_T1);
+  /* Only the lazy entry stub + promotion trampoline is published initially
+   * (zero Tier-0 body compiled). The first call promotes 0 -> 1 and invokes
+   * host.on_promote(0 -> 1) cleanly. */
+  assert(air_tier_entry_level(te) == 0);
+  assert(air_tier_entry_state(te) == AIR_TIER_STATE_T0);
   assert(st.alloc_count == 1);
-  unsigned pgo_nb = 0;
-  assert(air_tier_entry_pgo_counters(te, &pgo_nb) != NULL && pgo_nb == 4);
+  assert(st.promote_count == 0);
 
   typedef int64_t (*SkewFn)(int64_t);
   SkewFn fn;
   TEST_CAST_FN(fn, air_tier_entry_stub(te));
 
-  /* 8 calls in Tier 1 -> promotes directly to Tier 2 with live PGO. */
-  for (int i = 1; i <= 8; i++)
+  /* First call tries Tier 0 -> lazy trampoline promotes 0 -> 1 and runs T1! */
+  assert(fn(1) == 10);
+  assert(air_tier_entry_level(te) == 1);
+  assert(air_tier_entry_state(te) == AIR_TIER_STATE_T1);
+  assert(st.promote_count == 1);
+  assert(st.promote_from[0] == 0 && st.promote_to[0] == 1);
+  unsigned pgo_nb = 0;
+  assert(air_tier_entry_pgo_counters(te, &pgo_nb) != NULL && pgo_nb == 4);
+
+  /* Remaining 8 calls in Tier 1 -> promotes 1 -> 2 with live PGO. */
+  for (int i = 2; i <= 9; i++)
     assert(fn((int64_t)i) == (int64_t)i * 3 + 7);
   assert(air_tier_entry_level(te) == 2);
-  assert(st.promote_count == 1);
-  assert(st.promote_from[0] == 1 && st.promote_to[0] == 2);
-  assert(st.promote_stats[0].pgo_source == AIR_TIER_PGO_LIVE);
+  assert(st.promote_count == 2);
+  assert(st.promote_from[1] == 1 && st.promote_to[1] == 2);
+  assert(st.promote_stats[1].pgo_source == AIR_TIER_PGO_LIVE);
 
-  /* 4 calls in Tier 2 -> promotes to Tier 3 (aggressive tier). */
+  /* 4 calls in Tier 2 -> promotes 2 -> 3 (aggressive tier). */
   for (int i = 1; i <= 4; i++)
     assert(fn((int64_t)i) == (int64_t)i * 3 + 7);
   assert(air_tier_entry_level(te) == 3);
-  assert(st.promote_count == 2);
-  assert(st.promote_from[1] == 2 && st.promote_to[1] == 3);
+  assert(st.promote_count == 3);
+  assert(st.promote_from[2] == 2 && st.promote_to[2] == 3);
   assert(fn(0) == 11);
   assert(fn(9) == 34);
 
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+
+  /* Multithreaded concurrent first-call test on skip_t0=1: 8 threads race on
+   * the initial lazy 0 -> 1 promotion simultaneously; all must get exact results. */
+  memset(&st, 0, sizeof st);
+  st.target = tgt;
+  st.live_exec = 1;
+  AirTierConfig mt_cfg = cfg;
+  air_tier_config_set_t1_threshold(&mt_cfg, 32);
+  air_tier_config_set_t2_threshold(&mt_cfg, 32);
+  air_tier_config_set_name(&mt_cfg, "skip_t0_mt_fn");
+  te = air_tier_compile_ex(tgt, &f, NULL, 0, &mt_cfg, sizeof mt_cfg,
+                           &host, sizeof host, NULL);
+  assert(te != NULL && air_tier_entry_level(te) == 0);
+  pthread_t tids[8];
+  ThreadHammerArg args[8];
+  for (int t = 0; t < 8; t++) {
+    args[t] = (ThreadHammerArg){.te = te, .tid = t, .iters = 200};
+    assert(pthread_create(&tids[t], NULL, branch_hammer_worker, &args[t]) == 0);
+  }
+  for (int t = 0; t < 8; t++) assert(pthread_join(tids[t], NULL) == 0);
+  assert(air_tier_entry_level(te) == 3);
+  assert(st.promote_count == 3 && st.promote_from[0] == 0 && st.promote_to[0] == 1);
   air_tier_entry_free(te);
   assert(st.alloc_count == st.free_count);
 
