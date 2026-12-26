@@ -678,7 +678,7 @@ static bool ast_is_pure_scalar_expr(const AplCtx *ctx, const AplAst *ast,
     if (fn->kind == APL_N_DERIVED1 &&
         (fn->mod == APL_OP_REDUCE || fn->mod == APL_OP_REDUCE1))
       return true;
-    if (fn->kind == APL_N_PRIM && fn->prim >= APL_P_ADD && fn->prim <= APL_P_NOT)
+    if (fn->kind == APL_N_PRIM && fn->prim >= APL_P_ADD && fn->prim <= APL_P_NOT && fn->prim != APL_P_NE)
       return ast_is_pure_scalar_expr(ctx, ast, n->b, depth + 1);
     return false;
   }
@@ -686,7 +686,7 @@ static bool ast_is_pure_scalar_expr(const AplCtx *ctx, const AplAst *ast,
     const AplAst *fast = ast; AplExprId fid = n->b;
     resolve_fn(ctx, &fast, &fid);
     const AplNode *fn = &fast->nodes[fid];
-    if (fn->kind == APL_N_PRIM && fn->prim >= APL_P_ADD && fn->prim <= APL_P_NOT)
+    if (fn->kind == APL_N_PRIM && fn->prim >= APL_P_ADD && fn->prim < APL_P_NOT)
       return ast_is_pure_scalar_expr(ctx, ast, n->a, depth + 1) &&
              ast_is_pure_scalar_expr(ctx, ast, n->c, depth + 1);
     return false;

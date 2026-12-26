@@ -425,6 +425,7 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
     case 0x2228: t.kind = TOK_PRIM; t.sub = APL_P_OR; break;            /* ∨ */
     case '~': t.kind = TOK_PRIM; t.sub = APL_P_NOT; break;
     case 0x2374: t.kind = TOK_PRIM; t.sub = APL_P_RHO; break;           /* ⍴ */
+    case 0x2229: t.kind = TOK_PRIM; t.sub = APL_P_INTERSECTION; break;  /* ∩ */
     case 0x222A: t.kind = TOK_PRIM; t.sub = APL_P_UNIQUE; break;        /* ∪ */
     case 0x2367: t.kind = TOK_PRIM; t.sub = APL_P_NUB_COUNT; break;     /* ⍧ */
     case 0x2378: t.kind = TOK_PRIM; t.sub = APL_P_WHERE; break;         /* ⍸ */

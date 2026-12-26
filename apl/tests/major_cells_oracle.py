@@ -47,6 +47,11 @@ def check(exe):
             compare('⍧'+y, array((nr,), mask))
             compare('∪'+y, array((len(seen),*cols), tuple(itertools.chain.from_iterable(seen))))
             compare(y+'⍧'+z, array((nr,), [other.count(a) for a in rows]))
+            if rank == 1:
+                xv, yv = [c[0] for c in rows], [c[0] for c in other]
+                for op, result in [('∪',xv+[n for n in yv if n not in xv]),
+                                   ('∩',[n for n in xv if n in yv]),('~',[n for n in xv if n not in yv])]:
+                    compare(y+op+z,array((len(result),),result))
             coords = [c for c,n in zip(itertools.product(*(range(io,io+d) for d in shape)),v) for _ in range(n)]
             if rank == 1:
                 compare('⍸'+y,array((len(coords),),[c[0] for c in coords]))

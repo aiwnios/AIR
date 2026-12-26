@@ -2265,6 +2265,9 @@ static AplStatus apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
       return eval_scalar_dyad(ctx, fn->prim, x, y, out);
     switch (fn->prim) {
     case APL_P_FOREIGN_CALL: return apl_foreign_call(ctx, x, y, out);
+    case APL_P_UNIQUE:
+    case APL_P_NOT:
+    case APL_P_INTERSECTION: return apl_op_set(ctx, fn->prim, x, y, out);
     case APL_P_NUB_COUNT: return apl_op_count_in(ctx, x, y, out);
     case APL_P_RHO:       return apl_op_reshape(ctx, x, y, out);
     case APL_P_TRANSPOSE: return apl_op_transpose_axes(ctx, x, y, out);
@@ -2679,6 +2682,12 @@ void apl_infer_expr(const AplCtx *ctx, const AplAst *ast, AplExprId id,
     const AplNode *fn = &ast->nodes[n->b];
     uint64_t cnt = (fx.known_shape && fy.known_shape) ? MAX2(fx.count, fy.count) : 0;
     uint8_t rk = (fx.known_shape && fy.known_shape) ? MAX2(fx.rank, fy.rank) : 0;
+    /* The vector set ops filter by run-time membership, not broadcasting. */
+    if (fn->kind == APL_N_PRIM && (fn->prim == APL_P_NOT || fn->prim == APL_P_UNIQUE ||
+                                    fn->prim == APL_P_INTERSECTION || fn->prim == APL_P_NUB_COUNT)) {
+      out->est_bytes = fx.est_bytes + fy.est_bytes;
+      return;
+    }
     out->known_shape = fx.known_shape && fy.known_shape;
     out->count = cnt; out->rank = rk;
     out->est_bytes = fx.est_bytes + fy.est_bytes;

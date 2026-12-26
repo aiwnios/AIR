@@ -2099,6 +2099,14 @@ static inline uint64_t apl_mix64(uint64_t x) {
  * not confuse representation with nesting when comparing an item from a
  * heterogeneous vector to a simple scalar from a homogeneous vector. */
 static bool set_items_equal(const AplArray *a, int64_t oa, const AplArray *b, int64_t ob, double ct) {
+  if (a->elem == APL_BOX && b->elem == APL_BOX) {
+    const AplArray *u = &AT_BOX(a, oa), *v = &AT_BOX(b, ob);
+    if (!apl_is_same_shape(u, v)) return false;
+    if (!u->count) return (u->elem == APL_CHAR) == (v->elem == APL_CHAR);
+    for (uint64_t i = 0; i < u->count; ++i)
+      if (!set_items_equal(u, APL_OFF(u, i), v, APL_OFF(v,i), ct)) return false;
+    return true;
+  }
   if ((a->elem == APL_BOX) != (b->elem == APL_BOX)) {
     if (b->elem == APL_BOX) return set_items_equal(b, ob, a, oa, ct);
     const AplArray *v = &AT_BOX(a, oa);
@@ -2179,6 +2187,47 @@ AplStatus apl_op_unique(AplCtx *ctx, const AplArray *y, bool mask_only, AplArray
   TRY(unique_mask(ctx, y, &mask));
   AplStatus st = apl_op_compress(ctx, &mask, y, 0, out);
   apl_release(&mask);
+  return st;
+}
+
+/* Dyalog vector set operations are stable filters, not mathematical sets:
+ * X∪Y keeps every item of X plus each item of Y that was absent from X
+ * (including repeated new items in Y). X∩Y and X~Y filter X in place-order. */
+AplStatus apl_op_set(AplCtx *ctx, uint8_t prim, const AplArray *x,
+                     const AplArray *y, AplArray *out) {
+  CHECK_RANK(x->rank <= 1 && (y->rank <= 1 || prim == APL_P_NOT),
+             "RANK ERROR: set operation expects scalar/vector arguments");
+  bool join = prim == APL_P_UNIQUE, exclude = prim != APL_P_INTERSECTION;
+  const AplArray *src = join ? y : x, *domain = join ? x : y;
+  AplArray mask;
+  /* The exact homogeneous fast path uses the established index-of table.
+   * For mixed boxed/simple data compare item descriptors instead; homogeneous
+   * storage choices must not change whether a scalar item is found. */
+  if ((IS_INT(src->elem) && IS_INT(domain->elem)) ||
+      (src->elem == APL_CHAR && domain->elem == APL_CHAR)) {
+    TRY(apl_op_member(ctx, src, domain, &mask));
+    if (exclude) for (uint64_t i = 0; i < src->count; ++i) PTR_BOOL(&mask)[i] ^= 1;
+  } else {
+    TRY(apl_alloc(ctx, APL_BOOL, 1, &src->count, &mask));
+    for (uint64_t i = 0; i < src->count; ++i) {
+      uint64_t j = 0;
+      int64_t ofs = APL_OFF(src, i);
+      while (j < domain->count && !set_items_equal(src, ofs, domain, APL_OFF(domain,j), ctx->ct)) ++j;
+      PTR_BOOL(&mask)[i] = (j < domain->count) != exclude;
+    }
+  }
+  AplArray kept;
+  AplStatus st = apl_op_compress(ctx, &mask, src, 0, &kept);
+  apl_release(&mask);
+  if (st != APL_OK) return st;
+  if (kept.elem == APL_BOX) {
+    st = apl_squeeze(ctx, &kept);
+    if (st != APL_OK) { apl_release(&kept); return st; }
+  }
+  if (!join || !x->count) { *out = kept; return APL_OK; }
+  if (!kept.count) st = apl_op_ravel(ctx, x, out);
+  else st = apl_op_catenate(ctx, x, &kept, out);
+  apl_release(&kept);
   return st;
 }
 

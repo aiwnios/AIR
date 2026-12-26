@@ -202,6 +202,7 @@ typedef enum {
   APL_P_WHERE,      /* ⍸ Where */
   APL_P_UNIQUE,     /* ∪ Unique */
   APL_P_NUB_COUNT,  /* ⍧ Extended Nub Sieve / Count In */
+  APL_P_INTERSECTION, /* ∩ Intersection */
 } AplPrim;
 
 typedef enum {
@@ -502,6 +503,7 @@ AplStatus apl_bind_func(AplCtx *ctx, const char *name, const AplAst *src,
 
 /* Structural array operations (array.c) */
 AplStatus apl_op_iota(AplCtx *ctx, const AplArray *y, AplArray *out);
+AplStatus apl_op_set(AplCtx *ctx, uint8_t prim, const AplArray *x, const AplArray *y, AplArray *out);
 AplStatus apl_op_unique(AplCtx *ctx, const AplArray *y, bool mask_only, AplArray *out);
 AplStatus apl_op_count_in(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out);
 AplStatus apl_op_where(AplCtx *ctx, const AplArray *y, AplArray *out);
