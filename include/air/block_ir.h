@@ -3583,12 +3583,16 @@ enum { AIR_FRAME_FOLDED = -2, AIR_CMP_SELECT_FUSED = -5 };
 static inline void air_try_fuse_integer_select(const AirFunction *f,
                                                AirAllocation *a, unsigned i) {
   const AirValue *v = &f->v[i], *cmp = &f->v[v->a];
-  if (cmp->op != AIR_ICMP || i - v->a > 12 || a->last[v->a] != i + 1 ||
+  if (cmp->op != AIR_ICMP || i - v->a > 64 || a->last[v->a] != i + 1 ||
       v->b == v->a || v->c == v->a ||
       air_is_float_type(v->type) || air_is_float_type(cmp->type) ||
       air_is_float_type(f->v[v->b].type) || air_is_float_type(f->v[v->c].type) ||
       air_is_float_type(f->v[cmp->a].type) || air_is_float_type(f->v[cmp->b].type))
     return;
+  /* Bound the fusion window by live intervening ops (not dead NOP/COPY slots
+   * left by if-conversion) so added live ranges stay bounded while allowing
+   * chained return-diamond comparators to fuse ICMP -> SELECT cleanly. */
+  unsigned live_gap = 0;
   for (unsigned j = v->a + 1; j < i; j++) {
     const AirValue *u = &f->v[j];
     if (u->op == AIR_CALL || u->op == AIR_RAW_ASM || u->op == AIR_X64_PAUSE || u->op == AIR_BOUNDS_CHECK)
@@ -3596,6 +3600,9 @@ static inline void air_try_fuse_integer_select(const AirFunction *f,
     int n = air_arity(u->op);
     if ((n >= 1 && u->a == v->a) || (n >= 2 && u->b == v->a) ||
         (n == 3 && u->c == v->a)) return;
+    if (a->last[j] && u->op != AIR_NOP && u->op != AIR_IMM) {
+      if (++live_gap > 12) return;
+    }
   }
   a->last[v->a] = 0;
   a->spill[v->a] = AIR_CMP_SELECT_FUSED;

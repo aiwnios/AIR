@@ -4650,6 +4650,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     }
     int ymm_dirty = 0;
     int zf_val = -1;
+    int cmp_val = -1; /* last AIR_ICMP whose full EFLAGS (CMP/TEST) are live */
     if(f->x64_cfi&&pos&&!L->leaf_noframe){
       x64_cfi(f,s->len,-3,0);x64_cfi(f,s->len,5,-16);
       for(int i=0;i<L->n_saved_gprs;i++)x64_cfi(f,s->len,L->saved_gpr_list[i],-24-i*8);
@@ -4689,7 +4690,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       s->value_pos = i;
       unsigned pre_seg_len = s->len;
       if (!x64_run_seg_moves(s,f,a,L,i)) return 0;
-      if (s->len != pre_seg_len) zf_val = -1;
+      if (s->len != pre_seg_len) { zf_val = -1; cmp_val = -1; }
       const AirValue *v = &f->v[i];
       if (keep_value_offsets) off->value[i] = s->len;
       if (!a->last[i] || v->op == AIR_NOP || v->op == AIR_IMM ||
@@ -4708,7 +4709,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
 
       int prev_zf = zf_val;
+      int prev_cmp = cmp_val;
       zf_val = -1;
+      cmp_val = -1;
       if (fn_has_ymm && (ymm_dirty || fn_has_v256_var || s->use_vex_sse) &&
           (v->op == AIR_CALL || v->op == AIR_RAW_ASM)) {
         /* Always clean upper YMM/ZMM state at ABI/inline-asm boundaries so
@@ -5258,8 +5261,14 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           x64_put_rex_opt(s, mo.wide, lhs, 0, mo.base_reg);
           x64_put(s, 0x3b, 1); /* cmp r64/r32, m64/m32 */
           x64_mem_disp(s, lhs, mo.base_reg, mo.disp);
+        } else if (prev_cmp >= 0 &&
+                   f->v[prev_cmp].a == v->a && f->v[prev_cmp].b == v->b) {
+          /* EFLAGS already holds CMP(v->a, v->b) from the immediately preceding
+           * AIR_ICMP (SETcc + MOVZX + MOV do not modify flags). */
+          cmp_val = prev_cmp;
         } else if (!x64_cmp_matches_zf(f, v, prev_zf)) {
           x64_cmp_value(s, f, a, L, v);
+          cmp_val = (int)i;
         }
         if (flags_copy >= 0 && i == b->result) break;
         x64_setcc(s, x64_cc_from_air((AirCc)v->aux), dst);
@@ -5286,7 +5295,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned cc = 0x5u; /* ne for a materialized boolean */
           if (fused) {
             const AirValue *cmp = &f->v[v->a];
-            x64_cmp_value(s, f, a, L, cmp);
+            if (!(prev_cmp >= 0 &&
+                  f->v[prev_cmp].a == cmp->a && f->v[prev_cmp].b == cmp->b))
+              x64_cmp_value(s, f, a, L, cmp);
             cc = x64_cc_from_air((AirCc)cmp->aux);
           }
           if ((f->x64_opt_flags & AIR_X64_OPT_CMOV_COST) &&
@@ -5302,12 +5313,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             x64_patch_rel32(s, jend, (int32_t)(s->len - (jend + 4)));
           } else {
             unsigned tv = x64_read_select_arm(s, f, a, L, v->b, L->tmp0, fused);
-            unsigned fv = x64_read_select_arm(s, f, a, L, v->c, L->tmp1, fused);
+            unsigned fv_scratch = (dst != tv && (fused || dst != cond)) ? dst : L->tmp1;
+            unsigned fv = x64_read_select_arm(s, f, a, L, v->c, fv_scratch, fused);
             if (!fused) x64_test_rr(s, cond, cond);
             if (dst == tv && dst != fv) {
               x64_cmovcc(s, cc ^ 1, dst, fv);
             } else {
-              x64_mov(s, dst, fv);
+              if (dst != fv) x64_mov(s, dst, fv);
               x64_cmovcc(s, cc, dst, tv);
             }
           }
