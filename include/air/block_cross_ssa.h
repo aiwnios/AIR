@@ -526,8 +526,15 @@ static inline int air_cross_prune(AirCross *x) {
 }
 
 static inline int air_cross_build(AirCross *x, const AirFunction *f, AirCrossRequest *r) {
-  if (!r || (r->count && !r->source) || !air_flow_prepare(f, &x->graph))
-    return 0;
+  /* The scalar sidecar keys homes by AirType only. A unified vector may
+   * also carry 16/32/64-byte width metadata: do not reconstruct those
+   * homes with the scalar adapter or lend their registers yet. */
+  if (!f || !r || (r->count && !r->source)) return 0;
+  for (unsigned i = 0; i < f->nv; ++i)
+    if (f->v[i].type == AIR_SVEC) return 0;
+  for (unsigned i = 0; i < f->nvars; ++i)
+    if (f->vars[i].type == AIR_SVEC) return 0;
+  if (!air_flow_prepare(f, &x->graph)) return 0;
   AirFlow *g = &x->graph;
   unsigned n = g->n, e = g->off[n];
   x->f = f;

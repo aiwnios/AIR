@@ -439,7 +439,25 @@ static void frame_result_hole(void) {
   }
 }
 
+/* Unified vector widths are outside scalar SSA allocation. The sidecar
+ * must decline before reconstructing opaque or transported vector homes. */
+static void reject_vector_homes(void) {
+  for (unsigned width = 16; width <= 64; width *= 2) {
+    AirValue v = {.op = AIR_IMM, .type = AIR_SVEC, .vec_bytes = width};
+    AirVar var = {.type = AIR_SVEC, .vec_bytes = width};
+    AirCrossRequest r = {0};
+    AirCross x = {0};
+    AirFunction f = {.v = &v, .nv = 1};
+    assert(!air_cross_build(&x, &f, &r));
+    v.type = AIR_U64;
+    f.vars = &var; f.nvars = 1;
+    assert(!air_cross_build(&x, &f, &r));
+    air_cross_free(&x);
+  }
+}
+
 int main(void) {
+  reject_vector_homes();
   frame_result_footprints();
   frame_result_hole();
   frame_hole();

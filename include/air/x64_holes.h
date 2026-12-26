@@ -88,7 +88,7 @@ static void x64_hole_vars(const AirFunction *f, AirAllocation *a, X64Holes *h,
     for (unsigned i = bb->start; i < bb->end; ++i) {
       const AirValue *v = f->v + i;
       if (v->op != AIR_VSET || v->imm < prefix || a->var_slot[v->imm] != (int)b ||
-          a->var_reg[v->imm] >= 0 || f->vars[v->imm].uses < 2 || v->type == AIR_V128)
+          a->var_reg[v->imm] >= 0 || f->vars[v->imm].uses < 2 || v->type == AIR_SVEC)
         continue;
       unsigned cls = !!air_is_xmm_type(v->type);
       unsigned mask = h->palette[cls] & ~(busy >> (16 * cls));
@@ -175,7 +175,7 @@ static unsigned x64_hole_free(const X64Holes *h, unsigned cls, unsigned start, u
 
 static int x64_hole_local(X64Holes *h, AirType type, unsigned start, unsigned end,
                           unsigned *until) {
-  if (type == AIR_V128)
+  if (type == AIR_SVEC)
     return -1;
   unsigned cls = !!air_is_xmm_type(type);
   for (unsigned mask = x64_hole_free(h, cls, start, end); mask; mask &= mask - 1) {

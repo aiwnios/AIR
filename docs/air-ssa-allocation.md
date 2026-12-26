@@ -459,3 +459,9 @@ there is no universal runtime improvement or default-promotion justification.
 Keep both opt-in switches and measure slot pressure/compile cost before
 widening activation. These exact measurements were collected before the
 subsequent integration onto main, so do not ascribe them to that newer tree.
+
+After integration with the unified `AIR_SVEC` representation, both scalar
+AirCross adapters conservatively decline functions containing a vector value
+or vector home. Vector width is not yet part of the scalar home key; treating
+V128/V256/V512 as interchangeable would be incorrect. Such functions use
+ordinary code generation until the vector-aware SSA milestone is complete.
