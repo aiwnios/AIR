@@ -9,6 +9,48 @@
 #include "air/block_ir.h"
 #include "air/x64_layout.h"
 
+/* 32-bit MOVZX destinations zero-extend to 64 bits. All register pairs,
+ * and all encodable memory address registers, retain their true low-byte
+ * selection and address bits without requiring REX.W. */
+static void zero_extend_encodings(void) {
+  uint8_t bytes[32];
+  for (unsigned w=1;w<=2;w++) for(unsigned d=0;d<16;d++) for(unsigned r=0;r<16;r++) {
+    X64Stream s={.bytes=bytes,.cap=sizeof bytes};
+    unsigned rex=0x40+(d>=8)*4+(r>=8), prefix=rex!=0x40||(w==1&&r>=4);
+    x64_zext(&s,d,r,w);
+    assert(!s.failed && s.len==3+prefix);
+    if(prefix)assert(bytes[0]==rex);
+    assert(bytes[prefix]==0x0f && bytes[prefix+1]==(w==1?0xb6:0xb7));
+    assert(bytes[prefix+2]==(0xc0|((d&7)<<3)|(r&7)));
+    if(d==r && w==1) {
+      s.len=0; x64_setcc(&s,4,d);
+      unsigned first=d>=4;
+      assert(s.len==3+first+3+prefix);
+      if(first)assert(bytes[0]==(0x40|(d>=8)));
+      assert(bytes[first]==0x0f && bytes[first+1]==0x94 && bytes[first+2]==(0xc0|(d&7)));
+      if(prefix)assert(bytes[first+3]==rex);
+    }
+    for (unsigned sign=0;sign<=1;sign++) {
+      s.len=0; x64_load_mem(&s,d,r,0,w,sign);
+      unsigned mr=rex+(sign?8:0), mp=mr!=0x40;
+      if(mp)assert(bytes[0]==mr);
+      assert(bytes[mp]==0x0f && bytes[mp+1]==(w==1?(sign?0xbe:0xb6):(sign?0xbf:0xb7)));
+      unsigned mod=(r&7)==5?0x40:0;
+      assert(bytes[mp+2]==(mod|((d&7)<<3)|(r&7)));
+      assert(s.len==mp+3+((r&7)==4||mod!=0));
+      for(unsigned i=0;i<16;i++)if(i!=4)for(unsigned scale=0;scale<4;scale++) {
+        s.len=0; x64_load_scaled_disp(&s,d,r,i,scale,w,sign,-128);
+        mr=rex+(sign?8:0)+(i>=8)*2;mp=mr!=0x40;
+        if(mp)assert(bytes[0]==mr);
+        assert(!s.failed && s.len==mp+5);
+        assert(bytes[mp]==0x0f && bytes[mp+1]==(w==1?(sign?0xbe:0xb6):(sign?0xbf:0xb7)));
+        assert(bytes[mp+2]==(0x44|((d&7)<<3)));
+        assert(bytes[mp+3]==((scale<<6)|((i&7)<<3)|(r&7)) && bytes[mp+4]==128);
+      }
+    }
+  }
+}
+
 static void uses(void) {
   AirValue v[66]={{.op=AIR_ARG,.type=AIR_U64},
     {.op=AIR_ARG,.type=AIR_U64,.imm=1},
@@ -68,6 +110,7 @@ static AirMachineCode compile(AirTarget t,int aot,int aggr,int marked,int mask,i
 }
 static int same(const AirMachineCode*a,const AirMachineCode*b){return a->size==b->size&&!memcmp(a->bytes,b->bytes,a->size);}
 int main(void){
+  zero_extend_encodings();
   uses();
   for(int target=AIR_TARGET_X64_SYSV;target<=AIR_TARGET_X64_WIN64;target++)
     for(int aot=0;aot<=1;aot++)for(int aggr=0;aggr<=1;aggr++)for(int marked=0;marked<=1;marked++){

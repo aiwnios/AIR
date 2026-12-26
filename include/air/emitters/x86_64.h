@@ -273,16 +273,22 @@ static inline void x64_mul_wide(X64Stream *s, unsigned src) {
   x64_put(s, 0xf7, 1);
   x64_put(s, 0xe0u | (src & 7u), 1);
 }
+/* MOVZX to r32 already clears the entire upper half of the 64-bit
+ * destination. A byte register numbered 4..7 still needs a REX prefix to
+ * select SPL/BPL/SIL/DIL instead of AH/CH/DH/BH. */
+static inline void x64_movzx_rr(X64Stream *s, unsigned dst, unsigned src, int width) {
+  unsigned rex = x64_rex_w(0, dst, 0, src);
+  if (rex != 0x40u || (width == 1 && src >= 4u)) x64_put(s, rex, 1);
+  x64_put(s, width == 1 ? 0xb60f : 0xb70f, 2);
+  x64_put(s, x64_modrm(dst, src), 1);
+}
 static inline void x64_setcc(X64Stream *s, unsigned cc, unsigned dst) {
   if (dst >= 16) { s->failed = 1; return; }
   if (dst >= 4) x64_put(s, 0x40u | (dst >= 8 ? 1u : 0u), 1);
   x64_put(s, 0x0f, 1);
   x64_put(s, 0x90u | (cc & 15u), 1);
   x64_put(s, 0xc0u | (dst & 7u), 1);
-  /* movzx r64, r8 */
-  x64_put(s, x64_rex(dst, dst), 1);
-  x64_put(s, 0xb60f, 2);
-  x64_put(s, x64_modrm(dst, dst), 1);
+  x64_movzx_rr(s, dst, dst, 1);
 }
 static inline void x64_cmovcc(X64Stream *s, unsigned cc, unsigned dst, unsigned src) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
@@ -308,9 +314,7 @@ static inline void x64_tzcnt(X64Stream *s,unsigned dst,unsigned src,unsigned byt
   x64_put(s,0xbc0f,2);
   x64_put(s,x64_modrm(dst,src),1);
   if(bytes==2){ /* 16-bit writes do not clear the high bits of the GPR. */
-    x64_put(s,x64_rex(dst,dst),1);
-    x64_put(s,0xb70f,2);
-    x64_put(s,x64_modrm(dst,dst),1);
+    x64_movzx_rr(s,dst,dst,2);
   }
 }
 static inline void x64_bmi(X64Stream *s,unsigned dst,unsigned data,unsigned ctl,unsigned mode){
@@ -359,14 +363,8 @@ static inline void x64_sext(X64Stream *s, unsigned dst, unsigned src, int width)
 }
 static inline void x64_zext(X64Stream *s, unsigned dst, unsigned src, int width) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
-  if (width == 1) {
-    x64_put(s, x64_rex(dst, src), 1);
-    x64_put(s, 0xb60f, 2);
-    x64_put(s, x64_modrm(dst, src), 1);
-  } else if (width == 2) {
-    x64_put(s, x64_rex(dst, src), 1);
-    x64_put(s, 0xb70f, 2);
-    x64_put(s, x64_modrm(dst, src), 1);
+  if (width == 1 || width == 2) {
+    x64_movzx_rr(s, dst, src, width);
   } else {
     /* mov r32, r32 zero-extends to 64 bits */
     x64_put_rex_opt(s, 0, dst, 0, src);
@@ -456,13 +454,10 @@ static inline void x64_x87_mem(X64Stream *s, unsigned base, int32_t disp, int po
 static inline void x64_load_mem(X64Stream *s, unsigned dst, unsigned base,
                                 int32_t disp, int width, int is_signed) {
   if (dst >= 16 || base >= 16) { s->failed = 1; return; }
-  if (width == 1) {
-    x64_put(s, x64_rex(dst, base), 1);
-    x64_put(s, is_signed ? 0xbe0f : 0xb60f, 2);
-    x64_mem_disp(s, dst, base, disp);
-  } else if (width == 2) {
-    x64_put(s, x64_rex(dst, base), 1);
-    x64_put(s, is_signed ? 0xbf0f : 0xb70f, 2);
+  if (width == 1 || width == 2) {
+    x64_put_rex_opt(s, is_signed, dst, 0, base);
+    x64_put(s, width == 1 ? (is_signed ? 0xbe0f : 0xb60f)
+                          : (is_signed ? 0xbf0f : 0xb70f), 2);
     x64_mem_disp(s, dst, base, disp);
   } else if (width == 4) {
     if (is_signed) {
@@ -485,7 +480,7 @@ static inline void x64_load_scaled_disp(X64Stream *s, unsigned dst, unsigned bas
   if (dst >= 16 || base >= 16 || idx >= 16 || idx == 4 || scale > 3) {
     s->failed = 1; return;
   }
-  x64_put_rex_opt(s, width != 4 || sign, dst, idx, base);
+  x64_put_rex_opt(s, (width != 1 && width != 2 && width != 4) || sign, dst, idx, base);
   unsigned op = width == 1 ? (sign ? 0xbe0f : 0xb60f)
               : width == 2 ? (sign ? 0xbf0f : 0xb70f)
               : width == 4 && sign ? 0x63 : 0x8b;
