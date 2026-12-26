@@ -53,6 +53,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("c-private-copy-loop", private_copy_loop, false) \
   X("c-direct-risc-frame-offsets", direct_risc_frame_offsets, 0) \
   X("loop-idioms", loop_idioms, 0) \
+  X("source-heat-hints", source_heat_hints, false) \
   X("unroll-jam", unroll_jam, false) \
   X("loop-vectorize", loop_vectorize, 0) \
   X("frame-slp", frame_slp, -1) \
@@ -79,9 +80,12 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("cross-direct-exports", cir_options.cross_direct_exports, false) \
   X("cross-edge-transfers", cross_edge_transfers, 0) \
   X("loop-cache", loop_cache, false) \
+  X("dominated-facts", dominated_facts, false) \
   X("loop-forward", loop_forward, false) \
   X("x64-void-return", x64_void_return, false) \
+  X("x64-scalar-fp-mem", x64_scalar_fp_mem, false) \
   X("x64-narrow-store-load", x64_narrow_store_load, false) \
+  X("x64-bucket-layout", x64_bucket_layout, false) \
   X("sched-hazard-cert", sched_hazard_cert, false) \
   X("graph-labels", graph_labels, false) \
   X("fixed-memory-builtins", fixed_memory_builtins, false) \
@@ -103,7 +107,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   PAIR("c-scoped-mem2reg", scoped_mem2reg, scoped_mem2reg, -1) \
   PAIR("global-ssa", shared_ssa, shared_ssa, -1) \
   PAIR("licm", shared_licm, shared_licm, -1) \
-  PAIR("multi-address", air_multi_address, air_multi_address, 0) \
+  PAIR("multi-address", air_multi_address, air_multi_address, -1) \
   PAIR("remat", air_remat, air_remat, -1) \
   PAIR("cfg-thread", air_cfg_thread, air_cfg_thread, -1) \
   ON("cmov", air_cmov) \

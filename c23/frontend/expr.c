@@ -1380,19 +1380,29 @@ static Expr *library_designator(Tok t,const char *symbol,Type *result,
 static Expr *expect_builtin(Parser *p,Tok t,bool with_probability){
     p_expect(p,"(");Expr *e=assign_in(p,p_assignment(p),sword());p_expect(p,",");
     Expr *hint=assign_in(p,p_assignment(p),sword());
+    long double probability=0.9L; /* GCC default. Not a measured profile. */
     if(with_probability){
         p_expect(p,",");Expr *prob=p_value(p_assignment(p));
         if(!constexpr_arithmetic(prob))
             fe_error(prob->loc,"__builtin_expect_with_probability requires a constant floating-point probability");
-        long double value=p_const_real(p,p_convert(prob,fe_basic(TY_FLOAT,64)));
-        if(!(value>=0 && value<=1))
+        probability=p_const_real(p,p_convert(prob,fe_basic(TY_FLOAT,64)));
+        if(!(probability>=0 && probability<=1))
             fe_error(prob->loc,"__builtin_expect_with_probability probability is outside [0.0, 1.0]");
     }
     p_expect(p,")");
-    /* CIR does not carry branch weights from either builtin. A folded result
-       needs no prediction; for a runtime result, retain effects of evaluating
-       the expected value, as for the plain GCC and Clang builtin. */
-    return p_is_ice(e)||p_is_ice(hint)?e:mk(X_COMMA,sword(),t.loc,hint,e);
+    if(p_is_ice(e))return e; /* Preserve constant-expression status. */
+    if(!p_is_ice(hint))return mk(X_COMMA,sword(),t.loc,hint,e);
+    uint64_t expected=p_const(p,hint);
+    const Expr *v=e;
+    while(v->kind==X_CAST&&fe_is_integer(v->a->type)&&v->type->bits>=v->a->type->bits)v=v->a;
+    bool boolean=v->type->kind==TY_BOOL||v->kind==X_NOT||v->kind==X_LOR||v->kind==X_LAND||
+                 (v->kind>=X_LT&&v->kind<=X_NE);
+    /* P(x==0) gives exact truth probability. For arbitrary nonzero values
+       P(x==k) only lower-bounds P(x!=0); never predict false from it. */
+    if(expected&&((boolean&&expected!=1)||(!boolean&&probability<=0.5L)))return e;
+    if(!expected)probability=1.0L-probability;
+    e->source_truth=1u+(unsigned)(probability*1000.0L+0.5L);
+    return e;
 }
 
 static bool integer_vector128(const Type *t){

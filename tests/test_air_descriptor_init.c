@@ -263,6 +263,7 @@ static void test_function_domains(void) {
     x.f.x64_opt_flags=AIR_OPT_FEATURES|AIR_X64_OPT_AGGRESSIVE_AOT;
     check(&x,0,"marked features invalid bits");
     AirFeatures features={0};
+    _Static_assert(AIR_OPT_FEATURE_X64_SCALAR_FP_MEM == 37, "stable scalar FP feature ID");
     for (unsigned id=0;id<AIR_OPT_FEATURE_COUNT;id++) {
       assert(air_features_set(&features,(AirOptFeatureId)id,1));
       assert(air_features_test(&features,(AirOptFeatureId)id));

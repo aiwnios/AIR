@@ -465,7 +465,29 @@ static void check_switch_cfg(void) {
   b[2].exit=AIR_RET;sw.count=UINT32_MAX;
   assert(!air_x64_icache_plan_build(&f,4,&p));
 }
+static void check_source_prob(void) {
+  AirBlock b[3]={{.exit=AIR_JNZ,.target=2},{.exit=AIR_RET},{.exit=AIR_RET}};
+  AirSourceEdge e[3]={{.target=2,.taken=901}};
+  AirSourceHints hint={3,e};
+  AirFunction f={.block=b,.nb=3,.source_hints=&hint};
+  AirFeatures bits={0};air_features_set(&bits,AIR_OPT_FEATURE_SOURCE_HINTS,1);
+  assert(!air_source_taken_hint(&f,0)); /* no valid policy marker */
+  air_function_set_features(&f,bits);
+  assert(air_source_taken_hint(&f,0)==901);
+  assert(fabs(air_x64_icache_jnz_prob(&f,0,0)-0.9)<1e-8);
+  unsigned *order=x64_source_block_order(&f);
+  assert(order&&order[0]==0&&order[1]==2&&order[2]==1);free(order);
+  e[0].taken=1;assert(air_x64_icache_jnz_prob(&f,0,1)==0);
+  uint16_t p[3]={16384};f.branch_prob=p;
+  assert(air_x64_icache_jnz_prob(&f,0,0)==0.25&&!x64_source_block_order(&f));
+  f.branch_prob=NULL;b[0].target=1;assert(!air_source_taken_hint(&f,0));
+  b[0].target=2;f.nb=2;assert(!air_source_taken_hint(&f,0));
+  f.nb=3;b[0].result=5;assert(air_source_taken_hint(&f,0)); /* pure value renumbering */
+  b[0].line=77;assert(!air_source_taken_hint(&f,0));
+  b[0].line=0;b[0].exit=AIR_JMP;assert(!air_source_taken_hint(&f,0));
+}
 int main(void) {
+  check_source_prob();
   check_switch_cfg();
   check_entry_contract();
   check_selective16();

@@ -1510,6 +1510,8 @@ static void help(void) {
          "  --[no-]air-c-dispatch-homes              Promote hot private switch locals across calls (opt-in)\n"
          "  --[no-]air-var-home-reuse                Reuse disjoint integer variable homes (opt-in)\n"
          "  --[no-]air-loop-cache                    Private loop scalar cache (explicit opt-in)\n"
+         "  --[no-]air-x64-scalar-fp-mem           Fold scalar FP memory operands at -O3 (opt-in)\n"
+         "  --[no-]air-dominated-facts              Reuse guarded values in small x64 AOT leaves (opt-in)\n"
          "  --air-x64-icache-align=N / --air-x64-icache-pad=N  Tune active x64 I-cache layout (default 64/0)\n"
          "  --[no-]air-c-sroa-snapshot               Elide short private copy temporaries (x64 O2+, opt-in)\n"
          "  --[no-]air-c-sroa-copy-out               Split private struct copy-outs (x64 O2+, opt-in)\n"
@@ -1555,6 +1557,7 @@ static void help(void) {
          "  --[no-]air-label-combine               Local combines on verified label functions (-O2+, opt-in)\n"
          "  --[no-]air-indirect-sccp               Bounded indirect-edge constant propagation (-O2+, opt-in)\n"
          "  --[no-]air-indirect-gvn                Dominator reuse across proven indirect edges (-O2+, opt-in)\n"
+         "  --air-x64-bucket-layout                 Opt-in bounded native x64 block placement\n"
          "  --air-opt-stats                         Print per-function x64 spill statistics\n"
          "  --[no-]air-global-regalloc            Whole-function x64 register allocation (default at -O3)\n\n"
          "Linux x86-64 SysV. Links use GNU binutils and the system GCC link driver.");

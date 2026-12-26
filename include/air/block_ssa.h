@@ -104,26 +104,12 @@ static int air_ssa_edges(const AirFunction *f, AirSsaEdges *g) {
   return air_ssa_edges_targets(f,g,NULL,0);
 }
 
-/* access: 0 unrelated, 1 read, 2 definition. The source of a definition
- * stays an ordinary in-block AIR value. */
-static int air_ssa_names(const AirSsaEdges *g, const AirFunction *f,
-                         const uint8_t *access, AirSsaNames *s, int live_only) {
-  unsigned tail[AIR_CFG_MAX_BLOCKS] = {0};
-  uint64_t exposed = 0, killed = 0, done = g->reachable;
-  memset(s, 0, sizeof *s);
-  while (done) {
-    unsigned k = air_cfg_take(&done);
-    const AirBlock *b = &f->block[k];
-    for (unsigned i = b->start; i < b->end; i++) {
-      if (access[i] == 2) {
-        tail[k] = AIR_SSA_DEF_BASE + i;
-        killed |= air_cfg_bit(k);
-      } else if (access[i] == 1 && !tail[k]) {
-        exposed |= air_cfg_bit(k);
-      }
-    }
-  }
-
+/* Both dense frame accesses and sparse virtual-slot accesses solve the
+ * same finite-height forward/backward dataflow on the same CFG. */
+static int air_ssa_solve_names(const AirSsaEdges *g,const AirFunction *f,
+                               const unsigned *tail,uint64_t exposed,uint64_t killed,
+                               AirSsaNames *s,int live_only) {
+  memset(s,0,sizeof *s);
   /* Only place phis where an incoming definition can reach a read. */
   uint64_t work = exposed;
   s->live = exposed;
@@ -161,12 +147,34 @@ static int air_ssa_names(const AirSsaEdges *g, const AirFunction *f,
     }
   }
   if (work) return 0;
-  done = g->reachable;
+  uint64_t done = g->reachable;
   while (done) {
     unsigned k = air_cfg_take(&done);
     if (s->in[k] == phi_base + k) s->phis |= air_cfg_bit(k);
   }
   return 1;
+}
+
+/* access: 0 unrelated, 1 read, 2 definition. The source of a definition
+ * stays an ordinary in-block AIR value. */
+static int air_ssa_names(const AirSsaEdges *g, const AirFunction *f,
+                         const uint8_t *access, AirSsaNames *s, int live_only) {
+  unsigned tail[AIR_CFG_MAX_BLOCKS] = {0};
+  uint64_t exposed = 0, killed = 0, done = g->reachable;
+  while (done) {
+    unsigned k = air_cfg_take(&done);
+    const AirBlock *b = &f->block[k];
+    for (unsigned i = b->start; i < b->end; i++) {
+      if (access[i] == 2) {
+        tail[k] = AIR_SSA_DEF_BASE + i;
+        killed |= air_cfg_bit(k);
+      } else if (access[i] == 1 && !tail[k]) {
+        exposed |= air_cfg_bit(k);
+      }
+    }
+  }
+
+  return air_ssa_solve_names(g,f,tail,exposed,killed,s,live_only);
 }
 
 /*@ predicate air_ssa_same_value(AirSsaFact a, AirSsaFact b) =
@@ -240,8 +248,9 @@ static inline AirSsaFact air_ssa_fact(const AirFunction *f, unsigned name,
   return air_ssa_fact_indexed(f,name,phi,frame,NULL);
 }
 
-static int air_ssa_phi_facts(const AirFunction *f, const AirSsaEdges *g,
-                             const AirSsaNames *s, AirSsaFact *phi, int frame) {
+static int air_ssa_phi_facts_indexed(const AirFunction *f, const AirSsaEdges *g,
+                                     const AirSsaNames *s, AirSsaFact *phi, int frame,
+                                     const unsigned *writes) {
   uint64_t work = s->phis;
   unsigned budget = AIR_SSA_BUDGET;
   while (work && budget) {
@@ -251,7 +260,7 @@ static int air_ssa_phi_facts(const AirFunction *f, const AirSsaEdges *g,
     AirSsaFact fact = {.kind = k ? AIR_SSA_PENDING : AIR_SSA_VARYING};
     while (incoming && fact.kind != AIR_SSA_VARYING) {
       unsigned p = air_cfg_take(&incoming);
-      fact = air_ssa_meet(fact, air_ssa_fact(f, s->out[p], phi, frame));
+      fact = air_ssa_meet(fact, air_ssa_fact_indexed(f, s->out[p], phi, frame, writes));
     }
     fact = air_ssa_meet(phi[k], fact);
     if (fact.kind != phi[k].kind) {
@@ -261,6 +270,89 @@ static int air_ssa_phi_facts(const AirFunction *f, const AirSsaEdges *g,
     }
   }
   return !work;
+}
+
+static inline int air_ssa_phi_facts(const AirFunction *f, const AirSsaEdges *g,
+                                    const AirSsaNames *s, AirSsaFact *phi, int frame) {
+  return air_ssa_phi_facts_indexed(f, g, s, phi, frame, NULL);
+}
+
+/* Sparse virtual-slot SSA over the slot's ascending access list (O(accesses)
+ * instead of O(f->nv) per slot), with O(1) indexed write-count lookup. */
+static int air_ssa_names_sparse(const AirSsaEdges *g, const AirFunction *f,
+                                const uint16_t *order, const uint8_t *kind,
+                                unsigned count, const uint8_t *blk_of,
+                                AirSsaNames *s, int live_only) {
+  unsigned tail[AIR_CFG_MAX_BLOCKS] = {0};
+  uint64_t exposed = 0, killed = 0;
+  for (unsigned p = 0; p < count; p++) {
+    unsigned i = order[p];
+    unsigned k = blk_of[i];
+    if (kind[p] == 2) {
+      tail[k] = AIR_SSA_DEF_BASE + i;
+      killed |= air_cfg_bit(k);
+    } else if (kind[p] == 1 && !tail[k]) {
+      exposed |= air_cfg_bit(k);
+    }
+  }
+  return air_ssa_solve_names(g,f,tail,exposed,killed,s,live_only);
+}
+
+static void air_ssa_slot_sparse(AirFunction *f, const AirSsaEdges *g,
+                                const uint16_t *order, uint8_t *kind,
+                                unsigned count, const uint8_t *blk_of,
+                                unsigned slot, unsigned *writes,
+                                const AirAllocation *a, AirSsaStats *stats) {
+  AirSsaNames s;
+  if (!air_ssa_names_sparse(g, f, order, kind, count, blk_of, &s, 0)) return;
+  AirSsaFact phi[AIR_CFG_MAX_BLOCKS] = {{0}};
+  if (!air_ssa_phi_facts_indexed(f, g, &s, phi, 0, writes)) return;
+  unsigned old_folds = stats->folds;
+  stats->slots++;
+  stats->phis += (unsigned)__builtin_popcountll(s.phis);
+  unsigned prev_k = UINT_MAX, name = AIR_SSA_UNDEF;
+  for (unsigned p = 0; p < count; p++) {
+    unsigned i = order[p];
+    unsigned k = blk_of[i];
+    if (k != prev_k) { prev_k = k; name = s.in[k]; }
+    if (kind[p] == 2) {
+      name = AIR_SSA_DEF_BASE + i;
+    } else if (kind[p] == 1) {
+      AirValue *v = &f->v[i];
+      AirSsaFact fact = air_ssa_fact_indexed(f, name, phi, 0, writes);
+      if (fact.kind == AIR_SSA_KNOWN && fact.type == v->type &&
+          (fact.root != AIR_VGET ||
+           (f->vars[fact.imm].type == v->type &&
+            f->vars[fact.imm].vec_bytes == v->vec_bytes))) {
+        *v = (AirValue){.op = fact.root, .aux = fact.aux, .type = v->type,
+                        .vec_bytes = v->vec_bytes, .imm = fact.imm, .line = v->line};
+        kind[p] = 0;
+        stats->folds++;
+      }
+    }
+  }
+  if (stats->folds != old_folds)
+    air_ssa_names_sparse(g, f, order, kind, count, blk_of, &s, 1);
+  prev_k = UINT_MAX;
+  int needed = 0;
+  for (unsigned p = count; p-- > 0;) {
+    unsigned i = order[p];
+    unsigned k = blk_of[i];
+    if (k != prev_k) {
+      prev_k = k;
+      needed = (g->succ[k] & s.live) != 0;
+    }
+    if (kind[p] == 1) {
+      needed = 1;
+    } else if (kind[p] == 2) {
+      if (!needed && a->last[i] == i + 1) {
+        f->v[i].op = AIR_NOP;
+        if (writes[slot]) writes[slot]--;
+        stats->dead++;
+      }
+      needed = 0;
+    }
+  }
 }
 
 static void air_ssa_slot(AirFunction *f, const AirSsaEdges *g, uint8_t *access,
@@ -364,18 +456,23 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa_caps(AirFunction *f,
   if(!air_ssa_indirect_targets(f,&targets,&nt))return stats;
   if(nt)frame_slots=0; /* virtual slots only; no new frame alias proof */
   unsigned left = max_slots;
-  unsigned char reads[AIR_SSA_LIMIT] = {0}, writes[AIR_SSA_LIMIT] = {0};
-  /* Intrusive lists in compact scratch, indexed by virtual slot. An earlier
-   * slot may change a store's input, but it never creates or retargets a
-   * VGET/VSET of another slot. A zero link ends the list. */
-  uint16_t heads[AIR_SSA_LIMIT] = {0}, links[AIR_SSA_LIMIT];
-  for (unsigned i = 0; i < f->nv; i++) {
+  unsigned char reads[AIR_SSA_LIMIT];
+  unsigned writes[AIR_SSA_LIMIT];
+  uint16_t heads[AIR_SSA_LIMIT], links[AIR_SSA_LIMIT];
+  if (f->nvars) {
+    memset(reads, 0, f->nvars * sizeof *reads);
+    memset(writes, 0, f->nvars * sizeof *writes);
+    memset(heads, 0, f->nvars * sizeof *heads);
+  }
+  /* Reverse walk builds each slot's intrusive list in ascending instruction
+   * order, allowing sparse O(accesses) SSA without scanning 0..f->nv per slot. */
+  for (unsigned i = f->nv; i-- > 0;) {
     const AirValue *v = &f->v[i];
     if ((!nt&&v->op == AIR_LADDR) || v->op == AIR_WASM_TRY ||
         v->op == AIR_WASM_LONGJMP || v->op == AIR_WASM_AOT_YIELD) { free(targets); return stats; }
     if (!a->last[i]) continue;
     if (v->op == AIR_VGET) reads[v->imm] = 1;
-    else if (v->op == AIR_VSET) writes[v->imm] = 1;
+    else if (v->op == AIR_VSET) writes[v->imm]++;
     else continue;
     links[i] = heads[v->imm];
     heads[v->imm] = (uint16_t)(i + 1);
@@ -384,17 +481,26 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa_caps(AirFunction *f,
   int graph=air_ssa_edges_targets(f,&g,targets,nt);
   free(targets);
   if(!graph)return stats;
-  uint8_t access[AIR_SSA_LIMIT] = {0};
+  uint8_t blk_of[AIR_SSA_LIMIT];
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->end > b->start)
+      memset(blk_of + b->start, (uint8_t)k, b->end - b->start);
+  }
+  uint16_t order[AIR_SSA_LIMIT];
+  uint8_t kind[AIR_SSA_LIMIT];
   for (unsigned slot = 0; slot < f->nvars && left; slot++) {
     if (!reads[slot] || !writes[slot]) continue;
+    unsigned count = 0;
     for (unsigned entry = heads[slot]; entry; entry = links[entry - 1]) {
       unsigned i = entry - 1;
-      if (f->v[i].op == AIR_VGET) access[i] = 1;
-      if (f->v[i].op == AIR_VSET) access[i] = 2;
+      if (!(g.reachable & air_cfg_bit(blk_of[i]))) continue;
+      AirOp op = f->v[i].op;
+      if (op == AIR_VGET) { order[count] = (uint16_t)i; kind[count++] = 1; }
+      else if (op == AIR_VSET) { order[count] = (uint16_t)i; kind[count++] = 2; }
     }
-    air_ssa_slot(f, &g, access, 0, 0, a, &stats);
-    for (unsigned entry = heads[slot]; entry; entry = links[entry - 1])
-      access[entry - 1] = 0;
+    if (count)
+      air_ssa_slot_sparse(f, &g, order, kind, count, blk_of, slot, writes, a, &stats);
     left--;
   }
   if (stats.folds || stats.dead) air_ssa_compact_vars(f);

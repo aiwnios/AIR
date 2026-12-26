@@ -662,31 +662,169 @@ static void x64_bind_slot_reads(const AirFunction *f, AirAllocation *a,
   }
 }
 
-/* A stable read of the old home dies by the preceding arithmetic
- * instruction. The x64 two-address emitter can therefore update the
- * home in place, including when it is also an input. */
-static void x64_bind_slot_results(const AirFunction *f, AirAllocation *a,
-                                   const X64Layout *l, unsigned leaf_reserved) {
+static int x64_hole_valid(const AirFunction *f, const AirAllocation *a, const X64Layout *l,
+                          unsigned i, unsigned start, unsigned end, int reg);
+
+static inline int x64_slot_result_op_ok(const AirFunction *f, const AirValue *v,
+                                        const AirBlock *b, unsigned def,
+                                        const X64Layout *l) {
+  switch (v->op) {
+  case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_AND: case AIR_OR: case AIR_XOR:
+  case AIR_NEG: case AIR_BNOT: case AIR_ZEXT: case AIR_SEXT: case AIR_COPY:
+  case AIR_ZERO: case AIR_ARG: case AIR_CALL: case AIR_LOAD:
+  case AIR_FRAME_ADDR: case AIR_DATA_ADDR: case AIR_SHORT_ADDR: case AIR_LADDR:
+  case AIR_SELECT: case AIR_X64_ROR_IMM: case AIR_X64_TZCNT:
+  case AIR_X64_BSR32: case AIR_X64_BSR64:
+    return 1;
+  case AIR_VGET:
+    return !(l->phi_moves && def == l->phi_first_read);
+  case AIR_ICMP:
+    return !(b->exit == AIR_JNZ && def == b->result);
+  case AIR_SHL: case AIR_SHR: case AIR_SAR:
+    return v->b < f->nv && f->v[v->b].op == AIR_IMM;
+  default:
+    return 0;
+  }
+}
+
+/* Bind a GPR result that feeds AIR_VSET(vid, def) directly into vid's
+ * dedicated register home r, eliminating `op/lea tmp; mov r, tmp` pairs.
+ * Works for both local linear-scan and global/segmented allocations, and
+ * allows def to remain live past VSET (e.g. `++p; *p`) whenever r is not
+ * overwritten or clobbered during [def, last[def]). */
+static inline void x64_bind_slot_results(const AirFunction *f, AirAllocation *a,
+                                         const X64Layout *l, unsigned leaf_reserved) {
+  if (f->nasms || l->classic_pop) return;
   unsigned stable = a->saved_gprs | leaf_reserved;
+  if (!stable) return;
   for (unsigned k = 0; k < f->nb; k++) {
-    for (unsigned i = f->block[k].start + 1; i < f->block[k].end; i++) {
-      const AirValue *set = &f->v[i], *v = &f->v[i-1];
-      if (set->op != AIR_VSET || set->a != i-1 || a->last[i-1] != i+1 ||
-          set->aux || v->type != f->vars[set->imm].type || air_is_xmm_type(v->type) ||
-          a->seg_off[i] - a->seg_off[i-1] != 1) continue;
+    if (a->block_flags && k < a->bcap && (a->block_flags[k] & AIR_BLK_VALID) &&
+        !(a->block_flags[k] & AIR_BLK_HAS_VSET))
+      continue;
+    const AirBlock *b = &f->block[k];
+    int has_edge = l->holes && l->holes->edge_plans && l->holes->edge_plans->by_block[k];
+    for (unsigned i = b->start + 1; i < b->end; i++) {
+      const AirValue *set = &f->v[i];
+      if (set->op != AIR_VSET || !a->last[i] || set->aux) continue;
       if (l->phi_moves && (i == l->phi_end_def[0] || i == l->phi_end_def[1])) continue;
-      int r = a->var_reg[set->imm];
-      if (r < 0 || !(stable & (1u << r))) continue;
-      switch (v->op) {
-      case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_AND: case AIR_OR: case AIR_XOR:
-      case AIR_NEG: case AIR_BNOT: case AIR_ZEXT: case AIR_SEXT: case AIR_COPY:
-      case AIR_ARG: case AIR_CALL: case AIR_LOAD: case AIR_DATA_ADDR:
-        break;
-      default: continue;
+      unsigned vid = (unsigned)set->imm;
+      if (vid >= f->nvars || air_is_xmm_type(f->vars[vid].type)) continue;
+      int r = a->var_reg[vid];
+      if (r < 0 || !(stable & (1u << (unsigned)r))) continue;
+
+      unsigned def = set->a;
+      if (def < b->start || def >= i) continue;
+      const AirValue *v = &f->v[def];
+      if (v->type != f->vars[vid].type || air_is_xmm_type(v->type)) continue;
+      if (a->reg[def] == r) continue;
+      unsigned end = a->last[def];
+      if (end < i + 1 || a->spill[def] < -1) continue;
+      if (has_edge && end > b->end) continue;
+      if (!x64_slot_result_op_ok(f, v, b, def, l)) continue;
+
+      if (a->seg_off) {
+        if (a->seg_off[def + 1] - a->seg_off[def] != 1) continue;
+        const AirSegment *sg = &a->segments[a->seg_off[def]];
+        if (sg->start != def || sg->end != end) continue;
+        if (a->move_off) {
+          unsigned m_lo = a->move_off[def];
+          unsigned m_hi = a->move_off[end < b->end ? end : b->end];
+          int has_mv = 0;
+          for (unsigned mi = m_lo; mi < m_hi; mi++)
+            if (a->seg_moves[mi].value == def) { has_mv = 1; break; }
+          if (has_mv) continue;
+        }
       }
-      AirSegment *s = &a->segments[a->seg_off[i-1]];
-      s->reg = a->reg[i-1] = r;
-      s->spill = a->spill[i-1] = -1;
+
+      /* 1. No earlier live value in r may survive past def (dying AT def is ok). */
+      int ok = 1;
+      for (unsigned u = b->start; u < def; u++) {
+        if (a->last[u] <= def + 1 || a->spill[u] < -1) continue;
+        if (air_is_xmm_type(f->v[u].type)) continue;
+        /* air_home_at falls back to reg[u] when this particular value
+         * has no segments, even if other values in the function do. */
+        if (a->seg_off && a->seg_off[u] < a->seg_off[u+1]) {
+          for (unsigned si = a->seg_off[u]; si < a->seg_off[u + 1]; si++) {
+            const AirSegment *sg = &a->segments[si];
+            if (sg->reg == r && sg->start < end && sg->end > def + 1) { ok = 0; break; }
+          }
+          if (!ok) break;
+        } else if (a->reg[u] == r) {
+          ok = 0;
+          break;
+        }
+      }
+      if (!ok) continue;
+
+      /* 2. Check (def, clob_end) for conflicting reads/writes/clobbers of r. */
+      unsigned clob_end = end <= b->end ? end : b->end;
+      int cs = (a->saved_gprs & (1u << (unsigned)r)) != 0;
+      for (unsigned j = def + 1; j < clob_end; j++) {
+        if (j == i) continue;
+        if (!a->last[j]) continue;
+        const AirValue *w = &f->v[j];
+        if (w->op == AIR_VGET) {
+          if (j < i && w->imm < f->nvars && !air_is_xmm_type(f->vars[w->imm].type) &&
+              a->var_reg[w->imm] == r) { ok = 0; break; }
+        } else if (w->op == AIR_VSET) {
+          if (w->imm < f->nvars && !air_is_xmm_type(f->vars[w->imm].type) &&
+              a->var_reg[w->imm] == r) { ok = 0; break; }
+        } else if (w->op == AIR_CALL || w->op == AIR_BOUNDS_CHECK || w->op == AIR_RAW_ASM) {
+          if (w->op == AIR_RAW_ASM || !cs) {
+            if (j < i || j + 1 < end || w->op != AIR_CALL) { ok = 0; break; }
+          }
+        } else if (w->op == AIR_SDIV || w->op == AIR_UDIV || w->op == AIR_SMOD ||
+                   w->op == AIR_UMOD || w->op == AIR_UMULHI) {
+          if ((AIR_X64_WORD_DIV_FIXED_MASK & (1u << (unsigned)r)) &&
+              (j < i || j + 1 < end)) { ok = 0; break; }
+        } else if ((w->op == AIR_SHL || w->op == AIR_SHR || w->op == AIR_SAR) &&
+                   w->b < f->nv && f->v[w->b].op != AIR_IMM) {
+          if (r == 1 && (j < i || j + 1 < end)) { ok = 0; break; }
+        }
+        /* Another value in (def, clob_end) using r as its register home (except
+         * post-VSET VGETs of the same register, which alias our new value). */
+        if (a->spill[j] >= -1 && !air_is_xmm_type(w->type)) {
+          int is_post_vget = j > i && w->op == AIR_VGET &&
+              w->imm < f->nvars && !air_is_xmm_type(f->vars[w->imm].type) &&
+              a->var_reg[w->imm] == r;
+          if (!is_post_vget) {
+            if (a->seg_off && a->seg_off[j] < a->seg_off[j+1]) {
+              for (unsigned si = a->seg_off[j]; si < a->seg_off[j + 1]; si++)
+                if (a->segments[si].reg == r) { ok = 0; break; }
+              if (!ok) break;
+            } else if (a->reg[j] == r) {
+              ok = 0;
+              break;
+            }
+          }
+        }
+      }
+      if (!ok) continue;
+
+      /* 3. In entry block 0, never overwrite an incoming argument register
+       *    before a later AIR_ARG reads it. */
+      if (k == 0) {
+        for (unsigned j = def + 1; j < b->end; j++) {
+          if (!a->last[j]) continue;
+          const AirValue *w = &f->v[j];
+          if (w->op == AIR_ARG && l->arg_is_reg[w->imm] &&
+              !air_is_xmm_type(w->type) && l->arg_loc[w->imm] == r) {
+            ok = 0;
+            break;
+          }
+        }
+        if (!ok) continue;
+      }
+
+      if (l->holes && !x64_hole_valid(f, a, l, def, def, end, r)) continue;
+
+      a->reg[def] = r;
+      a->spill[def] = -1;
+      if (a->seg_off) {
+        AirSegment *sg = &a->segments[a->seg_off[def]];
+        sg->reg = r;
+        sg->spill = -1;
+      }
     }
   }
 }

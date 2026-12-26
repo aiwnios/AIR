@@ -273,16 +273,25 @@ static inline void x64_mul_wide(X64Stream *s, unsigned src) {
   x64_put(s, 0xf7, 1);
   x64_put(s, 0xe0u | (src & 7u), 1);
 }
-static inline void x64_setcc(X64Stream *s, unsigned cc, unsigned dst) {
+/* MOVZX to r32 already clears the entire upper half of the 64-bit
+ * destination. A byte register numbered 4..7 still needs a REX prefix to
+ * select SPL/BPL/SIL/DIL instead of AH/CH/DH/BH. */
+static inline void x64_movzx_rr(X64Stream *s, unsigned dst, unsigned src, int width) {
+  unsigned rex = x64_rex_w(0, dst, 0, src);
+  if (rex != 0x40u || (width == 1 && src >= 4u)) x64_put(s, rex, 1);
+  x64_put(s, width == 1 ? 0xb60f : 0xb70f, 2);
+  x64_put(s, x64_modrm(dst, src), 1);
+}
+static inline void x64_setcc_byte(X64Stream *s, unsigned cc, unsigned dst) {
   if (dst >= 16) { s->failed = 1; return; }
   if (dst >= 4) x64_put(s, 0x40u | (dst >= 8 ? 1u : 0u), 1);
   x64_put(s, 0x0f, 1);
   x64_put(s, 0x90u | (cc & 15u), 1);
   x64_put(s, 0xc0u | (dst & 7u), 1);
-  /* movzx r64, r8 */
-  x64_put(s, x64_rex(dst, dst), 1);
-  x64_put(s, 0xb60f, 2);
-  x64_put(s, x64_modrm(dst, dst), 1);
+}
+static inline void x64_setcc(X64Stream *s, unsigned cc, unsigned dst) {
+  x64_setcc_byte(s, cc, dst);
+  if (!s->failed) x64_movzx_rr(s, dst, dst, 1);
 }
 static inline void x64_cmovcc(X64Stream *s, unsigned cc, unsigned dst, unsigned src) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
@@ -308,9 +317,7 @@ static inline void x64_tzcnt(X64Stream *s,unsigned dst,unsigned src,unsigned byt
   x64_put(s,0xbc0f,2);
   x64_put(s,x64_modrm(dst,src),1);
   if(bytes==2){ /* 16-bit writes do not clear the high bits of the GPR. */
-    x64_put(s,x64_rex(dst,dst),1);
-    x64_put(s,0xb70f,2);
-    x64_put(s,x64_modrm(dst,dst),1);
+    x64_movzx_rr(s,dst,dst,2);
   }
 }
 static inline void x64_bmi(X64Stream *s,unsigned dst,unsigned data,unsigned ctl,unsigned mode){
@@ -359,14 +366,8 @@ static inline void x64_sext(X64Stream *s, unsigned dst, unsigned src, int width)
 }
 static inline void x64_zext(X64Stream *s, unsigned dst, unsigned src, int width) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
-  if (width == 1) {
-    x64_put(s, x64_rex(dst, src), 1);
-    x64_put(s, 0xb60f, 2);
-    x64_put(s, x64_modrm(dst, src), 1);
-  } else if (width == 2) {
-    x64_put(s, x64_rex(dst, src), 1);
-    x64_put(s, 0xb70f, 2);
-    x64_put(s, x64_modrm(dst, src), 1);
+  if (width == 1 || width == 2) {
+    x64_movzx_rr(s, dst, src, width);
   } else {
     /* mov r32, r32 zero-extends to 64 bits */
     x64_put_rex_opt(s, 0, dst, 0, src);
@@ -382,15 +383,50 @@ static inline void x64_lea_disp(X64Stream *s, unsigned dst, unsigned base, int32
   x64_put(s, 0x8d, 1);
   x64_mem_disp(s, dst, base, disp);
 }
-/* LEA dst, [base + index]. The caller excludes index rsp/r12 (SIB no-index). */
+/* LEA dst, [base + index]. The caller excludes index rsp (SIB no-index). */
 static inline void x64_lea_sum(X64Stream *s, unsigned dst, unsigned base, unsigned index) {
-  if (dst >= 16 || base >= 16 || index >= 16 || (index & 7u) == 4u) {
+  if (dst >= 16 || base >= 16 || index >= 16 || index == 4u) {
     s->failed = 1;
     return;
   }
   x64_put_rex_opt(s, 1, dst, index, base);
   x64_put(s, 0x8d, 1);
   x64_mem_idx(s, dst, base, index);
+}
+static inline void x64_lea_scaled_disp(X64Stream *s, unsigned dst, unsigned base,
+                                       unsigned idx, unsigned scale, int32_t disp) {
+  if (dst >= 16 || base >= 16 || idx >= 16 || idx == 4u || scale > 3u) {
+    s->failed = 1;
+    return;
+  }
+  x64_put_rex_opt(s, 1, dst, idx, base);
+  x64_put(s, 0x8d, 1);
+  x64_mem_scaled_disp(s, dst, base, idx, scale, disp);
+}
+/* LEA dst, [idx*(1<<scale) + disp32] (SIB no-base form: mod=00, SIB.base=5). */
+static inline void x64_lea_index_disp(X64Stream *s, unsigned dst, unsigned idx,
+                                      unsigned scale, int32_t disp) {
+  if (dst >= 16 || idx >= 16 || idx == 4u || scale > 3u) {
+    s->failed = 1;
+    return;
+  }
+  x64_put_rex_opt(s, 1, dst, idx, 0);
+  x64_put(s, 0x8d, 1);
+  x64_put(s, ((dst & 7u) << 3) | 4u, 1);
+  x64_put(s, (scale << 6) | ((idx & 7u) << 3) | 5u, 1);
+  x64_put(s, (uint32_t)disp, 4);
+}
+static inline void x64_mem_alu_scaled_disp(X64Stream *s, unsigned opcode, int wide,
+                                           unsigned reg, unsigned base, int idx,
+                                           unsigned scale, int32_t disp) {
+  if (reg >= 16 || base >= 16 || idx < -1 || idx >= 16 || idx == 4 || scale > 3u) {
+    s->failed = 1;
+    return;
+  }
+  x64_put_rex_opt(s, wide, reg, idx < 0 ? 0u : (unsigned)idx, base);
+  x64_put(s, (uint8_t)opcode, 1);
+  if (idx < 0) x64_mem_disp(s, reg, base, disp);
+  else x64_mem_scaled_disp(s, reg, base, (unsigned)idx, scale, disp);
 }
 static inline void x64_lea_mul_359(X64Stream *s, unsigned dst, unsigned lhs,
                                    unsigned scale, int wide) {
@@ -421,13 +457,10 @@ static inline void x64_x87_mem(X64Stream *s, unsigned base, int32_t disp, int po
 static inline void x64_load_mem(X64Stream *s, unsigned dst, unsigned base,
                                 int32_t disp, int width, int is_signed) {
   if (dst >= 16 || base >= 16) { s->failed = 1; return; }
-  if (width == 1) {
-    x64_put(s, x64_rex(dst, base), 1);
-    x64_put(s, is_signed ? 0xbe0f : 0xb60f, 2);
-    x64_mem_disp(s, dst, base, disp);
-  } else if (width == 2) {
-    x64_put(s, x64_rex(dst, base), 1);
-    x64_put(s, is_signed ? 0xbf0f : 0xb70f, 2);
+  if (width == 1 || width == 2) {
+    x64_put_rex_opt(s, is_signed, dst, 0, base);
+    x64_put(s, width == 1 ? (is_signed ? 0xbe0f : 0xb60f)
+                          : (is_signed ? 0xbf0f : 0xb70f), 2);
     x64_mem_disp(s, dst, base, disp);
   } else if (width == 4) {
     if (is_signed) {
@@ -450,12 +483,30 @@ static inline void x64_load_scaled_disp(X64Stream *s, unsigned dst, unsigned bas
   if (dst >= 16 || base >= 16 || idx >= 16 || idx == 4 || scale > 3) {
     s->failed = 1; return;
   }
-  x64_put_rex_opt(s, width != 4 || sign, dst, idx, base);
+  x64_put_rex_opt(s, (width != 1 && width != 2 && width != 4) || sign, dst, idx, base);
   unsigned op = width == 1 ? (sign ? 0xbe0f : 0xb60f)
               : width == 2 ? (sign ? 0xbf0f : 0xb70f)
               : width == 4 && sign ? 0x63 : 0x8b;
   x64_put(s, op, op > 255 ? 2 : 1);
   x64_mem_scaled_disp(s, dst, base, idx, scale, disp);
+}
+/* Only when the result's sole observable bits are the low byte. Prefer
+ * MOVZX if a byte destination needs an otherwise unnecessary REX prefix:
+ * the partial register write then saves no bytes and may add a dependency. */
+static inline void x64_load_byte_low(X64Stream *s, unsigned dst, unsigned base, int32_t disp) {
+  if (dst >= 16 || base >= 16) { s->failed = 1; return; }
+  if (dst >= 4 && dst < 8 && base < 8) { x64_load_mem(s,dst,base,disp,1,0); return; }
+  unsigned rex=x64_rex_w(0,dst,0,base);
+  if (rex!=0x40u || dst>=4) x64_put(s,rex,1);
+  x64_put(s,0x8a,1); x64_mem_disp(s,dst,base,disp);
+}
+static inline void x64_load_byte_low_scaled(X64Stream *s, unsigned dst, unsigned base,
+                                            unsigned idx, unsigned scale, int32_t disp) {
+  if (dst>=16 || base>=16 || idx>=16 || idx==4 || scale>3) { s->failed=1; return; }
+  if (dst>=4 && dst<8 && base<8 && idx<8) { x64_load_scaled_disp(s,dst,base,idx,scale,1,0,disp); return; }
+  unsigned rex=x64_rex_w(0,dst,idx,base);
+  if (rex!=0x40u || dst>=4) x64_put(s,rex,1);
+  x64_put(s,0x8a,1); x64_mem_scaled_disp(s,dst,base,idx,scale,disp);
 }
 static inline void x64_store_scaled_disp(X64Stream *s, unsigned base, unsigned idx,
                                     unsigned scale, unsigned src, int width, int32_t disp) {
@@ -711,6 +762,39 @@ static inline void x64_scalar_store_scaled_disp(X64Stream *s, unsigned base, uns
     x64_put(s, 0x110f, 2);
   }
   x64_mem_scaled_disp(s, src, base, idx, scale, disp);
+}
+enum { X64_SCALAR_RIP = 16 };
+static inline void x64_scalar_op_mem(X64Stream *s, unsigned op, unsigned dst, unsigned lhs,
+                                     unsigned base, int index, unsigned scale,
+                                     int32_t disp, int single) {
+  int rip = base == X64_SCALAR_RIP && index < 0;
+  if (rip) base = 5;
+  unsigned idx = index < 0 ? 0u : (unsigned)index;
+  if (dst >= 16 || lhs >= 16 || base >= 16 || idx >= 16 || idx == 4 || scale > 3) {
+    s->failed = 1; return;
+  }
+  /* UCOMIS has no destination or VEX.vvvv source. The encoded register
+   * is the first input, including for the existing swapped LT/LE lowering. */
+  int cmp = op == 0x2e;
+  if (s->use_vex_sse) {
+    unsigned pp = cmp ? (single ? 0u : 1u) : (single ? 2u : 3u);
+    x64_vex128_sib_w(s, dst, cmp ? 0 : lhs, base, idx, pp, 1, 0);
+  } else {
+    if (cmp) {
+      if (!single) x64_put(s, 0x66, 1);
+    } else {
+      x64_movapd(s, dst, lhs);
+      x64_put(s, single ? 0xf3 : 0xf2, 1);
+    }
+    x64_put_rex_opt(s, 0, dst, idx, base);
+    x64_put(s, 0x0f, 1);
+  }
+  x64_put(s, op, 1);
+  if (rip) {
+    x64_put(s, ((dst & 7u) << 3) | 5u, 1);
+    x64_put(s, 0, 4);
+  } else if (index < 0) x64_mem_disp(s, dst, base, disp);
+  else x64_mem_scaled_disp(s, dst, base, idx, scale, disp);
 }
 static inline void x64_scalar_op(X64Stream *s, unsigned op, unsigned dst, unsigned src, int single) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
@@ -973,6 +1057,22 @@ static inline void x64_movdqu_ldst(X64Stream *s, unsigned xmm, unsigned base,
   }
   x64_mem_disp(s, xmm, base, disp);
 }
+static inline void x64_movdqu_ldst_scaled_disp(X64Stream *s, unsigned xmm, unsigned base,
+                                               unsigned idx, unsigned scale, int32_t disp,
+                                               int store) {
+  if (xmm >= 16 || base >= 16 || idx >= 16 || idx == 4u || scale > 3u) {
+    s->failed = 1; return;
+  }
+  if (s->use_vex_sse) {
+    x64_vex128_sib_w(s, xmm, 0, base, idx, 2, 1, 0);
+    x64_put(s, store ? 0x7f : 0x6f, 1);
+  } else {
+    x64_put(s, 0xf3, 1);
+    x64_put_rex_opt(s, 0, xmm, idx, base);
+    x64_put(s, store ? 0x7f0f : 0x6f0f, 2);
+  }
+  x64_mem_scaled_disp(s, xmm, base, idx, scale, disp);
+}
 
 /* 4-byte (movd) or 8-byte (movq) unaligned load/store between XMM and memory. */
 static inline void x64_movdq_small_ldst(X64Stream *s, unsigned xmm, unsigned base,
@@ -1063,11 +1163,31 @@ static inline void x64_pd_op38(X64Stream *s, unsigned opcode, unsigned dst,
   x64_put(s, (uint8_t)(0xc0u | ((dst & 7u) << 3) | (src & 7u)), 1);
 }
 
+static inline void x64_vex256_sib_w(X64Stream *s, unsigned dst, unsigned src1,
+                                    unsigned base, unsigned idx, unsigned pp,
+                                    unsigned map, unsigned w) {
+  unsigned r = (dst >> 3) & 1u, x = (idx >> 3) & 1u, b = (base >> 3) & 1u;
+  x64_put(s, 0xc4, 1);
+  x64_put(s, (uint8_t)(((r ^ 1u) << 7) | ((x ^ 1u) << 6) | ((b ^ 1u) << 5) |
+                      (map & 0x1fu)), 1);
+  x64_put(s, (uint8_t)(((w & 1u) << 7) | ((~src1 & 0xfu) << 3) | (1u << 2) |
+                      (pp & 3u)), 1);
+}
+
 static inline void x64_ymm_load(X64Stream *s, unsigned ymm, unsigned base,
                                int32_t disp) {
   x64_vex256(s, ymm, 0, base, 2); /* vmovdqu ymm, [base+disp] */
   x64_put(s, 0x6f, 1);
   x64_mem_disp(s, ymm, base, disp);
+}
+static inline void x64_ymm_load_scaled_disp(X64Stream *s, unsigned ymm, unsigned base,
+                                            unsigned idx, unsigned scale, int32_t disp) {
+  if (ymm >= 16 || base >= 16 || idx >= 16 || idx == 4u || scale > 3u) {
+    s->failed = 1; return;
+  }
+  x64_vex256_sib_w(s, ymm, 0, base, idx, 2, 1, 0);
+  x64_put(s, 0x6f, 1);
+  x64_mem_scaled_disp(s, ymm, base, idx, scale, disp);
 }
 
 static inline void x64_ymm_store(X64Stream *s, unsigned ymm, unsigned base,
@@ -1075,6 +1195,15 @@ static inline void x64_ymm_store(X64Stream *s, unsigned ymm, unsigned base,
   x64_vex256(s, ymm, 0, base, 2); /* vmovdqu [base+disp], ymm */
   x64_put(s, 0x7f, 1);
   x64_mem_disp(s, ymm, base, disp);
+}
+static inline void x64_ymm_store_scaled_disp(X64Stream *s, unsigned ymm, unsigned base,
+                                             unsigned idx, unsigned scale, int32_t disp) {
+  if (ymm >= 16 || base >= 16 || idx >= 16 || idx == 4u || scale > 3u) {
+    s->failed = 1; return;
+  }
+  x64_vex256_sib_w(s, ymm, 0, base, idx, 2, 1, 0);
+  x64_put(s, 0x7f, 1);
+  x64_mem_scaled_disp(s, ymm, base, idx, scale, disp);
 }
 
 /* Three-operand VEX.256 register operation: dst = src1 OP src2. */
@@ -1206,35 +1335,43 @@ static inline void x64_pd_op_mem(X64Stream *s, unsigned opcode, unsigned xmm,
   x64_mem_disp(s, xmm, base, disp);
 }
 
-static inline void x64_copy_run(X64Stream *s, unsigned dst, unsigned src,
-                                unsigned tmp, unsigned xmm, size_t size, int backward,int use_sse) {
+static inline void x64_copy_run_disp(X64Stream *s, unsigned dst, int32_t dst_disp,
+                                     unsigned src, int32_t src_disp,
+                                     unsigned tmp, unsigned xmm, size_t size,
+                                     int backward, int use_sse) {
   int32_t off = backward ? (int32_t)size : 0;
   int32_t rem = (int32_t)size;
   while (use_sse && rem >= 16) {
     if (backward) off -= 16;
-    x64_movdqu_ldst(s, xmm, src, off, 0);
-    x64_movdqu_ldst(s, xmm, dst, off, 1);
+    x64_movdqu_ldst(s, xmm, src, src_disp + off, 0);
+    x64_movdqu_ldst(s, xmm, dst, dst_disp + off, 1);
     if (!backward) off += 16;
     rem -= 16;
   }
   for (int w = 8; w >= 1; w >>= 1) {
     while (rem >= w) {
       if (backward) off -= w;
-      x64_load_mem(s, tmp, src, off, w, 0);
-      x64_store_mem(s, dst, off, tmp, w);
+      x64_load_mem(s, tmp, src, src_disp + off, w, 0);
+      x64_store_mem(s, dst, dst_disp + off, tmp, w);
       if (!backward) off += w;
       rem -= w;
     }
   }
 }
 
-static inline void x64_memcpy_small(X64Stream *s, unsigned dst, unsigned src,
-                                    unsigned tmp, unsigned xmm, unsigned xmm2,
-                                    size_t size,int use_sse) {
+static inline void x64_copy_run(X64Stream *s, unsigned dst, unsigned src,
+                                unsigned tmp, unsigned xmm, size_t size, int backward,int use_sse) {
+  x64_copy_run_disp(s, dst, 0, src, 0, tmp, xmm, size, backward, use_sse);
+}
+
+static inline void x64_memcpy_small_disp(X64Stream *s, unsigned dst, int32_t dst_disp,
+                                         unsigned src, int32_t src_disp,
+                                         unsigned tmp, unsigned xmm, unsigned xmm2,
+                                         size_t size, int use_sse) {
   /* A single chunk loads every source byte before its only store. Even
    * overlapping and identical addresses need no direction check. */
   if (size == 1 || size == 2 || size == 4 || size == 8 || (size == 16 && use_sse)) {
-    x64_copy_run(s, dst, src, tmp, xmm, size, 0,use_sse);
+    x64_copy_run_disp(s, dst, dst_disp, src, src_disp, tmp, xmm, size, 0, use_sse);
     return;
   }
   /* Two overlapping 16-byte chunks cover 17..32 bytes. Every load precedes
@@ -1243,12 +1380,13 @@ static inline void x64_memcpy_small(X64Stream *s, unsigned dst, unsigned src,
    * supplies the final value for the overlap. */
   if (use_sse && size > 16 && size <= 32) {
     int32_t tail = (int32_t)size - 16;
-    x64_movdqu_ldst(s, xmm, src, tail, 0);
-    x64_movdqu_ldst(s, xmm2, src, 0, 0);
-    x64_movdqu_ldst(s, xmm2, dst, 0, 1);
-    x64_movdqu_ldst(s, xmm, dst, tail, 1);
+    x64_movdqu_ldst(s, xmm, src, src_disp + tail, 0);
+    x64_movdqu_ldst(s, xmm2, src, src_disp, 0);
+    x64_movdqu_ldst(s, xmm2, dst, dst_disp, 1);
+    x64_movdqu_ldst(s, xmm, dst, dst_disp + tail, 1);
     return;
   }
+  if (dst_disp || src_disp) { s->failed = 1; return; }
   x64_cmp_rr(s, dst, src);
   unsigned jbe_site = x64_jcc_rel32(s, 0x6); /* jbe fwd */
   x64_copy_run(s, dst, src, tmp, xmm, size, 1,use_sse);
@@ -1262,10 +1400,17 @@ static inline void x64_memcpy_small(X64Stream *s, unsigned dst, unsigned src,
   if (!s->failed && jmp_site + 4 <= s->len) memcpy(s->bytes + jmp_site, &d2, 4);
 }
 
-static inline void x64_memset_small(X64Stream *s, unsigned dst, unsigned tmp,
-                                    unsigned xmm, size_t size, unsigned byte,int use_sse) {
+static inline void x64_memcpy_small(X64Stream *s, unsigned dst, unsigned src,
+                                    unsigned tmp, unsigned xmm, unsigned xmm2,
+                                    size_t size,int use_sse) {
+  x64_memcpy_small_disp(s, dst, 0, src, 0, tmp, xmm, xmm2, size, use_sse);
+}
+
+static inline void x64_memset_small_disp(X64Stream *s, unsigned dst, int32_t dst_disp,
+                                         unsigned tmp, unsigned xmm, size_t size,
+                                         unsigned byte, int use_sse) {
   uint64_t magic = air_small_fill_word(byte);
-  int32_t off = 0, rem = (int32_t)size;
+  int32_t off = dst_disp, rem = (int32_t)size;
   const int vectors = use_sse && rem >= 16;
   /* Zero and all-ones vectors need no GPR broadcast. Only materialize
    * the scalar word if no vector is emitted or a scalar tail uses it. */
@@ -1291,6 +1436,11 @@ static inline void x64_memset_small(X64Stream *s, unsigned dst, unsigned tmp,
     off += w;
     rem -= w;
   }
+}
+
+static inline void x64_memset_small(X64Stream *s, unsigned dst, unsigned tmp,
+                                    unsigned xmm, size_t size, unsigned byte,int use_sse) {
+  x64_memset_small_disp(s, dst, 0, tmp, xmm, size, byte, use_sse);
 }
 
 /* VEX.NDS.256 encodings; src1=0 gives encoded vvvv=1111 for

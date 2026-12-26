@@ -208,6 +208,8 @@ void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
   case ATTR_UNINITIALIZED: flag="uninitialized";a->uninitialized=true;break;
   case ATTR_RETURNS_TWICE: flag="returns_twice";a->returns_twice=true;break;
   case ATTR_GNU_INLINE:    flag="gnu_inline";a->gnu_inline=true;break;
+  case ATTR_HOT:           flag="hot";a->heat|=FE_HEAT_HOT;break;
+  case ATTR_COLD:          flag="cold";a->heat|=FE_HEAT_COLD;break;
   case ATTR_NOINLINE:      flag="noinline";a->noinline=true;break;
   case ATTR_ALWAYS_INLINE: flag="always_inline";a->always_inline=true;break;
   default:break;
@@ -260,7 +262,7 @@ void fe_attr_merge(FeAttrs **out,FeAttrs *a) {
     d->nodiscard=a->nodiscard;
     if(ad)fe_attr_diag_ensure(d)->nodiscard_at=ad->nodiscard_at;
   }
-  d->packed|=a->packed;
+  d->packed|=a->packed;d->heat|=a->heat;
   d->maybe_unused|=a->maybe_unused;d->used|=a->used;d->retain|=a->retain;d->weak|=a->weak;d->always_inline|=a->always_inline;d->noinline|=a->noinline;d->gnu_inline|=a->gnu_inline;d->uninitialized|=a->uninitialized;d->returns_twice|=a->returns_twice;
   d->noipa|=a->noipa;d->has_cleanup|=a->has_cleanup;
   if(a->ctor_priority){
@@ -321,6 +323,7 @@ void fe_attr_validate(Parser *p,FeAttrs *a,FeAttrTarget target) {
   }
   if(dg&&dg->gnu_const.path&&target!=ATTR_FUNCTION)
     fe_warn(dg->gnu_const,"'const' attribute ignored [-Wattributes]");
+  if(target!=ATTR_FUNCTION)a->heat=FE_HEAT_NONE;
   if(a->gnu_inline && target!=ATTR_FUNCTION)
     fe_error(a->loc,"gnu_inline requires a function declaration");
   if((a->ctor_priority||a->dtor_priority)&&target!=ATTR_FUNCTION)

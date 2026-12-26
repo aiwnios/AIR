@@ -689,6 +689,10 @@ static CV ccall(CL *c,const Expr *e){
       free(shape);
     }
   }
+  if(direct&&da&&da->heat==FE_HEAT_COLD){
+    if(!call)call=fe_alloc(sizeof *call); /* annotated zero-argument call only */
+    call->source_cold=true;
+  }
   if(call)call->native_ieee_fma=direct&&direct->ieee_fma_builtin&&!callback&&ft==direct->type;
   i.call=call;
   return ci(c,i);
@@ -762,7 +766,15 @@ static int cstatic_truth(const Expr *e){return cstatic_truth_depth(e,4);}
 static void ctest_known(CL *c,const Expr *e,CV value,CB yes,CB no,SrcLoc at){
   int truth=cstatic_truth(e);
   if(truth>=0)cjump(c,truth?yes:no,at);
-  else cbranch(c,ccast(c,e->type,value,c->boolean,at),yes,no,at);
+  else {
+    /* Only follow casts which preserve zero versus nonzero. No arithmetic
+       inference and no additional evaluation of the controlling expression. */
+    const Expr *q=e;
+    while(!q->source_truth&&q->kind==X_CAST&&fe_is_integer(q->a->type)&&
+          fe_is_integer(q->type)&&(q->type->kind==TY_BOOL||q->type->bits>=q->a->type->bits))q=q->a;
+    ci(c,(CirInst){.op=CIR_BRANCH,.a=ccast(c,e->type,value,c->boolean,at),
+       .yes=yes,.no=no,.source_truth=q->source_truth,.loc=at});c->ended=true;
+  }
 }
 #include "emit_cir_vla.inc"
 #include "emit_cir_expr.inc"
@@ -1525,6 +1537,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
     c.f->loc=v->loc;
     c.f->ms_abi=ft->ms_abi;
     c.f->section=va?va->section:NULL;
+    c.f->source_heat=va?va->heat:FE_HEAT_NONE;
     c.f->retain=va&&va->retain;
     /* Keep debug-visible ordinary functions unless optimized and the source
        actually referenced them. A prior caller may disappear after folding. */

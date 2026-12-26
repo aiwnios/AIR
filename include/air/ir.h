@@ -477,8 +477,8 @@ enum {
    * Keep an explicit graph choice independent of scheduling without
    * widening library JIT eligibility or changing its default. */
   AIR_X64_OPT_GRAPH_FAST_AOT = 32u,
-  /* Recompute cheap spilled values (address constants) at each use instead
-   * of reserving a spill slot. Zero keeps the ordinary spill path. x86-64 only. */
+  /* Recompute cheap spilled addresses at use. The global x86-64 allocator
+   * can also form single-use addresses directly in call argument registers. */
   AIR_X64_OPT_REMAT = 64u,
   /* Thread CFG edges through transparent forwarder chains beyond the
    * always-on local forwarding, with a bounded number of rewrites. x86-64 only. */
@@ -582,7 +582,14 @@ typedef struct {
   /* Vector memory-home SSA: homes found, forwarded reads, dead copies. */
   unsigned vssa_homes, vssa_forwards, vssa_copies_dead, vssa_reg_phis;
   unsigned multi_address_groups, multi_address_uses;
+  unsigned source_blocks_moved,source_inverted; /* never reported as measured PGO */
 } AirX64OptStats;
+
+/* Typed, caller-owned, source-only likelihood. Keeping it outside AirBlock
+ * leaves the densely accessed block ABI untouched. A terminator or CFG
+ * replacement that cannot establish matching edge identities loses the hint. */
+typedef struct { unsigned target; int line; uint16_t taken; } AirSourceEdge;
+typedef struct { unsigned nb; const AirSourceEdge *edge; } AirSourceHints;
 
 typedef struct AirFunction {
   AirValue *v;
@@ -616,6 +623,9 @@ typedef struct AirFunction {
    * Not serialized; deferred snapshots clear it, same-function AOT trials
    * explicitly carry the original witness. */
   uint8_t c_void_result;
+  /* Native C producer permits read-only literals after code and guarantees
+   * at least eight-byte entry alignment. Former padding, feature 37 only. */
+  uint8_t c_fp_literals;
   int is_vararg;
   int is_aot;
   uint8_t enable_unroll; /* Run bounded known-trip loop unroll before codegen. */
@@ -631,7 +641,9 @@ typedef struct AirFunction {
   uint8_t x64_skip_rax_setup; /* allow elision on proven private calls */
   /* Power-of-two ELF entry alignment in bytes, 1..64. Only read when
    * AIR_X64_OPT_ICACHE_ELF_ENTRY is set alongside ICACHE_LAYOUT: unmarked
-   * producer records may contain arbitrary old padding in this byte. */
+   * producer records may contain arbitrary old padding in this byte.
+   * Explicit X64_BUCKET_LAYOUT producer policy separately certifies this
+   * same physical alignment without enabling the legacy planner. */
   uint8_t x64_icache_entry_align;
   uint32_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
   uint8_t native_schedule_full; /* AOT only: full native scheduler without e-graph. */
@@ -718,6 +730,7 @@ typedef struct AirFunction {
    * offsets, but AirFunction's public size grows; rebuild consumers and
    * library together. Not serialized, never a hardware capability. */
   AirFeatures features;
+  const AirSourceHints *source_hints; /* borrowed; stable old field offsets, rebuild consumers */
 } AirFunction;
 
 /* Typed consumers do not infer features from ISA. A zero feature record
@@ -725,6 +738,18 @@ typedef struct AirFunction {
  * rejected by air_valid(), just as for other descriptor options. */
 static inline int air_function_feature_enabled(const AirFunction *f, AirOptFeatureId id) {
   return f && (f->x64_opt_flags & AIR_OPT_FEATURES) && air_features_test(&f->features,id);
+}
+/* This is deliberately separate from branch_prob: source guesses are not
+ * observations and must not veto CFG optimizers. Zero is unknown; otherwise
+ * subtract one to recover [0,1000], including both exact endpoints. */
+static inline unsigned air_source_taken_hint(const AirFunction *f,unsigned k) {
+  if(!air_function_feature_enabled(f,AIR_OPT_FEATURE_SOURCE_HINTS))return 0;
+  const AirSourceHints *h=f->source_hints;
+  if(!h||!h->edge||h->nb!=f->nb||k>=f->nb||f->block[k].exit!=AIR_JNZ||
+     f->block[k].target>=f->nb||
+     h->edge[k].target!=f->block[k].target||
+     h->edge[k].line!=f->block[k].line||h->edge[k].taken>1001)return 0;
+  return h->edge[k].taken;
 }
 /* Migrated feature consumers use a legacy request only for unmarked
  * producers. A marked empty feature set is an explicit veto. */
@@ -758,8 +783,12 @@ static inline void air_function_restore_trial_features(AirFunction *dst, const A
     air_function_set_features(dst,src->features);
     if (air_features_test(&src->features,AIR_OPT_FEATURE_ICACHE_TUNING))
       dst->x64_icache_tuning=src->x64_icache_tuning;
+    if (air_features_test(&src->features,AIR_OPT_FEATURE_SOURCE_HINTS))
+      dst->source_hints=src->source_hints;
     if (air_features_test(&src->features,AIR_OPT_FEATURE_VOID_RETURN))
       dst->c_void_result=src->c_void_result;
+    if (air_features_test(&src->features,AIR_OPT_FEATURE_X64_SCALAR_FP_MEM))
+      dst->c_fp_literals=src->c_fp_literals;
   }
 }
 

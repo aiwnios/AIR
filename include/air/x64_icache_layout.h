@@ -162,6 +162,8 @@ static inline const unsigned *air_x64_icache_succ_view(const AirFunction *f,
 static inline double air_x64_icache_jnz_prob(const AirFunction *f, unsigned k,
                                              int target_is_backedge) {
   if (f->branch_prob) return (double)f->branch_prob[k] / 65536.0;
+  unsigned source=air_source_taken_hint(f,k);
+  if(!f->block_counts&&source)return (double)(source-1)/1000.0;
   const AirBlock *b = &f->block[k];
   if (target_is_backedge) return 0.9;
   const AirBlock *t = &f->block[b->target];
@@ -1061,6 +1063,8 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
   free(rpo); free(rpo_index); free(succ); free(pred); free(edges);
   return 1;
 }
+
+#include "x64_bucket_layout.h"
 
 /* The extra CFG and switch-end scratch are paid only for explicitly opted-in
  * switched native ELF functions. A declined/oversized/opaque CFG keeps the

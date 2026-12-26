@@ -35,7 +35,7 @@ jobs:
           cmake -S . -B build-aircc -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DAIR_BUILD_C23=ON -DAIR_BUILD_TESTS=ON
           cmake --build build-aircc --parallel 2 --target \
-            aircc airc airc23-fe airdb air_c23_asm_register_effects_test air_c23_pp_probe air_c23_small_string air_c23_scoped_scratch test_a64_cross
+            aircc airc airc23-fe airdb air_c23_asm_register_effects_test air_c23_pp_probe air_c23_sroa_scratch air_c23_small_string air_c23_scoped_scratch test_a64_cross
       - name: Verify LLVM Thin and Full LTO across translation units
         env:
           AIR_REQUIRE_LLVM_LTO: '1'

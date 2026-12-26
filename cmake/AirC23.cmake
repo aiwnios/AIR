@@ -235,6 +235,14 @@ if(AIR_BUILD_TESTS)
     --aircc "$<TARGET_FILE:aircc>" --frontend "$<TARGET_FILE:airc23-fe>" --cc "${CMAKE_C_COMPILER}")
   set_tests_properties(air_c23_terminal_return_rule PROPERTIES TIMEOUT 90)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    add_test(NAME air_c23_source_heat_hints COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/source_heat_hints.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_source_heat_hints PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+    add_test(NAME air_c23_source_bucket_layout_matrix COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/source_bucket_layout_matrix.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_source_bucket_layout_matrix PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     add_test(NAME air_c23_posit_source_types COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/posit-types/check.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_posit_source_types PROPERTIES TIMEOUT 90)

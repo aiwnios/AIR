@@ -281,6 +281,7 @@ enum {
   FE_UNUSED_PARAMETER = 8, FE_UNUSED_LABEL = 16
 };
 typedef struct FeAttrs FeAttrs;
+typedef enum { FE_HEAT_NONE, FE_HEAT_HOT, FE_HEAT_COLD, FE_HEAT_CONFLICT } FeHeat;
 typedef enum {
   FE_VIS_NONE, FE_VIS_DEFAULT, FE_VIS_HIDDEN, FE_VIS_INTERNAL, FE_VIS_PROTECTED
 } FeVisibility;
@@ -302,7 +303,7 @@ struct FeAttrs {
   uint32_t visibility : 3, /* FeVisibility (ELF symbol visibility) */
   packed : 1, maybe_unused : 1, used : 1, retain : 1, weak : 1,
       always_inline : 1, noinline : 1, gnu_inline : 1, uninitialized : 1,
-      returns_twice : 1,
+      returns_twice : 1, heat : 2, /* FeHeat; declaration, never part of a type */
       noipa : 1, /* mirrors diag->noipa_at.path != NULL */
   has_cleanup : 1; /* mirrors diag->cleanup.text != NULL */
 };
@@ -329,7 +330,7 @@ static inline unsigned fe_align_decode(uint8_t code) {
 typedef enum {
   ATTR_NONE, ATTR_DEPRECATED, ATTR_NODISCARD, ATTR_NORETURN, ATTR_FALLTHROUGH,
   ATTR_MAYBE_UNUSED, ATTR_SECTION, ATTR_USED, ATTR_RETAIN, ATTR_WEAK,
-  ATTR_ALIAS, ATTR_ALWAYS_INLINE, ATTR_NOINLINE, ATTR_NOIPA, ATTR_GNU_INLINE,
+  ATTR_ALIAS, ATTR_ALWAYS_INLINE, ATTR_HOT, ATTR_COLD, ATTR_NOINLINE, ATTR_NOIPA, ATTR_GNU_INLINE,
   ATTR_UNINITIALIZED, ATTR_RETURNS_TWICE, ATTR_VISIBILITY, ATTR_GNU_CONST,
   ATTR_CLEANUP, ATTR_CONSTRUCTOR, ATTR_DESTRUCTOR, ATTR_LEGACY_DEPRECATED
 } FeAttrKind;
@@ -653,7 +654,8 @@ struct Expr {
   static_const_definition_seen : 1; /* X_VAR: initialized definition visible at this use. */
   uint16_t posit_op : 4, /* X_POSIT_MATH / X_POSIT_STRING elementary function selector */
   has_range_init : 1, /* side table holds shared immutable GNU range recipe */
-  large_index : 1; /* side table holds > UINT32_MAX initializer index */
+  large_index : 1, /* side table holds > UINT32_MAX initializer index */
+  source_truth : 10; /* expectation of a nonzero result, per mille + 1; 0 absent */
   uint32_t index32; /* low 32 bits of element ordinal in parent aggregate initializer */
   Type *type; /* resolved expression result type */
   Expr *a, *b, *next; /* primary/secondary operands; next links call args or init-list items */

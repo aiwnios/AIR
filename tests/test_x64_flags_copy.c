@@ -8,7 +8,7 @@
 #include <sys/mman.h>
 
 enum Kind { REG, STACK, INVERT, RESULT_COPY, ALU, CALL_USE, RAW, PIN, OBSERVER,
-            DEBUG, VOLATILE_STORE, ZERO_COPY, TWO_COPIES, NCASES };
+            DEBUG, VOLATILE_STORE, ZERO_COPY, TWO_COPIES, COALESCED, NCASES };
 
 static unsigned calls;
 static uint64_t echo(uint64_t u) { ++calls; return u; }
@@ -42,6 +42,9 @@ static void check(AirTarget abi,AirCc cc,enum Kind kind) {
     {.op=AIR_IMM,.type=AIR_U64,.imm=255},
     {.op=AIR_XOR,.type=AIR_U64,.a=11,.b=12}
   };
+  /* A variable shift uses CL and is not result-coalesced into the AirVar.
+   * Keep a real register MOV for the REG and INVERT positive cases. */
+  if(kind==REG||kind==INVERT){v[4]=(AirValue){.op=AIR_SHR,.type=AIR_U64,.a=0,.b=1};v[7].a=4;}
   if(kind==RESULT_COPY) v[7].a=5;
   if(kind==ALU){v[6]=(AirValue){.op=AIR_SUB,.type=AIR_U64,.a=0,.b=1};v[7].a=6;}
   if(kind==CALL_USE){v[6]=(AirValue){.op=AIR_CALL,.type=AIR_U64,.a=3};v[7].a=6;}
@@ -63,6 +66,7 @@ static void check(AirTarget abi,AirCc cc,enum Kind kind) {
       .argc=4,.param_cap=4,.param_f64=params,.pin_regs={12},.npins=kind==PIN,
       .asms=&raw,.nasms=kind==RAW,.asmcap=1,.calls=&call,.ncalls=kind==CALL_USE,.callcap=1,
       .call_args=&carg,.ncall_args=kind==CALL_USE,.call_argcap=1,.x64_debug=kind==DEBUG?debug:NULL,
+      .frame_size=(kind==REG||kind==STACK||kind==INVERT)?16:0,
       .block_counts=kind==INVERT?counts:NULL,.x64_opt_stats=&stats};
   AirMachineCode mc={0}; AirRelocs rel={0};
   assert(air_compile_detailed(abi,&f,&mc,&rel,NULL) && !rel.count);
@@ -70,7 +74,14 @@ static void check(AirTarget abi,AirCc cc,enum Kind kind) {
   /* The fixture only contains small immediates. Verify exact instruction
    * boundaries for CMP r64,r64; MOV r64,r64 or MOV [rbp+disp],r64; Jcc.
    * An incumbent direct CMP/Jcc does not match this three-instruction shape. */
-  unsigned matched=0;
+  /* Keep the original three-instruction cases by requesting a raw frame;
+   * the separate frameless case may bind the variable to the input itself. */
+  unsigned matched=0,direct=0;
+  for(size_t n=0;n+4<mc.size;n++){
+    const uint8_t *q=mc.bytes+n;
+    direct += (q[0]&0xf8)==0x48 && q[1]==0x39 && (q[2]&0xc0)==0xc0 &&
+      q[3]==0x0f && (q[4]&0xf0)==0x80;
+  }
   for(size_t n=0;n+8<mc.size;n++) {
     const uint8_t *q=mc.bytes+n;
     if((q[0]&0xf8)!=0x48 || q[1]!=0x39 || (q[2]&0xc0)!=0xc0 ||
@@ -82,6 +93,7 @@ static void check(AirTarget abi,AirCc cc,enum Kind kind) {
     matched += j && n+j+1<mc.size && q[j]==0x0f && (q[j+1]&0xf0)==0x80;
   }
   assert(matched==(kind==REG||kind==STACK||kind==INVERT));
+  assert(direct==(kind==COALESCED));
   void *p=mmap(NULL,mc.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);assert(p!=MAP_FAILED);
   memcpy(p,mc.bytes,mc.size);assert(!mprotect(p,mc.size,PROT_READ|PROT_EXEC));
   uint64_t (*sys)(uint64_t,uint64_t,void*,uintptr_t)=p;
@@ -93,6 +105,7 @@ static void check(AirTarget abi,AirCc cc,enum Kind kind) {
     else { a=a*UINT64_C(6364136223846793005)+1;bv^=bv<<13;bv^=bv>>7;bv^=bv<<17; }
     uint64_t seen=~a;int c=pred(cc,a,bv);
     uint64_t val=kind==RESULT_COPY||kind==CALL_USE?(uint64_t)c:kind==ALU?a-bv:kind==ZERO_COPY?0:kind==TWO_COPIES&&!c?(uint64_t)c:a;
+    if(kind==REG||kind==INVERT) val=a>>(bv&63);
     uint64_t got=abi==AIR_TARGET_X64_WIN64?ms(a,bv,&seen,(uintptr_t)w_echo):sys(a,bv,&seen,(uintptr_t)echo);
     assert(got==(c?(val^255):val+17));assert(seen==(kind==VOLATILE_STORE?a:~a));
   }

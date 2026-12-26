@@ -171,6 +171,7 @@ int main(int argc,char **argv) {
   int fma_seq=-1, bmi_seq=-1, bmi2_seq=-1;
   int inline_small=-1;
   int rotate_idioms=-1;
+  bool source_heat_hints=true;
   bool lowbits_operands=true;
   int inline_branchy=-1,inline_proven_callbacks=-1;
   int inline_residency=-1;
@@ -193,9 +194,10 @@ int main(int argc,char **argv) {
   bool inner_mem2reg=false;
   bool graph_labels=false;
   int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_edge_transfers=-1,regional_split=-1;
-  bool loop_cache=false,loop_forward=false,sched_hazard_cert=true;
+  bool dominated_facts=false,loop_cache=false,loop_forward=false,sched_hazard_cert=true;
   bool icache_tuning=false;
-  bool x64_void_return=true,x64_narrow_store_load=true;
+  bool x64_scalar_fp_mem=false;
+  bool x64_void_return=true,x64_narrow_store_load=true,x64_bucket_layout=false;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   int air_cfg_cleanup=-1; /* Tier default; explicit on/off overrides the final -O. */
   int indirect_mem2reg=0, indirect_ssa=0, label_sched=0, label_combine=0, indirect_sccp=0, indirect_gvn=0;
@@ -648,6 +650,7 @@ int main(int argc,char **argv) {
   /* Computed-goto mem2reg is guarded by the private/address-not-taken scan
      and the must-def closure over every indirect source. On by default at
      -O2; the explicit flag still wins in both directions. */
+  cir_options.source_heat_hints=source_heat_hints&&opt_tier>=1&&!kernel;
   cir_options.indirect_mem2reg=indirect_mem2reg>0||(indirect_mem2reg==0&&opt_tier>=2);
   cir_options.indirect_ssa=opt_tier>=2&&indirect_ssa>0;
   cir_options.label_sched=opt_tier>=2&&label_sched>0;
@@ -716,7 +719,7 @@ int main(int argc,char **argv) {
   /* Tier 2+ gets the bounded allocator extras by default; -O1 stays lean
      (scoped_mem2reg + direct local codegen) for fast compiles. */
   int allocator_tier=opt_tier>=2||cir_options.schedule>=CIR_SCHEDULE_EGRAPH;
-  cir_options.air_multi_address=air_multi_address!=0;
+  cir_options.air_multi_address=air_multi_address>0||(air_multi_address==0&&allocator_tier);
   cir_options.air_remat=air_remat>0||(air_remat==0&&allocator_tier);
   cir_options.air_cfg_thread=air_cfg_thread>0||(air_cfg_thread==0&&allocator_tier);
   /* Proven frame-range / exact-address / C-restrict alias facts and same-block
@@ -1117,6 +1120,9 @@ int main(int argc,char **argv) {
     bool aggressive=cir_options.aggressive_aot&&!debug&&!cir_options.async_unwind&&
                     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
     cir_options.features_valid=true;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_X64_BUCKET_LAYOUT,
+      native_cross_x64&&!explicit_mabi&&x64_bucket_layout&&opt_tier>=1&&
+      !debug&&!cir_options.async_unwind&&!cir_options.pgo_gen_path);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_UNROLL_JAM,
       native_cross_x64&&aggressive&&!explicit_mabi&&cir_options.air_unroll&&unroll_jam);
     bool sroa_eligible=native_cross_x64&&opt_tier>=2&&!debug&&!cir_options.no_sse&&
@@ -1128,6 +1134,10 @@ int main(int argc,char **argv) {
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_ICACHE_TUNING,
       native_cross_x64&&icache_tuning);
     cir_options.x64_void_return=aggressive&&native_cross_x64&&!explicit_mabi&&x64_void_return;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_X64_SCALAR_FP_MEM,
+      x64_scalar_fp_mem&&native_cross_x64&&opt_tier==3&&cir_options.global_regalloc&&
+      !explicit_mabi&&!kernel&&!cir_options.no_sse&&!debug&&!cir_options.async_unwind&&
+      !cir_options.pgo_gen_path&&!cir_options.pgo_use_path);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_NARROW_STORE_LOAD,
         aggressive&&native_cross_x64&&!explicit_mabi&&x64_narrow_store_load);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SSA,
@@ -1159,6 +1169,7 @@ int main(int argc,char **argv) {
    * The certificate veto applies also to RV64 and other RISC producers,
    * independently of the cross-SSA feature-record attestation above. */
   air_features_set(&cir_options.features,AIR_OPT_FEATURE_LOOP_CACHE,loop_cache);
+  air_features_set(&cir_options.features,AIR_OPT_FEATURE_DOMINATED_FACTS,dominated_facts);
   air_features_set(&cir_options.features,AIR_OPT_FEATURE_LOOP_FORWARD,loop_forward);
   air_features_set(&cir_options.features,AIR_OPT_FEATURE_NO_SCHED_HAZARD_CERT,!sched_hazard_cert);
   /* A custom RISC profile may move arguments or saved registers into the

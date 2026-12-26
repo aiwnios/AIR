@@ -800,6 +800,8 @@ void cir_dump(FILE *out,const CirModule *m) {
         if (i->op==CIR_JUMP||i->op==CIR_BRANCH||i->op==CIR_LABEL_ADDR) {
           if (i->yes) fprintf(out," bb%u",i->yes);
           if (i->op==CIR_BRANCH && i->no) fprintf(out," bb%u",i->no);
+          if (i->op==CIR_BRANCH && i->source_truth)
+            fprintf(out," source-p=%u/1000",(unsigned)i->source_truth-1);
         }
         fputc('\n',out);
       }

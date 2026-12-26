@@ -6,10 +6,10 @@ cc=str(Path(sys.argv[1]).resolve())
 host=os.environ.get('HOST_CC','cc')
 src=r'''
 /* Fuel bounds every edge, including the two self loops. The physical header
-   following an unconditional jump exercises a permissible one-byte pad. */
+   following an unconditional jump exercises real alignment padding. */
 unsigned walk(unsigned n, const unsigned *p, unsigned x) {
 L0: if (!n--) return x;
-    x ^= x >> 14; if (x & 4) goto L1; goto L3;
+    x ^= x >> 14; x += 7; if (x & 4) goto L1; goto L3;
 L1: if (!n--) return x + 1;
     x ^= x >> 12; if (x & 32) goto L1; goto L2;
 L2: if (!n--) return x + 2;

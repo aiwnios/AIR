@@ -1106,7 +1106,7 @@ static unsigned feature(PP *p, Tok op, Seq a) {
     }
   }
   if (fe_eq(op, "__has_attribute") || (gnu && cattribute)) {
-    return named(t,"cleanup") || named(t,"deprecated") || named(t, "packed") || named(t, "aligned") || named(t, "mode") || named(t,"section") || named(t,"used") || named(t,"retain") || named(t,"weak") || named(t,"alias") || named(t,"uninitialized") || named(t,"gnu_inline") || named(t,"visibility") || named(t,"noipa") || named(t,"unused") || named(t,"constructor") || named(t,"destructor");
+    return named(t,"hot") || named(t,"cold") || named(t,"cleanup") || named(t,"deprecated") || named(t, "packed") || named(t, "aligned") || named(t, "mode") || named(t,"section") || named(t,"used") || named(t,"retain") || named(t,"weak") || named(t,"alias") || named(t,"uninitialized") || named(t,"gnu_inline") || named(t,"visibility") || named(t,"noipa") || named(t,"unused") || named(t,"constructor") || named(t,"destructor");
   }
   if (cattribute) {
     /* Recognition for argument/placement diagnostics does not by itself

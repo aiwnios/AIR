@@ -227,12 +227,17 @@ static bool cir_inline_clone_inst(CirInst *dst, const CirInst *src,
     }
     sw->cases = cs;
     i.dispatch = sw;
-  } else if (i.op == CIR_CALL && i.call) {
+  } else if (i.op == CIR_CALL && i.call && i.call->nargs) {
+    /* A source-only annotation can leave a zero-argument call descriptor.
+       It is immutable and carries no value IDs. Borrow it rather than
+       treating cir_call_alloc(0)'s canonical NULL as a failed clone after
+       committing the caller's block splice. */
     CirCall *nc = cir_call_alloc(i.call->nargs, i.call->nfixed,
                                  i.call->arg_types != NULL);
     if (!nc) return false;
     nc->nargs = i.call->nargs;
     nc->nfixed = i.call->nfixed;
+    nc->source_cold = i.call->source_cold;
     for (unsigned z = 0; z < i.call->nargs; z++) {
       nc->args[z] = ids[i.call->args[z]];
       if (i.call->arg_types) nc->arg_types[z] = i.call->arg_types[z];

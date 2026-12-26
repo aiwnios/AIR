@@ -6,6 +6,7 @@
 #include "air/slp.h"
 #include "air/block_gvn.h"
 #include "air/block_loop_cache.h"
+#include "air/block_dominated_facts.h"
 #include "air/block_loop_forward.h"
 #include "air/tier.h"
 #include "air/cross_source.h"
@@ -146,7 +147,10 @@ typedef struct {
   CirType stored_type;
   CirCodeModel code_model;
   CirTarget target;
-  unsigned fn_align;bool verbose_asm,function_sections,cold_text;
+  unsigned fn_align;bool verbose_asm,function_sections,cold_text,hot_text,source_heat_hints;
+  uint8_t *cold_blocks; /* only for O1+ callers with a direct cold call; CIR block IDs */
+  AirSourceEdge *source_edges;
+  AirSourceHints source_hints;
   unsigned *param_slot,*param_abi;
   Cfi *cfi;unsigned ncfi,cficap;
   DebugFiles *debug;
@@ -1506,6 +1510,10 @@ static void prepare(Fn *s) {
           v->entry_candidate=j==0&&s->promote_entry_locals;
         }
       }
+      if(i->op==CIR_CALL&&s->source_heat_hints&&i->sym&&i->call&&i->call->source_cold){
+        if(!s->cold_blocks)s->cold_blocks=fe_alloc(c->len+1);
+        s->cold_blocks[j+1]=1;
+      }
       /* Physical frame introspection exposes addresses not expressed in CIR. */
       if(i->op==CIR_FRAME_ADDRESS){s->forward_local_stores=false;all_locals_no_escape=false;}
       if(cir_returns_twice(i)||cir_opaque_memory_barrier(i)||i->op==CIR_FRAME_ADDRESS||
@@ -1544,6 +1552,21 @@ static void prepare(Fn *s) {
          (i->op==CIR_CALL&&(cir_returns_twice(i)||!i->sym)))
         s->promote_entry_locals=false;
     }
+  }
+  /* Only a single-entry direct successor predicts this particular branch.
+     A cold callee in a shared join gives no evidence about which edge led
+     there. The second pass is paid only by functions calling a cold symbol.
+     Unknown or many-way predecessor sets simply forgo this secondary hint. */
+  if(s->cold_blocks)for(size_t j=0;j<c->len;j++){
+    const CirBlock *b=&c->blocks[j];const CirInst *t=&b->inst[b->len-1];
+    if(t->op==CIR_INDIRECT_JUMP||t->op==CIR_SWITCH){
+      free(s->cold_blocks);s->cold_blocks=NULL;break;
+    }
+    CirId ids[2];unsigned n=0;
+    if(t->op==CIR_BRANCH||t->op==CIR_JUMP)ids[n++]=t->yes;
+    if(t->op==CIR_BRANCH)ids[n++]=t->no;
+    for(unsigned a=0;a<n;a++)if(s->cold_blocks[ids[a]]&&s->cold_blocks[ids[a]]<3)
+      ++s->cold_blocks[ids[a]];
   }
   if(all_locals_no_escape)f->cir_frame_private=1;
   if(guard_lowbits&&lowbits_may_cycle&&!(label_blocks&&indirect_dispatch))
@@ -2023,6 +2046,22 @@ static void translate(Fn *s) {
          comparisons and their complements differ for NaN. AIR folds an
          integer comparison followed by ZERO directly to inverse flags. */
       out->result=invert?put(s,AIR_ZERO,AIR_U64,cond,0,0,0):cond;
+      unsigned source=term->source_truth;
+      if(!source&&s->cold_blocks){
+        bool y=s->cold_blocks[term_yes]==2,n=s->cold_blocks[term_no]==2;
+        if(y!=n)source=y?101:901;
+      }
+      if(s->source_heat_hints&&source&&term_yes!=term_no){
+        /* CIR records P(yes); AIR records P(taken). A folded branch is never
+           an observation. Preexisting AIR optimizers may drop these facts. */
+        if(!s->source_edges){
+          s->source_edges=calloc(f->nb,sizeof *s->source_edges);
+          if(!s->source_edges)fe_error(s->at,"out of memory compiling branch hints");
+          s->source_hints=(AirSourceHints){f->nb,s->source_edges};f->source_hints=&s->source_hints;
+          air_features_set(&f->features,AIR_OPT_FEATURE_SOURCE_HINTS,1);
+        }
+        s->source_edges[bi]=(AirSourceEdge){out->target,out->line,invert?1002-source:source};
+      }
       if(!invert&&term_no!=j+1)
         f->block[bi+1]=(AirBlock){.start=f->nv,.end=f->nv,.exit=AIR_JMP,
           .target=s->blockmap[term_no],.line=(int)s->at.line};
@@ -2183,6 +2222,8 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
     fputs("\t.section ",out);quoted(out,name);
     fputs(c->retain?",\"axR\",@progbits\n":",\"ax\",@progbits\n",out);
   }
+  else if(s->hot_text)
+    fputs("\t.section .text.hot,\"ax\",@progbits\n",out);
   else if(s->cold_text)
     fputs("\t.section .text.unlikely,\"ax\",@progbits\n",out);
   else fputs("\t.text\n",out);
@@ -3141,12 +3182,17 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       mod_target==CIR_TARGET_X86_64&&!m->lto&&local_pic&&m->nlinks<=32&&!verify_placement;
   bool void_request=scalar_sinks&&options->x64_void_return;
   bool narrow_request=scalar_sinks&&air_features_test(&native_features,AIR_OPT_FEATURE_NARROW_STORE_LOAD);
+  air_features_set(&native_features,AIR_OPT_FEATURE_SOURCE_HINTS,0);
   air_features_set(&native_features,AIR_OPT_FEATURE_VOID_RETURN,0);
   air_features_set(&native_features,AIR_OPT_FEATURE_NARROW_STORE_LOAD,0);
   bool loop_cache=options&&air_features_test(&options->features,AIR_OPT_FEATURE_LOOP_CACHE)&&
       !m->lto&&options->global_regalloc&&
       !options->pgo_gen_path&&!options->pgo_use_path&&!verify_placement&&
       mod_target==CIR_TARGET_X86_64&&!wasm_target;
+  bool dominated_facts=options&&options->features_valid&&options->aggressive_aot&&
+      air_features_test(&options->features,AIR_OPT_FEATURE_DOMINATED_FACTS)&&
+      !m->lto&&options->global_regalloc&&!options->pgo_gen_path&&!options->pgo_use_path&&
+      !verify_placement&&mod_target==CIR_TARGET_X86_64&&!wasm_target;
   const bool sched_hazard_cert=mod_target!=CIR_TARGET_X86_64&&
       !(options&&air_features_test(&options->features,AIR_OPT_FEATURE_NO_SCHED_HAZARD_CERT));
   bool loop_forward=options&&air_features_test(&options->features,AIR_OPT_FEATURE_LOOP_FORWARD)&&!m->lto&&
@@ -3192,6 +3238,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(s.cold_text)s.fn_align=0;
       else if(fnplan.align_log2[j]>s.fn_align)s.fn_align=fnplan.align_log2[j];
     }
+    s.source_heat_hints=options&&options->features_valid&&options->source_heat_hints&&fn_target==CIR_TARGET_X86_64&&
+      !s.src->ms_abi&&!s.placement&&!options->pgo_gen_path;
+    if(s.source_heat_hints&&s.src->source_heat==FE_HEAT_HOT){s.hot_text=true;s.cold_text=false;}
+    if(s.source_heat_hints&&s.src->source_heat==FE_HEAT_COLD)s.cold_text=true;
     if(options && fn_target==CIR_TARGET_X86_64 && !s.src->ms_abi)
       s.f.x64_select=options->x64_select;
     s.f.loop_idioms=options&&options->loop_idioms;
@@ -3210,6 +3260,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->features_valid&&
          (s.target==CIR_TARGET_X86_64||s.target==CIR_TARGET_AARCH64)) {
         AirFeatures features=native_features;
+        if(s.src->ms_abi||m->lto||verify_placement)
+          air_features_set(&features,AIR_OPT_FEATURE_X64_SCALAR_FP_MEM,0);
         if((void_request||narrow_request)&&!s.src->ms_abi&&!s.src->variadic&&!s.src->weak){
           bool scalar=s.src->result.kind==CIR_VOID||s.src->result.kind==CIR_PTR||
                       (s.src->result.kind==CIR_INT&&s.src->result.bits<=64);
@@ -3572,6 +3624,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(air_pgo_attach(&s.f,&pgo_prof,s.src->name,&pgo_hints)){
         pgo_matched++;
         fn_pgo_matched=true;
+        /* A matching observation supersedes source section intent. The
+           measured policy below sinks zero-entry definitions as before. */
+        if(s.source_heat_hints&&(s.src->source_heat==FE_HEAT_HOT||s.src->source_heat==FE_HEAT_COLD)){
+          s.hot_text=false;s.cold_text=fn_layout&&fnplan.cold[j];
+        }
         fn_pgo_entry=pgo_hints.block_counts?pgo_hints.block_counts[0]:0;
         /* Proven cold function (0 entry executions in matching profile):
          * move to .text.unlikely so hot functions pack densely in L1i. */
@@ -3615,6 +3672,21 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         pgo_recs[npgo_recs++]=(CirPgoRec){s.src->name,cnt_name,fp,orig_nb};
       }
     }
+    /* Like inline switch tables, literals require readable native text.
+     * Certify the actual .p2align after layout. Never raise user alignment. */
+    if(air_function_feature_enabled(&s.f,AIR_OPT_FEATURE_X64_SCALAR_FP_MEM)&&
+       s.target==CIR_TARGET_X86_64&&s.fn_align>=3&&!s.src->section&&!s.src->retain&&
+       !s.placement&&!s.src->ms_abi&&!s.f.x64_debug&&!s.f.x64_cfi)
+      s.f.c_fp_literals=1;
+    if(air_function_feature_enabled(&s.f,AIR_OPT_FEATURE_X64_BUCKET_LAYOUT)){
+      /* Resolve after PGO's source section/entry alignment decisions; do
+       * not claim ownership of explicit placement or alter the old pass. */
+      if(s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&!s.src->section&&
+         !s.src->retain&&!s.placement&&!s.f.x64_debug&&!s.f.x64_cfi){
+        s.f.x64_icache_entry_align=(uint8_t)(1u<<(s.fn_align<6?s.fn_align:6));
+        if(options&&options->opt_stats)s.f.x64_opt_stats=&shared_stats;
+      }else air_features_set(&s.f.features,AIR_OPT_FEATURE_X64_BUCKET_LAYOUT,0);
+    }
     AirTarget air_target;
     switch(s.target){
       case CIR_TARGET_X86_64: air_target=AIR_TARGET_X64_SYSV;break;
@@ -3655,18 +3727,22 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
            c23_passes_safe(s.src,options,false,false);
     }
     int compiled=0;
-    if(loop_cache&&!sources&&!s.src->ms_abi&&s.f.is_aot&&
+    if((loop_cache||(dominated_facts&&!s.f.ncalls&&s.f.nb>=3&&s.f.nv<=AIR_DF_VALUES))&&!sources&&!s.src->ms_abi&&s.f.is_aot&&
        s.f.nb<=AIR_CFG_MAX_BLOCKS&&s.f.nv<=AIR_LC_VALUES&&
        c23_passes_safe(s.src,options,false,false)){
       AirLoopCache plan; AirFunction trial;
-      if(air_loop_cache_plan(&s.f,&plan)&&air_function_clone(&s.f,&trial)){
+      AirDominatedFacts facts;
+      unsigned fields=0,reads=0,threads=0;
+      bool cache=loop_cache&&air_loop_cache_plan(&s.f,&plan);
+      if((cache||(dominated_facts&&air_df_analyze(&s.f,&facts)))&&
+         air_function_clone(&s.f,&trial)){
         trial.x64_opt_flags=s.f.x64_opt_flags;
         trial.x64_icache_entry_align=s.f.x64_icache_entry_align;
         air_function_restore_trial_features(&trial,&s.f);
         trial.x64_opt_stats=s.f.x64_opt_stats;
         AirX64OptStats saved={0};
         if(trial.x64_opt_stats)saved=*trial.x64_opt_stats;
-        if(air_loop_cache_apply(&trial,&plan)){
+        if(cache?air_loop_cache_apply(&trial,&plan):air_df_apply(&trial,&facts,&fields,&reads,&threads)){
           AirMachineCode tc={0};AirRelocs tr={0};
           /* For small functions the C adapter uses its existing virtual-home
            * allocator. Do not invent a source identity or change the global
@@ -3675,7 +3751,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                         air_compile_detailed(air_target,&trial,&tc,&tr,NULL);
           if(compiled){
             code=tc;rel=tr;s.f.x64_frame_base_disp=trial.x64_frame_base_disp;
-            if(getenv("AIR_LOOP_CACHE_TRACE"))
+            if(!cache&&options->opt_stats)
+              fprintf(out,"\t# AIR dominated facts %s: branches=%u fields=%u loads=%u threads=%u\n",
+                  s.src->name,(unsigned)__builtin_popcountll(facts.fold),fields,reads,threads);
+            if(cache&&getenv("AIR_LOOP_CACHE_TRACE"))
               fprintf(stderr,"loop-cache %s header=%u reads=%u writes=%u exits=%u seed=%s\n",
                   s.src->name,plan.head,plan.reads,plan.writes,__builtin_popcountll(plan.exits),
                   plan.move?"header":"existing");
@@ -3771,7 +3850,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(s.f.x64_opt_flags&AIR_X64_OPT_CFG_THREAD)
         fprintf(out,"\t# AIR cfg-thread %s: edges=%u blocks=%u\n",s.src->name,
                 shared_stats.cfg_threads,shared_stats.cfg_blocks);
-      if((s.f.x64_opt_flags&AIR_X64_OPT_ICACHE_LAYOUT)&&options->opt_stats)
+      if(shared_stats.source_blocks_moved&&options->opt_stats)
+        fprintf(out,"\t# AIR source heat %s: moved=%u inverted=%u\n",s.src->name,
+                shared_stats.source_blocks_moved,shared_stats.source_inverted);
+      if(((s.f.x64_opt_flags&AIR_X64_OPT_ICACHE_LAYOUT)||
+          air_function_feature_enabled(&s.f,AIR_OPT_FEATURE_X64_BUCKET_LAYOUT))&&options->opt_stats)
         fprintf(out,"\t# AIR icache %s: moved=%u aligned=%u pad_bytes=%u fallthroughs=%u->%u"
                 " lines=%.1f->%.1f btb=%u->%u moves=%u extra_jmps=%u inverted=%u\n",
                 s.src->name,shared_stats.pgo_blocks_moved,shared_stats.icache_aligned,
@@ -3803,7 +3886,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     free(s.f.v);free(s.f.block);free(s.f.vars);free(s.f.calls);free(s.f.call_args);free(s.f.param_f64);free(s.f.param_restrict);free((void *)s.f.param_stack);
     free(s.f.switches);free(s.f.switch_cases);
     free(s.debug_locs);free(s.debug_rows);
-    free(s.cfi);free(s.inline_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
+    free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
     if(hazard_certs){
       for(unsigned bi=0;bi<s.f.nb;bi++)air_cir_hazard_certificate_dispose(&hazard_certs[bi]);
       free(hazard_certs);

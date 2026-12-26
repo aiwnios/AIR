@@ -115,6 +115,7 @@ static int x64_generate_allocated(AirFunction *f, AirAllocation *a, X64Layout *l
   if (holes) free(holes->tree);
   free(layout->arg_is_reg);
   free(layout->arg_loc);
+  x64_layout_free_plans(layout);
   free(off.value);
   free(off.end);
   free(off.block);
@@ -140,6 +141,7 @@ static int x64_codegen_assigned(AirFunction *f, AirAllocation *a, AirMachineCode
     if (holes) free(holes->tree);
     free(layout.arg_is_reg);
     free(layout.arg_loc);
+    x64_layout_free_plans(&layout);
     return air_compile_fail(error, "x86-64 code generation or relocation failed", 0);
   }
   return x64_generate_allocated(f, a, &layout, out, relocs, error, holes);
@@ -432,6 +434,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
         x64_var_region_split_try(f, &a, &pre_stats, out, relocs, x64_codegen_assigned)) {
       free(base_layout.arg_is_reg);
       free(base_layout.arg_loc);
+      x64_layout_free_plans(&base_layout);
       air_release_allocation(&a);
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
       if (f == &guarded) entry->x64_frame_base_disp = guarded.x64_frame_base_disp;
@@ -444,6 +447,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     } else {
       free(base_layout.arg_is_reg);
       free(base_layout.arg_loc);
+      x64_layout_free_plans(&base_layout);
       ok = air_compile_fail(error, "x86-64 code generation or relocation failed", 0);
     }
     air_release_allocation(&a);
