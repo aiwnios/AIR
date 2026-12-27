@@ -1309,7 +1309,10 @@ cc_library(
         "c23/frontend/*.h",
         "tools/assemblair/*.h",
     ]),
-    textual_hdrs = AIRCC_ASM_TABLES + ["src/abi_profile.c"] + glob([
+    textual_hdrs = AIRCC_ASM_TABLES + [
+        "c23/x86_extra_features.def",
+        "src/abi_profile.c",
+    ] + glob([
         "c23/*.inc",
         "c23/frontend/*.inc",
     ]),
