@@ -974,6 +974,493 @@ static void semantics(Source *s, FeOptions *options, bool dump, bool allow_wrap,
   free(pp.data);
 }
 
+
+/* Clone detection uses real parser statement/compound ranges, not the
+   renderer. Compare original-spelling token sequences and verify hash
+   collisions; never claim equivalence across different macro expansions. */
+typedef struct {
+  Source source;
+  Tokens pp;
+  size_t *raw_ids;
+  size_t *covered;
+  const Type **binding_types;
+  size_t *previous_binding;
+} CloneUnit;
+typedef struct {
+  size_t unit, begin, end;
+  uint64_t hash;
+} Clone;
+typedef struct {
+  Clone *data;
+  size_t len, cap;
+  CloneUnit *units;
+  size_t min_tokens;
+  bool rename_locals;
+} Clones;
+typedef struct {
+  const Stmt *stmt;
+  size_t begin, end;
+} CloneStmt;
+typedef struct {
+  size_t first, end, tokens;
+} CloneGroup;
+
+static void *clone_grow(void *p, size_t *cap, size_t size) {
+  if (*cap > SIZE_MAX / 2 || (*cap ? *cap * 2 : 128) > SIZE_MAX / size)
+    fe_error((SrcLoc){0}, "too many duplicate candidates");
+  *cap = *cap ? *cap * 2 : 128;
+  p = realloc(p, *cap * size);
+  if (!p)
+    fe_error((SrcLoc){0}, "out of memory");
+  return p;
+}
+
+static uint64_t clone_token_hash(Tok t) {
+  uint64_t h = UINT64_C(14695981039346656037) ^ t.kind;
+  for (const unsigned char *p = (const unsigned char *)fe_spelling(t); *p; p++)
+    h = (h ^ *p) * UINT64_C(1099511628211);
+  return h;
+}
+
+typedef struct {
+  const Var *var;
+  bool conflicting;
+} CloneMark;
+typedef struct {
+  const Var *var;
+  size_t at;
+} CloneUse;
+typedef struct {
+  CloneUnit *unit;
+  size_t *raw_pp;
+  CloneMark *marks;
+  SeenExpr seen;
+  const Expr **todo;
+  size_t cap;
+} CloneBindings;
+
+static void clone_mark(CloneBindings *b, const Var *v, SrcLoc loc) {
+  if (!v || v->kind != V_OBJECT || !v->local || !v->name || !v->type)
+    return;
+  Source *s = &b->unit->source;
+  Raw *r = raw_at(s, loc);
+  if (!r || r->tok.kind != T_IDENT || strcmp(r->tok.text, v->name))
+    return;
+  size_t id = b->raw_pp[r - s->raw];
+  if (id == SIZE_MAX)
+    return;
+  CloneMark *m = &b->marks[id];
+  if (m->var && m->var != v)
+    m->conflicting = true;
+  m->var = v;
+}
+
+static void clone_mark_expr(CloneBindings *b, const Expr *root) {
+  if (!root)
+    return;
+  size_t len = 0;
+  if (!b->cap)
+    b->todo = clone_grow(b->todo, &b->cap, sizeof *b->todo);
+  b->todo[len++] = root;
+  while (len) {
+    const Expr *e = b->todo[--len];
+    if (!expr_first(&b->seen, e))
+      continue;
+    if (e->kind == X_VAR)
+      clone_mark(b, e->var, e->loc);
+    const Expr *next[] = {e->a, e->b, e->next, fe_expr_c(e), fe_expr_range_init(e)};
+    for (size_t i = 0; i < sizeof next / sizeof *next; i++) {
+      if (!next[i])
+        continue;
+      if (len == b->cap)
+        b->todo = clone_grow(b->todo, &b->cap, sizeof *b->todo);
+      b->todo[len++] = next[i];
+    }
+  }
+}
+
+static int clone_use_order(const void *a, const void *b) {
+  const CloneUse *x = a, *y = b;
+  uintptr_t vx = (uintptr_t)x->var, vy = (uintptr_t)y->var;
+  if (vx != vy)
+    return vx < vy ? -1 : 1;
+  return (x->at > y->at) - (x->at < y->at);
+}
+
+/* Alpha-normalize only identifiers proven to bind to automatic locals or
+   parameters. Preserve literals, globals, field names, keywords and unresolved
+   source spellings. The preceding use's distance encodes binding equality
+   within ANY candidate range without rebuilding per-fragment dictionaries. */
+static void clone_bindings(CloneUnit *u, const Var *program, const Regions *trace) {
+  size_t n = u->pp.len;
+  CloneBindings b = {.unit = u,
+                     .raw_pp = fe_alloc(u->source.n * sizeof *b.raw_pp),
+                     .marks = fe_alloc(n * sizeof *b.marks)};
+  for (size_t i = 0; i < u->source.n; i++)
+    b.raw_pp[i] = SIZE_MAX;
+  for (size_t i = 0; i < n; i++)
+    if (u->raw_ids[i] != SIZE_MAX)
+      b.raw_pp[u->raw_ids[i]] = i;
+  for (const Var *v = program; v; v = v->next) {
+    if (v->kind != V_FUNCTION)
+      continue;
+    const Type *ft = fe_var_definition_type(v);
+    if (ft && ft->kind == TY_FN)
+      for (const Var *p = ft->params; p; p = p->next)
+        clone_mark(&b, p, p->loc);
+    for (const Var *l = fe_var_locals(v); l; l = l->next) {
+      clone_mark(&b, l, l->loc);
+      clone_mark_expr(&b, fe_var_initializer(l));
+    }
+  }
+  for (size_t i = 0; i < trace->len; i++) {
+    const Stmt *st = trace->data[i].stmt;
+    if (!st)
+      continue;
+    clone_mark_expr(&b, st->expr);
+    clone_mark_expr(&b, fe_stmt_step(st));
+    const Stmt *init = fe_stmt_initial(st);
+    if (init)
+      clone_mark_expr(&b, init->expr);
+    const Var *v = fe_stmt_var(st);
+    if (v) {
+      clone_mark(&b, v, v->loc);
+      clone_mark_expr(&b, fe_var_initializer(v));
+    }
+  }
+  CloneUse *uses = fe_alloc(n * sizeof *uses);
+  size_t count = 0;
+  u->binding_types = fe_alloc(n * sizeof *u->binding_types);
+  u->previous_binding = fe_alloc(n * sizeof *u->previous_binding);
+  for (size_t i = 0; i < n; i++)
+    if (b.marks[i].var && !b.marks[i].conflicting)
+      uses[count++] = (CloneUse){b.marks[i].var, i};
+  qsort(uses, count, sizeof *uses, clone_use_order);
+  for (size_t i = 0; i < count; i++) {
+    size_t at = uses[i].at;
+    u->binding_types[at] = uses[i].var->type;
+    if (i && uses[i - 1].var == uses[i].var)
+      u->previous_binding[at] = uses[i - 1].at + 1;
+  }
+  free(uses);
+  free(b.raw_pp);
+  free(b.marks);
+  free(b.seen.slots);
+  free(b.todo);
+}
+
+static int clone_stmt_order(const void *a, const void *b) {
+  uintptr_t x = (uintptr_t)((const CloneStmt *)a)->stmt;
+  uintptr_t y = (uintptr_t)((const CloneStmt *)b)->stmt;
+  return (x > y) - (x < y);
+}
+
+static const CloneStmt *clone_stmt_find(const CloneStmt *v, size_t n,
+                                       const Stmt *stmt) {
+  CloneStmt key = {.stmt = stmt};
+  return stmt && n ? bsearch(&key, v, n, sizeof *v, clone_stmt_order) : NULL;
+}
+
+static void clone_add(Clones *c, size_t unit, size_t begin, size_t end,
+                      const size_t *bad, const size_t *gap,
+                      const uint64_t *hash, const uint64_t *power) {
+  if (begin >= end || end - begin < c->min_tokens ||
+      bad[begin] != bad[end] || gap[begin + 1] != gap[end])
+    return;
+  if (c->len == c->cap)
+    c->data = clone_grow(c->data, &c->cap, sizeof *c->data);
+  c->data[c->len++] = (Clone){
+    unit, begin, end, hash[end] - hash[begin] * power[end - begin]
+  };
+}
+
+static void clone_collect(Clones *c, size_t unit, const FeOptions *options) {
+  CloneUnit *u = &c->units[unit];
+  Source *s = &u->source;
+  Regions trace = {0};
+  FeOptions o = *options;
+  o.parse_observe = observe;
+  o.parse_observe_ctx = &trace;
+  u->pp = fe_pp(s->path, s->src, &o);
+  const Var *program = fe_parse(&u->pp, &o);
+  if (fe_semantic_failed())
+    fe_error((SrcLoc){0}, "duplicate analysis requires a valid translation unit");
+  size_t n = u->pp.len;
+  u->raw_ids = fe_alloc((n + 1) * sizeof *u->raw_ids);
+  u->covered = fe_alloc((n + 1) * sizeof *u->covered);
+  size_t *bad = fe_alloc((n + 1) * sizeof *bad);
+  size_t *gap = fe_alloc((n + 1) * sizeof *gap);
+  uint64_t *hash = fe_alloc((n + 1) * sizeof *hash);
+  uint64_t *power = fe_alloc((n + 1) * sizeof *power);
+  power[0] = 1;
+  /* A gap may contain comments but not inactive source, directives or
+     unmapped tokens. Prefix sums make even deeply nested regions O(1). */
+  size_t *significant = fe_alloc((s->n + 1) * sizeof *significant);
+  for (size_t i = 0; i < s->n; i++)
+    significant[i + 1] = significant[i] +
+                         (!comment(&s->raw[i]) || s->raw[i].directive);
+  for (size_t i = 0; i < n; i++) {
+    Tok t = u->pp.data[i];
+    size_t id = t.expansion_line ? SIZE_MAX : raw_id(s, t);
+    if (id != SIZE_MAX && s->raw[id].directive)
+      id = SIZE_MAX;
+    u->raw_ids[i] = id;
+    bad[i + 1] = bad[i] + (id == SIZE_MAX);
+    size_t prev = i ? u->raw_ids[i - 1] : SIZE_MAX;
+    bool contiguous = id != SIZE_MAX && prev != SIZE_MAX && id > prev &&
+                      significant[id] == significant[prev + 1];
+    gap[i + 1] = gap[i] + !contiguous;
+  }
+  free(significant);
+  if (c->rename_locals)
+    clone_bindings(u, program, &trace);
+  for (size_t i = 0; i < n; i++) {
+    uint64_t token_hash = u->binding_types && u->binding_types[i] ?
+                          UINT64_C(0x2fee72f563ca87cb) :
+                          u->raw_ids[i] == SIZE_MAX ? 0 :
+                          clone_token_hash(u->pp.data[i]);
+    hash[i + 1] = hash[i] * UINT64_C(0x9e3779b185ebca87) + token_hash;
+    power[i + 1] = power[i] * UINT64_C(0x9e3779b185ebca87);
+  }
+  CloneStmt *stmts = fe_alloc(trace.len * sizeof *stmts);
+  size_t count = 0;
+  for (size_t i = 0; i < trace.len; i++) {
+    const Region *r = &trace.data[i];
+    if (!r->stmt || r->begin >= r->end || r->end > n)
+      continue;
+    if (r->kind == FE_PARSE_BLOCK || r->kind == FE_PARSE_STMT)
+      clone_add(c, unit, r->begin, r->end, bad, gap, hash, power);
+    if (r->kind == FE_PARSE_STMT)
+      stmts[count++] = (CloneStmt){r->stmt, r->begin, r->end};
+  }
+  /* Repeated straight-line fragments need not have their own braces.
+     Follow actual AST sibling links, not neighboring arbitrary tokens.
+     Bound the windows to eight statements to keep candidate growth linear. */
+  qsort(stmts, count, sizeof *stmts, clone_stmt_order);
+  for (size_t i = 0; i < count; i++) {
+    const CloneStmt *first = &stmts[i], *last = first;
+    for (unsigned length = 2; length <= 8; length++) {
+      const CloneStmt *next = clone_stmt_find(stmts, count, last->stmt->next);
+      if (!next || next->begin != last->end)
+        break;
+      last = next;
+      clone_add(c, unit, first->begin, last->end, bad, gap, hash, power);
+    }
+  }
+  free(stmts);
+  free(trace.data);
+  free(bad);
+  free(gap);
+  free(hash);
+  free(power);
+}
+
+/* qsort has no portable context parameter. airfmt is a single-threaded CLI;
+   this pointer is only live for one sorting/reporting operation. */
+static const CloneUnit *clone_units;
+/* Compare the resolved broad type shape of renamed bindings. This is not
+   the type compatibility relation (e.g. distinct anonymous records can have
+   the same shape); clone reports are advisory even in exact spelling mode. */
+static int clone_type_order(const Type *a, const Type *b) {
+  for (;;) {
+    const unsigned x[] = {a->kind, a->rank, a->size, a->bits, a->uns,
+                          a->align, a->is_const, a->is_volatile, a->is_atomic,
+                          a->is_restrict, a->address_space, a->is_plain_char};
+    const unsigned y[] = {b->kind, b->rank, b->size, b->bits, b->uns,
+                          b->align, b->is_const, b->is_volatile, b->is_atomic,
+                          b->is_restrict, b->address_space, b->is_plain_char};
+    for (size_t i = 0; i < sizeof x / sizeof *x; i++)
+      if (x[i] != y[i])
+        return x[i] < y[i] ? -1 : 1;
+    if (a->kind == TY_FLOAT && a->float_family != b->float_family)
+      return a->float_family < b->float_family ? -1 : 1;
+    if (fe_type_is_tag(a)) {
+      const char *an = fe_type_tag_name(a), *bn = fe_type_tag_name(b);
+      return strcmp(an ? an : "", bn ? bn : "");
+    }
+    if (a->kind == TY_ARRAY || a->kind == TY_VECTOR) {
+      if (a->count != b->count)
+        return a->count < b->count ? -1 : 1;
+    } else if (a->kind != TY_PTR && a->kind != TY_COMPLEX)
+      return 0;
+    a = a->base;
+    b = b->base;
+    if (!a || !b)
+      return (a != NULL) - (b != NULL);
+  }
+}
+
+static size_t clone_binding_distance(const CloneUnit *u, size_t at,
+                                     size_t begin) {
+  size_t prev = u->previous_binding[at];
+  return prev > begin ? at + 1 - prev : 0;
+}
+
+static int clone_content_order(const Clone *a, const Clone *b) {
+  if (a->hash != b->hash)
+    return a->hash < b->hash ? -1 : 1;
+  size_t na = a->end - a->begin, nb = b->end - b->begin;
+  if (na != nb)
+    return na < nb ? -1 : 1;
+  const CloneUnit *ua = &clone_units[a->unit], *ub = &clone_units[b->unit];
+  const Tok *x = ua->pp.data + a->begin, *y = ub->pp.data + b->begin;
+  for (size_t i = 0; i < na; i++) {
+    size_t ia = a->begin + i, ib = b->begin + i;
+    const Type *ta = ua->binding_types ? ua->binding_types[ia] : NULL;
+    const Type *tb = ub->binding_types ? ub->binding_types[ib] : NULL;
+    if (ta || tb) {
+      if (!ta || !tb)
+        return (ta != NULL) - (tb != NULL);
+      int diff = clone_type_order(ta, tb);
+      if (diff)
+        return diff;
+      size_t da = clone_binding_distance(ua, ia, a->begin);
+      size_t db = clone_binding_distance(ub, ib, b->begin);
+      if (da != db)
+        return da < db ? -1 : 1;
+      continue;
+    }
+    if (x[i].kind != y[i].kind)
+      return x[i].kind < y[i].kind ? -1 : 1;
+    int diff = strcmp(fe_spelling(x[i]), fe_spelling(y[i]));
+    if (diff)
+      return diff;
+  }
+  return 0;
+}
+
+static int clone_order(const void *a, const void *b) {
+  const Clone *x = a, *y = b;
+  int diff = clone_content_order(x, y);
+  if (diff)
+    return diff;
+  if (x->unit != y->unit)
+    return x->unit < y->unit ? -1 : 1;
+  return (x->begin > y->begin) - (x->begin < y->begin);
+}
+
+static int clone_group_order(const void *a, const void *b) {
+  const CloneGroup *x = a, *y = b;
+  if (x->tokens != y->tokens)
+    return x->tokens > y->tokens ? -1 : 1;
+  return (x->first > y->first) - (x->first < y->first);
+}
+
+/* Fenwick prefix maximum: a previously reported range covers this one iff
+   some earlier/equal start has an end >= this end. */
+static bool clone_covered(const CloneUnit *u, const Clone *c) {
+  for (size_t i = c->begin + 1; i; i &= i - 1)
+    if (u->covered[i] >= c->end)
+      return true;
+  return false;
+}
+
+static void clone_cover(CloneUnit *u, const Clone *c) {
+  for (size_t i = c->begin + 1; i <= u->pp.len; i += i & (0 - i))
+    if (u->covered[i] < c->end)
+      u->covered[i] = c->end;
+}
+
+static void clone_location(const CloneUnit *u, const Clone *c) {
+  const Source *s = &u->source;
+  const Raw *first = &s->raw[u->raw_ids[c->begin]];
+  const Raw *last = &s->raw[u->raw_ids[c->end - 1]];
+  size_t end = last->end - 1, line = line_at(s, end);
+  size_t column = end - s->lines[line].start + 1;
+  if (line == 0 && s->len >= 3 && !memcmp(s->src, "\xef\xbb\xbf", 3))
+    column -= 3;
+  printf("  %s:%u:%u-%zu:%zu\n", s->path, first->tok.loc.line,
+         first->tok.loc.column, line + 1, column);
+}
+
+static void clone_report(Clones *c) {
+  if (!c->len)
+    return;
+  clone_units = c->units;
+  qsort(c->data, c->len, sizeof *c->data, clone_order);
+  CloneGroup *groups = fe_alloc(c->len * sizeof *groups);
+  size_t ngroups = 0;
+  for (size_t i = 0; i < c->len;) {
+    size_t j = i + 1;
+    while (j < c->len && !clone_content_order(&c->data[i], &c->data[j]))
+      j++;
+    /* Collapse identical observer ranges and overlapping occurrences. */
+    size_t k = i + 1;
+    for (size_t m = i + 1; m < j; m++) {
+      Clone *prev = &c->data[k - 1], *cur = &c->data[m];
+      if (prev->unit != cur->unit || prev->end <= cur->begin)
+        c->data[k++] = *cur;
+    }
+    if (k - i > 1)
+      groups[ngroups++] = (CloneGroup){i, k, c->data[i].end - c->data[i].begin};
+    i = j;
+  }
+  qsort(groups, ngroups, sizeof *groups, clone_group_order);
+  for (size_t i = 0; i < ngroups; i++) {
+    CloneGroup g = groups[i];
+    bool all_covered = true;
+    for (size_t j = g.first; j < g.end; j++)
+      if (!clone_covered(&c->units[c->data[j].unit], &c->data[j]))
+        all_covered = false;
+    if (all_covered)
+      continue;
+    printf("duplicate code (%zu tokens, %zu occurrences%s):\n", g.tokens,
+           g.end - g.first, c->rename_locals ? "; local-renaming mode" : "");
+    for (size_t j = g.first; j < g.end; j++) {
+      Clone *x = &c->data[j];
+      clone_location(&c->units[x->unit], x);
+      clone_cover(&c->units[x->unit], x);
+    }
+  }
+  free(groups);
+  clone_units = NULL;
+}
+
+static void duplicates(const Strs *paths, const FeOptions *options,
+                       size_t min_tokens, bool rename_locals) {
+  Clones c = {.units = fe_alloc(paths->len * sizeof *c.units),
+              .min_tokens = min_tokens, .rename_locals = rename_locals};
+  struct stat *files = fe_alloc(paths->len * sizeof *files);
+  size_t n = 0;
+  for (size_t i = 0; i < paths->len; i++) {
+    const char *path = paths->data[i];
+    struct stat st = {0};
+    bool regular = strcmp(path, "-") && !stat(path, &st) && S_ISREG(st.st_mode);
+    bool repeated = false;
+    for (size_t j = 0; j < n; j++) {
+      if (!strcmp(path, c.units[j].source.path) ||
+          (regular && S_ISREG(files[j].st_mode) &&
+           st.st_dev == files[j].st_dev && st.st_ino == files[j].st_ino)) {
+        repeated = true;
+        break;
+      }
+    }
+    if (repeated)
+      continue;
+    if (regular)
+      files[n] = st;
+    c.units[n].source = source(path, fe_read(path));
+    clone_collect(&c, n++, options);
+  }
+  clone_report(&c);
+  if (fflush(stdout) || ferror(stdout))
+    fe_error((SrcLoc){0}, "unable to write duplicate report");
+  for (size_t i = 0; i < n; i++) {
+    CloneUnit *u = &c.units[i];
+    free(u->pp.data);
+    free(u->raw_ids);
+    free(u->covered);
+    free(u->binding_types);
+    free(u->previous_binding);
+    free(u->source.raw);
+    free(u->source.lines);
+    free((void *)u->source.src);
+  }
+  free(files);
+  free(c.units);
+  free(c.data);
+}
+
 static unsigned nl_count(const char *s, size_t n) {
   unsigned c = 0;
   for (size_t i = 0; i < n; i++) {
@@ -1421,12 +1908,14 @@ static void semantic_include_paths(FeOptions *o) {
 }
 
 static void usage(void) {
-  puts("AIRbrush (airfmt): fixed house style for C\nusage: airfmt [--check | --write | --tokens | --semantic-tokens] [--semantic] [-I DIR] [-D NAME] FILE\n       airfmt FILE > formatted.c\n       airfmt - < input.c\n--semantic uses the actual C frontend; adds braces around proven nested control bodies. Invalid TUs are not written.\n--semantic-tokens reports raw lexical spans, PP tokens, parser regions, typed declarations and expressions as JSON lines.");
+  puts("AIRbrush (airfmt): fixed house style for C\nusage: airfmt [--check | --write | --tokens | --semantic-tokens] [--semantic] [-I DIR] [-D NAME] FILE\n       airfmt [--duplicates | --duplicates-renamed] [--min-tokens N] [-I DIR] [-D NAME] FILE...\n       airfmt FILE > formatted.c\n       airfmt - < input.c\n--semantic uses the actual C frontend; adds braces around proven nested control bodies. Invalid TUs are not written.\n--semantic-tokens reports raw lexical spans, PP tokens, parser regions, typed declarations and expressions as JSON lines.\n--duplicates reports repeated parser-confirmed code ranges, without formatting. Default minimum: 24 tokens.\n--duplicates-renamed also matches consistent renaming of AST-proven local variables and parameters.");
 }
 
 int main(int argc, char **argv) {
   bool write = false, check = false, lex = false, sem = false, dump = false;
-  const char *path = NULL;
+  bool dup = false, rename_locals = false, explicit_min = false, positional = false;
+  size_t min_tokens = 24;
+  Strs paths = {0};
   FeOptions o = {
     .c23 = true, .gnu = true, .hosted = true, .standard_year = 2023,
     .quiet = true
@@ -1435,6 +1924,14 @@ int main(int argc, char **argv) {
   fe_strpush(&o.defines, "_AIRCC=1");
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
+    if (positional) {
+      fe_strpush(&paths, a);
+      continue;
+    }
+    if (!strcmp(a, "--")) {
+      positional = true;
+      continue;
+    }
     if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
       usage();
       return 0;
@@ -1449,6 +1946,21 @@ int main(int argc, char **argv) {
       sem = dump = true;
     else if (!strcmp(a, "--semantic"))
       sem = true;
+    else if (!strcmp(a, "--duplicates") || !strcmp(a, "--detect-duplicates"))
+      dup = true;
+    else if (!strcmp(a, "--duplicates-renamed"))
+      dup = rename_locals = true;
+    else if (!strcmp(a, "--min-tokens") || !strncmp(a, "--min-tokens=", 13)) {
+      const char *value = a[12] == '=' ? a + 13 : i + 1 < argc ? argv[++i] : "";
+      char *end;
+      errno = 0;
+      unsigned long long parsed = strtoull(value, &end, 10);
+      if (*value < '0' || *value > '9' || *end || errno || !parsed ||
+          parsed > SIZE_MAX)
+        fe_error((SrcLoc){0}, "--min-tokens requires a positive integer");
+      min_tokens = (size_t)parsed;
+      explicit_min = true;
+    }
     else if (!strncmp(a, "-I", 2) || !strncmp(a, "-D", 2)) {
       const char *value = a + 2;
       if (!*value && i + 1 < argc)
@@ -1462,16 +1974,23 @@ int main(int argc, char **argv) {
         fe_strpush(&o.cli_macros, value);
       }
     }
-    else if (!path && (!strcmp(a, "-") || a[0] != '-'))
-      path = a;
+    else if (!strcmp(a, "-") || a[0] != '-')
+      fe_strpush(&paths, a);
     else
       fe_error((SrcLoc){0}, "unexpected argument: %s", a);
   }
-  if (!path || write + check + lex + dump > 1 || (write && !strcmp(path,
-      "-"))) {
+  if (!paths.len || write + check + lex + dump + dup > 1 ||
+      (!dup && (paths.len != 1 || explicit_min)) ||
+      (write && !strcmp(paths.data[0], "-"))) {
     usage();
     return 2;
   }
+  if (dup) {
+    semantic_include_paths(&o);
+    duplicates(&paths, &o, min_tokens, rename_locals);
+    return 0;
+  }
+  const char *path = paths.data[0];
   char *input = fe_read(path);
   Source s = source(path, input);
   directive_style(&s);

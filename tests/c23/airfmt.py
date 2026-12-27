@@ -208,4 +208,123 @@ int main(void){int sum=0;for(int i=0;i<512;i++)sum+=ones[i];puts(STR(A+FN(3)));p
     formatted.write_bytes(source)
     p=subprocess.run([fmt,'--write',str(link)],capture_output=True)
     assert p.returncode and formatted.read_bytes()==source
+
+    # Duplicate mode is a standalone report on parser-confirmed code ranges.
+    # Exact spellings and syntax are preserved; whitespace and comments do not
+    # participate in the comparison. Two complete bodies suppress nested hits.
+    a = root/'clone-a.c'
+    b = root/'clone-b.c'
+    a.write_bytes(b'int f(int x) {\n int a=x+3; if(a>4) a*=2; else a-=1; a^=7; return a;\n}\n')
+    b.write_bytes(b'int g(int x){\n int a = x + 3; /* another comment */\n if (a > 4) a *= 2; else a -= 1;\n a ^= 7; return a;\n}\n')
+    before = [(p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode) for p in (a,b)]
+    report = run([fmt,'--duplicates',str(a),str(b)])
+    assert report.count(b'duplicate code (') == 1, report
+    assert b'2 occurrences' in report
+    assert (str(a)+':1:14-3:1').encode() in report, report
+    assert (str(b)+':1:13-5:1').encode() in report, report
+    assert run([fmt,'--detect-duplicates',str(a),str(b)]) == report
+    assert run([fmt,'--duplicates','--min-tokens=1000',str(a),str(b)]) == b''
+    assert [(p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode) for p in (a,b)] == before
+    # Optional alpha renaming uses real bindings, not blanket identifier
+    # replacement. The consistent variable/parameter renaming is detected.
+    renamed = root/'clone-renamed.c'
+    renamed.write_bytes(b'int g(int y) {\n int b=y+3; if(b>4)b*=2; else b-=1; b^=7; return b;\n}\n')
+    assert run([fmt,'--duplicates',str(a),str(renamed)]) == b''
+    report = run([fmt,'--duplicates-renamed',str(a),str(renamed)])
+    assert report.count(b'duplicate code (') == 1 and b'local-renaming mode' in report, report
+    assert b'2 occurrences' in report
+    # Two distinct variables cannot be conflated into one, even when both
+    # snippets have identical types and the same operators/constants.
+    pattern = b'int f(int x,int y){x+=1;x*=3;x^=7;y-=9;return x+y;}\n'
+    complement = b'int g(int a,int b){a+=1;a*=3;b^=7;b-=9;return a+b;}\n'
+    assert run([fmt,'--duplicates-renamed','--min-tokens=22','-'],pattern+complement) == b''
+    # Globals and member spellings are not anonymous placeholders.
+    globals_ = b'int a,b; int f(int x){a+=x;a*=3;a^=7;a-=9;return a;}\nint g(int y){b+=y;b*=3;b^=7;b-=9;return b;}\n'
+    assert run([fmt,'--duplicates-renamed','--min-tokens=20','-'],globals_) == b''
+    fields = b'struct S {int a,b;}; int f(struct S x){x.a+=1;x.a*=3;x.a^=7;return x.a;}\nint g(struct S y){y.b+=1;y.b*=3;y.b^=7;return y.b;}\n'
+    assert run([fmt,'--duplicates-renamed','--min-tokens=20','-'],fields) == b''
+    # Broad resolved local types are compared, and source literals still
+    # compare exactly; neither signedness nor a changed constant is ignored.
+    typed = b'int f(int x){x+=1;x*=3;x^=7;x-=9;return x;}\n'
+    unsigned = b'unsigned g(unsigned y){y+=1;y*=3;y^=7;y-=9;return y;}\n'
+    assert run([fmt,'--duplicates-renamed','--min-tokens=20','-'],typed+unsigned) == b''
+    other = b'int g(int y){y+=1;y*=3;y^=8;y-=9;return y;}\n'
+    assert run([fmt,'--duplicates-renamed','--min-tokens=20','-'],typed+other) == b''
+    # Shadowing is resolved by binding identity rather than the spelling.
+    shadow = b'int f(int x){int a=x;{int x=a;x+=1;a+=x;}return a+x;}\n'
+    same = b'int g(int y){int b=y;{int z=b;z+=1;b+=z;}return b+y;}\n'
+    changed = same.replace(b'return b+y;',b'return b+b;')
+    assert b'2 occurrences' in run([fmt,'--duplicates-renamed','--min-tokens=27','-'],shadow+same)
+    assert run([fmt,'--duplicates-renamed','--min-tokens=27','-'],shadow+changed) == b''
+    # Many distinct binding patterns/constant groups exercise grouping and
+    # suppression without an all-pairs scan or false matches between groups.
+    generated = ''.join(
+        f'int f{i}(int x{i}){{int a{i}=x{i}+{i+1000}; if(a{i}>4)a{i}*=2;'
+        f'else a{i}-=1;a{i}^=7;return a{i};}}\n'
+        f'int g{i}(int y{i}){{int b{i}=y{i}+{i+1000}; if(b{i}>4)b{i}*=2;'
+        f'else b{i}-=1;b{i}^=7;return b{i};}}\n' for i in range(64)).encode()
+    assert run([fmt,'--duplicates','--min-tokens=31','-'],generated) == b''
+    report = run([fmt,'--duplicates-renamed','--min-tokens=31','-'],generated)
+    assert report.count(b'duplicate code (') == report.count(b'2 occurrences') == 64
+    # The same file passed twice (even through a hard link) is not two copies.
+    alias = root/'clone-alias.c'
+    alias.hardlink_to(a)
+    assert run([fmt,'--duplicates',str(a),str(a),str(alias)]) == b''
+    # No formatting output, and a conflict is rejected before any write.
+    run([fmt,'--duplicates','--write',str(a)],expected=2)
+    assert a.read_bytes() == before[0][0]
+    assert run([fmt,'--duplicates',str(a)]) == b''
+    assert run([fmt,'--duplicates','-'],a.read_bytes()+b.read_bytes()).count(b'2 occurrences') == 1
+
+    # Clone runs of complete AST siblings, not just whole blocks/functions.
+    # Unrelated prefixes and trailing expressions differ.
+    runs = b'''int f(int x){
+  x+=42;
+  x += 1;
+  x *= 3;
+  x ^= 7;
+  x -= 9;
+  return x;
+}
+int g(int x){
+  x+=100;
+  x+=1; x*=3;
+  x^=7; x-=9;
+  return x+100;
+}
+'''
+    report = run([fmt,'--duplicates','--min-tokens','16','-'],runs)
+    assert b'16 tokens, 2 occurrences' in report, report
+    assert b'-:3:3-6:9' in report and b'-:11:3-12:13' in report, report
+    assert report.count(b'duplicate code (') == 1, report
+    # Different constant or operator, or insufficient tokens, is not a clone.
+    assert run([fmt,'--duplicates','--min-tokens','16','-'],
+               runs.replace(b'x^=7;',b'x|=8;')) == b''
+    # A range that would join statements in distinct branches is not a clone.
+    split = b'int f(int x){if(x) x+=1; else x*=3; return x;}\nint g(int x){x+=1;x*=3;return x+1;}\n'
+    assert run([fmt,'--duplicates','--min-tokens','8','-'],split) == b''
+    # Ignore generated/included code and inactive source, rather than report
+    # it at an unrelated expansion site or silently conflate variants.
+    macro = b'#define M(x) do { (x)+=1; (x)*=3; (x)^=7; (x)-=9; } while(0)\nint f(int x){ M(x); return x;}\nint g(int x){ M(x); return x;}\n'
+    assert run([fmt,'--duplicates','--min-tokens','16','-'],macro) == b''
+    inactive = a.read_bytes()+b'\n#if ENABLE\n'+b.read_bytes()+b'\n#endif\n'
+    assert run([fmt,'--duplicates','-DENABLE=0','-'],inactive) == b''
+    assert b'2 occurrences' in run([fmt,'--duplicates','-DENABLE=1','-'],inactive)
+    header = root/'clone.h'
+    header.write_bytes(b.read_bytes())
+    incl = root/'includes.c'
+    incl.write_bytes(b'#include "clone.h"\n'+a.read_bytes())
+    assert run([fmt,'--duplicates','-I',str(root),str(incl)]) == b''
+    # Byte-accurate physical coordinates, even with BOM and CRLF.
+    crlf_clone = b'\xef\xbb\xbf'+(a.read_bytes()+b.read_bytes()).replace(b'\n',b'\r\n')
+    report = run([fmt,'--duplicates','-'],crlf_clone)
+    assert b'-:1:14-3:1' in report and b'-:4:13-8:1' in report, report
+    # Parsing errors are not mistaken for a clean duplicate audit.
+    bad = root/'clone-bad.c'
+    bad.write_text('int broken( {\n')
+    p = subprocess.run([fmt,'--duplicates',str(a),str(bad)],capture_output=True,timeout=30)
+    assert p.returncode and not p.stdout
+    for value in ('0','-1','abc','123suffix'):
+        p = subprocess.run([fmt,'--duplicates','--min-tokens='+value,str(a)],capture_output=True,timeout=30)
+        assert p.returncode and not p.stdout
 print('AIRbrush roundtrip, macro, typed provenance, execution and atomic-write controls passed')

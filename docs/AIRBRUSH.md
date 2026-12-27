@@ -11,6 +11,9 @@ build/airfmt --write foo.c     # atomic replacement of a regular file
 build/airfmt --semantic -Iinclude -DMY_CONFIG=1 foo.c
 build/airfmt --tokens foo.c
 build/airfmt --semantic-tokens foo.c > tokens.jsonl
+build/airfmt --duplicates -Iinclude src1.c src2.c
+build/airfmt --duplicates --min-tokens 16 foo.c
+build/airfmt --duplicates-renamed -Iinclude src1.c src2.c
 ```
 
 The fixed style starts with two-space indentation, same-line opening braces,
@@ -85,6 +88,46 @@ native frontend object library; only the embedded frontend entry point uses
 `AIRC23_FE_EMBEDDED_MAIN`. Bazel reuses the same frontend source set. No C parser
 is duplicated.
 
+## Duplicate-code reports
+
+`--duplicates` is a separate, read-only analysis mode. It does not invoke
+the formatter, change the input, or suggest automatic refactoring. Pass one
+or several C translation units (or `-` for stdin), with the same `-I` and
+`-D` options as semantic mode. The report lists each group of duplicated
+code with its significant-token count, occurrence count, and inclusive
+physical path/line/column ranges. No duplicates produces empty stdout; both
+a clean report and a report containing duplicates return status 0. Syntax
+or preprocessing errors fail the command. Do not combine with
+`--check`, `--write`, or either token-dump mode.
+
+The detector uses the real C frontend's compound-statement and statement
+ranges, and windows of two through eight consecutive AST siblings. It
+finds exact source-syntax clones irrespective of indentation, line breaks
+and comments, including repeated function bodies with different function
+names. `--min-tokens N` controls the minimum significant-token count
+(default 24). Hash matches are verified against actual token kinds and
+spellings. Overlapping occurrences are not counted twice, and smaller
+groups entirely contained in already reported ranges are omitted. Each
+input is analyzed in its active preprocessing configuration. Ranges
+containing macro-expanded/generated tokens, directives, inactive code or
+included-file tokens are skipped rather than attributed to the wrong
+physical location. Pass a header explicitly if it forms a standalone
+translation unit and you want to examine its source.
+
+The default matches exact source syntax. `--duplicates-renamed` additionally
+normalizes consistent renaming of AST-proven automatic locals and parameters.
+It compares their resolved broad type shape and relative binding occurrences
+(including shadowing and repeated uses); it does not blindly replace all
+identifiers. Global names, field names, unresolved identifiers, constants,
+operators and type spellings remain significant. The typed frontend can fold
+away some identifier references; those retain their exact spellings.
+Noncontiguous fragments are not matched. Multi-file analysis uses the same
+include/macro arguments for all supplied files.
+
+Neither mode proves semantic equivalence: reported syntax may have different
+meaning in different scopes, and broad type shape is not C type compatibility.
+Review the findings before extracting shared code.
+
 ## Limits and testing
 
 The default is conservative source-only formatting, requiring no project
@@ -113,5 +156,7 @@ control bodies, the explicit nested-control rule, dangling else, do-while tail
 placement, conditional/macro negative controls, compact initializers,
 switch/case layouts, a packed 512-element array, macro header alignment and
 stringification, pointer declarators, asm sections, assignment/indentation
-advisories, and hosted includes. Executable fixtures compare original
+advisories, hosted includes, exact and renamed clone reports, cross-file and
+sibling runs, source coordinates, macro/conditional exclusions, and read-only
+mode conflicts. Executable fixtures compare original
 and formatted behavior for multiple branch configurations.
