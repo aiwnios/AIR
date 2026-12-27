@@ -43,11 +43,13 @@ static bool cir_prove_fixed_byte_fill(const CirFn *f,CirId head,CirByteFillRange
   return true;
 }
 
-/* Probe first so a merely similar wrapper doesn't cause a second module
- * verification. The generated adapter re-proves before changing anything. */
-static CirId cir_fixed_byte_fill_head(const CirFn *f){
+/* A merely similar wrapper must not trigger module verification. Only
+ * pre-prove when it can trigger that verification or another rule can
+ * change this function before the generated adapter proves and commits. */
+static CirId cir_fixed_byte_fill_head(const CirFn *f,bool need_proof){
   if(f->len!=5||f->nparams!=1||f->blocks[0].len!=8)return 0;
   CirId head=f->blocks[0].inst[7].yes;
+  if(!need_proof)return head;
   CirByteFillRange plan;
   return cir_prove_fixed_byte_fill(f,head,&plan)?head:0;
 }

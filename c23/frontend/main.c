@@ -1344,7 +1344,7 @@ int main(int argc,char **argv) {
     for(size_t j=0;j<module.len;j++){
       CirFn *f=module.fns[j];
       bool pair=native_byte_loops&&f->source_restrict_byte_pair&&f->len==5;
-      CirId fill=native_byte_loops?cir_fixed_byte_fill_head(f):0;
+      CirId fill=native_byte_loops?cir_fixed_byte_fill_head(f,!verified||private_copy_loop):0;
       if(!private_copy_loop&&!pair&&!fill)continue;
       if(!verified){cir_verify(&module);verified=true;}
       if(private_copy_loop)(void)cir_private_copy_loop(f);
