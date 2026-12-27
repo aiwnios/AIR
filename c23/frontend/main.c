@@ -543,6 +543,8 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"-Wno-c11-c23-compat") || !strcmp(a,"-Wno-c11-c2x-compat")) o.warn_c11_c23=-1;
     else if (!strcmp(a,"-Wc23-c2y-compat")||!strcmp(a,"-Wpre-c2y-compat")) o.warn_c23_c2y=1;
     else if (!strcmp(a,"-Wno-c23-c2y-compat")||!strcmp(a,"-Wno-pre-c2y-compat")) o.warn_c23_c2y=-1;
+    else if (!strcmp(a,"-Wwrite-strings")) o.write_strings=true;
+    else if (!strcmp(a,"-Wno-write-strings")) o.write_strings=false;
     else if (!strcmp(a,"-Wvarargs")) o.no_warn_varargs=false;
     else if (!strcmp(a,"-Wno-varargs")) o.no_warn_varargs=true;
     else if (!strcmp(a,"-Woverflow")) o.no_warn_overflow=false;

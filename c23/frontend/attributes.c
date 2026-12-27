@@ -5,6 +5,13 @@
 #include <string.h>
 
 bool fe_attr_option(FeOptions *o,const char *s) {
+  if(!strcmp(s,"-Werror=deprecated-declarations")){
+    o->deprecated_decl_severity=1;
+    o->attr_warn_on|=FE_DEPRECATED;o->attr_warn_off&=~FE_DEPRECATED;return true;
+  }
+  if(!strcmp(s,"-Wno-error=deprecated-declarations")){
+    o->deprecated_decl_severity=-1;return true;
+  }
   if(!strcmp(s,"-Wunused")){o->unused_group=1;return true;}
   if(!strcmp(s,"-Wno-unused")){o->unused_group=-1;return true;}
   if(!strcmp(s,"-Wunused-const-variable")||!strcmp(s,"-Wunused-const-variable=2")){
@@ -411,7 +418,8 @@ void fe_attr_validate(Parser *p,FeAttrs *a,FeAttrTarget target) {
 }
 void fe_attr_deprecated(Parser *p,FeAttrs *a,Tok use) {
   if(a && a->deprecated && fe_attr_enabled(p->options,FE_DEPRECATED))
-    fe_warn(use.loc,"'%s' is deprecated%s%s [-Wdeprecated-declarations]",use.text,
+    fe_group_warn(use.loc,p->options?p->options->deprecated_decl_severity:0,
+                  "'%s' is deprecated%s%s [-Wdeprecated-declarations]",use.text,
             *a->deprecated?": ":"",a->deprecated);
 }
 FeAttrs *fe_tag_attrs(const Type *t) {

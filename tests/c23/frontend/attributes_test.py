@@ -179,6 +179,32 @@ int after(void) {
         self.assertNotEqual(error.returncode, 0)
         self.assertIn("error: 'canonical' is deprecated", error.stderr)
 
+    def test_deprecated_group_error_override(self):
+        src = "__attribute__((deprecated)) int old(void); int f(void) { return old(); }"
+        for flags, result, word in (
+            (("-Werror=deprecated-declarations",), 1, "error:"),
+            (("-Werror", "-Wno-error=deprecated-declarations"), 0, "warning:"),
+            (("-Wno-deprecated-declarations", "-Werror=deprecated-declarations"), 1, "error:"),
+            (("-Werror=deprecated-declarations", "-Wno-deprecated-declarations"), 0, ""),
+        ):
+            p = self.front(src, *flags)
+            self.assertEqual(bool(p.returncode), bool(result), p.stderr)
+            if word: self.assertIn(word, p.stderr)
+            else: self.assertEqual(p.stderr, "")
+
+    def test_write_strings_qualifies_only_literals(self):
+        src = 'char *p = "text"; char a[] = "text"; int f(void) { a[0]=0; return a[1]; }'
+        default = self.front(src, "-Werror")
+        self.assertEqual(default.returncode, 0, default.stderr)
+        err = self.front(src, "-Wwrite-strings", "-Werror")
+        self.assertNotEqual(err.returncode, 0, err.stderr)
+        self.assertIn("discards 'const' qualifier", err.stderr)
+        disabled = self.front(src, "-Wwrite-strings", "-Wno-write-strings", "-Werror")
+        self.assertEqual(disabled.returncode, 0, disabled.stderr)
+        good = self.front('const char *p = "x"; char a[]="x"; static_assert(_Generic("x", const char*:1, default:0)); int f(void){a[0]=0; return a[0];}',
+                          "-Wwrite-strings", "-Werror")
+        self.assertEqual(good.returncode, 0, good.stderr)
+
     def test_gnu_deprecated_feature_queries(self):
         p = self.front("""
 #if !__has_attribute(__deprecated__) || !__has_c_attribute(gnu::deprecated)

@@ -111,13 +111,14 @@ typedef struct {
       no_attributes : 1, warn_strict_prototypes : 1, wall : 1, wextra : 1,
       preprocessed_linemarkers : 1, no_warn_overflow : 1,
       no_warn_switch_range : 1,
-      no_warn_varargs : 1, gnuc_custom : 1,
+      no_warn_varargs : 1, gnuc_custom : 1, write_strings : 1,
       distinct_unreachable : 1; /* opt-in native source CIR semantics */
   uint32_t x64_subfeatures; /* validated ISA contract for intrinsic headers */
   unsigned char x64_isa; /* initial command-line target, before file-scope pragmas */
   uint8_t target; /* FeTarget: x86-64 (default), AArch64, RV64, s390x, E2K, AIRBC, Wasm32/64 */
   int8_t warn_expansion_to_defined, expansion_to_defined_severity;
   int8_t unused_group, unused_const; /* negative off; zero default; positive level */
+  int8_t deprecated_decl_severity; /* -1 warning, 0 inherit, 1 error */
   int8_t warn_c11_c23; /* zero pedantic default, positive enabled, negative disabled */
   int8_t warn_free_labels, free_label_severity; /* -1 disabled/warning, 0 inherit, 1 enabled/error */
   int8_t warn_implicit_int, implicit_int_severity, warn_return_type,

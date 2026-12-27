@@ -602,6 +602,12 @@ static Expr *literal(Parser *p,Tok t){
     }
     Type *elem=enc==1?fe_wchar(p->options):enc==16?fe_integer(16,true,2):enc==32?fe_integer(32,true,3):
         enc==8 && p->options && p->options->c23?fe_integer(8,true,1):fe_char(p->options&&p->options->plain_char_unsigned);
+    /* GCC's -Wwrite-strings in C makes the literal's element type const.
+       Keep the canonical character type and character constants unmodified. */
+    if(str&&p->options&&p->options->write_strings){
+        Type *qualified=fe_alloc(sizeof(*qualified));*qualified=*elem;
+        qualified->is_const=true;elem=qualified;
+    }
     if(invalid_concat){
         /* Consume the malformed sequence once. A typed empty recovery node
            lets parsing continue, but the error prevents all codegen. */
