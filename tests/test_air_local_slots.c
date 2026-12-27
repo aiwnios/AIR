@@ -94,8 +94,55 @@ static int64_t compile_run(AirFunction *f) {
 }
 #endif
 
+/* Escaped sibling FRAME_ADDR passed to an AIR_CALL in another block:
+ * block 0 stores to -8 and reloads it, while block 1 passes FRAME_ADDR(-16)
+ * to a helper that reads ((int64_t*)p)[1] (offset -8). Must NOT elide the
+ * store in block 0. */
+static int64_t read_second_qword(const int64_t *p) { return p[1]; }
+
+static void build_escaped_call(AirValue *v, AirBlock *b, AirFunction *f,
+                               AirCall *call, AirCallArg *carg) {
+  v[0] = (AirValue){.op=AIR_FRAME_ADDR, .type=AIR_U64, .imm=-8};
+  v[1] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=42};
+  v[2] = (AirValue){.op=AIR_STORE, .a=0, .b=1, .aux=8};
+  v[3] = (AirValue){.op=AIR_LOAD, .type=AIR_I64, .a=0, .aux=8};
+  v[4] = (AirValue){.op=AIR_FRAME_ADDR, .type=AIR_U64, .imm=-16};
+  v[5] = (AirValue){.op=AIR_IMM, .type=AIR_U64, .imm=(uint64_t)(uintptr_t)read_second_qword};
+  v[6] = (AirValue){.op=AIR_CALL, .type=AIR_I64, .a=5, .aux=0};
+  *carg = (AirCallArg){.val=4};
+  *call = (AirCall){.arg_start=0, .nargs=1};
+  b[0] = (AirBlock){.start=0, .end=4, .exit=AIR_JMP, .target=1};
+  b[1] = (AirBlock){.start=4, .end=7, .exit=AIR_RET, .result=6};
+  *f = (AirFunction){.v=v, .nv=7, .block=b, .nb=2, .calls=call, .ncalls=1,
+                     .call_args=carg, .ncall_args=1, .frame_size=16};
+}
+
+/* Block exit directly returns the promoted LOAD (tests b->result remapping). */
+static void build_ret_load(AirValue *v, AirBlock *b, AirFunction *f) {
+  v[0] = (AirValue){.op=AIR_FRAME_ADDR, .type=AIR_U64, .imm=-8};
+  v[1] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=99};
+  v[2] = (AirValue){.op=AIR_STORE, .a=0, .b=1, .aux=8};
+  v[3] = (AirValue){.op=AIR_LOAD, .type=AIR_I64, .a=0, .aux=8};
+  *b = (AirBlock){.start=0, .end=4, .exit=AIR_RET, .result=3};
+  *f = (AirFunction){.v=v, .nv=4, .block=b, .nb=1, .frame_size=8};
+}
+
+/* Overlapping 4-byte access at -4 must prevent promoting 8-byte slot at -8. */
+static void build_overlap(AirValue *v, AirBlock *b, AirFunction *f) {
+  v[0] = (AirValue){.op=AIR_FRAME_ADDR, .type=AIR_U64, .imm=-8};
+  v[1] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=0};
+  v[2] = (AirValue){.op=AIR_STORE, .a=0, .b=1, .aux=8};
+  v[3] = (AirValue){.op=AIR_FRAME_ADDR, .type=AIR_U64, .imm=-4};
+  v[4] = (AirValue){.op=AIR_IMM, .type=AIR_I32, .imm=1};
+  v[5] = (AirValue){.op=AIR_STORE, .a=3, .b=4, .aux=4};
+  v[6] = (AirValue){.op=AIR_LOAD, .type=AIR_I64, .a=0, .aux=8};
+  *b = (AirBlock){.start=0, .end=7, .exit=AIR_RET, .result=6};
+  *f = (AirFunction){.v=v, .nv=7, .block=b, .nb=1, .frame_size=8};
+}
+
 int main(void) {
   AirValue v[8]; AirBlock b[2]; AirFunction f;
+  AirCall call; AirCallArg carg;
   int64_t off_result = 0, on_result = 0;
 
   build_local(v, b, &f);
@@ -147,6 +194,22 @@ int main(void) {
   build_cross(v, b, &f);
   f.x64_opt_flags = AIR_X64_OPT_LOCAL_SLOTS;
   assert(compile_run(&f) == 5);
+
+  /* Escaped sibling FRAME_ADDR passed to a call in block 1 must keep the
+     store in block 0 alive so the callee reads 42. */
+  build_escaped_call(v, b, &f, &call, &carg);
+  f.x64_opt_flags = AIR_X64_OPT_LOCAL_SLOTS;
+  assert(compile_run(&f) == 42);
+
+  /* Block exit returning a promoted LOAD directly must remap b->result. */
+  build_ret_load(v, b, &f);
+  f.x64_opt_flags = AIR_X64_OPT_LOCAL_SLOTS;
+  assert(compile_run(&f) == 99);
+
+  /* Overlapping 4-byte store at -4 must prevent promoting -8. */
+  build_overlap(v, b, &f);
+  f.x64_opt_flags = AIR_X64_OPT_LOCAL_SLOTS;
+  assert(compile_run(&f) == (INT64_C(1) << 32));
 #endif
   puts("air_local_slots: ok");
   return 0;
