@@ -201,7 +201,7 @@ int main(int argc,char **argv) {
   bool inner_mem2reg=false;
   bool graph_labels=false;
   int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_edge_transfers=-1,regional_split=-1;
-  bool inline_constant_dispatch=false;
+  bool inline_constant_dispatch=true;
   bool dominated_facts=false,loop_cache=false,loop_forward=false,sched_hazard_cert=true;
   bool icache_tuning=false;
   bool x64_scalar_fp_mem=false;

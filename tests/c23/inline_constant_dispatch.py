@@ -149,12 +149,12 @@ def main(cc, host):
         reference = result()
         base = build()
         assert result() == reference
-        assert base == build(off) == build(on, off)
+        assert base == build(on) == build(off, on)
+        disabled = build(off)
+        assert disabled == build(on, off)
+        assert disabled != base and result() == reference
         assert build(tier="-O3") == build(on, tier="-O3")
         assert build("-DNEGATIVE_ONLY") == build(on, "-DNEGATIVE_ONLY")
-        enabled = build(on)
-        assert enabled != base and result() == reference
-        assert build(off, on) == enabled
         run(cc, "-O3-aggressive", on, "--air-opt-stats", "-S", src, "-o", asm)
         reports = [line for line in asm.read_text().splitlines() if "AIR constant dispatch" in line]
         assert len(reports) == 1 and " known: sites=3" in reports[0], reports
