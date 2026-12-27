@@ -261,6 +261,10 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/inline_constant_dispatch.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_inline_constant_dispatch PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_private_specialize COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private_specialize.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_private_specialize PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_dominated_facts COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/dominated_facts.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")

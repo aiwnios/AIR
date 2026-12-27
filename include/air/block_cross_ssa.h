@@ -210,8 +210,8 @@ static inline int air_cross_place(AirCross *x) {
     unsigned a = v->imm;
     if (v->type != f->vars[a].type || v->aux || v->symbol_kind ||
         (v->op == AIR_VSET && f->v[v->a].type != v->type) ||
-        (!air_int_width(v->type) && v->type != AIR_F64 && v->type != AIR_BOOL &&
-         v->type != AIR_SVEC))
+        (!air_int_width(v->type) && v->type != AIR_F64 && v->type != AIR_F32 &&
+         v->type != AIR_BOOL && v->type != AIR_SVEC))
       x->eligible[a] = 0;
     link[i] = access[a];
     access[a] = i + 1;
@@ -758,6 +758,7 @@ typedef struct {
   uint8_t *live_in;      /* nb-byte mask: 1 => value is live-in before phis at block b */
   uint8_t def_in_region; /* 1 => definition of id lies inside member[d->block] */
   uint8_t store_at_def;  /* 1 => also back spill_home at def (FTLC store_at_definitions) */
+  int next_for_val;      /* next disjoint region split for the same value id, or -1 */
 } AirCrossRegionSplit;
 typedef struct AirCrossLower AirCrossLower;
 struct AirCrossLower {
@@ -839,18 +840,22 @@ static inline unsigned air_cross_emit(AirCrossLower *l, AirValue v) {
   o->v[o->nv] = v;
   return o->nv++;
 }
-static inline const AirCrossRegionSplit *air_cross_split_for(const AirCrossLower *l,
-                                                             unsigned id) {
-  if (!l->split_of || !l->splits || !id || id > l->x->max_id)
+static inline int air_cross_has_split(const AirCrossLower *l, unsigned id) {
+  return l->x && l->split_of && l->splits && id && id <= l->x->max_id && l->split_of[id] >= 0;
+}
+static inline const AirCrossRegionSplit *air_cross_split_at(const AirCrossLower *l,
+                                                            unsigned id, unsigned b) {
+  if (!air_cross_has_split(l, id))
     return NULL;
-  int idx = l->split_of[id];
-  return (idx >= 0 && (unsigned)idx < l->nsplits) ? &l->splits[idx] : NULL;
+  for (int idx = l->split_of[id]; idx >= 0; idx = l->splits[idx].next_for_val) {
+    if ((unsigned)idx < l->nsplits && l->splits[idx].member[b])
+      return &l->splits[idx];
+  }
+  return NULL;
 }
 static inline unsigned air_cross_home_at(const AirCrossLower *l, unsigned id, unsigned b) {
-  const AirCrossRegionSplit *sp = air_cross_split_for(l, id);
-  if (sp)
-    return sp->member[b] ? sp->reg_home : sp->spill_home;
-  return l->x->value[id].home;
+  const AirCrossRegionSplit *sp = air_cross_split_at(l, id, b);
+  return sp ? sp->reg_home : l->x->value[id].home;
 }
 static inline unsigned air_cross_read_home(AirCrossLower *l, unsigned id, unsigned home) {
   AirCrossValue *d = l->x->value + id;
@@ -875,10 +880,11 @@ static inline unsigned air_cross_read_at(AirCrossLower *l, unsigned id, unsigned
  * Local register allocation sees the full snapshot lifetime via map[]. */
 static inline unsigned air_cross_block_read(AirCrossLower *l, unsigned id, unsigned b) {
   AirCrossValue *d = l->x->value + id;
-  if (air_cross_split_for(l, id))
+  if (air_cross_has_split(l, id))
     return air_cross_read_at(l, id, b);
   if (!l->snapshots || d->bytes || !d->home ||
-      (d->type != AIR_U64 && d->type != AIR_I64 && d->type != AIR_BOOL && d->type != AIR_F64) ||
+      (d->type != AIR_U64 && d->type != AIR_I64 && d->type != AIR_BOOL &&
+       d->type != AIR_F64 && d->type != AIR_F32) ||
       air_cross_literal(l->x, id) || l->loan_id == id)
     return air_cross_read(l, id);
   AirCrossSnapshot *s = l->snapshots + id;
@@ -922,8 +928,8 @@ static inline int air_cross_move_at(const AirCrossLower *l, const AirCrossPhi *p
     return 0;
   if (!dst || dst != src)
     return 1;
-  const AirCrossRegionSplit *sp = air_cross_split_for(l, phi->id);
-  if (sp && sp->store_at_def && sp->member[phi->block])
+  const AirCrossRegionSplit *sp = air_cross_split_at(l, phi->id, phi->block);
+  if (sp && sp->store_at_def)
     return 1;
   return 0;
 }
@@ -980,8 +986,8 @@ static inline void air_cross_copies(AirCrossLower *l, unsigned e, unsigned ordin
     unsigned dst = air_cross_home_at(l, x->phi[p].id, succ);
     air_cross_emit(
         l, (AirValue){.op = AIR_VSET, .type = d->type, .vec_bytes = d->bytes, .a = l->scratch[p], .imm = dst - 1});
-    const AirCrossRegionSplit *sp = air_cross_split_for(l, x->phi[p].id);
-    if (sp && sp->store_at_def && sp->member[succ] && dst != sp->spill_home) {
+    const AirCrossRegionSplit *sp = air_cross_split_at(l, x->phi[p].id, succ);
+    if (sp && sp->store_at_def && dst != sp->spill_home) {
       air_cross_emit(l, (AirValue){.op = AIR_VSET, .type = d->type, .vec_bytes = d->bytes,
                                    .a = l->scratch[p], .imm = sp->spill_home - 1});
       l->region_stores++;
@@ -1205,8 +1211,8 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       if (def_home) {
         air_cross_emit(
             l, (AirValue){.op = AIR_VSET, .type = d->type, .vec_bytes = d->bytes, .a = map[i], .imm = def_home - 1});
-        const AirCrossRegionSplit *sp = air_cross_split_for(l, id);
-        if (sp && sp->store_at_def && sp->member[b] && def_home != sp->spill_home) {
+        const AirCrossRegionSplit *sp = air_cross_split_at(l, id, b);
+        if (sp && sp->store_at_def && def_home != sp->spill_home) {
           air_cross_emit(
               l, (AirValue){.op = AIR_VSET, .type = d->type, .vec_bytes = d->bytes, .a = map[i], .imm = sp->spill_home - 1});
           l->region_stores++;

@@ -90,7 +90,15 @@ static inline int x64_var_region_split_eligible(const AirFunction *f) {
     if (f->v[i].type == AIR_SVEC) return 0;
     if (op == AIR_CALL || op == AIR_BOUNDS_CHECK) has_call = 1;
   }
-  return has_call;
+  if (has_call) return 1;
+  /* Also admit call-free loop functions with spilled AirVars (e.g. zlib
+   * longest_match) so hot loops can borrow volatile regs used in cold blocks. */
+  for (unsigned b = 0; b < f->nb; ++b) {
+    const AirBlock *bb = &f->block[b];
+    if ((bb->exit == AIR_JMP || bb->exit == AIR_JNZ) && bb->target <= b)
+      return 1;
+  }
+  return 0;
 }
 
 /* Plan, materialize, and transactionally compile regional AirVar splits for a
@@ -186,7 +194,7 @@ static int x64_var_region_split_try(AirFunction *f, const AirAllocation *ba_in,
     rank[v] = (X64VarRank){v, 0.0f};
   }
   for (unsigned b = 0; b < n; ++b) {
-    local_pres[b] = (uint8_t)x64_cross_block_local_pressure(f, b);
+    local_pres[b] = (uint8_t)x64_cross_block_local_pressure(f, b, ba->var_reg);
     uint64_t *ub = use + (size_t)b * nw;
     uint64_t *db = def + (size_t)b * nw;
     float bf = x64_rf_block_freq(&rf, b);
@@ -250,8 +258,9 @@ static int x64_var_region_split_try(AirFunction *f, const AirAllocation *ba_in,
   int vol_gprs[4];
   unsigned n_vol_gprs = 0;
   for (unsigned i = 0; i < 4u; ++i)
-    if (!((incoming_gpr | ba_vol_used_mask) & (1u << (unsigned)vol_order[i])))
+    if (!(ba_vol_used_mask & (1u << (unsigned)vol_order[i])))
       vol_gprs[n_vol_gprs++] = vol_order[i];
+  (void)incoming_gpr;
   if (!n_vol_gprs) goto done;
 
   /* Precompute natural loops for loop-region splitting. */
@@ -290,10 +299,13 @@ static int x64_var_region_split_try(AirFunction *f, const AirAllocation *ba_in,
     unsigned vw = v >> 6;
     uint64_t vbit = UINT64_C(1) << (v & 63u);
 
-    /* Only split vars that actually conflict with at least one call block
-     * (call-free live vars can be promoted whole-function without splitting). */
-    int crosses_call_blk = 0;
-    for (unsigned b = 0; b < n; ++b) {
+    /* In call-containing functions only split vars that cross a call block
+     * (call-free live vars can use whole-function loop homes). In call-free
+     * loop functions, split hot spilled vars into loops (tr >= 1). */
+    int fn_has_call = 0;
+    for (unsigned b = 0; b < n; ++b) if (rf.has_call[b]) { fn_has_call = 1; break; }
+    int crosses_call_blk = !fn_has_call;
+    for (unsigned b = 0; b < n && !crosses_call_blk; ++b) {
       if (!g.reachable[b]) continue;
       int act = (((in_live[(size_t)b * nw + vw] | out_live[(size_t)b * nw + vw] |
                    use[(size_t)b * nw + vw] | def[(size_t)b * nw + vw]) & vbit) != 0);
@@ -318,7 +330,7 @@ static int x64_var_region_split_try(AirFunction *f, const AirAllocation *ba_in,
           for (unsigned b = 1; b < n; ++b) {
             if (!g.reachable[b] || rf.has_call[b] || (reg_busy[b] & rbit)) continue;
             if ((reg == 2 && rf.has_div[b]) || (reg == 1 && rf.has_vshift[b])) continue;
-            if (local_pres[b] + vol_used[b] + 3u > 6u) continue;
+            if (local_pres[b] + vol_used[b] + 2u > 6u) continue;
             int act = (((in_live[(size_t)b * nw + vw] | out_live[(size_t)b * nw + vw] |
                          use[(size_t)b * nw + vw] | def[(size_t)b * nw + vw]) & vbit) != 0);
             if (act) { cand_R[b] = 1; rcount++; }
@@ -342,7 +354,7 @@ static int x64_var_region_split_try(AirFunction *f, const AirAllocation *ba_in,
             if (!cand_R[b]) continue;
             int bad = rf.has_call[b] || (reg_busy[b] & rbit) ||
                       (reg == 2 && rf.has_div[b]) || (reg == 1 && rf.has_vshift[b]) ||
-                      local_pres[b] + vol_used[b] + 3u > 6u;
+                      local_pres[b] + vol_used[b] + 2u > 6u;
             if (bad) {
               if (b == hdr) { rcount = 0; break; }
               cand_R[b] = 0; rcount--;
@@ -395,7 +407,7 @@ static int x64_var_region_split_try(AirFunction *f, const AirAllocation *ba_in,
             }
           }
         }
-        if (bad_edge || new_e > 4u) continue;
+        if (bad_edge || new_e > (f->block_counts ? 4u : 2u)) continue;
         if (static_xfers > 4u && saved < 3.0f * xfer) continue;
         float min_net = f->block_counts ? 0.20f : 1.00f;
         float net = saved - xfer;

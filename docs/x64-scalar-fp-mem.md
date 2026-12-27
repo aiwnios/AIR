@@ -1,14 +1,15 @@
 # Scalar floating-point memory operands on x86-64
 
 Use `aircc -O3 --air-x64-scalar-fp-mem` to try this selector in native SysV C
-AOT builds. It defaults off, including at the aggressive tier. The last of
+AOT builds. It defaults off at `-O3` and on at `-O3-aggressive`. The last of
 `--air-x64-scalar-fp-mem` and `--no-air-x64-scalar-fp-mem` wins. The request
-uses typed feature ID 37 and requires successful global or regional allocation.
-Lower tiers, explicit ABI profiles, debug and asynchronous unwind emission,
-PGO, LTO, assembly and vector functions stay on the existing path.
+uses typed feature ID 37 and requires successful global, regional, or cross-SSA
+allocation. Lower tiers, explicit ABI profiles, debug and asynchronous unwind
+emission, PGO, LTO, assembly and vector functions stay on the existing path.
 
 For scalar float and double addition, subtraction, multiplication and division,
-the emitter can read the original right operand directly from memory.
+the emitter can read the original right operand (or a non-NaN literal pool
+entry on commutative addition/multiplication) directly from memory.
 
 * An exact-width nonvolatile load or a stack variable read must immediately
   precede its only use in the same block. The left input must already have an

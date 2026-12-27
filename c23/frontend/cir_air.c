@@ -4465,6 +4465,7 @@ static bool requires_sysv_short_quad(CirType t){
   return t.kind==CIR_FLOAT&&(t.bits==16||t.bits==128);
 }
 
+#include "cir_specialize.inc"
 #include "cir_inline.inc"
 
 static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_source_file_asm,bool **touched_out){
@@ -4510,6 +4511,10 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
   bool changed=false;
   if(options&&options->scoped_mem2reg&&!options->async_unwind&&
      options->target!=CIR_TARGET_WASM32&&options->target!=CIR_TARGET_WASM64){
+    if(options->target==CIR_TARGET_X86_64&&!m->lto&&!m->file_asm.len){
+      changed|=cir_specialize_module(m,&touched);
+      *touched_out=touched;
+    }
     changed|=cir_inline_module(m,touched);
     const AirFeatures *sroa=options->features_valid&&options->target==CIR_TARGET_X86_64&&!m->lto
       ? &options->features : NULL;

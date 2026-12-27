@@ -178,7 +178,7 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   int ok = 0;
   if (!air_cross_build_mode(&x, f, &trial, simd) || !x64_cross_plan(&x, &l))
     goto done;
-  if (edges && !l.loan_id && !l.nsplits) {
+  if (edges && !l.loan_id) {
     l.direct_edge = x64_cross_edge_take;
     l.direct_edge_ctx = &edge_plans;
   }

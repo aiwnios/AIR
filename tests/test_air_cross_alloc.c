@@ -1901,7 +1901,214 @@ static void loop_loan_large_cfg(void) {
 #undef BLOCK
 }
 
+/* AIR_F32 cross-SSA admission and XMM register allocation. */
+static void cross_f32_reg_alloc(void) {
+  AirValue v[64];
+  AirBlock b[3];
+  AirVar slots[3] = {{AIR_F32, 8}, {AIR_F32, 8}, {AIR_U64, 8}};
+  AirCrossSource source[3] = {{1, 1, AIR_F32, 1, 32, 1}, {2, 2, AIR_F32, 1, 32, 1}, {3, 3, AIR_U64, 1, 64, 1}};
+  unsigned n = 0, start = 0;
+  v[n++] = (AirValue){.op = AIR_ARG, .type = AIR_F32, .imm = 0};
+  v[n++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 1};
+  v[n++] = (AirValue){.op = AIR_VSET, .type = AIR_F32, .a = 0, .imm = 0};
+  v[n++] = (AirValue){.op = AIR_VSET, .type = AIR_F32, .a = 0, .imm = 1};
+  v[n++] = (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = 1, .imm = 2};
+  b[0] = (AirBlock){.start = start, .end = n, .exit = AIR_NEXT}; start = n;
+
+  unsigned x0 = n; v[n++] = (AirValue){.op = AIR_VGET, .type = AIR_F32, .imm = 0};
+  unsigned x1 = n; v[n++] = (AirValue){.op = AIR_VGET, .type = AIR_F32, .imm = 1};
+  unsigned s0 = n; v[n++] = (AirValue){.op = AIR_FADD, .type = AIR_F32, .a = x0, .b = x1};
+  unsigned p0 = n; v[n++] = (AirValue){.op = AIR_FMUL, .type = AIR_F32, .a = x1, .b = x1};
+  v[n++] = (AirValue){.op = AIR_VSET, .type = AIR_F32, .a = s0, .imm = 0};
+  v[n++] = (AirValue){.op = AIR_VSET, .type = AIR_F32, .a = p0, .imm = 1};
+  unsigned cnt = n; v[n++] = (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = 2};
+  unsigned one = n; v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1};
+  unsigned dec = n; v[n++] = (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = cnt, .b = one};
+  v[n++] = (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = dec, .imm = 2};
+  b[1] = (AirBlock){.start = start, .end = n, .exit = AIR_JNZ, .result = dec, .target = 1}; start = n;
+
+  unsigned r0 = n; v[n++] = (AirValue){.op = AIR_VGET, .type = AIR_F32, .imm = 0};
+  b[2] = (AirBlock){.start = start, .end = n, .exit = AIR_RET, .result = r0};
+
+  uint8_t pf[2] = {1, 0};
+  AirFunction f = {
+      .is_aot = 1, .block = b, .nb = 3, .v = v, .nv = n,
+      .vars = slots, .nvars = 3, .argc = 2, .param_f64 = pf, .ret_f64 = 1};
+  assert(air_valid(&f));
+  AirCrossRequest r = {.count = 3, .source = source, .allocate = 1};
+  AirCross x = {0};
+  AirCrossLower l = {0};
+  assert(air_cross_build(&x, &f, &r));
+  assert(x64_cross_plan(&x, &l));
+  /* Verify at least two AIR_F32 cross-SSA locations were colored into XMM regs. */
+  unsigned f32_colored = 0;
+  for (unsigned loc = 0; loc < l.nlocations; ++loc)
+    if (l.locations[loc].type == AIR_F32 && l.regs[loc] >= 0) f32_colored++;
+  assert(f32_colored >= 2);
+  assert(air_cross_lower(&x, &l));
+  AirAllocation alloc = {0};
+  AirOffsets off = {0};
+  X64Layout layout = {0};
+  X64Stream code = {0};
+  assert(air_reserve_values(&l.out, &alloc));
+  for (unsigned k = 0; k < l.out.nb; ++k) air_liveness_block(&l.out, &alloc, &l.out.block[k]);
+  X64Holes holes = {.out = l.live_out};
+  assert(x64_allocate_mode(&l.out, &alloc, &layout, NULL, 0, l.regs, l.nlocations, &holes));
+  assert(x64_verify_allocation(&l.out, &alloc, &layout));
+  assert(x64_generate_mode(&l.out, &alloc, &layout, &off, &code, 0));
+  void *page = mmap(NULL, code.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(page != MAP_FAILED);
+  memcpy(page, code.bytes, code.len);
+  assert(!mprotect(page, code.len, PROT_READ | PROT_EXEC));
+  float (*fn)(float, uint64_t) = page;
+  for (unsigned k = 1; k <= 5; ++k) {
+    float a0 = 1.25f, a1 = 1.25f;
+    for (unsigned step = 0; step < k; ++step) {
+      float ns = a0 + a1;
+      float np = a1 * a1;
+      a0 = ns; a1 = np;
+    }
+    float got = fn(1.25f, k);
+    assert(memcmp(&got, &a0, sizeof got) == 0);
+  }
+  assert(!munmap(page, code.len));
+  dispose_code(&code, &holes, &layout, &off, &alloc);
+  air_cross_dispose(&l);
+  air_cross_free(&x);
+}
+
+/* Multiple disjoint profitable register regions for one spilled cross-SSA value:
+ * Two separate call-free hot loops separated by a clobbering call block allow
+ * the same spilled value to get two disjoint caller-saved register regions. */
+static void regional_multi_region_split(void) {
+  AirValue v[512];
+  AirBlock b[5];
+  AirVar slots[9];
+  AirCrossSource source[9];
+  unsigned n = 0, start = 0;
+  enum { NV = 9 };
+  for (unsigned j = 0; j < NV; ++j) {
+    slots[j] = (AirVar){AIR_U64, 16};
+    source[j] = (AirCrossSource){j + 1, j + 1, AIR_U64, 1, 64, 1};
+  }
+#define ADD(OP, A, B, I) reg_emit_v(v, &n, AIR_##OP, (A), (B), (I))
+#define GET(S) ADD(VGET, 0, 0, S)
+#define SET(S, X) ADD(VSET, X, 0, S)
+#define IMM(X) ADD(IMM, 0, 0, X)
+  AirCall call = {0};
+  unsigned a0 = ADD(ARG, 0, 0, 0), a1 = ADD(ARG, 0, 0, 1);
+  SET(0, a0);
+  SET(8, a0);
+  for (unsigned j = 1; j < 8; ++j) SET(j, ADD(ADD, a1, IMM(j * 13 + 7), 0));
+  b[0] = (AirBlock){.start = start, .end = n, .exit = AIR_NEXT}; start = n;
+
+  /* Loop 1 (B1): call-free hot loop reading slot 7 repeatedly. */
+  unsigned acc = GET(1);
+  for (unsigned j = 2; j < 7; ++j) acc = ADD(ADD, acc, GET(j), 0);
+  acc = ADD(ADD, acc, GET(7), 0);
+  acc = ADD(XOR, acc, GET(7), 0);
+  acc = ADD(ADD, acc, GET(7), 0);
+  SET(1, acc);
+  unsigned c1 = ADD(SUB, GET(0), IMM(1), 0);
+  SET(0, c1);
+  b[1] = (AirBlock){.start = start, .end = n, .exit = AIR_JNZ, .result = c1, .target = 1}; start = n;
+
+  /* Bridge B2: clobbering call separates Loop 1 from Loop 2. */
+  ADD(CALL, IMM((uintptr_t)loan_clobber_call), 0, 0);
+  SET(0, GET(8));
+  b[2] = (AirBlock){.start = start, .end = n, .exit = AIR_NEXT}; start = n;
+
+  /* Loop 2 (B3): second call-free hot loop reading slot 7 repeatedly. */
+  unsigned acc2 = GET(1);
+  for (unsigned j = 2; j < 7; ++j) acc2 = ADD(XOR, acc2, GET(j), 0);
+  acc2 = ADD(ADD, acc2, GET(7), 0);
+  acc2 = ADD(XOR, acc2, GET(7), 0);
+  acc2 = ADD(ADD, acc2, GET(7), 0);
+  SET(1, acc2);
+  unsigned c2 = ADD(SUB, GET(0), IMM(1), 0);
+  SET(0, c2);
+  b[3] = (AirBlock){.start = start, .end = n, .exit = AIR_JNZ, .result = c2, .target = 3}; start = n;
+
+  /* B4: return sum of all live vars so all stay live across the call. */
+  unsigned out = GET(1);
+  for (unsigned j = 2; j < 8; ++j) out = ADD(ADD, out, GET(j), 0);
+  b[4] = (AirBlock){.start = start, .end = n, .exit = AIR_RET, .result = out};
+
+  uint32_t counts[5] = {10, 5000, 10, 5000, 10};
+  uint8_t pf[2] = {0, 0};
+  AirFunction f = {
+      .is_aot = 1, .block = b, .nb = 5, .calls = &call, .ncalls = 1,
+      .v = v, .nv = n, .vars = slots, .nvars = NV,
+      .argc = 2, .param_f64 = pf};
+  AirFeatures feats = {0};
+  assert(air_features_set(&feats, AIR_OPT_FEATURE_REGIONAL_SPLIT, 1));
+  assert(air_features_set(&feats, AIR_OPT_FEATURE_CROSS_LOOP_LOANS, 0));
+  air_function_set_features(&f, feats);
+  assert(air_valid(&f));
+
+  AirCrossRequest r = {.count = NV, .source = source, .allocate = 1};
+  AirCross x = {0};
+  AirCrossLower l = {0};
+  assert(air_cross_build(&x, &f, &r));
+  f.block_counts = counts;
+  assert(x64_cross_plan(&x, &l));
+  assert(air_cross_lower(&x, &l));
+  /* Verify the spilled variable gets register residency in BOTH hot loops
+   * (B1 and B3) while staying out of the clobbering call bridge (B2). */
+  assert(l.nsplits >= 1);
+  unsigned split_both_loops = 0;
+  for (unsigned s = 0; s < l.nsplits; ++s) {
+    unsigned id = l.splits[s].id;
+    if (air_cross_split_at(&l, id, 1) && air_cross_split_at(&l, id, 3) &&
+        !air_cross_split_at(&l, id, 2))
+      split_both_loops++;
+  }
+  assert(split_both_loops >= 1);
+  AirAllocation alloc = {0};
+  AirOffsets off = {0};
+  X64Layout layout = {0};
+  X64Stream code = {0};
+  assert(air_reserve_values(&l.out, &alloc));
+  for (unsigned k = 0; k < l.out.nb; ++k) air_liveness_block(&l.out, &alloc, &l.out.block[k]);
+  X64Holes holes = {.out = l.live_out, .regional_splits = l.nsplits};
+  assert(x64_allocate_mode(&l.out, &alloc, &layout, NULL, 0, l.regs, l.nlocations, &holes));
+  assert(x64_verify_allocation(&l.out, &alloc, &layout));
+  assert(x64_generate_mode(&l.out, &alloc, &layout, &off, &code, 0));
+  void *page = mmap(NULL, code.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(page != MAP_FAILED);
+  memcpy(page, code.bytes, code.len);
+  assert(!mprotect(page, code.len, PROT_READ | PROT_EXEC));
+  uint64_t (*fn)(uint64_t, uint64_t) = page;
+  for (uint64_t iters = 1; iters <= 12; ++iters) {
+    uint64_t seed = iters * 97 + 5;
+    uint64_t vs[NV];
+    for (unsigned j = 1; j < 8; ++j) vs[j] = seed + (j * 13 + 7);
+    uint64_t a = vs[1];
+    for (uint64_t t = 0; t < iters; ++t) {
+      for (unsigned j = 2; j < 7; ++j) a += vs[j];
+      a = ((a + vs[7]) ^ vs[7]) + vs[7];
+    }
+    for (uint64_t t = 0; t < iters; ++t) {
+      for (unsigned j = 2; j < 7; ++j) a ^= vs[j];
+      a = ((a + vs[7]) ^ vs[7]) + vs[7];
+    }
+    uint64_t expected = a;
+    for (unsigned j = 2; j < 8; ++j) expected += vs[j];
+    assert(fn(iters, seed) == expected);
+  }
+  assert(!munmap(page, code.len));
+  dispose_code(&code, &holes, &layout, &off, &alloc);
+  air_cross_dispose(&l);
+  air_cross_free(&x);
+#undef ADD
+#undef GET
+#undef SET
+#undef IMM
+}
+
 int main(void) {
+  cross_f32_reg_alloc();
+  regional_multi_region_split();
   regional_cold_call_split();
   regional_pgo_eviction();
   regional_reject_unprofitable();

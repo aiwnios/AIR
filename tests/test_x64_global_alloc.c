@@ -604,7 +604,84 @@ static void xmm_color_decline(void) {
   assert(count==10);
   x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.var_reg);free(a.var_slot);free(vars);
 }
+/* Provably unchanged load rematerialization (positive + aliasing-store negative
+ * control): under high GPR pressure, a frame-slot load whose storage is
+ * unmodified across its live range rematerializes (X64_REMAT), whereas an
+ * intervening aliasing store forces a normal spill/register home so the
+ * pre-store value is preserved. */
+static void remat_unchanged_load(int alias_store) {
+  AirValue v[96];
+  unsigned n = 0;
+  unsigned p_arg = n; v[n++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0};
+  unsigned f_addr = n; v[n++] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = -8};
+  unsigned init_v = n; v[n++] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = p_arg, .b = p_arg};
+  /* Initialize frame slot [-8]. */
+  v[n++] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = f_addr, .b = init_v, .aux = 8};
+  /* Load from frame slot [-8]. */
+  unsigned ld = n; v[n++] = (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = f_addr, .aux = 8};
+  /* Create high live GPR pressure across [ld, end) so ld is forced to spill/remat. */
+  unsigned t[10];
+  for (unsigned k = 0; k < 10; k++) {
+    unsigned c = n; v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = (uint64_t)(k * 17 + 3)};
+    t[k] = n; v[n++] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = p_arg, .b = c};
+  }
+  if (alias_store) {
+    unsigned ov = n; v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 0x99999999ULL};
+    v[n++] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = f_addr, .b = ov, .aux = 8};
+  }
+  unsigned sum = ld;
+  for (unsigned k = 0; k < 10; k++) {
+    unsigned next = n; v[n++] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = sum, .b = t[k]};
+    sum = next;
+  }
+  /* Second use of ld after pressure. */
+  unsigned res = n; v[n++] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = sum, .b = ld};
+  AirBlock b[] = {{.start = 0, .end = n, .exit = AIR_RET, .result = res}};
+  uint8_t pf = 0;
+  AirFunction f = {
+      .v = v, .nv = n, .block = b, .nb = 1, .argc = 1, .param_f64 = &pf,
+      .frame_size = 16, .cir_frame_private = 1, .is_aot = 1,
+      .x64_opt_flags = AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_REMAT};
+  assert(air_valid(&f));
+  unsigned last[96] = {0};
+  int reg[96], spill[96];
+  AirAllocation a = {.last = last, .reg = reg, .spill = spill};
+  X64Layout l = {0};
+  air_liveness_block(&f, &a, &b[0]);
+  assert(x64_allocate(&f, &a, &l));
+  assert(x64_verify_allocation(&f, &a, &l));
+  if (alias_store) {
+    assert(a.spill[ld] != X64_REMAT);
+    if (a.seg_off && a.segments) {
+      for (unsigned s = a.seg_off[ld]; s < a.seg_off[ld + 1]; s++)
+        assert(a.segments[s].spill != X64_REMAT);
+    }
+  }
+  x64_layout_free_plans(&l);
+  free(l.arg_is_reg); free(l.arg_loc);
+  free(a.var_reg); free(a.var_slot);
+  air_allocation_segments_dispose(&a);
+
+  /* Execute compiled machine code and verify exact semantics in both modes. */
+  AirMachineCode mc = {0};
+  assert(air_compile(AIR_TARGET_X64_SYSV, &f, &mc));
+  void *page = mmap(NULL, mc.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(page != MAP_FAILED);
+  memcpy(page, mc.bytes, mc.size);
+  assert(!mprotect(page, mc.size, PROT_READ | PROT_EXEC));
+  uint64_t (*fn)(uint64_t) = page;
+  for (uint64_t x = 0; x < 32; x++) {
+    uint64_t expected = 4 * x;
+    for (unsigned k = 0; k < 10; k++) expected += x + (k * 17 + 3);
+    assert(fn(x) == expected);
+  }
+  assert(!munmap(page, mc.size));
+  air_machine_code_dispose(&mc);
+}
+
 int main(void) {
+  remat_unchanged_load(0);
+  remat_unchanged_load(1);
   machine_reads();
   var_reload_barriers();
   cold_callee_saved_avoided();

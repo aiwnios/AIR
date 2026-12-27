@@ -623,8 +623,12 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
   for (unsigned i = 0; i < us.n; i++) {
     X64Unit *u = &us.u[i];
     unsigned v = u->value;
-    if (remat_on && a->spill[v] == -1 && f->v[v].op != AIR_PIN_ADDR)
+    if (remat_on && a->spill[v] == -1 && f->v[v].op != AIR_PIN_ADDR) {
       u->remat = (uint8_t)x64_remat_cost(f,v);
+      if (!u->remat && f->v[v].op == AIR_LOAD && u->prev < 0 && !u->save_at &&
+          x64_remat_load_plan(f, a, L, v, NULL, NULL))
+        u->remat = 1;
+    }
     unsigned n = x64_read_count(&reads,v,u->start,u->end);
     /* A spill writes the definition once. A rematerialized address only
      * pays for recomputation at the reads of this particular piece. */
@@ -966,7 +970,9 @@ sweep:
     }
     int can_remat = 0;
     if (remat_on && need_spill && a->spill[v] == -1 &&
-        f->v[v].op != AIR_PIN_ADDR && x64_remat_cost(f, v) &&
+        f->v[v].op != AIR_PIN_ADDR &&
+        (x64_remat_cost(f, v) ||
+         (f->v[v].op == AIR_LOAD && x64_remat_load_plan(f, a, L, v, NULL, NULL))) &&
         remat_budget >= f->nv + f->nb) {
       remat_budget -= f->nv + f->nb;
       if (!x64_remat_blocked(f, v)) can_remat = 1;
@@ -1106,13 +1112,17 @@ static int x64_global_block_supported(const AirFunction *f,unsigned k) {
     case AIR_V128_LOAD: case AIR_V128_STORE: case AIR_V128_LANE_RR:
     case AIR_V128_SPLAT_RR: case AIR_V256_FMADD_RR:
     case AIR_VEC_CMP_MASK: case AIR_SVEC_REDUCE:
-    case AIR_MEMCPY_SMALL:
+    case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_PREFETCH: case AIR_X64_PAUSE:
     case AIR_SEXT: case AIR_ZEXT: case AIR_NEG: case AIR_BNOT: case AIR_DATA_ADDR:
     case AIR_NOP: case AIR_ARG: case AIR_IMM: case AIR_COPY:
     case AIR_VGET: case AIR_VSET: case AIR_FRAME_ADDR: case AIR_LOAD: case AIR_STORE:
     case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_AND: case AIR_OR: case AIR_XOR:
-    case AIR_SHL: case AIR_SHR: case AIR_SAR: case AIR_ZERO: case AIR_ICMP:
-    case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+    case AIR_SHL: case AIR_SHR: case AIR_SAR: case AIR_ZERO: case AIR_ICMP: case AIR_SELECT:
+    case AIR_X64_ROR_IMM: case AIR_X64_CTZ: case AIR_X64_TZCNT:
+    case AIR_X64_BSR32: case AIR_X64_BSR64: case AIR_X64_BMI: case AIR_X64_CRC32:
+    case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV: case AIR_FMA:
+    case AIR_FCMP: case AIR_I2F: case AIR_U2F: case AIR_F2I: case AIR_F2U:
+    case AIR_BITCAST_I2F: case AIR_BITCAST_F2I:
     /* Scalar unary FP operations define their chosen XMM and use only
      * the reserved temporaries. They impose no fixed-register clobber. */
     case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: case AIR_FCONVERT:
@@ -1216,8 +1226,16 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
           int regional_on = (f->x64_opt_flags & AIR_OPT_FEATURES)
               ? air_function_feature_enabled(f, AIR_OPT_FEATURE_REGIONAL_SPLIT)
               : (getenv("AIR_REGIONAL_SPLIT") && !strcmp(getenv("AIR_REGIONAL_SPLIT"), "1"));
+          int allow_inv = regional_on || ((f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) && f->is_aot);
+          /* Scratch-register availability: lend L->tmp2 (r10) to loop homes
+           * across blocks proven never to touch tmp2. */
+          if (allow_inv && !AIR_X64_WIN64 && !f->nasms && !f->npins && !f->has_setjmp &&
+              !f->x64_gnu_setjmp && !f->is_vararg && L->tmp2 < 16 &&
+              L->tmp2 != L->tmp0 && L->tmp2 != L->tmp1 &&
+              !(L->holes && L->holes->edge_plans))
+            available |= 1u << L->tmp2;
           unsigned fixed_clob = AIR_X64_WORD_DIV_FIXED_MASK | (1u << 1);
-          if (regional_on) {
+          if (allow_inv) {
             fixed_clob = 0;
             for (unsigned vi = 0; vi < f->nv; vi++) {
               AirOp op = f->v[vi].op;
@@ -1231,9 +1249,10 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
           }
           available &= ~(incoming | fixed_clob | t.saved_gprs | *leaf_reserved);
           unsigned extra = use_classic_holes
-              ? x64_loop_homes_ex(f, &t, active, available, regional_on)
-              : x64_loop_homes_wide(f, &t, region, available, regional_on);
+              ? x64_loop_homes_ex(f, &t, L, active, available, allow_inv)
+              : x64_loop_homes_wide(f, &t, L, region, available, allow_inv);
           if (extra) {
+            if (extra & (1u << L->tmp2)) L->tmp2_used = 1;
             x64_bind_slot_reads(f, &t, L, extra, use_classic_holes ? NULL : region);
             *leaf_reserved |= extra;
             wide_changed = 1;

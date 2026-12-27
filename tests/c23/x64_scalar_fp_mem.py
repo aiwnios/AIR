@@ -144,7 +144,8 @@ with tempfile.TemporaryDirectory() as td:
     assert build("-mabi=ms", enable) == build("-mabi=ms", disable)
     c.write_text(source)
     assert build() == build(enable, disable)
-    assert build("-O3-aggressive") == build("-O3-aggressive", disable)
+    assert build("-O3-aggressive") == build("-O3-aggressive", enable)
+    assert build("-O3-aggressive", disable) != build("-O3-aggressive")
     for arch in ("-march=x86-64", "-mavx"):
         execute = arch != "-mavx" or " avx " in Path("/proc/cpuinfo").read_text()
         control = build(arch, disable)

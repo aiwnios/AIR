@@ -304,7 +304,53 @@ static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a) {
  * completed scan left it idle. Require the register to be free throughout
  * every block touching the slot or carrying it live. Calls exclude the
  * entire block, even when the slot dies before argument setup. */
+/* True when emitting block k may clobber L->tmp2 (r10). Used to safely lend
+ * L->tmp2 to loop-home AirVars whose live ranges avoid every such block. */
+static int x64_block_clobbers_tmp2(const AirFunction *f, const AirAllocation *a,
+                                   const X64Layout *L, unsigned k) {
+  const AirBlock *b = &f->block[k];
+  if (b->exit == AIR_SWITCH || b->exit == AIR_JMPI ||
+      (b->exit == AIR_RET && f->sysv_ret_abi))
+    return 1;
+  for (unsigned i = b->start; i < b->end; i++) {
+    const AirValue *v = &f->v[i];
+    if (v->type == AIR_SVEC) return 1;
+    switch (v->op) {
+    case AIR_CALL: case AIR_BOUNDS_CHECK: case AIR_RAW_ASM:
+    case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD: case AIR_UMULHI:
+    case AIR_SELECT: case AIR_ATOMIC_RMW: case AIR_ATOMIC_CAS:
+    case AIR_MEMCPY_SMALL: case AIR_MEMCMP_SMALL: case AIR_MEMCHR:
+    case AIR_SYSV_VA_START:
+    case AIR_V128_LOAD: case AIR_V128_STORE: case AIR_V128_LANE_RR:
+    case AIR_V128_SPLAT_RR: case AIR_V256_FMADD_RR: case AIR_VEC_CMP_MASK:
+    case AIR_SVEC_REDUCE: case AIR_V128_BIN_MEM: case AIR_V128_LANE_MEM:
+    case AIR_V256_LANE_MEM: case AIR_V128_FMA_ACCUM_MEM: case AIR_X64_V128_MOVNTDQ:
+      return 1;
+    case AIR_SUB:
+      if (a->last[i] && a->reg[i] >= 0 && v->b < f->nv) {
+        int rb, sb;
+        air_home_at(a, v->b, i, &rb, &sb);
+        if (rb == a->reg[i]) return 1;
+      }
+      break;
+    default:
+      break;
+    }
+    if (L && L->n_addr_plans && a->last[i]) {
+      const X64AddrPlan *ap = x64_addr_plan_at(L, i, 0);
+      if (ap && ap->index != X64_ADDR_NONE) {
+        if (ap->index >= f->nv) return 1;
+        int ri, si;
+        air_home_at(a, ap->index, i, &ri, &si);
+        if (ri < 0) return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 static unsigned x64_loop_homes_ex(const AirFunction *f, AirAllocation *a,
+                                   const X64Layout *L,
                                    const uint64_t *active, unsigned available,
                                    int allow_invariant) {
   AirCfg cfg;
@@ -334,6 +380,8 @@ static unsigned x64_loop_homes_ex(const AirFunction *f, AirAllocation *a,
         if (r >= 0) busy |= 1u << r;
       }
     }
+    if (L && (available & (1u << L->tmp2)) && x64_block_clobbers_tmp2(f, a, L, k))
+      busy |= 1u << L->tmp2;
     for (uint64_t slots = active[k]; slots;)
       legal[air_cfg_take(&slots)] &= ~busy;
   }
@@ -371,10 +419,11 @@ static unsigned x64_loop_homes_ex(const AirFunction *f, AirAllocation *a,
  * stay sound under the fallback per-block scan. */
 static inline unsigned x64_loop_homes(const AirFunction *f, AirAllocation *a,
                                       const uint64_t *active, unsigned available) {
-  return x64_loop_homes_ex(f, a, active, available, 0);
+  return x64_loop_homes_ex(f, a, NULL, active, available, 0);
 }
 
 static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
+                                    const X64Layout *L,
                                     const unsigned char *region,
                                     unsigned available, int allow_invariant) {
   if (!available || !a->var_slots || !f->nvars || f->nvars > 256 ||
@@ -494,6 +543,8 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
             if (r >= 0) busy |= 1u << (unsigned)r;
           }
         }
+        if (L && (available & (1u << L->tmp2)) && x64_block_clobbers_tmp2(f, a, L, k))
+          busy |= 1u << L->tmp2;
       }
       {
         const uint64_t *ik = in + (size_t)k * nw;
