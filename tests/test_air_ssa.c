@@ -388,7 +388,45 @@ static void check_marked_indirect_ssa(int bad,int wide) {
   else assert(r.folds==2&&r.dead==1&&!f.nvars&&v[4].op==AIR_IMM&&v[4].imm==42&&v[6].op==AIR_IMM&&v[6].imm==42);
 }
 
+/* Two different constants initialize a high slot after entry. Neither
+ * value can be propagated, but agreement on the extension projection may
+ * cross the full finite target union. A skipped store, wide high bits,
+ * unproved dispatch operand or absent feature keeps both extensions. */
+static void check_dispatch_extension_after_entry(int bad){
+  enum { S=614 };
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=7},{.op=AIR_VSET,.type=AIR_U64,.a=1,.imm=S},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=11},{.op=AIR_VSET,.type=AIR_U64,.a=3,.imm=S},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=1},
+    {.op=AIR_LADDR,.type=AIR_U64,.aux=4},{.op=AIR_LADDR,.type=AIR_U64,.aux=5},
+    {.op=AIR_SELECT,.type=AIR_U64,.a=5,.b=6,.c=7},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=S},{.op=AIR_SEXT,.type=AIR_I64,.a=9,.aux=4,.debug_location=123},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=S},{.op=AIR_ZEXT,.type=AIR_U64,.a=11,.aux=1,.debug_location=124},
+  };
+  AirBlock b[]={
+    {.end=1,.exit=AIR_JNZ,.result=0,.target=2},
+    {.start=1,.end=3,.exit=AIR_JMP,.target=3},
+    {.start=3,.end=5,.exit=AIR_NEXT},
+    {.start=5,.end=9,.exit=AIR_JMPI,.result=8},
+    {.start=9,.end=11,.exit=AIR_RET,.result=10},
+    {.start=11,.end=13,.exit=AIR_RET,.result=12},
+  };
+  if(bad==1)v[3].imm=UINT64_C(0x100000080);
+  if(bad==2)air_make_nop(&v[4]);
+  if(bad==3)b[3].result=5;
+  AirVar slots[S+1];memset(slots,0,sizeof slots);for(unsigned i=0;i<=S;i++)slots[i].type=AIR_U64;
+  AirFunction f={.v=v,.nv=13,.block=b,.nb=6,.vars=slots,.nvars=S+1,.argc=1,.is_aot=1};
+  AirFeatures feat={0};air_features_set(&feat,AIR_OPT_FEATURE_WIDE_FLOW,bad!=4);air_function_set_features(&f,feat);
+  unsigned last[13]={0};int spill[13]={0};AirAllocation a={.last=last,.spill=spill,.cap=13};
+  assert(air_valid(&f));for(unsigned k=0;k<6;k++)air_liveness_block(&f,&a,&b[k]);
+  AirSsaStats r=air_global_ssa_wide(&f,&a);assert(air_valid(&f));
+  assert(v[10].op==(bad?AIR_SEXT:AIR_COPY)&&v[12].op==(bad?AIR_ZEXT:AIR_COPY));
+  assert(r.folds==(bad?0u:2u)&&v[10].debug_location==123&&v[12].debug_location==124);
+}
+
 int main(void) {
+  for(int bad=0;bad<5;bad++)check_dispatch_extension_after_entry(bad);
   for (int i = 0; i < 3; i++) check_diamond(i);
   check_diamond_slot(0);
   check_diamond_slot(1);
