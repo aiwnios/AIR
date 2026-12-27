@@ -2367,8 +2367,180 @@ static int x64_remat_load_plan(const AirFunction *f, const AirAllocation *a,
 
 /* A snapshot live through a call needs the same full-width storage as
  * a pressure spill. Slot indices are in eight-byte units. */
-static unsigned x64_spill_words(const AirValue *v) {
+static inline unsigned x64_spill_words(const AirValue *v) {
   return v->type == AIR_SVEC ? air_val_vec_bytes(v) / 8u : 1u;
+}
+
+/* Exact register clobber bitmask at call instruction `call_pos` (0..15).
+ * When IPRA metadata is attached for a TU-internal SysV callee, returns the
+ * union of the callee's physical clobbers and the call site's own outgoing
+ * ABI argument/return registers; otherwise returns full conservative ABI
+ * clobbers (~cs_mask for GPR, 0xffffu for XMM). */
+static inline unsigned x64_call_clob_mask(const AirFunction *f, unsigned call_pos,
+                                          int is_fpr, unsigned cs_mask) {
+#if AIR_X64_WIN64
+  (void)f; (void)call_pos;
+  return is_fpr ? 0xffffu : (~cs_mask & 0xffffu);
+#else
+  if (!f || call_pos >= f->nv || f->v[call_pos].op != AIR_CALL || !f->calls ||
+      (unsigned)f->v[call_pos].aux >= f->ncalls)
+    return is_fpr ? 0xffffu : (~cs_mask & 0xffffu);
+  const AirCall *c = &f->calls[(unsigned)f->v[call_pos].aux];
+  if (!c->ipra_valid || c->x64_tls_gd || c->x64_ms_abi || c->is_vararg ||
+      f->v[call_pos].type == AIR_SVEC)
+    return is_fpr ? 0xffffu : (~cs_mask & 0xffffu);
+  static const uint8_t sysv_int_args[6] = {7, 6, 2, 1, 8, 9};
+  unsigned mask = is_fpr ? (unsigned)c->ipra_clob_xmm : (unsigned)c->ipra_clob_gpr;
+  unsigned gi = 0, xi = 0;
+  for (unsigned q = 0; q < c->nargs; q++) {
+    unsigned av = f->call_args[c->arg_start + q].val;
+    if (av >= f->nv) return is_fpr ? 0xffffu : (~cs_mask & 0xffffu);
+    AirType at = f->v[av].type;
+    if (at == AIR_SVEC) return is_fpr ? 0xffffu : (~cs_mask & 0xffffu);
+    if (air_is_xmm_type(at)) {
+      if (xi < 8u && is_fpr) mask |= 1u << xi;
+      xi++;
+    } else {
+      if (gi < 6u && !is_fpr) mask |= 1u << sysv_int_args[gi];
+      gi++;
+    }
+  }
+  if (!is_fpr) {
+    mask |= 1u << 0; /* rax return */
+    if (c->sysv_ret_abi) mask |= 1u << 2; /* rdx second eightbyte */
+    mask &= ~cs_mask;
+  } else {
+    if (c->ret_f64 || c->sysv_ret_abi) mask |= (1u << 0) | (1u << 1);
+  }
+  return mask & 0xffffu;
+#endif
+}
+
+/* Compute exact conservative physical clobber bitmasks for a compiled SysV
+ * function so TU callers can perform interprocedural register allocation. */
+static inline void x64_compute_clobbers(AirFunction *f, const AirAllocation *a,
+                                        const X64Layout *L) {
+  f->x64_clob_valid = 0;
+  f->x64_clob_gpr = 0xffffu;
+  f->x64_clob_xmm = 0xffffu;
+#if AIR_X64_WIN64
+  (void)a; (void)L;
+  return;
+#else
+  if (!f || !a || !L) return;
+  if (f->nasms || f->npins || f->has_setjmp || f->x64_gnu_setjmp ||
+      f->is_vararg || f->bc_fail_fn || L->abi.explicit_profile ||
+      L->dynamic_stack || L->va_base_disp)
+    return;
+  unsigned gpr = (1u << L->tmp0) | (1u << L->tmp1) | (1u << L->tmp2) | (1u << 0);
+  unsigned xmm = 0;
+  if (f->sysv_ret_abi) {
+    gpr |= 1u << 2;
+    xmm |= (1u << 0) | (1u << 1);
+  }
+  if (f->ret_f64) xmm |= 1u << 0;
+  int touches_fp = f->ret_f64 || f->sysv_ret_abi != 0;
+  int touches_ymm = 0;
+  for (unsigned j = 0; j < f->argc; j++) {
+    if (f->param_f64 && f->param_f64[j]) touches_fp = 1;
+  }
+  for (unsigned i = 0; i < f->nv; i++) {
+    const AirValue *v = &f->v[i];
+    if (air_is_xmm_type(v->type) || air_is_float_type(v->type)) touches_fp = 1;
+    if (v->type == AIR_SVEC && air_val_vec_bytes(v) >= 32u) touches_ymm = 1;
+    switch (v->op) {
+    case AIR_CALL: {
+      if (!f->calls || (unsigned)v->aux >= f->ncalls) return;
+      const AirCall *c = &f->calls[(unsigned)v->aux];
+      if (!c->ipra_valid || c->x64_tls_gd || c->x64_ms_abi || c->is_vararg)
+        return;
+      gpr |= x64_call_clob_mask(f, i, 0, 0);
+      xmm |= x64_call_clob_mask(f, i, 1, 0);
+      break;
+    }
+    case AIR_BOUNDS_CHECK: case AIR_RAW_ASM:
+    case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
+    case AIR_MEMCHR: case AIR_STRLEN: case AIR_SYSV_VA_START:
+    case AIR_STACK_SAVE: case AIR_STACK_RESTORE: case AIR_STACK_ALLOC:
+      return;
+    case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD: case AIR_UMULHI:
+      gpr |= AIR_X64_WORD_DIV_FIXED_MASK;
+      break;
+    case AIR_SHL: case AIR_SHR: case AIR_SAR:
+      if (v->b < f->nv && f->v[v->b].op != AIR_IMM) gpr |= 1u << 1;
+      break;
+    case AIR_FCMP: case AIR_I2F: case AIR_U2F: case AIR_F2I: case AIR_F2U:
+    case AIR_BITCAST_I2F: case AIR_BITCAST_F2I: case AIR_FCONVERT: case AIR_FMA:
+    case AIR_V128_LOAD: case AIR_V128_STORE: case AIR_V128_BIN_RR:
+    case AIR_V128_LANE_RR: case AIR_V128_SPLAT_RR: case AIR_V256_FMADD_RR:
+    case AIR_VEC_CMP_MASK: case AIR_V128_BIN_MEM: case AIR_V128_LANE_MEM:
+    case AIR_V256_LANE_MEM: case AIR_V128_FMA_ACCUM_MEM:
+    case AIR_X64_V128_CMP: case AIR_X64_V128_MOVEMASK: case AIR_X64_V128_SHR_BYTES:
+    case AIR_X64_V128_MOVNTDQ: case AIR_X64_V256_CMP: case AIR_X64_V256_MOVEMASK:
+      touches_fp = 1;
+      break;
+    case AIR_STORE:
+      if ((v->aux >> 5) & 1) touches_fp = 1;
+      break;
+    default:
+      if (air_is_f80_semantic(v->op) || air_is_i128_semantic(v->op)) return;
+      break;
+    }
+    if (a->reg && a->reg[i] >= 0 && a->reg[i] < 16) {
+      if (air_is_xmm_type(v->type)) xmm |= 1u << (unsigned)a->reg[i];
+      else gpr |= 1u << (unsigned)a->reg[i];
+    }
+    if (a->seg_off && a->segments) {
+      for (unsigned si = a->seg_off[i]; si < a->seg_off[i + 1u]; si++) {
+        int sr = a->segments[si].reg;
+        if (sr >= 0 && sr < 16) {
+          if (air_is_xmm_type(v->type)) xmm |= 1u << (unsigned)sr;
+          else gpr |= 1u << (unsigned)sr;
+        }
+      }
+    }
+    if (a->move_off && a->seg_moves) {
+      for (unsigned mi = a->move_off[i]; mi < a->move_off[i + 1u]; mi++) {
+        int mr = a->seg_moves[mi].reg;
+        if (mr >= 0 && mr < 16) {
+          if (air_is_xmm_type(f->v[a->seg_moves[mi].value].type)) xmm |= 1u << (unsigned)mr;
+          else gpr |= 1u << (unsigned)mr;
+        }
+      }
+    }
+  }
+  for (unsigned v = 0; v < f->nvars && a->var_reg; v++) {
+    int vr = a->var_reg[v];
+    if (vr >= 0 && vr < 16) {
+      if (air_is_xmm_type(f->vars[v].type)) { xmm |= 1u << (unsigned)vr; touches_fp = 1; }
+      else gpr |= 1u << (unsigned)vr;
+    }
+    if (air_var_vec_bytes(&f->vars[v]) >= 32u) touches_ymm = 1;
+  }
+  for (unsigned slot = 0; slot < X64_FRAME_WORDS; slot++) {
+    if (L->registered_frame_slots & (UINT64_C(1) << slot))
+      gpr |= 1u << L->frame_regs[slot];
+  }
+  if (L->holes) {
+    gpr |= L->holes->palette[0] & 0xffffu;
+    xmm |= L->holes->palette[1] & 0xffffu;
+    if (L->holes->palette[1]) touches_fp = 1;
+  }
+  if (touches_fp) xmm |= (1u << x64_xmm_tmp0) | (1u << x64_xmm_tmp1);
+  if (touches_ymm) xmm = 0xffffu;
+  /* Subtract registers genuinely saved and restored by prologue/epilogue. */
+  for (int i = 0; i < L->n_saved_gprs; i++)
+    gpr &= ~(1u << (unsigned)L->saved_gpr_list[i]);
+  for (int i = 0; i < L->n_saved_xmms; i++)
+    xmm &= ~(1u << (unsigned)L->saved_xmm_list[i]);
+  gpr &= ~((1u << 4) | (1u << 5)); /* rsp/rbp always preserved */
+  /* Defensive invariant: no SysV callee-saved GPR may appear clobbered. */
+  if (gpr & ((1u << 3) | (1u << 12) | (1u << 13) | (1u << 14) | (1u << 15)))
+    return;
+  f->x64_clob_gpr = (uint16_t)(gpr & 0xffffu);
+  f->x64_clob_xmm = (uint16_t)(xmm & 0xffffu);
+  f->x64_clob_valid = 1;
+#endif
 }
 static unsigned x64_spill_class(const AirValue *v) {
   return (unsigned)__builtin_ctz(x64_spill_words(v));
@@ -3866,6 +4038,7 @@ static inline int x64_verify_allocation(const AirFunction *f,
               for (unsigned ci = 0; ci < ncalls; ci++) {
                 if (sg->start < call_pos[ci] && sg->end > call_pos[ci] + 1u &&
                     !(preserved & bit) &&
+                    (words > 2 || (x64_call_clob_mask(f, call_pos[ci], is_xmm, cs_gpr_mask) & bit)) &&
                     !x64_seg_bridged_after_call(f, a, i, call_pos[ci], sg->end)) {
                   fprintf(stderr, "AIR_ALLOC_VERIFY fail: seg reg=%d crosses call=%u v=%u\n", sg->reg, call_pos[ci], i);
                   return 0;
@@ -3922,6 +4095,7 @@ static inline int x64_verify_allocation(const AirFunction *f,
         {
           for (unsigned ci = 0; ci < ncalls; ci++) {
             if (i < call_pos[ci] && end > call_pos[ci] + 1u && !(preserved & bit) &&
+                (words > 2 || (x64_call_clob_mask(f, call_pos[ci], is_xmm, cs_gpr_mask) & bit)) &&
                 !(L->graph_splits && sp >= 0 && f->v[call_pos[ci]].op == AIR_CALL &&
                   call_pos[ci] - i < X64G_SPLIT_DISTANCE)) {
               fprintf(stderr, "AIR_ALLOC_VERIFY fail: reg=%d crosses call=%u v=%u end=%u\n",
@@ -4517,6 +4691,232 @@ static void x64_emit_epilogue(X64Stream *s, const AirFunction *f, const X64Layou
   x64_emit_epilogue_body(s, f, L);
   if (L->classic_pop) x64_ret_imm16(s,L->classic_pop);
   else x64_ret(s);
+}
+
+static void x64_emit_prologue(X64Stream *s, const AirFunction *f, const X64Layout *L) {
+  if (!L->leaf_noframe) {
+    x64_push(s, 5 /* rbp */);
+    x64_cfi(f,s->len,-2,0);
+    x64_cfi(f,s->len,5,-16);
+    /* Use the canonical register-to-r/m MOV encoding for the ABI frame.
+       Linux objtool recognizes this opcode as the CFA transition; its
+       decoder treats the opposite MOV opcode only as a memory load. */
+    x64_put(s, 0xe58948u, 3); /* mov %rsp, %rbp */
+    x64_cfi(f,s->len,-3,0);
+    for (int i = 0; i < L->n_saved_gprs; i++) {
+      x64_push(s, (unsigned)L->saved_gpr_list[i]);
+      x64_cfi(f,s->len,L->saved_gpr_list[i],-24-i*8);
+    }
+    if (L->frame_sub > 0) {
+#if AIR_X64_WIN64
+      if (L->frame_sub >= 4096) {
+        int32_t rem = L->frame_sub - 8;
+        int32_t rax_disp = -((L->n_saved_gprs + 1) * 8);
+        x64_push(s, 0 /* rax */);
+        if (rem >= 4096) {
+          x64_put(s, 0xb8, 1); x64_put(s, (uint32_t)rem, 4);    /* mov eax, rem */
+          x64_put(s, 0xec8148u, 3); x64_put(s, 4096u, 4);       /* sub rsp, 4096 */
+          x64_put(s, 0x240485u, 3);                             /* test [rsp], eax */
+          x64_put(s, 0x2d, 1); x64_put(s, 4096u, 4);            /* sub eax, 4096 */
+          x64_put(s, 0x3d, 1); x64_put(s, 4096u, 4);            /* cmp eax, 4096 */
+          x64_put(s, 0xea73u, 2);                               /* jae -22 */
+          x64_put(s, 0xc42948u, 3);                             /* sub rsp, rax */
+          x64_put(s, 0x240485u, 3);                             /* test [rsp], eax */
+        } else {
+          x64_alu_imm32(s, 5 /* sub */, 4 /* rsp */, rem);
+          x64_put(s, 0x240485u, 3);                             /* test [rsp], eax */
+        }
+        x64_load_mem(s, 0 /* rax */, 5 /* rbp */, rax_disp, 8, 0);
+      } else {
+        x64_alu_imm32(s, 5 /* sub */, 4 /* rsp */, L->frame_sub);
+      }
+#else
+      x64_alu_imm32(s, 5 /* sub */, 4 /* rsp */, L->frame_sub);
+#endif
+    }
+  }
+}
+
+/* Shrink-wrapping planner (x86-64 SysV): identify a frameless entry prefix
+ * (block 0 + fast early-return blocks) that touches zero callee-saved GPRs,
+ * zero stack/frame/spill slots, and zero calls, funneling all slow-path
+ * execution into a single slow entry block `slow_entry_out` that has no
+ * predecessors outside the prefix. Returns 1 when shrink wrapping activates. */
+static int x64_block_frameless_ok(const AirFunction *f, const AirAllocation *a,
+                                  const X64Layout *L, unsigned k,
+                                  unsigned saved_mask) {
+  const AirBlock *b = &f->block[k];
+  if (b->exit != AIR_NEXT && b->exit != AIR_JMP &&
+      b->exit != AIR_JNZ && b->exit != AIR_RET)
+    return 0;
+  if (L->holes && L->holes->edge_plans && L->holes->edge_plans->by_block[k])
+    return 0;
+  for (unsigned i = b->start; i < b->end; i++) {
+    const AirValue *v = &f->v[i];
+    switch (v->op) {
+    case AIR_CALL: case AIR_BOUNDS_CHECK: case AIR_RAW_ASM:
+    case AIR_FRAME_ADDR: case AIR_LADDR: case AIR_PIN_GET: case AIR_PIN_SET:
+    case AIR_PIN_ADDR: case AIR_STACK_SAVE: case AIR_STACK_RESTORE:
+    case AIR_STACK_ALLOC: case AIR_SYSV_VA_START: case AIR_MEMCPY_SMALL:
+    case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL: case AIR_MEMCHR: case AIR_STRLEN:
+    case AIR_ATOMIC_RMW: case AIR_ATOMIC_CAS: case AIR_X64_ATOMIC_EXCHANGE:
+    case AIR_BITOP: case AIR_V128_BIN_MEM: case AIR_V128_LANE_MEM:
+    case AIR_V256_LANE_MEM: case AIR_V128_FMA_ACCUM_MEM:
+    case AIR_X64_V128_CMP: case AIR_X64_V128_MOVEMASK: case AIR_X64_V128_SHR_BYTES:
+    case AIR_X64_V128_MOVNTDQ: case AIR_X64_V256_CMP: case AIR_X64_V256_MOVEMASK:
+      return 0;
+    default:
+      if (air_is_f80_semantic(v->op) || air_is_i128_semantic(v->op)) return 0;
+      break;
+    }
+    if (v->op == AIR_VGET || v->op == AIR_VSET) {
+      if (v->imm >= f->nvars) return 0;
+      if (a->var_slot && a->var_slot[v->imm] >= 0) return 0;
+      if (a->var_reg) {
+        int vr = a->var_reg[v->imm];
+        if (vr < 0) return 0;
+        if (!air_is_xmm_type(f->vars[v->imm].type) && (saved_mask & (1u << (unsigned)vr)))
+          return 0;
+      }
+    }
+    if (a->spill[i] >= 0 || a->spill[i] == X64_REMAT || a->spill[i] == AIR_FRAME_FOLDED)
+      return 0;
+    if (a->reg[i] >= 0 && !air_is_xmm_type(v->type) &&
+        (saved_mask & (1u << (unsigned)a->reg[i])))
+      return 0;
+    if (a->seg_off && a->segments) {
+      for (unsigned j = a->seg_off[i]; j < a->seg_off[i + 1u]; j++) {
+        if (a->segments[j].spill >= 0 || a->segments[j].spill == X64_REMAT) return 0;
+        if (a->segments[j].reg >= 0 && !air_is_xmm_type(v->type) &&
+            (saved_mask & (1u << (unsigned)a->segments[j].reg)))
+          return 0;
+      }
+    }
+    if (a->move_off && a->seg_moves) {
+      if (a->move_off[i + 1u] > a->move_off[i]) return 0;
+    }
+    if (L->n_addr_plans) {
+      const X64AddrPlan *ap = x64_addr_plan_at(L, i, 0);
+      if (ap && ap->base == X64_ADDR_FRAME_BASE) return 0;
+    }
+  }
+  return 1;
+}
+
+static int x64_plan_shrink_wrap(const AirFunction *f, const AirAllocation *a,
+                                const X64Layout *L, uint8_t *prefix_out,
+                                unsigned *slow_entry_out) {
+#if AIR_X64_WIN64
+  (void)f; (void)a; (void)L; (void)prefix_out; (void)slow_entry_out;
+  return 0;
+#else
+  if (!f || !a || !L || !prefix_out || !slow_entry_out) return 0;
+  if (L->leaf_noframe || (L->n_saved_gprs == 0 && L->frame_sub <= 0)) return 0;
+  if (f->x64_cfi || f->x64_debug || f->extra_frame || f->has_setjmp ||
+      f->x64_gnu_setjmp || f->nasms || f->npins || f->is_vararg ||
+      f->x64_realign_rsp || f->param_stack || f->nb < 3 || f->nb > 512)
+    return 0;
+  if (L->dynamic_stack || L->va_base_disp || L->scalar_home_mask ||
+      L->n_saved_xmms || L->out_align > 16 || L->classic_pop ||
+      L->abi.explicit_profile || L->fma_lit_disp)
+    return 0;
+  for (unsigned j = 0; j < f->argc; j++)
+    if (!L->arg_is_reg[j]) return 0;
+  for (unsigned j = 0; j < 8; j++)
+    if (L->xmm_arg_home[j]) return 0;
+
+  unsigned saved_mask = 0;
+  for (int i = 0; i < L->n_saved_gprs; i++)
+    saved_mask |= 1u << (unsigned)L->saved_gpr_list[i];
+
+  /* Build predecessor counts and check block 0 is frameless and not a loop target. */
+  uint16_t preds[512] = {0};
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_NEXT) {
+      if (k + 1u < f->nb) preds[k + 1u]++;
+    } else if (b->exit == AIR_JMP) {
+      if (b->target < f->nb) preds[b->target]++;
+    } else if (b->exit == AIR_JNZ) {
+      if (k + 1u < f->nb) preds[k + 1u]++;
+      if (b->target < f->nb) preds[b->target]++;
+    } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
+      const AirSwitch *sw = &f->switches[b->target];
+      if (sw->default_block < f->nb) preds[sw->default_block]++;
+      for (unsigned ci = 0; ci < sw->count; ci++) {
+        unsigned tb = f->switch_cases[sw->start + ci].block;
+        if (tb < f->nb) preds[tb]++;
+      }
+    } else if (b->exit == AIR_JMPI) {
+      return 0;
+    }
+  }
+  if (preds[0] != 0) return 0;
+  if (!x64_block_frameless_ok(f, a, L, 0, saved_mask)) return 0;
+
+  /* Grow an acyclic frameless prefix starting at block 0, following guard
+   * branches where one side returns early and the other continues toward a
+   * single slow entry block. */
+  memset(prefix_out, 0, f->nb);
+  uint16_t pref_preds[512] = {0};
+  prefix_out[0] = 1;
+  unsigned fast_rets = 0;
+  unsigned cur = 0;
+  unsigned slow_entry = UINT32_MAX;
+  for (unsigned step = 0; step < 8; step++) {
+    const AirBlock *b = &f->block[cur];
+    if (b->exit == AIR_RET) {
+      fast_rets++;
+      break;
+    }
+    if (b->exit == AIR_NEXT || b->exit == AIR_JMP) {
+      unsigned nxt = (b->exit == AIR_NEXT) ? cur + 1u : b->target;
+      if (nxt >= f->nb || prefix_out[nxt]) return 0;
+      pref_preds[nxt]++;
+      if (preds[nxt] == pref_preds[nxt] &&
+          x64_block_frameless_ok(f, a, L, nxt, saved_mask)) {
+        prefix_out[nxt] = 1;
+        cur = nxt;
+        continue;
+      }
+      slow_entry = nxt;
+      break;
+    }
+    if (b->exit == AIR_JNZ) {
+      unsigned s0 = cur + 1u, s1 = b->target;
+      if (s0 >= f->nb || s1 >= f->nb || s0 == s1 || prefix_out[s0] || prefix_out[s1])
+        return 0;
+      pref_preds[s0]++;
+      pref_preds[s1]++;
+      int ok0 = (preds[s0] == pref_preds[s0]) && x64_block_frameless_ok(f, a, L, s0, saved_mask);
+      int ok1 = (preds[s1] == pref_preds[s1]) && x64_block_frameless_ok(f, a, L, s1, saved_mask);
+      int ret0 = ok0 && f->block[s0].exit == AIR_RET;
+      int ret1 = ok1 && f->block[s1].exit == AIR_RET;
+      if (ret0 && !ret1) {
+        prefix_out[s0] = 1;
+        fast_rets++;
+        if (ok1) { prefix_out[s1] = 1; cur = s1; continue; }
+        slow_entry = s1;
+        break;
+      }
+      if (ret1 && !ret0) {
+        prefix_out[s1] = 1;
+        fast_rets++;
+        if (ok0) { prefix_out[s0] = 1; cur = s0; continue; }
+        slow_entry = s0;
+        break;
+      }
+      return 0;
+    }
+    return 0;
+  }
+  if (!fast_rets || slow_entry == UINT32_MAX || slow_entry >= f->nb) return 0;
+  /* Require all predecessors of slow_entry to lie in the prefix so the prologue
+   * emitted at slow_entry executes exactly once on every slow-path entry. */
+  if (preds[slow_entry] != pref_preds[slow_entry]) return 0;
+  *slow_entry_out = slow_entry;
+  return 1;
+#endif
 }
 
 /* A return is cold when PGO says the block never ran, or without a profile
@@ -6038,55 +6438,17 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   }
 
 
+  /* ---- Shrink-wrapping plan ---- */
+  uint8_t sw_prefix[512];
+  unsigned sw_slow_entry = UINT32_MAX;
+  int sw_active = x64_plan_shrink_wrap(f, a, L, sw_prefix, &sw_slow_entry);
+
   x64_cfi(f,SIZE_MAX,0,0);
   if(f->x64_debug)f->x64_debug(f->x64_debug_context,SIZE_MAX,0);
   /* ---- Prologue ---- */
   if (!x64_ensure(s, 384 + 9 * (unsigned)__builtin_popcount(L->scalar_home_mask))) return 0;
-  if (!L->leaf_noframe) {
-    x64_push(s, 5 /* rbp */);
-    x64_cfi(f,s->len,-2,0);
-    x64_cfi(f,s->len,5,-16);
-    /* Use the canonical register-to-r/m MOV encoding for the ABI frame.
-       Linux objtool recognizes this opcode as the CFA transition; its
-       decoder treats the opposite MOV opcode only as a memory load. */
-    x64_put(s, 0xe58948u, 3); /* mov %rsp, %rbp */
-    x64_cfi(f,s->len,-3,0);
-    for (int i = 0; i < L->n_saved_gprs; i++) {
-      x64_push(s, (unsigned)L->saved_gpr_list[i]);
-      x64_cfi(f,s->len,L->saved_gpr_list[i],-24-i*8);
-    }
-    if (L->frame_sub > 0) {
-#if AIR_X64_WIN64
-      /* Windows commits thread stacks one 4 KiB guard page at a time: jumping
-       * rsp past an untouched guard page raises STATUS_ACCESS_VIOLATION instead
-       * of growing the stack. Probe every 4 KiB page in descending order when
-       * frame_sub >= 4096 (inline __chkstk), preserving rax for pinned vars. */
-      if (L->frame_sub >= 4096) {
-        int32_t rem = L->frame_sub - 8;
-        int32_t rax_disp = -((L->n_saved_gprs + 1) * 8);
-        x64_push(s, 0 /* rax */);
-        if (rem >= 4096) {
-          x64_put(s, 0xb8, 1); x64_put(s, (uint32_t)rem, 4);    /* mov eax, rem */
-          x64_put(s, 0xec8148u, 3); x64_put(s, 4096u, 4);       /* sub rsp, 4096 */
-          x64_put(s, 0x240485u, 3);                             /* test [rsp], eax */
-          x64_put(s, 0x2d, 1); x64_put(s, 4096u, 4);            /* sub eax, 4096 */
-          x64_put(s, 0x3d, 1); x64_put(s, 4096u, 4);            /* cmp eax, 4096 */
-          x64_put(s, 0xea73u, 2);                               /* jae -22 */
-          x64_put(s, 0xc42948u, 3);                             /* sub rsp, rax */
-          x64_put(s, 0x240485u, 3);                             /* test [rsp], eax */
-        } else {
-          x64_alu_imm32(s, 5 /* sub */, 4 /* rsp */, rem);
-          x64_put(s, 0x240485u, 3);                             /* test [rsp], eax */
-        }
-        x64_load_mem(s, 0 /* rax */, 5 /* rbp */, rax_disp, 8, 0);
-      } else {
-        x64_alu_imm32(s, 5 /* sub */, 4 /* rsp */, L->frame_sub);
-      }
-#else
-      x64_alu_imm32(s, 5 /* sub */, 4 /* rsp */, L->frame_sub);
-#endif
-    }
-  }
+  if (!sw_active)
+    x64_emit_prologue(s, f, L);
 #if !AIR_X64_WIN64
   /* Keep RBP at the actual entry frame so incoming arguments, return PC,
      and callee saves retain their ABI offsets. The outgoing region starts
@@ -6244,6 +6606,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
     }
     off->block[k] = s->len;
+    if (sw_active && k == sw_slow_entry) {
+      if (!x64_ensure(s, 128)) return 0;
+      x64_emit_prologue(s, f, L);
+    }
     if (fn_has_ymm && k < 4096 &&
         (vzu_blk_bits[k >> 6] & (UINT64_C(1) << (k & 63u)))) {
       if (!x64_ensure(s, 16)) return 0;
@@ -9542,19 +9908,23 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned gr = x64_read_gpr(s, f, a, L, b->result, ret_g);
           x64_mov(s, ret_g, gr);
         }
-        int share = (f->x64_opt_flags & AIR_X64_OPT_SHARED_EPILOGUE) &&
-                    !L->leaf_noframe && shared_epilogue != UINT32_MAX &&
-                    shared_epilogue_bytes > 5 && x64_cold_return(f, k);
-        if (share) {
-          unsigned site = x64_jmp_rel32(s);
-          x64_patch_rel32(s, site, (int32_t)(shared_epilogue - (site + 4)));
+        if (sw_active && sw_prefix[k]) {
+          x64_ret(s);
         } else {
-          unsigned start = s->len;
-          x64_emit_epilogue(s, f, L);
-          if ((f->x64_opt_flags & AIR_X64_OPT_SHARED_EPILOGUE) &&
-              !L->leaf_noframe && shared_epilogue == UINT32_MAX) {
-            shared_epilogue = start;
-            shared_epilogue_bytes = s->len - start;
+          int share = (f->x64_opt_flags & AIR_X64_OPT_SHARED_EPILOGUE) &&
+                      !L->leaf_noframe && shared_epilogue != UINT32_MAX &&
+                      shared_epilogue_bytes > 5 && x64_cold_return(f, k);
+          if (share) {
+            unsigned site = x64_jmp_rel32(s);
+            x64_patch_rel32(s, site, (int32_t)(shared_epilogue - (site + 4)));
+          } else {
+            unsigned start = s->len;
+            x64_emit_epilogue(s, f, L);
+            if ((f->x64_opt_flags & AIR_X64_OPT_SHARED_EPILOGUE) &&
+                !L->leaf_noframe && shared_epilogue == UINT32_MAX) {
+              shared_epilogue = start;
+              shared_epilogue_bytes = s->len - start;
+            }
           }
         }
       }

@@ -712,11 +712,27 @@ sweep:
       if (x64_has_in_range(divs, ndiv, u->start, u->end)) forbid |= AIR_X64_WORD_DIV_FIXED_MASK;
       if (x64_has_in_range(shifts, nshift, u->start, u->end)) forbid |= 1u << 1;
     }
+    /* IPRA: compute the exact clobber mask of an upcoming/preceding private
+     * call when available. Scalar values (non-SVEC) in registers omitted from
+     * ipra_clob survive the call with zero spill/reload. */
+    int ipra_ok_val = (f->v[u->value].type != AIR_SVEC);
+    unsigned next_call_clob = 0;
+    if (ipra_ok_val && u->save_at && f->v[u->save_at].op == AIR_CALL &&
+        f->calls[(unsigned)f->v[u->save_at].aux].ipra_valid)
+      next_call_clob = x64_call_clob_mask(f, u->save_at, is_fpr, is_fpr ? 0u : cs_mask);
+    else if (u->save_at)
+      next_call_clob = is_fpr ? 0xffffu : (~cs_mask & 0xffffu);
+    unsigned prev_call_clob = is_fpr ? 0xffffu : (~cs_mask & 0xffffu);
+    if (ipra_ok_val && u->prev >= 0 && u->after_call && us.u[u->prev].save_at)
+      prev_call_clob = x64_call_clob_mask(f, us.u[u->prev].save_at, is_fpr, is_fpr ? 0u : cs_mask);
+
     int pick = -1;
     /* Continue in the previous home when it is still free: no move. */
     if (u->prev >= 0) {
       int r = us.u[u->prev].reg;
-      unsigned preserved = is_fpr ? 0u : cs_mask;
+      unsigned preserved = u->after_call ? (~prev_call_clob & 0xffffu)
+                                         : (is_fpr ? 0u : cs_mask);
+      if (need_cs) preserved &= is_fpr ? 0u : cs_mask;
       const unsigned *busy = is_fpr ? busy_x : busy_g;
       if (r >= 0 && holder[r] < 0 && busy[r] <= p &&
           !(forbid & (1u << (unsigned)r)) &&
@@ -769,6 +785,14 @@ sweep:
           (!need_cs || (!is_fpr && (cs_mask&(1u<<r))))) {pick=r; break;}
     }
     if (pick < 0 && is_fpr) {
+      /* Prefer an XMM register not clobbered by the upcoming IPRA call. */
+      if (!need_cs && u->save_at && ipra_ok_val && next_call_clob != 0xffffu) {
+        for (int j = 0; j < nxmm && pick < 0; j++) {
+          int r = xmm_pool[j];
+          if (holder[r] < 0 && busy_x[r] <= p && !(next_call_clob & (1u << (unsigned)r)))
+            pick = r;
+        }
+      }
       for (int j = 0; !need_cs && j < nxmm && pick < 0; j++) {
         int r = xmm_pool[j];
         if (holder[r] < 0 && busy_x[r] <= p) pick = r;
@@ -781,9 +805,17 @@ sweep:
         }
       } else {
         /* At a final parallel call, prefer the actual argument register.
-         * Never displace an inherited operand or a pending entry capture. */
+         * Before an IPRA call, prefer a volatile GPR that survives the call. */
         int hint = c < u->end ? x64_outgoing_arg_reg(f, a, L, u->value) : -1;
-        for (int j = 0; j < ngpr; j++) {
+        if (u->save_at && ipra_ok_val && hint < 0 && next_call_clob != (~cs_mask & 0xffffu)) {
+          for (int j = 0; j < ngpr && pick < 0; j++) {
+            int r = gpr_pool[j];
+            if (holder[r] < 0 && busy_g[r] <= p && !(forbid & (1u << (unsigned)r)) &&
+                !(next_call_clob & (1u << (unsigned)r)))
+              pick = r;
+          }
+        }
+        if (pick < 0) for (int j = 0; j < ngpr; j++) {
           int r = gpr_pool[j];
           if (holder[r] >= 0 || busy_g[r] > p || (forbid & (1u << r))) continue;
           if (pick < 0 || r == hint) pick = r;
@@ -960,8 +992,11 @@ sweep:
         X64Unit *pa = &us.u[pieces[j - 1]], *pb = &us.u[pieces[j]];
         int hole = pb->start > pa->end;
         int callsplit = pa->save_at && pb->start == pa->end;
-        int survives = pa->reg >= 0 && !air_is_xmm_type(f->v[v].type) &&
-                       (cs_mask & (1u << (unsigned)pa->reg));
+        int is_xf = air_is_xmm_type(f->v[v].type);
+        int survives = pa->reg >= 0 && (f->v[v].type != AIR_SVEC) &&
+                       (callsplit
+                          ? !(x64_call_clob_mask(f, pa->save_at, is_xf, is_xf ? 0u : cs_mask) & (1u << (unsigned)pa->reg))
+                          : (!is_xf && (cs_mask & (1u << (unsigned)pa->reg))));
         if (pb->reg != pa->reg || hole || (callsplit && !survives)) {
           need_spill = 1;
           break;
@@ -991,7 +1026,11 @@ sweep:
       X64Unit *pa = &us.u[pieces[j - 1]], *pb = &us.u[pieces[j]];
       int hole = pb->start > pa->end;
       int callsplit = pa->save_at && pb->start == pa->end;
-      int survives = pa->reg >= 0 && !air_is_xmm_type(f->v[v].type) && (cs_mask & (1u << (unsigned)pa->reg));
+      int is_xf = air_is_xmm_type(f->v[v].type);
+      int survives = pa->reg >= 0 && (f->v[v].type != AIR_SVEC) &&
+                     (callsplit
+                        ? !(x64_call_clob_mask(f, pa->save_at, is_xf, is_xf ? 0u : cs_mask) & (1u << (unsigned)pa->reg))
+                        : (!is_xf && (cs_mask & (1u << (unsigned)pa->reg))));
       int store = !can_remat && !backed && pa->reg >= 0 &&
                   (pb->reg != pa->reg || hole || (callsplit && !survives));
       int load = pb->reg >= 0 &&

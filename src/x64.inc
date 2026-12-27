@@ -112,6 +112,7 @@ static int x64_generate_allocated(AirFunction *f, AirAllocation *a, X64Layout *l
                                       const unsigned *,const unsigned *,const uint8_t *,size_t);
     air_x64_notify_layout(f,a,layout->var_base_disp,off.block,off.end,code.bytes,code.len);
   }
+  if (ok) x64_compute_clobbers(f, a, layout);
   if (holes) free(holes->tree);
   free(layout->arg_is_reg);
   free(layout->arg_loc);
@@ -210,6 +211,9 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
     goto done;
   }
   f->x64_frame_base_disp = l.out.x64_frame_base_disp;
+  f->x64_clob_valid = l.out.x64_clob_valid;
+  f->x64_clob_gpr = l.out.x64_clob_gpr;
+  f->x64_clob_xmm = l.out.x64_clob_xmm;
   trial.hole_local = holes.local;
   trial.hole_segments = holes.segmented;
   trial.hole_frames = holes.frames;
@@ -337,12 +341,27 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   if (ok) (void)air_remove_unreachable_blocks(f, &a);
   /* Honor frontend CIR hazard certificates like the RISC scheduler does. */
   AirSchedTarget tgt = air_sched_target_default(sched_target);
-  /* The global allocator unlocks callee-saved + scratch GPRs beyond the
-   * classic 5-GPR (SysV) / 4-GPR (Win64) local pool; reflect that in the
-   * scheduler's pressure budget so OoO windows that won't spill skip the
-   * O(n^2) pressure list scheduler and keep natural ILP. */
-  if (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC)
-    tgt.gpr_limit = AIR_X64_WIN64 ? 8u : 10u;
+  /* Pressure-aware scheduling budget: compute the actual local GPR and XMM
+   * pool left after cross-block AirVars claim callee-saved GPRs and XMM homes,
+   * so high-pressure blocks trigger live-range shortening before allocation. */
+  if (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) {
+    unsigned n_gpr_vars = 0, n_xmm_vars = 0;
+    for (unsigned vi = 0; vi < f->nvars; vi++) {
+      if (!f->vars[vi].uses) continue;
+      if (air_is_xmm_type(f->vars[vi].type)) n_xmm_vars++;
+      else n_gpr_vars++;
+    }
+    unsigned cs_total = AIR_X64_WIN64 ? 7u : 5u;
+    unsigned cs_free = n_gpr_vars >= cs_total ? 0u : (cs_total - n_gpr_vars);
+    unsigned base_g = AIR_X64_WIN64 ? 4u : 5u;
+    unsigned lim_g = base_g + cs_free;
+    if (lim_g > (AIR_X64_WIN64 ? 8u : 10u)) lim_g = AIR_X64_WIN64 ? 8u : 10u;
+    tgt.gpr_limit = lim_g;
+    if (!AIR_X64_WIN64 && n_xmm_vars > 0) {
+      unsigned xmm_used = n_xmm_vars > 8u ? 8u : n_xmm_vars;
+      tgt.fpr_limit = 12u - xmm_used;
+    }
+  }
   tgt.hazard_certs = f->cir_hazard_certs;
   tgt.nhazard_certs = f->ncir_hazard_certs;
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
@@ -452,7 +471,12 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     }
     air_release_allocation(&a);
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
-    if (ok && f == &guarded) entry->x64_frame_base_disp = guarded.x64_frame_base_disp;
+    if (ok && f == &guarded) {
+      entry->x64_frame_base_disp = guarded.x64_frame_base_disp;
+      entry->x64_clob_valid = guarded.x64_clob_valid;
+      entry->x64_clob_gpr = guarded.x64_clob_gpr;
+      entry->x64_clob_xmm = guarded.x64_clob_xmm;
+    }
     free(guarded.v); free(guarded.block);
 #endif
     return ok;
@@ -463,13 +487,21 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
 #if !AIR_X64_WIN64
   if (f != scheduled) {
     scheduled->x64_frame_base_disp = f->x64_frame_base_disp;
+    scheduled->x64_clob_valid = f->x64_clob_valid;
+    scheduled->x64_clob_gpr = f->x64_clob_gpr;
+    scheduled->x64_clob_xmm = f->x64_clob_xmm;
     f = scheduled;
   }
   air_cross_dispose(&lowered);
 #endif
   air_release_allocation(&a);
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
-  if(ok && f==&guarded)entry->x64_frame_base_disp=guarded.x64_frame_base_disp;
+  if(ok && f==&guarded){
+    entry->x64_frame_base_disp=guarded.x64_frame_base_disp;
+    entry->x64_clob_valid=guarded.x64_clob_valid;
+    entry->x64_clob_gpr=guarded.x64_clob_gpr;
+    entry->x64_clob_xmm=guarded.x64_clob_xmm;
+  }
   free(guarded.v);free(guarded.block);
 #endif
   return ok;

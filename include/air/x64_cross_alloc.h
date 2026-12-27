@@ -194,8 +194,26 @@ static int x64_cross_range(X64CrossRanges *r, AirCross *x, unsigned id, unsigned
     if (start >= r->end[b])
       return 0;
     gr->segs[gr->nsegs++] = (X64GSeg){start, r->end[b], node};
-    if (v->cls && x64g_range_has(gr->calls, gr->ncalls, start, r->end[b]))
-      v->forbid = gr->xmask;
+    if (v->cls && x64g_range_has(gr->calls, gr->ncalls, start, r->end[b])) {
+      if (d->bytes <= 8u) {
+        /* IPRA: scalar F32/F64 values survive calls whose exact XMM clobber
+         * mask omits their register (e.g. integer-only private helpers). */
+        unsigned cm = 0;
+        const AirBlock *bb = &x->f->block[b];
+        unsigned ir_lo = start > 2u * b ? start - 2u * b : bb->start;
+        unsigned ir_hi = r->end[b] > 2u * b ? r->end[b] - 2u * b : bb->start;
+        if (ir_lo < bb->start) ir_lo = bb->start;
+        if (ir_hi > bb->end) ir_hi = bb->end;
+        for (unsigned ci = ir_lo; ci < ir_hi; ++ci) {
+          AirOp cop = x->f->v[ci].op;
+          if (cop == AIR_CALL) cm |= x64_call_clob_mask(x->f, ci, 1, 0);
+          else if (cop == AIR_BOUNDS_CHECK) { cm = 0xffffu; break; }
+        }
+        v->forbid |= cm & gr->xmask;
+      } else {
+        v->forbid = gr->xmask;
+      }
+    }
   }
   return 1;
 }
@@ -686,14 +704,33 @@ static void x64_cross_regional_split(X64CrossRanges *r, AirCross *x, AirCrossLow
   float *val_phi_w = (float *)calloc(size, sizeof(float));
   float *val_use_tot = (float *)calloc(size, sizeof(float));
   uint8_t *live_mark = (uint8_t *)calloc((size_t)6u * n, 1);
+  uint16_t *block_clob_gpr = (uint16_t *)calloc(n, sizeof *block_clob_gpr);
+  uint16_t *block_clob_xmm = (uint16_t *)calloc(n, sizeof *block_clob_xmm);
   int *split_of = (int *)malloc((size_t)size * sizeof *split_of);
   X64CrossSpillCand *cands = (X64CrossSpillCand *)malloc((size_t)size * sizeof *cands);
   if (!owner || !seg_off || !seg_blk || !local_pres || !vol_used ||
-      !edge_has_phi || !val_phi_w || !val_use_tot || !live_mark || !split_of || !cands) {
+      !edge_has_phi || !val_phi_w || !val_use_tot || !live_mark ||
+      !block_clob_gpr || !block_clob_xmm || !split_of || !cands) {
     free(owner); free(seg_off); free(seg_blk); free(local_pres); free(vol_used);
     free(edge_has_phi); free(val_phi_w); free(val_use_tot); free(live_mark);
-    free(split_of); free(cands);
+    free(block_clob_gpr); free(block_clob_xmm); free(split_of); free(cands);
     return;
+  }
+  for (unsigned b = 0; b < n; ++b) {
+    if (!rf->has_call[b]) continue;
+    unsigned cg = 0, cx = 0;
+    for (unsigned vi = f->block[b].start; vi < f->block[b].end; ++vi) {
+      AirOp op = f->v[vi].op;
+      if (op == AIR_CALL) {
+        cg |= x64_call_clob_mask(f, vi, 0, cs_gpr_mask);
+        cx |= x64_call_clob_mask(f, vi, 1, 0);
+      } else if (op == AIR_BOUNDS_CHECK) {
+        cg = ~cs_gpr_mask & 0xffffu;
+        cx = 0xffffu;
+      }
+    }
+    block_clob_gpr[b] = (uint16_t)cg;
+    block_clob_xmm[b] = (uint16_t)cx;
   }
   for (unsigned i = 0; i < size; ++i) split_of[i] = -1;
   uint8_t *cand_R = live_mark + n;
@@ -941,7 +978,7 @@ static void x64_cross_regional_split(X64CrossRanges *r, AirCross *x, AirCrossLow
             for (unsigned k = lo; k < hi; ++k) {
               unsigned b = loop_mem[k];
               if (!cand_R[b] || b == hdr) continue;
-              int bad = (!is_cs && rf->has_call[b]) ||
+              int bad = (!is_cs && ((cls ? block_clob_xmm[b] : block_clob_gpr[b]) & (1u << (unsigned)reg))) ||
                         (!cls && reg == 2 && rf->has_div[b]) ||
                         (!cls && reg == 1 && rf->has_vshift[b]) ||
                         (!is_cs && !cls && (b == 0 || local_pres[b] + vol_used[b] + 2u > base_local_gprs)) ||
@@ -975,7 +1012,7 @@ static void x64_cross_regional_split(X64CrossRanges *r, AirCross *x, AirCrossLow
           for (unsigned si = s0; si < s1; ++si) {
             unsigned b = seg_blk[si];
             if (!g->reachable[b] || val_cov[b]) continue;
-            if (!is_cs && rf->has_call[b]) continue;
+            if (!is_cs && ((cls ? block_clob_xmm[b] : block_clob_gpr[b]) & (1u << (unsigned)reg))) continue;
             if (!cls && !is_cs && (b == 0 || (reg == 2 && rf->has_div[b]) ||
                                    (reg == 1 && rf->has_vshift[b]) ||
                                    local_pres[b] + vol_used[b] + 2u > base_local_gprs))
@@ -1002,7 +1039,7 @@ static void x64_cross_regional_split(X64CrossRanges *r, AirCross *x, AirCrossLow
             unsigned b = r->uses[j].block;
             if (!val_live[b] || val_cov[b] || !g->reachable[b] || cand_R[b]) continue;
             if (x64_rf_block_freq(rf, b) < thresh) continue;
-            if (!is_cs && rf->has_call[b]) continue;
+            if (!is_cs && ((cls ? block_clob_xmm[b] : block_clob_gpr[b]) & (1u << (unsigned)reg))) continue;
             if (!cls && !is_cs && (b == 0 || (reg == 2 && rf->has_div[b]) ||
                                    (reg == 1 && rf->has_vshift[b]) ||
                                    local_pres[b] + vol_used[b] + 2u > base_local_gprs))
@@ -1013,7 +1050,7 @@ static void x64_cross_regional_split(X64CrossRanges *r, AirCross *x, AirCrossLow
           }
           if (dv->block < n && val_live[dv->block] && !val_cov[dv->block] && g->reachable[dv->block] &&
               !cand_R[dv->block] && x64_rf_block_freq(rf, dv->block) >= thresh &&
-              (is_cs || !rf->has_call[dv->block]) &&
+              (is_cs || !((cls ? block_clob_xmm[dv->block] : block_clob_gpr[dv->block]) & (1u << (unsigned)reg))) &&
               (cls || is_cs || (dv->block != 0 && !(reg == 2 && rf->has_div[dv->block]) &&
                                 !(reg == 1 && rf->has_vshift[dv->block]) &&
                                 local_pres[dv->block] + vol_used[dv->block] + 2u <= base_local_gprs)) &&
@@ -1034,7 +1071,7 @@ static void x64_cross_regional_split(X64CrossRanges *r, AirCross *x, AirCrossLow
             for (unsigned si = s0; si < s1; ++si) {
               unsigned y = seg_blk[si];
               if (cand_R[y] || val_cov[y] || !g->reachable[y]) continue;
-              if (!is_cs && rf->has_call[y]) continue;
+              if (!is_cs && ((cls ? block_clob_xmm[y] : block_clob_gpr[y]) & (1u << (unsigned)reg))) continue;
               if (!cls && !is_cs && (y == 0 || (reg == 2 && rf->has_div[y]) ||
                                      (reg == 1 && rf->has_vshift[y]) ||
                                      local_pres[y] + vol_used[y] + 2u > base_local_gprs))
@@ -1106,7 +1143,7 @@ static void x64_cross_regional_split(X64CrossRanges *r, AirCross *x, AirCrossLow
           unsigned b = seg_blk[si];
           if (!cand_R[b]) continue;
           if (!g->reachable[b]) { legal = 0; break; }
-          if (!is_cs && rf->has_call[b]) { legal = 0; break; }
+          if (!is_cs && ((cls ? block_clob_xmm[b] : block_clob_gpr[b]) & (1u << (unsigned)reg))) { legal = 0; break; }
           if (!cls && !is_cs) {
             if (b == 0 || (reg == 2 && rf->has_div[b]) ||
                 (reg == 1 && rf->has_vshift[b]) ||
@@ -1405,7 +1442,7 @@ static void x64_cross_regional_split(X64CrossRanges *r, AirCross *x, AirCrossLow
   free(loop_mem);
   free(owner); free(seg_off); free(seg_blk); free(local_pres); free(vol_used);
   free(edge_has_phi); free(val_phi_w); free(val_use_tot); free(live_mark);
-  free(cands);
+  free(block_clob_gpr); free(block_clob_xmm); free(cands);
 }
 
 /* Proof on the existing colored graph, not on textual or mutable slot

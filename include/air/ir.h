@@ -390,6 +390,9 @@ typedef struct {
   uint8_t x64_tls_gd;
   int tls_gd_data_idx;
   unsigned vararg_fixed; /* ABI slots before the default-promoted tail, including hidden sret */
+  uint8_t ipra_valid;       /* Exact private-callee clobber masks below are valid. */
+  uint16_t ipra_clob_gpr;   /* Physical GPRs clobbered by callee (bits 0..15). */
+  uint16_t ipra_clob_xmm;   /* Physical XMMs clobbered by callee (bits 0..15). */
 } AirCall;
 
 /* Zero a call descriptor before filling in the fields the producer sets.
@@ -703,6 +706,9 @@ typedef struct AirFunction {
   void (*x64_place_raw)(void *,unsigned,size_t,AirRawAsm *);
   void *x64_place_raw_context;
   int x64_frame_base_disp; /* output: final frame-base offset in rbp-relative x64 layout */
+  uint8_t x64_clob_valid;  /* output: exact physical clobber summary populated by x64 emitter */
+  uint16_t x64_clob_gpr;   /* output: physical GPRs clobbered (not saved/restored) */
+  uint16_t x64_clob_xmm;   /* output: physical XMMs clobbered (not saved/restored) */
   uint8_t x64_gnu_setjmp; /* SysV raw receiver: restore all ABI saves, keep cross-block homes in memory. */
   uint8_t x64_realign_rsp; /* accept 8-byte incoming stack, keep outgoing stack 16-byte aligned */
   uint8_t x64_no_sse, x64_no_x87; /* prohibit compiler-generated FP/SIMD instructions */

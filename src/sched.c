@@ -2807,6 +2807,7 @@ typedef struct {
   int max_delta;
   unsigned stall;
   int unit_free;
+  int fold_defer; /* 1 when hoisting early breaks x64 memory/address folding */
   unsigned crit_path;
   unsigned slack;
 } SchedCand;
@@ -2830,20 +2831,52 @@ static inline SchedIssueModel sched_issue_model(const AirSchedTarget *t) {
                            {t->alu_units, t->fp_units, t->mem_units}};
 }
 
-static inline void sched_issue_advance(SchedIssueState *st, unsigned ready_cyc,
-                                       unsigned u_kind, const SchedIssueModel *m) {
+static inline void sched_issue_advance_uops(SchedIssueState *st, unsigned ready_cyc,
+                                            unsigned u_kind, unsigned uops,
+                                            const SchedIssueModel *m) {
+  if (!uops) uops = 1u;
+  if (uops > m->width) uops = m->width;
   if (ready_cyc > st->cyc) {
     st->cyc = ready_cyc;
     st->issued = 0;
     st->unit[0] = st->unit[1] = st->unit[2] = 0;
-  } else if (st->issued >= m->width ||
+  } else if (st->issued + uops > m->width ||
              (m->cap[u_kind] > 0 && st->unit[u_kind] >= m->cap[u_kind])) {
     st->cyc++;
     st->issued = 0;
     st->unit[0] = st->unit[1] = st->unit[2] = 0;
   }
-  st->issued++;
+  st->issued += uops;
   st->unit[u_kind]++;
+}
+
+static inline void sched_issue_advance(SchedIssueState *st, unsigned ready_cyc,
+                                       unsigned u_kind, const SchedIssueModel *m) {
+  sched_issue_advance_uops(st, ready_cyc, u_kind, 1u, m);
+}
+
+static inline unsigned op_uops(const AirValue *v, const AirSchedTarget *t) {
+  if (t && t->op_costs && t->op_costs[v->op].lat)
+    return t->op_costs[v->op].uops ? (unsigned)t->op_costs[v->op].uops : 1u;
+  return 1u;
+}
+
+/* True when x86-64 can fold `load_v` (single-use load/vget or addressing add)
+ * directly into consumer `use_v` as a memory operand or SIB/disp addressing
+ * mode when kept adjacent. Hoisting it early breaks the fold and adds +1 reg. */
+static inline int x64_foldable_mem_pair(const AirValue *load_v, const AirValue *use_v) {
+  if (load_v->op == AIR_LOAD || load_v->op == AIR_VGET) {
+    switch (use_v->op) {
+    case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+    case AIR_ADD: case AIR_SUB: case AIR_AND: case AIR_OR: case AIR_XOR:
+    case AIR_ICMP:
+      return 1;
+    default: return 0;
+    }
+  }
+  if (load_v->op == AIR_ADD && (use_v->op == AIR_LOAD || use_v->op == AIR_STORE))
+    return 1;
+  return 0;
 }
 
 static int rp_excess(int gpr, int fpr, const AirSchedTarget *t) {
@@ -2916,6 +2949,8 @@ static int cand_better_tail(const SchedCand *try_c, const SchedCand *best) {
   if (try_c->max_delta != best->max_delta)
     return try_c->max_delta < best->max_delta;
   if (same_boundary) {
+    if (try_c->fold_defer != best->fold_defer)
+      return try_c->fold_defer < best->fold_defer;
     if (try_c->unit_free != best->unit_free)
       return try_c->unit_free > best->unit_free;
     if (try_c->crit_path != best->crit_path)
@@ -3025,7 +3060,7 @@ static inline unsigned edge_lat_apter64(unsigned u, unsigned v,
 static void eval_order_apter64(const uint64_t *operands, const uint64_t *succs,
                                const uint64_t *lat1_succs,
                                const uint8_t *rc, const uint8_t *unit,
-                               const uint8_t *lat,
+                               const uint8_t *lat, const uint8_t *uops,
                                const unsigned *init_rem, const unsigned *order,
                                unsigned n, const AirSchedTarget *t,
                                unsigned *peak_gpr_out, unsigned *peak_fpr_out,
@@ -3042,7 +3077,7 @@ static void eval_order_apter64(const uint64_t *operands, const uint64_t *succs,
   SchedIssueModel im = sched_issue_model(t);
   for (unsigned p = 0; p < n; p++) {
     unsigned u = order[p];
-    sched_issue_advance(&iss, ready_cyc[u], unit[u], &im);
+    sched_issue_advance_uops(&iss, ready_cyc[u], unit[u], uops[u], &im);
     if (rc[u] == RC_GPR && rem[u] > 0) gpr++;
     else if (rc[u] == RC_FPR && rem[u] > 0) fpr++;
     if (gpr > (int)peak_g) peak_g = (unsigned)gpr;
@@ -3138,6 +3173,7 @@ static int schedule_window_apter64(const AirFunction *f,
   unsigned bot_ready_cyc[SCHED_APTER_MAX];
   unsigned init_rem[SCHED_APTER_MAX];
   uint8_t rc[SCHED_APTER_MAX];
+  uint8_t uops[SCHED_APTER_MAX];
   uint8_t unit[SCHED_APTER_MAX];
   uint8_t lat[SCHED_APTER_MAX];
   uint8_t live_out[SCHED_APTER_MAX];
@@ -3167,6 +3203,7 @@ static int schedule_window_apter64(const AirFunction *f,
     rc[i] = value_reg_class(v, live);
     unit[i] = (uint8_t)op_unit(v, t);
     lat[i] = (uint8_t)op_latency(v, t);
+    uops[i] = (uint8_t)op_uops(v, t);
     if (block_last_use[win_blk_off + i] > win_hi) {
       live_out[i] = 1;
       init_rem[i] = 1;
@@ -3450,6 +3487,19 @@ static int schedule_window_apter64(const AirFunction *f,
                             top_max_g, top_max_f, top_ready_cyc[u], top_iss.cyc,
                             top_iss.unit[unit[u]], im.cap[unit[u]],
                             height[u], slack[u], t);
+        /* Target-specific x86-64 addressing/mem-operand folding preservation:
+         * defer hoisting a single-use foldable load/addr while its sole
+         * consumer still has other unscheduled operands, keeping it adjacent. */
+        if (t->op_costs == agner_x64 && (single_use & (UINT64_C(1) << u))) {
+          uint64_t sm = succs[u];
+          if (sm && !(sm & (sm - 1))) {
+            unsigned sv = (unsigned)__builtin_ctzll(sm);
+            if ((operands[sv] & (UINT64_C(1) << u)) &&
+                ((operands[sv] & ~sched_mask) != (UINT64_C(1) << u)) &&
+                x64_foldable_mem_pair(&f->v[win_lo + u], &f->v[win_lo + sv]))
+              c.fold_defer = 1;
+          }
+        }
         if (cand_better(&c, &top_best)) top_best = c;
       }
     }
@@ -3500,7 +3550,7 @@ static int schedule_window_apter64(const AirFunction *f,
       order_out[top_pos++] = u;
       top_best.valid = 0;
       top_done |= ubit;
-      sched_issue_advance(&top_iss, top_ready_cyc[u], unit[u], &im);
+      sched_issue_advance_uops(&top_iss, top_ready_cyc[u], unit[u], uops[u], &im);
       if (rc[u] == RC_GPR && rem_top[u] > 0) top_gpr++;
       else if (rc[u] == RC_FPR && rem_top[u] > 0) top_fpr++;
       if (top_gpr > top_max_g) top_max_g = top_gpr;
@@ -3530,7 +3580,7 @@ static int schedule_window_apter64(const AirFunction *f,
       order_out[--bot_pos] = u;
       bot_dirty = 1;
       bot_done |= ubit;
-      sched_issue_advance(&bot_iss, bot_ready_cyc[u], unit[u], &im);
+      sched_issue_advance_uops(&bot_iss, bot_ready_cyc[u], unit[u], uops[u], &im);
       if (live_bot[u]) {
         live_bot[u] = 0;
         bot_live_mask &= ~ubit;
@@ -3570,11 +3620,11 @@ static int schedule_window_apter64(const AirFunction *f,
   unsigned orig_order[SCHED_APTER_MAX];
   for (unsigned i = 0; i < n; i++) orig_order[i] = i;
   unsigned before_gpr = 0, before_fpr = 0, before_cyc = 0;
-  eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, init_rem,
+  eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, uops, init_rem,
                      orig_order, n, t, &before_gpr, &before_fpr, &before_cyc);
   unsigned after_gpr = before_gpr, after_fpr = before_fpr, after_cyc = before_cyc;
   if (!identity)
-    eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, init_rem,
+    eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, uops, init_rem,
                        order_out, n, t, &after_gpr, &after_fpr, &after_cyc);
   unsigned final_cyc = sched_accept_or_revert(
       order_out, n, before_gpr, before_fpr, before_cyc,

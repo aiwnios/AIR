@@ -368,7 +368,7 @@ static unsigned x64_loop_homes_ex(const AirFunction *f, AirAllocation *a,
         1u << (depth > 3 ? 3 : depth);
     for (unsigned i = f->block[k].start; i < f->block[k].end; i++) {
       const AirValue *v = &f->v[i];
-      if (v->op == AIR_CALL) busy = available;
+      if (v->op == AIR_CALL) busy |= x64_call_clob_mask(f, i, 0, 0) & available;
       if (depth && v->op == AIR_VSET && a->last[i]) updated |= UINT64_C(1) << v->imm;
       if (depth && v->op == AIR_VGET && a->last[i] && weight) {
         reads[v->imm]++;
@@ -527,7 +527,9 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
       } else {
         for (unsigned i = f->block[k].start; i < f->block[k].end; i++) {
           const AirValue *v = &f->v[i];
-          if (v->op == AIR_CALL || v->op == AIR_MEMCHR ||
+          if (v->op == AIR_CALL)
+            busy |= x64_call_clob_mask(f, i, 0, 0) & available;
+          else if (v->op == AIR_MEMCHR ||
               v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
               v->op == AIR_BOUNDS_CHECK)
             busy = available;

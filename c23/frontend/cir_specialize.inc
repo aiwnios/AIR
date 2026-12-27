@@ -472,8 +472,30 @@ typedef struct {
   uint32_t mask;
   uint64_t vals[CIR_SPEC_MAX_CLONE_PARAMS];
   unsigned count;
+  unsigned hot_weight; /* loop-depth & heat-weighted call frequency */
   const char *clone_name;
 } CirSpecVariant;
+
+/* Estimate per-block loop nesting depth (0..3) from CFG backedges in CIR. */
+static void cir_spec_block_depths(const CirFn *f, uint8_t *depths) {
+  memset(depths, 0, f->len);
+  for (size_t b = 0; b < f->len; b++) {
+    const CirBlock *bb = &f->blocks[b];
+    if (!bb->len) continue;
+    const CirInst *term = &bb->inst[bb->len - 1u];
+    CirId targets[2] = {0, 0};
+    unsigned nt = 0;
+    if (term->op == CIR_JUMP) targets[nt++] = term->yes;
+    else if (term->op == CIR_BRANCH) { targets[nt++] = term->yes; targets[nt++] = term->no; }
+    for (unsigned ti = 0; ti < nt; ti++) {
+      if (targets[ti] >= 1u && (size_t)(targets[ti] - 1u) <= b) {
+        size_t hdr = (size_t)(targets[ti] - 1u);
+        for (size_t k = hdr; k <= b; k++)
+          if (depths[k] < 3u) depths[k]++;
+      }
+    }
+  }
+}
 
 /* Collect per-id constant map for a caller function. */
 static void cir_spec_scan_consts(const CirFn *f, uint8_t *is_c, uint64_t *cval,
@@ -701,18 +723,26 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
       if (sens[fi]) ncands++;
     }
     if (ncands) {
-      /* Gather distinct constant-argument tuples at all call sites. */
+      /* Gather distinct constant-argument tuples at all call sites, weighted by
+       * caller loop nesting depth and source heat so hot call paths win budget. */
       for (size_t fi = 0; fi < orig_len; fi++) {
         const CirFn *caller = m->fns[fi];
         if (!caller || !caller->len || !caller->next_id) continue;
+        if (caller->source_heat == FE_HEAT_COLD) continue;
         size_t n = (size_t)caller->next_id + 1u;
         uint8_t *is_c = calloc(n, 1);
         uint64_t *cval = calloc(n, sizeof *cval);
         CirType *cty = calloc(n, sizeof *cty);
-        if (!is_c || !cval || !cty) { free(is_c); free(cval); free(cty); continue; }
+        uint8_t *bdepth = malloc(caller->len);
+        if (!is_c || !cval || !cty || !bdepth) {
+          free(is_c); free(cval); free(cty); free(bdepth); continue;
+        }
         cir_spec_scan_consts(caller, is_c, cval, cty, n);
+        cir_spec_block_depths(caller, bdepth);
+        unsigned heat_mul = caller->source_heat == FE_HEAT_HOT ? 4u : 1u;
         for (size_t b = 0; b < caller->len; b++) {
           const CirBlock *bb = &caller->blocks[b];
+          unsigned site_w = (1u << (bdepth[b] > 3u ? 3u : bdepth[b])) * heat_mul;
           for (size_t k = 0; k < bb->len; k++) {
             const CirInst *i = &bb->inst[k];
             if (i->op != CIR_CALL || !i->sym) continue;
@@ -739,34 +769,65 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
                 if ((mask & (1u << (unsigned)p)) && vars[idx][v].vals[p] != vals[p]) {
                   eq = false; break;
                 }
-              if (eq) { vars[idx][v].count++; found = true; break; }
+              if (eq) {
+                vars[idx][v].count++;
+                vars[idx][v].hot_weight += site_w;
+                found = true; break;
+              }
             }
             if (!found && nvars[idx] < CIR_SPEC_MAX_PER_FN) {
               CirSpecVariant *sv = &vars[idx][nvars[idx]++];
               sv->mask = mask;
               memcpy(sv->vals, vals, sizeof vals);
               sv->count = 1;
+              sv->hot_weight = site_w;
               sv->clone_name = NULL;
             }
           }
         }
-        free(is_c); free(cval); free(cty);
+        free(is_c); free(cval); free(cty); free(bdepth);
       }
 
-      /* Instantiate clones under the per-TU code-size budget. */
-      unsigned cloned_insts = 0, serial = 0;
-      for (size_t fi = 0; fi < orig_len && nclones < CIR_SPEC_MAX_CLONES_TU; fi++) {
+      /* Prioritize hottest call-path specializations under the per-TU budget,
+       * skipping cold single-site clones of medium/large straight-line helpers
+       * while crediting callees that themselves contain a loop. */
+      typedef struct { size_t fi; unsigned v; unsigned score; } SpecPick;
+      SpecPick picks[128];
+      unsigned npicks = 0;
+      for (size_t fi = 0; fi < orig_len && npicks < 128; fi++) {
         if (!nvars[fi]) continue;
-        const CirFn *src = m->fns[fi];
-        for (unsigned v = 0; v < nvars[fi] && nclones < CIR_SPEC_MAX_CLONES_TU; v++) {
-          if (cloned_insts + fn_insts[fi] > CIR_SPEC_MAX_INSTS_TU) break;
-          CirFn *cl = cir_spec_clone_fn(m, src, serial++, vars[fi][v].mask, vars[fi][v].vals);
-          if (!cl) break;
-          vars[fi][v].clone_name = cl->name;
-          cloned_insts += fn_insts[fi];
-          nclones++;
-          any = true;
+        uint8_t cdepth[CIR_SPEC_MAX_CLONE_BLOCKS];
+        cir_spec_block_depths(m->fns[fi], cdepth);
+        unsigned callee_loop = 0;
+        for (size_t cb = 0; cb < m->fns[fi]->len; cb++)
+          if (cdepth[cb] > callee_loop) callee_loop = cdepth[cb];
+        unsigned callee_mul = callee_loop ? 4u : 1u;
+        for (unsigned v = 0; v < nvars[fi] && npicks < 128; v++) {
+          unsigned hw = vars[fi][v].hot_weight * callee_mul;
+          if (hw < 2u && fn_insts[fi] > 48u) continue;
+          unsigned sc = hw * 64u / (fn_insts[fi] + 16u);
+          if (!sc) sc = 1u;
+          picks[npicks++] = (SpecPick){fi, v, sc};
         }
+      }
+      for (unsigned a = 0; a < npicks; a++) {
+        unsigned best = a;
+        for (unsigned b = a + 1; b < npicks; b++)
+          if (picks[b].score > picks[best].score) best = b;
+        if (best != a) { SpecPick t = picks[a]; picks[a] = picks[best]; picks[best] = t; }
+      }
+      unsigned cloned_insts = 0, serial = 0;
+      for (unsigned pi = 0; pi < npicks && nclones < CIR_SPEC_MAX_CLONES_TU; pi++) {
+        size_t fi = picks[pi].fi;
+        unsigned v = picks[pi].v;
+        if (cloned_insts + fn_insts[fi] > CIR_SPEC_MAX_INSTS_TU) continue;
+        const CirFn *src = m->fns[fi];
+        CirFn *cl = cir_spec_clone_fn(m, src, serial++, vars[fi][v].mask, vars[fi][v].vals);
+        if (!cl) break;
+        vars[fi][v].clone_name = cl->name;
+        cloned_insts += fn_insts[fi];
+        nclones++;
+        any = true;
       }
 
       if (nclones) {

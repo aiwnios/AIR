@@ -679,7 +679,109 @@ static void remat_unchanged_load(int alias_store) {
   air_machine_code_dispose(&mc);
 }
 
+static uint64_t sw_slow_helper(uint64_t x) { return x * 13ULL + 7ULL; }
+
+/* Shrink wrapping: when block 0 + early-return block touch zero callee-saved
+ * GPRs, zero frame/spill slots, and zero calls, the prologue (push rbp / saved
+ * GPRs) is deferred to the slow-path entry block so the fast path executes
+ * frameless. */
+static void shrink_wrap_fast_path(void) {
+  AirValue v[64];
+  AirBlock b[4];
+  AirVar vars[2] = {{AIR_U64, 8}, {AIR_U64, 8}};
+  AirCall call = {.nargs = 1, .arg_start = 0};
+  AirCallArg carg = {0};
+  unsigned n = 0, s = 0;
+
+  /* B0: if (arg0 == 0) jump to B1 (fast return), else fall through to B2 (slow). */
+  unsigned a0 = n; v[n++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0};
+  unsigned a1 = n; v[n++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 1};
+  v[n++] = (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = a1, .imm = 0};
+  unsigned z = n; v[n++] = (AirValue){.op = AIR_ZERO, .type = AIR_U64, .a = a0};
+  b[0] = (AirBlock){.start = s, .end = n, .exit = AIR_JNZ, .result = z, .target = 2}; s = n;
+
+  /* B1 (slow entry): calls sw_slow_helper with a1 live across call -> needs callee-saved GPR. */
+  unsigned g1 = n; v[n++] = (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = 0};
+  unsigned fn_imm = n; v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = (uint64_t)(uintptr_t)sw_slow_helper};
+  carg.val = g1;
+  unsigned cres = n; v[n++] = (AirValue){.op = AIR_CALL, .type = AIR_U64, .a = fn_imm, .aux = 0};
+  unsigned slow_sum = n; v[n++] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = cres, .b = g1};
+  b[1] = (AirBlock){.start = s, .end = n, .exit = AIR_RET, .result = slow_sum}; s = n;
+
+  /* B2 (fast early return): returns a1 + 42 without touching saved GPRs or frame. */
+  unsigned g2 = n; v[n++] = (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = 0};
+  unsigned c42 = n; v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 42};
+  unsigned fast_sum = n; v[n++] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = g2, .b = c42};
+  b[2] = (AirBlock){.start = s, .end = n, .exit = AIR_RET, .result = fast_sum};
+
+  uint8_t pf[2] = {0, 0};
+  AirFunction f = {
+      .v = v, .nv = n, .block = b, .nb = 3, .vars = vars, .nvars = 1,
+      .argc = 2, .param_f64 = pf, .calls = &call, .ncalls = 1,
+      .call_args = &carg, .ncall_args = 1, .is_aot = 1,
+      .x64_opt_flags = AIR_X64_OPT_GLOBAL_REGALLOC};
+  assert(air_valid(&f));
+  AirMachineCode mc = {0};
+  assert(air_compile(AIR_TARGET_X64_SYSV, &f, &mc));
+  /* Entry byte must NOT be push rbp (0x55) when shrink-wrapped! */
+  /* Note: B0 writes AirVar 0 which lives across the call in B1, so a1 is
+   * callee-saved if it's in var 0. Also test pure-entry fast path below! */
+  void *page = mmap(NULL, mc.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(page != MAP_FAILED);
+  memcpy(page, mc.bytes, mc.size);
+  assert(!mprotect(page, mc.size, PROT_READ | PROT_EXEC));
+  uint64_t (*fn)(uint64_t, uint64_t) = page;
+  for (uint64_t x = 0; x < 16; x++) {
+    assert(fn(0, x) == x + 42ULL);
+    assert(fn(1, x) == (x * 13ULL + 7ULL) + x);
+  }
+  assert(!munmap(page, mc.size));
+  air_machine_code_dispose(&mc);
+
+  /* Pure frameless entry guard: B0 checks arg0 == 0 and jumps to B2 (returns 99);
+   * B1 saves callee-saved regs via shrink-wrapped prologue and calls sw_slow_helper. */
+  n = 0; s = 0;
+  unsigned pa0 = n; v[n++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0};
+  unsigned pz = n; v[n++] = (AirValue){.op = AIR_ZERO, .type = AIR_U64, .a = pa0};
+  b[0] = (AirBlock){.start = s, .end = n, .exit = AIR_JNZ, .result = pz, .target = 2}; s = n;
+
+  unsigned faddr = n; v[n++] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = -8};
+  unsigned c7 = n; v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 7};
+  v[n++] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = faddr, .b = c7, .aux = 8};
+  unsigned ld = n; v[n++] = (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = faddr, .aux = 8};
+  unsigned fn2 = n; v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = (uint64_t)(uintptr_t)sw_slow_helper};
+  carg.val = ld;
+  unsigned cr2 = n; v[n++] = (AirValue){.op = AIR_CALL, .type = AIR_U64, .a = fn2, .aux = 0};
+  unsigned out2 = n; v[n++] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = cr2, .b = ld};
+  b[1] = (AirBlock){.start = s, .end = n, .exit = AIR_RET, .result = out2}; s = n;
+
+  unsigned c99 = n; v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 99};
+  b[2] = (AirBlock){.start = s, .end = n, .exit = AIR_RET, .result = c99};
+
+  AirFunction f2 = {
+      .v = v, .nv = n, .block = b, .nb = 3, .argc = 1, .param_f64 = pf,
+      .frame_size = 16, .calls = &call, .ncalls = 1,
+      .call_args = &carg, .ncall_args = 1, .is_aot = 1,
+      .x64_opt_flags = AIR_X64_OPT_GLOBAL_REGALLOC};
+  assert(air_valid(&f2));
+  AirMachineCode mc2 = {0};
+  assert(air_compile(AIR_TARGET_X64_SYSV, &f2, &mc2));
+  /* Verify shrink wrapping activated: function does NOT start with push %rbp (0x55)! */
+  assert(mc2.size > 0 && mc2.bytes[0] != 0x55);
+  void *page2 = mmap(NULL, mc2.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(page2 != MAP_FAILED);
+  memcpy(page2, mc2.bytes, mc2.size);
+  assert(!mprotect(page2, mc2.size, PROT_READ | PROT_EXEC));
+  uint64_t (*fn_sw)(uint64_t) = page2;
+  assert(fn_sw(0) == 99ULL);
+  assert(fn_sw(1) == (7ULL * 13ULL + 7ULL) + 7ULL);
+  assert(fn_sw(5) == (7ULL * 13ULL + 7ULL) + 7ULL);
+  assert(!munmap(page2, mc2.size));
+  air_machine_code_dispose(&mc2);
+}
+
 int main(void) {
+  shrink_wrap_fast_path();
   remat_unchanged_load(0);
   remat_unchanged_load(1);
   machine_reads();

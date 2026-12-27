@@ -3599,8 +3599,105 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   for(size_t j=0;fn_layout&&j<m->len;j++)
     if(m->fns[j]->section||m->fns[j]->retain||options->function_sections)fn_layout=false;
   if(fn_layout&&!fn_layout_plan_module(m,pgo_use_loaded?&pgo_prof:NULL,options,&fnplan))fn_layout=false;
+
+  /* Interprocedural register allocation (IPRA): compile TU-internal SysV
+   * functions bottom-up (leaves first) so callers exploit exact physical
+   * clobber bitmasks of private callees, while buffering per-function assembly
+   * so final emission preserves fn_layout / source order identically. */
+  bool ipra_active=mod_target==CIR_TARGET_X86_64&&options&&options->global_regalloc&&
+    !m->lto&&no_source_file_asm&&!verify_placement&&!wasm_target&&
+    !options->pgo_gen_path&&!options->debug_input&&m->len>1;
+  size_t *ipra_order=NULL;
+  int *ipra_htab=NULL;
+  size_t ipra_hcap=0;
+  uint8_t *ipra_elig=NULL, *ipra_valid=NULL;
+  uint16_t *ipra_gpr=NULL, *ipra_xmm=NULL;
+  char **ipra_bufs=NULL;
+  size_t *ipra_lens=NULL;
+  unsigned ipra_attached=0, ipra_recorded=0;
+  if(ipra_active){
+    ipra_hcap=16;
+    while(ipra_hcap<m->len*2u)ipra_hcap*=2u;
+    ipra_order=fe_alloc(m->len*sizeof *ipra_order);
+    ipra_htab=malloc(ipra_hcap*sizeof *ipra_htab);
+    ipra_elig=fe_alloc(m->len);
+    ipra_valid=fe_alloc(m->len);
+    ipra_gpr=fe_alloc(m->len*sizeof *ipra_gpr);
+    ipra_xmm=fe_alloc(m->len*sizeof *ipra_xmm);
+    ipra_bufs=fe_alloc(m->len*sizeof *ipra_bufs);
+    ipra_lens=fe_alloc(m->len*sizeof *ipra_lens);
+    if(!ipra_htab){
+      ipra_active=false;
+    }else{
+      for(size_t i=0;i<ipra_hcap;i++)ipra_htab[i]=-1;
+      for(size_t j=0;j<m->len;j++){
+        const CirFn *fn=m->fns[j];
+        if(!fn||!fn->name||!fn->internal||fn->weak||fn->noipa||fn->variadic||
+           fn->ms_abi||fn->gnu_setjmp||fn->section||fn->retain)continue;
+        bool aliased=false;
+        for(size_t l=0;l<m->nlinks;l++)
+          if((m->links[l].name&&!strcmp(m->links[l].name,fn->name))||
+             (m->links[l].target&&!strcmp(m->links[l].target,fn->name))){aliased=true;break;}
+        if(aliased)continue;
+        ipra_elig[j]=1;
+        uint64_t h=14695981039346656037ULL;
+        for(const unsigned char *p=(const unsigned char *)fn->name;*p;p++)h=(h^*p)*1099511628211ULL;
+        size_t slot=(size_t)h&(ipra_hcap-1u);
+        while(ipra_htab[slot]>=0)slot=(slot+1u)&(ipra_hcap-1u);
+        ipra_htab[slot]=(int)j;
+      }
+      /* Build bottom-up post-order DFS over direct private calls. */
+      uint8_t *vis=fe_alloc(m->len);
+      size_t *stk_fn=fe_alloc(m->len*sizeof *stk_fn);
+      size_t *stk_b=fe_alloc(m->len*sizeof *stk_b);
+      size_t *stk_k=fe_alloc(m->len*sizeof *stk_k);
+      size_t out_pos=0;
+      for(size_t root=0;root<m->len;root++){
+        if(vis[root])continue;
+        size_t top=0;
+        vis[root]=1; stk_fn[top]=root; stk_b[top]=0; stk_k[top]=0; top++;
+        while(top){
+          size_t u=stk_fn[top-1];
+          const CirFn *uf=m->fns[u];
+          bool pushed=false;
+          while(uf&&stk_b[top-1]<uf->len&&!pushed){
+            const CirBlock *bb=&uf->blocks[stk_b[top-1]];
+            while(stk_k[top-1]<bb->len){
+              const CirInst *ci=&bb->inst[stk_k[top-1]++];
+              if(ci->op!=CIR_CALL||!ci->sym||ci->a||!cir_private_direct_call(ci))continue;
+              uint64_t h=14695981039346656037ULL;
+              for(const unsigned char *p=(const unsigned char *)ci->sym;*p;p++)h=(h^*p)*1099511628211ULL;
+              size_t slot=(size_t)h&(ipra_hcap-1u);
+              int callee=-1;
+              while(ipra_htab[slot]>=0){
+                if(!strcmp(m->fns[ipra_htab[slot]]->name,ci->sym)){callee=ipra_htab[slot];break;}
+                slot=(slot+1u)&(ipra_hcap-1u);
+              }
+              if(callee>=0&&!vis[callee]){
+                vis[callee]=1;
+                stk_fn[top]=(size_t)callee; stk_b[top]=0; stk_k[top]=0; top++;
+                pushed=true;
+                break;
+              }
+            }
+            if(!pushed){stk_b[top-1]++;stk_k[top-1]=0;}
+          }
+          if(!pushed){
+            ipra_order[out_pos++]=u;
+            top--;
+          }
+        }
+      }
+      free(vis);free(stk_fn);free(stk_b);free(stk_k);
+    }
+  }
+  FILE *saved_out=out;
   for(size_t oi=0;oi<m->len;oi++) {
-    size_t j=fn_layout?fnplan.order[oi]:oi;
+    size_t j=ipra_active?ipra_order[oi]:(fn_layout?fnplan.order[oi]:oi);
+    if(ipra_active){
+      out=open_memstream(&ipra_bufs[j],&ipra_lens[j]);
+      if(!out)fe_error((SrcLoc){0},"cannot buffer function assembly for IPRA");
+    }
     CirTarget fn_target=mod_target;
     Fn s={.src=m->fns[j],.symbols=&names,.module=m,
       .target=fn_target,.fn_align=fn_target!=CIR_TARGET_X86_64?2:4,
@@ -4128,6 +4225,30 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
            air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_ALLOC,"AIR_CROSS_SSA_ALLOC")&&
            c23_passes_safe(s.src,options,false,false);
     }
+    if(ipra_active&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&s.f.ncalls){
+      for(unsigned ci=0;ci<s.f.ncalls;ci++){
+        AirCall *c=&s.f.calls[ci];
+        if(!c->is_short||c->x64_tls_gd||c->x64_ms_abi||c->is_vararg||
+           c->short_data_idx<0||(unsigned)c->short_data_idx>=s.symbols->len)
+          continue;
+        const char *cname=s.symbols->data[c->short_data_idx].name;
+        if(!cname)continue;
+        uint64_t h=14695981039346656037ULL;
+        for(const unsigned char *p=(const unsigned char *)cname;*p;p++)h=(h^*p)*1099511628211ULL;
+        size_t slot=(size_t)h&(ipra_hcap-1u);
+        int callee=-1;
+        while(ipra_htab[slot]>=0){
+          if(!strcmp(m->fns[ipra_htab[slot]]->name,cname)){callee=ipra_htab[slot];break;}
+          slot=(slot+1u)&(ipra_hcap-1u);
+        }
+        if(callee>=0&&ipra_valid[callee]){
+          c->ipra_valid=1;
+          c->ipra_clob_gpr=ipra_gpr[callee];
+          c->ipra_clob_xmm=ipra_xmm[callee];
+          ipra_attached++;
+        }
+      }
+    }
     int compiled=0;
     if((loop_cache||(dominated_facts&&!s.f.ncalls&&s.f.nb>=3&&s.f.nv<=AIR_DF_VALUES))&&!sources&&!s.src->ms_abi&&s.f.is_aot&&
        s.f.nb<=AIR_CFG_MAX_BLOCKS&&s.f.nv<=AIR_LC_VALUES&&
@@ -4153,6 +4274,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                         air_compile_detailed(air_target,&trial,&tc,&tr,NULL);
           if(compiled){
             code=tc;rel=tr;s.f.x64_frame_base_disp=trial.x64_frame_base_disp;
+            s.f.x64_clob_valid=trial.x64_clob_valid;
+            s.f.x64_clob_gpr=trial.x64_clob_gpr;
+            s.f.x64_clob_xmm=trial.x64_clob_xmm;
             if(!cache&&options->opt_stats)
               fprintf(out,"\t# AIR dominated facts %s: branches=%u fields=%u loads=%u threads=%u\n",
                   s.src->name,(unsigned)__builtin_popcountll(facts.fold),fields,reads,threads);
@@ -4183,6 +4307,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                         air_compile_detailed(air_target,&trial,&tc,&tr,NULL);
           if(compiled){
             code=tc; rel=tr; s.f.x64_frame_base_disp=trial.x64_frame_base_disp;
+            s.f.x64_clob_valid=trial.x64_clob_valid;
+            s.f.x64_clob_gpr=trial.x64_clob_gpr;
+            s.f.x64_clob_xmm=trial.x64_clob_xmm;
             if(loop_forward_trace)
               fprintf(stderr,"loop-forward %s header=%u body=%u width=%u step=%lld reads=%u sext4=%d\n",
                   s.src->name,lfplan.head,lfplan.body_entry,lfplan.width,
@@ -4284,9 +4411,19 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
               fn_pgo_sw_auto?1:0,s.cold_text?1:0,
               shared_stats.icache_aligned,shared_stats.icache_pad_bytes);
     }
+    if(ipra_active&&ipra_elig[j]&&s.f.x64_clob_valid){
+      ipra_valid[j]=1;
+      ipra_gpr[j]=s.f.x64_clob_gpr;
+      ipra_xmm[j]=s.f.x64_clob_xmm;
+      ipra_recorded++;
+    }
     function_output(out,&s,&code,&rel,j);
     if(pgo_pop_sym)s.symbols->len--;
     air_machine_code_dispose(&code);air_relocs_dispose(&rel);
+    }
+    if(ipra_active){
+      if(fclose(out))fe_error((SrcLoc){0},"cannot finish IPRA function assembly stream");
+      out=saved_out;
     }
     free(s.f.v);free(s.f.block);free(s.f.vars);free(s.f.calls);free(s.f.call_args);free(s.f.param_f64);free(s.f.param_restrict);free((void *)s.f.param_stack);
     free(s.f.switches);free(s.f.switch_cases);
@@ -4297,6 +4434,22 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       free(hazard_certs);
     }
   }
+  if(ipra_active){
+    for(size_t oi=0;oi<m->len;oi++){
+      size_t j=fn_layout?fnplan.order[oi]:oi;
+      if(ipra_bufs[j]&&ipra_lens[j]){
+        if(fwrite(ipra_bufs[j],1,ipra_lens[j],out)!=ipra_lens[j])
+          fe_error((SrcLoc){0},"cannot flush IPRA function assembly");
+      }
+      free(ipra_bufs[j]);
+    }
+    static int ipra_trace=-1;
+    if(ipra_trace<0)ipra_trace=getenv("AIR_IPRA_TRACE")!=NULL;
+    if(ipra_trace&&(ipra_recorded||ipra_attached))
+      fprintf(stderr,"AIR_IPRA_TRACE recorded=%u attached=%u\n",ipra_recorded,ipra_attached);
+  }
+  free(ipra_order);free(ipra_htab);free(ipra_elig);free(ipra_valid);
+  free(ipra_gpr);free(ipra_xmm);free(ipra_bufs);free(ipra_lens);
   if(opt_report_fp&&opt_report_fp!=stderr)fclose(opt_report_fp);
   if(fn_layout)air_fn_layout_plan_dispose(&fnplan);
   cir_callee_effects_dispose(&callee_eff);

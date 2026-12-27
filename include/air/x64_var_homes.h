@@ -96,7 +96,8 @@ static void x64vh_color(const AirFunction *f, AirAllocation *a, const X64Layout 
   uint64_t *use=sets, *def=sets+nw, *in=sets+2*nw;
   uint64_t out[(MAX_VARS+63)/64], jump[(MAX_VARS+63)/64]={0};
   uint64_t occ[16][(MAX_VARS+63)/64]={{0}};
-  uint64_t across[(MAX_VARS+63)/64]={0};
+  uint16_t *xmm_clob=xmm?calloc(n,sizeof *xmm_clob):NULL;
+  if (xmm && !xmm_clob) goto done;
   unsigned nt=0, certified=!!f->nasms;
   for (unsigned v=0;v<n;v++) {
     ord[v].id=v;
@@ -155,7 +156,14 @@ static void x64vh_color(const AirFunction *f, AirAllocation *a, const X64Layout 
     x64vh_out(f,k,in,jump,w,out);
     for(unsigned i=b->end;i-- > b->start;) {
       const AirValue *v=&f->v[i];
-      if (xmm && v->op == AIR_CALL) x64vh_join(across,out,w);
+      if (xmm && v->op == AIR_CALL) {
+        unsigned cm = x64_call_clob_mask(f, i, 1, 0);
+        for (unsigned j = 0; j < w; j++)
+          for (uint64_t m = out[j]; m; m &= m - 1) {
+            unsigned vi = j * 64u + (unsigned)__builtin_ctzll(m);
+            xmm_clob[vi] |= (f->vars[vi].type == AIR_SVEC) ? 0xffffu : (uint16_t)cm;
+          }
+      }
       if(!a->last[i] || (v->op!=AIR_VGET && v->op!=AIR_VSET) ||
          !!air_is_xmm_type(f->vars[v->imm].type)!=!!xmm)continue;
       unsigned x=(unsigned)v->imm;
@@ -178,9 +186,9 @@ static void x64vh_color(const AirFunction *f, AirAllocation *a, const X64Layout 
     unsigned v=ord[idx].id;
     if(a->var_reg[v]>=0 || !read[v] || !ord[idx].score ||
        (in[v/64] & (UINT64_C(1)<<(v%64))))continue;
-    if (xmm && (across[v/64] & (UINT64_C(1)<<(v%64)))) continue;
+    if (xmm && (xmm_clob[v] & pal) == pal) continue;
     unsigned legal=0;
-    for(unsigned m=pal;m;m&=m-1) {
+    for(unsigned m=pal & ~(xmm ? (unsigned)xmm_clob[v] : 0u);m;m&=m-1) {
       unsigned r=(unsigned)__builtin_ctz(m), j=0;
       for(;j<w;j++)if(occ[r][j]&adj[(size_t)v*w+j])break;
       if(j==w)legal |= 1u<<r;
@@ -197,6 +205,7 @@ static void x64vh_color(const AirFunction *f, AirAllocation *a, const X64Layout 
     f->x64_opt_stats->home_indirect_targets+=ind?nt:0;
   }
 done:
+  free(xmm_clob);
   free(ord); free(read); free(targets); free(adj); free(sets);
 }
 
