@@ -1244,6 +1244,7 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
     int use_classic_holes = !has_vec && !region && !fixed_homes && f->nvars && f->nvars <= 64 && f->nb <= 64 && a->var_slots;
     int use_wide_holes = !has_vec && !use_classic_holes && !fixed_homes && f->nvars && f->nvars <= 256 && f->nb <= 512 && a->var_slots;
     int wide_changed = 0;
+    X64WideSlotFacts wide_facts = {0};
     size_t var_bytes = (size_t)f->nvars * sizeof *homes;
     if (use_classic_holes) {
       t.var_reg = memcpy(homes, a->var_reg, var_bytes);
@@ -1255,7 +1256,7 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
     } else if (use_wide_holes) {
       t.var_reg = memcpy(homes, a->var_reg, var_bytes);
       t.var_slot = memcpy(slots, a->var_slot, var_bytes);
-      wide_changed = x64_share_var_holes_wide(f, &t) > 0;
+      wide_changed = x64_share_var_holes_wide(f, &t, &wide_facts) > 0;
     }
     x64_bind_slot_reads(f, &t, L, *leaf_reserved, region);
     ok=x64_global_allocate_impl(f,&t,L,gp,ng,xp,nx,cs,nc,region);
@@ -1298,7 +1299,7 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
           available &= ~(incoming | fixed_clob | t.saved_gprs | *leaf_reserved);
           unsigned extra = use_classic_holes
               ? x64_loop_homes_ex(f, &t, L, active, available, allow_inv)
-              : x64_loop_homes_wide(f, &t, L, region, available, allow_inv);
+              : x64_loop_homes_wide(f, &t, L, region, available, allow_inv, &wide_facts);
           if (extra) {
             if (extra & (1u << L->tmp2)) L->tmp2_used = 1;
             x64_bind_slot_reads(f, &t, L, extra, use_classic_holes ? NULL : region);
@@ -1317,6 +1318,7 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
       a->segments=t.segments; a->seg_off=t.seg_off; a->seg_moves=t.seg_moves; a->move_off=t.move_off;
       a->seg_count=t.seg_count; a->seg_cap=t.seg_cap; a->nmoves=t.nmoves; a->move_cap=t.move_cap;
     } else air_allocation_segments_dispose(&t);
+    x64_wide_slot_facts_dispose(&wide_facts);
   }
   if(ok)*regions=region;else free(region);
   free(t.reg); free(t.spill);

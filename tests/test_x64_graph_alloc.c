@@ -21,6 +21,53 @@
 #include "air/x64_layout.h"
 #include <sys/mman.h>
 
+/* Sharing and the following loop-home allocation observe the same CFG
+ * and virtual-slot definitions. Compare the borrowed proof with an
+ * independent fresh solve, including real promotion above one word. */
+static void wide_slot_reuse(void) {
+  AirValue v[] = {
+    {.op=AIR_IMM,.type=AIR_U64,.imm=3},
+    {.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=7},
+    {.op=AIR_VSET,.type=AIR_U64,.a=2,.imm=64},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=0},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=64},
+    {.op=AIR_ADD,.type=AIR_U64,.a=4,.b=5},
+    {.op=AIR_VSET,.type=AIR_U64,.a=6,.imm=64},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=64},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=0},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=64},
+    {.op=AIR_ADD,.type=AIR_U64,.a=9,.b=10},
+  };
+  AirBlock b[]={{.start=0,.end=4,.exit=AIR_NEXT},
+                {.start=4,.end=9,.exit=AIR_JNZ,.target=1,.result=8},
+                {.start=9,.end=12,.exit=AIR_RET,.result=11}};
+  AirVar vars[65]; for(unsigned j=0;j<65;++j)vars[j]=(AirVar){.type=AIR_U64};
+  AirFunction f={.v=v,.nv=12,.block=b,.nb=3,.vars=vars,.nvars=65};
+  int regs[65], slots[65], regs2[65], slots2[65];
+  unsigned last[12], off[13]={0}; AirSegment dummy={0};
+  for(unsigned j=0;j<65;++j)regs[j]=slots[j]=-1;
+  for(unsigned j=0;j<12;++j)last[j]=1;
+  regs[0]=3; slots[64]=0;
+  AirAllocation a={.var_reg=regs,.var_slot=slots,.var_slots=1,.saved_gprs=1u<<3,
+                  .last=last,.seg_off=off,.segments=&dummy};
+  X64WideSlotFacts facts={0}, fresh={0};
+  assert(x64_share_var_holes_wide(&f,&a,&facts)==0);
+  assert(facts.bits && facts.depths && a.var_slots==1);
+  uint64_t before[24]; memcpy(before,facts.bits,sizeof before);
+  memcpy(regs2,regs,sizeof regs); memcpy(slots2,slots,sizeof slots);
+  AirAllocation c=a; c.var_reg=regs2; c.var_slot=slots2;
+  unsigned got=x64_loop_homes_wide(&f,&a,NULL,NULL,1u<<10,1,&facts);
+  unsigned want=x64_loop_homes_wide(&f,&c,NULL,NULL,1u<<10,1,&fresh);
+  assert(got==want && got==1u<<10 && a.var_slots==c.var_slots);
+  assert(!memcmp(regs,regs2,sizeof regs) && !memcmp(slots,slots2,sizeof slots));
+  assert(!memcmp(before,facts.bits,sizeof before));
+  x64_wide_slot_facts_dispose(&facts); assert(!facts.bits && !facts.depths);
+  /* An inadmissible slot access cannot publish a stale/partial proof. */
+  v[4].aux=1; regs[64]=-1; slots[64]=0; a.var_slots=1;
+  assert(x64_share_var_holes_wide(&f,&a,&facts)==0 && !facts.bits && !facts.depths);
+}
+
 static int is_div(AirOp op) {
   return op == AIR_UMULHI || op == AIR_SDIV || op == AIR_UDIV ||
          op == AIR_SMOD || op == AIR_UMOD;
@@ -417,6 +464,7 @@ int main(void) {
   assert(!check(two_calls, 1).graph_call_splits);
   run_split(two_calls);
   wide_star();
+  wide_slot_reuse();
   puts("x64 graph allocator: interference, coalescing and call splitting verified");
   return 0;
 }
