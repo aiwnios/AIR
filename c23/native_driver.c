@@ -1530,7 +1530,7 @@ static void help(void) {
          "  --[no-]air-tail-handler-homes       Prove scalar homes in optimized debug tail handlers (-O3)\n"
          "  --[no-]air-tail-word-forward        Forward unsigned byte slices of private words in tail handlers (-O3)\n"
          "  --[no-]air-tail-once-blocks         Flatten safe literal do/while(0) in mandatory tail handlers (-O3)\n"
-         "  --[no-]air-large-dispatch-leaves     Inline small private record leaves in large x64 dispatches (-O3)\n"
+         "  --[no-]air-large-dispatch-leaves     Inline small private leaves and conditional record helpers in large x64 dispatches (-O3)\n"
          "  --[no-]air-inline-constant-dispatch     Inline private constant switches (aggressive default)\n"
          "  --[no-]air-dominated-facts              Reuse guarded values in small x64 AOT leaves (opt-in)\n"
          "  --air-x64-icache-align=N / --air-x64-icache-pad=N  Tune active x64 I-cache layout (default 64/0)\n"

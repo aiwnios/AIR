@@ -120,7 +120,7 @@ typedef struct PlacementMark {
 } PlacementMark;
 struct RawPhase;
 typedef struct {CirId value;uint8_t shift;} DispatchWord;
-typedef struct {unsigned value;uint8_t width;} RegwordLocal;
+typedef struct {unsigned value;CirId root;uint8_t width;} RegwordLocal;
 typedef struct FrameAsmRef {struct FrameAsmRef *next;unsigned raw_index;const char *symbol;int64_t offset;} FrameAsmRef;
 typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
@@ -1010,6 +1010,12 @@ static unsigned lower_vector(Fn *s,const CirInst *i){
   return UINT_MAX;
 }
 
+static CirId regword_root(const RegwordLocal *locals,CirId id){
+  return locals[id].root?locals[id].root:id;
+}
+static RegwordLocal *regword(Fn *s,CirId id){
+  return s->regword_local+regword_root(s->regword_local,id);
+}
 static unsigned lower(Fn *s,const CirInst *i) {
   if(s->tail_source){
     if(i->op==CIR_STORE&&s->tail_no_store[i->a])return 0;
@@ -1038,7 +1044,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
     }
   }
   if(s->regword_local){
-    RegwordLocal *a=s->regword_local+i->a,*b=s->regword_local+i->b;
+    if(i->id&&s->regword_local[i->id].root)return 0;
+    RegwordLocal *a=regword(s,i->a),*b=regword(s,i->b);
     if(i->op==CIR_LOCAL&&s->regword_local[i->id].width)return 0;
     if(i->op==CIR_COPY&&(a->width||b->width)){
       unsigned v=b->width?b->value:s->dispatch_raw_call&&s->dispatch_raw_call[i->b]?
@@ -1470,12 +1477,13 @@ static unsigned lower(Fn *s,const CirInst *i) {
     unsigned *args=nargs>16?fe_alloc(nargs*sizeof *args):args_buf;
     CirType *types=nargs>16?fe_alloc(nargs*sizeof *types):types_buf;
     for(size_t n=0;n<nargs;n++){
-      args[n]=s->regword_local&&s->regword_local[cargs[n]].width?s->regword_local[cargs[n]].value:get(s,cargs[n]);
+      const RegwordLocal *local=s->regword_local?regword(s,cargs[n]):NULL;
+      args[n]=local&&local->width?local->value:get(s,cargs[n]);
       types[n]=ctypes?ctypes[n]:s->values[cargs[n]].type;
     }
     bool raw_return=s->dispatch_raw_call&&s->dispatch_raw_call[i->id],raw_args=false;
     for(size_t n=0;n<nargs;n++)if((s->dispatch_raw_call&&s->dispatch_raw_call[cargs[n]])||
-                                 (s->regword_local&&s->regword_local[cargs[n]].width)){
+                                 (s->regword_local&&regword(s,cargs[n])->width)){
       unsigned bytes=types[n].size;
       types[n]=(CirType){.kind=CIR_INT,.flags=CIR_UNSIGNED,.size=bytes,.bits=8*bytes,.align=bytes};
       raw_args=true;
@@ -1848,7 +1856,8 @@ static void prepare(Fn *s) {
         if(!s->cold_blocks)s->cold_blocks=fe_alloc(c->len+1);
         s->cold_blocks[j+1]=1;
       }
-      if(large_frame&&(i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||
+      if((large_frame||(s->debug&&s->scalar_abi_carriers))&&
+         (i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||
           i->op==CIR_VLA_ALLOC||i->op==CIR_ALLOCA||(i->op==CIR_LABEL_MARK&&k)))
         s->rematerialize_frame=false;
       /* Physical frame introspection exposes addresses not expressed in CIR. */
@@ -2548,8 +2557,8 @@ static void translate(Fn *s) {
         put_vec(s,AIR_V128_STORE,c->result.size,dst,sv,0,0);
         out->result=dst;
       }else{
-        bool local_record=term_value&&s->regword_local&&s->regword_local[term_value].width;
-        out->result=local_record?s->regword_local[term_value].value:
+        bool local_record=term_value&&s->regword_local&&regword(s,term_value)->width;
+        out->result=local_record?regword(s,term_value)->value:
           term_value&&!empty_abi(c->result)?get(s,term_value):rawimm(s,0);
         /* The caller receives the low object bytes in RAX, not the
            address of our temporary. Load exactly the declared width at
@@ -4155,7 +4164,13 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.indirect_mem2reg=options->indirect_mem2reg;
       s.indirect_ssa=options->indirect_ssa&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&
         !options->debug_input&&!options->async_unwind&&!s.src->noipa;
-      s.rematerialize_frame=s.forward_local_stores&&(!options->debug_input||debug_tail)&&
+      /* Native line tables do not pin addresses in registers. Recreate
+         fixed entry addresses at each use block under the same SysV policy
+         as scalar homes. prepare() still rejects frame observers, opaque
+         control and dynamic storage. */
+      bool debug_frame=s.scalar_abi_carriers&&!s.src->ms_abi&&!m->lto&&!s.placement&&
+        options->schedule!=CIR_SCHEDULE_FAST;
+      s.rematerialize_frame=s.forward_local_stores&&(!options->debug_input||debug_tail||debug_frame)&&
         !options->async_unwind&&!s.src->variadic&&!s.src->has_alloca&&!s.src->noipa;
       s.prefer_c_fallthrough=options->prefer_c_fallthrough&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       if(options->fn_align_log2)s.fn_align=options->fn_align_log2-1;
@@ -5075,9 +5090,10 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
       changed|=cir_specialize_module(m,&touched);
       *touched_out=touched;
     }
-    changed|=cir_inline_module(m,touched,options->large_dispatch_leaves);
     const AirFeatures *sroa=options->features_valid&&options->target==CIR_TARGET_X86_64&&!m->lto
       ? &options->features : NULL;
+    changed|=cir_inline_module(m,touched,options->large_dispatch_leaves,
+      options->schedule!=CIR_SCHEDULE_FAST&&air_features_test(sroa,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES));
     changed|=cir_sroa_module(m,touched,
       air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_COPY_OUT),
       air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_SNAPSHOT),

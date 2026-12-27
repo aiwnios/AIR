@@ -41,12 +41,16 @@ with tempfile.TemporaryDirectory() as t:
             # The bounded budget permits at most 768 sites; it is not blanket inline.
             assert (0<count<n) if enabled else (count==n), (defs,opt,count)
             assert '<fenced>' in asm and '<external>' in asm,(defs,opt)
-    # Straight-line scalar accessors and private aggregate constructors get
-    # the same bounds; neither case may split CFG or defeat noinline.
-    for helper,result in (
-        ("static U tested(U x){return ((x*37)^(x>>3))+47;}","tested(w.bits)"),
+    # Conditional record helpers have a separate, smaller splice budget.
+    # Exercise a guarded call and a two-return record across the split.
+    for helper,result,limit in (
+        ("static U tested(U x){return ((x*37)^(x>>3))+47;}","tested(w.bits)",768),
         ("static Word tested(U x){Word tmp={0}; unsigned t=(unsigned)(x>>13)&127;"
-         "tmp.bits=(x<<3)|t; return tmp;}","tested(w.bits).bits"),
+         "tmp.bits=(x<<3)|t; return tmp;}","tested(w.bits).bits",768),
+        ("static Word tested(Word w){if(w.bits&1)w.bits=external(w);return w;}",
+         "tested(w).bits+w.bits",96),
+        ("static Word tested(U x){Word a={x+1},b={x^23};if(x&2)return a;return b;}",
+         "tested(w.bits).bits",96),
     ):
         arm=unit.replace("U run(unsigned i,U x){",helper+"\nU run(unsigned i,U x){")
         arm=arm.replace("return take(w)+","return ("+result+")+");(d/'arm.c').write_text(arm)
@@ -58,5 +62,5 @@ with tempfile.TemporaryDirectory() as t:
                 cmd(host,'arm.o','driver.c','-o','app',cwd=d);assert cmd('./app',cwd=d)==expected
                 asm=cmd('objdump','-d','--no-show-raw-insn','--disassemble=run','app',cwd=d)
                 counts.append(len(re.findall(r'\b(?:call|jmp)\s+\w+ <tested>',asm)))
-            assert 0<counts[0]-counts[1]<=768 and counts[1]>0,(defs,counts)
-print("large dispatch: bounded scalar/aggregate leaves, veto, switch/computed goto and values passed")
+            assert 0<counts[0]-counts[1]<=limit and counts[1]>0,(defs,counts)
+print("large dispatch: bounded leaves and conditional helpers, veto, switch/computed goto and values passed")

@@ -68,11 +68,11 @@ static void plan_dispatch_raw_returns(Fn *s){
 }
 
 /* Block-local by-value C objects are stable SSA snapshots, not addresses.
- * Prove every residual use of the exact entry allocation: no pointer
- * derivation, capture, volatile/partial write, or inter-block lifetime.
+ * Check every use of the entry allocation and its zero-offset aliases.
+ * Reject capture, volatile/partial writes, and inter-block lifetimes.
  * The first access must define the whole word; preserve 1/2/4/8-byte
  * external copy reads and stores at their original sequence points. */
-typedef struct {unsigned block;uint8_t width,defined,read,bad,record;} RegwordUse;
+typedef struct {unsigned block;uint8_t width,defined,read,bad,record,zero;} RegwordUse;
 static void regword_note(RegwordUse *p,unsigned b,int valid,int write,int record){
   if(!p->width||p->bad)return;
   if(!valid||(p->block&&p->block!=b+1)||(!write&&!p->defined)){p->bad=1;return;}
@@ -91,9 +91,21 @@ static void plan_regword_locals(Fn *s){
     if(i->id!=s->return_local&&!v->virtual_local&&!v->entry_writer&&!v->block_value&&
        (!s->dispatch_word||!s->dispatch_word[i->id].value))u[i->id].width=i->imm;
   }
+  /* A first-field address and the aggregate retag of an inline return
+     slot name the same bytes. Collect these before checking uses, since
+     blocks need not appear in dominance order. Only follow direct roots. */
   for(unsigned b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
     const CirInst *i=f->blocks[b].inst+k;
-    RegwordUse *a=u+i->a,*v=u+i->b;
+    if(i->op==CIR_CONST&&i->type.kind==CIR_INT&&!i->imm&&!i->hi)u[i->id].zero=1;
+    if(!i->id||!u[i->a].width)continue;
+    if((i->op==CIR_PTRADD&&u[i->b].zero&&i->type.kind==CIR_PTR&&!i->type.flags)||
+       (i->op==CIR_CAST&&dispatch_integer_aggregate(i->type)&&i->type.size==u[i->a].width))
+      out[i->id].root=i->a;
+  }
+  for(unsigned b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
+    const CirInst *i=f->blocks[b].inst+k;
+    if(i->id&&out[i->id].root)continue;
+    RegwordUse *a=u+regword_root(out,i->a),*v=u+regword_root(out,i->b);
     /* A self-copy still observes the preexisting source state. */
     if(v->width)regword_note(v,b,!i->id&&i->op==CIR_COPY&&dispatch_integer_aggregate(i->type)&&
                                i->type.size==v->width,0,1);
@@ -110,11 +122,11 @@ static void plan_regword_locals(Fn *s){
         regword_note(a,b,s->scalar_record_result&&a->width==f->result.size,0,1);
       else a->bad=1;
     }
-    if(i->op==CIR_SELECT)u[i->yes].bad=1;
+    if(i->op==CIR_SELECT)u[regword_root(out,i->yes)].bad=1;
     AbiBank bank={.gp=bymemory(i->type)&&!air_x87_result_slots(i->type.abi)};
     const CirType *types=cir_arg_types(i);
     for(size_t n=0;n<cir_nargs(i);n++){
-      unsigned arg=cir_arg(i,n);
+      CirId arg=regword_root(out,cir_arg(i,n));
       unsigned abi=i->op==CIR_CALL&&types?alloc_regabi(&bank,types[n]):0;
       if(u[arg].width)regword_note(&u[arg],b,i->op==CIR_CALL&&!cir_ms_abi(i)&&!cir_variadic(i)&&
         !cir_returns_twice(i)&&!(i->call_flags&(CIR_CALL_NO_PROTOTYPE|CIR_CALL_PRESERVE_NONE|CIR_CALL_MUSTTAIL))&&types&&abi==AIR_ABI_INTEGER&&
@@ -124,6 +136,10 @@ static void plan_regword_locals(Fn *s){
   for(CirId id=1;id<f->next_id;id++)if(u[id].width&&u[id].read&&u[id].record&&!u[id].bad){
     Value *v=&s->values[id];v->fixed_frame=v->exported=false;v->private_bytes=0;
     out[id].width=u[id].width;++s->raw_locals;
+  }
+  for(CirId id=1;id<f->next_id;id++)if(out[id].root){
+    if(out[out[id].root].width)s->values[id].exported=false;
+    else out[id].root=0;
   }
   if(s->raw_locals){s->regword_local=out;out=NULL;}
 done:
