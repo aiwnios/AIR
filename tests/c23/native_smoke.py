@@ -1567,6 +1567,10 @@ int main(void) {
         for opt in ("-O0", "-O2"):
             run(cc, "-std=c17", "-pedantic-errors", opt, bitfield_result, "-o", "bitfield-result")
             run(str(root / "bitfield-result"))
+        packed_result = str(Path(__file__).with_name("frontend") / "packed_bitfield_assignment.c")
+        for opt in ("-O0", "-O2"):
+            run(cc, "-std=gnu2x", opt, packed_result, "-o", "packed-assignment")
+            run(str(root / "packed-assignment"))
         unnamed_consumer = str(Path(__file__).with_name("frontend") / "unnamed_bitfield_consumer.c")
         unnamed_producer = str(Path(__file__).with_name("frontend") / "unnamed_bitfield_producer.c")
         for consumer, producer in ((cc, "gcc"), ("gcc", cc)):

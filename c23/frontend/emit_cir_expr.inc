@@ -190,10 +190,12 @@ static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
       CV src=ccast(c,u,cbinary(c,X_SHR,u,raw,ccarrier_bits(c,u,128-off,0,l),l),&byte,l);
       CV b=cbinary(c,X_AND,&byte,src,cint(c,&byte,em,l),l);
       cfield_store_byte(c,&byte,q,b,em,l);
-      truncated=cbinary(c,X_OR,u,truncated,
-        cbinary(c,X_SHL,u,ccast(c,&byte,src,u,l),ccarrier_bits(c,u,128-off,0,l),l),l);
-    }
-    if(off)truncated=cbinary(c,X_SHR,u,truncated,ccarrier_bits(c,u,off,0,l),l);
+      /* The shifted carrier alone lost the spilled high bits. Return the
+         original scalar reduced to field width, not the two storage pieces
+         recombined before unshifting. Never reread a volatile field. */
+      cwidth_mask(w,&mlo,&mhi);
+      truncated=w==u->bits?raw:cbinary(c,X_AND,u,raw,ccarrier_bits(c,u,mlo,mhi,l),l);
+    }else if(off)truncated=cbinary(c,X_SHR,u,truncated,ccarrier_bits(c,u,off,0,l),l);
     return cfield_value(c,u,truncated,lhs);
   }
   unsigned tag=ctbaa_access(c,lhs);
