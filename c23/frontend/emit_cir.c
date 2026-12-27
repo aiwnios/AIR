@@ -62,7 +62,7 @@ typedef struct {
   const CInlineReturn *inline_return;
   const CInlineActive *inline_active;
   CCallbacks *callbacks;
-  unsigned inline_budget,dispatch_cost;
+  unsigned inline_budget,dispatch_cost,inline_leaf_cost;
   CAsmLink *crossasm;CV cross_home[16];bool cross_named;
   unsigned unroll_budget,unroll_max_trip,peel_budget,trace_budget;
   CV frame,parent_frame;

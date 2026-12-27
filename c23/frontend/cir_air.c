@@ -1674,6 +1674,13 @@ static void vector_local_use(Fn *s,const CirInst *i,CirId *root){
 static void prepare(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;
   bool private_frame_only=false,large_switch=false;
+  /* Beyond the small CFG limit, exporting each entry address can cost
+     a stack slot and a pointer reload per block. Even with debug lines,
+     the offset of a fixed object is independent of its contents. */
+  const bool large_frame=c->len>AIR_CFG_MAX_BLOCKS&&s->target==CIR_TARGET_X86_64&&
+    !s->llvm_module&&!c->ms_abi&&s->forward_local_stores&&!f->x64_cfi&&
+    !c->gnu_setjmp&&!c->variadic&&!c->has_alloca&&!c->noipa;
+  if(large_frame)s->rematerialize_frame=true;
   unsigned label_blocks=0;
   bool indirect_dispatch=false,lowbits_may_cycle=false;
   const bool guard_lowbits=s->lowbits_operands&&
@@ -1731,7 +1738,8 @@ static void prepare(Fn *s) {
       if(i->id){
         Value *v=&s->values[i->id];
         *v=(Value){.type=i->type,.block=(unsigned)j+1};
-        v->fixed_frame=s->rematerialize_frame&&!j&&i->op==CIR_LOCAL&&i->hi<=8&&i->imm<=8;
+        v->fixed_frame=s->rematerialize_frame&&!j&&i->op==CIR_LOCAL&&i->hi<=8&&
+                       (large_frame||i->imm<=8);
         if(i->op==CIR_LOCAL&&(!(i->subop&CIR_LOCAL_NO_ESCAPE)||i->hi>8))
           all_locals_no_escape=false;
         if(s->forward_local_stores&&i->op==CIR_LOCAL&&
@@ -1763,6 +1771,9 @@ static void prepare(Fn *s) {
         if(!s->cold_blocks)s->cold_blocks=fe_alloc(c->len+1);
         s->cold_blocks[j+1]=1;
       }
+      if(large_frame&&(i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||
+          i->op==CIR_VLA_ALLOC||i->op==CIR_ALLOCA||(i->op==CIR_LABEL_MARK&&k)))
+        s->rematerialize_frame=false;
       /* Physical frame introspection exposes addresses not expressed in CIR. */
       if(i->op==CIR_FRAME_ADDRESS){s->forward_local_stores=false;all_locals_no_escape=false;}
       if(cir_returns_twice(i)||cir_opaque_memory_barrier(i)||i->op==CIR_FRAME_ADDRESS||
@@ -1890,7 +1901,8 @@ static void prepare(Fn *s) {
   for(unsigned n=1;n<c->next_id;n++){
     Value *v=&s->values[n];
     if(!s->rematerialize_frame||!v->exported||v->virtual_local||v->entry_writer||
-       (private_frame_only&&!v->private_bytes))v->fixed_frame=false;
+       n==s->return_local||(private_frame_only&&!large_frame&&!v->private_bytes))
+      v->fixed_frame=false;
     if(v->fixed_frame){
       v->exported=false;
       if(v->private_bytes&&v->entry_pointer&&!v->reject_pointer){

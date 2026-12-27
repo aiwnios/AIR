@@ -705,8 +705,16 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
    * specialized always_inline templates fold most of their body away. */
   if(forced&&cost<=48)cost=0;
   else if(spec&&cost>256)cost=256;
-  if(cost>c->inline_budget)return false;
-  c->inline_budget-=cost;
+  if(cost<=c->inline_budget)c->inline_budget-=cost;
+  else {
+    /* A large caller can exhaust its budget before reaching most of
+       its small accessors. Reserve bounded space for explicitly inline
+       leaves only. The tiny-body check excludes loops and nested calls. */
+    unsigned leaf=24;
+    if(!hinted||!ordinary||cost>24||cost>16384-c->inline_leaf_cost||
+       !cinline_cfg_body(body,fn,&leaf,true,true,false))return false;
+    c->inline_leaf_cost+=cost;
+  }
   if(body&&body->kind==S_RETURN&&!body->next){p->ret=body;p->structured=false;}
   return true;
 }
