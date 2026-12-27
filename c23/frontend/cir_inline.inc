@@ -19,6 +19,7 @@ enum {
   CIR_INLINE_LEAF_CALLER_BLOCKS = 1024,
   CIR_INLINE_MAX_MULTI_PER_CALLER = 20,
   CIR_INLINE_MAX_TOTAL_PER_CALLER = 64,
+  CIR_INLINE_MAX_STRAIGHT_AGG_SITES = 128,
   CIR_INLINE_MAX_LEAF_PER_CALLER = 2048,
 };
 
@@ -149,7 +150,8 @@ static void cir_inline_screen(const CirFn *f, CirInlineInfo *out) {
         if (!(home[v] || homeptr[v])) continue;
         if (!o && (i->op == CIR_LOAD || i->op == CIR_STORE)) continue;
         if (i->op == CIR_COPY) continue;
-        if (i->op == CIR_RETURN && home[v] && f->result.kind == CIR_AGG) continue;
+        if (i->op == CIR_RETURN && (home[v] || fresh_vec[v]) &&
+            f->result.kind == CIR_AGG) continue;
         if (i->op == CIR_VECTOR_CMP || i->op == CIR_VECTOR_MOVEMASK ||
             i->op == CIR_VECTOR_SHR_BYTES || i->op == CIR_VECTOR_BITWISE ||
             i->op == CIR_VECTOR_MOVNTDQ || i->op == CIR_VECTOR_LANE ||
@@ -158,18 +160,24 @@ static void cir_inline_screen(const CirFn *f, CirInlineInfo *out) {
         return;
       }
       if (i->op == CIR_STORE && (home[i->b] || homeptr[i->b])) return;
-      if (i->op == CIR_RETURN && homeptr[i->a]) return;
+      if (i->op == CIR_RETURN && homeptr[i->a] && !fresh_vec[i->a]) return;
       if (i->op == CIR_RETURN && home[i->a] && f->result.kind != CIR_AGG) return;
       if ((i->op == CIR_STORE || i->op == CIR_COPY ||
            (i->op == CIR_VECTOR_MEM && i->b)) &&
           !(home[i->a] || homeptr[i->a]))
         has_ext_write = true;
       if (i->op == CIR_VECTOR_MOVNTDQ) has_ext_write = true;
+      /* A vector literal is an identity cast of its own complete local.
+       * Keep field addresses and borrowed parameter homes ineligible. */
+      bool literal = i->op == CIR_CAST && home[i->a] && !alias_root[i->a] &&
+          local_size[i->a] == i->type.size &&
+          (i->type.abi == AIR_ABI_AVX256 || i->type.abi == AIR_ABI_SSE128);
       if (i->id && (i->op == CIR_VECTOR_LANE || i->op == CIR_VECTOR_SPLAT ||
                     i->op == CIR_VECTOR_BLENDV ||
                     (i->op == CIR_VECTOR_MEM && !i->b) ||
                     (i->op == CIR_CAST && i->type.kind == CIR_AGG &&
-                     fresh_vec[i->a] && i->type.size == f->result.size)))
+                     i->type.size == f->result.size &&
+                     (fresh_vec[i->a] || literal))))
         fresh_vec[i->id] = true;
 
       /* Recognize entry read-only aggregate param copy:
@@ -463,8 +471,8 @@ static bool cir_inline_one(CirFn *to, size_t bidx, size_t pos,
   const bool is_void = (from->result.kind == CIR_VOID);
   const bool need_agg_ret_home = (ci->agg_result && !ci->direct_ret_local);
 
-  /* Fast path: single-block leaf spliced directly in-place (zero CFG split). */
-  if (ci->single_block_leaf) {
+  /* Any cost-approved straight-line body can keep its caller block intact. */
+  if (from->len == 1 && ci->nreturns == 1) {
     CirId ret_home = 0;
     if (need_agg_ret_home) {
       ret_home = to->next_id++;
@@ -476,7 +484,7 @@ static bool cir_inline_one(CirFn *to, size_t bidx, size_t pos,
       };
     }
     const CirBlock *src = &from->blocks[0];
-    CirInst body[CIR_INLINE_LEAF_INSTS + CIR_INLINE_MAX_PARAMS + 4];
+    CirInst body[CIR_INLINE_MAX_INSTS + CIR_INLINE_MAX_PARAMS + 4];
     size_t nb = 0;
     for (size_t c = 0; c < nparam_copies; c++) body[nb++] = param_copies[c];
     for (size_t n = 0; n < src->len; n++) {
@@ -722,9 +730,14 @@ static bool cir_inline_module(CirModule *m, bool *touched) {
           }
           if (!cir_inline_site_ok(caller, inst, ci)) { pos++; continue; }
           if (!ci->single_block_leaf) {
+            /* Leaf expansions count toward the site limit. Give aggregate
+             * splices that add no CFG edges more room after those leaves.
+             * Keep the instruction, growth and non-leaf limits unchanged. */
+            unsigned sites = ci->aggregate && ci->fn->len == 1
+                ? CIR_INLINE_MAX_STRAIGHT_AGG_SITES : CIR_INLINE_MAX_TOTAL_PER_CALLER;
             if (!allow_multi ||
                 nmulti >= CIR_INLINE_MAX_MULTI_PER_CALLER ||
-                nmulti + nleaf >= CIR_INLINE_MAX_TOTAL_PER_CALLER ||
+                nmulti + nleaf >= sites ||
                 growth + ci->total_insts > CIR_INLINE_MAX_CALLER_GROWTH ||
                 caller_insts + ci->total_insts > CIR_INLINE_MAX_CALLER_INSTS ||
                 caller->len + ci->fn->len + 1 > CIR_INLINE_MAX_CALLER_BLOCKS) {
@@ -753,7 +766,7 @@ static bool cir_inline_module(CirModule *m, bool *touched) {
           fn_changed = true;
           pass_changed = true;
           /* On multi-block split, block b ended at pos; advance to next block. */
-          if (!ci->single_block_leaf) break;
+          if (ci->fn->len != 1 || ci->nreturns != 1) break;
           pos = next_pos;
         }
       }
