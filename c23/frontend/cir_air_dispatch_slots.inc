@@ -186,4 +186,3 @@ static void plan_hot_dispatch_homes(Fn *s) {
 done:
   free(first);free(seen);free(q);free(a);
 }
-
