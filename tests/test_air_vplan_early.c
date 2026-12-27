@@ -84,4 +84,34 @@ static void check_negative(void) {
   AirVpEarlyStats st=air_vp_early_canonicalize(&f);
   assert(!st.branches&&v[2].op==AIR_UDIV&&b[3].exit==AIR_TRAP);
 }
-int main(void){check_dominance();check_negative();return 0;}
+/* Folding a constant check can remove a diagnostic call. Its descriptor
+   survives, and two live calls can refer to the same argument row. */
+static void check_call_compaction(void) {
+  AirValue v[]={
+    {.op=AIR_IMM,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=99},
+    {.op=AIR_CALL,.type=AIR_U64,.aux=0},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=42},
+    {.op=AIR_CALL,.type=AIR_U64,.aux=1},
+    {.op=AIR_CALL,.type=AIR_U64,.aux=2},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=7},
+    {.op=AIR_CALL,.type=AIR_U64,.aux=3}
+  };
+  AirBlock b[]={{.start=0,.end=1,.exit=AIR_JNZ,.result=0,.target=2},
+                {.start=1,.end=3,.exit=AIR_RET,.result=2},
+                {.start=3,.end=6,.exit=AIR_RET,.result=5},
+                {.start=6,.end=8,.exit=AIR_RET,.result=7}};
+  AirCall calls[]={{.is_short=1,.nargs=1},
+                   {.is_short=1,.nargs=1,.arg_start=1},
+                   {.is_short=1,.nargs=1,.arg_start=1},
+                   {.is_short=1,.nargs=1,.arg_start=2,.has_vargc_val=1,.vargc_val=6}};
+  AirCallArg args[]={{.val=1},{.val=3},{.val=6}};
+  AirFunction f={.v=v,.nv=8,.block=b,.nb=4,.calls=calls,.ncalls=4,
+                 .call_args=args,.ncall_args=3,.loop_vectorize=1};
+  assert(air_valid(&f));
+  AirVpEarlyStats st=air_vp_early_canonicalize(&f);
+  assert(st.branches==1&&st.blocks_removed>=2&&air_valid(&f));
+  assert(f.nv==4&&args[1].val==1&&v[args[1].val].imm==42);
+  assert(args[2].val<f.nv&&calls[3].vargc_val<f.nv);
+}
+int main(void){check_dominance();check_negative();check_call_compaction();return 0;}

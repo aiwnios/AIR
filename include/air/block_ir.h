@@ -1617,14 +1617,20 @@ static unsigned air_compact_blocks(AirFunction *f, AirAllocation *alloc,
   if (keep == old_nb) return 0;
 
   unsigned bmap[AIR_UNREACH_CAP], newnb = 0;
-  for (unsigned k = 0; k < old_nb; k++)
+  int has_values = 0;
+  for (unsigned k = 0; k < old_nb; k++) {
     bmap[k] = (reach[k >> 6] & (UINT64_C(1) << (k & 63))) ? newnb++ : UINT32_MAX;
+    if (bmap[k] != UINT32_MAX && f->block[k].start != f->block[k].end) has_values = 1;
+  }
+  /* Even unused call descriptors must name valid values. If only empty
+     blocks survive there is no value to stand in for a removed operand. */
+  if (!has_values && f->ncalls) return 0;
   while (merged) {
     unsigned k = (unsigned)__builtin_ctzll(merged);
     bmap[k] = bmap[stack[k]];
     merged &= merged - 1;
   }
-  unsigned *vmap = malloc((f->nv ? f->nv : 1) * sizeof *vmap);
+  unsigned *vmap = calloc(f->nv ? f->nv : 1, sizeof *vmap);
   if (!vmap) return 0;
   unsigned w = 0;
   newnb = 0;
@@ -1639,13 +1645,7 @@ static unsigned air_compact_blocks(AirFunction *f, AirAllocation *alloc,
       if (n >= 2) v.b = vmap[v.b];
       if (n == 3) v.c = vmap[v.c];
       if (v.op == AIR_LADDR) v.aux = (int)bmap[(unsigned)v.aux];
-      if (v.op == AIR_CALL) {
-        AirCall *c = &f->calls[v.aux];
-        if (!c->is_short) v.a = vmap[v.a];
-        if (c->has_vargc_val) c->vargc_val = vmap[c->vargc_val];
-        for (unsigned j = 0; j < c->nargs; j++)
-          f->call_args[c->arg_start + j].val = vmap[f->call_args[c->arg_start + j].val];
-      }
+      if (v.op == AIR_CALL && !f->calls[v.aux].is_short) v.a = vmap[v.a];
       vmap[i] = w;
       f->v[w++] = v;
     }
@@ -1659,6 +1659,14 @@ static unsigned air_compact_blocks(AirFunction *f, AirAllocation *alloc,
     }
     f->block[newnb++] = nbk;
   }
+  /* Remap each physical argument once, including shared rows and calls
+     removed with their block. Only dead operands can use the zero fallback. */
+  for (unsigned j = 0; j < f->ncall_args; j++)
+    if (f->call_args[j].val < f->nv)
+      f->call_args[j].val = vmap[f->call_args[j].val];
+  for (unsigned j = 0; j < f->ncalls; j++)
+    if (f->calls[j].has_vargc_val)
+      f->calls[j].vargc_val = vmap[f->calls[j].vargc_val];
   for (unsigned j = 0; j < f->nswitches; j++) {
     unsigned *t = &f->switches[j].default_block;
     *t = *t < old_nb && bmap[*t] != UINT32_MAX ? bmap[*t] : 0;
