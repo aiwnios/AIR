@@ -91,3 +91,41 @@ with tempfile.TemporaryDirectory() as tmp:
         run("cc", "-O2", "main.c", "unit.o", "-o", "app")
         assert run("./app") == expected
     assert obj("-O1") == obj("-O1", on)
+
+    # More than 1,024 blocks. The escaped object must remain in memory
+    # while the private accumulator can survive calls in an AirVar.
+    arms = "\n".join(
+        f"case {i}: x = (x ^ {i*3+1}u) + {i+7}u; break;" for i in range(1100)
+    )
+    wide = """
+extern void touch(unsigned *);
+unsigned wide(unsigned seed) {
+    unsigned x = seed, exposed = seed + 1;
+    for (unsigned j = 0; j < 3; ++j) {
+        touch(&exposed);
+        switch (seed + j) {
+""" + arms + """
+        default: x ^= exposed;
+        }
+    }
+    return x + exposed;
+}
+"""
+    (root / "wide.c").write_text(wide)
+    (root / "driver.c").write_text("""
+#include <stdio.h>
+unsigned wide(unsigned);
+void touch(unsigned *x) { *x = *x * 33u + 17u; }
+int main(void) {
+    unsigned h = 0;
+    for (unsigned i = 0; i <= 1100; ++i) h = h * 33u + wide(i);
+    printf("%u\\n", h);
+}
+""")
+    run("cc", "-O2", "driver.c", "wide.c", "-o", "oracle")
+    run(cc, "-O3-aggressive", "-S", "-fverbose-asm", "wide.c", "-o", "wide.s")
+    text = (root / "wide.s").read_text()
+    assert re.search(r"AIR scoped C mem2reg wide: locals=[1-9]", text)
+    run(cc, "-O3-aggressive", "-c", "wide.c", "-o", "wide.o")
+    run("cc", "-O2", "driver.c", "wide.o", "-o", "app")
+    assert run("./app") == run("./oracle")

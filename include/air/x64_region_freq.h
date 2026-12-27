@@ -117,6 +117,39 @@ static inline float x64_region_edge_freq(const AirFunction *f, const AirFlow *g,
   return ef > (1.0f / 64.0f) ? ef : (1.0f / 64.0f);
 }
 
+/* Depth-only clients need neither branch probabilities nor edge frequencies.
+ * Count each dominating header once even when several cases are latches. */
+static inline void x64_region_depths(AirFlow *g, uint8_t *depth) {
+  unsigned n = g->n, edges = g->off[n];
+  memset(depth, 0, n);
+  unsigned loop_budget = 8u * (n + edges + 16u);
+  for (unsigned h = 0; h < n && loop_budget; ++h) {
+    if (!g->cyclic[h]) continue;
+    unsigned e = g->roff[h];
+    while (e < g->roff[h + 1] && !air_flow_dominates(g, h, g->from[e])) ++e;
+    if (e == g->roff[h + 1]) continue;
+    unsigned count = 0;
+    AirBlockId pre = AIR_FLOW_NONE;
+    if (air_flow_loop(g, h, &loop_budget, &count, &pre)) {
+      for (unsigned k = 0; k < count; ++k) {
+        unsigned m = g->queue[k];
+        if (depth[m] < 6u) depth[m]++;
+      }
+    }
+  }
+  /* Irreducible cyclic components without a dominating header still get depth >= 1. */
+  for (unsigned b = 0; b < n; ++b)
+    if (g->reachable[b] && g->cyclic[b] && depth[b] == 0)
+      depth[b] = 1;
+}
+
+static inline uint32_t x64_home_weight(const AirFunction *f, unsigned k,
+                                       const uint8_t *depth) {
+  if (f->block_counts) return f->block_counts[k];
+  unsigned d = depth ? depth[k] : 0;
+  return 1u << (3u * (d > 4 ? 4 : d));
+}
+
 /* Build frequency & barrier metadata on an already-indexed AirFlow.
  * Works for both PGO-annotated and static functions. Bounded O(V + E). */
 static inline int x64_region_freq_build(const AirFunction *f, AirFlow *g, X64RegionFreq *rf) {
@@ -176,22 +209,7 @@ static inline int x64_region_freq_build(const AirFunction *f, AirFlow *g, X64Reg
       }
     }
   }
-  unsigned loop_budget = 8u * (n + edges + 16u);
-  for (unsigned h = 0; h < n && loop_budget; ++h) {
-    if (!rf->header[h]) continue;
-    unsigned count = 0;
-    AirBlockId pre = AIR_FLOW_NONE;
-    if (air_flow_loop(g, h, &loop_budget, &count, &pre)) {
-      for (unsigned k = 0; k < count; ++k) {
-        unsigned m = g->queue[k];
-        if (rf->depth[m] < 6u) rf->depth[m]++;
-      }
-    }
-  }
-  /* Irreducible cyclic components without a dominating header still get depth >= 1. */
-  for (unsigned b = 0; b < n; ++b)
-    if (g->reachable[b] && g->cyclic[b] && rf->depth[b] == 0)
-      rf->depth[b] = 1;
+  x64_region_depths(g, rf->depth);
 
   /* 3. Forward topological propagation of loop_freq and global freq. */
   unsigned top = 0;
@@ -263,4 +281,13 @@ static inline int x64_region_flow_build(const AirFunction *f, AirFlow *g) {
     return 1;
   air_flow_free(g);
   return 0;
+}
+
+static inline uint8_t *x64_loop_depths(const AirFunction *f) {
+  AirFlow g;
+  if (!x64_region_flow_build(f, &g)) return NULL;
+  uint8_t *depth = (uint8_t *)malloc(g.n);
+  if (depth) x64_region_depths(&g, depth);
+  air_flow_free(&g);
+  return depth;
 }

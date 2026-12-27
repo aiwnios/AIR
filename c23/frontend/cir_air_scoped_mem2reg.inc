@@ -3,8 +3,8 @@
  * Ordinary call-live values require explicit admission below.
  * Opaque control, debug/unwind and unsupported source ops are filtered before
  * this planner. No mutations to Fn until all allocation/CFG checks succeed. */
-static void plan_scoped_mem2reg(Fn *s) {
-  enum { DISPATCH_CASES=64, HOT_ACCESSES=64, MAX_BLOCKS=1024, MAX_VALUES=65536, MAX_SLOTS=2048, MAX_EDGES=4096,
+static void plan_scoped_mem2reg(Fn *s, bool large_dispatch) {
+  enum { DISPATCH_CASES=64, HOT_ACCESSES=64, MAX_VALUES=65536, MAX_SLOTS=2048,
          MAX_PASSES=64, WORDS=MAX_SLOTS/64 };
   typedef uint64_t Bits[WORDS];
   typedef struct { unsigned from, to, next_out, next_in; } Edge;
@@ -21,7 +21,12 @@ static void plan_scoped_mem2reg(Fn *s) {
     bool crosses_blocks,decl_seen;
   } Slot;
   const CirFn *c=s->src;
-  if(c->len<2||c->len>MAX_BLOCKS||c->next_id>MAX_VALUES)return;
+  /* Large dispatch loops often mix address-taken objects with private
+     scalars. Keep the existing per-object proof and scale only its CFG
+     budget for direct SysV x64 switches. */
+  bool wide=large_dispatch&&c->len>1024;
+  unsigned max_edges=wide?16384:4096;
+  if(c->len<2||c->len>(wide?4096:1024)||c->next_id>MAX_VALUES)return;
   /* Enumerate precisely the same entry-first cohort before acquiring any
      scratch. No private candidate means no planner allocations at all.
      A value ID is <=65535 and the slot budget is <=2048. */
@@ -51,12 +56,12 @@ static void plan_scoped_mem2reg(Fn *s) {
     if(term->op==CIR_BRANCH)n=2;
     else if(term->op==CIR_JUMP)n=1;
     else if(term->op==CIR_SWITCH){
-      if(!term->dispatch||term->dispatch->count>=MAX_EDGES)return;
+      if(!term->dispatch||term->dispatch->count>=max_edges)return;
       n=(unsigned)term->dispatch->count+1;
     }else if(term->op==CIR_INDIRECT_JUMP){
-      if(!s->indirect_mem2reg)return;
+      if(!s->indirect_mem2reg||wide)return;
     }else if(term->op!=CIR_RETURN&&term->op!=CIR_UNREACHABLE&&term->op!=CIR_SOURCE_UNREACHABLE)return;
-    if(n>MAX_EDGES-edge_capacity)return;
+    if(n>max_edges-edge_capacity)return;
     edge_capacity+=n;
   }
   unsigned stride=(count+63)/64;
@@ -76,6 +81,8 @@ static void plan_scoped_mem2reg(Fn *s) {
   SCOPED_REGION(unsigned,queue,c->len);
   SCOPED_REGION(unsigned,wq,c->len);
   SCOPED_REGION(bool,queued,c->len);
+  SCOPED_REGION(unsigned,indirect_src,c->len);
+  SCOPED_REGION(uint8_t,indirect_dst,c->len);
 #undef SCOPED_REGION
   unsigned char *scratch=calloc(1,size);
   if(!scratch)return;
@@ -93,8 +100,8 @@ static void plan_scoped_mem2reg(Fn *s) {
     blocks[b].live=blocks[b].out+stride;
   }
   bool dispatch=false;
-  unsigned indirect_src[MAX_BLOCKS];
-  uint8_t indirect_dst[MAX_BLOCKS]={0};
+  unsigned *indirect_src=(unsigned *)(scratch+indirect_src_off);
+  uint8_t *indirect_dst=scratch+indirect_dst_off;
   unsigned ntargets=0;
   Bits candidates={0},reads={0},inner={0};
   uint64_t *birth=NULL;bool labelled=false;
@@ -124,7 +131,7 @@ static void plan_scoped_mem2reg(Fn *s) {
     if(term->op==CIR_BRANCH)n=2;
     else if(term->op==CIR_JUMP)n=1;
     else if(term->op==CIR_SWITCH){
-      if(!term->dispatch||term->dispatch->count>=MAX_EDGES)goto done;
+      if(!term->dispatch||term->dispatch->count>=max_edges)goto done;
       /* Prefer high fan-out dispatch inside the body. An entry switch
          runs only once per invocation and rarely amortizes extra saves. */
       if(s->dispatch_homes && b && term->dispatch->count>=DISPATCH_CASES)dispatch=true;

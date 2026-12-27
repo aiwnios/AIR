@@ -32,6 +32,12 @@ __attribute__((noinline)) unsigned widths(unsigned a) {
     }
     return 17u;
 }
+unsigned final_pointer(unsigned a) {
+    volatile unsigned *p = a & 1u ? &ext : &g;
+    unsigned before = *p;
+    g = a + 1u;
+    return before ^ *p;
+}
 unsigned escaped(void) {
     unsigned x = 1u;
     opaque(&x);
@@ -72,7 +78,7 @@ def dispatch(name, computed, n):
 src += dispatch("wide",False,21)+dispatch("labels",True,21)+dispatch("narrow",False,9)
 host = r"""
 #include <stdio.h>
-extern unsigned confined(unsigned),widths(unsigned),escaped(void),partial(void),
+extern unsigned final_pointer(unsigned),confined(unsigned),widths(unsigned),escaped(void),partial(void),
                 qualified(void),crossblock(void),table(unsigned),wide(unsigned),labels(unsigned),narrow(unsigned);
 extern unsigned g;extern volatile unsigned ext;
 unsigned ping(unsigned x) { return x * 799u + 17u; }
@@ -82,7 +88,7 @@ int main(void) {
  for(unsigned i=0;i<8192;i++) {
    x=x*1664525u+1013904223u;ext=x;g=x>>2;
    unsigned v=confined(x);v+=widths(x);v+=escaped();v+=partial();
-   v+=qualified();v+=crossblock();v+=table(x);v+=wide(x);v+=labels(x);v+=narrow(x);c=c*7u+v;
+   v+=final_pointer(x);v+=qualified();v+=crossblock();v+=table(x);v+=wide(x);v+=labels(x);v+=narrow(x);c=c*7u+v;
  }
  printf("%u\n",c);
 }
@@ -115,9 +121,12 @@ with tempfile.TemporaryDirectory() as t:
             return {k:int(h) for k,h in re.findall(r"AIR C block provenance (\w+): homes=(\d+)",Path(asm).read_text())}
         defaults=counts();full=counts(ON);off=counts(ON,OFF)
         assert not off and counts(OFF,ON)==full
-        for key in ("wide","labels","narrow","confined"):
+        for key in ("wide","labels","narrow","confined","final_pointer"):
             assert full[key]>0,(key,full)
-            if opt=="-O3" and key in ("wide","labels"):
+            if opt=="-O3" and key=="final_pointer":
+                # Only p qualifies by default. Explicit enable also takes before.
+                assert defaults[key]==1 and full[key]==2,(defaults,full)
+            elif opt=="-O3" and key in ("wide","labels"):
                 assert defaults[key]==full[key],(key,defaults,full)
             else:
                 assert defaults.get(key,0)==0,(key,defaults)

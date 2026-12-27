@@ -990,6 +990,41 @@ static void x64_loop_weights(void) {
   AirAllocation aa = {.last=alast};
   AirFunction af = {.v=v,.nv=4,.block=ac,.nb=ARRAY_SIZE(ac),.nvars=4};
   assert(!x64_loop_slot_weights(&af,&aa,weights));
+  AirSwitch sw = {.count=2,.default_block=3};
+  AirSwitchCase cases[] = {{.key=1,.block=1}, {.key=2,.block=1}};
+  b[2]=(AirBlock)BLOCK(2,3,AIR_SWITCH,2,0);
+  f.switches=&sw; f.nswitches=1;
+  f.switch_cases=cases; f.nswitch_cases=ARRAY_SIZE(cases);
+  assert(x64_loop_slot_weights(&f,&a,weights));
+  assert(weights[1]==8 && weights[2]==8 && weights[3]==1 && weights[5]==1);
+}
+
+/* A loop elsewhere in the function must not disqualify an unrolled
+ * sequence. Test the ranking in isolation before loads can be folded. */
+static void x64_unrolled_frame_weights(void) {
+  AirValue v[11] = {{.op=AIR_ARG,.type=AIR_I64},
+                    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, IMM(1),
+                    {.op=AIR_STORE,.a=1,.b=2,.aux=8}};
+  unsigned last[11];
+  int spill[11];
+  for (unsigned i=0;i<ARRAY_SIZE(v);i++) {
+    if (i>=4) v[i]=(AirValue){.op=AIR_LOAD,.type=AIR_I64,.a=1,.aux=8};
+    last[i]=i+1;
+    spill[i]=i==1 ? AIR_FRAME_FOLDED : -1;
+  }
+  AirBlock b[]={BLOCK(0,1,AIR_JNZ,0,0),BLOCK(1,11,AIR_RET,10,0)};
+  AirFunction f={.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=2,.frame_size=8};
+  AirAllocation a={.last=last,.spill=spill};
+  unsigned weights[X64_FRAME_WORDS]={0};
+  assert(x64_frame_weights(&f,&a,weights)==1 && weights[0]==8);
+  last[4]=0;
+  memset(weights,0,sizeof weights);
+  assert(!x64_frame_weights(&f,&a,weights));
+  last[4]=5;
+  uint32_t counts[]={100,0};
+  f.block_counts=counts;
+  memset(weights,0,sizeof weights);
+  assert(!x64_frame_weights(&f,&a,weights) && !weights[0]);
 }
 
 static uint64_t frame_call_trace;
@@ -1046,6 +1081,15 @@ static void x64_sparse_deep_frame_promotion(unsigned mode) {
   uint8_t abi = 0;
   AirFunction f = {.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=nb,
                    .frame_size=3072,.argc=1,.param_f64=&abi};
+  /* The only backedges are switch cases, including a range. The default
+   * exits when the decremented word reaches zero. */
+  AirSwitch sw = {.count=2,.default_block=3};
+  AirSwitchCase cases[] = {{.key=1,.block=2}, {.key=2,.span=1,.block=2}};
+  if (mode == 3) {
+    b[2] = (AirBlock)BLOCK(7,15,AIR_SWITCH,14,0);
+    f.switches = &sw; f.nswitches = 1;
+    f.switch_cases = cases; f.nswitch_cases = ARRAY_SIZE(cases);
+  }
   AirAllocation a = {0};
   X64Layout l = {0};
   assert(air_valid(&f) && air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
@@ -1103,6 +1147,14 @@ static void x64_private_frame_loop(unsigned mode) {
    * deleting the earlier of two full 8-byte writes must not disable slot
    * promotion, but it does, so the elision draft stays inspection-only. */
   if (mode==4) v[3]=(AirValue){.op=AIR_NOP};
+  /* Either a case or the default can reach the load before the store. */
+  AirSwitch sw={.count=1,.default_block=mode==5 ? 2 : 1};
+  AirSwitchCase row={.key=17,.block=mode==5 ? 1 : 2};
+  if (mode==5 || mode==6) {
+    b[0]=(AirBlock)BLOCK(0,1,AIR_SWITCH,0,0);
+    f.switches=&sw; f.nswitches=1;
+    f.switch_cases=&row; f.nswitch_cases=1;
+  }
   AirAllocation a={0};
   X64Layout l={0};
   assert(air_valid(&f) && air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
@@ -2983,8 +3035,9 @@ int main(void) {
 #if defined(__linux__) && defined(__x86_64__)
   reusable_x64_arguments();
   x64_loop_weights();
-  for (unsigned mode=0;mode<5;mode++) x64_private_frame_loop(mode);
-  for (unsigned mode=0;mode<3;mode++) x64_sparse_deep_frame_promotion(mode);
+  x64_unrolled_frame_weights();
+  for (unsigned mode=0;mode<7;mode++) x64_private_frame_loop(mode);
+  for (unsigned mode=0;mode<4;mode++) x64_sparse_deep_frame_promotion(mode);
   x64_call_clobber_boundaries(31);
   x64_call_clobber_boundaries(32);
   x64_call_clobber_boundaries(64);

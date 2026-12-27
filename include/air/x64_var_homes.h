@@ -3,6 +3,7 @@
  * whose live ranges avoid every call. */
 #pragma once
 
+#include "x64_region_freq.h"
 #include <stddef.h>
 #include <stdint.h>
 #ifdef AIR_X64_SORT_IMPLEMENT
@@ -102,26 +103,11 @@ static void x64vh_color(const AirFunction *f, AirAllocation *a, const X64Layout 
     if ((unsigned)a->var_reg[v]<16 && !!air_is_xmm_type(f->vars[v].type)==!!xmm)
       occ[a->var_reg[v]][v/64] |= UINT64_C(1)<<(v%64);
   }
-  int *ldiff = NULL;
-  if (!f->block_counts) {
-    ldiff = calloc((size_t)nb + 1u, sizeof *ldiff);
-    if (ldiff) {
-      for (unsigned k = 0; k < nb; k++) {
-        const AirBlock *b = &f->block[k];
-        if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
-          ldiff[b->target]++;
-          ldiff[k + 1u]--;
-        }
-      }
-    }
-  }
-  int ldepth = 0;
+  uint8_t *depth = f->block_counts ? NULL : x64_loop_depths(f);
   for (unsigned k=0;k<nb;k++) {
     size_t off=(size_t)k*w;
     const AirBlock *b=&f->block[k];
-    if (ldiff) ldepth += ldiff[k];
-    unsigned d = ldepth > 0 ? (ldepth > 4 ? 4u : (unsigned)ldepth) : 0u;
-    uint64_t bw = f->block_counts ? (uint64_t)f->block_counts[k] : (UINT64_C(1) << (d * 3u));
+    uint64_t bw = x64_home_weight(f, k, depth);
 
     for (unsigned i=b->start;i<b->end;i++) {
       const AirValue *v=&f->v[i];
@@ -139,7 +125,7 @@ static void x64vh_color(const AirFunction *f, AirAllocation *a, const X64Layout 
       else { use[off+j]|=bit&~def[off+j]; read[x]=1; }
     }
   }
-  free(ldiff);
+  free(depth);
   if(ind&&!certified)memset(targets,1,nb);
   for(unsigned k=0;k<nb;k++)nt+=targets[k];
   if(ind&&!nt) { memset(targets,1,nb); nt=nb; } /* Missing target provenance. */

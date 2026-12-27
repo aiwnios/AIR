@@ -497,11 +497,15 @@ typedef struct {
   X64AddrPlan addr_plans_inline[X64_ADDR_PLAN_INLINE];
   X64AddrPlan *addr_plans;
   X64AddrPlan *addr_plans_heap;
+  uint8_t *reload_from; /* physical register + 1 for a redundant VGET */
   unsigned n_addr_plans, addr_plans_cap;
 } X64Layout;
 
 static inline void x64_layout_free_plans(X64Layout *L) {
-  if (L && L->addr_plans_heap) {
+  if (!L) return;
+  free(L->reload_from);
+  L->reload_from = NULL;
+  if (L->addr_plans_heap) {
     free(L->addr_plans_heap);
     L->addr_plans_heap = NULL;
     L->addr_plans = NULL;
@@ -1991,38 +1995,21 @@ static inline int x64_outgoing_arg_hint(const AirFunction *f, const AirAllocatio
  * AirVar candidates. */
 static int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
                                  int *weights) {
-  AirFlow g = {0};
-  X64RegionFreq rf = {0};
-  int has_loop = 0;
+  uint8_t *depth = NULL;
   if (!f->block_counts) {
-    if (!x64_region_flow_build(f, &g)) return 0;
-    if (!x64_region_freq_build(f, &g, &rf)) {
-      x64_region_freq_free(&rf);
-      air_flow_free(&g);
-      return 0;
-    }
-    for (unsigned k = 0; k < f->nb; k++) {
-      if (rf.depth[k] > 0) {
-        has_loop = 1;
-        break;
-      }
-    }
-    if (!has_loop) {
-      x64_region_freq_free(&rf);
-      air_flow_free(&g);
+    depth = x64_loop_depths(f);
+    if (!depth) return 0;
+    unsigned k = 0;
+    while (k < f->nb && !depth[k]) ++k;
+    if (k == f->nb) {
+      free(depth);
       return 0;
     }
   }
   if (f->block_counts && f->x64_opt_stats) f->x64_opt_stats->pgo_loop_weighted = 1;
   memset(weights, 0, (size_t)f->nvars * sizeof *weights);
   for (unsigned k = 0; k < f->nb; k++) {
-    uint32_t pw;
-    if (f->block_counts) {
-      pw = f->block_counts[k];
-    } else {
-      unsigned d = rf.depth[k] > 4u ? 4u : (unsigned)rf.depth[k];
-      pw = 1u << (d * 3u);
-    }
+    uint32_t pw = x64_home_weight(f, k, depth);
     int weight = pw > (uint32_t)INT_MAX ? INT_MAX : (int)pw;
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
@@ -2031,8 +2018,7 @@ static int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
         weights[v->imm] = weights[v->imm] > INT_MAX - weight ? INT_MAX : weights[v->imm] + weight;
     }
   }
-  x64_region_freq_free(&rf);
-  air_flow_free(&g);
+  free(depth);
   return 1;
 }
 
@@ -3323,6 +3309,13 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         s->spill = -1;
       }
     }
+  }
+
+  if (global_alloc && a->var_slots && !has_v128_val && !L->phi_moves &&
+      !classic && !L->abi.explicit_profile && !f->nasms) {
+    /* Folded FP reads may never define their allocated destination. */
+    unsigned pool = x64_recovery_pool(holes,gpr_pool,ngpr,xmm_pool,L->scalar_fp_mem ? 0 : nxmm);
+    x64_recover_var_reads(f,a,L,regions,pool & ~leaf_reserved);
   }
 
   /* 5. Compute outgoing call stack-argument space & final stack frame layout. */
@@ -6123,12 +6116,15 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_VGET: {
         if(L->phi_moves && i==L->phi_first_read) break;
+        unsigned reload = L->reload_from ? L->reload_from[i] : 0;
         unsigned vid = (unsigned)v->imm;
         if (air_is_xmm_type(v->type)) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           unsigned vb = air_var_vec_bytes(&f->vars[vid]);
           if (air_val_vec_bytes(v) > vb) vb = air_val_vec_bytes(v);
-          if (a->var_reg[vid] >= 0) {
+          if (reload) {
+            if (dst != reload-1) x64_movapd(s, dst, reload-1);
+          } else if (a->var_reg[vid] >= 0) {
             if (vb)
               x64_vec_mov(s, vb, dst, (unsigned)a->var_reg[vid]);
             else if (air_is_xmm_type(f->vars[vid].type))
@@ -6144,7 +6140,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           else x64_store_result_xmm(s, a, L, i, dst);
         } else {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-          if (a->var_reg[vid] >= 0) {
+          if (reload) {
+            x64_mov(s, dst, reload-1);
+          } else if (a->var_reg[vid] >= 0) {
             if (air_is_xmm_type(f->vars[vid].type))
               x64_movq_f2i(s, dst, (unsigned)a->var_reg[vid], f->use_avx);
             else

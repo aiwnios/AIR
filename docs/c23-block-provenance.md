@@ -1,10 +1,18 @@
 # C23 private scalar provenance in native x64 lowering
 
-At native x86-64 SysV `-O3` this runs automatically only in functions with
-a switch of more than 16 cases, or a computed jump plus more than 16
-block-entry label records. Large fanout selects candidate functions, not
-legal successor edges. The existing per-local proof below is still required.
-Small scalar loops deliberately retain their old defaults.
+Native x86-64 SysV `-O3` applies the full policy to functions with a switch
+of more than 16 cases or a computed jump plus more than 16 block-entry
+label records. With scoped mem2reg enabled, it also handles private pointer
+temporaries confined to a single return block in other functions. A return
+block can precede its predecessors in the layout without being part of a loop.
+Each local must pass the proof below.
+
+The separate scoped mem2reg analysis follows switch cases and defaults
+across blocks. Its usual limits are 1,024 blocks and 4,096 edges. For larger
+SysV x64 functions with a switch of more than 16 cases and no computed jumps,
+the limits rise to 4,096 blocks and 16,384 edges. The analysis still
+requires a full definition on every reachable path to a read.
+
 `--air-c-block-provenance` requests all eligible functions at `-O2` or
 `-O3`; `--no-air-c-block-provenance` disables the pass. The last explicit
 setting wins. At `-O1` and below no block-home promotion runs.

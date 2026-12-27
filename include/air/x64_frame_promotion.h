@@ -1,13 +1,13 @@
 #pragma once
 #include "air_aa.h"
+#include "x64_region_freq.h"
 
 /* Bound both scratch memory and the must-def fixed point. Dense mode covers
  * the first 512 bytes below the frame base; sparse mode tracks up to 64
  * arbitrary 8-byte-aligned negative frame offsets for deeper frames and
  * larger functions (up to 4096 blocks / 32768 values). */
 enum { X64_FRAME_WORDS = 64, X64_FRAME_BLOCKS_STK = 256,
-       X64_FRAME_BLOCKS = 4096, X64_FRAME_VALUES = 32768,
-       X64_FRAME_PASSES = 8 };
+       X64_FRAME_BLOCKS = 4096, X64_FRAME_VALUES = 32768 };
 
 static int x64_frame_slot(const AirFunction *f, int64_t off) {
   if (off > -8 || off < -8 * X64_FRAME_WORDS ||
@@ -24,9 +24,7 @@ static int x64_frame_slot_sparse(const int32_t *slot_offs, unsigned nslots,
   return -1;
 }
 
-/* This may conservatively count a cold block inside a lexical loop range.
- * It only ranks already-safe candidates; nothing relies on its precision.
- * When slot_offs and nslots_out are non-NULL, offsets deeper than -512B are
+/* When slot_offs and nslots_out are non-NULL, offsets deeper than -512B are
  * tracked sparsely (setting *nslots_out > 0); otherwise *nslots_out is 0 and
  * dense slot numbering applies. */
 static uint64_t x64_frame_weights_ex(const AirFunction *f, const AirAllocation *a,
@@ -35,37 +33,22 @@ static uint64_t x64_frame_weights_ex(const AirFunction *f, const AirAllocation *
   if (nslots_out) *nslots_out = 0;
   if (f->has_setjmp || f->frame_size < 8 || f->extra_frame || f->nasms || f->npins ||
       f->bc_fail_fn || !f->nb || f->nb > X64_FRAME_BLOCKS ||
-      f->nv > X64_FRAME_VALUES || f->nswitches || f->is_vararg) return 0;
-  int ldiff_stk[X64_FRAME_BLOCKS_STK + 1];
-  uint64_t defs_stk[X64_FRAME_BLOCKS_STK], needs_stk[X64_FRAME_BLOCKS_STK],
-           in_stk[X64_FRAME_BLOCKS_STK];
-  int *ldiff = ldiff_stk;
-  uint64_t *defs = defs_stk, *needs = needs_stk, *in = in_stk;
-  int on_heap = f->nb > X64_FRAME_BLOCKS_STK;
-  if (on_heap) {
-    ldiff = (int *)calloc((size_t)f->nb + 1u, sizeof *ldiff);
-    defs = (uint64_t *)calloc((size_t)3 * f->nb, sizeof *defs);
-    if (!ldiff || !defs) {
-      free(ldiff);
-      free(defs);
-      return 0;
-    }
-    needs = defs + f->nb;
-    in = needs + f->nb;
-  } else {
-    memset(ldiff_stk, 0, ((size_t)f->nb + 1u) * sizeof *ldiff_stk);
-  }
-  int loop = 0;
+      f->nv > X64_FRAME_VALUES || f->is_vararg) return 0;
+  AirFlow g;
+  if (!x64_region_flow_build(f, &g)) return 0;
+  uint64_t scratch[2 * X64_FRAME_BLOCKS_STK];
+  uint8_t depth_stk[X64_FRAME_BLOCKS_STK];
   uint64_t result = 0;
-  for (unsigned k = 0; k < f->nb; k++) {
-    const AirBlock *b = &f->block[k];
-    if (b->exit == AIR_JMPI || b->exit == AIR_SWITCH) goto out;
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
-      loop = 1;
-      ldiff[b->target]++;
-      ldiff[k + 1u]--;
-    }
+  uint64_t *defs = scratch;
+  uint8_t *depth = depth_stk;
+  if (f->nb > X64_FRAME_BLOCKS_STK) {
+    defs = (uint64_t *)malloc((size_t)f->nb * (2 * sizeof *defs + 1));
+    if (!defs) goto out;
+    depth = (uint8_t *)(defs + 2 * f->nb);
   }
+  uint64_t *needs = defs + f->nb;
+  x64_region_depths(&g, depth);
+  int loop = 0;
   /* Optional discovery pass: switch to sparse mode only when at least one
    * eligible 8-byte frame access lies below -512B. */
   unsigned nslots = 0;
@@ -100,13 +83,11 @@ static uint64_t x64_frame_weights_ex(const AirFunction *f, const AirAllocation *
   }
   uint64_t blocked = 0, hot_reads = 0, any_reads = 0, writes = 0;
   uint8_t n_ops[X64_FRAME_WORDS] = {0};
-  int ldepth = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    ldepth += ldiff[k];
-    int hot = ldepth > 0;
-    unsigned d = hot ? (ldepth > 4 ? 4u : (unsigned)ldepth) : 0u;
-    uint32_t block_w = f->block_counts ? f->block_counts[k] : (1u << (d * 3u));
+    int hot = depth[k] != 0;
+    loop |= hot;
+    uint32_t block_w = x64_home_weight(f, k, depth);
     defs[k] = needs[k] = 0;
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
@@ -173,44 +154,40 @@ static uint64_t x64_frame_weights_ex(const AirFunction *f, const AirAllocation *
     }
     writes |= defs[k];
   }
-  uint64_t read_cand = loop ? hot_reads : any_reads;
-  if (!loop) {
-    /* In loop-free functions, only promote non-escaping slots with >= 3
-     * accesses (e.g. 1 store + >= 2 loads) so callee-save push/pop pays off. */
+  uint64_t read_cand = hot_reads;
+  if (!loop || !f->block_counts) {
+    /* Three accesses can amortize a save/restore in straight-line code.
+     * With loops, also let unrolled code compete once it has as many
+     * accesses as one first-level loop use. Respect measured cold paths. */
+    unsigned minimum = loop ? 8u : 3u;
     for (unsigned s = 0; s < X64_FRAME_WORDS; s++)
-      if (n_ops[s] < 3u) read_cand &= ~(UINT64_C(1) << s);
+      if (n_ops[s] >= minimum) read_cand |= any_reads & (UINT64_C(1) << s);
   }
   uint64_t mask = read_cand & writes & ~blocked;
   if (!mask) goto out;
-  /* Start must-def at top except at the only entry. Propagate intersection
-   * of predecessor OUT sets (IN union local definitions). Failed convergence
-   * is a missed optimization, never a guess about initialized registers. */
-  for (unsigned k = 0; k < f->nb; k++) in[k] = k ? mask : 0;
-  for (unsigned pass = 0; pass < X64_FRAME_PASSES; pass++) {
-    int changed = 0;
-    for (unsigned k = 0; k < f->nb; k++) {
-      const AirBlock *b = &f->block[k];
-      uint64_t out = in[k] | defs[k];
-      if (b->exit == AIR_JMP || b->exit == AIR_JNZ) {
-        changed |= (in[b->target] & out) != in[b->target];
-        in[b->target] &= out;
-      }
-      if (b->exit == AIR_NEXT || b->exit == AIR_JNZ) {
-        changed |= (in[k+1] & out) != in[k+1];
-        in[k+1] &= out;
-      }
-    }
-    if (!changed) {
-      for (unsigned k = 0; k < f->nb; k++) mask &= ~(needs[k] & ~in[k]);
-      result = mask;
-      break;
+  /* A read before a local store needs a definition on every incoming
+   * path. Walk predecessors (including switch cases and defaults) until a
+   * store kills the need. Any bit reaching entry is uninitialized on some
+   * path. Each queued change adds at least one of the 64 bits. */
+  unsigned top = 0;
+  for (unsigned k = 0; k < g.n; k++)
+    if (g.reachable[k] && (needs[k] & mask)) air_flow_push(&g, &top, k);
+  while (top) {
+    unsigned k = g.queue[--top];
+    g.queued[k] = 0;
+    if (!k) continue;
+    for (unsigned e = g.roff[k]; e < g.roff[k + 1]; e++) {
+      unsigned p = g.from[e];
+      uint64_t add = needs[k] & mask & ~defs[p] & ~needs[p];
+      if (!add || !g.reachable[p]) continue;
+      needs[p] |= add;
+      air_flow_push(&g, &top, p);
     }
   }
+  result = mask & ~needs[0];
 out:
-  if (on_heap) {
-    free(ldiff);
-    free(defs);
-  }
+  if (defs != scratch) free(defs);
+  air_flow_free(&g);
   if (!result && nslots_out) *nslots_out = 0;
   return result;
 }

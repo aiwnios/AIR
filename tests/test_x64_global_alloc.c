@@ -22,7 +22,7 @@ static void split(void) {
   int before,after,bs,as;
   assert(air_home_at(&a,2,3,&before,&bs) && before==-1 && bs>=0);
   assert(air_home_at(&a,2,4,&after,&as) && after>=0);
-  free(l.arg_is_reg); free(l.arg_loc); free(a.last); free(a.reg);free(a.spill);
+  x64_layout_free_plans(&l); free(l.arg_is_reg); free(l.arg_loc); free(a.last); free(a.reg);free(a.spill);
   free(a.var_reg);free(a.var_slot); air_allocation_segments_dispose(&a); air_text_free(p);
   p=air_text_parse(src,strlen(src),NULL);assert(p); f=air_text_function(p);
   f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
@@ -75,7 +75,7 @@ static void join_move(int extra_read) {
   AirAllocation a={0};X64Layout l={0};
   assert(air_valid(f) && air_optimize(f,&a) && x64_allocate(f,&a,&l));
   assert(l.phi_moves==(extra_read?0u:2u));
-  free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
+  x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
   free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);air_text_free(p);
   p=air_text_parse(src,strlen(src),NULL);assert(p);f=air_text_function(p);
   f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
@@ -102,7 +102,7 @@ static void scalar_extensions(void) {
   AirFunction *f=air_text_function(p);f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
   AirAllocation a={0};X64Layout l={0};
   assert(air_valid(f)&&air_optimize(f,&a)&&x64_allocate(f,&a,&l)&&a.seg_count);
-  free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
+  x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
   free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);air_text_free(p);
   p=air_text_parse(src,strlen(src),NULL);assert(p);f=air_text_function(p);
   f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
@@ -127,7 +127,7 @@ static void small_copy(void) {
   AirFunction *f=air_text_function(p);f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
   AirAllocation a={0};X64Layout l={0};
   assert(air_valid(f)&&air_optimize(f,&a)&&x64_allocate(f,&a,&l)&&a.seg_count);
-  free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
+  x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
   free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);air_text_free(p);
   p=air_text_parse(src,strlen(src),NULL);assert(p);f=air_text_function(p);
   f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
@@ -160,7 +160,7 @@ static void mixed_dispatch_regions(void) {
   AirFunction *f=air_text_function(p);f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
   AirAllocation a={0};X64Layout l={0};assert(air_valid(f)&&air_optimize(f,&a)&&x64_allocate(f,&a,&l));
   assert(a.seg_off && a.seg_off[6]>a.seg_off[2] && a.seg_off[id+1]==a.seg_off[id]);
-  free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
+  x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
   free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);air_text_free(p);
   p=air_text_parse(src,pos,NULL);assert(p);f=air_text_function(p);free(src);
   f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
@@ -199,6 +199,10 @@ static void pressure_eviction(int split_prefix) {
     APP("%u = add u64 %u %u 0 0 0\n", id, acc, longv[k]);
     acc = id++;
   }
+  if (split_prefix == 2) {
+    APP("%u = xor u64 %u 2 0 0 0\n", id, acc);
+    acc = id++;
+  }
   if (split_prefix) {
     APP("%u = add u64 %u 2 0 0 0\n", id, acc);
     acc = id;
@@ -219,16 +223,22 @@ static void pressure_eviction(int split_prefix) {
   if (split_prefix) {
     /* The xor is read early, evicted, and needed again at the end.
      * With no calls, the only transition is due to register pressure. */
-    assert(a.seg_off[3] - a.seg_off[2] == 2);
+    assert(a.seg_off[3] - a.seg_off[2] == (split_prefix == 2 ? 3u : 2u));
     const AirSegment *s = &a.segments[a.seg_off[2]];
     assert(s[0].reg >= 0 && s[0].end == s[1].start && s[1].spill >= 0);
+    if (split_prefix == 2) {
+      /* Two late reads recover one register after the pressure peak. */
+      assert(s[2].reg >= 0 && s[2].start == s[1].end && s[2].end == s[2].start+2);
+      assert(a.nmoves == 2 && a.seg_moves[1].load && a.seg_moves[1].value == 2);
+      assert(a.seg_moves[1].reg == s[2].reg && a.seg_moves[1].slot == s[1].spill);
+    }
     unsigned cut = s[0].end;
     assert(cut > 10 && a.move_off[cut] < a.move_off[cut+1]);
     const AirSegMove *save = &a.seg_moves[a.move_off[cut]];
     assert(save->value == 2 && !save->load && save->reg == s[0].reg &&
            save->slot == s[1].spill);
   }
-  free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
+  x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
   free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);air_text_free(p);
   p=air_text_parse(src,pos,NULL);assert(p);f=air_text_function(p);
   f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
@@ -239,6 +249,7 @@ static void pressure_eviction(int split_prefix) {
   for(unsigned x=0;x<512;x++) {
     uint64_t y = split_prefix ? x ^ 5u : x;
     uint64_t expect = (y+1)*(y+2) + 4*y + (NLONG-4)*x + NLONG*(NLONG+1)/2;
+    if (split_prefix == 2) expect ^= y;
     if (split_prefix) expect += y;
     assert(fn(x)==expect);
   }
@@ -359,6 +370,65 @@ static void acyclic_backward_weights(void) {
   assert(lw[0] == 1u && lw[1] > 1u && lw[2] == 1u);
 }
 
+/* A folded address reads base/index at the load. A call has an indirect
+ * target, a variadic count and two identical arguments. The exit is a
+ * separate use in the piece after the call. */
+static void machine_reads(void) {
+  AirValue v[] = {
+    {.op=AIR_ARG}, {.op=AIR_ARG}, {.op=AIR_ADD,.a=0,.b=1},
+    {.op=AIR_LOAD,.a=2}, {.op=AIR_CALL,.a=1},
+  };
+  AirCallArg args[] = {{.val=0},{.val=0}};
+  AirCall call = {.nargs=2,.has_vargc_val=1,.vargc_val=3};
+  AirBlock b = {.end=5,.exit=AIR_RET,.result=0};
+  AirFunction f = {.v=v,.nv=5,.block=&b,.nb=1,.calls=&call,.ncalls=1,.call_args=args};
+  unsigned last[] = {6,5,0,5,5};
+  int spill[] = {-1,-1,X64_INDEX_ADDRESS,-1,-1};
+  AirAllocation a = {.last=last,.spill=spill};
+  X64AddrPlan plan = {.at=3,.base=0,.index=1};
+  X64Layout l = {.addr_plans=&plan,.n_addr_plans=1};
+  X64Reads reads = {0};
+  assert(x64_index_reads(&f,&a,&l,NULL,&reads));
+  unsigned expected[] = {3,4,4,5, 3,4, 4};
+  assert(reads.off[5]==7 && !memcmp(reads.pos,expected,sizeof expected));
+  assert(x64_read_index(&reads,0,5)==3 && x64_next_read(&reads,0,5,6)==5);
+  free(reads.off);
+  free(reads.pos);
+}
+
+/* Reusing the same register number in the other bank is harmless.
+ * Variable shifts, division, calls, segment reloads and writes through
+ * another name for the slot must each break the corresponding copy. */
+static void var_reload_barriers(void) {
+  AirVar vars[] = {{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_F64}};
+  AirValue v[] = {
+    {.op=AIR_VGET,.type=AIR_U64}, {.op=AIR_VGET,.type=AIR_F64,.imm=2},
+    {.op=AIR_VGET,.type=AIR_U64}, {.op=AIR_SHL,.type=AIR_U64,.b=0},
+    {.op=AIR_VGET,.type=AIR_U64}, {.op=AIR_UDIV,.type=AIR_U64},
+    {.op=AIR_VGET,.type=AIR_U64}, {.op=AIR_CALL,.type=AIR_U64},
+    {.op=AIR_VGET,.type=AIR_F64,.imm=2}, {.op=AIR_VGET,.type=AIR_U64},
+    {.op=AIR_VSET,.type=AIR_U64,.imm=1,.a=9}, {.op=AIR_VGET,.type=AIR_U64},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=1}, {.op=AIR_VGET,.type=AIR_U64},
+    {.op=AIR_VGET,.type=AIR_U64},
+  };
+  enum { N = sizeof v / sizeof *v };
+  AirBlock blocks[] = {{.end=N-1},{.start=N-1,.end=N}};
+  AirFunction f = {.v=v,.nv=N,.vars=vars,.nvars=3,.block=blocks,.nb=2};
+  int reg[] = {1,1,1,6,2,6,7,6,1,1,-1,2,1,2,2}, spill[N]={0};
+  unsigned last[N], off[N+1]={0};
+  for (unsigned i=0;i<N;i++) last[i]=i+1;
+  off[14]=off[15]=1;
+  AirSegMove move = {.value=0,.reg=2,.load=1};
+  int homes[] = {-1,-1,-1}, slots[] = {0,0,1};
+  AirAllocation a = {.last=last,.reg=reg,.spill=spill,.var_reg=homes,.var_slot=slots,
+                     .move_off=off,.seg_moves=&move,.nmoves=1};
+  X64Layout l = {0};
+  x64_recover_var_reads(&f,&a,&l,NULL,UINT_MAX);
+  assert(l.reload_from);
+  for (unsigned i=0;i<N;i++) assert(l.reload_from[i] == (i==2 || i==12 ? 2 : 0));
+  x64_layout_free_plans(&l);
+}
+
 static void cold_callee_saved_avoided(void) {
   /* A straight-line helper with a cold 1-use AirVar and a short 4-instruction
    * non-loop temporary must not open an unnecessary callee-saved push/pop. */
@@ -378,7 +448,7 @@ static void cold_callee_saved_avoided(void) {
   assert(air_valid(f) && air_optimize(f, &a) && x64_allocate(f, &a, &l));
   /* 2 uses (1 vset + 1 vget) in a loop-free function must not save a fresh GPR. */
   assert(l.n_saved_gprs == 0 && a.saved_gprs == 0);
-  free(l.arg_is_reg); free(l.arg_loc); free(a.last); free(a.reg);
+  x64_layout_free_plans(&l); free(l.arg_is_reg); free(l.arg_loc); free(a.last); free(a.reg);
   free(a.spill); free(a.var_reg); free(a.var_slot);
   air_allocation_segments_dispose(&a);
   air_text_free(p);
@@ -479,7 +549,7 @@ static void vector_bridges(unsigned max_width, int graph, int execute) {
         }
       assert(mutated);
     }
-    free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
+    x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
     free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);
     return;
   }
@@ -532,9 +602,11 @@ static void xmm_color_decline(void) {
     mask|=1u<<r;count++;
   }
   assert(count==10);
-  free(l.arg_is_reg);free(l.arg_loc);free(a.var_reg);free(a.var_slot);free(vars);
+  x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.var_reg);free(a.var_slot);free(vars);
 }
 int main(void) {
+  machine_reads();
+  var_reload_barriers();
   cold_callee_saved_avoided();
   acyclic_backward_weights();
   xmm_color_decline();
@@ -559,5 +631,6 @@ int main(void) {
   split();
   pressure_eviction(0);
   pressure_eviction(1);
+  pressure_eviction(2);
   puts("CFG disjoint-arm sharing and live-slot collision control passed");
 }

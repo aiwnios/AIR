@@ -3,6 +3,7 @@
  * keeps a stable home on EVERY edge; sharing does not cause edge moves. */
 #pragma once
 #include "cfg_phi_operands.h"
+#include "x64_region_freq.h"
 
 /* Callers exclude V128 slots, which require two aligned words. */
 static void x64_compact_scalar_slots(const AirFunction *f, AirAllocation *a) {
@@ -146,29 +147,17 @@ static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a) {
   uint64_t *out = (uint64_t *)calloc(bwords, sizeof *out);
   uint64_t *bad = (uint64_t *)calloc((size_t)f->nvars * nw, sizeof *bad);
   uint32_t *weight = (uint32_t *)calloc(f->nvars, sizeof *weight);
-  int *ldiff = (int *)calloc(f->nb + 1u, sizeof *ldiff);
-  if (!use || !def || !in || !out || !bad || !weight || !ldiff) {
-    free(use); free(def); free(in); free(out); free(bad); free(weight); free(ldiff);
+  uint8_t *depth = f->block_counts ? NULL : x64_loop_depths(f);
+  if (!use || !def || !in || !out || !bad || !weight || (!depth && !f->block_counts)) {
+    free(use); free(def); free(in); free(out); free(bad); free(weight); free(depth);
     return 0;
-  }
-
-  for (unsigned k = 0; k < f->nb; k++) {
-    const AirBlock *b = &f->block[k];
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
-      ldiff[b->target]++;
-      ldiff[k + 1u]--;
-    }
   }
   uint64_t seen[4] = {0, 0, 0, 0};
   int valid = 1;
-  int ldepth = 0;
   for (unsigned k = 0; k < f->nb && valid; k++) {
     const AirBlock *b = &f->block[k];
     if (b->exit == AIR_JMPI) { valid = 0; break; }
-    ldepth += ldiff[k];
-    unsigned d = ldepth > 0 ? (ldepth > 4 ? 4u : (unsigned)ldepth) : 0u;
-    uint32_t bw = (f->block_counts && f->block_counts[k]) ? f->block_counts[k]
-                                                           : (1u << (d * 3u));
+    uint32_t bw = x64_home_weight(f, k, depth);
     uint64_t *uk = use + (size_t)k * nw;
     uint64_t *dk = def + (size_t)k * nw;
     for (unsigned i = b->start; i < b->end; i++) {
@@ -307,7 +296,7 @@ static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a) {
     if (gained) x64_compact_scalar_slots(f, a);
   }
 
-  free(use); free(def); free(in); free(out); free(bad); free(weight); free(ldiff);
+  free(use); free(def); free(in); free(out); free(bad); free(weight); free(depth);
   return (int)gained;
 }
 
@@ -397,24 +386,20 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
   uint64_t *def = (uint64_t *)calloc(bwords, sizeof *def);
   uint64_t *in = (uint64_t *)calloc(bwords, sizeof *in);
   uint64_t *out = (uint64_t *)calloc(bwords, sizeof *out);
-  int *diff = (int *)calloc(f->nb + 1u, sizeof *diff);
+  uint8_t *depths = x64_loop_depths(f);
   unsigned *legal = (unsigned *)malloc(f->nvars * sizeof *legal);
   unsigned *score = (unsigned *)calloc(f->nvars, sizeof *score);
   unsigned *reads = (unsigned *)calloc(f->nvars, sizeof *reads);
   unsigned *act_blocks = (unsigned *)calloc(f->nvars, sizeof *act_blocks);
-  if (!use || !def || !in || !out || !diff || !legal || !score || !reads || !act_blocks) {
+  if (!use || !def || !in || !out || !depths || !legal || !score || !reads || !act_blocks) {
     free(use); free(def); free(in); free(out);
-    free(diff); free(legal); free(score); free(reads); free(act_blocks);
+    free(depths); free(legal); free(score); free(reads); free(act_blocks);
     return 0;
   }
   int valid = 1;
   for (unsigned k = 0; k < f->nb && valid; k++) {
     const AirBlock *b = &f->block[k];
     if (b->exit == AIR_JMPI) { valid = 0; break; }
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
-      diff[b->target]++;
-      diff[k + 1u]--;
-    }
     uint64_t *uk = use + (size_t)k * nw;
     uint64_t *dk = def + (size_t)k * nw;
     for (unsigned i = b->start; i < b->end; i++) {
@@ -483,11 +468,9 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
   if (valid) {
     uint64_t updated[4] = {0, 0, 0, 0};
     for (unsigned v = 0; v < f->nvars; v++) legal[v] = available;
-    int depth_acc = 0;
     for (unsigned k = 0; k < f->nb; k++) {
-      depth_acc += diff[k];
-      unsigned depth = depth_acc > 0 ? (unsigned)depth_acc : 0;
-      unsigned weight = (f->block_counts && f->block_counts[k]) ? f->block_counts[k]
+      unsigned depth = depths[k];
+      unsigned weight = f->block_counts ? f->block_counts[k]
                         : (1u << (depth > 3 ? 3 : depth));
       unsigned busy = 0;
       if (region && !region[k]) {
@@ -551,7 +534,7 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
     if (picked) x64_compact_scalar_slots(f, a);
   }
   free(use); free(def); free(in); free(out);
-  free(diff); free(legal); free(score); free(reads); free(act_blocks);
+  free(depths); free(legal); free(score); free(reads); free(act_blocks);
   return picked;
 }
 

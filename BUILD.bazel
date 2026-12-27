@@ -1513,6 +1513,7 @@ cc_test(
         ("cross_ssa", ["$(rootpath :aircc)"]),
         ("global_regalloc_policy", ["$(rootpath :aircc)"]),
         ("x64_global_arg_remat", ["$(rootpath :aircc)", "gcc"]),
+        ("x64_spill_recovery", ["$(rootpath :aircc)", "gcc"]),
         ("x64_scalar_fp_mem", ["$(rootpath :aircc)", "gcc"]),
         ("graph_regalloc_diff", ["--aircc", "$(rootpath :aircc)", "--cc", "gcc"]),
         ("var_home_reuse", ["$(rootpath :aircc)", "gcc"]),

@@ -197,7 +197,7 @@ int main(int argc,char **argv) {
   bool call_affinity=false;
   int var_home_reuse=0;
   unsigned select_enable=0, select_disable=0;
-  int block_provenance=0; /* unset: dispatch-only at -O3 */
+  int block_provenance=0; /* unset: dispatch and return-block pointers at -O3 */
   bool inner_mem2reg=false;
   bool graph_labels=false;
   int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_edge_transfers=-1,regional_split=-1;

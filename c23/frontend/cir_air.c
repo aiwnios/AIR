@@ -1574,7 +1574,12 @@ static void plan_block_provenance(Fn *s){
       bool epoch=s->inline_local&&s->inline_local[i->a];
       if(!v->private_bytes||v->entry_writer)continue;
       if(!s->block_provenance&&!epoch){
-        if(!s->scoped_mem2reg||i->type.kind!=CIR_FLOAT){
+        /* A private pointer temporary in a return block cannot be
+           loop-carried. Keep its value even if this join is laid out
+           before the branches that reach it. Pointee accesses stay real. */
+        bool return_pointer=s->dispatch_only_provenance&&s->target==CIR_TARGET_X86_64&&
+          !c->ms_abi&&i->type.kind==CIR_PTR&&cb->inst[cb->len-1].op==CIR_RETURN;
+        if(!s->scoped_mem2reg||(i->type.kind!=CIR_FLOAT&&!return_pointer)){
           homes[i->a].block=UINT_MAX;
           continue;
         }
@@ -1877,7 +1882,8 @@ static void prepare(Fn *s) {
     }
   }
   if(s->promote_entry_locals){
-    if(s->scoped_mem2reg)plan_scoped_mem2reg(s);
+    if(s->scoped_mem2reg)plan_scoped_mem2reg(s,large_switch&&
+        s->target==CIR_TARGET_X86_64&&!c->ms_abi);
     else if(s->scalar_mem2reg)plan_scalar_mem2reg(s);
     if(s->cross)cross_entry_locals(s);
   }
@@ -3829,7 +3835,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
               s.src->name,s.f.frame_size,options->warn_frame_gt);
     if(s.verbose_asm&&s.dispatch_promoted)
       fprintf(out,"\t# AIR C dispatch homes %s: call-live=%u\n",s.src->name,s.dispatch_promoted);
-    if(s.verbose_asm&&s.block_provenance)
+    if(s.verbose_asm&&(s.block_provenance||(s.dispatch_only_provenance&&s.block_homes)))
       fprintf(out,"\t# AIR C block provenance %s: homes=%u reads=%u writes=%u\n",
               s.src->name,s.block_homes,s.block_reads,s.block_writes);
     if(s.verbose_asm&&s.inline_local)
