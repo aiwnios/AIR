@@ -49,6 +49,7 @@ typedef struct {
   int pref;           /* preferred color from a copy/ABI move, -1 none */
   uint16_t forbid;    /* colors unusable over the whole live range */
   uint8_t cls;        /* 0 GPR, 1 XMM */
+  uint8_t vec_bytes;  /* concrete width from the producer, zero for scalars */
   uint8_t fixed;      /* precolored: color is final and never simplified */
   int alias;          /* negative for representative; otherwise a coalesced node */
   int split_call;     /* ordinary call position, only for a single-call candidate */
@@ -375,7 +376,7 @@ static int x64g_skip_value(const AirFunction *f, const AirAllocation *a, unsigne
   if (!a->last[i]) return 1;
   switch (v->op) {
   case AIR_IMM: case AIR_NOP: case AIR_VSET: case AIR_PIN_SET: case AIR_STORE:
-  case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_BOUNDS_CHECK:
+  case AIR_V128_STORE: case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_BOUNDS_CHECK:
   case AIR_RAW_ASM: case AIR_PREFETCH: case AIR_X64_PAUSE: case AIR_X64_V128_MOVNTDQ:
     return 1;
   case AIR_ATOMIC_RMW:
@@ -648,6 +649,8 @@ static int x64g_coalesce(X64GGraph *gr) {
       }
       X64GNode *a = &g->n[x], *b = &g->n[y];
       if (a->fixed || b->fixed || a->cls != b->cls || x64g_adj_has(b, x)) continue;
+      if (a->vec_bytes != b->vec_bytes)
+        continue; /* A coalesced spill has a single concrete width. */
       unsigned mask = a->cls ? gr->xmask : gr->gmask;
       unsigned k = __builtin_popcount(mask & ~(a->forbid | b->forbid));
       if (!k) continue;
@@ -745,11 +748,12 @@ static int x64g_run(X64GGraph *gr) {
     unsigned start = x64g_range_start(f, i);
     unsigned end = a->last[i];
     if (end <= start) continue;
-    int cls = air_is_float_type(f->v[i].type) ? 1 : 0;
+    int cls = air_is_xmm_type(f->v[i].type) ? 1 : 0;
     int id = x64g_nodes_add(&gr->g, cls);
     if (id < 0) goto done;
     X64GNode *n = &gr->g.n[id];
     n->id = i;
+    n->vec_bytes = air_val_vec_bytes(&f->v[i]);
     int hint = cls ? -1 : x64_outgoing_arg_hint(f, a, gr->L, i);
     if (hint >= 0) n->call_hints = (uint16_t)(1u << (unsigned)hint);
     n->start = start;
@@ -896,7 +900,7 @@ static int x64g_run(X64GGraph *gr) {
       int r = -1, cls = 0, wr = 0;
       if (v->op == AIR_VSET || v->op == AIR_VGET) {
         r = a->var_reg[v->imm];
-        cls = air_is_float_type(f->vars[v->imm].type);
+        cls = air_is_xmm_type(f->vars[v->imm].type);
         wr = v->op == AIR_VSET;
       } else if (v->op == AIR_LOAD || v->op == AIR_STORE) {
         r = x64_promoted_frame_reg(f, gr->L, v->a);
@@ -937,7 +941,7 @@ static int x64g_run(X64GGraph *gr) {
       continue;
     int id = gr->node_of_value[i - 1], home = a->var_reg[v->imm];
     if (id < 0 || home < 0 || !(a->saved_gprs & (1u << home)) || gr->g.n[id].cls ||
-        air_is_float_type(f->vars[v->imm].type) || gr->g.n[id].fixed)
+        air_is_xmm_type(f->vars[v->imm].type) || gr->g.n[id].fixed)
       continue;
     X64GNode *n = &gr->g.n[id];
     const int *adj = x64g_adj_cptr(n);
@@ -1069,30 +1073,39 @@ static int x64g_run(X64GGraph *gr) {
       if (gr->g.n[i].spilled && t.spill[gr->g.n[i].id] != X64_REMAT)
         sv[nsv++] = &gr->g.n[i];
     x64g_spill_sort(sv, nsv);
-    unsigned *ends = (unsigned *)malloc((nsv ? nsv : 1) * sizeof *ends);
-    unsigned nslots = 0;
+    struct SpillHome { unsigned end, width; int slot; };
+    struct SpillHome *ends = malloc((nsv ? nsv : 1) * sizeof *ends);
+    unsigned nslots = 0, nhomes = 0;
     if (!ends) { free(sv); goto done; }
     for (unsigned i = 0; i < nsv; i++) {
       unsigned j = 0;
-      while (j < nslots && ends[j] > sv[i]->start) j++;
-      if (j == nslots) ends[nslots++] = sv[i]->end;
-      else ends[j] = sv[i]->end;
-      sv[i]->spill = (int)j;
+      const AirValue *v=&f->v[sv[i]->id];
+      unsigned width=air_val_vec_bytes(v);
+      while (j < nhomes && (ends[j].end > sv[i]->start || ends[j].width != width)) j++;
+      if (j == nhomes) {
+        ends[j].slot = x64_temp_slot(&nslots, v);
+        ends[j].width = width;
+        nhomes++;
+      }
+      ends[j].end=sv[i]->end;
+      sv[i]->spill=ends[j].slot;
     }
     free(ends);
     free(sv);
     t.slots = nslots;
   }
 
-  int bridge[2][16]; memset(bridge,-1,sizeof bridge);
+  int bridge[2][16][4]; memset(bridge,-1,sizeof bridge);
   for (unsigned i = 0; i < nn; i++) {
     X64GNode *n = &gr->g.n[i];
     if (n->color >= 0) {
       t.reg[n->id] = n->color;
       t.spill[n->id] = -1;
       if (n->split) {
-        int *slot = &bridge[n->cls][n->color];
-        if (*slot < 0) *slot = (int)t.slots++;
+        const AirValue *v=&f->v[n->id];
+        unsigned wc = x64_spill_class(v);
+        int *slot = &bridge[n->cls][n->color][wc];
+        if (*slot < 0) *slot=x64_temp_slot(&t.slots,v);
         t.spill[n->id] = *slot;
         gr->L->graph_splits = 1;
       }
@@ -1179,7 +1192,7 @@ static int x64_graph_allocate(const AirFunction *f, AirAllocation *a, X64Layout 
   int has_gpr = 0, has_xmm = 0;
   for (unsigned i = 0; i < f->nv; i++) {
     if (x64g_skip_value(f, a, i)) continue;
-    if (air_is_float_type(f->v[i].type)) has_xmm = 1; else has_gpr = 1;
+    if (air_is_xmm_type(f->v[i].type)) has_xmm = 1; else has_gpr = 1;
     nranges += a->last[i] > x64g_range_start(f, i);
   }
   if ((has_gpr && !gr.gnpal) || (has_xmm && !gr.xnpal)) return 0;

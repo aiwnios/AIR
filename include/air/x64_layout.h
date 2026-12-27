@@ -2145,6 +2145,22 @@ static int x64_remat_eligible(const AirFunction *f, const AirAllocation *a,
          x64_remat_cost(f, i) && !x64_remat_blocked(f, i);
 }
 
+/* A snapshot live through a call needs the same full-width storage as
+ * a pressure spill. Slot indices are in eight-byte units. */
+static unsigned x64_spill_words(const AirValue *v) {
+  return v->type == AIR_SVEC ? air_val_vec_bytes(v) / 8u : 1u;
+}
+static unsigned x64_spill_class(const AirValue *v) {
+  return (unsigned)__builtin_ctz(x64_spill_words(v));
+}
+static int x64_temp_slot(unsigned *slots, const AirValue *v) {
+  unsigned n = x64_spill_words(v);
+  *slots = (*slots + n - 1) & ~(n - 1);
+  int slot = (int)*slots;
+  *slots += n;
+  return slot;
+}
+
 #include "x64_graph_alloc.h"
 #include "x64_var_homes.h"
 #include "x64_var_holes.h"
@@ -2155,14 +2171,27 @@ static inline int x64_verify_allocation(const AirFunction *f,
                                         const AirAllocation *a,
                                         const X64Layout *L);
 
-/* A snapshot live through a call needs the same full-width storage as
- * a pressure spill. Slot indices are in eight-byte units. */
-static int x64_temp_slot(unsigned *slots, const AirValue *v) {
-  unsigned n = v->type == AIR_SVEC ? air_val_vec_bytes(v) / 8 : 1;
-  *slots = (*slots + n - 1) & ~(n - 1);
-  int slot = (int)*slots;
-  *slots += n;
-  return slot;
+/* A value used once after an ordinary call is no cheaper with a bridge:
+ * both strategies move it twice. Keep a register when it also feeds another
+ * use. Bound both scans; the emitter only searches this far for a bridge. */
+static int x64_local_vector_bridge(const AirFunction *f, const AirAllocation *a,
+                                    const X64Layout *l, const AirBlock *b,
+                                    unsigned id, unsigned call, unsigned end) {
+  if (AIR_X64_WIN64 || l->abi.explicit_profile || l->classic_pop ||
+      f->npins || f->nasms || f->has_setjmp || f->x64_gnu_setjmp ||
+      !(f->x64_opt_flags & (AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_CALL_AFFINITY)) ||
+      call >= b->end || f->v[call].op != AIR_CALL || call - id >= X64G_SPLIT_DISTANCE ||
+      end <= call + 1 || end > b->end || end - call > 256)
+    return 0;
+  const AirCall *c = &f->calls[f->v[call].aux];
+  if (c->is_sibling_tail || c->x64_ms_abi || c->x64_tls_gd ||
+      !x64_parallel_call_ok(f, l, c)) return 0;
+  for (unsigned j = call + 1; j < end; j++) {
+    AirOp op = f->v[j].op;
+    if (op == AIR_CALL || op == AIR_BOUNDS_CHECK || op == AIR_RAW_ASM) return 0;
+  }
+  return x64_next_direct_use(f, a, l, id, id + 1, call) < call ||
+         x64_next_direct_use(f, a, l, id, call + 1, end - 1) < end - 1;
 }
 
 static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
@@ -2508,7 +2537,21 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   int color_leaf = !AIR_X64_WIN64 && n_xmm_vars && n_f64_vars > 10 &&
       !leaf_vars && f->is_aot && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA) &&
       !assigned && !holes && !classic && !L->abi.explicit_profile;
-  for (int c = 0; !color_leaf && c < n_xmm_vars; c++) {
+  int colored_xmm = 0;
+  /* Reserve only registers actually colored. Keep xmm0..7 available for
+   * arguments and block temporaries, xmm14..15 for emitter scratch. */
+  if (!AIR_X64_WIN64 && (a->has_calls || color_leaf) && f->is_aot && n_f64_vars &&
+      (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA) && !assigned && !holes &&
+      !classic && !have_va && !f->nasms && !f->x64_no_sse) {
+    unsigned palette = 0x3f00u & ~incoming_xmm_mask &
+        ~((1u << x64_xmm_tmp0) | (1u << x64_xmm_tmp1));
+    if (palette) x64vh_color(f, a, L, NULL, palette);
+    for (unsigned v=0; v<f->nvars; ++v)
+      if (a->var_reg[v]>=0 && air_is_xmm_type(f->vars[v].type))
+        { xmm_var_mask |= (uint16_t)(1u << (unsigned)a->var_reg[v]); colored_xmm = 1; }
+  }
+
+  for (int c = 0; (!color_leaf || !colored_xmm) && c < n_xmm_vars; c++) {
     int best = -1;
     unsigned best_uses = 0;
     for (unsigned v = nassigned; v < f->nvars; v++) {
@@ -2528,19 +2571,6 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     xmm_var_mask |= (uint16_t)(1u << (unsigned)r);
     if (AIR_X64_WIN64 || L->abi.explicit_profile)
       a->saved_xmms |= (uint16_t)(1u << (unsigned)r);
-  }
-
-  /* Reserve only registers actually colored. Keep xmm0..7 available for
-   * arguments and block temporaries, xmm14..15 for emitter scratch. */
-  if (!AIR_X64_WIN64 && (a->has_calls || color_leaf) && f->is_aot && n_f64_vars &&
-      (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA) && !assigned && !holes &&
-      !classic && !have_va && !f->nasms && !f->x64_no_sse) {
-    unsigned palette = 0x3f00u & ~incoming_xmm_mask &
-        ~((1u << x64_xmm_tmp0) | (1u << x64_xmm_tmp1));
-    if (palette) x64vh_color(f, a, L, NULL, palette);
-    for (unsigned v=0; v<f->nvars; ++v)
-      if (a->var_reg[v]>=0 && air_is_xmm_type(f->vars[v].type))
-        xmm_var_mask |= (uint16_t)(1u << (unsigned)a->var_reg[v]);
   }
 
   if (holes && nassigned < f->nvars)
@@ -2625,9 +2655,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   /* Opt-in whole-function linear scan. It fills the same reg/spill/
    * saved_gprs/slots fields as the scan below and declines (returning 0)
    * without touching them when the function does not fit the model.
-   * Global/graph allocators currently emit 8-byte movsd bridges for XMM
-   * spills, so functions carrying 128/256-bit vector SSA values stay on the
-   * block-local allocator where vector spills receive full-width homes. */
+   * Vector segments and their call bridges share one concrete-width frame home. */
   int scalar_fp_mem = air_function_feature_enabled(f, AIR_OPT_FEATURE_X64_SCALAR_FP_MEM);
   int has_v128_val = 0;
   if (have_fn_flags) {
@@ -2646,13 +2674,18 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     if (f->vars[v].type == AIR_SVEC) has_v128_val = 1;
   }
   unsigned char *regions=NULL;
-  int global_alloc = !has_v128_val && (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) != 0 &&
+  /* An explicit cross-SSA SIMD plan has already chosen the accumulator
+   * registers. Its block-local consumer knows how to update them in place;
+   * the generic allocator has no constraint tying the next VSET to the
+   * producer yet. Do not silently replace that plan with extra shuffles. */
+  int cross_vec_plan = has_v128_val && assigned && assigned_xmm;
+  int global_alloc = !cross_vec_plan && (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) != 0 &&
       x64_global_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
-                          cs_ssa, n_cs_ssa, leaf_vars || cross_assigned, &leaf_reserved, incoming_gpr_mask, &regions);
+                          cs_ssa, n_cs_ssa, leaf_vars || cross_assigned, &leaf_reserved, incoming_gpr_mask, has_v128_val, &regions);
   if (global_alloc) {
     if (!regions && !assigned) x64_plan_join_moves(f,a,L);
-    /* Global admission already excludes Win64, varargs, setjmp and vectors. */
-    if (scalar_fp_mem && !classic && !assigned && !f->abi_profile && !L->abi.explicit_profile &&
+    /* Global admission already excludes Win64, varargs and setjmp; wide homes use full-width spill slots. */
+    if (!has_v128_val && scalar_fp_mem && !classic && !assigned && !f->abi_profile && !L->abi.explicit_profile &&
         f->is_aot && !f->x64_no_sse && !f->nasms && !f->x64_cfi && !f->x64_debug &&
         !f->bc_fail_fn && !L->phi_moves)
       L->scalar_fp_mem = 1;
@@ -2662,20 +2695,15 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
    * saved_gprs/slots fields as the scan below and declines (returning 0)
    * without touching them when the function does not fit the model. */
   int graph_done = 0;
-  if (!has_v128_val && !global_alloc && (f->x64_opt_flags & AIR_X64_OPT_GRAPH_REGALLOC))
+  /* Graph plans do not yet mix local and colored regions. Only admit
+   * typed vector bodies with a known operand/clobber contract throughout. */
+  int graph_vec_ok = !cross_vec_plan;
+  if (has_v128_val && !global_alloc && (f->x64_opt_flags & AIR_X64_OPT_GRAPH_REGALLOC))
+    for (unsigned k=0;k<f->nb;k++) if (!x64_global_block_supported(f,k)) {graph_vec_ok=0; break;}
+  if (graph_vec_ok && !global_alloc && (f->x64_opt_flags & AIR_X64_OPT_GRAPH_REGALLOC))
     graph_done = x64_graph_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
                                     avail_cs, n_cs, incoming_gpr_mask,
                                     incoming_xmm_mask, leaf_reserved);
-  {
-    static int alloc_census = -1;
-    if (alloc_census < 0) alloc_census = getenv("AIR_ALLOC_CENSUS") != NULL;
-    if (alloc_census)
-      fprintf(stderr, "ALLOC_CENSUS kind=%s nv=%u nb=%u slots=%u remats=%u moves=%u\n",
-              global_alloc ? (regions ? "global_region" : "global")
-                           : (graph_done ? "graph" : "local"),
-              f->nv, f->nb, a->slots, L->remat_values, a->nmoves);
-  }
-
   X64ClobberRecord *clobber_records = NULL;
   if (!global_alloc || regions) {
   /* Per-value clobbers for the precomputed scan. One buffer sized by the
@@ -2991,7 +3019,12 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
        * checks, unchecked asm) keep the full spill; the per-register masks
        * decide GPRs and XMMs separately. */
       int precise_asm = rec && rec->precise_asm_only;
-      if (crosses_call && !precise_asm) {
+      /* Calls also have precise physical masks in long blocks. A vector
+       * live across an ordinary SysV call still has no preserved XMM home;
+       * route it to the full-width bridge, just as on the short-block scan. */
+      int vector_call = v->type == AIR_SVEC && !AIR_X64_WIN64 && !f->nasms &&
+                        call_pos < b->end && f->v[call_pos].op == AIR_CALL;
+      if (crosses_call && (!precise_asm || vector_call)) {
         /* A value that is still needed after the call can stay in a free
          * callee-saved register: calls preserve it, so no spill/reload is
          * needed at either side. Values that die at the call are not worth
@@ -3000,6 +3033,17 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
          * ordinary one-word call spill, even without regional splitting. */
         if (v->type == AIR_SVEC) {
           a->spill[i] = x64_temp_slot(&slots, v);
+          if (!classic && !holes && x64_local_vector_bridge(f, a, L, b, i, call_pos, end_use)) {
+            for (int j = 0; j < nxmm; j++) {
+              unsigned r = (unsigned)xmm_pool[j];
+              if (x_until[j] > i || (i < last_arg_pos && (incoming_xmm_mask & (1u << r))))
+                continue;
+              a->reg[i] = (int)r;
+              x_until[j] = end_use;
+              L->graph_splits = 1;
+              break;
+            }
+          }
           continue;
         }
         if (!air_is_float_type(v->type) && end_use > call_pos + 1) {
@@ -3426,6 +3470,16 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                     f->npins == 0 && a->var_slots == 0 && a->slots == 0 &&
                     f->extra_frame == 0 && eff_frame_size == 0 && f->neg_span == 0 &&
                     f->nasms == 0 && !L->fma_lit_disp;
+  {
+    static int alloc_census = -1;
+    if (alloc_census < 0) alloc_census = getenv("AIR_ALLOC_CENSUS") != NULL;
+    if (alloc_census)
+      fprintf(stderr, "ALLOC_CENSUS kind=%s nv=%u nb=%u slots=%u remats=%u moves=%u\n",
+              global_alloc ? (regions ? "global_region" : "global")
+                           : (graph_done ? "graph" : "local"),
+              f->nv, f->nb, a->slots, L->remat_values, a->nmoves);
+  }
+
   free(regions);
   free(clobber_records);
   {
@@ -3531,6 +3585,15 @@ static inline int x64_verify_allocation(const AirFunction *f,
       if (sp < -1) continue; /* Folded/remat/fused sentinel. */
 
       int is_xmm = air_is_xmm_type(v->type);
+      unsigned words = x64_spill_words(v);
+      /* On Win64 even XMM6..15 preserve only the low 128 bits. */
+      uint16_t preserved = is_xmm ? (words > 2 ? 0 : cs_xmm_mask) : cs_gpr_mask;
+      if (sp >= 0 && ((unsigned)sp >= a->slots || !words ||
+          words > a->slots - (unsigned)sp || (unsigned)sp % words)) {
+        fprintf(stderr, "AIR_ALLOC_VERIFY fail: spill=%d words=%u slots=%u v=%u\n",
+                sp, words, a->slots, i);
+        return 0;
+      }
       if (a->seg_off && a->seg_off[i] < a->seg_off[i + 1]) {
         for (unsigned si = a->seg_off[i]; si < a->seg_off[i + 1]; si++) {
           const AirSegment *sg = &a->segments[si];
@@ -3546,10 +3609,10 @@ static inline int x64_verify_allocation(const AirFunction *f,
               fprintf(stderr, "AIR_ALLOC_VERIFY fail: forbidden seg reg=%d v=%u\n", sg->reg, i);
               return 0;
             }
-            if (!L->graph_splits) {
+            {
               for (unsigned ci = 0; ci < ncalls; ci++) {
                 if (sg->start < call_pos[ci] && sg->end > call_pos[ci] + 1u &&
-                    !((is_xmm ? cs_xmm_mask : cs_gpr_mask) & bit) &&
+                    !(preserved & bit) &&
                     !x64_seg_bridged_after_call(f, a, i, call_pos[ci], sg->end)) {
                   fprintf(stderr, "AIR_ALLOC_VERIFY fail: seg reg=%d crosses call=%u v=%u\n", sg->reg, call_pos[ci], i);
                   return 0;
@@ -3570,7 +3633,9 @@ static inline int x64_verify_allocation(const AirFunction *f,
                   return 0;
                 }
             }
-          } else if (sg->spill >= 0 && (unsigned)sg->spill >= a->slots) {
+          } else if (sg->spill >= 0 &&
+                     ((unsigned)sg->spill >= a->slots || words > a->slots - (unsigned)sg->spill ||
+                      ((unsigned)sg->spill % words))) {
             fprintf(stderr, "AIR_ALLOC_VERIFY fail: seg spill=%d >= slots=%u v=%u\n", sg->spill, a->slots, i);
             return 0;
           }
@@ -3601,10 +3666,11 @@ static inline int x64_verify_allocation(const AirFunction *f,
           own[r] = (int)i;
           oend[r] = (same_arg && oend[r] > end) ? oend[r] : end;
         }
-        if (!L->graph_splits) {
+        {
           for (unsigned ci = 0; ci < ncalls; ci++) {
-            if (i < call_pos[ci] && end > call_pos[ci] + 1u &&
-                !((is_xmm ? cs_xmm_mask : cs_gpr_mask) & bit)) {
+            if (i < call_pos[ci] && end > call_pos[ci] + 1u && !(preserved & bit) &&
+                !(L->graph_splits && sp >= 0 && f->v[call_pos[ci]].op == AIR_CALL &&
+                  call_pos[ci] - i < X64G_SPLIT_DISTANCE)) {
               fprintf(stderr, "AIR_ALLOC_VERIFY fail: reg=%d crosses call=%u v=%u end=%u\n",
                       r, call_pos[ci], i, end);
               return 0;
@@ -3623,12 +3689,6 @@ static inline int x64_verify_allocation(const AirFunction *f,
               fprintf(stderr, "AIR_ALLOC_VERIFY fail: rcx crosses shift=%u v=%u\n", sh_pos[hi], i);
               return 0;
             }
-        }
-      } else if (sp >= 0) {
-        unsigned need = v->type == AIR_SVEC ? air_val_vec_bytes(v) / 8 : 1;
-        if ((unsigned)sp >= a->slots || need > a->slots - (unsigned)sp) {
-          fprintf(stderr, "AIR_ALLOC_VERIFY fail: spill=%d >= slots=%u v=%u\n", sp, a->slots, i);
-          return 0;
         }
       }
     }
@@ -5972,6 +6032,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         }
       }
 
+      /* Save wide graph homes before vzeroupper invalidates their upper lanes. */
+      if(L->graph_splits && v->op==AIR_CALL && !x64_graph_call_bridge(s,f,a,L,b,i,0)) return 0;
       int prev_zf = zf_val;
       int prev_cmp = cmp_val;
       zf_val = -1;
@@ -5987,7 +6049,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         int v256_live = fn_has_v256_var;
         if (!v256_live) {
           for (unsigned u = b->start; u < i; u++) {
-            if (air_val_vec_bytes(&f->v[u]) >= 32u && a->last[u] > i && a->reg[u] >= 0) {
+            if (air_val_vec_bytes(&f->v[u]) >= 32u && a->last[u] > i && x64_reg_at(a,u,i) >= 0) {
               v256_live = 1;
               break;
             }
@@ -6000,7 +6062,6 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
 
       unsigned debug_start=s->len;
-      if(L->graph_splits && v->op==AIR_CALL && !x64_graph_call_bridge(s,f,a,L,b,i,0)) return 0;
       switch (v->op) {
       case AIR_ARG: {
         unsigned idx = (unsigned)v->imm;

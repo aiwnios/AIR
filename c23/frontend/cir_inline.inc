@@ -653,6 +653,8 @@ static bool cir_inline_one(CirFn *to, size_t bidx, size_t pos,
   return true;
 }
 
+#include "cir_inline_pieces.inc"
+
 static bool cir_inline_module(CirModule *m, bool *touched) {
   if (!m || m->len < 2) return false;
   CirInlineInfo *info = calloc(m->len, sizeof *info);
@@ -773,6 +775,7 @@ static bool cir_inline_module(CirModule *m, bool *touched) {
       }
       if (!pass_changed || !nmulti) break;
     }
+    fn_changed |= cir_inline_packed_pair(caller);
     if (fn_changed) {
       bool was_elig = info[fi].eligible;
       cir_inline_screen(caller, &info[fi]);

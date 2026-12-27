@@ -439,7 +439,7 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
           if (v->op == AIR_STORE && air_aa_frame_offset(f, v->a, &off)) {
             ww = (unsigned)v->aux & 15u;
             hw = 1;
-          } else if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw)) {
+          } else if (air_aa_wide_op_raw(f, v, raddr, rw, &nr, &wa, &ww, &hw)) {
             if (hw && !air_aa_frame_offset(f, wa, &off)) hw = 0;
           } else if (inside &&
                      (air_simd_op_is_vec_store(v->op) ||

@@ -480,19 +480,27 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
    * When CIR carries declaration-level escape facts, skip escaping objects
    * and already-scalar locals immediately without re-proving escape. */
   const CirBlock *entry = &fn->blocks[0];
-  for (size_t k = 0; k < entry->len && ncands < CIR_SROA_MAX_CANDS; k++) {
-    const CirInst *i = &entry->inst[k];
-    if (i->op != CIR_LOCAL || !i->id || i->id >= max_id) continue;
-    if (i->subop & (CIR_LOCAL_ADDR_TAKEN | CIR_LOCAL_SCALAR))
-      continue;
-    if (i->imm < 4 || i->imm > CIR_SROA_MAX_BYTES) continue;
-    cands[ncands++] = (CirSroaCand){
-        .local_id = i->id,
-        .plain_record = (i->subop & CIR_LOCAL_PLAIN_RECORD) != 0,
-        .local_size = (unsigned)i->imm,
-        .loc = i->loc,
-        .ptr_ty = i->type,
-    };
+  /* The SIMD splitter is attempted first. Newly emitted width-sized fields
+   * are not compound records and must not consume this bounded window ahead
+   * of more records in a large inlined loop. */
+  int has_packed = vector_width == 16 || vector_width == 32;
+  for (int p = 0; p < (has_packed ? 2 : 1); ++p) {
+    for (size_t k = 0; k < entry->len && ncands < CIR_SROA_MAX_CANDS; k++) {
+      const CirInst *i = &entry->inst[k];
+      if (i->op != CIR_LOCAL || !i->id || i->id >= max_id) continue;
+      if (i->subop & (CIR_LOCAL_ADDR_TAKEN | CIR_LOCAL_SCALAR))
+        continue;
+      if (i->imm < 4 || i->imm > CIR_SROA_MAX_BYTES) continue;
+      bool compound = has_packed && i->imm > vector_width && !(i->imm % vector_width);
+      if (has_packed && compound != (p == 0)) continue;
+      cands[ncands++] = (CirSroaCand){
+          .local_id = i->id,
+          .plain_record = (i->subop & CIR_LOCAL_PLAIN_RECORD) != 0,
+          .local_size = (unsigned)i->imm,
+          .loc = i->loc,
+          .ptr_ty = i->type,
+      };
+    }
   }
   if (!ncands) return false;
 
@@ -875,7 +883,9 @@ static bool cir_sroa_module(CirModule *m, bool *touched, bool copy_out, bool sna
   unsigned total_locals = 0, total_slices = 0;
   for (size_t f = 0; f < m->len; f++) {
     bool fn_any = false;
-    for (unsigned pass = 0; pass < 3; pass++) {
+    /* A successful split exposes later compounds. Retry only when the previous
+     * sweep changed storage; the cap bounds compile work on pathological TUs. */
+    for (unsigned pass = 0; pass < 8; pass++) {
       bool retry = false;
       if (!cir_sroa_function(m->fns[f], copy_out, snapshot, &total_locals, &total_slices, &retry))
         break;

@@ -175,7 +175,7 @@ static inline uint8_t aa_frame_no_escape(const AirFunction *f, const AirAaFacts 
     if (f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA) {
       unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
       int hw = 0;
-      if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw)) {
+      if (air_aa_wide_op_raw(f, v, raddr, rw, &nr, &wa, &ww, &hw)) {
         if ((v->op == AIR_V128_STORE && v->b < f->nv && taint[v->b]) ||
             (v->op == AIR_V128_BIN_RR &&
              ((v->b < f->nv && taint[v->b]) || (v->c < f->nv && taint[v->c])))) {
@@ -748,7 +748,7 @@ static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
       } else {
         unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
         int hw = 0;
-        if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw)) {
+        if (air_aa_wide_op_raw(f, v, raddr, rw, &nr, &wa, &ww, &hw)) {
           if (hw) {
             int64_t woff = 0;
             if (air_aa_frame_offset_ex(facts, f, wa, &woff)) {
@@ -903,7 +903,7 @@ static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
       } else {
         unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
         int hw = 0;
-        if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw)) {
+        if (air_aa_wide_op_raw(f, v, raddr, rw, &nr, &wa, &ww, &hw)) {
           if (hw) {
             int64_t woff = 0;
             if (air_aa_frame_offset_ex(facts, f, wa, &woff)) {
@@ -975,7 +975,7 @@ static unsigned air_aa_bitset_private_dse(AirFunction *f,
     } else {
       unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
       int hw = 0;
-      if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw)) {
+      if (air_aa_wide_op_raw(f, v, raddr, rw, &nr, &wa, &ww, &hw)) {
         for (unsigned r = 0; r < nr; r++) {
           int64_t roff = 0;
           if (!air_aa_frame_offset_ex(facts, f, raddr[r], &roff)) continue;
@@ -1048,7 +1048,7 @@ static unsigned air_aa_bitset_private_dse(AirFunction *f,
       } else {
         unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
         int hw = 0;
-        if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw) && nr)
+        if (air_aa_wide_op_raw(f, v, raddr, rw, &nr, &wa, &ww, &hw) && nr)
           use[k] |= valid_mask & ~def[k];
       }
     }
@@ -1128,7 +1128,7 @@ static unsigned air_aa_bitset_private_dse(AirFunction *f,
       } else {
         unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
         int hw = 0;
-        if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw) && nr)
+        if (air_aa_wide_op_raw(f, v, raddr, rw, &nr, &wa, &ww, &hw) && nr)
           live = valid_mask;
       }
     }
@@ -1677,8 +1677,40 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
       } else if (v->op == AIR_VSET) {
         /* A compiler-owned virtual slot is not ordinary memory. */
       } else if ((f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA) &&
+                 v->op == AIR_V128_LOAD && !v->aux && v->type == AIR_SVEC) {
+        /* Repeated packed loads in a straight-line arithmetic chain are
+         * bit-identical until a possibly aliasing write. Use existing
+         * scalar/copy/call invalidation. An unknown pointer only matches
+         * an identical address expression and is killed by unknown stores.
+         * Do not turn a distant reload into a long-lived vector spill. */
+        unsigned width = air_val_vec_bytes(v);
+        AirAaAccess acc = {0};
+        acc.width = width;
+        (void)air_aa_access(facts, f, i, &acc);
+        unsigned hit = UINT_MAX;
+        for (unsigned j = navail; j-- > 0;) {
+          const AaLoad *e = &avail[j];
+          if (e->type == AIR_SVEC && e->width == width && !e->aux &&
+              e->value < i && i - e->value <= 64 &&
+              (e->addr == v->a || air_aa_access_same_location(facts, &e->acc, &acc) ||
+               aa_same_addr_expr(f, b, e->addr, v->a, 0))) {
+            hit = e->value;
+            break;
+          }
+        }
+        if (hit != UINT_MAX) {
+          replacement[i] = hit + 1;
+          count++;
+        } else {
+          if (navail == AA_AVAIL_MAX) {
+            memmove(avail, avail + 1, (AA_AVAIL_MAX - 1) * sizeof *avail);
+            navail--;
+          }
+          avail[navail++] = (AaLoad){i, v->a, width, 0, AIR_SVEC, acc, 0};
+        }
+      } else if ((f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA) &&
                  (v->op == AIR_V128_LOAD || v->op == AIR_MEMCMP_SMALL)) {
-        /* Read-only wide memory ops cannot invalidate cached scalar loads. */
+        /* Aligned loads may trap. Leave them at their original positions. */
       } else if ((f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA) &&
                  (v->op == AIR_V128_STORE || v->op == AIR_V128_BIN_RR ||
                   v->op == AIR_V128_BIN_MEM || v->op == AIR_V128_LANE_MEM ||
@@ -1860,7 +1892,7 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
         } else {
           unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
           int hw = 0;
-          if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw)) {
+          if (air_aa_wide_op_raw(f, v, raddr, rw, &nr, &wa, &ww, &hw)) {
             for (unsigned r = 0; r < nr; r++) {
               int64_t roff = 0;
               if (!air_aa_frame_offset_ex(facts, f, raddr[r], &roff)) continue;
@@ -1900,7 +1932,7 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
       }
       unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
       int hw = 0;
-      if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw)) {
+      if (air_aa_wide_op_raw(f, v, raddr, rw, &nr, &wa, &ww, &hw)) {
         for (unsigned r = 0; r < nr && !overflow; r++) {
           int64_t roff = 0;
           if (!air_aa_frame_offset_ex(facts, f, raddr[r], &roff)) continue;

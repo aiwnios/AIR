@@ -384,9 +384,168 @@ static void cold_callee_saved_avoided(void) {
   air_text_free(p);
 }
 
+/* Force twenty distinct lane patterns to survive an opaque SysV call. Inputs,
+ * guards and untouched upper lanes have an independent byte-for-byte oracle.
+ * A one-word home, a wrong bank, a late wide save or an overlapping spill
+ * overwrites a different pattern; simply checking lane zero would miss it. */
+static void clobber_lanes(void) {
+  if (__builtin_cpu_supports("avx")) {
+    __asm__ volatile ("vzeroall" ::: "memory");
+    return;
+  }
+  __asm__ volatile ("pxor %%xmm0,%%xmm0; pxor %%xmm1,%%xmm1; pxor %%xmm2,%%xmm2;"
+                    "pxor %%xmm3,%%xmm3; pxor %%xmm4,%%xmm4; pxor %%xmm5,%%xmm5;"
+                    "pxor %%xmm6,%%xmm6; pxor %%xmm7,%%xmm7; pxor %%xmm8,%%xmm8;"
+                    "pxor %%xmm9,%%xmm9; pxor %%xmm10,%%xmm10; pxor %%xmm11,%%xmm11;"
+                    "pxor %%xmm12,%%xmm12; pxor %%xmm13,%%xmm13;"
+                    ::: "xmm0","xmm1","xmm2","xmm3","xmm4","xmm5","xmm6","xmm7",
+                        "xmm8","xmm9","xmm10","xmm11","xmm12","xmm13");
+}
+/* Win64 promises low 128 bits of XMM6..15, not the upper lanes. */
+__attribute__((ms_abi,noinline)) static void clobber_win(void) {
+  __asm__ volatile ("pxor %%xmm0,%%xmm0; pxor %%xmm1,%%xmm1; pxor %%xmm2,%%xmm2;"
+                    "pxor %%xmm3,%%xmm3; pxor %%xmm4,%%xmm4; pxor %%xmm5,%%xmm5"
+                    ::: "xmm0","xmm1","xmm2","xmm3","xmm4","xmm5","memory");
+  if (__builtin_cpu_supports("avx")) __asm__ volatile ("vzeroupper" ::: "memory");
+}
+typedef void (__attribute__((ms_abi)) *WinClobber)(void);
+typedef uint64_t (__attribute__((ms_abi)) *WinFn)(void *,void *,WinClobber);
+static void vector_bridges(unsigned max_width, int graph, int execute) {
+  enum { N=20, STRIDE=72 };
+  AirValue v[320];unsigned n=0,id[N],width[N];
+#define ADDNODE(...) (v[n]=(AirValue){__VA_ARGS__}, n++)
+  ADDNODE(.op=AIR_ARG,.type=AIR_U64);
+  ADDNODE(.op=AIR_ARG,.type=AIR_U64,.imm=1);
+  ADDNODE(.op=AIR_ARG,.type=AIR_U64,.imm=2);
+  unsigned classes=max_width==64 ? 3 : max_width/16;
+  for(unsigned j=0;j<N;j++){
+    width[j]=16u << (j%classes);
+    unsigned off=ADDNODE(.op=AIR_IMM,.type=AIR_U64,.imm=j*STRIDE);
+    unsigned ptr=ADDNODE(.op=AIR_ADD,.type=AIR_U64,.a=0,.b=off);
+    id[j]=ADDNODE(.op=AIR_V128_LOAD,.type=AIR_SVEC,.vec_bytes=width[j],.a=ptr);
+  }
+  ADDNODE(.op=AIR_CALL,.type=AIR_U64,.a=2);
+  for(unsigned round=0;round<3;round++) for(unsigned j=N;j-->0;){
+    unsigned off=ADDNODE(.op=AIR_IMM,.type=AIR_U64,.imm=(round*N+j)*STRIDE);
+    unsigned ptr=ADDNODE(.op=AIR_ADD,.type=AIR_U64,.a=1,.b=off);
+    ADDNODE(.op=AIR_V128_STORE,.type=AIR_U64,.a=ptr,.b=id[j]);
+  }
+  unsigned zero=ADDNODE(.op=AIR_IMM,.type=AIR_U64,.imm=0);
+#undef ADDNODE
+  AirBlock b={.end=n,.exit=AIR_RET,.result=zero};
+  AirCall c={.short_data_idx=-1};
+  uint8_t abi[]={0,0,0};
+  AirX64OptStats stats={0};
+  AirFunction f={.v=v,.nv=n,.block=&b,.nb=1,.argc=3,.param_f64=abi,.is_aot=1,
+      .calls=&c,.ncalls=1,.use_avx=max_width>16,.x64_opt_stats=&stats,
+      .x64_opt_flags=graph==2 ? AIR_X64_OPT_CALL_AFFINITY : graph ? AIR_X64_OPT_GRAPH_REGALLOC : AIR_X64_OPT_GLOBAL_REGALLOC,
+      .target_features=(max_width>=32 ? AIR_FEATURE_AVX2 : 0) | (max_width==64 ? AIR_FEATURE_AVX512F : 0)};
+  assert(air_valid(&f));
+  if(!execute) {
+    AirAllocation a={0};X64Layout l={0};
+    assert(air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
+    if(graph==2) assert(l.graph_splits && !stats.graph_regalloc_done);
+    else if(graph) assert(stats.graph_regalloc_done && l.graph_splits); else assert(a.seg_off && a.nmoves);
+    unsigned char taken[256]={0}; assert(a.slots<sizeof taken);
+    unsigned bridged=0;
+    for(unsigned j=0;j<N;j++){
+      int slot=a.spill[id[j]];
+      if(!graph) for(unsigned m=0;m<a.nmoves;m++) if(a.seg_moves[m].value==id[j]) {
+        slot=a.seg_moves[m].slot; if(!a.seg_moves[m].load) ++bridged;
+      }
+      unsigned words=width[j]/8;
+      assert(slot>=0 && !(slot%words) && (unsigned)slot+words<=a.slots);
+      for(unsigned k=0;k<words;k++) {assert(!taken[slot+k]);taken[slot+k]=1;}
+    }
+    if(!graph) assert(bridged);
+    /* Corrupt a real binding: an eight-byte bridge or a misaligned slot
+       must not pass the allocator's own verifier. */
+    assert(x64_verify_allocation(&f,&a,&l));
+    if(graph) {
+      unsigned i=id[0]; int old=a.spill[i]; assert(old>=0);
+      a.spill[i]=(int)a.slots-1;
+      assert(!x64_verify_allocation(&f,&a,&l));
+      a.spill[i]=old+1;
+      assert(!x64_verify_allocation(&f,&a,&l));
+      a.spill[i]=old;
+    } else {
+      int mutated=0;
+      for(unsigned j=0;j<N && !mutated;j++)
+        for(unsigned k=a.seg_off[id[j]];k<a.seg_off[id[j]+1];k++){
+          AirSegment *s=&a.segments[k];if(s->reg>=0 || s->spill<0)continue;
+          int old=s->spill;s->spill=(int)a.slots-1;
+          assert(!x64_verify_allocation(&f,&a,&l));
+          s->spill=old;mutated=1;break;
+        }
+      assert(mutated);
+    }
+    free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
+    free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);
+    return;
+  }
+  AirMachineCode mc={0};assert(air_compile(execute==2 ? AIR_TARGET_X64_WIN64 : AIR_TARGET_X64_SYSV,&f,&mc));
+  void *page=mmap(NULL,mc.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page!=MAP_FAILED);memcpy(page,mc.bytes,mc.size);assert(!mprotect(page,mc.size,PROT_READ|PROT_EXEC));
+  unsigned char src[N*STRIDE+2],got[3*N*STRIDE+2],want[sizeof got];
+  uint64_t (*fn)(void*,void*,void(*)(void))=page;
+  for(unsigned seed=0;seed<8;seed++){
+    for(unsigned j=0;j<sizeof src;j++)src[j]=(unsigned char)(j*131u+(j>>4)*7+seed*3);
+    memset(got,0xd3,sizeof got);memcpy(want,got,sizeof want);
+    for(unsigned round=0;round<3;round++)for(unsigned j=0;j<N;j++)
+      memcpy(want+1+(round*N+j)*STRIDE,src+1+j*STRIDE,width[j]);
+    uint64_t ret=execute==2 ? ((WinFn)page)(src+1,got+1,clobber_win) : fn(src+1,got+1,clobber_lanes);
+    assert(ret==0 && !memcmp(got,want,sizeof got));
+  }
+  assert(!munmap(page,mc.size));air_machine_code_dispose(&mc);
+}
+
+
+/* Past the bounded interference matrix's cap, a call-free function still
+ * gets the ordinary top-ten XMM homes. Check the actual map independently
+ * of whether CSE could simplify some of this fixture's arithmetic. */
+static void xmm_color_decline(void) {
+  enum { USED=12, COUNT=2049 };
+  AirVar *vars=calloc(COUNT,sizeof *vars);
+  assert(vars);
+  for(unsigned j=0;j<COUNT;j++) vars[j]=(AirVar){.type=AIR_F64,.uses=j<USED?3:0};
+  AirValue v[64]; unsigned n=0, sum=0;
+  v[n++]=(AirValue){.op=AIR_ARG,.type=AIR_F64};
+  for(unsigned j=0;j<USED;j++)v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_F64,.a=0,.imm=j};
+  unsigned pivot=n;
+  for(unsigned j=0;j<USED;j++){
+    unsigned read=n;v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_F64,.imm=j};
+    if(j){unsigned prev=sum;sum=n;v[n++]=(AirValue){.op=AIR_FADD,.type=AIR_F64,.a=prev,.b=read};}
+    else sum=read;
+  }
+  AirBlock b[]={{.end=pivot,.exit=AIR_NEXT},{.start=pivot,.end=n,.exit=AIR_RET,.result=sum}};
+  uint8_t abi=1;
+  AirFunction f={.v=v,.nv=n,.block=b,.nb=2,.vars=vars,.nvars=COUNT,.argc=1,.param_f64=&abi,
+      .ret_f64=1,.is_aot=1,.x64_opt_flags=AIR_X64_OPT_VIRTUAL_SSA};
+  unsigned last[64]={0};int reg[64],spill[64];
+  AirAllocation a={.last=last,.reg=reg,.spill=spill}; X64Layout l={0};
+  assert(air_valid(&f));
+  for(unsigned j=0;j<2;j++)air_liveness_block(&f,&a,&b[j]);
+  assert(x64_allocate(&f,&a,&l));
+  unsigned count=0,mask=0;
+  for(unsigned j=0;j<USED;j++) if(a.var_reg[j]>=0) {
+    unsigned r=(unsigned)a.var_reg[j];assert(r>=4&&r<14&&!(mask&(1u<<r)));
+    mask|=1u<<r;count++;
+  }
+  assert(count==10);
+  free(l.arg_is_reg);free(l.arg_loc);free(a.var_reg);free(a.var_slot);free(vars);
+}
 int main(void) {
   cold_callee_saved_avoided();
   acyclic_backward_weights();
+  xmm_color_decline();
+  for(int graph=0;graph<=2;graph++) for(unsigned width=16;width<=64;width*=2) {
+    vector_bridges(width,graph,0);
+    if(width==16 || (width==32 && __builtin_cpu_supports("avx2")) ||
+        (width==64 && __builtin_cpu_supports("avx512f"))) {
+      vector_bridges(width,graph,1);
+      vector_bridges(width,graph,2);
+    }
+  }
   loop_home();
   large_slot_snapshot(0);
   large_slot_snapshot(1);
