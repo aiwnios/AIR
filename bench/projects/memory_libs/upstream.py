@@ -42,7 +42,8 @@ def build(name, src, dest, cfg, cc, gcc, opt, timeout, compile_one, digest):
         base=src/"src"; flags+=["-DHAVE_CONFIG_H","-DPCRE2_STATIC","-I"+str(cfg),"-I"+str(base)]
         # pcre2test reads internals and requires the POSIX shim in addition
         # to pcre2-8. Both translation units use the *tested* compiler.
-        tools={"pcre2test":[base/"pcre2test.c",base/"pcre2posix.c"]}
+        tools={"pcre2test":[base/"pcre2test.c",base/"pcre2posix.c"],
+               "pcre2grep":[base/"pcre2grep.c"]}
     else:
         flags+=["-DLIBXML_STATIC",'-DSYSCONFDIR="/etc"',"-I"+str(cfg),
                 "-I"+str(src),"-I"+str(src/"include")]
@@ -61,12 +62,19 @@ def build(name, src, dest, cfg, cc, gcc, opt, timeout, compile_one, digest):
             if r["rc"]==0:objs.append(obj)
         if len(objs)!=len(sources):continue
         binary=d/tool
-        rec["link"]=compile_one([gcc,*objs,dest/"libtested.a",*console_libs,"-pthread","-lm","-ldl","-o",binary],
+        libs=console_libs
+        if tool=="pcre2grep":
+            config=(cfg/"config.h").read_text()
+            libs=[lib for macro,lib in (("SUPPORT_LIBZ","-lz"),("SUPPORT_LIBBZ2","-lbz2"))
+                  if re.search(r"^\s*#\s*define\s+"+macro+r"\s+1\b",config,re.M)]
+        rec["link"]=compile_one([gcc,*objs,dest/"libtested.a",*libs,"-pthread","-lm","-ldl","-o",binary],
                                 d/(tool+"-link.log"),timeout)
         if rec["link"]["rc"]:continue
         rec.update(ready=True,binary_sha256=digest(binary))
         if tool=="pcre2test":
             rec["later_command"]=shlex.join(map(str,[binary,"-8","-tm","1",src/"testdata/testinput1"]))
+        elif tool=="pcre2grep":
+            rec["later_command"]=shlex.join(map(str,[binary,"-c","^[a-zA-Z]",src/"testdata/testinput1"]))
         elif tool=="xmllint":
             rec["later_command"]=shlex.join(map(str,[binary,"--nonet","--noout","--timing",src/"test/XPath/docs/simple"]))
         elif tool=="mtest":

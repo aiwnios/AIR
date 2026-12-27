@@ -220,6 +220,8 @@ def main():
     q.add_argument("--out",type=Path,required=True);q.add_argument("--cache",type=Path,required=True)
     q.add_argument("--rounds",type=positive,default=3);q.add_argument("--scale",choices=["smoke","full"],default="smoke")
     q.add_argument("--cpu",type=int)
+    q.add_argument("--valkey-pipeline",type=positive,default=1,
+                   help="requests per batch for valkey-benchmark (must divide the request count)")
     q=sp.add_parser("run",help="supplementary custom correctness workloads and A/A/B rounds")
     q.add_argument("--reference",type=Path,required=True);q.add_argument("--candidate",type=Path)
     q.add_argument("--out",type=Path,required=True);q.add_argument("--rounds",type=positive,default=3)

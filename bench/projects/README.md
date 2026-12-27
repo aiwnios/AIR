@@ -80,6 +80,7 @@ These runners preserve the original default 11-workload matrix. They pin upstrea
 
 - [LMDB, PCRE2, libxml2](memory_libs/README.md): `memory_libs/run.py`, including upstream `mtest`/`mdb_stat`, `pcre2test`, and `xmllint` tools.
 - [Git, Valkey, CPython](large_apps/README.md): `large_apps/driver.py`, including Git's `t/perf`, `valkey-benchmark`, and pinned pyperformance workloads.
+- [History replay](large_apps/README.md#history-replay): run Git, PCRE2, CPython and Valkey on the same changelog and check every intermediate result.
 - Box2D v3.0.0: see the native SIMDe and upstream benchmark options below.
 
 Prepare or build each independently, or use the unified `bench/projects/suite.py` entrypoint to list, prepare, build, and run any combination of all 17 pinned projects (`core`, `box2d`, `memory_libs`, `large_apps`) while still delegating to each suite's authoritative runner:

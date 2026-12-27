@@ -39,12 +39,15 @@ def timed_cmd(cmd,cwd,env):
                 "peak_rss_kib":ru.ru_maxrss,"preview":output.read(160).hex(),"command":list(map(str,cmd))}
 
 
+def fixture_size(scale):
+    # commits, files, rows per file
+    return (24, 24, 40) if scale == "smoke" else (1024, 256, 180)
+
+
 def make_git_repo(git,root,scale,env):
     bare=root/"fixture.git"
     subprocess.run([git,"init","--bare","--initial-branch=main","--template=",bare],env=env,check=True,stdout=subprocess.DEVNULL)
-    n=24 if scale=="smoke" else 1024
-    files=24 if scale=="smoke" else 256
-    lines=40 if scale=="smoke" else 180
+    n,files,lines=fixture_size(scale)
     fixture=root/"fast-import.txt"
     def put(s): stream.write(s.encode("ascii"))
     with fixture.open("wb") as stream:
@@ -84,9 +87,8 @@ def recv(f):
     raise RuntimeError(f"server error/invalid response {tag!r} {line[:160]!r}")
 
 
-def valkey(binary,scale,env):
-    n=1024 if scale=="smoke" else 1048576
-    stride=1 if scale=="smoke" else 256
+@contextlib.contextmanager
+def valkey_server(binary,env):
     with tempfile.TemporaryDirectory(prefix="air-valkey-",dir="/tmp") as tmp:
         path=Path(tmp)/"s"
         cmd=[binary,"--port","0","--unixsocket",str(path),"--unixsocketperm","700",
@@ -104,42 +106,49 @@ def valkey(binary,scale,env):
                 except (FileNotFoundError,ConnectionRefusedError):
                     if time.monotonic()>=until: raise RuntimeError("private UNIX socket startup timed out")
                     time.sleep(.02)
-            with so.makefile("rb") as f:
-                def command(*parts):
-                    so.sendall(wire(parts)); return recv(f)
-                if command(b"PING")!=b"PONG": raise ValueError("PING")
-                def key(i): return b"k:%08x"%i
-                def value(i): return b"v:%08x:"%i+b"abcdef"*8
-                times={}; p99={}; counts={}; h=hashlib.sha256()
-                for op in ("SET","GET"):
-                    samples=[]; start=time.perf_counter()
-                    for i in range(n):
-                        j=i if op=="SET" else ((i*65537+17) % n)
-                        v=value(j); k=key(j); sampled=i%stride==0
-                        if sampled: tick=time.perf_counter_ns()
-                        ans=command(b"SET",k,v) if op=="SET" else command(b"GET",k)
-                        if sampled: samples.append(time.perf_counter_ns()-tick)
-                        if ans != (b"OK" if op=="SET" else v): raise ValueError(f"{op} reply mismatch at {i}")
-                        if op=="GET": h.update(ans)
-                    times[op]=time.perf_counter()-start
-                    p99[op]=sorted(samples)[math.ceil(.99*len(samples))-1]/1000
-                    counts[op]=len(samples)
-                if int(command(b"DBSIZE"))!=n: raise ValueError("DBSIZE")
-                info=command(b"INFO",b"memory")
-                if b"mem_allocator:libc" not in info: raise ValueError("server not using required libc allocator")
-                so.sendall(wire((b"SHUTDOWN",b"NOSAVE")))
-            _,st,ru=os.wait4(proc.pid,0); proc.returncode=os.waitstatus_to_exitcode(st)
-            if proc.returncode: raise RuntimeError(f"server exit {proc.returncode}")
-            return {"sha256":h.hexdigest(),"keys":n,"wall_s":sum(times.values()),"phase_s":times,
-                    "phase_ops_s":{k:n/v for k,v in times.items()},"roundtrip_p99_us":p99,
-                    "sample_count":counts,"server_cpu_including_startstop_s":ru.ru_utime+ru.ru_stime,
-                    "peak_rss_kib":ru.ru_maxrss,"command":cmd}
+            yield so,proc,cmd
         finally:
             so.close()
             if proc.poll() is None:
                 proc.terminate()
                 try: proc.wait(timeout=5)
                 except subprocess.TimeoutExpired: proc.kill();proc.wait()
+
+
+def valkey(binary,scale,env):
+    n=1024 if scale=="smoke" else 1048576
+    stride=1 if scale=="smoke" else 256
+    with valkey_server(binary,env) as (so,proc,cmd):
+        with so.makefile("rb") as f:
+            def command(*parts):
+                so.sendall(wire(parts)); return recv(f)
+            if command(b"PING")!=b"PONG": raise ValueError("PING")
+            def key(i): return b"k:%08x"%i
+            def value(i): return b"v:%08x:"%i+b"abcdef"*8
+            times={}; p99={}; counts={}; h=hashlib.sha256()
+            for op in ("SET","GET"):
+                samples=[]; start=time.perf_counter()
+                for i in range(n):
+                    j=i if op=="SET" else ((i*65537+17) % n)
+                    v=value(j); k=key(j); sampled=i%stride==0
+                    if sampled: tick=time.perf_counter_ns()
+                    ans=command(b"SET",k,v) if op=="SET" else command(b"GET",k)
+                    if sampled: samples.append(time.perf_counter_ns()-tick)
+                    if ans != (b"OK" if op=="SET" else v): raise ValueError(f"{op} reply mismatch at {i}")
+                    if op=="GET": h.update(ans)
+                times[op]=time.perf_counter()-start
+                p99[op]=sorted(samples)[math.ceil(.99*len(samples))-1]/1000
+                counts[op]=len(samples)
+            if int(command(b"DBSIZE"))!=n: raise ValueError("DBSIZE")
+            info=command(b"INFO",b"memory")
+            if b"mem_allocator:libc" not in info: raise ValueError("server not using required libc allocator")
+            so.sendall(wire((b"SHUTDOWN",b"NOSAVE")))
+        _,st,ru=os.wait4(proc.pid,0); proc.returncode=os.waitstatus_to_exitcode(st)
+        if proc.returncode: raise RuntimeError(f"server exit {proc.returncode}")
+        return {"sha256":h.hexdigest(),"keys":n,"wall_s":sum(times.values()),"phase_s":times,
+                "phase_ops_s":{k:n/v for k,v in times.items()},"roundtrip_p99_us":p99,
+                "sample_count":counts,"server_cpu_including_startstop_s":ru.ru_utime+ru.ru_stime,
+                "peak_rss_kib":ru.ru_maxrss,"command":cmd}
 
 
 def load_build(dir):

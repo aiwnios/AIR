@@ -65,6 +65,9 @@ target-built archive. Driver compilation failures are reported separately.
   not an invented official speed corpus. Choose a higher repeat count for
   timing later. Output includes deliberately non-matching/error test cases;
   a successful timing invocation is not a full upstream test-suite result.
+  The runner also builds the release's `pcre2grep` with that compiler and
+  archive for [history replay](../large_apps/README.md#history-replay).
+  It links zlib and bzip2 when enabled by the upstream configuration.
 * **libxml2:** the original `xmllint --nonet --noout --timing FILE` reports
   parse/free timings. The pinned `test/XPath/docs/simple` is a *tiny smoke
   input*, not a performance result. For a separate XPath run use

@@ -59,6 +59,9 @@ build is required; any failed or mismatched build cannot be used for timings.
   Each operation issues 4,096 (smoke) or 1,048,576 (full) requests with a key
   range of that size; random requests do **not** imply all distinct keys are
   resident. Latency includes local client and transport, not just server CPU.
+  To reduce the number of socket round trips, repeat `upstream` in a fresh
+  directory with `--valkey-pipeline 64`. The default depth is one. The depth
+  must divide the request count. Compare throughput at the same depth.
 * CPython builds its normal executable **and extension modules** with
   `--without-ensurepip --disable-test-modules`. The pyperformance scripts are
   executed directly, not the whole suite. Pure pyperf 2.9.0 and its psutil
@@ -101,3 +104,54 @@ archive preserves existing 3.13.2 caches. For a host with a parallel OpenSSL
 installation, pass `--openssl-pkg-config-path DIR` to the build driver or
 `suite.py run` (for example `/usr/lib/openssl-3/pkgconfig` on Arch). The same
 explicit directory is used for every compiler and recorded in the build receipt.
+
+## History replay
+
+This optional workload measures four stages of one job. All stages in an
+arm use the same compiler and optimization tier. The fixed host client sends
+the same bytes to each Valkey server.
+
+1. Git generates zero-context patches in chronological order, including the
+   root commit. The input is the same synthetic repository used by `t/perf`.
+2. The upstream `pcre2grep` CLI extracts insertions and deletions using four
+   captures. It links the tested PCRE2-8 library with JIT disabled.
+3. Each built Python reconstructs the live rows, checks removed values and
+   sorts surviving rows by update count, breaking ties by file and row.
+4. A fresh Valkey instance receives HSET and ZADD for each row, then HGET
+   and ZRANK. The client batches 128 rows at a time over a private Unix
+   socket and checks every reply, including the rank of every tied entry.
+
+From the AIR root, use new external directories and a logical CPU allowed
+on the host. Add the OpenSSL option above to `suite.py run` where needed.
+
+```sh
+S=/tmp/air-history-sources
+B=/tmp/air-history-builds
+python3 bench/projects/suite.py prepare --source-root "$S" --suite large_apps --project pcre2
+python3 bench/projects/suite.py run --source-root "$S" --out "$B" \
+    --suite large_apps --project pcre2 --mode build-only --upstream \
+    --aircc "$PWD/build/aircc" --opt O3 --jobs 4
+python3 bench/projects/large_apps/history.py --apps "$B/large_apps" \
+    --memory "$B/memory_libs" --out /tmp/air-history-run --scale full --rounds 7 --cpu 2
+```
+
+Full scale replays 1,024 commits and ranks 46,080 final rows. Omit
+`--scale full` for a 24-commit smoke test. All arms warm up before timing.
+Each round shuffles GCC, a second run of the same GCC binaries, and AIRcc.
+Git, PCRE2 and Python must reproduce the GCC warmup SHA-256 at every stage
+before the next stage runs. Valkey traffic is prepared once from that
+verified snapshot. A mismatch fails the run and suppresses the summary.
+
+To compare two AIR revisions in the same rounds, add
+`--baseline-apps "$OLD/large_apps" --baseline-memory "$OLD/memory_libs"`
+using an earlier suite build at the same optimization tier. The runner
+checks the earlier receipts and adds the old AIR binaries to the shuffle.
+Each stage reports `aircc_over_baseline`, the median of the paired elapsed
+time ratios. A value of 0.80 means the new build took 20% less time.
+
+`results.json` includes the fixture, binary and harness digests, raw wall
+times, per-arm medians and median within-round ratios. Inspect the repeated
+GCC ratio for noise. The sum covers the four sequential stages, including
+file I/O, process startup for the first three stages and client reply checks.
+It excludes fixture generation, hashing, packet construction and server
+startup/shutdown. The sum describes this particular workload mix only.

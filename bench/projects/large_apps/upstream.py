@@ -2,6 +2,7 @@
 import csv
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -43,8 +44,17 @@ def git_tests(d,fixture,out,env,rounds):
     # Invoke each upstream test directly so a failed first script cannot be
     # masked by a later successful shell test or report aggregation.
     if not Path("/usr/bin/time").is_file(): raise ValueError("Git t/perf requires GNU time in /usr/bin/time")
-    prefix="air"+__import__('hashlib').sha256(str(out).encode()).hexdigest()[:12]+"."
-    e=dict(env,PERF_RESULTS_PREFIX=prefix,GIT_PERF_REPO=str(fixture),GIT_PERF_LARGE_REPO=str(fixture),GIT_PERF_REPEAT_COUNT=str(rounds))
+    # Git 2.48 sources GIT-BUILD-OPTIONS *after* reading the environment,
+    # resetting the fixture and repeat count. Keep the original build intact.
+    build=out/"build"
+    build.mkdir()
+    for name in ("git","bin-wrappers","t","templates"):
+        (build/name).symlink_to(src/name)
+    options=build/"GIT-BUILD-OPTIONS"
+    options.write_text((src/options.name).read_text() + "\n" + "".join(
+        f"{key}={shlex.quote(str(value))}\n" for key,value in
+        (("GIT_PERF_REPO",fixture),("GIT_PERF_LARGE_REPO",fixture),("GIT_PERF_REPEAT_COUNT",rounds))))
+    e=dict(env,GIT_BUILD_DIR=str(build),TEST_OUTPUT_DIRECTORY_OVERRIDE=str(out))
     for script in GIT_TESTS:
         if not (src/"t/helper/test-tool").is_file() or not (src/"bin-wrappers/git").is_file():
             raise ValueError("pinned Git test helpers or bin-wrappers missing; see build instructions")
@@ -52,14 +62,14 @@ def git_tests(d,fixture,out,env,rounds):
         argv=logged(["sh","./"+script],perf,e,log)
         if any(line.startswith("not ok") for line in log.read_text(errors="replace").splitlines()):
             raise RuntimeError(f"upstream Git test failure in {log}")
-        files=sorted(((perf/"test-results").glob(prefix+script[:-3]+".*.result")))
+        files=sorted((out/"test-results").glob(script[:-3]+".*.result"))
         if not files: raise RuntimeError("no per-test timing files; inspect "+str(log))
         for f in files: shutil.copy2(f,out/f.name)
         records.append(dict(command=argv,source_sha256=digest(perf/script),files=[f.name for f in files]))
     return records
 
 
-def server_benchmark(d,client,out,env,scale,rounds):
+def server_benchmark(d,client,out,env,scale,rounds,pipeline):
     records=[]
     for i in range(rounds):
         with tempfile.TemporaryDirectory(prefix="air-valkey-",dir="/tmp") as t:
@@ -79,7 +89,7 @@ def server_benchmark(d,client,out,env,scale,rounds):
                     with s.makefile("rb") as f: info=recv(f)
                 if b"mem_allocator:libc" not in info: raise ValueError("Valkey allocator mismatch")
                 n=4096 if scale=="smoke" else 1048576
-                cmd=[client,"-s",str(sock),"-t","set,get","-n",str(n),"-r",str(n),"-c","1","-P","1","-d","64","--seed","47937","--csv"]
+                cmd=[client,"-s",str(sock),"-t","set,get","-n",str(n),"-r",str(n),"-c","1","-P",str(pipeline),"-d","64","--seed","47937","--csv"]
                 raw=out/f"benchmark-{i}.csv"
                 logged(cmd,t,env,raw)
                 with raw.open() as f: rows=list(csv.DictReader(f))
@@ -96,6 +106,10 @@ def server_benchmark(d,client,out,env,scale,rounds):
 
 def official(a):
     ref=load_build(a.reference);app=ref["app"];arms={"reference":ref}
+    if a.valkey_pipeline != 1 and app != "valkey":
+        raise ValueError("--valkey-pipeline only applies to Valkey")
+    if app == "valkey" and (4096 if a.scale == "smoke" else 1048576) % a.valkey_pipeline:
+        raise ValueError("pipeline must divide the request count")
     if a.candidate:
         c=load_build(a.candidate)
         if (c["app"],c["pin"],c["opt"])!=(app,ref["pin"],ref["opt"]): raise ValueError("mismatched arms")
@@ -114,11 +128,12 @@ def official(a):
             site,suite,report["assets"]=python_assets(outside(a.cache),out)
         else:
             client=Path(ref["src"])/"src/valkey-benchmark"
+            report["pipeline"]=a.valkey_pipeline
             report["fixed_reference_client_sha256"]=digest(client)
         for label,b in arms.items():
             dest=out/label;dest.mkdir()
             if app=="git": obs=git_tests(b,fixture,dest,env,a.rounds)
-            elif app=="valkey": obs=server_benchmark(b,client,dest,env,a.scale,a.rounds)
+            elif app=="valkey": obs=server_benchmark(b,client,dest,env,a.scale,a.rounds,a.valkey_pipeline)
             else:
                 obs=[]
                 for name in PY_TESTS:
