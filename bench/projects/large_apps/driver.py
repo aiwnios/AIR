@@ -42,8 +42,13 @@ def outside(path):
     return path
 
 
+def archive_path(root, app):
+    # CPython has a rolling release pin; preserve older comparison inputs.
+    return root / (f"cpython-{PINS[app]['tag']}.tar.gz" if app == "cpython" else app + ".tar.gz")
+
+
 def pin_archive(root, app):
-    f = root / (app + ".tar.gz")
+    f = archive_path(root, app)
     if not f.is_file() or digest(f) != PINS[app]["tar_sha256"]:
         raise ValueError(f"missing/mismatched pinned archive {f}; use prepare")
     return f
@@ -64,7 +69,7 @@ def prepare_support(root):
 def prepare(root, apps):
     root.mkdir(exist_ok=True, parents=True)
     for app in apps:
-        f = root / (app + ".tar.gz")
+        f = archive_path(root, app)
         if not f.exists():
             pin = PINS[app]
             tmp = f.with_suffix(".part")
@@ -156,6 +161,13 @@ def app_build(a):
     env = {"HOME": str(home), "PATH": os.environ["PATH"], "LC_ALL":"C", "TZ":"UTC",
            "CC":w, "CFLAGS":"-"+a.opt, "SOURCE_DATE_EPOCH":"1700000000", "PYTHONHASHSEED":"0",
            "GIT_CONFIG_NOSYSTEM":"1", "GIT_CONFIG_GLOBAL":"/dev/null", "CONFIG_SITE":"/dev/null"}
+    if a.openssl_pkg_config_path is not None:
+        if a.app != "cpython":
+            raise ValueError("--openssl-pkg-config-path applies only to CPython")
+        pc = a.openssl_pkg_config_path.resolve(strict=True)
+        if not (pc / "openssl.pc").is_file():
+            raise ValueError("OpenSSL pkg-config directory must contain openssl.pc")
+        env["PKG_CONFIG_PATH"] = str(pc)
     report = dict(app=a.app, label=a.label, pin=PINS[a.app], opt=a.opt, jobs=a.jobs, src=str(src),
                   compiler=str(cc), compiler_sha256=digest(cc),
                   version=subprocess.check_output([cc, "--version"], text=True).splitlines()[0],
@@ -199,6 +211,7 @@ def main():
     q.add_argument("--cache",required=True,type=Path);q.add_argument("--out",required=True,type=Path)
     q.add_argument("--app",choices=PINS,required=True);q.add_argument("--cc",required=True)
     q.add_argument("--label",required=True);q.add_argument("--opt",choices=["O0","O1","O2","O3"],default="O2")
+    q.add_argument("--openssl-pkg-config-path",type=Path,help="CPython: explicit compatible OpenSSL pkg-config directory")
     q.add_argument("--jobs",type=positive,default=1);q.add_argument("--timeout",type=positive,default=3600,help="seconds per build stage")
     q=sp.add_parser("upstream",help="recommended: actual project-provided benchmarks")
     q.add_argument("--reference",type=Path,required=True);q.add_argument("--candidate",type=Path)

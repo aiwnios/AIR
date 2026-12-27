@@ -344,6 +344,8 @@ def cmd_run(args):
                              "--cache", app_cache, "--out", ref_dir,
                              "--app", app, "--label", f"gcc-{args.opt}",
                              "--cc", args.gcc, "--opt", args.opt, "--jobs", args.jobs)
+            if app == "cpython" and args.openssl_pkg_config_path:
+                ref_cmd += ["--openssl-pkg-config-path", str(args.openssl_pkg_config_path)]
             ref_ok = execute(f"{app}:build:gcc", ref_cmd, artifact=ref_dir / "build.json")
             if not ref_ok and args.fail_fast:
                 return 1
@@ -355,6 +357,8 @@ def cmd_run(args):
                                   "--cache", app_cache, "--out", cand_dir,
                                   "--app", app, "--label", f"{label}-{args.opt}",
                                   "--cc", cc, "--opt", args.opt, "--jobs", args.jobs)
+                if app == "cpython" and args.openssl_pkg_config_path:
+                    cand_cmd += ["--openssl-pkg-config-path", str(args.openssl_pkg_config_path)]
                 cand_ok = execute(f"{app}:build:{label}", cand_cmd, artifact=cand_dir / "build.json")
                 if cand_ok:
                     built_cands.append((label, cand_dir))
@@ -438,6 +442,7 @@ def main():
     run.add_argument("--gcc", default="gcc", help="reference GCC executable")
     run.add_argument("--clang", help="optional Clang comparator")
     run.add_argument("--cxx", default="g++", help="host C++ compiler for Box2D enkiTS only")
+    run.add_argument("--openssl-pkg-config-path", type=Path, help="CPython: compatible OpenSSL pkg-config directory for every compiler")
     run.add_argument("--cc", action="append", default=[],
                      help="additional candidate compiler (for box2d/memory_libs/large_apps)")
     run.add_argument("--opt", choices=("O2", "O3"), default="O2")

@@ -1,5 +1,35 @@
 """Build upstream's own drivers against an already-complete target-built archive."""
+import re
 import shlex
+
+
+def configured_tool_libraries(name, cfg):
+    """Match the optional console libraries detected by upstream CMake."""
+    if name not in ("pcre2", "libxml2"):
+        return [], []
+    config = (cfg/"config.h").read_text()
+    def enabled(macro):
+        return re.search(r"^\s*#\s*define\s+"+re.escape(macro)+r"\s+1\b", config, re.M) is not None
+    if name == "libxml2":
+        return [], (["-lhistory"] if enabled("HAVE_LIBHISTORY") else []) + (
+            ["-lreadline"] if enabled("HAVE_LIBREADLINE") else [])
+    cache = {}
+    for line in (cfg/"CMakeCache.txt").read_text().splitlines():
+        if line.startswith(("#", "//")) or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if value and not value.endswith("-NOTFOUND"):
+            cache[key.split(":", 1)[0]] = value
+    for macro, prefix, fallback in (("SUPPORT_LIBREADLINE", "READLINE", "-lreadline"),
+                                    ("SUPPORT_LIBEDIT", "EDITLINE", "-ledit")):
+        if enabled(macro):
+            include = cache.get(prefix + "_INCLUDE_DIR")
+            flags = ["-I"+include] if include else []
+            libs = [cache.get(prefix + "_LIBRARY", fallback)]
+            if cache.get("NCURSES_LIBRARY"):
+                libs.append(cache["NCURSES_LIBRARY"])
+            return flags, libs
+    return [], []
 
 
 def build(name, src, dest, cfg, cc, gcc, opt, timeout, compile_one, digest):
@@ -17,6 +47,8 @@ def build(name, src, dest, cfg, cc, gcc, opt, timeout, compile_one, digest):
         flags+=["-DLIBXML_STATIC",'-DSYSCONFDIR="/etc"',"-I"+str(cfg),
                 "-I"+str(src),"-I"+str(src/"include")]
         tools={"xmllint":[src/"xmllint.c"]}
+    console_flags, console_libs = configured_tool_libraries(name, cfg)
+    flags += console_flags
     result={}
     for tool,sources in tools.items():
         rec=result[tool]={"compiler":cc,"tus":[],"ready":False}
@@ -29,7 +61,7 @@ def build(name, src, dest, cfg, cc, gcc, opt, timeout, compile_one, digest):
             if r["rc"]==0:objs.append(obj)
         if len(objs)!=len(sources):continue
         binary=d/tool
-        rec["link"]=compile_one([gcc,*objs,dest/"libtested.a","-pthread","-lm","-ldl","-o",binary],
+        rec["link"]=compile_one([gcc,*objs,dest/"libtested.a",*console_libs,"-pthread","-lm","-ldl","-o",binary],
                                 d/(tool+"-link.log"),timeout)
         if rec["link"]["rc"]:continue
         rec.update(ready=True,binary_sha256=digest(binary))

@@ -1,5 +1,5 @@
 {
   "git": {"project":"git/git","tag":"v2.48.1","commit":"f93ff170b93a1782659637824b25923245ac9dd1","tar_sha256":"b9f57cf70e792f08e8140ead6502e0ac0f68f97980792f006bcd9c78b8541e2b"},
   "valkey": {"project":"valkey-io/valkey","tag":"8.0.2","commit":"d6a2f561e2751d4ab246ad084e4fa185526fa479","tar_sha256":"a0d68abec0386279c086b3d5e1c4332e1bba56902d6514db8a132b11568d7519"},
-  "cpython": {"project":"python/cpython","tag":"v3.13.2","commit":"4f8bb3947cfbc20f970ff9d9531e1132a9e95396","tar_sha256":"8bf75c04592f43fcfcf25aa8019f1d473f0d12436a603b922c4657862a72e076"}
+  "cpython": {"project":"python/cpython","tag":"v3.15.3","commit":"3c3c05ec04b647b404a16fc93ec6ab8bd2e1e2d3","tar_sha256":"0b5aa12cf0166e778fb3968137d6232ab888371ba84384fa384e75aaa9d0c456"}
 }

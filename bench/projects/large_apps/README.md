@@ -10,7 +10,7 @@ checkout. Executing `prepare` is the only step that downloads anything.
 |---|---|---|
 | Git | 2.48.1, `f93ff170b93a1782659637824b25923245ac9dd1` | Unmodified `t/perf/p0001-rev-list.sh`, `p4000-diff-algorithms.sh`, `p5302-pack-index.sh` (history, patch generation, index-pack). Uses Git's own best-of-N format and shell test helpers. |
 | Valkey | 8.0.2, `d6a2f561e2751d4ab246ad084e4fa185526fa479` | The release's `valkey-benchmark` client: SET/GET, random keyspace, 64-byte values, fixed seed 47937, one client, pipeline 1. Captures upstream CSV throughput and latency percentiles. |
-| CPython | 3.13.2, `4f8bb3947cfbc20f970ff9d9531e1132a9e95396` | Unmodified **pyperformance 1.12.0** Richards, DeltaBlue and n-body drivers (commit `74a5b03b4b97b51ae793d19691933852177d579f`). Run by each built Python, not the host interpreter. |
+| CPython | 3.15.3, `3c3c05ec04b647b404a16fc93ec6ab8bd2e1e2d3` | Unmodified **pyperformance 1.12.0** Richards, DeltaBlue and n-body drivers (commit `74a5b03b4b97b51ae793d19691933852177d579f`). Run by each built Python, not the host interpreter. |
 
 ## Run later
 
@@ -95,3 +95,9 @@ speed data are accepted. Seeded shuffled A/A/B rounds report per-case raw
 samples and median within-round ratios. Official project benchmarks are kept
 separate. Cloud fluctuations make fine speed rankings unreliable; report
 the exact CPU/toolchain, affinity, host load, A/A spread and scale.
+
+The CPython benchmark now uses the 3.15.3 maintenance release; the versioned
+archive preserves existing 3.13.2 caches. For a host with a parallel OpenSSL
+installation, pass `--openssl-pkg-config-path DIR` to the build driver or
+`suite.py run` (for example `/usr/lib/openssl-3/pkgconfig` on Arch). The same
+explicit directory is used for every compiler and recorded in the build receipt.
