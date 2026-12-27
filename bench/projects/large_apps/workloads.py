@@ -12,7 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from driver import HERE, PINS, digest, outside, write
+from driver import validate_cpython_modes, HERE, PINS, digest, outside, write
 
 
 def base_env(home):
@@ -165,6 +165,7 @@ def compare(a):
         if (app,ref["pin"],ref["opt"])!=(cand["app"],cand["pin"],cand["opt"]):
             raise ValueError("the two arms differ in project, pin, or requested optimization level")
         arms["B"]=cand
+    modes=validate_cpython_modes(arms,a.allow_cpython_mode_mismatch)
     if a.cpu is not None: os.sched_setaffinity(0,{a.cpu})
     out=outside(a.out); out.mkdir(parents=True,exist_ok=False)
     home=out/"home";home.mkdir();env=base_env(home)
@@ -173,6 +174,7 @@ def compare(a):
          "builds":{k:{"binary":v["binary"],"sha256":v["binary_sha256"],"compiler":v["compiler"],
                        "tool_sha256":v["compiler_sha256"],"label":v["label"]} for k,v in arms.items()},
          "samples":[],"summary":{}}
+    if modes:rep["cpython_interpreter_modes"]=modes
     if app=="git":
         cwd,old,rep["fixture"]=make_git_repo(ref["binary"],out,a.scale,env)
         payload={"rev-list":["rev-list","--topo-order","--objects","--all"],

@@ -155,3 +155,31 @@ GCC ratio for noise. The sum covers the four sequential stages, including
 file I/O, process startup for the first three stages and client reply checks.
 It excludes fixture generation, hashing, packet construction and server
 startup/shutdown. The sum describes this particular workload mix only.
+
+### Comparing CPython interpreter dispatch modes
+
+The default CPython recipe is unchanged. For an explicit interpreter comparison,
+pass `--cpython-interpreter computed-goto`, `switch`, or `tail` to the build
+command. The suite runner accepts the same option and applies it to **both** GCC
+and candidate CPython builds. For example:
+
+```sh
+python3 bench/projects/suite.py run --project cpython --source-root "$CACHE_ROOT" \
+  --out "$OUT/tail-suite" --aircc "$AIRCC" --gcc gcc --opt O3 --jobs 2 \
+  --cpython-interpreter tail
+```
+
+The build receipt records the requested and effective mode, the three relevant
+`pyconfig.h` macros, the configure command, and the number of named tail handlers
+in `Python/ceval.o`. Tail mode uses upstream `--with-tail-call-interp`; unsupported
+compiler capabilities cause a real build failure, never an attribute override.
+A switch build still may contain an indirect jump after compiler lowering; the
+harness checks the selected source mode, not a single disassembled instruction.
+
+Both `upstream` and `run` reject different effective modes by default. To compare
+interpreter designs intentionally, pass `--allow-cpython-mode-mismatch` and read
+the per-arm mode labels in the result. Legacy standard Linux receipts without
+mode metadata are treated as the historical computed-goto default; explicit
+tail/switch flags in a legacy configure command take precedence. Run
+`python3 -B bench/projects/large_apps/test_cpython_modes.py` for the offline
+recipe and object-verification smoke test.

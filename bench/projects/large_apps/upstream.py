@@ -12,7 +12,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from driver import HERE, digest, outside, write
+from driver import validate_cpython_modes, HERE, digest, outside, write
 from workloads import base_env, load_build, make_git_repo, recv, wire
 
 GIT_TESTS=("p0001-rev-list.sh","p4000-diff-algorithms.sh","p5302-pack-index.sh")
@@ -114,12 +114,14 @@ def official(a):
         c=load_build(a.candidate)
         if (c["app"],c["pin"],c["opt"])!=(app,ref["pin"],ref["opt"]): raise ValueError("mismatched arms")
         arms["candidate"]=c
+    modes=validate_cpython_modes(arms,a.allow_cpython_mode_mismatch)
     if a.cpu is not None: os.sched_setaffinity(0,{a.cpu})
     out=outside(a.out);out.mkdir(parents=True,exist_ok=False)
     (out/"home").mkdir();env=base_env(out/"home")
     report={"app":app,"pin":ref["pin"],"scale":a.scale,"rounds":a.rounds,"affinity":sorted(os.sched_getaffinity(0)),
             "source_sha256":digest(__file__),"builds":{k:{"sha256":v["binary_sha256"],"compiler":v["compiler_sha256"]} for k,v in arms.items()},
             "results":{},"status":"running"}
+    if modes:report["cpython_interpreter_modes"]=modes
     write(out/"upstream.json",report)
     try:
         if app=="git":

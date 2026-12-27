@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import resource
+import re
 import shutil
 import signal
 import subprocess
@@ -118,7 +119,48 @@ raise SystemExit(p.returncode if p.returncode>=0 else 128-p.returncode)
     return str(w)
 
 
-def recipes(app, cc, opt, jobs):
+CPYTHON_MODES = {"default": (), "computed-goto": ("--with-computed-gotos",),
+                 "switch": ("--without-computed-gotos",), "tail": ("--with-tail-call-interp",)}
+
+def cpython_mode_evidence(src, requested):
+    """Use the configured ABI and actual object symbols, not an indirect jump heuristic."""
+    header=(src/"pyconfig.h").read_text()
+    def define(name):
+        m=re.search(r"^#define\s+"+name+r"\s+([01])\s*$",header,re.M)
+        return int(m.group(1)) if m else None
+    have,use,tail=(define(k) for k in ("HAVE_COMPUTED_GOTOS","USE_COMPUTED_GOTOS","_Py_TAIL_CALL_INTERP"))
+    effective="tail" if tail else "computed-goto" if (have if use is None else use) else "switch"
+    output=subprocess.check_output(["nm","--defined-only",str(src/"Python/ceval.o")],text=True)
+    handlers={m.group(1) for m in re.finditer(r"^[0-9a-fA-F]+\s+[tT]\s+(_TAIL_CALL_[^.\s]+)$",output,re.M)}
+    if (requested!="default" and requested!=effective) or (effective=="tail" and len(handlers)<2) or (effective!="tail" and handlers):
+        raise ValueError(f"CPython interpreter mismatch: requested={requested}, config={effective}, handlers={len(handlers)}")
+    if effective=="computed-goto" and not have:
+        raise ValueError("the configured compiler did not pass the computed-goto feature check")
+    return {"requested":requested,"effective":effective,"HAVE_COMPUTED_GOTOS":have,
+            "USE_COMPUTED_GOTOS":use,"_Py_TAIL_CALL_INTERP":tail,"tail_handler_symbols":len(handlers)}
+
+def cpython_arm_mode(receipt):
+    info=receipt.get("cpython_interpreter",{})
+    if "effective" in info:return info["effective"]
+    # Original receipts did not record a mode. Historical standard recipes
+    # used the default computed-goto build on the supported Linux hosts.
+    # Honor an explicitly recorded configure flag in an older custom recipe.
+    for stage in receipt.get("stages",[]):
+        cmd=stage.get("command",[])
+        if "--with-tail-call-interp" in cmd:return "tail"
+        if "--without-computed-gotos" in cmd:return "switch"
+    return "computed-goto"
+
+def validate_cpython_modes(arms, allow):
+    if next(iter(arms.values()))["app"]!="cpython":
+        if allow:raise ValueError("--allow-cpython-mode-mismatch applies only to CPython")
+        return {}
+    modes={label:cpython_arm_mode(receipt) for label,receipt in arms.items()}
+    if len(set(modes.values()))>1 and not allow:
+        raise ValueError(f"mismatched CPython interpreter modes {modes}; use --allow-cpython-mode-mismatch for an explicit mode experiment")
+    return modes
+
+def recipes(app, cc, opt, jobs, cpython_interpreter="default"):
     flag = "-" + opt
     if app == "git":
         return [["make", f"-j{jobs}", "V=1", "NO_CURL=YesPlease", "NO_EXPAT=YesPlease",
@@ -129,7 +171,7 @@ def recipes(app, cc, opt, jobs):
         # each target. Enter src once so both goals share one dependency DAG.
         return [["make", "-C", "src", f"-j{jobs}", "V=1", "MALLOC=libc", "BUILD_TLS=no", "USE_SYSTEMD=no",
                  "BUILD_WITH_MODULES=no", f"CC={cc}", f"OPT={flag}", f"OPTIMIZATION={flag}", f"CFLAGS={flag}", "valkey-server", "valkey-benchmark"]]
-    return [["./configure", "--without-ensurepip", "--disable-test-modules"], ["make", f"-j{jobs}", "all"]]
+    return [["./configure", "--without-ensurepip", "--disable-test-modules", *CPYTHON_MODES[cpython_interpreter]], ["make", f"-j{jobs}", "all"]]
 
 
 def native_artifacts(src):
@@ -138,6 +180,8 @@ def native_artifacts(src):
 
 
 def app_build(a):
+    if a.cpython_interpreter!="default" and a.app!="cpython":
+        raise ValueError("--cpython-interpreter applies only to CPython")
     cache = outside(a.cache)
     out = outside(a.out)
     if any(c not in "/-_.abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" for c in str(out)):
@@ -174,9 +218,10 @@ def app_build(a):
                   compiler=str(cc), compiler_sha256=digest(cc),
                   version=subprocess.check_output([cc, "--version"], text=True).splitlines()[0],
                   platform=platform.platform(), driver_sha256=digest(__file__), env=env, stages=[], status="building")
+    if a.app=="cpython":report["cpython_interpreter"]={"requested":a.cpython_interpreter}
     receipt = out / "build.json"
     write(receipt,report)
-    for i, cmd in enumerate(recipes(a.app,w,a.opt,a.jobs)):
+    for i, cmd in enumerate(recipes(a.app,w,a.opt,a.jobs,a.cpython_interpreter)):
         rec=measure(cmd,src,env,out/f"stage-{i}.log",a.timeout)
         report["stages"].append(rec)
         write(receipt,report)
@@ -188,6 +233,10 @@ def app_build(a):
                   generated={p:digest(src/p) for p in GENERATED[a.app] if (src/p).is_file()})
     binary=src/BIN[a.app]
     ok=all(r["rc"]==0 for r in report["stages"]) and binary.is_file() and bool(compiled)
+    if ok and a.app=="cpython":
+        try:report["cpython_interpreter"]=cpython_mode_evidence(src,a.cpython_interpreter)
+        except (OSError,ValueError,subprocess.CalledProcessError) as e:
+            report["mode_error"]=str(e);ok=False
     if ok:
         size = subprocess.run(["size","-A",str(binary)],capture_output=True,check=True,text=True)
         text=sum(int(c[1]) for ln in size.stdout.splitlines() if len(c:=ln.split())>=3 and c[0].startswith(".text"))
@@ -214,8 +263,11 @@ def main():
     q.add_argument("--app",choices=PINS,required=True);q.add_argument("--cc",required=True)
     q.add_argument("--label",required=True);q.add_argument("--opt",choices=["O0","O1","O2","O3"],default="O2")
     q.add_argument("--openssl-pkg-config-path",type=Path,help="CPython: explicit compatible OpenSSL pkg-config directory")
+    q.add_argument("--cpython-interpreter",choices=tuple(CPYTHON_MODES),default="default",
+                   help="CPython configure mode; default preserves the upstream recipe")
     q.add_argument("--jobs",type=positive,default=1);q.add_argument("--timeout",type=positive,default=3600,help="seconds per build stage")
     q=sp.add_parser("upstream",help="recommended: actual project-provided benchmarks")
+    q.add_argument("--allow-cpython-mode-mismatch",action="store_true",help="allow an explicitly labeled cross-mode CPython experiment")
     q.add_argument("--reference",type=Path,required=True);q.add_argument("--candidate",type=Path)
     q.add_argument("--out",type=Path,required=True);q.add_argument("--cache",type=Path,required=True)
     q.add_argument("--rounds",type=positive,default=3);q.add_argument("--scale",choices=["smoke","full"],default="smoke")
@@ -223,6 +275,7 @@ def main():
     q.add_argument("--valkey-pipeline",type=positive,default=1,
                    help="requests per batch for valkey-benchmark (must divide the request count)")
     q=sp.add_parser("run",help="supplementary custom correctness workloads and A/A/B rounds")
+    q.add_argument("--allow-cpython-mode-mismatch",action="store_true",help="allow an explicitly labeled cross-mode CPython experiment")
     q.add_argument("--reference",type=Path,required=True);q.add_argument("--candidate",type=Path)
     q.add_argument("--out",type=Path,required=True);q.add_argument("--rounds",type=positive,default=3)
     q.add_argument("--scale",choices=["smoke","full"],default="smoke");q.add_argument("--cpu",type=int)
