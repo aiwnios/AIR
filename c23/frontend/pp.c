@@ -968,9 +968,10 @@ static unsigned feature(PP *p, Tok op, Seq a) {
       return bad_attribute_probe(p, op, "requires an identifier");
     return 0;
   }
-  bool gnu = false, foreign = false;
+  bool gnu = false, foreign = false, clang_scope = false;
   if (v->next && fe_eq(v->next->t, "::")) {
     gnu = named(v->t, "gnu");
+    clang_scope = fe_eq(v->t, "clang");
     foreign = !gnu;
     v = v->next->next;
   }
@@ -981,7 +982,7 @@ static unsigned feature(PP *p, Tok op, Seq a) {
     return 0;
   }
   if (foreign)
-    return 0;
+    return cattribute && clang_scope && named(v->t,"musttail") && p->opt->native_musttail;
   Tok t = v->t;
   if (!gnu && fe_eq(t,"c_countof")) {
     if (fe_eq(op,"__has_feature"))return p->opt->c2y;

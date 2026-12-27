@@ -22,7 +22,7 @@ def run(*a, reject=False, limit=False):
     return p.stdout
 
 src=r"""
-#if !__has_attribute(musttail)
+#if !__has_attribute(musttail) || !__has_c_attribute(gnu::musttail) || !__has_c_attribute(clang::musttail) || !__has_c_attribute(__gnu__::__musttail__)
 #error musttail missing
 #endif
 typedef unsigned long U;
@@ -47,7 +47,7 @@ int from_out(int n){set_int(&n);__attribute__((musttail)) return consume_int(n);
 typedef struct {int n;} Local;
 int from_private_choice(int n){Local a={3},b={5};Local *p=n?&a:&b;Local copy=*p; __attribute__((musttail)) return consume_int(copy.n);}
 extern long zero(void);
-long none(void){ __attribute__((__musttail__)) return zero(); }
+long none(void){ [[__gnu__::__musttail__]] return zero(); }
 """
 host=r"""
 typedef unsigned long U;

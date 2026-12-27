@@ -1705,7 +1705,7 @@ static bool accept_musttail(Parser *p){
   if(gnu){
     if(!p_accept(p,"(")||!p_accept(p,"("))goto miss;
   }else if(!p_accept(p,"[")||!p_accept(p,"[")||
-           !(p_accept(p,"gnu")||p_accept(p,"clang"))||!p_accept(p,"::"))goto miss;
+           !(p_accept(p,"gnu")||p_accept(p,"__gnu__")||p_accept(p,"clang"))||!p_accept(p,"::"))goto miss;
   if(!p_accept(p,"musttail")&&!p_accept(p,"__musttail__"))goto miss;
   if(!p_accept(p,gnu?")":"]")||!p_accept(p,gnu?")":"]"))
     fe_error(p_peek(p).loc,"musttail does not take arguments or share an attribute list");
