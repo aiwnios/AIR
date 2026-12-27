@@ -1887,6 +1887,19 @@ static void tag_declarator_attrs(Attrs *tag,Attrs *outer,bool declares_tag,bool 
   a->section=NULL;a->used=pre_used;a->retain=pre_retain;
   fe_attr_merge(&outer->diagnostics,&moved);
 }
+/* Parse the shared struct/union/enum prefix. Snapshot GNU tag flags
+   before trailing attributes, which may instead decorate a declarator. */
+static const char *tag_prefix(Parser *p,Attrs *att,Tok *start,
+                              bool *pre_used,bool *pre_retain){
+  parse_attributes(p,att,false,NULL,&att->diagnostics,ALIAS_TYPE);
+  *start=p_peek(p);const char *name=NULL;
+  reject_standard_effects(p,att->standard_effect_at,EFFECT_NON_FUNCTION);
+  if(start->kind==T_IDENT){p_check_c23_identifier(p,*start);name=p_next(p).text;}
+  *pre_used=att->diagnostics&&att->diagnostics->used;
+  *pre_retain=att->diagnostics&&att->diagnostics->retain;
+  if(gnu_attribute(p))attributes(p,att);
+  return name;
+}
 /* Keep the authoritative layout list in declaration order. Build a sparse
    name index only for wide records, retaining unnamed fields in the ordinal
    used by designators. No entries are deleted, so an empty slot ends a probe. */
@@ -1926,12 +1939,8 @@ static FieldIndex *index_member(FieldIndex *index,Field *first,Field *f,size_t c
 }
 
 static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
-  Attrs att={0};parse_attributes(p,&att,false,NULL,&att.diagnostics,ALIAS_TYPE);
-  Tok start=p_peek(p);const char *name=NULL;
-  reject_standard_effects(p,att.standard_effect_at,EFFECT_NON_FUNCTION);
-  if(start.kind==T_IDENT){p_check_c23_identifier(p,start);name=p_next(p).text;}
-  bool pre_used=att.diagnostics&&att.diagnostics->used,pre_retain=att.diagnostics&&att.diagnostics->retain;
-  if(gnu_attribute(p))attributes(p,&att);
+  Attrs att={0};Tok start;bool pre_used,pre_retain;
+  const char *name=tag_prefix(p,&att,&start,&pre_used,&pre_retain);
   bool defining=eq(p_peek(p),"{");
   if(!name&&!defining)fe_error(start.loc,"expected a tag or member list");
   /* A stand-alone struct/union declaration opens a binding in this scope. */
@@ -2131,12 +2140,8 @@ static void skip_enum_body(Parser *p){
   }
 }
 static Type *enum_type(Parser *p,Attrs *outer) {
-  Attrs att={0};parse_attributes(p,&att,false,NULL,&att.diagnostics,ALIAS_TYPE);
-  Tok start=p_peek(p);const char *name=NULL;
-  reject_standard_effects(p,att.standard_effect_at,EFFECT_NON_FUNCTION);
-  if(start.kind==T_IDENT){p_check_c23_identifier(p,start);name=p_next(p).text;}
-  bool pre_used=att.diagnostics&&att.diagnostics->used,pre_retain=att.diagnostics&&att.diagnostics->retain;
-  if(gnu_attribute(p))attributes(p,&att);
+  Attrs att={0};Tok start;bool pre_used,pre_retain;
+  const char *name=tag_prefix(p,&att,&start,&pre_used,&pre_retain);
   Type *fixed=NULL;
   EnumBaseContext selecting={.outer=enum_bases,.scope=p->scope,.name=name};
   size_t colon=p->pos;

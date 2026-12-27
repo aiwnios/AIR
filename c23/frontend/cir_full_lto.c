@@ -96,10 +96,6 @@ static bool application_symbol(const char *s){
              ('0'<=*s&&*s<='9')||*s=='_'))return false;
   return true;
 }
-static bool eqtype(CirType a,CirType b){
-  return a.kind==b.kind&&a.bits==b.bits&&a.flags==b.flags&&a.abi==b.abi&&a.align==b.align&&a.size==b.size;
-}
-
 /* This is actual CIR body import, not expression recipe substitution. Memory
  * operations (including observable global accesses) stay in source order.
  * An inlining budget is an optimizer decision, never an IR-format limit. */
@@ -110,9 +106,9 @@ static bool importable_sig(const CirFn *from,const CirInst *site,unsigned sig){
      !from->next_id||!from->lto_sig||
      (site->call_flags&&site->call_flags!=CIR_CALL_LTO_CANDIDATE)||
      from->lto_sig!=sig||
-     !eqtype(from->result,site->type)||!site->id||from->nparams!=cir_nargs(site))return false;
+     !cir_type_identical(from->result,site->type)||!site->id||from->nparams!=cir_nargs(site))return false;
   const CirType *at=cir_arg_types(site);
-  for(size_t n=0;n<from->nparams;n++)if(!at||!eqtype(from->params[n],at[n]))return false;
+  for(size_t n=0;n<from->nparams;n++)if(!at||!cir_type_identical(from->params[n],at[n]))return false;
   size_t total=0,returns=0;
   for(size_t j=0;j<from->len;j++){
     if(!from->blocks[j].len)return false;
@@ -145,7 +141,7 @@ static bool importable_sig(const CirFn *from,const CirInst *site,unsigned sig){
       if(from_home&&i->id)homeptr[i->id]=true;
       switch(i->op){
       case CIR_PARAM:
-        if(j||i->imm>=from->nparams||!eqtype(i->type,from->params[i->imm]))return false;break;
+        if(j||i->imm>=from->nparams||!cir_type_identical(i->type,from->params[i->imm]))return false;break;
       case CIR_LOCAL:if(i->imm>MAX_HOME||i->hi>MAX_HOME)return false;home[i->id]=true;break;
       case CIR_RETURN:if(!i->a||n+1!=b->len)return false;returns++;break;
       case CIR_JUMP:

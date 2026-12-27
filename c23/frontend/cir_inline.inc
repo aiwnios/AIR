@@ -50,11 +50,6 @@ typedef struct {
   uint8_t alias_copy_pos[CIR_INLINE_MAX_PARAMS];
 } CirInlineInfo;
 
-static bool cir_inline_eqtype(CirType a, CirType b) {
-  return a.kind == b.kind && a.bits == b.bits && a.flags == b.flags &&
-         a.abi == b.abi && a.align == b.align && a.size == b.size;
-}
-
 static bool cir_inline_type_ok(CirType t, bool allow_void) {
   if (t.kind == CIR_VOID) return allow_void;
   if (t.flags & (CIR_VOLATILE | CIR_ATOMIC | CIR_SEG_MASK)) return false;
@@ -206,7 +201,7 @@ static void cir_inline_screen(const CirFn *f, CirInlineInfo *out) {
 
       switch (i->op) {
       case CIR_PARAM:
-        if (b || i->imm >= f->nparams || !cir_inline_eqtype(i->type, f->params[i->imm]))
+        if (b || i->imm >= f->nparams || !cir_type_identical(i->type, f->params[i->imm]))
           return;
         if (i->type.kind == CIR_AGG && i->id) {
           param_of[i->id] = (uint8_t)(i->imm + 1u);
@@ -353,12 +348,12 @@ static bool cir_inline_site_ok(const CirFn *caller, const CirInst *site,
   if (!cir_private_direct_call(site)) return false;
   if (site->call_flags & (CIR_CALL_VARIADIC | CIR_CALL_MS_ABI | CIR_CALL_RETURNS_TWICE))
     return false;
-  if (!cir_inline_eqtype(ci->fn->result, site->type)) return false;
+  if (!cir_type_identical(ci->fn->result, site->type)) return false;
   if (ci->fn->result.kind != CIR_VOID && !site->id) return false;
   if (ci->fn->nparams != cir_nargs(site)) return false;
   const CirType *at = cir_arg_types(site);
   for (size_t p = 0; p < ci->fn->nparams; p++)
-    if (!at || !cir_inline_eqtype(ci->fn->params[p], at[p])) return false;
+    if (!at || !cir_type_identical(ci->fn->params[p], at[p])) return false;
   return true;
 }
 
@@ -784,13 +779,7 @@ static bool cir_inline_module(CirModule *m, bool *touched, bool dispatch_leaves,
     cir_inline_screen(m->fns[f], &info[f]);
     if (!info[f].eligible) continue;
     neligible++;
-    const char *s = m->fns[f]->name;
-    size_t h = 14695981039346656037ULL;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
-      h = (h ^ *p) * 1099511628211ULL;
-    h &= hcap - 1;
-    while (htab[h] >= 0) h = (h + 1) & (hcap - 1);
-    htab[h] = (int)f;
+    cir_name_index_insert(htab,hcap,m->fns[f]->name,(int)f);
   }
   if (!neligible) { free(htab); free(info); return false; }
 
@@ -842,15 +831,7 @@ static bool cir_inline_module(CirModule *m, bool *touched, bool dispatch_leaves,
             pos++;
             continue;
           }
-          size_t h = 14695981039346656037ULL;
-          for (const unsigned char *p = (const unsigned char *)inst->sym; *p; p++)
-            h = (h ^ *p) * 1099511628211ULL;
-          h &= hcap - 1;
-          int idx = -1;
-          while (htab[h] >= 0) {
-            if (!strcmp(m->fns[htab[h]]->name, inst->sym)) { idx = htab[h]; break; }
-            h = (h + 1) & (hcap - 1);
-          }
+          int idx = cir_name_index_lookup(m,htab,hcap,inst->sym);
           if (idx < 0 || (size_t)idx == fi) { pos++; continue; }
           const CirInlineInfo *ci = &info[idx];
           if (pass && !ci->single_block_leaf) { pos++; continue; }
@@ -936,13 +917,7 @@ static bool cir_inline_module(CirModule *m, bool *touched, bool dispatch_leaves,
       bool was_elig = info[fi].eligible;
       cir_inline_screen(caller, &info[fi]);
       if (!was_elig && info[fi].eligible) {
-        const char *s = caller->name;
-        size_t h = 14695981039346656037ULL;
-        for (const unsigned char *p = (const unsigned char *)s; *p; p++)
-          h = (h ^ *p) * 1099511628211ULL;
-        h &= hcap - 1;
-        while (htab[h] >= 0) h = (h + 1) & (hcap - 1);
-        htab[h] = (int)fi;
+        cir_name_index_insert(htab,hcap,caller->name,(int)fi);
       }
       if (touched) touched[fi] = true;
       any = true;

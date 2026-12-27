@@ -23,13 +23,6 @@ enum {
   CIR_SPEC_MAX_DATA_BYTES   = 64,
 };
 
-static uint64_t cir_spec_fnv1a(const char *s) {
-  uint64_t h = 14695981039346656037ULL;
-  for (const unsigned char *p = (const unsigned char *)s; *p; p++)
-    h = (h ^ *p) * 1099511628211ULL;
-  return h;
-}
-
 static bool cir_spec_int_type(CirType t) {
   return t.kind == CIR_INT && !(t.flags & (CIR_VOLATILE | CIR_ATOMIC | CIR_SEG_MASK)) &&
          t.bits > 0 && t.bits <= 64 && t.size > 0 && t.size <= 8;
@@ -189,7 +182,7 @@ static bool cir_spec_fold_readonly_data(CirModule *m, bool *touched, unsigned *n
       }
     }
     if (aliased) continue;
-    size_t h = (size_t)cir_spec_fnv1a(cd->name) & (hcap - 1u);
+    size_t h = (size_t)cir_name_hash(cd->name) & (hcap - 1u);
     while (htab[h] >= 0) h = (h + 1u) & (hcap - 1u);
     htab[h] = (int)d;
     nelig++;
@@ -230,7 +223,7 @@ static bool cir_spec_fold_readonly_data(CirModule *m, bool *touched, unsigned *n
             sym_off[i->id] = sym_off[i->a];
           }
         } else if (i->op == CIR_SYMBOL && i->sym) {
-          size_t h = (size_t)cir_spec_fnv1a(i->sym) & (hcap - 1u);
+          size_t h = (size_t)cir_name_hash(i->sym) & (hcap - 1u);
           while (htab[h] >= 0) {
             if (!strcmp(m->data[htab[h]].name, i->sym)) {
               const CirData *cd = &m->data[htab[h]];
@@ -289,18 +282,6 @@ static bool cir_spec_fold_readonly_data(CirModule *m, bool *touched, unsigned *n
   free(htab);
   if (nfolded_out) *nfolded_out = nfolded;
   return any;
-}
-
-/* Lookup internal function index in hash table, or -1 if absent. */
-static int cir_spec_lookup_fn(const CirModule *m, const int *htab, size_t hcap,
-                              const char *name) {
-  if (!name) return -1;
-  size_t h = (size_t)cir_spec_fnv1a(name) & (hcap - 1u);
-  while (htab[h] >= 0) {
-    if (!strcmp(m->fns[htab[h]]->name, name)) return htab[h];
-    h = (h + 1u) & (hcap - 1u);
-  }
-  return -1;
 }
 
 /* Determine which integer parameters of f control a branch, switch, select,
@@ -476,6 +457,32 @@ typedef struct {
   const char *clone_name;
 } CirSpecVariant;
 
+/* Gathering and rewriting must derive the same normalized tuple and
+ * compare exactly the participating parameters. The cap comes from the
+ * cloneable/sensitive-parameter screen, not from caller arity. */
+static uint32_t cir_spec_tuple(const CirInst *i,const CirFn *callee,uint32_t sensitive,
+                               const uint8_t *is_c,const uint64_t *cval,
+                               const CirType *cty,size_t n,uint64_t *vals){
+  const CirId *args=cir_args(i);
+  uint32_t mask=0;
+  for(size_t p=0;p<callee->nparams;p++){
+    if(!(sensitive&(1u<<(unsigned)p)))continue;
+    CirId aid=args[p];
+    if(aid<n&&is_c[aid]&&cir_spec_same_int_type(cty[aid],callee->params[p])){
+      mask|=1u<<(unsigned)p;
+      vals[p]=cir_spec_norm(cval[aid],callee->params[p]);
+    }
+  }
+  return mask;
+}
+static bool cir_spec_variant_matches(const CirSpecVariant *v,uint32_t mask,
+                                      const uint64_t *vals,size_t nparams){
+  if(v->mask!=mask)return false;
+  for(size_t p=0;p<nparams;p++)
+    if((mask&(1u<<(unsigned)p))&&v->vals[p]!=vals[p])return false;
+  return true;
+}
+
 /* Estimate per-block loop nesting depth (0..3) from CFG backedges in CIR. */
 static void cir_spec_block_depths(const CirFn *f, uint8_t *depths) {
   memset(depths, 0, f->len);
@@ -564,9 +571,7 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
       escaped[fi] = 1;
       continue;
     }
-    size_t h = (size_t)cir_spec_fnv1a(f->name) & (hcap - 1u);
-    while (htab[h] >= 0) h = (h + 1u) & (hcap - 1u);
-    htab[h] = (int)fi;
+    cir_name_index_insert(htab,hcap,f->name,(int)fi);
     nelig++;
   }
   if (!nelig) { free(htab); free(escaped); goto trace; }
@@ -575,16 +580,16 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
    * matching private direct calls. */
   for (size_t d = 0; d < m->ndata; d++) {
     for (size_t r = 0; r < m->data[d].nrelocs; r++) {
-      int idx = cir_spec_lookup_fn(m, htab, hcap, m->data[d].relocs[r].symbol);
+      int idx = cir_name_index_lookup(m, htab, hcap, m->data[d].relocs[r].symbol);
       if (idx >= 0) escaped[idx] = 1;
-      idx = cir_spec_lookup_fn(m, htab, hcap, m->data[d].relocs[r].subtract);
+      idx = cir_name_index_lookup(m, htab, hcap, m->data[d].relocs[r].subtract);
       if (idx >= 0) escaped[idx] = 1;
     }
   }
   for (size_t l = 0; l < m->nlinks; l++) {
-    int idx = cir_spec_lookup_fn(m, htab, hcap, m->links[l].name);
+    int idx = cir_name_index_lookup(m, htab, hcap, m->links[l].name);
     if (idx >= 0) escaped[idx] = 1;
-    idx = cir_spec_lookup_fn(m, htab, hcap, m->links[l].target);
+    idx = cir_name_index_lookup(m, htab, hcap, m->links[l].target);
     if (idx >= 0) escaped[idx] = 1;
   }
   for (size_t fi = 0; fi < orig_len; fi++) {
@@ -595,15 +600,15 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
       for (size_t k = 0; k < bb->len; k++) {
         const CirInst *i = &bb->inst[k];
         if ((i->op == CIR_SYMBOL || i->op == CIR_TLS_ADDR) && i->sym) {
-          int idx = cir_spec_lookup_fn(m, htab, hcap, i->sym);
+          int idx = cir_name_index_lookup(m, htab, hcap, i->sym);
           if (idx >= 0) escaped[idx] = 1;
         } else if (i->op == CIR_ASM && i->asm_data) {
           for (size_t op = 0; op < i->asm_data->nops; op++) {
-            int idx = cir_spec_lookup_fn(m, htab, hcap, i->asm_data->ops[op].symbol);
+            int idx = cir_name_index_lookup(m, htab, hcap, i->asm_data->ops[op].symbol);
             if (idx >= 0) escaped[idx] = 1;
           }
         } else if (i->op == CIR_CALL && i->sym) {
-          int idx = cir_spec_lookup_fn(m, htab, hcap, i->sym);
+          int idx = cir_name_index_lookup(m, htab, hcap, i->sym);
           if (idx >= 0 && !cir_spec_call_matches_fn(i, m->fns[idx]))
             escaped[idx] = 1;
         }
@@ -646,7 +651,7 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
           for (size_t k = 0; k < bb->len; k++) {
             const CirInst *i = &bb->inst[k];
             if (i->op != CIR_CALL || !i->sym) continue;
-            int idx = cir_spec_lookup_fn(m, htab, hcap, i->sym);
+            int idx = cir_name_index_lookup(m, htab, hcap, i->sym);
             if (idx < 0 || escaped[idx]) continue;
             const CirFn *callee = m->fns[idx];
             if ((size_t)idx != fi) ncalls[idx]++;
@@ -746,30 +751,15 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
           for (size_t k = 0; k < bb->len; k++) {
             const CirInst *i = &bb->inst[k];
             if (i->op != CIR_CALL || !i->sym) continue;
-            int idx = cir_spec_lookup_fn(m, htab, hcap, i->sym);
+            int idx = cir_name_index_lookup(m, htab, hcap, i->sym);
             if (idx < 0 || !sens[idx] || (size_t)idx == fi) continue;
             const CirFn *callee = m->fns[idx];
-            const CirId *args = cir_args(i);
-            uint32_t mask = 0;
             uint64_t vals[CIR_SPEC_MAX_CLONE_PARAMS] = {0};
-            for (size_t p = 0; p < callee->nparams; p++) {
-              if (!(sens[idx] & (1u << (unsigned)p))) continue;
-              CirId aid = args[p];
-              if (aid < n && is_c[aid] && cir_spec_same_int_type(cty[aid], callee->params[p])) {
-                mask |= 1u << (unsigned)p;
-                vals[p] = cir_spec_norm(cval[aid], callee->params[p]);
-              }
-            }
+            uint32_t mask=cir_spec_tuple(i,callee,sens[idx],is_c,cval,cty,n,vals);
             if (!mask) continue;
             bool found = false;
             for (unsigned v = 0; v < nvars[idx]; v++) {
-              if (vars[idx][v].mask != mask) continue;
-              bool eq = true;
-              for (size_t p = 0; p < callee->nparams; p++)
-                if ((mask & (1u << (unsigned)p)) && vars[idx][v].vals[p] != vals[p]) {
-                  eq = false; break;
-                }
-              if (eq) {
+              if (cir_spec_variant_matches(&vars[idx][v],mask,vals,callee->nparams)) {
                 vars[idx][v].count++;
                 vars[idx][v].hot_weight += site_w;
                 found = true; break;
@@ -861,29 +851,15 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
             for (size_t k = 0; k < bb->len; k++) {
               CirInst *i = &bb->inst[k];
               if (i->op != CIR_CALL || !i->sym) continue;
-              int idx = cir_spec_lookup_fn(m, htab, hcap, i->sym);
+              int idx = cir_name_index_lookup(m, htab, hcap, i->sym);
               if (idx < 0 || !nvars[idx]) continue;
               const CirFn *callee = m->fns[idx];
-              const CirId *args = cir_args(i);
-              uint32_t mask = 0;
               uint64_t vals[CIR_SPEC_MAX_CLONE_PARAMS] = {0};
-              for (size_t p = 0; p < callee->nparams; p++) {
-                if (!(sens[idx] & (1u << (unsigned)p))) continue;
-                CirId aid = args[p];
-                if (aid < n && is_c[aid] && cir_spec_same_int_type(cty[aid], callee->params[p])) {
-                  mask |= 1u << (unsigned)p;
-                  vals[p] = cir_spec_norm(cval[aid], callee->params[p]);
-                }
-              }
+              uint32_t mask=cir_spec_tuple(i,callee,sens[idx],is_c,cval,cty,n,vals);
               if (!mask) continue;
               for (unsigned v = 0; v < nvars[idx]; v++) {
-                if (!vars[idx][v].clone_name || vars[idx][v].mask != mask) continue;
-                bool eq = true;
-                for (size_t p = 0; p < callee->nparams; p++)
-                  if ((mask & (1u << (unsigned)p)) && vars[idx][v].vals[p] != vals[p]) {
-                    eq = false; break;
-                  }
-                if (eq) {
+                if (vars[idx][v].clone_name &&
+                    cir_spec_variant_matches(&vars[idx][v],mask,vals,callee->nparams)) {
                   i->sym = vars[idx][v].clone_name;
                   caller_ch = true;
                   nrewritten_calls++;

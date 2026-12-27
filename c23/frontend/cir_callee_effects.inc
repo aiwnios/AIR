@@ -15,22 +15,8 @@ typedef struct CirCalleeEffects {
   unsigned nro;
 } CirCalleeEffects;
 
-static size_t cir_eff_hash(const char *s) {
-  size_t h = 14695981039346656037ULL;
-  for (const unsigned char *p = (const unsigned char *)s; *p; p++)
-    h = (h ^ *p) * 1099511628211ULL;
-  return h;
-}
-
 static int cir_eff_lookup(const CirCalleeEffects *e, const char *name) {
-  if (!e || !e->htab || !name) return -1;
-  size_t h = cir_eff_hash(name) & (e->hcap - 1);
-  while (e->htab[h] >= 0) {
-    int idx = e->htab[h];
-    if (!strcmp(e->m->fns[idx]->name, name)) return idx;
-    h = (h + 1) & (e->hcap - 1);
-  }
-  return -1;
+  return e&&e->htab?cir_name_index_lookup(e->m,e->htab,e->hcap,name):-1;
 }
 
 static bool cir_callee_is_readonly(const CirCalleeEffects *e, const char *name) {
@@ -65,9 +51,7 @@ static void cir_callee_effects_build(const CirModule *m, CirCalleeEffects *out) 
   for (size_t f = 0; f < m->len; f++) {
     const CirFn *fn = m->fns[f];
     if (!fn || !fn->internal || fn->weak || fn->noipa) continue;
-    size_t h = cir_eff_hash(fn->name) & (hcap - 1);
-    while (htab[h] >= 0) h = (h + 1) & (hcap - 1);
-    htab[h] = (int)f;
+    cir_name_index_insert(htab,hcap,fn->name,(int)f);
   }
   out->m = m;
   out->hcap = hcap;

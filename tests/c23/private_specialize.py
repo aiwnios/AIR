@@ -124,6 +124,78 @@ int main(void) {
 """
 
 
+# Same initial FNV-1a bucket at all table capacities <= 256. The first
+# callee participates in 4 distinct masks/tuples (2,*, or *,2, or 2,2 or
+# 2,3). Identical values at different parameter positions must not match.
+TUPLE_SOURCE = r"""
+#include <stdint.h>
+static uint32_t variant_hash_1(uint32_t x, uint32_t n, int mode, int twist) {
+  for(uint32_t i=0;i<n;i++) {
+    if(mode==2) x=(x*3u+i)^(x>>5); else x=(x*7u-i)^(x>>3);
+    if(twist==2) x^=0x9e3779b9u; else x+=i*13u+(uint32_t)twist;
+  }
+  return x;
+}
+static uint32_t variant_hash_30(uint32_t x, uint32_t n, int mode) {
+  for(uint32_t i=0;i<n;i++) {
+    if(mode==2) x=(x*11u+i)^(x>>9); else x=(x*17u-i)^(x>>7);
+  }
+  return x;
+}
+uint32_t variant_a(uint32_t x,uint32_t n,int t){return variant_hash_1(x,n,2,t);}
+uint32_t variant_b(uint32_t x,uint32_t n,int m){return variant_hash_1(x,n,m,2);}
+uint32_t variant_c(uint32_t x,uint32_t n){return variant_hash_1(x,n,2,2);}
+uint32_t variant_d(uint32_t x,uint32_t n){return variant_hash_1(x,n,2,3);}
+uint32_t variant_dyn(uint32_t x,uint32_t n,int m,int t){return variant_hash_1(x,n,m,t);}
+uint32_t collision_a(uint32_t x,uint32_t n){return variant_hash_30(x,n,2);}
+uint32_t collision_b(uint32_t x,uint32_t n,int m){return variant_hash_30(x,n,m);}
+"""
+
+TUPLE_CALLER = r"""
+#include <stdint.h>
+#include <stdio.h>
+uint32_t variant_a(uint32_t,uint32_t,int);
+uint32_t variant_b(uint32_t,uint32_t,int);
+uint32_t variant_c(uint32_t,uint32_t);
+uint32_t variant_d(uint32_t,uint32_t);
+uint32_t variant_dyn(uint32_t,uint32_t,int,int);
+uint32_t collision_a(uint32_t,uint32_t);
+uint32_t collision_b(uint32_t,uint32_t,int);
+int main(void) {
+  uint32_t h=1;
+  for(uint32_t i=0;i<64;i++) {
+    uint32_t n=i&7u;
+    int a=(int)(i%7u)-2,b=(int)(i%5u)-1;
+    h=h*33u+variant_a(i,n,b);
+    h=h*33u+variant_b(i,n,a);
+    h=h*33u+variant_c(i,n);
+    h=h*33u+variant_d(i,n);
+    h=h*33u+variant_dyn(i,n,a,b);
+    h=h*33u+collision_a(i,n);
+    h=h*33u+collision_b(i,n,a);
+  }
+  printf("%u\n",h);
+  return 0;
+}
+"""
+
+def check_tuples(aircc, host_cc, tmp, env):
+    src, caller = tmp / "tuples.c", tmp / "tuple_driver.c"
+    src.write_text(TUPLE_SOURCE)
+    caller.write_text(TUPLE_CALLER)
+    ref = tmp / "tuple_ref"
+    sp.run([host_cc, "-O2", str(src), str(caller), "-o", str(ref)], check=True)
+    expected = sp.check_output([str(ref)])
+    for opt in ("-O3", "-O3-aggressive"):
+        asm, obj, exe = tmp / "tuples.s", tmp / "tuples.o", tmp / "tuples"
+        sp.run([aircc, opt, "-S", str(src), "-o", str(asm)], check=True, env=env)
+        variants = set(re.findall(r"variant_hash_1__air_spec_[0-9]+", asm.read_text()))
+        assert len(variants) == 4, (opt, variants)
+        sp.run([aircc, opt, "-c", str(src), "-o", str(obj)], check=True, env=env)
+        sp.run([host_cc, "-O2", str(obj), str(caller), "-o", str(exe)], check=True)
+        assert sp.check_output([str(exe)]) == expected, opt
+
+
 def main() -> int:
     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
         return 77
@@ -171,6 +243,7 @@ def main() -> int:
             sp.run([host_cc, "-O2", str(obj), str(caller), "-o", str(binp)], check=True)
             got = sp.check_output([str(binp)], text=True).strip()
             assert got == expected, f"mismatch under {opt}: got={got!r} expected={expected!r}"
+        check_tuples(aircc, host_cc, tmp, env)
     return 0
 
 

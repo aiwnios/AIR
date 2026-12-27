@@ -19,6 +19,12 @@ typedef struct {
   uint8_t kind, flags, abi; /* CirKind, CIR_* flags, packed SysV eightbytes or CIR_ABI marker */
   unsigned bits, size, align;
 } CirType;
+/* Exact type/layout identity, including ABI class and access qualifiers.
+ * Do not substitute for weaker, deliberately representation-only tests. */
+static inline bool cir_type_identical(CirType a,CirType b){
+  return a.kind==b.kind&&a.bits==b.bits&&a.flags==b.flags&&
+         a.abi==b.abi&&a.align==b.align&&a.size==b.size;
+}
 /* Aggregate convention: a CIR_AGG value is the *address* of an object of
  * that type (a home), not the object itself. Aggregate parameters carry the
  * address of the caller's object, aggregate call results and returns carry

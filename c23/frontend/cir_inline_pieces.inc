@@ -21,7 +21,7 @@ static bool cir_inline_packed_pair(CirFn *f) {
       f->ninline_homes || f->nparams != 2 || f->variadic || f->ms_abi || f->has_alloca ||
       f->gnu_setjmp || f->next_id > N || !f->next_id || f->result.kind != CIR_AGG ||
       f->result.size != 32 || !cir_inline_type_ok(f->result, false) ||
-      !cir_inline_eqtype(f->result, f->params[0]) || !cir_inline_eqtype(f->result, f->params[1]))
+      !cir_type_identical(f->result, f->params[0]) || !cir_type_identical(f->result, f->params[1]))
     return false;
   CirBlock *b = &f->blocks[0];
   if (b->len < 20 || b->len > CIR_INLINE_MAX_INSTS)
@@ -43,7 +43,7 @@ static bool cir_inline_packed_pair(CirFn *f) {
     switch (i->op) {
     case CIR_PARAM:
       if (!d || i->imm > 1 || (param_mask & (1u << i->imm)) ||
-          !cir_inline_eqtype(i->type, f->params[i->imm]))
+          !cir_type_identical(i->type, f->params[i->imm]))
         return false;
       param_mask |= 1u << i->imm;
       prm[i->imm] = *i;

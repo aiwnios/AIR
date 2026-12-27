@@ -284,17 +284,22 @@ void p_leave(Parser *p) {
     leaving->ctx->free_scopes=leaving;
   }
 }
-Var *p_lookup_hashed(Parser *p,const char *name,uint32_t h) {
+static inline Var *lookup_name(Parser *p,const char *name,uint32_t h,Type **view) {
   if(!h) h=fe_name_hash(name);
   uint32_t bm=bloom32_mask(h);
   unsigned bw=bloom32_word(h, SCOPE_BLOOM_WORDS - 1);
-  for (Scope *s=p->scope; s; s=s->parent) {
+  if(view)*view=NULL;
+  for(Scope *s=p->scope;s;s=s->parent){
     if(s->pending_auto&&(s->pending_auto->name==name||!strcmp(s->pending_auto->name,name)))
       return s->pending_auto;
     if((s->names.bloom[bw]&bm)!=bm) continue;
-    Binding *b=find_hashed(&s->names,name,h); if (b) return b->var;
+    Binding *b=find_hashed(&s->names,name,h);
+    if(b){if(view)*view=b->declaration_type;return b->var;}
   }
   return NULL;
+}
+Var *p_lookup_hashed(Parser *p,const char *name,uint32_t h) {
+  return lookup_name(p,name,h,NULL);
 }
 Var *p_lookup(Parser *p,const char *name) {
   return p_lookup_hashed(p,name,fe_name_hash(name));
@@ -311,18 +316,7 @@ bool p_is_typedef_name(Parser *p,const char *name,uint32_t h) {
 /* An expression can have a scoped declaration type while its Var stays
    the canonical linkage object for storage, relocations, and attributes. */
 Var *p_lookup_view_hashed(Parser *p,const char *name,uint32_t h,Type **view) {
-  if(!h) h=fe_name_hash(name);
-  uint32_t bm=bloom32_mask(h);
-  unsigned bw=bloom32_word(h, SCOPE_BLOOM_WORDS - 1);
-  *view=NULL;
-  for(Scope *s=p->scope;s;s=s->parent){
-    if(s->pending_auto&&(s->pending_auto->name==name||!strcmp(s->pending_auto->name,name)))
-      return s->pending_auto;
-    if((s->names.bloom[bw]&bm)!=bm) continue;
-    Binding *b=find_hashed(&s->names,name,h);
-    if(b){*view=b->declaration_type;return b->var;}
-  }
-  return NULL;
+  return lookup_name(p,name,h,view);
 }
 Var *p_lookup_view(Parser *p,const char *name,Type **view) {
   return p_lookup_view_hashed(p,name,fe_name_hash(name),view);

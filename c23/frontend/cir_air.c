@@ -44,6 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cir_air_pre.inc"
+#include "cir_name_index.h"
 #include "cir_callee_effects.inc"
 
 #if defined(__GNUC__)
@@ -3938,11 +3939,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
              (m->links[l].target&&!strcmp(m->links[l].target,fn->name))){aliased=true;break;}
         if(aliased)continue;
         ipra_elig[j]=1;
-        uint64_t h=14695981039346656037ULL;
-        for(const unsigned char *p=(const unsigned char *)fn->name;*p;p++)h=(h^*p)*1099511628211ULL;
-        size_t slot=(size_t)h&(ipra_hcap-1u);
-        while(ipra_htab[slot]>=0)slot=(slot+1u)&(ipra_hcap-1u);
-        ipra_htab[slot]=(int)j;
+        cir_name_index_insert(ipra_htab,ipra_hcap,fn->name,(int)j);
       }
       /* Build bottom-up post-order DFS over direct private calls. */
       uint8_t *vis=fe_alloc(m->len);
@@ -3963,14 +3960,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
             while(stk_k[top-1]<bb->len){
               const CirInst *ci=&bb->inst[stk_k[top-1]++];
               if(ci->op!=CIR_CALL||!ci->sym||ci->a||!cir_private_direct_call(ci))continue;
-              uint64_t h=14695981039346656037ULL;
-              for(const unsigned char *p=(const unsigned char *)ci->sym;*p;p++)h=(h^*p)*1099511628211ULL;
-              size_t slot=(size_t)h&(ipra_hcap-1u);
-              int callee=-1;
-              while(ipra_htab[slot]>=0){
-                if(!strcmp(m->fns[ipra_htab[slot]]->name,ci->sym)){callee=ipra_htab[slot];break;}
-                slot=(slot+1u)&(ipra_hcap-1u);
-              }
+              int callee=cir_name_index_lookup(m,ipra_htab,ipra_hcap,ci->sym);
               if(callee>=0&&!vis[callee]){
                 vis[callee]=1;
                 stk_fn[top]=(size_t)callee; stk_b[top]=0; stk_k[top]=0; top++;
@@ -4649,14 +4639,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
           continue;
         const char *cname=s.symbols->data[c->short_data_idx].name;
         if(!cname)continue;
-        uint64_t h=14695981039346656037ULL;
-        for(const unsigned char *p=(const unsigned char *)cname;*p;p++)h=(h^*p)*1099511628211ULL;
-        size_t slot=(size_t)h&(ipra_hcap-1u);
-        int callee=-1;
-        while(ipra_htab[slot]>=0){
-          if(!strcmp(m->fns[ipra_htab[slot]]->name,cname)){callee=ipra_htab[slot];break;}
-          slot=(slot+1u)&(ipra_hcap-1u);
-        }
+        int callee=cir_name_index_lookup(m,ipra_htab,ipra_hcap,cname);
         if(callee>=0&&ipra_valid[callee]){
           c->ipra_valid=1;
           c->ipra_clob_gpr=ipra_gpr[callee];
