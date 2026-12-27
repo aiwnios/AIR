@@ -1142,6 +1142,9 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/computed_goto_passes.py" "$<TARGET_FILE:aircc>")
       add_test(NAME air_c23_large_dispatch_leaves COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/large_dispatch_leaves.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_scalar_abi_call COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/scalar_abi_call.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_scalar_abi_leaf COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/scalar_abi_leaf.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")

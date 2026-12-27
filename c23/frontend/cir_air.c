@@ -139,6 +139,7 @@ typedef struct {
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
   unsigned dispatch_scoped,dispatch_promoted,hot_dispatch_promoted,dispatch_words;
   DispatchWord *dispatch_word;
+  uint8_t *dispatch_raw_call;unsigned raw_calls;bool scalar_abi_carriers;
   bool large_dispatch_slots,full_dispatch_scope,allow_closed_dispatch,dispatch_cfg,dispatch_indirect,direct_scalar_homes;
   unsigned inner_promoted,inline_epochs;
   uint8_t *inline_local;
@@ -1021,6 +1022,25 @@ static unsigned lower(Fn *s,const CirInst *i) {
       return normalize(s,v,i->type);
     }
   }
+  if(s->dispatch_raw_call){
+    /* SSA carrier of a non-address-observable, one-INTEGER-eightbyte
+       SysV return. A copy remains a write at the original program point. */
+    if(i->op==CIR_COPY&&s->dispatch_raw_call[i->b]){
+      put(s,AIR_STORE,AIR_U64,get(s,i->a),get(s,i->b),(int)i->type.size,0);
+      return 0;
+    }
+    if(i->op==CIR_LOAD&&s->dispatch_raw_call[i->a])return normalize(s,get(s,i->a),i->type);
+  }
+  if(s->dispatch_word){
+    if(((i->op==CIR_LOCAL||i->op==CIR_PTRADD)&&s->dispatch_word[i->id].value==UINT_MAX)||
+       (i->op==CIR_STORE&&s->dispatch_word[i->a].value==UINT_MAX))return 0;
+    if(i->op==CIR_LOAD&&s->dispatch_word[i->id].value){
+      DispatchWord w=s->dispatch_word[i->id];
+      unsigned v=get(s,w.value);
+      if(w.shift)v=put(s,AIR_SHR,AIR_U64,v,rawimm(s,w.shift),0,0);
+      return normalize(s,v,i->type);
+    }
+  }
   if(i->op==CIR_COPY&&s->values[i->b].sret_dest==i->a)return 0;
   if(i->op==CIR_LOCAL&&i->id==s->return_local)return return_buffer(s);
   if(s->block_homes){
@@ -1433,6 +1453,14 @@ static unsigned lower(Fn *s,const CirInst *i) {
     unsigned *args=nargs>16?fe_alloc(nargs*sizeof *args):args_buf;
     CirType *types=nargs>16?fe_alloc(nargs*sizeof *types):types_buf;
     for(size_t n=0;n<nargs;n++){args[n]=get(s,cargs[n]);types[n]=ctypes?ctypes[n]:s->values[cargs[n]].type;}
+    bool raw_return=s->dispatch_raw_call&&s->dispatch_raw_call[i->id],raw_args=false;
+    for(size_t n=0;s->dispatch_raw_call&&n<nargs;n++)if(s->dispatch_raw_call[cargs[n]]){
+      unsigned bytes=types[n].size;
+      types[n]=(CirType){.kind=CIR_INT,.flags=CIR_UNSIGNED,.size=bytes,.bits=8*bytes,.align=bytes};
+      raw_args=true;
+    }
+    CirType call_ret=raw_return?(CirType){.kind=CIR_INT,.flags=CIR_UNSIGNED,
+       .size=t.size,.bits=8*t.size,.align=t.size}:t;
     if(i->call&&i->call->native_ieee_fma&&
        (s->target==CIR_TARGET_AARCH64||s->target==CIR_TARGET_RV64||
         (s->target==CIR_TARGET_X86_64&&(s->f.target_features&AIR_FEATURE_X64_FMA3_AOT)))&&
@@ -1483,9 +1511,9 @@ static unsigned lower(Fn *s,const CirInst *i) {
           ?air_cir_policy_c23_x64():air_cir_policy_c23_generic();
       pol.emit_call=cir_emit_shared_call;
       CirId dest=s->values[i->id].sret_dest;
-      if(dest||!(s->cur_shared_node&&air_cir_lower_call(s->shared_cir,s,&pol,
+      if(raw_return||raw_args||dest||!(s->cur_shared_node&&air_cir_lower_call(s->shared_cir,s,&pol,
             s->cur_shared_node,a,args,&x))){
-        x=call_result(s,dest,i->sym,a,args,types,nargs,t,cir_variadic(i),cir_nfixed(i));
+        x=call_result(s,dest,i->sym,a,args,types,nargs,call_ret,cir_variadic(i),cir_nfixed(i));
         if(s->f.x64_skip_rax_setup&&cir_variadic(i)&&cir_private_direct_call(i))
           s->f.calls[s->f.ncalls-1].x64_skip_rax_setup=1;
         if(awide(t))x=widen_abi(s,x,t);
@@ -1556,6 +1584,7 @@ static void cross_entry_locals(Fn *s){
 
 #include "cir_air_scoped_mem2reg.inc"
 #include "cir_air_dispatch_slots.inc"
+#include "cir_air_regword_calls.inc"
 
 /* Typed block-local reaching definitions. The whole-function use walk in
  * local_use already revoked private_bytes on every pointer escape, partial
@@ -1914,6 +1943,7 @@ static void prepare(Fn *s) {
     if(s->cross)cross_entry_locals(s);
   }
   plan_hot_dispatch_homes(s);
+  if(s->scalar_abi_carriers&&(s->direct_scalar_homes||s->dispatch_cfg))plan_dispatch_raw_returns(s);
   for(unsigned n=1;n<c->next_id;n++){
     Value *v=&s->values[n];
     if(!s->rematerialize_frame||!v->exported||v->virtual_local||v->entry_writer||
@@ -3890,6 +3920,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                 c23_passes_safe(s.src,options,false,false);
       }
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
+      s.scalar_abi_carriers=air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES);
       s.direct_scalar_homes=s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
         options->scoped_mem2reg&&air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES)&&
         c23_direct_scalar_shape(s.src,options);
@@ -4022,6 +4053,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       fe_warn(s.src->blocks[0].inst[0].loc,"local frame for %s is at least %d bytes (limit %u)",
               s.src->name,s.f.frame_size,options->warn_frame_gt);
     if(s.verbose_asm&&s.dispatch_scoped)fprintf(out,"\t# AIR dispatch scoped mem2reg %s: %u\n",s.src->name,s.dispatch_scoped);
+    if(s.raw_calls&&(s.verbose_asm||options->opt_stats))
+      fprintf(out,"\t# AIR scalar ABI call results %s: %u\n",s.src->name,s.raw_calls);
     if(s.direct_scalar_homes&&(s.verbose_asm||options->opt_stats)){
       unsigned immutable=0;
       for(CirId id=1;id<s.src->next_id;id++)immutable+=!!s.values[id].entry_writer;
@@ -4554,7 +4587,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     free(s.f.switches);free(s.f.switch_cases);
     free(regleaf.inst);
     free(s.debug_locs);free(s.debug_rows);
-    free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.dispatch_word);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
+    free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
     if(hazard_certs){
       for(unsigned bi=0;bi<s.f.nb;bi++)air_cir_hazard_certificate_dispose(&hazard_certs[bi]);
       free(hazard_certs);
@@ -4937,7 +4970,7 @@ static AirFunction lower_airbc_function(const CirModule *m,const CirFn *f,Names 
     if(s.f.vars[i].type==AIR_I64)s.f.vars[i].type=AIR_U64;
   for(unsigned i=0;i<s.f.nv;i++)
     if(s.f.v[i].type==AIR_I64)s.f.v[i].type=AIR_U64;
-  free(s.inline_local);free(s.dispatch_word);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);
+  free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);
   return s.f;
 }
 static void free_airbc_function(AirFunction *f){
