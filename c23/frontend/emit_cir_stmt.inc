@@ -631,12 +631,20 @@ static void cstmt(CL *c,const Stmt *s){
         CirInst i={.op=CIR_CALL,.type=cir_type(e->type),.loc=s->loc,.call_flags=CIR_CALL_MUSTTAIL};
         Type *ft=e->a->type;if(ft->kind==TY_PTR)ft=ft->base;
         if(ft->preserve_none)i.call_flags|=CIR_CALL_PRESERVE_NONE;
-        if(v){
-          const FeAttrs *a=fe_var_attrs(v);
-          if(fe_var_lexical_owner(v)||(a&&a->returns_twice)||cir_setjmp_symbol_arity(linkname(v)))
+        /* Even implicit function-designator decay may appear as X_CAST.
+         * Inspect the declaration through casts for contract checks only;
+         * retain the original call expression and its linkage for codegen. */
+        const Expr *origin=target;
+        while(origin->kind==X_CAST||origin->kind==X_ADDR)origin=origin->a;
+        if(origin->kind==X_VAR&&origin->var->kind==V_FUNCTION){
+          const Var *decl=origin->var;const FeAttrs *a=fe_var_attrs(decl);
+          if(fe_var_lexical_owner(decl)||(a&&a->returns_twice)||cir_setjmp_symbol_arity(linkname(decl)))
             fe_error(s->loc,"musttail cannot target a nested or returns-twice function");
-          i.sym=linkname(v);
-        }else i.a=cexpr(c,e->a);
+          if(!fe_types_compatible(ft,decl->type,true))
+            fe_error(s->loc,"musttail cast hides an incompatible callee prototype");
+        }
+        if(v)i.sym=linkname(v);
+        else i.a=cexpr(c,e->a);
         size_t n=0;for(const Expr *p=e->b;p;p=p->next)++n;
         i.call=cir_call_alloc(n,0,true);n=0;
         for(const Expr *p=e->b;p;p=p->next){

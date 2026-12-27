@@ -76,6 +76,9 @@ int main(void){
 }
 """
 negatives=[
+ "extern int point(int) __attribute__((returns_twice));int f(int x){[[gnu::musttail]] return point(x);}",
+ "typedef int (*F)(int);extern int point(int) __attribute__((returns_twice));int f(int x){[[gnu::musttail]] return ((F)point)(x);}",
+ "typedef int (*F)(int);extern long point(long);int f(int x){[[gnu::musttail]] return ((F)point)(x);}",
  "int f(int x){__attribute__((musttail)) return x+1;}",
  "int g(int);long f(int x){__attribute__((musttail)) return g(x);}",
  "long g(long,long);long f(long x){__attribute__((musttail)) return g(x,x);}",
