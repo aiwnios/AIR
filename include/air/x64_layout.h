@@ -5846,7 +5846,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
 
     /* Check if block ends with JNZ of a single-use ICMP that is the last live
      * instruction in the block (so its operands cannot be clobbered before exit). */
+    unsigned fp_choice = UINT32_MAX;
     int fused_cmp = -1, flags_copy = -1;
+    unsigned fp_branch_cc = 0;
     if (b->exit == AIR_JNZ) {
       unsigned cid = b->result;
       if (cid >= b->start && cid < b->end && f->v[cid].op == AIR_ICMP &&
@@ -6512,6 +6514,23 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_SELECT: {
+        if (i == fp_choice) {
+          const AirValue *cmp = f->v + v->a;
+          unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp1;
+          unsigned tv = (unsigned)x64_reg_at(a,v->b,i), fv = (unsigned)x64_reg_at(a,v->c,i);
+          unsigned mask = x64_xmm_tmp0, single = v->type == AIR_F32;
+          int lt = (cmp->aux == AIR_CC_SLT) == (cmp->a == v->b);
+          x64_vex128_sib_w(s, mask, tv, fv, 0, single ? 2 : 3, 1, 0);
+          x64_put(s, 0xc2, 1);
+          x64_put(s, x64_modrm(mask,fv), 1);
+          x64_put(s, lt ? 17 : 30, 1);
+          x64_vex128_sib_w(s, dst, fv, tv, 0, 1, 3, 0);
+          x64_put(s, single ? 0x4a : 0x4b, 1);
+          x64_put(s, x64_modrm(dst,tv), 1);
+          x64_put(s, mask << 4, 1);
+          x64_store_result_xmm(s, a, L, i, dst);
+          break;
+        }
         int fused = a->spill[v->a] == AIR_CMP_SELECT_FUSED;
         unsigned cond = fused ? 0 : x64_read_gpr(s, f, a, L, v->a, L->tmp2);
         if (air_is_xmm_type(v->type)) {
@@ -6565,7 +6584,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV: {
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
-        unsigned lhs = x64_read_xmm(s, f, a, L, v->a, dst);
+        unsigned lhs = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
         unsigned op = v->op == AIR_FADD ? 0x58u : v->op == AIR_FSUB ? 0x5cu
                     : v->op == AIR_FMUL ? 0x59u : 0x5eu;
         if (L->scalar_fp_mem && (i == scalar_mem_at ||
@@ -6575,12 +6594,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         } else if (!L->scalar_fp_mem || !x64_fp_literal(s, &fp_pool, f, a, v->b, op,
                                                         dst, lhs, v->type == AIR_F32)) {
           unsigned rhs = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp1);
-          if (dst == rhs && dst != lhs) {
+          if (!s->use_vex_sse && dst == rhs && dst != lhs) {
             x64_movapd(s, x64_xmm_tmp1, rhs);
             rhs = x64_xmm_tmp1;
           }
-          x64_movapd(s, dst, lhs);
-          x64_scalar_op(s, op, dst, rhs, v->type == AIR_F32);
+          x64_scalar_binary(s, op, dst, lhs, rhs, v->type == AIR_F32);
         }
         x64_store_result_xmm(s, a, L, i, dst);
         break;
@@ -6639,6 +6657,23 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
         AirCc cc = (AirCc)v->aux;
         int swap = x64_fcmp_swapped(cc), single = f->v[v->a].type == AIR_F32;
+        /* Match a single-use comparison selecting its own operands. Use
+         * a quiet ordered compare and bitwise blend: MINSS/MAXSS can set
+         * invalid on a quiet NaN. Ties and unordered select the false bits. */
+        if (s->use_vex_sse && (cc == AIR_CC_SLT || cc == AIR_CC_SGT)) {
+          unsigned j = i + 1;
+          while (j < b->end && !a->last[j]) ++j;
+          if (j < b->end && a->last[i] == j + 1 && f->v[j].op == AIR_SELECT &&
+              f->v[j].a == i && f->v[j].type == f->v[v->a].type &&
+              x64_reg_at(a,v->a,j) >= 0 && x64_reg_at(a,v->b,j) >= 0) {
+            const AirValue *sel = f->v + j;
+            if ((sel->b == v->a && sel->c == v->b) ||
+                (sel->b == v->b && sel->c == v->a)) {
+              fp_choice = j;
+              break;
+            }
+          }
+        }
         unsigned src = swap ? v->a : v->b;
         if (L->scalar_fp_mem && (i == scalar_mem_at ||
             x64_scalar_spill_rhs(f, a, L, i, src, &scalar_mem))) {
@@ -6653,6 +6688,18 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned lhs = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
           unsigned rhs = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp1);
           x64_ucomis(s, swap ? rhs : lhs, swap ? lhs : rhs, single);
+        }
+        /* Ordered relations are already normalized to UCOMIS above
+         * (swap operands for < and <=). CF=ZF=1 on unordered, so both
+         * JA and JAE reject NaNs. Keep equality's separate parity test. */
+        if (b->exit == AIR_JNZ && b->result == i &&
+            cc >= AIR_CC_SLT && cc <= AIR_CC_SGE) {
+          unsigned j = i + 1;
+          while (j < b->end && !a->last[j] && !x64_has_seg_move_at(f,a,j)) ++j;
+          if (j == b->end) {
+            fp_branch_cc = (cc == AIR_CC_SLT || cc == AIR_CC_SGT) ? 7u : 3u;
+            break;
+          }
         }
         x64_fcmp_result(s, cc, dst, L->tmp1);
         x64_store_result_gpr(s, a, L, i, dst);
@@ -9098,6 +9145,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         x64_emit_masked_branch(s, f, a, L, b);
         site = s->len - 4;
         invert = 0;
+      } else if (fp_branch_cc) {
+        site = x64_jcc_rel32(s, fp_branch_cc ^ (unsigned)invert);
       } else if (fused_cmp >= 0 || flags_copy >= 0) {
         const AirValue *cv = &f->v[b->result];
         if (flags_copy < 0 && eq_mem_load < 0) {

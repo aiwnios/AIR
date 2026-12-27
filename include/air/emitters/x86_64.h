@@ -796,18 +796,25 @@ static inline void x64_scalar_op_mem(X64Stream *s, unsigned op, unsigned dst, un
   } else if (index < 0) x64_mem_disp(s, dst, base, disp);
   else x64_mem_scaled_disp(s, dst, base, idx, scale, disp);
 }
-static inline void x64_scalar_op(X64Stream *s, unsigned op, unsigned dst, unsigned src, int single) {
-  if (dst >= 16 || src >= 16) { s->failed = 1; return; }
+static inline void x64_scalar_binary(X64Stream *s, unsigned op, unsigned dst,
+                                     unsigned lhs, unsigned src, int single) {
+  if (dst >= 16 || src >= 16 || lhs >= 16) { s->failed = 1; return; }
   if (s->use_vex_sse) {
-    x64_vex128_sib_w(s, dst, dst, src, 0, single ? 2u : 3u, 1, 0);
+    x64_vex128_sib_w(s, dst, lhs, src, 0, single ? 2u : 3u, 1, 0);
     x64_put(s, op, 1);
   } else {
+    /* Legacy SSE requires a destructive destination. The caller must
+     * save a distinct RHS that aliases dst before the move. */
+    x64_movapd(s, dst, lhs);
     x64_put(s, single ? 0xf3 : 0xf2, 1);
     x64_put_rex_opt(s, 0, dst, 0, src);
     x64_put(s, 0x0f, 1);
     x64_put(s, op, 1);
   }
   x64_put(s, x64_modrm(dst, src), 1);
+}
+static inline void x64_scalar_op(X64Stream *s, unsigned op, unsigned dst, unsigned src, int single) {
+  x64_scalar_binary(s, op, dst, dst, src, single);
 }
 static inline void x64_movsd_load(X64Stream *s, unsigned dst, unsigned base, int32_t disp) {
   x64_scalar_load(s, dst, base, disp, 0);

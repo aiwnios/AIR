@@ -2100,6 +2100,81 @@ static unsigned cir_phi_lower(Fn *s,const CirInst *i,const AirCirPhiGroup *p,
 #if AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
 #include "cir_air_private_slice.inc"
 #endif
+/* Recognize ordered min/max diamonds and a conditional update of a
+ * private accumulator. Reuse the comparison's exact operands. Never
+ * speculate a memory load or turn a conditional memory store into a write. */
+static CirId lower_fp_choice(Fn *s, const CirBlock *b) {
+  AirFunction *f = &s->f;
+  if (!f->use_avx || !s->scoped_mem2reg || s->debug || s->llvm_module ||
+      s->target != CIR_TARGET_X86_64 || b->len < 3) return 0;
+  const CirInst *br = b->inst + b->len-1, *cast = br-1, *cmp = br-2;
+  if (br->source_truth || br->yes == br->no || cast->op != CIR_CAST ||
+      !(cast->type.flags & CIR_BOOL) || cast->type.bits != 1 || cast->id != br->a || cmp->id != cast->a ||
+      (cmp->op != CIR_LT && cmp->op != CIR_GT)) return 0;
+  unsigned id = s->values[cmp->id].av;
+  if (id >= f->nv || f->v[id].op != AIR_FCMP) return 0;
+  const CirBlock *yes = s->src->blocks + br->yes-1, *no = s->src->blocks + br->no-1;
+  const CirInst *y = yes->inst, *n = no->inst;
+  CirId join, home;
+  bool reverse;
+  if (yes->len == 2 && no->len == 2 && y->op == CIR_STORE && n->op == CIR_STORE &&
+      y->a == n->a && y[1].op == CIR_JUMP && n[1].op == CIR_JUMP && y[1].yes == n[1].yes) {
+    home = y->a;
+    join = y[1].yes;
+    reverse = y->b == cmp->b && n->b == cmp->a;
+    if (!reverse && (y->b != cmp->a || n->b != cmp->b)) return 0;
+  } else if (b->len >= 5 && yes->len == 3 && y->op == CIR_LOAD &&
+             !s->values[y->id].exported && s->values[y->a].virtual_local &&
+             y[1].op == CIR_STORE && y[1].b == y->id &&
+             y[2].op == CIR_JUMP && y[2].yes == br->no) {
+    const CirInst *l = cmp-2, *r = cmp-1;
+    if (l->op != CIR_LOAD || r->op != CIR_LOAD ||
+        l->id != cmp->a || r->id != cmp->b) return 0;
+    home = y[1].a;
+    join = br->no;
+    reverse = y->a == r->a && home == l->a;
+    if (!reverse && (y->a != l->a || home != r->a)) return 0;
+  } else return 0;
+  Value *v = s->values + home;
+  if (!v->virtual_local || !fp(v->type)) return 0;
+  unsigned lhs = f->v[id].a, rhs = f->v[id].b;
+  AirType type = word(s,v->type);
+  if (type != f->v[lhs].type || type != f->v[rhs].type) return 0;
+  unsigned sel = put(s,AIR_SELECT,type,id,reverse ? rhs : lhs,0,0);
+  f->v[sel].c = reverse ? lhs : rhs;
+  ++f->vars[v->var].uses;
+  put(s,AIR_VSET,type,sel,0,0,v->var);
+  return join;
+}
+
+/* Coalesce consecutive integer zero stores after promotion. Recognize
+ * only the contiguous constant-offset run emitted for initializers. Keep
+ * all intermediate definitions, which may have other uses. */
+static size_t lower_zero_run(Fn *s, const CirBlock *b, size_t k) {
+  const CirInst *head = b->inst+k;
+  if (!k || s->target != CIR_TARGET_X86_64 || s->llvm_module || s->debug ||
+      !s->scoped_mem2reg || s->f.x64_no_sse || head->id ||
+      head->type.kind != CIR_INT || head->type.size != 8 || head->type.bits != 64 ||
+      head->type.flags != CIR_UNSIGNED || head[-1].op != CIR_CONST ||
+      head[-1].imm || head[-1].id != head->b) return 0;
+  size_t end = k+1, bytes = 8;
+  while (end+4 <= b->len && bytes < 128) {
+    const CirInst *p = b->inst+end;
+    if (p->op != CIR_CONST || p->imm != bytes || p->type.bits != 64 ||
+        p[1].op != CIR_PTRADD || p[1].a != head->a || p[1].b != p->id ||
+        p[2].op != CIR_CONST || p[2].imm ||
+        p[3].op != CIR_STORE || p[3].id || p[3].a != p[1].id || p[3].b != p[2].id ||
+        p[3].type.kind != CIR_INT || p[3].type.flags != CIR_UNSIGNED ||
+        p[3].type.size != 8 || p[3].type.bits != 64) break;
+    bytes += 8;
+    end += 4;
+  }
+  if (bytes < 32) return 0;
+  s->stored_local = 0;
+  put(s,AIR_MEMSET_SMALL,AIR_U64,get(s,head->a),0,0,bytes);
+  return end;
+}
+
 static void translate(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;prepare(s);
   cir_stage_shared_function(s);
@@ -2213,8 +2288,14 @@ static void translate(Fn *s) {
         air_cir_columns_stage(&columns,(uint32_t)k+1,i->id,op,AIR_I64);
     }
 #endif
+    size_t zero_end=0;
     for(size_t k=0;k+1<b->len;k++){
       const CirInst *i=&b->inst[k];s->at=i->loc;
+      if(i->op==CIR_STORE){
+        if(k<zero_end)continue;
+        zero_end=lower_zero_run(s,b,k);
+        if(zero_end)continue;
+      }
 #if AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
       if(slice_home){
         unsigned n=slice_lower(s,&slices,slice_home,i,b->len-1-k);
@@ -2299,6 +2380,14 @@ static void translate(Fn *s) {
     }
     case CIR_BRANCH:{
       bool invert=invert_for_fallthrough(s,term,j+1);
+      CirId join=lower_fp_choice(s,b);
+      if(join){
+        out->exit=AIR_JMP;out->target=s->blockmap[join];
+        if(!invert&&term_no!=j+1)
+          f->block[bi+1]=(AirBlock){.start=f->nv,.end=f->nv,.exit=AIR_JMP,
+            .target=s->blockmap[term_no],.line=(int)s->at.line};
+        break;
+      }
       out->exit=term_exit;out->target=s->blockmap[invert?term_no:term_yes];
       unsigned cond=get(s,term_value);CirType t=s->values[term_value].type;
       cond=awide(t)?wtruth(s,cond):fp(t)?truth(s,cond,t):cond;
