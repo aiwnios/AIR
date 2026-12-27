@@ -31,12 +31,13 @@ static inline int air_isa_features(const char *name, unsigned cpu,
   } else if (!strcmp(name, "x86-64-v3") || !strcmp(name, "haswell")) {
     cpu = AIR_CPU_SSE2 | AIR_CPU_SSE4_1 | AIR_CPU_SSE4_2 | AIR_CPU_POPCNT |
           AIR_CPU_AVX | AIR_CPU_AVX2 | AIR_CPU_FMA3 | AIR_CPU_BMI1 |
-          AIR_CPU_BMI2 | AIR_CPU_PCLMUL;
+          AIR_CPU_BMI2;
+    if (!strcmp(name, "haswell")) cpu |= AIR_CPU_PCLMUL;
   } else if (!strcmp(name, "x86-64-v4") || !strcmp(name, "skylake-avx512")) {
     cpu = AIR_CPU_SSE2 | AIR_CPU_SSE4_1 | AIR_CPU_SSE4_2 | AIR_CPU_POPCNT |
           AIR_CPU_AVX | AIR_CPU_AVX2 | AIR_CPU_FMA3 | AIR_CPU_BMI1 |
-          AIR_CPU_BMI2 | AIR_CPU_PCLMUL | AIR_CPU_AVX512F |
-          AIR_CPU_AVX512BW | AIR_CPU_AVX512VL;
+          AIR_CPU_BMI2 | AIR_CPU_AVX512F | AIR_CPU_AVX512BW | AIR_CPU_AVX512VL;
+    if (!strcmp(name, "skylake-avx512")) cpu |= AIR_CPU_AES | AIR_CPU_PCLMUL;
   } else {
     return 0;
   }

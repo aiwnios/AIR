@@ -481,7 +481,7 @@ typedef struct {
   int *arg_loc;        /* phys reg (GPR or XMM) if is_reg, else signed disp from rbp */
   unsigned scalar_home_mask; /* entry snapshots: GPR r, or XMM 16+r */
   int scalar_home_base;
-  unsigned ymm_arg_mask;
+  unsigned ymm_arg_mask, zmm_arg_mask;
   int xmm_arg_home[8]; /* full-width SysV XMM argument homes, zero if unused */
   /* One independently proven scalar join. The two predecessor writes carry
    * a transient value directly into the register assigned to its join read. */
@@ -2248,10 +2248,11 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         L->arg_loc[i] = (int)xi;
         if(air_x64_vec_arg_bytes(f->param_f64[i]))L->xmm_arg_home[xi]=1;
         if(f->param_f64[i]==AIR_ARG_YMM256)L->ymm_arg_mask|=1u<<xi;
+        if(f->param_f64[i]==AIR_ARG_ZMM512)L->zmm_arg_mask|=1u<<xi;
         incoming_xmm_mask |= (uint16_t)(1u << xi);
         xi++;
       } else {
-        if(f->param_f64[i]==AIR_ARG_YMM256)return 0;
+        if(air_x64_vec_arg_bytes(f->param_f64[i])>16)return 0;
         bool vec=f->param_f64[i]==AIR_ARG_XMM128;
         if(vec)st=(st+1)&~1u;
         L->arg_is_reg[i] = 0;
@@ -3281,7 +3282,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         sa+=(arg->on_stack.size+7)/8;
       } else if (arg->is_f64) {
         if (xi_c < x64_abi.n_arg_xmms) xi_c++;
-        else if(arg->is_f64==AIR_ARG_YMM256)return 0;
+        else if(air_x64_vec_arg_bytes(arg->is_f64)>16)return 0;
         else if(arg->is_f64==AIR_ARG_XMM128)sa=((sa+1)&~1u)+2;
         else sa++;
       } else {
@@ -3359,7 +3360,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
      * Reserve 64 bytes (32 + 31 rounded to 16) so a runtime round-up to
      * 32 stays inside the slot while keeping `off` 16-byte aligned for
      * va_base_disp, frame_base_disp, and scalar_home_base. */
-    off+=(L->ymm_arg_mask&(1u<<j))?64:16;
+    off+=(L->zmm_arg_mask&(1u<<j))?128:(L->ymm_arg_mask&(1u<<j))?64:16;
     L->xmm_arg_home[j]=-off;
   }
   if(have_va){off=(off+15)&~15;off+=176;L->va_base_disp=-off;}
@@ -5707,11 +5708,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       x64_store_mem(s,5,L->va_base_disp+(int)(j*8),(unsigned)L->abi.int_args[j],8);
   }
   for(unsigned j=0;j<x64_abi.n_arg_xmms;j++)if(L->xmm_arg_home[j]){
-    if(L->ymm_arg_mask&(1u<<j)){
+    if((L->ymm_arg_mask|L->zmm_arg_mask)&(1u<<j)){
+      int width=(L->zmm_arg_mask&(1u<<j))?64:32;
       unsigned tmp=L->tmp0;
-      x64_lea_disp(s,tmp,5,L->xmm_arg_home[j]+31);
-      x64_alu_imm32(s,4 /* and */,tmp,-32);
-      x64_ymm_store(s,j,tmp,0);
+      x64_lea_disp(s,tmp,5,L->xmm_arg_home[j]+width-1);
+      x64_alu_imm32(s,4 /* and */,tmp,-width);
+      if(width==64)x64_zmm_store(s,j,tmp,0);else x64_ymm_store(s,j,tmp,0);
     }else x64_movdqu_ldst(s,j,5,L->xmm_arg_home[j],1);
   }
   if(L->va_base_disp) {
@@ -5940,11 +5942,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         if(air_x64_vec_arg_bytes(f->param_f64[idx]) || (f->param_stack && f->param_stack[idx].size)) {
           unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:L->tmp0;
           int d=L->arg_loc[idx];
-          bool ymm_home=air_x64_vec_arg_bytes(f->param_f64[idx])&&L->arg_is_reg[idx]&&
-                        f->param_f64[idx]==AIR_ARG_YMM256;
+          int width=L->arg_is_reg[idx]?(int)air_x64_vec_arg_bytes(f->param_f64[idx]):0;
           if(air_x64_vec_arg_bytes(f->param_f64[idx])&&L->arg_is_reg[idx])d=L->xmm_arg_home[d];
-          x64_lea_disp(s,dst,5,ymm_home?d+31:d);
-          if(ymm_home)x64_alu_imm32(s,4 /* and */,dst,-32);
+          x64_lea_disp(s,dst,5,width>16?d+width-1:d);
+          if(width>16)x64_alu_imm32(s,4 /* and */,dst,-width);
           x64_store_result_gpr(s,a,L,i,dst);
         } else if (air_is_xmm_type(v->type)) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
@@ -8576,7 +8577,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           }else if(ms_mem){
             x64_call_mem(s,5 /* rbp */,ms_mem==1?x64_spill_disp(L,x64_spill_at(a,v->a,s->value_pos)):L->call_tmp_disp);
           }else x64_call_reg(s,(unsigned)ms_reg);
-          x64_store_result_gpr(s,a,L,i,ms->result_gprs[0]);
+          if(c->sysv_ret_abi==AIR_ABI_SSE128)
+            x64_movdqu_ldst(s,0,5,L->frame_base_disp+c->sysv_ret_offset,1);
+          else x64_store_result_gpr(s,a,L,i,ms->result_gprs[0]);
           break;
         }
 #endif
@@ -8771,7 +8774,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           for(int j=0;j<nxmm_a;j++){
             if(!x64_ensure(s,32))return 0;
             const AirCallArg *arg=&f->call_args[c->arg_start+(unsigned)xmm_arg_idx[j]];
-            if(arg->is_f64==AIR_ARG_YMM256){
+            if(arg->is_f64==AIR_ARG_ZMM512){
+              unsigned src=x64_read_gpr(s,f,a,L,arg->val,L->tmp0);
+              x64_zmm_load(s,x64_xmm_tmp0,src,0);
+              x64_zmm_store(s,x64_xmm_tmp0,4,j*have_full_xmm);
+            }else if(arg->is_f64==AIR_ARG_YMM256){
               unsigned src=x64_read_gpr(s,f,a,L,arg->val,L->tmp0);
               x64_ymm_load(s,x64_xmm_tmp0,src,0);
               x64_ymm_store(s,x64_xmm_tmp0,4,j*have_full_xmm);
@@ -8796,7 +8803,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           for(int j=0;j<nxmm_a;j++){
             if(!x64_ensure(s,16))return 0;
             const AirCallArg *arg=&f->call_args[c->arg_start+(unsigned)xmm_arg_idx[j]];
-            if(arg->is_f64==AIR_ARG_YMM256)x64_ymm_load(s,(unsigned)j,4,j*have_full_xmm);
+            if(arg->is_f64==AIR_ARG_ZMM512)x64_zmm_load(s,(unsigned)j,4,j*have_full_xmm);
+            else if(arg->is_f64==AIR_ARG_YMM256)x64_ymm_load(s,(unsigned)j,4,j*have_full_xmm);
             else if(arg->is_f64==AIR_ARG_XMM128)x64_movdqu_ldst(s,(unsigned)j,4,j*have_full_xmm,0);
             else x64_movsd_load(s,(unsigned)j,4,j*have_full_xmm);
           }
@@ -8950,6 +8958,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           /* Spill real ST0, then imaginary ST1 for COMPLEX_X87. */
           int32_t d=L->frame_base_disp+c->sysv_ret_offset;
           for(unsigned j=0;j<x87_count;j++)x64_x87_mem(s,5,d+(int32_t)j*16,1);
+        } else if(c->sysv_ret_abi==AIR_ABI_ZMM512){
+          x64_zmm_store(s,air_x64_sysv_profile.result_xmms[0],5,L->frame_base_disp+c->sysv_ret_offset);
         } else if(c->sysv_ret_abi==AIR_ABI_AVX256){
           x64_ymm_store(s,air_x64_sysv_profile.result_xmms[0],5,L->frame_base_disp+c->sysv_ret_offset);
         } else if(c->sysv_ret_abi==AIR_ABI_SSE128){
@@ -9065,6 +9075,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned src=x64_read_gpr(s,f,a,L,b->result,L->tmp0);
           /* Load imaginary first so the real component is on top at ret. */
           while(x87_count)x64_x87_mem(s,src,(int32_t)(--x87_count)*16,0);
+        } else if(f->sysv_ret_abi==AIR_ABI_ZMM512){
+          unsigned src=x64_read_gpr(s,f,a,L,b->result,L->tmp0);
+          x64_zmm_load(s,ret_x,src,0);
         } else if(f->sysv_ret_abi==AIR_ABI_AVX256){
           unsigned src=x64_read_gpr(s,f,a,L,b->result,L->tmp0);
           x64_ymm_load(s,ret_x,src,0);

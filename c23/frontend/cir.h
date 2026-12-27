@@ -12,7 +12,7 @@
    Backends receive this schema, not C expression/statement trees. */
 typedef unsigned CirId;
 typedef enum { CIR_VOID, CIR_INT, CIR_FLOAT, CIR_PTR, CIR_AGG } CirKind;
-enum { CIR_ABI_X87=3, CIR_ABI_COMPLEX_X87=7, CIR_ABI_SSE128=16, CIR_ABI_AVX256=32 }; /* whole-object classes */
+enum { CIR_ABI_X87=3, CIR_ABI_COMPLEX_X87=7, CIR_ABI_SSE128=16, CIR_ABI_AVX256=32, CIR_ABI_ZMM512=64 }; /* whole-object classes */
 enum { CIR_UNSIGNED=1, CIR_VOLATILE=2, CIR_ATOMIC=4, CIR_BOOL=8, CIR_BY_MEMORY=16, CIR_SEG_FS=32, CIR_SEG_GS=64, CIR_SEG_MASK=96, CIR_BFLOAT16=128 };
 /* Pack small enum/flag fields before 32-bit sizes so CirType fits in 16 bytes. */
 typedef struct {
@@ -201,6 +201,7 @@ typedef struct {
   uint16_t lto_sig;
   bool internal, variadic, weak, has_alloca, ms_abi, gnu_setjmp;
   bool retain, maybe_unused_private, private_unplaced, noipa, noinline;
+  uint32_t x64_vector_on, x64_vector_off; /* source-only per-function ISA delta */
   unsigned char x64_isa;
   /* Set only on this source definition. No type/ABI or CIR wire meaning. */
   bool source_restrict_byte_pair;
@@ -291,6 +292,7 @@ typedef struct {
   bool optimize_switches, merge_switch_returns;
   bool inline_constant_dispatch; /* native source-only opt-in */
   bool inline_branchy; /* experimental direct branch-only leaves */
+  uint32_t x64_vector_base; /* TU permission baseline for source inlining contracts */
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */
   bool scalar_tbaa; /* source-only, opt-in scalar alias provenance; never serialized */

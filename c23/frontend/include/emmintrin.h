@@ -1,11 +1,14 @@
 #ifndef __AIR_EMMINTRIN_H
 #define __AIR_EMMINTRIN_H
+#define _MM_SHUFFLE2(hi,lo) (((hi)<<1)|(lo))
 #include <xmmintrin.h>
 #ifndef __SSE2__
 #error "emmintrin.h requires SSE2"
 #endif
 typedef double __m128d __attribute__((__vector_size__(16),__may_alias__));
+typedef double __m128d_u __attribute__((__vector_size__(16),__may_alias__,__aligned__(1)));
 typedef long long __m128i __attribute__((__vector_size__(16),__may_alias__));
+typedef long long __m128i_u __attribute__((__vector_size__(16),__may_alias__,__aligned__(1)));
 __AIR_X86_I void _mm_lfence(void) { __asm__ __volatile__("lfence" ::: "memory"); }
 __AIR_X86_I void _mm_mfence(void) { __asm__ __volatile__("mfence" ::: "memory"); }
 __AIR_X86_I __m128d _mm_set_pd(double e1, double e0) { return (__m128d){e0,e1}; }
@@ -202,11 +205,11 @@ __AIR_X86_I long long _mm_cvtsi128_si64(__m128i a) { return a[0]; }
 __AIR_X86_I __m128i _mm_move_epi64(__m128i a) { return (__m128i){a[0],0}; }
 __AIR_X86_I int _mm_movemask_epi8(__m128i a) { return __builtin_ia32_pmovmskb128(a); }
 __AIR_X86_I __m128i _mm_load_si128(__m128i const* p) { __m128i a; __asm__("movdqa (%1),%0" : "=x"(a) : "r"(p) : "memory"); return a; }
-__AIR_X86_I __m128i _mm_loadu_si128(__m128i const* p) { __m128i a; __asm__("movdqu (%1),%0" : "=x"(a) : "r"(p) : "memory"); return a; }
-__AIR_X86_I __m128i _mm_loadl_epi64(__m128i const* p) { __m128i a; __asm__("movq (%1),%0" : "=x"(a) : "r"(p) : "memory"); return a; }
+__AIR_X86_I __m128i _mm_loadu_si128(__m128i_u const* p) { __m128i a; __asm__("movdqu (%1),%0" : "=x"(a) : "r"(p) : "memory"); return a; }
+__AIR_X86_I __m128i _mm_loadl_epi64(__m128i_u const* p) { __m128i a; __asm__("movq (%1),%0" : "=x"(a) : "r"(p) : "memory"); return a; }
 __AIR_X86_I void _mm_store_si128(__m128i* p, __m128i a) { __asm__ __volatile__("movdqa %1,(%0)" :: "r"(p), "x"(a) : "memory"); }
-__AIR_X86_I void _mm_storeu_si128(__m128i* p, __m128i a) { __asm__ __volatile__("movdqu %1,(%0)" :: "r"(p), "x"(a) : "memory"); }
-__AIR_X86_I void _mm_storel_epi64(__m128i* p, __m128i a) { __asm__ __volatile__("movq %1,(%0)" :: "r"(p), "x"(a) : "memory"); }
+__AIR_X86_I void _mm_storeu_si128(__m128i_u* p, __m128i a) { __asm__ __volatile__("movdqu %1,(%0)" :: "r"(p), "x"(a) : "memory"); }
+__AIR_X86_I void _mm_storel_epi64(__m128i_u* p, __m128i a) { __asm__ __volatile__("movq %1,(%0)" :: "r"(p), "x"(a) : "memory"); }
 __AIR_X86_I void _mm_stream_si128(__m128i* p, __m128i a) { __asm__ __volatile__("movntdq %1,(%0)" :: "r"(p), "x"(a) : "memory"); }
 __AIR_X86_I void _mm_stream_si32(int* p, int a) { __asm__ __volatile__("movnti %k1,(%0)" :: "r"(p),"r"(a) : "memory"); }
 __AIR_X86_I void _mm_stream_si64(long long* p, long long a) { __asm__ __volatile__("movnti %q1,(%0)" :: "r"(p),"r"(a) : "memory"); }
@@ -215,4 +218,16 @@ __AIR_X86_I void _mm_maskmoveu_si128(__m128i a, __m128i mask, char* p) { __asm__
 __AIR_X86_I __m128i _mm_cmplt_epi8(__m128i a, __m128i b) { __asm__("pcmpgtb %1,%0" : "+x"(b) : "x"(a)); return b; }
 __AIR_X86_I __m128i _mm_cmplt_epi16(__m128i a, __m128i b) { __asm__("pcmpgtw %1,%0" : "+x"(b) : "x"(a)); return b; }
 __AIR_X86_I __m128i _mm_cmplt_epi32(__m128i a, __m128i b) { __asm__("pcmpgtd %1,%0" : "+x"(b) : "x"(a)); return b; }
+#include <airx86lastsse2.h>
+__AIR_X86_I __m64 _mm_add_si64(__m64 a,__m64 b) {
+  unsigned long long x,y;__builtin_memcpy(&x,&a,8);__builtin_memcpy(&y,&b,8);x+=y;__builtin_memcpy(&a,&x,8);return a;
+}
+__AIR_X86_I __m64 _mm_sub_si64(__m64 a,__m64 b) {
+  unsigned long long x,y;__builtin_memcpy(&x,&a,8);__builtin_memcpy(&y,&b,8);x-=y;__builtin_memcpy(&a,&x,8);return a;
+}
+/* A direct SSE leaf include also exposes its generated instruction forms.
+ * Wait until required narrower vector typedefs have completed. */
+#if !defined(__AIR_WMMINTRIN_H) && !defined(__AIR_IMMINTRIN_H)
+#include <immintrin.h>
+#endif
 #endif

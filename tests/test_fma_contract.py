@@ -49,7 +49,7 @@ def run_target(work, arch, cc, objdump, vm):
                     arch, opt, kind, body)
                 assert not re.search(r"\bR_\w+\s+fmaf?\b",body), body
                 if kind in ("ordinary","separate","volatile","call","reversed","cast"):
-                    assert re.search(r"\b(?:mulss|mulsd|fmul(?:\.[sd])?)\s",body), body
+                    assert re.search(r"\b(?:v?muls[sd]|fmul(?:\.[sd])?)\s",body), body
 
         reference = ORACLE.replace("int main(void) {","""
 float opaque32(float x) { return x; }

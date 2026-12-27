@@ -64,7 +64,8 @@ static unsigned lower_asm(Fn *s,const CirInst *i) {
     bool vector_xmm=!f->x64_no_sse&&
       (o->output?(!strcmp(constraint,"=x")||!strcmp(constraint,"+x")):!strcmp(constraint,"x"))&&
       ((o->type.kind==CIR_AGG&&air_x64_vec_abi_bytes(o->type.abi)==o->type.size&&
-        (o->type.size==16||(o->type.size==32&&f->use_avx))&&
+        (o->type.size==16||(o->type.size==32&&f->use_avx)||
+         (o->type.size==64&&(f->target_features&AIR_FEATURE_AVX512F)))&&
         !(o->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK)))||
        (o->type.kind==CIR_FLOAT&&(o->type.bits==32||o->type.bits==64)));
     unsigned bits=o->type.kind==CIR_AGG?vector_xmm?o->type.size*8:0:o->type.bits;

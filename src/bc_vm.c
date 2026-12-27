@@ -2525,7 +2525,7 @@ static AirInterpretStatus vm_consume_fuel(AirBcVm *vm, int bounded) {
 static AirInterpretStatus vm_copy_sret(AirBcVm *vm, unsigned abi,
                                        uint64_t src, uint64_t dst) {
   unsigned x87 = air_x87_result_slots(abi);
-  uint8_t buf[32];
+  uint8_t buf[64];
   if (x87) {
     for (unsigned j = 0; j < x87; ++j) {
       AirInterpretStatus st = air_vm_read(vm, src + j * 16u, buf, 10);

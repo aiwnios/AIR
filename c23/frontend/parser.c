@@ -612,6 +612,7 @@ static void old_style_definition_diagnostic(Parser *p,SrcLoc loc) {
                 promoted?"-Werror=old-style-definition":"-Wold-style-definition");
 }
 static bool ms_entry_source_scalar(Type *t,bool result){
+  if(t->kind==TY_VECTOR)return t->size==16||(!result&&(t->size==32||t->size==64));
   if(t->kind==TY_VOID)return result;
   if(t->kind==TY_PTR)return t->size==8;
   if(t->kind==TY_FLOAT)return (t->bits==32&&t->size==4)||(t->bits==64&&t->size==8);
@@ -624,6 +625,8 @@ static void function_body(Parser *p,Var *v,Type *t,SrcLoc loc) {
   if(t->ms_abi){
     if(!t->prototype||t->old_style||t->vararg||fe_var_lexical_owner(v))
       fe_error(loc,"ms_abi definition requires a non-variadic fixed prototype");
+    if(t->base->kind==TY_VECTOR&&t->base->size>16)
+      fe_error(loc,"wide ms_abi vector return ABI differs between GCC and Clang");
     if(!ms_entry_source_scalar(t->base,true))
       fe_error(loc,"ms_abi definition requires a scalar or void result");
     unsigned n=0;
@@ -1065,7 +1068,14 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
       v->inline_hint|=!!(sc&SC_INLINE);
       v->x64_isa|=x64_isa;
       if(file&&(!(sc&SC_INLINE)||(sc&SC_EXTERN)))v->inline_file_external=true;
+      if(file&&p->options&&p->pragma_xfeatures!=p->options->x64_subfeatures){
+        FeAttrs pragma={.loc=loc,.vector_on=p->pragma_xfeatures&~p->options->x64_subfeatures,
+          .vector_off=p->options->x64_subfeatures&~p->pragma_xfeatures};
+        fe_attr_merge(&fe_var_rare_ensure(v)->attrs,&pragma);
+      }
       merge_link_attrs(v,attrs);
+      const FeAttrs *target=fe_var_attrs(v);
+      if(target)v->x64_isa=(v->x64_isa&~target->target_off)|target->target_on;
       if (!file) p_bind(p,v);
       if (fe_eq(p_peek(p),"{")) {
         if (!file || !first) fe_error(loc,"function definition not allowed here");
@@ -1084,7 +1094,15 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
           v->body=NULL;v->locals=NULL;
         }
         v->inline_definition=inl;v->inline_def_gnu=gnu;v->inline_def_extern=ext;
-        function_body(p,v,t,loc); return out;
+        if(target&&(target->vector_on||target->vector_off)){
+          const FeOptions *saved=p->options;FeOptions scoped=*saved;
+          uint32_t f=(saved->x64_subfeatures&~target->vector_off)|target->vector_on;
+          scoped.x64_subfeatures=f;scoped.march_avx=(f>>FE_XF_AVX)&1;
+          scoped.march_avx2=(f>>FE_XF_AVX2)&1;scoped.march_avx512=(f>>FE_XF_AVX512F)&1;
+          scoped.march_fma=(f>>FE_XF_FMA)&1;scoped.no_sse2=!(f&1);if(f&1)scoped.no_sse=false;
+          p->options=&scoped;function_body(p,v,t,loc);p->options=saved;
+        }else function_body(p,v,t,loc);
+        return out;
       }
     } else {
       fe_attr_validate(p,attrs,ATTR_OBJECT);
@@ -1963,7 +1981,7 @@ static void link_aliases(Parser *p) {
   }
 }
 Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
-  Parser p={.toks=tokens->data,.len=tokens->len,.options=options}; p_enter(&p);
+  Parser p={.pragma_xfeatures=options?options->x64_subfeatures:0,.toks=tokens->data,.len=tokens->len,.options=options}; p_enter(&p);
   p.eof=(Tok){.kind=T_EOF,.text="",.loc=p.len?p.toks[p.len-1].loc:(SrcLoc){0}};
   p_init_type_words(&p);
   /* Match the GNU x86-64 builtin typedefs, not keywords or predefines:
@@ -1973,7 +1991,7 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
     type_alias(&p,"__uint128_t",fe_integer(128,true,6),(SrcLoc){0});
   }
   while (p_peek(&p).kind!=T_EOF) {
-    if(p_peek(&p).kind==T_X64_TARGET_PRAGMA){++p.pos;continue;}
+    if(p_peek(&p).kind==T_X64_TARGET_PRAGMA){p.pragma_xfeatures=p.toks[p.pos++].hash;continue;}
     if (p_accept(&p,";")) continue;
     size_t before=p.pos;
     if (bracket_attributes(&p)) {

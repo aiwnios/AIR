@@ -32,6 +32,6 @@ reject 'cannot take address of vector element' 'typedef float V __attribute__((v
 reject 'unsupported native vector binary' 'typedef float V __attribute__((vector_size(16))); V f(V x,V y) { return x+y; }'
 reject '_Atomic cannot be applied to vector type' 'typedef float V __attribute__((vector_size(16))); _Atomic(V) x;'
 reject 'volatile V4SF accesses are not implemented' 'typedef float V __attribute__((vector_size(16))); volatile V x; V f(void) { return x; }'
-reject 'native 128-bit vectors require a prototyped SysV' 'typedef float V __attribute__((vector_size(16))); extern V __attribute__((ms_abi)) f(V); V g(V a) { return f(a); }'
+reject 'wide ms_abi vector return ABI differs' 'typedef float V __attribute__((vector_size(32))); extern V __attribute__((ms_abi)) f(V); V g(V a) { return f(a); }' -mavx
 reject 'psrldqi128 immediate' 'typedef long long V __attribute__((vector_size(16))); V f(V x){return __builtin_ia32_psrldqi128(x,7);}'
 reject 'unsupported 128-bit XMM inline asm operands' 'typedef int V __attribute__((vector_size(16))); void f(V a,V b,V c){asm("" : : "x"(a),"x"(b),"x"(c));}'

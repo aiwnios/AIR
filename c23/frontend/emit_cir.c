@@ -558,9 +558,31 @@ static bool contains_vector128(const Type *t){
       if(contains_vector128(f->type))return true;
   return false;
 }
-static void check_vector128_abi(const Type *t,const Type *fn,SrcLoc at){
-  if((fn->ms_abi||!fn->prototype)&&contains_vector128(t))
-    fe_error(at,"native 128-bit vectors require a prototyped SysV function");
+/* A vector passed in registers is an ABI edge, unlike a local temporary or
+ * a pointer. Refuse mismatched baseline/AVX/AVX512 call boundaries instead
+ * of silently passing in YMM/ZMM where GCC would use a stack argument. */
+static unsigned fn_vector_features(unsigned base,const FeAttrs *a){
+  return a?(base&~a->vector_off)|a->vector_on:base;
+}
+static void check_vector_width(const Type *t,unsigned features,SrcLoc at){
+  if(t->kind!=TY_VECTOR)return;
+  if((t->size==64&&!(features&(1u<<FE_XF_AVX512F)))||
+     (t->size==32&&!(features&(1u<<FE_XF_AVX))))
+    fe_error(at,"wide vector ABI requires %s on both sides of the call",t->size==64?"AVX512F":"AVX");
+}
+static void check_vector_abi(const Type *t,const Type *fn,bool result,bool llvm,SrcLoc at){
+  if(!contains_vector128(t))return;
+  if(!fn->prototype)fe_error(at,"native vectors require a fixed prototype");
+  if(!fn->ms_abi)return;
+  /* Raw vectors are indirect parameters under the default MS convention;
+     this is not __vectorcall. GCC and Clang disagree on wide direct results
+     for the Linux ms_abi attribute. Do not silently choose an incompatible
+     shape. Packed aggregates and variadic MS calls need separate contracts. */
+  if(llvm||fn->vararg||t->kind!=TY_VECTOR||
+     (t->size!=16&&t->size!=32&&t->size!=64))
+    fe_error(at,"native ms_abi vector edges require fixed raw-vector parameters");
+  if(result&&t->size!=16)
+    fe_error(at,"wide ms_abi vector return ABI differs between GCC and Clang");
 }
 /* A same-TU no-op can be called with the addresses of linker symbols
    which only exist when its configured body uses them. Do not treat
@@ -595,8 +617,8 @@ static CV ccall(CL *c,const Expr *e){
   if(!complex_abi_supported(e->type,ft))fe_error(e->loc,"native complex function result ABI is not implemented");
   for(const Expr *p=e->b;p;p=p->next)if(!complex_abi_supported(p->type,ft))
     fe_error(p->loc,"native complex parameter ABI is not implemented");
-  check_vector128_abi(e->type,ft,e->loc);
-  for(const Expr *p=e->b;p;p=p->next)check_vector128_abi(p->type,ft,p->loc);
+  check_vector_abi(e->type,ft,true,!!c->m->llvm_source_name,e->loc);
+  for(const Expr *p=e->b;p;p=p->next)check_vector_abi(p->type,ft,false,!!c->m->llvm_source_name,p->loc);
   const Expr *target=e->a;while(target->kind==X_CAST||target->kind==X_ADDR)target=target->a;
   const Var *direct=target->kind==X_VAR&&target->var->kind==V_FUNCTION?target->var:NULL;
   bool callback=false;
@@ -609,11 +631,23 @@ static CV ccall(CL *c,const Expr *e){
   }
   unsigned missing=direct?(direct->x64_isa&~c->fn->x64_isa):0;
   const FeAttrs *da=direct?fe_var_attrs(direct):NULL;
+  const FeAttrs *caller=fe_var_attrs(c->fn);
+  unsigned base=c->m->x64_vector_base;
+  unsigned given=fn_vector_features(base,caller);
+  unsigned want=fn_vector_features(base,da);
+  if(!ft->ms_abi){
+    unsigned shared=direct?(given&want):given;
+    check_vector_width(e->type,shared,e->loc);
+    for(const Expr *arg=e->b;arg;arg=arg->next)check_vector_width(arg->type,shared,arg->loc);
+  }
+  bool vector_mismatch=(want&~given)!=0;
+  if(vector_mismatch&&direct&&direct->body&&da&&da->always_inline)fe_error(e->loc,"cannot inline '%s' into a function without its x86 target features",direct->name);
   if(missing&&direct->body&&da&&da->always_inline)
     fe_error(e->loc,"cannot inline '%s' into a function without the %s target option",direct->name,
-             (missing&FE_X64_CRC32)?"crc32":(missing&FE_X64_BMI)?"bmi":"bmi2");
+             (missing&FE_X64_AES)?"aes":(missing&FE_X64_PCLMUL)?"pclmul":
+             (missing&FE_X64_CRC32)?"crc32":(missing&FE_X64_BMI)?"bmi":(missing&FE_X64_FMA)?"fma":"bmi2");
   CInlinePlan inl;
-  if(!missing&&(cinline_plan(e,&inl)||cinline_native_plan(c,e,direct,callback,&inl)||
+  if(!missing&&!vector_mismatch&&(cinline_plan(e,&inl)||cinline_native_plan(c,e,direct,callback,&inl)||
      ((c->m->inline_small||(c->m->kernel_image&&c->m->prune_orphan_statics&&c->f->section))&&
       cinline_forward_plan(e,&inl,c->m->inline_small))))return cinline_lower(c,e,&inl);
   CirInst i={.op=CIR_CALL,.type=cir_type(e->type),.loc=e->loc};
@@ -680,7 +714,18 @@ static CV ccall(CL *c,const Expr *e){
   CirCall *call=cir_call_alloc(nargs,nfixed,true);
   size_t n=0;
   if(lexical_owner){call->args[n]=cframe_for(c,lexical_owner,i.loc);call->arg_types[n++]=cir_type(c->ptr);}
-  for(const Expr *p=e->b;p;p=p->next){call->args[n]=cexpr(c,p);call->arg_types[n++]=cir_type(p->type);}
+  for(const Expr *p=e->b;p;p=p->next){
+    CV value=cexpr(c,p);
+    if(ft->ms_abi&&p->type->kind==TY_VECTOR){
+      /* MS specifies a pointer to a private argument, not a pointer to the
+         source object. An unaligned-qualified source still needs a naturally
+         aligned copy before a foreign callee can issue an aligned load. */
+      Type natural=*p->type;natural.align=natural.size;
+      CV home=ctmp(c,&natural,p->loc);
+      cstore(c,p->type,home,value,p->loc);
+      call->args[n]=home;call->arg_types[n++]=cir_type(c->ptr);
+    }else{call->args[n]=value;call->arg_types[n++]=cir_type(p->type);}
+  }
   if(c->m->llvm_source_name){
     bool aggregate=i.type.kind==CIR_AGG;
     for(size_t j=0;j<nargs;j++)aggregate|=call->arg_types[j].kind==CIR_AGG;
@@ -1510,13 +1555,18 @@ void fe_lower_cir(CirModule *m,Var *globals){
     if(!complex_abi_supported(ft->base,ft))fe_error(v->loc,"native complex function result ABI is not implemented");
     for(Var *p=ft->params;p;p=p->next)if(!complex_abi_supported(p->type,ft))
       fe_error(p->loc,"native complex parameter ABI is not implemented");
-    check_vector128_abi(ft->base,ft,v->loc);
-    for(const Var *p=ft->params;p;p=p->next)check_vector128_abi(p->type,ft,p->loc);
+    if(!ft->ms_abi){
+      unsigned feats=fn_vector_features(m->x64_vector_base,va);
+      check_vector_width(ft->base,feats,v->loc);
+      for(const Var *arg=ft->params;arg;arg=arg->next)check_vector_width(arg->type,feats,arg->loc);
+    }
+    check_vector_abi(ft->base,ft,true,!!m->llvm_source_name,v->loc);
+    for(const Var *p=ft->params;p;p=p->next)check_vector_abi(p->type,ft,false,!!m->llvm_source_name,p->loc);
     Type *pointer=fe_ptr(fe_basic(TY_VOID,0));
     size_t n=vowner?1:0;for(Var *p=ft->params;p;p=p->next)++n;
     CirType *params=n?fe_alloc(n*sizeof(*params)):NULL;size_t j=0;
     if(vowner)params[j++]=cir_type(pointer);
-    for(Var *p=ft->params;p;p=p->next)params[j++]=cir_type(p->type->transparent_union?p->type->fields->type:
+    for(Var *p=ft->params;p;p=p->next)params[j++]=cir_type(ft->ms_abi&&p->type->kind==TY_VECTOR?pointer:p->type->transparent_union?p->type->fields->type:
         ft->old_style?fe_default_arg_type(p->type):p->type);
     CHome inline_homes[C_HOME_INLINE];
     CL c={.home_inline=inline_homes,.m=m,.fn=v,.callbacks=callbacks,.inline_budget=m->inline_small?4096u:512u,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
@@ -1539,6 +1589,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
     }
 
     c.f->x64_isa=v->x64_isa;
+    {const FeAttrs *xf=fe_var_attrs(v);if(xf){c.f->x64_vector_on=xf->vector_on;c.f->x64_vector_off=xf->vector_off;}}
     c.f->source_restrict_byte_pair=crestrict_byte_pair(v,ft);
     /* Keep source `restrict` qualifiers on pointer parameters. This is a
        native-source hint only: the CIR type/ABI is unchanged and no wire

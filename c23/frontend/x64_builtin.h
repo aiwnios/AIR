@@ -9,6 +9,29 @@ static inline unsigned fe_x64_bmi_isa(unsigned mode) {
   return air_x64_bmi_operation(mode) <= AIR_BMI_BEXTR ? FE_X64_BMI : FE_X64_BMI2;
 }
 
+/* The shared XMM asm lowering already knows how to allocate vector operands.
+ * A fixed table describes only the approved legacy instructions: no VAES or
+ * VPCLMUL feature is implied, and the control byte is always an immediate. */
+typedef struct {
+  const char *suffix, *assembly;
+  unsigned char isa, vectors, immediate;
+} FeWmmOp;
+static const FeWmmOp fe_wmm_ops[] = {
+  {"aesenc128","aesenc %1,%0",FE_X64_AES,2,0},
+  {"aesenclast128","aesenclast %1,%0",FE_X64_AES,2,0},
+  {"aesdec128","aesdec %1,%0",FE_X64_AES,2,0},
+  {"aesdeclast128","aesdeclast %1,%0",FE_X64_AES,2,0},
+  {"aesimc128","aesimc %0,%0",FE_X64_AES,1,0},
+  {"aeskeygenassist128","aeskeygenassist %1,%0,%0",FE_X64_AES,1,1},
+  {"pclmulqdq128","pclmulqdq %2,%1,%0",FE_X64_PCLMUL,2,1},
+};
+static inline const FeWmmOp *fe_wmm_find(const char *s) {
+  if(strncmp(s,"aes",3) && strncmp(s,"pclmul",6))return NULL;
+  for(size_t i=0;i<sizeof fe_wmm_ops/sizeof *fe_wmm_ops;++i)
+    if(!strcmp(s,fe_wmm_ops[i].suffix))return &fe_wmm_ops[i];
+  return NULL;
+}
+
 /* The *_suffix helpers expect the substring following "__builtin_ia32_". */
 
 /* Input width in bytes; the qword spelling has an unsigned long long

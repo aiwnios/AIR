@@ -76,6 +76,7 @@ typedef struct PackEntry {
   struct PackEntry *next;
 } PackEntry;
 typedef struct X64OptionEntry {
+  uint32_t xf;
   unsigned char isa;
   struct X64OptionEntry *next;
 } X64OptionEntry;
@@ -108,6 +109,7 @@ typedef struct {
   const char *byte_spellings[256];
   enum { TEST_NONE, TEST_IF, TEST_EMBED } testing;
   bool invalid_if, system_header, primary_source;
+  uint32_t x64_xf;
   unsigned char x64_isa;
   const char *include_path;
   int include_dir;
@@ -741,12 +743,15 @@ static void from_string(PP *,const char *);
 static const struct {const char *name,*macro;unsigned bit;} x64_options[]={
   {"crc32","__CRC32__",FE_X64_CRC32},{"bmi","__BMI__",FE_X64_BMI},{"bmi2","__BMI2__",FE_X64_BMI2},
   {"fma","__FMA__",FE_X64_FMA},
+  {"aes","__AES__",FE_X64_AES},{"pclmul","__PCLMUL__",FE_X64_PCLMUL},
 };
 static void set_x64_isa(PP *p,unsigned isa) {
   /* FMA3 requires AVX state even though AIR otherwise defaults to SSE.
      -march permissions live in this same mask, so push_options/pop_options
      and reset_options save and restore the matching predefines too. */
   if(p->opt->x64_no_avx)isa&=~(unsigned)FE_X64_FMA;
+  if(p->opt->no_sse || p->opt->no_sse2 || p->opt->target!=FE_TARGET_X86_64)
+    isa &= ~(unsigned)(FE_X64_AES | FE_X64_PCLMUL);
   unsigned changed=p->x64_isa^isa;p->x64_isa=(unsigned char)isa;
   for(size_t i=0;i<sizeof x64_options/sizeof *x64_options;i++){
     unsigned bit=x64_options[i].bit;
@@ -756,9 +761,22 @@ static void set_x64_isa(PP *p,unsigned isa) {
     else remove_macro(p,name);
   }
 }
+/* File-scope changes are emitted as sparse pragma markers. Normal tokens
+ * stay at 40 bytes; predefines change only at real preprocessing events. */
+static void set_x64_xf(PP *p,uint32_t m){
+  static const char *const names[]={"__SSE2__",
+#define FE_X86_FEATURE(key,name,parent) "__" #key "__",
+#include "../x86_extra_features.def"
+#undef FE_X86_FEATURE
+  };
+  uint32_t changed=p->x64_xf^m;p->x64_xf=m;
+  for(unsigned j=0;j<FE_XF_COUNT;j++)if(changed&(1u<<j)){
+    if(m&(1u<<j))from_string(p,join(names[j]," 1"));else remove_macro(p,names[j]);
+  }
+}
 /* Apply only a completely recognized option list; never enable a subset of
  * a target string that names additional unimplemented features. */
-static bool x64_option_list(unsigned *isa,const char *s){
+static bool x64_option_list(PP *p,unsigned *isa,uint32_t *xf,const char *s){
   for(;;){
     const char *end=strchr(s,',');
     size_t n=end?(size_t)(end-s):strlen(s);
@@ -769,37 +787,43 @@ static bool x64_option_list(unsigned *isa,const char *s){
       const char *name=x64_options[i].name;
       if(strlen(name)==n&&!strncmp(s,name,n)){bit=x64_options[i].bit;break;}
     }
-    if(!bit)return false;
+    /* GCC intrinsic headers often spell the x86-64 SSE2 prerequisite. */
+    bool baseline=!disable&&n==4&&!memcmp(s,"sse2",4)&&!p->opt->no_sse&&!p->opt->no_sse2;
+    int xi=fe_xf_index(s,n);
+    if(!bit&&!baseline&&xi<0)return false;
+    if(xi>=0)*xf=xf_set(*xf,(unsigned)xi,!disable);
     *isa=disable?*isa&~bit:*isa|bit;
+    if(xi>=0&&!(*xf&(1u<<FE_XF_FMA)))*isa&=~(unsigned)FE_X64_FMA;
     if(!end)return true;
     s=end+1;
   }
 }
 static bool x64_pragma(PP *p,Tok *v,size_t n,SrcLoc loc) {
   if(p->opt->assembler_cpp||p->testing||n<2||!fe_eq(v[0],"GCC"))return false;
+  uint32_t before=p->x64_xf;
   bool push=fe_eq(v[1],"push_options"),pop=fe_eq(v[1],"pop_options");
   bool reset=fe_eq(v[1],"reset_options");
   if(push||pop||reset){
     if(n!=2)fe_error(loc,"unexpected arguments to #pragma GCC %s",v[1].text);
     if(push){
       X64OptionEntry *save=fe_alloc(sizeof(*save));
-      *save=(X64OptionEntry){.isa=p->x64_isa,.next=p->x64_options};p->x64_options=save;
+      *save=(X64OptionEntry){.isa=p->x64_isa,.xf=p->x64_xf,.next=p->x64_options};p->x64_options=save;
     }else if(pop){
       if(!p->x64_options)fe_warn(loc,"#pragma GCC pop_options has no matching push_options");
-      else {set_x64_isa(p,p->x64_options->isa);p->x64_options=p->x64_options->next;}
-    }else set_x64_isa(p,p->opt->x64_isa);
-    return false; /* the option stack was updated here; no target token */
+      else {set_x64_isa(p,p->x64_options->isa);set_x64_xf(p,p->x64_options->xf);p->x64_options=p->x64_options->next;}
+    }else {set_x64_isa(p,p->opt->x64_isa);set_x64_xf(p,p->opt->x64_subfeatures);}
+    return before!=p->x64_xf; /* the option stack was updated here; no target token */
   }
   if(n<5||!fe_eq(v[1],"target")||!fe_eq(v[2],"(")||!fe_eq(v[n-1],")"))return false;
-  unsigned isa=p->x64_isa;
+  uint32_t xf=p->x64_xf;unsigned isa=p->x64_isa;
   for(size_t i=3;i<n-1;i+=2){
     if(v[i].kind!=T_STRING)return false;
     PpScratch scratch;
     char *option = destring(&scratch, v[i]);
-    bool valid = x64_option_list(&isa, option);
+    bool valid = x64_option_list(p,&isa,&xf,option);
     scratch_release(&scratch, option);
     if(!valid)return false;
-    if(i+1==n-1){set_x64_isa(p,isa);return true;}
+    if(i+1==n-1){set_x64_isa(p,isa);set_x64_xf(p,xf);return true;}
     if(!fe_eq(v[i+1],","))return false;
   }
   return false;
@@ -1033,6 +1057,8 @@ static unsigned feature(PP *p, Tok op, Seq a) {
       case 'i':
         if (!strncmp(s, "ia32_", 5)) {
           const char *x = s + 5;
+          const FeWmmOp *w=fe_wmm_find(x);
+          if(w)return (p->x64_isa & w->isa)!=0;
           switch (x[0]) {
           case 'a':
           case 's':
@@ -1311,7 +1337,7 @@ static Tok handle_pragma(PP *p,Tok at,Tok *v,size_t n,unsigned depth) {
     return printable_pragma(p,at,v,n,depth);
   }
   bool target=x64_pragma(p,v,n,at.loc);
-  if(target&&p->opt->parse_target_pragmas)return synth(at,T_X64_TARGET_PRAGMA,"GCC target option");
+  if(target&&p->opt->parse_target_pragmas){Tok t=synth(at,T_X64_TARGET_PRAGMA,"GCC target option");t.hash=p->x64_xf;return t;}
   if(!target)pragma(p,v,n,at.loc);
   return printable_pragma(p,at,v,n,depth);
 }
@@ -3748,8 +3774,10 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   if (!options->no_sse&&!options->assembler_i386&&options->target==FE_TARGET_X86_64) {
     from_string(p, "__SSE__ 1");
     if (!options->no_sse2) from_string(p, "__SSE2__ 1");
-    if (options->march_avx) from_string(p, "__AVX__ 1");
-    if (options->march_avx2) from_string(p, "__AVX2__ 1");
+#define FE_X86_FEATURE(key, spelling, parent) if(options->x64_subfeatures&(1u<<FE_XF_##key)) from_string(p,"__" #key "__ 1");
+#include "../x86_extra_features.def"
+#undef FE_X86_FEATURE
+
     /* A -march macro is only advertised while the matching permission bit
        is still enabled; a later -mno-fma/-mno-bmi/-mno-bmi2 wins. */
     if (options->march_fma && (options->x64_isa & FE_X64_FMA))
@@ -3758,7 +3786,7 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
       from_string(p, "__BMI__ 1");
     if (options->march_bmi2 && (options->x64_isa & FE_X64_BMI2))
       from_string(p, "__BMI2__ 1");
-    if (options->march_avx512) from_string(p, "__AVX512F__ 1");
+
   }
 #endif
   if (options->short_wchar) {
@@ -3788,7 +3816,7 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   p->time_macro = find_macro(p, "__TIME__");
   from_string(p, "__TIMESTAMP__");
   p->timestamp_macro = find_macro(p, "__TIMESTAMP__");
-  set_x64_isa(p,options->x64_isa);
+  p->x64_xf=options->x64_subfeatures;set_x64_isa(p,options->x64_isa);
   /* Target predefines come before the user's interleaved -D/-U list. */
   for (size_t pass = 0; pass < 2; ++pass) {
     Strs *ops = pass ? &options->cli_macros : &options->defines;

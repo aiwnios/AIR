@@ -527,7 +527,7 @@ static unsigned cast(Fn *s,unsigned a,CirType from,CirType to) {
   return normalize(s,a,to);
 }
 static AirStackArg memory_arg(Fn *s,CirType t){
-  if(t.abi==AIR_ABI_AVX256)t.align=32;
+  if(air_x64_vec_abi_bytes(t.abi))t.align=air_x64_vec_abi_bytes(t.abi);
   if(!t.size || !air_sysv_stack_arg_valid((AirStackArg){.size=t.size,.align=t.align}) ||
      (t.align>16 && (s->target!=CIR_TARGET_X86_64 || s->llvm_module)))fe_error(s->at,"unsupported alignment or size for SysV memory argument");
   /* Even typedefs with reduced object alignment need a full aligned
@@ -698,9 +698,9 @@ static unsigned call_result(Fn *s,CirId dest,const char *sym,unsigned addr,unsig
   for(size_t i=0;i<argc;i++){
     /* Evaluation already happened in CIR; zero-sized values use no ABI slot. */
     if(empty_abi(types[i]))continue;
-    (void)word(s,types[i]);unsigned a=variadic&&i>=nfixed&&types[i].abi==AIR_ABI_AVX256?0:alloc_regabi(&bank,types[i]);
+    (void)word(s,types[i]);unsigned a=variadic&&i>=nfixed&&air_x64_vec_abi_bytes(types[i].abi)>16?0:alloc_regabi(&bank,types[i]);
     if(air_x64_vec_abi_bytes(a)){
-      arg_push(s,(AirCallArg){.val=args[i],.is_f64=a==AIR_ABI_AVX256?AIR_ARG_YMM256:AIR_ARG_XMM128});
+      arg_push(s,(AirCallArg){.val=args[i],.is_f64=air_x64_vec_arg_class(a)});
     }else if(a){
       for(unsigned j=0;a;a>>=2,j++)if(a&3){
         unsigned x=read_abi_word(s,args[i],8*j,types[i].size-8*j,a&3);
@@ -1430,7 +1430,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
     if(cir_ms_abi(i)){
       if(s->target!=CIR_TARGET_X86_64)
         fe_error(i->loc,"ms_abi calls are only supported on x86-64");
-      if(cir_variadic(i)||!(t.kind==CIR_VOID||t.kind==CIR_PTR||(t.kind==CIR_INT&&t.bits<=64)))
+      bool xmm_result=t.kind==CIR_AGG&&t.size==16&&t.abi==CIR_ABI_SSE128;
+      if(cir_variadic(i)||!(xmm_result||t.kind==CIR_VOID||t.kind==CIR_PTR||(t.kind==CIR_INT&&t.bits<=64)))
         fe_error(i->loc,"ms_abi calls require a fixed prototype and scalar integer/pointer result");
       AirFunction *f=&s->f;unsigned start=f->ncall_args;
       for(size_t n=0;n<nargs;n++){
@@ -1442,9 +1443,18 @@ static unsigned lower(Fn *s,const CirInst *i) {
       unsigned ci=f->ncalls++;
       f->calls[ci]=(AirCall){.arg_start=start,.nargs=f->ncall_args-start,.is_short=!!i->sym,
         .short_data_idx=i->sym?(int)symbol(s->symbols,i->sym,false):0,.x64_ms_abi=1};
-      unsigned result=put(s,AIR_CALL,word(s,t),a,0,(int)ci,0);
-      if(t.flags&CIR_BOOL)result=put(s,AIR_ZEXT,AIR_U64,result,0,1,0);
-      out=normalize(s,result,t);
+      if(xmm_result){
+        unsigned home=frame(s,t.size,8);
+        f->calls[ci].sysv_ret_abi=AIR_ABI_SSE128; /* XMM0, like SysV */
+        f->calls[ci].sysv_ret_offset=(int32_t)f->v[home].imm;
+        (void)put(s,AIR_CALL,AIR_U64,a,0,(int)ci,0);
+        out=home;
+        if(s->values[i->id].align_call_result)out=copy_object(s,t,frame(s,t.size,t.align),home);
+      }else{
+        unsigned result=put(s,AIR_CALL,word(s,t),a,0,(int)ci,0);
+        if(t.flags&CIR_BOOL)result=put(s,AIR_ZEXT,AIR_U64,result,0,1,0);
+        out=normalize(s,result,t);
+      }
     }else{
       unsigned x;
       AirCirLowerPolicy pol=s->target==CIR_TARGET_X86_64
@@ -1901,7 +1911,7 @@ static void prepare(Fn *s) {
     unsigned abi=alloc_regabi(&bank,t);
     s->param_slot[p]=f->argc;s->param_abi[p]=abi;
     if(air_x64_vec_abi_bytes(abi)){
-      f->param_f64[f->argc++]=abi==AIR_ABI_AVX256?AIR_ARG_YMM256:AIR_ARG_XMM128;
+      f->param_f64[f->argc++]=air_x64_vec_arg_class(abi);
     }else if(abi){
       for(unsigned a=abi;a;a>>=2)if(a&3)f->param_f64[f->argc++]=(a&3)==AIR_ABI_SSE;
     }else{
@@ -2420,7 +2430,7 @@ static void translate(Fn *s) {
       out->exit=term_exit;
       if(term_value&&!empty_abi(c->result)&&
          (s->values[term_value].vec_local||s->values[term_value].is_vec_val)&&
-         (f->sysv_ret_abi==AIR_ABI_AVX256||f->sysv_ret_abi==AIR_ABI_SSE128)&&
+         air_x64_vec_abi_bytes(f->sysv_ret_abi)&&
          s->values[term_value].vec_bytes==c->result.size){
         unsigned sv=get_vec(s,term_value,c->result.size);
         unsigned dst=frame(s,air_x64_result_home_bytes(f->sysv_ret_abi),8);
@@ -3612,6 +3622,17 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(options&&!options->features_valid&&s.target==CIR_TARGET_X86_64&&options->vector_ssa)
       s.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_SSA;
     if(options){s.f.target_features|=options->target_features;if(options->use_avx)s.f.use_avx=1;if(options->march_explicit)s.f.march_explicit=1;}
+    if(fn_target==CIR_TARGET_X86_64&&(s.src->x64_vector_on||s.src->x64_vector_off)){
+      static const struct { unsigned fi,air; } flags[]={{FE_XF_SSE4_1,AIR_FEATURE_SSE4_1},
+        {FE_XF_AVX2,AIR_FEATURE_AVX2},{FE_XF_AVX512F,AIR_FEATURE_AVX512F},{FE_XF_FMA,AIR_FEATURE_FMA3}};
+      for(unsigned k=0;k<sizeof flags/sizeof *flags;k++){
+        if(s.src->x64_vector_on&(1u<<flags[k].fi))s.f.target_features|=flags[k].air;
+        if(s.src->x64_vector_off&(1u<<flags[k].fi))s.f.target_features&=~flags[k].air;
+      }
+      if(s.src->x64_vector_on&(1u<<FE_XF_AVX))s.f.use_avx=1;
+      if(s.src->x64_vector_off&(1u<<FE_XF_AVX))s.f.use_avx=0;
+      s.f.march_explicit=1;
+    }
     if(options) {
       if(options->features_valid&&
          (s.target==CIR_TARGET_X86_64||s.target==CIR_TARGET_AARCH64)) {
@@ -3718,7 +3739,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         }
         if(options->async_unwind){s.f.x64_cfi=record_cfi;s.f.x64_cfi_context=&s;}
         s.f.x64_no_sse=options->no_sse;s.f.x64_no_x87=options->no_x87;
-        if(!options->no_sse&&(s.src->x64_isa&FE_X64_FMA))
+        if(!options->no_sse&&(s.src->x64_isa&FE_X64_FMA)&&!(s.src->x64_vector_off&(1u<<FE_XF_FMA)))
           s.f.target_features|=AIR_FEATURE_X64_FMA3_AOT;
         s.f.x64_realign_rsp=options->kernel_stack8;
         s.f.x64_skip_rax_setup=options->skip_rax_setup;
@@ -4557,7 +4578,7 @@ static size_t airbc_find_function(const CirModule *m,const char *name){
 }
 static bool validate_airbc_cir(const CirModule *m,const CirFn *f){
   bool has_calls=false;
-  if(f->variadic||f->has_alloca||f->gnu_setjmp||f->ms_abi||f->x64_isa||
+  if(f->variadic||f->has_alloca||f->gnu_setjmp||f->ms_abi||f->x64_isa||f->x64_vector_on||f->x64_vector_off||
      f->section||f->weak||f->retain)
     fe_error(f->loc,"C23 AIRBC requires a fixed scalar function without target attributes");
   if(!airbc_scalar_word(f->result))

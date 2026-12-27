@@ -337,9 +337,9 @@ static inline int air_sysv_stack_arg_budget(AirStackArg arg, unsigned *used) {
 }
 /* SysV XMM128 arguments are addresses of 16 bytes, not scalar FP values.
  * AIR_ARG likewise yields an address to the callee's private register home. */
-enum { AIR_ARG_F64=1, AIR_ARG_XMM128=2, AIR_ARG_YMM256=3 };
+enum { AIR_ARG_F64=1, AIR_ARG_XMM128=2, AIR_ARG_YMM256=3, AIR_ARG_ZMM512=4 };
 static inline unsigned air_x64_vec_arg_bytes(unsigned a) {
-  return a==AIR_ARG_XMM128?16u:a==AIR_ARG_YMM256?32u:0u;
+  return a==AIR_ARG_XMM128?16u:a==AIR_ARG_YMM256?32u:a==AIR_ARG_ZMM512?64u:0u;
 }
 typedef struct {
   unsigned val;
@@ -353,12 +353,15 @@ typedef struct {
  * COMPLEX_X87, with ST0/ST1 at offsets 0/16 of a 32-byte home. The whole
  * marker SSE128 means SSE/SSEUP returned together in XMM0.
  * These are not eightbyte classes. All forms are x86-64 SysV only. */
-enum { AIR_ABI_INTEGER=1, AIR_ABI_SSE=2, AIR_ABI_X87=3, AIR_ABI_COMPLEX_X87=7, AIR_ABI_SSE128=16, AIR_ABI_AVX256=32 };
+enum { AIR_ABI_INTEGER=1, AIR_ABI_SSE=2, AIR_ABI_X87=3, AIR_ABI_COMPLEX_X87=7, AIR_ABI_SSE128=16, AIR_ABI_AVX256=32, AIR_ABI_ZMM512=64 };
 static inline unsigned air_x64_vec_abi_bytes(unsigned abi){
-  return abi==AIR_ABI_SSE128?16u:abi==AIR_ABI_AVX256?32u:0u;
+  return abi==AIR_ABI_SSE128?16u:abi==AIR_ABI_AVX256?32u:abi==AIR_ABI_ZMM512?64u:0u;
+}
+static inline unsigned air_x64_vec_arg_class(unsigned abi){
+  return abi==AIR_ABI_ZMM512?AIR_ARG_ZMM512:abi==AIR_ABI_AVX256?AIR_ARG_YMM256:AIR_ARG_XMM128;
 }
 static inline unsigned air_x64_result_home_bytes(unsigned abi){
-  return abi==AIR_ABI_AVX256||abi==AIR_ABI_COMPLEX_X87?32u:16u;
+  return abi==AIR_ABI_ZMM512?64u:abi==AIR_ABI_AVX256||abi==AIR_ABI_COMPLEX_X87?32u:16u;
 }
 static inline unsigned air_x87_result_slots(unsigned abi) {
   return abi==AIR_ABI_COMPLEX_X87?2u:abi==AIR_ABI_X87?1u:0u;

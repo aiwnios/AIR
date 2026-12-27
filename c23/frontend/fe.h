@@ -14,8 +14,37 @@
 #  include "air/token.h"
 typedef AirSourceLoc SrcLoc;
 enum {
-  FE_X64_CRC32 = 1, FE_X64_BMI = 2, FE_X64_BMI2 = 4, FE_X64_FMA = 8
+  FE_X64_CRC32 = 1, FE_X64_BMI = 2, FE_X64_BMI2 = 4, FE_X64_FMA = 8,
+  FE_X64_AES = 16, FE_X64_PCLMUL = 32
 };
+enum { FE_XF_SSE2,
+#define FE_X86_FEATURE(key, name, parent) FE_XF_##key,
+#include "../x86_extra_features.def"
+#undef FE_X86_FEATURE
+  FE_XF_COUNT
+};
+_Static_assert(FE_XF_COUNT<32,"x86 frontend feature mask width");
+static inline unsigned xf_parent(unsigned i){
+  static const unsigned parents[FE_XF_COUNT]={0,
+#define FE_X86_FEATURE(key, name, parent) FE_XF_##parent,
+#include "../x86_extra_features.def"
+#undef FE_X86_FEATURE
+  };
+  return parents[i];
+}
+static inline uint32_t xf_set(uint32_t m,unsigned bit,bool on){
+  if(on){while(bit){m|=1u<<bit;bit=xf_parent(bit);}return m|1u;}
+  m&=~(1u<<bit);
+  for(unsigned i=1;i<FE_XF_COUNT;i++)if(!(m&(1u<<xf_parent(i))))m&=~(1u<<i);
+  return m;
+}
+static inline int fe_xf_index(const char *s,size_t len) {
+  if(len==4&&!memcmp(s,"sse2",4))return FE_XF_SSE2;
+#define FE_X86_FEATURE(key, name, parent) if(len==sizeof(name)-1&&!memcmp(s,name,len))return FE_XF_##key;
+#include "../x86_extra_features.def"
+#undef FE_X86_FEATURE
+  return -1;
+}
 typedef AirTokenKind TokenKind;
 /* C frontend names for the shared token kinds. */
 enum {
@@ -84,6 +113,7 @@ typedef struct {
       no_warn_switch_range : 1,
       no_warn_varargs : 1, gnuc_custom : 1,
       distinct_unreachable : 1; /* opt-in native source CIR semantics */
+  uint32_t x64_subfeatures; /* validated ISA contract for intrinsic headers */
   unsigned char x64_isa; /* initial command-line target, before file-scope pragmas */
   uint8_t target; /* FeTarget: x86-64 (default), AArch64, RV64, s390x, E2K, AIRBC, Wasm32/64 */
   int8_t warn_expansion_to_defined, expansion_to_defined_severity;
@@ -299,12 +329,14 @@ struct FeAttrs {
   const char *section; /* ELF section name from __attribute__((section(...))) */
   const char *alias; /* ELF alias target symbol name */
   FeAttrDiag *diag; /* cold per-attribute diagnostic locations and cleanup token */
+  uint32_t vector_on, vector_off; /* sparse function target-delta, never stored on tokens */
   uint32_t ctor_priority, dtor_priority; /* ELF priority plus one; zero is absent. */
   uint32_t visibility : 3, /* FeVisibility (ELF symbol visibility) */
   packed : 1, maybe_unused : 1, used : 1, retain : 1, weak : 1,
       always_inline : 1, noinline : 1, gnu_inline : 1, uninitialized : 1,
       returns_twice : 1, heat : 2, /* FeHeat; declaration, never part of a type */
       noipa : 1, /* mirrors diag->noipa_at.path != NULL */
+  target_on : 6, target_off : 6, /* per-function legacy XMM permission overrides */
   has_cleanup : 1; /* mirrors diag->cleanup.text != NULL */
 };
 static inline FeAttrDiag *fe_attr_diag_ensure(FeAttrs *a) {
@@ -507,8 +539,8 @@ typedef struct {
 } FeVarRare;
 struct Var {
   /* 8-byte tightly packed header + common identity/links + 16B kind-specific union = 72B. */
-  uint8_t kind; /* VarKind */
-  uint8_t x64_isa : 4, /* FE_X64_* function target ISA permissions, independent of macros */
+  uint8_t x64_isa; /* FE_X64_* function target permissions, independent of macros */
+  uint8_t kind : 4, /* VarKind */
   native_truth : 2, /* proven uniform boolean value: 0 unknown, 1 false, 2 true */
   truth_writes : 2; /* local-truth scan mask: bit0 wrote 0, bit1 wrote nonzero, 3 mixed */
   uint16_t unused_check; /* 0, FE_UNUSED_VARIABLE, FE_UNUSED_PARAMETER, or UNUSED_CONST_RECORDED */
@@ -633,7 +665,7 @@ typedef enum {
   X_VECTOR_SHR_BYTES, X_VECTOR_BITWISE, X_VECTOR_MOVNTDQ, X_POSIT_ARITH,
   X_POSIT_NEG, X_POSIT_CMP, X_POSIT_MATH, X_POSIT_STRING, X_FABS, X_ISINF,
   X_ABS, X_FPCLASSIFY, X_SOURCE_UNREACHABLE,
-  X_VECTOR_LANE, X_VECTOR_SPLAT, X_VECTOR_LOAD, X_VECTOR_STORE, X_VECTOR_BLENDV
+  X_VECTOR_LANE, X_VECTOR_SPLAT, X_VECTOR_LOAD, X_VECTOR_STORE, X_VECTOR_BLENDV, X_X64_WMM
 } ExprKind;
 enum { FE_ATOMIC_GNU_FETCH = 1, FE_ATOMIC_FETCH_NEW = 2 };
 typedef struct FeNoDiscard FeNoDiscard;
@@ -815,6 +847,7 @@ typedef struct Scope Scope;
    for C declaration-specifier, qualifier, and storage-class keywords. */
 enum { FE_DECL_KEYWORD_SLOTS = 128 };
 typedef struct {
+  uint32_t pragma_xfeatures; /* sparse pragma events reuse non-identifier token.hash */
   const Tok *toks; /* preprocessed token stream */
   size_t pos, len; /* current cursor and total length in toks */
   const FeOptions *options; /* active dialect, target, and warning configuration */
@@ -901,6 +934,7 @@ Type *p_post_attributes(Parser *p,Type *type,FeAttrs **attrs);
 int fe_unused_const_level(const FeOptions *o);
 bool fe_attr_option(FeOptions *options,const char *flag);
 bool fe_attr_enabled(const FeOptions *options,unsigned category);
+void fe_attr_x64_target(Parser *p,FeAttrs **attrs,Tok name);
 void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name);
 void fe_attr_type_alias(Parser *p,Tok name);
 void fe_attr_ignored(Parser *p,Tok scope,Tok name);

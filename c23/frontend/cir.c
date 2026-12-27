@@ -19,12 +19,12 @@ static void *grow(void *old, size_t *cap, size_t count, size_t width) {
   return p;
 }
 
-static bool ymm_overlay(const Type *t,unsigned off,bool *whole) {
+static bool vector_overlay(const Type *t,unsigned off,unsigned width,bool *whole) {
   if(!t->size)return true;
-  if(off>32||t->size>32-off)return false;
+  if(off>width||t->size>width-off)return false;
   if(t->kind==TY_VECTOR){
-    if(off||!(t->size==8||t->size==16||t->size==32))return false;
-    if(t->size==32)*whole=true;
+    if(off||!(t->size==8||t->size==16||t->size==32||t->size==64))return false;
+    if(t->size==width)*whole=true;
     return true;
   }
   if(t->kind==TY_FLOAT)
@@ -32,19 +32,19 @@ static bool ymm_overlay(const Type *t,unsigned off,bool *whole) {
   if(t->kind==TY_ARRAY){
     if(!t->base||!t->base->size)return false;
     for(size_t j=0;j<t->count;j++)
-      if(!ymm_overlay(t->base,off+j*t->base->size,whole))return false;
+      if(!vector_overlay(t->base,off+j*t->base->size,width,whole))return false;
     return true;
   }
   if(t->kind==TY_STRUCT||t->kind==TY_UNION){
     for(const Field *f=t->fields;f;f=f->next){
       if(f->bit_width)return false;
       if(f->name||f->type->kind==TY_STRUCT||f->type->kind==TY_UNION)
-        if(!ymm_overlay(f->type,off+f->offset,whole))return false;
+        if(!vector_overlay(f->type,off+f->offset,width,whole))return false;
     }
     return true;
   }
   if(t->kind==TY_COMPLEX && t->base->size) {
-    return ymm_overlay(t->base,off,whole)&&ymm_overlay(t->base,off+t->base->size,whole);
+    return vector_overlay(t->base,off,width,whole)&&vector_overlay(t->base,off+t->base->size,width,whole);
   }
   return false;
 }
@@ -64,8 +64,8 @@ CirType cir_type(const Type *t) {
     bool abi_ok=fe_reflect_abi(t,lanes);
     by_memory=fe_reflect_abi_memory(t)||!abi_ok;
   }
-  bool whole=false,ymm=k==CIR_AGG&&t->size==32&&ymm_overlay(t,0,&whole)&&whole;
-  if(ymm)by_memory=false;
+  bool whole=false,wide=k==CIR_AGG&&(t->size==32||t->size==64)&&vector_overlay(t,0,t->size,&whole)&&whole;
+  if(wide)by_memory=false;
   bool sse128=lanes[0]==AIR_REFLECT_ABI_SSE&&lanes[1]==AIR_REFLECT_ABI_SSEUP;
   /* A union can merge the low eightbyte with an INTEGER alternative.
      An orphan SSEUP then gets its own SSE slot (psABI post-merge cleanup). */
@@ -77,7 +77,7 @@ CirType cir_type(const Type *t) {
   if(!x87&&(lanes[0]>=AIR_REFLECT_ABI_X87||lanes[1]>=AIR_REFLECT_ABI_X87))by_memory=true;
   /* A complete X87/X87UP pair is passed on the stack, but returned in ST0.
      CIR_ABI_X87 encodes that whole result, not a packed per-lane class. */
-  unsigned abi=ymm?CIR_ABI_AVX256:complex_x87?CIR_ABI_COMPLEX_X87:by_memory?0:x87?CIR_ABI_X87:sse128?CIR_ABI_SSE128:lanes[0]|(lanes[1]<<2);
+  unsigned abi=wide?(t->size==64?CIR_ABI_ZMM512:CIR_ABI_AVX256):complex_x87?CIR_ABI_COMPLEX_X87:by_memory?0:x87?CIR_ABI_X87:sse128?CIR_ABI_SSE128:lanes[0]|(lanes[1]<<2);
   return (CirType){
     .kind = (uint8_t)k,
     .flags = (uint8_t)(((t->uns || t->kind==TY_POSIT) ? CIR_UNSIGNED : 0) | (t->is_volatile ? CIR_VOLATILE : 0) |
@@ -499,6 +499,7 @@ static void check_target(const CirFn *f, CirId id, const CirInst *i) {
   if (!id || id > f->len) fe_error(i->loc,"CIR: invalid branch target %u",id);
 }
 static bool ms_entry_cir_scalar(CirType t,bool result){
+  if(t.kind==CIR_AGG&&result&&t.abi==CIR_ABI_SSE128&&t.size==16)return true;
   if(t.kind==CIR_VOID)return result;
   if(t.kind==CIR_PTR)return t.bits==64&&t.size==8;
   if(t.kind==CIR_FLOAT)return (t.bits==32&&t.size==4)||(t.bits==64&&t.size==8);

@@ -115,6 +115,47 @@ static FeAttrs *attrs_at(FeAttrs **p,SrcLoc loc) {
   if(!*p){*p=fe_alloc(sizeof **p);(*p)->loc=loc;}
   return *p;
 }
+/* A function target changes legality inside its definition; unlike a pragma it
+ * neither publishes feature macros nor grants permissions to its caller. We
+ * only interpret the legacy XMM feature slice here. Never partially grant
+ * a mixed list containing an unknown requirement. */
+void fe_attr_x64_target(Parser *p,FeAttrs **attrs,Tok w) {
+  if(!p_accept(p,"("))return;
+  if(!p->options || p->options->target!=FE_TARGET_X86_64 || p_peek(p).kind!=T_STRING){
+    p_skip_attr_args(p);return;
+  }
+  unsigned on=0,off=0,von=0,voff=0;bool unknown=false;
+  do{
+    Tok t=p_peek(p);
+    if(t.kind!=T_STRING||t.text[0]!='"')fe_error(t.loc,"target requires ordinary string literals");
+    Expr *e=p_assignment(p);
+    if(e->kind!=X_STRING||e->len<2||strlen(e->str_bytes)+1!=e->len)
+      fe_error(t.loc,"invalid target option string");
+    const char *s=e->str_bytes;
+    for(;;){
+      const char *end=strchr(s,',');
+      size_t n=end?(size_t)(end-s):strlen(s);
+      bool disable=n>3&&!strncmp(s,"no-",3);
+      if(disable){s+=3;n-=3;}
+      int xi=fe_xf_index(s,n);
+      unsigned bit=n==3&&!memcmp(s,"fma",3)?FE_X64_FMA:n==5&&!memcmp(s,"crc32",5)?FE_X64_CRC32:n==3&&!memcmp(s,"aes",3)?FE_X64_AES:
+        n==6&&!memcmp(s,"pclmul",6)?FE_X64_PCLMUL:0;
+      if(bit){
+        if(disable){off|=bit;on&=~bit;}else{on|=bit;off&=~bit;}
+      }
+      if(xi>=0){
+        uint32_t mask=disable?~xf_set(UINT32_MAX,(unsigned)xi,false):xf_set(0,(unsigned)xi,true);
+        if(disable){voff|=mask;von&=~mask;}else{von|=mask;voff&=~mask;}
+      }else if(!bit)unknown=true;
+      if(!end)break;
+      s=end+1;
+    }
+  }while(p_accept(p,","));
+  p_expect(p,")");
+  if(!(on|off|von|voff))return; /* retain existing handling of unrelated target strings */
+  if(unknown)fe_error(w.loc,(on|off)&(FE_X64_AES|FE_X64_PCLMUL)?"unsupported option combined with aes/pclmul target":"unsupported option combined with x86 vector target");
+  FeAttrs target={.loc=w.loc,.target_on=on,.target_off=off,.vector_on=von,.vector_off=voff};fe_attr_merge(attrs,&target);
+}
 void fe_attr_ignored(Parser *p,Tok scope,Tok name) {
   const FeOptions *o=p->options;
   if(o&&o->no_attributes)return;
@@ -262,6 +303,10 @@ void fe_attr_merge(FeAttrs **out,FeAttrs *a) {
     d->nodiscard=a->nodiscard;
     if(ad)fe_attr_diag_ensure(d)->nodiscard_at=ad->nodiscard_at;
   }
+  d->vector_on=(d->vector_on&~a->vector_off)|a->vector_on;
+  d->vector_off=(d->vector_off&~a->vector_on)|a->vector_off;
+  d->target_on=(d->target_on&~a->target_off)|a->target_on;
+  d->target_off=(d->target_off&~a->target_on)|a->target_off;
   d->packed|=a->packed;d->heat|=a->heat;
   d->maybe_unused|=a->maybe_unused;d->used|=a->used;d->retain|=a->retain;d->weak|=a->weak;d->always_inline|=a->always_inline;d->noinline|=a->noinline;d->gnu_inline|=a->gnu_inline;d->uninitialized|=a->uninitialized;d->returns_twice|=a->returns_twice;
   d->noipa|=a->noipa;d->has_cleanup|=a->has_cleanup;
@@ -324,6 +369,8 @@ void fe_attr_validate(Parser *p,FeAttrs *a,FeAttrTarget target) {
   if(dg&&dg->gnu_const.path&&target!=ATTR_FUNCTION)
     fe_warn(dg->gnu_const,"'const' attribute ignored [-Wattributes]");
   if(target!=ATTR_FUNCTION)a->heat=FE_HEAT_NONE;
+  if((a->target_on||a->target_off||a->vector_on||a->vector_off) && target!=ATTR_FUNCTION)
+    fe_error(a->loc,"aes/pclmul target requires a function declaration");
   if(a->gnu_inline && target!=ATTR_FUNCTION)
     fe_error(a->loc,"gnu_inline requires a function declaration");
   if((a->ctor_priority||a->dtor_priority)&&target!=ATTR_FUNCTION)

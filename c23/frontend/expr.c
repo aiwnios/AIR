@@ -1595,6 +1595,35 @@ static Expr *x64_flags_expr(Parser *p,Tok t,unsigned flags_mode){
 }
 /* Dispatch builtins with the "__builtin_ia32_" prefix already stripped. */
 static Expr *ia32_builtin(Parser *p,Tok t,const char *s){
+    const FeWmmOp *w=fe_wmm_find(s);
+    if(w){
+        unsigned isa=p->function?p->function->x64_isa:t.x64_isa;
+        if(!p->options || p->options->target!=FE_TARGET_X86_64 || p->options->no_sse ||
+           p->options->no_sse2 || !(isa&w->isa))
+            fe_error(t.loc,"%s requires x86-64 SSE2 and the %s target option",
+                     t.text,w->isa==FE_X64_AES?"aes":"pclmul");
+        Expr *v[2]={0};
+        unsigned imm=0;
+        p_expect(p,"(");
+        for(unsigned n=0;n<w->vectors;n++){
+            if(n)p_expect(p,",");
+            v[n]=p_value(p_assignment(p));
+            Type *vt=v[n]->type;
+            if(!integer_vector128(vt) || !compatible(vt->base,fe_integer(64,false,5)))
+                fe_error(v[n]->loc,"%s requires a vector of two signed long long lanes",t.text);
+        }
+        if(w->immediate){
+            p_expect(p,",");Expr *i=p_assignment(p);
+            if(!fe_is_integer(i->type)||!p_is_ice(i))
+                fe_error(i->loc,"%s requires an integer constant immediate",t.text);
+            uint64_t lo,hi;p_const_words(p,i,&lo,&hi);
+            if(hi||lo>255)fe_error(i->loc,"%s immediate must be in [0,255]",t.text);
+            imm=(unsigned)lo;
+        }
+        p_expect(p,")");
+        Expr *e=mk(X_X64_WMM,v[0]->type,t.loc,v[0],v[1]);
+        e->integer=((unsigned)(w-fe_wmm_ops)<<8)|imm;return e;
+    }
     switch(s[0]){
     case 'a':
     case 's':{
@@ -1814,6 +1843,38 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
             return mk(X_COMMA,result,t.loc,effects,p_convert(ptr_arg,result));
         }
         if(!strncmp(s,"air_",4)){
+            if(!strcmp(s+4,"x86_imm")||!strcmp(s+4,"x86_immset")){
+                p_expect(p,"(");Expr *e=p_assignment(p);p_expect(p,",");
+                Expr *bound=p_assignment(p);p_expect(p,")");
+                if(!fe_is_integer(e->type)||!p_is_ice(e)||!p_is_ice(bound))
+                    fe_error(t.loc,"intrinsic requires an integer constant immediate");
+                uint64_t max=const_value(p,bound);
+                if(!strcmp(s+4,"x86_immset")){
+                    uint64_t imm=const_value(p,e);
+                    if(max>0xffff||imm>15||!(max&(1u<<imm)))
+                        fe_error(t.loc,"unsupported immediate value for this intrinsic");
+                }else if(max>255 || const_value(p,e)>max)
+                    fe_error(t.loc,"intrinsic immediate is outside [0,%u]",(unsigned)max);
+                return integer(t.loc,sint(),0);
+            }
+            if(!strcmp(s+4,"x86_require")){
+                p_expect(p,"(");Expr *e=p_assignment(p);p_expect(p,")");
+                if(!p_is_ice(e))fe_error(t.loc,"expected constant x86 target feature mask");
+                uint64_t need=const_value(p,e);
+                if(!need||p->options->target!=FE_TARGET_X86_64||p->options->no_sse||
+                   (need & ~(uint64_t)p->options->x64_subfeatures)){
+                    static const char *names[]={"sse2",
+#define FE_X86_FEATURE(key, name, parent) name,
+#include "../x86_extra_features.def"
+#undef FE_X86_FEATURE
+                    };
+                    for(unsigned j=0;j<FE_XF_COUNT;j++)
+                        if((need&(1u<<j))&&!(p->options->x64_subfeatures&(1u<<j)))
+                            fe_error(t.loc,"intrinsic requires the %s target option",names[j]);
+                    fe_error(t.loc,"intrinsic requires native x86 target features");
+                }
+                return integer(t.loc,sint(),0);
+            }
             if(!strcmp(s+4,"va_kind")){
                 p_expect(p,"(");Type *ty=p_typename(p);p_expect(p,")");
                 if(ptr(ty)||ty->kind==TY_NULLPTR||(fe_is_integer(ty)&&ty->bits<=64))return integer(t.loc,sint(),0);

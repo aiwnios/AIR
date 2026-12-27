@@ -776,6 +776,25 @@ static CV cexpr(CL *c,const Expr *e){
     cstore(c,e->of_type,dst,value,l);
     return ccast(c,c->sint,cbinary(c,X_OR,c->sint,first,second,l),t,l);
   }
+  case X_X64_WMM:{
+    const FeWmmOp *w=&fe_wmm_ops[e->integer>>8];
+    /* Vector expressions in CIR denote storage. Snapshot the tied first
+       input before evaluating the second, so no user lvalue is modified. */
+    CV dst=ctmp(c,t,l),first=cexpr(c,e->a);
+    cstore(c,t,dst,first,l);
+    CirAsmOperand *ops=fe_alloc(3*sizeof(*ops));
+    ops[0]=(CirAsmOperand){.constraint="+x",.type=cir_type(t),.output=true,.address=dst};
+    if(w->vectors==2)
+      ops[1]=(CirAsmOperand){.constraint="x",.type=cir_type(e->b->type),.address=cexpr(c,e->b)};
+    if(w->immediate)
+      ops[w->vectors]=(CirAsmOperand){.constraint="i",.type=cir_type(c->sint),
+                                      .integer_const=true,.imm=e->integer&255};
+    CirAsm *op=fe_alloc(sizeof(*op));
+    *op=(CirAsm){.text=w->assembly,.extended=true,.ops=ops,
+                 .nops=w->vectors+w->immediate,.serial=++*c->asmserial};
+    ci(c,(CirInst){.op=CIR_ASM,.asm_data=op,.loc=l});
+    return dst;
+  }
   case X_X64_FLAGS:{
     /* Both pairs restore the stack pointer before leaving the asm. Native
        x86 C frames allocate storage explicitly; nothing lives in a red zone. */

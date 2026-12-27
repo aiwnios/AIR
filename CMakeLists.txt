@@ -680,6 +680,48 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_ymm_residue COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64-ymm-residue/check.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+      if(Python3_Interpreter_FOUND)
+        add_test(NAME air_c23_x86_clang_compatibility_spellings COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_intrinsic_clang_aliases.py"
+          "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+        set_tests_properties(air_c23_x86_clang_compatibility_spellings PROPERTIES TIMEOUT 120)
+        foreach(x86_check IN ITEMS public_intrinsic_controls intrinsic_call_clobbers)
+          add_test(NAME air_c23_x86_${x86_check} COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_${x86_check}.py"
+            "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+          set_tests_properties(air_c23_x86_${x86_check} PROPERTIES TIMEOUT 120)
+        endforeach()
+        add_test(NAME air_c23_x86_scoped_intrinsics COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_scoped_intrinsics.py"
+          "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+        add_test(NAME air_c23_vector_object_abi COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_vector_object_abi.py"
+          "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+        set_tests_properties(air_c23_vector_object_abi PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+        add_test(NAME air_c23_zmm_object_abi COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_zmm_object_abi.py"
+          "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+        set_tests_properties(air_c23_zmm_object_abi PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+        add_test(NAME air_c23_ms_vector_abi COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_ms_vector_abi.py"
+          "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+        set_tests_properties(air_c23_ms_vector_abi PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+        add_test(NAME air_c23_x86_guarded_memory COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_intrinsic_memory.py"
+          --air "${CMAKE_CURRENT_BINARY_DIR}/aircc" --ref "${CMAKE_C_COMPILER}")
+        set_tests_properties(air_c23_x86_guarded_memory PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+        add_test(NAME air_c23_x86_control_forms COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_intrinsic_controls.py"
+          --air "${CMAKE_CURRENT_BINARY_DIR}/aircc" --ref "${CMAKE_C_COMPILER}"
+          --filter "^_mm(256_clmulepi64_epi128|_cmp_sd|512_mask_ternarylogic_epi32)$")
+        set_tests_properties(air_c23_x86_control_forms PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+        add_test(NAME air_c23_avx512_forms COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_intrinsic_form_oracle.py"
+          --air "${CMAKE_CURRENT_BINARY_DIR}/aircc" --ref "${CMAKE_C_COMPILER}"
+          --filter "^_mm512_(mask_abs_pd|abs_pd|mask_add_epi32|maskz_and_epi32|fpclass|maskz_sqrt_pd)$")
+        set_tests_properties(air_c23_avx512_forms PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+      endif()
     endif()
     add_test(NAME air_c23_native_gnu_v4sf_sysv COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-v4sf-sysv/check.sh"
@@ -763,6 +805,9 @@ if(AIR_BUILD_TESTS)
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_native_x64_bmi COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_bmi.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_x64_wmm COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_wmm.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_native_x64_carry COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_carry.py"

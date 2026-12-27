@@ -47,7 +47,8 @@ static int register_id(const char *s) {
    source. They are therefore accepted and carry no GPR pin. */
 static bool asm_non_gpr_clobber(const char *s) {
   const char *p;
-  if (!strncmp(s,"xmm",3)) p=s+3;
+  if (!strncmp(s,"xmm",3)||!strncmp(s,"ymm",3)||!strncmp(s,"zmm",3)) p=s+3;
+  else if (s[0]=='k') return s[1]>='0'&&s[1]<='7'&&!s[2];
   else if (!strncmp(s,"mm",2)) p=s+2;
   else if (!strcmp(s,"st")||!strcmp(s,"fpsr")) return true;
   else if (!strncmp(s,"st(",3)) p=s+3;
@@ -55,7 +56,7 @@ static bool asm_non_gpr_clobber(const char *s) {
   if (!isdigit((unsigned char)*p)) return false;
   char *end; unsigned long n=strtoul(p,&end,10);
   if (!strncmp(s,"st(",3)) { if (end[0]!=')'||end[1]) return false; return n<8; }
-  return !*end && n<32;
+  return !*end && n<(!strncmp(s,"mm",2)?8u:32u);
 }
 bool fe_asm_valid_gpr(const char *name){
   int r=register_id(name);return r>=0&&r!=4&&r!=5;
@@ -278,7 +279,10 @@ static bool symbolic_lea_source(const Text *t,const char *tail){
 static void xmm_move(Text *t,const AirCAsmOperand *o,int pin,unsigned xmm,bool store){
   unsigned bytes=o->bits?o->bits/8:16;
   const char *r=names[pin][3];
-  if(bytes==32){
+  if(bytes==64){
+    if(store)print(t,"\nvmovdqu64 %%zmm%u, (%%%s)\n",xmm,r);
+    else print(t,"vmovdqu64 (%%%s), %%zmm%u\n",r,xmm);
+  }else if(bytes==32){
     if(store)print(t,"\nvmovdqu %%ymm%u, (%%%s)\n",xmm,r);
     else print(t,"vmovdqu (%%%s), %%ymm%u\n",r,xmm);
   }else if(bytes==16){
@@ -340,8 +344,8 @@ static void render_operand(Text *t,const AirCAsmOperand *o,const AirCAsmBinding 
     if(mod=='n')v=0-v;
     if(o->is_unsigned && mod!='n')print(t,"%" PRIu64,v);else print(t,"%" PRId64,(int64_t)v);
   }else if(b->loc==ASM_XMM_VECTOR){
-    if(mod&&mod!='x'&&!(mod=='t'&&o->bits==256))fe_error(t->loc,"unsupported SIMD register modifier");
-    print(t,o->bits==256&&mod!='x'?"%%ymm%u":"%%xmm%u",b->xmm);
+    if(mod&&mod!='x'&&!(mod=='t'&&o->bits>=256)&&!(mod=='g'&&o->bits==512))fe_error(t->loc,"unsupported SIMD register modifier");
+    print(t,(mod=='g'||(!mod&&o->bits==512))?"%%zmm%u":(mod=='t'||(!mod&&o->bits==256))?"%%ymm%u":"%%xmm%u",b->xmm);
   }else if(b->loc==ASM_FRAME_MEMORY){
     if(mod)fe_error(t->loc,"unsupported asm frame memory modifier");
     print(t,"%s(%%rbp)",o->frame_symbol);

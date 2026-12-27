@@ -229,6 +229,7 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
       else if(vendor && attr_name(w,"noinline"))fe_attr_parse(p,&a->diagnostics,ATTR_NOINLINE,w);
       else if(vendor && attr_name(w,"noipa"))fe_attr_parse(p,&a->diagnostics,ATTR_NOIPA,w);
       else if(vendor && attr_name(w,"always_inline"))fe_attr_parse(p,&a->diagnostics,ATTR_ALWAYS_INLINE,w);
+      else if(vendor && attr_name(w,"target"))fe_attr_x64_target(p,&a->diagnostics,w);
       else if(vendor && attr_name(w,"address_space"))
         fe_error(w.loc,"address_space attribute is unsupported; use __seg_fs or __seg_gs for x86 named address spaces");
       else if(vendor && attr_name(w,"transparent_union"))a->transparent=w;
@@ -246,8 +247,9 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
         p_expect(p,"(");a->mode=p_next(p);p_expect(p,")");
       } else if(vendor && attr_name(w,"vector_size")) {
         p_expect(p,"(");uint64_t size=constant(p);p_expect(p,")");
-        if((size!=8&&size!=16&&size!=32)||!p->options||(size==32&&(!p->options->march_avx||fe_current_target!=FE_TARGET_X86_64))||p->options->no_sse||p->options->no_sse2)
-          fe_error(w.loc,"native vector_size requires 8/16 bytes with SSE or 32 bytes with AVX on x86-64 SysV");
+        if((size!=8&&size!=16&&size!=32&&size!=64)||!p->options||
+           (size==64&&(!(p->options->march_avx512||(!p->function&&(p->pragma_xfeatures&(1u<<FE_XF_AVX512F))))||fe_current_target!=FE_TARGET_X86_64))||(size==32&&(!(p->options->march_avx||(!p->function&&(p->pragma_xfeatures&(1u<<FE_XF_AVX))))||fe_current_target!=FE_TARGET_X86_64))||p->options->no_sse||p->options->no_sse2)
+          fe_error(w.loc,"native vector_size requires 8/16 bytes with SSE or 32 bytes with AVX or 64 bytes with AVX512F on x86-64 SysV");
         a->vector_at=w;a->vector_bytes=(unsigned)size;
       } else if(!foreign&&(attr_name(w,"reproducible")||attr_name(w,"unsequenced"))) {
         /* Retain the attached type property without making an optimizer
@@ -405,9 +407,11 @@ static Type *apply_vector(Type *t,Tok at,unsigned bytes) {
   }
   bool integer=t->kind==TY_INT&&t->rank&&
     (t->bits==8||t->bits==16||t->bits==32||t->bits==64);
-  bool floating=t->kind==TY_FLOAT&&!t->float_family&&(t->bits==32||t->bits==64);
+  bool floating=t->kind==TY_FLOAT&&
+    ((!t->float_family&&(t->bits==32||t->bits==64))||
+     (t->bits==16&&(t->float_family==16||t->float_family==FE_FLOAT_BF16)));
   if(!(integer||floating)||t->is_atomic)
-    fe_error(at.loc,"native vector_size requires plain 8/16/32/64-bit integer, float or double lanes");
+    fe_error(at.loc,"native vector_size requires plain 8/16/32/64-bit integer, _Float16, __bf16, float or double lanes");
   Type *lane=fe_alloc(sizeof(*lane));*lane=*t;
   lane->is_const=lane->is_volatile=lane->is_restrict=false;
   r->kind=TY_VECTOR;r->base=lane;
@@ -1396,6 +1400,8 @@ static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
       FeAttrs *at=a->diagnostics;
       FeAttrDiag *ad=at->diag;
       bool function_heat=c->has_entity&&appertains&&appertains==c->head&&appertains->k==TY_FN&&at->heat;
+      bool function_target=c->has_entity&&appertains&&appertains==c->head&&appertains->k==TY_FN&&
+        (at->target_on||at->target_off);
       bool function_noipa=appertains&&appertains->k==TY_FN&&at->noipa;
       /* In the opt-in AIR LLVM route, do not lose an ordinary GNU inlining
          policy written after the declared function's parameter suffix.
@@ -1405,17 +1411,19 @@ static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
       if(function_inline&&appertains!=c->head)
         fe_error(at->loc,"AIR LLVM: inlining attributes on a derived function type are unsupported");
       if(at->has_cleanup||at->section||at->used||at->retain||at->weak||
-         at->returns_twice||at->visibility||at->ctor_priority||at->dtor_priority||function_noipa||function_inline||function_heat){
+         at->returns_twice||at->visibility||at->ctor_priority||at->dtor_priority||function_noipa||function_inline||function_heat||function_target){
         FeAttrDiag ldg={.cleanup=at->has_cleanup&&ad?ad->cleanup:(Tok){0},
                         .noipa_at=function_noipa&&ad?ad->noipa_at:(SrcLoc){0}};
         FeAttrs link={.loc=at->loc,.section=at->section,
                       .diag=(at->has_cleanup||function_noipa)?&ldg:NULL,
                       .used=at->used,.retain=at->retain,.weak=at->weak,.returns_twice=at->returns_twice,
                       .visibility=at->visibility,.noipa=function_noipa,.has_cleanup=at->has_cleanup,
+                      .target_on=function_target?at->target_on:0,.target_off=function_target?at->target_off:0,
                       .heat=function_heat?at->heat:FE_HEAT_NONE,.always_inline=function_inline&&at->always_inline,
                       .noinline=function_inline&&at->noinline,
                       .ctor_priority=at->ctor_priority,.dtor_priority=at->dtor_priority};
         if(function_noipa){at->noipa=false;if(ad)ad->noipa_at=(SrcLoc){0};}
+        if(function_target)at->target_on=at->target_off=0;
         if(function_heat)at->heat=FE_HEAT_NONE;
         if(function_inline)at->always_inline=at->noinline=false;
         at->section=NULL;at->used=at->retain=at->weak=at->returns_twice=false;

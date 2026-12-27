@@ -289,6 +289,9 @@ static void gnu_profile(Options *o, const char *flag) {
     o->gnuc_version=flag;
 }
 static const char *const frontend_flags[]={
+#define FE_X86_FEATURE(key, spelling, parent) "-m" spelling, "-mno-" spelling,
+#include "x86_extra_features.def"
+#undef FE_X86_FEATURE
     "-dM","-C","-fasm","-fno-asm","-fgnu89-inline","-fno-gnu89-inline","-fshort-wchar","-fno-short-wchar","-fshort-enums","-fno-short-enums","-nostdinc","-ffreestanding","-fhosted",
     "-fsignaling-nans","-fno-signaling-nans","-fmath-errno","-fno-math-errno",
     "-fno-trapping-math","-ftrapping-math",
@@ -302,9 +305,10 @@ static const char *const frontend_flags[]={
     "-funsigned-bitfields","-fsigned-bitfields","-fno-unsigned-bitfields","-fno-signed-bitfields",
     "-fPIC","-fpic","-fPIE","-fpie","-fno-PIC","-fno-pic","-fno-PIE","-fno-pie",
     "-mcmodel=small","-mcmodel=kernel","-mgeneral-regs-only","-mno-sse","-msse","-mno-sse2","-msse2",
+    "-mcrc32","-mno-crc32","-maes","-mno-aes","-mpclmul","-mno-pclmul",
     "-mbmi","-mno-bmi","-mbmi2","-mno-bmi2","-mfma","-mno-fma",
     "-mlong-double-64","-mlong-double-80",
-    "-mno-red-zone","-mred-zone","-mskip-rax-setup","-mno-skip-rax-setup","-mpreferred-stack-boundary=3","-mno-80387","-m80387","-mno-fp-ret-in-387","-mfp-ret-in-387","-mno-mmx","-mmmx","-mno-avx","-mavx","-mno-avx2","-mavx2",
+    "-mno-red-zone","-mred-zone","-mskip-rax-setup","-mno-skip-rax-setup","-mpreferred-stack-boundary=3","-mno-80387","-m80387","-mno-fp-ret-in-387","-mfp-ret-in-387","-mno-mmx","-mmmx","-mno-avx","-mavx","-mno-avx2","-mavx2","-mno-avx512f","-mavx512f",
     "-mno-3dnow","-m3dnow","-mtune=generic","-fasynchronous-unwind-tables","-fno-asynchronous-unwind-tables","-fno-unwind-tables",
     "-fno-delete-null-pointer-checks","-fno-strict-overflow","-fwrapv","-fno-wrapv","-fstrict-flex-arrays=3","-fno-stack-clash-protection","-fno-allow-store-data-races","-ftrivial-auto-var-init=zero","-ftrivial-auto-var-init=uninitialized","-fno-stack-check","-fconserve-stack","-fpeel-loops","-fno-peel-loops","-ftracer","-fno-tracer",
     "-falign-jumps=1","-fno-align-jumps","-falign-loops=1","-fno-align-loops",

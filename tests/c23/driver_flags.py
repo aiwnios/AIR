@@ -101,7 +101,7 @@ def test_mno_avx2_and_mno_fma_are_narrow():
         m = macros(["-march=haswell", "-mno-fma"], d)
         assert "__FMA__" not in m and "__AVX2__" in m, m
         m = macros(["-mno-fma", "-march=haswell"], d)
-        assert "__FMA__" in m, m
+        assert "__FMA__" not in m, m  # explicit switches override architecture defaults
         m = macros(["-march=haswell", "-mno-fma", "-mfma"], d)
         assert "__FMA__" in m, m
         m = macros(["-march=haswell", "-mfma", "-mno-fma"], d)
@@ -256,7 +256,7 @@ def test_positive_m_spellings():
         m = macros(["-march=x86-64", "-mavx2"], d)
         assert "__AVX2__" in m, m
         m = macros(["-mavx2", "-march=x86-64"], d)
-        assert "__AVX2__" not in m, m
+        assert "__AVX2__" in m, m  # both GCC and Clang retain explicit -mavx2
         m = macros(["-mno-sse2", "-msse"], d)
         assert "__SSE__" in m and "__SSE2__" not in m, m
         m = macros(["-mno-sse", "-msse2"], d)

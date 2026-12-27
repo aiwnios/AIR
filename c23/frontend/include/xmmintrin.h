@@ -1,10 +1,13 @@
 #ifndef __AIR_XMMINTRIN_H
 #define __AIR_XMMINTRIN_H
 #include <mmintrin.h>
+#include <mm_malloc.h>
+#define _MM_ALIGN16 __attribute__((__aligned__(16)))
 #ifndef __SSE__
 #error "xmmintrin.h requires SSE"
 #endif
 typedef float __m128 __attribute__((__vector_size__(16),__may_alias__));
+typedef float __m128_u __attribute__((__vector_size__(16),__may_alias__,__aligned__(1)));
 #define _MM_SHUFFLE(z,y,x,w) (((z)<<6)|((y)<<4)|((x)<<2)|(w))
 #define _MM_ROUND_MASK 0x6000
 #define _MM_ROUND_NEAREST 0
@@ -12,6 +15,34 @@ typedef float __m128 __attribute__((__vector_size__(16),__may_alias__));
 #define _MM_ROUND_UP 0x4000
 #define _MM_ROUND_TOWARD_ZERO 0x6000
 #define _MM_FLUSH_ZERO_MASK 0x8000
+/* MXCSR sticky-status bits and the independent six exception masks. */
+#define _MM_EXCEPT_INVALID 0x0001
+#define _MM_MASK_INVALID 0x0080
+#define _MM_EXCEPT_DENORM 0x0002
+#define _MM_MASK_DENORM 0x0100
+#define _MM_EXCEPT_DIV_ZERO 0x0004
+#define _MM_MASK_DIV_ZERO 0x0200
+#define _MM_EXCEPT_OVERFLOW 0x0008
+#define _MM_MASK_OVERFLOW 0x0400
+#define _MM_EXCEPT_UNDERFLOW 0x0010
+#define _MM_MASK_UNDERFLOW 0x0800
+#define _MM_EXCEPT_INEXACT 0x0020
+#define _MM_MASK_INEXACT 0x1000
+#define _MM_EXCEPT_MASK 0x003f
+#define _MM_MASK_MASK 0x1f80
+#define _MM_FLUSH_ZERO_OFF 0
+#define _MM_FLUSH_ZERO_ON _MM_FLUSH_ZERO_MASK
+#define _MM_GET_EXCEPTION_STATE() (_mm_getcsr() & _MM_EXCEPT_MASK)
+#define _MM_SET_EXCEPTION_STATE(x) _mm_setcsr((_mm_getcsr() & ~_MM_EXCEPT_MASK) | (x))
+#define _MM_GET_EXCEPTION_MASK() (_mm_getcsr() & _MM_MASK_MASK)
+#define _MM_SET_EXCEPTION_MASK(x) _mm_setcsr((_mm_getcsr() & ~_MM_MASK_MASK) | (x))
+/* Transpose four independent lvalues, preserving all lane bit patterns. */
+#define _MM_TRANSPOSE4_PS(A,B,C,D) do { \
+  __m128 __air_ab0=_mm_unpacklo_ps((A),(B)), __air_ab1=_mm_unpackhi_ps((A),(B)); \
+  __m128 __air_cd0=_mm_unpacklo_ps((C),(D)), __air_cd1=_mm_unpackhi_ps((C),(D)); \
+  (A)=_mm_movelh_ps(__air_ab0,__air_cd0); (B)=_mm_movehl_ps(__air_cd0,__air_ab0); \
+  (C)=_mm_movelh_ps(__air_ab1,__air_cd1); (D)=_mm_movehl_ps(__air_cd1,__air_ab1); \
+} while (0)
 #define __AIR_X86_I static __inline__ __attribute__((__always_inline__,__unused__))
 __AIR_X86_I void _mm_sfence(void) { __asm__ __volatile__("sfence" ::: "memory"); }
 __AIR_X86_I void _mm_pause(void) { __builtin_ia32_pause(); }
@@ -119,4 +150,24 @@ __AIR_X86_I __m128 _mm_cvtsi64_ss(__m128 a, long long b) { __asm__("cvtsi2ssq %q
 __AIR_X86_I __m128 _mm_movehl_ps(__m128 a, __m128 b) { __asm__("movhlps %1,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m128 _mm_movelh_ps(__m128 a, __m128 b) { __asm__("movlhps %1,%0" : "+x"(a) : "x"(b)); return a; }
 #define _mm_shuffle_ps(A,B,I) ({ __m128 __air_a=(A); __m128 __air_b=(B); __asm__("shufps %1,%2,%0" : "+x"(__air_a): "i"(I), "x"(__air_b)); __air_a; })
+#include <airx86lastsse.h>
+/* Original SSE spellings for operations on 64-bit MMX objects. */
+#define _m_pextrw _mm_extract_pi16
+#define _m_pinsrw _mm_insert_pi16
+#define _m_pmaxsw _mm_max_pi16
+#define _m_pmaxub _mm_max_pu8
+#define _m_pminsw _mm_min_pi16
+#define _m_pminub _mm_min_pu8
+#define _m_pmovmskb _mm_movemask_pi8
+#define _m_pmulhuw _mm_mulhi_pu16
+#define _m_pshufw _mm_shuffle_pi16
+#define _m_maskmovq _mm_maskmove_si64
+#define _m_pavgb _mm_avg_pu8
+#define _m_pavgw _mm_avg_pu16
+#define _m_psadbw _mm_sad_pu8
+/* A direct SSE leaf include also exposes its generated instruction forms.
+ * Wait until required narrower vector typedefs have completed. */
+#if !defined(__AIR_EMMINTRIN_H) && !defined(__AIR_WMMINTRIN_H) && !defined(__AIR_IMMINTRIN_H)
+#include <immintrin.h>
+#endif
 #endif
