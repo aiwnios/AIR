@@ -204,6 +204,13 @@ def main() -> int:
     env["AIR_ALLOC_VERIFY"] = "1"
     with tempfile.TemporaryDirectory() as td:
         tmp = pathlib.Path(td)
+        # Exercise the actual depth calculation against the interval oracle;
+        # module-level output alone cannot expose every distinct block weight.
+        fixture = pathlib.Path(__file__).resolve().with_name("private_specialize_depths.c")
+        probe = tmp / "depths"
+        sp.run([host_cc, "-std=gnu11", "-O2", "-I", str(fixture.parents[2] / "include"),
+                str(fixture), "-o", str(probe)], check=True)
+        sp.run([str(probe)], check=True)
         src = tmp / "unit.c"
         caller = tmp / "caller.c"
         src.write_text(SOURCE)

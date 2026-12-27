@@ -483,26 +483,7 @@ static bool cir_spec_variant_matches(const CirSpecVariant *v,uint32_t mask,
   return true;
 }
 
-/* Estimate per-block loop nesting depth (0..3) from CFG backedges in CIR. */
-static void cir_spec_block_depths(const CirFn *f, uint8_t *depths) {
-  memset(depths, 0, f->len);
-  for (size_t b = 0; b < f->len; b++) {
-    const CirBlock *bb = &f->blocks[b];
-    if (!bb->len) continue;
-    const CirInst *term = &bb->inst[bb->len - 1u];
-    CirId targets[2] = {0, 0};
-    unsigned nt = 0;
-    if (term->op == CIR_JUMP) targets[nt++] = term->yes;
-    else if (term->op == CIR_BRANCH) { targets[nt++] = term->yes; targets[nt++] = term->no; }
-    for (unsigned ti = 0; ti < nt; ti++) {
-      if (targets[ti] >= 1u && (size_t)(targets[ti] - 1u) <= b) {
-        size_t hdr = (size_t)(targets[ti] - 1u);
-        for (size_t k = hdr; k <= b; k++)
-          if (depths[k] < 3u) depths[k]++;
-      }
-    }
-  }
-}
+#include "cir_spec_depths.h"
 
 /* Collect per-id constant map for a caller function. */
 static void cir_spec_scan_consts(const CirFn *f, uint8_t *is_c, uint64_t *cval,
