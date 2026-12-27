@@ -125,7 +125,9 @@ def recipes(app, cc, opt, jobs):
                  "NO_GETTEXT=YesPlease", "NO_TCLTK=YesPlease", "NO_PERL=YesPlease", "NO_PYTHON=YesPlease",
                  "NO_OPENSSL=YesPlease", "NO_ICONV=YesPlease", f"CC={cc}", f"CFLAGS={flag}", "all", "t/helper/test-tool", "GIT-BUILD-OPTIONS"]]
     if app == "valkey":
-        return [["make", f"-j{jobs}", "V=1", "MALLOC=libc", "BUILD_TLS=no", "USE_SYSTEMD=no",
+        # The top-level .DEFAULT rule invokes a separate recursive make for
+        # each target. Enter src once so both goals share one dependency DAG.
+        return [["make", "-C", "src", f"-j{jobs}", "V=1", "MALLOC=libc", "BUILD_TLS=no", "USE_SYSTEMD=no",
                  "BUILD_WITH_MODULES=no", f"CC={cc}", f"OPT={flag}", f"OPTIMIZATION={flag}", f"CFLAGS={flag}", "valkey-server", "valkey-benchmark"]]
     return [["./configure", "--without-ensurepip", "--disable-test-modules"], ["make", f"-j{jobs}", "all"]]
 
