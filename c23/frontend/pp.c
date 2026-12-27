@@ -3761,6 +3761,8 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   unsigned gnuc_major = options->gnuc_custom ? options->gnuc_version[0] : 3;
   unsigned gnuc_minor = options->gnuc_custom ? options->gnuc_version[1] : 0;
   unsigned gnuc_patch = options->gnuc_custom ? options->gnuc_version[2] : 0;
+  /* GNU-compatible headers and CPython concatenate this compiler identity. */
+  from_string(p, "__VERSION__ \"AIRcc 0.2\"");
   if (gnuc_major) {
     char buf[48];
     snprintf(buf, sizeof buf, "__GNUC__ %u", gnuc_major);

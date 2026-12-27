@@ -1268,6 +1268,17 @@ static_assert(0, "continues after bad auto declarations");
             for opt in ("-O0", "-O2"):
                 run(cc, "-std=gnu23", opt, fixture, "-o", name)
                 run(str(root / name))
+        # GCC accepts the static extension in ISO dialects unless pedantic
+        # errors are requested (CPython uses -std=c11 for its empty keys).
+        flex_gcc = str(Path(__file__).with_name("frontend") / "flexible_static_gcc.c")
+        for standard in ("c11", "c17", "c23"):
+            for opt in ("-O0", "-O2"):
+                run(cc, "-std=" + standard, opt, flex_gcc, "-o", "flexible-iso")
+                run(str(root / "flexible-iso"))
+            strict = sp.run([cc, "-std=" + standard, "-pedantic-errors",
+                             "-fsyntax-only", flex_gcc],
+                            cwd=root, env=env, capture_output=True, text=True)
+            assert strict.returncode and "initialization of a flexible array member is a GNU extension" in strict.stderr, strict
         fixture = str(Path(__file__).with_name("frontend") / "flexible_static.c")
         run(cc, "-std=gnu23", "-c", fixture, "-o", "flexible.o")
         symbols = run("readelf", "--wide", "--syms", "flexible.o", stdout=sp.PIPE)
@@ -1277,7 +1288,8 @@ static_assert(0, "continues after bad auto declarations");
                           "short_text": 18, "long_text": 34, "relocs": 24}.items():
             assert sizes.get(sym) == size, (sym, sizes)
         for standard, decl in (
-            ("c23", "struct S x = { .tail = {1} };"),
+            ("c11", "void f(void) { struct S x = { .tail = {1} }; }"),
+            ("c11", "struct W { struct S s; }; struct W x = { .s.tail = {1} };"),
             ("gnu23", "void f(void) { struct S x = { .tail = {1} }; }"),
             ("gnu23", "struct W { struct S s; }; struct W x = { .s.tail = {1} };"),
         ):
@@ -1739,12 +1751,42 @@ int main(void) {
         for code, diagnostic in (
             ("int f(void); int x[sizeof f];", "size or alignment of incomplete/non-object type"),
             ("int f(void); int (*p)(void) = f + 1;", "invalid pointer operands"),
-            ("void *f(void *p) { return p + 1; }", "invalid pointer operands"),
         ):
             (root / "non-object.c").write_text(code)
             bad = sp.run([cc, "-std=c23", "-fsyntax-only", "non-object.c"],
                          cwd=root, env=env, capture_output=True, text=True)
             assert bad.returncode and diagnostic in bad.stderr, bad
+        # HACL's SIMD hash code uses an array of vectors = {0U}.
+        (root / "vector-brace-elision.c").write_text(
+            "typedef unsigned V __attribute__((vector_size(16))); "
+            "static V zeroes[4] = {0U}; static V seq[3] = {1,2,3,4,5,6}; "
+            "static struct { V v; unsigned x; } s = {1,2,3,4,7}; "
+            "int main(void) { V x={8,9,10,11}; V local[3]={x,12,13,14,15}; "
+            "return zeroes[3][3] || seq[0][3]!=4 || seq[1][0]!=5 || seq[1][2] || seq[2][3] "
+            "|| s.v[3]!=4 || s.x!=7 || local[0][3]!=11 || local[1][3]!=15 || local[2][0]; }")
+        for standard in ("c11", "gnu23"):
+            for opt in ("-O0", "-O2"):
+                run(cc, "-std="+standard, "-msse2", opt, "vector-brace-elision.c", "-o", "vector-brace-elision")
+                run(str(root / "vector-brace-elision"))
+        # GCC treats void* arithmetic as byte arithmetic also in -std=c11,
+        # e.g. CPython's subtraction of performance-trampoline endpoints.
+        (root / "void-step.c").write_text(
+            "static char a[16]; int main(void) { void *p = a; void *q = a+7; "
+            "if (q-p != 7 || p+7 != q) return 1; ++p; --q; "
+            "return q-p != 5 || (q-3) != a+3; }")
+        for standard in ("c11", "c17", "c23"):
+            for opt in ("-O0", "-O2"):
+                run(cc, "-std="+standard, opt, "void-step.c", "-o", "void-step")
+                run(str(root / "void-step"))
+            for code in (
+                "void *f(void *p) { return p+1; }",
+                "long f(void *p, void *q) { return p-q; }",
+                "void *f(void *p) { return ++p; }",
+            ):
+                (root / "void-step-pedantic.c").write_text(code)
+                bad = sp.run([cc, "-std="+standard, "-pedantic-errors", "-fsyntax-only",
+                              "void-step-pedantic.c"], cwd=root, env=env, capture_output=True, text=True)
+                assert bad.returncode and "arithmetic on a void pointer is a GNU extension" in bad.stderr, bad
         fixture = str(Path(__file__).with_name("frontend") / "address_fold_static.c")
         for opt in ("-O0", "-O2"):
             run(cc, "-std=c23", opt, fixture, "-o", "address-fold")
@@ -1806,10 +1848,27 @@ int main(void) {
                 assert "<dispatch>:" in shape, shape
                 assert not any("lea" in line and "(%rbp)," in line and ",%rsp" not in line
                                for line in shape.splitlines()), shape
+        # GCC permits labels as values and indirect goto in -std=c11
+        # without pedantic errors; CPython uses a static opcode jump table.
+        (root / "computed-iso.c").write_text(
+            "static int dispatch(int i) { static void *const targets[] = { &&a, &&b }; "
+            "goto *targets[i]; a: return 17; b: return 29; } "
+            "int main(void) { return dispatch(0)!=17 || dispatch(1)!=29; }")
+        for standard in ("c11", "c17", "c23"):
+            for opt in ("-O0", "-O2"):
+                run(cc, "-std="+standard, opt, "computed-iso.c", "-o", "computed-iso")
+                run(str(root / "computed-iso"))
+            for code, diagnostic in (
+                ("void f(void) { (void)&&l; l:; }", "taking the address of a label is non-standard"),
+                ("void f(void *p) { goto *p; }", "ISO C forbids 'goto *expr;'"),
+            ):
+                (root / "computed-pedantic.c").write_text(code)
+                bad = sp.run([cc, "-std="+standard, "-pedantic-errors", "-fsyntax-only",
+                              "computed-pedantic.c"], cwd=root, env=env, capture_output=True, text=True)
+                assert bad.returncode and diagnostic in bad.stderr, bad
         computed_cir = run(cc, "--emit-cir", "-std=gnu23", "-o", "-", fixture, stdout=sp.PIPE)
         assert all(op in computed_cir.stdout for op in ("label_mark", "label_addr", "indirect_jump"))
         for standard, code, diagnostic in (
-            ("c23", "void f(void *p) { goto *p; }", "indirect goto requires GNU"),
             ("gnu23", "void f(void) { goto l; (void)({ l: 0; }); }", "enters a statement expression"),
             ("gnu23", "void f(void) { goto *&&l; (void)({ l: 0; }); }",
              "computed goto can enter a statement expression"),

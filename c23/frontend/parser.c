@@ -1859,7 +1859,7 @@ static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
   }
   if (p_accept(p,"goto")) {
     if (p_accept(p,"*")) {
-      if (!p->options || !p->options->gnu) fe_error(t.loc,"indirect goto requires GNU mode");
+      if (!p->options) fe_error(t.loc,"indirect goto requires GNU mode");
       p_pedantic(p,t.loc,"ISO C forbids 'goto *expr;'");
       s->kind=S_GOTO; s->expr=p_value(p_expr(p));
       if (s->expr->type->kind!=TY_PTR) fe_error(t.loc,"computed goto requires a pointer");

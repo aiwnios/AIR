@@ -2365,8 +2365,8 @@ static bool gnu_empty_stride(Parser *p,Type *base){
 static bool step_pointer(Parser *p,Type *t){
     if(!ptr(t))return false;
     Type *base=t->base;
-    return base->size||p_is_vm(base)||gnu_empty_stride(p,base)||(p->options&&p->options->gnu&&
-        (base->kind==TY_VOID||base->kind==TY_FN));
+    return base->size||p_is_vm(base)||gnu_empty_stride(p,base)||(p->options&&
+        (base->kind==TY_VOID||(p->options->gnu&&base->kind==TY_FN)));
 }
 static void complex_incdec_extension(Parser *p,SrcLoc at){
     const FeOptions *o=p->options;
@@ -2387,6 +2387,8 @@ static Expr *incdec(Parser *p,Expr *e,Tok t,bool pre){
             fe_error(t.loc,"native complex increment component width is not implemented");
         complex_incdec_extension(p,t.loc);
     }else if(!arith(e->type)&&!step_pointer(p,e->type))fe_error(t.loc,"invalid increment operand");
+    if(ptr(e->type)&&e->type->base->kind==TY_VOID)
+        p_pedantic(p,t.loc,"arithmetic on a void pointer is a GNU extension");
     return mk(fe_eq(t,"++")?(pre?X_PREINC:X_POSTINC):(pre?X_PREDEC:X_POSTDEC),e->type,t.loc,e,NULL);
 }
 static Expr *parameter_arg(Parser *p,Expr *x,const Var *param,Expr *callee,unsigned n){
@@ -2761,7 +2763,7 @@ static Expr *unary_inner(Parser *p){
         return complex_projection(z,fe_eq(t,"__imag")||fe_eq(t,"__imag__"),t.loc);
     }
     if(p_accept(p,"&&")){
-        if(!p->options||!p->options->gnu||!p->function)fe_error(t.loc,"label address requires GNU function scope");
+        if(!p->options||!p->function)fe_error(t.loc,"label address requires function scope");
         p_pedantic(p,t.loc,"taking the address of a label is non-standard");
         Tok label=p_next(p);if(label.kind!=T_IDENT)fe_error(label.loc,"expected label name");
         Expr *e=mk(X_LABEL_ADDR,fe_ptr(fe_basic(TY_VOID,0)),t.loc,NULL,NULL);
@@ -3076,7 +3078,10 @@ static Expr *binary(Parser *p,ExprKind k,SrcLoc at,Expr *a,Expr *b){
     bool eq=k==X_EQ||k==X_NE,cmp=eq||k==X_LT||k==X_GT||k==X_LE||k==X_GE;
     if(ptr(l)||ptr(r)||l->kind==TY_NULLPTR||r->kind==TY_NULLPTR){
         if(k==X_ADD&&!ptr(l)&&ptr(r))return binary(p,k,at,b,a);
-        if((k==X_ADD||k==X_SUB)&&step_pointer(p,l)&&fe_is_integer(r))return mk(k,l,at,a,promote(b));
+        if((k==X_ADD||k==X_SUB)&&step_pointer(p,l)&&fe_is_integer(r)){
+            if(l->base->kind==TY_VOID)p_pedantic(p,at,"arithmetic on a void pointer is a GNU extension");
+            return mk(k,l,at,a,promote(b));
+        }
         bool both=ptr(l)&&ptr(r);
         if(both&&pointer_space_conflict(l->base,r->base)&&!(eq&&(nullvalue(a)||nullvalue(b))))
             fe_error(at,"operation between pointers to disjoint address spaces requires an explicit cast");
@@ -3085,6 +3090,7 @@ static Expr *binary(Parser *p,ExprKind k,SrcLoc at,Expr *a,Expr *b){
         if(arrays&&(cmp||k==X_SUB)&&array_cv(l->base)!=array_cv(r->base))
             p_c11_compat(p,at,"pointers to arrays with different qualifiers before C23");
         if(k==X_SUB&&step_pointer(p,l)&&ptr(r)&&(compatible(l->base,r->base)||arrays)){
+            if(l->base->kind==TY_VOID)p_pedantic(p,at,"arithmetic on a void pointer is a GNU extension");
             /* Subtraction counts elements; unlike p+i, no quotient exists at zero stride. */
             if(!l->base->size&&!p_is_vm(l->base)&&(aggregate(l->base)||l->base->kind==TY_ARRAY))
                 fe_error(at,"subtraction of pointers to zero-sized objects");
@@ -3917,12 +3923,18 @@ static Field *next_init_field(Field *f,size_t *i){
     return f;
 }
 static void cursor_push(Cursor *c,Type *t,size_t i,Field *f){
+    /* Array/vector types use the fields/base union for an element type. */
+    if(t->kind==TY_ARRAY||t->kind==TY_VECTOR)f=NULL;
     f=next_init_field(f,&i);
     if(t->kind==TY_UNION)i=0;
     if(c->n==c->cap){c->cap=c->cap?2*c->cap:8;MemberPos *grown=realloc(c->data,c->cap*sizeof *grown);if(!grown)fe_error((SrcLoc){0},"out of memory");c->data=grown;}
     c->data[c->n++]=(MemberPos){.parent=t,.index=i,.field=f};
 }
 static Type *member_type(const Cursor *c,MemberPos m,SrcLoc at){
+    if(m.parent->kind==TY_VECTOR){
+        if(m.index>=m.parent->count)fe_error(at,"excess vector initializer lanes");
+        return m.parent->base;
+    }
     if(m.parent->kind==TY_ARRAY) {
         if(!m.parent->incomplete && m.index>=m.parent->count)fe_error(at,"excess array initializer");
         if(m.index>=UINT_MAX/(m.parent->base->size?m.parent->base->size:1))fe_error(at,"array initializer too large");
@@ -3940,7 +3952,7 @@ static void cursor_next(Cursor *c){
     while(c->n){
         MemberPos *m=&c->data[c->n-1];
         m->index++;
-        if(m->parent->kind==TY_ARRAY){
+        if(m->parent->kind==TY_ARRAY||m->parent->kind==TY_VECTOR){
             if(m->parent->incomplete||m->index<m->parent->count)return;
         }else if(m->parent->kind!=TY_UNION && m->field){
             m->field=next_init_field(m->field->next,&m->index);
@@ -4292,7 +4304,13 @@ static Expr *initializer(Parser *p,Type *t,bool flex_allowed,bool exact,bool sta
                     v=string_init(dst==c.flex_array?copy_type(dst):dst,v,exact);break;
                 }
                 if(aggregate(dst)&&compatible(dst,v->type))break;
-                if(!aggregate(dst)&&dst->kind!=TY_ARRAY){v=init_assignment(p,v,dst,exact,true);break;}
+                /* GCC permits brace elision into vector lanes when the
+                   containing array/record is initialized by scalars.
+                   A vector-valued expression still initializes a whole vector. */
+                if(dst->kind==TY_VECTOR&&v->type->kind==TY_VECTOR){
+                    v=init_assignment(p,v,dst,exact,true);break;
+                }
+                if(!aggregate(dst)&&dst->kind!=TY_ARRAY&&dst->kind!=TY_VECTOR){v=init_assignment(p,v,dst,exact,true);break;}
                 cursor_push(&c,dst,0,dst->fields);dst=member_type(&c,c.data[c.n-1],at.loc);
             }
         }
@@ -4350,6 +4368,10 @@ Expr *p_object_initializer(Parser *p,Var *v){
             return zero(t,at);
         }
     }
-    return initializer(p,v->type,p->options&&p->options->gnu&&!v->local&&!v->is_constexpr,
+    /* GCC permits this static-object extension even in -std=c11/c23
+       without -pedantic-errors. initializer() diagnoses actual tail
+       initialization through p_pedantic; automatic and constexpr objects
+       and nested flexible members remain ineligible. */
+    return initializer(p,v->type,p->options&&!v->local&&!v->is_constexpr,
                        v->is_constexpr,!v->local,false);
 }

@@ -98,6 +98,37 @@ SRC
 grep -q '^#define __GNUC__ 3$' "$tmp/def.macros"
 grep -q '^#define __GNUC_MINOR__ 0$' "$tmp/def.macros"
 grep -q '^#define __GNUC_PATCHLEVEL__ 0$' "$tmp/def.macros"
+grep -q '^#define __VERSION__ "AIRcc 0.2"$' "$tmp/def.macros"
+cat >"$tmp/vector-mode.c" <<'SRC'
+typedef float X __attribute__((__mode__(__V4SF__)));
+typedef float Y __attribute__((vector_size(16)));
+_Static_assert(sizeof(X)==16, "mode vector size");
+int main(void) {
+    X x={1,2,3,4}; Y y=x;
+    return y[0]!=1 || y[3]!=4;
+}
+SRC
+"$cc" -std=c11 -msse2 "$tmp/vector-mode.c" -o "$tmp/vector-mode"
+cat >"$tmp/cpuid.c" <<'SRC'
+#include <cpuid.h>
+#include <stdio.h>
+int main(void) {
+    unsigned a,b,c,d,sig; int ia,ib,ic,id;
+    unsigned top=__get_cpuid_max(0,&sig);
+    if (!top || !__get_cpuid(0,&a,&b,&c,&d) || a!=top || b!=sig) return 1;
+    __cpuid_count(0,0,ia,ib,ic,id);
+    if ((unsigned)ia!=a || (unsigned)ib!=b || (unsigned)ic!=c || (unsigned)id!=d) return 2;
+    if (__get_cpuid(0x7fffffffu,&a,&b,&c,&d)) return 3;
+    printf("%08x %08x %08x %08x\n",(unsigned)ia,(unsigned)ib,(unsigned)ic,(unsigned)id);
+    return 0;
+}
+SRC
+"$cc" -std=c11 -O2 "$tmp/cpuid.c" -o "$tmp/cpuid-air"
+gcc -std=c11 -O2 "$tmp/cpuid.c" -o "$tmp/cpuid-gcc"
+"$tmp/cpuid-air" > "$tmp/cpuid-air.txt"
+"$tmp/cpuid-gcc" > "$tmp/cpuid-gcc.txt"
+cmp "$tmp/cpuid-air.txt" "$tmp/cpuid-gcc.txt"
+"$tmp/vector-mode"
 
 "$cc" -std=c23 -dM -E -x c /dev/null >"$tmp/c23.macros"
 grep -q '^#define __GNUC__ 3$' "$tmp/c23.macros"

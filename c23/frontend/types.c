@@ -245,6 +245,8 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
         uint64_t n=16;if(p_accept(p,"(")){n=constant(p);p_expect(p,")");}expect_alignment(a,w,n);
       } else if(vendor && attr_name(w,"mode")) {
         p_expect(p,"(");a->mode=p_next(p);p_expect(p,")");
+        if(attr_name(a->mode,"V4SF")&&(!p->options||p->options->no_sse||p->options->no_sse2))
+          fe_error(w.loc,"mode V4SF requires native SSE vector support");
       } else if(vendor && attr_name(w,"vector_size")) {
         p_expect(p,"(");uint64_t size=constant(p);p_expect(p,")");
         if((size!=8&&size!=16&&size!=32&&size!=64)||!p->options||
@@ -435,7 +437,15 @@ static Type *apply_attrs(Type *t,Attrs a) {
     } else t=fe_function_effects(t,a.gnu_effects);
   }
   if(a.call_abi.text)t=apply_call_abi(t,a.call_abi);
-  if(a.mode.text) {
+  if(a.mode.text&&attr_name(a.mode,"V4SF")) {
+    /* glibc's link.h uses the legacy GCC vector mode for GCC < 4.
+       It is exactly four binary32 lanes, not a scalar mode. */
+    Type *lane=t->kind==TY_VECTOR?t->base:t;
+    if(lane->kind!=TY_FLOAT||lane->bits!=32||lane->float_family||
+       (t->kind==TY_VECTOR&&t->size!=16))
+      fe_error(a.mode.loc,"mode V4SF requires a float type");
+    t=apply_vector(t,a.mode,16);
+  } else if(a.mode.text) {
     unsigned bits=attr_name(a.mode,"QI")?8:attr_name(a.mode,"HI")?16:attr_name(a.mode,"SI")?32:
         attr_name(a.mode,"DI")||attr_name(a.mode,"word")||attr_name(a.mode,"pointer")?64:attr_name(a.mode,"TI")?128:0;
     unsigned fbits=attr_name(a.mode,"SF")||attr_name(a.mode,"SC")?32:
