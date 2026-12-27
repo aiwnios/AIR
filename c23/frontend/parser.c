@@ -2005,7 +2005,7 @@ static void link_aliases(Parser *p) {
     if(va->section&&(!ta||!ta->section||
                           strcmp(va->section,ta->section)))
       fe_error(va->loc,"alias '%s' must use the same section as its target",v->name);
-    if(v->kind==V_FUNCTION&&(v->type->ms_abi||target->type->ms_abi)&&
+    if(v->kind==V_FUNCTION&&(v->type->ms_abi||target->type->ms_abi||v->type->preserve_none||target->type->preserve_none)&&
        (!v->type->prototype||!target->type->prototype||
         !fe_types_compatible(v->type,target->type,true)))
       fe_error(va->loc,"ms_abi alias '%s' requires the same calling convention and prototype as its target",v->name);

@@ -99,7 +99,10 @@ static const char *linkname(const Var *v){const char *an=fe_var_asm_name(v);retu
 /* Treat this definition and its call sites as opaque to each other. AIR
    does not clone/merge functions; the body-sensitive alternatives and
    private call-site facts below are the native IPA that needs a barrier. */
-static bool cnoipa(const Var *v){const FeAttrs *a=fe_var_attrs(v);return (a&&a->noipa)||(v->rare&&v->rare->has_musttail);}
+static bool csource_noipa(const Var *v){const FeAttrs *a=fe_var_attrs(v);return a&&a->noipa;}
+static bool ctail_boundary(const Var *v){return (v->rare&&v->rare->has_musttail)||
+  (v->kind==V_FUNCTION&&v->type->preserve_none);}
+static bool cnoipa(const Var *v){return csource_noipa(v)||ctail_boundary(v);}
 static CV ci(CL *c,CirInst i){
   if(c->ended)fe_error(i.loc,"internal: instruction after C IR terminator");
   return cir_push(c->f,c->block,i);
@@ -647,13 +650,14 @@ static CV ccall(CL *c,const Expr *e){
              (missing&FE_X64_AES)?"aes":(missing&FE_X64_PCLMUL)?"pclmul":
              (missing&FE_X64_CRC32)?"crc32":(missing&FE_X64_BMI)?"bmi":(missing&FE_X64_FMA)?"fma":"bmi2");
   CInlinePlan inl;
-  if(!missing&&!vector_mismatch&&(cinline_plan(e,&inl)||cinline_native_plan(c,e,direct,callback,&inl)||
+  if(!ft->preserve_none&&!missing&&!vector_mismatch&&(cinline_plan(e,&inl)||cinline_native_plan(c,e,direct,callback,&inl)||
      ((c->m->inline_small||(c->m->kernel_image&&c->m->prune_orphan_statics&&c->f->section))&&
       cinline_forward_plan(e,&inl,c->m->inline_small))))return cinline_lower(c,e,&inl);
   CirInst i={.op=CIR_CALL,.type=cir_type(e->type),.loc=e->loc};
   if(ft->vararg||!ft->prototype)i.call_flags|=CIR_CALL_VARIADIC;
   if(c->m->llvm_source_name&&!ft->prototype)i.call_flags|=CIR_CALL_NO_PROTOTYPE;
   if(ft->ms_abi)i.call_flags|=CIR_CALL_MS_ABI;
+  if(ft->preserve_none)i.call_flags|=CIR_CALL_PRESERVE_NONE;
   const Var *lexical_owner=NULL;
   size_t nfixed=0;
   if(cir_variadic(&i) && ft->prototype)
@@ -1603,13 +1607,19 @@ void fe_lower_cir(CirModule *m,Var *globals){
     }
     c.f->loc=v->loc;
     c.f->ms_abi=ft->ms_abi;
+    c.f->preserve_none=ft->preserve_none;
     c.f->section=va?va->section:NULL;
     c.f->source_heat=va?va->heat:FE_HEAT_NONE;
     c.f->retain=va&&va->retain;
     /* Keep debug-visible ordinary functions unless optimized and the source
        actually referenced them. A prior caller may disappear after folding. */
-    c.f->noipa=cnoipa(v);
-    c.f->noinline=va&&va->noinline;
+    /* A mandatory handler cannot be inlined into a caller whose own return
+       continuation differs. It may still inline its private callees and
+       optimize its own locals: the guaranteed outgoing instruction carries
+       its own marker through CIR and native emission. */
+    c.f->has_musttail=v->rare&&v->rare->has_musttail;
+    c.f->noipa=csource_noipa(v);
+    c.f->noinline=(va&&va->noinline)||ctail_boundary(v);
     const char *van=fe_var_asm_name(v);
     c.f->private_unplaced=v->internal&&!van&&!la&&!c.f->noipa&&
       !(va&&(va->used||va->retain||va->weak||va->section||va->alias));

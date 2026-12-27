@@ -201,7 +201,6 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
         scope=w;vendor=attr_name(w,"gnu");foreign=!vendor;w=p_next(p);
         if(w.kind!=T_IDENT)fe_error(w.loc,"expected attribute identifier after '::'");
       }
-      if(vendor&&attr_name(w,"preserve_none"))fe_error(w.loc,"preserve_none is not implemented for this target");
       if((vendor||(scope.text&&attr_name(scope,"clang")))&&attr_name(w,"musttail"))
         fe_error(w.loc,"musttail must be a standalone attribute immediately before return");
       FeAttrKind standard=bracket&&!vendor&&!foreign?fe_standard_attr(w):ATTR_NONE;
@@ -236,10 +235,13 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
       else if(vendor && attr_name(w,"address_space"))
         fe_error(w.loc,"address_space attribute is unsupported; use __seg_fs or __seg_gs for x86 named address spaces");
       else if(vendor && attr_name(w,"transparent_union"))a->transparent=w;
-      else if(vendor && (attr_name(w,"ms_abi")||attr_name(w,"sysv_abi"))){
+      else if(vendor && (attr_name(w,"ms_abi")||attr_name(w,"sysv_abi")||attr_name(w,"preserve_none"))){
         if(p_accept(p,"("))
           fe_error(w.loc,"'%s' calling convention attribute does not take arguments",w.text);
-        if(a->call_abi.text&&attr_name(a->call_abi,"ms_abi")!=attr_name(w,"ms_abi"))
+        if(attr_name(w,"preserve_none")&&(!p->options||!p->options->native_musttail))
+          fe_error(w.loc,"preserve_none requires the native x86-64 SysV scalar ABI");
+        if(a->call_abi.text&&(attr_name(a->call_abi,"ms_abi")!=attr_name(w,"ms_abi")||
+                             attr_name(a->call_abi,"preserve_none")!=attr_name(w,"preserve_none")))
           fe_error(w.loc,"conflicting ms_abi and sysv_abi attributes");
         a->call_abi=w;
       }
@@ -384,14 +386,24 @@ static void mark_transparent(Type *t,Tok attr) {
 static Type *apply_call_abi(Type *t,Tok at) {
   if(t->kind!=TY_FN&&t->kind!=TY_PTR&&t->kind!=TY_ARRAY)
     fe_error(at.loc,"%s requires a function type",at.text);
-  bool ms=attr_name(at,"ms_abi");
+  bool ms=attr_name(at,"ms_abi"),pn=attr_name(at,"preserve_none");
+  if(pn&&t->kind==TY_FN){
+    if(!t->prototype||t->vararg||t->old_style||
+       (t->base->kind!=TY_VOID&&t->base->kind!=TY_PTR&&
+        !(t->base->kind==TY_INT&&t->base->bits<=64)))
+      fe_error(at.loc,"preserve_none requires a fixed prototype with integer, pointer or void result");
+    unsigned n=0;
+    for(const Var *v=t->params;v;v=v->next)
+      if(++n>6||(v->type->kind!=TY_PTR&&!(v->type->kind==TY_INT&&v->type->bits<=64)))
+        fe_error(at.loc,"preserve_none supports up to six integer or pointer arguments");
+  }
   if(t->kind==TY_FN&&t->explicit_x64_abi){
-    if(t->ms_abi!=ms)
+    if(t->ms_abi!=ms||t->preserve_none!=pn)
       fe_error(at.loc,"conflicting ms_abi and sysv_abi attributes");
     return t;
   }
   Type *r=fe_alloc(sizeof(*r));*r=*t;
-  if(r->kind==TY_FN){r->ms_abi=ms;r->explicit_x64_abi=true;}
+  if(r->kind==TY_FN){r->ms_abi=ms;r->preserve_none=pn;r->explicit_x64_abi=true;}
   else r->base=apply_call_abi(r->base,at);
   return r;
 }
@@ -1746,7 +1758,7 @@ static bool compare_types(Type *a,Type *b,bool skipq,bool strict,bool anon,Compa
     /* fall through */
   case TY_PTR:return compare_types(a->base,b->base,false,strict,false,stack);
   case TY_FN:{
-    if(a->ms_abi!=b->ms_abi)return false;
+    if(a->ms_abi!=b->ms_abi||a->preserve_none!=b->preserve_none)return false;
     if(!compare_types(a->base,b->base,false,strict,false,stack))return false;
     if(!a->prototype||!b->prototype){
       if(strict && a->prototype!=b->prototype)return false;

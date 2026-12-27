@@ -61,11 +61,24 @@ a supported annotated edge remains a jump at `-O0` and under
 `-fno-optimize-sibling-calls`. Unsupported edges produce a diagnostic
 instead of an ordinary call and return.
 
-The initial source-AOT implementation requires matching nonvariadic prototypes,
+The source-AOT implementation requires matching calling conventions and nonvariadic prototypes,
 at most six integer/pointer parameters, and a void, integer, or pointer result.
-Both direct and function-pointer targets work. Other targets, other calling
-conventions, unwinding instrumentation, dynamic or escaped frames, pending
+Both direct and function-pointer targets work. Other targets, unimplemented calling
+conventions, unwinding instrumentation, dynamic or inspected frames, pending
 cleanups, and aggregate/floating signatures are not covered. The caller's
 automatic objects do not outlive the transfer. The frame check is conservative:
-storing a frame-derived pointer or passing it as a scalar argument can reject
-the whole function even if a particular helper would not retain it.
+exporting a frame-derived pointer can reject the function. Earlier ordinary calls may
+use addresses of locals as out-parameters while the caller frame is still alive.
+
+
+`__attribute__((preserve_none))` is a distinct, typed AMD64 calling
+convention. AIR accepts the shared GCC/Clang subset: zero through six
+integer/pointer arguments in R12, R13, R14, R15, RDI, RSI order and an
+integer/pointer result in RAX, or void. The convention belongs to the function
+type, including function pointers. The caller cannot rely on the usual SysV
+nonvolatile integer registers surviving a foreign preserve_none implementation.
+A normal SysV-to-preserve_none call therefore preserves those registers; a
+same-convention mandatory transfer does not create another return address.
+Seven-argument, floating/aggregate and variadic prototypes are rejected, not
+silently treated as SysV. GCC and Clang assign argument seven differently;
+do not infer full interoperability from the supported subset.

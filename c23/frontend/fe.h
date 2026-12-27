@@ -424,6 +424,7 @@ struct Type {
   prototype_vla_star : 1, /* [*] occurs in this function's own parameter scope */
   explicit_int_sign : 1, /* signed keyword provenance, inherited by typedefs only */
   transparent_union : 1, /* GNU: fixed parameter ABI is the first member. */
+  preserve_none : 1, /* TY_FN: AMD64 six integer-register preserve_none convention */
   ms_abi : 1, /* TY_FN: Win64/MS calling convention */
   explicit_x64_abi : 1, /* TY_FN: ABI attribute was explicitly written on declarator */
   old_style : 1, /* function definition uses default-promoted legacy ABI */

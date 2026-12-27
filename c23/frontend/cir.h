@@ -92,6 +92,7 @@ enum {
   CIR_CALL_MS_ABI         = 4,
   CIR_CALL_PRIVATE_DIRECT = 8,
   CIR_CALL_LTO_CANDIDATE  = 16,
+  CIR_CALL_PRESERVE_NONE  = 128, /* typed six-GPR AMD64 edge */
   CIR_CALL_MUSTTAIL       = 64, /* required native transfer, not a heuristic */
   CIR_CALL_NO_PROTOTYPE   = 32, /* LLVM validation: not a C23 (...) prototype */
 };
@@ -201,8 +202,8 @@ typedef struct {
   CirId next_id;
   unsigned alignment;
   uint16_t lto_sig;
-  bool internal, variadic, weak, has_alloca, ms_abi, gnu_setjmp;
-  bool retain, maybe_unused_private, private_unplaced, noipa, noinline;
+  bool internal, variadic, weak, has_alloca, ms_abi, preserve_none, gnu_setjmp;
+  bool retain, maybe_unused_private, private_unplaced, noipa, noinline, has_musttail;
   uint32_t x64_vector_on, x64_vector_off; /* source-only per-function ISA delta */
   unsigned char x64_isa;
   /* Set only on this source definition. No type/ABI or CIR wire meaning. */

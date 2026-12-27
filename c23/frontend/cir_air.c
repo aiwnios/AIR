@@ -1529,6 +1529,11 @@ static unsigned lower(Fn *s,const CirInst *i) {
       }
       out=x;
     }
+    if(i->call_flags&CIR_CALL_PRESERVE_NONE){
+      if(s->target!=CIR_TARGET_X86_64||s->llvm_module||s->f.ncalls!=llvm_before+1)
+        fe_error(i->loc,"preserve_none requires a native SysV call");
+      s->f.calls[llvm_before].x64_preserve_none=s->src->preserve_none?2:1;
+    }
     if(i->call_flags&CIR_CALL_MUSTTAIL){
       if(s->target!=CIR_TARGET_X86_64||s->llvm_module||s->f.ncalls!=llvm_before+1)
         fe_error(i->loc,"musttail cannot lower this call to native SysV");
@@ -2683,6 +2688,16 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
   quoted(out,c->name);fputc('\n',out);
   cir_emit_symbol_visibility(out,s->module,c->name);
   fputs("\t.type ",out);quoted(out,c->name);fputs(",@function\n",out);quoted(out,c->name);fputs(":\n",out);
+  /* The first six integer/pointer parameters use r12-r15,rdi,rsi in
+   * both GCC and Clang. Leave stack and return address untouched, and
+   * only move parameters declared by this fixed prototype. The native
+   * body can now use its usual SysV register allocator. */
+  if(c->preserve_none){
+    static const char *move[]={"mov %r12,%rdi","mov %r13,%rsi","mov %r14,%rdx","mov %r15,%rcx"};
+    if(c->nparams>4)fputs("\tmov %rdi,%r8\n",out);
+    if(c->nparams>5)fputs("\tmov %rsi,%r9\n",out);
+    for(size_t n=0;n<c->nparams&&n<4;++n)fprintf(out,"\t%s\n",move[n]);
+  }
   if(c->ms_abi){
     emit_ms_entry(out,c,serial,s->f.x64_cfi!=NULL,!s->f.x64_no_sse);
     fputs("\t.size ",out);quoted(out,c->name);fputs(",.-",out);quoted(out,c->name);fputc('\n',out);
@@ -2816,44 +2831,86 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
  * proves no local address escapes and rejects stack arguments and asm. */
 /* Prove frame lifetime before backend variable/SSA homes disguise compiler
  * private addresses as cross-block escapes. Reading a scalar local does
- * not export its address. Reject a stored frame-derived value or one
- * crossing a call boundary; normal loads/stores through it are fine.
+ * not export its address. Reject a published frame-derived value or one
+ * crossing the mandatory transfer; earlier ordinary calls run while the
+ * current frame is still alive and may use out-parameters normally.
  * By-value aggregate call operands name their private copy, not an
  * escaping C pointer. No iteration limit may turn an unknown into safe. */
+/* Track sets of private object roots rather than conflating two distinct
+ * stack objects with an escaping pointer. In particular copying a struct
+ * through a conditional choice of two private temporaries copies their
+ * contents, not either temporary's address. */
+static bool c23_tail_union(uint64_t *to,const uint64_t *from,size_t nw){
+  bool changed=false;for(size_t w=0;w<nw;w++){uint64_t v=to[w]|from[w];changed|=v!=to[w];to[w]=v;}
+  return changed;
+}
+static bool c23_tail_any(const uint64_t *v,size_t nw){
+  for(size_t w=0;w<nw;w++)if(v[w])return true;
+  return false;
+}
+static bool c23_tail_cells(uint64_t *cells,const uint64_t *addr,uint64_t *v,size_t nw,bool write){
+  bool changed=false;
+  for(size_t w=0;w<nw;w++)for(uint64_t bits=addr[w];bits;bits&=bits-1){
+    size_t r=w*64u+(unsigned)__builtin_ctzll(bits);
+    uint64_t *cell=cells+r*nw;
+    changed|=write?c23_tail_union(cell,v,nw):c23_tail_union(v,cell,nw);
+  }
+  return changed;
+}
 static void c23_require_tail_frame(const CirFn *src){
-  uint8_t *local=fe_alloc(src->next_id);
-  bool changed;
+  size_t nloc=0;
+  for(size_t b=0;b<src->len;b++)for(size_t n=0;n<src->blocks[b].len;n++){
+    const CirInst *i=&src->blocks[b].inst[n];
+    if(cir_returns_twice(i)||i->op==CIR_GNU_SETJMP||i->op==CIR_STACK_SAVE||
+       i->op==CIR_ALLOCA||i->op==CIR_VLA_ALLOC||i->op==CIR_FRAME_ADDRESS||i->op==CIR_RETURN_ADDRESS)
+      fe_error(i->loc,"musttail cannot discard dynamic or inspected frame state");
+    nloc+=i->op==CIR_LOCAL;
+  }
+  if(!nloc)return;
+  size_t nw=(nloc+63)/64;
+  if((size_t)src->next_id+nloc+1>(16u<<20)/sizeof(uint64_t)/nw)
+    fe_error(src->loc,"musttail frame proof exceeds its working-set limit");
+  uint64_t *value=fe_alloc(((size_t)src->next_id+nloc+1)*nw*sizeof *value);
+  uint64_t *cells=value+(size_t)src->next_id*nw,*tmp=cells+nloc*nw;
+  nloc=0;
+  for(size_t b=0;b<src->len;b++)for(size_t n=0;n<src->blocks[b].len;n++){
+    const CirInst *i=&src->blocks[b].inst[n];
+    if(i->op==CIR_LOCAL){value[(size_t)i->id*nw+nloc/64]|=UINT64_C(1)<<(nloc%64);++nloc;}
+  }
+  bool changed;unsigned passes=0;
   do{
     changed=false;
+    if(++passes>512)fe_error(src->loc,"musttail frame proof did not converge within its budget");
     for(size_t b=0;b<src->len;b++)for(size_t n=0;n<src->blocks[b].len;n++){
       const CirInst *i=&src->blocks[b].inst[n];
-      if(cir_returns_twice(i)||i->op==CIR_GNU_SETJMP||i->op==CIR_STACK_SAVE||
-         i->op==CIR_ALLOCA||i->op==CIR_VLA_ALLOC||i->op==CIR_FRAME_ADDRESS||
-         i->op==CIR_RETURN_ADDRESS)
-        fe_error(i->loc,"musttail cannot discard dynamic or inspected frame state");
-      if(!i->id||local[i->id])continue;
-      bool dep=i->op==CIR_LOCAL;
-      if(i->op!=CIR_LOAD&&i->op!=CIR_CALL&&i->op!=CIR_PARAM&&i->op!=CIR_SYMBOL&&
-         i->op!=CIR_TLS_ADDR&&i->op!=CIR_LABEL_ADDR&&i->op!=CIR_CONST&&
-         i->op!=CIR_FCONST&&i->op!=CIR_EQ&&i->op!=CIR_NE&&i->op!=CIR_LT&&
-         i->op!=CIR_LE&&i->op!=CIR_GT&&i->op!=CIR_GE){
-        dep|=(i->a&&local[i->a])||(i->b&&local[i->b]);
+      uint64_t *a=value+(size_t)i->a*nw,*bv=value+(size_t)i->b*nw,*out=value+(size_t)i->id*nw;
+      switch(i->op){
+      case CIR_STORE:changed|=c23_tail_cells(cells,a,bv,nw,true);break;
+      case CIR_COPY:memset(tmp,0,nw*sizeof *tmp);c23_tail_cells(cells,bv,tmp,nw,false);
+        changed|=c23_tail_cells(cells,a,tmp,nw,true);break;
+      case CIR_LOAD:changed|=c23_tail_cells(cells,a,out,nw,false);break;
+      case CIR_LOCAL:case CIR_CALL:case CIR_PARAM:case CIR_SYMBOL:case CIR_TLS_ADDR:case CIR_LABEL_ADDR:
+      case CIR_CONST:case CIR_FCONST:case CIR_EQ:case CIR_NE:case CIR_LT:case CIR_LE:
+      case CIR_GT:case CIR_GE:break;
+      default:if(i->id){changed|=c23_tail_union(out,a,nw);changed|=c23_tail_union(out,bv,nw);}break;
       }
-      if(dep){local[i->id]=1;changed=true;}
     }
   }while(changed);
   for(size_t b=0;b<src->len;b++)for(size_t n=0;n<src->blocks[b].len;n++){
     const CirInst *i=&src->blocks[b].inst[n];
-    if(i->op==CIR_STORE&&i->b&&local[i->b])
-      fe_error(i->loc,"musttail cannot discard a frame whose address is stored");
-    if(i->op==CIR_CALL){
-      const CirId *args=cir_args(i);const CirType *at=cir_arg_types(i);
-      if(i->a&&local[i->a])fe_error(i->loc,"musttail cannot use a frame-derived call target");
-      for(size_t j=0;j<cir_nargs(i);j++)if(local[args[j]]&&(!at||at[j].kind!=CIR_AGG))
-        fe_error(i->loc,"musttail cannot discard a local address passed to a call");
+    uint64_t *a=value+(size_t)i->a*nw,*bv=value+(size_t)i->b*nw;
+    if((i->op==CIR_STORE||i->op==CIR_COPY)&&!c23_tail_any(a,nw)){
+      if(i->op==CIR_COPY){memset(tmp,0,nw*sizeof *tmp);c23_tail_cells(cells,bv,tmp,nw,false);bv=tmp;}
+      if(c23_tail_any(bv,nw))fe_error(i->loc,"musttail cannot discard a frame whose address escapes private storage");
+    }
+    if(i->op==CIR_CALL&&(i->call_flags&CIR_CALL_MUSTTAIL)){
+      const CirId *args=cir_args(i);
+      if(c23_tail_any(a,nw))fe_error(i->loc,"musttail cannot use a frame-derived call target");
+      for(size_t j=0;j<cir_nargs(i);j++)if(c23_tail_any(value+(size_t)args[j]*nw,nw))
+        fe_error(i->loc,"musttail cannot pass a local address to its tail callee");
     }
   }
-  free(local);
+  free(value);
 }
 static void c23_require_tail_calls(Fn *s){
   AirFunction *f=&s->f;
@@ -4122,7 +4179,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(s.src->ms_abi&&s.f.x64_no_sse)require_ms_entry_gpr_lowering(&s);
     /* Keep unwind-bearing functions as ordinary calls until the combined
        tail-edge and unwind transitions have an independent runtime oracle. */
-    if(s.src->noipa)c23_require_tail_calls(&s);
+    if(s.src->has_musttail)c23_require_tail_calls(&s);
     if(options&&options->sibling_calls&&!options->async_unwind&&!s.src->ms_abi&&
        (s.target==CIR_TARGET_X86_64||
         ((s.target==CIR_TARGET_AARCH64||s.target==CIR_TARGET_RV64)&&
@@ -4462,7 +4519,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(ipra_active&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&s.f.ncalls){
       for(unsigned ci=0;ci<s.f.ncalls;ci++){
         AirCall *c=&s.f.calls[ci];
-        if(!c->is_short||c->x64_tls_gd||c->x64_ms_abi||c->is_vararg||
+        if(!c->is_short||c->x64_tls_gd||c->x64_ms_abi||c->x64_preserve_none||c->is_vararg||
            c->short_data_idx<0||(unsigned)c->short_data_idx>=s.symbols->len)
           continue;
         const char *cname=s.symbols->data[c->short_data_idx].name;

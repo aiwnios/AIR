@@ -42,6 +42,10 @@ extern int consume_int(int);
 int small(int n){ [[clang::musttail]] return consume_int(n); }
 extern void consume_void(int);
 void discard(int n){ __attribute__((musttail)) return consume_void(n); }
+extern void set_int(int *);
+int from_out(int n){set_int(&n);__attribute__((musttail)) return consume_int(n);}
+typedef struct {int n;} Local;
+int from_private_choice(int n){Local a={3},b={5};Local *p=n?&a:&b;Local copy=*p; __attribute__((musttail)) return consume_int(copy.n);}
 extern long zero(void);
 long none(void){ __attribute__((__musttail__)) return zero(); }
 """
@@ -54,6 +58,8 @@ extern U dispatch(Row *,U,U,U,U,U),direct(Row *,U,U,U,U,U);
 static int observed;
 void consume_void(int x){observed=x;}
 extern void discard(int);
+void set_int(int *p){*p=17;}
+extern int from_out(int),from_private_choice(int);
 extern int small(int);
 extern long none(void);
 int consume_int(int x){return x ^ (int)0xfedcba98u;}
@@ -66,7 +72,7 @@ int main(void){
  if(dispatch(r,n,123,456,789,13)!=a+b+c+d)return 2;
  if(direct(r,15,21,3,44,55)!=other(r,15,3,3,55,21))return 3;
  discard(123);
- return observed!=123||small(-1234567)!=consume_int(-1234567)||none()!=zero();
+ return from_private_choice(1)!=consume_int(3)||from_private_choice(0)!=consume_int(5)||from_out(0)!=consume_int(17)||observed!=123||small(-1234567)!=consume_int(-1234567)||none()!=zero();
 }
 """
 negatives=[
@@ -76,6 +82,8 @@ negatives=[
  "long g(long,...);long f(long x){__attribute__((musttail)) return g(x);}",
  "float g(float);float f(float x){__attribute__((musttail)) return g(x);}",
  "extern long g(long*);long f(long *p){long t=*p;__attribute__((musttail)) return g(&t);}",
+ "extern long g(long*);long f(long *p){long t=*p;long *alias=&t;__attribute__((musttail)) return g(alias);}",
+ "long *escaped;long g(long);long f(long v){escaped=&v;__attribute__((musttail)) return g(v);}",
  "long g(long,long,long,long,long,long,long);long f(long a,long b,long c,long d,long e,long f,long h){__attribute__((musttail)) return g(a,b,c,d,e,f,h);}",
  "long __attribute__((musttail)) f(long a){return a;}",
  "long f(long a){__attribute__((musttail)) if(a)return a;return 0;}",

@@ -9412,8 +9412,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (ni_t > x64_abi.n_arg_gprs || nf_t > x64_abi.n_arg_xmms) is_tail = 0;
 #endif
         }
+        /* Legacy SysV callers promise to preserve registers which this
+         * foreign convention can destroy; they must regain control. */
+        if(c->x64_preserve_none==1)is_tail=0;
+        if(c->x64_preserve_none&&(AIR_X64_WIN64||f->npins||L->classic_pop||c->nargs>6||
+           c->is_vararg||c->sysv_ret_abi||c->ret_f64))return 0;
         if (c->musttail && !is_tail) return 0; /* Never silently degrade the guarantee. */
-        if (!is_tail && x64_parallel_call_ok(f, L, c)) {
+        if (!is_tail && !c->x64_preserve_none && x64_parallel_call_ok(f, L, c)) {
           if (!x64_parallel_call(s, f, a, L, v, c, off)) return 0;
           if (scalar_result_used && !x64_call_result_feeds_ext(f, a, b, i)) {
             if (c->ret_f64) x64_store_result_xmm(s, a, L, i, x64_ret_xmm(L, 0));
@@ -9737,8 +9742,20 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             x64_imm(s, 0 /* rax */, (uint64_t)(nxmm_a & 0xff));
           }
         }
+        if(c->x64_preserve_none){
+          if(!c->is_short&&(use_mem_callee||(callee_reg!=11&&callee_reg!=10&&callee_reg!=0)))return 0;
+          if(is_tail)x64_emit_epilogue_body(s,f,L);
+          else{
+            /* Even number of pushes: preserve 16-byte call alignment; rbp
+             * and the five SysV nonvolatile GPRs survive a foreign call. */
+            static const unsigned saved[6]={3,5,12,13,14,15};
+            for(unsigned j=0;j<6;++j)x64_push(s,saved[j]);
+          }
+          static const unsigned incoming[6]={7,6,2,1,8,9},outgoing[6]={12,13,14,15,7,6};
+          for(unsigned j=0;j<c->nargs;++j)x64_mov(s,outgoing[j],incoming[j]);
+        }
         if (is_tail) {
-          x64_emit_epilogue_body(s, f, L);
+          if(!c->x64_preserve_none)x64_emit_epilogue_body(s, f, L);
           if (!c->is_short) {
             x64_jmp_reg(s, callee_reg);
           } else {
@@ -9757,6 +9774,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (!x64_record_blob_ref(off, site, c->short_data_idx, 0, 2)) {
             return 0;
           }
+        }
+        if(c->x64_preserve_none){
+          static const unsigned restore[6]={15,14,13,12,5,3};
+          for(unsigned j=0;j<6;++j)x64_pop(s,restore[j]);
         }
 #endif
         unsigned x87_count=air_x87_result_slots(c->sysv_ret_abi);

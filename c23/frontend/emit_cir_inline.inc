@@ -629,7 +629,7 @@ static bool cinline_dispatch_plan(CL *c,CInlinePlan *p,const Stmt *s,unsigned *l
 static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callback,CInlinePlan *p){
   const FeAttrs *fa=fn?fe_var_attrs(fn):NULL;
   if(!fn||!fn->internal||!fn->body||fn==c->fn||fe_var_lexical_owner(fn)||fn->has_nested||
-     fe_var_asm_name(fn)||fe_var_link_alias(fn)||fe_var_capture_count(fn)||cnoipa(fn)||cnoipa(c->fn)||
+     fe_var_asm_name(fn)||fe_var_link_alias(fn)||fe_var_capture_count(fn)||cnoipa(fn)||csource_noipa(c->fn)||
      (fa&&(fa->noinline||fa->returns_twice||fa->weak||
                   fa->section||fa->alias)))return false;
   /* Exact callback proof is unchanged. Honor original always_inline on

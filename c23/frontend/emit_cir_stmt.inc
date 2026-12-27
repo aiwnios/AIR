@@ -600,6 +600,8 @@ static void cstmt(CL *c,const Stmt *s){
         while(target->kind==X_ADDR)target=target->a;
         const Var *v=target->kind==X_VAR&&target->var->kind==V_FUNCTION?target->var:NULL;
         CirInst i={.op=CIR_CALL,.type=cir_type(e->type),.loc=s->loc,.call_flags=CIR_CALL_MUSTTAIL};
+        Type *ft=e->a->type;if(ft->kind==TY_PTR)ft=ft->base;
+        if(ft->preserve_none)i.call_flags|=CIR_CALL_PRESERVE_NONE;
         if(v){
           const FeAttrs *a=fe_var_attrs(v);
           if(fe_var_lexical_owner(v)||(a&&a->returns_twice)||cir_setjmp_symbol_arity(linkname(v)))
