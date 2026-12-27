@@ -448,7 +448,7 @@ static bool cir_sroa_duplicate_zeros(CirFn *fn, const CirSroaCand *cands,
   return changed;
 }
 
-static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
+static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,bool snapshot,
                               unsigned *locals_split_out,
                               unsigned *slices_created_out, bool *retry) {
   if (!fn || !fn->len || fn->ms_abi || fn->gnu_setjmp || fn->variadic ||
@@ -456,20 +456,32 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
     return false;
   bool float_copy_out = true;
   unsigned vector_width = 0;
-  /* Never touch functions with inline asm or indirect jumps. */
-  for (size_t b = 0; b < fn->len; b++) {
-    const CirBlock *bb = &fn->blocks[b];
-    for (size_t k = 0; k < bb->len; k++) {
-      CirOp op = bb->inst[k].op;
-      if (op == CIR_VECTOR_LANE && bb->inst[k].type.size > vector_width)
-        vector_width = bb->inst[k].type.size;
-      if (op == CIR_FRAME_ADDRESS || op == CIR_RETURN_ADDRESS ||
-          cir_returns_twice(&bb->inst[k]))
-        float_copy_out = copy_out = snapshot = false;
-      if (op == CIR_ASM || op == CIR_INDIRECT_JUMP || op == CIR_LABEL_ADDR ||
-          op == CIR_ALLOCA || op == CIR_VLA_ALLOC || op == CIR_GNU_SETJMP)
-        return false;
+  /* True indirect entries do not change the identity of disjoint fields in
+     a private entry allocation. In explicit native dispatcher mode admit
+     only the basic storage split, never copy-in/out/snapshot/zero-dedup
+     reasoning across these edges. A scanner cannot move a label anchor. */
+  unsigned jumps=0,marks=0;
+  bool label_addr=false,unsafe=false;
+  for(size_t b=0;b<fn->len;b++){
+    const CirBlock *bb=&fn->blocks[b];
+    for(size_t k=0;k<bb->len;k++){
+      const CirInst *i=&bb->inst[k];CirOp op=i->op;
+      if(op==CIR_VECTOR_LANE&&i->type.size>vector_width)vector_width=i->type.size;
+      if(op==CIR_FRAME_ADDRESS||op==CIR_RETURN_ADDRESS||cir_returns_twice(i)){
+        unsafe=true;float_copy_out=copy_out=snapshot=false;
+      }
+      if(op==CIR_ASM||op==CIR_ALLOCA||op==CIR_VLA_ALLOC||op==CIR_GNU_SETJMP)return false;
+      if(!label_policy&&(op==CIR_INDIRECT_JUMP||op==CIR_LABEL_ADDR))return false;
+      if(op==CIR_INDIRECT_JUMP)++jumps;
+      if(op==CIR_LABEL_ADDR){label_addr=true;if(!i->yes||i->yes>fn->len)unsafe=true;}
+      if(op==CIR_LABEL_MARK){++marks;if(k||!b)unsafe=true;}
+      if(op==CIR_STACK_SAVE||op==CIR_STACK_RESTORE||op==CIR_GNU_LONGJMP||op==CIR_X64_PAUSE)unsafe=true;
     }
+  }
+  bool indirect=jumps||label_addr;
+  if(indirect){
+    if(!label_policy||fn->len<64||fn->len>8192||jumps<4||marks<16||unsafe)return false;
+    float_copy_out=copy_out=snapshot=false;
   }
 
   CirId max_id = fn->next_id;
@@ -609,7 +621,7 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
          * derived from any SROA candidate and non-volatile/atomic. */
         int16_t dc = (i->a && i->a < max_id) ? root_cand[i->a] : -1;
         int16_t sc = (i->b && i->b < max_id) ? root_cand[i->b] : -1;
-        if (dc >= 0 && sc < 0 && ptr_off[i->a] == 0 &&
+        if (!indirect && dc >= 0 && sc < 0 && ptr_off[i->a] == 0 &&
             !(i->type.flags & (CIR_VOLATILE | CIR_ATOMIC | CIR_SEG_MASK)) &&
             i->type.size == cands[dc].local_size && cands[dc].ncopies < 4) {
           cands[dc].ncopies++;
@@ -645,6 +657,9 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
         cir_sroa_disqualify_if(i->b, root_cand, max_id, cands);
         continue;
       }
+      /* SELECT has a third, explicitly stored condition operand. Even
+         pointer truth observes that address; keep it on the ordinary path. */
+      if(i->op==CIR_SELECT)cir_sroa_disqualify_if(i->yes,root_cand,max_id,cands);
       /* Any other instruction touching a candidate pointer disqualifies it. */
       cir_sroa_disqualify_if(i->a, root_cand, max_id, cands);
       cir_sroa_disqualify_if(i->b, root_cand, max_id, cands);
@@ -877,7 +892,11 @@ decline:
   return dedup;
 }
 
-static bool cir_sroa_module(CirModule *m, bool *touched, bool copy_out, bool snapshot) {
+static inline bool cir_sroa_function(CirFn *fn,bool copy_out,bool snapshot,unsigned *locals,
+                                     unsigned *slices,bool *retry){
+  return cir_sroa_function_mode(fn,false,copy_out,snapshot,locals,slices,retry);
+}
+static bool cir_sroa_module(CirModule *m,bool *touched,bool copy_out,bool snapshot,bool labels) {
   if (!m) return false;
   bool any = false;
   unsigned total_locals = 0, total_slices = 0;
@@ -887,7 +906,7 @@ static bool cir_sroa_module(CirModule *m, bool *touched, bool copy_out, bool sna
      * sweep changed storage; the cap bounds compile work on pathological TUs. */
     for (unsigned pass = 0; pass < 8; pass++) {
       bool retry = false;
-      if (!cir_sroa_function(m->fns[f], copy_out, snapshot, &total_locals, &total_slices, &retry))
+      if (!cir_sroa_function_mode(m->fns[f],labels,copy_out,snapshot, &total_locals, &total_slices, &retry))
         break;
       fn_any = true;
       if (!retry) break;

@@ -121,6 +121,26 @@ with tempfile.TemporaryDirectory() as td:
         # Restore the common harness for the next positive/negative mode.
         (d/'h.c').write_text(harness);run(host,'-O2','-c','h.c','-o','h.o')
 
+        if indirect:
+            # SROA splits independent fields, not copies or pointer escapes;
+            # LICM has a real, unique preheader for a purely integer expression.
+            src=generate(True).replace('U st,escaped=seed+7;',
+                'U st,escaped=seed+7; struct {U x,y;} state; state.x=seed; state.y=seed+9;')
+            src=src.replace('op=(unsigned)(st+escaped+hi);',
+                'state.x^=(lo+seed)*(seed|3);state.y+=hi^state.x;'
+                'st+=state.y*7+(seed+11)*(seed^3);op=(unsigned)(st+escaped+hi);')
+            for escape in (False,True):
+                body=src if not escape else src.replace('state.y+=hi^state.x;',
+                    'state.y+=hi^state.x;mutate(&state.x,hi);')
+                (d/'k.c').write_text(body);run(host,'-O0','k.c','h.o','-o','ref')
+                rs=sp.run((cc,'-O3','-g','-fno-omit-frame-pointer','--air-c-large-dispatch',
+                    '-fverbose-asm','-S','k.c','-o','k.s'),cwd=d,
+                    env=dict(os.environ,AIR_SROA_TRACE='1'),capture_output=True,check=True,text=True)
+                asm=(d/'k.s').read_text()
+                assert ('AIR_SROA_TRACE locals_split=1 slices_created=2' in rs.stderr)==(not escape),rs.stderr
+                if not escape:assert re.search(r'AIR LICM dispatch: hoists=[1-9]',asm)
+                run(host,'k.s','h.o','-o','run');assert run('./run')==run('./ref')
+
 
 # Cross the old 65,536-value sparse admission and the whole-function
 # allocator threshold. A thousand mutable-state handlers are deliberately

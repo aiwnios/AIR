@@ -214,6 +214,11 @@ static int air_licm_rewrite(AirFunction *f, unsigned pre, unsigned body,
     if (n >= 1) v.a = air_licm_clone_operand(e, cut, v.a);
     if (n >= 2) v.b = air_licm_clone_operand(e, cut, v.b);
     if (n == 3) v.c = air_licm_clone_operand(e, cut, v.c);
+    if(air_flow_sparse_dispatch(f)){
+      /* This instruction is newly speculated at the preheader; its old
+         body line does not describe that PC. Keep source origin at use. */
+      v.debug_location=0;v.line=f->block[pre].line;
+    }
     clone[j] = v;
   }
   AirType type = f->v[root].type;
@@ -275,7 +280,7 @@ static int air_licm_rewrite(AirFunction *f, unsigned pre, unsigned body,
     if (clone[j].op == AIR_VGET) f->vars[clone[j].imm].uses++;
   unsigned shift = body > pre ? added : 0;
   AirValue *old = &f->v[root + shift];
-  *old = (AirValue){.op = AIR_VGET, .type = type, .vec_bytes = vb, .imm = slot, .line = old->line};
+  *old = (AirValue){.op = AIR_VGET, .type = type, .vec_bytes = vb, .imm = slot, .line = old->line, .debug_location=old->debug_location};
   /* Wide candidates are pure. Only the small path can leave dead
    * potentially trapping inputs which require the special cleanup. */
   if(!e->graph)air_licm_remove_unused_inputs(f, body, shift, e);
@@ -324,8 +329,11 @@ static inline int air_licm_wide(AirFunction *f, AirAllocation *a, unsigned level
   AirFlow g = {0};
   int changed = 0;
   AirValueId *writer = NULL;
+  int indirect=0;
+  if(air_flow_sparse_dispatch(f))
+    for(unsigned b=0;b<f->nb;b++)indirect|=f->block[b].exit==AIR_JMPI;
   if (!f->nvars || f->nv > AIR_MAX_VALUES - AIR_LICM_NODES - 1 || f->nvars >= AIR_MAX_VALUES ||
-      !air_flow_prepare(f, &g))
+      !(air_flow_sparse_dispatch(f)?air_flow_dispatch_cfg(f,&g,indirect,0):air_flow_prepare(f,&g)))
     goto done;
   writer = calloc(1, f->nvars * sizeof *writer + (scales_only ? f->nv : 0));
   if (!writer)
@@ -334,12 +342,11 @@ static inline int air_licm_wide(AirFunction *f, AirAllocation *a, unsigned level
   unsigned char *address = (unsigned char *)(writer + f->nvars);
   if (scales_only)
     air_licm_address_uses(f, a, address);
-  for (unsigned k = 0; k < g.n; k++) {
+  for (unsigned k = 0; k < f->nb; k++) {
     if (!g.cyclic[k])
       continue;
     AirBlockId pre = g.pre[g.component[k]];
-    if (pre == AIR_FLOW_NONE)
-      continue;
+    if (pre>=f->nb) continue; /* never emit a computation in an abstract fan-out hub */
     const AirBlock *b = f->block + k;
     for (unsigned i = b->end; i > b->start;) {
       const AirValue *v = f->v + --i;
@@ -373,7 +380,7 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
   if(f->nb>=2 && (f->nb>AIR_CFG_MAX_BLOCKS || f->nv>AIR_LICM_VALUES ||
      f->nvars>AIR_LICM_VALUES || f->ncall_args>2*AIR_LICM_VALUES ||
      f->nswitch_cases>AIR_LICM_VALUES) &&
-     air_flow_enabled())return air_licm_wide(f,a,level,scales_only);
+     (air_flow_sparse_dispatch(f)||air_flow_enabled()))return air_licm_wide(f,a,level,scales_only);
   if (f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_LICM_VALUES ||
       f->nvars > AIR_LICM_VALUES || f->ncall_args > 2 * AIR_LICM_VALUES ||
       (level < 2 && f->ncalls) ||

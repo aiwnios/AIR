@@ -4020,6 +4020,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_SSA;
       if(s.verbose_asm||options->opt_stats)s.f.x64_opt_stats=&shared_stats;
     }
+    if(s.dispatch_cfg&&!s.cross&&options->large_dispatch_slots==2&&
+       options->shared_licm&&s.f.nvars){
+      s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_LICM;
+      if(s.verbose_asm||options->opt_stats)s.f.x64_opt_stats=&shared_stats;
+    }
     int indirect_ssa=0;
     if(s.indirect_ssa&&s.f.is_aot&&options&&options->shared_ssa&&
        c23_passes_safe(s.src,options,false,true))
@@ -4728,7 +4733,9 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
       ? &options->features : NULL;
     changed|=cir_sroa_module(m,touched,
       air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_COPY_OUT),
-      air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_SNAPSHOT));
+      air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_SNAPSHOT),
+      options->large_dispatch_slots==2&&options->indirect_mem2reg&&
+        air_features_test(sroa,AIR_OPT_FEATURE_WIDE_FLOW));
   }
   changed|=cir_lower_x87(m,touched);
   return changed;
