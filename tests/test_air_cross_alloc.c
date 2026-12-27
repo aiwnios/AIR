@@ -1811,12 +1811,103 @@ static void var_regional_cold_call_split(void) {
 #undef IMM
 }
 
+/* Ensure x64_cross_loop_loan runs on functions with >512 blocks by budgeting
+ * per candidate loop/region instead of rejecting on whole-function nb. */
+static void loop_loan_large_cfg(void) {
+  enum { PAD = 532, CNT = 12, NN = 4 + CNT, NB = 8 + PAD };
+  AirValue v[2048];
+  AirBlock b[NB];
+  AirVar slots[64];
+  AirCrossSource source[64];
+  unsigned n = 0, start = 0, sum, a, t, k, i;
+  for (unsigned j = 0; j < NN; j++) {
+    slots[j] = (AirVar){AIR_U64, 16};
+    source[j] = (AirCrossSource){j + 1, j + 100, AIR_U64, 1, 64, 1};
+  }
+#define ADD(OP,A,B,I) (v[n]=V(OP,A,B,I), n++)
+#define GET(S) ADD(VGET,0,0,S)
+#define SET(S,X) ADD(VSET,X,0,S)
+#define IMM(X) ADD(IMM,0,0,X)
+#define BLOCK(ID,EX,RES,TGT) (b[ID]=(AirBlock){.start=start,.end=n,.exit=EX,.result=RES,.target=TGT},start=n)
+  a = ADD(ARG,0,0,0); SET(0,a);
+  a = ADD(ARG,0,0,1); SET(1,a);
+  a = ADD(ARG,0,0,2); SET(2,a);
+  for (unsigned j = 0; j < CNT; j++) {
+    a = GET(1); t = IMM(j + 3); k = ADD(MUL,a,t,0); SET(4+j,k);
+  }
+  BLOCK(0, AIR_NEXT, 0, 0);
+  i = GET(0); BLOCK(1, AIR_JNZ, i, 3);
+  sum = IMM(0);
+  for (unsigned j = 0; j < CNT; j++) { a = GET(4+j); sum = ADD(ADD,sum,a,0); }
+  SET(3,sum); a = IMM(17); SET(0,a); BLOCK(2, AIR_JMP, 0, 4);
+  for (unsigned j = 0; j < CNT; j++) {
+    a = GET(4+j); t = GET(4+j); k = ADD(MUL,a,t,0);
+    a = GET(4+j); t = GET(0); a = ADD(ADD,a,t,0);
+    t = ADD(ADD,k,a,0); SET(4+j,t);
+  }
+  a = GET(0); t = IMM(1); k = ADD(SUB,a,t,0); SET(0,k); BLOCK(3, AIR_JMP, 0, 1);
+  for (unsigned p = 0; p < PAD; p++) {
+    BLOCK(4 + p, AIR_NEXT, 0, 0);
+  }
+  unsigned pre = 4 + PAD;
+  BLOCK(pre, AIR_NEXT, 0, 0);
+  i = GET(0); BLOCK(pre + 1, AIR_JNZ, i, pre + 3);
+  sum = GET(3); BLOCK(pre + 2, AIR_RET, sum, 0);
+  a = GET(2); t = GET(3); sum = ADD(ADD,a,t,0);
+  a = GET(2); sum = ADD(XOR,sum,a,0); SET(3,sum);
+  a = GET(0); t = IMM(1); k = ADD(SUB,a,t,0); SET(0,k);
+  BLOCK(pre + 3, AIR_JMP, 0, pre + 1);
+  AirFunction f = {.is_aot=1,.block=b,.nb=NB,.v=v,.nv=n,.vars=slots,.nvars=NN,
+                   .argc=3,.param_f64=(uint8_t[]){0,0,0}};
+  assert(f.nb > 512 && air_valid(&f));
+  AirFeatures features = {0};
+  assert(air_features_set(&features, AIR_OPT_FEATURE_CROSS_LOOP_LOANS, 1));
+  air_function_set_features(&f, features);
+  AirCrossRequest r = {.count=NN, .source=source, .allocate=1};
+  AirCross x = {0}; AirCrossLower l = {0};
+  assert(air_cross_build(&x, &f, &r));
+  assert(x64_cross_plan(&x, &l));
+  assert(l.loan_id != 0 && l.loan_pre == pre);
+  assert(l.loan_members[pre + 1] && l.loan_members[pre + 3]);
+  assert(air_cross_lower(&x, &l) && air_valid(&l.out));
+  AirAllocation alloc={0}; AirOffsets off={0}; X64Layout layout={0}; X64Stream code={0};
+  assert(air_reserve_values(&l.out,&alloc));
+  for (unsigned kk=0;kk<l.out.nb;kk++) air_liveness_block(&l.out,&alloc,&l.out.block[kk]);
+  X64Holes holes={.out=l.live_out,.loan_read=l.loan_read};
+  assert(x64_allocate_mode(&l.out,&alloc,&layout,NULL,0,l.regs,l.nlocations,&holes));
+  assert(x64_verify_allocation(&l.out,&alloc,&layout));
+  assert(x64_generate_mode(&l.out,&alloc,&layout,&off,&code,0));
+  void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page!=MAP_FAILED); memcpy(page,code.bytes,code.len); assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+  uint64_t (*fn)(uint64_t,uint64_t,uint64_t)=page;
+  for (unsigned ntry=0;ntry<32;ntry++) {
+    uint64_t seed=UINT64_C(0xb516fdce)*ntry+1, in=UINT64_C(0xfaeeffaaaa9213)*ntry;
+    uint64_t expected=0;
+    for(unsigned j=0;j<CNT;j++) {
+      uint64_t av=seed*(j+3);
+      for (unsigned m=ntry;m;m--) av=av*av+av+m;
+      expected+=av;
+    }
+    for(unsigned m=0;m<17;m++) expected=(expected+in)^in;
+    assert(fn(ntry,seed,in)==expected);
+  }
+  assert(!munmap(page,code.len));
+  dispose_code(&code,&holes,&layout,&off,&alloc);
+  air_cross_dispose(&l); air_cross_free(&x);
+#undef ADD
+#undef GET
+#undef SET
+#undef IMM
+#undef BLOCK
+}
+
 int main(void) {
   regional_cold_call_split();
   regional_pgo_eviction();
   regional_reject_unprofitable();
   var_regional_cold_call_split();
   loop_loan_region();
+  loop_loan_large_cfg();
   const unsigned loan_alloc_modes[] = {0, AIR_X64_OPT_GLOBAL_REGALLOC, AIR_X64_OPT_GRAPH_REGALLOC};
   for (unsigned i = 0; i < 3; ++i) {
     loop_loan_phi_call(12, loan_alloc_modes[i]);

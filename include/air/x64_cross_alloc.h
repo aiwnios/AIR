@@ -338,7 +338,7 @@ static int x64_cross_loop_loan(X64CrossRanges *r, AirCross *x, AirCrossLower *l)
   AirFlow *g = &x->graph;
   X64GGraph *gr = &r->gr;
   unsigned n = g->n, size = x->max_id + 1;
-  if (n > 512 || !n || !l->borders || f->nv > 32768) return 1;
+  if (!n || n > AIR_MAX_BLOCKS || !l->borders || f->nv > AIR_MAX_VALUES) return 1;
   unsigned *busy = calloc(n, sizeof *busy);
   uint8_t *flags = calloc((size_t)2*n + (size_t)size, 1);
   if (!busy || !flags) { free(busy); free(flags); return 0; }
@@ -362,7 +362,9 @@ static int x64_cross_loop_loan(X64CrossRanges *r, AirCross *x, AirCrossLower *l)
     X64GNode *node = gr->g.n + x64g_root(&gr->g, seg.node);
     if (!node->cls && node->color >= 0) busy[b] |= 1u << node->color;
   }
-  unsigned budget = 8 * (f->nv + n + g->off[n]), attempts = 0, free_loops = 0, spills_at_pre = 0, eligible = 0;
+  uint64_t b64 = UINT64_C(8) * ((uint64_t)f->nv + (uint64_t)n + (uint64_t)g->off[n]);
+  unsigned budget = b64 > UINT32_MAX ? UINT32_MAX : (unsigned)b64;
+  unsigned attempts = 0, free_loops = 0, spills_at_pre = 0, eligible = 0;
   for (unsigned h = 1; h < n && attempts < 24 && budget; ++h) {
     unsigned count, pre;
     if (!air_flow_loop(g, h, &budget, &count, &pre) || pre == AIR_FLOW_NONE ||
