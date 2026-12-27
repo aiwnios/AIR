@@ -2106,8 +2106,163 @@ static void regional_multi_region_split(void) {
 #undef IMM
 }
 
+/* Regression test: regional splitting puts volatile GPRs (R8/R9/RDX/RCX) into
+ * X64Holes::palette[0] when they are free in block 0. Before block 0 finishes
+ * capturing incoming register-passed arguments (i < last_arg_pos), the local
+ * allocator must not hand those registers to incoming stack arguments or other
+ * entry-prefix temporaries. */
+static void regional_incoming_stack_args_preserve_regs(void) {
+  enum { NV = 12, NARGS = 10 };
+  AirVar slots[NV];
+  AirCrossSource source[NV];
+  for (unsigned i = 0; i < NV; ++i) {
+    slots[i] = (AirVar){AIR_U64, 16};
+    source[i] = (AirCrossSource){i + 1, i + 1, AIR_U64, 1, 64, 1};
+  }
+  AirValue v[256];
+  AirBlock b[4];
+  AirCall call = {.nargs = 0, .is_short = 0};
+  unsigned n = 0, start = 0;
+#define ADD(op_, a_, b_, imm_) (v[n] = (AirValue){.op = AIR_##op_, .type = AIR_U64, .a = (a_), .b = (b_), .imm = (imm_)}, n++)
+#define IMM(x) ADD(IMM, 0, 0, (uint64_t)(x))
+#define GET(s) ADD(VGET, 0, 0, (s))
+#define SET(s, val) ADD(VSET, (val), 0, (s))
+
+  /* Block 0: load stack arguments (6..9) BEFORE register arguments (0..5),
+   * matching the IR order in PCRE2's compile_branch(). */
+  unsigned s6 = ADD(ARG, 0, 0, 6);
+  unsigned s7 = ADD(ARG, 0, 0, 7);
+  unsigned s8 = ADD(ARG, 0, 0, 8);
+  unsigned s9 = ADD(ARG, 0, 0, 9);
+  unsigned r0 = ADD(ARG, 0, 0, 0);
+  unsigned r1 = ADD(ARG, 0, 0, 1);
+  unsigned r2 = ADD(ARG, 0, 0, 2);
+  unsigned r3 = ADD(ARG, 0, 0, 3);
+  unsigned r4 = ADD(ARG, 0, 0, 4);
+  unsigned r5 = ADD(ARG, 0, 0, 5);
+  SET(0, r0);
+  SET(1, r1);
+  SET(2, r2);
+  SET(3, r3);
+  SET(4, r4);
+  SET(5, r5);
+  SET(6, s6);
+  SET(7, s7);
+  SET(8, s8);
+  SET(9, s9);
+  SET(10, r0); /* loop counter */
+  SET(11, IMM(0)); /* accumulator */
+  b[0] = (AirBlock){.start = start, .end = n, .exit = AIR_NEXT}; start = n;
+
+  /* Block 1: call-free hot loop reading all 10 arg vars so spilled vars get
+   * regional volatile registers (R8/R9/RDX/RCX). */
+  unsigned acc = GET(11);
+  for (unsigned j = 1; j < 10; ++j) {
+    acc = ADD(ADD, acc, GET(j), 0);
+    if (j >= 6) {
+      acc = ADD(XOR, acc, GET(j), 0);
+      acc = ADD(ADD, acc, GET(j), 0);
+    }
+  }
+  SET(11, acc);
+  unsigned cnt = ADD(SUB, GET(10), IMM(1), 0);
+  SET(10, cnt);
+  b[1] = (AirBlock){.start = start, .end = n, .exit = AIR_JNZ, .result = cnt, .target = 1}; start = n;
+
+  /* Block 2: clobbering call so all arg vars stay live across a call. */
+  ADD(CALL, IMM((uintptr_t)loan_clobber_call), 0, 0);
+  b[2] = (AirBlock){.start = start, .end = n, .exit = AIR_NEXT}; start = n;
+
+  /* Block 3: return a distinct weighted combination of all 10 incoming args
+   * plus the loop accumulator so overwriting any single incoming register
+   * produces a detectable mismatch. */
+  unsigned out = GET(11);
+  for (unsigned j = 0; j < 10; ++j)
+    out = ADD(ADD, out, ADD(MUL, GET(j), IMM(j * 17u + 3u), 0), 0);
+  b[3] = (AirBlock){.start = start, .end = n, .exit = AIR_RET, .result = out};
+
+  uint32_t counts[4] = {10, 5000, 10, 10};
+  uint8_t pf[NARGS] = {0};
+  const unsigned alloc_modes[2] = {0u, AIR_X64_OPT_GLOBAL_REGALLOC};
+  for (unsigned mi = 0; mi < 2; ++mi) {
+    AirFunction f = {
+        .is_aot = 1, .block = b, .nb = 4, .calls = &call, .ncalls = 1,
+        .v = v, .nv = n, .vars = slots, .nvars = NV,
+        .argc = NARGS, .param_f64 = pf, .x64_opt_flags = alloc_modes[mi]};
+    AirFeatures feats = {0};
+    assert(air_features_set(&feats, AIR_OPT_FEATURE_REGIONAL_SPLIT, 1));
+    assert(air_features_set(&feats, AIR_OPT_FEATURE_CROSS_LOOP_LOANS, 0));
+    air_function_set_features(&f, feats);
+    assert(air_valid(&f));
+
+    AirCrossRequest r = {.count = NV, .source = source, .allocate = 1};
+    AirCross x = {0};
+    AirCrossLower l = {0};
+    assert(air_cross_build(&x, &f, &r));
+    f.block_counts = counts;
+    assert(x64_cross_plan(&x, &l));
+    assert(air_cross_lower(&x, &l));
+    assert(l.nsplits >= 1);
+
+    AirAllocation alloc = {0};
+    AirOffsets off = {0};
+    X64Layout layout = {0};
+    X64Stream code = {0};
+    assert(air_reserve_values(&l.out, &alloc));
+    for (unsigned k = 0; k < l.out.nb; ++k) air_liveness_block(&l.out, &alloc, &l.out.block[k]);
+    X64Holes holes = {.out = l.live_out, .regional_splits = l.nsplits};
+    assert(x64_allocate_mode(&l.out, &alloc, &layout, NULL, 0, l.regs, l.nlocations, &holes));
+    assert(x64_verify_allocation(&l.out, &alloc, &layout));
+    assert(x64_generate_mode(&l.out, &alloc, &layout, &off, &code, 0));
+    void *page = mmap(NULL, code.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(page != MAP_FAILED);
+    memcpy(page, code.bytes, code.len);
+    assert(!mprotect(page, code.len, PROT_READ | PROT_EXEC));
+    uint64_t (*fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                   uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = page;
+    for (uint64_t iters = 1; iters <= 6; ++iters) {
+      uint64_t args[NARGS] = {
+          iters,
+          0x11110000u + iters,
+          0x22220000u + iters * 3u,
+          0x33330000u + iters * 5u,
+          0x44440000u + iters * 7u,
+          0x55550000u + iters * 11u,
+          0x66660000u + iters * 13u,
+          0x77770000u + iters * 17u,
+          0x88880000u + iters * 19u,
+          0x99990000u + iters * 23u,
+      };
+      uint64_t acc_ref = 0;
+      for (uint64_t t = 0; t < iters; ++t) {
+        for (unsigned j = 1; j < 10; ++j) {
+          acc_ref += args[j];
+          if (j >= 6) {
+            acc_ref ^= args[j];
+            acc_ref += args[j];
+          }
+        }
+      }
+      uint64_t expected = acc_ref;
+      for (unsigned j = 0; j < 10; ++j) expected += args[j] * (j * 17u + 3u);
+      uint64_t got = fn(args[0], args[1], args[2], args[3], args[4],
+                        args[5], args[6], args[7], args[8], args[9]);
+      assert(got == expected);
+    }
+    assert(!munmap(page, code.len));
+    dispose_code(&code, &holes, &layout, &off, &alloc);
+    air_cross_dispose(&l);
+    air_cross_free(&x);
+  }
+#undef ADD
+#undef GET
+#undef SET
+#undef IMM
+}
+
 int main(void) {
   cross_f32_reg_alloc();
+  regional_incoming_stack_args_preserve_regs();
   regional_multi_region_split();
   regional_cold_call_split();
   regional_pgo_eviction();

@@ -76,7 +76,8 @@ static void x64_hole_frames(const AirFunction *f, const AirAllocation *a, X64Lay
  * the slot. var_slot is free scratch after ranking and before numbering.
  * Never independently promote a spill chosen by the cross-block solver. */
 static void x64_hole_vars(const AirFunction *f, AirAllocation *a, X64Holes *h,
-                          unsigned prefix) {
+                          unsigned prefix, uint16_t incoming_gpr_mask,
+                          uint16_t incoming_xmm_mask) {
   for (unsigned v = prefix; v < f->nvars; ++v)
     a->var_slot[v] = -1;
   for (unsigned b = 0; b < f->nb; ++b)
@@ -93,11 +94,21 @@ static void x64_hole_vars(const AirFunction *f, AirAllocation *a, X64Holes *h,
   for (unsigned b = 0; b < f->nb; ++b) {
     const AirBlock *bb = f->block + b;
     unsigned busy = h->out[b];
+    if (b == 0)
+      busy |= (unsigned)incoming_gpr_mask | ((unsigned)incoming_xmm_mask << 16);
     for (unsigned i = bb->start; i < bb->end; ++i) {
       const AirValue *v = f->v + i;
       busy |= x64_hole_bit(f, a, v, prefix);
       if (v->op == AIR_CALL || v->op == AIR_BOUNDS_CHECK)
         busy |= 0xffff0000u | (h->regional_splits ? (h->palette[0] & ~a->saved_gprs) : 0u);
+      else if (v->op == AIR_RAW_ASM)
+        busy |= ~0u;
+      else if (v->op == AIR_UMULHI || v->op == AIR_SDIV || v->op == AIR_UDIV ||
+               v->op == AIR_SMOD || v->op == AIR_UMOD)
+        busy |= AIR_X64_WORD_DIV_FIXED_MASK;
+      else if ((v->op == AIR_SHL || v->op == AIR_SHR || v->op == AIR_SAR) &&
+               v->b < f->nv && f->v[v->b].op != AIR_IMM)
+        busy |= 1u << 1;
     }
     for (unsigned i = bb->start; i < bb->end; ++i) {
       const AirValue *v = f->v + i;

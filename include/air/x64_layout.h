@@ -3010,7 +3010,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   }
 
   if (holes && nassigned < f->nvars)
-    x64_hole_vars(f, a, holes, nassigned);
+    x64_hole_vars(f, a, holes, nassigned, incoming_gpr_mask, incoming_xmm_mask);
 
   for (unsigned v = 0; v < f->nvars; v++) {
     if (a->var_reg[v] < 0 && (!leaf_vars || (used & (1u << v)))) {
@@ -3388,12 +3388,14 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           a->reg[i] = ar;
           for (int j = 0; j < ngpr; j++)
             if (gpr_pool[j] == ar && g_until[j] < end_use) g_until[j] = end_use;
+          if (loan_until[ar] < end_use) loan_until[ar] = end_use;
           continue;
         }
         if (is_f) {
           a->reg[i] = ar;
           for (int j = 0; j < nxmm; j++)
             if (xmm_pool[j] == ar && x_until[j] < end_use) x_until[j] = end_use;
+          if (loan_until[16 + ar] < end_use) loan_until[16 + ar] = end_use;
           continue;
         }
       }
@@ -3408,8 +3410,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
             ? ((a->saved_xmms & (1u << (unsigned)home)) != 0)
             : ((a->saved_gprs & (1u << (unsigned)home)) != 0);
         if ((!crosses_call || home_callee_saved) &&
-            (!holes || !holes->regional_splits || is_f || (!((clobbers & 2) && (AIR_X64_WORD_DIV_FIXED_MASK & (1u << (unsigned)home))) &&
-                      !((clobbers & 4) && home == 1)))) {
+            (!holes || !holes->regional_splits || is_f || (!(crosses_div && (AIR_X64_WORD_DIV_FIXED_MASK & (1u << (unsigned)home))) &&
+                      !(crosses_sh && home == 1)))) {
           int stable = precomputed ? rec->stable_home : (clobbers & X64_STABLE_HOME);
           assert(!precomputed || stable == !!(clobbers & X64_STABLE_HOME));
           if (!precomputed) {
@@ -3494,9 +3496,11 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
             if (spare < 0) spare = cs;
           }
           if (pick < 0) pick = spare;
-          if (pick < 0 && holes && !air_is_xmm_type(v->type))
-            pick = x64_hole_local_mask(holes, v->type, i, end_use, loan_until,
-                holes->regional_splits ? a->saved_gprs : ~0u);
+          if (pick < 0 && holes && !air_is_xmm_type(v->type)) {
+            unsigned hmask = holes->regional_splits ? a->saved_gprs : ~0u;
+            if (i < last_arg_pos) hmask &= ~(unsigned)incoming_gpr_mask;
+            pick = x64_hole_local_mask(holes, v->type, i, end_use, loan_until, hmask);
+          }
           if (pick >= 0) {
             a->reg[i] = pick;
             cs_until[pick] = end_use;
@@ -3630,10 +3634,15 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       }
       if (holes && a->reg[i] < 0 && !crosses_call) {
         unsigned hmask = ~0u;
-        if (holes->regional_splits && !air_is_xmm_type(v->type)) {
-          if (clobbers & 2) hmask &= ~AIR_X64_WORD_DIV_FIXED_MASK;
-          if (clobbers & 4) hmask &= ~(1u << 1);
+        int is_xmm = air_is_xmm_type(v->type);
+        if (i < last_arg_pos)
+          hmask &= ~(unsigned)(is_xmm ? incoming_xmm_mask : incoming_gpr_mask);
+        if (holes->regional_splits && !is_xmm) {
+          if (crosses_div) hmask &= ~AIR_X64_WORD_DIV_FIXED_MASK;
+          if (crosses_sh) hmask &= ~(1u << 1);
         }
+        if (precise_asm)
+          hmask &= ~(is_xmm ? rec->fpr_call : rec->gpr_call);
         a->reg[i] = x64_hole_local_mask(holes, v->type, i, end_use, loan_until, hmask);
       }
       if (a->reg[i] < 0) {
@@ -3994,6 +4003,20 @@ static inline int x64_verify_allocation(const AirFunction *f,
 
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
+    unsigned arg_last_gpr[16] = {0}, arg_last_xmm[16] = {0};
+    if (k == 0 && L->arg_is_reg && L->arg_loc) {
+      for (unsigned i = b->start; i < b->end; i++) {
+        const AirValue *av = &f->v[i];
+        if (av->op == AIR_ARG && a->last[i] && av->imm < f->argc &&
+            L->arg_is_reg[av->imm] && !air_x64_vec_arg_bytes(f->param_f64[av->imm])) {
+          int ar = L->arg_loc[av->imm];
+          if (ar >= 0 && ar < 16) {
+            if (air_is_xmm_type(av->type)) arg_last_xmm[ar] = i + 1u;
+            else arg_last_gpr[ar] = i + 1u;
+          }
+        }
+      }
+    }
     unsigned call_pos[64], div_pos[64], sh_pos[64];
     unsigned ncalls = 0, ndivs = 0, nsh = 0;
     for (unsigned i = b->start; i < b->end; i++) {
@@ -4059,6 +4082,18 @@ static inline int x64_verify_allocation(const AirFunction *f,
               fprintf(stderr, "AIR_ALLOC_VERIFY fail: forbidden seg reg=%d v=%u\n", sg->reg, i);
               return 0;
             }
+            if (k == 0) {
+              unsigned lim = is_xmm ? arg_last_xmm[sg->reg] : arg_last_gpr[sg->reg];
+              int self_arg = sg->start == i && v->op == AIR_ARG && v->imm < f->argc &&
+                             L->arg_is_reg && L->arg_is_reg[v->imm] && L->arg_loc[v->imm] == sg->reg;
+              int stable_vget = sg->start == i && v->op == AIR_VGET && a->var_reg &&
+                                v->imm < f->nvars && a->var_reg[v->imm] == sg->reg;
+              if (sg->start < lim && !self_arg && !stable_vget) {
+                fprintf(stderr, "AIR_ALLOC_VERIFY fail: seg reg=%d clobbers incoming arg v=%u\n",
+                        sg->reg, i);
+                return 0;
+              }
+            }
             {
               for (unsigned ci = 0; ci < ncalls; ci++) {
                 if (sg->start < call_pos[ci] && sg->end > call_pos[ci] + 1u &&
@@ -4102,6 +4137,18 @@ static inline int x64_verify_allocation(const AirFunction *f,
         if ((is_xmm ? forbidden_xmm : forbidden_gpr) & bit) {
           fprintf(stderr, "AIR_ALLOC_VERIFY fail: forbidden reg=%d v=%u op=%d\n", r, i, (int)v->op);
           return 0;
+        }
+        if (k == 0) {
+          unsigned lim = is_xmm ? arg_last_xmm[r] : arg_last_gpr[r];
+          int self_arg = v->op == AIR_ARG && v->imm < f->argc &&
+                         L->arg_is_reg && L->arg_is_reg[v->imm] && L->arg_loc[v->imm] == r;
+          int stable_vget = v->op == AIR_VGET && a->var_reg &&
+                            v->imm < f->nvars && a->var_reg[v->imm] == r;
+          if (i < lim && !self_arg && !stable_vget) {
+            fprintf(stderr, "AIR_ALLOC_VERIFY fail: reg=%d clobbers incoming arg v=%u op=%d\n",
+                    r, i, (int)v->op);
+            return 0;
+          }
         }
         int is_home_alias = ((is_xmm ? home_xmm_mask : home_gpr_mask) & bit) != 0;
         if (!is_home_alias) {
