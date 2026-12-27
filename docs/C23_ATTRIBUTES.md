@@ -82,3 +82,17 @@ same-convention mandatory transfer does not create another return address.
 Seven-argument, floating/aggregate and variadic prototypes are rejected, not
 silently treated as SysV. GCC and Clang assign argument seven differently;
 do not infer full interoperability from the supported subset.
+
+At native x86-64 SysV `-O3`, checked scalar `preserve_none` handlers can
+use the usual private-local promotion and fixed-frame rematerialization proofs
+even with `-g`. The real debug-line and prologue paths stay enabled; the pass
+does not invent variable location records. It rejects unsupported control or
+memory effects and honors `--no-air-scoped-mem2reg`. Disable only this
+debug-mode extension with `--no-air-tail-handler-homes`.
+
+In the same handler scope, a literal `do { body; } while (0)` may lower
+as a single execution of its original lexical body rather than creating
+extra CFG joins. A side-effecting condition, statement expression, labels,
+control exits, inline asm or variably modified declaration prevents this
+simplification. Use `--no-air-tail-once-blocks` to retain the old layout.
+Neither optimization changes mandatory tail-call semantics.

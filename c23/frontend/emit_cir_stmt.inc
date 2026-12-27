@@ -573,6 +573,35 @@ static void ctail_cond_return(CL *c,const Expr *e,Type *common,SrcLoc at,unsigne
   v=ccast(c,e->type,v,common,at);
   cret(c,ccast(c,common,v,c->fn->type->base,at),at);
 }
+/* A constant-false do loop is an ordinary block if nothing needs its
+ * break/continue destinations or an externally visible entry. Preserve
+ * the original lexical body and every side effect; never discard an
+ * arbitrary condition merely because its final value is known zero. */
+static bool csingle_do_expr(const Expr *e,unsigned *budget){
+  for(;e;e=e->next){
+    if(!*budget)return false;
+    --*budget;
+    if(e->kind==X_STMT_EXPR||e->kind==X_LABEL_ADDR||e->kind==X_GNU_SETJMP||
+       e->kind==X_GNU_LONGJMP||e->has_range_init||p_is_vm(fe_expr_of_type(e)))return false;
+    if(!csingle_do_expr(e->a,budget)||!csingle_do_expr(e->b,budget)||
+       !csingle_do_expr(fe_expr_c(e),budget))return false;
+  }
+  return true;
+}
+static bool csingle_do_body(const Stmt *s,unsigned *budget){
+  for(;s;s=s->next){
+    if(!*budget)return false;
+    --*budget;
+    if(s->kind==S_BREAK||s->kind==S_CONTINUE||s->kind==S_ASM||s->kind==S_LABEL||
+       s->kind==S_GOTO||s->kind==S_CASE||s->kind==S_DEFAULT||s->has_named_control)return false;
+    const Var *v=fe_stmt_var(s);
+    if(v&&(p_is_vm(v->type)||v->inferred_vm||!csingle_do_expr(fe_var_initializer(v),budget)))return false;
+    if(!csingle_do_expr(s->expr,budget)||!csingle_do_expr(fe_stmt_step(s),budget))return false;
+    if(!csingle_do_body(s->body,budget)||!csingle_do_body(fe_stmt_initial(s),budget)||
+       !csingle_do_body(fe_stmt_other(s),budget))return false;
+  }
+  return true;
+}
 static void cstmt(CL *c,const Stmt *s){
   for(;s;s=s->next){
     if(c->ended && s->kind!=S_CASE&&s->kind!=S_DEFAULT&&s->kind!=S_LABEL)cplace(c,cblock(c),s->loc);
@@ -667,6 +696,14 @@ static void cstmt(CL *c,const Stmt *s){
       cplace(c,end,s->loc);break;
     }
     case S_WHILE:case S_FOR:case S_DO:{
+      if(s->kind==S_DO&&c->m->tail_once_blocks&&c->m->inline_small&&c->f->has_musttail&&c->f->preserve_none&&!s->has_named_control&&s->expr&&p_is_ice(s->expr)){
+        const Expr *literal=s->expr;while(literal->kind==X_CAST)literal=literal->a;
+        int64_t k=1;unsigned budget=1024;
+        if(literal->kind==X_INT&&cstatic_eval_const(c,s->expr,&k)&&!k&&
+           csingle_do_body(s->body,&budget)){
+          cstmt(c,s->body);break;
+        }
+      }
       if(cunroll_for(c,s))break;
       CB oldb=c->brk,oldc=c->cont,body=cblock(c),test=cblock(c),end=cblock(c);
       CRegion *outer=c->active,*oldbr=c->breakregion,*oldcr=c->contregion;

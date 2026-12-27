@@ -296,6 +296,7 @@ typedef struct {
   bool inline_constant_dispatch; /* native source-only opt-in */
   bool inline_branchy; /* experimental direct branch-only leaves */
   uint32_t x64_vector_base; /* TU permission baseline for source inlining contracts */
+  bool tail_once_blocks; /* preserve_none mandatory-handler source blocks */
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */
   bool scalar_tbaa; /* source-only, opt-in scalar alias provenance; never serialized */
@@ -392,6 +393,7 @@ typedef struct {
   bool fn_layout_cold_set; /* zero-initialized clients keep the default 1% */
   unsigned warn_frame_gt; /* warn about explicit local area at a lower bound */
   bool direct_risc_frame_offsets; /* legacy unmarked producer request */
+  bool tail_handler_homes; /* native checked scalar handler with real debug lines */
   bool large_dispatch_leaves; /* native source-only: private aggregate leaf budget */
 } CirOptions;
 

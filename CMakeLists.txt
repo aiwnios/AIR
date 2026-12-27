@@ -898,6 +898,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_ternary_sibling COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/ternary_sibling.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_tail_handler_locals COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/tail_handler_locals.py" $<TARGET_FILE:aircc>)
+      set_tests_properties(air_c23_native_tail_handler_locals PROPERTIES SKIP_RETURN_CODE 77)
       add_test(NAME air_c23_native_preserve_none COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/preserve_none.py" $<TARGET_FILE:aircc>)
       set_tests_properties(air_c23_native_preserve_none PROPERTIES SKIP_RETURN_CODE 77)

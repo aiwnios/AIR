@@ -180,6 +180,7 @@ int main(int argc,char **argv) {
   int inline_small=-1;
   int rotate_idioms=-1;
   bool source_heat_hints=true,large_dispatch_leaves=true;
+  bool tail_handler_homes=true,tail_once_blocks=true;
   bool lowbits_operands=true;
   int inline_branchy=-1,inline_proven_callbacks=-1;
   int inline_residency=-1;
@@ -1133,6 +1134,11 @@ int main(int argc,char **argv) {
     cir_options.scoped_mem2reg&&opt_tier>=2&&
     (large_dispatch_slots>0||(large_dispatch_slots==0&&opt_tier>=3));
   if(cir_options.large_dispatch_slots&&large_dispatch_slots>0)cir_options.large_dispatch_slots=2;
+  bool native_tail_tuning=o.native_musttail&&native_cross_c&&opt_tier>=3&&!module.lto&&
+    cir_options.schedule!=CIR_SCHEDULE_FAST&&!cir_options.async_unwind&&
+    !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+  cir_options.tail_handler_homes=tail_handler_homes&&native_tail_tuning;
+  module.tail_once_blocks=tail_once_blocks&&native_tail_tuning;
   cir_options.cross_snapshots&=native_cross_c&&(native_cross_x64||native_cross_a64);
   cir_options.cross_direct_exports&=native_cross_c&&native_cross_x64;
   if((o.holyc||o.jit)&&(cross_ssa>=0||cross_alloc>=0||cross_simd>=0||cross_loop_loans>=0||cross_edge_transfers>=0||regional_split>=0))

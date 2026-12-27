@@ -4043,8 +4043,24 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(s.src->ms_abi&&(options->kernel_stack8||s.code_model==CIR_ABSOLUTE_KERNEL||s.target!=CIR_TARGET_X86_64))
         fe_error(s.src->loc,"ms_abi definitions require standard x86-64 stack alignment");
       if(s.src->ms_abi&&options->no_sse)require_ms_entry_gpr_body(s.src);
+      /* Native line rows do not describe source variables. Only relax the
+         debug exclusion on existing local-storage proofs, not on the debug
+         writer, the prologue, or pass/producer policy. All ordinary alias,
+         volatile, ABI, CFG and use checks remain in force. */
+      CirOptions local_proof;const CirOptions *homes_options=options;
+      bool debug_tail=false;
+      if(options->tail_handler_homes&&options->debug_input&&s.target==CIR_TARGET_X86_64&&
+         options->scoped_mem2reg&&s.src->has_musttail&&s.src->preserve_none&&
+         s.src->nparams<=6&&s.src->len<=512&&s.src->next_id<=8192&&
+         !s.placement&&!m->lto&&!options->pgo_gen_path&&!options->pgo_use_path){
+        local_proof=*options;local_proof.debug_input=false;
+        if(c23_passes_safe(s.src,&local_proof,false,false)){
+          homes_options=&local_proof;debug_tail=true;
+        }
+      }
+      if(debug_tail&&options->verbose_asm)fprintf(out,"\t# AIR tail-local proof %s\n",s.src->name);
       s.forward_local_stores=options->forward_local_stores&&s.code_model!=CIR_ABSOLUTE_KERNEL;
-      s.scalar_mem2reg=options->scalar_mem2reg&&c23_passes_safe(s.src,options,false,false);
+      s.scalar_mem2reg=options->scalar_mem2reg&&c23_passes_safe(s.src,homes_options,false,false);
       s.dispatch_only_provenance=options->block_provenance==CIR_HOME_BLOCK_DISPATCH;
 #if !(AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI || AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE)
       /* Other experimental translators can emit slot operations outside lower(). */
@@ -4054,7 +4070,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         air_features_test(&options->features,AIR_OPT_FEATURE_IMMUTABLE_EXPORTS):!options->no_retain_exports;
       if(retain_values&&(retain_private||retain_exports)&&
          s.forward_local_stores&&!s.src->ms_abi&&
-         (s.scalar_mem2reg||c23_passes_safe(s.src,options,false,false))){
+         (s.scalar_mem2reg||c23_passes_safe(s.src,homes_options,false,false))){
         s.retain_private_values=retain_private;
         s.retain_exports=retain_exports;
       }
@@ -4067,7 +4083,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         s.cross=air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_SSA,"AIR_CROSS_SSA")&&
                 c23_passes_safe(s.src,options,false,false);
       }
-      s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
+      s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,homes_options,true,false);
       s.scalar_abi_carriers=air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES);
       bool ordinary_dispatch_abi=!(s.scalar_abi_carriers||options->large_dispatch_slots)||
         c23_dispatch_ordinary_abi(s.src);
@@ -4091,7 +4107,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.indirect_mem2reg=options->indirect_mem2reg;
       s.indirect_ssa=options->indirect_ssa&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&
         !options->debug_input&&!options->async_unwind&&!s.src->noipa;
-      s.rematerialize_frame=s.forward_local_stores&&!options->debug_input&&
+      s.rematerialize_frame=s.forward_local_stores&&(!options->debug_input||debug_tail)&&
         !options->async_unwind&&!s.src->variadic&&!s.src->has_alloca&&!s.src->noipa;
       s.prefer_c_fallthrough=options->prefer_c_fallthrough&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       if(options->fn_align_log2)s.fn_align=options->fn_align_log2-1;
