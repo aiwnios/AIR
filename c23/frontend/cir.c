@@ -393,6 +393,103 @@ CirId cir_push_entry_local(CirFn *f, CirInst inst) {
   }
   return inst.id;
 }
+/* Direct scalar self recursion is a loop, not an ABI sibling jump.
+ * Start with pure integer bodies: no object lifetime, address escape, asm,
+ * nonlocal control transfer, indirect call, or frame observation can occur.
+ * All arguments are evaluated before any new parameter home is overwritten. */
+static bool cir_tail_word(CirType t){
+  return t.kind==CIR_INT&&t.bits==64&&t.size==8&&t.align<=8&&!t.abi&&!(t.flags&~CIR_UNSIGNED);
+}
+static bool cir_tail_self(CirFn *f,const CirModule *m,bool bound){
+  if(f->weak||f->noipa||f->variadic||f->has_alloca||f->ms_abi||f->gnu_setjmp||
+     f->nparams==0||f->nparams>6||f->len<2||f->len>64||
+     f->next_id>UINT_MAX-2*f->nparams||!cir_tail_word(f->result))
+    return false;
+  const CirVisibility *vis=cir_symbol_visibility(m,f->name);
+  if(!f->internal&&!bound&&(!vis||(vis->visibility!=FE_VIS_HIDDEN&&
+        vis->visibility!=FE_VIS_INTERNAL&&vis->visibility!=FE_VIS_PROTECTED)))return false;
+  for(size_t p=0;p<f->nparams;p++)if(!cir_tail_word(f->params[p]))return false;
+  unsigned seen=0,tails=0;
+  for(size_t b=0;b<f->len;b++){
+    const CirBlock *bb=&f->blocks[b];
+    for(size_t k=0;k<bb->len;k++){
+      const CirInst *i=&bb->inst[k];
+      switch(i->op){
+      case CIR_PARAM:{
+        if(b||i->imm>=f->nparams||!cir_tail_word(i->type)||
+           (seen&(1u<<i->imm)))return false;
+        seen|=1u<<i->imm;break;
+      }
+      case CIR_CONST:case CIR_CAST:case CIR_ADD:case CIR_SUB:case CIR_MUL:
+      case CIR_DIV:case CIR_MOD:case CIR_SHL:case CIR_SHR:case CIR_AND:
+      case CIR_OR:case CIR_XOR:case CIR_NEG:case CIR_BNOT:
+      case CIR_EQ:case CIR_NE:case CIR_LT:case CIR_LE:case CIR_GT:case CIR_GE:
+        if(i->type.kind!=CIR_INT||i->type.bits>64||
+           (i->type.flags&~(CIR_UNSIGNED|CIR_BOOL)))return false;
+        break;
+      case CIR_JUMP:case CIR_BRANCH:case CIR_RETURN:break;
+      case CIR_CALL:{
+        if(!i->sym||strcmp(i->sym,f->name)||i->a||
+           (i->call_flags&~CIR_CALL_PRIVATE_DIRECT)||!cir_tail_word(i->type)||
+           i->type.flags!=f->result.flags||cir_nargs(i)!=f->nparams||
+           k+2!=bb->len||bb->inst[k+1].op!=CIR_RETURN||
+           bb->inst[k+1].a!=i->id)return false;
+        const CirType *types=cir_arg_types(i);
+        if(!types)return false;
+        for(size_t p=0;p<f->nparams;p++)
+          if(!cir_tail_word(types[p])||types[p].flags!=f->params[p].flags)return false;
+        tails++;break;
+      }
+      default:return false;
+      }
+    }
+  }
+  if(!tails)return false;
+  /* The old body is retained with its original value identities. Entry 1
+   * defines the new private homes; old entry 1 becomes loop header 2. */
+  CirBlock *blocks=calloc(f->len+1,sizeof *blocks);
+  if(!blocks)return false;
+  memcpy(blocks+1,f->blocks,f->len*sizeof *blocks);
+  free(f->blocks);f->blocks=blocks;f->cap=++f->len;
+  CirType ptr={.kind=CIR_PTR,.bits=64,.size=8,.align=8};
+  CirId home[6]={0};
+  for(size_t p=0;p<f->nparams;p++){
+    home[p]=cir_push(f,1,(CirInst){.op=CIR_LOCAL,.type=ptr,.loc=f->loc,.imm=8,.hi=8,
+        .subop=CIR_LOCAL_NO_ESCAPE|CIR_LOCAL_SCALAR});
+    CirId param=cir_push(f,1,(CirInst){.op=CIR_PARAM,.type=f->params[p],.loc=f->loc,.imm=p});
+    cir_push(f,1,(CirInst){.op=CIR_STORE,.type=f->params[p],.loc=f->loc,.a=home[p],.b=param});
+  }
+  cir_push(f,1,(CirInst){.op=CIR_JUMP,.loc=f->loc,.yes=2});
+  for(size_t b=1;b<f->len;b++){
+    CirBlock *bb=&f->blocks[b];
+    for(size_t k=0;k<bb->len;k++){
+      CirInst *i=&bb->inst[k];
+      if(i->op==CIR_PARAM){
+        *i=(CirInst){.op=CIR_LOAD,.id=i->id,.type=i->type,.loc=i->loc,.a=home[i->imm]};
+      }else if(i->op==CIR_JUMP||i->op==CIR_BRANCH){
+        ++i->yes;if(i->op==CIR_BRANCH)++i->no;
+      }else if(i->op==CIR_CALL){
+        CirId arg[6];SrcLoc loc=i->loc;
+        for(size_t p=0;p<f->nparams;p++)arg[p]=cir_arg(i,p);
+        bb->len=k;
+        for(size_t p=0;p<f->nparams;p++)
+          cir_push(f,(CirId)b+1,(CirInst){.op=CIR_STORE,.type=f->params[p],
+            .loc=loc,.a=home[p],.b=arg[p]});
+        cir_push(f,(CirId)b+1,(CirInst){.op=CIR_JUMP,.loc=loc,.yes=2});
+        break;
+      }
+    }
+  }
+  return true;
+}
+
+unsigned cir_optimize_self_tail_loops(CirModule *m,bool bound){
+  if(m->file_asm.len||m->nlinks)return 0;
+  unsigned changed=0;
+  for(size_t j=0;j<m->len;j++)changed+=cir_tail_self(m->fns[j],m,bound);
+  return changed;
+}
+
 /* Reuse the existing branch/forwarder discovery for explicitly marked
  * source UB. Legacy CIR used CIR_UNREACHABLE for both traps and source UB;
  * retain that legacy policy only when the distinct source option is off.

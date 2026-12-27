@@ -891,6 +891,14 @@ static Args frontend_args(const Options *o, const Args *deps, const char *mode,
     if (o->x64_abi) push(&cmd,o->x64_abi);
     extend(&cmd,&o->frontend);
     extend(&cmd,deps);
+    /* Native definitions in a plain executable link cannot be preempted.
+       Unknown linker controls (including -shared, -r, scripts and --wrap)
+       deliberately keep the ordinary PIC symbol-binding policy. */
+    if(o->stage==LINK&&(eq(mode,"--emit-air-asm")||eq(mode,"--emit-air-obj"))){
+        bool bound=true;
+        for(size_t j=0;j<o->count;j++)if(o->inputs[j].kind!=C_SOURCE&&o->inputs[j].kind!=C_PREPROCESSED)bound=false;
+        if(bound)push(&cmd,"--air-executable-bindings");
+    }
     if (mode) push(&cmd,mode);
     if (eq(mode,"--emit-air-asm") || eq(mode,"--emit-air-obj")) {
         push(&cmd,cat("--air-schedule=",o->schedule));

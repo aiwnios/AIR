@@ -184,6 +184,7 @@ int main(int argc,char **argv) {
   int inline_residency=-1;
   int vplan_early_canonicalize=-1,vplan_paired_reduce=-1,distinct_unreachable=-1;
   bool fixed_memory_builtins=false,freestanding_memory=false;
+  bool executable_bindings=false;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
   int unroll_loops=-1; /* -1 default: bounded unroll from -O1. */
   int slp=-1; /* -1 default: guarded SLP from -O1 when the SLP lane is linked */
@@ -424,6 +425,7 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-ftracer"))trace_tails=true;
     else if(!strcmp(a,"-fno-tracer"))trace_tails=false;
     else if(!strcmp(a,"-fconserve-stack"))conserve_stack=true;
+    else if(!strcmp(a,"--air-executable-bindings"))executable_bindings=true;
     else if(!strcmp(a,"-foptimize-sibling-calls"))cir_options.sibling_calls=true;
     else if(!strcmp(a,"-fno-optimize-sibling-calls"))cir_options.sibling_calls=false;
     else if(!strcmp(a,"-fverbose-asm"))cir_options.verbose_asm=true;
@@ -1286,6 +1288,12 @@ int main(int argc,char **argv) {
        delete a real trap using the old indiscriminate branch fold. */
     if(!o.distinct_unreachable&&!emit_llvm_ir)cir_optimize_unreachable_branches(&module);
     cir_optimize_terminal_returns(&module);
+  }
+  if(opt_tier>=2&&module.tail_cond_returns&&!emit_llvm_ir&&!module.lto&&
+     o.target==FE_TARGET_X86_64&&!cir_options.pgo_gen_path&&!cir_options.pgo_use_path&&
+     !module.file_asm.len&&!module.nlinks){
+    if(cir_optimize_self_tail_loops(&module,executable_bindings||pie||!pic))
+      cir_verify(&module);
   }
   /* cir_options.target is the native backend selector, and remains x86
      for targets that use a separate frontend or serialized output path. */
