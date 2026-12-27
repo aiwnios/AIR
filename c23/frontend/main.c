@@ -171,6 +171,7 @@ int main(int argc,char **argv) {
   int loop_vectorize=-1; /* -1: default on for AOT -O2/-O3; 0/1 explicit. */
   int vector_ssa=-1; /* Default on only for explicit aggressive AOT; 0/1 override. */
   bool direct_scalar=true;
+  int large_dispatch_slots=0;
   int direct_locals=-1; /* Read-only entry locals: explicit aggressive default. */
   const char *march=NULL;
   int bmi_explicit=0, bmi2_explicit=0;
@@ -1122,6 +1123,11 @@ int main(int argc,char **argv) {
     !o.x64_default_ms_abi&&!o.assembler_i386&&!emit_llvm_ir&&!module.lto&&
     cir_options.schedule!=CIR_SCHEDULE_FAST&&!cir_options.async_unwind&&
     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+  cir_options.large_dispatch_slots=native_cross_c&&o.target==FE_TARGET_X86_64&&
+    active_abi.preset==AIR_ABI_SYSV&&!o.x64_default_ms_abi&&!o.assembler_i386&&
+    !cir_options.async_unwind&&!cir_options.pgo_gen_path&&!cir_options.pgo_use_path&&
+    cir_options.scoped_mem2reg&&opt_tier>=2&&
+    (large_dispatch_slots>0||(large_dispatch_slots==0&&opt_tier>=3));
   cir_options.cross_snapshots&=native_cross_c&&(native_cross_x64||native_cross_a64);
   cir_options.cross_direct_exports&=native_cross_c&&native_cross_x64;
   if((o.holyc||o.jit)&&(cross_ssa>=0||cross_alloc>=0||cross_simd>=0||cross_loop_loans>=0||cross_edge_transfers>=0||regional_split>=0))

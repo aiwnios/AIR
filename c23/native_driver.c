@@ -1519,6 +1519,7 @@ static void help(void) {
          "  -MD, -MMD, -MF, -MT, -MQ, -MP\n"
          "  -fuse-ld=bfd|gold|lld|mold, -L, -l, -Wl,..., -Xlinker, -shared, -static, -pthread\n"
          "  --air-fe=PATH, --air-as=PATH, --air-linker=PATH, --air-runtime=PATH\n"
+         "  --[no-]air-c-large-dispatch              Keep hot private dispatch state and packed instruction words in registers (-O3)\n"
          "  --[no-]air-c-dispatch-homes              Promote hot private switch locals across calls (opt-in)\n"
          "  --[no-]air-var-home-reuse                Reuse disjoint integer variable homes (opt-in)\n"
          "  --[no-]air-loop-cache                    Private loop scalar cache (explicit opt-in)\n"

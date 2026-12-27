@@ -136,7 +136,8 @@ typedef struct {
   unsigned promoted_locals,block_homes,block_reads,block_writes;
   const CirCalleeEffects *callee_effects;
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
-  unsigned dispatch_promoted;
+  unsigned dispatch_promoted,hot_dispatch_promoted;
+  bool large_dispatch_slots;
   unsigned inner_promoted,inline_epochs;
   uint8_t *inline_local;
   bool inner_mem2reg,rotate_idioms,lowbits_operands,lowbits_guard_loops;
@@ -1540,6 +1541,7 @@ static void cross_entry_locals(Fn *s){
   free(plan);
 }
 
+#include "cir_air_dispatch_slots.inc"
 #include "cir_air_scoped_mem2reg.inc"
 
 /* Typed block-local reaching definitions. The whole-function use walk in
@@ -1898,6 +1900,7 @@ static void prepare(Fn *s) {
     else if(s->scalar_mem2reg)plan_scalar_mem2reg(s);
     if(s->cross)cross_entry_locals(s);
   }
+  plan_hot_dispatch_homes(s);
   for(unsigned n=1;n<c->next_id;n++){
     Value *v=&s->values[n];
     if(!s->rematerialize_frame||!v->exported||v->virtual_local||v->entry_writer||
@@ -3825,6 +3828,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                 c23_passes_safe(s.src,options,false,false);
       }
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
+      s.large_dispatch_slots=options->large_dispatch_slots&&options->schedule!=CIR_SCHEDULE_FAST;
       s.dispatch_homes=options->dispatch_homes&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.block_provenance=options->block_provenance&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       /* Operand use-edge changes neither source locations nor evaluation
@@ -3942,6 +3946,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
        (unsigned)s.f.frame_size>options->warn_frame_gt)
       fe_warn(s.src->blocks[0].inst[0].loc,"local frame for %s is at least %d bytes (limit %u)",
               s.src->name,s.f.frame_size,options->warn_frame_gt);
+    if(s.verbose_asm&&s.hot_dispatch_promoted)fprintf(out,"\t# AIR large dispatch slots %s: %u\n",s.src->name,s.hot_dispatch_promoted);
     if(s.verbose_asm&&s.dispatch_promoted)
       fprintf(out,"\t# AIR C dispatch homes %s: call-live=%u\n",s.src->name,s.dispatch_promoted);
     if(s.verbose_asm&&(s.block_provenance||(s.dispatch_only_provenance&&s.block_homes)))
