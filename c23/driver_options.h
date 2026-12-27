@@ -63,6 +63,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("lowbits-operands", lowbits_operands, false) \
   X("rotate-idioms", rotate_idioms, 0) \
   X("inline-constant-dispatch", inline_constant_dispatch, false) \
+  X("large-dispatch-leaves", large_dispatch_leaves, false) \
   X("inline-branchy", inline_branchy, 0) \
   X("icache-align16", cir_options.x64_icache_selective16, false) \
   X("icache-align16-cold-entry", cir_options.x64_icache_cold16, false) \

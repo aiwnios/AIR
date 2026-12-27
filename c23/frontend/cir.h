@@ -389,6 +389,7 @@ typedef struct {
   bool fn_layout_cold_set; /* zero-initialized clients keep the default 1% */
   unsigned warn_frame_gt; /* warn about explicit local area at a lower bound */
   bool direct_risc_frame_offsets; /* legacy unmarked producer request */
+  bool large_dispatch_leaves; /* native source-only: private aggregate leaf budget */
 } CirOptions;
 
 CirType cir_type(const Type *t);

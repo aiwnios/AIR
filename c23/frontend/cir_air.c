@@ -4680,7 +4680,7 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
       changed|=cir_specialize_module(m,&touched);
       *touched_out=touched;
     }
-    changed|=cir_inline_module(m,touched);
+    changed|=cir_inline_module(m,touched,options->large_dispatch_leaves);
     const AirFeatures *sroa=options->features_valid&&options->target==CIR_TARGET_X86_64&&!m->lto
       ? &options->features : NULL;
     changed|=cir_sroa_module(m,touched,

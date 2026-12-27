@@ -21,6 +21,12 @@ enum {
   CIR_INLINE_MAX_TOTAL_PER_CALLER = 64,
   CIR_INLINE_MAX_STRAIGHT_AGG_SITES = 128,
   CIR_INLINE_MAX_LEAF_PER_CALLER = 2048,
+  /* A huge dispatch function has many short, disjoint paths. Admit only
+   * bounded straight-line private aggregate leaves; no CFG splitting. */
+  CIR_INLINE_DISPATCH_BLOCKS = 8192,
+  CIR_INLINE_DISPATCH_INSTS = 98304,
+  CIR_INLINE_DISPATCH_GROWTH = 12288,
+  CIR_INLINE_DISPATCH_SITES = 768,
 };
 
 _Static_assert(CIR_INLINE_MAX_IDS <= UINT8_MAX && CIR_INLINE_MAX_INSTS <= UINT8_MAX,
@@ -655,7 +661,7 @@ static bool cir_inline_one(CirFn *to, size_t bidx, size_t pos,
 
 #include "cir_inline_pieces.inc"
 
-static bool cir_inline_module(CirModule *m, bool *touched) {
+static bool cir_inline_module(CirModule *m, bool *touched, bool dispatch_leaves) {
   if (!m || m->len < 2) return false;
   CirInlineInfo *info = calloc(m->len, sizeof *info);
   if (!info) return false;
@@ -687,14 +693,26 @@ static bool cir_inline_module(CirModule *m, bool *touched) {
 
   for (size_t fi = 0; fi < m->len; fi++) {
     CirFn *caller = m->fns[fi];
-    if (!caller || !caller->len || caller->len > CIR_INLINE_LEAF_CALLER_BLOCKS ||
+    if (!caller || !caller->len ||
+        caller->len > (dispatch_leaves ? CIR_INLINE_DISPATCH_BLOCKS : CIR_INLINE_LEAF_CALLER_BLOCKS) ||
         caller->noipa || caller->ms_abi || caller->variadic ||
         caller->gnu_setjmp || caller->next_id > 65536)
       continue;
-    unsigned caller_insts = 0;
-    for (size_t b = 0; b < caller->len; b++)
-      caller_insts += (unsigned)caller->blocks[b].len;
-    if (caller_insts > CIR_INLINE_LEAF_CALLER_INSTS) continue;
+    size_t caller_insts = 0;
+    for (size_t b = 0; b < caller->len; b++) caller_insts += caller->blocks[b].len;
+    bool oversized = caller->len > CIR_INLINE_LEAF_CALLER_BLOCKS ||
+                     caller_insts > CIR_INLINE_LEAF_CALLER_INSTS;
+    if (oversized) {
+      if (!dispatch_leaves || caller_insts > CIR_INLINE_DISPATCH_INSTS) continue;
+      bool dispatched = false;
+      for (size_t b = 0; b < caller->len && !dispatched; b++) {
+        const CirBlock *q = &caller->blocks[b];
+        const CirInst *t = &q->inst[q->len - 1];
+        dispatched = t->op == CIR_INDIRECT_JUMP ||
+                     (t->op == CIR_SWITCH && t->dispatch && t->dispatch->count >= 64);
+      }
+      if (!dispatched) continue;
+    }
     bool allow_multi = (caller->len <= CIR_INLINE_MAX_CALLER_BLOCKS &&
                         caller_insts <= CIR_INLINE_MAX_CALLER_INSTS);
 
@@ -724,6 +742,14 @@ static bool cir_inline_module(CirModule *m, bool *touched) {
           }
           if (idx < 0 || (size_t)idx == fi) { pos++; continue; }
           const CirInlineInfo *ci = &info[idx];
+          if (oversized && (!ci->single_block_leaf || !ci->aggregate ||
+                            ci->total_insts > 24 || ci->nlocals > 2 ||
+                            nleaf >= CIR_INLINE_DISPATCH_SITES ||
+                            growth + ci->total_insts > CIR_INLINE_DISPATCH_GROWTH ||
+                            caller->next_id > 65536 - (CIR_INLINE_MAX_IDS + CIR_INLINE_MAX_PARAMS + 2))) {
+            pos++;
+            continue;
+          }
           if (pass && !ci->single_block_leaf) { pos++; continue; }
           if (!ci->aggregate && (nmulti + nleaf >= CIR_INLINE_MAX_TOTAL_PER_CALLER ||
               caller_insts > 16384 || caller->next_id > 32768 ||
@@ -747,7 +773,7 @@ static bool cir_inline_module(CirModule *m, bool *touched) {
               pos++;
               continue;
             }
-          } else if (caller_insts + ci->total_insts > CIR_INLINE_LEAF_CALLER_INSTS) {
+          } else if (!oversized && caller_insts + ci->total_insts > CIR_INLINE_LEAF_CALLER_INSTS) {
             pos++;
             continue;
           }
@@ -763,6 +789,7 @@ static bool cir_inline_module(CirModule *m, bool *touched) {
             multi_inlined++;
           } else {
             nleaf++;
+            if (oversized) growth += ci->total_insts;
             leaf_inlined++;
           }
           total_inlined++;
@@ -775,7 +802,7 @@ static bool cir_inline_module(CirModule *m, bool *touched) {
       }
       if (!pass_changed || !nmulti) break;
     }
-    fn_changed |= cir_inline_packed_pair(caller);
+    if (!oversized) fn_changed |= cir_inline_packed_pair(caller);
     if (fn_changed) {
       bool was_elig = info[fi].eligible;
       cir_inline_screen(caller, &info[fi]);

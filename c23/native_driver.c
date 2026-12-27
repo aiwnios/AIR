@@ -1523,6 +1523,7 @@ static void help(void) {
          "  --[no-]air-var-home-reuse                Reuse disjoint integer variable homes (opt-in)\n"
          "  --[no-]air-loop-cache                    Private loop scalar cache (explicit opt-in)\n"
          "  --[no-]air-x64-scalar-fp-mem           Fold scalar FP memory operands (opt-in at -O3, aggressive default)\n"
+         "  --[no-]air-large-dispatch-leaves     Inline small private record leaves in large x64 dispatches (-O3)\n"
          "  --[no-]air-inline-constant-dispatch     Inline private constant switches (aggressive default)\n"
          "  --[no-]air-dominated-facts              Reuse guarded values in small x64 AOT leaves (opt-in)\n"
          "  --air-x64-icache-align=N / --air-x64-icache-pad=N  Tune active x64 I-cache layout (default 64/0)\n"
