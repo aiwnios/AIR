@@ -1,3 +1,86 @@
+/* A bytecode fetch often copies one unsigned word to a private struct or
+ * union and reads its fields as separate unsigned subwords. Remove the
+ * round trip only when EVERY access is an exact, constant-offset access in
+ * one block. Save the CIR source identity, not a pointer to the input; a later
+ * call or aliasing source write cannot change that already evaluated value. */
+typedef struct {
+  const CirInst *def;
+  CirId root,last,block;
+  uint8_t bytes,off,bad,sub;
+} DispatchAlias;
+
+static bool dispatch_uint(CirType t){
+  return t.kind==CIR_INT&&t.flags==CIR_UNSIGNED&&!t.abi&&
+    (t.size==1||t.size==2||t.size==4||t.size==8)&&t.bits==8*t.size;
+}
+
+static CirId dispatch_alias(DispatchAlias *m,CirId id,unsigned depth){
+  if(!id||depth>8)return 0;
+  DispatchAlias *x=m+id;if(x->root)return x->root;
+  const CirInst *v=x->def;
+  if(!v||v->op!=CIR_PTRADD||v->type.kind!=CIR_PTR||v->type.flags)return 0;
+  CirId root=dispatch_alias(m,v->a,depth+1);
+  const CirInst *d=m[v->b].def;
+  if(!root||!d||d->op!=CIR_CONST||d->type.kind!=CIR_INT||d->type.bits!=64||
+     (d->type.flags&~CIR_UNSIGNED)||d->imm>=m[root].bytes||
+     d->imm+m[v->a].off>=m[root].bytes)return 0;
+  x->off=m[v->a].off+(unsigned)d->imm;
+  return x->root=root;
+}
+
+static void plan_dispatch_words(Fn *s){
+  const CirFn *f=s->src;
+  DispatchAlias *m=calloc(f->next_id,sizeof *m);
+  DispatchWord *out=calloc(f->next_id,sizeof *out);
+  if(!m||!out)goto done;
+  for(unsigned b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
+    const CirInst *i=f->blocks[b].inst+k;
+    if(!i->id)continue;
+    m[i->id].def=i;
+    if(!b&&i->op==CIR_LOCAL&&i->id!=s->return_local&&!s->values[i->id].virtual_local&&
+       !s->values[i->id].entry_writer&&i->hi<=8&&(i->imm==2||i->imm==4||i->imm==8)){
+      m[i->id].bytes=(uint8_t)i->imm;m[i->id].root=i->id;
+    }
+  }
+  for(CirId id=1;id<f->next_id;id++)dispatch_alias(m,id,0);
+  for(unsigned b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
+    const CirInst *i=f->blocks[b].inst+k;
+    m[m[i->b].root].bad=1;
+    for(size_t j=0;j<cir_nargs(i);j++)m[m[cir_arg(i,j)].root].bad=1;
+    if(i->op==CIR_SELECT)m[m[i->yes].root].bad=1;
+    const DispatchAlias *addr=m+i->a;CirId root=addr->root;
+    if(!root||m[root].bad)continue;
+    if(i->op==CIR_PTRADD&&m[i->id].root==root)continue;
+    DispatchAlias *loc=m+root;
+    if((i->op!=CIR_LOAD&&i->op!=CIR_STORE)||!dispatch_uint(i->type)||
+       addr->off+i->type.size>loc->bytes||(loc->block&&loc->block!=b+1)){
+      loc->bad=1;continue;
+    }
+    loc->block=b+1;
+    if(i->op==CIR_STORE){
+      if(addr->off||i->type.size!=loc->bytes||!same_forwarded_type(i->type,s->values[i->b].type)||
+         s->values[i->b].block!=b+1){loc->bad=1;continue;}
+      loc->last=i->b;
+    }else{
+      if(!loc->last){loc->bad=1;continue;}
+      out[i->id]=(DispatchWord){loc->last,8*addr->off};
+      loc->sub|=i->type.size<loc->bytes;
+    }
+  }
+  for(CirId id=1;id<f->next_id;id++){
+    if(out[id].value){
+      CirId r=m[m[id].def->a].root;
+      if(m[r].bad||!m[r].sub)out[id]=(DispatchWord){0};
+    }else if(m[id].root&&!m[m[id].root].bad&&m[m[id].root].sub){
+      out[id].value=UINT_MAX;s->values[id].exported=s->values[id].fixed_frame=false;
+      if(id==m[id].root)++s->dispatch_words;
+    }
+  }
+  if(s->dispatch_words){s->dispatch_word=out;out=NULL;}
+done:
+  free(out);free(m);
+}
+
 /* Large bytecode dispatchers contain many private automatic objects but only
  * a handful of very frequently accessed scalar cells. Shortlist by static
  * traffic (never by recorded execution). For each candidate walk only paths
@@ -91,6 +174,8 @@ static void plan_hot_dispatch_homes(Fn *s) {
     Value *v=s->values+best;v->type=a[best].type;v->exported=v->fixed_frame=false;v->virtual_local=true;
     ++s->promoted_locals;++s->hot_dispatch_promoted;
   }
+  plan_dispatch_words(s);
 done:
   free(first);free(seen);free(q);free(a);
 }
+

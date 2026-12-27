@@ -78,6 +78,7 @@ with tempfile.TemporaryDirectory() as td:
             fast='AIR large dispatch slots dispatch:' in asm
             assert not fast or active,(indirect,flags)
             if '-g' in flags: assert fast,(indirect,flags)
+            assert ('AIR dispatch packed words dispatch:' in asm)==active,(indirect,flags)
             run(host,'k.s','h.o','-o','run')
             assert run('./run')==want,(indirect,flags)
         print(('computed goto' if indirect else 'switch'),want.strip(),flush=True)

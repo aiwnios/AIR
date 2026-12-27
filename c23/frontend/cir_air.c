@@ -119,6 +119,7 @@ typedef struct PlacementMark {
   unsigned alignment,phase;
 } PlacementMark;
 struct RawPhase;
+typedef struct {CirId value;uint8_t shift;} DispatchWord;
 typedef struct FrameAsmRef {struct FrameAsmRef *next;unsigned raw_index;const char *symbol;int64_t offset;} FrameAsmRef;
 typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
@@ -136,7 +137,8 @@ typedef struct {
   unsigned promoted_locals,block_homes,block_reads,block_writes;
   const CirCalleeEffects *callee_effects;
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
-  unsigned dispatch_promoted,hot_dispatch_promoted;
+  unsigned dispatch_promoted,hot_dispatch_promoted,dispatch_words;
+  DispatchWord *dispatch_word;
   bool large_dispatch_slots;
   unsigned inner_promoted,inline_epochs;
   uint8_t *inline_local;
@@ -1007,6 +1009,16 @@ static unsigned lower(Fn *s,const CirInst *i) {
        inline asm, another memory use, or any other instruction. */
     s->stored_local=0;
     if(forward)return normalize(s,s->stored_value,i->type);
+  }
+  if(s->dispatch_word){
+    if(((i->op==CIR_LOCAL||i->op==CIR_PTRADD)&&s->dispatch_word[i->id].value==UINT_MAX)||
+       (i->op==CIR_STORE&&s->dispatch_word[i->a].value==UINT_MAX))return 0;
+    if(i->op==CIR_LOAD&&s->dispatch_word[i->id].value){
+      DispatchWord w=s->dispatch_word[i->id];
+      unsigned v=get(s,w.value);
+      if(w.shift)v=put(s,AIR_SHR,AIR_U64,v,rawimm(s,w.shift),0,0);
+      return normalize(s,v,i->type);
+    }
   }
   if(i->op==CIR_COPY&&s->values[i->b].sret_dest==i->a)return 0;
   if(i->op==CIR_LOCAL&&i->id==s->return_local)return return_buffer(s);
@@ -3946,6 +3958,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
        (unsigned)s.f.frame_size>options->warn_frame_gt)
       fe_warn(s.src->blocks[0].inst[0].loc,"local frame for %s is at least %d bytes (limit %u)",
               s.src->name,s.f.frame_size,options->warn_frame_gt);
+    if(s.verbose_asm&&s.dispatch_words)fprintf(out,"\t# AIR dispatch packed words %s: %u\n",s.src->name,s.dispatch_words);
     if(s.verbose_asm&&s.hot_dispatch_promoted)fprintf(out,"\t# AIR large dispatch slots %s: %u\n",s.src->name,s.hot_dispatch_promoted);
     if(s.verbose_asm&&s.dispatch_promoted)
       fprintf(out,"\t# AIR C dispatch homes %s: call-live=%u\n",s.src->name,s.dispatch_promoted);
@@ -4445,7 +4458,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     free(s.f.v);free(s.f.block);free(s.f.vars);free(s.f.calls);free(s.f.call_args);free(s.f.param_f64);free(s.f.param_restrict);free((void *)s.f.param_stack);
     free(s.f.switches);free(s.f.switch_cases);
     free(s.debug_locs);free(s.debug_rows);
-    free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
+    free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.dispatch_word);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
     if(hazard_certs){
       for(unsigned bi=0;bi<s.f.nb;bi++)air_cir_hazard_certificate_dispose(&hazard_certs[bi]);
       free(hazard_certs);
@@ -4826,7 +4839,7 @@ static AirFunction lower_airbc_function(const CirModule *m,const CirFn *f,Names 
     if(s.f.vars[i].type==AIR_I64)s.f.vars[i].type=AIR_U64;
   for(unsigned i=0;i<s.f.nv;i++)
     if(s.f.v[i].type==AIR_I64)s.f.v[i].type=AIR_U64;
-  free(s.inline_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);
+  free(s.inline_local);free(s.dispatch_word);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);
   return s.f;
 }
 static void free_airbc_function(AirFunction *f){
