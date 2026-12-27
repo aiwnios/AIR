@@ -98,7 +98,7 @@ static bool is_local_data(const Names *s,const char *name) {
 }
 typedef struct {
   unsigned block,av,var;
-  CirId entry_writer;
+  CirId entry_writer, sret_dest;
   int fixed_frame_offset;
   union {unsigned materialized_block;int32_t block_def_node;}; /* disjoint home policies */
   int32_t shared_node;
@@ -129,6 +129,7 @@ typedef struct {
   struct RawPhase *raw_phases;
   const struct AsmPlacement *placement;
   PlacementMark *placement_marks,**asm_proof;
+  CirId return_local;
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
   bool has_vector_ops;
   bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg,indirect_ssa;
@@ -664,7 +665,12 @@ static void require_risc_abi_type(Fn *s,CirType t,bool allow_void,const char *wh
   if(t.kind==CIR_FLOAT&&t.bits>64)
     fe_error(s->at,"%s: long double ABI is not supported for this target",what);
 }
-static unsigned call(Fn *s,const char *sym,unsigned addr,unsigned *args,CirType *types,size_t argc,CirType ret,bool variadic,size_t nfixed) {
+static unsigned return_buffer(Fn *s) {
+  if(s->src->len==1)return s->retbuf;
+  ++s->f.vars[s->retbuf].uses;
+  return put(s,AIR_VGET,AIR_U64,0,0,0,s->retbuf);
+}
+static unsigned call_result(Fn *s,CirId dest,const char *sym,unsigned addr,unsigned *args,CirType *types,size_t argc,CirType ret,bool variadic,size_t nfixed) {
   AirFunction *f=&s->f;
   const PositRuntimeName *posit=posit_runtime_name(sym);
   if(posit){
@@ -679,7 +685,7 @@ static unsigned call(Fn *s,const char *sym,unsigned addr,unsigned *args,CirType 
   unsigned result=0;
   int32_t result_slot=0;
   if(hidden){
-    unsigned dst=frame(s,ret.size,ret.align);
+    unsigned dst=dest==UINT_MAX?return_buffer(s):dest?get(s,dest):frame(s,ret.size,ret.align);
     arg_push(s,(AirCallArg){.val=dst});ret=ptr_type();
   }else if(abi){
     /* The ABI spill uses the raw frame displacement. x87 loads/stores
@@ -732,6 +738,9 @@ static unsigned call(Fn *s,const char *sym,unsigned addr,unsigned *args,CirType 
     .sysv_ret_abi=(uint8_t)abi,.sysv_ret_offset=result_slot};
   unsigned value=put(s,AIR_CALL,word(s,ret),addr,0,(int)ci,0);
   return abi?result:empty_ret?frame(s,1,ret.align):normalize_abi(s,value,ret);
+}
+static unsigned call(Fn *s,const char *sym,unsigned addr,unsigned *args,CirType *types,size_t argc,CirType ret,bool variadic,size_t nfixed) {
+  return call_result(s,0,sym,addr,args,types,argc,ret,variadic,nfixed);
 }
 static unsigned copy_object(Fn *s,CirType t,unsigned dst,unsigned src) {
   unsigned result;
@@ -998,6 +1007,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
     s->stored_local=0;
     if(forward)return normalize(s,s->stored_value,i->type);
   }
+  if(i->op==CIR_COPY&&s->values[i->b].sret_dest==i->a)return 0;
+  if(i->op==CIR_LOCAL&&i->id==s->return_local)return return_buffer(s);
   if(s->block_homes){
     if(i->op==CIR_LOCAL&&s->values[i->id].block_value)return 0;
     if((i->op==CIR_LOAD||i->op==CIR_STORE)&&s->values[i->a].block_value){
@@ -1439,14 +1450,15 @@ static unsigned lower(Fn *s,const CirInst *i) {
       AirCirLowerPolicy pol=s->target==CIR_TARGET_X86_64
           ?air_cir_policy_c23_x64():air_cir_policy_c23_generic();
       pol.emit_call=cir_emit_shared_call;
-      if(!(s->cur_shared_node&&air_cir_lower_call(s->shared_cir,s,&pol,
+      CirId dest=s->values[i->id].sret_dest;
+      if(dest||!(s->cur_shared_node&&air_cir_lower_call(s->shared_cir,s,&pol,
             s->cur_shared_node,a,args,&x))){
-        x=call(s,i->sym,a,args,types,nargs,t,cir_variadic(i),cir_nfixed(i));
+        x=call_result(s,dest,i->sym,a,args,types,nargs,t,cir_variadic(i),cir_nfixed(i));
         if(s->f.x64_skip_rax_setup&&cir_variadic(i)&&cir_private_direct_call(i))
           s->f.calls[s->f.ncalls-1].x64_skip_rax_setup=1;
         if(awide(t))x=widen_abi(s,x,t);
       }
-      if(s->f.ncalls&&cir_private_direct_call(i)&&i->sym&&s->callee_effects&&
+      if(!dest&&s->f.ncalls&&cir_private_direct_call(i)&&i->sym&&s->callee_effects&&
          cir_callee_is_readonly(s->callee_effects,i->sym)){
         s->f.calls[s->f.ncalls-1].mem_read_only=1;
         s->f.calls[s->f.ncalls-1].frame_read_only=1;
@@ -1634,6 +1646,8 @@ static void vector_local_use(Fn *s,const CirInst *i,CirId *root){
   }
 }
 
+#include "cir_air_sret.inc"
+
 static void prepare(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;
   bool private_frame_only=false,large_switch=false;
@@ -1809,6 +1823,7 @@ static void prepare(Fn *s) {
       export_if(s,j+1,ca->ops[n].address);export_if(s,j+1,ca->ops[n].value);
     }
   }
+  plan_sret(s);
   if(vec_cast_src){
     for(unsigned n=1;n<c->next_id;n++){
       Value *v=&s->values[n];
@@ -2328,9 +2343,8 @@ static void translate(Fn *s) {
           unsigned dst=frame(s,air_x64_result_home_bytes(f->sysv_ret_abi),8);
           out->result=copy_object(s,c->result,dst,out->result);
         }else if(s->memret){
-          unsigned dst=s->retbuf;
-          if(c->len>1){f->vars[dst].uses++;dst=put(s,AIR_VGET,AIR_U64,0,0,0,dst);}
-          out->result=copy_object(s,c->result,dst,out->result);
+          if(term_value!=s->return_local&&s->values[term_value].sret_dest!=UINT_MAX)
+            out->result=copy_object(s,c->result,return_buffer(s),out->result);
         }else if(term_value&&!empty_abi(c->result)){
           out->result=rv64_abi_extend(s,out->result,c->result);
         }
@@ -3478,7 +3492,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     Fn s={.src=m->fns[j],.symbols=&names,.module=m,
       .target=fn_target,.fn_align=fn_target!=CIR_TARGET_X86_64?2:4,
       .placement=placement[j],.asm_proof=&proof,.shared_cir=&shared_cir,
-      .callee_effects=callee_eff.nro?&callee_eff:NULL,
+      .callee_effects=callee_eff.htab?&callee_eff:NULL,
       .direct_risc_frame_offsets=options&&
         (options->features_valid?air_features_test(&options->features,AIR_OPT_FEATURE_DIRECT_RISC_FRAME):
                                 options->direct_risc_frame_offsets)&&
