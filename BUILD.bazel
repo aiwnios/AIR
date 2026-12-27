@@ -183,6 +183,7 @@ cc_library(
 cc_library(
     name = "assemblair_holyc_host",
     srcs = [
+        "src/e2k_decode.inc",
         "src/e2k_encode.c",
         "src/e2k_encode.h",
         "src/e2k_opcodes.inc",
