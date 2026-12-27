@@ -215,7 +215,7 @@ out:
   return result;
 }
 
-static uint64_t x64_frame_weights(const AirFunction *f, const AirAllocation *a,
+static inline uint64_t x64_frame_weights(const AirFunction *f, const AirAllocation *a,
                                   unsigned *weights) {
   return x64_frame_weights_ex(f, a, weights, NULL, NULL);
 }
