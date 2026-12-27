@@ -33,7 +33,7 @@ static bool cinline_expr(const Expr *e){
   case X_NEG:case X_BNOT:case X_NOT:
   case X_ADD:case X_SUB:case X_MUL:case X_DIV:case X_MOD:case X_SHL:case X_SHR:
   case X_AND:case X_XOR:case X_OR:case X_LT:case X_LE:case X_GT:case X_GE:case X_EQ:case X_NE:
-  case X_LAND:case X_LOR:case X_COMMA:case X_COND:case X_X64_CRC32:case X_X64_ROTATE:case X_X64_BMI:
+  case X_LAND:case X_LOR:case X_COMMA:case X_COND:case X_BRANCHLESS_CHOICE:case X_X64_CRC32:case X_X64_ROTATE:case X_X64_BMI:
     return cinline_expr(e->a)&&cinline_expr(e->b)&&cinline_expr(fe_expr_c(e));
   default:return false;
   }
@@ -293,7 +293,7 @@ static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool n
   case X_CAST:case X_DEREF:case X_INDEX:case X_NEG:case X_BNOT:case X_NOT:
   case X_ADD:case X_SUB:case X_MUL:case X_DIV:case X_MOD:case X_SHL:case X_SHR:
   case X_AND:case X_XOR:case X_OR:case X_LT:case X_LE:case X_GT:case X_GE:
-  case X_EQ:case X_NE:case X_LAND:case X_LOR:case X_COMMA:case X_COND:
+  case X_EQ:case X_NE:case X_LAND:case X_LOR:case X_COMMA:case X_COND:case X_BRANCHLESS_CHOICE:
   case X_ASSIGN:case X_PREINC:case X_PREDEC:case X_POSTINC:case X_POSTDEC:
     return cinline_cfg_expr(e->a,fn,budget,native,tiny,spec)&&
       (e->b==e->a||cinline_cfg_expr(e->b,fn,budget,native,tiny,spec))&&cinline_cfg_expr(fe_expr_c(e),fn,budget,native,tiny,spec);
@@ -506,7 +506,7 @@ static bool cinline_branchy_expr(const Expr *e,const Var *fn,unsigned *left,bool
   case X_NEG:case X_BNOT:case X_NOT:case X_ADD:case X_SUB:case X_MUL:
   case X_SHL:case X_SHR:case X_AND:case X_XOR:case X_OR:
   case X_LT:case X_LE:case X_GT:case X_GE:case X_EQ:case X_NE:
-  case X_LAND:case X_LOR:case X_COMMA:case X_COND:
+  case X_LAND:case X_LOR:case X_COMMA:case X_COND:case X_BRANCHLESS_CHOICE:
     return !address&&cinline_branchy_expr(e->a,fn,left,false)&&
       cinline_branchy_expr(e->b,fn,left,false)&&cinline_branchy_expr(fe_expr_c(e),fn,left,false);
   default:return false;

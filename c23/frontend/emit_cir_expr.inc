@@ -1123,6 +1123,14 @@ static CV cexpr(CL *c,const Expr *e){
     ci(c,(CirInst){.op=CIR_CALL,.type=cir_type(t),.sym="abort",.loc=l});
     ctrap(c,l);cplace(c,cblock(c),l);return 0;
   case X_INVALID_LITERAL:fe_error(l,"invalid compound literal reached lowering");
+  case X_BRANCHLESS_CHOICE: {
+    CV cond = cexpr(c, e->a);
+    cond = ccast(c, e->a->type, cond, c->boolean, l);
+    CV tv = cexpr(c, e->b);
+    CV fv = cexpr(c, e->c);
+    return ci(c, (CirInst){.op = CIR_SELECT, .type = cir_type(t),
+                           .a = tv, .b = fv, .yes = cond, .loc = l});
+  }
   case X_SOURCE_UNREACHABLE:
     ci(c,(CirInst){.op=CIR_SOURCE_UNREACHABLE,.loc=l});c->ended=true;
     cplace(c,cblock(c),l);return 0;

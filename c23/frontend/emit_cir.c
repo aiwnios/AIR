@@ -1414,7 +1414,7 @@ static bool croot_init_ok(const Expr *e,const Var *v,unsigned *budget){
     case X_NEG:case X_BNOT:case X_NOT:case X_ADD:case X_SUB:case X_MUL:
     case X_DIV:case X_MOD:case X_SHL:case X_SHR:case X_AND:case X_XOR:case X_OR:
     case X_LT:case X_LE:case X_GT:case X_GE:case X_EQ:case X_NE:
-    case X_LAND:case X_LOR:case X_COMMA:case X_COND:
+    case X_LAND:case X_LOR:case X_COMMA:case X_COND:case X_BRANCHLESS_CHOICE:
     case X_ASSIGN:case X_PREINC:case X_PREDEC:case X_POSTINC:case X_POSTDEC:break;
     case X_CALL:{
       const Expr *target=e->a;

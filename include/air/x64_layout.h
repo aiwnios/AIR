@@ -6603,13 +6603,14 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           unsigned tv = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
           unsigned fv = x64_read_xmm(s, f, a, L, v->c, x64_xmm_tmp1);
+          /* Guaranteed branchless scalar FP select via movq/cmovne/movq.
+           * Preserves exact bit patterns (including -0.0 and NaN payloads)
+           * and works on baseline SSE2 without emitting a conditional jump. */
+          x64_movq_f2i(s, L->tmp0, tv, f->use_avx);
+          x64_movq_f2i(s, L->tmp1, fv, f->use_avx);
           x64_test_rr(s, cond, cond);
-          unsigned jnz = x64_jcc_rel32(s, 0x5u);
-          x64_movapd(s, dst, fv);
-          unsigned jmp_end = x64_jmp_rel32(s);
-          x64_patch_rel32(s, jnz, (int32_t)(s->len - (jnz + 4)));
-          x64_movapd(s, dst, tv);
-          x64_patch_rel32(s, jmp_end, (int32_t)(s->len - (jmp_end + 4)));
+          x64_cmovcc(s, 0x5u /* ne */, L->tmp1, L->tmp0);
+          x64_movq_i2f(s, dst, L->tmp1, f->use_avx);
           x64_store_result_xmm(s, a, L, i, dst);
         } else {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
@@ -6621,7 +6622,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
               x64_cmp_value(s, f, a, L, cmp);
             cc = x64_cc_from_air((AirCc)cmp->aux);
           }
-          if ((f->x64_opt_flags & AIR_X64_OPT_CMOV_COST) &&
+          if (!v->aux && (f->x64_opt_flags & AIR_X64_OPT_CMOV_COST) &&
               x64_select_use_branch(f, k, v)) {
             if (!fused) x64_test_rr(s, cond, cond);
             unsigned jskip = x64_jcc_rel32(s, cc ^ 1);

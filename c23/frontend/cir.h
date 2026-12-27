@@ -46,7 +46,8 @@ typedef enum {
   CIR_VECTOR_LANE,  /* id: CIR_AGG(16|32B); a,b=vec; imm=AirVecLaneOp, hi=elem_bytes|(imm8<<8) */
   CIR_VECTOR_SPLAT, /* id: CIR_AGG(16|32B); a=scalar; imm=elem_bytes */
   CIR_VECTOR_MEM,   /* load: id!=0,a=ptr,b=0; store: id=0,a=ptr,b=vec,hi=bytes; imm=aligned */
-  CIR_VECTOR_BLENDV /* id: CIR_AGG(32B); a,b=vec, call->args[0]=mask, subop=elem_bytes */
+  CIR_VECTOR_BLENDV, /* id: CIR_AGG(32B); a,b=vec, call->args[0]=mask, subop=elem_bytes */
+  CIR_SELECT         /* id: scalar/ptr; a=true, b=false, yes=cond (guaranteed branchless) */
 } CirOp;
 
 

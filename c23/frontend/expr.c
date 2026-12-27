@@ -1378,6 +1378,52 @@ static Expr *library_designator(Tok t,const char *symbol,Type *result,
     Expr *e=mk(X_VAR,fn,t.loc,NULL,NULL);e->var=callee;return e;
 }
 
+static Type *conditional_pointee(Type *a,Type *b,bool array_quals);
+static bool branchless_choice_selectable(const Type *t){
+    if(!t)return false;
+    if(t->kind==TY_BOOL||t->kind==TY_ENUM||t->kind==TY_PTR)return true;
+    if(t->kind==TY_INT)return t->bits<=64;
+    if(t->kind==TY_FLOAT)return t->bits==32||t->bits==64;
+    return false;
+}
+static Expr *branchless_choice_builtin(Parser *p,Tok t){
+    p_expect(p,"(");
+    Expr *cond=p_value(p_assignment(p));
+    p_expect(p,",");
+    Expr *a=p_value(p_assignment(p));
+    p_expect(p,",");
+    Expr *b=p_value(p_assignment(p));
+    p_expect(p,")");
+    if(!fe_has_truth(cond->type))
+        fe_error(cond->loc,"branchless choice condition must be scalar");
+    Type *l=a->type,*r=b->type,*res=NULL;
+    if(arith(l)&&arith(r)){
+        if(!branchless_choice_selectable(l)||!branchless_choice_selectable(r))
+            fe_error(t.loc,"branchless choice requires selectable scalar or pointer arms");
+        a=promote(a);b=promote(b);res=fe_usual(a->type,b->type);
+        if(!branchless_choice_selectable(res))
+            fe_error(t.loc,"branchless choice result type is not selectable");
+    }else if(ptr(l)&&nullvalue(b)){
+        res=l;
+    }else if(ptr(r)&&nullvalue(a)){
+        res=r;
+    }else if(ptr(l)&&ptr(r)){
+        if(pointer_space_conflict(l->base,r->base))
+            fe_error(t.loc,"branchless choice arms point to disjoint address spaces");
+        bool array_quals=!p->options||p->options->gnu||p->options->c23;
+        Type *base=conditional_pointee(l->base,r->base,array_quals);
+        if(base)res=fe_ptr(base);
+    }
+    if(!res){
+        if(!branchless_choice_selectable(l)||!branchless_choice_selectable(r))
+            fe_error(t.loc,"branchless choice requires selectable scalar or pointer arms");
+        fe_error(t.loc,"incompatible types in branchless choice");
+    }
+    Expr *e=mk(X_BRANCHLESS_CHOICE,res,t.loc,cond,p_convert(a,res));
+    e->c=p_convert(b,res);
+    return e;
+}
+
 static Expr *expect_builtin(Parser *p,Tok t,bool with_probability){
     p_expect(p,"(");Expr *e=assign_in(p,p_assignment(p),sword());p_expect(p,",");
     Expr *hint=assign_in(p,p_assignment(p),sword());
@@ -1913,6 +1959,7 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
         }
         return overflow_builtin(p,t,s);
     case 'b':
+        if(!strcmp(s,"branchless_choice"))return branchless_choice_builtin(p,t);
         return bit_intrinsic(p,t,s);
     case 'c':
         if(!strncmp(s,"cimag",5)&&fe_float_width_suffix(s+5,&width))return complex_part_builtin(p,t,true,width);
@@ -2227,6 +2274,7 @@ static Expr *builtin(Parser *p,Tok t){
     if(t.text[1]!='_')return fe_eq(t,"_Generic")?generic(p,t):NULL;
     switch(t.text[2]){
     case 'b':
+        if(!strcmp(t.text,"__branchless_choice"))return branchless_choice_builtin(p,t);
         return strncmp(t.text,"__builtin_",10)?NULL:gnu_builtin(p,t,t.text+10);
     case 'a':
         if(!strncmp(t.text,"__atomic_",9))return gnu_atomic_builtin(p,t,t.text+9);

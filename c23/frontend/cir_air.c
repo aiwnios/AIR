@@ -1122,6 +1122,14 @@ static unsigned lower(Fn *s,const CirInst *i) {
     if(s->llvm_module)return lower_llvm_reg_guard(s,i);
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"inline assembly is not supported for this target");
     return lower_asm(s,i);
+  case CIR_SELECT: {
+    unsigned cond = get(s, i->yes);
+    /* aux=1 marks an explicit branchless choice: backends must never
+     * convert this AIR_SELECT back into a conditional branch. */
+    unsigned sel = put(s, AIR_SELECT, at, cond, a, 1, 0);
+    s->f.v[sel].c = b;
+    return sel;
+  }
   case CIR_PREFETCH:
     /* On targets without a baseline hint instruction or with a different
        emitter, dropping the hint is legal; the address expression was

@@ -665,7 +665,8 @@ typedef enum {
   X_VECTOR_SHR_BYTES, X_VECTOR_BITWISE, X_VECTOR_MOVNTDQ, X_POSIT_ARITH,
   X_POSIT_NEG, X_POSIT_CMP, X_POSIT_MATH, X_POSIT_STRING, X_FABS, X_ISINF,
   X_ABS, X_FPCLASSIFY, X_SOURCE_UNREACHABLE,
-  X_VECTOR_LANE, X_VECTOR_SPLAT, X_VECTOR_LOAD, X_VECTOR_STORE, X_VECTOR_BLENDV, X_X64_WMM
+  X_VECTOR_LANE, X_VECTOR_SPLAT, X_VECTOR_LOAD, X_VECTOR_STORE, X_VECTOR_BLENDV, X_X64_WMM,
+  X_BRANCHLESS_CHOICE
 } ExprKind;
 enum { FE_ATOMIC_GNU_FETCH = 1, FE_ATOMIC_FETCH_NEW = 2 };
 typedef struct FeNoDiscard FeNoDiscard;
@@ -758,7 +759,7 @@ static inline void fe_expr_clone_meta(Expr *dst,const Expr *src) {
 }
 /* Payload members overlap in the union; only these kinds own a third child. */
 static inline bool fe_expr_has_c(ExprKind k) {
-  return k == X_COND || k == X_ASSIGN || k == X_OVERFLOW || k == X_MEM_BUILTIN;
+  return k == X_COND || k == X_BRANCHLESS_CHOICE || k == X_ASSIGN || k == X_OVERFLOW || k == X_MEM_BUILTIN;
 }
 static inline Expr *fe_expr_c(const Expr *e) {
   return fe_expr_has_c((ExprKind)e->kind) ? e->c : NULL;

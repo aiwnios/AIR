@@ -480,12 +480,12 @@ static const char *const cir_op_names[]={
     "eq","ne","lt","le","gt","ge","ptradd","call","jump","branch","return","unreachable","asm","bit_intrinsic","va_start","va_copy","va_end","va_arg",
     "stack_save","stack_restore","vla_alloc","atomic","tls_addr","overflow","label_mark","label_addr","indirect_jump","frame_address","return_address","alloca","switch",
     "vector_cmp","vector_movemask","vector_shr_bytes","x64_crc32","gnu_setjmp","gnu_longjmp","vector_bitwise","x64_bmi","vector_movntdq","x64_pause","source_unreachable","prefetch",
-    "vector_lane","vector_splat","vector_mem","vector_blendv"};
+    "vector_lane","vector_splat","vector_mem","vector_blendv","select"};
 
 /* CIR has dense, stable opcode IDs. Retain the entire accepted range without
    fetching an unrelated diagnostic string for every verified instruction. */
 enum { CIR_OP_NAMES = sizeof cir_op_names / sizeof *cir_op_names };
-_Static_assert(CIR_OP_NAMES == CIR_VECTOR_BLENDV + 1, "CIR opcode names lost wire order");
+_Static_assert(CIR_OP_NAMES == CIR_SELECT + 1, "CIR opcode names lost wire order");
 static bool cir_op_known(CirOp op) {
   return (unsigned)op < CIR_OP_NAMES;
 }
@@ -594,6 +594,12 @@ void cir_verify_function(const CirFn *f) {
            i->type.kind!=CIR_AGG||i->type.size!=32||(i->subop!=4&&i->subop!=8))
           fe_error(i->loc,"CIR: malformed native vector blendv op");
         check_value(f,i->call->args[0],i);
+      }
+      if(i->op==CIR_SELECT){
+        if(!i->id||!i->a||!i->b||!i->yes||
+           (i->type.kind!=CIR_INT&&i->type.kind!=CIR_FLOAT&&i->type.kind!=CIR_PTR))
+          fe_error(i->loc,"CIR: malformed select operation");
+        check_value(f,i->yes,i);
       }
       if(i->op==CIR_X64_CRC32&&(!(f->x64_isa&FE_X64_CRC32)||!i->a||!i->b||i->type.kind!=CIR_INT||
           !(i->type.flags&CIR_UNSIGNED)||i->type.bits!=(i->imm==8?64:32)||

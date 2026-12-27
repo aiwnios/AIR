@@ -268,7 +268,7 @@ static void cir_inline_screen(const CirFn *f, CirInlineInfo *out) {
       case CIR_VECTOR_CMP: case CIR_VECTOR_MOVEMASK: case CIR_VECTOR_SHR_BYTES:
       case CIR_VECTOR_BITWISE: case CIR_VECTOR_MOVNTDQ:
       case CIR_VECTOR_LANE: case CIR_VECTOR_SPLAT: case CIR_VECTOR_MEM:
-      case CIR_VECTOR_BLENDV:
+      case CIR_VECTOR_BLENDV: case CIR_SELECT:
       case CIR_PREFETCH: case CIR_X64_PAUSE:
         break;
       default:
@@ -397,6 +397,7 @@ static bool cir_inline_clone_inst(CirInst *dst, const CirInst *src,
   }
   i.a = ids[i.a];
   i.b = ids[i.b];
+  if (i.op == CIR_SELECT) i.yes = ids[i.yes];
   if (i.id) i.id = ids[i.id];
   *dst = i;
   return true;
