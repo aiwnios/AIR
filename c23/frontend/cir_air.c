@@ -139,7 +139,8 @@ typedef struct {
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
   unsigned dispatch_scoped,dispatch_promoted,hot_dispatch_promoted,dispatch_words;
   DispatchWord *dispatch_word;
-  uint8_t *dispatch_raw_call;unsigned raw_calls;bool scalar_abi_carriers;
+  uint8_t *dispatch_raw_call;unsigned raw_calls;uint64_t raw_param_mask;
+  bool scalar_abi_carriers,scalar_record_result;
   bool large_dispatch_slots,full_dispatch_scope,allow_closed_dispatch,dispatch_cfg,dispatch_indirect,direct_scalar_homes;
   unsigned inner_promoted,inline_epochs;
   uint8_t *inline_local;
@@ -1953,6 +1954,7 @@ static void prepare(Fn *s) {
     if(s->cross)cross_entry_locals(s);
   }
   plan_hot_dispatch_homes(s);
+  s->scalar_record_result=s->direct_scalar_homes&&s->scalar_abi_carriers&&dispatch_integer_aggregate(c->result);
   if(s->scalar_abi_carriers&&(s->direct_scalar_homes||s->dispatch_cfg))plan_dispatch_raw_returns(s);
   for(unsigned n=1;n<c->next_id;n++){
     Value *v=&s->values[n];
@@ -1979,7 +1981,7 @@ static void prepare(Fn *s) {
     }else f->vars[s->values[n].var].type=word(s,s->values[n].type);
   }
   if(c->nparams>UINT_MAX/2-1)fe_error(s->at,"too many parameters");
-  s->memret=bymemory(c->result)&&!air_x87_result_slots(c->result.abi);f->sysv_ret_abi=(uint8_t)reg_abi(c->result);
+  s->memret=bymemory(c->result)&&!air_x87_result_slots(c->result.abi);f->sysv_ret_abi=s->scalar_record_result?0:(uint8_t)reg_abi(c->result);
   (void)word(s,c->result);
   size_t cap=c->nparams*2+1;
   f->argc=s->memret;f->param_cap=(unsigned)cap;
@@ -2349,6 +2351,8 @@ static void translate(Fn *s) {
       }
       for(size_t p=0;p<c->nparams;p++)if(empty_abi(c->params[p])) {
         s->args[p]=frame(s,1,c->params[p].align);
+      }else if(p<64&&(s->raw_param_mask&(UINT64_C(1)<<p))){
+        s->args[p]=words[s->param_slot[p]];
       }else if(s->param_abi[p]&&!air_x64_vec_abi_bytes(s->param_abi[p])){
         unsigned abi=s->param_abi[p],slot=s->param_slot[p];
         unsigned home=frame(s,16,c->params[p].align>8?c->params[p].align:8);
@@ -2521,7 +2525,13 @@ static void translate(Fn *s) {
         out->result=dst;
       }else{
         out->result=term_value&&!empty_abi(c->result)?get(s,term_value):rawimm(s,0);
-        if(f->sysv_ret_abi&&!air_x87_result_slots(f->sysv_ret_abi)){
+        /* The caller receives the low object bytes in RAX, not the
+           address of our temporary. Load exactly the declared width at
+           the original return point; never read padding past the object. */
+        if(s->scalar_record_result){
+          if(!s->dispatch_raw_call||!s->dispatch_raw_call[term_value])
+            out->result=put(s,AIR_LOAD,AIR_U64,out->result,0,(int)c->result.size,0);
+        }else if(f->sysv_ret_abi&&!air_x87_result_slots(f->sysv_ret_abi)){
           unsigned dst=frame(s,air_x64_result_home_bytes(f->sysv_ret_abi),8);
           out->result=copy_object(s,c->result,dst,out->result);
         }else if(s->memret){
@@ -4245,6 +4255,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       fe_warn(s.src->blocks[0].inst[0].loc,"local frame for %s is at least %d bytes (limit %u)",
               s.src->name,s.f.frame_size,options->warn_frame_gt);
     if(s.verbose_asm&&s.dispatch_scoped)fprintf(out,"\t# AIR dispatch scoped mem2reg %s: %u\n",s.src->name,s.dispatch_scoped);
+    if((s.raw_param_mask||s.scalar_record_result)&&(s.verbose_asm||options->opt_stats))
+      fprintf(out,"\t# AIR scalar ABI interfaces %s: args=%u result=%u\n",
+                  s.src->name,(unsigned)__builtin_popcountll(s.raw_param_mask),s.scalar_record_result);
     if(s.raw_calls&&(s.verbose_asm||options->opt_stats))
       fprintf(out,"\t# AIR scalar ABI call results %s: %u\n",s.src->name,s.raw_calls);
     if(s.direct_scalar_homes&&(s.verbose_asm||options->opt_stats)){
