@@ -69,13 +69,13 @@ with tempfile.TemporaryDirectory() as d:
         assert cir_has_call(ir,"sumtail") and not cir_has_call(ir,"swap"), (opt,ir.read_text())
         assert own_edge(obj,"weak_tail"), opt
         assert own_edge(obj,"non_tail"), opt
-        run(cc,opt,"-fPIE","-c",f,"-o",obj)
+        run(cc,opt,"--no-air-loop-vectorize","-fPIE","-c",f,"-o",obj)
         assert frameless(obj,"sumtail"), (opt,body(obj,"sumtail"))
         run(cc,opt,"-fPIE","--emit-cir",f,"-o",ir)
         assert not cir_has_call(ir,"sumtail"), (opt,ir.read_text())
         exe=p/"run"
         fr=p/"run.c";fr.write_text(source+main)
-        run(cc,opt,fr,"-o",exe)
+        run(cc,opt,"--no-air-loop-vectorize",fr,"-o",exe)
         assert frameless(exe,"sumtail"), (opt,body(exe,"sumtail"))
         run(exe,preexec_fn=small_stack)
         run(cc,opt,"-fno-optimize-sibling-calls","-fPIE","-c",f,"-o",obj)

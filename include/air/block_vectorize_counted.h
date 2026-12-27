@@ -139,6 +139,7 @@ typedef enum {
   AIR_VPO_MEM,   /* base[access] + i*width + u*vf*width */
   AIR_VPO_BCAST, /* private scratch broadcast slot */
   AIR_VPO_TEMP,  /* private per-chunk temporary vector slot */
+  AIR_VPO_IV,    /* descending packed unsigned induction lanes */
   AIR_VPO_ACC    /* private per-unroll reduction accumulator slot */
 } AirVpOpndKind;
 
@@ -226,6 +227,7 @@ typedef struct {
   int cond_invert;     /* 1 when then_blk is the false/fallthrough arm. */
   int is_search;       /* 1 for early-exit search loop. */
   int is_countdown;    /* 1 for post-tested `do { ... } while (--n)` pointer loop. */
+  int iv_only;         /* pure word induction expression; resident trial only */
   int reverse_index;   /* Pre-tested --n followed by base[n]. */
   int columns;         /* Four interleaved byte sums, count is in bytes. */
   unsigned column_slot[4];
@@ -4517,7 +4519,7 @@ static unsigned air_vp_estimate_values(const AirVpPlan *p, unsigned vec_bytes,
   /* fold block */
   for (unsigned i = 0; i < p->nreds; ++i)
     v += 16 + 10 * uf * (vec_bytes / 16) + p->reds[i].wrap32_sum;
-  (void)vf;
+  if (p->iv_only) v += 5u*vf + 6u*uf + 14u;
   return v;
 }
 
@@ -4530,6 +4532,7 @@ static int air_vp_select_vf_uf(AirVpPlan *p, const AirVpTargetModel *tm,
   if (!p->max_width || !p->nrecipes) return 0;
 
   unsigned max_uf = p->is_search ? 1u : (policy->unroll ? policy->unroll : AIR_CV_UNROLL);
+  if (p->iv_only && max_uf > 2u) max_uf=2u;
   if (p->nrecipes >= 4u && max_uf > 2u) max_uf = 2u;
   if (max_uf > 4u) max_uf = 4u;
   unsigned max_val_cap = policy->max_new_values ? policy->max_new_values : AIR_CV_MAX_NEW_VALUES;
@@ -4548,6 +4551,7 @@ static int air_vp_select_vf_uf(AirVpPlan *p, const AirVpTargetModel *tm,
   int single_iter_vec = p->has_start && ul == 4u && p->max_width == 4u;
   for (unsigned wi = 0; wi < nwidths; ++wi) {
     unsigned vb = widths[wi];
+    if (p->iv_only && vb>32u) continue; /* SSE2/AVX2 qword lane contract */
     if (single_iter_vec && vb != 16u) continue;
     unsigned elem_vf = vb / p->max_width;
     if (elem_vf < 2u || (elem_vf % ul) != 0) continue;
@@ -4560,6 +4564,9 @@ static int air_vp_select_vf_uf(AirVpPlan *p, const AirVpTargetModel *tm,
       chunk_cost += air_vp_recipe_cost(tm, &p->recipes[r], vb);
     }
     if (!legal) continue;
+    /* Register-only operations and one vector induction step, not the
+     * memory-to-memory recipe cost. Account for two-operand copies on SSE2. */
+    if (p->iv_only) chunk_cost=(p->nrecipes+1u)*(vb==16u?2u:1u);
 
     /* For mixed-width loops, require each access spans a whole byte count >= 1
      * and stays consistent with VF. */
@@ -4570,6 +4577,9 @@ static int air_vp_select_vf_uf(AirVpPlan *p, const AirVpTargetModel *tm,
        * Bound the total number of loop-carried SIMD registers. */
       if (p->columns && (vf != 8 || uf < 2)) continue;
       if (p->nreds * uf > 4u) continue;
+      /* XMM8..13 are the six call-free cross-block SIMD homes. The
+       * packed induction, its stride and each broadcast also live there. */
+      if (p->iv_only && p->nbcasts + uf + 2u > 6u) continue;
       if (single_iter_vec && uf != 1u) continue;
       unsigned step = vf * uf;
       unsigned est_vals = air_vp_estimate_values(p, vb, uf);
@@ -4584,6 +4594,7 @@ static int air_vp_select_vf_uf(AirVpPlan *p, const AirVpTargetModel *tm,
       for (unsigned r = 0; r < p->nreds; ++r)
         fold_c += 10u + 8u * uf * (vb / 16u);
       unsigned setup_c = guard_c + init_c + fold_c;
+      if (p->iv_only) setup_c += 8u + 4u*vf;
 
       /* Compute steady-state cost per step elements. */
       unsigned vec_iter_c = uf * chunk_cost + tm->vec_loop_ovh;
@@ -4731,6 +4742,11 @@ static void air_vp_emit_guard(AirFunction *w, const AirFunction *f,
         : air_vp_clone(w, f, p->limit_id, p, 0);
   }
   if (n == UINT_MAX) { n = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}); forced = 1; }
+  if (p->iv_only) {
+    unsigned min=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=p->min_trip});
+    *fail_out=air_vec_emit(w,(AirValue){.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_ULT,.a=n,.b=min});
+    return; /* No scaled addresses or overflow bounds for a countdown. */
+  }
   unsigned fail = UINT_MAX;
 #define VP_OR_FAIL(cond) do { \
     unsigned _c = (cond); \
@@ -5000,6 +5016,7 @@ static int air_vp_lane_rr_ok(int lane, unsigned width) {
  * vectors. Reject a mixed recipe graph instead of letting a memory
  * consumer read a temporary that was never stored. */
 static int air_vp_resident_ok(const AirVpPlan *p) {
+  if (p->iv_only) return p->is_x64 && p->vector_bytes<=32 && p->nreds==1;
   if (!p->is_x64 || !p->needs_scratch || p->is_search || p->is_countdown ||
       (!p->nbcasts && !p->nreds) || p->uf > 4)
     return 0;
@@ -5034,6 +5051,8 @@ static unsigned air_vp_slot(AirFunction *w, AirOp op, unsigned slot, unsigned va
   return air_vec_emit(w, (AirValue){.op = op, .type = AIR_SVEC, .vec_bytes = var->vec_bytes,
                                     .imm = slot, .a = value});
 }
+
+#include "block_vectorize_iv.h"
 
 static int air_vp_emit_init(AirFunction *w, const AirFunction *f,
                             const AirVpPlan *p, unsigned *mismatch, int resident) {
@@ -5177,6 +5196,7 @@ static int air_vp_emit_init(AirFunction *w, const AirFunction *f,
     }
   }
 
+  if (p->iv_only) air_vp_iv_init(w,p);
   /* Initialize reduction accumulators. */
   for (unsigned i = 0; i < p->nreds; ++i) {
     const AirVpRed *rd = &p->reds[i];
@@ -5260,6 +5280,7 @@ static int air_cv_lane_of_bit(AirVecBitOp bit) {
 
 static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
                                   const AirVpPlan *p, int resident) {
+  if (p->iv_only) return resident ? air_vp_iv_chunk(w,f,p) : UINT_MAX;
   unsigned i = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
                                           .imm = p->index});
   /* A complete descending chunk owns [remaining-step, remaining).
@@ -5832,7 +5853,7 @@ static void air_vp_emit_fold(AirFunction *w, const AirVpPlan *p, int resident) {
     if (resident) {
       /* Combine independent accumulators at full width. Only the final
        * reduction needs to communicate with a scalar register. */
-      unsigned base = w->nvars - p->nreds * p->uf + ri * p->uf;
+      unsigned base = w->nvars - 2u*p->iv_only - p->nreds * p->uf + ri * p->uf;
       unsigned av = air_vp_slot(w, AIR_VGET, base, 0);
       for (unsigned u = 1; u < p->uf; ++u) {
         unsigned next = air_vp_slot(w, AIR_VGET, base + u, 0);
@@ -6149,7 +6170,7 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
   w->bcap = f->nb + inserted;
   w->frame_size = f->frame_size + (p->needs_scratch ? (int)p->scratch_bytes : 0);
   if (resident) {
-    unsigned count = p->nbcasts + p->nreds * p->uf;
+    unsigned count = p->nbcasts + p->nreds * p->uf + 2u*p->iv_only;
     if (f->varcap < f->nvars || count > f->varcap - f->nvars) return 0;
     for (unsigned j = 0; j < count; ++j)
       w->vars[w->nvars++] = (AirVar){.type = AIR_SVEC, .vec_bytes = p->vector_bytes};
@@ -6325,6 +6346,7 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
                           p->is_search ? "search" :
                           p->has_if_conv ? "ifconv" :
                           p->columns ? (p->ptr_backward ? "reverse-columns" : "columns") :
+                          p->iv_only ? "induction-reduce" :
                           p->reverse_index ? "reverse-reduce" :
                           p->nreds > 1 ? "multi-reduce" :
                           p->nreds ? "reduce" :
@@ -6423,10 +6445,14 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
     AirVpPlan p = {0};
     int prebuilt = 0;
     if (!air_vp_match_cfg(f, &cfg, h, &p)) {
+      const char *why=p.reject_reason;
       if (air_vp_match_countdown(f, &cfg, &aa_facts, have_aa, h, &p) ||
-          (trial && air_vp_match_sums(f, &cfg, &aa_facts, have_aa, h, &p, 0))) {
+          (trial && air_vp_match_sums(f, &cfg, &aa_facts, have_aa, h, &p, 0)) ||
+          (trial && f->is_aot && target==AIR_TARGET_X64_SYSV &&
+           (f->x64_opt_flags&AIR_X64_OPT_AGGRESSIVE_AOT) && air_vp_match_iv(f,&cfg,h,&p))) {
         prebuilt = 1;
       } else {
+        p.reject_reason=why;
         if (trace_rej) {
           unsigned hpreds[8], np = air_vp_cfg_preds(&cfg, h, hpreds, 8);
           int is_loop = 0;

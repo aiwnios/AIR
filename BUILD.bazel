@@ -1289,6 +1289,7 @@ cc_test(
         ("cross_alloc", ["$(rootpath :aircc)"]),
         ("cross_simd", ["$(rootpath :aircc)"]),
         ("cross_sums", ["$(rootpath :aircc)"]),
+        ("vplan_iv_reduce", ["$(rootpath :aircc)", "gcc"]),
         ("retain_values", ["$(rootpath :aircc)"]),
         ("cross_ssa", ["$(rootpath :aircc)"]),
         ("global_regalloc_policy", ["$(rootpath :aircc)"]),

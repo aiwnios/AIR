@@ -210,3 +210,30 @@ lane, but folding across residues would mix separate outputs. Preserve the
 32-byte exit scratch reservation until there is an equivalent four-result
 extraction. The packed proof and tests do not depend on a particular
 implementation of ordinary signed or unsigned horizontal sums.
+
+## Unsigned induction-only reductions
+
+In native x86-64 SysV C at `-O3-aggressive`, the resident VPlan also
+recognizes pre-tested word countdowns with no loads in the body. For
+example, `while (n) { acc += (n ^ key) & mask; --n; }` can run entirely
+in SIMD registers on the vector backedge. A scalar self-tail call must
+first have been converted to a real CFG loop; an interposable public
+function in a PIC object does not meet that requirement.
+
+The plan requires an unsigned 64-bit counter decremented by exactly one,
+one unsigned ADD or XOR accumulator, and a bounded expression over the
+old counter, constants and invariant words using AND, OR, XOR, ADD or SUB.
+Header copies are allowed only if they snapshot immutable-within-header
+roots; a read after a carried slot is overwritten is not silently treated
+as the old value. The scalar header runs after the fold, including for a
+zero remainder, so downstream snapshot values remain correct. Volatile
+accesses, other side effects and accumulator feedback are rejected.
+
+The guarded prefix uses SSE2 or AVX2 lanes; the reduction combines the
+partial sums or XORs with the scalar seed exactly once. Short trips fall
+through the original scalar path. The cost and register-pressure gates
+can decline a legal expression or lower the unroll factor. Ordinary
+`-O2`/`-O3` defaults and JIT tiers are unchanged. Use
+`--no-air-loop-vectorize` or `--no-air-cross-simd` to veto the path;
+`AIR_CV_TRACE=1` prints `shape=induction-reduce` only for a committed
+plan. See [the executable oracle and code-shape test](../tests/c23/vplan_iv_reduce.py).
