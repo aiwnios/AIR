@@ -124,6 +124,8 @@ typedef struct {unsigned value;uint8_t width;} RegwordLocal;
 typedef struct FrameAsmRef {struct FrameAsmRef *next;unsigned raw_index;const char *symbol;int64_t offset;} FrameAsmRef;
 typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
+  CirId *tail_source;uint8_t *tail_shift,*tail_no_store;
+  unsigned tail_word_objects;bool tail_word_requested;
   unsigned direct_frame_offsets;
   bool direct_risc_frame_offsets; /* opt-in shared typed PTRADD normalization */
   unsigned *blockmap,*args,cur; SrcLoc at; const CirModule *module;
@@ -1008,6 +1010,15 @@ static unsigned lower_vector(Fn *s,const CirInst *i){
 }
 
 static unsigned lower(Fn *s,const CirInst *i) {
+  if(s->tail_source){
+    if(i->op==CIR_STORE&&s->tail_no_store[i->a])return 0;
+    if(i->op==CIR_LOAD&&s->tail_source[i->id]){
+      unsigned a=get(s,s->tail_source[i->id]);
+      if(s->tail_shift[i->id])a=put(s,AIR_SHR,AIR_U64,a,rawimm(s,s->tail_shift[i->id]),0,0);
+      return normalize(s,a,i->type);
+    }
+  }
+
   if(s->stored_local){
     bool forward=i->op==CIR_LOAD&&s->stored_local==i->a&&same_forwarded_type(s->stored_type,i->type);
     /* One immediately following access at a time; don't cross a call,
@@ -1734,7 +1745,9 @@ static void vector_local_use(Fn *s,const CirInst *i,CirId *root){
 
 #include "cir_air_sret.inc"
 
+#include "cir_tail_word_extract.inc"
 static void prepare(Fn *s) {
+  tail_word_plan(s);
   const CirFn *c=s->src;AirFunction *f=&s->f;
   bool private_frame_only=false,large_switch=false;
   /* Beyond the small CFG limit, exporting each entry address can cost
@@ -4081,6 +4094,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         }
       }
       if(debug_tail&&options->verbose_asm)fprintf(out,"\t# AIR tail-local proof %s\n",s.src->name);
+      s.tail_word_requested=options->tail_word_forward;
       s.forward_local_stores=options->forward_local_stores&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       s.scalar_mem2reg=options->scalar_mem2reg&&c23_passes_safe(s.src,homes_options,false,false);
       s.dispatch_only_provenance=options->block_provenance==CIR_HOME_BLOCK_DISPATCH;
@@ -4224,6 +4238,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         if(s.verbose_asm)fprintf(out,"\t# AIR frame chain %s: no dummy scratch\n",s.src->name);
       }
     }
+    if(s.verbose_asm&&s.tail_word_objects)fprintf(out,"\t# AIR tail-word extract %s: objects=%u\n",s.src->name,s.tail_word_objects);
     if(retain_trace){
       unsigned reads=0,writes=0;
       for(unsigned vi=0;vi<s.f.nv;vi++){reads+=s.f.v[vi].op==AIR_VGET;writes+=s.f.v[vi].op==AIR_VSET;}
@@ -4812,7 +4827,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     free(s.f.switches);free(s.f.switch_cases);
     free(regleaf.inst);
     free(s.debug_locs);free(s.debug_rows);
-    free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.regword_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
+    free(s.tail_source);free(s.tail_shift);free(s.tail_no_store);free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.regword_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
     if(hazard_certs){
       for(unsigned bi=0;bi<s.f.nb;bi++)air_cir_hazard_certificate_dispose(&hazard_certs[bi]);
       free(hazard_certs);

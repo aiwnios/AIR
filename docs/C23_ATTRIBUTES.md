@@ -96,3 +96,11 @@ extra CFG joins. A side-effecting condition, statement expression, labels,
 control exits, inline asm or variably modified declaration prevents this
 simplification. Use `--no-air-tail-once-blocks` to retain the old layout.
 Neither optimization changes mandatory tail-call semantics.
+
+`--air-tail-word-forward` also applies only to bounded optimized scalar
+handlers. It forwards unsigned byte reads at constant offsets from the last
+full integer write to a private 2-, 4- or 8-byte local in the **same block**
+on little-endian x86-64. All pointer uses are checked for the entire function.
+Unknown offsets, escaping addresses, volatile/atomic access, partial writes,
+and a load lacking a dominating full write in its block all veto the candidate.
+Disable it with `--no-air-tail-word-forward`.

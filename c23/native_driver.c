@@ -1527,6 +1527,7 @@ static void help(void) {
          "  --[no-]air-loop-cache                    Private loop scalar cache (explicit opt-in)\n"
          "  --[no-]air-x64-scalar-fp-mem           Fold scalar FP memory operands (opt-in at -O3, aggressive default)\n"
          "  --[no-]air-tail-handler-homes       Prove scalar homes in optimized debug tail handlers (-O3)\n"
+         "  --[no-]air-tail-word-forward        Forward unsigned byte slices of private words in tail handlers (-O3)\n"
          "  --[no-]air-tail-once-blocks         Flatten safe literal do/while(0) in mandatory tail handlers (-O3)\n"
          "  --[no-]air-large-dispatch-leaves     Inline small private record leaves in large x64 dispatches (-O3)\n"
          "  --[no-]air-inline-constant-dispatch     Inline private constant switches (aggressive default)\n"

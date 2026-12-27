@@ -64,6 +64,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("rotate-idioms", rotate_idioms, 0) \
   X("inline-constant-dispatch", inline_constant_dispatch, false) \
   X("tail-handler-homes", tail_handler_homes, false) \
+  X("tail-word-forward", tail_word_forward, false) \
   X("tail-once-blocks", tail_once_blocks, false) \
   X("large-dispatch-leaves", large_dispatch_leaves, false) \
   X("inline-branchy", inline_branchy, 0) \
