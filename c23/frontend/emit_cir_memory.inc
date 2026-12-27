@@ -36,23 +36,33 @@ static void cmemloop(CL *c,CV dst,CV other,CV n,bool set,bool backward,bool vol,
     cstore(c,c->u64,left,after,at);cjump(c,tests[pass],at);
   }
 }
+/* memcmp and memchr both scan in ascending order, testing n before any
+   load. Keep their mismatch/match exits separate, including the result. */
+typedef struct { CB test,advance,stop,done;CV pos; } CBoundedScan;
+static CBoundedScan cbyte_scan(CL *c,CV index,CV n,SrcLoc at){
+  CB test=cblock(c),body=cblock(c),advance=cblock(c),stop=cblock(c),done=cblock(c);
+  cjump(c,test,at);cplace(c,test,at);
+  CV pos=cload(c,c->u64,index,at),remains=cbinary(c,X_LT,c->u64,pos,n,at);
+  cbranch(c,remains,body,done,at);cplace(c,body,at);
+  return (CBoundedScan){test,advance,stop,done,pos};
+}
+static void cbyte_advance(CL *c,CB advance,CB test,CV index,CV pos,SrcLoc at){
+  cplace(c,advance,at);
+  CV next=cbinary(c,X_ADD,c->u64,pos,cint(c,c->u64,1,at),at);
+  cstore(c,c->u64,index,next,at);cjump(c,test,at);
+}
 static CV cmemcompare(CL *c,CV a,CV b,CV n,SrcLoc at){
   CV index=ctmp(c,c->u64,at),result=ctmp(c,c->sint,at);
   CV zero=cint(c,c->u64,0,at),zero_result=cint(c,c->sint,0,at);
   cstore(c,c->u64,index,zero,at);cstore(c,c->sint,result,zero_result,at);
-  CB test=cblock(c),body=cblock(c),advance=cblock(c),diff=cblock(c),done=cblock(c);
-  cjump(c,test,at);cplace(c,test,at);
-  CV pos=cload(c,c->u64,index,at),remains=cbinary(c,X_LT,c->u64,pos,n,at);
-  cbranch(c,remains,body,done,at);cplace(c,body,at);
-  CV left=cmemload(c,c->u8,a,pos,at),right=cmemload(c,c->u8,b,pos,at);
+  CBoundedScan scan=cbyte_scan(c,index,n,at);
+  CV left=cmemload(c,c->u8,a,scan.pos,at),right=cmemload(c,c->u8,b,scan.pos,at);
   CV equal=cequal(c,c->u8,left,right,at);
-  cbranch(c,equal,advance,diff,at);cplace(c,advance,at);
-  CV one=cint(c,c->u64,1,at),next=cbinary(c,X_ADD,c->u64,pos,one,at);
-  cstore(c,c->u64,index,next,at);cjump(c,test,at);
-  cplace(c,diff,at);
+  cbranch(c,equal,scan.advance,scan.stop,at);cbyte_advance(c,scan.advance,scan.test,index,scan.pos,at);
+  cplace(c,scan.stop,at);
   CV x=ccast(c,c->u8,left,c->sint,at),y=ccast(c,c->u8,right,c->sint,at);
   CV d=cbinary(c,X_SUB,c->sint,x,y,at);
-  cstore(c,c->sint,result,d,at);cjump(c,done,at);cplace(c,done,at);
+  cstore(c,c->sint,result,d,at);cjump(c,scan.done,at);cplace(c,scan.done,at);
   return cload(c,c->sint,result,at);
 }
 /* Match memchr's sequential, first-match access semantics. A wide load
@@ -62,17 +72,12 @@ static CV cmemsearch(CL *c,CV source,CV needle,CV n,SrcLoc at){
   CV zero=cint(c,c->u64,0,at);
   cstore(c,c->u64,index,zero,at);
   cstore(c,c->ptr,result,ccast(c,c->u64,zero,c->ptr,at),at);
-  CB test=cblock(c),body=cblock(c),advance=cblock(c),found=cblock(c),done=cblock(c);
-  cjump(c,test,at);cplace(c,test,at);
-  CV pos=cload(c,c->u64,index,at),remains=cbinary(c,X_LT,c->u64,pos,n,at);
-  cbranch(c,remains,body,done,at);cplace(c,body,at);
-  CV address=cptroff(c,source,pos,at),byte=cload(c,c->u8,address,at);
-  cbranch(c,cequal(c,c->u8,byte,needle,at),found,advance,at);
-  cplace(c,advance,at);
-  CV next=cbinary(c,X_ADD,c->u64,pos,cint(c,c->u64,1,at),at);
-  cstore(c,c->u64,index,next,at);cjump(c,test,at);
-  cplace(c,found,at);cstore(c,c->ptr,result,address,at);cjump(c,done,at);
-  cplace(c,done,at);return cload(c,c->ptr,result,at);
+  CBoundedScan scan=cbyte_scan(c,index,n,at);
+  CV address=cptroff(c,source,scan.pos,at),byte=cload(c,c->u8,address,at);
+  cbranch(c,cequal(c,c->u8,byte,needle,at),scan.stop,scan.advance,at);
+  cbyte_advance(c,scan.advance,scan.test,index,scan.pos,at);
+  cplace(c,scan.stop,at);cstore(c,c->ptr,result,address,at);cjump(c,scan.done,at);
+  cplace(c,scan.done,at);return cload(c,c->ptr,result,at);
 }
 /* Byte-at-a-time loads stop at the first NUL without reading beyond the
    source object or crossing an inaccessible page after the terminator. */
@@ -85,9 +90,7 @@ static CV cstrlen(CL *c,CV source,SrcLoc at){
   CV byte=cmemload(c,c->u8,source,pos,at);
   CV nul=cequal(c,c->u8,byte,cint(c,c->u8,0,at),at);
   cbranch(c,nul,done,advance,at);
-  cplace(c,advance,at);
-  CV next=cbinary(c,X_ADD,c->u64,pos,cint(c,c->u64,1,at),at);
-  cstore(c,c->u64,index,next,at);cjump(c,test,at);
+  cbyte_advance(c,advance,test,index,pos,at);
   cplace(c,done,at);return cload(c,c->u64,index,at);
 }
 static CV cclear_padding(CL *c,const Expr *e){

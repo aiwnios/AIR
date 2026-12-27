@@ -29,6 +29,16 @@ static Type *generic_atomic_data_type(Type *raw,const Expr *ptr){
   if(!ptr->type->base->is_volatile)return raw;
   Type *t=fe_alloc(sizeof(*t));*t=*raw;t->is_volatile=true;return t;
 }
+/* Only a failed compare-exchange writes the observed value to expected.
+   The comparison type and expected storage type need not be identical. */
+static CV ccompare_exchange_result(CL *c,Type *t,Type *expected,CV addr,CV old,
+                                   CV initial,Type *result,SrcLoc l){
+  CV equal=cequal(c,t,old,initial,l);
+  CB fail=cblock(c),done=cblock(c);
+  cbranch(c,equal,done,fail,l);cplace(c,fail,l);
+  cstore(c,expected,addr,old,l);cjump(c,done,l);cplace(c,done,l);
+  return ccast(c,c->sint,equal,result,l);
+}
 static CV cgatomic_generic(CL *c,const Expr *e,const CV *a){
   Type *raw=fe_integer((unsigned)e->integer*8,true,4);
   const char *name=e->int_bytes+8;
@@ -47,11 +57,7 @@ static CV cgatomic_generic(CL *c,const Expr *e,const CV *a){
   CV initial=cload(c,btype,a[1],l);
   CV desired=cload(c,generic_atomic_data_type(raw,d),a[2],l);
   CV old=catomic(c,C_ATOMIC_COMPARE,raw,a[0],initial,desired,l);
-  CV equal=cequal(c,raw,old,initial,l);
-  CB fail=cblock(c),done=cblock(c);
-  cbranch(c,equal,done,fail,l);cplace(c,fail,l);
-  cstore(c,btype,a[1],old,l);cjump(c,done,l);cplace(c,done,l);
-  return ccast(c,c->sint,equal,e->type,l);
+  return ccompare_exchange_result(c,raw,btype,a[1],old,initial,e->type,l);
 }
 static CV catomic_expr(CL *c,const Expr *e){
   const char *name=e->int_bytes;SrcLoc l=e->loc;
@@ -88,11 +94,7 @@ static CV catomic_expr(CL *c,const Expr *e){
     if(expected->kind==TY_INT&&t->kind==TY_INT&&expected->uns!=t->uns)
       initial=ccast(c,expected,initial,t,l);
     CV old=catomic(c,C_ATOMIC_COMPARE,t,a[0],initial,a[2],l);
-    CV equal=cequal(c,t,old,initial,l);
-    CB fail=cblock(c),done=cblock(c);
-    cbranch(c,equal,done,fail,l);cplace(c,fail,l);
-    cstore(c,expected,a[1],old,l);cjump(c,done,l);cplace(c,done,l);
-    return ccast(c,c->sint,equal,e->type,l);
+    return ccompare_exchange_result(c,t,expected,a[1],old,initial,e->type,l);
   }
   static const char *const names[]={"fetch_add","fetch_sub","fetch_and","fetch_or","fetch_xor","fetch_nand"};
   for(size_t j=0;j<sizeof names/sizeof(*names);j++)if(!strcmp(name,names[j])){

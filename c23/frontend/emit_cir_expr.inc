@@ -109,6 +109,24 @@ static unsigned ctbaa_access(CL *c,const Expr *e) {
     cls=AIR_AA_C_PTR;
   return cls?(AIR_AA_C_SCALAR_TAG|AIR_AA_C_DECLARED|cls):0;
 }
+/* A bit-field load and the value of its assignment use the same signed
+   extension of an already-truncated carrier. */
+static CV cfield_value(CL *c,Type *carrier,CV bits,const Expr *field){
+  unsigned w=field->field->bit_width;
+  if(w<carrier->bits&&!field->type->uns){
+    uint64_t lo,hi;cwidth_mask(1,&lo,&hi);cbits_shift_left(&lo,&hi,w-1);
+    CV sign=ccarrier_bits(c,carrier,lo,hi,field->loc);
+    bits=cbinary(c,X_SUB,carrier,cbinary(c,X_XOR,carrier,bits,sign,field->loc),sign,field->loc);
+  }
+  return ccast(c,carrier,bits,field->type,field->loc);
+}
+/* Preserve surrounding bits with precisely one original-width read only
+   when a partial byte is written. 'byte' carries the field's volatility. */
+static void cfield_store_byte(CL *c,Type *byte,CV p,CV v,uint8_t mask,SrcLoc at){
+  if(mask!=255)v=cbinary(c,X_OR,byte,v,
+      cbinary(c,X_AND,byte,cload(c,byte,p,at),cint(c,byte,(uint8_t)~mask,at),at),at);
+  cstore(c,byte,p,v,at);
+}
 static CV cfield_read(CL *c,const Expr *e,CV p){
   if(e->kind!=X_FIELD||!e->field->bit_width){
     unsigned tag=ctbaa_access(c,e);
@@ -141,13 +159,8 @@ static CV cfield_read(CL *c,const Expr *e,CV p){
   if(width<u->bits){
     uint64_t lo,hi;cwidth_mask(width,&lo,&hi);
     v=cbinary(c,X_AND,u,v,ccarrier_bits(c,u,lo,hi,e->loc),e->loc);
-    if(!e->type->uns){
-      lo=0;hi=0;cwidth_mask(1,&lo,&hi);cbits_shift_left(&lo,&hi,width-1);
-      CV sign=ccarrier_bits(c,u,lo,hi,e->loc);
-      v=cbinary(c,X_SUB,u,cbinary(c,X_XOR,u,v,sign,e->loc),sign,e->loc);
-    }
   }
-  return ccast(c,u,v,e->type,e->loc);
+  return cfield_value(c,u,v,e);
 }
 static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
   if(lhs->type->kind==TY_VECTOR&&lhs->type->is_volatile)
@@ -167,8 +180,7 @@ static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
       CV q=cptroff(c,p,cint(c,c->i64,i,l),l);
       CV tmp=i?cbinary(c,X_SHR,u,truncated,ccarrier_bits(c,u,8*i,0,l),l):truncated;
       CV b=ccast(c,u,tmp,&byte,l);
-      if(m!=255)b=cbinary(c,X_OR,&byte,b,cbinary(c,X_AND,&byte,cload(c,&byte,q,l),cint(c,&byte,(unsigned char)~m,l),l),l);
-      cstore(c,&byte,q,b,l);
+      cfield_store_byte(c,&byte,q,b,m,l);
     }
     if(bytes>16){
       /* Bits 128.. of (value << off) belong to the byte after the carrier. */
@@ -177,19 +189,12 @@ static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
       CV q=cptroff(c,p,cint(c,c->i64,16,l),l);
       CV src=ccast(c,u,cbinary(c,X_SHR,u,raw,ccarrier_bits(c,u,128-off,0,l),l),&byte,l);
       CV b=cbinary(c,X_AND,&byte,src,cint(c,&byte,em,l),l);
-      if(em!=255)
-        b=cbinary(c,X_OR,&byte,b,cbinary(c,X_AND,&byte,cload(c,&byte,q,l),cint(c,&byte,(unsigned char)~em,l),l),l);
-      cstore(c,&byte,q,b,l);
+      cfield_store_byte(c,&byte,q,b,em,l);
       truncated=cbinary(c,X_OR,u,truncated,
         cbinary(c,X_SHL,u,ccast(c,&byte,src,u,l),ccarrier_bits(c,u,128-off,0,l),l),l);
     }
     if(off)truncated=cbinary(c,X_SHR,u,truncated,ccarrier_bits(c,u,off,0,l),l);
-    if(w<u->bits&&!lhs->type->uns){
-      uint64_t lo,hi;lo=0;hi=0;cwidth_mask(1,&lo,&hi);cbits_shift_left(&lo,&hi,w-1);
-      CV sign=ccarrier_bits(c,u,lo,hi,l);
-      truncated=cbinary(c,X_SUB,u,cbinary(c,X_XOR,u,truncated,sign,l),sign,l);
-    }
-    return ccast(c,u,truncated,lhs->type,l);
+    return cfield_value(c,u,truncated,lhs);
   }
   unsigned tag=ctbaa_access(c,lhs);
   if(tag)ci(c,(CirInst){.op=CIR_STORE,.type=cir_type(lhs->type),.a=p,.b=v,

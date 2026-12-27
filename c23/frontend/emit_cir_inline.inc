@@ -165,8 +165,7 @@ static bool cinline_forward_plan(const Expr *call,CInlinePlan *p,bool allow_stat
   if(target->kind!=X_VAR||target->var->kind!=V_FUNCTION||target->var->internal||target->var->body||
      (ta&&ta->returns_twice))return false;
   const char *name=linkname(target->var);
-  if(!strncmp(name,"__builtin_",10)||!strncmp(name,"__air_",6)||!strcmp(name,"setjmp")||
-     !strcmp(name,"_setjmp")||!strcmp(name,"sigsetjmp")||!strcmp(name,"__sigsetjmp"))return false;
+  if(!strncmp(name,"__builtin_",10)||!strncmp(name,"__air_",6)||cir_setjmp_symbol_arity(name))return false;
   *p=(CInlinePlan){.fn=f,.ret=r};
   const Expr *actual=call->b;
   for(const Var *v=ft->params;v;v=v->next){
@@ -281,7 +280,7 @@ static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool n
     }
     if(spec&&!target->var->internal){
       const char *nm=linkname(target->var);
-      if(!strcmp(nm,"setjmp")||!strcmp(nm,"_setjmp")||!strcmp(nm,"sigsetjmp")||!strcmp(nm,"__sigsetjmp"))
+      if(cir_setjmp_symbol_arity(nm))
         return false;
     }
     for(const Expr *arg=e->b;arg;arg=arg->next){
@@ -348,8 +347,7 @@ static bool cinline_gnu_forward_return(const Var *fn,const Expr *e){
      !fe_types_compatible(target->var->type,ft,false)||
      (ta&&ta->returns_twice))return false;
   const char *name=linkname(target->var);
-  if(!strncmp(name,"__builtin_",10)||!strncmp(name,"__air_",6)||!strcmp(name,"setjmp")||
-     !strcmp(name,"_setjmp")||!strcmp(name,"sigsetjmp")||!strcmp(name,"__sigsetjmp"))return false;
+  if(!strncmp(name,"__builtin_",10)||!strncmp(name,"__air_",6)||cir_setjmp_symbol_arity(name))return false;
   for(const Expr *a=e->b;a;a=a->next)
     if(!cinline_cfg_type(a->type)||!cinline_gnu_forward_arg(a,fn,&budget))return false;
   return true;

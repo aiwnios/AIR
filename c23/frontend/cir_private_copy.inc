@@ -105,6 +105,17 @@ static CirId copy_index(const CirInst *v,CirId cell,bool uns){
   return v[4].a;
 }
 
+/* The private-array and sealed-wrapper forms all require exactly one
+ * typed increment of their private counter followed by a jump to head. */
+static bool byte_counter_latch(const CirBlock *l,CirId cell,CirId head,unsigned bits,bool uns){
+  if(l->len!=5)return false;
+  const CirInst *x=l->inst;
+  return copy_const(x,bits,uns,1)&&x[1].op==CIR_LOAD&&x[1].a==cell&&copy_int(x+1,bits,uns)&&
+         x[2].op==CIR_ADD&&copy_int(x+2,bits,uns)&&x[2].a==x[1].id&&x[2].b==x[0].id&&
+         x[3].op==CIR_STORE&&copy_int(x+3,bits,uns)&&x[3].a==cell&&x[3].b==x[2].id&&
+         x[4].op==CIR_JUMP&&x[4].yes==head;
+}
+
 /* A removed definition cannot be exported across an edge; the induction
  * cell cannot be observed later. Propagate private-object identity through
  * PTRADD only. Any other use than a nonvolatile byte access would either
@@ -169,12 +180,7 @@ static bool cir_match_private_byte_loop(const CirFn *f,const CirCopyFacts *g,
      w[12].op!=CIR_JUMP)return false;
   CirId latch=w[12].yes;
   if(latch==head||latch==body||latch==done||g->pred[latch-1]!=copy_bit(body))return false;
-  CirBlock *l=&f->blocks[latch-1];
-  if(l->len!=5)return false;
-  const CirInst *x=l->inst;
-  if(!copy_const(x,32,true,1)||!copy_load(x+1,cell,32)||
-     x[2].op!=CIR_ADD||!copy_int(x+2,32,true)||x[2].a!=x[1].id||x[2].b!=x[0].id||
-     !copy_store(x+3,cell,x[2].id,32)||x[4].op!=CIR_JUMP||x[4].yes!=head)return false;
+  if(!byte_counter_latch(&f->blocks[latch-1],cell,head,32,true))return false;
   uint64_t incoming=g->pred[head-1], back=copy_bit(latch), ext=incoming&~back;
   if(!(incoming&back)||!ext||(ext&(ext-1))||!(ext&g->reachable))return false;
   CirId pre=copy_first(ext);
@@ -228,6 +234,27 @@ static bool copy_param_home(const CirInst *p,unsigned index){
 static bool copy_ptr_load(const CirInst *i,CirId home){
   return i->op==CIR_LOAD&&copy_ptr(i)&&i->a==home;
 }
+/* Both sealed wrappers end the header with (index < bound), an unqualified
+ * bool cast (optionally unsigned), then a branch to body or a sole void
+ * return. Validate IDs before using them to index the block array. */
+static const CirInst *sealed_byte_body(const CirFn *f,CirId head,const CirInst *lt,
+                                        CirId index,CirId bound,size_t body_len){
+  const CirInst *cast=lt+1,*br=lt+2;
+  if(lt->op!=CIR_LT||!copy_int(lt,32,false)||lt->a!=index||lt->b!=bound||
+     cast->op!=CIR_CAST||cast->a!=lt->id||cast->type.kind!=CIR_INT||
+     cast->type.bits!=1||cast->type.size!=1||!(cast->type.flags&CIR_BOOL)||
+     (cast->type.flags&~(CIR_BOOL|CIR_UNSIGNED))||br->op!=CIR_BRANCH||br->a!=cast->id)return NULL;
+  CirId body=br->yes,done=br->no;
+  if(body<=1||body>f->len||done<=1||done>f->len||body==head||done==head||body==done)return NULL;
+  const CirBlock *b=&f->blocks[body-1],*exit=&f->blocks[done-1];
+  if(b->len!=body_len||exit->len!=1||exit->inst[0].op!=CIR_RETURN||exit->inst[0].a)return NULL;
+  return b->inst;
+}
+static bool sealed_byte_latch(const CirFn *f,CirId head,CirId body,CirId done,
+                              CirId latch,CirId cell,unsigned bits,bool uns){
+  return latch>1&&latch<=f->len&&latch!=head&&latch!=body&&latch!=done&&
+         byte_counter_latch(&f->blocks[latch-1],cell,head,bits,uns);
+}
 static bool cir_prove_restrict_byte_copy(const CirFn *f,CirId head,CirByteCopyRange *out){
   if(!f->source_restrict_byte_pair||f->nparams!=2||f->len!=5||f->result.kind!=CIR_VOID||
      f->variadic||f->has_alloca||f->gnu_setjmp||head<=1||head>f->len)return false;
@@ -240,32 +267,16 @@ static bool cir_prove_restrict_byte_copy(const CirFn *f,CirId head,CirByteCopyRa
      !copy_const(p+7,32,false,0)||p[8].op!=CIR_STORE||!copy_int(p+8,32,false)||
      p[8].a!=cell||p[8].b!=p[7].id||p[9].op!=CIR_JUMP||p[9].yes!=head)return false;
   if(v[0].op!=CIR_LOAD||v[0].a!=cell||!copy_int(v,32,false)||v[1].op!=CIR_CONST||
-     !copy_int(v+1,32,false)||(v[1].imm!=8&&v[1].imm!=16)||
-     v[2].op!=CIR_LT||!copy_int(v+2,32,false)||v[2].a!=v[0].id||v[2].b!=v[1].id||
-     v[3].op!=CIR_CAST||v[3].a!=v[2].id||v[3].type.kind!=CIR_INT||
-     v[3].type.bits!=1||v[3].type.size!=1||!(v[3].type.flags&CIR_BOOL)||
-     (v[3].type.flags&~(CIR_BOOL|CIR_UNSIGNED))||
-     v[4].op!=CIR_BRANCH||v[4].a!=v[3].id)return false;
+     !copy_int(v+1,32,false)||(v[1].imm!=8&&v[1].imm!=16))return false;
+  const CirInst *w=sealed_byte_body(f,head,v+2,v[0].id,v[1].id,15);
+  if(!w)return false;
   CirId body=v[4].yes,done=v[4].no;
-  if(body<=1||body>f->len||done<=1||done>f->len||body==head||done==head||body==done)
-    return false;
-  const CirBlock *b=&f->blocks[body-1],*exit=&f->blocks[done-1];
-  if(b->len!=15||exit->len!=1||exit->inst[0].op!=CIR_RETURN||exit->inst[0].a)return false;
-  const CirInst *w=b->inst;
   if(!copy_ptr_load(w,p[0].id)||copy_index(w+1,cell,false)!=w[0].id||
      !copy_ptr_load(w+6,p[3].id)||copy_index(w+7,cell,false)!=w[6].id||
      !copy_load(w+12,w[11].id,8)||!copy_store(w+13,w[5].id,w[12].id,8)||
      w[14].op!=CIR_JUMP)return false;
   CirId latch=w[14].yes;
-  if(latch<=1||latch>f->len||latch==body||latch==head||latch==done)return false;
-  const CirBlock *l=&f->blocks[latch-1];
-  if(l->len!=5)return false;
-  const CirInst *x=l->inst;
-  if(!copy_const(x,32,false,1)||x[1].op!=CIR_LOAD||x[1].a!=cell||
-     !copy_int(x+1,32,false)||x[2].op!=CIR_ADD||!copy_int(x+2,32,false)||
-     x[2].a!=x[1].id||x[2].b!=x[0].id||x[3].op!=CIR_STORE||
-     !copy_int(x+3,32,false)||x[3].a!=cell||x[3].b!=x[2].id||
-     x[4].op!=CIR_JUMP||x[4].yes!=head)return false;
+  if(!sealed_byte_latch(f,head,body,done,latch,cell,32,false))return false;
   /* All five distinct blocks and all their instructions have been checked.
    * The original per-byte accesses and the copy have the same indices and
    * no alignment promise. A defined source call cannot overlap writes and

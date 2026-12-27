@@ -23,32 +23,17 @@ static bool cir_prove_fixed_byte_fill(const CirFn *f,CirId head,CirByteFillRange
      !copy_store(p+6,cell,p[5].id,64)||p[7].op!=CIR_JUMP||p[7].yes!=head)
     return false;
   if(!copy_load(v,cell,64)||v[1].op!=CIR_CONST||!copy_int(v+1,32,false)||
-     (v[1].imm!=8&&v[1].imm!=16)||!fill_cast(v+2,v[1].id,64,true)||
-     v[3].op!=CIR_LT||!copy_int(v+3,32,false)||v[3].a!=v[0].id||v[3].b!=v[2].id||
-     v[4].op!=CIR_CAST||v[4].a!=v[3].id||v[4].type.kind!=CIR_INT||
-     v[4].type.bits!=1||v[4].type.size!=1||!(v[4].type.flags&CIR_BOOL)||
-     (v[4].type.flags&~(CIR_BOOL|CIR_UNSIGNED))||
-     v[5].op!=CIR_BRANCH||v[5].a!=v[4].id)return false;
+     (v[1].imm!=8&&v[1].imm!=16)||!fill_cast(v+2,v[1].id,64,true))return false;
+  const CirInst *w=sealed_byte_body(f,head,v+3,v[0].id,v[2].id,10);
+  if(!w)return false;
   CirId body=v[5].yes,done=v[5].no;
-  if(body<=1||body>f->len||done<=1||done>f->len||body==head||done==head||body==done)
-    return false;
-  const CirBlock *b=&f->blocks[body-1],*exit=&f->blocks[done-1];
-  if(b->len!=10||exit->len!=1||exit->inst[0].op!=CIR_RETURN||exit->inst[0].a)return false;
-  const CirInst *w=b->inst;
   if(!copy_ptr_load(w,p[0].id)||!copy_load(w+1,cell,64)||
      !fill_cast(w+2,w[1].id,64,false)||!copy_const(w+3,64,false,1)||
      w[4].op!=CIR_MUL||!copy_int(w+4,64,false)||w[4].a!=w[2].id||w[4].b!=w[3].id||
      w[5].op!=CIR_PTRADD||!copy_ptr(w+5)||w[5].a!=w[0].id||w[5].b!=w[4].id||
      w[6].op!=CIR_CONST||!copy_int(w+6,32,false)||!fill_cast(w+7,w[6].id,8,true)||
      !copy_store(w+8,w[5].id,w[7].id,8)||w[9].op!=CIR_JUMP)return false;
-  CirId latch=w[9].yes;
-  if(latch<=1||latch>f->len||latch==body||latch==head||latch==done)return false;
-  const CirBlock *l=&f->blocks[latch-1];
-  if(l->len!=5)return false;
-  const CirInst *x=l->inst;
-  if(!copy_const(x,64,true,1)||!copy_load(x+1,cell,64)||
-     x[2].op!=CIR_ADD||!copy_int(x+2,64,true)||x[2].a!=x[1].id||x[2].b!=x[0].id||
-     !copy_store(x+3,cell,x[2].id,64)||x[4].op!=CIR_JUMP||x[4].yes!=head)return false;
+  if(!sealed_byte_latch(f,head,body,done,w[9].yes,cell,64,true))return false;
   /* Every block and instruction is checked. The destination home is written
    * only at entry and neither home nor the counter escapes. The original
    * loop has exactly N byte stores, without volatile, atomic or segmented

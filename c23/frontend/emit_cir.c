@@ -1284,6 +1284,11 @@ static void cscan_mark_lvalue(const Expr *e,bool addr_taken){
   }
 }
 
+/* Source escape facts use the declared C name, not a linker alias. */
+static bool csource_returns_twice(const Var *v){
+  const FeAttrs *a=fe_var_attrs(v);
+  return (a&&a->returns_twice)||cir_setjmp_symbol_arity(v->name);
+}
 static void cscan_type_mut(const Type *t,bool *has_barrier,bool *locals_barrier);
 static void cscan_stmt_mut(const Stmt *s,bool *has_barrier,bool *locals_barrier);
 static void cscan_expr_mut(const Expr *e,bool *has_barrier,bool *locals_barrier){
@@ -1322,30 +1327,23 @@ static void cscan_expr_mut(const Expr *e,bool *has_barrier,bool *locals_barrier)
       cscan_expr_mut(e->a,has_barrier,locals_barrier);
       cscan_expr_mut(e->b,has_barrier,locals_barrier);
       break;
-    case X_CALL:
-      if(e->a&&e->a->kind==X_VAR&&e->a->var){
-        const Var *cv=e->a->var;
-        const FeAttrs *cva=fe_var_attrs(cv);
-        if((cva&&cva->returns_twice)||
-           (cv->name&&(!strcmp(cv->name,"setjmp")||!strcmp(cv->name,"_setjmp")||
-                       !strcmp(cv->name,"sigsetjmp")||!strcmp(cv->name,"__sigsetjmp"))))
-          *has_barrier=true;
-      }
-      if(locals_barrier&&!*locals_barrier){
-        const Expr *target=e->a;
-        while(target&&(target->kind==X_CAST||target->kind==X_ADDR))target=target->a;
-        if(target&&target->kind==X_VAR&&target->var){
-          const Var *cv=target->var;
-          const FeAttrs *cva=fe_var_attrs(cv);
-          if((cva&&cva->returns_twice)||
-             (cv->name&&(!strcmp(cv->name,"setjmp")||!strcmp(cv->name,"_setjmp")||
-                         !strcmp(cv->name,"sigsetjmp")||!strcmp(cv->name,"__sigsetjmp"))))
-            *locals_barrier=true;
+    case X_CALL:{
+      const Expr *target=e->a;
+      if(target&&target->kind==X_VAR&&target->var){
+        /* An ordinary named call is the same target for both checks. */
+        if(csource_returns_twice(target->var)){
+          *has_barrier=true;if(locals_barrier)*locals_barrier=true;
         }
+      }else if(locals_barrier&&!*locals_barrier){
+        /* Only the local-home proof unwraps casts/address-of. */
+        while(target&&(target->kind==X_CAST||target->kind==X_ADDR))target=target->a;
+        if(target&&target->kind==X_VAR&&target->var&&csource_returns_twice(target->var))
+          *locals_barrier=true;
       }
       cscan_expr_mut(e->a,has_barrier,locals_barrier);
       cscan_expr_mut(e->b,has_barrier,locals_barrier);
       break;
+    }
     case X_STMT_EXPR:
       cscan_stmt_mut(fe_expr_statements(e),has_barrier,locals_barrier);
       break;
@@ -1428,12 +1426,7 @@ static bool croot_init_ok(const Expr *e,const Var *v,unsigned *budget){
       }
       if(!target||target->kind!=X_VAR||!target->var||
          target->var->kind!=V_FUNCTION)return false;
-      const Var *callee=target->var;
-      const FeAttrs *ca=fe_var_attrs(callee);
-      if((ca&&ca->returns_twice)||
-         (callee->name&&(!strcmp(callee->name,"setjmp")||!strcmp(callee->name,"_setjmp")||
-                         !strcmp(callee->name,"sigsetjmp")||!strcmp(callee->name,"__sigsetjmp"))))
-        return false;
+      if(csource_returns_twice(target->var))return false;
       break;
     }
     default:return false;
@@ -1638,22 +1631,21 @@ void fe_lower_cir(CirModule *m,Var *globals){
       ++j;
     }
     for(Var *p=ft->params;p;p=p->next,++j){
-      if(p->type->transparent_union) {
-        cbind(&c,p);
-        CV a=ci(&c,(CirInst){.op=CIR_PARAM,.type=params[j],.imm=j,.loc=p->loc});
-        cstore(&c,p->type->fields->type,chome(&c,p),a,p->loc);
-      } else if(m->conserve_stack&&crecord(p->type)) {
-        CV a=ci(&c,(CirInst){.op=CIR_PARAM,.type=params[j],.imm=j,.loc=p->loc});
-        cbind_at(&c,p,a); /* by-value input already has its own ABI storage */
-      } else if(p->cir_direct_scalar) {
-        CV a=ci(&c,(CirInst){.op=CIR_PARAM,.type=params[j],.imm=j,.loc=p->loc});
+      bool member=p->type->transparent_union;
+      bool byval=!member&&m->conserve_stack&&crecord(p->type);
+      bool direct=!member&&!byval&&p->cir_direct_scalar;
+      /* Spill homes precede PARAM in CIR; direct and by-value bindings
+         use the incoming SSA value without creating a local. */
+      if(!byval&&!direct)cbind(&c,p);
+      CV a=ci(&c,(CirInst){.op=CIR_PARAM,.type=params[j],.imm=j,.loc=p->loc});
+      if(member)cstore(&c,p->type->fields->type,chome(&c,p),a,p->loc);
+      else if(byval)cbind_at(&c,p,a);
+      else{
         if(ft->old_style)a=ccast(&c,fe_default_arg_type(p->type),a,p->type,p->loc);
-        cbind_value(&c,p,a); /* d.txt P1: direct SSA param, zero CIR_LOCAL/LOAD/STORE */
-      } else {
-        cbind(&c,p);CV a=ci(&c,(CirInst){.op=CIR_PARAM,.type=params[j],.imm=j,.loc=p->loc});
-        if(ft->old_style)a=ccast(&c,fe_default_arg_type(p->type),a,p->type,p->loc);
-        cstore(&c,p->type,chome(&c,p),a,p->loc);
-      }}
+        if(direct)cbind_value(&c,p,a);
+        else cstore(&c,p->type,chome(&c,p),a,p->loc);
+      }
+    }
     for(Var *l=v->locals;l;l=l->next)if(!l->native_immediate_alias&&!cvla(l->type)){
       if(l->cir_direct_scalar)cbind_value(&c,l,0); /* initialized by its entry-prefix cdecl */
       else cbind(&c,l);
