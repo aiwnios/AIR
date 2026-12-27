@@ -284,6 +284,170 @@ static bool cir_sroa_reserve(CirBlock *bb, size_t extra) {
   return true;
 }
 
+/* Native register SIMD consumes aggregate addresses directly. Split records
+ * of uniform vectors into full-width locals before scalar SROA, so each
+ * field can use the existing vector slot and SSA machinery. Only COPY can
+ * span fields. Its other end cannot alias a private record: every derived
+ * address is accounted for below, including inlined return casts. */
+static bool cir_sroa_vectors(CirFn *fn, CirSroaCand *cands, unsigned ncands,
+                             const int16_t *root, const int64_t *off, unsigned width,
+                             const uint8_t *chas, const uint64_t *cval) {
+  typedef struct {
+    unsigned count, pending;
+    size_t block;
+    bool used;
+    CirId field[CIR_SROA_MAX_BYTES / 16];
+  } Record;
+  Record rec[CIR_SROA_MAX_CANDS] = {0};
+  unsigned possible = 0;
+  for (unsigned c = 0; c < ncands; c++) {
+    unsigned size = cands[c].local_size;
+    if (size > width && !(size % width)) {
+      rec[c].count = size / width;
+      possible++;
+    }
+  }
+  if (!possible) return false;
+  for (size_t h = 0; h < fn->ninline_homes; h++) {
+    int c = root[fn->inline_homes[h]];
+    if (c >= 0) rec[c].count = 0;
+  }
+  for (size_t b = 0; b < fn->len; b++) {
+    const CirBlock *bb = &fn->blocks[b];
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *i = &bb->inst[k];
+      for (size_t n = 0; n < cir_nargs(i); n++) {
+        int c = root[cir_arg(i, n)];
+        if (c >= 0) rec[c].count = 0;
+      }
+      /* Read the source before considering any destination overwrite. */
+      for (int side = 1; side >= 0; --side) {
+        CirId id = side ? i->b : i->a;
+        int c = root[id];
+        if (c < 0 || !rec[c].count) continue;
+        Record *r = rec + c;
+        if (!side && (i->op == CIR_PTRADD || i->op == CIR_CAST) &&
+            i->id && root[i->id] == c) continue;
+        if (r->pending && r->block != b) { r->count = 0; continue; }
+        /* A partial initializer may be discarded only when a complete
+         * write kills it in this block before any observation. */
+        if (!side && cir_sroa_zero_store(i, off[id], cands[c].local_size,
+                                         fn->next_id, chas, cval)) {
+          r->pending |= 1u << (off[id] / width);
+          r->block = b;
+          continue;
+        }
+        unsigned bytes = i->type.size;
+        bool copy = i->op == CIR_COPY && root[i->a] != root[i->b];
+        if ((!copy && i->op != CIR_VECTOR_LANE && i->op != CIR_VECTOR_BLENDV) ||
+            i->type.kind != CIR_AGG || (i->type.flags & (CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK)) ||
+            (bytes != width && !(copy && bytes == cands[c].local_size)) ||
+            off[id] < 0 || off[id] % width || (uint64_t)off[id] + bytes > cands[c].local_size) {
+          r->count = 0;
+          continue;
+        }
+        r->used |= bytes == width;
+        unsigned mask = ((1u << (bytes / width)) - 1) << (off[id] / width);
+        if (copy && !side) r->pending &= ~mask;
+        else if (r->pending & mask) r->count = 0;
+      }
+    }
+  }
+  unsigned fields = 0;
+  for (unsigned c = 0; c < ncands; c++) {
+    if (!rec[c].used || rec[c].pending) rec[c].count = 0;
+    fields += rec[c].count;
+  }
+  if (!fields) return false;
+  size_t *growth = calloc(fn->len, sizeof *growth);
+  if (!growth) return false;
+  growth[0] = fields;
+  for (size_t b = 0; b < fn->len; b++) {
+    CirBlock *bb = &fn->blocks[b];
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *i = &bb->inst[k];
+      if (i->op == CIR_COPY && i->type.size > width &&
+          ((root[i->a] >= 0 && rec[root[i->a]].count) ||
+           (root[i->b] >= 0 && rec[root[i->b]].count)))
+        growth[b] += 3 * (i->type.size / width);
+    }
+    if (!cir_sroa_reserve(bb, growth[b])) { free(growth); return false; }
+  }
+  for (size_t b = 0; b < fn->len; b++) {
+    CirBlock *bb = &fn->blocks[b];
+    size_t out = 0;
+    if (growth[b]) memmove(bb->inst + growth[b], bb->inst, bb->len * sizeof *bb->inst);
+    if (!b) for (unsigned c = 0; c < ncands; c++) {
+      for (unsigned j = 0; j < rec[c].count; j++) {
+        rec[c].field[j] = fn->next_id++;
+        bb->inst[out++] = (CirInst){.op=CIR_LOCAL, .type=cands[c].ptr_ty,
+            .id=rec[c].field[j], .imm=width, .hi=width, .loc=cands[c].loc};
+      }
+    }
+    for (size_t k = 0; k < bb->len; k++) {
+      CirInst i = bb->inst[growth[b] + k];
+      if (root[i.id] >= 0 && rec[root[i.id]].count) continue;
+      int dc = root[i.a], sc = root[i.b];
+      bool dst = dc >= 0 && rec[dc].count, src = sc >= 0 && rec[sc].count;
+      if (!dst && !src) { bb->inst[out++] = i; continue; }
+      if (i.op == CIR_STORE) continue;
+      unsigned count = i.type.size / width;
+      if (count > 1) i.type = (CirType){.kind=CIR_AGG, .size=width, .align=1};
+      for (unsigned j = 0; j < count; j++) {
+        CirInst part = i;
+        if (dst) part.a = rec[dc].field[off[i.a] / width + j];
+        if (src) part.b = rec[sc].field[off[i.b] / width + j];
+        if (j && (!dst || !src)) {
+          CirId delta = fn->next_id++, ptr = fn->next_id++;
+          bb->inst[out++] = (CirInst){.op=CIR_CONST, .id=delta, .imm=j*width, .loc=i.loc,
+              .type={.kind=CIR_INT, .bits=64, .size=8, .align=8, .flags=CIR_UNSIGNED}};
+          bb->inst[out++] = (CirInst){.op=CIR_PTRADD, .id=ptr, .type=cands[dst ? dc : sc].ptr_ty,
+              .a=dst ? i.b : i.a, .b=delta, .loc=i.loc};
+          if (dst) part.b = ptr;
+          else part.a = ptr;
+        }
+        bb->inst[out++] = part;
+      }
+    }
+    bb->len = out;
+  }
+  free(growth);
+  return true;
+}
+
+/* Initializing a nested record can clear its storage once for the parent
+ * and again for each child. Track zeroed four-byte units for one object
+ * within a straight-line run. Any potential observation or other write
+ * ends the run. The stores have no results and all address computations
+ * remain available to subsequent users. */
+static bool cir_sroa_duplicate_zeros(CirFn *fn, const CirSroaCand *cands,
+                                     const int16_t *root, const int64_t *off,
+                                     const uint8_t *chas, const uint64_t *cval) {
+  bool changed = false;
+  for (size_t b = 0; b < fn->len; b++) {
+    CirBlock *bb = fn->blocks + b;
+    int prev = -1;
+    uint32_t zero = 0;
+    size_t out = 0;
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *i = bb->inst + k;
+      if (i->op == CIR_STORE && !i->id && root[i->a] >= 0 &&
+          cir_sroa_zero_store(i, off[i->a], cands[root[i->a]].local_size,
+                              fn->next_id, chas, cval)) {
+        int c = root[i->a];
+        if (prev != c) { prev = c; zero = 0; }
+        uint32_t mask = (i->type.size == 8 ? 3u : 1u) << (off[i->a] / 4);
+        if ((mask & zero) == mask) { changed = true; continue; }
+        zero |= mask;
+      } else if (i->op != CIR_CONST && i->op != CIR_PTRADD) prev = -1;
+      if (out != k) bb->inst[out] = *i;
+      out++;
+    }
+    bb->len = out;
+  }
+  return changed;
+}
+
 static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
                               unsigned *locals_split_out,
                               unsigned *slices_created_out, bool *retry) {
@@ -291,11 +455,14 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
       fn->has_alloca || fn->noipa || fn->next_id <= 1 || fn->next_id > 65536)
     return false;
   bool float_copy_out = true;
+  unsigned vector_width = 0;
   /* Never touch functions with inline asm or indirect jumps. */
   for (size_t b = 0; b < fn->len; b++) {
     const CirBlock *bb = &fn->blocks[b];
     for (size_t k = 0; k < bb->len; k++) {
       CirOp op = bb->inst[k].op;
+      if (op == CIR_VECTOR_LANE && bb->inst[k].type.size > vector_width)
+        vector_width = bb->inst[k].type.size;
       if (op == CIR_FRAME_ADDRESS || op == CIR_RETURN_ADDRESS ||
           cir_returns_twice(&bb->inst[k]))
         float_copy_out = copy_out = snapshot = false;
@@ -385,6 +552,15 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
     if (!progress) break;
   }
 
+  if ((vector_width == 16 || vector_width == 32) && float_copy_out &&
+      cir_sroa_vectors(fn, cands, ncands, root_cand, ptr_off, vector_width, chas, cval)) {
+    free(root_cand); free(ptr_off); free(cval); free(chas);
+    *retry = true;
+    return true;
+  }
+
+  bool dedup = float_copy_out &&
+      cir_sroa_duplicate_zeros(fn, cands, root_cand, ptr_off, chas, cval);
   /* Pass 2: check every use of every candidate & derived pointer. */
   for (size_t b = 0; b < fn->len; b++) {
     const CirBlock *bb = &fn->blocks[b];
@@ -690,7 +866,7 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
 
 decline:
   free(growth); free(root_cand); free(ptr_off); free(cval); free(chas);
-  return false;
+  return dedup;
 }
 
 static bool cir_sroa_module(CirModule *m, bool *touched, bool copy_out, bool snapshot) {

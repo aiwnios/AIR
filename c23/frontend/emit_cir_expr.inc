@@ -1077,7 +1077,11 @@ static CV cexpr(CL *c,const Expr *e){
       return cint(c,t,e->kind==X_LOR,l);
     }
     CB yes=cblock(c),no=cblock(c),end=cblock(c);
-    Type *slot=crecord(t)?c->ptr:t;CV dst=t->kind==TY_VOID?0:ctmp(c,slot,l);
+    /* A vector conditional produces a value. Merge full vectors in a
+       promotable temporary instead of forcing both arms to have addresses. */
+    bool vec=t->kind==TY_VECTOR&&c->m->inline_small&&!t->is_volatile&&
+             (t->size==16||t->size==32);
+    Type *slot=crecord(t)&&!vec?c->ptr:t;CV dst=t->kind==TY_VOID?0:ctmp(c,slot,l);
     /* In GNU a ?: b, the condition's value is also the true result. */
     a=0;
     if(!logical&&e->integer){
@@ -1092,7 +1096,7 @@ static CV cexpr(CL *c,const Expr *e){
     b=e->kind==X_LAND?cint(c,t,0,l):cexpr(c,logical?e->b:e->c);
     if(e->kind==X_LOR)b=ccast(c,c->boolean,ccast(c,e->b->type,b,c->boolean,l),t,l);
     if(t->kind!=TY_VOID)cstore(c,slot,dst,b,l);
-    cjump(c,end,l);cplace(c,end,l);return t->kind==TY_VOID?0:cload(c,slot,dst,l);
+    cjump(c,end,l);cplace(c,end,l);return vec?dst:t->kind==TY_VOID?0:cload(c,slot,dst,l);
   }
   case X_ABORT:
     /* Keep the true extern call: SIGABRT semantics and freestanding
