@@ -180,7 +180,7 @@ int main(int argc,char **argv) {
   int inline_small=-1;
   int rotate_idioms=-1;
   bool source_heat_hints=true,large_dispatch_leaves=true;
-  bool tail_handler_homes=true,tail_once_blocks=true,tail_word_forward=true;
+  bool tail_handler_homes=true,tail_framed_locals=true,tail_once_blocks=true,tail_word_forward=true;
   bool lowbits_operands=true;
   int inline_branchy=-1,inline_proven_callbacks=-1;
   int inline_residency=-1;
@@ -1138,6 +1138,7 @@ int main(int argc,char **argv) {
     cir_options.schedule!=CIR_SCHEDULE_FAST&&!cir_options.async_unwind&&
     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
   cir_options.tail_handler_homes=tail_handler_homes&&native_tail_tuning;
+  cir_options.tail_framed_locals=tail_framed_locals&&native_tail_tuning;
   module.tail_once_blocks=tail_once_blocks&&native_tail_tuning;
   cir_options.tail_word_forward=tail_word_forward&&native_tail_tuning;
   cir_options.cross_snapshots&=native_cross_c&&(native_cross_x64||native_cross_a64);

@@ -137,6 +137,7 @@ typedef struct {
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
   bool has_vector_ops;
   bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg,indirect_ssa;
+  bool pn_private_entry_homes;
   unsigned promoted_locals,block_homes,block_reads,block_writes;
   const CirCalleeEffects *callee_effects;
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
@@ -1772,7 +1773,7 @@ static void prepare(Fn *s) {
     f->has_setjmp=f->x64_gnu_setjmp=1;
     s->forward_local_stores=s->rematerialize_frame=false;
   }
-  s->promote_entry_locals=s->forward_local_stores&&(!f->extra_frame||(s->direct_scalar_homes&&f->extra_frame==8))&&
+  s->promote_entry_locals=s->forward_local_stores&&(!f->extra_frame||((s->direct_scalar_homes||s->pn_private_entry_homes)&&f->extra_frame==8))&&
     !f->x64_cfi&&!c->variadic&&!c->has_alloca;
   s->values=calloc(c->next_id,sizeof *s->values);s->blockmap=calloc(c->len+1,sizeof *s->blockmap);
   if(!s->values||!s->blockmap)fe_error(s->at,"out of memory");
@@ -4093,6 +4094,12 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
           homes_options=&local_proof;debug_tail=true;
         }
       }
+      /* Native C uses exactly eight reserved bytes to force this frame
+         chain. Keep the reservation and prologue; it does not make an
+         otherwise proven private scalar address externally observable.
+         This permission does NOT enable any ordinary-SysV carrier/entry
+         conversion or discard user-requested scratch. */
+      s.pn_private_entry_homes=debug_tail&&options->tail_framed_locals&&options->frame_pointer;
       if(debug_tail&&options->verbose_asm)fprintf(out,"\t# AIR tail-local proof %s\n",s.src->name);
       s.tail_word_requested=options->tail_word_forward;
       s.forward_local_stores=options->forward_local_stores&&s.code_model!=CIR_ABSOLUTE_KERNEL;
@@ -4214,6 +4221,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.src=&regleaf.fn;
     }
     translate(&s);
+    if(s.verbose_asm&&s.pn_private_entry_homes)fprintf(out,"\t# AIR tail framed locals %s: promoted=%u\n",s.src->name,s.promoted_locals);
     /* Previously a dummy 8-byte reservation forced rbp, costing at least
        32 bytes of actual frame growth in an otherwise register-only leaf.
        This typed request only *forces* a frame chain; no backend consumer

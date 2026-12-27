@@ -394,6 +394,7 @@ typedef struct {
   unsigned warn_frame_gt; /* warn about explicit local area at a lower bound */
   bool direct_risc_frame_offsets; /* legacy unmarked producer request */
   bool tail_word_forward; /* bounded native scalar tail handlers, private word to unsigned bytes */
+  bool tail_framed_locals; /* checked private PN homes with the actual RBP reservation retained */
   bool tail_handler_homes; /* native checked scalar handler with real debug lines */
   bool large_dispatch_leaves; /* native source-only: private aggregate leaf budget */
 } CirOptions;

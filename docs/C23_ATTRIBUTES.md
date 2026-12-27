@@ -104,3 +104,9 @@ on little-endian x86-64. All pointer uses are checked for the entire function.
 Unknown offsets, escaping addresses, volatile/atomic access, partial writes,
 and a load lacking a dominating full write in its block all veto the candidate.
 Disable it with `--no-air-tail-word-forward`.
+
+For a debug handler that passes those proofs, the eight-byte reservation used
+by native C to force an RBP chain need not block private entry-local promotion.
+The reservation and the physical frame remain. The compiler does not grant
+ordinary-SysV aggregate or incoming-register permissions to the handler.
+Use `--no-air-tail-framed-locals` to veto just this case.
