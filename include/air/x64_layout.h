@@ -449,6 +449,8 @@ typedef struct {
   X64AbiView abi; /* Active ABI: native default or a client profile. */
   uint64_t registered_frame_slots;
   uint8_t frame_regs[X64_FRAME_WORDS];
+  uint8_t n_frame_slots; /* 0 = dense [-512,-8]; >0 = sparse frame_slot_offs[] */
+  int32_t frame_slot_offs[X64_FRAME_WORDS];
   uint16_t pinned_mask;
   uint16_t temp_saved_mask; /* fallback temps in the callee-saved set */
   int opaque_asm; /* non-label raw assembly still vetoes parallel call setup */
@@ -2037,7 +2039,10 @@ static int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
 static int x64_promoted_frame_reg(const AirFunction *f, const X64Layout *L,
                                   unsigned id) {
   if (!L->registered_frame_slots || f->v[id].op != AIR_FRAME_ADDR) return -1;
-  int slot = x64_frame_slot(f, (int64_t)f->v[id].imm);
+  int64_t off = (int64_t)f->v[id].imm;
+  int slot = L->n_frame_slots
+      ? x64_frame_slot_sparse(L->frame_slot_offs, L->n_frame_slots, off)
+      : x64_frame_slot(f, off);
   return slot >= 0 && (L->registered_frame_slots & (UINT64_C(1) << (unsigned)slot))
       ? L->frame_regs[slot] : -1;
 }
@@ -2366,7 +2371,11 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   }
   air_plan_native_operands(f, a, 1);
   unsigned frame_weights[X64_FRAME_WORDS] = {0};
-  uint64_t frame_candidates = (n_cs || holes) ? x64_frame_weights(f, a, frame_weights) : 0;
+  unsigned n_frame_slots = 0;
+  uint64_t frame_candidates = (n_cs || holes)
+      ? x64_frame_weights_ex(f, a, frame_weights, L->frame_slot_offs, &n_frame_slots)
+      : 0;
+  L->n_frame_slots = (uint8_t)n_frame_slots;
 
   /* Build candidate XMM pool for AIR_F64 AirVar promotion:
    * - Win64: callee-saved xmm6..15 (survive calls; saved/restored 16B in frame).

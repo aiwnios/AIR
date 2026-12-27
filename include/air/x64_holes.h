@@ -18,8 +18,18 @@ static unsigned x64_hole_bit(const AirFunction *f, const AirAllocation *a, const
 static void x64_hole_frames(const AirFunction *f, const AirAllocation *a, X64Layout *l,
                             unsigned prefix, uint64_t candidates) {
   X64Holes *h = l->holes;
-  unsigned busy[X64_FRAME_BLOCKS];
-  uint64_t used[X64_FRAME_BLOCKS] = {0};
+  unsigned busy_stk[X64_FRAME_BLOCKS_STK];
+  uint64_t used_stk[X64_FRAME_BLOCKS_STK];
+  unsigned *busy = busy_stk;
+  uint64_t *used = used_stk;
+  int on_heap = f->nb > X64_FRAME_BLOCKS_STK;
+  if (on_heap) {
+    busy = (unsigned *)calloc(f->nb, sizeof *busy);
+    used = (uint64_t *)calloc(f->nb, sizeof *used);
+    if (!busy || !used) { free(busy); free(used); return; }
+  } else {
+    memset(used_stk, 0, (size_t)f->nb * sizeof *used_stk);
+  }
   for (unsigned b = 0; b < f->nb; ++b) {
     busy[b] = h->out[b];
     for (unsigned i = f->block[b].start; i < f->block[b].end; ++i) {
@@ -28,7 +38,10 @@ static void x64_hole_frames(const AirFunction *f, const AirAllocation *a, X64Lay
       if ((v->op != AIR_LOAD && v->op != AIR_STORE) || !a->last[i] ||
           f->v[v->a].op != AIR_FRAME_ADDR)
         continue;
-      int slot = x64_frame_slot(f, (int64_t)f->v[v->a].imm);
+      int64_t off = (int64_t)f->v[v->a].imm;
+      int slot = l->n_frame_slots
+          ? x64_frame_slot_sparse(l->frame_slot_offs, l->n_frame_slots, off)
+          : x64_frame_slot(f, off);
       if (slot < 0)
         continue;
       uint64_t bit = UINT64_C(1) << slot;
@@ -55,6 +68,7 @@ static void x64_hole_frames(const AirFunction *f, const AirAllocation *a, X64Lay
         h->out[b] |= 1u << r;
       }
   }
+  if (on_heap) { free(busy); free(used); }
 }
 
 /* Some front ends stage call arguments in private named slots. Prove

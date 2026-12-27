@@ -998,6 +998,81 @@ static uint64_t frame_note(uint64_t j) {
   return j;
 }
 
+static void x64_sparse_deep_frame_promotion(unsigned mode) {
+  enum { PAD = 276, NB_MAX = 4 + PAD };
+  int64_t deep_off = -2392;
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_I64},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)deep_off}, IMM(4),
+    {.op=AIR_STORE,.a=1,.b=2,.aux=8},
+    /* mode 1 overwrites v[4..6] with a partial overlap store at -2390;
+     * otherwise they are harmless NOPs. */
+    {.op=AIR_NOP}, {.op=AIR_NOP}, {.op=AIR_NOP},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)deep_off},
+    {.op=AIR_LOAD,.type=AIR_I64,.a=7,.aux=8},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)deep_off},
+    IMM(1),
+    {.op=AIR_SUB,.type=AIR_I64,.a=8,.b=10},
+    {.op=AIR_STORE,.a=9,.b=11,.aux=8},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)deep_off},
+    {.op=AIR_LOAD,.type=AIR_I64,.a=13,.aux=8},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)deep_off},
+    {.op=AIR_LOAD,.type=AIR_I64,.a=15,.aux=8},
+    IMM(42),
+    {.op=AIR_ADD,.type=AIR_I64,.a=16,.b=17},
+  };
+  if (mode == 1) {
+    v[4] = (AirValue){.op=AIR_FRAME_ADDR,.imm=(uint64_t)(deep_off + 2)};
+    v[5] = (AirValue)IMM(0);
+    v[6] = (AirValue){.op=AIR_STORE,.a=4,.b=5,.aux=2};
+  }
+  AirBlock b[NB_MAX];
+  unsigned nb = 0;
+  if (mode == 2) {
+    b[nb++] = (AirBlock)BLOCK(0,1,AIR_NEXT,0,0);
+    for (unsigned p = 0; p < PAD; p++)
+      b[nb++] = (AirBlock)BLOCK(1,1,AIR_NEXT,0,0);
+    b[nb++] = (AirBlock)BLOCK(1,7,AIR_NEXT,0,0);
+    unsigned loop = nb;
+    b[nb++] = (AirBlock)BLOCK(7,15,AIR_JNZ,14,loop);
+    b[nb++] = (AirBlock)BLOCK(15,19,AIR_RET,18,0);
+  } else {
+    b[nb++] = (AirBlock)BLOCK(0,1,AIR_NEXT,0,0);
+    b[nb++] = (AirBlock)BLOCK(1,7,AIR_NEXT,0,0);
+    unsigned loop = nb;
+    b[nb++] = (AirBlock)BLOCK(7,15,AIR_JNZ,14,loop);
+    b[nb++] = (AirBlock)BLOCK(15,19,AIR_RET,18,0);
+  }
+  uint8_t abi = 0;
+  AirFunction f = {.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=nb,
+                   .frame_size=3072,.argc=1,.param_f64=&abi};
+  AirAllocation a = {0};
+  X64Layout l = {0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
+  if (mode == 1) {
+    assert(l.registered_frame_slots == 0u);
+  } else {
+    assert(l.n_frame_slots == 1 && l.frame_slot_offs[0] == deep_off);
+    assert(l.registered_frame_slots == 1u);
+    assert(x64_verify_allocation(&f,&a,&l));
+    AirOffsets off = {0};
+    X64Stream code = {0};
+    assert(x64_generate(&f,&a,&l,&off,&code));
+    void *page = mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(page != MAP_FAILED);
+    memcpy(page,code.bytes,code.len);
+    assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+    uint64_t (*fn)(uint64_t) = page;
+    assert(fn(42) == 42 && fn(0) == 42);
+    assert(!munmap(page,code.len));
+    free(off.value); free(off.end); free(off.block);
+    free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+  }
+  release(a);
+  free(a.var_reg); free(a.var_slot);
+  free(l.arg_is_reg); free(l.arg_loc);
+}
+
 static void x64_private_frame_loop(unsigned mode) {
   AirValue v[] = {
     {.op=AIR_ARG,.type=AIR_I64},
@@ -2909,6 +2984,7 @@ int main(void) {
   reusable_x64_arguments();
   x64_loop_weights();
   for (unsigned mode=0;mode<5;mode++) x64_private_frame_loop(mode);
+  for (unsigned mode=0;mode<3;mode++) x64_sparse_deep_frame_promotion(mode);
   x64_call_clobber_boundaries(31);
   x64_call_clobber_boundaries(32);
   x64_call_clobber_boundaries(64);
