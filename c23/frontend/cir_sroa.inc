@@ -451,7 +451,8 @@ static bool cir_sroa_duplicate_zeros(CirFn *fn, const CirSroaCand *cands,
 static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,bool snapshot,
                               unsigned *locals_split_out,
                               unsigned *slices_created_out, bool *retry) {
-  if (!fn || !fn->len || fn->ms_abi || fn->gnu_setjmp || fn->variadic ||
+  if (!fn || !fn->len || fn->ms_abi ||
+      (label_policy&&(fn->preserve_none||fn->has_musttail)) || fn->gnu_setjmp || fn->variadic ||
       fn->has_alloca || fn->noipa || fn->next_id <= 1 || fn->next_id > 65536)
     return false;
   bool float_copy_out = true;
@@ -466,6 +467,7 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
     const CirBlock *bb=&fn->blocks[b];
     for(size_t k=0;k<bb->len;k++){
       const CirInst *i=&bb->inst[k];CirOp op=i->op;
+      if(label_policy&&op==CIR_CALL&&(i->call_flags&(CIR_CALL_PRESERVE_NONE|CIR_CALL_MUSTTAIL)))return false;
       if(op==CIR_VECTOR_LANE&&i->type.size>vector_width)vector_width=i->type.size;
       if(op==CIR_FRAME_ADDRESS||op==CIR_RETURN_ADDRESS||cir_returns_twice(i)){
         unsafe=true;float_copy_out=copy_out=snapshot=false;

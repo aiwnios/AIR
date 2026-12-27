@@ -92,7 +92,7 @@ static void plan_hot_dispatch_homes(Fn *s) {
   const CirFn *f=s->src;
   if(f->len<64||f->len>MAX_BB||f->next_id>MAX_IDS||!s->forward_local_stores||
      !s->large_dispatch_slots||f->gnu_setjmp||f->variadic||f->has_alloca||f->noipa||
-     f->ms_abi||s->f.x64_cfi||s->llvm_module||s->placement)return;
+     f->ms_abi||f->preserve_none||f->has_musttail||s->f.x64_cfi||s->llvm_module||s->placement)return;
   unsigned marks=0,jumps=0; size_t nodes=0,edges=0; bool sw=false;
   for(size_t b=0;b<f->len;b++){
     const CirBlock *bb=&f->blocks[b];if(!bb->len||bb->len>262144u-nodes)return;
@@ -119,7 +119,8 @@ static void plan_hot_dispatch_homes(Fn *s) {
   }
   for(size_t b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
     const CirInst *i=f->blocks[b].inst+k;
-    if(cir_returns_twice(i)||cir_opaque_memory_barrier(i)||i->op==CIR_FRAME_ADDRESS||
+    if((i->op==CIR_CALL&&(i->call_flags&(CIR_CALL_PRESERVE_NONE|CIR_CALL_MUSTTAIL)))||
+       cir_returns_twice(i)||cir_opaque_memory_barrier(i)||i->op==CIR_FRAME_ADDRESS||
        i->op==CIR_RETURN_ADDRESS||i->op==CIR_GNU_SETJMP||i->op==CIR_GNU_LONGJMP||
        i->op==CIR_ALLOCA||i->op==CIR_VLA_ALLOC||i->op==CIR_STACK_SAVE||
        i->op==CIR_STACK_RESTORE||(i->op==CIR_LABEL_MARK&&k))goto done;

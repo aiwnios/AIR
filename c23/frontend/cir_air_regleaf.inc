@@ -19,7 +19,7 @@ static CirType regleaf_uint(unsigned n){
 static bool regleaf_view(const CirFn *f,RegLeafView *o){
   enum { IDS=192, OPS=128 };
   if(f->len!=1||!f->blocks[0].len||f->blocks[0].len>OPS||f->next_id>IDS||
-     f->nparams>6||f->variadic||f->ms_abi||f->gnu_setjmp||f->has_alloca||f->noipa)return false;
+     f->nparams>6||f->variadic||f->ms_abi||f->preserve_none||f->has_musttail||f->gnu_setjmp||f->has_alloca||f->noipa)return false;
   bool records=regleaf_record(f->result);
   if(!records&&!regleaf_scalar(f->result))return false;
   for(size_t p=0;p<f->nparams;p++){

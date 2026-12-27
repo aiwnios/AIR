@@ -3005,9 +3005,20 @@ static void c23_sibling_calls(Fn *s){
  * line tables do not describe an address for an optimized-out local.
  * Reuse the normal whole-use, full-width and must-definition checks on
  * ordinary direct native C functions, without enabling CFG transforms. */
+/* The dispatch and scalar-carrier proofs use the ordinary SysV register
+ * bank. Keep mandatory tail handlers and cross-convention call edges on
+ * their separately validated lowering, even if a global feature is enabled. */
+static bool c23_dispatch_ordinary_abi(const CirFn *f){
+  if(f->preserve_none||f->has_musttail)return false;
+  for(size_t b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
+    const CirInst *i=f->blocks[b].inst+k;
+    if(i->op==CIR_CALL&&(i->call_flags&(CIR_CALL_PRESERVE_NONE|CIR_CALL_MUSTTAIL)))return false;
+  }
+  return true;
+}
 static bool c23_direct_scalar_shape(const CirFn *f,const CirOptions *o){
   if(!f->len||f->len>128||f->next_id>2048||f->variadic||f->gnu_setjmp||f->has_alloca||
-     f->ms_abi||f->noipa||o->async_unwind||o->schedule==CIR_SCHEDULE_FAST||
+     f->ms_abi||f->preserve_none||f->has_musttail||f->noipa||o->async_unwind||o->schedule==CIR_SCHEDULE_FAST||
      o->code_model==CIR_ABSOLUTE_KERNEL||f->nparams>12||
      (byref(f->result)&&!regleaf_record(f->result)))return false;
   /* These objects keep their normal ABI and normal addressable homes.
@@ -3030,7 +3041,7 @@ static bool c23_direct_scalar_shape(const CirFn *f,const CirOptions *o){
         if(i->hi>8)return false;
         private|=!b&&i->imm<=8&&!(i->subop&CIR_LOCAL_ADDR_TAKEN);break;
       case CIR_CALL:
-        if(cir_ms_abi(i)||cir_variadic(i)||(i->call_flags&CIR_CALL_NO_PROTOTYPE)||
+        if(cir_ms_abi(i)||cir_variadic(i)||(i->call_flags&(CIR_CALL_NO_PROTOTYPE|CIR_CALL_PRESERVE_NONE|CIR_CALL_MUSTTAIL))||
            (!i->sym&&!i->a))return false;
         break;
       case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:case CIR_GNU_SETJMP:case CIR_GNU_LONGJMP:
@@ -4056,10 +4067,13 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       }
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
       s.scalar_abi_carriers=air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES);
-      s.direct_scalar_homes=s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
+      bool ordinary_dispatch_abi=!(s.scalar_abi_carriers||options->large_dispatch_slots)||
+        c23_dispatch_ordinary_abi(s.src);
+      s.scalar_abi_carriers&=ordinary_dispatch_abi;
+      s.direct_scalar_homes=ordinary_dispatch_abi&&s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
         options->scoped_mem2reg&&air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES)&&
         c23_direct_scalar_shape(s.src,options);
-      s.large_dispatch_slots=options->large_dispatch_slots&&options->schedule!=CIR_SCHEDULE_FAST;
+      s.large_dispatch_slots=ordinary_dispatch_abi&&options->large_dispatch_slots&&options->schedule!=CIR_SCHEDULE_FAST;
       s.full_dispatch_scope=options->large_dispatch_slots==2||
         air_function_feature_enabled(&s.f,AIR_OPT_FEATURE_CROSS_SSA);
       s.dispatch_homes=options->dispatch_homes&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;

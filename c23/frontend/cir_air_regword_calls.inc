@@ -11,12 +11,13 @@ static bool dispatch_integer_aggregate(CirType t){
  * still materialize the normal addressable result object. */
 static void plan_dispatch_raw_returns(Fn *s){
   const CirFn *f=s->src;
+  if(f->preserve_none||f->has_musttail)return;
   uint8_t *allow=calloc(f->next_id,1);
   if(!allow)return;
   for(unsigned b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
     const CirInst *i=f->blocks[b].inst+k;
     if(i->op==CIR_CALL&&i->id&&dispatch_integer_aggregate(i->type)&&
-       !cir_ms_abi(i)&&!cir_variadic(i)&&!(i->call_flags&CIR_CALL_NO_PROTOTYPE)&&!cir_returns_twice(i)&&
+       !cir_ms_abi(i)&&!cir_variadic(i)&&!(i->call_flags&(CIR_CALL_NO_PROTOTYPE|CIR_CALL_PRESERVE_NONE|CIR_CALL_MUSTTAIL))&&!cir_returns_twice(i)&&
        !s->values[i->id].sret_dest&&!s->values[i->id].align_call_result)
       allow[i->id]=(uint8_t)i->type.size;
   }
@@ -33,7 +34,7 @@ static void plan_dispatch_raw_returns(Fn *s){
     for(size_t n=0;n<cir_nargs(i);n++){
       unsigned arg=cir_arg(i,n);
       unsigned abi=i->op==CIR_CALL&&types?alloc_regabi(&bank,types[n]):0;
-      if(allow[arg] && !(i->op==CIR_CALL&&!cir_ms_abi(i)&&!cir_variadic(i)&&!(i->call_flags&CIR_CALL_NO_PROTOTYPE)&&
+      if(allow[arg] && !(i->op==CIR_CALL&&!cir_ms_abi(i)&&!cir_variadic(i)&&!(i->call_flags&(CIR_CALL_NO_PROTOTYPE|CIR_CALL_PRESERVE_NONE|CIR_CALL_MUSTTAIL))&&
          !cir_returns_twice(i)&&types&&abi==AIR_ABI_INTEGER&&s->values[arg].block==b+1&&
          dispatch_integer_aggregate(types[n])&&types[n].size==allow[arg]))allow[arg]=0;
     }
@@ -41,4 +42,3 @@ static void plan_dispatch_raw_returns(Fn *s){
   for(CirId id=1;id<f->next_id;id++)s->raw_calls+=!!allow[id];
   if(s->raw_calls)s->dispatch_raw_call=allow;else free(allow);
 }
-
