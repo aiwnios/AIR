@@ -20,6 +20,7 @@ typedef struct {
   unsigned cut;       /* pressure eviction, before this instruction */
   int8_t prefix_reg;  /* original register before cut */
   uint8_t after_call; /* starts on the far side of a call split */
+  uint8_t is_hot;     /* block loop weight > 1 */
 } X64Unit;
 
 typedef struct {
@@ -317,6 +318,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
         u.start = cur;
         u.end = c + 1;
         u.weight = (uint64_t)bw[blk] * (u.end - u.start);
+        u.is_hot = bw[blk] > 1u;
         u.save_at = c;
         u.after_call = (uint8_t)after;
         int idx = x64_units_add(&us, u);
@@ -331,6 +333,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
       u.start = cur;
       u.end = e;
       u.weight = (uint64_t)bw[blk] * (u.end - u.start);
+      u.is_hot = bw[blk] > 1u;
       u.after_call = (uint8_t)after;
       int idx = x64_units_add(&us, u);
       if (idx < 0) goto done;
@@ -484,11 +487,12 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
           if (hint < 0 || r == hint) break;
         }
         /* A callee-saved register already saved for another value costs
-           nothing extra; a fresh one costs one push/pop pair. */
+           nothing extra; a fresh one costs one push/pop pair, so only open
+           one for hot/loop intervals or very long straight-line spans. */
         for (int j = 0; j < n_cs && pick < 0; j++) {
           int r = cs_pool[j];
           if (holder[r] >= 0 || busy_g[r] > p || (forbid & (1u << (unsigned)r))) continue;
-          if ((a->saved_gprs & (1u << (unsigned)r)) || u->weight >= 4) pick = r;
+          if ((a->saved_gprs & (1u << (unsigned)r)) || u->is_hot || u->weight >= 16) pick = r;
         }
       }
     }
@@ -509,7 +513,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
     if (pick < 0) {
       int victim = -1, victim_remat = 0;
       unsigned farthest = 0;
-      unsigned limit = p + 64 < u->end ? p + 64 : u->end;
+      unsigned limit = p + 128 < u->end ? p + 128 : u->end;
       if (limit > f->nv) limit = f->nv;
       int remat_evict = !is_fpr && remat_on;
       for (int r = 0; r < 16; r++) {
@@ -517,11 +521,19 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
             (forbid & (1u << r)) ||
             (need_cs && (is_fpr || !(cs_mask & (1u << r))))) continue;
         X64Unit *old = &us.u[holder[r]];
-        if (old->end <= u->end || old->start == p) continue;
+        if (old->start == p) continue;
         int old_remat = remat_evict && a->spill[old->value] == -1 &&
                         f->v[old->value].op != AIR_PIN_ADDR &&
                         x64_remat_cost(f, old->value) != 0;
+        if (old->end <= u->end && !old_remat) {
+          unsigned old_len = old->end > old->start ? old->end - old->start : 1u;
+          unsigned u_len = u->end > u->start ? u->end - u->start : 1u;
+          double old_prio = (double)old->weight / ((double)old_len * 0.5 + 25.0);
+          double u_prio = (double)u->weight / ((double)u_len * 0.5 + 25.0);
+          if (!(old_prio < u_prio && old->is_hot <= u->is_hot)) continue;
+        }
         unsigned next = x64_next_direct_use(f, a, L, old->value, p, limit);
+        if (old->end <= u->end && !old_remat && next <= p + 1u) continue;
         if (victim < 0 || old_remat > victim_remat ||
             (old_remat == victim_remat &&
              (next > farthest ||
@@ -534,7 +546,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
       if (victim >= 0) {
         X64Unit *old = &us.u[holder[victim]];
         unsigned from = old->start == old->value ? old->start + 1 : old->start;
-        if (p - from > 32) from = p - 32;
+        if (p - from > 64) from = p - 64;
         if (x64_next_direct_use(f, a, L, old->value, from, p) < p) {
           cuts++;
           old->cut = p;

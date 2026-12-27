@@ -2461,6 +2461,9 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       L->frame_regs[best_frame] = (uint8_t)avail_cs[c];
       if (f->block_counts && f->x64_opt_stats) f->x64_opt_stats->pgo_frame_promoted++;
     } else if (best >= 0) {
+      /* Opening a fresh callee-saved GPR emits a push+pop pair (2 stack ops);
+       * skip promoting cold 1- or 2-use variables in non-PGO functions. */
+      if (!leaf_vars && !f->block_counts && best_uses < 3u) break;
       a->var_reg[best] = avail_cs[c];
       if ((weighted || (leaf_vars && f->block_counts)) && f->x64_opt_stats) {
         f->x64_opt_stats->pgo_var_promoted++;

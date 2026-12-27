@@ -359,7 +359,33 @@ static void acyclic_backward_weights(void) {
   assert(lw[0] == 1u && lw[1] > 1u && lw[2] == 1u);
 }
 
+static void cold_callee_saved_avoided(void) {
+  /* A straight-line helper with a cold 1-use AirVar and a short 4-instruction
+   * non-loop temporary must not open an unnecessary callee-saved push/pop. */
+  const char *src =
+    "air 3\nfn f u64 u64 u64\nslot u64\nblock 0\n"
+    "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
+    "2 = vset u64 0 0 0 0 0\n"
+    "3 = imm u64 0 0 0 0 7\n4 = add u64 1 3 0 0 0\n"
+    "5 = imm u64 0 0 0 0 3\n6 = mul u64 4 5 0 0 0\n"
+    "7 = vget u64 0 0 0 0 0\n8 = add u64 6 7 0 0 0\nret 8\n";
+  AirTextProgram *p = air_text_parse(src, strlen(src), NULL);
+  assert(p);
+  AirFunction *f = air_text_function(p);
+  f->x64_opt_flags |= AIR_X64_OPT_GLOBAL_REGALLOC;
+  AirAllocation a = {0};
+  X64Layout l = {0};
+  assert(air_valid(f) && air_optimize(f, &a) && x64_allocate(f, &a, &l));
+  /* 2 uses (1 vset + 1 vget) in a loop-free function must not save a fresh GPR. */
+  assert(l.n_saved_gprs == 0 && a.saved_gprs == 0);
+  free(l.arg_is_reg); free(l.arg_loc); free(a.last); free(a.reg);
+  free(a.spill); free(a.var_reg); free(a.var_slot);
+  air_allocation_segments_dispose(&a);
+  air_text_free(p);
+}
+
 int main(void) {
+  cold_callee_saved_avoided();
   acyclic_backward_weights();
   loop_home();
   large_slot_snapshot(0);
