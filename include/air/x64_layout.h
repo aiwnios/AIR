@@ -192,6 +192,8 @@ enum { X64_INLINE_GPR_ARGS=AIR_X64_SYSV_GPR_ARGS };
 #define x64_int_args (x64_abi.arg_gprs)
 #define x64_xmm_tmp0 (x64_abi.scratch_xmms[0])
 #define x64_xmm_tmp1 (x64_abi.scratch_xmms[1])
+static const int x64_pn_args[6]={12,13,14,15,7,6};
+
 /* Frame argument offsets are relative to RBP after the conventional push.
  * These are constant built-in policies, not a configurable call path. */
 #define x64_stack_slot ((int)x64_abi.stack.slot_bytes)
@@ -2386,7 +2388,7 @@ static inline unsigned x64_call_clob_mask(const AirFunction *f, unsigned call_po
       (unsigned)f->v[call_pos].aux >= f->ncalls)
     return is_fpr ? 0xffffu : (~cs_mask & 0xffffu);
   const AirCall *c = &f->calls[(unsigned)f->v[call_pos].aux];
-  if (!c->ipra_valid || c->x64_tls_gd || c->x64_ms_abi || c->is_vararg ||
+  if (!c->ipra_valid || c->x64_tls_gd || c->x64_ms_abi || c->x64_preserve_none || c->is_vararg ||
       f->v[call_pos].type == AIR_SVEC)
     return is_fpr ? 0xffffu : (~cs_mask & 0xffffu);
   static const uint8_t sysv_int_args[6] = {7, 6, 2, 1, 8, 9};
@@ -3787,7 +3789,10 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   /* PIN_SET can update the addressable pin cell. Preserve the ABI's
      original callee-saved values separately in the regular save area. */
   L->n_saved_gprs = 0;
-  for (unsigned i = 0; i < L->abi.n_callee_gprs; i++) {
+  /* A preserve_none entry owes no RBX/R12-R15 restoration. They remain
+   * valid homes *across ordinary SysV calls*, so keep the allocator's
+   * normal across-call palette; omit the entry/exit saves only. */
+  for (unsigned i = 0; !f->c_preserve_none && i < L->abi.n_callee_gprs; i++) {
     int r = L->abi.callee_gprs[i];
     if (f->x64_gnu_setjmp || ((a->saved_gprs | L->pinned_mask | L->temp_saved_mask) & (1u << (unsigned)r)))
       L->saved_gpr_list[L->n_saved_gprs++] = r;
@@ -5279,13 +5284,13 @@ static void x64_sysv_varg_rax(X64Stream *s, const AirFunction *f,
  * scratch register. Immediates and spills are loaded after the moves. */
 static void x64_parallel_int_args(X64Stream *s, const AirFunction *f,
                                    const AirAllocation *a, const X64Layout *l,
-                                   const AirCall *c, const int *arg_idx, unsigned nargs) {
+                                   const AirCall *c, const int *arg_idx, unsigned nargs,const int *dst_regs) {
   int source[X64_INLINE_GPR_ARGS];
   unsigned pending = 0;
   for (unsigned j = 0; j < nargs; j++) {
     unsigned id = f->call_args[c->arg_start + (arg_idx ? (unsigned)arg_idx[j] : j)].val;
     source[j] = x64_reg_at(a,id,s->value_pos);
-    if (source[j] >= 0 && source[j] != l->abi.int_args[j]) pending |= 1u << j;
+    if (source[j] >= 0 && source[j] != dst_regs[j]) pending |= 1u << j;
   }
   while (pending) {
     unsigned needed = 0;
@@ -5293,14 +5298,14 @@ static void x64_parallel_int_args(X64Stream *s, const AirFunction *f,
       if (pending & (1u << j)) needed |= 1u << source[j];
     unsigned before = pending;
     for (unsigned j = 0; j < nargs; j++) {
-      unsigned dst = (unsigned)l->abi.int_args[j];
+      unsigned dst = (unsigned)dst_regs[j];
       if ((pending & (1u << j)) && !(needed & (1u << dst))) {
         x64_mov(s, dst, (unsigned)source[j]);
         pending &= ~(1u << j);
       }
     }
     if (pending == before) {
-      unsigned dst = (unsigned)l->abi.int_args[(unsigned)__builtin_ctz(pending)];
+      unsigned dst = (unsigned)dst_regs[(unsigned)__builtin_ctz(pending)];
       x64_mov(s, l->tmp2, dst);
       for (unsigned j = 0; j < nargs; j++)
         if ((pending & (1u << j)) && source[j] == (int)dst) source[j] = (int)l->tmp2;
@@ -5309,7 +5314,7 @@ static void x64_parallel_int_args(X64Stream *s, const AirFunction *f,
   for (unsigned j = 0; j < nargs; j++) {
     if (source[j] >= 0) continue;
     unsigned id = f->call_args[c->arg_start + (arg_idx ? (unsigned)arg_idx[j] : j)].val;
-    unsigned dst = (unsigned)l->abi.int_args[j], src = x64_read_gpr(s, f, a, l, id, dst);
+    unsigned dst = (unsigned)dst_regs[j], src = x64_read_gpr(s, f, a, l, id, dst);
     if (src != dst) x64_mov(s, dst, src);
   }
 }
@@ -5328,7 +5333,7 @@ static int x64_parallel_call(X64Stream *s, const AirFunction *f,
    * Without pins, RAX is reserved and never a move destination/scratch. */
   if (x64_sysv_varg_uses_rax(f, c, 0)) x64_sysv_varg_rax(s, f, a, l, c, 0);
 #endif
-  x64_parallel_int_args(s, f, a, l, c, NULL, c->nargs);
+  x64_parallel_int_args(s, f, a, l, c, NULL, c->nargs,l->abi.int_args);
   if (!c->is_short) {
     x64_call_reg(s, l->tmp1);
   } else {
@@ -9675,8 +9680,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (x64_reg_at(a,vid,s->value_pos)<0 && f->v[vid].op!=AIR_IMM &&
               x64_spill_at(a,vid,s->value_pos)<0) tail_moves=0;
         }
+        int packed_pn=tail_moves&&c->x64_preserve_none==2&&f->c_preserve_none;
         if (tail_moves || (c->is_vararg && !f->npins && !L->opaque_asm)) {
-          x64_parallel_int_args(s, f, a, L, c, gpr_arg_idx, (unsigned)ngpr_a);
+          x64_parallel_int_args(s,f,a,L,c,gpr_arg_idx,(unsigned)ngpr_a,
+                                packed_pn?x64_pn_args:L->abi.int_args);
         } else {
           int gpr_pushed[X64_INLINE_GPR_ARGS] = {0};
           for (int j = 0; j < ngpr_a; j++) {
@@ -9753,8 +9760,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             static const unsigned saved[6]={3,5,12,13,14,15};
             for(unsigned j=0;j<6;++j)x64_push(s,saved[j]);
           }
-          static const unsigned incoming[6]={7,6,2,1,8,9},outgoing[6]={12,13,14,15,7,6};
-          for(unsigned j=0;j<c->nargs;++j)x64_mov(s,outgoing[j],incoming[j]);
+          if(!packed_pn)for(unsigned j=0;j<c->nargs;++j)
+            x64_mov(s,(unsigned)x64_pn_args[j],(unsigned)L->abi.int_args[j]);
         }
         if (is_tail) {
           if(!c->x64_preserve_none)x64_emit_epilogue_body(s, f, L);

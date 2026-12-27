@@ -2006,6 +2006,7 @@ static void prepare(Fn *s) {
   }
   f->param_stack=mem;
   f->ret_f64=fp(c->result);f->is_vararg=c->variadic;
+  f->c_preserve_none=(uint8_t)c->preserve_none;
 }
 #if AIR_EXPERIMENTAL_SHARED_CIR_CFG
 /* Copy only a bounded scalar diamond from source CIR. The original C

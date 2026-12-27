@@ -1,6 +1,6 @@
 """Cross-check the shared six-register AMD64 preserve_none ABI with system compilers."""
 from pathlib import Path
-import tempfile,subprocess as sp,sys,os,shutil,re
+import tempfile,subprocess as sp,sys,os,shutil,re,resource
 cc=str(Path(sys.argv[1]).resolve())
 header="""
 #define PN __attribute__((preserve_none))
@@ -9,6 +9,12 @@ typedef U (PN *Fn)(U,U,U,U,U,U);
 extern U PN foreign(U,U,U,U,U,U),sink(U,U,U,U,U,U);
 extern U PN relay(U,U,U,U,U,U);
 extern U plain(U,U,U,U,U,U),indirect(Fn,U,U,U,U,U,U);
+typedef struct State { U salt,visits; } State;
+typedef struct Table Table;
+typedef U (PN *Handler)(State *,U,U,U,Table *,int);
+struct Table { Handler jump[2]; };
+extern U PN dispatch(State *,U,U,U,Table *,int);
+extern U helper(U *,U,int);
 extern U invoke(void);
 """
 air="""
@@ -23,12 +29,33 @@ U PN relay(U a,U b,U c,U d,U e,U f){
 }
 U plain(U a,U b,U c,U d,U e,U f){return foreign(a,b,c,d,e,f)+23;}
 U indirect(Fn fn,U a,U b,U c,U d,U e,U f){return fn(a,b,c,d,e,f)+31;}
+/* Mixed pointer/int parameters, a real returning SysV helper and a
+ * stack temporary before the next indirect transfer. Exercise repeated
+ * physical argument assignments rather than a single idealized jump. */
+U PN dispatch(State *state,U n,U a,U b,Table *tab,int tag){
+ if(!n)return a+3*b+state->visits+(U)tag;
+ U old=state->salt,temp;
+ U k=helper(&temp,b,tag);
+ if(n&4){a+=k;b^=temp;}else{a^=temp;b+=k;}
+ ++state->visits;state->salt=old*5+17;
+ __attribute__((musttail)) return tab->jump[tag&1](state,n-1,b,a+old,tab,(int)((tag+3)&7));
+}
 """
 foreign="""
 U PN __attribute__((noinline)) foreign(U a,U b,U c,U d,U e,U f){
  U z=3*a+5*b+7*c+11*d+13*e+17*f;
  __asm__ volatile ("xor %%ebx,%%ebx;xor %%r12d,%%r12d;xor %%r13d,%%r13d;xor %%r14d,%%r14d;xor %%r15d,%%r15d" : "+a"(z) : : "rbx","r12","r13","r14","r15","cc");
  return z;
+}
+U helper(U *p,U x,int tag){*p=x*7+(unsigned)tag;return x^(U)(unsigned)(15-tag);}
+static U reference(unsigned long n,U a,U b,U salt,int tag){
+ U visits=0;
+ while(n){
+  U tmp=b*7+(unsigned)tag,k=b^(U)(unsigned)(15-tag);
+  if(n&4){a+=k;b^=tmp;}else{a^=tmp;b+=k;}
+  ++visits;U next=a+salt;a=b;b=next;salt=salt*5+17;tag=(tag+3)&7;--n;
+ }
+ return a+3*b+visits+(unsigned)tag;
 }
 int main(void){
  U a=2,b=3,c=5,d=7,e=11,f=13;
@@ -38,6 +65,8 @@ int main(void){
  if(plain(a,b,c,d,e,f)!=orig+23)return 3;
  if(indirect(foreign,a,b,c,d,e,f)!=orig+31)return 4;
  if(indirect(sink,a,b,c,d,e,f)!=orig+31)return 5;
+ State state={31,0};Table tab={{dispatch,dispatch}};
+ if(dispatch(&state,300003,3,7,&tab,2)!=reference(300003,3,7,31,2)||state.visits!=300003)return 6;
  return invoke()!=1;
 }
 """
@@ -86,7 +115,7 @@ ret
 .section .note.GNU-stack,"",@progbits
 """
 def run(*a, reject=False):
- p=sp.run(a,text=True,capture_output=True,timeout=25)
+ p=sp.run(a,text=True,capture_output=True,timeout=25,preexec_fn=(lambda:resource.setrlimit(resource.RLIMIT_STACK,(256*1024,256*1024))) if a[0]=="./check" else None)
  if reject:
   assert p.returncode and ('preserve_none' in p.stderr or 'musttail' in p.stderr),(a,p.stderr)
  elif p.returncode:
