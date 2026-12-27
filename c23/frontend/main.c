@@ -1128,6 +1128,7 @@ int main(int argc,char **argv) {
     !cir_options.async_unwind&&!cir_options.pgo_gen_path&&!cir_options.pgo_use_path&&
     cir_options.scoped_mem2reg&&opt_tier>=2&&
     (large_dispatch_slots>0||(large_dispatch_slots==0&&opt_tier>=3));
+  if(cir_options.large_dispatch_slots&&large_dispatch_slots>0)cir_options.large_dispatch_slots=2;
   cir_options.cross_snapshots&=native_cross_c&&(native_cross_x64||native_cross_a64);
   cir_options.cross_direct_exports&=native_cross_c&&native_cross_x64;
   if((o.holyc||o.jit)&&(cross_ssa>=0||cross_alloc>=0||cross_simd>=0||cross_loop_loans>=0||cross_edge_transfers>=0||regional_split>=0))

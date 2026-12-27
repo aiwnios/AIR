@@ -137,9 +137,9 @@ typedef struct {
   unsigned promoted_locals,block_homes,block_reads,block_writes;
   const CirCalleeEffects *callee_effects;
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
-  unsigned dispatch_promoted,hot_dispatch_promoted,dispatch_words;
+  unsigned dispatch_scoped,dispatch_promoted,hot_dispatch_promoted,dispatch_words;
   DispatchWord *dispatch_word;
-  bool large_dispatch_slots,allow_closed_dispatch,dispatch_cfg,dispatch_indirect;
+  bool large_dispatch_slots,full_dispatch_scope,allow_closed_dispatch,dispatch_cfg,dispatch_indirect;
   unsigned inner_promoted,inline_epochs;
   uint8_t *inline_local;
   bool inner_mem2reg,rotate_idioms,lowbits_operands,lowbits_guard_loops;
@@ -1553,8 +1553,8 @@ static void cross_entry_locals(Fn *s){
   free(plan);
 }
 
-#include "cir_air_dispatch_slots.inc"
 #include "cir_air_scoped_mem2reg.inc"
+#include "cir_air_dispatch_slots.inc"
 
 /* Typed block-local reaching definitions. The whole-function use walk in
  * local_use already revoked private_bytes on every pointer escape, partial
@@ -1908,7 +1908,7 @@ static void prepare(Fn *s) {
   }
   if(s->promote_entry_locals){
     if(s->scoped_mem2reg)plan_scoped_mem2reg(s,large_switch&&
-        s->target==CIR_TARGET_X86_64&&!c->ms_abi);
+        s->target==CIR_TARGET_X86_64&&!c->ms_abi,NULL);
     else if(s->scalar_mem2reg)plan_scalar_mem2reg(s);
     if(s->cross)cross_entry_locals(s);
   }
@@ -3843,6 +3843,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       }
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
       s.large_dispatch_slots=options->large_dispatch_slots&&options->schedule!=CIR_SCHEDULE_FAST;
+      s.full_dispatch_scope=options->large_dispatch_slots==2||
+        air_function_feature_enabled(&s.f,AIR_OPT_FEATURE_CROSS_SSA);
       s.dispatch_homes=options->dispatch_homes&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.block_provenance=options->block_provenance&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       /* Operand use-edge changes neither source locations nor evaluation
@@ -3960,6 +3962,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
        (unsigned)s.f.frame_size>options->warn_frame_gt)
       fe_warn(s.src->blocks[0].inst[0].loc,"local frame for %s is at least %d bytes (limit %u)",
               s.src->name,s.f.frame_size,options->warn_frame_gt);
+    if(s.verbose_asm&&s.dispatch_scoped)fprintf(out,"\t# AIR dispatch scoped mem2reg %s: %u\n",s.src->name,s.dispatch_scoped);
     if(s.verbose_asm&&s.dispatch_words)fprintf(out,"\t# AIR dispatch packed words %s: %u\n",s.src->name,s.dispatch_words);
     if(s.verbose_asm&&s.hot_dispatch_promoted)fprintf(out,"\t# AIR large dispatch slots %s: %u\n",s.src->name,s.hot_dispatch_promoted);
     if(s.verbose_asm&&s.dispatch_promoted)

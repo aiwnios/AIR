@@ -29,6 +29,21 @@ static void air_ssa_wide_free(AirSsaWide *w) {
 static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
                              unsigned slot, unsigned *budget, AirSsaStats *stats) {
   unsigned n=w->graph.n, count=0, top=0;
+  int sparse=air_flow_sparse_dispatch(f),has_fact=!sparse;
+  /* A single write of an opaque result (e.g. a call or load) cannot
+     rematerialize, and with an observed read its one store has no
+     profitable predecessor-shadow to delete. Leaving it unchanged is safe
+     regardless of reachability; avoid an entire graph solve for the many
+     cold, short-lived exported results in generated interpreters. */
+  if(sparse&&w->writes[slot]==1){
+    for(unsigned p=w->head[slot];p;p=w->link[p-1]){
+      if(!air_flow_charge(budget,1))return 0;
+      if(f->v[p-1].op==AIR_VSET){
+        if(air_ssa_fact_indexed(f,AIR_SSA_DEF_BASE+p-1,NULL,0,w->writes).kind!=AIR_SSA_KNOWN)return 1;
+        break;
+      }
+    }
+  }
   if(!air_flow_charge(budget,n)) return 0;
   memset(w->graph.tail,0,n*sizeof *w->graph.tail); memset(w->in,0,n*sizeof *w->in);
   memset(w->out,0,n*sizeof *w->out); memset(w->graph.queued,0,n);
@@ -37,11 +52,14 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
     if (!air_flow_charge(budget,1)) return 0;
     if(!w->graph.reachable[k]) continue;
     w->order[count++]=i;
-    if(f->v[i].op==AIR_VSET) w->graph.tail[k]=p;
+    if(f->v[i].op==AIR_VSET){
+      w->graph.tail[k]=p;
+      if(!has_fact)has_fact=air_ssa_fact_indexed(f,AIR_SSA_DEF_BASE+i,NULL,0,w->writes).kind==AIR_SSA_KNOWN;
+    }
   }
   if (!count) return 1;
   w->in[0].kind=AIR_SSA_VARYING;
-  air_flow_push(&w->graph,&top,0);
+  if(has_fact)air_flow_push(&w->graph,&top,0);
   while(top) {
     unsigned k=w->graph.queue[--top]; w->graph.queued[k]=0;
     if(!air_flow_charge(budget,1+w->graph.off[k+1]-w->graph.off[k])) return 0;

@@ -338,7 +338,7 @@ typedef struct {
   /* Same-block private definitions: explicit all, automatic dispatch, or off. */
   uint8_t block_provenance;
   uint8_t x64_select; /* Native C AOT selector mask. */
-  bool large_dispatch_slots; /* Bounded whole-use proof for large native C dispatchers. */
+  uint8_t large_dispatch_slots; /* 0 disabled, 1 O3 auto, 2 explicit full scoped planner. */
   bool dispatch_homes; /* Opt-in persistent homes for switch dispatch. */
   uint8_t var_home_reuse; /* 0 disabled, 1 explicit, 2 automatic for mixed register classes. */
   bool graph_labels; /* Admit verified block-leading label dispatch to graph allocation. */

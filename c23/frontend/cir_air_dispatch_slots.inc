@@ -182,6 +182,20 @@ static void plan_hot_dispatch_homes(Fn *s) {
     Value *v=s->values+best;v->type=a[best].type;v->exported=v->fixed_frame=false;v->virtual_local=true;
     ++s->promoted_locals;++s->hot_dispatch_promoted;
   }
+  /* The large direct-switch policy already has solid persistent homes:
+     broadening it can trade faster object workloads for slower numeric
+     loops. Keep that extension explicit; computed goto benefits without it. */
+  if(s->dispatch_cfg&&(s->dispatch_indirect||s->full_dispatch_scope)){
+    unsigned char *verified=calloc(f->next_id,1);
+    if(verified){
+      unsigned count=0;
+      for(CirId id=1;id<f->next_id;id++)
+        if(!a[id].bad&&a[id].bytes&&a[id].uses&&a[id].cross&&!s->values[id].virtual_local)
+          verified[id]=1,++count;
+      if(count)plan_scoped_mem2reg(s,sw,verified);
+      free(verified);
+    }
+  }
   plan_dispatch_words(s);
 done:
   free(first);free(seen);free(q);free(a);

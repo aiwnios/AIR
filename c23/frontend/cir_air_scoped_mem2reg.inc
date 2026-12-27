@@ -3,7 +3,7 @@
  * Ordinary call-live values require explicit admission below.
  * Opaque control, debug/unwind and unsupported source ops are filtered before
  * this planner. No mutations to Fn until all allocation/CFG checks succeed. */
-static void plan_scoped_mem2reg(Fn *s, bool large_dispatch) {
+static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *verified) {
   enum { DISPATCH_CASES=64, HOT_ACCESSES=64, MAX_VALUES=65536, MAX_SLOTS=2048,
          MAX_PASSES=64, WORDS=MAX_SLOTS/64 };
   typedef uint64_t Bits[WORDS];
@@ -25,8 +25,8 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch) {
      scalars. Keep the existing per-object proof and scale only its CFG
      budget for direct SysV x64 switches. */
   bool wide=large_dispatch&&c->len>1024;
-  unsigned max_edges=wide?16384:4096;
-  if(c->len<2||c->len>(wide?4096:1024)||c->next_id>MAX_VALUES)return;
+  unsigned max_edges=verified?32768:wide?16384:4096;
+  if(c->len<2||c->len>(verified?8192:wide?4096:1024)||c->next_id>MAX_VALUES)return;
   /* Enumerate precisely the same entry-first cohort before acquiring any
      scratch. No private candidate means no planner allocations at all.
      A value ID is <=65535 and the slot budget is <=2048. */
@@ -34,12 +34,12 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch) {
   unsigned count=0,nedges=0,nindirect=0;
   for(unsigned id=1;id<c->next_id;++id){
     Value *v=&s->values[id];
-    if(!v->private_bytes||v->entry_writer||v->block!=1)continue;
+    if((verified?!verified[id]:!v->private_bytes)||v->entry_writer||(verified&&v->virtual_local)||v->block!=1)continue;
     if(count==MAX_SLOTS)return;
     ids[count++]=(uint16_t)id;
   }
   unsigned entry_count=count;
-  if(s->inner_mem2reg||s->inline_local)
+  if(!verified&&(s->inner_mem2reg||s->inline_local))
     for(unsigned id=1;id<c->next_id&&count<MAX_SLOTS;++id){
       Value *v=&s->values[id];
       if(!v->private_bytes||v->entry_writer||v->block<=1||
@@ -59,7 +59,7 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch) {
       if(!term->dispatch||term->dispatch->count>=max_edges)return;
       n=(unsigned)term->dispatch->count+1;
     }else if(term->op==CIR_INDIRECT_JUMP){
-      if(!s->indirect_mem2reg||wide)return;
+      if(!s->indirect_mem2reg||(wide&&!verified))return;
     }else if(term->op!=CIR_RETURN&&term->op!=CIR_UNREACHABLE&&term->op!=CIR_SOURCE_UNREACHABLE)return;
     if(n>max_edges-edge_capacity)return;
     edge_capacity+=n;
@@ -154,7 +154,7 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch) {
     }
     for(size_t j=0;j<cb->len;++j){
       const CirInst *i=&cb->inst[j];
-      if(s->indirect_ssa&&(i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR)){
+      if((verified||s->indirect_ssa)&&(i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR)){
         /* Native C's block-leading label marks and explicit label addresses
            exhaust well-defined same-function computed-goto destinations. */
         if(i->op==CIR_LABEL_MARK&&j)goto done;
@@ -193,7 +193,8 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch) {
       else { reads[word]|=bit; blocks[b].needs[word]|=bit&~blocks[b].defs[word]; }
     }
   }
-  bool precise=s->indirect_ssa&&nindirect&&ntargets;
+  bool precise=(verified||s->indirect_ssa)&&nindirect&&ntargets;
+  if(verified&&nindirect&&!precise)goto done;
   unsigned nqueue=1;blocks[0].reached=true;
   bool indirect_reached=false;
   for(unsigned q=0;q<nqueue;++q){
@@ -219,8 +220,15 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch) {
   for(unsigned b=0;b<c->len;++b)
     for(unsigned w=0;w<words;++w)
       blocks[b].out[w]=!b?(blocks[b].defs[w]&~inner[w]):UINT64_MAX;
+  /* Bound complete bitset sweeps, not just the number of source blocks.
+     The cost includes predecessor edges and the shared indirect meet. */
+  unsigned pass_limit=MAX_PASSES;
+  if(verified){
+    size_t units=(size_t)(nedges+nindirect+2*c->len)*words;
+    if(units) {size_t quota=(1u<<24)/units;if(quota<pass_limit)pass_limit=(unsigned)quota;}
+  }
   bool changed=true;
-  for(unsigned pass=0;changed&&pass<MAX_PASSES;++pass){
+  for(unsigned pass=0;changed&&pass<pass_limit;++pass){
     changed=false;
     Bits indirect={0};
     for(unsigned w=0;w<words;++w){
@@ -261,6 +269,20 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch) {
       if(birth)needs|=inner[w]&blocks[b].defs[w]&~birth[(size_t)b*stride+w];
       candidates[w]&=~((needs&~in)|(!blocks[b].reached?blocks[b].defs[w]:0));
     }
+  /* The caller supplied only full-width, unescaped, entry-owned scalars
+     accessed in multiple blocks. SysV already permits call-live homes:
+     real predecessor stores implement nontrivial phis. No block-local
+     temporaries, frame-private facts or call-clobber assumptions needed. */
+  if(verified){
+    for(unsigned i=1;i<=entry_count;i++){
+      unsigned w=(i-1)/64;uint64_t bit=UINT64_C(1)<<((i-1)%64);
+      if(!(bit&reads[w]&candidates[w])||!slots[i].crosses_blocks)continue;
+      Value *v=slots[i].v;
+      v->type=slots[i].type;v->fixed_frame=v->exported=false;v->virtual_local=true;
+      ++s->promoted_locals;++s->dispatch_scoped;
+    }
+    goto done;
+  }
   if(birth&&(nindirect||labelled))
     for(unsigned w=0;w<words;w++)candidates[w]&=~inner[w]; /* no hidden entry proof */
   int relax=nindirect&&s->indirect_mem2reg;
