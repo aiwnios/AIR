@@ -139,7 +139,7 @@ typedef struct {
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
   unsigned dispatch_scoped,dispatch_promoted,hot_dispatch_promoted,dispatch_words;
   DispatchWord *dispatch_word;
-  bool large_dispatch_slots,full_dispatch_scope,allow_closed_dispatch,dispatch_cfg,dispatch_indirect;
+  bool large_dispatch_slots,full_dispatch_scope,allow_closed_dispatch,dispatch_cfg,dispatch_indirect,direct_scalar_homes;
   unsigned inner_promoted,inline_epochs;
   uint8_t *inline_local;
   bool inner_mem2reg,rotate_idioms,lowbits_operands,lowbits_guard_loops;
@@ -466,6 +466,7 @@ static void local_use(Fn *s,const CirInst *i){
        !forwarded_type(i->type)||v->private_bytes!=i->type.size)v->private_bytes=0;
   }
   if(i->b)s->values[i->b].private_bytes=0;
+  if(i->op==CIR_SELECT&&i->yes)s->values[i->yes].private_bytes=0;
   for(size_t n=0;n<cir_nargs(i);n++)s->values[cir_arg(i,n)].private_bytes=0;
   const CirAsm *ca=cir_assembly(i);
   if(ca)for(size_t n=0;n<ca->nops;n++){
@@ -1710,7 +1711,7 @@ static void prepare(Fn *s) {
     f->has_setjmp=f->x64_gnu_setjmp=1;
     s->forward_local_stores=s->rematerialize_frame=false;
   }
-  s->promote_entry_locals=s->forward_local_stores&&!f->extra_frame&&
+  s->promote_entry_locals=s->forward_local_stores&&(!f->extra_frame||(s->direct_scalar_homes&&f->extra_frame==8))&&
     !f->x64_cfi&&!c->variadic&&!c->has_alloca;
   s->values=calloc(c->next_id,sizeof *s->values);s->blockmap=calloc(c->len+1,sizeof *s->blockmap);
   if(!s->values||!s->blockmap)fe_error(s->at,"out of memory");
@@ -1907,7 +1908,7 @@ static void prepare(Fn *s) {
     }
   }
   if(s->promote_entry_locals){
-    if(s->scoped_mem2reg)plan_scoped_mem2reg(s,large_switch&&
+    if(s->scoped_mem2reg||s->direct_scalar_homes)plan_scoped_mem2reg(s,large_switch&&
         s->target==CIR_TARGET_X86_64&&!c->ms_abi,NULL);
     else if(s->scalar_mem2reg)plan_scalar_mem2reg(s);
     if(s->cross)cross_entry_locals(s);
@@ -2833,6 +2834,39 @@ static void c23_sibling_calls(Fn *s){
 /* These machine passes operate on compiler-owned virtual slots,
    never C storage. Keep the first use independent of opaque control paths
    and of debug/unwind emission until their individual oracles exist. */
+/* -fno-omit-frame-pointer reserves an otherwise unused eight-byte frame
+ * minimum. It does NOT make a local's address observable, and source
+ * line tables do not describe an address for an optimized-out local.
+ * Reuse the normal whole-use, full-width and must-definition checks on
+ * ordinary direct native C functions, without enabling CFG transforms. */
+static bool c23_direct_scalar_shape(const CirFn *f,const CirOptions *o){
+  if(!f->len||f->len>128||f->next_id>2048||f->variadic||f->gnu_setjmp||f->has_alloca||
+     f->ms_abi||f->noipa||o->async_unwind||o->schedule==CIR_SCHEDULE_FAST||
+     o->code_model==CIR_ABSOLUTE_KERNEL||f->nparams>12||byref(f->result))return false;
+  for(size_t p=0;p<f->nparams;p++)if(byref(f->params[p]))return false;
+  size_t ops=0;bool private=false;
+  for(size_t b=0;b<f->len;b++){
+    const CirBlock *bb=&f->blocks[b];if(!bb->len||bb->len>4096-ops)return false;ops+=bb->len;
+    for(size_t j=0;j<bb->len;j++){
+      const CirInst *i=bb->inst+j;
+      if(cir_opaque_memory_barrier(i)||cir_returns_twice(i)||
+         (i->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK)))return false;
+      switch(i->op){
+      case CIR_LOCAL:
+        if(i->hi>8)return false;
+        private|=!b&&i->imm<=8&&!(i->subop&CIR_LOCAL_ADDR_TAKEN);break;
+      case CIR_CALL:if(!i->sym||cir_ms_abi(i)||cir_variadic(i))return false;break;
+      case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:case CIR_GNU_SETJMP:case CIR_GNU_LONGJMP:
+      case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
+      case CIR_STACK_SAVE:case CIR_STACK_RESTORE:case CIR_VLA_ALLOC:case CIR_ALLOCA:
+      case CIR_VA_START:case CIR_VA_ARG:case CIR_VA_COPY:case CIR_VA_END:
+      case CIR_TLS_ADDR:case CIR_ATOMIC_OP:return false;
+      default:break;
+      }
+    }
+  }
+  return private;
+}
 static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped,
                              bool virtual_only){
   if(o->code_model==CIR_ABSOLUTE_KERNEL||o->debug_input||o->async_unwind||
@@ -3589,6 +3623,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       mod_target==CIR_TARGET_X86_64&&!m->lto&&local_pic&&m->nlinks<=32&&!verify_placement;
   bool void_request=scalar_sinks&&options->x64_void_return;
   bool narrow_request=scalar_sinks&&air_features_test(&native_features,AIR_OPT_FEATURE_NARROW_STORE_LOAD);
+  /* This policy belongs to C lowering, not the backend or a serialized IR. */
+  air_features_set(&native_features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES,0);
   air_features_set(&native_features,AIR_OPT_FEATURE_SOURCE_HINTS,0);
   air_features_set(&native_features,AIR_OPT_FEATURE_VOID_RETURN,0);
   air_features_set(&native_features,AIR_OPT_FEATURE_NARROW_STORE_LOAD,0);
@@ -3842,6 +3878,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                 c23_passes_safe(s.src,options,false,false);
       }
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
+      s.direct_scalar_homes=s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
+        options->scoped_mem2reg&&air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES)&&
+        c23_direct_scalar_shape(s.src,options);
       s.large_dispatch_slots=options->large_dispatch_slots&&options->schedule!=CIR_SCHEDULE_FAST;
       s.full_dispatch_scope=options->large_dispatch_slots==2||
         air_function_feature_enabled(&s.f,AIR_OPT_FEATURE_CROSS_SSA);
@@ -3963,6 +4002,12 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       fe_warn(s.src->blocks[0].inst[0].loc,"local frame for %s is at least %d bytes (limit %u)",
               s.src->name,s.f.frame_size,options->warn_frame_gt);
     if(s.verbose_asm&&s.dispatch_scoped)fprintf(out,"\t# AIR dispatch scoped mem2reg %s: %u\n",s.src->name,s.dispatch_scoped);
+    if(s.direct_scalar_homes&&(s.verbose_asm||options->opt_stats)){
+      unsigned immutable=0;
+      for(CirId id=1;id<s.src->next_id;id++)immutable+=!!s.values[id].entry_writer;
+      fprintf(out,"\t# AIR direct scalar homes %s: immutable=%u mutable=%u\n",
+                  s.src->name,immutable,s.promoted_locals);
+    }
     if(s.verbose_asm&&s.dispatch_words)fprintf(out,"\t# AIR dispatch packed words %s: %u\n",s.src->name,s.dispatch_words);
     if(s.verbose_asm&&s.hot_dispatch_promoted)fprintf(out,"\t# AIR large dispatch slots %s: %u\n",s.src->name,s.hot_dispatch_promoted);
     if(s.verbose_asm&&s.dispatch_promoted)
