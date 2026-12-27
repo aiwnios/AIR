@@ -16,8 +16,10 @@ set -euo pipefail
 AIR_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOLS_DIR="${AIWN_MC_CACHE:-/tmp/mc-tools}"
 TLC_JAR="${TLA2TOOLS_JAR:-$TOOLS_DIR/tla2tools.jar}"
-TLA2TOOLS_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
-TLA2TOOLS_SHA256="9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1"
+# Pinned to immutable v1.7.4 release (v1.8.0 is a rolling pre-release whose asset
+# SHA-256 changes nightly).
+TLA2TOOLS_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+TLA2TOOLS_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 CC="${CC:-clang}"
 
 REAL_ONLY=0
@@ -53,12 +55,12 @@ ensure_tlc_jar() {
     local got
     got="$(sha256_file "$TLC_JAR")"
     if [[ "$got" != "$TLA2TOOLS_SHA256" ]]; then
-      echo "[air-mc] Cached $TLC_JAR SHA-256 mismatch ($got != $TLA2TOOLS_SHA256); re-downloading pinned v1.8.0..." >&2
+      echo "[air-mc] Cached $TLC_JAR SHA-256 mismatch ($got != $TLA2TOOLS_SHA256); re-downloading pinned v1.7.4..." >&2
       rm -f "$TLC_JAR"
     fi
   fi
   if [[ ! -f "$TLC_JAR" ]]; then
-    echo "[air-mc] Downloading pinned tla2tools.jar (v1.8.0) -> $TLC_JAR"
+    echo "[air-mc] Downloading pinned tla2tools.jar (v1.7.4) -> $TLC_JAR"
     curl -fsSL "$TLA2TOOLS_URL" -o "$TLC_JAR"
     local got
     got="$(sha256_file "$TLC_JAR")"
@@ -138,7 +140,7 @@ if (( ! REAL_ONLY )); then
     echo "--- Running TLC on specs/${base}.tla ---"
     set +e
     java -XX:+UseParallelGC -cp "$TLC_JAR" tlc2.TLC \
-      -cleanup -noGenerateSpecTE -workers auto -metadir "$metadir" \
+      -cleanup -workers auto -metadir "$metadir" \
       -config "$cfg" "$tla" >"$log" 2>&1
     rc=$?
     set -e
