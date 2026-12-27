@@ -3007,7 +3007,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
             v->op == AIR_V128_LANE_RR || v->op == AIR_V256_FMADD_RR ||
             (v->op == AIR_V128_SPLAT_RR &&
              air_is_xmm_type(f->v[v->a].type))) {
-          unsigned cand = (v->op == AIR_V256_FMADD_RR) ? v->c : v->a;
+          unsigned cand = (v->op == AIR_V256_FMADD_RR && !v->aux) ? v->c : v->a;
           int r = a->reg[cand];
           if (r >= 0 && a->last[cand] == i + 1 &&
               !(precise_asm && x64_clobber_blocks_reg(rec, (unsigned)r, 1)) &&
@@ -5048,7 +5048,7 @@ static inline int x64_vec_mem_rhs(const AirFunction *f, const AirAllocation *a,
            v->aux == AIR_LANE_FMUL || v->aux == AIR_LANE_FMIN ||
            v->aux == AIR_LANE_FMAX;
   }
-  if (v->op == AIR_V256_FMADD_RR && v->c != i &&
+  if (v->op == AIR_V256_FMADD_RR && !v->aux && v->c != i &&
       (w == 64 || (f->target_features & AIR_FEATURE_FMA3)) &&
       ((v->b == i && v->a != i) || (v->a == i && v->b != i))) {
     unsigned other = (v->b == i) ? v->a : v->b;
@@ -7582,14 +7582,15 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_V128_LOAD: {
-        if (L->holes && L->holes->simd && x64_vec_mem_rhs(f, a, b, i)) {
+        if (v->aux != AIR_VEC_MEM_ALIGNED && L->holes && L->holes->simd &&
+            x64_vec_mem_rhs(f, a, b, i)) {
           vec_mem_at = i + 1;
           vec_base = (unsigned)x64_reg_at(a, v->a, i);
           break;
         }
         unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
         unsigned vb=air_val_vec_bytes(v);
-        const X64AddrPlan *ap = x64_addr_plan_at(L, i, 0);
+        const X64AddrPlan *ap = v->aux == AIR_VEC_MEM_ALIGNED ? NULL : x64_addr_plan_at(L, i, 0);
         if (ap && !ap->is_lea) {
           int32_t disp = ap->disp;
           unsigned base;
@@ -7608,7 +7609,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           break;
         }
         unsigned addr=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
-        if (vb == 32u && v->aux >= 1 && v->aux <= 6) {
+        if (v->aux == AIR_VEC_MEM_ALIGNED) {
+          if (vb == 32u) x64_ymm_load_aligned(s, dst, addr, 0);
+          else if (vb == 16u) x64_movaps_ldst(s, dst, addr, 0, 0);
+          else x64_vec_load(s, vb, dst, addr, 0);
+        } else if (vb == 32u && v->aux >= 1 && v->aux <= 6) {
           /* AVX2 widening loads: vpmovsx{bd,wd,dq} (0x21,0x23,0x25) and
            * vpmovzx{bd,wd,dq} (0x31,0x33,0x35) directly from memory into YMM. */
           static const uint8_t wop[6] = {0x21, 0x23, 0x25, 0x31, 0x33, 0x35};
@@ -7624,7 +7629,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       case AIR_V128_STORE: {
         unsigned val=x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp0);
         unsigned vb=air_val_vec_bytes(&f->v[v->b]);
-        const X64AddrPlan *ap = x64_addr_plan_at(L, i, 0);
+        const X64AddrPlan *ap = v->aux == AIR_VEC_MEM_ALIGNED ? NULL : x64_addr_plan_at(L, i, 0);
         if (ap && !ap->is_lea) {
           int32_t disp = ap->disp;
           unsigned base;
@@ -7642,7 +7647,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           break;
         }
         unsigned addr=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
-        x64_vec_store(s,vb,val,addr,0);
+        if (v->aux == AIR_VEC_MEM_ALIGNED) {
+          if (vb == 32u) x64_ymm_store_aligned(s, val, addr, 0);
+          else if (vb == 16u) x64_movaps_ldst(s, val, addr, 0, 1);
+          else x64_vec_store(s, vb, val, addr, 0);
+        } else {
+          x64_vec_store(s,vb,val,addr,0);
+        }
         break;
       }
       case AIR_V128_BIN_RR: {
@@ -7724,6 +7735,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           case AIR_LANE_ANDN:  x64_zmm_op(s,dst,lhs,rhs,1,1,1,0xdf); break; /* vpandnq */
           case AIR_LANE_OR:    x64_zmm_op(s,dst,lhs,rhs,1,1,1,0xeb); break; /* vporq */
           case AIR_LANE_XOR:   x64_zmm_op(s,dst,lhs,rhs,1,1,1,0xef); break; /* vpxorq */
+          case AIR_LANE_UNPACKLO: x64_zmm_op(s,dst,lhs,rhs,fpp,1,w,0x14); break;
+          case AIR_LANE_UNPACKHI: x64_zmm_op(s,dst,lhs,rhs,fpp,1,w,0x15); break;
           default: s->failed = 1; break;
           }
           x64_store_result_vec(s,a,L,i,64u,dst);
@@ -7736,7 +7749,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned rhs=(v->aux==AIR_LANE_FSQRT || v->aux==AIR_LANE_SCAN_ADD ||
                         v->aux==AIR_LANE_SPLAT_LAST)
                        ? lhs : x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp1);
-          unsigned pp=(v->imm==4)?0u:1u;
+          unsigned pp=((v->imm&0xffu)==4u)?0u:1u;
           switch ((unsigned)v->aux) {
           case AIR_LANE_FADD:  x64_ymm_op(s,dst,lhs,rhs,pp,0x58); break;
           case AIR_LANE_FSUB:  x64_ymm_op(s,dst,lhs,rhs,pp,0x5c); break;
@@ -7799,6 +7812,20 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           case AIR_LANE_ANDN: x64_ymm_op(s,dst,lhs,rhs,1,0xdf); break;
           case AIR_LANE_OR:   x64_ymm_op(s,dst,lhs,rhs,1,0xeb); break;
           case AIR_LANE_XOR:  x64_ymm_op(s,dst,lhs,rhs,1,0xef); break;
+          case AIR_LANE_UNPACKLO: x64_ymm_op(s,dst,lhs,rhs,pp,0x14); break;
+          case AIR_LANE_UNPACKHI: x64_ymm_op(s,dst,lhs,rhs,pp,0x15); break;
+          case AIR_LANE_SHUFFLE:
+            x64_ymm_op_imm(s,dst,lhs,rhs,pp,0xc6,(unsigned)((v->imm>>8)&0xffu));
+            break;
+          case AIR_LANE_PERMUTE2F128:
+            x64_vex256_map_w(s,dst,lhs,rhs,1,3,0);
+            x64_put(s,0x06,1);
+            x64_put(s,(uint8_t)(0xc0u|((dst&7u)<<3)|(rhs&7u)),1);
+            x64_put(s,(uint8_t)((v->imm>>8)&0xffu),1);
+            break;
+          case AIR_LANE_FCMP:
+            x64_ymm_op_imm(s,dst,lhs,rhs,pp,0xc2,(unsigned)((v->imm>>8)&0xffu));
+            break;
           default: s->failed = 1; break;
           }
           x64_store_result_vec(s,a,L,i,32u,dst);
@@ -7856,6 +7883,14 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         case AIR_LANE_ANDN: x64_pd_op(s, 0xdf, dst, rhs); break;
         case AIR_LANE_OR:   x64_pd_op(s, 0xeb, dst, rhs); break;
         case AIR_LANE_XOR:  x64_pd_op(s, 0xef, dst, rhs); break;
+        case AIR_LANE_UNPACKLO:
+          if (v->imm == 4) x64_ps_op(s, 0x14, dst, rhs);
+          else x64_pd_op(s, 0x14, dst, rhs);
+          break;
+        case AIR_LANE_UNPACKHI:
+          if (v->imm == 4) x64_ps_op(s, 0x15, dst, rhs);
+          else x64_pd_op(s, 0x15, dst, rhs);
+          break;
         default: s->failed = 1; break;
         }
         x64_store_result_vec(s, a, L, i, 16u, dst);
@@ -7909,6 +7944,28 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       case AIR_V256_FMADD_RR: {
         unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
         unsigned vb=air_val_vec_bytes(v);
+        if (v->aux == AIR_LANE_BLENDV) {
+          if (vb != 32u) { s->failed = 1; break; }
+          int b_reg, b_spill;
+          air_home_at(a, v->b, s->value_pos, &b_reg, &b_spill);
+          unsigned lhs = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
+          unsigned msk = x64_read_xmm(s, f, a, L, v->c, x64_xmm_tmp1);
+          uint8_t bop = (v->imm == 8) ? 0x4bu : 0x4au; /* vblendvpd / vblendvps */
+          if (b_reg >= 0) {
+            unsigned rhs = (unsigned)b_reg;
+            x64_vex256_map_w(s, dst, lhs, rhs, 1, 3, 0);
+            x64_put(s, bop, 1);
+            x64_put(s, (uint8_t)(0xc0u | ((dst & 7u) << 3) | (rhs & 7u)), 1);
+            x64_put(s, (uint8_t)(msk << 4), 1);
+          } else {
+            x64_vex256_map_w(s, dst, lhs, 5 /* rbp */, 1, 3, 0);
+            x64_put(s, bop, 1);
+            x64_mem_disp(s, dst, 5 /* rbp */, x64_spill_disp(L, b_spill));
+            x64_put(s, (uint8_t)(msk << 4), 1);
+          }
+          x64_store_result_vec(s, a, L, i, 32u, dst);
+          break;
+        }
         unsigned pp=(v->imm==4)?0u:1u;
         unsigned w=(v->imm==8)?1u:0u;
         if (i == vec_mem_at) {

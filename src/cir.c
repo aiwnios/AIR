@@ -525,6 +525,10 @@ const char *air_cir_op_name(uint16_t op) {
     [AIR_CIR_OP_VA_COPY]             = "va_copy",
     [AIR_CIR_OP_VA_END]              = "va_end",
     [AIR_CIR_OP_VA_ARG]              = "va_arg",
+    [AIR_CIR_OP_VECTOR_LANE]         = "vector_lane",
+    [AIR_CIR_OP_VECTOR_SPLAT]        = "vector_splat",
+    [AIR_CIR_OP_VECTOR_MEM]          = "vector_mem",
+    [AIR_CIR_OP_VECTOR_BLENDV]       = "vector_blendv",
     [AIR_CIR_OP_VECTOR_CMP]          = "vector_cmp",
     [AIR_CIR_OP_VECTOR_MOVEMASK]     = "vector_movemask",
     [AIR_CIR_OP_VECTOR_SHR_BYTES]    = "vector_shr_bytes",
@@ -838,6 +842,17 @@ AirCirEffects air_cir_compute_effects(const AirCirArena *a, const AirCirNode *n)
     fx.hazard_flags |= AIR_CIR_HAZ_ALIAS_UNKNOWN;
     break;
 
+  case AIR_CIR_OP_VECTOR_MEM:
+    fx.mem = n->b ? AIR_CIR_MEM_WRITE : AIR_CIR_MEM_READ;
+    fx.hazard_flags |= AIR_CIR_HAZ_ALIAS_UNKNOWN;
+    break;
+
+  case AIR_CIR_OP_VECTOR_SPLAT:
+    break;
+
+  /* CIR aggregate operands may still be addresses before promotion. */
+  case AIR_CIR_OP_VECTOR_LANE:
+  case AIR_CIR_OP_VECTOR_BLENDV:
   case AIR_CIR_OP_VECTOR_MOVEMASK:
     fx.mem = AIR_CIR_MEM_READ;
     fx.hazard_flags |= AIR_CIR_HAZ_ALIAS_UNKNOWN;

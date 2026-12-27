@@ -61,7 +61,7 @@ static unsigned run(unsigned fail) {
   unsigned locals=0, slices=0;
   failure=fail;
   attempts=0;
-  bool changed=cir_sroa_function(&fn, false, false, &locals, &slices);
+  bool changed=cir_sroa_function(&fn, false, false, &locals, &slices, NULL);
   CHECK(!live);
   if (fail) {
     CHECK(!changed && !locals && !slices && fn.next_id == 4);

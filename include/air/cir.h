@@ -239,6 +239,10 @@ typedef enum {
   AIR_CIR_OP_BOUNDS_CHECK,
 
   AIR_CIR_OP_PREFETCH, /* non-faulting address hint, imm holds rw/locality */
+  AIR_CIR_OP_VECTOR_LANE,
+  AIR_CIR_OP_VECTOR_SPLAT,
+  AIR_CIR_OP_VECTOR_MEM,
+  AIR_CIR_OP_VECTOR_BLENDV,
   AIR_CIR_OP_COUNT
 } AirCirOp;
 

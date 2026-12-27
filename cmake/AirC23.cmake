@@ -200,6 +200,9 @@ if(AIR_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_sroa_inline_combines.py"
     "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
   set_tests_properties(air_c23_native_sroa_inline_combines PROPERTIES TIMEOUT 90)
+  add_test(NAME air_c23_native_simd_inline COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_simd_inline.py"
+    "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
   add_test(NAME air_c23_native_sroa_copy_out COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_sroa_copy_out.py"
     "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")

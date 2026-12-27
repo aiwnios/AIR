@@ -44,9 +44,25 @@ typedef long long __m256i __attribute__((__vector_size__(32),__may_alias__));
 #define _MM_FROUND_CUR_DIRECTION 4
 #define _MM_FROUND_RAISE_EXC 0
 #define _MM_FROUND_NO_EXC 8
-__AIR_X86_I __m256 _mm256_setzero_ps(void) { return (__m256){0}; }
 __AIR_X86_I __m256 _mm256_set_ps(float e7, float e6, float e5, float e4, float e3, float e2, float e1, float e0) { return (__m256)(__m256){e0,e1,e2,e3,e4,e5,e6,e7}; }
 __AIR_X86_I __m256 _mm256_setr_ps(float e0, float e1, float e2, float e3, float e4, float e5, float e6, float e7) { return (__m256)(__m256){e0,e1,e2,e3,e4,e5,e6,e7}; }
+#if defined(__AVX2__)
+__AIR_X86_I __m256 _mm256_setzero_ps(void) { return __builtin_air_vec_splat(32, 0.0f); }
+__AIR_X86_I __m256 _mm256_set1_ps(float a) { return __builtin_air_vec_splat(32, a); }
+__AIR_X86_I __m256 _mm256_add_ps(__m256 a, __m256 b) { return __builtin_air_vec_add(a, b); }
+__AIR_X86_I __m256 _mm256_sub_ps(__m256 a, __m256 b) { return __builtin_air_vec_sub(a, b); }
+__AIR_X86_I __m256 _mm256_mul_ps(__m256 a, __m256 b) { return __builtin_air_vec_mul(a, b); }
+__AIR_X86_I __m256 _mm256_div_ps(__m256 a, __m256 b) { return __builtin_air_vec_div(a, b); }
+__AIR_X86_I __m256 _mm256_min_ps(__m256 a, __m256 b) { return __builtin_air_vec_min(a, b); }
+__AIR_X86_I __m256 _mm256_max_ps(__m256 a, __m256 b) { return __builtin_air_vec_max(a, b); }
+__AIR_X86_I __m256 _mm256_and_ps(__m256 a, __m256 b) { return __builtin_air_vec_and(a, b); }
+__AIR_X86_I __m256 _mm256_andnot_ps(__m256 a, __m256 b) { return __builtin_air_vec_andnot(a, b); }
+__AIR_X86_I __m256 _mm256_or_ps(__m256 a, __m256 b) { return __builtin_air_vec_or(a, b); }
+__AIR_X86_I __m256 _mm256_xor_ps(__m256 a, __m256 b) { return __builtin_air_vec_xor(a, b); }
+__AIR_X86_I __m256 _mm256_unpacklo_ps(__m256 a, __m256 b) { return __builtin_air_vec_unpacklo(a, b); }
+__AIR_X86_I __m256 _mm256_unpackhi_ps(__m256 a, __m256 b) { return __builtin_air_vec_unpackhi(a, b); }
+#else
+__AIR_X86_I __m256 _mm256_setzero_ps(void) { return (__m256){0}; }
 __AIR_X86_I __m256 _mm256_set1_ps(float a) { return (__m256)(__m256){a,a,a,a,a,a,a,a}; }
 __AIR_X86_I __m256 _mm256_add_ps(__m256 a, __m256 b) { __asm__("vaddps %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256 _mm256_sub_ps(__m256 a, __m256 b) { __asm__("vsubps %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
@@ -60,6 +76,7 @@ __AIR_X86_I __m256 _mm256_or_ps(__m256 a, __m256 b) { __asm__("vorps %1,%0,%0" :
 __AIR_X86_I __m256 _mm256_xor_ps(__m256 a, __m256 b) { __asm__("vxorps %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256 _mm256_unpacklo_ps(__m256 a, __m256 b) { __asm__("vunpcklps %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256 _mm256_unpackhi_ps(__m256 a, __m256 b) { __asm__("vunpckhps %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
 __AIR_X86_I __m128 _mm_hadd_ps(__m128 a, __m128 b) { __asm__("vhaddps %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m128 _mm_hsub_ps(__m128 a, __m128 b) { __asm__("vhsubps %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m128 _mm_addsub_ps(__m128 a, __m128 b) { __asm__("vaddsubps %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
@@ -79,26 +96,47 @@ __AIR_X86_I __m256 _mm256_hsub_ps(__m256 a, __m256 b) { __asm__("vhsubps %1,%0,%
 __AIR_X86_I __m256 _mm256_addsub_ps(__m256 a, __m256 b) { __asm__("vaddsubps %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256 _mm256_movehdup_ps(__m256 a) { __m256 r; __asm__("vmovshdup %1,%0" : "=x"(r) : "x"(a)); return r; }
 __AIR_X86_I __m256 _mm256_moveldup_ps(__m256 a) { __m256 r; __asm__("vmovsldup %1,%0" : "=x"(r) : "x"(a)); return r; }
+#if defined(__AVX2__)
+__AIR_X86_I __m256 _mm256_blendv_ps(__m256 a, __m256 b, __m256 mask) { return __builtin_air_vec_blendv(a, b, mask); }
+#else
 __AIR_X86_I __m256 _mm256_blendv_ps(__m256 a, __m256 b, __m256 mask) { __asm__("vblendvps %2,%1,%0,%0" : "+x"(a) : "m"(b),"x"(mask)); return a; }
+#endif
 __AIR_X86_I int _mm256_testc_ps(__m256 a, __m256 b) { unsigned char r; __asm__("vtestps %2,%1; setc %b0" : "=q"(r) : "x"(a),"x"(b) : "cc"); return r; }
 __AIR_X86_I int _mm256_testz_ps(__m256 a, __m256 b) { unsigned char r; __asm__("vtestps %2,%1; setz %b0" : "=q"(r) : "x"(a),"x"(b) : "cc"); return r; }
 __AIR_X86_I int _mm256_testnzc_ps(__m256 a, __m256 b) { unsigned char r; __asm__("vtestps %2,%1; seta %b0" : "=q"(r) : "x"(a),"x"(b) : "cc"); return r; }
 __AIR_X86_I __m256 _mm256_maskload_ps(float const* p, __m256i m) { __m256 a; __asm__("vmaskmovps (%1),%2,%0" : "=x"(a) : "r"(p),"x"(m) : "memory"); return a; }
 __AIR_X86_I void _mm256_maskstore_ps(float* p, __m256i m, __m256 a) { __asm__ __volatile__("vmaskmovps %2,%1,(%0)" :: "r"(p),"x"(m),"x"(a) : "memory"); }
 #define _mm256_round_ps(A,I) ({ __m256 __air_a=(A); __asm__("vroundps %1,%0,%0" : "+x"(__air_a) : "i"(I)); __air_a; })
+#if defined(__AVX2__)
+#define _mm256_cmp_ps(A,B,I) __builtin_air_vec_cmp((A), (B), (I))
+#else
 #define _mm256_cmp_ps(A,B,I) ({ __m256 __air_a=(A), __air_b=(B); __asm__("vcmpps %2,%1,%0,%0" : "+x"(__air_a) : "x"(__air_b),"i"(I)); __air_a; })
+#endif
 __AIR_X86_I __m256 _mm256_permutevar_ps(__m256 a, __m256i idx) { __asm__("vpermilps %1,%0,%0" : "+x"(a) : "x"(idx));return a; }
-__AIR_X86_I __m256 _mm256_sqrt_ps(__m256 a) { __m256 r; __asm__("vsqrtps %1,%0" : "=x"(r) : "x"(a)); return r; }
 __AIR_X86_I __m256 _mm256_rcp_ps(__m256 a) { __m256 r; __asm__("vrcpps %1,%0" : "=x"(r) : "x"(a)); return r; }
 __AIR_X86_I __m256 _mm256_rsqrt_ps(__m256 a) { __m256 r; __asm__("vrsqrtps %1,%0" : "=x"(r) : "x"(a)); return r; }
+#if defined(__AVX2__)
+__AIR_X86_I __m256 _mm256_sqrt_ps(__m256 a) { return __builtin_air_vec_sqrt(a); }
+__AIR_X86_I __m256 _mm256_load_ps(float const* p) { return __builtin_air_vec_load(1, 32, p); }
+__AIR_X86_I __m256 _mm256_loadu_ps(float const* p) { return __builtin_air_vec_load(0, 32, p); }
+__AIR_X86_I void _mm256_store_ps(float* p, __m256 a) { __builtin_air_vec_store(1, p, a); }
+__AIR_X86_I void _mm256_storeu_ps(float* p, __m256 a) { __builtin_air_vec_store(0, p, a); }
+#else
+__AIR_X86_I __m256 _mm256_sqrt_ps(__m256 a) { __m256 r; __asm__("vsqrtps %1,%0" : "=x"(r) : "x"(a)); return r; }
 __AIR_X86_I __m256 _mm256_load_ps(float const* p) { __m256 r; __asm__("vmovaps (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
 __AIR_X86_I __m256 _mm256_loadu_ps(float const* p) { __m256 r; __asm__("vmovups (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
 __AIR_X86_I void _mm256_store_ps(float* p, __m256 a) { __asm__ __volatile__("vmovaps %1,(%0)" :: "r"(p),"x"(a) : "memory"); }
 __AIR_X86_I void _mm256_storeu_ps(float* p, __m256 a) { __asm__ __volatile__("vmovups %1,(%0)" :: "r"(p),"x"(a) : "memory"); }
+#endif
 __AIR_X86_I void _mm256_stream_ps(float* p, __m256 a) { __asm__ __volatile__("vmovntps %1,(%0)" :: "r"(p),"x"(a) : "memory"); }
 __AIR_X86_I int _mm256_movemask_ps(__m256 a) { int r; __asm__("vmovmskps %1,%k0" : "=r"(r) : "x"(a)); return r; }
+#if defined(__AVX2__)
+#define _mm256_shuffle_ps(A,B,I) __builtin_air_vec_shuffle((A), (B), (I))
+#define _mm256_permute2f128_ps(A,B,I) __builtin_air_vec_permute2f128((A), (B), (I))
+#else
 #define _mm256_shuffle_ps(A,B,I) ({ __m256 __air_a=(A), __air_b=(B); __asm__("vshufps %2,%1,%0,%0" : "+x"(__air_a) : "x"(__air_b),"i"(I)); __air_a; })
 #define _mm256_permute2f128_ps(A,B,I) ({ __m256 __air_a=(A), __air_b=(B); __asm__("vperm2f128 %2,%1,%0,%0" : "+x"(__air_a) : "x"(__air_b),"i"(I)); __air_a; })
+#endif
 __AIR_X86_I __m256 _mm256_broadcast_ps(__m128 const* p) { __m256 r; __asm__("vbroadcastf128 (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
 __AIR_X86_I __m256 _mm256_broadcast_ss(float const* p) { __m256 r; __asm__("vbroadcastss (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
 __AIR_X86_I __m128 _mm256_castps256_ps128(__m256 a) { __m128 r; __builtin_memcpy(&r,&a,16);return r; }
@@ -107,9 +145,25 @@ __AIR_X86_I __m256 _mm256_castps128_ps256(__m128 a) { __m256 r={0}; __builtin_me
 #define _mm256_insertf128_ps(A,B,I) ({ __m256 __air_a=(A); __m128 __air_b=(B); __asm__("vinsertf128 %2,%1,%0,%0": "+x"(__air_a): "x"(__air_b),"i"(I)); __air_a; })
 __AIR_X86_I __m256d _mm256_castps_pd(__m256 a) { return (__m256d)a; }
 __AIR_X86_I __m256i _mm256_castps_si256(__m256 a) { return (__m256i)a; }
-__AIR_X86_I __m256d _mm256_setzero_pd(void) { return (__m256d){0}; }
 __AIR_X86_I __m256d _mm256_set_pd(double e3, double e2, double e1, double e0) { return (__m256d)(__m256d){e0,e1,e2,e3}; }
 __AIR_X86_I __m256d _mm256_setr_pd(double e0, double e1, double e2, double e3) { return (__m256d)(__m256d){e0,e1,e2,e3}; }
+#if defined(__AVX2__)
+__AIR_X86_I __m256d _mm256_setzero_pd(void) { return __builtin_air_vec_splat(32, 0.0); }
+__AIR_X86_I __m256d _mm256_set1_pd(double a) { return __builtin_air_vec_splat(32, a); }
+__AIR_X86_I __m256d _mm256_add_pd(__m256d a, __m256d b) { return __builtin_air_vec_add(a, b); }
+__AIR_X86_I __m256d _mm256_sub_pd(__m256d a, __m256d b) { return __builtin_air_vec_sub(a, b); }
+__AIR_X86_I __m256d _mm256_mul_pd(__m256d a, __m256d b) { return __builtin_air_vec_mul(a, b); }
+__AIR_X86_I __m256d _mm256_div_pd(__m256d a, __m256d b) { return __builtin_air_vec_div(a, b); }
+__AIR_X86_I __m256d _mm256_min_pd(__m256d a, __m256d b) { return __builtin_air_vec_min(a, b); }
+__AIR_X86_I __m256d _mm256_max_pd(__m256d a, __m256d b) { return __builtin_air_vec_max(a, b); }
+__AIR_X86_I __m256d _mm256_and_pd(__m256d a, __m256d b) { return __builtin_air_vec_and(a, b); }
+__AIR_X86_I __m256d _mm256_andnot_pd(__m256d a, __m256d b) { return __builtin_air_vec_andnot(a, b); }
+__AIR_X86_I __m256d _mm256_or_pd(__m256d a, __m256d b) { return __builtin_air_vec_or(a, b); }
+__AIR_X86_I __m256d _mm256_xor_pd(__m256d a, __m256d b) { return __builtin_air_vec_xor(a, b); }
+__AIR_X86_I __m256d _mm256_unpacklo_pd(__m256d a, __m256d b) { return __builtin_air_vec_unpacklo(a, b); }
+__AIR_X86_I __m256d _mm256_unpackhi_pd(__m256d a, __m256d b) { return __builtin_air_vec_unpackhi(a, b); }
+#else
+__AIR_X86_I __m256d _mm256_setzero_pd(void) { return (__m256d){0}; }
 __AIR_X86_I __m256d _mm256_set1_pd(double a) { return (__m256d)(__m256d){a,a,a,a}; }
 __AIR_X86_I __m256d _mm256_add_pd(__m256d a, __m256d b) { __asm__("vaddpd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256d _mm256_sub_pd(__m256d a, __m256d b) { __asm__("vsubpd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
@@ -123,6 +177,7 @@ __AIR_X86_I __m256d _mm256_or_pd(__m256d a, __m256d b) { __asm__("vorpd %1,%0,%0
 __AIR_X86_I __m256d _mm256_xor_pd(__m256d a, __m256d b) { __asm__("vxorpd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256d _mm256_unpacklo_pd(__m256d a, __m256d b) { __asm__("vunpcklpd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256d _mm256_unpackhi_pd(__m256d a, __m256d b) { __asm__("vunpckhpd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
 __AIR_X86_I __m128d _mm_hadd_pd(__m128d a, __m128d b) { __asm__("vhaddpd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m128d _mm_hsub_pd(__m128d a, __m128d b) { __asm__("vhsubpd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m128d _mm_addsub_pd(__m128d a, __m128d b) { __asm__("vaddsubpd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
@@ -140,24 +195,45 @@ __AIR_X86_I __m256d _mm256_hadd_pd(__m256d a, __m256d b) { __asm__("vhaddpd %1,%
 __AIR_X86_I __m256d _mm256_hsub_pd(__m256d a, __m256d b) { __asm__("vhsubpd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256d _mm256_addsub_pd(__m256d a, __m256d b) { __asm__("vaddsubpd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256d _mm256_movedup_pd(__m256d a) { __m256d r; __asm__("vmovddup %1,%0" : "=x"(r) : "x"(a)); return r; }
+#if defined(__AVX2__)
+__AIR_X86_I __m256d _mm256_blendv_pd(__m256d a, __m256d b, __m256d mask) { return __builtin_air_vec_blendv(a, b, mask); }
+#else
 __AIR_X86_I __m256d _mm256_blendv_pd(__m256d a, __m256d b, __m256d mask) { __asm__("vblendvpd %2,%1,%0,%0" : "+x"(a) : "m"(b),"x"(mask)); return a; }
+#endif
 __AIR_X86_I int _mm256_testc_pd(__m256d a, __m256d b) { unsigned char r; __asm__("vtestpd %2,%1; setc %b0" : "=q"(r) : "x"(a),"x"(b) : "cc"); return r; }
 __AIR_X86_I int _mm256_testz_pd(__m256d a, __m256d b) { unsigned char r; __asm__("vtestpd %2,%1; setz %b0" : "=q"(r) : "x"(a),"x"(b) : "cc"); return r; }
 __AIR_X86_I int _mm256_testnzc_pd(__m256d a, __m256d b) { unsigned char r; __asm__("vtestpd %2,%1; seta %b0" : "=q"(r) : "x"(a),"x"(b) : "cc"); return r; }
 __AIR_X86_I __m256d _mm256_maskload_pd(double const* p, __m256i m) { __m256d a; __asm__("vmaskmovpd (%1),%2,%0" : "=x"(a) : "r"(p),"x"(m) : "memory"); return a; }
 __AIR_X86_I void _mm256_maskstore_pd(double* p, __m256i m, __m256d a) { __asm__ __volatile__("vmaskmovpd %2,%1,(%0)" :: "r"(p),"x"(m),"x"(a) : "memory"); }
 #define _mm256_round_pd(A,I) ({ __m256d __air_a=(A); __asm__("vroundpd %1,%0,%0" : "+x"(__air_a) : "i"(I)); __air_a; })
+#if defined(__AVX2__)
+#define _mm256_cmp_pd(A,B,I) __builtin_air_vec_cmp((A), (B), (I))
+#else
 #define _mm256_cmp_pd(A,B,I) ({ __m256d __air_a=(A), __air_b=(B); __asm__("vcmppd %2,%1,%0,%0" : "+x"(__air_a) : "x"(__air_b),"i"(I)); __air_a; })
+#endif
 __AIR_X86_I __m256d _mm256_permutevar_pd(__m256d a, __m256i idx) { __asm__("vpermilpd %1,%0,%0" : "+x"(a) : "x"(idx));return a; }
+#if defined(__AVX2__)
+__AIR_X86_I __m256d _mm256_sqrt_pd(__m256d a) { return __builtin_air_vec_sqrt(a); }
+__AIR_X86_I __m256d _mm256_load_pd(double const* p) { return __builtin_air_vec_load(1, 32, p); }
+__AIR_X86_I __m256d _mm256_loadu_pd(double const* p) { return __builtin_air_vec_load(0, 32, p); }
+__AIR_X86_I void _mm256_store_pd(double* p, __m256d a) { __builtin_air_vec_store(1, p, a); }
+__AIR_X86_I void _mm256_storeu_pd(double* p, __m256d a) { __builtin_air_vec_store(0, p, a); }
+#else
 __AIR_X86_I __m256d _mm256_sqrt_pd(__m256d a) { __m256d r; __asm__("vsqrtpd %1,%0" : "=x"(r) : "x"(a)); return r; }
 __AIR_X86_I __m256d _mm256_load_pd(double const* p) { __m256d r; __asm__("vmovapd (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
 __AIR_X86_I __m256d _mm256_loadu_pd(double const* p) { __m256d r; __asm__("vmovupd (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
 __AIR_X86_I void _mm256_store_pd(double* p, __m256d a) { __asm__ __volatile__("vmovapd %1,(%0)" :: "r"(p),"x"(a) : "memory"); }
 __AIR_X86_I void _mm256_storeu_pd(double* p, __m256d a) { __asm__ __volatile__("vmovupd %1,(%0)" :: "r"(p),"x"(a) : "memory"); }
+#endif
 __AIR_X86_I void _mm256_stream_pd(double* p, __m256d a) { __asm__ __volatile__("vmovntpd %1,(%0)" :: "r"(p),"x"(a) : "memory"); }
 __AIR_X86_I int _mm256_movemask_pd(__m256d a) { int r; __asm__("vmovmskpd %1,%k0" : "=r"(r) : "x"(a)); return r; }
+#if defined(__AVX2__)
+#define _mm256_shuffle_pd(A,B,I) __builtin_air_vec_shuffle((A), (B), (I))
+#define _mm256_permute2f128_pd(A,B,I) __builtin_air_vec_permute2f128((A), (B), (I))
+#else
 #define _mm256_shuffle_pd(A,B,I) ({ __m256d __air_a=(A), __air_b=(B); __asm__("vshufpd %2,%1,%0,%0" : "+x"(__air_a) : "x"(__air_b),"i"(I)); __air_a; })
 #define _mm256_permute2f128_pd(A,B,I) ({ __m256d __air_a=(A), __air_b=(B); __asm__("vperm2f128 %2,%1,%0,%0" : "+x"(__air_a) : "x"(__air_b),"i"(I)); __air_a; })
+#endif
 __AIR_X86_I __m256d _mm256_broadcast_pd(__m128d const* p) { __m256d r; __asm__("vbroadcastf128 (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
 __AIR_X86_I __m256d _mm256_broadcast_sd(double const* p) { __m256d r; __asm__("vbroadcastsd (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
 __AIR_X86_I __m128d _mm256_castpd256_pd128(__m256d a) { __m128d r; __builtin_memcpy(&r,&a,16);return r; }
@@ -166,11 +242,19 @@ __AIR_X86_I __m256d _mm256_castpd128_pd256(__m128d a) { __m256d r={0}; __builtin
 #define _mm256_insertf128_pd(A,B,I) ({ __m256d __air_a=(A); __m128d __air_b=(B); __asm__("vinsertf128 %2,%1,%0,%0": "+x"(__air_a): "x"(__air_b),"i"(I)); __air_a; })
 __AIR_X86_I __m256 _mm256_castpd_ps(__m256d a) { return (__m256)a; }
 __AIR_X86_I __m256i _mm256_castpd_si256(__m256d a) { return (__m256i)a; }
+#if defined(__AVX2__)
+__AIR_X86_I __m256i _mm256_setzero_si256(void) { return (__m256i)__builtin_air_vec_splat(32, 0LL); }
+__AIR_X86_I __m256i _mm256_load_si256(__m256i const* p) { return __builtin_air_vec_load(1, 32, p); }
+__AIR_X86_I __m256i _mm256_loadu_si256(__m256i const* p) { return __builtin_air_vec_load(0, 32, p); }
+__AIR_X86_I void _mm256_store_si256(__m256i* p, __m256i a) { __builtin_air_vec_store(1, p, a); }
+__AIR_X86_I void _mm256_storeu_si256(__m256i* p, __m256i a) { __builtin_air_vec_store(0, p, a); }
+#else
 __AIR_X86_I __m256i _mm256_setzero_si256(void) { return (__m256i){0}; }
 __AIR_X86_I __m256i _mm256_load_si256(__m256i const* p) { __m256i r; __asm__("vmovdqa (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
 __AIR_X86_I __m256i _mm256_loadu_si256(__m256i const* p) { __m256i r; __asm__("vmovdqu (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
 __AIR_X86_I void _mm256_store_si256(__m256i* p, __m256i a) { __asm__ __volatile__("vmovdqa %1,(%0)" :: "r"(p),"x"(a) : "memory"); }
 __AIR_X86_I void _mm256_storeu_si256(__m256i* p, __m256i a) { __asm__ __volatile__("vmovdqu %1,(%0)" :: "r"(p),"x"(a) : "memory"); }
+#endif
 __AIR_X86_I void _mm256_stream_si256(__m256i* p, __m256i a) { __asm__ __volatile__("vmovntdq %1,(%0)" :: "r"(p),"x"(a) : "memory"); }
 __AIR_X86_I __m128i _mm256_castsi256_si128(__m256i a) { __m128i r; __builtin_memcpy(&r,&a,16);return r; }
 __AIR_X86_I __m256i _mm256_castsi128_si256(__m128i a) { __m256i r={0}; __builtin_memcpy(&r,&a,16);return r; }

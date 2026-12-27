@@ -4,6 +4,7 @@
 #include "../posit_runtime.h"
 #include "air/posit_math.h"
 #include "air/expr.h"
+#include "air/simd.h"
 #include "float_shape.h"
 #include <ctype.h>
 #include <float.h>
@@ -1405,6 +1406,126 @@ static Expr *expect_builtin(Parser *p,Tok t,bool with_probability){
     return e;
 }
 
+static Type *air_vector_type(const Type *lane_src,unsigned bytes){
+    Type *lane=fe_alloc(sizeof(*lane));
+    *lane=*lane_src;
+    lane->is_const=lane->is_volatile=lane->is_restrict=lane->is_atomic=false;
+    Type *r=fe_alloc(sizeof(*r));
+    r->kind=TY_VECTOR;r->base=lane;
+    r->align=r->size=bytes;r->bits=8*bytes;
+    r->count=r->bits/lane->bits;
+    return r;
+}
+static bool air_vec_width(Parser *p,uint64_t bytes){
+    return p->options&&p->options->target==FE_TARGET_X86_64&&
+           !p->options->no_sse&&!p->options->no_sse2&&
+           (bytes==16||(bytes==32&&p->options->march_avx2));
+}
+
+static bool air_vec_matches(const Type *a,const Type *b){
+    return b->kind==TY_VECTOR&&a->size==b->size&&
+           a->base->kind==b->base->kind&&a->base->size==b->base->size;
+}
+
+/* Private intrinsics use names, so the installed headers need no copy
+   of the IR opcode numbers. Only expose operations supported by x64. */
+static Expr *air_vec_builtin(Parser *p,Tok t,const char *s){
+    static const struct { const char *name; AirVecLaneOp lane; } ops[]={
+        {"add",AIR_LANE_FADD},{"sub",AIR_LANE_FSUB},{"mul",AIR_LANE_FMUL},
+        {"div",AIR_LANE_FDIV},{"min",AIR_LANE_FMIN},{"max",AIR_LANE_FMAX},
+        {"sqrt",AIR_LANE_FSQRT},{"and",AIR_LANE_AND},{"andnot",AIR_LANE_ANDN},
+        {"or",AIR_LANE_OR},{"xor",AIR_LANE_XOR},{"unpacklo",AIR_LANE_UNPACKLO},
+        {"unpackhi",AIR_LANE_UNPACKHI},{"shuffle",AIR_LANE_SHUFFLE},
+        {"permute2f128",AIR_LANE_PERMUTE2F128},{"cmp",AIR_LANE_FCMP},
+        {"blendv",AIR_LANE_BLENDV},
+    };
+    for(size_t n=0;n<sizeof ops/sizeof *ops;n++)if(!strcmp(s,ops[n].name)){
+        AirVecLaneOp lane=ops[n].lane;
+        p_expect(p,"(");
+        Expr *a=p_value(p_assignment(p)),*b=NULL,*mask=NULL;
+        if(lane!=AIR_LANE_FSQRT){p_expect(p,",");b=p_value(p_assignment(p));}
+        if(lane==AIR_LANE_BLENDV){p_expect(p,",");mask=p_value(p_assignment(p));}
+        uint64_t imm=0;
+        if(lane==AIR_LANE_SHUFFLE||lane==AIR_LANE_PERMUTE2F128||lane==AIR_LANE_FCMP){
+            p_expect(p,",");
+            Expr *ie=p_assignment(p);
+            if(!p_is_ice(ie)||(imm=const_value(p,ie))>(lane==AIR_LANE_FCMP?31u:255u))
+                fe_error(ie->loc,"invalid immediate for __builtin_air_vec_%s",s);
+        }
+        p_expect(p,")");
+        Type *v=a->type;
+        if(v->kind!=TY_VECTOR||!air_vec_width(p,v->size)||v->base->kind!=TY_FLOAT||
+           (v->base->size!=4&&v->base->size!=8)||(b&&!air_vec_matches(v,b->type))||
+           (mask?(v->size!=32||!air_vec_matches(v,mask->type)):
+                 !air_simd_lane_rr_valid(lane,v->size,v->base->size|(imm<<8),v->size)))
+            fe_error(t.loc,"invalid vector operands for __builtin_air_vec_%s",s);
+        Type *rt=fe_alloc(sizeof(*rt));*rt=*v;
+        rt->is_const=rt->is_volatile=rt->is_atomic=false;
+        Expr *e=mk(mask?X_VECTOR_BLENDV:X_VECTOR_LANE,rt,t.loc,a,b);
+        e->integer=lane|(imm<<8);e->c=mask;return e;
+    }
+    if(!strcmp(s,"splat")){
+        p_expect(p,"(");
+        Expr *be=p_assignment(p);
+        if(!p_is_ice(be))fe_error(be->loc,"__builtin_air_vec_splat requires constant byte width");
+        uint64_t bytes=const_value(p,be);
+        p_expect(p,",");
+        Expr *v=p_value(p_assignment(p));
+        p_expect(p,")");
+        bool ok_fp=v->type->kind==TY_FLOAT&&(v->type->bits==32||v->type->bits==64);
+        bool ok_int=v->type->kind==TY_INT&&(v->type->bits==8||v->type->bits==16||v->type->bits==32||v->type->bits==64);
+        if(!air_vec_width(p,bytes)||!(ok_fp||ok_int)||(bytes==16&&v->type->size<4))
+            fe_error(t.loc,"invalid __builtin_air_vec_splat width or scalar type");
+        Expr *e=mk(X_VECTOR_SPLAT,air_vector_type(v->type,bytes),t.loc,v,NULL);
+        e->integer=v->type->size;return e;
+    }
+    if(!strcmp(s,"load")){
+        p_expect(p,"(");
+        Expr *ae=p_assignment(p);
+        if(!p_is_ice(ae))fe_error(ae->loc,"__builtin_air_vec_load requires constant align flag");
+        uint64_t aligned=const_value(p,ae);
+        p_expect(p,",");
+        Expr *be=p_assignment(p);
+        if(!p_is_ice(be))fe_error(be->loc,"__builtin_air_vec_load requires constant byte width");
+        uint64_t bytes=const_value(p,be);
+        p_expect(p,",");
+        Expr *ptr_e=p_value(p_assignment(p));
+        p_expect(p,")");
+        if(aligned>1||!air_vec_width(p,bytes)||!ptr(ptr_e->type)||
+           ptr_e->type->base->is_volatile||ptr_e->type->base->is_atomic||ptr_e->type->base->address_space)
+            fe_error(t.loc,"invalid __builtin_air_vec_load operands");
+        Type *base=ptr_e->type->base;
+        Type *rt=NULL;
+        if(base->kind==TY_VECTOR&&base->size==bytes){
+            rt=fe_alloc(sizeof(*rt));*rt=*base;
+            rt->is_const=rt->is_volatile=rt->is_atomic=false;
+        }else if((base->kind==TY_FLOAT&&(base->bits==32||base->bits==64))||
+                 (base->kind==TY_INT&&(base->bits==8||base->bits==16||base->bits==32||base->bits==64))){
+            rt=air_vector_type(base,bytes);
+        }else fe_error(ptr_e->loc,"unsupported pointer type for __builtin_air_vec_load");
+        Expr *e=mk(X_VECTOR_LOAD,rt,t.loc,ptr_e,NULL);e->integer=aligned;return e;
+    }
+    if(!strcmp(s,"store")){
+        p_expect(p,"(");
+        Expr *ae=p_assignment(p);
+        if(!p_is_ice(ae))fe_error(ae->loc,"__builtin_air_vec_store requires constant align flag");
+        uint64_t aligned=const_value(p,ae);
+        p_expect(p,",");
+        Expr *ptr_e=p_value(p_assignment(p));
+        p_expect(p,",");
+        Expr *vec_e=p_value(p_assignment(p));
+        p_expect(p,")");
+        if(aligned>1||!ptr(ptr_e->type)||ptr_e->type->base->is_const||
+           ptr_e->type->base->is_volatile||ptr_e->type->base->is_atomic||
+           ptr_e->type->base->address_space||
+           vec_e->type->kind!=TY_VECTOR||!air_vec_width(p,vec_e->type->size))
+            fe_error(t.loc,"invalid __builtin_air_vec_store operands");
+        Expr *e=mk(X_VECTOR_STORE,fe_basic(TY_VOID,0),t.loc,ptr_e,vec_e);
+        e->integer=aligned;return e;
+    }
+    return NULL;
+}
+
 static bool integer_vector128(const Type *t){
     return t->kind==TY_VECTOR&&t->size==16&&t->base->kind==TY_INT;
 }
@@ -1710,6 +1831,7 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
             /* Map the private legacy spelling to the same semantic operation so
                old preprocessed C remains usable. No output-mode-dependent parsing. */
             if(!strcmp(s+4,"llvm_va_arg"))return va_arg_builtin(p,t);
+            if(!strncmp(s+4,"vec_",4))return air_vec_builtin(p,t,s+8);
             if(p->options&&p->options->posit_types){
                 bool into_posit=false;
                 unsigned posit_bits=fe_posit_repr_builtin_suffix(s,&into_posit);

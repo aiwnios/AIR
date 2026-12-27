@@ -26,8 +26,8 @@ reject() {
     test ! -f "$TMP/bad.o"
 }
 reject 'requires plain' 'typedef long double V __attribute__((vector_size(16))); V x;'
-reject 'requires 16 bytes' 'typedef float V __attribute__((vector_size(32))); V x;'
-reject 'requires 16 bytes and SSE' 'typedef float V __attribute__((vector_size(16))); V x;' -mno-sse
+reject '32 bytes with AVX' 'typedef float V __attribute__((vector_size(32))); V x;' -mno-avx
+reject 'native vector_size requires 8/16 bytes with SSE' 'typedef float V __attribute__((vector_size(16))); V x;' -mno-sse
 reject 'cannot take address of vector element' 'typedef float V __attribute__((vector_size(16))); V x; float *f(void) { return &x[0]; }'
 reject 'unsupported native vector binary' 'typedef float V __attribute__((vector_size(16))); V f(V x,V y) { return x+y; }'
 reject '_Atomic cannot be applied to vector type' 'typedef float V __attribute__((vector_size(16))); _Atomic(V) x;'

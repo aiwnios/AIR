@@ -42,7 +42,11 @@ typedef enum {
   /* Source __builtin_unreachable (UB on execution), not a genuine trap.
      Appended internal code; no existing opcode IDs or serialized formats change. */
   CIR_SOURCE_UNREACHABLE,
-  CIR_PREFETCH /* a=pointer; imm=(rw << 2) | locality; no result */
+  CIR_PREFETCH, /* a=pointer; imm=(rw << 2) | locality; no result */
+  CIR_VECTOR_LANE,  /* id: CIR_AGG(16|32B); a,b=vec; imm=AirVecLaneOp, hi=elem_bytes|(imm8<<8) */
+  CIR_VECTOR_SPLAT, /* id: CIR_AGG(16|32B); a=scalar; imm=elem_bytes */
+  CIR_VECTOR_MEM,   /* load: id!=0,a=ptr,b=0; store: id=0,a=ptr,b=vec,hi=bytes; imm=aligned */
+  CIR_VECTOR_BLENDV /* id: CIR_AGG(32B); a,b=vec, call->args[0]=mask, subop=elem_bytes */
 } CirOp;
 
 
@@ -144,7 +148,7 @@ static inline CirAsm *cir_assembly(const CirInst *i) {
   return i->op==CIR_ASM ? i->asm_data : NULL;
 }
 static inline size_t cir_nargs(const CirInst *i) {
-  if(i->op==CIR_CALL||i->op==CIR_OVERFLOW)return i->call?i->call->nargs:0;
+  if(i->op==CIR_CALL||i->op==CIR_OVERFLOW||i->op==CIR_VECTOR_BLENDV)return i->call?i->call->nargs:0;
   if(i->op==CIR_ATOMIC_OP&&i->imm==C_ATOMIC_COMPARE&&i->hi)return 1;
   return 0;
 }
@@ -152,10 +156,10 @@ static inline CirId cir_arg(const CirInst *i,size_t n) {
   return i->op==CIR_ATOMIC_OP ? (CirId)i->hi : i->call->args[n];
 }
 static inline const CirId *cir_args(const CirInst *i) {
-  return (i->op==CIR_CALL||i->op==CIR_OVERFLOW)&&i->call ? i->call->args : NULL;
+  return (i->op==CIR_CALL||i->op==CIR_OVERFLOW||i->op==CIR_VECTOR_BLENDV)&&i->call ? i->call->args : NULL;
 }
 static inline const CirType *cir_arg_types(const CirInst *i) {
-  return (i->op==CIR_CALL||i->op==CIR_OVERFLOW)&&i->call ? i->call->arg_types : NULL;
+  return (i->op==CIR_CALL||i->op==CIR_OVERFLOW||i->op==CIR_VECTOR_BLENDV)&&i->call ? i->call->arg_types : NULL;
 }
 static inline size_t cir_nfixed(const CirInst *i) {
   return i->op==CIR_CALL&&i->call ? i->call->nfixed : 0;

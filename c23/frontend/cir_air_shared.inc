@@ -104,6 +104,10 @@ static AirCirOp cir_op_to_shared(uint8_t op) {
   case CIR_VECTOR_MOVNTDQ:   return AIR_CIR_OP_VECTOR_MOVNTDQ;
   case CIR_X64_PAUSE:        return AIR_CIR_OP_X64_PAUSE;
   case CIR_PREFETCH:         return AIR_CIR_OP_PREFETCH;
+  case CIR_VECTOR_LANE:      return AIR_CIR_OP_VECTOR_LANE;
+  case CIR_VECTOR_SPLAT:     return AIR_CIR_OP_VECTOR_SPLAT;
+  case CIR_VECTOR_MEM:       return AIR_CIR_OP_VECTOR_MEM;
+  case CIR_VECTOR_BLENDV:    return AIR_CIR_OP_VECTOR_BLENDV;
   }
   return AIR_CIR_OP_NOP;
 }
@@ -224,7 +228,9 @@ static void shared_node_fill(Fn *s, AirCirNode *n, const CirInst *i, uint32_t bi
              i->op == CIR_FRAME_ADDRESS || i->op == CIR_RETURN_ADDRESS ||
              i->op == CIR_VECTOR_CMP || i->op == CIR_VECTOR_SHR_BYTES ||
              i->op == CIR_VECTOR_BITWISE || i->op == CIR_X64_CRC32 ||
-             i->op == CIR_X64_BMI || i->op == CIR_PREFETCH) {
+             i->op == CIR_X64_BMI || i->op == CIR_PREFETCH ||
+             i->op == CIR_VECTOR_LANE || i->op == CIR_VECTOR_SPLAT ||
+             i->op == CIR_VECTOR_MEM) {
     n->imm = i->imm;
     n->imm_hi = i->hi;
   }
@@ -406,6 +412,10 @@ static void cir_stage_shared_function(Fn *s) {
         n->b = s->values[i->b].shared_node;
       if (i->op == CIR_ATOMIC_OP && i->imm == C_ATOMIC_COMPARE && i->hi)
         n->c = s->values[(CirId)i->hi].shared_node;
+      if (i->op == CIR_VECTOR_BLENDV) {
+        n->c = s->values[cir_arg(i, 0)].shared_node;
+        n->subop = i->subop;
+      }
       if ((i->op == CIR_LOAD || i->op == CIR_STORE) && i->a && s->values[i->a].shared_home)
         n->home_id = s->values[i->a].shared_home;
       shared_node_tables(s, n, i);

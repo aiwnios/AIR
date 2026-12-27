@@ -180,6 +180,8 @@ AIR_OPCODE(AIR_I128_CMP, i128_cmp)
  * VEC_CMP_MASK:  1-bit-per-lane compare bitmask for AIR_V128 or AIR_V256. */
 AIR_OPCODE(AIR_V128_LANE_RR, v128_lane_rr)
 AIR_OPCODE(AIR_V128_SPLAT_RR, v128_splat_rr)
+/* Ternary register op. aux=0 computes a*b+c; AIR_LANE_BLENDV selects
+ * b when the sign bit of c is set, otherwise a (32-byte vectors only). */
 AIR_OPCODE(AIR_V256_FMADD_RR, v256_fmadd_rr)
 AIR_OPCODE(AIR_VEC_CMP_MASK, vec_cmp_mask)
 

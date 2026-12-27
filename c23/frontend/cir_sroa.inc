@@ -3,11 +3,11 @@
  *
  * Splits non-escaping entry CIR_LOCALs (4..128 bytes) with disjoint typed
  * accesses into scalar homes for scoped_mem2reg. Incoming copies may
- * initialize the whole object. An opt-in path handles a single whole-object
- * copy out of a fully defined two-word local. */
+ * initialize the whole object. A single whole-object copy out is allowed for
+ * fully defined small float records and opt-in pairs of integer words. */
 
 enum {
-  CIR_SROA_MAX_CANDS = 64,
+  CIR_SROA_MAX_CANDS = 128,
   CIR_SROA_MAX_SLICES = 32,
   CIR_SROA_MAX_BYTES = 128,
   /* A negative root never denotes a candidate. Keep ordinary external
@@ -31,6 +31,7 @@ typedef struct {
   unsigned nslices;
   unsigned ncopies;
   bool copy_out, plain_record;
+  uint32_t zero4, zero8; /* one bit per aligned store offset, in 4-byte units */
   unsigned accesses;
   const CirBlock *snapshot_block;
   size_t snapshot_at;
@@ -126,17 +127,46 @@ static void cir_sroa_disqualify_if(CirId op, const int16_t *root_cand,
     cands[root_cand[op]].disqualified = true;
 }
 
-/* A copy out observes every byte. Require two disjoint, complete words
- * (no padding, normalization or FP conversion). For each word follow only
- * paths on which it is still undefined. A full store ends that path. */
+static bool cir_sroa_zero_store(const CirInst *i, int64_t off, unsigned local_size,
+                                CirId max_id, const uint8_t *chas, const uint64_t *cval) {
+  return i->op == CIR_STORE && i->type.kind == CIR_INT &&
+         !(i->type.flags & (CIR_VOLATILE | CIR_ATOMIC | CIR_SEG_MASK)) &&
+         (i->type.size == 4 || i->type.size == 8) &&
+         i->b && i->b < max_id && chas[i->b] && cval[i->b] == 0 &&
+         off >= 0 && (uint64_t)off + i->type.size <= local_size &&
+         (off % (int64_t)i->type.size) == 0;
+}
+
+/* A copy out observes every byte. Require disjoint slices covering the full
+ * local (no padding or punning): either two 8-byte integer words (opt-in
+ * copy_out) or a homogeneous 8/16-byte float struct (e.g. b2Vec2/b2AABB).
+ * For each slice follow only paths on which it is still undefined; a full
+ * store ends that path. */
 static bool cir_sroa_copy_out_ok(const CirFn *fn, const CirSroaCand *c, int root,
-                                 const int16_t *root_cand, const int64_t *ptr_off) {
-  enum { MAX_BLOCKS = 64 };
-  if (c->ncopies || c->nslices != 2 || fn->len > MAX_BLOCKS) return false;
-  for (unsigned s = 0; s < 2; s++) {
+                                 const int16_t *root_cand, const int64_t *ptr_off,
+                                 CirId max_id, const uint8_t *chas, const uint64_t *cval,
+                                 bool allow_int_pair) {
+  enum { MAX_BLOCKS = 256 };
+  if (c->ncopies || !c->nslices || c->nslices > 4 || fn->len > MAX_BLOCKS) return false;
+  unsigned covered = 0;
+  bool all_float = true;
+  for (unsigned s = 0; s < c->nslices; s++) {
     const CirSroaSlice *sl = &c->slices[s];
-    if (sl->size != 8 || !forwarded_type(sl->ty) || sl->ty.kind == CIR_FLOAT)
-      return false;
+    covered += sl->size;
+    if (sl->ty.kind != CIR_FLOAT || (sl->size != 4 && sl->size != 8))
+      all_float = false;
+  }
+  if (covered != c->local_size) return false;
+  if (!all_float) {
+    if (!allow_int_pair || c->nslices != 2) return false;
+    for (unsigned s = 0; s < 2; s++) {
+      const CirSroaSlice *sl = &c->slices[s];
+      if (sl->size != 8 || !forwarded_type(sl->ty) || sl->ty.kind == CIR_FLOAT)
+        return false;
+    }
+  }
+  for (unsigned s = 0; s < c->nslices; s++) {
+    const CirSroaSlice *sl = &c->slices[s];
     bool seen[MAX_BLOCKS + 1] = {false};
     unsigned pending[MAX_BLOCKS] = {1}, n = 1;
     seen[1] = true;
@@ -148,10 +178,18 @@ static bool cir_sroa_copy_out_ok(const CirFn *fn, const CirSroaCand *c, int root
         const CirInst *i = &bb->inst[k];
         if (i->op == CIR_COPY && root_cand[i->b] == root) return false;
         if ((i->op == CIR_LOAD || i->op == CIR_STORE) &&
-            root_cand[i->a] == root && ptr_off[i->a] == sl->off) {
-          if (i->op == CIR_LOAD) return false;
-          written = true;
-          break;
+            root_cand[i->a] == root) {
+          if (ptr_off[i->a] == sl->off && i->type.size == sl->size) {
+            if (i->op == CIR_LOAD) return false;
+            written = true;
+            break;
+          }
+          if (cir_sroa_zero_store(i, ptr_off[i->a], c->local_size, max_id, chas, cval) &&
+              ptr_off[i->a] <= sl->off &&
+              sl->off + (int64_t)sl->size <= ptr_off[i->a] + (int64_t)i->type.size) {
+            written = true;
+            break;
+          }
         }
       }
       if (written) continue;
@@ -220,9 +258,12 @@ static bool cir_sroa_snapshot_ok(CirSroaCand *c, int root,
   return false;
 }
 
-/* The use scan rejects both candidates when both endpoints have roots. */
-static int cir_sroa_copy_root(const CirInst *i, const int16_t *root_cand) {
-  return root_cand[i->a] >= 0 ? root_cand[i->a] : root_cand[i->b];
+static int cir_sroa_copy_root(const CirInst *i, const int16_t *root_cand,
+                              const CirSroaCand *cands) {
+  int dc = root_cand[i->a], sc = root_cand[i->b];
+  if (dc >= 0 && !cands[dc].disqualified) return dc;
+  if (sc >= 0 && !cands[sc].disqualified) return sc;
+  return -1;
 }
 
 static bool cir_sroa_reserve(CirBlock *bb, size_t extra) {
@@ -245,10 +286,11 @@ static bool cir_sroa_reserve(CirBlock *bb, size_t extra) {
 
 static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
                               unsigned *locals_split_out,
-                              unsigned *slices_created_out) {
+                              unsigned *slices_created_out, bool *retry) {
   if (!fn || !fn->len || fn->ms_abi || fn->gnu_setjmp || fn->variadic ||
       fn->has_alloca || fn->noipa || fn->next_id <= 1 || fn->next_id > 65536)
     return false;
+  bool float_copy_out = true;
   /* Never touch functions with inline asm or indirect jumps. */
   for (size_t b = 0; b < fn->len; b++) {
     const CirBlock *bb = &fn->blocks[b];
@@ -256,7 +298,7 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
       CirOp op = bb->inst[k].op;
       if (op == CIR_FRAME_ADDRESS || op == CIR_RETURN_ADDRESS ||
           cir_returns_twice(&bb->inst[k]))
-        copy_out = snapshot = false;
+        float_copy_out = copy_out = snapshot = false;
       if (op == CIR_ASM || op == CIR_INDIRECT_JUMP || op == CIR_LABEL_ADDR ||
           op == CIR_ALLOCA || op == CIR_VLA_ALLOC || op == CIR_GNU_SETJMP)
         return false;
@@ -330,7 +372,8 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
               ptr_off[i->id] = base + delta;
               progress = true;
             }
-          } else if (i->op == CIR_CAST && i->type.kind == CIR_PTR &&
+          } else if (i->op == CIR_CAST &&
+                     (i->type.kind == CIR_PTR || i->type.kind == CIR_AGG) &&
                      i->a && i->a < max_id && root_cand[i->a] >= 0) {
             root_cand[i->id] = root_cand[i->a];
             ptr_off[i->id] = ptr_off[i->a];
@@ -353,7 +396,13 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
         if (i->a && i->a < max_id && root_cand[i->a] >= 0) {
           CirSroaCand *c = &cands[root_cand[i->a]];
           c->accesses++;
-          cir_sroa_record_access(c, ptr_off[i->a], i->type);
+          if (cir_sroa_zero_store(i, ptr_off[i->a], c->local_size, max_id, chas, cval)) {
+            uint32_t bit = UINT32_C(1) << (ptr_off[i->a] / 4);
+            if (i->type.size == 4) c->zero4 |= bit;
+            else c->zero8 |= bit;
+          } else {
+            cir_sroa_record_access(c, ptr_off[i->a], i->type);
+          }
         }
         continue;
       }
@@ -389,12 +438,22 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
           cands[sc].snapshot_at = k;
           continue;
         }
-        /* Ordinary two-word assignment only. A byte copy has no ABI class.
-         * The source address itself must never be published. */
-        if (copy_out && dc < 0 && sc >= 0 && !ptr_off[i->b] &&
-            i->type.kind == CIR_AGG && !i->type.flags && i->type.align == 8 &&
+        /* Small float-struct copy-out (e.g. inlined b2Vec2/b2Rot/b2AABB return)
+         * or opt-in 16-byte integer pair copy-out. If dst is also a candidate,
+         * disqualify dst for this pass so src expands first and pass 2 splits dst. */
+        bool int_pair_out = sc >= 0 && copy_out && dc < 0 && i->type.kind == CIR_AGG &&
+            !i->type.flags && i->type.align == 8 &&
             i->type.abi == (AIR_ABI_INTEGER | (AIR_ABI_INTEGER << 2)) &&
-            i->type.size == 16 && cands[sc].local_size == 16 && !cands[sc].copy_out) {
+            i->type.size == 16 && cands[sc].local_size == 16;
+        bool float_struct_out = float_copy_out && sc >= 0 && i->type.kind == CIR_AGG &&
+            !(i->type.flags & (CIR_VOLATILE | CIR_ATOMIC | CIR_SEG_MASK)) &&
+            (i->type.size == 8 || i->type.size == 16) &&
+            i->type.size == cands[sc].local_size &&
+            (i->type.abi == AIR_ABI_SSE ||
+             i->type.abi == (AIR_ABI_SSE | (AIR_ABI_SSE << 2)));
+        if (sc >= 0 && !ptr_off[i->b] && !cands[sc].copy_out &&
+            (int_pair_out || (float_struct_out && sc != dc))) {
+          if (dc >= 0) cands[dc].disqualified = true;
           cands[sc].copy_out = true;
           continue;
         }
@@ -416,11 +475,11 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
   for (size_t h = 0; h < fn->ninline_homes; h++)
     cir_sroa_disqualify_if(fn->inline_homes[h], root_cand, max_id, cands);
 
-  unsigned admitted = 0, total_slices = 0, copies = 0;
+  unsigned admitted = 0, total_slices = 0, copies = 0, zero_inits = 0;
   for (unsigned c = 0; c < ncands; c++) {
     CirSroaCand *cd = &cands[c];
     if (cd->snapshot_block) {
-      if (cd->disqualified || !cir_sroa_snapshot_ok(cd, c, root_cand, ptr_off)) {
+      if (cd->disqualified || cd->copy_out || !cir_sroa_snapshot_ok(cd, c, root_cand, ptr_off)) {
         cd->disqualified = true;
         continue;
       }
@@ -433,9 +492,27 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
     if (cd->disqualified || cd->nslices == 0 ||
         (cd->nslices == 1 && cd->slices[0].size == cd->local_size) ||
         (cd->ncopies && cd->nslices > 8) ||
-        (cd->copy_out && !cir_sroa_copy_out_ok(fn, cd, c, root_cand, ptr_off))) {
+        (cd->copy_out && !cir_sroa_copy_out_ok(fn, cd, c, root_cand, ptr_off,
+                                               max_id, chas, cval, copy_out))) {
       cd->disqualified = true;
       continue;
+    }
+    if (cd->zero4 || cd->zero8) {
+      /* A store may zero several complete slices, never part of a slice.
+       * Check distinct store offsets without rescanning the whole function. */
+      for (unsigned size = 4; size <= 8; size += 4) {
+        uint32_t mask = size == 4 ? cd->zero4 : cd->zero8;
+        for (; mask; mask &= mask - 1) {
+          int64_t off = 4 * __builtin_ctz(mask), end = off + size;
+          for (unsigned s = 0; s < cd->nslices; s++) {
+            int64_t lo = cd->slices[s].off, hi = lo + cd->slices[s].size;
+            if (lo < end && off < hi && (lo < off || hi > end))
+              cd->disqualified = true;
+          }
+        }
+      }
+      if (cd->disqualified) continue;
+      zero_inits++;
     }
     /* Keep 16-byte homogeneous f32[4]/f64[2] local vectors intact in
      * single-block functions so air_frame_slp packs them into 128-bit SIMD/FMA. */
@@ -458,21 +535,26 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
     admitted++;
     total_slices += cd->nslices;
   }
-  /* Reserve all copy expansion space before changing any IDs or instructions.
+  /* Reserve all copy / zero-init expansion space before changing any IDs.
    * A failed allocation must leave even earlier blocks usable as-is. */
-  size_t *growth = copies ? calloc(fn->len, sizeof *growth) : NULL;
-  if (!admitted || (copies && !growth)) goto decline;
-  if (copies) {
+  bool need_growth = (copies || zero_inits);
+  size_t *growth = need_growth ? calloc(fn->len, sizeof *growth) : NULL;
+  if (!admitted || (need_growth && !growth)) goto decline;
+  if (need_growth) {
     for (size_t b = 0; b < fn->len; b++) {
       CirBlock *bb = &fn->blocks[b];
       for (size_t k = 0; k < bb->len; k++) {
         const CirInst *i = &bb->inst[k];
-        if (i->op != CIR_COPY) continue;
-        int root = cir_sroa_copy_root(i, root_cand);
-        if (root < 0) continue;
-        const CirSroaCand *cd = &cands[root];
-        if (!cd->disqualified)
-          growth[b] += 4u * cd->nslices;
+        if (i->op == CIR_COPY) {
+          int root = cir_sroa_copy_root(i, root_cand, cands);
+          if (root < 0) continue;
+          growth[b] += 4u * cands[root].nslices;
+        } else if (i->op == CIR_STORE && i->a && i->a < max_id && root_cand[i->a] >= 0) {
+          const CirSroaCand *cd = &cands[root_cand[i->a]];
+          if (!cd->disqualified && !cd->snapshot_block && (cd->zero4 || cd->zero8) &&
+              cir_sroa_zero_store(i, ptr_off[i->a], cd->local_size, max_id, chas, cval))
+            growth[b] += 2u * cd->nslices;
+        }
       }
       if (b && growth[b] && !cir_sroa_reserve(bb, growth[b])) goto decline;
     }
@@ -518,11 +600,14 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
           !cands[root_cand[inst.id]].disqualified &&
           (inst.op == CIR_LOCAL || inst.op == CIR_PTRADD || inst.op == CIR_CAST))
         continue;
-      int root = inst.op == CIR_COPY ? cir_sroa_copy_root(&inst, root_cand) : -1;
-      if (root >= 0 && !cands[root].disqualified) {
+      int root = inst.op == CIR_COPY ? cir_sroa_copy_root(&inst, root_cand, cands) : -1;
+      if (root >= 0) {
         CirSroaCand *cd = &cands[root];
-        bool outwards = root_cand[inst.b] >= 0;
+        bool outwards = (root == root_cand[inst.b]);
         CirId external = outwards ? inst.a : inst.b;
+        /* Only a local-to-local copy can expose a previously rejected
+         * destination. Avoid reanalyzing unrelated functions. */
+        if (retry && outwards && root_cand[external] >= 0) *retry = true;
         for (unsigned s = 0; s < cd->nslices; s++) {
           if (!outwards && (cd->replaced & (1u << s))) continue;
           const CirSroaSlice *sl = &cd->slices[s];
@@ -567,6 +652,25 @@ static bool cir_sroa_function(CirFn *fn, bool copy_out, bool snapshot,
           cd->words[off / 8] = inst.b;
           continue;
         }
+        if (inst.op == CIR_STORE && (cd->zero4 || cd->zero8) &&
+            cir_sroa_zero_store(&inst, off, cd->local_size, max_id, chas, cval)) {
+          int64_t end = off + (int64_t)inst.type.size;
+          for (unsigned s = 0; s < cd->nslices; s++) {
+            const CirSroaSlice *sl = &cd->slices[s];
+            if (off <= sl->off && sl->off + (int64_t)sl->size <= end) {
+              CirId zid = fn->next_id++;
+              bb->inst[out++] = (CirInst){
+                  .op = sl->ty.kind == CIR_FLOAT ? CIR_FCONST : CIR_CONST,
+                  .id = zid, .type = sl->ty, .imm = 0, .hi = 0, .loc = inst.loc,
+              };
+              bb->inst[out++] = (CirInst){
+                  .op = CIR_STORE, .type = sl->ty,
+                  .a = sl->new_local, .b = zid, .loc = inst.loc,
+              };
+            }
+          }
+          continue;
+        }
         for (unsigned s = 0; s < cd->nslices; s++) {
           if (cd->slices[s].off == off) {
             inst.a = cd->slices[s].new_local;
@@ -594,7 +698,15 @@ static bool cir_sroa_module(CirModule *m, bool *touched, bool copy_out, bool sna
   bool any = false;
   unsigned total_locals = 0, total_slices = 0;
   for (size_t f = 0; f < m->len; f++) {
-    if (cir_sroa_function(m->fns[f], copy_out, snapshot, &total_locals, &total_slices)) {
+    bool fn_any = false;
+    for (unsigned pass = 0; pass < 3; pass++) {
+      bool retry = false;
+      if (!cir_sroa_function(m->fns[f], copy_out, snapshot, &total_locals, &total_slices, &retry))
+        break;
+      fn_any = true;
+      if (!retry) break;
+    }
+    if (fn_any) {
       if (touched) touched[f] = true;
       any = true;
     }

@@ -74,7 +74,7 @@ def main():
             assert re.search(r'\b'+op+r'\b',asm),asm
         bad=sp.run((air,'-std=gnu11','-mno-sse2','-c','unit.c','-o','bad.o'),cwd=w,
                    capture_output=True,text=True,timeout=30)
-        assert bad.returncode and 'requires 16 bytes and SSE' in bad.stderr and not (w/'bad.o').exists(),bad.stderr
+        assert bad.returncode and 'native vector_size requires 8/16 bytes with SSE' in bad.stderr and not (w/'bad.o').exists(),bad.stderr
     return 0
 
 if __name__=='__main__':

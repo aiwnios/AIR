@@ -105,9 +105,10 @@ typedef struct {
   uint32_t shared_home;
   bool fixed_frame;
   bool exported,entry_candidate,entry_read,virtual_local;
-  uint8_t private_bytes;
+  uint8_t private_bytes,vec_bytes;
+  bool vec_local:1,is_vec_val:1,vec_local_cand:1,vec_touched:1;
+  bool reg_ret_candidate:1,align_call_result:1;
   bool entry_pointer, reject_pointer, block_value;
-  bool reg_ret_candidate, align_call_result;
   CirType type;
 } Value;
 struct AsmPlacement;
@@ -129,6 +130,7 @@ typedef struct {
   const struct AsmPlacement *placement;
   PlacementMark *placement_marks,**asm_proof;
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
+  bool has_vector_ops;
   bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg,indirect_ssa;
   unsigned promoted_locals,block_homes,block_reads,block_writes;
   const CirCalleeEffects *callee_effects;
@@ -327,9 +329,47 @@ static unsigned normalize_abi(Fn *s,unsigned a,CirType t) {
   if(t.flags&CIR_BOOL)return put(s,AIR_AND,AIR_U64,a,rawimm(s,1),0,0);
   return normalize(s,a,t);
 }
+/* Keep the concrete width on stores as well as values. Alias analysis
+   can query a store's footprint before it can inspect the stored operand. */
+static unsigned put_vec(Fn *s,AirOp op,unsigned vb,unsigned a,unsigned b,int aux,uint64_t imm){
+  if(vb==32u&&!(s->f.target_features&AIR_FEATURE_AVX2))
+    fe_error(s->at,"256-bit register SIMD requires AVX2");
+  unsigned id=put(s,op,AIR_SVEC,a,b,aux,imm);
+  s->f.v[id].vec_bytes=(uint8_t)vb;
+  return id;
+}
+static unsigned get(Fn *s,CirId id);
+static unsigned get_svec(Fn *s,CirId id){
+  Value *v=&s->values[id];
+  if(v->block==s->cur)return v->av;
+  if(v->exported&&v->materialized_block==s->cur)return v->av;
+  s->f.vars[v->var].uses++;
+  unsigned av=put_vec(s,AIR_VGET,v->vec_bytes,0,0,0,v->var);
+  v->av=av;v->materialized_block=s->cur;
+  return av;
+}
+static unsigned get_vec(Fn *s,CirId id,unsigned vb){
+  if(!id||id>=s->src->next_id||!s->values[id].block)
+    fe_error(s->at,"CIR backend: undefined vector value %u",id);
+  Value *v=&s->values[id];
+  if(v->vec_local&&v->vec_bytes==vb){
+    s->f.vars[v->var].uses++;
+    return put_vec(s,AIR_VGET,vb,0,0,0,v->var);
+  }
+  if(v->is_vec_val&&v->vec_bytes==vb)return get_svec(s,id);
+  return put_vec(s,AIR_V128_LOAD,vb,get(s,id),0,0,0);
+}
+static unsigned frame(Fn *s,uint64_t size,uint64_t align);
 static unsigned get(Fn *s,CirId id) {
   if(!id||id>=s->src->next_id||!s->values[id].block)fe_error(s->at,"CIR backend: undefined value %u",id);
   Value *v=&s->values[id];
+  if(v->vec_local||v->is_vec_val){
+    unsigned vb=v->vec_bytes;
+    unsigned sv=get_vec(s,id,vb);
+    unsigned home=frame(s,vb,vb);
+    put_vec(s,AIR_V128_STORE,vb,home,sv,0,0);
+    return home;
+  }
   if(v->block==s->cur)return v->av;
   if(v->fixed_frame) {
     /* Fixed entry objects keep their RBP-relative identity through calls
@@ -359,7 +399,11 @@ static unsigned get(Fn *s,CirId id) {
 static void save(Fn *s,CirId id,unsigned a){
   if(!id)return;
   Value *v=&s->values[id];v->av=a;
-  if(v->exported){s->f.vars[v->var].uses++;put(s,AIR_VSET,word(s,v->type),a,0,0,v->var);}
+  if(v->exported){
+    s->f.vars[v->var].uses++;
+    if(v->is_vec_val)put_vec(s,AIR_VSET,v->vec_bytes,a,0,0,v->var);
+    else put(s,AIR_VSET,word(s,v->type),a,0,0,v->var);
+  }
 }
 static void export_if(Fn *s,unsigned from,CirId id) {
   if(!id)return;
@@ -893,6 +937,59 @@ static unsigned lower_llvm_reg_guard(Fn *s,const CirInst *i){
   put(s,AIR_STORE,AIR_U64,addr,out,(int)scalar_mem_aux(t,n,false),0);
   return 0;
 }
+/* UINT_MAX is outside the AIR value range. A handled store returns zero. */
+static unsigned lower_vector(Fn *s,const CirInst *i){
+  if(s->target!=CIR_TARGET_X86_64||s->f.x64_no_sse)
+    fe_error(i->loc,"native vector intrinsic requires x86-64 SSE2");
+  if(i->op==CIR_VECTOR_LANE){
+    unsigned vb=i->type.size;
+    unsigned va=get_vec(s,i->a,vb);
+    unsigned vb_id=i->b?get_vec(s,i->b,vb):va;
+    return put_vec(s,AIR_V128_LANE_RR,vb,va,vb_id,(int)i->imm,i->hi);
+  }
+  if(i->op==CIR_VECTOR_BLENDV){
+    unsigned va=get_vec(s,i->a,32u);
+    unsigned vb=get_vec(s,i->b,32u);
+    unsigned vm=get_vec(s,cir_arg(i,0),32u);
+    unsigned out=put_vec(s,AIR_V256_FMADD_RR,32u,va,vb,AIR_LANE_BLENDV,i->subop);
+    s->f.v[out].c=vm;
+    return out;
+  }
+  if(i->op==CIR_VECTOR_SPLAT){
+    unsigned vb=i->type.size;
+    unsigned sc=get(s,i->a);
+    return put_vec(s,AIR_V128_SPLAT_RR,vb,sc,0,0,i->imm);
+  }
+  if(i->op==CIR_VECTOR_MEM){
+    unsigned ptr=get(s,i->a);
+    int aux=i->imm?AIR_VEC_MEM_ALIGNED:0;
+    if(i->id)return put_vec(s,AIR_V128_LOAD,i->type.size,ptr,0,aux,0);
+    unsigned sv=get_vec(s,i->b,(unsigned)i->hi);
+    put_vec(s,AIR_V128_STORE,(unsigned)i->hi,ptr,sv,aux,0);
+    return 0;
+  }
+  if(i->op==CIR_COPY&&i->a&&s->values[i->a].vec_local&&
+     i->type.size==s->values[i->a].vec_bytes){
+    Value *dv=&s->values[i->a];
+    unsigned sv=get_vec(s,i->b,dv->vec_bytes);
+    ++s->f.vars[dv->var].uses;
+    put_vec(s,AIR_VSET,dv->vec_bytes,sv,0,0,dv->var);
+    return 0;
+  }
+  if(i->op==CIR_COPY&&i->b&&!(i->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK))&&
+     (s->values[i->b].vec_local||s->values[i->b].is_vec_val)&&
+     i->type.size==s->values[i->b].vec_bytes){
+    unsigned dp=get(s,i->a);
+    unsigned sv=get_vec(s,i->b,s->values[i->b].vec_bytes);
+    put_vec(s,AIR_V128_STORE,s->values[i->b].vec_bytes,dp,sv,0,0);
+    return dp;
+  }
+  if(i->op==CIR_CAST&&i->id&&s->values[i->id].is_vec_val){
+    return get_vec(s,i->a,s->values[i->id].vec_bytes);
+  }
+  return UINT_MAX;
+}
+
 static unsigned lower(Fn *s,const CirInst *i) {
   if(s->stored_local){
     bool forward=i->op==CIR_LOAD&&s->stored_local==i->a&&same_forwarded_type(s->stored_type,i->type);
@@ -941,6 +1038,10 @@ static unsigned lower(Fn *s,const CirInst *i) {
   if(i->op==CIR_LOCAL&&s->values[i->id].entry_writer)return 0;
   if((i->op==CIR_LOAD||i->op==CIR_STORE)&&s->values[i->a].entry_writer)
     return i->op==CIR_LOAD?normalize(s,get(s,s->values[i->a].entry_writer),i->type):0;
+  if(s->has_vector_ops){
+    unsigned result=lower_vector(s,i);
+    if(result!=UINT_MAX)return result;
+  }
   if(i->op==CIR_OVERFLOW){
     unsigned a=get(s,i->a),b=get(s,i->b);return lower_overflow(s,i,a,b);
   }
@@ -1480,6 +1581,59 @@ done:
   free(homes);
 }
 
+static bool vector_object(CirType t,unsigned bytes){
+  return t.kind==CIR_AGG&&t.size==bytes&&
+         !(t.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK));
+}
+
+/* A promoted local denotes a mutable vector slot. Its value-only casts
+   (including inlined returns) are immutable snapshots. Reject the entire
+   chain if an access needs an address, observes part of it or writes via
+   an alias. Calls may still consume a complete by-value copy. */
+static void vector_local_use(Fn *s,const CirInst *i,CirId *root){
+  Value *values=s->values;
+  if(i->op==CIR_CAST&&i->id&&i->a){
+    Value *src=&values[i->a],*dst=&values[i->id];
+    if(src->is_vec_val&&vector_object(i->type,src->vec_bytes)){
+      dst->is_vec_val=true;
+      dst->vec_bytes=src->vec_bytes;
+    }
+  }
+  for(unsigned side=0;side<2;side++){
+    CirId id=side?i->b:i->a;
+    if(!id)continue;
+    Value *v=&values[root[id]?root[id]:id];
+    if(!v->vec_local_cand)continue;
+    unsigned bytes=v->vec_bytes;
+    if(i->op==CIR_CAST&&!side&&vector_object(i->type,bytes)){
+      root[i->id]=root[id]?root[id]:id;
+    }else if(i->op==CIR_COPY&&(side||!root[id])&&vector_object(i->type,bytes)){
+      Value *other=&values[side?i->a:i->b];
+      if(other->vec_local_cand||other->is_vec_val)v->vec_touched=true;
+    }else if(((i->op==CIR_VECTOR_LANE||i->op==CIR_VECTOR_BLENDV)&&i->type.size==bytes)||
+             (i->op==CIR_VECTOR_MEM&&side&&!i->id&&i->hi==bytes)||
+             (i->op==CIR_RETURN&&vector_object(s->src->result,bytes)&&
+              air_x64_vec_abi_bytes(reg_abi(s->src->result))==bytes)){
+      v->vec_touched=true;
+    }else v->vec_local_cand=false;
+  }
+  const CirType *types=cir_arg_types(i);
+  for(size_t n=0;n<cir_nargs(i);n++){
+    CirId id=cir_arg(i,n);
+    Value *v=&values[root[id]?root[id]:id];
+    if(!v->vec_local_cand)continue;
+    if((i->op!=CIR_CALL&&i->op!=CIR_VECTOR_BLENDV)||!types||
+       !vector_object(types[n],v->vec_bytes))v->vec_local_cand=false;
+    else if(i->op==CIR_VECTOR_BLENDV)v->vec_touched=true;
+  }
+  const CirAsm *ca=cir_assembly(i);
+  if(ca)for(size_t n=0;n<ca->nops;n++){
+    CirId a=ca->ops[n].address,b=ca->ops[n].value;
+    if(a)values[root[a]?root[a]:a].vec_local_cand=false;
+    if(b)values[root[b]?root[b]:b].vec_local_cand=false;
+  }
+}
+
 static void prepare(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;
   bool private_frame_only=false,large_switch=false;
@@ -1549,10 +1703,25 @@ static void prepare(Fn *s) {
           v->private_bytes=(uint8_t)i->imm;
           v->entry_candidate=j==0&&s->promote_entry_locals;
         }
+        if(i->op==CIR_VECTOR_LANE||i->op==CIR_VECTOR_SPLAT||
+           i->op==CIR_VECTOR_BLENDV||(i->op==CIR_VECTOR_MEM&&i->id)){
+          s->has_vector_ops=true;
+          v->is_vec_val=true;
+          v->vec_bytes=(uint8_t)i->type.size;
+        }
+        if(i->op==CIR_LOCAL&&j==0&&!s->llvm_module&&!s->debug&&
+           s->target==CIR_TARGET_X86_64&&!f->x64_no_sse&&!c->has_alloca&&
+           !c->gnu_setjmp&&!c->variadic&&!f->x64_cfi&&
+           !(i->subop&CIR_LOCAL_ADDR_TAKEN)&&
+           (i->imm==16||(i->imm==32&&(f->target_features&AIR_FEATURE_AVX2)))){
+          v->vec_local_cand=true;
+          v->vec_bytes=(uint8_t)i->imm;
+        }
         if(i->op==CIR_CALL&&!cir_ms_abi(i)&&s->target!=CIR_TARGET_AIRBC&&
            i->type.kind==CIR_AGG&&reg_abi(i->type)&&i->type.align>8)
           v->reg_ret_candidate=true;
       }
+      if(i->op==CIR_VECTOR_MEM)s->has_vector_ops=true;
       if(i->op==CIR_CALL&&s->source_heat_hints&&i->sym&&i->call&&i->call->source_cold){
         if(!s->cold_blocks)s->cold_blocks=fe_alloc(c->len+1);
         s->cold_blocks[j+1]=1;
@@ -1616,17 +1785,39 @@ static void prepare(Fn *s) {
     s->lowbits_operands=false;
   if(f->nb>AIR_MAX_BLOCKS)fe_error(s->at,"AIR block limit exceeded");
   f->block=calloc(f->nb,sizeof *f->block); f->bcap=f->nb;
+  CirId *vec_cast_src=NULL;
+  /* Only functions using register intrinsics need the additional escape
+     analysis. Ordinary aggregates and AVX-only TUs retain their ABI homes. */
+  if(s->has_vector_ops&&!private_frame_only&&!s->llvm_module&&!s->debug&&
+     s->target==CIR_TARGET_X86_64&&!f->x64_no_sse)
+    vec_cast_src=calloc(c->next_id,sizeof *vec_cast_src);
   for(size_t j=0;j<c->len;j++)for(size_t k=0;k<c->blocks[j].len;k++){
     const CirInst *i=&c->blocks[j].inst[k];export_if(s,j+1,i->a);export_if(s,j+1,i->b);
     call_result_use(s,i);
     if(s->forward_local_stores)local_use(s,i);
     if(large_switch&&s->scoped_mem2reg)dispatch_pointer_use(s,j==0,i);
     if(s->promote_entry_locals)entry_local_use(s,j+1,i);
+    if(vec_cast_src)vector_local_use(s,i,vec_cast_src);
     for(size_t n=0;n<cir_nargs(i);n++)export_if(s,j+1,cir_arg(i,n));
     const CirAsm *ca=cir_assembly(i);
     if(ca)for(size_t n=0;n<ca->nops;n++){
       export_if(s,j+1,ca->ops[n].address);export_if(s,j+1,ca->ops[n].value);
     }
+  }
+  if(vec_cast_src){
+    for(unsigned n=1;n<c->next_id;n++){
+      Value *v=&s->values[n];
+      if(v->vec_local_cand&&(v->vec_touched||v->vec_bytes==32)){
+        v->vec_local=true;v->virtual_local=true;v->exported=false;v->fixed_frame=false;
+      }
+    }
+    for(unsigned n=1;n<c->next_id;n++){
+      if(vec_cast_src[n]&&s->values[vec_cast_src[n]].vec_local){
+        s->values[n].is_vec_val=true;
+        s->values[n].vec_bytes=s->values[vec_cast_src[n]].vec_bytes;
+      }
+    }
+    free(vec_cast_src);
   }
   if(s->promote_entry_locals){
     for(unsigned n=1;n<c->next_id;n++){
@@ -1669,7 +1860,12 @@ static void prepare(Fn *s) {
   for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local)s->values[n].var=f->nvars++;
   f->vars=calloc(f->nvars?f->nvars:1,sizeof *f->vars); f->varcap=f->nvars;
   if(!f->vars||!f->block)fe_error(s->at,"out of memory");
-  for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local)f->vars[s->values[n].var].type=word(s,s->values[n].type);
+  for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local){
+    if(s->values[n].vec_local||s->values[n].is_vec_val){
+      f->vars[s->values[n].var].type=AIR_SVEC;
+      f->vars[s->values[n].var].vec_bytes=s->values[n].vec_bytes;
+    }else f->vars[s->values[n].var].type=word(s,s->values[n].type);
+  }
   if(c->nparams>UINT_MAX/2-1)fe_error(s->at,"too many parameters");
   s->memret=bymemory(c->result)&&!air_x87_result_slots(c->result.abi);f->sysv_ret_abi=(uint8_t)reg_abi(c->result);
   (void)word(s,c->result);
@@ -2112,16 +2308,27 @@ static void translate(Fn *s) {
       break;
     }
     case CIR_RETURN:
-      out->exit=term_exit;out->result=term_value&&!empty_abi(c->result)?get(s,term_value):rawimm(s,0);
-      if(f->sysv_ret_abi&&!air_x87_result_slots(f->sysv_ret_abi)){
+      out->exit=term_exit;
+      if(term_value&&!empty_abi(c->result)&&
+         (s->values[term_value].vec_local||s->values[term_value].is_vec_val)&&
+         (f->sysv_ret_abi==AIR_ABI_AVX256||f->sysv_ret_abi==AIR_ABI_SSE128)&&
+         s->values[term_value].vec_bytes==c->result.size){
+        unsigned sv=get_vec(s,term_value,c->result.size);
         unsigned dst=frame(s,air_x64_result_home_bytes(f->sysv_ret_abi),8);
-        out->result=copy_object(s,c->result,dst,out->result);
-      }else if(s->memret){
-        unsigned dst=s->retbuf;
-        if(c->len>1){f->vars[dst].uses++;dst=put(s,AIR_VGET,AIR_U64,0,0,0,dst);}
-        out->result=copy_object(s,c->result,dst,out->result);
-      }else if(term_value&&!empty_abi(c->result)){
-        out->result=rv64_abi_extend(s,out->result,c->result);
+        put_vec(s,AIR_V128_STORE,c->result.size,dst,sv,0,0);
+        out->result=dst;
+      }else{
+        out->result=term_value&&!empty_abi(c->result)?get(s,term_value):rawimm(s,0);
+        if(f->sysv_ret_abi&&!air_x87_result_slots(f->sysv_ret_abi)){
+          unsigned dst=frame(s,air_x64_result_home_bytes(f->sysv_ret_abi),8);
+          out->result=copy_object(s,c->result,dst,out->result);
+        }else if(s->memret){
+          unsigned dst=s->retbuf;
+          if(c->len>1){f->vars[dst].uses++;dst=put(s,AIR_VGET,AIR_U64,0,0,0,dst);}
+          out->result=copy_object(s,c->result,dst,out->result);
+        }else if(term_value&&!empty_abi(c->result)){
+          out->result=rv64_abi_extend(s,out->result,c->result);
+        }
       }
       break;
     /* Until a proof consumes the source-specific code, all targets retain

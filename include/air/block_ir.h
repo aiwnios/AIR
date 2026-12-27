@@ -845,7 +845,8 @@ static int air_valid_ex(const AirFunction *f, int image) {
         return 0;
       if (v->op == AIR_V128_LOAD &&
           (!air_is_xmm_type(v->type) || air_int_width(f->v[v->a].type) != 64 ||
-           (v->aux != 0 && (air_val_vec_bytes(v) != 32u || (unsigned)v->aux > 6u))))
+           (v->aux != 0 && v->aux != AIR_VEC_MEM_ALIGNED &&
+            (air_val_vec_bytes(v) != 32u || (unsigned)v->aux > 6u))))
         return 0;
       if (v->op == AIR_V128_STORE &&
           (air_int_width(f->v[v->a].type) != 64 ||
@@ -879,7 +880,8 @@ static int air_valid_ex(const AirFunction *f, int image) {
             air_val_vec_bytes(&f->v[v->a]) != vb ||
             air_val_vec_bytes(&f->v[v->b]) != vb ||
             air_val_vec_bytes(&f->v[v->c]) != vb ||
-            v->aux != 0 || (v->imm != 4 && v->imm != 8))
+            (v->aux != 0 && (v->aux != AIR_LANE_BLENDV || vb != 32u)) ||
+            (v->imm != 4 && v->imm != 8))
           return 0;
       }
       if (v->op == AIR_VEC_CMP_MASK) {

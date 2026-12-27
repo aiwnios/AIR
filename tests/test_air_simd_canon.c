@@ -68,6 +68,11 @@ static int test_simd_types_and_ops(void) {
   CHECK(air_lane_op_commutes(AIR_LANE_FADD));
   CHECK(!air_lane_op_commutes(AIR_LANE_SUB));
   CHECK(!air_lane_op_commutes(AIR_LANE_ANDN));
+  CHECK(!air_lane_op_commutes(AIR_LANE_FMIN));
+  CHECK(!air_lane_op_commutes(AIR_LANE_FMAX));
+  CHECK(air_simd_lane_rr_valid(AIR_LANE_SHUFFLE, 32, 0xff04, 32));
+  CHECK(!air_simd_lane_rr_valid(AIR_LANE_SHUFFLE, 16, 0xff04, 16));
+  CHECK(!air_simd_lane_rr_valid(AIR_LANE_FCMP, 32, 0x2004, 32));
   CHECK(air_lane_op_is_fp(AIR_LANE_FMIN));
   CHECK(air_lane_op_is_fp(AIR_LANE_FSQRT));
   CHECK(air_lane_op_is_unary(AIR_LANE_FSQRT));

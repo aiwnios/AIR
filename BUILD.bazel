@@ -1545,6 +1545,16 @@ py_test(
 )
 
 py_test(
+    name = "aircc_native_simd_inline_test",
+    size = "small",
+    srcs = ["tests/c23/native_simd_inline.py"],
+    main = "tests/c23/native_simd_inline.py",
+    args = ["$(rootpath :aircc)", "gcc"],
+    data = [":aircc"],
+    target_compatible_with = AIRCC_NATIVE,
+)
+
+py_test(
     name = "aircc_frame_slp_test",
     size = "small",
     srcs = ["tests/c23/frame_slp.py"],

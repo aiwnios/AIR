@@ -179,13 +179,16 @@ typedef enum {
    * On a typed V128_LANE_RR these same lanes are pure contributions
    * from X,Y (no implicit D, no ACCUMULATE, 2 x u64 only). */
   AIR_LANE_PAIR_ADD64=30, AIR_LANE_PAIR_MUL32=31,
-  /* Packed IEEE-754 min/max/sqrt and intra-vector prefix scan / splat-last
+  /* Packed IEEE-754 min/max/sqrt, unpack, and intra-vector prefix scan / splat-last
    * for register-SSA V128/V256/V512 & AIR_SVEC ops (placed above the
    * AIR_LANE_ACCUMULATE=32 bit so memory-op flags stay disjoint). */
   AIR_LANE_FMIN=64, AIR_LANE_FMAX=65, AIR_LANE_FSQRT=66,
-  AIR_LANE_SCAN_ADD=67, AIR_LANE_SPLAT_LAST=68
+  AIR_LANE_SCAN_ADD=67, AIR_LANE_SPLAT_LAST=68,
+  AIR_LANE_UNPACKLO=69, AIR_LANE_UNPACKHI=70,
+  AIR_LANE_SHUFFLE=71, AIR_LANE_PERMUTE2F128=72, AIR_LANE_FCMP=73,
+  AIR_LANE_BLENDV=74
 } AirVecLaneOp;
-enum { AIR_LANE_ACCUMULATE = 32, AIR_CMP_MASK_FP = 16 };
+enum { AIR_LANE_ACCUMULATE = 32, AIR_CMP_MASK_FP = 16, AIR_VEC_MEM_ALIGNED = 16 };
 #if AIR_EXPERIMENTAL_E2K_PACKED
 /* Modulo arithmetic within each lane, never carries across lanes. The
  * memory op snapshots both 16-byte inputs before writing any destination

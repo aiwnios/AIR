@@ -1057,6 +1057,18 @@ static inline void x64_movdqu_ldst(X64Stream *s, unsigned xmm, unsigned base,
   }
   x64_mem_disp(s, xmm, base, disp);
 }
+static inline void x64_movaps_ldst(X64Stream *s, unsigned xmm, unsigned base,
+                                   int32_t disp, int store) {
+  if (xmm >= 16 || base >= 16) { s->failed = 1; return; }
+  if (s->use_vex_sse) {
+    x64_vex128_sib_w(s, xmm, 0, base, 0, 0, 1, 0);
+    x64_put(s, store ? 0x29 : 0x28, 1);
+  } else {
+    x64_put_rex_opt(s, 0, xmm, 0, base);
+    x64_put(s, store ? 0x290f : 0x280f, 2);
+  }
+  x64_mem_disp(s, xmm, base, disp);
+}
 static inline void x64_movdqu_ldst_scaled_disp(X64Stream *s, unsigned xmm, unsigned base,
                                                unsigned idx, unsigned scale, int32_t disp,
                                                int store) {
@@ -1180,6 +1192,12 @@ static inline void x64_ymm_load(X64Stream *s, unsigned ymm, unsigned base,
   x64_put(s, 0x6f, 1);
   x64_mem_disp(s, ymm, base, disp);
 }
+static inline void x64_ymm_load_aligned(X64Stream *s, unsigned ymm, unsigned base,
+                                       int32_t disp) {
+  x64_vex256(s, ymm, 0, base, 0); /* vmovaps ymm, [base+disp] */
+  x64_put(s, 0x28, 1);
+  x64_mem_disp(s, ymm, base, disp);
+}
 static inline void x64_ymm_load_scaled_disp(X64Stream *s, unsigned ymm, unsigned base,
                                             unsigned idx, unsigned scale, int32_t disp) {
   if (ymm >= 16 || base >= 16 || idx >= 16 || idx == 4u || scale > 3u) {
@@ -1194,6 +1212,12 @@ static inline void x64_ymm_store(X64Stream *s, unsigned ymm, unsigned base,
                                 int32_t disp) {
   x64_vex256(s, ymm, 0, base, 2); /* vmovdqu [base+disp], ymm */
   x64_put(s, 0x7f, 1);
+  x64_mem_disp(s, ymm, base, disp);
+}
+static inline void x64_ymm_store_aligned(X64Stream *s, unsigned ymm, unsigned base,
+                                        int32_t disp) {
+  x64_vex256(s, ymm, 0, base, 0); /* vmovaps [base+disp], ymm */
+  x64_put(s, 0x29, 1);
   x64_mem_disp(s, ymm, base, disp);
 }
 static inline void x64_ymm_store_scaled_disp(X64Stream *s, unsigned ymm, unsigned base,

@@ -111,9 +111,11 @@ static inline int air_lane_op_commutes(unsigned lane) {
   case AIR_LANE_MAX_U:
   case AIR_LANE_FADD:
   case AIR_LANE_FMUL:
+    return 1;
+  /* Packed MIN/MAX select the right operand on ties and unordered inputs. */
   case AIR_LANE_FMIN:
   case AIR_LANE_FMAX:
-    return 1;
+    return 0;
   default:
     return 0;
   }
@@ -165,8 +167,15 @@ static inline int air_simd_lane_rr_valid(unsigned lane, unsigned vb, uint64_t im
                                          uint8_t raw_vec_bytes) {
   if (lane == AIR_LANE_PAIR_ADD64 || lane == AIR_LANE_PAIR_MUL32)
     return raw_vec_bytes == 16u && imm == 8u;
-  if (air_lane_op_is_fp(lane))
+  if (air_lane_op_is_fp(lane) || lane == AIR_LANE_UNPACKLO ||
+      lane == AIR_LANE_UNPACKHI)
     return imm == 4u || imm == 8u;
+  if (lane == AIR_LANE_SHUFFLE || lane == AIR_LANE_FCMP ||
+      lane == AIR_LANE_PERMUTE2F128) {
+    unsigned eb = (unsigned)(imm & 0xffu);
+    if (lane == AIR_LANE_FCMP && (imm >> 8) > 31u) return 0;
+    return vb == 32u && (eb == 4u || eb == 8u) && (imm >> 16) == 0u;
+  }
   if (lane == AIR_LANE_SCAN_ADD || lane == AIR_LANE_SPLAT_LAST)
     return vb == 32u && (imm == 4u || imm == 8u);
   if (lane == AIR_LANE_MUL) {

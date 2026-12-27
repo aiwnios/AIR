@@ -10,17 +10,17 @@ __AIR_X86_I void _mm_lfence(void) { __asm__ __volatile__("lfence" ::: "memory");
 __AIR_X86_I void _mm_mfence(void) { __asm__ __volatile__("mfence" ::: "memory"); }
 __AIR_X86_I __m128d _mm_set_pd(double e1, double e0) { return (__m128d){e0,e1}; }
 __AIR_X86_I __m128d _mm_setr_pd(double e0, double e1) { return (__m128d){e0,e1}; }
-__AIR_X86_I __m128d _mm_set1_pd(double a) { return (__m128d){a,a}; }
+__AIR_X86_I __m128d _mm_set1_pd(double a) { return __builtin_air_vec_splat(16, a); }
 #define _mm_set_pd1 _mm_set1_pd
 __AIR_X86_I __m128d _mm_set_sd(double a) { return (__m128d){a,0}; }
-__AIR_X86_I __m128d _mm_setzero_pd(void) { return (__m128d){0}; }
-__AIR_X86_I __m128d _mm_add_pd(__m128d a, __m128d b) { __asm__("addpd %1,%0" : "+x"(a) : "x"(b)); return a; }
-__AIR_X86_I __m128d _mm_mul_pd(__m128d a, __m128d b) { __asm__("mulpd %1,%0" : "+x"(a) : "x"(b)); return a; }
-__AIR_X86_I __m128d _mm_sub_pd(__m128d a, __m128d b) { __asm__("subpd %1,%0" : "+x"(a) : "x"(b)); return a; }
-__AIR_X86_I __m128d _mm_div_pd(__m128d a, __m128d b) { __asm__("divpd %1,%0" : "+x"(a) : "x"(b)); return a; }
-__AIR_X86_I __m128d _mm_max_pd(__m128d a, __m128d b) { __asm__("maxpd %1,%0" : "+x"(a) : "x"(b)); return a; }
-__AIR_X86_I __m128d _mm_min_pd(__m128d a, __m128d b) { __asm__("minpd %1,%0" : "+x"(a) : "x"(b)); return a; }
-__AIR_X86_I __m128d _mm_sqrt_pd(__m128d a) { __asm__("sqrtpd %0,%0" : "+x"(a)); return a; }
+__AIR_X86_I __m128d _mm_setzero_pd(void) { return __builtin_air_vec_splat(16, 0.0); }
+__AIR_X86_I __m128d _mm_add_pd(__m128d a, __m128d b) { return __builtin_air_vec_add(a, b); }
+__AIR_X86_I __m128d _mm_mul_pd(__m128d a, __m128d b) { return __builtin_air_vec_mul(a, b); }
+__AIR_X86_I __m128d _mm_sub_pd(__m128d a, __m128d b) { return __builtin_air_vec_sub(a, b); }
+__AIR_X86_I __m128d _mm_div_pd(__m128d a, __m128d b) { return __builtin_air_vec_div(a, b); }
+__AIR_X86_I __m128d _mm_max_pd(__m128d a, __m128d b) { return __builtin_air_vec_max(a, b); }
+__AIR_X86_I __m128d _mm_min_pd(__m128d a, __m128d b) { return __builtin_air_vec_min(a, b); }
+__AIR_X86_I __m128d _mm_sqrt_pd(__m128d a) { return __builtin_air_vec_sqrt(a); }
 __AIR_X86_I __m128d _mm_cmpeq_pd(__m128d a, __m128d b) { __asm__("cmpeqpd %1,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m128d _mm_cmplt_pd(__m128d a, __m128d b) { __asm__("cmpltpd %1,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m128d _mm_cmple_pd(__m128d a, __m128d b) { __asm__("cmplepd %1,%0" : "+x"(a) : "x"(b)); return a; }
@@ -52,12 +52,12 @@ __AIR_X86_I __m128d _mm_cmpnge_sd(__m128d a, __m128d b) { __asm__("cmpnlesd %0,%
 __AIR_X86_I __m128d _mm_cmpngt_sd(__m128d a, __m128d b) { __asm__("cmpnltsd %0,%1; movsd %1,%0" : "+x"(a), "+x"(b)); return a; }
 __AIR_X86_I __m128d _mm_cmpord_sd(__m128d a, __m128d b) { __asm__("cmpordsd %1,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m128d _mm_cmpunord_sd(__m128d a, __m128d b) { __asm__("cmpunordsd %1,%0" : "+x"(a) : "x"(b)); return a; }
-__AIR_X86_I __m128d _mm_and_pd(__m128d a, __m128d b) { __asm__("andpd %1,%0" : "+x"(a) : "x"(b)); return a; }
-__AIR_X86_I __m128d _mm_andnot_pd(__m128d a, __m128d b) { __asm__("andnpd %1,%0" : "+x"(a) : "x"(b)); return a; }
-__AIR_X86_I __m128d _mm_or_pd(__m128d a, __m128d b) { __asm__("orpd %1,%0" : "+x"(a) : "x"(b)); return a; }
-__AIR_X86_I __m128d _mm_xor_pd(__m128d a, __m128d b) { __asm__("xorpd %1,%0" : "+x"(a) : "x"(b)); return a; }
-__AIR_X86_I __m128d _mm_unpacklo_pd(__m128d a, __m128d b) { __asm__("unpcklpd %1,%0" : "+x"(a) : "x"(b)); return a; }
-__AIR_X86_I __m128d _mm_unpackhi_pd(__m128d a, __m128d b) { __asm__("unpckhpd %1,%0" : "+x"(a) : "x"(b)); return a; }
+__AIR_X86_I __m128d _mm_and_pd(__m128d a, __m128d b) { return __builtin_air_vec_and(a, b); }
+__AIR_X86_I __m128d _mm_andnot_pd(__m128d a, __m128d b) { return __builtin_air_vec_andnot(a, b); }
+__AIR_X86_I __m128d _mm_or_pd(__m128d a, __m128d b) { return __builtin_air_vec_or(a, b); }
+__AIR_X86_I __m128d _mm_xor_pd(__m128d a, __m128d b) { return __builtin_air_vec_xor(a, b); }
+__AIR_X86_I __m128d _mm_unpacklo_pd(__m128d a, __m128d b) { return __builtin_air_vec_unpacklo(a, b); }
+__AIR_X86_I __m128d _mm_unpackhi_pd(__m128d a, __m128d b) { return __builtin_air_vec_unpackhi(a, b); }
 __AIR_X86_I int _mm_comieq_sd(__m128d a, __m128d b) { unsigned char r; __asm__("comisd %2,%1; sete %b0; setnp %%al; andb %%al,%b0" : "=q"(r) : "x"(a),"x"(b) : "cc", "rax"); return r; }
 __AIR_X86_I int _mm_comineq_sd(__m128d a, __m128d b) { unsigned char r; __asm__("comisd %2,%1; setne %b0; setp %%al; orb %%al,%b0" : "=q"(r) : "x"(a),"x"(b) : "cc", "rax"); return r; }
 __AIR_X86_I int _mm_comilt_sd(__m128d a, __m128d b) { unsigned char r; __asm__("comisd %1,%2; seta %b0" : "=q"(r) : "x"(a),"x"(b) : "cc"); return r; }
@@ -72,13 +72,13 @@ __AIR_X86_I int _mm_ucomigt_sd(__m128d a, __m128d b) { unsigned char r; __asm__(
 __AIR_X86_I int _mm_ucomige_sd(__m128d a, __m128d b) { unsigned char r; __asm__("ucomisd %2,%1; setae %b0" : "=q"(r) : "x"(a),"x"(b) : "cc"); return r; }
 __AIR_X86_I __m128d _mm_move_sd(__m128d a, __m128d b) { __asm__("movsd %1,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I int _mm_movemask_pd(__m128d a) { int r; __asm__("movmskpd %1,%k0" : "=r"(r) : "x"(a)); return r; }
-__AIR_X86_I __m128d _mm_load_pd(double const* p) { __m128d a; __asm__("movapd (%1),%0" : "=x"(a): "r"(p) : "memory"); return a; }
-__AIR_X86_I __m128d _mm_loadu_pd(double const* p) { __m128d a; __asm__("movupd (%1),%0" : "=x"(a): "r"(p) : "memory"); return a; }
+__AIR_X86_I __m128d _mm_load_pd(double const* p) { return __builtin_air_vec_load(1, 16, p); }
+__AIR_X86_I __m128d _mm_loadu_pd(double const* p) { return __builtin_air_vec_load(0, 16, p); }
 __AIR_X86_I __m128d _mm_load1_pd(double const* p) { return _mm_set1_pd(*p); }
 #define _mm_load_pd1 _mm_load1_pd
 __AIR_X86_I __m128d _mm_load_sd(double const* p) { __m128d a; __asm__("movsd (%1),%0" : "=x"(a): "r"(p) : "memory"); return a; }
-__AIR_X86_I void _mm_store_pd(double* p, __m128d a) { __asm__ __volatile__("movapd %1,(%0)" :: "r"(p), "x"(a) : "memory"); }
-__AIR_X86_I void _mm_storeu_pd(double* p, __m128d a) { __asm__ __volatile__("movupd %1,(%0)" :: "r"(p), "x"(a) : "memory"); }
+__AIR_X86_I void _mm_store_pd(double* p, __m128d a) { __builtin_air_vec_store(1, p, a); }
+__AIR_X86_I void _mm_storeu_pd(double* p, __m128d a) { __builtin_air_vec_store(0, p, a); }
 __AIR_X86_I void _mm_stream_pd(double* p, __m128d a) { __asm__ __volatile__("movntpd %1,(%0)" :: "r"(p), "x"(a) : "memory"); }
 __AIR_X86_I void _mm_store_sd(double* p, __m128d a) { __asm__ __volatile__("movsd %1,(%0)" :: "r"(p), "x"(a) : "memory"); }
 __AIR_X86_I void _mm_store1_pd(double* p, __m128d a) { _mm_store_pd(p,_mm_set1_pd(a[0])); }

@@ -122,6 +122,12 @@ static void cir_callee_effects_build(const CirModule *m, CirCalleeEffects *out) 
         case CIR_ATOMIC_OP: case CIR_STACK_SAVE: case CIR_STACK_RESTORE:
           ok = false;
           break;
+        case CIR_VECTOR_MEM:
+          if (i->b) ok = false;
+          break;
+        case CIR_VECTOR_MOVNTDQ:
+          ok = false;
+          break;
         case CIR_STORE:
         case CIR_COPY:
           if (!i->a || i->a >= fn->next_id || !loc_ptr[i->a]) ok = false;

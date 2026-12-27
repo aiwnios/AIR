@@ -720,6 +720,30 @@ static CV cexpr(CL *c,const Expr *e){
   case X_VECTOR_MOVNTDQ:
     a=cexpr(c,e->a);b=cexpr(c,e->b);
     ci(c,(CirInst){.op=CIR_VECTOR_MOVNTDQ,.a=a,.b=b,.loc=l});return 0;
+  case X_VECTOR_LANE:
+    a=cexpr(c,e->a);b=e->b?cexpr(c,e->b):0;
+    return ci(c,(CirInst){.op=CIR_VECTOR_LANE,.type=cir_type(t),.a=a,.b=b,
+                          .imm=e->integer&0xffu,
+                          .hi=(uint64_t)t->base->size|(e->integer&~UINT64_C(0xff)),.loc=l});
+  case X_VECTOR_BLENDV:{
+    a=cexpr(c,e->a);b=cexpr(c,e->b);p=cexpr(c,e->c);
+    CirCall *bc=cir_call_alloc(1,0,true);
+    bc->args[0]=p;bc->arg_types[0]=cir_type(e->c->type);
+    return ci(c,(CirInst){.op=CIR_VECTOR_BLENDV,.type=cir_type(t),
+                          .subop=(uint8_t)t->base->size,.a=a,.b=b,.call=bc,.loc=l});
+  }
+  case X_VECTOR_SPLAT:
+    a=cexpr(c,e->a);
+    return ci(c,(CirInst){.op=CIR_VECTOR_SPLAT,.type=cir_type(t),.a=a,
+                          .imm=e->integer,.loc=l});
+  case X_VECTOR_LOAD:
+    a=cexpr(c,e->a);
+    return ci(c,(CirInst){.op=CIR_VECTOR_MEM,.type=cir_type(t),.a=a,
+                          .imm=e->integer,.loc=l});
+  case X_VECTOR_STORE:
+    a=cexpr(c,e->a);b=cexpr(c,e->b);
+    ci(c,(CirInst){.op=CIR_VECTOR_MEM,.a=a,.b=b,.imm=e->integer,
+                   .hi=e->b->type->size,.loc=l});return 0;
   case X_VECTOR_CMP:case X_VECTOR_MOVEMASK:case X_VECTOR_SHR_BYTES:case X_VECTOR_BITWISE:
     a=cexpr(c,e->a);b=e->b?cexpr(c,e->b):0;
     return ci(c,(CirInst){

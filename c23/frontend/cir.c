@@ -2,6 +2,7 @@
 #include "air/scalar_storage.h"
 #include "air/llvm_emit.h"
 #include "air/small_copy.h"
+#include "air/simd.h"
 #include "air/x64_bmi.h"
 #include <limits.h>
 #include <stdlib.h>
@@ -478,12 +479,13 @@ static const char *const cir_op_names[]={
     "add","sub","mul","div","mod","shl","shr","and","or","xor","neg","bnot",
     "eq","ne","lt","le","gt","ge","ptradd","call","jump","branch","return","unreachable","asm","bit_intrinsic","va_start","va_copy","va_end","va_arg",
     "stack_save","stack_restore","vla_alloc","atomic","tls_addr","overflow","label_mark","label_addr","indirect_jump","frame_address","return_address","alloca","switch",
-    "vector_cmp","vector_movemask","vector_shr_bytes","x64_crc32","gnu_setjmp","gnu_longjmp","vector_bitwise","x64_bmi","vector_movntdq","x64_pause","source_unreachable","prefetch"};
+    "vector_cmp","vector_movemask","vector_shr_bytes","x64_crc32","gnu_setjmp","gnu_longjmp","vector_bitwise","x64_bmi","vector_movntdq","x64_pause","source_unreachable","prefetch",
+    "vector_lane","vector_splat","vector_mem","vector_blendv"};
 
 /* CIR has dense, stable opcode IDs. Retain the entire accepted range without
    fetching an unrelated diagnostic string for every verified instruction. */
 enum { CIR_OP_NAMES = sizeof cir_op_names / sizeof *cir_op_names };
-_Static_assert(CIR_OP_NAMES == CIR_PREFETCH + 1, "CIR opcode names lost wire order");
+_Static_assert(CIR_OP_NAMES == CIR_VECTOR_BLENDV + 1, "CIR opcode names lost wire order");
 static bool cir_op_known(CirOp op) {
   return (unsigned)op < CIR_OP_NAMES;
 }
@@ -566,6 +568,32 @@ void cir_verify_function(const CirFn *f) {
       if(i->op==CIR_VECTOR_MOVNTDQ&&
          (!i->a||!i->b||i->type.kind!=CIR_VOID||i->imm||i->hi))
         fe_error(i->loc,"CIR: malformed native non-temporal vector store");
+      if(i->op==CIR_VECTOR_LANE){
+        bool unary=i->imm==AIR_LANE_FSQRT;
+        if(!i->id||!i->a||!!i->b==unary||i->type.kind!=CIR_AGG||
+           (i->type.size!=16&&i->type.size!=32)||
+           !air_simd_lane_rr_valid((unsigned)i->imm,i->type.size,i->hi,i->type.size))
+          fe_error(i->loc,"CIR: malformed native register-SSA vector lane op");
+      }
+      if(i->op==CIR_VECTOR_SPLAT){
+        if(!i->id||!i->a||i->b||i->hi||i->type.kind!=CIR_AGG||
+           (i->type.size!=16&&i->type.size!=32)||
+           (i->imm!=1&&i->imm!=2&&i->imm!=4&&i->imm!=8))
+          fe_error(i->loc,"CIR: malformed native vector splat op");
+      }
+      if(i->op==CIR_VECTOR_MEM){
+        bool load=i->id!=0;
+        if(!i->a||i->imm>1||
+           (load?(i->b||i->hi||i->type.kind!=CIR_AGG||(i->type.size!=16&&i->type.size!=32)):
+                 (!i->b||i->type.kind!=CIR_VOID||(i->hi!=16&&i->hi!=32))))
+          fe_error(i->loc,"CIR: malformed native vector memory op");
+      }
+      if(i->op==CIR_VECTOR_BLENDV){
+        if(!i->id||!i->a||!i->b||!i->call||i->call->nargs!=1||!i->call->args[0]||
+           i->type.kind!=CIR_AGG||i->type.size!=32||(i->subop!=4&&i->subop!=8))
+          fe_error(i->loc,"CIR: malformed native vector blendv op");
+        check_value(f,i->call->args[0],i);
+      }
       if(i->op==CIR_X64_CRC32&&(!(f->x64_isa&FE_X64_CRC32)||!i->a||!i->b||i->type.kind!=CIR_INT||
           !(i->type.flags&CIR_UNSIGNED)||i->type.bits!=(i->imm==8?64:32)||
           (i->imm!=1&&i->imm!=2&&i->imm!=4&&i->imm!=8)))
