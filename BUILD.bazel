@@ -218,7 +218,7 @@ cc_library(
         "tools/assemblair/x64_vex_forms.c",
     ],
     includes = ["tools/assemblair"],
-    deps = [":air_codegen", ":headers"],
+    deps = [":headers"],
 )
 
 cc_binary(
