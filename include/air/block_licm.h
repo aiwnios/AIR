@@ -1,7 +1,7 @@
 /* Small, speculative LICM for AIR's block-local SSA. Keep cross-block
  * results in a compiler-owned virtual slot, not a foreign SSA value. */
 #pragma once
-#include "block_flow.h"
+#include "block_ssa.h" /* certified indirect dispatch CFG admission */
 #include "air_aa.h"
 
 enum { AIR_LICM_VALUES = 512, AIR_LICM_NODES = 12, AIR_LICM_SLOTS = 24 };
