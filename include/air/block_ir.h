@@ -352,7 +352,7 @@ static int air_operand(unsigned lo, unsigned use, unsigned id) {
 /* Whether a value record defines an SSA result an operand may name.
  * Effect-only records (NOP, VSET, STORE, VA_COPY/VA_END, PREFETCH) define nothing.
  * This is the same
- * contract the scalar interpreters, JVM and AIRBC enforce on operands and
+ * contract the scalar interpreters and AIRBC enforce on operands and
  * block results; the validator must not admit IR they reject. */
 static inline int air_value_has_result(const AirValue *v) {
   return v->op != AIR_NOP && v->op != AIR_VSET && v->op != AIR_STORE &&
@@ -428,20 +428,14 @@ static int air_sysv_ret_valid(unsigned abi, int floating) {
   return abi<=15 && (abi&3) && (abi&3)!=3 && (abi>>2)!=3;
 }
 
-/* Reserved short_data_idx values for frontend-private pseudo calls carried in
- * JVM HCRT image IR (begin/end/require variadic argv packing). The image's JVM
- * class emitter consumes them before any native backend sees the function;
- * native air_valid()/air_compile() still rejects them. Anything below this
- * range is uninitialized heap garbage. */
-enum { AIR_SHORT_NONE = -1, AIR_SHORT_PSEUDO_MIN = -3 };
+/* Sentinel short_data_idx value used by non-short call descriptors. */
+enum { AIR_SHORT_NONE = -1 };
 
 /* Intrinsic field domains of one AirCall descriptor. Context checks such as
  * argument spans and operand indices stay in air_valid(). This is the
  * fail-loud boundary for a calls array grown with realloc: a flag byte that
- * was never written is heap garbage, not a request.
- * `image` admits the reserved negative pseudo-call indices used only by the
- * JVM HCRT image producer; normal validation stays strict. */
-static int air_call_descriptor_valid_ex(const AirCall *c, int image) {
+ * was never written is heap garbage, not a request. */
+static int air_call_descriptor_valid(const AirCall *c) {
   if (!c) return 0;
   if (c->ret_f64 > 1 || c->is_vararg > 1 || c->is_short > 2 ||
       c->has_vargc_val > 1 || c->frame_read_only > 1 || c->mem_read_only > 1 ||
@@ -455,19 +449,13 @@ static int air_call_descriptor_valid_ex(const AirCall *c, int image) {
   /* The x64 argument-count immediate is encoded in one byte. */
   if (c->vargc_imm < 0 || c->vargc_imm > 255) return 0;
   /* A short call names a data/blob entry; -1 is the "none" spelling used by
-   * non-short producers. JVM image IR reserves -1..-3 for its pseudo calls,
-   * anything below that is garbage. */
-  int min_short = image ? AIR_SHORT_PSEUDO_MIN : 0;
-  if (c->short_data_idx < (c->is_short ? min_short : AIR_SHORT_NONE)) return 0;
+   * non-short producers. */
+  if (c->short_data_idx < (c->is_short ? 0 : AIR_SHORT_NONE)) return 0;
   if (c->tls_gd_data_idx < 0) return 0;
   if (c->x64_tls_gd && (!c->is_short || c->ret_f64 || c->nargs ||
                         c->is_vararg || c->has_vargc_val))
     return 0;
   return 1;
-}
-
-static inline int air_call_descriptor_valid(const AirCall *c) {
-  return air_call_descriptor_valid_ex(c, 0);
 }
 
 /* Intrinsic field domains of one AirRawAsm descriptor. Byte/relocation
@@ -604,7 +592,7 @@ static inline int air_native_mem_mode_valid(const AirFunction *f, unsigned i) {
        (v->a < i && (v->op != AIR_STORE || v->b < i) && air_volatile_mode_valid(f, v)));
 }
 
-static int air_valid_ex(const AirFunction *f, int image) {
+static int air_valid(const AirFunction *f) {
   if (!f || !air_function_descriptor_valid(f)) return 0;
   if (!f->nb || f->nb > AIR_MAX_BLOCKS || f->nv > AIR_MAX_VALUES)
     return 0;
@@ -614,7 +602,7 @@ static int air_valid_ex(const AirFunction *f, int image) {
    * even when no AIR_CALL names the descriptor. */
   for (unsigned j = 0; j < f->ncalls; j++) {
     const AirCall *c = &f->calls[j];
-    if (!air_call_descriptor_valid_ex(c, image) || !air_vec_abi_permitted(f,air_x64_vec_abi_bytes(c->sysv_ret_abi))) return 0;
+    if (!air_call_descriptor_valid(c) || !air_vec_abi_permitted(f,air_x64_vec_abi_bytes(c->sysv_ret_abi))) return 0;
     if (c->arg_start > f->ncall_args ||
         c->nargs > f->ncall_args - c->arg_start ||
         c->vararg_fixed > c->nargs || (!c->is_vararg && c->vararg_fixed))
@@ -1070,17 +1058,6 @@ static int air_valid_ex(const AirFunction *f, int image) {
     end = b->end;
   }
   return end == f->nv;
-}
-
-static inline int air_valid(const AirFunction *f) {
-  return air_valid_ex(f, 0);
-}
-
-/* Validation for JVM image IR only: identical to air_valid() except that
- * short calls using the reserved -1..-3 pseudo-call indices are admitted.
- * Never call this on IR destined for a native backend. */
-static inline int air_valid_jvm_image(const AirFunction *f) {
-  return air_valid_ex(f, 1);
 }
 
 /*@ logic integer air_extended_bits(integer op, integer x, integer mask) =

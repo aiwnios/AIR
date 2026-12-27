@@ -1,6 +1,6 @@
 /* air_valid must reject effect-only values as operands and block results.
  *
- * NOP, VSET and STORE define no SSA result. The scalar interpreters, JVM and
+ * NOP, VSET and STORE define no SSA result. The scalar interpreters and
  * AIRBC already reject them in operand position; the shared validator and
  * the text front end used to accept them, after which x64 emitted reads of a
  * register the value never defined (e.g. `ret` of a NOP returned an arbitrary

@@ -5,7 +5,7 @@
  *
  * Profiles 1–3 intentionally restrict execution to bounded pure scalar IR or
  * direct-call bundles without host interaction. Profile 4 lifts those limits
- * into a portable, JVM-like execution engine that runs in pure C11 everywhere
+ * into a portable bytecode execution engine that runs in pure C11 everywhere
  * (including WASM/Emscripten) while exposing a tiering hook so native hosts
  * (x86-64, AArch64, RV64, s390x, E2K) can transparently JIT-compile hot
  * functions via the existing AIR backend. */

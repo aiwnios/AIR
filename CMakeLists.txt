@@ -117,7 +117,7 @@ air_add_optimizer_rule_adapter("${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(air_headers INTERFACE "$<BUILD_INTERFACE:air_optimizer_rule_adapter>")
 
 # The extracted standalone tree has no Aiwnios HCRT runtime adapters.
-add_library(air STATIC src/abi_profile.c src/air.c src/slp.c src/cpu.c src/bc_vm.c src/cir.c src/bytecode.c src/bytecode_bundle.c src/bytecode_run.c src/interpret.c src/interpret_bundle.c src/posit.c src/posit_math.c src/pgo.c src/sched.c src/tier.c src/x64_sysv.c src/x64_win64.c src/x64_opcode_rows.c src/risc.c src/s390x.c src/text.c src/wasm.c src/jvm.c src/llvm_emit.c src/function_layout.c)
+add_library(air STATIC src/abi_profile.c src/air.c src/slp.c src/cpu.c src/bc_vm.c src/cir.c src/bytecode.c src/bytecode_bundle.c src/bytecode_run.c src/interpret.c src/interpret_bundle.c src/posit.c src/posit_math.c src/pgo.c src/sched.c src/tier.c src/x64_sysv.c src/x64_win64.c src/x64_opcode_rows.c src/risc.c src/s390x.c src/text.c src/wasm.c src/llvm_emit.c src/function_layout.c)
 # Independently selectable and disabled until native/corpus validation.
 # Only this backend's shared optimizer is affected, not RISC or cheap JIT.
 option(AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST "x64 AOT: prove direct repeated tests over backward-layout edges" OFF)
@@ -182,8 +182,6 @@ write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/AIRConfigVersion.c
   VERSION "${PROJECT_VERSION}" COMPATIBILITY ExactVersion)
 install(TARGETS air air_headers EXPORT AIRTargets ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(DIRECTORY include/air DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
-install(DIRECTORY runtime/java/air DESTINATION "${CMAKE_INSTALL_DATADIR}/air/jvm")
-install(DIRECTORY runtime/java22/air DESTINATION "${CMAKE_INSTALL_DATADIR}/air/jvm-java22")
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/air")
 install(EXPORT AIRTargets NAMESPACE AIR:: DESTINATION "${AIR_CMAKE_DIR}")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/AIRConfig.cmake"
@@ -1906,91 +1904,6 @@ if(AIR_BUILD_TESTS)
 
   if(AIR_BUILD_TOOLS)
     find_package(Python3 COMPONENTS Interpreter QUIET)
-    find_program(AIR_JAVA java)
-    find_program(AIR_JAVAC javac)
-    find_program(AIR_JAVAP javap)
-    if(Python3_Interpreter_FOUND AND AIR_JAVA AND AIR_JAVAC AND AIR_JAVAP AND NOT CMAKE_CROSSCOMPILING)
-      add_test(NAME air_jvm COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm.py" "$<TARGET_FILE:airc>"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}" --javap "${AIR_JAVAP}")
-      add_executable(air_emit_jvm_module tests/emit_jvm_module.c)
-      target_link_libraries(air_emit_jvm_module PRIVATE AIR::air)
-      add_test(NAME air_jvm_module COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_module.py" "$<TARGET_FILE:air_emit_jvm_module>"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}" --javap "${AIR_JAVAP}")
-      add_executable(air_emit_jvm_exceptions tests/emit_jvm_exceptions.c)
-      target_link_libraries(air_emit_jvm_exceptions PRIVATE AIR::air)
-      add_test(NAME air_jvm_exceptions COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_exceptions.py" "$<TARGET_FILE:air_emit_jvm_exceptions>"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
-      add_executable(air_emit_jvm_managed_module tests/emit_jvm_managed_module.c)
-      target_link_libraries(air_emit_jvm_managed_module PRIVATE AIR::air)
-      add_test(NAME air_jvm_managed_module COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_managed_module.py" "$<TARGET_FILE:air_emit_jvm_managed_module>"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java22/air/runtime/NativeCalls.java"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}" --javap "${AIR_JAVAP}" --cc "${CMAKE_C_COMPILER}")
-      set_tests_properties(air_jvm_managed_module PROPERTIES SKIP_RETURN_CODE 77)
-      add_executable(air_emit_jvm_initializers tests/emit_jvm_initializers.c)
-      target_link_libraries(air_emit_jvm_initializers PRIVATE AIR::air)
-      add_test(NAME air_jvm_initializers COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_initializers.py" "$<TARGET_FILE:air_emit_jvm_initializers>"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
-      add_executable(air_emit_jvm_packed_args tests/emit_jvm_packed_args.c)
-      target_link_libraries(air_emit_jvm_packed_args PRIVATE AIR::air)
-      add_test(NAME air_jvm_packed_args COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_packed_args.py" "$<TARGET_FILE:air_emit_jvm_packed_args>"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
-      add_executable(air_emit_jvm_imports tests/emit_jvm_imports.c)
-      target_link_libraries(air_emit_jvm_imports PRIVATE AIR::air)
-      add_test(NAME air_jvm_imports COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_imports.py" "$<TARGET_FILE:air_emit_jvm_imports>"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}" --javap "${AIR_JAVAP}")
-      add_executable(air_emit_jvm_address_providers tests/emit_jvm_address_providers.c)
-      target_link_libraries(air_emit_jvm_address_providers PRIVATE AIR::air)
-      add_test(NAME air_jvm_address_providers COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_address_providers.py" "$<TARGET_FILE:air_emit_jvm_address_providers>"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/StaticData.java"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}" --javap "${AIR_JAVAP}")
-      add_executable(air_emit_jvm_blobs tests/emit_jvm_blobs.c)
-      target_link_libraries(air_emit_jvm_blobs PRIVATE AIR::air)
-      add_test(NAME air_jvm_blobs COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_blobs.py" "$<TARGET_FILE:air_emit_jvm_blobs>"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/StaticData.java"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/ModuleBlobs.java"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
-    endif()
-    if(Python3_Interpreter_FOUND AND AIR_JAVA AND AIR_JAVAC AND NOT CMAKE_CROSSCOMPILING)
-      add_test(NAME air_jvm_word_class COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_word_class.py"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
-      set_tests_properties(air_jvm_word_class PROPERTIES SKIP_RETURN_CODE 77)
-      add_test(NAME air_jvm_unsafe COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_unsafe.py" "$<TARGET_FILE:airc>"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
-      add_test(NAME air_jvm_context COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_context.py" "$<TARGET_FILE:airc>"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/TaskContext.java"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
-      add_test(NAME air_jvm_static_data COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_static_data.py" "$<TARGET_FILE:airc>"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/StaticData.java"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
-      add_test(NAME air_jvm_frame COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_frame.py" "$<TARGET_FILE:airc>"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
-      add_test(NAME air_jvm_bitop COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_bitop.py" "$<TARGET_FILE:airc>"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"
-        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
-      add_test(NAME air_jvm_native_calls COMMAND ${CMAKE_COMMAND} -E env
-        "CC=${CMAKE_C_COMPILER}" "JAVAC=${AIR_JAVAC}" "JAVA=${AIR_JAVA}"
-        sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_native_calls.sh" "$<TARGET_FILE:airc>")
-    endif()
     find_program(AIR_NODE node)
     if(AIR_NODE)
       foreach(target IN ITEMS wasm32 wasm64)

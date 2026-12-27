@@ -73,7 +73,7 @@ static inline int air_aa_ranges_overlap(AirFrameRange a, AirFrameRange b) {
 
 /* The caller spills register results into its own frame even if the
  * callee is read-only and no frame pointer escapes. Use the same padded
- * home as air_valid_ex, including both COMPLEX_X87 lanes. */
+ * home as air_valid, including both COMPLEX_X87 lanes. */
 static inline int aa_call_writes_home(const AirCall *call, AirFrameRange access) {
   if (!call) return 1;
   if (!call->sysv_ret_abi) return 0;

@@ -94,7 +94,6 @@ run_air_tier_pgo_mc() {
     "$AIR_ROOT/src/risc.c"
     "$AIR_ROOT/src/s390x.c"
     "$AIR_ROOT/src/wasm.c"
-    "$AIR_ROOT/src/jvm.c"
   )
   local san_cflags=("$san_flag")
   if [[ "$san_flag" == *undefined* ]] &&

@@ -4,7 +4,7 @@
  *    Converts direct self-tail-calls into a preheader + loop backedge that
  *    updates parameter virtual variables (`AirVar`), giving guaranteed O(1)
  *    stack space on EVERY backend (x86-64 SysV/Win64, AArch64, RISC-V 64,
- *    s390x, E2K, WebAssembly, JVM) without ABI or callee-saved pitfalls.
+ *    s390x, E2K, WebAssembly) without ABI or callee-saved pitfalls.
  *
  * 2. Sibling / Mutual Tail-Call Marking (`air_mark_sibling_tail_calls`):
  *    Marks tail-position non-self calls (`AirCall.is_sibling_tail = 1`) when

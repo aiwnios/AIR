@@ -169,7 +169,6 @@ with tempfile.TemporaryDirectory(prefix=f"air-3.1-{target}-") as tmp:
             run(airc,"check",src,diagnostic="requires explicit 'air 3.1'")
     src.write_text("air 3.1\n"+plain)
     run(airc,"emit","wasm64",src,raw,diagnostic="volatile")
-    run(airc,"emit","jvm-unsafe",src,wd/"Probe.class",diagnostic="unsupported AIR memory mode")
     body = wd/"code.s"
     body.write_text("\n".join(assembly)+"\n")
     wrapper = wd/"wrapper.c"

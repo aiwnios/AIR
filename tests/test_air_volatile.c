@@ -3,7 +3,6 @@
 #include "air/air.h"
 #include "air/block_inline.h"
 #include "air/bytecode.h"
-#include "air/jvm.h"
 #include "air/text.h"
 #include <assert.h>
 #include <stdio.h>
@@ -75,8 +74,6 @@ static void rejected_boundaries(void) {
   assert(!air_compile_wasm_jit_runtime(&f,&mc,NULL,&err,&poll) && !mc.bytes &&
          err.line==17 && strstr(err.message,"memory mode"));
 #endif
-  assert(!air_compile_jvm(&f,"VolatileTest","value",&mc,&err) && !mc.bytes &&
-         err.line==17 && strstr(err.message,"memory mode"));
   assert(air_bytecode_encode_memory(&f,16,&bytes,NULL)==AIR_BYTECODE_UNSUPPORTED && !bytes.bytes);
   const char *text="air 3\nfn f u64\nblock 0\n"
     "0 = imm u64 0 0 0 0 1\n1 = load u64 0 0 0 65 0\nret 1\n";

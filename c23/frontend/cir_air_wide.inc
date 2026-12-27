@@ -202,13 +202,6 @@ static bool wlower(Fn *s,const CirInst *i,unsigned *result){
   CirType t=i->type,l=i->a?s->values[i->a].type:(CirType){0},r=i->b?s->values[i->b].type:(CirType){0};
   if(i->op==CIR_CALL||i->op==CIR_PARAM)return false; /* ABI adapter owns both boundaries */
   if(!awide(t)&&!awide(l)&&!awide(r))return false;
-#if defined(AIWN_JVM_HCRT_PROBE)
-  /* The JVM image has no libatomic binding either; its native atomics stop
-     at the scalar widths the JVM backend implements. */
-  if(i->op==CIR_ATOMIC_OP||
-     ((i->op==CIR_LOAD||i->op==CIR_STORE)&&(t.flags&CIR_ATOMIC)))
-    fe_error(i->loc,"16-byte atomics are not supported by the JVM image");
-#endif
   unsigned a=i->a?get(s,i->a):0,b=i->b?get(s,i->b):0,z=rawimm(s,0);
   WPair x={0},y={0},out={z,z};
   if(awide(l))x=wread(s,a);

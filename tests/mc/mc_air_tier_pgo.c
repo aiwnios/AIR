@@ -2,7 +2,7 @@
  * and thread-safe PGO profile engine (src/pgo.c).
  *
  * Links directly against src/{air,tier,pgo,sched,text,x64_sysv,
- * x64_win64,risc,s390x,wasm,jvm}.c and verifies under ASan+UBSan and TSan:
+ * x64_win64,risc,s390x,wasm}.c and verifies under ASan+UBSan and TSan:
  *   1. Multi-arch air_tier_compile + concurrent racing air_tier_promote(1/2)
  *      across x86_64 SysV, x86_64 Win64, AArch64, RV64, and s390x.
  *   2. Live native multi-thread execution hammering T0 -> T1 -> T2 promotion

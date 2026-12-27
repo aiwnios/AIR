@@ -3,7 +3,6 @@
 #include "air/llvm_emit.h"
 #include "air/bc_vm.h"
 #include "air/bytecode.h"
-#include "air/jvm.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,7 +32,6 @@ int main(void){
   assert(!air_compile_detailed(t,&f,&mc,NULL,&ce)&&!mc.bytes);
  }
  assert(!air_compile_wasm_module(&f,1,&mc,NULL,&ce,NULL)&&!mc.bytes);
- assert(!air_compile_jvm_unsafe(&f,"Extended","f",&mc,&ce)&&!mc.bytes);
  AirBytecodeBuffer bc={0};AirBytecodeError be={0};
  assert(air_bytecode_encode(&f,&bc,&be)!=AIR_BYTECODE_OK);air_bytecode_buffer_dispose(&bc);
  AirVmConfig cfg={.mode=AIR_VM_MODE_INTERPRET};AirInterpretStatus ve;
