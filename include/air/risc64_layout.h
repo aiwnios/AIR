@@ -4,6 +4,7 @@
  * 1ae442151fabef32d3ca43604ecb6470d6da9e23. See emitters/LICENSE.mir. */
 #pragma once
 #include "block_cfg.h"
+#include "cfg_wide_liveness.h"
 #include "atomic_rmw.h"
 #include "emitters/risc64.h"
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
@@ -792,55 +793,8 @@ static int risc_promote_vars(RiscLayout *l) {
             }
           }
         }
-        int changed = 1;
-        unsigned iter = 0;
-        while (changed && iter++ < f->nb + 8u) {
-          changed = 0;
-          for (unsigned kr = f->nb; kr > 0; kr--) {
-            unsigned k = kr - 1u;
-            const AirBlock *b = &f->block[k];
-            uint64_t out_tmp[4] = {0, 0, 0, 0};
-            if (b->exit == AIR_NEXT) {
-              if (k + 1u < f->nb) {
-                const uint64_t *si = live_in + (size_t)(k + 1u) * nw;
-                for (unsigned wi = 0; wi < nw; wi++) out_tmp[wi] |= si[wi];
-              }
-            } else if (b->exit == AIR_JMP || b->exit == AIR_JNZ) {
-              if (b->target < f->nb) {
-                const uint64_t *si = live_in + (size_t)b->target * nw;
-                for (unsigned wi = 0; wi < nw; wi++) out_tmp[wi] |= si[wi];
-              }
-              if (b->exit == AIR_JNZ && k + 1u < f->nb) {
-                const uint64_t *si = live_in + (size_t)(k + 1u) * nw;
-                for (unsigned wi = 0; wi < nw; wi++) out_tmp[wi] |= si[wi];
-              }
-            } else if (b->exit == AIR_SWITCH && f->switches &&
-                       b->target < f->nswitches) {
-              const AirSwitch *sw = &f->switches[b->target];
-              if (sw->default_block < f->nb) {
-                const uint64_t *si = live_in + (size_t)sw->default_block * nw;
-                for (unsigned wi = 0; wi < nw; wi++) out_tmp[wi] |= si[wi];
-              }
-              for (unsigned ci = 0; ci < sw->count; ci++) {
-                unsigned tgt = f->switch_cases[sw->start + ci].block;
-                if (tgt < f->nb) {
-                  const uint64_t *si = live_in + (size_t)tgt * nw;
-                  for (unsigned wi = 0; wi < nw; wi++) out_tmp[wi] |= si[wi];
-                }
-              }
-            }
-            uint64_t *lo = live_out + (size_t)k * nw;
-            uint64_t *li = live_in + (size_t)k * nw;
-            const uint64_t *gk = gen + (size_t)k * nw;
-            const uint64_t *kk = kill + (size_t)k * nw;
-            for (unsigned wi = 0; wi < nw; wi++) {
-              uint64_t nin = gk[wi] | (out_tmp[wi] & ~kk[wi]);
-              if (lo[wi] != out_tmp[wi] || li[wi] != nin) changed = 1;
-              lo[wi] = out_tmp[wi];
-              li[wi] = nin;
-            }
-          }
-        }
+        int changed = !air_cfg_wide_slot_live(f, nw, f->nb + 8u,
+                                               gen, kill, live_in, live_out);
         if (l->cross && changed) {
           free(gen); free(kill); free(live_in); free(live_out); free(interf);
           goto graph_failed;

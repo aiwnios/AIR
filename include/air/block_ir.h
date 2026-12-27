@@ -2064,6 +2064,31 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
   if (out_v && out_v != out_buf) free(out_v);
 }
 
+/* Relocate references in one moved block range, including the out-of-line
+ * call operands. Only references into [old_lo, old_hi) move; short-call
+ * symbols and operands outside the range retain their representation. */
+static inline AirValue air_relocate_block_value(AirFunction *f, AirValue mv,
+                                                  unsigned old_lo, unsigned old_hi,
+                                                  unsigned new_lo) {
+  if (mv.op == AIR_CALL && f->calls && mv.aux >= 0 && (unsigned)mv.aux < f->ncalls) {
+    AirCall *c = &f->calls[(unsigned)mv.aux];
+    if (!c->is_short && mv.a >= old_lo && mv.a < old_hi)
+      mv.a = new_lo + (mv.a - old_lo);
+    if (c->has_vargc_val && c->vargc_val >= old_lo && c->vargc_val < old_hi)
+      c->vargc_val = new_lo + (c->vargc_val - old_lo);
+    for (unsigned ci = 0; ci < c->nargs; ci++) {
+      unsigned *av = &f->call_args[c->arg_start + ci].val;
+      if (*av >= old_lo && *av < old_hi) *av = new_lo + (*av - old_lo);
+    }
+  } else {
+    int ar = air_arity(mv.op);
+    if (ar >= 1 && mv.a >= old_lo && mv.a < old_hi) mv.a = new_lo + (mv.a - old_lo);
+    if (ar >= 2 && mv.b >= old_lo && mv.b < old_hi) mv.b = new_lo + (mv.b - old_lo);
+    if (ar == 3 && mv.c >= old_lo && mv.c < old_hi) mv.c = new_lo + (mv.c - old_lo);
+  }
+  return mv;
+}
+
 /* Merge unconditional single-predecessor block edges (A -> B with pred[B] == 1)
  * into a single basic block, rebuilding f->v contiguously in O(N) while
  * remapping intra-block operands and call arguments.
@@ -2152,22 +2177,7 @@ static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a
       unsigned dk = merge_dst[b];
       for (unsigned j = old_lo; j < old_hi; j++) {
         AirValue mv = f->v[j];
-        if (mv.op == AIR_CALL && f->calls && mv.aux >= 0 && (unsigned)mv.aux < f->ncalls) {
-          AirCall *c = &f->calls[(unsigned)mv.aux];
-          if (!c->is_short && mv.a >= old_lo && mv.a < old_hi)
-            mv.a = new_lo + (mv.a - old_lo);
-          if (c->has_vargc_val && c->vargc_val >= old_lo && c->vargc_val < old_hi)
-            c->vargc_val = new_lo + (c->vargc_val - old_lo);
-          for (unsigned ci = 0; ci < c->nargs; ci++) {
-            unsigned *av = &f->call_args[c->arg_start + ci].val;
-            if (*av >= old_lo && *av < old_hi) *av = new_lo + (*av - old_lo);
-          }
-        } else {
-          int ar = air_arity(mv.op);
-          if (ar >= 1 && mv.a >= old_lo && mv.a < old_hi) mv.a = new_lo + (mv.a - old_lo);
-          if (ar >= 2 && mv.b >= old_lo && mv.b < old_hi) mv.b = new_lo + (mv.b - old_lo);
-          if (ar == 3 && mv.c >= old_lo && mv.c < old_hi) mv.c = new_lo + (mv.c - old_lo);
-        }
+        mv = air_relocate_block_value(f, mv, old_lo, old_hi, new_lo);
         if (dk == UINT32_MAX) {
           unsigned lv = a->last[j];
           out_last[cur] = lv ? (new_lo + (lv - old_lo)) : 0;
@@ -2187,22 +2197,7 @@ static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a
         unsigned dst_new_lo = cur;
         for (unsigned j = dst_lo; j < dst_hi; j++) {
           AirValue mv = f->v[j];
-          if (mv.op == AIR_CALL && f->calls && mv.aux >= 0 && (unsigned)mv.aux < f->ncalls) {
-            AirCall *c = &f->calls[(unsigned)mv.aux];
-            if (!c->is_short && mv.a >= dst_lo && mv.a < dst_hi)
-              mv.a = dst_new_lo + (mv.a - dst_lo);
-            if (c->has_vargc_val && c->vargc_val >= dst_lo && c->vargc_val < dst_hi)
-              c->vargc_val = dst_new_lo + (c->vargc_val - dst_lo);
-            for (unsigned ci = 0; ci < c->nargs; ci++) {
-              unsigned *av = &f->call_args[c->arg_start + ci].val;
-              if (*av >= dst_lo && *av < dst_hi) *av = dst_new_lo + (*av - dst_lo);
-            }
-          } else {
-            int ar = air_arity(mv.op);
-            if (ar >= 1 && mv.a >= dst_lo && mv.a < dst_hi) mv.a = dst_new_lo + (mv.a - dst_lo);
-            if (ar >= 2 && mv.b >= dst_lo && mv.b < dst_hi) mv.b = dst_new_lo + (mv.b - dst_lo);
-            if (ar == 3 && mv.c >= dst_lo && mv.c < dst_hi) mv.c = dst_new_lo + (mv.c - dst_lo);
-          }
+          mv = air_relocate_block_value(f, mv, dst_lo, dst_hi, dst_new_lo);
           out_v[cur++] = mv;
         }
         blk->start = new_lo;

@@ -2234,6 +2234,29 @@ static inline int air_lid_fallthrough(const AirLoopIdiom *p, unsigned from, unsi
   return k == to;
 }
 
+/* All committing idioms retire the same proved-dead members. Preserve
+ * the original block IDs of surviving code and truncate only trailing dead
+ * ranges; callers still prove each individual intrinsic before editing. */
+static inline void air_lid_retire_dead_blocks(AirFunction *f,
+                                               const AirLoopIdiom *p) {
+  for (unsigned k = 0; k < f->nb; k++) {
+    if (!air_lid_dead(p, k)) continue;
+    AirBlock *b = &f->block[k];
+    for (unsigned i = b->start; i < b->end; i++)
+      air_make_nop(&f->v[i]);
+  }
+  while (f->nb > 1 && air_lid_dead(p, f->nb - 1)) {
+    f->nb--;
+    f->nv = f->block[f->nb].start;
+  }
+  for (unsigned k = 0; k + 1 < f->nb; k++) {
+    if (!air_lid_dead(p, k)) continue;
+    f->block[k].exit = AIR_NEXT;
+    f->block[k].target = 0;
+    f->block[k].result = 0;
+  }
+}
+
 /* The body becomes one memcmp, the mismatch exit dies, and the success exit
    returns `memcmp(...) == 0`. The counter slot carries that one value because
    it is proven dead on both exits. */
@@ -2247,22 +2270,7 @@ static inline int air_lid_commit_compare(AirFunction *f, const AirLoopIdiom *p) 
     return 0;
   if (f->block[p->success].end <= f->block[p->success].start) return 0;
 
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!air_lid_dead(p, k)) continue;
-    AirBlock *b = &f->block[k];
-    for (unsigned i = b->start; i < b->end; i++)
-      f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
-  }
-  while (f->nb > 1 && air_lid_dead(p, f->nb - 1)) {
-    f->nb--;
-    f->nv = f->block[f->nb].start;
-  }
-  for (unsigned k = 0; k + 1 < f->nb; k++) {
-    if (!air_lid_dead(p, k)) continue;
-    f->block[k].exit = AIR_NEXT;
-    f->block[k].target = 0;
-    f->block[k].result = 0;
-  }
+  air_lid_retire_dead_blocks(f, p);
 
   unsigned at = body->start;
   f->v[at] = (AirValue){.op = AIR_VGET, .type = f->vars[p->dst_slot].type,
@@ -2278,7 +2286,7 @@ static inline int air_lid_commit_compare(AirFunction *f, const AirLoopIdiom *p) 
   f->v[at + 6] = (AirValue){.op = AIR_VSET, .type = f->vars[p->index_slot].type,
                             .a = at + 5, .imm = p->index_slot};
   for (unsigned i = at + 7; i < body->end; i++)
-    f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+    air_make_nop(&f->v[i]);
 
   AirBlock *pre = &f->block[p->preheader];
   pre->exit = p->preheader + 1 == p->body ? AIR_NEXT : AIR_JMP;
@@ -2297,7 +2305,7 @@ static inline int air_lid_commit_compare(AirFunction *f, const AirLoopIdiom *p) 
                                .type = f->vars[p->index_slot].type,
                                .imm = p->index_slot};
   for (unsigned i = sb->start + 1; i < sb->end; i++)
-    f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+    air_make_nop(&f->v[i]);
   sb->exit = AIR_RET;
   sb->target = 0;
   sb->result = sb->start;
@@ -2316,22 +2324,7 @@ static inline int air_lid_commit_search_result(AirFunction *f, const AirLoopIdio
       air_int_width(f->vars[p->count_slot].type) != 64 ||
       air_int_width(f->vars[p->result_slot].type) != 64)
     return 0;
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!air_lid_dead(p, k)) continue;
-    AirBlock *b = &f->block[k];
-    for (unsigned i = b->start; i < b->end; i++)
-      f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
-  }
-  while (f->nb > 1 && air_lid_dead(p, f->nb - 1)) {
-    f->nb--;
-    f->nv = f->block[f->nb].start;
-  }
-  for (unsigned k = 0; k + 1 < f->nb; k++) {
-    if (!air_lid_dead(p, k)) continue;
-    f->block[k].exit = AIR_NEXT;
-    f->block[k].target = 0;
-    f->block[k].result = 0;
-  }
+  air_lid_retire_dead_blocks(f, p);
 
   unsigned at = body->start;
   f->v[at] = (AirValue){.op = AIR_VGET, .type = f->vars[p->dst_slot].type,
@@ -2345,7 +2338,7 @@ static inline int air_lid_commit_search_result(AirFunction *f, const AirLoopIdio
   f->v[at + 4] = (AirValue){.op = AIR_VSET, .type = f->vars[p->result_slot].type,
                             .a = at + 3, .imm = p->result_slot};
   for (unsigned i = at + 5; i < body->end; i++)
-    f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+    air_make_nop(&f->v[i]);
 
   AirBlock *pre = &f->block[p->preheader];
   pre->exit = p->preheader + 1 == p->body ? AIR_NEXT : AIR_JMP;
@@ -2367,22 +2360,7 @@ static inline int air_lid_commit_strlen(AirFunction *f, const AirLoopIdiom *p) {
       air_int_width(f->vars[p->dst_slot].type) != 64 ||
       air_int_width(f->vars[p->index_slot].type) != 64)
     return 0;
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!air_lid_dead(p, k)) continue;
-    AirBlock *b = &f->block[k];
-    for (unsigned i = b->start; i < b->end; i++)
-      f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
-  }
-  while (f->nb > 1 && air_lid_dead(p, f->nb - 1)) {
-    f->nb--;
-    f->nv = f->block[f->nb].start;
-  }
-  for (unsigned k = 0; k + 1 < f->nb; k++) {
-    if (!air_lid_dead(p, k)) continue;
-    f->block[k].exit = AIR_NEXT;
-    f->block[k].target = 0;
-    f->block[k].result = 0;
-  }
+  air_lid_retire_dead_blocks(f, p);
 
   unsigned at = body->start;
   f->v[at] = (AirValue){.op = AIR_VGET, .type = f->vars[p->dst_slot].type,
@@ -2391,7 +2369,7 @@ static inline int air_lid_commit_strlen(AirFunction *f, const AirLoopIdiom *p) {
   f->v[at + 2] = (AirValue){.op = AIR_VSET, .type = f->vars[p->index_slot].type,
                             .a = at + 1, .imm = p->index_slot};
   for (unsigned i = at + 3; i < body->end; i++)
-    f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+    air_make_nop(&f->v[i]);
 
   AirBlock *pre = &f->block[p->preheader];
   pre->exit = p->preheader + 1 == p->body ? AIR_NEXT : AIR_JMP;
@@ -2419,22 +2397,7 @@ static inline int air_lid_commit_search(AirFunction *f, const AirLoopIdiom *p) {
     return 0;
   if (f->block[p->fail].end <= f->block[p->fail].start) return 0;
 
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!air_lid_dead(p, k)) continue;
-    AirBlock *b = &f->block[k];
-    for (unsigned i = b->start; i < b->end; i++)
-      f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
-  }
-  while (f->nb > 1 && air_lid_dead(p, f->nb - 1)) {
-    f->nb--;
-    f->nv = f->block[f->nb].start;
-  }
-  for (unsigned k = 0; k + 1 < f->nb; k++) {
-    if (!air_lid_dead(p, k)) continue;
-    f->block[k].exit = AIR_NEXT;
-    f->block[k].target = 0;
-    f->block[k].result = 0;
-  }
+  air_lid_retire_dead_blocks(f, p);
 
   unsigned at = body->start;
   f->v[at] = (AirValue){.op = AIR_VGET, .type = f->vars[p->dst_slot].type,
@@ -2448,7 +2411,7 @@ static inline int air_lid_commit_search(AirFunction *f, const AirLoopIdiom *p) {
   f->v[at + 4] = (AirValue){.op = AIR_VSET, .type = f->vars[p->index_slot].type,
                             .a = at + 3, .imm = p->index_slot};
   for (unsigned i = at + 5; i < body->end; i++)
-    f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+    air_make_nop(&f->v[i]);
 
   AirBlock *pre = &f->block[p->preheader];
   pre->exit = p->preheader + 1 == p->body ? AIR_NEXT : AIR_JMP;
@@ -2465,7 +2428,7 @@ static inline int air_lid_commit_search(AirFunction *f, const AirLoopIdiom *p) {
                                .type = f->vars[p->index_slot].type,
                                .imm = p->index_slot};
   for (unsigned i = fb->start + 1; i < fb->end; i++)
-    f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+    air_make_nop(&f->v[i]);
   fb->exit = AIR_RET;
   fb->target = 0;
   fb->result = fb->start;
@@ -2481,22 +2444,7 @@ static inline int air_lid_commit_diff(AirFunction *f, const AirLoopIdiom *p) {
       air_int_width(f->vars[p->dst_slot].type) != 64 ||
       air_int_width(f->vars[p->src_slot].type) != 64)
     return 0;
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!air_lid_dead(p, k)) continue;
-    AirBlock *b = &f->block[k];
-    for (unsigned i = b->start; i < b->end; i++)
-      f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
-  }
-  while (f->nb > 1 && air_lid_dead(p, f->nb - 1)) {
-    f->nb--;
-    f->nv = f->block[f->nb].start;
-  }
-  for (unsigned k = 0; k + 1 < f->nb; k++) {
-    if (!air_lid_dead(p, k)) continue;
-    f->block[k].exit = AIR_NEXT;
-    f->block[k].target = 0;
-    f->block[k].result = 0;
-  }
+  air_lid_retire_dead_blocks(f, p);
 
   unsigned at = body->start;
   f->v[at] = (AirValue){.op = AIR_VGET, .type = f->vars[p->dst_slot].type,
@@ -2509,7 +2457,7 @@ static inline int air_lid_commit_diff(AirFunction *f, const AirLoopIdiom *p) {
   f->v[at + 4] = (AirValue){.op = AIR_VSET, .type = AIR_U64,
                             .a = at + 3, .imm = p->result_slot};
   for (unsigned i = at + 5; i < body->end; i++)
-    f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+    air_make_nop(&f->v[i]);
 
   AirBlock *pre = &f->block[p->preheader];
   pre->exit = p->preheader + 1 == p->body ? AIR_NEXT : AIR_JMP;
@@ -2570,14 +2518,14 @@ static inline int air_loop_idiom_commit(AirFunction *f, const AirLoopIdiom *want
                         .type = AIR_U64, .a = at, .b = src, .imm = now.bytes,
                         .aux = (int)now.fill};
   for (unsigned i = op + 1; i < body->end; i++)
-    f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+    air_make_nop(&f->v[i]);
 
   /* Retire every other member. Values become NOP; trailing members are cut. */
   for (unsigned k = 0; k < f->nb; k++) {
     if (!air_lid_dead(&now, k)) continue;
     AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++)
-      f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+      air_make_nop(&f->v[i]);
   }
   while (f->nb > 1 && air_lid_dead(&now, f->nb - 1)) {
     f->nb--;

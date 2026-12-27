@@ -3,6 +3,7 @@
  * keeps a stable home on EVERY edge; sharing does not cause edge moves. */
 #pragma once
 #include "cfg_phi_operands.h"
+#include "cfg_wide_liveness.h"
 #include "x64_region_freq.h"
 
 /* Callers exclude V128 slots, which require two aligned words. */
@@ -172,57 +173,7 @@ static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a) {
       else if (!(dk[vi >> 6] & bit)) uk[vi >> 6] |= bit;
     }
   }
-  if (valid) {
-    int changed = 1;
-    unsigned pass = 0;
-    while (changed && pass++ <= f->nb + 8u) {
-      changed = 0;
-      for (unsigned kr = f->nb; kr > 0; kr--) {
-        unsigned k = kr - 1u;
-        const AirBlock *b = &f->block[k];
-        uint64_t ot[4] = {0, 0, 0, 0};
-        if (b->exit == AIR_NEXT) {
-          if (k + 1u < f->nb) {
-            const uint64_t *si = in + (size_t)(k + 1u) * nw;
-            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
-          }
-        } else if (b->exit == AIR_JMP || b->exit == AIR_JNZ) {
-          if (b->target < f->nb) {
-            const uint64_t *si = in + (size_t)b->target * nw;
-            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
-          }
-          if (b->exit == AIR_JNZ && k + 1u < f->nb) {
-            const uint64_t *si = in + (size_t)(k + 1u) * nw;
-            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
-          }
-        } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
-          const AirSwitch *sw = &f->switches[b->target];
-          if (sw->default_block < f->nb) {
-            const uint64_t *si = in + (size_t)sw->default_block * nw;
-            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
-          }
-          for (unsigned ci = 0; ci < sw->count; ci++) {
-            unsigned tgt = f->switch_cases[sw->start + ci].block;
-            if (tgt < f->nb) {
-              const uint64_t *si = in + (size_t)tgt * nw;
-              for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
-            }
-          }
-        }
-        uint64_t *ok = out + (size_t)k * nw;
-        uint64_t *ik = in + (size_t)k * nw;
-        const uint64_t *uk = use + (size_t)k * nw;
-        const uint64_t *dk = def + (size_t)k * nw;
-        for (unsigned wi = 0; wi < nw; wi++) {
-          uint64_t nin = uk[wi] | (ot[wi] & ~dk[wi]);
-          if (ok[wi] != ot[wi] || ik[wi] != nin) changed = 1;
-          ok[wi] = ot[wi];
-          ik[wi] = nin;
-        }
-      }
-    }
-    if (changed) valid = 0;
-  }
+  if (valid) valid = air_cfg_wide_slot_live(f, nw, f->nb + 9u, use, def, in, out);
 
   unsigned gained = 0;
   if (valid) {
@@ -461,57 +412,7 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
       else if (!(dk[vi >> 6] & bit)) uk[vi >> 6] |= bit;
     }
   }
-  if (valid) {
-    int changed = 1;
-    unsigned pass = 0;
-    while (changed && pass++ <= f->nb + 8u) {
-      changed = 0;
-      for (unsigned kr = f->nb; kr > 0; kr--) {
-        unsigned k = kr - 1u;
-        const AirBlock *b = &f->block[k];
-        uint64_t ot[4] = {0, 0, 0, 0};
-        if (b->exit == AIR_NEXT) {
-          if (k + 1u < f->nb) {
-            const uint64_t *si = in + (size_t)(k + 1u) * nw;
-            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
-          }
-        } else if (b->exit == AIR_JMP || b->exit == AIR_JNZ) {
-          if (b->target < f->nb) {
-            const uint64_t *si = in + (size_t)b->target * nw;
-            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
-          }
-          if (b->exit == AIR_JNZ && k + 1u < f->nb) {
-            const uint64_t *si = in + (size_t)(k + 1u) * nw;
-            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
-          }
-        } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
-          const AirSwitch *sw = &f->switches[b->target];
-          if (sw->default_block < f->nb) {
-            const uint64_t *si = in + (size_t)sw->default_block * nw;
-            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
-          }
-          for (unsigned ci = 0; ci < sw->count; ci++) {
-            unsigned tgt = f->switch_cases[sw->start + ci].block;
-            if (tgt < f->nb) {
-              const uint64_t *si = in + (size_t)tgt * nw;
-              for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
-            }
-          }
-        }
-        uint64_t *ok = out + (size_t)k * nw;
-        uint64_t *ik = in + (size_t)k * nw;
-        const uint64_t *uk = use + (size_t)k * nw;
-        const uint64_t *dk = def + (size_t)k * nw;
-        for (unsigned wi = 0; wi < nw; wi++) {
-          uint64_t nin = uk[wi] | (ot[wi] & ~dk[wi]);
-          if (ok[wi] != ot[wi] || ik[wi] != nin) changed = 1;
-          ok[wi] = ot[wi];
-          ik[wi] = nin;
-        }
-      }
-    }
-    if (changed) valid = 0;
-  }
+  if (valid) valid = air_cfg_wide_slot_live(f, nw, f->nb + 9u, use, def, in, out);
 
   unsigned picked = 0;
   if (valid) {

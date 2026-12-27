@@ -17,6 +17,7 @@
 
 #include "air/air.h"
 #include "air/block_cfg.h"
+#include "air/cfg_wide_liveness.h"
 
 static void switch_fixture(AirValue *v, AirBlock *b, AirSwitch *sw,
                            AirSwitchCase *cases, AirFunction *f) {
@@ -293,7 +294,105 @@ static void execute_return_comparator(void) {
 
 #endif
 
+/* Independent successor-matrix oracle for the shared wide home solver.
+ * Include backwards edges, duplicate switch destinations, fallthroughs and
+ * different generator/kill masks in all four words. */
+static uint64_t wide_rand(uint64_t *state) {
+  *state ^= *state << 13; *state ^= *state >> 7; *state ^= *state << 17;
+  return *state;
+}
+static void wide_live_slot_solver(void) {
+  enum { N = 73, W = 4 };
+  AirBlock b[N]; AirSwitch sw[N]; AirSwitchCase cases[3*N];
+  unsigned char edge[N][N];
+  uint64_t use[N*W], def[N*W], in[N*W], out[N*W], rin[N*W], rout[N*W];
+  uint64_t seed = UINT64_C(0xb4e7559a3e07151d);
+  for (unsigned trial = 0; trial < 64; ++trial) {
+    unsigned nb = trial < 32 ? 7 + trial : N;
+    unsigned nw = 1 + trial % W;
+    memset(edge, 0, sizeof edge);
+    memset(b, 0, sizeof b);
+    unsigned nsw = 0, ncase = 0;
+    for (unsigned k = 0; k < nb; ++k) {
+      unsigned kind = (unsigned)(wide_rand(&seed) % 5);
+      if (kind == 0 && k + 1 < nb) {
+        b[k].exit = AIR_NEXT; edge[k][k+1] = 1;
+      } else if (kind == 1 || (kind == 2 && k + 1 < nb)) {
+        b[k].exit = kind == 1 ? AIR_JMP : AIR_JNZ;
+        b[k].target = (unsigned)(wide_rand(&seed) % nb);
+        edge[k][b[k].target] = 1;
+        if (kind == 2) edge[k][k+1] = 1;
+      } else if (kind == 3) {
+        b[k].exit = AIR_SWITCH; b[k].target = nsw;
+        sw[nsw] = (AirSwitch){.start=ncase,.count=3,.default_block=(unsigned)(wide_rand(&seed)%nb)};
+        edge[k][sw[nsw].default_block] = 1;
+        for (unsigned j = 0; j < 3; ++j) {
+          cases[ncase] = (AirSwitchCase){.key=j,.block=(unsigned)(wide_rand(&seed)%nb)};
+          edge[k][cases[ncase++].block] = 1;
+        }
+        ++nsw;
+      } else b[k].exit = AIR_RET;
+    }
+    AirFunction f = {.block=b,.nb=nb,.switches=sw,.nswitches=nsw,
+                     .switch_cases=cases,.nswitch_cases=ncase};
+    memset(in,0,sizeof in); memset(out,0,sizeof out);
+    memset(rin,0,sizeof rin); memset(rout,0,sizeof rout);
+    for (unsigned j=0;j<nb*nw;++j) {
+      use[j] = wide_rand(&seed) & wide_rand(&seed);
+      def[j] = wide_rand(&seed) & wide_rand(&seed);
+    }
+    int changed = 1;
+    for (unsigned pass=0;changed && pass<=nb+1;++pass) {
+      changed=0;
+      for (unsigned k=0;k<nb;++k) for (unsigned wi=0;wi<nw;++wi) {
+        uint64_t o=0;
+        for (unsigned t=0;t<nb;++t) if(edge[k][t]) o |= rin[t*nw+wi];
+        uint64_t n=use[k*nw+wi] | (o & ~def[k*nw+wi]);
+        changed |= o!=rout[k*nw+wi] || n!=rin[k*nw+wi];
+        rout[k*nw+wi]=o; rin[k*nw+wi]=n;
+      }
+    }
+    assert(!changed);
+    assert(air_cfg_wide_slot_live(&f,nw,nb+9,use,def,in,out));
+    assert(!memcmp(in,rin,nb*nw*sizeof *in));
+    assert(!memcmp(out,rout,nb*nw*sizeof *out));
+  }
+  /* A backwards chain needs multiple reverse sweeps. Retain the old
+   * bounded partial state, rather than silently accepting exhaustion. */
+  AirBlock chain[4]={{.exit=AIR_RET},{.exit=AIR_JMP,.target=0},
+                     {.exit=AIR_JMP,.target=1},{.exit=AIR_JMP,.target=2}};
+  AirFunction f={.block=chain,.nb=4};
+  uint64_t u[4]={1}, d[4]={0}, i[4]={0}, o[4]={0};
+  assert(!air_cfg_wide_slot_live(&f,1,1,u,d,i,o));
+  assert(i[0]==1 && !i[1] && !i[2] && !i[3]);
+  assert(air_cfg_wide_slot_live(&f,1,4,u,d,i,o));
+  assert(i[0]==1 && i[1]==1 && i[2]==1 && i[3]==1);
+  assert(!o[0] && o[1]==1 && o[2]==1 && o[3]==1);
+}
+
+static void relocate_block_operands(void) {
+  AirCallArg args[]={{.val=9},{.val=10},{.val=14},{.val=15}};
+  AirCall calls[]={{.arg_start=0,.nargs=4,.has_vargc_val=1,.vargc_val=12},
+                   {.arg_start=0,.nargs=0,.is_short=1}};
+  AirFunction f={.calls=calls,.ncalls=2,.call_args=args};
+  AirValue v={.op=AIR_CALL,.aux=0,.a=13,.type=AIR_I64};
+  AirValue moved=air_relocate_block_value(&f,v,10,15,20);
+  assert(moved.a==23 && v.a==13 && calls[0].vargc_val==22);
+  assert(args[0].val==9 && args[1].val==20 && args[2].val==24 && args[3].val==15);
+  v=(AirValue){.op=AIR_CALL,.aux=1,.a=11,.type=AIR_I64};
+  moved=air_relocate_block_value(&f,v,10,15,20);
+  assert(moved.a==11); /* short-call symbol is not a value reference */
+  v=(AirValue){.op=AIR_FMA,.a=11,.b=9,.c=14,.type=AIR_F64};
+  moved=air_relocate_block_value(&f,v,10,15,20);
+  assert(moved.a==21 && moved.b==9 && moved.c==24);
+  v=(AirValue){.op=AIR_IMM,.a=11,.imm=12,.type=AIR_I64};
+  moved=air_relocate_block_value(&f,v,10,15,20);
+  assert(moved.a==11 && moved.imm==12);
+}
+
 int main(void) {
+  wide_live_slot_solver();
+  relocate_block_operands();
   thread_switch_fixture();
   thread_budget();
   jmp_chain();

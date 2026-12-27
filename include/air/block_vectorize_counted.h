@@ -3374,6 +3374,51 @@ static int air_vp_build_pair(const AirFunction *f,const AirAaFacts *facts,int ha
   return 1;
 }
 
+/* Lower one conditional arm to temporaries. Collect all roots and their
+ * first writes before lowering expressions so alias and store-order proofs
+ * are unchanged, irrespective of which side of the diamond is present. */
+static int air_vp_lower_if_arm(const AirFunction *f, const AirAaFacts *facts,
+                               int have_aa, AirVpPlan *p, unsigned arm,
+                               unsigned store_w, const unsigned *uncond_bases,
+                               unsigned nuncond, const unsigned *stores,
+                               unsigned nstores, unsigned *bases,
+                               AirVpOpnd *values, int *zero) {
+  AirVpLowerCtx ctx = {
+    .f = f, .facts = facts, .have_aa = have_aa, .p = p,
+    .blk = arm, .blk_start = f->block[arm].start,
+    .in_cond_arm = 1, .nuncond_bases = nuncond
+  };
+  memcpy(ctx.uncond_bases, uncond_bases, nuncond * sizeof(unsigned));
+  for (unsigned j = 0; j < nstores; ++j) {
+    const AirValue *st = &f->v[stores[j]];
+    if (!air_vp_address(f, st->a, p->index, store_w, p, &bases[j])) return 0;
+    unsigned slot = ctx.narm_store_bases;
+    for (unsigned k = 0; k < ctx.narm_store_bases; ++k)
+      if (air_vp_same_root(f, ctx.arm_store_bases[k], bases[j])) {
+        slot = k;
+        if (stores[j] < ctx.arm_store_first[k]) ctx.arm_store_first[k] = stores[j];
+        break;
+      }
+    if (slot == ctx.narm_store_bases) {
+      ctx.arm_store_bases[slot] = bases[j];
+      ctx.arm_store_first[slot] = stores[j];
+      ctx.narm_store_bases++;
+    }
+  }
+  for (unsigned j = 0; j < nstores; ++j) {
+    const AirValue *st = &f->v[stores[j]];
+    uint64_t imm;
+    zero[j] = air_cv_const(f, st->b, &imm) && imm == 0;
+    if (!zero[j]) {
+      if (!air_vp_lower_expr(&ctx, st->b, store_w, (AirVpOpnd){0}, &values[j], 0))
+        return 0;
+    } else {
+      values[j] = (AirVpOpnd){0};
+    }
+  }
+  return 1;
+}
+
 /* Build recipes for an if-converted diamond loop (1- or 2-sided conditional
  * stores). */
 static int air_vp_build_if_conv(const AirFunction *f, const AirAaFacts *facts,
@@ -3433,84 +3478,17 @@ static int air_vp_build_if_conv(const AirFunction *f, const AirAaFacts *facts,
     return 0;
   if (p->cond_invert) swap_arms ^= 1;
 
-  /* Lower then-arm values into temps (never writing dst until blend). */
-  AirVpLowerCtx tctx = {
-    .f = f, .facts = facts, .have_aa = have_aa, .p = p,
-    .blk = p->then_blk, .blk_start = tb->start,
-    .in_cond_arm = 1, .nuncond_bases = nuncond
-  };
-  memcpy(tctx.uncond_bases, uncond_bases, nuncond * sizeof(unsigned));
-  unsigned t_base[4];
-  AirVpOpnd t_val[4];
-  int t_zero[4], t_matched[4] = {0};
-  for (unsigned j = 0; j < nt; ++j) {
-    const AirValue *st = &f->v[t_stores[j]];
-    if (!air_vp_address(f, st->a, p->index, store_w, p, &t_base[j])) return 0;
-    unsigned slot = tctx.narm_store_bases;
-    for (unsigned k = 0; k < tctx.narm_store_bases; ++k)
-      if (air_vp_same_root(f, tctx.arm_store_bases[k], t_base[j])) {
-        slot = k;
-        if (t_stores[j] < tctx.arm_store_first[k]) tctx.arm_store_first[k] = t_stores[j];
-        break;
-      }
-    if (slot == tctx.narm_store_bases) {
-      tctx.arm_store_bases[slot] = t_base[j];
-      tctx.arm_store_first[slot] = t_stores[j];
-      tctx.narm_store_bases++;
-    }
-  }
-  for (unsigned j = 0; j < nt; ++j) {
-    const AirValue *st = &f->v[t_stores[j]];
-    uint64_t imm;
-    t_zero[j] = air_cv_const(f, st->b, &imm) && imm == 0;
-    if (!t_zero[j]) {
-      if (!air_vp_lower_expr(&tctx, st->b, store_w, (AirVpOpnd){0}, &t_val[j], 0))
-        return 0;
-    } else {
-      t_val[j] = (AirVpOpnd){0};
-    }
-  }
-
-  /* Lower else-arm values into temps (if 2-sided). */
-  unsigned e_base[4];
-  AirVpOpnd e_val[4];
-  int e_zero[4], e_matched[4] = {0};
-  if (p->has_if_conv == 2) {
-    const AirBlock *eb = &f->block[p->else_blk];
-    AirVpLowerCtx ectx = {
-      .f = f, .facts = facts, .have_aa = have_aa, .p = p,
-      .blk = p->else_blk, .blk_start = eb->start,
-      .in_cond_arm = 1, .nuncond_bases = nuncond
-    };
-    memcpy(ectx.uncond_bases, uncond_bases, nuncond * sizeof(unsigned));
-    for (unsigned j = 0; j < ne; ++j) {
-      const AirValue *st = &f->v[e_stores[j]];
-      if (!air_vp_address(f, st->a, p->index, store_w, p, &e_base[j])) return 0;
-      unsigned slot = ectx.narm_store_bases;
-      for (unsigned k = 0; k < ectx.narm_store_bases; ++k)
-        if (air_vp_same_root(f, ectx.arm_store_bases[k], e_base[j])) {
-          slot = k;
-          if (e_stores[j] < ectx.arm_store_first[k]) ectx.arm_store_first[k] = e_stores[j];
-          break;
-        }
-      if (slot == ectx.narm_store_bases) {
-        ectx.arm_store_bases[slot] = e_base[j];
-        ectx.arm_store_first[slot] = e_stores[j];
-        ectx.narm_store_bases++;
-      }
-    }
-    for (unsigned j = 0; j < ne; ++j) {
-      const AirValue *st = &f->v[e_stores[j]];
-      uint64_t imm;
-      e_zero[j] = air_cv_const(f, st->b, &imm) && imm == 0;
-      if (!e_zero[j]) {
-        if (!air_vp_lower_expr(&ectx, st->b, store_w, (AirVpOpnd){0}, &e_val[j], 0))
-          return 0;
-      } else {
-        e_val[j] = (AirVpOpnd){0};
-      }
-    }
-  }
+  /* Lower arm values into temps (never writing dst until blend). */
+  unsigned t_base[4], e_base[4];
+  AirVpOpnd t_val[4], e_val[4];
+  int t_zero[4], e_zero[4], t_matched[4] = {0}, e_matched[4] = {0};
+  if (!air_vp_lower_if_arm(f, facts, have_aa, p, p->then_blk, store_w,
+                           uncond_bases, nuncond, t_stores, nt,
+                           t_base, t_val, t_zero)) return 0;
+  if (p->has_if_conv == 2 &&
+      !air_vp_lower_if_arm(f, facts, have_aa, p, p->else_blk, store_w,
+                          uncond_bases, nuncond, e_stores, ne,
+                          e_base, e_val, e_zero)) return 0;
 
   /* Pair up matching stores across then & else (2-sided unconditional write). */
   for (unsigned j = 0; j < nt; ++j) {
