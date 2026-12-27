@@ -40,6 +40,7 @@ typedef struct {
   uint8_t *live;
   unsigned np, ni, pcap, icap, vcap, budget;
   uint32_t *head, *edge, *eligible;
+  uint8_t *indirect_entry; /* physical computed-goto targets, not a synthetic block */
   /* Optional certified immutable export writer, one-based scheduled ID.
    * Never maps a mutable source local, and never changes the AIR wire. */
   uint32_t *direct;
@@ -74,7 +75,7 @@ static inline void air_cross_free(AirCross *x) {
   free(x->phi);
   free(x->input);
   free(x->head);
-  free(x->direct);
+  free(x->direct);free(x->indirect_entry);
   *x = (AirCross){0};
 }
 
@@ -199,7 +200,7 @@ static inline int air_cross_place(AirCross *x) {
     goto fail;
   for (unsigned i = m; i--;) {
     const AirValue *v = f->v + i;
-    if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v))
+    if ((air_mem_is_volatile(v)&&!air_flow_sparse_dispatch(f)) || air_mem_has_unknown_mode(v))
       goto fail;
     if (!g->reachable[g->block[i]]) {
       x->value[i + 1] = (AirCrossValue){v->type, i + 1, i + 1, g->block[i], 0, 0, air_val_vec_bytes(v)};
@@ -237,8 +238,6 @@ static inline int air_cross_place(AirCross *x) {
   for (unsigned a = 0; a < s; a++) {
     if (!x->eligible[a] || !access[a] || (x->direct && x->direct[a]))
       continue;
-    if (a < x->request->count && x->request->source[a].local)
-      x->request->promoted++;
     unsigned stamp = a + 1, nd = 0, nl = 0;
     for (unsigned k = access[a]; k; k = link[k - 1]) {
       unsigned b = g->block[k - 1];
@@ -252,8 +251,16 @@ static inline int air_cross_place(AirCross *x) {
         g->queue[nl++] = b;
       }
     }
+    int dynamic_phi=0;
     while (nl) {
       unsigned b = g->queue[--nl];
+      /* A dynamic predecessor cannot dispatch to a per-successor copy
+         block. Keep slots live into any computed-goto target in their
+         original global homes, rather than inventing a phi transfer. */
+      if((x->indirect_entry&&x->indirect_entry[b])||
+         (air_flow_sparse_dispatch(f)&&g->roff[b+1]-g->roff[b]>=32)){
+        dynamic_phi=1;break;
+      }
       if (!air_flow_charge(&x->budget, 1 + g->roff[b + 1] - g->roff[b]))
         goto fail;
       for (unsigned j = g->roff[b]; j < g->roff[b + 1]; j++) {
@@ -264,6 +271,8 @@ static inline int air_cross_place(AirCross *x) {
         }
       }
     }
+    if(dynamic_phi){x->eligible[a]=0;continue;}
+    if(a<x->request->count&&x->request->source[a].local)x->request->promoted++;
     while (nd) {
       unsigned b = work[--nd];
       for (unsigned j = front[b]; j; j = df[j].next) {
@@ -677,7 +686,19 @@ static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCr
     for (unsigned i = 0; i < f->nvars; ++i)
       if (f->vars[i].type == AIR_SVEC) return 0;
   }
-  if (!air_flow_prepare(f, &x->graph) || (simd && !air_cross_vectors(f))) return 0;
+  if(air_flow_sparse_dispatch(f)&&!simd){
+    int indirect=0;for(unsigned b=0;b<f->nb;b++)indirect|=f->block[b].exit==AIR_JMPI;
+    /* The lowerer needs real edge ordinals (including repeated SWITCH
+       cases). Do not ever give it a synthetic hub. */
+    if(f->source_hints||!air_flow_dispatch_cfg(f,&x->graph,indirect,1))return 0;
+    if(indirect){
+      x->indirect_entry=calloc(f->nb,1);if(!x->indirect_entry)return 0;
+      for(unsigned b=0;b<f->nb;b++)if(f->block[b].exit==AIR_JMPI){
+        for(unsigned j=x->graph.off[b];j<x->graph.off[b+1];j++)x->indirect_entry[x->graph.to[j]]=1;
+        break; /* Every source has the same conservative target union. */
+      }
+    }
+  }else if(!air_flow_prepare(f,&x->graph)||(simd&&!air_cross_vectors(f)))return 0;
   AirFlow *g = &x->graph;
   unsigned n = g->n, e = g->off[n];
   x->f = f;
@@ -1049,6 +1070,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
     for (unsigned j = 0; j < phi->count; j++) {
       AirCrossInput *in = x->input + phi->first + j;
       if (air_cross_move_at(l, phi, in)) {
+        if(f->block[in->pred].exit==AIR_JMPI)return 0;
         moves[in->edge] = 1;
         if (l->regs)
           x->request->copies++;
@@ -1080,6 +1102,8 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   for (unsigned b = 0; b < n; b++) {
     for (unsigned j = g->roff[b]; j < g->roff[b + 1]; j++)
       ordinal[x->edge[j]] = j - g->roff[b];
+    if(f->block[b].exit==AIR_JMPI)
+      for(unsigned e=g->off[b];e<g->off[b+1];e++)if(moves[e])return 0;
     if (f->block[b].exit == AIR_SWITCH) {
       ns++;
       nc += g->off[b + 1] - g->off[b] - 1;
@@ -1191,10 +1215,17 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       if (!x->live[i + 1] || (d->phi && !(x->live[i + 1] & AIR_CROSS_USE)))
         continue;
       if (id != i + 1 || d->phi) {
+        unsigned before=o->nv;
         if (l->loan_id == id && l->loan_members && l->loan_members[b])
           map[i] = air_cross_emit(l, (AirValue){.op = AIR_VGET, .type = d->type, .imm = l->loan_home - 1});
         else
           map[i] = d->block == b && !d->phi ? map[id - 1] : air_cross_block_read(l, id, b);
+        /* A newly materialized snapshot/literal is this use, not the
+           original definition in an unrelated source line. A reused
+           snapshot emits no instruction and retains its earlier origin. */
+        if(o->x64_debug&&o->nv>before&&map[i]>=before){
+          o->v[map[i]].line=v.line;o->v[map[i]].debug_location=v.debug_location;
+        }
         continue;
       }
       int ar = air_arity(v.op);
@@ -1204,6 +1235,10 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
         v.b = map[v.b];
       if (ar == 3)
         v.c = map[v.c];
+      if(v.op==AIR_LADDR){
+        if((unsigned)v.aux>=f->nb)return 0;
+        v.aux=(int)block[(unsigned)v.aux];
+      }
       if (v.op == AIR_VGET || v.op == AIR_VSET)
         v.imm = opaque[v.imm];
       map[i] = air_cross_emit(l, v);
@@ -1277,5 +1312,5 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       o->call_args[i].val = map[f->call_args[i].val];
   }
   x->request->splits = nb - n;
-  return !l->overflow && air_valid(o);
+  return !l->overflow && air_valid(o)&&(!x->indirect_entry||!o->nasms||air_closed_elf_labels_after_valid(o,NULL));
 }

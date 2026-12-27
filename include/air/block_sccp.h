@@ -350,7 +350,8 @@ static inline AirSccpStats air_sccp_wide(AirFunction *f, int indirect) {
   AirFlow g = {0};
   AirSccpLat *vl = NULL;
   unsigned top = 0, m = f->nv, s = f->nvars;
-  if (!(indirect ? air_flow_indirect(f, &g) : air_flow_prepare(f, &g)))
+  if (!(air_flow_sparse_dispatch(f)?air_flow_dispatch_cfg(f,&g,indirect,0):
+        indirect ? air_flow_indirect(f, &g) : air_flow_prepare(f, &g)))
     goto done;
   vl = calloc(1, (m + s) * sizeof *vl + (m + 2 * s) * sizeof(AirValueId) + g.n);
   if (!vl)

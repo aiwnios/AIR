@@ -1577,7 +1577,16 @@ static int x64_cross_plan(AirCross *x, AirCrossLower *l) {
   x64_abi_view_init(x->f, &abi);
   if (abi.explicit_profile)
     return 0;
-  for (unsigned i = 0; i < abi.n_callee_gprs; i++) {
+  unsigned reserved=0;
+  if(air_flow_sparse_dispatch(x->f)){
+    /* A physical SSA palette is not the only register client: opaque
+       named slots survive dynamic/high-fan-in entries. Do not spend all
+       saved GPRs on cold SSA fragments then spill those hot global homes. */
+    for(unsigned a=0;a<x->f->nvars;a++)
+      if(!x->eligible[a]&&!air_is_xmm_type(x->f->vars[a].type)&&
+         x->f->vars[a].uses>=32&&reserved+1<abi.n_callee_gprs)++reserved;
+  }
+  for (unsigned i = reserved; i < abi.n_callee_gprs; i++) {
     unsigned reg = abi.callee_gprs[i];
     gr->gpal[gr->gnpal++] = reg;
     gr->gmask |= 1u << reg;

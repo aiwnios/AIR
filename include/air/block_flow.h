@@ -36,8 +36,8 @@ static inline int air_flow_enabled(void) {
 static inline int air_flow_sparse_dispatch(const AirFunction *f) {
   return f && f->is_aot && air_function_feature_enabled(f,AIR_OPT_FEATURE_WIDE_FLOW);
 }
-static inline int air_flow_build(const AirFunction *f, AirFlow *w, const unsigned *targets,
-                                 unsigned nt) {
+static inline int air_flow_build_mode(const AirFunction *f, AirFlow *w, const unsigned *targets,
+                                      unsigned nt,int compressed) {
   if (!f)
     return 0;
   unsigned n = f->nb, edges = 0;
@@ -47,7 +47,7 @@ static inline int air_flow_build(const AirFunction *f, AirFlow *w, const unsigne
   /* The closed JMPI union is identical at every source. Share a
    * synthetic empty block (id f->nb) to avoid a Cartesian product.
    * Keep the original SSA edge order and budget when disabled. */
-  int hub = nt > 1 && (air_flow_sparse_dispatch(f) || air_flow_enabled());
+  int hub = nt > 1 && compressed;
   if (hub)
     n++;
   w->n = n;
@@ -180,6 +180,9 @@ static inline int air_flow_build(const AirFunction *f, AirFlow *w, const unsigne
     }
   }
   return 1;
+}
+static inline int air_flow_build(const AirFunction *f, AirFlow *w,const unsigned *targets,unsigned nt) {
+  return air_flow_build_mode(f,w,targets,nt,air_flow_sparse_dispatch(f)||air_flow_enabled());
 }
 static inline int air_flow_charge(unsigned *budget, unsigned cost) {
   if (cost > *budget)
@@ -389,11 +392,11 @@ clear:
 
 /* Shared admission for new transforms. Only SSA's existing target proof
  * may supply indirect edges. Do not disturb profile or unwind metadata. */
-static inline int air_flow_safe(const AirFunction *f) {
+static inline int air_flow_safe_mode(const AirFunction *f,int line_preserving) {
   if (!f || !f->nb || !f->nv || f->nv > AIR_MAX_VALUES || f->nb > AIR_MAX_BLOCKS ||
       f->nvars > AIR_MAX_VALUES || f->npins || f->has_setjmp || f->x64_gnu_setjmp ||
       f->bc_fail_fn || f->ncir_hazard_certs || f->block_counts || f->branch_prob || f->x64_cfi ||
-      f->x64_debug || f->is_vararg || !air_function_descriptor_valid(f))
+      (f->x64_debug&&!line_preserving) || f->is_vararg || !air_function_descriptor_valid(f))
     return 0;
   /* Shared descriptor slices must not multiply verifier work. */
   unsigned budget = AIR_MAX_VALUES;
@@ -419,6 +422,8 @@ static inline int air_flow_safe(const AirFunction *f) {
     }
   return 1;
 }
+
+static inline int air_flow_safe(const AirFunction *f) {return air_flow_safe_mode(f,0);}
 
 static inline int air_flow_direct(const AirFunction *f, AirFlow *g) {
   if (!air_flow_safe(f) || f->nasms)

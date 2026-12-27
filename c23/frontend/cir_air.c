@@ -3980,12 +3980,17 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
               s.target==CIR_TARGET_X86_64?"#":"//",s.src->name,s.promoted_locals);
     /* Profile fingerprints are taken later. Keep new transforms out of
        both generation and use, including a failed profile lookup. */
+    if(s.dispatch_cfg&&air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_SSA,"AIR_CROSS_SSA")){
+      /* The physical-edge cross allocator does not use a synthetic hub. */
+      unsigned j=0;for(unsigned b=0;b<s.f.nb;b++)j+=s.f.block[b].exit==AIR_JMPI;
+      if(!j||(s.f.nasms&&j<=65536u/s.f.nasms))s.cross=true;
+    }
     s.cross=s.cross&&s.f.is_aot&&s.f.nb>AIR_CFG_MAX_BLOCKS;
     AirFlow pass_flow={0};
     AirFlow *wide_flow=options&&!options->pgo_gen_path&&!options->pgo_use_path&&
         !s.src->ms_abi?&pass_flow:NULL;
     if(!s.cross&&options&&options->dom_gvn&&s.f.is_aot&&s.target==CIR_TARGET_X86_64&&
-       !options->debug_input&&!options->async_unwind&&!s.src->noipa&&
+       (!options->debug_input||(s.dispatch_cfg&&!s.dispatch_indirect))&&!options->async_unwind&&!s.src->noipa&&
        s.code_model!=CIR_ABSOLUTE_KERNEL) {
       unsigned reused=air_gvn_cached(&s.f,0,wide_flow);
       if(s.verbose_asm)fprintf(out,"\t# AIR dom-GVN %s: reused=%u\n",s.src->name,reused);
@@ -4078,8 +4083,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       }
       if(s.verbose_asm||options->opt_stats)s.f.x64_opt_stats=&shared_stats;
     }
+    if(s.dispatch_indirect){
+      indirect_sccp|=options->indirect_sccp;indirect_gvn|=options->indirect_gvn||options->dom_gvn;
+    }
     if(indirect_sccp){
-      AirSccpStats st=air_sccp_indirect(&s.f);
+      AirSccpStats st=s.dispatch_indirect?air_sccp_wide(&s.f,1):air_sccp_indirect(&s.f);
       if(s.verbose_asm)fprintf(out,"\t# AIR indirect SCCP %s: folds=%u branches=%u blocks=%u\n",s.src->name,st.folds,st.branches,st.blocks);
     }
     if(indirect_gvn){

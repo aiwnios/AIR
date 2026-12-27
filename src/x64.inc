@@ -284,8 +284,9 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   AirSchedMode sched_mode = air_native_sched_mode(f, sched_target);
   int ok = air_optimize(f, &a);
   if (f->x64_opt_stats) *f->x64_opt_stats = (AirX64OptStats){0};
-  if (ok && !cross && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA)) {
-    AirSsaStats ssa = air_global_ssa_policy(f, &a, 0);
+  if (ok && (!cross || (!simd&&air_flow_sparse_dispatch(f))) &&
+      (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA)) {
+    AirSsaStats ssa = cross ? air_global_ssa_wide_mode(f,&a,0,0,1) : air_global_ssa_policy(f, &a, 0);
     if (f->x64_opt_stats) {
       f->x64_opt_stats->ssa_slots = ssa.slots;
       f->x64_opt_stats->ssa_folds = ssa.folds;

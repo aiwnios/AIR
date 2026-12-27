@@ -119,7 +119,8 @@ static inline unsigned air_gvn_wide(AirFunction *f, int indirect, AirFlow *cfg) 
   AirGvn g = {0};
   if (!s)
     return 0;
-  if (!(indirect ? air_flow_indirect(f, cfg) : air_flow_prepare(f, cfg)))
+  if (!(air_flow_sparse_dispatch(f)?air_flow_dispatch_cfg(f,cfg,indirect,0):
+        indirect ? air_flow_indirect(f, cfg) : air_flow_prepare(f, cfg)))
     return 0;
   while (hash < 2 * m)
     hash *= 2;
@@ -173,7 +174,7 @@ static inline unsigned air_gvn_cached(AirFunction *f,int indirect,AirFlow *flow)
     return n;
   }
   if(flow && f && f->nb>=2 && (f->nb>AIR_CFG_MAX_BLOCKS || f->nv>AIR_GVN_NV ||
-     f->nvars>AIR_GVN_SLOTS || f->ncalls || f->nswitches) && air_flow_enabled())
+     f->nvars>AIR_GVN_SLOTS || f->ncalls || f->nswitches) && (air_flow_sparse_dispatch(f)||air_flow_enabled()))
     return air_gvn_wide(f,0,flow);
   if(!f || f->nb<2 || f->nb>AIR_CFG_MAX_BLOCKS || !f->nv || f->nv>AIR_GVN_NV ||
      !f->nvars || f->nvars>AIR_GVN_SLOTS || !f->vars || !f->block || !f->v ||

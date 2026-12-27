@@ -15,6 +15,28 @@ static inline int air_flow_indirect(const AirFunction *f,AirFlow *g){
   free(targets);return ok;
 }
 
+/* Validated dispatch CFG for consumers which explicitly preserve line
+ * origins, call metadata and all original label identities. The abstract
+ * hub is suitable for analysis-only clients. Physical-edge consumers
+ * request real edges and a stricter independent Cartesian cost bound. */
+static inline int air_flow_dispatch_cfg(const AirFunction *f,AirFlow *g,int indirect,int physical){
+  if(!air_flow_sparse_dispatch(f)||!air_flow_safe_mode(f,1))return 0;
+  if(g->off||g->idom)return 0; /* only a fresh, consumer-owned graph */
+  unsigned *targets=NULL,nt=0;
+  if(!air_ssa_indirect_targets(f,&targets,&nt))return 0;
+  int ok=0;
+  if(indirect!=!!nt)goto done;
+  if(!nt)for(unsigned i=0;i<f->nv;i++)if(f->v[i].op==AIR_RAW_ASM||f->v[i].op==AIR_LADDR)goto done;
+  if(physical&&nt){
+    unsigned nj=0;
+    for(unsigned b=0;b<f->nb;b++)nj+=f->block[b].exit==AIR_JMPI;
+    if(nj>65536u/nt)goto done;
+  }
+  ok=air_flow_build_mode(f,g,targets,nt,!physical)&&air_flow_index(g);
+done:
+  free(targets);return ok;
+}
+
 typedef struct {
   void *slab;
   AirFlow graph;
@@ -116,8 +138,8 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
   }
   return 1;
 }
-static AirSsaStats air_global_ssa_wide_caps(AirFunction *f, AirAllocation *a,
-                                            unsigned max_slots, unsigned work_budget) {
+static AirSsaStats air_global_ssa_wide_mode(AirFunction *f, AirAllocation *a,
+                                      unsigned max_slots,unsigned work_budget,int keep_ids) {
   AirSsaStats stats={0}; AirSsaWide w={0};
   unsigned n=f->nb,m=f->nv,s=f->nvars,budget=work_budget ? work_budget : AIR_SSA_WIDE_WORK;
   if(!n || n>AIR_MAX_BLOCKS || m>AIR_MAX_VALUES || !s || s>AIR_MAX_VALUES)return stats;
@@ -165,10 +187,21 @@ static AirSsaStats air_global_ssa_wide_caps(AirFunction *f, AirAllocation *a,
     if(!air_ssa_wide_slot(f,a,&w,slot,&budget,&stats)) break;
   }
   if(stats.folds||stats.dead) {
-    air_ssa_compact_vars_buf(f, w.head);
+    if(!keep_ids)air_ssa_compact_vars_buf(f,w.head);
+    else{
+      /* A later physical-SSA request indexes these exact source slots.
+         Count remaining accesses without renumbering their identities. */
+      for(unsigned j=0;j<s;j++)f->vars[j].uses=0;
+      for(unsigned i=0;i<m;i++)if(f->v[i].op==AIR_VSET||f->v[i].op==AIR_VGET)
+        ++f->vars[f->v[i].imm].uses;
+    }
   }
 done:
   free(targets); air_ssa_wide_free(&w); return stats;
+}
+static inline AirSsaStats air_global_ssa_wide_caps(AirFunction *f,AirAllocation *a,
+                                                    unsigned max_slots,unsigned work_budget){
+  return air_global_ssa_wide_mode(f,a,max_slots,work_budget,0);
 }
 static inline AirSsaStats air_global_ssa_wide(AirFunction *f,AirAllocation *a) {
   return air_global_ssa_wide_caps(f, a, 0, AIR_SSA_WIDE_WORK);
