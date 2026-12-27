@@ -22,7 +22,7 @@ enum {
   CIR_INLINE_MAX_STRAIGHT_AGG_SITES = 128,
   CIR_INLINE_MAX_LEAF_PER_CALLER = 2048,
   /* A huge dispatch function has many short, disjoint paths. Admit only
-   * bounded straight-line private aggregate leaves; no CFG splitting. */
+   * bounded straight-line private scalar/aggregate leaves; no CFG splitting. */
   CIR_INLINE_DISPATCH_BLOCKS = 8192,
   CIR_INLINE_DISPATCH_INSTS = 98304,
   CIR_INLINE_DISPATCH_GROWTH = 12288,
@@ -742,8 +742,8 @@ static bool cir_inline_module(CirModule *m, bool *touched, bool dispatch_leaves)
           }
           if (idx < 0 || (size_t)idx == fi) { pos++; continue; }
           const CirInlineInfo *ci = &info[idx];
-          if (oversized && (!ci->single_block_leaf || !ci->aggregate ||
-                            ci->total_insts > 24 || ci->nlocals > 2 ||
+          if (oversized && (!ci->single_block_leaf ||
+                            ci->total_insts > 32 || ci->nlocals > 3 ||
                             nleaf >= CIR_INLINE_DISPATCH_SITES ||
                             growth + ci->total_insts > CIR_INLINE_DISPATCH_GROWTH ||
                             caller->next_id > 65536 - (CIR_INLINE_MAX_IDS + CIR_INLINE_MAX_PARAMS + 2))) {
@@ -751,7 +751,7 @@ static bool cir_inline_module(CirModule *m, bool *touched, bool dispatch_leaves)
             continue;
           }
           if (pass && !ci->single_block_leaf) { pos++; continue; }
-          if (!ci->aggregate && (nmulti + nleaf >= CIR_INLINE_MAX_TOTAL_PER_CALLER ||
+          if (!ci->aggregate && !oversized && (nmulti + nleaf >= CIR_INLINE_MAX_TOTAL_PER_CALLER ||
               caller_insts > 16384 || caller->next_id > 32768 ||
               (!ci->single_block_leaf && (nmulti >= 12 || growth + ci->total_insts > 320)))) {
             pos++;
