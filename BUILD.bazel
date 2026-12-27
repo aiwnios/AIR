@@ -74,8 +74,8 @@ cc_library(
 
 AIR_INTERNAL_HDRS = glob(["src/*.h", "src/*.inc"])
 
-# Minimal Wasm64 codegen slice (no native backends, VM, interpreter, posit, or CIR).
-AIR_WASM_SRCS = [
+# Shared core sources for every codegen slice.
+AIR_CORE_SRCS = [
     "src/abi_profile.c",
     "src/air.c",
     "src/cpu.c",
@@ -83,17 +83,23 @@ AIR_WASM_SRCS = [
     "src/sched.c",
     "src/slp.c",
     "src/text.c",
-    "src/wasm.c",
 ] + AIR_INTERNAL_HDRS
 
-# Native + Wasm + JVM codegen slice for embedding consumers (e.g. Aiwnios).
-# Excludes standalone VM, bytecode, interpreter, posit, CIR, and E2K sources.
-AIR_CODEGEN_SRCS = AIR_WASM_SRCS + [
+# Minimal Wasm64 codegen slice (no native backends, VM, interpreter, posit, or CIR).
+AIR_WASM_SRCS = AIR_CORE_SRCS + ["src/wasm.c"]
+
+# Shared native runtime/IR emitters (tiering, JVM probe, LLVM LTO).
+AIR_NATIVE_COMMON_SRCS = AIR_CORE_SRCS + [
     "src/jvm.c",
     "src/llvm_emit.c",
+    "src/tier.c",
+]
+
+# Full multi-target codegen slice (kept for multi-target tools/consumers).
+AIR_CODEGEN_SRCS = AIR_NATIVE_COMMON_SRCS + [
+    "src/wasm.c",
     "src/risc.c",
     "src/s390x.c",
-    "src/tier.c",
     "src/x64_opcode_rows.c",
     "src/x64_sysv.c",
     "src/x64_win64.c",
@@ -104,6 +110,49 @@ AIR_SRCS = glob(["src/*.c", "src/*.h", "src/*.inc"], exclude = ["src/reflect.c"]
 cc_library(
     name = "air_codegen",
     srcs = AIR_CODEGEN_SRCS,
+    deps = [":headers", ":integer_rewrite_rules"],
+)
+
+# Per-target minimal codegen slices so each target compiles only its own backend.
+cc_library(
+    name = "air_codegen_x64_sysv",
+    srcs = AIR_NATIVE_COMMON_SRCS + ["src/x64_opcode_rows.c", "src/x64_sysv.c"],
+    local_defines = ["AIR_NO_X64_WIN64=1", "AIR_NO_RISC=1", "AIR_NO_S390X=1", "AIR_NO_WASM=1"],
+    deps = [":headers", ":integer_rewrite_rules"],
+)
+
+cc_library(
+    name = "air_codegen_x64_win64",
+    srcs = AIR_NATIVE_COMMON_SRCS + ["src/x64_opcode_rows.c", "src/x64_win64.c"],
+    local_defines = ["AIR_NO_X64_SYSV=1", "AIR_NO_RISC=1", "AIR_NO_S390X=1", "AIR_NO_WASM=1"],
+    deps = [":headers", ":integer_rewrite_rules"],
+)
+
+cc_library(
+    name = "air_codegen_risc",
+    srcs = AIR_NATIVE_COMMON_SRCS + ["src/risc.c"],
+    local_defines = ["AIR_NO_X64_SYSV=1", "AIR_NO_X64_WIN64=1", "AIR_NO_S390X=1", "AIR_NO_WASM=1"],
+    deps = [":headers", ":integer_rewrite_rules"],
+)
+
+cc_library(
+    name = "air_codegen_s390x",
+    srcs = AIR_NATIVE_COMMON_SRCS + ["src/s390x.c"],
+    local_defines = ["AIR_NO_X64_SYSV=1", "AIR_NO_X64_WIN64=1", "AIR_NO_RISC=1", "AIR_NO_WASM=1"],
+    deps = [":headers", ":integer_rewrite_rules"],
+)
+
+cc_library(
+    name = "air_codegen_x64_wasm_hcrt",
+    srcs = AIR_NATIVE_COMMON_SRCS + ["src/wasm.c", "src/x64_opcode_rows.c", "src/x64_sysv.c"],
+    local_defines = ["AIR_NO_X64_WIN64=1", "AIR_NO_RISC=1", "AIR_NO_S390X=1"],
+    deps = [":headers", ":integer_rewrite_rules"],
+)
+
+cc_library(
+    name = "air_codegen_risc_wasm_hcrt",
+    srcs = AIR_NATIVE_COMMON_SRCS + ["src/wasm.c", "src/risc.c"],
+    local_defines = ["AIR_NO_X64_SYSV=1", "AIR_NO_X64_WIN64=1", "AIR_NO_S390X=1"],
     deps = [":headers", ":integer_rewrite_rules"],
 )
 
@@ -121,6 +170,7 @@ config_setting(name = "is_wasm64", constraint_values = ["@platforms//cpu:wasm64"
 cc_library(
     name = "air_wasm64",
     srcs = AIR_WASM_SRCS,
+    local_defines = ["AIR_NO_X64_SYSV=1", "AIR_NO_X64_WIN64=1", "AIR_NO_RISC=1", "AIR_NO_S390X=1"],
     copts = ["--target=wasm64", "-pthread"],
     target_compatible_with = select({
         ":is_wasm32": [],

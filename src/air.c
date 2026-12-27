@@ -6,7 +6,7 @@
 #include "air/block_vectorize_counted.h"
 #include "air/block_slp_f32.h"
 #include "air/tier.h"
-#if !defined(__wasm__) && (!defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY)
+#if !defined(__wasm__) && (!defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY) && (!defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV)
 #include "unroll_jam.inc"
 #endif
 
@@ -243,7 +243,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
    * path below runs unchanged. Recursive calls set vectorize=0 so a function
    * is unrolled at most once per compile. */
   if (vectorize && f->enable_unroll) {
-#if !defined(__wasm__) && (!defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY)
+#if !defined(__wasm__) && (!defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY) && (!defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV)
     if (target == AIR_TARGET_X64_SYSV && relocs && !cross && !simd && f->is_aot &&
         (f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) &&
         air_function_feature_enabled(f, AIR_OPT_FEATURE_UNROLL_JAM)) {
@@ -373,12 +373,28 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   }
   switch (target) {
 #if !defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY
+#if !defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV
   case AIR_TARGET_X64_SYSV:
     if (cross) return air_compile_x64_sysv_cross(f,out,relocs,error,cross,simd);
     return air_compile_x64_sysv(f,out,relocs,error);
+#else
+  case AIR_TARGET_X64_SYSV:
+    return air_compile_fail(error,"x64_sysv backend was not enabled in this build",0);
+#endif
+#if !defined(AIR_NO_X64_WIN64) || !AIR_NO_X64_WIN64
   case AIR_TARGET_X64_WIN64: return air_compile_x64_win64(f,out,relocs,error);
+#else
+  case AIR_TARGET_X64_WIN64:
+    return air_compile_fail(error,"x64_win64 backend was not enabled in this build",0);
+#endif
+#if !defined(AIR_NO_RISC) || !AIR_NO_RISC
   case AIR_TARGET_AARCH64: return air_compile_risc(0,f,out,relocs,error);
   case AIR_TARGET_RV64: return air_compile_risc(1,f,out,relocs,error);
+#else
+  case AIR_TARGET_AARCH64:
+  case AIR_TARGET_RV64:
+    return air_compile_fail(error,"risc backend was not enabled in this build",0);
+#endif
 #if !defined(AIR_NO_WASM) || !AIR_NO_WASM
   case AIR_TARGET_WASM64: return air_compile_wasm(1,0,f,out,relocs,error);
   case AIR_TARGET_WASM32: return air_compile_wasm(0,0,f,out,relocs,error);
@@ -389,7 +405,12 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   case AIR_TARGET_WASM64_AUX:
     return air_compile_fail(error,"wasm backend was not enabled in this build",0);
 #endif
+#if !defined(AIR_NO_S390X) || !AIR_NO_S390X
   case AIR_TARGET_S390X: return air_compile_s390x(f,out,relocs,error);
+#else
+  case AIR_TARGET_S390X:
+    return air_compile_fail(error,"s390x backend was not enabled in this build",0);
+#endif
 #endif
   case AIR_TARGET_E2K:
 #if defined(AIR_ENABLE_E2K_BACKEND) && AIR_ENABLE_E2K_BACKEND
