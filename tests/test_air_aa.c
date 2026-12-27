@@ -904,7 +904,44 @@ static void test_rse_dse_and_cross_block_const_rle(void) {
   }
 }
 
+
+/* Store metadata names an address/result, not necessarily the vector width.
+ * Cover the uppermost bytes: treating a YMM/ZMM store as 16B would let an
+ * earlier read of the final lane survive a possibly overwriting store. */
+static void vector_load_residency(void) {
+  for (unsigned w=16;w<=64;w*=2) for (unsigned mode=0;mode<5;mode++) {
+    unsigned src=0, dst=1;
+    AirValue v[]={
+      {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-128},
+      {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)(-128+(int)w-16)},
+      {.op=AIR_V128_LOAD,.type=AIR_SVEC,.vec_bytes=w,.a=src},
+      {.op=AIR_V128_LOAD,.type=AIR_SVEC,.vec_bytes=16,.a=dst},
+      {.op=AIR_NOP,.type=AIR_U64},
+      {.op=AIR_V128_LOAD,.type=AIR_SVEC,.vec_bytes=16,.a=dst},
+      {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-64},
+      {.op=AIR_V128_STORE,.type=AIR_U64,.a=6,.b=5},
+      {.op=AIR_IMM,.type=AIR_U64}
+    };
+    if(mode==1)v[4]=(AirValue){.op=AIR_V128_STORE,.type=AIR_U64,.a=src,.b=2};
+    if(mode==2)v[5].aux=AIR_VEC_MEM_ALIGNED;
+    if(mode==3)v[4]=(AirValue){.op=AIR_X64_PAUSE,.type=AIR_U64};
+    if(mode==4&&w>16)v[5].vec_bytes=w;
+    AirBlock b={.end=9,.exit=AIR_RET,.result=8};
+    AirFunction f={.v=v,.nv=9,.block=&b,.nb=1,.frame_size=128,.x64_opt_flags=AIR_X64_OPT_VECTOR_AA};
+    AirAaFacts facts={0};unsigned forwarded=0;
+    assert(air_aa_facts_build(&f,&facts));
+    if(mode==1){
+      AirAaAccess reads[3], wr;unsigned n=0;int written=0;
+      assert(air_aa_wide_op_accesses(&facts,&f,4,reads,&n,&wr,&written));
+      assert(written && wr.width==w);
+    }
+    assert(air_aa_eliminate_redundant_loads(&f,&facts,&forwarded));
+    assert((f.v[5].op==AIR_NOP)==(mode==0||(mode==4&&w==16)));
+    air_aa_facts_dispose(&facts);
+  }
+}
 int main(void) {
+  vector_load_residency();
   test_c_scalar_classes();
   test_v128_explicit_ranges();
   test_v128_schedule();

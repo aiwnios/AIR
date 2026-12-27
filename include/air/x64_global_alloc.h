@@ -114,7 +114,7 @@ static int x64_global_skips_value(const AirFunction *f, const AirAllocation *a, 
       v->op == AIR_VSET || v->op == AIR_PIN_SET || v->op == AIR_STORE ||
       v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
       v->op == AIR_BOUNDS_CHECK || v->op == AIR_RAW_ASM ||
-      v->op == AIR_PREFETCH || v->op == AIR_X64_PAUSE || v->op == AIR_X64_V128_MOVNTDQ)
+      v->op == AIR_V128_STORE || v->op == AIR_PREFETCH || v->op == AIR_X64_PAUSE || v->op == AIR_X64_V128_MOVNTDQ)
     return 1;
   if (v->op == AIR_ATOMIC_RMW && a->last[i] == i + 1 &&
       air_rmw_op_valid(air_rmw_decode(v->aux).op))
@@ -144,11 +144,27 @@ static void x64_color_spill_words(const AirFunction *f,AirAllocation *a,const in
   if(!mem) return;
   int *head=mem,*next=head+n+2,*map=next+n,*avail=map+words;
   for(unsigned i=0;i<n+2;i++) head[i]=-1;
-  unsigned count=0,nfree=0;
+  /* Exact-width free lists avoid partial overlap (XMM/YMM/ZMM all alias
+   * one physical register file, but need 2/4/8 adjacent frame words).
+   * Non-overlapping ranges of the same width reuse a whole aligned home. */
+  int free_head[4] = {-1,-1,-1,-1};
+  unsigned count=0;
   for(unsigned v=0;v<n;v++) {
-    for(int q=head[v];q>=0;q=next[q]) avail[nfree++]=map[of[q]];
+    for(int q=head[v];q>=0;q=next[q]) {
+      unsigned c = x64_spill_class(&f->v[q]);
+      int base = map[of[q]];
+      avail[base] = free_head[c];
+      free_head[c] = base;
+    }
     if(of[v]<0) continue;
-    map[of[v]]=nfree?avail[--nfree]:(int)count++;
+    unsigned c = x64_spill_class(&f->v[v]);
+    int base=free_head[c];
+    if(base>=0) free_head[c]=avail[base];
+    else base=x64_temp_slot(&count,&f->v[v]);
+    /* Original unique homes may have less padding in a different order.
+     * Keep those on the rare layout that would grow the original frame. */
+    if(count>words){free(mem);return;}
+    map[of[v]]=base;
     unsigned end=a->last[v]; next[v]=head[end]; head[end]=(int)v;
   }
   for(unsigned v=0;v<n;v++) if(a->spill[v]>=0) a->spill[v]=map[a->spill[v]];
@@ -383,11 +399,11 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
     for (; ep <= p && ep <= f->nv; ep++) {
       for (int e = us.end_head[ep]; e >= 0; e = us.end_next[e]) {
         X64Unit *x = &us.u[e];
-        int *h=holders[!!air_is_float_type(f->v[x->value].type)];
+        int *h=holders[!!air_is_xmm_type(f->v[x->value].type)];
         if (x->reg >= 0 && h[x->reg] == e) h[x->reg] = -1;
       }
     }
-    int is_fpr = air_is_float_type(f->v[u->value].type);
+    int is_fpr = air_is_xmm_type(f->v[u->value].type);
     int *holder = holders[!!is_fpr];
     unsigned first = u->start == u->value ? u->value + 1 : u->start;
     /* Marshal receivers/arguments without assigning a source a register
@@ -398,6 +414,16 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
     if(crosses && c+1==u->end && !is_fpr && f->v[c].op==AIR_CALL &&
        x64_parallel_call_ok(f,L,&f->calls[f->v[c].aux]))
       crosses=0; /* Parallel copies safely marshal integer last uses. */
+    /* A vector saved immediately before the call need not occupy memory
+     * for the whole pre-call segment. Do not retain call arguments here:
+     * their ordered ABI setup may overwrite other still-needed operands. */
+    if (crosses && f->v[u->value].type == AIR_SVEC &&
+        u->save_at == c && f->v[c].op == AIR_CALL) {
+      const AirCall *call=&f->calls[f->v[c].aux];
+      unsigned j=0;
+      while(j<call->nargs && f->call_args[call->arg_start+j].val!=u->value) j++;
+      if(j==call->nargs) crosses=0;
+    }
     int need_cs = crosses;
     /* Restrict every path to a register, including continuing a segment,
      * inheriting an operand and evicting the old holder. A split cannot
@@ -447,14 +473,17 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
     case AIR_NEG:case AIR_BNOT:case AIR_SEXT:case AIR_ZEXT:
     case AIR_X64_ROR_IMM:case AIR_X64_BMI:case AIR_X64_CRC32:
     case AIR_X64_TZCNT:case AIR_X64_CTZ:case AIR_X64_BSR32:case AIR_X64_BSR64:
+    case AIR_V128_LANE_RR:
     case AIR_COPY:case AIR_SUB:case AIR_FADD:case AIR_FSUB:case AIR_FMUL:case AIR_FDIV:
     case AIR_FNEG:case AIR_FABS:case AIR_FSQRT:case AIR_FCONVERT:
       candidates[0]=def->a;ncopy=1;break;
+    case AIR_V256_FMADD_RR:
+      candidates[0]=def->aux ? def->a : def->c; ncopy=1; break;
     default:break;
     }
     for(unsigned j=0;j<ncopy && pick<0;j++) {
       unsigned src=candidates[j];
-      if(a->last[src]!=p+1 || ((is_fpr || air_is_float_type(f->v[src].type)) &&
+      if(a->last[src]!=p+1 || ((is_fpr || air_is_xmm_type(f->v[src].type)) &&
                                  def->type!=f->v[src].type)) continue;
       for(int r=0;r<16;r++) if(holder[r]>=0 &&
           us.u[holder[r]].value==src && !(forbid&(1u<<r)) &&
@@ -539,7 +568,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
           old->cut = p;
           old->prefix_reg = (int8_t)victim;
         }
-        if (slot_of[old->value] < 0) slot_of[old->value] = (int)nslots++;
+        if (slot_of[old->value] < 0) slot_of[old->value] = x64_temp_slot(&nslots,&f->v[old->value]);
         old->reg = -1;
         old->spill = slot_of[old->value];
         pick = victim;
@@ -550,7 +579,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
       holder[pick] = (int)(u - us.u);
       if (!is_fpr && (cs_mask & (1u<<pick))) a->saved_gprs |= (uint16_t)(1u << (unsigned)pick);
     } else {
-      if (slot_of[u->value] < 0) slot_of[u->value] = (int)nslots++;
+      if (slot_of[u->value] < 0) slot_of[u->value] = x64_temp_slot(&nslots,&f->v[u->value]);
       u->spill = slot_of[u->value];
     }
   }
@@ -610,7 +639,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
         X64Unit *pa = &us.u[pieces[j - 1]], *pb = &us.u[pieces[j]];
         int hole = pb->start > pa->end;
         int callsplit = pa->save_at && pb->start == pa->end;
-        int survives = pa->reg >= 0 && !air_is_float_type(f->v[v].type) &&
+        int survives = pa->reg >= 0 && !air_is_xmm_type(f->v[v].type) &&
                        (cs_mask & (1u << (unsigned)pa->reg));
         if (pb->reg != pa->reg || hole || (callsplit && !survives)) {
           need_spill = 1;
@@ -639,7 +668,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
       X64Unit *pa = &us.u[pieces[j - 1]], *pb = &us.u[pieces[j]];
       int hole = pb->start > pa->end;
       int callsplit = pa->save_at && pb->start == pa->end;
-      int survives = pa->reg >= 0 && !air_is_float_type(f->v[v].type) && (cs_mask & (1u << (unsigned)pa->reg));
+      int survives = pa->reg >= 0 && !air_is_xmm_type(f->v[v].type) && (cs_mask & (1u << (unsigned)pa->reg));
       int store = !can_remat && !backed && pa->reg >= 0 &&
                   (pb->reg != pa->reg || hole || (callsplit && !survives));
       int load = pb->reg >= 0 &&
@@ -647,7 +676,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
       if (!store && !load) continue;
       if(store) backed=1; /* immutable SSA: one save feeds later reloads */
       int slot = can_remat ? X64_REMAT : slot_of[v];
-      if (!can_remat && slot < 0) slot = slot_of[v] = (int)nslots++;
+      if (!can_remat && slot < 0) slot = slot_of[v] = x64_temp_slot(&nslots,&f->v[v]);
       unsigned spos = callsplit ? pa->save_at : pa->end;
       if (store || load) {
         if (npend + 2 > pend_cap) {
@@ -755,6 +784,9 @@ static int x64_global_block_supported(const AirFunction *f,unsigned k) {
     /* The small-copy emitter reads both addresses once with distinct
      * reserved scratch registers and uses only tmp0/xmm_tmp0 for data.
      * Its internal forward/backward paths rejoin without any SSA result. */
+    case AIR_V128_LOAD: case AIR_V128_STORE: case AIR_V128_LANE_RR:
+    case AIR_V128_SPLAT_RR: case AIR_V256_FMADD_RR:
+    case AIR_VEC_CMP_MASK: case AIR_SVEC_REDUCE:
     case AIR_MEMCPY_SMALL:
     case AIR_SEXT: case AIR_ZEXT: case AIR_NEG: case AIR_BNOT: case AIR_DATA_ADDR:
     case AIR_NOP: case AIR_ARG: case AIR_IMM: case AIR_COPY:
@@ -762,6 +794,9 @@ static int x64_global_block_supported(const AirFunction *f,unsigned k) {
     case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_AND: case AIR_OR: case AIR_XOR:
     case AIR_SHL: case AIR_SHR: case AIR_SAR: case AIR_ZERO: case AIR_ICMP:
     case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+    /* Scalar unary FP operations define their chosen XMM and use only
+     * the reserved temporaries. They impose no fixed-register clobber. */
+    case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: case AIR_FCONVERT:
     case AIR_UDIV: case AIR_SDIV: case AIR_UMOD: case AIR_SMOD: break;
     default: return 0;
     }
@@ -775,7 +810,7 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
                                const int *gp,int ng,const int *xp,int nx,
                                const int *cs,int nc,
                                int fixed_homes, unsigned *leaf_reserved, unsigned incoming,
-                               unsigned char **regions) {
+                               int has_vec, unsigned char **regions) {
   if (AIR_X64_WIN64 || !f->nv || f->nv>131072 || !f->nb || f->nb>AIR_MAX_BLOCKS ||
       f->sysv_ret_abi || L->opaque_asm || f->npins || f->x64_gnu_setjmp || f->has_setjmp || f->is_vararg) return 0;
   /* An ELF label fragment has no bytes or clobbers, but a computed
@@ -803,6 +838,7 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
         const AirValue *v=&f->v[i];
         switch(v->op) {
         case AIR_VSET: opportunity=i>b->start && v->a==i-1;break;
+        case AIR_V128_LANE_RR: case AIR_V256_FMADD_RR: opportunity=1;break;
         case AIR_COPY: case AIR_ADD:case AIR_SUB:case AIR_MUL:
         case AIR_AND:case AIR_OR:case AIR_XOR:
           opportunity=a->last[i] && a->last[v->a]==i+1;break;
@@ -828,8 +864,8 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
      * variable maps as well, so a failed scan leaves classic homes intact. */
     int homes[256], slots[256];
     uint64_t active[64];
-    int use_classic_holes = !region && !fixed_homes && f->nvars && f->nvars <= 64 && f->nb <= 64 && a->var_slots;
-    int use_wide_holes = !use_classic_holes && !fixed_homes && f->nvars && f->nvars <= 256 && f->nb <= 512 && a->var_slots;
+    int use_classic_holes = !has_vec && !region && !fixed_homes && f->nvars && f->nvars <= 64 && f->nb <= 64 && a->var_slots;
+    int use_wide_holes = !has_vec && !use_classic_holes && !fixed_homes && f->nvars && f->nvars <= 256 && f->nb <= 512 && a->var_slots;
     int wide_changed = 0;
     size_t var_bytes = (size_t)f->nvars * sizeof *homes;
     if (use_classic_holes) {

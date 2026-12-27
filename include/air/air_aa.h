@@ -392,7 +392,7 @@ static inline int air_aa_v128_frame_access(const AirFunction *f, unsigned id,
 /* Internal helper: extract raw (addr_id, byte_width) footprints for any wide
  * vector or small-memory op independent of AIR_X64_OPT_VECTOR_AA (used both
  * by air_aa_wide_op_accesses and by private-frame DSE soundness checks). */
-static inline int air_aa_wide_op_raw(const AirValue *v,
+static inline int air_aa_wide_op_raw(const AirFunction *f, const AirValue *v,
                                      unsigned read_addrs[3],
                                      unsigned read_widths[3],
                                      unsigned *nreads_out,
@@ -407,7 +407,7 @@ static inline int air_aa_wide_op_raw(const AirValue *v,
     read_addrs[nr] = v->a; read_widths[nr++] = air_val_vec_bytes(v) ? air_val_vec_bytes(v) : 16u;
     break;
   case AIR_V128_STORE:
-    wa = v->a; ww = air_val_vec_bytes(v) ? air_val_vec_bytes(v) : 16u; hw = 1;
+    wa = v->a; ww = air_aa_vec_op_width(f, v); hw = 1;
     break;
   case AIR_V128_BIN_RR:
     wa = v->a; ww = 16u; hw = 1;
@@ -515,7 +515,7 @@ static inline int air_aa_wide_op_accesses(const AirAaFacts *fa,
     return 0;
   unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
   int hw = 0;
-  if (!air_aa_wide_op_raw(&f->v[id], raddr, rw, &nr, &wa, &ww, &hw))
+  if (!air_aa_wide_op_raw(f, &f->v[id], raddr, rw, &nr, &wa, &ww, &hw))
     return 0;
   AirAaAccess wr = {air_aa_unknown(), 0, 0, 0, 0, 0, 0, 0, 0};
   if (hw && !air_aa_wide_addr_access(fa, f, wa, ww, 1, &wr)) return 0;

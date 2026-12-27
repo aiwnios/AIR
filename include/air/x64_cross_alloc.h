@@ -138,6 +138,9 @@ static int x64_cross_range(X64CrossRanges *r, AirCross *x, unsigned id, unsigned
   gr->node_of_value[id] = node;
   X64GNode *v = gr->g.n + node;
   v->id = id;
+  /* Cross-SSA node IDs are not IR value IDs. The common coalescer uses
+   * this explicit width, and never indexes a different producer's IR. */
+  v->vec_bytes = d->bytes;
   unsigned n = 0;
   if (rf && x->f->block_counts && d->block < rf->nb) {
     uint64_t dw = (uint64_t)(x64_rf_block_freq(rf, d->block) * 64.0f + 0.5f);

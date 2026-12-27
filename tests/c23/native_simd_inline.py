@@ -25,6 +25,31 @@ void pairs(Pair *p, Pair *out, int branch) {
     *out = add(v, (Pair){1,2});
 }
 typedef struct { __m128 x, y; } VPair;
+
+/* Partial copies and operand order matter: h.lo consumes each high half,
+ * h.hi reads the same input twice. The return intentionally swaps halves.
+ * The sibling with a volatile store must not be reduced to pure arithmetic. */
+static volatile unsigned observed;
+static VPair packed_reverse(VPair a, VPair b) {
+    VPair h, r;
+    h.x = _mm_sub_ps(b.y,a.y);
+    h.y = _mm_add_ps(a.x,a.x);
+    r.y=h.x; r.x=h.y;
+    return r;
+}
+static VPair packed_observe(VPair a, VPair b) {
+    VPair r; observed++;
+    r.x=_mm_sub_ps(a.x,b.y); r.y=_mm_add_ps(b.x,a.y);
+    return r;
+}
+unsigned packed_wrapper(float *out,const float *a,const float *b,unsigned obs) {
+    VPair x={_mm_loadu_ps(a),_mm_loadu_ps(a+4)};
+    VPair y={_mm_loadu_ps(b),_mm_loadu_ps(b+4)};
+    VPair r=obs?packed_observe(x,y):packed_reverse(x,y);
+    _mm_storeu_ps(out,r.x);_mm_storeu_ps(out+4,r.y);
+    return observed;
+}
+
 void vec_fields(float *out, const float *p, int n) {
     VPair a = {_mm_loadu_ps(p), _mm_loadu_ps(p+4)};
     VPair b = {};
@@ -192,6 +217,16 @@ int main(void) {
         double hi=max_choice(x,y);
         if(memcmp(&lo,f+(a<b?i:j),4) || memcmp(&rev,f+(a<b?j:i),4) ||
            memcmp(&hi,d+(x>y?i:j),8) || memcmp(&lo,&r,4)) return 8;
+    }
+    extern unsigned packed_wrapper(float *,const float *,const float *,unsigned);
+    unsigned observed=0;
+    for (int n=0;n<64;n++) {
+        float a[8],b[8],out[10];
+        for (int j=0;j<8;j++){a[j]=(j*7+n)%19-8;b[j]=(n*11+j)%29-12;}
+        out[0]=201;out[9]=-202;
+        if(packed_wrapper(out+1,a,b,n&1)!=(observed+=(n&1)) || out[0]!=201 || out[9]!=-202) return 14;
+        for(int j=0;j<4;j++) if(out[1+j]!=(n&1?a[j]-b[4+j]:a[j]+a[j]) ||
+                                  out[5+j]!=(n&1?b[j]+a[4+j]:b[4+j]-a[4+j])) return 15;
     }
     for (int i=0;i<2;++i) {
         Pair p={4,5}, r;
