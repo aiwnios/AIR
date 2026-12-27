@@ -979,6 +979,17 @@ static void x64_loop_weights(void) {
   assert(!memcmp(weights,expected,sizeof weights));
   b[2].exit=b[5].exit=AIR_NEXT;
   assert(!x64_loop_slot_weights(&f,&a,weights));
+  /* An acyclic backward jump (non-dominating target) must not be weighted as a loop. */
+  AirBlock ac[] = {
+    BLOCK(0,1,AIR_JNZ,0,2),
+    BLOCK(1,2,AIR_RET,1,0),
+    BLOCK(2,3,AIR_JMP,0,1),
+    BLOCK(3,4,AIR_JMP,0,0), /* unreachable block targeting entry */
+  };
+  unsigned alast[] = {1,2,3,4};
+  AirAllocation aa = {.last=alast};
+  AirFunction af = {.v=v,.nv=4,.block=ac,.nb=ARRAY_SIZE(ac),.nvars=4};
+  assert(!x64_loop_slot_weights(&af,&aa,weights));
 }
 
 static uint64_t frame_call_trace;

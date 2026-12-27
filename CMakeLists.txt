@@ -266,6 +266,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_x64_scalar_sinks COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_scalar_sinks.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_x64_scalar_sinks PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_x64_u2f_rounding COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_u2f_rounding.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_x64_u2f_rounding PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_loop_forward COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/loop_forward.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")

@@ -1980,38 +1980,47 @@ static inline int x64_outgoing_arg_hint(const AirFunction *f, const AirAllocatio
       ? x64_outgoing_arg_reg(f, a, L, id) : -1;
 }
 
-/* A backward edge gives a cheap estimate of where slot traffic repeats.
- * Count only live virtual accesses. The lexical range may include cold
- * blocks, so this is a register preference, never a correctness fact. */
-/* Compute per-block loop nesting depth via a backedge difference array so
- * innermost hot loops outweigh outer loops (1 / 8 / 64 / 512 / 4096) when no
- * real PGO counts are attached. Only ranks already-valid AirVar candidates. */
+#include "x64_region_freq.h"
+
+/* Compute per-block loop nesting depth using CFG/dominance natural-loop
+ * analysis so innermost hot loops outweigh outer loops (1 / 8 / 64 / 512 /
+ * 4096) without inflating acyclic backward block indices. When PGO block
+ * counts are attached, those take precedence. Only ranks already-valid
+ * AirVar candidates. */
 static int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
                                  int *weights) {
-  int has_back = 0;
-  int diff_stk[257];
-  int *diff = f->nb <= 256u ? diff_stk : (int *)calloc(f->nb + 1u, sizeof *diff);
-  if (!diff) return 0;
-  if (diff == diff_stk) memset(diff_stk, 0, (size_t)(f->nb + 1u) * sizeof *diff_stk);
-  for (unsigned k = 0; k < f->nb; k++) {
-    const AirBlock *b = &f->block[k];
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
-      has_back = 1;
-      diff[b->target]++;
-      diff[k + 1u]--;
+  AirFlow g = {0};
+  X64RegionFreq rf = {0};
+  int has_loop = 0;
+  if (!f->block_counts) {
+    if (!x64_region_flow_build(f, &g)) return 0;
+    if (!x64_region_freq_build(f, &g, &rf)) {
+      x64_region_freq_free(&rf);
+      air_flow_free(&g);
+      return 0;
     }
-  }
-  if (!f->block_counts && !has_back) {
-    if (diff != diff_stk) free(diff);
-    return 0;
+    for (unsigned k = 0; k < f->nb; k++) {
+      if (rf.depth[k] > 0) {
+        has_loop = 1;
+        break;
+      }
+    }
+    if (!has_loop) {
+      x64_region_freq_free(&rf);
+      air_flow_free(&g);
+      return 0;
+    }
   }
   if (f->block_counts && f->x64_opt_stats) f->x64_opt_stats->pgo_loop_weighted = 1;
   memset(weights, 0, (size_t)f->nvars * sizeof *weights);
-  int depth = 0;
   for (unsigned k = 0; k < f->nb; k++) {
-    depth += diff[k];
-    unsigned d = depth > 0 ? (depth > 4 ? 4u : (unsigned)depth) : 0u;
-    uint32_t pw = f->block_counts ? f->block_counts[k] : (1u << (d * 3u));
+    uint32_t pw;
+    if (f->block_counts) {
+      pw = f->block_counts[k];
+    } else {
+      unsigned d = rf.depth[k] > 4u ? 4u : (unsigned)rf.depth[k];
+      pw = 1u << (d * 3u);
+    }
     int weight = pw > (uint32_t)INT_MAX ? INT_MAX : (int)pw;
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
@@ -2020,7 +2029,8 @@ static int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
         weights[v->imm] = weights[v->imm] > INT_MAX - weight ? INT_MAX : weights[v->imm] + weight;
     }
   }
-  if (diff != diff_stk) free(diff);
+  x64_region_freq_free(&rf);
+  air_flow_free(&g);
   return 1;
 }
 
@@ -5007,6 +5017,41 @@ static inline int x64_val_already_sext(const AirFunction *f, unsigned id, int w)
   }
 }
 
+static inline int x64_value_nonneg_u64(const AirFunction *f, unsigned id) {
+  for (unsigned n = 0; n < 8 && id < f->nv; n++) {
+    const AirValue *p = &f->v[id];
+    if (p->op == AIR_COPY) {
+      if (p->a >= id) return 0;
+      id = p->a;
+      continue;
+    }
+    if (x64_val_already_zext(f, id, 4)) return 1;
+    switch (p->op) {
+    case AIR_IMM:
+      return !p->symbol_kind && (p->imm >> 63) == 0;
+    case AIR_AND:
+      return (p->a < f->nv && f->v[p->a].op == AIR_IMM &&
+              !f->v[p->a].symbol_kind && (f->v[p->a].imm >> 63) == 0) ||
+             (p->b < f->nv && f->v[p->b].op == AIR_IMM &&
+              !f->v[p->b].symbol_kind && (f->v[p->b].imm >> 63) == 0);
+    case AIR_SHR:
+      return p->b < f->nv && f->v[p->b].op == AIR_IMM &&
+             !f->v[p->b].symbol_kind &&
+             f->v[p->b].imm >= 1u && f->v[p->b].imm < 64u;
+    case AIR_SAR:
+      return p->b < f->nv && f->v[p->b].op == AIR_IMM &&
+             !f->v[p->b].symbol_kind &&
+             f->v[p->b].imm >= 1u && f->v[p->b].imm < 64u &&
+             p->a < id && x64_value_nonneg_u64(f, p->a);
+    case AIR_ZEXT:
+      return p->aux > 0 && p->aux < 8;
+    default:
+      return 0;
+    }
+  }
+  return 0;
+}
+
 static inline int x64_cmp_matches_zf(const AirFunction *f, const AirValue *cv, int zf_val) {
   if (zf_val < 0 || cv->op != AIR_ICMP ||
       (cv->aux != AIR_CC_EQ && cv->aux != AIR_CC_NE))
@@ -5319,9 +5364,17 @@ static inline void x64_scalar_unary(X64Stream *s, const AirFunction *f, const Ai
                                     int single, int folded, X64MemOpnd *mo) {
   unsigned id = f->v[i].a;
   if (L->scalar_fp_mem && (folded || x64_scalar_spill_rhs(f, a, L, i, id, mo))) {
+    x64_ps_op(s, 0x57, dst, dst);
     x64_scalar_op_mem(s, op, dst, dst, mo->base_reg, mo->index_reg, mo->scale, mo->disp, single);
   } else {
     unsigned src = x64_read_xmm(s, f, a, L, id, dst);
+    if (dst != src) {
+      if (s->use_vex_sse) {
+        x64_scalar_binary(s, op, dst, src, src, single);
+        return;
+      }
+      x64_ps_op(s, 0x57, dst, dst);
+    }
     x64_scalar_op(s, op, dst, src, single);
   }
 }
@@ -6716,33 +6769,27 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       case AIR_U2F: {
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
         unsigned src = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
-        if (v->type == AIR_F32) {
-          x64_test_rr(s, src, src);
-          unsigned nonnegative = x64_jcc_rel32(s, 9 /* jns */);
-          /* Preserve a sticky low bit before converting x>>1 and doubling. */
-          x64_mov(s, L->tmp1, src);
-          x64_shift_imm(s, 5 /* shr */, L->tmp1, 1);
-          x64_mov(s, L->tmp0, src);
-          x64_alu_imm32(s, 4 /* and */, L->tmp0, 1);
-          x64_rr(s, 0x0b, L->tmp1, L->tmp0);
-          x64_cvtsi2scalar(s, dst, L->tmp1, 1);
-          x64_scalar_op(s, 0x58, dst, dst, 1);
-          unsigned done = x64_jmp_rel32(s);
-          x64_patch_rel32(s, nonnegative, (int32_t)(s->len-(nonnegative+4)));
-          x64_cvtsi2scalar(s, dst, src, 1);
-          x64_patch_rel32(s, done, (int32_t)(s->len-(done+4)));
+        int single = v->type == AIR_F32;
+        if (x64_value_nonneg_u64(f, v->a)) {
+          x64_cvtsi2scalar(s, dst, src, single);
           x64_store_result_xmm(s, a, L, i, dst);
           break;
         }
-        /* (src >> 1) * 2.0 + (src & 1) */
+        x64_test_rr(s, src, src);
+        unsigned nonnegative = x64_jcc_rel32(s, 9 /* jns */);
+        /* For values with bit 63 set, halve with a sticky low bit before
+         * converting and doubling to avoid double rounding in both F32 and F64. */
         x64_mov(s, L->tmp1, src);
         x64_shift_imm(s, 5 /* shr */, L->tmp1, 1);
-        x64_cvtsi2sd(s, dst, L->tmp1);
-        x64_sd_op(s, 0x58, dst, dst); /* addsd dst, dst */
-        x64_mov(s, L->tmp1, src);
-        x64_alu_imm32(s, 4 /* and */, L->tmp1, 1);
-        x64_cvtsi2sd(s, x64_xmm_tmp1, L->tmp1);
-        x64_sd_op(s, 0x58, dst, x64_xmm_tmp1);
+        x64_mov(s, L->tmp0, src);
+        x64_alu_imm32(s, 4 /* and */, L->tmp0, 1);
+        x64_rr(s, 0x0b, L->tmp1, L->tmp0);
+        x64_cvtsi2scalar(s, dst, L->tmp1, single);
+        x64_scalar_op(s, 0x58, dst, dst, single);
+        unsigned done = x64_jmp_rel32(s);
+        x64_patch_rel32(s, nonnegative, (int32_t)(s->len-(nonnegative+4)));
+        x64_cvtsi2scalar(s, dst, src, single);
+        x64_patch_rel32(s, done, (int32_t)(s->len-(done+4)));
         x64_store_result_xmm(s, a, L, i, dst);
         break;
       }

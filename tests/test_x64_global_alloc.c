@@ -326,7 +326,41 @@ static void loop_home(void) {
   assert(home == 8 && slot == -1 && a.var_slots == 0);
 }
 
+static void acyclic_backward_weights(void) {
+  /* Acyclic CFG with backward edge b2 -> b1 (b1 does not dominate b2) and
+   * an unreachable block b3 jumping backward to b0: every block must stay 1. */
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=2},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=3},
+  };
+  AirBlock ab[] = {
+    {.start=0,.end=1,.exit=AIR_JNZ,.result=0,.target=2},
+    {.start=1,.end=2,.exit=AIR_RET,.result=1},
+    {.start=2,.end=3,.exit=AIR_JMP,.target=1},
+    {.start=3,.end=4,.exit=AIR_JMP,.target=0},
+  };
+  uint8_t abi = 0;
+  AirFunction af = {.v=v,.nv=4,.block=ab,.nb=4,.argc=1,.param_f64=&abi};
+  unsigned w[4] = {0};
+  x64_global_block_weights(&af, w);
+  for (unsigned k = 0; k < 4; k++) assert(w[k] == 1u);
+
+  /* A real natural loop b1 <-> b1 elevates b1 while keeping b0 and b2 at 1. */
+  AirBlock lb[] = {
+    {.start=0,.end=1,.exit=AIR_NEXT},
+    {.start=1,.end=2,.exit=AIR_JNZ,.result=1,.target=1},
+    {.start=2,.end=3,.exit=AIR_RET,.result=2},
+  };
+  AirFunction lf = {.v=v,.nv=3,.block=lb,.nb=3,.argc=1,.param_f64=&abi};
+  unsigned lw[3] = {0};
+  x64_global_block_weights(&lf, lw);
+  assert(lw[0] == 1u && lw[1] > 1u && lw[2] == 1u);
+}
+
 int main(void) {
+  acyclic_backward_weights();
   loop_home();
   large_slot_snapshot(0);
   large_slot_snapshot(1);

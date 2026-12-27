@@ -5,6 +5,7 @@
 #pragma once
 
 #include "block_ir.h"
+#include "x64_region_freq.h"
 
 /* ------------------------------------------------------------------ */
 /* Units and the register sweep                                        */
@@ -81,29 +82,29 @@ static int x64_has_in_range(const unsigned *v, unsigned n, unsigned start, unsig
   return j < n && v[j] < end;
 }
 
-/* Weight per block: PGO counts when present, else a loop-membership guess.
- * The natural-loop span of each backedge is marked with a difference array;
- * this is only a ranking, never a correctness input. */
+/* Weight per block: PGO counts when present, else CFG/dominance natural-loop
+ * nesting depth (never lexical backward block indices). Falls back to uniform
+ * weight 1 when the CFG cannot be analyzed (e.g. indirect jumps). */
 static void x64_global_block_weights(const AirFunction *f, unsigned *weight) {
-  int *diff = (int *)calloc(f->nb + 1, sizeof *diff);
-  if (!diff) {
-    for (unsigned k = 0; k < f->nb; k++) weight[k] = 1;
+  if (f->block_counts) {
+    for (unsigned k = 0; k < f->nb; k++) {
+      uint32_t c = f->block_counts[k];
+      weight[k] = c ? c : 1u;
+    }
     return;
   }
-  for (unsigned k = 0; k < f->nb; k++) {
-    const AirBlock *b = &f->block[k];
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target < k) {
-      diff[b->target]++;
-      diff[k + 1]--;
+  AirFlow g = {0};
+  X64RegionFreq rf = {0};
+  if (x64_region_flow_build(f, &g) && x64_region_freq_build(f, &g, &rf)) {
+    for (unsigned k = 0; k < f->nb; k++) {
+      unsigned d = rf.depth[k];
+      weight[k] = d > 3u ? 512u : (1u << d);
     }
+  } else {
+    for (unsigned k = 0; k < f->nb; k++) weight[k] = 1u;
   }
-  int d = 0;
-  for (unsigned k = 0; k < f->nb; k++) {
-    d += diff[k];
-    uint32_t c = f->block_counts ? f->block_counts[k] : 0;
-    weight[k] = c ? c : (d > 3 ? 512u : (1u << (unsigned)d));
-  }
-  free(diff);
+  x64_region_freq_free(&rf);
+  air_flow_free(&g);
 }
 
 /* True when the value needs no register home of its own. */

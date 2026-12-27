@@ -869,6 +869,9 @@ static inline void x64_ucomisd(X64Stream *s, unsigned a, unsigned b) {
 }
 static inline void x64_cvtsi2scalar(X64Stream *s, unsigned dst_xmm, unsigned src_gpr, int single) {
   if (dst_xmm >= 16 || src_gpr >= 16) { s->failed = 1; return; }
+  /* Break false dependency on the prior value of dst_xmm; cvtsi2s[sd] merges
+   * into the upper lanes in both legacy SSE and VEX encodings. */
+  x64_ps_op(s, 0x57, dst_xmm, dst_xmm);
   if (s->use_vex_sse) {
     x64_vex128_sib_w(s, dst_xmm, dst_xmm, src_gpr, 0, single ? 2u : 3u, 1, 1);
     x64_put(s, 0x2a, 1);
