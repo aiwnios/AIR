@@ -10,14 +10,14 @@
 typedef struct {
   unsigned block,entry_writer;
   uint8_t private_bytes;
-  bool exported,virtual_local;
+  bool exported,virtual_local,fixed_frame;
   CirType type;
 } Value;
 typedef struct {
   const CirFn *src;
   Value *values;
   struct {uint32_t x64_opt_flags;} f;
-  unsigned promoted_locals,inner_promoted,dispatch_promoted;
+  unsigned promoted_locals,inner_promoted,dispatch_promoted,dispatch_scoped;
   bool dispatch_homes,block_provenance,indirect_mem2reg,indirect_ssa,inner_mem2reg;
   uint8_t *inline_local;
 } Fn;
@@ -56,7 +56,7 @@ static void entry_case(unsigned n,unsigned highest,unsigned failure,bool split){
   CirBlock blocks[]={{stores,n+1,n+1},{loads,n+1,n+1}};
   CirFn fn={.blocks=blocks,.len=2,.next_id=max};
   Fn s={.src=&fn,.values=values};
-  reset(failure);plan_scoped_mem2reg(&s,false);
+  reset(failure);plan_scoped_mem2reg(&s,false,NULL);
   unsigned want=n>2048||failure||!split?0:n;
   CHECK(s.promoted_locals==want);CHECK(!live);
   CHECK(attempts==(n&&n<=2048?1:0));
@@ -73,7 +73,7 @@ static void inner_case(unsigned failure){
   CirBlock blocks[]={{a,2,2},{b,3,3},{c,3,3}};
   CirFn fn={.blocks=blocks,.len=3,.next_id=7};
   Fn s={.src=&fn,.values=v,.inner_mem2reg=true};
-  reset(failure);plan_scoped_mem2reg(&s,false);
+  reset(failure);plan_scoped_mem2reg(&s,false,NULL);
   CHECK(s.promoted_locals==(failure==1?0:failure==2?1:2));
   CHECK(s.inner_promoted==(failure?0:1));
   CHECK(v[1].virtual_local==(failure!=1));CHECK(v[2].virtual_local==(!failure));
@@ -90,7 +90,7 @@ static void edge_case(unsigned cases,bool bad_target){
   CirBlock blocks[]={{a,2,2},{b,2,2}};
   CirFn fn={.blocks=blocks,.len=2,.next_id=5};
   Fn s={.src=&fn,.values=v};
-  reset(0);plan_scoped_mem2reg(&s,false);
+  reset(0);plan_scoped_mem2reg(&s,false,NULL);
   CHECK(s.promoted_locals==(cases<4096&&!bad_target?1:0));
   CHECK(attempts==(cases<4096?1:0));CHECK(!live);
   free(rows);
@@ -116,13 +116,30 @@ static void wide_case(unsigned nb,unsigned cases,bool bypass,bool wide,unsigned 
   blocks[nb-1]=(CirBlock){end,2,2};
   CirFn fn={.blocks=blocks,.len=nb,.next_id=5};
   Fn s={.src=&fn,.values=v};
-  reset(failure);plan_scoped_mem2reg(&s,wide);
+  reset(failure);plan_scoped_mem2reg(&s,wide,NULL);
   bool fits=wide&&nb<=4096&&cases+nb-1<=16384;
   CHECK(attempts==fits&&!live);
   CHECK(v[1].virtual_local==(fits&&!bypass&&!failure));
   free(rows);free(blocks);free(jumps);
 }
+/* Integrator: exercise the separately certified dispatch cohort, including
+ * its allocation-failure rollback and fixed-frame state transition. */
+static void verified_case(unsigned failure,bool certified){
+  Value v[5]={0};v[1]=(Value){.block=1,.private_bytes=4,.exported=true,.fixed_frame=true};v[2].type=word;
+  CirInst a[]={{.op=CIR_STORE,.a=1,.b=2,.type=word},{.op=CIR_JUMP,.yes=2}};
+  CirInst b[]={{.op=CIR_LOAD,.id=3,.a=1,.type=word},{.op=CIR_RETURN}};
+  CirBlock blocks[]={{a,2,2},{b,2,2}};
+  CirFn fn={.blocks=blocks,.len=2,.next_id=5};
+  Fn s={.src=&fn,.values=v};
+  unsigned char verified[5]={0,(unsigned char)certified,0,0,0};
+  reset(failure);plan_scoped_mem2reg(&s,true,verified);
+  bool want=certified&&!failure;
+  CHECK(s.promoted_locals==want&&s.dispatch_scoped==want);
+  CHECK(v[1].virtual_local==want&&v[1].fixed_frame==!want&&v[1].exported==!want);
+  CHECK(attempts==certified&&!live);
+}
 int main(void){
+  verified_case(0,true);verified_case(1,true);verified_case(0,false);
   const unsigned counts[]={0,1,63,64,65,127,128,129,2047,2048,2049};
   for(unsigned i=0;i<sizeof counts/sizeof *counts;i++)entry_case(counts[i],0,0,true);
   entry_case(1,1,0,true);entry_case(65,0,1,true);
