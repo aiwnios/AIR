@@ -1828,7 +1828,7 @@ static void prepare(Fn *s) {
             reaching definitions. An ordinary indirect call has the same
             clobbers as a direct call, including writes through pointers. */
          (i->op==CIR_CALL&&(cir_returns_twice(i)||
-          (!i->sym&&(!s->scoped_mem2reg||s->target!=CIR_TARGET_X86_64||
+          (!i->sym&&((!s->scoped_mem2reg&&!s->direct_scalar_homes)||s->target!=CIR_TARGET_X86_64||
                      c->ms_abi||cir_ms_abi(i))))))
         s->promote_entry_locals=false;
     }
@@ -2843,8 +2843,16 @@ static void c23_sibling_calls(Fn *s){
 static bool c23_direct_scalar_shape(const CirFn *f,const CirOptions *o){
   if(!f->len||f->len>128||f->next_id>2048||f->variadic||f->gnu_setjmp||f->has_alloca||
      f->ms_abi||f->noipa||o->async_unwind||o->schedule==CIR_SCHEDULE_FAST||
-     o->code_model==CIR_ABSOLUTE_KERNEL||f->nparams>12||byref(f->result))return false;
-  for(size_t p=0;p<f->nparams;p++)if(byref(f->params[p]))return false;
+     o->code_model==CIR_ABSOLUTE_KERNEL||f->nparams>12||
+     (byref(f->result)&&!regleaf_record(f->result)))return false;
+  /* These objects keep their normal ABI and normal addressable homes.
+     Only independent scalar CIR_LOCALs that pass the existing full-use
+     proof are promoted. Decline stack-passed aggregate parameters. */
+  AbiBank bank={0};
+  for(size_t p=0;p<f->nparams;p++){
+    CirType t=f->params[p];unsigned abi=alloc_regabi(&bank,t);
+    if(byref(t)&&(!regleaf_record(t)||abi!=AIR_ABI_INTEGER))return false;
+  }
   size_t ops=0;bool private=false;
   for(size_t b=0;b<f->len;b++){
     const CirBlock *bb=&f->blocks[b];if(!bb->len||bb->len>4096-ops)return false;ops+=bb->len;
@@ -2856,7 +2864,10 @@ static bool c23_direct_scalar_shape(const CirFn *f,const CirOptions *o){
       case CIR_LOCAL:
         if(i->hi>8)return false;
         private|=!b&&i->imm<=8&&!(i->subop&CIR_LOCAL_ADDR_TAKEN);break;
-      case CIR_CALL:if(!i->sym||cir_ms_abi(i)||cir_variadic(i))return false;break;
+      case CIR_CALL:
+        if(cir_ms_abi(i)||cir_variadic(i)||(i->call_flags&CIR_CALL_NO_PROTOTYPE)||
+           (!i->sym&&!i->a))return false;
+        break;
       case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:case CIR_GNU_SETJMP:case CIR_GNU_LONGJMP:
       case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
       case CIR_STACK_SAVE:case CIR_STACK_RESTORE:case CIR_VLA_ALLOC:case CIR_ALLOCA:

@@ -58,7 +58,8 @@ with tempfile.TemporaryDirectory() as td:
         asm=(d/'unit.s').read_text();pat=r'AIR direct scalar homes step: immutable=(\d+) mutable=(\d+)'
         m=re.search(pat,asm); assert bool(m)==active,(flags,m)
         if active:assert int(m[1])+int(m[2])>0
-        for n in ('indirect','observed','with_asm'):assert f'AIR direct scalar homes {n}:' not in asm
+        if active:assert 'AIR direct scalar homes indirect:' in asm
+        for n in ('observed','with_asm'):assert f'AIR direct scalar homes {n}:' not in asm
         run(host,'unit.s','h.o','-o','run');assert run('./run')==expected,flags
         if '-fno-omit-frame-pointer' in flags:
             dump=run('objdump','-d','--disassemble=step','run')
