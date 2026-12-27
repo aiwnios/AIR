@@ -99,7 +99,7 @@ static const char *linkname(const Var *v){const char *an=fe_var_asm_name(v);retu
 /* Treat this definition and its call sites as opaque to each other. AIR
    does not clone/merge functions; the body-sensitive alternatives and
    private call-site facts below are the native IPA that needs a barrier. */
-static bool cnoipa(const Var *v){const FeAttrs *a=fe_var_attrs(v);return a&&a->noipa;}
+static bool cnoipa(const Var *v){const FeAttrs *a=fe_var_attrs(v);return (a&&a->noipa)||(v->rare&&v->rare->has_musttail);}
 static CV ci(CL *c,CirInst i){
   if(c->ended)fe_error(i.loc,"internal: instruction after C IR terminator");
   return cir_push(c->f,c->block,i);

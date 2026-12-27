@@ -201,6 +201,9 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
         scope=w;vendor=attr_name(w,"gnu");foreign=!vendor;w=p_next(p);
         if(w.kind!=T_IDENT)fe_error(w.loc,"expected attribute identifier after '::'");
       }
+      if(vendor&&attr_name(w,"preserve_none"))fe_error(w.loc,"preserve_none is not implemented for this target");
+      if((vendor||(scope.text&&attr_name(scope,"clang")))&&attr_name(w,"musttail"))
+        fe_error(w.loc,"musttail must be a standalone attribute immediately before return");
       FeAttrKind standard=bracket&&!vendor&&!foreign?fe_standard_attr(w):ATTR_NONE;
       if(standard)fe_attr_parse(p,&a->diagnostics,standard,w);
       else if(vendor && attr_name(w,"deprecated"))

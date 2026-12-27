@@ -621,6 +621,9 @@ void cir_verify_function(const CirFn *f) {
     for (size_t k=0;k<b->len;++k) {
       const CirInst *i=&b->inst[k];
       if (!cir_op_known(i->op)) fe_error(i->loc,"CIR: invalid opcode");
+      if(i->op==CIR_CALL&&(i->call_flags&CIR_CALL_MUSTTAIL)&&
+         (k+2!=b->len||b->inst[k+1].op!=CIR_RETURN||b->inst[k+1].a!=i->id))
+        fe_error(i->loc,"musttail call must lead directly to its matching return");
       if(i->op==CIR_SOURCE_UNREACHABLE&&(i->type.kind!=CIR_VOID||
          i->id||i->a||i->b||i->imm||i->hi||i->call_flags))
         fe_error(i->loc,"CIR: malformed source unreachable terminator");

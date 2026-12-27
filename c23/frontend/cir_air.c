@@ -1529,6 +1529,11 @@ static unsigned lower(Fn *s,const CirInst *i) {
       }
       out=x;
     }
+    if(i->call_flags&CIR_CALL_MUSTTAIL){
+      if(s->target!=CIR_TARGET_X86_64||s->llvm_module||s->f.ncalls!=llvm_before+1)
+        fe_error(i->loc,"musttail cannot lower this call to native SysV");
+      s->f.calls[llvm_before].musttail=1;
+    }
     if(s->llvm_module&&s->f.ncalls==llvm_before+1&&llvm_before<s->llvm_call_cap)
       s->llvm_calls[llvm_before]=i;
     if(nargs>16){free(args);free(types);}
@@ -2809,6 +2814,79 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
  * jumps from users of alternate calling conventions, floating return homes,
  * frame introspection, or manual/dynamic stack state. The AIR pass also
  * proves no local address escapes and rejects stack arguments and asm. */
+/* Prove frame lifetime before backend variable/SSA homes disguise compiler
+ * private addresses as cross-block escapes. Reading a scalar local does
+ * not export its address. Reject a stored frame-derived value or one
+ * crossing a call boundary; normal loads/stores through it are fine.
+ * By-value aggregate call operands name their private copy, not an
+ * escaping C pointer. No iteration limit may turn an unknown into safe. */
+static void c23_require_tail_frame(const CirFn *src){
+  uint8_t *local=fe_alloc(src->next_id);
+  bool changed;
+  do{
+    changed=false;
+    for(size_t b=0;b<src->len;b++)for(size_t n=0;n<src->blocks[b].len;n++){
+      const CirInst *i=&src->blocks[b].inst[n];
+      if(cir_returns_twice(i)||i->op==CIR_GNU_SETJMP||i->op==CIR_STACK_SAVE||
+         i->op==CIR_ALLOCA||i->op==CIR_VLA_ALLOC||i->op==CIR_FRAME_ADDRESS||
+         i->op==CIR_RETURN_ADDRESS)
+        fe_error(i->loc,"musttail cannot discard dynamic or inspected frame state");
+      if(!i->id||local[i->id])continue;
+      bool dep=i->op==CIR_LOCAL;
+      if(i->op!=CIR_LOAD&&i->op!=CIR_CALL&&i->op!=CIR_PARAM&&i->op!=CIR_SYMBOL&&
+         i->op!=CIR_TLS_ADDR&&i->op!=CIR_LABEL_ADDR&&i->op!=CIR_CONST&&
+         i->op!=CIR_FCONST&&i->op!=CIR_EQ&&i->op!=CIR_NE&&i->op!=CIR_LT&&
+         i->op!=CIR_LE&&i->op!=CIR_GT&&i->op!=CIR_GE){
+        dep|=(i->a&&local[i->a])||(i->b&&local[i->b]);
+      }
+      if(dep){local[i->id]=1;changed=true;}
+    }
+  }while(changed);
+  for(size_t b=0;b<src->len;b++)for(size_t n=0;n<src->blocks[b].len;n++){
+    const CirInst *i=&src->blocks[b].inst[n];
+    if(i->op==CIR_STORE&&i->b&&local[i->b])
+      fe_error(i->loc,"musttail cannot discard a frame whose address is stored");
+    if(i->op==CIR_CALL){
+      const CirId *args=cir_args(i);const CirType *at=cir_arg_types(i);
+      if(i->a&&local[i->a])fe_error(i->loc,"musttail cannot use a frame-derived call target");
+      for(size_t j=0;j<cir_nargs(i);j++)if(local[args[j]]&&(!at||at[j].kind!=CIR_AGG))
+        fe_error(i->loc,"musttail cannot discard a local address passed to a call");
+    }
+  }
+  free(local);
+}
+static void c23_require_tail_calls(Fn *s){
+  AirFunction *f=&s->f;
+  bool checked=false;
+  for(unsigned k=0;k<f->nb;++k){
+    AirBlock *b=&f->block[k];
+    for(unsigned j=b->start;j<b->end;++j){
+      AirValue *v=&f->v[j];
+      if(v->op!=AIR_CALL||!f->calls[v->aux].musttail)continue;
+      if(!checked){
+        if(f->has_setjmp||f->npins||f->nasms||s->src->has_alloca||f->x64_realign_rsp||f->is_vararg||f->sysv_ret_abi)
+          fe_error(s->src->loc,"musttail cannot discard an escaping or unsupported frame in '%s'",s->src->name);
+        c23_require_tail_frame(s->src);
+        checked=true;
+      }
+      /* Internal scalar returns can normalize the very same call's result.
+       * Removing that extension is ABI-correct because prototypes match. */
+      unsigned r=b->result;
+      if(b->exit!=AIR_RET||r>=f->nv)fe_error(s->src->loc,"musttail did not reach return");
+      while(r>j&&(f->v[r].op==AIR_COPY||f->v[r].op==AIR_ZEXT||f->v[r].op==AIR_SEXT))
+        r=f->v[r].a;
+      bool void_zero=s->src->result.kind==CIR_VOID&&f->v[r].op==AIR_IMM&&!f->v[r].imm;
+      if(r!=j&&!void_zero)fe_error(s->src->loc,"musttail would require work after the call");
+      for(unsigned n=j+1;n<b->end;++n){
+        AirOp op=f->v[n].op;
+        if(op!=AIR_NOP&&op!=AIR_COPY&&op!=AIR_SEXT&&op!=AIR_ZEXT&&!(void_zero&&n==r))
+          fe_error(s->src->loc,"musttail would require post-call instructions");
+        f->v[n].op=AIR_NOP;
+      }
+      b->result=j;f->calls[v->aux].is_sibling_tail=1;
+    }
+  }
+}
 static void c23_sibling_calls(Fn *s){
   AirFunction *f=&s->f;
   const bool risc=s->target==CIR_TARGET_AARCH64||s->target==CIR_TARGET_RV64;
@@ -4044,6 +4122,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(s.src->ms_abi&&s.f.x64_no_sse)require_ms_entry_gpr_lowering(&s);
     /* Keep unwind-bearing functions as ordinary calls until the combined
        tail-edge and unwind transitions have an independent runtime oracle. */
+    if(s.src->noipa)c23_require_tail_calls(&s);
     if(options&&options->sibling_calls&&!options->async_unwind&&!s.src->ms_abi&&
        (s.target==CIR_TARGET_X86_64||
         ((s.target==CIR_TARGET_AARCH64||s.target==CIR_TARGET_RV64)&&
@@ -4495,6 +4574,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(!compiled){
       air_pgo_hints_free(&pgo_hints);
       SrcLoc l=s.at;if(err.line)l.line=err.line;
+      for(unsigned cn=0;cn<s.f.ncalls;++cn)
+        if(s.f.calls[cn].musttail)fe_error(l,"musttail transfer in '%s' was not emitted: %s",s.src->name,err.message?err.message:"backend failure");
       fe_error(l,"CIR to AIR: %s: %s",s.src->name,err.message?err.message:"backend failure");
     }
     air_pgo_hints_free(&pgo_hints);

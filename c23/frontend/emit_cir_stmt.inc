@@ -587,6 +587,32 @@ static void cstmt(CL *c,const Stmt *s){
     case S_EXPR:if(s->expr)cstatement_value(c,s->expr);break;
     case S_DECL:cdecl(c,s);break;
     case S_RETURN:{
+      if(s->musttail){
+        if(c->m->lto||c->m->llvm_source_name)fe_error(s->loc,"musttail requires native source AOT");
+        if(c->inline_return||chas_cleanup(c)||c->fn->has_nested)
+          fe_error(s->loc,"musttail cannot leave a cleanup, nested or inlined frame");
+        /* Evaluate arguments as normal before issuing the mandatory call.
+         * Do not substitute builtins, inline the callee, or run post-call
+         * conversions; the caller and callee have matching C prototypes. */
+        const Expr *e=s->expr;
+        if(!e||e->kind!=X_CALL)fe_error(s->loc,"musttail return requires an unconverted call");
+        const Expr *target=e->a;
+        while(target->kind==X_ADDR)target=target->a;
+        const Var *v=target->kind==X_VAR&&target->var->kind==V_FUNCTION?target->var:NULL;
+        CirInst i={.op=CIR_CALL,.type=cir_type(e->type),.loc=s->loc,.call_flags=CIR_CALL_MUSTTAIL};
+        if(v){
+          const FeAttrs *a=fe_var_attrs(v);
+          if(fe_var_lexical_owner(v)||(a&&a->returns_twice)||cir_setjmp_symbol_arity(linkname(v)))
+            fe_error(s->loc,"musttail cannot target a nested or returns-twice function");
+          i.sym=linkname(v);
+        }else i.a=cexpr(c,e->a);
+        size_t n=0;for(const Expr *p=e->b;p;p=p->next)++n;
+        i.call=cir_call_alloc(n,0,true);n=0;
+        for(const Expr *p=e->b;p;p=p->next){
+          i.call->args[n]=cexpr(c,p);i.call->arg_types[n++]=cir_type(p->type);
+        }
+        cret(c,ci(c,i),s->loc);break;
+      }
       if(c->m->tail_cond_returns&&!c->inline_return&&!c->f->ms_abi&&!c->f->variadic&&
          !c->active&&!c->fn->has_nested&&!fe_var_lexical_owner(c->fn)&&
          s->expr&&ctail_identity(s->expr)->kind==X_COND&&ctail_cond_arm(s->expr,8)){

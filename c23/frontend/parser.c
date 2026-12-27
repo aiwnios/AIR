@@ -1696,11 +1696,53 @@ Stmt *p_stmt(Parser *p){
     p->options->parse_observe(p->options->parse_observe_ctx,FE_PARSE_STMT,first,p->pos,s);
   return s;
 }
+/* musttail has statement semantics, not an ignorable declaration hint.
+ * Recognize the standalone GNU spelling and its C23 vendor equivalent.
+ * Other placements, attribute lists and arguments fail closed. */
+static bool accept_musttail(Parser *p){
+  size_t mark=p->pos;
+  bool gnu=p_accept(p,"__attribute__")||p_accept(p,"__attribute");
+  if(gnu){
+    if(!p_accept(p,"(")||!p_accept(p,"("))goto miss;
+  }else if(!p_accept(p,"[")||!p_accept(p,"[")||
+           !(p_accept(p,"gnu")||p_accept(p,"clang"))||!p_accept(p,"::"))goto miss;
+  if(!p_accept(p,"musttail")&&!p_accept(p,"__musttail__"))goto miss;
+  if(!p_accept(p,gnu?")":"]")||!p_accept(p,gnu?")":"]"))
+    fe_error(p_peek(p).loc,"musttail does not take arguments or share an attribute list");
+  return true;
+miss:p->pos=mark;return false;
+}
+static bool musttail_word(Type *t){
+  return t->kind==TY_PTR||(t->kind==TY_INT&&t->bits<=64);
+}
+static void check_musttail(Parser *p,Expr *e,SrcLoc at){
+  if(e->kind!=X_CALL)fe_error(at,"musttail requires returning a call without conversion");
+  Type *ft=e->a->type;if(ft->kind==TY_PTR)ft=ft->base;
+  Type *here=fe_var_definition_type(p->function);
+  if(ft->kind!=TY_FN||!ft->prototype||!here->prototype||ft->vararg||here->vararg||
+     ft->ms_abi||here->ms_abi||!fe_types_compatible(here,ft,true))
+    fe_error(at,"musttail requires matching nonvariadic SysV prototypes");
+  if(here->base->kind!=TY_VOID&&!musttail_word(here->base))
+    fe_error(at,"musttail requires a scalar integer, pointer or void result");
+  unsigned n=0;
+  for(Var *v=ft->params;v;v=v->next)
+    if(++n>6||!musttail_word(v->type))
+      fe_error(at,"musttail supports up to six integer or pointer arguments");
+  if(fe_var_lexical_owner(p->function))fe_error(at,"musttail cannot transfer a nested frame");
+  fe_var_rare_ensure(p->function)->has_musttail=true;
+}
 static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
   Tok t=p_peek(p); Context *c=p->scope->ctx;
   size_t first=p->pos;
   /* Rewind only for declarations so the type parser can apply attributes
    * such as gnu::aligned instead of discarding them as statement hints. */
+  bool mandatory=accept_musttail(p);
+  if(mandatory){
+    t=p_peek(p);
+    if(!fe_eq(t,"return"))fe_error(t.loc,"musttail must precede return");
+    if(!p->options||!p->options->native_musttail)
+      fe_error(t.loc,"musttail requires the native x86-64 SysV C target without unwind instrumentation");
+  }
   size_t attrs=p->pos;
   FeAttrs *label_attrs=NULL;
   if (bracket_attributes(p)) {
@@ -1727,13 +1769,15 @@ static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
     return s;
   }
   if (p_accept(p,"return")) {
-    s->kind=S_RETURN;
+    s->kind=S_RETURN;s->musttail=mandatory;
     if (p_accept(p,";")) {
+      if(mandatory)fe_error(t.loc,"musttail requires returning a call");
       if (p->function->type->base->kind!=TY_VOID) fe_error(t.loc,"non-void function must return a value");
     } else {
       Expr *e=p_expr(p); Type *ret=p->function->type->base;
+      if(mandatory)check_musttail(p,e,t.loc);
       if (ret->kind==TY_VOID && e->type->kind!=TY_VOID) fe_error(t.loc,"value returned from void function");
-      s->expr=ret->kind==TY_VOID?e:p_assign_value(p,e,ret); p_expect(p,";");
+      s->expr=mandatory||ret->kind==TY_VOID?e:p_assign_value(p,e,ret); p_expect(p,";");
     }
     return s;
   }

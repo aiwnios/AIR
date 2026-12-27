@@ -51,3 +51,21 @@ Only C23 and GNU modes accept standard attribute syntax; the standalone
 semantic test also checks rejection in strict C17. Existing GNU layout
 attributes are independent of these warnings. This patch does not implement
 `fallthrough`, `noreturn`, `unsequenced`, or `reproducible` semantics.
+
+### Required tail transfers on native x86-64 SysV
+
+A standalone `__attribute__((musttail))`, `[[gnu::musttail]]`, or
+`[[clang::musttail]]` immediately before `return f(...);` requires a
+tail transfer. This is separate from advisory `-foptimize-sibling-calls`:
+a supported annotated edge remains a jump at `-O0` and under
+`-fno-optimize-sibling-calls`. Unsupported edges produce a diagnostic
+instead of an ordinary call and return.
+
+The initial source-AOT implementation requires matching nonvariadic prototypes,
+at most six integer/pointer parameters, and a void, integer, or pointer result.
+Both direct and function-pointer targets work. Other targets, other calling
+conventions, unwinding instrumentation, dynamic or escaped frames, pending
+cleanups, and aggregate/floating signatures are not covered. The caller's
+automatic objects do not outlive the transfer. The frame check is conservative:
+storing a frame-derived pointer or passing it as a scalar argument can reject
+the whole function even if a particular helper would not retain it.

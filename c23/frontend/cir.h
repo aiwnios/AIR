@@ -92,6 +92,7 @@ enum {
   CIR_CALL_MS_ABI         = 4,
   CIR_CALL_PRIVATE_DIRECT = 8,
   CIR_CALL_LTO_CANDIDATE  = 16,
+  CIR_CALL_MUSTTAIL       = 64, /* required native transfer, not a heuristic */
   CIR_CALL_NO_PROTOTYPE   = 32, /* LLVM validation: not a C23 (...) prototype */
 };
 

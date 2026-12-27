@@ -9412,6 +9412,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (ni_t > x64_abi.n_arg_gprs || nf_t > x64_abi.n_arg_xmms) is_tail = 0;
 #endif
         }
+        if (c->musttail && !is_tail) return 0; /* Never silently degrade the guarantee. */
         if (!is_tail && x64_parallel_call_ok(f, L, c)) {
           if (!x64_parallel_call(s, f, a, L, v, c, off)) return 0;
           if (scalar_result_used && !x64_call_result_feeds_ext(f, a, b, i)) {
@@ -9653,7 +9654,21 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         /* Stack and XMM arguments are already placed. Use straight
          * register moves for the remaining variadic GPR arguments when
          * the cycle scratch is reserved and cannot be the callee. */
-        if (c->is_vararg && !f->npins && !L->opaque_asm) {
+        /* The approved native integer sibling transfer has the same
+         * parallel-copy contract as an ordinary call. The indirect target
+         * must survive both the cycle scratch and epilogue. Stay on the
+         * old path for mixed classes, custom ABIs or rematerialization
+         * depending on a register which an earlier copy may overwrite. */
+        int tail_moves = is_tail && f->is_aot && !L->abi.explicit_profile &&
+                         !L->classic_pop && !nxmm_a && !L->opaque_asm &&
+                         !f->npins && (c->is_short || callee_reg == L->tmp1) &&
+                         L->tmp1 != L->tmp2 && x64_parallel_call_ok(f,L,c);
+        for (int j=0; tail_moves && j<ngpr_a; ++j) {
+          unsigned vid=f->call_args[c->arg_start+(unsigned)gpr_arg_idx[j]].val;
+          if (x64_reg_at(a,vid,s->value_pos)<0 && f->v[vid].op!=AIR_IMM &&
+              x64_spill_at(a,vid,s->value_pos)<0) tail_moves=0;
+        }
+        if (tail_moves || (c->is_vararg && !f->npins && !L->opaque_asm)) {
           x64_parallel_int_args(s, f, a, L, c, gpr_arg_idx, (unsigned)ngpr_a);
         } else {
           int gpr_pushed[X64_INLINE_GPR_ARGS] = {0};

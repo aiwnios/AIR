@@ -807,6 +807,10 @@ int main(int argc,char **argv) {
       active_abi.preset != AIR_ABI_SYSV && active_abi.preset != AIR_ABI_MS)
     fe_error((SrcLoc){0},"-mabi= expects sysv or ms for x86-64 C");
   o.x64_default_ms_abi=active_abi.preset==AIR_ABI_MS;
+  o.native_musttail=is_native_air&&!emit_wasm&&o.target==FE_TARGET_X86_64&&
+    active_abi.preset==AIR_ABI_SYSV&&!explicit_mabi&&!o.assembler_i386&&
+    !o.holyc&&!o.jit&&!kernel&&!cir_options.async_unwind&&
+    !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
   if (o.tls_model_spec && air_tls_model_parse(o.tls_model_spec,&active_abi.tls_model)!=0) {
     fe_error((SrcLoc){0},"invalid -mtls-model=: %s",o.tls_model_spec);
   }
@@ -1146,6 +1150,11 @@ int main(int argc,char **argv) {
        individual function only after inspecting its complete dispatch CFG. */
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_WIDE_FLOW,
                      cir_options.large_dispatch_slots&&indirect_ssa>=0);
+    /* The backend can rediscover sibling tails after scheduling. Carry the
+       producer's choice through that pass rather than only skipping CIR's
+       early marker. This opt-out does not change library/JIT defaults. */
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_NO_SIBLING_TCO,
+      native_cross_x64 && (!cir_options.sibling_calls || cir_options.async_unwind));
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_X64_BUCKET_LAYOUT,
       native_cross_x64&&!explicit_mabi&&x64_bucket_layout&&opt_tier>=1&&
       !debug&&!cir_options.async_unwind&&!cir_options.pgo_gen_path);

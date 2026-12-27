@@ -388,6 +388,7 @@ typedef struct {
   uint8_t x64_skip_rax_setup; /* private no-SSE variadic callee does not read AL */
   uint8_t x64_ms_abi; /* outbound fixed-prototype integer/pointer Microsoft x64 edge */
   uint8_t x64_tls_gd;
+  uint8_t musttail; /* producer requires a native transfer; never lower to call+ret */
   int tls_gd_data_idx;
   unsigned vararg_fixed; /* ABI slots before the default-promoted tail, including hidden sret */
   uint8_t ipra_valid;       /* Exact private-callee clobber masks below are valid. */

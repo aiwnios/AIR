@@ -112,6 +112,7 @@ typedef struct {
       preprocessed_linemarkers : 1, no_warn_overflow : 1,
       no_warn_switch_range : 1,
       no_warn_varargs : 1, gnuc_custom : 1, write_strings : 1,
+      native_musttail : 1, /* scalar x86-64 SysV AOT guarantee */
       distinct_unreachable : 1; /* opt-in native source CIR semantics */
   uint32_t x64_subfeatures; /* validated ISA contract for intrinsic headers */
   unsigned char x64_isa; /* initial command-line target, before file-scope pragmas */
@@ -536,6 +537,7 @@ typedef struct {
   Var *cleanup_fn; /* GNU cleanup: direct function taking this automatic object's address */
   Var *link_alias; /* validated GNU alias target (no storage or body on the alias) */
   unsigned capture_slot; /* one-based object slot in enclosing nested-fn frame */
+  bool has_musttail; /* do not inline away a mandatory transfer */
   unsigned capture_count; /* capture slot count on its owning function */
 } FeVarRare;
 struct Var {
@@ -806,6 +808,7 @@ struct Stmt {
   address_taken : 1, /* S_LABEL: referenced through GNU &&label */
   case_empty : 1, /* S_CASE: empty GNU range; reachable only by fallthrough */
   explicit_fallthrough : 1, /* S_EMPTY: validated C23 [[fallthrough]]; null statement */
+  musttail : 1, /* checked statement attribute on S_RETURN */
   has_named_control : 1; /* loop/switch targeted by C2Y named break/continue */
   SrcLoc loc;
   Stmt *next; /* next sibling statement in enclosing block or declaration group */
