@@ -623,8 +623,15 @@ int air_x64_emit_observed(AirTarget target, AirFunction *f, AirAllocation *a,
   if (!saved) f->x64_opt_stats=&temporary;
   LayoutObserver previous=current_layout_observer;
   current_layout_observer=(LayoutObserver){f->x64_opt_stats,observer,ctx};
-  int ok=target==AIR_TARGET_X64_SYSV ? air_codegen_x64_sysv(f,a,code,relocs,error)
-      : air_codegen_x64_win64(f,a,code,relocs,error);
+  int ok = 0;
+#if !defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV
+  if (target == AIR_TARGET_X64_SYSV)
+    ok = air_codegen_x64_sysv(f,a,code,relocs,error);
+#endif
+#if !defined(AIR_NO_X64_WIN64) || !AIR_NO_X64_WIN64
+  if (target == AIR_TARGET_X64_WIN64)
+    ok = air_codegen_x64_win64(f,a,code,relocs,error);
+#endif
   current_layout_observer=previous;
   f->x64_opt_stats=saved;
   return ok;

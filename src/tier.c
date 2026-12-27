@@ -702,20 +702,29 @@ static int tier_want_cross_ssa(int cfg_val, unsigned tier) {
 static int tier_codegen(AirTarget target, AirFunction *f, AirAllocation *alloc,
                         AirMachineCode *code, AirRelocs *relocs,
                         AirCompileError *error, int use_cross) {
+  (void)use_cross;
   switch (target) {
 #ifndef AIR_E2K_ONLY
+#if !defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV
   case AIR_TARGET_X64_SYSV:
     return use_cross ? air_codegen_x64_sysv_cross(f, alloc, code, relocs, error)
                      : air_codegen_x64_sysv(f, alloc, code, relocs, error);
+#endif
+#if !defined(AIR_NO_X64_WIN64) || !AIR_NO_X64_WIN64
   case AIR_TARGET_X64_WIN64:
     return air_codegen_x64_win64(f, alloc, code, relocs, error);
+#endif
+#if !defined(AIR_NO_RISC) || !AIR_NO_RISC
   case AIR_TARGET_AARCH64:
     return use_cross ? air_codegen_risc_cross(f, alloc, code, relocs, error)
                      : air_codegen_risc(0, f, alloc, code, relocs, error);
   case AIR_TARGET_RV64:
     return air_codegen_risc(1, f, alloc, code, relocs, error);
+#endif
+#if !defined(AIR_NO_S390X) || !AIR_NO_S390X
   case AIR_TARGET_S390X:
     return air_codegen_s390x(f, alloc, code, relocs, error);
+#endif
 #endif
   default:
     return air_compile_fail(error, "unsupported tiering target", 0);
