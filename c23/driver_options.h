@@ -95,6 +95,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("graph-regalloc", graph_regalloc, 0) \
   X("call-affinity", call_affinity, false) \
   X("c-block-provenance", block_provenance, -1) \
+  X("x64-frame-chain", x64_frame_chain, -1) \
   X("c-direct-scalar-homes", direct_scalar_homes, -1) \
   X("c-large-dispatch", large_dispatch_slots, -1) \
   X("c-dispatch-homes", cir_options.dispatch_homes, false) \

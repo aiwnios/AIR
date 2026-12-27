@@ -3889,7 +3889,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   if (have_fn_flags) dynamic_stack = (fn_flags & AIR_BLK_HAS_DYN_STACK) != 0;
   else for(unsigned i=0;i<f->nv;i++)if(f->v[i].op==AIR_STACK_ALLOC||f->v[i].op==AIR_STACK_RESTORE){dynamic_stack=1;break;}
   L->dynamic_stack = dynamic_stack;
-  L->leaf_noframe = !f->x64_realign_rsp && L->abi.stack_align <= 16 &&
+  L->leaf_noframe = !air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN) &&
+                    !f->x64_realign_rsp && L->abi.stack_align <= 16 &&
                     !dynamic_stack && !live_frame_ref && !have_va && !have_xmm_home && !a->has_calls && !uses_stack_arg &&
                     L->n_saved_gprs == 0 && L->n_saved_xmms == 0 &&
                     f->npins == 0 && a->var_slots == 0 && a->slots == 0 &&
@@ -4812,7 +4813,8 @@ static int x64_plan_shrink_wrap(const AirFunction *f, const AirAllocation *a,
 #else
   if (!f || !a || !L || !prefix_out || !slow_entry_out) return 0;
   if (L->leaf_noframe || (L->n_saved_gprs == 0 && L->frame_sub <= 0)) return 0;
-  if (f->x64_cfi || f->x64_debug || f->extra_frame || f->has_setjmp ||
+  if (air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN)||
+      f->x64_cfi || f->x64_debug || f->extra_frame || f->has_setjmp ||
       f->x64_gnu_setjmp || f->nasms || f->npins || f->is_vararg ||
       f->x64_realign_rsp || f->param_stack || f->nb < 3 || f->nb > 512)
     return 0;

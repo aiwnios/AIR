@@ -171,7 +171,7 @@ int main(int argc,char **argv) {
   int loop_vectorize=-1; /* -1: default on for AOT -O2/-O3; 0/1 explicit. */
   int vector_ssa=-1; /* Default on only for explicit aggressive AOT; 0/1 override. */
   bool direct_scalar=true;
-  int large_dispatch_slots=0,direct_scalar_homes=0;
+  int large_dispatch_slots=0,direct_scalar_homes=0,x64_frame_chain=0;
   int direct_locals=-1; /* Read-only entry locals: explicit aggressive default. */
   const char *march=NULL;
   int bmi_explicit=0, bmi2_explicit=0;
@@ -1146,6 +1146,10 @@ int main(int argc,char **argv) {
         (debug||cir_options.frame_pointer)&&!cir_options.async_unwind&&
         !cir_options.pgo_gen_path&&!cir_options.pgo_use_path&&opt_tier>=2&&
         (direct_scalar_homes>0||(direct_scalar_homes==0&&opt_tier>=3)));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN,
+        native_cross_x64&&native_cross_c&&cir_options.frame_pointer&&!cir_options.async_unwind&&
+        !cir_options.pgo_gen_path&&!cir_options.pgo_use_path&&!kernel&&opt_tier>=2&&
+        (x64_frame_chain>0||(x64_frame_chain==0&&opt_tier>=3)));
     /* The per-module request is not a proof. Publish WIDE_FLOW on an
        individual function only after inspecting its complete dispatch CFG. */
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_WIDE_FLOW,

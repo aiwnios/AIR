@@ -3813,6 +3813,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   bool narrow_request=scalar_sinks&&air_features_test(&native_features,AIR_OPT_FEATURE_NARROW_STORE_LOAD);
   /* This policy belongs to C lowering, not the backend or a serialized IR. */
   air_features_set(&native_features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES,0);
+  air_features_set(&native_features,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN,0);
   air_features_set(&native_features,AIR_OPT_FEATURE_SOURCE_HINTS,0);
   air_features_set(&native_features,AIR_OPT_FEATURE_VOID_RETURN,0);
   air_features_set(&native_features,AIR_OPT_FEATURE_NARROW_STORE_LOAD,0);
@@ -4156,6 +4157,30 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.src=&regleaf.fn;
     }
     translate(&s);
+    /* Previously a dummy 8-byte reservation forced rbp, costing at least
+       32 bytes of actual frame growth in an otherwise register-only leaf.
+       This typed request only *forces* a frame chain; no backend consumer
+       is permitted to ignore a real caller-supplied scratch reservation. */
+    if(options&&options->frame_pointer&&options->features_valid&&
+       air_features_test(&options->features,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN)&&
+       (s.direct_scalar_homes||regleaf.inst)&&s.f.is_aot&&s.target==CIR_TARGET_X86_64&&
+       !s.src->ms_abi&&!s.src->preserve_none&&!s.src->has_musttail&&
+       s.f.extra_frame==8&&!s.f.frame_size&&!s.f.neg_span&&
+       !s.f.ncalls&&!s.f.nasms&&!s.f.npins&&!s.f.has_setjmp&&!s.f.x64_gnu_setjmp&&
+       !s.f.x64_realign_rsp&&!s.f.is_vararg&&!s.f.x64_cfi&&!s.f.abi_profile&&
+       !s.f.param_stack&&s.f.argc<=6&&!s.f.sysv_ret_abi&&!s.f.bc_fail_fn){
+      int user_frame=0;
+      for(unsigned vi=0;vi<s.f.nv;vi++)switch(s.f.v[vi].op){
+        case AIR_FRAME_ADDR:case AIR_PIN_GET:case AIR_PIN_SET:case AIR_PIN_ADDR:
+        case AIR_STACK_ALLOC:case AIR_STACK_SAVE:case AIR_STACK_RESTORE:user_frame=1;break;
+        default:break;
+      }
+      if(!user_frame){
+        s.f.extra_frame=0;
+        air_features_set(&s.f.features,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN,1);
+        if(s.verbose_asm)fprintf(out,"\t# AIR frame chain %s: no dummy scratch\n",s.src->name);
+      }
+    }
     if(retain_trace){
       unsigned reads=0,writes=0;
       for(unsigned vi=0;vi<s.f.nv;vi++){reads+=s.f.v[vi].op==AIR_VGET;writes+=s.f.v[vi].op==AIR_VSET;}

@@ -47,6 +47,9 @@ typedef enum {
   AIR_OPT_FEATURE_C_INLINE_CONSTANT_DISPATCH = 38,
   AIR_OPT_FEATURE_NO_SIBLING_TCO = 39, /* C producer veto, including late marking */
   AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES = 40,
+  /* Force the physical RBP chain. Does not authorize dropping any real
+   * frame/scratch allocation on a shared or serialized function. */
+  AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN = 41,
   AIR_OPT_FEATURE_COUNT
 } AirOptFeatureId;
 enum { AIR_OPT_FEATURE_WORDS = (AIR_OPT_FEATURE_COUNT + 63) / 64 };
