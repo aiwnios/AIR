@@ -2480,7 +2480,12 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   /* Promote hottest AIR_F64 AirVars to XMM registers (callee-saved xmm6..15 on
    * Win64; caller-saved xmm4..13 in call-free SysV functions). */
   uint16_t xmm_var_mask = (uint16_t)assigned_xmm;
-  for (int c = 0; c < n_xmm_vars; c++) {
+  /* When the ten call-free homes are oversubscribed, share a smaller
+   * palette by liveness to leave room for expression temporaries. */
+  int color_leaf = !AIR_X64_WIN64 && n_xmm_vars && n_f64_vars > 10 &&
+      !leaf_vars && f->is_aot && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA) &&
+      !assigned && !holes && !classic && !L->abi.explicit_profile;
+  for (int c = 0; !color_leaf && c < n_xmm_vars; c++) {
     int best = -1;
     unsigned best_uses = 0;
     for (unsigned v = nassigned; v < f->nvars; v++) {
@@ -2500,6 +2505,19 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     xmm_var_mask |= (uint16_t)(1u << (unsigned)r);
     if (AIR_X64_WIN64 || L->abi.explicit_profile)
       a->saved_xmms |= (uint16_t)(1u << (unsigned)r);
+  }
+
+  /* Reserve only registers actually colored. Keep xmm0..7 available for
+   * arguments and block temporaries, xmm14..15 for emitter scratch. */
+  if (!AIR_X64_WIN64 && (a->has_calls || color_leaf) && f->is_aot && n_f64_vars &&
+      (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA) && !assigned && !holes &&
+      !classic && !have_va && !f->nasms && !f->x64_no_sse) {
+    unsigned palette = 0x3f00u & ~incoming_xmm_mask &
+        ~((1u << x64_xmm_tmp0) | (1u << x64_xmm_tmp1));
+    if (palette) x64vh_color(f, a, L, NULL, palette);
+    for (unsigned v=0; v<f->nvars; ++v)
+      if (a->var_reg[v]>=0 && air_is_xmm_type(f->vars[v].type))
+        xmm_var_mask |= (uint16_t)(1u << (unsigned)a->var_reg[v]);
   }
 
   if (holes && nassigned < f->nvars)
@@ -2956,8 +2974,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
          * needed at either side. Values that die at the call are not worth
          * a prologue save. */
         /* A typed cross-block snapshot cannot use a saved GPR or the
-         * ordinary one-word call spill. Keep the legacy scan unchanged. */
-        if (holes && v->type == AIR_SVEC) {
+         * ordinary one-word call spill, even without regional splitting. */
+        if (v->type == AIR_SVEC) {
           a->spill[i] = x64_temp_slot(&slots, v);
           continue;
         }

@@ -704,7 +704,8 @@ int main(int argc,char **argv) {
     (vplan_early_canonicalize<0&&opt_tier>=2&&is_native_air);
   cir_options.vplan_paired_reduce=vplan_paired_reduce>0||
     (vplan_paired_reduce<0&&opt_tier>=2&&is_native_air);
-  cir_options.var_home_reuse=var_home_reuse>0;
+  cir_options.var_home_reuse=var_home_reuse>0?1:
+      var_home_reuse==0&&opt_tier>=2&&cir_options.scoped_mem2reg?2:0;
   cir_options.dispatch_homes &= opt_tier>=2 && cir_options.scoped_mem2reg&&block_provenance>=0&&var_home_reuse>=0;
   cir_options.inner_mem2reg=inner_mem2reg&&opt_tier>=2;
   cir_options.graph_labels=graph_labels;

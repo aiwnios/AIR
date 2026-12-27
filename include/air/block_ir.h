@@ -2678,27 +2678,30 @@ static inline int air_small_switch_leaf(const AirFunction *f) {
 /* Mutable AIR slots have no address, unlike AIR_FRAME_ADDR memory. Calls can
  * read them only through an explicit operand (whose VGET is marked live).
  * Include every block, even one invisible to static control flow. Preserve
- * a VSET that is itself an SSA operand. The mask is exact for <=64 slots. */
+ * a VSET that is itself an SSA operand. Inlined vector and scalar records
+ * can put a function above one mask word even with few live fields. */
+enum { AIR_PRUNE_MAX_SLOTS = 512 };
 static void air_prune_unread_slot_writes(AirFunction *f, AirAllocation *a) {
-  uint64_t reads = 0;
+  uint64_t reads[AIR_PRUNE_MAX_SLOTS / 64] = {0};
+  if (!f->nvars || f->nvars > AIR_PRUNE_MAX_SLOTS) return;
   for (unsigned i = 0; i < f->nv; i++) {
     if (!a->last[i]) continue;
     const AirValue *v=&f->v[i];
     /* Liveness treats memcmp as pure; do not make a possibly trapping
      * read newly dead just because it fed an otherwise unread slot. */
     if (v->op==AIR_MEMCMP_SMALL || v->op==AIR_MEMCHR || v->op==AIR_STRLEN) return;
-    if (v->op==AIR_VGET) reads |= UINT64_C(1) << v->imm;
+    if (v->op==AIR_VGET) reads[v->imm / 64] |= UINT64_C(1) << (v->imm % 64);
   }
-  if (f->nvars && reads == (UINT64_MAX >> (64-f->nvars))) return;
+  if (f->nvars <= 64 && reads[0] == (UINT64_MAX >> (64-f->nvars))) return;
   for (unsigned v = 0; v < f->nvars; v++)
-    if (!(reads & (UINT64_C(1) << v))) f->vars[v].uses = 0;
+    if (!(reads[v / 64] & (UINT64_C(1) << (v % 64)))) f->vars[v].uses = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     int changed = 0;
     for (unsigned i = b->start; i < b->end; i++) {
       AirValue *v = &f->v[i];
       if (v->op == AIR_VSET && a->last[i] == i+1 &&
-          !(reads & (UINT64_C(1) << v->imm))) {
+          !(reads[v->imm / 64] & (UINT64_C(1) << (v->imm % 64)))) {
         v->op = AIR_NOP;
         changed = 1;
       }
@@ -3108,8 +3111,14 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
       if (v->op == AIR_VGET) {
         unsigned set = last_set[v->imm];
         if (set >= forward_from && set < i) {
-          unsigned value = f->v[set].a;
+          unsigned value = f->v[set].op == AIR_VGET ? set : f->v[set].a;
           if (f->v[value].type == v->type) source[i] = value;
+        } else if (v->type != AIR_SVEC && f->is_aot &&
+                   (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA) &&
+                   !f->nasms && !f->npins) {
+          /* A repeated read before the first local assignment also sees
+           * a single immutable version. Calls restart the window above. */
+          last_set[v->imm] = i;
         }
         continue;
       }
@@ -3592,7 +3601,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     for (unsigned k = 0; k < f->nb; k++) exit_var[k] = UINT32_MAX;
     air_thread_jumps(f, alloc, exit_var, exit_imm, source);
   }
-  if (f->nvars && f->nvars <= 64 && f->nb <= 256 && f->nv <= 4096 &&
+  if (f->nvars && f->nvars <= AIR_PRUNE_MAX_SLOTS && f->nb <= 256 && f->nv <= 4096 &&
       !f->nasms && !f->npins && !f->bc_fail_fn && !f->is_vararg)
     air_prune_unread_slot_writes(f, alloc);
   if (f->nb > 1)

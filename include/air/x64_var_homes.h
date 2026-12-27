@@ -1,6 +1,6 @@
-/* Integer AirVar liveness across actual AIR edges. This allocator shares
- * only GPRs ALREADY reserved for named variables, not the SSA temp palette.
- * Caller-saved regs and machine frame objects do not enter the graph. */
+/* AirVar liveness across actual AIR edges. GPRs must already be saved
+ * for named variables. A separate SysV XMM palette may only hold values
+ * whose live ranges avoid every call. */
 #pragma once
 
 #include <stddef.h>
@@ -55,8 +55,8 @@ static void x64vh_out(const AirFunction *f, unsigned k, const uint64_t *in,
   }
 }
 
-static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X64Layout *l,
-                                int *label_proof) {
+static void x64vh_color(const AirFunction *f, AirAllocation *a, const X64Layout *l,
+                        int *label_proof, unsigned xmm) {
   enum { MAX_VARS=2048, MAX_BLOCKS=8192, MAX_SWEEPS=128, MAX_WORD_OPS=32*1024*1024 };
   unsigned n = f->nvars, nb = f->nb, w = (n+63u)/64u;
   if (AIR_X64_WIN64 ||
@@ -64,7 +64,7 @@ static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X6
       !n || n > MAX_VARS || !nb || nb > MAX_BLOCKS ||
       f->nv > 262144u || f->nswitch_cases > 65536u || f->npins || f->has_setjmp ||
       f->x64_gnu_setjmp || f->is_vararg || l->abi.explicit_profile ||
-      l->opaque_asm || !a->saved_gprs || (!f->skip_verify && !air_valid(f))) return;
+      l->opaque_asm || (!xmm && !a->saved_gprs) || (!f->skip_verify && !air_valid(f))) return;
   unsigned ind = 0;
   for (unsigned k=0;k<nb;k++) ind += f->block[k].exit==AIR_JMPI;
   if (f->nasms) {
@@ -81,6 +81,10 @@ static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X6
     if (!air_is_xmm_type(f->vars[v].type) && (unsigned)a->var_reg[v]<16)
       pal |= 1u << (unsigned)a->var_reg[v];
   pal &= a->saved_gprs;
+  if (xmm) {
+    if (ind || f->nasms || f->bc_fail_fn || f->x64_no_sse) return;
+    pal = xmm;
+  }
   if (!pal) return;
 
   size_t nw = (size_t)nb*w;
@@ -91,10 +95,11 @@ static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X6
   uint64_t *use=sets, *def=sets+nw, *in=sets+2*nw;
   uint64_t out[(MAX_VARS+63)/64], jump[(MAX_VARS+63)/64]={0};
   uint64_t occ[16][(MAX_VARS+63)/64]={{0}};
+  uint64_t across[(MAX_VARS+63)/64]={0};
   unsigned nt=0, certified=!!f->nasms;
   for (unsigned v=0;v<n;v++) {
     ord[v].id=v;
-    if ((unsigned)a->var_reg[v]<16 && !air_is_xmm_type(f->vars[v].type))
+    if ((unsigned)a->var_reg[v]<16 && !!air_is_xmm_type(f->vars[v].type)==!!xmm)
       occ[a->var_reg[v]][v/64] |= UINT64_C(1)<<(v%64);
   }
   int *ldiff = NULL;
@@ -126,7 +131,7 @@ static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X6
       }
       if (v->op==AIR_LADDR) targets[v->aux]=1;
       if (!a->last[i] || (v->op!=AIR_VGET && v->op!=AIR_VSET) ||
-          air_is_xmm_type(f->vars[v->imm].type)) continue;
+          !!air_is_xmm_type(f->vars[v->imm].type)!=!!xmm) continue;
       unsigned x=(unsigned)v->imm,j=x/64;
       uint64_t bit=UINT64_C(1)<<(x%64);
       ord[x].score += bw;
@@ -164,8 +169,9 @@ static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X6
     x64vh_out(f,k,in,jump,w,out);
     for(unsigned i=b->end;i-- > b->start;) {
       const AirValue *v=&f->v[i];
+      if (xmm && v->op == AIR_CALL) x64vh_join(across,out,w);
       if(!a->last[i] || (v->op!=AIR_VGET && v->op!=AIR_VSET) ||
-         air_is_xmm_type(f->vars[v->imm].type))continue;
+         !!air_is_xmm_type(f->vars[v->imm].type)!=!!xmm)continue;
       unsigned x=(unsigned)v->imm;
       uint64_t bit=UINT64_C(1)<<(x%64);
       x64vh_join(adj+(size_t)x*w,out,w);
@@ -186,6 +192,7 @@ static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X6
     unsigned v=ord[idx].id;
     if(a->var_reg[v]>=0 || !read[v] || !ord[idx].score ||
        (in[v/64] & (UINT64_C(1)<<(v%64))))continue;
+    if (xmm && (across[v/64] & (UINT64_C(1)<<(v%64)))) continue;
     unsigned legal=0;
     for(unsigned m=pal;m;m&=m-1) {
       unsigned r=(unsigned)__builtin_ctz(m), j=0;
@@ -198,13 +205,18 @@ static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X6
     occ[r][v/64] |= UINT64_C(1)<<(v%64);
     ++reused;
   }
-  if(f->x64_opt_stats) {
+  if(!xmm && f->x64_opt_stats) {
     f->x64_opt_stats->home_reused+=reused;
     f->x64_opt_stats->home_indirect_sources+=ind;
     f->x64_opt_stats->home_indirect_targets+=ind?nt:0;
   }
 done:
   free(ord); free(read); free(targets); free(adj); free(sets);
+}
+
+static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X64Layout *l,
+                                int *label_proof) {
+  x64vh_color(f,a,l,label_proof,0);
 }
 
 static inline void x64vh_reuse(const AirFunction *f, AirAllocation *a, const X64Layout *l) {

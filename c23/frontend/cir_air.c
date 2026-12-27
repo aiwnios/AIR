@@ -3782,18 +3782,29 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(label_sched)s.f.x64_opt_flags|=AIR_X64_OPT_LABEL_SCHED;
       if(label_combine)s.f.x64_opt_flags|=AIR_X64_OPT_LABEL_COMBINE;
     }
+    /* The scalar allocator otherwise keeps one permanent GPR per slot.
+     * Share saved homes in mixed-class functions under register pressure.
+     * The explicit option remains necessary for GNU label dispatch. */
+    if(options&&options->var_home_reuse==2&&s.target==CIR_TARGET_X86_64&&
+       !s.src->ms_abi&&!s.f.nasms&&s.f.nvars>10&&s.f.nb>1&&
+       (s.f.x64_opt_flags&AIR_X64_OPT_VIRTUAL_SSA)){
+      for(unsigned v=0;v<s.f.nvars;v++)if(air_is_xmm_type(s.f.vars[v].type)){
+        s.f.x64_opt_flags|=AIR_X64_OPT_VAR_HOME_REUSE;
+        break;
+      }
+    }
     /* S_LABEL lowers each address-taken GNU C label to a verifier-checked
      * block-leading CIR_LABEL_MARK. An otherwise well-defined goto *p can
      * only enter a label in this function; the backend also includes LADDR.
      * Raw assembly is not covered by this promise and is rejected there. */
     if(s.target==CIR_TARGET_X86_64&&options&&!s.src->ms_abi&&
-       (options->var_home_reuse||options->graph_labels||indirect_ssa||label_sched||label_combine||indirect_sccp||indirect_gvn)){
-      if(options->var_home_reuse)s.f.x64_opt_flags|=AIR_X64_OPT_VAR_HOME_REUSE;
+       (options->var_home_reuse==1||options->graph_labels||indirect_ssa||label_sched||label_combine||indirect_sccp||indirect_gvn)){
+      if(options->var_home_reuse==1)s.f.x64_opt_flags|=AIR_X64_OPT_VAR_HOME_REUSE;
       /* Keep the native label-shaped graph experiment independent of named
        * homes. Reuse this zero-byte marker's otherwise unused immediate;
        * no AirFunction layout, flag budget or wire version changes. */
       uint64_t mark=options->graph_labels?
-        ((options->var_home_reuse||indirect_ssa||label_sched||label_combine||indirect_sccp||indirect_gvn)?AIR_X64_CLOSED_GRAPH_LABEL_MARK:AIR_X64_GRAPH_LABEL_MARK):
+        ((options->var_home_reuse==1||indirect_ssa||label_sched||label_combine||indirect_sccp||indirect_gvn)?AIR_X64_CLOSED_GRAPH_LABEL_MARK:AIR_X64_GRAPH_LABEL_MARK):
         AIR_X64_CLOSED_LABEL_MARK;
       for(unsigned vi=0;vi<s.f.nv;vi++){
         AirValue *v=&s.f.v[vi];

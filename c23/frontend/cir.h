@@ -336,7 +336,7 @@ typedef struct {
   uint8_t block_provenance;
   uint8_t x64_select; /* Native C AOT selector mask. */
   bool dispatch_homes; /* Opt-in persistent homes for switch dispatch. */
-  bool var_home_reuse; /* Experimental whole-CFG callee-save home sharing. */
+  uint8_t var_home_reuse; /* 0 disabled, 1 explicit, 2 automatic for mixed register classes. */
   bool graph_labels; /* Admit verified block-leading label dispatch to graph allocation. */
   bool cross_snapshots, cross_direct_exports; /* Explicit native AOT experiments. */
   bool call_affinity; /* Experimental outgoing SysV GPR hints; off by default. */
