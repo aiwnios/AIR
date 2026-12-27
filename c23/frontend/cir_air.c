@@ -120,6 +120,7 @@ typedef struct PlacementMark {
 } PlacementMark;
 struct RawPhase;
 typedef struct {CirId value;uint8_t shift;} DispatchWord;
+typedef struct {unsigned value;uint8_t width;} RegwordLocal;
 typedef struct FrameAsmRef {struct FrameAsmRef *next;unsigned raw_index;const char *symbol;int64_t offset;} FrameAsmRef;
 typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
@@ -139,6 +140,7 @@ typedef struct {
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
   unsigned dispatch_scoped,dispatch_promoted,hot_dispatch_promoted,dispatch_words;
   DispatchWord *dispatch_word;
+  RegwordLocal *regword_local;unsigned raw_locals;
   uint8_t *dispatch_raw_call;unsigned raw_calls;uint64_t raw_param_mask;
   bool scalar_abi_carriers,scalar_record_result;
   bool large_dispatch_slots,full_dispatch_scope,allow_closed_dispatch,dispatch_cfg,dispatch_indirect,direct_scalar_homes;
@@ -1023,6 +1025,18 @@ static unsigned lower(Fn *s,const CirInst *i) {
       return normalize(s,v,i->type);
     }
   }
+  if(s->regword_local){
+    RegwordLocal *a=s->regword_local+i->a,*b=s->regword_local+i->b;
+    if(i->op==CIR_LOCAL&&s->regword_local[i->id].width)return 0;
+    if(i->op==CIR_COPY&&(a->width||b->width)){
+      unsigned v=b->width?b->value:s->dispatch_raw_call&&s->dispatch_raw_call[i->b]?
+          get(s,i->b):put(s,AIR_LOAD,AIR_U64,get(s,i->b),0,(int)i->type.size,0);
+      if(a->width)a->value=v;else put(s,AIR_STORE,AIR_U64,get(s,i->a),v,(int)i->type.size,0);
+      return 0;
+    }
+    if(i->op==CIR_STORE&&a->width){a->value=get(s,i->b);return 0;}
+    if(i->op==CIR_LOAD&&a->width)return normalize(s,a->value,i->type);
+  }
   if(s->dispatch_raw_call){
     /* SSA carrier of a non-address-observable, one-INTEGER-eightbyte
        SysV return. A copy remains a write at the original program point. */
@@ -1031,16 +1045,6 @@ static unsigned lower(Fn *s,const CirInst *i) {
       return 0;
     }
     if(i->op==CIR_LOAD&&s->dispatch_raw_call[i->a])return normalize(s,get(s,i->a),i->type);
-  }
-  if(s->dispatch_word){
-    if(((i->op==CIR_LOCAL||i->op==CIR_PTRADD)&&s->dispatch_word[i->id].value==UINT_MAX)||
-       (i->op==CIR_STORE&&s->dispatch_word[i->a].value==UINT_MAX))return 0;
-    if(i->op==CIR_LOAD&&s->dispatch_word[i->id].value){
-      DispatchWord w=s->dispatch_word[i->id];
-      unsigned v=get(s,w.value);
-      if(w.shift)v=put(s,AIR_SHR,AIR_U64,v,rawimm(s,w.shift),0,0);
-      return normalize(s,v,i->type);
-    }
   }
   if(i->op==CIR_COPY&&s->values[i->b].sret_dest==i->a)return 0;
   if(i->op==CIR_LOCAL&&i->id==s->return_local)return return_buffer(s);
@@ -1453,9 +1457,13 @@ static unsigned lower(Fn *s,const CirInst *i) {
     unsigned args_buf[16];CirType types_buf[16];
     unsigned *args=nargs>16?fe_alloc(nargs*sizeof *args):args_buf;
     CirType *types=nargs>16?fe_alloc(nargs*sizeof *types):types_buf;
-    for(size_t n=0;n<nargs;n++){args[n]=get(s,cargs[n]);types[n]=ctypes?ctypes[n]:s->values[cargs[n]].type;}
+    for(size_t n=0;n<nargs;n++){
+      args[n]=s->regword_local&&s->regword_local[cargs[n]].width?s->regword_local[cargs[n]].value:get(s,cargs[n]);
+      types[n]=ctypes?ctypes[n]:s->values[cargs[n]].type;
+    }
     bool raw_return=s->dispatch_raw_call&&s->dispatch_raw_call[i->id],raw_args=false;
-    for(size_t n=0;s->dispatch_raw_call&&n<nargs;n++)if(s->dispatch_raw_call[cargs[n]]){
+    for(size_t n=0;n<nargs;n++)if((s->dispatch_raw_call&&s->dispatch_raw_call[cargs[n]])||
+                                 (s->regword_local&&s->regword_local[cargs[n]].width)){
       unsigned bytes=types[n].size;
       types[n]=(CirType){.kind=CIR_INT,.flags=CIR_UNSIGNED,.size=bytes,.bits=8*bytes,.align=bytes};
       raw_args=true;
@@ -1955,7 +1963,9 @@ static void prepare(Fn *s) {
   }
   plan_hot_dispatch_homes(s);
   s->scalar_record_result=s->direct_scalar_homes&&s->scalar_abi_carriers&&dispatch_integer_aggregate(c->result);
-  if(s->scalar_abi_carriers&&(s->direct_scalar_homes||s->dispatch_cfg))plan_dispatch_raw_returns(s);
+  if(s->scalar_abi_carriers&&(s->direct_scalar_homes||s->dispatch_cfg)){
+    plan_dispatch_raw_returns(s);plan_regword_locals(s);
+  }
   for(unsigned n=1;n<c->next_id;n++){
     Value *v=&s->values[n];
     if(!s->rematerialize_frame||!v->exported||v->virtual_local||v->entry_writer||
@@ -2524,12 +2534,14 @@ static void translate(Fn *s) {
         put_vec(s,AIR_V128_STORE,c->result.size,dst,sv,0,0);
         out->result=dst;
       }else{
-        out->result=term_value&&!empty_abi(c->result)?get(s,term_value):rawimm(s,0);
+        bool local_record=term_value&&s->regword_local&&s->regword_local[term_value].width;
+        out->result=local_record?s->regword_local[term_value].value:
+          term_value&&!empty_abi(c->result)?get(s,term_value):rawimm(s,0);
         /* The caller receives the low object bytes in RAX, not the
            address of our temporary. Load exactly the declared width at
            the original return point; never read padding past the object. */
         if(s->scalar_record_result){
-          if(!s->dispatch_raw_call||!s->dispatch_raw_call[term_value])
+          if(!local_record&&(!s->dispatch_raw_call||!s->dispatch_raw_call[term_value]))
             out->result=put(s,AIR_LOAD,AIR_U64,out->result,0,(int)c->result.size,0);
         }else if(f->sysv_ret_abi&&!air_x87_result_slots(f->sysv_ret_abi)){
           unsigned dst=frame(s,air_x64_result_home_bytes(f->sysv_ret_abi),8);
@@ -4101,6 +4113,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.direct_scalar_homes=ordinary_dispatch_abi&&s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
         options->scoped_mem2reg&&air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES)&&
         c23_direct_scalar_shape(s.src,options);
+#if AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI || AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
+      /* Alternative experimental translators may consume the original
+         address directly outside lower(); never publish a carrier there. */
+      s.scalar_abi_carriers=s.direct_scalar_homes=false;
+#endif
       s.large_dispatch_slots=ordinary_dispatch_abi&&options->large_dispatch_slots&&options->schedule!=CIR_SCHEDULE_FAST;
       s.full_dispatch_scope=options->large_dispatch_slots==2||
         air_function_feature_enabled(&s.f,AIR_OPT_FEATURE_CROSS_SSA);
@@ -4176,8 +4193,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                 air_function_vector_ssa_enabled(&s.f));
     }
     RegLeafView regleaf={0};
-    if(options&&s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
-       options->features_valid&&air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES)&&
+    if(s.scalar_abi_carriers&&options&&s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
        regleaf_view(s.src,&regleaf)){
       if(s.verbose_asm)fprintf(out,"\t# AIR scalar ABI leaf %s: %zu->%zu instructions\n",
                                s.src->name,s.src->blocks[0].len,regleaf.block.len);
@@ -4258,6 +4274,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if((s.raw_param_mask||s.scalar_record_result)&&(s.verbose_asm||options->opt_stats))
       fprintf(out,"\t# AIR scalar ABI interfaces %s: args=%u result=%u\n",
                   s.src->name,(unsigned)__builtin_popcountll(s.raw_param_mask),s.scalar_record_result);
+    if(s.raw_locals&&(s.verbose_asm||options->opt_stats))
+      fprintf(out,"\t# AIR private record snapshots %s: %u\n",s.src->name,s.raw_locals);
     if(s.raw_calls&&(s.verbose_asm||options->opt_stats))
       fprintf(out,"\t# AIR scalar ABI call results %s: %u\n",s.src->name,s.raw_calls);
     if(s.direct_scalar_homes&&(s.verbose_asm||options->opt_stats)){
@@ -4794,7 +4812,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     free(s.f.switches);free(s.f.switch_cases);
     free(regleaf.inst);
     free(s.debug_locs);free(s.debug_rows);
-    free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
+    free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.regword_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
     if(hazard_certs){
       for(unsigned bi=0;bi<s.f.nb;bi++)air_cir_hazard_certificate_dispose(&hazard_certs[bi]);
       free(hazard_certs);
@@ -5177,7 +5195,7 @@ static AirFunction lower_airbc_function(const CirModule *m,const CirFn *f,Names 
     if(s.f.vars[i].type==AIR_I64)s.f.vars[i].type=AIR_U64;
   for(unsigned i=0;i<s.f.nv;i++)
     if(s.f.v[i].type==AIR_I64)s.f.v[i].type=AIR_U64;
-  free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);
+  free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.regword_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);
   return s.f;
 }
 static void free_airbc_function(AirFunction *f){
