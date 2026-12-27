@@ -69,6 +69,7 @@ with tempfile.TemporaryDirectory() as td:
         want=run('./ref')
         for flags,active in [(('-O2',),False), (('-O3',),True), (('-O3','-g'),True),
                             (('-O3','--no-air-c-large-dispatch'),False),
+                            (('-O2','-g','-fno-omit-frame-pointer'),True),
                             (('-O2','--air-c-large-dispatch'),True),
                             (('-O3','-fasynchronous-unwind-tables'),False),
                             (('-O3','--no-air-c-scoped-mem2reg'),False)]:

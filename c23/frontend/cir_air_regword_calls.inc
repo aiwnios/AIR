@@ -67,29 +67,68 @@ static void plan_dispatch_raw_returns(Fn *s){
   if(s->raw_calls||s->raw_param_mask)s->dispatch_raw_call=allow;else free(allow);
 }
 
-/* Block-local by-value C objects are stable SSA snapshots, not addresses.
+/* Private by-value C objects are stable SSA snapshots, not addresses.
  * Check every use of the entry allocation and its zero-offset aliases.
- * Reject capture, volatile/partial writes, and inter-block lifetimes.
+ * Reject capture, volatile/partial writes and unproved incoming values.
  * The first access must define the whole word; preserve 1/2/4/8-byte
  * external copy reads and stores at their original sequence points. */
-typedef struct {unsigned block;uint8_t width,defined,read,bad,record,zero;} RegwordUse;
+typedef struct {
+  const unsigned *pred;
+  unsigned block,writer;
+  uint8_t width,read,bad,record,zero,cross;
+} RegwordUse;
 static void regword_note(RegwordUse *p,unsigned b,int valid,int write,int record){
   if(!p->width||p->bad)return;
-  if(!valid||(p->block&&p->block!=b+1)||(!write&&!p->defined)){p->bad=1;return;}
-  p->block=b+1;p->defined|=write;p->read|=!write;p->record|=record;
+  ++b; /* CIR block IDs are one-based. */
+  if(!valid){p->bad=1;return;}
+  if(p->block&&p->block!=b)p->cross=1;
+  p->block=b;
+  if(write)p->writer=b;
+  else{
+    /* Accept only a preceding full definition in this block or on a
+       bounded chain of sole predecessors. A join, a label, or a writer
+       later in traversal order simply misses the optimization. */
+    unsigned v=b;
+    for(unsigned n=0;n<12&&v&&v!=p->writer;n++)v=p->pred[v];
+    if(!v||v!=p->writer)p->bad=1;
+  }
+  p->read|=!write;p->record|=record;
 }
 static void plan_regword_locals(Fn *s){
   const CirFn *f=s->src;
-  if(f->preserve_none||f->has_musttail)return;
   RegwordUse *u=calloc(f->next_id,sizeof *u);
   RegwordLocal *out=calloc(f->next_id,sizeof *out);
-  if(!u||!out)goto done;
+  unsigned *pred=calloc(f->len+1,sizeof *pred);
+  if(!u||!out||!pred)goto done;
+  /* Every computed-goto destination is a label. Never infer a unique
+     predecessor there, even when there is also a direct edge. */
+  for(unsigned b=0;b<f->len;b++){
+    const CirBlock *bb=f->blocks+b;
+    const CirInst *t=bb->inst+bb->len-1;
+    if(t->op==CIR_BRANCH||t->op==CIR_JUMP)pred[t->yes]=pred[t->yes]?UINT_MAX:b+1;
+    if(t->op==CIR_BRANCH)pred[t->no]=pred[t->no]?UINT_MAX:b+1;
+    if(t->op==CIR_SWITCH){
+      pred[t->dispatch->fallback]=UINT_MAX;
+      for(size_t j=0;j<t->dispatch->count;j++)pred[t->dispatch->cases[j].target]=UINT_MAX;
+    }
+    for(size_t j=0;j<bb->len;j++){
+      const CirInst *i=bb->inst+j;
+      if(i->op==CIR_LABEL_MARK)pred[b+1]=UINT_MAX;
+      if(i->op==CIR_LABEL_ADDR)pred[i->yes]=UINT_MAX;
+      if(cir_opaque_memory_barrier(i)||cir_returns_twice(i))goto done;
+    }
+  }
+  pred[1]=0;
+  for(unsigned b=1;b<=f->len;b++)if(pred[b]==UINT_MAX)pred[b]=0;
   for(size_t k=0;k<f->blocks[0].len;k++){
     const CirInst *i=f->blocks[0].inst+k;
     if(i->op!=CIR_LOCAL||!i->id||i->hi>8||(i->imm!=1&&i->imm!=2&&i->imm!=4&&i->imm!=8))continue;
     const Value *v=&s->values[i->id];
     if(i->id!=s->return_local&&!v->virtual_local&&!v->entry_writer&&!v->block_value&&
-       (!s->dispatch_word||!s->dispatch_word[i->id].value))u[i->id].width=i->imm;
+       (!s->dispatch_word||!s->dispatch_word[i->id].value)){
+      u[i->id].width=i->imm;
+      u[i->id].pred=pred;
+    }
   }
   /* A first-field address and the aggregate retag of an inline return
      slot name the same bytes. Collect these before checking uses, since
@@ -135,6 +174,7 @@ static void plan_regword_locals(Fn *s){
   }
   for(CirId id=1;id<f->next_id;id++)if(u[id].width&&u[id].read&&u[id].record&&!u[id].bad){
     Value *v=&s->values[id];v->fixed_frame=v->exported=false;v->private_bytes=0;
+    if(u[id].cross){v->virtual_local=true;out[id].slot=id;}
     out[id].width=u[id].width;++s->raw_locals;
   }
   for(CirId id=1;id<f->next_id;id++)if(out[id].root){
@@ -143,5 +183,5 @@ static void plan_regword_locals(Fn *s){
   }
   if(s->raw_locals){s->regword_local=out;out=NULL;}
 done:
-  free(out);free(u);
+  free(pred);free(out);free(u);
 }

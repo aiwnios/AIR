@@ -58,6 +58,8 @@ with tempfile.TemporaryDirectory() as td:
     for flags,active in [(('-O3','-g','-fno-omit-frame-pointer'),True),
                          (('-O3','-fno-omit-frame-pointer'),True),
                          (('-O3','-g'),True),(('-O2','-g'),False),
+                         (('-O2','-g','-fno-omit-frame-pointer'),True),
+                         (('-O2','-fno-omit-frame-pointer','--no-air-c-direct-scalar-homes'),False),
                          (('-O2','-g','--air-c-direct-scalar-homes'),True),
                          (('-O3','-g','--no-air-c-direct-scalar-homes'),False),
                          (('-O3','-g','--no-air-c-scoped-mem2reg'),False),

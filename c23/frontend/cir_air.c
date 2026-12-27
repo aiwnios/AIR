@@ -121,7 +121,7 @@ typedef struct PlacementMark {
 } PlacementMark;
 struct RawPhase;
 typedef struct {CirId value;uint8_t shift;} DispatchWord;
-typedef struct {unsigned value;CirId root;uint8_t width;} RegwordLocal;
+typedef struct {unsigned value;CirId root,slot,stamp;uint8_t width;} RegwordLocal;
 typedef struct FrameAsmRef {struct FrameAsmRef *next;unsigned raw_index;const char *symbol;int64_t offset;} FrameAsmRef;
 typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
@@ -1017,6 +1017,24 @@ static CirId regword_root(const RegwordLocal *locals,CirId id){
 static RegwordLocal *regword(Fn *s,CirId id){
   return s->regword_local+regword_root(s->regword_local,id);
 }
+/* A CIR value is local to one AIR block. Transport a snapshot across
+ * blocks through its virtual slot, retaining repeated reads locally. */
+static unsigned regword_read(Fn *s,RegwordLocal *p){
+  if(p->slot&&p->stamp!=s->cur){
+    unsigned var=s->values[p->slot].var;
+    ++s->f.vars[var].uses;
+    p->value=put(s,AIR_VGET,AIR_U64,0,0,0,var);p->stamp=s->cur;
+  }
+  return p->value;
+}
+static void regword_write(Fn *s,RegwordLocal *p,unsigned v){
+  if(p->slot){
+    unsigned var=s->values[p->slot].var;
+    ++s->f.vars[var].uses;
+    put(s,AIR_VSET,AIR_U64,v,0,0,var);p->stamp=s->cur;
+  }
+  p->value=v;
+}
 static unsigned lower(Fn *s,const CirInst *i) {
   if(s->tail_source){
     if(i->op==CIR_STORE&&s->tail_no_store[i->a])return 0;
@@ -1049,13 +1067,13 @@ static unsigned lower(Fn *s,const CirInst *i) {
     RegwordLocal *a=regword(s,i->a),*b=regword(s,i->b);
     if(i->op==CIR_LOCAL&&s->regword_local[i->id].width)return 0;
     if(i->op==CIR_COPY&&(a->width||b->width)){
-      unsigned v=b->width?b->value:s->dispatch_raw_call&&s->dispatch_raw_call[i->b]?
+      unsigned v=b->width?regword_read(s,b):s->dispatch_raw_call&&s->dispatch_raw_call[i->b]?
           get(s,i->b):put(s,AIR_LOAD,AIR_U64,get(s,i->b),0,(int)i->type.size,0);
-      if(a->width)a->value=v;else put(s,AIR_STORE,AIR_U64,get(s,i->a),v,(int)i->type.size,0);
+      if(a->width)regword_write(s,a,v);else put(s,AIR_STORE,AIR_U64,get(s,i->a),v,(int)i->type.size,0);
       return 0;
     }
-    if(i->op==CIR_STORE&&a->width){a->value=get(s,i->b);return 0;}
-    if(i->op==CIR_LOAD&&a->width)return normalize(s,a->value,i->type);
+    if(i->op==CIR_STORE&&a->width){regword_write(s,a,get(s,i->b));return 0;}
+    if(i->op==CIR_LOAD&&a->width)return normalize(s,regword_read(s,a),i->type);
   }
   if(s->dispatch_raw_call){
     /* SSA carrier of a non-address-observable, one-INTEGER-eightbyte
@@ -1478,8 +1496,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
     unsigned *args=nargs>16?fe_alloc(nargs*sizeof *args):args_buf;
     CirType *types=nargs>16?fe_alloc(nargs*sizeof *types):types_buf;
     for(size_t n=0;n<nargs;n++){
-      const RegwordLocal *local=s->regword_local?regword(s,cargs[n]):NULL;
-      args[n]=local&&local->width?local->value:get(s,cargs[n]);
+      RegwordLocal *local=s->regword_local?regword(s,cargs[n]):NULL;
+      args[n]=local&&local->width?regword_read(s,local):get(s,cargs[n]);
       types[n]=ctypes?ctypes[n]:s->values[cargs[n]].type;
     }
     bool raw_return=s->dispatch_raw_call&&s->dispatch_raw_call[i->id],raw_args=false;
@@ -1577,6 +1595,29 @@ static unsigned lower(Fn *s,const CirInst *i) {
   default:fe_error(s->at,"CIR backend: no value lowering for opcode %u",i->op);
   }
   return normalize(s,put(s,op,at,a,b,0,0),t);
+}
+/* A value returned through an inlined int helper is often converted
+ * back to _Bool and negated before the branch. Peel only tests of zero
+ * and extensions of known booleans. Keep the original edge polarity for
+ * block numbering and probability metadata, and never invert an FP
+ * predicate (NaNs). Only the branch use changes. */
+static unsigned branch_truth(Fn *s,unsigned cond,bool negate){
+  if(s->prefer_c_fallthrough&&(s->direct_scalar_homes||s->dispatch_cfg||s->pn_private_entry_homes)){
+    const AirValue *v=s->f.v;
+    for(unsigned n=0;n<16;n++){
+      const AirValue *x=v+cond;
+      if(x->op==AIR_ZERO)negate=!negate;
+      else if(x->op==AIR_ICMP&&(x->aux==AIR_CC_EQ||x->aux==AIR_CC_NE)&&
+              v[x->b].op==AIR_IMM&&!v[x->b].symbol_kind&&!v[x->b].imm)
+        negate^=x->aux==AIR_CC_EQ;
+      else if(x->op==AIR_ZEXT||x->op==AIR_SEXT){
+        AirOp op=v[x->a].op;
+        if(op!=AIR_ZERO&&op!=AIR_ICMP&&op!=AIR_FCMP)break;
+      }else break;
+      cond=x->a;
+    }
+  }
+  return negate?put(s,AIR_ZERO,AIR_U64,cond,0,0,0):cond;
 }
 static bool invert_for_fallthrough(const Fn *s,const CirInst *term,CirId next){
   /* Both edges still lead to the same original CIR blocks. Only omit the
@@ -1989,6 +2030,9 @@ static void prepare(Fn *s) {
   s->scalar_record_result=s->direct_scalar_homes&&s->scalar_abi_carriers&&dispatch_integer_aggregate(c->result);
   if(s->scalar_abi_carriers&&(s->direct_scalar_homes||s->dispatch_cfg)){
     plan_dispatch_raw_returns(s);plan_regword_locals(s);
+  }else if(s->pn_private_entry_homes&&s->scoped_mem2reg){
+    /* Preserve the handler ABI. Only private local copies may disappear. */
+    plan_regword_locals(s);
   }
   for(unsigned n=1;n<c->next_id;n++){
     Value *v=&s->values[n];
@@ -2042,7 +2086,9 @@ static void prepare(Fn *s) {
   }
   f->param_stack=mem;
   f->ret_f64=fp(c->result);f->is_vararg=c->variadic;
-  f->c_preserve_none=(uint8_t)c->preserve_none;
+  /* Mode 2 delegates the incoming shuffle to the native emitter, where
+     the allocated destinations and the need for snapshots are known. */
+  f->c_preserve_none=s->pn_private_entry_homes?2:(uint8_t)c->preserve_none;
 }
 #if AIR_EXPERIMENTAL_SHARED_CIR_CFG
 /* Copy only a bounded scalar diamond from source CIR. The original C
@@ -2525,7 +2571,7 @@ static void translate(Fn *s) {
       /* Negate the evaluated truth, not a floating comparison: ordered
          comparisons and their complements differ for NaN. AIR folds an
          integer comparison followed by ZERO directly to inverse flags. */
-      out->result=invert?put(s,AIR_ZERO,AIR_U64,cond,0,0,0):cond;
+      out->result=branch_truth(s,cond,invert);
       unsigned source=term->source_truth;
       if(!source&&s->cold_blocks){
         bool y=s->cold_blocks[term_yes]==2,n=s->cold_blocks[term_no]==2;
@@ -2559,7 +2605,7 @@ static void translate(Fn *s) {
         out->result=dst;
       }else{
         bool local_record=term_value&&s->regword_local&&regword(s,term_value)->width;
-        out->result=local_record?regword(s,term_value)->value:
+        out->result=local_record?regword_read(s,regword(s,term_value)):
           term_value&&!empty_abi(c->result)?get(s,term_value):rawimm(s,0);
         /* The caller receives the low object bytes in RAX, not the
            address of our temporary. Load exactly the declared width at
@@ -2739,7 +2785,7 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
    * both GCC and Clang. Leave stack and return address untouched, and
    * only move parameters declared by this fixed prototype. The native
    * body can now use its usual SysV register allocator. */
-  if(c->preserve_none){
+  if(c->preserve_none&&s->f.c_preserve_none!=2){
     static const char *move[]={"mov %r12,%rdi","mov %r13,%rsi","mov %r14,%rdx","mov %r15,%rcx"};
     if(c->nparams>4)fputs("\tmov %rdi,%r8\n",out);
     if(c->nparams>5)fputs("\tmov %rsi,%r9\n",out);
@@ -3082,7 +3128,8 @@ static bool c23_direct_scalar_shape(const CirFn *f,const CirOptions *o){
     for(size_t j=0;j<bb->len;j++){
       const CirInst *i=bb->inst+j;
       if(cir_opaque_memory_barrier(i)||cir_returns_twice(i)||
-         (i->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK)))return false;
+         (i->type.flags&(CIR_VOLATILE|CIR_SEG_MASK))||
+         ((i->type.flags&CIR_ATOMIC)&&i->op!=CIR_ATOMIC_OP))return false;
       switch(i->op){
       case CIR_LOCAL:
         if(i->hi>8)return false;
@@ -3094,8 +3141,11 @@ static bool c23_direct_scalar_shape(const CirFn *f,const CirOptions *o){
       case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:case CIR_GNU_SETJMP:case CIR_GNU_LONGJMP:
       case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
       case CIR_STACK_SAVE:case CIR_STACK_RESTORE:case CIR_VLA_ALLOC:case CIR_ALLOCA:
-      case CIR_VA_START:case CIR_VA_ARG:case CIR_VA_COPY:case CIR_VA_END:
-      case CIR_TLS_ADDR:case CIR_ATOMIC_OP:return false;
+      case CIR_VA_START:case CIR_VA_ARG:case CIR_VA_COPY:case CIR_VA_END:return false;
+      case CIR_TLS_ADDR:return false;
+      case CIR_ATOMIC_OP:
+        if(i->imm!=C_ATOMIC_LOAD)return false;
+        break;
       default:break;
       }
     }

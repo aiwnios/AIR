@@ -129,7 +129,10 @@ with tempfile.TemporaryDirectory() as td:
   probe=sp.run([ref,'-E','-P','-xc','-'],input='__has_attribute(preserve_none)\n',text=True,capture_output=True)
   if probe.stdout.strip()!='1':continue
   run(ref,'-O2','-c','foreign.c','-o','foreign.o');run(ref,'-c','regs.S','-o','regs.o')
-  for flags in (['-O0'],['-O2'],['-O3-aggressive'],['-O3','-g','--air-c-direct-scalar-homes','--air-c-large-dispatch']):
+  for flags in (['-O0'],['-O2'],['-O3-aggressive'],['-O3','-g','--air-c-direct-scalar-homes','--air-c-large-dispatch'],
+                ['-O2','-g','-fno-omit-frame-pointer'],
+                ['-O3','-g','-fno-omit-frame-pointer'],
+                ['-O3','-g','-fno-omit-frame-pointer','--no-air-tail-framed-locals']):
    run(cc,*flags,'-c','air.c','-o','air.o');run(ref,'air.o','foreign.o','regs.o','-o','check');run('./check')
    dis=run('objdump','-dr','--disassemble=relay','air.o');assert re.search(r'\bjmpq?\s',dis) and not re.search(r'\bcallq?\s',dis),dis
   tested+=1

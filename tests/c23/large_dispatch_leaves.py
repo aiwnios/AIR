@@ -33,6 +33,7 @@ with tempfile.TemporaryDirectory() as t:
         cmd(host,'-O0',*defs,'unit.c','driver.c','-o','oracle',cwd=d)
         expected=cmd('./oracle',cwd=d)
         for opt,enabled in [(['-O3','-g'],True),(['-O3','--no-air-large-dispatch-leaves'],False),
+                            (['-O2','-fno-omit-frame-pointer'],True),
                             (['-O2'],False),(['-O3','--air-schedule=fast'],False)]:
             cmd(cc,*opt,*defs,'-c','unit.c','-o','unit.o',cwd=d)
             cmd(host,'unit.o','driver.c','-o','app',cwd=d);assert cmd('./app',cwd=d)==expected
@@ -51,6 +52,8 @@ with tempfile.TemporaryDirectory() as t:
          "tested(w).bits+w.bits",96),
         ("static Word tested(U x){Word a={x+1},b={x^23};if(x&2)return a;return b;}",
          "tested(w.bits).bits",96),
+        ("static U tested(Word w){if(w.bits&1){if(w.bits&4)return external(w);"
+         "return w.bits+11;}return w.bits^17;}", "tested(w)",320),
     ):
         arm=unit.replace("U run(unsigned i,U x){",helper+"\nU run(unsigned i,U x){")
         arm=arm.replace("return take(w)+","return ("+result+")+");(d/'arm.c').write_text(arm)

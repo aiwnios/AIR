@@ -30,7 +30,13 @@ def run(*a):return sp.check_output(a,text=True,stderr=sp.PIPE,timeout=40)
 with tempfile.TemporaryDirectory() as td:
  os.chdir(td);Path("edge.c").write_text(unit);Path("host.c").write_text(hostsrc)
  run(host,"-O2","edge.c","host.c","-o","ref");want=run("./ref")
- for flags,on in ((["-O3","-g","-fno-omit-frame-pointer"],True),(["-O3","-g","-fno-omit-frame-pointer","--no-air-tail-framed-locals"],False),(["-O3","-g","-fno-omit-frame-pointer","--no-air-tail-handler-homes"],False),(["-O2","-g","-fno-omit-frame-pointer"],False)):
+ framed=["-g","-fno-omit-frame-pointer"]
+ cases=[(["-O1",*framed],False)]
+ for tier in ("-O2","-O3"):
+  cases.extend([([tier,*framed],True),
+                ([tier,*framed,"--no-air-tail-framed-locals"],False),
+                ([tier,*framed,"--no-air-tail-handler-homes"],False)])
+ for flags,on in cases:
   run(cc,*flags,"-fverbose-asm","-S","edge.c","-o","edge.s");asm=Path("edge.s").read_text()
   marks={k:int(v)for k,v in re.findall(r'AIR tail framed locals (\w+): promoted=(\d+)',asm)}
   if on:assert marks.get('loop',0)>0 and 'vol' not in marks,(flags,marks)

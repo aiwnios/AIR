@@ -1123,7 +1123,10 @@ int main(int argc,char **argv) {
                         !o.x64_default_ms_abi&&!o.assembler_i386;
   bool native_cross_a64=o.target==FE_TARGET_AARCH64&&active_abi.preset==AIR_ABI_AAPCS64;
   bool native_cross_c=is_native_air&&!emit_wasm&&!o.holyc&&!o.jit&&!kernel;
-  cir_options.large_dispatch_leaves=large_dispatch_leaves&&module.inline_small&&opt_tier>=3&&
+  /* A forced frame chain at -O2 still permits private locals and
+     bounded dispatch inlining. Keep allocator and frame policy separate. */
+  bool tune_dispatch=opt_tier>=3||(opt_tier==2&&native_cross_x64&&cir_options.frame_pointer);
+  cir_options.large_dispatch_leaves=large_dispatch_leaves&&module.inline_small&&tune_dispatch&&
     native_cross_c&&o.target==FE_TARGET_X86_64&&active_abi.preset==AIR_ABI_SYSV&&
     !o.x64_default_ms_abi&&!o.assembler_i386&&!emit_llvm_ir&&!module.lto&&
     cir_options.schedule!=CIR_SCHEDULE_FAST&&!cir_options.async_unwind&&
@@ -1132,9 +1135,9 @@ int main(int argc,char **argv) {
     active_abi.preset==AIR_ABI_SYSV&&!o.x64_default_ms_abi&&!o.assembler_i386&&
     !cir_options.async_unwind&&!cir_options.pgo_gen_path&&!cir_options.pgo_use_path&&
     cir_options.scoped_mem2reg&&opt_tier>=2&&
-    (large_dispatch_slots>0||(large_dispatch_slots==0&&opt_tier>=3));
+    (large_dispatch_slots>0||(large_dispatch_slots==0&&tune_dispatch));
   if(cir_options.large_dispatch_slots&&large_dispatch_slots>0)cir_options.large_dispatch_slots=2;
-  bool native_tail_tuning=o.native_musttail&&native_cross_c&&opt_tier>=3&&!module.lto&&
+  bool native_tail_tuning=o.native_musttail&&native_cross_c&&tune_dispatch&&!module.lto&&
     cir_options.schedule!=CIR_SCHEDULE_FAST&&!cir_options.async_unwind&&
     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
   cir_options.tail_handler_homes=tail_handler_homes&&native_tail_tuning;
@@ -1153,7 +1156,7 @@ int main(int argc,char **argv) {
         native_cross_x64&&native_cross_c&&cir_options.scoped_mem2reg&&
         (debug||cir_options.frame_pointer)&&!cir_options.async_unwind&&
         !cir_options.pgo_gen_path&&!cir_options.pgo_use_path&&opt_tier>=2&&
-        (direct_scalar_homes>0||(direct_scalar_homes==0&&opt_tier>=3)));
+        (direct_scalar_homes>0||(direct_scalar_homes==0&&tune_dispatch)));
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN,
         native_cross_x64&&native_cross_c&&cir_options.frame_pointer&&!cir_options.async_unwind&&
         !cir_options.pgo_gen_path&&!cir_options.pgo_use_path&&!kernel&&opt_tier>=2&&

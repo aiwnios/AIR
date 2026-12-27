@@ -2875,6 +2875,25 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         if (a->last[i] && (f->v[i].op == AIR_VGET || f->v[i].op == AIR_VSET))
           loop_uses[f->v[i].imm] = air_pgo_add_sat(loop_uses[f->v[i].imm], w);
     }
+  /* A preserve_none handler pays no prologue cost for saved registers.
+   * Keep incoming words in the same position for the next tail transfer. */
+  if (f->c_preserve_none == 2 && !assigned && !leaf_vars && !classic && f->nb) {
+    const AirBlock *entry = f->block;
+    for (unsigned i = entry->start; i < entry->end; ++i) {
+      const AirValue *v = f->v + i;
+      if (v->op != AIR_VSET || v->imm >= f->nvars || a->var_reg[v->imm] >= 0 ||
+          air_is_xmm_type(f->vars[v->imm].type)) continue;
+      const AirValue *arg = f->v + v->a;
+      if (arg->op != AIR_ARG || arg->imm >= 4) continue;
+      for (int c = 0; c < n_cs; ++c) {
+        if (avail_cs[c] != x64_pn_args[arg->imm]) continue;
+        a->var_reg[v->imm] = avail_cs[c];
+        a->saved_gprs |= 1u << (unsigned)avail_cs[c];
+        avail_cs[c] = avail_cs[--n_cs];
+        break;
+      }
+    }
+  }
   for (int c = 0; c < n_cs; c++) {
     int best = -1;
     unsigned best_uses = 0;
@@ -2918,7 +2937,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     } else if (best >= 0) {
       /* Opening a fresh callee-saved GPR emits a push+pop pair (2 stack ops);
        * skip promoting cold 1- or 2-use variables in non-PGO functions. */
-      if (!leaf_vars && !f->block_counts && best_uses < 3u) break;
+      if (f->c_preserve_none != 2 && !leaf_vars && !f->block_counts && best_uses < 3u) break;
       a->var_reg[best] = avail_cs[c];
       if ((weighted || (leaf_vars && f->block_counts)) && f->x64_opt_stats) {
         f->x64_opt_stats->pgo_var_promoted++;
@@ -5282,16 +5301,8 @@ static void x64_sysv_varg_rax(X64Stream *s, const AirFunction *f,
 
 /* Topologically emit register moves; each cycle needs only one reserved
  * scratch register. Immediates and spills are loaded after the moves. */
-static void x64_parallel_int_args(X64Stream *s, const AirFunction *f,
-                                   const AirAllocation *a, const X64Layout *l,
-                                   const AirCall *c, const int *arg_idx, unsigned nargs,const int *dst_regs) {
-  int source[X64_INLINE_GPR_ARGS];
-  unsigned pending = 0;
-  for (unsigned j = 0; j < nargs; j++) {
-    unsigned id = f->call_args[c->arg_start + (arg_idx ? (unsigned)arg_idx[j] : j)].val;
-    source[j] = x64_reg_at(a,id,s->value_pos);
-    if (source[j] >= 0 && source[j] != dst_regs[j]) pending |= 1u << j;
-  }
+static void x64_parallel_gprs(X64Stream *s, const X64Layout *l, int *source,
+                               const int *dst_regs, unsigned nargs, unsigned pending) {
   while (pending) {
     unsigned needed = 0;
     for (unsigned j = 0; j < nargs; j++)
@@ -5311,12 +5322,57 @@ static void x64_parallel_int_args(X64Stream *s, const AirFunction *f,
         if ((pending & (1u << j)) && source[j] == (int)dst) source[j] = (int)l->tmp2;
     }
   }
+}
+
+static void x64_parallel_int_args(X64Stream *s, const AirFunction *f,
+                                   const AirAllocation *a, const X64Layout *l,
+                                   const AirCall *c, const int *arg_idx, unsigned nargs,const int *dst_regs) {
+  int source[X64_INLINE_GPR_ARGS];
+  unsigned pending = 0;
+  for (unsigned j = 0; j < nargs; j++) {
+    unsigned id = f->call_args[c->arg_start + (arg_idx ? (unsigned)arg_idx[j] : j)].val;
+    source[j] = x64_reg_at(a,id,s->value_pos);
+    if (source[j] >= 0 && source[j] != dst_regs[j]) pending |= 1u << j;
+  }
+  x64_parallel_gprs(s, l, source, dst_regs, nargs, pending);
   for (unsigned j = 0; j < nargs; j++) {
     if (source[j] >= 0) continue;
     unsigned id = f->call_args[c->arg_start + (arg_idx ? (unsigned)arg_idx[j] : j)].val;
     unsigned dst = (unsigned)dst_regs[j], src = x64_read_gpr(s, f, a, l, id, dst);
     if (src != dst) x64_mov(s, dst, src);
   }
+}
+
+/* A native preserve_none handler normally shuffles through SysV before
+ * moving each incoming argument to its allocated home. Fuse the two copies
+ * only when all live arguments form a single parallel assignment at entry.
+ * Otherwise retain the SysV shuffle, including before entry snapshots. */
+static int x64_pn_entry(X64Stream *s, const AirFunction *f,
+                        const AirAllocation *a, const X64Layout *l) {
+  int src[6], dst[6];
+  unsigned n = 0, pending = 0, used = 0, regs = 0;
+  if (l->scalar_home_mask || f->npins || f->nasms || !f->nb ||
+      l->abi.explicit_profile || l->classic_pop) return 0;
+  const AirBlock *entry = f->block;
+  for (unsigned i = 0; i < f->nv; ++i) {
+    const AirValue *v = f->v+i;
+    if (!a->last[i] || v->op != AIR_ARG) continue;
+    if (i >= entry->end || i < entry->start || v->imm >= f->argc ||
+        (used & (1u << v->imm)) || !l->arg_is_reg[v->imm] ||
+        f->param_f64[v->imm] || a->reg[i] < 0 ||
+        (regs & (1u << a->reg[i])) || a->reg[i] == (int)l->tmp2) return 0;
+    for (unsigned j = entry->start; j <= i; ++j)
+      if ((a->last[j] && f->v[j].op != AIR_ARG && f->v[j].op != AIR_NOP) ||
+          (a->nmoves && a->move_off[j] != a->move_off[j+1])) return 0;
+    used |= 1u << v->imm;
+    regs |= 1u << a->reg[i];
+    src[n] = x64_pn_args[v->imm];
+    dst[n] = a->reg[i];
+    if (src[n] != dst[n]) pending |= 1u << n;
+    ++n;
+  }
+  x64_parallel_gprs(s, l, src, dst, n, pending);
+  return 1;
 }
 
 /* Protect the indirect callee and the count before changing argument regs. */
@@ -6454,6 +6510,14 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   if(f->x64_debug)f->x64_debug(f->x64_debug_context,SIZE_MAX,0);
   /* ---- Prologue ---- */
   if (!x64_ensure(s, 384 + 9 * (unsigned)__builtin_popcount(L->scalar_home_mask))) return 0;
+  int pn_entry = 0;
+  if (f->c_preserve_none == 2) {
+    if (AIR_X64_WIN64 || f->argc > 6) return 0;
+    pn_entry = x64_pn_entry(s, f, a, L);
+    if (!pn_entry)
+      for (unsigned j = f->argc; j-- > 0;)
+        x64_mov(s, (unsigned)L->abi.int_args[j], (unsigned)x64_pn_args[j]);
+  }
   if (!sw_active)
     x64_emit_prologue(s, f, L);
 #if !AIR_X64_WIN64
@@ -6724,6 +6788,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       unsigned debug_start=s->len;
       switch (v->op) {
       case AIR_ARG: {
+        if (pn_entry) break;
         unsigned idx = (unsigned)v->imm;
         if(air_x64_vec_arg_bytes(f->param_f64[idx]) || (f->param_stack && f->param_stack[idx].size)) {
           unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:L->tmp0;

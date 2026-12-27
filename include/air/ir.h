@@ -671,7 +671,7 @@ typedef struct AirFunction {
   /* Native C producer permits read-only literals after code and guarantees
    * at least eight-byte entry alignment. Former padding, feature 37 only. */
   uint8_t c_fp_literals;
-  uint8_t c_preserve_none; /* native preserve_none entry owes no RBX/R12-R15 restoration */
+  uint8_t c_preserve_none; /* 1=preserve_none via SysV shuffle, 2=native entry. Neither restores RBX/R12-R15. */
   int is_vararg;
   int is_aot;
   uint8_t enable_unroll; /* Run bounded known-trip loop unroll before codegen. */
