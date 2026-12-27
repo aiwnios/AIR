@@ -2834,6 +2834,7 @@ static void c23_sibling_calls(Fn *s){
 /* These machine passes operate on compiler-owned virtual slots,
    never C storage. Keep the first use independent of opaque control paths
    and of debug/unwind emission until their individual oracles exist. */
+#include "cir_air_regleaf.inc"
 /* -fno-omit-frame-pointer reserves an otherwise unused eight-byte frame
  * minimum. It does NOT make a local's address observable, and source
  * line tables do not describe an address for an optimized-out local.
@@ -3955,6 +3956,14 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                 (unsigned)s.f.heavy_opt,!!(s.f.x64_opt_flags&AIR_X64_OPT_AGGRESSIVE_AOT),
                 air_function_vector_ssa_enabled(&s.f));
     }
+    RegLeafView regleaf={0};
+    if(options&&s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
+       options->features_valid&&air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES)&&
+       regleaf_view(s.src,&regleaf)){
+      if(s.verbose_asm)fprintf(out,"\t# AIR scalar ABI leaf %s: %zu->%zu instructions\n",
+                               s.src->name,s.src->blocks[0].len,regleaf.block.len);
+      s.src=&regleaf.fn;
+    }
     translate(&s);
     if(retain_trace){
       unsigned reads=0,writes=0;
@@ -4532,6 +4541,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     }
     free(s.f.v);free(s.f.block);free(s.f.vars);free(s.f.calls);free(s.f.call_args);free(s.f.param_f64);free(s.f.param_restrict);free((void *)s.f.param_stack);
     free(s.f.switches);free(s.f.switch_cases);
+    free(regleaf.inst);
     free(s.debug_locs);free(s.debug_rows);
     free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.dispatch_word);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
     if(hazard_certs){
