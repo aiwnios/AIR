@@ -139,7 +139,7 @@ typedef struct {
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
   unsigned dispatch_promoted,hot_dispatch_promoted,dispatch_words;
   DispatchWord *dispatch_word;
-  bool large_dispatch_slots;
+  bool large_dispatch_slots,allow_closed_dispatch,dispatch_cfg,dispatch_indirect;
   unsigned inner_promoted,inline_epochs;
   uint8_t *inline_local;
   bool inner_mem2reg,rotate_idioms,lowbits_operands,lowbits_guard_loops;
@@ -3775,6 +3775,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->features_valid&&
          (s.target==CIR_TARGET_X86_64||s.target==CIR_TARGET_AARCH64)) {
         AirFeatures features=native_features;
+        s.allow_closed_dispatch=air_features_test(&features,AIR_OPT_FEATURE_WIDE_FLOW);
+        air_features_set(&features,AIR_OPT_FEATURE_WIDE_FLOW,0);
         if(s.src->ms_abi||m->lto||verify_placement)
           air_features_set(&features,AIR_OPT_FEATURE_X64_SCALAR_FP_MEM,0);
         if((void_request||narrow_request)&&!s.src->ms_abi&&!s.src->variadic&&!s.src->weak){
@@ -4001,6 +4003,15 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
        (s.verbose_asm||options->opt_stats))s.f.x64_opt_stats=&shared_stats;
     if(s.target==CIR_TARGET_X86_64&&options&&options->global_regalloc)
       s.f.x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
+    /* This wide virtual-slot pass only rewrites values in place. It
+       preserves blocks, zero-byte label anchors, and original source rows.
+       Surviving phis keep their AirVar stores on each concrete edge. Never
+       extend this admission to frame SSA, LICM, or other CFG mutators. */
+    if(s.dispatch_cfg&&options&&options->shared_ssa&&s.f.nvars&&
+       (!s.f.nasms||s.dispatch_indirect)){
+      s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_SSA;
+      if(s.verbose_asm||options->opt_stats)s.f.x64_opt_stats=&shared_stats;
+    }
     int indirect_ssa=0;
     if(s.indirect_ssa&&s.f.is_aot&&options&&options->shared_ssa&&
        c23_passes_safe(s.src,options,false,true))
@@ -4049,13 +4060,13 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
      * only enter a label in this function; the backend also includes LADDR.
      * Raw assembly is not covered by this promise and is rejected there. */
     if(s.target==CIR_TARGET_X86_64&&options&&!s.src->ms_abi&&
-       (options->var_home_reuse==1||options->graph_labels||indirect_ssa||label_sched||label_combine||indirect_sccp||indirect_gvn)){
+       (s.dispatch_indirect||options->var_home_reuse==1||options->graph_labels||indirect_ssa||label_sched||label_combine||indirect_sccp||indirect_gvn)){
       if(options->var_home_reuse==1)s.f.x64_opt_flags|=AIR_X64_OPT_VAR_HOME_REUSE;
       /* Keep the native label-shaped graph experiment independent of named
        * homes. Reuse this zero-byte marker's otherwise unused immediate;
        * no AirFunction layout, flag budget or wire version changes. */
       uint64_t mark=options->graph_labels?
-        ((options->var_home_reuse==1||indirect_ssa||label_sched||label_combine||indirect_sccp||indirect_gvn)?AIR_X64_CLOSED_GRAPH_LABEL_MARK:AIR_X64_GRAPH_LABEL_MARK):
+        ((s.dispatch_indirect||options->var_home_reuse==1||indirect_ssa||label_sched||label_combine||indirect_sccp||indirect_gvn)?AIR_X64_CLOSED_GRAPH_LABEL_MARK:AIR_X64_GRAPH_LABEL_MARK):
         AIR_X64_CLOSED_LABEL_MARK;
       for(unsigned vi=0;vi<s.f.nv;vi++){
         AirValue *v=&s.f.v[vi];
@@ -4382,6 +4393,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(air_function_pair_tile_enabled(&s.f))requested|=AIR_X64_SELECT_PAIR_TILE;
       fprintf(out,"\t# AIR x64 selectors %s: requested=0x%x\n",s.src->name,requested);
     }
+    if(s.dispatch_cfg&&(s.verbose_asm||options->opt_stats))
+      fprintf(out,"\t# AIR dispatch CFG %s: blocks=%u values=%u vars=%u marks=%u\n",
+                  s.src->name,s.f.nb,s.f.nv,s.f.nvars,s.f.nasms);
     if(s.f.x64_opt_stats){
       if(s.f.x64_opt_flags&AIR_X64_OPT_VIRTUAL_SSA)
         fprintf(out,"\t# AIR SSA %s: slots=%u folds=%u dead=%u\n",

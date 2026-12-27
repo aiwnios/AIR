@@ -1127,9 +1127,9 @@ done:
   return ok;
 }
 
-static int x64_global_block_supported(const AirFunction *f,unsigned k) {
+static int x64_global_block_supported_mode(const AirFunction *f,unsigned k,int closed_exit) {
   const AirBlock *b=&f->block[k];
-  if(b->exit==AIR_JMPI)return 0;
+  if(b->exit==AIR_JMPI&&!closed_exit)return 0;
   for(unsigned i=b->start;i<b->end;i++) {
     switch(f->v[i].op) {
     case AIR_RAW_ASM:
@@ -1172,6 +1172,10 @@ static int x64_global_block_supported(const AirFunction *f,unsigned k) {
   return 1;
 }
 
+static int x64_global_block_supported(const AirFunction *f,unsigned k) {
+  return x64_global_block_supported_mode(f,k,0);
+}
+
 /* Stage in a private allocation so that a declined bounded attempt cannot
  * leave first homes, move indices or a partially populated saved mask behind. */
 static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout *L,
@@ -1198,9 +1202,14 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
      * classic scan allocate all other blocks. Unit creation has its own cap. */
     region=calloc(f->nb,1);if(!region)return 0;
     unsigned nr=0,nv=0;
+    /* JMPI consumes its destination at b->end (x64_index_reads).
+       Region-local ranges end at that boundary, and inter-block values
+       use unchanged AirVar homes. No edge moves or materialized hub. */
+    int closed=f->nasms&&air_flow_sparse_dispatch(f)&&air_valid(f)&&
+               air_closed_elf_labels_after_valid(f,NULL);
     for(unsigned k=0;k<f->nb && nv<65536;k++) {
       const AirBlock *b=&f->block[k];unsigned n=b->end-b->start;
-      if(n<4 || n>256 || nv+n>65536 || !x64_global_block_supported(f,k))continue;
+      if(n<4 || n>256 || nv+n>65536 || !x64_global_block_supported_mode(f,k,closed))continue;
       int opportunity=0;
       for(unsigned i=b->start;i<b->end && !opportunity;i++){
         const AirValue *v=&f->v[i];

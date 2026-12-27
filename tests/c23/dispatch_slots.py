@@ -1,6 +1,7 @@
 """Large x64 dispatches: exact private homes, extracted unsigned fields, escaped controls."""
 import os
 import pathlib
+import re
 import subprocess as sp
 import sys
 import tempfile
@@ -81,4 +82,36 @@ with tempfile.TemporaryDirectory() as td:
             assert ('AIR dispatch packed words dispatch:' in asm)==active,(indirect,flags)
             run(host,'k.s','h.o','-o','run')
             assert run('./run')==want,(indirect,flags)
+        # Large -g functions retain line IDs while the virtual slot solver
+        # handles the finite indirect target set, loops and ambiguous joins.
+        for flags,enabled in [((),True),(('--no-air-global-ssa',),False),
+                              (('--no-air-indirect-ssa',),not indirect)]:
+            run(cc,'-O3','-g',*flags,'-fverbose-asm','-S','k.c','-o','k.s')
+            asm=(d/'k.s').read_text()
+            match=re.search(r'# AIR SSA dispatch: slots=(\d+)',asm)
+            assert bool(match and int(match.group(1)))==enabled,(indirect,flags,match)
+            run(host,'-g','k.s','h.o','-o','run')
+            assert run('./run')==want,(indirect,flags)
+            assert 'k.c' in run('readelf','--debug-dump=decodedline','run')
         print(('computed goto' if indirect else 'switch'),want.strip(),flush=True)
+
+
+# Cross the old 65,536-value sparse admission and the whole-function
+# allocator threshold. A thousand mutable-state handlers are deliberately
+# not optimized to a single jump. Keep runtime checks short.
+N=1000
+with tempfile.TemporaryDirectory() as td:
+    d=pathlib.Path(td)
+    (d/'h.c').write_text(harness.replace('i<72','i<1000').replace('k<256','k<4'))
+    run(host,'-O2','-c','h.c','-o','h.o')
+    for indirect in (False,True):
+        (d/'k.c').write_text(generate(indirect))
+        run(cc,'-O3','-g','-fverbose-asm','-S','k.c','-o','k.s')
+        asm=(d/'k.s').read_text()
+        size=re.search(r'# AIR dispatch CFG dispatch: blocks=(\d+) values=(\d+) vars=(\d+) marks=(\d+)',asm)
+        assert size and int(size[1])>4096 and int(size[2])>65536,(indirect,size)
+        assert int(size[4])==(N if indirect else 0)
+        assert re.search(r'# AIR SSA dispatch: slots=[1-9]',asm)
+        run(host,'-O0','k.c','h.o','-o','ref')
+        run(host,'k.s','h.o','-o','run')
+        assert run('./run')==run('./ref'),indirect

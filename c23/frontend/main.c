@@ -1136,6 +1136,10 @@ int main(int argc,char **argv) {
     bool aggressive=cir_options.aggressive_aot&&!debug&&!cir_options.async_unwind&&
                     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
     cir_options.features_valid=true;
+    /* The per-module request is not a proof. Publish WIDE_FLOW on an
+       individual function only after inspecting its complete dispatch CFG. */
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_WIDE_FLOW,
+                     cir_options.large_dispatch_slots&&indirect_ssa>=0);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_X64_BUCKET_LAYOUT,
       native_cross_x64&&!explicit_mabi&&x64_bucket_layout&&opt_tier>=1&&
       !debug&&!cir_options.async_unwind&&!cir_options.pgo_gen_path);

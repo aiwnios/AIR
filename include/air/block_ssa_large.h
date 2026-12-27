@@ -68,7 +68,7 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
          (cur.root!=AIR_VGET ||
           (f->vars[cur.imm].type==v->type && f->vars[cur.imm].vec_bytes==v->vec_bytes))) {
         *v=(AirValue){.op=cur.root,.aux=cur.aux,.type=v->type,.imm=cur.imm,
-                      .line=v->line,.vec_bytes=v->vec_bytes};
+                      .line=v->line,.debug_location=v->debug_location,.vec_bytes=v->vec_bytes};
         stats->folds++;
       } else if(!w->graph.tail[k]) {w->exposed[k]=1;}
     }
@@ -103,7 +103,7 @@ static AirSsaStats air_global_ssa_wide_caps(AirFunction *f, AirAllocation *a,
   AirSsaStats stats={0}; AirSsaWide w={0};
   unsigned n=f->nb,m=f->nv,s=f->nvars,budget=work_budget ? work_budget : AIR_SSA_WIDE_WORK;
   if(!n || n>AIR_MAX_BLOCKS || m>AIR_MAX_VALUES || !s || s>AIR_MAX_VALUES)return stats;
-  if((m>AIR_SSA_WIDE_LIMIT || s>AIR_SSA_WIDE_LIMIT)&&!air_flow_enabled())return stats;
+  if((m>AIR_SSA_WIDE_LIMIT || s>AIR_SSA_WIDE_LIMIT)&&!air_flow_sparse_dispatch(f)&&!air_flow_enabled())return stats;
   unsigned *targets=NULL,nt=0;
   if(!air_ssa_indirect_targets(f,&targets,&nt))return stats;
   if(!air_flow_build(f,&w.graph,targets,nt))goto done;

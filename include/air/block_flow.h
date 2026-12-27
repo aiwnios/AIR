@@ -31,6 +31,11 @@ static inline int air_flow_enabled(void) {
   const char *v = getenv("AIR_WIDE_FLOW");
   return v && !strcmp(v, "1");
 }
+/* Typed, per-function request for SSA's compressed indirect-target hub.
+ * Unmarked callers keep their legacy environment opt-in. */
+static inline int air_flow_sparse_dispatch(const AirFunction *f) {
+  return f && f->is_aot && air_function_feature_enabled(f,AIR_OPT_FEATURE_WIDE_FLOW);
+}
 static inline int air_flow_build(const AirFunction *f, AirFlow *w, const unsigned *targets,
                                  unsigned nt) {
   if (!f)
@@ -42,7 +47,7 @@ static inline int air_flow_build(const AirFunction *f, AirFlow *w, const unsigne
   /* The closed JMPI union is identical at every source. Share a
    * synthetic empty block (id f->nb) to avoid a Cartesian product.
    * Keep the original SSA edge order and budget when disabled. */
-  int hub = nt > 1 && air_flow_enabled();
+  int hub = nt > 1 && (air_flow_sparse_dispatch(f) || air_flow_enabled());
   if (hub)
     n++;
   w->n = n;

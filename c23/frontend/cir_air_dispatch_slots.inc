@@ -137,6 +137,14 @@ static void plan_hot_dispatch_homes(Fn *s) {
     else p->cross|=p->first_block!=b;
     p->uses++;
   }
+  /* Every source label is block-leading and no instruction has an
+     opaque exit. In a well-defined C computed goto, all destinations are
+     thus among same-function labels; the consumer revalidates the actual
+     native marks after lowering. No memory/alias facts escape this scan. */
+  if(s->f.is_aot&&(!jumps||s->allow_closed_dispatch)){
+    s->dispatch_cfg=true;s->dispatch_indirect=jumps!=0;
+    air_features_set(&s->f.features,AIR_OPT_FEATURE_WIDE_FLOW,1);
+  }
   for(unsigned n=0;n<PICKS;n++){
     unsigned best=0;
     for(unsigned id=1;id<f->next_id;id++)

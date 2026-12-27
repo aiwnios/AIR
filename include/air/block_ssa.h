@@ -46,7 +46,7 @@ static int air_ssa_indirect_targets(const AirFunction *f, unsigned **out,
   for(unsigned k=0;k<f->nb;k++) indirect|=f->block[k].exit==AIR_JMPI;
   if(!indirect) return !f->nasms;
   if(f->has_setjmp||f->x64_gnu_setjmp||f->npins||f->bc_fail_fn||
-     !f->nb||f->nb>AIR_MAX_BLOCKS||(f->nv>65536u&&!air_flow_enabled())||!air_valid(f)) return 0;
+     !f->nb||f->nb>AIR_MAX_BLOCKS||(f->nv>65536u&&!air_flow_sparse_dispatch(f)&&!air_flow_enabled())||!air_valid(f)) return 0;
   int certified=f->nasms!=0;
   if(certified&&(!f->is_aot||!f->asms||f->nasms>f->nb))return 0;
   unsigned *dest=calloc(f->nb,sizeof *dest);
@@ -325,7 +325,8 @@ static void air_ssa_slot_sparse(AirFunction *f, const AirSsaEdges *g,
            (f->vars[fact.imm].type == v->type &&
             f->vars[fact.imm].vec_bytes == v->vec_bytes))) {
         *v = (AirValue){.op = fact.root, .aux = fact.aux, .type = v->type,
-                        .vec_bytes = v->vec_bytes, .imm = fact.imm, .line = v->line};
+                        .vec_bytes = v->vec_bytes, .imm = fact.imm, .line = v->line,
+                        .debug_location = v->debug_location};
         kind[p] = 0;
         stats->folds++;
       }
@@ -379,7 +380,8 @@ static void air_ssa_slot(AirFunction *f, const AirSsaEdges *g, uint8_t *access,
              (f->vars[fact.imm].type == v->type &&
               f->vars[fact.imm].vec_bytes == v->vec_bytes))) {
           *v = (AirValue){.op = fact.root, .aux = fact.aux, .type = v->type,
-                          .vec_bytes = v->vec_bytes, .imm = fact.imm, .line = v->line};
+                          .vec_bytes = v->vec_bytes, .imm = fact.imm, .line = v->line,
+                        .debug_location = v->debug_location};
           access[i] = 0;
           stats->folds++;
         }
