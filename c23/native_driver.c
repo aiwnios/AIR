@@ -707,11 +707,18 @@ static void parse(Options *o, const Args *a) {
         push(&o->frontend,"-foptimize-sibling-calls");
     /* The integrated assembler is the default on its x86-64 ELF target.
        An explicitly requested external assembler, raw i386 assembly,
-       assembler passthrough flags and cross targets keep the external path
-       unless -fintegrated-as itself was given. */
+       assembler passthrough flags, and -g on raw assembly inputs (which
+       require GAS --gdwarf-5 synthesis) keep the external path unless
+       -fintegrated-as itself was given. C inputs with -g emit DWARF via
+       Assemblair's ias_dwarf directly. */
     if (o->explicit_as && !o->explicit_integrated_as) o->integrated_as=false;
+    bool debug_raw_asm=false;
+    if (o->debug)
+        for (size_t i=0;i<o->count;++i)
+            if (o->inputs[i].kind==ASM_INPUT || o->inputs[i].kind==ASM_CPP)
+                debug_raw_asm=true;
     if (o->integrated_as && !o->explicit_integrated_as &&
-        (o->mode16 || o->assembler_flags.n || o->debug))
+        (o->mode16 || o->assembler_flags.n || debug_raw_asm))
         o->integrated_as=false;
 }
 

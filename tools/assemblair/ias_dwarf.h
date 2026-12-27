@@ -6,6 +6,11 @@
 struct IasDwarfFile { uint32_t number; const char *path; };
 struct IasDwarfLine { uint32_t section, file, line, column; uint64_t address; };
 struct IasDwarfSection { uint32_t section; uint64_t size; };
+struct IasDwarfFunc {
+  const char *name;
+  uint32_t section, external;
+  uint64_t address, size;
+};
 
 enum IasDwarfPart {
   IAS_DWARF_LINE, IAS_DWARF_INFO, IAS_DWARF_ABBREV, IAS_DWARF_RANGES, IAS_DWARF_NPARTS
@@ -30,5 +35,10 @@ int ias_dwarf_lines(const struct IasDwarfFile *, size_t,
                     const struct IasDwarfLine *, size_t,
                     const struct IasDwarfSection *, size_t,
                     struct IasDwarfTable *, char *error, size_t cap);
+int ias_dwarf_lines_with_funcs(const struct IasDwarfFile *, size_t,
+                               const struct IasDwarfLine *, size_t,
+                               const struct IasDwarfSection *, size_t,
+                               const struct IasDwarfFunc *, size_t,
+                               struct IasDwarfTable *, char *error, size_t cap);
 void ias_dwarf_dispose(struct IasDwarfTable *);
 #endif

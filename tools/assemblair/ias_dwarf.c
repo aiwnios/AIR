@@ -12,9 +12,11 @@
 enum {
   L_COPY=1, L_ADV_PC=2, L_ADV_LINE=3, L_FILE=4, L_COLUMN=5,
   L_END_SEQ=1, L_SET_ADDRESS=2,
-  TAG_COMPILE_UNIT=0x11, AT_NAME=3, AT_STMT_LIST=0x10,
-  AT_LOW_PC=0x11, AT_LANGUAGE=0x13, AT_PRODUCER=0x25, AT_RANGES=0x55,
-  FORM_ADDR=1, FORM_DATA2=5, FORM_STRING=8, FORM_SEC_OFFSET=0x17
+  TAG_COMPILE_UNIT=0x11, TAG_SUBPROGRAM=0x2e,
+  AT_NAME=3, AT_STMT_LIST=0x10, AT_LOW_PC=0x11, AT_HIGH_PC=0x12,
+  AT_LANGUAGE=0x13, AT_PRODUCER=0x25, AT_EXTERNAL=0x3f, AT_RANGES=0x55,
+  FORM_ADDR=1, FORM_DATA2=5, FORM_DATA8=7, FORM_STRING=8,
+  FORM_FLAG=0x0c, FORM_SEC_OFFSET=0x17
 };
 enum { L_BASE=-5, L_RANGE=14, L_OPBASE=13 };
 const char *const ias_dwarf_names[IAS_DWARF_NPARTS]={
@@ -150,14 +152,35 @@ static void line_program(Builder *b,const struct IasDwarfLine *rows,
   }
   fixed(b,part,0,1);uleb(b,part,1);fixed(b,part,L_END_SEQ,1);
 }
-static void compilation_unit(Builder *b,const char *path){
-  static const unsigned char abbrev[]={
+static void compilation_unit(Builder *b,const char *path,
+                             const struct IasDwarfFunc *funcs,size_t nfuncs,
+                             CodeSection *code,size_t ns){
+  size_t emitted=0;
+  for(size_t i=0;i<nfuncs;++i){
+    const struct IasDwarfFunc *fn=funcs+i;
+    if(!fn->name||!*fn->name||!fn->size)continue;
+    CodeSection *s=section_find(code,ns,fn->section);
+    if(!s||fn->address>s->size||fn->size>s->size-fn->address)continue;
+    emitted++;
+  }
+  static const unsigned char abbrev_leaf[]={
     1,TAG_COMPILE_UNIT,0,
     AT_NAME,FORM_STRING,AT_PRODUCER,FORM_STRING,AT_LANGUAGE,FORM_DATA2,
     AT_STMT_LIST,FORM_SEC_OFFSET,AT_LOW_PC,FORM_ADDR,AT_RANGES,FORM_SEC_OFFSET,
     0,0,0
   };
-  bytes(b,IAS_DWARF_ABBREV,abbrev,sizeof abbrev);
+  static const unsigned char abbrev_with_subs[]={
+    1,TAG_COMPILE_UNIT,1,
+    AT_NAME,FORM_STRING,AT_PRODUCER,FORM_STRING,AT_LANGUAGE,FORM_DATA2,
+    AT_STMT_LIST,FORM_SEC_OFFSET,AT_LOW_PC,FORM_ADDR,AT_RANGES,FORM_SEC_OFFSET,
+    0,0,
+    2,TAG_SUBPROGRAM,0,
+    AT_NAME,FORM_STRING,AT_EXTERNAL,FORM_FLAG,
+    AT_LOW_PC,FORM_ADDR,AT_HIGH_PC,FORM_DATA8,
+    0,0,0
+  };
+  if(emitted)bytes(b,IAS_DWARF_ABBREV,abbrev_with_subs,sizeof abbrev_with_subs);
+  else bytes(b,IAS_DWARF_ABBREV,abbrev_leaf,sizeof abbrev_leaf);
   unsigned part=IAS_DWARF_INFO;
   fixed(b,part,0,4);fixed(b,part,4,2);
   fix(b,part,IAS_DWARF_ABBREV,1,4,0);fixed(b,part,8,1);
@@ -167,6 +190,20 @@ static void compilation_unit(Builder *b,const char *path){
   fix(b,part,IAS_DWARF_LINE,1,4,0);
   fixed(b,part,0,8); /* Base zero, so .debug_ranges holds absolute addresses. */
   fix(b,part,IAS_DWARF_RANGES,1,4,0);
+  if(emitted){
+    for(size_t i=0;i<nfuncs;++i){
+      const struct IasDwarfFunc *fn=funcs+i;
+      if(!fn->name||!*fn->name||!fn->size)continue;
+      CodeSection *s=section_find(code,ns,fn->section);
+      if(!s||fn->address>s->size||fn->size>s->size-fn->address)continue;
+      uleb(b,part,2);
+      string(b,part,fn->name);
+      fixed(b,part,fn->external?1u:0u,1);
+      fix(b,part,fn->section,0,8,fn->address);
+      fixed(b,part,fn->size,8);
+    }
+    fixed(b,part,0,1); /* Terminate DW_TAG_compile_unit children. */
+  }
   patch32(b,part,0,(uint32_t)(b->out->parts[part].size-4));
 }
 void ias_dwarf_dispose(struct IasDwarfTable *out){
@@ -174,17 +211,18 @@ void ias_dwarf_dispose(struct IasDwarfTable *out){
   for(unsigned i=0;i<IAS_DWARF_NPARTS;++i)free(out->parts[i].data);
   free(out->relocs);memset(out,0,sizeof *out);
 }
-int ias_dwarf_lines(const struct IasDwarfFile *files,size_t nf,
-                    const struct IasDwarfLine *rows,size_t nr,
-                    const struct IasDwarfSection *sections,size_t ns,
-                    struct IasDwarfTable *out,char *error,size_t cap){
+int ias_dwarf_lines_with_funcs(const struct IasDwarfFile *files,size_t nf,
+                               const struct IasDwarfLine *rows,size_t nr,
+                               const struct IasDwarfSection *sections,size_t ns,
+                               const struct IasDwarfFunc *funcs,size_t nfuncs,
+                               struct IasDwarfTable *out,char *error,size_t cap){
   const char *why="invalid DWARF arguments",**paths=NULL;
   CodeSection *code=NULL;
   size_t *next=NULL;
   if(!out)goto fail;
   memset(out,0,sizeof *out);
   if(!nr)return 0;
-  if(!files||!nf||nf>UINT32_MAX||!rows||!sections||!ns||
+  if(!files||!nf||nf>UINT32_MAX||!rows||!sections||!ns||(nfuncs&&!funcs)||
      nf>SIZE_MAX/sizeof *paths||ns>SIZE_MAX/sizeof *code||nr>SIZE_MAX/sizeof *next)goto fail;
   why="out of memory building DWARF line metadata";
   paths=calloc(nf,sizeof *paths);code=malloc(ns*sizeof *code);next=malloc(nr*sizeof *next);
@@ -224,7 +262,7 @@ int ias_dwarf_lines(const struct IasDwarfFile *files,size_t nf,
   }
   fixed(&b,IAS_DWARF_RANGES,0,8);fixed(&b,IAS_DWARF_RANGES,0,8);
   patch32(&b,IAS_DWARF_LINE,0,(uint32_t)(out->parts[IAS_DWARF_LINE].size-4));
-  compilation_unit(&b,paths[0]);
+  compilation_unit(&b,paths[0],funcs,nfuncs,code,ns);
   why="DWARF allocation or DWARF32 size limit exceeded";
   if(b.failed)goto fail;
   free(paths);free(code);free(next);return 0;
@@ -232,4 +270,10 @@ fail:
   free(paths);free(code);free(next);ias_dwarf_dispose(out);
   if(error&&cap)snprintf(error,cap,"%s",why);
   return -1;
+}
+int ias_dwarf_lines(const struct IasDwarfFile *files,size_t nf,
+                    const struct IasDwarfLine *rows,size_t nr,
+                    const struct IasDwarfSection *sections,size_t ns,
+                    struct IasDwarfTable *out,char *error,size_t cap){
+  return ias_dwarf_lines_with_funcs(files,nf,rows,nr,sections,ns,NULL,0,out,error,cap);
 }

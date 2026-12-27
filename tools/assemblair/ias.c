@@ -1967,9 +1967,37 @@ static void emit_debug(As *a) {
   a->debug_secs = resize(a, NULL, before, sizeof *a->debug_secs);
   for (size_t i = 0; i < before; i++)
     a->debug_secs[i] = (struct IasDwarfSection){(uint32_t)i, a->sec[i].s.size};
+  size_t nfuncs = 0;
+  for (size_t i = 0; i < a->ny; i++) {
+    const Symbol *s = a->sym + i;
+    if (s->defined && !s->discarded_alias && s->s.type == STT_FUNC &&
+        s->s.section >= 0 && (size_t)s->s.section < before && s->s.size > 0 &&
+        (a->sec[s->s.section].s.flags & SHF_EXECINSTR) &&
+        s->s.name && *s->s.name && s->s.name[0] != '.' && s->s.name[0] != '\001')
+      nfuncs++;
+  }
+  struct IasDwarfFunc *funcs = nfuncs ? resize(a, NULL, nfuncs, sizeof *funcs) : NULL;
+  size_t fi = 0;
+  for (size_t i = 0; i < a->ny; i++) {
+    const Symbol *s = a->sym + i;
+    if (s->defined && !s->discarded_alias && s->s.type == STT_FUNC &&
+        s->s.section >= 0 && (size_t)s->s.section < before && s->s.size > 0 &&
+        (a->sec[s->s.section].s.flags & SHF_EXECINSTR) &&
+        s->s.name && *s->s.name && s->s.name[0] != '.' && s->s.name[0] != '\001') {
+      funcs[fi++] = (struct IasDwarfFunc){
+          .name = s->s.name,
+          .section = (uint32_t)s->s.section,
+          .external = s->s.bind != STB_LOCAL,
+          .address = s->s.value,
+          .size = s->s.size,
+      };
+    }
+  }
   char why[256] = {0};
-  int rc = ias_dwarf_lines(a->files, a->nfiles, a->rows, a->nrows,
-                           a->debug_secs, before, &a->debug, why, sizeof why);
+  int rc = ias_dwarf_lines_with_funcs(a->files, a->nfiles, a->rows, a->nrows,
+                                      a->debug_secs, before, funcs, fi,
+                                      &a->debug, why, sizeof why);
+  free(funcs);
   if (rc)
     die(a, -1, "%s", *why ? why : "cannot emit DWARF line table");
   int ids[IAS_DWARF_NPARTS];
@@ -2299,13 +2327,6 @@ static void finish(As *a, FILE *out) {
   repair_alignments(a);
   pad_section_ends(a);
   emit_cfi(a);
-  emit_debug(a);
-  emit_note(a);
-  if (a->machine == EM_RISCV) {
-    int id = startsec(a, ".riscv.attributes", SHT_RISCV_ATTRIBUTES, 0, 0, 0);
-    a->current = id;
-    emit_riscv_attributes(a);
-  }
   for (size_t i = 0; i < a->ny; i++)
     resolve_alias(a, (int)i, 0);
   for (size_t i = 0; i < a->ny; i++)
@@ -2313,6 +2334,13 @@ static void finish(As *a, FILE *out) {
       a->sym[i].s.size = absolute(a, a->sym[i].size_expr);
       a->sym[i].pending_size = 0;
     }
+  emit_debug(a);
+  emit_note(a);
+  if (a->machine == EM_RISCV) {
+    int id = startsec(a, ".riscv.attributes", SHT_RISCV_ATTRIBUTES, 0, 0, 0);
+    a->current = id;
+    emit_riscv_attributes(a);
+  }
   if (a->nf)
     /* A cross-symbol difference can emit an ADD/SUB pair per fixup. */
     a->rels = resize(a, NULL, a->nf * 2, sizeof *a->rels);
