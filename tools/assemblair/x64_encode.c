@@ -350,6 +350,51 @@ static int encode_extra(AirIasX64Insn *out,const char *m,const Operand *a,int n)
     if(n)return 0;
     put(out,0x9c,1);return 1;
   }
+  if(!strcmp(m,"cpuid")||!strcmp(m,"rdtsc")||!strcmp(m,"rdtscp")||
+     !strcmp(m,"lfence")||!strcmp(m,"mfence")||!strcmp(m,"sfence")){
+    if(n)return 0;
+    put(out,0x0f,1);
+    if(!strcmp(m,"cpuid")){put(out,0xa2,1);return 1;}
+    if(!strcmp(m,"rdtsc")){put(out,0x31,1);return 1;}
+    if(!strcmp(m,"rdtscp")){put(out,0x01,1);put(out,0xf9,1);return 1;}
+    put(out,0xae,1);
+    put(out,!strcmp(m,"lfence")?0xe8:!strcmp(m,"mfence")?0xf0:0xf8,1);
+    return 1;
+  }
+  if(!strncmp(m,"bswap",5)&&(!m[5]||((m[5]=='l'||m[5]=='q')&&!m[6]))){
+    if(n!=1||a[0].kind!=AIR_X64_OP_REG)return 0;
+    unsigned w=(unsigned)a[0].width;
+    if(w!=4&&w!=8)return 0;
+    if((m[5]=='l'&&w!=4)||(m[5]=='q'&&w!=8))return 0;
+    const Operand *args[1]={a};
+    AirIasFields f={w,0xc8,1,0,0,0,0,-1,-1,-1,-1,0,-1,-1,0,AIR_PREFIX_LEGACY,0};
+    return emit_fields(out,&f,args);
+  }
+  if(!strncmp(m,"xadd",4)&&(!m[4]||((m[4]=='b'||m[4]=='w'||m[4]=='l'||m[4]=='q')&&!m[5]))){
+    if(n!=2||a[0].kind!=AIR_X64_OP_REG)return 0;
+    unsigned w=(unsigned)a[0].width;
+    if(m[4]&&opwidth(m,"xadd",0)!=(int)w)return 0;
+    if(!rm(&a[1],w))return 0;
+    const Operand *args[2]={a+1,a};
+    AirIasFields f={w,(unsigned char)(w==1?0xc0:0xc1),1,0,0,0,0,-1,1,0,-1,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
+    return emit_fields(out,&f,args);
+  }
+  if((!strncmp(m,"popcnt",6)&&(!m[6]||((m[6]=='w'||m[6]=='l'||m[6]=='q')&&!m[7])))||
+     (!strncmp(m,"tzcnt",5)&&(!m[5]||((m[5]=='w'||m[5]=='l'||m[5]=='q')&&!m[6])))||
+     (!strncmp(m,"lzcnt",5)&&(!m[5]||((m[5]=='w'||m[5]=='l'||m[5]=='q')&&!m[6])))){
+    if(n!=2||a[1].kind!=AIR_X64_OP_REG)return 0;
+    unsigned w=(unsigned)a[1].width;
+    if(w!=2&&w!=4&&w!=8)return 0;
+    const char *base=m[0]=='p'?"popcnt":m[0]=='t'?"tzcnt":"lzcnt";
+    size_t bl=strlen(base);
+    if(m[bl]&&opwidth(m,base,0)!=(int)w)return 0;
+    if(!rm(&a[0],w))return 0;
+    if(w==2)put(out,0x66,1);
+    const Operand *args[2]={a,a+1};
+    unsigned char op=m[0]=='p'?0xb8:m[0]=='t'?0xbc:0xbd;
+    AirIasFields f={w==2?4u:w,op,1,0xf3,0,0,0,-1,1,0,-1,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
+    return emit_fields(out,&f,args);
+  }
   if(!strcmp(m,"cmpxchg")){
     if(n!=2||a[0].kind!=AIR_X64_OP_REG)return 0;
     unsigned w=(unsigned)a[0].width;
