@@ -1761,7 +1761,12 @@ static void prepare(Fn *s) {
          ((i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP)&&
           !s->indirect_mem2reg)||
          i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||i->op==CIR_VLA_ALLOC||
-         (i->op==CIR_CALL&&(cir_returns_twice(i)||!i->sym)))
+         /* The scoped planner proves full-width, unescaped storage and
+            reaching definitions. An ordinary indirect call has the same
+            clobbers as a direct call, including writes through pointers. */
+         (i->op==CIR_CALL&&(cir_returns_twice(i)||
+          (!i->sym&&(!s->scoped_mem2reg||s->target!=CIR_TARGET_X86_64||
+                     c->ms_abi||cir_ms_abi(i))))))
         s->promote_entry_locals=false;
     }
   }
@@ -2693,9 +2698,6 @@ static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped,
            (w!=1&&w!=2&&w!=4&&w!=8))return false;
       }
     }
-    /* prepare still excludes indirect calls from the ordinary entry
-       and CFG planners. Only the private dispatch pointer path accepts
-       them: a call can mutate the pointee, never the unexposed slot. */
     if(scoped&&i->op==CIR_TLS_ADDR)return false;
     switch(i->op){
     case CIR_ASM:case CIR_X64_PAUSE:case CIR_ATOMIC_OP:case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:

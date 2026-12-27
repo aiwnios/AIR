@@ -105,3 +105,29 @@ int main(void) {
             exe = root / "dispatch"
             subprocess.run([cc, tier, *flags, source, "-o", exe], check=True)
             subprocess.run([exe], check=True)
+
+    # No switch dispatch. Only the private accumulator may be carried
+    # through the call. Reload both the captured slot and the pointee.
+    source.write_text("""
+static unsigned *saved;
+static void bump(unsigned *p) { *saved += 2; *p += 3; }
+unsigned scoped(unsigned *p, void (*visit)(unsigned *), unsigned n) {
+    unsigned sum = 0, escaped = 1;
+    saved = &escaped;
+    for (unsigned i = 0; i < n; ++i) {
+        visit(p);
+        sum += escaped + *p;
+    }
+    return sum;
+}
+int main(void) {
+    unsigned x = 0;
+    return scoped(&x, bump, 3) != 33 || x != 9;
+}
+""")
+    for tier in ("-O2", "-O3"):
+        assert promoted(build(tier)) >= 2
+        for flags in ([], [disable]):
+            exe = root / "callback"
+            subprocess.run([cc, tier, *flags, source, "-o", exe], check=True)
+            subprocess.run([exe], check=True)
