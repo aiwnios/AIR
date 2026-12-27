@@ -201,7 +201,10 @@ static AirTierArchSizes tier_arch_sizes(AirTarget target) {
   switch (target) {
   case AIR_TARGET_X64_SYSV:
   case AIR_TARGET_X64_WIN64:
-    return (AirTierArchSizes){16, 32};
+    /* 32B stub: bytes 0..7 hold an 8-byte-aligned patch slot (`jmp +6` + 6B
+     * NOP) that hosts can atomically overwrite with a 5-byte `jmp rel32`
+     * without touching the indirect trampoline at bytes 8..20. */
+    return (AirTierArchSizes){32, 32};
   case AIR_TARGET_AARCH64:
     return (AirTierArchSizes){32, 48};
   case AIR_TARGET_RV64:
@@ -382,26 +385,36 @@ int air_function_clone(const AirFunction *src, AirFunction *dst) {
 
 /* ---- Structured multi-arch stub, countdown prefix, and slowpath emission ---- */
 
-/* Emit the immutable entry trampoline (at offset 0 of Tier 0).
- * Why: Callers hold a stable function pointer to offset 0. Loading te->target
- * through a non-argument scratch register and tail-jumping preserves every
- * incoming ABI argument register, stack argument, and return address without
- * ever modifying RX code pages. */
+/* Emit the entry trampoline (at offset 0 of Tier 0, 16-byte aligned).
+ * Why: Bytes 0..7 are a single 8-byte-aligned patch slot containing `jmp +6`
+ * (2 bytes) + 6-byte NOP, jumping over to the untouched indirect trampoline at
+ * bytes 8..20 (`mov r11, &te->target; jmp [r11]`). Because both the initial
+ * 2-byte `jmp +6` and a host's 5-byte `jmp rel32` replacement live completely
+ * within the aligned first qword [0..7] and never fall through, an aligned
+ * 8-byte atomic store at offset 0 switches live callers directly to T2/T3
+ * without cross-modifying-code tearing across the 10-byte `mov r11, imm64`. */
 static int tier_emit_stub_x64(uint8_t *dst, size_t max_len, AirTierEntry *te) {
-  X64Stream s = {.bytes = dst, .cap = (unsigned)max_len};
+  static const uint8_t jmp_slot[8] = {
+      0xEBu, 0x06u, 0x66u, 0x0Fu, 0x1Fu, 0x44u, 0x00u, 0x00u};
+  if (max_len < 24u) return 0;
+  memcpy(dst, jmp_slot, sizeof jmp_slot);
+  X64Stream s = {.bytes = dst + 8u, .cap = (unsigned)(max_len - 8u)};
   /* r11 is caller-saved and never an argument register in SysV or Win64. */
   x64_imm(&s, 11, (uint64_t)(uintptr_t)&te->target);
   x64_jmp_mem(&s, 11, 0);
-  if (s.failed || s.len > max_len) return 0;
-  while (s.len < max_len) x64_nop(&s);
+  if (s.failed || s.len > max_len - 8u) return 0;
+  while (s.len < max_len - 8u) x64_nop(&s);
   return !s.failed;
 }
 
 static int tier_emit_stub_risc(uint8_t *dst, size_t max_len, int rv, AirTierEntry *te) {
   AirRiscCode s = {.bytes = dst, .cap = (unsigned)max_len, .rv = rv};
-  /* AArch64: x16 (IP0) is the AAPCS64 intra-procedure scratch register, leaving
-   * x0..x8 and callee-saved/fixed x28 untouched.
+  /* Leading 4-byte NOP slot at offset 0 allows hosts to atomically patch a
+   * single-instruction PC-relative branch (ARMv8-A B2.2.5 `b imm26` / RV64
+   * `jal x0, imm20`) directly to T2/T3 without touching the indirect trampoline.
+   * AArch64: x16 (IP0) is the AAPCS64 intra-procedure scratch register.
    * RV64: t0 (x5) is volatile scratch outside a0..a7. */
+  risc_nop(&s);
   unsigned scratch = rv ? 5u : 16u;
   unsigned tmp = rv ? 6u : 17u;
   risc_imm(&s, scratch, (uint64_t)(uintptr_t)&te->target);
