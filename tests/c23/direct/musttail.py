@@ -120,4 +120,20 @@ with tempfile.TemporaryDirectory() as td:
         run(CC,"-O0",arg,"-c","simple.c","-o","simple.o")
         dis=run("objdump","-dr","--disassemble=step","simple.o")
         assert re.search(r"\b"+op+r"q?\s",dis),(arg,dis)
+    # Inferred direct tails keep their legacy argument staging; saturated
+    # integer indirect transfers and explicit mandatory edges still use
+    # the parallel mover. Prologue/epilogue callee saves are unrelated.
+    pathlib.Path("policy.c").write_text("""
+typedef unsigned long W;
+extern W sink(W,W);
+W direct_pair(W x,W y){return sink(y,x);}
+W required_pair(W x,W y){[[gnu::musttail]] return sink(y,x);}
+""" + src[src.index("typedef unsigned long U;"):src.index("U direct(")].replace("__attribute__((musttail)) ",""))
+    run(CC,"-O3","-c","policy.c","-o","policy.o")
+    for sym,staged in (("direct_pair",True),("required_pair",False),("dispatch",False)):
+        dis=run("objdump","-d","--no-show-raw-insn","--disassemble="+sym,"policy.o")
+        ops=re.findall(r"^\s*[0-9a-f]+:\s+(\w+)",dis,re.M)
+        assert any(op.startswith("jmp") for op in ops) and not any(op.startswith("call") for op in ops),(sym,dis)
+        pair=any(ops[i:i+4]==["push","push","pop","pop"] for i in range(len(ops)-3))
+        assert pair==staged,(sym,dis)
 print("mandatory scalar SysV transfers, ABI oracles, and diagnostics passed")

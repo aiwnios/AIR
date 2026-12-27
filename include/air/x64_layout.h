@@ -9671,7 +9671,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
          * must survive both the cycle scratch and epilogue. Stay on the
          * old path for mixed classes, custom ABIs or rematerialization
          * depending on a register which an earlier copy may overwrite. */
-        int tail_moves = is_tail && f->is_aot && !L->abi.explicit_profile &&
+        /* Keep the established encoding for inferred sibling calls. The
+         * extended register pack has measured value on ordinary indirect
+         * dispatch with every native integer argument register occupied;
+         * small direct/partial packs otherwise perturb unrelated text. All
+         * explicit musttail edges retain their checked parallel-copy path. */
+        int pack_edge=c->musttail||(!c->is_short&&ngpr_a==(int)L->abi.n_int_args);
+        int tail_moves = is_tail && pack_edge && f->is_aot && !L->abi.explicit_profile &&
                          !L->classic_pop && !nxmm_a && !L->opaque_asm &&
                          !f->npins && (c->is_short || callee_reg == L->tmp1) &&
                          L->tmp1 != L->tmp2 && x64_parallel_call_ok(f,L,c);
