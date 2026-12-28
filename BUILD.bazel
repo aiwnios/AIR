@@ -215,6 +215,8 @@ cc_library(
         "tools/assemblair/holyc_host.h",
     ],
     textual_hdrs = [
+        "tools/assemblair/x64_header_forms.inc",
+        "tools/assemblair/x64_header_rows.inc",
         "tools/assemblair/x64_legacy_forms.c",
         "tools/assemblair/x64_vex_forms.c",
     ],
@@ -1000,6 +1002,8 @@ AIRCC_ASM = [
 ]
 AIRCC_ASM_TABLES = [
     "tools/assemblair/aarch64_forms.inc",
+    "tools/assemblair/x64_header_forms.inc",
+    "tools/assemblair/x64_header_rows.inc",
     "tools/assemblair/x64_legacy_forms.c",
     "tools/assemblair/x64_vex_forms.c",
 ]
