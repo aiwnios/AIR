@@ -45,5 +45,14 @@ int main(void){
   obj[1]=(X64RaObj){.bridge_mask=6,.benefit=100,.price=1};
   CHECK(x64ra_seg(&b,1,1,100)&&x64ra_place_all(&b));
   CHECK(obj[1].color==2&&obj[1].bridge&&x64ra_bridge_cost(&b,&obj[1],2)==16);
-  free(b.seg);return 0;
+  free(b.seg);memset(obj,0,sizeof obj);b=(X64RaBank){.obj=obj,.n=3,.budget=50000};
+  /* Two disjoint real entries that prefer color 2 together outweigh one
+   * stronger single suggestion for color 1. Parallel assignments remain
+   * separately checked above. */
+  obj[1]=(X64RaObj){.mask=2,.benefit=1000};
+  obj[2]=(X64RaObj){.mask=4,.benefit=900};
+  obj[3]=(X64RaObj){.mask=6,.benefit=800};
+  CHECK(x64ra_seg(&b,1,1,5)&&x64ra_seg(&b,2,2,4)&&x64ra_seg(&b,3,7,9));
+  CHECK(x64ra_affinity(&b,1,3,60)&&x64ra_affinity(&b,2,3,35)&&x64ra_affinity(&b,2,3,35));
+  CHECK(x64ra_place_all(&b)&&obj[3].color==2);free(b.link);free(b.seg);return 0;
 }

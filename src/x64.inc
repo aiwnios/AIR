@@ -171,7 +171,7 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
                               AirRelocs *relocs, int simd, int edges, int residency, AirFlow *cached, X64RegionFreq *epoch, int *attempted) {
   AirCrossRequest trial = *request;
   AirCross x = {0};
-  AirCrossLower l = {.reuse_snapshots = air_cross_snapshot_enabled(f)};
+  AirCrossLower l = {.project_hints=residency,.reuse_snapshots = air_cross_snapshot_enabled(f)};
   X64EdgePlans edge_plans = {0};
   AirAllocation a = {0};
   AirX64OptStats stats = {0};
@@ -268,10 +268,8 @@ done:
 }
 
 static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
-                         AirRelocs *relocs, int simd, int native_aot, AirFlow *cached, X64RegionFreq *epoch) {
+                         AirRelocs *relocs, int simd, int native_aot) {
   int attempted = 0;
-  if(native_aot && !simd && x64ra_requested(f,request))
-    return x64_cross_try_mode(f,request,out,relocs,0,0,1,cached,epoch,NULL);
   int edges = native_aot && x64_cross_edge_enabled(f, request, simd);
   if (x64_cross_try_mode(f, request, out, relocs, simd, edges, 0, NULL,NULL,&attempted)) return 1;
   /* A failed native-private plan must not suppress a working ordinary
@@ -286,6 +284,66 @@ static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCod
 
 #define X64_INTERNAL_VALID(fn) ((fn)->skip_verify || air_valid(fn))
 
+static void x64_trace_sched(AirFunction *f,AirSchedStats tbaa_stats){
+    unsigned vranges=0;
+    AirAaFacts tfa={0};
+    int has_tfa=(f->x64_opt_flags&AIR_X64_OPT_VECTOR_AA)&&air_aa_facts_build(f,&tfa);
+    for(unsigned vi=0;vi<f->nv;vi++){
+      AirAaAccess wrds[3],wwr;unsigned wnrd=0;int whw=0;
+      if(air_aa_v128_frame_access_ex(has_tfa?&tfa:NULL,f,vi,NULL)||
+         (has_tfa&&air_aa_wide_op_accesses(&tfa,f,vi,wrds,&wnrd,&wwr,&whw)))
+        vranges++;
+    }
+    if(has_tfa)air_aa_facts_dispose(&tfa);
+    fprintf(stderr,"TBAA_AA forwarded=%u edges=%u regions=%u type_edges=%u vector_ranges=%u\n",
+            tbaa_stats.aa_loads_forwarded,tbaa_stats.aa_edges_skipped,
+            tbaa_stats.apter64_regions+tbaa_stats.csr_regions,
+            tbaa_stats.tbaa_edges_skipped,vranges);
+  }
+#if !AIR_X64_WIN64
+/* Scheduler mutation journal. Its optimizer can compact AIR, renumber shared
+ * argument tables, and forward memory into AirVar reads. Closed raw labels
+ * acquire machine offsets during emission. Restore the complete write set
+ * on *any* decline before running the baseline scheduler, including OOM. */
+typedef struct {void *ptr;size_t len;} X64RaSlice;
+static int x64_trial_schedule(AirFunction *f,AirAllocation *a,const AirSchedTarget *base,
+                              AirSchedMode mode,AirCrossRequest *req,AirMachineCode *out,
+                              AirRelocs *relocs,int trace) {
+  AirFlow g={0};X64RegionFreq rf={0};AirSchedStats stats={0};
+  uint8_t *save=NULL; AirSchedResidency *pressure=NULL;int ok=0;
+  if(f->nv>65536u||f->nb>4096u||f->nvars>4096u||!f->nv||!f->nb)goto done;
+  for(unsigned j=0;j<f->nvars;j++)if(f->vars[j].type==AIR_SVEC)goto done;
+  for(unsigned j=0;j<f->nv;j++)if(f->v[j].type==AIR_SVEC)goto done;
+  if(!air_cross_prepare_flow_mode(f,&g,0,1)||!x64_region_freq_build_mode(f,&g,&rf,1))goto done;
+  if(!a->last||a->cap<f->nv||a->bcap<f->nb)goto done;
+  AirFunction prior=*f; AirX64OptStats prior_stats={0};
+  if(f->x64_opt_stats)prior_stats=*f->x64_opt_stats;
+#define X64_SLICE(p,n) {(void*)(p),(p)?sizeof *(p)*(size_t)(n):0}
+  X64RaSlice slices[]={X64_SLICE(f->v,f->nv),X64_SLICE(f->block,f->nb),
+    X64_SLICE(f->calls,f->ncalls),X64_SLICE(f->call_args,f->ncall_args),
+    X64_SLICE(f->vars,f->nvars),X64_SLICE(f->asms,f->nasms),
+    X64_SLICE(a->last,f->nv),X64_SLICE(a->uses,f->nv),X64_SLICE(a->block_flags,f->nb)};
+#undef X64_SLICE
+  unsigned n=sizeof slices/sizeof slices[0];size_t bytes=0;
+  for(unsigned i=0;i<n;i++){if(slices[i].len>SIZE_MAX-bytes)goto done;bytes+=slices[i].len;}
+  save=malloc(bytes);if(!save)goto done;
+  for(size_t i=0,k=0;i<n;i++)if(slices[i].len){memcpy(save+k,slices[i].ptr,slices[i].len);k+=slices[i].len;}
+  pressure=x64ra_sched_pressure(f,a,&g,&rf);AirSchedTarget target=*base;target.gpr_limit=11;target.fpr_limit=14;
+  const uint8_t *mask=air_flow_schedule_mask(f,&g);
+  int sched=air_schedule_with_residency(f,a,&target,mode,trace?&stats:NULL,mask,pressure);
+  memset(g.queued,0,g.n);
+  if(sched&&air_cross_refresh_flow(f,&g,prior.nv)&&
+     x64_cross_try_mode(f,req,out,relocs,0,0,1,&g,&rf,NULL)) {
+    if(trace)x64_trace_sched(f,stats);
+    ok=1;
+  } else {
+    *f=prior;if(f->x64_opt_stats)*f->x64_opt_stats=prior_stats;
+    for(size_t i=0,k=0;i<n;i++)if(slices[i].len){memcpy(slices[i].ptr,save+k,slices[i].len);k+=slices[i].len;}
+    if(getenv("AIR_RA_TRACE"))fprintf(stderr,"ssa-schedule rollback fn=%s bytes=%zu\n",req->trace_name?req->trace_name:"?",bytes);
+  }
+done:free(save);free(pressure);air_flow_free(&g);x64_region_freq_free(&rf);return ok;
+}
+#endif
 static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                           AirCompileError *error, AirCrossRequest *cross, int simd) {
   if (!x64_validate_fn(f, error)) return 0;
@@ -363,7 +421,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
 #if !AIR_X64_WIN64
   want_residency=cross&&cross->allocate&&!simd&&x64ra_requested(f,cross);
 #endif
-  if (!want_residency && (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC)) {
+  if (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) {
     unsigned n_gpr_vars = 0, n_xmm_vars = 0;
     for (unsigned vi = 0; vi < f->nvars; vi++) {
       if (!f->vars[vi].uses) continue;
@@ -406,50 +464,25 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     tbaa_trace = getenv("AIR_TBAA_TRACE") != NULL ? 1 : 0;
     __atomic_store_n(&tbaa_trace_init, tbaa_trace, __ATOMIC_RELEASE);
   }
-  AirFlow ra_flow={0};
 #if !AIR_X64_WIN64
-  X64RegionFreq epoch={0};
+  if(ok&&want_residency&&x64_trial_schedule(f,&a,&tgt,sched_mode,cross,out,relocs,tbaa_trace)) {
+    air_release_allocation(&a);
+#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+    if(f==&guarded){entry->x64_frame_base_disp=f->x64_frame_base_disp;
+      entry->x64_clob_valid=f->x64_clob_valid;entry->x64_clob_gpr=f->x64_clob_gpr;entry->x64_clob_xmm=f->x64_clob_xmm;}
+    free(guarded.v);free(guarded.block);
 #endif
-  AirSchedResidency *pressure=NULL; const uint8_t *loop_hint=NULL;
-  unsigned ra_capacity=f->nv;
-#if !AIR_X64_WIN64
-  if(ok&&want_residency&&air_cross_prepare_flow(f,&ra_flow,0)&&
-     x64_region_freq_build_mode(f,&ra_flow,&epoch,1)){
-    pressure=x64ra_sched_pressure(f,&a,&ra_flow,&epoch);
-    loop_hint=air_flow_schedule_mask(f,&ra_flow);
-    tgt.gpr_limit=11;tgt.fpr_limit=14;
+    return 1;
   }
 #endif
-  ok=ok&&air_schedule_with_residency(f,&a,&tgt,sched_mode,tbaa_trace?&tbaa_stats:NULL,loop_hint,pressure);
-  free(pressure);
-#if !AIR_X64_WIN64
-  if(ra_flow.off){
-    memset(ra_flow.queued,0,ra_flow.n);
-    if(!ok||!air_cross_refresh_flow(f,&ra_flow,ra_capacity)){air_flow_free(&ra_flow);x64_region_freq_free(&epoch);}
-  }
-#endif
-  if(tbaa_trace){
-    unsigned vranges=0;
-    AirAaFacts tfa={0};
-    int has_tfa=(f->x64_opt_flags&AIR_X64_OPT_VECTOR_AA)&&air_aa_facts_build(f,&tfa);
-    for(unsigned vi=0;vi<f->nv;vi++){
-      AirAaAccess wrds[3],wwr;unsigned wnrd=0;int whw=0;
-      if(air_aa_v128_frame_access_ex(has_tfa?&tfa:NULL,f,vi,NULL)||
-         (has_tfa&&air_aa_wide_op_accesses(&tfa,f,vi,wrds,&wnrd,&wwr,&whw)))
-        vranges++;
-    }
-    if(has_tfa)air_aa_facts_dispose(&tfa);
-    fprintf(stderr,"TBAA_AA forwarded=%u edges=%u regions=%u type_edges=%u vector_ranges=%u\n",
-            tbaa_stats.aa_loads_forwarded,tbaa_stats.aa_edges_skipped,
-            tbaa_stats.apter64_regions+tbaa_stats.csr_regions,
-            tbaa_stats.tbaa_edges_skipped,vranges);
-  }
+  ok=ok&&air_schedule_with_residency(f,&a,&tgt,sched_mode,tbaa_trace?&tbaa_stats:NULL,NULL,NULL);
+  if(tbaa_trace)x64_trace_sched(f,tbaa_stats);
 #if !AIR_X64_WIN64
   /* No renumbering between constructing SSA and destroying it for RA.
    * Keep the scheduled function intact on any unsupported input or OOM. */
   AirCrossLower lowered = {0};
   AirFunction *scheduled = f;
-  if (ok && cross && f->is_aot && (simd || want_residency || f->nb > AIR_CFG_MAX_BLOCKS)) {
+  if (ok && cross && f->is_aot && (simd || f->nb > AIR_CFG_MAX_BLOCKS)) {
     /* Local rewrites can kill a float or vector instruction by replacing
      * only its opcode. NOP defines no value, but stale result types fail
      * the F32 or concrete-width checks. Canonicalize on the private trial
@@ -458,7 +491,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       for (unsigned i = 0; i < f->nv; ++i)
         if (f->v[i].op == AIR_NOP)
           air_make_nop(&f->v[i]);
-    if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, 1,&ra_flow,&epoch)) {
+    if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, 1)) {
       air_release_allocation(&a);
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
       if (f == &guarded) entry->x64_frame_base_disp = f->x64_frame_base_disp;
@@ -472,7 +505,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       return 0; /* The caller owns a pristine pre-vectorization retry. */
     }
     AirCross x = {0};
-    if ((!cross->allocate||!x64ra_requested(f,cross)) && air_cross_build(&x, f, cross) && air_cross_lower(&x, &lowered) &&
+    if (air_cross_build(&x, f, cross) && air_cross_lower(&x, &lowered) &&
         air_reserve_values(&lowered.out, &a)) {
       f = &lowered.out;
       for (unsigned b = 0; b < f->nb; b++) air_liveness_block(f, &a, f->block+b);
@@ -480,7 +513,6 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     }
     air_cross_free(&x);
   }
-  air_flow_free(&ra_flow);x64_region_freq_free(&epoch);
 #endif
   if (ok && f->ncalls) (void)air_mark_sibling_tail_calls(f);
 #if !AIR_X64_WIN64
@@ -588,7 +620,7 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
           }
         }
         AirCrossRequest req = {.source = srcs, .count = f->nvars, .allocate = 1};
-        int ok = x64_cross_try(f, &req, out, relocs, simd, 0,NULL,NULL);
+        int ok = x64_cross_try(f, &req, out, relocs, simd, 0);
         if (srcs != src_stack) free(srcs);
         if (ok) return 1;
       }

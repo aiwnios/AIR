@@ -59,7 +59,9 @@ static int x64ra_record_reads(X64Ra *p,const AirFunction *f,const AirAllocation 
     for(unsigned i=bb->start;i<bb->end;i++){
       const AirValue *v=f->v+i;if(!a->last[i]||a->spill[i]<-1)continue;
       if(p->bind.skip[i]&&v->op==AIR_VSET&&p->edge_of[i]){
-        RA_READ(v->a,i,1,1);continue;
+        unsigned dst=p->var[v->imm];
+        if(p->selected_demand[dst])RA_READ(v->a,i,1,1);
+        continue;
       }
       if(p->bind.skip[i])continue;
       if(v->op==AIR_CALL){

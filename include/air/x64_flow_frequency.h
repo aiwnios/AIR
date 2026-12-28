@@ -26,6 +26,13 @@ static int x64_flow_frequency(const AirFunction *f,const AirFlow *g,X64RegionFre
       /* AIR's CSR ordinal zero is fallthrough, even for equal destinations. */
       double taken=f->branch_prob[b]/65535.;prob[l]=1.-taken;prob[l+1]=taken;continue;
     }
+    unsigned hint=!r->measured&&h-l==2?air_source_taken_hint(f,b):0;
+    if(hint){
+      /* A source guess never certifies unreachable code. Profile rows
+       * above remain exact, including their zero-probability ordinals. */
+      double taken=(hint-1)*.001;if(taken<.001)taken=.001;if(taken>.999)taken=.999;
+      prob[l]=1.-taken;prob[l+1]=taken;continue;
+    }
     for(unsigned e=l;e<h;e++)dups[g->to[e]]++;
     double w[2]={0,0},anchored=0,unanchored=0;
     for(unsigned e=l;e<h;e++){

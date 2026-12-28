@@ -353,13 +353,18 @@ static void boundary(void) {
  * produce the same bytes as if it had been explicitly requested. */
 static size_t fail_words, fail_bytes, edge_fail_words;
 static int edge_fail_armed, edge_alloc_seen, edge_injected;
+static int late_native_arm,late_native_seen,late_native_failed;
 void *__real_calloc(size_t count, size_t size);
 void *__real_realloc(void *ptr,size_t size);
 void *__wrap_realloc(void *ptr,size_t size) {
   if(edge_fail_armed && size==8*sizeof(X64EdgeTransfer))edge_alloc_seen=1;
+  if(late_native_arm&&!ptr&&size==256*sizeof(X64RaLink))late_native_seen=1;
   return __real_realloc(ptr,size);
 }
 void *__wrap_calloc(size_t count, size_t size) {
+  if(late_native_arm&&late_native_seen&&size==sizeof(X64RaIslandNode)){
+    late_native_failed=1;late_native_arm=0;return NULL;
+  }
   if(edge_fail_armed&&edge_alloc_seen&&edge_fail_words&&count==edge_fail_words&&size==sizeof(unsigned)){
     edge_fail_words=0;edge_injected=1;return NULL;
   }
@@ -401,11 +406,15 @@ static void public_edge_rollback(void){
  AirCrossSource source[]={{1,42,AIR_U64,1,64,1},{2,43,AIR_U64,1,64,1},{3,44,AIR_U64,1,64,1},{4,45,AIR_U64,1,64,1}};
  AirFunction input={.is_aot=1,.argc=2,.param_f64=(uint8_t[]){0,0},.v=v,.nv=m,.block=b,.nb=NB,.vars=vars,.nvars=4};
  assert(air_valid(&input));
- AirMachineCode mc[3]={0};
- for(unsigned mode=0;mode<3;++mode){
+ AirMachineCode mc[4]={0};AirX64OptStats st[4]={0};
+ const char *old=getenv("AIR_X64_SSA_RESIDENCY");char *save=old?strdup(old):NULL;
+ assert(!old||save);assert(!setenv("AIR_X64_SSA_RESIDENCY","1",1));
+ for(unsigned mode=0;mode<4;++mode){
   AirFunction f={0};assert(air_function_clone(&input,&f));
   AirFeatures feat={0};assert(air_features_set(&feat,AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS,mode!=0));air_function_set_features(&f,feat);
-  AirCrossRequest r={.source=source,.count=4,.allocate=1};
+  f.x64_opt_stats=st+mode;
+  AirCrossRequest r={.source=source,.count=4,.allocate=1,.native_scalar_residency=mode==3};
+  if(mode==3)late_native_arm=1;
   if(mode==2)edge_fail_armed=1;
   assert(air_compile_cross(&f,&mc[mode],NULL,NULL,&r));
   edge_fail_armed=0;assert(r.allocated);
@@ -421,7 +430,14 @@ static void public_edge_rollback(void){
  }
  assert(edge_injected&&edge_alloc_seen&&!edge_fail_words);
  assert(mc[0].size==mc[2].size&&!memcmp(mc[0].bytes,mc[2].bytes,mc[0].size));
- for(unsigned i=0;i<3;++i)air_machine_code_dispose(&mc[i]);
+ /* Late OOM after actual native scheduling and placement must retry
+  * the *working colored* baseline with the original scheduler/feature
+  * state, not the uncolored backend. */
+ assert(late_native_seen&&late_native_failed&&!late_native_arm);
+ assert(mc[3].size==mc[1].size&&!memcmp(mc[3].bytes,mc[1].bytes,mc[1].size));
+ assert(!memcmp(st+3,st+1,sizeof st[1]));
+ if(save){assert(!setenv("AIR_X64_SSA_RESIDENCY",save,1));free(save);}else unsetenv("AIR_X64_SSA_RESIDENCY");
+ for(unsigned i=0;i<4;++i)air_machine_code_dispose(&mc[i]);
 #undef E
 #undef GET
 #undef SET
@@ -2299,7 +2315,71 @@ static void selected_reload_ledger(void){
   assert(!skip[0]&&!skip[8]&&obj[map[0]].color>=0&&obj[map[8]].color>=0);
   free(p.bank.seg);
 }
+/* Positive and deliberately invalid final entry contracts on the same
+ * registers. The verifier gets no region-construction forest. */
+static void typed_edges_and_island_contracts(void){
+  AirValue v[]={V(VGET,0,0,0),V(NOP,0,0,0),V(VGET,0,0,0),V(NOP,0,0,0),V(NOP,0,0,0)};
+  AirBlock bb[]={{.end=2,.exit=AIR_JMP,.target=1},{.start=2,.end=4,.exit=AIR_RET},{.start=4,.end=5,.exit=AIR_RET}};
+  AirFunction f={.v=v,.nv=5,.block=bb,.nb=3,.nvars=1};
+  unsigned map[]={2,0,2,0,0},var[]={1},at[]={0,0,1,1,2};
+  unsigned read[]={1,0,1,0,0},end[]={2,0,4,0,0},roff[]={0,0,1,1},from[]={0,2};
+  unsigned which[]={0,0,1},def[]={0,0,1},ph[]={0,0};uint8_t skip[]={0,0,1,0,0},only[]={0,0};
+  X64RaObj obj[3]={0};obj[2]=(X64RaObj){.kind=6,.color=1,.parent=1};
+  AirCross x={.max_id=1};X64Ra p={.x=&x,.islands=1,.bank={.n=2,.obj=obj},.pb=at,.map=map,.var=var,
+    .roff=roff,.from=from,.which=which,.def=def,.only_region=only,.phi_region=ph,.bind={.skip=skip},
+    .read_end=end,.read_count=read};
+  assert(x64ra_seg(&p.bank,2,x64ra_at(0,0),x64ra_endpos(&f,0)));
+  assert(x64ra_seg(&p.bank,2,x64ra_at(1,2),x64ra_at(1,3)+3));
+  assert(x64ra_verify_islands(&p,&f));roff[2]=roff[3]=2;assert(!x64ra_verify_islands(&p,&f));
+  roff[2]=roff[3]=1;skip[0]=1;assert(!x64ra_verify_islands(&p,&f));skip[0]=0;
+  ++end[2];assert(!x64ra_verify_islands(&p,&f));free(p.bank.seg);
+  v[0]=(AirValue){.op=AIR_IMM,.type=AIR_I64,.aux=2,.imm=UINT64_C(0xffffffffffff8000)};
+  X64RaPlace q;map[0]=0;
+  assert(x64ra_value_place(&p,&f,0,&q)&&q.kind==X64_RA_CONST&&q.id==v[0].imm);
+  v[0].aux=4;v[0].imm=UINT64_MAX;assert(x64ra_value_place(&p,&f,0,&q)&&q.id==UINT64_MAX);
+  v[0].symbol_kind=AIR_SYMBOL_WASM_TABLE;assert(!x64ra_value_place(&p,&f,0,&q));
+}
+/* A spilled phi with two physical inputs and no uncovered read needs no
+ * canonical store. Check both edge programs against concrete input words;
+ * no register/slot is preselected for the child. */
+static void fully_covered_phi(void){
+  AirValue v[]={V(IMM,0,0,1),V(IMM,0,0,7),V(VSET,1,0,0),V(IMM,0,0,9),V(VSET,3,0,0),
+    V(VGET,0,0,0),V(VGET,0,0,0),V(ADD,5,6,0)};
+  AirBlock bb[]={{.end=1,.exit=AIR_JNZ,.target=2},{.start=1,.end=3,.exit=AIR_JMP,.target=3},
+    {.start=3,.end=5,.exit=AIR_JMP,.target=3},{.start=5,.end=8,.exit=AIR_RET,.result=7}};
+  AirFunction f={.v=v,.nv=8,.block=bb,.nb=4,.nvars=1};
+  unsigned block[]={0,1,2,3},off[]={0,2,3,4,4},to[]={1,2,3,3},head[]={0,0,0,1};
+  unsigned roff[]={0,0,1,2,4},from[]={0,0,1,2},var[]={9},map[]={0,0,0,0,0,9,9,0};
+  unsigned end[]={0,0,0,0,0,8,8,0},count[]={0,0,0,0,0,1,1,0},units[]={0,0,0,0,0,2,1,0};
+  unsigned pb[]={0,1,1,2,2,3,3,3},edgeof[]={0,1,1,2,2,0,0,0},freq[]={1024,512,512,1024};
+  unsigned which[24]={0},def[24]={[9]=4},uses[24]={0},ix[4]={0},length[4]={0},last[]={2,3,3,5,5,8,8,9};
+  uint8_t skip[]={0,0,1,0,1,1,1,0},er[8]={0},demand[10]={[9]=1};
+  X64RaEdge edges[]={{2,0,1,3,1,3},{3,1,2,3,3,5}};
+  AirCrossInput in[]={{.pred=1,.edge=2,.value=2},{.pred=2,.edge=3,.value=4}};
+  AirCrossValue vals[10]={[2]={.block=1,.root=2},[4]={.block=2,.root=4},[9]={.block=3,.root=9,.phi=1,.home=1}};
+  AirCrossPhi phis[2]={[1]={.id=9,.block=3,.count=2}};AirCrossRequest req={0};
+  AirCross x={.f=&f,.request=&req,.head=head,.input=in,.ni=2,.value=vals,.phi=phis,.np=1,.max_id=9,
+    .graph={.n=4,.off=off,.to=to}};
+  AirCrossLower l={.block_map=block,.nlocations=1};X64RaObj obj[24]={0};
+  obj[9]=(X64RaObj){.color=-1,.slot=-1,.benefit=3072};AirAllocation a={.last=last};
+  X64Layout L={.tmp0=0,.tmp1=10,.tmp2=11};
+  X64Ra p={.x=&x,.l=&l,.bank={.n=9,.obj=obj,.budget=50000},.edge=edges,.ne=2,.edge_of=edgeof,
+    .edge_read=er,.read_count=count,.read_end=end,.read_units=units,.pb=pb,.roff=roff,.from=from,.var=var,
+    .map=map,.freq_at=freq,.def=def,.which=which,.uses=uses,.shape_cap=24,.selected_demand=demand,
+    .bind={.skip=skip,.index=ix,.length=length}};
+  assert(x64ra_seg(&p.bank,9,x64ra_at(3,5),x64ra_endpos(&f,3)));
+  assert(x64ra_islands(&p,&f,&a,&L)&&p.islands==1&&p.primed==1&&p.eclipsed==1&&p.only_region[9]);
+  assert(x64ra_verify_islands(&p,&f)&&x64ra_resolve(&p,&f,&L));
+  unsigned c=map[5];assert(c==map[6]&&obj[c].kind==6&&obj[c].color>=0&&p.bind.used==2);
+  for(unsigned b=1;b<=2;b++){
+    X64RaCopy m=p.bind.steps[ix[b]-1];assert(length[b]==1&&m.src.kind==X64_RA_CONST&&
+      m.src.id==(b==1?7u:9u)&&m.dst.kind==X64_RA_GPR&&m.dst.id==(unsigned)obj[c].color);
+  }
+  free(p.bank.seg);free(p.bank.link);free(p.bank.prices);free(p.only_region);free(p.phi_region);
+  free(p.entry_head);free(p.entry_mark);free(p.entry_next);free(p.bind.steps);
+}
 int main(void) {
+  fully_covered_phi();typed_edges_and_island_contracts();
   selected_reload_ledger();
   cross_f32_reg_alloc();
   regional_incoming_stack_args_preserve_regs();

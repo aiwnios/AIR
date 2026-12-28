@@ -290,7 +290,7 @@ static inline int x64_region_freq_build_mode(const AirFunction *f, AirFlow *g, X
     for (unsigned e = first; e < end; ++e) {
       if (rf->back[e]) continue;
       unsigned s = g->to[e];
-      float share = rf->edge_share[e];
+      float share = x64_rf_succ_share(f, g, rf, b, s);
       rf->loop_freq[s] += qb * share;
       int dd = (int)rf->depth[s] - (int)rf->depth[b];
       if (dd > 5) dd = 5;

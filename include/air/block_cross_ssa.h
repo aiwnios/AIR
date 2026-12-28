@@ -679,16 +679,19 @@ static inline int air_cross_vectors(const AirFunction *f) {
 /* The cross lowerer requires actual edge ordinals, not an analysis hub.
  * An indexed graph created before scheduling may be transferred to it
  * only after fresh value-map and topology verification. */
-static inline int air_cross_prepare_flow(const AirFunction *f,AirFlow *g,int simd) {
+static inline int air_cross_prepare_flow_mode(const AirFunction *f,AirFlow *g,int simd,int project_hints) {
   if(air_flow_sparse_dispatch(f)&&!simd) {
     int indirect=0;for(unsigned b=0;b<f->nb;++b)indirect|=f->block[b].exit==AIR_JMPI;
-    return !f->source_hints&&air_flow_dispatch_cfg(f,g,indirect,1);
+    return (!f->source_hints||project_hints)&&air_flow_dispatch_cfg(f,g,indirect,1);
   }
   return air_flow_prepare(f,g)&&(!simd||air_cross_vectors(f));
 }
+static inline int air_cross_prepare_flow(const AirFunction *f,AirFlow *g,int simd) {
+  return air_cross_prepare_flow_mode(f,g,simd,0);
+}
 static inline int air_cross_refresh_flow(const AirFunction *f,AirFlow *g,unsigned cap) {
   int sparse=air_flow_sparse_dispatch(f);unsigned *targets=NULL,nt=0;int ok=0;
-  if(!air_flow_safe_mode(f,sparse)|| (sparse&&f->source_hints))return 0;
+  if(!air_flow_safe_mode(f,sparse))return 0;
   if(sparse) {
     if(!air_ssa_indirect_targets(f,&targets,&nt))goto done;
     if(nt) {unsigned nj=0;for(unsigned b=0;b<f->nb;++b)nj+=f->block[b].exit==AIR_JMPI;
@@ -810,6 +813,7 @@ struct AirCrossLower {
   AirCross *x;
   AirFunction out;
   uint32_t *map, *scratch;
+  AirSourceEdge *hint_rows; AirSourceHints hints; int project_hints;
   /* Optional block-local materialization of immutable cross SSA roots.
    * This is not keyed by physical home: distinct roots may share a color. */
   AirCrossSnapshot *snapshots;
@@ -861,6 +865,7 @@ static inline void air_cross_dispose(AirCrossLower *l) {
     }
     free(l->splits);
   }
+  free(l->hint_rows);
   free(l->split_of);
   free(l->regs);
   free(l->locations);
@@ -1335,6 +1340,22 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
     o->call_args[i] = f->call_args[i];
     if (f->call_args[i].val < m)
       o->call_args[i].val = map[f->call_args[i].val];
+  }
+  if(l->project_hints&&f->source_hints){
+    /* Source probability belongs to the validated source branch, not its
+     * lexical block number. A taken edge may now land on a split block. */
+    o->source_hints=NULL;
+    for(unsigned b=0;b<n;b++){
+      unsigned h=air_source_taken_hint(f,b);if(!h)continue;
+      unsigned old=g->off[b],bb=block[b];
+      if(g->off[b+1]-old!=2||g->to[old+1]!=f->block[b].target)return 0;
+      unsigned next=split[old+1]?split[old+1]:block[g->to[old+1]];
+      if(o->block[bb].exit!=AIR_JNZ||o->block[bb].target!=next||
+         o->block[bb].line!=f->block[b].line)continue;
+      if(!l->hint_rows){l->hint_rows=calloc(nb,sizeof *l->hint_rows);if(!l->hint_rows)return 0;}
+      l->hint_rows[bb]=(AirSourceEdge){next,o->block[bb].line,(uint16_t)h};
+    }
+    if(l->hint_rows){l->hints=(AirSourceHints){nb,l->hint_rows};o->source_hints=&l->hints;}
   }
   x->request->splits = nb - n;
   return !l->overflow && air_valid(o)&&(!x->indirect_entry||!o->nasms||air_closed_elf_labels_after_valid(o,NULL));

@@ -14,7 +14,8 @@ typedef struct {
   unsigned cap,shape_cap,regions,materialized,dead_phis,paired_moves,paired_edges,opaque,frames,extra; /* one-based object spaces */
   unsigned *read_count,*read_units,*read_end;uint8_t *edge_read;
   unsigned *home,*map,*var,*which,*def,*uses,*start,*end,*stamp,*queue;
-  unsigned *entry_head,*entry_next,*entry_mark;
+  unsigned *entry_head,*entry_next,*entry_mark,*phi_region;
+  uint8_t *only_region;unsigned islands,island_reads,primed,eclipsed;
   unsigned *edge_of,*pb,*roff,*from,*freq_at,*first,*count;
   X64RaUse *use; unsigned nu,ucap;
   X64RaEdge *edge;unsigned ne,ecap;
@@ -31,10 +32,10 @@ static inline void x64ra_free(X64Ra *p) {
   free(p->home);free(p->map);free(p->var);free(p->which);free(p->def);free(p->uses);
   free(p->start);free(p->end);free(p->stamp);free(p->queue);free(p->edge_of);free(p->pb);
   free(p->roff);free(p->from);free(p->freq_at);free(p->first);free(p->count);free(p->use);
-  free(p->entry_head);free(p->entry_next);free(p->entry_mark);
+  free(p->phi_region);free(p->only_region);free(p->entry_head);free(p->entry_next);free(p->entry_mark);
   free(p->selected_demand);free(p->parallel_call);free(p->edge);free(p->bar_pos);free(p->bar_g);free(p->bar_x);free(p->bar_id);
   free(p->bind.bridge_head);free(p->bind.bridge);free(p->bank.prices);free(p->bind.skip);free(p->bind.index);free(p->bind.length);free(p->bind.steps);
-  free(p->bank.obj);free(p->bank.seg);x64_region_freq_free(&p->freq);*p=(X64Ra){0};
+  free(p->bank.obj);free(p->bank.seg);free(p->bank.link);x64_region_freq_free(&p->freq);*p=(X64Ra){0};
 }
 static int x64ra_home(X64Ra *p,unsigned id) {
   AirCross *x=p->x;AirCrossLower *l=p->l;
@@ -371,10 +372,7 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
           }
           continue;
         }
-        if(id){
-          if(!x64ra_use(p,id,b,x64ra_endpos(f,b)))return 0;
-          x64ra_affinity(&p->bank,id,dst,w);
-        }
+        /* Phi state is priced only after selected-demand closure, below. */
         continue;
       }
       if(p->bind.skip[i])continue;
@@ -382,8 +380,26 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
       for(int k=0;k<ar;k++){
         unsigned j=k==0?v->a:k==1?v->b:v->c,id=p->map[j];if(!id)continue;
         if(p->map[i]&&k<2&&x64ra_dying(f,j,i,L)==1&&a->last[j]==i+1)
-          x64ra_affinity(&p->bank,id,p->map[i],w);
+          if(!x64ra_affinity(&p->bank,id,p->map[i],w))return 0;
       }
+    }
+  }
+  if(!x64ra_selected_demands(p,f,a))return 0;
+  /* A demanded phi has a real destination write per NON-identity incoming
+   * edge. As for an ordinary defining store, residency avoids that memory
+   * premium independently of the extra move eliminated by matching its
+   * source color. Never charge the whole successor or an unused phi. */
+  for(unsigned j=0;j<p->ne;j++){
+    const X64RaEdge *e=p->edge+j;
+    unsigned w=x64ra_w(p,e->block);
+    for(unsigned i=e->lo;i<e->hi;i++){
+      const AirValue *d=f->v+i;if(d->op!=AIR_VSET)continue;
+      unsigned dst=p->var[d->imm];if(!dst||dst>x->max_id)return 0;
+      if(!p->selected_demand[dst])continue;
+      p->bank.obj[dst].benefit+=w;
+      unsigned src=p->map[d->a];
+      if(src&&(!x64ra_use(p,src,e->block,x64ra_endpos(f,e->block))||
+               !x64ra_affinity(&p->bank,src,dst,w)))return 0;
     }
   }
   if(!x64ra_record_reads(p,f,a,L))return 0;
@@ -393,13 +409,13 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
     const AirCrossPhi *phi=x->phi+k;unsigned id=phi->id;if(x->value[id].root!=id)continue;
     for(unsigned j=0;j<phi->count;j++){
       const AirCrossInput *in=x->input+phi->first+j;
-      if(in->value==id&&!in->lhs){
+      if(p->selected_demand[id]&&in->value==id&&!in->lhs){
         unsigned s=l->split_map[in->edge],b=s?s:l->block_map[in->pred];
         if(!x64ra_use(p,id,b,x64ra_endpos(f,b)))return 0;
       }
     }
   }
-  return x64ra_selected_demands(p,f,a)&&x64ra_ranges(p,f);
+  return x64ra_ranges(p,f);
 }
 /* Opaque mutable names have no SSA definition. Compute only their true
  * read-before-write dataflow, and keep each disconnected block interval.
@@ -490,7 +506,7 @@ static int x64ra_call_bridgeable(X64Ra *p,const AirFunction *f,X64Layout *L,
   const AirValue *v=f->v+vi;const AirCall *c=f->calls+v->aux;
   if(s.start>=mark||s.end<=mark+1u||c->is_sibling_tail||c->x64_preserve_none||
      c->x64_tls_gd||c->x64_ms_abi||c->sysv_ret_abi||p->bank.obj[id].kind==2||
-     p->bank.obj[id].kind==5)return 0;
+     (p->bank.obj[id].kind==5||p->bank.obj[id].kind==6))return 0;
   (void)L;if(p->parallel_call[vi])return 1;
   if((!c->is_short&&p->map[v->a]==id)||(c->has_vargc_val&&p->map[c->vargc_val]==id))return 0;
   for(unsigned j=0;j<c->nargs;j++)if(p->map[f->call_args[c->arg_start+j].val]==id)return 0;
@@ -552,6 +568,7 @@ static void x64ra_constraints(X64Ra *p,const AirFunction *f,const AirAllocation 
     (void)a;
   }
 }
+#include "x64_ra_islands.h"
 /* A spilled SSA root remains the canonical edge location. Build a sparse
  * reload region for its repeated selected reads inside one block. The region
  * enters at the first VGET, is immutable, and needs no exit write. Its AIR
@@ -624,7 +641,7 @@ static int x64ra_assign_slots(X64Ra *p,unsigned *slots) {
   if(!q||!ends){free(q);free(ends);return 0;}
   unsigned n=0,used=0;
   for(unsigned id=1;id<=p->bank.n;id++){
-    X64RaObj *o=p->bank.obj+id;if(!o->first||(o->color>=0&&!o->bridge)||o->kind==2||o->kind==5)continue;
+    X64RaObj *o=p->bank.obj+id;if(!o->first||(o->color>=0&&!o->bridge)||o->kind==2||o->kind==5||o->kind==6)continue;
     unsigned lo=UINT_MAX,hi=0;for(unsigned k=o->first;k;k=p->bank.seg[k].next){
       if(p->bank.seg[k].start<lo)lo=p->bank.seg[k].start;
       if(p->bank.seg[k].end>hi)hi=p->bank.seg[k].end;
@@ -651,7 +668,11 @@ static int x64ra_place_of(const X64Ra *p,unsigned id,X64RaPlace *out) {
 static int x64ra_value_place(X64Ra *p,const AirFunction *f,unsigned vi,X64RaPlace *loc) {
   if(vi>=f->nv)return 0;
   const AirValue *v=f->v+vi;
-  if(v->op==AIR_IMM&&!v->symbol_kind&&!v->aux){*loc=(X64RaPlace){X64_RA_CONST,(uint64_t)v->imm};return 1;}
+  /* x64_read_gpr uses the already extended numeric word. Width-tagged
+   * integers are not GVN literals but have exactly these bits at the
+   * physical boundary; relocatable/symbolic values never qualify. */
+  if(v->op==AIR_IMM&&!v->symbol_kind&&(!v->aux||(air_int_width(v->type)&&
+     (v->aux==1||v->aux==2||v->aux==4||v->aux==8)))){*loc=(X64RaPlace){X64_RA_CONST,(uint64_t)v->imm};return 1;}
   return x64ra_place_of(p,p->map[vi],loc);
 }
 static int x64ra_commit_bridges(X64Ra *p,const AirFunction *f,X64Layout *l){
@@ -705,7 +726,8 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
   if(!p->entry_head||!p->entry_mark||!p->entry_next)return 0;
   for(unsigned k=1;k<=p->bank.ns;k++){
     const X64RaSeg s=p->bank.seg[k];unsigned id=s.obj;
-    if(p->bank.obj[id].kind==2||p->bank.obj[id].kind==5)continue;
+    if(p->bank.obj[id].kind==2||p->bank.obj[id].kind==5||
+       (id<=x->max_id&&p->only_region[id]))continue;
     unsigned lo=0,hi=f->nb;
     while(lo<hi){unsigned mid=lo+(hi-lo)/2;
       if(x64ra_at(mid,f->block[mid].start)<s.start)lo=mid+1;else hi=mid;}
@@ -733,8 +755,18 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
       unsigned dst=p->var[d->imm];
       if(dst&&dst<=x->max_id&&x->value[dst].phi&&!p->selected_demand[dst])continue;
       if(n==X64_RA_EDGE_MAX)EDGE_REJECT();
-      if(!x64ra_value_place(p,f,d->a,&copies[n].src))EDGE_REJECT();
-      if(!x64ra_place_of(p,dst,&copies[n].dst))EDGE_REJECT();
+      if(!x64ra_value_place(p,f,d->a,&copies[n].src)){
+        if(p->trace){const AirValue *src=f->v+d->a;
+          fprintf(stderr,"ssa-edge missing source vi=%u op=%u type=%u aux=%d imm=%llu obj=%u dst=%u\n",
+                  d->a,src->op,src->type,src->aux,(unsigned long long)src->imm,p->map[d->a],dst);}
+        EDGE_REJECT();
+      }
+      unsigned region=p->phi_region[dst];
+      if(region&&!p->only_region[dst]){
+        if(n+1==X64_RA_EDGE_MAX||!x64ra_place_of(p,region,&copies[n].dst))EDGE_REJECT();
+        copies[n+1].src=copies[n].src;++n;
+      }
+      if(!x64ra_place_of(p,p->only_region[dst]?region:dst,&copies[n].dst))EDGE_REJECT();
       /* air_cross_input_read emits one fresh VGET for nonlocal inputs.
        * Count only real suppressed read/write pairs, not local/literal
        * inputs or a PRE expression; these do not replace two records. */
@@ -747,8 +779,11 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
       const AirCrossPhi *phi=x->phi+k;
       const AirCrossInput *in=x->input+phi->first+v->ord;
       if(!p->selected_demand[phi->id]||!air_cross_move(x,phi,in))continue;
+      /* Derive region destinations from the original phi, never from
+       * the list produced by adapter VSETs or by the copy solver. */
+      unsigned id=phi->id,child=p->phi_region[id];
       if(m>=X64_RA_EDGE_MAX||in->edge!=v->edge||v->target!=l->block_map[succ]||
-         !x64ra_place_of(p,phi->id,&contract[m].dst))EDGE_REJECT();
+         !x64ra_place_of(p,p->only_region[id]?child:id,&contract[m].dst))EDGE_REJECT();
       if(in->lhs){
         /* The pure expression is evaluated before the bundle; the adapter
          * preserves phi order when recording its local PRE definition. */
@@ -765,7 +800,17 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
         unsigned a=x64ra_congruence(forest,phi->id),b=x64ra_congruence(forest,x->value[in->value].root);
         if(a!=b){forest[b]=a;++x->request->merged;}
       }
-      p->entry_mark[phi->id]=e+1; m++;
+      p->entry_mark[id]=e+1;
+      if(child){
+        if(p->def[child]!=v->target+1||p->bank.obj[child].parent!=id||
+           p->bank.obj[child].color<0)EDGE_REJECT();
+        p->entry_mark[child]=e+1;
+        if(!p->only_region[id]){
+          if(m+1>=X64_RA_EDGE_MAX||!x64ra_place_of(p,child,&contract[m+1].dst))EDGE_REJECT();
+          contract[m+1].src=contract[m].src;++m;
+        }
+      }
+      ++m;
     }
     X64RaProgram prog;X64RaPlace tmp={X64_RA_GPR,L->tmp2};
     if(n!=m||!x64ra_parallel(copies,n,tmp,&prog)||!x64ra_check_program(contract,m,&prog,tmp))EDGE_REJECT();
@@ -862,7 +907,7 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
     }
   }
   x64ra_constraints(p,f,a,L,1);
-  if(!x64ra_place_all(&p->bank)||!x64ra_region_children(p,f,a,L)||!x64ra_assign_slots(p,&slots)||!x64ra_verify_bank(p)){
+  if(!x64ra_place_all(&p->bank)||!x64ra_islands(p,f,a,L)||!x64ra_region_children(p,f,a,L)||!x64ra_assign_slots(p,&slots)||!x64ra_verify_bank(p)||!x64ra_verify_islands(p,f)){
     if(p->trace)fprintf(stderr,"ssa-residency decline interference verification\n");return 0;
   }
   a->saved_gprs=0;a->saved_xmms=0;
@@ -899,6 +944,8 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
    * edge blocks is the optional direct-edge optimization and respects
    * the native feature veto, including last-switch precedence. */
   if(air_function_feature_enabled(f,AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS))x64ra_thread_empty(p);
+  if(p->trace)fprintf(stderr,"ssa-islands committed=%u selected_reads=%u phi_entries=%u canonical_elided=%u pair_recolors=%u\n",
+    p->islands,p->island_reads,p->primed,p->eclipsed,p->bank.pair_moves);
   if(p->trace)fprintf(stderr,"ssa-residency applied blocks=%u selected=%u values=%u segments=%u slots=%u edges=%u steps=%u reload_regions=%u swaps=%llu rehomes=%llu call_bridges=%u materialized=%u dead_phis=%u remaining=%llu\n",
     x->f->nb,f->nb,p->bank.n,p->bank.ns,slots,p->ne,p->bind.used,p->regions,(unsigned long long)p->bank.exchanges,(unsigned long long)p->bank.relocations,p->bind.nbridge,p->materialized,p->dead_phis,(unsigned long long)p->bank.budget);
   return 1;
