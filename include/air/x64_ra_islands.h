@@ -12,9 +12,8 @@ typedef struct {
   uint64_t units,total;
 } X64RaIslandNode;
 typedef struct {unsigned rank,b;} X64RaRank;
-static int x64ra_rank_cmp(const void *pa,const void *pb){
-  const X64RaRank *a=pa,*b=pb;return (a->rank>b->rank)-(a->rank<b->rank);
-}
+#define X64RA_RANK_LESS(a,b) ((a).rank<(b).rank)
+AIR_DEFINE_SORT(x64ra_sort_rank,X64RaRank,X64RA_RANK_LESS)
 static unsigned x64ra_seg_block(const AirFunction *f,unsigned pos){
   unsigned lo=0,hi=f->nb;
   while(lo<hi){unsigned mid=lo+(hi-lo)/2u;
@@ -71,7 +70,7 @@ static int x64ra_islands(X64Ra *p,const AirFunction *f,const AirAllocation *a,X6
   unsigned nr=0;
   for(unsigned id=1;id<=x->max_id;id++)if(reads[id]&&p->bank.obj[id].first&&p->bank.obj[id].benefit)
     roots[nr++]=(X64RaPriority){p->bank.obj[id].benefit,id};
-  qsort(roots,nr,sizeof *roots,x64ra_priority);
+  x64ra_sort_prio(roots,nr);
   uint64_t work=16ull*(nv+nb+x->ni+32u);
   for(unsigned j=0;j<nr&&work;j++){
     unsigned id=roots[j].id,n=0,db=p->def[id]-1u,phi=x->value[id].phi;
@@ -100,7 +99,7 @@ static int x64ra_islands(X64Ra *p,const AirFunction *f,const AirAllocation *a,X6
       ++t->nread;t->units+=(uint64_t)p->read_units[i]*x64ra_w(p,b);
       if(until>t->tail)t->tail=until;
     }
-    qsort(list,n,sizeof *list,x64ra_rank_cmp);
+    x64ra_sort_rank(list,n);
     for(unsigned z=0;z<n;z++){
       unsigned b=list[z].b,pr=pred[b];X64RaIslandNode *t=node+b;
       if(b==db&&prime){t->anchor=b+1;t->phi=1;}

@@ -711,16 +711,33 @@ done:free(bits);free(end);free(queued);free(vhead);free(vnext);free(enode);free(
 }
 /* Independent forward dataflow proof for split mutable webs: every reachable
  * VGET must observe one unique web ID across all reaching VSETs, and every
- * web must hold an assigned register or spill slot. */
+ * web must hold an assigned register or spill slot. Only actually-split
+ * variables need per-block state vectors; unsplit variables are validated
+ * in a single linear pass. */
 static int x64ra_verify_webs(const X64Ra *p,const AirFunction *f,const AirAllocation *a) {
   if(!p->nwebs)return 1;
   unsigned base=p->l->nlocations,ns=f->nvars-base,nb=f->nb;
   if(!ns)return 1;
-  if((size_t)nb*ns>4u*(1u<<20))return 0;
-  unsigned *out=calloc((size_t)nb*ns,sizeof *out),*in=calloc((size_t)nb*ns,sizeof *in);
+  unsigned *vmap=calloc(ns,sizeof *vmap);
+  if(!vmap)return 0;
+  unsigned nsplit=0;
+  for(unsigned i=0;i<f->nv;i++){
+    const AirValue *v=f->v+i;if(!a->last[i]||(v->op!=AIR_VGET&&v->op!=AIR_VSET)||v->imm<base)continue;
+    unsigned j=v->imm-base,wid=p->web[i],base_id=p->var[v->imm];
+    if(!wid||wid>p->bank.n){free(vmap);return 0;}
+    const X64RaObj *wo=p->bank.obj+wid,*bo=p->bank.obj+base_id;
+    if(wo->color<0&&wo->slot<0){free(vmap);return 0;}
+    if(wid!=base_id){
+      if(wo->kind!=1||bo->kind!=1||wo->origin!=bo->origin||wo->cls!=bo->cls){free(vmap);return 0;}
+      if(!vmap[j])vmap[j]=++nsplit;
+    }
+  }
+  if(!nsplit){free(vmap);return 1;}
+  if((size_t)nb*nsplit>4u*(1u<<20)){free(vmap);return 0;}
+  unsigned *out=calloc((size_t)nb*nsplit,sizeof *out),*in=calloc((size_t)nb*nsplit,sizeof *in);
   uint8_t *queued=calloc(nb,1),*reach=calloc(nb,1),*seen_b=calloc(nb,1);
   unsigned *off=calloc(nb+1u,sizeof *off),*succ=calloc((size_t)p->roff[nb]+1u,sizeof *succ);
-  unsigned *cur=calloc(nb,sizeof *cur),*q=malloc(((size_t)nb+1u)*sizeof *q),*state=malloc((size_t)ns*sizeof *state);
+  unsigned *cur=calloc(nb,sizeof *cur),*q=malloc(((size_t)nb+1u)*sizeof *q),*state=malloc((size_t)nsplit*sizeof *state);
   int ok=0;
   if(!out||!in||!queued||!reach||!seen_b||!off||!succ||!cur||!q||!state)goto done;
   for(unsigned k=0;k<p->roff[nb];k++){if(p->from[k]>=nb)goto done;++off[p->from[k]+1u];}
@@ -738,25 +755,20 @@ static int x64ra_verify_webs(const X64Ra *p,const AirFunction *f,const AirAlloca
     if(++iters>limit)goto done;
     unsigned b=q[qh];qh=(qh+1u)%qcap;queued[b]=0;
     int first=!seen_b[b];seen_b[b]=1;
-    memcpy(state,in+(size_t)b*ns,ns*sizeof *state);
+    memcpy(state,in+(size_t)b*nsplit,nsplit*sizeof *state);
     for(unsigned i=f->block[b].start;i<f->block[b].end;i++){
       const AirValue *v=f->v+i;if(!a->last[i]||(v->op!=AIR_VGET&&v->op!=AIR_VSET)||v->imm<base)continue;
-      unsigned j=v->imm-base,wid=p->web[i],base_id=p->var[v->imm];
-      if(!wid||wid>p->bank.n)goto done;
-      const X64RaObj *wo=p->bank.obj+wid,*bo=p->bank.obj+base_id;
-      if(wo->color<0&&wo->slot<0)goto done;
-      if(wid!=base_id&&(wo->kind!=1||bo->kind!=1||wo->origin!=bo->origin||wo->cls!=bo->cls))goto done;
-      if(v->op==AIR_VSET)state[j]=wid;
-      else if(bo->kind==1){
-        if(!state[j]||state[j]==UINT_MAX||state[j]!=wid)goto done;
-      }
+      unsigned sj=vmap[v->imm-base];if(!sj)continue;
+      --sj;unsigned wid=p->web[i];
+      if(v->op==AIR_VSET)state[sj]=wid;
+      else if(!state[sj]||state[sj]==UINT_MAX||state[sj]!=wid)goto done;
     }
-    if(first||memcmp(out+(size_t)b*ns,state,ns*sizeof *state)){
-      memcpy(out+(size_t)b*ns,state,ns*sizeof *state);
+    if(first||memcmp(out+(size_t)b*nsplit,state,nsplit*sizeof *state)){
+      memcpy(out+(size_t)b*nsplit,state,nsplit*sizeof *state);
       for(unsigned k=off[b];k<off[b+1];k++){
         unsigned s=succ[k];if(!reach[s])continue;
-        unsigned *sin=in+(size_t)s*ns;int changed=!seen_b[s];
-        for(unsigned j=0;j<ns;j++){
+        unsigned *sin=in+(size_t)s*nsplit;int changed=!seen_b[s];
+        for(unsigned j=0;j<nsplit;j++){
           unsigned v=state[j];if(!v)continue;
           unsigned nv=!sin[j]?v:(sin[j]==v?v:UINT_MAX);
           if(nv!=sin[j]){sin[j]=nv;changed=1;}
@@ -768,16 +780,17 @@ static int x64ra_verify_webs(const X64Ra *p,const AirFunction *f,const AirAlloca
   /* Final check on every reachable block after fixed point. */
   for(unsigned b=0;b<nb;b++){
     if(!reach[b])continue;
-    memcpy(state,in+(size_t)b*ns,ns*sizeof *state);
+    memcpy(state,in+(size_t)b*nsplit,nsplit*sizeof *state);
     for(unsigned i=f->block[b].start;i<f->block[b].end;i++){
       const AirValue *v=f->v+i;if(!a->last[i]||(v->op!=AIR_VGET&&v->op!=AIR_VSET)||v->imm<base)continue;
-      unsigned j=v->imm-base,wid=p->web[i],base_id=p->var[v->imm];
-      if(v->op==AIR_VSET)state[j]=wid;
-      else if(p->bank.obj[base_id].kind==1&&state[j]!=wid)goto done;
+      unsigned sj=vmap[v->imm-base];if(!sj)continue;
+      --sj;unsigned wid=p->web[i];
+      if(v->op==AIR_VSET)state[sj]=wid;
+      else if(state[sj]!=wid)goto done;
     }
   }
   ok=1;
-done:free(out);free(in);free(queued);free(reach);free(seen_b);free(off);free(succ);free(cur);free(q);free(state);return ok;
+done:free(vmap);free(out);free(in);free(queued);free(reach);free(seen_b);free(off);free(succ);free(cur);free(q);free(state);return ok;
 }
 #include "x64_ra_identities.h"
 /* A value not used in the call can be saved before any argument
@@ -809,6 +822,9 @@ static void x64ra_constraints(X64Ra *p,const AirFunction *f,const AirAllocation 
   gm=(p->bank.saved|0x3c6u)&~((1u<<L->tmp0)|(1u<<L->tmp1)|(1u<<L->tmp2)|L->pinned_mask);
   xm=0xffffu&~((1u<<x64_xmm_tmp0)|(1u<<x64_xmm_tmp1));
   p->mask[0]=gm;p->mask[1]=xm;
+  unsigned max_lastarg[2]={0,0};
+  for(unsigned c=0;c<2;c++)for(unsigned r=0;r<16;r++)
+    if(p->lastarg[c][r]>max_lastarg[c])max_lastarg[c]=p->lastarg[c][r];
   for(unsigned id=first;id<=p->bank.n;id++){
     X64RaObj *o=p->bank.obj+id;
     if(!o->first||!o->benefit||o->kind==4)continue;
@@ -817,7 +833,7 @@ static void x64ra_constraints(X64Ra *p,const AirFunction *f,const AirAllocation 
     if(o->kind==2)allowed&=p->bank.saved; /* only these frame homes have ABI support */
     for(unsigned k=o->first;k;k=p->bank.seg[k].next){
       X64RaSeg s=p->bank.seg[k];
-      for(unsigned r=0;r<16;r++)if(s.start<p->lastarg[o->cls][r]) {
+      if(s.start<max_lastarg[o->cls])for(unsigned r=0;r<16;r++)if(s.start<p->lastarg[o->cls][r]) {
         unsigned def=p->which[id];
         if(!def||f->v[def-1].op!=AIR_ARG||!L->arg_is_reg[f->v[def-1].imm]||
            L->arg_loc[f->v[def-1].imm]!=(int)r)hard|=1u<<r;
@@ -901,10 +917,8 @@ static int x64ra_region_children(X64Ra *p,const AirFunction *f,const AirAllocati
   free(buf);return 1;
 }
 typedef struct {unsigned id,lo,hi;} X64RaSlotRange;
-static int x64ra_slot_cmp(const void *pa,const void *pb){
-  const X64RaSlotRange *a=pa,*b=pb;
-  return a->lo!=b->lo?(a->lo<b->lo?-1:1):(a->id>b->id)-(a->id<b->id);
-}
+#define X64RA_SLOT_LESS(a,b) ((a).lo!=(b).lo?(a).lo<(b).lo:(a).id<(b).id)
+AIR_DEFINE_SORT(x64ra_sort_slot,X64RaSlotRange,X64RA_SLOT_LESS)
 /* Small numeric min-heaps: active uses packed (end,slot), free uses slot
  * alone. Reuse the lowest eligible slot in O(S log S), even on high pressure. */
 static void x64ra_heap_push(uint64_t *a,unsigned *n,uint64_t v) {
@@ -931,7 +945,7 @@ static int x64ra_assign_slots(X64Ra *p,unsigned *slots) {
     }
     q[n++]=(X64RaSlotRange){id,lo,hi};
   }
-  qsort(q,n,sizeof *q,x64ra_slot_cmp);
+  x64ra_sort_slot(q,n);
   uint64_t *free_slots=ends+p->bank.n+1;unsigned active=0,available=0;
   for(unsigned i=0;i<n;i++){
     while(active&&(ends[0]>>32)<=q[i].lo)
@@ -959,9 +973,8 @@ static int x64ra_value_place(X64Ra *p,const AirFunction *f,unsigned vi,X64RaPlac
   return x64ra_place_of(p,p->map[vi],loc);
 }
 typedef struct {unsigned id,lo,hi;} X64RaExtent;
-static int x64ra_extent_cmp(const void *av,const void *bv){
-  const X64RaExtent *a=av,*b=bv;return a->id!=b->id?(a->id>b->id)-(a->id<b->id):(a->lo>b->lo)-(a->lo<b->lo);
-}
+#define X64RA_EXTENT_LESS(a,b) ((a).id!=(b).id?(a).id<(b).id:(a).lo<(b).lo)
+AIR_DEFINE_SORT(x64ra_sort_extent,X64RaExtent,X64RA_EXTENT_LESS)
 /* Resolve a selected reference at the point where it is used. Physical
  * reads, definitions and boundary programs share the location of their
  * SSA object; AirAllocation.reg/spill are cached selector views, not a
@@ -991,7 +1004,7 @@ static int x64ra_machine_places(X64Ra *p,const AirFunction *f,const AirAllocatio
     const X64RaSeg s=p->bank.seg[j];const X64RaObj *o=p->bank.obj+s.obj;
     if(o->color<0&&o->slot<0)continue;ranges[n++]=(X64RaExtent){s.obj,s.start,s.end};
   }
-  qsort(ranges,n,sizeof *ranges,x64ra_extent_cmp);
+  x64ra_sort_extent(ranges,n);
   for(unsigned i=0;i<f->nv;i++)p->view_end[i]=a->last[i]>p->read_end[i]?a->last[i]:p->read_end[i];
   for(unsigned j=0;j<p->noperand;j++){
     X64RaOperand e=p->operand[j];unsigned b=p->pb[e.producer],id=p->map[e.producer],src=p->canonical[e.producer];
@@ -1055,27 +1068,46 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
   unsigned *forest=p->uses;
   for(unsigned id=1;id<=x->max_id;id++){forest[id]=id;if(p->bank.obj[id].first)++x->request->ranges;}
   /* Index physical live-ins independently of the copy list. New local
-   * definitions at the first instruction are NOT entry requirements. */
+   * definitions at the first instruction are NOT entry requirements.
+   * Only blocks targeted by an edge transfer query p->entry_head. */
   p->entry_head=calloc(f->nb,sizeof *p->entry_head);p->entry_mark=calloc(p->bank.n+1,sizeof *p->entry_mark);
   p->entry_next=calloc(p->bank.ns+1,sizeof *p->entry_next);
   if(!p->entry_head||!p->entry_mark||!p->entry_next)return 0;
-  for(unsigned k=1;k<=p->bank.ns;k++){
-    const X64RaSeg s=p->bank.seg[k];unsigned id=s.obj;
-    if(p->bank.obj[id].kind==2||p->bank.obj[id].kind==5||
-       (id<=x->max_id&&p->only_region[id]))continue;
-    unsigned lo=0,hi=f->nb;
-    while(lo<hi){unsigned mid=lo+(hi-lo)/2;
-      if(x64ra_at(mid,f->block[mid].start)<s.start)lo=mid+1;else hi=mid;}
-    if(lo==f->nb||x64ra_at(lo,f->block[lo].start)!=s.start)continue;
-    if(p->def[id]==lo+1&&p->which[id])continue;
-    if(p->bank.obj[id].kind==1||p->bank.obj[id].kind==4) {
-      const AirBlock *bb=f->block+lo;
-      if(bb->start<bb->end){
-        const AirValue *v=f->v+bb->start;
-        if(v->op==AIR_VSET&&x64ra_var_obj(p,bb->start,v->imm)==id)continue;
+  if(p->ne){
+    uint8_t *want=calloc(f->nb,1);
+    if(!want)return 0;
+    unsigned min_st=UINT_MAX,max_st=0;uint64_t bloom=0;
+    for(unsigned e=0;e<p->ne;e++){
+      unsigned tb=p->edge[e].target;
+      if(tb<f->nb&&!want[tb]){
+        want[tb]=1;unsigned st=x64ra_at(tb,f->block[tb].start);
+        if(st<min_st)min_st=st;
+        if(st>max_st)max_st=st;
+        bloom|=UINT64_C(1)<<((st>>2)&63u);
       }
     }
-    p->entry_next[k]=p->entry_head[lo];p->entry_head[lo]=k;
+    for(unsigned k=1;k<=p->bank.ns;k++){
+      const X64RaSeg s=p->bank.seg[k];unsigned id=s.obj;
+      if((s.start&3u)||s.start<min_st||s.start>max_st||
+         !(bloom&(UINT64_C(1)<<((s.start>>2)&63u)))||
+         p->bank.obj[id].kind==2||p->bank.obj[id].kind==5||
+         (p->bank.obj[id].color<0&&p->bank.obj[id].slot<0)||
+         (id<=x->max_id&&p->only_region[id]))continue;
+      unsigned lo=0,hi=f->nb;
+      while(lo<hi){unsigned mid=lo+(hi-lo)/2;
+        if(x64ra_at(mid,f->block[mid].start)<s.start)lo=mid+1;else hi=mid;}
+      if(lo==f->nb||!want[lo]||x64ra_at(lo,f->block[lo].start)!=s.start)continue;
+      if(p->def[id]==lo+1&&p->which[id])continue;
+      if(p->bank.obj[id].kind==1||p->bank.obj[id].kind==4) {
+        const AirBlock *bb=f->block+lo;
+        if(bb->start<bb->end){
+          const AirValue *v=f->v+bb->start;
+          if(v->op==AIR_VSET&&x64ra_var_obj(p,bb->start,v->imm)==id)continue;
+        }
+      }
+      p->entry_next[k]=p->entry_head[lo];p->entry_head[lo]=k;
+    }
+    free(want);
   }
   for(unsigned e=0;e<p->ne;e++){
     X64RaEdge *v=p->edge+e;
@@ -1211,25 +1243,63 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
   }
   return 1;
 }
-typedef struct {uint64_t loc;unsigned lo,hi,id;} X64RaCheck;
-static int x64ra_check_cmp(const void *pa,const void *pb){
-  const X64RaCheck *a=pa,*b=pb;if(a->loc!=b->loc)return a->loc<b->loc?-1:1;
-  return a->lo!=b->lo?(a->lo<b->lo?-1:1):(a->id>b->id)-(a->id<b->id);
-}
+typedef struct {unsigned lo,hi,id;} X64RaSlotCheck;
+#define X64RA_SLOT_CHECK_LESS(a,b) ((a).lo!=(b).lo?(a).lo<(b).lo:(a).id<(b).id)
+AIR_DEFINE_SORT(x64ra_sort_slot_check,X64RaSlotCheck,X64RA_SLOT_CHECK_LESS)
 static int x64ra_verify_bank(const X64Ra *p){
-  unsigned n=0;X64RaCheck *q=malloc(((size_t)p->bank.ns*2u+1)*sizeof *q);
-  if(!q)return 0;
+  /* Verify every colored segment directly via O(S) in-order traversal of the
+   * physical register treaps and cross-check total colored segment count. */
+  unsigned reg_expected=0,slot_n=0,max_slot=0;
   for(unsigned k=1;k<=p->bank.ns;k++){
     const X64RaSeg s=p->bank.seg[k];const X64RaObj *o=p->bank.obj+s.obj;
     if(o->color>=0){
-      if(o->color>=16||!((o->bridge?o->bridge_mask:o->mask)&(1u<<o->color))){free(q);return 0;}
-      q[n++]=(X64RaCheck){16u*o->cls+(unsigned)o->color,s.start,s.end,s.obj};
+      if(o->color>=16||!((o->bridge?o->bridge_mask:o->mask)&(1u<<o->color)))return 0;
+      ++reg_expected;
     }
-    if(o->slot>=0)q[n++]=(X64RaCheck){32u+(unsigned)o->slot,s.start,s.end,s.obj};
+    if(o->slot>=0){++slot_n;if((unsigned)o->slot>=max_slot)max_slot=(unsigned)o->slot+1u;}
   }
-  qsort(q,n,sizeof *q,x64ra_check_cmp);
-  for(unsigned i=1;i<n;i++)if(q[i-1].loc==q[i].loc&&q[i-1].hi>q[i].lo){free(q);return 0;}
-  free(q);return 1;
+  unsigned *stk=malloc(((size_t)p->bank.ns+1u)*sizeof *stk);
+  if(!stk)return 0;
+  unsigned reg_seen=0;
+  for(unsigned cls=0;cls<2;cls++)for(unsigned r=0;r<16;r++){
+    unsigned u=p->bank.tree[cls][r],sp=0,prev_end=0;
+    while(u||sp){
+      while(u){
+        if(sp>=p->bank.ns){free(stk);return 0;}
+        stk[sp++]=u;u=p->bank.seg[u].left;
+      }
+      u=stk[--sp];
+      const X64RaSeg *s=p->bank.seg+u;
+      const X64RaObj *o=p->bank.obj+s->obj;
+      if(o->cls!=cls||o->color!=(int)r||s->start>=s->end||prev_end>s->start){free(stk);return 0;}
+      prev_end=s->end;++reg_seen;
+      u=s->right;
+    }
+  }
+  free(stk);
+  if(reg_seen!=reg_expected)return 0;
+  if(!slot_n)return 1;
+  unsigned *off=calloc((size_t)max_slot+1u,sizeof *off),*pos=malloc((size_t)max_slot*sizeof *pos);
+  X64RaSlotCheck *q=malloc((size_t)slot_n*sizeof *q);
+  if(!off||!pos||!q){free(off);free(pos);free(q);return 0;}
+  for(unsigned k=1;k<=p->bank.ns;k++){
+    const X64RaObj *o=p->bank.obj+p->bank.seg[k].obj;
+    if(o->slot>=0)++off[(unsigned)o->slot+1u];
+  }
+  for(unsigned s=0;s<max_slot;s++)off[s+1u]+=off[s];
+  memcpy(pos,off,(size_t)max_slot*sizeof *pos);
+  for(unsigned k=1;k<=p->bank.ns;k++){
+    const X64RaSeg seg=p->bank.seg[k];const X64RaObj *o=p->bank.obj+seg.obj;
+    if(o->slot>=0)q[pos[(unsigned)o->slot]++]=(X64RaSlotCheck){seg.start,seg.end,seg.obj};
+  }
+  int ok=1;
+  for(unsigned s=0;s<max_slot&&ok;s++){
+    unsigned lo=off[s],hi=off[s+1u],cnt=hi-lo;
+    if(cnt<=1u)continue;
+    x64ra_sort_slot_check(q+lo,cnt);
+    for(unsigned i=lo+1u;i<hi;i++)if(q[i-1u].hi>q[i].lo){ok=0;break;}
+  }
+  free(off);free(pos);free(q);return ok;
 }
 static void x64ra_thread_empty(X64Ra *p){
   AirFunction *f=&p->l->out;

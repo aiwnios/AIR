@@ -56,21 +56,41 @@ static int x64ra_finalize_branches(AirFunction *f,AirOffsets *off,X64Stream *s,X
        v[n].start<off->end[k])goto done;
     ++n;
   }
-  for(unsigned j=0;j<n;j++)if(!x64ra_whole(v,n,v[j].target,0,size))goto done;
-  for(unsigned k=0;k<f->nb;k++)if(!x64ra_whole(v,n,off->block[k],0,size)||!x64ra_whole(v,n,off->end[k],0,size))goto done;
+  unsigned *tidx=malloc((n+1u)*sizeof *tidx);
+  if(!tidx)goto done;
+  for(unsigned j=0;j<n;j++){
+    if(v[j].target>size){free(tidx);goto done;}
+    unsigned k=x64ra_before(v,n,v[j].target);
+    if(k<n&&v[j].target>v[k].start){free(tidx);goto done;}
+    tidx[j]=k;
+  }
+  for(unsigned k=0,cur=0;k<f->nb;k++){
+    unsigned b0=off->block[k],e0=off->end[k];
+    if(b0>size||e0>size){free(tidx);goto done;}
+    if(k&&b0<off->block[k-1]){
+      if(!x64ra_whole(v,n,b0,0,size)||!x64ra_whole(v,n,e0,0,size)){free(tidx);goto done;}
+      continue;
+    }
+    while(cur<n&&v[cur].end<=b0)++cur;
+    if(cur<n&&b0>v[cur].start){free(tidx);goto done;}
+    unsigned c2=cur;
+    while(c2<n&&v[c2].end<=e0)++c2;
+    if(c2<n&&e0>v[c2].start){free(tidx);goto done;}
+  }
   for(unsigned j=0;j<off->nblob_refs;j++){
     const X64BlobRef *b=off->blob_refs+j;unsigned w=4; /* AIR’s ELF/x86 address and call relocation fields are 32-bit. */
-    if(!x64ra_whole(v,n,b->site,w,size))goto done;
+    if(!x64ra_whole(v,n,b->site,w,size)){free(tidx);goto done;}
   }
-  for(unsigned j=0;j<off->nladdr_refs;j++)if(!x64ra_whole(v,n,off->laddr_refs[j].site,4,size))goto done;
-  for(unsigned j=0;j<pool->refs;j++)if(!x64ra_whole(v,n,pool->site[j],4,size))goto done;
+  for(unsigned j=0;j<off->nladdr_refs;j++)if(!x64ra_whole(v,n,off->laddr_refs[j].site,4,size)){free(tidx);goto done;}
+  for(unsigned j=0;j<pool->refs;j++)if(!x64ra_whole(v,n,pool->site[j],4,size)){free(tidx);goto done;}
   for(unsigned j=0;j<f->nasms;j++)if(f->asms[j].emit_off>size||
-      !x64ra_whole(v,n,(unsigned)f->asms[j].emit_off,0,size))goto done;
+      !x64ra_whole(v,n,(unsigned)f->asms[j].emit_off,0,size)){free(tidx);goto done;}
   unsigned dropped=0;
   for(;it<16;it++){
     unsigned newcount=0;
     for(unsigned j=0;j<n;j++)if(!v[j].small){
-      unsigned lo=x64ra_offset(v,n,v[j].start),to=x64ra_offset(v,n,v[j].target);
+      unsigned lo=v[j].start-(j?v[j-1].removed:0u);
+      unsigned tk=tidx[j],to=v[j].target-(tk?v[tk-1].removed:0u);
       unsigned saving=v[j].end-v[j].start-2u;
       int64_t d=(int64_t)to-(v[j].target>=v[j].end?saving:0u)-lo-2;
       if(d>=INT8_MIN&&d<=INT8_MAX){v[j].small=1;++newcount;}
@@ -78,30 +98,41 @@ static int x64ra_finalize_branches(AirFunction *f,AirOffsets *off,X64Stream *s,X
     if(!newcount)break;shorts+=newcount;dropped=0;
     for(unsigned j=0;j<n;j++){if(v[j].small)dropped+=v[j].end-v[j].start-2u;v[j].removed=dropped;}
   }
-  if(!shorts)goto done;
+  if(!shorts){free(tidx);goto done;}
   unsigned r=0,w=0;
   for(unsigned j=0;j<n;j++){const X64RaBranch *b=v+j;unsigned k=b->start-r;
     memmove(s->bytes+w,s->bytes+r,k);w+=k;
-    unsigned to=x64ra_offset(v,n,b->target),width=b->small?2u:b->end-b->start;
+    unsigned tk=tidx[j],to=b->target-(tk?v[tk-1].removed:0u),width=b->small?2u:b->end-b->start;
     int64_t d=(int64_t)to-w-width;
     if(b->small){
-      if(d<INT8_MIN||d>INT8_MAX){ok=0;goto done;}
+      if(d<INT8_MIN||d>INT8_MAX){ok=0;free(tidx);goto done;}
       s->bytes[w]=b->code;s->bytes[w+1]=(uint8_t)d;
       if(trace>2)fprintf(stderr,"ssa-branch old=%u:%u new=%u:%u target=%u\n",b->start,b->end,w,w+2,to);
     }else{
       if(b->code==0xeb)s->bytes[w]=0xe9;else{s->bytes[w]=0x0f;s->bytes[w+1]=0x80u|(b->code&15u);}
-      if(d<INT32_MIN||d>INT32_MAX||!x64_patch_rel32(s,w+width-4,(int32_t)d)){ok=0;goto done;}
+      if(d<INT32_MIN||d>INT32_MAX||!x64_patch_rel32(s,w+width-4,(int32_t)d)){ok=0;free(tidx);goto done;}
     }
     w+=width;r=b->end;
   }
   memmove(s->bytes+w,s->bytes+r,size-r);s->len=w+size-r;
   for(unsigned j=0;j<n;j++){
-    unsigned start=x64ra_offset(v,n,v[j].start),end=x64ra_offset(v,n,v[j].end);
+    unsigned start=v[j].start-(j?v[j-1].removed:0u),end=v[j].end-v[j].removed;
+    unsigned tk=tidx[j],to=v[j].target-(tk?v[tk-1].removed:0u);
     int64_t d=v[j].small?(int8_t)s->bytes[end-1]:x64ra_disp(s->bytes+end-4);
-    if(start>=end||end>s->len||(int64_t)end+d!=x64ra_offset(v,n,v[j].target)){ok=0;goto done;}
+    if(start>=end||end>s->len||(int64_t)end+d!=to){ok=0;free(tidx);goto done;}
   }
+  free(tidx);
 #define X64RA_MAP(x) (x)=x64ra_offset(v,n,(unsigned)(x))
-  for(unsigned k=0;k<f->nb;k++){X64RA_MAP(off->block[k]);X64RA_MAP(off->end[k]);}
+  for(unsigned k=0,cur=0,prev_b0=0;k<f->nb;k++){
+    unsigned b0=off->block[k],e0=off->end[k];
+    if(k&&b0<prev_b0)cur=x64ra_before(v,n,b0);
+    else while(cur<n&&v[cur].end<=b0)++cur;
+    prev_b0=b0;
+    off->block[k]=b0-(cur?v[cur-1].removed:0u);
+    unsigned c2=cur;
+    while(c2<n&&v[c2].end<=e0)++c2;
+    off->end[k]=e0-(c2?v[c2-1].removed:0u);
+  }
   for(unsigned j=0;j<off->nblob_refs;j++)X64RA_MAP(off->blob_refs[j].site);
   for(unsigned j=0;j<off->nladdr_refs;j++)X64RA_MAP(off->laddr_refs[j].site);
   for(unsigned j=0;j<pool->refs;j++)X64RA_MAP(pool->site[j]);

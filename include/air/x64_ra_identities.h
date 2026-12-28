@@ -7,10 +7,8 @@
  * No global SSA name, split-edge live-in, or source syntax is merged here. */
 #pragma once
 typedef struct {unsigned id,lo,k;} X64RaOrder;
-static int x64ra_order_cmp(const void *pa,const void *pb){
-  const X64RaOrder *a=pa,*b=pb;
-  return a->id!=b->id?(a->id>b->id)-(a->id<b->id):(a->lo>b->lo)-(a->lo<b->lo);
-}
+#define X64RA_ORDER_LESS(a,b) ((a).id!=(b).id?(a).id<(b).id:(a).lo<(b).lo)
+AIR_DEFINE_SORT(x64ra_sort_order,X64RaOrder,X64RA_ORDER_LESS)
 static int x64ra_transfer_form(const X64Ra *p,const AirFunction *f,const AirAllocation *a,
                                unsigned i,unsigned *ref,unsigned *home){
   const AirValue *v=f->v+i;if(v->op!=AIR_VSET||v->aux||!a->last[i]||v->a>=i||
@@ -29,7 +27,7 @@ static int x64ra_bind_definitions(X64Ra *p,const AirFunction *f,const AirAllocat
   unsigned *prev=u,*next=prev+ns+1u,*alias=next+ns+1u,n=0;
   for(unsigned k=1;k<=ns;k++){X64RaSeg s=p->bank.seg[k];if(p->bank.obj[s.obj].kind==1)
     q[n++]=(X64RaOrder){s.obj,s.start,k};}
-  qsort(q,n,sizeof *q,x64ra_order_cmp);
+  x64ra_sort_order(q,n);
   for(unsigned j=1;j<n;j++)if(q[j].id==q[j-1].id){
     next[q[j-1].k]=q[j].k;prev[q[j].k]=q[j-1].k;}
   unsigned barrier=0;
@@ -139,14 +137,16 @@ static int x64ra_unbind_spilled_defs(X64Ra *p,const AirFunction *f,const AirAllo
     unsigned tiers[2]={o->cls?legal:(legal&~p->bank.saved),
                        o->cls?0u:(legal&p->bank.opened)};
     int pick=-1;
+    uint64_t sb=p->bank.occ_ready?x64ra_seg_bits(lo,hi,p->bank.occ_shift):0;
     for(unsigned t=0;t<2&&pick<0;t++)for(unsigned m=tiers[t];m;m&=m-1u){
-      unsigned r=__builtin_ctz(m),one[1];X64RaVictims vc={.ids=one,.cap=1};
-      if(x64ra_query(&p->bank,p->bank.tree[o->cls][r],lo,hi,&vc,1)&&!vc.n){pick=(int)r;break;}
+      unsigned r=__builtin_ctz(m);
+      if((p->bank.occ_ready&&!(sb&p->bank.occ[o->cls][r]))||
+         x64ra_clear_seg(&p->bank,p->bank.tree[o->cls][r],lo,hi)){pick=(int)r;break;}
     }
     if(pick<0)continue;
     unsigned sk=p->transfer_seg[i];if(!sk||p->bank.seg[sk].obj!=id)return 0;
-    p->bank.seg[sk].start=lo;p->bank.seg[sk].end=hi;p->bank.seg[sk].next=0;
-    o->first=sk;o->nseg=1;
+    p->bank.seg[sk].start=lo;p->bank.seg[sk].end=hi;p->bank.seg[sk].max_end=hi;p->bank.seg[sk].next=0;
+    o->first=sk;o->nseg=1;o->span=sb;
     o->mask=(uint16_t)legal;o->bridge_mask=0;o->bridge=0;
     o->benefit=(1ull+p->read_units[ref])*x64ra_w(p,b);
     x64ra_color(&p->bank,id,pick);
