@@ -8,7 +8,7 @@
 static int x64ra_read_leaf(X64Ra *p,const AirFunction *f,const AirAllocation *a,
                           const X64Layout *L,unsigned vi,unsigned at,unsigned units,
                           unsigned b,int edge,unsigned depth,unsigned *budget) {
-  if(vi>=f->nv)return 1; /* implicit frame base or absent index */
+  if(vi>=f->nv)return vi==X64_ADDR_FRAME_BASE||vi==X64_ADDR_NONE;
   if(!*budget||depth>12)return 0;--*budget;
   if(p->map[vi]){
     if(p->pb[vi]!=b||vi>at)return 0;
@@ -19,8 +19,13 @@ static int x64ra_read_leaf(X64Ra *p,const AirFunction *f,const AirAllocation *a,
     return 1;
   }
   const AirValue *v=f->v+vi;
-  if(v->op==AIR_IMM||v->op==AIR_FRAME_ADDR||v->op==AIR_ARG)return 1;
-  if(a->spill[vi]>=-1&&a->last[vi])return 1;
+  if(v->op==AIR_IMM||v->op==AIR_FRAME_ADDR)return 1;
+  if(a->spill[vi]==X64_REMAT&&(v->op==AIR_DATA_ADDR||v->op==AIR_SHORT_ADDR||
+     v->op==AIR_LADDR))return 1; /* relocation-only recomputation */
+  /* The caller uses the terminal read position to prove a mutable alias
+   * stays clean. Never accept a missing ordinary value or a folded shape
+   * whose actual machine children we cannot enumerate. */
+  if(a->spill[vi]>=-1&&a->last[vi])goto unproved;
   const X64AddrPlan *ap=L->n_addr_plans?x64_addr_plan_at(L,vi,0):NULL;
   if(ap&&ap->is_lea){
     return x64ra_read_leaf(p,f,a,L,ap->base,at,2,b,edge,depth+1,budget)&&
@@ -35,11 +40,15 @@ static int x64ra_read_leaf(X64Ra *p,const AirFunction *f,const AirAllocation *a,
   case AIR_XOR:case AIR_ICMP:case AIR_FCMP:case AIR_COPY:case AIR_MUL:case AIR_SHR:
   case AIR_SAR:case AIR_ZEXT:case AIR_SEXT:case AIR_ZERO:case AIR_NEG:
     n=x64_machine_inputs(v,L,vi,ids);break;
-  default:return 1;
+  default:goto unproved;
   }
   for(unsigned j=0;j<n;j++)
     if(!x64ra_read_leaf(p,f,a,L,ids[j],at,units,b,edge,depth+1,budget))return 0;
   return 1;
+unproved:
+  if(p->trace)fprintf(stderr,"ssa-flow decline unproved leaf vi=%u consumer=%u op=%u spill=%d last=%u\n",
+                      vi,at,(unsigned)v->op,a->spill[vi],a->last[vi]);
+  return 0;
 }
 static int x64ra_record_reads(X64Ra *p,const AirFunction *f,const AirAllocation *a,const X64Layout *L){
   unsigned budget=64u*(f->nv+f->nb+32u);
