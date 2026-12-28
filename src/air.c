@@ -107,9 +107,12 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
                  (!wide || (f->target_features & AIR_FEATURE_AVX2)) &&
                  (strict || (f->target_features & (AIR_FEATURE_X64_FMA3_AOT | AIR_FEATURE_FMA3)));
       int arm_ok=(target==AIR_TARGET_AARCH64) && !wide;
+      int rv_ok=(target==AIR_TARGET_RV64) && (f->target_features & AIR_FEATURE_RV_V) && !wide;
+      int z_ok=(target==AIR_TARGET_S390X) && (f->target_features & AIR_FEATURE_S390_VX) && !wide &&
+               (f->v[i].aux == 8 || (f->target_features & AIR_FEATURE_S390_VXE));
       int wasm_ok=(target==AIR_TARGET_WASM64 || target==AIR_TARGET_WASM32) &&
                   (f->target_features & AIR_FEATURE_RELAXED_SIMD) && !f->v[i].imm;
-      if(!x64_ok && !arm_ok && !wasm_ok)
+      if(!x64_ok && !arm_ok && !rv_ok && !z_ok && !wasm_ok)
         return air_compile_fail(error,"packed FMA/mul-add accumulation unsupported on target",
                                 (unsigned)f->v[i].line);
     }

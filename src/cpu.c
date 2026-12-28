@@ -2,8 +2,11 @@
 
 #include <stdatomic.h>
 
-#if defined(__aarch64__) && defined(__linux__)
+#if (defined(__aarch64__) || defined(__s390x__) || defined(__riscv)) && defined(__linux__)
 #include <sys/auxv.h>
+#endif
+#if defined(__aarch64__) && defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -63,10 +66,66 @@ static unsigned air_cpu_detect(void) {
       if (r[1] & (1u << 31)) features |= AIR_CPU_AVX512VL;
     }
   }
-#elif defined(__aarch64__) && defined(__linux__)
+#elif defined(__aarch64__)
+  /* ASIMD (NEON) is mandatory in ARMv8.0-A. */
+  features |= AIR_CPU_ASIMD;
+#if defined(__linux__)
   unsigned long hwcap = getauxval(AT_HWCAP);
-  if (hwcap & (1ul << 1)) features |= AIR_CPU_ASIMD; /* HWCAP_ASIMD */
-  if (hwcap & (1ul << 22)) features |= AIR_CPU_SVE;  /* HWCAP_SVE */
+  unsigned long hwcap2 = getauxval(AT_HWCAP2);
+  if (hwcap & (1ul << 8)) features |= AIR_CPU_ARM_LSE;   /* HWCAP_ATOMICS (ARMv8.1) */
+  if (hwcap & (1ul << 22)) features |= AIR_CPU_SVE;      /* HWCAP_SVE */
+  if (hwcap2 & (1ul << 1)) features |= AIR_CPU_ARM_SVE2; /* HWCAP2_SVE2 (ARMv9) */
+#elif defined(__APPLE__)
+  int lse = 0;
+  size_t lse_sz = sizeof(lse);
+  if (sysctlbyname("hw.optional.arm.FEAT_LSE", &lse, &lse_sz, NULL, 0) == 0 && lse)
+    features |= AIR_CPU_ARM_LSE;
+#endif
+#elif defined(__riscv) && (__riscv_xlen == 64)
+#if defined(__linux__)
+  unsigned long hwcap = getauxval(AT_HWCAP);
+  if (hwcap & (1ul << ('V' - 'A'))) features |= AIR_CPU_RV_V;
+  /* Probe Zba/Zbb/V via Linux __NR_riscv_hwprobe (258, key 4 = IMA_EXT_0). */
+  struct { int64_t key; uint64_t value; } pair = {4, 0};
+  register int64_t a0 __asm__("a0") = (int64_t)(uintptr_t)&pair;
+  register int64_t a1 __asm__("a1") = 1;
+  register int64_t a2 __asm__("a2") = 0;
+  register int64_t a3 __asm__("a3") = 0;
+  register int64_t a4 __asm__("a4") = 0;
+  register int64_t a7 __asm__("a7") = 258;
+  __asm__ __volatile__("ecall"
+                       : "+r"(a0)
+                       : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a7)
+                       : "memory");
+  if (a0 == 0) {
+    if (pair.value & (1ull << 2)) features |= AIR_CPU_RV_V;   /* IMA_V */
+    if (pair.value & (1ull << 3)) features |= AIR_CPU_RV_ZBA; /* EXT_ZBA */
+    if (pair.value & (1ull << 4)) features |= AIR_CPU_RV_ZBB; /* EXT_ZBB */
+  }
+#endif
+#elif defined(__s390x__) && defined(__linux__)
+  unsigned long hwcap = getauxval(AT_HWCAP);
+  /* HWCAP_S390_STFLE (4 = bit 2): userspace STFLE reads facility bits. */
+  if (hwcap & (1ul << 2)) {
+    uint64_t fac[2] = {0, 0};
+    register uint64_t r0 __asm__("0") = 1; /* 2 doublewords (n-1 = 1) */
+    __asm__ __volatile__(".insn s,0xb2b00000,%0" /* stfle 0(%0) */
+                         : "=Q"(fac), "+d"(r0)
+                         :
+                         : "cc", "memory");
+    /* z/Architecture numbers facility bit b from MSB of doubleword (b>>6). */
+    if (fac[0] & (UINT64_C(1) << (63u - 45u)))
+      features |= AIR_CPU_S390_Z196; /* bit 45: distinct-operands + LOCGR */
+    if (fac[0] & (UINT64_C(1) << (63u - 53u)))
+      features |= AIR_CPU_S390_LOC2; /* bit 53: LOCGHI (z13+) */
+  }
+  /* HWCAP_S390_VX (2048 = bit 11), VXE (8192 = bit 13), VXRS_EXT2 (32768 = bit 15).
+   * Kernel sets VX iff BOTH CPU and OS save/restore v0..v31 across switches. */
+  if (hwcap & (1ul << 11)) {
+    features |= AIR_CPU_S390_VX;
+    if (hwcap & (1ul << 13)) features |= AIR_CPU_S390_VXE;
+    if (hwcap & (1ul << 15)) features |= AIR_CPU_S390_VXE2;
+  }
 #endif
   return features;
 }

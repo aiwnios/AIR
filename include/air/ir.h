@@ -460,14 +460,31 @@ enum {
 /* Optional ISA features promised by the target, never inferred from the
  * compiler host. AVX2 includes OS support for saving the YMM state;
  * E2K_QP is the E8C2/v5 quad-packed instruction set. */
-enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u, AIR_FEATURE_E2K_QP = 4u,
-       AIR_FEATURE_X64_FMA3_AOT = 8u, AIR_FEATURE_SSE4_1 = 16u,
-       AIR_FEATURE_FMA3 = 32u, AIR_FEATURE_BMI1 = 64u,
-       AIR_FEATURE_BMI2 = 128u, AIR_FEATURE_AVX512F = 256u,
-       AIR_FEATURE_RELAXED_SIMD = 512u };
+enum {
+  AIR_FEATURE_AVX2          = 1u << 0,
+  AIR_FEATURE_SIMD128       = 1u << 1,
+  AIR_FEATURE_E2K_QP        = 1u << 2,
+  AIR_FEATURE_X64_FMA3_AOT  = 1u << 3,
+  AIR_FEATURE_SSE4_1        = 1u << 4,
+  AIR_FEATURE_FMA3          = 1u << 5,
+  AIR_FEATURE_BMI1          = 1u << 6,
+  AIR_FEATURE_BMI2          = 1u << 7,
+  AIR_FEATURE_AVX512F       = 1u << 8,
+  AIR_FEATURE_RELAXED_SIMD  = 1u << 9,
+  AIR_FEATURE_ARM_LSE       = 1u << 10,
+  AIR_FEATURE_ARM_SVE       = 1u << 11,
+  AIR_FEATURE_RV_ZBA        = 1u << 12,
+  AIR_FEATURE_RV_ZBB        = 1u << 13,
+  AIR_FEATURE_RV_V          = 1u << 14,
+  AIR_FEATURE_S390_Z196     = 1u << 15,
+  AIR_FEATURE_S390_LOC2     = 1u << 16,
+  AIR_FEATURE_S390_VX       = 1u << 17,
+  AIR_FEATURE_S390_VXE      = 1u << 18,
+  AIR_FEATURE_S390_VXE2     = 1u << 19,
+};
 /* Every AIR_FEATURE_* bit is a distinct bit at or below the last one. */
 #define AIR_FEATURE_KNOWN_MASK \
-  ((uint16_t)AIR_FEATURE_RELAXED_SIMD | ((uint16_t)AIR_FEATURE_RELAXED_SIMD - 1u))
+  ((uint32_t)AIR_FEATURE_S390_VXE2 | ((uint32_t)AIR_FEATURE_S390_VXE2 - 1u))
 #if AIR_EXPERIMENTAL_E2K_SSA
 enum { AIR_E2K_SSA_FRAME = 1u };
 #endif
@@ -717,7 +734,7 @@ typedef struct AirFunction {
   uint8_t x64_no_sse, x64_no_x87; /* prohibit compiler-generated FP/SIMD instructions */
   uint8_t use_cfg_analysis;  /* Enable bounded CFG refinement in RISC layout. */
   uint8_t cir_frame_private; /* #1: Frontend proved all local frame slots non-escaping. */
-  uint16_t target_features;  /* AIR_FEATURE_*; zero keeps baseline ISA. */
+  uint32_t target_features;  /* AIR_FEATURE_*; zero keeps baseline ISA. */
   uint8_t has_setjmp;        /* Calls setjmp/getcontext: frame must outlive tail calls. */
   uint16_t e2k_code_page_offset; /* RX entry mod 4096; keep congruent at load. */
   /* Logical frame-home bounds relative to the function's frame base:

@@ -4356,12 +4356,12 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
     if (tm->is_x64 && r->cmp_aux == 9 && !tm->has_sse41) return 0;
     return 1;
   case AIR_VPR_WIDEN:
-    if (!tm->has_lane_ops) return 0;
+    if (!tm->has_lane_ops || tm->target == AIR_TARGET_RV64 || tm->target == AIR_TARGET_S390X) return 0;
     if (r->src_width >= r->width) return 0;
     if ((vec_bytes / r->width) * r->src_width < 4) return 0;
     return 1;
   case AIR_VPR_NARROW:
-    if (!tm->has_lane_ops) return 0;
+    if (!tm->has_lane_ops || tm->target == AIR_TARGET_RV64 || tm->target == AIR_TARGET_S390X) return 0;
     if (r->src_width <= r->width) return 0;
     if ((16u / r->src_width) * r->width < 4) return 0;
     return 1;
@@ -4379,9 +4379,9 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
     case AIR_LANE_SHL: case AIR_LANE_SHR: case AIR_LANE_SAR:
       return r->width > 1 && (r->lane != AIR_LANE_SAR || r->width < 8);
     case AIR_LANE_ADDW32_LO: case AIR_LANE_ADDW32_HI:
-      return r->width == 4;
+      return r->width == 4 && tm->target != AIR_TARGET_RV64 && tm->target != AIR_TARGET_S390X;
     case AIR_LANE_MADDW_LO: case AIR_LANE_MADDW_HI:
-      return !wide && r->width == 2;
+      return !wide && r->width == 2 && tm->target != AIR_TARGET_RV64 && tm->target != AIR_TARGET_S390X;
     case AIR_LANE_PAIR_ADD64: case AIR_LANE_PAIR_MUL32:
       return tm->is_x64 && (tm->features&AIR_CPU_SSE2) && !wide && r->width==8;
     case AIR_LANE_MUL:
@@ -4392,9 +4392,12 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
     case AIR_LANE_MIN_S: case AIR_LANE_MAX_S:
       return r->width == 2 || r->width == 4;
     case AIR_LANE_SUBUS:
-      return r->width == 1 || r->width == 2;
+      return (r->width == 1 || r->width == 2) &&
+             tm->target != AIR_TARGET_RV64 && tm->target != AIR_TARGET_S390X;
     case AIR_LANE_FADD: case AIR_LANE_FSUB:
     case AIR_LANE_FMUL: case AIR_LANE_FDIV:
+      if (tm->target == AIR_TARGET_S390X && r->width == 4 && !(tm->features & AIR_CPU_S390_VXE))
+        return 0;
       return r->width == 4 || r->width == 8;
     default:
       return 0;
@@ -6377,9 +6380,7 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
                           AirTarget target, unsigned features,
                           const AirCvPolicy *policy, unsigned rem_func_budget, AirVpTrial *trial) {
   if (!f || !w || !f->loop_vectorize) return 0;
-  if (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64 &&
-      target != AIR_TARGET_AARCH64 && target != AIR_TARGET_WASM32 &&
-      target != AIR_TARGET_WASM64) return 0;
+  if (!air_target_simd_caps_from_cpu(target, features).max_vec_bytes) return 0;
   if (f->nb < 4 || f->nb > AIR_VP_MAX_BLOCKS || f->nv > AIR_CV_MAX_FUNCTION ||
       f->nasms || f->npins || f->bc_fail_fn || f->is_vararg) return 0;
   /* Guard against malformed synthetic tests with ncalls>0 && calls==NULL. */
@@ -6530,6 +6531,14 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
     }
   }
   int emitted = air_vp_execute(f, w, &best, resident, trial);
+  if (emitted) {
+    if (target == AIR_TARGET_RV64 && (features & AIR_CPU_RV_V))
+      w->target_features |= AIR_FEATURE_RV_V;
+    if (target == AIR_TARGET_S390X && (features & AIR_CPU_S390_VX)) {
+      w->target_features |= AIR_FEATURE_S390_VX;
+      if (features & AIR_CPU_S390_VXE) w->target_features |= AIR_FEATURE_S390_VXE;
+    }
+  }
   if (emitted && !trial && target == AIR_TARGET_X64_SYSV && best.nrecipes == 1 &&
       (best.recipes[0].lane == AIR_LANE_PAIR_ADD64 || best.recipes[0].lane == AIR_LANE_PAIR_MUL32))
     air_pt_try(f, w, &best);
@@ -6578,6 +6587,21 @@ static inline unsigned air_cv_target_features(const AirFunction *f,
   if (target == AIR_TARGET_WASM32 || target == AIR_TARGET_WASM64)
     return AIR_CPU_SIMD128;
   if (target == AIR_TARGET_AARCH64) return AIR_CPU_ASIMD;
+  if (target == AIR_TARGET_RV64) {
+    if (f->march_explicit)
+      return (f->target_features & AIR_FEATURE_RV_V) ? AIR_CPU_RV_V : 0u;
+    return !f->is_aot ? (air_cpu_features() & AIR_CPU_RV_V) : 0u;
+  }
+  if (target == AIR_TARGET_S390X) {
+    unsigned features = 0u;
+    if (f->march_explicit) {
+      if (f->target_features & AIR_FEATURE_S390_VX) features |= AIR_CPU_S390_VX;
+      if (f->target_features & AIR_FEATURE_S390_VXE) features |= AIR_CPU_S390_VXE;
+      if (f->target_features & AIR_FEATURE_S390_VXE2) features |= AIR_CPU_S390_VXE2;
+      return features;
+    }
+    return !f->is_aot ? (air_cpu_features() & (AIR_CPU_S390_VX | AIR_CPU_S390_VXE | AIR_CPU_S390_VXE2)) : 0u;
+  }
   if (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64)
     return 0;
   if (f->march_explicit) {

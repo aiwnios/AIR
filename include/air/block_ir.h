@@ -530,7 +530,7 @@ static int air_function_descriptor_valid(const AirFunction *f) {
       (!air_features_valid(&f->features) ||
        (air_features_test(&f->features,AIR_OPT_FEATURE_ICACHE_TUNING) &&
         !air_x64_icache_tuning_valid(f->x64_icache_tuning)))) return 0;
-  if (f->target_features & ~(uint16_t)AIR_FEATURE_KNOWN_MASK) return 0;
+  if (f->target_features & ~(uint32_t)AIR_FEATURE_KNOWN_MASK) return 0;
   if (!air_sysv_ret_valid(f->sysv_ret_abi, f->ret_f64) || !air_vec_abi_permitted(f,air_x64_vec_abi_bytes(f->sysv_ret_abi))) return 0;
   if (f->npins < 0 || f->npins > 32) return 0;
   for (int i = 0; i < f->npins; i++)

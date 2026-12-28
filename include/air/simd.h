@@ -284,6 +284,25 @@ static inline AirTargetSimdCaps air_target_simd_caps(AirTarget target, const Air
     c.mem_mul_widths = 1u | 2u | 4u;
   } else if (target == AIR_TARGET_RV64) {
     c.scalar_fma = 1u;
+    if (tf & AIR_FEATURE_RV_V) {
+      c.max_vec_bytes = 16u;
+      c.mem_v128 = 1u;
+      c.fma_native = 1u;
+      c.strict_fma_mem = 1u;
+      c.has_mul32 = 1u;
+      c.has_lane_ops = 1u;
+      c.has_hreduce = 1u;
+      c.mem_mul_widths = 1u | 2u | 4u | 8u;
+    }
+  } else if (target == AIR_TARGET_S390X && (tf & AIR_FEATURE_S390_VX)) {
+    c.max_vec_bytes = 16u;
+    c.mem_v128 = 1u;
+    c.fma_native = 1u;
+    c.strict_fma_mem = 1u;
+    c.has_mul32 = 1u;
+    c.has_lane_ops = 1u;
+    c.has_hreduce = 1u;
+    c.mem_mul_widths = 1u | 2u | 4u;
   } else if ((target == AIR_TARGET_WASM32 || target == AIR_TARGET_WASM64) &&
              (tf & AIR_FEATURE_SIMD128)) {
     c.max_vec_bytes = 16u;
@@ -335,6 +354,27 @@ static inline AirTargetSimdCaps air_target_simd_caps_from_cpu(AirTarget target,
     c.has_lane_ops = 1u;
     c.has_ifconv_cmp = 1u;
     c.has_neon_mask = 1u;
+    c.has_hreduce = 1u;
+    c.mem_mul_widths = 1u | 2u | 4u;
+  } else if (target == AIR_TARGET_RV64) {
+    c.scalar_fma = 1u;
+    if (cpu_features & AIR_CPU_RV_V) {
+      c.max_vec_bytes = 16u;
+      c.mem_v128 = 1u;
+      c.fma_native = 1u;
+      c.strict_fma_mem = 1u;
+      c.has_mul32 = 1u;
+      c.has_lane_ops = 1u;
+      c.has_hreduce = 1u;
+      c.mem_mul_widths = 1u | 2u | 4u | 8u;
+    }
+  } else if (target == AIR_TARGET_S390X && (cpu_features & AIR_CPU_S390_VX)) {
+    c.max_vec_bytes = 16u;
+    c.mem_v128 = 1u;
+    c.fma_native = 1u;
+    c.strict_fma_mem = 1u;
+    c.has_mul32 = 1u;
+    c.has_lane_ops = 1u;
     c.has_hreduce = 1u;
     c.mem_mul_widths = 1u | 2u | 4u;
   } else if (is_wasm) {
