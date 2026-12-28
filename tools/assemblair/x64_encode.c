@@ -97,6 +97,12 @@ bool air_ias_x64_vector_register(const char *t,bool fold,unsigned *num,unsigned 
   return true;
 }
 
+unsigned air_x64_round_mode(const char *s) {
+  static const char *const modes[]={"{rn-sae}","{rd-sae}","{ru-sae}","{rz-sae}","{sae}"};
+  for(unsigned j=0;j<sizeof modes/sizeof *modes;++j)if(!strcmp(s,modes[j]))return j+1;
+  return 0;
+}
+
 bool air_ias_x64_vector_decorate(char *token,bool att,unsigned arg,AssemblairInsn *i){
   char *p=strchr(token,'{');
   if(!p)return true;
@@ -104,7 +110,8 @@ bool air_ias_x64_vector_decorate(char *token,bool att,unsigned arg,AssemblairIns
   size_t len=strlen(p);
   if(p[1]=='1'){
     unsigned count=(len==6&&p[4]=='2')?2u:(len==6&&p[4]=='4')?4u:
-                   (len==6&&p[4]=='8')?8u:(len==7&&p[4]=='1'&&p[5]=='6')?16u:0u;
+                   (len==6&&p[4]=='8')?8u:(len==7&&p[4]=='1'&&p[5]=='6')?16u:
+                   (len==7&&p[4]=='3'&&p[5]=='2')?32u:0u;
     if(i->broadcast.count||!count||vex_fold((unsigned char)p[2],!att)!='t'||
        vex_fold((unsigned char)p[3],!att)!='o'||p[len-1]!='}')return false;
     i->broadcast.count=(unsigned char)count;
@@ -191,7 +198,8 @@ static int emit_fields_with_decor(AirIasX64Insn *out,const AirIasFields *f,
     unsigned v=f->vvvv>=0?(unsigned)a[f->vvvv]->n:0;
     unsigned r=!(reg&8),rp=!(reg&16);
     unsigned b=rm_op->kind==AIR_X64_OP_REG?!(rm_op->n&8):rm_op->base<8;
-    unsigned x=rm_op->kind==AIR_X64_OP_REG?!(rm_op->n&16):rm_op->index<8;
+    unsigned x=rm_op->kind==AIR_X64_OP_REG?!(rm_op->n&16):rm_op->index<0||!(rm_op->index&8);
+    if(rm_op->vector_index_width)v=(v&15u)|(rm_op->index&16);
     /* Only validated decorations supply aaa/z or set memory EVEX.b.
        For reg/rm the X extension carries r/m bit 4; with memory it
        extends the SIB index as usual. */
@@ -201,7 +209,7 @@ static int emit_fields_with_decor(AirIasX64Insn *out,const AirIasFields *f,
     put(out,mask|(unsigned)f->l<<5|(broadcast_bytes?0x10u:0u)|(!(v&16u))<<3,1);
     /* Compress only a based disp8*N. RIP-relative and no-base addressing
        have fixed disp32, irrespective of how small the original offset is. */
-    if(rm_op->kind==AIR_X64_OP_MEM&&rm_op->base>=0&&rm_op->disp_bytes==0&&
+    if(rm_op->kind==AIR_X64_OP_MEM&&rm_op->base>=0&&!*rm_op->sym&&rm_op->disp_bytes==0&&
        (rm_op->val||(rm_op->base&7)==5)){
       scaled=*rm_op;
       int64_t disp=(int64_t)rm_op->val;
@@ -491,6 +499,86 @@ int air_x64_encode_prefix_string(const char *prefix_name,const char *body_name,
   return finish(emit_fields(out,&body->fields,NULL),out);
 }
 
+/* AVX-512 predicate-register instructions use VEX, not EVEX. Their
+ * b/w/d/q suffix controls W/pp, not a vector lane width. KMOV has a
+ * different prefix matrix when one endpoint is a general-purpose register.
+ * Validate the actual operand classes before reusing ModRM and fixup code. */
+  enum { BINARY, UNARY, SHIFT, MOVE, UNPACK };
+  static const struct { const char *name; uint8_t opcode, family; } mask_rows[] = {
+    {"kand",0x41,BINARY},{"kandn",0x42,BINARY},{"kor",0x45,BINARY},
+    {"kxnor",0x46,BINARY},{"kxor",0x47,BINARY},{"kadd",0x4a,BINARY},
+    {"knot",0x44,UNARY},{"kortest",0x98,UNARY},{"ktest",0x99,UNARY},
+    {"kshiftl",0x32,SHIFT},{"kshiftr",0x30,SHIFT},{"kmov",0x90,MOVE},
+    {"kunpck",0x4b,UNPACK}
+  };
+unsigned air_x64_mask_form(const char *m,bool fold) {
+  char name[16];
+  if (!m || strlen(m)>=sizeof name) return 0;
+  if (fold) {
+    for (size_t j=0;j<=strlen(m);j++) name[j]=(char)tolower((unsigned char)m[j]);
+    m=name;
+  }
+  for (size_t j=0;j<sizeof mask_rows/sizeof *mask_rows;j++) {
+    size_t len=strlen(mask_rows[j].name);
+    if (strncmp(m,mask_rows[j].name,len)) continue;
+    const char *s=m+len,*suffixes="bwdq",*v=strchr(suffixes,*s);
+    if (!*s || !v) continue;
+    unsigned size=(unsigned)(v-suffixes);
+    if (mask_rows[j].family==UNPACK) {
+      if (size==3 || s[1]!=suffixes[size+1] || s[2]) continue;
+    } else if (s[1]) continue;
+    return 1+(unsigned)j*4+size;
+  }
+  return 0;
+}
+static int encode_mask(unsigned id,const Operand *a,int n,AirIasX64Insn *out) {
+    if (!id || id>4*sizeof mask_rows/sizeof *mask_rows || n<2 || n>3) return 0;
+    int fam=mask_rows[(id-1)/4].family, op=mask_rows[(id-1)/4].opcode, size=(id-1)%4;
+    if (fam==UNPACK && size==3) return 0;
+    AirIasFields f={.family=AIR_PREFIX_VEX,.opcode=op,.map=1,
+      .w=size>=2,.pp=!(size&1),.tail=-1,.reg=n-1,.rm=0,.group=-1,
+      .add=-1,.vvvv=-1,.imm=-1};
+    if (fam==MOVE) {
+      if (n!=2) return 0;
+      bool sk=a[0].kind==AIR_X64_OP_MASK, dk=a[1].kind==AIR_X64_OP_MASK;
+      if (!sk && !dk) return 0;
+      int other=dk?0:1;
+      if (a[other].kind==AIR_X64_OP_REG) {
+        if (a[other].width!=(size==3?8:4)) return 0;
+        f.opcode=dk?0x92:0x93;
+        f.pp=size>=2 ? 3 : f.pp;
+        f.w=size==3;
+      } else if (a[other].kind==AIR_X64_OP_MEM || a[other].kind==AIR_X64_OP_SYMBOL) {
+        if (a[other].plt) return 0;
+        if (!dk){ f.opcode=0x91;f.rm=1;f.reg=0; }
+      } else if (!(sk && dk)) return 0;
+    } else {
+      int first=0;
+      if (fam==SHIFT) {
+        if (n!=3 || a[0].kind!=AIR_X64_OP_IMM || a[0].val>255) return 0;
+        first=1;f.map=3;f.pp=1;f.w=size&1;f.opcode+=size>=2;
+        f.rm=1;f.imm=0;f.immbytes=1;
+      } else if (fam==UNARY) {
+        if (n!=2) return 0;
+      } else {
+        if (n!=3) return 0;
+        f.vvvv=1;f.l=1;
+        if (fam==UNPACK && size==2) f.pp=0;
+      }
+      for (int k=first;k<n;k++) if (a[k].kind!=AIR_X64_OP_MASK) return 0;
+    }
+    Operand regs[3];
+    const Operand *fields[3]={0};
+    for (int k=0;k<n;k++) {
+      if (a[k].kind==AIR_X64_OP_MASK || a[k].kind==AIR_X64_OP_SYMBOL) {
+        regs[k]=a[k];
+        regs[k].kind=a[k].kind==AIR_X64_OP_MASK ? AIR_X64_OP_REG : AIR_X64_OP_MEM;
+        fields[k]=regs+k;
+      } else fields[k]=a+k;
+    }
+    return !out || emit_fields(out,&f,fields);
+}
+
 int air_x64_encode_text_ops(const char *mnemonic,const AirX64Operand *a,int n,
                             AirIasX64Insn *out){
   if(n==1){
@@ -498,6 +586,9 @@ int air_x64_encode_text_ops(const char *mnemonic,const AirX64Operand *a,int n,
     if(code>=0)return finish(encode_branch(out,a,(unsigned)code,false),out);
   }
   for(int j=0;j<n;++j)if(a[j].indirect)return 0;
+  for(int j=0;j<n;++j)if(a[j].vector_index_width)return 0;
+  if (*mnemonic=='k') return finish(encode_mask(air_x64_mask_form(mnemonic,false),a,n,out),out);
+  for(int j=0;j<n;++j)if(a[j].kind==AIR_X64_OP_MASK||a[j].kind==AIR_X64_OP_MMX||a[j].vector_index_width)return 0;
   return finish(encode_text_form(out,mnemonic,a,n),out);
 }
 
@@ -520,6 +611,7 @@ static bool typed_gpr(const AssemblairOperand *a,unsigned w){
   return a->kind==ASSEMBLAIR_REGISTER&&a->gpr.number<16&&a->gpr.width==w;
 }
 static bool typed_memory(const AssemblairMemory *m){
+  if(m->vector_index_width)return false;
   if(m->base< -1||m->base>=16||m->index< -1||m->index>=16||m->index==4||
      m->displacement<INT32_MIN||m->displacement>INT32_MAX)return false;
   if(m->scale!=1&&(m->index<0||(m->scale!=2&&m->scale!=4&&m->scale!=8)))return false;
@@ -527,6 +619,8 @@ static bool typed_memory(const AssemblairMemory *m){
      m->disp_width!=ASSEMBLAIR_DISP32)return false;
   if(m->disp_width==ASSEMBLAIR_DISP8&&
      (m->base<0||m->displacement<INT8_MIN||m->displacement>INT8_MAX))return false;
+  if(m->based_symbol)return !m->rip_relative && (m->base>=0||m->index>=0) &&
+      m->disp_width!=ASSEMBLAIR_DISP8 && m->rip_symbol[0] && typed_symbol(m->rip_symbol);
   if(m->rip_relative)
     return m->base==-1&&m->index==-1&&(!m->rip_symbol[0]||typed_symbol(m->rip_symbol));
   return !m->rip_symbol[0]&&(m->base>=0||m->index>=0);
@@ -535,7 +629,7 @@ static bool typed_vector(const AssemblairOperand *a,unsigned w,unsigned limit){
   return a->kind==ASSEMBLAIR_VECTOR&&a->vec.number<limit&&a->vec.width==w;
 }
 static bool typed_vector_form(const AssemblairInsn *i,const AirIasVectorForm *f){
-  if(!f||i->count!=f->count||i->width!=f->width)return false;
+  if(!f||i->round_mode||i->count!=f->count||i->width!=f->width)return false;
   const AirIasFields *e=&f->fields;
   const AssemblairOperand *args=i->arg,*rm_op=args+e->rm;
   if(i->mask.number){
@@ -582,7 +676,25 @@ unsigned air_ias_x64_select_vector_form(const char *name,bool fold,const Assembl
 unsigned air_ias_x64_select_vex_form(const char *name,const AssemblairInsn *i){
   return select_vector_form(name,true,i,true);
 }
+static Operand lower_typed(const AssemblairOperand *src);
+#include "x64_header_forms.inc"
+static int typed_mask(const AssemblairInsn *i,AirIasX64Insn *out) {
+  if(i->width || i->count>3 || i->mask.number || i->mask.zero || i->broadcast.count) return 0;
+  Operand a[3];
+  for(unsigned j=0;j<i->count;j++){
+    const AssemblairOperand *p=&i->arg[i->count-1-j];
+    if(p->kind==ASSEMBLAIR_MASK_REGISTER){if(p->gpr.number>7)return 0;}
+    else if(p->kind==ASSEMBLAIR_REGISTER){if(p->gpr.number>15)return 0;}
+    else if(p->kind==ASSEMBLAIR_MEMORY){if(!typed_memory(&p->memory))return 0;}
+    else if(p->kind!=ASSEMBLAIR_IMMEDIATE)return 0;
+    a[j]=lower_typed(p);
+  }
+  return encode_mask(i->vector_form,a,(int)i->count,out);
+}
 bool air_ias_x64_typed_shape(const AssemblairInsn *i){
+  if(i&&i->opcode==ASSEMBLAIR_HEADER_INSN)return i->vector_form&&i->vector_form<=HEADER_N&&header_shape(header_forms+i->vector_form-1,i);
+  if(i&&i->round_mode)return false;
+  if(i&&i->opcode==ASSEMBLAIR_MASK_INSN)return typed_mask(i,NULL)!=0;
   if(!i||(unsigned)i->opcode>ASSEMBLAIR_VECTOR_INSN)return false;
   if(i->opcode==ASSEMBLAIR_VECTOR_INSN)return typed_vector_form(i,vector_form_by_id(i->vector_form));
   if(i->opcode==ASSEMBLAIR_RET||i->opcode==ASSEMBLAIR_NOP)return !i->width&&!i->count;
@@ -606,6 +718,8 @@ static Operand lower_typed(const AssemblairOperand *src){
   Operand o={.base=-1,.index=-1};
   switch(src->kind){
     case ASSEMBLAIR_REGISTER:o.kind=AIR_X64_OP_REG;o.n=(int)src->gpr.number;o.width=(int)src->gpr.width;break;
+    case ASSEMBLAIR_MMX_REGISTER:o.kind=AIR_X64_OP_REG;o.n=(int)src->gpr.number;break;
+    case ASSEMBLAIR_MASK_REGISTER:o.kind=AIR_X64_OP_MASK;o.n=(int)src->gpr.number;break;
     case ASSEMBLAIR_VECTOR:o.kind=AIR_X64_OP_REG;o.n=(int)src->vec.number;o.width=(int)src->vec.width;break;
     case ASSEMBLAIR_IMMEDIATE:o.kind=AIR_X64_OP_IMM;o.val=src->immediate;break;
     case ASSEMBLAIR_SYMBOL:
@@ -613,7 +727,7 @@ static Operand lower_typed(const AssemblairOperand *src){
       memcpy(o.sym,src->symbol.name,sizeof o.sym);break;
     case ASSEMBLAIR_MEMORY:{
       const AssemblairMemory *m=&src->memory;
-      o.kind=AIR_X64_OP_MEM;o.base=m->base;o.index=m->index;o.rip=m->rip_relative;
+      o.kind=AIR_X64_OP_MEM;o.vector_index_width=m->vector_index_width;o.base=m->base;o.index=m->index;o.rip=m->rip_relative;
       o.shift=m->scale==8?3:m->scale==4?2:m->scale==2?1:0;
       o.val=(uint64_t)m->displacement;o.disp_bytes=(unsigned)m->disp_width;
       if(m->rip_symbol[0])memcpy(o.sym,m->rip_symbol,sizeof o.sym);
@@ -643,6 +757,8 @@ int air_ias_x64_encode_typed(const AssemblairInsn *i,AirIasX64Insn *out){
     const Operand *args[]={&b,&a};
     status=encode_scalar(&encoded,scalar_form_names[op],i->width,args,i->count);
   }else switch(i->opcode){
+    case ASSEMBLAIR_HEADER_INSN:status=encode_header(&encoded,i);break;
+    case ASSEMBLAIR_MASK_INSN:status=typed_mask(i,&encoded);break;
     case ASSEMBLAIR_VECTOR_INSN:status=encode_vector(&encoded,i);break;
     case ASSEMBLAIR_CALL:status=encode_branch(&encoded,&a,AIR_X64_BRANCH_CALL,false);break;
     case ASSEMBLAIR_JMP:status=encode_branch(&encoded,&a,AIR_X64_BRANCH_JMP,false);break;

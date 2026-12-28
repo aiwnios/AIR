@@ -66,7 +66,23 @@ typedef struct IasStrChunk {
   size_t used, cap;
   char data[];
 } IasStrChunk;
+typedef struct As As;
+/* ELF/label/expression machinery is shared. Instruction spelling, local
+ * branch resolution, relaxation, and relocation numbers belong to an ISA. */
 typedef struct {
+  unsigned selector;
+  int machine;
+  const char *name;
+  uint32_t eflags;
+  int absolute_reloc[4]; /* 1, 2, 4, 8 bytes; zero means unavailable. */
+  void (*instruction)(As *, char *);
+  void (*relax)(As *);
+  bool (*word)(const char *, uint32_t *, AssemblairTargetFixup *, char *, size_t);
+  bool (*apply)(uint8_t *, unsigned, int64_t, AssemblairTargetFixupKind, char *, size_t);
+} IasTarget;
+
+struct As {
+  const IasTarget *target;
   struct IasCfi *cfi;
   struct IasDwarfFile *files;
   size_t nfiles, cfiles;
@@ -127,7 +143,7 @@ typedef struct {
   const char *file;
   jmp_buf escape;
   int status;
-} As;
+};
 static void die(As *a, int status, const char *fmt, ...) {
   va_list ap;
   if (a->errcap) {
@@ -724,23 +740,12 @@ static void section(As *a, char *p) {
   selectsec(a, startsec(a, n, t, out_flags, ent, 1));
 }
 static int width_type(As *a, int w) {
-  if (a->machine == EM_AARCH64) {
-    if (w == 1)
-      die(a, 1, "cannot represent an 8-bit symbol relocation for AArch64");
-    return w == 2 ? R_AARCH64_ABS16
-         : w == 4 ? R_AARCH64_ABS32
-                  : R_AARCH64_ABS64;
-  }
-  if (a->machine == EM_RISCV) {
-    /* RISC-V has no 8/16-bit absolute data relocation in this vocabulary. */
-    if (w < 4)
-      die(a, 1, "cannot represent a %d-bit symbol relocation for RV64", w * 8);
-    return w == 4 ? R_RISCV_32 : R_RISCV_64;
-  }
-  return w == 1   ? R_X86_64_8
-       : w == 2 ? R_X86_64_16
-       : w == 4 ? R_X86_64_32
-                : R_X86_64_64;
+  int i = w == 1 ? 0 : w == 2 ? 1 : w == 4 ? 2 : w == 8 ? 3 : -1;
+  int type = i >= 0 ? a->target->absolute_reloc[i] : 0;
+  if (!type)
+    die(a, 1, "cannot represent a %d-bit symbol relocation for %s", w * 8,
+        a->target->name);
+  return type;
 }
 static void little(unsigned char *p, uint64_t v, int n) {
   for (int i = 0; i < n; i++, v >>= 8)
@@ -1420,12 +1425,8 @@ static void risc_instruction(As *a, char *s) {
   uint32_t word = 0;
   AssemblairTargetFixup fx = {0};
   char err[160] = {0};
-  bool ok = a->machine == EM_AARCH64
-      ? assemblair_aarch64_ex(s, &word, &fx, err, sizeof err)
-      : assemblair_rv64_ex(s, &word, &fx, err, sizeof err);
-  if (!ok)
-    die(a, 1, "unsupported %s instruction: %.120s",
-        a->machine == EM_AARCH64 ? "AArch64" : "RV64", s);
+  if (!a->target->word(s, &word, &fx, err, sizeof err))
+    die(a, 1, "unsupported %s instruction: %.120s", a->target->name, s);
   unsigned char b[4];
   little(b, word, 4);
   uint64_t off = a->sec[a->current].s.size;
@@ -1547,15 +1548,6 @@ static void statement(As *a, char *s) {
       s = p;
       continue;
     }
-    if (!strncmp(s, "lock", 4) &&
-        (!s[4] || isspace((unsigned char)s[4]))) {
-      /* A lock prefix applies to the next instruction, either after ';' or
-         in the same statement (lock cmpxchg ...). */
-      unsigned char b = 0xf0;
-      append_code(a, &b, 1);
-      s += 4;
-      continue;
-    }
     if (*s == '.') {
       char *p = e;
       if (*p)
@@ -1563,54 +1555,61 @@ static void statement(As *a, char *s) {
       directive(a, s, p);
       return;
     }
-    if (a->machine == EM_AARCH64) {
-      risc_instruction(a, s);
-      return;
-    }
-    if (a->machine == EM_RISCV) {
-      if (!rv_instruction(a, s))
-        risc_instruction(a, s);
-      return;
-    }
-    AirIasX64Insn ins = {0};
-    int k = air_ias_x64_encode(s, &ins);
-    if (k != 1 && mov_absolute_immediate(a, s, &ins))
-      k = 1;
-    if (k != 1)
-      die(a, k ? -1 : 1, "%s instruction: %.120s",
-          k ? "invalid" : "unsupported", s);
-    note_instruction(a, s);
-    if (!ins.size || ins.size > sizeof ins.bytes)
-      die(a, -1, "invalid encoder instruction length");
-    if (ins.fixup_kind) {
-      char *p = ins.symbol;
-      /* Dot in an instruction means the instruction's site, before its
-       * encoded bytes, represented as section-relative just like dot data. */
-      int dot = !strcmp(p, ".");
-      int id = dot ? secbase(a) : nameref(a, &p);
-      if (!dot)
-        end(a, p);
-      a->sym[id].referenced = 1;
-      uint64_t addend = (uint64_t)ins.addend;
-      if (dot)
-        addend += a->sec[a->current].s.size;
-      int width = 4;
-      int elf_kind;
-      switch (ins.fixup_kind) {
-      case AIR_X64_PC32: elf_kind=R_X86_64_PC32; break;
-      case AIR_X64_PLT32: elf_kind=R_X86_64_PLT32; break;
-      case AIR_X64_ABS32S: elf_kind=R_X86_64_32S; break;
-      default: die(a, -1, "invalid encoder fixup kind"); return;
-      }
-      if (ins.reloc_offset > ins.size ||
-          (unsigned)width > ins.size - ins.reloc_offset)
-        die(a, -1, "invalid encoder fixup");
-      fixup(a, (Expr){id, -1, addend, 0}, elf_kind, width,
-            a->sec[a->current].s.size + ins.reloc_offset, 0);
-    }
-    append_code(a, ins.bytes, ins.size);
+    a->target->instruction(a, s);
     return;
   }
+}
+static void rv_text_instruction(As *a, char *s) {
+  if (!rv_instruction(a, s))
+    risc_instruction(a, s);
+}
+static void x64_instruction(As *a, char *s) {
+  /* Standalone prefixes also occur across semicolons in GNU inline asm. */
+  while (!strncmp(s, "lock", 4) && (!s[4] || isspace((unsigned char)s[4]))) {
+    unsigned char b = 0xf0;
+    append_code(a, &b, 1);
+    s += 4;
+    space(&s);
+    if (!*s)
+      return;
+  }
+  AirIasX64Insn ins = {0};
+  int k = air_ias_x64_encode(s, &ins);
+  if (k != 1 && mov_absolute_immediate(a, s, &ins))
+    k = 1;
+  if (k != 1)
+    die(a, k ? -1 : 1, "%s instruction: %.120s",
+        k ? "invalid" : "unsupported", s);
+  note_instruction(a, s);
+  if (!ins.size || ins.size > sizeof ins.bytes)
+    die(a, -1, "invalid encoder instruction length");
+  if (ins.fixup_kind) {
+    char *p = ins.symbol;
+    /* Dot in an instruction means the instruction's site, before its
+     * encoded bytes, represented as section-relative just like dot data. */
+    int dot = !strcmp(p, ".");
+    int id = dot ? secbase(a) : nameref(a, &p);
+    if (!dot)
+      end(a, p);
+    a->sym[id].referenced = 1;
+    uint64_t addend = (uint64_t)ins.addend;
+    if (dot)
+      addend += a->sec[a->current].s.size;
+    int width = 4;
+    int elf_kind;
+    switch (ins.fixup_kind) {
+    case AIR_X64_PC32: elf_kind=R_X86_64_PC32; break;
+    case AIR_X64_PLT32: elf_kind=R_X86_64_PLT32; break;
+    case AIR_X64_ABS32S: elf_kind=R_X86_64_32S; break;
+    default: die(a, -1, "invalid encoder fixup kind"); return;
+    }
+    if (ins.reloc_offset > ins.size ||
+        (unsigned)width > ins.size - ins.reloc_offset)
+      die(a, -1, "invalid encoder fixup");
+    fixup(a, (Expr){id, -1, addend, 0}, elf_kind, width,
+          a->sec[a->current].s.size + ins.reloc_offset, 0);
+  }
+  append_code(a, ins.bytes, ins.size);
 }
 /* Compiler-generated functions are mostly short .byte runs. Decode that
  * exact grammar in one pass into a small block; reject to the ordinary
@@ -1855,10 +1854,10 @@ static size_t resolve_fixes(As *a) {
       continue;
     }
     if (!f->explicit_reloc && plus->s.section == IAS_ELF_ABS &&
-        (ty == width_type(a, f->size) || (ty == R_X86_64_32S && f->size == 4))) {
+        (ty == width_type(a, f->size) || (a->machine == EM_X86_64 && ty == R_X86_64_32S && f->size == 4))) {
       /* A forward .set used in a memory displacement reserves disp32. */
       uint64_t value = k + plus->s.value;
-      if (ty == R_X86_64_32S && value > INT32_MAX &&
+      if (a->machine == EM_X86_64 && ty == R_X86_64_32S && value > INT32_MAX &&
           value < UINT64_C(0xffffffff80000000))
         die(a, -1, "absolute signed displacement does not fit 32 bits");
       store_local(a, f, value, 0);
@@ -1870,18 +1869,14 @@ static size_t resolve_fixes(As *a) {
           section_has_rv_align(a, f->sec))) {
       int64_t delta = (int64_t)(k + plus->s.value - f->off);
       char err[160] = {0};
-      bool ok = a->machine == EM_AARCH64
-          ? assemblair_aarch64_apply_fixup(
-                (uint8_t *)a->sec[f->sec].s.data + f->off, 4, delta,
-                (AssemblairTargetFixupKind)f->target_fixup, err, sizeof err)
-          : assemblair_rv64_apply_fixup(
-                (uint8_t *)a->sec[f->sec].s.data + f->off, 4, delta,
-                (AssemblairTargetFixupKind)f->target_fixup, err, sizeof err);
+      bool ok = a->target->apply &&
+          a->target->apply((uint8_t *)a->sec[f->sec].s.data + f->off, 4, delta,
+                           (AssemblairTargetFixupKind)f->target_fixup, err, sizeof err);
       if (!ok)
         die(a, -1, "%s", err[0] ? err : "branch target out of range");
       continue;
     }
-    if (!f->explicit_reloc && plus->s.section == f->sec &&
+    if (a->machine == EM_X86_64 && !f->explicit_reloc && plus->s.section == f->sec &&
         plus->s.bind == STB_LOCAL &&
         (ty == R_X86_64_PC32 || ty == R_X86_64_PLT32)) {
       store_local(a, f, k + plus->s.value - f->off, 1);
@@ -2349,7 +2344,8 @@ static void pad_section_ends(As *a) {
   }
 }
 static void finish(As *a, FILE *out) {
-  relax_branches(a);
+  if (a->target->relax)
+    a->target->relax(a);
   repair_alignments(a);
   pad_section_ends(a);
   emit_cfi(a);
@@ -2482,6 +2478,18 @@ static int read_assembly_line(As *a, FILE *in, size_t *len) {
 #endif
   return 1;
 }
+static const IasTarget targets[] = {
+  {AIR_IAS_TARGET_X64, EM_X86_64, "x86-64", 0,
+   {R_X86_64_8, R_X86_64_16, R_X86_64_32, R_X86_64_64},
+   x64_instruction, relax_branches, NULL, NULL},
+  {AIR_IAS_TARGET_AARCH64, EM_AARCH64, "AArch64", 0,
+   {0, R_AARCH64_ABS16, R_AARCH64_ABS32, R_AARCH64_ABS64},
+   risc_instruction, NULL, assemblair_aarch64_ex, assemblair_aarch64_apply_fixup},
+  {AIR_IAS_TARGET_RV64, EM_RISCV, "RV64", EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_DOUBLE,
+   {0, 0, R_RISCV_32, R_RISCV_64},
+   rv_text_instruction, NULL, assemblair_rv64_ex, assemblair_rv64_apply_fixup}
+};
+
 int air_ias_assemble(FILE *in, FILE *out, const char *input_name,
                      unsigned flags, char *error, size_t error_cap) {
   if (!in || !out || (error_cap && !error))
@@ -2499,10 +2507,17 @@ int air_ias_assemble(FILE *in, FILE *out, const char *input_name,
   a->file = input_name ? input_name : "<input>";
   a->flags = flags;
   unsigned ias_target = flags & AIR_IAS_TARGET_MASK;
-  a->machine = ias_target == AIR_IAS_TARGET_AARCH64 ? EM_AARCH64
-             : ias_target == AIR_IAS_TARGET_RV64 ? EM_RISCV : EM_X86_64;
-  a->eflags = a->machine == EM_RISCV
-      ? (uint32_t)(EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_DOUBLE) : 0;
+  for (size_t i = 0; i < sizeof targets / sizeof *targets; ++i)
+    if (targets[i].selector == ias_target)
+      a->target = &targets[i];
+  if (!a->target) {
+    if (error_cap)
+      snprintf(error, error_cap, "unsupported integrated assembler target: %#x", ias_target);
+    free(a);
+    return 1;
+  }
+  a->machine = a->target->machine;
+  a->eflags = a->target->eflags;
   a->opt_relax = 1;
   a->opt_rvc = a->machine == EM_RISCV;
   a->previous = -1;

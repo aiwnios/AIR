@@ -62,7 +62,7 @@ def main():
         "vaddps (%r13){1to16}{1to16},%zmm30,%zmm31",
         "vaddps (%r13){1to16}{%k7},%zmm30,%zmm31",
         "vaddps (%r13){1to16},%ymm2,%ymm3",
-        "vaddps value(%rip){1to16},%zmm30,%zmm31",
+        "vaddps value@PLT(%rip){1to16},%zmm30,%zmm31",
         "vaddps (%r13){1to32},%zmm30,%zmm31",
         "vaddps (%r13){1to16},%zmm30,%zmm31{%k0}{z}",
         "vaddps (%r13){1to16},%zmm30,%zmm31{z}",

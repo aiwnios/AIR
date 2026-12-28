@@ -26,20 +26,13 @@ evex_readwrite_unary:
     vmovups %zmm30,64(%rcx)
     ret
 """
-    # Test the candidate instructions, but use the reference assembler for
-    # the surrounding mask setup (KMOV is not admitted by this catalog).
-    (work / "shim.s").write_text("""
-.text
-.globl run_shape
-run_shape:
-    kmovw %r8d,%k2
-    jmp evex_readwrite_unary
-""")
+    # Exercise predicate setup in the candidate assembler as well.
+    probe=probe.replace("evex_readwrite_unary:", "evex_readwrite_unary:\n    kmovw %r8d,%k2")
     (work / "run.c").write_text(r"""
 #include <stdio.h>
 #include <sys/mman.h>
 #include <unistd.h>
-extern void run_shape(const float *, const float *, const float *, float *, unsigned);
+extern void evex_readwrite_unary(const float *, const float *, const float *, float *, unsigned);
 int main(void) {
     if (!__builtin_cpu_supports("avx512f")) {
         puts("SKIP hardware AVX512F execution");
@@ -58,7 +51,7 @@ int main(void) {
     }
     for(unsigned live=0;live<2;++live) {
         unsigned mask=live?0xa5a5u:0;
-        run_shape(x,add,live?broadcast:(float *)(m+page),out,mask);
+        evex_readwrite_unary(x,add,live?broadcast:(float *)(m+page),out,mask);
         for(int i=0;i<16;++i) {
             unsigned active=(mask>>i)&1u;
             if(out[i]!=(active?x[i]*2.f+add[i]:0.f) ||
@@ -78,7 +71,7 @@ int main(void) {
         jobs.append(("air", [args.aircc.resolve(), "-fintegrated-as", "-c", "native.s", "-o", "air.o"]))
     for label, argv in jobs:
         sp.run(argv, cwd=work, env=env, check=True, timeout=30)
-        command([args.cc, "-O2", "run.c", "shim.s", label + ".o", "-Wl,-z,noexecstack", "-o", label], work)
+        command([args.cc, "-O2", "run.c", label + ".o", "-Wl,-z,noexecstack", "-o", label], work)
         print(f"{label}: {command([work / label], work).decode().strip()}")
 
 

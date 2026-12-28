@@ -134,6 +134,11 @@ def main():
 
     forms = read_forms(args.csv)
     rows = list(cases(forms))
+    for group in (r for r in forms if r["op3"].startswith("EXT:")):
+        mnemonic=group["name"].lower()
+        reg=("xmm","ymm")[int(group["vex_l"])]
+        # VEX cannot take this memory input; AVX-512VL EVEX can.
+        rows.append((f"{mnemonic} $1,(%rax),%{reg}2",f"{mnemonic} {reg}2,[rax],1"))
     with tempfile.TemporaryDirectory() as name:
         work = Path(name)
         (work / "forms.s").write_text(".text\n" + "\n".join(att for att, hc in rows) + "\n")
@@ -164,7 +169,7 @@ def main():
                 mnemonic = first_group["name"].lower()
                 reg = ("xmm", "ymm")[int(first_group["vex_l"])]
                 other = "ymm" if reg == "xmm" else "xmm"
-                for line in (f"{mnemonic} $1,(%rax),%{reg}2",
+                for line in (f"{mnemonic} $1,%{reg}2,(%rax)",
                              f"{mnemonic} $256,%{reg}3,%{reg}2",
                              f"{mnemonic} $1,%{other}3,%{reg}2"):
                     bad = sp.run([args.assemblair.resolve(), "att", line], cwd=work,

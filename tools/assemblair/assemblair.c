@@ -101,6 +101,15 @@ static bool address_gpr(const char *s,AssemblairDialect d,int *number){
     *number=(int)r.gpr.number;
     return true;
 }
+static bool address_index(const char *s,AssemblairDialect d,AssemblairMemory *m){
+    if(address_gpr(s,d,&m->index))return true;
+    unsigned n,w;
+    bool att=d==ASSEMBLAIR_ATT;
+    if((!att||*s=='%')&&air_ias_x64_vector_register(s+att,!att,&n,&w)){
+        m->index=(int)n;m->vector_index_width=(unsigned char)w;return true;
+    }
+    return false;
+}
 static bool scale_value(const char *s,unsigned *out){
     if(s[0]!='1'&&s[0]!='2'&&s[0]!='4'&&s[0]!='8')return false;
     if(s[1])return false;
@@ -147,7 +156,7 @@ static bool att_memory(char *s,AssemblairMemory *m){
     if(index){
         char *scale=strchr(index,',');
         if(scale)*scale++=0;
-        if(!address_gpr(trim(index),ASSEMBLAIR_ATT,&m->index))return false;
+        if(!address_index(trim(index),ASSEMBLAIR_ATT,m))return false;
         if(scale&&!scale_value(trim(scale),&m->scale))return false;
     }
     return (m->base>=0||m->index>=0)&&(!*disp||signed_displacement(disp,&m->displacement));
@@ -214,7 +223,7 @@ static bool holyc_memory(char *s,AssemblairMemory *m,unsigned *width){
         if(scale){
             *scale++=0;
             if(sign!='+'||m->index>=0||
-               !address_gpr(trim(term),ASSEMBLAIR_HOLYC_X64,&m->index)||
+               !address_index(trim(term),ASSEMBLAIR_HOLYC_X64,m)||
                !scale_value(trim(scale),&m->scale))return false;
         }else if(address_gpr(term,ASSEMBLAIR_HOLYC_X64,&n)){
             if(sign!='+')return false;
@@ -250,6 +259,17 @@ static bool data_operand(char *s,AssemblairDialect d,bool allow_mem,bool allow_i
 static bool vector_operand(char *text,AssemblairDialect d,AssemblairDispWidth disp,
                         AssemblairOperand *arg,unsigned *width){
     bool att=d==ASSEMBLAIR_ATT;
+    const char *mm=text+att;
+    if((!att||*text=='%')&&lower((unsigned char)mm[0])=='m'&&lower((unsigned char)mm[1])=='m'&&
+       mm[2]>='0'&&mm[2]<='7'&&!mm[3]){
+        *arg=(AssemblairOperand){.kind=ASSEMBLAIR_MMX_REGISTER,.gpr={(unsigned)(mm[2]-'0'),0}};
+        return true;
+    }
+    if((!att||*text=='%') && (att?text[1]=='k':lower((unsigned char)text[0])=='k') &&
+       text[att+1]>='0' && text[att+1]<='7' && !text[att+2]){
+        *arg=(AssemblairOperand){.kind=ASSEMBLAIR_MASK_REGISTER,.gpr={(unsigned)(text[att+1]-'0'),0}};
+        return true;
+    }
     if((!att||*text=='%')&&
        air_ias_x64_vector_register(text+att,!att,&arg->vec.number,&arg->vec.width)){
         arg->kind=ASSEMBLAIR_VECTOR;
@@ -296,7 +316,7 @@ static bool parse_mnemonic(const char *s,AssemblairDialect d,AssemblairInsn *i){
     }
     return false;
 }
-AssemblairStatus assemblair_parse(AssemblairDialect d,const char *line,AssemblairInsn *out){
+static AssemblairStatus parse_form(AssemblairDialect d,const char *line,AssemblairInsn *out,bool catalog){
     if(!line||!out||(d!=ASSEMBLAIR_ATT&&d!=ASSEMBLAIR_HOLYC_X64))return ASSEMBLAIR_BAD_INPUT;
     char buf[1024];size_t len=strlen(line);
     if(len>=sizeof buf)return ASSEMBLAIR_UNSUPPORTED;
@@ -326,15 +346,17 @@ AssemblairStatus assemblair_parse(AssemblairDialect d,const char *line,Assemblai
     if(*p)*p++=0;
     AssemblairInsn i={0};if(!*m)return ASSEMBLAIR_BAD_INPUT;
     bool vex=false;
-    if(!parse_mnemonic(m,d,&i)){
-        if(!air_ias_x64_vector_form(m,0,d==ASSEMBLAIR_HOLYC_X64))return ASSEMBLAIR_UNSUPPORTED;
+    if(catalog || !parse_mnemonic(m,d,&i)){
+        if(catalog && !air_x64_header_form(m,d==ASSEMBLAIR_HOLYC_X64))return ASSEMBLAIR_UNSUPPORTED;
+        i.vector_form=air_x64_mask_form(m,d==ASSEMBLAIR_HOLYC_X64);
+        if(!i.vector_form&&!air_ias_x64_vector_form(m,0,d==ASSEMBLAIR_HOLYC_X64)&&!air_x64_header_form(m,d==ASSEMBLAIR_HOLYC_X64))return ASSEMBLAIR_UNSUPPORTED;
         vex=true;
-        i.opcode=ASSEMBLAIR_VECTOR_INSN;
+        i.opcode=i.vector_form?ASSEMBLAIR_MASK_INSN:ASSEMBLAIR_VECTOR_INSN;
     }
     char *tokens[4]={0};
     p=trim(p);
     if(*p)for(;;){
-        if(i.count==(vex?4u:2u))return ASSEMBLAIR_BAD_INPUT;
+
         char open=d==ASSEMBLAIR_ATT?'(':'[',close=d==ASSEMBLAIR_ATT?')':']';
         char *sep=p;bool inner=false;
         for(;*sep;sep++){
@@ -345,7 +367,18 @@ AssemblairStatus assemblair_parse(AssemblairDialect d,const char *line,Assemblai
         if(inner)return ASSEMBLAIR_BAD_INPUT;
         bool more=*sep!=0;
         if(more)*sep=0;
-        tokens[i.count++]=trim(p);
+        p=trim(p);
+        unsigned round=vex?air_x64_round_mode(p):0;
+        if(round){
+            if(i.round_mode||(d==ASSEMBLAIR_ATT?(!more||i.count>1||(!i.count&&*trim(sep+1)=='$')||
+                (i.count==1&&tokens[0][0]!='$'&&strncmp(m,"vcvtsi2",7)&&strncmp(m,"vcvtusi2",8))):more))
+                return ASSEMBLAIR_BAD_INPUT;
+            i.round_mode=round;
+            if(!more)break;
+            p=sep+1;continue;
+        }
+        if(i.count==(vex?4u:2u))return ASSEMBLAIR_BAD_INPUT;
+        tokens[i.count++]=p;
         if(!*tokens[i.count-1])return ASSEMBLAIR_BAD_INPUT;
         if(!more)break;
         p=sep+1;
@@ -359,7 +392,11 @@ AssemblairStatus assemblair_parse(AssemblairDialect d,const char *line,Assemblai
             memory|=i.arg[j].kind==ASSEMBLAIR_MEMORY;
         }
         if(!memory&&disp!=ASSEMBLAIR_DISP_AUTO)return ASSEMBLAIR_BAD_INPUT;
-        i.vector_form=air_ias_x64_select_vector_form(m,d==ASSEMBLAIR_HOLYC_X64,&i);
+        if(!catalog && i.opcode!=ASSEMBLAIR_MASK_INSN && !i.round_mode)i.vector_form=air_ias_x64_select_vector_form(m,d==ASSEMBLAIR_HOLYC_X64,&i);
+        if(i.opcode!=ASSEMBLAIR_MASK_INSN&&!i.vector_form){
+            i.opcode=ASSEMBLAIR_HEADER_INSN;
+            i.vector_form=air_x64_select_header_form(m,d==ASSEMBLAIR_HOLYC_X64,&i);
+        }
         if(!air_ias_x64_typed_shape(&i))return ASSEMBLAIR_BAD_INPUT;
         *out=i;
         return ASSEMBLAIR_OK;
@@ -388,6 +425,24 @@ AssemblairStatus assemblair_parse(AssemblairDialect d,const char *line,Assemblai
     if(!air_ias_x64_typed_shape(&i))return ASSEMBLAIR_BAD_INPUT;
     *out=i;
     return ASSEMBLAIR_OK;
+}
+
+AssemblairStatus assemblair_parse(AssemblairDialect d,const char *line,AssemblairInsn *out){
+    AssemblairStatus status=parse_form(d,line,out,false);
+    if(status==ASSEMBLAIR_OK){
+        if(out->opcode==ASSEMBLAIR_VECTOR_INSN){
+            AirIasX64Insn first,second;
+            AssemblairInsn alt;
+            /* A sparse historical catalog must not introduce an AVX-512
+               requirement when the architectural AVX/AVX2 form suffices. */
+            if(air_ias_x64_encode_typed(out,&first)==1 && first.bytes[0]==0x62 &&
+               parse_form(d,line,&alt,true)==ASSEMBLAIR_OK &&
+               air_ias_x64_encode_typed(&alt,&second)==1 &&
+               (second.bytes[0]==0xc4 || second.bytes[0]==0xc5))*out=alt;
+        }
+        return status;
+    }
+    return parse_form(d,line,out,true)==ASSEMBLAIR_OK?ASSEMBLAIR_OK:status;
 }
 
 AssemblairStatus assemblair_from_holyc_operands(const char *mnemonic, unsigned width,

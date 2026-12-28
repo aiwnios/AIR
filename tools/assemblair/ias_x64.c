@@ -76,6 +76,10 @@ static int parse(char *s,Operand *o){
   if(*s=='*'){o->indirect=1;s=trim(s+1);}
   if(*s=='$'){o->kind=AIR_X64_OP_IMM;return num(s+1,&o->val);}
   if(*s=='%'){
+    int mm=named(s+1,"mm",0,7);
+    if(mm>=0){o->kind=AIR_X64_OP_MMX;o->n=mm;return 1;}
+    int k=named(s+1,"k",0,7);
+    if(k>=0){o->kind=AIR_X64_OP_MASK;o->n=k;return 1;}
     if(!strcmp(s,"%st")||!strcmp(s,"%st(0)")){o->kind=AIR_X64_OP_ST;return 1;}
     if(!strcmp(s,"%st(1)")){o->kind=AIR_X64_OP_ST;o->n=1;return 1;}
     if(s[1]&&s[2]=='h'&&!s[3]){
@@ -96,7 +100,10 @@ static int parse(char *s,Operand *o){
   if(o->plt)return 0; /* @PLT is only valid for a direct branch target here. */
   if(ix){
     char *sc=strchr(ix,',');if(sc)*sc++=0;
-    ix=trim(ix);if((o->index=reg(ix,&w))<0||w!=8||o->index==4)return 0;
+    ix=trim(ix);
+    unsigned vi=0,vw=0;
+    if(*ix=='%'&&air_ias_x64_vector_register(ix+1,false,&vi,&vw)){o->index=(int)vi;o->vector_index_width=(unsigned char)vw;}
+    else if((o->index=reg(ix,&w))<0||w!=8||o->index==4)return 0;
     if(sc){uint64_t v;if(!num(trim(sc),&v)||(v!=1&&v!=2&&v!=4&&v!=8))return 0;
       o->shift=v==8?3:v==4?2:v==2?1:0;}
   }
@@ -113,7 +120,13 @@ static bool vector_att_operand(char *text,AssemblairOperand *arg,unsigned *width
     return true;
   }
   Operand a={0};
-  if(!parse(text,&a)||a.indirect||a.sym[0])return false;
+  if(!parse(text,&a)||a.indirect)return false;
+  if(a.kind==AIR_X64_OP_MMX){*arg=(AssemblairOperand){.kind=ASSEMBLAIR_MMX_REGISTER,.gpr={(unsigned)a.n,0}};return true;}
+  if(a.kind==AIR_X64_OP_MASK){
+    *arg=(AssemblairOperand){.kind=ASSEMBLAIR_MASK_REGISTER,.gpr={(unsigned)a.n,0}};
+    return true;
+  }
+  if(a.sym[0]&&a.kind!=AIR_X64_OP_MEM)return false;
   if(a.kind==AIR_X64_OP_IMM){arg->kind=ASSEMBLAIR_IMMEDIATE;arg->immediate=a.val;return true;}
   if(a.kind==AIR_X64_OP_REG){
     *arg=(AssemblairOperand){.kind=ASSEMBLAIR_REGISTER,.gpr={(unsigned)a.n,(unsigned)a.width}};
@@ -122,11 +135,12 @@ static bool vector_att_operand(char *text,AssemblairOperand *arg,unsigned *width
   if(a.kind!=AIR_X64_OP_MEM)return false;
   arg->kind=ASSEMBLAIR_MEMORY;
   arg->memory=(AssemblairMemory){.base=a.base,.index=a.index,.scale=1u<<a.shift,
-      .displacement=(int64_t)a.val,.rip_relative=a.rip};
+      .displacement=(int64_t)a.val,.rip_relative=a.rip,.based_symbol=(!a.rip&&a.sym[0]),.vector_index_width=a.vector_index_width};
+  if(a.sym[0])memcpy(arg->memory.rip_symbol,a.sym,sizeof a.sym);
   return true;
 }
 
-int air_ias_x64_encode(const char *insn,AirIasX64Insn *out){
+static int encode_line(const char *insn,AirIasX64Insn *out,int catalog){
   if(!insn||!out)return -1;
   char buf[1024];size_t len=strlen(insn);if(len>=sizeof buf)return 0;
   memcpy(buf,insn,len+1);char *m=trim(buf),*p=m;while(*p&&!isspace((unsigned char)*p))p++;
@@ -136,13 +150,22 @@ int air_ias_x64_encode(const char *insn,AirIasX64Insn *out){
   memset(out,0,sizeof *out);
   int pref=air_x64_encode_prefix_string(m,p,out);
   if(pref>=0)return pref;
-  bool vex=air_ias_x64_vector_form(m,0,false)!=0;
+  if(catalog&&!air_x64_header_form(m,false))return 0;
+  bool vex=catalog||air_ias_x64_vector_form(m,0,false)!=0;
+  unsigned rounding=0;
   char *tokens[4];
   Operand a[3]={{0}};int n=0;
   if(*p)for(;;){
     char *start=p;int depth=0;
     while(*p){if(*p==','&&!depth)break;if(*p=='(')depth++;if(*p==')'&&--depth<0)return -1;p++;}
     int more=*p!=0;if(more)*p++=0;
+    unsigned round=catalog?air_x64_round_mode(trim(start)):0;
+    if(round){
+      if(rounding||!more || n>1 || (n==1 && tokens[0][0]!='$' &&
+          strncmp(m,"vcvtsi2",7) && strncmp(m,"vcvtusi2",8)))return -1;
+      if(!n && *trim(p)=='$')return -1;
+      rounding=round;continue;
+    }
     if(depth||!*trim(start)||n==(vex?4:3))return -1;
     if(vex)tokens[n]=trim(start);
     else if(!parse(trim(start),a+n))return 0;
@@ -154,8 +177,27 @@ int air_ias_x64_encode(const char *insn,AirIasX64Insn *out){
     for(int k=0;k<n;++k)
       if(!air_ias_x64_vector_decorate(tokens[n-1-k],true,(unsigned)k,&i)||
          !vector_att_operand(tokens[n-1-k],&i.arg[k],&i.width))return 0;
-    i.vector_form=air_ias_x64_select_vector_form(m,false,&i);
+    if(catalog){
+      i.opcode=ASSEMBLAIR_HEADER_INSN;i.round_mode=rounding;
+      i.vector_form=air_x64_select_header_form(m,false,&i);
+    }else i.vector_form=air_ias_x64_select_vector_form(m,false,&i);
     return air_ias_x64_encode_typed(&i,out);
   }
   return air_x64_encode_text_ops(m,a,n,out);
+}
+
+int air_ias_x64_encode(const char *insn,AirIasX64Insn *out) {
+  int rc=encode_line(insn,out,0);
+  if(rc==1){
+    /* A sparse legacy EVEX catalog must not silently require AVX-512 to
+       execute an ordinary AVX/AVX2 form. */
+    if(out->bytes[0]==0x62){
+      AirIasX64Insn alt={0};
+      if(encode_line(insn,&alt,1)==1&&(alt.bytes[0]==0xc4||alt.bytes[0]==0xc5))*out=alt;
+    }
+    return 1;
+  }
+  /* Retain established instruction/diagnostic policy before considering
+   * additional independently described intrinsic forms. */
+  return encode_line(insn,out,1)==1?1:rc;
 }

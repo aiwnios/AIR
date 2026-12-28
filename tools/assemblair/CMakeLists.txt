@@ -96,6 +96,13 @@ if(BUILD_TESTING)
             --assemblair "$<TARGET_FILE:assemblair>"
             --as "${ASSEMBLAIR_X64_TEST_AS}" --objcopy "${ASSEMBLAIR_X64_TEST_OBJCOPY}")
           set_tests_properties(asm_x64_generated_vectors PROPERTIES TIMEOUT 90)
+          add_test(NAME asm_x64_intrinsic_literals COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/header_census.py" --check --assemblair "$<TARGET_FILE:assemblair>")
+          set_tests_properties(asm_x64_intrinsic_literals PROPERTIES TIMEOUT 120)
+          add_test(NAME asm_x64_mask_registers COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_mask_registers.py" --assemblair "$<TARGET_FILE:assemblair>")
+          add_test(NAME asm_ias_target_dispatch COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/c23/ias/target_dispatch.py")
           add_test(NAME asm_x64_evex_writemask COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/test_x64_evex_writemask.py"
             --assemblair "$<TARGET_FILE:assemblair>"

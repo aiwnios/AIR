@@ -97,12 +97,13 @@ BAD = (
     "vaddss %xmm2,%xmm3,%xmm4{z}",
     "vaddss %xmm2{%k1},%xmm3,%xmm4",
     "vaddss (%r13){1to4},%xmm3,%xmm4{%k1}",
-    "vaddss {rn-sae},%xmm2,%xmm3,%xmm4{%k1}",
+    "vaddss {rn-sae},(%rax),%xmm3,%xmm4{%k1}",
     "vgetmantss {sae},$1,%xmm2,%xmm3,%xmm4{%k1}",
 )
 
 
 def cases(rows):
+    yield ("vaddss {rn-sae},%xmm2,%xmm3,%xmm4{%k1}", "vaddss xmm4{k1},xmm3,xmm2,{rn-sae}", True)
     for row in rows:
         mnemonic = row["name"].lower()
         scale = int(row["op2"].rsplit("/M", 1)[1]) // 8
@@ -155,7 +156,7 @@ def main():
                     encoded = bytes.fromhex(command([stand, dialect, item[pos]], d).decode())
                     if not encoded or (encoded[0] == 0x62) != item[2]:
                         raise SystemExit("did not preserve expected scalar prefix: " + item[pos])
-                    if item[2] and (encoded[3] & 0x70):
+                    if item[2] and (encoded[3] & 0x70)!=(0x10 if "rn-sae" in item[pos] else 0):
                         raise SystemExit("scalar EVEX enables unexpected L'L/EVEX.b: " + item[pos])
                     actual.extend(encoded)
                     offsets.append((len(actual), item[pos]))

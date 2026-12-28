@@ -24,9 +24,10 @@ typedef struct {
  * x86-64 encoding kernels. */
 typedef struct {
   enum { AIR_X64_OP_OTHER, AIR_X64_OP_REG, AIR_X64_OP_MEM, AIR_X64_OP_IMM,
-         AIR_X64_OP_SYMBOL, AIR_X64_OP_ST, AIR_X64_OP_HIGH8 } kind;
+         AIR_X64_OP_SYMBOL, AIR_X64_OP_ST, AIR_X64_OP_HIGH8, AIR_X64_OP_MASK, AIR_X64_OP_MMX } kind;
   int n, width, base, index, shift, rip, plt, indirect;
   uint64_t val;
+  unsigned char vector_index_width;
   unsigned disp_bytes; /* 0 is the legacy/automatic ModR/M selection. */
   char sym[256];
 } AirX64Operand;
@@ -41,6 +42,10 @@ unsigned air_ias_x86_encode_address(const AirX86ResolvedAddr *addr, unsigned cha
 /* Look up only verified vector encodings. Width 0 probes for a known mnemonic;
  * use its exact XMM/YMM/ZMM width before building a typed instruction. The token
  * register probe is dialect-neutral: callers strip any required '%' sigil. */
+unsigned air_x64_header_form(const char *name, bool fold);
+unsigned air_x64_select_header_form(const char *name, bool fold, const struct AssemblairInsn *insn);
+unsigned air_x64_round_mode(const char *token);
+unsigned air_x64_mask_form(const char *mnemonic, bool fold);
 unsigned air_ias_x64_vector_form(const char *mnemonic, unsigned width, bool fold);
 /* After parsing, select by exact register/memory roles, not just mnemonic and width. */
 unsigned air_ias_x64_select_vector_form(const char *mnemonic, bool fold, const struct AssemblairInsn *insn);
