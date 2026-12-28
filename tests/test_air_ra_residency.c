@@ -51,6 +51,11 @@ static int transfer_oracle(void){
 }
 int main(void){
   CHECK(!transfer_oracle());
+  {X64RaObj z[2]={0};X64RaBank b={.obj=z,.n=1};
+   CHECK(x64ra_fixed(&b,1,7,0)&&!b.nfixed&&!b.fixed&&!z[1].fixed&&!z[1].fixed_w);
+   CHECK(!x64ra_fixed(&b,0,7,0)&&!x64ra_fixed(&b,1,16,0)&&!x64ra_fixed(&b,2,7,0));
+   CHECK(x64ra_fixed(&b,1,7,23)&&x64ra_fixed(&b,1,7,0)&&b.nfixed==1&&z[1].fixed_w==23);
+   free(b.fixed);}
   X64RaPlace t={X64_RA_GPR,15};X64RaProgram p;X64RaCopy c[32];uint64_t before[64],after[64];
   for(unsigned test=0;test<2048;test++){
     unsigned n=1+sample()%32;

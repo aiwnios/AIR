@@ -115,7 +115,10 @@ static inline void x64ra_scores(const X64RaBank *p,unsigned id,uint64_t hits[16]
  * repeated argument in two lanes is two real moves, never two hits for
  * the same assignment. Unavailable lanes cannot win the legality test. */
 static inline int x64ra_fixed(X64RaBank *p,unsigned id,unsigned reg,unsigned w){
-  if(!id||id>p->n||reg>=16||!w)return 0;
+  if(!id||id>p->n||reg>=16)return 0;
+  /* An unreachable/profile-cold use still has a legal ABI contract but
+   * contributes no placement credit. Do not reject the whole function. */
+  if(!w)return 1;
   X64RaObj *o=p->obj+id;o->fixed_w=UINT_MAX-o->fixed_w<w?UINT_MAX:o->fixed_w+w;
   for(unsigned k=o->fixed;k;k=p->fixed[k].next)if(p->fixed[k].peer==reg){
     unsigned old=p->fixed[k].weight;p->fixed[k].weight=UINT_MAX-old<w?UINT_MAX:old+w;return 1;
