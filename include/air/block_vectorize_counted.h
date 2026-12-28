@@ -6580,15 +6580,23 @@ static inline unsigned air_cv_target_features(const AirFunction *f,
   if (target == AIR_TARGET_AARCH64) return AIR_CPU_ASIMD;
   if (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64)
     return 0;
-  if (!f->is_aot) return air_cpu_features();
-  unsigned features = AIR_CPU_SSE2;
   if (f->march_explicit) {
+    unsigned features = AIR_CPU_SSE2;
     if (f->target_features & AIR_FEATURE_SSE4_1) features |= AIR_CPU_SSE4_1;
-    if (f->target_features & AIR_FEATURE_AVX2) features |= AIR_CPU_AVX | AIR_CPU_AVX2;
-    if (f->target_features & AIR_FEATURE_FMA3) features |= AIR_CPU_FMA3;
-    if (f->target_features & AIR_FEATURE_AVX512F) features |= AIR_CPU_AVX512F;
+    if (f->use_avx) {
+      if (f->target_features & AIR_FEATURE_AVX2) features |= AIR_CPU_AVX | AIR_CPU_AVX2;
+      if (f->target_features & AIR_FEATURE_FMA3) features |= AIR_CPU_FMA3;
+      if (f->target_features & AIR_FEATURE_AVX512F) features |= AIR_CPU_AVX512F;
+    }
+    return features;
   }
-  return features;
+  if (!f->is_aot) {
+    unsigned features = air_cpu_features();
+    if (!f->use_avx)
+      features &= ~(unsigned)(AIR_CPU_AVX | AIR_CPU_AVX2 | AIR_CPU_FMA3 | AIR_CPU_AVX512F);
+    return features;
+  }
+  return AIR_CPU_SSE2;
 }
 
 static inline int air_vectorize_counted_loop_features(const AirFunction *f,
