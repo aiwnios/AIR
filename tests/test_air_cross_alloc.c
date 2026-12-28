@@ -2324,15 +2324,20 @@ static void typed_edges_and_island_contracts(void){
   unsigned map[]={2,0,2,0,0},var[]={1},at[]={0,0,1,1,2};
   unsigned read[]={1,0,1,0,0},end[]={2,0,4,0,0},roff[]={0,0,1,1},from[]={0,2};
   unsigned which[]={0,0,1},def[]={0,0,1},ph[]={0,0};uint8_t skip[]={0,0,1,0,0},only[]={0,0};
-  X64RaObj obj[3]={0};obj[2]=(X64RaObj){.kind=6,.color=1,.parent=1};
+  AirAllocation a={.last=end};X64RaObj obj[3]={0};obj[2]=(X64RaObj){.kind=6,.color=1,.parent=1};
   AirCross x={.max_id=1};X64Ra p={.x=&x,.islands=1,.bank={.n=2,.obj=obj},.pb=at,.map=map,.var=var,
     .roff=roff,.from=from,.which=which,.def=def,.only_region=only,.phi_region=ph,.bind={.skip=skip},
     .read_end=end,.read_count=read};
   assert(x64ra_seg(&p.bank,2,x64ra_at(0,0),x64ra_endpos(&f,0)));
   assert(x64ra_seg(&p.bank,2,x64ra_at(1,2),x64ra_at(1,3)+3));
-  assert(x64ra_verify_islands(&p,&f));roff[2]=roff[3]=2;assert(!x64ra_verify_islands(&p,&f));
-  roff[2]=roff[3]=1;skip[0]=1;assert(!x64ra_verify_islands(&p,&f));skip[0]=0;
-  ++end[2];assert(!x64ra_verify_islands(&p,&f));free(p.bank.seg);
+  assert(x64ra_verify_islands(&p,&f,&a));roff[2]=roff[3]=2;assert(!x64ra_verify_islands(&p,&f,&a));
+  roff[2]=roff[3]=1;skip[0]=1;assert(!x64ra_verify_islands(&p,&f,&a));skip[0]=0;
+  ++end[2];assert(!x64ra_verify_islands(&p,&f,&a));--end[2];
+  /* All local incoming checks pass, but this disconnected closed cycle
+   * never saw the establishing VGET. */
+  bb[2].exit=AIR_JMP;bb[2].target=2;roff[3]=2;
+  assert(x64ra_seg(&p.bank,2,x64ra_at(2,4),x64ra_endpos(&f,2)));
+  assert(!x64ra_verify_islands(&p,&f,&a));free(p.bank.seg);
   v[0]=(AirValue){.op=AIR_IMM,.type=AIR_I64,.aux=2,.imm=UINT64_C(0xffffffffffff8000)};
   X64RaPlace q;map[0]=0;
   assert(x64ra_value_place(&p,&f,0,&q)&&q.kind==X64_RA_CONST&&q.id==v[0].imm);
@@ -2369,7 +2374,14 @@ static void fully_covered_phi(void){
     .bind={.skip=skip,.index=ix,.length=length}};
   assert(x64ra_seg(&p.bank,9,x64ra_at(3,5),x64ra_endpos(&f,3)));
   assert(x64ra_islands(&p,&f,&a,&L)&&p.islands==1&&p.primed==1&&p.eclipsed==1&&p.only_region[9]);
-  assert(x64ra_verify_islands(&p,&f)&&x64ra_resolve(&p,&f,&L));
+  assert(x64ra_verify_islands(&p,&f,&a));
+  /* Missing edge, an original PRE operand without a corresponding adapter
+   * read, and a live VGET absent from the selector ledger: none may silently
+   * read a canonical stack value the emitter no longer establishes. */
+  --p.ne;assert(!x64ra_verify_islands(&p,&f,&a));++p.ne;
+  in[0].lhs=2;in[0].rhs=9;assert(!x64ra_verify_islands(&p,&f,&a));in[0].lhs=in[0].rhs=0;
+  unsigned mapped=map[6];count[6]=0;map[6]=0;assert(!x64ra_verify_islands(&p,&f,&a));map[6]=mapped;count[6]=1;
+  assert(x64ra_verify_islands(&p,&f,&a)&&x64ra_resolve(&p,&f,&L));
   unsigned c=map[5];assert(c==map[6]&&obj[c].kind==6&&obj[c].color>=0&&p.bind.used==2);
   for(unsigned b=1;b<=2;b++){
     X64RaCopy m=p.bind.steps[ix[b]-1];assert(length[b]==1&&m.src.kind==X64_RA_CONST&&

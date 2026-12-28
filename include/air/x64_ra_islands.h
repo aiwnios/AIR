@@ -179,17 +179,44 @@ done:free(u);free(node);free(list);free(roots);return ok;
  * the construction forest, its anchors, ranks or profitability estimates.
  * At every non-materializing entry ALL real predecessors must carry the
  * same child to exit. Normal reads must lie inside a proved segment. */
-static int x64ra_verify_islands(const X64Ra *p,const AirFunction *f){
+static int x64ra_verify_islands(const X64Ra *p,const AirFunction *f,const AirAllocation *alloc){
   if(!p->islands)return 1;
-  unsigned nb=f->nb,nv=f->nv;
-  unsigned *u=calloc(3ull*nb+p->bank.n+1ull+nv,sizeof *u);if(!u)return 0;
-  unsigned *seen=u,*lo=seen+nb,*hi=lo+nb,*head=hi+nb,*link=head+p->bank.n+1u;
+  unsigned nb=f->nb,nv=f->nv,edges=p->roff[nb],oe=p->ne?p->x->graph.off[p->x->graph.n]:0;
+  unsigned *u=calloc(8ull*nb+p->bank.n+3ull+nv+edges+oe,sizeof *u);if(!u)return 0;
+  unsigned *seen=u,*lo=seen+nb,*hi=lo+nb,*visited=hi+nb,*queue=visited+nb,*pos=queue+nb,
+    *off=pos+nb,*succ=off+nb+1u,*index=succ+edges,*head=index+oe,*link=head+p->bank.n+1u;
   int ok=0;
+  /* Independent forward projection, not the chooser's predecessor forest. */
+  for(unsigned j=0;j<edges;j++){if(p->from[j]>=nb)goto done;++off[p->from[j]+1u];}
+  for(unsigned b=0;b<nb;b++)off[b+1]+=off[b];
+  memcpy(pos,off,nb*sizeof *pos);
+  for(unsigned b=0;b<nb;b++)for(unsigned j=p->roff[b];j<p->roff[b+1];j++)succ[pos[p->from[j]]++]=b;
+  for(unsigned k=0;k<p->ne;k++){
+    unsigned e=p->edge[k].edge;if(e>=oe||index[e])goto done;index[e]=k+1;
+  }
+  /* Revisit ORIGINAL phi operands, including PRE and aliases. The selected
+   * copy list can lack an input altogether, so cannot prove stack elision. */
+  for(unsigned k=1;k<=p->x->np;k++){
+    const AirCrossPhi *d=p->x->phi+k;unsigned id=p->x->value[d->id].root;
+    if(id!=d->id||!p->selected_demand[id])continue;
+    for(unsigned j=0;j<d->count;j++){
+      const AirCrossInput *in=p->x->input+d->first+j;
+      unsigned src[]={in->lhs?0:in->value,in->lhs,in->rhs};
+      for(unsigned z=0;z<3;z++)if(src[z]){
+        if(src[z]>p->x->max_id)goto done;
+        unsigned r=p->x->value[src[z]].root;if(r>p->x->max_id||p->only_region[r])goto done;
+      }
+    }
+  }
   for(unsigned i=0;i<nv;i++){
     unsigned id=p->map[i];const AirValue *v=f->v+i;
-    if(v->op==AIR_VGET&&v->imm<f->nvars){
+    if(id<=p->x->max_id&&p->only_region[id])goto done;
+    if((v->op==AIR_VGET||v->op==AIR_VSET)&&v->imm<f->nvars){
       unsigned r=p->var[v->imm];
-      if(r<=p->x->max_id&&p->only_region[r]&&p->read_count[i]&&id!=p->phi_region[r])goto done;
+      if(r<=p->x->max_id&&p->only_region[r]&&(alloc->last[i]||p->read_count[i])){
+        if(v->op==AIR_VGET){if(id!=p->phi_region[r])goto done;}
+        else if(!p->edge_of[i]||!p->bind.skip[i])goto done;
+      }
     }
     if(!id||p->bank.obj[id].kind!=6)continue;
     link[i]=head[id];head[id]=i+1;
@@ -197,12 +224,12 @@ static int x64ra_verify_islands(const X64Ra *p,const AirFunction *f){
   for(unsigned c=1;c<=p->bank.n;c++){
     const X64RaObj *o=p->bank.obj+c;
     if(o->kind!=6||o->color<0)continue;
-    unsigned parent=o->parent,db=p->def[c]-1u,anchor=p->which[c];
+    unsigned parent=o->parent,db=p->def[c]-1u,anchor=p->which[c],pieces=0;
     if(db>=nb||!parent||parent>p->x->max_id||!head[c])goto done;
     for(unsigned k=o->first;k;k=p->bank.seg[k].next){
       X64RaSeg s=p->bank.seg[k];unsigned b=x64ra_seg_block(f,s.start);
       if(seen[b]==c||s.end>x64ra_endpos(f,b))goto done;
-      seen[b]=c;lo[b]=s.start;hi[b]=s.end;
+      seen[b]=c;lo[b]=s.start;hi[b]=s.end;++pieces;
     }
     if(seen[db]!=c)goto done;
     if(anchor){
@@ -212,6 +239,14 @@ static int x64ra_verify_islands(const X64Ra *p,const AirFunction *f){
       unsigned phi=p->x->value[parent].phi;
       if(!phi||p->phi_region[parent]!=c||p->x->phi[phi].id!=parent||
          p->l->block_map[p->x->phi[phi].block]!=db||lo[db]!=x64ra_at(db,f->block[db].start))goto done;
+      const AirCrossPhi *d=p->x->phi+phi;
+      if(!d->count||d->count!=p->roff[db+1]-p->roff[db])goto done;
+      for(unsigned j=0;j<d->count;j++){
+        const AirCrossInput *in=p->x->input+d->first+j;
+        if(!air_cross_move(p->x,d,in)||in->edge>=oe||!index[in->edge])goto done;
+        const X64RaEdge *e=p->edge+index[in->edge]-1;
+        if(e->target!=db||e->ord!=j||p->x->graph.to[in->edge]!=d->block)goto done;
+      }
     }
     for(unsigned k=o->first;k;k=p->bank.seg[k].next){
       unsigned b=x64ra_seg_block(f,p->bank.seg[k].start);
@@ -219,9 +254,21 @@ static int x64ra_verify_islands(const X64Ra *p,const AirFunction *f){
       if(!b||lo[b]!=x64ra_at(b,f->block[b].start)||p->roff[b]==p->roff[b+1])goto done;
       for(unsigned j=p->roff[b];j<p->roff[b+1];j++){
         unsigned pred=p->from[j];
-        if(pred>=nb||seen[pred]!=c||hi[pred]!=x64ra_endpos(f,pred))goto done;
+        if(seen[pred]!=c||hi[pred]!=x64ra_endpos(f,pred))goto done;
       }
     }
+    /* A disconnected cycle can satisfy the backwards local property
+     * vacuously. Prove that ALL pieces are established from this entry. */
+    unsigned tail=1;queue[0]=db;visited[db]=c;
+    for(unsigned j=0;j<tail;j++){
+      unsigned b=queue[j];if(hi[b]!=x64ra_endpos(f,b))continue;
+      for(unsigned e=off[b];e<off[b+1];e++){
+        unsigned q=succ[e];if(seen[q]!=c||visited[q]==c)continue;
+        if(lo[q]!=x64ra_at(q,f->block[q].start))goto done;
+        visited[q]=c;queue[tail++]=q;
+      }
+    }
+    if(tail!=pieces)goto done;
     for(unsigned q=head[c];q;q=link[q-1]){
       unsigned i=q-1,b=p->pb[i];const AirValue *v=f->v+i;
       if(b>=nb||v->op!=AIR_VGET||v->aux||v->imm>=f->nvars||p->var[v->imm]!=parent||

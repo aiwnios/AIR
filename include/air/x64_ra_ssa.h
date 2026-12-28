@@ -907,7 +907,7 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
     }
   }
   x64ra_constraints(p,f,a,L,1);
-  if(!x64ra_place_all(&p->bank)||!x64ra_islands(p,f,a,L)||!x64ra_region_children(p,f,a,L)||!x64ra_assign_slots(p,&slots)||!x64ra_verify_bank(p)||!x64ra_verify_islands(p,f)){
+  if(!x64ra_place_all(&p->bank)||!x64ra_islands(p,f,a,L)||!x64ra_region_children(p,f,a,L)||!x64ra_assign_slots(p,&slots)||!x64ra_verify_bank(p)||!x64ra_verify_islands(p,f,a)){
     if(p->trace)fprintf(stderr,"ssa-residency decline interference verification\n");return 0;
   }
   a->saved_gprs=0;a->saved_xmms=0;
