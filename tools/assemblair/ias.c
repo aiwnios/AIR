@@ -1492,6 +1492,29 @@ static int mov_absolute_immediate(As *a, char *s, AirIasX64Insn *ins) {
   a->fix[a->nf - 1].absolute_only = 1;
   return 1;
 }
+/* Exact address materialization through an imm64 relocation, including
+   weak undefined symbols. The C inline verifier still checks the exact
+   authored symbol/addend and ABI context separately. */
+static int movabs_symbol_immediate(As *a,char *s,AirIasX64Insn *ins){
+  if(strncmp(s,"movabs",6))return 0;
+  char *p=s+6;
+  if(*p=='q')++p;
+  if(!isspace((unsigned char)*p)||!take(&p,'$'))return 0;
+  char *comma=strchr(p,',');
+  if(!comma)return 0;
+  char replace[128];
+  int n=snprintf(replace,sizeof replace,"movabs $0%s",comma);
+  if(n<0||(size_t)n>=sizeof replace||air_ias_x64_encode(replace,ins)!=1||
+     ins->fixup_kind||ins->size!=10||(ins->bytes[0]&0xf8)!=0x48||
+     (ins->bytes[1]&0xf8)!=0xb8)return 0;
+  Expr e=expr(a,&p);
+  space(&p);
+  if(p!=comma)return 0;
+  if(e.pos<0&&e.neg<0){little(ins->bytes+2,e.k,8);return 1;}
+  if(e.pos<0||e.neg>=0)return 0;
+  fixup(a,e,R_X86_64_64,8,a->sec[a->current].s.size+2,0);
+  return 1;
+}
 /* GNU push imm32 sign extends to the machine word; a local symbolic
    immediate uses the same fixed-width relocation as a symbol address. */
 static int push_symbol_immediate(As *a, char *s, AirIasX64Insn *ins) {
@@ -1717,7 +1740,7 @@ static void x64_instruction(As *a, char *s) {
   }
   AirIasX64Insn ins = {0};
   int k = air_ias_x64_encode(s, &ins);
-  if (k != 1 && (mov_absolute_immediate(a, s, &ins) || push_symbol_immediate(a, s, &ins)))
+  if (k != 1 && (mov_absolute_immediate(a, s, &ins) || movabs_symbol_immediate(a,s,&ins) || push_symbol_immediate(a, s, &ins)))
     k = 1;
   if (k != 1)
     die(a, k ? -1 : 1, "%s instruction: %.120s",
