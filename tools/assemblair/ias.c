@@ -1565,7 +1565,9 @@ static void rv_text_instruction(As *a, char *s) {
 }
 static void x64_instruction(As *a, char *s) {
   /* Standalone prefixes also occur across semicolons in GNU inline asm. */
-  while (!strncmp(s, "lock", 4) && (!s[4] || isspace((unsigned char)s[4]))) {
+  while (!strncmp(s, "lock", 4) && (!s[4] || isspace((unsigned char)s[4])) &&
+         !strstr(s,"%fs:") && !strstr(s,"%gs:") &&
+         !strstr(s,"fs ") && !strstr(s,"gs ") && !strstr(s,"fs\t") && !strstr(s,"gs\t")) {
     unsigned char b = 0xf0;
     append_code(a, &b, 1);
     s += 4;
@@ -1601,6 +1603,14 @@ static void x64_instruction(As *a, char *s) {
     case AIR_X64_PC32: elf_kind=R_X86_64_PC32; break;
     case AIR_X64_PLT32: elf_kind=R_X86_64_PLT32; break;
     case AIR_X64_ABS32S: elf_kind=R_X86_64_32S; break;
+    case AIR_X64_ABS32: elf_kind=R_X86_64_32; break;
+    case AIR_X64_ABS64: elf_kind=R_X86_64_64; width=8; break;
+    case AIR_X64_TPOFF32:
+      elf_kind=R_X86_64_TPOFF32;
+      if (a->sym[id].s.type!=STT_NOTYPE && a->sym[id].s.type!=STT_TLS)
+        die(a,-1,"TLS relocation to non-TLS symbol");
+      a->sym[id].s.type=STT_TLS;
+      break;
     default: die(a, -1, "invalid encoder fixup kind"); return;
     }
     if (ins.reloc_offset > ins.size ||

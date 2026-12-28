@@ -10,7 +10,7 @@ struct AssemblairSymbol;
 /* Target fixups, not host or object-format constants. The ELF sink translates
  * them to its relocation numbers; raw/JIT tools do not require ELF headers. */
 typedef enum { AIR_X64_NO_FIXUP, AIR_X64_PC32, AIR_X64_PLT32,
-               AIR_X64_ABS32S } AirX64FixupKind;
+               AIR_X64_ABS32S, AIR_X64_ABS32, AIR_X64_ABS64, AIR_X64_TPOFF32 } AirX64FixupKind;
 typedef struct {
   unsigned char bytes[15];
   unsigned size;
@@ -27,6 +27,7 @@ typedef struct {
          AIR_X64_OP_SYMBOL, AIR_X64_OP_ST, AIR_X64_OP_HIGH8, AIR_X64_OP_MASK, AIR_X64_OP_MMX } kind;
   int n, width, base, index, shift, rip, plt, indirect;
   uint64_t val;
+  unsigned char segment, addr32, tpoff;
   unsigned char vector_index_width;
   unsigned disp_bytes; /* 0 is the legacy/automatic ModR/M selection. */
   char sym[256];
@@ -42,6 +43,8 @@ unsigned air_ias_x86_encode_address(const AirX86ResolvedAddr *addr, unsigned cha
 /* Look up only verified vector encodings. Width 0 probes for a known mnemonic;
  * use its exact XMM/YMM/ZMM width before building a typed instruction. The token
  * register probe is dialect-neutral: callers strip any required '%' sigil. */
+/* Find the opcode's first non-legacy-prefix byte. */
+unsigned air_x64_legacy_prefix_count(const AirIasX64Insn *insn);
 unsigned air_x64_header_form(const char *name, bool fold);
 unsigned air_x64_select_header_form(const char *name, bool fold, const struct AssemblairInsn *insn);
 unsigned air_x64_round_mode(const char *token);

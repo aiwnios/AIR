@@ -95,14 +95,17 @@ static bool find_gpr(const char *s,AssemblairDialect d,AssemblairOperand *out){
         }
     return false;
 }
-static bool address_gpr(const char *s,AssemblairDialect d,int *number){
+static bool address_gpr(const char *s,AssemblairDialect d,AssemblairMemory *m,int *number){
     AssemblairOperand r;
-    if(!find_gpr(s,d,&r)||r.gpr.width!=8)return false;
+    if(!find_gpr(s,d,&r)||(r.gpr.width!=8&&!(m->segment&&r.gpr.width==4)))return false;
+    bool addr32=r.gpr.width==4;
+    if((m->base>=0||(m->index>=0&&!m->vector_index_width))&&m->addr32!=addr32)return false;
+    m->addr32=addr32;
     *number=(int)r.gpr.number;
     return true;
 }
 static bool address_index(const char *s,AssemblairDialect d,AssemblairMemory *m){
-    if(address_gpr(s,d,&m->index))return true;
+    if(address_gpr(s,d,m,&m->index))return true;
     unsigned n,w;
     bool att=d==ASSEMBLAIR_ATT;
     if((!att||*s=='%')&&air_ias_x64_vector_register(s+att,!att,&n,&w)){
@@ -116,7 +119,7 @@ static bool scale_value(const char *s,unsigned *out){
     *out=(unsigned)(s[0]-'0');
     return true;
 }
-static bool signed_displacement(const char *s,int64_t *v){
+static bool signed_displacement(const char *s,int64_t *v,bool addr32){
     uint64_t bits;
     if(!numeric(s,&bits))return false;
     if(*s=='-'){
@@ -124,8 +127,8 @@ static bool signed_displacement(const char *s,int64_t *v){
         if(magnitude>UINT64_C(2147483648))return false;
         *v=-(int64_t)magnitude;
     }else{
-        if(bits>INT32_MAX)return false;
-        *v=(int64_t)bits;
+        if(bits>INT32_MAX&&!(addr32&&bits<=UINT32_MAX))return false;
+        *v=addr32?(int32_t)bits:(int64_t)bits;
     }
     return true;
 }
@@ -134,7 +137,7 @@ static bool signed_displacement(const char *s,int64_t *v){
  * to higher-level dialect adapters. */
 static bool att_memory(char *s,AssemblairMemory *m){
     char *start=strchr(s,'(');
-    if(!start)return false;
+    if(!start)return m->segment&&signed_displacement(s,&m->displacement,false);
     *start++=0;
     char *end=strchr(start,')');
     if(!end||end[1])return false;
@@ -142,24 +145,24 @@ static bool att_memory(char *s,AssemblairMemory *m){
     char *index=strchr(start,',');
     if(index)*index++=0;
     char *base=trim(start),*disp=trim(s);
-    if(!strcmp(base,"%rip")){
+    if(!strcmp(base,"%rip")||(m->segment&&!strcmp(base,"%eip"))){
         if(index)return false;
-        m->rip_relative=true;
-        if(!*disp||signed_displacement(disp,&m->displacement))return true;
+        m->rip_relative=true;m->addr32=base[1]=='e';
+        if(!*disp||signed_displacement(disp,&m->displacement,m->addr32))return true;
         AssemblairSymbol sym={0};
         if(!symbol(disp,ASSEMBLAIR_ATT,&sym)||sym.plt)return false;
         memcpy(m->rip_symbol,sym.name,sizeof m->rip_symbol);
         m->displacement=sym.addend;
         return true;
     }
-    if(*base&&!address_gpr(base,ASSEMBLAIR_ATT,&m->base))return false;
+    if(*base&&!address_gpr(base,ASSEMBLAIR_ATT,m,&m->base))return false;
     if(index){
         char *scale=strchr(index,',');
         if(scale)*scale++=0;
         if(!address_index(trim(index),ASSEMBLAIR_ATT,m))return false;
         if(scale&&!scale_value(trim(scale),&m->scale))return false;
     }
-    return (m->base>=0||m->index>=0)&&(!*disp||signed_displacement(disp,&m->displacement));
+    return (m->base>=0||m->index>=0)&&(!*disp||signed_displacement(disp,&m->displacement,m->addr32));
 }
 /* Legacy HolyC's explicit I8/U8 through I64/U64 qualifiers size immediate
  * stores. The address subset accepts at most one base, one index and one
@@ -167,6 +170,18 @@ static bool att_memory(char *s,AssemblairMemory *m){
 static bool unsupported_holyc_register(const char *s);
 static bool holyc_memory(char *s,AssemblairMemory *m,unsigned *width){
     char *start=strchr(s,'[');
+    char *seg=strchr(s,':');
+    if(seg&&start&&seg<start){
+        char *p=seg;
+        while(p>s&&!white((unsigned char)p[-1]))--p;
+        *seg=0;
+        if(equal(p,"fs",true))m->segment=0x64;
+        else if(equal(p,"gs",true))m->segment=0x65;
+        else return false;
+        /* Remove the segment selector, retaining any I/U size qualifier. */
+        memmove(p,seg+1,strlen(seg+1)+1);
+        start=strchr(s,'[');
+    }
     if(!start)return false;
     *start++=0;
     char *end=strchr(start,']');
@@ -181,9 +196,11 @@ static bool holyc_memory(char *s,AssemblairMemory *m,unsigned *width){
         else return false;
     }
     char sign='+',*p=trim(start);
-    if(lower((unsigned char)p[0])=='r'&&lower((unsigned char)p[1])=='i'&&
+    if((lower((unsigned char)p[0])=='r'||(m->segment&&lower((unsigned char)p[0])=='e'))&&lower((unsigned char)p[1])=='i'&&
        lower((unsigned char)p[2])=='p'&&!sym_tail((unsigned char)p[3])){
+        m->addr32=lower((unsigned char)p[0])=='e';
         p=trim(p+3);
+        if(m->segment&&!*p){m->rip_relative=true;return true;}
         if(*p!='+')return false;
         p=trim(p+1);
         if(!*p)return false;
@@ -225,7 +242,7 @@ static bool holyc_memory(char *s,AssemblairMemory *m,unsigned *width){
             if(sign!='+'||m->index>=0||
                !address_index(trim(term),ASSEMBLAIR_HOLYC_X64,m)||
                !scale_value(trim(scale),&m->scale))return false;
-        }else if(address_gpr(term,ASSEMBLAIR_HOLYC_X64,&n)){
+        }else if(address_gpr(term,ASSEMBLAIR_HOLYC_X64,m,&n)){
             if(sign!='+')return false;
             if(m->base<0)m->base=n;
             else if(m->index<0)m->index=n;
@@ -240,13 +257,15 @@ static bool holyc_memory(char *s,AssemblairMemory *m,unsigned *width){
         if(!next)break;
         sign=next;p=sep+1;
     }
-    return m->base>=0||m->index>=0;
+    return m->base>=0||m->index>=0||(m->segment&&seen_disp);
 }
 static bool data_operand(char *s,AssemblairDialect d,bool allow_mem,bool allow_imm,
                          AssemblairDispWidth disp,AssemblairOperand *out,unsigned *width){
     if(find_gpr(s,d,out)){*width=out->gpr.width;return true;}
-    if(allow_mem&&strchr(s,d==ASSEMBLAIR_ATT?'(':'[')){
+    bool attseg=d==ASSEMBLAIR_ATT&&(!strncmp(s,"%fs:",4)||!strncmp(s,"%gs:",4));
+    if(allow_mem&&(attseg||strchr(s,d==ASSEMBLAIR_ATT?'(':'['))){
         AssemblairMemory m={.base=-1,.index=-1,.scale=1,.disp_width=disp};
+        if(attseg){m.segment=s[1]=='f'?0x64:0x65;s=trim(s+4);}
         if(!(d==ASSEMBLAIR_ATT?att_memory(s,&m):holyc_memory(s,&m,width)))return false;
         *out=(AssemblairOperand){.kind=ASSEMBLAIR_MEMORY,.memory=m};
         return true;
@@ -435,10 +454,10 @@ AssemblairStatus assemblair_parse(AssemblairDialect d,const char *line,Assemblai
             AssemblairInsn alt;
             /* A sparse historical catalog must not introduce an AVX-512
                requirement when the architectural AVX/AVX2 form suffices. */
-            if(air_ias_x64_encode_typed(out,&first)==1 && first.bytes[0]==0x62 &&
+            if(air_ias_x64_encode_typed(out,&first)==1 && first.bytes[air_x64_legacy_prefix_count(&first)]==0x62 &&
                parse_form(d,line,&alt,true)==ASSEMBLAIR_OK &&
                air_ias_x64_encode_typed(&alt,&second)==1 &&
-               (second.bytes[0]==0xc4 || second.bytes[0]==0xc5))*out=alt;
+               (second.bytes[air_x64_legacy_prefix_count(&second)]==0xc4 || second.bytes[air_x64_legacy_prefix_count(&second)]==0xc5))*out=alt;
         }
         return status;
     }

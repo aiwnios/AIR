@@ -96,6 +96,9 @@ if(BUILD_TESTING)
             --assemblair "$<TARGET_FILE:assemblair>"
             --as "${ASSEMBLAIR_X64_TEST_AS}" --objcopy "${ASSEMBLAIR_X64_TEST_OBJCOPY}")
           set_tests_properties(asm_x64_generated_vectors PROPERTIES TIMEOUT 90)
+          add_test(NAME asm_x64_segments COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_segments.py" --assemblair "$<TARGET_FILE:assemblair>")
+          set_tests_properties(asm_x64_segments PROPERTIES TIMEOUT 120)
           add_test(NAME asm_x64_intrinsic_literals COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/header_census.py" --check --assemblair "$<TARGET_FILE:assemblair>")
           set_tests_properties(asm_x64_intrinsic_literals PROPERTIES TIMEOUT 120)

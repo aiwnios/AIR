@@ -160,7 +160,7 @@ static void modrm(AirIasX64Insn *o,const Operand *a,int r) {
   AirX86AddrLayout l=air_x86_address_layout(a->base,a->index,(unsigned)a->shift,(unsigned)r,
                               (int64_t)a->val,a->disp_bytes,*a->sym!=0);
   for(unsigned i=0;i<l.size;++i)put(o,l.bytes[i],1);
-  if(*a->sym)fix(o,a,AIR_X64_ABS32S);
+  if(*a->sym)fix(o,a,a->tpoff?AIR_X64_TPOFF32:a->addr32?AIR_X64_ABS32:AIR_X64_ABS32S);
   put(o,*a->sym?0:a->val,l.disp);
 }
 static void prefix(AirIasX64Insn *o,int width,int mandatory,int r,const Operand *a,int force){
@@ -191,6 +191,16 @@ static int emit_fields_with_decor(AirIasX64Insn *out,const AirIasFields *f,
   const Operand *ext=f->add>=0?a[f->add]:rm_op;
   unsigned reg=f->reg>=0?(unsigned)a[f->reg]->n:f->group>=0?(unsigned)f->group:0;
   Operand scaled;
+  if(rm_op->kind==AIR_X64_OP_MEM){
+    if(rm_op->segment && rm_op->segment!=0x64 && rm_op->segment!=0x65)return 0;
+    if((int64_t)rm_op->val<INT32_MIN ||
+       ((int64_t)rm_op->val>INT32_MAX&&!(rm_op->addr32&&rm_op->val<=UINT32_MAX)))return 0;
+    if(rm_op->segment)put(out,rm_op->segment,1);
+    if(rm_op->addr32)put(out,0x67,1);
+    /* POPCNT/TZCNT/LZCNT with a word operand require both 66 and F3.
+       Keep the same canonical ordering for normal and segmented memory. */
+    if(f->width==2&&f->mandatory&&f->mandatory!=0x66)put(out,0x66,1);
+  }
   if(f->family==AIR_PREFIX_EVEX){
     unsigned scale=broadcast_bytes?broadcast_bytes:f->tuple_scale;
     if(!scale)return 0;
@@ -300,7 +310,13 @@ static int encode_scalar(AirIasX64Insn *out,const char *name,unsigned width,
     unsigned j;
     for(j=0;j<count;++j){
       unsigned w=f->operand_width[j]?f->operand_width[j]:width;
-      if(!scalar_operand(args[j],f->shape[j],(int)w,f->fields.immbytes))break;
+      if(!scalar_operand(args[j],f->shape[j],(int)w,f->fields.immbytes)){
+        bool segmem=false;
+        for(unsigned k=0;k<count;++k)
+          segmem|=args[k]->kind==AIR_X64_OP_MEM&&args[k]->segment;
+        if(!segmem||w!=1||args[j]->kind!=AIR_X64_OP_HIGH8||
+           (f->shape[j]!=AIR_OP_REG&&f->shape[j]!=AIR_OP_RM))break;
+      }
     }
     if(j==count)return emit_fields(out,&f->fields,args);
   }
@@ -397,10 +413,10 @@ static int encode_extra(AirIasX64Insn *out,const char *m,const Operand *a,int n)
     size_t bl=strlen(base);
     if(m[bl]&&opwidth(m,base,0)!=(int)w)return 0;
     if(!rm(&a[0],w))return 0;
-    if(w==2)put(out,0x66,1);
+    if(w==2&&a[0].kind!=AIR_X64_OP_MEM)put(out,0x66,1);
     const Operand *args[2]={a,a+1};
     unsigned char op=m[0]=='p'?0xb8:m[0]=='t'?0xbc:0xbd;
-    AirIasFields f={w==2?4u:w,op,1,0xf3,0,0,0,-1,1,0,-1,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
+    AirIasFields f={a[0].kind==AIR_X64_OP_MEM?w:w==2?4u:w,op,1,0xf3,0,0,0,-1,1,0,-1,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
     return emit_fields(out,&f,args);
   }
   if(!strcmp(m,"cmpxchg")){
@@ -446,6 +462,27 @@ static int encode_extra(AirIasX64Insn *out,const char *m,const Operand *a,int n)
   return 0;
 }
 static int encode_text_form(AirIasX64Insn *out,const char *m,const Operand *a,int n){
+  /* For a segmented absolute MOV, the accumulator-only moffs encoding
+     is required if the 64-bit offset cannot be represented by disp32. */
+  if(n==2&&(!strncmp(m,"mov",3))){
+    const Operand *mem=a[0].kind==AIR_X64_OP_MEM?a:a+1;
+    const Operand *acc=mem==a?a+1:a;
+    if(mem->kind==AIR_X64_OP_MEM&&mem->segment&&!mem->rip&&mem->base<0&&mem->index<0&&
+       acc->kind==AIR_X64_OP_REG&&acc->n==0&&acc->width<=8&&
+       (!strncmp(m,"movabs",6)||mem->addr32||(!*mem->sym&&(int64_t)mem->val!=(int32_t)mem->val))){
+      bool explicit_abs=!strncmp(m,"movabs",6);
+      if(opwidth(m,explicit_abs?"movabs":"mov",acc->width)!=acc->width||mem->tpoff)return 0;
+      if(mem->addr32&&((int64_t)mem->val<INT32_MIN||((int64_t)mem->val>INT32_MAX&&mem->val>UINT32_MAX)))return 0;
+      put(out,mem->segment,1);
+      if(mem->addr32)put(out,0x67,1);
+      if(acc->width==2)put(out,0x66,1);
+      if(acc->width==8)put(out,0x48,1);
+      put(out,(mem==a?0xa0:0xa2)+(acc->width!=1),1);
+      if(*mem->sym)fix(out,mem,mem->addr32?AIR_X64_ABS32:AIR_X64_ABS64);
+      put(out,*mem->sym?0:mem->val,mem->addr32?4:8);
+      return 1;
+    }
+  }
   int extra=encode_extra(out,m,a,n);
   if(extra)return extra>0?1:0;
   const AirIasLegacyForm *f=legacy_text_name(m);
@@ -478,6 +515,15 @@ static int encode_text_form(AirIasX64Insn *out,const char *m,const Operand *a,in
   return encode_scalar(out,f->name,w,args,(unsigned)n);
 }
 
+unsigned air_x64_legacy_prefix_count(const AirIasX64Insn *out){
+  unsigned p=0;
+  while(p<out->size&&p<sizeof out->bytes){
+    unsigned b=out->bytes[p];
+    if(b!=0x64&&b!=0x65&&b!=0x66&&b!=0x67&&b!=0xf0&&b!=0xf2&&b!=0xf3)break;
+    ++p;
+  }
+  return p;
+}
 static int finish(int status,AirIasX64Insn *out){
   if(status!=1||out->size>sizeof out->bytes)return 0;
   if(out->fixup_kind==AIR_X64_PC32||out->fixup_kind==AIR_X64_PLT32)
@@ -611,7 +657,8 @@ static bool typed_gpr(const AssemblairOperand *a,unsigned w){
   return a->kind==ASSEMBLAIR_REGISTER&&a->gpr.number<16&&a->gpr.width==w;
 }
 static bool typed_memory(const AssemblairMemory *m){
-  if(m->vector_index_width)return false;
+  if(m->tpoff&&(!m->segment||!m->based_symbol||m->rip_relative))return false;
+  if(m->vector_index_width||(m->segment&&m->segment!=0x64&&m->segment!=0x65))return false;
   if(m->base< -1||m->base>=16||m->index< -1||m->index>=16||m->index==4||
      m->displacement<INT32_MIN||m->displacement>INT32_MAX)return false;
   if(m->scale!=1&&(m->index<0||(m->scale!=2&&m->scale!=4&&m->scale!=8)))return false;
@@ -619,11 +666,11 @@ static bool typed_memory(const AssemblairMemory *m){
      m->disp_width!=ASSEMBLAIR_DISP32)return false;
   if(m->disp_width==ASSEMBLAIR_DISP8&&
      (m->base<0||m->displacement<INT8_MIN||m->displacement>INT8_MAX))return false;
-  if(m->based_symbol)return !m->rip_relative && (m->base>=0||m->index>=0) &&
+  if(m->based_symbol)return !m->rip_relative && (m->segment||m->base>=0||m->index>=0) &&
       m->disp_width!=ASSEMBLAIR_DISP8 && m->rip_symbol[0] && typed_symbol(m->rip_symbol);
   if(m->rip_relative)
     return m->base==-1&&m->index==-1&&(!m->rip_symbol[0]||typed_symbol(m->rip_symbol));
-  return !m->rip_symbol[0]&&(m->base>=0||m->index>=0);
+  return !m->rip_symbol[0]&&(m->segment||m->base>=0||m->index>=0);
 }
 static bool typed_vector(const AssemblairOperand *a,unsigned w,unsigned limit){
   return a->kind==ASSEMBLAIR_VECTOR&&a->vec.number<limit&&a->vec.width==w;
@@ -727,7 +774,7 @@ static Operand lower_typed(const AssemblairOperand *src){
       memcpy(o.sym,src->symbol.name,sizeof o.sym);break;
     case ASSEMBLAIR_MEMORY:{
       const AssemblairMemory *m=&src->memory;
-      o.kind=AIR_X64_OP_MEM;o.vector_index_width=m->vector_index_width;o.base=m->base;o.index=m->index;o.rip=m->rip_relative;
+      o.kind=AIR_X64_OP_MEM;o.segment=m->segment;o.addr32=m->addr32;o.tpoff=m->tpoff;o.vector_index_width=m->vector_index_width;o.base=m->base;o.index=m->index;o.rip=m->rip_relative;
       o.shift=m->scale==8?3:m->scale==4?2:m->scale==2?1:0;
       o.val=(uint64_t)m->displacement;o.disp_bytes=(unsigned)m->disp_width;
       if(m->rip_symbol[0])memcpy(o.sym,m->rip_symbol,sizeof o.sym);

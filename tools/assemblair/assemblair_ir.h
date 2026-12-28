@@ -33,6 +33,9 @@ typedef struct {
     unsigned scale; /* 1, 2, 4, or 8 with index; 1 otherwise */
     int64_t displacement; /* signed disp32 range; symbol addend when present */
     AssemblairDispWidth disp_width; /* AUTO chooses the shortest legal displacement */
+    unsigned char segment; /* 0, FS (0x64), GS (0x65) */
+    bool tpoff; /* ELF local-exec TLS offset (GAS IAS only) */
+    bool addr32; /* long-mode address-size override */
     unsigned char vector_index_width; /* VSIB only; zero for a normal SIB */
     bool rip_relative; /* requires both base and index absent; disp32 only */
     bool based_symbol; /* full GAS IAS: symbol + addend in a non-RIP disp32 */
