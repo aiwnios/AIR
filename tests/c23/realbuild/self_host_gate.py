@@ -207,7 +207,7 @@ def stage_build(stage, previous, source, plan, args, env):
     objects = list(dict.fromkeys(o for group in groups.values() for o in group))
     native_driver = "aircc" in links
     driver = launcher(source, previous, stage / "bootstrap-driver", native_driver)
-    cc = audit.mk_wrapper(stage, driver, "target", [], True, assembly_witness=native_driver)
+    cc = audit.mk_wrapper(stage, driver, "target", [], True, assembly_witness="integrated" if native_driver else False)
 
     def build(obj):
         spec = units[obj]
@@ -246,7 +246,7 @@ def stage_build(stage, previous, source, plan, args, env):
                 not native_driver
                 or receipt.get("air_driver_programs") == prior_driver_receipt
             )
-            and receipt.get("assembled_air_outputs")
+            and (receipt.get("integrated_air_objects") if native_driver else receipt.get("assembled_air_outputs"))
             and actual.is_file()
         )
         results.append(dict(file=file, object=obj, result=rc, verified=okay, log=log))

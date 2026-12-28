@@ -45,7 +45,7 @@ class Gate:
         if strict and self.trace:
             prefix = ["strace", "-qq", "-f", "-e", "trace=execve,execveat", "-s", "4096",
                       "-o", log, "--"]
-        cmd = prefix + [disabled or self.candidate] + (["-fintegrated-as"] if strict else []) + list(args)
+        cmd = prefix + [disabled or self.candidate] + (["-fintegrated-as"] if disabled else []) + list(args)
         result = run(cmd, cwd=self.root, env=self.env if strict else None, ok=False)
         if strict and self.marker.exists():
             raise RuntimeError("external assembler invoked: " + self.marker.read_text())

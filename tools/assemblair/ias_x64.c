@@ -68,6 +68,7 @@ static int symbol(char *s,Operand *o){
   size_t len=(size_t)(p-s); if(len>=sizeof o->sym)return 0;
   memcpy(o->sym,s,len);o->sym[len]=0;
   if(at_suffix(p,"@PLT")){o->plt=1;p+=4;}
+  else if(at_suffix(p,"@GOTPCREL")){o->gotpcrel=1;p+=9;}
   else if(at_suffix(p,"@TPOFF")){o->tpoff=1;p+=6;}
   if(*p && ((*p!='+'&&*p!='-')||!num(p,&o->val)))return 0;
   return (int64_t)o->val>=INT32_MIN&&(int64_t)o->val<=INT32_MAX;
@@ -98,30 +99,30 @@ static int parse(char *s,Operand *o){
   if(!p){
     if(o->segment){
       o->kind=AIR_X64_OP_MEM;
-      return num(s,&o->val)||(symbol(s,o)&&!o->plt);
+      return num(s,&o->val)||(symbol(s,o)&&!o->plt&&!o->gotpcrel);
     }
-    o->kind=AIR_X64_OP_SYMBOL;return symbol(s,o)&&!o->tpoff;
+    o->kind=AIR_X64_OP_SYMBOL;return symbol(s,o)&&!o->tpoff&&!o->gotpcrel;
   }
   *p++=0;
   if(*s&&!num(trim(s),&o->val)&&!symbol(s,o))return 0;
   char *e=strchr(p,')');if(!e||e[1])return 0;*e=0;
   char *ix=strchr(p,','); if(ix)*ix++=0;
   p=trim(p);int w;
-  if(!strcmp(p,"%rip")||(!strcmp(p,"%eip")&&o->segment)){
+  if(!strcmp(p,"%rip")||(!strcmp(p,"%eip"))){
     if(ix||o->plt||o->tpoff)return 0;
     o->rip=1;o->addr32=p[1]=='e';
   } else if(*p){
-    if((o->base=reg(p,&w))<0||(w!=8&&!(o->segment&&w==4)))return 0;
+    if((o->base=reg(p,&w))<0||(w!=8&&w!=4))return 0;
     o->addr32=w==4;
   }
-  if(o->plt||(o->tpoff&&!o->segment))return 0; /* @PLT is branch-only. */
+  if(o->plt||(o->tpoff&&!o->segment)||(o->gotpcrel&&!o->rip))return 0; /* @PLT is branch-only. */
   if(ix){
     char *sc=strchr(ix,',');if(sc)*sc++=0;
     ix=trim(ix);
     unsigned vi=0,vw=0;
     if(*ix=='%'&&air_ias_x64_vector_register(ix+1,false,&vi,&vw)){o->index=(int)vi;o->vector_index_width=(unsigned char)vw;}
     else {
-      if((o->index=reg(ix,&w))<0||(w!=8&&!(o->segment&&w==4))||o->index==4)return 0;
+      if((o->index=reg(ix,&w))<0||(w!=8&&w!=4)||o->index==4)return 0;
       if(o->base>=0&&o->addr32!=(w==4))return 0;
       o->addr32=w==4;
     }
@@ -163,7 +164,7 @@ static bool vector_att_operand(char *text,AssemblairOperand *arg,unsigned *width
     return true;
   }
   Operand a={0};
-  if(!parse_with_segment(text,&a,seg)||a.indirect)return false;
+  if(!parse_with_segment(text,&a,seg)||a.indirect||a.gotpcrel)return false;
   if(a.kind==AIR_X64_OP_MMX){*arg=(AssemblairOperand){.kind=ASSEMBLAIR_MMX_REGISTER,.gpr={(unsigned)a.n,0}};return true;}
   if(a.kind==AIR_X64_OP_MASK){
     *arg=(AssemblairOperand){.kind=ASSEMBLAIR_MASK_REGISTER,.gpr={(unsigned)a.n,0}};
@@ -223,7 +224,7 @@ static int encode_line(const char *insn,AirIasX64Insn *out,int catalog){
     if(vex)tokens[n]=trim(start);
     else if(!parse_with_segment(trim(start),a+n,seg))return 0;
     else if(address32&&a[n].kind==AIR_X64_OP_MEM){
-      if(!a[n].segment||(!a[n].addr32&&(a[n].base>=0||a[n].index>=0||a[n].rip)))return 0;
+      if(!a[n].addr32&&(a[n].base>=0||a[n].index>=0||a[n].rip))return 0;
       a[n].addr32=1;
       if(a[n].val<=UINT32_MAX)a[n].val=(uint64_t)(int64_t)(int32_t)a[n].val;
     }
@@ -239,7 +240,7 @@ static int encode_line(const char *insn,AirIasX64Insn *out,int catalog){
       bool found=false;
       for(int k=0;k<n;++k)if(i.arg[k].kind==ASSEMBLAIR_MEMORY){
         AssemblairMemory *mem=&i.arg[k].memory;
-        if(!mem->segment||(address32&&!mem->addr32&&(mem->base>=0||mem->index>=0||mem->rip_relative)))return 0;
+        if(address32&&!mem->addr32&&(mem->base>=0||mem->index>=0||mem->rip_relative))return 0;
         if(address32)mem->addr32=true;
         if(mem->addr32&&mem->displacement>=0&&(uint64_t)mem->displacement<=UINT32_MAX)mem->displacement=(int32_t)mem->displacement;
         found=true;

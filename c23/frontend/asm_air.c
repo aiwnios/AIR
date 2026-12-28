@@ -737,6 +737,41 @@ static bool verify_template(SrcLoc l,Text *t,const char *active,bool *symbols,un
   if(depth)fe_error(l,"unbalanced inline assembler .pushsection without .popsection");
   return has_side;
 }
+void fe_asm_write_native_text(FILE *out,const char *text){
+  const char *last=text;
+  for(const char *p=text;*p;){
+    while(*p&&isspace((unsigned char)*p))++p;
+    const char *q=p;
+    while(*q){
+      const char *r=q;
+      while(isalnum((unsigned char)*r)||*r=='_'||*r=='.'||*r=='$')++r;
+      if(r==q||*r!=':')break;
+      q=r+1;while(*q==' '||*q=='\t')++q;
+    }
+    const char *end=gas_identifier(q);
+    char mnemonic[16];
+    size_t n=(size_t)(end-q);
+    if(n&&n<sizeof mnemonic){
+      memcpy(mnemonic,q,n);mnemonic[n]=0;
+      const char *arg=end;while(*arg==' '||*arg=='\t')++arg;
+      /* Dot +/- literal is already an explicitly selected displacement,
+         and indirect branches have no relaxable displacement. */
+      bool exact_dot=arg[0]=='.'&&(!arg[1]||arg[1]=='+'||arg[1]=='-'||
+                     isspace((unsigned char)arg[1])||arg[1]==';'||arg[1]=='#');
+      if(air_x64_direct_branch_has_near(mnemonic)&&*arg&&*arg!='*'&&!exact_dot){
+        fwrite(last,1,(size_t)(q-last),out);
+        fputs("{disp32} ",out);last=q;
+      }
+    }
+    while(*p&&*p!='\n'&&*p!=';'){
+      if(*p=='"'){++p;while(*p&&*p!='"'){if(*p=='\\'&&p[1])++p;++p;}if(*p)++p;}
+      else if(*p=='#'){while(*p&&*p!='\n')++p;break;}
+      else ++p;
+    }
+    if(*p)++p;
+  }
+  fputs(last,out);
+}
 static bool extent(size_t off,size_t n,size_t size){return off<=size && n<=size-off;}
 
 typedef struct {
@@ -876,7 +911,13 @@ static bool permitted_address_reloc(SrcLoc l,const Text *t,const MeasuredSymbols
 }
 
 static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
-#if defined(__wasi__) || defined(__EMSCRIPTEN__)
+  size_t size;unsigned char *buf;
+#if !defined(__wasi__) && !defined(__EMSCRIPTEN__)
+  const char *internal=getenv("AIRCC_INTERNAL_AS");
+  if(!internal||strcmp(internal,"0")){
+#else
+  {
+#endif
   char *asm_text=NULL;size_t asm_len=0;
   FILE *in=open_memstream(&asm_text,&asm_len);
   if(!in)fe_error(loc,"cannot stage inline assembler");
@@ -890,17 +931,19 @@ static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
   FILE *out=open_memstream(&obj_text,&obj_len);
   if(!out){fclose(asm_in);free(asm_text);fe_error(loc,"cannot stage internal inline assembler");}
   char reason[512]={0};
-  unsigned flags=t->aux.present&&!t->aux.ambiguous&&t->njumps?AIR_IAS_KEEP_LOCALS:0;
+  unsigned flags=AIR_IAS_FIXED_BRANCHES | (t->aux.present&&!t->aux.ambiguous&&t->njumps?AIR_IAS_KEEP_LOCALS:0);
   if(plan->has_side_section) flags|=AIR_IAS_MEASURE_SIDE_DATA;
   int status=air_ias_assemble(asm_in,out,loc.path?loc.path:"<inline assembly>",flags,reason,sizeof reason);
   int flush=fclose(out);
   fclose(asm_in);free(asm_text);
   if(status||flush){free(obj_text);fe_error(loc,"internal assembler rejected inline statement%s%s",*reason?": ":"",reason);}
   if(obj_len>16*1024*1024){free(obj_text);fe_error(loc,"invalid inline asm object size");}
-  size_t size=obj_len;unsigned char *buf=fe_alloc(size);
+  size=obj_len;buf=fe_alloc(size);
   if(size)memcpy(buf,obj_text,size);
   free(obj_text);
-#else
+  }
+#if !defined(__wasi__) && !defined(__EMSCRIPTEN__)
+  else {
   char *path=staging_path("air-c23-inline");int fd=mkstemp(path);
   if(fd<0)fe_error(loc,"cannot create assembler object in %s",staging_dir());
   FILE *in=staging_file(loc);if(!in){close(fd);unlink(path);fe_error(loc,"cannot stage inline assembler");}
@@ -908,22 +951,6 @@ static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
   /* Match the final forward .set so GAS reserves a stable disp32. */
   for(unsigned j=0;j<t->nframe;j++)fprintf(in,".set %s,-4096\n",t->frame_symbols[j]);
   fflush(in);rewind(in);
-  const char *internal=getenv("AIRCC_INTERNAL_AS");
-  if(internal&&!strcmp(internal,"1")){
-    int outfd=dup(fd);
-    FILE *out=outfd>=0?fdopen(outfd,"wb"):NULL;
-    if(!out){if(outfd>=0)close(outfd);fclose(in);close(fd);unlink(path);fe_error(loc,"cannot stage internal inline assembler");}
-    char reason[512]={0};
-    unsigned flags=t->aux.present&&!t->aux.ambiguous&&t->njumps?AIR_IAS_KEEP_LOCALS:0;
-    /* The isolated measurement does not contain the enclosing TU's pooled
-       literals. Preserve permitted side-section references for final
-       resolution; ordinary assembly always requires defined local names. */
-    if(plan->has_side_section) flags|=AIR_IAS_MEASURE_SIDE_DATA;
-    int status=air_ias_assemble(in,out,loc.path?loc.path:"<inline assembly>",flags,reason,sizeof reason);
-    int flush=fclose(out);
-    fclose(in);unlink(path);
-    if(status||flush){close(fd);fe_error(loc,"internal assembler rejected inline statement%s%s",*reason?": ":"",reason);}
-  }else{
     pid_t pid=fork();
     if(pid==0){
       if(dup2(fileno(in),STDIN_FILENO)<0)_exit(126);
@@ -939,13 +966,13 @@ static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
     do{done=pid<0?-1:waitpid(pid,&st,0);}while(pid>=0 && done<0 && errno==EINTR);
     fclose(in);unlink(path);
     if(done<0||!WIFEXITED(st)||WEXITSTATUS(st)){close(fd);fe_error(loc,"GNU assembler rejected inline statement");}
-  }
   FILE *f=fdopen(fd,"rb");if(!f)fe_error(loc,"cannot read assembler object");
   if(fseek(f,0,SEEK_END))fe_error(loc,"cannot seek assembler object");
   long end=ftell(f);if(end<0||end>16*1024*1024)fe_error(loc,"invalid inline asm object size");
-  size_t size=(size_t)end;rewind(f);unsigned char *buf=fe_alloc(size);
+  size=(size_t)end;rewind(f);buf=fe_alloc(size);
   if(fread(buf,1,size,f)!=size)fe_error(loc,"cannot read assembler object");
   fclose(f);
+  }
 #endif
   Elf64_Ehdr h;if(size<sizeof h)fe_error(loc,"truncated assembler ELF");memcpy(&h,buf,sizeof h);
   if(memcmp(h.e_ident,ELFMAG,SELFMAG) || h.e_ident[EI_CLASS]!=ELFCLASS64 ||

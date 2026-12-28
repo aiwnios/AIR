@@ -36,6 +36,9 @@ bool fe_asm_valid_gpr(const char *name);
 const char *fe_asm_att_template(SrcLoc loc,const char *pattern);
 bool fe_asm_flag_constraint(const char *constraint);
 void fe_asm_check_flag_output(SrcLoc loc,const char *constraint,Type *type);
+/* Write GAS-compatible fixed near-branch spellings for native IAS-measured
+ * spans; keep literals, labels, comments and indirect branches unchanged. */
+void fe_asm_write_native_text(FILE *out,const char *text);
 AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,
   const AirCAsmOperand *ops,unsigned nops,const Strs *clobbers,const Strs *labels,unsigned site_id,const char *active_section,
   bool fixed_address,bool spelling_only);

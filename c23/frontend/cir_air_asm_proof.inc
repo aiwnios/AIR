@@ -20,7 +20,13 @@ static Elf64_Shdr proof_section(const unsigned char *data,const Elf64_Ehdr *h,un
 }
 static void verify_placement_stream(const char *text,size_t n,const PlacementMark *marks){
   SrcLoc at=marks->loc;
-#if defined(__wasi__) || defined(__EMSCRIPTEN__)
+  size_t total;unsigned char *data;
+#if !defined(__wasi__) && !defined(__EMSCRIPTEN__)
+  const char *internal=getenv("AIRCC_INTERNAL_AS");
+  if(!internal||strcmp(internal,"0")){
+#else
+  {
+#endif
   FILE *input=fmemopen((void *)text,n,"rb");
   if(!input)fe_error(at,"cannot stage final inline asm verification");
   char *obj_text=NULL;size_t obj_len=0;
@@ -35,10 +41,12 @@ static void verify_placement_stream(const char *text,size_t n,const PlacementMar
   if(obj_len<sizeof(Elf64_Ehdr)||obj_len>128*1024*1024){
     free(obj_text);fe_error(at,"invalid inline asm verification object size");
   }
-  size_t total=obj_len;unsigned char *data=fe_alloc(total);
+  total=obj_len;data=fe_alloc(total);
   memcpy(data,obj_text,total);
   free(obj_text);
-#else
+  }
+#if !defined(__wasi__) && !defined(__EMSCRIPTEN__)
+  else {
   const char *tdir=getenv("TMPDIR");if(!tdir||!*tdir)tdir="/tmp";
   size_t plen=strlen(tdir)+32;char *path=fe_alloc(plen);
   snprintf(path,plen,"%s/air-c23-placement-XXXXXX",tdir);
@@ -54,18 +62,6 @@ static void verify_placement_stream(const char *text,size_t n,const PlacementMar
   if(fwrite(text,1,n,input)!=n||fflush(input)||fseek(input,0,SEEK_SET)){
     fclose(input);close(fd);unlink(path);fe_error(at,"cannot stage final inline asm verification");
   }
-  const char *internal=getenv("AIRCC_INTERNAL_AS");
-  if(internal&&!strcmp(internal,"1")){
-    int outfd=dup(fd);
-    FILE *out=outfd>=0?fdopen(outfd,"wb"):NULL;
-    if(!out){if(outfd>=0)close(outfd);fclose(input);close(fd);unlink(path);fe_error(at,"cannot stage internal inline asm placement proof");}
-    char reason[512]={0};
-    int status=air_ias_assemble(input,out,at.path?at.path:"<inline assembly>",
-                                AIR_IAS_KEEP_LOCALS,reason,sizeof reason);
-    int flush=fclose(out);
-    fclose(input);unlink(path);
-    if(status||flush){close(fd);fe_error(at,"internal assembler rejected finalized inline asm placement%s%s",*reason?": ":"",reason);}
-  }else{
     pid_t pid=fork();
     if(!pid){
       if(dup2(fileno(input),STDIN_FILENO)<0)_exit(126);
@@ -79,16 +75,16 @@ static void verify_placement_stream(const char *text,size_t n,const PlacementMar
     if(done<0||!WIFEXITED(status)||WEXITSTATUS(status)){
       close(fd);fe_error(at,"GNU assembler rejected finalized inline asm placement");
     }
-  }
   FILE *object=fdopen(fd,"rb");
   if(!object||fseek(object,0,SEEK_END))fe_error(at,"cannot read inline asm placement object");
   long len=ftell(object);
   if(len<(long)sizeof(Elf64_Ehdr)||len>128*1024*1024)
     fe_error(at,"invalid inline asm verification object size");
   rewind(object);
-  size_t total=(size_t)len;unsigned char *data=fe_alloc(total);
+  total=(size_t)len;data=fe_alloc(total);
   if(fread(data,1,total,object)!=total)fe_error(at,"truncated inline asm verification object");
   fclose(object);
+  }
 #endif
   Elf64_Ehdr h;memcpy(&h,data,sizeof(h));
   if(memcmp(h.e_ident,ELFMAG,SELFMAG)||h.e_ident[EI_CLASS]!=ELFCLASS64||

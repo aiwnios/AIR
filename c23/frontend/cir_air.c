@@ -3781,11 +3781,13 @@ static void cir_emit_pgo_cstr(FILE *out, const char *s) {
 }
 
 static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *options,
-                              bool no_source_file_asm){
+                              bool no_source_file_asm,PlacementMark **direct_proof){
   if(options&&options->target==CIR_TARGET_AIRBC)
     fe_error((SrcLoc){0},"CIR backend: use the checked bundle emitter for AIRBC");
   AsmPlacement **placement=m->len?fe_alloc(m->len*sizeof(*placement)):NULL;
   bool verify_placement=false;
+  const char *asm_mode=getenv("AIRCC_INTERNAL_AS");
+  bool native_asm=!asm_mode||strcmp(asm_mode,"0");
   bool local_pic=no_source_file_asm&&options&&options->code_model==CIR_PIC;
   for(size_t j=0;j<m->len;j++){
     placement[j]=construct_placement(m->fns[j]);
@@ -3799,7 +3801,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
            cannot. Fail closed even for a dot in a comment. */
         if(local_pic&&strchr(p,'.'))local_pic=false;
         if(verify_placement)continue;
-        verify_placement=strstr(p,".align")||strstr(p,".balign")||strstr(p,".p2align");
+        verify_placement=native_asm||strstr(p,".align")||strstr(p,".balign")||strstr(p,".p2align");
         for(size_t j=0;!verify_placement&&j<in->asm_data->nops;j++)
           verify_placement=fe_asm_flag_constraint(in->asm_data->ops[j].constraint);
       }
@@ -3807,7 +3809,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   FILE *destination=out;
   char *verified_text=NULL;size_t verified_len=0;
   PlacementMark *proof=NULL;
-  if(verify_placement){
+  if(verify_placement&&!direct_proof){
     out=open_memstream(&verified_text,&verified_len);
     if(!out)fe_error((SrcLoc){0},"cannot buffer assembly for inline placement verification");
   }
@@ -5037,7 +5039,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   air_pgo_profile_free(&pgo_prof);
   cir_emit_links(out,m);
   fputs("\t.section .note.GNU-stack,\"\",@progbits\n",out);free(names.local_data);free(names.slots);free(names.data);free(debug_files.paths.data);
-  if(verify_placement){
+  if(direct_proof)*direct_proof=proof;
+  else if(verify_placement){
     if(fclose(out))fe_error((SrcLoc){0},"cannot finish assembly placement stream");
     if(proof)verify_placement_stream(verified_text,verified_len,proof);
     if(fwrite(verified_text,1,verified_len,destination)!=verified_len)
@@ -5066,7 +5069,7 @@ void cir_emit_air(FILE *out,const CirModule *m,const CirOptions *options){
   verify_cir_for_air(m,options);
   /* Direct callers did not pass through the raw translator. In particular,
      we cannot distinguish user file asm from generated x87 helpers here. */
-  emit_verified_air(out,m,options,false);
+  emit_verified_air(out,m,options,false,NULL);
 }
 
 static bool requires_sysv_short_quad(CirType t){
@@ -5173,7 +5176,7 @@ static void recheck_rewritten(const CirModule *m,const CirOptions *options,bool 
 static FILE *emit_prepared_file(FILE *out,const char *path,const CirModule *m,
                                 const CirOptions *options,bool no_source_file_asm){
   if(out!=stdout)begin_output(path);
-  emit_verified_air(out,m,options,no_source_file_asm);
+  emit_verified_air(out,m,options,no_source_file_asm,NULL);
   if(out!=stdout){
     if(fflush(out)){ fail_output(out,path); fe_error((SrcLoc){0},"output write failed"); }
     finish_output();
@@ -5359,7 +5362,8 @@ FILE *cir_compile_air_object(CirModule *m,const CirOptions *options,
   char *asm_text=NULL;size_t asm_len=0;
   FILE *asm_mem=open_memstream(&asm_text,&asm_len);
   if(!asm_mem)fe_error((SrcLoc){0},"cannot buffer AIR assembly for integrated assembler");
-  emit_verified_air(asm_mem,m,options,no_source_file_asm);
+  PlacementMark *proof=NULL;
+  emit_verified_air(asm_mem,m,options,no_source_file_asm,&proof);
   if(fclose(asm_mem)){free(asm_text);fe_error((SrcLoc){0},"cannot finalize AIR assembly buffer");}
   FILE *asm_in=fmemopen(asm_text,asm_len,"rb");
   if(!asm_in){free(asm_text);fe_error((SrcLoc){0},"cannot read AIR assembly buffer");}
@@ -5370,7 +5374,13 @@ FILE *cir_compile_air_object(CirModule *m,const CirOptions *options,
   const char *src_name=input_name?input_name:"<air>";
   unsigned ias_flags = options && options->target==CIR_TARGET_AARCH64 ? AIR_IAS_TARGET_AARCH64
                      : options && options->target==CIR_TARGET_RV64 ? AIR_IAS_TARGET_RV64 : 0;
-  int status=air_ias_assemble(asm_in,out,src_name,ias_flags,reason,sizeof reason);
+  size_t count=0;
+  for(PlacementMark *p=proof;p;p=p->next)++count;
+  AirIasSpanProof *checks=count?fe_alloc(count*sizeof(*checks)):NULL;
+  size_t i=0;
+  for(PlacementMark *p=proof;p;p=p->next)
+    checks[i++]=(AirIasSpanProof){p->serial,p->len,p->alignment,p->phase};
+  int status=air_ias_assemble_checked(asm_in,out,src_name,ias_flags,checks,count,reason,sizeof reason);
   fclose(asm_in);free(asm_text);
   if(status||(out!=stdout&&fflush(out))){
     fail_output(out,path);

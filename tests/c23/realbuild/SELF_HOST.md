@@ -19,11 +19,11 @@ strace and a Linux x86-64 C sysroot.
 2. The stage 0 compiler recompiles every one of those C translation units in
    **stage 1**, then archives and links them into a new compiler. All sources
    must succeed. Each command is traced, pinned to the stage's exact frontend
-   hash, and must produce AIR assembly consumed by the assembler, never an
-   external C compilation or LLVM job. The audit therefore explicitly selects
-   `-fno-integrated-as` for C object generation. This does not change the
-   production driver default; the direct integrated-object path is covered
-   by the driver/IAS tests, not by this assembly-provenance receipt.
+   hash, and must produce a direct `airc23-fe --emit-air-obj` output witnessed
+   by a successful write-open in that frontend process. The audit explicitly
+   selects `-fintegrated-as` and rejects any external assembler, external C
+   compilation or LLVM job. The explicit legacy external-assembly witness
+   remains available as an independent test control.
    Hosted object-only linking may use GCC
    to find its CRT, with the actual GNU ld child verified separately. `--cflag`
    adds an identical flag to all candidate C translation units.

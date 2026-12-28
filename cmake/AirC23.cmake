@@ -313,6 +313,9 @@ if(AIR_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/ias/check.py" "$<TARGET_FILE:aircc>" --extended)
   find_program(AIR_C23_IAS_AS as)
   if(AIR_C23_IAS_AS)
+    add_test(NAME air_c23_ias_native_default COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/ias/native_default.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_ias_native_default PROPERTIES TIMEOUT 300)
     add_test(NAME air_c23_ias_parser COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/test_parser.py")
     add_test(NAME air_c23_ias_x64 COMMAND "${Python3_EXECUTABLE}"
