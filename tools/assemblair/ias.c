@@ -52,7 +52,12 @@ typedef struct {
   int64_t dot;      /* coefficient of '.' in ex.k, 0 when absent */
   uint64_t dot_off; /* '.' value when the expression was parsed */
 } Fix;
-typedef struct { int sec; uint64_t off; } CfiSite;
+typedef struct {
+  int sec;
+  uint64_t off;
+  unsigned line;
+  const char *directive, *args;
+} CfiSite;
 typedef struct { int sec; uint64_t start, pad, align; unsigned fill; int code, explicit_fill; } AlignSite;
 typedef struct { int sec; uint64_t rel8, target; } ShortBranch;
 typedef struct { int sec, begin_sym, end_sym; } Span;
@@ -77,8 +82,14 @@ typedef struct {
   size_t nh;
   Fix *fix;
   size_t nf, cf;
-  /* Every .cfi_* application site: relaxation must not move bytes across a
-     recorded unwind row. */
+  /* Every .cfi_* directive, recorded verbatim during parsing and replayed
+     at emission (see emit_cfi). Applying them eagerly would freeze the
+     offsets they were given, so branch relaxation and alignment repair --
+     which must see the same sizes as the frontend's isolated inline-asm
+     measurement -- would have to refuse to shrink code before any unwind
+     row, changing span sizes and invalidating hardcoded displacements in
+     the surrounding .byte runs. Deferred replay lets drop_range remap the
+     recorded offsets like any other, then applies them at final offsets. */
   CfiSite *cfi_sites;
   size_t ncfi_sites, ccfi_sites;
   /* Alignment padding already written; branch relaxation can make it stale. */
@@ -1149,21 +1160,13 @@ static void directive(As *a, char *d, char *p) {
   if (!strncmp(d, ".cfi_", 5)) {
     if (!(a->sec[a->current].s.flags & SHF_EXECINSTR))
       die(a, 1, "CFI outside executable section");
-    if (!a->cfi) {
-      a->cfi = ias_cfi_new();
-      if (!a->cfi)
-        die(a, -1, "out of memory");
-      ias_cfi_set_target(a->cfi, a->machine);
-    }
-    const char *why = NULL;
-    int rc = ias_cfi_apply(a->cfi, d, p, (uint32_t)a->current,
-                           a->sec[a->current].s.size, &why);
-    if (rc)
-      die(a, rc > 0 ? 1 : -1, "%s: %s", d,
-          why ? why : "CFI directive rejected");
+    /* Record only: emit_cfi replays after relaxation, when a->sec size
+       holds the final offset for this site. Strings are in the line
+       buffer, so copy them into the chunk allocator. */
     EXTEND(a, cfi_sites, ncfi_sites, ccfi_sites);
-    a->cfi_sites[a->ncfi_sites].sec = a->current;
-    a->cfi_sites[a->ncfi_sites++].off = a->sec[a->current].s.size;
+    a->cfi_sites[a->ncfi_sites++] = (CfiSite){
+        a->current, a->sec[a->current].s.size, a->line, dupstr(a, d),
+        dupstr(a, p)};
     return;
   }
   if (IS(".text") || IS(".data") || IS(".bss")) {
@@ -1930,8 +1933,28 @@ static size_t resolve_fixes(As *a) {
 /* Emit unwind data only when requested. An FDE start-address relocation
  * must reference the code section even for anonymous/numeric procedures. */
 static void emit_cfi(As *a) {
-  if (!a->cfi)
+  if (!a->ncfi_sites)
     return;
+  if (!a->cfi) {
+    a->cfi = ias_cfi_new();
+    if (!a->cfi)
+      die(a, -1, "out of memory");
+    ias_cfi_set_target(a->cfi, a->machine);
+  }
+  /* Replay in source order at the offsets relaxation settled on. Report
+     errors against the recorded directive line, not the emission point. */
+  unsigned saved_line = a->line;
+  for (size_t i = 0; i < a->ncfi_sites; i++) {
+    const CfiSite *site = a->cfi_sites + i;
+    a->line = site->line;
+    const char *why = NULL;
+    int rc = ias_cfi_apply(a->cfi, site->directive, site->args,
+                           (uint32_t)site->sec, site->off, &why);
+    if (rc)
+      die(a, rc > 0 ? 1 : -1, "%s: %s", site->directive,
+          why ? why : "CFI directive rejected");
+  }
+  a->line = saved_line;
   const unsigned char *bytes = NULL;
   size_t len = 0, nr = 0;
   const struct IasCfiReloc *rel = NULL;
@@ -2040,8 +2063,8 @@ static void emit_debug(As *a) {
 /* GNU as relaxes a branch to a defined local label to the short form once
  * the final distance is known. IAS emits the near form in a single pass, so
  * settle the same choice here: shrink the encoded instruction and move
- * everything after it. Only executable bytes with no later unwind row are
- * touched, and all recorded offsets are adjusted together. */
+ * everything after it. All recorded offsets -- symbols, fixups, line
+ * rows, CFI sites, alignments -- are adjusted together. */
 static int short_branch(As *a, const Fix *f, int *shrink, int64_t *delta,
                         int64_t *final_target) {
   Symbol *plus = f->ex.pos < 0 ? NULL : a->sym + f->ex.pos;
@@ -2113,6 +2136,9 @@ static void drop_range(As *a, int sec, uint64_t from, uint64_t to) {
   for (size_t i = 0; i < a->nrows; i++)
     if (a->rows[i].section == (uint32_t)sec && a->rows[i].address >= to)
       a->rows[i].address -= remove;
+  for (size_t i = 0; i < a->ncfi_sites; i++)
+    if (a->cfi_sites[i].sec == sec && a->cfi_sites[i].off >= to)
+      a->cfi_sites[i].off -= remove;
   for (size_t i = 0; i < a->naligns; i++)
     if (a->aligns[i].sec == sec && a->aligns[i].start >= to)
       a->aligns[i].start -= remove;
@@ -2175,9 +2201,8 @@ static int relax_one(As *a, size_t index) {
     if (i != index && a->fix[i].sec == f->sec && a->fix[i].off > start &&
         a->fix[i].off < end)
       return 0;
-  for (size_t i = 0; i < a->ncfi_sites; i++)
-    if (a->cfi_sites[i].sec == f->sec && a->cfi_sites[i].off > start)
-      return 0; /* the CFI writer's recorded rows cannot be remapped */
+  /* CFI sites do not block: they are replayed at post-relaxation offsets
+     (drop_range remaps them), unlike the writer's formerly eager rows. */
   for (size_t i = 0; i < a->nrows; i++)
     if (a->rows[i].section == (uint32_t)f->sec && a->rows[i].address > start &&
         a->rows[i].address < end)
@@ -2245,8 +2270,9 @@ static void repair_alignments(As *a) {
     int blocked = 0;
     for (size_t j = 0; j < a->nf && !blocked; j++)
       blocked = a->fix[j].sec == t->sec && a->fix[j].off > from && a->fix[j].off < to;
-    for (size_t j = 0; j < a->ncfi_sites && !blocked; j++)
-      blocked = a->cfi_sites[j].sec == t->sec && a->cfi_sites[j].off > t->start;
+    /* CFI sites inside the trimmed tail are remapped by drop_range like
+       any other recorded offset; only a site strictly inside (from, to)
+       would be stranded, and directives sit on instruction boundaries. */
     for (size_t j = 0; j < a->nrows && !blocked; j++)
       blocked = a->rows[j].section == (uint32_t)t->sec &&
                 a->rows[j].address > from && a->rows[j].address < to;
