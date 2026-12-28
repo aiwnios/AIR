@@ -14,44 +14,76 @@ static int hexval(int c) {
   return -1;
 }
 
-/* The line index has one entry per physical line, not per input byte. A
-   splice starts a physical line at the same logical offset where the slash
-   was removed. Multiple consecutive splices may have identical offsets. */
+/* Only line splices (\\\n or \\\r\n) need out-of-band line records because
+   ordinary physical newlines remain as '\n' bytes in the prepared text.
+   Recording only splice offsets keeps LF files with a handful of multiline
+   macros to a few large memcpy chunks and a tiny offset array. */
 typedef struct { size_t *off, count, length; char *text; const char *borrowed; } Source;
+static void push_splice(size_t **off, size_t *count, size_t *cap, size_t pos) {
+  if (*count == *cap) {
+    *cap = *cap ? *cap * 2 : 16;
+    size_t *grown = realloc(*off, *cap * sizeof(size_t));
+    if (!grown) fe_error((SrcLoc){0}, "out of memory");
+    *off = grown;
+  }
+  (*off)[(*count)++] = pos;
+}
 static Source prepare(const char *src) {
-  size_t n=strlen(src),i=0,k=0,cap=16;
-  if (n>=3 && memcmp(src,"\xef\xbb\xbf",3)==0) i=3;
-  /* Without CR normalization or a line splice, logical and physical
-     offsets coincide. Use memchr('\\') (SIMD-accelerated) instead of strstr
-     to avoid scanning the file byte-by-byte when checking for \\\n splices. */
-  if (!memchr(src+i,'\r',n-i)) {
-    const char *p=src+i,*end=src+n;
-    bool has_splice=false;
-    while (p<end) {
-      const char *bs=memchr(p,'\\',(size_t)(end-p));
+  size_t n = strlen(src), i = 0, k = 0, cap = 0;
+  if (n >= 3 && memcmp(src, "\xef\xbb\xbf", 3) == 0) i = 3;
+  const char *start = src + i, *end = src + n;
+  if (!memchr(start, '\r', (size_t)(end - start))) {
+    /* Pure LF input: find the first \\\n splice with SIMD memchr('\\'). */
+    const char *p = start, *first = NULL;
+    while (p < end) {
+      const char *bs = memchr(p, '\\', (size_t)(end - p));
       if (!bs) break;
-      if (bs+1<end && bs[1]=='\n') { has_splice=true; break; }
-      p=bs+1;
+      if (bs + 1 < end && bs[1] == '\n') { first = bs; break; }
+      p = bs + 1;
     }
-    if (!has_splice) return (Source){.borrowed=src+i,.length=n-i};
+    if (!first) return (Source){.borrowed = start, .length = (size_t)(end - start)};
+    Source s = {.text = malloc((size_t)(end - start) + 1)};
+    if (!s.text) fe_error((SrcLoc){0}, "out of memory");
+    const char *seg = start;
+    const char *bs = first;
+    for (;;) {
+      size_t chunk = (size_t)(bs - seg);
+      if (chunk) { memcpy(s.text + k, seg, chunk); k += chunk; }
+      push_splice(&s.off, &s.count, &cap, k);
+      seg = bs + 2;
+      const char *scan = seg;
+      bs = NULL;
+      while (scan < end) {
+        const char *hit = memchr(scan, '\\', (size_t)(end - scan));
+        if (!hit) break;
+        if (hit + 1 < end && hit[1] == '\n') { bs = hit; break; }
+        scan = hit + 1;
+      }
+      if (!bs) break;
+    }
+    size_t tail = (size_t)(end - seg);
+    if (tail) { memcpy(s.text + k, seg, tail); k += tail; }
+    s.text[k] = '\0';
+    s.length = k;
+    return s;
   }
-  Source s={.off=malloc(cap*sizeof(size_t)),.text=malloc(n+1)};
-  if (!s.off || !s.text) fe_error((SrcLoc){0},"out of memory");
-  s.off[s.count++]=0;
-  while (i<n) {
+  Source s = {.text = malloc(n + 1)};
+  if (!s.text) fe_error((SrcLoc){0}, "out of memory");
+  while (i < n) {
     /* Only the last byte before a physical line ending can splice. */
-    size_t len=strcspn(src+i,"\r\n");
-    bool splice=i+len<n && len && src[i+len-1]=='\\';
-    memcpy(s.text+k,src+i,len-splice);
-    k+=len-splice;
-    i+=len;
-    if(i==n) break;
-    if(src[i++]=='\r' && src[i]=='\n') ++i;
-    if(!splice) s.text[k++]='\n';
-    if(s.count==cap) { cap*=2; size_t *grown=realloc(s.off,cap*sizeof(size_t)); if(!grown) fe_error((SrcLoc){0},"out of memory"); s.off=grown; }
-    s.off[s.count++]=k;
+    size_t len = strcspn(src + i, "\r\n");
+    bool splice = i + len < n && len && src[i + len - 1] == '\\';
+    memcpy(s.text + k, src + i, len - splice);
+    k += len - splice;
+    i += len;
+    if (i == n) break;
+    if (src[i++] == '\r' && src[i] == '\n') ++i;
+    if (splice) push_splice(&s.off, &s.count, &cap, k);
+    else s.text[k++] = '\n';
   }
-  s.text[k]='\0'; s.length=k; return s;
+  s.text[k] = '\0';
+  s.length = k;
+  return s;
 }
 
 static bool scalar(uint32_t c) { return c<=0x10ffff && !(c>=0xd800 && c<=0xdfff); }
@@ -157,22 +189,25 @@ static const unsigned char lex_char_tab[256] = {
   ['u']=1,['v']=1,['w']=1,['x']=1,['y']=1,['z']=1,
 };
 
-/* Single-table ASCII dispatch so fe_lex_source routes every common byte in
+/* Single-table ASCII dispatch so fe_lex_next_line routes every common byte in
  * one load + switch instead of cascading 10+ branch chains per token. */
 enum {
-  LD_SLOW = 0, LD_EOF, LD_SPACE, LD_NL, LD_SINGLE,
-  LD_EQOP, LD_BINOP, LD_HASH, LD_COLON, LD_DOT, LD_SLASH,
+  LD_SLOW = 0, LD_EOF, LD_NL, LD_SINGLE,
+  LD_EQOP, LD_BINOP, LD_REL, LD_PERCENT, LD_QUOTE,
+  LD_HASH, LD_COLON, LD_DOT, LD_SLASH,
   LD_DIGIT, LD_IDENT
 };
 static const unsigned char lex_dispatch[256] = {
   [0] = LD_EOF,
-  [' '] = LD_SPACE, ['\t'] = LD_SPACE,
   ['\n'] = LD_NL,
   ['('] = LD_SINGLE, [')'] = LD_SINGLE, [';'] = LD_SINGLE, [','] = LD_SINGLE,
   ['{'] = LD_SINGLE, ['}'] = LD_SINGLE, ['['] = LD_SINGLE, [']'] = LD_SINGLE,
   ['~'] = LD_SINGLE, ['?'] = LD_SINGLE,
   ['='] = LD_EQOP, ['!'] = LD_EQOP, ['*'] = LD_EQOP, ['^'] = LD_EQOP,
   ['+'] = LD_BINOP, ['-'] = LD_BINOP, ['&'] = LD_BINOP, ['|'] = LD_BINOP,
+  ['<'] = LD_REL, ['>'] = LD_REL,
+  ['%'] = LD_PERCENT,
+  ['"'] = LD_QUOTE, ['\''] = LD_QUOTE,
   ['#'] = LD_HASH, [':'] = LD_COLON, ['.'] = LD_DOT, ['/'] = LD_SLASH,
   ['0'] = LD_DIGIT, ['1'] = LD_DIGIT, ['2'] = LD_DIGIT, ['3'] = LD_DIGIT, ['4'] = LD_DIGIT,
   ['5'] = LD_DIGIT, ['6'] = LD_DIGIT, ['7'] = LD_DIGIT, ['8'] = LD_DIGIT, ['9'] = LD_DIGIT,
@@ -191,7 +226,7 @@ static const unsigned char lex_dispatch[256] = {
 };
 
 /* Write a plain non-expanded token directly into destination storage without
- * constructing and copying a 40-byte stack temporary on every token. */
+ * constructing and copying a 40-byte stack temporary or doing a bitfield RMW. */
 static inline void lex_write_tok(Tok *t, uint8_t kind, uint32_t hash,
                                  const char *text, const char *path,
                                  unsigned line, unsigned col, bool spaced) {
@@ -202,6 +237,7 @@ static inline void lex_write_tok(Tok *t, uint8_t kind, uint32_t hash,
   t->source_start = 0;
   t->system_header = 0;
   t->has_spelling = 0;
+  t->unused_flags = 0;
   t->hash = hash;
   t->text = text;
   t->loc.path = path;
@@ -218,14 +254,13 @@ void fe_lex_cursor_init(FeLexCursor *c, const char *path, const char *input,
       .path = path,
       .text = s.borrowed ? s.borrowed : s.text,
       .owned_text = s.text,
-      .line_off = s.off,
-      .line_count = s.count,
+      .splice_off = s.off,
+      .splice_count = s.count,
+      .splice_idx = 0,
       .length = s.length,
       .i = 0,
       .line = 0,
       .line_start = 0,
-      .next_line = s.count > 1 ? s.off[1] : SIZE_MAX,
-      .borrowed = s.borrowed != NULL,
       .assembler_cpp = assembler_cpp,
       .keep_comments = keep_comments,
       .eof = false,
@@ -234,9 +269,9 @@ void fe_lex_cursor_init(FeLexCursor *c, const char *path, const char *input,
 
 void fe_lex_cursor_free(FeLexCursor *c) {
   free(c->owned_text);
-  free(c->line_off);
+  free(c->splice_off);
   c->owned_text = NULL;
-  c->line_off = NULL;
+  c->splice_off = NULL;
 }
 
 static inline bool lex_macro_filter_hit(const uint32_t *filter,
@@ -245,23 +280,175 @@ static inline bool lex_macro_filter_hit(const uint32_t *filter,
   return (filter[(h >> 5) & words_mask] & m) == m;
 }
 
+static inline void lex_advance_splices_before(const FeLexCursor *cur,
+                                              const char *text, const char *limit,
+                                              const char *sentinel,
+                                              size_t *line, const char **line_start,
+                                              size_t *splice_idx,
+                                              const char **next_splice) {
+  while (*next_splice < limit) {
+    ++(*line);
+    if (*next_splice > *line_start) *line_start = *next_splice;
+    ++(*splice_idx);
+    *next_splice = (*splice_idx < cur->splice_count)
+                       ? text + cur->splice_off[*splice_idx]
+                       : sentinel;
+  }
+}
+
+/* Out-of-line slow path for rare tokens (headers, UCN/UTF-8 identifiers,
+ * floats/pp-numbers with dots/exponents, digraphs, -C comments, unterminated
+ * literals) so fe_lex_next_line keeps a compact frame and stays register-bound. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int lex_slow_token(FeLexCursor *cur, Tokens *dst, size_t bol,
+                          const uint32_t *macro_filter,
+                          unsigned filter_words_mask,
+                          const char **pp, size_t *linep,
+                          const char **line_startp, size_t *splice_idxp,
+                          const char **next_splicep, const char *sentinel,
+                          bool *spacedp, bool *cleanp, unsigned *end_line_out) {
+  const char *text = cur->text;
+  const char *p = *pp;
+  unsigned char c = (unsigned char)*p;
+  SrcLoc loc = {cur->path, (unsigned)(*linep) + 1,
+                (unsigned)(p - *line_startp) + 1};
+  ExtIdCtx extctx = {loc, cur->assembler_cpp};
+  AirLexConfig cfg = {.dialect = AIR_LEX_DIALECT_C23,
+                      .dollar_ident = !cur->assembler_cpp,
+                      .ext_id = ext_idunit_cb,
+                      .ext_ctx = &extctx};
+  AirLexToken tk;
+  air_lex_scan(p, &cfg, &tk);
+  if (tk.kind == AIR_LEX_SPACE) {
+    *pp = p + tk.len;
+    *spacedp = true;
+    return 0;
+  }
+  if (tk.kind == AIR_LEX_NEWLINE) {
+    unsigned nl_line = (unsigned)(*linep) + 1;
+    ++p;
+    ++(*linep);
+    *line_startp = p;
+    *pp = p;
+    if (dst->len > bol) {
+      if (end_line_out) *end_line_out = nl_line;
+      return 1;
+    }
+    *spacedp = false;
+    return 0;
+  }
+  if (tk.kind == AIR_LEX_COMMENT) {
+    if (tk.flags & AIR_LEX_F_UNTERMINATED)
+      fe_error(loc, "unterminated block comment");
+    if (cur->keep_comments) {
+      *cleanp = false;
+      fe_push(dst, (Tok){.kind = T_COMMENT, .text = fe_spell_save(p, tk.len),
+                         .loc = loc, .spaced = *spacedp});
+    }
+    const char *end = p + tk.len;
+    if (p[1] == '*') {
+      const char *from = p, *nl;
+      while ((nl = memchr(from, '\n', (size_t)(end - from))) != NULL) {
+        ++(*linep);
+        from = nl + 1;
+        *line_startp = from;
+      }
+      lex_advance_splices_before(cur, text, end, sentinel, linep, line_startp,
+                                 splice_idxp, next_splicep);
+    }
+    *pp = end;
+    *spacedp = !cur->keep_comments;
+    return 0;
+  }
+  if ((c == '<' || c == '"') && contextual_header(dst, bol)) {
+    unsigned char closer = c == '<' ? '>' : '"';
+    const char *q;
+    for (q = p + 1; *q && *q != '\n' && (unsigned char)*q != closer; ++q) {}
+    if ((unsigned char)*q == closer && q != p + 1) {
+      size_t len = (size_t)(q + 1 - p);
+      fe_push(dst, (Tok){.kind = T_HEADER, .text = fe_spell_save(p, len),
+                         .loc = loc, .spaced = *spacedp});
+      *pp = p + len;
+      *spacedp = false;
+      return 0;
+    }
+  }
+  TokenKind kind;
+  bool extended = false;
+  const char *q = p + tk.len;
+  switch (tk.kind) {
+  case AIR_LEX_IDENT:
+    kind = T_IDENT;
+    extended = (tk.flags & AIR_LEX_F_EXTENDED_IDENT) != 0;
+    break;
+  case AIR_LEX_NUMBER: kind = T_NUMBER; break;
+  case AIR_LEX_STRING: kind = T_STRING; break;
+  case AIR_LEX_CHARACTER: kind = T_CHARACTER; break;
+  case AIR_LEX_PUNCT: kind = T_PUNCT; break;
+  case AIR_LEX_OTHER:
+    kind = T_PUNCT;
+    { uint32_t u; size_t n = decode(p, &u); if (!n) fe_error(loc, "invalid UTF-8 sequence"); q = p + n; }
+    break;
+  default: kind = T_PUNCT; break;
+  }
+  size_t len = (size_t)(q - p);
+  Tok *t = fe_append_token(dst);
+  *t = (Tok){.kind = (uint8_t)kind, .loc = loc, .spaced = *spacedp};
+  if (extended) validate_name(t, p, len);
+  if (!t->text) {
+    if (len == 1 && c < 128) {
+      t->text = single_byte_text[c];
+      if (kind == T_IDENT) t->hash = (2166136261u ^ c) * 16777619u;
+    } else if (kind == T_IDENT) {
+      uint32_t fnv = 0;
+      t->text = fe_intern_ident(p, len, fe_ident_fast_hash(p, len), &fnv);
+      t->hash = fnv;
+    } else {
+      t->text = fe_spell_save(p, len);
+    }
+  }
+  if (kind == T_IDENT) {
+    if (!t->hash) t->hash = fe_name_hash(t->text);
+    if (*cleanp && macro_filter &&
+        ((t->text[0] == '_' && (t->text[1] == '_' || strcmp(t->text, "_Pragma") == 0)) ||
+         lex_macro_filter_hit(macro_filter, filter_words_mask, t->hash)))
+      *cleanp = false;
+  } else if (kind == T_PUNCT && *cleanp) {
+    if ((dst->len == bol + 1 && fe_eq(*t, "#")) ||
+        t->text[0] == '\'' || t->text[0] == '"')
+      *cleanp = false;
+  }
+  *pp = p + len;
+  *spacedp = false;
+  return 0;
+}
+
 bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
                       const uint32_t *macro_filter, unsigned filter_words_mask,
                       bool *line_clean, unsigned *end_line_out) {
   if (cur->eof) return false;
   const char *path = cur->path;
   const char *text = cur->text;
-  const bool borrowed = cur->borrowed;
+  const char *sentinel = text + cur->length + 1;
   const bool keep_comments = cur->keep_comments;
-  size_t i = cur->i, line = cur->line, line_start = cur->line_start;
-  size_t next_line = cur->next_line;
+  const char *p = text + cur->i;
+  size_t line = cur->line;
+  const char *line_start = text + cur->line_start;
+  size_t splice_idx = cur->splice_idx;
+  const char *next_splice = (splice_idx < cur->splice_count)
+                                ? text + cur->splice_off[splice_idx]
+                                : sentinel;
   size_t bol = dst->len;
   bool spaced = false;
   bool clean = true;
-  /* Keep dst write cursor in local registers across the ASCII fast path so the
-   * compiler does not reload dst->data/len/cap on every single token. */
+  /* Keep dst write cursor and identifier table pointers in locals so the
+   * ASCII fast path avoids reloading struct/global memory on every token. */
   Tok *out_cur = dst->data + dst->len;
   Tok *out_end = dst->data + dst->cap;
+  FeIdentSlot *ident_tab = fe_ident_tab;
+  size_t ident_mask = fe_ident_mask;
 #define LEX_NEXT_SLOT(slot_out) do { \
     if (out_cur == out_end) { \
       dst->len = (size_t)(out_cur - dst->data); \
@@ -273,29 +460,95 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
     } \
   } while (0)
   for (;;) {
-    if (!borrowed) {
-      while (next_line <= i) {
-        ++line;
-        line_start = next_line;
-        next_line = line + 1 < cur->line_count ? cur->line_off[line + 1] : SIZE_MAX;
-      }
+    /* Strip horizontal whitespace inline before dispatching so spaces between
+     * tokens never pay a second indirect jump-table dispatch. */
+    if (*p == ' ' || *p == '\t') {
+      do { ++p; } while (*p == ' ' || *p == '\t');
+      spaced = true;
     }
-    const char *p = text + i, *q = p;
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_expect(p >= next_splice, 0))
+#else
+    if (p >= next_splice)
+#endif
+    {
+      do {
+        ++line;
+        line_start = next_splice;
+        ++splice_idx;
+        next_splice = (splice_idx < cur->splice_count)
+                          ? text + cur->splice_off[splice_idx]
+                          : sentinel;
+      } while (p >= next_splice);
+    }
     unsigned char c = (unsigned char)*p;
     switch (lex_dispatch[c]) {
-    case LD_SPACE:
-      do { ++i; } while (text[i] == ' ' || text[i] == '\t');
-      spaced = true;
-      continue;
+    case LD_IDENT: {
+      const char *q = p + 1;
+      while (lex_char_tab[(unsigned char)*q]) ++q;
+      unsigned char stop = (unsigned char)*q;
+      size_t len = (size_t)(q - p);
+      if (stop < 128 && stop != '\\' && stop != '$' &&
+          !(len <= 2 && (stop == '\'' || stop == '"'))) {
+        uint32_t h;
+        const char *id;
+        if (len == 1) {
+          h = (2166136261u ^ c) * 16777619u;
+          id = single_byte_text[c];
+        } else {
+          uint32_t ih = fe_ident_fast_hash(p, len);
+          if (ident_tab) {
+            size_t idx = (size_t)ih & ident_mask;
+            const FeIdentSlot *s = &ident_tab[idx];
+            if (s->text) {
+              if (s->ihash == ih && s->len == (uint32_t)len &&
+                  memcmp(s->text, p, len) == 0) {
+                h = fe_ident_cached_fnv(s->text);
+                id = s->text;
+                goto ident_ready;
+              }
+              const FeIdentSlot *s2 = &ident_tab[(idx + 1) & ident_mask];
+              if (s2->text && s2->ihash == ih && s2->len == (uint32_t)len &&
+                  memcmp(s2->text, p, len) == 0) {
+                h = fe_ident_cached_fnv(s2->text);
+                id = s2->text;
+                goto ident_ready;
+              }
+            }
+          }
+          id = fe_intern_ident_slow(p, len, ih, &h);
+          ident_tab = fe_ident_tab;
+          ident_mask = fe_ident_mask;
+        }
+      ident_ready:
+        /* Only '__*' builtins and '_Pragma' trigger special PP handling without
+         * a user macro; single-underscore identifiers need only the Bloom check. */
+        if (clean && macro_filter &&
+            ((c == '_' && (p[1] == '_' || (len == 7 && memcmp(p, "_Pragma", 7) == 0))) ||
+             lex_macro_filter_hit(macro_filter, filter_words_mask, h)))
+          clean = false;
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_IDENT, h, id, path,
+                      (unsigned)line + 1, (unsigned)(p - line_start) + 1, spaced);
+        p = q; spaced = false; continue;
+      }
+      break;
+    }
+    case LD_SINGLE: {
+      Tok *t; LEX_NEXT_SLOT(t);
+      lex_write_tok(t, T_PUNCT, 0, single_byte_text[c], path,
+                    (unsigned)line + 1, (unsigned)(p - line_start) + 1, spaced);
+      ++p; spaced = false; continue;
+    }
     case LD_NL: {
       unsigned nl_line = (unsigned)line + 1;
-      ++i;
-      if (borrowed) { ++line; line_start = i; }
+      ++p; ++line; line_start = p;
       size_t cur_len = (size_t)(out_cur - dst->data);
       if (cur_len > bol) {
         dst->len = cur_len;
-        cur->i = i; cur->line = line; cur->line_start = line_start;
-        cur->next_line = next_line;
+        cur->i = (size_t)(p - text); cur->line = line;
+        cur->line_start = (size_t)(line_start - text);
+        cur->splice_idx = splice_idx;
         if (line_clean) *line_clean = clean;
         if (end_line_out) *end_line_out = nl_line;
         return true;
@@ -306,8 +559,9 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
     case LD_EOF: {
       size_t cur_len = (size_t)(out_cur - dst->data);
       dst->len = cur_len;
-      cur->i = i; cur->line = line; cur->line_start = line_start;
-      cur->next_line = next_line;
+      cur->i = (size_t)(p - text); cur->line = line;
+      cur->line_start = (size_t)(line_start - text);
+      cur->splice_idx = splice_idx;
       cur->eof = true;
       if (cur_len > bol) {
         if (line_clean) *line_clean = clean;
@@ -316,37 +570,105 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
       }
       return false;
     }
-    case LD_SINGLE: {
-      Tok *t; LEX_NEXT_SLOT(t);
-      lex_write_tok(t, T_PUNCT, 0, single_byte_text[c], path,
-                    (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
-      ++i; spaced = false; continue;
+    case LD_DIGIT: {
+      const char *q = p + 1;
+      while (lex_char_tab[(unsigned char)*q]) ++q;
+      unsigned char stop = (unsigned char)*q;
+      if (stop != '.' && stop != '\'' && stop != '+' && stop != '-' && stop < 128) {
+        size_t len = (size_t)(q - p);
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_NUMBER, 0,
+                      len == 1 ? single_byte_text[c] : fe_spell_save(p, len),
+                      path, (unsigned)line + 1, (unsigned)(p - line_start) + 1, spaced);
+        p = q; spaced = false; continue;
+      }
+      break;
     }
     case LD_EQOP: {
-      unsigned ln = (unsigned)line + 1, col = (unsigned)(i - line_start) + 1;
+      unsigned ln = (unsigned)line + 1, col = (unsigned)(p - line_start) + 1;
       Tok *t; LEX_NEXT_SLOT(t);
       if (p[1] == '=') {
         static const char *const eq2[4] = {"==", "!=", "*=", "^="};
         int idx = c == '=' ? 0 : c == '!' ? 1 : c == '*' ? 2 : 3;
         lex_write_tok(t, T_PUNCT, 0, eq2[idx], path, ln, col, spaced);
-        i += 2; spaced = false; continue;
+        p += 2; spaced = false; continue;
       }
       lex_write_tok(t, T_PUNCT, 0, single_byte_text[c], path, ln, col, spaced);
-      ++i; spaced = false; continue;
+      ++p; spaced = false; continue;
     }
     case LD_BINOP: {
       unsigned char c1 = (unsigned char)p[1];
-      if (c1 != c && c1 != '=' && !(c == '-' && c1 == '>')) {
+      unsigned ln = (unsigned)line + 1, col = (unsigned)(p - line_start) + 1;
+      if (c1 == c) {
+        static const char *const dup2[4] = {"++", "--", "&&", "||"};
+        int idx = c == '+' ? 0 : c == '-' ? 1 : c == '&' ? 2 : 3;
         Tok *t; LEX_NEXT_SLOT(t);
-        lex_write_tok(t, T_PUNCT, 0, single_byte_text[c], path,
-                      (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
-        ++i; spaced = false; continue;
+        lex_write_tok(t, T_PUNCT, 0, dup2[idx], path, ln, col, spaced);
+        p += 2; spaced = false; continue;
+      }
+      if (c1 != '=' && !(c == '-' && c1 == '>')) {
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_PUNCT, 0, single_byte_text[c], path, ln, col, spaced);
+        ++p; spaced = false; continue;
       }
       if (c == '-' && c1 == '>') {
         Tok *t; LEX_NEXT_SLOT(t);
-        lex_write_tok(t, T_PUNCT, 0, "->", path,
-                      (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
-        i += 2; spaced = false; continue;
+        lex_write_tok(t, T_PUNCT, 0, "->", path, ln, col, spaced);
+        p += 2; spaced = false; continue;
+      }
+      break;
+    }
+    case LD_REL: {
+      if (c == '<' && (size_t)(out_cur - dst->data) > bol &&
+          fe_eq(dst->data[bol], "#"))
+        break;
+      unsigned char c1 = (unsigned char)p[1];
+      unsigned ln = (unsigned)line + 1, col = (unsigned)(p - line_start) + 1;
+      if (c1 == '=') {
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_PUNCT, 0, c == '<' ? "<=" : ">=", path, ln, col, spaced);
+        p += 2; spaced = false; continue;
+      }
+      if (c1 == c && p[2] != '=') {
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_PUNCT, 0, c == '<' ? "<<" : ">>", path, ln, col, spaced);
+        p += 2; spaced = false; continue;
+      }
+      if (c1 != c && !(c == '<' && (c1 == ':' || c1 == '%'))) {
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_PUNCT, 0, single_byte_text[c], path, ln, col, spaced);
+        ++p; spaced = false; continue;
+      }
+      break;
+    }
+    case LD_PERCENT:
+      if (p[1] != '=' && p[1] != ':' && p[1] != '>') {
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_PUNCT, 0, single_byte_text['%'], path,
+                      (unsigned)line + 1, (unsigned)(p - line_start) + 1, spaced);
+        ++p; spaced = false; continue;
+      }
+      break;
+    case LD_QUOTE: {
+      if (c == '"' && (size_t)(out_cur - dst->data) > bol &&
+          fe_eq(dst->data[bol], "#"))
+        break;
+      const char *q = p + 1;
+      while (*q && *q != '\n' && (unsigned char)*q != c) {
+        if (*q == '\\') {
+          ++q;
+          if (!*q || *q == '\n') break;
+        }
+        ++q;
+      }
+      if ((unsigned char)*q == c) {
+        ++q;
+        size_t len = (size_t)(q - p);
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, c == '"' ? T_STRING : T_CHARACTER, 0,
+                      fe_spell_save(p, len), path,
+                      (unsigned)line + 1, (unsigned)(p - line_start) + 1, spaced);
+        p = q; spaced = false; continue;
       }
       break;
     }
@@ -355,31 +677,31 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
         if ((size_t)(out_cur - dst->data) == bol) clean = false;
         Tok *t; LEX_NEXT_SLOT(t);
         lex_write_tok(t, T_PUNCT, 0, single_byte_text['#'], path,
-                      (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
-        ++i; spaced = false; continue;
+                      (unsigned)line + 1, (unsigned)(p - line_start) + 1, spaced);
+        ++p; spaced = false; continue;
       }
       break;
     case LD_COLON:
       if (p[1] != ':' && p[1] != '>') {
         Tok *t; LEX_NEXT_SLOT(t);
         lex_write_tok(t, T_PUNCT, 0, single_byte_text[':'], path,
-                      (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
-        ++i; spaced = false; continue;
+                      (unsigned)line + 1, (unsigned)(p - line_start) + 1, spaced);
+        ++p; spaced = false; continue;
       }
       break;
     case LD_DOT:
       if (!(p[1] >= '0' && p[1] <= '9') && p[1] != '.') {
         Tok *t; LEX_NEXT_SLOT(t);
         lex_write_tok(t, T_PUNCT, 0, single_byte_text['.'], path,
-                      (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
-        ++i; spaced = false; continue;
+                      (unsigned)line + 1, (unsigned)(p - line_start) + 1, spaced);
+        ++p; spaced = false; continue;
       }
       break;
     case LD_SLASH:
       if (!keep_comments) {
         if (p[1] == '/') {
           const char *nl = strchr(p + 2, '\n');
-          i = nl ? (size_t)(nl - text) : cur->length;
+          p = nl ? nl : text + cur->length;
           spaced = true; continue;
         }
         if (p[1] == '*') {
@@ -387,187 +709,72 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
           for (;;) {
             const char *st = strchr(cc, '*');
             if (!st)
-              fe_error((SrcLoc){path, (unsigned)line + 1, (unsigned)(i - line_start) + 1},
+              fe_error((SrcLoc){path, (unsigned)line + 1, (unsigned)(p - line_start) + 1},
                        "unterminated block comment");
             if (st[1] == '/') { cc = st + 2; break; }
             cc = st + 1;
           }
-          if (borrowed) {
-            const char *from = p + 2, *nl;
-            while ((nl = memchr(from, '\n', (size_t)(cc - from))) != NULL) {
-              ++line; from = nl + 1; line_start = (size_t)(from - text);
-            }
+          const char *from = p + 2, *nl;
+          while ((nl = memchr(from, '\n', (size_t)(cc - from))) != NULL) {
+            ++line; from = nl + 1; line_start = from;
           }
-          i = (size_t)(cc - text); spaced = true; continue;
+          lex_advance_splices_before(cur, text, cc, sentinel, &line, &line_start,
+                                     &splice_idx, &next_splice);
+          p = cc; spaced = true; continue;
         }
       }
       break;
-    case LD_DIGIT: {
-      q = p + 1;
-      while (lex_char_tab[(unsigned char)*q]) ++q;
-      unsigned char stop = (unsigned char)*q;
-      if (stop != '.' && stop != '\'' && stop != '+' && stop != '-' && stop < 128) {
-        size_t len = (size_t)(q - p);
-        Tok *t; LEX_NEXT_SLOT(t);
-        lex_write_tok(t, T_NUMBER, 0,
-                      len == 1 ? single_byte_text[c] : fe_spell_save(p, len),
-                      path, (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
-        i += len; spaced = false; continue;
-      }
-      break;
-    }
-    case LD_IDENT: {
-      uint32_t h = (2166136261u ^ c) * 16777619u;
-      q = p + 1;
-      unsigned char ch;
-      while (lex_char_tab[(ch = (unsigned char)*q)]) {
-        h = (h ^ ch) * 16777619u;
-        ++q;
-      }
-      unsigned char stop = ch;
-      size_t len = (size_t)(q - p);
-      if (stop < 128 && stop != '\\' && stop != '$' &&
-          !(len <= 2 && (stop == '\'' || stop == '"'))) {
-        /* Only '__*' builtins and '_Pragma' trigger special PP handling without
-         * a user macro; single-underscore identifiers need only the Bloom check. */
-        if (clean && macro_filter &&
-            ((c == '_' && (p[1] == '_' || (len == 7 && memcmp(p, "_Pragma", 7) == 0))) ||
-             lex_macro_filter_hit(macro_filter, filter_words_mask, h)))
-          clean = false;
-        Tok *t; LEX_NEXT_SLOT(t);
-        lex_write_tok(t, T_IDENT, h,
-                      len == 1 ? single_byte_text[c] : fe_intern_ident(p, len, h),
-                      path, (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
-        i += len; spaced = false; continue;
-      }
-      break;
-    }
     default: break;
     }
-    /* Sync local cursor back before slow-path air_lex_scan / contextual_header. */
     dst->len = (size_t)(out_cur - dst->data);
-    SrcLoc loc = {path, (unsigned)line + 1, (unsigned)(i - line_start) + 1};
-    ExtIdCtx extctx = {loc, cur->assembler_cpp};
-    AirLexConfig cfg = {.dialect = AIR_LEX_DIALECT_C23,
-                        .dollar_ident = !cur->assembler_cpp,
-                        .ext_id = ext_idunit_cb,
-                        .ext_ctx = &extctx};
-    AirLexToken tk;
-    air_lex_scan(p, &cfg, &tk);
-    if (tk.kind == AIR_LEX_SPACE) { i += tk.len; spaced = true; continue; }
-    if (tk.kind == AIR_LEX_NEWLINE) {
-      unsigned nl_line = (unsigned)line + 1;
-      ++i;
-      if (borrowed) { ++line; line_start = i; }
-      if (dst->len > bol) {
-        cur->i = i; cur->line = line; cur->line_start = line_start;
-        cur->next_line = next_line;
-        if (line_clean) *line_clean = clean;
-        if (end_line_out) *end_line_out = nl_line;
-        return true;
-      }
-      spaced = false;
-      continue;
+    int done = lex_slow_token(cur, dst, bol, macro_filter, filter_words_mask,
+                              &p, &line, &line_start, &splice_idx, &next_splice,
+                              sentinel, &spaced, &clean, end_line_out);
+    out_cur = dst->data + dst->len;
+    out_end = dst->data + dst->cap;
+    ident_tab = fe_ident_tab;
+    ident_mask = fe_ident_mask;
+    if (done) {
+      cur->i = (size_t)(p - text);
+      cur->line = line;
+      cur->line_start = (size_t)(line_start - text);
+      cur->splice_idx = splice_idx;
+      if (line_clean) *line_clean = clean;
+      return true;
     }
-    if (tk.kind == AIR_LEX_COMMENT) {
-      if (tk.flags & AIR_LEX_F_UNTERMINATED) fe_error(loc, "unterminated block comment");
-      if (keep_comments) {
-        clean = false;
-        fe_push(dst, (Tok){.kind = T_COMMENT, .text = fe_spell_save(p, tk.len),
-                           .loc = loc, .spaced = spaced});
-        out_cur = dst->data + dst->len; out_end = dst->data + dst->cap;
-      }
-      if (borrowed && p[1] == '*') {
-        const char *end = p + tk.len, *from = p, *nl;
-        while ((nl = memchr(from, '\n', (size_t)(end - from))) != NULL) {
-          ++line; from = nl + 1; line_start = (size_t)(from - text);
-        }
-      }
-      i += tk.len; spaced = !keep_comments; continue;
-    }
-    if ((c == '<' || c == '"') && contextual_header(dst, bol)) {
-      unsigned char closer = c == '<' ? '>' : '"';
-      for (q = p + 1; *q && *q != '\n' && *q != closer; ++q) {}
-      if (*q == closer && q != p + 1) {
-        size_t len = (size_t)(q + 1 - p);
-        fe_push(dst, (Tok){.kind = T_HEADER, .text = fe_spell_save(p, len),
-                           .loc = loc, .spaced = spaced});
-        out_cur = dst->data + dst->len; out_end = dst->data + dst->cap;
-        i += len; spaced = false; continue;
-      }
-    }
-    TokenKind kind;
-    bool extended = false;
-    size_t n = 0;
-    q = p + tk.len;
-    switch (tk.kind) {
-    case AIR_LEX_IDENT:
-      kind = T_IDENT;
-      extended = (tk.flags & AIR_LEX_F_EXTENDED_IDENT) != 0;
-      break;
-    case AIR_LEX_NUMBER: kind = T_NUMBER; break;
-    case AIR_LEX_STRING: kind = T_STRING; break;
-    case AIR_LEX_CHARACTER: kind = T_CHARACTER; break;
-    case AIR_LEX_PUNCT: kind = T_PUNCT; break;
-    case AIR_LEX_OTHER:
-      kind = T_PUNCT;
-      { uint32_t u; n = decode(p, &u); if (!n) fe_error(loc, "invalid UTF-8 sequence"); q = p + n; }
-      break;
-    default: kind = T_PUNCT; break;
-    }
-    size_t len = (size_t)(q - p);
-    Tok *t = fe_append_token(dst);
-    out_cur = dst->data + dst->len; out_end = dst->data + dst->cap;
-    *t = (Tok){.kind = (uint8_t)kind, .loc = loc, .spaced = spaced};
-    if (extended) validate_name(t, p, len);
-    if (!t->text) {
-      if (len == 1 && c < 128) t->text = single_byte_text[c];
-      else if (kind == T_IDENT) {
-        uint32_t h = 2166136261u;
-        for (size_t k = 0; k < len; ++k) h = (h ^ (unsigned char)p[k]) * 16777619u;
-        t->hash = h;
-        t->text = fe_intern_ident(p, len, h);
-      } else t->text = fe_spell_save(p, len);
-    }
-    if (kind == T_IDENT) {
-      if (!t->hash) t->hash = fe_name_hash(t->text);
-      if (clean && macro_filter &&
-          ((t->text[0] == '_' && (t->text[1] == '_' || strcmp(t->text, "_Pragma") == 0)) ||
-           lex_macro_filter_hit(macro_filter, filter_words_mask, t->hash)))
-        clean = false;
-    } else if (kind == T_PUNCT && clean) {
-      if ((dst->len == bol + 1 && fe_eq(*t, "#")) ||
-          t->text[0] == '\'' || t->text[0] == '"')
-        clean = false;
-    }
-    i += len; spaced = false;
   }
 #undef LEX_NEXT_SLOT
 }
 
-static inline size_t skip_inactive_comment(const FeLexCursor *cur, size_t i,
-                                           size_t *line, size_t *line_start) {
-  const char *text = cur->text, *start = text + i + 2;
-  if (text[i + 1] == '/') {
+static inline const char *skip_inactive_comment(const FeLexCursor *cur,
+                                                const char *p,
+                                                const char *sentinel,
+                                                size_t *line,
+                                                const char **line_start,
+                                                size_t *splice_idx,
+                                                const char **next_splice) {
+  const char *text = cur->text, *start = p + 2;
+  if (p[1] == '/') {
     const char *nl = strchr(start, '\n');
-    return nl ? (size_t)(nl - text) : cur->length;
+    return nl ? nl : text + cur->length;
   }
   const char *end = start;
   for (;;) {
     const char *star = strchr(end, '*');
     if (!star)
-      fe_error((SrcLoc){cur->path, (unsigned)*line + 1, (unsigned)(i - *line_start) + 1},
+      fe_error((SrcLoc){cur->path, (unsigned)*line + 1,
+                        (unsigned)(p - *line_start) + 1},
                "unterminated block comment");
     if (star[1] == '/') { end = star + 2; break; }
     end = star + 1;
   }
-  if (cur->borrowed) {
-    const char *nl;
-    while ((nl = memchr(start, '\n', (size_t)(end - start))) != NULL) {
-      ++*line; start = nl + 1; *line_start = (size_t)(start - text);
-    }
+  const char *nl;
+  while ((nl = memchr(start, '\n', (size_t)(end - start))) != NULL) {
+    ++*line; start = nl + 1; *line_start = start;
   }
-  return (size_t)(end - text);
+  lex_advance_splices_before(cur, text, end, sentinel, line, line_start,
+                             splice_idx, next_splice);
+  return end;
 }
 
 /* Skip non-directive lines inside inactive #if/#ifdef branches without
@@ -577,34 +784,41 @@ static inline size_t skip_inactive_comment(const FeLexCursor *cur, size_t i,
 bool fe_lex_skip_inactive_line(FeLexCursor *cur, Tokens *dst, unsigned *end_line_out) {
   if (cur->eof) return false;
   const char *text = cur->text;
-  const bool borrowed = cur->borrowed;
-  size_t i = cur->i, line = cur->line, line_start = cur->line_start;
-  size_t next_line = cur->next_line;
+  const char *sentinel = text + cur->length + 1;
+  const char *p = text + cur->i;
+  size_t line = cur->line;
+  const char *line_start = text + cur->line_start;
+  size_t splice_idx = cur->splice_idx;
+  const char *next_splice = (splice_idx < cur->splice_count)
+                                ? text + cur->splice_off[splice_idx]
+                                : sentinel;
   for (;;) {
     /* Advance past leading spaces, tabs, blank lines, and comments at BOL. */
     bool bol_comment_hit = false;
     for (;;) {
-      if (!borrowed) {
-        while (next_line <= i) {
-          ++line; line_start = next_line;
-          next_line = line + 1 < cur->line_count ? cur->line_off[line + 1] : SIZE_MAX;
-        }
+      while (p >= next_splice) {
+        ++line; line_start = next_splice;
+        ++splice_idx;
+        next_splice = (splice_idx < cur->splice_count)
+                          ? text + cur->splice_off[splice_idx]
+                          : sentinel;
       }
-      unsigned char c = (unsigned char)text[i];
-      if (c == ' ' || c == '\t' || c == '\v' || c == '\f') { ++i; continue; }
+      unsigned char c = (unsigned char)*p;
+      if (c == ' ' || c == '\t' || c == '\v' || c == '\f') { ++p; continue; }
       if (c == '\n') {
-        ++i;
-        if (borrowed) { ++line; line_start = i; }
+        ++p; ++line; line_start = p;
         bol_comment_hit = false;
         continue;
       }
       if (c == 0) {
-        cur->i = i; cur->line = line; cur->line_start = line_start;
-        cur->next_line = next_line; cur->eof = true;
+        cur->i = (size_t)(p - text); cur->line = line;
+        cur->line_start = (size_t)(line_start - text);
+        cur->splice_idx = splice_idx; cur->eof = true;
         return false;
       }
-      if (c == '/' && (text[i + 1] == '/' || text[i + 1] == '*')) {
-        i = skip_inactive_comment(cur, i, &line, &line_start);
+      if (c == '/' && (p[1] == '/' || p[1] == '*')) {
+        p = skip_inactive_comment(cur, p, sentinel, &line, &line_start,
+                                  &splice_idx, &next_splice);
         bol_comment_hit = true;
         continue;
       }
@@ -612,9 +826,10 @@ bool fe_lex_skip_inactive_line(FeLexCursor *cur, Tokens *dst, unsigned *end_line
        * unless -C keep_comments) may be a conditional directive; delegate to
        * fe_lex_next_line so pp.c sees the exact directive tokens. */
       if ((!bol_comment_hit || !cur->keep_comments) &&
-          (c == '#' || (c == '%' && text[i + 1] == ':'))) {
-        cur->i = i; cur->line = line; cur->line_start = line_start;
-        cur->next_line = next_line;
+          (c == '#' || (c == '%' && p[1] == ':'))) {
+        cur->i = (size_t)(p - text); cur->line = line;
+        cur->line_start = (size_t)(line_start - text);
+        cur->splice_idx = splice_idx;
         return fe_lex_next_line(cur, dst, NULL, 0, NULL, end_line_out);
       }
       break;
@@ -622,32 +837,42 @@ bool fe_lex_skip_inactive_line(FeLexCursor *cur, Tokens *dst, unsigned *end_line
     /* Non-directive line in an inactive branch: skip to newline while
      * respecting block comments and string/character literals. */
     for (;;) {
-      unsigned char c = (unsigned char)text[i];
+      unsigned char c = (unsigned char)*p;
       if (c == '\n') {
-        ++i;
-        if (borrowed) { ++line; line_start = i; }
+        lex_advance_splices_before(cur, text, p, sentinel, &line, &line_start,
+                                   &splice_idx, &next_splice);
+        while (p >= next_splice) {
+          ++line; line_start = next_splice;
+          ++splice_idx;
+          next_splice = (splice_idx < cur->splice_count)
+                            ? text + cur->splice_off[splice_idx]
+                            : sentinel;
+        }
+        ++p; ++line; line_start = p;
         break;
       }
       if (c == 0) {
-        cur->i = i; cur->line = line; cur->line_start = line_start;
-        cur->next_line = next_line; cur->eof = true;
+        cur->i = (size_t)(p - text); cur->line = line;
+        cur->line_start = (size_t)(line_start - text);
+        cur->splice_idx = splice_idx; cur->eof = true;
         return false;
       }
-      if (c == '/' && (text[i + 1] == '/' || text[i + 1] == '*')) {
-        i = skip_inactive_comment(cur, i, &line, &line_start);
+      if (c == '/' && (p[1] == '/' || p[1] == '*')) {
+        p = skip_inactive_comment(cur, p, sentinel, &line, &line_start,
+                                  &splice_idx, &next_splice);
         continue;
       }
       if (c == '"' || c == '\'') {
         unsigned char q = c;
-        ++i;
-        while (text[i] && text[i] != '\n') {
-          if (text[i] == '\\' && text[i + 1] && text[i + 1] != '\n') { i += 2; continue; }
-          if ((unsigned char)text[i] == q) { ++i; break; }
-          ++i;
+        ++p;
+        while (*p && *p != '\n') {
+          if (*p == '\\' && p[1] && p[1] != '\n') { p += 2; continue; }
+          if ((unsigned char)*p == q) { ++p; break; }
+          ++p;
         }
         continue;
       }
-      ++i;
+      ++p;
     }
   }
 }

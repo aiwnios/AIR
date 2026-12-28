@@ -57,6 +57,7 @@ typedef struct AirToken {
   /* Only UCN identifiers need a second string. If set, text is the
      semantic UTF-8 name followed by NUL, the original spelling, and NUL. */
   uint8_t has_spelling : 1;
+  uint8_t unused_flags : 4;
   uint32_t hash; /* precomputed FNV-1a spelling hash for identifiers, else 0 */
   const char *text;
   AirSourceLoc loc;

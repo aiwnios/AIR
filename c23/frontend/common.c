@@ -3,6 +3,10 @@
 #endif
 #include "fe.h"
 #include <errno.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -78,46 +82,26 @@ char *fe_spell_alloc_slow(size_t bytes) {
   return c->data;
 }
 
-FeIdentEntry **fe_ident_tab;
+FeIdentSlot *fe_ident_tab;
 size_t fe_ident_mask;
 static size_t fe_ident_cap;
 static size_t fe_ident_len;
 
-static FeIdentEntry *fe_ident_alloc(const char *text, size_t bytes, uint32_t hash) {
-  /* Pad to 4-byte alignment so uint32_t hash/len reads stay naturally aligned. */
-  uintptr_t cur = (uintptr_t)fe_spell_cur;
-  size_t pad = (4u - (cur & 3u)) & 3u;
-  size_t need = sizeof(FeIdentEntry) + bytes + 1u;
-  char *raw;
-  if (fe_spell_cur && (size_t)(fe_spell_end - fe_spell_cur) >= pad + need) {
-    raw = fe_spell_cur + pad;
-    fe_spell_cur = raw + need;
-  } else {
-    raw = fe_spell_alloc_slow(need);
-  }
-  FeIdentEntry *e = (FeIdentEntry *)raw;
-  e->hash = hash;
-  e->len = (uint32_t)bytes;
-  memcpy(e->text, text, bytes);
-  e->text[bytes] = 0;
-  return e;
-}
-
 static void fe_intern_grow(void) {
-  /* Start at 2048 slots (16 KiB, L1-resident) so small single-TU builds avoid
-   * faulting 128 KiB on startup; large TUs like sqlite3.c double quickly. */
+  /* Start at 2048 slots so small single-TU builds keep the table compact;
+   * large TUs like sqlite3.c double quickly. */
   size_t ncap = fe_ident_cap ? fe_ident_cap * 2 : 2048;
-  if (ncap > SIZE_MAX / sizeof(FeIdentEntry *))
+  if (ncap > SIZE_MAX / sizeof(FeIdentSlot))
     fe_error((SrcLoc){0}, "identifier table overflow");
-  FeIdentEntry **ntab = calloc(ncap, sizeof(FeIdentEntry *));
+  FeIdentSlot *ntab = calloc(ncap, sizeof(FeIdentSlot));
   if (!ntab) fe_error((SrcLoc){0}, "out of memory");
   size_t mask = ncap - 1;
   for (size_t i = 0; i < fe_ident_cap; ++i) {
-    FeIdentEntry *e = fe_ident_tab[i];
-    if (!e) continue;
-    size_t idx = (size_t)e->hash & mask;
-    while (ntab[idx]) idx = (idx + 1) & mask;
-    ntab[idx] = e;
+    FeIdentSlot s = fe_ident_tab[i];
+    if (!s.text) continue;
+    size_t idx = (size_t)s.ihash & mask;
+    while (ntab[idx].text) idx = (idx + 1) & mask;
+    ntab[idx] = s;
   }
   free(fe_ident_tab);
   fe_ident_tab = ntab;
@@ -125,22 +109,37 @@ static void fe_intern_grow(void) {
   fe_ident_mask = mask;
 }
 
-const char *fe_intern_ident_slow(const char *text, size_t bytes, uint32_t hash) {
+const char *fe_intern_ident_slow(const char *text, size_t bytes, uint32_t ihash,
+                                 uint32_t *fnv_out) {
   if (!fe_ident_tab || fe_ident_len * 10 >= fe_ident_cap * 6)
     fe_intern_grow();
   size_t mask = fe_ident_mask;
-  size_t idx = (size_t)hash & mask;
+  size_t idx = (size_t)ihash & mask;
   for (;;) {
-    FeIdentEntry *e = fe_ident_tab[idx];
-    if (!e) {
-      e = fe_ident_alloc(text, bytes, hash);
-      fe_ident_tab[idx] = e;
+    FeIdentSlot *s = &fe_ident_tab[idx];
+    if (!s->text) {
+      uint32_t fnv = 2166136261u;
+      for (size_t k = 0; k < bytes; ++k)
+        fnv = (fnv ^ (unsigned char)text[k]) * 16777619u;
+      /* Prefix the interned spelling with its 4-byte cached FNV-1a hash so
+       * FeIdentSlot stays 16 bytes and hits read fnv from the same line. */
+      char *raw = fe_spell_alloc(sizeof(uint32_t) + bytes + 1u);
+      memcpy(raw, &fnv, sizeof(uint32_t));
+      char *saved = raw + sizeof(uint32_t);
+      memcpy(saved, text, bytes);
+      saved[bytes] = 0;
+      s->text = saved;
+      s->ihash = ihash;
+      s->len = (uint32_t)bytes;
       fe_ident_len++;
-      return e->text;
+      *fnv_out = fnv;
+      return saved;
     }
-    if (e->hash == hash && e->len == (uint32_t)bytes &&
-        memcmp(e->text, text, bytes) == 0)
-      return e->text;
+    if (s->ihash == ihash && s->len == (uint32_t)bytes &&
+        memcmp(s->text, text, bytes) == 0) {
+      *fnv_out = fe_ident_cached_fnv(s->text);
+      return s->text;
+    }
     idx = (idx + 1) & mask;
   }
 }
@@ -150,7 +149,43 @@ static size_t grow(size_t cap) {
   return cap ? cap*2 : 16;
 }
 
+char *fe_read_fd(int fd, const char *filename, int64_t size_hint) {
+#if !defined(_WIN32)
+  size_t used = 0, cap = 4096;
+  if (size_hint >= 0 && (uintmax_t)size_hint <= SIZE_MAX - 2)
+    cap = (size_t)size_hint + 2;
+  char *p = malloc(cap);
+  if (!p) { close(fd); fe_error((SrcLoc){0}, "out of memory"); }
+  for (;;) {
+    if (cap - used <= 1) { cap = grow(cap); p = resize(p, cap, 1); }
+    ssize_t n = read(fd, p + used, cap - used - 1);
+    if (n > 0) { used += (size_t)n; continue; }
+    if (n == 0) break;
+    if (errno == EINTR) continue;
+    close(fd); free(p);
+    fe_error((SrcLoc){filename, 1, 1}, "read failed");
+  }
+  if (close(fd)) { free(p); fe_error((SrcLoc){filename, 1, 1}, "close failed"); }
+  p[used] = 0;
+  if (memchr(p, 0, used)) fe_error((SrcLoc){filename, 1, 1}, "NUL byte in C source");
+  return p;
+#else
+  (void)fd; (void)size_hint;
+  return fe_read(filename);
+#endif
+}
+
 char *fe_read(const char *filename) {
+#if !defined(_WIN32)
+  if (strcmp(filename, "-") != 0) {
+    int fd = open(filename, O_RDONLY);
+    if (fd < 0) fe_error((SrcLoc){filename, 1, 1}, "%s", strerror(errno));
+    struct stat st;
+    int64_t sz = (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0)
+                     ? (int64_t)st.st_size : -1;
+    return fe_read_fd(fd, filename, sz);
+  }
+#endif
   FILE *in = !strcmp(filename,"-") ? stdin : fopen(filename,"rb");
   if (!in) fe_error((SrcLoc){filename,1,1},"%s",strerror(errno));
   size_t used=0, cap=4096;

@@ -12,6 +12,14 @@
 #include "atomic_builtin.h"
 #include "x64_builtin.h"
 #include <ctype.h>
+#include <errno.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#if !defined(__wasi__)
+#include <dirent.h>
+#endif
+#endif
 #include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -61,10 +69,59 @@ struct Macro {
   int *ops; /* Parallel to body, with nonnegative parameter ordinals. */
   SrcLoc definition;
 };
+typedef struct {
+  uint64_t dev, ino;
+  const char *fallback; /* non-NULL iff !valid */
+  bool valid;
+} FileKey;
 typedef struct Guard {
-  const char *key, *name;
+  FileKey key;
+  const char *name;
   struct Guard *next;
 } Guard;
+typedef struct {
+  FileKey *keys;
+  uint8_t *used;
+  size_t cap, len;
+} FileKeySet;
+typedef struct {
+  const char **keys;
+  uint32_t *hashes;
+  size_t cap, len;
+} StrHashSet;
+typedef struct {
+  char *origin;
+  char *name;
+  uint32_t hash;
+  int skip;
+  bool angle, next, found;
+  const char *path;
+  FileKey key;
+  int found_idir;
+} IncludeCacheEntry;
+typedef struct {
+  IncludeCacheEntry *slots;
+  size_t cap, len;
+} IncludeCache;
+#if !defined(_WIN32) && !defined(__wasi__)
+typedef struct {
+  uint32_t hash;
+  uint32_t off; /* offset + 1 into DirEntry.slab; 0 = empty */
+} DirNameSlot;
+typedef struct {
+  char *path;
+  size_t path_len;
+  uint32_t hash;
+  uint8_t state; /* 0 = empty, 1 = listed, 2 = missing (ENOENT/ENOTDIR), 3 = unlisted */
+  char *slab;
+  DirNameSlot *names;
+  size_t names_cap;
+} DirEntry;
+typedef struct {
+  DirEntry *entries;
+  size_t cap, len;
+} DirCache;
+#endif
 typedef struct SavedMacro {
   const char *name;
   Macro *definition;
@@ -80,8 +137,7 @@ typedef struct X64OptionEntry {
   unsigned char isa;
   struct X64OptionEntry *next;
 } X64OptionEntry;
-#define NBUCKET 8191
-enum { MACRO_FILTER_WORDS = 1024 };
+enum { GUARD_BUCKETS = 512, MACRO_FILTER_WORDS = 1024 };
 typedef struct {
   TokenPool *pool;
   TokenBlock *free_blocks;
@@ -93,13 +149,20 @@ typedef struct {
   Macro **macros;
   size_t macro_cap, macro_len;
   uint32_t macro_filter[MACRO_FILTER_WORDS];
-  Guard *guards[NBUCKET];
+  Guard *guards[GUARD_BUCKETS];
   FeOptions *opt;
-  Strs once, poisoned;
+  FileKeySet once;
+  StrHashSet dep_set;
+  IncludeCache inc_cache;
+#if !defined(_WIN32) && !defined(__wasi__)
+  DirCache dir_cache;
+#endif
+  Strs poisoned;
   SavedMacro *saved;
   PackEntry *packs;
   X64OptionEntry *x64_options;
-  const char *active_key;
+  FileKey active_key;
+  bool has_active_key;
   const char *physical_path, *timestamp;
   Macro *timestamp_macro, *date_macro, *time_macro;
   const char *date_text, *time_text;
@@ -161,8 +224,109 @@ static Tok synth(Tok source, TokenKind k, const char *s) {
   source.has_spelling = false;
   return source;
 }
-static unsigned hashname(const char *s) {
-  return fe_name_hash(s) % NBUCKET;
+static inline uint32_t bytes_hash(const char *s, size_t n) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < n; ++i)
+    h = (h ^ (unsigned char)s[i]) * 16777619u;
+  return h;
+}
+static inline uint32_t file_key_hash(FileKey k) {
+  if (!k.valid) return fe_name_hash(k.fallback);
+  uint64_t x = k.dev ^ (k.ino * UINT64_C(0x9e3779b97f4a7c15));
+  x ^= x >> 33;
+  x *= UINT64_C(0xff51afd7ed558ccd);
+  return (uint32_t)(x ^ (x >> 33));
+}
+static inline bool file_key_eq(FileKey a, FileKey b) {
+  if (a.valid != b.valid) return false;
+  return a.valid ? (a.dev == b.dev && a.ino == b.ino)
+                 : !strcmp(a.fallback, b.fallback);
+}
+static inline FileKey file_key_from_stat(const struct stat *st) {
+  return (FileKey){(uint64_t)st->st_dev, (uint64_t)st->st_ino, NULL, true};
+}
+static FileKey file_key_from_path(const char *path) {
+  struct stat st;
+  if (!stat(path, &st))
+    return file_key_from_stat(&st);
+  return (FileKey){0, 0, path, false};
+}
+static bool once_has(const PP *p, FileKey k) {
+  if (!p->once.cap) return false;
+  size_t mask = p->once.cap - 1;
+  size_t i = (size_t)file_key_hash(k) & mask;
+  while (p->once.used[i]) {
+    if (file_key_eq(p->once.keys[i], k)) return true;
+    i = (i + 1) & mask;
+  }
+  return false;
+}
+static void once_add(PP *p, FileKey k) {
+  if (p->once.len * 10 >= p->once.cap * 6) {
+    size_t ncap = p->once.cap ? p->once.cap * 2 : 64;
+    FileKey *nk = malloc(ncap * sizeof *nk);
+    uint8_t *nu = calloc(ncap, 1);
+    if (!nk || !nu) fe_error((SrcLoc){0}, "out of memory");
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < p->once.cap; ++i) {
+      if (!p->once.used[i]) continue;
+      size_t j = (size_t)file_key_hash(p->once.keys[i]) & mask;
+      while (nu[j]) j = (j + 1) & mask;
+      nk[j] = p->once.keys[i];
+      nu[j] = 1;
+    }
+    free(p->once.keys);
+    free(p->once.used);
+    p->once.keys = nk;
+    p->once.used = nu;
+    p->once.cap = ncap;
+  }
+  size_t mask = p->once.cap - 1;
+  size_t i = (size_t)file_key_hash(k) & mask;
+  while (p->once.used[i]) {
+    if (file_key_eq(p->once.keys[i], k)) return;
+    i = (i + 1) & mask;
+  }
+  p->once.keys[i] = k;
+  p->once.used[i] = 1;
+  p->once.len++;
+}
+static bool strset_add(StrHashSet *s, const char *str) {
+  uint32_t h = fe_name_hash(str);
+  if (s->len * 10 >= s->cap * 6) {
+    size_t ncap = s->cap ? s->cap * 2 : 128;
+    const char **nk = calloc(ncap, sizeof *nk);
+    uint32_t *nh = malloc(ncap * sizeof *nh);
+    if (!nk || !nh) fe_error((SrcLoc){0}, "out of memory");
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < s->cap; ++i) {
+      if (!s->keys[i]) continue;
+      size_t j = (size_t)s->hashes[i] & mask;
+      while (nk[j]) j = (j + 1) & mask;
+      nk[j] = s->keys[i];
+      nh[j] = s->hashes[i];
+    }
+    free(s->keys);
+    free(s->hashes);
+    s->keys = nk;
+    s->hashes = nh;
+    s->cap = ncap;
+  }
+  size_t mask = s->cap - 1;
+  size_t i = (size_t)h & mask;
+  while (s->keys[i]) {
+    if (s->hashes[i] == h && (s->keys[i] == str || !strcmp(s->keys[i], str)))
+      return false;
+    i = (i + 1) & mask;
+  }
+  s->keys[i] = str;
+  s->hashes[i] = h;
+  s->len++;
+  return true;
+}
+static void dep_add(PP *p, const char *path) {
+  if (strset_add(&p->dep_set, path))
+    fe_strpush(&p->opt->dependencies, path);
 }
 static void grow_macros(PP *p) {
   size_t ncap = p->macro_cap ? p->macro_cap * 2 : 1024;
@@ -832,8 +996,8 @@ static void pragma(PP *p, Tok *v, size_t n, SrcLoc loc) {
   if (!n)
     return;
   if (fe_eq(v[0], "once")) {
-    if (p->active_key && !contains(&p->once, p->active_key))
-      fe_strpush(&p->once, p->active_key);
+    if (p->has_active_key)
+      once_add(p, p->active_key);
     return;
   }
   if (n >= 2 && fe_eq(v[0], "GCC") && fe_eq(v[1], "poison")) {
@@ -1812,72 +1976,382 @@ static bool file_exists(const char *s) {
   struct stat st;
   return !stat(s, &st) && S_ISREG(st.st_mode);
 }
+#if !defined(_WIN32) && !defined(__wasi__)
+static DirEntry *dir_cache_get(PP *p, const char *dir, size_t len) {
+  uint32_t h = bytes_hash(dir, len);
+  if (p->dir_cache.len * 10 >= p->dir_cache.cap * 6) {
+    size_t ncap = p->dir_cache.cap ? p->dir_cache.cap * 2 : 32;
+    DirEntry *ne = calloc(ncap, sizeof *ne);
+    if (!ne) fe_error((SrcLoc){0}, "out of memory");
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < p->dir_cache.cap; ++i) {
+      if (!p->dir_cache.entries[i].state) continue;
+      size_t j = (size_t)p->dir_cache.entries[i].hash & mask;
+      while (ne[j].state) j = (j + 1) & mask;
+      ne[j] = p->dir_cache.entries[i];
+    }
+    free(p->dir_cache.entries);
+    p->dir_cache.entries = ne;
+    p->dir_cache.cap = ncap;
+  }
+  size_t mask = p->dir_cache.cap - 1;
+  size_t i = (size_t)h & mask;
+  while (p->dir_cache.entries[i].state) {
+    DirEntry *e = &p->dir_cache.entries[i];
+    if (e->hash == h && e->path_len == len && !memcmp(e->path, dir, len))
+      return e;
+    i = (i + 1) & mask;
+  }
+  DirEntry *e = &p->dir_cache.entries[i];
+  e->path = fe_copy(dir, len);
+  e->path_len = len;
+  e->hash = h;
+  p->dir_cache.len++;
+  DIR *d = opendir(e->path);
+  if (!d) {
+    e->state = (errno == ENOENT || errno == ENOTDIR) ? 2 : 3;
+    return e;
+  }
+  e->state = 1;
+  size_t slab_used = 0, slab_cap = 0;
+  char *slab = NULL;
+  size_t cnt = 0, offs_cap = 0;
+  uint32_t *offs = NULL, *hashes = NULL;
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    const char *nm = ent->d_name;
+    if (nm[0] == '.' && (!nm[1] || (nm[1] == '.' && !nm[2])))
+      continue;
+    size_t nlen = strlen(nm);
+    if (slab_used + nlen + 1 > slab_cap) {
+      size_t ncap = slab_cap ? slab_cap * 2 : 1024;
+      while (ncap < slab_used + nlen + 1) ncap *= 2;
+      char *ns = realloc(slab, ncap);
+      if (!ns) { closedir(d); fe_error((SrcLoc){0}, "out of memory"); }
+      slab = ns;
+      slab_cap = ncap;
+    }
+    if (cnt == offs_cap) {
+      size_t ncap = offs_cap ? offs_cap * 2 : 64;
+      uint32_t *no = realloc(offs, ncap * sizeof *no);
+      uint32_t *nh = realloc(hashes, ncap * sizeof *nh);
+      if (!no || !nh) { closedir(d); fe_error((SrcLoc){0}, "out of memory"); }
+      offs = no;
+      hashes = nh;
+      offs_cap = ncap;
+    }
+    offs[cnt] = (uint32_t)slab_used;
+    hashes[cnt] = bytes_hash(nm, nlen);
+    memcpy(slab + slab_used, nm, nlen + 1);
+    slab_used += nlen + 1;
+    cnt++;
+  }
+  closedir(d);
+  if (cnt) {
+    size_t ncap = 16;
+    while (ncap < cnt * 2) ncap *= 2;
+    DirNameSlot *slots = calloc(ncap, sizeof *slots);
+    if (!slots) fe_error((SrcLoc){0}, "out of memory");
+    size_t smask = ncap - 1;
+    for (size_t k = 0; k < cnt; ++k) {
+      size_t j = (size_t)hashes[k] & smask;
+      while (slots[j].off) j = (j + 1) & smask;
+      slots[j].hash = hashes[k];
+      slots[j].off = offs[k] + 1;
+    }
+    e->slab = slab;
+    e->names = slots;
+    e->names_cap = ncap;
+  } else {
+    free(slab);
+  }
+  free(offs);
+  free(hashes);
+  return e;
+}
+static bool dir_entry_has(const DirEntry *e, const char *seg, size_t len) {
+  if (!e->names_cap) return false;
+  uint32_t h = bytes_hash(seg, len);
+  size_t mask = e->names_cap - 1;
+  size_t i = (size_t)h & mask;
+  while (e->names[i].off) {
+    if (e->names[i].hash == h) {
+      const char *nm = e->slab + (e->names[i].off - 1);
+      if (!memcmp(nm, seg, len) && nm[len] == 0)
+        return true;
+    }
+    i = (i + 1) & mask;
+  }
+  return false;
+}
+static bool dir_cache_may_exist(PP *p, const char *dir, size_t dir_len,
+                                const char *name) {
+  if (!name[0] || name[0] == '/') return true;
+  if (!dir || !dir_len) { dir = "."; dir_len = 1; }
+  while (dir_len > 1 && dir[dir_len - 1] == '/') --dir_len;
+  char cur_stack[512];
+  char *cur_heap = NULL;
+  const char *cur = dir;
+  size_t cur_len = dir_len;
+  const char *seg = name;
+  for (;;) {
+    const char *sl = strchr(seg, '/');
+    size_t slen = sl ? (size_t)(sl - seg) : strlen(seg);
+    if (!slen || (seg[0] == '.' && (slen == 1 || (slen == 2 && seg[1] == '.')))) {
+      free(cur_heap);
+      return true;
+    }
+    DirEntry *de = dir_cache_get(p, cur, cur_len);
+    if (de->state == 2) { free(cur_heap); return false; }
+    if (de->state == 3) { free(cur_heap); return true; }
+    if (!dir_entry_has(de, seg, slen)) { free(cur_heap); return false; }
+    if (!sl) { free(cur_heap); return true; }
+    bool need_slash = !(cur_len == 1 && cur[0] == '/');
+    size_t next_len = cur_len + (need_slash ? 1 : 0) + slen;
+    char *dst;
+    if (next_len + 1 <= sizeof cur_stack) {
+      dst = cur_stack;
+      if (cur != cur_stack) memcpy(dst, cur, cur_len);
+    } else {
+      char *nh = malloc(next_len + 1);
+      if (!nh) { free(cur_heap); fe_error((SrcLoc){0}, "out of memory"); }
+      memcpy(nh, cur, cur_len);
+      free(cur_heap);
+      cur_heap = dst = nh;
+    }
+    if (need_slash) dst[cur_len] = '/';
+    memcpy(dst + cur_len + (need_slash ? 1 : 0), seg, slen);
+    dst[next_len] = 0;
+    cur = dst;
+    cur_len = next_len;
+    seg = sl + 1;
+  }
+}
+static void dir_cache_free(DirCache *c) {
+  for (size_t i = 0; i < c->cap; ++i) {
+    if (!c->entries[i].state) continue;
+    free(c->entries[i].path);
+    free(c->entries[i].slab);
+    free(c->entries[i].names);
+  }
+  free(c->entries);
+  *c = (DirCache){0};
+}
+#endif
+static void inc_cache_free(IncludeCache *c) {
+  for (size_t i = 0; i < c->cap; ++i) {
+    free(c->slots[i].origin);
+    free(c->slots[i].name);
+  }
+  free(c->slots);
+  *c = (IncludeCache){0};
+}
+static uint32_t inc_cache_hash(const char *origin, size_t olen,
+                               const char *name, size_t nlen,
+                               bool angle, bool next, int skip) {
+  uint32_t h = bytes_hash(name, nlen);
+  if (olen) h = (h * 16777619u) ^ bytes_hash(origin, olen);
+  h ^= (uint32_t)(angle ? 1u : 0u) | ((uint32_t)(next ? 2u : 0u)) |
+       ((uint32_t)(skip + 4) << 2);
+  h ^= h >> 16;
+  h *= 0x85ebca6bu;
+  return h ^ (h >> 13);
+}
+static IncludeCacheEntry *inc_cache_lookup(const IncludeCache *c,
+                                           const char *origin, size_t olen,
+                                           const char *name, size_t nlen,
+                                           bool angle, bool next, int skip,
+                                           uint32_t h) {
+  if (!c->cap) return NULL;
+  size_t mask = c->cap - 1;
+  size_t i = (size_t)h & mask;
+  while (c->slots[i].name) {
+    IncludeCacheEntry *e = &c->slots[i];
+    if (e->hash == h && e->angle == angle && e->next == next && e->skip == skip &&
+        !strncmp(e->name, name, nlen) && e->name[nlen] == 0 &&
+        !strncmp(e->origin, origin, olen) && e->origin[olen] == 0)
+      return e;
+    i = (i + 1) & mask;
+  }
+  return NULL;
+}
+static void inc_cache_insert(IncludeCache *c, const char *origin, size_t olen,
+                             const char *name, size_t nlen, bool angle,
+                             bool next, int skip, uint32_t h, bool found,
+                             const char *path, FileKey key, int found_idir) {
+  if (c->len * 10 >= c->cap * 6) {
+    size_t ncap = c->cap ? c->cap * 2 : 128;
+    IncludeCacheEntry *ns = calloc(ncap, sizeof *ns);
+    if (!ns) fe_error((SrcLoc){0}, "out of memory");
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < c->cap; ++i) {
+      if (!c->slots[i].name) continue;
+      size_t j = (size_t)c->slots[i].hash & mask;
+      while (ns[j].name) j = (j + 1) & mask;
+      ns[j] = c->slots[i];
+    }
+    free(c->slots);
+    c->slots = ns;
+    c->cap = ncap;
+  }
+  size_t mask = c->cap - 1;
+  size_t i = (size_t)h & mask;
+  while (c->slots[i].name) i = (i + 1) & mask;
+  c->slots[i] = (IncludeCacheEntry){
+      .origin = fe_copy(origin, olen),
+      .name = fe_copy(name, nlen),
+      .hash = h,
+      .skip = skip,
+      .angle = angle,
+      .next = next,
+      .found = found,
+      .path = path,
+      .key = key,
+      .found_idir = found_idir,
+  };
+  c->len++;
+}
 /* Probes request only existence/metadata. An actual include or embed also
  * needs a durable path for diagnostic locations and dependency records.
  * Keep borrowed absolute/bare names; copy only a winning inline candidate
  * (a winning heap candidate transfers without another copy). */
-static bool probe_path(const char *dir, size_t n, bool slash, const char *name,
-                       const char **path, struct stat *info) {
+static bool probe_path(PP *p, const char *dir, size_t n, bool slash,
+                       const char *name, const char **path, struct stat *info,
+                       int *out_fd) {
+#if !defined(_WIN32) && !defined(__wasi__)
+  if (p && !dir_cache_may_exist(p, dir, n, name))
+    return false;
+#else
+  (void)p;
+#endif
   PpScratch scratch;
   char *built = dir ? scratch_concat(&scratch, dir, n, slash, name) : NULL;
   const char *candidate = built ? built : name;
   struct stat local;
   if (!info) info = &local;
-  bool hit = !stat(candidate, info) && S_ISREG(info->st_mode);
-  if (hit && path)
-    *path = built ? scratch_take(&scratch, built) : name;
-  else if (built)
-    scratch_release(&scratch, built);
+  bool hit = false;
+  int fd = -1;
+#if !defined(_WIN32)
+  if (out_fd) {
+    fd = open(candidate, O_RDONLY | O_NONBLOCK);
+    if (fd >= 0) {
+      if (!fstat(fd, info) && S_ISREG(info->st_mode)) {
+        hit = true;
+      } else {
+        close(fd);
+        fd = -1;
+      }
+    } else if (errno == EACCES) {
+      /* Preserve exact "Permission denied" error from fe_read() on chmod 000. */
+      hit = !stat(candidate, info) && S_ISREG(info->st_mode);
+    }
+  } else
+#endif
+  {
+    hit = !stat(candidate, info) && S_ISREG(info->st_mode);
+  }
+  if (hit) {
+    if (path) *path = built ? scratch_take(&scratch, built) : name;
+    else if (built) scratch_release(&scratch, built);
+    if (out_fd) *out_fd = fd;
+  } else {
+    if (built) scratch_release(&scratch, built);
+  }
   return hit;
 }
-static bool probe_relative(const char *from, const char *name, const char **path,
-                           struct stat *info) {
+static bool probe_relative(PP *p, const char *from, const char *name,
+                           const char **path, struct stat *info, int *out_fd) {
   const char *slash = strrchr(from, '/');
-  return probe_path(slash ? from : NULL, slash ? (size_t)(slash - from) + 1 : 0,
-                    false, name, path, info);
+  return probe_path(p, slash ? from : NULL,
+                    slash ? (size_t)(slash - from) + 1 : 0,
+                    false, name, path, info, out_fd);
 }
 enum { INCLUDE_SOURCE_DIR = -1, INCLUDE_NO_ORIGIN = -2 };
 static bool resolve(PP *p, const char *from, const char *name, bool angle,
-                    bool next, int skip, int *found, const char **path) {
-  if (name[0] == '/') {
-    *found = INCLUDE_NO_ORIGIN;
-    return probe_path(NULL, 0, false, name, path, NULL);
-  }
+                    bool next, int skip, int *found, const char **path,
+                    FileKey *key_out, int *fd_out, int64_t *size_out) {
+  if (fd_out) *fd_out = -1;
+  if (size_out) *size_out = -1;
   /* A primary source or an absolute-path header has no search-list origin
      to resume. Match the ordinary quote/angle lookup in that case, without
      changing the existing behavior for headers found relative to a file. */
   if (skip == INCLUDE_NO_ORIGIN)
     next = false;
-  if (!angle && !next && probe_relative(from, name, path, NULL)) {
-    *found = INCLUDE_SOURCE_DIR;
+  const char *origin = "";
+  size_t olen = 0;
+  if (name[0] != '/' && !angle && !next) {
+    const char *sl = strrchr(from, '/');
+    if (sl) { origin = from; olen = (size_t)(sl - from) + 1; }
+  }
+  int key_skip = next ? skip : INCLUDE_NO_ORIGIN;
+  bool key_angle = (name[0] == '/') ? true : angle;
+  size_t nlen = strlen(name);
+  uint32_t chash = inc_cache_hash(origin, olen, name, nlen, key_angle, next, key_skip);
+  IncludeCacheEntry *ce = inc_cache_lookup(&p->inc_cache, origin, olen,
+                                           name, nlen, key_angle, next,
+                                           key_skip, chash);
+  if (ce) {
+    if (!ce->found) return false;
+    *found = ce->found_idir;
+    if (path) *path = ce->path;
+    if (key_out) *key_out = ce->key;
     return true;
   }
-  const size_t quote = p->opt->quote_dirs.len;
-  const size_t ordinary = quote + p->opt->include_dirs.len;
-  /* include_next resumes the chain that supplied the parent, including quote
-     directories if it came from one. Bracketed first lookups start at -I. */
-  for (size_t i = next ? (size_t)(skip + 1) : angle ? quote : 0;
-       i < ordinary + p->opt->system_dirs.len; ++i) {
-    const char *dir = i < quote ? p->opt->quote_dirs.data[i]
-                   : i < ordinary ? p->opt->include_dirs.data[i - quote]
-                   : p->opt->system_dirs.data[i - ordinary];
-    if (probe_path(dir, strlen(dir), true, name, path, NULL)) {
-      *found = (int)i;
-      return true;
+  struct stat st;
+  const char *resolved = NULL;
+  int found_idir = INCLUDE_NO_ORIGIN;
+  bool hit = false;
+  if (name[0] == '/') {
+    hit = probe_path(p, NULL, 0, false, name, &resolved, &st, fd_out);
+    found_idir = INCLUDE_NO_ORIGIN;
+  } else {
+    if (!angle && !next && probe_relative(p, from, name, &resolved, &st, fd_out)) {
+      found_idir = INCLUDE_SOURCE_DIR;
+      hit = true;
+    } else {
+      const size_t quote = p->opt->quote_dirs.len;
+      const size_t ordinary = quote + p->opt->include_dirs.len;
+      /* include_next resumes the chain that supplied the parent, including quote
+         directories if it came from one. Bracketed first lookups start at -I. */
+      for (size_t i = next ? (size_t)(skip + 1) : angle ? quote : 0;
+           i < ordinary + p->opt->system_dirs.len; ++i) {
+        const char *dir = i < quote ? p->opt->quote_dirs.data[i]
+                       : i < ordinary ? p->opt->include_dirs.data[i - quote]
+                       : p->opt->system_dirs.data[i - ordinary];
+        if (probe_path(p, dir, strlen(dir), true, name, &resolved, &st, fd_out)) {
+          found_idir = (int)i;
+          hit = true;
+          break;
+        }
+      }
     }
   }
-  return false;
+  if (!hit) {
+    inc_cache_insert(&p->inc_cache, origin, olen, name, nlen, key_angle, next,
+                     key_skip, chash, false, NULL, (FileKey){0}, INCLUDE_NO_ORIGIN);
+    return false;
+  }
+  if (resolved == name)
+    resolved = fe_spell_save(name, nlen);
+  FileKey fk = file_key_from_stat(&st);
+  inc_cache_insert(&p->inc_cache, origin, olen, name, nlen, key_angle, next,
+                   key_skip, chash, true, resolved, fk, found_idir);
+  *found = found_idir;
+  if (path) *path = resolved;
+  if (key_out) *key_out = fk;
+  if (size_out && st.st_size >= 0) *size_out = (int64_t)st.st_size;
+  return true;
 }
 /* Binary resources use --embed-dir, not C header search directories. */
 static bool resource(PP *p, const char *from, const char *name, bool angle,
                      const char **path, struct stat *info) {
   if (name[0] == '/')
-    return probe_path(NULL, 0, false, name, path, info);
-  if (!angle && probe_relative(from, name, path, info))
+    return probe_path(p, NULL, 0, false, name, path, info, NULL);
+  if (!angle && probe_relative(p, from, name, path, info, NULL))
     return true;
   for (size_t i = 0; i < p->opt->embed_dirs.len; i++) {
     const char *dir = p->opt->embed_dirs.data[i];
-    if (probe_path(dir, strlen(dir), true, name, path, info))
+    if (probe_path(p, dir, strlen(dir), true, name, path, info, NULL))
       return true;
   }
   return false;
@@ -2552,7 +3026,7 @@ static unsigned probe_header(PP *p, Tok op, Seq args, unsigned depth) {
     int found = -1;
     result = resolve(p, p->include_path, name, angle,
                    fe_eq(op, "__has_include_next"), p->include_dir,
-                   &found, NULL);
+                   &found, NULL, NULL, NULL, NULL);
   } else {
     EmbedArgs r = embed_args(p, v, true);
     if (!r.supported) result = 0;
@@ -2599,15 +3073,6 @@ static bool contains(Strs *s, const char *name) {
     if (!strcmp(s->data[i], name))
       return true;
   return false;
-}
-static const char *file_key(const char *path) {
-  struct stat st;
-  if (stat(path, &st))
-    return path;
-  char buf[96];
-  int n = snprintf(buf, sizeof buf, "%ju:%ju", (uintmax_t)st.st_dev,
-                   (uintmax_t)st.st_ino);
-  return fe_spell_save(buf, (size_t)n);
 }
 typedef struct IfLevel {
   bool active, taken, outer, seen_else;
@@ -2704,13 +3169,26 @@ static inline void guard_scan_line(GuardScan *gs, const Tok *v, size_t n) {
   if (gs->bad || !n) return;
   if (gs->closed) { gs->bad = true; return; }
   if (!gs->name) {
-    if (n != 3 || !fe_eq(v[0], "#") || !fe_eq(v[1], "ifndef") ||
-        v[2].kind != T_IDENT) {
-      gs->bad = true;
+    if (n == 3 && fe_eq(v[0], "#") && fe_eq(v[1], "ifndef") &&
+        v[2].kind == T_IDENT) {
+      gs->name = v[2].text;
+      gs->depth = 1;
       return;
     }
-    gs->name = v[2].text;
-    gs->depth = 1;
+    if (n == 5 && fe_eq(v[0], "#") && fe_eq(v[1], "if") &&
+        fe_eq(v[2], "!") && fe_eq(v[3], "defined") && v[4].kind == T_IDENT) {
+      gs->name = v[4].text;
+      gs->depth = 1;
+      return;
+    }
+    if (n == 7 && fe_eq(v[0], "#") && fe_eq(v[1], "if") &&
+        fe_eq(v[2], "!") && fe_eq(v[3], "defined") && fe_eq(v[4], "(") &&
+        v[5].kind == T_IDENT && fe_eq(v[6], ")")) {
+      gs->name = v[5].text;
+      gs->depth = 1;
+      return;
+    }
+    gs->bad = true;
     return;
   }
   if (n < 2 || !fe_eq(v[0], "#")) return;
@@ -2797,32 +3275,45 @@ static bool expand_line_flat(PP *p, const Tok *d, size_t n, Tokens *out) {
   return true;
 }
 
-static Guard *guarded(PP *p, const char *key) {
-  Guard *g = p->guards[hashname(key)];
+static Guard *guarded(PP *p, FileKey key) {
+  Guard *g = p->guards[file_key_hash(key) & (GUARD_BUCKETS - 1)];
   for (; g; g = g->next)
-    if (!strcmp(g->key, key))
+    if (file_key_eq(g->key, key))
       break;
   return g;
 }
 static void process(PP *p, const char *path, const char *input, int idir,
-                    Tokens *out, bool primary, bool inherit_system) {
-  const char *key = file_key(path);
-  if (contains(&p->once, key))
+                    Tokens *out, bool primary, bool inherit_system,
+                    const FileKey *known_key, int open_fd, int64_t size_hint) {
+  FileKey key = known_key ? *known_key : file_key_from_path(path);
+  if (once_has(p, key)) {
+#if !defined(_WIN32)
+    if (open_fd >= 0) close(open_fd);
+#endif
     return;
-  if (++p->depth > 200)
+  }
+  if (++p->depth > 200) {
+#if !defined(_WIN32)
+    if (open_fd >= 0) close(open_fd);
+#endif
     fe_error((SrcLoc){path, 1, 1}, "include nesting exceeds 200 files");
-  if (!contains(&p->opt->dependencies, path))
-    fe_strpush(&p->opt->dependencies, path);
+  }
+  dep_add(p, path);
   Guard *g = guarded(p, key);
   if (g && g->name && lookup(p, g->name)) {
+#if !defined(_WIN32)
+    if (open_fd >= 0) close(open_fd);
+#endif
     p->depth--;
     return;
   }
   TokenPool local = {0}, *parent_pool = p->pool;
   p->pool = &local;
-  const char *parent_key = p->active_key;
+  FileKey parent_key = p->active_key;
+  bool parent_has_key = p->has_active_key;
   size_t first_output = out->len;
   p->active_key = key;
+  p->has_active_key = true;
   const char *parent_path = p->physical_path, *parent_timestamp = p->timestamp;
   bool parent_system_header = p->system_header, parent_primary = p->primary_source;
   p->primary_source = primary;
@@ -2833,7 +3324,8 @@ static void process(PP *p, const char *path, const char *input, int idir,
   /* Stream lexing line-by-line instead of materializing a full-file raw token
    * array (~60 MiB saved on sqlite3.c). Keep `owned` alive until the cursor is
    * freed because prepare() borrows clean UTF-8/LF buffers directly. */
-  char *owned = input ? NULL : fe_read(path);
+  char *owned = input ? NULL : (open_fd >= 0 ? fe_read_fd(open_fd, path, size_hint)
+                                             : fe_read(path));
   FeLexCursor cur;
   fe_lex_cursor_init(&cur, path, owned ? owned : input,
                      p->opt->assembler_cpp, p->opt->keep_comments);
@@ -3092,8 +3584,12 @@ static void process(PP *p, const char *path, const char *input, int idir,
       if (next && primary)
         fe_warn(op.loc, "#include_next in primary source file");
       const char *file = NULL;
+      FileKey fk = {0};
+      int open_fd = -1;
+      int64_t size_hint = -1;
       if (isembed) resource(p, path, name, angle, &file, NULL);
-      else resolve(p, path, name, angle, next, idir, &found, &file);
+      else resolve(p, path, name, angle, next, idir, &found, &file, &fk,
+                   &open_fd, &size_hint);
       if (isembed) {
         if(!embed_extension){
           if(!p->opt->c23&&p->opt->pedantic_errors)
@@ -3112,19 +3608,31 @@ static void process(PP *p, const char *path, const char *input, int idir,
           if (!file)
             fe_error(op.loc, "cannot open embed resource %s", name);
           if (file == name) file = ss_take(&spelling);
-          if (!contains(&p->opt->dependencies, file))
-            fe_strpush(&p->opt->dependencies, file);
+          dep_add(p, file);
         }
         embed(p, file, ea, op, out);
       } else {
         if (!file)
           fe_error(op.loc, "cannot find %s", name);
         if (file == name) file = ss_take(&spelling);
-        const char *fk = file_key(file);
-        if (!contains(&p->once, fk))
-          process(p, file, NULL, found, out, false, p->system_header);
-        if (fe_eq(op, "import") && !contains(&p->once, fk))
-          fe_strpush(&p->once, fk);
+        if (!once_has(p, fk)) {
+          Guard *ig = guarded(p, fk);
+          if (ig && ig->name && lookup(p, ig->name)) {
+#if !defined(_WIN32)
+            if (open_fd >= 0) close(open_fd);
+#endif
+            dep_add(p, file);
+          } else {
+            process(p, file, NULL, found, out, false, p->system_header, &fk,
+                    open_fd, size_hint);
+          }
+        } else {
+#if !defined(_WIN32)
+          if (open_fd >= 0) close(open_fd);
+#endif
+        }
+        if (fe_eq(op, "import"))
+          once_add(p, fk);
       }
       ss_clear(&spelling);
     } else if (fe_eq(op, "pragma")) {
@@ -3208,7 +3716,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
      coordinates. Preserve the inclusion boundary for textual -E output. */
   if(out->len>first_output)out->data[first_output].source_start=true;
   if (track_guard) {
-    unsigned k = hashname(key);
+    unsigned k = file_key_hash(key) & (GUARD_BUCKETS - 1);
     g = fe_alloc(sizeof *g);
     g->key = key;
     g->name = (!gs.bad && gs.closed) ? gs.name : NULL;
@@ -3228,6 +3736,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
     p->free_blocks = local.first;
   }
   p->active_key = parent_key;
+  p->has_active_key = parent_has_key;
   p->physical_path = parent_path;
   p->timestamp = parent_timestamp;
   p->system_header = parent_system_header;
@@ -3300,6 +3809,8 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   p->opt = options;
   p->base = path;
   options->diagnostic_main_file=path;
+  for (size_t i = 0; i < options->dependencies.len; ++i)
+    strset_add(&p->dep_set, options->dependencies.data[i]);
   Tokens out = {0};
   static const char *const pre[] = {"__STDC__ 1",
                                     "__STDC_EMBED_NOT_FOUND__ 0",
@@ -3843,13 +4354,26 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   for (size_t i = 0; i < options->forced_includes.len; ++i) {
     const char *s = options->forced_includes.data[i];
     int found = s[0] == '/' ? INCLUDE_NO_ORIGIN : INCLUDE_SOURCE_DIR;
+    FileKey fk = {0};
+    int open_fd = -1;
+    int64_t size_hint = -1;
     const char *f = file_exists(s) ? s : NULL;
-    if (!f) resolve(p, path, s, false, false, INCLUDE_NO_ORIGIN, &found, &f);
+    if (!f) resolve(p, path, s, false, false, INCLUDE_NO_ORIGIN, &found, &f,
+                    &fk, &open_fd, &size_hint);
     if (!f)
       fe_error((SrcLoc){path, 1, 1}, "cannot find forced include %s", s);
-    process(p, f, NULL, found, &out, false, false);
+    process(p, f, NULL, found, &out, false, false,
+            fk.valid ? &fk : NULL, open_fd, size_hint);
   }
-  process(p, path, input, INCLUDE_NO_ORIGIN, &out, true, false);
+  process(p, path, input, INCLUDE_NO_ORIGIN, &out, true, false, NULL, -1, -1);
+  free(p->once.keys);
+  free(p->once.used);
+  free(p->dep_set.keys);
+  free(p->dep_set.hashes);
+  inc_cache_free(&p->inc_cache);
+#if !defined(_WIN32) && !defined(__wasi__)
+  dir_cache_free(&p->dir_cache);
+#endif
   while (p->free_blocks) {
     TokenBlock *next = p->free_blocks->next;
     free(p->free_blocks);

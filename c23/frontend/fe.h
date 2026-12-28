@@ -164,28 +164,72 @@ void *fe_alloc(size_t bytes);
 char *fe_copy(const char *text,size_t bytes);
 extern char *fe_spell_cur, *fe_spell_end;
 char *fe_spell_alloc_slow(size_t bytes);
-/* Interned identifier record allocated inline in the spelling arena so hash,
- * length, and NUL-terminated bytes share one cache line, while the open-
- * addressed table holds 8-byte pointers (2x denser in L1/L2). Inlining the
- * first probe avoids a cross-TU call on ~90% of ASCII identifiers. */
-typedef struct {
-  uint32_t hash;
-  uint32_t len;
-  char text[];
-} FeIdentEntry;
-extern FeIdentEntry **fe_ident_tab;
-extern size_t fe_ident_mask;
-const char *fe_intern_ident_slow(const char *text,size_t bytes,uint32_t hash);
-static inline const char *fe_intern_ident(const char *text,size_t bytes,uint32_t hash) {
-  if (fe_ident_tab) {
-    const FeIdentEntry *e = fe_ident_tab[(size_t)hash & fe_ident_mask];
-    if (e && e->hash == hash && e->len == (uint32_t)bytes &&
-        memcmp(e->text, text, bytes) == 0)
-    return e->text;
+/* Fast word-at-a-time hash for identifier interning lookup; the exact FNV-1a
+ * hash is computed once on first interning and stored 4 bytes before the
+ * interned string (sharing the same cache line already fetched by memcmp). */
+static inline uint32_t fe_ident_fast_hash(const char *s, size_t len) {
+  const unsigned char *p = (const unsigned char *)s;
+  uint64_t h;
+  if (len <= 8) {
+    uint64_t v;
+    if (len >= 4) {
+      uint32_t a, b;
+      memcpy(&a, p, 4);
+      memcpy(&b, p + len - 4, 4);
+      v = (uint64_t)a | ((uint64_t)b << 32);
+    } else {
+      v = (uint64_t)p[0] | ((uint64_t)p[len >> 1] << 8) | ((uint64_t)p[len - 1] << 16);
+    }
+    h = (v ^ ((uint64_t)len << 48)) * UINT64_C(0x9e3779b185ebca87);
+    return (uint32_t)(h ^ (h >> 32));
   }
-  return fe_intern_ident_slow(text, bytes, hash);
+  h = (uint64_t)len ^ UINT64_C(0x9e3779b97f4a7c15);
+  size_t rem = len;
+  while (rem > 8) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    h = (h ^ v) * UINT64_C(0x9e3779b185ebca87);
+    h ^= h >> 32;
+    p += 8;
+    rem -= 8;
+  }
+  uint64_t tail;
+  memcpy(&tail, s + len - 8, 8);
+  h = (h ^ tail) * UINT64_C(0xc2b2ae3d27d4eb4f);
+  return (uint32_t)(h ^ (h >> 32));
+}
+/* Compact 16-byte (power-of-2, cache-line-aligned) open-addressed identifier
+ * table slot. The cached FNV-1a hash lives in the 4 bytes immediately before
+ * `text` in the spelling arena so hits read it from the same cache line as
+ * `memcmp(s->text, ...)`, while collisions reject without chasing `text`. */
+typedef struct {
+  const char *text;
+  uint32_t ihash;
+  uint32_t len;
+} FeIdentSlot;
+static inline uint32_t fe_ident_cached_fnv(const char *interned_text) {
+  uint32_t fnv;
+  memcpy(&fnv, interned_text - sizeof(uint32_t), sizeof(uint32_t));
+  return fnv;
+}
+extern FeIdentSlot *fe_ident_tab;
+extern size_t fe_ident_mask;
+const char *fe_intern_ident_slow(const char *text, size_t bytes, uint32_t ihash,
+                                 uint32_t *fnv_out);
+static inline const char *fe_intern_ident(const char *text, size_t bytes,
+                                          uint32_t ihash, uint32_t *fnv_out) {
+  if (fe_ident_tab) {
+    const FeIdentSlot *s = &fe_ident_tab[(size_t)ihash & fe_ident_mask];
+    if (s->text && s->ihash == ihash && s->len == (uint32_t)bytes &&
+        memcmp(s->text, text, bytes) == 0) {
+      *fnv_out = fe_ident_cached_fnv(s->text);
+      return s->text;
+    }
+  }
+  return fe_intern_ident_slow(text, bytes, ihash, fnv_out);
 }
 char *fe_read(const char *filename);
+char *fe_read_fd(int fd, const char *filename, int64_t size_hint);
 FILE *fe_open_output(const char *filename);
 Tok *fe_grow_tokens(Tokens *v);
 void fe_reserve_tokens(Tokens *v,size_t extra);
@@ -274,16 +318,15 @@ static inline unsigned fe_posit_repr_builtin(Tok t, bool *into) {
 typedef struct {
   const char *path; /* logical source filename stamped on emitted tokens */
   const char *text; /* normalized (splice/CRLF-stripped) or borrowed input buffer */
-  char *owned_text; /* heap buffer to free when !borrowed */
-  size_t *line_off; /* byte offsets of physical newlines in text */
-  size_t line_count; /* number of entries in line_off */
+  char *owned_text; /* heap buffer to free when owned */
+  size_t *splice_off; /* byte offsets in text where \\\n splices were removed */
+  size_t splice_count; /* number of entries in splice_off */
+  size_t splice_idx; /* next unread index into splice_off */
   size_t length; /* total byte length of text */
   size_t i; /* current byte cursor in text */
-  size_t line; /* 1-based physical line number at cursor */
-  size_t line_start; /* byte offset of the start of the current line */
-  size_t next_line; /* index into line_off for the next physical line */
-  uint8_t borrowed : 1, /* true when text aliases caller's input without a copy */
-  assembler_cpp : 1,/* -x assembler-with-cpp lexing rules */
+  size_t line; /* 0-based physical line number at cursor */
+  size_t line_start; /* byte offset of the start of the current physical line */
+  uint8_t assembler_cpp : 1,/* -x assembler-with-cpp lexing rules */
   keep_comments : 1,/* emit T_COMMENT tokens instead of skipping */
   eof : 1; /* true once the terminating T_EOF has been emitted */
 } FeLexCursor;
