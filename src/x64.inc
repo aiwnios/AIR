@@ -207,7 +207,7 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   for (unsigned b = 0; b < l.out.nb; b++)
     air_liveness_block(&l.out, &a, l.out.block + b);
   if (l.out.ncalls) (void)air_mark_sibling_tail_calls(&l.out);
-  plan.bind.ctx=&plan;plan.bind.assign=x64ra_assign;
+  plan.bind.ctx=&plan;plan.bind.assign=x64ra_assign;plan.bind.trace=plan.trace;
   X64Holes holes = {.residency=residency?&plan.bind:NULL,.out = l.live_out, .simd = simd, .loan_read = l.loan_read,
                     .edge_plans = edge_plans.count ? &edge_plans : NULL,
                     .regional_splits = l.nsplits};

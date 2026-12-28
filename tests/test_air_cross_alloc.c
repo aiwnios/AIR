@@ -2281,6 +2281,136 @@ static void regional_incoming_stack_args_preserve_regs(void) {
 /* A selected base has no textual use at either LOAD. Price it twice,
  * once through cached SIB plans and once through the fallback folded tree.
  * An intervening mutable store must force a distinct clean reload. */
+/* Real cyclic CFG: seed with an all-path block-entry reload when the
+ * outside predecessor branches; alternatively mirror a nonself phi source
+ * and carry it around the self-input latch. Mutate the establishing facts. */
+static void selected_interval_contract(void){
+  AirValue val[]={V(ARG,0,0,0),V(NOP,0,0,0),V(ADD,0,0,0)};AirBlock b={.end=3};
+  AirFunction f={.v=val,.nv=3,.block=&b,.nb=1};unsigned pb[3]={0},map[]={2,0,0},root[]={1,0,0},last[]={3,0,3};
+  unsigned read[]={3,0,0};AirAllocation a={.last=last};X64RaObj obj[3]={0};
+  obj[2]=(X64RaObj){.kind=7,.parent=1,.color=1,.slot=-1};X64RaOperand event={0,2,2,1,0};
+  X64Ra p={.pb=pb,.map=map,.canonical=root,.read_end=read,.operand=&event,.noperand=1,.bank={.n=2,.obj=obj}};
+  assert(x64ra_seg(&p.bank,2,0,9)&&x64ra_machine_places(&p,&f,&a));int r,slot;
+  assert(x64ra_location_at(&p,0,2,0,&r,&slot)==1&&r==1&&slot==-1);
+  assert(x64ra_location_at(&p,0,3,2,&r,&slot)<0);
+  event.phase=3;assert(!x64ra_machine_places(&p,&f,&a));event.phase=1;
+  obj[2].parent=2;assert(!x64ra_machine_places(&p,&f,&a));obj[2].parent=1;
+  obj[2].color=-1;assert(x64ra_location_at(&p,0,2,0,&r,&slot)<0);
+  free(p.view_end);free(p.bank.seg);
+}
+static void selected_choice_contracts(void){
+  AirValue val[]={V(ARG,0,0,0),V(ARG,0,0,1),V(ADD,0,1,0),V(ADD,0,1,0),
+    V(NOP,0,0,0),V(NOP,0,0,0),V(MEMCPY_SMALL,2,3,8)};
+  AirBlock bb={.end=7};AirFunction f={.block=&bb,.nb=1,.v=val,.nv=7};
+  for(unsigned test=0;test<3;test++){
+    unsigned last[]={4,4,7,7,0,0,7};int spill[]={-1,-1,-1,-1,-1,-1,-1};
+    uint16_t use[]={2,2,1,1,0,0,0};AirAllocation a={.last=last,.spill=spill};
+    X64RaBinding binding={0};X64Holes holes={.residency=&binding};X64Layout L={.holes=&holes};
+    unsigned nk=0,left=2,right=3;X64RaAddrChoice *q=NULL;
+    X64AddrPlan x={.at=6,.base=0,.index=1,.scale=0,.slot=0},y=x;y.slot=1;y.disp=8;
+    x64ra_addr_choose(&f,&a,&L,&bb,use,NULL,NULL,&x,1,&left,1,&q,&nk);
+    if(!test)x64ra_addr_choose(&f,&a,&L,&bb,use,NULL,NULL,&y,1,&right,1,&q,&nk);
+    assert(nk==(test?1u:2u)&&!L.n_addr_plans&&a.last[2]&&a.last[3]);
+    if(test){
+      /* A later, independently chosen machine use extends the common
+       * leaf. Its second input must not be killed by a stale alternative. */
+      X64AddrPlan chosen={.at=5,.base=0,.index=test==1?X64_ADDR_NONE:2};
+      assert(x64_addr_plan_push(&L,chosen));air_mark_use(&a,0,7);
+    }
+    x64ra_addr_complete(&f,&a,&L,&bb,use,NULL,NULL,q,nk,0);
+    if(!test)assert(!last[2]&&!last[3]&&L.n_addr_plans==2&&last[0]==7&&last[1]==7);
+    else if(test==1)assert(!last[2]&&last[3]&&L.n_addr_plans==2);
+    else assert(last[2]&&last[3]&&L.n_addr_plans==1);
+    free(q);free(L.addr_plans);
+  }
+  X64RaObj obj[6]={0};X64RaBank bank={.n=5,.obj=obj};unsigned alias[]={0,4,4,0,0,0};
+  assert(x64ra_affinity(&bank,1,3,7)&&x64ra_affinity(&bank,2,3,11)&&x64ra_affinity(&bank,1,4,21));
+  assert(x64ra_rebind_links(&bank,alias)&&!obj[1].degree&&!obj[2].degree&&x64ra_pair_weight(&bank,3,4)==18&&!x64ra_pair_weight(&bank,4,4));
+  free(bank.link);
+  AirVar av={.type=AIR_U64};AirValue sv[]={V(ARG,0,0,0),V(VSET,0,0,0)};
+  AirFunction ff={.vars=&av,.nvars=1,.v=sv,.nv=2};X64Layout L={0};assert(x64ra_dying(&ff,0,1,&L)==1);
+  sv[1].aux=1;assert(x64ra_dying(&ff,0,1,&L)==3);sv[1].aux=0;av.type=AIR_F64;assert(x64ra_dying(&ff,0,1,&L)==3);
+}
+static void cyclic_native_contract(int phi){
+  AirValue val[]={V(IMM,0,0,7),V(VSET,0,0,0),V(VGET,0,0,0),V(ADD,2,2,0),
+    V(VGET,0,0,0),V(ADD,4,4,0),V(IMM,0,0,0)};
+  AirBlock bb[]={{.end=2,.exit=phi?AIR_JMP:AIR_JNZ,.target=phi?1u:3u,.result=0},
+    {.start=2,.end=4,.exit=AIR_JNZ,.target=3,.result=3},
+    {.start=4,.end=6,.exit=AIR_JMP,.target=1},{.start=6,.end=7,.exit=AIR_RET,.result=6}};
+  AirVar av={.type=AIR_U64};AirFunction f={.block=bb,.nb=4,.v=val,.nv=7,.vars=&av,.nvars=1};
+  unsigned block[]={0,1,2,3},split[8]={0},xedge[8]={0},ord[8]={0},orig[8]={0},head[4]={0};
+  AirCrossInput in[2]={0};AirCrossPhi ph[2]={[1]={.id=2,.block=1,.count=2}};
+  AirCrossValue vals[3]={[1]={.root=1},[2]={.block=phi?1u:0u,.root=2,.home=1,.phi=phi}};
+  AirCrossRequest req={0};AirCross x={.f=&f,.request=&req,.max_id=2,.head=head,.input=in,.ni=2,.value=vals,
+    .phi=ph,.np=phi,.edge=xedge};AirFlow *g=&x.graph;assert(air_flow_build(&f,g,NULL,0)&&air_flow_index(g));
+  uint8_t depth[]={0,1,1,0},header[]={0,1,0,0},back[8]={0},skip[]={0,1,1,0,1,0,0};
+  unsigned pos[4];memcpy(pos,g->roff,sizeof pos);
+  X64RaSite site[4]={0};X64RaEdge edge[1];unsigned exit=0;
+  for(unsigned b=0;b<4;b++)for(unsigned e=g->off[b];e<g->off[b+1];e++){
+    unsigned t=g->to[e],k=pos[t]++,o=k-g->roff[t];orig[k]=e+1;xedge[k]=e;ord[e]=o;
+    if(t==1){in[o]=(AirCrossInput){.value=b?2u:1u,.pred=b,.edge=e};if(b)back[e]=1;}
+    if(g->off[b+1]==g->off[b]+1){site[b]=(X64RaSite){.edge=e+1,.ord=o};if(!b)exit=e;}
+  }
+  if(phi){head[1]=1;site[0].row=1;edge[0]=(X64RaEdge){exit,ord[exit],0,1,0,2};}
+  unsigned pb[]={0,0,1,1,2,2,3},map[]={0,0,2,0,2,0,0},reads[]={0,0,2,0,2,0,0},last[]={2,2,4,5,6,6,8};
+  unsigned end[]={0,0,4,0,6,0,0},units[]={0,0,4,0,4,0,0},index[4]={0},length[4]={0},ii[4]={0},il[4]={0};
+  unsigned var[]={2},freq[]={128,8192,7168,128},def[24]={0},which[24]={0},uses[24]={0},pr[24]={0},eo[7]={0};
+  uint8_t er[7]={0},only[24]={0},required[24]={0},demand[]={0,0,1};
+  AirCrossLower l={.block_map=block,.split_map=split,.nlocations=1};
+  X64RaObj obj[24]={0};obj[2]=(X64RaObj){.color=-1,.slot=4};
+  X64Ra p={.x=&x,.l=&l,.freq={.depth=depth,.back=back,.header=header},.pb=pb,.map=map,.freq_at=freq,
+    .edge=edge,.ne=phi,.site=site,.original_edge=orig,.ordinal=ord,.roff=g->roff,.from=g->from,.shape_cap=24,
+    .read_count=reads,.read_end=end,.read_units=units,.edge_read=er,.edge_of=eo,.var=var,.def=def,.which=which,
+    .uses=uses,.only_region=only,.loop_required=required,.selected_demand=demand,.phi_region=pr,
+    .bank={.n=2,.obj=obj,.budget=50000},.bind={.skip=skip,.index=index,.length=length,.in_index=ii,.in_length=il}};
+  X64Layout L={.tmp0=0,.tmp1=10,.tmp2=11};AirAllocation a={.last=last};
+  for(unsigned b=phi?1:0;b<=2;b++)assert(x64ra_seg(&p.bank,2,x64ra_at(b,bb[b].start),x64ra_endpos(&f,b)));
+  assert(x64ra_carriers(&p,&f,&a,&L)&&p.loop_pieces==1&&p.loop_reads==2&&p.loop_entries==1);
+  assert(map[2]==map[4]&&x64ra_verify_carriers(&p,&f,&a));
+  if(phi){unsigned v=in[0].value;in[0].value=2;assert(!x64ra_verify_carriers(&p,&f,&a));in[0].value=v;}
+  else{unsigned z=site[1].reload;site[1].reload=0;assert(!x64ra_verify_carriers(&p,&f,&a));site[1].reload=z;}
+  assert(x64ra_verify_carriers(&p,&f,&a));
+  if(phi){unsigned h=site[0].head,source=p.cut[h].source;p.cut[h].source=0;
+    assert(!x64ra_resolve(&p,&f,&L));p.cut[h].source=source;
+    free(p.entry_head);free(p.entry_mark);free(p.entry_next);}
+  assert(x64ra_resolve(&p,&f,&L));
+  if(phi){assert(index[0]&&length[0]==2&&!ii[1]);}
+  else {assert(!index[0]&&ii[1]&&il[1]==1&&p.bind.steps[ii[1]-1].src.kind==X64_RA_SLOT);}
+  free(p.cut);free(p.proof);free(p.bank.seg);free(p.bank.prices);free(p.bind.steps);
+  free(p.entry_head);free(p.entry_mark);free(p.entry_next);air_flow_free(g);
+}
+static void placed_native_branches(void){
+  AirBlock bb[4]={0};AirFunction f={.block=bb,.nb=4};uint8_t code[256],copy[256];
+  X64Stream s={.bytes=code,.len=200,.cap=sizeof code};
+  unsigned block[]={0,10,134,132},end[]={0,10,134,132};
+  X64BlobRef blob={.site=40};X64LabelRef lab={.site=24,.target_block=2};
+  AirOffsets off={.block=block,.end=end,.blob_refs=&blob,.nblob_refs=1,.laddr_refs=&lab,.nladdr_refs=1};
+  X64FpPool pool={.refs=1,.site={168}};
+  X64PgoFixup p[]={{1,2},{11,3},{128,0}};
+  memset(code,0x90,sizeof code);code[0]=code[10]=0xe9;code[126]=0x0f;code[127]=0x85;
+  assert(x64_patch_rel32(&s,1,129)&&x64_patch_rel32(&s,11,117)&&x64_patch_rel32(&s,128,-132));
+  memcpy(copy,code,sizeof code);
+  /* A relocation or an external CFG target in a machine instruction is
+   * not an editable image. Veto must be atomic, including the metadata. */
+  blob.site=2;assert(x64ra_finalize_branches(&f,&off,&s,&pool,p,3,0)&&s.len==200&&!memcmp(code,copy,200));blob.site=40;
+  p[0].target=1;assert(x64ra_finalize_branches(&f,&off,&s,&pool,p,3,0)&&s.len==200&&!memcmp(code,copy,200));p[0].target=2;
+  /* Independent old/new mapping: branch 2 is initially too far backwards.
+   * Successive rounds shorten 1 then 0 and 2. */
+  block[3]=132;assert(x64_patch_rel32(&s,11,117));end[3]=132;
+  assert(x64ra_finalize_branches(&f,&off,&s,&pool,p,3,0));
+  assert(s.len==190&&block[2]==124&&block[1]==7&&block[3]==122);
+  assert(code[0]==0xeb&&code[1]==122&&code[7]==0xeb&&(unsigned)code[8]+9u==block[3]);
+  assert(code[120]==0x75&&(int8_t)code[121]==-122&&blob.site==34&&lab.site==18&&pool.site[0]==158);
+  /* Exact signed endpoints, one outside in both directions. */
+  for(int backwards=0;backwards<2;backwards++)for(int outside=0;outside<2;outside++){
+    memset(code,0x90,sizeof code);s.len=240;unsigned st=backwards?126u+outside:0u,to=backwards?0u:132u+outside;
+    code[st]=0xe9;p[0]=(X64PgoFixup){st+1,1};block[0]=end[0]=st;block[1]=end[1]=to;
+    f.nb=2;pool.refs=0;off.nblob_refs=off.nladdr_refs=0;assert(x64_patch_rel32(&s,st+1,(int32_t)to-(int32_t)st-5));
+    assert(x64ra_finalize_branches(&f,&off,&s,&pool,p,1,0));
+    if(outside)assert(s.len==240&&code[st]==0xe9);
+    else assert(s.len==237&&code[st]==0xeb&&(int8_t)code[st+1]==(backwards?-128:127));
+  }
+}
 static void selected_reload_ledger(void){
   AirValue v[]={V(VGET,0,0,0),V(ARG,0,0,0),V(IMM,0,0,3),V(SHL,1,2,0),V(ADD,0,3,0),
     V(LOAD,4,0,0),V(LOAD,4,0,0),V(VSET,1,0,0),V(VGET,0,0,0),V(ADD,8,3,0),V(LOAD,9,0,0),V(LOAD,9,0,0)};
@@ -2313,7 +2443,7 @@ static void selected_reload_ledger(void){
   assert(x64ra_region_children(&p,&f,&a,&L));
   assert(p.regions==2&&map[0]!=map[8]&&obj[map[0]].parent==1&&obj[map[8]].parent==1);
   assert(!skip[0]&&!skip[8]&&obj[map[0]].color>=0&&obj[map[8]].color>=0);
-  free(p.bank.seg);
+  free(p.operand);free(p.bank.seg);
 }
 /* Positive and deliberately invalid final entry contracts on the same
  * registers. The verifier gets no region-construction forest. */
@@ -2392,7 +2522,7 @@ static void fully_covered_phi(void){
 }
 int main(void) {
   fully_covered_phi();typed_edges_and_island_contracts();
-  selected_reload_ledger();
+  selected_interval_contract();selected_choice_contracts();cyclic_native_contract(0);cyclic_native_contract(1);placed_native_branches();selected_reload_ledger();
   cross_f32_reg_alloc();
   regional_incoming_stack_args_preserve_regs();
   regional_multi_region_split();

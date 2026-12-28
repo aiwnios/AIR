@@ -155,6 +155,20 @@ static inline int x64ra_affinity(X64RaBank *p,unsigned a,unsigned b,unsigned wei
   }
   return 1;
 }
+static inline int x64ra_rebind_links(X64RaBank *p,const unsigned *alias){
+  unsigned old=p->nlink;if(old&1u)return 0;
+  for(unsigned i=1;i<=p->n;i++)p->obj[i].aff=p->obj[i].aff_w=p->obj[i].degree=0;
+  p->nlink=0;
+  for(unsigned i=1;i<=old;i+=2){
+    unsigned a=p->link[i+1].peer,b=p->link[i].peer,w=p->link[i].weight;
+    if(!a||!b||a>p->n||b>p->n||p->link[i+1].weight!=w)return 0;
+    a=alias[a]?alias[a]:a;b=alias[b]?alias[b]:b;
+    /* Collapse only one-step canonical aliases (there is no mutable
+     * alias of another mutable object), not arbitrary equivalence claims. */
+    if(a>p->n||b>p->n||alias[a]||alias[b]||!x64ra_affinity(p,a,b,w))return 0;
+  }
+  return 1;
+}
 static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
   X64RaPriority *q=malloc((size_t)(p->n+1)*sizeof *q);
   if(!q)return 0;

@@ -1,0 +1,112 @@
+/* Compact only placed and patched intra-function machine branches. The
+ * selector, edge programs and register decisions have already emitted their
+ * exact sizes. Local intra-instruction branches and whole switch bodies
+ * are opaque, never shortened; switch fixups replay at their new addresses.
+ * An ineligible metadata contract leaves the original bytes untouched. */
+#pragma once
+typedef struct {unsigned site,target;} X64PgoFixup;
+typedef struct {unsigned start,end,target,removed;uint8_t code,small;} X64RaBranch;
+static unsigned x64ra_before(const X64RaBranch *v,unsigned n,unsigned at){
+  unsigned lo=0;while(lo<n){unsigned m=lo+(n-lo)/2u;if(v[m].end<=at)lo=m+1;else n=m;}return lo;
+}
+static unsigned x64ra_offset(const X64RaBranch *v,unsigned n,unsigned at){
+  unsigned k=x64ra_before(v,n,at);return at-(k?v[k-1].removed:0);
+}
+static int x64ra_whole(const X64RaBranch *v,unsigned n,unsigned at,unsigned width,unsigned size){
+  if(at>size||width>size-at)return 0;unsigned k=x64ra_before(v,n,at);
+  if(k==n)return 1;
+  return width?at+width<=v[k].start:at<=v[k].start;
+}
+static int32_t x64ra_disp(const uint8_t *p){
+  uint32_t v=(uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);
+  return v<=INT32_MAX?(int32_t)v:(int32_t)((int64_t)v-INT64_C(4294967296));
+}
+static int x64ra_branch_add(const X64Stream *s,X64RaBranch *v,unsigned n,unsigned site,unsigned target,int kind){
+  if(site<1||site>s->len||s->len-site<4||target>s->len)return 0;
+  unsigned end=site+4u,start;uint8_t op;
+  if((kind==0||kind==2)&&site>=2u&&s->bytes[site-2]==0x0f&&(s->bytes[site-1]&0xf0)==0x80){
+    start=site-2u;op=0x70u|(s->bytes[site-1]&15u);
+  }else if((kind==0||kind==1)&&s->bytes[site-1]==0xe9){
+    start=site-1u;op=0xeb;
+  }else return 0;
+  if((n&&v[n-1].end>start)||(int64_t)end+x64ra_disp(s->bytes+site)!=target)return 0;
+  v[n]=(X64RaBranch){start,end,target,0,op,0};return 1;
+}
+/* Returns 0 only for a failed postcondition AFTER editing the private trial;
+ * the caller then discards its complete machine image. Every admission
+ * veto is before edits and retains the original full-width branches. */
+static int x64ra_finalize_branches(AirFunction *f,AirOffsets *off,X64Stream *s,X64FpPool *pool,
+    const X64PgoFixup *physical,unsigned nf,unsigned trace){
+  if(!f->nb||f->nb>8192||s->len>INT32_MAX||(!physical&&nf)||nf>2u*f->nb||
+     f->x64_cfi||f->x64_debug||f->x64_place_raw||f->has_setjmp||f->x64_gnu_setjmp)return 1;
+  for(unsigned j=0;j<f->nasms;j++)if(!air_x64_elf_label(f->asms+j))return 1;
+  unsigned size=s->len,n=0,shorts=0,it=0;int ok=1;
+  X64RaBranch *v=calloc((physical?nf:f->nb)+1u,sizeof *v);if(!v)return 1;
+  if(physical){
+    for(unsigned j=0;j<nf;j++){
+      unsigned t=physical[j].target;
+      if(t>=f->nb||!x64ra_branch_add(s,v,n,physical[j].site,off->block[t],0))goto done;
+      ++n;
+    }
+  }else for(unsigned k=0;k<f->nb;k++){
+    const AirBlock *b=f->block+k;
+    if(b->exit!=AIR_JNZ&&(b->exit!=AIR_JMP||b->target==k+1))continue;
+    unsigned end=k+1<f->nb?off->block[k+1]:size;
+    if(b->target>=f->nb||end<4||!x64ra_branch_add(s,v,n,end-4,off->block[b->target],b->exit==AIR_JNZ?2:1)||
+       v[n].start<off->end[k])goto done;
+    ++n;
+  }
+  for(unsigned j=0;j<n;j++)if(!x64ra_whole(v,n,v[j].target,0,size))goto done;
+  for(unsigned k=0;k<f->nb;k++)if(!x64ra_whole(v,n,off->block[k],0,size)||!x64ra_whole(v,n,off->end[k],0,size))goto done;
+  for(unsigned j=0;j<off->nblob_refs;j++){
+    const X64BlobRef *b=off->blob_refs+j;unsigned w=4; /* AIR’s ELF/x86 address and call relocation fields are 32-bit. */
+    if(!x64ra_whole(v,n,b->site,w,size))goto done;
+  }
+  for(unsigned j=0;j<off->nladdr_refs;j++)if(!x64ra_whole(v,n,off->laddr_refs[j].site,4,size))goto done;
+  for(unsigned j=0;j<pool->refs;j++)if(!x64ra_whole(v,n,pool->site[j],4,size))goto done;
+  for(unsigned j=0;j<f->nasms;j++)if(f->asms[j].emit_off>size||
+      !x64ra_whole(v,n,(unsigned)f->asms[j].emit_off,0,size))goto done;
+  unsigned dropped=0;
+  for(;it<16;it++){
+    unsigned newcount=0;
+    for(unsigned j=0;j<n;j++)if(!v[j].small){
+      unsigned lo=x64ra_offset(v,n,v[j].start),to=x64ra_offset(v,n,v[j].target);
+      unsigned saving=v[j].end-v[j].start-2u;
+      int64_t d=(int64_t)to-(v[j].target>=v[j].end?saving:0u)-lo-2;
+      if(d>=INT8_MIN&&d<=INT8_MAX){v[j].small=1;++newcount;}
+    }
+    if(!newcount)break;shorts+=newcount;dropped=0;
+    for(unsigned j=0;j<n;j++){if(v[j].small)dropped+=v[j].end-v[j].start-2u;v[j].removed=dropped;}
+  }
+  if(!shorts)goto done;
+  unsigned r=0,w=0;
+  for(unsigned j=0;j<n;j++){const X64RaBranch *b=v+j;unsigned k=b->start-r;
+    memmove(s->bytes+w,s->bytes+r,k);w+=k;
+    unsigned to=x64ra_offset(v,n,b->target),width=b->small?2u:b->end-b->start;
+    int64_t d=(int64_t)to-w-width;
+    if(b->small){
+      if(d<INT8_MIN||d>INT8_MAX){ok=0;goto done;}
+      s->bytes[w]=b->code;s->bytes[w+1]=(uint8_t)d;
+      if(trace>2)fprintf(stderr,"ssa-branch old=%u:%u new=%u:%u target=%u\n",b->start,b->end,w,w+2,to);
+    }else{
+      if(b->code==0xeb)s->bytes[w]=0xe9;else{s->bytes[w]=0x0f;s->bytes[w+1]=0x80u|(b->code&15u);}
+      if(d<INT32_MIN||d>INT32_MAX||!x64_patch_rel32(s,w+width-4,(int32_t)d)){ok=0;goto done;}
+    }
+    w+=width;r=b->end;
+  }
+  memmove(s->bytes+w,s->bytes+r,size-r);s->len=w+size-r;
+  for(unsigned j=0;j<n;j++){
+    unsigned start=x64ra_offset(v,n,v[j].start),end=x64ra_offset(v,n,v[j].end);
+    int64_t d=v[j].small?(int8_t)s->bytes[end-1]:x64ra_disp(s->bytes+end-4);
+    if(start>=end||end>s->len||(int64_t)end+d!=x64ra_offset(v,n,v[j].target)){ok=0;goto done;}
+  }
+#define X64RA_MAP(x) (x)=x64ra_offset(v,n,(unsigned)(x))
+  for(unsigned k=0;k<f->nb;k++){X64RA_MAP(off->block[k]);X64RA_MAP(off->end[k]);}
+  for(unsigned j=0;j<off->nblob_refs;j++)X64RA_MAP(off->blob_refs[j].site);
+  for(unsigned j=0;j<off->nladdr_refs;j++)X64RA_MAP(off->laddr_refs[j].site);
+  for(unsigned j=0;j<pool->refs;j++)X64RA_MAP(pool->site[j]);
+  for(unsigned j=0;j<f->nasms;j++)X64RA_MAP(f->asms[j].emit_off);
+#undef X64RA_MAP
+  if(trace)fprintf(stderr,"ssa-branches branches=%u short=%u bytes_removed=%u rounds=%u\n",n,shorts,dropped,it);
+done:free(v);return ok;
+}

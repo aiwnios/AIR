@@ -94,8 +94,7 @@ static int x64ra_islands(X64Ra *p,const AirFunction *f,const AirAllocation *a,X6
     }
     for(unsigned q=reads[id];q;q=rnext[q-1]){
       unsigned i=q-1,b=p->pb[i];X64RaIslandNode *t=node+b;
-      unsigned tail=(a->last[i]>p->read_end[i]?a->last[i]:p->read_end[i])-1u;
-      unsigned until=tail>=f->block[b].end?x64ra_endpos(f,b):x64ra_at(b,tail)+x64ra_dying(f,i,tail,L);
+      unsigned until=x64ra_capture_bound(p,f,a,L,i);
       if(t->stamp!=id||until>t->hi||x64ra_at(b,i)<t->lo)goto done;
       if(!t->read||q<t->read)t->read=q;
       ++t->nread;t->units+=(uint64_t)p->read_units[i]*x64ra_w(p,b);
@@ -130,7 +129,7 @@ static int x64ra_islands(X64Ra *p,const AirFunction *f,const AirAllocation *a,X6
       if(b==entry){
         if(!h->phi&&h->distinct<2)continue;
         if(!h->phi)start=x64ra_at(b,h->read-1u);
-        int exclusive=h->phi&&!outside[id]&&h->terms==all[id];
+        int exclusive=h->phi&&!outside[id]&&(!p->loop_required||!p->loop_required[id])&&h->terms==all[id];
         uint64_t cost=(uint64_t)(exclusive?0u:2u)*x64ra_w(p,b);
         if(h->total<=cost||p->bank.n+1>=p->shape_cap||p->bank.n-base+1>=8192u)continue;
         unsigned c=++p->bank.n;h->id=c;p->def[c]=b+1;
@@ -180,6 +179,8 @@ done:free(u);free(node);free(list);free(roots);return ok;
  * At every non-materializing entry ALL real predecessors must carry the
  * same child to exit. Normal reads must lie inside a proved segment. */
 static int x64ra_verify_islands(const X64Ra *p,const AirFunction *f,const AirAllocation *alloc){
+  if(p->loop_required&&p->only_region)for(unsigned i=1;i<=p->x->max_id;i++)
+    if(p->loop_required[i]&&p->only_region[i])return 0;
   if(!p->islands)return 1;
   unsigned nb=f->nb,nv=f->nv,edges=p->roff[nb],oe=p->ne?p->x->graph.off[p->x->graph.n]:0;
   unsigned *u=calloc(8ull*nb+p->bank.n+3ull+nv+edges+oe,sizeof *u);if(!u)return 0;

@@ -5,6 +5,21 @@
  * consult this ledger. A unit represents an avoided memory operand; a forced
  * register also avoids a separate scratch reload instruction. */
 #pragma once
+/* One row per selected operand, not per AIR use. The owning consumer and
+ * its capture phase survive through final physical binding. Repeated call
+ * arguments and SIB base/index coincidences retain their multiplicity. */
+static int x64ra_operand(X64Ra *p,unsigned ref,unsigned use,unsigned units,unsigned phase,unsigned edge){
+  if(p->noperand>=524288u)return 0;
+  if(p->noperand==p->coperand){unsigned nc=p->coperand?2u*p->coperand:128u;
+    void *s=realloc(p->operand,(size_t)nc*sizeof *p->operand);if(!s)return 0;p->operand=s;p->coperand=nc;}
+  p->operand[p->noperand++]=(X64RaOperand){ref,use,(uint8_t)units,(uint8_t)phase,(uint8_t)edge};return 1;
+}
+static unsigned x64ra_capture_bound(const X64Ra *p,const AirFunction *f,const AirAllocation *a,
+                                    const X64Layout *L,unsigned i){
+  if(p->until&&p->until[i])return p->until[i];
+  unsigned b=p->pb[i],last=(a->last[i]>p->read_end[i]?a->last[i]:p->read_end[i])-1u;
+  return last>=f->block[b].end?x64ra_endpos(f,b):x64ra_at(b,last)+x64ra_dying(f,i,last,L);
+}
 static int x64ra_read_leaf(X64Ra *p,const AirFunction *f,const AirAllocation *a,
                           const X64Layout *L,unsigned vi,unsigned at,unsigned units,
                           unsigned b,int edge,unsigned depth,unsigned *budget) {
@@ -12,6 +27,8 @@ static int x64ra_read_leaf(X64Ra *p,const AirFunction *f,const AirAllocation *a,
   if(!*budget||depth>12)return 0;--*budget;
   if(p->map[vi]){
     if(p->pb[vi]!=b||vi>at)return 0;
+    unsigned phase=at>=f->block[b].end?3u:x64ra_dying(f,vi,at,L);
+    if(!x64ra_operand(p,vi,at,units,phase,(unsigned)edge))return 0;
     ++p->read_count[vi];p->read_units[vi]+=units;
     if(p->read_end[vi]<at+1)p->read_end[vi]=at+1;
     if(edge)p->edge_read[vi]=1;
@@ -55,15 +72,15 @@ static int x64ra_record_reads(X64Ra *p,const AirFunction *f,const AirAllocation 
 #define RA_READ(v,at,units,edge) do{if(!x64ra_read_leaf(p,f,a,L,(v),(at),(units),b,(edge),0,&budget))return 0;}while(0)
   unsigned nread=0,expanded=0;
   for(unsigned b=0;b<f->nb;b++){
-    const AirBlock *bb=f->block+b;
+    const AirBlock *bb=f->block+b;int terminal=x64_terminal_cmp(f,a,bb);
     for(unsigned i=bb->start;i<bb->end;i++){
       const AirValue *v=f->v+i;if(!a->last[i]||a->spill[i]<-1)continue;
       if(p->bind.skip[i]&&v->op==AIR_VSET&&p->edge_of[i]){
         unsigned dst=p->var[v->imm];
-        if(p->selected_demand[dst])RA_READ(v->a,i,1,1);
+        if(p->selected_demand[dst])RA_READ(v->a,bb->end,1,1);
         continue;
       }
-      if(p->bind.skip[i])continue;
+      if(p->bind.skip[i]||(int)i==terminal)continue;
       if(v->op==AIR_CALL){
         const AirCall *c=f->calls+v->aux;
         if(!c->is_short)RA_READ(v->a,i,2,0);
@@ -88,6 +105,9 @@ static int x64ra_record_reads(X64Ra *p,const AirFunction *f,const AirAllocation 
       if(a->spill[r]==AIR_MASKED_BRANCH_FUSED){
         AirMaskedBranch m=air_selected_masked_branch(f,bb);
         RA_READ(m.a,bb->end,2,0);if(!m.literal)RA_READ(m.b,bb->end,1,0);
+      }else if(terminal>=0){
+        const AirValue *cv=f->v+r;
+        RA_READ(cv->a,bb->end,2,0);RA_READ(cv->b,bb->end,1,0);
       }else RA_READ(r,bb->end,2,0);
     }
     for(unsigned i=bb->start;i<bb->end;i++)if(p->read_count[i]){
