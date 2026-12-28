@@ -35,5 +35,9 @@ int main(void){
   CHECK(x64ra_seg(&b,1,1,5)&&x64ra_seg(&b,1,9,10)&&x64ra_seg(&b,2,5,9)&&x64ra_seg(&b,3,7,10));
   CHECK(x64ra_seg(&b,4,0,9)&&x64ra_seg(&b,5,0,9));CHECK(x64ra_place_all(&b));
   CHECK(obj[1].color==1&&obj[2].color==1&&obj[3].color==-1&&obj[4].color==-1&&obj[5].color==2&&obj[5].bridge);
+  free(b.seg);memset(obj,0,sizeof obj);b=(X64RaBank){.obj=obj,.n=2,.budget=50000};
+  obj[1]=(X64RaObj){.mask=6,.benefit=200};obj[2]=(X64RaObj){.mask=2,.benefit=100};
+  CHECK(x64ra_seg(&b,1,1,20)&&x64ra_seg(&b,2,2,5)&&x64ra_place_all(&b));
+  CHECK(obj[1].color==2&&obj[2].color==1&&b.relocations==1);
   free(b.seg);return 0;
 }

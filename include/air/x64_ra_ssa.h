@@ -30,7 +30,7 @@ static inline void x64ra_free(X64Ra *p) {
   free(p->roff);free(p->from);free(p->freq_at);free(p->first);free(p->count);free(p->use);
   free(p->entry_head);free(p->entry_next);free(p->entry_mark);
   free(p->edge);free(p->bar_pos);free(p->bar_g);free(p->bar_x);free(p->bar_id);
-  free(p->bind.skip);free(p->bind.index);free(p->bind.length);free(p->bind.steps);
+  free(p->bind.bridge_at);free(p->bind.skip);free(p->bind.index);free(p->bind.length);free(p->bind.steps);
   free(p->bank.obj);free(p->bank.seg);x64_region_freq_free(&p->freq);*p=(X64Ra){0};
 }
 static int x64ra_home(X64Ra *p,unsigned id) {
@@ -150,7 +150,11 @@ static unsigned x64ra_dying(const AirFunction *f,unsigned i,unsigned t,const X64
 static unsigned x64ra_endpos(const AirFunction *f,unsigned b){return x64ra_at(b,f->block[b].end)+4u;}
 static int x64ra_ranges(X64Ra *p,const AirFunction *f) {
   for(unsigned id=1;id<=p->bank.n;id++){
-    if(!p->first[id]||!p->def[id])continue;
+    if(!p->first[id])continue;
+    if(!p->def[id]){
+      if(p->trace)fprintf(stderr,"ssa-residency missing definition id=%u\n",id);
+      return 0;
+    }
     unsigned top=0,db=p->def[id]-1;
     for(unsigned u=p->first[id];u;u=p->use[u].next) {
       unsigned b=p->use[u].b;
@@ -212,7 +216,7 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
 #define RA_BUF(field,n) do{p->field=calloc((size_t)(n)+1,sizeof *p->field);if(!p->field)return 0;}while(0)
   RA_BUF(map,f->nv);RA_BUF(var,f->nvars);RA_BUF(which,N);RA_BUF(def,N);RA_BUF(uses,N);RA_BUF(start,N);
   RA_BUF(first,N);RA_BUF(count,N);RA_BUF(end,f->nb);RA_BUF(stamp,f->nb);RA_BUF(queue,f->nb);
-  RA_BUF(pb,f->nv);RA_BUF(edge_of,f->nv);RA_BUF(bind.skip,f->nv);
+  RA_BUF(pb,f->nv);RA_BUF(edge_of,f->nv);RA_BUF(bind.skip,f->nv);RA_BUF(bind.bridge_at,f->nv);
   RA_BUF(bar_pos,f->nv);RA_BUF(bar_id,f->nv);RA_BUF(bar_g,f->nv);RA_BUF(bar_x,f->nv);
   RA_BUF(bind.index,f->nb);RA_BUF(bind.length,f->nb);
   p->ucap=2u*f->nv+x->ni+8u;RA_BUF(use,p->ucap);
@@ -284,7 +288,14 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
         unsigned id=p->map[v->a],dst=p->var[v->imm];
         if(!p->edge_of[i]){
           /* A folded/literal definition may still need a genuine store. */
-          if(!id || id!=dst)p->bind.skip[i]=0;
+          if(!id || id!=dst){
+            /* The selected source may be folded, notably a materialized
+             * literal. The real write defines the SSA home at this point;
+             * the remote reads cannot be left with an unassigned temp. */
+            if(!dst||p->def[dst])return 0;
+            p->bind.skip[i]=0;p->def[dst]=b+1u;p->start[dst]=x64ra_at(b,i);
+            p->bank.obj[dst].benefit+=w;
+          }
           continue;
         }
         if(id){
@@ -306,6 +317,8 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
       if(v->op==AIR_CALL){
         const AirCall *c=f->calls+v->aux;
         for(unsigned j=0;j<c->nargs;j++){unsigned id=p->map[f->call_args[c->arg_start+j].val];if(id)p->bank.obj[id].benefit+=2u*w;}
+        if(!c->is_short&&p->map[v->a])p->bank.obj[p->map[v->a]].benefit+=3u*w;
+        if(c->has_vargc_val&&p->map[c->vargc_val])p->bank.obj[p->map[c->vargc_val]].benefit+=w;
       }
     }
     if(air_exit_has_value(f->block[b].exit)){
@@ -508,9 +521,22 @@ static int x64ra_slot_cmp(const void *pa,const void *pb){
   const X64RaSlotRange *a=pa,*b=pb;
   return a->lo!=b->lo?(a->lo<b->lo?-1:1):(a->id>b->id)-(a->id<b->id);
 }
+/* Small numeric min-heaps: active uses packed (end,slot), free uses slot
+ * alone. Reuse the lowest eligible slot in O(S log S), even on high pressure. */
+static void x64ra_heap_push(uint64_t *a,unsigned *n,uint64_t v) {
+  unsigned i=(*n)++;while(i){unsigned parent=(i-1)/2;
+    if(a[parent]<=v)break;a[i]=a[parent];i=parent;}
+  a[i]=v;
+}
+static uint64_t x64ra_heap_pop(uint64_t *a,unsigned *n) {
+  uint64_t top=a[0],v=a[--*n];unsigned i=0;
+  while(2*i+1<*n){unsigned k=2*i+1;if(k+1<*n&&a[k+1]<a[k])++k;
+    if(a[k]>=v)break;a[i]=a[k];i=k;}
+  a[i]=v;return top;
+}
 static int x64ra_assign_slots(X64Ra *p,unsigned *slots) {
   X64RaSlotRange *q=malloc((size_t)(p->bank.n+1)*sizeof *q);
-  unsigned *ends=malloc((size_t)(p->bank.n+1)*sizeof *ends);
+  uint64_t *ends=malloc(2u*(size_t)(p->bank.n+1)*sizeof *ends);
   if(!q||!ends){free(q);free(ends);return 0;}
   unsigned n=0,used=0;
   for(unsigned id=1;id<=p->bank.n;id++){
@@ -522,9 +548,13 @@ static int x64ra_assign_slots(X64Ra *p,unsigned *slots) {
     q[n++]=(X64RaSlotRange){id,lo,hi};
   }
   qsort(q,n,sizeof *q,x64ra_slot_cmp);
+  uint64_t *free_slots=ends+p->bank.n+1;unsigned active=0,available=0;
   for(unsigned i=0;i<n;i++){
-    unsigned slot=0;while(slot<used&&ends[slot]>q[i].lo)slot++;
-    if(slot==used)used++;ends[slot]=q[i].hi;p->bank.obj[q[i].id].slot=(int)slot;
+    while(active&&(ends[0]>>32)<=q[i].lo)
+      x64ra_heap_push(free_slots,&available,(uint32_t)x64ra_heap_pop(ends,&active));
+    unsigned slot=available?(unsigned)x64ra_heap_pop(free_slots,&available):used++;
+    x64ra_heap_push(ends,&active,((uint64_t)q[i].hi<<32)|slot);
+    p->bank.obj[q[i].id].slot=(int)slot;
   }
   *slots=used;free(q);free(ends);return 1;
 }
@@ -663,7 +693,7 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
   X64Ra *p=ctx;AirCross *x=p->x;unsigned slots=0;
   if(L->abi.explicit_profile||f->nv>131072u||f->nb>8192u)return 0;
   p->bank.budget=128ull*(f->nv+f->nb+x->ni+32u);
-  p->bank.open_cost=2u*64u;
+  p->bank.open_cost=2u*64u;p->bank.trace=p->trace;
   if(!x64ra_shape(p,f,a,L)){if(p->trace)fprintf(stderr,"ssa-residency decline shape blocks=%u\n",f->nb);return 0;}
   if(!x64ra_slots(p,f,a)){if(p->trace)fprintf(stderr,"ssa-residency decline mutable liveness\n");return 0;}
   if(f->frame_size>=8&&!f->nasms) {
@@ -722,14 +752,14 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
     a->reg[i]=-1;unsigned id=p->map[i];if(!id||a->spill[i]<-1)continue;
     X64RaObj *o=p->bank.obj+id;if(o->color<0&&o->slot<0)continue;
     a->reg[i]=o->color;a->spill[i]=o->slot;
-    if(o->bridge)L->graph_splits=1;
+    if(o->bridge&&o->color>=0){L->graph_splits=1;p->bind.bridge_at[i]=o->save_at+1;}
   }
   a->slots=a->var_slots=slots;
   p->bind.ids=p->map;p->bind.var_ids=p->var;p->bind.trace=p->trace;
   if(!x64ra_resolve(p,f,L)){if(p->trace)fprintf(stderr,"ssa-residency decline edge proof\n");return 0;}
   x64ra_thread_empty(p);
-  if(p->trace)fprintf(stderr,"ssa-residency applied blocks=%u selected=%u values=%u segments=%u slots=%u edges=%u steps=%u reload_regions=%u swaps=%llu\n",
-    x->f->nb,f->nb,p->bank.n,p->bank.ns,slots,p->ne,p->bind.used,p->regions,(unsigned long long)p->bank.exchanges);
+  if(p->trace)fprintf(stderr,"ssa-residency applied blocks=%u selected=%u values=%u segments=%u slots=%u edges=%u steps=%u reload_regions=%u swaps=%llu rehomes=%llu remaining=%llu\n",
+    x->f->nb,f->nb,p->bank.n,p->bank.ns,slots,p->ne,p->bind.used,p->regions,(unsigned long long)p->bank.exchanges,(unsigned long long)p->bank.relocations,(unsigned long long)p->bank.budget);
   return 1;
 }
 /* Distinguish data that really enters AND leaves a block without a

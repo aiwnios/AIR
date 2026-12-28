@@ -445,7 +445,7 @@ typedef struct X64Layout X64Layout;
 typedef struct {
   void *ctx; int (*assign)(void *,const AirFunction *,AirAllocation *,X64Layout *);
   uint8_t *skip;
-  const unsigned *ids,*var_ids; int trace;
+  const unsigned *ids,*var_ids; unsigned *bridge_at;int trace;
   /* Flat indexed physical programs; the index is one plus the step offset. */
   unsigned *index,*length;X64RaCopy *steps;unsigned used,cap;
 } X64RaBinding;
@@ -4375,6 +4375,7 @@ static int x64_graph_call_bridge(X64Stream *s, const AirFunction *f, const AirAl
   if (start < b->start) start = b->start;
   for (unsigned i = start; i < pos; i++) {
     if (a->last[i] <= pos + 1 || a->reg[i] < 0 || a->spill[i] < 0) continue;
+    if(l->holes&&l->holes->residency&&l->holes->residency->bridge_at[i]!=pos+1)continue;
     unsigned r = (unsigned)a->reg[i];
     int d = x64_spill_disp(l, a->spill[i]);
     if (!x64_ensure(s, 16)) return 0;
@@ -4492,6 +4493,7 @@ static unsigned x64_read_gpr(X64Stream *s, const AirFunction *f,
     return scratch;
   }
   if (spill == X64_REMAT) return x64_remat_gpr(s, f, a, L, id, scratch);
+  if(L->holes&&L->holes->residency&&spill<0){s->failed=1;return scratch;}
   x64_load_mem(s, scratch, 5 /* rbp */, x64_spill_disp(L, spill), 8, 0);
   return scratch;
 }
@@ -4581,6 +4583,7 @@ static unsigned x64_read_xmm(X64Stream *s, const AirFunction *f,
     return scratch_xmm;
   }
   if (spill == X64_REMAT) return x64_remat_xmm(s, f, a, L, id, scratch_xmm);
+  if(L->holes&&L->holes->residency&&spill<0){s->failed=1;return scratch_xmm;}
   if (f->v[id].type == AIR_SVEC) {
     x64_vec_load(s, air_val_vec_bytes(&f->v[id]), scratch_xmm, 5 /* rbp */, x64_spill_disp(L, spill));
   } else {

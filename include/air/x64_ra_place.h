@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <stdio.h>
 typedef struct {
   unsigned start,end,obj,next,left,right,prio;
 } X64RaSeg;
@@ -21,7 +22,7 @@ typedef struct {
   X64RaObj *obj; X64RaSeg *seg;
   unsigned n,ns,cap,tree[2][16];
   uint16_t saved,opened;
-  uint64_t budget,open_cost,exchanges;
+  uint64_t budget,open_cost,exchanges,relocations;int trace;
 } X64RaBank;
 enum { X64_RA_MAX_VICTIMS=8 };
 static inline unsigned x64ra_hash(unsigned a) {
@@ -77,7 +78,7 @@ static inline int x64ra_query(X64RaBank *p,unsigned r,unsigned lo,unsigned hi,
       if(v->n==X64_RA_MAX_VICTIMS || p->obj[s->obj].evicted)return 0;
       v->ids[v->n++]=s->obj;
       v->cost+=p->obj[s->obj].benefit;
-      if(v->cost>=limit)return 0;
+      if(v->n>1 && v->cost>=limit)return 0;
     }
   }
   return hi<=s->end||x64ra_query(p,s->right,lo,hi,v,limit);
@@ -89,6 +90,28 @@ static inline void x64ra_color(X64RaBank *p,unsigned id,int r) {
     *tree=r<0?x64ra_erase(p->seg,*tree,k):x64ra_insert(p->seg,*tree,k);
   o->color=r;
   if(r>=0&&!o->cls&&(p->saved&(1u<<r)))p->opened|=1u<<r;
+}
+/* One-hop recoloring classifies a clash with an alternative as a move,
+ * not a full spill. No recursive eviction. The old and replacement masks
+ * include their own call-bridge costs and callee-open costs. */
+static inline int x64ra_rehome(X64RaBank *p,unsigned id,unsigned avoid,
+                              uint64_t *price,unsigned *bridge) {
+  X64RaObj *o=p->obj+id; int prior=o->color,pick=-1;
+  for(unsigned m=(o->mask|o->bridge_mask)&~(1u<<avoid);m;m&=m-1u){
+    unsigned r=__builtin_ctz(m),split=!(o->mask&(1u<<r));
+    uint64_t cost=split?o->split_allowed:0;
+    if(!o->cls&&(p->saved&~p->opened&(1u<<r)))cost+=p->open_cost;
+    if(o->aff&&p->obj[o->aff].color==prior)cost+=o->aff_w;
+    if(o->bridge){uint64_t refund=o->split_allowed;cost=cost>refund?cost-refund:0;}
+    if(cost>=*price)continue;
+    int clear=1;
+    for(unsigned k=o->first;k&&clear;k=p->seg[k].next){
+      X64RaVictims v={0};
+      clear=x64ra_query(p,p->tree[o->cls][r],p->seg[k].start,p->seg[k].end,&v,1)&&!v.n;
+    }
+    if(clear){pick=(int)r;*price=cost;*bridge=split;if(!cost)break;}
+  }
+  return pick;
 }
 typedef struct {uint64_t benefit;unsigned id;} X64RaPriority;
 static inline int x64ra_priority(const void *pa,const void *pb) {
@@ -113,7 +136,7 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
   for(unsigned pass=0;pass<2 && p->budget;pass++)for(unsigned i=0;i<n&&p->budget;i++){
     unsigned id=q[i].id;X64RaObj *o=p->obj+id;
     if(o->color>=0 || (pass&&!o->evicted))continue;
-    int best=-1;unsigned bridge=0;uint64_t best_gain=0;X64RaVictims best_v={0};
+    int best=-1,alt=-1;unsigned bridge=0,alt_bridge=0;uint64_t best_gain=0,best_cost=0;X64RaVictims best_v={0};
     for(unsigned m=o->mask|o->bridge_mask;m;m&=m-1u) {
       unsigned r=__builtin_ctz(m);X64RaVictims v={0};
       unsigned need_bridge=!(o->mask&(1u<<r));
@@ -121,18 +144,29 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
       if(o->aff&&p->obj[o->aff].color==(int)r)gain+=o->aff_w;
       uint64_t cost=(!o->cls && (p->saved&~p->opened&(1u<<r)))?p->open_cost:0;
       if(need_bridge)cost+=o->split_allowed;
-      if(cost>=gain)continue;
+      /* Costs are nonnegative; don't query the occupancy tree for an
+       * alternative that cannot improve the deterministic current winner. */
+      if(cost>=gain||gain-cost<=best_gain)continue;
       int ok=1;
       for(unsigned k=o->first;k&&ok;k=p->seg[k].next)
         ok=x64ra_query(p,p->tree[o->cls][r],p->seg[k].start,p->seg[k].end,
-                      &v,gain-cost);
-      if(!ok||cost+v.cost>=gain||((pass||!exchange)&&v.n))continue;
+                      &v,gain-cost-best_gain);
+      if(!ok||((pass||!exchange)&&v.n))continue;
+      int rehome=-1;unsigned rebridge=0;
+      if(v.n==1 && p->budget)
+        rehome=x64ra_rehome(p,v.ids[0],r,&v.cost,&rebridge);
+      if(cost+v.cost>=gain)continue;
       gain-=cost+v.cost;
-      if(gain>best_gain){best_gain=gain;best=(int)r;best_v=v;bridge=need_bridge;}
+      if(gain>best_gain){best_gain=gain;best=(int)r;best_v=v;bridge=need_bridge;
+        alt=rehome;alt_bridge=rebridge;best_cost=cost+v.cost;}
     }
+    if(p->trace>1)fprintf(stderr,"ssa-bid id=%u class=%u weight=%llu legal=%x bridges=%x pick=%d gain=%llu opportunity=%llu conflicts=%u alt=%d remaining=%llu\n",
+       id,o->cls,(unsigned long long)o->benefit,o->mask,o->bridge_mask,best,
+       (unsigned long long)best_gain,(unsigned long long)best_cost,best_v.n,alt,(unsigned long long)p->budget);
     if(best<0)continue;
     for(unsigned k=0;k<best_v.n;k++){
       unsigned u=best_v.ids[k];x64ra_color(p,u,-1);p->obj[u].evicted=1;p->exchanges++;
+      if(alt>=0){x64ra_color(p,u,alt);p->obj[u].bridge=(uint8_t)alt_bridge;p->relocations++;}
     }
     x64ra_color(p,id,best);o->bridge=(uint8_t)bridge;
   }
