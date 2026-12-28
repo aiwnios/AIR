@@ -31,6 +31,7 @@ typedef struct {
   unsigned hole_local, hole_segments, hole_frames, hole_vars;
   int use_direct_exports;
   unsigned direct_exports, direct_reads, direct_rejected, placement_steps;
+  int native_scalar_residency; /* producer requests the new scalar engine when enabled */
   const char *trace_name; /* borrowed diagnostic identity; no semantic decisions */
 } AirCrossRequest;
 

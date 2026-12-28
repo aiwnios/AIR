@@ -312,7 +312,11 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
       p->pb[i]=b;const AirValue *v=f->v+i;
       unsigned gm,xm,at=x64ra_at(b,i);
       if(!x64ra_roles(f,i,L,&gm,&xm)){if(p->trace)fprintf(stderr,"ssa-residency decline machine-role op=%u\n",(unsigned)v->op);return 0;}
-      if(v->op==AIR_CALL)p->parallel_call[i]=x64_parallel_call_ok(f,L,f->calls+v->aux);
+      if(v->op==AIR_CALL){
+        /* The selected adapter runs liveness, not generic optimization.
+         * Even a zero-spill caller must not get a leaf/no-frame prologue. */
+        a->has_calls=1;p->parallel_call[i]=x64_parallel_call_ok(f,L,f->calls+v->aux);
+      }
       if(gm||xm){
         unsigned z=p->nbars++;p->bar_pos[z]=at+(v->op==AIR_CALL?2u:0u);
         p->bar_id[z]=i;p->bar_g[z]=gm;p->bar_x[z]=xm;
@@ -963,7 +967,13 @@ done:free(bits);free(queued);return out;
 }
 static int x64ra_requested(const AirFunction *f,const AirCrossRequest *req) {
   const char *opt=getenv("AIR_X64_SSA_RESIDENCY");
-  if(!f->is_aot||!opt||strcmp(opt,"1"))return 0;
+  if(!f->is_aot||!req||!req->native_scalar_residency||!opt||strcmp(opt,"1"))return 0;
+  /* Known unsupported metadata must retain its established allocator,
+   * line map and rollback policy from before scheduling, not merely
+   * fail a new trial and silently lose the old native request. */
+  if(f->x64_cfi||f->x64_debug||f->block_counts||f->branch_prob||
+     f->abi_profile||f->npins||f->has_setjmp||f->is_vararg||f->sysv_ret_abi||
+     f->x64_gnu_setjmp||f->bc_fail_fn||f->c_preserve_none||f->x64_no_sse||f->x64_no_x87)return 0;
   /* Independent-function bisection. Absent outside diagnostic invocations. */
   const char *filter=getenv("AIR_RA_DEBUG_FUNCTIONS");
   if(!filter||!filter[0])return 1;

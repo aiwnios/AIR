@@ -127,7 +127,54 @@ static void check_sysv(int stack_and_fp) {
   assert(munmap(code,size)==0);
 }
 
+#include "air/cross_source.h"
+#include "air/tier.h"
+/* Dynamic argc is consumed at DIFFERENT subpositions on the integer-only
+ * parallel path and the general (stack/XMM) path. Construct a real SSA phi
+ * for it. Fill all six outgoing integer destinations with unrelated words:
+ * the count is not recoverable from any of the positional arguments. */
+static void check_cross_count(unsigned mixed,unsigned across){
+  AirValue v[64]={0};AirBlock b[4]={0};AirVar var={AIR_U64,12};
+  AirCallArg args[8]={0};AirCall c={.nargs=mixed?8:6,.is_vararg=1,.has_vargc_val=1};
+  unsigned n=0,st=0;
+#define CV(OP,A,B,I) (v[n]=(AirValue){.op=AIR_##OP,.type=AIR_U64,.a=(A),.b=(B),.imm=(I)},n++)
+#define CB(K,E,R,T) (b[K]=(AirBlock){.start=st,.end=n,.exit=(E),.result=(R),.target=(T)},st=n)
+  unsigned arg=CV(ARG,0,0,0);CV(VSET,arg,0,0);
+  unsigned one=CV(IMM,0,0,1),cond=CV(AND,arg,one,0);
+  CB(0,AIR_JNZ,cond,2);
+  for(unsigned j=1;j<=2;j++){
+    unsigned old=CV(VGET,0,0,0),k=CV(IMM,0,0,j==1?7:13),next=CV(ADD,old,k,0);
+    CV(VSET,next,0,0);CB(j,AIR_JMP,0,3);
+  }
+  unsigned count=CV(VGET,0,0,0);c.vargc_val=count;
+  for(unsigned j=0;j<(mixed?7u:6u);j++)args[j].val=CV(IMM,0,0,23u+11u*j);
+  if(mixed){args[7].is_f64=1;args[7].val=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_F64,.imm=UINT64_C(0x4008000000000000)};}
+  unsigned fn=CV(IMM,0,0,(uintptr_t)count_and_words),res=CV(CALL,fn,0,0);
+  if(across)res=CV(ADD,res,count,0);
+  CB(3,AIR_RET,res,0);
+#undef CV
+#undef CB
+  uint8_t fp=0;AirFunction input={.is_aot=1,.v=v,.nv=n,.block=b,.nb=4,.vars=&var,.nvars=1,
+      .argc=1,.param_f64=&fp,.calls=&c,.ncalls=1,.call_args=args,.ncall_args=c.nargs},f={0};
+  AirCrossSource source={1,42,AIR_U64,1,64,1};AirCrossRequest req={.source=&source,.count=1,.allocate=1,.trace_name="dynamic_count_contract",.native_scalar_residency=1};
+  AirMachineCode mc={0};AirCompileError err={0};
+  assert(air_function_clone(&input,&f));
+  assert(air_compile_cross(&f,&mc,NULL,&err,&req)&&req.allocated&&req.phis);
+  unsigned char *code=mmap(NULL,mc.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);assert(code!=MAP_FAILED);
+  memcpy(code,mc.bytes,mc.size);assert(!mprotect(code,mc.size,PROT_READ|PROT_EXEC));
+  uint64_t (*volatile call)(uint64_t)=(uint64_t(*)(uint64_t))code;
+  for(uint64_t i=0;i<513;i++){
+    uint64_t x=i+(i&1?13:7);
+    uint64_t got=call(i),want=((x&255)<<8)+mixed+23+2*34+4*45+(across?x:0);
+    if(got!=want)fprintf(stderr,"dynamic argc mixed=%u across=%u input=%llu got=%llu expected=%llu\n",mixed,across,(unsigned long long)i,(unsigned long long)got,(unsigned long long)want);
+    assert(got==want);
+  }
+  assert(!munmap(code,mc.size));air_machine_code_dispose(&mc);air_function_free(&f);
+}
+
 int main(void) {
+  assert(!setenv("AIR_X64_SSA_RESIDENCY","1",1));
+  for(unsigned m=0;m<2;m++)for(unsigned a=0;a<2;a++)check_cross_count(m,a);
   for(int s=0;s<2;s++) for(int d=0;d<2;d++) check_legacy(s,d);
   check_sysv(0); check_sysv(1);
   puts("SysV variadics: GPR cycles, dynamic count, short/indirect calls, %ah and real C va_list with XMM/stack passed");
