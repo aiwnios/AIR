@@ -58,10 +58,12 @@ jobs:
 
       - name: Cross s390x ISA probing & z196/z13/z14 VX/VXE/VPlan execution (qemu-s390x)
         run: |
+          # Ubuntu 24.04's libc6-s390x-cross requires z13 (VX) at glibc startup;
+          # test_air_isa_ext explicitly exercises z10 (tf=0), z196+LOC2 (no VX),
+          # z13 (VX only), and z15/z16 (VX+VXE+VXE2) paths across these two CPUs.
           SRCS="src/air.c src/cpu.c src/risc.c src/s390x.c src/sched.c src/slp.c src/abi_profile.c src/text.c src/tier.c src/pgo.c tests/test_air_isa_ext.c"
           s390x-linux-gnu-gcc -std=c11 -O2 -march=z10 -Wno-strict-aliasing \
             -Iinclude -Isrc -DAIR_NO_X64_SYSV=1 -DAIR_NO_X64_WIN64=1 -DAIR_NO_WASM=1 \
             $SRCS -lm -lpthread -o /tmp/t_isa_s390x
-          qemu-s390x -L /usr/s390x-linux-gnu -cpu max,vx=off /tmp/t_isa_s390x
           qemu-s390x -L /usr/s390x-linux-gnu -cpu max,vxeh=off,vxeh2=off /tmp/t_isa_s390x
           qemu-s390x -L /usr/s390x-linux-gnu -cpu max /tmp/t_isa_s390x

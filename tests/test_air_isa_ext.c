@@ -441,6 +441,11 @@ int main(void) {
     test_vplan_autovec(isa.target_features);
   }
 #if defined(__s390x__)
+  if (isa.target_features & AIR_FEATURE_S390_Z196) {
+    uint32_t z196_tf = isa.target_features & (AIR_FEATURE_S390_Z196 | AIR_FEATURE_S390_LOC2);
+    test_scalar_ext(z196_tf);
+    test_vplan_autovec(z196_tf);
+  }
   if (isa.target_features & AIR_FEATURE_S390_VX)
     test_vec128(isa.target_features, (isa.target_features & AIR_FEATURE_S390_VXE) != 0);
 #elif defined(__riscv) && (__riscv_xlen == 64)
