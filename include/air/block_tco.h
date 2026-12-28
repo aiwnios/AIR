@@ -13,6 +13,7 @@
  *    jump (`jmp` / `br` / `jalr x0` / `br r1`) when arguments fit in registers.
  */
 #pragma once
+#include "block_cfg.h"
 #include "block_ir.h"
 #include "air_aa.h"
 #include <stdlib.h>
@@ -237,6 +238,7 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
                                                int is_void_ret) {
   if (!air_tco_function_eligible(f)) return 0;
   if (!f->ncalls || f->nb + 1 > AIR_MAX_BLOCKS) return 0;
+  (void)air_cfg_thread_calls(f);
 
   uint8_t *is_tco = (uint8_t *)calloc(f->nb, 1);
   unsigned *tail_id = (unsigned *)calloc(f->nb, sizeof *tail_id);
@@ -493,6 +495,7 @@ static inline unsigned air_optimize_tail_recursion(AirFunction *f, uint64_t self
 static unsigned air_mark_sibling_tail_calls(AirFunction *f) {
   if (air_function_feature_enabled(f, AIR_OPT_FEATURE_NO_SIBLING_TCO)) return 0;
   if (!air_tco_function_eligible(f) || f->bc_fail_fn || !f->ncalls) return 0;
+  (void)air_cfg_thread_calls(f);
 
   unsigned marked = 0;
   for (unsigned k = 0; k < f->nb; k++) {

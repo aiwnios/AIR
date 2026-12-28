@@ -423,3 +423,52 @@ static inline unsigned air_cfg_thread_jumps(AirFunction *f, unsigned budget,
   if (stack != stack_buf) free(stack);
   return rewrites;
 }
+
+/* Bounded call/return threading over the CFG: when block `k` ends in
+ * `VSET ret_var, val; JMP/NEXT t` (across empty forwarders) and `t` is a pure
+ * return stub (`VGET ret_var; [COPY]*; RET`), thread `RET val` directly into
+ * block `k` and drop the dead `VSET`. Exposes tail-position calls inside
+ * `if/else` and `switch` merge epilogues directly to self- and sibling-TCO. */
+static inline unsigned air_cfg_thread_calls(AirFunction *f) {
+  if (!f || f->nb <= 1 || !f->nvars || f->nasms) return 0;
+  unsigned threaded = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    AirBlock *b = &f->block[k];
+    unsigned dest;
+    if (b->exit == AIR_JMP) dest = b->target;
+    else if (b->exit == AIR_NEXT && k + 1 < f->nb) dest = k + 1;
+    else continue;
+    dest = air_cfg_follow_forwarders(f, dest, 8);
+    if (dest == k || dest >= f->nb) continue;
+    const AirBlock *t = &f->block[dest];
+    if (t->exit != AIR_RET || t->start >= t->end) continue;
+
+    int pure = 1;
+    for (unsigned i = t->start; i < t->end; i++) {
+      AirOp op = f->v[i].op;
+      if (op != AIR_NOP && op != AIR_COPY && op != AIR_VGET) { pure = 0; break; }
+    }
+    if (!pure) continue;
+    unsigned r = t->result;
+    while (r >= t->start && r < t->end && f->v[r].op == AIR_COPY) r = f->v[r].a;
+    if (r < t->start || r >= t->end || f->v[r].op != AIR_VGET) continue;
+    uint64_t ret_var = f->v[r].imm;
+    if (ret_var >= f->nvars || f->vars[ret_var].type == AIR_SVEC) continue;
+
+    unsigned last = b->end;
+    while (last > b->start && f->v[last - 1].op == AIR_NOP) last--;
+    if (last <= b->start) continue;
+    AirValue *sv = &f->v[last - 1];
+    if (sv->op != AIR_VSET || sv->imm != ret_var) continue;
+    unsigned val = sv->a;
+    if (val < b->start || val >= last - 1) continue;
+    if (f->v[val].type != f->v[t->result].type) continue;
+
+    sv->op = AIR_NOP;
+    b->exit = AIR_RET;
+    b->result = val;
+    b->target = 0;
+    threaded++;
+  }
+  return threaded;
+}

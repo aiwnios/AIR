@@ -17,6 +17,7 @@
 
 #include "air/air.h"
 #include "air/block_cfg.h"
+#include "air/block_tco.h"
 #include "air/cfg_wide_liveness.h"
 
 static void switch_fixture(AirValue *v, AirBlock *b, AirSwitch *sw,
@@ -390,12 +391,58 @@ static void relocate_block_operands(void) {
   assert(moved.a==11 && moved.imm==12);
 }
 
+/* Call/return threading: VSET ret, CALL(); JMP (VGET ret; RET) -> RET CALL(),
+ * immediately exposing both arms of an if/else dispatcher to sibling TCO. */
+static void thread_calls_and_tco(void) {
+  static uint8_t abi[1] = {0};
+  AirVar vars[1] = {{.type = AIR_I64}};
+  AirCallArg cargs[2] = {{.val = 2}, {.val = 5}};
+  AirCall calls[2] = {
+    {.arg_start = 0, .nargs = 1, .is_short = 1},
+    {.arg_start = 1, .nargs = 1, .is_short = 1},
+  };
+  AirValue v[9] = {
+    /* b0: if (arg0) goto b1; else b2 */
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 0},               /* 0 */
+    {.op = AIR_ICMP, .type = AIR_BOOL, .a = 0, .b = 0, .aux = AIR_CC_EQ}, /* 1 */
+    /* b1: ret_var = call0(arg0); jmp b3 */
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 0},               /* 2 */
+    {.op = AIR_CALL, .type = AIR_I64, .aux = 0},              /* 3 */
+    {.op = AIR_VSET, .type = AIR_I64, .a = 3, .imm = 0},      /* 4 */
+    /* b2: ret_var = call1(arg0); jmp b3 */
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 0},               /* 5 */
+    {.op = AIR_CALL, .type = AIR_I64, .aux = 1},              /* 6 */
+    {.op = AIR_VSET, .type = AIR_I64, .a = 6, .imm = 0},      /* 7 */
+    /* b3: return ret_var */
+    {.op = AIR_VGET, .type = AIR_I64, .imm = 0},              /* 8 */
+  };
+  AirBlock b[4] = {
+    {.start = 0, .end = 2, .exit = AIR_JNZ, .result = 1, .target = 2},
+    {.start = 2, .end = 5, .exit = AIR_JMP, .target = 3},
+    {.start = 5, .end = 8, .exit = AIR_JMP, .target = 3},
+    {.start = 8, .end = 9, .exit = AIR_RET, .result = 8},
+  };
+  AirFunction f = {
+    .v = v, .nv = 9, .vcap = 9, .block = b, .nb = 4, .bcap = 4,
+    .vars = vars, .nvars = 1, .varcap = 1,
+    .calls = calls, .ncalls = 2, .call_args = cargs, .ncall_args = 2,
+    .argc = 1, .param_f64 = abi,
+  };
+  assert(air_valid(&f));
+  assert(air_mark_sibling_tail_calls(&f) == 2);
+  assert(b[1].exit == AIR_RET && b[1].result == 3 && calls[0].is_sibling_tail == 1);
+  assert(b[2].exit == AIR_RET && b[2].result == 6 && calls[1].is_sibling_tail == 1);
+  assert(v[4].op == AIR_NOP && v[7].op == AIR_NOP);
+  assert(air_valid(&f));
+}
+
 int main(void) {
   wide_live_slot_solver();
   relocate_block_operands();
   thread_switch_fixture();
   thread_budget();
   jmp_chain();
+  thread_calls_and_tco();
   check_return_load_cse();
   check_return_comparator();
 #if defined(__linux__) && defined(__x86_64__)
