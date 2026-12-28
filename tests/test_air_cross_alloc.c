@@ -2340,9 +2340,9 @@ static void cyclic_native_contract(int phi){
   AirVar av={.type=AIR_U64};AirFunction f={.block=bb,.nb=4,.v=val,.nv=7,.vars=&av,.nvars=1};
   unsigned block[]={0,1,2,3},split[8]={0},xedge[8]={0},ord[8]={0},orig[8]={0},head[4]={0};
   AirCrossInput in[2]={0};AirCrossPhi ph[2]={[1]={.id=2,.block=1,.count=2}};
-  AirCrossValue vals[3]={[1]={.root=1},[2]={.block=phi?1u:0u,.root=2,.home=1,.phi=phi}};
+  AirCrossValue vals[3]={[1]={.root=1},[2]={.block=phi?1u:0u,.root=2,.home=1,.phi=!!phi}};
   AirCrossRequest req={0};AirCross x={.f=&f,.request=&req,.max_id=2,.head=head,.input=in,.ni=2,.value=vals,
-    .phi=ph,.np=phi,.edge=xedge};AirFlow *g=&x.graph;assert(air_flow_build(&f,g,NULL,0)&&air_flow_index(g));
+    .phi=ph,.np=!!phi,.edge=xedge};AirFlow *g=&x.graph;assert(air_flow_build(&f,g,NULL,0)&&air_flow_index(g));
   uint8_t depth[]={0,1,1,0},header[]={0,1,0,0},back[8]={0},skip[]={0,1,1,0,1,0,0};
   unsigned pos[4];memcpy(pos,g->roff,sizeof pos);
   X64RaSite site[4]={0};X64RaEdge edge[1];unsigned exit=0;
@@ -2359,23 +2359,31 @@ static void cyclic_native_contract(int phi){
   AirCrossLower l={.block_map=block,.split_map=split,.nlocations=1};
   X64RaObj obj[24]={0};obj[2]=(X64RaObj){.color=-1,.slot=4};
   X64Ra p={.x=&x,.l=&l,.freq={.depth=depth,.back=back,.header=header},.pb=pb,.map=map,.freq_at=freq,
-    .edge=edge,.ne=phi,.site=site,.original_edge=orig,.ordinal=ord,.roff=g->roff,.from=g->from,.shape_cap=24,
+    .edge=edge,.ne=!!phi,.site=site,.original_edge=orig,.ordinal=ord,.roff=g->roff,.from=g->from,.shape_cap=24,
     .read_count=reads,.read_end=end,.read_units=units,.edge_read=er,.edge_of=eo,.var=var,.def=def,.which=which,
     .uses=uses,.only_region=only,.loop_required=required,.selected_demand=demand,.phi_region=pr,
     .bank={.n=2,.obj=obj,.budget=50000},.bind={.skip=skip,.index=index,.length=length,.in_index=ii,.in_length=il}};
   X64Layout L={.tmp0=0,.tmp1=10,.tmp2=11};AirAllocation a={.last=last};
+  if(phi)eo[0]=eo[1]=1; /* same mandatory edge-row witness as lowering */
+  if(phi==2)freq[0]=65536; /* measured hot pred makes whole-block reload cheaper */
   for(unsigned b=phi?1:0;b<=2;b++)assert(x64ra_seg(&p.bank,2,x64ra_at(b,bb[b].start),x64ra_endpos(&f,b)));
   assert(x64ra_carriers(&p,&f,&a,&L)&&p.loop_pieces==1&&p.loop_reads==2&&p.loop_entries==1);
   assert(map[2]==map[4]&&x64ra_verify_carriers(&p,&f,&a));
   if(phi){unsigned v=in[0].value;in[0].value=2;assert(!x64ra_verify_carriers(&p,&f,&a));in[0].value=v;}
   else{unsigned z=site[1].reload;site[1].reload=0;assert(!x64ra_verify_carriers(&p,&f,&a));site[1].reload=z;}
   assert(x64ra_verify_carriers(&p,&f,&a));
-  if(phi){unsigned h=site[0].head,source=p.cut[h].source;p.cut[h].source=0;
+  if(phi==2){
+    assert(site[1].reload&&!site[0].head);unsigned row=site[0].row;site[0].row=0;
+    assert(!x64ra_verify_carriers(&p,&f,&a));site[0].row=row;
+    unsigned hi=edge[0].hi;edge[0].hi=1;assert(!x64ra_verify_carriers(&p,&f,&a));edge[0].hi=hi;
+    assert(x64ra_verify_carriers(&p,&f,&a));
+  }
+  if(phi==1){unsigned h=site[0].head,source=p.cut[h].source;p.cut[h].source=0;
     assert(!x64ra_resolve(&p,&f,&L));p.cut[h].source=source;
     free(p.entry_head);free(p.entry_mark);free(p.entry_next);}
   assert(x64ra_resolve(&p,&f,&L));
-  if(phi){assert(index[0]&&length[0]==2&&!ii[1]);}
-  else {assert(!index[0]&&ii[1]&&il[1]==1&&p.bind.steps[ii[1]-1].src.kind==X64_RA_SLOT);}
+  if(phi==1){assert(index[0]&&length[0]==2&&!ii[1]);}
+  else {if(phi)assert(index[0]&&length[0]==1);else assert(!index[0]);assert(ii[1]&&il[1]==1&&p.bind.steps[ii[1]-1].src.kind==X64_RA_SLOT);}
   free(p.cut);free(p.proof);free(p.bank.seg);free(p.bank.prices);free(p.bind.steps);
   free(p.entry_head);free(p.entry_mark);free(p.entry_next);air_flow_free(g);
 }
@@ -2394,8 +2402,8 @@ static void placed_native_branches(void){
    * not an editable image. Veto must be atomic, including the metadata. */
   blob.site=2;assert(x64ra_finalize_branches(&f,&off,&s,&pool,p,3,0)&&s.len==200&&!memcmp(code,copy,200));blob.site=40;
   p[0].target=1;assert(x64ra_finalize_branches(&f,&off,&s,&pool,p,3,0)&&s.len==200&&!memcmp(code,copy,200));p[0].target=2;
-  /* Independent old/new mapping: branch 2 is initially too far backwards.
-   * Successive rounds shorten 1 then 0 and 2. */
+  /* Independent old/new mapping; the backward branch fits the signed limit.
+   * Shortening the inner edges makes the first forward jump fit. */
   block[3]=132;assert(x64_patch_rel32(&s,11,117));end[3]=132;
   assert(x64ra_finalize_branches(&f,&off,&s,&pool,p,3,0));
   assert(s.len==190&&block[2]==124&&block[1]==7&&block[3]==122);
@@ -2522,7 +2530,7 @@ static void fully_covered_phi(void){
 }
 int main(void) {
   fully_covered_phi();typed_edges_and_island_contracts();
-  selected_interval_contract();selected_choice_contracts();cyclic_native_contract(0);cyclic_native_contract(1);placed_native_branches();selected_reload_ledger();
+  selected_interval_contract();selected_choice_contracts();cyclic_native_contract(0);cyclic_native_contract(1);cyclic_native_contract(2);placed_native_branches();selected_reload_ledger();
   cross_f32_reg_alloc();
   regional_incoming_stack_args_preserve_regs();
   regional_multi_region_split();

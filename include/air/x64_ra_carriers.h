@@ -238,7 +238,11 @@ static int x64ra_verify_carriers(X64Ra *p,const AirFunction *f,const AirAllocati
         if(!loads&&!in&&seen[pred]==c&&hi[pred]==x64ra_endpos(f,pred))continue;
         if(!in&&(live[pred]!=c||tail[pred]!=x64ra_endpos(f,pred)||
            !air_flow_dominates(g,x->value[id].block,owner[pred])))goto done;
-        if(loads)continue;
+        if(loads&&!in)continue;
+        /* A local register reload on a changed phi arm is valid ONLY if
+         * this exact predecessor first establishes its canonical stack
+         * token. The physical solver verifies all rows it sees; require
+         * the original ordinal's row here so an omitted row cannot pass. */
         const X64RaSite *site=p->site+pred;
         if(!site->edge||site->edge!=p->original_edge[j]||!site->row||site->row>p->ne)goto done;
         const X64RaEdge *edge=p->edge+site->row-1;unsigned e=edge->edge;if(e>=g->off[g->n])goto done;
@@ -247,6 +251,15 @@ static int x64ra_verify_carriers(X64Ra *p,const AirFunction *f,const AirAllocati
            edge->ord>=g->roff[t+1]-g->roff[t]||x->edge[g->roff[t]+edge->ord]!=e||
            (m?m!=pred:g->off[owner[pred]+1]!=g->off[owner[pred]]+1)||
            (f->block[pred].exit==AIR_JMP?f->block[pred].target!=b:f->block[pred].exit!=AIR_NEXT||pred+1!=b))goto done;
+        if(in){
+          if(!p->selected_demand[id]||edge->lo<f->block[pred].start||edge->hi>f->block[pred].end||edge->lo>=edge->hi)goto done;
+          unsigned writes=0;for(unsigned i=edge->lo;i<edge->hi;i++){
+            const AirValue *v=f->v+i;if(v->op!=AIR_VSET||v->imm>=p->l->nlocations||p->var[v->imm]!=id)continue;
+            if(!p->bind.skip[i]||v->aux||v->a>=i||p->edge_of[i]!=site->row)goto done;++writes;
+          }
+          if(writes!=1)goto done;
+        }
+        if(loads)continue;
         if(!x64ra_cut_push(&p->proof,&p->nproof,&p->cproof,&p->site[pred].proof,c,in))goto done;
         if(visit[b]!=c){visit[b]=c;q[nq++]=b;}
       }
