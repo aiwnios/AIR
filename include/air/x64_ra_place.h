@@ -13,17 +13,21 @@ typedef struct {
 } X64RaSeg;
 typedef struct {
   uint64_t benefit;               /* dynamic memory alternative, non-negative */
-  unsigned first,origin,parent,aff,aff_w,save_at,split_allowed;
+  unsigned first,origin,parent,aff,aff_w,price,split_allowed;
   uint16_t mask,bridge_mask;
   uint8_t cls,kind,evicted,bridge;
   int color,slot;
 } X64RaObj;
 typedef struct {
   X64RaObj *obj; X64RaSeg *seg;
+  uint32_t (*prices)[16]; unsigned nprice,price_cap;
   unsigned n,ns,cap,tree[2][16];
   uint16_t saved,opened;
   uint64_t budget,open_cost,exchanges,relocations;int trace;
 } X64RaBank;
+static inline uint64_t x64ra_bridge_cost(const X64RaBank *p,const X64RaObj *o,unsigned r) {
+  return o->price?p->prices[o->price][r]:o->split_allowed;
+}
 enum { X64_RA_MAX_VICTIMS=8 };
 static inline unsigned x64ra_hash(unsigned a) {
   a^=a>>16;a*=0x7feb352du;a^=a>>15;a*=0x846ca68bu;return a^(a>>16);
@@ -99,10 +103,10 @@ static inline int x64ra_rehome(X64RaBank *p,unsigned id,unsigned avoid,
   X64RaObj *o=p->obj+id; int prior=o->color,pick=-1;
   for(unsigned m=(o->mask|o->bridge_mask)&~(1u<<avoid);m;m&=m-1u){
     unsigned r=__builtin_ctz(m),split=!(o->mask&(1u<<r));
-    uint64_t cost=split?o->split_allowed:0;
+    uint64_t cost=split?x64ra_bridge_cost(p,o,r):0;
     if(!o->cls&&(p->saved&~p->opened&(1u<<r)))cost+=p->open_cost;
     if(o->aff&&p->obj[o->aff].color==prior)cost+=o->aff_w;
-    if(o->bridge){uint64_t refund=o->split_allowed;cost=cost>refund?cost-refund:0;}
+    if(o->bridge){uint64_t refund=x64ra_bridge_cost(p,o,(unsigned)prior);cost=cost>refund?cost-refund:0;}
     if(cost>=*price)continue;
     int clear=1;
     for(unsigned k=o->first;k&&clear;k=p->seg[k].next){
@@ -143,7 +147,7 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
       uint64_t gain=o->benefit;
       if(o->aff&&p->obj[o->aff].color==(int)r)gain+=o->aff_w;
       uint64_t cost=(!o->cls && (p->saved&~p->opened&(1u<<r)))?p->open_cost:0;
-      if(need_bridge)cost+=o->split_allowed;
+      if(need_bridge)cost+=x64ra_bridge_cost(p,o,r);
       /* Costs are nonnegative; don't query the occupancy tree for an
        * alternative that cannot improve the deterministic current winner. */
       if(cost>=gain||gain-cost<=best_gain)continue;

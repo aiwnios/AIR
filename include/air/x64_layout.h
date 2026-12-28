@@ -442,13 +442,23 @@ typedef struct {
 } X64EdgePlans;
 #include "x64_ra_transfer.h"
 typedef struct X64Layout X64Layout;
+typedef struct {unsigned next,id,slot;uint8_t cls,reg;} X64RaBridge;
 typedef struct {
   void *ctx; int (*assign)(void *,const AirFunction *,AirAllocation *,X64Layout *);
   uint8_t *skip;
-  const unsigned *ids,*var_ids; unsigned *bridge_at;int trace;
+  const unsigned *ids,*var_ids; unsigned *bridge_head,nbridge,cbridge;X64RaBridge *bridge;int trace;
   /* Flat indexed physical programs; the index is one plus the step offset. */
   unsigned *index,*length;X64RaCopy *steps;unsigned used,cap;
 } X64RaBinding;
+static inline int x64ra_bridge_recorded(const X64RaBinding *p,unsigned call,unsigned cls,
+                                        unsigned reg,int slot) {
+  if(!p||!p->bridge_head||slot<0)return 0;
+  for(unsigned k=p->bridge_head[call];k;k=p->bridge[k].next){
+    X64RaBridge b=p->bridge[k];
+    if(b.cls==cls&&b.reg==reg&&b.slot==(unsigned)slot)return 1;
+  }
+  return 0;
+}
 typedef struct {
   X64RaBinding *residency;
   unsigned *out, *tree, n, palette[2];
@@ -4183,7 +4193,9 @@ static inline int x64_verify_allocation(const AirFunction *f,
             if (i < call_pos[ci] && end > call_pos[ci] + 1u && !(preserved & bit) &&
                 (words > 2 || (x64_call_clob_mask(f, call_pos[ci], is_xmm, cs_gpr_mask) & bit)) &&
                 !(L->graph_splits && sp >= 0 && f->v[call_pos[ci]].op == AIR_CALL &&
-                  call_pos[ci] - i < X64G_SPLIT_DISTANCE)) {
+                  (L->holes&&L->holes->residency?
+                    x64ra_bridge_recorded(L->holes->residency,call_pos[ci],is_xmm,(unsigned)r,sp):
+                    call_pos[ci] - i < X64G_SPLIT_DISTANCE))) {
               fprintf(stderr, "AIR_ALLOC_VERIFY fail: reg=%d crosses call=%u v=%u end=%u\n",
                       r, call_pos[ci], i, end);
               return 0;
@@ -4371,11 +4383,22 @@ static inline int x64_run_seg_moves(X64Stream *s, const AirFunction *f,
  * avoiding side arrays or whole-block rescans in the common emitter. */
 static int x64_graph_call_bridge(X64Stream *s, const AirFunction *f, const AirAllocation *a,
                                  const X64Layout *l, const AirBlock *b, unsigned pos, int load) {
+  const X64RaBinding *ra=l->holes?l->holes->residency:NULL;
+  if(ra){
+    /* Exact selected machine-clobber events, including values whose
+     * definition and last use are in different blocks. */
+    for(unsigned k=ra->bridge_head[pos];k;k=ra->bridge[k].next){
+      X64RaBridge v=ra->bridge[k];int d=x64_spill_disp(l,v.slot);
+      if(!x64_ensure(s,16))return 0;
+      if(v.cls){if(load)x64_movsd_load(s,v.reg,5,d);else x64_movsd_store(s,5,d,v.reg);}
+      else{if(load)x64_load_mem(s,v.reg,5,d,8,0);else x64_store_mem(s,5,d,v.reg,8);}
+    }
+    return 1;
+  }
   unsigned start = pos > X64G_SPLIT_DISTANCE ? pos - X64G_SPLIT_DISTANCE : 0;
   if (start < b->start) start = b->start;
   for (unsigned i = start; i < pos; i++) {
     if (a->last[i] <= pos + 1 || a->reg[i] < 0 || a->spill[i] < 0) continue;
-    if(l->holes&&l->holes->residency&&l->holes->residency->bridge_at[i]!=pos+1)continue;
     unsigned r = (unsigned)a->reg[i];
     int d = x64_spill_disp(l, a->spill[i]);
     if (!x64_ensure(s, 16)) return 0;

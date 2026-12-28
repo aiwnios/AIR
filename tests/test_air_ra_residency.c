@@ -39,5 +39,11 @@ int main(void){
   obj[1]=(X64RaObj){.mask=6,.benefit=200};obj[2]=(X64RaObj){.mask=2,.benefit=100};
   CHECK(x64ra_seg(&b,1,1,20)&&x64ra_seg(&b,2,2,5)&&x64ra_place_all(&b));
   CHECK(obj[1].color==2&&obj[2].color==1&&b.relocations==1);
+  free(b.seg);memset(obj,0,sizeof obj);
+  uint32_t prices[2][16]={{0}};prices[1][1]=75;prices[1][2]=16;
+  b=(X64RaBank){.obj=obj,.n=1,.budget=50000,.prices=prices,.nprice=1};
+  obj[1]=(X64RaObj){.bridge_mask=6,.benefit=100,.price=1};
+  CHECK(x64ra_seg(&b,1,1,100)&&x64ra_place_all(&b));
+  CHECK(obj[1].color==2&&obj[1].bridge&&x64ra_bridge_cost(&b,&obj[1],2)==16);
   free(b.seg);return 0;
 }

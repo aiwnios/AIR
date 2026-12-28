@@ -15,12 +15,15 @@ with tempfile.TemporaryDirectory() as work:
     (d/'unit.c').write_text(unit)
     declarations = ''.join(f'U graph{i}(U,U,double);\n' for i in range(6))
     calls = ''.join(f'printf("%lu\\n",graph{i}(j,j%93,3.0));' for i in range(6))
-    driver = '#include <stdio.h>\n' + pre + declarations + '''
-double bump(U x,double d){
-    __asm__ volatile ("pxor %%xmm8,%%xmm8; pxor %%xmm9,%%xmm9" : : : "xmm8","xmm9");
-    return (double)(x%7)+d/3.;
-}
-int main(void){for(U j=0;j<256;j++){''' + calls + '}}'
+    # The reference compiler must not accidentally preserve a caller-saved
+    # location whose value AIR needs on the other side of a call.
+    volatile_gprs=('rax','rdi','rsi','rdx','rcx','r8','r9','r10','r11')
+    volatile_xmms=tuple('xmm'+str(i) for i in range(16))
+    scramble=';'.join('xor %%'+r+',%%'+r for r in volatile_gprs)+';'+\
+             ';'.join('pxor %%'+r+',%%'+r for r in volatile_xmms)
+    destroyed=','.join('"'+r+'"' for r in (*volatile_gprs,*volatile_xmms,'cc'))
+    bump='double bump(U x,double d){ __asm__ volatile ("'+scramble+'" : : : '+destroyed+'); return (double)(x%7)+d/3.; }'
+    driver = '#include <stdio.h>\n' + pre + declarations + bump + '\nint main(void){for(U j=0;j<256;j++){' + calls + '}}'
     (d/'driver.c').write_text(driver)
     def run(*cmd,env=None):
         return sp.run(cmd,cwd=d,env=env,check=True,capture_output=True,timeout=120)
