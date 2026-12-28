@@ -225,6 +225,10 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   trial.hole_frames = holes.frames;
   trial.hole_vars = holes.vars;
   trial.applied = trial.allocated = 1;
+  if(residency&&plan.paired_edges&&air_function_feature_enabled(f,AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS)&&
+     getenv("AIR_CROSS_SSA_TRACE"))
+    fprintf(stderr,"cross-edge-transfer x64 edges=%u moves=%u removed=%u machine=%u pipeline=residency\n",
+            plan.paired_edges,plan.paired_moves,2u*plan.paired_moves,plan.bind.used);
   if (edge_plans.count && getenv("AIR_CROSS_SSA_TRACE")) {
     unsigned moves=0,steps=0,cycles=0,noops=0,splits=0;
     for (unsigned k=0;k<edge_plans.count;++k) {

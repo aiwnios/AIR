@@ -11,7 +11,7 @@ typedef struct { unsigned b,end,next; } X64RaUse;
 typedef struct {
   AirCross *x; AirCrossLower *l;
   X64RaBinding bind; X64RaBank bank; X64RegionFreq freq;
-  unsigned cap,shape_cap,regions,materialized,dead_phis,opaque,frames,extra; /* one-based object spaces */
+  unsigned cap,shape_cap,regions,materialized,dead_phis,paired_moves,paired_edges,opaque,frames,extra; /* one-based object spaces */
   unsigned *home,*map,*var,*which,*def,*uses,*start,*end,*stamp,*queue;
   unsigned *entry_head,*entry_next,*entry_mark;
   unsigned *edge_of,*pb,*roff,*from,*freq_at,*first,*count;
@@ -696,8 +696,19 @@ static int x64ra_commit_bridges(X64Ra *p,const AirFunction *f,X64Layout *l){
   }
   l->graph_splits=p->bind.nbridge!=0;return 1;
 }
+/* Final-physical congruence, not speculative graph contraction. Each union
+ * joins distinct original SSA identities that actually have the same home
+ * on a demanded phi edge. Repeated predictions or repeated edges do not
+ * increment the coalescence count a second time. */
+static unsigned x64ra_congruence(unsigned *forest,unsigned id){
+  while(forest[id]!=id){forest[id]=forest[forest[id]];id=forest[id];}
+  return id;
+}
 static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
   AirCross *x=p->x;AirCrossLower *l=p->l;
+  /* The region-construction endpoint vector is dead after assignment. */
+  unsigned *forest=p->uses;
+  for(unsigned id=1;id<=x->max_id;id++){forest[id]=id;if(p->bank.obj[id].first)++x->request->ranges;}
   /* Index physical live-ins independently of the copy list. New local
    * definitions at the first instruction are NOT entry requirements. */
   p->entry_head=calloc(f->nb,sizeof *p->entry_head);p->entry_mark=calloc(p->bank.n+1,sizeof *p->entry_mark);
@@ -726,7 +737,7 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
     if(v->block>=f->nb || v->target>=f->nb || p->bind.index[v->block])EDGE_REJECT();
     const AirBlock *bb=f->block+v->block;
     if(bb->exit==AIR_NEXT?v->target!=v->block+1u:bb->exit!=AIR_JMP||bb->target!=v->target)EDGE_REJECT();
-    X64RaCopy copies[X64_RA_EDGE_MAX],contract[X64_RA_EDGE_MAX];unsigned n=0,m=0;
+    X64RaCopy copies[X64_RA_EDGE_MAX],contract[X64_RA_EDGE_MAX];unsigned n=0,m=0,pairs=0;
     for(unsigned i=v->lo;i<v->hi;i++){
       const AirValue *d=f->v+i;if(d->op!=AIR_VSET)continue;
       if(d->imm>=l->nlocations)EDGE_REJECT();
@@ -735,6 +746,11 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
       if(n==X64_RA_EDGE_MAX)EDGE_REJECT();
       if(!x64ra_value_place(p,f,d->a,&copies[n].src))EDGE_REJECT();
       if(!x64ra_place_of(p,dst,&copies[n].dst))EDGE_REJECT();
+      /* air_cross_input_read emits one fresh VGET for nonlocal inputs.
+       * Count only real suppressed read/write pairs, not local/literal
+       * inputs or a PRE expression; these do not replace two records. */
+      if(d->a>=v->lo&&d->a<v->hi&&f->v[d->a].op==AIR_VGET&&
+         f->v[d->a].imm<l->nlocations&&p->bind.skip[d->a]&&p->bind.skip[i])++pairs;
       n++;
     }
     unsigned succ=x->graph.to[v->edge];
@@ -755,6 +771,11 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
       }else if(air_cross_local_input(x,in->pred,in->value)){
         if(!x64ra_value_place(p,f,l->map[in->value-1],&contract[m].src))EDGE_REJECT();
       }else if(!x64ra_place_of(p,in->value,&contract[m].src))EDGE_REJECT();
+      if(!in->lhs&&!air_cross_literal(x,in->value)&&
+         x64ra_place_eq(contract[m].src,contract[m].dst)){
+        unsigned a=x64ra_congruence(forest,phi->id),b=x64ra_congruence(forest,x->value[in->value].root);
+        if(a!=b){forest[b]=a;++x->request->merged;}
+      }
       p->entry_mark[phi->id]=e+1; m++;
     }
     X64RaProgram prog;X64RaPlace tmp={X64_RA_GPR,L->tmp2};
@@ -765,6 +786,7 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
       if(!x64ra_place_eq(x64ra_token(&prog,live),live))EDGE_REJECT();
     }
 #undef EDGE_REJECT
+    if(pairs){++p->paired_edges;p->paired_moves+=pairs;}
     if(!prog.n)continue;
     if(p->bind.used+prog.n>p->bind.cap){
       unsigned cap=2u*p->bind.cap+prog.n+32u;X64RaCopy *q=realloc(p->bind.steps,(size_t)cap*sizeof *q);
@@ -887,7 +909,10 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
   a->slots=a->var_slots=slots;
   p->bind.ids=p->map;p->bind.var_ids=p->var;p->bind.trace=p->trace;
   if(!x64ra_commit_bridges(p,f,L)||!x64ra_resolve(p,f,L)){if(p->trace)fprintf(stderr,"ssa-residency decline edge proof\n");return 0;}
-  x64ra_thread_empty(p);
+  /* Physical parallel semantics are mandatory. Threading the surviving
+   * edge blocks is the optional direct-edge optimization and respects
+   * the native feature veto, including last-switch precedence. */
+  if(air_function_feature_enabled(f,AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS))x64ra_thread_empty(p);
   if(p->trace)fprintf(stderr,"ssa-residency applied blocks=%u selected=%u values=%u segments=%u slots=%u edges=%u steps=%u reload_regions=%u swaps=%llu rehomes=%llu call_bridges=%u materialized=%u dead_phis=%u remaining=%llu\n",
     x->f->nb,f->nb,p->bank.n,p->bank.ns,slots,p->ne,p->bind.used,p->regions,(unsigned long long)p->bank.exchanges,(unsigned long long)p->bank.relocations,p->bind.nbridge,p->materialized,p->dead_phis,(unsigned long long)p->bank.budget);
   return 1;
