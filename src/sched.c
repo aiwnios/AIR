@@ -4310,7 +4310,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
       /* Decouple loop hotness from f->is_aot in EGRAPH mode so cold AOT
        * setup/error blocks still get AEGraph peepholes but skip O(n^2) list
        * scheduling on OoO targets; AIR_SCHED_MODE_FULL keeps explicit full AOT. */
-      is_hot = loops[k] || (f->is_aot && mode == AIR_SCHED_MODE_FULL);
+      is_hot = pressure ? pressure[k].hot : (loops[k] || (f->is_aot && mode == AIR_SCHED_MODE_FULL));
     }
 
     if (mode == AIR_SCHED_MODE_FAST && !is_hot && len > 64) {

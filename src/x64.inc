@@ -168,7 +168,7 @@ static int x64_cross_edge_enabled(const AirFunction *f, const AirCrossRequest *r
 }
 
 static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
-                              AirRelocs *relocs, int simd, int edges, int residency, AirFlow *cached, int *attempted) {
+                              AirRelocs *relocs, int simd, int edges, int residency, AirFlow *cached, X64RegionFreq *epoch, int *attempted) {
   AirCrossRequest trial = *request;
   AirCross x = {0};
   AirCrossLower l = {.reuse_snapshots = air_cross_snapshot_enabled(f)};
@@ -179,7 +179,8 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   AirRelocs refs = {0};
   int ok = 0;
   X64Ra plan={0};
-  if(cached&&cached->idom){x.graph=*cached;*cached=(AirFlow){0};}
+  if(cached&&cached->idom){x.graph=*cached;*cached=(AirFlow){0};
+    if(epoch){plan.freq=*epoch;*epoch=(X64RegionFreq){0};}}
   if (!air_cross_build_mode(&x, f, &trial, simd) ||
       !(residency?x64ra_prepare(&plan,&x,&l):x64_cross_plan(&x, &l)))
     goto done;
@@ -267,17 +268,17 @@ done:
 }
 
 static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
-                         AirRelocs *relocs, int simd, int native_aot, AirFlow *cached) {
+                         AirRelocs *relocs, int simd, int native_aot, AirFlow *cached, X64RegionFreq *epoch) {
   int attempted = 0;
   if(native_aot && !simd && x64ra_requested(f,request))
-    return x64_cross_try_mode(f,request,out,relocs,0,0,1,cached,NULL);
+    return x64_cross_try_mode(f,request,out,relocs,0,0,1,cached,epoch,NULL);
   int edges = native_aot && x64_cross_edge_enabled(f, request, simd);
-  if (x64_cross_try_mode(f, request, out, relocs, simd, edges, 0, NULL,&attempted)) return 1;
+  if (x64_cross_try_mode(f, request, out, relocs, simd, edges, 0, NULL,NULL,&attempted)) return 1;
   /* A failed native-private plan must not suppress a working ordinary
    * colored trial. Reconstruct from the pristine scheduled source. */
   if (attempted) {
     if (getenv("AIR_CROSS_SSA_TRACE")) fprintf(stderr,"cross-edge-rollback x64\n");
-    return x64_cross_try_mode(f, request, out, relocs, simd, 0, 0, NULL,NULL);
+    return x64_cross_try_mode(f, request, out, relocs, simd, 0, 0, NULL,NULL,NULL);
   }
   return 0;
 }
@@ -406,11 +407,15 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     __atomic_store_n(&tbaa_trace_init, tbaa_trace, __ATOMIC_RELEASE);
   }
   AirFlow ra_flow={0};
+#if !AIR_X64_WIN64
+  X64RegionFreq epoch={0};
+#endif
   AirSchedResidency *pressure=NULL; const uint8_t *loop_hint=NULL;
   unsigned ra_capacity=f->nv;
 #if !AIR_X64_WIN64
-  if(ok&&want_residency&&air_cross_prepare_flow(f,&ra_flow,0)){
-    pressure=x64ra_sched_pressure(f,&a,&ra_flow);
+  if(ok&&want_residency&&air_cross_prepare_flow(f,&ra_flow,0)&&
+     x64_region_freq_build_mode(f,&ra_flow,&epoch,1)){
+    pressure=x64ra_sched_pressure(f,&a,&ra_flow,&epoch);
     loop_hint=air_flow_schedule_mask(f,&ra_flow);
     tgt.gpr_limit=11;tgt.fpr_limit=14;
   }
@@ -420,7 +425,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
 #if !AIR_X64_WIN64
   if(ra_flow.off){
     memset(ra_flow.queued,0,ra_flow.n);
-    if(!ok||!air_cross_refresh_flow(f,&ra_flow,ra_capacity))air_flow_free(&ra_flow);
+    if(!ok||!air_cross_refresh_flow(f,&ra_flow,ra_capacity)){air_flow_free(&ra_flow);x64_region_freq_free(&epoch);}
   }
 #endif
   if(tbaa_trace){
@@ -453,7 +458,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       for (unsigned i = 0; i < f->nv; ++i)
         if (f->v[i].op == AIR_NOP)
           air_make_nop(&f->v[i]);
-    if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, 1,&ra_flow)) {
+    if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, 1,&ra_flow,&epoch)) {
       air_release_allocation(&a);
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
       if (f == &guarded) entry->x64_frame_base_disp = f->x64_frame_base_disp;
@@ -475,7 +480,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     }
     air_cross_free(&x);
   }
-  air_flow_free(&ra_flow);
+  air_flow_free(&ra_flow);x64_region_freq_free(&epoch);
 #endif
   if (ok && f->ncalls) (void)air_mark_sibling_tail_calls(f);
 #if !AIR_X64_WIN64
@@ -583,7 +588,7 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
           }
         }
         AirCrossRequest req = {.source = srcs, .count = f->nvars, .allocate = 1};
-        int ok = x64_cross_try(f, &req, out, relocs, simd, 0,NULL);
+        int ok = x64_cross_try(f, &req, out, relocs, simd, 0,NULL,NULL);
         if (srcs != src_stack) free(srcs);
         if (ok) return 1;
       }

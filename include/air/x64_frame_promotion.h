@@ -29,7 +29,7 @@ static int x64_frame_slot_sparse(const int32_t *slot_offs, unsigned nslots,
  * dense slot numbering applies. */
 static uint64_t x64_frame_weights_cached(const AirFunction *f, const AirAllocation *a,
                                      unsigned *weights, int32_t *slot_offs,
-                                     unsigned *nslots_out,const AirFlow *cached,const uint8_t *depth_hint) {
+                                     unsigned *nslots_out,const AirFlow *cached,const unsigned *flow_weight) {
   if (nslots_out) *nslots_out = 0;
   if (f->has_setjmp || f->frame_size < 8 || f->extra_frame || f->nasms || f->npins ||
       f->bc_fail_fn || !f->nb || f->nb > X64_FRAME_BLOCKS ||
@@ -47,7 +47,7 @@ static uint64_t x64_frame_weights_cached(const AirFunction *f, const AirAllocati
     depth = (uint8_t *)(defs + 2 * f->nb);
   }
   uint64_t *needs = defs + f->nb;
-  if(depth_hint)memcpy(depth,depth_hint,f->nb);else x64_region_depths(&g,depth);
+  if(!flow_weight)x64_region_depths(&g,depth);
   int loop = 0;
   /* Optional discovery pass: switch to sparse mode only when at least one
    * eligible 8-byte frame access lies below -512B. */
@@ -85,9 +85,9 @@ static uint64_t x64_frame_weights_cached(const AirFunction *f, const AirAllocati
   uint8_t n_ops[X64_FRAME_WORDS] = {0};
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    int hot = depth[k] != 0;
+    int hot = flow_weight ? 0 : depth[k] != 0;
     loop |= hot;
-    uint32_t block_w = x64_home_weight(f, k, depth);
+    uint32_t block_w = flow_weight ? flow_weight[k] : x64_home_weight(f, k, depth);
     defs[k] = needs[k] = 0;
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
@@ -154,8 +154,10 @@ static uint64_t x64_frame_weights_cached(const AirFunction *f, const AirAllocati
     }
     writes |= defs[k];
   }
-  uint64_t read_cand = hot_reads;
-  if (!loop || !f->block_counts) {
+  /* A unified bank prices all alias-safe, must-defined frame objects.
+   * Standalone promotion retains its historical separate profitability gate. */
+  uint64_t read_cand = flow_weight ? any_reads : hot_reads;
+  if (!flow_weight && (!loop || !f->block_counts)) {
     /* Three accesses can amortize a save/restore in straight-line code.
      * With loops, also let unrolled code compete once it has as many
      * accesses as one first-level loop use. Respect measured cold paths. */

@@ -7,11 +7,15 @@
 
 #include "block_flow.h"
 #include <math.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct {
   unsigned nb;
+  uint8_t consistent,measured;
+  double tail_mass,profile_residual;
+  float *sink; /* documented finite-horizon loss in a closed cyclic class */
   float *freq;       /* estimated dynamic execution frequency per block (>= 1/64) */
   float *loop_freq;  /* execution probability within enclosing loop in (0, 1] */
   float *edge_share; /* probability at its precise CSR ordinal */
@@ -36,6 +40,7 @@ static inline float x64_rf_depth_weight(unsigned d) {
 }
 
 static inline float x64_rf_block_freq(const X64RegionFreq *rf, unsigned b) {
+  if(rf->consistent)return b<rf->nb?rf->freq[b]:0;
   return (b < rf->nb && rf->freq[b] > (1.0f / 64.0f)) ? rf->freq[b] : (1.0f / 64.0f);
 }
 
@@ -108,6 +113,7 @@ static inline float x64_rf_succ_share(const AirFunction *f, const AirFlow *g,
 static inline float x64_region_edge_freq(const AirFunction *f, const AirFlow *g,
                                          const X64RegionFreq *rf, unsigned p, unsigned s) {
   float fp = x64_rf_block_freq(rf, p);
+  if(rf->consistent){float sum=0;for(unsigned e=g->off[p];e<g->off[p+1];e++)if(g->to[e]==s)sum+=rf->edge_share[e];return fp*sum;}
   if (rf->depth[s] < rf->depth[p]) {
     unsigned dd = rf->depth[p] - rf->depth[s];
     if (dd > 5u) dd = 5u;
@@ -121,6 +127,7 @@ static inline float x64_region_edge_freq(const AirFunction *f, const AirFlow *g,
 static inline float x64_region_edge_ordinal_freq(const AirFlow *g,const X64RegionFreq *rf,
                                                 unsigned p,unsigned e) {
   unsigned s=g->to[e];float b=x64_rf_block_freq(rf,p);
+  if(rf->consistent)return b*rf->edge_share[e];
   float q=rf->depth[s]<rf->depth[p]?b/x64_rf_depth_weight(rf->depth[p]-rf->depth[s]):
           b*rf->edge_share[e];
   return q>1.f/64.f?q:1.f/64.f;
@@ -161,12 +168,13 @@ static inline uint32_t x64_home_weight(const AirFunction *f, unsigned k,
 
 /* Build frequency & barrier metadata on an already-indexed AirFlow.
  * Works for both PGO-annotated and static functions. Bounded O(V + E). */
-static inline int x64_region_freq_build(const AirFunction *f, AirFlow *g, X64RegionFreq *rf) {
+#include "x64_flow_frequency.h"
+static inline int x64_region_freq_build_mode(const AirFunction *f, AirFlow *g, X64RegionFreq *rf,int consistent) {
   *rf = (X64RegionFreq){0};
   if (!f || !g || !g->idom || !g->n || g->n < f->nb) return 0;
   unsigned n = g->n, edges = g->off[n];
   rf->nb = n;
-  rf->freq = (float *)calloc((size_t)3 * n + edges, sizeof(float));
+  rf->freq = (float *)calloc((size_t)(3+!!consistent) * n + edges, sizeof(float));
   rf->depth = (uint8_t *)calloc((size_t)5 * n + edges + 1u, 1);
   if (!rf->freq || !rf->depth) {
     x64_region_freq_free(rf);
@@ -175,6 +183,7 @@ static inline int x64_region_freq_build(const AirFunction *f, AirFlow *g, X64Reg
   rf->loop_freq = rf->freq + n;
   rf->branch_w = rf->loop_freq + n;
   rf->edge_share=rf->branch_w+n;
+  if(consistent)rf->sink=rf->edge_share+edges;
   rf->has_call = rf->depth + n;
   rf->has_div = rf->has_call + n;
   rf->has_vshift = rf->has_div + n;
@@ -220,6 +229,11 @@ static inline int x64_region_freq_build(const AirFunction *f, AirFlow *g, X64Reg
     }
   }
   x64_region_depths(g, rf->depth);
+  if(consistent){
+    free(fwd_preds);free(done);
+    if(x64_flow_frequency(f,g,rf))return 1;
+    x64_region_freq_free(rf);return 0;
+  }
 
   /* Cache each ordinal once; a repeated switch destination is not a
    * license to charge the same aggregate probability for every case. */
@@ -295,6 +309,10 @@ static inline int x64_region_freq_build(const AirFunction *f, AirFlow *g, X64Reg
   free(fwd_preds);
   free(done);
   return 1;
+}
+
+static inline int x64_region_freq_build(const AirFunction *f,AirFlow *g,X64RegionFreq *r){
+  return x64_region_freq_build_mode(f,g,r,0);
 }
 
 /* Lightweight AirFlow builder for non-cross functions (allows volatile/block_counts,

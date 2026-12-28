@@ -9,6 +9,8 @@
 #include <sys/mman.h>
 
 #include "air/x64_cross_alloc.h"
+#include "air/block_sched.h"
+#include "air/x64_ra_ssa.h"
 
 #define V(OP, A, B, I)                                                                             \
   (AirValue) { .op = AIR_##OP, .type = AIR_U64, .a = A, .b = B, .imm = I }
@@ -2260,7 +2262,37 @@ static void regional_incoming_stack_args_preserve_regs(void) {
 #undef IMM
 }
 
+/* A selected base has no textual use at either LOAD. Price it twice,
+ * once through cached SIB plans and once through the fallback folded tree.
+ * An intervening mutable store must force a distinct clean reload. */
+static void selected_reload_ledger(void){
+  AirValue v[]={V(VGET,0,0,0),V(ARG,0,0,0),V(IMM,0,0,3),V(SHL,1,2,0),V(ADD,0,3,0),
+    V(LOAD,4,0,0),V(LOAD,4,0,0),V(VSET,1,0,0),V(VGET,0,0,0),V(ADD,8,3,0),V(LOAD,9,0,0),V(LOAD,9,0,0)};
+  AirBlock bb={.end=12,.exit=AIR_RET,.result=11};
+  AirFunction f={.block=&bb,.nb=1,.v=v,.nv=12};
+  unsigned last[12]={7,12,0,0,0,6,7,8,12,0,11,12};
+  int spill[12];for(unsigned i=0;i<12;i++)spill[i]=-1;spill[3]=X64_SCALED_ADDRESS;
+  spill[4]=spill[9]=X64_INDEX_ADDRESS;AirAllocation a={.last=last,.spill=spill};
+  X64AddrPlan plans[]={{.at=5,.base=0,.index=1,.scale=3},{.at=6,.base=0,.index=1,.scale=3}};
+  X64Layout L={.addr_plans=plans,.n_addr_plans=2};
+  unsigned count[12]={0},units[12]={0},ends[12]={0},map[12]={1,2,0,0,0,0,0,0,1},which[32]={0},
+    region_start[32]={0},uses[32]={0},edges[12]={0},pb[12]={0},var[]={1},freq[]={1024};
+  uint8_t skip[12]={1,0,0,0,0,0,0,0,1},er[12]={0};
+  X64RaObj obj[32]={0};obj[1]=(X64RaObj){.kind=1,.color=-1};
+  X64Ra p={.read_count=count,.read_units=units,.read_end=ends,.map=map,.which=which,
+    .start=region_start,.uses=uses,.edge_of=edges,.edge_read=er,.pb=pb,.var=var,.freq_at=freq,
+    .shape_cap=32,.bank={.obj=obj,.n=2,.budget=5000},.bind={.skip=skip}};
+  assert(x64ra_record_reads(&p,&f,&a,&L));
+  assert(count[0]==2&&units[0]==4&&ends[0]==7&&count[8]==2&&units[8]==4&&ends[8]==12);
+  assert(count[1]==5&&count[3]==0&&count[4]==0&&count[9]==0);
+  assert(obj[1].benefit==8*1024);
+  assert(x64ra_region_children(&p,&f,&a,&L));
+  assert(p.regions==2&&map[0]!=map[8]&&obj[map[0]].parent==1&&obj[map[8]].parent==1);
+  assert(!skip[0]&&!skip[8]&&obj[map[0]].color>=0&&obj[map[8]].color>=0);
+  free(p.bank.seg);
+}
 int main(void) {
+  selected_reload_ledger();
   cross_f32_reg_alloc();
   regional_incoming_stack_args_preserve_regs();
   regional_multi_region_split();

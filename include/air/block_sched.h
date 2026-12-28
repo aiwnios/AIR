@@ -145,7 +145,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
 /* Native pipeline can lend immutable loop membership from its CFG epoch. */
 /* Live-through names consume a bounded share of each bank independently of
  * the scheduler's exact within-window peak. Hints never change dependencies. */
-typedef struct { uint8_t gpr,fpr; } AirSchedResidency;
+typedef struct { uint8_t gpr,fpr,hot; } AirSchedResidency;
 int air_schedule_with_residency(AirFunction *,AirAllocation *,const AirSchedTarget *,
                                 AirSchedMode,AirSchedStats *,const uint8_t *,const AirSchedResidency *);
 int air_schedule_with_loop_hints(AirFunction *f, AirAllocation *alloc,
