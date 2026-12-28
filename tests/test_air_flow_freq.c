@@ -41,6 +41,10 @@ int main(void) {
   uint32_t mc[]={10,3,7,9,1};
   f=(AirFunction){.block=amb,.nb=5,.switches=&as,.nswitches=1,.switch_cases=&ac,.nswitch_cases=1,.block_counts=mc};
   r=model(&f,&g);REQUIRE(r.profile_residual<1e-7&&near(r.freq[3],.9)&&near(r.edge_share[g.off[2]],.9));release(&g,&r);
+  AirSwitch dup={.count=2,.default_block=1};AirSwitchCase ds[]={{.block=1},{.block=2}};
+  AirBlock terms[]={{.exit=AIR_SWITCH,.target=0},{.exit=AIR_RET},{.exit=AIR_RET}};
+  f=(AirFunction){.block=terms,.nb=3,.switches=&dup,.nswitches=1,.switch_cases=ds,.nswitch_cases=2};
+  r=model(&f,&g);REQUIRE(near(r.freq[1],.5)&&near(r.freq[2],.5)&&near(r.edge_share[0],.25));release(&g,&r);
   /* Multi-entry/multi-exit irreducible SCC; no acyclic-order repair may
    * assign a dead handler more visits than its dispatch predecessors. */
   AirBlock irr[]={{.exit=AIR_JNZ,.target=2},{.exit=AIR_JNZ,.target=3},

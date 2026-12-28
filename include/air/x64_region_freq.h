@@ -46,17 +46,31 @@ static inline float x64_rf_block_freq(const X64RegionFreq *rf, unsigned b) {
 
 /* Compute static branch preference for entering successor block s.
  * Penalizes trap blocks, single-pred returns, and cold call-only error arms. */
-static inline float x64_rf_branch_weight(const AirFunction *f, const AirFlow *g,
-                                         unsigned s, const uint8_t *has_call) {
+static inline float x64_rf_weight_for_preds(const AirFunction *f,unsigned s,unsigned npreds,
+                                            const uint8_t *has_call) {
   if (s >= f->nb) return 1.0f;
   const AirBlock *sb = &f->block[s];
   if (sb->exit == AIR_TRAP) return 1.0f / 16.0f;
-  unsigned npreds = g->roff[s + 1] - g->roff[s];
   if (sb->exit == AIR_RET && npreds == 1u) return 0.25f;
   /* Cold error/slowpath check: single-pred block with a call that exits or
    * has few instructions compared to a call-free sibling. */
   if (npreds == 1u && has_call[s]) return 0.5f;
   return 1.0f;
+}
+
+static inline float x64_rf_branch_weight(const AirFunction *f,const AirFlow *g,unsigned s,
+                                         const uint8_t *has_call,int grouped) {
+  unsigned n=g->roff[s+1]-g->roff[s];
+  if(grouped&&n>1){
+    /* Reverse CSR is emitted in predecessor order. Multiple case keys
+     * from the same source must not turn a single-pred slow arm into a
+     * multiply-entered hot body. Two unique predecessors suffice. */
+    unsigned prev=UINT_MAX;n=0;
+    for(unsigned e=g->roff[s];e<g->roff[s+1];e++){
+      unsigned p=g->from[e];if(p!=prev&&g->reachable[p]){prev=p;if(++n==2)break;}
+    }
+  }
+  return x64_rf_weight_for_preds(f,s,n,has_call);
 }
 
 static inline float x64_rf_succ_share(const AirFunction *f, const AirFlow *g,
@@ -216,7 +230,7 @@ static inline int x64_region_freq_build_mode(const AirFunction *f, AirFlow *g, X
     return 0;
   }
   for (unsigned b = 0; b < n; ++b) {
-    rf->branch_w[b] = x64_rf_branch_weight(f, g, b, rf->has_call);
+    rf->branch_w[b] = x64_rf_branch_weight(f, g, b, rf->has_call,consistent);
     if (!g->reachable[b]) continue;
     for (unsigned e = g->off[b]; e < g->off[b + 1]; ++e) {
       unsigned s = g->to[e];
