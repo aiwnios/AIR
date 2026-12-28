@@ -187,7 +187,8 @@ static int s390x_clobbers(AirOp op) {
   return op == AIR_CALL || op == AIR_RAW_ASM || op == AIR_BOUNDS_CHECK ||
          op == AIR_ATOMIC_RMW || op == AIR_ATOMIC_CAS || op == AIR_BITOP ||
          op == AIR_MEMSET_SMALL || op == AIR_MEMCMP_SMALL ||
-         op == AIR_V128_BIN_MEM || op == AIR_U2F || op == AIR_F2U;
+         op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM ||
+         op == AIR_V128_FMA_ACCUM_MEM || op == AIR_U2F || op == AIR_F2U;
 }
 
 static void s390x_plan_args(S390xLayout *l) {
@@ -731,11 +732,27 @@ static int s390x_call(S390xLayout *l, const AirValue *v) {
   return 1;
 }
 
-static void s390x_bin(AirS390xCode *s, AirOp op, unsigned dst, unsigned a, unsigned b,
-                      unsigned tmp) {
+static void s390x_bin_tf(AirS390xCode *s, AirOp op, unsigned dst, unsigned a, unsigned b,
+                         unsigned tmp, uint32_t tf) {
   if (op == AIR_SHL) { s390x_rsy(s, 0xebu, 0x0du, dst, a, b, 0); return; }
   if (op == AIR_SHR) { s390x_rsy(s, 0xebu, 0x0cu, dst, a, b, 0); return; }
   if (op == AIR_SAR) { s390x_rsy(s, 0xebu, 0x0au, dst, a, b, 0); return; }
+  /* z196+ 3-operand distinct-operands facility (STFLE bit 45): avoids LGR copy. */
+  if ((tf & AIR_FEATURE_S390_Z196) && dst != a) {
+    uint16_t k_opc = 0;
+    switch (op) {
+    case AIR_ADD: k_opc = 0xb9e8u; break; /* agrk */
+    case AIR_SUB: k_opc = 0xb9e9u; break; /* sgrk */
+    case AIR_AND: k_opc = 0xb9e4u; break; /* ngrk */
+    case AIR_OR:  k_opc = 0xb9e6u; break; /* ogrk */
+    case AIR_XOR: k_opc = 0xb9e7u; break; /* xgrk */
+    default: break;
+    }
+    if (k_opc) {
+      s390x_rrf_m(s, k_opc, dst, a, b);
+      return;
+    }
+  }
   if (dst != a && op != AIR_SDIV && op != AIR_UDIV && op != AIR_SMOD &&
       op != AIR_UMOD && op != AIR_UMULHI) {
     if (dst == b) {
@@ -784,6 +801,11 @@ static void s390x_bin(AirS390xCode *s, AirOp op, unsigned dst, unsigned a, unsig
   default:
     s->failed = 1;
   }
+}
+
+static inline void s390x_bin(AirS390xCode *s, AirOp op, unsigned dst, unsigned a, unsigned b,
+                             unsigned tmp) {
+  s390x_bin_tf(s, op, dst, a, b, tmp, 0u);
 }
 
 static int s390x_bin_imm(AirS390xCode *s, AirOp op, unsigned dst, unsigned src, uint64_t imm) {
@@ -1107,12 +1129,14 @@ static int s390x_direct_value(S390xLayout *l, unsigned id) {
       unsigned va = v->b, vb = v->a;
       if (rhs->op == AIR_IMM && s390x_bin_imm(s, v->op, dst, s390x_operand(l, va, l->t0), rhs->imm))
         break;
-      s390x_bin(s, v->op, dst, s390x_operand(l, va, l->t0), s390x_operand(l, vb, l->t1), l->tmp);
+      s390x_bin_tf(s, v->op, dst, s390x_operand(l, va, l->t0), s390x_operand(l, vb, l->t1),
+                   l->tmp, l->f->target_features);
       break;
     }
     if (rhs->op == AIR_IMM && s390x_bin_imm(s, v->op, dst, s390x_operand(l, v->a, l->t0), rhs->imm))
       break;
-    s390x_bin(s, v->op, dst, s390x_operand(l, v->a, l->t0), s390x_operand(l, v->b, l->t1), l->tmp);
+    s390x_bin_tf(s, v->op, dst, s390x_operand(l, v->a, l->t0), s390x_operand(l, v->b, l->t1),
+                 l->tmp, l->f->target_features);
     break;
   }
   case AIR_ICMP: {
@@ -1121,20 +1145,20 @@ static int s390x_direct_value(S390xLayout *l, unsigned id) {
     if (lhs->op == AIR_IMM && rhs->op != AIR_IMM && s390x_cmp_imm_ok(lhs->imm, s390x_swap_cc(cc))) {
       AirCc scc = s390x_swap_cc(cc);
       s390x_cmp_imm(s, s390x_operand(l, v->b, l->t0), lhs->imm, scc);
-      s390x_setcc(s, dst, s390x_cc_mask(scc, 0));
+      s390x_setcc_tf(s, dst, s390x_cc_mask(scc, 0), l->f->target_features);
     } else if (rhs->op == AIR_IMM && s390x_cmp_imm_ok(rhs->imm, cc)) {
       s390x_cmp_imm(s, s390x_operand(l, v->a, l->t0), rhs->imm, cc);
-      s390x_setcc(s, dst, s390x_cc_mask(cc, 0));
+      s390x_setcc_tf(s, dst, s390x_cc_mask(cc, 0), l->f->target_features);
     } else {
       s390x_cmp_regs(s, s390x_operand(l, v->a, l->t0), s390x_operand(l, v->b, l->t1), cc);
-      s390x_setcc(s, dst, s390x_cc_mask(cc, 0));
+      s390x_setcc_tf(s, dst, s390x_cc_mask(cc, 0), l->f->target_features);
     }
     break;
   }
   case AIR_ZERO: {
     unsigned src = s390x_operand(l, v->a, l->t0);
     s390x_rre(s, 0xb902u, src, src); /* ltgr */
-    s390x_setcc(s, dst, 8u);         /* CC == 0 -> 1 */
+    s390x_setcc_tf(s, dst, 8u, l->f->target_features); /* CC == 0 -> 1 */
     break;
   }
   case AIR_SELECT: {
@@ -1142,6 +1166,25 @@ static int s390x_direct_value(S390xLayout *l, unsigned id) {
     const AirValue *cv = &l->f->v[v->a];
     const AirValue *left = &l->f->v[cv->a], *right = &l->f->v[cv->b];
     AirCc cc = (AirCc)cv->aux;
+    if ((l->f->target_features & AIR_FEATURE_S390_Z196) && l->size < 500000u) {
+      /* z196+ branchless select: save true arm in r1 (l->tmp), compare, load
+       * false arm into dst (LGR/LG/LGHI/LGFI/LLILF/IIHF/IILF preserve CC),
+       * then conditionally move true arm with LOCGR. */
+      s390x_read(l, v->b, l->tmp);
+      if (left->op == AIR_IMM && right->op != AIR_IMM &&
+          s390x_cmp_imm_ok(left->imm, s390x_swap_cc(cc))) {
+        cc = s390x_swap_cc(cc);
+        s390x_cmp_imm(s, s390x_operand(l, cv->b, l->t0), left->imm, cc);
+      } else if (right->op == AIR_IMM && s390x_cmp_imm_ok(right->imm, cc)) {
+        s390x_cmp_imm(s, s390x_operand(l, cv->a, l->t0), right->imm, cc);
+      } else {
+        s390x_cmp_regs(s, s390x_operand(l, cv->a, l->t0),
+                       s390x_operand(l, cv->b, l->t1), cc);
+      }
+      s390x_read(l, v->c, dst);
+      s390x_locgr(s, dst, l->tmp, s390x_cc_mask(cc, 0));
+      break;
+    }
     if (left->op == AIR_IMM && right->op != AIR_IMM &&
         s390x_cmp_imm_ok(left->imm, s390x_swap_cc(cc))) {
       cc = s390x_swap_cc(cc);
@@ -1243,8 +1286,12 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
   case AIR_SELECT: {
     s390x_read(l, v->c, l->tmp);
     s390x_rre(s, 0xb902u, x, x); /* ltgr x, x */
-    s390x_brc(s, 8u, 4);         /* == 0 -> skip lgr tmp, y (4 + 4 = 8 bytes = 4 halfwords) */
-    s390x_mov(s, l->tmp, y);
+    if (l->f->target_features & AIR_FEATURE_S390_Z196) {
+      s390x_locgr(s, l->tmp, y, 6u); /* CC != 0 -> tmp = y (branchless) */
+    } else {
+      s390x_brc(s, 8u, 4);           /* == 0 -> skip lgr tmp, y (4 + 4 = 8B) */
+      s390x_mov(s, l->tmp, y);
+    }
     s390x_mov(s, x, l->tmp);
     break;
   }
@@ -1253,7 +1300,7 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     unsigned fa = s390x_float_operand(l, v->a, l->ftmp0);
     unsigned fb = s390x_float_operand(l, v->b, l->ftmp1);
     s390x_rre(s, single ? 0xb309u : 0xb319u, fa, fb); /* cebr / cdbr */
-    s390x_setcc(s, x, s390x_cc_mask((AirCc)v->aux, 1));
+    s390x_setcc_tf(s, x, s390x_cc_mask((AirCc)v->aux, 1), l->f->target_features);
     break;
   }
   case AIR_F2I: {
@@ -1323,8 +1370,16 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     s390x_bitop(l, ((unsigned)v->aux >> 1) & 3u, v->aux & 1);
     break;
   case AIR_V128_BIN_MEM: {
-    static const AirOp ops[] = {AIR_AND, AIR_OR, AIR_XOR};
     s390x_read(l, v->c, 2);
+    if (l->f->target_features & AIR_FEATURE_S390_VX) {
+      static const uint8_t vx_ops[] = {0x68u, 0x6au, 0x6du}; /* vn, vo, vx */
+      s390x_vrx(s, 0x06u, 16u, y, 0, 0);              /* vl  v16, 0(y) */
+      s390x_vrx(s, 0x06u, 17u, 2u, 0, 0);             /* vl  v17, 0(r2) */
+      s390x_vrr_c(s, vx_ops[v->aux], 16u, 16u, 17u, 0);
+      s390x_vrx(s, 0x0eu, 16u, x, 0, 0);              /* vst v16, 0(x) */
+      return 1;
+    }
+    static const AirOp ops[] = {AIR_AND, AIR_OR, AIR_XOR};
     /* Snapshot both 16-byte inputs to [sp + l->saved .. +16) before writing dst. */
     for (unsigned j = 0; j < 2; j++) {
       s390x_mem(s, 1, 3, y, (int64_t)(j * 8), 8, 0, 0, l->tmp);
@@ -1337,6 +1392,81 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
       s390x_mem(s, 0, 3, x, (int64_t)(j * 8), 8, 0, 0, l->tmp);
     }
     break;
+  }
+  case AIR_V128_FMA_ACCUM_MEM: {
+    uint32_t tf = l->f->target_features;
+    if (!(tf & AIR_FEATURE_S390_VX) || (v->imm & ~UINT64_C(1))) return 0;
+    if (v->aux == 4 && !(tf & AIR_FEATURE_S390_VXE)) return 0;
+    if (v->aux != 4 && v->aux != 8) return 0;
+    unsigned es = v->aux == 8 ? 3u : 2u;
+    s390x_read(l, v->c, 2);
+    s390x_vrx(s, 0x06u, 16u, x, 0, 0);  /* vl v16, 0(x) */
+    s390x_vrx(s, 0x06u, 17u, y, 0, 0);  /* vl v17, 0(y) */
+    s390x_vrx(s, 0x06u, 18u, 2u, 0, 0); /* vl v18, 0(r2) */
+    if (v->imm & 1u) {
+      s390x_vrr_c(s, 0xe7u, 17u, 17u, 18u, es); /* vfm v17, v17, v18 */
+      s390x_vrr_c(s, 0xe3u, 16u, 16u, 17u, es); /* vfa v16, v16, v17 */
+    } else {
+      s390x_vrr_e(s, 0x8fu, 16u, 17u, 18u, 16u, es); /* vfma v16, v17, v18, v16 */
+    }
+    s390x_vrx(s, 0x0eu, 16u, x, 0, 0);  /* vst v16, 0(x) */
+    return 1;
+  }
+  case AIR_V128_LANE_MEM: {
+    uint32_t tf = l->f->target_features;
+    if (!(tf & AIR_FEATURE_S390_VX)) return 0;
+    unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+    int acc = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
+    unsigned width = (unsigned)v->imm;
+    if (width != 1u && width != 2u && width != 4u && width != 8u) return 0;
+    unsigned es = (unsigned)__builtin_ctz(width);
+    if (lane == AIR_LANE_SPLAT) {
+      if (acc) return 0;
+      s390x_vrx(s, 0x05u, 16u, y, 0, es); /* vlrep v16, 0(y), es */
+      s390x_vrx(s, 0x0eu, 16u, x, 0, 0);  /* vst   v16, 0(x) */
+      return 1;
+    }
+    s390x_read(l, v->c, 2);
+    if (lane == AIR_LANE_SHL || lane == AIR_LANE_SHR || lane == AIR_LANE_SAR) {
+      if (acc) return 0;
+      uint8_t sop = lane == AIR_LANE_SHL ? 0x30u : lane == AIR_LANE_SHR ? 0x38u : 0x3au;
+      s390x_vrx(s, 0x06u, 16u, y, 0, 0);       /* vl  v16, 0(y) */
+      s390x_mem(s, 1, 3, 2, 0, 8, 0, 0, l->tmp); /* lg r3, 0(r2) */
+      s390x_vrs_a(s, sop, 16u, 16u, 3u, 0, es); /* vesl/vesrl/vesra v16, v16, 0(r3), es */
+      s390x_vrx(s, 0x0eu, 16u, x, 0, 0);       /* vst v16, 0(x) */
+      return 1;
+    }
+    unsigned lhs_r = acc ? x : y;
+    unsigned rhs_r = acc ? y : 2u;
+    s390x_vrx(s, 0x06u, 16u, lhs_r, 0, 0); /* vl v16, 0(lhs) */
+    s390x_vrx(s, 0x06u, 17u, rhs_r, 0, 0); /* vl v17, 0(rhs) */
+    switch (lane) {
+    case AIR_LANE_AND:   s390x_vrr_c(s, 0x68u, 16u, 16u, 17u, 0); break;
+    case AIR_LANE_ANDN:  s390x_vrr_c(s, 0x69u, 16u, 17u, 16u, 0); break; /* vnc: ~v16 & v17 */
+    case AIR_LANE_OR:    s390x_vrr_c(s, 0x6au, 16u, 16u, 17u, 0); break;
+    case AIR_LANE_XOR:   s390x_vrr_c(s, 0x6du, 16u, 16u, 17u, 0); break;
+    case AIR_LANE_ADD:   s390x_vrr_c(s, 0xf3u, 16u, 16u, 17u, es); break;
+    case AIR_LANE_SUB:   s390x_vrr_c(s, 0xf7u, 16u, 16u, 17u, es); break;
+    case AIR_LANE_MUL:
+      if (es > 2u) return 0;
+      s390x_vrr_c(s, 0xa2u, 16u, 16u, 17u, es); /* vml */
+      break;
+    case AIR_LANE_MIN_S: s390x_vrr_c(s, 0xfeu, 16u, 16u, 17u, es); break;
+    case AIR_LANE_MAX_S: s390x_vrr_c(s, 0xffu, 16u, 16u, 17u, es); break;
+    case AIR_LANE_MIN_U: s390x_vrr_c(s, 0xfcu, 16u, 16u, 17u, es); break;
+    case AIR_LANE_MAX_U: s390x_vrr_c(s, 0xfdu, 16u, 16u, 17u, es); break;
+    case AIR_LANE_FADD: case AIR_LANE_FSUB: case AIR_LANE_FMUL: case AIR_LANE_FDIV: {
+      if (width == 4u && !(tf & AIR_FEATURE_S390_VXE)) return 0;
+      if (width != 4u && width != 8u) return 0;
+      uint8_t fop = lane == AIR_LANE_FADD ? 0xe3u : lane == AIR_LANE_FSUB ? 0xe2u :
+                    lane == AIR_LANE_FMUL ? 0xe7u : 0xe5u;
+      s390x_vrr_c(s, fop, 16u, 16u, 17u, es);
+      break;
+    }
+    default: return 0;
+    }
+    s390x_vrx(s, 0x0eu, 16u, x, 0, 0); /* vst v16, 0(x) */
+    return 1;
   }
   case AIR_MEMCPY_SMALL:
     return s390x_copy_small(l, (unsigned)v->imm);
