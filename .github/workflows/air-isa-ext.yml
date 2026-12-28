@@ -1,0 +1,67 @@
+name: AIR Multi-Arch ISA & CFG
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  isa-ext-matrix:
+    name: Multi-Arch ISA Probing, Vector & Call-Threading (x64, AArch64, RV64, s390x)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross-compilers and qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build qemu-user \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
+            gcc-s390x-linux-gnu libc6-dev-s390x-cross
+
+      - name: Native x86-64 ISA & CFG tests
+        run: |
+          cmake -S . -B build-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DAIR_BUILD_TESTS=ON
+          cmake --build build-x64 --parallel "$(nproc)" --target test_air_isa_ext test_air_cfg_thread test_s390x
+          ctest --test-dir build-x64 --output-on-failure -V -R '^(air_isa_ext|air_cfg_thread|air_s390x)$'
+
+      - name: Cross AArch64 ISA probing & LSE/NEON/VPlan execution (qemu-aarch64)
+        run: |
+          SRCS="src/air.c src/cpu.c src/risc.c src/s390x.c src/sched.c src/slp.c src/abi_profile.c src/text.c src/tier.c src/pgo.c tests/test_air_isa_ext.c"
+          aarch64-linux-gnu-gcc -std=c11 -O2 -march=armv8-a -Wno-strict-aliasing \
+            -Iinclude -Isrc -DAIR_NO_X64_SYSV=1 -DAIR_NO_X64_WIN64=1 -DAIR_NO_WASM=1 \
+            $SRCS -lm -lpthread -o /tmp/t_isa_a64
+          qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu cortex-a53 /tmp/t_isa_a64
+          qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu neoverse-n1 /tmp/t_isa_a64
+          qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max /tmp/t_isa_a64
+
+      - name: Cross RV64 ISA probing & Zba/Zbb/RVV/VPlan execution (qemu-riscv64)
+        run: |
+          SRCS="src/air.c src/cpu.c src/risc.c src/s390x.c src/sched.c src/slp.c src/abi_profile.c src/text.c src/tier.c src/pgo.c tests/test_air_isa_ext.c"
+          riscv64-linux-gnu-gcc -std=c11 -O2 -march=rv64gc -Wno-strict-aliasing \
+            -Iinclude -Isrc -DAIR_NO_X64_SYSV=1 -DAIR_NO_X64_WIN64=1 -DAIR_NO_WASM=1 \
+            $SRCS -lm -lpthread -o /tmp/t_isa_rv64
+          qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=false,zbb=false,v=false /tmp/t_isa_rv64
+          qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=true,zbb=true,v=true,vlen=128 /tmp/t_isa_rv64
+
+      - name: Cross s390x ISA probing & z196/z13/z14 VX/VXE/VPlan execution (qemu-s390x)
+        run: |
+          SRCS="src/air.c src/cpu.c src/risc.c src/s390x.c src/sched.c src/slp.c src/abi_profile.c src/text.c src/tier.c src/pgo.c tests/test_air_isa_ext.c"
+          s390x-linux-gnu-gcc -std=c11 -O2 -march=z10 -Wno-strict-aliasing \
+            -Iinclude -Isrc -DAIR_NO_X64_SYSV=1 -DAIR_NO_X64_WIN64=1 -DAIR_NO_WASM=1 \
+            $SRCS -lm -lpthread -o /tmp/t_isa_s390x
+          qemu-s390x -L /usr/s390x-linux-gnu -cpu max,vx=off /tmp/t_isa_s390x
+          qemu-s390x -L /usr/s390x-linux-gnu -cpu max,vxeh=off,vxeh2=off /tmp/t_isa_s390x
+          qemu-s390x -L /usr/s390x-linux-gnu -cpu max /tmp/t_isa_s390x

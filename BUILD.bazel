@@ -920,6 +920,14 @@ cc_test(
     deps = [":air"],
 )
 
+cc_test(
+    name = "air_isa_ext_test",
+    size = "small",
+    srcs = ["tests/test_air_isa_ext.c"],
+    deps = [":air"],
+    linkopts = ["-lm"],
+)
+
 # Target selection: x64, the shared AArch64/RV64 layout and s390x.
 cc_test(
     name = "air_x64_target_rules_test",

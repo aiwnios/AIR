@@ -71,14 +71,15 @@ jobs:
         run: |
           cmake --build build-arm64 --parallel 4 --target \
             airc test_arm64_isel test_arm64_logical_fields \
-            test_air_cfg test_air_inline test_air_sort test_air_sort_merge \
+            test_air_cfg test_air_cfg_thread test_air_isa_ext \
+            test_air_inline test_air_sort test_air_sort_merge \
             test_air_ssa test_risc_offsets test_risc_frame_vars \
             test_air_atomic_rmw_wire test_air_asm_contract \
             test_text_run test_full_run
       - name: Run the AArch64 CTest subset
         run: |
           ctest --test-dir build-arm64 --output-on-failure --no-tests=error \
-            --output-junit "$PWD/arm64-ctest.xml" -R '^(arm64_isel|arm64_logical_fields|air_cfg|air_inline|air_sort|air_sort_merge|air_ssa|risc_offsets|risc_frame_vars|air_atomic_rmw_wire|air_asm_contract|air_text)$'
+            --output-junit "$PWD/arm64-ctest.xml" -R '^(arm64_isel|arm64_logical_fields|air_cfg|air_cfg_thread|air_isa_ext|air_inline|air_sort|air_sort_merge|air_ssa|risc_offsets|risc_frame_vars|air_atomic_rmw_wire|air_asm_contract|air_text)$'
       - name: Upload the CTest receipt
         if: always()
         uses: actions/upload-artifact@v4
