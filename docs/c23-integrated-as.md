@@ -94,3 +94,84 @@ are outside the candidate's poisoned environment. The native self-host
 gate records a direct `airc23-fe --emit-air-obj` output opened for writing
 by the exact hashed frontend process and vetoes external assembler execs.
 The previous explicit external-assembly provenance control remains tested.
+
+COMDAT ELF groups are preserved rather than dropping the `G` section flag.
+The current native x64 grammar accepts `.section name,"...G",@type,signature,comdat`
+with a defined signature, including multiple sections in a group and their
+relocation sections. The section writer allocates group headers before
+member headers, resolves signature indices after local/global symbol sorting,
+and emits `SHF_GROUP` on member relocations. The duplicate-object regression
+checks that the linker actually discards a duplicate function and its
+pointer relocation together. Anonymous/undefined group signatures and
+non-COMDAT variants are not admitted yet. The raw assembler also accepts
+absolute symbol assignments (`name = value`) under the same point-in-time
+rules as `.set`.
+
+## Reproduction and evidence
+
+Development base: `ab1e8b9c1ca04c0c3e2dbc2de1f3f834cd487289`.
+The source checkpoints below are intentionally distinguished: later coverage
+fixes must not retroactively receive the earlier timing measurements.
+
+| Source checkpoint | Verification |
+| --- | --- |
+| `163d224306e771012048e553d4f3af062323d164` | Native smoke, 11 integrated assembler tests, 318 x64 instruction cases, 13 relocation cases, 64,507 runtime observations; 11 real-workload outputs match GCC. |
+| `6bf695e6366023e667a3863389f9d56846ec80e3` | Strict native self-host: 56/56 TUs at each of stages 1, 2 and 3, 3 stage smoke tests per stage (9 total), all 59 stage2/3 digests identical. Ten pinned project builds and 11 outputs matched GCC, plus the upstream TinyCC test gate (19 integrated objects, 22 audited calls). |
+| `cd1c5f8acf98bc3c1d6e900887fe6a52626268fa` | Added ELF COMDAT, absolute assignment, EMMS/AES/PCLMUL/RDPMC and restored all seven IAS-related failures found in the initial full-suite run. 35 default native driver invocations with exec tracing, poisoned external assembler, independent raw byte and link/run oracles. |
+
+Use a normal host compiler to build AIRcc, and poison its *candidate*
+external assembler only. Do not poison separately invoked GCC oracle tools.
+For example, from a Linux x64 build directory:
+
+```
+ctest --output-on-failure -R 'air_c23_ias|air_assemblair'
+python3 "$repo/tests/c23/ias/native_default.py" "$PWD/aircc"
+python3 "$repo/tests/c23/realbuild/self_host_gate.py" --repo "$repo" \
+  --rev "$revision" --out "$out" --hostcc /usr/bin/gcc -j2 --timeout 1200
+```
+
+The self-host audit retains a per-TU manifest of compiler/producer hashes,
+object digests and exec/open provenance. A host-tool `as` invocation from
+reference GCC is not evidence that AIRcc used it; the candidate's traced
+subtree is kept separate. The project runner records source pins, build flags,
+stdout equality and exact commands in `results.json` and `commands.json`.
+The stage3 corpus at `6bf695e6` uses these exact pins:
+
+| Project | Source commit |
+| --- | --- |
+| LZ4 | `ebb370ca83af193212df4dcbadcc5d87bc0de2f0` |
+| xxHash | `e626a72bc2321cd320e953a0ccf1584cad60f363` |
+| zlib | `51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf` |
+| KissFFT | `8f47a67f595a6641c566087bf5277034be64f24d` |
+| QOI | `ffb2d2cb74a1de60819b21b939f7209aa53e91c1` |
+| stb | `21866938dc8288aec83f31bb02e655a0d3847cd7` |
+| minimp3 | `1e6bba12c4e0a9dbe6f6df3f2b63948afd408a13` |
+| cJSON | `c859b25da02955fef659d658b8f324b5cde87be3` |
+| Lua | `1ab3208a1fceb12fca8f24ba57d6e13c5bff15e3` |
+| SQLite | `f3d536d37825302e31ed0eddd811c689f38f85a3` |
+| TinyCC | `79ba990875c3c316f8cd06672896063e38f40887` |
+
+SQLite contributes two output comparisons (scan/index). The 62 stage3
+project exec records contain zero assembler processes. These are check-only
+runs, not comparative performance measurements.
+
+A separate five-round, serial, rotated CPU12 timing experiment on
+`163d2243` versus pristine `ab1e8b9c` used the same GCC Release host build
+and an A/A control. For one synthetic TU with 100 inline-assembly functions,
+paired median CPU time was 47.97% lower for `-c` (A/A +1.03%) and 97.12%
+lower for `-S` (A/A +0.06%); the repeated small assembler subprocesses are
+removed. Every round improved. Seven real TUs instead showed a noisy
++1.51% median CPU change (A/A +0.78%, one winning round). This establishes
+reduced process overhead, not a general compile-speed win. The logs for these
+experiments are retained in the benchmark run directory; they are not shipped
+as generated repository files.
+
+FTLC 0.5.1 can host the new route without its old GAS stdin failure. On a
+controlled incremental host build at `163d2243`, FTLC compiled six changed
+host C TUs; unchanged host objects were reused from the exact-base FTLC
+build. The target runtime archives alone were GCC-built. The native CAS
+control passed at O0/O2 without the previous FTLC `rewind`/`dup2` workaround,
+and the 33-invocation native-default tracing gate passed. This is not a full
+FTLC-hosted bootstrap claim: deliberate external-assembler mode retains
+that independent FTLC libc bug. Both memory stream operations were also
+probed directly in FTLC.
