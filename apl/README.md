@@ -5,6 +5,9 @@ It pairs **Dyalog APL semantics (`⎕IO ← 1`, `⎕CT ← 1e¯14`), trains, dfn
 
 ---
 
+Compatibility coverage, known gaps, and evaluation-order modes are listed in
+[COMPATIBILITY.md](COMPATIBILITY.md). See also [bracket indexing and named-array updates](INDEXING.md), [supported Dyalog/Extended functions and operators](EXTENDED.md), [offline APLcart search](APLCART.md) and [optional typed native calls](FOREIGN.md).
+
 ## Quick Start
 
 From an AIR build directory (e.g. `build/`):
@@ -15,7 +18,7 @@ cmake --build build --target airpl test_air_apl test_air_svec -j
 ./build/airpl -e '+/ iota 100'             # one-shot expression
 ./build/airpl --stats script.apl           # print JIT, SIMD, pool, and idiom counters
 ./build/test_air_svec                      # multi-ISA AIR_SVEC + AVX-512F/AVX2/SSE2/NEON/Wasm64 suite
-./build/test_air_apl apl/tests/*.apltest   # 637x3-mode (REF/JIT/STRICT) Dyalog/CBQN/Uiua/growler-k suite
+./build/test_air_apl apl/tests/*.apltest   # run each fixture in reference, JIT, and strict-FP modes
 python3 tools/bench_apl_cross.py --arch x64 --airpl ./build/airpl --cbqn ~/devel/CBQN/BQN
 ```
 
@@ -23,8 +26,9 @@ python3 tools/bench_apl_cross.py --arch x64 --airpl ./build/airpl --cbqn ~/devel
 
 | Flag / Command | Effect |
 |---|---|
-| *(default)* / `]strict` | **Dyalog-fast**: `AIR_SVEC` SIMD for maps, `+/`, `×/`, `⌊/`, `⌈/`, `+\`, `+.×`, tolerant `⎕CT` filters, guarded `÷`, and rank-cell loops; checked `I64 → BIG/F64` overflow & finite `F64` (`-/` always exact right-fold) |
-| `--strict-fp` / `]strict-fp` | Opt-in scalar right-to-left FP reduction order (`0.0` ULP right-fold) & exact `vdivpd` |
+| *(default)* / `--dyalog-fold` / `]strict` / `]dyalog-fold` | Checked arithmetic. Simple numeric vector sums and products follow Dyalog's left-to-right order, including `+⌿` and `×⌿`; other kernels retain their existing policy. |
+| `--unordered-fold` / `]unordered-fold` | Checked throughput policy from earlier builds: SIMD regrouping and fused multiply-add can change rounded results. |
+| `--strict-fp` / `]strict-fp` | Legacy scalar right-to-left FP reduction order, not Dyalog's special rule for bare simple-vector sums/products. |
 | `--fast` / `]fast` | Opt-in wrapping `I64`, hoisted `1/s` reciprocals, and unchecked FP finiteness |
 | `--no-idioms` / `]idioms` | Toggle compiled 47-rule APLcart/Dyalog idiom recognizer (default `on`) |
 | `--cross-ssa` / `--no-cross-ssa` / `]cross-ssa` | Toggle AIR Cross-SSA SIMD codegen (default `on` on x86-64 SysV & AIR Tier-2+) |
@@ -38,6 +42,8 @@ python3 tools/bench_apl_cross.py --arch x64 --airpl ./build/airpl --cbqn ~/devel
 | `]type <expr>` | Print upfront inferred type, `[lo..hi]` range, bit-width, overflow flags, and working-set byte estimate |
 | `]autoconv` | Toggle automatic ASCII keyword → APL glyph conversion on Space in the REPL (default `on`) |
 | `--stats` / `]stats` | Print JIT compile counts (`t1`/`t2`/`t3`), hits, SIMD runs, rank runs, pool hits, idiom hits, and compile time |
+| `Ctrl-G` / `Ctrl-R` in palette | Search 30 verified APLcart examples/templates; Enter or Tab inserts without execution. Inside the palette Ctrl-R switches to the read-only catalogue covering all 3,770 source row IDs; it never inserts or executes references. |
+| `--ffi ALIAS /absolute/library SYMBOL SIGNATURE` | Register a trusted fixed-signature scalar native function at startup (optional native POSIX libffi build only). |
 | `Ctrl+?` / `F1` / `Alt+?` / `]help` | Pop up the boxed quick-reference card in the REPL |
 
 ### Interactive REPL Experience
@@ -59,9 +65,12 @@ materializes the intermediate using the normal evaluator. The ordinary
 unmasked pointwise loop does not need an additional input scan and still
 checks the final buffer. Checked pointwise maps use separately rounded
 multiply/add in vector lanes and cleanup lanes; explicit `--fast` may
-contract them. Default relaxed reductions and inner products still allow
-reassociation; FMA is admitted only after proving the products finite
-(unchecked in `--fast`). Strict FP retains the reference reduction order.
+contract them. Ordinary primitive sums/products on simple numeric vectors
+follow left-to-right order. For binary64 sums, the [exact-grid proof](proofs/ExactSum.md)
+may permit SIMD when every accepted result is identical, not merely close.
+Otherwise contiguous F64 reductions use one ordered accumulator. The explicit
+`--unordered-fold` option restores checked throughput mode. General inner
+products and other qualified forms have separate rules.
 
 
 ## Syntax Reference
@@ -95,10 +104,10 @@ Every primitive and operator works interchangeably in **standard UTF-8 APL** or 
 | `,` | `,` | ravel to 1D (zero-copy if contiguous) | catenate along last axis |
 | `⍪` | `table` | table (ensure rank ≥ 2, e.g. `N` → `N×1`) | catenate along first axis (stack rows) |
 | `∊` | `in` | enlist (flatten nested/multi-dim array to 1D) | membership (`X ∊ Y`, Bloom-accelerated `O(n+m)`) |
-| `⍉` | `tr` | reverse axes (zero-copy view) | — |
+| `⍉` | `tr` | reverse axes (zero-copy view) | permute axes or take generalized diagonals |
 | `⌽` | `rev` | reverse last axis (zero-copy view) | rotate last axis |
 | `⊖` | `rev1` | reverse first axis (zero-copy view) | rotate first axis |
-| `≢` | `tally` | leading-axis extent (`1` for scalar) | — |
+| `≢` | `tally` | leading-axis extent (`1` for scalar) | structural not-match |
 | `⍋` | `grade` / `gradeup` | stable ascending grade permutation | — |
 | `⍒` | `gradedown` | stable descending grade permutation | — |
 | `↑` | `take` | first element | take (zero-pads if `|X| > extent`) |
@@ -173,7 +182,7 @@ Flat AplAst (contiguous node slab, zero linked lists; Dyalog trains + dfns)
 ### Fused Kernel Classes (`apl/air_jit.c`)
 
 1. **`KERN_MAP`**: arbitrary pointwise DAGs, trains, dfns, hoisted scalar splats, hoisted `1/s` reciprocals (fast-math), 4×-unrolled pointer-stepped `AIR_SVEC` loops (folding `[ptr + 1x/2x/3x]` displacements), O(1) `APL_FL_F64_BOUND` finiteness elision, and zero-copy strided views.
-2. **`KERN_REDUCE`**: fused map-reduce (`+/ A×B`, `A (+/ (×⍨ -)) B`, `+/ A>B`, `⌊/`, `⌈/`, `-/`) with 4-accumulator pointer-stepped `AIR_SVEC` FMA loops (`SRED` horizontal reduction at exit) and exact right-fold in `--strict-fp`.
+2. **`KERN_REDUCE`**: fused map-reduce (`+/ A×B`, `A (+/ (×⍨ -)) B`, `+/ A>B`, `⌊/`, `⌈/`, `-/`) with ordered scalar F64 vector folding by default, four accumulator `AIR_SVEC` FMA loops under the throughput policy, and a right fold in `--strict-fp`.
 3. **`KERN_SCAN`**: AVX2 `AIR_SVEC` widening SIMD prefix scan (`SLD_W` `vpmovsx{bd,wd,dq}` + `AIR_LANE_SCAN_ADD` + `AIR_LANE_SPLAT_LAST`) for `+\` over narrow/wide integers, plus general scalar fused scans.
 4. **`KERN_COMPRESS`**: 2×-unrolled bottom-tested `AIR_SVEC` compare-mask filter (`SCMPM`) supporting exact Dyalog `⎕CT` tolerance (`tol = ct × max(|a|, |b|)`) with all-false skip and all-true vector copy fast paths.
 5. **`KERN_MATMUL`**: 4-row × `VL` register-blocked `i-j-k` microkernel for dense `A +.× B` supporting arbitrary signed byte strides (zero-copy `A +.× ⍉B`).

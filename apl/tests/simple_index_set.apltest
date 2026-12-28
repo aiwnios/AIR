@@ -1,0 +1,77 @@
+# Direct named-array assignments; evaluate RHS once and update a detached value.
+io: 1
+setup: V←⍳6
+setup: Alias←V
+expect: (V[2 6]←70 11) == 70 11
+expect: V == 1 70 3 4 5 11
+expect: Alias == ⍳6
+setup: V[3 3]←99 98
+expect: V == 1 70 98 4 5 11
+setup: V[2 3]←1⍴10
+expect: V == 1 10 10 4 5 11
+setup: V[2 4]←V[4 2]
+expect: V == 1 4 10 10 5 11
+setup: M←3 4⍴⍳12
+setup: N←M
+setup: M[3 1;4 2]←2 2⍴40 41 42 43
+expect: M == 3 4⍴1 43 3 42 5 6 7 8 9 41 11 40
+expect: N == 3 4⍴⍳12
+setup: M[;2]←13
+expect: M[;2] == 3⍴13
+setup: M[⊂2 4]←50
+expect: M[2;4] == 50
+setup: M[(2 3)(2 3)(1 4)]←10 20 30
+expect: M[2;3] == 20
+expect: M[1;4] == 30
+setup: M[1;]←⍳4
+expect: M[1;] == ⍳4
+setup: M[;]←0
+expect: M == 3 4⍴0
+setup: M[⍬;]←3.75
+expect: M == 3 4⍴0
+setup: M[1;1]←0.5
+expect: M[1;] == 0.5 0 0 0
+setup: P←⌽N
+setup: P[2;4]←95
+expect: P[2;] == 8 7 6 95
+expect: N[2;] == 5 6 7 8
+setup: B←(⍳128)>95
+setup: Old←B
+setup: B[1 1 2]←1 0 1
+expect: 3↑B == 0 1 0
+expect: 3↑Old == 0 0 0
+setup: Z←2 3⍴'abcdef'
+setup: Z[2;1]←'z'
+expect: Z == 2 3⍴'abczef'
+setup: W←(1 2)(3 4)(5 6)
+setup: WW←W
+setup: W[2 2]←(7 8)(9 6)
+expect: W == (1 2)(9 6)(5 6)
+expect: WW == (1 2)(3 4)(5 6)
+setup: W[1]←⊂'cat'
+expect: W[⊂1] == ⊂'cat'
+setup: Big←2⍴9223372036854775808123456
+setup: Big[1 1]←8 9
+expect: Big == 9 9223372036854775808123456
+setup: A←2 2⍴0
+setup: A[(k←k+1);(k←k+1)]←k←0
+expect: k == 2
+setup: A[(k←k+1);(k←k+1)]←k←0
+expect: 3+(A[1;1]←5) == 8
+expect: A == 2 2⍴5 0 0 0
+setup: f←{T←⍵ ⋄ T[1;2]←79 ⋄ T}
+expect: f A == 2 2⍴5 79 0 0
+expect: A == 2 2⍴5 0 0 0
+expect_err: A[1;1 2 3]←7 => INDEX
+expect: A == 2 2⍴5 0 0 0
+expect_err: A[1;]←1 2 3 => LENGTH
+expect: A == 2 2⍴5 0 0 0
+expect_err: A[1;]←1 1⍴8 => RANK
+expect_err: A[1;'z']←9 => DOMAIN
+expect_err: (⌽A)[1;1]←9 => SYNTAX
+expect: A == 2 2⍴5 0 0 0
+io: 0
+setup: A[1;1]←8
+expect: A == 2 2⍴5 0 0 8
+expect_err: A[2;0]←8 => INDEX
+expect: A == 2 2⍴5 0 0 8

@@ -33,6 +33,7 @@
 #  define repl_strncasecmp _strnicmp
 #else
 #  include <strings.h>
+#  include <poll.h>
 #  include <sys/ioctl.h>
 #  include <termios.h>
 #  include <unistd.h>
@@ -166,8 +167,8 @@ static int repl_read_byte(unsigned char *out) {
         vk == VK_LWIN || vk == VK_RWIN || vk == VK_CAPITAL || vk == VK_SCROLL)
       continue;
     if (vk == VK_F1) { wterm_push_str("\x1bOP"); continue; }
-    if (vk == VK_LEFT) { wterm_push_str("\x1b[D"); continue; }
-    if (vk == VK_RIGHT) { wterm_push_str("\x1b[C"); continue; }
+    if (vk == VK_LEFT) { wterm_push_str(ctrl ? "\x1b[1;5D" : "\x1b[D"); continue; }
+    if (vk == VK_RIGHT) { wterm_push_str(ctrl ? "\x1b[1;5C" : "\x1b[C"); continue; }
     if (vk == VK_UP) { wterm_push_str("\x1b[A"); continue; }
     if (vk == VK_DOWN) { wterm_push_str("\x1b[B"); continue; }
     if (vk == VK_HOME) { wterm_push_str("\x1b[H"); continue; }
@@ -199,6 +200,92 @@ static int repl_read_byte(unsigned char *out) {
   return read(STDIN_FILENO, out, 1) == 1 ? 1 : 0;
 }
 #endif
+
+/* Interpret a whole CSI or SS3 key, including unknown parameter lists. A
+ * suffix such as ";5D" must never end up in the APL expression. */
+enum { RK_EOF = -1, RK_IGNORE = 256, RK_LEFT, RK_RIGHT, RK_UP, RK_DOWN,
+       RK_HOME, RK_END, RK_DELETE, RK_WORD_LEFT, RK_WORD_RIGHT, RK_HELP,
+       RK_PASTE, RK_END_PASTE, RK_ESCAPE };
+
+/* An unaccompanied Escape cancels the palette. Outside it the historical
+ * byte-stream decoder is unchanged. ReadConsole queues entire cursor keys. */
+static bool repl_after_escape_ready(void) {
+#ifdef _WIN32
+  if (g_wterm.qhead < g_wterm.qtail) return true;
+  if (g_wterm.is_console) return false;
+  return WaitForSingleObject(g_wterm.h_in, 80) == WAIT_OBJECT_0;
+#else
+  struct pollfd pfd = {STDIN_FILENO, POLLIN, 0};
+  return poll(&pfd, 1, 80) > 0;
+#endif
+}
+
+static int repl_read_key_mode(int pending, int *after_escape) {
+  unsigned char ch;
+  if (pending >= 0) ch = (unsigned char)pending;
+  else if (!repl_read_byte(&ch)) return RK_EOF;
+  while (ch == 27) {
+    if (after_escape && !repl_after_escape_ready()) return RK_ESCAPE;
+    if (!repl_read_byte(&ch)) return RK_EOF;
+    if (after_escape && ch != '[' && ch != 'O') {
+      *after_escape = ch; return RK_ESCAPE; /* next byte belongs to the draft */
+    }
+    if (ch == '?') return RK_HELP;
+    if (ch == 'b' || ch == 'f') return ch == 'b' ? RK_WORD_LEFT : RK_WORD_RIGHT;
+    if (ch != '[' && ch != 'O') continue; /* standalone Escape, keep next key */
+    char params[16];
+    size_t n = 0;
+    bool long_seq = false;
+    while (repl_read_byte(&ch)) {
+      if (ch < 32 || ch >= 127) break; /* a new control key or UTF-8 lead */
+      if (ch < 0x40) {
+        if (n + 1 < sizeof params) params[n++] = (char)ch;
+        else long_seq = true;
+        continue;
+      }
+      if (long_seq || ch > 0x7e) return RK_IGNORE;
+      params[n] = 0;
+      if (!strcmp(params, "1;5") && (ch == 'D' || ch == 'C'))
+        return ch == 'D' ? RK_WORD_LEFT : RK_WORD_RIGHT;
+      if (ch == '~') {
+        if (!strcmp(params,"1") || !strcmp(params,"7")) return RK_HOME;
+        if (!strcmp(params,"4") || !strcmp(params,"8")) return RK_END;
+        if (!strcmp(params,"3")) return RK_DELETE;
+        if (!strcmp(params,"11")) return RK_HELP;
+        if (!strcmp(params,"200")) return RK_PASTE;
+        if (!strcmp(params,"201")) return RK_END_PASTE;
+      }
+      if (n) return RK_IGNORE;
+      switch (ch) {
+      case 'A': return RK_UP; case 'B': return RK_DOWN;
+      case 'C': return RK_RIGHT; case 'D': return RK_LEFT;
+      case 'H': return RK_HOME; case 'F': return RK_END;
+      case 'P': return RK_HELP; default: return RK_IGNORE;
+      }
+    }
+    if (ch >= 32 && ch < 127) return RK_EOF; /* EOF in parameter list */
+  }
+  return ch;
+}
+
+static int repl_read_key(int pending) { return repl_read_key_mode(pending, NULL); }
+
+/* Return a complete scalar's bytes, zero for invalid input, or -1 on EOF.
+ * Preserve the first noncontinuation byte as the next input event. */
+static int repl_utf8(unsigned char lead, unsigned char seq[4], int *pending) {
+  if (lead < 0xc2 || lead > 0xf4) return 0;
+  int n = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+  seq[0] = lead;
+  for (int i = 1; i < n; ++i) {
+    unsigned char c;
+    if (!repl_read_byte(&c)) return -1;
+    if ((c & 0xc0) != 0x80) { *pending = c; return 0; }
+    seq[i] = c;
+  }
+  if ((lead == 0xe0 && seq[1] < 0xa0) || (lead == 0xed && seq[1] >= 0xa0) ||
+      (lead == 0xf0 && seq[1] < 0x90) || (lead == 0xf4 && seq[1] >= 0x90)) return 0;
+  return n;
+}
 
 typedef struct {
   const char *glyph;     /* UTF-8 APL glyph */
@@ -367,6 +454,18 @@ static size_t utf8_next_char(const char *buf, size_t len, size_t pos) {
   return pos;
 }
 
+/* Use whitespace-delimited words; never land inside a UTF-8 codepoint. */
+static size_t repl_word_left(const char *buf, size_t cur) {
+  while (cur && buf[cur-1] == ' ') --cur;
+  while (cur && buf[cur-1] != ' ') cur = utf8_prev_char(buf, cur);
+  return cur;
+}
+static size_t repl_word_right(const char *buf, size_t len, size_t cur) {
+  while (cur < len && buf[cur] == ' ') ++cur;
+  while (cur < len && buf[cur] != ' ') cur = utf8_next_char(buf, len, cur);
+  return cur;
+}
+
 static int term_cols(void) {
 #ifdef _WIN32
   CONSOLE_SCREEN_BUFFER_INFO scrn;
@@ -374,20 +473,34 @@ static int term_cols(void) {
       GetConsoleScreenBufferInfo(g_wterm.h_out, &scrn)) {
     /* Use visible viewport (srWindow), not scrollback width (dwSize.X). */
     int w = (int)(scrn.srWindow.Right - scrn.srWindow.Left + 1);
-    if (w >= 40) return w;
+    if (w > 0) return w;
   }
   return 80;
 #else
   struct winsize ws;
-  if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40)
+  if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
     return (int)ws.ws_col;
   return 80;
 #endif
 }
 
-/* Find the ASCII word or multi-char ASCII operator immediately before `cur`. */
-static size_t active_ascii_token(const char *buf, size_t cur, size_t *tok_start) {
-  if (cur == 0) { *tok_start = 0; return 0; }
+/* Allow completions only in code, not literal strings or comments. */
+static bool repl_code_at_cursor(const char *buf, size_t cur) {
+  /* Literal text and comment contents are never completion candidates. */
+  bool quoted = false;
+  for (size_t i = 0; i < cur; i++) {
+    if (buf[i] == '\'') {
+      if (quoted && i + 1 < cur && buf[i+1] == '\'') i++;
+      else quoted = !quoted;
+    } else if (!quoted && ((i + 1 < cur && buf[i] == '/' && buf[i+1] == '/') ||
+                           (i + 3 <= cur && !memcmp(buf + i, "⍝", 3)))) {
+      return false;
+    }
+  }
+  return !quoted;
+}
+
+static size_t ascii_token_in_code(const char *buf, size_t cur, size_t *tok_start) {
   /* Check 2-char ASCII operator tokens (`<-`, `<=`, `>=`, `!=`, `**`, `o.`). */
   if (cur >= 2) {
     const char *p = buf + cur - 2;
@@ -407,6 +520,11 @@ static size_t active_ascii_token(const char *buf, size_t cur, size_t *tok_start)
   }
   *tok_start = cur;
   return 0;
+}
+
+static size_t active_ascii_token(const char *buf, size_t cur, size_t *tok_start) {
+  if (!repl_code_at_cursor(buf, cur)) { *tok_start = cur; return 0; }
+  return ascii_token_in_code(buf, cur, tok_start);
 }
 
 /* Check whether `cur` is currently inside `{ ... }` (used for `a`/`w` Tab hints). */
@@ -446,6 +564,7 @@ void apl_print_refcard(FILE *out) {
     "                   f.g inner (A +.× B)   ∘.g(o.g) outer   f∘g(beside)   ←(<-) assign",
     " \x1b[1mTrains & Dfns\x1b[0m     (f g) atop   (f g h) fork   (A g h) A-train   mean ← (+/ ÷ ≢)",
     "                   { ⍵(w)  ⍺(a)  ∇(rec)  cond : expr ⋄ ... }  fact ← {⍵≤1:1 ⋄ ⍵×∇⍵-1}",
+    " \x1b[1mAPLcart\x1b[0m           Ctrl+G: examples, then Ctrl+R: full read-only reference",
     " \x1b[1mREPL & Bench\x1b[0m      \x1b[33mTab\x1b[0m ASCII→glyph  \x1b[33mSpace\x1b[0m auto-glyph (]autoconv)  \x1b[33m]bench\x1b[0m  \x1b[33m]type\x1b[0m",
     "                   \x1b[33mCtrl+?\x1b[0m/\x1b[33mF1\x1b[0m/\x1b[33m]help\x1b[0m  \x1b[33m]ct ]io ]bignum ]prec ]fast ]strict-fp ]idioms ]stats\x1b[0m",
   };
@@ -481,7 +600,7 @@ static bool repl_replace_range(char *buf, size_t *len, size_t *cur, size_t cap,
                                size_t start, size_t end, const char *rep) {
   size_t rlen = strlen(rep);
   size_t old_len = end - start;
-  if (*len - old_len + rlen + 1 >= cap) return false;
+  if (*len - old_len + rlen >= cap) return false;
   memmove(buf + start + rlen, buf + end, *len - end + 1);
   memcpy(buf + start, rep, rlen);
   *len = *len - old_len + rlen;
@@ -489,18 +608,126 @@ static bool repl_replace_range(char *buf, size_t *len, size_t *cur, size_t cap,
   return true;
 }
 
+/* A tiny static, offline catalogue; only these tested examples can be inserted.
+ * No table parsing, file access or query allocation on the input path. */
+typedef struct { const char *pattern, *label, *tags, *example; } CartEntry;
+static const CartEntry cart[] = {
+#define APL_CART(line, pattern, label, tags, example, result) {pattern, label, tags, example},
+#include "repl_aplcart.def"
+#undef APL_CART
+};
+#define CART_COUNT (sizeof cart / sizeof cart[0])
+#define CART_QUERY_CAP 96
+
+/* ASCII-fold label and tag searches; the UTF-8 bytes of APL glyphs are
+ * matched literally. Return a preference for a word start or field start. */
+static int cart_part(const char *s, const char *q, size_t n) {
+  size_t m = strlen(s);
+  for (size_t i = 0; n <= m && i <= m - n; i++) {
+    size_t j = 0;
+    for (; j < n; j++) {
+      unsigned char a = (unsigned char)s[i+j], b = (unsigned char)q[j];
+      if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+      if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+      if (a != b) break;
+    }
+    if (j == n) return (i == 0 ? 8 : s[i-1] == ' ' ? 5 : 1)
+                      + (i + n == m || s[i+n] == ' ' ? 2 : 0);
+  }
+  return 0;
+}
+
+static size_t cart_find(const char *q, size_t n, SymMatch *matches, size_t cap) {
+  size_t count = 0;
+  for (size_t i = 0; i < CART_COUNT; i++) {
+    int score = 0;
+    size_t k = 0;
+    while (k < n) {
+      while (k < n && q[k] == ' ') ++k;
+      if (k == n) break;
+      size_t start = k;
+      while (k < n && q[k] != ' ') ++k;
+      size_t len = k - start;
+      int a = cart_part(cart[i].label, q + start, len);
+      int b = cart_part(cart[i].tags, q + start, len);
+      int c = cart_part(cart[i].pattern, q + start, len);
+      if (!a && !b && !c) { score = -1; break; }
+      score += a ? 12 + a : c ? 10 + c : b;
+    }
+    if (score < 0) continue;
+    size_t pos = count;
+    while (pos && matches[pos-1].score < score) {
+      if (pos < cap) matches[pos] = matches[pos-1];
+      --pos;
+    }
+    if (pos < cap) {
+      matches[pos] = (SymMatch){(int)i, score};
+      if (count < cap) ++count;
+    }
+  }
+  return count;
+}
+
+/* Never treat a partial identifier, string, comment, or ]command as a guess.
+ * A short word or an APL symbol/operator at the cursor can seed the palette. */
+static size_t cart_seed(const char *buf, size_t len, size_t cur, size_t ts,
+                        size_t tlen, size_t *start) {
+  *start = cur;
+  if (!cur || (tlen && (tlen < 2 || tlen > 32))) return 0;
+  unsigned char last = (unsigned char)buf[cur-1];
+  if (!tlen && last < 128 && !strchr("+-/.|\\~", last)) return 0;
+  size_t first = 0;
+  while (first < len && buf[first] == ' ') ++first;
+  if (first < len && buf[first] == ']') return 0;
+  if (cur < len && (isalnum((unsigned char)buf[cur]) || buf[cur] == '_')) return 0;
+  if (tlen) {
+    *start = ts; return tlen;
+  }
+  size_t p = cur;
+  while (p && cur - p < 16) {
+    size_t prev = utf8_prev_char(buf, p);
+    unsigned char ch = (unsigned char)buf[prev];
+    if (ch < 128 && !strchr("+-/.|\\~", ch)) break;
+    p = prev;
+  }
+  if (cur - p < 2) return 0;
+  *start = p; return cur - p;
+}
+
+/* Write at most 'cols' whole codepoints (same width convention as editor).
+ * Only trusted catalogue strings or the validated single-line query get here. */
+static size_t cart_clip(const char *s, int cols) {
+  size_t len = strlen(s), bytes = 0, used = 0;
+  while (bytes < len && (int)used < cols) {
+    bytes = utf8_next_char(s, len, bytes); ++used;
+  }
+  fwrite(s, 1, bytes, stdout);
+  return used;
+}
+
 static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
                                   size_t len, size_t cur, bool autoconv,
                                   int tab_idx) {
   int cols = term_cols();
-  /* 1. Prompt line: `      <buf>` */
-  fputs("\r\x1b[2K\x1b[36m      \x1b[0m", stdout);
-  fwrite(buf, 1, len, stdout);
+  /* One visible row even for long input. APL glyphs occupy one column
+   * under the editor's existing codepoint width convention. */
+  int indent = cols >= 10 ? 6 : 0;
+  int width = cols - indent - 1;
+  if (width < 1) width = 1;
+  size_t start = cur;
+  for (int i = 0; i < width && start; ++i) start = utf8_prev_char(buf, start);
+  size_t end = start;
+  for (int i = 0; i < width && end < len; ++i) end = utf8_next_char(buf, len, end);
+  fputs("\r\x1b[2K\x1b[36m", stdout);
+  for (int i = 0; i < indent; ++i) putchar(' ');
+  fputs("\x1b[0m", stdout);
+  fwrite(buf + start, 1, end - start, stdout);
 
   /* 2. Status / live fuzzy suggestion bar on the line immediately below. */
   fputs("\r\n\x1b[2K", stdout);
   size_t ts = 0;
-  size_t tlen = active_ascii_token(buf, cur, &ts);
+  bool in_code = repl_code_at_cursor(buf, cur);
+  size_t tlen = in_code ? ascii_token_in_code(buf, cur, &ts) : 0;
   SymMatch matches[6];
   size_t nm = 0;
   if (tlen > 0) {
@@ -514,15 +741,27 @@ static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
     }
   }
 
-  const char *right_hint = "Ctrl+? help · Tab→glyph";
+  size_t qs = 0, qlen = in_code ? cart_seed(buf, len, cur, ts, tlen, &qs) : 0;
+  SymMatch idiom;
+  bool cart_hit = qlen && cart_find(buf + qs, qlen, &idiom, 1);
+  char cart_hint[128];
+  const char *right_hint = "Ctrl+G idioms · Tab→glyph";
+  if (cart_hit && nm) {
+    snprintf(cart_hint, sizeof cart_hint, "APLcart: %s ^G", cart[idiom.idx].label);
+    right_hint = cart_hint; /* preserve the symbol/Tab candidates at left */
+  }
   size_t right_vis = utf8_cols(right_hint, strlen(right_hint));
   int budget = cols - (int)right_vis - 3;
-  if (budget < 12) budget = 12;
+  if (budget < 12) { right_hint = ""; right_vis = 0; budget = cols - 1; }
 
   char left_plain[512];
   size_t left_vis = 0;
   left_plain[0] = 0;
-  if (nm > 0) {
+  if (cart_hit && !nm) {
+    const CartEntry *e = &cart[idiom.idx];
+    snprintf(left_plain, sizeof left_plain, "APLcart: %s  %s", e->label, e->pattern);
+    left_vis = cart_clip(left_plain, budget);
+  } else if (nm > 0) {
     int sel = (tab_idx >= 0 && (size_t)tab_idx < nm) ? tab_idx : 0;
     for (size_t i = 0; i < nm; ++i) {
       const AplSymEntry *e = &g_syms[matches[i].idx];
@@ -531,13 +770,14 @@ static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
                        i ? "  " : "", e->glyph, e->ascii, e->brief);
       if (n <= 0) break;
       size_t ivis = utf8_cols(item, (size_t)n);
-      if ((int)(left_vis + ivis) > budget) {
+      bool brief = (int)(left_vis + ivis) <= budget;
+      if (!brief) {
         /* Try shorter `glyph ascii` form if full description won't fit. */
         n = snprintf(item, sizeof item, "%s%s %s", i ? "  " : "", e->glyph, e->ascii);
         ivis = utf8_cols(item, (size_t)n);
         if ((int)(left_vis + ivis) > budget) break;
       }
-      if ((int)i == sel) {
+      if ((int)i == sel && brief) {
         fputs(i ? "  " : "", stdout);
         fprintf(stdout, "\x1b[1;36m%s\x1b[0m \x1b[33m%s\x1b[0m\x1b[2m(%s)\x1b[0m",
                 e->glyph, e->ascii, e->brief);
@@ -554,7 +794,7 @@ static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
   } else {
     int n = snprintf(left_plain, sizeof left_plain,
                      "%s · ⎕IO←%d · ⎕CT←%.0e · %s(%s) · big:%s",
-                     ctx->fast_math ? "fast" : (ctx->strict_fp_fold ? "strict-fp" : "dyalog"),
+                     ctx->fast_math ? "fast" : (ctx->strict_fp_fold ? "strict-fp" : ctx->dyalog_vector_fold ? "default" : "unordered-fold"),
                      ctx->io,
                      ctx->ct,
                      ctx->use_jit ? "jit" : "ref",
@@ -587,13 +827,225 @@ static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
   }
 
   /* Move cursor back up to the prompt line at exact visual column `6 + cur_cols`. */
-  size_t ccol = 6 + utf8_cols(buf, cur);
-  fprintf(stdout, "\x1b[1A\r\x1b[%zuC", ccol);
+  size_t ccol = (size_t)indent + utf8_cols(buf + start, cur - start);
+  fputs("\x1b[1A\r", stdout);
+  if (ccol) fprintf(stdout, "\x1b[%zuC", ccol);
   fflush(stdout);
 }
 
 #define REPL_HIST_MAX 128
 #define REPL_LINE_CAP 4096
+
+/* Bracketed paste inserts literal text, never submits a line or invokes a
+ * shortcut. Keep it atomic: an oversized paste leaves the draft unchanged. */
+static int repl_paste(char *buf, size_t *len, size_t *cur, size_t cap) {
+  char paste[REPL_LINE_CAP];
+  size_t n = 0, room = cap - 1 - *len;
+  bool reject = false, cr = false;
+  int pending = -1;
+  for (;;) {
+    int ch = repl_read_key(pending);
+    pending = -1;
+    if (ch == RK_EOF) return 0;
+    if (ch == RK_END_PASTE) break;
+    unsigned char seq[4];
+    int k = 1;
+    if (ch == '\n' && cr) { cr = false; continue; }
+    cr = ch == '\r';
+    if (ch == '\n' || ch == '\r' || ch == '\t') seq[0] = ' ';
+    else if (ch >= 32 && ch < 127) seq[0] = (unsigned char)ch;
+    else if (ch >= 0xc2 && ch <= 0xf4) {
+      k = repl_utf8((unsigned char)ch, seq, &pending);
+      if (k < 0) return 0;
+    } else continue;
+    if ((size_t)k > room - n) reject = true;
+    if (!reject) { memcpy(paste + n, seq, (size_t)k); n += (size_t)k; }
+  }
+  if (reject) { putchar('\a'); return 1; }
+  memmove(buf + *cur + n, buf + *cur, *len - *cur + 1);
+  memcpy(buf + *cur, paste, n); *cur += n; *len += n;
+  return 1;
+}
+
+static size_t cart_page_size(void) {
+  int rows = 24;
+#ifdef _WIN32
+  CONSOLE_SCREEN_BUFFER_INFO info;
+  if (GetConsoleScreenBufferInfo(g_wterm.h_out, &info))
+    rows = (int)(info.srWindow.Bottom - info.srWindow.Top + 1);
+#else
+  struct winsize ws;
+  if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row) rows = ws.ws_row;
+#endif
+  return rows <= 5 ? 1 : rows > 17 ? 12 : (size_t)rows - 5;
+}
+
+static void cart_row(const char *text, int width) {
+  cart_clip(text, width);
+  fputs("\r\n", stdout);
+}
+
+/* Reference-only data lives in read-only pages. Normal editing and the
+ * runnable subset never walk these rows, and full records cannot be inserted. */
+#include "repl_aplcart_reference.inc"
+typedef struct { const char *syntax, *desc, *kind, *tags; } CartRef;
+static CartRef cart_ref_row(unsigned i) {
+  const char *p = (const char *)&cart_ref_storage + cart_ref_pages[i / CART_REF_PAGE_ROWS] + cart_ref_offsets[i];
+  CartRef r;
+  r.syntax = p; p += strlen(p) + 1;
+  r.desc = p; p += strlen(p) + 1;
+  r.kind = p; p += strlen(p) + 1;
+  r.tags = p;
+  return r;
+}
+
+static size_t cart_ref_filter(const char *q, size_t n, uint16_t *ids, size_t prev, bool narrow) {
+  if (n && q[0] == '#') {
+    unsigned id = 0;
+    for (size_t j = 1; j < n; j++) {
+      if (q[j] < '0' || q[j] > '9' || id > CART_REF_COUNT + 1) return 0;
+      id = id * 10 + (unsigned)(q[j] - '0');
+    }
+    if (id < 2 || id > CART_REF_COUNT + 1) return 0;
+    ids[0] = (uint16_t)(id - 2); return 1;
+  }
+  size_t count = 0, end = narrow ? prev : CART_REF_COUNT;
+  for (size_t j = 0; j < end; j++) {
+    unsigned i = narrow ? ids[j] : (unsigned)j;
+    if (n) {
+      CartRef r = cart_ref_row(i);
+      bool match = true;
+      for (size_t k = 0; k < n;) {
+        while (k < n && q[k] == ' ') ++k;
+        if (k == n) break;
+        size_t first = k;
+        while (k < n && q[k] != ' ') ++k;
+        size_t len = k - first;
+        if (!cart_part(r.desc, q+first, len) && !cart_part(r.syntax, q+first, len) &&
+            !cart_part(r.kind, q+first, len) && !cart_part(r.tags, q+first, len)) {
+          match = false; break;
+        }
+      }
+      if (!match) continue;
+    }
+    ids[count++] = (uint16_t)i;
+  }
+  return count;
+}
+
+/* Source fields may be longer than a terminal row. Display them as data;
+ * never pass them to printf as format strings or to the editor/evaluator. */
+static void cart_detail_field(const char *label, const char *text, int width) {
+  fputs("\x1b[36m", stdout); cart_row(label, width); fputs("\x1b[0m", stdout);
+  size_t pos = 0, n = strlen(text);
+  do {
+    size_t end = pos;
+    for (int c = 0; c < width && end < n; ++c) end = utf8_next_char(text, n, end);
+    fwrite(text + pos, 1, end - pos, stdout); fputs("\r\n", stdout);
+    if (end == pos) break;
+    pos = end;
+  } while (pos < n);
+}
+
+/* Search owns a separate query and a temporary screen. Only a successful
+ * explicit acceptance can touch the user's draft, and it never submits. */
+static int cart_palette(char *buf, size_t *len, size_t *cur, int *next_key) {
+  char query[CART_QUERY_CAP] = {0};
+  size_t ts = 0, cursor = *cur, start = cursor;
+  bool in_code = repl_code_at_cursor(buf, cursor);
+  size_t tlen = in_code ? ascii_token_in_code(buf, cursor, &ts) : 0;
+  size_t qlen = in_code ? cart_seed(buf, *len, cursor, ts, tlen, &start) : 0;
+  SymMatch matches[CART_COUNT];
+  size_t nm = cart_find(buf + start, qlen, matches, CART_COUNT);
+  if (!nm) { start = cursor; qlen = 0; nm = cart_find("", 0, matches, CART_COUNT); }
+  memcpy(query, buf + start, qlen);
+  size_t selected = 0;
+  bool reference = false, details = false;
+  uint16_t ref_ids[CART_REF_COUNT]; /* untouched until full catalogue selected */
+  int ok = 1, pending = -1;
+  fputs("\x1b[?1049h", stdout);
+  for (;;) {
+    int width = term_cols() - 1;
+    size_t page = cart_page_size(), first = (selected / page) * page;
+    char line[256];
+    fputs("\x1b[H\x1b[J", stdout);
+    if (reference) snprintf(line, sizeof line, "APLcart reference | %zu/%u matches (read-only)", nm, CART_REF_COUNT);
+    else snprintf(line, sizeof line, "APLcart | %zu/%zu matches (offline)", nm, CART_COUNT);
+    cart_row(line, width);
+    snprintf(line, sizeof line, "Find: %s", query);
+    cart_row(line, width);
+    if (!nm) cart_row("No matches", width);
+    if (reference && details && nm) {
+      unsigned id = ref_ids[selected];
+      CartRef r = cart_ref_row(id);
+      snprintf(line, sizeof line, "Source row #%u (reference only)", id + 2);
+      cart_row(line, width);
+      cart_detail_field("Description", r.desc, width);
+      cart_detail_field("Classification", r.kind, width);
+      cart_detail_field("Source pattern", *r.syntax ? r.syntax : "[syntax not distributed]", width);
+    } else {
+      for (size_t j = first; j < nm && j - first < page; j++) {
+        if (reference) {
+          unsigned id = ref_ids[j];
+          snprintf(line, sizeof line, "%c #%u %s", j == selected ? '>' : ' ', id+2, cart_ref_row(id).desc);
+        } else {
+          const CartEntry *e = &cart[matches[j].idx];
+          snprintf(line, sizeof line, "%c %s  %s", j == selected ? '>' : ' ', e->label, e->pattern);
+        }
+        cart_row(line, width);
+      }
+      if (nm && !reference) {
+        snprintf(line, sizeof line, "Insert: (%s)", cart[matches[selected].idx].example);
+        cart_row(line, width);
+      }
+    }
+    if (reference)
+      cart_clip("Read only | Enter details/list | ^R examples | ^U clear | Esc close", width);
+    else
+      cart_clip("^R all references | Enter example | Tab template | ^U clear | Esc close", width);
+    fflush(stdout);
+    int ch = repl_read_key_mode(pending, next_key); pending = -1;
+    if (ch == RK_EOF) { ok = 0; break; }
+    if (ch == RK_ESCAPE || ch == 3 || ch == 7 || ch == 4) break;
+    if (ch == 18) { /* Ctrl+R toggles vetted examples / full read-only reference. */
+      reference = !reference; selected = 0; details = false;
+      nm = reference ? cart_ref_filter(query, qlen, ref_ids, 0, false)
+                     : cart_find(query, qlen, matches, CART_COUNT);
+      continue;
+    }
+    if (ch == RK_UP || ch == 16) { if (selected) selected--; continue; }
+    if (ch == RK_DOWN || ch == 14) { if (selected+1 < nm) selected++; continue; }
+    if (ch == RK_HOME) { selected = 0; continue; }
+    if (ch == RK_END) { selected = nm ? nm - 1 : 0; continue; }
+    if (ch == 13 || ch == 10 || ch == 9) {
+      if (!nm) continue;
+      if (reference) { if (ch != 9) details = !details; continue; }
+      const CartEntry *e = &cart[matches[selected].idx];
+      snprintf(line, sizeof line, "(%s)", ch == 9 ? e->pattern : e->example);
+      if (!repl_replace_range(buf, len, cur, REPL_LINE_CAP, start, cursor, line)) putchar('\a');
+      break;
+    }
+    size_t old_len = qlen;
+    if (ch == 21) { qlen = 0; }
+    else if (ch == 127 || ch == 8) { qlen = utf8_prev_char(query, qlen); }
+    else if (ch == RK_PASTE) {
+      size_t end = qlen;
+      if (!repl_paste(query, &qlen, &end, sizeof query)) { ok = 0; break; }
+    } else if (ch >= 32 && ch < 127) {
+      if (qlen + 1 < sizeof query) query[qlen++] = (char)ch;
+    } else if (ch >= 0xc2 && ch <= 0xf4) {
+      unsigned char seq[4];
+      int n = repl_utf8((unsigned char)ch, seq, &pending);
+      if (n < 0) { ok = 0; break; }
+      if (qlen + (size_t)n < sizeof query) { memcpy(query + qlen, seq, (size_t)n); qlen += (size_t)n; }
+    } else continue;
+    query[qlen] = 0; selected = 0; details = false;
+    nm = reference ? cart_ref_filter(query, qlen, ref_ids, nm, qlen > old_len)
+                   : cart_find(query, qlen, matches, CART_COUNT);
+  }
+  fputs("\x1b[?1049l", stdout); fflush(stdout);
+  return ok;
+}
 
 int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
 #ifdef _WIN32
@@ -652,30 +1104,28 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
     size_t len = 0, cur = 0;
     buf[0] = 0;
     int hist_pos = (int)hist_len;
+    char draft[REPL_LINE_CAP];
+    size_t draft_len = 0, draft_cur = 0;
     int tab_idx = -1;
 
 #ifdef _WIN32
     wterm_set_raw(1);
 #else
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw_tio);
+    tcsetattr(STDIN_FILENO, TCSANOW, &raw_tio);
 #endif
+    fputs("\x1b[?2004h", stdout);
     render_prompt_and_bar(ctx, buf, len, cur, autoconv, tab_idx);
 
     bool eof = false;
     bool submit = false;
     int pending_ch = -1;
     while (!eof && !submit) {
-      unsigned char ch = 0;
-      if (pending_ch >= 0) {
-        ch = (unsigned char)pending_ch;
-        pending_ch = -1;
-      } else if (!repl_read_byte(&ch)) {
-        eof = true;
-        break;
-      }
+      int ch = repl_read_key(pending_ch);
+      pending_ch = -1;
+      if (ch == RK_EOF) { eof = true; break; }
 
-      if (ch == 4) { /* Ctrl+D */
-        if (len == 0) { eof = true; break; }
+      if (ch == 4 || ch == RK_DELETE) { /* Ctrl+D or Delete */
+        if (ch == 4 && len == 0) { eof = true; break; }
         if (cur < len) {
           size_t nxt = utf8_next_char(buf, len, cur);
           memmove(buf + cur, buf + nxt, len - nxt + 1);
@@ -683,11 +1133,14 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
         }
         tab_idx = -1;
       } else if (ch == 3) { /* Ctrl+C: clear current line */
-        len = 0; cur = 0; buf[0] = 0; tab_idx = -1;
+        len = 0; cur = 0; buf[0] = 0; tab_idx = -1; hist_pos = (int)hist_len;
       } else if (ch == 13 || ch == 10) { /* Enter */
         submit = true;
         break;
-      } else if (ch == 31) { /* Ctrl+? (POSIX Ctrl+_/Ctrl+? = 0x1F) */
+      } else if (ch == 7) { /* Ctrl+G: browse the offline APLcart subset */
+        if (!cart_palette(buf, &len, &cur, &pending_ch)) { eof = true; break; }
+        tab_idx = -1;
+      } else if (ch == 31 || ch == RK_HELP) { /* Ctrl+? (POSIX Ctrl+_/Ctrl+? = 0x1F) */
         repl_show_refcard();
       } else if (ch == 9) { /* Tab: convert ASCII token to top fuzzy/prefix APL glyph */
         size_t ts = 0;
@@ -737,9 +1190,9 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
           cur = prev;
         }
         tab_idx = -1;
-      } else if (ch == 1) { /* Ctrl+A Home */
+      } else if (ch == 1 || ch == RK_HOME) { /* Ctrl+A Home */
         cur = 0;
-      } else if (ch == 5) { /* Ctrl+E End */
+      } else if (ch == 5 || ch == RK_END) { /* Ctrl+E End */
         cur = len;
       } else if (ch == 11) { /* Ctrl+K kill to end */
         buf[cur] = 0; len = cur;
@@ -748,56 +1201,32 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
         len -= cur; cur = 0;
       } else if (ch == 12) { /* Ctrl+L clear screen */
         fputs("\x1b[2J\x1b[H", stdout);
-      } else if (ch == 27) { /* Escape sequence (arrows, F1, Alt+?) */
-        unsigned char s1 = 0;
-        if (repl_read_byte(&s1)) {
-          if (s1 == '?') { /* Alt+? -> refcard */
-            repl_show_refcard();
-          } else if (s1 == 'O') {
-            unsigned char s2 = 0;
-            if (repl_read_byte(&s2) && s2 == 'P') /* F1 */
-              repl_show_refcard();
-          } else if (s1 == '[') {
-            unsigned char s2 = 0;
-            if (repl_read_byte(&s2)) {
-              if (s2 == 'D') { /* Left */
-                cur = utf8_prev_char(buf, cur);
-              } else if (s2 == 'C') { /* Right */
-                cur = utf8_next_char(buf, len, cur);
-              } else if (s2 == 'A') { /* Up history */
-                if (hist_pos > 0) {
-                  hist_pos--;
-                  len = strlen(hist[hist_pos]);
-                  memcpy(buf, hist[hist_pos], len + 1);
-                  cur = len;
-                }
-              } else if (s2 == 'B') { /* Down history */
-                if (hist_pos + 1 < (int)hist_len) {
-                  hist_pos++;
-                  len = strlen(hist[hist_pos]);
-                  memcpy(buf, hist[hist_pos], len + 1);
-                  cur = len;
-                } else {
-                  hist_pos = (int)hist_len;
-                  len = 0; cur = 0; buf[0] = 0;
-                }
-              } else if (s2 == 'H') {
-                cur = 0;
-              } else if (s2 == 'F') {
-                cur = len;
-              } else if (s2 == '3') { /* Delete `\x1b[3~` */
-                unsigned char tilde = 0;
-                (void)repl_read_byte(&tilde);
-                if (cur < len) {
-                  size_t nxt = utf8_next_char(buf, len, cur);
-                  memmove(buf + cur, buf + nxt, len - nxt + 1);
-                  len -= (nxt - cur);
-                }
-              }
-            }
+      } else if (ch == RK_LEFT || ch == 2) {
+        cur = utf8_prev_char(buf, cur);
+      } else if (ch == RK_RIGHT || ch == 6) {
+        cur = utf8_next_char(buf, len, cur);
+      } else if (ch == RK_WORD_LEFT || ch == RK_WORD_RIGHT || ch == 23) {
+        size_t next = ch == RK_WORD_RIGHT ? repl_word_right(buf, len, cur) : repl_word_left(buf, cur);
+        if (ch == 23) { memmove(buf + next, buf + cur, len - cur + 1); len -= cur - next; }
+        cur = next;
+      } else if (ch == RK_UP || ch == 16) {
+        if (hist_pos > 0) {
+          if (hist_pos == (int)hist_len) {
+            memcpy(draft, buf, len + 1); draft_len = len; draft_cur = cur;
+          }
+          --hist_pos;
+          len = strlen(hist[hist_pos]); memcpy(buf, hist[hist_pos], len + 1); cur = len;
+        }
+      } else if (ch == RK_DOWN || ch == 14) {
+        if (hist_pos < (int)hist_len) {
+          if (++hist_pos == (int)hist_len) {
+            memcpy(buf, draft, draft_len + 1); len = draft_len; cur = draft_cur;
+          } else {
+            len = strlen(hist[hist_pos]); memcpy(buf, hist[hist_pos], len + 1); cur = len;
           }
         }
-        tab_idx = -1;
+      } else if (ch == RK_PASTE) {
+        if (!repl_paste(buf, &len, &cur, sizeof buf)) { eof = true; break; }
       } else if (ch >= 32 && ch < 127) {
         if (len + 2 < sizeof buf) {
           memmove(buf + cur + 1, buf + cur, len - cur + 1);
@@ -807,27 +1236,14 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
         }
         tab_idx = -1;
       } else if (ch >= 0xC2 && ch <= 0xF4) {
-        /* Validate UTF-8 continuation bytes so a truncated/corrupt lead byte
-         * never swallows a following control byte (\r, Ctrl+C, Ctrl+D, ESC). */
-        unsigned char seq[4] = {ch, 0, 0, 0};
-        size_t slen = (ch < 0xE0) ? 2 : (ch < 0xF0) ? 3 : 4;
-        bool valid = true;
-        for (size_t k = 1; k < slen; ++k) {
-          unsigned char b = 0;
-          if (!repl_read_byte(&b)) { valid = false; eof = true; break; }
-          if ((b & 0xC0u) != 0x80u) {
-            pending_ch = (int)b;
-            valid = false;
-            break;
-          }
-          seq[k] = b;
-        }
-        if (eof) break;
-        if (valid && len + slen + 1 < sizeof buf) {
+        unsigned char seq[4];
+        int n = repl_utf8((unsigned char)ch, seq, &pending_ch);
+        if (n < 0) { eof = true; break; }
+        size_t slen = (size_t)n;
+        if (slen && len + slen < sizeof buf) {
           memmove(buf + cur + slen, buf + cur, len - cur + 1);
           memcpy(buf + cur, seq, slen);
-          len += slen;
-          cur += slen;
+          len += slen; cur += slen;
         }
         tab_idx = -1;
       }
@@ -835,6 +1251,7 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
       render_prompt_and_bar(ctx, buf, len, cur, autoconv, tab_idx);
     }
 
+    fputs("\x1b[?2004l", stdout);
     /* Clear the suggestion bar below the prompt and restore cooked TTY mode. */
     fputs("\r\n\x1b[2K\x1b[1A\r\x1b[2K", stdout);
     if (!eof) {
@@ -846,7 +1263,7 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
 #ifdef _WIN32
     wterm_set_raw(0);
 #else
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_tio);
+    tcsetattr(STDIN_FILENO, TCSANOW, &orig_tio);
 #endif
 
     if (eof) { fputc('\n', stdout); break; }
@@ -864,12 +1281,13 @@ int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
 
     /* Push to flat history ring buffer. */
     if (hist_len == 0 || strcmp(hist[hist_len - 1], buf) != 0) {
-      if (hist_len == REPL_HIST_MAX) {
+      char *saved = strdup(buf);
+      if (saved && hist_len == REPL_HIST_MAX) {
         free(hist[0]);
         memmove(&hist[0], &hist[1], (REPL_HIST_MAX - 1) * sizeof(char *));
         hist_len--;
       }
-      hist[hist_len++] = strdup(buf);
+      if (saved) hist[hist_len++] = saved;
     }
 
     (void)exec_line(ctx, buf, true);

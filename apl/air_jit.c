@@ -38,12 +38,14 @@
 #include "air/cross_source.h"
 #include "air/tier.h"
 #include <float.h>
+#include <fenv.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define DAG_MAX_NODES 64
 #define DAG_MAX_LEAVES 12
+#define DAG_KEY_MAX (8u + sizeof(double) + DAG_MAX_LEAVES + 4u * DAG_MAX_NODES)
 
 typedef enum {
   KERN_MAP = 0,
@@ -56,6 +58,7 @@ typedef enum {
   KERN_RANK_RED2D_DAG = 7,
   KERN_STENCIL_BIT = 8,
   KERN_RUN_STARTS = 9,
+  KERN_ORDERED_PAIR = 10,
 } KernKind;
 
 typedef enum {
@@ -248,6 +251,8 @@ static void apl_tier_on_promote(void *vctx, const char *name, uint8_t from_tier,
 void apl_jit_cache_dispose(AplCtx *ctx) {
   if (!ctx || !ctx->kernels) return;
   DO(ctx->kernel_cap, {
+    if (ctx->kernels[i].key_len > sizeof ctx->kernels[i].key_bytes)
+      free(ctx->kernels[i].long_key);
     if (ctx->kernels[i].tier_entry)
       air_tier_entry_free(ctx->kernels[i].tier_entry);
     else if (ctx->kernels[i].code_rx)
@@ -275,7 +280,7 @@ static AplKernelEntry *cache_lookup(AplCtx *ctx, const uint8_t *key, uint32_t kl
     AplKernelEntry *e = &ctx->kernels[idx];
     if (!e->code_rx) return NULL;
     if (e->key_hash == khash && e->key_len == klen &&
-        memcmp(e->key_bytes, key, klen) == 0)
+        memcmp(klen <= sizeof e->key_bytes ? e->key_bytes : e->long_key, key, klen) == 0)
       return e;
     idx = (idx + 1) & mask;
   }
@@ -297,26 +302,35 @@ static void cache_grow(AplCtx *ctx) {
   ctx->kernel_cap = ncap;
 }
 
-static void cache_insert(AplCtx *ctx, const uint8_t *key, uint32_t klen,
+static bool cache_insert(AplCtx *ctx, const uint8_t *key, uint32_t klen,
                          uint64_t khash, void *rx, size_t rx_sz,
                          AirTierEntry *te, uint8_t kind) {
   if (!ctx->kernel_cap || ctx->kernel_len * 10 >= ctx->kernel_cap * 6)
     cache_grow(ctx);
-  if (!ctx->kernel_cap || klen > sizeof(ctx->kernels[0].key_bytes)) return;
+  /* Leave an empty lookup sentinel even when a growth allocation fails. */
+  if (!ctx->kernel_cap || ctx->kernel_len + 1 >= ctx->kernel_cap || !klen || klen > DAG_KEY_MAX)
+    return false;
   ctx->kernel_bloom[kbloom_word(khash)] |= kbloom_mask(khash);
   uint32_t mask = ctx->kernel_cap - 1;
   uint32_t idx = (uint32_t)khash & mask;
   while (ctx->kernels[idx].code_rx) idx = (idx + 1) & mask;
   AplKernelEntry *e = &ctx->kernels[idx];
+  if (klen > sizeof e->key_bytes) {
+    e->long_key = (uint8_t *)malloc(klen);
+    if (!e->long_key) return false;
+    memcpy(e->long_key, key, klen);
+  } else {
+    memcpy(e->key_bytes, key, klen);
+  }
   e->key_hash = khash;
   e->key_len = klen;
-  memcpy(e->key_bytes, key, klen);
   e->code_rx = rx;
   e->code_size = rx_sz;
   e->tier_entry = te;
   e->calls = 1;
   e->kind = kind;
   ctx->kernel_len++;
+  return true;
 }
 
 /* ---- Flat DAG builder with train expansion, CSE, and I64 range proofs ---- */
@@ -552,7 +566,11 @@ static int dag_apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
       return dag_apply_monad(ctx, ast, fn->a, y_dag, d);
     return -1;
   }
-  if (fn->kind == APL_N_DERIVED2 && fn->mod == APL_OP_BESIDE) {
+  if (fn->kind == APL_N_DERIVED2 && fn->mod == APL_OP_BEHIND) {
+    int fy = dag_apply_monad(ctx, ast, fn->a, y_dag, d);
+    return dag_apply_dyad(ctx, ast, fn->b, fy, y_dag, d);
+  }
+  if (fn->kind == APL_N_DERIVED2 && (fn->mod == APL_OP_BESIDE || fn->mod == APL_OP_OVER)) {
     if (fn->flags & 1) {
       int a_dag = dag_build_expr(ctx, ast, fn->a, d);
       return dag_apply_dyad(ctx, ast, fn->b, a_dag, y_dag, d);
@@ -609,9 +627,15 @@ static int dag_apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
       return dag_apply_dyad(ctx, ast, fn->a, x_dag, y_dag, d);
     return -1;
   }
-  if (fn->kind == APL_N_DERIVED2 && fn->mod == APL_OP_BESIDE && !fn->flags) {
+  if (fn->kind == APL_N_DERIVED2 && fn->mod == APL_OP_BEHIND) {
+    int fx = dag_apply_monad(ctx, ast, fn->a, x_dag, d);
+    return dag_apply_dyad(ctx, ast, fn->b, fx, y_dag, d);
+  }
+  if (fn->kind == APL_N_DERIVED2 && !fn->flags && (fn->mod == APL_OP_BESIDE || fn->mod == APL_OP_OVER)) {
     int gy = dag_apply_monad(ctx, ast, fn->b, y_dag, d);
-    return dag_apply_dyad(ctx, ast, fn->a, x_dag, gy, d);
+    if (gy < 0) return -1;
+    int gx = fn->mod == APL_OP_OVER ? dag_apply_monad(ctx, ast, fn->b, x_dag, d) : x_dag;
+    return dag_apply_dyad(ctx, ast, fn->a, gx, gy, d);
   }
   if (fn->kind == APL_N_TRAIN2) {
     int xgy = dag_apply_dyad(ctx, ast, fn->b, x_dag, y_dag, d);
@@ -665,7 +689,7 @@ static bool ast_is_pure_scalar_expr(const AplCtx *ctx, const AplAst *ast,
     if (fn->kind == APL_N_DERIVED1 &&
         (fn->mod == APL_OP_REDUCE || fn->mod == APL_OP_REDUCE1))
       return true;
-    if (fn->kind == APL_N_PRIM && fn->prim >= APL_P_ADD && fn->prim <= APL_P_NOT)
+    if (fn->kind == APL_N_PRIM && fn->prim >= APL_P_ADD && fn->prim <= APL_P_NOT && fn->prim != APL_P_NE)
       return ast_is_pure_scalar_expr(ctx, ast, n->b, depth + 1);
     return false;
   }
@@ -673,7 +697,7 @@ static bool ast_is_pure_scalar_expr(const AplCtx *ctx, const AplAst *ast,
     const AplAst *fast = ast; AplExprId fid = n->b;
     resolve_fn(ctx, &fast, &fid);
     const AplNode *fn = &fast->nodes[fid];
-    if (fn->kind == APL_N_PRIM && fn->prim >= APL_P_ADD && fn->prim <= APL_P_NOT)
+    if (fn->kind == APL_N_PRIM && fn->prim >= APL_P_ADD && fn->prim < APL_P_NOT)
       return ast_is_pure_scalar_expr(ctx, ast, n->a, depth + 1) &&
              ast_is_pure_scalar_expr(ctx, ast, n->c, depth + 1);
     return false;
@@ -767,16 +791,16 @@ static AirCc prim_to_air_cc(uint8_t prim) {
 
 /* Emit the entire fused DAG inside the current loop body at index `idx_val`.
  * Leaf pointers/strides are read from entry-hoisted AirVars (never raw ARG). */
-static unsigned ab_emit_dag(AirBuilder *ab, const AplDag *d, unsigned idx_val,
-                            const unsigned *ptr_vars, const unsigned *stride_vars,
-                            unsigned *nv) {
+static unsigned ab_emit_dag_at(AirBuilder *ab, const AplDag *d, unsigned pos,
+                               const unsigned *ptr_vars, const unsigned *stride_vars,
+                               bool byte_offset, unsigned *nv) {
   DO(d->nnodes, {
     const DagNode *n = &d->nodes[i];
     if (n->kind == D_LEAF) {
       uint8_t l = n->leaf_idx;
       unsigned base = VG(ptr_vars[l]);
       unsigned addr = d->leaves[l].is_scalar ? base
-                    : ADD(base, MUL(idx_val, VG(stride_vars[l])));
+                    : ADD(base, byte_offset ? pos : MUL(pos, VG(stride_vars[l])));
       nv[i] = LD_E(n->elem, addr);
     } else if (n->kind == D_MONAD) {
       unsigned va = nv[n->a];
@@ -838,6 +862,12 @@ static unsigned ab_emit_dag(AirBuilder *ab, const AplDag *d, unsigned idx_val,
   return nv[d->nnodes - 1];
 }
 
+static unsigned ab_emit_dag(AirBuilder *ab, const AplDag *d, unsigned idx,
+                            const unsigned *ptr_vars, const unsigned *stride_vars,
+                            unsigned *nv) {
+  return ab_emit_dag_at(ab, d, idx, ptr_vars, stride_vars, false, nv);
+}
+
 /* Emit block-0 parameter hoisting: dst, n, and each leaf's (ptr, stride). */
 static void ab_hoist_dag_params(AirBuilder *ab, const AplDag *d,
                                 unsigned *dst_v, unsigned *n_v,
@@ -856,6 +886,25 @@ static void ab_hoist_dag_params(AirBuilder *ab, const AplDag *d,
 typedef int64_t (*AplKernelFn)(void *dst, const void *const *ptrs,
                                const int64_t *strides, uint64_t n,
                                uint64_t m, uint64_t k);
+
+/* A native kernel is owned by a cache entry. If the table or a long key
+ * cannot be allocated, release the native mapping and let the caller use
+ * the ordinary evaluator rather than leaking it or using an incomplete key. */
+static AplKernelFn cache_own_kernel(AplCtx *ctx, const uint8_t *key, uint32_t klen,
+                                    uint64_t hash, void *rx, size_t size,
+                                    AirTierEntry *tier, uint8_t kind) {
+  if (rx && cache_insert(ctx, key, klen, hash, rx, size, tier, kind))
+    return (AplKernelFn)(uintptr_t)rx;
+  if (tier) air_tier_entry_free(tier);
+  else if (rx) {
+#ifdef _WIN32
+    VirtualFree(rx, 0, MEM_RELEASE);
+#else
+    munmap(rx, size);
+#endif
+  }
+  return NULL;
+}
 
 static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
                                         const uint8_t *key, uint32_t klen,
@@ -921,8 +970,7 @@ static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
         ctx->stats.compile_ms += now_ms() - t0;
         ctx->stats.jit_compiles++;
         if (applied) ctx->stats.cross_ssa_hits++;
-        cache_insert(ctx, key, klen, khash, rx, rx_sz, NULL, kkind);
-        return (AplKernelFn)(uintptr_t)rx;
+        return cache_own_kernel(ctx, key, klen, khash, rx, rx_sz, NULL, kkind);
       }
     } else {
       free(mc.bytes);
@@ -973,8 +1021,7 @@ static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
       void *entry = air_tier_entry_code(te);
       ctx->stats.compile_ms += now_ms() - t0;
       ctx->stats.jit_compiles++;
-      cache_insert(ctx, key, klen, khash, entry, 0, te, kkind);
-      return (AplKernelFn)(uintptr_t)entry;
+      return cache_own_kernel(ctx, key, klen, khash, entry, 0, te, kkind);
     }
   }
 
@@ -990,8 +1037,7 @@ static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
   free(mc.bytes);
   if (!rx) return NULL;
   ctx->stats.jit_compiles++;
-  cache_insert(ctx, key, klen, khash, rx, rx_sz, NULL, kkind);
-  return (AplKernelFn)(uintptr_t)rx;
+  return cache_own_kernel(ctx, key, klen, khash, rx, rx_sz, NULL, kkind);
 }
 
 static inline AplKernelFn cache_hit_fn(AplCtx *ctx, AplKernelEntry *ce,
@@ -1011,7 +1057,9 @@ static uint32_t build_dag_key(uint8_t *buf, size_t cap, uint8_t kkind,
                               uint8_t extra_op, uint8_t out_elem, bool fast,
                               const AplDag *d, int root_a, int root_b) {
   uint32_t pos = 0;
-  if (cap < 16) return 0;
+  size_t need = 8u + (d->ct > 0.0 ? sizeof d->ct : 0u)
+              + d->nleaves + 4u * d->nnodes;
+  if (need > cap) return 0;
   buf[pos++] = kkind;
   buf[pos++] = extra_op;
   buf[pos++] = out_elem;
@@ -1020,15 +1068,15 @@ static uint32_t build_dag_key(uint8_t *buf, size_t cap, uint8_t kkind,
   buf[pos++] = d->nleaves;
   buf[pos++] = (uint8_t)(root_a >= 0 ? root_a : 255);
   buf[pos++] = (uint8_t)(root_b >= 0 ? root_b : 255);
-  if (d->ct > 0.0 && pos + 8 <= cap) {
-    memcpy(buf + pos, &d->ct, 8);
-    pos += 8;
+  if (d->ct > 0.0) {
+    memcpy(buf + pos, &d->ct, sizeof d->ct);
+    pos += sizeof d->ct;
   }
-  for (uint8_t l = 0; l < d->nleaves && pos + 2 < cap; ++l)
+  for (uint8_t l = 0; l < d->nleaves; ++l)
     buf[pos++] = (uint8_t)((d->leaves[l].elem & 7u) | (d->leaves[l].is_scalar << 3));
-  for (uint8_t i = 0; i < d->nnodes && pos + 5 < cap; ++i) {
+  for (uint8_t i = 0; i < d->nnodes; ++i) {
     const DagNode *n = &d->nodes[i];
-    buf[pos++] = (uint8_t)((n->kind & 3u) | ((n->elem & 3u) << 2));
+    buf[pos++] = (uint8_t)((n->kind & 3u) | (n->elem << 2));
     buf[pos++] = n->prim;
     buf[pos++] = n->kind == D_LEAF ? n->leaf_idx : n->a;
     buf[pos++] = n->b;
@@ -1338,7 +1386,7 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
                      dag_can_hoist_recip(d, out_elem);
   uint8_t extra = (uint8_t)((use_vec ? 1 : 0) | (allow_fma ? 4 : 0) |
                             (allow_recip ? 8 : 0) | (pre_finite ? 16 : 0));
-  uint8_t key[96];
+  uint8_t key[DAG_KEY_MAX];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_MAP, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
   if (!klen) return APL_OK;
@@ -1531,6 +1579,154 @@ static unsigned ab_emit_reduce_step(AirBuilder *ab, uint8_t rprim, uint8_t out_e
        : SELI(IC(rprim == APL_P_MIN ? AIR_CC_SLT : AIR_CC_SGT, lhs, rhs), lhs, rhs);
 }
 
+/* A value in Grid is an integer times 2^q, with absolute integer units <= m.
+ * Bound *all* mapped values and *all* partial sums, not merely the answer.
+ * Refuse subnormal intermediates and signed-zero ambiguity. A failed trial
+ * only selects the normal ordered implementation, never an approximate one. */
+#define GRID_MAX ((UINT64_C(1) << 53) - 1)
+typedef struct { uint64_t m; int q; bool neg, zero; } SumGrid;
+
+static bool grid_fits(SumGrid g) {
+  return g.m <= GRID_MAX && g.q >= -1022 && g.q <= 1023 &&
+         (!g.m || g.q + 63 - (int)__builtin_clzll(g.m) <= 1023);
+}
+
+static bool grid_leaf(const AplArray *a, SumGrid *g) {
+  if (!a->owner || !a->count) return false;
+  if (IS_INT(a->elem) && a->count == 1) {
+    int64_t x = apl_read_i64_at(a, a->origin);
+    *g = (SumGrid){i64_magnitude(x), 0, x < 0, x == 0};
+    return grid_fits(*g);
+  }
+  if (a->elem != APL_F64 || a->owner->elem != APL_F64 || !a->contiguous ||
+      a->owner->range_known || sizeof(double) != sizeof(uint64_t)) return false;
+  AplBuf *b = a->owner;
+  if (b->flags & APL_FL_GRID) {
+    if (!b->f64_grid) return false;
+    *g = (SumGrid){b->f64_grid & GRID_MAX, (int)(b->f64_grid >> 53) - 1023,
+                   !!(b->flags & APL_FL_GRID_NEG), !!(b->flags & APL_FL_GRID_ZERO)};
+    return true;
+  }
+  /* A subview can use the owner's conservative certificate. Never cache a
+   * subview's facts as global, or scan outside the initialized logical view. */
+  bool full = a->origin == 0 && a->count == b->nelems;
+  if (!full && a->count != 1) return false;
+  uint64_t max_bits = 0;
+  int grid = 1023;
+  bool neg = false, zero = false, ok = true;
+  const uint8_t *p = b->data + a->origin;
+  for (uint64_t i = 0; i < a->count; i++) {
+    uint64_t bits;
+    memcpy(&bits, p + 8*i, 8);
+    uint64_t mag = bits & UINT64_C(0x7fffffffffffffff);
+    if (!mag) {
+      if (bits) { ok = false; break; } /* negative zero */
+      zero = true; continue;
+    }
+    int biased = (int)(mag >> 52);
+    if (!biased || biased == 2047) { ok = false; break; }
+    uint64_t mant = (mag & (UINT64_C(0xfffffffffffff))) | (UINT64_C(1) << 52);
+    int q = biased - 1075 + (int)__builtin_ctzll(mant);
+    if (q < grid) grid = q;
+    if (mag > max_bits) max_bits = mag;
+    if (grid < -1022 || (int)(max_bits >> 52) - 1023 - grid >= 53) {
+      ok = false; break;
+    }
+    neg |= bits >> 63;
+  }
+  uint64_t m = 0;
+  if (ok && max_bits) {
+    uint64_t mant = (max_bits & UINT64_C(0xfffffffffffff)) | (UINT64_C(1) << 52);
+    /* The early bit-width check guarantees shift is in [0,52]. */
+    m = mant >> (grid - ((int)(max_bits >> 52) - 1075));
+  }
+  if (!max_bits) grid = 0;
+  if (full) {
+    b->f64_grid = ok ? (((uint64_t)(grid + 1023) << 53) | m) : 0;
+    b->flags |= APL_FL_GRID;
+    if (neg) b->flags |= APL_FL_GRID_NEG;
+    if (zero) b->flags |= APL_FL_GRID_ZERO;
+  }
+  *g = (SumGrid){m, grid, neg, zero};
+  return ok;
+}
+
+static bool grid_add_bound(SumGrid a, SumGrid b, SumGrid *g) {
+  if (!a.m) { *g=b; return true; }
+  if (!b.m) { *g=a; return true; }
+  if (a.q < b.q) { SumGrid tmp=a; a=b; b=tmp; }
+  unsigned shift = (unsigned)(a.q - b.q);
+  if (shift >= 53 || a.m > ((GRID_MAX - b.m) >> shift)) return false;
+  g->m=(a.m << shift) + b.m; g->q=b.q;
+  return true;
+}
+
+static bool dag_sum_grid(const AplDag *d, int root, double *post_limit) {
+  *post_limit = 0.0;
+#if defined(FE_TONEAREST) && FLT_RADIX == 2 && DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 && !defined(__FAST_MATH__)
+  if (d->count < 32 || !dag_can_vec(d, root) || fegetround() != FE_TONEAREST) return false;
+  SumGrid gs[DAG_MAX_NODES];
+  for (int i=0; i<=root; ++i) {
+    const DagNode *n=&d->nodes[i];
+    SumGrid *v=&gs[i];
+    if (n->kind == D_LEAF) {
+      if (!grid_leaf(&d->leaves[n->leaf_idx].arr, v)) return false;
+    } else if (n->kind == D_MONAD && n->prim == APL_P_ADD) {
+      *v=gs[n->a];
+    } else if (n->kind == D_DYAD) {
+      SumGrid a=gs[n->a], b=gs[n->b];
+      if (n->prim == APL_P_ADD || n->prim == APL_P_SUB) {
+        if (!grid_add_bound(a,b,v)) return false;
+        v->neg=a.neg || (n->prim == APL_P_SUB ? b.m!=0 : b.neg);
+        v->zero=true; /* cancellation possible; in round-to-nearest it yields +0 */
+      } else if (n->prim == APL_P_MUL) {
+        if (n->a != n->b && ((a.neg && b.zero) || (b.neg && a.zero))) return false;
+        if (a.m && b.m > GRID_MAX / a.m) return false;
+        *v=(SumGrid){a.m*b.m, a.q+b.q, n->a!=n->b && (a.neg||b.neg), a.zero||b.zero};
+      } else return false;
+      if (!grid_fits(*v)) return false;
+    } else return false;
+  }
+  SumGrid g=gs[root];
+  if (!g.m || d->count <= GRID_MAX/g.m) {
+    g.m *= d->count;
+    return grid_fits(g);
+  }
+  /* For nonnegative terms a provisional result strictly below 2^53 grid
+   * units is also a complete certificate. Every subtotal is monotone: once
+   * a partial computation reaches that exact cutoff, no further nonnegative
+   * addition or correctly rounded merge can return below it. Therefore all
+   * intermediate sums of an accepted result were representable, including
+   * every left-fold prefix. Keep a factor-of-two margin against FP overflow
+   * even in a rejected trial. Never publish an uncertified native result. */
+  int top = g.q + 63 - (int)__builtin_clzll(g.m);
+  int count_bits = 64 - (int)__builtin_clzll(d->count - 1);
+  if (g.neg || g.q + 53 > 1023 || top + count_bits > 1021) return false;
+  *post_limit = ldexp(1.0, g.q + 53);
+  return true;
+#else
+  (void)d; (void)root; return false;
+#endif
+}
+
+/* A provisional computation must not leak traps or sticky status to the
+ * eventual ordered path (including observers in an explicitly bound FFI).
+ * Save before trying feholdexcept: a failed setup need not be atomic. Keep
+ * ordinary non-speculative kernels entirely outside this save/restore path. */
+static AplStatus finish_grid_trial(AplCtx *ctx, bool *handled, fenv_t *original,
+                                   bool held, AplStatus status) {
+#if defined(FE_INEXACT) && defined(FE_TONEAREST) && !defined(AIRPL_NO_TRIAL_FENV)
+  if (held && fesetenv(original) != 0) {
+    *handled = true; /* Never silently retry with unknown FP controls. */
+    return apl_set_err(ctx, APL_ERR_UNSUPPORTED,
+                       "SYSTEM ERROR: could not restore floating-point environment");
+  }
+#else
+  (void)ctx; (void)handled; (void)original; (void)held;
+#endif
+  return status;
+}
+
 static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
                                 int root_id, AplArray *out, bool *handled) {
   if (!d->has_domain || d->rank != 1 || d->count < 2) return APL_OK;
@@ -1548,24 +1744,48 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       ? UINT64_C(1) << root_id : 0;
   if (!dag_finiteness_guard(ctx, d, discarded)) return APL_OK;
 
-  /* Default (Dyalog-fast): length-agnostic forward AIR_SVEC reduction;
-   * `-/` keeps exact Dyalog right-fold, and `--strict-fp` restores scalar fold. */
+  /* Only the checked throughput policy permits reassociating rounded sums
+   * and products; subtraction and strict-fp keep the previous right fold. */
+  bool ordered = apl_ordered_vector_fold(ctx) && out_elem == APL_F64 &&
+                 (rprim == APL_P_ADD || rprim == APL_P_MUL);
   bool forward = (!ctx->strict_fp_fold || out_elem == APL_I64) && rprim != APL_P_SUB;
   int rlop = prim_to_vec_dyad_op(rprim, out_elem);
-  bool use_vec = forward && rlop >= 0 && d->count >= 4 && dag_can_vec(d, root_id);
+  double post_limit = 0.0;
+  bool exact_sum = ordered && rprim == APL_P_ADD && dag_sum_grid(d, root_id, &post_limit);
+  fenv_t original;
+  bool held = false;
+  if (post_limit) {
+#if defined(FE_INEXACT) && defined(FE_TONEAREST) && !defined(AIRPL_NO_TRIAL_FENV)
+    if (fegetenv(&original) == 0) {
+      fenv_t tmp;
+      if (feholdexcept(&tmp) == 0) held = true;
+      else {
+        AplStatus restore = finish_grid_trial(ctx, handled, &original, true, APL_OK);
+        if (restore != APL_OK) return restore;
+      }
+    }
+#endif
+    if (!held) { post_limit = 0.0; exact_sum = false; }
+  }
+select_fold_kernel: ;
+  bool use_vec = (!ordered || exact_sum) && forward && rlop >= 0 && d->count >= 4 && dag_can_vec(d, root_id);
+  /* Small pointwise maps on contiguous F64 operands can share one byte offset
+   * across all leaves, including a scalar broadcast. Never use packed offsets
+   * on general views. Cap unrolling to keep native code size under control. */
+  bool ordered_packed = ordered && !exact_sum && d->nnodes <= 8 && d->nleaves <= 4 && dag_can_vec(d, root_id);
   bool root_mul = rn->kind == D_DYAD && rn->prim == APL_P_MUL &&
       root_id == (int)(d->nnodes - 1);
-  bool allow_fma = use_vec && !ctx->strict_fp_fold && out_elem == APL_F64 &&
+  bool allow_fma = use_vec && !ordered && !ctx->strict_fp_fold && out_elem == APL_F64 &&
       ((rprim == APL_P_ADD && root_mul) || dag_has_fma_candidate(d)) &&
       (ctx->fast_math || dag_proves_finite(d));
   bool fuse_fma = allow_fma && rprim == APL_P_ADD && root_mul;
   uint8_t extra = (uint8_t)(rprim_code(rprim) | (forward ? 8 : 0) |
                             (use_vec ? 16 : 0) | (allow_fma ? 32 : 0) |
-                            (fuse_fma ? 64 : 0));
-  uint8_t key[96];
+                            (fuse_fma ? 64 : 0) | (ordered_packed ? 128 : 0));
+  uint8_t key[DAG_KEY_MAX];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_REDUCE, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
-  if (!klen) return APL_OK;
+  if (!klen) return finish_grid_trial(ctx, handled, &original, held, APL_OK);
   uint64_t kh = fnv64(key, klen);
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, klen, kh);
@@ -1689,6 +1909,32 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       END_JMP(tbody, thead);
 
       PATCH(vh4, vb4); PATCH(vh1, vb1); PATCH(thead, tbody);
+    } else if (ordered_packed) {
+      /* One accumulator, four consecutive elements. Unrolling only address
+       * generation and the loop branch must not produce a partial-sum tree. */
+      BLK(ent);
+      unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES];
+      ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
+      unsigned pos = VI64(), end4 = VI64(), end1 = VI64(), acc = VAR(AIR_F64);
+      unsigned n = VG(n_v), terms[DAG_MAX_NODES];
+      ab_emit_dag_at(ab, d, I(0), ptr_v, str_v, true, terms);
+      VS(acc, terms[root_id]); VS(pos, I(8));
+      VS(end4, ADD(I(8), SHL(BAND(SUB(n, I(1)), I(-4)), I(3))));
+      VS(end1, SHL(n, I(3))); END_NEXT(ent);
+      BLK(h4); END_JNZ(h4, ULT(VG(pos), VG(end4)));
+      BLK(h1); END_JNZ(h1, ULT(VG(pos), VG(end1)));
+      BLK(exit); ST_E(APL_F64, VG(dst_v), VG(acc)); END_RET(exit, I(0));
+      BLK(b4); unsigned p = VG(pos), a = VG(acc);
+      for (unsigned j = 0; j < 4; ++j) {
+        ab_emit_dag_at(ab, d, j == 0 ? p : ADD(p, I(8 * j)), ptr_v, str_v, true, terms);
+        a = ab_emit_reduce_step(ab, rprim, APL_F64, a, terms[root_id]);
+      }
+      VS(acc, a); VS(pos, ADD(p, I(32))); END_JMP(b4, h4);
+      BLK(b1); unsigned q = VG(pos);
+      ab_emit_dag_at(ab, d, q, ptr_v, str_v, true, terms);
+      VS(acc, ab_emit_reduce_step(ab, rprim, APL_F64, VG(acc), terms[root_id]));
+      VS(pos, ADD(q, I(8))); END_JMP(b1, h1);
+      PATCH(h4, b4); PATCH(h1, b1);
     } else {
       BLK(ent);
       unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES];
@@ -1721,15 +1967,28 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
 
     fn = compile_and_cache_ex(ctx, ab, key, klen, kh, KERN_REDUCE, d->count);
     AB_END();
-    if (!fn) return APL_OK;
+    if (!fn) return finish_grid_trial(ctx, handled, &original, held, APL_OK);
   }
 
   AplStatus st = apl_alloc(ctx, out_elem, 0, NULL, out);
-  if (st != APL_OK) { *handled = true; return st; }
+  if (st != APL_OK) { *handled = true; return finish_grid_trial(ctx, handled, &original, held, st); }
   const void *ptrs[DAG_MAX_LEAVES];
   int64_t strides[DAG_MAX_LEAVES];
   prepare_leaf_args(d, ptrs, strides);
   (void)fn(out->owner->data, ptrs, strides, d->count, 0, 0);
+  if (held) {
+    double actual = PTR_F64(out)[0];
+    bool accepted = actual >= 0.0 && actual < post_limit;
+    st = finish_grid_trial(ctx, handled, &original, true, APL_OK);
+    held = false;
+    if (st != APL_OK) { apl_release(out); return st; }
+    if (!accepted) {
+      apl_release(out);
+      post_limit = 0.0;
+      exact_sum = false;
+      goto select_fold_kernel; /* Retry outside hold; genuine flags/traps are retained. */
+    }
+  }
   if (!ctx->fast_math && !verify_f64_array_finite(out)) {
     apl_release(out);
     return APL_OK;
@@ -1740,6 +1999,136 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   ctx->stats.fused_ops += d->nnodes + 1;
   *handled = true;
   return APL_OK;
+}
+
+/* Recognize pure pointwise arithmetic without evaluating it. In particular,
+ * neither foreign calls, assignments nor an arbitrary user function may run
+ * while probing for a pair. Deferred locals follow the same grammar. */
+static int pair_pointwise(AplCtx *ctx, const AplAst *ast, AplExprId id,
+                          AplDag *d, unsigned depth) {
+  if (!id || id >= ast->len || depth > 24) return -1;
+  const AplNode *n = &ast->nodes[id];
+  const AplArray *a = NULL;
+  const AplDfnFrame *fr = ctx->dfn_depth ? &ctx->dfn_stack[ctx->dfn_depth-1] : NULL;
+  if (n->kind == APL_N_LITERAL) a = &n->lit;
+  else if (n->kind == APL_N_DFN_ARG && fr) {
+    if (!n->flags) a = &fr->omega;
+    else if (n->flags == 1 && fr->has_alpha) a = &fr->alpha;
+  } else if (n->kind == APL_N_VAR) {
+    if (!strncmp(n->name,"⎕",3)) return -1;
+    if (fr) for (unsigned i = 0; i < fr->nlocals; ++i) {
+      const AplDfnLocal *v = &fr->locals[i];
+      if (v->hash != n->name_hash || strcmp(v->name, n->name)) continue;
+      if (v->is_lazy) return pair_pointwise(ctx,v->lazy_ast,v->lazy_expr,d,depth+1);
+      a = &v->val; break;
+    }
+    if (!a) {
+      AplBinding *v = apl_lookup_var(ctx,n->name,n->name_hash);
+      if (v && !v->is_func) a = &v->val;
+    }
+  } else if (n->kind == APL_N_DYAD && ast->nodes[n->b].kind == APL_N_PRIM) {
+    unsigned p = ast->nodes[n->b].prim;
+    if (p != APL_P_ADD && p != APL_P_SUB && p != APL_P_MUL) return -1;
+    int r = pair_pointwise(ctx,ast,n->c,d,depth+1);
+    if (r < 0) return -1;
+    int l = pair_pointwise(ctx,ast,n->a,d,depth+1);
+    return dag_add_dyad(ctx,d,p,l,r);
+  }
+  if (!a || a->elem != APL_F64 || !a->owner || !a->contiguous || a->rank > 1 ||
+      (!a->rank ? a->count != 1 : a->count < 2)) return -1;
+  return dag_add_leaf(d,a);
+}
+
+static AplExprId simple_sum_arg(const AplAst *ast, AplExprId id) {
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind != APL_N_MONAD) return 0;
+  const AplNode *f = &ast->nodes[n->a];
+  if (f->kind != APL_N_DERIVED1 || (f->mod != APL_OP_REDUCE && f->mod != APL_OP_REDUCE1))
+    return 0;
+  const AplNode *p = &ast->nodes[f->a];
+  return p->kind == APL_N_PRIM && p->prim == APL_P_ADD ? n->b : 0;
+}
+
+static AplKernelFn pair_sum_kernel(AplCtx *ctx, const AplDag *d, int rr, int lr) {
+  uint8_t key[DAG_KEY_MAX];
+  uint32_t len = build_dag_key(key,sizeof key,KERN_ORDERED_PAIR,0,APL_F64,false,d,rr,lr);
+  if (!len) return NULL;
+  uint64_t hash = fnv64(key,len);
+  AplKernelEntry *ce = cache_lookup(ctx,key,len,hash);
+  if (ce) return cache_hit_fn(ctx,ce,d->count);
+  AB_BEGIN(4);
+  BLK(ent);
+  unsigned dst,n,ptr[DAG_MAX_LEAVES],str[DAG_MAX_LEAVES],val[DAG_MAX_NODES];
+  ab_hoist_dag_params(ab,d,&dst,&n,ptr,str);
+  unsigned pos=VI64(), end=VI64(), end4=VI64(), ar=VAR(AIR_F64), al=VAR(AIR_F64);
+  ab_emit_dag_at(ab,d,I(0),ptr,str,true,val);
+  VS(ar,val[rr]); VS(al,val[lr]); VS(pos,I(8)); VS(end,SHL(VG(n),I(3)));
+  VS(end4,ADD(I(8),SHL(BAND(SUB(VG(n),I(1)),I(-4)),I(3)))); END_NEXT(ent);
+  BLK(h4); END_JNZ(h4,ULT(VG(pos),VG(end4)));
+  BLK(h1); END_JNZ(h1,ULT(VG(pos),VG(end)));
+  BLK(done); ST_E(APL_F64,VG(dst),VG(ar)); ST_E(APL_F64,ADD(VG(dst),I(8)),VG(al));
+  END_RET(done,I(0));
+  /* Two serial chains, never eight partials: unrolling does not change
+   * which rounded accumulator feeds the next term of either sum. */
+  BLK(b4); unsigned p=VG(pos), ra=VG(ar),la=VG(al);
+  for(unsigned j=0;j<4;++j) {
+    ab_emit_dag_at(ab,d,j?ADD(p,I(8*j)):p,ptr,str,true,val);
+    ra=FADD(ra,val[rr]); la=FADD(la,val[lr]);
+  }
+  VS(ar,ra); VS(al,la); VS(pos,ADD(p,I(32))); END_JMP(b4,h4);
+  BLK(b1); unsigned q=VG(pos);
+  ab_emit_dag_at(ab,d,q,ptr,str,true,val);
+  VS(ar,FADD(VG(ar),val[rr])); VS(al,FADD(VG(al),val[lr]));
+  VS(pos,ADD(q,I(8))); END_JMP(b1,h1); PATCH(h4,b4); PATCH(h1,b1);
+  AplKernelFn fn=compile_and_cache_ex(ctx,ab,key,len,hash,KERN_ORDERED_PAIR,d->count);
+  AB_END();
+  return fn;
+}
+
+bool apl_jit_pair_sums(AplCtx *ctx, const AplAst *ast, AplExprId right,
+                       AplExprId left, double result[2]) {
+  if (!ctx->use_jit || ctx->fast_math || !apl_ordered_vector_fold(ctx)) return false;
+  AplExprId ry = simple_sum_arg(ast,right), lx = simple_sum_arg(ast,left);
+  if (!ry || !lx) return false;
+#if defined(__x86_64__) && !defined(_MSC_VER)
+  /* Avoid reordered traps and unusual rounding/subnormal modes. */
+  unsigned csr; unsigned short cw;
+  __asm__ volatile ("stmxcsr %0" : "=m"(csr));
+  __asm__ volatile ("fnstcw %0" : "=m"(cw));
+  if ((csr & 0xffc0u) != 0x1f80u || (cw & 0x0c3fu) != 0x003fu) return false;
+#else
+  return false;
+#endif
+  bool ok=false;
+  AplDag d={0};
+  int rr=pair_pointwise(ctx,ast,ry,&d,0);
+  if (rr<0 || !d.has_domain || d.count<256 || d.count>(1u<<30) ||
+      (!ctx->force_jit && d.count<ctx->jit_min_elems)) goto done;
+  int lr=pair_pointwise(ctx,ast,lx,&d,0);
+  if (lr<0 || d.nnodes>16 || d.nleaves>8) goto done;
+  bool vector[DAG_MAX_NODES];
+  for (int i=0;i<d.nnodes;++i) {
+    const DagNode *v=&d.nodes[i];
+    vector[i]=v->kind==D_LEAF ? !d.leaves[v->leaf_idx].is_scalar : vector[v->a]||vector[v->b];
+  }
+  if (!vector[lr]) goto done;
+  int re,le;
+  /* A finite map and at least a factor of two of rounding headroom prevent
+   * overflow anywhere in either ordered chain (at most 2^30 terms). */
+  int bits=64-__builtin_clzll(d.count-1);
+  if (!dag_proves_finite_bound(&d,true,rr,&re) || !dag_proves_finite_bound(&d,true,lr,&le) ||
+      MAX2(re,le)+bits+1>1023) goto done;
+  double post;
+  if (dag_sum_grid(&d,rr,&post) || dag_sum_grid(&d,lr,&post)) goto done;
+  AplKernelFn fn=pair_sum_kernel(ctx,&d,rr,lr);
+  if (fn) {
+    const void *ptrs[DAG_MAX_LEAVES]; int64_t strides[DAG_MAX_LEAVES];
+    prepare_leaf_args(&d,ptrs,strides); (void)fn(result,ptrs,strides,d.count,0,0);
+    ctx->stats.jit_runs++; ctx->stats.fused_ops+=d.nnodes+2; ok=true;
+  }
+done:
+  dag_dispose(&d);
+  return ok;
 }
 
 /* ---- Kernel 3: Fused Associative Scan (`+\ (A×B)`, `⌊\ X`, `⌈\ X`) ---- */
@@ -1799,7 +2188,7 @@ static AplStatus run_jit_scan(AplCtx *ctx, uint8_t sprim, const AplDag *d,
                 d->leaves[0].arr.contiguous &&
                 ((d->leaves[0].elem == APL_F64) == (out_elem == APL_F64)) &&
                 d->count >= 8 && (out_elem != APL_F64 || !ctx->strict_fp_fold));
-  uint8_t key[96];
+  uint8_t key[DAG_KEY_MAX];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_SCAN,
                                 (uint8_t)(sprim | (vec_scan ? 128 : tree4 ? 64 : 0)),
                                 out_elem, ctx->fast_math, d, root_id, -1);
@@ -1998,7 +2387,7 @@ static AplStatus run_jit_compress(AplCtx *ctx, const AplDag *d, int mask_id,
       use_vec = true;
   }
 
-  uint8_t key[96];
+  uint8_t key[DAG_KEY_MAX];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_COMPRESS, use_vec ? 1 : 0, out_elem,
                                 ctx->fast_math, d, mask_id, val_id);
   if (!klen) return APL_OK;
@@ -2780,7 +3169,7 @@ static AplStatus run_jit_rank_red2d_dag(AplCtx *ctx, uint8_t rprim, const AplDag
   bool fuse_fma = allow_fma && rprim == APL_P_ADD && root_mul;
   uint8_t extra = (uint8_t)(rprim_code(rprim) | (allow_fma ? 32 : 0) |
                             (fuse_fma ? 64 : 0));
-  uint8_t key[96];
+  uint8_t key[DAG_KEY_MAX];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_RANK_RED2D_DAG, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
   if (!klen) return APL_OK;
@@ -3907,14 +4296,17 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
     }
 
     if (fn->kind == APL_N_DERIVED1 &&
-        (fn->mod == APL_OP_REDUCE || fn->mod == APL_OP_SCAN) &&
+        (fn->mod == APL_OP_REDUCE || fn->mod == APL_OP_REDUCE1 || fn->mod == APL_OP_SCAN) &&
         fast->nodes[fn->a].kind == APL_N_PRIM) {
       AplDag d;
       memset(&d, 0, sizeof d);
       int r = dag_build_expr(ctx, ast, n->b, &d);
       AplStatus st = APL_OK;
       if (r >= 0) {
-        if (fn->mod == APL_OP_REDUCE) {
+        if (fn->mod == APL_OP_REDUCE1) {
+          /* First and last axis coincide only on a vector. */
+          if (d.rank == 1) st = run_jit_reduce(ctx, fast->nodes[fn->a].prim, &d, r, out, handled);
+        } else if (fn->mod == APL_OP_REDUCE) {
           if (d.rank == 2 && d.nnodes >= 2)
             st = run_jit_rank_red2d_dag(ctx, fast->nodes[fn->a].prim, &d, r, out, handled);
           else

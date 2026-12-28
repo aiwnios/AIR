@@ -2085,6 +2085,8 @@ if(AIR_BUILD_TESTS)
   # Original Dyalog-referenced dense APL prototype frontend (`apl/`) targeting AIR.
   add_library(airpl_core STATIC
     apl/bignum.c
+    apl/foreign.c
+    apl/names.c
     apl/array.c
     apl/parse.c
     apl/eval.c
@@ -2093,6 +2095,17 @@ if(AIR_BUILD_TESTS)
   )
   target_include_directories(airpl_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/apl")
   target_link_libraries(airpl_core PUBLIC AIR::air)
+  option(AIR_APL_ENABLE_FFI "Enable AIRPL explicit local scalar native calls (libffi, POSIX)" OFF)
+  if(AIR_APL_ENABLE_FFI)
+    if(NOT UNIX OR CMAKE_CROSSCOMPILING)
+      message(FATAL_ERROR "AIRPL FFI is supported only in native POSIX builds")
+    endif()
+    find_path(AIR_APL_FFI_INCLUDE_DIR ffi.h REQUIRED)
+    find_library(AIR_APL_FFI_LIBRARY NAMES ffi REQUIRED)
+    target_include_directories(airpl_core PRIVATE "${AIR_APL_FFI_INCLUDE_DIR}")
+    target_compile_definitions(airpl_core PRIVATE AIR_APL_ENABLE_FFI=1)
+    target_link_libraries(airpl_core PRIVATE "${AIR_APL_FFI_LIBRARY}" ${CMAKE_DL_LIBS})
+  endif()
   if(UNIX AND NOT APPLE)
     target_link_libraries(airpl_core PUBLIC m)
   endif()
@@ -2114,8 +2127,34 @@ if(AIR_BUILD_TESTS)
            "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/cbqn_uiua_ported.apltest"
            "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/apl_stress.apltest"
            "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/growler_k_ported.apltest"
-           "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/frontend_semantics.apltest")
+           "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/frontend_semantics.apltest"
+           "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/structural_axes.apltest"
+           "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/major_cells.apltest"
+           "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/simple_index.apltest"
+           "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/simple_index_set.apltest")
   if(Python3_Interpreter_FOUND)
+    if(UNIX)
+      add_test(NAME air_apl_repl_pty COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/repl_pty.py" "$<TARGET_FILE:airpl>")
+    endif()
+    if(AIR_APL_ENABLE_FFI)
+      add_library(air_apl_ffi_fixture MODULE apl/tests/ffi_fixture.c)
+      add_test(NAME air_apl_ffi COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/foreign.py" "$<TARGET_FILE:airpl>" "$<TARGET_FILE:air_apl_ffi_fixture>")
+    else()
+      add_test(NAME air_apl_ffi_disabled COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/foreign.py" "$<TARGET_FILE:airpl>")
+    endif()
+    add_test(NAME air_apl_workspace_names COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/workspace_names.py" "$<TARGET_FILE:airpl>")
+    add_test(NAME air_apl_major_cells_oracle COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/major_cells_oracle.py" "$<TARGET_FILE:airpl>")
+    add_test(NAME air_apl_index_oracle COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/index_oracle.py" "$<TARGET_FILE:airpl>")
+    add_test(NAME air_apl_exact_sum_grid COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/exact_sum_grid.py" "$<TARGET_FILE:airpl>")
+    add_test(NAME air_apl_fold_order COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/fold_order.py" "$<TARGET_FILE:airpl>")
     add_test(NAME air_apl_frontend_effect_trace
       COMMAND "${Python3_EXECUTABLE}"
               "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/frontend_effect_trace.py"

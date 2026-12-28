@@ -117,6 +117,10 @@ static inline bool apl_interval_mul(int64_t xl, int64_t xh, int64_t yl, int64_t 
 #define APL_FL_ASC      ((uint8_t)(1u << 1)) /* known sorted ascending (1D view) */
 #define APL_FL_DSC      ((uint8_t)(1u << 2)) /* known sorted descending (1D view) */
 #define APL_FL_F64_BOUND ((uint8_t)(1u << 3)) /* finite owner-wide exponent in f64_bound */
+/* Grid bits have meaning only on F64 owners. No descriptor/header growth. */
+#define APL_FL_GRID     ((uint8_t)(1u << 4)) /* whole-owner grid trial cached */
+#define APL_FL_GRID_NEG ((uint8_t)(1u << 5)) /* may contain negative numbers */
+#define APL_FL_GRID_ZERO ((uint8_t)(1u << 6)) /* may contain +0 */
 #define HAS_FL(a, fl)   ((a)->owner && ((a)->owner->flags & (fl)) && (a)->contiguous)
 #define SET_FL(a, fl)   do { if ((a)->owner) (a)->owner->flags |= (fl); } while (0)
 #define CLR_FL(a, fl)   do { if ((a)->owner) (a)->owner->flags &= (uint8_t)~(fl); } while (0)

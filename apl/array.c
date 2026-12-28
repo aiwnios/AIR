@@ -18,6 +18,7 @@
 #  include <unistd.h>
 #endif
 #include "apl.h"
+#include "foreign.h"
 #include "air/sort.h"
 #include <math.h>
 #include <float.h>
@@ -82,6 +83,7 @@ void apl_ctx_init(AplCtx *ctx) {
   ctx->bigf_prec = 256u; /* 256-bit BigFloat precision (~77 decimal digits) */
   ctx->fast_math = false;
   ctx->strict_fp_fold = false;
+  ctx->dyalog_vector_fold = true;
   ctx->auto_bignum = true;
   ctx->dyalog_promote = true;
   ctx->use_jit = true;
@@ -106,6 +108,7 @@ void apl_pool_drain(AplCtx *ctx) {
 
 void apl_ctx_dispose(AplCtx *ctx) {
   if (!ctx) return;
+  apl_foreign_dispose(ctx);
   apl_jit_cache_dispose(ctx);
   DO(ctx->var_cap, {
     if (!ctx->vars[i].name) continue;
@@ -198,15 +201,19 @@ ZI void apl_copy_elem(B elem, void *dst, const void *src) {
   }
 }
 
+/* Writers to an already published F64 owner must invalidate both cached
+ * facts before changing any element. Fresh/reused slabs reset all flags. */
+static void invalidate_f64_facts(AplBuf *b) {
+  b->flags &= (uint8_t)~(APL_FL_F64_BOUND | APL_FL_GRID | APL_FL_GRID_NEG | APL_FL_GRID_ZERO);
+  b->f64_bound = 0;
+}
+
 void apl_copy_at(AplArray *dst, UJ di, const AplArray *src, J soff) {
   if (dst->elem == APL_BIT) {
     apl_set_bit(dst->owner->data, di, AT_BIT(src, soff));
     R;
   }
-  if (dst->elem == APL_F64) {
-    dst->owner->flags &= (uint8_t)~APL_FL_F64_BOUND;
-    dst->owner->f64_bound = 0;
-  }
+  if (dst->elem == APL_F64) invalidate_f64_facts(dst->owner);
   size_t esz = apl_elem_size(dst->elem);
   apl_copy_elem(dst->elem, dst->owner->data + di * esz, src->owner->data + soff);
 }
@@ -937,6 +944,85 @@ static bool read_exact_int(const AplArray *a, uint64_t idx, int64_t *out) {
   return true;
 }
 
+/* Axis arguments must denote integral numeric values, not character codes or
+ * boxed descriptor bytes. Preserve exact BIG conversion at the representation
+ * boundary; other exact-valued real scalars follow the ordinary F64 rule. */
+static bool read_axis_integer(const AplArray *a, uint64_t i, int64_t *out) {
+  if (IS_INT(a->elem) || a->elem == APL_F64) return read_exact_int(a, i, out);
+  int64_t off = APL_OFF(a, i);
+  if (a->elem == APL_BIG) return apl_big_to_i64(AT_BIG(a, off), out);
+  if (a->elem == APL_C128) {
+    AplC128 v = apl_read_c128_at(a, off);
+    if (v.im != 0.0 || !isfinite(v.re) || trunc(v.re) != v.re ||
+        v.re < -0x1p63 || v.re >= 0x1p63) return false;
+    *out = (int64_t)v.re;
+    return true;
+  }
+  return false;
+}
+
+/* Where replicates each row-major coordinate by the multiplicity in Y.
+ * Rank-one coordinates are simple indices; other ranks use enclosed vectors
+ * of coordinates (including an empty coordinate for a scalar). */
+AplStatus apl_op_where(AplCtx *ctx, const AplArray *y, AplArray *out) {
+  CHECK_DOMAIN(y->elem != APL_CHAR && y->elem != APL_BOX,
+               "DOMAIN ERROR: Where expects non-negative integer counts");
+  bool bitvec = y->rank == 1 && y->elem == APL_BIT && y->contiguous &&
+                (y->origin & 63) == 0 && y->count;
+  const uint64_t *bits = bitvec ? PTR_BIT(y) + (y->origin >> 6) : NULL;
+  uint64_t total = 0;
+  if (bits) {
+    uint64_t nw = apl_bit_words(y->count);
+    for (uint64_t w = 0; w < nw; ++w)
+      total += (unsigned)__builtin_popcountll(bits[w] & (w+1 == nw ? BIT_TAIL(y->count) : ~UINT64_C(0)));
+  } else {
+    for (uint64_t i = 0; i < y->count; ++i) {
+      int64_t n;
+      CHECK_DOMAIN(read_axis_integer(y, i, &n) && n >= 0,
+                   "DOMAIN ERROR: Where expects non-negative integer counts");
+      CHECK(!ckd_add(&total, total, (uint64_t)n), APL_ERR_LIMIT, "WS FULL: Where result too large");
+    }
+  }
+  TRY(apl_alloc(ctx, y->rank == 1 ? APL_I64 : APL_BOX, 1, &total, out));
+  if (!total) return APL_OK;
+  uint64_t dst = 0;
+  if (bits) {
+    uint64_t nw = apl_bit_words(y->count);
+    for (uint64_t w = 0; w < nw; ++w) {
+      uint64_t v = bits[w] & (w+1 == nw ? BIT_TAIL(y->count) : ~UINT64_C(0));
+      while (v) {
+        PTR_I64(out)[dst++] = ctx->io + (int64_t)(w*64 + (unsigned)__builtin_ctzll(v));
+        v &= v-1;
+      }
+    }
+  } else {
+    for (uint64_t i = 0; i < y->count; ++i) {
+      int64_t n = 0;
+      (void)read_axis_integer(y, i, &n);  /* validated in the size pass */
+      if (n == 0) continue;
+      if (y->rank == 1) {
+        for (int64_t k = 0; k < n; ++k) PTR_I64(out)[dst++] = (int64_t)i + ctx->io;
+      } else {
+        uint64_t len = y->rank, pos = i;
+        AplArray coord;
+        AplStatus st = apl_alloc(ctx, APL_I64, 1, &len, &coord);
+        if (st != APL_OK) { apl_release(out); return st; }
+        for (int d = (int)y->rank-1; d >= 0; --d) {
+          PTR_I64(&coord)[d] = (int64_t)(pos % y->extent[d]) + ctx->io;
+          pos /= y->extent[d];
+        }
+        PTR_BOX(out)[dst++] = coord; /* transfer the first reference */
+        for (int64_t k = 1; k < n; ++k) { PTR_BOX(out)[dst++] = coord; apl_retain(&coord); }
+      }
+    }
+  }
+  if (y->rank == 1) {
+    SET_FL(out, APL_FL_ASC);
+    RANGE_SET(out, PTR_I64(out)[0], PTR_I64(out)[dst-1]);
+  }
+  return APL_OK;
+}
+
 AplStatus apl_op_iota(AplCtx *ctx, const AplArray *y, AplArray *out) {
   if (y->rank != 0 && !(y->rank == 1 && y->count == 1))
     return apl_set_err(ctx, APL_ERR_RANK, "RANK ERROR: iota expects non-negative scalar integer");
@@ -1122,7 +1208,10 @@ static AplStatus write_converted_elem(AplCtx *ctx, AplArray *dst, uint64_t di,
   }
   if (dst->elem == APL_C128)      PTR_C128(dst)[di] = apl_read_c128_at(src, soff);
   else if (dst->elem == APL_BIGF) PTR_BIGF(dst)[di] = apl_read_bigf_at(src, soff, ctx ? ctx->bigf_prec : 256u);
-  else if (dst->elem == APL_F64)  PTR_F64(dst)[di]  = apl_read_f64_at(src, soff);
+  else if (dst->elem == APL_F64) {
+    invalidate_f64_facts(dst->owner);
+    PTR_F64(dst)[di] = apl_read_f64_at(src, soff);
+  }
   else if (dst->elem == APL_BIG)  PTR_BIG(dst)[di]  = apl_read_big_at(src, soff);
   else                            apl_write_i64_at(dst, di, apl_read_i64_at(src, soff));
   return APL_OK;
@@ -1343,6 +1432,54 @@ AplStatus apl_op_transpose(AplCtx *ctx, const AplArray *y, AplArray *out) {
   return APL_OK;
 }
 
+/* X[i] names the destination axis of source axis i. Repeated labels select
+ * a diagonal: same coordinate on both axes, hence min extent and summed
+ * strides (in bits for APL_BIT and bytes otherwise). */
+AplStatus apl_op_transpose_axes(AplCtx *ctx, const AplArray *x,
+                                const AplArray *y, AplArray *out) {
+  CHECK_RANK(x->rank <= 1, "RANK ERROR: transpose axes must be scalar or vector");
+  CHECK_LENGTH(x->count == y->rank, "LENGTH ERROR: one label per axis required");
+  uint8_t axes[APL_MAX_RANK], rank = 0;
+  unsigned seen = 0;
+  bool identity = true;
+  for (uint8_t i = 0; i < y->rank; i++) {
+    int64_t label;
+    CHECK_DOMAIN(read_axis_integer(x, i, &label) &&
+                 label >= ctx->io && label < (int)y->rank + ctx->io,
+                 "DOMAIN ERROR: invalid transpose axis");
+    uint8_t ax = (uint8_t)(label - ctx->io);
+    axes[i] = ax;
+    seen |= 1u << ax;
+    if (ax >= rank) rank = ax + 1;
+    if (ax != i) identity = false;
+  }
+  CHECK_DOMAIN(seen == (1u << rank) - 1u, "DOMAIN ERROR: missing transpose axis");
+  if (identity) { *out = *y; apl_retain(out); return APL_OK; }
+  uint64_t ext[APL_MAX_RANK] = {0};
+  int64_t strides[APL_MAX_RANK] = {0};
+  seen = 0;
+  for (uint8_t i = 0; i < y->rank; i++) {
+    uint8_t ax = axes[i];
+    if (!(seen & (1u << ax)) || y->extent[i] < ext[ax]) ext[ax] = y->extent[i];
+    seen |= 1u << ax;
+  }
+  if (!y->count) return apl_alloc(ctx, y->elem, rank, ext, out);
+  for (uint8_t i = 0; i < y->rank; i++) {
+    uint8_t ax = axes[i];
+    /* Singleton axes never contribute to an address. */
+    if (ext[ax] > 1) strides[ax] += y->stride[i];
+  }
+  *out = *y;
+  apl_retain(out);
+  out->rank = rank;
+  out->count = 1;
+  out->contiguous = 0;
+  for (uint8_t i = 0; i < rank; i++) {
+    out->extent[i] = ext[i]; out->stride[i] = strides[i]; out->count *= ext[i];
+  }
+  return APL_OK;
+}
+
 AplStatus apl_op_reverse(AplCtx *ctx, const AplArray *y, int axis, AplArray *out) {
   (void)ctx;
   *out = *y;
@@ -1499,30 +1636,68 @@ AplStatus apl_op_first(AplCtx *ctx, const AplArray *y, AplArray *out) {
   return apl_scalar_i64(ctx, apl_read_i64_at(y, y->origin), out);
 }
 
+/* Derive a fill item from a *present* nested item, keeping shape and
+ * character vs numeric leaves. Empty boxed arrays currently carry no
+ * independent prototype descriptor; that representation is outside this path. */
+static AplStatus prototype_like(AplCtx *ctx, const AplArray *src, unsigned depth, AplArray *out) {
+  CHECK(depth <= 64, APL_ERR_LIMIT, "LIMIT ERROR: nested take fill too deep");
+  TRY(apl_alloc(ctx, src->elem, src->rank, src->extent, out));
+  if (!out->count) return APL_OK;
+  if (src->elem == APL_BOX) {
+    for (uint64_t i = 0; i < src->count; i++) {
+      AplStatus st = prototype_like(ctx, &AT_BOX(src, APL_OFF(src, i)), depth + 1,
+                                    &PTR_BOX(out)[i]);
+      if (st != APL_OK) { apl_release(out); return st; }
+    }
+  } else {
+    apl_fill_proto(src->elem, out->owner->data, out->count);
+    if (IS_INT(src->elem)) RANGE_SET(out, 0, 0);
+  }
+  return APL_OK;
+}
+
 AplStatus apl_op_take(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out) {
   CHECK_RANK(x->rank <= 1, "RANK ERROR: take left arg must be scalar or vector");
-  AplArray yv = *y; bool ys = (y->rank == 0);
-  if (ys) {
-    yv.rank = (B)(x->count ? x->count : 1);
+  CHECK(x->count <= APL_MAX_RANK, APL_ERR_LIMIT, "RANK LIMIT: too many take axes");
+  if (x->count == 0) { *out = *y; apl_retain(out); return APL_OK; }
+  AplArray yv = *y;
+  if (!yv.rank) {
+    yv.rank = (B)x->count;
     FOR_RANK(&yv, { yv.extent[d] = 1; yv.stride[d] = 0; });
     yv.contiguous = 0;
   }
-  CHECK_LENGTH(x->count == yv.rank, "LENGTH ERROR: take count must match rank");
+  CHECK_LENGTH(x->count <= yv.rank, "LENGTH ERROR: too many take counts");
   J req[APL_MAX_RANK]; UJ ext[APL_MAX_RANK];
+  bool within = true, full_trailing = true, empty = false;
   FOR_RANK(&yv, {
-    CHECK_DOMAIN(read_exact_int(x, d, &req[d]), "DOMAIN ERROR: take requires integer count");
+    req[d] = (J)yv.extent[d];
+    if (d < x->count) {
+      CHECK_DOMAIN(read_axis_integer(x, d, &req[d]), "DOMAIN ERROR: take requires integer count");
+      CHECK(req[d] != INT64_MIN, APL_ERR_LIMIT, "WS FULL: take extent too large");
+    }
     ext[d] = (UJ)(req[d] < 0 ? -req[d] : req[d]);
+    if (ext[d] > yv.extent[d]) within = false;
+    if (d && ext[d] != yv.extent[d]) full_trailing = false;
+    if (!ext[d]) empty = true;
   });
-  /* Uiua CowSlice-style O(1) zero-copy slice for contiguous in-bounds 1D take. */
-  if (!ys && IS_VEC(&yv) && yv.contiguous && ext[0] && ext[0] <= yv.extent[0]) {
-    *out = yv; apl_retain(out);
-    if (req[0] < 0) out->origin += (J)(yv.extent[0] - ext[0]) * yv.stride[0];
-    out->extent[0] = out->count = ext[0];
+  if (empty) return apl_alloc(ctx, yv.elem, yv.rank, ext, out);
+  if (within) {
+    *out = yv; apl_retain(out); out->count = 1;
+    FOR_RANK(&yv, {
+      if (req[d] < 0) out->origin += (J)(yv.extent[d] - ext[d]) * yv.stride[d];
+      out->extent[d] = ext[d]; out->count *= ext[d];
+    });
+    out->contiguous = yv.contiguous && full_trailing;
     if (ctx) ctx->stats.zcopy_slices++;
     R APL_OK;
   }
   TRY(apl_alloc(ctx, yv.elem, yv.rank, ext, out));
   P(!out->count, APL_OK);
+  AplArray box_fill = {0};
+  if (yv.elem == APL_BOX && yv.count) {
+    AplStatus st = prototype_like(ctx, &AT_BOX(&yv, yv.origin), 0, &box_fill);
+    if (st != APL_OK) { apl_release(out); return st; }
+  }
   DO(out->count, {
     UJ rem = i; bool ok = true; J off = yv.origin;
     DOK_REV(d, yv.rank, {
@@ -1533,45 +1708,218 @@ AplStatus apl_op_take(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArra
     });
     if (ok && yv.owner) apl_copy_at(out, i, &yv, off);
     else if (yv.elem == APL_BIT) apl_set_bit(out->owner->data, i, 0);
+    else if (yv.elem == APL_BOX && yv.count) {
+      PTR_BOX(out)[i] = box_fill; apl_retain(&PTR_BOX(out)[i]);
+    }
     else apl_fill_proto(yv.elem, out->owner->data + i * apl_elem_size(yv.elem), 1);
   });
+  apl_release(&box_fill);
   apl_update_i64_range(out);
   R APL_OK;
 }
 
 AplStatus apl_op_drop(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out) {
   CHECK_RANK(x->rank <= 1, "RANK ERROR: drop left arg must be scalar or vector");
-  CHECK_LENGTH(x->count == y->rank, "LENGTH ERROR: drop count must match rank");
+  CHECK(x->count <= APL_MAX_RANK, APL_ERR_LIMIT, "RANK LIMIT: too many drop axes");
+  if (x->count == 0) { *out = *y; apl_retain(out); return APL_OK; }
+  AplArray yv = *y;
+  if (!yv.rank) {
+    yv.rank = (B)x->count;
+    FOR_RANK(&yv, { yv.extent[d] = 1; yv.stride[d] = 0; });
+    yv.contiguous = 0;
+  }
+  CHECK_LENGTH(x->count <= yv.rank, "LENGTH ERROR: too many drop counts");
   UJ ext[APL_MAX_RANK], tot = 1; J st[APL_MAX_RANK];
-  FOR_RANK(y, {
-    J k = 0; CHECK_DOMAIN(read_exact_int(x, d, &k), "DOMAIN ERROR: drop requires integer count");
-    UJ dr = (UJ)(k < 0 ? -k : k);
-    ext[d] = dr >= y->extent[d] ? 0 : y->extent[d] - dr;
-    st[d] = k >= 0 ? (J)dr : 0; tot *= ext[d];
+  bool full_trailing = true;
+  FOR_RANK(&yv, {
+    J k = 0;
+    if (d < x->count) {
+      CHECK_DOMAIN(read_axis_integer(x, d, &k), "DOMAIN ERROR: drop requires integer count");
+    }
+    UJ dr = k < 0 ? 0u - (UJ)k : (UJ)k;
+    ext[d] = dr >= yv.extent[d] ? 0 : yv.extent[d] - dr;
+    st[d] = k > 0 ? k : 0; tot *= ext[d];
+    if (d && ext[d] != yv.extent[d]) full_trailing = false;
   });
-  P(!tot, apl_alloc(ctx, y->elem, y->rank, ext, out));
-  *out = *y; apl_retain(out);
-  out->count = tot; out->contiguous = (y->contiguous && y->rank <= 1);
-  FOR_RANK(y, { out->origin += st[d] * y->stride[d]; out->extent[d] = ext[d]; });
+  P(!tot, apl_alloc(ctx, yv.elem, yv.rank, ext, out));
+  *out = yv; apl_retain(out);
+  out->count = tot; out->contiguous = yv.contiguous && full_trailing;
+  FOR_RANK(&yv, { out->origin += st[d] * yv.stride[d]; out->extent[d] = ext[d]; });
   if (ctx) ctx->stats.zcopy_slices++;
   R APL_OK;
 }
 
+/* A simple bracket indexes one axis per selector. Nested (choose/reach)
+ * indexing is a different operation and must not interpret a boxed descriptor
+ * or a character code as an integer coordinate. */
+static AplStatus index_coord(AplCtx *ctx, const AplArray *s, uint64_t i,
+                             uint64_t extent, uint64_t *coord) {
+  int64_t k;
+  CHECK_DOMAIN(read_axis_integer(s, i, &k), "DOMAIN ERROR: subscript must be an integer");
+  CHECK(k >= ctx->io && (uint64_t)(k - ctx->io) < extent, APL_ERR_INDEX,
+        "INDEX ERROR: subscript %lld out of range", (long long)k);
+  *coord = (uint64_t)(k - ctx->io);
+  return APL_OK;
+}
+
+typedef struct {
+  uint8_t rank;
+  uint64_t ext[APL_MAX_RANK];  /* concatenated shapes of the selectors */
+  uint64_t items[APL_MAX_RANK]; /* flattened size of each selector */
+  bool all_omitted;
+} AplIndexPlan;
+
+static AplStatus index_plan(AplCtx *ctx, const AplArray *y, unsigned n,
+                            const AplArray *const *subs, AplIndexPlan *p) {
+  CHECK_RANK(n == y->rank, "RANK ERROR: one subscript required per axis");
+  memset(p, 0, sizeof *p);
+  p->all_omitted = true;
+  for (unsigned d = 0; d < n; ++d) {
+    const AplArray *s = subs[d];
+    unsigned nr = s ? s->rank : 1;
+    CHECK(nr + p->rank <= APL_MAX_RANK, APL_ERR_LIMIT, "RANK LIMIT: index result rank exceeds %d", APL_MAX_RANK);
+    if (!s) {
+      p->ext[p->rank++] = p->items[d] = y->extent[d];
+      continue;
+    }
+    p->all_omitted = false;
+    CHECK_DOMAIN(s->elem != APL_CHAR && s->elem != APL_BOX, "DOMAIN ERROR: expected simple numeric subscript");
+    for (unsigned k = 0; k < nr; ++k) p->ext[p->rank++] = s->extent[k];
+    p->items[d] = s->count;
+    DO(s->count, { uint64_t k; TRY(index_coord(ctx, s, i, y->extent[d], &k)); });
+  }
+  return APL_OK;
+}
+
+/* The prevalidated mixed-radix gather drives both selection and (on a
+ * detached row-major destination) indexed replacement.  Signed strides
+ * correctly include reversed views and packed-bit origins are in bits. */
+static int64_t index_offset(AplCtx *ctx, const AplArray *y,
+                            const AplIndexPlan *p, const AplArray *const *subs,
+                            uint64_t linear) {
+  int64_t off = y->origin;
+  for (unsigned d = y->rank; d-- > 0;) {
+    uint64_t q = linear % p->items[d]; linear /= p->items[d];
+    if (subs[d]) {
+      int64_t k = 0;
+      (void)read_axis_integer(subs[d], q, &k);
+      q = (uint64_t)(k - ctx->io);
+    }
+    off += (int64_t)q * y->stride[d];
+  }
+  return off;
+}
+
+AplStatus apl_op_index_axes(AplCtx *ctx, const AplArray *y, unsigned n,
+                            const AplArray *const *subs, AplArray *out) {
+  AplIndexPlan p;
+  TRY(index_plan(ctx, y, n, subs, &p));
+  if (p.all_omitted) { *out = *y; apl_retain(out); return APL_OK; }
+  TRY(apl_alloc(ctx, y->elem, p.rank, p.ext, out));
+  DO(out->count, apl_copy_at(out, i, y, index_offset(ctx, y, &p, subs, i)));
+  if (IS_INT(y->elem) && y->owner && y->owner->range_known) RANGE_SET(out, y->owner->lo, y->owner->hi);
+  return APL_OK;
+}
+
+/* Choose: each enclosed simple coordinate selects one element. This covers
+ * the coordinate vectors returned by Where on higher-rank arrays, not reach
+ * paths through nested elements. */
+static AplStatus choose_offset(AplCtx *ctx, const AplArray *y, const AplArray *coord,
+                               int64_t *off) {
+  CHECK_RANK(coord->rank <= 1, "RANK ERROR: coordinate must be a scalar or vector");
+  CHECK_LENGTH(coord->count == y->rank, "LENGTH ERROR: coordinate must address every axis");
+  CHECK_DOMAIN(coord->elem != APL_BOX && coord->elem != APL_CHAR,
+               "DOMAIN ERROR: expected a simple numeric coordinate");
+  *off = y->origin;
+  for (unsigned d = 0; d < y->rank; ++d) {
+    uint64_t k; TRY(index_coord(ctx, coord, d, y->extent[d], &k));
+    *off += (int64_t)k * y->stride[d];
+  }
+  return APL_OK;
+}
+
 AplStatus apl_op_index(AplCtx *ctx, const AplArray *y, const AplArray *idx, AplArray *out) {
-  CHECK_RANK(IS_VEC(y), "RANK ERROR: Y[I] prototype supports rank-1 target");
-  /* Prevalidate all indices before allocating to preserve exact error order. */
-  DO(idx->count, {
-    J k = 0; CHECK_DOMAIN(read_exact_int(idx, i, &k), "DOMAIN ERROR: index must be integer");
-    k -= (J)ctx->io;
-    CHECK(k >= 0 && (UJ)k < y->extent[0], APL_ERR_INDEX,
-          "INDEX ERROR: index %lld out of range [0..%llu)", (long long)k, (unsigned long long)y->extent[0]);
-  });
+  if (idx->elem == APL_BOX) {
+    TRY(apl_alloc(ctx, y->elem, idx->rank, idx->extent, out));
+    DO(idx->count, {
+      int64_t off = 0;
+      AplStatus st = choose_offset(ctx, y, &AT_BOX(idx, APL_OFF(idx, i)), &off);
+      if (st != APL_OK) { apl_release(out); return st; }
+      apl_copy_at(out, i, y, off);
+    });
+    if (IS_INT(y->elem) && y->owner && y->owner->range_known) RANGE_SET(out, y->owner->lo, y->owner->hi);
+    return APL_OK;
+  }
+  CHECK_RANK(IS_VEC(y), "RANK ERROR: one subscript required per axis");
+  CHECK_DOMAIN(idx->elem != APL_CHAR && idx->elem != APL_BOX, "DOMAIN ERROR: expected simple numeric subscript");
   TRY(apl_alloc(ctx, y->elem, idx->rank, idx->extent, out));
-  P(!out->count, APL_OK);
-  DO(idx->count, { J k = 0; (V)read_exact_int(idx, i, &k);
-                   apl_copy_at(out, i, y, y->origin + (k - (J)ctx->io) * y->stride[0]); });
-  if (y->owner && y->owner->range_known) RANGE_SET(out, y->owner->lo, y->owner->hi);
-  R APL_OK;
+  DO(idx->count, {
+    uint64_t k;
+    AplStatus st = index_coord(ctx, idx, i, y->extent[0], &k);
+    if (st != APL_OK) { apl_release(out); return st; }
+    apl_copy_at(out, i, y, y->origin + (int64_t)k * y->stride[0]);
+  });
+  if (IS_INT(y->elem) && y->owner && y->owner->range_known) RANGE_SET(out, y->owner->lo, y->owner->hi);
+  return APL_OK;
+}
+
+/* Replace one already-initialized element in a detached array. Managed
+ * slots are released before overwriting (including repeated indices). */
+static AplStatus index_write(AplCtx *ctx, AplArray *dst, uint64_t di,
+                             const AplArray *src, int64_t off) {
+  if (dst->elem == APL_BIG) { apl_big_release(PTR_BIG(dst)[di]); PTR_BIG(dst)[di] = NULL; }
+  else if (dst->elem == APL_BIGF) { apl_bigf_release(PTR_BIGF(dst)[di]); PTR_BIGF(dst)[di] = NULL; }
+  else if (dst->elem == APL_BOX) apl_release(&PTR_BOX(dst)[di]);
+  TRY(write_converted_elem(ctx, dst, di, src, off));
+  CHECK((dst->elem != APL_BIG || PTR_BIG(dst)[di]) &&
+        (dst->elem != APL_BIGF || PTR_BIGF(dst)[di]), APL_ERR_OOM, "WS FULL: number conversion");
+  return APL_OK;
+}
+
+AplStatus apl_index_replace(AplCtx *ctx, const AplArray *y, unsigned n,
+                            const AplArray *const *subs, const AplArray *rhs, AplArray *out) {
+  bool choose = n == 1 && subs[0] && subs[0]->elem == APL_BOX;
+  AplIndexPlan p = {0};
+  if (choose) {
+    const AplArray *idx = subs[0]; p.rank = idx->rank;
+    memcpy(p.ext, idx->extent, sizeof p.ext);
+    DO(idx->count, { int64_t off; TRY(choose_offset(ctx, y, &AT_BOX(idx, APL_OFF(idx, i)), &off)); });
+  } else {
+    TRY(index_plan(ctx, y, n, subs, &p));
+  }
+  bool scalar = rhs->rank == 0 || (rhs->rank == 1 && rhs->count == 1);
+  if (!scalar) {
+    CHECK_RANK(rhs->rank == p.rank, "RANK ERROR: replacement rank must match selection");
+    for (unsigned i = 0; i < p.rank; ++i)
+      CHECK_LENGTH(rhs->extent[i] == p.ext[i], "LENGTH ERROR: replacement shape must match selection");
+  }
+  uint64_t count = 1;
+  for (unsigned i = 0; i < p.rank; ++i) {
+    if (!p.ext[i]) { count = 0; break; }
+    CHECK(count <= UINT64_MAX / p.ext[i], APL_ERR_LIMIT, "WS FULL: indexed replacement too large");
+    count *= p.ext[i];
+  }
+  if (!count) { *out = *y; apl_retain(out); return APL_OK; }
+  uint8_t elem = catenate_elem(y->elem, rhs->elem);
+  TRY(apl_alloc(ctx, elem, y->rank, y->extent, out));
+  if (elem == APL_BIT) memset(out->owner->data, 0, apl_buf_bytes(elem, out->count));
+  DO(y->count, {
+    AplStatus st = index_write(ctx, out, i, y, APL_OFF(y, i));
+    if (st != APL_OK) { apl_release(out); return st; }
+  });
+  DO(count, {
+    int64_t off;
+    if (choose) {
+      const AplArray *idx = subs[0];
+      AplStatus st = choose_offset(ctx, out, &AT_BOX(idx, APL_OFF(idx, i)), &off);
+      if (st != APL_OK) { apl_release(out); return st; }
+    } else off = index_offset(ctx, out, &p, subs, i);
+    uint64_t di = (uint64_t)off / apl_elem_size(elem);
+    AplStatus st = index_write(ctx, out, di, rhs, scalar ? rhs->origin : APL_OFF(rhs, i));
+    if (st != APL_OK) { apl_release(out); return st; }
+  });
+  apl_update_i64_range(out);
+  return APL_OK;
 }
 
 AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,
@@ -1901,6 +2249,172 @@ static inline uint64_t apl_mix64(uint64_t x) {
   x *= UINT64_C(0x94D049BB133111EB);
   x ^= x >> 31;
   return x;
+}
+
+/* A mixed vector is stored as boxes even for its simple scalar items. Do
+ * not confuse representation with nesting when comparing an item from a
+ * heterogeneous vector to a simple scalar from a homogeneous vector. */
+static bool set_items_equal(const AplArray *a, int64_t oa, const AplArray *b, int64_t ob, double ct) {
+  if (a->elem == APL_BOX && b->elem == APL_BOX) {
+    const AplArray *u = &AT_BOX(a, oa), *v = &AT_BOX(b, ob);
+    if (!apl_is_same_shape(u, v)) return false;
+    if (!u->count) return (u->elem == APL_CHAR) == (v->elem == APL_CHAR);
+    for (uint64_t i = 0; i < u->count; ++i)
+      if (!set_items_equal(u, APL_OFF(u, i), v, APL_OFF(v,i), ct)) return false;
+    return true;
+  }
+  if ((a->elem == APL_BOX) != (b->elem == APL_BOX)) {
+    if (b->elem == APL_BOX) return set_items_equal(b, ob, a, oa, ct);
+    const AplArray *v = &AT_BOX(a, oa);
+    if (v->rank || !v->count || v->elem == APL_BOX) return false;
+    return set_items_equal(v, v->origin, b, ob, ct);
+  }
+  /* Match for set membership treats negative and positive zero alike. */
+  if (ct == 0.0 && (a->elem == APL_F64 || b->elem == APL_F64) &&
+      a->elem <= APL_F64 && b->elem <= APL_F64)
+    return apl_read_f64_at(a, oa) == apl_read_f64_at(b, ob);
+  return apl_elems_equal(a, oa, b, ob, ct);
+}
+
+/* Compare major cells without materializing either cell. Two nonempty
+ * arrays can be different signed-stride views of the same backing store. */
+static bool same_major(const AplArray *a, uint64_t row_a,
+                       const AplArray *b, uint64_t row_b, uint64_t items, double ct) {
+  for (uint64_t k = 0; k < items; ++k) {
+    int64_t oa = APL_OFF(a, row_a*items+k), ob = APL_OFF(b, row_b*items+k);
+    if (!set_items_equal(a, oa, b, ob, ct)) return false;
+  }
+  return true;
+}
+
+/* Stable classification of exact integer and character major cells. The
+ * hash only selects candidates, never decides equality. Keep indices in
+ * the table, not full row copies. General tolerant equality is not an
+ * equivalence relation, so it must compare *all* earlier rows instead. */
+static AplStatus unique_mask(AplCtx *ctx, const AplArray *y, AplArray *mask) {
+  uint64_t rows = y->rank ? y->extent[0] : 1;
+  TRY(apl_alloc(ctx, APL_BOOL, 1, &rows, mask));
+  if (!rows) return APL_OK;
+  uint8_t *dst = PTR_BOOL(mask);
+  uint64_t items = y->count/rows;
+  if (!items) {
+    memset(dst, 0, (size_t)rows); dst[0] = 1;
+  } else if (rows >= 16 && (IS_INT(y->elem) || y->elem == APL_CHAR)) {
+    size_t cap = 32;
+    /* A mask is already live; don't build a table that exceeds the ordinary
+     * per-array workspace budget, even for narrow/packed input. */
+    while (rows > cap/2) {
+      if (cap > SIZE_MAX / 2 / sizeof(uint64_t)) {
+        apl_release(mask); return apl_set_err(ctx, APL_ERR_LIMIT, "WS FULL: unique index too large");
+      }
+      cap *= 2;
+    }
+    if (cap > APL_ARRAY_FAST_BYTES/sizeof(uint64_t) &&
+        cap > apl_array_mem_limit_bytes()/sizeof(uint64_t)) {
+      apl_release(mask); return apl_set_err(ctx, APL_ERR_LIMIT, "WS FULL: unique index too large");
+    }
+    uint64_t *slots = calloc(cap, sizeof(*slots));
+    if (!slots) { apl_release(mask); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL: unique index"); }
+    for (uint64_t i = 0; i < rows; ++i) {
+      uint64_t hash = 0;
+      for (uint64_t k = 0; k < items; ++k)
+        hash = apl_mix64(hash ^ (uint64_t)apl_read_i64_at(y, APL_OFF(y,i*items+k)));
+      size_t pos = (size_t)hash & (cap-1);
+      while (slots[pos] && !same_major(y, i, y, slots[pos]-1, items, ctx->ct))
+        pos = (pos+1) & (cap-1);
+      dst[i] = !slots[pos];
+      if (dst[i]) slots[pos] = i+1;
+    }
+    free(slots);
+  } else {
+    for (uint64_t i = 0; i < rows; ++i) {
+      uint64_t j = 0;
+      while (j < i && !same_major(y, i, y, j, items, ctx->ct)) ++j;
+      dst[i] = j == i;
+    }
+  }
+  RANGE_BOOL(mask);
+  return APL_OK;
+}
+
+AplStatus apl_op_unique(AplCtx *ctx, const AplArray *y, bool mask_only, AplArray *out) {
+  if (mask_only) return unique_mask(ctx, y, out);
+  AplArray mask;
+  TRY(unique_mask(ctx, y, &mask));
+  AplStatus st = apl_op_compress(ctx, &mask, y, 0, out);
+  apl_release(&mask);
+  return st;
+}
+
+/* Dyalog vector set operations are stable filters, not mathematical sets:
+ * X∪Y keeps every item of X plus each item of Y that was absent from X
+ * (including repeated new items in Y). X∩Y and X~Y filter X in place-order. */
+AplStatus apl_op_set(AplCtx *ctx, uint8_t prim, const AplArray *x,
+                     const AplArray *y, AplArray *out) {
+  CHECK_RANK(x->rank <= 1 && (y->rank <= 1 || prim == APL_P_NOT),
+             "RANK ERROR: set operation expects scalar/vector arguments");
+  bool join = prim == APL_P_UNIQUE, exclude = prim != APL_P_INTERSECTION;
+  const AplArray *src = join ? y : x, *domain = join ? x : y;
+  AplArray mask;
+  /* The exact homogeneous fast path uses the established index-of table.
+   * For mixed boxed/simple data compare item descriptors instead; homogeneous
+   * storage choices must not change whether a scalar item is found. */
+  if ((IS_INT(src->elem) && IS_INT(domain->elem)) ||
+      (src->elem == APL_CHAR && domain->elem == APL_CHAR)) {
+    TRY(apl_op_member(ctx, src, domain, &mask));
+    if (exclude) for (uint64_t i = 0; i < src->count; ++i) PTR_BOOL(&mask)[i] ^= 1;
+  } else {
+    TRY(apl_alloc(ctx, APL_BOOL, 1, &src->count, &mask));
+    for (uint64_t i = 0; i < src->count; ++i) {
+      uint64_t j = 0;
+      int64_t ofs = APL_OFF(src, i);
+      while (j < domain->count && !set_items_equal(src, ofs, domain, APL_OFF(domain,j), ctx->ct)) ++j;
+      PTR_BOOL(&mask)[i] = (j < domain->count) != exclude;
+    }
+  }
+  AplArray kept;
+  AplStatus st = apl_op_compress(ctx, &mask, src, 0, &kept);
+  apl_release(&mask);
+  if (st != APL_OK) return st;
+  if (kept.elem == APL_BOX) {
+    st = apl_squeeze(ctx, &kept);
+    if (st != APL_OK) { apl_release(&kept); return st; }
+  }
+  if (!join || !x->count) { *out = kept; return APL_OK; }
+  if (!kept.count) st = apl_op_ravel(ctx, x, out);
+  else st = apl_op_catenate(ctx, x, &kept, out);
+  apl_release(&kept);
+  return st;
+}
+
+/* Extended Count In: for equal positive ranks, count occurrences of each
+ * left major cell among the right major cells. In the vector domain scalar
+ * arguments count as singleton vectors. Other mixed ranks involve upstream
+ * rank-extension rules; reject rather than silently flattening. */
+AplStatus apl_op_count_in(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out) {
+  CHECK_RANK(x->rank == y->rank || (x->rank <= 1 && y->rank <= 1),
+             "RANK ERROR: Count In supports equal ranks or scalars/vectors");
+  uint64_t nx = x->rank ? x->extent[0] : 1, ny = y->rank ? y->extent[0] : 1;
+  TRY(apl_alloc(ctx, APL_I64, 1, &nx, out));
+  if (!nx) return APL_OK;
+  uint64_t items = x->count/nx;
+  bool conform = true;
+  for (uint8_t d = 1; d < x->rank; ++d)
+    if (x->extent[d] != y->extent[d]) conform = false;
+  /* Match distinguishes empty character cells from empty numeric cells. */
+  if (!items && (x->elem == APL_CHAR) != (y->elem == APL_CHAR)) conform = false;
+  int64_t *dst = PTR_I64(out);
+  for (uint64_t i = 0; i < nx; ++i) {
+    int64_t n = 0;
+    if (conform) {
+      if (!items) n = (int64_t)ny;
+      else for (uint64_t j = 0; j < ny; ++j)
+        n += same_major(x, i, y, j, items, ctx->ct);
+    }
+    dst[i] = n;
+  }
+  RANGE_SET(out, 0, (int64_t)ny);
+  return APL_OK;
 }
 
 typedef struct {

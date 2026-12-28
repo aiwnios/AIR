@@ -26,6 +26,7 @@
 #include <assert.h>
 #include <math.h>
 #include <float.h>
+#include <fenv.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -309,8 +310,349 @@ static void test_f64_magnitude_cache(void) {
   apl_ctx_dispose(&ctx);
 }
 
+/* Check observable fold bits and the selected implementation in the same
+ * warm context; a cached native kernel is not an input certificate. */
+static void check_grid_result(AplCtx *ctx, const char *expr, double expected, bool vector) {
+  AplArray res; bool hv = false;
+  uint64_t before = ctx->stats.simd_runs;
+  assert(apl_eval_line(ctx, expr, &res, &hv) == APL_OK && hv && res.rank == 0);
+  assert(res.elem == APL_F64);
+  double got = apl_read_f64_at(&res, res.origin);
+  if (memcmp(&got, &expected, sizeof got) || (ctx->stats.simd_runs > before) != vector) {
+    fprintf(stderr, "grid %s got=%a expected=%a SIMD=%d expected=%d\n", expr, got,
+            expected, ctx->stats.simd_runs > before, vector);
+    exit(1);
+  }
+  apl_release(&res);
+}
+
+static bool test_has_trial_env(void) {
+#if defined(FE_INEXACT) && defined(FE_TONEAREST) && !defined(AIRPL_NO_TRIAL_FENV)
+  fenv_t original;
+  if (feholdexcept(&original) == 0) { assert(fesetenv(&original) == 0); return true; }
+#endif
+  return false;
+}
+
+static void test_exact_sum_grid(void) {
+  AplCtx ctx; apl_ctx_init(&ctx);
+  ctx.dyalog_vector_fold = true; ctx.force_jit = true; ctx.use_idioms = false;
+  uint64_t ext[] = {96};
+  AplArray a, b;
+  assert(apl_alloc(&ctx, APL_F64, 1, ext, &a) == APL_OK);
+  assert(apl_alloc(&ctx, APL_F64, 1, ext, &b) == APL_OK);
+  assert(apl_bind_array(&ctx, "V", &a) == APL_OK);
+  assert(apl_bind_array(&ctx, "W", &b) == APL_OK);
+  double dot=0, sum=0;
+  for (int i=0; i<96; ++i) {
+    PTR_F64(&a)[i] = i-31.75; PTR_F64(&b)[i] = 0.125*(i+1);
+    sum+=PTR_F64(&a)[i]; dot+=PTR_F64(&a)[i]*PTR_F64(&b)[i];
+  }
+  check_grid_result(&ctx, "+/V", sum, true);
+  check_grid_result(&ctx, "+/V×W", dot, true);
+  check_grid_result(&ctx, "+/V+W", sum+0.125*96*97/2, true);
+  assert(a.owner->flags & APL_FL_GRID);
+  AplArray view=a; view.origin+=8*16; view.extent[0]=view.count=32;
+  assert(apl_bind_array(&ctx,"Slice",&view)==APL_OK);
+  check_grid_result(&ctx,"+/Slice",32*(-31.75+16+15.5),true);
+
+  /* Full, previously cacheable owner now holds values that cannot be
+   * reassociated. All writes below use the ordinary checked element copy. */
+  const double trials[][3] = {{1e100,-1e100,1}, {0x1p52,1,-0x1p52}, {0x1p52,1,1},
+                              {DBL_MAX*0.5,-DBL_MAX*0.5,0},
+                              {-0.0,-0.0,-0.0},
+                              {DBL_TRUE_MIN,DBL_TRUE_MIN,DBL_TRUE_MIN}};
+  for (size_t t=0; t<sizeof trials / sizeof trials[0]; ++t) {
+    double expected=trials[t][0];
+    for (unsigned i=0; i<96; ++i) {
+      AplArray v; assert(apl_scalar_f64(&ctx,trials[t][i%3],&v)==APL_OK);
+      apl_copy_at(&a,i,&v,v.origin); apl_release(&v);
+      if (i) expected+=trials[t][i%3];
+    }
+    assert(!(a.owner->flags & APL_FL_GRID));
+    check_grid_result(&ctx,"+/V",expected,false);
+  }
+  /* A large conservative difference bound makes its squared sum exceed
+   * the static cap, but the actual nonnegative reduction stays below it. */
+  for (unsigned i=0; i<96; ++i) {
+    AplArray x, y; double value = 1048576 + 0.25*i;
+    assert(apl_scalar_f64(&ctx,value,&x)==APL_OK);
+    assert(apl_scalar_f64(&ctx,value-0.125,&y)==APL_OK);
+    apl_copy_at(&a,i,&x,x.origin); apl_copy_at(&b,i,&y,y.origin);
+    apl_release(&x); apl_release(&y);
+  }
+  check_grid_result(&ctx,"+/(V-W)×(V-W)",1.5,test_has_trial_env());
+  /* Individually admissible normal grids must not authenticate a mapped
+   * subnormal; products by zero with negative inputs can generate -0. */
+  for (unsigned t=0; t<2; ++t) {
+    AplArray x,y;
+    assert(apl_scalar_f64(&ctx,t ? -1.0 : 0x1p-600,&x)==APL_OK);
+    assert(apl_scalar_f64(&ctx,t ? 0.0 : 0x1p-423,&y)==APL_OK);
+    for (unsigned i=0; i<96; ++i) { apl_copy_at(&a,i,&x,x.origin); apl_copy_at(&b,i,&y,y.origin); }
+    apl_release(&x); apl_release(&y);
+    check_grid_result(&ctx,"+/V×W",t ? -0.0 : 96.0*0x1p-1023,false);
+  }
+  /* Fresh ownership (both allocation paths) clears the grid, even if the
+   * payload allocation is reused at the same address. */
+  apl_release(&a); apl_release(&b);
+  AplArray block, reused; assert(apl_alloc(&ctx,APL_F64,1,ext,&block)==APL_OK);
+  block.owner->flags |= APL_FL_GRID; block.owner->f64_grid = 42;
+  AplBuf *old = block.owner;
+  assert(apl_alloc_reuse(&ctx,APL_F64,1,ext,&block,&reused)==APL_OK && reused.owner==old);
+  assert(!(reused.owner->flags & APL_FL_GRID));
+  reused.owner->flags |= APL_FL_GRID; apl_release(&reused);
+  assert(apl_alloc(&ctx,APL_F64,1,ext,&block)==APL_OK);
+  assert(!(block.owner->flags & APL_FL_GRID)); apl_release(&block);
+  apl_ctx_dispose(&ctx);
+}
+
+/* A tentative lane sum can round even when the final ordered path is exact.
+ * Space the four terms so AVX512, AVX2 and SSE2 SIMD all combine (H+1)+H in
+ * one lane, while the ordered prefix first cancels the opposite low bits. */
+static void test_trial_fenv(void) {
+#if defined(FE_INEXACT) && defined(FE_DIVBYZERO) && defined(FE_TONEAREST)
+  fenv_t original;
+  if (feholdexcept(&original) != 0) return;
+  assert(fesetround(FE_TONEAREST) == 0);
+  AplCtx ctx; apl_ctx_init(&ctx);
+  ctx.dyalog_vector_fold = true; ctx.force_jit = true;
+  ctx.use_idioms = ctx.use_tiered_jit = false;
+  uint64_t n=128; AplArray a;
+  assert(apl_alloc(&ctx,APL_F64,1,&n,&a)==APL_OK);
+  double *v=PTR_F64(&a), h=0x1p52;
+  memset(v,0,(size_t)n*sizeof *v);
+  v[0]=h+1; v[1]=h-1; v[32]=h; v[33]=h;
+  assert(apl_bind_array(&ctx,"V",&a)==APL_OK);
+  check_grid_result(&ctx,"+/V",4*h,false); /* warm both kernel paths */
+  assert(feclearexcept(FE_ALL_EXCEPT)==0);
+  assert(feraiseexcept(FE_DIVBYZERO)==0);
+  check_grid_result(&ctx,"+/V",4*h,false);
+  assert((fetestexcept(FE_INEXACT | FE_DIVBYZERO)) == FE_DIVBYZERO);
+#if defined(__GLIBC__) && (defined(__x86_64__) || defined(__i386__))
+  /* GNU libc additionally lets us test the trap-control restoration itself.
+   * This section uses only a warmed path with an exactly representable result. */
+  extern int feenableexcept(int), fedisableexcept(int), fegetexcept(void);
+  if (feenableexcept(FE_INEXACT) != -1) {
+    check_grid_result(&ctx,"+/V",4*h,false);
+    assert(fegetexcept() & FE_INEXACT);
+    assert(fedisableexcept(FE_INEXACT) != -1);
+  }
+#endif
+  /* Genuine inexact from the ordered replay must remain observable. */
+  AplArray x; assert(apl_scalar_f64(&ctx,2.0,&x)==APL_OK);
+  apl_copy_at(&a,1,&x,x.origin); apl_release(&x);
+  volatile double acc=v[0]; for (unsigned i=1;i<n;i++) acc+=v[i];
+  assert(feclearexcept(FE_ALL_EXCEPT)==0);
+  check_grid_result(&ctx,"+/V",acc,false);
+  assert(fetestexcept(FE_INEXACT) != 0);
+  apl_release(&a); apl_ctx_dispose(&ctx);
+  assert(fesetenv(&original)==0);
+#endif
+}
+
+/* Keep the same topology prefix and node count but change the last unary
+ * primitive. The old 96-byte serializer silently omitted this node. */
+static void test_complete_dag_key(void) {
+  AplCtx ref, jit;
+  apl_ctx_init(&ref); apl_ctx_init(&jit);
+  ref.use_jit = ref.use_idioms = jit.use_idioms = false;
+  jit.force_jit = true;
+  must_exec(&ref, "V←⍳256"); must_exec(&jit, "V←⍳256");
+  char expr[128];
+  size_t n = 0;
+  expr[n++] = '+'; expr[n++] = '(';
+  for (int i = 0; i < 22; i++) { expr[n++] = '-'; expr[n++] = '('; }
+  expr[n++] = 'V';
+  for (int i = 0; i < 23; i++) expr[n++] = ')';
+  expr[n] = 0;
+  diff_check(&ref, &jit, expr, true);
+  expr[0] = '-';
+  diff_check(&ref, &jit, expr, true);
+  uint64_t compiled = jit.stats.jit_compiles, hits = jit.stats.jit_cache_hits;
+  expr[0] = '+';
+  diff_check(&ref, &jit, expr, true);
+  assert(compiled == 2 && jit.stats.jit_compiles == compiled);
+  assert(jit.stats.jit_cache_hits == hits + 1);
+  apl_ctx_dispose(&jit); apl_ctx_dispose(&ref);
+}
+
+/* Exercise the public APL evaluator but compare raw binary64 bytes, not its
+ * decimal display or tolerant match. Include signed zero, reverse views and
+ * lengths on both sides of the ordered native kernel's unroll boundaries. */
+static void test_default_vector_order(void) {
+  AplCtx ref, jit;
+  apl_ctx_init(&ref); apl_ctx_init(&jit);
+  ref.use_jit = ref.use_idioms = jit.use_idioms = false;
+  jit.force_jit = true;
+  uint32_t seed = 62521;
+  for (int op = 0; op < 2; ++op) {
+    for (unsigned trial = 0; trial < 80; ++trial) {
+      uint64_t n = trial < 16 ? trial + 1 : 197;
+      AplArray v;
+      assert(apl_alloc(&ref, APL_F64, 1, &n, &v) == APL_OK);
+      double *p = PTR_F64(&v);
+      for (uint64_t i = 0; i < n; ++i) {
+        seed = 1664525u * seed + 1013904223u;
+        if (trial % 9 == 0) p[i] = -0.0;
+        else if (op) p[i] = ((seed >> 31) ? -1.0 : 1.0) * (1.0 + ldexp((double)(seed % 4096), -28));
+        else p[i] = ldexp((double)(int32_t)seed, (int)((seed >> 15) % 121u) - 60);
+      }
+      assert(apl_bind_array(&ref, "V", &v) == APL_OK);
+      assert(apl_bind_array(&jit, "V", &v) == APL_OK);
+      for (int rev = 0; rev < 2; ++rev) {
+        const char *expr = op ? (rev ? "×/⌽V" : "×/V") : (rev ? "+/⌽V" : "+/V");
+        volatile double acc = p[rev ? n-1 : 0];
+        for (uint64_t i = 1; i < n; ++i) {
+          double item = p[rev ? n-1-i : i];
+          acc = op ? acc * item : acc + item;
+        }
+        double expected = acc;
+        AplCtx *cs[] = {&ref, &jit};
+        for (unsigned c = 0; c < 2; ++c) {
+          bool has = false; AplArray got;
+          assert(apl_eval_line(cs[c], expr, &got, &has) == APL_OK && has);
+          assert(got.rank == 0 && got.elem == APL_F64);
+          double x = apl_read_f64_at(&got, got.origin);
+          if (memcmp(&x, &expected, sizeof x) != 0) {
+            fprintf(stderr, "unexpected ordered fold: %s n=%llu got=%a want=%a\n",
+                    expr, (unsigned long long)n, x, expected); abort();
+          }
+          apl_release(&got);
+        }
+      }
+      if (!op) {
+        AplArray w;
+        assert(apl_alloc(&ref, APL_F64, 1, &n, &w) == APL_OK);
+        double *q = PTR_F64(&w);
+        for (uint64_t i = 0; i < n; ++i) {
+          seed = 1664525u * seed + 1013904223u;
+          q[i] = 0.75 + ldexp((double)(int32_t)seed, -38);
+        }
+        assert(apl_bind_array(&ref, "W", &w) == APL_OK);
+        assert(apl_bind_array(&jit, "W", &w) == APL_OK);
+        volatile double acc = p[0] * q[0];
+        for (uint64_t i = 1; i < n; ++i) {
+          volatile double term = p[i] * q[i]; /* materialized map rounds before fold */
+          acc += term;
+        }
+        double expected = acc;
+        AplCtx *cs[] = {&ref, &jit};
+        for (unsigned c = 0; c < 2; ++c) {
+          bool has = false; AplArray got;
+          assert(apl_eval_line(cs[c], "+/V×W", &got, &has) == APL_OK && has);
+          assert(got.rank == 0 && got.elem == APL_F64);
+          double x = apl_read_f64_at(&got, got.origin);
+          assert(memcmp(&x, &expected, sizeof x) == 0);
+          apl_release(&got);
+        }
+        apl_release(&w);
+      }
+      apl_release(&v);
+    }
+  }
+  apl_ctx_dispose(&jit); apl_ctx_dispose(&ref);
+}
+
+/* Bitwise oracle, not the CLI's decimal display or tolerant comparison.
+ * Warm kernels across lengths, signed zeros, non-associative cancellation,
+ * view fallbacks, rebindings, nontrivial pointwise DAGs and full OLS. */
+static void test_paired_folds(void) {
+  AplCtx ref, jit; apl_ctx_init(&ref); apl_ctx_init(&jit);
+  ref.use_jit=ref.use_idioms=jit.use_idioms=jit.use_tiered_jit=false;
+  jit.force_jit=true;
+  const char *defs[]={
+    "Mean2←{s←(+/⍺)÷≢⍺ ⋄ t←(+⌿⍵)÷≢⍵ ⋄ s-t}",
+    "Plain2←{s←+/⍵ ⋄ t←+/⍺ ⋄ s+t}",
+    "Reassigned←{t←⍺ ⋄ t←+/⍵ ⋄ u←+/⍺ ⋄ t-u}",
+    "Dependent←{q←+/⍺ ⋄ r←+/q+⍵ ⋄ q-r}",
+    "Lazy←{d←⍺-1.25 ⋄ e←⍵+0.125 ⋄ (+/d×e)-+/e×e}",
+    "Fit←{mx←(+/⍺)÷≢⍺ ⋄ my←(+/⍵)÷≢⍵ ⋄ dx←⍺-mx ⋄ dy←⍵-my ⋄ "
+    "s←(+/dx×dy)÷+/dx×dx ⋄ c←my-s×mx ⋄ e←⍵-c+s×⍺ ⋄ 1-(+/e×e)÷+/dy×dy}"
+  };
+  for (unsigned i=0;i<sizeof defs/sizeof *defs;++i) {
+    must_exec(&ref,defs[i]); must_exec(&jit,defs[i]);
+  }
+  const char *exprs[]={"(+/V)-+/W","(+/V×W)-+/V×V","(+/W×W)-+/W×V",
+    "(+/V)-+/V","(+/⌽V)-+/W","(+/V)-+/0.125","V Mean2 W","V Plain2 W",
+    "V Reassigned W","V Dependent W","V Lazy W","V Fit W"};
+  uint32_t seed=78237;
+  for(unsigned t=0;t<40;++t) {
+    uint64_t n=t<4?254+t:257+t%9;
+    AplArray v,w;
+    assert(apl_alloc(&ref,APL_F64,1,&n,&v)==APL_OK);
+    assert(apl_alloc(&ref,APL_F64,1,&n,&w)==APL_OK);
+    for(unsigned j=0;j<n;++j) {
+      seed=1664525u*seed+1013904223u;
+      PTR_F64(&v)[j]=t%5==1?(j%3==0?1e20:j%3==1?-1e20:1.):t%5==2?-0.0:
+          ldexp((double)(int32_t)seed,(int)(seed>>27)-43);
+      seed=1664525u*seed+1013904223u;
+      PTR_F64(&w)[j]=t%5==2?-0.0:0.125+ldexp((double)(int32_t)seed,-35);
+    }
+    for(unsigned k=0;k<2;++k) {
+      AplCtx *c=k?&jit:&ref;
+      assert(apl_bind_array(c,"V",&v)==APL_OK && apl_bind_array(c,"W",&w)==APL_OK);
+    }
+    for(unsigned i=0;i<sizeof exprs/sizeof *exprs;++i) {
+      double z[2];
+      for(unsigned k=0;k<2;++k) {
+        AplArray a; bool hv=false; AplCtx *c=k?&jit:&ref;
+        assert(apl_eval_line(c,exprs[i],&a,&hv)==APL_OK && hv && !a.rank && a.elem==APL_F64);
+        z[k]=apl_read_f64_at(&a,a.origin); apl_release(&a);
+      }
+      if(memcmp(z,z+1,sizeof *z)) {
+        fprintf(stderr,"paired fold bits differ: %s index=%u %a != %a\n",exprs[i],t,z[0],z[1]);abort();
+      }
+    }
+    apl_release(&v); apl_release(&w);
+  }
+#if defined(FE_TONEAREST) && defined(FE_INEXACT) && defined(FE_DIVBYZERO)
+  fenv_t saved;
+  if(feholdexcept(&saved)==0) {
+    const char *expr="(+/V×W)-+/W×W";
+    must_exec(&jit,expr); int fl[2]; double vals[2];
+    for(unsigned k=0;k<2;++k) {
+      AplArray a; bool hv;
+      assert(feclearexcept(FE_ALL_EXCEPT)==0 && feraiseexcept(FE_DIVBYZERO)==0);
+      assert(apl_eval_line(k?&jit:&ref,expr,&a,&hv)==APL_OK && hv);
+      fl[k]=fetestexcept(FE_ALL_EXCEPT); vals[k]=apl_read_f64_at(&a,a.origin);
+      apl_release(&a);
+    }
+    assert(fl[0]==fl[1] && (fl[1]&FE_DIVBYZERO) && (fl[1]&FE_INEXACT));
+    assert(!memcmp(vals,vals+1,sizeof *vals));
+    AplAst ast={0}; AplExprId root=0; double checked[2];
+    assert(apl_parse(&jit,expr,&ast,&root)==APL_OK);
+    const AplNode *node=&ast.nodes[root];
+#if defined(__x86_64__) && !defined(_MSC_VER)
+    assert(apl_jit_pair_sums(&jit,&ast,node->c,node->a,checked));
+#endif
+#ifdef FE_DOWNWARD
+    if(fesetround(FE_DOWNWARD)==0) {
+      assert(!apl_jit_pair_sums(&jit,&ast,node->c,node->a,checked));
+      assert(fegetround()==FE_DOWNWARD); assert(fesetround(FE_TONEAREST)==0);
+    }
+#endif
+#if defined(__GLIBC__) && defined(__x86_64__)
+    extern int feenableexcept(int), fedisableexcept(int), fegetexcept(void);
+    assert(feclearexcept(FE_ALL_EXCEPT)==0);
+    if(feenableexcept(FE_INEXACT)!=-1) {
+      assert(!apl_jit_pair_sums(&jit,&ast,node->c,node->a,checked));
+      assert(fegetexcept()&FE_INEXACT); assert(fedisableexcept(FE_INEXACT)!=-1);
+    }
+#endif
+    apl_ast_dispose(&ast);
+    assert(fesetenv(&saved)==0);
+  }
+#endif
+  apl_ctx_dispose(&jit); apl_ctx_dispose(&ref);
+}
+
 int main(int argc, char **argv) {
   test_f64_magnitude_cache();
+  test_exact_sum_grid();
+  test_trial_fenv();
+  test_paired_folds();
+  test_complete_dag_key();
+  test_default_vector_order();
   AplCtx ref, jit;
   apl_ctx_init(&ref);
   apl_ctx_init(&jit);
@@ -420,10 +762,12 @@ int main(int argc, char **argv) {
   /* Verify strict-fp opt-in preserves exact IEEE-754 right-fold cancellation! */
   must_exec(&ref, "Canc2 <- ¯1e16 1e16 1.0");
   must_exec(&jit, "Canc2 <- ¯1e16 1e16 1.0");
-  jit.strict_fp_fold = true;
+  assert_scalar_f64(&ref, "+/ Canc2", 1.0, 0.0);
+  assert_scalar_f64(&jit, "+/ Canc2", 1.0, 0.0);
+  ref.strict_fp_fold = jit.strict_fp_fold = true;
   diff_check(&ref, &jit, "+/ Canc2", true);
   assert_scalar_f64(&jit, "+/ Canc2", 0.0, 0.0);
-  jit.strict_fp_fold = false;
+  ref.strict_fp_fold = jit.strict_fp_fold = false;
 
   /* Verify default-on guarded V128 division (`A ÷ B`, `0÷0=1`, `x÷0` DOMAIN ERROR)
    * and `X ⋆ 2` -> `X × X` V128 strength reduction! */

@@ -104,7 +104,10 @@ typedef struct AplBuf {
   AplCtx *pool_ctx;    /* owning context pool (NULL if detached/unpooled) */
   size_t cap_bytes;
   uint64_t nelems;     /* initialized elements (used by BIG/BIGF/BOX release) */
-  int64_t lo;
+  union {
+    int64_t lo;       /* integer range lower bound */
+    uint64_t f64_grid; /* cached normalized grid, meaningful only with APL_FL_GRID */
+  };
   union {
     int64_t hi; /* only meaningful for integer range_known */
     /* Only valid for F64 with APL_FL_F64_BOUND and !range_known.
@@ -150,6 +153,9 @@ typedef enum {
   APL_N_DYAD,       /* x fn y */
   APL_N_INDEX,      /* y[i] (vector / scalar indexing) */
   APL_N_STRAND,     /* general nested strand `(1 2) (3 4 5)` -> APL_BOX vector */
+  APL_N_INDEX_AXES, /* X[s1;s2;...] with a linked list of axis selectors in b */
+  APL_N_SUBSCRIPT,  /* a: optional selector (zero means full axis); b: next */
+  APL_N_INDEX_SET,  /* a: index expression on a named array; b: RHS */
 } AplNodeKind;
 
 typedef enum {
@@ -195,6 +201,12 @@ typedef enum {
   APL_P_GRADE_DOWN, /* ⍒ gradedown grade down (descending permutation) */
   APL_P_COMPRESS,   /* / (dyadic with array left operand: replicate/compress) */
   APL_P_COMPRESS1,  /* ⌿ (dyadic first-axis replicate/compress) */
+  APL_P_FOREIGN_CALL,   /* AIRPL-specific explicit ⎕FCALL binding */
+  APL_P_WHERE,      /* ⍸ Where */
+  APL_P_UNIQUE,     /* ∪ Unique */
+  APL_P_NUB_COUNT,  /* ⍧ Extended Nub Sieve / Count In */
+  APL_P_INTERSECTION, /* ∩ Intersection */
+  APL_P_NAME_CLASS, APL_P_NAME_LIST,
 } AplPrim;
 
 typedef enum {
@@ -209,6 +221,8 @@ typedef enum {
   APL_OP_OUTER,     /* ∘.g / o.g */
   APL_OP_RANK,      /* f⍤r / f rank r */
   APL_OP_BESIDE,    /* f∘g / A∘f / f∘B */
+  APL_OP_OVER,      /* f⍥g, preprocess both arguments with g */
+  APL_OP_BEHIND,    /* f⍛g, preprocess the left argument with f */
 } AplMod;
 
 /* MDH per-axis combine laws governing whether an axis may be tiled, vectorized,
@@ -255,7 +269,9 @@ typedef struct {
 typedef struct {
   uint64_t key_hash;
   uint32_t key_len;
-  uint8_t key_bytes[96]; /* canonical structural key (never includes extents) */
+  /* Common keys stay inline. Only unusually large fused DAGs own a suffix-
+   * inclusive heap key; key_len selects the active member. */
+  union { uint8_t key_bytes[96]; uint8_t *long_key; };
   void *code_rx;
   size_t code_size;
   AirTierEntry *tier_entry; /* non-NULL when compiled through AIR's T0/T1/T2 JIT */
@@ -363,7 +379,8 @@ typedef struct AplCtx {
   double ct;             /* ⎕CT comparison tolerance: 1e-14 (Dyalog default), 0 = exact */
   uint32_t bigf_prec;    /* BigFloat mantissa precision in bits (default 256) */
   bool fast_math;        /* opt-in wrapping I64 & skip post-kernel finiteness checks */
-  bool strict_fp_fold;   /* opt-in strict scalar right-fold FP reductions (default: false = Dyalog SIMD) */
+  bool dyalog_vector_fold; /* default left order for primitive +/ and ×/ on simple numeric vectors */
+  bool strict_fp_fold;   /* opt-in legacy scalar right-fold FP reductions */
   bool auto_bignum;      /* auto-promote overflowing I64->BIG and F64->BIGF (default: true) */
   bool dyalog_promote;   /* fallback: promote I64 overflow to F64 when auto_bignum=false */
   bool use_jit;          /* enable AIR JIT fusion (1 default, 0 for ref oracle) */
@@ -374,11 +391,18 @@ typedef struct AplCtx {
   bool use_idioms;       /* enable APLcart/Dyalog idiom rewrites (1 default) */
   bool force_jit;        /* bypass tiny-array threshold (for differential tests) */
   bool quad_printed;     /* true iff top-level `⎕←` already printed the statement result */
+  bool shy_result;       /* suppress implicit echo of a bare indexed assignment */
   uint64_t jit_min_elems;/* threshold above which JIT compiles (default 64) */
 
   AplStats stats;
   char err[256];
+  struct AplForeignBinding *foreign; /* startup-authorized handle list, NULL by default */
 } AplCtx;
+
+/* Direct C callers may set older fast_math/strict_fp_fold fields independently. */
+static inline bool apl_ordered_vector_fold(const AplCtx *ctx) {
+  return ctx->dyalog_vector_fold && !ctx->strict_fp_fold && !ctx->fast_math;
+}
 
 /* Context lifecycle */
 void apl_ctx_init(AplCtx *ctx);
@@ -477,6 +501,9 @@ void apl_copy_at(AplArray *dst, UJ di, const AplArray *src, J soff);
 bool apl_f64_magnitude_exp(const AplArray *a, bool scan, int *out);
 void apl_f64_set_bound(const AplArray *a, int exp);
 
+AplStatus apl_name_class(AplCtx *ctx, const AplArray *y, AplArray *out);
+AplStatus apl_name_list(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out);
+
 /* Workspace bindings (array.c) */
 uint32_t apl_hash_name(const char *s);
 AplBinding *apl_lookup_var(const AplCtx *ctx, const char *name, uint32_t hash);
@@ -486,6 +513,10 @@ AplStatus apl_bind_func(AplCtx *ctx, const char *name, const AplAst *src,
 
 /* Structural array operations (array.c) */
 AplStatus apl_op_iota(AplCtx *ctx, const AplArray *y, AplArray *out);
+AplStatus apl_op_set(AplCtx *ctx, uint8_t prim, const AplArray *x, const AplArray *y, AplArray *out);
+AplStatus apl_op_unique(AplCtx *ctx, const AplArray *y, bool mask_only, AplArray *out);
+AplStatus apl_op_count_in(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out);
+AplStatus apl_op_where(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_shape(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_reshape(AplCtx *ctx, const AplArray *x, const AplArray *y,
                          AplArray *out);
@@ -498,6 +529,7 @@ AplStatus apl_op_catenate_first(AplCtx *ctx, const AplArray *x, const AplArray *
 AplStatus apl_op_enlist(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_member(AplCtx *ctx, const AplArray *x, const AplArray *y,
                         AplArray *out);
+AplStatus apl_op_transpose_axes(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out);
 AplStatus apl_op_transpose(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_reverse(AplCtx *ctx, const AplArray *y, int axis, AplArray *out);
 AplStatus apl_op_rotate(AplCtx *ctx, const AplArray *x, const AplArray *y,
@@ -511,6 +543,10 @@ AplStatus apl_op_first(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_enclose(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_index(AplCtx *ctx, const AplArray *y, const AplArray *idx,
                        AplArray *out);
+AplStatus apl_op_index_axes(AplCtx *ctx, const AplArray *y, unsigned n,
+                            const AplArray *const *selectors, AplArray *out);
+AplStatus apl_index_replace(AplCtx *ctx, const AplArray *y, unsigned n,
+                            const AplArray *const *subs, const AplArray *rhs, AplArray *updated);
 AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,
                           int axis, AplArray *out);
 AplStatus apl_op_grade(AplCtx *ctx, const AplArray *y, bool descending,
@@ -536,6 +572,8 @@ AplStatus apl_eval_line(AplCtx *ctx, const char *src, AplArray *out,
 bool apl_probe_safe(AplCtx *ctx, const AplAst *ast, AplExprId id);
 
 /* Fused AIR JIT compiler & dispatcher (air_jit.c) */
+bool apl_jit_pair_sums(AplCtx *ctx, const AplAst *ast, AplExprId right,
+                       AplExprId left, double result[2]);
 AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
                            AplArray *out, bool *handled);
 bool apl_jit_run_starts(AplCtx *ctx, const AplArray *x, AplArray *out,

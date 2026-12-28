@@ -6,6 +6,7 @@
  *     complex/rare operators (e.g. non-associative right-fold scans, general
  *     rank/inner-product fallbacks, overflow replay). */
 #include "apl.h"
+#include "foreign.h"
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
@@ -18,6 +19,11 @@ static AplStatus apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
 
 static bool is_scalar_prim(uint8_t prim) {
   return prim >= APL_P_ADD && prim <= APL_P_NOT;
+}
+
+/* Monadic ≠ classifies major cells; dyadic ≠ remains scalar inequality. */
+static bool is_scalar_monad(uint8_t prim) {
+  return is_scalar_prim(prim) && prim != APL_P_NE;
 }
 
 static bool is_cmp_prim(uint8_t prim) {
@@ -1296,6 +1302,20 @@ static AplStatus eval_each_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
   return st;
 }
 
+/* A renamed primitive remains the same operation. Resolve only bare names,
+ * never a dfn or train: e.g. (+∘⊢)/ is not the primitive +/ special case. */
+static uint8_t reduction_primitive(AplCtx *ctx, const AplAst *ast, AplExprId id) {
+  for (unsigned depth = 0; depth < 32 && id && id < ast->len; ++depth) {
+    const AplNode *n = &ast->nodes[id];
+    if (n->kind == APL_N_PRIM) return n->prim;
+    if (n->kind != APL_N_VAR) break;
+    AplBinding *b = apl_lookup_var(ctx, n->name, n->name_hash);
+    if (!b || !b->is_func) break;
+    ast = &b->fn_ast; id = b->fn_root;
+  }
+  return APL_P_NONE;
+}
+
 static AplStatus eval_reduce(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
                              const AplArray *y, int axis, AplArray *out) {
   if (y->rank == 0) return apl_clone_contiguous(ctx, y, out);
@@ -1306,7 +1326,7 @@ static AplStatus eval_reduce(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
   for (int d = 0, w = 0; d < (int)y->rank; ++d)
     if (d != ax) oext[w++] = y->extent[d];
 
-  uint8_t prim = (ast->nodes[fn_id].kind == APL_N_PRIM) ? ast->nodes[fn_id].prim : APL_P_NONE;
+  uint8_t prim = reduction_primitive(ctx, ast, fn_id);
 
   /* Fast typed scalar-primitive reduction path (preserves exact right-fold). */
   if (rlen == 0) {
@@ -1424,25 +1444,40 @@ static AplStatus eval_reduce(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     return st;
   }
 
-  /* General exact right-fold over each cell slice along `ax`. */
+  /* Dyalog specifies a left fold for primitive sums/products of simple
+   * vectors. All other cases here retain the existing right fold. */
+  bool left = apl_ordered_vector_fold(ctx) && y->rank == 1 &&
+              y->elem != APL_BOX && y->elem != APL_CHAR &&
+              (prim == APL_P_ADD || prim == APL_P_MUL);
+  /* A held, contiguous F64 vector needs no per-element array allocation or
+   * scalar dispatch. Seed with the first value (including -0.0). If overflow
+   * produced a nonfinite, replay via the usual promotion/error rules. */
+  if (left && y->elem == APL_F64 && y->contiguous) {
+    const double *v = (const double *)(y->owner->data + y->origin);
+    double acc = v[0];
+    if (prim == APL_P_ADD) { for (uint64_t i = 1; i < rlen; ++i) acc += v[i]; }
+    else                   { for (uint64_t i = 1; i < rlen; ++i) acc *= v[i]; }
+    if (isfinite(acc)) return apl_scalar_f64(ctx, acc, out);
+  }
   AplArray *cell_res = (AplArray *)calloc((size_t)ncells, sizeof(AplArray));
   if (!cell_res) return apl_set_err(ctx, APL_ERR_OOM, "WS FULL");
   for (uint64_t o = 0; o < outer; ++o) {
     for (uint64_t j = 0; j < inner; ++j) {
       uint64_t ci = o * inner + j;
-      uint64_t last_lin = (o * rlen + (rlen - 1)) * inner + j;
+      uint64_t seed = (o * rlen + (left ? 0 : rlen - 1)) * inner + j;
       AplArray acc;
-      AplStatus st = read_scalar_elem(ctx, y, (int64_t)apl_linear_to_offset(y, last_lin), &acc);
+      AplStatus st = read_scalar_elem(ctx, y, (int64_t)apl_linear_to_offset(y, seed), &acc);
       if (st != APL_OK) {
         for (uint64_t k = 0; k < ci; ++k) apl_release(&cell_res[k]);
         free(cell_res);
         return st;
       }
-      for (uint64_t r = rlen - 1; r-- > 0;) {
+      for (uint64_t k = 1; k < rlen; ++k) {
+        uint64_t r = left ? k : rlen - 1 - k;
         uint64_t lin = (o * rlen + r) * inner + j;
-        AplArray lhs, next;
+        AplArray lhs = {0}, next;
         st = read_scalar_elem(ctx, y, (int64_t)apl_linear_to_offset(y, lin), &lhs);
-        if (st == APL_OK) st = apply_dyad(ctx, ast, fn_id, &lhs, &acc, &next);
+        if (st == APL_OK) st = apply_dyad(ctx, ast, fn_id, left ? &acc : &lhs, left ? &lhs : &acc, &next);
         apl_release(&lhs);
         apl_release(&acc);
         if (st != APL_OK) {
@@ -1843,8 +1878,11 @@ static bool probe_safe_d(AplCtx *ctx, const AplAst *ast, AplExprId id,
   if (!id || id >= ast->len || depth > 64) return false;
   const AplNode *n = &ast->nodes[id];
   switch (n->kind) {
-  case APL_N_LITERAL: case APL_N_PRIM:
+  case APL_N_LITERAL:
     return true;
+  case APL_N_PRIM:
+    /* Native calls may have effects; speculative replay would execute them twice. */
+    return n->prim != APL_P_FOREIGN_CALL && n->prim != APL_P_NAME_CLASS && n->prim != APL_P_NAME_LIST;
   case APL_N_DFN_ARG:
     return n->flags < 2;
   case APL_N_VAR: {
@@ -2036,6 +2074,53 @@ static bool dfn_flatten_seq(const AplAst *ast, AplExprId id,
   return true;
 }
 
+/* Only fresh local bindings over immutable frame arguments. No dependency
+ * on the other binding, even through a deferred local, is possible here. */
+static AplExprId dfn_arg_sum(const AplDfnFrame *fr, const AplAst *ast,
+                             const AplNode *as, uint64_t *divisor) {
+  if (as->kind != APL_N_ASSIGN || as->flags || !strncmp(as->name,"⎕",3)) return 0;
+  for (unsigned i=0;i<fr->nlocals;++i)
+    if (!strcmp(fr->locals[i].name,as->name)) return 0;
+  AplExprId sum=as->a, tally_arg=0;
+  const AplNode *e=&ast->nodes[sum];
+  if (e->kind==APL_N_DYAD && ast->nodes[e->b].kind==APL_N_PRIM &&
+      ast->nodes[e->b].prim==APL_P_DIV) {
+    const AplNode *t=&ast->nodes[e->c];
+    if (t->kind!=APL_N_MONAD || ast->nodes[t->a].kind!=APL_N_PRIM ||
+        ast->nodes[t->a].prim!=APL_P_TALLY) return 0;
+    tally_arg=t->b; sum=e->a; e=&ast->nodes[sum];
+  }
+  if (e->kind != APL_N_MONAD) return 0;
+  const AplNode *a=&ast->nodes[e->b];
+  if (a->kind!=APL_N_DFN_ARG || a->flags>1 || (a->flags&&!fr->has_alpha)) return 0;
+  if (tally_arg && (ast->nodes[tally_arg].kind!=APL_N_DFN_ARG ||
+                    ast->nodes[tally_arg].flags!=a->flags)) return 0;
+  const AplArray *arg=a->flags?&fr->alpha:&fr->omega;
+  if (arg->rank!=1 || arg->elem!=APL_F64 || arg->count<256) return 0;
+  *divisor=tally_arg?arg->count:0; return sum;
+}
+
+static AplStatus dfn_try_pair_locals(AplCtx *ctx, AplDfnFrame *fr, const AplAst *ast,
+                                     const AplExprId *ids, bool *paired) {
+  if (!ctx->use_jit || fr->nlocals+2>APL_MAX_DFN_LOCALS) return APL_OK;
+  const AplNode *a=&ast->nodes[ids[0]], *b=&ast->nodes[ids[1]];
+  uint64_t da,db;
+  AplExprId ia=dfn_arg_sum(fr,ast,a,&da), ib=dfn_arg_sum(fr,ast,b,&db);
+  if (!ia || !ib || !strcmp(a->name,b->name)) return APL_OK;
+  double val[2];
+  if (!apl_jit_pair_sums(ctx,ast,ia,ib,val)) return APL_OK;
+  *paired=true;
+  const AplNode *targets[]={a,b};
+  const uint64_t divisors[]={da,db};
+  for(unsigned i=0;i<2;++i) {
+    AplArray arr;
+    TRY(apl_scalar_f64(ctx,divisors[i]?val[i]/(double)divisors[i]:val[i],&arr));
+    fr->locals[fr->nlocals++]=(AplDfnLocal){targets[i]->name,targets[i]->name_hash,
+                                             arr,NULL,0,false};
+  }
+  return APL_OK;
+}
+
 /* ---- Dfn lexical frame evaluation (flat call stack, zero linked lists) ---- */
 
 static AplStatus eval_dfn(AplCtx *ctx, const AplAst *ast, AplExprId dfn_id,
@@ -2076,6 +2161,13 @@ static AplStatus eval_dfn(AplCtx *ctx, const AplAst *ast, AplExprId dfn_id,
     if (dfn_flatten_seq(ast, body, stmts, &nst, 64) && nst >= 2) {
       handled = true;
       for (int k = 0; k < nst; ++k) {
+        if (k+2<nst && ast->nodes[stmts[k]].kind==APL_N_ASSIGN &&
+            ast->nodes[stmts[k+1]].kind==APL_N_ASSIGN) {
+          bool paired=false;
+          st=dfn_try_pair_locals(ctx,fr,ast,stmts+k,&paired);
+          if(st!=APL_OK) break;
+          if(paired) { ++k; continue; }
+        }
         if (k + 1 < nst &&
             dfn_can_defer_local(ctx, fr, ast, stmts[k], stmts + k + 1, nst - k - 1)) {
           const AplNode *as = &ast->nodes[stmts[k]];
@@ -2108,6 +2200,34 @@ static AplStatus eval_dfn(AplCtx *ctx, const AplAst *ast, AplExprId dfn_id,
 
 /* ---- Function application (primitives, derived operators, Dyalog trains) ---- */
 
+/* Modern Dyalog forms: monadic Behind uses Y twice, but evaluates it
+ * once. For dyadic Over, g Y is evaluated before g X; dfns can observe
+ * this order. Release all intermediate arrays on failure. */
+static AplStatus apply_composition(AplCtx *ctx, const AplAst *ast, const AplNode *fn,
+                                   const AplArray *x, const AplArray *y, AplArray *out) {
+  AplArray lhs, rhs;
+  if (fn->mod == APL_OP_BEHIND) {
+    TRY(apply_monad(ctx, ast, fn->a, x ? x : y, &lhs));
+    AplStatus st = apply_dyad(ctx, ast, fn->b, &lhs, y, out);
+    apl_release(&lhs);
+    return st;
+  }
+  TRY(apply_monad(ctx, ast, fn->b, y, &rhs));
+  AplStatus st;
+  if (x) {
+    st = apply_monad(ctx, ast, fn->b, x, &lhs);
+    if (st == APL_OK) {
+      st = apply_dyad(ctx, ast, fn->a, &lhs, &rhs, out);
+      apl_release(&lhs);
+    }
+  } else {
+    st = apply_monad(ctx, ast, fn->a, &rhs, out);
+  }
+  apl_release(&rhs);
+  return st;
+}
+
+
 static AplStatus apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
                              const AplArray *y, AplArray *out) {
   const AplNode *fn = &ast->nodes[fn_id];
@@ -2126,9 +2246,15 @@ static AplStatus apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     return apply_monad(ctx, &b->fn_ast, b->fn_root, y, out);
   }
   if (fn->kind == APL_N_PRIM) {
-    if (is_scalar_prim(fn->prim)) return eval_scalar_monad(ctx, fn->prim, y, out);
+    if (is_scalar_monad(fn->prim)) return eval_scalar_monad(ctx, fn->prim, y, out);
     switch (fn->prim) {
     case APL_P_RHO:       return apl_op_shape(ctx, y, out);
+    case APL_P_NE:
+    case APL_P_NUB_COUNT: return apl_op_unique(ctx, y, true, out);
+    case APL_P_UNIQUE:    return apl_op_unique(ctx, y, false, out);
+    case APL_P_WHERE:     return apl_op_where(ctx, y, out);
+    case APL_P_NAME_CLASS: return apl_name_class(ctx,y,out);
+    case APL_P_NAME_LIST:  return apl_name_list(ctx,NULL,y,out);
     case APL_P_IOTA:      return apl_op_iota(ctx, y, out);
     case APL_P_COMMA:     return apl_op_ravel(ctx, y, out);
     case APL_P_CATFIRST:  return apl_op_table(ctx, y, out);
@@ -2161,6 +2287,8 @@ static AplStatus apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     }
   }
   if (fn->kind == APL_N_DERIVED2) {
+    if (fn->mod == APL_OP_OVER || fn->mod == APL_OP_BEHIND)
+      return apply_composition(ctx, ast, fn, NULL, y, out);
     if (fn->mod == APL_OP_RANK)
       return eval_rank_monad(ctx, ast, fn->a, fn->b, y, out);
     if (fn->mod == APL_OP_BESIDE) {
@@ -2236,7 +2364,15 @@ static AplStatus apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     if (is_scalar_prim(fn->prim) && fn->prim != APL_P_NOT)
       return eval_scalar_dyad(ctx, fn->prim, x, y, out);
     switch (fn->prim) {
+    case APL_P_FOREIGN_CALL: return apl_foreign_call(ctx, x, y, out);
+    case APL_P_NAME_LIST: return apl_name_list(ctx,x,y,out);
+    case APL_P_UNIQUE:
+    case APL_P_NOT:
+    case APL_P_INTERSECTION: return apl_op_set(ctx, fn->prim, x, y, out);
+    case APL_P_NUB_COUNT: return apl_op_count_in(ctx, x, y, out);
     case APL_P_RHO:       return apl_op_reshape(ctx, x, y, out);
+    case APL_P_TRANSPOSE: return apl_op_transpose_axes(ctx, x, y, out);
+    case APL_P_TALLY:     return apl_scalar_bool(ctx, !apl_arrays_match(x, y, ctx->ct), out);
     case APL_P_IOTA:      return apl_op_index_of(ctx, x, y, out);
     case APL_P_COMMA:     return apl_op_catenate(ctx, x, y, out);
     case APL_P_CATFIRST:  return apl_op_catenate_first(ctx, x, y, out);
@@ -2262,6 +2398,8 @@ static AplStatus apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     return apl_set_err(ctx, APL_ERR_UNSUPPORTED, "unsupported dyadic use of monadic operator");
   }
   if (fn->kind == APL_N_DERIVED2) {
+    if (fn->mod == APL_OP_OVER || fn->mod == APL_OP_BEHIND)
+      return apply_composition(ctx, ast, fn, x, y, out);
     if (fn->mod == APL_OP_OUTER) return eval_outer(ctx, ast, fn->b, x, y, out);
     if (fn->mod == APL_OP_INNER) return eval_inner(ctx, ast, fn->a, fn->b, x, y, out);
     if (fn->mod == APL_OP_RANK)  return eval_rank_dyad(ctx, ast, fn->a, fn->b, x, y, out);
@@ -2320,6 +2458,24 @@ static AplStatus apl_assign_global(AplCtx *ctx, const char *name, const AplArray
     return APL_OK;
   }
   return apl_bind_array(ctx, name, val);
+}
+
+/* Plain and indexed assignment use the same local/global name rules. Bind
+ * retains its input on success; callers keep ownership of their expression. */
+static AplStatus bind_value(AplCtx *ctx, const AplNode *name, const AplArray *val) {
+  if (!ctx->dfn_depth || !strncmp(name->name, "⎕", 3))
+    return apl_assign_global(ctx, name->name, val);
+  AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+  unsigned i = 0;
+  while (i < fr->nlocals && (fr->locals[i].hash != name->name_hash ||
+                              strcmp(fr->locals[i].name, name->name))) ++i;
+  if (i == fr->nlocals) {
+    CHECK(i < APL_MAX_DFN_LOCALS, APL_ERR_LIMIT, "LIMIT ERROR: too many local variables in dfn");
+    ++fr->nlocals;
+  } else if (!fr->locals[i].is_lazy) apl_release(&fr->locals[i].val);
+  fr->locals[i] = (AplDfnLocal){name->name, name->name_hash, *val, NULL, 0, false};
+  apl_retain(&fr->locals[i].val);
+  return APL_OK;
 }
 
 AplStatus apl_eval_opt(AplCtx *ctx, const AplAst *ast, AplExprId id,
@@ -2432,32 +2588,7 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
       *out = val;
       return APL_OK;
     }
-    if (ctx->dfn_depth > 0 && strncmp(n->name, "⎕", 3) != 0) {
-      /* Assignments inside dfns are strictly local to the active call frame. */
-      AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
-      for (uint8_t i = 0; i < fr->nlocals; ++i) {
-        if (fr->locals[i].hash == n->name_hash &&
-            strcmp(fr->locals[i].name, n->name) == 0) {
-          if (!fr->locals[i].is_lazy) apl_release(&fr->locals[i].val);
-          fr->locals[i].val = val;
-          fr->locals[i].is_lazy = false;
-          fr->locals[i].lazy_ast = NULL;
-          fr->locals[i].lazy_expr = 0;
-          apl_retain(&fr->locals[i].val);
-          *out = val;
-          return APL_OK;
-        }
-      }
-      if (fr->nlocals >= APL_MAX_DFN_LOCALS) {
-        apl_release(&val);
-        return apl_set_err(ctx, APL_ERR_LIMIT, "LIMIT ERROR: too many local variables in dfn");
-      }
-      fr->locals[fr->nlocals++] = (AplDfnLocal){n->name, n->name_hash, val, NULL, 0, false};
-      apl_retain(&val);
-      *out = val;
-      return APL_OK;
-    }
-    TRY_REL(apl_assign_global(ctx, n->name, &val), &val);
+    TRY_REL(bind_value(ctx, n, &val), &val);
     *out = val;
     return APL_OK;
   }
@@ -2488,7 +2619,7 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
     AplArray y;
     TRY(apl_eval_opt(ctx, ast, n->b, &y));
     const AplNode *fn = &ast->nodes[n->a];
-    AplStatus st = (fn->kind == APL_N_PRIM && is_scalar_prim(fn->prim))
+    AplStatus st = (fn->kind == APL_N_PRIM && is_scalar_monad(fn->prim))
                  ? eval_scalar_monad_ex(ctx, fn->prim, &y, &y, out)
                  : apply_monad(ctx, ast, n->a, &y, out);
     REL(y);
@@ -2497,13 +2628,65 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
   case APL_N_DYAD: {
     /* Dyalog evaluates right-to-left: evaluate right arg before left arg. */
     AplArray y, x;
-    TRY(apl_eval_opt(ctx, ast, n->c, &y));
-    TRY_REL(apl_eval_opt(ctx, ast, n->a, &x), &y);
+    double pair[2];
+    if (ctx->use_jit && ast->nodes[n->c].kind == APL_N_MONAD &&
+        ast->nodes[n->a].kind == APL_N_MONAD && apl_jit_pair_sums(ctx,ast,n->c,n->a,pair)) {
+      TRY(apl_scalar_f64(ctx,pair[0],&y));
+      TRY_REL(apl_scalar_f64(ctx,pair[1],&x), &y);
+    } else {
+      TRY(apl_eval_opt(ctx, ast, n->c, &y));
+      TRY_REL(apl_eval_opt(ctx, ast, n->a, &x), &y);
+    }
     const AplNode *fn = &ast->nodes[n->b];
     AplStatus st = (fn->kind == APL_N_PRIM && is_scalar_prim(fn->prim) && fn->prim != APL_P_NOT)
                  ? eval_scalar_dyad_ex(ctx, fn->prim, &x, &x, &y, &y, out)
                  : apply_dyad(ctx, ast, n->b, &x, &y, out);
     REL2(x, y);
+    return st;
+  }
+  case APL_N_INDEX_SET: case APL_N_INDEX_AXES: {
+    /* Indexed assignment evaluates RHS first, then all subscripts (from
+     * right to left), then the named array. No binding changes before the
+     * detached replacement succeeds. The value of the expression is RHS. */
+    const bool replacing = n->kind == APL_N_INDEX_SET;
+    const AplNode *sel = replacing ? &ast->nodes[n->a] : n;
+    AplArray rhs = {0};
+    if (replacing) TRY(apl_eval_opt(ctx, ast, n->b, &rhs));
+    AplExprId ids[APL_MAX_RANK];
+    const AplArray *subs[APL_MAX_RANK] = {0};
+    AplArray values[APL_MAX_RANK] = {0};
+    unsigned nsubs = 0;
+    if (sel->kind == APL_N_INDEX) ids[nsubs++] = sel->b;
+    else for (AplExprId k = sel->b; k; k = ast->nodes[k].b) {
+      if (nsubs >= APL_MAX_RANK || ast->nodes[k].kind != APL_N_SUBSCRIPT) {
+        apl_release(&rhs);
+        return apl_set_err(ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: invalid index list");
+      }
+      ids[nsubs++] = ast->nodes[k].a;
+    }
+    AplStatus st = APL_OK;
+    for (unsigned j = nsubs; j-- && st == APL_OK;) {
+      if (ids[j]) {
+        st = apl_eval_opt(ctx, ast, ids[j], &values[j]);
+        if (st == APL_OK) subs[j] = &values[j];
+      }
+    }
+    AplArray y;
+    if (st == APL_OK && (st = apl_eval_opt(ctx, ast, sel->a, &y)) == APL_OK) {
+      if (!replacing) st = apl_op_index_axes(ctx, &y, nsubs, subs, out);
+      else {
+        AplArray updated;
+        st = apl_index_replace(ctx, &y, nsubs, subs, &rhs, &updated);
+        if (st == APL_OK) {
+          st = bind_value(ctx, &ast->nodes[sel->a], &updated);
+          apl_release(&updated);
+        }
+      }
+      apl_release(&y);
+    }
+    for (unsigned j = 0; j < nsubs; ++j) if (subs[j]) apl_release(&values[j]);
+    if (replacing && st == APL_OK) *out = rhs;
+    else apl_release(&rhs);
     return st;
   }
   case APL_N_INDEX: {
@@ -2620,7 +2803,7 @@ void apl_infer_expr(const AplCtx *ctx, const AplAst *ast, AplExprId id,
         out->est_bytes = fy.est_bytes * 2u;
         return;
       }
-      if (is_scalar_prim(p) && fy.known_elem) {
+      if (is_scalar_monad(p) && fy.known_elem) {
         *out = fy;
         if (p == APL_P_NOT) out->elem = APL_BOOL;
         else if (p == APL_P_DIV || p == APL_P_POW || p == APL_P_LOG) {
@@ -2647,6 +2830,12 @@ void apl_infer_expr(const AplCtx *ctx, const AplAst *ast, AplExprId id,
     const AplNode *fn = &ast->nodes[n->b];
     uint64_t cnt = (fx.known_shape && fy.known_shape) ? MAX2(fx.count, fy.count) : 0;
     uint8_t rk = (fx.known_shape && fy.known_shape) ? MAX2(fx.rank, fy.rank) : 0;
+    /* The vector set ops filter by run-time membership, not broadcasting. */
+    if (fn->kind == APL_N_PRIM && (fn->prim == APL_P_NOT || fn->prim == APL_P_UNIQUE ||
+                                    fn->prim == APL_P_INTERSECTION || fn->prim == APL_P_NUB_COUNT)) {
+      out->est_bytes = fx.est_bytes + fy.est_bytes;
+      return;
+    }
     out->known_shape = fx.known_shape && fy.known_shape;
     out->count = cnt; out->rank = rk;
     out->est_bytes = fx.est_bytes + fy.est_bytes;
@@ -2759,6 +2948,7 @@ static AplStatus eval_single_stmt(AplCtx *ctx, const char *src, AplArray *out,
                   fact.overflows_i64 || fact.overflows_f64;
 
   ctx->quad_printed = false;
+  ctx->shy_result = rn->kind == APL_N_INDEX_SET;
   if (rn->kind == APL_N_ASSIGN && !(rn->flags & 1)) {
     AplArray val;
     bool handled = false;

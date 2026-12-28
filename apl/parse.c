@@ -373,6 +373,13 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
       if (isalpha((unsigned char)*r))
         while (isalnum((unsigned char)*r) || *r == '_') ++r;
       t.kind = TOK_IDENT;
+      if (r-q==2 && (q[0]=='n'||q[0]=='N') && (q[1]=='c'||q[1]=='C')) {
+        t.kind=TOK_PRIM; t.sub=APL_P_NAME_CLASS;
+      } else if (r-q==2 && (q[0]=='n'||q[0]=='N') && (q[1]=='l'||q[1]=='L')) {
+        t.kind=TOK_PRIM; t.sub=APL_P_NAME_LIST;
+      } else if (match_kw(q, (size_t)(r - q), "FCALL")) {
+        t.kind = TOK_PRIM; t.sub = APL_P_FOREIGN_CALL;
+      }
       t.len = (size_t)(r - p);
       ts[len++] = t;
       p = r;
@@ -422,6 +429,10 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
     case 0x2228: t.kind = TOK_PRIM; t.sub = APL_P_OR; break;            /* ∨ */
     case '~': t.kind = TOK_PRIM; t.sub = APL_P_NOT; break;
     case 0x2374: t.kind = TOK_PRIM; t.sub = APL_P_RHO; break;           /* ⍴ */
+    case 0x2229: t.kind = TOK_PRIM; t.sub = APL_P_INTERSECTION; break;  /* ∩ */
+    case 0x222A: t.kind = TOK_PRIM; t.sub = APL_P_UNIQUE; break;        /* ∪ */
+    case 0x2367: t.kind = TOK_PRIM; t.sub = APL_P_NUB_COUNT; break;     /* ⍧ */
+    case 0x2378: t.kind = TOK_PRIM; t.sub = APL_P_WHERE; break;         /* ⍸ */
     case 0x2373: t.kind = TOK_PRIM; t.sub = APL_P_IOTA; break;          /* ⍳ */
     case ',': t.kind = TOK_PRIM; t.sub = APL_P_COMMA; break;
     case 0x236A: t.kind = TOK_PRIM; t.sub = APL_P_CATFIRST; break;      /* ⍪ */
@@ -447,6 +458,8 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
     case 0x2368: t.kind = TOK_MOP; t.sub = APL_OP_COMMUTE; break;       /* ⍨ */
     case 0x00A8: t.kind = TOK_MOP; t.sub = APL_OP_EACH; break;          /* ¨ */
     case '.': t.kind = TOK_DOP; t.sub = APL_OP_INNER; break;
+    case 0x2365: t.kind = TOK_DOP; t.sub = APL_OP_OVER; break;          /* ⍥ */
+    case 0x235B: t.kind = TOK_DOP; t.sub = APL_OP_BEHIND; break;        /* ⍛ */
     case 0x2364: t.kind = TOK_DOP; t.sub = APL_OP_RANK; break;          /* ⍤ */
     default:
       free(ts);
@@ -715,15 +728,38 @@ static AplStatus parse_atom(Parser *P, ParseItem *out) {
   /* Trailing `[index]` attaches tightly to any value atom. */
   while (out->cls == ITEM_VAL && P->pos < P->len && P->toks[P->pos].kind == TOK_LBRACK) {
     P->pos++;
-    ParseItem idx;
-    AplStatus st = parse_segment(P, TOK_RBRACK, &idx);
-    if (st != APL_OK) return st;
-    if (idx.cls != ITEM_VAL)
-      return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: index must be an array");
-    if (P->pos >= P->len || P->toks[P->pos].kind != TOK_RBRACK)
-      return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: missing ']'");
-    P->pos++;
-    out->id = ast_add(P->ast, (AplNode){.kind = APL_N_INDEX, .a = out->id, .b = idx.id});
+    AplExprId subs[APL_MAX_RANK] = {0};
+    unsigned n = 0;
+    for (;;) {
+      if (n == APL_MAX_RANK)
+        return apl_set_err(P->ctx, APL_ERR_LIMIT, "RANK LIMIT: too many subscripts");
+      if (P->pos >= P->len)
+        return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: missing ']'");
+      if (P->toks[P->pos].kind != TOK_SEP && P->toks[P->pos].kind != TOK_RBRACK) {
+        ParseItem idx;
+        AplStatus st = parse_segment(P, TOK_RBRACK, &idx);
+        if (st != APL_OK) return st;
+        if (idx.cls != ITEM_VAL)
+          return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: index must be an array");
+        subs[n] = idx.id;
+      }
+      ++n;
+      if (P->pos < P->len && P->toks[P->pos].kind == TOK_RBRACK) { P->pos++; break; }
+      if (P->pos >= P->len || P->toks[P->pos].kind != TOK_SEP || *P->toks[P->pos].start != ';')
+        return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: expected ';' or ']'");
+      P->pos++;
+    }
+    if (n == 1 && subs[0]) { /* Preserve the ordinary vector indexing/idiom fast path. */
+      out->id = ast_add(P->ast, (AplNode){.kind = APL_N_INDEX, .a = out->id, .b = subs[0]});
+    } else {
+      AplExprId list = 0;
+      for (unsigned j = n; j-- > 0;) {
+        list = ast_add(P->ast, (AplNode){.kind = APL_N_SUBSCRIPT, .a = subs[j], .b = list});
+        if (!list) return apl_set_err(P->ctx, APL_ERR_OOM, "WS FULL: subscripts");
+      }
+      out->id = ast_add(P->ast, (AplNode){.kind = APL_N_INDEX_AXES, .a = out->id, .b = list});
+    }
+    if (!out->id) return apl_set_err(P->ctx, APL_ERR_OOM, "WS FULL: indexing");
   }
   return APL_OK;
 }
@@ -826,8 +862,18 @@ static AplStatus parse_segment_inner(Parser *P, TokKind stop_tok, ParseItem *out
       if (nitems == 0)
         return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: dyadic operator missing left operand");
       ParseItem rhs;
-      AplStatus st = parse_atom(P, &rhs);
-      if (st != APL_OK) return st;
+      bool composition = mod == APL_OP_OVER || mod == APL_OP_BEHIND;
+      /* As the right function operand, / or ⌿ is replicate, not reduce. */
+      if (composition && P->pos < P->len && P->toks[P->pos].kind == TOK_MOP &&
+          (P->toks[P->pos].sub == APL_OP_REDUCE || P->toks[P->pos].sub == APL_OP_REDUCE1)) {
+        uint8_t p = P->toks[P->pos++].sub == APL_OP_REDUCE ? APL_P_COMPRESS : APL_P_COMPRESS1;
+        rhs = (ParseItem){ITEM_FN, ast_add(P->ast, (AplNode){.kind=APL_N_PRIM,.prim=p})};
+      } else {
+        AplStatus st = parse_atom(P, &rhs);
+        if (st != APL_OK) return st;
+      }
+      if (composition && (items[nitems-1].cls != ITEM_FN || rhs.cls != ITEM_FN))
+        return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: composition needs function operands");
       items[nitems - 1] = (ParseItem){
           ITEM_FN,
           ast_add(P->ast, (AplNode){
@@ -842,6 +888,24 @@ static AplStatus parse_segment_inner(Parser *P, TokKind stop_tok, ParseItem *out
       return apl_set_err(P->ctx, APL_ERR_LIMIT, "SYNTAX ERROR: expression too long");
     AplStatus st = parse_atom(P, &items[nitems++]);
     if (st != APL_OK) return st;
+    if (P->pos < P->len && P->toks[P->pos].kind == TOK_ASSIGN) {
+      AplExprId lhs = items[nitems - 1].id;
+      const AplNode *sub = &P->ast->nodes[lhs];
+      if ((sub->kind != APL_N_INDEX && sub->kind != APL_N_INDEX_AXES) ||
+          P->ast->nodes[sub->a].kind != APL_N_VAR ||
+          !strncmp(P->ast->nodes[sub->a].name, "⎕", 3))
+        return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: indexed assignment requires a named array");
+      ++P->pos;
+      ParseItem rhs;
+      st = parse_segment(P, stop_tok, &rhs);
+      if (st != APL_OK) return st;
+      if (rhs.cls != ITEM_VAL)
+        return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: indexed assignment requires an array value");
+      AplExprId set = ast_add(P->ast, (AplNode){.kind = APL_N_INDEX_SET, .a = lhs, .b = rhs.id});
+      if (!set) return apl_set_err(P->ctx, APL_ERR_OOM, "WS FULL: indexed assignment");
+      items[nitems - 1] = (ParseItem){ITEM_VAL, set};
+      break;
+    }
   }
 
   if (nitems == 0)
