@@ -1452,44 +1452,49 @@ static void directive(As *a, char *d, char *p) {
     die(a, 1, "unsupported assembler directive %s", d);
 #undef IS
 }
-/* A label difference can be used as a 32-bit mov immediate even before
- * the second label is defined. Reserve mov r32,imm32 via the encoder; verify
- * that exact opcode before making a deferred absolute-only data fixup. This
- * avoids choosing a smaller encoding or leaking a cross-section difference. */
+/* Symbolic imm32 and label differences use a fixed four-byte field.
+   Verify the encoder selected either MOV r32,imm32 (B8+rd) or the
+   C7 /0 form, whose 64-bit destination sign-extends imm32. */
 static int mov_absolute_immediate(As *a, char *s, AirIasX64Insn *ins) {
   const char *m;
-  if (!strncmp(s, "movl", 4) && isspace((unsigned char)s[4]))
-    m = "movl";
-  else if (!strncmp(s, "mov", 3) && isspace((unsigned char)s[3]))
-    m = "mov";
-  else
-    return 0;
-  char *p = s + strlen(m);
-  if (!take(&p, '$'))
-    return 0;
-  char *comma = strchr(p, ',');
-  if (!comma || (!strchr(p, '-') && !strchr(p, '+')))
-    return 0;
+  if (!strncmp(s, "movl", 4) && isspace((unsigned char)s[4])) m="movl";
+  else if (!strncmp(s,"movq",4)&&isspace((unsigned char)s[4]))m="movq";
+  else if (!strncmp(s,"mov",3)&&isspace((unsigned char)s[3]))m="mov";
+  else return 0;
+  char *p=s+strlen(m);
+  if(!take(&p,'$'))return 0;
+  char *comma=strchr(p,',');
+  if(!comma)return 0;
   char replace[128];
-  int n = snprintf(replace, sizeof replace, "%s $0%s", m, comma);
-  if (n < 0 || (size_t)n >= sizeof replace ||
-      air_ias_x64_encode(replace, ins) != 1 || ins->fixup_kind ||
-      (ins->size != 5 && ins->size != 6) ||
-      (ins->bytes[ins->size - 5] & 0xf8) != 0xb8)
-    return 0;
-  Expr e = expr(a, &p);
-  if (p != comma)
-    return 0;
-  if (e.pos < 0 && e.neg < 0) {
-    if (e.k > UINT32_MAX && e.k < UINT64_C(0xffffffff80000000))
-      die(a, -1, "mov immediate does not fit 32 bits");
-    little(ins->bytes + ins->size - 4, e.k, 4);
-    return 1;
+  int n=snprintf(replace,sizeof replace,"%s $0%s",m,comma);
+  if(n<0||(size_t)n>=sizeof replace||air_ias_x64_encode(replace,ins)!=1||
+     ins->fixup_kind||ins->size<5)return 0;
+  unsigned offset=ins->size-4;
+  unsigned opcode=air_x64_legacy_prefix_count(ins);
+  bool sign=false;
+  if(opcode<offset&&(ins->bytes[opcode]&0xf0)==0x40){
+    sign=(ins->bytes[opcode]&8)!=0;++opcode;
   }
-  if (e.pos < 0 || e.neg < 0)
-    return 0;
-  fixup(a, e, R_X86_64_32, 4, a->sec[a->current].s.size + ins->size - 4, 0);
-  a->fix[a->nf - 1].absolute_only = 1;
+  if(opcode>=offset)return 0;
+  bool reg_imm32=!sign&&opcode+1==offset&&(ins->bytes[opcode]&0xf8)==0xb8;
+  bool rm_imm32=opcode+1<offset&&ins->bytes[opcode]==0xc7&&
+                !(ins->bytes[opcode+1]&0x38);
+  if(!reg_imm32&&!rm_imm32)return 0;
+  /* Disallow an operand-size override: that C7 carries imm16 instead. */
+  for(unsigned i=0;i<opcode;++i)if(ins->bytes[i]==0x66)return 0;
+  Expr e=expr(a,&p);
+  space(&p);
+  if(p!=comma)return 0;
+  if(e.pos<0&&e.neg<0){
+    uint64_t max=sign?INT32_MAX:UINT32_MAX;
+    if(e.k>max&&e.k<UINT64_C(0xffffffff80000000))
+      die(a,-1,"mov immediate does not fit 32 bits");
+    little(ins->bytes+offset,e.k,4);return 1;
+  }
+  if(e.pos<0)return 0;
+  fixup(a,e,sign?R_X86_64_32S:R_X86_64_32,4,
+        a->sec[a->current].s.size+offset,0);
+  if(e.neg>=0)a->fix[a->nf-1].absolute_only=1;
   return 1;
 }
 /* Exact address materialization through an imm64 relocation, including
