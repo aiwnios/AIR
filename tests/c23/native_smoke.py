@@ -2237,17 +2237,17 @@ void run_alternative(void) {
             "sys.exit(subprocess.run(args, input=data).returncode)\n"
         )
         wrapper.chmod(0o755)
-        bad = sp.run([cc, "-std=gnu23", "-S", fixture, "-o", "bad-layout.s"],
+        bad = sp.run([cc, "-fno-integrated-as", "-std=gnu23", "-S", fixture, "-o", "bad-layout.s"],
                      cwd=root, env=dict(env, AIRCC_AS=str(wrapper)), capture_output=True, text=True)
         assert bad.returncode and "changed its measured instruction span" in bad.stderr, bad
-        bad = sp.run([cc, "-std=gnu23", "-S", fixture, "-o", "bad-layout.s"],
+        bad = sp.run([cc, "-fno-integrated-as", "-std=gnu23", "-S", fixture, "-o", "bad-layout.s"],
                      cwd=root, env=dict(env, AIRCC_AS=str(wrapper), AIR_TEST_REMOVE_ANCHOR="1"),
                      capture_output=True, text=True)
         assert bad.returncode and "unresolved inline asm placement anchor" in bad.stderr, bad
         # Suppressed alignment keeps the instruction span invariant when the
         # wrapper changes only its starting phase. The phase proof must fail.
         (root/"phase.c").write_text('void f(void) { asm("nop; .p2align 8,,1; nop"); }')
-        bad = sp.run([cc,"-std=gnu23","-S","phase.c","-o","bad-phase.s"],cwd=root,
+        bad = sp.run([cc,"-fno-integrated-as","-std=gnu23","-S","phase.c","-o","bad-phase.s"],cwd=root,
                      env=dict(env,AIRCC_AS=str(wrapper),AIR_TEST_SHIFT_PHASE="1"),
                      capture_output=True,text=True)
         assert bad.returncode and "different alignment phase" in bad.stderr,bad

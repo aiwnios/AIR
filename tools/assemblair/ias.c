@@ -27,7 +27,7 @@ typedef struct {
 typedef struct {
   struct IasElfSection s;
   size_t cap;
-  int base;
+  int base, group; /* group signature symbol index + 1, or zero */
   /* Last content fragment was an instruction (not data). GNU as chooses
      different NOP padding after code than after data. */
   int code;
@@ -47,7 +47,7 @@ typedef struct {
   uint64_t off;
   Expr ex;
   unsigned line;
-  int pushed_side, absolute_only;
+  int pushed_side, absolute_only, force_near;
   unsigned char target_fixup; /* AssemblairTargetFixupKind for AArch64/RV64 */
   int64_t dot;      /* coefficient of '.' in ex.k, 0 when absent */
   uint64_t dot_off; /* '.' value when the expression was parsed */
@@ -60,12 +60,25 @@ typedef struct {
 } CfiSite;
 typedef struct { int sec; uint64_t start, pad, align; unsigned fill; int code, explicit_fill; } AlignSite;
 typedef struct { int sec; uint64_t rel8, target; } ShortBranch;
-typedef struct { int sec, begin_sym, end_sym; } Span;
 typedef struct IasStrChunk {
   struct IasStrChunk *next;
   size_t used, cap;
   char data[];
 } IasStrChunk;
+typedef struct {
+  const char *header;
+  size_t first, end;
+} Macro;
+/* Rare forward-layout expressions use a replay plan rather than moving
+   already-emitted bytes, line rows or symbol offsets in isolation. */
+enum { MAX_LAYOUT_SITES=1024, MAX_LAYOUT_ROUNDS=8 };
+typedef struct {
+  uint64_t counts[MAX_LAYOUT_SITES];
+  size_t n;
+  unsigned pass;
+} LayoutPlan;
+typedef struct { Expr leaf; int op, left, right; } LayoutExpr;
+typedef struct { int root; unsigned line; } LayoutSite;
 typedef struct As As;
 /* ELF/label/expression machinery is shared. Instruction spelling, local
  * branch resolution, relaxation, and relocation numbers belong to an ISA. */
@@ -114,15 +127,30 @@ struct As {
   /* Already-shortened branches: a later shrink moves their target or site. */
   ShortBranch *shorts;
   size_t nshorts, cshorts;
-  /* Inline-asm span markers: branches outside them must not move their
-     measured start phase. */
-  Span *spans;
-  size_t nspans, cspans;
+  const AirIasSpanProof *proofs;
+  size_t nproofs;
   struct IasElfSection *secs;
   struct IasElfSymbol *syms;
   struct IasElfReloc *rels;
+  struct IasElfGroupMember *group_members;
+  size_t ngroup_members;
   int current, previous, stack[64], depth;
   unsigned line, flags;
+  Macro *macros;
+  size_t nmacros, cmacros;
+  const char **macro_lines;
+  size_t nmacro_lines, cmacro_lines;
+  Macro capture;
+  char capture_stack[64];
+  unsigned capture_depth, macro_depth, cond_depth;
+  unsigned char cond_active[64], cond_taken[64], cond_else[64];
+  uint64_t macro_serial, expanded_bytes;
+  unsigned expansion_steps;
+  LayoutPlan *layout;
+  LayoutExpr *layout_exprs;
+  size_t nlayout_exprs, clayout_exprs;
+  LayoutSite *layout_sites;
+  size_t nlayout_sites, clayout_sites;
   int machine;      /* ELF e_machine selected by AIR_IAS_TARGET_* */
   uint32_t eflags;  /* ELF e_flags for the selected target */
   /* RISC-V .option state. Padding bytes and R_RISCV_ALIGN depend on both. */
@@ -182,8 +210,7 @@ static size_t grow(As *a, size_t need, size_t old) {
       (a)->c = z;                                                              \
     }                                                                          \
   } while (0)
-static char *dupstr(As *a, const char *s) {
-  size_t len = strlen(s) + 1;
+static char *str_alloc(As *a, size_t len) {
   IasStrChunk *c = a->str_chunks;
   if (!c || len > c->cap - c->used) {
     size_t cap = a->str_next_cap ? a->str_next_cap : 16384;
@@ -199,8 +226,13 @@ static char *dupstr(As *a, const char *s) {
     a->str_next_cap = cap < 131072 ? cap * 2 : 131072;
   }
   char *out = c->data + c->used;
-  memcpy(out, s, len);
   c->used += len;
+  return out;
+}
+static char *dupstr(As *a, const char *s) {
+  size_t len=strlen(s)+1;
+  char *out=str_alloc(a,len);
+  memcpy(out,s,len);
   return out;
 }
 static uint32_t hashname(const char *p) {
@@ -431,6 +463,12 @@ static Expr primary(As *a, char **p) {
     return (Expr){id, -1, a->dot_off, 1};
   }
   id = nameref(a, p);
+  Symbol *sym = a->sym + id;
+  /* Absolute .set assignments are values at the point of use, not
+     references to the most recent reassignment. Forward relocations still
+     use the normal symbol resolver and prevent unsafe redefinition. */
+  if (sym->aliased && sym->alias.pos < 0 && sym->alias.neg < 0)
+    return sym->alias;
   a->sym[id].referenced = 1;
   return (Expr){id, -1, 0, 0};
 }
@@ -564,7 +602,8 @@ static void fixup(As *a, Expr e, int type, int width, uint64_t offset,
   int side = a->depth && a->current != a->stack[0] &&
              !(a->sec[a->current].s.flags & SHF_EXECINSTR);
   Fix *z = a->fix + a->nf++;
-  *z = (Fix){a->current, width, type, raw, offset, e, a->line, side, 0, 0, 0, 0};
+  *z = (Fix){.sec=a->current,.size=width,.type=type,.explicit_reloc=raw,
+    .off=offset,.ex=e,.line=a->line,.pushed_side=side};
   z->dot = e.dot;
   z->dot_off = a->dot_off;
   if (e.dot) {
@@ -695,6 +734,9 @@ static void section(As *a, char *p) {
     case 'R':
       fl |= SHF_GNU_RETAIN;
       break;
+    case 'G':
+      fl |= SHF_GROUP;
+      break;
     default:
       die(a, 1, "unsupported section flag '%c'", *p);
     }
@@ -728,6 +770,17 @@ static void section(As *a, char *p) {
     if (!ent)
       die(a, -1, "zero merge entry size");
   }
+  int group=0;
+  if(fl&SHF_GROUP){
+    if(a->machine!=EM_X86_64)die(a,1,"COMDAT group support currently requires x86-64");
+    expect(a,&p,',');
+    group=nameref(a,&p)+1;
+    expect(a,&p,',');
+    space(&p);
+    if(strncmp(p,"comdat",6))die(a,1,"only COMDAT assembler section groups are supported");
+    p+=6;
+    a->sym[group-1].needed=1;
+  }
   end(a, p);
   /* GAS keeps the name-derived defaults when the quoted flags are a subset of
      them; a flag outside the defaults is used exactly as written. An empty or
@@ -737,7 +790,11 @@ static void section(As *a, char *p) {
     out_flags = fl;
   else
     out_flags = fl | default_flags;
-  selectsec(a, startsec(a, n, t, out_flags, ent, 1));
+  int sec=startsec(a,n,t,out_flags,ent,1);
+  if(a->sec[sec].group&&a->sec[sec].group!=group)
+    die(a,1,"conflicting COMDAT section signatures");
+  a->sec[sec].group=group;
+  selectsec(a,sec);
 }
 static int width_type(As *a, int w) {
   int i = w == 1 ? 0 : w == 2 ? 1 : w == 4 ? 2 : w == 8 ? 3 : -1;
@@ -1090,9 +1147,8 @@ static uint32_t dwarf_number(As *a, char **p) {
 }
 static void dwarf_file(As *a, char *p) {
   space(&p);
-  if (!isdigit((unsigned char)*p))
-    die(a, 1, "expected numbered .file with quoted path");
-  uint32_t n = dwarf_number(a, &p);
+  bool unnumbered=*p=='"';
+  uint32_t n=unnumbered?0:dwarf_number(a,&p);
   space(&p);
   if (*p != '"')
     die(a, 1, "expected quoted .file path");
@@ -1118,7 +1174,16 @@ static void dwarf_file(As *a, char *p) {
   ++p;
   *dst = 0;
   end(a, p);
-  if (!*path || !n || n > a->nfiles + 1)
+  if(!*path) die(a,1,"empty assembler .file path");
+  if(unnumbered){
+    int id=symbol(a,path);
+    Symbol *f=&a->sym[id];
+    if(f->defined&&f->s.type!=STT_FILE)die(a,1,".file conflicts with symbol");
+    f->s.bind=STB_LOCAL;f->s.type=STT_FILE;f->s.section=IAS_ELF_ABS;
+    f->bound=f->defined=1;
+    return;
+  }
+  if (!n || n > a->nfiles + 1)
     die(a, 1, "expected nonempty consecutive 1-based .file entries");
   if (n <= a->nfiles) {
     if (strcmp(a->files[n - 1].path, path))
@@ -1132,13 +1197,15 @@ static void dwarf_loc(As *a, char *p) {
   uint32_t file = dwarf_number(a, &p), row = dwarf_number(a, &p),
            col = dwarf_number(a, &p);
   space(&p);
-  if (strncmp(p, "view", 4) || !isspace((unsigned char)p[4]))
-    die(a, 1, "only explicit .loc view -0 is supported");
-  p += 4;
-  space(&p);
-  if (strncmp(p, "-0", 2))
-    die(a, 1, "unsupported .loc view");
-  p += 2;
+  if(*p){
+    if (strncmp(p, "view", 4) || !isspace((unsigned char)p[4]))
+      die(a, 1, "only explicit .loc view -0 is supported");
+    p += 4;
+    space(&p);
+    if (strncmp(p, "-0", 2))
+      die(a, 1, "unsupported .loc view");
+    p += 2;
+  }
   end(a, p);
   if (!file || file > a->nfiles)
     die(a, -1, "unknown .loc file number");
@@ -1152,6 +1219,28 @@ static void dwarf_loc(As *a, char *p) {
                             .column = col,
                             .address = a->sec[a->current].s.size};
 }
+#include "ias_layout.inc"
+
+static void assign_symbol(As *a,int id,Expr e,bool equiv) {
+    Symbol *y = a->sym + id;
+    if (y->defined) {
+      if(equiv)die(a,-1,"symbol already defined by .equiv");
+      /* Repeating an identical alias is a no-op. An unreferenced alias may be
+       * reassigned; references before a reassignment would need a versioned
+       * symbol model. */
+      if (y->aliased && y->alias.pos == e.pos && y->alias.neg == e.neg &&
+          y->alias.k == e.k)
+        return;
+      if (!y->referenced && y->aliased) {
+        y->alias = e;
+        return;
+      }
+      die(a, 1, "redefinition with .set");
+    }
+    y->alias = e;
+    y->aliased = y->defined = 1;
+}
+
 static void directive(As *a, char *d, char *p) {
 #define IS(x) (!strcmp(d, x))
   if (IS(".file")) {
@@ -1209,14 +1298,76 @@ static void directive(As *a, char *d, char *p) {
   else if (IS(".ascii") || IS(".asciz") || IS(".string"))
     emit_string(a, p, !IS(".ascii"));
   else if (IS(".zero") || IS(".space") || IS(".skip")) {
-    Expr n_expr = expr(a, &p);
-    uint64_t n = absolute(a, n_expr), fill = 0;
+    /* GNU alternative-instruction padding contains nonlinear forward
+       differences. Recompute the complete layout on the rare affected
+       inputs, never guess a size or patch already encoded branch offsets. */
+    uint64_t n = (a->machine==EM_X86_64 && IS(".skip") &&
+                  (strchr(p,'>') || strchr(p,'<') || strchr(p,'=')))
+                   ? layout_count(a,&p) : absolute(a,expr(a,&p));
+    uint64_t fill = 0;
     if (take(&p, ','))
       fill = absolute(a, expr(a, &p));
     if (fill > 255 || n > SIZE_MAX)
       die(a, -1, "fill out of range");
     end(a, p);
     append_data(a, NULL, (size_t)n, (unsigned)fill);
+  } else if(IS(".comm")||IS(".lcomm")){
+    int id=nameref(a,&p);
+    expect(a,&p,',');
+    uint64_t size=absolute(a,expr(a,&p)),align=1;
+    while(align<16&&(align<<1)<=size)align<<=1;
+    if(take(&p,','))align=absolute(a,expr(a,&p));
+    end(a,p);
+    if(!align||(align&(align-1))||align>(UINT64_C(1)<<30))
+      die(a,1,"invalid common symbol alignment");
+    Symbol *y=a->sym+id;
+    bool local=IS(".lcomm")||(y->bound&&y->s.bind==STB_LOCAL);
+    if(y->defined){
+      if(!local&&y->s.section==IAS_ELF_COMMON){
+        if(y->s.size<size)y->s.size=size;
+        if(y->s.value<align)y->s.value=align;
+        return;
+      }
+      die(a,-1,"redefined common symbol");
+    }
+    y->defined=y->bound=1;y->s.type=STT_OBJECT;y->s.size=size;
+    if(local){
+      int save=a->current;
+      a->current=simple_section(a,".bss");
+      Section *bss=&a->sec[a->current];
+      if(bss->s.align<align)bss->s.align=align;
+      append_data(a,NULL,(size_t)((0-bss->s.size)&(align-1)),0);
+      y->s.section=a->current;y->s.value=bss->s.size;
+      y->s.bind=STB_LOCAL;
+      if(size>SIZE_MAX)die(a,1,"common symbol too large");
+      append_data(a,NULL,(size_t)size,0);
+      a->current=save;
+    }else{
+      y->s.section=IAS_ELF_COMMON;y->s.value=align;y->s.bind=STB_GLOBAL;
+    }
+  } else if(IS(".ident")){
+    int save=a->current;
+    a->current=startsec(a,".comment",SHT_PROGBITS,SHF_MERGE|SHF_STRINGS,1,1);
+    if(!a->sec[a->current].s.size)
+      append_data(a,NULL,1,0);
+    emit_string(a,p,1);
+    a->current=save;
+  } else if(IS(".fill")){
+    uint64_t repeat=absolute(a,expr(a,&p)),width=1,value=0;
+    if(take(&p,','))width=absolute(a,expr(a,&p));
+    if(take(&p,','))value=absolute(a,expr(a,&p));
+    end(a,p);
+    if(width>8||repeat>(UINT64_C(1)<<29)|| (width&&repeat>(UINT64_C(1)<<29)/width))
+      die(a,1,"unsupported assembler .fill extent");
+    if(width){
+      unsigned char data[8]={0};
+      little(data,(uint32_t)value,(int)width);
+      if(!value)append_data(a,NULL,(size_t)(width*repeat),0);
+      else for(uint64_t i=0;i<repeat;++i)
+        append_data(a,data,(size_t)width,0);
+    }
+  } else if(IS(".error")){
+    die(a,-1,"assembler .error: %s",p);
   } else if (IS(".p2align") || IS(".balign") || IS(".align"))
     align_to(a, p, IS(".p2align"));
   else if (IS(".globl") || IS(".global") || IS(".weak") || IS(".local") ||
@@ -1275,27 +1426,12 @@ static void directive(As *a, char *d, char *p) {
       y->pending_size = 1;
     }
     a->dot_seen = 0; /* .size ranges are adjusted when a branch shrinks */
-  } else if (IS(".set") || IS(".equ")) {
-    int id = nameref(a, &p);
-    expect(a, &p, ',');
-    Expr e = expr(a, &p);
-    end(a, p);
-    Symbol *y = a->sym + id;
-    if (y->defined) {
-      /* Repeating an identical alias is a no-op. An unreferenced alias may be
-       * reassigned; references before a reassignment would need a versioned
-       * symbol model. */
-      if (y->aliased && y->alias.pos == e.pos && y->alias.neg == e.neg &&
-          y->alias.k == e.k)
-        return;
-      if (!y->referenced && y->aliased) {
-        y->alias = e;
-        return;
-      }
-      die(a, 1, "redefinition with .set");
-    }
-    y->alias = e;
-    y->aliased = y->defined = 1;
+  } else if (IS(".set") || IS(".equ") || IS(".equiv")) {
+    int id=nameref(a,&p);
+    expect(a,&p,',');
+    Expr e=expr(a,&p);
+    end(a,p);
+    assign_symbol(a,id,e,IS(".equiv"));
   } else if (IS(".reloc"))
     rawrel(a, p);
   else if (IS(".option")) {
@@ -1340,44 +1476,86 @@ static void directive(As *a, char *d, char *p) {
     die(a, 1, "unsupported assembler directive %s", d);
 #undef IS
 }
-/* A label difference can be used as a 32-bit mov immediate even before
- * the second label is defined. Reserve mov r32,imm32 via the encoder; verify
- * that exact opcode before making a deferred absolute-only data fixup. This
- * avoids choosing a smaller encoding or leaking a cross-section difference. */
+/* Symbolic imm32 and label differences use a fixed four-byte field.
+   Verify the encoder selected either MOV r32,imm32 (B8+rd) or the
+   C7 /0 form, whose 64-bit destination sign-extends imm32. */
 static int mov_absolute_immediate(As *a, char *s, AirIasX64Insn *ins) {
   const char *m;
-  if (!strncmp(s, "movl", 4) && isspace((unsigned char)s[4]))
-    m = "movl";
-  else if (!strncmp(s, "mov", 3) && isspace((unsigned char)s[3]))
-    m = "mov";
-  else
-    return 0;
-  char *p = s + strlen(m);
-  if (!take(&p, '$'))
-    return 0;
-  char *comma = strchr(p, ',');
-  if (!comma || (!strchr(p, '-') && !strchr(p, '+')))
-    return 0;
+  if (!strncmp(s, "movl", 4) && isspace((unsigned char)s[4])) m="movl";
+  else if (!strncmp(s,"movq",4)&&isspace((unsigned char)s[4]))m="movq";
+  else if (!strncmp(s,"mov",3)&&isspace((unsigned char)s[3]))m="mov";
+  else return 0;
+  char *p=s+strlen(m);
+  if(!take(&p,'$'))return 0;
+  char *comma=strchr(p,',');
+  if(!comma)return 0;
   char replace[128];
-  int n = snprintf(replace, sizeof replace, "%s $0%s", m, comma);
-  if (n < 0 || (size_t)n >= sizeof replace ||
-      air_ias_x64_encode(replace, ins) != 1 || ins->fixup_kind ||
-      (ins->size != 5 && ins->size != 6) ||
-      (ins->bytes[ins->size - 5] & 0xf8) != 0xb8)
-    return 0;
-  Expr e = expr(a, &p);
-  if (p != comma)
-    return 0;
-  if (e.pos < 0 && e.neg < 0) {
-    if (e.k > UINT32_MAX && e.k < UINT64_C(0xffffffff80000000))
-      die(a, -1, "mov immediate does not fit 32 bits");
-    little(ins->bytes + ins->size - 4, e.k, 4);
-    return 1;
+  int n=snprintf(replace,sizeof replace,"%s $0%s",m,comma);
+  if(n<0||(size_t)n>=sizeof replace||air_ias_x64_encode(replace,ins)!=1||
+     ins->fixup_kind||ins->size<5)return 0;
+  unsigned offset=ins->size-4;
+  unsigned opcode=air_x64_legacy_prefix_count(ins);
+  bool sign=false;
+  if(opcode<offset&&(ins->bytes[opcode]&0xf0)==0x40){
+    sign=(ins->bytes[opcode]&8)!=0;++opcode;
   }
-  if (e.pos < 0 || e.neg < 0)
-    return 0;
-  fixup(a, e, R_X86_64_32, 4, a->sec[a->current].s.size + ins->size - 4, 0);
-  a->fix[a->nf - 1].absolute_only = 1;
+  if(opcode>=offset)return 0;
+  bool reg_imm32=!sign&&opcode+1==offset&&(ins->bytes[opcode]&0xf8)==0xb8;
+  bool rm_imm32=opcode+1<offset&&ins->bytes[opcode]==0xc7&&
+                !(ins->bytes[opcode+1]&0x38);
+  if(!reg_imm32&&!rm_imm32)return 0;
+  /* Disallow an operand-size override: that C7 carries imm16 instead. */
+  for(unsigned i=0;i<opcode;++i)if(ins->bytes[i]==0x66)return 0;
+  Expr e=expr(a,&p);
+  space(&p);
+  if(p!=comma)return 0;
+  if(e.pos<0&&e.neg<0){
+    uint64_t max=sign?INT32_MAX:UINT32_MAX;
+    if(e.k>max&&e.k<UINT64_C(0xffffffff80000000))
+      die(a,-1,"mov immediate does not fit 32 bits");
+    little(ins->bytes+offset,e.k,4);return 1;
+  }
+  if(e.pos<0)return 0;
+  fixup(a,e,sign?R_X86_64_32S:R_X86_64_32,4,
+        a->sec[a->current].s.size+offset,0);
+  if(e.neg>=0)a->fix[a->nf-1].absolute_only=1;
+  return 1;
+}
+/* Exact address materialization through an imm64 relocation, including
+   weak undefined symbols. The C inline verifier still checks the exact
+   authored symbol/addend and ABI context separately. */
+static int movabs_symbol_immediate(As *a,char *s,AirIasX64Insn *ins){
+  if(strncmp(s,"movabs",6))return 0;
+  char *p=s+6;
+  if(*p=='q')++p;
+  if(!isspace((unsigned char)*p)||!take(&p,'$'))return 0;
+  char *comma=strchr(p,',');
+  if(!comma)return 0;
+  char replace[128];
+  int n=snprintf(replace,sizeof replace,"movabs $0%s",comma);
+  if(n<0||(size_t)n>=sizeof replace||air_ias_x64_encode(replace,ins)!=1||
+     ins->fixup_kind||ins->size!=10||(ins->bytes[0]&0xf8)!=0x48||
+     (ins->bytes[1]&0xf8)!=0xb8)return 0;
+  Expr e=expr(a,&p);
+  space(&p);
+  if(p!=comma)return 0;
+  if(e.pos<0&&e.neg<0){little(ins->bytes+2,e.k,8);return 1;}
+  if(e.pos<0||e.neg>=0)return 0;
+  fixup(a,e,R_X86_64_64,8,a->sec[a->current].s.size+2,0);
+  return 1;
+}
+/* GNU push imm32 sign extends to the machine word; a local symbolic
+   immediate uses the same fixed-width relocation as a symbol address. */
+static int push_symbol_immediate(As *a, char *s, AirIasX64Insn *ins) {
+  if (strncmp(s, "pushq", 5) || !isspace((unsigned char)s[5])) return 0;
+  char *p=s+5;
+  if (!take(&p, '$')) return 0;
+  Expr e=expr(a,&p);
+  end(a,p);
+  if(e.pos<0 || e.neg>=0) return 0;
+  ins->size=5; ins->bytes[0]=0x68;
+  memset(ins->bytes+1,0,4);
+  fixup(a,e,R_X86_64_32S,4,a->sec[a->current].s.size+1,0);
   return 1;
 }
 static void note_instruction(As *a, const char *s) {
@@ -1511,13 +1689,22 @@ static void statement(As *a, char *s) {
         q = !q;
         continue;
       }
-      if (!q && (*e == ':' || isspace((unsigned char)*e)))
+      if (!q && (*e == ':' || *e=='=' || isspace((unsigned char)*e)))
         break;
     }
     if (q)
       die(a, -1, "unterminated quoted name");
     char *colon = e;
     space(&colon);
+    if(*colon=='='){
+      char *p=s;
+      int id=nameref(a,&p);
+      expect(a,&p,'=');
+      Expr e=expr(a,&p);
+      end(a,p);
+      assign_symbol(a,id,e,false);
+      return;
+    }
     if (*colon == ':') {
       char *p = s;
       char n[NAMEMAX];
@@ -1564,6 +1751,20 @@ static void rv_text_instruction(As *a, char *s) {
     risc_instruction(a, s);
 }
 static void x64_instruction(As *a, char *s) {
+  bool force_near=false;
+  if(!strncmp(s,"{disp32}",8)&&isspace((unsigned char)s[8])){
+    s+=8;space(&s);force_near=true;
+    char name[16];size_t n=0;
+    while(s[n]&&!isspace((unsigned char)s[n])&&n+1<sizeof name)++n;
+    memcpy(name,s,n);name[n]=0;
+    if(!air_x64_direct_branch_has_near(name))
+      die(a,1,"{disp32} only supported on direct near branches");
+  }
+  if((a->flags&AIR_IAS_RAW_DEBUG)&&(a->sec[a->current].s.flags&SHF_EXECINSTR)){
+    EXTEND(a,rows,nrows,crows);
+    a->rows[a->nrows++]=(struct IasDwarfLine){.section=(uint32_t)a->current,
+      .file=0,.line=a->line,.column=0,.address=a->sec[a->current].s.size};
+  }
   /* Standalone prefixes also occur across semicolons in GNU inline asm. */
   while (!strncmp(s, "lock", 4) && (!s[4] || isspace((unsigned char)s[4])) &&
          !strstr(s,"%fs:") && !strstr(s,"%gs:") &&
@@ -1577,11 +1778,13 @@ static void x64_instruction(As *a, char *s) {
   }
   AirIasX64Insn ins = {0};
   int k = air_ias_x64_encode(s, &ins);
-  if (k != 1 && mov_absolute_immediate(a, s, &ins))
+  if (k != 1 && (mov_absolute_immediate(a, s, &ins) || movabs_symbol_immediate(a,s,&ins) || push_symbol_immediate(a, s, &ins)))
     k = 1;
   if (k != 1)
     die(a, k ? -1 : 1, "%s instruction: %.120s",
         k ? "invalid" : "unsupported", s);
+  if(force_near&&ins.fixup_kind!=AIR_X64_PLT32)
+    die(a,1,"{disp32} requires a direct symbolic branch");
   note_instruction(a, s);
   if (!ins.size || ins.size > sizeof ins.bytes)
     die(a, -1, "invalid encoder instruction length");
@@ -1602,6 +1805,7 @@ static void x64_instruction(As *a, char *s) {
     switch (ins.fixup_kind) {
     case AIR_X64_PC32: elf_kind=R_X86_64_PC32; break;
     case AIR_X64_PLT32: elf_kind=R_X86_64_PLT32; break;
+    case AIR_X64_GOTPCREL: elf_kind=R_X86_64_GOTPCREL; break;
     case AIR_X64_ABS32S: elf_kind=R_X86_64_32S; break;
     case AIR_X64_ABS32: elf_kind=R_X86_64_32; break;
     case AIR_X64_ABS64: elf_kind=R_X86_64_64; width=8; break;
@@ -1618,6 +1822,7 @@ static void x64_instruction(As *a, char *s) {
       die(a, -1, "invalid encoder fixup");
     fixup(a, (Expr){id, -1, addend, 0}, elf_kind, width,
           a->sec[a->current].s.size + ins.reloc_offset, 0);
+    a->fix[a->nf-1].force_near=force_near;
   }
   append_code(a, ins.bytes, ins.size);
 }
@@ -1660,6 +1865,8 @@ static int byte_line(As *a, char *p) {
   append_data(a, block, n, 0);
   return 1;
 }
+#include "ias_macro.inc"
+
 static void line(As *a, char *s) {
   char *start = s;
   int q = 0;
@@ -1683,7 +1890,7 @@ static void line(As *a, char *s) {
       char *e = s;
       while (e > start && isspace((unsigned char)e[-1]))
         *--e = 0;
-      statement(a, start);
+      macro_statement(a, start);
       if (a->dot_seen) {
         /* '.' was folded into a stored value; moving bytes would make it
            stale. Relaxation is skipped for this input. */
@@ -1903,6 +2110,12 @@ static size_t resolve_fixes(As *a) {
      * base plus the exact symbol value. GNU as does this for temporary labels
      * and for absolute data relocations; TLS symbols keep their identity
      * because the linker derives the thread-pointer offset from them. */
+    /* Local cross-section branch targets cannot require PLT interposition.
+       GAS -L still uses section-relative PC32 relocations while retaining
+       the named local symbols for independent placement verification. */
+    if(a->machine==EM_X86_64 && !f->explicit_reloc && plus->defined &&
+       plus->s.section>=0 && plus->s.bind==STB_LOCAL && ty==R_X86_64_PLT32)
+      ty=R_X86_64_PC32;
     int reloc_sym = e.pos;
     /* Relocation numbers are per machine: R_RISCV_64 == R_X86_64_PC32 == 2,
        so every test below must be scoped to the selected target. */
@@ -1917,7 +2130,8 @@ static size_t resolve_fixes(As *a) {
     /* RISC-V GNU as keeps the local symbol itself in relocations (including
        .L and numeric labels). AArch64 keeps only function symbols; other
        locals are folded into the section symbol plus addend. */
-    if (!(a->flags & AIR_IAS_KEEP_LOCALS) && plus->s.section >= 0 &&
+    if ((!(a->flags & AIR_IAS_KEEP_LOCALS) || plus->s.name[0] == '\001' ||
+         (a->machine==EM_X86_64 && ty==R_X86_64_PC32 && !f->explicit_reloc)) && plus->s.section >= 0 &&
         plus->s.bind == STB_LOCAL && plus->s.type != STT_SECTION &&
         !(a->sec[plus->s.section].s.flags & SHF_TLS) && !keep_symbol &&
         (temporary_symbol(plus) || absolute_reloc)) {
@@ -2074,7 +2288,7 @@ static int short_branch(As *a, const Fix *f, int *shrink, int64_t *delta,
                         int64_t *final_target) {
   Symbol *plus = f->ex.pos < 0 ? NULL : a->sym + f->ex.pos;
   if (!plus || !plus->defined || f->ex.neg >= 0 || f->size != 4 ||
-      f->explicit_reloc ||
+      f->explicit_reloc || f->force_near ||
       (f->type != R_X86_64_PC32 && f->type != R_X86_64_PLT32))
     return 0;
   Section *s = a->sec + f->sec;
@@ -2180,28 +2394,6 @@ static int relax_one(As *a, size_t index) {
     if (a->aligns[i].sec == f->sec && a->aligns[i].start > lo &&
         a->aligns[i].start < hi)
       return 0;
-  /* Do not move an inline-asm span's measured start phase. Branches fully
-     inside a span are fine: measurement and final assembly see the same span
-     internals, so their sizes agree. Outside branches are only safe after the
-     last span. */
-  bool inside = false;
-  for (size_t i = 0; i < a->nspans; i++) {
-    Span *sp = a->spans + i;
-    if (sp->sec != f->sec)
-      continue;
-    uint64_t b = a->sym[sp->begin_sym].s.value, e = a->sym[sp->end_sym].s.value;
-    if (start >= b && end <= e)
-      inside = true;
-  }
-  if (!inside)
-    for (size_t i = 0; i < a->nspans; i++) {
-      Span *sp = a->spans + i;
-      if (sp->sec != f->sec)
-        continue;
-      uint64_t b = a->sym[sp->begin_sym].s.value, e = a->sym[sp->end_sym].s.value;
-      if ((start < e && end > b) || b > start)
-        return 0;
-    }
   for (size_t i = 0; i < a->nf; i++)
     if (i != index && a->fix[i].sec == f->sec && a->fix[i].off > start &&
         a->fix[i].off < end)
@@ -2229,26 +2421,15 @@ static int relax_one(As *a, size_t index) {
   return 1;
 }
 static void relax_branches(As *a) {
-  if (a->machine != EM_X86_64 || a->no_relax)
+  if (a->machine != EM_X86_64 || a->no_relax || (a->flags & AIR_IAS_FIXED_BRANCHES))
     return;
-  /* Pair .Lair_c23_asm_span_<serial>_{b,e} labels. */
-  for (size_t i = 0; i < a->ny; i++) {
-    unsigned serial;
-    char which;
-    if (sscanf(a->sym[i].s.name, ".Lair_c23_asm_span_%u_%c", &serial, &which) != 2 ||
-        which != 'b')
-      continue;
-    char want[64];
-    snprintf(want, sizeof want, ".Lair_c23_asm_span_%u_e", serial);
-    for (size_t j = 0; j < a->ny; j++)
-      if (!strcmp(a->sym[j].s.name, want) &&
-          a->sym[j].s.section == a->sym[i].s.section) {
-        EXTEND(a, spans, nspans, cspans);
-        a->spans[a->nspans++] =
-            (Span){a->sym[i].s.section, (int)i, (int)j};
-        break;
-      }
-  }
+  /* A C-generated raw span uses the same fixed-width near encodings
+     as its measured block. Its surrounding machine bytes already contain
+     final displacements. Never shorten text branches anywhere in that TU.
+     Raw assembly without these reserved markers retains relaxation. */
+  if (a->nproofs) return;
+  for (size_t i=0;i<a->ny;++i)
+    if (!strncmp(a->sym[i].s.name,".Lair_c23_asm_span_",19)) return;
   int changed;
   do {
     changed = 0;
@@ -2353,11 +2534,56 @@ static void pad_section_ends(As *a) {
     append_target_padding(a, pad, 0);
   }
 }
+static void verify_spans(As *a) {
+  for(size_t i=0;i<a->nproofs;++i){
+    const AirIasSpanProof *p=a->proofs+i;
+    char name[64];
+    snprintf(name,sizeof name,".Lair_c23_asm_span_%u_b",p->serial);
+    int b=symbol(a,name);
+    snprintf(name,sizeof name,".Lair_c23_asm_span_%u_e",p->serial);
+    int e=symbol(a,name);
+    const Symbol *begin=a->sym+b,*end=a->sym+e;
+    if(!begin->defined||!end->defined||begin->aliased||end->aliased||
+       begin->s.bind!=STB_LOCAL||end->s.bind!=STB_LOCAL||
+       begin->s.section<0||begin->s.section!=end->s.section||
+       end->s.value<begin->s.value||end->s.value-begin->s.value!=p->length)
+      die(a,-1,"final inline assembler changed its measured instruction span %u",p->serial);
+    const struct IasElfSection *s=&a->sec[begin->s.section].s;
+    if(s->type!=SHT_PROGBITS||!(s->flags&SHF_EXECINSTR)||end->s.value>s->size)
+      die(a,-1,"final inline assembler escaped its code section at span %u",p->serial);
+    unsigned align=p->alignment;
+    if(align>1&&(s->align<align||(s->align&(align-1))||
+       (begin->s.value&(align-1))!=p->phase))
+      die(a,-1,"final inline assembler starts at a different alignment phase at span %u",p->serial);
+  }
+}
+static void raw_debug_rows(As *a) {
+  if(!(a->flags&AIR_IAS_RAW_DEBUG))return;
+  bool explicit_rows=false;
+  for(size_t i=0;i<a->nrows;++i)explicit_rows|=a->rows[i].file!=0;
+  if(explicit_rows){
+    size_t dst=0;
+    for(size_t i=0;i<a->nrows;++i)if(a->rows[i].file)a->rows[dst++]=a->rows[i];
+    a->nrows=dst;
+  }else if(a->nrows){
+    EXTEND(a,files,nfiles,cfiles);
+    unsigned file=(unsigned)a->nfiles+1;
+    a->files[a->nfiles++]=(struct IasDwarfFile){file,dupstr(a,a->file)};
+    for(size_t i=0;i<a->nrows;++i)a->rows[i].file=file;
+  }
+}
+static void ensure_noexecstack(As *a) {
+  if(!(a->flags&AIR_IAS_NOEXECSTACK))return;
+  for(size_t i=0;i<a->ns;++i)
+    if(!strcmp(a->sec[i].s.name,".note.GNU-stack"))return;
+  startsec(a,".note.GNU-stack",SHT_PROGBITS,0,0,1);
+}
 static void finish(As *a, FILE *out) {
   if (a->target->relax)
     a->target->relax(a);
   repair_alignments(a);
   pad_section_ends(a);
+  verify_spans(a);
   emit_cfi(a);
   for (size_t i = 0; i < a->ny; i++)
     resolve_alias(a, (int)i, 0);
@@ -2366,7 +2592,9 @@ static void finish(As *a, FILE *out) {
       a->sym[i].s.size = absolute(a, a->sym[i].size_expr);
       a->sym[i].pending_size = 0;
     }
+  raw_debug_rows(a);
   emit_debug(a);
+  ensure_noexecstack(a);
   emit_note(a);
   if (a->machine == EM_RISCV) {
     int id = startsec(a, ".riscv.attributes", SHT_RISCV_ATTRIBUTES, 0, 0, 0);
@@ -2388,6 +2616,13 @@ static void finish(As *a, FILE *out) {
     }
     a->current = save;
   }
+  for(size_t i=0;i<a->ns;++i)if(a->sec[i].group){
+    Symbol *sig=&a->sym[a->sec[i].group-1];
+    if(!sig->defined || sig->discarded_alias)
+      die(a,1,"COMDAT group signature must be a defined symbol: %s",sig->s.name);
+    ++a->ngroup_members;
+  }
+  if(a->ngroup_members)a->group_members=resize(a,NULL,a->ngroup_members,sizeof *a->group_members);
   a->secs = resize(a, NULL, a->ns, sizeof *a->secs);
   for (size_t i = 0; i < a->ns; i++)
     a->secs[i] = a->sec[i].s;
@@ -2425,6 +2660,9 @@ static void finish(As *a, FILE *out) {
   }
   for (size_t j = 0; j < nr; j++)
     a->rels[j].symbol = (uint32_t)a->hash[a->rels[j].symbol];
+  size_t gm=0;
+  for(size_t i=0;i<a->ns;++i)if(a->sec[i].group)
+    a->group_members[gm++]=(struct IasElfGroupMember){(uint32_t)i,(uint32_t)a->hash[a->sec[i].group-1]};
   /* GNU as lists STT_SECTION symbols first, ordered by section, then the
      remaining locals in definition order. Match that layout so symbol
      indices and relocation bytes agree with the system assembler. */
@@ -2445,6 +2683,8 @@ static void finish(As *a, FILE *out) {
     free(tmp);
     for (size_t j = 0; j < nr; j++)
       a->rels[j].symbol = (uint32_t)pos[a->rels[j].symbol];
+    for(size_t j=0;j<a->ngroup_members;++j)
+      a->group_members[j].signature=(uint32_t)pos[a->group_members[j].signature];
     free(pos);
   }
   /* GNU as marks the file ELFOSABI_GNU when it carries GNU extensions, and
@@ -2457,8 +2697,8 @@ static void finish(As *a, FILE *out) {
       gnu_osabi = true;
   struct IasElfTarget target = { (uint16_t)a->machine,
       gnu_osabi ? ELFOSABI_GNU : ELFOSABI_NONE, 0, a->eflags };
-  if (ias_elf_write_ex(out, &target, a->secs, a->ns, a->syms, ny, a->rels, nr,
-                       a->error, a->errcap) != 0)
+  if (ias_elf_write_groups(out, &target, a->secs, a->ns, a->syms, ny, a->rels, nr,
+                       a->group_members,a->ngroup_members,a->error, a->errcap) != 0)
     a->status = -1;
 }
 /* MinGW has no POSIX getline. Preserve its counted binary input contract:
@@ -2500,8 +2740,9 @@ static const IasTarget targets[] = {
    rv_text_instruction, NULL, assemblair_rv64_ex, assemblair_rv64_apply_fixup}
 };
 
-int air_ias_assemble(FILE *in, FILE *out, const char *input_name,
-                     unsigned flags, char *error, size_t error_cap) {
+static int assemble_pass(FILE *in, FILE *out, const char *input_name,
+                     unsigned flags, char *error, size_t error_cap, LayoutPlan *layout,
+                     const AirIasSpanProof *proofs,size_t count) {
   if (!in || !out || (error_cap && !error))
     return -1;
   if (error_cap)
@@ -2512,6 +2753,8 @@ int air_ias_assemble(FILE *in, FILE *out, const char *input_name,
       snprintf(error, error_cap, "out of memory");
     return -1;
   }
+  a->layout = layout;
+  a->proofs=proofs;a->nproofs=count;
   a->error = error;
   a->errcap = error_cap;
   a->file = input_name ? input_name : "<input>";
@@ -2540,12 +2783,15 @@ int air_ias_assemble(FILE *in, FILE *out, const char *input_name,
       ++a->line;
       if (memchr(a->buf, 0, n))
         die(a, -1, "NUL in assembly input");
-      if (!byte_line(a, a->buf))
+      if (a->capture_depth || a->cond_depth || !byte_line(a, a->buf))
         line(a, a->buf);
     }
     if (!feof(in) || ferror(in))
       die(a, -1, "cannot read assembly input");
-    finish(a, out);
+    if (a->capture_depth || a->cond_depth)
+      die(a, -1, "unterminated assembler macro or conditional");
+    if (layout_check(a)) a->status = 2;
+    else finish(a, out);
   }
   int status = a->status;
   for (size_t i = 0; i < a->ns; i++)
@@ -2556,6 +2802,10 @@ int air_ias_assemble(FILE *in, FILE *out, const char *input_name,
     free(a->str_chunks);
     a->str_chunks = next;
   }
+  free(a->layout_exprs);
+  free(a->layout_sites);
+  free(a->macros);
+  free(a->macro_lines);
   free(a->files);
   free(a->rows);
   free(a->debug_secs);
@@ -2567,11 +2817,36 @@ int air_ias_assemble(FILE *in, FILE *out, const char *input_name,
   free(a->cfi_sites);
   free(a->aligns);
   free(a->shorts);
-  free(a->spans);
   free(a->secs);
   free(a->syms);
   free(a->rels);
+  free(a->group_members);
   free(a->buf);
   free(a);
   return status;
+}
+
+
+int air_ias_assemble_checked(FILE *in, FILE *out, const char *input_name,
+                     unsigned flags,const AirIasSpanProof *proofs,size_t count,
+                     char *error, size_t error_cap) {
+  if (!in || !out || (error_cap && !error)) return -1;
+  LayoutPlan plan = {0};
+  fpos_t start;
+  int seekable = !(flags & AIR_IAS_TARGET_MASK) && !fgetpos(in, &start);
+  for (; plan.pass < MAX_LAYOUT_ROUNDS; ++plan.pass) {
+    int status = assemble_pass(in,out,input_name,flags,error,error_cap,&plan,proofs,count);
+    if (status != 2) return status;
+    if (!seekable || fsetpos(in,&start)) {
+      if (error_cap) snprintf(error,error_cap,"forward layout expression requires seekable input");
+      return 1;
+    }
+  }
+  if (error_cap) snprintf(error,error_cap,"assembler layout did not converge after %u passes",MAX_LAYOUT_ROUNDS);
+  return 1;
+}
+
+int air_ias_assemble(FILE *in,FILE *out,const char *name,unsigned flags,
+                     char *error,size_t error_cap) {
+  return air_ias_assemble_checked(in,out,name,flags,NULL,0,error,error_cap);
 }

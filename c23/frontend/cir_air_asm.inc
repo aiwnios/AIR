@@ -112,7 +112,15 @@ static unsigned lower_asm(Fn *s,const CirInst *i) {
     p.text=final.text;
     p.cfi_text=final.cfi_text;
   }
-  if(p.measurement||nflags||(placed&&placed->measurement)){
+  /* Native IAS measures every authored code span with fixed-width
+     branches, not just alignment-sensitive spans. Mark and independently
+     prove each emitted raw span so final IAS cannot shorten one and silently
+     invalidate AIR's already encoded control-flow displacements. The explicit
+     legacy external assembler keeps its original proof subset. */
+  const char *asm_mode=getenv("AIRCC_INTERNAL_AS");
+  bool native_asm=!asm_mode||strcmp(asm_mode,"0");
+  if(p.measurement||nflags||(placed&&placed->measurement)||
+     (native_asm&&(p.length||p.has_side_section||p.has_symbol_directive||placed))){
     PlacementMark *mark=fe_alloc(sizeof(*mark));
     *mark=(PlacementMark){.next=s->placement_marks,.raw=f->nasms,.serial=a->serial,
       .len=(unsigned)p.length,.loc=s->at,.alignment=p.code_alignment};
@@ -229,7 +237,11 @@ static size_t emit_raw_text(FILE *out,Fn *s,const AirReloc *rel,const uint8_t *b
   PlacementMark *mark=s->placement_marks;
   while(mark&&mark->raw!=r.id)mark=mark->next;
   if(mark)fprintf(out,".Lair_c23_asm_span_%u_b:\n",mark->serial);
-  fprintf(out,"\t#APP\n%s\n\t#NO_APP\n",s->raw_text[r.id]);
+  fputs("\t#APP\n",out);
+  const char *asm_mode=getenv("AIRCC_INTERNAL_AS");
+  if(!asm_mode||strcmp(asm_mode,"0"))fe_asm_write_native_text(out,s->raw_text[r.id]);
+  else fputs(s->raw_text[r.id],out);
+  fputs("\n\t#NO_APP\n",out);
   if(mark){
     fprintf(out,".Lair_c23_asm_span_%u_e:\n",mark->serial);
     PlacementMark *emitted=fe_alloc(sizeof(*emitted));*emitted=*mark;

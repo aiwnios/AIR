@@ -10,7 +10,7 @@ struct AssemblairSymbol;
 /* Target fixups, not host or object-format constants. The ELF sink translates
  * them to its relocation numbers; raw/JIT tools do not require ELF headers. */
 typedef enum { AIR_X64_NO_FIXUP, AIR_X64_PC32, AIR_X64_PLT32,
-               AIR_X64_ABS32S, AIR_X64_ABS32, AIR_X64_ABS64, AIR_X64_TPOFF32 } AirX64FixupKind;
+               AIR_X64_ABS32S, AIR_X64_ABS32, AIR_X64_ABS64, AIR_X64_TPOFF32, AIR_X64_GOTPCREL } AirX64FixupKind;
 typedef struct {
   unsigned char bytes[15];
   unsigned size;
@@ -28,7 +28,7 @@ typedef struct {
   int n, width, base, index, shift, rip, plt, indirect;
   uint64_t val;
   unsigned char segment, addr32, tpoff;
-  unsigned char vector_index_width;
+  unsigned char vector_index_width, gotpcrel;
   unsigned disp_bytes; /* 0 is the legacy/automatic ModR/M selection. */
   char sym[256];
 } AirX64Operand;
@@ -89,6 +89,7 @@ int air_ias_x64_encode_group_ri(const char *mnemonic, unsigned opcode,
  * The optional REX.W is a compatibility constraint. The shared encoder
  * reports its effect on size/fixup offset; default clients stay canonical. */
 enum { AIR_X64_BRANCH_JMP = 16, AIR_X64_BRANCH_CALL = 17 };
+bool air_x64_direct_branch_has_near(const char *mnemonic);
 int air_ias_x64_encode_symbol_branch(const struct AssemblairSymbol *target,
                                      unsigned branch, bool rex_w, AirIasX64Insn *out);
 

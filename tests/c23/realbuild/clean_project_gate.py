@@ -122,13 +122,13 @@ def wrapper(conf_path, args):
     out = Path(conf["out"])
     key = uuid.uuid4().hex
     flags = [*conf.get("flags", []), *args]
-    # The strict bootstrap/project proof requires an independent assembler
-    # consuming the exact assembly emitted by AIR. Request that route for C
-    # object generation; do not change explicit IAS tests, links or probes.
+    # The legacy assembly-witness mode explicitly verifies GNU consumption.
+    # The native witness instead verifies the exact frontend writing its
+    # integrated object, with no external assembler process.
     if (conf.get("assembly_witness") and any(a.endswith((".c", ".i")) for a in args)
             and not any(a in flags for a in ("-fintegrated-as", "-fno-integrated-as",
                                              "-S", "-E", "-M", "-MM", "-fsyntax-only"))):
-        flags.insert(0, "-fno-integrated-as")
+        flags.insert(0, "-fintegrated-as" if conf["assembly_witness"]=="integrated" else "-fno-integrated-as")
     command = [conf["cc"], *flags]
     env = os.environ.copy()
     # Audited builds deliberately require a separately executed, hashed
@@ -173,12 +173,15 @@ def wrapper(conf_path, args):
         link_driver = False
         gnu_ld = False
         assembly_products = set()
+        native_products = set()
+        native_writes = set()
         assembled_inputs = set()
         internal_inputs = set()
         internal_driver = False
         external_assembler = False
         for fn in prefix.parent.glob(prefix.name + ".*"):
             this_process_internal = False
+            this_object = None
             for ln in fn.read_text(errors="replace").splitlines():
                 if not ln.startswith(("execve(", "execveat(")):
                     if ln.startswith(("open(", "openat(", "openat2(", "creat(")):
@@ -192,6 +195,8 @@ def wrapper(conf_path, args):
                         touched = ast.literal_eval(path_match[1])
                         if this_process_internal and "O_RDONLY" in ln:
                             internal_inputs.add(touched)
+                        if this_object==touched and ("O_WRONLY" in ln or "O_RDWR" in ln or ln.startswith("creat(")):
+                            native_writes.add(touched)
                         if llvm_path(touched):
                             bad.append("opened LLVM intermediate/tool: " + touched)
                     continue
@@ -213,6 +218,7 @@ def wrapper(conf_path, args):
                 if re.search(r"(^|-)ld(\.bfd|\.gold)?$", Path(exe).name):
                     gnu_ld = True
                 this_process_internal = False
+                this_object = None
                 if Path(exe).name == "aircc":
                     driver_paths.add(exe)
                     mode = [flag for flag in av[1:] if flag in
@@ -223,6 +229,10 @@ def wrapper(conf_path, args):
                     frontend_paths.add(exe)
                     if "--emit-air-asm" in av and "-o" in av:
                         assembly_products.add(av[av.index("-o") + 1])
+                    if "--emit-air-obj" in av and "-o" in av:
+                        this_object=av[av.index("-o")+1]
+                        native_products.add(this_object)
+                        internal_driver=True
                 if assembler(Path(exe).name):
                     assembled_inputs.update(av[1:])
                     external_assembler = True
@@ -234,6 +244,7 @@ def wrapper(conf_path, args):
         if internal_driver and external_assembler:
             bad.append("external assembler executed in integrated-assembler mode")
         r["assembler_mode"] = "integrated" if internal_driver else "external"
+        r["integrated_air_objects"]=sorted(native_products & native_writes)
         r["assembled_air_outputs"] = sorted(
             assembly_products & (internal_inputs if internal_driver else assembled_inputs)
         )
@@ -246,10 +257,18 @@ def wrapper(conf_path, args):
             generating = not any(
                 opt in args for opt in ("-E", "-M", "-MM", "-fsyntax-only")
             )
-            if generating and not assembly_products:
-                bad.append("no direct airc23-fe --emit-air-asm -o assembly output")
-            if generating and "-S" not in args and not r["assembled_air_outputs"]:
-                bad.append("no assembler consumption of the direct AIR assembly")
+            # Explicit old oracle mode still demands its independent text
+            # witness. Default native mode accepts only a successfully
+            # opened direct object in the traced frontend process.
+            native_mode=conf.get("assembly_witness")!="external" and conf.get("assembly_witness") is not True
+            witnessed_object=native_mode and r["integrated_air_objects"]
+            if generating and not assembly_products and not witnessed_object:
+                bad.append("no direct airc23-fe --emit-air-asm -o assembly output or integrated object witness")
+            if generating and "-S" not in args and not (r["assembled_air_outputs"] or witnessed_object):
+                bad.append("no assembler consumption of the direct AIR assembly or integrated object witness")
+            if generating and "-S" not in args and conf.get("assembly_witness")=="integrated":
+                if not witnessed_object or external_assembler:
+                    bad.append("integrated object witness requires direct native output and no external assembler")
             if (
                 "-c" in args
                 and "-o" in args
@@ -262,7 +281,7 @@ def wrapper(conf_path, args):
                     try:
                         if (
                             elf_code_bytes(output) > 0
-                            and not r["assembled_air_outputs"]
+                            and not (r["assembled_air_outputs"] or witnessed_object)
                         ):
                             bad.append(
                                 "code-bearing object without direct AIR assembly: "
@@ -627,7 +646,7 @@ def run_gate(a):
             "target",
             (["-std=gnu11"] if a.project == "linux" else []) + a.cc_arg,
             not a.baseline,
-            assembly_witness=not a.baseline and a.project == "tinycc",
+            assembly_witness="integrated" if not a.baseline and a.project == "tinycc" else False,
         )
         host = mk_wrapper(out, gcc, "host", [], False)
         report["target_sha256"] = digest(Path(cc))

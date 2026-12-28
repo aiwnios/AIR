@@ -59,6 +59,15 @@ class CompilerAudit(unittest.TestCase):
             run = sp.run([shim, "-fintegrated-as", *args], capture_output=True)
             self.assertEqual(run.returncode, 126, run.stderr)
             self.assertIn(b"no direct airc23-fe --emit-air-asm", run.stderr)
+            native = gate.mk_wrapper(out, cc, "target", [], True, assembly_witness="integrated")
+            run = sp.run([native, *args], capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            direct, = [r for r in gate.records(out) if
+                       "-fintegrated-as" in r["argv"] and r.get("returncode")==0]
+            self.assertTrue(direct["integrated_air_objects"])
+            self.assertFalse(direct["forbidden_children"])
+            run = sp.run([native, "-fno-integrated-as", *args], capture_output=True)
+            self.assertEqual(run.returncode, 126, run.stderr)
             run = sp.run([shim, "--version"], capture_output=True)
             self.assertEqual(run.returncode, 0, run.stderr)
             metadata, = [r for r in gate.records(out) if "--version" in r["argv"]]

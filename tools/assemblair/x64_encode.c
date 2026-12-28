@@ -154,7 +154,7 @@ static void modrm(AirIasX64Insn *o,const Operand *a,int r) {
   if(a->kind==AIR_X64_OP_REG||a->kind==AIR_X64_OP_HIGH8||a->kind==AIR_X64_OP_ST){
     put(o,0xc0|((r&7)<<3)|(a->n&7),1);return;
   }
-  if(a->rip){put(o,((r&7)<<3)|5,1);if(*a->sym)fix(o,a,AIR_X64_PC32);put(o,*a->sym?0:a->val,4);return;}
+  if(a->rip){put(o,((r&7)<<3)|5,1);if(*a->sym)fix(o,a,a->gotpcrel?AIR_X64_GOTPCREL:AIR_X64_PC32);put(o,*a->sym?0:a->val,4);return;}
   /* A symbolic displacement must reserve disp32 even if a later .set
    * resolves to a small absolute number. This keeps layout stable. */
   AirX86AddrLayout l=air_x86_address_layout(a->base,a->index,(unsigned)a->shift,(unsigned)r,
@@ -311,10 +311,10 @@ static int encode_scalar(AirIasX64Insn *out,const char *name,unsigned width,
     for(j=0;j<count;++j){
       unsigned w=f->operand_width[j]?f->operand_width[j]:width;
       if(!scalar_operand(args[j],f->shape[j],(int)w,f->fields.immbytes)){
-        bool segmem=false;
-        for(unsigned k=0;k<count;++k)
-          segmem|=args[k]->kind==AIR_X64_OP_MEM&&args[k]->segment;
-        if(!segmem||w!=1||args[j]->kind!=AIR_X64_OP_HIGH8||
+        /* Legacy byte encodings accept AH/CH/DH/BH wherever the
+           register field is otherwise unrestricted. emit_fields enforces
+           the architectural no-REX rule for the complete instruction. */
+        if(w!=1||args[j]->kind!=AIR_X64_OP_HIGH8||
            (f->shape[j]!=AIR_OP_REG&&f->shape[j]!=AIR_OP_RM))break;
       }
     }
@@ -358,6 +358,9 @@ static int branch_from_name(const char *m){
   }
   return -1;
 }
+bool air_x64_direct_branch_has_near(const char *m){
+  int branch=branch_from_name(m);return branch>=0&&branch<=AIR_X64_BRANCH_JMP;
+}
 static const AirIasLegacyForm *legacy_text_name(const char *m){
   const AirIasLegacyForm *end=legacy_forms+sizeof legacy_forms/sizeof *legacy_forms;
   const AirIasLegacyForm *f=first_scalar(m,0);
@@ -373,6 +376,33 @@ static int encode_extra(AirIasX64Insn *out,const char *m,const Operand *a,int n)
   if(!strcmp(m,"pushf")){
     if(n)return 0;
     put(out,0x9c,1);return 1;
+  }
+  if(!strcmp(m,"rdpmc")){
+    if(n)return 0;
+    put(out,0x0f,1);put(out,0x33,1);return 1;
+  }
+  if(!strncmp(m,"aes",3)||!strcmp(m,"pclmulqdq")){
+    int op=!strcmp(m,"aesimc")?0xdb:!strcmp(m,"aesenc")?0xdc:
+           !strcmp(m,"aesenclast")?0xdd:!strcmp(m,"aesdec")?0xde:
+           !strcmp(m,"aesdeclast")?0xdf:!strcmp(m,"aeskeygenassist")?0xdf:
+           !strcmp(m,"pclmulqdq")?0x44:-1;
+    bool imm=!strcmp(m,"aeskeygenassist")||!strcmp(m,"pclmulqdq");
+    unsigned k=imm?1:0;
+    if(op<0||n!=(imm?3:2)||a[k+1].kind!=AIR_X64_OP_REG||
+       a[k+1].width!=16||!rm(a+k,16)||
+       (imm&&(a[0].kind!=AIR_X64_OP_IMM||a[0].val>255)))return 0;
+    const Operand *args[3]={a+k,a+k+1,a};
+    AirIasFields f={0,(unsigned char)op,imm?3:2,0x66,0,0,0,-1,1,0,-1,-1,-1,
+                    imm?2:-1,imm?1:0,AIR_PREFIX_LEGACY,0};
+    return emit_fields(out,&f,args);
+  }
+  if(!strcmp(m,"emms")){
+    if(n)return 0;
+    put(out,0x0f,1);put(out,0x77,1);return 1;
+  }
+  if(!strcmp(m,"xgetbv")){
+    if(n)return 0;
+    put(out,0x0f,1);put(out,0x01,1);put(out,0xd0,1);return 1;
   }
   if(!strcmp(m,"cpuid")||!strcmp(m,"rdtsc")||!strcmp(m,"rdtscp")||
      !strcmp(m,"lfence")||!strcmp(m,"mfence")||!strcmp(m,"sfence")){
@@ -419,10 +449,12 @@ static int encode_extra(AirIasX64Insn *out,const char *m,const Operand *a,int n)
     AirIasFields f={a[0].kind==AIR_X64_OP_MEM?w:w==2?4u:w,op,1,0xf3,0,0,0,-1,1,0,-1,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
     return emit_fields(out,&f,args);
   }
-  if(!strcmp(m,"cmpxchg")){
-    if(n!=2||a[0].kind!=AIR_X64_OP_REG)return 0;
+  if(!strncmp(m,"cmpxchg",7)&&(!m[7]||((m[7]=='b'||m[7]=='w'||m[7]=='l'||m[7]=='q')&&!m[8]))){
+    if(n!=2||(a[0].kind!=AIR_X64_OP_REG&&a[0].kind!=AIR_X64_OP_HIGH8))return 0;
     unsigned w=(unsigned)a[0].width;
-    if(!rm(&a[1],w))return 0;
+    if(w!=1&&w!=2&&w!=4&&w!=8)return 0;
+    if(m[7]&&opwidth(m,"cmpxchg",0)!=(int)w)return 0;
+    if(!rm(&a[1],w)&&!(w==1&&a[1].kind==AIR_X64_OP_HIGH8))return 0;
     const Operand *args[2]={a+1,a};
     AirIasFields f={w,(unsigned char)(w==1?0xb0:0xb1),1,0,0,0,0,-1,1,0,-1,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
     return emit_fields(out,&f,args);
@@ -433,6 +465,49 @@ static int encode_extra(AirIasX64Insn *out,const char *m,const Operand *a,int n)
     if(n!=1||a[0].kind!=AIR_X64_OP_MEM||g<0)return 0;
     const Operand *args[1]={a};
     AirIasFields f={0,0x18,1,0,0,0,0,-1,-1,0,g,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
+    return emit_fields(out,&f,args);
+  }
+  if((!strcmp(m,"movd")||!strcmp(m,"movq"))&&n==2){
+    bool to_xmm=a[1].kind==AIR_X64_OP_REG&&a[1].width==16;
+    bool from_xmm=a[0].kind==AIR_X64_OP_REG&&a[0].width==16;
+    if(to_xmm!=from_xmm) {
+      const Operand *xmm=to_xmm?a+1:a,*other=to_xmm?a:a+1;
+      if(other->kind==AIR_X64_OP_REG&&(other->width==4||other->width==8)){
+        unsigned w=(unsigned)other->width;
+        if(!strcmp(m,"movq")&&w!=8)return 0;
+        const Operand *args[2]={other,xmm};
+        AirIasFields f={w,(unsigned char)(to_xmm?0x6e:0x7e),1,0x66,0,0,0,-1,1,0,-1,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
+        return emit_fields(out,&f,args);
+      }
+    }
+  }
+  /* Legacy SSE register/memory scalar arithmetic and packed moves.
+     Operand spelling uses the XMM register class (not GPR width). */
+  if(!strcmp(m,"movapd")||!strcmp(m,"movupd")||!strcmp(m,"movups")||
+     !strcmp(m,"movss")||!strcmp(m,"movsd")||
+     !strcmp(m,"addss")||!strcmp(m,"addsd")||
+     !strcmp(m,"subss")||!strcmp(m,"subsd")||
+     !strcmp(m,"mulss")||!strcmp(m,"mulsd")||
+     !strcmp(m,"divss")||!strcmp(m,"divsd")||
+     !strcmp(m,"sqrtss")||!strcmp(m,"sqrtsd")){
+    if(n!=2)return 0;
+    bool move=!strncmp(m,"mov",3), aligned=!strcmp(m,"movapd");
+    bool packed=aligned||!strcmp(m,"movupd")||!strcmp(m,"movups");
+    bool load=a[1].kind==AIR_X64_OP_REG&&a[1].width==16&&rm(a,16);
+    bool store=move&&a[0].kind==AIR_X64_OP_REG&&a[0].width==16&&a[1].kind==AIR_X64_OP_MEM;
+    if(!load&&!store)return 0;
+    unsigned char pre=packed?(!strcmp(m,"movups")?0:0x66):m[strlen(m)-1]=='s'?0xf3:0xf2;
+    unsigned char op=move?(aligned?0x28:0x10)+(store?1:0):
+      !strncmp(m,"add",3)?0x58:!strncmp(m,"sub",3)?0x5c:
+      !strncmp(m,"mul",3)?0x59:!strncmp(m,"div",3)?0x5e:0x51;
+    const Operand *args[2]={store?a+1:a,store?a:a+1};
+    AirIasFields f={0,op,1,pre,0,0,0,-1,1,0,-1,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
+    return emit_fields(out,&f,args);
+  }
+  if(!strcmp(m,"cmpxchg8b")||!strcmp(m,"cmpxchg16b")){
+    if(n!=1||a[0].kind!=AIR_X64_OP_MEM)return 0;
+    const Operand *args[1]={a};
+    AirIasFields f={m[7]=='1'?8u:0u,0xc7,1,0,0,0,0,-1,-1,0,1,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
     return emit_fields(out,&f,args);
   }
   if(!strcmp(m,"movdqu")){
@@ -526,7 +601,7 @@ unsigned air_x64_legacy_prefix_count(const AirIasX64Insn *out){
 }
 static int finish(int status,AirIasX64Insn *out){
   if(status!=1||out->size>sizeof out->bytes)return 0;
-  if(out->fixup_kind==AIR_X64_PC32||out->fixup_kind==AIR_X64_PLT32)
+  if(out->fixup_kind==AIR_X64_PC32||out->fixup_kind==AIR_X64_PLT32||out->fixup_kind==AIR_X64_GOTPCREL)
     out->addend-=(long long)(out->size-out->reloc_offset);
   return 1;
 }

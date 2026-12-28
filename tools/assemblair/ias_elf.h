@@ -35,6 +35,15 @@ struct IasElfTarget {
     uint8_t abi_version;  /* 0 */
     uint32_t flags;       /* 0 for x86-64/AArch64; EF_RISCV_* ABI flags for RV64 */
 };
+/* Each member's signature references one defined symbol. Relocation
+   sections of grouped members join the same COMDAT in the writer. */
+struct IasElfGroupMember { uint32_t section, signature; };
+int ias_elf_write_groups(FILE *out,const struct IasElfTarget *target,
+                     const struct IasElfSection *secs,size_t ns,
+                     const struct IasElfSymbol *syms,size_t ny,
+                     const struct IasElfReloc *rels,size_t nr,
+                     const struct IasElfGroupMember *members,size_t nmembers,
+                     char *error,size_t cap);
 /* Write one little-endian ELF64 ET_REL for the requested target to a fresh
    binary stream; no seeking. 0 on success, -1 + diagnostic on failure. Caller
    must check fclose as usual. Supported relocation types per target:

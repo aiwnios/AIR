@@ -705,21 +705,15 @@ static void parse(Options *o, const Args *a) {
     if(o->sibling_calls>0 ||
        (o->sibling_at_level && !o->sibling_calls && o->sibling_default))
         push(&o->frontend,"-foptimize-sibling-calls");
-    /* The integrated assembler is the default on its x86-64 ELF target.
-       An explicitly requested external assembler, raw i386 assembly,
-       assembler passthrough flags, and -g on raw assembly inputs (which
-       require GAS --gdwarf-5 synthesis) keep the external path unless
-       -fintegrated-as itself was given. C inputs with -g emit DWARF via
-       Assemblair's ias_dwarf directly. */
-    if (o->explicit_as && !o->explicit_integrated_as) o->integrated_as=false;
-    bool debug_raw_asm=false;
-    if (o->debug)
-        for (size_t i=0;i<o->count;++i)
-            if (o->inputs[i].kind==ASM_INPUT || o->inputs[i].kind==ASM_CPP)
-                debug_raw_asm=true;
-    if (o->integrated_as && !o->explicit_integrated_as &&
-        (o->mode16 || o->assembler_flags.n || debug_raw_asm))
+    /* Native x64 uses Assemblair consistently. Merely configuring the
+       external assembler must not silently switch native inline measurement,
+       placement proof or final object generation to it. Explicit
+       -fno-integrated-as remains a compatibility/oracle mode; -m16 and
+       other ISAs retain their distinct existing policies. */
+    if ((o->target!=TARGET_X86_64 || o->mode16) && !o->explicit_integrated_as &&
+        (o->mode16 || o->explicit_as || o->assembler_flags.n)) {
         o->integrated_as=false;
+    }
 }
 
 static void print_command(const Args *cmd) {
@@ -966,7 +960,7 @@ static bool frontend_object(const Options *o, const Args *deps,
          strstr(*diagnostic,"final inline assembler starts at a different alignment phase")||
          strstr(*diagnostic,"unsupported instruction")||
          strstr(*diagnostic,"unsupported assembler directive"));
-    if (code==1&&unsupported&&!o->explicit_integrated_as) return false;
+    if (code==1&&unsupported&&!o->explicit_integrated_as && o->target!=TARGET_X86_64) return false;
     if (*diagnostic) { fprintf(stderr,"%s\n",*diagnostic); free(*diagnostic); *diagnostic=NULL; }
     exit(code);
 }
@@ -1106,6 +1100,11 @@ static int assemble_internal(const Options *o, const char *input, const char *ou
     unsigned ias_flags =
         o->target == TARGET_AARCH64 ? AIR_IAS_TARGET_AARCH64
         : o->target == TARGET_RV64 ? AIR_IAS_TARGET_RV64 : 0;
+    if(o->target==TARGET_X86_64){
+        if(o->debug)ias_flags|=AIR_IAS_RAW_DEBUG;
+        for(size_t j=0;j<o->assembler_flags.n;++j)
+            if(eq(o->assembler_flags.v[j],"--noexecstack"))ias_flags|=AIR_IAS_NOEXECSTACK;
+    }
     int status=air_ias_assemble(in,out,source_name,ias_flags,reason,reason_cap);
     if (in!=stdin) fclose(in);
     int flush=fclose(out);
@@ -1125,14 +1124,12 @@ static void assemble_external(const Options *o,InputKind kind,
 }
 /* Dispatch AIR native assembly without conflating it with LLVM emission. */
 static void assemble_native(const Options *o,InputKind kind,
-                            const char *assembly,const char *object) {
+                            const char *assembly,const char *object,const char *source_name) {
     if(o->integrated_as) {
-        if(o->debug&&(kind==ASM_INPUT||kind==ASM_CPP))
-            error("integrated assembly does not generate source-level DWARF for raw assembly",assembly);
         char reason[512]={0};
-        int status=assemble_internal(o,assembly,object,assembly,reason,sizeof reason);
+        int status=assemble_internal(o,assembly,object,source_name,reason,sizeof reason);
         if(!status) return;
-        if(status<0||o->explicit_integrated_as)
+        if(status<0||o->explicit_integrated_as||o->target==TARGET_X86_64)
             error(status==1?"unsupported by the integrated assembler":
                   "integrated assembly failed",*reason?reason:assembly);
         /* The integrated assembler deliberately reports constructs outside
@@ -1211,14 +1208,20 @@ static void compile(const Options *o) {
             error("native AIR LTO is not supported; use -emit-llvm -c for hosted x86-64 LLVM LTO bitcode",NULL);
         if (o->integrated_as && o->mode16)
             error("integrated assembly only supports x86-64 ELF", "-m16");
-        if (o->integrated_as && o->assembler_flags.n)
-            error("integrated assembly does not support assembler passthrough flags", NULL);
+        if (o->integrated_as)
+            for(size_t j=0;j<o->assembler_flags.n;++j)
+                if(o->target!=TARGET_X86_64 ||
+                   (!eq(o->assembler_flags.v[j],"--version") &&
+                    !eq(o->assembler_flags.v[j],"--noexecstack") &&
+                    !eq(o->assembler_flags.v[j],"-mrelax-relocations=no")))
+                    error("integrated assembly does not support assembler passthrough flag",o->assembler_flags.v[j]);
     }
     for (size_t j=0;j<o->assembler_flags.n;++j) if (eq(o->assembler_flags.v[j],"--version")) {
         if (o->stage!=OBJECT) error("assembler version probing requires assembly-only input with -c",NULL);
         for (size_t i=0;i<o->count;++i)
             if (o->inputs[i].kind!=ASM_INPUT && o->inputs[i].kind!=ASM_CPP)
                 error("assembler version probing requires assembly-only input with -c",NULL);
+        if(o->integrated_as){puts("AIR Assemblair (integrated x86-64 ELF assembler) 0.2");return;}
         Args cmd={0};
         push(&cmd,o->assembler); push(&cmd,"--version");
         run(o,&cmd); free(cmd.v); return;
@@ -1256,8 +1259,8 @@ static void compile(const Options *o) {
     /* Inline assembly is GNU-syntax text; only the x86-64 IAS understands it.
        RISC C code still goes through the integrated assembler directly. */
     if (setenv("AIRCC_AS",o->assembler,1)||
-        (o->integrated_as&&o->target==TARGET_X86_64&&o->stage!=ASSEMBLY
-             ?setenv("AIRCC_INTERNAL_AS","1",1):unsetenv("AIRCC_INTERNAL_AS")))
+        (o->integrated_as&&o->target==TARGET_X86_64
+             ?setenv("AIRCC_INTERNAL_AS","1",1):setenv("AIRCC_INTERNAL_AS","0",1)))
         error("cannot configure assembler",strerror(errno));
     if (o->dry) tempdir="<temporary>";
     if(o->emit_llvm){emit_llvm_units(o);return;}
@@ -1400,7 +1403,7 @@ static void compile(const Options *o) {
                         if (internal && setenv("AIRCC_INTERNAL_AS","1",1))
                             error("cannot configure assembler",strerror(errno));
                     } else {
-                        assemble_native(o,kind,as,obj);
+                        assemble_native(o,kind,as,obj,path);
                     }
                 }
                 if (linking) push(&link,obj);

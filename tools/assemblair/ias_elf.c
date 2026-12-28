@@ -173,14 +173,19 @@ static int validate_target(const struct IasElfTarget *t, const char **msg) {
     }
 }
 
-int ias_elf_write_ex(FILE *out, const struct IasElfTarget *target,
+int ias_elf_write_groups(FILE *out, const struct IasElfTarget *target,
                      const struct IasElfSection *secs, size_t ns,
                      const struct IasElfSymbol *syms, size_t ny,
                      const struct IasElfReloc *rels, size_t nr,
+                     const struct IasElfGroupMember *members,size_t nmembers,
                      char *error, size_t cap) {
     Section *sh = NULL;
     uint32_t *map = NULL;
     size_t *count = NULL;
+    uint32_t *group_for_sec=NULL,*group_sig=NULL,*rel_index=NULL;
+    size_t *group_count=NULL;
+    unsigned char *group_buf=NULL;
+    size_t ngroups=0;
     unsigned char *symbuf = NULL, *relbuf = NULL;
     Bytes st = {0}, names = {0};
     uint32_t tmp, si, yi, ni, locals = 1, li = 1, gi;
@@ -215,18 +220,44 @@ int ias_elf_write_ex(FILE *out, const struct IasElfTarget *target,
         if (ralign > 1 && (r->offset % ralign) != 0) FAIL("misaligned ELF relocation");
         if (!count[r->section]++) ++nsec;
     }
+    if(nmembers){
+        if(!members||nmembers>ns)FAIL("invalid ELF group member count");
+        group_for_sec=calloc(ns,sizeof *group_for_sec);
+        group_sig=calloc(nmembers,sizeof *group_sig);
+        group_count=calloc(nmembers,sizeof *group_count);
+        rel_index=calloc(ns,sizeof *rel_index);
+        if(!group_for_sec||!group_sig||!group_count||!rel_index)FAIL("out of memory");
+        for(size_t i=0;i<nmembers;++i){
+            uint32_t sec=members[i].section,sig=members[i].signature;
+            if(sec>=ns||sig>=ny||group_for_sec[sec]||
+               !(secs[sec].flags&SHF_GROUP)||syms[sig].section<0)
+                FAIL("invalid ELF COMDAT membership or signature");
+            size_t g=0;
+            while(g<ngroups&&group_sig[g]!=sig)++g;
+            if(g==ngroups){group_sig[ngroups++]=sig;group_count[g]=1;}
+            group_for_sec[sec]=(uint32_t)g+1;
+            group_count[g]+=1+(count[sec]!=0);
+        }
+        group_buf=calloc(ngroups+2*nmembers,4);
+        if(!group_buf)FAIL("out of memory");
+        nsec+=ngroups;
+    }
     nsec += ns + 3;
     if (nsec >= SHN_LORESERVE) FAIL("extended ELF section numbering unsupported");
     sh = calloc(nsec, sizeof *sh);
     if (!sh) FAIL("out of memory");
     si = (uint32_t)(nsec - 3); yi = si + 1; ni = si + 2;
-    uint32_t nextrel = (uint32_t)ns + 1;
+    /* ELF requires a group header to precede every member header. Keep
+       zero-based producer section numbers private; translate here. */
+    uint32_t section_base=(uint32_t)ngroups+1;
+    uint32_t nextrel = section_base+(uint32_t)ns;
     for (size_t i = 0; i < ns; ++i) {
         const struct IasElfSection *s = secs + i;
-        Section *d = sh + i + 1;
+        Section *d = sh + section_base + i;
         if (!s->name || !*s->name || !section_type(s->type) ||
             (s->align && (s->align & (s->align - 1))) ||
-            (s->flags & (SHF_LINK_ORDER | SHF_INFO_LINK | SHF_GROUP | SHF_COMPRESSED)) ||
+            (s->flags & (SHF_LINK_ORDER | SHF_INFO_LINK | SHF_COMPRESSED)) ||
+            (!!(s->flags&SHF_GROUP)!=!!(group_for_sec&&group_for_sec[i])) ||
             ((s->flags & SHF_MERGE) && !s->entsize) ||
             (s->entsize && s->size % s->entsize) ||
             (s->type != SHT_NOBITS && (s->size > SIZE_MAX || (s->size && !s->data))))
@@ -235,10 +266,11 @@ int ias_elf_write_ex(FILE *out, const struct IasElfTarget *target,
         d->type = s->type; d->flags = s->flags; d->align = s->align;
         d->entsize = s->entsize; d->data = s->data; d->size = s->size;
         if (count[i]) {
+            if(rel_index)rel_index[i]=nextrel;
             d = sh + nextrel++;
             if (addstr(&names, ".rela", s->name, &d->name)) FAIL("ELF section names exhausted");
-            d->type = SHT_RELA; d->flags = SHF_INFO_LINK; d->align = 8; d->entsize = RE;
-            d->link = si; d->info = (uint32_t)i + 1;
+            d->type = SHT_RELA; d->flags = SHF_INFO_LINK | (s->flags&SHF_GROUP); d->align = 8; d->entsize = RE;
+            d->link = si; d->info = section_base + (uint32_t)i;
             d->data = relbuf + cursor * RE; d->size = count[i] * RE;
             size_t start = cursor;
             cursor += count[i];
@@ -253,7 +285,7 @@ int ias_elf_write_ex(FILE *out, const struct IasElfTarget *target,
         uint32_t name = 0;
         if ((s->bind != STB_LOCAL && s->bind != STB_GLOBAL && s->bind != STB_WEAK) ||
             s->type > 15 || s->visibility > STV_PROTECTED) FAIL("invalid ELF symbol attributes");
-        if (s->section >= 0 && (size_t)s->section < ns) section = (uint16_t)(s->section + 1);
+        if (s->section >= 0 && (size_t)s->section < ns) section = (uint16_t)(s->section + section_base);
         else if (s->section == IAS_ELF_UNDEF) section = SHN_UNDEF;
         else if (s->section == IAS_ELF_ABS) section = SHN_ABS;
         else if (s->section == IAS_ELF_COMMON) section = SHN_COMMON;
@@ -268,6 +300,22 @@ int ias_elf_write_ex(FILE *out, const struct IasElfTarget *target,
         put32(p, name); p[4] = ELF64_ST_INFO(s->bind, s->type); p[5] = s->visibility;
         put16(p + 6, section); put64(p + 8, s->value); put64(p + 16, s->size);
     }
+    size_t group_cursor=0;
+    for(size_t g=0;g<ngroups;++g){
+        Section *d=sh+g+1;
+        if(addstr(&names,"",".group",&d->name))FAIL("ELF group names exhausted");
+        d->type=SHT_GROUP;d->align=4;d->entsize=4;
+        d->link=si;d->info=map[group_sig[g]];
+        d->data=group_buf+group_cursor*4;d->size=group_count[g]*4;
+        unsigned char *p=group_buf+group_cursor*4;
+        put32(p,1);p+=4; /* GRP_COMDAT */
+        for(size_t j=0;j<ns;++j)if(group_for_sec[j]==g+1){
+            put32(p,section_base+(uint32_t)j);p+=4;
+            if(rel_index[j]){put32(p,rel_index[j]);p+=4;}
+        }
+        group_cursor+=group_count[g];
+    }
+    if(nextrel!=si)FAIL("ELF group section count mismatch");
     for (size_t i = 0; i < nr; ++i) {
         const struct IasElfReloc *r = rels + i;
         unsigned char *p = relbuf + count[r->section]++ * RE;
@@ -324,8 +372,17 @@ done:
     if (error && cap) snprintf(error, cap, "%s", msg ? msg : "");
     free(map); free(count); free(symbuf); free(relbuf); free(sh);
     free(st.p); free(names.p);
+    free(group_for_sec);free(group_sig);free(group_count);free(rel_index);free(group_buf);
     return msg ? -1 : 0;
 #undef FAIL
+}
+
+int ias_elf_write_ex(FILE *out,const struct IasElfTarget *target,
+                     const struct IasElfSection *secs,size_t ns,
+                     const struct IasElfSymbol *syms,size_t ny,
+                     const struct IasElfReloc *rels,size_t nr,
+                     char *error,size_t cap) {
+    return ias_elf_write_groups(out,target,secs,ns,syms,ny,rels,nr,NULL,0,error,cap);
 }
 
 int ias_elf_write(FILE *out, const struct IasElfSection *secs, size_t ns,
