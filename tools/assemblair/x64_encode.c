@@ -377,6 +377,10 @@ static int encode_extra(AirIasX64Insn *out,const char *m,const Operand *a,int n)
     if(n)return 0;
     put(out,0x9c,1);return 1;
   }
+  if(!strcmp(m,"xgetbv")){
+    if(n)return 0;
+    put(out,0x0f,1);put(out,0x01,1);put(out,0xd0,1);return 1;
+  }
   if(!strcmp(m,"cpuid")||!strcmp(m,"rdtsc")||!strcmp(m,"rdtscp")||
      !strcmp(m,"lfence")||!strcmp(m,"mfence")||!strcmp(m,"sfence")){
     if(n)return 0;
