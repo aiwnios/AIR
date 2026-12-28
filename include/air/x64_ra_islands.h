@@ -151,7 +151,8 @@ static int x64ra_islands(X64Ra *p,const AirFunction *f,const AirAllocation *a,X6
       if(start<t->lo||t->end>t->hi||!x64ra_seg(&p->bank,h->id,start,t->end))goto done;
     }
     for(unsigned q=reads[id];q;q=rnext[q-1]){
-      unsigned a0=node[p->pb[q-1]].anchor;if(a0)child[q-1]=node[a0-1].id;
+      unsigned a0=node[p->pb[q-1]].anchor;if(a0){child[q-1]=node[a0-1].id;
+        if(child[q-1]&&!x64ra_child_endpoints(p,child[q-1],q-1))goto done;}
     }
   }
   x64ra_constraints(p,f,a,L,base);if(!x64ra_place_range(&p->bank,base,1))goto done;

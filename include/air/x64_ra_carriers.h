@@ -139,11 +139,15 @@ static int x64ra_carriers(X64Ra *p,const AirFunction *f,const AirAllocation *a,X
       for(unsigned t=0;t<n;t++){
         unsigned b=q[t];if(!x64ra_seg(&p->bank,c,x64ra_at(b,f->block[b].start),v[b].end))goto fail;
       }
+      for(unsigned t=0;t<cuts;t++)if(seed[t].source){
+        unsigned ref=seed[t].source-1u;
+        if(!x64ra_affinity(&p->bank,c,p->map[ref],x64ra_w(p,seed[t].pred)))goto fail;
+      }
       for(unsigned t=0;t<cuts;t++)if(!x64ra_cut_push(&p->cut,&p->ncut,&p->ccut,
             &p->site[seed[t].pred].head,c,seed[t].source))goto fail;
       for(unsigned t=0;t<joins;t++)if(!x64ra_cut_push(&p->cut,&p->ncut,&p->ccut,
            &p->site[entry[t]].reload,c,0))goto fail;
-      for(unsigned t=r;t;t=next[t-1])bind[t-1]=c;
+      for(unsigned t=r;t;t=next[t-1]){bind[t-1]=c;if(!x64ra_child_endpoints(p,c,t-1))goto fail;}
 reject:;
     }
     if(first<=p->bank.n){

@@ -10,13 +10,15 @@ typedef struct { unsigned edge,ord,block,target,lo,hi; } X64RaEdge;
 typedef struct { unsigned b,end,next; } X64RaUse;
 typedef struct {unsigned edge,ord,row,head,proof,reload,established;} X64RaSite;
 typedef struct {unsigned child,next,source;} X64RaCut;
-typedef struct {unsigned producer,consumer;uint8_t units,phase,edge;} X64RaOperand;
+typedef struct {unsigned operand,next;} X64RaLaneUse;
+typedef struct {unsigned producer,consumer;uint8_t units,phase,edge,lane;} X64RaOperand;
 typedef struct {
   AirCross *x; AirCrossLower *l;
   X64RaBinding bind; X64RaBank bank; X64RegionFreq freq;
   unsigned cap,shape_cap,regions,materialized,dead_phis,paired_moves,paired_edges,opaque,frames,extra; /* one-based object spaces */
   unsigned *read_count,*read_units,*read_end,*until,*canonical,*view_end;uint8_t *edge_read;
   X64RaOperand *operand;unsigned noperand,coperand;
+  unsigned *write_seg,*transfer_src,*fixed_head,ntransfer;X64RaLaneUse *lane_use;
   unsigned *home,*map,*var,*which,*def,*uses,*start,*end,*stamp,*queue;
   unsigned *entry_head,*entry_next,*entry_mark,*phi_region;
   uint8_t *only_region;unsigned islands,island_reads,primed,eclipsed;
@@ -34,7 +36,7 @@ typedef struct {
 static inline unsigned x64ra_at(unsigned b,unsigned i){return 4u*(i+2u*b);}
 static inline unsigned x64ra_w(const X64Ra *p,unsigned b){return p->freq_at[b];}
 static inline void x64ra_free(X64Ra *p) {
-  free(p->read_count);free(p->read_units);free(p->read_end);free(p->edge_read);free(p->until);free(p->canonical);free(p->view_end);free(p->operand);
+  free(p->fixed_head);free(p->lane_use);free(p->write_seg);free(p->transfer_src);free(p->read_count);free(p->read_units);free(p->read_end);free(p->edge_read);free(p->until);free(p->canonical);free(p->view_end);free(p->operand);
   free(p->home);free(p->map);free(p->var);free(p->which);free(p->def);free(p->uses);
   free(p->start);free(p->end);free(p->stamp);free(p->queue);free(p->edge_of);free(p->pb);
   free(p->roff);free(p->from);free(p->freq_at);free(p->first);free(p->count);free(p->use);
@@ -42,7 +44,7 @@ static inline void x64ra_free(X64Ra *p) {
   free(p->original_edge);free(p->ordinal);free(p->site);free(p->cut);free(p->proof);free(p->loop_required);
   free(p->selected_demand);free(p->parallel_call);free(p->edge);free(p->bar_pos);free(p->bar_g);free(p->bar_x);free(p->bar_id);
   free(p->bind.bridge_head);free(p->bind.bridge);free(p->bank.prices);free(p->bind.skip);free(p->bind.index);free(p->bind.length);free(p->bind.in_index);free(p->bind.in_length);free(p->bind.steps);
-  free(p->bank.obj);free(p->bank.seg);free(p->bank.link);x64_region_freq_free(&p->freq);*p=(X64Ra){0};
+  free(p->bank.obj);free(p->bank.seg);free(p->bank.link);free(p->bank.fixed);x64_region_freq_free(&p->freq);*p=(X64Ra){0};
 }
 static int x64ra_home(X64Ra *p,unsigned id) {
   AirCross *x=p->x;AirCrossLower *l=p->l;
@@ -309,6 +311,7 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
   p->shape_cap=N;
 #define RA_BUF(field,n) do{p->field=calloc((size_t)(n)+1,sizeof *p->field);if(!p->field)return 0;}while(0)
   RA_BUF(read_count,f->nv);RA_BUF(read_units,f->nv);RA_BUF(read_end,f->nv);RA_BUF(edge_read,f->nv);RA_BUF(until,f->nv);
+  RA_BUF(write_seg,f->nv);RA_BUF(transfer_src,f->nv);
   RA_BUF(map,f->nv);RA_BUF(var,f->nvars);RA_BUF(which,N);RA_BUF(def,N);RA_BUF(uses,N);RA_BUF(start,N);
   RA_BUF(first,N);RA_BUF(count,N);RA_BUF(end,f->nb);RA_BUF(stamp,f->nb);RA_BUF(queue,f->nb);
   RA_BUF(pb,f->nv);RA_BUF(edge_of,f->nv);RA_BUF(bind.skip,f->nv);RA_BUF(bind.bridge_head,f->nv);
@@ -500,6 +503,7 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
       if(v->op==AIR_VSET){
         unsigned start=at+(x64ra_dying(f,v->a,i,layout)==1u);
         if(!x64ra_seg(&p->bank,id,start,end[j]>start?end[j]:at+3))goto done;
+        p->write_seg[i]=p->bank.ns;
         end[j]=0;nwrt[j]=i;
         if(!x64ra_affinity(&p->bank,id,p->map[v->a],x64ra_w(p,b)))goto done;
       }else{
@@ -532,6 +536,7 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
   ok=1;
 done:free(bits);free(end);free(queued);free(alias);return ok;
 }
+#include "x64_ra_identities.h"
 /* A value not used in the call can be saved before any argument
  * setup. If it is itself a call operand, require the selector's certified
  * parallel argument mover. Never restore over a deferred ABI return. */
@@ -596,7 +601,7 @@ static void x64ra_constraints(X64Ra *p,const AirFunction *f,const AirAllocation 
     unsigned alternatives=allowed&call_forbid&~hard;
     for(unsigned m=alternatives;m;m&=m-1u){
       unsigned r=__builtin_ctz(m);
-      if((uint64_t)costs[r]>=o->benefit+o->aff_w)alternatives&=~(1u<<r);
+      if((uint64_t)costs[r]>=o->benefit+o->aff_w+o->fixed_w)alternatives&=~(1u<<r);
     }
     if(alternatives&&(o->price=x64ra_add_prices(&p->bank,costs)))o->bridge_mask=alternatives;
     (void)a;
@@ -643,6 +648,7 @@ static int x64ra_region_children(X64Ra *p,const AirFunction *f,const AirAllocati
     o->benefit=o->benefit>entry?o->benefit-entry:0;
     if(o->benefit&&!x64ra_seg(&p->bank,id,p->start[id],p->uses[id])){free(buf);return 0;}
   }
+  for(unsigned i=0;i<f->nv;i++)if(child[i]&&!x64ra_child_endpoints(p,child[i],i)){free(buf);return 0;}
   x64ra_constraints(p,f,a,L,base);
   if(!x64ra_place_range(&p->bank,base,1)){free(buf);return 0;}
   for(unsigned i=0;i<f->nv;i++)if(child[i]&&p->bank.obj[child[i]].color>=0){
@@ -1006,7 +1012,7 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
   p->bank.budget=128ull*(f->nv+f->nb+x->ni+32u);
   p->bank.open_cost=2u*1024u;p->bank.trace=p->trace;
   if(!x64ra_shape(p,f,a,L)){if(p->trace)fprintf(stderr,"ssa-residency decline shape blocks=%u\n",f->nb);return 0;}
-  if(!x64ra_slots(p,f,a,L)){if(p->trace)fprintf(stderr,"ssa-residency decline mutable liveness\n");return 0;}
+  if(!x64ra_slots(p,f,a,L)||!x64ra_bind_definitions(p,f,a,L)||!x64ra_fixed_endpoints(p,f,L)){if(p->trace)fprintf(stderr,"ssa-residency decline mutable liveness\n");return 0;}
   p->canonical=malloc((size_t)f->nv*sizeof *p->canonical);
   if(!p->canonical)return 0;memcpy(p->canonical,p->map,(size_t)f->nv*sizeof *p->canonical);
   if(f->frame_size>=8&&!f->nasms) {
@@ -1033,7 +1039,7 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
     }
   }
   x64ra_constraints(p,f,a,L,1);
-  if(!x64ra_place_all(&p->bank)||!x64ra_carriers(p,f,a,L)||!x64ra_islands(p,f,a,L)||!x64ra_region_children(p,f,a,L)||!x64ra_assign_slots(p,&slots)||!x64ra_verify_bank(p)||!x64ra_verify_islands(p,f,a)||!x64ra_verify_carriers(p,f,a)||!x64ra_machine_places(p,f,a)){
+  if(!x64ra_place_all(&p->bank)||!x64ra_carriers(p,f,a,L)||!x64ra_islands(p,f,a,L)||!x64ra_region_children(p,f,a,L)||!x64ra_assign_slots(p,&slots)||!x64ra_verify_bank(p)||!x64ra_verify_islands(p,f,a)||!x64ra_verify_carriers(p,f,a)||!x64ra_machine_places(p,f,a)||!x64ra_verify_definitions(p,f,a,L)){
     if(p->trace)fprintf(stderr,"ssa-residency decline interference verification\n");return 0;
   }
   a->saved_gprs=0;a->saved_xmms=0;
@@ -1070,6 +1076,7 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
    * edge blocks is the optional direct-edge optimization and respects
    * the native feature veto, including last-switch precedence. */
   if(air_function_feature_enabled(f,AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS))x64ra_thread_empty(p);
+  if(p->trace)fprintf(stderr,"ssa-transfers definitions=%u fixed=%u chain=%u\n",p->ntransfer,p->bank.nfixed,p->bank.chain_moves);
   if(p->trace)fprintf(stderr,"ssa-islands committed=%u selected_reads=%u phi_entries=%u canonical_elided=%u pair_recolors=%u\n",
     p->islands,p->island_reads,p->primed,p->eclipsed,p->bank.pair_moves);
   if(p->trace)fprintf(stderr,"ssa-residency applied blocks=%u selected=%u values=%u segments=%u slots=%u edges=%u steps=%u reload_regions=%u swaps=%llu rehomes=%llu call_bridges=%u materialized=%u dead_phis=%u remaining=%llu\n",

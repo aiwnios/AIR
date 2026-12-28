@@ -2298,6 +2298,31 @@ static void selected_interval_contract(void){
   obj[2].color=-1;assert(x64ra_location_at(&p,0,2,0,&r,&slot)<0);
   free(p.view_end);free(p.bank.seg);
 }
+static void selected_transfer_contract(void){
+  AirVar var={.type=AIR_U64};AirValue v[]={V(VGET,0,0,0),V(ADD,0,0,0),V(NOP,0,0,0),
+    V(VSET,1,0,0),V(NOP,0,0,0),V(ADD,1,1,0)};
+  AirBlock bb={.end=6};AirFunction f={.vars=&var,.nvars=1,.v=v,.nv=6,.block=&bb,.nb=1};
+  AirCrossValue cv[3]={[1]={.type=AIR_U64,.root=1}};AirCross x={.value=cv,.max_id=1};AirCrossLower l={0};
+  X64Layout L={0};unsigned pb[6]={0},last[]={2,6,0,4,0,6},rend[]={2,6,0,0,0,0},map[]={2,1,0,0,0,0},
+    homes[]={2},c[]={0,1,0},def[]={0,1,0},which[]={0,2,0},start[]={0,5,0},freq[]={1},writes[6]={0},proof[6]={0};
+  int spill[]={-1,-1,-1,-1,-1,-1};unsigned edge[6]={0};uint8_t ed[6]={0},skip[]={1,0,0,0,0,0};
+  AirAllocation a={.last=last,.spill=spill};X64RaObj obj[3]={[1]={.benefit=4},[2]={.kind=1,.benefit=5}};
+  X64Ra p={.x=&x,.l=&l,.var=homes,.pb=pb,.freq_at=freq,.count=c,.which=which,.def=def,.start=start,.read_end=rend,
+    .edge_of=edge,.edge_read=ed,.bank={.obj=obj,.n=2},.bind={.skip=skip},.map=map,.write_seg=writes,.transfer_src=proof};
+  assert(x64ra_seg(&p.bank,2,0,5)&&x64ra_seg(&p.bank,2,13,16)&&x64ra_seg(&p.bank,1,5,21));
+  writes[3]=2;assert(x64ra_affinity(&p.bank,1,2,1));
+  /* An old observation in the destination's hole prevents early definition. */
+  p.bank.seg[1].end=6;assert(x64ra_bind_definitions(&p,&f,&a,&L)&&!p.ntransfer);p.bank.seg[1].end=5;
+  assert(x64ra_bind_definitions(&p,&f,&a,&L)&&p.ntransfer==1&&skip[3]&&map[1]==2&&!p.bank.nlink);
+  assert(p.bank.seg[2].start==5&&p.bank.seg[2].end==21&&obj[2].benefit==6);
+  p.canonical=map;assert(x64ra_verify_definitions(&p,&f,&a,&L));
+  v[2]=V(VGET,0,0,0);last[2]=3;assert(!x64ra_verify_definitions(&p,&f,&a,&L));v[2]=V(NOP,0,0,0);last[2]=0;
+  v[4]=V(VSET,0,0,0);last[4]=5;assert(!x64ra_verify_definitions(&p,&f,&a,&L));v[4]=V(NOP,0,0,0);last[4]=0;
+  cv[1].home=1;assert(!x64ra_verify_definitions(&p,&f,&a,&L));cv[1].home=0;
+  v[3].aux=1;assert(!x64ra_verify_definitions(&p,&f,&a,&L));v[3].aux=0;
+  p.ntransfer=0;proof[3]=0;assert(!x64ra_verify_definitions(&p,&f,&a,&L));p.ntransfer=proof[3]=1;
+  skip[3]=0;assert(!x64ra_verify_definitions(&p,&f,&a,&L));free(p.bank.seg);free(p.bank.link);
+}
 static void selected_choice_contracts(void){
   AirValue val[]={V(ARG,0,0,0),V(ARG,0,0,1),V(ADD,0,1,0),V(ADD,0,1,0),
     V(NOP,0,0,0),V(NOP,0,0,0),V(MEMCPY_SMALL,2,3,8)};
@@ -2529,7 +2554,7 @@ static void fully_covered_phi(void){
   free(p.entry_head);free(p.entry_mark);free(p.entry_next);free(p.bind.steps);
 }
 int main(void) {
-  fully_covered_phi();typed_edges_and_island_contracts();
+  selected_transfer_contract();fully_covered_phi();typed_edges_and_island_contracts();
   selected_interval_contract();selected_choice_contracts();cyclic_native_contract(0);cyclic_native_contract(1);cyclic_native_contract(2);placed_native_branches();selected_reload_ledger();
   cross_f32_reg_alloc();
   regional_incoming_stack_args_preserve_regs();

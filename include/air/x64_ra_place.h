@@ -14,12 +14,14 @@ typedef struct {
 typedef struct {
   uint64_t benefit;               /* dynamic memory alternative, non-negative */
   unsigned first,origin,parent,aff,aff_w,price,split_allowed,degree,nseg; /* aff heads all incident copy events */
+  unsigned fixed,fixed_w;
   uint16_t mask,bridge_mask;
   uint8_t cls,kind,evicted,bridge;
   int color,slot;
 } X64RaObj;
 typedef struct {unsigned peer,next,weight;} X64RaLink;
 typedef struct {
+  X64RaLink *fixed;unsigned nfixed,cfixed,chain_moves;
   X64RaLink *link; unsigned nlink,link_cap,open_count[16],pair_moves;
   X64RaObj *obj; X64RaSeg *seg;
   uint32_t (*prices)[16]; unsigned nprice,price_cap;
@@ -104,9 +106,24 @@ static inline void x64ra_color(X64RaBank *p,unsigned id,int r) {
  * several target edges and a value may participate in several unrelated
  * copy families. Grouping by current color keeps bids constant per color. */
 static inline void x64ra_scores(const X64RaBank *p,unsigned id,uint64_t hits[16]){
+  for(unsigned k=p->obj[id].fixed;k;k=p->fixed[k].next)hits[p->fixed[k].peer]+=p->fixed[k].weight;
   for(unsigned k=p->obj[id].aff;k;k=p->link[k].next){
     X64RaLink e=p->link[k];int r=p->obj[e.peer].color;if(r>=0)hits[r]+=e.weight;
   }
+}
+/* Sparse unary transfer endpoints; at most 16 prices per object. A
+ * repeated argument in two lanes is two real moves, never two hits for
+ * the same assignment. Unavailable lanes cannot win the legality test. */
+static inline int x64ra_fixed(X64RaBank *p,unsigned id,unsigned reg,unsigned w){
+  if(!id||id>p->n||reg>=16||!w)return 0;
+  X64RaObj *o=p->obj+id;o->fixed_w=UINT_MAX-o->fixed_w<w?UINT_MAX:o->fixed_w+w;
+  for(unsigned k=o->fixed;k;k=p->fixed[k].next)if(p->fixed[k].peer==reg){
+    unsigned old=p->fixed[k].weight;p->fixed[k].weight=UINT_MAX-old<w?UINT_MAX:old+w;return 1;
+  }
+  if(p->nfixed>=131072u)return 0;
+  if(p->nfixed+1u>=p->cfixed){unsigned cap=p->cfixed?2u*p->cfixed:64u;
+    void *s=realloc(p->fixed,(size_t)cap*sizeof *p->fixed);if(!s)return 0;p->fixed=s;p->cfixed=cap;}
+  p->fixed[++p->nfixed]=(X64RaLink){reg,o->fixed,w};o->fixed=p->nfixed;return 1;
 }
 static inline uint64_t x64ra_pair_weight(const X64RaBank *p,unsigned a,unsigned b){
   uint64_t w=0;for(unsigned k=p->obj[a].aff;k;k=p->link[k].next)
@@ -276,4 +293,67 @@ static inline int x64ra_refine(X64RaBank *p){
   }
   free(q);return 1;
 }
-static inline int x64ra_place_all(X64RaBank *p){return x64ra_place_range(p,1,1)&&x64ra_refine(p);}
+/* A missed transfer may need a *physical permutation*, not a spill.
+ * Try a resident at the peer's/fixed operand's color. If a distinct
+ * incumbent intersects, test its old actor color AND other clear colors.
+ * Recompute exact incidence of both endpoints after temporarily removing
+ * them: every match is paid once, with correct bridge and callee-open
+ * costs. No displacement chain or saved global coloring is constructed. */
+static inline void x64ra_swap_toward(X64RaBank *p,unsigned id,unsigned target,uint64_t *work){
+  X64RaObj *a=p->obj+id;int old=a->color;
+  if(old<0||target==(unsigned)old||!((a->mask|a->bridge_mask)&(1u<<target)))return;
+  unsigned size=1u+a->nseg+a->degree;
+  if(*work<size)return;*work-=size;
+  X64RaVictims v={0};
+  for(unsigned k=a->first;k;k=p->seg[k].next)
+    if(!x64ra_query(p,p->tree[a->cls][target],p->seg[k].start,p->seg[k].end,&v,UINT64_MAX)||v.n>1)return;
+  unsigned peer=v.n?v.ids[0]:0;X64RaObj *b=peer?p->obj+peer:NULL;
+  if(b&&(*work<b->nseg+b->degree+1u||b->color!=(int)target||b->evicted))return;
+  if(b)*work-=b->nseg+b->degree+1u;
+  unsigned opened=p->opened;x64ra_color(p,id,-1);if(b)x64ra_color(p,peer,-1);
+  uint64_t ah[16]={0},bh[16]={0};x64ra_scores(p,id,ah);if(b)x64ra_scores(p,peer,bh);
+  int64_t prior=x64ra_return(p,id,old,ah)+(b?x64ra_return(p,peer,(int)target,bh):0)-
+    (int64_t)__builtin_popcount(opened&~p->opened)*p->open_cost;
+  int pick=-1,accept=0;
+  if(x64ra_clear(p,id,target)){
+    x64ra_color(p,id,(int)target);
+    int64_t actor=x64ra_return(p,id,(int)target,ah)-
+      (int64_t)(!a->cls&&(p->saved&(1u<<target))&&p->open_count[target]==1u)*p->open_cost;
+    if(!b){accept=actor>prior;}
+    else for(unsigned m=(b->mask|b->bridge_mask)&~(1u<<target);m&&p->budget;m&=m-1u){
+      unsigned r=__builtin_ctz(m);
+      int64_t val=actor+x64ra_return(p,peer,(int)r,bh);
+      if(!b->cls&&(p->saved&~p->opened&(1u<<r)))val-=p->open_cost;
+      if(val>prior&&x64ra_clear(p,peer,r)){pick=(int)r;prior=val;accept=1;}
+    }
+    x64ra_color(p,id,-1);
+  }
+  if(accept){old=(int)target;a->bridge=!(a->mask&(1u<<target));
+    if(b)b->bridge=!(b->mask&(1u<<pick));++p->chain_moves;}
+  x64ra_color(p,id,old);if(b)x64ra_color(p,peer,accept?pick:(int)target);
+}
+static inline int x64ra_transport_refine(X64RaBank *p){
+  unsigned n=p->nlink/2u+p->nfixed;if(!n)return 1;
+  X64RaPriority *q=malloc((size_t)n*sizeof *q);
+  unsigned *owner=calloc((size_t)p->nfixed+1u,sizeof *owner);
+  if(!q||!owner){free(q);free(owner);return 0;}
+  unsigned j=0;
+  for(unsigned k=1;k<=p->nlink;k+=2)q[j++]=(X64RaPriority){p->link[k].weight,k};
+  for(unsigned i=1;i<=p->n;i++)for(unsigned k=p->obj[i].fixed;k;k=p->fixed[k].next){
+    owner[k]=i;q[j++]=(X64RaPriority){p->fixed[k].weight,p->nlink+k};
+  }
+  if(j!=n){free(owner);free(q);return 0;}
+  qsort(q,n,sizeof *q,x64ra_priority);
+  uint64_t work=8ull*(p->ns+n+1u);
+  for(unsigned i=0;i<n&&work&&p->budget;i++){
+    unsigned k=q[i].id;
+    if(k>p->nlink){k-=p->nlink;x64ra_swap_toward(p,owner[k],p->fixed[k].peer,&work);continue;}
+    unsigned a=p->link[k+1].peer,b=p->link[k].peer;
+    if(p->obj[b].color>=0)x64ra_swap_toward(p,a,(unsigned)p->obj[b].color,&work);
+    if(p->obj[a].color>=0)x64ra_swap_toward(p,b,(unsigned)p->obj[a].color,&work);
+  }
+  free(owner);free(q);return 1;
+}
+static inline int x64ra_place_all(X64RaBank *p){
+  return x64ra_place_range(p,1,1)&&x64ra_refine(p)&&x64ra_transport_refine(p);
+}

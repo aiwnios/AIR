@@ -13,7 +13,44 @@ static uint64_t *at(uint64_t *state,X64RaPlace a){
   return &state[a.kind==X64_RA_GPR?a.id:a.kind==X64_RA_XMM?16+a.id:32+a.id];
 }
 static uint64_t value(uint64_t *state,X64RaPlace a){return a.kind==X64_RA_CONST?a.id:*at(state,a);}
+static int64_t transport_score(const X64RaBank *b){
+  int64_t s=0;unsigned opened=0;
+  for(unsigned i=1;i<=b->n;i++){
+    const X64RaObj *o=b->obj+i;int r=o->color;if(r<0)continue;
+    s+=(int64_t)o->benefit;
+    if(!(o->mask&(1u<<r)))s-=x64ra_bridge_cost(b,o,(unsigned)r);
+    if(!o->cls)opened|=b->saved&(1u<<r);
+    for(unsigned k=o->fixed;k;k=b->fixed[k].next)if(b->fixed[k].peer==(unsigned)r)s+=b->fixed[k].weight;
+  }
+  for(unsigned j=1;j<=b->nlink;j+=2){
+    int r=b->obj[b->link[j].peer].color;
+    if(r>=0&&r==b->obj[b->link[j+1].peer].color)s+=b->link[j].weight;
+  }
+  return s-(int64_t)__builtin_popcount(opened)*b->open_cost;
+}
+static int transfer_oracle(void){
+  unsigned better=0;
+  for(unsigned run=0;run<2048;run++){
+    X64RaObj o[11]={0};X64RaBank b={.obj=o,.n=10,.saved=12,.open_cost=11,.budget=50000};
+    for(unsigned i=1;i<=b.n;i++){
+      unsigned lo=sample()%24,hi=lo+1u+sample()%7;
+      o[i]=(X64RaObj){.mask=(uint16_t)(1u+(sample()%15)),.benefit=40u+sample()%101u,.split_allowed=13};
+      o[i].bridge_mask=15&~o[i].mask;
+      CHECK(x64ra_seg(&b,i,lo,hi)&&x64ra_fixed(&b,i,sample()%4,1u+sample()%24));
+    }
+    for(unsigned i=0;i<20;i++){unsigned a=1u+sample()%10u,c=1u+sample()%10u;
+      CHECK(x64ra_affinity(&b,a,c,1u+sample()%28));}
+    CHECK(x64ra_place_range(&b,1,1)&&x64ra_refine(&b));int64_t before=transport_score(&b);
+    CHECK(x64ra_transport_refine(&b));int64_t after=transport_score(&b);
+    CHECK(after>=before);better+=(after>before);
+    for(unsigned a=1;a<=b.n;a++)for(unsigned c=1;c<a;c++)if(o[a].color>=0&&o[a].color==o[c].color){
+      X64RaSeg x=b.seg[o[a].first],y=b.seg[o[c].first];CHECK(x.end<=y.start||y.end<=x.start);}
+    free(b.seg);free(b.link);free(b.fixed);
+  }
+  CHECK(better>0);printf("2048 exact transport placements: %u strictly improved\n",better);return 0;
+}
 int main(void){
+  CHECK(!transfer_oracle());
   X64RaPlace t={X64_RA_GPR,15};X64RaProgram p;X64RaCopy c[32];uint64_t before[64],after[64];
   for(unsigned test=0;test<2048;test++){
     unsigned n=1+sample()%32;

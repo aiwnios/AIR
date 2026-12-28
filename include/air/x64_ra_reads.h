@@ -85,7 +85,16 @@ static int x64ra_record_reads(X64Ra *p,const AirFunction *f,const AirAllocation 
         const AirCall *c=f->calls+v->aux;
         if(!c->is_short)RA_READ(v->a,i,2,0);
         if(c->has_vargc_val)RA_READ(c->vargc_val,i,2,0);
-        for(unsigned j=0;j<c->nargs;j++)RA_READ(f->call_args[c->arg_start+j].val,i,1,0);
+        for(unsigned j=0;j<c->nargs;j++){
+          unsigned src=f->call_args[c->arg_start+j].val,prior=p->noperand;
+          RA_READ(src,i,1,0);
+          /* Only this selected ordinary parallel GPR path is certified to
+           * omit an identity move. Do not assign a physical preference
+           * to a folded address leaf or to the separate hidden argc. */
+          if(p->parallel_call[i]&&!c->is_sibling_tail&&!c->musttail&&j<L->abi.n_int_args&&
+             p->noperand==prior+1u&&p->operand[prior].producer==src)
+            p->operand[prior].lane=(uint8_t)(1u+L->abi.int_args[j]);
+        }
         continue;
       }
       unsigned ids[5],n=x64_machine_inputs(v,L,i,ids);
