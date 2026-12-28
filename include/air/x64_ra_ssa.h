@@ -18,11 +18,12 @@ typedef struct {
   unsigned cap,shape_cap,regions,materialized,dead_phis,paired_moves,paired_edges,opaque,frames,extra; /* one-based object spaces */
   unsigned *read_count,*read_units,*read_end,*until,*canonical,*view_end;uint8_t *edge_read;
   X64RaOperand *operand;unsigned noperand,coperand;
-  unsigned *write_seg,*transfer_src,*fixed_head,ntransfer;X64RaLaneUse *lane_use;
+  unsigned *write_seg,*transfer_src,*transfer_seg,*fixed_head,*web,ntransfer,nwebs;X64RaLaneUse *lane_use;
   unsigned *home,*map,*var,*which,*def,*uses,*start,*end,*stamp,*queue;
   unsigned *entry_head,*entry_next,*entry_mark,*phi_region;
   uint8_t *only_region;unsigned islands,island_reads,primed,eclipsed;
   unsigned *edge_of,*pb,*roff,*from,*freq_at,*first,*count;
+  float *scaled_freq;
   X64RaUse *use; unsigned nu,ucap;
   X64RaEdge *edge;unsigned ne,ecap;
   unsigned *original_edge,*ordinal;X64RaSite *site;X64RaCut *cut,*proof;unsigned ncut,ccut,nproof,cproof;
@@ -35,11 +36,14 @@ typedef struct {
 } X64Ra;
 static inline unsigned x64ra_at(unsigned b,unsigned i){return 4u*(i+2u*b);}
 static inline unsigned x64ra_w(const X64Ra *p,unsigned b){return p->freq_at[b];}
+static inline unsigned x64ra_var_obj(const X64Ra *p,unsigned vi,unsigned vid){
+  return p->web&&p->web[vi]?p->web[vi]:p->var[vid];
+}
 static inline void x64ra_free(X64Ra *p) {
-  free(p->fixed_head);free(p->lane_use);free(p->write_seg);free(p->transfer_src);free(p->read_count);free(p->read_units);free(p->read_end);free(p->edge_read);free(p->until);free(p->canonical);free(p->view_end);free(p->operand);
+  free(p->fixed_head);free(p->lane_use);free(p->write_seg);free(p->transfer_src);free(p->transfer_seg);free(p->web);free(p->read_count);free(p->read_units);free(p->read_end);free(p->edge_read);free(p->until);free(p->canonical);free(p->view_end);free(p->operand);
   free(p->home);free(p->map);free(p->var);free(p->which);free(p->def);free(p->uses);
   free(p->start);free(p->end);free(p->stamp);free(p->queue);free(p->edge_of);free(p->pb);
-  free(p->roff);free(p->from);free(p->freq_at);free(p->first);free(p->count);free(p->use);
+  free(p->roff);free(p->from);free(p->freq_at);free(p->scaled_freq);free(p->first);free(p->count);free(p->use);
   free(p->phi_region);free(p->only_region);free(p->entry_head);free(p->entry_next);free(p->entry_mark);
   free(p->original_edge);free(p->ordinal);free(p->site);free(p->cut);free(p->proof);free(p->loop_required);
   free(p->selected_demand);free(p->parallel_call);free(p->edge);free(p->bar_pos);free(p->bar_g);free(p->bar_x);free(p->bar_id);
@@ -115,23 +119,70 @@ static unsigned x64ra_weight(float x) {
   if(!(x>0))return 0;if(x>=65536.f)return 1u<<26;
   unsigned w=(unsigned)(x*1024.f+.5f);return w?w:1;
 }
+/* Unprofiled static allocation weight: normalize each cyclic SCC so its
+ * outermost loop header gets its depth weight (8^d) while preserving the
+ * exact Markov/flow ratios across switch fan-out, branches, and inner loops.
+ * Measured profiles always retain exact observed frequencies untouched. */
+static float *x64ra_scale_freqs(const X64RegionFreq *rf,const AirFlow *g) {
+  unsigned n=g->n;
+  float *sf=calloc(n+1u,sizeof *sf);
+  if(!sf)return NULL;
+  if(rf->measured){
+    for(unsigned b=0;b<n;b++)sf[b]=g->reachable[b]?x64_rf_block_freq(rf,b):0.f;
+    return sf;
+  }
+  uint8_t *min_d=malloc(n+1u);
+  float *base_f=calloc(n+1u,sizeof *base_f);
+  if(!min_d||!base_f){free(min_d);free(base_f);free(sf);return NULL;}
+  memset(min_d,255,n+1u);
+  for(unsigned b=0;b<n;b++){
+    if(!g->reachable[b]||!rf->depth[b])continue;
+    unsigned c=g->component[b];
+    if(rf->depth[b]<min_d[c])min_d[c]=rf->depth[b];
+  }
+  for(unsigned b=0;b<n;b++){
+    if(!g->reachable[b]||!rf->depth[b])continue;
+    unsigned c=g->component[b];
+    if(rf->depth[b]==min_d[c]){
+      float f=x64_rf_block_freq(rf,b);
+      if(f>base_f[c])base_f[c]=f;
+    }
+  }
+  for(unsigned b=0;b<n;b++){
+    if(!g->reachable[b])continue;
+    float f=x64_rf_block_freq(rf,b);
+    if(!rf->depth[b]){sf[b]=f;continue;}
+    unsigned c=g->component[b];
+    float dw=x64_rf_depth_weight(rf->depth[b]);
+    float bw=rf->branch_w?rf->branch_w[b]:1.f;
+    float ratio=base_f[c]>0.f?(f/base_f[c]):1.f;
+    if(ratio<0.25f)ratio=0.25f;
+    else if(ratio>1.f)ratio=1.f;
+    float s=dw*bw*ratio;
+    if(f>s)s=f;
+    if(s>4.f*dw)s=4.f*dw;
+    sf[b]=s;
+  }
+  free(min_d);free(base_f);return sf;
+}
 /* Project the physical CSR onto the selector view. No new dominator, SCC,
  * switch-target, or synthetic-indirect analysis: split blocks subdivide one
  * exactly specified real edge. Keep reverse order and duplicate targets. */
 static int x64ra_cfg(X64Ra *p,const AirFunction *f) {
   AirCrossLower *l=p->l;AirFlow *g=&p->x->graph;unsigned n=f->nb,ne=g->off[g->n];
   p->roff=calloc(n+1,sizeof *p->roff);p->from=calloc((size_t)2*ne+1,sizeof *p->from);
-  p->freq_at=calloc(n,sizeof *p->freq_at);unsigned *pos=malloc(n*sizeof *pos);
+  p->freq_at=calloc(n,sizeof *p->freq_at);p->scaled_freq=x64ra_scale_freqs(&p->freq,g);
+  unsigned *pos=malloc(n*sizeof *pos);
   p->original_edge=calloc(2ull*ne+1,sizeof *p->original_edge);p->ordinal=calloc(ne+1u,sizeof *p->ordinal);
   p->site=calloc(n,sizeof *p->site);p->loop_required=calloc(p->x->max_id+1u,1);
-  if(!p->roff||!p->from||!p->freq_at||!pos||!p->original_edge||!p->ordinal||!p->site||!p->loop_required){free(pos);return 0;}
+  if(!p->roff||!p->from||!p->freq_at||!p->scaled_freq||!pos||!p->original_edge||!p->ordinal||!p->site||!p->loop_required){free(pos);return 0;}
   for(unsigned b=0;b<g->n;b++)for(unsigned j=g->roff[b];j<g->roff[b+1];j++)p->ordinal[p->x->edge[j]]=j-g->roff[b];
   for(unsigned b=0;b<g->n;b++){
-    unsigned nb=l->block_map[b];p->freq_at[nb]=x64ra_weight(x64_rf_block_freq(&p->freq,b));
+    unsigned nb=l->block_map[b];p->freq_at[nb]=x64ra_weight(p->scaled_freq[b]);
     for(unsigned e=g->off[b];e<g->off[b+1];e++){
       unsigned s=g->to[e],sb=l->block_map[s],mid=l->split_map[e];
       if(g->reachable[b]){++p->roff[sb+1];if(mid)++p->roff[mid+1];}
-      if(mid)p->freq_at[mid]=x64ra_weight(x64_region_edge_ordinal_freq(g,&p->freq,b,e));
+      if(mid)p->freq_at[mid]=x64ra_weight(p->scaled_freq[b]*p->freq.edge_share[e]);
     }
   }
   for(unsigned b=0;b<n;b++)p->roff[b+1]+=p->roff[b];
@@ -143,13 +194,18 @@ static int x64ra_cfg(X64Ra *p,const AirFunction *f) {
     const AirBlock *bb=f->block+pred;
     if((mid||g->off[b+1]==g->off[b]+1)&&
        (bb->exit==AIR_JMP?bb->target==s:bb->exit==AIR_NEXT&&s==pred+1)){
-      if(p->site[pred].edge){free(pos);return 0;}
+      if(p->site[pred].edge){if(p->trace>1)fprintf(stderr,"ssa-cfg dup site pred=%u old=%u new=%u\n",pred,p->site[pred].edge,e+1);free(pos);return 0;}
       p->site[pred]=(X64RaSite){.edge=e+1,.ord=p->ordinal[e]};
     }
   }
   for(unsigned j=0;j<p->ne;j++){
     const X64RaEdge *e=p->edge+j;
-    if(e->block>=n||p->site[e->block].edge!=e->edge+1||p->site[e->block].ord!=e->ord){free(pos);return 0;}
+    if(e->block>=n||p->site[e->block].edge!=e->edge+1||p->site[e->block].ord!=e->ord){
+      if(p->trace>1)fprintf(stderr,"ssa-cfg mismatch j=%u block=%u exit=%u target=%u site_e=%u want_e=%u site_o=%u want_o=%u\n",
+        j,e->block,e->block<n?(unsigned)f->block[e->block].exit:99u,e->block<n?f->block[e->block].target:99u,
+        e->block<n?p->site[e->block].edge:0u,e->edge+1,e->block<n?p->site[e->block].ord:0u,e->ord);
+      free(pos);return 0;
+    }
     p->site[e->block].row=j+1;
   }
   free(pos);return 1;
@@ -306,12 +362,12 @@ static int x64ra_selected_demands(X64Ra *p,const AirFunction *f,const AirAllocat
 #include "x64_ra_reads.h"
 static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout *L) {
   AirCross *x=p->x;AirCrossLower *l=p->l;
-  unsigned N=p->extra+f->nv+1u;
+  unsigned N=p->extra+2u*f->nv+16u;
   if(N>p->cap)N=p->cap;
   p->shape_cap=N;
 #define RA_BUF(field,n) do{p->field=calloc((size_t)(n)+1,sizeof *p->field);if(!p->field)return 0;}while(0)
   RA_BUF(read_count,f->nv);RA_BUF(read_units,f->nv);RA_BUF(read_end,f->nv);RA_BUF(edge_read,f->nv);RA_BUF(until,f->nv);
-  RA_BUF(write_seg,f->nv);RA_BUF(transfer_src,f->nv);
+  RA_BUF(write_seg,f->nv);RA_BUF(transfer_src,f->nv);RA_BUF(transfer_seg,f->nv);RA_BUF(web,f->nv);
   RA_BUF(map,f->nv);RA_BUF(var,f->nvars);RA_BUF(which,N);RA_BUF(def,N);RA_BUF(uses,N);RA_BUF(start,N);
   RA_BUF(first,N);RA_BUF(count,N);RA_BUF(end,f->nb);RA_BUF(stamp,f->nb);RA_BUF(queue,f->nb);
   RA_BUF(pb,f->nv);RA_BUF(edge_of,f->nv);RA_BUF(bind.skip,f->nv);RA_BUF(bind.bridge_head,f->nv);
@@ -448,8 +504,17 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
   }
   return x64ra_ranges(p,f);
 }
+static unsigned x64ra_uf_find(unsigned *uf,unsigned x) {
+  while(uf[x]!=x){uf[x]=uf[uf[x]];x=uf[x];}
+  return x;
+}
+static void x64ra_uf_union(unsigned *uf,unsigned a,unsigned b) {
+  a=x64ra_uf_find(uf,a);b=x64ra_uf_find(uf,b);
+  if(a!=b){if(a<b)uf[b]=a;else uf[a]=b;}
+}
 /* Opaque mutable names have no SSA definition. Compute only their true
- * read-before-write dataflow, and keep each disconnected block interval.
+ * read-before-write dataflow, split disconnected def-use webs into
+ * independent allocnos (with zero edge moves), and keep each block interval.
  * A stable block snapshot can denote the same object only through the
  * last actual selected use, not merely to the next adapter record. */
 static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,const X64Layout *layout) {
@@ -459,20 +524,29 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
   if((size_t)nw*nb>1u<<20)return 0;
   size_t words=(size_t)nw*nb;
   uint64_t *bits=calloc(4*words,sizeof *bits);
-  unsigned *end=calloc((size_t)3*ns,sizeof *end);
-  uint8_t *queued=calloc(nb,1);unsigned *alias=calloc(p->bank.n+1u,sizeof *alias);
-  if(!bits||!end||!queued||!alias){free(bits);free(end);free(queued);free(alias);return 0;}
+  unsigned *end=calloc((size_t)5*ns,sizeof *end);
+  uint8_t *queued=calloc(nb,1);
+  unsigned *vhead=calloc(ns,sizeof *vhead),*vnext=calloc(f->nv+1u,sizeof *vnext);
+  unsigned *enode=calloc(nb,sizeof *enode),*xnode=calloc(nb,sizeof *xnode);
+  unsigned *alias=NULL,*uf=NULL,*rmap=NULL;unsigned uf_cap=0;
+  if(!bits||!end||!queued||!vhead||!vnext||!enode||!xnode){
+    free(bits);free(end);free(queued);free(vhead);free(vnext);free(enode);free(xnode);return 0;
+  }
   uint64_t *def=bits+words,*in=def+words,*out=in+words;
-  unsigned *nwrt=end+ns,*stamp=nwrt+ns,top=0;int ok=0;
-  for(unsigned b=0;b<nb;b++){
+  unsigned *nwrt=end+ns,*stamp=nwrt+ns,*ew=stamp+ns,*vsets=ew+ns,top=0;int ok=0;
+  for(unsigned b=nb;b--;){
     uint64_t *u=bits+(size_t)b*nw,*d=def+(size_t)b*nw;
     for(unsigned i=f->block[b].start;i<f->block[b].end;i++){
       const AirValue *v=f->v+i;if(!a->last[i]||(v->op!=AIR_VGET&&v->op!=AIR_VSET)||v->imm<base)continue;
       unsigned h=v->imm,id=p->var[h];if(!id)goto done;
       unsigned j=h-base;uint64_t bit=UINT64_C(1)<<(j%64);
       if(v->type!=f->vars[h].type||v->aux)p->bank.obj[id].kind=4;
-      if(v->op==AIR_VSET)d[j/64]|=bit;else u[j/64]|=bit&~d[j/64];
-      p->bank.obj[id].benefit+=(uint64_t)x64ra_w(p,b)*(v->op==AIR_VSET?2:1);
+      if(v->op==AIR_VSET){d[j/64]|=bit;++vsets[j];}else u[j/64]|=bit&~d[j/64];
+      p->web[i]=id;
+    }
+    for(unsigned i=f->block[b].end;i-->f->block[b].start;){
+      const AirValue *v=f->v+i;if(!a->last[i]||(v->op!=AIR_VGET&&v->op!=AIR_VSET)||v->imm<base)continue;
+      unsigned j=v->imm-base;vnext[i]=vhead[j];vhead[j]=i+1u;
     }
     for(unsigned j=0;j<nw;j++)if(u[j]){queued[b]=1;p->queue[top++]=b;break;}
   }
@@ -490,24 +564,122 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
       if(changed&&!queued[pred]){queued[pred]=1;p->queue[top++]=pred;}
     }
   }
+  /* Split clean multi-VSET mutable variables into connected def-use webs,
+   * and directly emit live-through segments for blocks without local ops. */
+  for(unsigned j=0;j<ns;j++){
+    unsigned base_id=p->var[base+j];if(!base_id)goto done;
+    uint64_t bit=UINT64_C(1)<<(j%64);unsigned wj=j/64;
+    if(in[wj]&bit)p->bank.obj[base_id].kind=4;
+    int can_split=p->bank.obj[base_id].kind==1&&vsets[j]>1u;
+    if(!can_split){
+      for(unsigned b=0;b<nb;b++){
+        size_t off=(size_t)b*nw+wj;
+        if((in[off]&bit)&&!(bits[off]&bit)){
+          if(!x64ra_seg(&p->bank,base_id,x64ra_at(b,f->block[b].start),x64ra_endpos(f,b)))goto done;
+        }
+      }
+      continue;
+    }
+    unsigned nin=0;
+    for(unsigned b=0;b<nb;b++){
+      enode[b]=xnode[b]=0;
+      if(in[(size_t)b*nw+wj]&bit)++nin;
+    }
+    unsigned need=nin+vsets[j]+2u;
+    if(need>65536u){
+      for(unsigned b=0;b<nb;b++){
+        size_t off=(size_t)b*nw+wj;
+        if((in[off]&bit)&&!(bits[off]&bit)){
+          if(!x64ra_seg(&p->bank,base_id,x64ra_at(b,f->block[b].start),x64ra_endpos(f,b)))goto done;
+        }
+      }
+      continue;
+    }
+    if(need>uf_cap){
+      unsigned nc=uf_cap?uf_cap*2u:256u;while(nc<need)nc*=2u;
+      unsigned *nu=realloc(uf,(size_t)nc*sizeof *nu),*nr=realloc(rmap,(size_t)nc*sizeof *nr);
+      if(!nu||!nr){if(nu)uf=nu;if(nr)rmap=nr;goto done;}
+      uf=nu;rmap=nr;uf_cap=nc;
+    }
+    unsigned nn=0,cur_v=vhead[j];int valid_split=1;
+    for(unsigned b=0;b<nb&&valid_split;b++){
+      size_t off=(size_t)b*nw+wj;
+      unsigned cur=0;
+      if(in[off]&bit){cur=++nn;uf[cur]=cur;enode[b]=cur;}
+      while(cur_v&&p->pb[cur_v-1u]==b){
+        unsigned i=cur_v-1u;cur_v=vnext[i];
+        if(f->v[i].op==AIR_VSET){cur=++nn;uf[cur]=cur;p->web[i]=cur;}
+        else{if(!cur){valid_split=0;break;}p->web[i]=cur;}
+      }
+      if(out[off]&bit){if(!cur){valid_split=0;break;}xnode[b]=cur;}
+    }
+    if(valid_split){
+      for(unsigned b=0;b<nb&&valid_split;b++)if(enode[b]){
+        if(p->roff[b]==p->roff[b+1]){valid_split=0;break;}
+        for(unsigned e=p->roff[b];e<p->roff[b+1];e++){
+          unsigned pred=p->from[e];
+          if(!xnode[pred]){valid_split=0;break;}
+          x64ra_uf_union(uf,enode[b],xnode[pred]);
+        }
+      }
+    }
+    unsigned ncomp=0;
+    if(valid_split){
+      memset(rmap,0,(size_t)(nn+1u)*sizeof *rmap);
+      for(unsigned k=1;k<=nn;k++){
+        unsigned r=x64ra_uf_find(uf,k);
+        if(!rmap[r]){
+          if(!ncomp){rmap[r]=base_id;}
+          else if(p->bank.n+1u<p->shape_cap){
+            unsigned wid=++p->bank.n;
+            p->bank.obj[wid]=(X64RaObj){.kind=1,.origin=p->bank.obj[base_id].origin,.cls=p->bank.obj[base_id].cls};
+            rmap[r]=wid;++p->nwebs;
+          }else{valid_split=0;break;}
+          ++ncomp;
+        }
+      }
+    }
+    if(!valid_split){
+      for(unsigned q=vhead[j];q;q=vnext[q-1u])p->web[q-1u]=base_id;
+      for(unsigned b=0;b<nb;b++){
+        size_t off=(size_t)b*nw+wj;
+        if((in[off]&bit)&&!(bits[off]&bit)){
+          if(!x64ra_seg(&p->bank,base_id,x64ra_at(b,f->block[b].start),x64ra_endpos(f,b)))goto done;
+        }
+      }
+      continue;
+    }
+    for(unsigned q=vhead[j];q;q=vnext[q-1u])p->web[q-1u]=rmap[x64ra_uf_find(uf,p->web[q-1u])];
+    for(unsigned b=0;b<nb;b++){
+      size_t off=(size_t)b*nw+wj;
+      if((in[off]&bit)&&!(bits[off]&bit)){
+        unsigned wid=rmap[x64ra_uf_find(uf,enode[b])];
+        if(!x64ra_seg(&p->bank,wid,x64ra_at(b,f->block[b].start),x64ra_endpos(f,b)))goto done;
+      }
+    }
+  }
+  alias=calloc(p->bank.n+1u,sizeof *alias);
+  if(!alias)goto done;
   for(unsigned b=0;b<nb;b++){
     unsigned epoch=b+1;
     for(unsigned w=0;w<nw;w++)for(uint64_t m=out[(size_t)b*nw+w];m;m&=m-1){
-      unsigned j=64*w+__builtin_ctzll(m);stamp[j]=epoch;nwrt[j]=UINT_MAX;end[j]=x64ra_endpos(f,b);
+      unsigned j=64*w+__builtin_ctzll(m);stamp[j]=epoch;nwrt[j]=UINT_MAX;end[j]=x64ra_endpos(f,b);ew[j]=0;
     }
     for(unsigned i=f->block[b].end;i-->f->block[b].start;){
       const AirValue *v=f->v+i;if(!a->last[i]||(v->op!=AIR_VGET&&v->op!=AIR_VSET)||v->imm<base)continue;
-      unsigned j=v->imm-base,id=p->var[v->imm];
-      if(stamp[j]!=epoch){stamp[j]=epoch;nwrt[j]=UINT_MAX;end[j]=0;}
+      unsigned j=v->imm-base,id=x64ra_var_obj(p,i,v->imm);
+      if(stamp[j]!=epoch){stamp[j]=epoch;nwrt[j]=UINT_MAX;end[j]=0;ew[j]=0;}
       unsigned at=x64ra_at(b,i);
+      p->bank.obj[id].benefit+=(uint64_t)x64ra_w(p,b)*(v->op==AIR_VSET?2:1);
       if(v->op==AIR_VSET){
         unsigned start=at+(x64ra_dying(f,v->a,i,layout)==1u);
         if(!x64ra_seg(&p->bank,id,start,end[j]>start?end[j]:at+3))goto done;
         p->write_seg[i]=p->bank.ns;
-        end[j]=0;nwrt[j]=i;
+        end[j]=0;nwrt[j]=i;ew[j]=0;
         if(!x64ra_affinity(&p->bank,id,p->map[v->a],x64ra_w(p,b)))goto done;
       }else{
         unsigned tail=at+3,old=p->map[i];
+        ew[j]=id;
         if(old && p->count[old]==1 && old<=p->x->max_id && !p->x->value[old].home &&
             !v->aux && v->type==f->vars[v->imm].type && a->last[i]<=nwrt[j] && p->read_end[i]<=nwrt[j] &&
             p->bank.obj[id].kind!=4){
@@ -523,8 +695,9 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
         if(end[j]<tail)end[j]=tail;
       }
     }
-    for(unsigned w=0;w<nw;w++)for(uint64_t m=in[(size_t)b*nw+w];m;m&=m-1){
-      unsigned j=w*64u+__builtin_ctzll(m),id=p->var[base+j];if(!id||stamp[j]!=epoch||!end[j])goto done;
+    for(unsigned w=0;w<nw;w++)for(uint64_t m=in[(size_t)b*nw+w]&bits[(size_t)b*nw+w];m;m&=m-1){
+      unsigned j=w*64u+__builtin_ctzll(m),id=ew[j]?ew[j]:p->var[base+j];
+      if(!id||stamp[j]!=epoch||!end[j])goto done;
       if(!b)p->bank.obj[id].kind=4;
       if(!x64ra_seg(&p->bank,id,x64ra_at(b,f->block[b].start),end[j]))goto done;
     }
@@ -534,7 +707,77 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
    * belongs to that home, not to an unassigned ghost allocno. */
   if(!x64ra_rebind_links(&p->bank,alias))goto done;
   ok=1;
-done:free(bits);free(end);free(queued);free(alias);return ok;
+done:free(bits);free(end);free(queued);free(vhead);free(vnext);free(enode);free(xnode);free(uf);free(rmap);free(alias);return ok;
+}
+/* Independent forward dataflow proof for split mutable webs: every reachable
+ * VGET must observe one unique web ID across all reaching VSETs, and every
+ * web must hold an assigned register or spill slot. */
+static int x64ra_verify_webs(const X64Ra *p,const AirFunction *f,const AirAllocation *a) {
+  if(!p->nwebs)return 1;
+  unsigned base=p->l->nlocations,ns=f->nvars-base,nb=f->nb;
+  if(!ns)return 1;
+  if((size_t)nb*ns>4u*(1u<<20))return 0;
+  unsigned *out=calloc((size_t)nb*ns,sizeof *out),*in=calloc((size_t)nb*ns,sizeof *in);
+  uint8_t *queued=calloc(nb,1),*reach=calloc(nb,1),*seen_b=calloc(nb,1);
+  unsigned *off=calloc(nb+1u,sizeof *off),*succ=calloc((size_t)p->roff[nb]+1u,sizeof *succ);
+  unsigned *cur=calloc(nb,sizeof *cur),*q=malloc(((size_t)nb+1u)*sizeof *q),*state=malloc((size_t)ns*sizeof *state);
+  int ok=0;
+  if(!out||!in||!queued||!reach||!seen_b||!off||!succ||!cur||!q||!state)goto done;
+  for(unsigned k=0;k<p->roff[nb];k++){if(p->from[k]>=nb)goto done;++off[p->from[k]+1u];}
+  for(unsigned b=0;b<nb;b++)off[b+1u]+=off[b];
+  memcpy(cur,off,nb*sizeof *cur);
+  for(unsigned b=0;b<nb;b++)for(unsigned k=p->roff[b];k<p->roff[b+1];k++)succ[cur[p->from[k]]++]=b;
+  unsigned head=0,tail=0;reach[0]=1;q[tail++]=0;
+  while(head<tail){
+    unsigned b=q[head++];
+    for(unsigned k=off[b];k<off[b+1];k++)if(!reach[succ[k]]){reach[succ[k]]=1;q[tail++]=succ[k];}
+  }
+  unsigned qcap=nb+1u,qh=0,qt=0,iters=0,limit=64u*(nb+1u);
+  queued[0]=1;q[qt++]=0;
+  while(qh!=qt){
+    if(++iters>limit)goto done;
+    unsigned b=q[qh];qh=(qh+1u)%qcap;queued[b]=0;
+    int first=!seen_b[b];seen_b[b]=1;
+    memcpy(state,in+(size_t)b*ns,ns*sizeof *state);
+    for(unsigned i=f->block[b].start;i<f->block[b].end;i++){
+      const AirValue *v=f->v+i;if(!a->last[i]||(v->op!=AIR_VGET&&v->op!=AIR_VSET)||v->imm<base)continue;
+      unsigned j=v->imm-base,wid=p->web[i],base_id=p->var[v->imm];
+      if(!wid||wid>p->bank.n)goto done;
+      const X64RaObj *wo=p->bank.obj+wid,*bo=p->bank.obj+base_id;
+      if(wo->color<0&&wo->slot<0)goto done;
+      if(wid!=base_id&&(wo->kind!=1||bo->kind!=1||wo->origin!=bo->origin||wo->cls!=bo->cls))goto done;
+      if(v->op==AIR_VSET)state[j]=wid;
+      else if(bo->kind==1){
+        if(!state[j]||state[j]==UINT_MAX||state[j]!=wid)goto done;
+      }
+    }
+    if(first||memcmp(out+(size_t)b*ns,state,ns*sizeof *state)){
+      memcpy(out+(size_t)b*ns,state,ns*sizeof *state);
+      for(unsigned k=off[b];k<off[b+1];k++){
+        unsigned s=succ[k];if(!reach[s])continue;
+        unsigned *sin=in+(size_t)s*ns;int changed=!seen_b[s];
+        for(unsigned j=0;j<ns;j++){
+          unsigned v=state[j];if(!v)continue;
+          unsigned nv=!sin[j]?v:(sin[j]==v?v:UINT_MAX);
+          if(nv!=sin[j]){sin[j]=nv;changed=1;}
+        }
+        if(changed&&!queued[s]){queued[s]=1;q[qt]=s;qt=(qt+1u)%qcap;}
+      }
+    }
+  }
+  /* Final check on every reachable block after fixed point. */
+  for(unsigned b=0;b<nb;b++){
+    if(!reach[b])continue;
+    memcpy(state,in+(size_t)b*ns,ns*sizeof *state);
+    for(unsigned i=f->block[b].start;i<f->block[b].end;i++){
+      const AirValue *v=f->v+i;if(!a->last[i]||(v->op!=AIR_VGET&&v->op!=AIR_VSET)||v->imm<base)continue;
+      unsigned j=v->imm-base,wid=p->web[i],base_id=p->var[v->imm];
+      if(v->op==AIR_VSET)state[j]=wid;
+      else if(p->bank.obj[base_id].kind==1&&state[j]!=wid)goto done;
+    }
+  }
+  ok=1;
+done:free(out);free(in);free(queued);free(reach);free(seen_b);free(off);free(succ);free(cur);free(q);free(state);return ok;
 }
 #include "x64_ra_identities.h"
 /* A value not used in the call can be saved before any argument
@@ -624,7 +867,7 @@ static int x64ra_region_children(X64Ra *p,const AirFunction *f,const AirAllocati
     for(unsigned i=f->block[b].start;i<end;i++){
       const AirValue *v=f->v+i;unsigned parent=p->map[i];
       if(v->op==AIR_VSET&&a->last[i]){
-        unsigned id=p->var[v->imm];if(id&&id<base)epoch[id]=0;
+        unsigned id=x64ra_var_obj(p,i,v->imm);if(id&&id<base)epoch[id]=0;
       }
       if(v->op!=AIR_VGET||v->aux||!p->bind.skip[i]||!parent||p->edge_of[i]||
          !p->read_count[i]||p->edge_read[i]||p->bank.obj[parent].color>=0)continue;
@@ -643,7 +886,7 @@ static int x64ra_region_children(X64Ra *p,const AirFunction *f,const AirAllocati
     }
   }
   for(unsigned id=base;id<=p->bank.n;id++){
-    unsigned b=p->pb[p->which[id]-1],entry=2u*x64ra_w(p,b);
+    unsigned b=p->pb[p->which[id]-1],entry=x64ra_w(p,b);
     X64RaObj *o=p->bank.obj+id;
     o->benefit=o->benefit>entry?o->benefit-entry:0;
     if(o->benefit&&!x64ra_seg(&p->bank,id,p->start[id],p->uses[id])){free(buf);return 0;}
@@ -724,6 +967,12 @@ static int x64ra_extent_cmp(const void *av,const void *bv){
  * SSA object; AirAllocation.reg/spill are cached selector views, not a
  * second color choice. Negative marker-only values use the existing
  * literal/remat path. An unexpected late read is not a valid placement. */
+static int x64ra_var_at(void *ctx,unsigned pos,int *r,int *spill){
+  const X64Ra *p=ctx;if(!p->web)return 0;
+  unsigned id=p->web[pos];if(!id)return 0;
+  const X64RaObj *o=p->bank.obj+id;if(o->color<0&&o->slot<0)return 0;
+  *r=o->color;*spill=o->slot;return 1;
+}
 static int x64ra_location_at(void *ctx,unsigned ref,unsigned pos,int def,int *r,int *spill){
   const X64Ra *p=ctx;unsigned id=p->map[ref];if(!id)return 0;
   const X64RaObj *o=p->bank.obj+id;if(o->color<0&&o->slot<0)return def==1?0:-1;
@@ -823,7 +1072,7 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
       const AirBlock *bb=f->block+lo;
       if(bb->start<bb->end){
         const AirValue *v=f->v+bb->start;
-        if(v->op==AIR_VSET&&p->var[v->imm]==id)continue;
+        if(v->op==AIR_VSET&&x64ra_var_obj(p,bb->start,v->imm)==id)continue;
       }
     }
     p->entry_next[k]=p->entry_head[lo];p->entry_head[lo]=k;
@@ -983,24 +1232,38 @@ static int x64ra_verify_bank(const X64Ra *p){
   free(q);return 1;
 }
 static void x64ra_thread_empty(X64Ra *p){
-  AirFunction *f=&p->l->out;unsigned *target=calloc(f->nb,sizeof *target);
+  AirFunction *f=&p->l->out;
+  if(f->nasms)return;
+  unsigned *target=calloc(f->nb,sizeof *target);
   if(!target)return;
-  for(unsigned e=0;e<p->ne;e++){
-    X64RaEdge *v=p->edge+e;
-    if(!p->l->split_map[v->edge]||p->bind.index[v->block]||(p->bind.in_index&&p->bind.in_index[v->block]))continue;
-    int empty=1;for(unsigned i=v->lo;i<v->hi;i++)
-      if(f->v[i].op!=AIR_IMM&&!p->bind.skip[i]){empty=0;break;}
-    if(empty)target[v->block]=v->target+1;
+  for(unsigned b=1;b<f->nb;b++){
+    const AirBlock *bb=f->block+b;
+    if(bb->exit!=AIR_JMP||bb->target>=f->nb||bb->target==b)continue;
+    if(p->bind.index[b]||(p->bind.in_index&&p->bind.in_index[b]))continue;
+    int empty=1;
+    for(unsigned i=bb->start;i<bb->end;i++){
+      const AirValue *v=f->v+i;
+      if(v->op!=AIR_NOP&&v->op!=AIR_IMM&&!p->bind.skip[i]){empty=0;break;}
+    }
+    if(empty)target[b]=bb->target+1u;
+  }
+  for(unsigned b=1;b<f->nb;b++){
+    if(!target[b])continue;
+    unsigned t=target[b]-1u,hops=0;
+    while(target[t]&&target[t]-1u!=b&&++hops<16u)t=target[t]-1u;
+    target[b]=t+1u;
   }
   for(unsigned i=0;i<f->nb;i++){
     AirBlock *bb=f->block+i;
-    if((bb->exit==AIR_JMP||bb->exit==AIR_JNZ)&&target[bb->target])bb->target=target[bb->target]-1;
+    if((bb->exit==AIR_JMP||bb->exit==AIR_JNZ)&&bb->target<f->nb&&target[bb->target])
+      bb->target=target[bb->target]-1u;
     if(bb->exit==AIR_SWITCH){
       AirSwitch *sw=f->switches+bb->target;
-      if(target[sw->default_block])sw->default_block=target[sw->default_block]-1;
+      if(sw->default_block<f->nb&&target[sw->default_block])
+        sw->default_block=target[sw->default_block]-1u;
       for(unsigned j=0;j<sw->count;j++){
         AirSwitchCase *c=f->switch_cases+sw->start+j;
-        if(target[c->block])c->block=target[c->block]-1;
+        if(c->block<f->nb&&target[c->block])c->block=target[c->block]-1u;
       }
     }
   }
@@ -1009,10 +1272,11 @@ static void x64ra_thread_empty(X64Ra *p){
 static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layout *L) {
   X64Ra *p=ctx;AirCross *x=p->x;unsigned slots=0;
   if(L->abi.explicit_profile||f->nv>131072u||f->nb>8192u)return 0;
-  p->bank.budget=128ull*(f->nv+f->nb+x->ni+32u);
+  p->bank.budget=512ull*(f->nv+f->nb+x->ni+32u);
   p->bank.open_cost=2u*1024u;p->bank.trace=p->trace;
   if(!x64ra_shape(p,f,a,L)){if(p->trace)fprintf(stderr,"ssa-residency decline shape blocks=%u\n",f->nb);return 0;}
   if(!x64ra_slots(p,f,a,L)||!x64ra_bind_definitions(p,f,a,L)||!x64ra_fixed_endpoints(p,f,L)){if(p->trace)fprintf(stderr,"ssa-residency decline mutable liveness\n");return 0;}
+  {uint64_t need=64ull*(p->bank.ns+p->bank.n+32u);if(p->bank.budget<need)p->bank.budget=need;}
   p->canonical=malloc((size_t)f->nv*sizeof *p->canonical);
   if(!p->canonical)return 0;memcpy(p->canonical,p->map,(size_t)f->nv*sizeof *p->canonical);
   if(f->frame_size>=8&&!f->nasms) {
@@ -1039,8 +1303,21 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
     }
   }
   x64ra_constraints(p,f,a,L,1);
-  if(!x64ra_place_all(&p->bank)||!x64ra_carriers(p,f,a,L)||!x64ra_islands(p,f,a,L)||!x64ra_region_children(p,f,a,L)||!x64ra_assign_slots(p,&slots)||!x64ra_verify_bank(p)||!x64ra_verify_islands(p,f,a)||!x64ra_verify_carriers(p,f,a)||!x64ra_machine_places(p,f,a)||!x64ra_verify_definitions(p,f,a,L)){
-    if(p->trace)fprintf(stderr,"ssa-residency decline interference verification\n");return 0;
+  int vstage=0;
+  if(!x64ra_place_all(&p->bank))vstage=1;
+  else if(!x64ra_unbind_spilled_defs(p,f,a,L))vstage=2;
+  else if(!x64ra_carriers(p,f,a,L))vstage=3;
+  else if(!x64ra_islands(p,f,a,L))vstage=4;
+  else if(!x64ra_region_children(p,f,a,L))vstage=5;
+  else if(!x64ra_assign_slots(p,&slots))vstage=6;
+  else if(!x64ra_verify_bank(p))vstage=7;
+  else if(!x64ra_verify_webs(p,f,a))vstage=8;
+  else if(!x64ra_verify_islands(p,f,a))vstage=9;
+  else if(!x64ra_verify_carriers(p,f,a))vstage=10;
+  else if(!x64ra_machine_places(p,f,a))vstage=11;
+  else if(!x64ra_verify_definitions(p,f,a,L))vstage=12;
+  if(vstage){
+    if(p->trace)fprintf(stderr,"ssa-residency decline interference verification stage=%d\n",vstage);return 0;
   }
   a->saved_gprs=0;a->saved_xmms=0;
   for(unsigned id=1;id<=p->bank.n;id++){
@@ -1070,13 +1347,13 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
     a->reg[i]=o->color;a->spill[i]=o->slot;
   }
   a->slots=a->var_slots=slots;
-  p->bind.ids=p->map;p->bind.var_ids=p->var;p->bind.trace=p->trace;p->bind.loc_at=x64ra_location_at;
+  p->bind.ids=p->map;p->bind.var_ids=p->var;p->bind.trace=p->trace;p->bind.loc_at=x64ra_location_at;p->bind.var_at=x64ra_var_at;
   if(!x64ra_commit_bridges(p,f,L)||!x64ra_resolve(p,f,L)){if(p->trace)fprintf(stderr,"ssa-residency decline edge proof\n");return 0;}
   /* Physical parallel semantics are mandatory. Threading the surviving
    * edge blocks is the optional direct-edge optimization and respects
    * the native feature veto, including last-switch precedence. */
   if(air_function_feature_enabled(f,AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS))x64ra_thread_empty(p);
-  if(p->trace)fprintf(stderr,"ssa-transfers definitions=%u fixed=%u chain=%u\n",p->ntransfer,p->bank.nfixed,p->bank.chain_moves);
+  if(p->trace)fprintf(stderr,"ssa-transfers definitions=%u fixed=%u chain=%u webs=%u\n",p->ntransfer,p->bank.nfixed,p->bank.chain_moves,p->nwebs);
   if(p->trace)fprintf(stderr,"ssa-islands committed=%u selected_reads=%u phi_entries=%u canonical_elided=%u pair_recolors=%u\n",
     p->islands,p->island_reads,p->primed,p->eclipsed,p->bank.pair_moves);
   if(p->trace)fprintf(stderr,"ssa-residency applied blocks=%u selected=%u values=%u segments=%u slots=%u edges=%u steps=%u reload_regions=%u swaps=%llu rehomes=%llu call_bridges=%u materialized=%u dead_phis=%u remaining=%llu\n",
@@ -1092,7 +1369,8 @@ static AirSchedResidency *x64ra_sched_pressure(const AirFunction *f,const AirAll
   size_t len=(size_t)n*w; uint64_t *bits=calloc(3*len+2*w+1,sizeof *bits);
   AirSchedResidency *out=calloc(n,sizeof *out);uint8_t *queued=calloc(n,1);
   uint64_t *demand=calloc((size_t)f->nvars+1,sizeof *demand);
-  if(!bits||!out||!queued||!demand){free(out);free(bits);free(queued);free(demand);return NULL;}
+  float *sf=x64ra_scale_freqs(rf,g);
+  if(!bits||!out||!queued||!demand||!sf){free(out);free(bits);free(queued);free(demand);free(sf);return NULL;}
   uint64_t *def=bits+len,*liveout=def+len,*fp=liveout+len,*eligible=fp+w;
   for(unsigned j=0;j<f->nvars;j++)if(air_is_xmm_type(f->vars[j].type))fp[j/64]|=UINT64_C(1)<<(j%64);
   unsigned top=0;uint64_t budget=16ull*(f->nv+g->off[n]+n+16)*w;
@@ -1100,7 +1378,7 @@ static AirSchedResidency *x64ra_sched_pressure(const AirFunction *f,const AirAll
     if(!g->reachable[b])continue;
     for(unsigned i=f->block[b].start;i<f->block[b].end;i++){
       const AirValue *v=f->v+i;if(!a->last[i]||(v->op!=AIR_VSET&&v->op!=AIR_VGET))continue;
-      unsigned j=v->imm;demand[j]+=(v->op==AIR_VSET?2ull:1ull)*x64ra_weight(rf->freq[b]);
+      unsigned j=v->imm;demand[j]+=(v->op==AIR_VSET?2ull:1ull)*x64ra_weight(sf[b]);
       size_t k=(size_t)b*w+j/64;uint64_t bit=UINT64_C(1)<<(j%64);
       if(v->op==AIR_VSET)def[k]|=bit;else bits[k]|=bit&~def[k];
     }
@@ -1130,14 +1408,14 @@ static AirSchedResidency *x64ra_sched_pressure(const AirFunction *f,const AirAll
       ng+=__builtin_popcountll(through&~fp[j]);nf+=__builtin_popcountll(through&fp[j]);
     }
     /* Leave a working local pool even under unavoidable spill pressure. */
-    out[b].hot=rf->freq[b]>=1.0f;
+    out[b].hot=rf->measured?(rf->freq[b]>=1.0f):(rf->depth[b]>0||rf->freq[b]>=1.0f);
     out[b].gpr=(uint8_t)(ng>6?6:ng);out[b].fpr=(uint8_t)(nf>8?8:nf);
   }
-done:free(bits);free(queued);free(demand);return out;
+done:free(bits);free(queued);free(demand);free(sf);return out;
 }
 static int x64ra_requested(const AirFunction *f,const AirCrossRequest *req) {
   const char *opt=getenv("AIR_X64_SSA_RESIDENCY");
-  if(!f->is_aot||!req||!req->native_scalar_residency||!opt||strcmp(opt,"1"))return 0;
+  if(!f->is_aot||!req||!req->native_scalar_residency||(opt&&!strcmp(opt,"0")))return 0;
   /* Known unsupported metadata must retain its established allocator,
    * line map and rollback policy from before scheduling, not merely
    * fail a new trial and silently lose the old native request. */

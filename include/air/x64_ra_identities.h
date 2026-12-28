@@ -16,7 +16,7 @@ static int x64ra_transfer_form(const X64Ra *p,const AirFunction *f,const AirAllo
   const AirValue *v=f->v+i;if(v->op!=AIR_VSET||v->aux||!a->last[i]||v->a>=i||
     v->imm>=f->nvars||v->imm<p->l->nlocations||p->edge_of[i]||
     f->vars[v->imm].type!=f->v[v->a].type||v->type!=f->v[v->a].type)return 0;
-  unsigned r=v->a,h=p->var[v->imm];const AirValue *s=f->v+r;
+  unsigned r=v->a,h=x64ra_var_obj(p,i,v->imm);const AirValue *s=f->v+r;
   if(!h||p->bank.obj[h].kind!=1||p->pb[r]!=p->pb[i]||p->edge_read[r]||p->edge_of[r]||
      p->bind.skip[r]||!a->last[r]||a->spill[r]<-1||s->op==AIR_VGET||s->op==AIR_ARG||
      s->op==AIR_CALL||s->op==AIR_IMM||s->op==AIR_RAW_ASM)return 0;
@@ -57,6 +57,7 @@ static int x64ra_bind_definitions(X64Ra *p,const AirFunction *f,const AirAllocat
      * the one physical frame bank). Do not price a second store / source
      * reload or leave a stale allocator resident for the abandoned SSA id. */
     to->benefit+=from->benefit;to->benefit-=cut;
+    if(p->transfer_seg)p->transfer_seg[i]=from->first;
     from->first=from->nseg=0;from->benefit=0;alias[id]=h;p->map[ref]=h;
     p->bind.skip[i]=1;p->transfer_src[i]=id;++p->ntransfer;
   }
@@ -79,7 +80,7 @@ static int x64ra_verify_definitions(const X64Ra *p,const AirFunction *f,const Ai
     unsigned barrier=f->block[b].start;for(unsigned i=barrier;i<f->block[b].end;i++){
       const AirValue *v=f->v+i;if(v->op==AIR_CALL||v->op==AIR_RAW_ASM)barrier=i+1;
       if(!a->last[i]||(v->op!=AIR_VGET&&v->op!=AIR_VSET)||v->imm<p->l->nlocations)continue;
-      unsigned h=p->var[v->imm],at=x64ra_at(b,i);
+      unsigned h=x64ra_var_obj(p,i,v->imm),at=x64ra_at(b,i);
       if(!h||h>p->bank.n)goto done;
       if(epoch[h]!=b+1u){epoch[h]=b+1u;observed[h]=locked[h]=0;}
       if(v->op==AIR_VGET){
@@ -108,6 +109,56 @@ static int x64ra_verify_definitions(const X64Ra *p,const AirFunction *f,const Ai
      f->v[i].op!=AIR_VGET&&!claimed[i])goto done;
   ok=count==p->ntransfer;
 done: free(buf);return ok;
+}
+/* If a mutable destination web spilled after placement, leaving a local
+ * producer bound to that stack home forces store-then-reload STLF stalls
+ * for every post-VSET read of the producer. Unbind such definitions when
+ * a free legal register (caller-saved or already-opened callee-saved) is
+ * available for the producer's short live interval. */
+static int x64ra_unbind_spilled_defs(X64Ra *p,const AirFunction *f,const AirAllocation *a,const X64Layout *L){
+  if(!p->ntransfer||!p->transfer_seg)return 1;
+  for(unsigned i=0;i<f->nv;i++){
+    unsigned id=p->transfer_src[i];if(!id)continue;
+    const AirValue *v=f->v+i;unsigned h=x64ra_var_obj(p,i,v->imm),ref=v->a;
+    if(p->bank.obj[h].color>=0)continue;
+    unsigned b=p->pb[i],at=x64ra_at(b,i),hi=x64ra_capture_bound(p,f,a,L,ref);
+    if(hi<=at+1u)continue;
+    unsigned lo=p->start[id];if(lo>=hi)continue;
+    X64RaObj *o=p->bank.obj+id;
+    unsigned allowed=p->mask[o->cls],hard=0;
+    for(unsigned r=0;r<16;r++)if(lo<p->lastarg[o->cls][r])hard|=1u<<r;
+    unsigned z=x64g_lower_bound(p->bar_pos,p->nbars,lo>=3?lo-3:0);
+    for(;z<p->nbars&&p->bar_pos[z]<hi;z++){
+      unsigned vi=p->bar_id[z];int call=f->v[vi].op==AIR_CALL;
+      if(call?p->bar_pos[z]<lo:p->bar_pos[z]+3u<=lo)continue;
+      hard|=o->cls?p->bar_x[z]:p->bar_g[z];
+    }
+    unsigned legal=allowed&~hard;
+    if(!legal)continue;
+    /* Prefer caller-saved registers, then already-opened callee-saved. */
+    unsigned tiers[2]={o->cls?legal:(legal&~p->bank.saved),
+                       o->cls?0u:(legal&p->bank.opened)};
+    int pick=-1;
+    for(unsigned t=0;t<2&&pick<0;t++)for(unsigned m=tiers[t];m;m&=m-1u){
+      unsigned r=__builtin_ctz(m),one[1];X64RaVictims vc={.ids=one,.cap=1};
+      if(x64ra_query(&p->bank,p->bank.tree[o->cls][r],lo,hi,&vc,1)&&!vc.n){pick=(int)r;break;}
+    }
+    if(pick<0)continue;
+    unsigned sk=p->transfer_seg[i];if(!sk||p->bank.seg[sk].obj!=id)return 0;
+    p->bank.seg[sk].start=lo;p->bank.seg[sk].end=hi;p->bank.seg[sk].next=0;
+    o->first=sk;o->nseg=1;
+    o->mask=(uint16_t)legal;o->bridge_mask=0;o->bridge=0;
+    o->benefit=(1ull+p->read_units[ref])*x64ra_w(p,b);
+    x64ra_color(&p->bank,id,pick);
+    unsigned w=p->write_seg[i];
+    if(w&&p->bank.seg[w].obj==h){
+      p->bank.seg[w].start=at+1u;
+      if(p->bank.seg[w].end<=at+1u)p->bank.seg[w].end=at+3u;
+    }
+    p->map[ref]=id;p->canonical[ref]=id;p->bind.skip[i]=0;
+    p->transfer_src[i]=0;p->transfer_seg[i]=0;--p->ntransfer;
+  }
+  return 1;
 }
 /* A spill-born child replaces only the selected reads actually inside it.
  * The unassigned canonical root earns no credit for a move the child

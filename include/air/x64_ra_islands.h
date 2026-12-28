@@ -141,7 +141,7 @@ static int x64ra_islands(X64Ra *p,const AirFunction *f,const AirAllocation *a,X6
             const AirCrossInput *in=x->input+d->first+a0;
             if(!in->lhs&&!air_cross_literal(x,in->value)){
               unsigned src=x->value[in->value].root;
-              unsigned w=x64ra_weight(x64_region_edge_ordinal_freq(&x->graph,&p->freq,in->pred,in->edge));
+              unsigned w=x64ra_weight(p->scaled_freq[in->pred]*p->freq.edge_share[in->edge]);
               if(!x64ra_affinity(&p->bank,c,src,w))goto done;
             }
           }
@@ -163,7 +163,7 @@ static int x64ra_islands(X64Ra *p,const AirFunction *f,const AirAllocation *a,X6
   for(unsigned c=base;c<=p->bank.n;c++)if(p->bank.obj[c].color>=0){
     /* All references are now rebound. A subsequent local auction may use
      * surrounding gaps, but must not evict this committed entry contract. */
-    p->bank.obj[c].evicted=1;++p->islands;
+    p->bank.obj[c].evicted=2;++p->islands;
   }
   for(unsigned id=1;id<=x->max_id;id++)if(p->phi_region[id]){
     if(p->bank.obj[p->phi_region[id]].color<0){p->phi_region[id]=0;p->only_region[id]=0;}

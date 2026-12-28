@@ -153,7 +153,7 @@ reject:;
     if(first<=p->bank.n){
       x64ra_constraints(p,f,a,L,first);if(!x64ra_place_range(&p->bank,first,1))goto fail;
       for(unsigned c=first;c<=p->bank.n;c++)if(p->bank.obj[c].color>=0){
-        p->bank.obj[c].evicted=1;p->loop_required[p->bank.obj[c].parent]=1;++p->loop_pieces;
+        p->bank.obj[c].evicted=2;p->loop_required[p->bank.obj[c].parent]=1;++p->loop_pieces;
       }
       for(unsigned j=0;j<nreads;j++){
         unsigned i=reads[j],c=bind[i];

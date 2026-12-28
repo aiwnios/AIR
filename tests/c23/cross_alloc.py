@@ -123,7 +123,7 @@ def main():
                 env = dict(os.environ,AIR_CROSS_SSA_TRACE='1',AIR_ALLOC_VERIFY='1')
                 result = run(cc,level,*flags,*switches,'-c','unit.c','-o','edge.o',env=env)
                 hits = re.findall(rb'cross-edge-transfer x64 edges=([1-9]\d*) moves=([1-9]\d*) removed=([1-9]\d*)',result.stderr)
-                if edge_mode=='on':
+                if edge_mode in ('default','on'):
                     # Direct native unit pins exact split/permutation proof;
                     # here exercise the real compiler selector and oracle.
                     assert hits,result.stderr
@@ -132,12 +132,13 @@ def main():
                 edge_objects[edge_mode]=(root/'edge.o').read_bytes()
                 run('gcc','-no-pie','edge.o','main.c','-o','test')
                 assert run('./test').stdout==ref,(level,edge_mode)
-            assert edge_objects['default']==edge_objects['off']==edge_objects['cancel']
+            assert edge_objects['default']==edge_objects['on']
+            assert edge_objects['off']==edge_objects['cancel']
 
         clean = dict(os.environ,AIR_CROSS_SSA='0',AIR_CROSS_SSA_ALLOC='0',
                      AIR_CROSS_SSA_SIMD='0',AIR_CROSS_SSA_TRACE='1')
-        run(cc,'-O3','-c','unit.c','-o','base.o',env=clean)
-        no_trial = run(cc,'-O3','--air-cross-snapshots','--air-cross-direct-exports',
+        run(cc,'-O3','--no-air-cross-ssa','-c','unit.c','-o','base.o',env=clean)
+        no_trial = run(cc,'-O3','--no-air-cross-ssa','--air-cross-snapshots','--air-cross-direct-exports',
                        '-c','unit.c','-o','alone.o',env=clean)
         assert b'cross-snapshot ' not in no_trial.stderr
         assert b'cross-placement ' not in no_trial.stderr
@@ -160,10 +161,15 @@ def main():
             run('gcc','-no-pie',label+'.o','main.c','-o','test')
             assert run('./test').stdout==ref, (label,flags)
             return (root/(label+'.o')).read_bytes()
-        ordinary=policy('ordinary',['-O3'],clean,False,False)
-        assert ordinary==policy('ordinary-legacy-on',['-O3'],legacy_on,False,False)
-        assert ordinary==policy('explicit-off',['-O3','--no-air-cross-ssa'],legacy_on,False,False)
-        assert ordinary==policy('last-tier',['-O3-aggressive','-O3'],clean,False,False)
+        o1_basic=policy('o1-basic',['-O1'],clean,False,False)
+        assert o1_basic==policy('o1-legacy-on',['-O1'],legacy_on,False,False)
+        o2_default=policy('o2-default',['-O2'],clean,True,True)
+        assert o2_default==policy('o2-legacy-off',['-O2'],legacy_off,True,True)
+        ordinary=policy('ordinary',['-O3'],clean,True,True)
+        assert ordinary==policy('ordinary-legacy-on',['-O3'],legacy_on,True,True)
+        assert ordinary==policy('ordinary-legacy-off',['-O3'],legacy_off,True,True)
+        explicit_off=policy('explicit-off',['-O3','--no-air-cross-ssa'],legacy_on,False,False)
+        assert ordinary==policy('last-tier',['-O3-aggressive','-O3'],clean,True,True)
         agg=policy('agg',['-O3-aggressive'],clean,True,True)
         assert agg==policy('agg-legacy-off',['-O3-aggressive'],legacy_off,True,True)
         assert agg==policy('alias',['--air-tier3'],clean,True,True)
@@ -173,7 +179,7 @@ def main():
         agg_off=policy('agg-off',['--air-tier3','--no-air-cross-ssa'],clean,False,False)
         assert agg_off==policy('ssa-off',['--air-tier3','--no-air-cross-ssa'],legacy_on,False,False)
         assert agg_off==policy('parent-veto',['--air-tier3','--no-air-cross-ssa','--air-cross-snapshots','--air-cross-direct-exports'],clean,False,False)
-        assert ordinary==policy('last-off',['-O3','--air-cross-ssa','--no-air-cross-ssa'],legacy_on,False,False)
+        assert explicit_off==policy('last-off',['-O3','--air-cross-ssa','--no-air-cross-ssa'],legacy_on,False,False)
         # Native C parent options do not configure the separate legacy JIT.
         for mode in ('--jit','-std=holyc'):
             rejected=subprocess.run([cc,'-O2',mode,'--air-cross-ssa','-c','unit.c','-o','bad.o'],
@@ -199,12 +205,12 @@ def main():
             run('gcc','-no-pie',label+'.o','main.c','-o','test')
             assert run('./test').stdout==ref, (label,flags)
             return (root/(label+'.o')).read_bytes()
-        ordinary=policy('ordinary',['-O3'],clean,False,False)
-        assert ordinary==policy('ordinary-legacy-on',['-O3'],legacy_on,False,False)
-        assert ordinary==policy('explicit-off',['-O3','--no-air-cross-ssa'],legacy_on,False,False)
-        assert ordinary==policy('last-tier',['-O3-aggressive','-O3'],clean,False,False)
-        assert ordinary==policy('snapshots-alone',['-O3','--air-cross-snapshots'],clean,False,False)
-        assert ordinary==policy('edge-alone',['-O3','--air-cross-edge-transfers'],clean,False,False)
+        ordinary=policy('ordinary',['-O3'],clean,True,True)
+        assert ordinary==policy('ordinary-legacy-on',['-O3'],legacy_on,True,True)
+        explicit_off=policy('explicit-off',['-O3','--no-air-cross-ssa'],legacy_on,False,False)
+        assert ordinary==policy('last-tier',['-O3-aggressive','-O3'],clean,True,True)
+        assert explicit_off==policy('snapshots-alone',['-O3','--no-air-cross-ssa','--air-cross-snapshots'],clean,False,False)
+        assert explicit_off==policy('edge-alone',['-O3','--no-air-cross-ssa','--air-cross-edge-transfers'],clean,False,False)
         agg=policy('agg',['-O3-aggressive'],clean,True,True)
         assert agg==policy('agg-legacy-off',['-O3-aggressive'],legacy_off,True,True)
         assert agg==policy('alias',['--air-tier3'],clean,True,True)
@@ -215,7 +221,7 @@ def main():
         policy('alloc-off',['--air-tier3','--no-air-cross-alloc'],legacy_on,False,True)
         agg_off=policy('agg-off',['--air-tier3','--no-air-cross-ssa'],clean,False,False)
         assert agg_off==policy('ssa-off',['--air-tier3','--no-air-cross-ssa'],legacy_on,False,False)
-        assert ordinary==policy('last-off',['-O3','--air-cross-ssa','--no-air-cross-ssa'],legacy_on,False,False)
+        assert explicit_off==policy('last-off',['-O3','--air-cross-ssa','--no-air-cross-ssa'],legacy_on,False,False)
         print('aggressive cross allocator policy/precedence: PASS')
 
 
@@ -240,8 +246,9 @@ def main():
         assert default==edge_policy('edge-agg-alias',['--air-tier3',*scalar[1:]],True)
         for parent in ('--no-air-cross-ssa','--no-air-cross-alloc'):
             edge_policy('edge-parent-veto-'+parent,scalar+[parent,'--air-cross-edge-transfers'],False)
-        last=['-O3-aggressive','-O3','--air-cross-ssa','--air-cross-alloc',*scalar[1:]]
-        assert edge_policy('edge-last-tier',last,False)==edge_policy('edge-last-tier-off',last+['--no-air-cross-edge-transfers'],False)
+        last=['-O3-aggressive','-O3',*scalar[1:]]
+        assert edge_policy('edge-last-tier',last,True)==edge_policy('edge-last-tier-on',last+['--air-cross-edge-transfers'],True)
+        edge_policy('edge-last-tier-off',last+['--no-air-cross-edge-transfers'],False)
         # Actual aggressive defaults may choose a different allocator
         # path. Default and explicit enable must still agree exactly.
         assert edge_policy('edge-agg-native',['-O3-aggressive'],None)==edge_policy('edge-agg-native-on',['-O3-aggressive','--air-cross-edge-transfers'],None)

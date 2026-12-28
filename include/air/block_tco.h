@@ -492,10 +492,10 @@ static inline unsigned air_optimize_tail_recursion(AirFunction *f, uint64_t self
  * (`jmp` / `br` / `jalr x0` / `br r1`). Each native backend additionally
  * checks its own register-only argument budget before emitting a tail jump,
  * falling back to a normal call + return if stack arguments are required. */
-static unsigned air_mark_sibling_tail_calls(AirFunction *f) {
+static unsigned air_mark_sibling_tail_calls_mode(AirFunction *f, int thread) {
   if (air_function_feature_enabled(f, AIR_OPT_FEATURE_NO_SIBLING_TCO)) return 0;
   if (!air_tco_function_eligible(f) || f->bc_fail_fn || !f->ncalls) return 0;
-  (void)air_cfg_thread_calls(f);
+  if (thread) (void)air_cfg_thread_calls(f);
 
   unsigned marked = 0;
   for (unsigned k = 0; k < f->nb; k++) {
@@ -521,4 +521,7 @@ static unsigned air_mark_sibling_tail_calls(AirFunction *f) {
     marked++;
   }
   return marked;
+}
+static unsigned air_mark_sibling_tail_calls(AirFunction *f) {
+  return air_mark_sibling_tail_calls_mode(f, 1);
 }

@@ -446,6 +446,7 @@ typedef struct {unsigned next,id,slot;uint8_t cls,reg;} X64RaBridge;
 typedef struct {
   void *ctx; int (*assign)(void *,const AirFunction *,AirAllocation *,X64Layout *);
   int (*loc_at)(void *,unsigned,unsigned,int,int *,int *);
+  int (*var_at)(void *,unsigned,int *,int *);
   uint8_t *skip;
   const unsigned *ids,*var_ids; unsigned *bridge_head,nbridge,cbridge;X64RaBridge *bridge;int trace;
   /* Flat indexed physical programs; the index is one plus the step offset. */
@@ -3198,12 +3199,12 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                           cs_ssa, n_cs_ssa, cross_assigned, &leaf_reserved, incoming_gpr_mask, has_v128_val, &regions);
   if (global_alloc) {
     if (!regions && !assigned) x64_plan_join_moves(f,a,L);
-    /* Global admission already excludes Win64, varargs and setjmp; wide homes use full-width spill slots. */
-    if (!has_v128_val && scalar_fp_mem && !classic && !f->abi_profile && !L->abi.explicit_profile &&
-        f->is_aot && !f->x64_no_sse && !f->nasms && !f->x64_cfi && !f->x64_debug &&
-        !f->bc_fail_fn && !L->phi_moves)
-      L->scalar_fp_mem = 1;
   }
+  if ((global_alloc || res) && !has_v128_val && scalar_fp_mem && !AIR_X64_WIN64 && !classic &&
+      !f->abi_profile && !L->abi.explicit_profile && f->is_aot && !f->x64_no_sse && !f->nasms &&
+      !f->is_vararg && !f->has_setjmp && !f->x64_gnu_setjmp && !f->x64_cfi && !f->x64_debug &&
+      !f->bc_fail_fn && !L->phi_moves)
+    L->scalar_fp_mem = 1;
 
   /* Opt-in whole-function graph coloring. It fills the same reg/spill/
    * saved_gprs/slots fields as the scan below and declines (returning 0)
@@ -4567,6 +4568,12 @@ static inline void x64_selected_home(X64Stream *s,const AirAllocation *a,const X
     if(rc>0)return;if(rc<0){s->failed=1;*r=*sp=-1;return;}}
   air_home_at(a,id,s->value_pos,r,sp);
 }
+static inline void x64_var_home(const AirAllocation *a,const X64Layout *L,
+                                unsigned pos,unsigned vid,int *r,int *sp){
+  const X64RaBinding *p=L->holes?L->holes->residency:NULL;
+  if(p&&p->var_at&&p->var_at(p->ctx,pos,r,sp))return;
+  *r=a->var_reg[vid];*sp=a->var_slot[vid];
+}
 static unsigned x64_read_gpr(X64Stream *s, const AirFunction *f,
                              const AirAllocation *a, const X64Layout *L,
                              unsigned id, unsigned scratch) {
@@ -5404,8 +5411,10 @@ static int x64_emit_switch(X64Stream *s, const AirFunction *f, const AirBlock *b
     return x64_switch_tree(s, x, base, tmp, outside, n, dft, next, offs);
   }
   if (!p.span) return x64_switch_tree(s, x, base, tmp, c, sw->count, dft, next, offs);
-  x64_switch_index(s, l->tmp0, x, base, p.first);
-  x = l->tmp0;
+  if (p.first) {
+    x64_switch_index(s, l->tmp0, x, base, p.first);
+    x = l->tmp0;
+  }
   if (p.guarded) {
     x64_alu_imm32(s, 7, x, (int32_t)p.span);
     unsigned site = x64_jcc_rel32(s, 3); /* unsigned >= */
@@ -5835,6 +5844,7 @@ static int x64_narrow_eq_load(const AirFunction *f, const AirAllocation *a,
       f->x64_debug || a->spill[cid] == AIR_MASKED_BRANCH_FUSED)
     return -1;
   const AirValue *cmp = &f->v[cid];
+  if (cmp->op != AIR_ICMP) return -1;
   unsigned id = cmp->a;
   if ((cmp->aux != AIR_CC_EQ && cmp->aux != AIR_CC_NE) || id < b->start ||
       id >= (unsigned)cid || b->end-id > 24 || a->last[id] != (unsigned)cid+1)
@@ -6294,19 +6304,23 @@ static inline int x64_scalar_mem_rhs(const AirFunction *f, const AirAllocation *
     if (j == use || !a->last[j] || v->op == AIR_NOP || v->op == AIR_IMM) continue;
     if ((v->type != AIR_F32 && v->type != AIR_F64) || a->reg[j] < 0) return 0;
     if (v->op == AIR_COPY && v->a != i && f->v[v->a].type == v->type &&
-        x64_reg_at(a, v->a, j) >= 0) continue;
-    if (v->op == AIR_VGET && v->imm < f->nvars && f->vars[v->imm].type == v->type &&
-        a->var_reg[v->imm] >= 0) continue;
+        x64_optional_reg(L, a, v->a, j) >= 0) continue;
+    if (v->op == AIR_VGET && v->imm < f->nvars && f->vars[v->imm].type == v->type) {
+      int vr = -1, vs = -1;
+      x64_var_home(a, L, j, v->imm, &vr, &vs);
+      if (vr >= 0) continue;
+    }
     return 0;
   }
   if (m->op == AIR_VGET) {
-    if (m->imm >= f->nvars || f->vars[m->imm].type != m->type ||
-        a->var_reg[m->imm] >= 0 || (unsigned)a->var_slot[m->imm] >= a->var_slots)
-      return 0;
+    int vr = -1, vs = -1;
+    if (m->imm >= f->nvars || f->vars[m->imm].type != m->type) return 0;
+    x64_var_home(a, L, i, m->imm, &vr, &vs);
+    if (vr >= 0 || (unsigned)vs >= a->var_slots) return 0;
     mo->base_reg = 5; /* rbp */
     mo->index_reg = -1;
     mo->scale = 0;
-    mo->disp = x64_var_disp(L, a->var_slot[m->imm]);
+    mo->disp = x64_var_disp(L, vs);
     return 1;
   }
   /* Exact aux excludes volatile, unknown modes and mismatched widths.
@@ -6314,7 +6328,7 @@ static inline int x64_scalar_mem_rhs(const AirFunction *f, const AirAllocation *
   if (m->op != AIR_LOAD || m->aux != (32 | (m->type == AIR_F32 ? 4 : 8)) ||
       x64_promoted_frame_reg(f, L, m->a) >= 0 ||
       !x64_fold_load_address(f, a, L, i, use, mo)) return 0;
-  return other == UINT_MAX || x64_reg_at(a, other, use) >= 0 ||
+  return other == UINT_MAX || x64_optional_reg(L, a, other, use) >= 0 ||
          (f->v[other].op == AIR_IMM && mo->base_reg != L->tmp0 && mo->index_reg != (int)L->tmp0);
 }
 
@@ -6327,8 +6341,13 @@ static inline int x64_scalar_spill_rhs(const AirFunction *f, const AirAllocation
   unsigned other;
   if (m->op == AIR_IMM || (m->type != AIR_F32 && m->type != AIR_F64) ||
       !x64_scalar_source(f, f->v + i, id, &other)) return 0;
-  int reg, spill;
-  air_home_at(a, id, i, &reg, &spill);
+  int reg = -1, spill = -1;
+  const X64RaBinding *res = L->holes ? L->holes->residency : NULL;
+  if (res && res->loc_at) {
+    if (res->loc_at(res->ctx, id, i, 2, &reg, &spill) <= 0) return 0;
+  } else {
+    air_home_at(a, id, i, &reg, &spill);
+  }
   if (reg >= 0 || (unsigned)spill >= a->slots) return 0;
   mo->base_reg = 5; /* rbp */
   mo->index_reg = -1;
@@ -6585,7 +6604,7 @@ static inline int x64_edge_emit(X64Stream *s,const X64Layout *l,unsigned b){retu
  * branch. Selection, register interference and emission must agree. */
 static inline int x64_terminal_cmp(const AirFunction *f,const AirAllocation *a,const AirBlock *b){
   if(b->exit!=AIR_JNZ||b->result<b->start||b->result>=b->end||
-     f->v[b->result].op!=AIR_ICMP||a->last[b->result]!=b->end+1u)return -1;
+     (f->v[b->result].op!=AIR_ICMP&&f->v[b->result].op!=AIR_ZERO)||a->last[b->result]!=b->end+1u)return -1;
   for(unsigned u=b->result+1;u<b->end;u++)
     if(a->last[u]&&f->v[u].op!=AIR_NOP&&f->v[u].op!=AIR_IMM)return -1;
   return (int)b->result;
@@ -6902,10 +6921,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     unsigned fp_branch_cc = 0;
     if (b->exit == AIR_JNZ) {
       unsigned cid = b->result;
-      if (cid >= b->start && cid < b->end && f->v[cid].op == AIR_ICMP &&
+      if (cid >= b->start && cid < b->end &&
+          (f->v[cid].op == AIR_ICMP || f->v[cid].op == AIR_ZERO) &&
           a->last[cid] == b->end + 1) {
         fused_cmp=x64_terminal_cmp(f,a,b);
-        if(fused_cmp<0)flags_copy = x64_cmp_var_copy(f, a, b, cid, &cmp_copy_pins_ok);
+        if(fused_cmp<0 && f->v[cid].op == AIR_ICMP)flags_copy = x64_cmp_var_copy(f, a, b, cid, &cmp_copy_pins_ok);
       }
     }
 
@@ -7051,23 +7071,25 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         if(L->phi_moves && i==L->phi_first_read) break;
         unsigned reload = L->reload_from ? L->reload_from[i] : 0;
         unsigned vid = (unsigned)v->imm;
+        int vreg, vslot;
+        x64_var_home(a, L, i, vid, &vreg, &vslot);
         if (air_is_xmm_type(v->type)) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           unsigned vb = air_var_vec_bytes(&f->vars[vid]);
           if (air_val_vec_bytes(v) > vb) vb = air_val_vec_bytes(v);
           if (reload) {
             if (dst != reload-1) x64_movapd(s, dst, reload-1);
-          } else if (a->var_reg[vid] >= 0) {
+          } else if (vreg >= 0) {
             if (vb)
-              x64_vec_mov(s, vb, dst, (unsigned)a->var_reg[vid]);
+              x64_vec_mov(s, vb, dst, (unsigned)vreg);
             else if (air_is_xmm_type(f->vars[vid].type))
-              x64_movapd(s, dst, (unsigned)a->var_reg[vid]);
+              x64_movapd(s, dst, (unsigned)vreg);
             else
-              x64_movq_i2f(s, dst, (unsigned)a->var_reg[vid], f->use_avx);
+              x64_movq_i2f(s, dst, (unsigned)vreg, f->use_avx);
           } else if (f->vars[vid].type == AIR_SVEC) {
-            x64_vec_load(s, air_var_vec_bytes(&f->vars[vid]), dst, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]));
+            x64_vec_load(s, air_var_vec_bytes(&f->vars[vid]), dst, 5 /* rbp */, x64_var_disp(L, vslot));
           } else {
-            x64_movsd_load(s, dst, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]));
+            x64_movsd_load(s, dst, 5 /* rbp */, x64_var_disp(L, vslot));
           }
           if (v->type == AIR_SVEC) x64_store_result_vec(s, a, L, i, air_val_vec_bytes(v), dst);
           else x64_store_result_xmm(s, a, L, i, dst);
@@ -7075,13 +7097,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
           if (reload) {
             x64_mov(s, dst, reload-1);
-          } else if (a->var_reg[vid] >= 0) {
+          } else if (vreg >= 0) {
             if (air_is_xmm_type(f->vars[vid].type))
-              x64_movq_f2i(s, dst, (unsigned)a->var_reg[vid], f->use_avx);
+              x64_movq_f2i(s, dst, (unsigned)vreg, f->use_avx);
             else
-              x64_mov(s, dst, (unsigned)a->var_reg[vid]);
+              x64_mov(s, dst, (unsigned)vreg);
           } else {
-            x64_load_mem(s, dst, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), 8, 0);
+            x64_load_mem(s, dst, 5 /* rbp */, x64_var_disp(L, vslot), 8, 0);
           }
           x64_store_result_gpr(s, a, L, i, dst);
         }
@@ -7095,56 +7117,58 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           break;
         }
         unsigned vid = (unsigned)v->imm;
+        int vreg, vslot;
+        x64_var_home(a, L, i, vid, &vreg, &vslot);
         if ((int)i == flags_copy) {
           unsigned src = (unsigned)x64_reg_at(a,v->a,s->value_pos);
-          if (a->var_reg[vid] >= 0) x64_mov(s, (unsigned)a->var_reg[vid], src);
-          else x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src, 8);
+          if (vreg >= 0) x64_mov(s, (unsigned)vreg, src);
+          else x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, vslot), src, 8);
           break;
         }
         if (air_is_xmm_type(f->vars[vid].type)) {
-          if (a->var_reg[vid] >= 0) {
+          if (vreg >= 0) {
             if (air_is_xmm_type(f->v[v->a].type)) {
-              unsigned src = x64_read_xmm(s, f, a, L, v->a, (unsigned)a->var_reg[vid]);
+              unsigned src = x64_read_xmm(s, f, a, L, v->a, (unsigned)vreg);
               if (f->vars[vid].type == AIR_SVEC)
-                x64_vec_mov(s, air_var_vec_bytes(&f->vars[vid]), (unsigned)a->var_reg[vid], src);
+                x64_vec_mov(s, air_var_vec_bytes(&f->vars[vid]), (unsigned)vreg, src);
               else
-                x64_movapd(s, (unsigned)a->var_reg[vid], src);
+                x64_movapd(s, (unsigned)vreg, src);
             } else {
               unsigned src = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
-              x64_movq_i2f(s, (unsigned)a->var_reg[vid], src, f->use_avx);
+              x64_movq_i2f(s, (unsigned)vreg, src, f->use_avx);
             }
           } else if (air_is_xmm_type(f->v[v->a].type)) {
             unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
             if (f->vars[vid].type == AIR_SVEC)
-              x64_vec_store(s, air_var_vec_bytes(&f->vars[vid]), src, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]));
+              x64_vec_store(s, air_var_vec_bytes(&f->vars[vid]), src, 5 /* rbp */, x64_var_disp(L, vslot));
             else
-              x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src);
+              x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, vslot), src);
           } else if (f->vars[vid].type == AIR_SVEC) {
             s->failed = 1;
           } else {
             unsigned src = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
-            x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src, 8);
+            x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, vslot), src, 8);
           }
         } else {
-          if (a->var_reg[vid] >= 0) {
+          if (vreg >= 0) {
             if (air_is_xmm_type(f->v[v->a].type)) {
               unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
-              x64_movq_f2i(s, (unsigned)a->var_reg[vid], src, f->use_avx);
+              x64_movq_f2i(s, (unsigned)vreg, src, f->use_avx);
             } else {
-              unsigned src = x64_read_gpr(s, f, a, L, v->a, (unsigned)a->var_reg[vid]);
-              x64_mov(s, (unsigned)a->var_reg[vid], src);
+              unsigned src = x64_read_gpr(s, f, a, L, v->a, (unsigned)vreg);
+              x64_mov(s, (unsigned)vreg, src);
             }
           } else if (air_is_xmm_type(f->v[v->a].type)) {
             unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
             if (f->vars[vid].type == AIR_SVEC)
-              x64_vec_store(s, air_var_vec_bytes(&f->vars[vid]), src, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]));
+              x64_vec_store(s, air_var_vec_bytes(&f->vars[vid]), src, 5 /* rbp */, x64_var_disp(L, vslot));
             else
-              x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src);
+              x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, vslot), src);
           } else if (f->vars[vid].type == AIR_SVEC) {
             s->failed = 1;
           } else {
             unsigned src = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
-            x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src, 8);
+            x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, vslot), src, 8);
           }
         }
         break;
@@ -10273,6 +10297,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         invert = 0;
       } else if (fp_branch_cc) {
         site = x64_jcc_rel32(s, fp_branch_cc ^ (unsigned)invert);
+      } else if (fused_cmp >= 0 && f->v[b->result].op == AIR_ZERO) {
+        const AirValue *cv = &f->v[b->result];
+        if ((int)cv->a != zf_val) {
+          unsigned cond = x64_read_gpr(s, f, a, L, cv->a, L->tmp0);
+          x64_test_rr(s, cond, cond);
+        }
+        site = x64_jcc_rel32(s, invert ? 0x5u /* jne */ : 0x4u /* je */);
       } else if (fused_cmp >= 0 || flags_copy >= 0) {
         const AirValue *cv = &f->v[b->result];
         if (flags_copy < 0 && eq_mem_load < 0) {

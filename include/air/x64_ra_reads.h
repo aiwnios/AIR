@@ -116,7 +116,8 @@ static int x64ra_record_reads(X64Ra *p,const AirFunction *f,const AirAllocation 
         RA_READ(m.a,bb->end,2,0);if(!m.literal)RA_READ(m.b,bb->end,1,0);
       }else if(terminal>=0){
         const AirValue *cv=f->v+r;
-        RA_READ(cv->a,bb->end,2,0);RA_READ(cv->b,bb->end,1,0);
+        RA_READ(cv->a,bb->end,2,0);
+        if(cv->op==AIR_ICMP)RA_READ(cv->b,bb->end,1,0);
       }else RA_READ(r,bb->end,2,0);
     }
     for(unsigned i=bb->start;i<bb->end;i++)if(p->read_count[i]){

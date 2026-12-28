@@ -29,12 +29,26 @@ with tempfile.TemporaryDirectory() as work:
         return sp.run(cmd,cwd=d,env=env,check=True,capture_output=True,timeout=120)
     run('gcc','-O2','unit.c','driver.c','-o','oracle')
     reference=run('./oracle').stdout
-    env=dict(os.environ,AIR_X64_SSA_RESIDENCY='1',AIR_RA_TRACE='1',AIR_ALLOC_VERIFY='1',AIR_CROSS_SSA_TRACE='1')
+    env=dict(os.environ,AIR_RA_TRACE='1',AIR_ALLOC_VERIFY='1',AIR_CROSS_SSA_TRACE='1')
+    env.pop('AIR_X64_SSA_RESIDENCY',None)
     env.pop('AIR_RA_DEBUG_FUNCTIONS',None)
+    # Default under -O2 and -O3 without explicit opt-in flags or env.
     for level in ('-O2','-O3'):
-        r=run(cc,level,'--air-cross-ssa','--air-cross-alloc','-c','unit.c','-o','unit.o',env=env)
+        r=run(cc,level,'-c','unit.c','-o','unit.o',env=env)
         if r.stderr.count(b'ssa-residency applied') != 6:
             raise RuntimeError(f'{level}: not every graph used the allocator:\n{r.stderr.decode()}')
         run('gcc','-no-pie','unit.o','driver.c','-o','app')
         if run('./app').stdout!=reference:
             raise RuntimeError(f'{level}: native results differ from GCC')
+    # -O1 stays on the basic allocator by default.
+    r1=run(cc,'-O1','-c','unit.c','-o','unit_o1.o',env=env)
+    if b'ssa-residency applied' in r1.stderr:
+        raise RuntimeError(f'-O1 should stay on basic allocator:\n{r1.stderr.decode()}')
+    run('gcc','-no-pie','unit_o1.o','driver.c','-o','app_o1')
+    if run('./app_o1').stdout!=reference:
+        raise RuntimeError('-O1: native results differ from GCC')
+    # Explicit AIR_X64_SSA_RESIDENCY=0 opts out of residency.
+    env_off=dict(env,AIR_X64_SSA_RESIDENCY='0')
+    r0=run(cc,'-O3','-c','unit.c','-o','unit_off.o',env=env_off)
+    if b'ssa-residency applied' in r0.stderr:
+        raise RuntimeError(f'AIR_X64_SSA_RESIDENCY=0 did not opt out:\n{r0.stderr.decode()}')
