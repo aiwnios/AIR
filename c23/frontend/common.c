@@ -88,9 +88,10 @@ static size_t fe_ident_cap;
 static size_t fe_ident_len;
 
 static void fe_intern_grow(void) {
-  /* Start at 2048 slots so small single-TU builds keep the table compact;
-   * large TUs like sqlite3.c double quickly. */
-  size_t ncap = fe_ident_cap ? fe_ident_cap * 2 : 2048;
+  /* Normal header sets outgrow the former 2K starting table repeatedly.
+   * Reserve 256 KiB (16K 16-byte slots on LP64) on the first insertion;
+   * entries remain collision-checked and later growth remains geometric. */
+  size_t ncap = fe_ident_cap ? fe_ident_cap * 2 : 16384;
   if (ncap > SIZE_MAX / sizeof(FeIdentSlot))
     fe_error((SrcLoc){0}, "identifier table overflow");
   FeIdentSlot *ntab = calloc(ncap, sizeof(FeIdentSlot));

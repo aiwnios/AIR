@@ -425,6 +425,20 @@ static int lex_slow_token(FeLexCursor *cur, Tokens *dst, size_t bol,
   return 0;
 }
 
+/* One-character identifiers use single_byte_text and never reach this
+ * path. Compare all bytes of the short incoming slice without unaligned
+ * typed loads or reading a byte beyond its end. Overlap is intentional. */
+static inline bool lex_equal_id(const char *a, const char *b, size_t n) {
+  if (n <= 8) {
+    if (n >= 4)
+      return !memcmp(a, b, 4) && !memcmp(a + n - 4, b + n - 4, 4);
+    return !memcmp(a, b, 2) && a[n - 1] == b[n - 1];  /* 2 or 3 */
+  }
+  if (n <= 16)
+    return !memcmp(a, b, 8) && !memcmp(a + n - 8, b + n - 8, 8);
+  return !memcmp(a, b, n);
+}
+
 bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
                       const uint32_t *macro_filter, unsigned filter_words_mask,
                       bool *line_clean, unsigned *end_line_out) {
@@ -502,14 +516,14 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
             const FeIdentSlot *s = &ident_tab[idx];
             if (s->text) {
               if (s->ihash == ih && s->len == (uint32_t)len &&
-                  memcmp(s->text, p, len) == 0) {
+                  lex_equal_id(s->text, p, len)) {
                 h = fe_ident_cached_fnv(s->text);
                 id = s->text;
                 goto ident_ready;
               }
               const FeIdentSlot *s2 = &ident_tab[(idx + 1) & ident_mask];
               if (s2->text && s2->ihash == ih && s2->len == (uint32_t)len &&
-                  memcmp(s2->text, p, len) == 0) {
+                  lex_equal_id(s2->text, p, len)) {
                 h = fe_ident_cached_fnv(s2->text);
                 id = s2->text;
                 goto ident_ready;

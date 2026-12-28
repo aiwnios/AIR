@@ -39,19 +39,20 @@ typedef struct HiddenBlock {
   struct HiddenBlock *previous;
   Hidden nodes[HIDDEN_PER_BLOCK];
 } HiddenBlock;
+/* Macro substitution products and argument lists are contiguous. Only a span's
+ * end marker carries a rescan continuation: a macro name at the end of one
+ * replacement can still consume a '(' from its caller without concatenating
+ * or copying the caller's remaining input. Ordinary tokens carry no link. */
+enum { PP_SPAN_END = UINT8_MAX, PP_TOKENS_PER_BLOCK = 256 };
 typedef struct PToken {
   Tok t;
-  Hidden *hide;
+  union { Hidden *hide; struct PToken *resume; };
   bool source_token;
-  struct PToken *next;
 } PToken;
-/* Expansion splices token queues, so a growing vector cannot move live nodes.
- * Typed blocks give every node natural alignment and stable addresses. Their
- * strings, macro definitions and emitted Tok values have separate lifetimes. */
-enum { PP_TOKENS_PER_BLOCK = 256 };
 typedef struct TokenBlock {
   struct TokenBlock *next;
-  PToken nodes[PP_TOKENS_PER_BLOCK];
+  size_t capacity;
+  PToken nodes[];
 } TokenBlock;
 typedef struct {
   TokenBlock *first, *active;
@@ -59,10 +60,28 @@ typedef struct {
 } TokenPool;
 typedef struct {
   PToken *first, *last;
+  size_t capacity;
 } Seq;
+static inline PToken *next_token(PToken *n) {
+  ++n;
+  return n->t.kind == PP_SPAN_END ? n->resume : n;
+}
+/* Raw macro arguments may be interior views of the rescan input: their
+ * delimiter is not overwritten. Arithmetic traversal ends at the view's
+ * bound, not at an unrelated delimiter or a mutable next-token record. */
+static inline PToken *span_next(Seq s, PToken *v) {
+  return v == s.last ? NULL : v + 1;
+}
+static inline size_t seq_len(Seq s) {
+  return s.first ? (size_t)(s.last - s.first + 1) : 0;
+}
+static inline void span_end(PToken *end, PToken *resume) {
+  end->t.kind = PP_SPAN_END;
+  end->resume = resume;
+}
 struct Macro {
   const char *name;
-  bool fn, var;
+  bool fn, var, literal_body, simple_program;
   uint32_t name_hash; /* immutable spelling hash; normally occupies padding */
   Strs args, arg_spellings;
   Tokens body;
@@ -149,6 +168,7 @@ typedef struct {
   Macro **macros;
   size_t macro_cap, macro_len;
   uint32_t macro_filter[MACRO_FILTER_WORDS];
+  Tokens predefined_line; /* scratch, never retained by define() */
   Guard *guards[GUARD_BUCKETS];
   FeOptions *opt;
   FileKeySet once;
@@ -418,11 +438,10 @@ static Macro *lookup(PP *p, const char *s) {
   return find_macro_hash(p, s, hash);
 }
 static void install(PP *p, Macro *m) {
-  uint32_t hash = fe_name_hash(m->name);
+  uint32_t hash = m->name_hash;
   /* Never clear bits on #undef: a different name can share this bit.
      Redefinition and push_macro/pop_macro all use this installation path. */
   p->macro_filter[macro_word(hash)] |= macro_mask(hash);
-  m->name_hash = hash;
   if (!p->macro_cap || p->macro_len * 10 >= p->macro_cap * 6)
     grow_macros(p);
   size_t mask = p->macro_cap - 1;
@@ -488,41 +507,85 @@ static Hidden *common(PP *p, Hidden *a, Hidden *b) {
       h = hide(p, h, a->name);
   return h;
 }
-static void refill_token_pool(PP *p, TokenPool *pool) {
+static void refill_token_pool(PP *p, TokenPool *pool, size_t need) {
   TokenBlock **slot = pool->active ? &pool->active->next : &pool->first;
-  if (!*slot) {
-    /* Recycle blocks across #include scopes instead of calloc+free per file;
-       every PToken field is written below before use. */
-    if (p->free_blocks) {
-      *slot = p->free_blocks;
-      p->free_blocks = p->free_blocks->next;
-      (*slot)->next = NULL;
+  TokenBlock **found = slot;
+  while (*found && (*found)->capacity < need)
+    found = &(*found)->next;
+  TokenBlock *b = *found;
+  if (b) {
+    *found = b->next;
+  } else {
+    found = &p->free_blocks;
+    while (*found && (*found)->capacity < need)
+      found = &(*found)->next;
+    b = *found;
+    if (b) {
+      *found = b->next;
     } else {
-      *slot = malloc(sizeof **slot);
-      if (!*slot)
-        fe_error((SrcLoc){0}, "out of memory");
-      (*slot)->next = NULL;
+      size_t cap = need < PP_TOKENS_PER_BLOCK ? PP_TOKENS_PER_BLOCK : need;
+      if (cap > (SIZE_MAX - sizeof *b) / sizeof(PToken))
+        fe_error((SrcLoc){0}, "preprocessor token span too large");
+      b = malloc(sizeof *b + cap * sizeof(PToken));
+      if (!b) fe_error((SrcLoc){0}, "out of memory");
+      b->capacity = cap;
     }
   }
-  pool->active = *slot;
-  pool->next = (*slot)->nodes;
-  pool->end = pool->next + PP_TOKENS_PER_BLOCK;
+  b->next = *slot;
+  pool->active = *slot = b;
+  pool->next = b->nodes;
+  pool->end = b->nodes + b->capacity;
 }
-
-static void put(PP *p, Seq *s, const Tok *t, Hidden *h) {
-  TokenPool *pool = p->pool;
-  if (pool->next == pool->end)
-    refill_token_pool(p, pool);
-  PToken *n = pool->next++;
-  n->next = NULL;
+/* Old buffers live to the end of the expansion batch. This keeps argument
+ * and rescan cursors stable when an unrelated builder must grow. A builder
+ * at the slab frontier can extend without copying. */
+static inline PToken *span_add(PP *p, Seq *s, size_t n) {
+  size_t len = seq_len(*s);
+  if (n > SIZE_MAX / sizeof(PToken) - len - 1)
+    fe_error((SrcLoc){0}, "preprocessor token span too large");
+  size_t need = len + n;
+  if (need > s->capacity) {
+    size_t cap = s->capacity ? 2 * s->capacity : 2;
+    if (cap < need) cap = need;
+    TokenPool *pool = p->pool;
+    if (s->capacity && s->first + s->capacity + 1 == pool->next &&
+        (size_t)(pool->end-pool->next) >= cap - s->capacity) {
+      pool->next += cap - s->capacity;
+    } else {
+      if (!pool->next || (size_t)(pool->end-pool->next) < cap + 1)
+        refill_token_pool(p, pool, cap + 1);
+      PToken *buf = pool->next;
+      pool->next += cap + 1;
+      if (len) memcpy(buf, s->first, len * sizeof *buf);
+      s->first = buf;
+    }
+    s->capacity = cap;
+  }
+  s->last = s->first + need - 1;
+  span_end(s->last + 1, NULL);
+  return s->first + len;
+}
+static inline void put(PP *p, Seq *s, const Tok *t, Hidden *h) {
+  PToken *n = span_add(p, s, 1);
   n->t = *t;
   n->hide = h;
   n->source_token = false;
-  if (s->last)
-    s->last->next = n;
-  else
-    s->first = n;
-  s->last = n;
+}
+/* A capacity of zero on a nonempty argument denotes a borrowed input
+ * slice. Only transformed comments or a continuation crossing disjoint
+ * buffers require materialization. No aliases survive this expansion batch. */
+static inline void raw_arg_token(PP *p, Seq *arg, PToken *v) {
+  if (!arg->capacity) {
+    if (!arg->first) {
+      arg->first = arg->last = v;
+      return;
+    }
+    if (arg->last + 1 == v) {
+      arg->last = v;
+      return;
+    }
+  }
+  put(p, arg, &v->t, v->hide);
 }
 static void put_synth(PP *p, Seq *s, Tok source, TokenKind kind, const char *text) {
   Tok t = synth(source, kind, text);
@@ -530,54 +593,37 @@ static void put_synth(PP *p, Seq *s, Tok source, TokenKind kind, const char *tex
 }
 static Seq clone(PP *p, Seq s) {
   Seq r = {0};
-  for (PToken *n = s.first; n; n = n->next)
-    put(p, &r, &n->t, n->hide);
+  size_t n = seq_len(s);
+  if (n) {
+    PToken *dst = span_add(p, &r, n);
+    memcpy(dst, s.first, n * sizeof *dst);
+    for (size_t i = 0; i < n; ++i) dst[i].source_token = false;
+  }
   return r;
 }
-static void append(Seq *d, Seq s) {
-  if (!s.first)
-    return;
-  if (d->last)
-    d->last->next = s.first;
-  else
-    d->first = s.first;
-  d->last = s.last;
+static void append(PP *p, Seq *d, Seq s) {
+  if (!s.first) return;
+  if (!d->first) { *d = s; return; }
+  size_t n = seq_len(s);
+  PToken *dst = span_add(p, d, n);
+  memcpy(dst, s.first, n * sizeof *dst);
 }
-/* Raw lexer/argument token arrays have no hidesets. Link contiguous pool
- * nodes in one pass, reconnecting at the actual slab boundary. */
 static void put_array(PP *p, Seq *s, const Tok *ts, size_t n, unsigned *depth, bool assembler_cpp) {
-  TokenPool *pool = p->pool;
+  if (!n) return;
+  PToken *first = span_add(p,s,n);
   unsigned parens=depth ? *depth : 0;
   bool asm_comment=false;
-  while (n) {
-    if (pool->next == pool->end)
-      refill_token_pool(p, pool);
-    size_t count = (size_t)(pool->end - pool->next);
-    if (count > n)
-      count = n;
-    PToken *first = pool->next;
-    if (s->last)
-      s->last->next = first;
-    else
-      s->first = first;
-    for (size_t i = 0; i < count; ++i) {
-      first[i].next = first + i + 1;
-      first[i].t = ts[i];
-      first[i].hide = NULL;
-      first[i].source_token = depth != NULL;
-      if (depth && ts[i].kind == T_PUNCT) {
-        if (assembler_cpp && fe_eq(ts[i],"#")) asm_comment=true;
-        if (!asm_comment) {
-          if (ts[i].text[0]=='(') ++parens;
-          else if (parens && ts[i].text[0]==')') --parens;
-        }
+  for (size_t i = 0; i < n; ++i) {
+    first[i].t = ts[i];
+    first[i].hide = NULL;
+    first[i].source_token = depth != NULL;
+    if (depth && ts[i].kind == T_PUNCT) {
+      if (assembler_cpp && fe_eq(ts[i],"#")) asm_comment=true;
+      if (!asm_comment) {
+        if (ts[i].text[0]=='(') ++parens;
+        else if (parens && ts[i].text[0]==')') --parens;
       }
     }
-    pool->next += count;
-    s->last = pool->next - 1;
-    s->last->next = NULL;
-    ts += count;
-    n -= count;
   }
   if (depth) *depth=parens;
 }
@@ -640,11 +686,11 @@ static char *quote(const char *s) {
 }
 static const char *stringify(Seq a) {
   size_t len = 0;
-  for (PToken *n = a.first; n; n = n->next)
+  for (PToken *n = a.first; n; n = span_next(a, n))
     len += 2 * strlen(fe_spelling(n->t)) + 1;
   char *out = fe_spell_alloc(len + 3), *w = out;
   *w++ = '"';
-  for (PToken *n = a.first; n; n = n->next) {
+  for (PToken *n = a.first; n; n = span_next(a, n)) {
     if (n != a.first && n->t.spaced)
       *w++ = ' ';
     for (const char *c = fe_spelling(n->t); *c; c++) {
@@ -663,13 +709,30 @@ static const char *plain(Tok *d, size_t n);
 static bool defined(PP *p, Tok t);
 static Seq expand(PP *p, Seq s, unsigned depth);
 static Seq prescan_arg(PP *p, Seq raw, unsigned depth) {
+  /* A prescan is the identity on this bounded, previously validated
+     argument if no token is eligible for expansion, no disabled name
+     must be normalized, and its target pragmas are already current.
+     #if has additional operators; never shortcut those. A rejected
+     candidate uses the complete rescan and the usual depth diagnostic. */
+  if (depth <= 512 && !p->testing) {
+    PToken *v = raw.first;
+    for (; v; v = span_next(raw, v)) {
+      if (v->hide || v->source_token || v->t.pack != p->pack || v->t.x64_isa != p->x64_isa)
+        break;
+      if (v->t.kind == T_IDENT &&
+          (v->t.text[0] == '_' || !v->t.hash || macro_filter_hit(p, v->t.hash)))
+        break;
+    }
+    if (!v)
+      return raw;
+  }
   ++p->prescan_depth;
   Seq out = expand(p, clone(p, raw), depth);
   --p->prescan_depth;
   /* A completed prescan can carry an unavailable identifier into a later
    * rescan, but its expansion contexts have ended. Do not copy their
    * disabled names to fresh tokens produced by a later invocation. */
-  for (PToken *n = out.first; n; n = n->next)
+  for (PToken *n = out.first; n; n = next_token(n))
     if (n->hide) {
       if (n->t.kind != T_IDENT || !has(n->hide, n->t.text))
         n->hide = NULL;
@@ -700,7 +763,7 @@ static void check_source_token(PP *p, PToken *t) {
   if (t->source_token) {
     if (p->poisoned.len)
       reject_poison(p, t->t);
-    if (t->t.kind == T_IDENT && t->t.text[0] == '_')
+    if (t->t.kind == T_IDENT && !strncmp(t->t.text, "__V", 3))
       diagnose_variadic_spelling(p, t->t);
     t->source_token = false;
   }
@@ -718,11 +781,22 @@ typedef struct {
 /* Classify the immutable body once. A parameter inside __VA_OPT__ has
  * the same ordinal as it does in the outer replacement list. */
 static int replacement_op(Macro *m, Tok t) {
-  if (fe_eq(t, "##")) return PP_PASTE;
-  if (!m->fn) return PP_LITERAL;
-  if (fe_eq(t, "#")) return PP_STRINGIFY;
-  if (m->var && fe_eq(t, "__VA_OPT__")) return PP_VA_OPT;
-  if (m->var && fe_eq(t, ",")) return PP_COMMA;
+  if (t.kind == T_PUNCT) {
+    char c = t.text[0];
+    /* '%' is the digraph prefix: retain %: and %:%: exactly. */
+    if (c == '#' || c == '%') {
+      if (fe_eq(t, "##"))
+        return PP_PASTE;
+      if (m->fn && fe_eq(t, "#"))
+        return PP_STRINGIFY;
+    } else if (c == ',' && m->var)
+      return PP_COMMA;
+    return PP_LITERAL;
+  }
+  if (!m->fn || t.kind != T_IDENT)
+    return PP_LITERAL;
+  if (m->var && fe_eq(t, "__VA_OPT__"))
+    return PP_VA_OPT;
   return param(m, t);
 }
 /* In GNU mode we accept an explicit parameter named __VA_ARGS__ before "...".
@@ -790,12 +864,12 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
         va->ready = true;
       }
       PToken *noncomment=va->expanded.first;
-      while(noncomment && noncomment->t.kind==T_COMMENT)noncomment=noncomment->next;
+      while(noncomment && noncomment->t.kind==T_COMMENT)noncomment=span_next(va->expanded,noncomment);
       if (noncomment)
         part = repl(p, m, a, site, ts + start, ops + start, end - start, depth, omitted);
       if (stringopt) {
         Seq visible = {0};
-        for (PToken *e = part.first; e; e = e->next)
+        for (PToken *e = part.first; e; e = next_token(e))
           if (e->t.kind != T_EOF)
             put(p, &visible, &e->t, e->hide);
         part = (Seq){0};
@@ -814,7 +888,7 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
       if (comma_pack)
         paste = false;
       if (paste || nextpaste || comma_pack) {
-        for(PToken *u=a[j].raw.first;u;u=u->next)
+        for(PToken *u=a[j].raw.first;u;u=span_next(a[j].raw,u))
           if(u->t.kind!=T_COMMENT)put(p, &part, &u->t, u->hide);
       }
       else {
@@ -822,7 +896,16 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
           a[j].expanded = prescan_arg(p, a[j].raw, depth + 1);
           a[j].ready = true;
         }
-        part = clone(p, a[j].expanded);
+        Seq arg = a[j].expanded;
+        if (arg.first) {
+          size_t an = seq_len(arg);
+          PToken *dest = span_add(p, &out, an);
+          memcpy(dest, arg.first, an * sizeof *dest);
+          /* Definitions and prescans produce nonsource tokens. Identity
+             prescans admitted above explicitly require that fact too. */
+          dest[0].t.spaced = t.spaced;
+          continue;
+        }
       }
       if (comma_pack && !part.first)
         continue;
@@ -857,7 +940,7 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
           r->t.spaced=false;
           free(lex.data);
           paste=false;
-          append(&out,part);
+          append(p,&out,part);
           continue;
         }
         /* Relexed tokens own their spellings, including the raw UCN form. */
@@ -869,12 +952,13 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
         reject_poison(p, l->t);
         diagnose_variadic_spelling(p, l->t);
       }
-      part.first = r->next;
+      part.first = next_token(r);
+      part.capacity = part.first ? seq_len(part) : 0;
       if (!part.first)
         part.last = NULL;
       paste = false;
     }
-    append(&out, part);
+    append(p,&out, part);
   }
   return out;
 }
@@ -1133,13 +1217,13 @@ static unsigned feature(PP *p, Tok op, Seq a) {
     return 0;
   }
   bool gnu = false, foreign = false, clang_scope = false;
-  if (v->next && fe_eq(v->next->t, "::")) {
+  if (next_token(v) && fe_eq(next_token(v)->t, "::")) {
     gnu = named(v->t, "gnu");
     clang_scope = fe_eq(v->t, "clang");
     foreign = !gnu;
-    v = v->next->next;
+    v = next_token(next_token(v));
   }
-  if (!v || v->next || v->t.kind != T_IDENT) {
+  if (!v || next_token(v) || v->t.kind != T_IDENT) {
     if (cattribute)
       return bad_attribute_probe(p, op, !v || v->t.kind != T_IDENT
             ? "identifier required after scope" : "expects a single attribute token");
@@ -1311,7 +1395,7 @@ static unsigned feature(PP *p, Tok op, Seq a) {
 /* Like Clang's token-kind query, this examines the literal operand before
  * macro prescan. It does not report whether an identifier names a macro. */
 static unsigned is_identifier(PP *p, Tok op, Seq args) {
-  if (!args.first || args.first->next)
+  if (!args.first || next_token(args.first))
     fe_error(op.loc, "__is_identifier requires exactly one token");
   Tok t=args.first->t;
   if (t.kind!=T_IDENT) return 0;
@@ -1354,7 +1438,7 @@ static Seq computed_embed_operand(PP *p, Tok op, PToken *start, PToken **next,
   Seq raw = {0};
   PToken *raw_close = start;
   size_t level = 0;
-  for (; raw_close; raw_close = raw_close->next) {
+  for (; raw_close; raw_close = next_token(raw_close)) {
     Tok t = raw_close->t;
     if (fe_eq(t, "("))
       ++level;
@@ -1372,7 +1456,7 @@ static Seq computed_embed_operand(PP *p, Tok op, PToken *start, PToken **next,
   level = 0;
   bool tail_expanded = false;
   for (;;) {
-    for (; end; end = end->next) {
+    for (; end; end = next_token(end)) {
       if (fe_eq(end->t, "("))
         ++level;
       else if (fe_eq(end->t, ")")) {
@@ -1385,27 +1469,29 @@ static Seq computed_embed_operand(PP *p, Tok op, PToken *start, PToken **next,
     if (end || !raw_close || tail_expanded || !level)
       break;
     Seq tail = {0};
-    for (PToken *n = raw_close; n; n = n->next)
+    for (PToken *n = raw_close; n; n = next_token(n))
       put(p, &tail, &n->t, n->hide);
     tail = expand(p, tail, depth + 1);
-    end = tail.first;
-    append(&expanded, tail);
+    size_t old_len = seq_len(expanded);
+    append(p,&expanded, tail);
+    prev = old_len ? expanded.first + old_len - 1 : NULL;
+    end = tail.first ? expanded.first + old_len : NULL;
     tail_expanded = true;
   }
   p->testing = old;
   if (!end) {
     if (!raw_close || tail_expanded)
       fe_error(op.loc, "unterminated %s", op.text);
-    *next = raw_close->next;
+    *next = next_token(raw_close);
     return expanded;
   }
   if (!tail_expanded && raw_close)
-    expanded.last->next = raw_close;
-  *next = end->next;
+    span_end(expanded.last + 1, raw_close);
+  *next = next_token(end);
   if (!prev)
     return (Seq){0};
-  prev->next = NULL;
-  return (Seq){expanded.first, prev};
+  span_end(end, NULL);
+  return (Seq){expanded.first, prev, (size_t)(prev - expanded.first + 1)};
 }
 
 static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
@@ -1477,7 +1563,7 @@ static Tok printable_pragma(PP *p, Tok at, Tok *v, size_t n, unsigned depth) {
     Seq expanded = expand(p, seq(p, v + 1, n - 1), depth + 1);
     Tokens t = {0};
     fe_push(&t, v[0]);
-    for (PToken *e = expanded.first; e; e = e->next)
+    for (PToken *e = expanded.first; e; e = next_token(e))
       fe_push(&t, e->t);
     if (t.len > 1)
       t.data[1].spaced = true;
@@ -1522,24 +1608,52 @@ static void warn_expansion_to_defined(PP *p, Tok t) {
   else
     fe_group_warn(t.loc, -1, "%s", msg);
 }
-static Seq expand(PP *p, Seq input, unsigned depth) {
+/* A cheap *negative* filter for builtin expansion, not a classifier of C
+   keywords. Only these spelling families can reach the expansion operators
+   below. Ordinary reserved identifiers (__attribute__, __builtin_*, etc.)
+   must still traverse source diagnostics and macro lookup. Matching a prefix
+   remains inconclusive: the operator uses the full spelling. */
+static inline bool maybe_builtin_spelling(const char *s) {
+  if (s[0] != '_') return false;
+  if (s[1] != '_') return s[1] == 'P';
+  switch (s[2]) {
+    case 'h': return s[3] == 'a';
+    case 'i': return s[3] == 's';
+    case 'L': case 'C': case 'F': case 'B': case 'I': return true;
+    default: return false;
+  }
+}
+/* A nested prescan still needs spans (and hidesets). Once the outer
+   rescan finalizes a token, ordinary C output can consume it immediately;
+   no later rescan can alter a token already emitted. Preserve diagnostic
+   ordering by deferring lone-quote diagnostics until after expansion. */
+typedef struct { Tokens *out; size_t first_quote; } ExpandSink;
+static inline void sink_append(ExpandSink *s,const Tok *t) {
+  if(t->kind==T_PUNCT && (t->text[0] == '\'' || t->text[0] == '"') && s->first_quote==SIZE_MAX)
+    s->first_quote=s->out->len;
+  *fe_append_token(s->out)=*t;
+}
+static inline void sink_put(PP *p,ExpandSink *s,Seq *out,const Tok *t,Hidden *hide){
+  if(s)sink_append(s,t);else put(p,out,t,hide);
+}
+static inline void sink_synth(PP *p,ExpandSink *s,Seq *out,Tok t,TokenKind k,const char *text){
+  t=synth(t,k,text);sink_put(p,s,out,&t,NULL);
+}
+static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
   if (depth > 512)
     fe_error(input.first ? input.first->t.loc : (SrcLoc){0},
              "excessive macro nesting");
   Seq out = {0};
   for (PToken *n = input.first; n;) {
-    PToken *rest = n->next;
+    PToken *rest = next_token(n);
     /* Non-identifiers (punctuation, numbers, strings, newlines) cannot be
        macros, poisoned names, or 'defined' operators; pass them through
-       without copying 48-byte Tok values or checking p->testing/lookup. */
+       without classifying or looking up their spelling. */
     if (n->t.kind != T_IDENT) {
       n->source_token = false;
       n->t.pack = p->pack;
       n->t.x64_isa=p->x64_isa;
-      n->next = NULL;
-      if (out.last) out.last->next = n;
-      else out.first = n;
-      out.last = n;
+      sink_put(p,sink,&out,&n->t,n->hide);
       n = rest;
       continue;
     }
@@ -1548,19 +1662,19 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
     if (p->testing == TEST_IF && fe_eq(*tp, "defined")) {
       bool paren = rest && fe_eq(rest->t, "(");
       if (paren)
-        rest = rest->next;
+        rest = next_token(rest);
       if (!rest || rest->t.kind != T_IDENT)
         fe_error(tp->loc, "defined requires an identifier");
       check_source_token(p, rest);
       bool exists = defined(p, rest->t);
-      rest = rest->next;
+      rest = next_token(rest);
       if (paren) {
         if (!rest || !fe_eq(rest->t, ")"))
           fe_error(tp->loc, "expected ')' after defined");
-        rest = rest->next;
+        rest = next_token(rest);
       }
       warn_expansion_to_defined(p, *tp);
-      put_synth(p, &out, *tp, T_NUMBER, exists ? "1" : "0");
+      sink_synth(p, sink, &out, *tp, T_NUMBER, exists ? "1" : "0");
       n = rest;
       continue;
     }
@@ -1568,28 +1682,25 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       PToken *arg = rest;
       bool paren = arg && fe_eq(arg->t, "(");
       if (paren)
-        arg = arg->next;
+        arg = next_token(arg);
       if (arg && arg->t.kind == T_IDENT &&
-          (!paren || (arg->next && fe_eq(arg->next->t, ")")))) {
-        PToken *end = paren ? arg->next->next : arg->next;
-        for (; n != end; n = n->next)
-          put(p, &out, &n->t, n->hide);
+          (!paren || (next_token(arg) && fe_eq(next_token(arg)->t, ")")))) {
+        PToken *end = paren ? next_token(next_token(arg)) : next_token(arg);
+        for (; n != end; n = next_token(n))
+          sink_put(p, sink, &out, &n->t, n->hide);
         continue;
       }
     }
     Macro *m = tp->kind == T_IDENT ? lookup_tok(p, tp) : NULL;
     /* All special identifiers below start with '_'. A user macro of
        the same name still takes precedence, even when hidden. */
-    bool special = !m && tp->kind == T_IDENT && tp->text[0] == '_';
+    bool special = !m && maybe_builtin_spelling(tp->text);
     /* The overwhelmingly common identifier is neither a macro nor a
-       special name. Link it through before copying the 40-byte token. */
+       special name. Emit it before doing any built-in dispatch. */
     if (!m && !special) {
       n->t.pack = p->pack;
       n->t.x64_isa=p->x64_isa;
-      n->next = NULL;
-      if (out.last) out.last->next = n;
-      else out.first = n;
-      out.last = n;
+      sink_put(p,sink,&out,&n->t,n->hide);
       n = rest;
       continue;
     }
@@ -1601,10 +1712,10 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       do {
         if (fe_eq(end->t, "(")) ++level;
         if (fe_eq(end->t, ")")) --level;
-        end = end->next;
+        end = next_token(end);
       } while (end && level);
-      for (; n != end; n = n->next)
-        put(p, &out, &n->t, n->hide);
+      for (; n != end; n = next_token(n))
+        sink_put(p, sink, &out, &n->t, n->hide);
       continue;
     }
     if (special && !p->prescan_depth && p->testing != TEST_IF && fe_eq(t, "_Pragma")) {
@@ -1612,7 +1723,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
         fe_error(t.loc, "_Pragma expects '('");
       unsigned nesting = 0;
       Seq arg = {0};
-      for (rest = rest->next; rest; rest = rest->next) {
+      for (rest = next_token(rest); rest; rest = next_token(rest)) {
         if (fe_eq(rest->t, ")")) {
           if (!nesting)
             break;
@@ -1625,7 +1736,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       if (!rest)
         fe_error(t.loc, "unterminated _Pragma");
       arg = expand(p, arg, depth + 1);
-      if (!arg.first || arg.first->next || arg.first->t.kind != T_STRING)
+      if (!arg.first || next_token(arg.first) || arg.first->t.kind != T_STRING)
         fe_error(t.loc, "_Pragma expects one string literal");
       PpScratch scratch;
       char *text = destring(&scratch, arg.first->t);
@@ -1635,9 +1746,9 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       while (k < v.len && v.data[k].kind != T_NL && v.data[k].kind != T_EOF)
         k++;
       Tok printed = handle_pragma(p,t,v.data,k,depth);
-      if(printed.kind==T_PRAGMA||printed.kind==T_X64_TARGET_PRAGMA)put(p,&out,&printed,NULL);
+      if(printed.kind==T_PRAGMA||printed.kind==T_X64_TARGET_PRAGMA)sink_put(p,sink,&out,&printed,NULL);
       free(v.data);
-      n = rest->next;
+      n = next_token(rest);
       continue;
     }
     bool is_header_probe = special && header_probe(t);
@@ -1650,14 +1761,14 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       unsigned result;
       if (fe_eq(t, "__has_embed")) {
         PToken *after;
-        args = computed_embed_operand(p, t, rest->next, &after, depth);
+        args = computed_embed_operand(p, t, next_token(rest), &after, depth);
         result = probe_header(p, t, args, depth);
-        put_synth(p, &out, t, T_NUMBER, num(result));
+        sink_synth(p, sink, &out, t, T_NUMBER, num(result));
         n = after;
         continue;
       }
       unsigned nest = 0;
-      for (rest = rest->next; rest; rest = rest->next) {
+      for (rest = next_token(rest); rest; rest = next_token(rest)) {
         if (fe_eq(rest->t, ")")) {
           if (!nest)
             break;
@@ -1679,8 +1790,8 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       result = fe_eq(t, "__is_identifier") ? is_identifier(p, t, args)
                : is_header_probe ? probe_header(p, t, args, depth)
                                : feature(p, t, expand(p, args, depth + 1));
-      put_synth(p, &out, t, T_NUMBER, num(result));
-      n = rest->next;
+      sink_synth(p, sink, &out, t, T_NUMBER, num(result));
+      n = next_token(rest);
       continue;
     }
     if (special && p->testing == TEST_IF && attribute_probe(t)) {
@@ -1711,10 +1822,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
         (m->fn && (!rest || !fe_eq(rest->t, "(")))) {
       n->t.pack = p->pack;
       n->t.x64_isa=p->x64_isa;
-      n->next = NULL;
-      if (out.last) out.last->next = n;
-      else out.first = n;
-      out.last = n;
+      sink_put(p,sink,&out,&n->t,n->hide);
       n = rest;
       continue;
     }
@@ -1728,7 +1836,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
                             : m == p->date_macro ? p->date_text : p->time_text);
       t.pack = p->pack;
       t.x64_isa=p->x64_isa;
-      put(p, &out, &t, n->hide);
+      sink_put(p, sink, &out, &t, n->hide);
       n = rest;
       continue;
     }
@@ -1742,7 +1850,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       unsigned nest = 0;
       size_t idx = 0;
       bool any = false;
-      for (rest = rest->next; rest; rest = rest->next) {
+      for (rest = next_token(rest); rest; rest = next_token(rest)) {
         check_source_token(p, rest);
         Tok u = rest->t;
         if (!nest && fe_eq(u, ")"))
@@ -1776,7 +1884,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
           nest++;
         else if (fe_eq(u, ")"))
           nest--;
-        put(p, &a[idx].raw, &u, rest->hide);
+        raw_arg_token(p, &a[idx].raw, rest);
         any = true;
       }
       if (!rest)
@@ -1788,19 +1896,127 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
         fe_error(t.loc, "too few arguments to %s", t.text);
       h = common(p, h, rest->hide);
       expansion_end=rest->t;
-      rest = rest->next;
+      rest = next_token(rest);
     }
     /* The lookup above already excluded m from n->hide. Taking the
      * intersection with the closing parenthesis cannot add it back. */
     h = hide(p, h, m->name);
+    if (m->literal_body) {
+      size_t count = m->body.len;
+      free(a);
+      if (!count) {
+        if (rest) rest->t.spaced |= t.spaced;
+        n = rest;
+        continue;
+      }
+      unsigned el=expansion_end.expansion_column ? expansion_end.expansion_line : expansion_end.loc.line;
+      unsigned ec=expansion_end.expansion_column ? expansion_end.expansion_column : expansion_end.loc.column;
+      /* Reusing the consumed identifier slot is valid only for object-like
+       * macros: the continuation of a function-like macro is after ')',
+       * not after its name. Re-entry preserves cross-buffer invocations. */
+      bool reuse = count == 1 && !m->fn;
+      Seq raw = {0};
+      PToken *dst = reuse ? n : span_add(p, &raw, count);
+      for (size_t i = 0; i < count; ++i) {
+        Tok b = m->body.data[i];
+        b.loc = t.loc;
+        b.expansion_line = el;
+        b.expansion_column = ec;
+        b.system_header |= t.system_header;
+        if (!i) b.spaced = t.spaced;
+        dst[i].t = b;
+        dst[i].hide = h;
+        dst[i].source_token = false;
+      }
+      if (!reuse) span_end(raw.last + 1, rest);
+      n = dst;
+      continue;
+    }
+    if (m->simple_program) {
+      /* Only parameter substitutions and literal tokens. Determine the
+         exact destination extent (before dropping empty placemarkers) while
+         visiting argument prescans in their original first-use order.
+         Repeated uses reuse their one result and unused arguments stay raw. */
+      size_t count = m->body.len, size = 0;
+      for (size_t j = 0; j < count; ++j) {
+        int op = m->ops[j];
+        size_t add = 1;
+        if (op >= 0) {
+          Arg *arg = &a[op];
+          if (!arg->ready) {
+            arg->expanded = prescan_arg(p, arg->raw, depth + 1);
+            arg->ready = true;
+          }
+          add = seq_len(arg->expanded);
+        }
+        size = string_sum(size, add);
+      }
+      Seq raw = {0};
+      PToken *begin = size ? span_add(p, &raw, size) : NULL, *w = begin;
+      unsigned el =
+          expansion_end.expansion_column ? expansion_end.expansion_line : expansion_end.loc.line;
+      unsigned ec = expansion_end.expansion_column ? expansion_end.expansion_column
+                                                   : expansion_end.loc.column;
+      bool space = false;
+      for (size_t j = 0; j < count; ++j) {
+        Tok t0 = m->body.data[j];
+        int op = m->ops[j];
+        if (op < 0) {
+          t0.loc = t.loc;
+          t0.expansion_line = el;
+          t0.expansion_column = ec;
+          t0.system_header |= t.system_header;
+          t0.spaced |= space;
+          space = false;
+          w->t = t0;
+          w->hide = h;
+          w->source_token = false;
+          ++w;
+        } else {
+          Seq a0 = a[op].expanded;
+          if (!a0.first) {
+            space |= t0.spaced;
+            continue;
+          }
+          for (PToken *u = a0.first; u; u = span_next(a0, u)) {
+            Tok y = u->t;
+            if (u == a0.first)
+              y.spaced = t0.spaced;
+            if (y.kind == T_EOF) {
+              space |= y.spaced;
+              continue;
+            }
+            y.expansion_line = el;
+            y.expansion_column = ec;
+            y.system_header |= t.system_header;
+            y.spaced |= space;
+            space = false;
+            w->t = y;
+            w->hide = combine(p, u->hide, h);
+            w->source_token = false;
+            ++w;
+          }
+        }
+      }
+      free(a);
+      if (rest)
+        rest->t.spaced |= space || (w == begin && t.spaced);
+      if (w != begin) {
+        begin->t.spaced = t.spaced;
+        span_end(w, rest);
+        n = begin;
+      } else
+        n = rest;
+      continue;
+    }
     Seq replacement = repl(p, m, a, t, m->body.data, m->ops, m->body.len, depth, omitted);
     free(a);
-    PToken *ready = NULL, **tail = &ready;
+    PToken *write = replacement.first;
     bool space = false;
     unsigned el=expansion_end.expansion_column?expansion_end.expansion_line:expansion_end.loc.line;
     unsigned ec=expansion_end.expansion_column?expansion_end.expansion_column:expansion_end.loc.column;
     for (PToken *v = replacement.first; v;) {
-      PToken *next = v->next;
+      PToken *next = next_token(v);
       if (v->t.kind != T_EOF) {
         v->t.expansion_line=el;v->t.expansion_column=ec;
         /* A token keeps its system-header diagnosis status when it comes
@@ -1810,20 +2026,25 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
         v->t.spaced |= space;
         space = false;
         v->hide = combine(p, v->hide, h);
-        *tail = v;
-        tail = &v->next;
+        if (write != v) *write = *v;
+        ++write;
       } else
         space |= v->t.spaced;
       v = next;
     }
+    bool nonempty = write != replacement.first;
     if (rest)
-      rest->t.spaced |= space || (!ready && t.spaced);
-    if (ready)
-      ready->t.spaced = t.spaced;
-    *tail = rest;
-    n = ready;
+      rest->t.spaced |= space || (!nonempty && t.spaced);
+    if (nonempty) {
+      replacement.first->t.spaced = t.spaced;
+      span_end(write,rest);
+      n = replacement.first;
+    } else n = rest;
   }
   return out;
+}
+static Seq expand(PP *p, Seq s, unsigned depth) {
+  return expand_core(p,s,depth,NULL);
 }
 static void check_replacement(PP *p, Macro *m, Tok *v, const int *ops, size_t n, bool inside) {
   for (size_t i = 0; i < n; ++i) {
@@ -1907,8 +2128,9 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
     fe_error(loc, "#define expects an identifier");
   if (!internal && !check_macro_name(p, ts[0]))
     return;
-  Macro *m = fe_alloc(sizeof *m);
+  Macro header = {0}, *m = &header;
   m->name = ts[0].text;
+  m->name_hash = ts[0].hash ? ts[0].hash : fe_name_hash(m->name);
   m->definition = ts[0].loc;
   size_t i = 1;
   if (i < count && !ts[i].spaced && fe_eq(ts[i], "(")) {
@@ -1951,17 +2173,43 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
   }
   if (!m->fn && i < count && !ts[i].spaced && !p->opt->gnu)
     fe_warn(ts[i].loc, "whitespace required after object-like macro name");
-  /* The replacement list never grows after definition. */
-  if (i < count) {
-    m->body.len = m->body.cap = count - i;
-    m->body.data = fe_alloc(m->body.len * sizeof *ts);
-    memcpy(m->body.data, ts + i, m->body.len * sizeof *ts);
-    m->ops = fe_alloc(m->body.len * sizeof *m->ops);
-    for (size_t j = 0; j < m->body.len; ++j)
-      m->ops[j] = replacement_op(m, m->body.data[j]);
+  /* One immutable allocation owns this macro and both parallel arrays. The
+     separately allocated parameter spellings in header retain their lifetime.
+     Its address remains stable across table growth and push_macro/pop_macro. */
+  size_t nbody = count - i;
+  _Static_assert(_Alignof(Macro) >= _Alignof(Tok) && _Alignof(Tok) >= _Alignof(int),
+                 "macro-tail arrays require natural alignment");
+  if (nbody > (SIZE_MAX - sizeof *m) / (sizeof *ts + sizeof *m->ops))
+    fe_error(loc, "macro replacement list too large");
+  m = fe_alloc(sizeof *m + nbody * (sizeof *ts + sizeof *m->ops));
+  *m = header;
+  m->literal_body = m->simple_program = true;
+  bool needs_validation = false;
+  if (nbody) {
+    m->body.len = m->body.cap = nbody;
+    m->body.data = (Tok *)(m + 1);
+    memcpy(m->body.data, ts + i, nbody * sizeof *ts);
+    m->ops = (int *)(m->body.data + nbody);
+    for (size_t j = 0; j < nbody; ++j) {
+      Tok *v = m->body.data + j;
+      int op = m->ops[j] = replacement_op(m, *v);
+      if (op != PP_LITERAL && op != PP_COMMA) {
+        m->literal_body = false;
+        if (op < 0)
+          m->simple_program = false;
+      }
+      if (op == PP_PASTE || op == PP_STRINGIFY || op == PP_VA_OPT ||
+          (!m->var && v->kind == T_IDENT && v->text[0] == '_' && v->text[1] == '_' &&
+           v->text[2] == 'V'))
+        needs_validation = true;
+    }
   }
-  check_replacement(p, m, m->body.data, m->ops, m->body.len, false);
-  Macro *old = find_macro(p, m->name);
+  /* Most macros have no operators requiring a definition-time diagnostic.
+     Validate complex bodies in their original order (not during expansion),
+     including common %: spellings and nonvariadic __VA_* diagnostics. */
+  if (needs_validation)
+    check_replacement(p, m, m->body.data, m->ops, nbody, false);
+  Macro *old = find_macro_hash(p, m->name, m->name_hash);
   if (old && !internal && !same_definition(old, m)) {
     if (p->opt->pedantic_errors)
       fe_semantic_error(m->definition, "%s redefined", m->name);
@@ -2366,24 +2614,24 @@ static bool header_name(PToken **cursor, bool *angle, SmallString *name) {
   if (n->t.kind == T_HEADER ||
       (n->t.kind == T_STRING && len > 2 && s[0] == '"' && s[len - 1] == '"')) {
     *angle = *s == '<';
-    *cursor = n->next;
+    *cursor = next_token(n);
     ss_append(name, s + 1, len - 2);
     return true;
   }
   if (!fe_eq(n->t, "<")) return false;
   *angle = true;
   size_t k = 0;
-  PToken *e = n->next;
-  for (; e && !fe_eq(e->t, ">"); e = e->next)
+  PToken *e = next_token(n);
+  for (; e && !fe_eq(e->t, ">"); e = next_token(e))
     k = string_sum(k, strlen(fe_spelling(e->t)));
   if (!e || !k) return false;
   char *w = ss_resize(name, k);
-  for (n = n->next; n != e; n = n->next) {
+  for (n = next_token(n); n != e; n = next_token(n)) {
     const char *part = fe_spelling(n->t);
     size_t m = strlen(part);
     memcpy(w, part, m); w += m;
   }
-  *cursor = e->next;
+  *cursor = next_token(e);
   return true;
 }
 static bool special(const char *s) {
@@ -2412,7 +2660,7 @@ typedef struct {
 } ExprCursor;
 static bool eat(ExprCursor *c, const char *s) {
   if (c->p && fe_eq(c->p->t, s)) {
-    c->p = c->p->next;
+    c->p = next_token(c->p);
     return true;
   }
   return false;
@@ -2651,7 +2899,7 @@ static Val comma_expression(ExprCursor *c, bool live, unsigned depth) {
       if(c->options->warn_pedantic)
         fe_warn(c->p->t.loc,"comma operator in operand of #if [-Wpedantic]");
     }
-    c->p = c->p->next;
+    c->p = next_token(c->p);
     v = conditional(c, false, depth + 1);
   }
   return v;
@@ -2680,7 +2928,7 @@ static Val unary(ExprCursor *c, bool live, unsigned depth) {
     return unary(c, live, depth + 1);
   if (c->p && fe_eq(c->p->t, "-")) {
     SrcLoc l = c->p->t.loc;
-    c->p = c->p->next;
+    c->p = next_token(c->p);
     Val v = unary(c, live, depth + 1);
     if (live && !c->gnu && !v.uns && v.x == (UINT64_C(1) << 63))
       fe_error(l, "signed integer overflow in #if");
@@ -2695,7 +2943,7 @@ static Val unary(ExprCursor *c, bool live, unsigned depth) {
   if (!c->p)
     fe_error(c->loc, "missing operand in #if");
   Tok t = c->p->t;
-  c->p = c->p->next;
+  c->p = next_token(c->p);
   if (t.kind == T_IDENT) {
     if (c->c23 && (fe_eq(t, "true") || fe_eq(t, "false")))
       return value(fe_eq(t, "true"));
@@ -2723,7 +2971,7 @@ static Val evalbin(ExprCursor *c, int min, bool live, unsigned depth) {
     if (op == sizeof prec / sizeof *prec || prec[op] < min)
       break;
     SrcLoc l = c->p->t.loc;
-    c->p = c->p->next;
+    c->p = next_token(c->p);
     Val b = evalbin(c, prec[op] + 1,
                     live && !(op == 0 && a.x) && !(op == 1 && !a.x), depth + 1);
     uint64_t x = a.x, y = b.x;
@@ -2835,7 +3083,7 @@ static bool decode_embed(Seq text, EmbedArgs *out, SrcLoc loc) {
   if (!text.first)
     fe_error(loc, "base64 expects at least one string literal");
   size_t length = 0;
-  for (PToken *n = text.first; n; n = n->next) {
+  for (PToken *n = text.first; n; n = next_token(n)) {
     const char *s = n->t.text;
     size_t l = strlen(s);
     if (n->t.kind != T_STRING || l < 2 || s[0] != '"' || s[l - 1] != '"')
@@ -2847,7 +3095,7 @@ static bool decode_embed(Seq text, EmbedArgs *out, SrcLoc loc) {
   unsigned char *bytes = fe_alloc(length / 4 * 3 + 1);
   size_t pos = 0, produced = 0;
   unsigned quartet[4];
-  for (PToken *n = text.first; n; n = n->next) {
+  for (PToken *n = text.first; n; n = next_token(n)) {
     const char *s = n->t.text + 1;
     for (; *s != '"'; s++) {
       unsigned c = (unsigned char)*s;
@@ -2884,7 +3132,7 @@ static EmbedArgs embed_args(PP *p, PToken *v, bool probe) {
   unsigned flags = 0;
   for (; v;) {
     Tok key = v->t;
-    v = v->next;
+    v = next_token(v);
     if (key.kind != T_IDENT)
       fe_error(key.loc, "#embed parameter name must be an identifier");
     const char *s = key.text;
@@ -2893,14 +3141,14 @@ static EmbedArgs embed_args(PP *p, PToken *v, bool probe) {
       s = fe_spell_save(s + 2, len - 4);
     bool prefixed = v && fe_eq(v->t, "::");
     if (prefixed) {
-      if (!v->next || v->next->t.kind != T_IDENT)
+      if (!next_token(v) || next_token(v)->t.kind != T_IDENT)
         fe_error(key.loc, "invalid #embed parameter namespace");
-      const char *part = v->next->t.text;
+      const char *part = next_token(v)->t.text;
       size_t m = strlen(part);
       if (m >= 4 && !strncmp(part, "__", 2) && !strcmp(part + m - 2, "__"))
         part = fe_spell_save(part + 2, m - 4);
       s = join(join(s, "::"), part);
-      v = v->next->next;
+      v = next_token(next_token(v));
     }
     unsigned flag = !strcmp(s, "prefix")        ? 1
                     : !strcmp(s, "suffix")      ? 2
@@ -2922,7 +3170,7 @@ static EmbedArgs embed_args(PP *p, PToken *v, bool probe) {
         fe_error(key.loc, "expected '(' in #embed");
       continue;
     }
-    v = v->next;
+    v = next_token(v);
     Seq part = {0};
     /* Keep GNU's historical parenthesis-only compatibility for fixtures
      * that depend on split braces, but require the ISO balanced grammar in
@@ -2932,7 +3180,7 @@ static EmbedArgs embed_args(PP *p, PToken *v, bool probe) {
     if (!stack)
       fe_error(key.loc,"out of memory");
     stack[0] = ')';
-    for (; v; v = v->next) {
+    for (; v; v = next_token(v)) {
       Tok t = v->t;
       char open = fe_eq(t, "(") ? ')' :
                   !p->opt->gnu && fe_eq(t, "[") ? ']' :
@@ -2960,7 +3208,7 @@ static EmbedArgs embed_args(PP *p, PToken *v, bool probe) {
     free(stack);
     if (!v)
       fe_error(key.loc, "unterminated #embed parameter");
-    v = v->next;
+    v = next_token(v);
     if (flag == 1)
       r.prefix = part;
     else if (flag == 2)
@@ -2972,7 +3220,7 @@ static EmbedArgs embed_args(PP *p, PToken *v, bool probe) {
       p->testing = TEST_EMBED;
       Seq expression = expand(p, part, 0);
       p->testing = old;
-      for (PToken *e = expression.first; e; e = e->next)
+      for (PToken *e = expression.first; e; e = next_token(e))
         if (fe_eq(e->t, "defined"))
           fe_error(e->t.loc, "'defined' is not permitted in embed %s", s);
       ExprCursor c = {expression.first, key.loc, p->opt->c23, p->opt->gnu,
@@ -3053,8 +3301,8 @@ static bool cond(PP *p, Tok *ts, size_t n, SrcLoc loc, const char *path,
     return false;
   /* GCC does not run _Pragma inside a conditional directive. Diagnose the
    * operator and recover without changing the state of later source lines. */
-  for (PToken *n = expr.first; n; n = n->next)
-    if (fe_eq(n->t, "_Pragma") && n->next && fe_eq(n->next->t, "(")) {
+  for (PToken *n = expr.first; n; n = next_token(n))
+    if (fe_eq(n->t, "_Pragma") && next_token(n) && fe_eq(next_token(n)->t, "(")) {
       fe_semantic_error(n->t.loc, "missing binary operator before token '_Pragma'");
       return false;
     }
@@ -3082,10 +3330,26 @@ typedef struct IfLevel {
 static void flush(PP *p, Seq *pending, Tokens *out) {
   if (!pending->first)
     return;
+  if(!p->opt->assembler_cpp) {
+    ExpandSink sink={out,SIZE_MAX};
+    (void)expand_core(p,*pending,0,&sink);
+    if(sink.first_quote!=SIZE_MAX) {
+      size_t w=sink.first_quote;
+      for(size_t i=w;i<out->len;i++){
+        Tok *t=&out->data[i];
+        if(t->kind==T_PUNCT && (t->text[0] == '\'' || t->text[0] == '"')){
+          fe_semantic_error(t->loc,"missing terminating %c character",t->text[0]);continue;
+        }
+        out->data[w++]=*t;
+      }
+      out->len=w;p->bad_quote=true;
+    }
+    *pending=(Seq){0};return;
+  }
   Seq v = expand(p, *pending, 0);
   bool asm_cpp = p->opt->assembler_cpp;
   bool asm_comment=false, bad_quote=false;
-  for (PToken *n = v.first; n; n = n->next) {
+  for (PToken *n = v.first; n; n = next_token(n)) {
     const Tok *t = &n->t;
     if(asm_cpp&&fe_token_eq(t,"#"))asm_comment=true;
     /* Unterminated quote tokens from lex.c are always single-byte T_PUNCT. */
@@ -3139,7 +3403,7 @@ static void embed(PP *p, const char *file, EmbedArgs r, Tok t, Tokens *out) {
   int ch;
   while (i < lim && (ch = r.bytes ? r.bytes[i] : fgetc(f)) != EOF) {
     if (!i) {
-      for (PToken *n = prefix.first; n; n = n->next)
+      for (PToken *n = prefix.first; n; n = next_token(n))
         fe_push(out, n->t);
     } else
       fe_push(out, synth(t, T_PUNCT, ","));
@@ -3152,7 +3416,7 @@ static void embed(PP *p, const char *file, EmbedArgs r, Tok t, Tokens *out) {
     fe_error(t.loc, "error reading %s", file);
   if (f)
     fclose(f);
-  for (PToken *n = i ? suffix.first : empty.first; n; n = n->next)
+  for (PToken *n = i ? suffix.first : empty.first; n; n = next_token(n))
     fe_push(out, n->t);
   (void)p;
 }
@@ -3202,10 +3466,10 @@ static inline void guard_scan_line(GuardScan *gs, const Tok *v, size_t n) {
     gs->bad = true;
 }
 
-/* Flat zero-linked-list fast path for active non-directive lines whose only
+/* Flat fast path for active non-directive lines whose only
  * macros are non-recursive simple object-like macros (e.g. SQLITE_OK, NULL,
  * SQLITE_PRIVATE) or Bloom-filter false positives. Avoids PToken allocation,
- * linked-list construction, expand(), and flush() on the vast majority of
+ * expansion span construction, expand(), and flush() on the vast majority of
  * macro-bearing lines in real C code. */
 static bool expand_line_flat(PP *p, const Tok *d, size_t n, Tokens *out) {
   if (p->poisoned.len)
@@ -3346,7 +3610,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
   int64_t delta = 0;
   for (;;) {
     /* An unfinished macro invocation may span conditional directives. Never
-     * recycle its nodes until flush has copied the tokens into the output. */
+     * recycle its spans until flush has consumed their tokens. */
     if (!pending.first) {
       local.active = NULL;
       local.next = local.end = NULL;
@@ -3567,12 +3831,12 @@ static void process(PP *p, const char *path, const char *input, int idir,
       SmallString spelling = {0};
       bool valid = header_name(&cursor, &angle, &spelling);
       if (!valid) {
-        for (PToken *e = raw.first; e; e = e->next) e->source_token = true;
+        for (PToken *e = raw.first; e; e = next_token(e)) e->source_token = true;
         Seq expanded = expand(p, raw, 0);
         cursor = expanded.first;
         valid = header_name(&cursor, &angle, &spelling);
       } else if (isembed && cursor) {
-        Seq tail = {cursor, raw.last};
+        Seq tail = {cursor, raw.last, 0};
         cursor = expand(p, tail, 0).first;
       }
       p->testing = TEST_NONE;
@@ -3662,7 +3926,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
       if (!l && !marker)
         fe_error(op.loc, "invalid #line number: zero");
       delta = (int64_t)l - (int64_t)physical - 1;
-      PToken *name = v.first->next;
+      PToken *name = next_token(v.first);
       if (name) {
         Tok t = name->t;
         if (t.kind != T_STRING || *t.text != '"')
@@ -3687,24 +3951,24 @@ static void process(PP *p, const char *path, const char *input, int idir,
         logical = decoded;
         /* Preexpanded C starts with a GNU marker naming the original
          * primary input. A #line cannot rename that persistent identity. */
-        if(marker&&primary&&physical==1&&!name->next&&p->opt->preprocessed_linemarkers)
+        if(marker&&primary&&physical==1&&!next_token(name)&&p->opt->preprocessed_linemarkers)
           p->opt->diagnostic_main_file=decoded;
-        if (!marker && name->next)
-          fe_error(name->next->t.loc, "extra tokens after #line filename");
+        if (!marker && next_token(name))
+          fe_error(next_token(name)->t.loc, "extra tokens after #line filename");
       }
       if (marker) {
         /* A GNU linemarker's flags describe the destination, not the
          * diagnostic locations on the preprocessor line itself. A marker
          * without a filename still changes the header kind. */
         p->system_header = false;
-        for (PToken *flag = name ? name->next : NULL; flag; flag = flag->next)
+        for (PToken *flag = name ? next_token(name) : NULL; flag; flag = next_token(flag))
           if (fe_eq(flag->t, "3")) p->system_header = true;
       }
 
     } else if(p->opt->assembler_cpp&&fe_eq(d[-2],"#")){
       /* A leading GAS # comment may look like an unknown directive.
          GCC's assembler CPP preserves that line for the assembler. */
-      append(&pending,seq(p, d-2,n+2));
+      append(p,&pending,seq(p, d-2,n+2));
       flush(p,&pending,out);
     } else
       fe_error(op.loc, "unknown preprocessing directive: %s", op.text);
@@ -3744,12 +4008,22 @@ static void process(PP *p, const char *path, const char *input, int idir,
   p->depth--;
 }
 static void from_string(PP *p, const char *s) {
-  Tokens ts = fe_lex("<predefined>", s);
-  size_t n = 0;
-  while (n < ts.len && ts.data[n].kind != T_NL && ts.data[n].kind != T_EOF)
-    n++;
-  define(p, ts.data, n, ts.data[0].loc, true);
-  free(ts.data);
+  /* Synthetic definitions consume just one logical line. Token spellings
+     have TU lifetime; define() owns its replacement-list copy. */
+  FeLexCursor cur;
+  fe_lex_cursor_init(&cur, "<predefined>", s, false, false);
+  Tokens *line = &p->predefined_line;
+  line->len = 0;
+  (void)fe_lex_next_line(&cur, line, NULL, 0, NULL, NULL);
+  /* A command-line -D can contain extra physical lines. Diagnose their
+     lexing before the definition itself, as fe_lex() did. Appending to the
+     same scratch vector keeps the first logical line intact across growth. */
+  size_t first_len = line->len;
+  while (!cur.eof)
+    (void)fe_lex_next_line(&cur, line, NULL, 0, NULL, NULL);
+  define(p, line->data, first_len,
+         first_len ? line->data[0].loc : (SrcLoc){"<predefined>",1,1}, true);
+  fe_lex_cursor_free(&cur);
 }
 /* The standalone driver processes one TU before emitting its optional -dM
  * listing. Retain the completed table only on request, never read it while
@@ -4391,5 +4665,7 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   if (!options->dump_macros) { free(p->macros); p->macros = NULL; p->macro_cap = 0; }
   SrcLoc eof = out.len ? out.data[out.len - 1].loc : (SrcLoc){path, 1, 1};
   fe_push(&out, (Tok){.kind=T_EOF,.text="",.loc=eof});
+  free(p->predefined_line.data);
+  p->predefined_line = (Tokens){0};
   return out;
 }

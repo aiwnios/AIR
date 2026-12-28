@@ -442,58 +442,59 @@ Type *fe_function_effects(Type *t,unsigned effects) {
   r->fn_effects|=effects;
   return r;
 }
-static Type *apply_attrs(Type *t,Attrs a) {
-  if(t->address_space&&(a.mode.text||a.vector_at.text))
-    fe_error(a.mode.text?a.mode.loc:a.vector_at.loc,"representation-changing attributes on x86 named address spaces are unsupported");
-  if(a.gnu_effects){
+static Type *apply_attrs(Type *t,const Attrs *a) {
+  if(t->address_space&&(a->mode.text||a->vector_at.text))
+    fe_error(a->mode.text?a->mode.loc:a->vector_at.loc,"representation-changing attributes on x86 named address spaces are unsupported");
+  if(a->gnu_effects){
     if(t->kind==TY_PTR&&t->base->kind==TY_FN){
-      Type *base=fe_function_effects(t->base,a.gnu_effects);
+      Type *base=fe_function_effects(t->base,a->gnu_effects);
       if(base!=t->base){t=clone_final_type(t);t->base=base;}
-    } else t=fe_function_effects(t,a.gnu_effects);
+    } else t=fe_function_effects(t,a->gnu_effects);
   }
-  if(a.call_abi.text)t=apply_call_abi(t,a.call_abi);
-  if(a.mode.text&&attr_name(a.mode,"V4SF")) {
+  if(a->call_abi.text)t=apply_call_abi(t,a->call_abi);
+  if(a->mode.text&&attr_name(a->mode,"V4SF")) {
     /* glibc's link.h uses the legacy GCC vector mode for GCC < 4.
        It is exactly four binary32 lanes, not a scalar mode. */
     Type *lane=t->kind==TY_VECTOR?t->base:t;
     if(lane->kind!=TY_FLOAT||lane->bits!=32||lane->float_family||
        (t->kind==TY_VECTOR&&t->size!=16))
-      fe_error(a.mode.loc,"mode V4SF requires a float type");
-    t=apply_vector(t,a.mode,16);
-  } else if(a.mode.text) {
-    unsigned bits=attr_name(a.mode,"QI")?8:attr_name(a.mode,"HI")?16:attr_name(a.mode,"SI")?32:
-        attr_name(a.mode,"DI")||attr_name(a.mode,"word")||attr_name(a.mode,"pointer")?64:attr_name(a.mode,"TI")?128:0;
-    unsigned fbits=attr_name(a.mode,"SF")||attr_name(a.mode,"SC")?32:
-        attr_name(a.mode,"DF")||attr_name(a.mode,"DC")?64:
-        attr_name(a.mode,"XF")||attr_name(a.mode,"XC")?80:
-        attr_name(a.mode,"TF")||attr_name(a.mode,"TC")?128:0;
+      fe_error(a->mode.loc,"mode V4SF requires a float type");
+    t=apply_vector(t,a->mode,16);
+  } else if(a->mode.text) {
+    unsigned bits=attr_name(a->mode,"QI")?8:attr_name(a->mode,"HI")?16:attr_name(a->mode,"SI")?32:
+        attr_name(a->mode,"DI")||attr_name(a->mode,"word")||attr_name(a->mode,"pointer")?64:attr_name(a->mode,"TI")?128:0;
+    unsigned fbits=attr_name(a->mode,"SF")||attr_name(a->mode,"SC")?32:
+        attr_name(a->mode,"DF")||attr_name(a->mode,"DC")?64:
+        attr_name(a->mode,"XF")||attr_name(a->mode,"XC")?80:
+        attr_name(a->mode,"TF")||attr_name(a->mode,"TC")?128:0;
     if(fbits && (t->kind==TY_FLOAT || t->kind==TY_COMPLEX)) {
       Type *r=fe_basic(TY_FLOAT,fbits);if(fbits==128)r->float_family=128;
       if(t->kind==TY_COMPLEX)r=fe_complex(r);
       r->is_const=t->is_const;r->is_volatile=t->is_volatile;r->is_atomic=t->is_atomic;t=r;
     } else {
-    if(!bits || !fe_is_integer(t))fe_error(a.mode.loc,"unsupported mode attribute '%s'",a.mode.text);
+    if(!bits || !fe_is_integer(t))fe_error(a->mode.loc,"unsupported mode attribute '%s'",a->mode.text);
     Type *r=fe_integer(bits,t->uns,bits<=8?1:bits<=16?2:bits<=32?3:bits<=64?4:6);
     r->explicit_int_sign=t->explicit_int_sign;
     r->is_const=t->is_const;r->is_volatile=t->is_volatile;r->is_atomic=t->is_atomic;t=r;
     }
   }
-  if(a.vector_at.text)t=apply_vector(t,a.vector_at,a.vector_bytes);
-  if(a.alignment || a.packed || a.standard_align.text) {
-    a.unaltered_alignment=t->align;
+  if(a->vector_at.text)t=apply_vector(t,a->vector_at,a->vector_bytes);
+  if(a->alignment || a->packed || a->standard_align.text) {
+    unsigned old_align=t->align;
     /* C23 6.7.6 forbids reducing an object or member's alignment below its
        type's minimum via alignas/_Alignas (except alignas(0), a no-op).
        Defer the check on TY_VOID placeholders until auto deduces the type. */
-    if(a.standard_alignment && a.standard_alignment<t->align && t->kind!=TY_VOID)
-      fe_semantic_error(a.standard_align.loc,"'%s' specifier cannot reduce alignment from %u to %u",
-                        a.standard_align.text,t->align,a.standard_alignment);
-    Type *r=fe_alloc(sizeof *r);*r=*t;r->align=a.alignment?a.alignment:1;
-    if(!a.packed && !a.type_alias && r->align<t->align)r->align=t->align;
-    unsigned h=attr_bucket(r);SpecAttr *m=fe_alloc(sizeof *m);*m=(SpecAttr){r,NULL,a,decl_attrs[h]};decl_attrs[h]=m;
+    if(a->standard_alignment && a->standard_alignment<t->align && t->kind!=TY_VOID)
+      fe_semantic_error(a->standard_align.loc,"'%s' specifier cannot reduce alignment from %u to %u",
+                        a->standard_align.text,t->align,a->standard_alignment);
+    Type *r=fe_alloc(sizeof *r);*r=*t;r->align=a->alignment?a->alignment:1;
+    if(!a->packed && !a->type_alias && r->align<t->align)r->align=t->align;
+    unsigned h=attr_bucket(r);SpecAttr *m=fe_alloc(sizeof *m);*m=(SpecAttr){r,NULL,*a,decl_attrs[h]};
+    m->attrs.unaltered_alignment=old_align;decl_attrs[h]=m;
     t=r;
   }
-  if(a.transparent.text) {
-    Type *r=fe_alloc(sizeof *r);*r=*t;mark_transparent(r,a.transparent);t=r;
+  if(a->transparent.text) {
+    Type *r=fe_alloc(sizeof *r);*r=*t;mark_transparent(r,a->transparent);t=r;
   }
   return t;
 }
@@ -518,7 +519,7 @@ Type *fe_reapply_decl_attrs(Type *t, Type *placeholder) {
   Attrs a=final_attrs(placeholder);
   if(!a.alignment && !a.packed && !a.standard_align.text)return t;
   a.type_alias=false;
-  return apply_attrs(t,a);
+  return apply_attrs(t,&a);
 }
 
 /* Store only one-byte indices in the lookup table. Resolve dialect switches
@@ -580,8 +581,11 @@ void p_init_type_words(Parser *p) {
     p->decl_keyword_slots[slot]=i+1;
   }
 }
-static TypeWord type_keyword(Parser *p,const char *name) {
-  unsigned slot=fe_name_hash(name)%FE_DECL_KEYWORD_SLOTS;
+static TypeWord type_keyword(Parser *p,const Tok *t) {
+  /* Macro-generated identifiers may lack a cached hash. A zero value is
+     a miss in the cache, never a reason to bypass spelling equality. */
+  const char *name=t->text;
+  unsigned slot=(t->hash?t->hash:fe_name_hash(name))%FE_DECL_KEYWORD_SLOTS;
   while(p->decl_keyword_slots[slot]){
     unsigned i=p->decl_keyword_slots[slot]-1;
     if(!strcmp(type_words[i].name,name))return type_words[i].word;
@@ -608,7 +612,7 @@ bool p_is_type(Parser *p) {
   size_t saved=p->pos;
   while(p_accept(p,"__extension__")){}
   Tok t=p_peek(p);
-  bool starts=(t.kind==T_IDENT && (type_keyword(p,t.text) || ext_float(t,NULL))) || attr_start(p);
+  bool starts=(t.kind==T_IDENT && (type_keyword(p,&t) || ext_float(t,NULL))) || attr_start(p);
   p->pos=saved;
   if(starts)return true;
   if (t.kind!=T_IDENT) return false;
@@ -638,7 +642,7 @@ static unsigned word_qualifier(TypeWord word) {
   }
 }
 static unsigned qualifier(Parser *p,Tok t) {
-  return t.kind==T_IDENT?word_qualifier(type_keyword(p,t.text)):0;
+  return t.kind==T_IDENT?word_qualifier(type_keyword(p,&t)):0;
 }
 typedef struct QualRef QualRef;
 struct QualRef { Type *root,*view; QualRef *next; };
@@ -951,7 +955,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
       continue;
     }
     if(t.kind!=T_IDENT)break;
-    TypeWord word=type_keyword(p,t.text);
+    TypeWord word=type_keyword(p,&t);
     if(word==W_ALIGNAS){
       p_next(p);p_expect(p,"(");
       uint64_t n=p_is_type(p)?p_typename(p)->align:constant(p);
@@ -962,7 +966,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
     if (word==W_ATOMIC && p->pos+1<p->len && eq(p->toks[p->pos+1],"(")) {
       if(seen) break;
       p_next(p);p_next(p);
-      Tok operand=p_peek(p);Var *alias=operand.kind==T_IDENT?p_lookup(p,operand.text):NULL;
+      Tok operand=p_peek(p);Var *alias=operand.kind==T_IDENT?p_lookup_hashed(p,operand.text,operand.hash):NULL;
       special=p_typename(p);
       if(atomic_type_ok(special,true,t,alias&&alias->kind==V_TYPEDEF?operand.text:NULL))
         special=qualify(special,Q_ATOMIC);
@@ -1034,7 +1038,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
     }
     else if(!word && ext_float(t,NULL)) {
       if(seen)break;
-      unsigned id;unsigned width=ext_float(t,&id);Var *existing=p_lookup(p,t.text);
+      unsigned id;unsigned width=ext_float(t,&id);Var *existing=p_lookup_hashed(p,t.text,t.hash);
       /* On GCC x86 the next wider _Float64x format is IEEE binary128
          when long double is binary64. */
       if(id==65&&p->options&&p->options->long_double_64)width=128;
@@ -1095,7 +1099,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
       continue;
     } else {
       if(seen)break;
-      Var *v=p_lookup(p,t.text);
+      Var *v=p_lookup_hashed(p,t.text,t.hash);
       if(!v || v->kind!=V_TYPEDEF) break;
       fe_attr_deprecated(p,fe_var_attrs(v),t);
       special=v->type; type_alias=t; seen=true;
@@ -1495,7 +1499,7 @@ static void shape(Parser *p,Chain *c,const char **name,bool abstr) {
       if(grouped.text)append(c,TY_FN,grouped.loc)->grouped_abi=grouped;
       p_expect(p,")");
     }
-  } else if(t.kind==T_IDENT && !type_keyword(p,t.text)) {
+  } else if(t.kind==T_IDENT && !type_keyword(p,&t)) {
     p_check_c23_identifier(p,t);
     *name=p_next(p).text;
     shape_attrs(p,c,true,NULL);
@@ -1594,10 +1598,18 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
   /* Fast path for the common unattributed `T x` and `T *x` declarators
    * terminated directly by `; , ) = :`: skips zeroing Attrs/Chain/Shape
    * stack buffers and attribute/shape passes on most locals and parameters. */
-  if(!decl_attrs[attr_bucket(base)] && !(p->options && p->options->parse_observe)) {
+  /* A different type may share this small bucket. Only an entry for
+     this exact anchor carries prefix attributes into its declarator. */
+  SpecAttr *prefix_attr=decl_attrs[attr_bucket(base)];
+  while(prefix_attr && !(prefix_attr->anchor==base && prefix_attr->base))
+    prefix_attr=prefix_attr->next;
+  if(!prefix_attr && !(p->options && p->options->parse_observe)) {
     const Tok *t0=p_current(p);
+    /* An abstract parameter such as the first int in f(int, char *)
+       has no derived type, name, or attribute to construct. */
+    if(abstr && param && (fe_token_eq(t0,",") || fe_token_eq(t0,")"))) return base;
     if(t0->kind==T_IDENT && p->pos+1<p->len && simple_decl_term(&p->toks[p->pos+1]) &&
-       !type_keyword(p,t0->text) && !gnu_attribute(p)) {
+       !type_keyword(p,t0) && !gnu_attribute(p)) {
       p_check_c23_identifier(p,*t0);
       *name=t0->text;
       ++p->pos;
@@ -1607,7 +1619,7 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
        t0->text[1]==0 && p->pos+2<p->len) {
       const Tok *t1=&p->toks[p->pos+1], *t2=&p->toks[p->pos+2];
       if(t1->kind==T_IDENT && simple_decl_term(t2) && t2->text[0]!=':' &&
-         !type_keyword(p,t1->text) &&
+         !type_keyword(p,t1) &&
          !(t1->text[0]=='_' && (!strcmp(t1->text,"__attribute__")||!strcmp(t1->text,"__attribute")))) {
         p_check_c23_identifier(p,*t1);
         *name=t1->text;
@@ -1617,7 +1629,7 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
     }
   }
   Attrs prefix={0};
-  for(SpecAttr *r=decl_attrs[attr_bucket(base)];r;r=r->next)if(r->anchor==base && r->base){prefix=r->attrs;base=r->base;break;}
+  if(prefix_attr){prefix=prefix_attr->attrs;base=prefix_attr->base;}
   parse_attributes(p,&prefix,false,NULL,&prefix.diagnostics,attrs_out?ALIAS_BRACKET_TYPE:ALIAS_TYPE);
   reject_standard_effects(p,prefix.standard_effect_at,EFFECT_IGNORED);
   prefix.standard_effects=0;prefix.standard_effect_at=NULL;
@@ -1662,7 +1674,7 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
     reject_standard_effects(p,c.entity_effect_at,context);
   }
   if(c.attrs.gnu_effects&&!function_or_pointer(t))misplaced_function_effect(p,c.attrs.gnu_effect_at);
-  return apply_attrs(t,c.attrs);
+  return apply_attrs(t,&c.attrs);
 }
 Type *p_declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,FeAttrs **attrs_out){
   return declarator_attrs(p,base,name,abstr,attrs_out,false);
@@ -1674,9 +1686,10 @@ Type *p_declarator(Parser *p,Type *base,const char **name,bool abstr) {
   return p_declarator_attrs(p,base,name,abstr,NULL);
 }
 Type *p_post_attributes(Parser *p,Type *t,FeAttrs **attrs) {
+  if (!attr_start(p)) return t;
   Attrs a={0};parse_attributes(p,&a,false,NULL,&a.diagnostics,ALIAS_BRACKET_TYPE);
   reject_standard_effects(p,a.standard_effect_at,function_or_pointer(t)?EFFECT_DECLARATION:EFFECT_NON_FUNCTION);
-  fe_attr_merge(attrs,a.diagnostics);a.diagnostics=NULL;return apply_attrs(t,a);
+  fe_attr_merge(attrs,a.diagnostics);a.diagnostics=NULL;return apply_attrs(t,&a);
 }
 bool p_is_vm(Type *t) {
   for(;t && (t->kind==TY_ARRAY||t->kind==TY_PTR||t->kind==TY_FN);t=t->base)if(fe_vla_dimension(t))return true;
