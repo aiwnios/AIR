@@ -373,7 +373,11 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
       if (isalpha((unsigned char)*r))
         while (isalnum((unsigned char)*r) || *r == '_') ++r;
       t.kind = TOK_IDENT;
-      if (match_kw(q, (size_t)(r - q), "FCALL")) {
+      if (r-q==2 && (q[0]=='n'||q[0]=='N') && (q[1]=='c'||q[1]=='C')) {
+        t.kind=TOK_PRIM; t.sub=APL_P_NAME_CLASS;
+      } else if (r-q==2 && (q[0]=='n'||q[0]=='N') && (q[1]=='l'||q[1]=='L')) {
+        t.kind=TOK_PRIM; t.sub=APL_P_NAME_LIST;
+      } else if (match_kw(q, (size_t)(r - q), "FCALL")) {
         t.kind = TOK_PRIM; t.sub = APL_P_FOREIGN_CALL;
       }
       t.len = (size_t)(r - p);

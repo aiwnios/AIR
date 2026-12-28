@@ -553,10 +553,104 @@ static void test_default_vector_order(void) {
   apl_ctx_dispose(&jit); apl_ctx_dispose(&ref);
 }
 
+/* Bitwise oracle, not the CLI's decimal display or tolerant comparison.
+ * Warm kernels across lengths, signed zeros, non-associative cancellation,
+ * view fallbacks, rebindings, nontrivial pointwise DAGs and full OLS. */
+static void test_paired_folds(void) {
+  AplCtx ref, jit; apl_ctx_init(&ref); apl_ctx_init(&jit);
+  ref.use_jit=ref.use_idioms=jit.use_idioms=jit.use_tiered_jit=false;
+  jit.force_jit=true;
+  const char *defs[]={
+    "Mean2←{s←(+/⍺)÷≢⍺ ⋄ t←(+⌿⍵)÷≢⍵ ⋄ s-t}",
+    "Plain2←{s←+/⍵ ⋄ t←+/⍺ ⋄ s+t}",
+    "Reassigned←{t←⍺ ⋄ t←+/⍵ ⋄ u←+/⍺ ⋄ t-u}",
+    "Dependent←{q←+/⍺ ⋄ r←+/q+⍵ ⋄ q-r}",
+    "Lazy←{d←⍺-1.25 ⋄ e←⍵+0.125 ⋄ (+/d×e)-+/e×e}",
+    "Fit←{mx←(+/⍺)÷≢⍺ ⋄ my←(+/⍵)÷≢⍵ ⋄ dx←⍺-mx ⋄ dy←⍵-my ⋄ "
+    "s←(+/dx×dy)÷+/dx×dx ⋄ c←my-s×mx ⋄ e←⍵-c+s×⍺ ⋄ 1-(+/e×e)÷+/dy×dy}"
+  };
+  for (unsigned i=0;i<sizeof defs/sizeof *defs;++i) {
+    must_exec(&ref,defs[i]); must_exec(&jit,defs[i]);
+  }
+  const char *exprs[]={"(+/V)-+/W","(+/V×W)-+/V×V","(+/W×W)-+/W×V",
+    "(+/V)-+/V","(+/⌽V)-+/W","(+/V)-+/0.125","V Mean2 W","V Plain2 W",
+    "V Reassigned W","V Dependent W","V Lazy W","V Fit W"};
+  uint32_t seed=78237;
+  for(unsigned t=0;t<40;++t) {
+    uint64_t n=t<4?254+t:257+t%9;
+    AplArray v,w;
+    assert(apl_alloc(&ref,APL_F64,1,&n,&v)==APL_OK);
+    assert(apl_alloc(&ref,APL_F64,1,&n,&w)==APL_OK);
+    for(unsigned j=0;j<n;++j) {
+      seed=1664525u*seed+1013904223u;
+      PTR_F64(&v)[j]=t%5==1?(j%3==0?1e20:j%3==1?-1e20:1.):t%5==2?-0.0:
+          ldexp((double)(int32_t)seed,(int)(seed>>27)-43);
+      seed=1664525u*seed+1013904223u;
+      PTR_F64(&w)[j]=t%5==2?-0.0:0.125+ldexp((double)(int32_t)seed,-35);
+    }
+    for(unsigned k=0;k<2;++k) {
+      AplCtx *c=k?&jit:&ref;
+      assert(apl_bind_array(c,"V",&v)==APL_OK && apl_bind_array(c,"W",&w)==APL_OK);
+    }
+    for(unsigned i=0;i<sizeof exprs/sizeof *exprs;++i) {
+      double z[2];
+      for(unsigned k=0;k<2;++k) {
+        AplArray a; bool hv=false; AplCtx *c=k?&jit:&ref;
+        assert(apl_eval_line(c,exprs[i],&a,&hv)==APL_OK && hv && !a.rank && a.elem==APL_F64);
+        z[k]=apl_read_f64_at(&a,a.origin); apl_release(&a);
+      }
+      if(memcmp(z,z+1,sizeof *z)) {
+        fprintf(stderr,"paired fold bits differ: %s index=%u %a != %a\n",exprs[i],t,z[0],z[1]);abort();
+      }
+    }
+    apl_release(&v); apl_release(&w);
+  }
+#if defined(FE_TONEAREST) && defined(FE_INEXACT) && defined(FE_DIVBYZERO)
+  fenv_t saved;
+  if(feholdexcept(&saved)==0) {
+    const char *expr="(+/V×W)-+/W×W";
+    must_exec(&jit,expr); int fl[2]; double vals[2];
+    for(unsigned k=0;k<2;++k) {
+      AplArray a; bool hv;
+      assert(feclearexcept(FE_ALL_EXCEPT)==0 && feraiseexcept(FE_DIVBYZERO)==0);
+      assert(apl_eval_line(k?&jit:&ref,expr,&a,&hv)==APL_OK && hv);
+      fl[k]=fetestexcept(FE_ALL_EXCEPT); vals[k]=apl_read_f64_at(&a,a.origin);
+      apl_release(&a);
+    }
+    assert(fl[0]==fl[1] && (fl[1]&FE_DIVBYZERO) && (fl[1]&FE_INEXACT));
+    assert(!memcmp(vals,vals+1,sizeof *vals));
+    AplAst ast={0}; AplExprId root=0; double checked[2];
+    assert(apl_parse(&jit,expr,&ast,&root)==APL_OK);
+    const AplNode *node=&ast.nodes[root];
+#if defined(__x86_64__) && !defined(_MSC_VER)
+    assert(apl_jit_pair_sums(&jit,&ast,node->c,node->a,checked));
+#endif
+#ifdef FE_DOWNWARD
+    if(fesetround(FE_DOWNWARD)==0) {
+      assert(!apl_jit_pair_sums(&jit,&ast,node->c,node->a,checked));
+      assert(fegetround()==FE_DOWNWARD); assert(fesetround(FE_TONEAREST)==0);
+    }
+#endif
+#if defined(__GLIBC__) && defined(__x86_64__)
+    extern int feenableexcept(int), fedisableexcept(int), fegetexcept(void);
+    assert(feclearexcept(FE_ALL_EXCEPT)==0);
+    if(feenableexcept(FE_INEXACT)!=-1) {
+      assert(!apl_jit_pair_sums(&jit,&ast,node->c,node->a,checked));
+      assert(fegetexcept()&FE_INEXACT); assert(fedisableexcept(FE_INEXACT)!=-1);
+    }
+#endif
+    apl_ast_dispose(&ast);
+    assert(fesetenv(&saved)==0);
+  }
+#endif
+  apl_ctx_dispose(&jit); apl_ctx_dispose(&ref);
+}
+
 int main(int argc, char **argv) {
   test_f64_magnitude_cache();
   test_exact_sum_grid();
   test_trial_fenv();
+  test_paired_folds();
   test_complete_dag_key();
   test_default_vector_order();
   AplCtx ref, jit;

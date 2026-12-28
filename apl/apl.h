@@ -206,6 +206,7 @@ typedef enum {
   APL_P_UNIQUE,     /* ∪ Unique */
   APL_P_NUB_COUNT,  /* ⍧ Extended Nub Sieve / Count In */
   APL_P_INTERSECTION, /* ∩ Intersection */
+  APL_P_NAME_CLASS, APL_P_NAME_LIST,
 } AplPrim;
 
 typedef enum {
@@ -500,6 +501,9 @@ void apl_copy_at(AplArray *dst, UJ di, const AplArray *src, J soff);
 bool apl_f64_magnitude_exp(const AplArray *a, bool scan, int *out);
 void apl_f64_set_bound(const AplArray *a, int exp);
 
+AplStatus apl_name_class(AplCtx *ctx, const AplArray *y, AplArray *out);
+AplStatus apl_name_list(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out);
+
 /* Workspace bindings (array.c) */
 uint32_t apl_hash_name(const char *s);
 AplBinding *apl_lookup_var(const AplCtx *ctx, const char *name, uint32_t hash);
@@ -568,6 +572,8 @@ AplStatus apl_eval_line(AplCtx *ctx, const char *src, AplArray *out,
 bool apl_probe_safe(AplCtx *ctx, const AplAst *ast, AplExprId id);
 
 /* Fused AIR JIT compiler & dispatcher (air_jit.c) */
+bool apl_jit_pair_sums(AplCtx *ctx, const AplAst *ast, AplExprId right,
+                       AplExprId left, double result[2]);
 AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
                            AplArray *out, bool *handled);
 bool apl_jit_run_starts(AplCtx *ctx, const AplArray *x, AplArray *out,

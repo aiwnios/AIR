@@ -2026,6 +2026,7 @@ if(AIR_BUILD_TESTS)
   add_library(airpl_core STATIC
     apl/bignum.c
     apl/foreign.c
+    apl/names.c
     apl/array.c
     apl/parse.c
     apl/eval.c
@@ -2081,6 +2082,8 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_apl_ffi_disabled COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/foreign.py" "$<TARGET_FILE:airpl>")
     endif()
+    add_test(NAME air_apl_workspace_names COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/workspace_names.py" "$<TARGET_FILE:airpl>")
     add_test(NAME air_apl_major_cells_oracle COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/major_cells_oracle.py" "$<TARGET_FILE:airpl>")
     add_test(NAME air_apl_index_oracle COMMAND "${Python3_EXECUTABLE}"

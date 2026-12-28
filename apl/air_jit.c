@@ -58,6 +58,7 @@ typedef enum {
   KERN_RANK_RED2D_DAG = 7,
   KERN_STENCIL_BIT = 8,
   KERN_RUN_STARTS = 9,
+  KERN_ORDERED_PAIR = 10,
 } KernKind;
 
 typedef enum {
@@ -1998,6 +1999,136 @@ select_fold_kernel: ;
   ctx->stats.fused_ops += d->nnodes + 1;
   *handled = true;
   return APL_OK;
+}
+
+/* Recognize pure pointwise arithmetic without evaluating it. In particular,
+ * neither foreign calls, assignments nor an arbitrary user function may run
+ * while probing for a pair. Deferred locals follow the same grammar. */
+static int pair_pointwise(AplCtx *ctx, const AplAst *ast, AplExprId id,
+                          AplDag *d, unsigned depth) {
+  if (!id || id >= ast->len || depth > 24) return -1;
+  const AplNode *n = &ast->nodes[id];
+  const AplArray *a = NULL;
+  const AplDfnFrame *fr = ctx->dfn_depth ? &ctx->dfn_stack[ctx->dfn_depth-1] : NULL;
+  if (n->kind == APL_N_LITERAL) a = &n->lit;
+  else if (n->kind == APL_N_DFN_ARG && fr) {
+    if (!n->flags) a = &fr->omega;
+    else if (n->flags == 1 && fr->has_alpha) a = &fr->alpha;
+  } else if (n->kind == APL_N_VAR) {
+    if (!strncmp(n->name,"⎕",3)) return -1;
+    if (fr) for (unsigned i = 0; i < fr->nlocals; ++i) {
+      const AplDfnLocal *v = &fr->locals[i];
+      if (v->hash != n->name_hash || strcmp(v->name, n->name)) continue;
+      if (v->is_lazy) return pair_pointwise(ctx,v->lazy_ast,v->lazy_expr,d,depth+1);
+      a = &v->val; break;
+    }
+    if (!a) {
+      AplBinding *v = apl_lookup_var(ctx,n->name,n->name_hash);
+      if (v && !v->is_func) a = &v->val;
+    }
+  } else if (n->kind == APL_N_DYAD && ast->nodes[n->b].kind == APL_N_PRIM) {
+    unsigned p = ast->nodes[n->b].prim;
+    if (p != APL_P_ADD && p != APL_P_SUB && p != APL_P_MUL) return -1;
+    int r = pair_pointwise(ctx,ast,n->c,d,depth+1);
+    if (r < 0) return -1;
+    int l = pair_pointwise(ctx,ast,n->a,d,depth+1);
+    return dag_add_dyad(ctx,d,p,l,r);
+  }
+  if (!a || a->elem != APL_F64 || !a->owner || !a->contiguous || a->rank > 1 ||
+      (!a->rank ? a->count != 1 : a->count < 2)) return -1;
+  return dag_add_leaf(d,a);
+}
+
+static AplExprId simple_sum_arg(const AplAst *ast, AplExprId id) {
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind != APL_N_MONAD) return 0;
+  const AplNode *f = &ast->nodes[n->a];
+  if (f->kind != APL_N_DERIVED1 || (f->mod != APL_OP_REDUCE && f->mod != APL_OP_REDUCE1))
+    return 0;
+  const AplNode *p = &ast->nodes[f->a];
+  return p->kind == APL_N_PRIM && p->prim == APL_P_ADD ? n->b : 0;
+}
+
+static AplKernelFn pair_sum_kernel(AplCtx *ctx, const AplDag *d, int rr, int lr) {
+  uint8_t key[DAG_KEY_MAX];
+  uint32_t len = build_dag_key(key,sizeof key,KERN_ORDERED_PAIR,0,APL_F64,false,d,rr,lr);
+  if (!len) return NULL;
+  uint64_t hash = fnv64(key,len);
+  AplKernelEntry *ce = cache_lookup(ctx,key,len,hash);
+  if (ce) return cache_hit_fn(ctx,ce,d->count);
+  AB_BEGIN(4);
+  BLK(ent);
+  unsigned dst,n,ptr[DAG_MAX_LEAVES],str[DAG_MAX_LEAVES],val[DAG_MAX_NODES];
+  ab_hoist_dag_params(ab,d,&dst,&n,ptr,str);
+  unsigned pos=VI64(), end=VI64(), end4=VI64(), ar=VAR(AIR_F64), al=VAR(AIR_F64);
+  ab_emit_dag_at(ab,d,I(0),ptr,str,true,val);
+  VS(ar,val[rr]); VS(al,val[lr]); VS(pos,I(8)); VS(end,SHL(VG(n),I(3)));
+  VS(end4,ADD(I(8),SHL(BAND(SUB(VG(n),I(1)),I(-4)),I(3)))); END_NEXT(ent);
+  BLK(h4); END_JNZ(h4,ULT(VG(pos),VG(end4)));
+  BLK(h1); END_JNZ(h1,ULT(VG(pos),VG(end)));
+  BLK(done); ST_E(APL_F64,VG(dst),VG(ar)); ST_E(APL_F64,ADD(VG(dst),I(8)),VG(al));
+  END_RET(done,I(0));
+  /* Two serial chains, never eight partials: unrolling does not change
+   * which rounded accumulator feeds the next term of either sum. */
+  BLK(b4); unsigned p=VG(pos), ra=VG(ar),la=VG(al);
+  for(unsigned j=0;j<4;++j) {
+    ab_emit_dag_at(ab,d,j?ADD(p,I(8*j)):p,ptr,str,true,val);
+    ra=FADD(ra,val[rr]); la=FADD(la,val[lr]);
+  }
+  VS(ar,ra); VS(al,la); VS(pos,ADD(p,I(32))); END_JMP(b4,h4);
+  BLK(b1); unsigned q=VG(pos);
+  ab_emit_dag_at(ab,d,q,ptr,str,true,val);
+  VS(ar,FADD(VG(ar),val[rr])); VS(al,FADD(VG(al),val[lr]));
+  VS(pos,ADD(q,I(8))); END_JMP(b1,h1); PATCH(h4,b4); PATCH(h1,b1);
+  AplKernelFn fn=compile_and_cache_ex(ctx,ab,key,len,hash,KERN_ORDERED_PAIR,d->count);
+  AB_END();
+  return fn;
+}
+
+bool apl_jit_pair_sums(AplCtx *ctx, const AplAst *ast, AplExprId right,
+                       AplExprId left, double result[2]) {
+  if (!ctx->use_jit || ctx->fast_math || !apl_ordered_vector_fold(ctx)) return false;
+  AplExprId ry = simple_sum_arg(ast,right), lx = simple_sum_arg(ast,left);
+  if (!ry || !lx) return false;
+#if defined(__x86_64__) && !defined(_MSC_VER)
+  /* Avoid reordered traps and unusual rounding/subnormal modes. */
+  unsigned csr; unsigned short cw;
+  __asm__ volatile ("stmxcsr %0" : "=m"(csr));
+  __asm__ volatile ("fnstcw %0" : "=m"(cw));
+  if ((csr & 0xffc0u) != 0x1f80u || (cw & 0x0c3fu) != 0x003fu) return false;
+#else
+  return false;
+#endif
+  bool ok=false;
+  AplDag d={0};
+  int rr=pair_pointwise(ctx,ast,ry,&d,0);
+  if (rr<0 || !d.has_domain || d.count<256 || d.count>(1u<<30) ||
+      (!ctx->force_jit && d.count<ctx->jit_min_elems)) goto done;
+  int lr=pair_pointwise(ctx,ast,lx,&d,0);
+  if (lr<0 || d.nnodes>16 || d.nleaves>8) goto done;
+  bool vector[DAG_MAX_NODES];
+  for (int i=0;i<d.nnodes;++i) {
+    const DagNode *v=&d.nodes[i];
+    vector[i]=v->kind==D_LEAF ? !d.leaves[v->leaf_idx].is_scalar : vector[v->a]||vector[v->b];
+  }
+  if (!vector[lr]) goto done;
+  int re,le;
+  /* A finite map and at least a factor of two of rounding headroom prevent
+   * overflow anywhere in either ordered chain (at most 2^30 terms). */
+  int bits=64-__builtin_clzll(d.count-1);
+  if (!dag_proves_finite_bound(&d,true,rr,&re) || !dag_proves_finite_bound(&d,true,lr,&le) ||
+      MAX2(re,le)+bits+1>1023) goto done;
+  double post;
+  if (dag_sum_grid(&d,rr,&post) || dag_sum_grid(&d,lr,&post)) goto done;
+  AplKernelFn fn=pair_sum_kernel(ctx,&d,rr,lr);
+  if (fn) {
+    const void *ptrs[DAG_MAX_LEAVES]; int64_t strides[DAG_MAX_LEAVES];
+    prepare_leaf_args(&d,ptrs,strides); (void)fn(result,ptrs,strides,d.count,0,0);
+    ctx->stats.jit_runs++; ctx->stats.fused_ops+=d.nnodes+2; ok=true;
+  }
+done:
+  dag_dispose(&d);
+  return ok;
 }
 
 /* ---- Kernel 3: Fused Associative Scan (`+\ (A×B)`, `⌊\ X`, `⌈\ X`) ---- */

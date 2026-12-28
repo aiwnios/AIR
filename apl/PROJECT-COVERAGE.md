@@ -17,3 +17,5 @@ Do not treat this as a complete dependency list. A future compatibility pass
 should start with a versioned script loader and namespaces/classes; then add
 project-specific system interfaces and independent integration tests. No
 socket or HTTP implementation is part of this change.
+
+Workspace introspection: [name classes and name lists](WORKSPACE-NAMES.md).
