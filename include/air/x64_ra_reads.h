@@ -91,7 +91,7 @@ static int x64ra_record_reads(X64Ra *p,const AirFunction *f,const AirAllocation 
           /* Only this selected ordinary parallel GPR path is certified to
            * omit an identity move. Do not assign a physical preference
            * to a folded address leaf or to the separate hidden argc. */
-          if(p->parallel_call[i]&&!c->is_sibling_tail&&!c->musttail&&j<L->abi.n_int_args&&
+          if(p->parallel_call[i]&&x64_ordinary_call_pack(c,c->is_sibling_tail||c->musttail)&&j<L->abi.n_int_args&&
              p->noperand==prior+1u&&p->operand[prior].producer==src)
             p->operand[prior].lane=(uint8_t)(1u+L->abi.int_args[j]);
         }

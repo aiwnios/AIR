@@ -2073,6 +2073,13 @@ static inline int x64_parallel_call_ok(const AirFunction *f, const X64Layout *L,
   return 1;
 }
 
+/* This is the ordinary call mover, after special ABI/TLS dispatch. A
+ * legal register-only argument pack is not proof this mover is selected.
+ * The Win64 backend has no foreign-MS arm: retain its original behavior. */
+static inline int x64_ordinary_call_pack(const AirCall *c,int tail){
+  return !tail&&!c->x64_preserve_none&&!c->x64_tls_gd&&(AIR_X64_WIN64||!c->x64_ms_abi);
+}
+
 /* Soft preference only. The half-open last-use index identifies at most one
  * call to inspect; confirm the SSA id is really its argument (not the callee).
  * Use only the scalar SysV path whose parallel mover skips identity moves.
@@ -9684,7 +9691,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         if(c->x64_preserve_none&&(AIR_X64_WIN64||f->npins||L->classic_pop||c->nargs>6||
            c->is_vararg||c->sysv_ret_abi||c->ret_f64))return 0;
         if (c->musttail && !is_tail) return 0; /* Never silently degrade the guarantee. */
-        if (!is_tail && !c->x64_preserve_none && x64_parallel_call_ok(f, L, c)) {
+        if (x64_ordinary_call_pack(c,is_tail) && x64_parallel_call_ok(f, L, c)) {
           if (!x64_parallel_call(s, f, a, L, v, c, off)) return 0;
           if (scalar_result_used && !x64_call_result_feeds_ext(f, a, b, i)) {
             if (c->ret_f64) x64_store_result_xmm(s, a, L, i, x64_ret_xmm(L, 0));

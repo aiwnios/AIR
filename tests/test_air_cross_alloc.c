@@ -2298,7 +2298,29 @@ static void selected_interval_contract(void){
   obj[2].color=-1;assert(x64ra_location_at(&p,0,2,0,&r,&slot)<0);
   free(p.view_end);free(p.bank.seg);
 }
+static void selected_call_lanes(void){
+  AirValue val[]={V(ARG,0,0,0),V(ARG,0,0,1),V(CALL,0,0,0)};
+  AirBlock bb={.end=3,.exit=AIR_TRAP};AirCallArg args[]={{.val=0},{.val=0}};
+  unsigned pb[3]={0},last[]={3,3,3},map[]={1,2,0},edge[3]={0},freq[]={1};int sp[]={-1,-1,-1};
+  AirAllocation a={.last=last,.spill=sp};X64Layout L={0};L.abi.n_int_args=2;L.abi.int_args[0]=7;L.abi.int_args[1]=6;
+  for(unsigned test=0;test<6;test++){
+    AirCall c={.is_short=1,.nargs=2,.has_vargc_val=1,.vargc_val=1,.is_vararg=!test};
+    if(test==1)c.x64_ms_abi=1;if(test==2)c.x64_tls_gd=1;if(test==3)c.x64_preserve_none=1;
+    if(test==4)c.is_sibling_tail=1;if(test==5)c.musttail=1;
+    AirFunction f={.block=&bb,.nb=1,.v=val,.nv=3,.calls=&c,.ncalls=1,.call_args=args};
+    uint8_t parallel[]={0,0,!!x64_parallel_call_ok(&f,&L,&c)},skip[3]={0},er[3]={0};
+    unsigned rd[3]={0},re[3]={0},ru[3]={0};X64RaObj obj[3]={0};
+    X64Ra p={.pb=pb,.freq_at=freq,.map=map,.parallel_call=parallel,.bind={.skip=skip},.edge_of=edge,
+       .read_count=rd,.read_end=re,.read_units=ru,.edge_read=er,.bank={.n=2,.obj=obj}};
+    assert(x64ra_record_reads(&p,&f,&a,&L)&&p.noperand==3);
+    /* Hidden count captured before positional shuffle, not an ordinary
+     * argument. Equal repeated positional sources still have two lanes. */
+    assert(p.operand[0].producer==1&&!p.operand[0].lane&&p.operand[1].producer==0&&p.operand[2].producer==0);
+    assert(p.operand[1].lane==(test?0:8)&&p.operand[2].lane==(test?0:7));free(p.operand);
+  }
+}
 static void selected_transfer_contract(void){
+  selected_call_lanes();
   AirVar var={.type=AIR_U64};AirValue v[]={V(VGET,0,0,0),V(ADD,0,0,0),V(NOP,0,0,0),
     V(VSET,1,0,0),V(NOP,0,0,0),V(ADD,1,1,0)};
   AirBlock bb={.end=6};AirFunction f={.vars=&var,.nvars=1,.v=v,.nv=6,.block=&bb,.nb=1};
