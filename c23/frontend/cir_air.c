@@ -4666,7 +4666,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                                               v->type.bits,!!(v->type.flags&CIR_UNSIGNED)};
         }
 
-        request=(AirCrossRequest){.source=sources,.count=s.f.nvars,
+        request=(AirCrossRequest){.source=sources,.count=s.f.nvars,.trace_name=s.src->name,
                                   .allocate=air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_ALLOC,"AIR_CROSS_SSA_ALLOC"),
                                   .gvn=options->dom_gvn,.pre=options->simple_pre,
                                   .use_direct_exports=air_function_feature_or_legacy(&s.f,AIR_OPT_FEATURE_CROSS_DIRECT_EXPORTS,

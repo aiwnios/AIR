@@ -217,6 +217,9 @@ if(AIR_BUILD_TESTS)
     set_tests_properties(air_c23_retain_values PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_cross_alloc COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/cross_alloc.py" "$<TARGET_FILE:aircc>")
+    add_test(NAME air_c23_ra_residency COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/residency.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_ra_residency PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_cross_simd COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/cross_simd.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_cross_sums COMMAND "${Python3_EXECUTABLE}" -B
@@ -2040,7 +2043,7 @@ if(AIR_BUILD_TESTS)
       "-DNATIVE=${AIR_TEXT_NATIVE}" ${AIR_TEXT_RUN_ARGS}
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/text.cmake")
   endif()
-  set(AIR_TESTS air_cfg air_flow air_inline air_sort air_sort_merge air_ssa risc_offsets risc_frame_vars arm64_logical_fields)
+  set(AIR_TESTS air_cfg air_flow air_ra_residency air_inline air_sort air_sort_merge air_ssa risc_offsets risc_frame_vars arm64_logical_fields)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
       list(APPEND AIR_TESTS arm64_isel)

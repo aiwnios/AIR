@@ -7,6 +7,7 @@
 #include "air/x64_layout.h"
 #if !AIR_X64_WIN64
 #include "air/x64_cross_alloc.h"
+#include "air/x64_ra_ssa.h"
 #endif
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
@@ -167,7 +168,7 @@ static int x64_cross_edge_enabled(const AirFunction *f, const AirCrossRequest *r
 }
 
 static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
-                              AirRelocs *relocs, int simd, int edges, int *attempted) {
+                              AirRelocs *relocs, int simd, int edges, int residency, AirFlow *cached, int *attempted) {
   AirCrossRequest trial = *request;
   AirCross x = {0};
   AirCrossLower l = {.reuse_snapshots = air_cross_snapshot_enabled(f)};
@@ -177,9 +178,12 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   AirMachineCode code = {0};
   AirRelocs refs = {0};
   int ok = 0;
-  if (!air_cross_build_mode(&x, f, &trial, simd) || !x64_cross_plan(&x, &l))
+  X64Ra plan={0};
+  if(cached&&cached->idom){x.graph=*cached;*cached=(AirFlow){0};}
+  if (!air_cross_build_mode(&x, f, &trial, simd) ||
+      !(residency?x64ra_prepare(&plan,&x,&l):x64_cross_plan(&x, &l)))
     goto done;
-  if (edges && !l.loan_id) {
+  if (!residency && edges && !l.loan_id) {
     l.direct_edge = x64_cross_edge_take;
     l.direct_edge_ctx = &edge_plans;
   }
@@ -202,7 +206,8 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   for (unsigned b = 0; b < l.out.nb; b++)
     air_liveness_block(&l.out, &a, l.out.block + b);
   if (l.out.ncalls) (void)air_mark_sibling_tail_calls(&l.out);
-  X64Holes holes = {.out = l.live_out, .simd = simd, .loan_read = l.loan_read,
+  plan.bind.ctx=&plan;plan.bind.assign=x64ra_assign;
+  X64Holes holes = {.residency=residency?&plan.bind:NULL,.out = l.live_out, .simd = simd, .loan_read = l.loan_read,
                     .edge_plans = edge_plans.count ? &edge_plans : NULL,
                     .regional_splits = l.nsplits};
   if (!x64_codegen_assigned(&l.out, &a, &code, relocs ? &refs : NULL, NULL,
@@ -214,6 +219,7 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   f->x64_clob_valid = l.out.x64_clob_valid;
   f->x64_clob_gpr = l.out.x64_clob_gpr;
   f->x64_clob_xmm = l.out.x64_clob_xmm;
+  if(residency)for(unsigned j=0;j<l.nlocations;j++) {if(a.var_reg[j]>=0)++trial.residents;else ++trial.stack;}
   trial.hole_local = holes.local;
   trial.hole_segments = holes.segmented;
   trial.hole_frames = holes.frames;
@@ -248,6 +254,7 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   ok = 1;
 done:
   if (attempted) *attempted = l.direct_edge && (edge_plans.count != 0 || l.overflow);
+  x64ra_free(&plan);
   x64_cross_edges_dispose(&edge_plans);
   air_release_allocation(&a);
   air_cross_dispose(&l);
@@ -256,15 +263,17 @@ done:
 }
 
 static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
-                         AirRelocs *relocs, int simd, int native_aot) {
+                         AirRelocs *relocs, int simd, int native_aot, AirFlow *cached) {
   int attempted = 0;
+  if(native_aot && !simd && x64ra_requested(f,request))
+    return x64_cross_try_mode(f,request,out,relocs,0,0,1,cached,NULL);
   int edges = native_aot && x64_cross_edge_enabled(f, request, simd);
-  if (x64_cross_try_mode(f, request, out, relocs, simd, edges, &attempted)) return 1;
+  if (x64_cross_try_mode(f, request, out, relocs, simd, edges, 0, NULL,&attempted)) return 1;
   /* A failed native-private plan must not suppress a working ordinary
    * colored trial. Reconstruct from the pristine scheduled source. */
   if (attempted) {
     if (getenv("AIR_CROSS_SSA_TRACE")) fprintf(stderr,"cross-edge-rollback x64\n");
-    return x64_cross_try_mode(f, request, out, relocs, simd, 0, NULL);
+    return x64_cross_try_mode(f, request, out, relocs, simd, 0, 0, NULL,NULL);
   }
   return 0;
 }
@@ -345,7 +354,11 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   /* Pressure-aware scheduling budget: compute the actual local GPR and XMM
    * pool left after cross-block AirVars claim callee-saved GPRs and XMM homes,
    * so high-pressure blocks trigger live-range shortening before allocation. */
-  if (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) {
+  int want_residency=0;
+#if !AIR_X64_WIN64
+  want_residency=cross&&cross->allocate&&!simd&&x64ra_requested(f,cross);
+#endif
+  if (!want_residency && (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC)) {
     unsigned n_gpr_vars = 0, n_xmm_vars = 0;
     for (unsigned vi = 0; vi < f->nvars; vi++) {
       if (!f->vars[vi].uses) continue;
@@ -388,8 +401,24 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     tbaa_trace = getenv("AIR_TBAA_TRACE") != NULL ? 1 : 0;
     __atomic_store_n(&tbaa_trace_init, tbaa_trace, __ATOMIC_RELEASE);
   }
-  ok = ok && air_schedule_with_target(f, &a, &tgt, sched_mode,
-                                      tbaa_trace ? &tbaa_stats : NULL);
+  AirFlow ra_flow={0};
+  AirSchedResidency *pressure=NULL; const uint8_t *loop_hint=NULL;
+  unsigned ra_capacity=f->nv;
+#if !AIR_X64_WIN64
+  if(ok&&want_residency&&air_cross_prepare_flow(f,&ra_flow,0)){
+    pressure=x64ra_sched_pressure(f,&a,&ra_flow);
+    loop_hint=air_flow_schedule_mask(f,&ra_flow);
+    tgt.gpr_limit=11;tgt.fpr_limit=14;
+  }
+#endif
+  ok=ok&&air_schedule_with_residency(f,&a,&tgt,sched_mode,tbaa_trace?&tbaa_stats:NULL,loop_hint,pressure);
+  free(pressure);
+#if !AIR_X64_WIN64
+  if(ra_flow.off){
+    memset(ra_flow.queued,0,ra_flow.n);
+    if(!ok||!air_cross_refresh_flow(f,&ra_flow,ra_capacity))air_flow_free(&ra_flow);
+  }
+#endif
   if(tbaa_trace){
     unsigned vranges=0;
     AirAaFacts tfa={0};
@@ -411,7 +440,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
    * Keep the scheduled function intact on any unsupported input or OOM. */
   AirCrossLower lowered = {0};
   AirFunction *scheduled = f;
-  if (ok && cross && f->is_aot && (simd || f->nb > AIR_CFG_MAX_BLOCKS)) {
+  if (ok && cross && f->is_aot && (simd || want_residency || f->nb > AIR_CFG_MAX_BLOCKS)) {
     /* Local rewrites can kill a float or vector instruction by replacing
      * only its opcode. NOP defines no value, but stale result types fail
      * the F32 or concrete-width checks. Canonicalize on the private trial
@@ -420,7 +449,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       for (unsigned i = 0; i < f->nv; ++i)
         if (f->v[i].op == AIR_NOP)
           air_make_nop(&f->v[i]);
-    if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, 1)) {
+    if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, 1,&ra_flow)) {
       air_release_allocation(&a);
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
       if (f == &guarded) entry->x64_frame_base_disp = f->x64_frame_base_disp;
@@ -434,7 +463,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       return 0; /* The caller owns a pristine pre-vectorization retry. */
     }
     AirCross x = {0};
-    if (air_cross_build(&x, f, cross) && air_cross_lower(&x, &lowered) &&
+    if ((!cross->allocate||!x64ra_requested(f,cross)) && air_cross_build(&x, f, cross) && air_cross_lower(&x, &lowered) &&
         air_reserve_values(&lowered.out, &a)) {
       f = &lowered.out;
       for (unsigned b = 0; b < f->nb; b++) air_liveness_block(f, &a, f->block+b);
@@ -442,6 +471,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     }
     air_cross_free(&x);
   }
+  air_flow_free(&ra_flow);
 #endif
   if (ok && f->ncalls) (void)air_mark_sibling_tail_calls(f);
 #if !AIR_X64_WIN64
@@ -549,7 +579,7 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
           }
         }
         AirCrossRequest req = {.source = srcs, .count = f->nvars, .allocate = 1};
-        int ok = x64_cross_try(f, &req, out, relocs, simd, 0);
+        int ok = x64_cross_try(f, &req, out, relocs, simd, 0,NULL);
         if (srcs != src_stack) free(srcs);
         if (ok) return 1;
       }

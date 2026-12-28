@@ -676,6 +676,32 @@ static inline int air_cross_vectors(const AirFunction *f) {
   return slots != 0;
 }
 
+/* The cross lowerer requires actual edge ordinals, not an analysis hub.
+ * An indexed graph created before scheduling may be transferred to it
+ * only after fresh value-map and topology verification. */
+static inline int air_cross_prepare_flow(const AirFunction *f,AirFlow *g,int simd) {
+  if(air_flow_sparse_dispatch(f)&&!simd) {
+    int indirect=0;for(unsigned b=0;b<f->nb;++b)indirect|=f->block[b].exit==AIR_JMPI;
+    return !f->source_hints&&air_flow_dispatch_cfg(f,g,indirect,1);
+  }
+  return air_flow_prepare(f,g)&&(!simd||air_cross_vectors(f));
+}
+static inline int air_cross_refresh_flow(const AirFunction *f,AirFlow *g,unsigned cap) {
+  int sparse=air_flow_sparse_dispatch(f);unsigned *targets=NULL,nt=0;int ok=0;
+  if(!air_flow_safe_mode(f,sparse)|| (sparse&&f->source_hints))return 0;
+  if(sparse) {
+    if(!air_ssa_indirect_targets(f,&targets,&nt))goto done;
+    if(nt) {unsigned nj=0;for(unsigned b=0;b<f->nb;++b)nj+=f->block[b].exit==AIR_JMPI;
+      if(nj>65536u/nt)goto done;}
+    else for(unsigned i=0;i<f->nv;++i)if(f->v[i].op==AIR_RAW_ASM||f->v[i].op==AIR_LADDR)goto done;
+  } else {
+    if(f->nasms)goto done;
+    for(unsigned i=0;i<f->nv;++i)if(f->v[i].op==AIR_RAW_ASM||f->v[i].op==AIR_LADDR)goto done;
+  }
+  ok=air_flow_refresh_values(g,f,cap,targets,nt)&&air_flow_index(g);
+done:free(targets);return ok;
+}
+
 static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCrossRequest *r,
                                         int simd, int private_slots) {
   if (!f || !r || (r->count && !r->source) || f->nv > AIR_MAX_VALUES ||
@@ -686,11 +712,9 @@ static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCr
     for (unsigned i = 0; i < f->nvars; ++i)
       if (f->vars[i].type == AIR_SVEC) return 0;
   }
+  if(!x->graph.idom&&!air_cross_prepare_flow(f,&x->graph,simd))return 0;
   if(air_flow_sparse_dispatch(f)&&!simd){
     int indirect=0;for(unsigned b=0;b<f->nb;b++)indirect|=f->block[b].exit==AIR_JMPI;
-    /* The lowerer needs real edge ordinals (including repeated SWITCH
-       cases). Do not ever give it a synthetic hub. */
-    if(f->source_hints||!air_flow_dispatch_cfg(f,&x->graph,indirect,1))return 0;
     if(indirect){
       x->indirect_entry=calloc(f->nb,1);if(!x->indirect_entry)return 0;
       for(unsigned b=0;b<f->nb;b++)if(f->block[b].exit==AIR_JMPI){
@@ -698,7 +722,7 @@ static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCr
         break; /* Every source has the same conservative target union. */
       }
     }
-  }else if(!air_flow_prepare(f,&x->graph)||(simd&&!air_cross_vectors(f)))return 0;
+  }
   AirFlow *g = &x->graph;
   unsigned n = g->n, e = g->off[n];
   x->f = f;
@@ -809,6 +833,7 @@ struct AirCrossLower {
   int (*direct_edge)(AirCrossLower *, unsigned edge, unsigned ordinal,
                      unsigned block, unsigned target, void *ctx);
   void *direct_edge_ctx;
+  const unsigned *opaque_map; /* original slot -> adapter slot; valid only for retained slots */
   const unsigned *block_map, *split_map; /* borrowed from map, native verification only */
   /* General profile-weighted regional live-range splits & spill evictions. */
   AirCrossRegionSplit *splits;
@@ -1063,7 +1088,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   l->scratch = l->map + m;
   unsigned *block = l->scratch + x->np + 1, *split = block + n, *ordinal = split + edges,
            *moves = ordinal + edges, *opaque = moves + edges;
-  if (l->direct_edge) { l->block_map = block; l->split_map = split; }
+  if (l->direct_edge) { l->block_map = block; l->split_map = split; l->opaque_map = opaque; }
   unsigned extra_transfers = 0;
   for (unsigned p = 1; p <= x->np; p++) {
     AirCrossPhi *phi = x->phi + p;

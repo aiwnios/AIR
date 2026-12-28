@@ -1,0 +1,39 @@
+/* Independent concrete-word oracle and sparse occupancy regressions. */
+#include "air/x64_ra_transfer.h"
+#include "air/x64_ra_place.h"
+#include <stdio.h>
+#define CHECK(e) do{if(!(e)){fprintf(stderr,"%s:%d: %s\n",__FILE__,__LINE__,#e); return 1;}}while(0)
+static unsigned rng=167;
+static unsigned sample(void){rng=rng*1664525u+1013904223u;return rng;}
+static X64RaPlace loc(unsigned i){
+  return i<8?(X64RaPlace){X64_RA_GPR,i}:i<16?(X64RaPlace){X64_RA_XMM,i-8}:
+         (X64RaPlace){X64_RA_SLOT,i-16};
+}
+static uint64_t *at(uint64_t *state,X64RaPlace a){
+  return &state[a.kind==X64_RA_GPR?a.id:a.kind==X64_RA_XMM?16+a.id:32+a.id];
+}
+static uint64_t value(uint64_t *state,X64RaPlace a){return a.kind==X64_RA_CONST?a.id:*at(state,a);}
+int main(void){
+  X64RaPlace t={X64_RA_GPR,15};X64RaProgram p;X64RaCopy c[32];uint64_t before[64],after[64];
+  for(unsigned test=0;test<2048;test++){
+    unsigned n=1+sample()%32;
+    for(unsigned i=0;i<64;i++)before[i]=((uint64_t)sample()<<32)|sample();
+    memcpy(after,before,sizeof after);
+    for(unsigned i=0;i<n;i++)c[i]=(X64RaCopy){loc(i),sample()%8?loc(sample()%32):(X64RaPlace){X64_RA_CONST,sample()}};
+    CHECK(x64ra_parallel(c,n,t,&p));CHECK(x64ra_check_program(c,n,&p,t));
+    for(unsigned i=0;i<p.n;i++)*at(after,p.step[i].dst)=value(after,p.step[i].src);
+    for(unsigned i=0;i<32;i++)CHECK(value(after,loc(i))==(i<n?value(before,c[i].src):value(before,loc(i))));
+  }
+  c[0]=(X64RaCopy){loc(16),loc(1)};c[1]=(X64RaCopy){loc(1),loc(2)};
+  CHECK(x64ra_parallel(c,2,t,&p)&&p.n==2);c[2]=(X64RaCopy){loc(2),loc(2)};
+  CHECK(x64ra_check_program(c,3,&p,t));p.step[p.n++]=(X64RaCopy){loc(2),t};
+  CHECK(!x64ra_check_program(c,3,&p,t));c[1].dst=c[0].dst;CHECK(!x64ra_parallel(c,2,t,&p));
+  X64RaObj obj[6]={0};X64RaBank b={.obj=obj,.n=5,.budget=50000,.saved=4,.open_cost=40};
+  obj[1]=(X64RaObj){.mask=2,.benefit=100};obj[2]=(X64RaObj){.mask=2,.benefit=80};
+  obj[3]=(X64RaObj){.mask=2,.benefit=75};obj[4]=(X64RaObj){.bridge_mask=4,.benefit=50,.split_allowed=12};
+  obj[5]=(X64RaObj){.bridge_mask=4,.benefit=85,.split_allowed=10};
+  CHECK(x64ra_seg(&b,1,1,5)&&x64ra_seg(&b,1,9,10)&&x64ra_seg(&b,2,5,9)&&x64ra_seg(&b,3,7,10));
+  CHECK(x64ra_seg(&b,4,0,9)&&x64ra_seg(&b,5,0,9));CHECK(x64ra_place_all(&b));
+  CHECK(obj[1].color==1&&obj[2].color==1&&obj[3].color==-1&&obj[4].color==-1&&obj[5].color==2&&obj[5].bridge);
+  free(b.seg);return 0;
+}

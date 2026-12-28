@@ -27,15 +27,15 @@ static int x64_frame_slot_sparse(const int32_t *slot_offs, unsigned nslots,
 /* When slot_offs and nslots_out are non-NULL, offsets deeper than -512B are
  * tracked sparsely (setting *nslots_out > 0); otherwise *nslots_out is 0 and
  * dense slot numbering applies. */
-static uint64_t x64_frame_weights_ex(const AirFunction *f, const AirAllocation *a,
+static uint64_t x64_frame_weights_cached(const AirFunction *f, const AirAllocation *a,
                                      unsigned *weights, int32_t *slot_offs,
-                                     unsigned *nslots_out) {
+                                     unsigned *nslots_out,const AirFlow *cached,const uint8_t *depth_hint) {
   if (nslots_out) *nslots_out = 0;
   if (f->has_setjmp || f->frame_size < 8 || f->extra_frame || f->nasms || f->npins ||
       f->bc_fail_fn || !f->nb || f->nb > X64_FRAME_BLOCKS ||
       f->nv > X64_FRAME_VALUES || f->is_vararg) return 0;
   AirFlow g;
-  if (!x64_region_flow_build(f, &g)) return 0;
+  if(cached)g=*cached;else if(!x64_region_flow_build(f,&g))return 0;
   uint64_t scratch[2 * X64_FRAME_BLOCKS_STK];
   uint8_t depth_stk[X64_FRAME_BLOCKS_STK];
   uint64_t result = 0;
@@ -47,7 +47,7 @@ static uint64_t x64_frame_weights_ex(const AirFunction *f, const AirAllocation *
     depth = (uint8_t *)(defs + 2 * f->nb);
   }
   uint64_t *needs = defs + f->nb;
-  x64_region_depths(&g, depth);
+  if(depth_hint)memcpy(depth,depth_hint,f->nb);else x64_region_depths(&g,depth);
   int loop = 0;
   /* Optional discovery pass: switch to sparse mode only when at least one
    * eligible 8-byte frame access lies below -512B. */
@@ -187,11 +187,15 @@ static uint64_t x64_frame_weights_ex(const AirFunction *f, const AirAllocation *
   result = mask & ~needs[0];
 out:
   if (defs != scratch) free(defs);
-  air_flow_free(&g);
+  if(!cached)air_flow_free(&g);
   if (!result && nslots_out) *nslots_out = 0;
   return result;
 }
 
+static inline uint64_t x64_frame_weights_ex(const AirFunction *f,const AirAllocation *a,
+                                      unsigned *weights,int32_t *offs,unsigned *n) {
+  return x64_frame_weights_cached(f,a,weights,offs,n,NULL,NULL);
+}
 static inline uint64_t x64_frame_weights(const AirFunction *f, const AirAllocation *a,
                                   unsigned *weights) {
   return x64_frame_weights_ex(f, a, weights, NULL, NULL);

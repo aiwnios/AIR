@@ -4186,9 +4186,9 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
   return 1;
 }
 
-int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
-                             const AirSchedTarget *tgt, AirSchedMode mode,
-                             AirSchedStats *stats) {
+int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
+                                 const AirSchedTarget *tgt, AirSchedMode mode,
+                                 AirSchedStats *stats,const uint8_t *loop_hint,const AirSchedResidency *pressure) {
   if (stats) memset(stats, 0, sizeof *stats);
   if (!f || !tgt || mode == AIR_SCHED_MODE_OFF) return 1;
   if (!air_sched_target_valid(tgt)) return 0;
@@ -4216,8 +4216,9 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
   }
 
   uint8_t in_loop_buf[256];
-  uint8_t *in_loop = f->nb <= sizeof in_loop_buf ? in_loop_buf : (uint8_t *)malloc(f->nb);
-  if (!in_loop) return 0;
+  uint8_t *in_loop = loop_hint ? NULL : f->nb <= sizeof in_loop_buf ? in_loop_buf : (uint8_t *)malloc(f->nb);
+  if (!loop_hint&&!in_loop) return 0;
+  const uint8_t *loops=loop_hint?loop_hint:in_loop;
   /* Reverse suffix-min computes the exact backward-edge loop span mask
    * (exists k >= i with backward JMP/JNZ target[k] <= i) plus max_blk_len
    * in Theta(B) time and O(1) extra space instead of O(B^2). */
@@ -4226,12 +4227,13 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
     const AirBlock *b = &f->block[k];
     unsigned len = b->end - b->start;
     if (len > max_blk_len) max_blk_len = len;
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) &&
-        b->target <= k && b->target < min_tgt)
-      min_tgt = b->target;
-    in_loop[k] = (min_tgt <= k) ? 1u : 0u;
+    if(!loop_hint) {
+      if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) &&
+          b->target <= k && b->target < min_tgt) min_tgt = b->target;
+      in_loop[k] = min_tgt <= k;
+    }
   }
-  if (max_blk_len < 4) { if (in_loop != in_loop_buf) free(in_loop); return 1; }
+  if (max_blk_len < 4) { if (in_loop&&in_loop!=in_loop_buf) free(in_loop); return 1; }
 
   /* Opt-in pointer-root facts: restrict-root disambiguation in the memory
    * dependence edges and redundant-load elimination. Without the knob the
@@ -4244,7 +4246,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
   if (strict_alias) {
     unsigned forwarded = 0;
     if (!air_aa_eliminate_redundant_loads(f, aa, &forwarded)) {
-      if (in_loop != in_loop_buf) free(in_loop);
+      if (in_loop&&in_loop!=in_loop_buf) free(in_loop);
       air_aa_facts_dispose(&aa_facts);
       return 0;
     }
@@ -4263,7 +4265,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
   AirValue *tmp_v = max_blk_len <= 128 ? tmp_v_buf : (AirValue *)malloc(max_blk_len * sizeof *tmp_v);
   unsigned *last_use = max_blk_len <= 128 ? last_use_buf : (unsigned *)malloc(max_blk_len * sizeof *last_use);
   if (!old_to_new || !tmp_v || !last_use) {
-    if (in_loop != in_loop_buf) free(in_loop);
+    if (in_loop&&in_loop!=in_loop_buf) free(in_loop);
     if (old_to_new != old_to_new_buf) free(old_to_new);
     if (tmp_v != tmp_v_buf) free(tmp_v);
     if (last_use != last_use_buf) free(last_use);
@@ -4288,6 +4290,13 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
     if (len < 4) continue;
     if (stats) stats->blocks_considered++;
 
+    AirSchedTarget effective=*tgt;
+    if(pressure){
+      unsigned g=pressure[k].gpr,h=pressure[k].fpr;
+      effective.gpr_limit=g<effective.gpr_limit?effective.gpr_limit-g:1;
+      effective.fpr_limit=h<effective.fpr_limit?effective.fpr_limit-h:1;
+    }
+    const AirSchedTarget *window_target=&effective;
     int is_hot = 0;
     if (f->block_counts) {
       uint32_t entry_cnt = f->block_counts[0];
@@ -4296,12 +4305,12 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
         if (stats) stats->blocks_pgo_skipped++;
         continue;
       }
-      is_hot = (cnt > entry_cnt) || (cnt >= 4 && in_loop[k]) || (cnt >= 16);
+      is_hot = (cnt > entry_cnt) || (cnt >= 4 && loops[k]) || (cnt >= 16);
     } else {
       /* Decouple loop hotness from f->is_aot in EGRAPH mode so cold AOT
        * setup/error blocks still get AEGraph peepholes but skip O(n^2) list
        * scheduling on OoO targets; AIR_SCHED_MODE_FULL keeps explicit full AOT. */
-      is_hot = in_loop[k] || (f->is_aot && mode == AIR_SCHED_MODE_FULL);
+      is_hot = loops[k] || (f->is_aot && mode == AIR_SCHED_MODE_FULL);
     }
 
     if (mode == AIR_SCHED_MODE_FAST && !is_hot && len > 64) {
@@ -4350,7 +4359,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
             unsigned shift = snapshot_len - len;
             int eg_rc = aegraph_optimize_region(f, k,
                                                b->start + ws, b->start + we,
-                                               tgt, last_use + ws + shift,
+                                               window_target, last_use + ws + shift,
                                                b->start + we + shift, &eg_scratch,
                                                &saved, stats);
             if (eg_rc < 0) { ok = 0; break; }
@@ -4398,11 +4407,11 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
         /* On OoO targets in EGRAPH mode, cold non-loop blocks already got
          * AA/RLE and AEGraph peepholes above; skip the O(n^2) list scheduler
          * on cold setup/error blocks (keeps hot loops + in-order + FULL). */
-        if (!tgt->prefer_latency && mode == AIR_SCHED_MODE_EGRAPH && !is_hot)
+        if (!window_target->prefer_latency && mode == AIR_SCHED_MODE_EGRAPH && !is_hot)
           continue;
         if ((mode == AIR_SCHED_MODE_FAST ||
-             (!tgt->prefer_latency && mode == AIR_SCHED_MODE_EGRAPH)) &&
-            wlen <= SCHED_WINDOW_FULL && !tgt->hazard_certs) {
+             (!window_target->prefer_latency && mode == AIR_SCHED_MODE_EGRAPH)) &&
+            wlen <= SCHED_WINDOW_FULL && !window_target->hazard_certs) {
           /* Compute peak live GPR/FPR pressure across this window in O(wlen).
            * On OoO superscalar targets (!prefer_latency: x86-64, AArch64, s390x),
            * hardware register renaming and the ROB already hide multi-cycle
@@ -4419,7 +4428,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
           for (unsigned idx = 0; idx < wlen; idx++) {
             unsigned gid = wlo + idx;
             const AirValue *wv = &f->v[gid];
-            if (tgt->prefer_latency && op_latency(wv, tgt) > tgt->lat_alu) {
+            if (window_target->prefer_latency && op_latency(wv, window_target) > window_target->lat_alu) {
               has_multi_cycle = 1;
               break;
             }
@@ -4440,12 +4449,12 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
             live_g -= die_g[idx];
             live_f -= die_f[idx];
           }
-          int ooo_under_budget = !tgt->prefer_latency &&
-                                 peak_g <= (int)tgt->gpr_limit &&
-                                 peak_f <= (int)tgt->fpr_limit;
-          int ino_trivial = tgt->prefer_latency && !has_multi_cycle &&
-                            peak_g + 3 < (int)tgt->gpr_limit &&
-                            peak_f + 3 < (int)tgt->fpr_limit;
+          int ooo_under_budget = !window_target->prefer_latency &&
+                                 peak_g <= (int)window_target->gpr_limit &&
+                                 peak_f <= (int)window_target->fpr_limit;
+          int ino_trivial = window_target->prefer_latency && !has_multi_cycle &&
+                            peak_g + 3 < (int)window_target->gpr_limit &&
+                            peak_f + 3 < (int)window_target->fpr_limit;
           if (ooo_under_budget || ino_trivial) {
             if (stats) {
               if ((unsigned)peak_g > stats->peak_gpr_before)
@@ -4462,22 +4471,22 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
         }
         unsigned skipped_before = stats ? stats->cert_edges_skipped : 0;
         unsigned cyc = 0;
-        unsigned *cyc_ptr = (tgt->hazard_certs && k < tgt->nhazard_certs) ? &cyc : NULL;
+        unsigned *cyc_ptr = (window_target->hazard_certs && k < window_target->nhazard_certs) ? &cyc : NULL;
         if (wlen <= SCHED_APTER_MAX) {
           ok = schedule_window_apter64(f, alloc, aa, k, b->start + ws, b->start + we,
-                                       tgt, last_use, bidir, boost_exit,
+                                       window_target, last_use, bidir, boost_exit,
                                        &var_scratch, order, stats, cyc_ptr);
         } else {
           ok = schedule_window_csr(f, alloc, aa, k, b->start + ws, b->start + we,
-                                   tgt, last_use, bidir, boost_exit,
+                                   window_target, last_use, bidir, boost_exit,
                                    &var_scratch, order, stats, cyc_ptr);
         }
         /* A released edge is only kept when the final evaluated schedule is
          * strictly better than the one the conservative DAG would produce. */
-        if (ok && tgt->hazard_certs && k < tgt->nhazard_certs &&
+        if (ok && window_target->hazard_certs && k < window_target->nhazard_certs &&
             (!stats || stats->cert_edges_skipped > skipped_before)) {
           unsigned order_alt[SCHED_WINDOW_FULL], cyc_alt = 0;
-          AirSchedTarget base = *tgt;
+          AirSchedTarget base = *window_target;
           base.hazard_certs = NULL;
           base.nhazard_certs = 0;
           if (wlen <= SCHED_APTER_MAX)
@@ -4536,13 +4545,24 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
   }
   sched_var_scratch_free(&var_scratch);
   free(eg_scratch);
-  if (in_loop != in_loop_buf) free(in_loop);
+  if (in_loop&&in_loop!=in_loop_buf) free(in_loop);
   if (old_to_new != old_to_new_buf) free(old_to_new);
   if (tmp_v != tmp_v_buf) free(tmp_v);
   if (last_use != last_use_buf) free(last_use);
   air_aa_facts_dispose(&aa_facts);
   if(ok&&label_sched)ok=air_valid(f)&&air_closed_elf_labels_after_valid(f,NULL);
   return ok;
+}
+
+int air_schedule_with_loop_hints(AirFunction *f, AirAllocation *a,const AirSchedTarget *t,
+                                 AirSchedMode m,AirSchedStats *s,const uint8_t *h) {
+  return air_schedule_with_residency(f,a,t,m,s,h,NULL);
+}
+
+int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
+                             const AirSchedTarget *tgt, AirSchedMode mode,
+                             AirSchedStats *stats) {
+  return air_schedule_with_loop_hints(f,alloc,tgt,mode,stats,NULL);
 }
 
 int air_schedule(AirFunction *f, AirAllocation *alloc, AirTarget target,

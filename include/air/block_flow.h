@@ -36,6 +36,58 @@ static inline int air_flow_enabled(void) {
 static inline int air_flow_sparse_dispatch(const AirFunction *f) {
   return f && f->is_aot && air_function_feature_enabled(f,AIR_OPT_FEATURE_WIDE_FLOW);
 }
+/* One description of the ordered successors, including duplicate switch
+ * destinations. The topology builder and scheduler epoch check share it. */
+static inline int air_flow_edge_count(const AirFunction *f,unsigned k,unsigned nt,int hub,unsigned *out) {
+  const AirBlock *b=f->block+k;unsigned n=0;
+  switch(b->exit) {
+  case AIR_RET: case AIR_TRAP: break;
+  case AIR_JNZ: n=2;break;
+  case AIR_NEXT: case AIR_JMP: n=1;break;
+  case AIR_JMPI: if(!nt)return 0;n=hub?1:nt;break;
+  case AIR_SWITCH: {
+    if(!f->switches||b->target>=f->nswitches)return 0;
+    const AirSwitch *sw=f->switches+b->target;
+    if(sw->count>=AIR_FLOW_EDGE_LIMIT||(sw->count&&!f->switch_cases)||
+       sw->start>f->nswitch_cases||sw->count>f->nswitch_cases-sw->start)return 0;
+    n=sw->count+1;break;
+  }
+  default:return 0;
+  }
+  *out=n;return 1;
+}
+static inline unsigned air_flow_edge_at(const AirFunction *f,unsigned k,unsigned j,
+                                         const unsigned *targets,int hub) {
+  const AirBlock *b=f->block+k;
+  switch(b->exit) {
+  case AIR_JNZ:return j?b->target:k+1;
+  case AIR_NEXT:return k+1;
+  case AIR_JMP:return b->target;
+  case AIR_JMPI:return hub?f->nb:targets[j];
+  case AIR_SWITCH:{const AirSwitch *sw=f->switches+b->target;
+    return j?f->switch_cases[sw->start+j-1].block:sw->default_block;}
+  default:return AIR_FLOW_NONE;
+  }
+}
+
+/* The pre-RA scheduler may change value order/extents, never topology.
+ * Recheck exact edge ordinals and refresh the value map; the cached CSR,
+ * dominance and SCC data remain valid. Caller discards on any rejection. */
+static inline int air_flow_refresh_values(AirFlow *g,const AirFunction *f,unsigned cap,
+                                            const unsigned *targets,unsigned nt) {
+  if(!g->off||!g->to||g->n!=f->nb||f->nv>cap||!f->block||(nt&&!targets))return 0;
+  unsigned end=0;
+  for(unsigned k=0;k<f->nb;++k) {
+    const AirBlock *b=f->block+k;unsigned n;
+    if(b->start!=end||b->end<b->start||b->end>f->nv||
+       !air_flow_edge_count(f,k,nt,0,&n)||n!=g->off[k+1]-g->off[k])return 0;
+    for(unsigned j=0;j<n;++j)if(air_flow_edge_at(f,k,j,targets,0)!=g->to[g->off[k]+j])return 0;
+    for(unsigned i=b->start;i<b->end;++i)g->block[i]=k;
+    end=b->end;
+  }
+  return end==f->nv;
+}
+
 static inline int air_flow_build_mode(const AirFunction *f, AirFlow *w, const unsigned *targets,
                                       unsigned nt,int compressed) {
   if (!f)
@@ -66,33 +118,8 @@ static inline int air_flow_build_mode(const AirFunction *f, AirFlow *w, const un
     if (b->start != end || b->end < b->start || b->end > f->nv)
       return 0;
     end = b->end;
-    unsigned add = 0;
-    switch (b->exit) {
-    case AIR_RET:
-    case AIR_TRAP:
-      break;
-    case AIR_JNZ:
-      add = 2;
-      break;
-    case AIR_NEXT:
-    case AIR_JMP:
-      add = 1;
-      break;
-    case AIR_JMPI:
-      if (!nt)
-        return 0;
-      add = hub ? 1 : nt;
-      break;
-    case AIR_SWITCH:
-      if (!f->switches || b->target >= f->nswitches)
-        return 0;
-      if (f->switches[b->target].count >= AIR_FLOW_EDGE_LIMIT)
-        return 0;
-      add = f->switches[b->target].count + 1;
-      break;
-    default:
-      return 0;
-    }
+    unsigned add;
+    if(!air_flow_edge_count(f,k,nt,hub,&add))return 0;
     if (add > AIR_FLOW_EDGE_LIMIT - edges)
       return 0;
     w->off[k] = edges;
@@ -115,37 +142,9 @@ static inline int air_flow_build_mode(const AirFunction *f, AirFlow *w, const un
   w->from = w->to + edges;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    unsigned j = w->off[k];
-    switch (b->exit) {
-    case AIR_JNZ:
-      w->to[j++] = k + 1;
-      w->to[j++] = b->target;
-      break;
-    case AIR_NEXT:
-      w->to[j++] = k + 1;
-      break;
-    case AIR_JMP:
-      w->to[j++] = b->target;
-      break;
-    case AIR_JMPI:
-      if (hub)
-        w->to[j] = f->nb;
-      else
-        memcpy(w->to + j, targets, (size_t)nt * sizeof *targets);
-      break;
-    case AIR_SWITCH: {
-      const AirSwitch *s = &f->switches[b->target];
-      if ((s->count && !f->switch_cases) || s->start > f->nswitch_cases ||
-          s->count > f->nswitch_cases - s->start)
-        return 0;
-      w->to[j++] = s->default_block;
-      for (unsigned p = 0; p < s->count; p++)
-        w->to[j++] = f->switch_cases[s->start + p].block;
-      break;
-    }
-    default:
-      break;
-    }
+    unsigned j;
+    for(j=w->off[k];j<w->off[k+1];++j)
+      w->to[j]=air_flow_edge_at(f,k,j-w->off[k],targets,hub);
     for (j = w->off[k]; j < w->off[k + 1]; j++) {
       if (w->to[j] >= f->nb && !(hub && b->exit == AIR_JMPI))
         return 0;
@@ -195,6 +194,44 @@ static inline void air_flow_push(AirFlow *w, unsigned *top, unsigned k) {
     w->queued[k] = 1;
     w->queue[(*top)++] = k;
   }
+}
+
+/* The scheduler's existing conservative backward-edge span, derived
+ * from the shared ordered CFG. The caller lends queued[] as scratch and
+ * clears it again before any dataflow worklist. */
+static inline const uint8_t *air_flow_schedule_mask(const AirFunction *f,AirFlow *g) {
+  unsigned min=f->nb;
+  for(unsigned k=f->nb;k-->0;) {
+    const AirBlock *b=f->block+k;
+    if(b->exit==AIR_JMP||b->exit==AIR_JNZ) {
+      unsigned target=g->to[g->off[k+1]-1];
+      if(target<=k&&target<min)min=target;
+    }
+    g->queued[k]=min<=k;
+  }
+  return g->queued;
+}
+
+/* Sparse pruned live-in propagation for a single virtual slot. Both
+ * the virtual SSA dead-store pass and phi placement seed exposed reads,
+ * then walk predecessors until a definition. Stamps let placement reuse
+ * scratch across slots; zero def_stamp means any nonzero definition.
+ * Return -1 for a caller-vetoed edge/target, 0 for budget exhaustion. */
+static inline int air_flow_slot_livein(AirFlow *g,unsigned *live,const unsigned *def,
+                                       unsigned stamp,unsigned def_stamp,unsigned top,
+                                       unsigned *budget,const uint8_t *veto,unsigned max_fanin) {
+  while(top) {
+    unsigned b=g->queue[--top],first=g->roff[b],end=g->roff[b+1];
+    if((veto&&veto[b])||(max_fanin&&end-first>=max_fanin))return -1;
+    if(!air_flow_charge(budget,1u+end-first))return 0;
+    for(unsigned j=first;j<end;++j) {
+      unsigned p=g->from[j];
+      if(g->reachable[p]&&live[p]!=stamp&&(def_stamp?def[p]!=def_stamp:!def[p])) {
+        live[p]=stamp;g->queue[top++]=p;
+      }
+    }
+  }
+  return 1;
 }
 
 /* Lengauer-Tarjan with iterative path compression. semi[] uses DFS numbers,

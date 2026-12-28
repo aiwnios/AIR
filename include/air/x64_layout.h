@@ -440,13 +440,23 @@ typedef struct {
   unsigned *by_block, count, cap, blocks;
   int disabled;
 } X64EdgePlans;
+#include "x64_ra_transfer.h"
+typedef struct X64Layout X64Layout;
 typedef struct {
+  void *ctx; int (*assign)(void *,const AirFunction *,AirAllocation *,X64Layout *);
+  uint8_t *skip;
+  const unsigned *ids,*var_ids; int trace;
+  /* Flat indexed physical programs; the index is one plus the step offset. */
+  unsigned *index,*length;X64RaCopy *steps;unsigned used,cap;
+} X64RaBinding;
+typedef struct {
+  X64RaBinding *residency;
   unsigned *out, *tree, n, palette[2];
   unsigned local, segmented, frames, vars, simd, loan_read, regional_splits;
   X64EdgePlans *edge_plans;
 } X64Holes;
 
-typedef struct {
+struct X64Layout {
   X64Holes *holes;
   X64AbiView abi; /* Active ABI: native default or a client profile. */
   uint64_t registered_frame_slots;
@@ -501,7 +511,7 @@ typedef struct {
   X64AddrPlan *addr_plans_heap;
   uint8_t *reload_from; /* physical register + 1 for a redundant VGET */
   unsigned n_addr_plans, addr_plans_cap;
-} X64Layout;
+};
 
 static inline void x64_layout_free_plans(X64Layout *L) {
   if (!L) return;
@@ -2596,6 +2606,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   L->addr_plans = L->addr_plans_inline;
   L->addr_plans_cap = X64_ADDR_PLAN_INLINE;
   L->holes = holes;
+  X64RaBinding *res=holes?holes->residency:NULL;
+  if(res)holes=NULL; /* adapter markers are not a precolored reservation pool */
   x64_abi_view_init(f, &L->abi);
   if (!AIR_X64_WIN64 && !classic && !assigned && !f->abi_profile && !L->abi.explicit_profile &&
       f->is_aot && (f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) &&
@@ -2805,7 +2817,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   int avail_cs[AIR_X64_MAX_ABI_GPRS], n_cs = 0;
   /* The view may name more callee-saved registers than the native descriptor
    * (up to AIR_X64_MAX_ABI_GPRS); the array matches the view capacity. */
-  for (unsigned i = 0; i < L->abi.n_callee_gprs && n_cs < AIR_X64_MAX_ABI_GPRS; i++) {
+  for (unsigned i = 0; !res && i < L->abi.n_callee_gprs && n_cs < AIR_X64_MAX_ABI_GPRS; i++) {
     int r = L->abi.callee_gprs[i];
     if (!f->x64_gnu_setjmp && !((L->pinned_mask | a->saved_gprs) & (1u << (unsigned)r)) &&
         (unsigned)r != L->tmp0 && (unsigned)r != L->tmp1 && (unsigned)r != L->tmp2)
@@ -2862,7 +2874,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   for (unsigned v = 0; v < f->nvars; v++)
     if (air_is_xmm_type(f->vars[v].type)) n_f64_vars++;
 
-  int weighted = !leaf_vars &&
+  if(res)n_xmm_vars=0;
+  int weighted = !res && !leaf_vars &&
       (frame_candidates || f->nvars > (unsigned)n_cs ||
        (n_xmm_vars && n_f64_vars > 0)) &&
       f->nvars && (n_cs || n_xmm_vars) && !f->nasms &&
@@ -3115,7 +3128,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
    * the generic allocator has no constraint tying the next VSET to the
    * producer yet. Do not silently replace that plan with extra shuffles. */
   int cross_vec_plan = has_v128_val && assigned && assigned_xmm;
-  int global_alloc = !cross_vec_plan && (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) != 0 &&
+  int global_alloc = !res && !cross_vec_plan && (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) != 0 &&
       x64_global_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
                           cs_ssa, n_cs_ssa, cross_assigned, &leaf_reserved, incoming_gpr_mask, has_v128_val, &regions);
   if (global_alloc) {
@@ -3131,12 +3144,13 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
    * saved_gprs/slots fields as the scan below and declines (returning 0)
    * without touching them when the function does not fit the model. */
   int graph_done = 0;
+  if(res){if(!res->assign(res->ctx,f,a,L))return 0; graph_done=1;}
   /* Graph plans do not yet mix local and colored regions. Only admit
    * typed vector bodies with a known operand/clobber contract throughout. */
   int graph_vec_ok = !cross_vec_plan;
   if (has_v128_val && !global_alloc && (f->x64_opt_flags & AIR_X64_OPT_GRAPH_REGALLOC))
     for (unsigned k=0;k<f->nb;k++) if (!x64_global_block_supported(f,k)) {graph_vec_ok=0; break;}
-  if (graph_vec_ok && !global_alloc && (f->x64_opt_flags & AIR_X64_OPT_GRAPH_REGALLOC))
+  if (!res && graph_vec_ok && !global_alloc && (f->x64_opt_flags & AIR_X64_OPT_GRAPH_REGALLOC))
     graph_done = x64_graph_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
                                     avail_cs, n_cs, incoming_gpr_mask,
                                     incoming_xmm_mask, leaf_reserved);
@@ -3660,8 +3674,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
 
   /* Eliminate `op/lea tmp; mov var_reg, tmp` across local, global, and graph allocators,
    * and compute terminal AIR_RET integer results directly into RAX (L->tmp0). */
-  x64_bind_slot_results(f, a, L, leaf_reserved);
-  if (!f->ret_f64 && !f->sysv_ret_abi && !f->nasms && !f->npins &&
+  if(!res)x64_bind_slot_results(f, a, L, leaf_reserved);
+  if (!res && !f->ret_f64 && !f->sysv_ret_abi && !f->nasms && !f->npins &&
       !L->abi.explicit_profile && L->tmp0==0) {
     for (unsigned k = 0; k < f->nb; k++) {
       const AirBlock *b = &f->block[k];
@@ -3853,7 +3867,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   }
   off += (int)a->var_slots * 8;
   L->var_base_disp = -off;
-  off += (int)a->slots * 8;
+  if(!res)off += (int)a->slots * 8; /* one physical spill bank in residency mode */
   L->spill_base_disp = -off;
   if (!have_fn_flags || (fn_flags & AIR_BLK_HAS_FMA)) {
     for (unsigned i = 0; i < f->nv; ++i) {
@@ -6430,6 +6444,35 @@ static int x64_edge_verify_native(const AirFunction *f, const AirAllocation *a,
 }
 
 static inline int x64_edge_emit(X64Stream *s, const X64Layout *l, unsigned b) {
+  const X64RaBinding *r=l->holes?l->holes->residency:NULL;
+  if(r) {
+    if(!r->index||!r->index[b])return 1;
+    unsigned first=r->index[b]-1u,n=r->length[b];
+    if(first>r->used||n>r->used-first)return 0;
+    for(unsigned j=0;j<n;j++){
+      if(!x64_ensure(s,48))return 0;
+      X64RaPlace a=r->steps[first+j].src,d=r->steps[first+j].dst;
+      /* tmp2 belongs to the cycle resolver. tmp1, not tmp2, is the
+       * encoding scratch for a slot/constant to slot/XMM transfer. */
+      unsigned from=(unsigned)a.id,to=(unsigned)d.id,t=l->tmp1;
+      if(d.kind==X64_RA_GPR){
+        if(a.kind==X64_RA_GPR)x64_mov(s,to,from);
+        else if(a.kind==X64_RA_XMM)x64_movq_f2i(s,to,from,0);
+        else if(a.kind==X64_RA_SLOT)x64_load_mem(s,to,5,x64_spill_disp(l,(int)from),8,0);
+        else x64_imm(s,to,a.id);
+      }else if(d.kind==X64_RA_XMM){
+        if(a.kind==X64_RA_XMM)x64_movapd(s,to,from);
+        else if(a.kind==X64_RA_SLOT)x64_movsd_load(s,to,5,x64_spill_disp(l,(int)from));
+        else {if(a.kind==X64_RA_CONST){x64_imm(s,t,a.id);from=t;}x64_movq_i2f(s,to,from,0);}
+      }else if(d.kind==X64_RA_SLOT){
+        int disp=x64_spill_disp(l,(int)to);
+        if(a.kind==X64_RA_XMM)x64_movsd_store(s,5,disp,from);
+        else {if(a.kind==X64_RA_SLOT){x64_load_mem(s,t,5,x64_spill_disp(l,(int)from),8,0);from=t;}
+          if(a.kind==X64_RA_CONST){x64_imm(s,t,a.id);from=t;}x64_store_mem(s,5,disp,from,8);}
+      }else return 0;
+    }
+    return !s->failed;
+  }
   const X64EdgePlans *p = l->holes ? l->holes->edge_plans : NULL;
   if (!p || !p->by_block[b]) return 1;
   const X64EdgeTransfer *e = p->edge + p->by_block[b] - 1;
@@ -6783,7 +6826,15 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       if (s->len != pre_seg_len) { zf_val = -1; cmp_val = -1; }
       const AirValue *v = &f->v[i];
       if (keep_value_offsets) off->value[i] = s->len;
-      if (!a->last[i] || v->op == AIR_NOP || v->op == AIR_IMM ||
+      if(L->holes && L->holes->residency && L->holes->residency->trace>=3){
+        const X64RaBinding *ra=L->holes->residency;
+        int h=v->op==AIR_VSET||v->op==AIR_VGET?(int)v->imm:-1;
+        fprintf(stderr,"ssa-emit off=%zx b=%u vi=%u op=%d args=%u,%u,%u imm=%lld id=%u r=%d s=%d last=%u skip=%u h=%d hid=%u hr=%d hs=%d\n",
+          (size_t)s->len,k,i,(int)v->op,v->a,v->b,v->c,(long long)v->imm,ra->ids[i],a->reg[i],a->spill[i],a->last[i],ra->skip[i],h,
+          h>=0?ra->var_ids[h]:0,h>=0?a->var_reg[h]:-1,h>=0?a->var_slot[h]:-1);
+      }
+      if ((L->holes && L->holes->residency && L->holes->residency->skip[i]) ||
+          !a->last[i] || v->op == AIR_NOP || v->op == AIR_IMM ||
           a->spill[i] == AIR_FRAME_FOLDED || a->spill[i] == X64_REMAT) continue;
       if ((int)i == fused_cmp) continue;
 

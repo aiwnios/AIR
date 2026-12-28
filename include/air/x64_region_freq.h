@@ -14,6 +14,7 @@ typedef struct {
   unsigned nb;
   float *freq;       /* estimated dynamic execution frequency per block (>= 1/64) */
   float *loop_freq;  /* execution probability within enclosing loop in (0, 1] */
+  float *edge_share; /* probability at its precise CSR ordinal */
   float *branch_w;   /* static per-block successor preference weight */
   uint8_t *depth;    /* natural loop nesting depth (0..6) */
   uint8_t *has_call; /* block contains AIR_CALL or AIR_BOUNDS_CHECK */
@@ -117,6 +118,14 @@ static inline float x64_region_edge_freq(const AirFunction *f, const AirFlow *g,
   return ef > (1.0f / 64.0f) ? ef : (1.0f / 64.0f);
 }
 
+static inline float x64_region_edge_ordinal_freq(const AirFlow *g,const X64RegionFreq *rf,
+                                                unsigned p,unsigned e) {
+  unsigned s=g->to[e];float b=x64_rf_block_freq(rf,p);
+  float q=rf->depth[s]<rf->depth[p]?b/x64_rf_depth_weight(rf->depth[p]-rf->depth[s]):
+          b*rf->edge_share[e];
+  return q>1.f/64.f?q:1.f/64.f;
+}
+
 /* Depth-only clients need neither branch probabilities nor edge frequencies.
  * Count each dominating header once even when several cases are latches. */
 static inline void x64_region_depths(AirFlow *g, uint8_t *depth) {
@@ -157,7 +166,7 @@ static inline int x64_region_freq_build(const AirFunction *f, AirFlow *g, X64Reg
   if (!f || !g || !g->idom || !g->n || g->n < f->nb) return 0;
   unsigned n = g->n, edges = g->off[n];
   rf->nb = n;
-  rf->freq = (float *)calloc((size_t)3 * n, sizeof(float));
+  rf->freq = (float *)calloc((size_t)3 * n + edges, sizeof(float));
   rf->depth = (uint8_t *)calloc((size_t)5 * n + edges + 1u, 1);
   if (!rf->freq || !rf->depth) {
     x64_region_freq_free(rf);
@@ -165,6 +174,7 @@ static inline int x64_region_freq_build(const AirFunction *f, AirFlow *g, X64Reg
   }
   rf->loop_freq = rf->freq + n;
   rf->branch_w = rf->loop_freq + n;
+  rf->edge_share=rf->branch_w+n;
   rf->has_call = rf->depth + n;
   rf->has_div = rf->has_call + n;
   rf->has_vshift = rf->has_div + n;
@@ -211,6 +221,24 @@ static inline int x64_region_freq_build(const AirFunction *f, AirFlow *g, X64Reg
   }
   x64_region_depths(g, rf->depth);
 
+  /* Cache each ordinal once; a repeated switch destination is not a
+   * license to charge the same aggregate probability for every case. */
+  for(unsigned b=0;b<n;b++){
+    unsigned first=g->off[b],end=g->off[b+1],ns=end-first;
+    if(ns<=2){
+      for(unsigned e=first;e<end;e++)rf->edge_share[e]=
+        ns==2&&g->to[first]==g->to[first+1]?0.5f:x64_rf_succ_share(f,g,rf,b,g->to[e]);
+    }else{
+      float sum=0;
+      for(unsigned e=first;e<end;e++){
+        unsigned t=g->to[e];
+        rf->edge_share[e]=rf->depth[t]>=rf->depth[b]?rf->branch_w[t]:0;
+        sum+=rf->edge_share[e];
+      }
+      for(unsigned e=first;e<end;e++)rf->edge_share[e]=sum>0?rf->edge_share[e]/sum:1.f/ns;
+    }
+  }
+
   /* 3. Forward topological propagation of loop_freq and global freq. */
   unsigned top = 0;
   g->queue[top++] = 0;
@@ -234,7 +262,7 @@ static inline int x64_region_freq_build(const AirFunction *f, AirFlow *g, X64Reg
     for (unsigned e = first; e < end; ++e) {
       if (rf->back[e]) continue;
       unsigned s = g->to[e];
-      float share = x64_rf_succ_share(f, g, rf, b, s);
+      float share = rf->edge_share[e];
       rf->loop_freq[s] += qb * share;
       int dd = (int)rf->depth[s] - (int)rf->depth[b];
       if (dd > 5) dd = 5;
