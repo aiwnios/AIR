@@ -204,6 +204,16 @@ with tempfile.TemporaryDirectory(prefix="assemblair-memory-") as tmp:
     assert verify(enum, "typed.o", "typed.text") == reference
     assert not log.exists()
 
+    # Segment overrides are valid x64 memory operands; this was admitted
+    # before the native-default IAS work. Compare the actual encoding to
+    # GNU as instead of retaining the historical unsupported-form assertion.
+    segmented = "movq %gs:0(%rax),%r11"
+    (wd/"segment.s").write_text(".text\n"+segmented+"\n")
+    run(tools["as"], "--64", "-o", "segment.o", "segment.s")
+    run(tools["objcopy"], "-O", "binary", "-j", ".text", "segment.o", "segment.bin")
+    code, reloc = insn("att", segmented)
+    assert code == (wd/"segment.bin").read_bytes() and not reloc
+
     for dialect, text in (
         ("att","movq 0(%rax,%rsp,4),%r11"), ("att","movq 0(%eax),%r11"),
         ("att","movq 0(%rax,%r12,3),%r11"), ("att","movq 0(%rip,%rcx,2),%r11"),
@@ -212,7 +222,7 @@ with tempfile.TemporaryDirectory(prefix="assemblair-memory-") as tmp:
         ("att","{disp8} movq 128(%rax),%r11"), ("att","{disp8} movq -129(%rax),%r11"),
         ("att","{disp8} movq 0(,%r12,8),%r11"), ("att","{disp8} movq ext_array(%rip),%r11"),
         ("att","{disp8} movq %rax,%r11"), ("att","movq ext_array@GOTPCREL(%rip),%r11"),
-        ("att","movq ext_array(%rdi),%r11"), ("att","movq %gs:0(%rax),%r11"),
+        ("att","movq ext_array(%rdi),%r11"),
         ("att","movq (%rax),(%r11)"), ("att","mov $1,(%rax)"),
         ("att","movq $0x80000000,(%rax)"), ("att","movb $0x100,(%rax)"),
         ("att","leab (%rax),%al"), ("att","lea (%rax),(%rdi)"),

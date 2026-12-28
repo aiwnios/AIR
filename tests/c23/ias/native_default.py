@@ -89,6 +89,26 @@ foo r2=9,r1=8
         native_syms=host("readelf","-Ws","native.o").stdout
         assert "COM shared" in native_syms and " localbuf" in native_syms,native_syms
 
+        (d/"group.s").write_text(r''' .section .text.helper,"axG",@progbits,helper,comdat
+.globl helper
+.type helper,@function
+helper:
+    mov $42,%eax
+    ret
+.size helper,.-helper
+.section .data.rel.ro.helper,"awG",@progbits,helper,comdat
+.globl helper_ptr
+helper_ptr: .quad helper
+.section .note.GNU-stack,"",@progbits
+''')
+        air("-c","group.s","-o","group1.o")
+        air("-c","group.s","-o","group2.o")
+        groups=host("readelf","--section-groups","group1.o").stdout
+        assert "COMDAT" in groups and ".text.helper" in groups and ".rela.data.rel.ro.helper" in groups,groups
+        (d/"caller.c").write_text("extern int helper(void),(*helper_ptr)(void); int main(void){return helper()!=42 || helper_ptr()!=42;}")
+        host("gcc","caller.c","group1.o","group2.o","-o","binary")
+        host("./binary")
+
         # The textual output itself retains the measured branch widths. Test
         # default C -c, -S -> IAS, and -S -> independent GNU assembler + link.
         for fixture in ("switch_dispatch","gnu_asm_align","asm_alt_padding","gnu_asm_aux_goto"):

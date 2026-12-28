@@ -76,7 +76,7 @@ dec %rdi; incb %spl; incl ext+3(%rip); decw 8(%r9,%rcx,2);
 btsl $20,(%rax); btrl %ecx,8(%r12); btw %r9w,%r10w; btcq $63,%r8;
 bsrq 8(%rsp),%r11; bsfl %ecx,%edx; jmp .+6; jnz .-20; call .+57; jmp .+307;
 bswap %eax; bswap %r10d; bswapl %edx; bswap %rax; bswap %r15; bswapq %r9;
-cpuid; rdtsc; rdtscp; xgetbv; lfence; mfence; sfence;
+cpuid; rdtsc; rdtscp; xgetbv; emms; lfence; mfence; sfence;
 xaddb %al,(%rdi); xaddw %ax,8(%rsi); xaddl %ecx,%edx; xaddq %r8,16(%r12); xadd %r9,(%rax);
 popcntl %ecx,%eax; popcntq 8(%r12),%r11; popcntw (%rsi),%dx;
 tzcntl %r8d,%r9d; tzcntq %rax,%rbx; lzcntl (%rdi),%ecx; lzcntq %r14,%r15;

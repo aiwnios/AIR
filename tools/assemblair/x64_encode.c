@@ -377,6 +377,29 @@ static int encode_extra(AirIasX64Insn *out,const char *m,const Operand *a,int n)
     if(n)return 0;
     put(out,0x9c,1);return 1;
   }
+  if(!strcmp(m,"rdpmc")){
+    if(n)return 0;
+    put(out,0x0f,1);put(out,0x33,1);return 1;
+  }
+  if(!strncmp(m,"aes",3)||!strcmp(m,"pclmulqdq")){
+    int op=!strcmp(m,"aesimc")?0xdb:!strcmp(m,"aesenc")?0xdc:
+           !strcmp(m,"aesenclast")?0xdd:!strcmp(m,"aesdec")?0xde:
+           !strcmp(m,"aesdeclast")?0xdf:!strcmp(m,"aeskeygenassist")?0xdf:
+           !strcmp(m,"pclmulqdq")?0x44:-1;
+    bool imm=!strcmp(m,"aeskeygenassist")||!strcmp(m,"pclmulqdq");
+    unsigned k=imm?1:0;
+    if(op<0||n!=(imm?3:2)||a[k+1].kind!=AIR_X64_OP_REG||
+       a[k+1].width!=16||!rm(a+k,16)||
+       (imm&&(a[0].kind!=AIR_X64_OP_IMM||a[0].val>255)))return 0;
+    const Operand *args[3]={a+k,a+k+1,a};
+    AirIasFields f={0,(unsigned char)op,imm?3:2,0x66,0,0,0,-1,1,0,-1,-1,-1,
+                    imm?2:-1,imm?1:0,AIR_PREFIX_LEGACY,0};
+    return emit_fields(out,&f,args);
+  }
+  if(!strcmp(m,"emms")){
+    if(n)return 0;
+    put(out,0x0f,1);put(out,0x77,1);return 1;
+  }
   if(!strcmp(m,"xgetbv")){
     if(n)return 0;
     put(out,0x0f,1);put(out,0x01,1);put(out,0xd0,1);return 1;

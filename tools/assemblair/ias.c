@@ -27,7 +27,7 @@ typedef struct {
 typedef struct {
   struct IasElfSection s;
   size_t cap;
-  int base;
+  int base, group; /* group signature symbol index + 1, or zero */
   /* Last content fragment was an instruction (not data). GNU as chooses
      different NOP padding after code than after data. */
   int code;
@@ -132,6 +132,8 @@ struct As {
   struct IasElfSection *secs;
   struct IasElfSymbol *syms;
   struct IasElfReloc *rels;
+  struct IasElfGroupMember *group_members;
+  size_t ngroup_members;
   int current, previous, stack[64], depth;
   unsigned line, flags;
   Macro *macros;
@@ -732,6 +734,9 @@ static void section(As *a, char *p) {
     case 'R':
       fl |= SHF_GNU_RETAIN;
       break;
+    case 'G':
+      fl |= SHF_GROUP;
+      break;
     default:
       die(a, 1, "unsupported section flag '%c'", *p);
     }
@@ -765,6 +770,17 @@ static void section(As *a, char *p) {
     if (!ent)
       die(a, -1, "zero merge entry size");
   }
+  int group=0;
+  if(fl&SHF_GROUP){
+    if(a->machine!=EM_X86_64)die(a,1,"COMDAT group support currently requires x86-64");
+    expect(a,&p,',');
+    group=nameref(a,&p)+1;
+    expect(a,&p,',');
+    space(&p);
+    if(strncmp(p,"comdat",6))die(a,1,"only COMDAT assembler section groups are supported");
+    p+=6;
+    a->sym[group-1].needed=1;
+  }
   end(a, p);
   /* GAS keeps the name-derived defaults when the quoted flags are a subset of
      them; a flag outside the defaults is used exactly as written. An empty or
@@ -774,7 +790,11 @@ static void section(As *a, char *p) {
     out_flags = fl;
   else
     out_flags = fl | default_flags;
-  selectsec(a, startsec(a, n, t, out_flags, ent, 1));
+  int sec=startsec(a,n,t,out_flags,ent,1);
+  if(a->sec[sec].group&&a->sec[sec].group!=group)
+    die(a,1,"conflicting COMDAT section signatures");
+  a->sec[sec].group=group;
+  selectsec(a,sec);
 }
 static int width_type(As *a, int w) {
   int i = w == 1 ? 0 : w == 2 ? 1 : w == 4 ? 2 : w == 8 ? 3 : -1;
@@ -1201,6 +1221,26 @@ static void dwarf_loc(As *a, char *p) {
 }
 #include "ias_layout.inc"
 
+static void assign_symbol(As *a,int id,Expr e,bool equiv) {
+    Symbol *y = a->sym + id;
+    if (y->defined) {
+      if(equiv)die(a,-1,"symbol already defined by .equiv");
+      /* Repeating an identical alias is a no-op. An unreferenced alias may be
+       * reassigned; references before a reassignment would need a versioned
+       * symbol model. */
+      if (y->aliased && y->alias.pos == e.pos && y->alias.neg == e.neg &&
+          y->alias.k == e.k)
+        return;
+      if (!y->referenced && y->aliased) {
+        y->alias = e;
+        return;
+      }
+      die(a, 1, "redefinition with .set");
+    }
+    y->alias = e;
+    y->aliased = y->defined = 1;
+}
+
 static void directive(As *a, char *d, char *p) {
 #define IS(x) (!strcmp(d, x))
   if (IS(".file")) {
@@ -1387,27 +1427,11 @@ static void directive(As *a, char *d, char *p) {
     }
     a->dot_seen = 0; /* .size ranges are adjusted when a branch shrinks */
   } else if (IS(".set") || IS(".equ") || IS(".equiv")) {
-    int id = nameref(a, &p);
-    expect(a, &p, ',');
-    Expr e = expr(a, &p);
-    end(a, p);
-    Symbol *y = a->sym + id;
-    if (y->defined) {
-      if(IS(".equiv"))die(a,-1,"symbol already defined by .equiv");
-      /* Repeating an identical alias is a no-op. An unreferenced alias may be
-       * reassigned; references before a reassignment would need a versioned
-       * symbol model. */
-      if (y->aliased && y->alias.pos == e.pos && y->alias.neg == e.neg &&
-          y->alias.k == e.k)
-        return;
-      if (!y->referenced && y->aliased) {
-        y->alias = e;
-        return;
-      }
-      die(a, 1, "redefinition with .set");
-    }
-    y->alias = e;
-    y->aliased = y->defined = 1;
+    int id=nameref(a,&p);
+    expect(a,&p,',');
+    Expr e=expr(a,&p);
+    end(a,p);
+    assign_symbol(a,id,e,IS(".equiv"));
   } else if (IS(".reloc"))
     rawrel(a, p);
   else if (IS(".option")) {
@@ -1665,13 +1689,22 @@ static void statement(As *a, char *s) {
         q = !q;
         continue;
       }
-      if (!q && (*e == ':' || isspace((unsigned char)*e)))
+      if (!q && (*e == ':' || *e=='=' || isspace((unsigned char)*e)))
         break;
     }
     if (q)
       die(a, -1, "unterminated quoted name");
     char *colon = e;
     space(&colon);
+    if(*colon=='='){
+      char *p=s;
+      int id=nameref(a,&p);
+      expect(a,&p,'=');
+      Expr e=expr(a,&p);
+      end(a,p);
+      assign_symbol(a,id,e,false);
+      return;
+    }
     if (*colon == ':') {
       char *p = s;
       char n[NAMEMAX];
@@ -2583,6 +2616,13 @@ static void finish(As *a, FILE *out) {
     }
     a->current = save;
   }
+  for(size_t i=0;i<a->ns;++i)if(a->sec[i].group){
+    Symbol *sig=&a->sym[a->sec[i].group-1];
+    if(!sig->defined || sig->discarded_alias)
+      die(a,1,"COMDAT group signature must be a defined symbol: %s",sig->s.name);
+    ++a->ngroup_members;
+  }
+  if(a->ngroup_members)a->group_members=resize(a,NULL,a->ngroup_members,sizeof *a->group_members);
   a->secs = resize(a, NULL, a->ns, sizeof *a->secs);
   for (size_t i = 0; i < a->ns; i++)
     a->secs[i] = a->sec[i].s;
@@ -2620,6 +2660,9 @@ static void finish(As *a, FILE *out) {
   }
   for (size_t j = 0; j < nr; j++)
     a->rels[j].symbol = (uint32_t)a->hash[a->rels[j].symbol];
+  size_t gm=0;
+  for(size_t i=0;i<a->ns;++i)if(a->sec[i].group)
+    a->group_members[gm++]=(struct IasElfGroupMember){(uint32_t)i,(uint32_t)a->hash[a->sec[i].group-1]};
   /* GNU as lists STT_SECTION symbols first, ordered by section, then the
      remaining locals in definition order. Match that layout so symbol
      indices and relocation bytes agree with the system assembler. */
@@ -2640,6 +2683,8 @@ static void finish(As *a, FILE *out) {
     free(tmp);
     for (size_t j = 0; j < nr; j++)
       a->rels[j].symbol = (uint32_t)pos[a->rels[j].symbol];
+    for(size_t j=0;j<a->ngroup_members;++j)
+      a->group_members[j].signature=(uint32_t)pos[a->group_members[j].signature];
     free(pos);
   }
   /* GNU as marks the file ELFOSABI_GNU when it carries GNU extensions, and
@@ -2652,8 +2697,8 @@ static void finish(As *a, FILE *out) {
       gnu_osabi = true;
   struct IasElfTarget target = { (uint16_t)a->machine,
       gnu_osabi ? ELFOSABI_GNU : ELFOSABI_NONE, 0, a->eflags };
-  if (ias_elf_write_ex(out, &target, a->secs, a->ns, a->syms, ny, a->rels, nr,
-                       a->error, a->errcap) != 0)
+  if (ias_elf_write_groups(out, &target, a->secs, a->ns, a->syms, ny, a->rels, nr,
+                       a->group_members,a->ngroup_members,a->error, a->errcap) != 0)
     a->status = -1;
 }
 /* MinGW has no POSIX getline. Preserve its counted binary input contract:
@@ -2775,6 +2820,7 @@ static int assemble_pass(FILE *in, FILE *out, const char *input_name,
   free(a->secs);
   free(a->syms);
   free(a->rels);
+  free(a->group_members);
   free(a->buf);
   free(a);
   return status;
