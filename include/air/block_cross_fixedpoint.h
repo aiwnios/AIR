@@ -2,14 +2,17 @@
  * scheduled instructions and typed SSA IDs stay in place. The existing
  * root field is a monotone union; ordinary pruning handles effect roots. */
 #pragma once
-static inline unsigned air_cross_fp_root(AirCross *x,unsigned id) {
+static inline unsigned air_cross_fp_root_mode(AirCross *x,unsigned id,int compress) {
   while (id && x->value[id].root!=id) {
     unsigned next=x->value[id].root;
     if (!next) return 0;
-    x->value[id].root=x->value[next].root;
+    if(compress)x->value[id].root=x->value[next].root;
     id=next;
   }
   return id;
+}
+static inline unsigned air_cross_fp_root(AirCross *x,unsigned id) {
+  return air_cross_fp_root_mode(x,id,1);
 }
 static inline int air_cross_fp_candidate(AirCross *x,unsigned id) {
   const AirCrossValue *d=x->value+id;
@@ -17,7 +20,7 @@ static inline int air_cross_fp_candidate(AirCross *x,unsigned id) {
   if (d->phi) return x->phi[d->phi].slot!=AIR_FLOW_NONE && x->phi[d->phi].count<=8;
   return id<=x->f->nv && air_cross_binary(x->f->v+id-1);
 }
-static unsigned air_cross_fp_replacement(AirCross *x,unsigned id) {
+static unsigned air_cross_fp_replacement_mode(AirCross *x,unsigned id,int compress) {
   if (!air_cross_fp_candidate(x,id))return 0;
   const AirCrossValue *d=x->value+id;
   unsigned a=0,b=0,result=0;
@@ -26,14 +29,14 @@ static unsigned air_cross_fp_replacement(AirCross *x,unsigned id) {
     for(unsigned j=0;j<p->count;j++) {
       const AirCrossInput *in=x->input+p->first+j;
       if(in->lhs)return 0;
-      unsigned v=air_cross_fp_root(x,in->value);
+      unsigned v=air_cross_fp_root_mode(x,in->value,compress);
       if(v==id)continue;
       if(!v||(result&&result!=v))return 0;
       result=v;
     }
   } else {
     const AirValue *v=x->f->v+id-1;
-    a=air_cross_fp_root(x,v->a+1);b=air_cross_fp_root(x,v->b+1);
+    a=air_cross_fp_root_mode(x,v->a+1,compress);b=air_cross_fp_root_mode(x,v->b+1,compress);
     if(!a||!b||x->value[a].type!=d->type||x->value[b].type!=d->type)return 0;
     /* Full-width integer operations only. No shifts, flags, FP identities,
      * overflow-result pseudo-ops, or symbolic immediates. */
@@ -74,6 +77,9 @@ static unsigned air_cross_fp_replacement(AirCross *x,unsigned id) {
     return !d->phi&&(r->phi||result<id)?result:0;
   return air_flow_dominates(&x->graph,r->block,d->block)?result:0;
 }
+static inline unsigned air_cross_fp_replacement(AirCross *x,unsigned id) {
+  return air_cross_fp_replacement_mode(x,id,1);
+}
 /* Edge indices are bounded far below the high bit (native functions
  * <=65536 original values, phi fan-in <=8). The head's high bit tracks
  * whether the original candidate ID is queued; next links are pure IDs. */
@@ -97,18 +103,34 @@ static __attribute__((noinline)) void air_cross_fixedpoint(AirCross *x) {
   if(!x->request->native_scalar_residency||x->request->gvn||x->request->pre||
      x->indirect_entry||f->x64_debug||f->x64_cfi||f->nv>65536||
      getenv("AIR_NO_SSA_FIXEDPOINT"))return;
-  unsigned n=f->nv+x->np,first=0,candidates=0,capacity=0;
+  unsigned n=f->nv+x->np,first=0,candidates=0,capacity=0,seeds=0;
+#if defined(AIR_EXPERIMENT_SSA_FP_MIN_SEEDS)
+  enum { min_seeds=AIR_EXPERIMENT_SSA_FP_MIN_SEEDS };
+#else
+  enum { min_seeds=1 };
+#endif
+  _Static_assert(min_seeds>=1&&min_seeds<=64,"bounded SSA seed gate");
   /* The same linear admission scan also counts precisely the two-input
-   * candidates and bounded phi fan-ins. We need not guess based on all
-   * original instructions or allocate an entry per unrelated edge. */
+   * candidates and bounded phi fan-ins. Saturate the seed count at the
+   * requested minimum, avoiding more root queries on high-yield functions.
+   * For a raised threshold, the query is read-only: renaming has already
+   * produced direct roots (GVN/PRE vetoed), and a rejected function must
+   * retain its exact original SSA graph. No speculative alias mutations. */
   for(unsigned i=1;i<=n;i++) {
     if(!air_cross_fp_candidate(x,i))continue;
     ++candidates;
     const AirCrossValue *d=x->value+i;
     capacity+=d->phi?x->phi[d->phi].count:2;
-    if(!first&&air_cross_fp_replacement(x,i))first=i;
+    if(seeds<min_seeds&&air_cross_fp_replacement_mode(x,i,min_seeds==1)) {
+      if(!seeds)first=i;
+      ++seeds;
+    }
   }
-  if(!first||capacity>=AIR_CROSS_FP_QUEUED)return;
+  if(min_seeds>1&&seeds&&getenv("AIR_TRACE_SSA_FIXEDPOINT"))
+    fprintf(stderr,"ssa_fixedpoint_admission seeds=%u need=%u roots=%u candidates=%u function=%s\n",
+            seeds,min_seeds,n,candidates,
+            x->request->trace_name?x->request->trace_name:"(anon)");
+  if(seeds<min_seeds||capacity>=AIR_CROSS_FP_QUEUED)return;
   unsigned qcap=candidates+1;
   size_t bytes=((size_t)n+1+qcap)*sizeof(uint32_t)+((size_t)capacity+1)*sizeof(AirCrossLink);
   uint32_t *head=malloc(bytes);
