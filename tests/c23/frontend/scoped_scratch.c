@@ -166,7 +166,38 @@ static void immutable_case(unsigned failure,bool twice,bool bypass){
   CHECK(v[2].exported==immutable);
   CHECK(attempts==1&&!live);
 }
+/* SysV call-live private storage is legal, while MS ABI's existing
+ * call-live admission veto still requires the backward analysis. */
+static void live_call_case(bool ms,bool call){
+  Value v[5]={0};v[1]=(Value){.block=1,.private_bytes=4,.exported=true};
+  v[2].type=word;
+  CirInst a[]={{.op=CIR_STORE,.a=1,.b=2,.type=word},{.op=CIR_JUMP,.yes=2}};
+  CirInst b[]={{.op=CIR_CALL},{.op=CIR_LOAD,.id=3,.a=1,.type=word},{.op=CIR_RETURN}};
+  CirBlock blocks[]={{a,2,2},{b+(call?0:1),call?3:2,3}};
+  CirFn fn={.blocks=blocks,.len=2,.next_id=5,.ms_abi=ms};
+  Fn s={.src=&fn,.values=v};
+  reset(0);plan_scoped_mem2reg(&s,false,NULL);
+  bool want=!ms||!call;
+  CHECK(s.promoted_locals==want&&v[1].virtual_local==want);
+  CHECK(attempts==1&&!live);
+}
+/* Multiple blocks alone don't make a single-block private home cross-block.
+ * Its ordinary block-local handling is unchanged by skipping fixed points. */
+static void single_home_case(void){
+  Value v[5]={0};v[1]=(Value){.block=1,.private_bytes=4};v[2].type=word;
+  CirInst a[]={{.op=CIR_STORE,.a=1,.b=2,.type=word},{.op=CIR_LOAD,.id=3,.a=1,.type=word},{.op=CIR_JUMP,.yes=2}};
+  CirInst b[]={{.op=CIR_RETURN}};
+  CirBlock blocks[]={{a,3,3},{b,1,1}};
+  CirFn fn={.blocks=blocks,.len=2,.next_id=5};
+  Fn s={.src=&fn,.values=v};
+  reset(0);plan_scoped_mem2reg(&s,false,NULL);
+  CHECK(!s.promoted_locals&&!v[1].virtual_local);
+  CHECK(attempts==1&&!live);
+}
 int main(void){
+  single_home_case();
+  live_call_case(false,false);live_call_case(false,true);
+  live_call_case(true,false);live_call_case(true,true);
   immutable_case(0,false,false);immutable_case(1,false,false);
   immutable_case(0,true,false);immutable_case(0,false,true);
   verified_case(0,true);verified_case(1,true);verified_case(0,false);

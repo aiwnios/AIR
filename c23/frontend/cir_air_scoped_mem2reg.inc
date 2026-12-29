@@ -206,6 +206,19 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
       }else { reads[word]|=bit; blocks[b].needs[word]|=bit&~blocks[b].defs[word]; }
     }
   }
+  /* Candidate reads, shape and address facts have already been collected.
+     All later dataflow can only remove candidates; it cannot invent one.
+     Filter impossible homes before either CFG fixed point. */
+  int relax=nindirect&&s->indirect_mem2reg;
+  if(!verified&&birth&&(nindirect||labelled))
+    for(unsigned w=0;w<words;w++)candidates[w]&=~inner[w];
+  for(unsigned i=1;i<=count;++i)
+    if((verified&&!slots[i].crosses_blocks)||
+       (!verified&&!relax&&!slots[i].crosses_blocks&&(i>entry_count||slots[i].accesses<2)))
+      candidates[(i-1)/64]&=~(UINT64_C(1)<<((i-1)%64));
+  bool any=false;
+  for(unsigned w=0;w<words;++w){candidates[w]&=reads[w];any|=candidates[w]!=0;}
+  if(!any)goto done;
   bool precise=(verified||s->indirect_ssa)&&nindirect&&ntargets;
   if(verified&&nindirect&&!precise)goto done;
   unsigned nqueue=1;blocks[0].reached=true;
@@ -296,82 +309,81 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
     }
     goto done;
   }
-  if(birth&&(nindirect||labelled))
-    for(unsigned w=0;w<words;w++)candidates[w]&=~inner[w]; /* no hidden entry proof */
-  int relax=nindirect&&s->indirect_mem2reg;
-  for(unsigned i=1;i<=count;++i)
-    if(!relax&&!slots[i].crosses_blocks&&(i>entry_count||slots[i].accesses<2))
-      candidates[(i-1)/64]&=~(UINT64_C(1)<<((i-1)%64));
-  for(unsigned w=0;w<words;++w)candidates[w]&=reads[w];
-  /* Least liveness solution. Only original candidates are analyzed; a
-   * store kills liveness for the previous value, not for the new value. */
-  /* Keep the same least liveness solution over reachable blocks, but enqueue
-   * only predecessors of changed blocks. Retain the original upper bound on
-   * block visits; failing to converge disables promotion for this function. */
-  Bits jump_live={0};
-  {
-    unsigned nw=nqueue,remaining=MAX_PASSES*nqueue;
-    for(unsigned q=0;q<nqueue;++q){wq[q]=queue[q];queued[queue[q]]=true;}
-    while(nw&&remaining){
-      --remaining;
-      unsigned b=wq[--nw];queued[b]=false;
-      BlockInfo *g=&blocks[b];
-      bool gch=false;
-      for(unsigned w=0;w<words;++w){
-        uint64_t out=0;
-        for(unsigned e=g->succ;e;e=edges[e].next_out)out|=blocks[edges[e].to].live[w];
-        if(precise&&c->blocks[b].inst[c->blocks[b].len-1].op==CIR_INDIRECT_JUMP)out|=jump_live[w];
-        uint64_t live=(g->needs[w]|(out&~g->defs[w]))&candidates[w];
-        gch|=live!=g->live[w];g->live[w]=live;
-      }
-      if(gch){
-        for(unsigned e=g->pred;e;e=edges[e].next_in){
-          unsigned p=edges[e].from;
-          if(blocks[p].reached&&!queued[p])queued[p]=true,wq[nw++]=p;
-        }
-        if(precise&&indirect_dst[b]){
-          bool changed_jump=false;
-          for(unsigned w=0;w<words;w++){
-            uint64_t next=jump_live[w]|g->live[w];
-            changed_jump|=next!=jump_live[w];jump_live[w]=next;
-          }
-          if(changed_jump)for(unsigned j=0;j<nindirect;j++){
-            unsigned p=indirect_src[j];
-            if(blocks[p].reached&&!queued[p])queued[p]=true,wq[nw++]=p;
-          }
-        }
-      }
-    }
-    if(nw)goto done;
-  }
-  /* With computed gotos or any non-ms_abi target, the must-def closure above
-     already proves a value is defined at every read and local_use rejected
-     every escape/partial/volatile use. Promoting all call-live entry locals
-     lets the backend keep them in registers inside call-free inner loops and
-     assign callee-saved homes or private spill slots across cold calls. */
+  /* Only MS ABI admission and the large-dispatch profitability selector
+     consume call-live information. The ordinary SysV private-slot proof
+     above is complete: no escaped address can be modified by a call.
+     Skip both backward analyses whenever their results cannot be used. */
   int relax_calls=relax||!s->src->ms_abi;
   Bits call_live={0};
-  for(unsigned q=0;q<nqueue;++q){
-    unsigned b=queue[q]; const CirBlock *cb=&c->blocks[b]; Bits live={0};
-    for(unsigned e=blocks[b].succ;e;e=edges[e].next_out)
-      for(unsigned w=0;w<words;++w)live[w]|=blocks[edges[e].to].live[w];
-    if(precise&&cb->inst[cb->len-1].op==CIR_INDIRECT_JUMP)
-      for(unsigned w=0;w<words;w++)live[w]|=jump_live[w];
-    for(size_t j=cb->len;j--;){
-      const CirInst *i=&cb->inst[j];
-      /* Large aggregate copies lower to memmove, an ordinary ABI call. */
-      if(i->op==CIR_CALL||(i->op==CIR_COPY&&i->type.size>128)){
-        /* Dispatch still needs a call-live census even when ordinary SysV
-           promotion no longer vetoes these locals. */
-        if(!relax_calls||dispatch)for(unsigned w=0;w<words;++w)call_live[w]|=live[w];
-        continue;
+  if(!relax_calls||dispatch){
+    /* Least liveness solution. Only original candidates are analyzed; a
+     * store kills liveness for the previous value, not for the new value. */
+    /* Keep the same least liveness solution over reachable blocks, but enqueue
+     * only predecessors of changed blocks. Retain the original upper bound on
+     * block visits; failing to converge disables promotion for this function. */
+    Bits jump_live={0};
+    {
+      unsigned nw=nqueue,remaining=MAX_PASSES*nqueue;
+      for(unsigned q=0;q<nqueue;++q){wq[q]=queue[q];queued[queue[q]]=true;}
+      while(nw&&remaining){
+        --remaining;
+        unsigned b=wq[--nw];queued[b]=false;
+        BlockInfo *g=&blocks[b];
+        bool gch=false;
+        for(unsigned w=0;w<words;++w){
+          uint64_t out=0;
+          for(unsigned e=g->succ;e;e=edges[e].next_out)out|=blocks[edges[e].to].live[w];
+          if(precise&&c->blocks[b].inst[c->blocks[b].len-1].op==CIR_INDIRECT_JUMP)out|=jump_live[w];
+          uint64_t live=(g->needs[w]|(out&~g->defs[w]))&candidates[w];
+          gch|=live!=g->live[w];g->live[w]=live;
+        }
+        if(gch){
+          for(unsigned e=g->pred;e;e=edges[e].next_in){
+            unsigned p=edges[e].from;
+            if(blocks[p].reached&&!queued[p])queued[p]=true,wq[nw++]=p;
+          }
+          if(precise&&indirect_dst[b]){
+            bool changed_jump=false;
+            for(unsigned w=0;w<words;w++){
+              uint64_t next=jump_live[w]|g->live[w];
+              changed_jump|=next!=jump_live[w];jump_live[w]=next;
+            }
+            if(changed_jump)for(unsigned j=0;j<nindirect;j++){
+              unsigned p=indirect_src[j];
+              if(blocks[p].reached&&!queued[p])queued[p]=true,wq[nw++]=p;
+            }
+          }
+        }
       }
-      if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
-      unsigned k=by_id[i->a];if(!k)continue;
-      unsigned w=(k-1)/64;uint64_t bit=UINT64_C(1)<<((k-1)%64);
-      if(i->op==CIR_STORE)live[w]&=~bit;else live[w]|=bit&candidates[w];
+      if(nw)goto done;
     }
-  }
+    /* With computed gotos or any non-ms_abi target, the must-def closure above
+       already proves a value is defined at every read and local_use rejected
+       every escape/partial/volatile use. Promoting all call-live entry locals
+       lets the backend keep them in registers inside call-free inner loops and
+       assign callee-saved homes or private spill slots across cold calls. */
+    for(unsigned q=0;q<nqueue;++q){
+      unsigned b=queue[q]; const CirBlock *cb=&c->blocks[b]; Bits live={0};
+      for(unsigned e=blocks[b].succ;e;e=edges[e].next_out)
+        for(unsigned w=0;w<words;++w)live[w]|=blocks[edges[e].to].live[w];
+      if(precise&&cb->inst[cb->len-1].op==CIR_INDIRECT_JUMP)
+        for(unsigned w=0;w<words;w++)live[w]|=jump_live[w];
+      for(size_t j=cb->len;j--;){
+        const CirInst *i=&cb->inst[j];
+        /* Large aggregate copies lower to memmove, an ordinary ABI call. */
+        if(i->op==CIR_CALL||(i->op==CIR_COPY&&i->type.size>128)){
+          /* Dispatch still needs a call-live census even when ordinary SysV
+             promotion no longer vetoes these locals. */
+          if(!relax_calls||dispatch)for(unsigned w=0;w<words;++w)call_live[w]|=live[w];
+          continue;
+        }
+        if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
+        unsigned k=by_id[i->a];if(!k)continue;
+        unsigned w=(k-1)/64;uint64_t bit=UINT64_C(1)<<((k-1)%64);
+        if(i->op==CIR_STORE)live[w]&=~bit;else live[w]|=bit&candidates[w];
+      }
+    }
+  } /* call-live information needed */
   /* A large switch alone does not justify reserving a persistent home.
      Require a frequently accessed entry object live through an ordinary
      call. The use count is only a cost heuristic. local_use rejected every
