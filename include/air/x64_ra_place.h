@@ -61,114 +61,67 @@ static inline int x64ra_seg(X64RaBank *p,unsigned id,unsigned start,unsigned end
   p->obj[id].first=k;++p->obj[id].nseg;
   return 1;
 }
-static inline void x64ra_pull(X64RaSeg *s,unsigned u) {
-  s[u].max_end=s[u].right?s[s[u].right].max_end:s[u].end;
-}
+/* Each physical tree holds disjoint intervals. Its maximum end is the end
+ * of its rightmost node, so a join only updates nodes taken from the left
+ * tree. Priorities and the resulting shape matter to the query budget. */
 static inline unsigned x64ra_join(X64RaSeg *s,unsigned a,unsigned b) {
   if(!a||!b)return a?a:b;
-  unsigned head=0,*cur=&head;
-  unsigned path[64],np=0;
+  unsigned head,*cur=&head;
   while(a&&b){
     if(s[a].prio>s[b].prio){
-      *cur=a;if(np<64u)path[np++]=a;
-      cur=&s[a].right;a=s[a].right;
+      s[a].max_end=s[b].max_end;
+      *cur=a;cur=&s[a].right;a=*cur;
     }else{
-      *cur=b;
-      cur=&s[b].left;b=s[b].left;
+      *cur=b;cur=&s[b].left;b=*cur;
     }
   }
   *cur=a?a:b;
-  if(np<64u){while(np--)x64ra_pull(s,path[np]);return head;}
   return head;
 }
 static inline unsigned x64ra_insert(X64RaSeg *s,unsigned root,unsigned k) {
-  s[k].left=s[k].right=0;s[k].max_end=s[k].end;
-  if(!root)return k;
-  unsigned path[64],np=0,u=root;
-  unsigned kstart=s[k].start,kprio=s[k].prio;
-  while(u&&s[u].prio>=kprio){
-    if(np>=64u)break;
-    path[np++]=u;
-    u=kstart<s[u].start?s[u].left:s[u].right;
+  unsigned *link=&root,u=root,start=s[k].start,end=s[k].end,prio=s[k].prio;
+  while(u&&s[u].prio>=prio){
+    if(end>s[u].max_end)s[u].max_end=end;
+    link=start<s[u].start?&s[u].left:&s[u].right;
+    u=*link;
   }
-  if(np<64u){
-    if(u){
-      /* Split subtree rooted at u around kstart into k->left and k->right. */
-      unsigned *lp=&s[k].left,*rp=&s[k].right;
-      unsigned lpath[64],nl=0;
-      while(u){
-        if(s[u].start<kstart){
-          *lp=u;if(nl<64u)lpath[nl++]=u;
-          lp=&s[u].right;u=s[u].right;
-        }else{
-          *rp=u;
-          rp=&s[u].left;u=s[u].left;
-        }
-      }
-      *lp=0;*rp=0;
-      if(nl>=64u)goto slow_ins;
-      while(nl--)x64ra_pull(s,lpath[nl]);
-      x64ra_pull(s,k);
+  *link=k;
+  s[k].max_end=u&&s[u].max_end>end?s[u].max_end:end;
+  /* Split at start. Only the right spine of the left half can lose
+   * its old maximum. Stop before any untouched subtree. */
+  unsigned *left=&s[k].left,*right=&s[k].right,last=0;
+  while(u){
+    if(s[u].start<start){
+      *left=last=u;left=&s[u].right;u=*left;
+    }else{
+      *right=u;right=&s[u].left;u=*right;
     }
-    if(!np)return k;
-    unsigned parent=path[np-1u];
-    if(kstart<s[parent].start){
-      s[parent].left=k;
-      return root; /* Left child never changes parent->max_end in a disjoint treap. */
-    }
-    s[parent].right=k;
-    unsigned child=k;
-    for(unsigned i=np;i--;){
-      unsigned anc=path[i];
-      if(s[anc].right!=child)break;
-      s[anc].max_end=s[child].max_end;
-      child=anc;
-    }
-    return root;
   }
-slow_ins:
-  /* Fallback recursive insert only for pathological depth >= 64. */
-  if(kstart<s[root].start){
-    unsigned l=s[root].left=x64ra_insert(s,s[root].left,k);
-    if(s[l].prio>s[root].prio){s[root].left=s[l].right;s[l].right=root;x64ra_pull(s,root);x64ra_pull(s,l);return l;}
-  }else{
-    unsigned r=s[root].right=x64ra_insert(s,s[root].right,k);
-    if(s[r].prio>s[root].prio){s[root].right=s[r].left;s[r].left=root;x64ra_pull(s,root);x64ra_pull(s,r);return r;}
+  *left=*right=0;
+  if(last){
+    unsigned hi=s[last].end;
+    for(u=s[k].left;u;u=s[u].right)s[u].max_end=hi;
   }
-  x64ra_pull(s,root);
   return root;
 }
 static inline unsigned x64ra_erase(X64RaSeg *s,unsigned root,unsigned k) {
-  if(!root)return 0;
-  unsigned path[64],np=0,u=root,kstart=s[k].start;
+  unsigned *link=&root,u=root,start=s[k].start,spine=0,parent=0;
   while(u&&u!=k){
-    if(np>=64u)break;
-    path[np++]=u;
-    u=kstart<s[u].start?s[u].left:s[u].right;
-  }
-  if(u==k&&np<64u){
-    unsigned rep=x64ra_join(s,s[k].left,s[k].right);
-    if(!np)return rep;
-    unsigned parent=path[np-1u];
-    if(s[parent].left==k){
-      s[parent].left=rep;
-      return root; /* Left child never changes parent->max_end. */
+    if(start<s[u].start){
+      spine=0;link=&s[u].left;
+    }else{
+      if(!spine)spine=u;
+      parent=u;link=&s[u].right;
     }
-    s[parent].right=rep;
-    x64ra_pull(s,parent);
-    unsigned child=parent;
-    for(unsigned i=np-1u;i--;){
-      unsigned anc=path[i];
-      if(s[anc].right!=child)break;
-      s[anc].max_end=s[child].max_end;
-      child=anc;
-    }
-    return root;
+    u=*link;
   }
-  if(root==k)return x64ra_join(s,s[k].left,s[k].right);
-  if(kstart<s[root].start)s[root].left=x64ra_erase(s,s[root].left,k);
-  else s[root].right=x64ra_erase(s,s[root].right,k);
-  x64ra_pull(s,root);
+  if(!u)return root;
+  *link=x64ra_join(s,s[k].left,s[k].right);
+  /* Only the final run of right edges can lose its maximum. */
+  if(spine&&!s[k].right){
+    unsigned hi=*link?s[*link].max_end:s[parent].end;
+    for(u=spine;u!=*link;u=s[u].right)s[u].max_end=hi;
+  }
   return root;
 }
 typedef struct {
@@ -183,22 +136,26 @@ static inline int x64ra_clear_seg(X64RaBank *p,unsigned r,unsigned lo,unsigned h
     if(s->max_end<=lo)return 1;
     if(!p->budget)return 0;
     --p->budget;
-    if(lo<s->end&&hi>s->start)return 0;
-    if(lo<s->start&&s->left&&seg[s->left].max_end>lo)r=s->left;
-    else if(hi>s->end)r=s->right;
-    else return 1;
+    if(lo>=s->end)r=s->right;
+    else if(hi<=s->start)r=s->left;
+    else return 0;
   }
   return 1;
 }
 static inline int x64ra_query(X64RaBank *p,unsigned r,unsigned lo,unsigned hi,
                             X64RaVictims *v,uint64_t limit) {
-  if(!r||p->seg[r].max_end<=lo)return 1;
-  if(!p->budget)return 0;
-  --p->budget;
-  const X64RaSeg *s=p->seg+r;
-  if(lo<s->start && s->left && p->seg[s->left].max_end>lo &&
-     !x64ra_query(p,s->left,lo,hi,v,limit))return 0;
-  if(lo<s->end && hi>s->start) {
+  /* Descend iteratively until the query straddles a segment. Only
+   * straddling queries need to return here after visiting the left side.
+   * Keep the original in-order victim list and one budget tick per node. */
+  while(r){
+    const X64RaSeg *s=p->seg+r;
+    if(s->max_end<=lo)return 1;
+    if(!p->budget)return 0;
+    --p->budget;
+    if(lo>=s->end){r=s->right;continue;}
+    if(hi<=s->start){r=s->left;continue;}
+    if(lo<s->start && s->left &&
+       !x64ra_query(p,s->left,lo,hi,v,limit))return 0;
     int fresh=1;
     if(v->seen){
       if(v->seen[s->obj]==v->stamp)fresh=0;
@@ -212,8 +169,10 @@ static inline int x64ra_query(X64RaBank *p,unsigned r,unsigned lo,unsigned hi,
       v->cost+=p->obj[s->obj].benefit;
       if(v->n>1 && v->cost>=limit)return 0;
     }
+    if(hi<=s->end)return 1;
+    r=s->right;
   }
-  return hi<=s->end||!s->right||x64ra_query(p,s->right,lo,hi,v,limit);
+  return 1;
 }
 static inline void x64ra_color(X64RaBank *p,unsigned id,int r) {
   X64RaObj *o=p->obj+id;
@@ -280,9 +239,8 @@ static inline uint64_t x64ra_pair_weight(const X64RaBank *p,unsigned a,unsigned 
  * not a full spill. No recursive eviction. The old and replacement masks
  * include their own call-bridge costs and callee-open costs. */
 static inline int x64ra_rehome(X64RaBank *p,unsigned id,unsigned avoid,
-                              uint64_t *price,unsigned *bridge) {
-  X64RaObj *o=p->obj+id; int prior=o->color,pick=-1;uint64_t hits[16]={0};
-  if(o->fixed||o->aff)x64ra_scores(p,id,hits);
+                              uint64_t *price,unsigned *bridge,const uint64_t hits[16]) {
+  X64RaObj *o=p->obj+id; int prior=o->color,pick=-1;
   unsigned all_m=(o->mask|o->bridge_mask)&~(1u<<avoid);
   unsigned tiers[2]={o->cls?all_m:(all_m&~p->saved),o->cls?0u:(all_m&p->saved)};
   for(unsigned t=0;t<2;t++)for(unsigned m=tiers[t];m;m&=m-1u){
@@ -435,15 +393,16 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
       if(!ok)continue;
       /* A victim cannot continue to pay the actor's affinity at a color
        * it vacates. Preserve its other real matches when costing a spill. */
+      int rehome=-1;unsigned rebridge=0;
       for(unsigned j=0;j<v.n;j++){
         unsigned peer=v.ids[j];uint64_t vh[16]={0};x64ra_scores(p,peer,vh);
         uint64_t own=x64ra_pair_weight(p,id,peer);gain-=own;
         uint64_t refund=p->obj[peer].bridge?x64ra_bridge_cost(p,p->obj+peer,r):0;
         v.cost+=vh[r];if(refund<v.cost)v.cost-=refund;else v.cost=0;
+        /* No color changes between pricing and rehoming the sole victim. */
+        if(v.n==1 && p->budget)
+          rehome=x64ra_rehome(p,peer,r,&v.cost,&rebridge,vh);
       }
-      int rehome=-1;unsigned rebridge=0;
-      if(v.n==1 && p->budget)
-        rehome=x64ra_rehome(p,v.ids[0],r,&v.cost,&rebridge);
       if(cost+v.cost>=gain)continue;
       gain-=cost+v.cost;
       if(gain>best_gain){best_gain=gain;best=(int)r;best_nv=v.n;

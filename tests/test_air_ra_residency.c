@@ -49,7 +49,39 @@ static int transfer_oracle(void){
   }
   CHECK(better>0);printf("2048 exact transport placements: %u strictly improved\n",better);return 0;
 }
+/* A monotone priority sequence forces a spine longer than 64 nodes.
+ * Split through it, join it again, and check both ends of each interval. */
+static int deep_occupancy(void){
+  X64RaSeg s[100]={0};
+  unsigned root=0;
+  for(unsigned i=1;i<=96;i++){
+    s[i]=(X64RaSeg){.start=4*i,.end=4*i+2,.prio=100-i};
+    root=x64ra_insert(s,root,i);
+  }
+  s[97]=(X64RaSeg){.start=322,.end=324,.prio=101};
+  root=x64ra_insert(s,root,97);
+  CHECK(root==97&&s[root].left==1&&s[root].right==81&&s[root].max_end==386);
+  for(unsigned i=1;i<=96;i++)CHECK(s[i].max_end==(i<=80?322u:386u));
+  root=x64ra_erase(s,root,97);
+  CHECK(root==1);
+  for(unsigned i=96;i;i--){
+    CHECK(s[i].right==0&&s[root].max_end==s[i].end);
+    root=x64ra_erase(s,root,i);
+  }
+  CHECK(!root);
+  /* A join can descend into the right tree before taking a left node.
+   * The latter inherits the remaining subtree's maximum, not the root's. */
+  s[1]=(X64RaSeg){.start=0,.end=1,.prio=2};
+  s[2]=(X64RaSeg){.start=1,.end=2,.prio=4};
+  s[3]=(X64RaSeg){.start=2,.end=3,.prio=1};
+  s[4]=(X64RaSeg){.start=3,.end=4,.prio=3};
+  for(unsigned i=1;i<=4;i++)root=x64ra_insert(s,root,i);
+  root=x64ra_erase(s,root,2);
+  CHECK(root==4&&s[4].left==1&&s[1].right==3&&s[1].max_end==3);
+  return 0;
+}
 int main(void){
+  CHECK(!deep_occupancy());
   CHECK(!transfer_oracle());
   {X64RaObj z[2]={0};X64RaBank b={.obj=z,.n=1};
    CHECK(x64ra_fixed(&b,1,7,0)&&!b.nfixed&&!b.fixed&&!z[1].fixed&&!z[1].fixed_w);
