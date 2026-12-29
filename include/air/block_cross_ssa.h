@@ -530,6 +530,8 @@ static inline void air_cross_mark(AirCross *x, AirValueId *stack, unsigned *top,
   x->live[id] |= AIR_CROSS_LIVE | flags;
 }
 
+#include "block_cross_fixedpoint.h"
+
 static inline int air_cross_prune(AirCross *x) {
   const AirFunction *f = x->f;
   x->max_id = f->nv + x->np;
@@ -564,7 +566,7 @@ static inline int air_cross_prune(AirCross *x) {
     AirValueId id = stack[--top];
     const AirCrossValue *d = x->value + id;
     if (d->root != id) {
-      if (air_cross_binary(f->v + id - 1))
+      if (id <= f->nv && air_cross_binary(f->v + id - 1))
         x->request->reused++;
       air_cross_mark(x, stack, &top, d->root, 0);
       continue;
@@ -791,7 +793,11 @@ static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCr
   unsigned before = x->budget;
   if (!air_cross_place(x)) return 0;
   r->placement_steps = before - x->budget;
-  return air_cross_rename(x) && air_cross_prune(x);
+  if (!air_cross_rename(x)) return 0;
+#if defined(AIR_EXPERIMENT_SSA_FIXEDPOINT)
+  if (!simd) air_cross_fixedpoint(x);
+#endif
+  return air_cross_prune(x);
 fail:
   return 0;
 }
