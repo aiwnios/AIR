@@ -851,6 +851,7 @@ bool fe_lex_skip_inactive_line(FeLexCursor *cur, Tokens *dst, unsigned *end_line
     /* Non-directive line in an inactive branch: skip to newline while
      * respecting block comments and string/character literals. */
     for (;;) {
+      p += strcspn(p, "\n/\"'");
       unsigned char c = (unsigned char)*p;
       if (c == '\n') {
         lex_advance_splices_before(cur, text, p, sentinel, &line, &line_start,
