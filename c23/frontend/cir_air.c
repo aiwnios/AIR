@@ -5139,6 +5139,7 @@ static bool requires_sysv_short_quad(CirType t){
 
 #include "cir_specialize.inc"
 #include "cir_inline.inc"
+#include "cir_scrub_unreachable.inc"
 
 static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_source_file_asm,bool **touched_out){
   verify_cir_for_air(m,options);
@@ -5196,6 +5197,15 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
       air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_SNAPSHOT),
       options->large_dispatch_slots==2&&options->indirect_mem2reg&&
         air_features_test(sroa,AIR_OPT_FEATURE_WIDE_FLOW),options->sroa_ssa_copy_out);
+  }
+  if(changed&&touched&&options->target==CIR_TARGET_X86_64&&!m->lto&&!m->file_asm.len&&
+     !options->debug_input&&!options->async_unwind&&!options->pgo_gen_path&&!options->pgo_use_path){
+    const char *q=getenv("AIR_C23_EXPERIMENT_SCRUB_UNREACHABLE");
+    if(q&&!strcmp(q,"1")){
+      unsigned blocks=0;
+      for(size_t k=0;k<m->len;k++)if(touched[k])blocks+=cir_scrub_unreachable(m->fns[k]);
+      if(getenv("AIR_C23_POST_CLEANUP_TRACE"))fprintf(stderr,"POST_SCRUB blocks=%u\n",blocks);
+    }
   }
   changed|=cir_lower_x87(m,touched);
   return changed;
