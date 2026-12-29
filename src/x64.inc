@@ -611,6 +611,16 @@ int air_compile_x64_sysv_cross(AirFunction *f, AirMachineCode *out, AirRelocs *r
  * transparently to air_codegen_x64_sysv on any unsupported form. */
 int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode *out,
                                AirRelocs *relocs, AirCompileError *error) {
+  static int tier_res_init = -1;
+  int tier_res = __atomic_load_n(&tier_res_init, __ATOMIC_ACQUIRE);
+  if (tier_res < 0) {
+    const char *tr = getenv("AIR_X64_TIER_RESIDENCY");
+    tier_res = tr ? atoi(tr) : 2;
+    __atomic_store_n(&tier_res_init, tier_res, __ATOMIC_RELEASE);
+  }
+  const uint32_t *saved_bc = f ? f->block_counts : NULL;
+  const uint16_t *saved_bp = f ? f->branch_prob : NULL;
+  if (f && tier_res > 0) { f->block_counts = NULL; f->branch_prob = NULL; }
   if (f && f->nvars && f->nb >= 2 && f->nb <= 512 && f->nvars <= 256 &&
       !f->x64_no_sse && !f->nasms && air_flow_safe(f)) {
     for (unsigned i = 0; i < f->nv; ++i)
@@ -636,13 +646,38 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
                 .is_unsigned = (vt == AIR_U64 || vt == AIR_BOOL) ? 1u : 0u};
           }
         }
-        AirCrossRequest req = {.source = srcs, .count = f->nvars, .allocate = 1};
-        int ok = x64_cross_try(f, &req, out, relocs, simd, 0);
+        int use_res = !simd && tier_res > 0;
+        AirCrossRequest req = {.source = srcs, .count = f->nvars, .allocate = 1,
+                               .native_scalar_residency = use_res,
+                               .use_loop_invariants = tier_res >= 2};
+        int ok = 0;
+        if (use_res) {
+          AirFlow g = {0};
+          X64RegionFreq rf = {0};
+          if (air_cross_prepare_flow_mode(f, &g, 0, 1)) {
+            f->block_counts = saved_bc;
+            f->branch_prob = saved_bp;
+            int rf_ok = x64_region_freq_build_mode(f, &g, &rf, 1);
+            f->block_counts = NULL;
+            f->branch_prob = NULL;
+            if (rf_ok)
+              ok = x64_cross_try_mode(f, &req, out, relocs, 0, 0, 1, &g, &rf, NULL);
+          }
+          air_flow_free(&g);
+          x64_region_freq_free(&rf);
+        } else {
+          ok = x64_cross_try(f, &req, out, relocs, simd, 0);
+        }
         if (srcs != src_stack) free(srcs);
-        if (ok) return 1;
+        if (ok) {
+          f->block_counts = saved_bc;
+          f->branch_prob = saved_bp;
+          return 1;
+        }
       }
     }
   }
+  if (f) { f->block_counts = saved_bc; f->branch_prob = saved_bp; }
   return air_codegen_x64_sysv(f, a, out, relocs, error);
 }
 #endif
