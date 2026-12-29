@@ -37,3 +37,17 @@ seven wins on both. Retire the build switch, selector, and specialized
 matcher rather than duplicate address-mode planning. Keep the low-level
 encoder, graph allocation, label masking and every mutable-dispatch and
 side-effect test. Do not repurpose the retired selector bit or spill marker.
+
+## Final stock-policy gate
+
+Rebased the five retirements onto official main
+`fc9bbe74fe6043bf3ca077a3db9b9307957c6dcd`. With the shared
+integer-effect predicate retained, a fresh Release build and thirteen
+focused CTests pass, including placement, frame XOR, narrow loads,
+private-byte dispatch, computed goto, graph allocation, selector
+tiers and scoped scratch. The same 85 pinned TUs under O2, O3 and
+O3-aggressive produce **255/255 byte-identical object files** versus
+the freshly built unmodified main compiler. No change to stock codegen
+was observed in this corpus. The optional backward-layout experiment
+remains available: LZ4 O3 improved 2.99% in cycles, but SQLite index
+regressed 2.1%; evidence is mixed, so do not promote it.
