@@ -178,3 +178,42 @@ runtime effect. No separate copy or phi affinity change was made.
   used O0 for build time. The compiler hashes stayed unchanged.
 * The run used one Linux x86-64 host. It did not cover a full self-host
   bootstrap, JDK tests or integration with the later remote revision.
+
+## Combined integration verification
+
+The scalar floating-point change and shared-SSA loop forwarding were
+independently replayed on official main
+`fc9bbe74fe6043bf3ca077a3db9b9307957c6dcd` (tested source tree
+`d3d2529556534ad4328b3164d328317395874e5f`). A full Release build with
+standalone assertion-enabled test harnesses passed 569 non-JDK CTests;
+three skipped, and two (descriptor unknown feature bit and counted
+vectorizer assertion) also abort on the exact unmodified main.
+The strict native bootstrap linked all 56 TUs at each of stages 1–3,
+with 59/59 stage-2/stage-3 digests identical and the nine native
+smoke/driver/preprocessor checks passing. All eleven pinned upstream
+project gates, including TinyCC's upstream make test, and 264/264
+ABI differential checks passed. Both O3 and O3-aggressive matched GCC
+for all eleven core benchmark workloads on both baseline and candidate.
+
+Fresh CPU12 runtime pairs on the Ryzen 7 7745HX used identical GCC-built
+minimp3 harness objects, GCC-matched output and randomized independent
+A/A controls; seven paired measurements per layout. Internal elapsed
+time improved 5.65% (A/A -0.02%) at ordinary O3, and 5.86% (A/A +0.006%)
+with 32-byte function alignment, winning 7/7 rounds in both layouts.
+This is a workload result, not a general compile-time or whole-suite
+speed claim.
+
+The tracked loop-forward harness at O3-aggressive used pinned zlib
+`51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf` and GCC checksum oracles.
+Median paired elapsed deltas versus baseline:
+
+| Workload | A/A | Combined | Wins |
+| --- | ---: | ---: | ---: |
+| 19-symbol construct | -0.11% | -11.54% | 7/7 |
+| 288-symbol construct | +0.04% | -0.62% | 7/7 |
+| 48-byte payload decode | -0.41% | -1.96% | 7/7 |
+| 4096-byte payload decode | -0.22% | -0.14% | 5/7 |
+
+The final decode result is effectively flat. The low-risk retained
+forwarding optimization has narrow benefits; loop-cache was rejected
+because of SQLite regressions. No broad runtime improvement is inferred.
