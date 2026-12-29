@@ -5969,13 +5969,16 @@ static inline int x64_has_seg_move_at(const AirFunction *f,
  * sole consumer in the same home: last[] alone cannot exclude an earlier
  * full-width use. Keep the allocator's definitions and reads intact. */
 static inline int x64_adjacent_zext32(const AirFunction *f, const AirAllocation *a,
-                                      const AirBlock *b, unsigned i) {
+                                      const X64Layout *L, const AirBlock *b, unsigned i) {
   if (i + 1 >= b->end || a->last[i] != i + 2 || a->reg[i] < 0 ||
       a->reg[i] != a->reg[i + 1] || !a->last[i + 1]) return 0;
   const AirValue *z = f->v + i + 1;
-  return z->op == AIR_ZEXT && z->a == i && z->aux == 4 &&
-         air_int_width(z->type) == 64 && air_int_width(f->v[i].type) == 64 &&
-         !x64_has_seg_move_at(f, a, i + 1);
+  if (z->op != AIR_ZEXT || z->a != i || z->aux != 4 ||
+      air_int_width(z->type) != 64 || air_int_width(f->v[i].type) != 64 ||
+      x64_has_seg_move_at(f, a, i + 1)) return 0;
+  /* The selected SSA object can also feed an edge or another view. */
+  const X64RaBinding *ra = L->holes ? L->holes->residency : NULL;
+  return !ra || (ra->sole_local_read && ra->sole_local_read(ra->ctx, i, i + 1));
 }
 
 static inline int x64_is_zero_emit_node(const AirFunction *f,
@@ -7369,7 +7372,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         /* ADD/SUB and bitwise operations commute with low-word truncation.
          * Decide only after memory and planned address forms have declined.
          * Never publish dword flags as a test of the original qword. */
-        if (combine_zext32 && v->op != AIR_MUL && x64_adjacent_zext32(f, a, b, i)) {
+        if (combine_zext32 && v->op != AIR_MUL && x64_adjacent_zext32(f, a, L, b, i)) {
           wide = 0;
           zext32_at = i + 1;
         }
@@ -7494,7 +7497,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
            * can also bring high bits into the low word. */
           unsigned count = (unsigned)f->v[v->b].imm & 63u;
           int narrow = combine_zext32 && v->op == AIR_SHL && count && count < 32 &&
-                       x64_adjacent_zext32(f, a, b, i);
+                       x64_adjacent_zext32(f, a, L, b, i);
           if (narrow) zext32_at = i + 1;
           x64_shift_imm_width(s, ext, dst, (uint8_t)count, !narrow);
         } else {
