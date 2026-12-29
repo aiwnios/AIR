@@ -3173,17 +3173,48 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     memset(var_init, 0, tracked_vars);
     memset(var_seen_get, 0, tracked_vars);
     memset(var_seen_set, 0, tracked_vars);
-    for (unsigned i = f->block[0].start; i < f->block[0].end; i++) {
-      const AirValue *v = &f->v[i];
-      if (v->op == AIR_VGET) var_seen_get[v->imm] = 1;
-      else if (v->op == AIR_VSET && !var_seen_get[v->imm])
-        var_init[v->imm] = 1;
+    /* Walk the dominating entry spine (block 0 plus any unique continuation
+     * after immediate-exit early-return guards) so locals initialized after
+     * null/bounds checks still prove definite extension across the function. */
+    unsigned spine = 0, spine_steps = 0;
+    uint64_t spine_seen = 0;
+    while (spine < f->nb && spine_steps++ < 32) {
+      if (spine < 64) {
+        if (spine_seen & (UINT64_C(1) << spine)) break;
+        spine_seen |= UINT64_C(1) << spine;
+      }
+      const AirBlock *sb = &f->block[spine];
+      for (unsigned i = sb->start; i < sb->end; i++) {
+        const AirValue *v = &f->v[i];
+        if (v->op == AIR_VGET) var_seen_get[v->imm] = 1;
+        else if (v->op == AIR_VSET && !var_seen_get[v->imm])
+          var_init[v->imm] = 1;
+      }
+      if (f->nasms) break;
+      if (sb->exit == AIR_JMP && sb->target < f->nb) {
+        spine = sb->target;
+      } else if (sb->exit == AIR_JNZ && sb->target < f->nb && spine + 1u < f->nb) {
+        unsigned a_blk = sb->target, b_blk = spine + 1u;
+        int a_ret = f->block[a_blk].exit == AIR_RET || f->block[a_blk].exit == AIR_TRAP;
+        int b_ret = f->block[b_blk].exit == AIR_RET || f->block[b_blk].exit == AIR_TRAP;
+        if (a_ret == b_ret) break;
+        unsigned exit_blk = a_ret ? a_blk : b_blk;
+        unsigned cont_blk = a_ret ? b_blk : a_blk;
+        /* Any VGET in the early-exit arm could read before initialization on that arm. */
+        for (unsigned i = f->block[exit_blk].start; i < f->block[exit_blk].end; i++)
+          if (f->v[i].op == AIR_VGET) var_seen_get[f->v[i].imm] = 1;
+        spine = cont_blk;
+      } else {
+        break;
+      }
     }
     for (unsigned i = 0; i < f->nv; i++) {
       const AirValue *v = &f->v[i];
       if (v->op != AIR_VSET || !var_init[v->imm]) continue;
       unsigned slot = (unsigned)v->imm;
       if (var_seen_set[slot] && !var_ext_mask[slot]) continue;
+      /* Self-copy VSET(slot, VGET(slot)) preserves slot's extension invariant. */
+      if (f->v[v->a].op == AIR_VGET && f->v[v->a].imm == slot) continue;
       uint8_t mask = (air_int_width(f->v[v->a].type) == 64 &&
                       air_int_width(f->vars[slot].type) == 64)
                          ? air_kb_ext_mask(air_kb_value(f, v->a, NULL, 0, 3))
