@@ -45,10 +45,14 @@ int main(void) {
 """
 
 
-def check(root, cc, host, name, source, expect=False, flags=()):
+def check(root, cc, host, name, source, expect=False, flags=(), policy="1"):
     src = root / "case.c"
     src.write_text(source)
     env = dict(os.environ, AIR_OUTPUT_INLINE_TRACE="1")
+    if policy is not None:
+        env["AIR_C23_OUTPUT_INLINE"] = policy
+    else:
+        env.pop("AIR_C23_OUTPUT_INLINE", None)
     cmd = [cc, "-O2", "-std=gnu11", *flags, "-c", src, "-o", root / "air.o"]
     result = sp.run(cmd, check=True, env=env, capture_output=True, text=True)
     hit = "AIR_OUTPUT_INLINE sum -> classify " in result.stderr
@@ -74,7 +78,9 @@ def main():
 
         case("local", expect=True)
         case("same signedness", SOURCE.replace("long v;", "U v;"), True)
-        case("O3", expect=True, flags=("-O3",))
+        check(root, cc, host, "O3 default", SOURCE, True, ("-O3",), None)
+        check(root, cc, host, "O3 explicit veto", SOURCE, False, ("-O3",), "0")
+        check(root, cc, host, "O2 default", SOURCE, False, (), None)
         # The input may alias the output. Read before the store on every arm.
         alias = SOURCE.replace("const unsigned *p, U *out", "const U *p, U *out")
         alias = alias.replace("long v;", "U v = p[i];").replace("classify(p+i,", "classify(&v,")
@@ -96,7 +102,7 @@ def main():
         src = root / "many.c"
         src.write_text(many)
         result = sp.run([cc, "-O2", "-std=gnu11", "-c", src, "-o", root / "many.o"],
-                        check=True, env=dict(os.environ, AIR_OUTPUT_INLINE_TRACE="1"),
+                        check=True, env=dict(os.environ, AIR_OUTPUT_INLINE_TRACE="1", AIR_C23_OUTPUT_INLINE="1"),
                         capture_output=True, text=True)
         assert result.stderr.count(" -> classify ") == 2, result.stderr
         print("TU budget ok")

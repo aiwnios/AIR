@@ -557,7 +557,7 @@ static bool cir_spec_call_matches_fn(const CirInst *i, const CirFn *callee) {
 }
 
 #ifndef AIR_EXPERIMENTAL_C_OUTPUT_INLINE
-#define AIR_EXPERIMENTAL_C_OUTPUT_INLINE 0
+#define AIR_EXPERIMENTAL_C_OUTPUT_INLINE 1
 #endif
 #if AIR_EXPERIMENTAL_C_OUTPUT_INLINE
 static bool cir_output_inline(CirModule *, const CirSpecCalls *, size_t, bool *);
@@ -866,7 +866,9 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
 #if AIR_EXPERIMENTAL_C_OUTPUT_INLINE
   /* Last consumer of the original direct-site index. A splice invalidates
    * the site pointers for its caller. Never revisit them for cloning. */
-  if (options->features_valid && !options->debug_input && !options->pgo_gen_path &&
+  const char *output_inline=getenv("AIR_C23_OUTPUT_INLINE");
+  if ((output_inline?!strcmp(output_inline,"1"):air_features_test(&options->features,AIR_OPT_FEATURE_C_OUTPUT_INLINE)) &&
+      options->features_valid && !options->debug_input && !options->pgo_gen_path &&
       !options->pgo_use_path && !m->kernel_image && !m->llvm_source_name)
     any |= cir_output_inline(m, calls, orig_len, touched);
 #endif

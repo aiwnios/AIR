@@ -1213,6 +1213,17 @@ int main(int argc,char **argv) {
       cir_options.schedule!=CIR_SCHEDULE_FAST&&!cir_options.async_unwind&&!module.lto;
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_SROA_COPY_OUT,sroa_o3);
     cir_options.sroa_ssa_copy_out=sroa_o3;
+    /* Bounded follow-up cleanup uses the C producer's native O3 policy.
+       Opt-outs are checked at the consumers; library/JIT and O2 are unchanged. */
+    bool iterative_o3=sroa_o3&&native_cross_x64&&!explicit_mabi&&!kernel;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_SCRUB_UNREACHABLE,iterative_o3);
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_OUTPUT_INLINE,iterative_o3);
+    const char *ssa_fixedpoint_policy=getenv("AIR_C23_SSA_FIXEDPOINT");
+    bool iterative_ssa_eligible=sroa_eligible&&cir_options.scoped_mem2reg&&
+      cir_options.schedule!=CIR_SCHEDULE_FAST&&!cir_options.async_unwind&&
+      !module.lto&&native_cross_x64&&!explicit_mabi&&!kernel;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_FIXEDPOINT,
+      iterative_ssa_eligible&&(ssa_fixedpoint_policy?!strcmp(ssa_fixedpoint_policy,"1"):iterative_o3));
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_SROA_SNAPSHOT,
       sroa_eligible&&sroa_snapshot);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_ICACHE_TUNING,

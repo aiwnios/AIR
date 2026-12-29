@@ -2,7 +2,6 @@
  * scheduled instructions and typed SSA IDs stay in place. The existing
  * root field is a monotone union; ordinary pruning handles effect roots. */
 #pragma once
-#if defined(AIR_EXPERIMENT_SSA_FIXEDPOINT)
 static inline unsigned air_cross_fp_root(AirCross *x,unsigned id) {
   while (id && x->value[id].root!=id) {
     unsigned next=x->value[id].root;
@@ -173,4 +172,3 @@ static __attribute__((noinline)) void air_cross_fixedpoint(AirCross *x) {
 }
 #undef AIR_CROSS_FP_QUEUED
 #undef AIR_CROSS_FP_INDEX
-#endif

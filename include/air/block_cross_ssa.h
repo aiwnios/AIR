@@ -796,6 +796,9 @@ static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCr
   if (!air_cross_rename(x)) return 0;
 #if defined(AIR_EXPERIMENT_SSA_FIXEDPOINT)
   if (!simd) air_cross_fixedpoint(x);
+#else
+  if (!simd && air_function_feature_enabled(f,AIR_OPT_FEATURE_CROSS_FIXEDPOINT))
+    air_cross_fixedpoint(x);
 #endif
   return air_cross_prune(x);
 fail:
