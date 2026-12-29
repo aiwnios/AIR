@@ -1006,6 +1006,17 @@ static int x64ra_var_at(void *ctx,unsigned pos,int *r,int *spill){
   const X64RaObj *o=p->bank.obj+id;if(o->color<0&&o->slot<0)return 0;
   *r=o->color;*spill=o->slot;return 1;
 }
+/* Suppressing a producer must not erase a defining write for a phi,
+ * another local view, or a coalesced mutable home. Check the original
+ * object as well as the selected operand ledger for this particular ref. */
+static int x64ra_sole_local_read(void *ctx,unsigned ref,unsigned use){
+  const X64Ra *p=ctx;
+  unsigned id=p->map[ref];
+  return id && id<=p->x->max_id && p->x->value[id].root==id &&
+         !p->x->value[id].home && p->which[id]==ref+1u && p->count[id]==1 &&
+         !p->edge_read[ref] && !p->bind.skip[use] &&
+         p->read_count[ref]==1 && p->read_end[ref]==use+1u;
+}
 static int x64ra_location_at(void *ctx,unsigned ref,unsigned pos,int def,int *r,int *spill){
   const X64Ra *p=ctx;unsigned id=p->map[ref];if(!id)return 0;
   const X64RaObj *o=p->bank.obj+id;if(o->color<0&&o->slot<0)return def==1?0:-1;
@@ -1437,6 +1448,7 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
     a->reg[i]=o->color;a->spill[i]=o->slot;
   }
   a->slots=a->var_slots=slots;
+  p->bind.sole_local_read=x64ra_sole_local_read;
   p->bind.ids=p->map;p->bind.var_ids=p->var;p->bind.trace=p->trace;p->bind.loc_at=x64ra_location_at;p->bind.var_at=x64ra_var_at;
   if(!x64ra_commit_bridges(p,f,L)||!x64ra_resolve(p,f,L)){if(p->trace)fprintf(stderr,"ssa-residency decline edge proof\n");return 0;}
   /* Physical parallel semantics are mandatory. Threading the surviving

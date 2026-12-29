@@ -448,6 +448,7 @@ typedef struct {
   int (*loc_at)(void *,unsigned,unsigned,int,int *,int *);
   int (*var_at)(void *,unsigned,int *,int *);
   uint8_t *skip;
+  int (*sole_local_read)(void *, unsigned, unsigned);
   const unsigned *ids,*var_ids; unsigned *bridge_head,nbridge,cbridge;X64RaBridge *bridge;int trace;
   /* Flat indexed physical programs; the index is one plus the step offset. */
   unsigned *index,*length,*in_index,*in_length;X64RaCopy *steps;unsigned used,cap;
@@ -3855,8 +3856,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
 
   if (global_alloc && a->var_slots && !has_v128_val && !L->phi_moves &&
       !classic && !L->abi.explicit_profile && !f->nasms) {
-    /* Folded FP reads may never define their allocated destination. */
-    unsigned pool = x64_recovery_pool(holes,gpr_pool,ngpr,xmm_pool,L->scalar_fp_mem ? 0 : nxmm);
+    unsigned pool = x64_recovery_pool(holes,gpr_pool,ngpr,xmm_pool,nxmm);
     x64_recover_var_reads(f,a,L,regions,pool & ~leaf_reserved);
   }
 
@@ -6302,6 +6302,10 @@ static inline int x64_scalar_mem_rhs(const AirFunction *f, const AirAllocation *
     return 0;
   unsigned other;
   if (!x64_scalar_source(f, f->v + use, i, &other)) return 0;
+  const X64RaBinding *ra = L->holes ? L->holes->residency : NULL;
+  /* A local last-use bound alone does not describe selected SSA reads.
+   * In particular, a definition can also supply a remote edge. */
+  if (ra && (!ra->sole_local_read || !ra->sole_local_read(ra->ctx, i, use))) return 0;
   for (unsigned j = i + 1; j <= use; ++j) {
     if (x64_has_seg_move_at(f, a, j)) return 0;
     const AirValue *v = f->v + j;
@@ -6318,22 +6322,30 @@ static inline int x64_scalar_mem_rhs(const AirFunction *f, const AirAllocation *
   }
   if (m->op == AIR_VGET) {
     int vr = -1, vs = -1;
-    if (m->imm >= f->nvars || f->vars[m->imm].type != m->type) return 0;
+    if (m->aux || m->imm >= f->nvars || f->vars[m->imm].type != m->type) return 0;
     x64_var_home(a, L, i, m->imm, &vr, &vs);
-    if (vr >= 0 || (unsigned)vs >= a->var_slots) return 0;
+    if (vr >= 0 || (unsigned)vs >= a->var_slots || (L->reload_from && L->reload_from[i])) return 0;
     mo->base_reg = 5; /* rbp */
     mo->index_reg = -1;
     mo->scale = 0;
     mo->disp = x64_var_disp(L, vs);
     return 1;
   }
-  /* Exact aux excludes volatile, unknown modes and mismatched widths.
-   * Keep the other operand resident unless it is a pure immediate. */
+  /* SSA address operands may die at the load. Capture their physical
+   * registers there, before the view expires. The walk above proves
+   * no GPR writes through the consumer's input boundary. A private XMM
+   * reload only reads rbp, but literal materialization can write tmp0. */
   if (m->op != AIR_LOAD || m->aux != (32 | (m->type == AIR_F32 ? 4 : 8)) ||
       x64_promoted_frame_reg(f, L, m->a) >= 0 ||
-      !x64_fold_load_address(f, a, L, i, use, mo)) return 0;
-  return other == UINT_MAX || x64_optional_reg(L, a, other, use) >= 0 ||
-         (f->v[other].op == AIR_IMM && mo->base_reg != L->tmp0 && mo->index_reg != (int)L->tmp0);
+      !x64_fold_load_address(f, a, L, i, ra ? i : use, mo)) return 0;
+  if (other == UINT_MAX || x64_optional_reg(L, a, other, use) >= 0) return 1;
+  if (f->v[other].op == AIR_IMM)
+    return mo->base_reg != L->tmp0 && mo->index_reg != (int)L->tmp0;
+  int reg = -1, spill = -1;
+  if (ra) {
+    if (ra->loc_at(ra->ctx, other, use, 2, &reg, &spill) <= 0) return 0;
+  } else air_home_at(a, other, use, &reg, &spill);
+  return reg < 0 && (unsigned)spill < a->slots;
 }
 
 /* Read the actual home after segment moves. Only the low scalar in a

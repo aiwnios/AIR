@@ -137,13 +137,13 @@ with tempfile.TemporaryDirectory() as td:
                                 "--disassemble="+name, obj], text=True)
 
     for flag in ("-O0", "-O1", "-O2", "-g", "-fasynchronous-unwind-tables",
-                 "-mabi=sysv", "--no-air-global-regalloc"):
+                 "-mabi=sysv", "--air-schedule=fast", "--no-air-global-regalloc"):
         assert build(flag, enable) == build(flag, disable), flag
     # The MS ABI adapter accepts integer/pointer parameters and results.
     c.write_text("int ms(double *d, const double *x, const double *y) { *d = *x - *y; return 0; }")
     assert build("-mabi=ms", enable) == build("-mabi=ms", disable)
     c.write_text(source)
-    assert build() == build(enable, disable)
+    assert build() == build(disable, enable)
     assert build("-O3-aggressive") == build("-O3-aggressive", enable)
     assert build("-O3-aggressive", disable) != build("-O3-aggressive")
     for arch in ("-march=x86-64", "-mavx"):
@@ -164,3 +164,64 @@ with tempfile.TemporaryDirectory() as td:
             assert "vmovapd" not in asm("retain"), asm("retain")
         if execute:
             assert run() == expected, arch
+
+    # Force native SSA selection with two entries into a large cyclic CFG.
+    # Each SIB index dies at the load. Keeping it live until SUBSD would
+    # miss the fold. Use real stores, a mutating call and ordered reads in
+    # a separate negative control compiled through the same driver.
+    walk = []
+    for name in ("walk", "shared"):
+        # In shared the same load also supplies the successor's exit.
+        result = "d+t" if name == "shared" else "d"
+        walk.append(f"""double {name}(unsigned x,unsigned fuel,double d,const double *p){{
+            double t=0; if(x&1)goto B36;""")
+        for i in range(72):
+            walk.append(f"""B{i}: if(!fuel--) return {result};
+                t=p[(x>>3)&15]; d-=t; x=x*33u+{i};
+                if(x&2)goto B{(i*7+5)%72}; goto B{(i+1)%72};""")
+        walk.append("}")
+    walk.append("""
+extern void change(double *);
+double barrier(double *p, double d) {
+    double a=*p; *p=d; d-=a;
+    double b=*p; change(p); d-=b;
+    volatile double *v=p;
+    return d-*v;
+}
+double atom(_Atomic double *p,double d) { return d-*p; }
+""")
+    c.write_text("\n".join(walk))
+    h.write_text(r"""
+#include <stdio.h>
+#include <xmmintrin.h>
+extern double walk(unsigned,unsigned,double,const double *);
+extern double shared(unsigned,unsigned,double,const double *);
+extern double barrier(double *,double);
+extern double atom(_Atomic double *,double);
+void change(double *p) { *p = 0.125; }
+int main(void) {
+    double p[16];
+    for(int i=0;i<16;i++) p[i]=(i-7)/13.0;
+    for(unsigned m=0;m<4;m++) for(unsigned x=0;x<256;x++) {
+        double v=p[x%16];
+        _Atomic double a=v;
+        _mm_setcsr(0x1f80|(m<<13));
+        double r=walk(x,x%163,v,p);
+        unsigned flags=_mm_getcsr()&63;
+        double s=shared(x,x%163,v,p);
+        double b=barrier(&v,r), t=atom(&a,b);
+        printf("%a %u %a %a %a %a\n",r,flags,v,b,t,s);
+    }
+}
+""")
+    sp.run([host, "-O2", "-frounding-math", "-ffp-contract=off", "-c", c, "-o", obj], check=True)
+    oracle = run()
+    for arch in ("-march=x86-64", "-mavx"):
+        result = sp.run([cc, "-O3-aggressive", arch, "-c", c, "-o", obj],
+                        env=dict(env, AIR_RA_TRACE="1"), capture_output=True, check=True)
+        assert result.stderr.count(b"ssa-residency applied") == 2, result.stderr
+        assert len(re.findall(r"\bv?subsd\s+\([^)]*,8\)", asm("walk"))) == 72
+        for name in ("atom", "shared"):
+            assert not re.search(r"\bv?subsd\s+\(", asm(name)), name
+        if arch != "-mavx" or " avx " in Path("/proc/cpuinfo").read_text():
+            assert run() == oracle, arch

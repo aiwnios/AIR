@@ -483,6 +483,12 @@ static void x64_recover_var_reads(const AirFunction *f, const AirAllocation *a,
           break;
         }
         if (r >= 0 && (pool & (1u << (bank+r)))) {
+          /* An FP VGET may disappear into its consumer. Only cache a
+           * guaranteed definition (VSET or an existing recovered copy). */
+          if (bank && L->scalar_fp_mem && !(L->reload_from && L->reload_from[i])) {
+            valid &= ~(1u << (bank+r));
+            continue;
+          }
           valid |= 1u << (bank+r);
           owner[bank+r] = (unsigned)v->imm;
         }

@@ -1534,7 +1534,7 @@ static void help(void) {
          "  --[no-]air-c-large-dispatch              Keep hot private dispatch state and packed instruction words in registers (-O3)\n"
          "  --[no-]air-c-dispatch-homes              Promote hot private switch locals across calls (opt-in)\n"
          "  --[no-]air-var-home-reuse                Reuse disjoint integer variable homes (opt-in)\n"
-         "  --[no-]air-x64-scalar-fp-mem           Fold scalar FP memory operands (opt-in at -O3, aggressive default)\n"
+         "  --[no-]air-x64-scalar-fp-mem           Fold scalar FP memory operands (default at -O3 and -O3-aggressive)\n"
          "  --[no-]air-tail-framed-locals       Promote proven private tail-handler locals with forced frame pointer (-O3)\n"
          "  --[no-]air-tail-handler-homes       Prove scalar homes in optimized debug tail handlers (-O3)\n"
          "  --[no-]air-tail-word-forward        Forward unsigned byte slices of private words in tail handlers (-O3)\n"
