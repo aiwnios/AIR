@@ -37,7 +37,7 @@ Direct linked allocator interception in the candidate compiler measured 286 work
 ## Why generated AIR code changes much more
 
 Exact disassembly of actual project objects:
-- `x64i_edge_sort_impl`: 755 `sub reg,0` instructions disappear; native instructions 32,342→31,697, static stack-memory references 2,336→2,310. Reported code bytes 115,477→113,038. 
+- `x64i_edge_sort_impl`: 755 `sub reg,0` instructions disappear; native instructions 32,342→31,697, static stack-memory references 2,336→2,310. Reported code bytes 115,477→113,038.
 - `x64g_spill_sort_impl`: also 755 subtract-zero disappear; instructions 32,413→31,773, stack-memory references 2,307→2,283, reported bytes 115,492→113,065.
 - Parser `case_conversion`: all 1,446 subtract-zero instructions disappear, instructions 56,484→55,135. Code bytes 194,507→188,485.
 
@@ -82,3 +82,45 @@ A/A relative difference −0.0069%, C/B +0.0013%. The compact implementation sav
 Joint compatibility: exact code/test patch applied cleanly to official `8f73e553a816b3966721350a0dd41da68172988f` (the independent production SSA renamer scratch cleanup). Direct header-level GCC ASan+UBSan build exercised both changes together: all 960 loop comparisons, legality and effect-root checks, plus 4096-ID queue stress passed. The library used for unrelated interpreter/layout helpers is the already verified stock build; this is a focused joint gate, not a jointly rebuilt native AIRcc or whole test suite. `joint-focused-san.log` records it. No push.
 
 Compact C strict self-host completed successfully on the same frozen base, explicitly retaining the compact define at stages 1–3. Each generation verified 56/56 TUs and passed native smoke/driver/preprocessor; all 59 stage2/3 digests were identical. `selfhost-C/report.json` contains that independent gate. Host was heavily occupied throughout; elapsed time is not a performance measurement. The joint local staging commit `f9828c355d0372e210885912ad78842f1c761c39` applies the exact compact code/test delta atop signed scratch-only main. Keep the worklist opt-in; no promotion to an unmeasured optimization tier.
+
+## Quiet-host O2 admission follow-up (Dec 30)
+
+User closed PoE2 to permit proper timing. Exact frozen A and compact C compiler hashes matched the earlier receipts. Under the shared CPU12 lock and idle SMT13 policy, no new compiler builds, five shuffled complete A/A/C rounds ×160 TUs produced **2,400/2,400 objects matching their prior stock/candidate hashes**. Whole-corpus paired median CPU +0.297% (range −0.139…+0.383%, four of five slower), A/A median absolute difference 0.163%; wall +0.292% (A/A 0.338%). Median A/AA/C CPU 11.9076/11.8672/11.9178 sec; the paired result rather than ratio of separate medians is the reported delta. AIR corpus +0.336% CPU, Git +0.406%, CPython −0.054%, SQLite +0.405%; short unchanged-Lua/zlib/xxHash sets have control noise comparable to candidate differences. CPU13 stayed below 0.34% busy in each compile round. The earlier retired compiler instruction increase (~0.28%) thus corresponds to a small real compile cost, not a large slowdown.
+
+Runtime matrix: five randomized replicates, all 24 sort size/pattern combinations with four aligned PCs for the four previously instruction-benefiting patterns and rotated PCs for controls; standard SQLite/Lua/zlib/xxHash oracles; additional JSONB conversion with matched jsonTranslateBlobToText entry PCs; mixed-build Git diff and pack; CPython repeated codegen compilation. **720/720 runtime rows completed with exact group output keys**; CPU13 0.32% busy aggregate. Git mixed build replaces all 40 corpus objects in a pre-existing compatible common build and recompiles the real shared gettext.c once due prior archive/corpus config mismatch; CPython mixed build replaces only affected Python/codegen.o in a common pre-existing build (posixmodule configuration differs, so it is excluded). These are not whole-program GCC-vs-AIR comparisons. Lua/zlib/xxHash and sort B binaries reused only after proving candidate C object parity.
+
+| Workload | Paired median CPU delta | Median abs A/A | Wins |
+|---|---:|---:|---:|
+| SQLite scan | −1.23% | 2.98% | 5/5 |
+| SQLite index | −1.97% | 1.39% | 4/5 |
+| SQLite JSONB conversion (20 pairs) | −0.60% | 0.30% | 11/20 |
+| Git diff (mixed) | +1.67% | 4.06% | 2/5 |
+| Git pack (mixed) | **+3.79%** | **0.25%** | **0/5** |
+| CPython codegen (mixed) | +0.07% | 1.06% | 2/5 |
+| Sort 63 organ-pipe | −0.08% | 0.26% | 10/20 |
+| Sort 63 sawtooth | −0.40% | 0.67% | 11/20 |
+| Sort 4096 organ-pipe | +0.10% | 1.02% | 10/20 |
+| Sort 4096 sawtooth | −0.15% | 1.15% | 12/20 |
+
+Sort controls and byte-identical libraries show runtime variation of the same order. No robust dynamic throughput gain in the four sort paths despite earlier retired-instruction reductions. JSONB conversion is layout-sensitive even with changed function entry matched: CPU +1.129%, −1.282%, −1.417%, +3.054% at entry offsets 0/16/32/48 modulo256 (5 pairs each). Matching one entry does not guarantee all hot PCs.
+
+### Isolating the Git pack slowdown
+
+The robust fixed-layout Git pack regression had equal output; the only changed function in `builtin/pack-objects.o` is `find_deltas`, one SSA merge and 6 code bytes fewer (one ADD, MOV and XOR fewer in static disassembly). `try_delta`, `ll_find_deltas` and `prepare_pack` code-byte and spill-slot counts are unchanged. Re-link P, which replaces only pack-objects.o with C's object in the all-A hybrid. Re-link A/P/C with matched `try_delta` and `find_deltas` entry PCs modulo256. At each offset, 5 paired A/A/P/C groups with matching pack bytes; CPU13 0.42% busy. A/A median abs 0.12–0.32%.
+
+| Matched entry offset | P CPU | Full C CPU | P user cycles | Full C user cycles |
+|---|---:|---:|---:|---:|
+| 0 | −0.42% | −3.54% | −0.34% | −3.95% |
+| 16 | +3.59% | −0.90% | +3.88% | −1.54% |
+| 32 | +1.70% | +4.89% | +0.97% | +5.62% |
+| 48 | −4.55% | +0.29% | −5.04% | +0.19% |
+
+Unmultiplexed `perf stat instructions:u,branches:u,cycles:u` 100% counter running (one independent A/A/P/C count per offset); retired instructions and branches agree to about 0.001%. `ll_find_deltas` moves by 16 bytes in P/C even with `try_delta` and `find_deltas` matched, and `create_delta` moves by 16 or 48. Cycles flip with layout despite the same dynamic work. This is a genuine regression in the original linked arrangement, **not evidence of slower generated arithmetic or more dynamic instructions**. An application-name veto would hide the symptom, not cure the generic layout issue; a blanket single-merge rejection is unsupported and could lose hot meaningful identities. No new backend modification or expensive rebuild was justified on these results.
+
+**O2 admission disposition:** retain the compact rewrite opt-in. The code-size and dynamic-instruction gains are genuine, but measured runtime benefit is not robust and one concrete arrangement suffers a repeatable slowdown. O3/AOT may have a different budget or layout tradeoff, but must be measured independently rather than enabled sight unseen. Timing lock released to other lanes after isolation. No push. Evidence: `quiet-compile.jsonl`, `quiet-runtime.jsonl`, `quiet-git-isolate.jsonl`, `quiet-summary.jsonl`, `quiet-runtime-prep.log`, `timing-admission.jsonl`, harness scripts and exact compiler hashes under the original receipt directory.
+
+## High-yield minimum-seed O2 trial (unbuilt follow-up)
+
+A generic gate is preferable to app-name exclusions. The earlier C traces give a useful *upper-bound projection*, not an actual gate census: 282 unique observed hit functions, 286 invocation traces. Restricting observed final merge counts ≥2/4/8 gives 168/84/42 potentially retained functions, 22,140/21,930/21,711 of 22,256 merges, and −79,051/−78,445/−77,507 of −79,337 native code bytes when summing those original functions. Threshold 8 excludes the sparse hits in Git (31), SQLite (19), CPython (9), and both AIR growth controls `air_compile_copy` (2 merges) and `s390x_mem_reg` (3). It potentially retains 97.55% of observed merges and 97.69% of static byte reduction, concentrated in 42 AIR functions including generated sorts and case conversion. Final merge counts are **not a count of immediately provable seeds**, and actual admitted outputs may differ; even this projection is not a counterfactual code-size result.
+
+Separate local branch `research/ssa-fixedpoint-high-yield-9e2d` implements `-DAIR_EXPERIMENT_SSA_FP_MIN_SEEDS=8` with the existing experimental fixedpoint define. The same candidate count pass saturates actual immediately provable seed count at 8 and does not allocate on rejection. Raised-minimum admission queries are read-only, before any root union or path compression; the old min1 mode is preserved. No new graph walk or app heuristics. The admission trace explicitly names seed count saturated at the requested bound, threshold, roots/candidates and function; this must drive an exact 160-TU measurement. A focused threshold-8 test target checks 7-vs-8 actual seeds, rejected graph byte equality (including a synthetic chained root), high-hit queue stress, low-hit loop/effect preservation and normal native interpreter equivalence. Patch and test prepared while other lanes hold timing priority; deliberately not built/tested yet. Do not claim admission or default compatibility until actual seed census, native correctness and runtime gates pass.
