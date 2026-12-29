@@ -167,14 +167,12 @@ static Binding *new_binding(Context *ctx) {
   }
   return &ctx->binding_blocks->nodes[ctx->binding_used++];
 }
-static Binding *bind(Context *ctx,Bindings *table,const char *name) {
-  uint32_t h=fe_name_hash(name);
-  Binding *b=find_hashed(table,name,h);
-  if(b)return b;
+/* The caller already checked this namespace with the same spelling hash. */
+static Binding *insert_binding(Context *ctx,Bindings *table,const char *name,uint32_t h) {
   if(!table->ordered&&table->count==SMALL_BINDINGS)promote_bindings(table);
   if(table->expanded ? (table->count*10>=table->capacity*6) : (table->count>=BUCKETS*2))grow_bindings(table);
   unsigned i=h&(BUCKETS-1);
-  b=new_binding(ctx);b->name=name;b->hash=h;
+  Binding *b=new_binding(ctx);b->name=name;b->hash=h;
   if(table->ordered){
     b->next=table->ordered[i];table->ordered[i]=b;
   }else{
@@ -198,6 +196,11 @@ static Scope *root(Parser *p) {
   Scope *s=p->scope;
   while (s->parent) s=s->parent;
   return s;
+}
+static Binding *bind(Context *ctx,Bindings *table,const char *name) {
+  uint32_t h=fe_name_hash(name);
+  Binding *b=find_hashed(table,name,h);
+  return b?b:insert_binding(ctx,table,name,h);
 }
 void p_enter(Parser *p) {
   Context *ctx=p->scope?p->scope->ctx:fe_alloc(sizeof(Context));
@@ -321,27 +324,28 @@ Var *p_lookup_view_hashed(Parser *p,const char *name,uint32_t h,Type **view) {
 Var *p_lookup_view(Parser *p,const char *name,Type **view) {
   return p_lookup_view_hashed(p,name,fe_name_hash(name),view);
 }
-void p_bind(Parser *p,Var *v) {
+static Binding *bind_var(Parser *p,Var *v) {
   if (!v->name) fe_error(v->loc,"declaration requires a name");
-  Binding *old=find(&p->scope->names,v->name);
-  if (old && old->var!=v) fe_error(v->loc,"redeclaration of '%s' in the same scope",v->name);
   Binding *b=bind(p->scope->ctx,&p->scope->names,v->name);
+  if (b->var && b->var!=v) fe_error(v->loc,"redeclaration of '%s' in the same scope",v->name);
   b->var=v;
   if (v->kind==V_TYPEDEF) {
     unsigned word=bloom32_word(b->hash, TYPEDEF_FILTER_WORDS - 1);
     p->scope->ctx->typedef_filter[word] |= bloom32_mask(b->hash);
   }
+  return b;
 }
+void p_bind(Parser *p,Var *v) { bind_var(p,v); }
 void p_bind_enumerator(Parser *p,Var *v) {
-  Binding *old=find(&p->scope->names,v->name);
-  if(old){
+  Binding *old=bind(p->scope->ctx,&p->scope->names,v->name);
+  if(old->var){
     if(old->var->kind==V_ENUM)
       fe_semantic_error(v->loc,"redeclaration of enumerator '%s'",v->name);
     else fe_semantic_error(v->loc,"'%s' redeclared as a different kind of symbol",v->name);
     fe_note(old->var->loc,"previous declaration of '%s'",v->name);
     return;
   }
-  bind(p->scope->ctx,&p->scope->names,v->name)->var=v;
+  old->var=v;
 }
 Type *p_tag(Parser *p,const char *name) {
   uint32_t h=fe_name_hash(name);
@@ -376,12 +380,14 @@ static void append_global(Parser *p,Var *v) {
 }
 static Var *global(Parser *p,VarKind k,const char *name,Type *t,SrcLoc loc,unsigned sc) {
   Scope *file=root(p);
-  Binding *file_binding=find(&file->names,name);
-  if (file==p->scope && file_binding && file_binding->var->kind!=k)
+  uint32_t h=fe_name_hash(name);
+  Binding *file_binding=file==p->scope?find_hashed(&file->names,name,h):NULL;
+  if (file_binding && file_binding->var->kind!=k)
     fe_error(loc,"conflicting declaration of '%s'",name);
-  Binding *b=find(&p->scope->ctx->linkage,name);
+  Binding *b=find_hashed(&file->ctx->linkage,name,h);
+  Var *v;
   if (b) {
-    Var *v=b->var;
+    v=b->var;
     if(v->kind==V_GLOBAL_RSP)
       fe_error(loc,"reserved stack register '%s' cannot be redeclared as an ELF symbol",name);
     if (v->kind!=k || !fe_types_compatible(v->type,t,false)) {
@@ -406,14 +412,17 @@ static Var *global(Parser *p,VarKind k,const char *name,Type *t,SrcLoc loc,unsig
     if(k==V_FUNCTION)v->type=fe_function_effects(v->type,effects);
     if(k==V_FUNCTION && v->defined && v->type!=old_type && !(v->rare && v->rare->definition_type))
       fe_var_rare_ensure(v)->definition_type=old_type;
-    if (p->scope==file) bind(file->ctx,&file->names,name)->var=v;
-    return v;
+  } else {
+    v=variable(k,name,t,loc);
+    v->internal=!!(sc&SC_STATIC); v->external=true; v->tls=!!(sc&SC_TLS);
+    insert_binding(file->ctx,&file->ctx->linkage,name,h)->var=v;
+    append_global(p,v);
   }
-  Var *v=variable(k,name,t,loc);
-  v->internal=!!(sc&SC_STATIC); v->external=true; v->tls=!!(sc&SC_TLS);
-  bind(p->scope->ctx,&p->scope->ctx->linkage,name)->var=v;
-  if (p->scope==file) bind(file->ctx,&file->names,name)->var=v;
-  append_global(p,v); return v;
+  if (p->scope==file) {
+    if (!file_binding) file_binding=insert_binding(file->ctx,&file->names,name,h);
+    file_binding->var=v;
+  }
+  return v;
 }
 /* GNU89 treats a call to an undeclared name as if the innermost
    block had declared extern int name(). Keep that nonprototype view
@@ -427,8 +436,7 @@ Var *p_implicit_function(Parser *p,Tok name,Type **view) {
      (!p->options->warn_implicit_function&&p->options->wall))
     fe_group_warn(name.loc,p->options->implicit_function_severity,
                   "implicit declaration of function '%s' [-Wimplicit-function-declaration]",name.text);
-  p_bind(p,v);
-  bind(p->scope->ctx,&p->scope->names,name.text)->declaration_type=t;
+  bind_var(p,v)->declaration_type=t;
   *view=t;
   return v;
 }
@@ -442,8 +450,7 @@ static void bind_record_extern(Parser *p,Var *v,Type *t,SrcLoc loc) {
       view=visible;
     }else view=fe_composite_types(visible,t);
   }
-  p_bind(p,v);
-  Binding *b=find(&p->scope->names,v->name);
+  Binding *b=bind_var(p,v);
   b->declaration_type=view==v->type?NULL:view;
 }
 static Var *type_alias(Parser *p,const char *name,Type *t,SrcLoc loc) {
