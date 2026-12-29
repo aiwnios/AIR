@@ -181,6 +181,10 @@ void missing(Pair *dst, U x) {
     Pair v;
     v.a = x; if (x) v.b = x + 1; *dst = v;
 }
+void cyclic_copies(Pair *dst, U x) {
+    Pair a, b;
+    a.a=x; a.b=x+1; b=a; b.a+=3; a=b; *dst=a;
+}
 void overlap(Pair *dst, U x) {
     Pair v;
     v.a = x; v.b = x + 1; ((unsigned char *)&v)[3] = 9; *dst = v;
@@ -229,6 +233,27 @@ void atom(Atom *dst, U x) {
 FULL_COPIES = r"""
 typedef struct { U a,b,c,d; } Quad;
 typedef struct { U a; unsigned b,c; U d; } Mixed;
+typedef struct { _Alignas(8) unsigned a; unsigned b,c,d,e,f,g,h; } Eight;
+typedef struct { U a; unsigned b; unsigned short c; unsigned char d,e; } Narrow;
+__attribute__((noinline))
+void wide_out(Eight *dst, U x, U route) {
+    Eight v;
+    v.a=x; v.b=x>>1; v.c=x>>2; v.d=x>>3;
+    v.e=x>>4; v.f=x>>5; v.g=x>>6; v.h=x>>7;
+    if (route&1) v.h+=v.a;
+    *dst=v;
+    if (route&2) v.a^=v.d;
+    dst[1]=v;
+}
+__attribute__((noinline))
+void narrow_out(Narrow *dst, const Narrow *src, U route) {
+    Narrow v=*src;
+    v.a+=route; v.b^=(unsigned)route;
+    v.c+=(unsigned short)route; v.d^=(unsigned char)route; v.e+=v.d;
+    *dst=v;
+    if (route&1) v.c^=v.e;
+    dst[1]=v;
+}
 __attribute__((noinline))
 void twice(Pair *dst, U x) {
     Pair v;
@@ -267,6 +292,14 @@ int main(void) {
         Quad q[2]; copy_chain(q,q+(j&1),seed,j);
         Mixed m[2]={{seed,(unsigned)seed,(unsigned)(seed>>32),j},{0}};
         mixed_out(m,m+(j&1),m,j);
+        Eight w[2]; wide_out(w,seed,j);
+        Narrow n[2]={{seed,(unsigned)(seed>>32),(unsigned short)seed,(unsigned char)j,(unsigned char)seed},{0}};
+        narrow_out(n,n,j);
+        for (unsigned k=0;k<2;k++) {
+            printf("%u %u %u %u %u %u %u %u %lu %u %u %u %u\n",
+                w[k].a,w[k].b,w[k].c,w[k].d,w[k].e,w[k].f,w[k].g,w[k].h,
+                n[k].a,n[k].b,(unsigned)n[k].c,(unsigned)n[k].d,(unsigned)n[k].e);
+        }
         printf("%lu %lu %lu %lu %lu %lu %lu %lu %lu %u %u %lu\n",
             p[0].a,p[0].b,p[1].a,p[1].b,q[0].a,q[0].b,q[0].c,q[0].d,
             m[0].a,m[0].b,m[0].c,m[0].d);
@@ -300,14 +333,16 @@ def main(aircc, host):
         src.write_text(HEADER + POSITIVE)
         for tier in ("-O0", "-O2", "-O3"):
             ref = run(host, tier, src)
-            base = compile_obj(tier)
-            assert compile_obj(tier, ON, OFF) == base == compile_obj(tier, OFF)
+            default = compile_obj(tier)
+            base = compile_obj(tier, OFF)
+            assert compile_obj(tier, ON, OFF) == base
             names = ("snapshot", "indices", "report")
             if tier == "-O3": names += ("partial_words",)
             before = {name: accesses(name) for name in names}
             assert run(aircc, obj) == ref
             enabled = compile_obj(tier, ON)
             assert compile_obj(tier, OFF, ON) == enabled
+            assert default == (enabled if tier == "-O3" else base)
             assert run(aircc, obj) == ref
             if tier == "-O0":
                 assert base == enabled
@@ -338,11 +373,18 @@ def main(aircc, host):
         old = compile_obj("-O3", OFF)
         names = ("twice", "from_memory", "copy_chain", "mixed_out")
         before = {name: accesses(name) for name in names}
+        # Too many scalar lanes or sub-word normalization can cost more
+        # than the original packed copy; both shapes remain in memory.
+        cost_veto = {name: accesses(name) for name in ("wide_out", "narrow_out")}
         assert run(aircc, obj) == ref
         enabled = compile_obj("-O3", ON)
         assert enabled != old
+        assert compile_obj("-O3-aggressive") == compile_obj("-O3-aggressive", ON)
+        assert compile_obj("-O3", "--air-schedule=fast") == compile_obj("-O3", "--air-schedule=fast", OFF)
+        assert compile_obj("-O3") == enabled
         for name, count in before.items():
             assert accesses(name) < count, name
+        assert {name: accesses(name) for name in cost_veto} == cost_veto
         assert run(aircc, obj) == ref
 
 

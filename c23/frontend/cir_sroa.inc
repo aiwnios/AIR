@@ -139,18 +139,17 @@ static bool cir_sroa_zero_store(const CirInst *i, int64_t off, unsigned local_si
          (off % (int64_t)i->type.size) == 0;
 }
 
-/* A copy out observes every byte. Require disjoint slices covering the full
- * local (no padding or punning): either two 8-byte integer words (opt-in
- * copy_out) or a homogeneous 8/16-byte float struct (e.g. b2Vec2/b2AABB).
+/* A whole copy out observes every byte. Require disjoint slices covering
+ * the local (no padding or punning): the legacy two-word/float cases or
+ * fully covered plain integer partitions in the scoped SSA path.
  * For each slice follow only paths on which it is still undefined; a full
- * store ends that path. */
+ * store or admitted incoming copy ends that path. */
 static bool cir_sroa_copy_out_ok(const CirFn *fn, const CirSroaCand *c, int root,
                                  const int16_t *root_cand, const int64_t *ptr_off,
                                  CirId max_id, const uint8_t *chas, const uint64_t *cval,
                                  bool allow_int_pair) {
   enum { MAX_BLOCKS = 256 };
-  if (!c->nslices || c->nslices > (c->full_copies ? 8u : 4u) ||
-      fn->len > MAX_BLOCKS ||
+  if (!c->nslices || c->nslices > 4 || fn->len > MAX_BLOCKS ||
       (c->full_copies ? (c->copy_out || c->word_copies) :
        c->word_copies ? (c->copy_out || c->ncopies>1) : c->ncopies)) return false;
   unsigned covered = 0;
@@ -169,7 +168,10 @@ static bool cir_sroa_copy_out_ok(const CirFn *fn, const CirSroaCand *c, int root
     bool legacy_pair = c->full_copies == 1 && !c->ncopies && c->nslices == 2;
     for (unsigned s = 0; s < c->nslices; s++) {
       const CirSroaSlice *sl = &c->slices[s];
-      bool integer = sl->ty.kind == CIR_INT && !(sl->ty.flags & ~CIR_UNSIGNED);
+      /* More than four scalar moves or sub-word normalization can cost
+         more than the packed original copy; leave those partitions intact. */
+      bool integer = sl->ty.kind == CIR_INT && sl->size >= 4 &&
+                     !(sl->ty.flags & ~CIR_UNSIGNED);
       if (!integer && !(legacy_pair && sl->size == 8 &&
                         forwarded_type(sl->ty) && sl->ty.kind == CIR_PTR))
         return false;
