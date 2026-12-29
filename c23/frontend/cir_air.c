@@ -4663,6 +4663,18 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
          different requested target is a silent miscompile. */
       default: fe_error((SrcLoc){0},"CIR backend: no AIR target for this CIR target");air_target=AIR_TARGET_X64_SYSV;break;
     }
+    /* Do not insert an implicit layout request when the legacy I-cache
+       planner cannot admit this body. Besides saving its setup, this keeps
+       the previous source/PGO block-order path and cross-edge behavior.
+       An explicit layout request retains its historical fallback. */
+    if(options&&options->x64_icache_layout_default&&!options->air_icache_layout&&
+       (s.f.nb<2||s.f.nasms||(s.f.nswitches&&
+        (!(s.f.x64_opt_flags&AIR_X64_OPT_ICACHE_SWITCH)||
+         !(s.f.x64_opt_flags&AIR_X64_OPT_ICACHE_ELF_ENTRY)||s.f.x64_cfi||s.f.x64_debug)))){
+      s.f.x64_opt_flags&=~(uint32_t)(AIR_X64_OPT_ICACHE_LAYOUT|AIR_X64_OPT_ICACHE_ELF_ENTRY|
+        AIR_X64_OPT_ICACHE_SWITCH|AIR_X64_OPT_ICACHE_SELECTIVE16|AIR_X64_OPT_ICACHE_COLD16);
+      s.f.x64_icache_entry_align=0;
+    }
     AirCrossRequest request={0};
     AirCrossSource *sources=NULL;
     if(s.cross){

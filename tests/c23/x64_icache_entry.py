@@ -75,6 +75,24 @@ with tempfile.TemporaryDirectory() as td:
     # The native O3 default cannot affect another target.
     arm=['--target=aarch64-linux-gnu','-ffreestanding','-O3']
     assert obj_bytes(*arm)==obj_bytes(*arm,'--no-air-icache-layout')
+    # Opaque asm and explicit switches not admitted by the implicit
+    # planner must retain the old placement path, not change fallback
+    # code merely because the unrequested O3 layout declined them.
+    skip=t/'declined.c'
+    skip.write_text(r'''unsigned asm_path(unsigned x) {
+        __asm__ volatile("nop");
+        if (__builtin_expect((x & 1u) != 0, 0)) return x ^ 42u;
+        return x + ((x & 2u) ? 3u : 7u);
+    }
+    extern unsigned effect(unsigned, unsigned);
+    unsigned switched(unsigned n, unsigned x) { switch (n) {
+    ''' + '\n'.join(f'case {i}: return effect(n, x ^ {3*i+5}u);' for i in range(73)) +
+        '\n default: return x; } }\n')
+    skip_out=t/'declined.o'
+    def skip_bytes(*flags):
+        run(cc,'-O3','--air-source-heat-hints',*flags,'-c',skip,'-o',skip_out,env=env)
+        return skip_out.read_bytes()
+    assert skip_bytes()==skip_bytes('--no-air-icache-layout')
     assert obj_bytes(*active,align+'64',pad+'0')==obj_bytes(*active)
     assert obj_bytes(*active,align+'0')==obj_bytes(*active,align+'8')
     assert obj_bytes(*active,align+'17')==obj_bytes(*active,align+'32')
