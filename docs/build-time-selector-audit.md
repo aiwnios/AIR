@@ -86,3 +86,12 @@ O3-aggressive). The reference compiler was built from exact 0d8f1423 (SHA-256
 runtime speedup is implied by identical code. Full local non-JDK CTest
 had 569 passes, three skips and the same two inherited fixture failures.
 Those corrections belong to a separate test-only commit.
+
+Strict native self-host at the same code checkpoint compiled and verified
+56/56 TUs at each of stages 1, 2 and 3, with all 59 stage-2/3 digests matching
+and three smoke/driver/preprocessor checks per stage. Separate test-only
+commit `56e6764f` repairs the obsolete 16-bit descriptor mask truncation
+and explicitly carries AVX permission in the counted-vectorization tests
+while retaining the negative ISA gate and host-execution guards. The final
+non-JDK CTest rerun passed **571 tests, three intentional skips, zero failures**.
+No code-generation source changes were necessary to repair these tests.
