@@ -1,6 +1,6 @@
 # Inlining private helpers with a common output
 
-This experiment is off by default. Code and tests are in
+The original experiment was off by default. The native O3 policy now uses the guarded version after the quiet-core gate; O2 remains off unless `AIR_C23_OUTPUT_INLINE=1`. Set `AIR_C23_OUTPUT_INLINE=0` to veto the policy. Original code and tests are in
 `1020c7e19a022caccd44613357e102cd78f72d78`. On AIR `9e2d4cb1fe7ae82ef4a469ea44b5a92430f5cf02`
 one SQLite call accounted for the only admission in 160 native O2 translation
 units. The extended index workload retired 2.93% fewer instructions. Its

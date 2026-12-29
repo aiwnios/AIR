@@ -124,3 +124,23 @@ Unmultiplexed `perf stat instructions:u,branches:u,cycles:u` 100% counter runnin
 A generic gate is preferable to app-name exclusions. The earlier C traces give a useful *upper-bound projection*, not an actual gate census: 282 unique observed hit functions, 286 invocation traces. Restricting observed final merge counts ≥2/4/8 gives 168/84/42 potentially retained functions, 22,140/21,930/21,711 of 22,256 merges, and −79,051/−78,445/−77,507 of −79,337 native code bytes when summing those original functions. Threshold 8 excludes the sparse hits in Git (31), SQLite (19), CPython (9), and both AIR growth controls `air_compile_copy` (2 merges) and `s390x_mem_reg` (3). It potentially retains 97.55% of observed merges and 97.69% of static byte reduction, concentrated in 42 AIR functions including generated sorts and case conversion. Final merge counts are **not a count of immediately provable seeds**, and actual admitted outputs may differ; even this projection is not a counterfactual code-size result.
 
 Separate local branch `research/ssa-fixedpoint-high-yield-9e2d` implements `-DAIR_EXPERIMENT_SSA_FP_MIN_SEEDS=8` with the existing experimental fixedpoint define. The same candidate count pass saturates actual immediately provable seed count at 8 and does not allocate on rejection. Raised-minimum admission queries are read-only, before any root union or path compression; the old min1 mode is preserved. No new graph walk or app heuristics. The admission trace explicitly names seed count saturated at the requested bound, threshold, roots/candidates and function; this must drive an exact 160-TU measurement. A focused threshold-8 test target checks 7-vs-8 actual seeds, rejected graph byte equality (including a synthetic chained root), high-hit queue stress, low-hit loop/effect preservation and normal native interpreter equivalence. Patch and test prepared while other lanes hold timing priority; deliberately not built/tested yet. Do not claim admission or default compatibility until actual seed census, native correctness and runtime gates pass.
+
+## Dense native admission
+
+The later integrated native O2/O3 policy uses eight immediately provable
+seeds, saturates the count during the existing scan, and leaves rejected
+SSA graphs unchanged. `AIR_C23_SSA_FIXEDPOINT=0` vetoes it; `=1` explicitly
+selects the original broad experimental threshold, and the consumer's
+`AIR_NO_SSA_FIXEDPOINT` veto remains available. Default library/JIT and
+unsupported targets are unaffected.
+
+On the actual combined frozen compiler at `fe312876`, 160 native O2 TUs
+were compiled with policy on and vetoed, and 105/105 external project
+objects were byte-identical. The 42 admitted AIR functions retained 21,711
+root merges, shrinking AIR code by 77,507 bytes and reducing reported
+spill slots by nine. The broad variant retained roughly 79 KB of savings
+but changed sparse external functions. Native compiler smoke/driver/PP
+checks and 160 paired sort results against GCC matched. At O3, 49/49
+external project objects matched with only this pass vetoed; 31 admitted
+AIR functions removed 62,056 bytes and ten reported spill slots. These
+are output and correctness measurements, not new runtime speed claims.
