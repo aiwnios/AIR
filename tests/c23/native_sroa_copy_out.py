@@ -13,6 +13,7 @@ typedef unsigned long U;
 typedef struct { U a, b; } Pair;
 typedef struct { const char *p; U pos; } Error;
 typedef struct { U a[2]; } Array;
+extern void *memcpy(void *, const void *, __SIZE_TYPE__);
 """
 
 POSITIVE = r"""
@@ -91,6 +92,17 @@ void loop_versions(Pair *dst, U x, U route) {
     *dst = v;
 }
 
+/* Raw copies of exactly one initialized private word, to unaligned and
+ * different external addresses. Incoming record bytes precede the updates. */
+__attribute__((noinline))
+void partial_words(unsigned char *dst, const Pair *src, U which) {
+    Pair in = *src;
+    in.b ^= which;
+    if (which & 1) in.a += in.b;
+    memcpy(dst + 1, &in.b, 8);
+    memcpy(dst + 9, &in.a, 8);
+}
+
 static volatile U tick;
 __attribute__((noinline)) U change(U x) { return x * 71 + ++tick; }
 __attribute__((noinline)) void opaque(void) { ++tick; }
@@ -120,7 +132,12 @@ int main(void) {
         Pair n = {seed, 2 * seed}, l = {3 * seed, 4 * seed};
         nonentry(&n, seed, route);
         loop_versions(&l, seed, route);
-        printf("%lu %lu %lu %lu\n", n.a, n.b, l.a, l.b);
+        unsigned char bytes[18] = {0};
+        partial_words(bytes, &n, seed);
+        U a, b;
+        memcpy(&a, bytes + 1, 8); memcpy(&b, bytes + 9, 8);
+        printf("%lu %lu %lu %lu %lu %lu %u %u\n", n.a, n.b, l.a, l.b, a, b,
+               (unsigned)bytes[0], (unsigned)bytes[17]);
     }
 }
 """
@@ -131,6 +148,19 @@ NEGATIVE = r"""
 extern void mutate(U *);
 extern void consume(Pair);
 extern U *published;
+void words_escaping(unsigned char *dst, Pair v) {
+    mutate(&v.a);
+    memcpy(dst, &v.b, 8);
+}
+void words_intersect(unsigned char *dst, Pair v) {
+    v.a += 3;
+    memcpy(dst, (const unsigned char*)&v + 4, 8);
+}
+void words_variable(unsigned char *dst, Pair v, U n) {
+    v.a += 1;
+    memcpy(dst, (const unsigned char*)&v + (n & 7), 8);
+}
+
 void escape(Pair *dst, U x) {
     Pair v;
     v.a = x; v.b = x + 1; mutate(&v.b); *dst = v;
@@ -226,7 +256,9 @@ def main(aircc, host):
             ref = run(host, tier, src)
             base = compile_obj(tier)
             assert compile_obj(tier, ON, OFF) == base == compile_obj(tier, OFF)
-            before = {name: accesses(name) for name in ("snapshot", "indices", "report")}
+            names = ("snapshot", "indices", "report")
+            if tier == "-O3": names += ("partial_words",)
+            before = {name: accesses(name) for name in names}
             assert run(aircc, obj) == ref
             enabled = compile_obj(tier, ON)
             assert compile_obj(tier, OFF, ON) == enabled

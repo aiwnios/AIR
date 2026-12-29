@@ -57,6 +57,10 @@ Optimization policy in the public driver:
   At `-O3` the scoped planner can consume an existing scalar version for a
   proven single-store slice, including definitions outside entry. Mutable
   slices use ordinary scoped SSA; neither path widens cross-SSA admission.
+  The same O3 option can feed exact, initialized 8-byte subobject copies
+  from a private 16–32-byte plain record through those slices. It preserves
+  unaligned destinations and declines variable offsets, byte overlaps,
+  unverified definitions, escapes, and non-ordinary memory accesses.
   This requires scoped promotion on native x86-64 SysV C at `-O2` or
   `-O3` without debug, asynchronous unwind, LTO or PGO.
   `--no-air-c-sroa-copy-out` restores the default.

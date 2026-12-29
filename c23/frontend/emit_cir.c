@@ -283,6 +283,12 @@ static CV ctmp(CL *c,Type *t,SrcLoc l){
     unsigned budget=32;
     if(cplain_snapshot_type(t,&budget))loc_inst.subop|=CIR_LOCAL_PLAIN_RECORD;
   }
+  if(c->m->sroa_word_copy_out&&!c->inline_active&&!c->fn_escape_barrier&&
+     t->kind==TY_STRUCT&&
+     t->size>=16&&t->size<=32&&align>=8){
+    unsigned budget=32;
+    if(cplain_snapshot_type(t,&budget))loc_inst.subop|=CIR_LOCAL_PLAIN_WORD_RECORD;
+  }
   if(c->block>1&&!c->m->llvm_source_name)
     return cir_push_entry_local(c->f,loc_inst);
   return ci(c,loc_inst);
@@ -474,8 +480,9 @@ static void cbind(CL *c,Var *v){
      * escape without X_ADDR via array-member decay, CIR_BY_MEMORY call args,
      * sret slots, or CIR_COPY. */
     uint8_t flags=0;
-    if(v->cir_addr_taken||(v->rare&&(v->rare->capture_slot||v->rare->register_name||
-       v->rare->cleanup_fn||(v->rare->attrs&&v->rare->attrs->has_cleanup)))){
+    bool special=v->rare&&(v->rare->capture_slot||v->rare->register_name||
+       v->rare->cleanup_fn||(v->rare->attrs&&v->rare->attrs->has_cleanup));
+    if(v->cir_addr_taken||special){
       flags=CIR_LOCAL_ADDR_TAKEN;
     }else if(v->type&&(cdirect_scalar_type(v->type)||
              (v->type->kind==TY_FLOAT&&!v->type->is_volatile&&!v->type->is_atomic))){
@@ -488,6 +495,7 @@ static void cbind(CL *c,Var *v){
     for(size_t k=eb->len;k-->0;){
       if(eb->inst[k].id==ptr&&eb->inst[k].op==CIR_LOCAL){
         eb->inst[k].subop|=flags;
+        if(special)eb->inst[k].subop&=~CIR_LOCAL_PLAIN_WORD_RECORD;
         break;
       }
     }

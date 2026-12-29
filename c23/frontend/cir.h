@@ -127,6 +127,7 @@ enum {
   CIR_LOCAL_ADDR_TAKEN = 1u << 3, /* AST proved: address taken / escaped */
   CIR_LOCAL_PLAIN_RECORD = 1u << 4, /* No volatile, atomic or segmented subobjects. */
   CIR_LOCAL_SROA_COPY_OUT = 1u << 5, /* Scoped SSA may consider a non-entry scalar version. */
+  CIR_LOCAL_PLAIN_WORD_RECORD = 1u << 6, /* Candidate for exact initialized word copies. */
 };
 
 typedef struct {
@@ -321,6 +322,7 @@ typedef struct {
   bool mem_origin_census; /* d.txt P0: print declaration-level origin census */
   bool direct_scalar_locals; /* experimental shared entry-prefix read-only locals */
   bool sroa_record_snapshot; /* source-only request for record qualifier facts */
+  bool sroa_word_copy_out; /* source-only plain record facts for bounded word copies */
 } CirModule;
 
 typedef enum {
