@@ -121,7 +121,7 @@ typedef struct PlacementMark {
 } PlacementMark;
 struct RawPhase;
 typedef struct {CirId value;uint8_t shift;} DispatchWord;
-typedef struct {unsigned value;CirId root,slot,stamp;uint8_t width;} RegwordLocal;
+typedef struct {unsigned value;CirId root,slot,stamp;uint8_t width,byte_off,init_zero;} RegwordLocal;
 typedef struct FrameAsmRef {struct FrameAsmRef *next;unsigned raw_index;const char *symbol;int64_t offset;} FrameAsmRef;
 typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
@@ -1072,8 +1072,29 @@ static unsigned lower(Fn *s,const CirInst *i) {
       if(a->width)regword_write(s,a,v);else put(s,AIR_STORE,AIR_U64,get(s,i->a),v,(int)i->type.size,0);
       return 0;
     }
-    if(i->op==CIR_STORE&&a->width){regword_write(s,a,get(s,i->b));return 0;}
-    if(i->op==CIR_LOAD&&a->width)return normalize(s,regword_read(s,a),i->type);
+    if(i->op==CIR_STORE&&a->width){
+      uint8_t off=s->regword_local[i->a].byte_off;
+      unsigned sz=(unsigned)i->type.size;
+      unsigned val=get(s,i->b);
+      if(!off&&sz==a->width){
+        if(sz<8)val=put(s,AIR_ZEXT,AIR_U64,val,0,(int)sz,0);
+        regword_write(s,a,val);
+      }else{
+        unsigned cur=regword_read(s,a);
+        uint64_t fmask=sz>=8?UINT64_MAX:((UINT64_C(1)<<(sz*8u))-1u);
+        unsigned vbits=sz<8?put(s,AIR_AND,AIR_U64,val,rawimm(s,fmask),0,0):val;
+        if(off)vbits=put(s,AIR_SHL,AIR_U64,vbits,rawimm(s,(uint64_t)off*8u),0,0);
+        unsigned keep=put(s,AIR_AND,AIR_U64,cur,rawimm(s,~(fmask<<((uint64_t)off*8u))),0,0);
+        regword_write(s,a,put(s,AIR_OR,AIR_U64,keep,vbits,0,0));
+      }
+      return 0;
+    }
+    if(i->op==CIR_LOAD&&a->width){
+      uint8_t off=s->regword_local[i->a].byte_off;
+      unsigned v=regword_read(s,a);
+      if(off)v=put(s,AIR_SHR,AIR_U64,v,rawimm(s,(uint64_t)off*8u),0,0);
+      return normalize(s,v,i->type);
+    }
   }
   if(s->dispatch_raw_call){
     /* SSA carrier of a non-address-observable, one-INTEGER-eightbyte
@@ -2031,7 +2052,9 @@ static void prepare(Fn *s) {
   s->scalar_record_result=s->direct_scalar_homes&&s->scalar_abi_carriers&&dispatch_integer_aggregate(c->result);
   if(s->scalar_abi_carriers&&(s->direct_scalar_homes||s->dispatch_cfg)){
     plan_dispatch_raw_returns(s);plan_regword_locals(s);
-  }else if(s->pn_private_entry_homes&&s->scoped_mem2reg){
+  }else if((s->pn_private_entry_homes||
+            (s->promote_entry_locals&&s->target==CIR_TARGET_X86_64&&!c->ms_abi))&&
+           s->scoped_mem2reg){
     /* Preserve the handler ABI. Only private local copies may disappear. */
     plan_regword_locals(s);
   }
@@ -2454,6 +2477,11 @@ static void translate(Fn *s) {
         s->alloca_floor=f->nvars++;
         f->vars[s->alloca_floor]=(AirVar){AIR_U64,1};
         put(s,AIR_VSET,AIR_U64,rawimm(s,UINT64_MAX),0,0,s->alloca_floor);
+      }
+      if(s->regword_local){
+        for(CirId id=1;id<c->next_id;id++)
+          if(s->regword_local[id].init_zero)
+            regword_write(s,&s->regword_local[id],rawimm(s,0));
       }
     }
 #if AIR_EXPERIMENTAL_SHARED_CIR_COLUMNS
