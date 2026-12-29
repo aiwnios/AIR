@@ -65,7 +65,10 @@ cmake --build build-output --target aircc -j2
 ctest --test-dir build-output --output-on-failure -R 'air_c23_(output_inline|private_specialize|inline_constant_dispatch|native_volatile|x64_ipra)$'
 ```
 
-For the control, omit the experimental option in a separate build.
+For an O3 control, use `AIR_C23_OUTPUT_INLINE=0` with the same compiler,
+or set `-DAIR_EXPERIMENTAL_C_OUTPUT_INLINE=OFF` in a separate build.
+For the historical O2 trial below, set `AIR_C23_OUTPUT_INLINE=1` for the
+candidate; the unmodified O2 default is the control.
 Use the SQLite amalgamation with SHA-256
 `6c35bc5f7f85eac9c49928bacbb02bb694b547aabf69197e058cca245ad80e83`.
 Compile it and `tests/c23/realbuild/project_smoke/bench.c` separately with
