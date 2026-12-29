@@ -112,11 +112,14 @@ static bool sret_local(const CirFn *fn, CirId id, CirType t, bool callee) {
 /* The back end already stores both INTEGER results to a fixed frame
  * displacement. Use the final local for that home, avoiding a full-width
  * reload from two narrow stores without extending any live ranges. */
+static bool pair_result_call(const Fn *s, const CirInst *call) {
+  return s->module && s->module->pair_leaves && !s->placement && !s->src->preserve_none &&
+         call->sym && !(call->call_flags & ~CIR_CALL_PRIVATE_DIRECT) && pair_type(call->type);
+}
+
 static bool pair_result_local(const Fn *s, const CirInst *call, const CirInst *copy,
                               unsigned *budget) {
-  if (!s->module || !s->module->pair_leaves || s->placement || s->src->preserve_none ||
-      !call->sym || (call->call_flags & ~CIR_CALL_PRIVATE_DIRECT) ||
-      !pair_type(call->type) || !pair_type(copy->type) || !copy->a || copy->id || !*budget)
+  if (!pair_result_call(s, call) || !pair_type(copy->type) || !copy->a || copy->id || !*budget)
     return false;
   --*budget;
   const CirBlock *entry = s->src->blocks;

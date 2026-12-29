@@ -145,7 +145,7 @@ typedef struct {
   CirId return_local;
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
   bool has_vector_ops;
-  bool has_wide_int,has_overaligned_register_return,has_memory_return; /* necessary typed admission facts */
+  bool has_wide_int,has_overaligned_register_return,has_result_home_candidate; /* necessary typed admission facts */
   bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg,indirect_ssa;
   bool pn_private_entry_homes;
   unsigned promoted_locals,block_homes,block_reads,block_writes,sroa_immutable;
@@ -1841,9 +1841,9 @@ static void prepare(Fn *s) {
     !c->gnu_setjmp&&!c->variadic&&!c->has_alloca&&!c->noipa;
   if(large_frame)s->rematerialize_frame=true;
   unsigned label_blocks=0;
-  /* A memory-result optimization needs either the function's own hidden
-     return buffer or a memory-returning call. */
-  s->has_memory_return=bymemory(c->result);
+  /* The result-home planner handles hidden buffers and direct INTEGER pair
+     calls. Do not elide the whole-function privacy proof for either route. */
+  s->has_result_home_candidate=bymemory(c->result);
   bool indirect_dispatch=false,lowbits_may_cycle=false;
   const bool guard_lowbits=s->lowbits_operands&&
     (f->loop_vectorize||s->lowbits_guard_loops);
@@ -1898,7 +1898,9 @@ static void prepare(Fn *s) {
     if(term->op==CIR_BRANCH&&term->no!=j+2&&!invert_for_fallthrough(s,term,j+2))f->nb++;
     for(size_t k=0;k<b->len;k++){const CirInst *i=&b->inst[k];
       if(awide(i->type))s->has_wide_int=true;
-      if(i->op==CIR_CALL&&bymemory(i->type))s->has_memory_return=true;
+      if(!s->has_result_home_candidate&&i->op==CIR_CALL&&
+         (bymemory(i->type)||pair_result_call(s,i)))
+        s->has_result_home_candidate=true;
       if(i->id){
         Value *v=&s->values[i->id];
         *v=(Value){.type=i->type,.block=(unsigned)j+1};
@@ -2026,7 +2028,7 @@ static void prepare(Fn *s) {
       export_if(s,j+1,ca->ops[n].address);export_if(s,j+1,ca->ops[n].value);
     }
   }
-  if(s->has_memory_return)
+  if(s->has_result_home_candidate)
     plan_sret(s);
   if(vec_cast_src){
     for(unsigned n=1;n<c->next_id;n++){
