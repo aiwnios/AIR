@@ -15,10 +15,11 @@ sufficient) conditions for existing uncommon lowerers:
 - The alignment-sensitive register-return use walk only sets a flag on a
   result already designated an over-aligned register return. If there are no
   such results, skip that walk's work but retain every other use analysis.
-- The hidden-result storage planner requires a memory-returning function or
-  call. A function without either cannot produce any of its optimizations.
-  The actual alias/escape, calling convention, debug and control-flow checks
-  in that planner are not weakened.
+- The result-home storage planner requires a memory-returning function or
+  call, or an eligible direct SysV INTEGER pair call. The original memory-only
+  admission was extended when pair-result forwarding was integrated. The same
+  `pair_result_call` predicate is shared by admission and the planner, so neither
+  route bypasses its actual alias/escape, ABI, debug or control-flow checks.
 
 The facts do not classify unknown source values, remove loads/stores, change
 the call ABI, alter debug locations or add special cases for particular
@@ -26,6 +27,10 @@ projects. Wide stores have no SSA result ID, so the presence test is outside
 the definition-ID guard.
 
 ## Real corpus admission measurement
+
+The census and timings below concern the original memory-only baseline and
+its independently tested gate; see `c23-combined-hotpaths.md` for the final
+combined measurement including pair results and direct ELF streaming.
 
 Instrumented baseline (existing lowering decisions) linked against the same
 objects as the exact GCC-built release compiler, on CPU 12. Each of the 183
