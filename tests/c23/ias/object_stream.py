@@ -51,8 +51,12 @@ with tempfile.TemporaryDirectory() as tmp:
     (d/'extended.c').write_text('double cvt(long double x){return (double)(x+1.L);}')
     pair('extended.c',['-O2'],d)
     (d/'plain.c').write_text('int f(int a){return a+1;}')
+    # Make the header-free object-only check independent of installed sysroots.
+    empty_sysroot=d/'empty-sysroot'
+    empty_sysroot.mkdir()
     for target in ['aarch64-linux-gnu','riscv64-linux-gnu']:
-        pair('plain.c',['-O2','--target='+target],d,False)
+        pair('plain.c',['-O2','-ffreestanding','--sysroot='+str(empty_sysroot),
+                        '--target='+target],d,False)
     # -S, explicit external as, and hand-authored .s do not depend on the
     # compiler-only stream or a hidden binary directive in text.
     for mode in (0,1):
