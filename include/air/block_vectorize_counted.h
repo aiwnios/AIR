@@ -4917,18 +4917,25 @@ static void air_vp_emit_guard(AirFunction *w, const AirFunction *f,
   }
 
   /* Runtime overlap checks for pairs NOT proved disjoint by air_aa_access_disjoint().
-   * Exact asymmetric interval overlap: (W - R) < ext_R || (R - W) < ext_W. */
+   * Exact single-compare asymmetric interval overlap:
+   *   [wv, wv+ext_w) overlaps [ov, ov+ext_o) iff (uint64_t)(wv - ov + ext_w - 1) < ext_w + ext_o - 1
+   * (valid since trip >= vf*uf >= 1 guarantees ext_w >= 1, ext_o >= 1, and wrap
+   * checks above bound ext_w + ext_o well below UINT64_MAX). */
+  unsigned one_u64 = p->nrt_checks
+      ? air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1})
+      : 0;
   for (unsigned k = 0; k < p->nrt_checks; ++k) {
     unsigned wi = p->rt_checks[k].write_acc;
     unsigned oi = p->rt_checks[k].other_acc;
     unsigned wv = acc_base[wi], ov = acc_base[oi];
     unsigned ext_w = acc_ext[wi], ext_o = acc_ext[oi];
-    unsigned d1 = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = wv, .b = ov});
+    unsigned diff = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = wv, .b = ov});
+    unsigned sh = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = diff, .b = ext_w});
+    unsigned lhs = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = sh, .b = one_u64});
+    unsigned span = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = ext_w, .b = ext_o});
+    unsigned rhs = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = span, .b = one_u64});
     VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
-        .a = d1, .b = ext_o, .aux = AIR_CC_ULT}));
-    unsigned d2 = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = ov, .b = wv});
-    VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
-        .a = d2, .b = ext_w, .aux = AIR_CC_ULT}));
+        .a = lhs, .b = rhs, .aux = AIR_CC_ULT}));
   }
 #undef VP_OR_FAIL
   if (forced) fail = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1});

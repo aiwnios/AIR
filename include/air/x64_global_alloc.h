@@ -1191,7 +1191,8 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
    * Any real assembly anywhere still rejects this path. */
   unsigned char *region=NULL;
   int all_supported=0;
-  if(f->nb<=1024 && f->nv<=32768 && !f->nasms) {
+  unsigned max_all_nb = (f->heavy_opt && f->is_aot) ? 1024u : 256u;
+  if(f->nb<=max_all_nb && f->nv<=32768 && !f->nasms) {
     all_supported=1;
     for(unsigned k=0;k<f->nb;k++) if(!x64_global_block_supported(f,k)){all_supported=0;break;}
   }

@@ -5258,17 +5258,20 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
       free(lsize);
     }
     /* Fold single-writer constant locals, prune constant branches, and forward
-     * redundant heap/struct loads across unique-predecessor branch edges. */
-    for(size_t fi=0;fi<m->len;fi++){
-      CirFn *fn=m->fns[fi];
-      if(!fn||fn->noipa||fn->len<2||fn->len>1024||!fn->next_id||fn->next_id>65536)continue;
-      if(cir_spec_fold_fn(fn)){
-        changed=true;
-        if(touched&&fi<m->len)touched[fi]=true;
-      }
-      if(cir_spec_forward_dom_loads(fn)){
-        changed=true;
-        if(touched&&fi<m->len)touched[fi]=true;
+     * redundant heap/struct loads across unique-predecessor branch edges at -O3. */
+    if(options&&options->heavy){
+      bool want_dom_loads=!options->aggressive_aot;
+      for(size_t fi=0;fi<m->len;fi++){
+        CirFn *fn=m->fns[fi];
+        if(!fn||fn->noipa||fn->len<2||fn->len>1024||!fn->next_id||fn->next_id>65536)continue;
+        if(cir_spec_fold_fn(fn)){
+          changed=true;
+          if(touched&&fi<m->len)touched[fi]=true;
+        }
+        if(want_dom_loads&&cir_spec_forward_dom_loads(fn)){
+          changed=true;
+          if(touched&&fi<m->len)touched[fi]=true;
+        }
       }
     }
     changed|=cir_sroa_module(m,touched,

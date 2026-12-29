@@ -1061,7 +1061,7 @@ static bool cir_spec_switch_to_lut(CirModule *m, bool *touched) {
       CirInst term = bb->inst[bb->len - 1u];
       if (term.op != CIR_SWITCH || !term.dispatch || !term.a) continue;
       const CirSwitch *sw = term.dispatch;
-      if (sw->count < 4 || sw->count > 256) continue;
+      if (sw->count < 8 || sw->count > 256) continue;
       uint64_t min_ord = cir_switch_order(sw->cases[0].key);
       uint64_t max_ord = cir_switch_order(sw->cases[sw->count - 1u].key) +
                          sw->cases[sw->count - 1u].span;

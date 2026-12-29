@@ -9,7 +9,7 @@ src=r'''
    following an unconditional jump exercises real alignment padding. */
 unsigned walk(unsigned n, const unsigned *p, unsigned x) {
 L0: if (!n--) return x;
-    x ^= x >> 14; x += 7; if (x & 4) goto L1; goto L3;
+    x ^= x >> 14; x += 0x12345; if (x & 4) goto L1; goto L3;
 L1: if (!n--) return x + 1;
     x ^= x >> 12; if (x & 32) goto L1; goto L2;
 L2: if (!n--) return x + 2;
