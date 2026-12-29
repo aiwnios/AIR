@@ -3,11 +3,14 @@
 The oracle checks raw 32- and 64-bit encodings using Python integers, with
 two exponent bits at both widths. It follows [Posit Standard (2022), §§3.3
 and 4.1](https://posithub.org/docs/posit_standard-2.pdf). It computes the
-exact arithmetic result in fixed dyadic units (a rational for division),
-binary-searches the
-ordered positive encodings, and decodes the extra-bit rounding threshold.
-It does not imitate the production packer or round through host floating
-point. Near extrema the standard's threshold differs from the arithmetic
+exact arithmetic result in fixed dyadic units (a rational for division).
+The ordered positive encodings are bracketed by exactly decoded powers of
+two; numerical interpolation proposes a candidate, but the independent
+decoder must establish that it and its successor bound the exact value.
+The original binary search is the fallback if the proposed bracket fails.
+Integer quotient and remainder distinguish an exact tie at the decoded
+extra-bit rounding threshold from either side. It does not imitate the
+production packer or round through host floating point. Near extrema the standard's threshold differs from the arithmetic
 midpoint: the upper neighboring values are maxPos/16 and maxPos, but the
 threshold is maxPos/4. The suite also covers signed saturation, NaR, exact
 cancellation, division by zero, random raw data, common regimes and both tie parities.

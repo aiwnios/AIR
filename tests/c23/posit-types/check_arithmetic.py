@@ -154,21 +154,27 @@ def main():
             "if (r) return r+70; r=posit_unary_oracle(); if (r) return r; "
             "r=posit_comparison_oracle(); if (r) return r; "
             "r=posit_composed_oracle(); return r ? r : oracle_main(); }\n")
-        for opt in ("-O0", "-O2"):
-            obj = root / "typed.o"
-            runner = root / "runner.o"
-            out = root / "runner"
-            invoke(cc, "-std=c23", opt, "-I", include, "-c", operations, "-o", obj)
-            syms = [line for line in invoke("readelf", "-Ws", obj).splitlines()
-                    if re.search(runtime, line)]
-            if len(syms) != 8 or not all({"GLOBAL", "HIDDEN", "UND"} <= set(line.split()) for line in syms):
-                raise RuntimeError(f"expected all eight hidden undefined ABI symbols: {syms}")
-            invoke(host, "-std=c11", "-I", include, "-c", root / "runner.c", "-o", runner)
-            invoke(cc, obj, runner, "-o", out)
-            print(opt, invoke(sys.executable, core / "oracle.py", out, "--random", 512).strip())
-            print(f"{opt} PASS: {unary_count} exact unary Posit vectors")
-            print(f"{opt} PASS: {comparison_count} exact Posit comparison vectors")
-            print(f"{opt} PASS: {composed_count} exact cross-TU composed Posit vectors")
+        # The host-side driver and independently generated vector stream are
+        # invariant across AIR optimization tiers. Each tier still compiles
+        # its own typed object, links and executes the full oracle separately.
+        from oracle import write_vectors, check_runner
+        runner = root / "runner.o"
+        invoke(host, "-std=c11", "-I", include, "-c", root / "runner.c", "-o", runner)
+        with tempfile.TemporaryFile(mode="w+t", encoding="ascii") as values:
+            count = write_vectors(values, pairs=512)
+            for opt in ("-O0", "-O2"):
+                obj = root / "typed.o"
+                out = root / "runner"
+                invoke(cc, "-std=c23", opt, "-I", include, "-c", operations, "-o", obj)
+                syms = [line for line in invoke("readelf", "-Ws", obj).splitlines()
+                        if re.search(runtime, line)]
+                if len(syms) != 8 or not all({"GLOBAL", "HIDDEN", "UND"} <= set(line.split()) for line in syms):
+                    raise RuntimeError(f"expected all eight hidden undefined ABI symbols: {syms}")
+                invoke(cc, obj, runner, "-o", out)
+                print(opt, check_runner(out, values, count, timeout=180).strip())
+                print(f"{opt} PASS: {unary_count} exact unary Posit vectors")
+                print(f"{opt} PASS: {comparison_count} exact Posit comparison vectors")
+                print(f"{opt} PASS: {composed_count} exact cross-TU composed Posit vectors")
         # Cross-TU object, archive, and DSO routes. The public interface uses
         # ordinary unsigned values, never a posit argument or return.
         invoke("ar", "rcs", root / "typed.a", obj)

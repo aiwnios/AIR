@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Independent integer oracle for Posit Standard (2022), §§3.3 and 4.1."""
 import argparse
+from bisect import bisect_right
 from fractions import Fraction
 import functools
 import random
@@ -21,33 +22,88 @@ def decode(code, n, scale):
     return int("1" + fraction, 2) << (scale + 4 * regime + exponent - len(fraction))
 
 
-def nearest(x, n, scale):
-    """Find adjacent encodings numerically, not by truncating a packed stream."""
-    if not x:
-        return 0
-    sign = -1 if x < 0 else 1
-    x = abs(x)
-    lo, hi = 1, (1 << (n - 1)) - 1
-    if x <= decode(lo, n, scale):
-        raw = lo
-    elif x >= decode(hi, n, scale):
-        raw = hi
-    else:
+@functools.lru_cache(maxsize=8)
+def power_anchors(n, scale):
+    """Build numeric search anchors using only the independent decoder.
+
+    Between representable powers of two the significand normally forms a
+    uniformly spaced interval. Near the tapered extremes powers can be
+    missing; retain only exact matches, and always verify the interpolated
+    bracket with the decoder before rounding.
+    """
+    maximum = (1 << (n - 1)) - 1
+    low, high = decode(1, n, scale), decode(maximum, n, scale)
+    values, codes = [low], [1]
+    lo = 1
+    for power in range(low.bit_length(), high.bit_length() - 1):
+        target = 1 << power
+        hi = maximum
         while hi - lo > 1:
             m = (lo + hi) // 2
-            if decode(m, n, scale) <= x:
+            if decode(m, n, scale) <= target:
                 lo = m
             else:
                 hi = m
+        if decode(lo, n, scale) == target:
+            values.append(target)
+            codes.append(lo)
+    values.append(high)
+    codes.append(maximum)
+    return values, codes
+
+
+def nearest_ratio(numerator, denominator, n, scale):
+    """Quantize an exact rational, independently of the packed encoder."""
+    if not numerator:
+        return 0
+    if denominator < 0:
+        numerator, denominator = -numerator, -denominator
+    sign = -1 if numerator < 0 else 1
+    # All decoded values (including widened midpoints) are integers at the
+    # chosen scale. One divmod preserves the exact ordering and tie predicate
+    # without repeatedly reducing/comparing a Fraction in a binary search.
+    x, remainder = divmod(abs(numerator), denominator)
+    values, codes = power_anchors(n, scale)
+    # A nonzero rational below minPos saturates to minPos, not zero;
+    # abs(numerator) and the sign keep the same rule for negative inputs.
+    if x < values[0]:
+        raw = codes[0]
+    elif x >= values[-1]:
+        raw = codes[-1]
+    else:
+        i = bisect_right(values, x) - 1
+        lo, hi = codes[i], codes[i + 1]
+        candidate = lo + (x - values[i]) * (hi - lo) // (values[i + 1] - values[i])
+        if decode(candidate, n, scale) <= x < decode(candidate + 1, n, scale):
+            lo = candidate
+        else:
+            # Interpolation is only an acceleration, never an assumption on
+            # the numeric spacing. Fall back to the original numeric search.
+            while hi - lo > 1:
+                m = (lo + hi) // 2
+                if decode(m, n, scale) <= x:
+                    lo = m
+                else:
+                    hi = m
         # The standard inserts the value of the midpoint *encoding* at n+1
         # bits, which need not be the arithmetic mean near the extremes.
         threshold = decode(2 * lo + 1, n + 1, scale)
-        raw = hi if x > threshold or (x == threshold and lo & 1) else lo
+        # Since the midpoint is an integer at this scale, the quotient and
+        # exact remainder distinguish below, exactly on, and above it.
+        above = x > threshold or (x == threshold and remainder != 0)
+        tie = x == threshold and remainder == 0
+        raw = lo + int(above or (tie and lo & 1))
     return (sign * raw) & ((1 << n) - 1)
+
+
+def nearest(x, n, scale):
+    """Find adjacent encodings numerically, not by truncating a packed stream."""
+    return nearest_ratio(x.numerator, x.denominator, n, scale)
 
 
 def expected(n, op, a, b):
     nar = 1 << (n - 1)
+    # NaR is not numeric; propagate it before decoding ordinary words.
     if a == nar or b == nar:
         return nar
     scale = 8 * n
@@ -63,7 +119,7 @@ def expected(n, op, a, b):
     elif op == "/":
         if not y:
             return nar
-        z = Fraction(x << scale, y)
+        return nearest_ratio(x << scale, y, n, scale)
     else:
         raise ValueError(op)
     return nearest(z, n, scale)
@@ -132,31 +188,41 @@ def cases(n, pairs, rng):
         yield one + rng.randrange(-(one >> 3), one >> 3), one + rng.randrange(-(one >> 3), one >> 3)
 
 
+def write_vectors(values, pairs=4000, no_div=False):
+    """Write the reproducible independent expectations once per test run."""
+    operations = "+-*" if no_div else "+-*/"
+    rng = random.Random(0xA1BC2022)
+    count = 0
+    for n in (32, 64):
+        for a, b in cases(n, pairs, rng):
+            for op in operations:
+                print(n, op, f"{a:x}", f"{b:x}", f"{expected(n, op, a, b):x}", file=values)
+                count += 1
+    return count
+
+
+def check_runner(runner, values, count, timeout=None):
+    """Replay the same exact vector stream against a compiled runner."""
+    values.seek(0)
+    run = subprocess.run([runner], stdin=values, stdout=subprocess.PIPE,
+                         text=True, timeout=timeout)
+    print_output = run.stdout
+    mismatches = sum(line.startswith("FAIL ") for line in print_output.splitlines())
+    if run.returncode or mismatches:
+        print(print_output, end="")
+        raise SystemExit(f"FAILED ({mismatches} mismatches in {count} vectors, runner exit {run.returncode})")
+    return print_output + f"PASS: {count} exact Posit Standard (2022) arithmetic vectors\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runner", help="Path to the compiled posit_probe executable")
     parser.add_argument("--random", type=int, default=4000, help="Random triples per width")
     parser.add_argument("--no-div", action="store_true", help="Use only +, -, * for subset probes")
     args = parser.parse_args()
-    operations = "+-*" if args.no_div else "+-*/"
-    rng = random.Random(0xA1BC2022)
-    mismatches = count = 0
     with tempfile.TemporaryFile(mode="w+t", encoding="ascii") as values:
-        for n in (32, 64):
-            for a, b in cases(n, args.random, rng):
-                for op in operations:
-                    print(n, op, f"{a:x}", f"{b:x}", f"{expected(n, op, a, b):x}", file=values)
-                    count += 1
-        values.seek(0)
-        run = subprocess.Popen([args.runner], stdin=values, stdout=subprocess.PIPE, text=True)
-        for line in run.stdout:
-            print(line, end="")
-            if line.startswith("FAIL "):
-                mismatches += 1
-        rc = run.wait()
-        if rc or mismatches:
-            raise SystemExit(f"FAILED ({mismatches} mismatches in {count} vectors, runner exit {rc})")
-    print(f"PASS: {count} exact Posit Standard (2022) arithmetic vectors")
+        count = write_vectors(values, args.random, args.no_div)
+        print(check_runner(args.runner, values, count), end="")
 
 
 if __name__ == "__main__":
