@@ -22,6 +22,7 @@
 #pragma once
 #include "block_cross_ssa.h"
 #include "x64_region_freq.h"
+#include "x64_phase.h"
 #include "block_aa.h"
 #include "sort.h"
 
@@ -507,8 +508,17 @@ static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
                   (foff & ((int64_t)width - 1)) == 0)
                 safe_load = 1;
             }
-          } else {
-            if (!fa_ready) { fa_ok = air_aa_facts_build(f, &fa); fa_ready = 1; }
+          } else if (!writes_overflow) {
+            /* There is no alias proof across an opaque write/call or an
+             * over-budget write list. In particular, do not build global
+             * facts on behalf of the many candidates these loops veto. */
+            if (!fa_ready) {
+              clock_t start = air_x64_phase_begin();
+              fa_ok = air_aa_facts_build(f, &fa);
+              fa_ready = 1;
+              air_x64_phase_end(start, "ssa-licm-aa", x->request->trace_name,
+                                f->nb, f->nv, nwrites, (unsigned)fa_ok);
+            }
             if (fa_ok) {
               AirAaAccess la;
               if (air_aa_access(&fa, f, i, &la)) {
@@ -517,7 +527,7 @@ static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
                                   la.frame.offset >= -(int64_t)f->frame_size &&
                                   la.frame.offset + (int64_t)width <= 0 &&
                                   (la.frame.offset & ((int64_t)width - 1)) == 0;
-                if ((guar_before || (frame_valid && !frame_calls_write)) && !writes_overflow) {
+                if (guar_before || (frame_valid && !frame_calls_write)) {
                   int alias = 0;
                   for (unsigned w = 0; w < nwrites; w++) {
                     AirAaAccess wa;
