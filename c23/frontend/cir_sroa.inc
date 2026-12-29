@@ -514,13 +514,20 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
   }
 
   CirId max_id = fn->next_id;
-  CirSroaCand cands[CIR_SROA_MAX_CANDS];
-  unsigned ncands = 0;
-
   /* Collect entry-block CIR_LOCAL candidates (4..128 bytes).
-   * When CIR carries declaration-level escape facts, skip escaping objects
-   * and already-scalar locals immediately without re-proving escape. */
+   * Quick pre-scan avoids allocating the candidate array when none exist. */
   const CirBlock *entry = &fn->blocks[0];
+  bool any_cand = false;
+  for (size_t k = 0; k < entry->len && !any_cand; k++) {
+    const CirInst *i = &entry->inst[k];
+    if (i->op == CIR_LOCAL && i->id && i->id < max_id &&
+        !(i->subop & CIR_LOCAL_SCALAR) && i->imm >= 4 && i->imm <= CIR_SROA_MAX_BYTES)
+      any_cand = true;
+  }
+  if (!any_cand) return false;
+  CirSroaCand *cands = calloc(CIR_SROA_MAX_CANDS, sizeof *cands);
+  if (!cands) return false;
+  unsigned ncands = 0;
   /* The SIMD splitter is attempted first. Newly emitted width-sized fields
    * are not compound records and must not consume this bounded window ahead
    * of more records in a large inlined loop. */
@@ -550,14 +557,14 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
       };
     }
   }
-  if (!ncands) return false;
+  if (!ncands) { free(cands); return false; }
 
   int16_t *root_cand = malloc((size_t)max_id * sizeof *root_cand);
   int64_t *ptr_off = calloc((size_t)max_id, sizeof *ptr_off);
   uint64_t *cval = calloc((size_t)max_id, sizeof *cval);
   uint8_t *chas = calloc((size_t)max_id, 1);
   if (!root_cand || !ptr_off || !cval || !chas) {
-    free(root_cand); free(ptr_off); free(cval); free(chas);
+    free(cands); free(root_cand); free(ptr_off); free(cval); free(chas);
     return false;
   }
   for (CirId id = 0; id < max_id; id++) root_cand[id] = -1;
@@ -610,7 +617,7 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
 
   if ((vector_width == 16 || vector_width == 32) && float_copy_out &&
       cir_sroa_vectors(fn, cands, ncands, root_cand, ptr_off, vector_width, chas, cval)) {
-    free(root_cand); free(ptr_off); free(cval); free(chas);
+    free(cands); free(root_cand); free(ptr_off); free(cval); free(chas);
     *retry = true;
     return true;
   }
@@ -975,13 +982,13 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
     bb->len = out;
   }
 
-  free(growth); free(root_cand); free(ptr_off); free(cval); free(chas);
+  free(cands); free(growth); free(root_cand); free(ptr_off); free(cval); free(chas);
   if (locals_split_out) *locals_split_out += admitted;
   if (slices_created_out) *slices_created_out += total_slices;
   return true;
 
 decline:
-  free(growth); free(root_cand); free(ptr_off); free(cval); free(chas);
+  free(cands); free(growth); free(root_cand); free(ptr_off); free(cval); free(chas);
   return dedup;
 }
 
