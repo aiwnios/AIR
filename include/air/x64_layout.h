@@ -6623,6 +6623,22 @@ static inline int x64_terminal_cmp(const AirFunction *f,const AirAllocation *a,c
 }
 #include "x64_ra_branches.h"
 
+static inline unsigned x64_follow_empty_jmp(const AirFunction *f, const X64Layout *L,
+                                            int allow, unsigned target) {
+  if (!allow) return target;
+  const unsigned *prot = (L->holes && L->holes->edge_plans)
+                             ? L->holes->edge_plans->by_block : NULL;
+  for (unsigned hop = 0; hop < 8 && target < f->nb; hop++) {
+    if (prot && prot[target]) break;
+    const AirBlock *tb = &f->block[target];
+    if (tb->start != tb->end || tb->exit != AIR_JMP ||
+        tb->target >= f->nb || tb->target == target)
+      break;
+    target = tb->target;
+  }
+  return target;
+}
+
 static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
                              X64Layout *L, AirOffsets *off, X64Stream *s,
                              int keep_value_offsets) {
@@ -10306,24 +10322,28 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
     } else if (b->exit == AIR_JMP) {
       if (pgo_order) {
-        if (b->target != next_k) {
+        int can_thread = !f->nasms && !L->phi_moves && !(L->holes && L->holes->residency) && !f->x64_debug;
+        unsigned jt = x64_follow_empty_jmp(f, L, can_thread, b->target);
+        if (jt != next_k) {
           unsigned site = x64_jmp_rel32(s);
           if (pgo_nfix < f->nb * 2u)
-            pgo_fix[pgo_nfix++] = (X64PgoFixup){site, b->target};
+            pgo_fix[pgo_nfix++] = (X64PgoFixup){site, jt};
           if (f->x64_opt_stats&&!source_order) f->x64_opt_stats->pgo_extra_jmps++;
         }
       } else if (b->target != k + 1) {
         (void)x64_jmp_rel32(s);
       }
     } else if (b->exit == AIR_JNZ) {
-      /* When the taken target is physically next and hotter than the lexical
-       * fallthrough, invert the condition so the hot edge falls through. */
-      int invert = pgo_order && k + 1 < f->nb && b->target != k + 1 &&
-                   next_k == b->target &&
-                   (icache_on && icache.weight
-                        ? icache.weight[b->target] > icache.weight[k + 1]
-                        : f->block_counts ? f->block_counts[b->target] > f->block_counts[k + 1]
-                                           : air_source_taken_hint(f,k)>501);
+      /* When the taken target is physically next, always invert the condition
+       * so it falls through directly instead of emitting `jcc +5; jmp false`.
+       * Also thread empty forwarder JMP blocks when safe (no asm/phi/edge plans). */
+      int can_thread = pgo_order && !f->nasms && !L->phi_moves && !(L->holes && L->holes->residency) && !f->x64_debug;
+      unsigned true_t = x64_follow_empty_jmp(f, L, can_thread, b->target);
+      unsigned false_t = (k + 1 < f->nb)
+                             ? x64_follow_empty_jmp(f, L, can_thread, k + 1)
+                             : k + 1;
+      int invert = pgo_order && k + 1 < f->nb && true_t != false_t &&
+                   next_k == true_t;
       unsigned site;
       if (a->spill[b->result] == AIR_MASKED_BRANCH_FUSED) {
         x64_emit_masked_branch(s, f, a, L, b);
@@ -10363,27 +10383,33 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       if (pgo_order) {
         if (pgo_nfix < f->nb * 2u)
-          pgo_fix[pgo_nfix++] = (X64PgoFixup){site, invert ? k + 1 : b->target};
+          pgo_fix[pgo_nfix++] = (X64PgoFixup){site, invert ? false_t : true_t};
         if (invert) {
           if(f->x64_opt_stats){
             if(source_order)f->x64_opt_stats->source_inverted++;
             else f->x64_opt_stats->pgo_branch_inverted++;
           }
-        } else if (next_k != k + 1) {
+        } else if (next_k != false_t) {
           /* Keep the not-taken edge correct when the fallthrough block was
            * moved out of line. */
           unsigned js = x64_jmp_rel32(s);
           if (pgo_nfix < f->nb * 2u)
-            pgo_fix[pgo_nfix++] = (X64PgoFixup){js, k + 1};
+            pgo_fix[pgo_nfix++] = (X64PgoFixup){js, false_t};
           if (f->x64_opt_stats&&!source_order) f->x64_opt_stats->pgo_extra_jmps++;
         }
       }
     } else if (b->exit == AIR_NEXT) {
-      if (pgo_order && next_k != k + 1) {
-        unsigned site = x64_jmp_rel32(s);
-        if (pgo_nfix < f->nb * 2u)
-          pgo_fix[pgo_nfix++] = (X64PgoFixup){site, k + 1};
-        if (f->x64_opt_stats&&!source_order) f->x64_opt_stats->pgo_extra_jmps++;
+      if (pgo_order) {
+        int can_thread = !f->nasms && !L->phi_moves && !(L->holes && L->holes->residency) && !f->x64_debug;
+        unsigned nt = (k + 1 < f->nb)
+                          ? x64_follow_empty_jmp(f, L, can_thread, k + 1)
+                          : k + 1;
+        if (next_k != nt) {
+          unsigned site = x64_jmp_rel32(s);
+          if (pgo_nfix < f->nb * 2u)
+            pgo_fix[pgo_nfix++] = (X64PgoFixup){site, nt};
+          if (f->x64_opt_stats&&!source_order) f->x64_opt_stats->pgo_extra_jmps++;
+        }
       }
     } else if (b->exit == AIR_SWITCH) {
       /* Reordered switches never use an implicit fallthrough. This also

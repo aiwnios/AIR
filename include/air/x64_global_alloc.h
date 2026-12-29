@@ -1191,7 +1191,7 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
    * Any real assembly anywhere still rejects this path. */
   unsigned char *region=NULL;
   int all_supported=0;
-  if(f->nb<=256 && f->nv<=32768 && !f->nasms) {
+  if(f->nb<=1024 && f->nv<=32768 && !f->nasms) {
     all_supported=1;
     for(unsigned k=0;k<f->nb;k++) if(!x64_global_block_supported(f,k)){all_supported=0;break;}
   }
@@ -1245,7 +1245,7 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
     for (unsigned vi = 0; has_vec && vi < f->nvars; vi++)
       if (f->vars[vi].type == AIR_SVEC) { has_vec_var = 1; break; }
     int use_classic_holes = !has_vec_var && !region && !fixed_homes && f->nvars && f->nvars <= 64 && f->nb <= 64 && a->var_slots;
-    int use_wide_holes = !has_vec_var && !use_classic_holes && !fixed_homes && f->nvars && f->nvars <= 256 && f->nb <= 512 && a->var_slots;
+    int use_wide_holes = !has_vec_var && !use_classic_holes && !fixed_homes && f->nvars && f->nvars <= 256 && f->nb <= 1024 && a->var_slots;
     int wide_changed = 0;
     X64WideSlotFacts wide_facts = {0};
     size_t var_bytes = (size_t)f->nvars * sizeof *homes;
