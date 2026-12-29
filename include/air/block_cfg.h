@@ -14,6 +14,29 @@ typedef struct {
   uint64_t dedicated_preheaders;         /* Header bits: unique outside entry block. */
 } AirCfg;
 
+/* An incoming ABI register cannot be treated as an entry-only value when
+   the function's entry block can be reached again or has a live address. */
+static inline int air_cfg_entry_reentered(const AirFunction *f,
+                                          const AirAllocation *a) {
+  int block0_reentered = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target == 0)
+      block0_reentered = 1;
+    if (b->exit == AIR_SWITCH) {
+      const AirSwitch *sw = &f->switches[b->target];
+      block0_reentered |= sw->default_block == 0;
+      for (unsigned j = 0; !block0_reentered && j < sw->count; j++)
+        block0_reentered = f->switch_cases[sw->start + j].block == 0;
+    }
+  }
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (a->last[i] && f->v[i].op == AIR_LADDR && f->v[i].aux == 0)
+      block0_reentered = 1;
+  }
+  return block0_reentered;
+}
+
 static inline uint64_t air_cfg_bit(unsigned block) {
   return UINT64_C(1) << block;
 }

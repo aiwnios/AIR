@@ -128,6 +128,23 @@ static int svec_emit(SvecBuf *b, AirValue val, unsigned *id_out) {
   return 1;
 }
 
+/* Scalar fallback lanes share address formation and two loads. Keep the
+ * emitted instruction order the same for multiply and compare-mask. */
+static int svec_load_lane_pair(SvecBuf *buf, unsigned fa0, unsigned fa1,
+                               unsigned j, unsigned eb, int maux, unsigned ln,
+                               unsigned *a0, unsigned *l0, unsigned *l1) {
+  unsigned left = fa0, right = fa1;
+  if (j) {
+    unsigned ov;
+    if (!svec_emit(buf, (AirValue){.op=AIR_IMM,.type=AIR_I64,.imm=(uint64_t)j * eb,.line=ln}, &ov)) return 0;
+    if (!svec_emit(buf, (AirValue){.op=AIR_ADD,.type=AIR_I64,.a=fa0,.b=ov,.line=ln}, &left)) return 0;
+    if (!svec_emit(buf, (AirValue){.op=AIR_ADD,.type=AIR_I64,.a=fa1,.b=ov,.line=ln}, &right)) return 0;
+  }
+  *a0 = left;
+  return svec_emit(buf, (AirValue){.op=AIR_LOAD,.type=AIR_I64,.a=left,.aux=maux,.line=ln}, l0) &&
+         svec_emit(buf, (AirValue){.op=AIR_LOAD,.type=AIR_I64,.a=right,.aux=maux,.line=ln}, l1);
+}
+
 static int svec_mem_aux(AirType et) {
   unsigned eb = air_svec_elem_bytes(et);
   if (air_is_float_type(et)) return (int)(eb | 32u);
@@ -479,16 +496,8 @@ static int air_lower_svec_copy_mode(AirTarget target, const AirFunction *f, AirF
             if (!svec_emit(&buf, (AirValue){.op=op_st,.type=vec_ty,.vec_bytes=vec_vb,.a=fa1,.b=mb,.line=ln}, &s1)) goto fail_buf;
             int maux = svec_mem_aux(et);
             for (unsigned j = 0; j < vl; j++) {
-              unsigned a0 = fa0, a1 = fa1;
-              if (j) {
-                unsigned ov;
-                if (!svec_emit(&buf, (AirValue){.op=AIR_IMM,.type=AIR_I64,.imm=(uint64_t)j * eb,.line=ln}, &ov)) goto fail_buf;
-                if (!svec_emit(&buf, (AirValue){.op=AIR_ADD,.type=AIR_I64,.a=fa0,.b=ov,.line=ln}, &a0)) goto fail_buf;
-                if (!svec_emit(&buf, (AirValue){.op=AIR_ADD,.type=AIR_I64,.a=fa1,.b=ov,.line=ln}, &a1)) goto fail_buf;
-              }
-              unsigned l0, l1, pr, st;
-              if (!svec_emit(&buf, (AirValue){.op=AIR_LOAD,.type=AIR_I64,.a=a0,.aux=maux,.line=ln}, &l0)) goto fail_buf;
-              if (!svec_emit(&buf, (AirValue){.op=AIR_LOAD,.type=AIR_I64,.a=a1,.aux=maux,.line=ln}, &l1)) goto fail_buf;
+              unsigned a0, l0, l1, pr, st;
+              if (!svec_load_lane_pair(&buf, fa0, fa1, j, eb, maux, ln, &a0, &l0, &l1)) goto fail_buf;
               if (!svec_emit(&buf, (AirValue){.op=AIR_MUL,.type=AIR_I64,.a=l0,.b=l1,.line=ln}, &pr)) goto fail_buf;
               if (!svec_emit(&buf, (AirValue){.op=AIR_STORE,.type=AIR_I64,.a=a0,.b=pr,.aux=(int)eb,.line=ln}, &st)) goto fail_buf;
             }
@@ -520,16 +529,8 @@ static int air_lower_svec_copy_mode(AirTarget target, const AirFunction *f, AirF
             if (!svec_emit(&buf, (AirValue){.op=AIR_IMM,.type=v->type,.imm=0,.line=ln}, &acc)) goto fail_buf;
             int maux = svec_mem_aux(et);
             for (unsigned j = 0; j < vl; j++) {
-              unsigned a0 = fa0, a1 = fa1;
-              if (j) {
-                unsigned ov;
-                if (!svec_emit(&buf, (AirValue){.op=AIR_IMM,.type=AIR_I64,.imm=(uint64_t)j * eb,.line=ln}, &ov)) goto fail_buf;
-                if (!svec_emit(&buf, (AirValue){.op=AIR_ADD,.type=AIR_I64,.a=fa0,.b=ov,.line=ln}, &a0)) goto fail_buf;
-                if (!svec_emit(&buf, (AirValue){.op=AIR_ADD,.type=AIR_I64,.a=fa1,.b=ov,.line=ln}, &a1)) goto fail_buf;
-              }
-              unsigned l0, l1, c, bit;
-              if (!svec_emit(&buf, (AirValue){.op=AIR_LOAD,.type=AIR_I64,.a=a0,.aux=maux,.line=ln}, &l0)) goto fail_buf;
-              if (!svec_emit(&buf, (AirValue){.op=AIR_LOAD,.type=AIR_I64,.a=a1,.aux=maux,.line=ln}, &l1)) goto fail_buf;
+              unsigned a0, l0, l1, c, bit;
+              if (!svec_load_lane_pair(&buf, fa0, fa1, j, eb, maux, ln, &a0, &l0, &l1)) goto fail_buf;
               if (!svec_emit(&buf, (AirValue){.op=AIR_ICMP,.type=AIR_I64,.a=l0,.b=l1,.aux=v->aux,.line=ln}, &c)) goto fail_buf;
               bit = c;
               if (j) {

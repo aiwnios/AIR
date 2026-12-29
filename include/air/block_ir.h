@@ -1818,6 +1818,64 @@ static unsigned air_diamond_saved_value(const AirFunction *f, const AirBlock *he
   return UINT32_MAX;
 }
 
+typedef struct { unsigned yes, no, fall; int fall_tramp; } AirDiamondArms;
+
+/* Shared admission for the non-adjacent pure slot/return diamonds. Each
+ * caller still checks its own arm exits, values and allocation constraints. */
+static inline int air_find_pure_diamond_arms(const AirFunction *f,
+                                            const unsigned *pred, unsigned k,
+                                            AirDiamondArms *arms) {
+  const AirBlock *head = &f->block[k];
+  if (head->exit != AIR_JNZ || k + 1 >= f->nb ||
+      air_pgo_branch_biased(f, k) ||
+      air_is_float_type(f->v[head->result].type))
+    return 0;
+  unsigned yes_k = head->target;
+  unsigned fall_k = k + 1;
+  unsigned no_k = fall_k;
+  int fall_tramp = 0;
+  if (fall_k < f->nb && pred[fall_k] == 1 &&
+      f->block[fall_k].start == f->block[fall_k].end &&
+      f->block[fall_k].exit == AIR_JMP) {
+    no_k = f->block[fall_k].target;
+    fall_tramp = 1;
+  }
+  if (yes_k >= f->nb || no_k >= f->nb || yes_k == no_k ||
+      yes_k == k || no_k == k || pred[yes_k] != 1 || pred[no_k] != 1)
+    return 0;
+  *arms = (AirDiamondArms){yes_k, no_k, fall_k, fall_tramp};
+  return 1;
+}
+
+/* Rebuild the unchanged instructions in a block, remapping only IDs owned
+ * by that block. Empty the two selected arms without renumbering blocks. */
+static inline int air_rebuild_diamond_block(AirFunction *f, unsigned b,
+                                             const AirDiamondArms *arms,
+                                             AirValue *out_v, unsigned *cursor) {
+  AirBlock *blk = &f->block[b];
+  unsigned old_lo = blk->start, old_hi = blk->end;
+  unsigned cur = *cursor;
+  if (b == arms->no || b == arms->yes) {
+    blk->start = cur;
+    blk->end = cur;
+    blk->exit = AIR_TRAP;
+    blk->target = 0;
+    blk->result = 0;
+    return 0;
+  }
+  unsigned new_lo = cur;
+  for (unsigned j = old_lo; j < old_hi; j++) {
+    AirValue mv = f->v[j];
+    int ar = air_arity(mv.op);
+    if (ar >= 1 && mv.a >= old_lo && mv.a < old_hi) mv.a = new_lo + (mv.a - old_lo);
+    if (ar >= 2 && mv.b >= old_lo && mv.b < old_hi) mv.b = new_lo + (mv.b - old_lo);
+    if (ar == 3 && mv.c >= old_lo && mv.c < old_hi) mv.c = new_lo + (mv.c - old_lo);
+    out_v[cur++] = mv;
+  }
+  *cursor = cur;
+  return 1;
+}
+
 /* Convert a private, forward diamond with two simple assignments to one
  * virtual slot. Reuse its four instruction positions; do not grow the IR
  * or renumber blocks. Exact incoming edge counts exclude alternate entry. */
@@ -1946,23 +2004,10 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
   AirValue *out_v = NULL;
   for (unsigned k = 0; k < f->nb; k++) {
     AirBlock *head = &f->block[k];
-    if (head->exit != AIR_JNZ || k + 1 >= f->nb ||
-        air_pgo_branch_biased(f, k) ||
-        air_is_float_type(f->v[head->result].type))
-      continue;
-    unsigned yes_k = head->target;
-    unsigned fall_k = k + 1;
-    unsigned no_k = fall_k;
-    int fall_tramp = 0;
-    if (fall_k < f->nb && pred[fall_k] == 1 &&
-        f->block[fall_k].start == f->block[fall_k].end &&
-        f->block[fall_k].exit == AIR_JMP) {
-      no_k = f->block[fall_k].target;
-      fall_tramp = 1;
-    }
-    if (yes_k >= f->nb || no_k >= f->nb || yes_k == no_k ||
-        yes_k == k || no_k == k || pred[yes_k] != 1 || pred[no_k] != 1)
-      continue;
+    AirDiamondArms arms;
+    if (!air_find_pure_diamond_arms(f, pred, k, &arms)) continue;
+    unsigned yes_k = arms.yes, no_k = arms.no, fall_k = arms.fall;
+    int fall_tramp = arms.fall_tramp;
     AirBlock *yes = &f->block[yes_k], *no = &f->block[no_k];
     unsigned n1 = no->end - no->start, n2 = yes->end - yes->start;
     if (n1 < 2 || n1 > 12 || n2 < 2 || n2 > 12) continue;
@@ -2002,24 +2047,8 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
     unsigned cur = 0;
     for (unsigned b = 0; b < f->nb; b++) {
       AirBlock *blk = &f->block[b];
-      unsigned old_lo = blk->start, old_hi = blk->end;
-      if (b == no_k || b == yes_k) {
-        blk->start = cur;
-        blk->end = cur;
-        blk->exit = AIR_TRAP;
-        blk->target = 0;
-        blk->result = 0;
-        continue;
-      }
-      unsigned new_lo = cur;
-      for (unsigned j = old_lo; j < old_hi; j++) {
-        AirValue mv = f->v[j];
-        int ar = air_arity(mv.op);
-        if (ar >= 1 && mv.a >= old_lo && mv.a < old_hi) mv.a = new_lo + (mv.a - old_lo);
-        if (ar >= 2 && mv.b >= old_lo && mv.b < old_hi) mv.b = new_lo + (mv.b - old_lo);
-        if (ar == 3 && mv.c >= old_lo && mv.c < old_hi) mv.c = new_lo + (mv.c - old_lo);
-        out_v[cur++] = mv;
-      }
+      unsigned old_lo = blk->start, old_hi = blk->end, new_lo = cur;
+      if (!air_rebuild_diamond_block(f, b, &arms, out_v, &cur)) continue;
       if (b == k) {
         unsigned cond_id = new_lo + (blk->result - old_lo);
         unsigned no_dst = cur;
@@ -2358,23 +2387,10 @@ static unsigned air_convert_ret_diamonds(AirFunction *f, AirAllocation *a) {
     int did = 0;
     for (unsigned k = f->nb; k-- > 0;) {
       AirBlock *head = &f->block[k];
-      if (head->exit != AIR_JNZ || k + 1 >= f->nb ||
-          air_pgo_branch_biased(f, k) ||
-          air_is_float_type(f->v[head->result].type))
-        continue;
-      unsigned yes_k = head->target;
-      unsigned fall_k = k + 1;
-      unsigned no_k = fall_k;
-      int fall_tramp = 0;
-      if (fall_k < f->nb && pred[fall_k] == 1 &&
-          f->block[fall_k].start == f->block[fall_k].end &&
-          f->block[fall_k].exit == AIR_JMP) {
-        no_k = f->block[fall_k].target;
-        fall_tramp = 1;
-      }
-      if (yes_k >= f->nb || no_k >= f->nb || yes_k == no_k ||
-          yes_k == k || no_k == k || pred[yes_k] != 1 || pred[no_k] != 1)
-        continue;
+      AirDiamondArms arms;
+      if (!air_find_pure_diamond_arms(f, pred, k, &arms)) continue;
+      unsigned yes_k = arms.yes, no_k = arms.no, fall_k = arms.fall;
+      int fall_tramp = arms.fall_tramp;
       AirBlock *yes = &f->block[yes_k], *no = &f->block[no_k];
       if (yes->exit != AIR_RET || no->exit != AIR_RET) continue;
       unsigned n1 = no->end - no->start, n2 = yes->end - yes->start;
@@ -2454,24 +2470,8 @@ static unsigned air_convert_ret_diamonds(AirFunction *f, AirAllocation *a) {
       unsigned cur = 0;
       for (unsigned b = 0; b < f->nb; b++) {
         AirBlock *blk = &f->block[b];
-        unsigned old_lo = blk->start, old_hi = blk->end;
-        if (b == no_k || b == yes_k) {
-          blk->start = cur;
-          blk->end = cur;
-          blk->exit = AIR_TRAP;
-          blk->target = 0;
-          blk->result = 0;
-          continue;
-        }
-        unsigned new_lo = cur;
-        for (unsigned j = old_lo; j < old_hi; j++) {
-          AirValue mv = f->v[j];
-          int ar = air_arity(mv.op);
-          if (ar >= 1 && mv.a >= old_lo && mv.a < old_hi) mv.a = new_lo + (mv.a - old_lo);
-          if (ar >= 2 && mv.b >= old_lo && mv.b < old_hi) mv.b = new_lo + (mv.b - old_lo);
-          if (ar == 3 && mv.c >= old_lo && mv.c < old_hi) mv.c = new_lo + (mv.c - old_lo);
-          out_v[cur++] = mv;
-        }
+        unsigned old_lo = blk->start, old_hi = blk->end, new_lo = cur;
+        if (!air_rebuild_diamond_block(f, b, &arms, out_v, &cur)) continue;
         if (b == k) {
           unsigned cond_id = new_lo + (blk->result - old_lo);
           unsigned no_dst = cur;

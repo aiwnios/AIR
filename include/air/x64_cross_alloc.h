@@ -516,59 +516,10 @@ static int x64_cross_push_split(AirCrossLower *l, AirCrossRegionSplit sp) {
 
 /* Estimate peak simultaneously live block-local integer values in block b,
  * used to ensure caller-saved regional borrows never starve local temps. */
-static unsigned x64_cross_block_local_pressure(const AirFunction *f, unsigned b,
-                                               const int *var_reg) {
-  const AirBlock *bb = &f->block[b];
-  unsigned len = bb->end - bb->start;
-  if (len <= 2u) return len;
-  if (len > 512u) return 6u; /* conservative fallback for huge blocks */
-  unsigned last_use[512];
-  memset(last_use, 0, len * sizeof(unsigned));
-  for (unsigned i = bb->start; i < bb->end; ++i) {
-    const AirValue *v = &f->v[i];
-    int ar = air_arity(v->op);
-    for (int k = 0; k < ar && k < 3; ++k) {
-      unsigned op = k == 0 ? v->a : k == 1 ? v->b : v->c;
-      if (op >= bb->start && op < i) last_use[op - bb->start] = i;
-    }
-    if (v->op == AIR_CALL && v->aux >= 0 && (unsigned)v->aux < f->ncalls) {
-      const AirCall *c = &f->calls[(unsigned)v->aux];
-      if (!c->is_short && v->a >= bb->start && v->a < i) last_use[v->a - bb->start] = i;
-      for (unsigned j = 0; j < c->nargs; ++j) {
-        unsigned av = f->call_args[c->arg_start + j].val;
-        if (av >= bb->start && av < i) last_use[av - bb->start] = i;
-      }
-    }
-  }
-  if (air_exit_has_value(bb->exit) && bb->result >= bb->start && bb->result < bb->end)
-    last_use[bb->result - bb->start] = bb->end;
-  unsigned peak = 0, cur = 0;
-  for (unsigned i = bb->start; i < bb->end; ++i) {
-    for (unsigned j = bb->start; j < i; ++j)
-      if (last_use[j - bb->start] == i) {
-        const AirValue *vj = &f->v[j];
-        if (!(var_reg && vj->op == AIR_VGET && vj->imm < f->nvars && var_reg[vj->imm] >= 0) &&
-            !air_is_xmm_type(vj->type) &&
-            vj->op != AIR_IMM && vj->op != AIR_NOP && vj->op != AIR_VSET &&
-            vj->op != AIR_STORE && vj->op != AIR_FRAME_ADDR)
-          if (cur) cur--;
-      }
-    const AirValue *v = &f->v[i];
-    if (var_reg && v->op == AIR_VGET && v->imm < f->nvars && var_reg[v->imm] >= 0)
-      continue;
-    if (last_use[i - bb->start] > i && !air_is_xmm_type(v->type) &&
-        v->op != AIR_IMM && v->op != AIR_NOP && v->op != AIR_VSET &&
-        v->op != AIR_STORE && v->op != AIR_FRAME_ADDR) {
-      cur++;
-      if (cur > peak) peak = cur;
-    }
-  }
-  return peak;
-}
-
-static unsigned x64_cross_block_local_pressure_ssa(const AirCross *x, const AirCrossLower *l,
-                                                   unsigned b) {
-  const AirFunction *f = x->f;
+static unsigned x64_cross_block_local_pressure_impl(const AirFunction *f, unsigned b,
+                                                    const int *var_reg,
+                                                    const AirCross *x,
+                                                    const AirCrossLower *l) {
   const AirBlock *bb = &f->block[b];
   unsigned len = bb->end - bb->start;
   if (len <= 2u) return len;
@@ -580,10 +531,14 @@ static unsigned x64_cross_block_local_pressure_ssa(const AirCross *x, const AirC
   for (unsigned i = bb->start; i < bb->end; ++i) {
     const AirValue *v = &f->v[i];
     if (v->op == AIR_VGET) {
-      unsigned id = x->value[i + 1u].root;
-      unsigned h = x->value[id].home;
-      if (h && h <= l->nlocations && l->regs[h - 1u] >= 0)
+      if (x) {
+        unsigned id = x->value[i + 1u].root;
+        unsigned h = x->value[id].home;
+        if (h && h <= l->nlocations && l->regs[h - 1u] >= 0)
+          is_res[i - bb->start] = 1;
+      } else if (var_reg && v->imm < f->nvars && var_reg[v->imm] >= 0) {
         is_res[i - bb->start] = 1;
+      }
     }
     int ar = air_arity(v->op);
     for (int k = 0; k < ar && k < 3; ++k) {
@@ -621,6 +576,16 @@ static unsigned x64_cross_block_local_pressure_ssa(const AirCross *x, const AirC
     }
   }
   return peak;
+}
+
+static unsigned x64_cross_block_local_pressure(const AirFunction *f, unsigned b,
+                                               const int *var_reg) {
+  return x64_cross_block_local_pressure_impl(f, b, var_reg, NULL, NULL);
+}
+
+static unsigned x64_cross_block_local_pressure_ssa(const AirCross *x, const AirCrossLower *l,
+                                                   unsigned b) {
+  return x64_cross_block_local_pressure_impl(x->f, b, NULL, x, l);
 }
 
 typedef struct {
