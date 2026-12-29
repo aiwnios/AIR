@@ -1275,7 +1275,7 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
           int regional_on = (f->x64_opt_flags & AIR_OPT_FEATURES)
               ? air_function_feature_enabled(f, AIR_OPT_FEATURE_REGIONAL_SPLIT)
               : (getenv("AIR_REGIONAL_SPLIT") && !strcmp(getenv("AIR_REGIONAL_SPLIT"), "1"));
-          int allow_inv = regional_on || ((f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) && f->is_aot);
+          int allow_inv = regional_on || (((f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) || f->heavy_opt) && f->is_aot);
           /* Scratch-register availability: lend L->tmp2 (r10) to loop homes
            * across blocks proven never to touch tmp2. */
           if (allow_inv && !AIR_X64_WIN64 && !f->nasms && !f->npins && !f->has_setjmp &&
