@@ -314,7 +314,7 @@ def main():
                 env["AIR_ALLOC_VERIFY"] = "1"
             if poison:
                 env["AIR_LOOP_FORWARD"] = "1"
-            args = [] if cc == host else ["--no-air-cross-ssa", "--no-air-cross-alloc", "--no-air-cross-simd"]
+            args = [] if cc == host else ["--no-air-cross-simd"]
             cp = sp.run([cc, tier, "-fno-asynchronous-unwind-tables", *args, *value, "-c", src, "-o", obj],
                         env=env, capture_output=True, check=True, text=True)
             sp.run([host, "-O2", obj, oracle, "-o", exe], check=True)
@@ -338,7 +338,9 @@ def main():
         aggressive_on = run(aircc, ("--air-loop-forward",), tier="-O3-aggressive", verify=True)
         assert aggressive[0] == aggressive_on[0] != aggressive_off[0]
         assert "loop-forward " in aggressive[2] and "loop-forward " not in aggressive_off[2]
-        for tier, opts in (("-O2", ()), ("-O3-aggressive", ("--air-schedule=fast",))):
+        for tier, opts in (("-O2", ()), ("-O3-aggressive", ("--air-schedule=fast",)),
+                           ("-O3-aggressive", ("--no-air-cross-ssa",)),
+                           ("-O3-aggressive", ("--no-air-cross-alloc",))):
             control = run(aircc, (*opts, "--no-air-loop-forward"), tier=tier)
             forced = run(aircc, (*opts, "--air-loop-forward"), tier=tier)
             assert control[0] == forced[0] and "loop-forward " not in forced[2]

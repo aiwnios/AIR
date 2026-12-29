@@ -163,7 +163,8 @@ def main(aircc, host):
                 if tier == "-O3":
                     assert refs("update") == 5  # two source loads, three stores
 
-        for flag in ("-g", "-fasynchronous-unwind-tables", "--no-air-c-scoped-mem2reg"):
+        for flag in ("-g", "-fasynchronous-unwind-tables", "--no-air-c-scoped-mem2reg",
+                     "--no-air-cross-ssa", "--no-air-cross-alloc", "--air-schedule=fast"):
             assert compile_obj("-O3", flag, ON) == compile_obj("-O3", flag, OFF)
 
         for arch in ("aarch64", "riscv64"):

@@ -347,7 +347,8 @@ def main(aircc, host):
         src.write_text(HEADER + POSITIVE.split("#include", 1)[0])
         for args in (("-O3",), ("-O3-aggressive",), ("-O2",), ("-O3", "--air-schedule=fast"),
                      ("-O3", "-g"), ("-O3", "-fasynchronous-unwind-tables"),
-                     ("-O3", "--no-air-c-scoped-mem2reg")):
+                     ("-O3", "--no-air-c-scoped-mem2reg"),
+                     ("-O3", "--no-air-cross-ssa"), ("-O3", "--no-air-cross-alloc")):
             asm = sp.check_output([aircc, *args, "-fverbose-asm", "-S", src, "-o", "-"], text=True)
             assert ("AIR SROA SSA nonentry: immutable=1" in asm) == (
                 args in (("-O3",), ("-O3-aggressive",))), args
@@ -359,7 +360,8 @@ def main(aircc, host):
 
         src.write_text(HEADER + FULL_COPIES)
         ref = run(host, "-O3", src)
-        for args in (("-O2",), ("-O3", "--air-schedule=fast")):
+        for args in (("-O2",), ("-O3", "--air-schedule=fast"),
+                     ("-O3", "--no-air-cross-ssa"), ("-O3", "--no-air-cross-alloc")):
             report = trace(*args)
             assert "locals_split=0 slices_created=0" in report or "AIR_SROA_TRACE" not in report, args
             assert run(aircc, obj) == ref

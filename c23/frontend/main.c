@@ -1156,13 +1156,21 @@ int main(int argc,char **argv) {
   if((native_cross_x64||native_cross_a64)&&native_cross_c){
     bool aggressive=cir_options.aggressive_aot&&!debug&&!cir_options.async_unwind&&
                     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
-    bool loop_eligible=native_cross_x64&&opt_tier==3&&!explicit_mabi&&!kernel&&
-      !debug&&!cir_options.async_unwind&&!cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
-    air_features_set(&cir_options.features,AIR_OPT_FEATURE_LOOP_FORWARD,
-      loop_eligible&&native_cross_option(loop_forward,aggressive));
     bool cross_default=aggressive||(native_cross_x64&&opt_tier>=2&&!debug&&
                                     !cir_options.async_unwind&&
                                     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path);
+    bool cross_requested=native_cross_option(cross_ssa,cross_default);
+    bool alloc_requested=native_cross_option(cross_alloc,cross_default);
+    /* SSA-specific native transforms share the producer's parent policy.
+     * This is a TU request, not a per-function allocation proof: small
+     * loops can still use their certified local fallback. */
+    bool native_ssa_policy=native_cross_x64&&cross_requested&&alloc_requested&&
+                           cir_options.schedule!=CIR_SCHEDULE_FAST;
+    bool loop_eligible=native_ssa_policy&&opt_tier==3&&!explicit_mabi&&!kernel&&
+      !debug&&!cir_options.async_unwind&&!cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_LOOP_FORWARD,
+      loop_eligible&&native_cross_option(loop_forward,aggressive));
+    if(native_cross_x64)cir_options.cross_licm_o3&=native_ssa_policy;
     cir_options.features_valid=true;
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES,
         native_cross_x64&&native_cross_c&&cir_options.scoped_mem2reg&&
@@ -1191,7 +1199,7 @@ int main(int argc,char **argv) {
     module.inline_constant_dispatch=air_features_test(&cir_options.features,AIR_OPT_FEATURE_C_INLINE_CONSTANT_DISPATCH);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_UNROLL_JAM,
       native_cross_x64&&aggressive&&!explicit_mabi&&cir_options.air_unroll&&unroll_jam);
-    bool sroa_eligible=native_cross_x64&&opt_tier>=2&&!debug&&!cir_options.no_sse&&
+    bool sroa_eligible=native_ssa_policy&&opt_tier>=2&&!debug&&!cir_options.no_sse&&
       !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
     bool sroa_o3=sroa_eligible&&opt_tier==3&&cir_options.scoped_mem2reg&&
       cir_options.schedule!=CIR_SCHEDULE_FAST&&!cir_options.async_unwind&&!module.lto;
@@ -1209,10 +1217,8 @@ int main(int argc,char **argv) {
       !cir_options.pgo_gen_path&&!cir_options.pgo_use_path);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_NARROW_STORE_LOAD,
         aggressive&&native_cross_x64&&!explicit_mabi&&x64_narrow_store_load);
-    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SSA,
-      native_cross_option(cross_ssa,cross_default));
-    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_ALLOC,
-      native_cross_option(cross_alloc,cross_default));
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SSA,cross_requested);
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_ALLOC,alloc_requested);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SIMD,
       native_cross_option(cross_simd,aggressive));
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_LOOP_LOANS,
