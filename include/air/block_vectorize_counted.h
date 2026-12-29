@@ -5136,15 +5136,16 @@ static int air_vp_emit_init(AirFunction *w, const AirFunction *f,
                                      .b = rv, .aux = 8});
         }
       }
-    } else if (p->vector_bytes == 64u && (bc->width == 8 || bc->width == 4) &&
+    } else if (p->is_x64 && !f->x64_no_sse && (p->vector_bytes == 16u || p->vector_bytes == 64u) &&
+               (bc->width == 8 || bc->width == 4) &&
                ((bc->width == 8 && (w->v[val].type == AIR_F64 || air_int_width(w->v[val].type) == 64)) ||
                 (bc->width == 4 && (w->v[val].type == AIR_F32 || air_int_width(w->v[val].type) >= 32)))) {
       unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
           .imm = (uint64_t)base_off});
       unsigned sv = air_vec_emit(w, (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_SVEC,
-          .vec_bytes = 64, .a = val, .imm = bc->width});
+          .vec_bytes = p->vector_bytes, .a = val, .imm = bc->width});
       air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
-          .vec_bytes = 64, .a = addr, .b = sv});
+          .vec_bytes = p->vector_bytes, .a = addr, .b = sv});
     } else if (p->vector_bytes != 64u && p->hreduce && !bc->xor_signbit && f->v[bc->val_id].op == AIR_LOAD &&
                ((unsigned)f->v[bc->val_id].aux & 15u) == bc->width) {
       /* Direct memory-to-vector splat from the invariant frame/scalar address! */
@@ -5301,14 +5302,12 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
   /* On x86-64 (128-bit XMM / 512-bit AVX-512F ZMM) and AArch64 (128-bit NEON
    * Q-registers), keep pure AIR_VPR_BIN temp chains in SIMD registers
    * (AIR_V128_LOAD -> LANE_RR -> STORE) instead of spilling intermediates to
-   * stack scratch slots. */
+   * stack scratch slots. x64_global_allocate() supports AIR_SVEC 16B ops directly. */
   int is_zmm = p->vector_bytes == 64u;
   int is_a64 = !p->is_x64 && !p->wide && p->vector_bytes == 16u &&
                !(f->target_features & AIR_FEATURE_SIMD128);
   uint8_t rr_vb = resident ? p->vector_bytes : is_zmm ? 64u : 16u;
-  int use_rr = resident || is_zmm || is_a64 || (p->is_x64 && !p->wide && !f->x64_no_sse &&
-      (!(f->x64_opt_flags & (AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_GRAPH_REGALLOC)) ||
-       f->nb <= 6));
+  int use_rr = resident || is_zmm || is_a64 || (p->is_x64 && !p->wide && !f->x64_no_sse);
   uint8_t temp_need_mem[AIR_VP_MAX_TEMPS] = {0};
   if (use_rr) {
     for (unsigned ri = 0; ri < p->nrecipes; ++ri) {
@@ -6607,11 +6606,9 @@ static inline unsigned air_cv_target_features(const AirFunction *f,
   if (f->march_explicit) {
     unsigned features = AIR_CPU_SSE2;
     if (f->target_features & AIR_FEATURE_SSE4_1) features |= AIR_CPU_SSE4_1;
-    if (f->use_avx) {
-      if (f->target_features & AIR_FEATURE_AVX2) features |= AIR_CPU_AVX | AIR_CPU_AVX2;
-      if (f->target_features & AIR_FEATURE_FMA3) features |= AIR_CPU_FMA3;
-      if (f->target_features & AIR_FEATURE_AVX512F) features |= AIR_CPU_AVX512F;
-    }
+    if (f->target_features & AIR_FEATURE_AVX2) features |= AIR_CPU_AVX | AIR_CPU_AVX2;
+    if (f->target_features & AIR_FEATURE_FMA3) features |= AIR_CPU_FMA3;
+    if (f->target_features & AIR_FEATURE_AVX512F) features |= AIR_CPU_AVX512F;
     return features;
   }
   if (!f->is_aot) {

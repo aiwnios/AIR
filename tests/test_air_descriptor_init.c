@@ -252,7 +252,7 @@ static void test_function_domains(void) {
             x.f.x64_icache_entry_align = 16; } while (0));
   CASE("function x64_select bit 128", x.f.x64_select = 128);
   CASE("function target_features unknown bit",
-       x.f.target_features = (uint16_t)(AIR_FEATURE_KNOWN_MASK + 1u));
+       x.f.target_features = (uint32_t)(AIR_FEATURE_KNOWN_MASK + 1u));
   CASE("function x64_opt_flags bit 20", x.f.x64_opt_flags = 1u << 20);
   { Fx x; base(&x); x.f.is_aot=1; x.f.x64_opt_flags=AIR_X64_OPT_AGGRESSIVE_AOT; assert(air_valid(&x.f)); }
   /* Optimization IDs are checked before indexing/shifting. Marked and
