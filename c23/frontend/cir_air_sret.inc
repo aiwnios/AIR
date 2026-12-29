@@ -109,12 +109,32 @@ static bool sret_local(const CirFn *fn, CirId id, CirType t, bool callee) {
   return false;
 }
 
+/* The back end already stores both INTEGER results to a fixed frame
+ * displacement. Use the final local for that home, avoiding a full-width
+ * reload from two narrow stores without extending any live ranges. */
+static bool pair_result_local(const Fn *s, const CirInst *call, const CirInst *copy,
+                              unsigned *budget) {
+  if (!s->module || !s->module->pair_leaves || s->placement || s->src->preserve_none ||
+      !call->sym || (call->call_flags & ~CIR_CALL_PRIVATE_DIRECT) ||
+      !pair_type(call->type) || !pair_type(copy->type) || !copy->a || copy->id || !*budget)
+    return false;
+  --*budget;
+  const CirBlock *entry = s->src->blocks;
+  for (size_t k = 0; k < entry->len; k++) {
+    const CirInst *i = entry->inst + k;
+    if (i->id == copy->a)
+      return i->op == CIR_LOCAL && i->imm == 16 && i->hi == 8 &&
+             (i->subop & CIR_LOCAL_PLAIN_RECORD) && !(i->subop & CIR_LOCAL_ADDR_TAKEN);
+  }
+  return false;
+}
+
 static void plan_sret(Fn *s) {
   const CirFn *fn = s->src;
   if (!s->scoped_mem2reg || !s->promote_entry_locals || s->llvm_module ||
       s->target != CIR_TARGET_X86_64 || s->debug || fn->ms_abi || fn->gnu_setjmp || fn->next_id > 8192) return;
   const CirBlock *ret = NULL;
-  unsigned nreturns = 0, budget = 16;
+  unsigned nreturns = 0, budget = 16, pair_budget = 8;
   for (size_t b = 0; b < fn->len; b++) {
     const CirBlock *bb = fn->blocks + b;
     if (bb->inst[bb->len-1].op == CIR_RETURN) { ret = bb; nreturns++; }
@@ -131,9 +151,9 @@ static void plan_sret(Fn *s) {
         continue;
       }
       if (copy->op != CIR_COPY || (copy->type.flags & (CIR_VOLATILE | CIR_ATOMIC | CIR_SEG_MASK)) ||
-          copy->b != i->id || copy->type.size != i->type.size ||
-          !sret_local(fn, copy->a, i->type, false)) continue;
-      budget--;
+          copy->b != i->id || copy->type.size != i->type.size) continue;
+      if (sret_local(fn, copy->a, i->type, false)) budget--;
+      else if (!pair_result_local(s, i, copy, &pair_budget)) continue;
       if (sret_private(s, fn, copy->a, i, NULL)) {
         s->values[i->id].sret_dest = copy->a;
         s->values[copy->a].vec_local_cand = false;

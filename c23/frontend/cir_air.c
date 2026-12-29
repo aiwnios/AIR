@@ -711,8 +711,13 @@ static unsigned call_result(Fn *s,CirId dest,const char *sym,unsigned addr,unsig
   }else if(abi){
     /* The ABI spill uses the raw frame displacement. x87 loads/stores
        do not require a 16-byte aligned temporary. */
-    result=frame(s,air_x64_result_home_bytes(abi),8);
-    result_slot=(int32_t)f->v[result].imm;
+    if(dest){
+      result_slot=s->values[dest].fixed_frame_offset;
+      result=put(s,AIR_FRAME_ADDR,AIR_U64,0,0,0,(uint64_t)(int64_t)result_slot);
+    }else{
+      result=frame(s,air_x64_result_home_bytes(abi),8);
+      result_slot=(int32_t)f->v[result].imm;
+    }
     ret=ptr_type();
   }
   unsigned fixed_slots=f->ncall_args-start; /* implicit sret is a fixed pointer */
@@ -1345,7 +1350,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
   case CIR_FCONST:return put(s,AIR_IMM,at,0,0,0,i->imm);
   case CIR_LOCAL:{
     unsigned addr=frame(s,i->imm,i->hi);
-    if(s->values[i->id].fixed_frame)
+    if(s->values[i->id].fixed_frame||(i->imm==16&&(i->subop&CIR_LOCAL_PLAIN_RECORD)))
       s->values[i->id].fixed_frame_offset=-s->f.frame_size;
     return addr;
   }
@@ -1578,6 +1583,9 @@ static unsigned lower(Fn *s,const CirInst *i) {
           ?air_cir_policy_c23_x64():air_cir_policy_c23_generic();
       pol.emit_call=cir_emit_shared_call;
       CirId dest=s->values[i->id].sret_dest;
+      /* Keep the copy if the entry local did not get a physical home. */
+      if(dest&&dest!=UINT_MAX&&reg_abi(call_ret)&&!s->values[dest].fixed_frame_offset)
+        dest=s->values[i->id].sret_dest=0;
       if(raw_return||raw_args||dest||!(s->cur_shared_node&&air_cir_lower_call(s->shared_cir,s,&pol,
             s->cur_shared_node,a,args,&x))){
         x=call_result(s,dest,i->sym,a,args,types,nargs,call_ret,cir_variadic(i),cir_nfixed(i));

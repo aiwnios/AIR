@@ -1165,6 +1165,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_scalar_abi_call COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/scalar_abi_call.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_pair_abi_call COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/pair_abi_call.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_pair_abi_leaf COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/pair_abi_leaf.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")

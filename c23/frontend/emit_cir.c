@@ -278,7 +278,7 @@ static CV ctmp(CL *c,Type *t,SrcLoc l){
   CirInst loc_inst={.op=CIR_LOCAL,.type=cir_type(c->ptr),.imm=t->size?t->size:1,.hi=align,.loc=l};
   if(t->kind==TY_STRUCT&&align==8&&
      ((c->m->sroa_record_snapshot&&t->size==24)||
-      (c->m->pair_leaves&&t->size==16&&c->f->result.size==16&&!c->inline_active&&!c->fn_escape_barrier))){
+      (c->m->pair_leaves&&t->size==16&&!c->inline_active&&!c->fn_escape_barrier))){
     unsigned budget=32;
     if(cplain_snapshot_type(t,&budget))loc_inst.subop|=CIR_LOCAL_PLAIN_RECORD;
   }
