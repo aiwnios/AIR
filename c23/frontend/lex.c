@@ -28,7 +28,9 @@ static void push_splice(size_t **off, size_t *count, size_t *cap, size_t pos) {
   }
   (*off)[(*count)++] = pos;
 }
-static Source prepare(const char *src) {
+/* Normalization only removes bytes. For a transferred file buffer the
+   write cursor never passes unread input, but the moved ranges can overlap. */
+static Source prepare(const char *src, char *owned) {
   size_t n = strlen(src), i = 0, k = 0, cap = 0;
   if (n >= 3 && memcmp(src, "\xef\xbb\xbf", 3) == 0) i = 3;
   const char *start = src + i, *end = src + n;
@@ -41,14 +43,14 @@ static Source prepare(const char *src) {
       if (bs + 1 < end && bs[1] == '\n') { first = bs; break; }
       p = bs + 1;
     }
-    if (!first) return (Source){.borrowed = start, .length = (size_t)(end - start)};
-    Source s = {.text = malloc((size_t)(end - start) + 1)};
+    if (!first) return (Source){.borrowed = start, .text = owned, .length = (size_t)(end - start)};
+    Source s = {.text = owned ? owned : malloc((size_t)(end - start) + 1)};
     if (!s.text) fe_error((SrcLoc){0}, "out of memory");
     const char *seg = start;
     const char *bs = first;
     for (;;) {
       size_t chunk = (size_t)(bs - seg);
-      if (chunk) { memcpy(s.text + k, seg, chunk); k += chunk; }
+      if (chunk) { memmove(s.text + k, seg, chunk); k += chunk; }
       push_splice(&s.off, &s.count, &cap, k);
       seg = bs + 2;
       const char *scan = seg;
@@ -62,18 +64,18 @@ static Source prepare(const char *src) {
       if (!bs) break;
     }
     size_t tail = (size_t)(end - seg);
-    if (tail) { memcpy(s.text + k, seg, tail); k += tail; }
+    if (tail) { memmove(s.text + k, seg, tail); k += tail; }
     s.text[k] = '\0';
     s.length = k;
     return s;
   }
-  Source s = {.text = malloc(n + 1)};
+  Source s = {.text = owned ? owned : malloc(n + 1)};
   if (!s.text) fe_error((SrcLoc){0}, "out of memory");
   while (i < n) {
     /* Only the last byte before a physical line ending can splice. */
     size_t len = strcspn(src + i, "\r\n");
     bool splice = i + len < n && len && src[i + len - 1] == '\\';
-    memcpy(s.text + k, src + i, len - splice);
+    memmove(s.text + k, src + i, len - splice);
     k += len - splice;
     i += len;
     if (i == n) break;
@@ -247,9 +249,8 @@ static inline void lex_write_tok(Tok *t, uint8_t kind, uint32_t hash,
   t->expansion_column = 0;
 }
 
-void fe_lex_cursor_init(FeLexCursor *c, const char *path, const char *input,
+static void init_cursor(FeLexCursor *c, const char *path, Source s,
                         bool assembler_cpp, bool keep_comments) {
-  Source s = prepare(input);
   *c = (FeLexCursor){
       .path = path,
       .text = s.borrowed ? s.borrowed : s.text,
@@ -265,6 +266,16 @@ void fe_lex_cursor_init(FeLexCursor *c, const char *path, const char *input,
       .keep_comments = keep_comments,
       .eof = false,
   };
+}
+
+void fe_lex_cursor_init(FeLexCursor *c, const char *path, const char *input,
+                        bool assembler_cpp, bool keep_comments) {
+  init_cursor(c, path, prepare(input, NULL), assembler_cpp, keep_comments);
+}
+
+void fe_lex_cursor_take(FeLexCursor *c, const char *path, char *input,
+                        bool assembler_cpp, bool keep_comments) {
+  init_cursor(c, path, prepare(input, input), assembler_cpp, keep_comments);
 }
 
 void fe_lex_cursor_free(FeLexCursor *c) {

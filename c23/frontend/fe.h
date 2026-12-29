@@ -332,6 +332,9 @@ typedef struct {
 } FeLexCursor;
 void fe_lex_cursor_init(FeLexCursor *c, const char *path, const char *input,
                         bool assembler_cpp, bool keep_comments);
+/* Transfer a writable file buffer for in-place normalization and cleanup. */
+void fe_lex_cursor_take(FeLexCursor *c, const char *path, char *input,
+                        bool assembler_cpp, bool keep_comments);
 void fe_lex_cursor_free(FeLexCursor *c);
 bool fe_lex_next_line(FeLexCursor *c, Tokens *dst,
                       const uint32_t *macro_filter, unsigned filter_words_mask,

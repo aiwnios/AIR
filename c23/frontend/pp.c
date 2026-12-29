@@ -3593,14 +3593,13 @@ static void process(PP *p, const char *path, const char *input, int idir,
   p->timestamp = NULL;
   p->system_header = inherit_system || (idir >= 0 && (size_t)idir >=
       p->opt->quote_dirs.len + p->opt->include_dirs.len);
-  /* Stream lexing line-by-line instead of materializing a full-file raw token
-   * array (~60 MiB saved on sqlite3.c). Keep `owned` alive until the cursor is
-   * freed because prepare() borrows clean UTF-8/LF buffers directly. */
-  char *owned = input ? NULL : (open_fd >= 0 ? fe_read_fd(open_fd, path, size_hint)
-                                             : fe_read(path));
   FeLexCursor cur;
-  fe_lex_cursor_init(&cur, path, owned ? owned : input,
-                     p->opt->assembler_cpp, p->opt->keep_comments);
+  if (input) {
+    fe_lex_cursor_init(&cur, path, input, p->opt->assembler_cpp, p->opt->keep_comments);
+  } else {
+    char *owned = open_fd >= 0 ? fe_read_fd(open_fd, path, size_hint) : fe_read(path);
+    fe_lex_cursor_take(&cur, path, owned, p->opt->assembler_cpp, p->opt->keep_comments);
+  }
   /* Pre-size the PP output vector once for the primary TU so clean lines
    * lex directly into `out` without 15+ doubling realloc+page-fault cycles. */
   if (primary && cur.length >= 64) {
@@ -3998,7 +3997,6 @@ static void process(PP *p, const char *path, const char *input, int idir,
   /* Definitions and output own their Tok records, not this cursor or buffer. */
   free(line_buf.data);
   fe_lex_cursor_free(&cur);
-  free(owned);
   p->pool = parent_pool;
   if (local.first) {
     TokenBlock *tail = local.first;
