@@ -95,3 +95,22 @@ in all six cases. TinyCC O3 had 25% more frame operands. Compile CPU
 varied by workload and enabled runtime medians were lower in this sample.
 The variation between identical-output arms and the small sample make
 timing gains uncertain. Keep the experiment opt-in.
+
+### Renaming scratch when numbering is disabled
+
+The dominator walk uses slot versions, undo records and predecessor ordinals
+in every mode. Its value-numbering hash and occurrence/key arrays are only
+consumed by GVN or PRE. Allocate those arrays only when at least one of those
+requests is active; their size and lifetime stay unchanged otherwise.
+
+Measured against `9e2d4cb1` on x86-64: the two renamer allocation sites made
+220 instead of 440 allocations across 49 SQLite, Lua, zlib and xxHash source
+files, requesting 1,183,684 rather than 11,188,132 cumulative bytes (−89.4%).
+This is not a peak RSS or compile-time measurement. The scratch-only control
+produced identical native objects across 160 TUs (including AIR, Git and
+CPython), and 49/49 objects with GVN separately enabled and 49/49 with PRE
+enabled. Strict self-host verified 56/56 TUs per stage, all 59 stage 2/3
+artifact digests, and nine smoke/driver/preprocessor checks. The production
+renamer is preprocessor-equivalent to the tested enabled experiment; unrelated
+literal-phi experiments are excluded. No timing claims are made because the
+benchmark core's SMT sibling was busy.

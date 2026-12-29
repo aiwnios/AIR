@@ -414,15 +414,22 @@ static inline int air_cross_rename(AirCross *x) {
   unsigned m = f->nv, n = g->n, h = 16;
   while (h < 2 * m)
     h *= 2;
-  AirGvn vn = {.mask = h - 1};
-  unsigned *buf = calloc(h + 3 * (m + 1) + x->np + f->nvars + g->off[n], sizeof *buf);
+  unsigned ids = m + 1;
+  /* With value numbering and PRE disabled, this walk only versions slots,
+   * aliases and copies. No hash key, previous occurrence or leader is ever
+   * read or written on that path. Do not reserve scratch for those tables. */
+  if (!x->request->gvn && !x->request->pre) h = ids = 0;
+  AirGvn vn = {.mask = h ? h - 1 : 0};
+  unsigned *buf = calloc(h + 2 * ids + m + 1 + x->np + f->nvars + g->off[n], sizeof *buf);
   if (!buf)
     return 0;
-  vn.keys = calloc(m + 1, sizeof *vn.keys);
-  if (!vn.keys)
-    goto fail;
+  if (ids) {
+    vn.keys = calloc(ids, sizeof *vn.keys);
+    if (!vn.keys)
+      goto fail;
+  }
   vn.hash = buf;
-  unsigned *last = buf + h, *prev = last + m + 1, *undo = prev + m + 1, *cur = undo + m + 1 + x->np,
+  unsigned *last = buf + h, *prev = last + ids, *undo = prev + ids, *cur = undo + m + 1 + x->np,
            *ordinal = cur + f->nvars;
   for (unsigned b = 0; b < n; b++)
     for (unsigned j = g->roff[b]; j < g->roff[b + 1]; j++)
