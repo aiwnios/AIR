@@ -264,12 +264,13 @@ int main(void) {
     return 0;
 }
 """)
+        run("gcc", "-c", "async-host.c", "-o", "async-host.o")
         results = []
         for driver in ("gcc",cc):
             run(driver,"-O2","-fasynchronous-unwind-tables","-c","async-frame.c","-o","async-frame.o")
             rows = run("readelf","--debug-dump=frames","async-frame.o",stdout=sp.PIPE).stdout
             assert "FDE" in rows and "rbp" in rows and "rsp" in rows, rows
-            run("gcc","async-host.c","async-frame.o","-o","async-frame")
+            run("gcc","async-host.o","async-frame.o","-o","async-frame")
             results.append(int(run(str(root/"async-frame"),stdout=sp.PIPE).stdout))
         assert results[0] == results[1] and results[0] >= 24, results
         run(cc,"-fasynchronous-unwind-tables","-fno-asynchronous-unwind-tables",
@@ -305,13 +306,14 @@ int main(void){
                 run(driver,"-O0",fixture+".c","-o",fixture)
                 run(str(root/fixture))
         alloca_fixture = Path(__file__).with_name("frontend")
+        run("gcc", "-c", str(alloca_fixture/"gnu_alloca_host.c"), "-o", "alloca-host.o")
         for driver in ("gcc",cc):
             for opt in ("-O0","-O2"):
                 run(driver,"-std=gnu11",opt,"-c",str(alloca_fixture/"gnu_alloca_candidate.c"),
                     "-o","alloca-gate.o")
                 external = run("nm","-u","alloca-gate.o",stdout=sp.PIPE).stdout
                 assert not any(line.split()[-1]=="alloca" for line in external.splitlines()), external
-                run("gcc",str(alloca_fixture/"gnu_alloca_host.c"),"alloca-gate.o","-o","alloca-gate")
+                run("gcc","alloca-host.o","alloca-gate.o","-o","alloca-gate")
                 run(str(root/"alloca-gate"))
         (root/"alloca-off.c").write_text(
             "void *alloca(unsigned long n); void *f(unsigned long n) { return alloca(n); }")
