@@ -51,3 +51,38 @@ the freshly built unmodified main compiler. No change to stock codegen
 was observed in this corpus. The optional backward-layout experiment
 remains available: LZ4 O3 improved 2.99% in cycles, but SQLite index
 regressed 2.1%; evidence is mixed, so do not promote it.
+
+## Fixed build and native SSA policy
+
+Rebased the cleanup onto official main `0d8f1423fa6e37ae576f4968da2fd54512f3bfb0`
+with the independent frontend and backend compile-time series. Four already
+validated, default-on implementations no longer have CMake on/off switches:
+loop-PHI branch proofs, loop-header test proofs, guarded unrolling on SysV
+x64 only, and the large C home-binding vector. Ordinary optimization-tier,
+architecture and per-function admission checks remain. Keep the separately
+measured mixed-result backward-layout opt-in and regular host-tool,
+allocator, target, sanitizer and integrated-assembler build settings.
+
+The native scalar residency allocator uses `AirCrossRequest.native_scalar_residency`
+and the producer's existing typed cross-SSA/allocate feature selections. It
+is the default for eligible native SysV x64 C at O2 and O3, not an ambient
+environment or CMake choice. The old `AIR_X64_SSA_RESIDENCY`,
+`AIR_X64_SSA_LICM` and `AIR_RA_DEBUG_FUNCTIONS` overrides are retired. Trace
+and verification controls remain diagnostic. The native SSA-specific SROA
+copy-out/snapshot, cross-SSA LICM and loop-forward paths require the parent
+cross-SSA and allocation requests and a non-FAST schedule. An explicit
+child request cannot revive a disabled parent. The independent basic CIR
+SROA and legacy AIR LICM remain available; a smaller function may use its
+certified local fallback when the native policy is requested without a
+successful large-function allocation trial. No target/ABI eligibility was
+widened. The typed cross-SSA/allocate controls are retained for target
+policy and differential tests, not duplicated in the environment.
+
+The combined clean source checkpoint `d2bb9c99` passed all 26 focused tests,
+including exact retired-env/typed-parent/FAST assertions, and 348/348
+freshly compiled byte-identical objects (87 pinned TUs at O0, O2, O3 and
+O3-aggressive). The reference compiler was built from exact 0d8f1423 (SHA-256
+`5980df1a70bf9a8a8e9365da15f3534be603fd1149988308173e7a32245a8a90`). No
+runtime speedup is implied by identical code. Full local non-JDK CTest
+had 569 passes, three skips and the same two inherited fixture failures.
+Those corrections belong to a separate test-only commit.
