@@ -145,6 +145,7 @@ typedef struct {
   CirId return_local;
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
   bool has_vector_ops;
+  bool has_wide_int,has_overaligned_register_return,has_memory_return; /* necessary typed admission facts */
   bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg,indirect_ssa;
   bool pn_private_entry_homes;
   unsigned promoted_locals,block_homes,block_reads,block_writes,sroa_immutable;
@@ -1158,7 +1159,10 @@ static unsigned lower(Fn *s,const CirInst *i) {
   if(i->op==CIR_OVERFLOW){
     unsigned a=get(s,i->a),b=get(s,i->b);return lower_overflow(s,i,a,b);
   }
-  unsigned wide_result=0;if(wllvm(s,i,&wide_result)||wlower(s,i,&wide_result))return wide_result;
+  /* prepare() sees every CIR type, including memory stores with no ID.
+     Operands of wide integer operations are typed CIR definitions. */
+  unsigned wide_result=0;
+  if(s->has_wide_int&&(wllvm(s,i,&wide_result)||wlower(s,i,&wide_result)))return wide_result;
   CirType t=i->type,l=i->a?s->values[i->a].type:(CirType){0};
   unsigned a=i->a?get(s,i->a):0,b=i->b?get(s,i->b):0;
   if(s->llvm_module&&(llvm_ext_type(t)||llvm_ext_type(l))){
@@ -1837,6 +1841,9 @@ static void prepare(Fn *s) {
     !c->gnu_setjmp&&!c->variadic&&!c->has_alloca&&!c->noipa;
   if(large_frame)s->rematerialize_frame=true;
   unsigned label_blocks=0;
+  /* A memory-result optimization needs either the function's own hidden
+     return buffer or a memory-returning call. */
+  s->has_memory_return=bymemory(c->result);
   bool indirect_dispatch=false,lowbits_may_cycle=false;
   const bool guard_lowbits=s->lowbits_operands&&
     (f->loop_vectorize||s->lowbits_guard_loops);
@@ -1890,6 +1897,8 @@ static void prepare(Fn *s) {
        requires a private jump block for its false edge. */
     if(term->op==CIR_BRANCH&&term->no!=j+2&&!invert_for_fallthrough(s,term,j+2))f->nb++;
     for(size_t k=0;k<b->len;k++){const CirInst *i=&b->inst[k];
+      if(awide(i->type))s->has_wide_int=true;
+      if(i->op==CIR_CALL&&bymemory(i->type))s->has_memory_return=true;
       if(i->id){
         Value *v=&s->values[i->id];
         *v=(Value){.type=i->type,.block=(unsigned)j+1};
@@ -1919,8 +1928,10 @@ static void prepare(Fn *s) {
           v->vec_bytes=(uint8_t)i->imm;
         }
         if(i->op==CIR_CALL&&!cir_ms_abi(i)&&s->target!=CIR_TARGET_AIRBC&&
-           i->type.kind==CIR_AGG&&reg_abi(i->type)&&i->type.align>8)
+           i->type.kind==CIR_AGG&&reg_abi(i->type)&&i->type.align>8){
           v->reg_ret_candidate=true;
+          s->has_overaligned_register_return=true;
+        }
       }
       if(i->op==CIR_VECTOR_MEM)s->has_vector_ops=true;
       if(i->op==CIR_CALL&&s->source_heat_hints&&i->sym&&i->call&&i->call->source_cold){
@@ -2003,7 +2014,8 @@ static void prepare(Fn *s) {
     vec_cast_src=calloc(c->next_id,sizeof *vec_cast_src);
   for(size_t j=0;j<c->len;j++)for(size_t k=0;k<c->blocks[j].len;k++){
     const CirInst *i=&c->blocks[j].inst[k];export_if(s,j+1,i->a);export_if(s,j+1,i->b);
-    call_result_use(s,i);
+    if(s->has_overaligned_register_return)
+      call_result_use(s,i);
     if(s->forward_local_stores)local_use(s,i);
     if(large_switch&&s->scoped_mem2reg)dispatch_pointer_use(s,j==0,i);
     if(s->promote_entry_locals)entry_local_use(s,j+1,i);
@@ -2014,7 +2026,8 @@ static void prepare(Fn *s) {
       export_if(s,j+1,ca->ops[n].address);export_if(s,j+1,ca->ops[n].value);
     }
   }
-  plan_sret(s);
+  if(s->has_memory_return)
+    plan_sret(s);
   if(vec_cast_src){
     for(unsigned n=1;n<c->next_id;n++){
       Value *v=&s->values[n];
