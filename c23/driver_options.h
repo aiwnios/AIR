@@ -37,7 +37,6 @@ static inline const C23Target *c23_target(const char *spelling) {
 }
 
 #define C23_X64_SELECTORS(X) \
-  X("narrow-eq-mem", AIR_X64_SELECT_NARROW_EQ_MEM) \
   X("label-dispatch", AIR_X64_SELECT_LABEL_DISPATCH) \
   X("graph-leaf-remat", AIR_X64_SELECT_GRAPH_LEAF_REMAT) \
   X("label-mask", AIR_X64_SELECT_LABEL_MASK) \

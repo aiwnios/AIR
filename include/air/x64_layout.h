@@ -5769,44 +5769,6 @@ static X64LowStoreSinks x64_store_only_loads(const AirFunction *f,const X64Layou
   return out;
 }
 
-/* MOVZX r,[p]; CMP r,imm; JE/JNE -> CMP byte/word [p],imm; JE/JNE.
- * Preserve the original read point, effective address and byte count. Only ZF
- * is observable; sign/order predicates and non-representable constants decline.
- * A last[] test alone does not exclude earlier or opaque additional consumers. */
-static int x64_narrow_eq_load(const AirFunction *f, const AirAllocation *a,
-                              const X64Layout *L, const AirBlock *b, int cid) {
-#if defined(AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM) && AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM && !AIR_X64_WIN64
-  if (!(f->x64_select & AIR_X64_SELECT_NARROW_EQ_MEM) || cid < 0 || f->nasms || f->npins || f->has_setjmp || f->x64_gnu_setjmp || L->abi.explicit_profile || f->x64_cfi || f->bc_fail_fn ||
-      f->x64_debug || a->spill[cid] == AIR_MASKED_BRANCH_FUSED)
-    return -1;
-  const AirValue *cmp = &f->v[cid];
-  if (cmp->op != AIR_ICMP) return -1;
-  unsigned id = cmp->a;
-  if ((cmp->aux != AIR_CC_EQ && cmp->aux != AIR_CC_NE) || id < b->start ||
-      id >= (unsigned)cid || b->end-id > 24 || a->last[id] != (unsigned)cid+1)
-    return -1;
-  const AirValue *ld = &f->v[id], *imm = &f->v[cmp->b];
-  if (ld->op != AIR_LOAD || (ld->aux != 1 && ld->aux != 2) ||
-      air_int_width(ld->type) < (unsigned)ld->aux*8u || imm->op != AIR_IMM ||
-      imm->imm > (ld->aux == 1 ? UINT8_MAX : UINT16_MAX))
-    return -1;
-  /* Only the ordinary base+disp load arm; never bypass frame or SIB proofs. */
-  const X64AddrPlan *ap = x64_addr_plan_at(L, id, 0);
-  int mode = a->spill[ld->a];
-  if ((ap && (ap->is_multi || ap->index != X64_ADDR_NONE || ap->base == X64_ADDR_FRAME_BASE)) ||
-      x64_promoted_frame_reg(f,L,ld->a) >= 0 || f->v[ld->a].op == AIR_FRAME_ADDR ||
-      mode == AIR_FRAME_FOLDED || mode == X64_SCALED_ADDRESS ||
-      mode == X64_STRUCT_ADDRESS || mode == X64_INDEX_ADDRESS) return -1;
-  for (unsigned j=id+1; j<b->end; ++j)
-    if (j != (unsigned)cid && f->v[j].op != AIR_IMM && f->v[j].op != AIR_NOP)
-      return -1;
-  return (int)id;
-#else
-  (void)f; (void)a; (void)L; (void)b; (void)cid;
-  return -1;
-#endif
-}
-
 static inline void x64_vzeroupper(X64Stream *s) {
   x64_put(s, 0xc5, 1);
   x64_put(s, 0xf8, 1);
@@ -6051,8 +6013,7 @@ static inline int x64_fold_load_address(const AirFunction *f, const AirAllocatio
 static inline int x64_try_fold_mem_alu(const AirFunction *f,
                                        const AirAllocation *a,
                                        const X64Layout *L, const AirBlock *b,
-                                       unsigned i, int fused_cmp,
-                                       int eq_mem_load, X64MemOpnd *mo) {
+                                       unsigned i, int fused_cmp, X64MemOpnd *mo) {
   if (!(f->x64_opt_flags & (AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_REMAT)))
     return 0;
   if (i <= b->start || i >= b->end || !a->last[i]) return 0;
@@ -6066,7 +6027,7 @@ static inline int x64_try_fold_mem_alu(const AirFunction *f,
     --ld;
     if (!x64_is_zero_emit_node(f, a, ld)) break;
   }
-  if (!a->last[ld] || (int)ld == eq_mem_load) return 0;
+  if (!a->last[ld]) return 0;
   const AirValue *v = &f->v[i];
   const AirValue *m = &f->v[ld];
   if (m->op != AIR_LOAD || air_int_width(m->type) != 64 ||
@@ -6880,7 +6841,6 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
     }
 
-    int eq_mem_load = x64_narrow_eq_load(f,a,L,b,fused_cmp);
     X64LowStoreSinks low_sinks={0};
     if(L->narrow_store_load)low_sinks=x64_store_only_loads(f,L,b);
 
@@ -6922,7 +6882,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         while (nxt < b->end && x64_is_zero_emit_node(f, a, nxt)) ++nxt;
         if (nxt < b->end) {
           X64MemOpnd fold_chk;
-          if (x64_try_fold_mem_alu(f, a, L, b, nxt, fused_cmp, eq_mem_load, &fold_chk) &&
+          if (x64_try_fold_mem_alu(f, a, L, b, nxt, fused_cmp, &fold_chk) &&
               fold_chk.load_id == i)
             continue;
         }
@@ -7357,7 +7317,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         {
           X64MemOpnd mo;
           if (v->op != AIR_MUL &&
-              x64_try_fold_mem_alu(f, a, L, b, i, fused_cmp, eq_mem_load, &mo)) {
+              x64_try_fold_mem_alu(f, a, L, b, i, fused_cmp, &mo)) {
             if (x64_reg_at(a, mo.other_id, s->value_pos) != (int)dst) {
               if (mo.base_reg == dst) {
                 x64_mov(s, L->tmp1, mo.base_reg);
@@ -7517,7 +7477,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       case AIR_ICMP: {
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
         X64MemOpnd mo;
-        if (x64_try_fold_mem_alu(f, a, L, b, i, fused_cmp, eq_mem_load, &mo)) {
+        if (x64_try_fold_mem_alu(f, a, L, b, i, fused_cmp, &mo)) {
           unsigned lhs = x64_read_gpr(s, f, a, L, mo.other_id, L->tmp0);
           x64_mem_alu_scaled_disp(s, mo.mem_lhs ? 0x39u : 0x3bu, mo.wide, lhs,
                                   mo.base_reg, mo.index_reg, mo.scale, mo.disp);
@@ -7839,9 +7799,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
                        : x64_read_gpr(s, f, a, L, ap->base, L->tmp1);
           }
           if (ap->index == X64_ADDR_NONE) {
-            if ((int)i == eq_mem_load) {
-              x64_cmp_narrow_mem_imm(s, base, disp, width, f->v[f->v[fused_cmp].b].imm);
-            } else if (is_f64) {
+            if (is_f64) {
               unsigned xdst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
               x64_scalar_load(s, xdst, base, disp, v->type == AIR_F32);
               x64_store_result_xmm(s, a, L, i, xdst);
@@ -7891,9 +7849,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             x64_frame_address(s, addr, fdisp);
           else
             addr = x64_read_gpr(s, f, a, L, v->a, addr);
-          if ((int)i == eq_mem_load) {
-            x64_cmp_narrow_mem_imm(s, addr, disp, width, f->v[f->v[fused_cmp].b].imm);
-          } else if (is_f64) {
+          if (is_f64) {
             unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
             x64_scalar_load(s, dst, addr, disp, v->type == AIR_F32);
             x64_store_result_xmm(s, a, L, i, dst);
@@ -10243,11 +10199,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         site = x64_jcc_rel32(s, invert ? 0x5u /* jne */ : 0x4u /* je */);
       } else if (fused_cmp >= 0 || flags_copy >= 0) {
         const AirValue *cv = &f->v[b->result];
-        if (flags_copy < 0 && eq_mem_load < 0) {
+        if (flags_copy < 0) {
           X64MemOpnd mo;
           if (fused_cmp >= 0 &&
-              x64_try_fold_mem_alu(f, a, L, b, (unsigned)fused_cmp, fused_cmp,
-                                   eq_mem_load, &mo)) {
+              x64_try_fold_mem_alu(f, a, L, b, (unsigned)fused_cmp, fused_cmp, &mo)) {
             unsigned lhs = x64_read_gpr(s, f, a, L, mo.other_id, L->tmp0);
             x64_mem_alu_scaled_disp(s, mo.mem_lhs ? 0x39u : 0x3bu, mo.wide, lhs,
                                     mo.base_reg, mo.index_reg, mo.scale, mo.disp);

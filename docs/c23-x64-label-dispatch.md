@@ -21,16 +21,10 @@ fault instruction addresses are not promised to match between optimized builds.
 
 ### Selection in native C builds
 
-On SysV x86-64, when a selector is built in, AIRcc requests the reviewed
-narrow equality-load and label-table selectors at `-O3`. Each still
-has to match its own legality conditions. Use `--no-air-x64-narrow-eq-mem` or `--no-air-x64-label-dispatch` independently to
-exclude a selector. The positive forms request just that selector even at a
-lower tier. The last explicit setting for a selector wins. `--air-opt-stats -S`
-reports the requested mask per function (bits 2 and 4 respectively), not a
-count of successful folds.
+On SysV x86-64, when the label-table selector is built in, AIRcc requests it at `-O3` subject to its legality checks. Use `--no-air-x64-label-dispatch` to exclude it, or the positive form to request it even at a lower tier. The last explicit setting wins. `--air-opt-stats -S` reports the requested selector mask (bit 4), not a count of successful folds.
 
-Without explicit requests, O2 and cheaper tiers keep both off. Raw AIR,
+Without an explicit request, O2 and cheaper tiers keep it off. Raw AIR,
 JIT, HolyC, non-x64, kernel, custom ABI and MS-ABI entry points do not inherit
-the C AOT policy. The two CMake switches govern availability, not implicit
+the C AOT policy. The CMake switch governs availability, not implicit
 execution. An embedder may set `AirFunction.x64_select` explicitly. Its zero
-default leaves both matchers off, regardless of build configuration.
+default leaves the matcher off, regardless of build configuration.

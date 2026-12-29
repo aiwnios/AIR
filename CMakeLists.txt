@@ -34,10 +34,6 @@ target_include_directories(air_headers INTERFACE
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_compile_features(air_headers INTERFACE c_std_11)
-option(AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM "Fold single-use narrow memory equality branches on x64 SysV" OFF)
-if(AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM)
-  target_compile_definitions(air_headers INTERFACE AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM=1)
-endif()
 option(AIR_EXPERIMENTAL_LOOP_PHI_BRANCH "Fold proven natural-loop PHI comparisons" ON)
 option(AIR_EXPERIMENTAL_LOOP_TEST "Fold a loop-header test proven by every incoming edge" ON)
 target_compile_definitions(air_headers INTERFACE
@@ -1015,8 +1011,7 @@ if(AIR_BUILD_TESTS)
          AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
         add_test(NAME air_c23_x64_narrow_eq_memory COMMAND "${Python3_EXECUTABLE}"
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_narrow_eq_memory.py"
-          "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}"
-          "$<BOOL:${AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM}>")
+          "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
       endif()
       add_test(NAME air_c23_x64_add_immediate COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_add_immediate.py"
@@ -1181,7 +1176,6 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_label_mask.py" "$<TARGET_FILE:aircc>")
       add_test(NAME air_c23_x64_selector_tiers COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_selector_tiers.py" "$<TARGET_FILE:aircc>"
-        "$<BOOL:${AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM}>"
         "$<BOOL:${AIR_EXPERIMENTAL_X64_LABEL_DISPATCH}>")
     endif()
     set_tests_properties(air_c23_x64_label_calls PROPERTIES TIMEOUT 60)

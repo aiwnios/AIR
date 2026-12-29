@@ -1104,10 +1104,8 @@ int main(int argc,char **argv) {
       !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
     cir_options.x64_icache_elf_entry=(cir_options.air_icache_layout||
       cir_options.x64_icache_layout_default)&&!debug&&!cir_options.async_unwind;
-    unsigned defaults=opt_tier==3 ? (AIR_X64_SELECT_NARROW_EQ_MEM |
-      AIR_X64_SELECT_LABEL_DISPATCH) : 0;
-    unsigned built=(AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM ? AIR_X64_SELECT_NARROW_EQ_MEM : 0) |
-      (AIR_EXPERIMENTAL_X64_LABEL_DISPATCH ? AIR_X64_SELECT_LABEL_DISPATCH : 0);
+    unsigned defaults=opt_tier==3 ? AIR_X64_SELECT_LABEL_DISPATCH : 0;
+    unsigned built=AIR_EXPERIMENTAL_X64_LABEL_DISPATCH ? AIR_X64_SELECT_LABEL_DISPATCH : 0;
     /* Label-mask is an O3-only C AOT policy even if a lower tier asked to
        enable it. No debug/unwind emission: their label/PC maps stay unchanged. */
     if(opt_tier==3 && !debug && !cir_options.async_unwind) {
