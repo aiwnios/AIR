@@ -457,24 +457,6 @@ typedef struct {
   const char *clone_name;
 } CirSpecVariant;
 
-/* Gathering and rewriting must derive the same normalized tuple and
- * compare exactly the participating parameters. The cap comes from the
- * cloneable/sensitive-parameter screen, not from caller arity. */
-static uint32_t cir_spec_tuple(const CirInst *i,const CirFn *callee,uint32_t sensitive,
-                               const uint8_t *is_c,const uint64_t *cval,
-                               const CirType *cty,size_t n,uint64_t *vals){
-  const CirId *args=cir_args(i);
-  uint32_t mask=0;
-  for(size_t p=0;p<callee->nparams;p++){
-    if(!(sensitive&(1u<<(unsigned)p)))continue;
-    CirId aid=args[p];
-    if(aid<n&&is_c[aid]&&cir_spec_same_int_type(cty[aid],callee->params[p])){
-      mask|=1u<<(unsigned)p;
-      vals[p]=cir_spec_norm(cval[aid],callee->params[p]);
-    }
-  }
-  return mask;
-}
 static bool cir_spec_variant_matches(const CirSpecVariant *v,uint32_t mask,
                                       const uint64_t *vals,size_t nparams){
   if(v->mask!=mask)return false;
@@ -486,24 +468,74 @@ static bool cir_spec_variant_matches(const CirSpecVariant *v,uint32_t mask,
 #include "cir_spec_depths.h"
 
 /* Collect per-id constant map for a caller function. */
-static void cir_spec_scan_consts(const CirFn *f, uint8_t *is_c, uint64_t *cval,
-                                 CirType *cty, size_t n) {
+/* Folding replaces instructions in place and never moves or deletes calls.
+ * Keep call order (including block numbers for heat weighting), and refresh
+ * argument facts only when the caller changes. Clones have their own sites. */
+typedef struct {
+  CirInst *call;
+  size_t block;
+  int target;
+  uint32_t known, forwarded;
+  uint64_t vals[CIR_SPEC_MAX_PARAMS];
+} CirSpecSite;
+
+typedef struct {
+  CirSpecSite *sites;
+  size_t len, cap;
+} CirSpecCalls;
+
+static void cir_spec_record(CirSpecCalls *calls, CirInst *call, size_t block, int target) {
+  if (calls->len == calls->cap) {
+    size_t cap = calls->cap ? calls->cap * 2 : 2;
+    if (cap < calls->cap || cap > SIZE_MAX / sizeof *calls->sites)
+      fe_error(call->loc, "too many specialization sites");
+    CirSpecSite *sites = realloc(calls->sites, cap * sizeof *sites);
+    if (!sites) fe_error(call->loc, "out of memory");
+    calls->sites = sites;
+    calls->cap = cap;
+  }
+  calls->sites[calls->len++] = (CirSpecSite){.call=call, .block=block, .target=target};
+}
+
+static void cir_spec_refresh(const CirModule *m, size_t fi, CirSpecCalls *calls) {
+  const CirFn *f = m->fns[fi];
+  if (!calls->len) return;
+  size_t n = (size_t)f->next_id + 1;
+  typedef struct { const CirInst *def; uint64_t value; } Fact;
+  Fact *facts = calloc(n, sizeof *facts);
+  if (!facts) fe_error(f->loc, "out of memory");
   for (size_t b = 0; b < f->len; b++) {
     const CirBlock *bb = &f->blocks[b];
     for (size_t k = 0; k < bb->len; k++) {
       const CirInst *i = &bb->inst[k];
-      if (!i->id || i->id >= n || !cir_spec_int_type(i->type)) continue;
-      if (i->op == CIR_CONST) {
-        is_c[i->id] = 1;
-        cval[i->id] = cir_spec_norm(i->imm, i->type);
-        cty[i->id] = i->type;
-      } else if (i->op == CIR_CAST && i->a < n && is_c[i->a]) {
-        is_c[i->id] = 1;
-        cval[i->id] = cir_spec_norm(cval[i->a], i->type);
-        cty[i->id] = i->type;
+      if (!i->id || i->id >= n) continue;
+      if (i->op == CIR_PARAM)
+        facts[i->id].def = i;
+      else if (i->op == CIR_CONST && cir_spec_int_type(i->type))
+        facts[i->id] = (Fact){i, cir_spec_norm(i->imm, i->type)};
+      else if (i->op == CIR_CAST && i->a < n && facts[i->a].def &&
+               facts[i->a].def->op != CIR_PARAM && cir_spec_int_type(i->type))
+        facts[i->id] = (Fact){i, cir_spec_norm(facts[i->a].value, i->type)};
+    }
+  }
+  for (size_t j = 0; j < calls->len; j++) {
+    CirSpecSite *site = &calls->sites[j];
+    const CirFn *callee = m->fns[site->target];
+    const CirId *args = cir_args(site->call);
+    site->known = site->forwarded = 0;
+    for (size_t p = 0; p < callee->nparams; p++) {
+      if (args[p] >= n) continue;
+      Fact arg = facts[args[p]];
+      if (!arg.def) continue;
+      if (arg.def->op == CIR_PARAM) {
+        if (callee == f && arg.def->imm == p) site->forwarded |= 1u << p;
+      } else if (cir_spec_same_int_type(arg.def->type, callee->params[p])) {
+        site->known |= 1u << p;
+        site->vals[p] = cir_spec_norm(arg.value, callee->params[p]);
       }
     }
   }
+  free(facts);
 }
 
 static bool cir_spec_call_matches_fn(const CirInst *i, const CirFn *callee) {
@@ -573,6 +605,7 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
     idx = cir_name_index_lookup(m, htab, hcap, m->links[l].target);
     if (idx >= 0) escaped[idx] = 1;
   }
+  CirSpecCalls *calls = fe_alloc((orig_len + CIR_SPEC_MAX_CLONES_TU) * sizeof *calls);
   for (size_t fi = 0; fi < orig_len; fi++) {
     const CirFn *caller = m->fns[fi];
     if (!caller) continue;
@@ -590,11 +623,25 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
           }
         } else if (i->op == CIR_CALL && i->sym) {
           int idx = cir_name_index_lookup(m, htab, hcap, i->sym);
-          if (idx >= 0 && !cir_spec_call_matches_fn(i, m->fns[idx]))
-            escaped[idx] = 1;
+          if (idx < 0 || escaped[idx]) continue;
+          if (!cir_spec_call_matches_fn(i, m->fns[idx])) escaped[idx] = 1;
+          else if (caller->next_id) cir_spec_record(&calls[fi], &bb->inst[k], b, idx);
         }
       }
     }
+  }
+
+  /* A later reference may have disqualified an earlier direct call. */
+  for (size_t fi = 0; fi < orig_len; fi++) {
+    CirSpecCalls *c = &calls[fi];
+    size_t out = 0;
+    for (size_t j = 0; j < c->len; j++) {
+      if (escaped[c->sites[j].target]) continue;
+      if (out != j) c->sites[out] = c->sites[j];
+      out++;
+    }
+    c->len = out;
+    cir_spec_refresh(m, fi, c);
   }
 
   /* Sub-pass B: All-callers constant argument propagation (up to 2 rounds). */
@@ -606,57 +653,21 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
       memset(pstate, 0, orig_len * sizeof *pstate);
       memset(ncalls, 0, orig_len * sizeof *ncalls);
       for (size_t fi = 0; fi < orig_len; fi++) {
-        const CirFn *caller = m->fns[fi];
-        if (!caller || !caller->len || !caller->next_id) continue;
-        size_t n = (size_t)caller->next_id + 1u;
-        uint8_t *is_c = calloc(n, 1);
-        uint64_t *cval = calloc(n, sizeof *cval);
-        CirType *cty = calloc(n, sizeof *cty);
-        int16_t *param_of = malloc(n * sizeof *param_of);
-        if (!is_c || !cval || !cty || !param_of) {
-          free(is_c); free(cval); free(cty); free(param_of);
-          continue;
-        }
-        for (size_t j = 0; j < n; j++) param_of[j] = -1;
-        cir_spec_scan_consts(caller, is_c, cval, cty, n);
-        for (size_t b = 0; b < caller->len; b++) {
-          const CirBlock *bb = &caller->blocks[b];
-          for (size_t k = 0; k < bb->len; k++) {
-            const CirInst *i = &bb->inst[k];
-            if (i->op == CIR_PARAM && i->id && i->id < n && i->imm < CIR_SPEC_MAX_PARAMS)
-              param_of[i->id] = (int16_t)i->imm;
+        for (size_t j = 0; j < calls[fi].len; j++) {
+          const CirSpecSite *site = &calls[fi].sites[j];
+          int idx = site->target;
+          const CirFn *callee = m->fns[idx];
+          if ((size_t)idx != fi) ncalls[idx]++;
+          for (size_t p = 0; p < callee->nparams; p++) {
+            if (!cir_spec_int_type(callee->params[p])) { pstate[idx][p] = 2; continue; }
+            if (site->forwarded & (1u << p)) continue;
+            if (!(site->known & (1u << p))) pstate[idx][p] = 2;
+            else if (!pstate[idx][p]) {
+              pstate[idx][p] = 1;
+              pval[idx][p] = site->vals[p];
+            } else if (pval[idx][p] != site->vals[p]) pstate[idx][p] = 2;
           }
         }
-        for (size_t b = 0; b < caller->len; b++) {
-          const CirBlock *bb = &caller->blocks[b];
-          for (size_t k = 0; k < bb->len; k++) {
-            const CirInst *i = &bb->inst[k];
-            if (i->op != CIR_CALL || !i->sym) continue;
-            int idx = cir_name_index_lookup(m, htab, hcap, i->sym);
-            if (idx < 0 || escaped[idx]) continue;
-            const CirFn *callee = m->fns[idx];
-            if ((size_t)idx != fi) ncalls[idx]++;
-            const CirId *args = cir_args(i);
-            for (size_t p = 0; p < callee->nparams; p++) {
-              if (!cir_spec_int_type(callee->params[p])) { pstate[idx][p] = 2; continue; }
-              CirId aid = args[p];
-              if ((size_t)idx == fi && aid < n && param_of[aid] == (int16_t)p)
-                continue; /* Recursive self-forwarding preserves constant. */
-              if (aid < n && is_c[aid] && cir_spec_same_int_type(cty[aid], callee->params[p])) {
-                uint64_t cv = cir_spec_norm(cval[aid], callee->params[p]);
-                if (pstate[idx][p] == 0) {
-                  pstate[idx][p] = 1;
-                  pval[idx][p] = cv;
-                } else if (pstate[idx][p] == 1 && pval[idx][p] != cv) {
-                  pstate[idx][p] = 2;
-                }
-              } else {
-                pstate[idx][p] = 2;
-              }
-            }
-          }
-        }
-        free(is_c); free(cval); free(cty); free(param_of);
       }
 
       bool round_changed = false;
@@ -683,6 +694,7 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
         }
         if (fn_ch) {
           cir_spec_fold_fn(f);
+          cir_spec_refresh(m, fi, &calls[fi]);
           if (touched) touched[fi] = true;
           nprop_params += (unsigned)__builtin_popcount(pmask);
           round_changed = true;
@@ -713,50 +725,40 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
        * caller loop nesting depth and source heat so hot call paths win budget. */
       for (size_t fi = 0; fi < orig_len; fi++) {
         const CirFn *caller = m->fns[fi];
-        if (!caller || !caller->len || !caller->next_id) continue;
-        if (caller->source_heat == FE_HEAT_COLD) continue;
-        size_t n = (size_t)caller->next_id + 1u;
-        uint8_t *is_c = calloc(n, 1);
-        uint64_t *cval = calloc(n, sizeof *cval);
-        CirType *cty = calloc(n, sizeof *cty);
-        uint8_t *bdepth = malloc(caller->len);
-        if (!is_c || !cval || !cty || !bdepth) {
-          free(is_c); free(cval); free(cty); free(bdepth); continue;
-        }
-        cir_spec_scan_consts(caller, is_c, cval, cty, n);
-        cir_spec_block_depths(caller, bdepth);
+        if (!calls[fi].len || caller->source_heat == FE_HEAT_COLD) continue;
+        uint8_t *bdepth = NULL;
         unsigned heat_mul = caller->source_heat == FE_HEAT_HOT ? 4u : 1u;
-        for (size_t b = 0; b < caller->len; b++) {
-          const CirBlock *bb = &caller->blocks[b];
-          unsigned site_w = (1u << (bdepth[b] > 3u ? 3u : bdepth[b])) * heat_mul;
-          for (size_t k = 0; k < bb->len; k++) {
-            const CirInst *i = &bb->inst[k];
-            if (i->op != CIR_CALL || !i->sym) continue;
-            int idx = cir_name_index_lookup(m, htab, hcap, i->sym);
-            if (idx < 0 || !sens[idx] || (size_t)idx == fi) continue;
-            const CirFn *callee = m->fns[idx];
-            uint64_t vals[CIR_SPEC_MAX_CLONE_PARAMS] = {0};
-            uint32_t mask=cir_spec_tuple(i,callee,sens[idx],is_c,cval,cty,n,vals);
-            if (!mask) continue;
-            bool found = false;
-            for (unsigned v = 0; v < nvars[idx]; v++) {
-              if (cir_spec_variant_matches(&vars[idx][v],mask,vals,callee->nparams)) {
-                vars[idx][v].count++;
-                vars[idx][v].hot_weight += site_w;
-                found = true; break;
-              }
-            }
-            if (!found && nvars[idx] < CIR_SPEC_MAX_PER_FN) {
-              CirSpecVariant *sv = &vars[idx][nvars[idx]++];
-              sv->mask = mask;
-              memcpy(sv->vals, vals, sizeof vals);
-              sv->count = 1;
-              sv->hot_weight = site_w;
-              sv->clone_name = NULL;
+        for (size_t j = 0; j < calls[fi].len; j++) {
+          const CirSpecSite *site = &calls[fi].sites[j];
+          int idx = site->target;
+          uint32_t mask = site->known & sens[idx];
+          if (!mask || (size_t)idx == fi) continue;
+          if (!bdepth) {
+            bdepth = fe_alloc(caller->len);
+            cir_spec_block_depths(caller, bdepth);
+          }
+          unsigned depth = bdepth[site->block];
+          unsigned site_w = (1u << (depth > 3u ? 3u : depth)) * heat_mul;
+          const CirFn *callee = m->fns[idx];
+          const uint64_t *vals = site->vals;
+          bool found = false;
+          for (unsigned v = 0; v < nvars[idx]; v++) {
+            if (cir_spec_variant_matches(&vars[idx][v],mask,vals,callee->nparams)) {
+              vars[idx][v].count++;
+              vars[idx][v].hot_weight += site_w;
+              found = true; break;
             }
           }
+          if (!found && nvars[idx] < CIR_SPEC_MAX_PER_FN) {
+            CirSpecVariant *sv = &vars[idx][nvars[idx]++];
+            sv->mask = mask;
+            memcpy(sv->vals, vals, sizeof sv->vals);
+            sv->count = 1;
+            sv->hot_weight = site_w;
+            sv->clone_name = NULL;
+          }
         }
-        free(is_c); free(cval); free(cty); free(bdepth);
+        free(bdepth);
       }
 
       /* Prioritize hottest call-path specializations under the per-TU budget,
@@ -819,42 +821,42 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
          * recursive self-calls inside the newly created clones). */
         for (size_t fi = 0; fi < m->len; fi++) {
           CirFn *caller = m->fns[fi];
-          if (!caller || !caller->len || !caller->next_id) continue;
-          size_t n = (size_t)caller->next_id + 1u;
-          uint8_t *is_c = calloc(n, 1);
-          uint64_t *cval = calloc(n, sizeof *cval);
-          CirType *cty = calloc(n, sizeof *cty);
-          if (!is_c || !cval || !cty) { free(is_c); free(cval); free(cty); continue; }
-          cir_spec_scan_consts(caller, is_c, cval, cty, n);
+          if (fi >= orig_len) {
+            for (size_t b = 0; b < caller->len; b++) {
+              CirBlock *bb = &caller->blocks[b];
+              for (size_t k = 0; k < bb->len; k++) {
+                CirInst *i = &bb->inst[k];
+                if (i->op != CIR_CALL || !i->sym) continue;
+                int idx = cir_name_index_lookup(m, htab, hcap, i->sym);
+                if (idx >= 0 && nvars[idx]) cir_spec_record(&calls[fi], i, b, idx);
+              }
+            }
+            cir_spec_refresh(m, fi, &calls[fi]);
+          }
           bool caller_ch = false;
-          for (size_t b = 0; b < caller->len; b++) {
-            CirBlock *bb = &caller->blocks[b];
-            for (size_t k = 0; k < bb->len; k++) {
-              CirInst *i = &bb->inst[k];
-              if (i->op != CIR_CALL || !i->sym) continue;
-              int idx = cir_name_index_lookup(m, htab, hcap, i->sym);
-              if (idx < 0 || !nvars[idx]) continue;
-              const CirFn *callee = m->fns[idx];
-              uint64_t vals[CIR_SPEC_MAX_CLONE_PARAMS] = {0};
-              uint32_t mask=cir_spec_tuple(i,callee,sens[idx],is_c,cval,cty,n,vals);
-              if (!mask) continue;
-              for (unsigned v = 0; v < nvars[idx]; v++) {
-                if (vars[idx][v].clone_name &&
-                    cir_spec_variant_matches(&vars[idx][v],mask,vals,callee->nparams)) {
-                  i->sym = vars[idx][v].clone_name;
-                  caller_ch = true;
-                  nrewritten_calls++;
-                  break;
-                }
+          for (size_t j = 0; j < calls[fi].len; j++) {
+            CirSpecSite *site = &calls[fi].sites[j];
+            int idx = site->target;
+            uint32_t mask = site->known & sens[idx];
+            if (!mask) continue;
+            for (unsigned v = 0; v < nvars[idx]; v++) {
+              CirSpecVariant *sv = &vars[idx][v];
+              if (sv->clone_name &&
+                  cir_spec_variant_matches(sv, mask, site->vals, m->fns[idx]->nparams)) {
+                site->call->sym = sv->clone_name;
+                caller_ch = true;
+                nrewritten_calls++;
+                break;
               }
             }
           }
-          free(is_c); free(cval); free(cty);
           if (caller_ch && touched && fi < m->len) touched[fi] = true;
         }
       }
     }
   }
+  for (size_t fi = 0; fi < m->len; fi++) free(calls[fi].sites);
+  free(calls);
   free(sens); free(fn_insts); free(vars); free(nvars);
   free(htab); free(escaped);
 
