@@ -150,6 +150,62 @@ static bool cflat_no_entry(const Stmt *s){
   return true;
 }
 static bool ccase_label(const Stmt *s){return s&&(s->kind==S_CASE||s->kind==S_DEFAULT);}
+/* A dense zero-based classification switch needs only a bounds check and
+   a byte load. Keep the default on its own path and let the usual CIR
+   inliner cost the resulting small function. Never speculate the load. */
+static __attribute__((noinline)) bool cbyte_switch(CL *c,const Stmt *s){
+  Type *t=s->expr->type,*result=c->fn->type->base;
+  if(!c->m->merge_switch_returns||!c->m->optimize_switches||c->cross_named||
+     c->regions||c->active||c->inline_return||!s->body||s->body->kind!=S_BLOCK||
+     t->bits!=32||!fe_is_integer(t)||result->kind!=TY_INT||result->bits!=32)return false;
+  enum { LIMIT=256 };
+  unsigned char bytes[LIMIT],seen[LIMIT]={0};
+  size_t count=0,width=0;
+  const Stmt *fallback=NULL;
+  for(const Stmt *q=s->body->body;q;q=q->next){
+    if(q->kind==S_DEFAULT){
+      const Stmt *r=q->body;
+      if(fallback||!r||r->kind!=S_RETURN||r->next||!r->expr||!p_is_ice(r->expr))return false;
+      fallback=r;
+      continue;
+    }
+    const Stmt *r=q;
+    size_t labels=0;
+    while(r&&r->kind==S_CASE){
+      if(++labels>LIMIT-count)return false;
+      r=r->body;
+    }
+    const Expr *value=ccase_literal(r,result);
+    if(!labels||!value||value->type->bits<32||value->integer>255)return false;
+    for(const Stmt *k=q;k!=r;k=k->body){
+      if(k->step||k->case_empty)return false;
+      uint64_t key=cdispatch_key(k->expr,t);
+      if(key>=LIMIT||seen[key])return false;
+      seen[key]=1;
+      bytes[key]=(unsigned char)value->integer;
+      count++;
+      if(width<=key)width=key+1;
+    }
+  }
+  if(!fallback||count<16||count!=width)return false;
+  unsigned char *data=fe_alloc(width);
+  memcpy(data,bytes,width);
+  char *name=fe_alloc(48);
+  snprintf(name,48,".Lc23_switch.%zu",c->m->ndata);
+  cir_add_data(c->m,(CirData){.name=name,.size=width,.align=1,.internal=true,
+                              .readonly=true,.bytes=data});
+  SrcLoc at=s->loc;
+  CV index=ccast(c,t,cexpr(c,s->expr),c->u64,at);
+  CB hit=cblock(c),miss=cblock(c);
+  cbranch(c,cbinary(c,X_LT,c->u64,index,cint(c,c->u64,width,at),at),hit,miss,at);
+  cplace(c,hit,at);
+  CV base=ci(c,(CirInst){.op=CIR_SYMBOL,.type=cir_type(c->ptr),.sym=name,.loc=at});
+  CV byte=cload(c,c->u8,cptroff(c,base,index,at),at);
+  cret(c,ccast(c,c->u8,byte,result,at),at);
+  cplace(c,miss,at);
+  cstmt(c,fallback);
+  return true;
+}
 static uint64_t ccase_order(Expr *e,Type *t){
   uint64_t v=p_const(NULL,e);
   if(t->bits<64)v&=(UINT64_C(1)<<t->bits)-1;
@@ -529,6 +585,29 @@ static bool ctrace_return(CL *c,const Stmt *s){
   }
   return true;
 }
+/* A short-circuit expression returned as bool needs no value join. Return
+   its known result on the short edge and convert the last operand exactly
+   once on the other edge. Keep cexpr's dead-call and truth handling. */
+static bool cbool_return(CL *c,const Expr *e){
+  Type *result=c->fn->type->base;
+  if(!e||result->kind!=TY_BOOL||!c->m->tail_cond_returns||!c->m->inline_small||
+     c->inline_return||c->f->ms_abi||c->f->variadic||
+     c->active||c->regions||c->fn->has_nested||fe_var_lexical_owner(c->fn))return false;
+  if(e->kind==X_CAST&&!e->of_type&&!e->posit_bits&&e->type->kind==TY_BOOL)e=e->a;
+  bool split=false;
+  while((e->kind==X_LAND||e->kind==X_LOR)&&!e->source_truth&&!cshort_plain(e)){
+    bool either=e->kind==X_LOR;
+    CB done=cblock(c),rhs=cblock(c);
+    ccondition(c,e->a,either?done:rhs,either?rhs:done,e->loc);
+    cplace(c,done,e->loc);
+    cret(c,cint(c,result,either,e->loc),e->loc);
+    cplace(c,rhs,e->loc);
+    e=e->b;
+    split=true;
+  }
+  if(split)cret(c,ccast(c,e->type,cexpr(c,e),result,e->loc),e->loc);
+  return split;
+}
 /* An ordinary return conditional does not need its private value-merge
  * slot if one of its selected arms is a direct call. The parser already
  * converted both operands to the conditional's common type. Do not peel
@@ -652,6 +731,7 @@ static void cstmt(CL *c,const Stmt *s){
         }
         cret(c,ci(c,i),s->loc);break;
       }
+      if(cbool_return(c,s->expr))break;
       if(c->m->tail_cond_returns&&!c->inline_return&&!c->f->ms_abi&&!c->f->variadic&&
          !c->active&&!c->fn->has_nested&&!fe_var_lexical_owner(c->fn)&&
          s->expr&&ctail_identity(s->expr)->kind==X_COND&&ctail_cond_arm(s->expr,8)){
@@ -775,7 +855,7 @@ static void cstmt(CL *c,const Stmt *s){
       break;
     }
     case S_SWITCH:{
-      if(!s->has_named_control&&cconstant_switch(c,s))break;
+      if(!s->has_named_control&&(cconstant_switch(c,s)||cbyte_switch(c,s)))break;
       CV v=cexpr(c,s->expr);CB end=cblock(c),oldb=c->brk;CSwitch w={.prev=c->sw};ccollect_cases(c,s->body,&w);c->sw=&w;c->brk=end;
       CRegion *oldbr=c->breakregion;c->breakregion=c->active;
       Type *t=s->expr->type;

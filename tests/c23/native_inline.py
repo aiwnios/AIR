@@ -78,7 +78,46 @@ unsigned test_oversized(unsigned x) { return oversized(x); }
 long test_volatile(volatile long *p) { return volatile_fetch(p); }
 unsigned test_field(const struct cell *p) { return peek(p); }
 
+/* Dense constant returns make a small bounded lookup. A hole, an action
+   in an arm or a result wider than a byte must keep ordinary dispatch. */
+#define GROUPS case 0: case 4: case 8: case 12: return 255; \
+               case 1: case 5: case 9: case 13: return 0; \
+               case 2: case 6: case 10: case 14: return 17; \
+               case 3: case 7: case 11:
+static inline int category(unsigned x) {
+  switch (x) { GROUPS case 15: return 128; default: return -1; }
+}
+int classify(unsigned x) { return category(x); }
+int hole(int x) {
+  switch (x) { GROUPS case 16: return 128; default: return -1; }
+}
+int wide(int x) {
+  switch (x) { GROUPS case 15: return 256; default: return -1; }
+}
+int action(int *p) {
+  switch ((*p)++) { GROUPS case 15: return ++*p; default: return -1; }
+}
+int post(int *p) {
+  switch ((*p)++) { GROUPS case 15: return 128; default: return -1; }
+}
+#undef GROUPS
+_Bool predicate(int a, int b, int *p) { return a && (b || ++*p); }
+_Bool truth(int a, double v) { return a || v; }
+
 int main(void) {
+  int values[] = {255, 0, 17, 128};
+  for (int i = -1; i <= 16; ++i) {
+    int want = i < 0 || i >= 16 ? -1 : values[i % 4];
+    int k = i;
+    if (classify(i) != want || post(&k) != want || k != i + 1) return 11;
+  }
+  int k = 15;
+  if (hole(15) != -1 || hole(16) != 128 || wide(15) != 256 ||
+      action(&k) != 17 || k != 17) return 12;
+  k = -1;
+  if (predicate(0, 0, &k) || !predicate(1, 2, &k) || k != -1 ||
+      predicate(1, 0, &k) || k || !predicate(1, 0, &k) || k != 1) return 13;
+  if (truth(0, -0.0) || !truth(0, -0.5) || !truth(2, 0.0)) return 14;
   int x = 5;
   volatile long val = 99L;
   struct cell cell = {1234};
@@ -153,6 +192,12 @@ with tempfile.TemporaryDirectory() as work:
         assert "@oversized" in body("test_oversized"), flags
         for callee in ("pinned", "opaque"):
             assert "@" + callee in body("test_boundaries"), (flags, callee)
+        if flags[0] in ("-O2", "-O3"):
+            for name in ("category", "post"):
+                assert "load u8" in body(name) and "switch " not in body(name), body(name)
+            for name in ("hole", "wide", "action"):
+                assert "switch " in body(name), body(name)
+            assert (body("predicate").count("return ") == 3) == small, flags
         assert "@volatile_fetch" in body("test_volatile"), flags
         sp.run([cc, *flags, src, "-o", exe], check=True)
         sp.run([exe], check=True)
