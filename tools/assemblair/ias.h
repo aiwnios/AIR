@@ -1,6 +1,7 @@
 #ifndef AIR_C23_IAS_H
 #define AIR_C23_IAS_H
 #include <stdio.h>
+#include <stdint.h>
 enum {
   AIR_IAS_KEEP_LOCALS = 1u,
   AIR_IAS_NOEXECSTACK = 8u, /* add a non-exec stack note if absent */
@@ -22,6 +23,29 @@ enum {
  * Verify before publishing final object bytes instead of assembling the
  * entire translation unit twice solely to read back its span symbols. */
 typedef struct { unsigned serial, length, alignment, phase; } AirIasSpanProof;
+/* Compiler-only binary channel, never decoded from assembly source. Offsets
+ * are byte positions at line boundaries in the accompanying metadata stream.
+ * Runs have .byte semantics (including alignment); relocations insert a
+ * zeroed four-byte field with an explicit symbol-relative ELF fixup. */
+typedef enum {
+  AIR_IAS_PC32=1, AIR_IAS_PLT32, AIR_IAS_ABS32, AIR_IAS_ABS32S, AIR_IAS_TLSGD
+} AirIasReloc32;
+struct AirIasChunk;
+typedef struct AirIasStream {
+  struct AirIasChunk *chunks;
+  size_t count, capacity;
+  unsigned char *data;
+  size_t used, allocated;
+} AirIasStream;
+int air_ias_stream_bytes(AirIasStream *s,size_t text_at,const void *bytes,size_t n);
+int air_ias_stream_reloc32(AirIasStream *s,size_t text_at,AirIasReloc32 type,
+                           const char *name,int64_t addend);
+int air_ias_stream_join(AirIasStream *s,size_t text_base,const AirIasStream *part);
+void air_ias_stream_dispose(AirIasStream *s);
+int air_ias_assemble_stream(FILE *metadata, const AirIasStream *stream,
+                     FILE *out, const char *input_name, unsigned flags,
+                     const AirIasSpanProof *proofs, size_t count,
+                     char *error, size_t error_cap);
 int air_ias_assemble_checked(FILE *in, FILE *out, const char *input_name,
                      unsigned flags, const AirIasSpanProof *proofs, size_t count,
                      char *error, size_t error_cap);

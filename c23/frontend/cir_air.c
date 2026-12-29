@@ -14,7 +14,7 @@
 #include "cir.h"
 #include "cir_llvm.h"
 #include "air/llvm_emit.h"
-#include "../../tools/assemblair/ias.h"
+#include "cir_object_stream.h"
 #include "wasm_module.h"
 #include "air/air.h"
 #include "air/bytecode.h"
@@ -166,6 +166,7 @@ typedef struct {
   const CirInst **llvm_calls; unsigned llvm_call_cap;
   bool wasm_table; /* function address taken or indirect call lowered */
   bool wasm_object; /* relocatable Wasm object output */
+  AirIasStream *object; /* binary sink for this function, or NULL for assembly */
   CirId stored_local;
   unsigned stored_value;
   CirType stored_type;
@@ -2674,7 +2675,8 @@ static void quoted(FILE *out,const char *sym){
     fputc(*p,out);
   }fputc('"',out);
 }
-static void byte_run(FILE *out,const uint8_t *p,size_t n) {
+static void byte_run(FILE *out,AirIasStream *stream,const uint8_t *p,size_t n) {
+  if(stream){cir_object_bytes(out,stream,p,n);return;}
   static const char hex[]="0123456789abcdef";
   /* GAS rows have at most 16 bytes. Format a whole row before writing so
      emitting raw instructions doesn't call the printf machinery per byte. */
@@ -2755,7 +2757,7 @@ static void emit_marks_until(FILE *out,const Fn *s,const AirMachineCode *code,si
     if(at>stop)break;
     if(a<=b){
       if(at<*used)fe_error(s->at,"unwind state overlaps inline assembly or relocation");
-      byte_run(out,code->bytes+*used,at-*used);*used=at;
+      byte_run(out,s->object,code->bytes+*used,at-*used);*used=at;
       Cfi row=s->cfi[(*next)++];
       if(row.reg==AIR_X64_CFI_REMEMBER)fputs("\t.cfi_remember_state\n",out);
       else if(row.reg==AIR_X64_CFI_UNDEFINED_RETURN)fputs("\t.cfi_undefined 16\n",out);
@@ -2766,7 +2768,7 @@ static void emit_marks_until(FILE *out,const Fn *s,const AirMachineCode *code,si
     }else{
       DebugRow row=s->debug_rows[(*debug_next)++];
       if(at<*used||at==code->size)continue;
-      byte_run(out,code->bytes+*used,at-*used);*used=at;
+      byte_run(out,s->object,code->bytes+*used,at-*used);*used=at;
       emit_debug_loc(s->debug,s->debug_locs[row.id-1]);
     }
   }
@@ -2824,7 +2826,7 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
     AirReloc r=relocs->items[k];
     if(r.site<used||r.site>code->size)fe_error((SrcLoc){0},"CIR backend: relocation outside code");
     emit_marks_until(out,s,code,r.site,&used,&next_cfi,&next_debug);
-    byte_run(out,code->bytes+used,r.site-used);
+    byte_run(out,s->object,code->bytes+used,r.site-used);
     if(r.kind==AIR_RELOC_RAW){used=r.site+emit_raw_text(out,s,&r,code->bytes,code->size);continue;}
     if(r.kind==AIR_RELOC_S390X_REL||r.kind==AIR_RELOC_S390X_PLT){
       /* 6-byte larl/brasl/jg: 2-byte opcode then a 32-bit signed halfword
@@ -2835,7 +2837,7 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
       if(r.id>=symbols->len||code->size-r.site<6)
         fe_error((SrcLoc){0},"CIR backend: invalid s390x relocation");
       const Sym *sym=&symbols->data[r.id];
-      byte_run(out,code->bytes+r.site,2);
+      byte_run(out,s->object,code->bytes+r.site,2);
       fprintf(out,"\t.reloc ., %s, ",
               r.kind==AIR_RELOC_S390X_PLT?"R_390_PLT32DBL":"R_390_PC32DBL");
       if(sym->cell)fprintf(out,".Lair_cir_slot_%u",r.id);else quoted(out,sym->name);
@@ -2859,7 +2861,7 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
       if(r.id>=symbols->len||code->size-r.site<8||(r.site&3))
         fe_error((SrcLoc){0},"CIR backend: invalid e2k literal relocation");
       const Sym *sym=&symbols->data[r.id];
-      byte_run(out,code->bytes+r.site,8);
+      byte_run(out,s->object,code->bytes+r.site,8);
       fputs("\t# air-reloc E2K_LITERAL64 ",out);
       if(sym->cell)fprintf(out,".Lair_cir_slot_%u",r.id);else quoted(out,sym->name);
       fprintf(out,"%+lld\n",(long long)r.addend);
@@ -2920,15 +2922,26 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
     if(tls){
       fputs("\t.type ",out);quoted(out,sym->name);fputs(",@tls_object\n",out);
     }
-    const char *kind=tls?"R_X86_64_TLSGD":r.kind==AIR_RELOC_X64_ABS32?"R_X86_64_32":
-      r.kind==AIR_RELOC_X64_ABS32S?"R_X86_64_32S":
-      r.kind==AIR_RELOC_X64_SHORT_CALL?"R_X86_64_PLT32":"R_X86_64_PC32";
-    fprintf(out,"\t.reloc ., %s, ",kind);
-    if(sym->cell)fprintf(out,".Lair_cir_slot_%u",r.id);else quoted(out,sym->name);
-    fprintf(out,"%+lld\n\t.long 0\n",(long long)r.addend-(abs?0:4));used=r.site+4;
+    AirIasReloc32 rk=tls?AIR_IAS_TLSGD:r.kind==AIR_RELOC_X64_ABS32?AIR_IAS_ABS32:
+      r.kind==AIR_RELOC_X64_ABS32S?AIR_IAS_ABS32S:
+      r.kind==AIR_RELOC_X64_SHORT_CALL?AIR_IAS_PLT32:AIR_IAS_PC32;
+    int64_t addend=(int64_t)((uint64_t)r.addend-(abs?0u:4u));
+    char cell[48];const char *name=sym->name;
+    if(sym->cell){snprintf(cell,sizeof cell,".Lair_cir_slot_%u",r.id);name=cell;}
+    if(s->object){
+      if(!air_ias_stream_reloc32(s->object,cir_object_pos(out),rk,name,addend))
+        fe_error(s->at,"cannot buffer native object fixup");
+    }else{
+      static const char *const kind[]={NULL,"R_X86_64_PC32","R_X86_64_PLT32",
+          "R_X86_64_32","R_X86_64_32S","R_X86_64_TLSGD"};
+      fprintf(out,"\t.reloc ., %s, ",kind[rk]);
+      if(sym->cell)fputs(name,out);else quoted(out,name);
+      fprintf(out,"%+lld\n\t.long 0\n",(long long)addend);
+    }
+    used=r.site+4;
   }
   emit_marks_until(out,s,code,code->size,&used,&next_cfi,&next_debug);
-  byte_run(out,code->bytes+used,code->size-used);
+  byte_run(out,s->object,code->bytes+used,code->size-used);
   if(s->f.x64_cfi)fputs("\t.cfi_endproc\n",out);
   if(c->ms_abi)fprintf(out,"\t.size .Lair_ms_body_%zu,.-.Lair_ms_body_%zu\n",serial,serial);
   else{
@@ -3800,7 +3813,7 @@ static void cir_emit_pgo_cstr(FILE *out, const char *s) {
 }
 
 static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *options,
-                              bool no_source_file_asm,PlacementMark **direct_proof){
+                              bool no_source_file_asm,PlacementMark **direct_proof, AirIasStream *object){
   if(options&&options->target==CIR_TARGET_AIRBC)
     fe_error((SrcLoc){0},"CIR backend: use the checked bundle emitter for AIRBC");
   AsmPlacement **placement=m->len?fe_alloc(m->len*sizeof(*placement)):NULL;
@@ -3825,6 +3838,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
           verify_placement=fe_asm_flag_constraint(in->asm_data->ops[j].constraint);
       }
   }
+  /* Arbitrary user assembly can capture following lines in .macro/.if.
+     Keep that TU on the unmodified text path, including placement proofs. */
+  if(verify_placement||m->file_asm.len)object=NULL;
   FILE *destination=out;
   char *verified_text=NULL;size_t verified_len=0;
   PlacementMark *proof=NULL;
@@ -3852,8 +3868,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(wasm_wasi)air_wasm_module_enable_wasi(&wasm_module);
   }
   if(!wasm_target)
-    cir_emit_data(out,m,options?options->code_model:CIR_PIC,options&&options->data_sections,
-                  mod_target==CIR_TARGET_S390X?2u:1u);
+    cir_emit_data_stream(out,m,options?options->code_model:CIR_PIC,options&&options->data_sections,
+                  mod_target==CIR_TARGET_S390X?2u:1u,object);
   if(uses_clear_cache(m)){
     if(mod_target!=CIR_TARGET_X86_64)
       fe_error((SrcLoc){0},"__builtin___clear_cache is only supported on x86-64");
@@ -4046,6 +4062,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       free(vis);free(stk_fn);free(stk_b);free(stk_k);
     }
   }
+  AirIasStream *parts=ipra_active&&object?fe_alloc(m->len*sizeof *parts):NULL;
   FILE *saved_out=out;
   for(size_t oi=0;oi<m->len;oi++) {
     size_t j=ipra_active?ipra_order[oi]:(fn_layout?fnplan.order[oi]:oi);
@@ -4054,7 +4071,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(!out)fe_error((SrcLoc){0},"cannot buffer function assembly for IPRA");
     }
     CirTarget fn_target=mod_target;
-    Fn s={.src=m->fns[j],.symbols=&names,.module=m,
+    Fn s={.object=parts?&parts[j]:object,.src=m->fns[j],.symbols=&names,.module=m,
       .target=fn_target,.fn_align=fn_target!=CIR_TARGET_X86_64?2:4,
       .placement=placement[j],.asm_proof=&proof,.shared_cir=&shared_cir,
       .callee_effects=callee_eff.htab?&callee_eff:NULL,
@@ -4909,6 +4926,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   if(ipra_active){
     for(size_t oi=0;oi<m->len;oi++){
       size_t j=fn_layout?fnplan.order[oi]:oi;
+      if(parts){
+        if(!air_ias_stream_join(object,cir_object_pos(out),&parts[j]))
+          fe_error((SrcLoc){0},"cannot flush IPRA object fragments");
+        air_ias_stream_dispose(&parts[j]);
+      }
       if(ipra_bufs[j]&&ipra_lens[j]){
         if(fwrite(ipra_bufs[j],1,ipra_lens[j],out)!=ipra_lens[j])
           fe_error((SrcLoc){0},"cannot flush IPRA function assembly");
@@ -4920,7 +4942,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(ipra_trace&&(ipra_recorded||ipra_attached))
       fprintf(stderr,"AIR_IPRA_TRACE recorded=%u attached=%u\n",ipra_recorded,ipra_attached);
   }
-  free(ipra_order);free(ipra_htab);free(ipra_elig);free(ipra_valid);
+  free(parts);free(ipra_order);free(ipra_htab);free(ipra_elig);free(ipra_valid);
   free(ipra_gpr);free(ipra_xmm);free(ipra_bufs);free(ipra_lens);
   if(opt_report_fp&&opt_report_fp!=stderr)fclose(opt_report_fp);
   if(fn_layout)air_fn_layout_plan_dispose(&fnplan);
@@ -5084,7 +5106,7 @@ void cir_emit_air(FILE *out,const CirModule *m,const CirOptions *options){
   verify_cir_for_air(m,options);
   /* Direct callers did not pass through the raw translator. In particular,
      we cannot distinguish user file asm from generated x87 helpers here. */
-  emit_verified_air(out,m,options,false,NULL);
+  emit_verified_air(out,m,options,false,NULL,NULL);
 }
 
 static bool requires_sysv_short_quad(CirType t){
@@ -5191,7 +5213,7 @@ static void recheck_rewritten(const CirModule *m,const CirOptions *options,bool 
 static FILE *emit_prepared_file(FILE *out,const char *path,const CirModule *m,
                                 const CirOptions *options,bool no_source_file_asm){
   if(out!=stdout)begin_output(path);
-  emit_verified_air(out,m,options,no_source_file_asm,NULL);
+  emit_verified_air(out,m,options,no_source_file_asm,NULL,NULL);
   if(out!=stdout){
     if(fflush(out)){ fail_output(out,path); fe_error((SrcLoc){0},"output write failed"); }
     finish_output();
@@ -5378,7 +5400,10 @@ FILE *cir_compile_air_object(CirModule *m,const CirOptions *options,
   FILE *asm_mem=open_memstream(&asm_text,&asm_len);
   if(!asm_mem)fe_error((SrcLoc){0},"cannot buffer AIR assembly for integrated assembler");
   PlacementMark *proof=NULL;
-  emit_verified_air(asm_mem,m,options,no_source_file_asm,&proof);
+  AirIasStream stream={0};
+  const char *direct=getenv("AIRCC_DIRECT_OBJECT");
+  bool typed=options&&options->target==CIR_TARGET_X86_64&&(!direct||strcmp(direct,"0"));
+  emit_verified_air(asm_mem,m,options,no_source_file_asm,&proof,typed?&stream:NULL);
   if(fclose(asm_mem)){free(asm_text);fe_error((SrcLoc){0},"cannot finalize AIR assembly buffer");}
   FILE *asm_in=fmemopen(asm_text,asm_len,"rb");
   if(!asm_in){free(asm_text);fe_error((SrcLoc){0},"cannot read AIR assembly buffer");}
@@ -5395,7 +5420,11 @@ FILE *cir_compile_air_object(CirModule *m,const CirOptions *options,
   size_t i=0;
   for(PlacementMark *p=proof;p;p=p->next)
     checks[i++]=(AirIasSpanProof){p->serial,p->len,p->alignment,p->phase};
-  int status=air_ias_assemble_checked(asm_in,out,src_name,ias_flags,checks,count,reason,sizeof reason);
+  int status=air_ias_assemble_stream(asm_in,stream.count?&stream:NULL,out,src_name,ias_flags,checks,count,reason,sizeof reason);
+  if(getenv("AIRCC_DIRECT_OBJECT_TRACE"))
+    fprintf(stderr,"AIRCC_DIRECT_OBJECT events=%zu payload=%zu metadata=%zu\n",
+            stream.count,stream.used,asm_len);
+  air_ias_stream_dispose(&stream);
   fclose(asm_in);free(asm_text);
   if(status||(out!=stdout&&fflush(out))){
     fail_output(out,path);

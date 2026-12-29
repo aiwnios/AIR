@@ -799,3 +799,27 @@ RRF field packer; executing it requires z14 (MI2). CMake's
 pre-generated standalone selector. The HolyC boot source separately retains
 `ASSEMBLAIR_S390X_GUEST_LEGACY_TABLE` for fallback checks. Neither fallback
 is active by default.
+
+### Compiler-owned constant stream
+
+For already encoded machine code or constant initializers the compiler can
+pair a metadata stream with an out-of-band `AirIasStream` (see `ias.h`).
+Use `air_ias_stream_bytes` for raw section bytes or
+`air_ias_stream_reloc32` for a 4-byte AMD64 relocation field, with the
+offset of the next metadata line. Events at one offset execute in insertion
+order; bytes and names are copied. Stream fragments can be rebased and
+joined in final function order. Finish with `air_ias_assemble_stream` and
+`air_ias_stream_dispose`. Use a zero-initialized stream; check every append
+or join. All existing symbol binding, section selection, deferred fixups,
+CFI/DWARF layout and ELF writing stay in the same IAS implementation. The
+channel is not an assembly directive and cannot be invoked by source text.
+
+AIRcc uses it for eligible native x86-64 C object builds. A translation unit
+with source assembly requiring layout verification or file-scope assembly
+uses the normal text channel. Metadata directives (including symbols,
+CFI, sections and data-relocation expressions) remain textual. `-S`,
+standalone assembly, explicit external assembly and other targets are
+unchanged. `AIRCC_DIRECT_OBJECT=0` uses the ordinary integrated text path
+for comparison; `AIRCC_DIRECT_OBJECT_TRACE=1` reports event count, payload
+(including fixup names) and remaining metadata size. The archiver and
+linker still receive normal ELF relocatable objects; neither is replaced.

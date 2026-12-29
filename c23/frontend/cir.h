@@ -446,6 +446,9 @@ int cir_lto_export(FILE *out,const CirModule *m);
 int cir_thin_export(FILE *out,const CirModule *m);
 void cir_lto_import(CirModule *m,const char *own,const Strs *peers);
 bool cir_lower_x87(CirModule *m, bool *touched); /* true if any CIR was rewritten; touched[k] marks rewritten functions */
+struct AirIasStream;
+void cir_emit_data_stream(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections,
+                          unsigned min_align,struct AirIasStream *stream);
 void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections,
                    unsigned min_align);
 void cir_emit_links(FILE *out, const CirModule *m);

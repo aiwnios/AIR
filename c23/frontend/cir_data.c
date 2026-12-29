@@ -1,4 +1,5 @@
 #include "cir.h"
+#include "cir_object_stream.h"
 #include <inttypes.h>
 #include <string.h>
 
@@ -12,9 +13,10 @@ static void symbol(FILE *out, const char *s) {
   fputc('"',out);
 }
 
-static void bytes(FILE *out, const unsigned char *data, size_t begin, size_t end) {
+static void bytes(FILE *out, const unsigned char *data, size_t begin, size_t end, AirIasStream *stream) {
   if (begin==end) return;
   if (!data) { fprintf(out,"\t.zero %zu\n",end-begin); return; }
+  if(stream){cir_object_bytes(out,stream,data+begin,end-begin);return;}
   for (size_t i=begin;i<end;++i) {
     if ((i-begin)%16==0) fputs("\t.byte ",out);
     else fputc(',',out);
@@ -71,8 +73,8 @@ void cir_emit_links(FILE *out,const CirModule *m) {
     }
   }
 }
-void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections,
-                   unsigned min_align) {
+void cir_emit_data_stream(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections,
+                   unsigned min_align, AirIasStream *stream) {
   if (m->file_asm.len) {
     fputs("\t.text\n",out);
     for(size_t j=0;j<m->file_asm.len;j++)fprintf(out,"#APP\n%s\n#NO_APP\n",m->file_asm.data[j]);
@@ -119,7 +121,7 @@ void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_
       const CirReloc *r=&d->relocs[k];
       const char *directive=r->width==1?".byte":r->width==2?".short":r->width==4?".long":".quad";
       if (r->offset<cursor) fe_error((SrcLoc){0},"CIR: unordered or overlapping relocation in %s",d->name);
-      bytes(out,d->bytes,cursor,r->offset);
+      bytes(out,d->bytes,cursor,r->offset,stream);
       cir_emit_symbol_visibility(out,m,r->symbol);
       if(r->subtract)cir_emit_symbol_visibility(out,m,r->subtract);
       fprintf(out,"\t%s ",directive); symbol(out,r->symbol);
@@ -128,7 +130,11 @@ void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_
       fputc('\n',out);
       cursor=r->offset+r->width;
     }
-    bytes(out,nobits?NULL:d->bytes,cursor,d->size);
+    bytes(out,nobits?NULL:d->bytes,cursor,d->size,stream);
     fputs("\t.size ",out); symbol(out,d->name); fprintf(out,", %zu\n",d->size);
   }
+}
+
+void cir_emit_data(FILE *out,const CirModule *m,CirCodeModel model,bool data_sections,unsigned min_align){
+  cir_emit_data_stream(out,m,model,data_sections,min_align,NULL);
 }

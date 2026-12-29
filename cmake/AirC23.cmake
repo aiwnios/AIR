@@ -308,6 +308,9 @@ if(AIR_BUILD_TESTS)
   find_program(AIR_C23_IAS_AS as)
   if(AIR_C23_IAS_AS)
     if(AIR_C23_DEFAULT_INTEGRATED_AS)
+      add_test(NAME air_c23_ias_object_stream COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/ias/object_stream.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+      set_tests_properties(air_c23_ias_object_stream PROPERTIES TIMEOUT 120)
       add_test(NAME air_c23_ias_native_default COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/ias/native_default.py" "$<TARGET_FILE:aircc>")
       set_tests_properties(air_c23_ias_native_default PROPERTIES TIMEOUT 300)

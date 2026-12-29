@@ -2728,6 +2728,8 @@ static int read_assembly_line(As *a, FILE *in, size_t *len) {
 #endif
   return 1;
 }
+#include "ias_stream.inc"
+
 static const IasTarget targets[] = {
   {AIR_IAS_TARGET_X64, EM_X86_64, "x86-64", 0,
    {R_X86_64_8, R_X86_64_16, R_X86_64_32, R_X86_64_64},
@@ -2740,7 +2742,7 @@ static const IasTarget targets[] = {
    rv_text_instruction, NULL, assemblair_rv64_ex, assemblair_rv64_apply_fixup}
 };
 
-static int assemble_pass(FILE *in, FILE *out, const char *input_name,
+static int assemble_pass(FILE *in, const AirIasStream *stream, FILE *out, const char *input_name,
                      unsigned flags, char *error, size_t error_cap, LayoutPlan *layout,
                      const AirIasSpanProof *proofs,size_t count) {
   if (!in || !out || (error_cap && !error))
@@ -2778,14 +2780,23 @@ static int assemble_pass(FILE *in, FILE *out, const char *input_name,
     a->current = simple_section(a, ".text");
     simple_section(a, ".data");
     simple_section(a, ".bss");
-    size_t n;
-    while (read_assembly_line(a, in, &n)) {
+    size_t n, text_at=0, event=0;
+    for (;;) {
+      if(stream) {
+        while(event<stream->count && stream->chunks[event].text_at==text_at)
+          emit_stream_chunk(a,stream,&stream->chunks[event++]);
+        if(event<stream->count && stream->chunks[event].text_at<text_at)
+          die(a,-1,"binary event is not at an assembly line boundary");
+      }
+      if(!read_assembly_line(a,in,&n))break;
+      text_at+=n;
       ++a->line;
       if (memchr(a->buf, 0, n))
         die(a, -1, "NUL in assembly input");
       if (a->capture_depth || a->cond_depth || !byte_line(a, a->buf))
         line(a, a->buf);
     }
+    if(stream && event!=stream->count)die(a,-1,"binary event past end of metadata");
     if (!feof(in) || ferror(in))
       die(a, -1, "cannot read assembly input");
     if (a->capture_depth || a->cond_depth)
@@ -2827,7 +2838,7 @@ static int assemble_pass(FILE *in, FILE *out, const char *input_name,
 }
 
 
-int air_ias_assemble_checked(FILE *in, FILE *out, const char *input_name,
+int air_ias_assemble_stream(FILE *in, const AirIasStream *stream, FILE *out, const char *input_name,
                      unsigned flags,const AirIasSpanProof *proofs,size_t count,
                      char *error, size_t error_cap) {
   if (!in || !out || (error_cap && !error)) return -1;
@@ -2835,7 +2846,7 @@ int air_ias_assemble_checked(FILE *in, FILE *out, const char *input_name,
   fpos_t start;
   int seekable = !(flags & AIR_IAS_TARGET_MASK) && !fgetpos(in, &start);
   for (; plan.pass < MAX_LAYOUT_ROUNDS; ++plan.pass) {
-    int status = assemble_pass(in,out,input_name,flags,error,error_cap,&plan,proofs,count);
+    int status = assemble_pass(in,stream,out,input_name,flags,error,error_cap,&plan,proofs,count);
     if (status != 2) return status;
     if (!seekable || fsetpos(in,&start)) {
       if (error_cap) snprintf(error,error_cap,"forward layout expression requires seekable input");
@@ -2844,6 +2855,12 @@ int air_ias_assemble_checked(FILE *in, FILE *out, const char *input_name,
   }
   if (error_cap) snprintf(error,error_cap,"assembler layout did not converge after %u passes",MAX_LAYOUT_ROUNDS);
   return 1;
+}
+
+int air_ias_assemble_checked(FILE *in, FILE *out, const char *name,
+                     unsigned flags,const AirIasSpanProof *proofs,size_t count,
+                     char *error,size_t cap) {
+  return air_ias_assemble_stream(in,NULL,out,name,flags,proofs,count,error,cap);
 }
 
 int air_ias_assemble(FILE *in,FILE *out,const char *name,unsigned flags,
