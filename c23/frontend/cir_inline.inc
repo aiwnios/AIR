@@ -464,7 +464,13 @@ static bool cir_inline_one(CirFn *to, size_t bidx, size_t pos,
   if (to->next_id > UINT_MAX - CIR_INLINE_MAX_IDS - CIR_INLINE_MAX_PARAMS - 2) return false;
 
   const CirInst call = to->blocks[bidx].inst[pos];
+#if AIR_EXPERIMENTAL_C_OUTPUT_INLINE
+  /* Only the ID map grows. The extra multi-block screen admits at most
+   * eight locals, no aggregate copies, and one scalar result slot. */
+  CirId ids[CIR_SPEC_MAX_CLONE_IDS + 1] = {0};
+#else
   CirId ids[CIR_INLINE_MAX_IDS + 1] = {0};
+#endif
   CirInst hoisted[CIR_INLINE_MAX_IDS + CIR_INLINE_MAX_PARAMS + 2];
   CirInst param_copies[CIR_INLINE_MAX_PARAMS];
   size_t nhoisted = 0, nparam_copies = 0;

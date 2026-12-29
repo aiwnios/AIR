@@ -260,6 +260,11 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/inline_constant_dispatch.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_inline_constant_dispatch PROPERTIES SKIP_RETURN_CODE 77)
+    if(AIR_EXPERIMENTAL_C_OUTPUT_INLINE AND NOT AIR_C23_WASI_HOST)
+      add_test(NAME air_c23_output_inline COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/output_inline.py"
+        "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    endif()
     add_test(NAME air_c23_private_specialize COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private_specialize.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")

@@ -5140,6 +5140,9 @@ static bool requires_sysv_short_quad(CirType t){
 #include "cir_specialize.inc"
 #include "cir_inline.inc"
 #include "cir_scrub_unreachable.inc"
+#if AIR_EXPERIMENTAL_C_OUTPUT_INLINE
+#include "cir_output_inline.inc"
+#endif
 
 static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_source_file_asm,bool **touched_out){
   verify_cir_for_air(m,options);
@@ -5185,7 +5188,11 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
   if(options&&options->scoped_mem2reg&&!options->async_unwind&&
      options->target!=CIR_TARGET_WASM32&&options->target!=CIR_TARGET_WASM64){
     if(options->target==CIR_TARGET_X86_64&&!m->lto&&!m->file_asm.len){
+#if AIR_EXPERIMENTAL_C_OUTPUT_INLINE
+      changed|=cir_specialize_module(m,&touched,options);
+#else
       changed|=cir_specialize_module(m,&touched);
+#endif
       *touched_out=touched;
     }
     const AirFeatures *sroa=options->features_valid&&options->target==CIR_TARGET_X86_64&&!m->lto

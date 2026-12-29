@@ -1,5 +1,6 @@
 # Options are registered before the WASI/Emscripten branch returns so the
 # same knobs exist in every AIR C23 configuration.
+option(AIR_EXPERIMENTAL_C_OUTPUT_INLINE "Inline bounded private output helpers in native C loops" OFF)
 option(AIR_USE_MIMALLOC "Use bundled mimalloc in hosted AIRcc executables" ON)
 option(AIR_C23_DEFAULT_INTEGRATED_AS "Use AIR's integrated assembler by default on x86-64 ELF" ON)
 
@@ -86,6 +87,10 @@ endif()
 # in-process driver and source formatter. AIRC23_FE_EMBEDDED_MAIN controls
 # only the frontend entry point, not the shared lexer/parser/code generator.
 add_library(airc23_native_core OBJECT ${AIRC23_FE_CORE})
+if(AIR_EXPERIMENTAL_C_OUTPUT_INLINE)
+  set_property(SOURCE "${AIRC23_SRC}/cir_air.c" APPEND PROPERTY COMPILE_DEFINITIONS
+    AIR_EXPERIMENTAL_C_OUTPUT_INLINE=1)
+endif()
 target_compile_features(airc23_native_core PRIVATE c_std_11)
 target_link_libraries(airc23_native_core PRIVATE AIR::air)
 add_executable(airc23-fe "${AIRC23_SRC}/main.c" $<TARGET_OBJECTS:airc23_native_core>)
