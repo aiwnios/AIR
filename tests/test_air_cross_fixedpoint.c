@@ -1,6 +1,9 @@
 #undef NDEBUG
 #define _GNU_SOURCE
 #define AIR_EXPERIMENT_SSA_FIXEDPOINT 1
+#ifndef AIR_EXPERIMENT_SSA_FP_MIN_SEEDS
+#define AIR_EXPERIMENT_SSA_FP_MIN_SEEDS 1
+#endif
 #include "air/air.h"
 #include "air/interpret.h"
 #include "air/block_cross_ssa.h"
@@ -28,11 +31,13 @@ static void loops(void){
   AirCrossRequest r={.source=src,.count=2,.native_scalar_residency=1};AirCross x={0};AirCrossLower l={0};
   assert(air_cross_build(&x,&f,&r));
   printf("changed=%u on=%u phi=%u root_exit=%u root_body=%u\n",changed,on,x.np,x.value[8].root,x.value[13].root);
-  if(on){
+  if(on&&AIR_EXPERIMENT_SSA_FP_MIN_SEEDS==1){
    // The exit OR is eliminated before the loop-stable value is resolved.
    assert(x.value[8].root!=8);
    if(!changed)assert(x.value[8].root==3&&x.value[13].root==3&&x.np==1);
    else assert(x.np==2&&x.value[13].root==13);
+  }else if(AIR_EXPERIMENT_SSA_FP_MIN_SEEDS>=8||!on){
+   assert(x.np==2&&x.value[8].root==8&&x.value[13].root==13);
   }
   X64Ra ra={0};
   assert(x64ra_prepare(&ra,&x,&l)&&air_cross_lower(&x,&l));
@@ -81,7 +86,7 @@ static void effect_root(void) {
  /* Loads that can trap remain rooted even though their data result is
   * annihilated. AIR's ordinary prune seeds them as side effects. */
  assert(air_cross_build(&x,&f,&rq));
- assert(x.value[4].root==3 && (x.live[2]&AIR_CROSS_USE));
+ assert(x.value[4].root==(AIR_EXPERIMENT_SSA_FP_MIN_SEEDS==1?3u:4u) && (x.live[2]&AIR_CROSS_USE));
  air_cross_free(&x);
 }
 /* Every early seed is queued before the graph is complete. A subsequent
@@ -107,4 +112,29 @@ static void queue_stress(void) {
  for(unsigned i=3;i<=N;i++)assert(d[i].root==1);
  free(d);free(v);
 }
-int main(void){loops();legality();effect_root();queue_stress();return 0;}
+/* Threshold rejection must not change any root or congruence name,
+ * even when a read-only query traverses a deliberately chained alias.
+ * The real post-rename path already has direct roots; this adversarial
+ * synthetic view catches an accidental compression in the admission scan. */
+static void seed_boundary(void) {
+ unsigned need=AIR_EXPERIMENT_SSA_FP_MIN_SEEDS;
+ for(unsigned seeds=need-1;seeds<=need;seeds++){
+  unsigned n=seeds+4;
+  AirValue *v=calloc(n,sizeof *v);AirCrossValue *d=calloc(n+1,sizeof *d);
+  AirCrossValue *before=calloc(n+1,sizeof *before);
+  assert(v&&d&&before);
+  v[0]=V(ARG,0,0,0);v[1]=V(IMM,0,0,0);v[2]=V(COPY,0,0,0);v[3]=V(COPY,2,0,0);
+  for(unsigned i=4;i<n;i++)v[i]=V(SUB,3,1,0);
+  for(unsigned i=1;i<=n;i++)d[i]=(AirCrossValue){.type=AIR_U64,.root=i,.name=i};
+  d[3].root=1;d[4].root=3;
+  memcpy(before,d,(n+1)*sizeof *d);
+  AirFunction f={.v=v,.nv=n};AirCrossRequest req={.native_scalar_residency=1};
+  uint8_t reachable[]={1};
+  AirCross x={.f=&f,.request=&req,.value=d,.graph={.reachable=reachable}};
+  air_cross_fixedpoint(&x);
+  if(seeds<need)assert(!memcmp(before,d,(n+1)*sizeof *d));
+  else for(unsigned i=5;i<=n;i++)assert(d[i].root==1);
+  free(before);free(d);free(v);
+ }
+}
+int main(void){loops();legality();effect_root();queue_stress();seed_boundary();return 0;}
