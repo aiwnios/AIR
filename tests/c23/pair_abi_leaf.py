@@ -17,8 +17,10 @@ typedef struct { double x; U y; } Mixed;
 Row choose(Row,Row);
 Padded pick(Padded,Padded);
 Words third(Words,Words,Words);
+Words pressure(Words,Words,Words);
 Words stack(Words,Words,Words,Words);
 Words edit(Words);
+Words identity(Words);
 Words escape(Words);
 Volatile qualified(Volatile);
 Atomic atomic_field(Atomic);
@@ -41,7 +43,16 @@ Words third(Words x, Words y, Words z) {
     if (x.low < y.high) return z;
     return y;
 }
+Words pressure(Words x, Words y, Words z) {
+    if ((x.low+y.high)*(x.high^z.low)+(z.high-y.low)*(x.high|y.high) >
+        ((x.high*z.high)^(x.low*y.low))) return z;
+    if ((x.low+y.low)^(x.high+z.high)) return y;
+    return x;
+}
 Words stack(Words a, Words b, Words c, Words d) { if (d.high) return d; return c; }
+/* Its entry also contains argument bindings. The terminal-only return
+   fold must decline, leaving both memory result stores live. */
+Words identity(Words a) { return a; }
 Words edit(Words a) { a.high ^= a.low; return a; }
 Words escape(Words a) { mutate(&a.high); return a; }
 Volatile qualified(Volatile a) { return a; }
@@ -60,7 +71,9 @@ int main(void) {
         Padded p=pick((Padded){x,i%2},(Padded){y,i%3});
         Words w={x,y}, t={~x,~y}, z={h,x}, q=third(w,t,z), u=stack(z,w,t,q);
         h=(h*31+r.key)^r.delta^((U)r.tag<<23)^((U)r.bias<<31)^r.rank^p.key^p.tag;
-        h^=u.low+q.high+edit(w).high+escape(t).high;
+        Words same=identity(w);
+        h+=pressure(w,t,z).high;
+        h^=u.low+q.high+edit(w).high+escape(t).high+same.low+same.high;
         h+=qualified((Volatile){x,i}).v+mixed((Mixed){1.25,y}).y;
     }
     printf("%016lx\\n",h);
@@ -86,10 +99,19 @@ with tempfile.TemporaryDirectory() as tmp:
             asm = run("objdump", "-d", "--disassemble=" + name, "defs.o")
             assert "<" + name + ">:" in asm and not re.search(r"%[er](bp|sp)|\bpush", asm), asm
 
+    # An expensive expression with six incoming words should keep the
+    # conventional frame. Check the actual code against the opt-out.
+    pressure = defs[defs.index("Words pressure("):defs.index("Words stack(")]
+    (d / "pressure.c").write_text(header + pressure)
+    for opt in ("-O2", "-O3"):
+        for suffix, flags in [("default", []), ("off", ["--no-air-c-direct-scalar-homes"])]:
+            run(air, opt, *flags, "-c", "pressure.c", "-o", suffix + ".o")
+            run("objcopy", "-O", "binary", "-j", ".text", suffix + ".o", suffix)
+        assert (d / "default").read_bytes() == (d / "off").read_bytes() != b""
     for flags, enabled in [(("-O2",), True), (("-O3",), True), (("-O0",), False),
                            (("-O2", "--no-air-c-direct-scalar-homes"), False),
                            (("-O2", "-fasynchronous-unwind-tables"), False)]:
         run(air, *flags, "-fverbose-asm", "-S", "defs.c", "-o", "out.s")
         got = set(re.findall(r"AIR pair ABI leaf (\w+):", (d / "out.s").read_text()))
-        assert got == ({"choose", "pick", "third"} if enabled else set()), (flags, got)
+        assert got == ({"choose", "pick", "third", "identity"} if enabled else set()), (flags, got)
 print("SysV pair ABI checks passed", want.strip())

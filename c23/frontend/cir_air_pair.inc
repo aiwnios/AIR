@@ -25,6 +25,7 @@ static bool pair_leaf(const CirFn *f,PairPlan *p){
   uint8_t seen[256]={0};
   for(unsigned b=0;b<f->len;b++){
     const CirBlock *bb=&f->blocks[b];
+    unsigned reads=0,comparisons=0;
     for(size_t k=0;k<bb->len;k++){
       const CirInst *i=bb->inst+k;
       CirId id=i->id;
@@ -64,6 +65,10 @@ static bool pair_leaf(const CirFn *f,PairPlan *p){
            (off&7)+n>8)return false;
         if(i->op==CIR_LOAD){
           if(!id||!obj->param||!obj->writer)return false;
+          /* Four resident words leave two ordinary caller-saved GPRs
+           * for field extraction. Six leave none. Prefer normal frame
+           * homes for wider expressions or six-word subfield reads. */
+          if(++reads>2||(f->nparams==3&&n<8))return false;
           break;
         }
         if(id||obj->param||!p->known[i->b]||(obj->writer&&obj->writer!=b+1))return false;
@@ -78,12 +83,13 @@ static bool pair_leaf(const CirFn *f,PairPlan *p){
         if(!a->root||a->offset||!obj->writer||
            (!obj->param&&(obj->writer!=b+1||obj->defined!=0xffff)))return false;
         break;
-      case CIR_CONST:case CIR_CAST:case CIR_ADD:case CIR_SUB:case CIR_MUL:
-      case CIR_AND:case CIR_OR:case CIR_XOR:case CIR_SHL:case CIR_SHR:
-      case CIR_NEG:case CIR_BNOT:case CIR_EQ:case CIR_NE:case CIR_LT:
-      case CIR_LE:case CIR_GT:case CIR_GE:
+      case CIR_EQ:case CIR_NE:case CIR_LT:case CIR_LE:case CIR_GT:case CIR_GE:
+        if(!id||a->root||++comparisons>1)return false;
+        break;
+      case CIR_CONST:case CIR_CAST:case CIR_NEG:
         if(!id||a->root||i->type.kind!=CIR_INT||i->type.bits>64)return false;
-        if(i->op==CIR_NEG&&p->known[i->a]){
+        if(i->op==CIR_NEG){
+          if(!p->known[i->a])return false;
           CirInst neg={.op=CIR_CONST,.type=i->type,.imm=0-p->constant[i->a]};
           p->known[id]=cir_sroa_const_int(&neg,p->constant,p->known,p->constant+id);
         }else p->known[id]=cir_sroa_const_int(i,p->constant,p->known,p->constant+id);
@@ -109,6 +115,9 @@ static PairPlan *pair_plan(Fn *s){
   PairPlan *p=calloc(1,sizeof *p);
   if(!p)return NULL;
   if(!pair_leaf(f,p)){free(p);return NULL;}
+  /* Additional cross-block scalars compete for the same home bank. */
+  for(CirId id=1;id<f->next_id;id++)
+    if(!p->value[id].root&&s->values[id].exported){free(p);return NULL;}
   for(CirId id=1;id<f->next_id;id++)if(p->value[id].root)
     s->values[id].exported=s->values[id].fixed_frame=false;
   /* The return address is observable to AIR alias analysis. In particular
