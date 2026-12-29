@@ -973,10 +973,14 @@ static bool cir_inline_module(CirModule *m, bool *touched, bool dispatch_leaves,
               guard = true;
             }
           }
+          bool tiny_leaf = ci->single_block_leaf ||
+                           (!ci->ncalls && !ci->nlocals && ci->fn->len <= 4 && ci->total_insts <= 24);
+          unsigned max_growth = ci->fn->inline_hint ? 1024u : (unsigned)CIR_INLINE_MAX_CALLER_GROWTH;
+          unsigned max_multi = ci->fn->inline_hint ? 28u : 16u;
           if (!ci->aggregate && !oversized && (
               caller_insts > 16384 || caller->next_id > 32768 ||
-              (!ci->single_block_leaf && (nmulti + nleaf >= CIR_INLINE_MAX_TOTAL_PER_CALLER ||
-                                          nmulti >= 16 || growth + ci->total_insts > 512)))) {
+              (!tiny_leaf && (nmulti + nleaf >= CIR_INLINE_MAX_TOTAL_PER_CALLER ||
+                              nmulti >= max_multi || growth + ci->total_insts > max_growth)))) {
             pos++;
             continue;
           }
@@ -985,12 +989,13 @@ static bool cir_inline_module(CirModule *m, bool *touched, bool dispatch_leaves,
             /* Leaf expansions count toward the site limit. Give aggregate
              * splices that add no CFG edges more room after those leaves.
              * Keep the instruction, growth and non-leaf limits unchanged. */
-            unsigned sites = ci->aggregate && ci->fn->len == 1
+            unsigned sites = (ci->aggregate && ci->fn->len == 1) || tiny_leaf
                 ? CIR_INLINE_MAX_STRAIGHT_AGG_SITES : CIR_INLINE_MAX_TOTAL_PER_CALLER;
+            unsigned multi_cap = tiny_leaf ? 64u : ci->fn->inline_hint ? 28u : (unsigned)CIR_INLINE_MAX_MULTI_PER_CALLER;
             if (!allow_multi ||
-                nmulti >= CIR_INLINE_MAX_MULTI_PER_CALLER ||
+                nmulti >= multi_cap ||
                 nmulti + nleaf >= sites ||
-                growth + ci->total_insts > CIR_INLINE_MAX_CALLER_GROWTH ||
+                (!tiny_leaf && growth + ci->total_insts > max_growth) ||
                 caller_insts + ci->total_insts > CIR_INLINE_MAX_CALLER_INSTS ||
                 caller->len + ci->fn->len + 1 > CIR_INLINE_MAX_CALLER_BLOCKS) {
               pos++;

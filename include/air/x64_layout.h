@@ -10324,7 +10324,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       if (pgo_order) {
         int can_thread = !f->nasms && !L->phi_moves && !(L->holes && L->holes->residency) && !f->x64_debug;
         unsigned jt = x64_follow_empty_jmp(f, L, can_thread, b->target);
-        if (jt != next_k) {
+        unsigned nt = x64_follow_empty_jmp(f, L, can_thread, next_k);
+        if (jt != next_k && jt != nt) {
           unsigned site = x64_jmp_rel32(s);
           if (pgo_nfix < f->nb * 2u)
             pgo_fix[pgo_nfix++] = (X64PgoFixup){site, jt};
@@ -10342,8 +10343,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       unsigned false_t = (k + 1 < f->nb)
                              ? x64_follow_empty_jmp(f, L, can_thread, k + 1)
                              : k + 1;
+      unsigned next_t = x64_follow_empty_jmp(f, L, can_thread, next_k);
       int invert = pgo_order && k + 1 < f->nb && true_t != false_t &&
-                   next_k == true_t;
+                   (next_k == true_t || next_t == true_t);
       unsigned site;
       if (a->spill[b->result] == AIR_MASKED_BRANCH_FUSED) {
         x64_emit_masked_branch(s, f, a, L, b);
@@ -10389,7 +10391,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             if(source_order)f->x64_opt_stats->source_inverted++;
             else f->x64_opt_stats->pgo_branch_inverted++;
           }
-        } else if (next_k != false_t) {
+        } else if (next_k != false_t && next_t != false_t) {
           /* Keep the not-taken edge correct when the fallthrough block was
            * moved out of line. */
           unsigned js = x64_jmp_rel32(s);
@@ -10404,7 +10406,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         unsigned nt = (k + 1 < f->nb)
                           ? x64_follow_empty_jmp(f, L, can_thread, k + 1)
                           : k + 1;
-        if (next_k != nt) {
+        unsigned nxt = x64_follow_empty_jmp(f, L, can_thread, next_k);
+        if (next_k != nt && nxt != nt) {
           unsigned site = x64_jmp_rel32(s);
           if (pgo_nfix < f->nb * 2u)
             pgo_fix[pgo_nfix++] = (X64PgoFixup){site, nt};

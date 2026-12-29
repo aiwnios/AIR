@@ -2081,6 +2081,7 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
       !(f->x64_opt_flags & AIR_X64_OPT_CFG_THREAD)) return;
   AirValue out_buf[256];
   AirValue *out_v = NULL;
+  int any_converted = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     AirBlock *head = &f->block[k];
     if (head->exit != AIR_JNZ || k + 1 >= f->nb ||
@@ -2156,8 +2157,18 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
         continue;
       }
       unsigned new_lo = cur;
-      for (unsigned j = old_lo; j < old_hi; j++)
-        out_v[cur++] = air_relocate_block_value(f, f->v[j], old_lo, old_hi, new_lo);
+      for (unsigned j = old_lo; j < old_hi; j++) {
+        AirValue mv = f->v[j];
+        if (mv.op == AIR_CALL) {
+          out_v[cur++] = air_relocate_block_value(f, mv, old_lo, old_hi, new_lo);
+        } else {
+          int ar = air_arity(mv.op);
+          if (ar >= 1 && mv.a >= old_lo && mv.a < old_hi) mv.a = new_lo + (mv.a - old_lo);
+          if (ar >= 2 && mv.b >= old_lo && mv.b < old_hi) mv.b = new_lo + (mv.b - old_lo);
+          if (ar == 3 && mv.c >= old_lo && mv.c < old_hi) mv.c = new_lo + (mv.c - old_lo);
+          out_v[cur++] = mv;
+        }
+      }
       if (b == k) {
         unsigned cond_id = new_lo + (blk->result - old_lo);
         unsigned no_dst = cur;
@@ -2207,6 +2218,9 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
     exit_var[k] = exit_var[no_k] = exit_var[yes_k] = UINT32_MAX;
     pred[no_k] = 0; pred[yes_k] = 0;
     pred[join_no]--;
+    any_converted = 1;
+  }
+  if (any_converted) {
     for (unsigned b = 0; b < f->nb; b++)
       air_liveness_block(f, a, &f->block[b]);
   }
