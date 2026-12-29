@@ -6674,8 +6674,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     AirX64IcacheTuning t = x64_icache_tuning(f);
     unsigned align = t.align_plus1 ? t.align_plus1 - 1u : 6u;
     icache_bias = t.pad;
-    if (air_x64_icache_plan_build(f, align, &icache))
+    clock_t plan_start = air_x64_phase_begin();
+    if (air_x64_icache_plan_build_mode(f, align, &icache, f->x64_opt_stats != NULL))
       pgo_order = icache.order;
+    air_x64_phase_end(plan_start, "icache-plan", NULL, f->nb, f->nv,
+                      icache.loop_headers, pgo_order != NULL);
   } else {
     pgo_order = x64_pgo_block_order(f);
     if(!pgo_order){pgo_order=x64_source_block_order(f);source_order=pgo_order!=NULL;}

@@ -486,7 +486,80 @@ static void check_source_prob(void) {
   b[0].line=77;assert(!air_source_taken_hint(&f,0));
   b[0].line=0;b[0].exit=AIR_JMP;assert(!air_source_taken_hint(&f,0));
 }
+static uint32_t btb_random(uint32_t *s) {
+  *s ^= *s << 13;
+  *s ^= *s >> 17;
+  *s ^= *s << 5;
+  return *s;
+}
+
+static void check_incremental_btb(void) {
+  enum { N = 257 };
+  AirBlock b[N] = {0};
+  uint32_t sizes[N], loops[N], counts[N];
+  uint8_t align[N], hot[N];
+  unsigned fast[N], slow[N], entry_pred[N];
+  double weight[N];
+  uint32_t seed = 0x78a31c9bu;
+  unsigned took = 0;
+  for (unsigned iter = 0; iter < 4000; iter++) {
+    unsigned n = 4 + btb_random(&seed) % (N - 3);
+    AirFunction f = {.block = b, .nb = n};
+    if (iter & 1) {
+      f.x64_opt_flags = AIR_X64_OPT_ICACHE_ELF_ENTRY;
+      f.x64_icache_entry_align = (uint8_t)(16 << (iter % 3));
+      if (iter & 4) f.x64_opt_flags |= AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SELECTIVE16;
+      if (iter & 8) f.block_counts = counts;
+    }
+    for (unsigned k = 0; k < n; k++) {
+      static const AirExit exits[] = {AIR_NEXT,AIR_JMP,AIR_JNZ,AIR_RET};
+      b[k].exit = exits[btb_random(&seed) % 4];
+      b[k].target = btb_random(&seed) % n;
+      sizes[k] = 1 + btb_random(&seed) % ((iter & 16) ? 4096 : 300);
+      loops[k] = (iter & 2) ? 1 + btb_random(&seed) % 256 : 0;
+      align[k] = loops[k] && btb_random(&seed) % 4 == 0 ? 4 + btb_random(&seed) % 3 : 0;
+      if (align[k] && (iter & 4)) align[k] |= AIR_X64_ICACHE_SELECTIVE16_REQUEST;
+      hot[k] = btb_random(&seed) % 3 == 0;
+      weight[k] = (double)(1 + btb_random(&seed) % 100);
+      counts[k] = btb_random(&seed) % 7;
+      fast[k] = k;
+    }
+    for (unsigned k = n - 1; k > 1; k--) {
+      unsigned j = 1 + btb_random(&seed) % k;
+      unsigned t = fast[k]; fast[k] = fast[j]; fast[j] = t;
+    }
+    for (unsigned k = 0; k < n; k++) entry_pred[k] = UINT32_MAX;
+    for (unsigned k = 1; k < n; k++)
+      if (btb_random(&seed) % 3 == 0) entry_pred[fast[k]] = fast[k - 1];
+    memcpy(slow, fast, n * sizeof *slow);
+    unsigned a = 0, c = 0, ma = 0, mc = 0;
+    air_x64_icache_line_cost_policy(&f, slow, weight, sizes, align, loops,
+                                    hot, entry_pred, NULL, &c);
+    for (unsigned p = 1; p + 2 < n && mc < 16; p++) {
+      unsigned u = slow[p], v = slow[p + 1], want;
+      unsigned before = air_x64_icache_falls(&f, slow[p - 1], u) +
+                        air_x64_icache_falls(&f, u, v) +
+                        air_x64_icache_falls(&f, v, slow[p + 2]);
+      unsigned after = air_x64_icache_falls(&f, slow[p - 1], v) +
+                       air_x64_icache_falls(&f, v, u) +
+                       air_x64_icache_falls(&f, u, slow[p + 2]);
+      if (after < before) continue;
+      slow[p] = v; slow[p + 1] = u;
+      air_x64_icache_line_cost_policy(&f, slow, weight, sizes, align, loops,
+                                      hot, entry_pred, NULL, &want);
+      if (want < c) { c = want; mc++; }
+      else { slow[p] = u; slow[p + 1] = v; }
+    }
+    air_x64_icache_btb_swaps(&f, fast, weight, sizes, align, loops,
+                            hot, entry_pred, &a, &ma);
+    assert(a == c && ma == mc && !memcmp(fast, slow, n * sizeof *fast));
+    took += ma;
+  }
+  assert(took > 100); /* The A/B actually exercised accepted swaps. */
+}
+
 int main(void) {
+  check_incremental_btb();
   check_source_prob();
   check_switch_cfg();
   check_entry_contract();

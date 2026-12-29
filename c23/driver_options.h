@@ -123,7 +123,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   ON("local-slots", air_local_slots) \
   ON("shared-epilogue", air_shared_epilogue) \
   PAIR("cfg-cleanup", air_cfg_cleanup, air_cfg_cleanup, 0) \
-  PAIR("icache-layout", air_icache_layout, cir_options.air_icache_layout, false) \
+  PAIR("icache-layout", air_icache_layout, air_icache_layout, -1) \
   PAIR("fn-layout", air_fn_layout, cir_options.air_fn_layout, false) \
   PAIR("indirect-mem2reg", indirect_mem2reg, indirect_mem2reg, -1) \
   PAIR("indirect-ssa", indirect_ssa, indirect_ssa, -1) \

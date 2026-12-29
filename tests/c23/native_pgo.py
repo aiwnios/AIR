@@ -107,6 +107,12 @@ with tempfile.TemporaryDirectory(prefix="air-native-pgo-") as tmp:
                    "-c", vm_c, "-o", d / "vm.nosw.o"], env=env_trace)
     assert "matched=1 missed=0 icache_switch_auto=0" in r_no_sw.stderr, r_no_sw.stderr
 
+    r_no_icache = run([aircc, "-O3", f"-fprofile-use={prof}", "--no-air-icache-layout",
+                       "-c", vm_c, "-o", d / "vm.noicache.o"], env=env_trace)
+    assert "matched=1 missed=0 icache_switch_auto=0" in r_no_icache.stderr, r_no_icache.stderr
+    run([aircc, "-O3", d / "vm.noicache.o", d / "main.use.o", "-o", d / "opt-noicache"])
+    assert run([d / "opt-noicache"]).stdout == expected
+
     run([aircc, "-O3", d / "vm.use.o", d / "main.use.o", "-o", d / "opt"])
     opt_out = run([d / "opt"]).stdout
     assert opt_out == expected, (opt_out, expected)

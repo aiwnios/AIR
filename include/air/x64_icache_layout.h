@@ -512,7 +512,7 @@ static inline unsigned air_x64_icache_fallthroughs(const AirFunction *f,
                                                     const unsigned *order) {
   unsigned n = 0;
   for (unsigned i = 0; i + 1 < f->nb; i++)
-    n += air_x64_icache_falls(f, order[i], order[i + 1]);
+    n += air_x64_icache_falls(f, order ? order[i] : i, order ? order[i + 1] : i + 1);
   return n;
 }
 
@@ -612,9 +612,9 @@ static inline double air_x64_icache_line_cost_policy(const AirFunction *f,
   unsigned off = 0, lines = 0, conflicts = 0, spent = 0;
   uint8_t bucket[256] = {0};
   for (unsigned pos = 0; pos < f->nb; pos++) {
-    unsigned k = order[pos];
+    unsigned k = order ? order[pos] : pos;
     if (align_log2 && align_log2[k] && loop_bytes && loop_bytes[k]) {
-      unsigned prev=pos ? order[pos-1] : UINT32_MAX;
+      unsigned prev=pos ? (order ? order[pos-1] : pos-1) : UINT32_MAX;
       int cold=entry_pred && pos && entry_pred[k]==prev;
       unsigned pad = air_x64_icache_header_pad_policy(f,prev,
                                                 k,off,align_log2[k],loop_bytes[k],spent,cold);
@@ -648,12 +648,15 @@ static inline double air_x64_icache_line_cost(const AirFunction *f,
                                       loop_bytes,hot_target,NULL,lines_out,conflicts_out);
 }
 
+#include "x64_icache_btb.h"
+#include "x64_phase.h"
+
 /* Build the layout plan. max_align_log2 caps loop-header alignment
  * (4 = 16B, 5 = 32B, 6 = 64B; below 4 disables alignment). Returns 1 when a
  * plan was produced, 0 when the function should keep its index order. */
 static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
                                             unsigned max_align_log2,
-                                            AirX64IcachePlan *out,const AirX64IcacheCFG *cfg) {
+                                            AirX64IcachePlan *out,const AirX64IcacheCFG *cfg, int report_model) {
   memset(out, 0, sizeof *out);
   if (!f || f->nb < 2 || (f->nswitches&&!cfg) || f->nasms) return 0;
   unsigned nb = f->nb;
@@ -662,7 +665,9 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
   double *weight = (double *)calloc(nb, sizeof *weight);
   unsigned *succ = (unsigned *)malloc(nb * sizeof *succ);
   unsigned *pred = (unsigned *)malloc(nb * sizeof *pred);
-  AirX64IcacheEdge *edges = (AirX64IcacheEdge *)malloc((cfg?(size_t)cfg->n:(size_t)nb*2) * sizeof *edges);
+  size_t edge_cap = cfg ? (size_t)cfg->n : (size_t)nb * 2u;
+  if (edge_cap < nb) edge_cap = nb; /* Also holds per-block probabilities. */
+  AirX64IcacheEdge *edges = (AirX64IcacheEdge *)malloc(edge_cap * sizeof *edges);
   uint8_t *align = (uint8_t *)calloc(nb, 1);
   if (!rpo || !rpo_index || !weight || !succ || !pred || !edges || !align) {
     free(rpo); free(rpo_index); free(weight); free(succ); free(pred);
@@ -683,8 +688,14 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
     free(edges); free(align);
     return 0;
   }
+  int can_loop = 0;
   for (unsigned k = 0; k < nb; k++) {
     block_bytes[k] = air_x64_icache_block_bytes(f, k);
+    if (!can_loop && rpo_index[k] != UINT32_MAX) {
+      unsigned tmp[2], ns;
+      const unsigned *sv = air_x64_icache_succ_view(f, cfg, k, tmp, &ns);
+      for (unsigned j = 0; j < ns; j++) can_loop |= rpo_index[sv[j]] <= rpo_index[k];
+    }
     /* Switch size estimate includes a conservative per-case dispatch
      * allowance (not an exact encoding or case-frequency model). */
     if(cfg && f->block[k].exit==AIR_SWITCH)
@@ -709,6 +720,17 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
       free(succ); free(pred); free(edges); free(align);
       return 0;
     }
+    /* The branch probabilities are a property of the fixed CFG. Reuse
+     * scratch from the edge array, before it contains weighted edges. */
+    for (unsigned i = 0; i < nrpo; i++) {
+      unsigned k = rpo[i];
+      const AirBlock *b = &f->block[k];
+      if (b->exit == AIR_JNZ && k + 1 < nb && b->target < nb) {
+        unsigned vi = rpo_index[b->target];
+        double p = air_x64_icache_jnz_prob(f, k, vi != UINT32_MAX && vi <= i);
+        edges[k].weight = p < 0 ? 0 : p > 1 ? 1 : p;
+      }
+    }
     weight[0] = 1.0;
     for (unsigned iter = 0; iter < 64; iter++) {
       memset(next, 0, nb * sizeof *next);
@@ -719,11 +741,7 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
         if (wk <= 0) continue;
         const AirBlock *b = &f->block[k];
         if (b->exit == AIR_JNZ && k + 1 < nb && b->target < nb) {
-          unsigned vi = rpo_index[b->target];
-          int back = vi != UINT32_MAX && vi <= i;
-          double p = air_x64_icache_jnz_prob(f, k, back);
-          if (p < 0) p = 0;
-          if (p > 1) p = 1;
+          double p = edges[k].weight;
           next[k + 1] += wk * (1.0 - p);
           next[b->target] += wk * p;
         } else {
@@ -772,7 +790,12 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
       if (entry_pred) for(unsigned k=0;k<nb;k++)entry_pred[k]=UINT32_MAX;
     }
   }
-  {
+  if (!can_loop) {
+    /* A dominance backedge cannot point farther down reverse postorder.
+     * Preserve the public zero loop rows without solving dominance on a DAG. */
+    loop_depth = (uint8_t *)calloc(nb, 1);
+    if (loop_depth) loop_bytes = (uint32_t *)calloc(nb, sizeof *loop_bytes);
+  } else {
     unsigned words = (nb + 63) / 64;
     unsigned *depth = (unsigned *)calloc(nb, sizeof *depth);
     double *header_weight = (double *)calloc(nb, sizeof *header_weight);
@@ -975,70 +998,22 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
   unsigned btb_conflicts = 0, btb_conflicts_before = 0, btb_moves = 0;
   if (hot_target) {
     air_x64_icache_hot_targets(f, weight, max_weight * 0.05, hot_target,cfg);
-    air_x64_icache_line_cost_policy(f, order, weight, block_bytes, align, loop_bytes,
-                             hot_target, entry_pred, NULL, &btb_conflicts);
-    for (unsigned pos = 1; pos + 2 < nb && btb_moves < 16; pos++) {
-      unsigned u = order[pos], v = order[pos + 1];
-      unsigned before_ft = air_x64_icache_falls(f, order[pos - 1], u) +
-                           air_x64_icache_falls(f, u, v) +
-                           air_x64_icache_falls(f, v, order[pos + 2]);
-      unsigned after_ft = air_x64_icache_falls(f, order[pos - 1], v) +
-                          air_x64_icache_falls(f, v, u) +
-                          air_x64_icache_falls(f, u, order[pos + 2]);
-      if (after_ft < before_ft) continue;
-      order[pos] = v;
-      order[pos + 1] = u;
-      unsigned nc = 0;
-      air_x64_icache_line_cost_policy(f, order, weight, block_bytes, align, loop_bytes,
-                               hot_target, entry_pred, NULL, &nc);
-      if (nc < btb_conflicts) {
-        btb_conflicts = nc;
-        btb_moves++;
-      } else {
-        order[pos] = u;
-        order[pos + 1] = v;
-      }
-    }
-    free(hot_target);
+    clock_t btb_start = air_x64_phase_begin();
+    air_x64_icache_btb_swaps(f, order, weight, block_bytes, align, loop_bytes,
+                            hot_target, entry_pred, &btb_conflicts, &btb_moves);
+    air_x64_phase_end(btb_start, "icache-btb", NULL, nb, f->nv, aligned, btb_moves);
   }
-  /* Conflicts of the unmodified index order, same hot-target set. */
-  {
-    unsigned *identity = (unsigned *)malloc(nb * sizeof *identity);
-    uint8_t *hot2 = (uint8_t *)calloc(nb, 1);
-    if (identity && hot2) {
-      for (unsigned k = 0; k < nb; k++) identity[k] = k;
-      air_x64_icache_hot_targets(f, weight, max_weight * 0.05, hot2,cfg);
-      air_x64_icache_line_cost_policy(f, identity, weight, block_bytes, align,
-                               loop_bytes, hot2, entry_pred, NULL, &btb_conflicts_before);
-    }
-    free(identity);
-    free(hot2);
+  unsigned ft = 0, ft_before = 0;
+  double line_cost = 0, line_cost_before = 0;
+  if (report_model) {
+    ft = air_x64_icache_fallthroughs(f, order);
+    ft_before = air_x64_icache_fallthroughs(f, NULL);
+    line_cost = air_x64_icache_line_cost_policy(f, order, weight, block_bytes,
+                                               align, loop_bytes, NULL, entry_pred, NULL, NULL);
+    line_cost_before = air_x64_icache_line_cost_policy(f, NULL, weight, block_bytes,
+                              align, loop_bytes, hot_target, entry_pred, NULL, &btb_conflicts_before);
   }
-
-  /* ---- Model output ---- */
-  unsigned ft = air_x64_icache_fallthroughs(f, order);
-  unsigned ft_before = 0;
-  {
-    unsigned *identity = (unsigned *)malloc(nb * sizeof *identity);
-    if (identity) {
-      for (unsigned k = 0; k < nb; k++) identity[k] = k;
-      ft_before = air_x64_icache_fallthroughs(f, identity);
-      free(identity);
-    }
-  }
-  double line_cost = air_x64_icache_line_cost_policy(f, order, weight, block_bytes,
-                                              align, loop_bytes, NULL, entry_pred, NULL, NULL);
-  double line_cost_before = 0;
-  {
-    unsigned *identity = (unsigned *)malloc(nb * sizeof *identity);
-    if (identity) {
-      for (unsigned k = 0; k < nb; k++) identity[k] = k;
-      line_cost_before = air_x64_icache_line_cost_policy(f, identity, weight,
-                                                  block_bytes, align,
-                                                  loop_bytes, NULL, entry_pred, NULL, NULL);
-      free(identity);
-    }
-  }
+  free(hot_target);
 
   out->order = order;
   out->align_log2 = align;
@@ -1069,21 +1044,26 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
 /* The extra CFG and switch-end scratch are paid only for explicitly opted-in
  * switched native ELF functions. A declined/oversized/opaque CFG keeps the
  * legacy layout; the ordinary no-switch path is exactly the same algorithm. */
-static inline int air_x64_icache_plan_build(const AirFunction *f,
-    unsigned max_align_log2,AirX64IcachePlan *out) {
+static inline int air_x64_icache_plan_build_mode(const AirFunction *f,
+    unsigned max_align_log2,AirX64IcachePlan *out,int report_model) {
   if(!f || !f->nswitches)
-    return air_x64_icache_plan_build_impl(f,max_align_log2,out,NULL);
+    return air_x64_icache_plan_build_impl(f,max_align_log2,out,NULL,report_model);
   memset(out,0,sizeof *out);
   if(!(f->x64_opt_flags & AIR_X64_OPT_ICACHE_SWITCH) ||
      !(f->x64_opt_flags & AIR_X64_OPT_ICACHE_ELF_ENTRY) ||
      f->x64_cfi || f->x64_debug) return 0;
   AirX64IcacheCFG cfg;
   if(!air_x64_icache_cfg_build(f,&cfg)) return 0;
-  int ok=air_x64_icache_plan_build_impl(f,max_align_log2,out,&cfg);
+  int ok=air_x64_icache_plan_build_impl(f,max_align_log2,out,&cfg,report_model);
   air_x64_icache_cfg_dispose(&cfg);
   if(ok) {
     out->switch_end=(unsigned*)calloc(f->nb,sizeof *out->switch_end);
     if(!out->switch_end){air_x64_icache_plan_dispose(out);return 0;}
   }
   return ok;
+}
+
+static inline int air_x64_icache_plan_build(const AirFunction *f,
+    unsigned max_align_log2,AirX64IcachePlan *out) {
+  return air_x64_icache_plan_build_mode(f,max_align_log2,out,1);
 }

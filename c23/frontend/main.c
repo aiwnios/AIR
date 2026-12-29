@@ -207,6 +207,7 @@ int main(int argc,char **argv) {
   bool inline_constant_dispatch=true;
   bool dominated_facts=false,loop_cache=false,loop_forward=false,sched_hazard_cert=true;
   bool icache_tuning=false;
+  int air_icache_layout=0; /* Final unset/on/off selection. */
   int x64_scalar_fp_mem=-1;
   bool x64_void_return=true,x64_narrow_store_load=true,x64_bucket_layout=false;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
@@ -1088,14 +1089,20 @@ int main(int argc,char **argv) {
   }
   module.inline_residency=module.inline_proven_callbacks&&cir_options.scoped_mem2reg&&
     (inline_residency>0||(inline_residency<0&&opt_tier>=2));
-  /* Fast-scheduled C AOT may have is_aot == 0; never infer frontend
-     intent from that backend scheduling switch. Other producers opt in
-     by explicit function policy, not by sharing this emitter. */
+  /* Keep the pre-existing explicit request independent of the O3 default.
+     In particular, a user can still explicitly request the old layout on FAST. */
+  cir_options.air_icache_layout=air_icache_layout>0;
+  cir_options.x64_icache_layout_explicit_off=air_icache_layout<0;
+  /* Only ordinary native C O3 uses the implicit layout policy. Other
+     producers, lower tiers, and FAST keep their previous defaults. */
   if(o.target==FE_TARGET_X86_64 && active_abi.preset==AIR_ABI_SYSV &&
      !o.x64_default_ms_abi && !o.assembler_i386 && !o.holyc && !o.jit &&
      !emit_air_bc && !emit_llvm_ir && !emit_wasm && !kernel) {
-    cir_options.x64_icache_elf_entry=cir_options.air_icache_layout &&
-      !debug && !cir_options.async_unwind;
+    cir_options.x64_icache_layout_default=!air_icache_layout&&opt_tier>=3&&
+      cir_options.schedule!=CIR_SCHEDULE_FAST&&!debug&&!cir_options.async_unwind&&
+      !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+    cir_options.x64_icache_elf_entry=(cir_options.air_icache_layout||
+      cir_options.x64_icache_layout_default)&&!debug&&!cir_options.async_unwind;
     unsigned defaults=opt_tier==3 ? (AIR_X64_SELECT_FRAME_XOR |
       AIR_X64_SELECT_NARROW_EQ_MEM | AIR_X64_SELECT_LABEL_DISPATCH) : 0;
     unsigned built=(AIR_EXPERIMENTAL_X64_FRAME_XOR ? AIR_X64_SELECT_FRAME_XOR : 0) |

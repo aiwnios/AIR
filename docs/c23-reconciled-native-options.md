@@ -70,5 +70,10 @@ binary's stats buffer to the newer library.
 Ordinary native x86-64 O3 also considers conservative integer and certified-load
 LICM on functions **already admitted** to scalar cross-block SSA residency,
 without replacing an existing private-slot LICM request. This does not broaden
-small-function SSA admission or request I-cache layout; O2, FAST scheduling and
-JIT defaults are unchanged. `--no-air-licm` vetoes both LICM paths.
+small-function SSA admission. `--no-air-licm` vetoes both LICM paths.
+
+Native x86-64 SysV C O3 also defaults to the I-cache block layout, separately
+from SSA and LICM. An explicit `--no-air-icache-layout` vetoes it, including
+the preexisting measured PGO layout. Ordinary O2, FAST scheduling, JIT, mixed
+ABI functions and other targets do not acquire a new implicit layout policy.
+Explicit requests keep their existing meaning.

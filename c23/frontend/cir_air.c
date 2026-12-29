@@ -4222,8 +4222,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       /* function_output emits .p2align s.fn_align before the symbol. Do not
        * impose a stronger alignment, override user flags, or transfer this
        * guarantee to another producer or to an MS entry thunk. */
+      bool default_icache=options->x64_icache_layout_default&&
+        s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&!s.src->section&&
+        !s.src->retain&&!s.src->noipa&&!s.placement;
       if(options->x64_icache_elf_entry && !s.src->ms_abi && !s.src->section &&
-         !s.src->retain && !s.placement) {
+         !s.src->retain && !s.placement && (options->air_icache_layout||default_icache)) {
         s.f.x64_opt_flags |= AIR_X64_OPT_ICACHE_ELF_ENTRY;
         if(options->x64_icache_switch)s.f.x64_opt_flags |= AIR_X64_OPT_ICACHE_SWITCH;
         s.f.x64_icache_entry_align=(uint8_t)(1u<<(s.fn_align<6?s.fn_align:6));
@@ -4263,7 +4266,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->air_cmov&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_CMOV_COST;
       if(options->air_local_slots)s.f.x64_opt_flags|=AIR_X64_OPT_LOCAL_SLOTS;
       if(options->air_shared_epilogue&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_SHARED_EPILOGUE;
-      if(options->air_icache_layout&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_ICACHE_LAYOUT;
+      if((options->air_icache_layout||default_icache)&&s.target==CIR_TARGET_X86_64)
+        s.f.x64_opt_flags|=AIR_X64_OPT_ICACHE_LAYOUT;
       if(options->vector_aa&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_AA;
       if(options->air_strict_aliasing)s.f.x64_opt_flags|=AIR_X64_OPT_STRICT_ALIAS;
       if(options->air_skip_verify)s.f.skip_verify=1;
@@ -4600,6 +4604,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         /* Profile-driven i-cache layout & automatic switch layout on non-E2K
          * small-icache ISAs when measured counts are present. */
         if(s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&!s.src->section&&
+           !options->x64_icache_layout_explicit_off&&
            !s.f.x64_cfi&&!s.f.x64_debug&&s.fn_align>=4&&s.fn_align<=6){
           s.f.x64_opt_flags|=AIR_X64_OPT_ICACHE_LAYOUT|AIR_X64_OPT_ICACHE_ELF_ENTRY;
           s.f.x64_icache_entry_align=(uint8_t)(1u<<s.fn_align);

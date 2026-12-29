@@ -64,6 +64,17 @@ with tempfile.TemporaryDirectory() as td:
     align='--air-x64-icache-align=';pad='--air-x64-icache-pad='
     tune=[align+'16',pad+'64'];plain=['-O2','-falign-functions=16'];active=[*plain,'--air-icache-layout']
     assert obj_bytes(*plain)==obj_bytes(*plain,*tune)
+    normal=['-O3','-falign-functions=16',*tune]
+    assert obj_bytes(*normal)==obj_bytes(*normal,'--air-icache-layout')
+    disabled=obj_bytes(*normal,'--no-air-icache-layout')
+    assert obj_bytes(*normal)!=disabled, 'fixture must exercise actual default layout'
+    assert obj_bytes(*normal,'--air-icache-layout','--no-air-icache-layout')==disabled
+    assert obj_bytes(*normal,'--no-air-icache-layout','--air-icache-layout')==obj_bytes(*normal)
+    fast=[*normal,'--air-schedule=fast']
+    assert obj_bytes(*fast)==obj_bytes(*fast,'--no-air-icache-layout')
+    # The native O3 default cannot affect another target.
+    arm=['--target=aarch64-linux-gnu','-ffreestanding','-O3']
+    assert obj_bytes(*arm)==obj_bytes(*arm,'--no-air-icache-layout')
     assert obj_bytes(*active,align+'64',pad+'0')==obj_bytes(*active)
     assert obj_bytes(*active,align+'0')==obj_bytes(*active,align+'8')
     assert obj_bytes(*active,align+'17')==obj_bytes(*active,align+'32')

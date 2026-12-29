@@ -376,6 +376,8 @@ typedef struct {
   bool vector_aa; /* independent native x64 vector frame-range experiment */
   bool air_remat, air_cfg_thread, air_cmov, air_local_slots, air_shared_epilogue, air_icache_layout, air_fn_layout, air_strict_aliasing, air_skip_verify, indirect_mem2reg, indirect_ssa, label_sched, label_combine, indirect_sccp, indirect_gvn, opt_stats;
   bool x64_icache_elf_entry; /* already opted-in native SysV C ELF layout only */
+  bool x64_icache_layout_default; /* normal native SysV C O3, conservative per-function eligibility */
+  bool x64_icache_layout_explicit_off; /* explicit veto, including automatic PGO layout */
   bool x64_icache_selective16; /* independent native ELF placement pilot */
   bool x64_icache_switch; /* native ELF explicit-switch placement */
   bool x64_icache_switch_explicit_off; /* user passed --no-air-icache-switch */
