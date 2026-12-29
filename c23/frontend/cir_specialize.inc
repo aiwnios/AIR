@@ -49,7 +49,7 @@ static bool cir_spec_same_int_type(CirType a, CirType b) {
 /* Fold constant integer operations, branches, and switches inside a single
  * function in place. Preserves SSA IDs and CIR verifier invariants. */
 static bool cir_spec_prune_cfg(CirFn *f) {
-  if (!f || f->len < 2 || f->len > 256 || !f->next_id) return false;
+  if (!f || f->len < 2 || f->len > 2048 || !f->next_id) return false;
   for (size_t b = 0; b < f->len; b++) {
     const CirBlock *bb = &f->blocks[b];
     if (!bb->len) return false;
@@ -194,13 +194,15 @@ static bool cir_spec_fold_fn(CirFn *f) {
     return false;
   }
   {
-    const CirBlock *entry = &f->blocks[0];
-    for (size_t k = 0; k < entry->len; k++) {
-      const CirInst *i = &entry->inst[k];
-      if (i->op == CIR_LOCAL && i->id && i->id < n &&
-          (i->imm == 1 || i->imm == 2 || i->imm == 4 || i->imm == 8) &&
-          !(i->subop & CIR_LOCAL_ADDR_TAKEN))
-        loc_st[i->id] = 1;
+    for (size_t b = 0; b < f->len; b++) {
+      const CirBlock *bb = &f->blocks[b];
+      for (size_t k = 0; k < bb->len; k++) {
+        const CirInst *i = &bb->inst[k];
+        if (i->op == CIR_LOCAL && i->id && i->id < n &&
+            (i->imm == 1 || i->imm == 2 || i->imm == 4 || i->imm == 8) &&
+            !(i->subop & CIR_LOCAL_ADDR_TAKEN))
+          loc_st[i->id] = 1;
+      }
     }
     for (size_t b = 0; b < f->len; b++) {
       const CirBlock *bb = &f->blocks[b];
@@ -209,10 +211,9 @@ static bool cir_spec_fold_fn(CirFn *f) {
         if (i->op == CIR_FRAME_ADDRESS) { memset(loc_st, 0, n); b = f->len; break; }
         if (i->a && i->a < n && loc_st[i->a]) {
           if (i->op == CIR_STORE) {
-            if (b != 0 || loc_st[i->a] != 1 || !cir_spec_int_type(i->type)) loc_st[i->a] = 3;
+            if (loc_st[i->a] != 1 || !cir_spec_int_type(i->type)) loc_st[i->a] = 3;
             else { loc_st[i->a] = 2; loc_val[i->a] = i->b; loc_ty[i->a] = i->type; }
-          } else if (i->op != CIR_LOAD || !cir_spec_int_type(i->type) ||
-                     (b == 0 && loc_st[i->a] != 2)) {
+          } else if (i->op != CIR_LOAD || !cir_spec_int_type(i->type)) {
             loc_st[i->a] = 3;
           }
         }

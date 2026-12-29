@@ -5257,6 +5257,16 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
       }
       free(lsize);
     }
+    /* Fold single-writer constant locals and prune constant branches exposed
+     * by AST/CIR inlining (e.g. LZ4_compress_generic tableType/dictDirective). */
+    for(size_t fi=0;fi<m->len;fi++){
+      CirFn *fn=m->fns[fi];
+      if(!fn||fn->noipa||fn->len<2||fn->len>1024||!fn->next_id||fn->next_id>65536)continue;
+      if(cir_spec_fold_fn(fn)){
+        changed=true;
+        if(touched&&fi<m->len)touched[fi]=true;
+      }
+    }
     changed|=cir_sroa_module(m,touched,
       air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_COPY_OUT),
       air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_SNAPSHOT),
