@@ -45,7 +45,11 @@ with tempfile.TemporaryDirectory() as tmp:
     (d/'raw.c').write_text('__asm__(".macro unused\\n.endm"); int f(int a){return a+1;}')
     pair('raw.c',['-O2'],d,False)
     (d/'inline.c').write_text('int f(int a){__asm__ volatile ("nop"); return a+1;}')
-    pair('inline.c',['-O2'],d,False)
+    pair('inline.c',['-O2'],d)
+    (d/'directives.c').write_text('int f(int a){__asm__ volatile ("nop; .p2align 3,,1; nop");return a;}')
+    pair('directives.c',['-O2'],d,False)
+    (d/'extended.c').write_text('double cvt(long double x){return (double)(x+1.L);}')
+    pair('extended.c',['-O2'],d)
     (d/'plain.c').write_text('int f(int a){return a+1;}')
     for target in ['aarch64-linux-gnu','riscv64-linux-gnu']:
         pair('plain.c',['-O2','--target='+target],d,False)

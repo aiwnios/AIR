@@ -3812,6 +3812,16 @@ static void cir_emit_pgo_cstr(FILE *out, const char *s) {
   }
 }
 
+/* A fixed mnemonic with no operands or substitutions cannot introduce an
+   assembler directive, macro, or conditional. The instruction itself still
+   goes through ordinary assembly and all existing placement proofs. */
+static bool object_neutral_template(const char *p){
+  while(*p==' '||*p=='\t')++p;
+  while((*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||(*p>='0'&&*p<='9'))++p;
+  while(*p==' '||*p=='\t')++p;
+  return !*p;
+}
+
 static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *options,
                               bool no_source_file_asm,PlacementMark **direct_proof, AirIasStream *object){
   if(options&&options->target==CIR_TARGET_AIRBC)
@@ -3820,17 +3830,19 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   bool verify_placement=false;
   const char *asm_mode=getenv("AIRCC_INTERNAL_AS");
   bool native_asm=!asm_mode||strcmp(asm_mode,"0");
+  if(!no_source_file_asm)object=NULL;
   bool local_pic=no_source_file_asm&&options&&options->code_model==CIR_PIC;
   for(size_t j=0;j<m->len;j++){
     placement[j]=construct_placement(m->fns[j]);
     verify_placement|=placement[j]&&placement[j]->requires_verification;
-    for(size_t k=0;(!verify_placement||local_pic)&&k<m->fns[j]->len;k++)
-      for(size_t i=0;(!verify_placement||local_pic)&&i<m->fns[j]->blocks[k].len;i++){
+    for(size_t k=0;(!verify_placement||local_pic||object)&&k<m->fns[j]->len;k++)
+      for(size_t i=0;(!verify_placement||local_pic||object)&&i<m->fns[j]->blocks[k].len;i++){
         const CirInst *in=&m->fns[j]->blocks[k].inst[i];
         if(in->op!=CIR_ASM)continue;
         const char *p=in->asm_data->text;
         /* An assembler directive can change binding; plain instructions
            cannot. Fail closed even for a dot in a comment. */
+        if(object&&!object_neutral_template(p))object=NULL;
         if(local_pic&&strchr(p,'.'))local_pic=false;
         if(verify_placement)continue;
         verify_placement=native_asm||strstr(p,".align")||strstr(p,".balign")||strstr(p,".p2align");
@@ -3838,9 +3850,6 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
           verify_placement=fe_asm_flag_constraint(in->asm_data->ops[j].constraint);
       }
   }
-  /* Arbitrary user assembly can capture following lines in .macro/.if.
-     Keep that TU on the unmodified text path, including placement proofs. */
-  if(verify_placement||m->file_asm.len)object=NULL;
   FILE *destination=out;
   char *verified_text=NULL;size_t verified_len=0;
   PlacementMark *proof=NULL;
