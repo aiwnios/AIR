@@ -1695,6 +1695,19 @@ static inline unsigned air_remove_unreachable_blocks(AirFunction *f, AirAllocati
   return air_remove_unreachable_blocks_policy(f,alloc,64);
 }
 
+/* Shared conservative integer-effect whitelist for frame reload and CFG
+ * proofs. It is independent of the retired expression placement pass. */
+static inline int air_edge_pure(AirOp op) {
+  switch (op) {
+  case AIR_NOP: case AIR_ARG: case AIR_IMM: case AIR_VGET: case AIR_COPY:
+  case AIR_ZERO: case AIR_NEG: case AIR_BNOT: case AIR_SEXT: case AIR_ZEXT:
+  case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
+  case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SHL: case AIR_SHR:
+  case AIR_SAR: case AIR_ICMP: case AIR_SELECT: return 1;
+  default: return 0; /* In particular: loads, div/rem, calls and FP. */
+  }
+}
+
 #include "frame_reload.h"
 #include "closed_elf_labels.h"
 #include "local_combine.h"
