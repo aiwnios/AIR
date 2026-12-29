@@ -179,3 +179,26 @@ still matched after the full test build and execution.
 
 No broad default at O2, aggressive behavior unchanged; the evidence
 supports only the narrow proven O3 outer-tile request.
+
+## Combined integration gate
+
+The signed O3 code commit preserves tree
+`95a7e5ac3cc966a479adcab192b11bc31847097d`, based on scratch-only main
+`8f73e553`. The only code delta versus the frozen O3 gate is the renamer
+scratch header. Both complete GCC depfiles and exact stage3 AIRcc `-M`
+outputs for the 56 production TUs identify only `x64_sysv.c` and `risc.c`
+as consumers. The two were rebuilt from the combined source with the
+fixed-point stage3 compiler and audited integrated-object wrapper; the 54
+unaffected stage3 objects were reused after hash verification, and the
+production archive and both drivers relinked with the audited linker.
+Combined AIRcc SHA256:
+`6d89002caa23b75d14088fd7f2f16a59d569eb26525e688df4ed399243e8fbed`.
+
+All 244/244 real native objects matched the frozen route candidate byte
+for byte: 61 each at O3 default, explicit veto, O2 and O3-aggressive.
+Four-stripe admission counts also matched. Independent GCC xxHash result
+checks passed 72,704 comparisons in each of default O3, veto and O2.
+All 16 focused regressions passed against the combined compiler/archive.
+This targeted combined gate supplements the independent full CTest and
+strict self-host gates; it is not a second full-suite run or a new timing
+measurement.
