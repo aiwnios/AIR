@@ -50,9 +50,9 @@ static void fields(void){
   AirFunction f={.v=v,.nv=N(v),.block=b,.nb=N(b),.vars=vars,.nvars=N(vars),
                  .param_f64=abi,.argc=2};
   AirDominatedFacts d;
-  AirLoopCache p;
+  AirDfField p;
   assert(air_df_analyze(&f,&d));
-  assert(air_df_field(&f,&d,2,6,&p)&&p.reads==2&&p.writes==1&&!p.exits&&!p.move);
+  assert(air_df_field(&f,&d,2,6,&p)&&p.reads==2&&p.writes==1);
   AirFunction trial;
   unsigned homes,reads,threads;
   assert(air_function_clone(&f,&trial));

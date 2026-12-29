@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the real x64 AOT entry, default bytes and guarded zero trips."""
+"""GCC differential coverage for scalar memory loops, aliasing and zero trips."""
 import os
 import pathlib
 import platform
@@ -77,40 +77,16 @@ def main():
         src, oracle, obj, exe = (d / n for n in ("cases.c", "oracle.c", "cases.o", "app"))
         src.write_text(CASES)
         oracle.write_text(ORACLE)
-        def run(cc, value=(), cross=False, tier="-O3", poison=False):
-            env = dict(os.environ, AIR_LOOP_CACHE_TRACE="1")
-            for key in ("AIR_CROSS_SSA","AIR_CROSS_SSA_ALLOC","AIR_CROSS_SSA_SIMD","AIR_LOOP_CACHE"):
-                env.pop(key, None)
-            if poison:
-                env["AIR_LOOP_CACHE"] = "1"
-            args = [] if cc == host else [
-                f"--{'air' if cross else 'no-air'}-{name}"
-                for name in ("cross-ssa", "cross-alloc", "cross-simd")]
-            cp = sp.run([cc, tier, "-fno-asynchronous-unwind-tables", *args, *value, "-c", src, "-o", obj],
-                        env=env, capture_output=True, check=True, text=True)
+        def run(cc, tier, *flags):
+            sp.run([cc, tier, "-fno-asynchronous-unwind-tables", *flags, "-c", src, "-o", obj],
+                   env=dict(os.environ, AIR_ALLOC_VERIFY="1"), check=True)
             sp.run([host, "-O2", obj, oracle, "-o", exe], check=True)
-            return obj.read_bytes(), sp.check_output([exe]), cp.stderr
-        ref = run(host)[1]
-        unset = run(aircc)
-        off = run(aircc, ("--no-air-loop-cache",))
-        on = run(aircc, ("--air-loop-cache",))
-        assert unset[0] == off[0] and on[0] != off[0]
-        assert unset[1] == off[1] == on[1] == ref
-        assert "loop-cache" not in off[2] + unset[2]
-        assert "loop-cache updated " in on[2]
-        assert run(aircc, poison=True)[0] == off[0]
-        assert run(aircc, ("--air-loop-cache", "--no-air-loop-cache"))[0] == off[0]
-        assert run(aircc, ("--no-air-loop-cache", "--air-loop-cache"))[0] == on[0]
-        aggressive = run(aircc, tier="-O3-aggressive")
-        aggressive_off = run(aircc, ("--no-air-loop-cache",), tier="-O3-aggressive")
-        aggressive_on = run(aircc, ("--air-loop-cache",), tier="-O3-aggressive")
-        assert aggressive[0] == aggressive_off[0] and "loop-cache" not in aggressive[2]
-        assert "loop-cache updated " in aggressive_on[2] and aggressive_on[1] == ref
-        assert aggressive[1] == aggressive_off[1] == ref
-        cross = run(aircc, ("--air-loop-cache",), True)
-        assert cross[1] == ref and "loop-cache updated " in cross[2]
-        for name in ("head", "guarded", "overlap", "opaque"):
-            assert f"loop-cache {name} " not in on[2]
+            return sp.check_output([exe])
+
+        ref = run(host, "-O3")
+        for tier in ("-O2", "-O3", "-O3-aggressive"):
+            assert run(aircc, tier) == ref
+        assert run(aircc, "-O3-aggressive", "--no-air-loop-forward") == ref
     return 0
 
 if __name__ == "__main__":

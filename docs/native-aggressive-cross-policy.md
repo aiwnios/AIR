@@ -100,12 +100,13 @@ change versus independent main's original parent-admission defaults.
 * [Dominated facts](dominated-facts.md) requires both `-O3-aggressive` and
   `--air-dominated-facts` on x86-64 SysV. The explicit veto is
   `--no-air-dominated-facts`.
-* `--air-loop-cache` stays explicitly experimental, **not** part of the
-  aggressive tier; `--no-air-loop-cache` disables it. The conservative alias guard in c7be8db does not prove
-  the complete planner profitable or ready for automatic admission.
-* `--air-loop-forward` remains the corrected, individually opt-in planner,
-  not part of this aggressive policy. Its same-function trial clone
-  preserves the marked feature array, just like the loop-cache trial.
+* `--air-loop-forward` defaults on for native x86-64 SysV C at
+  `-O3-aggressive`. Use `--no-air-loop-forward` to veto it or request it
+  explicitly at `-O3`. FAST scheduling, PGO, debug, unwind, kernel, JIT,
+  LTO and other ABIs are excluded. Explicit dominated facts take priority.
+  The bounded planner uses the same pruned SSA names as scalar promotion.
+  Larger functions keep their existing cross-SSA path.
+  The independent loop-cache experiment and its switches have been removed.
 * `--no-air-sched-hazard-cert` is a veto of the existing RISC scheduler
   certificate; the default remains on. Both controls resolve per TU.
 * `AIR_WIDE_FLOW`, `AIR_NO_BITSET_DSE`, `AIR_NO_XBLK_RLE`, and

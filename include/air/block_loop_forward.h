@@ -14,7 +14,8 @@
  *    multi-path loop bodies, non-disjoint intervening stores, and unsigned
  *    32-bit index wrap-around. */
 #pragma once
-#include "block_aa.h"
+#include "block_scalar_access.h"
+#include "block_ssa.h"
 
 enum { AIR_LF_VALUES = 1024, AIR_LF_TRIES = 32 };
 
@@ -47,17 +48,7 @@ typedef struct {
 /* Strict allowlist for loop-header instructions cloned into h_first:
  * must be 100% pure, non-trapping, and write no variables or memory. */
 static inline int air_lf_header_pure(AirOp op) {
-  switch (op) {
-  case AIR_NOP: case AIR_ARG: case AIR_IMM: case AIR_COPY:
-  case AIR_VGET: case AIR_FRAME_ADDR: case AIR_DATA_ADDR:
-  case AIR_ZERO: case AIR_NEG: case AIR_BNOT: case AIR_SEXT: case AIR_ZEXT:
-  case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
-  case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SHL: case AIR_SHR:
-  case AIR_SAR: case AIR_ICMP: case AIR_SELECT:
-    return 1;
-  default:
-    return 0;
-  }
+  return op != AIR_VSET && air_scalar_pure(op);
 }
 
 /* Body allowlist: pure scalar ops, VSET, and scalar loads/stores (checked
@@ -77,18 +68,6 @@ static inline int air_lf_body_op_ok(AirOp op) {
   default:
     return 0;
   }
-}
-
-static inline int air_lf_load_ok(const AirValue *v) {
-  unsigned w = (unsigned)v->aux & 15u;
-  return v->op == AIR_LOAD && !v->symbol_kind &&
-         (v->type == AIR_I64 || v->type == AIR_U64) &&
-         (w == 1 || w == 2 || w == 4 || w == 8) && !((unsigned)v->aux & ~31u);
-}
-
-static inline int air_lf_store_ok(const AirFunction *f, const AirValue *v, unsigned w) {
-  return v->op == AIR_STORE && (unsigned)v->aux == w && !v->symbol_kind &&
-         air_int_width(f->v[v->b].type) == 64;
 }
 
 static inline int air_lf_imm64(const AirFunction *f, unsigned id, int64_t *out) {
@@ -395,7 +374,7 @@ static inline int air_lf_val_is_i32_bound(const AirFunction *f, unsigned pre,
  * caller requires step=1 and at most one unit of bias under a cast. */
 static inline int air_lf_iv32_safe(const AirFunction *f, unsigned head,
                                    unsigned pre, uint64_t body_mask,
-                                   unsigned iv_slot, int header_exit_taken,
+                                   unsigned iv_slot, unsigned entry, int header_exit_taken,
                                    int64_t min_iv_off) {
   const AirBlock *hb = &f->block[head];
   if (hb->exit != AIR_JNZ) return 0;
@@ -431,43 +410,33 @@ static inline int air_lf_iv32_safe(const AirFunction *f, unsigned head,
   if (!iv_lt_bound || !air_lf_val_is_i32_bound(f, pre, bound_raw, body_mask))
     return 0;
 
-  {
-    /* Together with step=1 and the signed upper bound, a visible in-range
-     * seed proves each active IV lies in [0,INT32_MAX-1]. This makes every
-     * admitted SEXT(i+/-1) exact. Also keep the negative-index guard. */
-    const AirBlock *pb = &f->block[pre];
-    int found_init = 0;
-    for (unsigned end = pb->end; end > pb->start;) {
-      unsigned idx = --end;
-      if (f->v[idx].op == AIR_VSET && f->v[idx].imm == iv_slot) {
-        int64_t init_v = 0;
-        unsigned src = f->v[idx].a;
-        while (f->v[src].op == AIR_COPY ||
-               (f->v[src].op == AIR_SEXT && f->v[src].aux == 4))
-          src = f->v[src].a;
-        if (air_lf_imm64(f, src, &init_v) && init_v >= 0 && init_v <= INT32_MAX - 1 &&
-            (min_iv_off >= 0 || (min_iv_off != INT64_MIN && init_v >= -min_iv_off)))
-          found_init = 1;
-        break;
-      }
-    }
-    if (!found_init) return 0;
-  }
-  return 1;
+  /* A single reaching initializer may precede the immediate preheader.
+   * Decline a merge even if one of its inputs looks like a valid seed. */
+  if (entry < AIR_SSA_DEF_BASE || entry >= AIR_SSA_DEF_BASE + f->nv) return 0;
+  unsigned src = f->v[entry - AIR_SSA_DEF_BASE].a;
+  while (f->v[src].op == AIR_COPY ||
+         (f->v[src].op == AIR_SEXT && f->v[src].aux == 4))
+    src = f->v[src].a;
+  int64_t init;
+  return air_lf_imm64(f, src, &init) && init >= 0 && init < INT32_MAX &&
+         (min_iv_off >= 0 || (min_iv_off != INT64_MIN && init >= -min_iv_off));
 }
 
-static inline int air_lf_disjoint(const AirFunction *f, const AirAaFacts *fa,
-                                  unsigned a_id, unsigned b_id) {
-  AirAaAccess a, b;
-  if (!air_aa_access(fa, f, a_id, &a) || !air_aa_access(fa, f, b_id, &b))
-    return 0;
-  /* Ignore TBAA labels: require structural frame/root/restrict disjointness. */
-  a.type_tag = b.type_tag = 0;
-  return air_aa_access_disjoint(&a, &b);
+static inline int air_lf_disjoint(const AirFunction *f,const AirAaFacts *fa,
+                                  unsigned load,unsigned i) {
+  AirAaAccess a,b;
+  if(!air_aa_access(fa,f,load,&a)||!air_aa_access(fa,f,i,&b))return 0;
+  /* Distinct TBAA labels do not establish an invariant address. Require
+   * frame/root evidence for other writes even in strict-aliasing builds. */
+  a.type_tag=b.type_tag=0;
+  /* A shared restrict-root identity is not sufficient here: exact
+   * offsets may come from pointer homes whose immutability is not proved
+   * by this loop planner. Until that provenance is independently checked,
+   * decline same-root offset disjointness. Known frame ranges and different
+   * clean restrict roots still use the ordinary byte-range/root proof. */
+  if(a.root&&a.root==b.root)a.exact=b.exact=0;
+  return air_aa_access_disjoint(&a,&b);
 }
-
-/* Collect a straight-line single-exit loop body chain:
- *   pre -> head (pure JNZ -> {body_entry, exit_blk}) -> chain[0..n-1] -> head. */
 static inline int air_lf_collect_chain(const AirFunction *f, const AirCfg *cfg,
                                        const uint64_t *pred, unsigned h,
                                        AirLoopForward *p) {
@@ -529,14 +498,14 @@ static inline int air_lf_collect_chain(const AirFunction *f, const AirCfg *cfg,
 }
 
 static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
-                                    const AirCfg *cfg, const uint64_t *pred,
+                                    const AirCfg *cfg, const AirSsaEdges *g,
                                     unsigned h, AirLoopForward *p) {
   memset(p, 0, sizeof *p);
-  if (!air_lf_collect_chain(f, cfg, pred, h, p)) return 0;
+  if (!air_lf_collect_chain(f, cfg, g->pred, h, p)) return 0;
 
   /* Flatten body chain value indices in exact execution order and verify
    * every instruction is in the safe allowlist. */
-  uint16_t body_ids[AIR_LF_VALUES], body_pos[AIR_LF_VALUES];
+  uint16_t body_ids[AIR_LF_VALUES];
   unsigned nbody = 0;
   for (unsigned ci = 0; ci < p->nchain; ci++) {
     const AirBlock *cb = &f->block[p->chain[ci]];
@@ -547,7 +516,6 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
           (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)))
         return 0;
       if (nbody >= AIR_LF_VALUES) return 0;
-      body_pos[i] = (uint16_t)nbody;
       body_ids[nbody++] = (uint16_t)i;
     }
   }
@@ -557,7 +525,12 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
   for (unsigned li = 0; li < nbody && tries; li++) {
     unsigned ld_id = body_ids[li];
     const AirValue *ld = &f->v[ld_id];
-    if (!air_lf_load_ok(ld)) continue;
+    if (!air_scalar_load(ld)) {
+      /* The seed moves to the guard's taken edge. Keep writes, division
+       * and FP effects ahead of it. Earlier ordinary loads are read-only. */
+      if (!air_scalar_pure(ld->op) && ld->op != AIR_LOAD) break;
+      continue;
+    }
     tries--;
     unsigned w = (unsigned)ld->aux & 15u;
 
@@ -576,19 +549,39 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
       if (base_mut) continue;
     }
 
-    /* IV slot must have exactly one VSET in the body chain, stepping forward. */
-    unsigned iv_set_pos = UINT_MAX, iv_set_cnt = 0;
-    for (unsigned k = 0; k < nbody; k++) {
-      const AirValue *v = &f->v[body_ids[k]];
-      if (v->op == AIR_VSET && v->imm == iv_slot) {
-        iv_set_pos = k;
-        iv_set_cnt++;
+    /* The latch must feed a single step definition back into the header
+     * phi. Record the reaching version at the address operand, including
+     * a captured index used after a later increment. */
+    uint8_t access[AIR_LF_VALUES] = {0};
+    for (unsigned i = 0; i < f->nv; i++) {
+      const AirValue *v = &f->v[i];
+      if (v->imm == iv_slot)
+        access[i] = v->op == AIR_VSET ? 2 : v->op == AIR_VGET;
+    }
+    AirSsaNames names;
+    if (!air_ssa_names(g, f, access, &names, 0) || !(names.phis & air_cfg_bit(h)))
+      continue;
+    unsigned latch = p->chain[p->nchain - 1], next = names.out[latch];
+    if (next < AIR_SSA_DEF_BASE || next >= AIR_SSA_DEF_BASE + f->nv)
+      continue;
+    uint16_t version[AIR_LF_VALUES];
+    unsigned iv_set_pos = UINT_MAX, changes = 0;
+    for (unsigned ci = 0, k = 0; ci < p->nchain; ci++) {
+      unsigned block = p->chain[ci], current = names.in[block];
+      for (unsigned i = f->block[block].start; i < f->block[block].end; i++, k++) {
+        version[i] = current;
+        if (access[i] == 2) {
+          current = AIR_SSA_DEF_BASE + i;
+          iv_set_pos = k;
+          changes++;
+        }
       }
     }
-    if (iv_set_cnt != 1 || iv_set_pos <= li) continue; /* IV cannot step before ld */
+    if (changes != 1 || version[ld_a.iv_get] != names.in[h] || iv_set_pos <= li)
+      continue;
     int64_t iv_step = 0;
     int iv_sext4 = 0;
-    if (!air_lf_parse_iv_step(f, body_ids[iv_set_pos], iv_slot, &iv_step, &iv_sext4))
+    if (!air_lf_parse_iv_step(f, next - AIR_SSA_DEF_BASE, iv_slot, &iv_step, &iv_sext4))
       continue;
     if (iv_step * ld_a.scale != (int64_t)w) continue; /* unit-stride forward only */
 
@@ -598,7 +591,7 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
     for (unsigned si = li + 1; si < nbody; si++) {
       unsigned st_id = body_ids[si];
       const AirValue *st = &f->v[st_id];
-      if (!air_lf_store_ok(f, st, w)) continue;
+      if (!air_scalar_store(f, st, w)) continue;
       AirLfAddr cand;
       if (!air_lf_parse_addr(f, st->a, iv_slot, 1, &cand)) continue;
       if (!air_lf_same_base(&ld_a, &cand) || cand.scale != ld_a.scale) continue;
@@ -606,7 +599,11 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
        * the old IV (e.g. a[i++]=v). Compare its defining VGET in body
        * execution order, not the STORE instruction or physical block ID. */
       int64_t expected_off = ld_a.off;
-      if (body_pos[cand.iv_get] < iv_set_pos && !air_lf_add_offset(&expected_off, w, 0)) continue;
+      if (version[cand.iv_get] == names.in[h]) {
+        if (!air_lf_add_offset(&expected_off, w, 0))
+          continue;
+      } else if (version[cand.iv_get] != next)
+        continue;
       if (cand.off != expected_off) continue;
       st_pos = si;
       st_a = cand;
@@ -619,7 +616,7 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
     if (iv_sext4 || ld_a.iv_sext4 || st_a.iv_sext4) {
       int64_t min_iv_off = (ld_a.off < st_a.off ? ld_a.off : st_a.off) / ld_a.scale;
       if (iv_step != 1 || !air_lf_iv32_safe(f, h, p->pre, cfg->members[h], iv_slot,
-                            p->header_exit_taken, min_iv_off))
+                            names.out[p->pre], p->header_exit_taken, min_iv_off))
         continue;
     }
 
@@ -643,7 +640,7 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
     for (unsigned k = 0; k < limit_pos; k++) {
       unsigned id = body_ids[k];
       const AirValue *v = &f->v[id];
-      if (!air_lf_load_ok(v) || v->aux != ld->aux || v->type != ld->type)
+      if (!air_scalar_load(v) || v->aux != ld->aux || v->type != ld->type)
         continue;
       AirLfAddr qa;
       if (air_lf_parse_addr(f, v->a, iv_slot, 1, &qa) && air_lf_same_addr(&ld_a, &qa)) {
@@ -669,31 +666,44 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
 }
 
 static inline int air_loop_forward_plan(const AirFunction *f, AirLoopForward *p) {
-  if (!f || f->nb < 3 || f->nb + 2 > AIR_CFG_MAX_BLOCKS ||
-      f->nv > AIR_LF_VALUES || f->nvars > AIR_LF_VALUES ||
-      f->argc > 64 || f->nasms || f->nswitches ||
-      f->ncall_args > AIR_LF_VALUES || f->ncalls > AIR_LF_VALUES ||
-      f->x64_place_raw || !f->block)
+  if (!f || f->nb < 3 || f->nb > AIR_CFG_MAX_BLOCKS - 2 || f->nv > AIR_LF_VALUES ||
+      f->nvars > AIR_LF_VALUES || f->argc > 64 || f->nasms || f->nswitches ||
+      f->ncall_args > AIR_LF_VALUES || f->ncalls > AIR_LF_VALUES || f->x64_place_raw || !f->block)
     return 0;
   int back = 0;
   for (unsigned k = 0; k < f->nb; k++)
-    if ((f->block[k].exit == AIR_JMP || f->block[k].exit == AIR_JNZ) &&
-        f->block[k].target <= k) {
-      back = 1; break;
+    if ((f->block[k].exit == AIR_JMP || f->block[k].exit == AIR_JNZ) && f->block[k].target <= k) {
+      back = 1;
+      break;
     }
-  if (!back || !air_flow_safe(f)) return 0;
-  for (unsigned i = 0; i < f->nv; i++)
-    if (f->v[i].op == AIR_LADDR) return 0;
-  AirCfg cfg;
-  uint64_t pred[AIR_CFG_MAX_BLOCKS];
-  if (!air_cfg_analyze_predecessors(f, &cfg, pred) || !cfg.headers)
+  if (!back || !f->v)
     return 0;
+  int loads = 0, stores = 0;
+  for (unsigned i = 0; i < f->nv; i++) {
+    loads |= f->v[i].op == AIR_LOAD;
+    stores |= f->v[i].op == AIR_STORE;
+    if (f->v[i].op == AIR_LADDR)
+      return 0;
+  }
+  if (!loads || !stores || !air_flow_safe(f))
+    return 0;
+  AirSsaEdges g = {0};
+  AirCfg cfg;
   AirAaFacts fa = {0};
-  if (!air_aa_facts_build(f, &fa)) return 0;
+  if (!air_cfg_analyze_predecessors(f, &cfg, g.pred) || !cfg.headers)
+    return 0;
+  g.reachable = cfg.reachable;
+  for (uint64_t scan = g.reachable; scan;) {
+    unsigned k = air_cfg_take(&scan);
+    if (!air_cfg_successors(f, k, &g.succ[k]))
+      return 0;
+  }
+  if (!air_aa_facts_build(f, &fa))
+    return 0;
   int ok = 0;
   for (uint64_t headers = cfg.headers & cfg.dedicated_preheaders; headers && !ok;) {
     unsigned h = air_cfg_take(&headers);
-    ok = air_lf_match_loop(f, &fa, &cfg, pred, h, p);
+    ok = air_lf_match_loop(f, &fa, &cfg, &g, h, p);
   }
   air_aa_facts_dispose(&fa);
   return ok;

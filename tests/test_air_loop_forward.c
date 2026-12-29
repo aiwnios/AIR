@@ -184,6 +184,19 @@ static void test_basic_and_negatives(void) {
   v[24].imm = 0; /* clobbers base var 0 */
   assert(!air_loop_forward_plan(&f, &pl));
   v[24] = saved24;
+
+  f.has_setjmp = 1;
+  assert(!air_loop_forward_plan(&f, &pl));
+  f.has_setjmp = 0;
+  AirValue saved20 = v[20];
+  v[20].op = AIR_ATOMIC_RMW;
+  assert(air_valid(&f) && !air_loop_forward_plan(&f, &pl));
+  v[20] = saved20;
+  AirBlock latch = f.block[3];
+  f.block[3].exit = AIR_JMPI;
+  f.block[3].result = 12;
+  assert(!air_loop_forward_plan(&f, &pl));
+  f.block[3] = latch;
 }
 
 /* Independent expression evaluator exercises constants on either side of
@@ -294,7 +307,37 @@ static void test_affine_order(unsigned which) {
   if(planned) air_function_free(&transformed);
 }
 
+/* A signed increment needs a nonnegative reaching initializer. Accept a
+ * single definition before the preheader and reject a conflicting path. */
+static void test_entry_versions(void) {
+  AirValue *orig;
+  AirBlock *blocks;
+  AirFunction f = build_i8_prefix(&orig, &blocks);
+  AirValue v[28];
+  memcpy(v, orig, f.nv * sizeof *v);
+  f.v = v;
+  v[9] = (AirValue)V(IMM, U64, 0, 0, 8, 0);
+  v[10].aux = AIR_CC_SLT;
+  v[24] = (AirValue)V(SEXT, U64, 23, 0, 0, 4);
+  v[25] = (AirValue)V(VSET, U64, 24, 0, 3, 0);
+  v[26] = (AirValue)V(IMM, U64, 0, 0, UINT64_MAX, 0);
+  v[27] = (AirValue)V(NOP, U64, 0, 0, 0, 0);
+  /* Both arms of the entry diamond join at block 6 before the loop. */
+  AirBlock b[] = {
+    B(0, 8, JNZ, 2, 5), B(8, 8, JMP, 0, 6), B(8, 11, JNZ, 10, 4),
+    blocks[2], B(12, 26, JMP, 0, 2), B(26, 28, JMP, 0, 6), B(28, 28, JMP, 0, 2)
+  };
+  f.block = b;
+  f.nb = N(b);
+  f.nv = N(v);
+  AirLoopForward p;
+  assert(air_valid(&f) && air_loop_forward_plan(&f, &p) && p.iv_sext4);
+  v[27] = (AirValue)V(VSET, U64, 26, 0, 3, 0);
+  assert(air_valid(&f) && !air_loop_forward_plan(&f, &p));
+}
+
 int main(void) {
+  test_entry_versions();
   test_affine_expression();
   for(unsigned i=0;i<4;i++)test_affine_order(i);
   test_basic_and_negatives();

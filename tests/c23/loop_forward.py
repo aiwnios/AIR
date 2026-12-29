@@ -336,7 +336,13 @@ def main():
         aggressive = run(aircc, tier="-O3-aggressive")
         aggressive_off = run(aircc, ("--no-air-loop-forward",), tier="-O3-aggressive")
         aggressive_on = run(aircc, ("--air-loop-forward",), tier="-O3-aggressive", verify=True)
-        assert aggressive[0] == aggressive_off[0] and "loop-forward" not in aggressive[2]
+        assert aggressive[0] == aggressive_on[0] != aggressive_off[0]
+        assert "loop-forward " in aggressive[2] and "loop-forward " not in aggressive_off[2]
+        for tier, opts in (("-O2", ()), ("-O3-aggressive", ("--air-schedule=fast",))):
+            control = run(aircc, (*opts, "--no-air-loop-forward"), tier=tier)
+            forced = run(aircc, (*opts, "--air-loop-forward"), tier=tier)
+            assert control[0] == forced[0] and "loop-forward " not in forced[2]
+            assert forced[1] == ref_out
         assert aggressive[1] == aggressive_off[1] == aggressive_on[1] == ref_out
         assert "loop-forward prefix_u64 " in aggressive_on[2]
 

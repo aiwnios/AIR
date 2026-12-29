@@ -5,7 +5,6 @@
    external IR, or external C frontend participates in this pass. */
 #include "air/slp.h"
 #include "air/block_gvn.h"
-#include "air/block_loop_cache.h"
 #include "air/block_dominated_facts.h"
 #include "air/block_loop_forward.h"
 #include "air/tier.h"
@@ -3920,20 +3919,16 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   air_features_set(&native_features,AIR_OPT_FEATURE_SOURCE_HINTS,0);
   air_features_set(&native_features,AIR_OPT_FEATURE_VOID_RETURN,0);
   air_features_set(&native_features,AIR_OPT_FEATURE_NARROW_STORE_LOAD,0);
-  bool loop_cache=options&&air_features_test(&options->features,AIR_OPT_FEATURE_LOOP_CACHE)&&
-      !m->lto&&options->global_regalloc&&
-      !options->pgo_gen_path&&!options->pgo_use_path&&!verify_placement&&
-      mod_target==CIR_TARGET_X86_64&&!wasm_target;
+  bool loop_candidate=options&&options->features_valid&&options->global_regalloc&&
+      !m->lto&&!options->pgo_gen_path&&!options->pgo_use_path&&!verify_placement&&
+      options->schedule!=CIR_SCHEDULE_FAST&&mod_target==CIR_TARGET_X86_64&&!wasm_target;
+  bool loop_forward=loop_candidate&&air_features_test(&options->features,AIR_OPT_FEATURE_LOOP_FORWARD);
   bool dominated_facts=options&&options->features_valid&&options->aggressive_aot&&
       air_features_test(&options->features,AIR_OPT_FEATURE_DOMINATED_FACTS)&&
       !m->lto&&options->global_regalloc&&!options->pgo_gen_path&&!options->pgo_use_path&&
       !verify_placement&&mod_target==CIR_TARGET_X86_64&&!wasm_target;
   const bool sched_hazard_cert=mod_target!=CIR_TARGET_X86_64&&
       !(options&&air_features_test(&options->features,AIR_OPT_FEATURE_NO_SCHED_HAZARD_CERT));
-  bool loop_forward=options&&air_features_test(&options->features,AIR_OPT_FEATURE_LOOP_FORWARD)&&!m->lto&&
-      options->global_regalloc&&!options->pgo_gen_path&&!options->pgo_use_path&&
-      !verify_placement&&!wasm_target;
-  bool loop_forward_trace=loop_forward&&getenv("AIR_LOOP_FORWARD_TRACE")!=NULL;
   bool retain_values=options&&options->aggressive_aot&&!m->lto&&
     !verify_placement&&!wasm_target&&mod_target==CIR_TARGET_X86_64&&
     options->schedule!=CIR_SCHEDULE_FAST&&!options->pgo_gen_path&&!options->pgo_use_path;
@@ -4733,14 +4728,16 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       }
     }
     int compiled=0;
-    if((loop_cache||(dominated_facts&&!s.f.ncalls&&s.f.nb>=3&&s.f.nv<=AIR_DF_VALUES))&&!sources&&!s.src->ms_abi&&s.f.is_aot&&
-       s.f.nb<=AIR_CFG_MAX_BLOCKS&&s.f.nv<=AIR_LC_VALUES&&
+    if((loop_forward||(dominated_facts&&!s.f.ncalls&&s.f.nb>=3&&s.f.nv<=AIR_DF_VALUES))&&!sources&&!s.src->ms_abi&&s.f.is_aot&&
+       s.f.nb<=AIR_CFG_MAX_BLOCKS&&s.f.nv<=AIR_LF_VALUES&&
        c23_passes_safe(s.src,options,false,false)){
-      AirLoopCache plan; AirFunction trial;
+      AirLoopForward lfplan; AirFunction trial;
       AirDominatedFacts facts;
       unsigned fields=0,reads=0,threads=0;
-      bool cache=loop_cache&&air_loop_cache_plan(&s.f,&plan);
-      if((cache||(dominated_facts&&air_df_analyze(&s.f,&facts)))&&
+      /* An explicit dominated-facts request has priority over loop defaults. */
+      bool dominated=dominated_facts&&air_df_analyze(&s.f,&facts);
+      bool forward=!dominated&&loop_forward&&air_loop_forward_plan(&s.f,&lfplan);
+      if((forward||dominated)&&
          air_function_clone(&s.f,&trial)){
         trial.x64_opt_flags=s.f.x64_opt_flags;
         trial.x64_icache_entry_align=s.f.x64_icache_entry_align;
@@ -4748,7 +4745,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         trial.x64_opt_stats=s.f.x64_opt_stats;
         AirX64OptStats saved={0};
         if(trial.x64_opt_stats)saved=*trial.x64_opt_stats;
-        if(cache?air_loop_cache_apply(&trial,&plan):air_df_apply(&trial,&facts,&fields,&reads,&threads)){
+        if(forward?air_loop_forward_apply(&trial,&lfplan):air_df_apply(&trial,&facts,&fields,&reads,&threads)){
           AirMachineCode tc={0};AirRelocs tr={0};
           /* For small functions the C adapter uses its existing virtual-home
            * allocator. Do not invent a source identity or change the global
@@ -4760,44 +4757,14 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
             s.f.x64_clob_valid=trial.x64_clob_valid;
             s.f.x64_clob_gpr=trial.x64_clob_gpr;
             s.f.x64_clob_xmm=trial.x64_clob_xmm;
-            if(!cache&&options->opt_stats)
+            if(dominated&&options->opt_stats)
               fprintf(out,"\t# AIR dominated facts %s: branches=%u fields=%u loads=%u threads=%u\n",
                   s.src->name,(unsigned)__builtin_popcountll(facts.fold),fields,reads,threads);
-            if(cache&&getenv("AIR_LOOP_CACHE_TRACE"))
-              fprintf(stderr,"loop-cache %s header=%u reads=%u writes=%u exits=%u seed=%s\n",
-                  s.src->name,plan.head,plan.reads,plan.writes,__builtin_popcountll(plan.exits),
-                  plan.move?"header":"existing");
-          }else{air_machine_code_dispose(&tc);air_relocs_dispose(&tr);}
-        }
-        if(!compiled&&trial.x64_opt_stats)*trial.x64_opt_stats=saved;
-        air_function_free(&trial);
-      }
-    }
-    if(!compiled&&loop_forward&&!sources&&!s.src->ms_abi&&s.f.is_aot&&
-       s.f.nb+2<=AIR_CFG_MAX_BLOCKS&&s.f.nv<=AIR_LF_VALUES&&
-       c23_passes_safe(s.src,options,false,false)){
-      AirLoopForward lfplan; AirFunction trial;
-      if(air_loop_forward_plan(&s.f,&lfplan)&&air_function_clone(&s.f,&trial)){
-        trial.x64_opt_flags=s.f.x64_opt_flags;
-        trial.x64_icache_entry_align=s.f.x64_icache_entry_align;
-        air_function_restore_trial_features(&trial,&s.f);
-        trial.x64_opt_stats=s.f.x64_opt_stats;
-        AirX64OptStats saved={0};
-        if(trial.x64_opt_stats)saved=*trial.x64_opt_stats;
-        if(air_loop_forward_apply(&trial,&lfplan)){
-          AirMachineCode tc={0}; AirRelocs tr={0};
-          compiled=simd?air_compile_cross_simd(&trial,&tc,&tr,NULL,NULL):
-                        air_compile_detailed(air_target,&trial,&tc,&tr,NULL);
-          if(compiled){
-            code=tc; rel=tr; s.f.x64_frame_base_disp=trial.x64_frame_base_disp;
-            s.f.x64_clob_valid=trial.x64_clob_valid;
-            s.f.x64_clob_gpr=trial.x64_clob_gpr;
-            s.f.x64_clob_xmm=trial.x64_clob_xmm;
-            if(loop_forward_trace)
+            if(forward&&getenv("AIR_LOOP_FORWARD_TRACE"))
               fprintf(stderr,"loop-forward %s header=%u body=%u width=%u step=%lld reads=%u sext4=%d\n",
                   s.src->name,lfplan.head,lfplan.body_entry,lfplan.width,
                   (long long)lfplan.iv_step,lfplan.nreads,lfplan.iv_sext4);
-          }else{air_machine_code_dispose(&tc); air_relocs_dispose(&tr);}
+          }else{air_machine_code_dispose(&tc);air_relocs_dispose(&tr);}
         }
         if(!compiled&&trial.x64_opt_stats)*trial.x64_opt_stats=saved;
         air_function_free(&trial);

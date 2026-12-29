@@ -205,7 +205,8 @@ int main(int argc,char **argv) {
   bool graph_labels=false;
   int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_edge_transfers=-1,regional_split=-1;
   bool inline_constant_dispatch=true;
-  bool dominated_facts=false,loop_cache=false,loop_forward=false,sched_hazard_cert=true;
+  bool dominated_facts=false,sched_hazard_cert=true;
+  int loop_forward=-1;
   bool icache_tuning=false;
   int air_icache_layout=0; /* Final unset/on/off selection. */
   int x64_scalar_fp_mem=-1;
@@ -1159,6 +1160,10 @@ int main(int argc,char **argv) {
   if((native_cross_x64||native_cross_a64)&&native_cross_c){
     bool aggressive=cir_options.aggressive_aot&&!debug&&!cir_options.async_unwind&&
                     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+    bool loop_eligible=native_cross_x64&&opt_tier==3&&!explicit_mabi&&!kernel&&
+      !debug&&!cir_options.async_unwind&&!cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_LOOP_FORWARD,
+      loop_eligible&&native_cross_option(loop_forward,aggressive));
     bool cross_default=aggressive||(native_cross_x64&&opt_tier>=2&&!debug&&
                                     !cir_options.async_unwind&&
                                     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path);
@@ -1236,9 +1241,7 @@ int main(int argc,char **argv) {
   /* These are frontend-consumed feature requests, not ISA properties.
    * The certificate veto applies also to RV64 and other RISC producers,
    * independently of the cross-SSA feature-record attestation above. */
-  air_features_set(&cir_options.features,AIR_OPT_FEATURE_LOOP_CACHE,loop_cache);
   air_features_set(&cir_options.features,AIR_OPT_FEATURE_DOMINATED_FACTS,dominated_facts);
-  air_features_set(&cir_options.features,AIR_OPT_FEATURE_LOOP_FORWARD,loop_forward);
   air_features_set(&cir_options.features,AIR_OPT_FEATURE_NO_SCHED_HAZARD_CERT,!sched_hazard_cert);
   /* A custom RISC profile may move arguments or saved registers into the
      jump scratch or across the epilogue. Leave those tail calls alone. */

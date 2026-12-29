@@ -10,10 +10,9 @@ edges per function. These are counts of AIR edits before code generation.
 ## Proof and scope
 
 The C adapter runs this trial on small scalar leaves before native scheduling,
-liveness and address selection. It shares the existing loop-cache trial and
-failure fallback. When both experiments are requested, an admitted loop-cache
-plan has priority. The separate loop-forward trial retains its fallback role.
-No feature implicitly activates either of those experiments.
+liveness and address selection. An admitted dominated-facts plan takes
+priority over loop forwarding. Both use a private trial with the original
+function as the fallback if cloning, rewriting or code generation fails.
 
 * The existing direct edge simplifier operates on adjacent slot tests.
   Here the initial test may read an argument and a later one may read an
@@ -23,7 +22,7 @@ No feature implicitly activates either of those experiments.
 * Existing GVN requires an available carrier. Sparse MemorySSA forwards
   selected stored values. Here an actual load outside a loop seeds an
   addressless home for repeated dominated loads. The source remains in
-  its original block. The loop-cache materializer preserves all stores
+  its original block. The field rewrite preserves all stores
   and updates the home after every exact full-word store. Any other store
   must have the same proven base and disjoint bytes, including at wrapping
   displacements. Different parameters may alias. Neither type tags nor

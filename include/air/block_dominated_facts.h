@@ -1,14 +1,52 @@
 /* Small scalar leaves, before local optimization. AIR values are block-local.
  * Only a word argument and immutable entry copies of it share an identity. */
 #pragma once
-#include "block_loop_cache.h"
+#include "block_scalar_access.h"
 
-enum { AIR_DF_SLOTS=64, AIR_DF_VALUES=512, AIR_DF_FIELDS=2, AIR_DF_TRIES=16 };
+typedef struct {
+  AirOp base;
+  unsigned arg, pos;
+  uint64_t off;
+} AirDfAddr;
+
+static inline int air_df_addr(const AirFunction *f,unsigned id,AirDfAddr *out) {
+  uint64_t off=0;
+  for(unsigned depth=0;depth<8;depth++){
+    const AirValue *v=&f->v[id];
+    if(air_int_width(v->type)!=64 || v->symbol_kind)return 0;
+    switch(v->op){
+    case AIR_FRAME_ADDR:case AIR_DATA_ADDR:
+      *out=(AirDfAddr){v->op,v->op==AIR_DATA_ADDR?(unsigned)v->aux:0,id,off+v->imm};return 1;
+    case AIR_VGET:
+      if(v->imm>=f->nvars||v->type!=f->vars[v->imm].type||v->aux)return 0;
+      /* fall through */
+    case AIR_ARG:
+      *out=(AirDfAddr){v->op,(unsigned)v->imm,id,off};return 1;
+    case AIR_COPY:id=v->a;break;
+    case AIR_ADD:case AIR_SUB:
+      if(aa_numeric_imm(&f->v[v->b])&&air_int_width(f->v[v->b].type)==64){
+        off+=v->op==AIR_ADD?f->v[v->b].imm:-f->v[v->b].imm;id=v->a;
+      }else if(v->op==AIR_ADD&&aa_numeric_imm(&f->v[v->a])&&air_int_width(f->v[v->a].type)==64){
+        off+=f->v[v->a].imm;id=v->b;
+      }else return 0;
+      break;
+    default:return 0;
+    }
+  }
+  return 0;
+}
+
+enum { AIR_DF_SLOTS=64, AIR_DF_VALUES=512, AIR_DF_FIELDS=2, AIR_DF_TRIES=16, AIR_DF_FIELD_VALUES=1024 };
 typedef struct {
   uint64_t dom[AIR_CFG_MAX_BLOCKS], loops;
   unsigned arg[AIR_DF_SLOTS]; /* argument + 1, zero for an unknown slot */
   uint64_t fold, taken;
 } AirDominatedFacts;
+
+typedef struct {
+  unsigned seed, reads, writes;
+  uint8_t site[AIR_DF_FIELD_VALUES]; /* 1: replace read, 2: refresh after store */
+} AirDfField;
 
 static inline unsigned air_df_arg(const AirFunction *f,const AirDominatedFacts *d,
                                   unsigned id) {
@@ -40,7 +78,7 @@ static inline int air_df_analyze(const AirFunction *f,AirDominatedFacts *d){
   uint64_t seen=0;
   for(unsigned i=0;i<f->nv;i++){
     const AirValue *v=&f->v[i];
-    if(v->debug_location||(!air_lc_pure(v->op)&&
+    if(v->debug_location||(!air_scalar_pure(v->op)&&
        (!air_is_scalar_memory(v->op)||air_mem_is_volatile(v)||air_mem_has_unknown_mode(v))))
       return 0;
     if(v->op==AIR_VSET||v->op==AIR_VGET){
@@ -89,29 +127,29 @@ static inline int air_df_analyze(const AirFunction *f,AirDominatedFacts *d){
  * same stable base and either miss the bytes or update all eight exactly.
  * Distinct parameters can alias. Neither TBAA nor pointer inequality helps. */
 static inline int air_df_field(const AirFunction *f,const AirDominatedFacts *d,
-                               unsigned block,unsigned seed,AirLoopCache *plan){
+                               unsigned block,unsigned seed,AirDfField *plan){
   const AirValue *ld=&f->v[seed];
-  AirLcAddr key;
-  if(!air_lc_addr(f,ld->a,&key))return 0;
+  AirDfAddr key;
+  if(!air_df_addr(f,ld->a,&key))return 0;
   unsigned arg=air_df_arg(f,d,key.pos);
   if(!arg)return 0;
-  *plan=(AirLoopCache){.seed=seed,.load=seed,.key=key};
+  *plan=(AirDfField){.seed=seed};
   int in_loop=0;
   for(unsigned k=0;k<f->nb;k++){
     int dominated=k!=block&&(d->dom[k]&air_cfg_bit(block));
     for(unsigned i=f->block[k].start;i<f->block[k].end;i++){
       const AirValue *v=&f->v[i];
-      AirLcAddr a;
+      AirDfAddr a;
       if(v->op==AIR_STORE){
         unsigned w=(unsigned)v->aux&15u;
-        if((w!=1&&w!=2&&w!=4&&w!=8)||!air_lc_store(f,v,w)||
-           !air_lc_addr(f,v->a,&a)||air_df_arg(f,d,a.pos)!=arg)return 0;
+        if((w!=1&&w!=2&&w!=4&&w!=8)||!air_scalar_store(f,v,w)||
+           !air_df_addr(f,v->a,&a)||air_df_arg(f,d,a.pos)!=arg)return 0;
         /* Both modular distances must clear the opposite byte range. */
         if(a.off-key.off>=8 && key.off-a.off>=w)continue;
         if(a.off!=key.off||w!=8||f->v[v->b].type!=ld->type)return 0;
         plan->site[i]=2;plan->writes++;
-      }else if(dominated&&air_lc_load(v)&&v->type==ld->type&&v->aux==ld->aux&&
-               air_lc_addr(f,v->a,&a)&&a.off==key.off&&air_df_arg(f,d,a.pos)==arg){
+      }else if(dominated&&air_scalar_load(v)&&v->type==ld->type&&v->aux==ld->aux&&
+               air_df_addr(f,v->a,&a)&&a.off==key.off&&air_df_arg(f,d,a.pos)==arg){
         plan->site[i]=1;plan->reads++;
         if(d->loops&air_cfg_bit(k))in_loop=1;
       }
@@ -123,11 +161,11 @@ static inline int air_df_field(const AirFunction *f,const AirDominatedFacts *d,
 }
 
 static inline int air_df_find(const AirFunction *f,const AirDominatedFacts *d,
-                              AirLoopCache *plan,unsigned *tries){
-  if(!d->loops||f->nv>AIR_LC_VALUES)return 0;
+                              AirDfField *plan,unsigned *tries){
+  if(!d->loops||f->nv>AIR_DF_FIELD_VALUES)return 0;
   for(unsigned k=0;k<f->nb;k++)if(d->dom[k]&&!(d->loops&air_cfg_bit(k))){
     for(unsigned i=f->block[k].start;i<f->block[k].end;i++){
-      if(!air_lc_load(&f->v[i])||f->v[i].aux!=8)continue;
+      if(!air_scalar_load(&f->v[i])||f->v[i].aux!=8)continue;
       if(!*tries)return 0;
       --*tries;
       if(air_df_field(f,d,k,i,plan))return 1;
@@ -220,6 +258,41 @@ static inline int air_df_thread(AirFunction *f,unsigned first){
   return 0;
 }
 
+/* The dominated-field proof admits only call-free functions and exact
+ * word stores. Keep every store and initialize from the original load. */
+static inline int air_df_apply_field(AirFunction *f,const AirDfField *p){
+  unsigned slot=f->nvars,cap=f->nv+p->writes+1;
+  AirType type=f->v[p->seed].type;
+  AirValue *nv=malloc(cap*sizeof *nv);
+  if(!nv)return 0;
+  AirVar *vars=realloc(f->vars,(slot+1)*sizeof *vars);
+  if(!vars){free(nv);return 0;}
+  f->vars=vars;f->varcap=f->nvars=slot+1;
+  vars[slot]=(AirVar){.type=type,.uses=p->reads+p->writes+1};
+  unsigned n=0,map[AIR_DF_FIELD_VALUES];
+  for(unsigned k=0;k<f->nb;k++){
+    AirBlock *b=&f->block[k];unsigned start=b->start,end=b->end;b->start=n;
+    for(unsigned i=start;i<end;i++){
+      AirValue v=f->v[i];map[i]=n;
+      int ar=air_arity(v.op);
+      if(ar>=1)v.a=map[v.a];
+      if(ar>=2)v.b=map[v.b];
+      if(ar==3)v.c=map[v.c];
+      if(p->site[i]==1)
+        v=(AirValue){.op=AIR_VGET,.type=type,.imm=slot,.line=v.line};
+      nv[n++]=v;
+      if(p->site[i]==2||i==p->seed){
+        unsigned data=i==p->seed?map[i]:v.b;
+        nv[n++]=(AirValue){.op=AIR_VSET,.type=type,.a=data,.imm=slot,.line=v.line};
+      }
+    }
+    b->end=n;
+    if(air_exit_has_value(b->exit))b->result=map[b->result];
+  }
+  free(f->v);f->v=nv;f->nv=n;f->vcap=cap;
+  return air_valid(f);
+}
+
 /* Only on a private trial. Removing edges preserves the original dominance
  * proofs until the final threading step, which takes fresh CFG snapshots.
  * Recompute value indices after each successful home insertion. */
@@ -234,9 +307,9 @@ static inline int air_df_apply(AirFunction *f,const AirDominatedFacts *d,
   }
   unsigned tries=AIR_DF_TRIES;
   *fields=*reads=0;
-  AirLoopCache plan;
+  AirDfField plan;
   while(*fields<AIR_DF_FIELDS&&air_df_find(f,d,&plan,&tries)){
-    if(!air_loop_cache_apply(f,&plan))return 0;
+    if(!air_df_apply_field(f,&plan))return 0;
     ++*fields;*reads+=plan.reads;
   }
   *threads=0;
