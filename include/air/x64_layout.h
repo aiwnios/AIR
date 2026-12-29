@@ -8223,15 +8223,25 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           }else{
             x64_movdqu_ldst(s,x64_xmm_tmp0,lhs,0,0);
             x64_movdqu_ldst(s,x64_xmm_tmp1,rhs,0,0);
-            if(!is_f32) x64_put(s,0x66,1);
-            x64_put_rex_opt(s,0,x64_xmm_tmp0,0,x64_xmm_tmp1);
-            x64_put(s,0x590f,2); /* mulps/mulpd */
-            x64_put(s,x64_modrm(x64_xmm_tmp0,x64_xmm_tmp1),1);
-            x64_movdqu_ldst(s,x64_xmm_tmp1,dst,0,0);
-            if(!is_f32) x64_put(s,0x66,1);
-            x64_put_rex_opt(s,0,x64_xmm_tmp0,0,x64_xmm_tmp1);
-            x64_put(s,0x580f,2); /* addps/addpd */
-            x64_put(s,x64_modrm(x64_xmm_tmp0,x64_xmm_tmp1),1);
+            if(s->use_vex_sse){
+              x64_vex128_sib_w(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,0,is_f32?0:1,1,0);
+              x64_put(s,0x59,1); /* vmulps/vmulpd */
+              x64_put(s,x64_modrm(x64_xmm_tmp0,x64_xmm_tmp1),1);
+              x64_movdqu_ldst(s,x64_xmm_tmp1,dst,0,0);
+              x64_vex128_sib_w(s,x64_xmm_tmp0,x64_xmm_tmp1,x64_xmm_tmp0,0,is_f32?0:1,1,0);
+              x64_put(s,0x58,1); /* vaddps/vaddpd */
+              x64_put(s,x64_modrm(x64_xmm_tmp0,x64_xmm_tmp0),1);
+            }else{
+              if(!is_f32) x64_put(s,0x66,1);
+              x64_put_rex_opt(s,0,x64_xmm_tmp0,0,x64_xmm_tmp1);
+              x64_put(s,0x590f,2); /* mulps/mulpd */
+              x64_put(s,x64_modrm(x64_xmm_tmp0,x64_xmm_tmp1),1);
+              x64_movdqu_ldst(s,x64_xmm_tmp1,dst,0,0);
+              if(!is_f32) x64_put(s,0x66,1);
+              x64_put_rex_opt(s,0,x64_xmm_tmp0,0,x64_xmm_tmp1);
+              x64_put(s,0x580f,2); /* addps/addpd */
+              x64_put(s,x64_modrm(x64_xmm_tmp0,x64_xmm_tmp1),1);
+            }
             x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
           }
         }else if(wide){
