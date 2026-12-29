@@ -1,5 +1,5 @@
 /* Compile through the regular AIR entry point and run SysV and Win64 bodies.
- * Only D32 and Q64 are eligible. No widening at the input page boundary. */
+ * Check ordinary XOR semantics, including reads at a guard-page boundary. */
 #undef NDEBUG
 #include "air/air.h"
 #include <assert.h>
@@ -14,7 +14,7 @@ enum Case { D32, Q64, HIGH_LIVE, VOLATILE, EXTRA_USE, SIGNED_LOAD,
 static uint64_t echo(uint64_t u) { return u; }
 static uint64_t __attribute__((ms_abi)) w_echo(uint64_t u) { return u; }
 
-static void check(AirTarget abi, enum Case kind, unsigned mask) {
+static void check(AirTarget abi, enum Case kind) {
   unsigned w = kind==Q64 ? 8 : 4, other = kind==HIGH_LIVE ? 8 : w;
   AirValue v[] = {
     {.op=AIR_ARG,.type=AIR_U64},
@@ -49,7 +49,7 @@ static void check(AirTarget abi, enum Case kind, unsigned mask) {
       {.start=10,.end=19,.exit=AIR_RET,.result=kind==EXTRA_USE||kind==CALL_USE?18u:kind==MUTATE?15u:14u}};
   uint8_t params[3]={0}, nop=0x90; AirRawAsm raw={.bytes=&nop,.len=1};
   AirCall call={.nargs=1}; AirCallArg ca={.val=13};
-  AirFunction f={.x64_select=mask,.v=v,.nv=19,.vcap=19,.block=b,.nb=2,.bcap=2,.frame_size=24,
+  AirFunction f={.v=v,.nv=19,.vcap=19,.block=b,.nb=2,.bcap=2,.frame_size=24,
       .argc=3,.param_cap=3,.param_f64=params,.pin_regs={12},.npins=kind==PIN,
       .asms=&raw,.nasms=kind==ASM,.asmcap=1,.calls=&call,.ncalls=kind==CALL_USE,
       .callcap=1,.call_args=&ca,.ncall_args=kind==CALL_USE,.call_argcap=1};
@@ -57,23 +57,6 @@ static void check(AirTarget abi, enum Case kind, unsigned mask) {
   assert(air_compile_detailed(abi,&f,&mc,&rel,NULL));
   assert(!rel.count); air_relocs_dispose(&rel);
 
-  /* A controlled tiny body: every memory XOR has [rbp+disp8]; there are
-   * no arbitrary immediates except the callback pointer in CALL_USE.
-   * Check XOR encoding for deterministic fixtures; execute the latter. */
-  if (kind!=CALL_USE && kind!=MUTATE) {
-    unsigned folded=0, wide=0;
-    for (size_t j=0;j+2<mc.size;j++) if (mc.bytes[j]==0x33 &&
-        (mc.bytes[j+1]&0xc7)==0x45) {
-      folded++;
-      wide += j && (mc.bytes[j-1]&0xf8)==0x48;
-    }
-#if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
-    assert(folded==((mask&AIR_X64_SELECT_FRAME_XOR) && (kind==D32||kind==Q64)) &&
-           wide==((mask&AIR_X64_SELECT_FRAME_XOR) && kind==Q64));
-#else
-    assert(folded==0 && wide==0);
-#endif
-  }
   long page=sysconf(_SC_PAGESIZE); assert(page>0);
   uint8_t *map=mmap(NULL,2*(size_t)page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
   assert(map!=MAP_FAILED && !mprotect(map+page,page,PROT_NONE));
@@ -99,7 +82,6 @@ static void check(AirTarget abi, enum Case kind, unsigned mask) {
 int main(void) {
   for(int a=AIR_TARGET_X64_SYSV;a<=AIR_TARGET_X64_WIN64;a++)
     for(int k=0;k<NCASES;k++) {
-      check((AirTarget)a,(enum Case)k,0);
-      check((AirTarget)a,(enum Case)k,AIR_X64_SELECT_FRAME_XOR);
+      check((AirTarget)a,(enum Case)k);
     }
 }

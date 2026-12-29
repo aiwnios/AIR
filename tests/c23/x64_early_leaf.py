@@ -15,6 +15,10 @@ with tempfile.TemporaryDirectory() as work:
     Path("leaf.c").write_text(r"""#include <stdint.h>
 /* Runtime-variable shifts and division exercise the fixed RCX and RAX:RDX
    paths. The early returns and all integer paths meet the leaf policy. */
+unsigned long ret_add(unsigned long a,unsigned long b) {return a+b;}
+unsigned long ret_sub(unsigned long a,unsigned long b) {return a-b;}
+unsigned long ret_mask(unsigned long a) {return a&15;}
+unsigned long ret_xor(unsigned long a,unsigned long b) {return a^b;}
 unsigned long decode(const unsigned char *p, unsigned long a, unsigned long b) {
  if (p[0] == 0) return a;
  if (p[0] == 1) return b;
@@ -48,6 +52,7 @@ unsigned roll(const unsigned char *p, uint64_t *value) {
     Path("host.c").write_text(r"""#include <stdio.h>
 #include <stdint.h>
 #include <inttypes.h>
+unsigned long ret_add(unsigned long,unsigned long), ret_sub(unsigned long,unsigned long),ret_mask(unsigned long),ret_xor(unsigned long,unsigned long);
 unsigned long decode(const unsigned char *, unsigned long, unsigned long);
 unsigned long store(unsigned long *,unsigned long *, unsigned long);
 unsigned long ref_decode(const unsigned char *, unsigned long, unsigned long);
@@ -59,6 +64,7 @@ int main(void){
  for(int i=0;i<200000;i++){
   x=x*UINT64_C(6364136223846793005)+1;y=y*UINT64_C(2862933555777941757)+3037000493;
   p[0]=i&15;p[1]=y>>32;
+  if(ret_add(x,y)!=x+y || ret_sub(x,y)!=x-y || ret_mask(x)!=(x&15) || ret_xor(x,y)!=(x^y))return 4;
   { unsigned char seed[9];for(int j=0;j<9;j++)seed[j]=(unsigned char)(x>>(j*6));
     uint64_t out,exp;if(roll(seed,&out)!=ref_roll(seed,&exp)||out!=exp)return 3; }
   unsigned long a=x,b=y,c=a,d=b;
@@ -71,9 +77,10 @@ int main(void){
 """)
     def run(*cmd):
         subprocess.run(cmd, check=True)
-    run(ref, "-O2", "-Ddecode=ref_decode", "-Dstore=ref_store", "-Droll=ref_roll",
+    run(ref, "-O2", "-Ddecode=ref_decode", "-Dstore=ref_store", "-Droll=ref_roll", "-Dret_add=ref_ret_add", "-Dret_sub=ref_ret_sub",
+        "-Dret_mask=ref_ret_mask", "-Dret_xor=ref_ret_xor",
         "-c", "leaf.c", "-o", "ref.o")
-    for opt in ("-O0", "-O2"):
+    for opt in ("-O0", "-O2", "-O3", "-O3-aggressive"):
         run(air, opt, "-c", "leaf.c", "-o", "leaf.o")
         run(ref, "-O2", "host.c", "ref.o", "leaf.o", "-o", "check")
         run("./check")

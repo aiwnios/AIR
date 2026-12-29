@@ -11,9 +11,6 @@
  * A zero-initialized AirFunction never selects these optional matchers.
  * CMake may compile out any matcher; header-only consumers leave them off
  * unless they define the macros themselves. */
-#ifndef AIR_EXPERIMENTAL_X64_FRAME_XOR
-#define AIR_EXPERIMENTAL_X64_FRAME_XOR 0
-#endif
 #ifndef AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM
 #define AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM 0
 #endif
@@ -21,7 +18,7 @@
 #define AIR_EXPERIMENTAL_X64_LABEL_DISPATCH 0
 #endif
 enum {
-  AIR_X64_SELECT_FRAME_XOR = 1u,
+  /* Bit 0 belonged to the retired frame-XOR experiment; do not reuse it. */
   AIR_X64_SELECT_NARROW_EQ_MEM = 2u,
   AIR_X64_SELECT_LABEL_DISPATCH = 4u,
   /* C O3 AOT policy, independent of the scheduling tier. Requires REMAT. */

@@ -20,7 +20,6 @@ option(AIR_DEBUG_VERIFY "Re-run the AIR verifier after internal transforms even 
 if(AIR_TOP_LEVEL AND AIR_TEST_SHARED_CIR_TRACE AND NOT (AIR_BUILD_C23 AND AIR_BUILD_TESTS AND AIR_BUILD_TOOLS))
   message(FATAL_ERROR "AIR_TEST_SHARED_CIR_TRACE needs AIR_BUILD_C23, AIR_BUILD_TESTS and AIR_BUILD_TOOLS")
 endif()
-option(AIR_EXPERIMENTAL_X64_FRAME_XOR "Fold private unaliased frame loads into x64 XOR" OFF)
 option(AIR_ENABLE_E2K_BACKEND "Build the experimental e2k code emitter" OFF)
 set(AIR_SANITIZE "" CACHE STRING
     "Developer sanitizer build (thread, address, undefined); empty keeps the normal build")
@@ -30,9 +29,6 @@ if(AIR_SANITIZE)
 endif()
 
 add_library(air_headers INTERFACE)
-if(AIR_EXPERIMENTAL_X64_FRAME_XOR)
-  target_compile_definitions(air_headers INTERFACE AIR_EXPERIMENTAL_X64_FRAME_XOR=1)
-endif()
 set_target_properties(air_headers PROPERTIES EXPORT_NAME headers)
 target_include_directories(air_headers INTERFACE
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
@@ -1189,7 +1185,6 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_label_mask.py" "$<TARGET_FILE:aircc>")
       add_test(NAME air_c23_x64_selector_tiers COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_selector_tiers.py" "$<TARGET_FILE:aircc>"
-        "$<BOOL:${AIR_EXPERIMENTAL_X64_FRAME_XOR}>"
         "$<BOOL:${AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM}>"
         "$<BOOL:${AIR_EXPERIMENTAL_X64_LABEL_DISPATCH}>")
     endif()

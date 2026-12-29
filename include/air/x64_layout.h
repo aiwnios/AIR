@@ -2158,59 +2158,6 @@ static int x64_promoted_frame_reg(const AirFunction *f, const X64Layout *L,
       ? L->frame_regs[slot] : -1;
 }
 
-#if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
-/* Both operands are actual ordinary loads; the second is a private frame
- * word. Fuse only if the existing allocator can keep the *other* operand's
- * register for the XOR: there must be no move, spill, or widened access.
- * Requiring immediate IR adjacency (not merely machine-code adjacency)
- * plus last[] precludes earlier/hidden uses, calls, labels and effects
- * between the read and its sole use. The block result is a later use. */
-enum { X64_XOR_FRAME = X64_REMAT - 2 /* X64_REMAT - 1 is reserved for indexed dispatch */ };
-static int x64_adjacent_frame_xor(const AirFunction *f, const AirAllocation *a,
-                                  const X64Layout *L, const AirBlock *b,
-                                  unsigned i, int *private_frame) {
-  const AirValue *x = &f->v[i];
-  if (i == b->start || x->a == x->b || (x->a != i-1 && x->b != i-1) ||
-      !air_int_width(x->type) || !*private_frame) return 0;
-  unsigned ld = i-1, rhs = x->a == ld ? x->b : x->a;
-  const AirValue *m = &f->v[ld], *r = &f->v[rhs];
-  if (m->op != AIR_LOAD || (m->aux != 4 && m->aux != 8) ||
-      r->op != AIR_LOAD || (r->aux != 4 && r->aux != 8) ||
-      !air_int_width(m->type) || !air_int_width(r->type) ||
-      a->last[ld] != i+1 || a->last[rhs] != i+1 ||
-      a->reg[ld] < 0 || a->reg[rhs] < 0 ||
-      f->v[m->a].op != AIR_FRAME_ADDR || a->spill[m->a] != AIR_FRAME_FOLDED ||
-      x64_promoted_frame_reg(f,L,m->a) >= 0 ||
-      x64_promoted_frame_reg(f,L,r->a) >= 0) return 0;
-  /* A dword read zeros the high half; XOR r32,m32 does too. Dropping
-   * the other operand's high half would be wrong for a mixed-width pair. */
-  if (m->aux == 4 && r->aux != 4) return 0;
-  int64_t offset = (int64_t)f->v[m->a].imm;
-  if (offset < -(int64_t)f->frame_size || offset > -(int64_t)m->aux)
-    return 0;
-  if (*private_frame < 0) {
-    *private_frame = air_reload_private_frame(f);
-    /* Physical frame/stack introspection can bypass AIR_FRAME_ADDR and
-     * needn't populate npins (e.g. C __builtin_frame_address(0)). */
-    for (unsigned j = 0; *private_frame && j < f->nv; ++j) {
-      AirOp op = f->v[j].op;
-      if (op == AIR_PIN_GET || op == AIR_PIN_SET || op == AIR_PIN_ADDR ||
-          op == AIR_STACK_SAVE || op == AIR_STACK_RESTORE || op == AIR_STACK_ALLOC ||
-          op == AIR_SYSV_VA_START) *private_frame = 0;
-    }
-  }
-  return *private_frame;
-}
-
-static int x64_xor_frame_disp(const AirFunction *f, const X64Layout *L,
-                              unsigned ld, int32_t *disp) {
-  int64_t n = (int64_t)L->frame_base_disp + (int64_t)f->v[f->v[ld].a].imm;
-  if (n < INT32_MIN || n > INT32_MAX) return 0;
-  *disp = (int32_t)n;
-  return 1;
-}
-
-#endif
 
 
 /* Cost in emitted instructions to recompute value i at a use, or zero when it
@@ -3235,10 +3182,6 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     if (!clobber_records) {free(regions);return 0;}
   }
 
-#if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
-  int xor_private = classic || L->abi.explicit_profile || f->nasms || f->npins || f->x64_debug || f->x64_cfi ||
-                    f->has_setjmp || f->x64_gnu_setjmp || f->bc_fail_fn ? 0 : -1;
-#endif
 
   /* 4. Per-block linear scan (spills across calls/raw_asm/div/shift clobbers).
      Skipped when the graph or global allocator above committed a whole-function plan. */
@@ -3658,14 +3601,6 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           int var_shift = (v->op == AIR_SHL || v->op == AIR_SHR || v->op == AIR_SAR) &&
                           f->v[v->b].op != AIR_IMM;
           unsigned cands[2] = {v->a, v->b};
-#if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
-          int fold_xor = (f->x64_select & AIR_X64_SELECT_FRAME_XOR) && v->op == AIR_XOR &&
-              x64_adjacent_frame_xor(f,a,L,b,i,&xor_private);
-          if (fold_xor && cands[0] == i-1) {
-            cands[0] = v->b;
-            cands[1] = v->a;
-          }
-#endif
           int ncands = commutes ? 2 : 1;
           for (int ci = 0; ci < ncands && !coalesced; ci++) {
             unsigned cand = cands[ci];
@@ -3683,9 +3618,6 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
               if (gpr_pool[j] == r && g_until[j] == i + 1) {
                 a->reg[i] = r;
                 g_until[j] = end_use;
-#if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
-                if (fold_xor && ci == 0) a->spill[i] = X64_XOR_FRAME;
-#endif
                 coalesced = 1;
                 break;
               }
@@ -7446,15 +7378,6 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             break;
           }
         }
-#if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
-        int32_t disp;
-        if (a->spill[i] == X64_XOR_FRAME && x64_xor_frame_disp(f,L,i-1,&disp)) {
-          x64_put_rex_opt(s,f->v[i-1].aux == 8,dst,0,5);
-          x64_put(s,0x33,1); /* XOR r32,m32 or r64,m64 */
-          x64_mem_disp(s,dst,5,disp);
-          break;
-        }
-#endif
         int wide = v->op != AIR_MUL || !x64_mul_feeds_zext32(f, a, b, i, a->last[i] - 1);
         int commutes = v->op != AIR_SUB;
         unsigned op_lhs = v->a, op_rhs = v->b;
@@ -7884,11 +7807,6 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_LOAD: {
-#if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
-        int32_t xor_disp;
-        if (i+1 < b->end && a->spill[i+1] == X64_XOR_FRAME &&
-            x64_xor_frame_disp(f,L,i,&xor_disp)) break;
-#endif
         int home = x64_promoted_frame_reg(f, L, v->a);
         if (home >= 0) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
