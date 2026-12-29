@@ -477,14 +477,20 @@ static inline int x64ra_refine(X64RaBank *p){
       if(val>threshold)cand_mask|=1u<<r;
     }
     if(!cand_mask)continue;
-    if(ra>=0)x64ra_color(p,a,-1);if(rb>=0)x64ra_color(p,b,-1);
+    /* Leave each endpoint in its own tree until a probe needs that
+     * register. Other registers see exactly the same occupancy, and
+     * opened_after already prices the hypothetical removals. */
     int choice=-1,ab_disjoint=-1;
     for(unsigned m=cand_mask;m&&p->budget;m&=m-1u){
       unsigned r=__builtin_ctz(m);
       int64_t val=x64ra_return(p,a,r,hx)+x64ra_return(p,b,r,hy)+(int64_t)w;
-      if(!x->cls&&(p->saved&~p->opened&(1u<<r)))val-=p->open_cost;
-      if(val<=threshold||!x64ra_clear(p,a,r)||!x64ra_clear(p,b,r))continue;
+      if(!x->cls&&(p->saved&~opened_after&(1u<<r)))val-=p->open_cost;
+      if(val<=threshold)continue;
+      if(x->color==(int)r)x64ra_color(p,a,-1);
+      if(y->color==(int)r)x64ra_color(p,b,-1);
+      if(!x64ra_clear(p,a,r)||!x64ra_clear(p,b,r))continue;
       if(ab_disjoint<0){
+        if(x->color>=0)x64ra_color(p,a,-1);
         x64ra_color(p,a,r);ab_disjoint=x64ra_clear(p,b,r);x64ra_color(p,a,-1);
       }
       if(!ab_disjoint)break;
@@ -492,7 +498,9 @@ static inline int x64ra_refine(X64RaBank *p){
     }
     if(choice>=0){ra=rb=choice;++p->pair_moves;
       x->bridge=!(x->mask&(1u<<ra));y->bridge=!(y->mask&(1u<<rb));}
-    if(ra>=0)x64ra_color(p,a,ra);if(rb>=0)x64ra_color(p,b,rb);
+    if(y->color>=0&&y->color!=rb)x64ra_color(p,b,-1);
+    if(ra>=0&&x->color<0)x64ra_color(p,a,ra);
+    if(rb>=0&&y->color<0)x64ra_color(p,b,rb);
   }
   free(q);return 1;
 }
@@ -539,16 +547,16 @@ static inline void x64ra_swap_toward(X64RaBank *p,unsigned id,unsigned target,ui
     (int64_t)__builtin_popcount(opened&~p->opened)*p->open_cost;
   int pick=-1,accept=0;
   if(x64ra_clear(p,id,target)){
-    x64ra_color(p,id,(int)target);
+    /* The peer only probes other registers. Charge a new save here
+     * without inserting and immediately removing the actor at target. */
     int64_t actor=x64ra_return(p,id,(int)target,ah)-
-      (int64_t)(!a->cls&&(p->saved&(1u<<target))&&p->open_count[target]==1u)*p->open_cost;
+      (int64_t)(!a->cls&&(p->saved&(1u<<target))&&p->open_count[target]==0u)*p->open_cost;
     for(unsigned m=(b->mask|b->bridge_mask)&~(1u<<target);m&&p->budget;m&=m-1u){
       unsigned r=__builtin_ctz(m);
       int64_t val=actor+x64ra_return(p,peer,(int)r,bh);
       if(!b->cls&&(p->saved&~p->opened&(1u<<r)))val-=p->open_cost;
       if(val>prior&&x64ra_clear(p,peer,r)){pick=(int)r;prior=val;accept=1;}
     }
-    x64ra_color(p,id,-1);
   }
   if(accept){old=(int)target;a->bridge=!(a->mask&(1u<<target));
     b->bridge=!(b->mask&(1u<<pick));++p->chain_moves;}
