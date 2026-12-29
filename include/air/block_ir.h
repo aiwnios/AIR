@@ -1810,6 +1810,154 @@ static unsigned air_diamond_saved_value(const AirFunction *f, const AirBlock *he
 /* Convert a private, forward diamond with two simple assignments to one
  * virtual slot. Reuse its four instruction positions; do not grow the IR
  * or renumber blocks. Exact incoming edge counts exclude alternate entry. */
+/* Decompose an intra-block address into (base_key, idx_key, scale, byte_off)
+ * so diamond if-conversion can prove a speculative load lies strictly inside
+ * an already-loaded [min_off, max_end) span of the same object (fault-free). */
+static int air_diamond_key(const AirFunction *f, const AirBlock *b, unsigned id,
+                           unsigned *key_out) {
+  for (unsigned d = 0; d < 4 && id >= b->start && id < b->end; d++) {
+    const AirValue *v = &f->v[id];
+    if (v->op == AIR_COPY || v->op == AIR_ZEXT || v->op == AIR_SEXT) {
+      id = v->a;
+      continue;
+    }
+    if (v->op == AIR_VGET && v->imm < 0x10000000u) {
+      *key_out = 0x80000000u | (unsigned)v->imm;
+      return 1;
+    }
+    if (v->op == AIR_ARG && v->imm < 0x10000000u) {
+      *key_out = 0x40000000u | (unsigned)v->imm;
+      return 1;
+    }
+    return 0;
+  }
+  return 0;
+}
+
+static int air_diamond_addr(const AirFunction *f, const AirBlock *b, unsigned id,
+                            unsigned depth, unsigned *base_k, unsigned *idx_k,
+                            uint64_t *scale, int64_t *off) {
+  if (depth > 5 || id < b->start || id >= b->end) return 0;
+  const AirValue *v = &f->v[id];
+  if (v->op == AIR_COPY)
+    return air_diamond_addr(f, b, v->a, depth + 1, base_k, idx_k, scale, off);
+  if (v->op == AIR_FRAME_ADDR) {
+    *base_k = 0x20000000u; *idx_k = UINT_MAX; *scale = 0; *off = (int64_t)v->imm;
+    return 1;
+  }
+  if (v->op == AIR_ADD || v->op == AIR_SUB) {
+    unsigned a = v->a, rb = v->b;
+    if (rb >= b->start && rb < b->end && f->v[rb].op == AIR_IMM) {
+      if (!air_diamond_addr(f, b, a, depth + 1, base_k, idx_k, scale, off)) return 0;
+      *off += (v->op == AIR_ADD) ? (int64_t)f->v[rb].imm : -(int64_t)f->v[rb].imm;
+      return 1;
+    }
+    if (v->op == AIR_ADD && a >= b->start && a < b->end && f->v[a].op == AIR_IMM) {
+      if (!air_diamond_addr(f, b, rb, depth + 1, base_k, idx_k, scale, off)) return 0;
+      *off += (int64_t)f->v[a].imm;
+      return 1;
+    }
+    if (v->op == AIR_ADD) {
+      for (int sw = 0; sw < 2; sw++) {
+        unsigned bid = sw ? rb : a, sid = sw ? a : rb;
+        if (sid < b->start || sid >= b->end) continue;
+        const AirValue *sh = &f->v[sid];
+        uint64_t sc = 0;
+        unsigned inner = sid;
+        if (sh->op == AIR_SHL && sh->b >= b->start && sh->b < b->end &&
+            f->v[sh->b].op == AIR_IMM && f->v[sh->b].imm <= 6u) {
+          sc = UINT64_C(1) << f->v[sh->b].imm; inner = sh->a;
+        } else if (sh->op == AIR_MUL && sh->b >= b->start && sh->b < b->end &&
+                   f->v[sh->b].op == AIR_IMM && f->v[sh->b].imm && f->v[sh->b].imm <= 64u) {
+          sc = f->v[sh->b].imm; inner = sh->a;
+        } else {
+          sc = 1;
+        }
+        unsigned ik = 0;
+        if (!air_diamond_key(f, b, inner, &ik)) continue;
+        if (!air_diamond_addr(f, b, bid, depth + 1, base_k, idx_k, scale, off)) continue;
+        if (*idx_k != UINT_MAX) continue;
+        *idx_k = ik; *scale = sc;
+        return 1;
+      }
+    }
+  }
+  unsigned bk = 0;
+  if (air_diamond_key(f, b, id, &bk)) {
+    *base_k = bk; *idx_k = UINT_MAX; *scale = 0; *off = 0;
+    return 1;
+  }
+  return 0;
+}
+
+static int air_diamond_load_safe(const AirFunction *f, const unsigned *pred,
+                                 unsigned head_k, const AirBlock *arm_b, unsigned ld_id) {
+  const AirValue *ld = &f->v[ld_id];
+  if (ld->op != AIR_LOAD || (ld->type != AIR_U64 && ld->type != AIR_I64)) return 0;
+  if (ld->aux & (32 | 64)) return 0; /* no float or volatile */
+  unsigned lw = (unsigned)ld->aux & 15u;
+  if (lw != 1 && lw != 2 && lw != 4 && lw != 8) return 0;
+  unsigned bk = 0, ik = UINT_MAX;
+  uint64_t sc = 0;
+  int64_t loff = 0;
+  if (!air_diamond_addr(f, arm_b, ld->a, 0, &bk, &ik, &sc, &loff)) return 0;
+  unsigned bslot = (bk & 0x80000000u) ? (bk & 0x0fffffffu) : UINT_MAX;
+  unsigned islot = (ik != UINT_MAX && (ik & 0x80000000u)) ? (ik & 0x0fffffffu) : UINT_MAX;
+
+  int have = 0;
+  int64_t min_off = 0, max_end = 0;
+  unsigned cur = head_k;
+  for (unsigned hop = 0; hop < 6 && cur < f->nb; hop++) {
+    const AirBlock *cb = &f->block[cur];
+    int killed = 0;
+    for (unsigned j = cb->end; j-- > cb->start;) {
+      const AirValue *u = &f->v[j];
+      if (u->op == AIR_CALL || u->op == AIR_RAW_ASM) { killed = 1; break; }
+      if (u->op == AIR_VSET && ((unsigned)u->imm == bslot || (unsigned)u->imm == islot)) {
+        killed = 1;
+        break;
+      }
+      if (u->op == AIR_LOAD && !(u->aux & 64)) {
+        unsigned uw = (unsigned)u->aux & 15u;
+        if (uw == 1 || uw == 2 || uw == 4 || uw == 8) {
+          unsigned ubk = 0, uik = UINT_MAX;
+          uint64_t usc = 0;
+          int64_t uoff = 0;
+          if (air_diamond_addr(f, cb, u->a, 0, &ubk, &uik, &usc, &uoff) &&
+              ubk == bk && uik == ik && usc == sc) {
+            if (!have) { min_off = uoff; max_end = uoff + (int64_t)uw; have = 1; }
+            else {
+              if (uoff < min_off) min_off = uoff;
+              if (uoff + (int64_t)uw > max_end) max_end = uoff + (int64_t)uw;
+            }
+          }
+        }
+      }
+    }
+    if (have && min_off <= loff && loff + (int64_t)lw <= max_end && max_end - min_off <= 128)
+      return 1;
+    if (killed || !cur || pred[cur] != 1) break;
+    /* Find the unique predecessor of cur. */
+    unsigned pblk = UINT_MAX;
+    for (unsigned p = 0; p < f->nb; p++) {
+      const AirBlock *pb = &f->block[p];
+      if ((pb->exit == AIR_JMP && pb->target == cur) ||
+          (pb->exit == AIR_NEXT && p + 1u == cur) ||
+          (pb->exit == AIR_JNZ && (pb->target == cur || p + 1u == cur))) {
+        pblk = p;
+        break;
+      }
+    }
+    if (pblk == UINT_MAX || pblk == cur) break;
+    cur = pblk;
+  }
+  return 0;
+}
+
+static inline AirValue air_relocate_block_value(AirFunction *f, AirValue mv,
+                                                unsigned old_lo, unsigned old_hi,
+                                                unsigned new_lo);
+
 static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
                                          unsigned *pred, unsigned *exit_var) {
   if (f->nasms) return;
@@ -1927,9 +2075,9 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
 
   /* General non-adjacent pure 2-arm diamond if-conversion (e.g. C/HolyC
    * if/else inside loops where the arms sit after the loop header/latch).
-   * Rebuilds f->v contiguously in O(N) so b[k].start == b[k-1].end stays
-   * strictly valid, then unreachable-block cleanup drops the emptied arms. */
-  if (f->npins || f->ncalls || !f->nv ||
+   * Rebuilds f->v contiguously in O(N) via air_relocate_block_value so
+   * b[k].start == b[k-1].end and call operands stay strictly valid. */
+  if (f->npins || f->nasms || !f->nv ||
       !(f->x64_opt_flags & AIR_X64_OPT_CFG_THREAD)) return;
   AirValue out_buf[256];
   AirValue *out_v = NULL;
@@ -1972,10 +2120,17 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
         f->v[vset_no->a].type != stype || f->v[vset_yes->a].type != stype)
       continue;
     int pure = 1;
-    for (unsigned j = no->start; j + 1 < no->end && pure; j++)
-      if (!air_diamond_pure_op(f->v[j].op)) pure = 0;
-    for (unsigned j = yes->start; j + 1 < yes->end && pure; j++)
-      if (!air_diamond_pure_op(f->v[j].op)) pure = 0;
+    unsigned loads = 0;
+    for (unsigned j = no->start; j + 1 < no->end && pure; j++) {
+      if (air_diamond_pure_op(f->v[j].op)) continue;
+      if (loads < 2 && air_diamond_load_safe(f, pred, k, no, j)) { loads++; continue; }
+      pure = 0;
+    }
+    for (unsigned j = yes->start; j + 1 < yes->end && pure; j++) {
+      if (air_diamond_pure_op(f->v[j].op)) continue;
+      if (loads < 2 && air_diamond_load_safe(f, pred, k, yes, j)) { loads++; continue; }
+      pure = 0;
+    }
     if (!pure) continue;
 
     /* Total value count stays identical: (n1-1)+(n2-1)+2 == n1+n2.
@@ -2001,14 +2156,8 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
         continue;
       }
       unsigned new_lo = cur;
-      for (unsigned j = old_lo; j < old_hi; j++) {
-        AirValue mv = f->v[j];
-        int ar = air_arity(mv.op);
-        if (ar >= 1 && mv.a >= old_lo && mv.a < old_hi) mv.a = new_lo + (mv.a - old_lo);
-        if (ar >= 2 && mv.b >= old_lo && mv.b < old_hi) mv.b = new_lo + (mv.b - old_lo);
-        if (ar == 3 && mv.c >= old_lo && mv.c < old_hi) mv.c = new_lo + (mv.c - old_lo);
-        out_v[cur++] = mv;
-      }
+      for (unsigned j = old_lo; j < old_hi; j++)
+        out_v[cur++] = air_relocate_block_value(f, f->v[j], old_lo, old_hi, new_lo);
       if (b == k) {
         unsigned cond_id = new_lo + (blk->result - old_lo);
         unsigned no_dst = cur;

@@ -6,10 +6,10 @@
  * multi-block/switch helpers) while capping caller growth to avoid I-cache bloat. */
 
 enum {
-  CIR_INLINE_MAX_INSTS = 112,
+  CIR_INLINE_MAX_INSTS = 144,
   CIR_INLINE_LEAF_INSTS = 56,
-  CIR_INLINE_MAX_BLOCKS = 16,
-  CIR_INLINE_MAX_IDS = 192,
+  CIR_INLINE_MAX_BLOCKS = 24,
+  CIR_INLINE_MAX_IDS = 224,
   CIR_INLINE_MAX_HOME = 64,
   CIR_INLINE_MAX_PARAMS = 16,
   CIR_INLINE_MAX_CALLER_GROWTH = 512,
@@ -69,9 +69,11 @@ static bool cir_inline_type_ok(CirType t, bool allow_void) {
 
 static void cir_inline_screen(const CirFn *f, CirInlineInfo *out, bool guarded) {
   *out = (CirInlineInfo){.fn = f};
+  size_t max_blocks = (f && f->inline_hint && guarded) ? CIR_INLINE_MAX_BLOCKS
+                                                       : (guarded ? 16 : 8);
   if (!f || !f->internal || f->noipa || f->noinline || f->weak || f->section ||
       f->variadic || f->has_alloca || f->ms_abi || f->gnu_setjmp ||
-      !f->len || f->len > (guarded ? CIR_INLINE_MAX_BLOCKS : 8) ||
+      !f->len || f->len > max_blocks ||
       !f->next_id || f->next_id > CIR_INLINE_MAX_IDS ||
       !cir_inline_type_ok(f->result, true))
     return;
@@ -84,14 +86,17 @@ static void cir_inline_screen(const CirFn *f, CirInlineInfo *out, bool guarded) 
   /* Aggregate helpers have
    * extra entry copies and field-address instructions removed by SROA. */
   out->aggregate = any_agg_param || f->result.kind == CIR_AGG;
-  if (!out->aggregate && f->next_id > 128) return;
+  if (!out->aggregate && !f->inline_hint && f->next_id > 128) return;
 
   unsigned total = 0, nlocals = 0, nreturns = 0, ncalls = 0;
   for (size_t b = 0; b < f->len; b++) {
     if (!f->blocks[b].len) return;
     total += (unsigned)f->blocks[b].len;
   }
-  if (!total || total > (out->aggregate ? CIR_INLINE_MAX_INSTS : guarded ? 96 : 56)) return;
+  unsigned max_insts = out->aggregate ? 112u
+                     : (f->inline_hint && guarded) ? (unsigned)CIR_INLINE_MAX_INSTS
+                     : guarded ? 96u : 56u;
+  if (!total || total > max_insts) return;
 
   bool seen[CIR_INLINE_MAX_IDS + 1] = {false};
   bool home[CIR_INLINE_MAX_IDS + 1] = {false};
