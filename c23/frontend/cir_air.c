@@ -53,6 +53,15 @@ extern unsigned aircc_slp(AirFunction *, const AirSlpCaps *,
                           const AirSlpCertificate *) __attribute__((weak));
 #endif
 
+/* Native and LLVM lowering own the same core AirFunction arrays; their
+   front-end state, assembler and ABI-specific extras are disposed separately. */
+static void cir_air_free_lowered_core(AirFunction *f) {
+  free(f->v);free(f->block);free(f->vars);free(f->calls);free(f->call_args);
+  free(f->param_f64);free(f->param_restrict);free((void *)f->param_stack);
+  free(f->switches);free(f->switch_cases);
+}
+
+
 typedef struct { const char *name; uint32_t hash; bool cell; } Sym;
 typedef struct {size_t at;int reg,offset;} Cfi;
 typedef struct {size_t at;unsigned id;} DebugRow;
