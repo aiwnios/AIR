@@ -1641,6 +1641,20 @@ static inline void sink_put(PP *p,ExpandSink *s,Seq *out,const Tok *t,Hidden *hi
 static inline void sink_synth(PP *p,ExpandSink *s,Seq *out,Tok t,TokenKind k,const char *text){
   t=synth(t,k,text);sink_put(p,s,out,&t,NULL);
 }
+/* Copy straight into the rescan span before stamping invocation metadata.
+   A substituted argument keeps its own location, a literal takes the site's. */
+static inline void expansion_token(PToken *dst, const Tok *src, Hidden *hide,
+                                   const Tok *site, unsigned line, unsigned column,
+                                   bool spaced, bool literal) {
+  dst->t = *src;
+  if (literal) dst->t.loc = site->loc;
+  dst->t.expansion_line = line;
+  dst->t.expansion_column = column;
+  dst->t.system_header |= site->system_header;
+  dst->t.spaced = spaced;
+  dst->hide = hide;
+  dst->source_token = false;
+}
 static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
   if (depth > 512)
     fe_error(input.first ? input.first->t.loc : (SrcLoc){0},
@@ -1920,15 +1934,8 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
       Seq raw = {0};
       PToken *dst = reuse ? n : span_add(p, &raw, count);
       for (size_t i = 0; i < count; ++i) {
-        Tok b = m->body.data[i];
-        b.loc = t.loc;
-        b.expansion_line = el;
-        b.expansion_column = ec;
-        b.system_header |= t.system_header;
-        if (!i) b.spaced = t.spaced;
-        dst[i].t = b;
-        dst[i].hide = h;
-        dst[i].source_token = false;
+        const Tok *b = &m->body.data[i];
+        expansion_token(&dst[i], b, h, &t, el, ec, i ? b->spaced : t.spaced, true);
       }
       if (!reuse) span_end(raw.last + 1, rest);
       n = dst;
@@ -1961,42 +1968,26 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
                                                    : expansion_end.loc.column;
       bool space = false;
       for (size_t j = 0; j < count; ++j) {
-        Tok t0 = m->body.data[j];
+        const Tok *body = &m->body.data[j];
         int op = m->ops[j];
         if (op < 0) {
-          t0.loc = t.loc;
-          t0.expansion_line = el;
-          t0.expansion_column = ec;
-          t0.system_header |= t.system_header;
-          t0.spaced |= space;
+          expansion_token(w++, body, h, &t, el, ec, body->spaced || space, true);
           space = false;
-          w->t = t0;
-          w->hide = h;
-          w->source_token = false;
-          ++w;
         } else {
           Seq a0 = a[op].expanded;
           if (!a0.first) {
-            space |= t0.spaced;
+            space |= body->spaced;
             continue;
           }
           for (PToken *u = a0.first; u; u = span_next(a0, u)) {
-            Tok y = u->t;
-            if (u == a0.first)
-              y.spaced = t0.spaced;
-            if (y.kind == T_EOF) {
-              space |= y.spaced;
+            bool spaced = u == a0.first ? body->spaced : u->t.spaced;
+            if (u->t.kind == T_EOF) {
+              space |= spaced;
               continue;
             }
-            y.expansion_line = el;
-            y.expansion_column = ec;
-            y.system_header |= t.system_header;
-            y.spaced |= space;
+            expansion_token(w++, &u->t, combine(p, u->hide, h), &t, el, ec,
+                            spaced || space, false);
             space = false;
-            w->t = y;
-            w->hide = combine(p, u->hide, h);
-            w->source_token = false;
-            ++w;
           }
         }
       }
