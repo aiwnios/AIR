@@ -7,6 +7,8 @@
 #include "air/x64_layout.h"
 #if !AIR_X64_WIN64
 #include "air/x64_cross_alloc.h"
+#include "air/x64_ra_licm.h"
+#include "air/x64_phase.h"
 #include "air/x64_ra_ssa.h"
 #endif
 #include "air/block_ssa.h"
@@ -181,8 +183,17 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   X64Ra plan={0};
   if(cached&&cached->idom){x.graph=*cached;*cached=(AirFlow){0};
     if(epoch){plan.freq=*epoch;*epoch=(X64RegionFreq){0};}}
-  if (!air_cross_build_mode(&x, f, &trial, simd) ||
-      !(residency?x64ra_prepare(&plan,&x,&l):x64_cross_plan(&x, &l)))
+  if (!air_cross_build_mode(&x, f, &trial, simd))
+    goto done;
+  if (residency && !simd && trial.use_loop_invariants) {
+    if (!plan.freq.consistent && !x64_region_freq_build_mode(f, &x.graph, &plan.freq, 1))
+      goto done;
+    clock_t licm_start = air_x64_phase_begin();
+    (void)air_cross_licm(&x, &plan.freq);
+    air_x64_phase_end(licm_start, "ssa-licm", trial.trace_name, f->nb, f->nv,
+                      trial.licm_loads, trial.licm_hoists);
+  }
+  if (!(residency?x64ra_prepare(&plan,&x,&l):x64_cross_plan(&x, &l)))
     goto done;
   if (!residency && edges && !l.loan_id) {
     l.direct_edge = x64_cross_edge_take;
@@ -221,6 +232,8 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   f->x64_clob_gpr = l.out.x64_clob_gpr;
   f->x64_clob_xmm = l.out.x64_clob_xmm;
   if(residency)for(unsigned j=0;j<l.nlocations;j++) {if(a.var_reg[j]>=0)++trial.residents;else ++trial.stack;}
+  if(residency && f->x64_opt_stats && trial.licm_hoists)
+    f->x64_opt_stats->licm_hoists += trial.licm_hoists;
   trial.hole_local = holes.local;
   trial.hole_segments = holes.segmented;
   trial.hole_frames = holes.frames;
@@ -376,14 +389,18 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     }
     if (vs.forwards || vs.copies_dead || vs.reg_phis) ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
   }
-  if (ok && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_LICM)) {
+  int replace_licm=0;
+#if !AIR_X64_WIN64
+  replace_licm=cross&&cross->allocate&&cross->use_loop_invariants&&!simd&&x64ra_requested(f,cross);
+#endif
+  if (ok && !replace_licm && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_LICM)) {
     /* One bounded hoist, and no speculation of C memory (even private
        frame storage). The opt-in wide path admits calls and switches. */
     unsigned hoisted = air_licm_policy(f, &a, 1, 0) != 0;
     if (f->x64_opt_stats) f->x64_opt_stats->licm_hoists = hoisted;
     if (hoisted) ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
   }
-  if (ok && (f->x64_opt_flags & AIR_X64_OPT_PRIVATE_SCALE_LICM)) {
+  if (ok && !replace_licm && (f->x64_opt_flags & AIR_X64_OPT_PRIVATE_SCALE_LICM)) {
     /* The C adapter proved that all promoted locals have private homes.
      * Speculate only compiler-owned slot reads and pure integer arithmetic;
      * a frame slot or arbitrary pointee is never eligible. */

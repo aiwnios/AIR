@@ -66,3 +66,9 @@ home-reuse counters before its existing rematerialization fields. Its size
 and subsequent field offsets change. Rebuild consumers that allocate or read
 this struct against the matching headers and library; do not pass an old
 binary's stats buffer to the newer library.
+
+Ordinary native x86-64 O3 also considers conservative integer and certified-load
+LICM on functions **already admitted** to scalar cross-block SSA residency,
+without replacing an existing private-slot LICM request. This does not broaden
+small-function SSA admission or request I-cache layout; O2, FAST scheduling and
+JIT defaults are unchanged. `--no-air-licm` vetoes both LICM paths.

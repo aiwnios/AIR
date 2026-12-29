@@ -706,6 +706,7 @@ int main(int argc,char **argv) {
   cir_options.shared_ssa=shared_ssa>=0 && (opt_tier>=2 || (opt_tier==1&&shared_ssa>0));
   cir_options.leaf_ssa=opt_tier==1;
   cir_options.shared_licm=opt_tier>=2&&shared_licm>=0;
+  cir_options.cross_licm_o3=opt_tier>=3&&shared_licm>=0&&!kernel&&!o.jit;
   cir_options.call_affinity=call_affinity;
   bool is_native_air=!emit_llvm_ir&&!emit_air_bc&&o.target!=FE_TARGET_AIRBC;
   o.distinct_unreachable=distinct_unreachable>0||

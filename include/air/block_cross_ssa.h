@@ -44,6 +44,10 @@ typedef struct {
   /* Optional certified immutable export writer, one-based scheduled ID.
    * Never maps a mutable source local, and never changes the AIR wire. */
   uint32_t *direct;
+  /* Optional unified SSA LICM hoist plan (populated by air_cross_licm). */
+  uint32_t *hoist_edge, *hoist_ehead, *hoist_etail, *hoist_next, *hoist_pre, *hoist_map;
+  uint8_t *hoist_ext;
+  unsigned nhoisted;
 } AirCross;
 
 /* A value may be assigned to several locals. Ask for the origin of
@@ -76,6 +80,8 @@ static inline void air_cross_free(AirCross *x) {
   free(x->input);
   free(x->head);
   free(x->direct);free(x->indirect_entry);
+  free(x->hoist_edge);free(x->hoist_ehead);free(x->hoist_etail);
+  free(x->hoist_next);free(x->hoist_pre);free(x->hoist_map);free(x->hoist_ext);
   *x = (AirCross){0};
 }
 
@@ -1058,6 +1064,45 @@ static inline void air_cross_copies(AirCrossLower *l, unsigned e, unsigned ordin
   }
 }
 
+static inline void air_cross_emit_hoists(AirCrossLower *l, unsigned e, unsigned pre,
+                                         unsigned line, int is_split) {
+  AirCross *x = l->x;
+  if (!x->hoist_ehead || !x->hoist_ehead[e]) return;
+  const AirFunction *f = x->f;
+  unsigned m = f->nv;
+  for (unsigned hid = x->hoist_ehead[e]; hid; hid = x->hoist_next[hid]) {
+    if (x->hoist_edge[hid] != e + 1u) continue;
+    AirValue hv = f->v[hid - 1];
+    hv.line = line;
+    hv.debug_location = 0;
+    int har = air_arity(hv.op);
+    unsigned hops[3] = {hv.a, hv.b, hv.c};
+    unsigned mapped[3] = {0, 0, 0};
+    for (int k = 0; k < har; k++) {
+      unsigned r = x->value[hops[k] + 1].root;
+      if (air_cross_literal(x, r))
+        mapped[k] = air_cross_emit(l, f->v[r - 1]);
+      else if (r <= m && x->hoist_edge[r] == e + 1u)
+        mapped[k] = x->hoist_map[r] - 1u;
+      else if (!is_split && !x->value[r].phi && x->value[r].block == pre)
+        mapped[k] = l->map[r - 1];
+      else
+        mapped[k] = is_split ? air_cross_read(l, r) : air_cross_block_read(l, r, pre);
+    }
+    if (har >= 1) hv.a = mapped[0];
+    if (har >= 2) hv.b = mapped[1];
+    if (har == 3) hv.c = mapped[2];
+    unsigned emitted = air_cross_emit(l, hv);
+    x->hoist_map[hid] = emitted + 1u;
+    unsigned hhome = x->value[hid].home;
+    if (hhome) {
+      AirCrossValue *hd = x->value + hid;
+      air_cross_emit(l, (AirValue){.op = AIR_VSET, .type = hd->type, .vec_bytes = hd->bytes,
+                                   .a = emitted, .imm = hhome - 1u});
+    }
+  }
+}
+
 static inline void air_cross_transfer(AirCrossLower *l, unsigned e, unsigned ordinal,
                                       unsigned block, unsigned target, int moves) {
   if (moves && l->direct_edge) {
@@ -1079,7 +1124,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   const AirFunction *f = x->f;
   AirFlow *g = &x->graph;
   unsigned m = f->nv, n = g->n, edges = g->off[n], nb = n, ns = 0, nc = 0;
-  unsigned bound = 2 * m + 4 * x->ni + (l->loan_id ? 2 : 0);
+  unsigned bound = 2 * m + 4 * x->ni + 4 * x->nhoisted + (l->loan_id ? 2 : 0);
   /* Many aliases vanish. Only actual emitted size is an AIR limit. */
   if (bound > AIR_MAX_VALUES)
     bound = AIR_MAX_VALUES;
@@ -1106,6 +1151,10 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
           x->request->copies++;
       }
     }
+  }
+  if (x->hoist_ehead) {
+    for (unsigned e = 0; e < edges; e++)
+      if (x->hoist_ehead[e]) moves[e] = 1;
   }
   if (l->nsplits) {
     for (unsigned b = 0; b < n; b++) {
@@ -1244,6 +1293,11 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       AirCrossValue *d = x->value + id;
       if (!x->live[i + 1] || (d->phi && !(x->live[i + 1] & AIR_CROSS_USE)))
         continue;
+      if (x->hoist_edge && x->hoist_edge[i + 1]) {
+        if (x->value[i + 1].home)
+          map[i] = air_cross_block_read(l, i + 1, b);
+        continue;
+      }
       if (id != i + 1 || d->phi) {
         unsigned before=o->nv;
         if (l->loan_id == id && l->loan_members && l->loan_members[b])
@@ -1293,8 +1347,10 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       l->loan_read = value + 1;
       air_cross_emit(l, (AirValue){.op = AIR_VSET, .type = d->type, .a = value, .imm = l->loan_home - 1});
     }
-    if (g->reachable[b] && end - first == 1)
+    if (g->reachable[b] && end - first == 1) {
+      air_cross_emit_hoists(l, first, b, old->line, 0);
       air_cross_transfer(l, first, ordinal[first], block[b], block[g->to[first]], moves[first]);
+    }
     bb->end = o->nv;
     if (bb->exit == AIR_SWITCH) {
       AirSwitch sw = f->switches[old->target];
@@ -1316,6 +1372,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
     if (bb->exit == AIR_JNZ && split[first]) {
       AirBlock *edge = o->block + split[first];
       edge->start = o->nv;
+      air_cross_emit_hoists(l, first, b, old->line, 1);
       air_cross_transfer(l, first, ordinal[first], split[first], block[g->to[first]], moves[first]);
       edge->end = o->nv;
       edge->exit = AIR_JMP;
@@ -1326,6 +1383,8 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
     if (split[e] >= next) {
       AirBlock *edge = o->block + split[e];
       edge->start = o->nv;
+      unsigned hpre = x->hoist_pre ? x->hoist_pre[e] : 0;
+      air_cross_emit_hoists(l, e, hpre, hpre < n ? f->block[hpre].line : 0, 1);
       air_cross_transfer(l, e, ordinal[e], split[e], block[g->to[e]], moves[e]);
       edge->end = o->nv;
       edge->exit = AIR_JMP;

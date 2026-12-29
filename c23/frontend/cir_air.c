@@ -3788,6 +3788,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   bool verify_placement=false;
   const char *asm_mode=getenv("AIRCC_INTERNAL_AS");
   bool native_asm=!asm_mode||strcmp(asm_mode,"0");
+  const char *licm_env=getenv("AIR_X64_SSA_LICM");
+  int licm_override=licm_env&&strcmp(licm_env,"0")==0?-1:
+                    licm_env&&strcmp(licm_env,"1")==0?1:0;
   bool local_pic=no_source_file_asm&&options&&options->code_model==CIR_PIC;
   for(size_t j=0;j<m->len;j++){
     placement[j]=construct_placement(m->fns[j]);
@@ -4668,9 +4671,18 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                                               v->type.bits,!!(v->type.flags&CIR_UNSIGNED)};
         }
 
+        int allocate=air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_ALLOC,"AIR_CROSS_SSA_ALLOC");
+        /* O3 augments the existing certified scalar path. Retain the old
+         * private-slot LICM wherever it is already requested, including if
+         * the cross-SSA trial would decline; never do both by default. */
+        bool legacy_licm=(s.f.x64_opt_flags&
+                          (AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))!=0;
+        bool cross_licm=licm_override>0||(licm_override==0&&
+                                         options->cross_licm_o3&&!legacy_licm);
         request=(AirCrossRequest){.source=sources,.count=s.f.nvars,.native_scalar_residency=1,.trace_name=s.src->name,
-                                  .allocate=air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_ALLOC,"AIR_CROSS_SSA_ALLOC"),
+                                  .allocate=allocate,
                                   .gvn=options->dom_gvn,.pre=options->simple_pre,
+                                  .use_loop_invariants=allocate&&cross_licm&&options->shared_licm,
                                   .use_direct_exports=air_function_feature_or_legacy(&s.f,AIR_OPT_FEATURE_CROSS_DIRECT_EXPORTS,
                                                                                     options->cross_direct_exports)};
       }
@@ -4775,9 +4787,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                  sources?air_compile_cross(&s.f,&code,&rel,&err,&request):
                          air_compile_detailed(air_target,&s.f,&code,&rel,&err);
     if(sources&&getenv("AIR_CROSS_SSA_TRACE"))
-      fprintf(stderr,"cross %s applied=%d locals=%u phis=%u inputs=%u gvn=%u pre=%u splits=%u\n",
+      fprintf(stderr,"cross %s applied=%d locals=%u phis=%u inputs=%u gvn=%u pre=%u licm=%u loads=%u splits=%u\n",
               s.src->name,request.applied,request.promoted,request.phis,request.inputs,
-              request.reused,request.partial,request.splits);
+              request.reused,request.partial,request.licm_hoists,request.licm_loads,request.splits);
     if(sources&&getenv("AIR_CROSS_SSA_TRACE"))
       fprintf(stderr,"cross-placement %s applied=%d exports=%u reads=%u rejected=%u steps=%u\n",
               s.src->name,request.applied,request.direct_exports,request.direct_reads,
@@ -4812,7 +4824,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(s.f.x64_opt_flags&AIR_X64_OPT_VIRTUAL_SSA)
         fprintf(out,"\t# AIR SSA %s: slots=%u folds=%u dead=%u\n",
                 s.src->name,shared_stats.ssa_slots,shared_stats.ssa_folds,shared_stats.ssa_dead);
-      if(s.f.x64_opt_flags&(AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))
+      if((s.f.x64_opt_flags&(AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))||
+         shared_stats.licm_hoists)
         fprintf(out,"\t# AIR LICM %s: hoists=%u\n",s.src->name,shared_stats.licm_hoists);
       if(air_function_vector_ssa_enabled(&s.f))
         fprintf(out,"\t# AIR vector-ssa %s: homes=%u forwards=%u dead=%u reg-phis=%u\n",

@@ -23,8 +23,8 @@ typedef struct {
 typedef struct {
   const AirCrossSource *source;
   unsigned count;
-  int gvn, pre;
-  unsigned promoted, phis, inputs, reused, partial, splits;
+  int gvn, pre, use_loop_invariants;
+  unsigned promoted, phis, inputs, reused, partial, splits, licm_hoists, licm_loads;
   int applied;
   int allocate, allocated;
   unsigned trivial, ranges, residents, merged, stack, copies;

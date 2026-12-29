@@ -109,8 +109,25 @@ static int x64ra_prepare(X64Ra *p,AirCross *x,AirCrossLower *l) {
     }
   }
   for(unsigned i=0;i<f->nv;i++)if(x->live[i+1]&&f->v[i].op!=AIR_VSET){
+    if(x->hoist_edge&&x->hoist_edge[i+1])continue;
     unsigned id=x->value[i+1].root;
     if((x->value[id].phi||x->value[id].block!=x->graph.block[i])&&!x64ra_home(p,id))return 0;
+  }
+  if(x->hoist_edge){
+    for(unsigned i=0;i<f->nv;i++)if(x->hoist_edge[i+1]){
+      unsigned hid=i+1u,he=x->hoist_edge[hid]-1u,pre=x->hoist_pre[he];
+      int is_split=(x->graph.off[pre+1]-x->graph.off[pre]>1u);
+      if(x->hoist_ext[hid]&&!x64ra_home(p,hid))return 0;
+      const AirValue *v=f->v+i;
+      int ar=air_arity(v->op);
+      unsigned ops[3]={v->a,v->b,v->c};
+      for(int k=0;k<ar;k++){
+        unsigned r=x->value[ops[k]+1].root;
+        if(air_cross_literal(x,r)||(r<=f->nv&&x->hoist_edge[r]==he+1u))continue;
+        if(!is_split&&!x->value[r].phi&&x->value[r].block==pre)continue;
+        if(!x64ra_home(p,r))return 0;
+      }
+    }
   }
   l->direct_edge=x64ra_edge_stage;l->direct_edge_ctx=p;
   return 1;
@@ -384,7 +401,8 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
       unsigned h=l->opaque_map[v->imm];if(h>=f->nvars||h<l->nlocations)return 0;
       p->var[h]=p->opaque+v->imm;
     }
-    unsigned j=l->map[i],root=x->value[i+1].root;
+    unsigned j=(x->hoist_map&&x->hoist_map[i+1])?(x->hoist_map[i+1]-1u):l->map[i];
+    unsigned root=x->value[i+1].root;
     if(root==i+1&&!x->value[root].phi&&j<f->nv&&v->op!=AIR_VSET)p->map[j]=root;
   }
   for(unsigned e=0;e<p->ne;e++){
