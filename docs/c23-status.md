@@ -57,6 +57,11 @@ Optimization policy in the public driver:
   At `-O3` the scoped planner can consume an existing scalar version for a
   proven single-store slice, including definitions outside entry. Mutable
   slices use ordinary scoped SSA; neither path widens cross-SSA admission.
+  At `-O3` fully covered disjoint integer fields in plain 16–32-byte
+  records can also flow through up to eight whole-object copy-outs,
+  incoming copies, and private-to-private copy chains. A shared bounded
+  definite-initialization proof checks each observable copy and preserves
+  copy order and external alignment; incomplete partitions stay in memory.
   The same O3 option can feed exact, initialized 8-byte subobject copies
   from a private 16–32-byte plain record through those slices. It preserves
   unaligned destinations and declines variable offsets, byte overlaps,

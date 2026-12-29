@@ -32,6 +32,7 @@ typedef struct {
   unsigned ncopies;
   bool copy_out, plain_record, word_record, word_only;
   uint8_t word_copies; /* exact aligned subobject copy-outs, not raw snapshots */
+  uint8_t full_copies; /* bounded fully covered private representations */
   uint32_t zero4, zero8; /* one bit per aligned store offset, in 4-byte units */
   unsigned accesses;
   const CirBlock *snapshot_block;
@@ -148,8 +149,10 @@ static bool cir_sroa_copy_out_ok(const CirFn *fn, const CirSroaCand *c, int root
                                  CirId max_id, const uint8_t *chas, const uint64_t *cval,
                                  bool allow_int_pair) {
   enum { MAX_BLOCKS = 256 };
-  if (!c->nslices || c->nslices > 4 || fn->len > MAX_BLOCKS ||
-      (c->word_copies ? (c->copy_out || c->ncopies>1) : c->ncopies)) return false;
+  if (!c->nslices || c->nslices > (c->full_copies ? 8u : 4u) ||
+      fn->len > MAX_BLOCKS ||
+      (c->full_copies ? (c->copy_out || c->word_copies) :
+       c->word_copies ? (c->copy_out || c->ncopies>1) : c->ncopies)) return false;
   unsigned covered = 0;
   bool all_float = true;
   for (unsigned s = 0; s < c->nslices; s++) {
@@ -159,7 +162,19 @@ static bool cir_sroa_copy_out_ok(const CirFn *fn, const CirSroaCand *c, int root
       all_float = false;
   }
   if (!c->word_copies && covered != c->local_size) return false;
-  if (!c->word_copies && !all_float) {
+  if (c->full_copies) {
+    /* Only plain, fully partitioned integer representations. Narrow loads
+       and stores retain the original value and exact object width. Preserve
+       the legacy single two-word integer/pointer case as a subset. */
+    bool legacy_pair = c->full_copies == 1 && !c->ncopies && c->nslices == 2;
+    for (unsigned s = 0; s < c->nslices; s++) {
+      const CirSroaSlice *sl = &c->slices[s];
+      bool integer = sl->ty.kind == CIR_INT && !(sl->ty.flags & ~CIR_UNSIGNED);
+      if (!integer && !(legacy_pair && sl->size == 8 &&
+                        forwarded_type(sl->ty) && sl->ty.kind == CIR_PTR))
+        return false;
+    }
+  } else if (!c->word_copies && !all_float) {
     if (!allow_int_pair || c->nslices != 2) return false;
     for (unsigned s = 0; s < 2; s++) {
       const CirSroaSlice *sl = &c->slices[s];
@@ -185,7 +200,7 @@ static bool cir_sroa_copy_out_ok(const CirFn *fn, const CirSroaCand *c, int root
           for(unsigned s=0;s<c->nslices;s++)
             if((unset&(1u<<s))&&ptr_off[i->b]==c->slices[s].off)return false;
         }
-        if(c->word_copies&&root_cand[i->a]==root)unset=0;
+        if((c->word_copies||c->full_copies)&&root_cand[i->a]==root)unset=0;
       }else if((i->op==CIR_LOAD||i->op==CIR_STORE)&&root_cand[i->a]==root){
         int64_t off=ptr_off[i->a];
         bool zero=cir_sroa_zero_store(i,off,c->local_size,max_id,chas,cval);
@@ -669,6 +684,22 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
           ++cands[sc].word_copies;
           continue;
         }
+        /* A full private integer partition can flow through repeated copies
+         * and copy chains. Process the source first; a later sweep can then
+         * split the destination using its newly exposed field definitions. */
+        if (ssa_copy_out && copy_out && sc >= 0 && sc != dc &&
+            cands[sc].word_record && !cands[sc].word_only &&
+            !cands[sc].copy_out && !cands[sc].word_copies &&
+            cands[sc].full_copies < 8 && !ptr_off[i->b] &&
+            (dc < 0 || !ptr_off[i->a]) && i->type.kind == CIR_AGG &&
+            !(i->type.flags & ~CIR_BY_MEMORY) &&
+            (!i->type.abi || i->type.abi == (AIR_ABI_INTEGER | (AIR_ABI_INTEGER << 2))) &&
+            i->type.size == cands[sc].local_size &&
+            (dc < 0 || i->type.size == cands[dc].local_size)) {
+          if (dc >= 0) cands[dc].disqualified = true;
+          ++cands[sc].full_copies;
+          continue;
+        }
         /* Small float-struct copy-out (e.g. inlined b2Vec2/b2Rot/b2AABB return)
          * or opt-in 16-byte integer pair copy-out. If dst is also a candidate,
          * disqualify dst for this pass so src expands first and pass 2 splits dst. */
@@ -682,7 +713,7 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
             i->type.size == cands[sc].local_size &&
             (i->type.abi == AIR_ABI_SSE ||
              i->type.abi == (AIR_ABI_SSE | (AIR_ABI_SSE << 2)));
-        if (sc >= 0 && !ptr_off[i->b] && !cands[sc].copy_out &&
+        if (sc >= 0 && !ptr_off[i->b] && !cands[sc].copy_out && !cands[sc].full_copies &&
             (int_pair_out || (float_struct_out && sc != dc))) {
           if (dc >= 0) cands[dc].disqualified = true;
           cands[sc].copy_out = true;
@@ -713,7 +744,7 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
   for (unsigned c = 0; c < ncands; c++) {
     CirSroaCand *cd = &cands[c];
     if (cd->snapshot_block) {
-      if (cd->disqualified || cd->word_only || cd->copy_out || cd->word_copies ||
+      if (cd->disqualified || cd->word_only || cd->copy_out || cd->word_copies || cd->full_copies ||
           !cir_sroa_snapshot_ok(cd, c, root_cand, ptr_off)) {
         cd->disqualified = true;
         continue;
@@ -727,7 +758,7 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
     if (cd->disqualified || (cd->word_only && !cd->word_copies) || cd->nslices == 0 ||
         (cd->nslices == 1 && cd->slices[0].size == cd->local_size) ||
         (cd->ncopies && cd->nslices > 8) ||
-        ((cd->copy_out || cd->word_copies) && !cir_sroa_copy_out_ok(fn, cd, c, root_cand, ptr_off,
+        ((cd->copy_out || cd->word_copies || cd->full_copies) && !cir_sroa_copy_out_ok(fn, cd, c, root_cand, ptr_off,
                                                max_id, chas, cval, copy_out))) {
       cd->disqualified = true;
       continue;
@@ -766,7 +797,7 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
         continue;
       }
     }
-    copies += cd->ncopies + cd->copy_out + cd->word_copies;
+    copies += cd->ncopies + cd->copy_out + cd->word_copies + cd->full_copies;
     admitted++;
     total_slices += cd->nslices;
   }
@@ -811,7 +842,7 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
         eb->inst[pos++] = (CirInst){
             .op = CIR_LOCAL,
             .subop = CIR_LOCAL_NO_ESCAPE | CIR_LOCAL_SCALAR |
-                ((ssa_copy_out && (cd->copy_out || cd->word_copies) &&
+                ((ssa_copy_out && (cd->copy_out || cd->word_copies || cd->full_copies) &&
                   cd->slices[s].ty.kind != CIR_FLOAT) ?
                  CIR_LOCAL_SROA_COPY_OUT : 0),
             .id = nid,
@@ -887,11 +918,17 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
             continue;
           }
           CirId ld_id = fn->next_id++;
-          CirType read=sl->ty;
-          if(!outwards&&cd->word_copies&&inst.type.align<read.align)read.align=inst.type.align;
+          CirType read=sl->ty, write=sl->ty;
+          if(cd->full_copies){
+            /* The external COPY may explicitly be unaligned. Do not invent
+               an alignment stronger than either its base or this offset. */
+            CirType *ext=outwards?&write:&read;
+            if(inst.type.align<ext->align)ext->align=inst.type.align;
+            while(ext->align>1 && (off % ext->align))ext->align/=2;
+          }else if(!outwards&&cd->word_copies&&inst.type.align<read.align)read.align=inst.type.align;
           bb->inst[out++] = (CirInst){.op = CIR_LOAD, .id = ld_id, .type = read,
                                       .a = outwards ? sl->new_local : addr, .loc = inst.loc};
-          bb->inst[out++] = (CirInst){.op = CIR_STORE, .id = 0, .type = sl->ty,
+          bb->inst[out++] = (CirInst){.op = CIR_STORE, .id = 0, .type = write,
                                       .a = outwards ? addr : sl->new_local, .b = ld_id, .loc = inst.loc};
         }
         continue;

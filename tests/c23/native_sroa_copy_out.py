@@ -181,14 +181,6 @@ void missing(Pair *dst, U x) {
     Pair v;
     v.a = x; if (x) v.b = x + 1; *dst = v;
 }
-void twice(Pair *dst, U x) {
-    Pair v;
-    v.a = x; v.b = x + 1; dst[0] = v; dst[1] = v;
-}
-void from_memory(Pair *dst, const Pair *src) {
-    Pair v = *src;
-    v.a++; v.b++; *dst = v;
-}
 void overlap(Pair *dst, U x) {
     Pair v;
     v.a = x; v.b = x + 1; ((unsigned char *)&v)[3] = 9; *dst = v;
@@ -227,6 +219,60 @@ typedef struct { _Atomic(U) a; U b; } Atom;
 void atom(Atom *dst, U x) {
     Atom v;
     v.a = x; v.b = x + 1; *dst = v;
+}
+"""
+
+
+# Fully covered integer partitions: repeated outputs, copy-in/out, and
+# acyclic private copy chains. Distinct destinations can alias each other
+# or the incoming record; the original observation order must be preserved.
+FULL_COPIES = r"""
+typedef struct { U a,b,c,d; } Quad;
+typedef struct { U a; unsigned b,c; U d; } Mixed;
+__attribute__((noinline))
+void twice(Pair *dst, U x) {
+    Pair v;
+    v.a = x; v.b = x + 1; dst[0] = v; dst[1] = v;
+}
+__attribute__((noinline))
+void from_memory(Pair *dst, const Pair *src) {
+    Pair v = *src;
+    v.a++; v.b++; *dst = v;
+}
+__attribute__((noinline))
+void copy_chain(Quad *dst, Quad *mirror, U x, U route) {
+    Quad a; a.a=x; a.b=x+1; a.c=x+2; a.d=x+3;
+    Quad b=a;
+    if (route&1) b.b ^= x;
+    b.d += route;
+    Quad c=b; c.c += c.a;
+    *mirror=b;
+    *dst=c;
+}
+__attribute__((noinline))
+void mixed_out(Mixed *dst, Mixed *mirror, const Mixed *src, U route) {
+    Mixed v=*src;
+    v.a += route; v.b ^= (unsigned)route;
+    v.c += v.b; v.d ^= v.a;
+    *dst=v;
+    if (route&1) v.d += v.c;
+    *mirror=v;
+}
+#include <stdio.h>
+int main(void) {
+    U seed=0x9e3779b97f4a7c15UL;
+    for (U j=0;j<4096;j++) {
+        seed ^= seed<<13; seed ^= seed>>7; seed ^= seed<<17;
+        Pair p[2]; twice(p,seed); from_memory(p+(j&1),p);
+        Quad q[2]; copy_chain(q,q+(j&1),seed,j);
+        Mixed m[2]={{seed,(unsigned)seed,(unsigned)(seed>>32),j},{0}};
+        mixed_out(m,m+(j&1),m,j);
+        printf("%lu %lu %lu %lu %lu %lu %lu %lu %lu %u %u %lu\n",
+            p[0].a,p[0].b,p[1].a,p[1].b,q[0].a,q[0].b,q[0].c,q[0].d,
+            m[0].a,m[0].b,m[0].c,m[0].d);
+        if(j&1) printf("%lu %lu %lu %lu %lu %u %u %lu\n",
+            q[1].a,q[1].b,q[1].c,q[1].d,m[1].a,m[1].b,m[1].c,m[1].d);
+    }
 }
 """
 
@@ -285,6 +331,19 @@ def main(aircc, host):
         src.write_text(HEADER + NEGATIVE)
         for tier in ("-O2", "-O3"):
             assert compile_obj(tier, ON) == compile_obj(tier, OFF), tier
+
+        src.write_text(HEADER + FULL_COPIES)
+        ref = run(host, "-O3", src)
+        assert compile_obj("-O2", ON) == compile_obj("-O2", OFF)
+        old = compile_obj("-O3", OFF)
+        names = ("twice", "from_memory", "copy_chain", "mixed_out")
+        before = {name: accesses(name) for name in names}
+        assert run(aircc, obj) == ref
+        enabled = compile_obj("-O3", ON)
+        assert enabled != old
+        for name, count in before.items():
+            assert accesses(name) < count, name
+        assert run(aircc, obj) == ref
 
 
 if __name__ == "__main__":
