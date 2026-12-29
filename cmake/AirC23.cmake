@@ -1,6 +1,5 @@
 # Options are registered before the WASI/Emscripten branch returns so the
 # same knobs exist in every AIR C23 configuration.
-option(AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE "Lower proven x64 dispatch-local u32 byte slices directly to AIR" OFF)
 option(AIR_USE_MIMALLOC "Use bundled mimalloc in hosted AIRcc executables" ON)
 option(AIR_C23_DEFAULT_INTEGRATED_AS "Use AIR's integrated assembler by default on x86-64 ELF" ON)
 
@@ -101,11 +100,6 @@ add_library(airc23_fe_embedded OBJECT "${AIRC23_SRC}/main.c")
 target_compile_features(airc23_fe_embedded PRIVATE c_std_11)
 target_compile_definitions(airc23_fe_embedded PRIVATE AIRC23_FE_EMBEDDED_MAIN=1)
 target_link_libraries(airc23_fe_embedded PRIVATE AIR::headers)
-if(AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE)
-  target_compile_definitions(airc23-fe PRIVATE AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE=1)
-  target_compile_definitions(airc23_fe_embedded PRIVATE AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE=1)
-  target_compile_definitions(airc23_native_core PRIVATE AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE=1)
-endif()
 add_executable(aircc c23/native_driver.c
   c23/e2k_pack.c $<TARGET_OBJECTS:airc23_fe_embedded> $<TARGET_OBJECTS:airc23_native_core>)
 target_compile_features(aircc PRIVATE c_std_11)

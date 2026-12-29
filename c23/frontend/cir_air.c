@@ -1675,7 +1675,7 @@ static void cross_entry_locals(Fn *s){
 static void plan_block_provenance(Fn *s){
   typedef struct {unsigned block,store_epoch;CirId first_value;bool read;} Home;
   const CirFn *c=s->src;
-#if AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI || AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
+#if AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI
   /* These independent compile-time experiments may bypass lower(). */
   return;
 #endif
@@ -2269,12 +2269,6 @@ static unsigned cir_phi_lower(Fn *s,const CirInst *i,const AirCirPhiGroup *p,
 #include "cir_air_loop.inc"
 #endif
 
-#ifndef AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
-#define AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE 0
-#endif
-#if AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
-#include "cir_air_private_slice.inc"
-#endif
 /* Recognize ordered min/max diamonds and a conditional update of a
  * private accumulator. Reuse the comparison's exact operands. Never
  * speculate a memory load or turn a conditional memory store into a write. */
@@ -2353,9 +2347,6 @@ static size_t lower_zero_run(Fn *s, const CirBlock *b, size_t k) {
 static void translate(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;prepare(s);
   cir_stage_shared_function(s);
-#if AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
-  SlicePlan slices={0};slice_plan(s,&slices);
-#endif
   size_t shared_cursor=0;
 #if AIR_EXPERIMENTAL_SHARED_CIR_LOOP
   AirCirLoopSlot loop={0};
@@ -2408,10 +2399,6 @@ static void translate(Fn *s) {
   for(unsigned j=1;j<=c->len;j++) {
     unsigned bi=s->blockmap[j];AirBlock *out=&f->block[bi];const CirBlock *b=&c->blocks[j-1];s->cur=j;
     out->start=f->nv;s->at=b->inst[0].loc;s->stored_local=0;
-#if AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
-    CirId pred=slices.blocks?slices.blocks[j].pred:0;
-    CirId slice_home=(j!=1&&pred&&pred!=UINT_MAX)?slices.blocks[pred].stored:0;
-#endif
     if(j==1) {
       if(s->memret)s->retbuf=put(s,AIR_ARG,AIR_U64,0,0,0,0);
       /* Capture physical parameter registers before reconstructing any
@@ -2473,12 +2460,6 @@ static void translate(Fn *s) {
         zero_end=lower_zero_run(s,b,k);
         if(zero_end)continue;
       }
-#if AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
-      if(slice_home){
-        unsigned n=slice_lower(s,&slices,slice_home,i,b->len-1-k);
-        if(n){k+=n-1;continue;}
-      }
-#endif
       s->cur_shared_node=s->shared_cir
         ?shared_node_at(s,i,(shared_cursor+k)+1,(uint32_t)(j+1)):NULL;
 #if AIR_EXPERIMENTAL_SHARED_CIR_COLUMNS
@@ -2634,9 +2615,6 @@ static void translate(Fn *s) {
     if(loop.ready)loop_pos+=(uint32_t)b->len;
 #endif
   }
-#if AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
-  slice_free(&slices);
-#endif
 #if AIR_EXPERIMENTAL_SHARED_CIR_LOOP
   if(loop.ready&&air_cir_loop_publish(f,&loop,&loop_bind)&&getenv("AIWN_SHARED_CIR_LOOP_TRACE"))
     fprintf(stderr,"shared-cir-loop: C23 %s stores=2 reads=%u\n",c->name,loop.nread);
@@ -4155,7 +4133,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.forward_local_stores=options->forward_local_stores&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       s.scalar_mem2reg=options->scalar_mem2reg&&c23_passes_safe(s.src,homes_options,false,false);
       s.dispatch_only_provenance=options->block_provenance==CIR_HOME_BLOCK_DISPATCH;
-#if !(AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI || AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE)
+#if !(AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI)
       /* Other experimental translators can emit slot operations outside lower(). */
       bool retain_private=options->features_valid?
         air_features_test(&options->features,AIR_OPT_FEATURE_RETAINED_PRIVATE):!options->no_retain_values;
@@ -4184,7 +4162,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.direct_scalar_homes=ordinary_dispatch_abi&&s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
         options->scoped_mem2reg&&air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES)&&
         c23_direct_scalar_shape(s.src,options);
-#if AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI || AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
+#if AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI
       /* Alternative experimental translators may consume the original
          address directly outside lower(); never publish a carrier there. */
       s.scalar_abi_carriers=s.direct_scalar_homes=false;

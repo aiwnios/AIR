@@ -1005,7 +1005,7 @@ if(AIR_BUILD_TESTS)
       set_tests_properties(air_c23_x64_early_leaf PROPERTIES SKIP_RETURN_CODE 77)
       add_test(NAME air_c23_private_dispatch_byte COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private_dispatch_byte.py"
-        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}" "$<BOOL:${AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE}>")
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       set_tests_properties(air_c23_private_dispatch_byte PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
       if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
          AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")

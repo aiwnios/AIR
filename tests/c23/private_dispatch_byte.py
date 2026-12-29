@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""Exercise physical-word byte slicing and negative controls against native GCC."""
+"""Compare dispatch-local byte extraction and side effects against native GCC."""
 import platform
-import re
-import shutil
 import subprocess as sp
 import sys
 import tempfile
@@ -70,8 +68,8 @@ int main(void){
 
 
 def main():
-    cc, gcc, enabled = sys.argv[1:]
-    if platform.machine() != "x86_64" or platform.system() != "Linux" or not shutil.which("objdump"):
+    cc, gcc = sys.argv[1:]
+    if platform.machine() != "x86_64" or platform.system() != "Linux":
         return 77
     decls = "".join(f'unsigned {p}_{x}(const unsigned*,unsigned,unsigned,unsigned);\n'
                     for p in ("fn","ref") for x in modes)
@@ -88,12 +86,6 @@ def main():
         run(gcc,"-O2","-std=gnu11",*["-Dfn_"+x+"=ref_"+x for x in modes],"-c","cases.c","-o","ref.o")
         run(gcc,"-O2","-no-pie","h.c","air.o","ref.o","-o","run")
         print(run(str(t/"run")).strip())
-        # Match only direct byte loads from an RBP-relative stack home.
-        dis = run("objdump","-d","-Mintel","--disassemble=fn_ok","air.o")
-        n = len(re.findall(r"movzx\s+\w+,BYTE PTR \[rbp-0x[0-9a-f]+\]",dis))
-        if (enabled=="1" and n!=24) or (enabled!="1" and n!=0):
-            raise AssertionError(f"fn_ok has {n} direct frame byte reads; feature enabled={enabled}")
-        print(f"fn_ok: {n} direct frame byte reads")
     return 0
 
 
