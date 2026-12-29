@@ -99,8 +99,31 @@ static int deep_occupancy(void){
   CHECK(!bank.budget&&v.n==3&&ids[0]==1&&ids[1]==3&&ids[2]==4);
   return 0;
 }
+/* A single segment already has an exact bucket mask. A bucket hit
+ * still needs an interval query, even when the candidate would be free.
+ * Compare bridge refunds and saved-register opening costs in tier order. */
+static int rehome_cost(void){
+  X64RaSeg seg[3]={{0},{.start=2,.end=4},{.start=3,.end=5,.max_end=5}};
+  X64RaObj obj[2]={{0},{.first=1,.nseg=1,.span=1,.color=0,.mask=3,
+    .bridge_mask=4,.bridge=1,.price=1}};
+  uint32_t prices[2][16]={{0},{7,0,9}};
+  X64RaBank b={.seg=seg,.obj=obj,.n=1,.saved=4,.open_cost=11,.prices=prices,
+    .occ_ready=1,.occ_shift=3,.budget=1};
+  b.tree[0][1]=2;b.occ[0][1]=1;
+  uint64_t hits[16]={15,8,3},price=40;
+  unsigned split=0;
+  CHECK(x64ra_rehome(&b,1,0,&price,&split,hits)==2);
+  CHECK(!b.budget&&price==25&&split);
+  /* Same bucket, disjoint half-open segments. A zero-cost caller-saved
+   * alternative must stop before touching a second occupied register. */
+  seg[2].start=4;b.budget=2;b.tree[0][2]=2;b.occ[0][2]=1;
+  CHECK(x64ra_rehome(&b,1,0,&price,&split,hits)==1);
+  CHECK(b.budget==1&&!price&&!split);
+  return 0;
+}
 int main(void){
   CHECK(!deep_occupancy());
+  CHECK(!rehome_cost());
   CHECK(!transfer_oracle());
   {X64RaObj z[2]={0};X64RaBank b={.obj=z,.n=1};
    CHECK(x64ra_fixed(&b,1,7,0)&&!b.nfixed&&!b.fixed&&!z[1].fixed&&!z[1].fixed_w);

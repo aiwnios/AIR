@@ -69,63 +69,89 @@ static inline unsigned x64ra_join(X64RaSeg *s,unsigned a,unsigned b) {
   if(!a||!b)return a?a:b;
   unsigned head,*cur=&head,up=0;
   while(a&&b){
-    if(s[a].prio>s[b].prio){
-      s[a].max_end=s[b].max_end;
-      s[a].parent=up;up=a;
-      *cur=a;cur=&s[a].right;a=*cur;
+    X64RaSeg *x=s+a,*y=s+b;
+    if(x->prio>y->prio){
+      x->max_end=y->max_end;
+      x->parent=up;up=a;
+      *cur=a;cur=&x->right;a=*cur;
     }else{
-      s[b].parent=up;up=b;
-      *cur=b;cur=&s[b].left;b=*cur;
+      y->parent=up;up=b;
+      *cur=b;cur=&y->left;b=*cur;
     }
   }
   *cur=a?a:b;s[*cur].parent=up;
   return head;
 }
-static inline unsigned x64ra_insert(X64RaSeg *s,unsigned root,unsigned k) {
-  unsigned *link=&root,u=root,start=s[k].start,end=s[k].end,prio=s[k].prio,up=0;
-  while(u&&s[u].prio>=prio){
-    if(end>s[u].max_end)s[u].max_end=end;
-    up=u;link=start<s[u].start?&s[u].left:&s[u].right;
-    u=*link;
-  }
-  *link=k;s[k].parent=up;
-  s[k].max_end=u&&s[u].max_end>end?s[u].max_end:end;
-  /* Split at start. Only the right spine of the left half can lose
-   * its old maximum. Stop before any untouched subtree. */
-  unsigned *left=&s[k].left,*right=&s[k].right,last=0,lp=k,rp=k;
+/* Split at start. Only the right spine of the left half can lose
+ * its old maximum. Stop before any untouched subtree. */
+static inline void x64ra_split(X64RaSeg *s,unsigned k,unsigned u) {
+  X64RaSeg *item=s+k;
+  unsigned start=item->start,lp=k,rp=k;
+  unsigned *left=&item->left,*right=&item->right;
   while(u){
-    if(s[u].start<start){
-      s[u].parent=lp;lp=u;
-      *left=last=u;left=&s[u].right;u=*left;
+    X64RaSeg *node=s+u;
+    if(node->start<start){
+      node->parent=lp;lp=u;
+      *left=u;left=&node->right;u=*left;
     }else{
-      s[u].parent=rp;rp=u;
-      *right=u;right=&s[u].left;u=*right;
+      node->parent=rp;rp=u;
+      *right=u;right=&node->left;u=*right;
     }
   }
   *left=*right=0;
-  if(last){
-    unsigned hi=s[last].end;
-    for(u=s[k].left;u;u=s[u].right)s[u].max_end=hi;
+  if(lp!=k){
+    unsigned hi=s[lp].end;
+    for(u=item->left;u;){
+      X64RaSeg *node=s+u;
+      node->max_end=hi;u=node->right;
+    }
   }
+}
+static inline unsigned x64ra_insert(X64RaSeg *s,unsigned root,unsigned k) {
+  X64RaSeg *item=s+k;
+  unsigned *link=&root,u=root,start=item->start,end=item->end,prio=item->prio,up=0;
+  while(u){
+    X64RaSeg *node=s+u;
+    if(node->prio<prio)break;
+    up=u;
+    /* Disjoint intervals: going left cannot extend the maximum. */
+    if(start<node->start)link=&node->left;
+    else{
+      if(end>node->max_end)node->max_end=end;
+      link=&node->right;
+    }
+    u=*link;
+  }
+  *link=k;item->parent=up;
+  item->max_end=end;
+  if(u){
+    unsigned hi=s[u].max_end;
+    if(hi>end)item->max_end=hi;
+    x64ra_split(s,k,u);
+  }else item->left=item->right=0;
   return root;
 }
 static inline unsigned x64ra_erase(X64RaSeg *s,unsigned root,unsigned k) {
   /* The caller owns a colored segment. Its parent gives the incoming
    * link directly. When k has no right child, only consecutive right
    * edges above k can lose their maximum. */
-  unsigned up=s[k].parent;
-  unsigned rep=x64ra_join(s,s[k].left,s[k].right);
+  X64RaSeg *item=s+k;
+  unsigned up=item->parent,right=item->right;
+  unsigned rep=x64ra_join(s,item->left,right);
   if(rep)s[rep].parent=up;
   if(!up)return rep;
-  if(s[up].left==k)s[up].left=rep;
+  X64RaSeg *node=s+up;
+  if(node->left==k)node->left=rep;
   else{
-    s[up].right=rep;
-    if(!s[k].right){
-      unsigned hi=rep?s[rep].max_end:s[up].end;
+    node->right=rep;
+    if(!right){
+      unsigned hi=rep?s[rep].max_end:node->end;
       do{
-        s[up].max_end=hi;
-        k=up;up=s[up].parent;
-      }while(up&&s[up].right==k);
+        node->max_end=hi;
+        k=up;up=node->parent;
+        if(!up)break;
+        node=s+up;
+      }while(node->right==k);
     }
   }
   return root;
@@ -140,8 +166,9 @@ static inline int x64ra_clear_seg(X64RaBank *p,unsigned r,unsigned lo,unsigned h
   while(r){
     const X64RaSeg *s=seg+r;
     if(s->max_end<=lo)return 1;
-    if(!p->budget)return 0;
-    --p->budget;
+    uint64_t budget=p->budget;
+    if(!budget)return 0;
+    p->budget=budget-1;
     if(lo>=s->end)r=s->right;
     else if(hi<=s->start)r=s->left;
     else return 0;
@@ -156,8 +183,9 @@ static inline int x64ra_query(X64RaBank *p,unsigned r,unsigned lo,unsigned hi,
   while(r){
     const X64RaSeg *s=p->seg+r;
     if(s->max_end<=lo)return 1;
-    if(!p->budget)return 0;
-    --p->budget;
+    uint64_t budget=p->budget;
+    if(!budget)return 0;
+    p->budget=budget-1;
     if(lo>=s->end){r=s->right;continue;}
     if(hi<=s->start){r=s->left;continue;}
     if(lo<s->start && s->left &&
@@ -241,6 +269,22 @@ static inline uint64_t x64ra_pair_weight(const X64RaBank *p,unsigned a,unsigned 
     if(p->link[k].peer==b)w+=p->link[k].weight;
   return w;
 }
+static inline int x64ra_clear(X64RaBank *p,unsigned id,unsigned r){
+  const X64RaObj *o=p->obj+id;
+  uint64_t rocc=p->occ[o->cls][r];
+  if(p->occ_ready&&!(o->span&rocc))return 1;
+  unsigned root=p->tree[o->cls][r],sh=p->occ_shift;
+  if(o->nseg==1u){
+    const X64RaSeg *sg=p->seg+o->first;
+    return x64ra_clear_seg(p,root,sg->start,sg->end);
+  }
+  for(unsigned k=o->first;k;k=p->seg[k].next){
+    const X64RaSeg *sg=p->seg+k;
+    if(p->occ_ready&&!(x64ra_seg_bits(sg->start,sg->end,sh)&rocc))continue;
+    if(!x64ra_clear_seg(p,root,sg->start,sg->end))return 0;
+  }
+  return 1;
+}
 /* One-hop recoloring classifies a clash with an alternative as a move,
  * not a full spill. No recursive eviction. The old and replacement masks
  * include their own call-bridge costs and callee-open costs. */
@@ -248,24 +292,16 @@ static inline int x64ra_rehome(X64RaBank *p,unsigned id,unsigned avoid,
                               uint64_t *price,unsigned *bridge,const uint64_t hits[16]) {
   X64RaObj *o=p->obj+id; int prior=o->color,pick=-1;
   unsigned all_m=(o->mask|o->bridge_mask)&~(1u<<avoid);
-  unsigned tiers[2]={o->cls?all_m:(all_m&~p->saved),o->cls?0u:(all_m&p->saved)};
-  for(unsigned t=0;t<2;t++)for(unsigned m=tiers[t];m;m&=m-1u){
+  unsigned saved=o->cls?0u:p->saved;
+  uint64_t debit=hits[prior],refund=o->bridge?x64ra_bridge_cost(p,o,(unsigned)prior):0;
+  for(unsigned t=0;t<2;t++)for(unsigned m=all_m&(t?saved:~saved);m;m&=m-1u){
     unsigned r=__builtin_ctz(m),split=!(o->mask&(1u<<r));
     uint64_t cost=split?x64ra_bridge_cost(p,o,r):0;
-    if(!o->cls&&(p->saved&~p->opened&(1u<<r)))cost+=p->open_cost;
-    cost+=hits[prior];uint64_t credit=hits[r];cost=cost>credit?cost-credit:0;
-    if(o->bridge){uint64_t refund=x64ra_bridge_cost(p,o,(unsigned)prior);cost=cost>refund?cost-refund:0;}
-    if(cost>=*price)continue;
-    int clear=1;
-    if(!p->occ_ready||(o->span&p->occ[o->cls][r])){
-      uint64_t rocc=p->occ[o->cls][r];unsigned sh=p->occ_shift;
-      for(unsigned k=o->first;k&&clear;k=p->seg[k].next){
-        const X64RaSeg *sg=p->seg+k;
-        if(p->occ_ready&&!(x64ra_seg_bits(sg->start,sg->end,sh)&rocc))continue;
-        clear=x64ra_clear_seg(p,p->tree[o->cls][r],sg->start,sg->end);
-      }
-    }
-    if(clear){pick=(int)r;*price=cost;*bridge=split;if(!cost)return pick;}
+    if(saved&~p->opened&(1u<<r))cost+=p->open_cost;
+    cost+=debit;uint64_t credit=hits[r];cost=cost>credit?cost-credit:0;
+    cost=cost>refund?cost-refund:0;
+    if(cost>=*price||!x64ra_clear(p,id,r))continue;
+    pick=(int)r;*price=cost;*bridge=split;if(!cost)return pick;
   }
   return pick;
 }
@@ -437,18 +473,6 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
 static inline int64_t x64ra_return(const X64RaBank *p,unsigned id,int r,const uint64_t h[16]){
   const X64RaObj *o=p->obj+id;if(r<0)return 0;
   return (int64_t)o->benefit+(int64_t)h[r]-(int64_t)((o->mask&(1u<<r))?0:x64ra_bridge_cost(p,o,r));
-}
-static inline int x64ra_clear(X64RaBank *p,unsigned id,unsigned r){
-  const X64RaObj *o=p->obj+id;
-  if(p->occ_ready&&!(o->span&p->occ[o->cls][r]))return 1;
-  unsigned root=p->tree[o->cls][r],sh=p->occ_shift;
-  uint64_t rocc=p->occ[o->cls][r];
-  for(unsigned k=o->first;k;k=p->seg[k].next){
-    const X64RaSeg *sg=p->seg+k;
-    if(p->occ_ready&&!(x64ra_seg_bits(sg->start,sg->end,sh)&rocc))continue;
-    if(!x64ra_clear_seg(p,root,sg->start,sg->end))return 0;
-  }
-  return 1;
 }
 static inline int x64ra_refine(X64RaBank *p){
   unsigned n=p->nlink/2u;if(!n)return 1;
