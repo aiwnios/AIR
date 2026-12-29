@@ -177,22 +177,60 @@ static unsigned air_pt_overlap(AirFunction *w,unsigned a,unsigned end_a,unsigned
 }
 /* Arithmetic-only classifier: no range may wrap and an off-by-one
  * on either side of a stripe must take the original fallback. */
-static unsigned air_pt_bad(AirFunction *w,unsigned j,unsigned n,unsigned d,unsigned x,unsigned k){
+static unsigned air_pt_bad_count(AirFunction *w,unsigned j,unsigned n,unsigned stripes){
   unsigned bad=air_pt_cmp(w,AIR_CC_UGT,j,n);
   unsigned remaining=air_pt_op(w,AIR_SUB,n,j);
-  bad=air_pt_bool(w,AIR_OR,bad,air_pt_cmp(w,AIR_CC_ULT,remaining,air_pt_const(w,2)));
-  unsigned bases[3]={d,x,k},sizes[3]={64,128,72},ends[3];
+  bad=air_pt_bool(w,AIR_OR,bad,air_pt_cmp(w,AIR_CC_ULT,remaining,air_pt_const(w,stripes)));
+  return bad;
+}
+static unsigned air_pt_bad_ranges(AirFunction *w,unsigned d,unsigned x,unsigned k,unsigned stripes,unsigned bad) {
+  unsigned bases[3]={d,x,k},sizes[3]={64,64u*stripes,64u+8u*(stripes-1u)},ends[3];
   for (unsigned i=0;i<3;i++){
-    bad=air_pt_bool(w,AIR_OR,bad,air_pt_cmp(w,AIR_CC_UGT,bases[i],air_pt_const(w,UINT64_MAX-sizes[i])));
+    unsigned wraps=air_pt_cmp(w,AIR_CC_UGT,bases[i],air_pt_const(w,UINT64_MAX-sizes[i]));
+    bad=bad==UINT_MAX ? wraps : air_pt_bool(w,AIR_OR,bad,wraps);
     ends[i]=air_pt_offset(w,bases[i],sizes[i]);
   }
   bad=air_pt_bool(w,AIR_OR,bad,air_pt_overlap(w,d,ends[0],x,ends[1]));
   bad=air_pt_bool(w,AIR_OR,bad,air_pt_overlap(w,d,ends[0],k,ends[2]));
   return bad;
 }
+static unsigned air_pt_bad(AirFunction *w,unsigned j,unsigned n,unsigned d,unsigned x,unsigned k,unsigned stripes){
+  unsigned cnt=air_pt_bad_count(w,j,n,stripes);
+  return air_pt_bad_ranges(w,d,x,k,stripes,cnt);
+}
+/* Append a tile that falls back to one existing guard by block ID.
+ * No originals are cloned by this helper. The entry and exit use only
+ * block-local AIR values; t/p are shared, immutable legality certificates. */
+static void air_pt_append(AirFunction *q,const AirPairTile *t,const AirVpPlan *p,
+                          unsigned stripes,unsigned otherwise,unsigned latch,
+                          int prechecked_count) {
+  unsigned start=q->nv;
+  unsigned j=prechecked_count?0:air_pt_slot(q,t->j),n=prechecked_count?0:air_pt_slot(q,t->n),d=air_pt_slot(q,t->d);
+  unsigned x=air_pt_slot(q,t->x),k=air_pt_slot(q,t->k);
+  unsigned bad=prechecked_count ? air_pt_bad_ranges(q,d,x,k,stripes,UINT_MAX)
+                                  : air_pt_bad(q,j,n,d,x,k,stripes);
+  /* The failed guard takes its established fallback, which performs its own
+   * checks. Fresh blocks import private slots anew across their entry edge. */
+  q->block[q->nb++]=(AirBlock){.start=start,.end=q->nv,.result=bad,.target=otherwise,.exit=AIR_JNZ};
+  start=q->nv;d=air_pt_slot(q,t->d);x=air_pt_slot(q,t->x);k=air_pt_slot(q,t->k);
+  unsigned lane=(unsigned)p->recipes[0].lane;
+  for (unsigned off=0;off<64;off+=16){
+    unsigned a=air_pt_load(q,d,off);
+    for (unsigned stripe=0;stripe<stripes;++stripe){
+      unsigned xv=air_pt_load(q,x,off+64*stripe),kv=air_pt_load(q,k,off+8*stripe);
+      a=air_pt_rr(q,AIR_LANE_ADD,a,air_pt_rr(q,lane,xv,kv));
+    }
+    air_pt_emit(q,(AirValue){.op=AIR_V128_STORE,.type=AIR_U64,.a=air_pt_offset(q,d,off),.b=a});
+  }
+  air_pt_emit(q,(AirValue){.op=AIR_VSET,.type=AIR_U64,.imm=p->index,.a=air_pt_const(q,8)});
+  j=air_pt_slot(q,t->j);
+  air_pt_emit(q,(AirValue){.op=AIR_VSET,.type=AIR_U64,.imm=t->j,.a=air_pt_offset(q,j,stripes-1u)});
+  q->block[q->nb++]=(AirBlock){.start=start,.end=q->nv,.target=latch,.exit=AIR_JMP};
+}
 static void air_pt_try(const AirFunction *f,AirFunction *w,const AirVpPlan *p) {
   enum { EXTRA=192 };
-  if (!f->is_aot || !(f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) ||
+  if (!f->is_aot || (!(f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) &&
+      !air_function_feature_enabled(f,AIR_OPT_FEATURE_STRIPE_TILE)) ||
       !air_function_pair_tile_enabled(f) ||
       f->nasms || f->npins || f->ncalls ||
       f->nswitches || f->has_setjmp || f->x64_gnu_setjmp || f->is_vararg ||
@@ -205,38 +243,62 @@ static void air_pt_try(const AirFunction *f,AirFunction *w,const AirVpPlan *p) {
   int ok=air_pt_match(f,p,&g,&t);
   air_vp_cfg_dispose(&g);
   if(!ok)return;
+  /* Ordinary marked O3 uses the hybrid when it fits the narrow shape and
+   * growth budget. Legacy/aggressive callers retain two stripes unless
+   * explicitly testing a wider version. Each 16-byte destination chunk is
+   * independent, addition wraps modulo 64, and the wider guard covers all
+   * four stripes. */
+  int ordinary = !(f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT);
+  int hybrid=(ordinary || getenv("AIR_EXPERIMENT_VPLAN_FOUR_WITH_RESIDUE")!=NULL) &&
+             !p->needs_scratch && !getenv("AIR_EXPERIMENT_VPLAN_TWO_STRIPES");
+  unsigned blocks=ordinary?6u:5u;
+  if (hybrid && (w->nb>AIR_VP_MAX_BLOCKS-blocks || w->nv>AIR_MAX_VALUES-(2*EXTRA+128))) hybrid=0;
+  int low_count=hybrid&&ordinary;
+  unsigned stripes=(hybrid||getenv("AIR_EXPERIMENT_VPLAN_FOUR_STRIPES")) ? 4u : 2u;
   unsigned delta=w->nb-f->nb;
   unsigned pre=air_cv_shift(p->head,t.pre,delta), latch=air_cv_shift(p->head,t.latch,delta);
   if (w->block[pre].exit!=AIR_JMP || w->block[pre].target!=p->head) return;
   AirFunction q=*w;
-  q.vcap=w->nv+EXTRA; q.bcap=w->nb+2;
+  /* Reserve space for the measured fixed body; the policy's independent
+   * max_new_values check below still rejects excessive growth. */
+  unsigned extra = (hybrid ? 2*EXTRA+128 : stripes==4 ? EXTRA+128 : EXTRA);
+  if (w->nv > AIR_MAX_VALUES-extra) return;
+  q.vcap=w->nv+extra; q.bcap=w->nb+(hybrid?blocks:2u);
   q.v=malloc(q.vcap*sizeof *q.v);q.block=malloc(q.bcap*sizeof *q.block);
   if(!q.v||!q.block){free(q.v);free(q.block);return;}
   memcpy(q.v,w->v,w->nv*sizeof *q.v);memcpy(q.block,w->block,w->nb*sizeof *q.block);
-  unsigned guard=q.nb,start=q.nv;
-  unsigned j=air_pt_slot(&q,t.j),n=air_pt_slot(&q,t.n),d=air_pt_slot(&q,t.d);
-  unsigned x=air_pt_slot(&q,t.x),k=air_pt_slot(&q,t.k);
-  unsigned bad=air_pt_bad(&q,j,n,d,x,k);
-  /* The failed guard goes to the original one-stripe VPlan. Fresh blocks
-   * only use local operands; import private slots again across the edge. */
-  q.block[q.nb++]=(AirBlock){.start=start,.end=q.nv,.result=bad,.target=p->head,.exit=AIR_JNZ};
-  start=q.nv;d=air_pt_slot(&q,t.d);x=air_pt_slot(&q,t.x);k=air_pt_slot(&q,t.k);
-  unsigned lane=(unsigned)p->recipes[0].lane;
-  for (unsigned off=0;off<64;off+=16){
-    unsigned a=air_pt_load(&q,d,off);
-    for (unsigned stripe=0;stripe<2;++stripe){
-      unsigned xv=air_pt_load(&q,x,off+64*stripe),kv=air_pt_load(&q,k,off+8*stripe);
-      a=air_pt_rr(&q,AIR_LANE_ADD,a,air_pt_rr(&q,lane,xv,kv));
-    }
-    air_pt_emit(&q,(AirValue){.op=AIR_V128_STORE,.type=AIR_U64,.a=air_pt_offset(&q,d,off),.b=a});
+  unsigned first_guard=q.nb;
+  /* The exact matching H condition is j<n and neither slot is written
+   * on the preheader edge. Thus remaining=n-j cannot underflow on entry.
+   * For a single remaining stripe, avoid evaluating either wide span.
+   * A failed four-span check enters the two-range check directly. */
+  if (low_count) {
+    unsigned start=q.nv,j=air_pt_slot(&q,t.j),n=air_pt_slot(&q,t.n);
+    unsigned cnt=air_pt_cmp(&q,AIR_CC_ULT,air_pt_op(&q,AIR_SUB,n,j),air_pt_const(&q,2));
+    q.block[q.nb++]=(AirBlock){.start=start,.end=q.nv,.result=cnt,.target=p->head,.exit=AIR_JNZ};
   }
-  air_pt_emit(&q,(AirValue){.op=AIR_VSET,.type=AIR_U64,.imm=p->index,.a=air_pt_const(&q,8)});
-  j=air_pt_slot(&q,t.j);
-  air_pt_emit(&q,(AirValue){.op=AIR_VSET,.type=AIR_U64,.imm=t.j,.a=air_pt_offset(&q,j,1)});
-  q.block[q.nb++]=(AirBlock){.start=start,.end=q.nv,.target=latch,.exit=AIR_JMP};
-  q.block[pre].target=guard;
+  air_pt_append(&q,&t,p,hybrid?2u:stripes,p->head,latch,low_count);
+  q.block[pre].target=first_guard;
+  /* Small inputs should not execute a second complete address-range check.
+   * For four or more remaining stripes, check the larger spans. If they
+   * overlap, retry the valid two-stripe plan, not an unchecked two-stripe path.
+   * Both successful bodies rejoin the single original outer latch. */
+  unsigned narrow_nb=q.nb,narrow_nv=q.nv;
+  if (hybrid && narrow_nv<q.vcap && narrow_nv-f->nv<=p->max_new_values) {
+    unsigned route=q.nb,start=q.nv,j=air_pt_slot(&q,t.j),n=air_pt_slot(&q,t.n);
+    unsigned cnt=low_count
+      ? air_pt_cmp(&q,AIR_CC_ULT,air_pt_op(&q,AIR_SUB,n,j),air_pt_const(&q,4))
+      : air_pt_bad_count(&q,j,n,4);
+    q.block[q.nb++]=(AirBlock){.start=start,.end=q.nv,.result=cnt,.target=first_guard,.exit=AIR_JNZ};
+    air_pt_append(&q,&t,p,4,first_guard+(unsigned)low_count,latch,1);
+    q.block[pre].target=route;
+    if(q.nv>=q.vcap || q.nv-f->nv>p->max_new_values || q.nv-narrow_nv>224u || !air_valid(&q)){
+      q.nb=narrow_nb;q.nv=narrow_nv;q.block[pre].target=first_guard;hybrid=0;stripes=2;
+    }
+  }
   if(q.nv<q.vcap && q.nv-f->nv<=p->max_new_values && air_valid(&q)){
     free(w->v);free(w->block);*w=q;
-    if(air_cv_trace_on())fprintf(stderr,"AIR_CV_PAIR_TILE head=%u outer=%u stripes=2 accumulators=4 values=%u\n",t.ih,t.h,w->nv-start);
+    if(air_cv_trace_on())fprintf(stderr,"AIR_CV_PAIR_TILE head=%u outer=%u stripes=%u residue=%u accumulators=4\n",
+                                 t.ih,t.h,stripes,hybrid?2u:1u);
   }else{free(q.v);free(q.block);}
 }

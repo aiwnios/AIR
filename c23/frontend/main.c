@@ -1114,6 +1114,13 @@ int main(int argc,char **argv) {
     if (cir_options.aggressive_aot) {
       defaults |= AIR_X64_SELECT_PAIR_TILE | AIR_X64_SELECT_PAIR_KEEP_X;
       built |= AIR_X64_SELECT_PAIR_TILE | AIR_X64_SELECT_PAIR_KEEP_X;
+    } else if (opt_tier==3 && !debug && !cir_options.async_unwind &&
+               !cir_options.pgo_gen_path && !cir_options.pgo_use_path &&
+               cir_options.schedule!=CIR_SCHEDULE_FAST && !module.lto) {
+      /* Shape-certified outer tiling is an ordinary O3 native-C policy;
+         no wider activation of the other aggressive-AOT selectors. */
+      defaults|=AIR_X64_SELECT_PAIR_TILE;
+      built|=AIR_X64_SELECT_PAIR_TILE;
     }
     cir_options.x64_select=(uint8_t)((defaults|select_enable)&~select_disable&built);
     if(opt_tier==3 && cir_options.graph_regalloc && cir_options.air_remat &&

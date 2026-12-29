@@ -233,27 +233,29 @@ static unsigned terms(const AirFunction*f){
  return n;
 }
 static void tile_guard(void){
+ for(unsigned stripes=2;stripes<=4;stripes+=2){
  Fx x;begin(&x,1);x.f.argc=5;x.f.vcap=128;x.f.loop_vectorize=0;
  unsigned j=arg(&x,0),n=arg(&x,1),d=arg(&x,2),u=arg(&x,3),k=arg(&x,4);
- unsigned bad=air_pt_bad(&x.f,j,n,d,u,k);block(&x,AIR_RET,bad,0);
+ unsigned bad=air_pt_bad(&x.f,j,n,d,u,k,stripes);block(&x,AIR_RET,bad,0);
  AirMachineCode mc={0};typedef uint64_t(*Guard)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
- Guard guard=(Guard)compile(&x.f,&mc);
- assert(!guard(0,2,200,264,264)); /* exactly adjacent; read/read overlaps */
- assert(guard(0,2,200,73,1000));assert(!guard(0,2,200,72,1000));
- assert(guard(0,2,200,1000,129));assert(!guard(0,2,200,1000,128));
- assert(guard(0,1,0,128,256));assert(guard(7,3,0,128,256));
- assert(!guard(UINT64_MAX-2,UINT64_MAX,0,128,256));
- assert(guard(UINT64_MAX-1,UINT64_MAX,0,128,256));
- assert(!guard(0,2,UINT64_MAX-64,128,256));assert(guard(0,2,UINT64_MAX-63,128,256));
- assert(!guard(0,2,0,UINT64_MAX-128,256));assert(guard(0,2,0,UINT64_MAX-127,256));
- assert(!guard(0,2,0,128,UINT64_MAX-72));assert(guard(0,2,0,128,UINT64_MAX-71));
+ Guard guard=(Guard)compile(&x.f,&mc);unsigned ds=64*stripes,ks=64+8*(stripes-1);
+ assert(!guard(0,stripes,512,576,576)); /* exact adjacency; read/read overlap is safe */
+ assert(guard(0,stripes,512,513-ds,1024));assert(!guard(0,stripes,512,512-ds,1024));
+ assert(guard(0,stripes,512,1024,513-ks));assert(!guard(0,stripes,512,1024,512-ks));
+ assert(guard(0,stripes-1,0,128,256));assert(guard(7,3,0,128,256));
+ assert(!guard(UINT64_MAX-stripes,UINT64_MAX,0,128,256));
+ assert(guard(UINT64_MAX-stripes+1,UINT64_MAX,0,128,256));
+ assert(!guard(0,stripes,UINT64_MAX-64,128,256));assert(guard(0,stripes,UINT64_MAX-63,128,256));
+ assert(!guard(0,stripes,0,UINT64_MAX-ds,512));assert(guard(0,stripes,0,UINT64_MAX-ds+1,512));
+ assert(!guard(0,stripes,0,128,UINT64_MAX-ks));assert(guard(0,stripes,0,128,UINT64_MAX-ks+1));
  assert(!munmap((void*)guard,mc.size));air_machine_code_dispose(&mc);
+ }
 }
 static void tile_test(void){
  Fx x;AirFunction w;AirMachineCode mc={0};
  nest(&x,0);assert(air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2));
  assert(!terms(&w));free(w.v);free(w.block);
- /* The selector alone cannot opt ordinary O3 in; the policy alone
+ /* An unmarked legacy selector cannot opt ordinary O3 in; the policy alone
   * cannot ignore an explicit per-feature opt-out. */
  for(unsigned only=0;only<2;only++){
   nest(&x,0);
@@ -289,18 +291,29 @@ static void tile_test(void){
  nest(&x,0);x.f.x64_opt_flags|=AIR_X64_OPT_AGGRESSIVE_AOT;
  air_features_set(&features,AIR_OPT_FEATURE_STRIPE_TILE,1);air_function_set_features(&x.f,features);
  assert(air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2));
- assert(air_valid(&w)&&terms(&w)==8);free(w.v);free(w.block);
+ assert(air_valid(&w)&&terms(&w)==(getenv("AIR_EXPERIMENT_VPLAN_FOUR_WITH_RESIDUE")?24u:getenv("AIR_EXPERIMENT_VPLAN_FOUR_STRIPES")?16u:8u));free(w.v);free(w.block);
  assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&typed));
  assert(legacy.size==typed.size&&!memcmp(legacy.bytes,typed.bytes,typed.size));
  air_machine_code_dispose(&legacy);air_machine_code_dispose(&typed);
+ /* A marked typed producer can admit the ordinary AOT policy independently
+  * of unrelated aggressive-tier flags. Execute the guarded 4/2/1 version
+  * over the same alias and tail matrix below (the explicit veto was tested
+  * above). */
+ nest(&x,0);
+ air_function_set_features(&x.f,features);
+ assert(air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2));
+ assert(air_valid(&w) && terms(&w)==(getenv("AIR_EXPERIMENT_VPLAN_TWO_STRIPES")?8u:24u));
+ free(w.v);free(w.block);
  typedef uint64_t(*NestFn)(void*,void*,void*,uint64_t);
  NestFn fn=(NestFn)compile(&x.f,&mc);uint64_t seed=UINT64_C(0xacce551bd920);
- for(unsigned test=0;test<256;test++){
+ for(unsigned test=0;test<768;test++){
   unsigned char got[2048],want[2048];
   for(unsigned j=0;j<sizeof got;j+=8){uint64_t q=next(&seed);memcpy(got+j,&q,8);}
   memcpy(want,got,sizeof got);
-  unsigned d=600+(test%15),u=64,k=1744+(test%13),n=(unsigned[]){0,1,2,3,5,16,17}[test%7];
-  switch(test%8){
+  unsigned d=600+(test%15),u=64,k=1744+(test%13),n=(unsigned[]){0,1,2,3,4,5,6,7,8,15,16,17}[test%12];
+  switch(test%13){
+  case 8:u=d-128;break;case 9:u=d-192;break; /* overlap only with third/fourth data stripe */
+  case 10:k=d-80;break;case 11:k=d-87;break;case 12:u=d-256;break;
   case 1:u=d-64;break; /* D overlaps only the second stripe */
   case 2:k=d-64;break; /* D overlaps only the last 8 newly read secret bytes */
   case 3:u=d+64;break; /* exact adjacent boundary */

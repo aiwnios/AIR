@@ -18,27 +18,27 @@ with tempfile.TemporaryDirectory() as td:
         sp.run([cc, *flags, "--air-opt-stats", "-S", str(c), "-o", str(asm)], check=True)
         masks = dict(re.findall(r"# AIR x64 selectors (\w+): requested=0x([0-9a-f]+)", asm.read_text()))
         return masks
-    def policy(flags, graph=False, label_mask=False):
+    def policy(flags, graph=False, label_mask=False, pair_tile=False):
         masks = selected(flags)
-        wanted = (8 if graph else 0) | (16 if label_mask else 0)
+        wanted = (8 if graph else 0) | (16 if label_mask else 0) | (64 if pair_tile else 0)
         assert int(masks["probe"], 16) == wanted, (flags, masks, wanted)
         assert masks["ms_probe"] == "0", (flags, masks)
     for level in ("-O0", "-O1", "-O2"):
         policy([level])
-    policy(["-O3"], graph=True, label_mask=True)
-    policy(["-O3", "--no-air-remat"], label_mask=True)
-    policy(["--no-air-x64-graph-leaf-remat", "-O3"], label_mask=True)
-    policy(["-O3", "--no-air-x64-graph-leaf-remat", "--air-x64-graph-leaf-remat"], graph=True, label_mask=True)
+    policy(["-O3"], graph=True, label_mask=True, pair_tile=True)
+    policy(["-O3", "--no-air-remat"], label_mask=True, pair_tile=True)
+    policy(["--no-air-x64-graph-leaf-remat", "-O3"], label_mask=True, pair_tile=True)
+    policy(["-O3", "--no-air-x64-graph-leaf-remat", "--air-x64-graph-leaf-remat"], graph=True, label_mask=True, pair_tile=True)
     policy(["-O2", "--air-x64-graph-leaf-remat"])
-    policy(["-O3", "--no-air-graph-regalloc"], label_mask=True)
+    policy(["-O3", "--no-air-graph-regalloc"], label_mask=True, pair_tile=True)
     policy(["-O3", "-g"])
     # AIR's scheduler is independent of the C optimization tier.
     policy(["-O3", "--air-schedule=fast"], graph=True, label_mask=True)
     policy(["-O2", "--air-schedule=egraph"])
     policy(["-O2", "--air-x64-label-mask"])
-    policy(["--no-air-x64-label-mask", "-O3"], graph=True)
-    policy(["--no-air-x64-label-mask", "-O3", "--air-x64-label-mask"], graph=True, label_mask=True)
-    policy(["-O3", "--no-air-x64-label-mask", "--no-air-x64-graph-leaf-remat"])
+    policy(["--no-air-x64-label-mask", "-O3"], graph=True, pair_tile=True)
+    policy(["--no-air-x64-label-mask", "-O3", "--air-x64-label-mask"], graph=True, label_mask=True, pair_tile=True)
+    policy(["-O3", "--no-air-x64-label-mask", "--no-air-x64-graph-leaf-remat"], pair_tile=True)
     policy(["-O3", "-fasynchronous-unwind-tables"])
 
 
@@ -50,7 +50,10 @@ with tempfile.TemporaryDirectory() as td:
             (["-O3-aggressive", off], False),
             (["-O3-aggressive", off, on], True),
             (["-O3-aggressive", on, off], False),
-            (["--air-tier3", "-O3", on], False),
+            (["--air-tier3", "-O3", on], name == "pair-tile"),
+            (["-O3"], name == "pair-tile"),
+            (["-O3", off], False),
+            (["-O3", off, on], name == "pair-tile"),
             (["-O2", on], False),
         ):
             masks = selected(flags)
