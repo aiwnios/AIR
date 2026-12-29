@@ -1241,8 +1241,11 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
      * variable maps as well, so a failed scan leaves classic homes intact. */
     int homes[256], slots[256];
     uint64_t active[64];
-    int use_classic_holes = !has_vec && !region && !fixed_homes && f->nvars && f->nvars <= 64 && f->nb <= 64 && a->var_slots;
-    int use_wide_holes = !has_vec && !use_classic_holes && !fixed_homes && f->nvars && f->nvars <= 256 && f->nb <= 512 && a->var_slots;
+    int has_vec_var = 0;
+    for (unsigned vi = 0; has_vec && vi < f->nvars; vi++)
+      if (f->vars[vi].type == AIR_SVEC) { has_vec_var = 1; break; }
+    int use_classic_holes = !has_vec_var && !region && !fixed_homes && f->nvars && f->nvars <= 64 && f->nb <= 64 && a->var_slots;
+    int use_wide_holes = !has_vec_var && !use_classic_holes && !fixed_homes && f->nvars && f->nvars <= 256 && f->nb <= 512 && a->var_slots;
     int wide_changed = 0;
     X64WideSlotFacts wide_facts = {0};
     size_t var_bytes = (size_t)f->nvars * sizeof *homes;

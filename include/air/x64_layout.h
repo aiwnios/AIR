@@ -9108,9 +9108,18 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         }
         if (air_is_xmm_type(f->v[v->a].type)) {
           unsigned src=x64_read_xmm(s,f,a,L,v->a,dst);
-          x64_movapd(s,dst,src);
-          if (v->imm == 8) x64_pd_op(s, 0x14, dst, dst); /* unpcklpd */
-          else x64_pd_op_imm(s, 0x70, dst, dst, 0x00);   /* pshufd 0 */
+          if (v->imm == 8) {
+            if (s->use_vex_sse) {
+              x64_vex128_sib_w(s, dst, src, src, 0, 1, 1, 0);
+              x64_put(s, 0x14, 1); /* vunpcklpd dst, src, src */
+              x64_put(s, x64_modrm(dst, src), 1);
+            } else {
+              x64_movapd(s,dst,src);
+              x64_pd_op(s, 0x14, dst, dst); /* unpcklpd */
+            }
+          } else {
+            x64_pd_op_imm(s, 0x70, dst, src, 0x00);   /* (v)pshufd dst, src, 0 */
+          }
         } else {
           unsigned src=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
           x64_movq_i2f(s,dst,src,f->use_avx);
