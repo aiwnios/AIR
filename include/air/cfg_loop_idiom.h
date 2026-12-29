@@ -1998,7 +1998,7 @@ static inline int air_lid_match_diff_cfg(const AirFunction *f, unsigned header,
   if (acc_init == UINT_MAX || !air_lid_const(f, f->v[acc_init].a, &zero) || zero)
     return 0;
   const AirBlock *xb = &f->block[exit];
-  if (pred[exit] != hb || xb->exit != AIR_RET) return 0;
+  if (proof->pred[exit] != air_cfg_bit(header) || xb->exit != AIR_RET) return 0;
   AirLoopIdiomUsed xused = {{0}};
   unsigned root;
   if (!air_lid_root(f, xb->result, &xused, &root) || root >= f->nv ||
