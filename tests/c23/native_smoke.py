@@ -1944,6 +1944,15 @@ int main(void) {
                 assert p.returncode and diagnostic in p.stderr, p
             else:
                 assert p.returncode == 0, p
+        # A computed goto must not enter even an unevaluated GNU statement
+        # expression. Preserve the exact reduced case independently of GCC.
+        (root / "computed-sizeof-expr.c").write_text(
+            "int main(void) { sizeof(({x:{}})); goto *&&x; }\n")
+        for opt in ("-O0", "-O3"):
+            bad = sp.run([cc, "-std=gnu23", opt, "-c", "computed-sizeof-expr.c",
+                          "-o", "computed-sizeof-expr.o"], cwd=root, env=env,
+                         capture_output=True, text=True)
+            assert bad.returncode == 1 and "computed goto can enter a statement expression" in bad.stderr, bad
         fixture = str(Path(__file__).with_name("frontend") / "file_asm.c")
         run(cc, "-std=gnu23", fixture, "-o", "file-asm")
         run(str(root / "file-asm"))
