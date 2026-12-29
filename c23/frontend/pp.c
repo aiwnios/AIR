@@ -79,11 +79,13 @@ static inline void span_end(PToken *end, PToken *resume) {
   end->t.kind = PP_SPAN_END;
   end->resume = resume;
 }
+typedef struct { const char *name, *spelling; } MacroParam;
 struct Macro {
   const char *name;
   bool fn, var, literal_body, simple_program;
   uint32_t name_hash; /* immutable spelling hash; normally occupies padding */
-  Strs args, arg_spellings;
+  size_t nargs;
+  MacroParam *params;
   Tokens body;
   int *ops; /* Parallel to body, with nonnegative parameter ordinals. */
   SrcLoc definition;
@@ -636,8 +638,8 @@ enum { PP_LITERAL = -1, PP_PASTE = -2, PP_STRINGIFY = -3, PP_VA_OPT = -4, PP_COM
 static int param(Macro *m, Tok t) {
   if (t.kind != T_IDENT)
     return PP_LITERAL;
-  for (size_t j = 0; j < m->args.len; ++j)
-    if (fe_eq(t, m->args.data[j]))
+  for (size_t j = 0; j < m->nargs; ++j)
+    if (fe_eq(t, m->params[j].name))
       return (int)j;
   return PP_LITERAL;
 }
@@ -802,7 +804,7 @@ static int replacement_op(Macro *m, Tok t) {
 /* In GNU mode we accept an explicit parameter named __VA_ARGS__ before "...".
  * Comma elision checks the spelling even if substitution uses an earlier slot. */
 static bool variadic_param(Macro *m, Tok t) {
-  return m->var && fe_eq(t, m->args.data[m->args.len - 1]);
+  return m->var && fe_eq(t, m->params[m->nargs - 1].name);
 }
 static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops,
                 size_t count, unsigned depth, bool omitted) {
@@ -829,7 +831,7 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
     bool comma_before_pack = j == PP_COMMA && i + 2 < count &&
                              ops[i + 1] == PP_PASTE && variadic_param(m, ts[i + 2]) &&
                              (i + 3 == count || ops[i + 3] != PP_PASTE);
-    if (comma_before_pack && omitted && (m->args.len > 1 || p->opt->gnu)) {
+    if (comma_before_pack && omitted && (m->nargs > 1 || p->opt->gnu)) {
       i += 2;
       paste = false;
       continue;
@@ -858,7 +860,7 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
       }
       if (end == count)
         fe_error(t.loc, "unclosed __VA_OPT__");
-      Arg *va = &a[m->args.len - 1];
+      Arg *va = &a[m->nargs - 1];
       if (!va->ready) {
         va->expanded = prescan_arg(p, va->raw, depth + 1);
         va->ready = true;
@@ -1845,7 +1847,7 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
     bool omitted = false;
     Tok expansion_end=t;
     if (m->fn) {
-      size_t slots = m->args.len;
+      size_t slots = m->nargs;
       a = fe_alloc((slots + 1) * sizeof *a);
       unsigned nest = 0;
       size_t idx = 0;
@@ -2082,11 +2084,11 @@ static void check_replacement(PP *p, Macro *m, Tok *v, const int *ops, size_t n,
   }
 }
 static bool same_definition(Macro *a, Macro *b) {
-  if (a->fn != b->fn || a->var != b->var || a->args.len != b->args.len ||
+  if (a->fn != b->fn || a->var != b->var || a->nargs != b->nargs ||
       a->body.len != b->body.len)
     return false;
-  for (size_t i = 0; i < a->args.len; i++)
-    if (strcmp(a->arg_spellings.data[i], b->arg_spellings.data[i]))
+  for (size_t i = 0; i < a->nargs; i++)
+    if (strcmp(a->params[i].spelling, b->params[i].spelling))
       return false;
   for (size_t i = 0; i < a->body.len; i++) {
     Tok x = a->body.data[i], y = b->body.data[i];
@@ -2140,18 +2142,22 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
       if (fe_eq(ts[i], "...")) {
         m->var = true;
         ++i;
-        fe_strpush(&m->args, "__VA_ARGS__");
-        fe_strpush(&m->arg_spellings, "__VA_ARGS__");
+        ++m->nargs;
         break;
       }
       bool named_variadic = i + 1 < count && fe_eq(ts[i + 1], "...");
-      if (ts[i].kind != T_IDENT || param(m, ts[i]) >= 0 ||
+      if (ts[i].kind != T_IDENT ||
           (!p->opt->gnu &&
            ((fe_eq(ts[i], "__VA_ARGS__") && !named_variadic) ||
             fe_eq(ts[i], "__VA_OPT__"))))
         fe_error(loc, "invalid macro parameter");
-      fe_strpush(&m->arg_spellings, fe_spelling(ts[i]));
-      fe_strpush(&m->args, ts[i++].text);
+      /* Each preceding parameter occupies one identifier and one comma.
+         Check the original tokens while the whole directive is available. */
+      for (size_t j = 2; j < i; j += 2)
+        if (fe_eq(ts[i], ts[j].text))
+          fe_error(loc, "invalid macro parameter");
+      ++m->nargs;
+      ++i;
       if (named_variadic) {
         if (p->opt->pedantic_errors)
           fe_error(ts[i].loc, "named variadic macros are a GNU extension [-Wvariadic-macros]");
@@ -2173,23 +2179,34 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
   }
   if (!m->fn && i < count && !ts[i].spaced && !p->opt->gnu)
     fe_warn(ts[i].loc, "whitespace required after object-like macro name");
-  /* One immutable allocation owns this macro and both parallel arrays. The
-     separately allocated parameter spellings in header retain their lifetime.
-     Its address remains stable across table growth and push_macro/pop_macro. */
+  /* Keep the parameters, replacement tokens and operations in the same
+     immutable allocation. Only the spelling pointers survive the directive. */
   size_t nbody = count - i;
-  _Static_assert(_Alignof(Macro) >= _Alignof(Tok) && _Alignof(Tok) >= _Alignof(int),
+  _Static_assert(_Alignof(Macro) >= _Alignof(Tok) &&
+                 _Alignof(Tok) >= _Alignof(MacroParam) && _Alignof(MacroParam) >= _Alignof(int),
                  "macro-tail arrays require natural alignment");
-  if (nbody > (SIZE_MAX - sizeof *m) / (sizeof *ts + sizeof *m->ops))
+  if (m->nargs > (SIZE_MAX - sizeof *m) / sizeof *m->params)
+    fe_error(loc, "too many macro parameters");
+  size_t prefix = sizeof *m + m->nargs * sizeof *m->params;
+  if (nbody > (SIZE_MAX - prefix) / (sizeof *ts + sizeof *m->ops))
     fe_error(loc, "macro replacement list too large");
-  m = fe_alloc(sizeof *m + nbody * (sizeof *ts + sizeof *m->ops));
+  m = malloc(prefix + nbody * (sizeof *ts + sizeof *m->ops));
+  if (!m) fe_error(loc, "out of memory");
   *m = header;
+  Tok *body = (Tok *)(m + 1);
+  m->params = (MacroParam *)(body + nbody);
+  for (size_t j = 0; j < m->nargs; ++j) {
+    Tok t = ts[2 + 2*j];
+    m->params[j] = t.kind == T_IDENT ? (MacroParam){t.text, fe_spelling(t)}
+                                     : (MacroParam){"__VA_ARGS__", "__VA_ARGS__"};
+  }
   m->literal_body = m->simple_program = true;
   bool needs_validation = false;
   if (nbody) {
     m->body.len = m->body.cap = nbody;
-    m->body.data = (Tok *)(m + 1);
+    m->body.data = body;
     memcpy(m->body.data, ts + i, nbody * sizeof *ts);
-    m->ops = (int *)(m->body.data + nbody);
+    m->ops = (int *)(m->params + m->nargs);
     for (size_t j = 0; j < nbody; ++j) {
       Tok *v = m->body.data + j;
       int op = m->ops[j] = replacement_op(m, *v);
@@ -4055,11 +4072,11 @@ void fe_dump_macros(FILE *out) {
     fprintf(out, "#define %s", m->name);
     if (m->fn) {
       fputc('(', out);
-      for (size_t j = 0; j < m->args.len; ++j) {
+      for (size_t j = 0; j < m->nargs; ++j) {
         if (j)
           fputc(',', out);
-        const char *name = m->arg_spellings.data[j];
-        bool var = m->var && j + 1 == m->args.len;
+        const char *name = m->params[j].spelling;
+        bool var = m->var && j + 1 == m->nargs;
         if (!var || strcmp(name, "__VA_ARGS__"))
           fputs(name, out);
         if (var)
