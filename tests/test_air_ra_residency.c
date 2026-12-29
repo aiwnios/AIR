@@ -80,6 +80,23 @@ static int deep_occupancy(void){
   root=x64ra_erase(s,root,2);
   CHECK(root==4&&s[4].left==1&&s[1].right==3&&s[1].max_end==3);
   CHECK(!s[4].parent&&s[1].parent==4&&s[3].parent==1);
+  /* The search budget is shared with later placement decisions. A gap
+   * costs three visits here, and a pruned left subtree costs none. */
+  X64RaObj obj[5]={0};
+  X64RaBank bank={.obj=obj,.seg=s,.budget=3};
+  unsigned ids[3];
+  X64RaVictims v={.ids=ids,.cap=3};
+  for(unsigned i=1;i<=4;i++)s[i].obj=i;
+  CHECK(x64ra_clear_seg(&bank,root,1,2)&&bank.budget==0);
+  bank.budget=1;
+  CHECK(x64ra_query(&bank,root,3,4,&v,UINT64_MAX));
+  CHECK(!bank.budget&&v.n==1&&ids[0]==4);
+  v.n=0;bank.budget=2;
+  CHECK(!x64ra_query(&bank,root,0,4,&v,UINT64_MAX));
+  CHECK(!bank.budget&&v.n==1&&ids[0]==1);
+  v.n=0;bank.budget=3;
+  CHECK(x64ra_query(&bank,root,0,4,&v,UINT64_MAX));
+  CHECK(!bank.budget&&v.n==3&&ids[0]==1&&ids[1]==3&&ids[2]==4);
   return 0;
 }
 int main(void){
