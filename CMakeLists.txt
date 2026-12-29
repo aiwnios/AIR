@@ -1728,6 +1728,9 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_optimizer_rule_inspector.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_optimizer_rules.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/src/rules/optimizer.airrule")
+    # The repeated malformed-source checks share a Python process. Bound the
+    # whole test in case a parser regression stalls one in-process call.
+    set_tests_properties(air_rewrite_inspector PROPERTIES TIMEOUT 600)
     # The checked snapshots are the Python-free fallback: fail immediately
     # when they drift from the source instead of at a later consumer build.
     add_test(NAME air_rewrite_bootstrap_current COMMAND "${AIR_RULE_PYTHON}"

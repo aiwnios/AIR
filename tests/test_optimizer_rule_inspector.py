@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the validated, read-only AIRRules catalog on production rules."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,12 +10,57 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import gen_optimizer_rules
 from gen_optimizer_rules import MAX_RULE_SOURCE
 
 
 def check(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def check_mutations(source, mutations, cwd, copy, inspect_name, run, label):
+    """Check both entry modes for every mutation; start fresh CLI processes
+    for the first of each family and validate/inspect the rest in-process."""
+    for index, (old, new, diagnostic) in enumerate(mutations):
+        check(old in source, f"stale {label} negative: {old}")
+        copy.write_text(source.replace(old, new, 1))
+        for mode in (("--validate",), ("--inspect", inspect_name)):
+            result = run(cwd, copy, *mode, cli=(index == 0))
+            check(result.returncode == 1 and not result.stdout and diagnostic in result.stderr,
+                  f"bad {label} leaked or diagnostic changed for {new}: {result.stderr!r}")
+
+
+def run_in_process(generator, cwd, path, args):
+    """Exercise the same argparse and generator main as the executable.
+
+    Each call reads and validates the whole source under both modes, but need
+    not import Python, dataclasses, and the recipe tables afresh. Restore the
+    process settings even on failure. Cross-seed/path checks and CLI smoke
+    always go through real subprocesses.
+    """
+    check(Path(gen_optimizer_rules.__file__).resolve() == generator,
+          "in-process generator differs from CLI fixture")
+    command = [str(generator), str(path), *args]
+    stdout, stderr = io.StringIO(), io.StringIO()
+    argv, previous_cwd, previous_env = sys.argv, Path.cwd(), os.environ.copy()
+    try:
+        sys.argv = command
+        os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                status = gen_optimizer_rules.main()
+            except SystemExit as error:
+                status = error.code
+    finally:
+        sys.argv = argv
+        os.chdir(previous_cwd)
+        if os.environ != previous_env:
+            os.environ.clear()
+            os.environ.update(previous_env)
+    return subprocess.CompletedProcess(command, status,
+                                       stdout.getvalue().encode("utf-8"),
+                                       stderr.getvalue().encode("utf-8"))
 
 
 def check_register_packets(a, b, copy, draft, run):
@@ -94,13 +141,7 @@ def check_register_packets(a, b, copy, draft, run):
         ("\nend\n", "\n  rewrite reg| custom_c()\nend\n", b"expected end after"),
         ("\nend\n", "\n  require arbitrary(dividend)\nend\n", b"expected end after"),
     )
-    for old, new, diagnostic in mutations:
-        check(old in source, f"stale register negative: {old}")
-        copy.write_text(source.replace(old, new, 1))
-        for mode in (("--validate",), ("--inspect", register_name)):
-            result = run(b, copy, *mode)
-            check(result.returncode == 1 and not result.stdout and diagnostic in result.stderr,
-                  f"bad register packet leaked or diagnostic changed for {new}: {result.stderr!r}")
+    check_mutations(source, mutations, b, copy, register_name, run, "register packet")
 
     block = source[source.index("packet "):source.index("\nend\n") + len("\nend\n")]
     for fragment, diagnostic in (
@@ -199,13 +240,7 @@ def check_register_cohort(a, b, copy, draft, unsigned_draft, run):
         ("early_clobber(high, rdx)", "fixed(high, rdx)", b"expected sealed early_clobber"),
         ("excludes(divisor, rax, rdx)", "excludes(divisor, rdx)", b"expected sealed excludes with 3"),
     )
-    for old, new, diagnostic in mutations:
-        check(old in source, f"stale cohort negative: {old}")
-        copy.write_text(source.replace(old, new, 1))
-        for mode in (("--validate",), ("--inspect", divide)):
-            p = run(b, copy, *mode)
-            check(p.returncode == 1 and not p.stdout and diagnostic in p.stderr,
-                  f"invalid cohort leaked or diagnostic changed for {new}: {p.stderr!r}")
+    check_mutations(source, mutations, b, copy, divide, run, "register cohort")
     return len(mutations)
 
 
@@ -309,13 +344,7 @@ def check_memory_rules(a, b, copy, draft, run):
          "  rewrite mem| copy_later_load(later, earlier, reuse)",
          b"memory rules do not support alternatives"),
     )
-    for old, new, diagnostic in mutations:
-        check(old in source, f"stale memory negative: {old}")
-        copy.write_text(source.replace(old, new, 1))
-        for mode in (("--validate",), ("--inspect", name)):
-            p = run(b, copy, *mode)
-            check(p.returncode == 1 and not p.stdout and diagnostic in p.stderr,
-                  f"bad memory recipe leaked or diagnostic changed for {new}: {p.stderr!r}")
+    check_mutations(source, mutations, b, copy, name, run, "memory recipe")
     block = source[source.index("rule " + name):source.index("\nend\n") + len("\nend\n")]
     for fragment, diagnostic in (
         (block, b"duplicate rule:"),
@@ -422,13 +451,7 @@ def check_load_reuse(a, b, copy, draft, store_draft, run):
         ("copy_later_load(later, earlier, reuse)", "copy_later_load(later, earlier, slot)", b"not a checked_load_reuse"),
         ("copy_later_load(later, earlier, reuse)", "nop_earlier_store(later, reuse)", b"expected sealed copy_later_load"),
     )
-    for old, new, diagnostic in mutations:
-        check(old in source, f"stale load negative: {old}")
-        copy.write_text(source.replace(old, new, 1))
-        for mode in (("--validate",), ("--inspect", name)):
-            p = run(b, copy, *mode)
-            check(p.returncode == 1 and not p.stdout and diagnostic in p.stderr,
-                  f"bad load recipe leaked or diagnostic changed for {new}: {p.stderr!r}")
+    check_mutations(source, mutations, b, copy, name, run, "load recipe")
     return len(mutations) + 1
 
 
@@ -437,7 +460,9 @@ def main():
     source = rules.read_text(encoding="utf-8")
     xor = "adjust_xor_literal_equality"
 
-    def run(cwd, path, *args, seed="1"):
+    def run(cwd, path, *args, seed="1", cli=True):
+        if not cli and seed == "1":
+            return run_in_process(generator, cwd, path, args)
         return subprocess.run([sys.executable, "-OO", generator, path, *args],
                               cwd=cwd, env={**os.environ, "PYTHONHASHSEED": seed},
                               capture_output=True, timeout=15)
