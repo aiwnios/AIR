@@ -106,6 +106,11 @@ static uint64_t x64_frame_weights_cached(const AirFunction *f, const AirAllocati
           }
         }
       }
+      /* x64_plan_addresses can kill a->last[i] while folding AIR_ADD(FRAME_ADDR, ...)
+       * into an X64AddrPlan (marking a->spill[i] with X64_DISP/INDEX/SCALED/STRUCT_ADDRESS,
+       * all < -1 and != AIR_FRAME_FOLDED). Never promote frame slots past such accesses. */
+      if (v->op == AIR_FRAME_ADDR && a->spill[i] != AIR_FRAME_FOLDED &&
+          (a->last[i] || a->spill[i] < -1)) goto out;
       if (!a->last[i]) continue;
       if (air_native_frame_address_escapes(f, a, i) || v->op == AIR_LADDR ||
           v->op == AIR_BOUNDS_CHECK ||

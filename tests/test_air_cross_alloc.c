@@ -2575,7 +2575,81 @@ static void fully_covered_phi(void){
   free(p.bank.seg);free(p.bank.link);free(p.bank.prices);free(p.only_region);free(p.phi_region);
   free(p.entry_head);free(p.entry_mark);free(p.entry_next);free(p.bind.steps);
 }
+/* Regression: x64_plan_addresses folds AIR_ADD(AIR_FRAME_ADDR(-16), 1) into an
+ * X64AddrPlan and zeroes a->last[frame_addr]. x64_frame_weights_cached must NOT
+ * promote slot -16 into a GPR while the sub-byte load still reads -15(%rbp).
+ * Also verifies AIR_BITOP admission under native scalar SSA residency. */
+static void residency_folded_frame_subbyte(void) {
+  uint8_t pf64[2] = {0, 0};
+  AirVar vars[2] = {{.type = AIR_U64}, {.type = AIR_U64}};
+  AirValue v[24] = {
+    /* B0: store arg0 to frame[-16], save arg1 to var0, branch on arg1 */
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-16},
+    {.op = AIR_STORE, .type = AIR_U64, .a = 2, .b = 0, .aux = 8},
+    {.op = AIR_VSET, .type = AIR_U64, .a = 1, .imm = 0},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+    {.op = AIR_VSET, .type = AIR_U64, .a = 5, .imm = 1},
+    /* B1: load byte at frame[-16]+1 (via AIR_ADD), read full frame[-16], bitop */
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-16},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 1},
+    {.op = AIR_ADD, .type = AIR_U64, .a = 7, .b = 8},
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 9, .aux = 1},
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-16},
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 11, .aux = 8},
+    {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 3},
+    {.op = AIR_BITOP, .type = AIR_U64, .a = 13, .b = 14, .aux = 2}, /* Bts(ptr, 3) */
+    {.op = AIR_ADD, .type = AIR_U64, .a = 10, .b = 15},
+    {.op = AIR_XOR, .type = AIR_U64, .a = 16, .b = 12},
+    {.op = AIR_VSET, .type = AIR_U64, .a = 17, .imm = 1},
+    /* B2: return var1 */
+    {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+  };
+  AirBlock b[3] = {
+    {.start = 0, .end = 7, .exit = AIR_NEXT},
+    {.start = 7, .end = 19, .exit = AIR_NEXT},
+    {.start = 19, .end = 20, .exit = AIR_RET, .result = 19},
+  };
+  AirCrossSource srcs[2] = {
+    {.cir = 1, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+    {.cir = 2, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+  };
+  AirCrossRequest req = {
+    .source = srcs, .count = 2, .allocate = 1,
+    .native_scalar_residency = 1, .use_loop_invariants = 1,
+  };
+  AirFunction f = {
+    .v = v, .nv = 20, .vcap = 20, .block = b, .nb = 3, .bcap = 3,
+    .vars = vars, .nvars = 2, .argc = 2, .param_f64 = pf64,
+    .frame_size = 32, .is_aot = 1,
+  };
+  AirMachineCode mc = {0};
+  AirCompileError err = {0};
+  assert(air_compile_cross(&f, &mc, NULL, &err, &req));
+  assert(req.allocated && mc.size > 0);
+  size_t sz = (mc.size + 4095u) & ~(size_t)4095u;
+  void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(mem != MAP_FAILED);
+  memcpy(mem, mc.bytes, mc.size);
+  assert(mprotect(mem, sz, PROT_READ | PROT_EXEC) == 0);
+  typedef uint64_t (*Fn)(uint64_t, uint64_t *);
+  Fn fn = (Fn)mem;
+  uint64_t word = 0;
+  uint64_t val = UINT64_C(0x112233445566AB88);
+  uint64_t got = fn(val, &word);
+  assert(word == 8u); /* bit 3 set by AIR_BITOP */
+  assert(got == ((0xABu + 0u) ^ val));
+  /* Second call: bit 3 was already set -> Bts returns 1 */
+  got = fn(val, &word);
+  assert(got == ((0xABu + 1u) ^ val));
+  munmap(mem, sz);
+  air_machine_code_dispose(&mc);
+}
+
 int main(void) {
+  residency_folded_frame_subbyte();
   selected_transfer_contract();fully_covered_phi();typed_edges_and_island_contracts();
   selected_interval_contract();selected_choice_contracts();cyclic_native_contract(0);cyclic_native_contract(1);cyclic_native_contract(2);placed_native_branches();selected_reload_ledger();
   cross_f32_reg_alloc();

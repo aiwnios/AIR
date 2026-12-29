@@ -304,6 +304,8 @@ static int x64ra_roles(const AirFunction *f,unsigned i,X64Layout *l,unsigned *gm
   case AIR_SHORT_ADDR:case AIR_DATA_ADDR:case AIR_FRAME_ADDR:case AIR_LADDR:
   case AIR_NOP:case AIR_ARG:case AIR_IMM:case AIR_COPY:case AIR_VGET:case AIR_VSET:
   case AIR_LOAD:case AIR_STORE:case AIR_ADD:case AIR_SUB:case AIR_MUL:case AIR_AND:
+  case AIR_BITOP:case AIR_SEG_LOAD:case AIR_X64_SEG_LOAD:case AIR_X64_SEG_STORE:
+  case AIR_X64_ATOMIC_LOAD:case AIR_X64_ATOMIC_EXCHANGE:
   case AIR_OR:case AIR_XOR:case AIR_ICMP:case AIR_SELECT:case AIR_NEG:case AIR_BNOT:
   case AIR_ZERO:case AIR_SEXT:case AIR_ZEXT:case AIR_FADD:case AIR_FSUB:case AIR_FMUL:
   case AIR_FDIV:case AIR_FMA:case AIR_FCMP:case AIR_I2F:case AIR_U2F:case AIR_F2I:

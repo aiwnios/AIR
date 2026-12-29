@@ -4236,7 +4236,11 @@ static inline int x64_verify_allocation(const AirFunction *f,
           unsigned *oend = is_xmm ? xmm_end : gpr_end;
           int same_arg = own[r] >= 0 && f->v[own[r]].op == AIR_ARG &&
                          v->op == AIR_ARG && f->v[own[r]].imm == v->imm;
-          if (!same_arg && own[r] >= 0 && oend[r] > i + 1u) {
+          int same_ra_obj = own[r] >= 0 && L->holes && L->holes->residency &&
+                            L->holes->residency->ids &&
+                            L->holes->residency->ids[own[r]] != 0 &&
+                            L->holes->residency->ids[own[r]] == L->holes->residency->ids[i];
+          if (!same_arg && !same_ra_obj && own[r] >= 0 && oend[r] > i + 1u) {
             fprintf(stderr, "AIR_ALLOC_VERIFY fail: reg=%d overlap v1=%d(end=%u) v2=%u\n",
                     r, own[r], oend[r], i);
             return 0;
