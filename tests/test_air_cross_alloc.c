@@ -407,8 +407,6 @@ static void public_edge_rollback(void){
  AirFunction input={.is_aot=1,.argc=2,.param_f64=(uint8_t[]){0,0},.v=v,.nv=m,.block=b,.nb=NB,.vars=vars,.nvars=4};
  assert(air_valid(&input));
  AirMachineCode mc[4]={0};AirX64OptStats st[4]={0};
- const char *old=getenv("AIR_X64_SSA_RESIDENCY");char *save=old?strdup(old):NULL;
- assert(!old||save);assert(!setenv("AIR_X64_SSA_RESIDENCY","1",1));
  for(unsigned mode=0;mode<4;++mode){
   AirFunction f={0};assert(air_function_clone(&input,&f));
   AirFeatures feat={0};assert(air_features_set(&feat,AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS,mode!=0));air_function_set_features(&f,feat);
@@ -436,7 +434,6 @@ static void public_edge_rollback(void){
  assert(late_native_seen&&late_native_failed&&!late_native_arm);
  assert(mc[3].size==mc[1].size&&!memcmp(mc[3].bytes,mc[1].bytes,mc[1].size));
  assert(!memcmp(st+3,st+1,sizeof st[1]));
- if(save){assert(!setenv("AIR_X64_SSA_RESIDENCY",save,1));free(save);}else unsetenv("AIR_X64_SSA_RESIDENCY");
  for(unsigned i=0;i<4;++i)air_machine_code_dispose(&mc[i]);
 #undef E
 #undef GET

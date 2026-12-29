@@ -1516,22 +1516,14 @@ static AirSchedResidency *x64ra_sched_pressure(const AirFunction *f,const AirAll
 done:free(bits);free(queued);free(demand);free(sf);return out;
 }
 static int x64ra_requested(const AirFunction *f,const AirCrossRequest *req) {
-  const char *opt=getenv("AIR_X64_SSA_RESIDENCY");
-  if(!f->is_aot||!req||!req->native_scalar_residency||(opt&&!strcmp(opt,"0")))return 0;
+  /* The producer's typed request is the policy. Environment variables must
+   * not silently change the allocator selected for an otherwise identical TU. */
+  if(!f->is_aot||!req||!req->native_scalar_residency)return 0;
   /* Known unsupported metadata must retain its established allocator,
    * line map and rollback policy from before scheduling, not merely
    * fail a new trial and silently lose the old native request. */
   if(f->x64_cfi||f->x64_debug||f->block_counts||f->branch_prob||
      f->abi_profile||f->npins||f->has_setjmp||f->is_vararg||f->sysv_ret_abi||
      f->x64_gnu_setjmp||f->bc_fail_fn||f->c_preserve_none||f->x64_no_sse||f->x64_no_x87)return 0;
-  /* Independent-function bisection. Absent outside diagnostic invocations. */
-  const char *filter=getenv("AIR_RA_DEBUG_FUNCTIONS");
-  if(!filter||!filter[0])return 1;
-  if(!req||!req->trace_name)return 0;
-  size_t len=strlen(req->trace_name);
-  for(const char *p=filter;*p;){size_t n=strcspn(p,",");
-    if(n==len&&!memcmp(p,req->trace_name,n))return 1;
-    p+=n;if(*p)++p;
-  }
-  return 0;
+  return 1;
 }

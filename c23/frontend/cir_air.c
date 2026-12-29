@@ -3766,9 +3766,6 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   bool verify_placement=false;
   const char *asm_mode=getenv("AIRCC_INTERNAL_AS");
   bool native_asm=!asm_mode||strcmp(asm_mode,"0");
-  const char *licm_env=getenv("AIR_X64_SSA_LICM");
-  int licm_override=licm_env&&strcmp(licm_env,"0")==0?-1:
-                    licm_env&&strcmp(licm_env,"1")==0?1:0;
   bool local_pic=no_source_file_asm&&options&&options->code_model==CIR_PIC;
   for(size_t j=0;j<m->len;j++){
     placement[j]=construct_placement(m->fns[j]);
@@ -4670,8 +4667,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
          * the cross-SSA trial would decline; never do both by default. */
         bool legacy_licm=(s.f.x64_opt_flags&
                           (AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))!=0;
-        bool cross_licm=licm_override>0||(licm_override==0&&
-                                         options->cross_licm_o3&&!legacy_licm);
+        bool cross_licm=options->cross_licm_o3&&!legacy_licm;
         request=(AirCrossRequest){.source=sources,.count=s.f.nvars,.native_scalar_residency=1,.trace_name=s.src->name,
                                   .allocate=allocate,
                                   .gvn=options->dom_gvn,.pre=options->simple_pre,

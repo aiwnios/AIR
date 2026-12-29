@@ -1,7 +1,7 @@
 # Compile time in the x64 SSA allocator
 
 These changes affect the SysV x86-64 scalar SSA residency allocator. They
-leave its admission checks, opt-out (`AIR_X64_SSA_RESIDENCY=0`), search
+leave its admission checks, then-current opt-out (`AIR_X64_SSA_RESIDENCY=0`), search
 budget, priorities, cost model and fallback in place. No change adds a
 code generation attempt. The JIT does not request this AOT-only allocator.
 

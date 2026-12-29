@@ -153,8 +153,9 @@ with tempfile.TemporaryDirectory() as work:
         ('no-licm', ['-O3','--no-air-licm'], trace, False),
         ('no-cross', ['-O3','--no-air-cross-ssa'], trace, False),
         ('no-alloc', ['-O3','--no-air-cross-alloc'], trace, False),
-        ('no-residency', ['-O3'], dict(trace,AIR_X64_SSA_RESIDENCY='0'), False),
-        ('env-veto', ['-O3'], dict(trace,AIR_X64_SSA_LICM='0'), False),
+        ('retired-residency-env', ['-O3'], dict(trace,AIR_X64_SSA_RESIDENCY='0'), True),
+        ('retired-licm-env', ['-O3'], dict(trace,AIR_X64_SSA_LICM='0'), True),
+        ('retired-force-licm-env', ['-O2'], dict(trace,AIR_X64_SSA_LICM='1'), False),
         ('legacy-o2', ['-O2'], trace, False),
         ('fast-o3', ['-O3','--air-schedule=fast'], trace, False),
     ):

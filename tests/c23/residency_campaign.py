@@ -51,8 +51,7 @@ def main():
     run(['gcc','-O2','-c','driver.c','-o','driver.o'],'driver')
     run(['gcc','-O2','unit.c','driver.o','-o','oracle'],'oracle-compile')
     reference=run(['./oracle'],'reference').stdout
-    env=dict(os.environ,AIR_X64_SSA_RESIDENCY='1',AIR_RA_TRACE='1',AIR_CROSS_SSA_TRACE='1',AIR_ALLOC_VERIFY='1')
-    env.pop('AIR_RA_DEBUG_FUNCTIONS',None)
+    env=dict(os.environ,AIR_RA_TRACE='1',AIR_CROSS_SSA_TRACE='1',AIR_ALLOC_VERIFY='1')
     for level in ('-O2','-O3','-O3-aggressive'):
         arm=level[1:];obj=arm+'.o'
         r=run([args.aircc.resolve(),level,'--air-cross-ssa','--air-cross-alloc','-c','unit.c','-o',obj],arm+'-compile',env)

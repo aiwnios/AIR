@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as work:
     env.pop('AIR_X64_SSA_RESIDENCY',None)
     env.pop('AIR_RA_DEBUG_FUNCTIONS',None)
     # Default under -O2 and -O3 without explicit opt-in flags or env.
-    for level in ('-O2','-O3'):
+    for level in ('-O2','-O3','-O3-aggressive'):
         r=run(cc,level,'-c','unit.c','-o','unit.o',env=env)
         if r.stderr.count(b'ssa-residency applied') != 6:
             raise RuntimeError(f'{level}: not every graph used the allocator:\n{r.stderr.decode()}')
@@ -47,8 +47,20 @@ with tempfile.TemporaryDirectory() as work:
     run('gcc','-no-pie','unit_o1.o','driver.c','-o','app_o1')
     if run('./app_o1').stdout!=reference:
         raise RuntimeError('-O1: native results differ from GCC')
-    # Explicit AIR_X64_SSA_RESIDENCY=0 opts out of residency.
-    env_off=dict(env,AIR_X64_SSA_RESIDENCY='0')
-    r0=run(cc,'-O3','-c','unit.c','-o','unit_off.o',env=env_off)
-    if b'ssa-residency applied' in r0.stderr:
-        raise RuntimeError(f'AIR_X64_SSA_RESIDENCY=0 did not opt out:\n{r0.stderr.decode()}')
+    # Former process-local overrides cannot affect native C placement.
+    legacy=dict(env,AIR_X64_SSA_RESIDENCY='0',AIR_RA_DEBUG_FUNCTIONS='no_such_function')
+    for level in ('-O2','-O3','-O3-aggressive'):
+        run(cc,level,'-c','unit.c','-o','default.o',env=env)
+        r0=run(cc,level,'-c','unit.c','-o','legacy.o',env=legacy)
+        if r0.stderr.count(b'ssa-residency applied') != 6:
+            raise RuntimeError(f'{level}: retired environment overrides changed admission')
+        if (d/'legacy.o').read_bytes() != (d/'default.o').read_bytes():
+            raise RuntimeError(f'{level}: retired environment overrides changed codegen')
+    # Explicit typed feature policy remains the diagnostic/target veto.
+    for flags in (('--no-air-cross-ssa',),('--no-air-cross-alloc',),('--air-schedule=fast',)):
+        r0=run(cc,'-O3',*flags,'-c','unit.c','-o','off.o',env=env)
+        if b'ssa-residency applied' in r0.stderr:
+            raise RuntimeError(f'{flags}: unexpected residency activation')
+        run('gcc','-no-pie','off.o','driver.c','-o','app_off')
+        if run('./app_off').stdout!=reference:
+            raise RuntimeError(f'{flags}: native results differ from GCC')

@@ -173,7 +173,6 @@ static void check_cross_count(unsigned mixed,unsigned across){
 }
 
 int main(void) {
-  assert(!setenv("AIR_X64_SSA_RESIDENCY","1",1));
   for(unsigned m=0;m<2;m++)for(unsigned a=0;a<2;a++)check_cross_count(m,a);
   for(int s=0;s<2;s++) for(int d=0;d<2;d++) check_legacy(s,d);
   check_sysv(0); check_sysv(1);

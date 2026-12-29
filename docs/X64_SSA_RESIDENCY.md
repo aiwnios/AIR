@@ -1,6 +1,6 @@
 # Native scalar SSA residency (review mode)
 
-Activate with `AIR_X64_SSA_RESIDENCY=1` and a native CrossSSA/allocation request whose producer opts into scalar residency. The C frontend marks its eligible requests. Library callers retain their established precise allocation and OOM behavior unless they opt in through `AirCrossRequest.native_scalar_residency`. It is an opt-in SysV x86-64 AOT path. Existing frontend provenance, ABI, SIMD, metadata and graph-admission checks remain in force. A declined trial restores the entire pre-schedule write set (including shared call tables, frame/label outputs, variable use counts and liveness) and runs the pre-existing scheduler/allocation policy. An accepted trial allocates only once. This is not a new default or a claim that all native functions use this allocator.
+Native SysV x86-64 C AOT producers request scalar SSA residency by default at O2 and above. Eligibility still depends on target, ABI, metadata and graph/provenance checks; FAST and unsupported functions retain the established path. Library callers select through the typed `AirCrossRequest.native_scalar_residency` field. The native producer resolves cross-SSA/allocation features rather than changing ambient process state. The former `AIR_X64_SSA_RESIDENCY`, `AIR_X64_SSA_LICM` and `AIR_RA_DEBUG_FUNCTIONS` environment overrides no longer influence code generation; O3 LICM follows the existing optimization policy. A declined trial restores the entire pre-schedule write set (including shared call tables, frame/label outputs, variable use counts and liveness) and runs the pre-existing scheduler/allocation policy. An accepted trial allocates only once.
 
 ## Contracts
 
@@ -19,7 +19,7 @@ Activate with `AIR_X64_SSA_RESIDENCY=1` and a native CrossSSA/allocation request
 - `include/air/x64_ra_islands.h`: bounded cross-block region construction and independent incoming-state proof.
 - `include/air/x64_ra_transfer.h`: parallel resolver and backwards token verifier.
 - `include/air/x64_layout.h`: selector and final emission; shared stack displacement and call-bridge commitment.
-- `AIR_RA_TRACE=1`: per-function applied/declined summaries. `=2`: object decisions, costs and physical edges. `=3`: add emitted machine offsets, source bindings and selected reads. Trace output is diagnostic, not benchmark input. `AIR_RA_DEBUG_FUNCTIONS` restricts the trial to exact comma-separated frontend function names for wrong-code bisection; leave unset in acceptance runs.
+- `AIR_RA_TRACE=1`: per-function applied/declined summaries. `=2`: object decisions, costs and physical edges. `=3`: add emitted machine offsets, source bindings and selected reads. Trace output is diagnostic, not benchmark input.
 
 Run focused tests with `ctest -R '^(air_(flow|cross_alloc|ra_residency|c23_ra_residency))$' --output-on-failure`. These include a concrete random machine-state oracle, sparse-placement/relocation tests and six O2/O3 native multientry CFGs compared with GCC. Full native and project-corpus correctness precede paired compile/runtime evaluation. See the review evidence for exact pinned source, binaries, outputs, layouts and measurement configuration.
 
