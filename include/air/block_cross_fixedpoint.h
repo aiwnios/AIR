@@ -106,10 +106,10 @@ static __attribute__((noinline)) void air_cross_fixedpoint(AirCross *x) {
   unsigned n=f->nv+x->np,first=0,candidates=0,capacity=0,seeds=0;
 #if defined(AIR_EXPERIMENT_SSA_FP_MIN_SEEDS)
   enum { min_seeds=AIR_EXPERIMENT_SSA_FP_MIN_SEEDS };
-#else
-  enum { min_seeds=1 };
-#endif
   _Static_assert(min_seeds>=1&&min_seeds<=64,"bounded SSA seed gate");
+#else
+  const unsigned min_seeds=air_function_feature_enabled(f,AIR_OPT_FEATURE_CROSS_FIXEDPOINT_DENSE)?8u:1u;
+#endif
   /* The same linear admission scan also counts precisely the two-input
    * candidates and bounded phi fan-ins. Saturate the seed count at the
    * requested minimum, avoiding more root queries on high-yield functions.

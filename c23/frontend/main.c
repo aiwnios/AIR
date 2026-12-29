@@ -1222,8 +1222,13 @@ int main(int argc,char **argv) {
     bool iterative_ssa_eligible=sroa_eligible&&cir_options.scoped_mem2reg&&
       cir_options.schedule!=CIR_SCHEDULE_FAST&&!cir_options.async_unwind&&
       !module.lto&&native_cross_x64&&!explicit_mabi&&!kernel;
-    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_FIXEDPOINT,
-      iterative_ssa_eligible&&(ssa_fixedpoint_policy?!strcmp(ssa_fixedpoint_policy,"1"):iterative_o3));
+    bool iterative_ssa=iterative_ssa_eligible&&
+      (ssa_fixedpoint_policy?!strcmp(ssa_fixedpoint_policy,"1"):1);
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_FIXEDPOINT,iterative_ssa);
+    /* Default admits high-yield functions; explicit =1 retains the original
+       experimental policy for direct comparisons. =0 vetoes both. */
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_FIXEDPOINT_DENSE,
+      iterative_ssa&&!ssa_fixedpoint_policy);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_SROA_SNAPSHOT,
       sroa_eligible&&sroa_snapshot);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_ICACHE_TUNING,
