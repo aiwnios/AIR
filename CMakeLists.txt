@@ -34,11 +34,6 @@ target_include_directories(air_headers INTERFACE
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_compile_features(air_headers INTERFACE c_std_11)
-option(AIR_EXPERIMENTAL_LOOP_PHI_BRANCH "Fold proven natural-loop PHI comparisons" ON)
-option(AIR_EXPERIMENTAL_LOOP_TEST "Fold a loop-header test proven by every incoming edge" ON)
-target_compile_definitions(air_headers INTERFACE
-  AIR_EXPERIMENTAL_LOOP_PHI_BRANCH=$<BOOL:${AIR_EXPERIMENTAL_LOOP_PHI_BRANCH}>
-  AIR_EXPERIMENTAL_LOOP_TEST=$<BOOL:${AIR_EXPERIMENTAL_LOOP_TEST}>)
 add_library(AIR::headers ALIAS air_headers)
 
 # Freestanding memory primitives: musl scalar baseline, musl x86-64 asm and
@@ -105,16 +100,8 @@ add_library(air STATIC src/abi_profile.c src/air.c src/slp.c src/cpu.c src/bc_vm
 # Independently selectable and disabled until native/corpus validation.
 # Only this backend's shared optimizer is affected, not RISC or cheap JIT.
 option(AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST "x64 AOT: prove direct repeated tests over backward-layout edges" OFF)
-option(AIR_EXPERIMENTAL_GUARDED_UNROLL "x64 AOT: unroll proved counted loops retaining cold trap edges" ON)
-option(AIR_EXPERIMENTAL_C23_HOME_VECTOR "C23: sorted vector for large local-home binding stacks" ON)
-if(AIR_EXPERIMENTAL_C23_HOME_VECTOR)
-  set_property(SOURCE c23/frontend/emit_cir.c APPEND PROPERTY COMPILE_DEFINITIONS AIR_EXPERIMENTAL_C23_HOME_VECTOR=1)
-endif()
 if(AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST)
   set_property(SOURCE src/x64_sysv.c APPEND PROPERTY COMPILE_DEFINITIONS AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST=1)
-endif()
-if(AIR_EXPERIMENTAL_GUARDED_UNROLL)
-  set_property(SOURCE src/x64_sysv.c APPEND PROPERTY COMPILE_DEFINITIONS AIR_EXPERIMENTAL_GUARDED_UNROLL=1)
 endif()
 if(AIR_DEBUG_VERIFY)
   target_compile_definitions(air PRIVATE AIR_DEBUG_VERIFY=1)

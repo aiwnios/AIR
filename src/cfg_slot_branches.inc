@@ -102,9 +102,7 @@ static void air_rewrite_slot_branches(AirFunction *f, AirAllocation *a) {
     AirEdgeTest test;
     if (join && f->block[join].exit==AIR_JNZ && air_edge_test(f,&f->block[join],&test)) {
       if (!air_rewrite_repeated_test_join(f,a,join)) {
-#if AIR_EXPERIMENTAL_LOOP_TEST
         (void)air_rewrite_loop_test(f,a,join);
-#endif
       }
       air_rewrite_phi_edges(f,a);
       return;
@@ -130,9 +128,7 @@ static void air_rewrite_slot_branches(AirFunction *f, AirAllocation *a) {
     AirCfgPhiTest test;
     if (air_cfg_match_phi_test(f,join,&test)) {
       if (!air_rewrite_phi_literal_branch(f,a,join)) {
-#if AIR_EXPERIMENTAL_LOOP_TEST
         (void)air_rewrite_loop_test(f,a,join);
-#endif
       }
       air_rewrite_phi_edges(f,a);
       return;

@@ -86,7 +86,7 @@ loop; `no_fold` keeps its test because the preheader only constrains the
 bound argument. `hot_mem`/`cold_mem` keep the accumulator in frame memory and
 return it as a live-out value. Emitted byte lengths are `hot=118`,
 `cold=118`, `no_fold=119`, `hot_mem=93`, `cold_mem=93`, and everything runs
-against an independent Python oracle. With `AIR_EXPERIMENTAL_LOOP_TEST=OFF`,
+against an independent Python oracle. In the historical build with the now-retired `AIR_EXPERIMENTAL_LOOP_TEST=OFF` switch,
 `hot` is 122 and `hot_mem` is 97: the compare and branch remain, while the
 controls are unchanged.
 

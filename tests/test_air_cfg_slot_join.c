@@ -600,8 +600,7 @@ static void check_loop_phi(void) {
   AirCfgPhiBranch edit;
   assert(air_cfg_match_phi_test(f,LP_HEAD,&test));
   assert(!air_cfg_prove_phi_outcomes(f,&test,&fact,&edit));
-  assert(air_cfg_query_phi_operands_for_branch(f,LP_HEAD,7,&invalid)==
-         !!AIR_EXPERIMENTAL_LOOP_PHI_BRANCH);
+  assert(air_cfg_query_phi_operands_for_branch(f,LP_HEAD,7,&invalid));
   unsigned last[22]={0};
   AirAllocation loc={.last=last,.cap=22};
   assert(!air_rewrite_phi_literal_branch(f,&loc,LP_HEAD));
@@ -611,11 +610,7 @@ static void check_loop_phi(void) {
   /* The PHI literal rule still refuses this out-of-loop read, but the
    * separate loop-test rule proves both incoming values nonzero and
    * removes the never-false header test. */
-#if AIR_EXPERIMENTAL_LOOP_TEST
   assert(f->block[LP_HEAD].exit==AIR_JMP);
-#else
-  assert(f->block[LP_HEAD].exit==AIR_JNZ);
-#endif
   air_machine_code_dispose(&mc); air_relocs_dispose(&rel);
 #endif
   air_text_free(p);
@@ -672,8 +667,8 @@ static void check_loop_phi_consumer(void) {
     AirFunction *base=air_text_function(p), *f=air_text_function(q);
     AirValue values[26];
     memcpy(values,f->v,sizeof values);
-    AirExit expected=AIR_EXPERIMENTAL_LOOP_PHI_BRANCH?(taken?AIR_JMP:AIR_NEXT):AIR_JNZ;
-    assert(air_rewrite_phi_literal_branch(f,&loc,FL_HEAD)==!!AIR_EXPERIMENTAL_LOOP_PHI_BRANCH);
+    AirExit expected=taken?AIR_JMP:AIR_NEXT;
+    assert(air_rewrite_phi_literal_branch(f,&loc,FL_HEAD));
     assert(f->block[FL_HEAD].exit==expected);
     assert(!memcmp(values,f->v,sizeof values));
     for (uint64_t n=0;n<256;n++) {
@@ -718,7 +713,6 @@ static void check_loop_phi_consumer(void) {
            f->block[FL_HEAD].exit==AIR_JNZ);
     air_text_free(p);
   }
-  if (!AIR_EXPERIMENTAL_LOOP_PHI_BRANCH) return;
   AirTextProgram *p=fold_loop_fixture(true,false);
   AirFunction *f=air_text_function(p);
   AirCfgPhiTest test;
@@ -794,7 +788,7 @@ static void check_multi_latch_phi(void) {
            fact.operands[1].value==ML_EVEN_VALUE && fact.operands[1].backedge &&
            fact.operands[2].pred==ML_ODD && fact.operands[2].value==ML_ODD_VALUE &&
            fact.operands[2].backedge);
-    bool should_fold=AIR_EXPERIMENTAL_LOOP_PHI_BRANCH && !conflict;
+    bool should_fold=!conflict;
     assert(air_rewrite_phi_literal_branch(f,&loc,ML_HEAD)==should_fold);
     assert(f->block[ML_HEAD].exit==(should_fold?AIR_JMP:AIR_JNZ));
     assert(!memcmp(f->v,base->v,50*sizeof *f->v));

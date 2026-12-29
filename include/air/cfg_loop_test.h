@@ -3,10 +3,6 @@
 #pragma once
 #include "cfg_phi_branch.h"
 
-#ifndef AIR_EXPERIMENTAL_LOOP_TEST
-#define AIR_EXPERIMENTAL_LOOP_TEST 1
-#endif
-
 enum { AIR_CFG_LOOP_TRACE_HOPS = 16 };
 
 typedef struct {

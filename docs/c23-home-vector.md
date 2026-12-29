@@ -16,8 +16,8 @@ discards unqueried appended entries or removes the matching newest sorted
 entry, then restores the authoritative list checkpoint. Captured parent
 locals follow the existing miss path. The vector is freed at function end.
 
-The default CMake setting is AIR_EXPERIMENTAL_C23_HOME_VECTOR=ON;
-OFF restores the original linear lookup. No new IR, public ABI, or
+The sorted index is the fixed implementation; small contexts still use the
+original linear lookup until the activation threshold. No new IR, public ABI, or
 backend behavior is introduced. This is a compilation-side index only;
 generated output should be identical to the linked-list implementation.
 

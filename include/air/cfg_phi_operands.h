@@ -3,10 +3,6 @@
 #pragma once
 #include "cfg_slot_join.h"
 
-#ifndef AIR_EXPERIMENTAL_LOOP_PHI_BRANCH
-#define AIR_EXPERIMENTAL_LOOP_PHI_BRANCH 1
-#endif
-
 typedef struct {
   unsigned pred, def_block, definition, value;
   AirCfgEdgeKind kind;
@@ -80,7 +76,7 @@ static inline bool air_cfg_query_phi_operands_mode(const AirFunction *f,unsigned
   /* Editors may use acyclic evidence or evidence for this one natural
    * loop only; no unrelated, nested, or cyclic nonheader edit. */
   if (mode==AIR_CFG_PHI_EDIT_BRANCH && g.cfg.headers &&
-      (!AIR_EXPERIMENTAL_LOOP_PHI_BRANCH || g.cfg.headers!=header))
+      g.cfg.headers!=header)
     return false;
   if (loop && !air_cfg_phi_loop_entry(&g,join)) return false;
   uint64_t pred=g.pred[join];

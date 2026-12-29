@@ -981,9 +981,8 @@ block-local definition, not an invented cross-iteration SSA operand.
 The proof rejects multiple entries, ambiguous arms, inherited loop
 inputs, and loops without an exact dominating preheader. The editing
 PHI-branch adapter separately accepts a function with one natural loop,
-only at its header. The experiment is enabled on this branch;
-opt out with `-DAIR_EXPERIMENTAL_LOOP_PHI_BRANCH=OFF` when configuring
-CMake, or define the corresponding C macro to `0` in another build.
+only at its header. This proof is part of the ordinary optimizer, independent of the build configuration.
+There is no longer a CMake or macro opt-out.
 Read-only loop matching and acyclic edits remain available. The entry and every local latch operand must
 independently imply the same comparison outcome using the ordinary
 literal/forced-bit rules. It does not derive invariants from a recurrence.
@@ -997,7 +996,7 @@ every incoming edge proves the same outcome through its own local branch
 test or materialized value, even when the edges arrive through short
 trampoline chains. It walks each exact predecessor path (at most 16 blocks),
 never by array position, and refuses a stale test or a disagreeing edge.
-`AIR_EXPERIMENTAL_LOOP_TEST` defaults ON on this branch; the slot dispatcher
+The loop-test rule is always compiled; the slot dispatcher
 tries the PHI literal rule first and this rule only after it declines. It
 admits validated ordinary/volatile memory and preserves live-out values.
 

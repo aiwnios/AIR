@@ -6,8 +6,7 @@
 its preheader only constrains the bound argument, so the rule must decline.
 `hot_mem`/`cold_mem` keep the accumulator in frame memory and return it as a
 live-out value. The emitted byte lengths are compared and every function runs
-against an independent Python oracle. With AIR_EXPERIMENTAL_LOOP_TEST=OFF the
-`hot` and `hot_mem` functions keep their header test and are strictly larger.
+against an independent Python oracle.
 """
 import os
 import re

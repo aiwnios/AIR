@@ -11,9 +11,7 @@
 #include "air/small_fill.h"
 #include "../posit_runtime.h"
 #include "air/posit_math.h"
-#if AIR_EXPERIMENTAL_C23_HOME_VECTOR
 #include "air/sort.h"
-#endif
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,11 +28,9 @@ typedef struct CTypeEval { const Expr *expr; struct CTypeEval *next; } CTypeEval
 typedef struct CHome {const Var *var;CV ptr,value;bool value_only,has_const;int64_t const_val;struct CHome *next;} CHome;
 enum { C_HOME_INLINE=16,C_HOME_BLOCK=128 };
 typedef struct CHomeBlock {struct CHomeBlock *next;CHome nodes[C_HOME_BLOCK];} CHomeBlock;
-#if AIR_EXPERIMENTAL_C23_HOME_VECTOR
 typedef struct {uintptr_t key;CHome *home;} CHomeEntry;
 static inline int chome_less(CHomeEntry a,CHomeEntry b){return a.key<b.key;}
 AIR_DEFINE_SORT(chome_sort,CHomeEntry,chome_less)
-#endif
 typedef struct CLabel {const char *name;CB block;bool defined;struct CLabel *next;} CLabel;
 typedef struct CCase {const Stmt *s;CB block;bool shared_return;struct CCase *next;} CCase;
 typedef struct CNamedControl {
@@ -74,10 +70,8 @@ typedef struct {
   CHomeBlock *home_blocks;
   unsigned home_inline_used,home_used;
   bool fn_escape_barrier;
-#if AIR_EXPERIMENTAL_C23_HOME_VECTOR
   size_t home_count,home_capacity,home_sorted;
   CHomeEntry *home_entries;
-#endif
 } CL;
 extern const char *cir_string_literal(CirModule *,const Expr *);
 extern void cir_static_objects(CirModule *,const Var *);
@@ -307,7 +301,6 @@ static CV cframe_for(CL *c,const Var *owner,SrcLoc at){
 static CV cframe_slot(CL *c,CV frame,unsigned slot,SrcLoc at){
   return cptroff(c,frame,cint(c,c->u64,(uint64_t)slot*c->ptr->size,at),at);
 }
-#if AIR_EXPERIMENTAL_C23_HOME_VECTOR
 /* The authoritative stack retains binding lifetime and scope order, while
    the large-context index stores contiguous pointer-key/entry pairs.
    Compare uintptr_t keys (not relational comparisons on unrelated C
@@ -407,9 +400,7 @@ static void chome_restore(CL *c,CHome *outer,size_t outer_count){
   }
   c->homes=outer;c->home_count=outer_count;
 }
-#endif
 static CHome *cfind_home(CL *c,const Var *v){
-#if AIR_EXPERIMENTAL_C23_HOME_VECTOR
   if(!c->home_entries&&c->home_count>=C_HOME_VECTOR_THRESHOLD)
     chome_activate(c);
   if(c->home_entries){
@@ -419,7 +410,6 @@ static CHome *cfind_home(CL *c,const Var *v){
       return c->home_entries[at].home;
     return NULL;
   }
-#endif
   for(CHome *h=c->homes;h;h=h->next)if(h->var==v)return h;
   return NULL;
 }
@@ -463,9 +453,7 @@ static void chome_dispose(CL *c){
 }
 static void cbind_at(CL *c,Var *v,CV ptr){
   CHome *h=chome_alloc(c);*h=(CHome){.var=v,.ptr=ptr,.next=c->homes};c->homes=h;
-#if AIR_EXPERIMENTAL_C23_HOME_VECTOR
   chome_append(c,h);
-#endif
 }
 static void cbind_value(CL *c,Var *v,CV value){
   cbind_at(c,v,0);c->homes->value_only=true;c->homes->value=value;
@@ -1669,9 +1657,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
       else{CV zero=r->kind==TY_FLOAT?cfloat(&c,r,0,v->loc):cint(&c,r,0,v->loc);cret(&c,zero,v->loc);}}
     cprune_unreachable(c.f);
     for(CLabel *l=c.labels;l;l=l->next)if(!l->defined)fe_error(v->loc,"undefined label %s",l->name);
-#if AIR_EXPERIMENTAL_C23_HOME_VECTOR
     free(c.home_entries);
-#endif
     chome_dispose(&c);
   }
   free(callbacks);

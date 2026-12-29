@@ -18,7 +18,7 @@
 #include "air/x64_region_split.h"
 #endif
 #include "cfg_slot_branches.inc"
-#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+#if !AIR_X64_WIN64
 #include "air/block_unroll.h"
 #endif
 
@@ -458,7 +458,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   }
   tgt.hazard_certs = f->cir_hazard_certs;
   tgt.nhazard_certs = f->ncir_hazard_certs;
-#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+#if !AIR_X64_WIN64
   AirFunction guarded={0};
   AirFunction *entry=f;
   if(ok && !simd && !AIR_X64_WIN64 && f->is_aot && f->enable_unroll &&
@@ -484,7 +484,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
 #if !AIR_X64_WIN64
   if(ok&&want_residency&&x64_trial_schedule(f,&a,&tgt,sched_mode,cross,out,relocs,tbaa_trace)) {
     air_release_allocation(&a);
-#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+#if !AIR_X64_WIN64
     if(f==&guarded){entry->x64_frame_base_disp=f->x64_frame_base_disp;
       entry->x64_clob_valid=f->x64_clob_valid;entry->x64_clob_gpr=f->x64_clob_gpr;entry->x64_clob_xmm=f->x64_clob_xmm;}
     free(guarded.v);free(guarded.block);
@@ -510,7 +510,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
           air_make_nop(&f->v[i]);
     if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, 1)) {
       air_release_allocation(&a);
-#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+#if !AIR_X64_WIN64
       if (f == &guarded) entry->x64_frame_base_disp = f->x64_frame_base_disp;
       free(guarded.v);
       free(guarded.block);
@@ -544,7 +544,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       free(base_layout.arg_loc);
       x64_layout_free_plans(&base_layout);
       air_release_allocation(&a);
-#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+#if !AIR_X64_WIN64
       if (f == &guarded) entry->x64_frame_base_disp = guarded.x64_frame_base_disp;
       free(guarded.v); free(guarded.block);
 #endif
@@ -559,7 +559,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       ok = air_compile_fail(error, "x86-64 code generation or relocation failed", 0);
     }
     air_release_allocation(&a);
-#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+#if !AIR_X64_WIN64
     if (ok && f == &guarded) {
       entry->x64_frame_base_disp = guarded.x64_frame_base_disp;
       entry->x64_clob_valid = guarded.x64_clob_valid;
@@ -584,7 +584,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   air_cross_dispose(&lowered);
 #endif
   air_release_allocation(&a);
-#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+#if !AIR_X64_WIN64
   if(ok && f==&guarded){
     entry->x64_frame_base_disp=guarded.x64_frame_base_disp;
     entry->x64_clob_valid=guarded.x64_clob_valid;

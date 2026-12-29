@@ -86,8 +86,7 @@ static inline bool air_cfg_prove_phi_outcomes(const AirFunction *f,const AirCfgP
     if (i && truth!=q) return false;
     truth=q;
   }
-  if (p->cyclic_graph && (!AIR_EXPERIMENTAL_LOOP_PHI_BRANCH ||
-                           !air_cfg_phi_loop_branch_safe(f,t,p,truth))) return false;
+  if (p->cyclic_graph && !air_cfg_phi_loop_branch_safe(f,t,p,truth)) return false;
   *out=(AirCfgPhiBranch){.operands=*p,.test=*t,.literal=key,.cc=cc,.truth=truth};
   return true;
 }
