@@ -19,3 +19,21 @@ After fixing the unrelated frame-XOR marker in the control compiler, isolated na
 ## Retire the separate private-byte slice lowering experiment
 
 The CMake-only private byte slice path predates the shared local provenance/SSA design; building it causes the normal block-provenance prepass to return immediately across all functions, not only switches that actually admit a slice, and gates other scoped home planning. The original 138,767 GCC semantic comparisons pass. Nevertheless, stock versus enabled changed 11/85 O2, 42/85 O3 and 58/85 O3-aggressive objects; O3 minimp3 gained 6.91% retired instructions and regressed 9.36% cycles in all seven paired runs, Lua +1.72% cycles, SQLite scan +1.80%, index +0.83%; the O3 stb result (-2.52% cycles, essentially unchanged retired instructions) is insufficient to justify disabling regular provenance for all functions. Remove the independent direct lowering and compile-only gate, keep generic arithmetic/memory lowering and the complete 138,767 semantic tests. A future useful byte extraction should be integrated into unified SSA rather than bypassing `lower()`.
+
+## Retire the separate indexed label-table dispatch selector
+
+At every tested tier this selector changed only two of 85 objects (Lua lvm
+and CPython ceval). A scaled indirect memory JMP did not improve dispatch on
+this compiler: Lua O3 took 5.10% more cycles and 3.73% more instructions;
+aggressive O3 took 3.77% more cycles and 3.88% more instructions.
+CPython 3.15.3 ceval's O3 text grew from 161482 to 166730 bytes despite
+260 scaled memory jumps. Rebuilt just ceval for each arm using exactly
+the existing CPython configured headers, and relinked copies of the
+same libpython archive and launcher. Dict and graph workload outputs
+matched the independently built original interpreter. Across seven
+rotated CPU12 triplets, dict regressed 4.75% cycles (A/A +0.09%; instructions
++1.76%) and graph regressed 18.16% (A/A +0.06%; instructions +3.26%); zero of
+seven wins on both. Retire the build switch, selector, and specialized
+matcher rather than duplicate address-mode planning. Keep the low-level
+encoder, graph allocation, label masking and every mutable-dispatch and
+side-effect test. Do not repurpose the retired selector bit or spill marker.

@@ -520,7 +520,7 @@ static int air_function_descriptor_valid(const AirFunction *f) {
       (!(f->x64_opt_flags & AIR_X64_OPT_ICACHE_ELF_ENTRY) || f->x64_cfi || f->x64_debug)) return 0;
   if ((f->x64_opt_flags & AIR_X64_OPT_ICACHE_COLD16) &&
       !(f->x64_opt_flags & AIR_X64_OPT_ICACHE_SELECTIVE16)) return 0;
-  if (f->x64_select & ~(AIR_X64_SELECT_LABEL_DISPATCH | AIR_X64_SELECT_GRAPH_LEAF_REMAT |
+  if (f->x64_select & ~(AIR_X64_SELECT_GRAPH_LEAF_REMAT |
                         AIR_X64_SELECT_LABEL_MASK | AIR_X64_SELECT_PAIR_KEEP_X |
                         AIR_X64_SELECT_PAIR_TILE))
     return 0;

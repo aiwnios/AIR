@@ -907,11 +907,9 @@ enum { X64_SCALED_ADDRESS = -6, X64_INDEX_ADDRESS = -7, X64_DISP_ADDRESS = -8, X
        /* Spilled value replaced by recomputation at each use. All other
           negative markers name a fused operand form in the emitter. */
        X64_REMAT = -12,
-       /* A zero-live terminal load consumed by the indirect-jump emitter.
-          Never alias the rematerialization marker, which skips normal emission. */
-       X64_DISPATCH_MEMORY = X64_REMAT - 1,
+       /* Former indexed-dispatch marker -13 stays reserved. */
        /* Terminal AIR_RET integer value computed directly into L->tmp0 (RAX). */
-       X64_RET_RAX = X64_DISPATCH_MEMORY - 1 };
+       X64_RET_RAX = X64_REMAT - 2 };
 
 typedef struct {
   unsigned base, index, shift, scale;
@@ -966,44 +964,6 @@ static int x64_displaced_address(const AirFunction *f, unsigned id,
   return 1;
 }
 
-#if defined(AIR_EXPERIMENTAL_X64_LABEL_DISPATCH) && AIR_EXPERIMENTAL_X64_LABEL_DISPATCH
-/* Static GNU label tables put zero-byte ELF label markers in the raw
- * fragment list. Those markers must remain block-entry barriers; they do
- * not clobber registers. For a terminal pointer fetch only, absorb its
- * adjacent SHL, ADD and ordinary pointer LOAD into a single indirect JMP
- * memory operand. There is no intervening instruction before this exit;
- * the only memory operation remains one width-eight read at that point. */
-static void x64_plan_label_dispatch(const AirFunction *f, AirAllocation *a) {
-  for (unsigned k = 0; k < f->nb; ++k) {
-    const AirBlock *b = &f->block[k];
-    if (b->exit != AIR_JMPI || b->end < b->start || b->end - b->start < 3 ||
-        b->result != b->end - 1) continue;
-    unsigned load = b->result, add = load - 1, shift = load - 2;
-    const AirValue *v = &f->v[load];
-    X64ScaledAddress d;
-    if (v->op != AIR_LOAD || v->aux != 8 || air_int_width(v->type) != 64 ||
-        v->a != add || a->last[load] != load + 2 ||
-        a->last[shift] != add + 1 || a->last[add] != load + 1 ||
-        !x64_scaled_address(f, add, &d) || d.shift != shift || d.scale != 3 ||
-        d.base < b->start || d.base >= shift || d.index < b->start ||
-        d.index >= shift || f->v[d.base].op == AIR_IMM ||
-        f->v[d.index].op == AIR_IMM) continue;
-    /* Inputs may not be formed on the far side of an addressable entry.
-     * Bound the check for large generated functions. */
-    unsigned first = d.base < d.index ? d.base : d.index;
-    if (shift - first > 96) continue;
-    unsigned j = first;
-    while (j < shift && f->v[j].op != AIR_RAW_ASM) ++j;
-    if (j != shift) continue;
-    a->spill[add] = X64_SCALED_ADDRESS;
-    a->spill[load] = X64_DISPATCH_MEMORY;
-    a->last[load] = a->last[add] = a->last[shift] = 0;
-    air_mark_use(a, d.base, load + 2);
-    air_mark_use(a, d.index, load + 2);
-  }
-}
-
-#endif
 
 #include "sort.h"
 static inline int x64_addr_plan_less(X64AddrPlan a, X64AddrPlan b) {
@@ -3099,17 +3059,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     }
   }
 
-#if defined(AIR_EXPERIMENTAL_X64_LABEL_DISPATCH) && AIR_EXPERIMENTAL_X64_LABEL_DISPATCH
-  if ((f->x64_select & AIR_X64_SELECT_LABEL_DISPATCH) &&
-      !AIR_X64_WIN64 && !classic && !L->abi.explicit_profile && !f->npins && !f->has_setjmp &&
-      !f->x64_gnu_setjmp && !f->x64_debug && !f->x64_cfi &&
-      x64g_label_shape(f, L, 0))
-    x64_plan_label_dispatch(f, a);
-  else
-#endif
-    {
-      x64_plan_address_modes(f, a, L);
-    }
+  x64_plan_address_modes(f, a, L);
   x64_plan_masked_branches(f, a, L, classic, block_entry_labels);
 
   if (holes && !x64_holes_build(f, a, holes, nassigned))
@@ -10251,19 +10201,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       if (!x64_emit_switch(s, f, b, a, L, sw_next, NULL)) return 0;
       if(icache.switch_end)icache.switch_end[k]=s->len;
     } else if (b->exit == AIR_JMPI) {
-#if defined(AIR_EXPERIMENTAL_X64_LABEL_DISPATCH) && AIR_EXPERIMENTAL_X64_LABEL_DISPATCH
-      if (a->spill[b->result] == X64_DISPATCH_MEMORY) {
-        X64ScaledAddress d;
-        if (!x64_scaled_address(f, f->v[b->result].a, &d)) return 0;
-        unsigned base = x64_read_gpr(s, f, a, L, d.base, L->tmp1);
-        unsigned idx = x64_read_gpr(s, f, a, L, d.index, L->tmp2);
-        x64_jmp_scaled(s, base, idx, d.scale);
-      } else
-#endif
-      {
-        unsigned tgt = x64_read_gpr(s, f, a, L, b->result, L->tmp0);
-        x64_jmp_reg(s, tgt);
-      }
+      unsigned tgt = x64_read_gpr(s, f, a, L, b->result, L->tmp0);
+      x64_jmp_reg(s, tgt);
     } else if (b->exit == AIR_TRAP) {
       x64_ud2(s);
     }

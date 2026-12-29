@@ -5,9 +5,7 @@ import subprocess as sp
 import sys
 import tempfile
 
-cc, *switches = sys.argv[1:]
-built = sum(int(value) << (i + 2) for i, value in enumerate(switches))
-names = ("label-dispatch",)
+cc = sys.argv[1]
 source = """extern int yes(void), no(void);
 int probe(unsigned char *p) { if (*p == 111) return yes(); return no(); }
 __attribute__((ms_abi)) int ms_probe(int i) { return i + 1; }
@@ -20,36 +18,28 @@ with tempfile.TemporaryDirectory() as td:
         sp.run([cc, *flags, "--air-opt-stats", "-S", str(c), "-o", str(asm)], check=True)
         masks = dict(re.findall(r"# AIR x64 selectors (\w+): requested=0x([0-9a-f]+)", asm.read_text()))
         return masks
-    def policy(flags, expected, graph=False, label_mask=False):
+    def policy(flags, graph=False, label_mask=False):
         masks = selected(flags)
-        wanted = (expected & built) | (8 if graph else 0) | (16 if label_mask else 0)
+        wanted = (8 if graph else 0) | (16 if label_mask else 0)
         assert int(masks["probe"], 16) == wanted, (flags, masks, wanted)
         assert masks["ms_probe"] == "0", (flags, masks)
     for level in ("-O0", "-O1", "-O2"):
-        policy([level], 0)
-    policy(["-O3"], 4, graph=True, label_mask=True)
-    policy(["-O3", "--no-air-remat"], 4, label_mask=True)
-    policy(["--no-air-x64-graph-leaf-remat", "-O3"], 4, label_mask=True)
-    policy(["-O3", "--no-air-x64-graph-leaf-remat", "--air-x64-graph-leaf-remat"], 4, graph=True, label_mask=True)
-    policy(["-O2", "--air-x64-graph-leaf-remat"], 0)
-    policy(["-O3", "--no-air-graph-regalloc"], 4, label_mask=True)
-    policy(["-O3", "-g"], 4)
+        policy([level])
+    policy(["-O3"], graph=True, label_mask=True)
+    policy(["-O3", "--no-air-remat"], label_mask=True)
+    policy(["--no-air-x64-graph-leaf-remat", "-O3"], label_mask=True)
+    policy(["-O3", "--no-air-x64-graph-leaf-remat", "--air-x64-graph-leaf-remat"], graph=True, label_mask=True)
+    policy(["-O2", "--air-x64-graph-leaf-remat"])
+    policy(["-O3", "--no-air-graph-regalloc"], label_mask=True)
+    policy(["-O3", "-g"])
     # AIR's scheduler is independent of the C optimization tier.
-    policy(["-O3", "--air-schedule=fast"], 4, graph=True, label_mask=True)
-    policy(["-O2", "--air-schedule=egraph"], 0)
-    policy(["-O3", "--air-schedule=fast", "--no-air-x64-label-dispatch"], 0, graph=True, label_mask=True)
-    for i, name in enumerate(names):
-        bit = 1 << (i + 2)
-        on, off = "--air-x64-"+name, "--no-air-x64-"+name
-        policy([off, "-O3"], 4 ^ bit, graph=True, label_mask=True)
-        policy(["-O2", on], bit)
-        policy(["-O3", off, on], 4, graph=True, label_mask=True)
-        policy(["-O2", on, off], 0)
-    policy(["-O2", "--air-x64-label-mask"], 0)
-    policy(["--no-air-x64-label-mask", "-O3"], 4, graph=True)
-    policy(["--no-air-x64-label-mask", "-O3", "--air-x64-label-mask"], 4, graph=True, label_mask=True)
-    policy(["-O3", "--no-air-x64-label-mask", "--no-air-x64-graph-leaf-remat"], 4)
-    policy(["-O3", "-fasynchronous-unwind-tables"], 4)
+    policy(["-O3", "--air-schedule=fast"], graph=True, label_mask=True)
+    policy(["-O2", "--air-schedule=egraph"])
+    policy(["-O2", "--air-x64-label-mask"])
+    policy(["--no-air-x64-label-mask", "-O3"], graph=True)
+    policy(["--no-air-x64-label-mask", "-O3", "--air-x64-label-mask"], graph=True, label_mask=True)
+    policy(["-O3", "--no-air-x64-label-mask", "--no-air-x64-graph-leaf-remat"])
+    policy(["-O3", "-fasynchronous-unwind-tables"])
 
 
     # Typed pair controls retain existing selector spelling, tier and last-one-wins.

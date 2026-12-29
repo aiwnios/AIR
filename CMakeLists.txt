@@ -39,10 +39,6 @@ option(AIR_EXPERIMENTAL_LOOP_TEST "Fold a loop-header test proven by every incom
 target_compile_definitions(air_headers INTERFACE
   AIR_EXPERIMENTAL_LOOP_PHI_BRANCH=$<BOOL:${AIR_EXPERIMENTAL_LOOP_PHI_BRANCH}>
   AIR_EXPERIMENTAL_LOOP_TEST=$<BOOL:${AIR_EXPERIMENTAL_LOOP_TEST}>)
-option(AIR_EXPERIMENTAL_X64_LABEL_DISPATCH "Experiment: use a scaled memory jump for SysV label-table dispatch" OFF)
-if(AIR_EXPERIMENTAL_X64_LABEL_DISPATCH)
-  target_compile_definitions(air_headers INTERFACE AIR_EXPERIMENTAL_X64_LABEL_DISPATCH=1)
-endif()
 add_library(AIR::headers ALIAS air_headers)
 
 # Freestanding memory primitives: musl scalar baseline, musl x86-64 asm and
@@ -1146,8 +1142,7 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_x64_icache_entry COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_icache_entry.py" "$<TARGET_FILE:aircc>")
       add_test(NAME air_c23_x64_label_dispatch COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/test_x64_label_dispatch.py" --cc "$<TARGET_FILE:aircc>"
-        --enabled $<BOOL:${AIR_EXPERIMENTAL_X64_LABEL_DISPATCH}>)
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/test_x64_label_dispatch.py" --cc "$<TARGET_FILE:aircc>")
       add_test(NAME air_c23_computed_goto_passes COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/computed_goto_passes.py" "$<TARGET_FILE:aircc>")
       add_test(NAME air_c23_large_dispatch_leaves COMMAND "${Python3_EXECUTABLE}" -B
@@ -1175,8 +1170,7 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_x64_label_mask COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_label_mask.py" "$<TARGET_FILE:aircc>")
       add_test(NAME air_c23_x64_selector_tiers COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_selector_tiers.py" "$<TARGET_FILE:aircc>"
-        "$<BOOL:${AIR_EXPERIMENTAL_X64_LABEL_DISPATCH}>")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_selector_tiers.py" "$<TARGET_FILE:aircc>")
     endif()
     set_tests_properties(air_c23_x64_label_calls PROPERTIES TIMEOUT 60)
     add_test(NAME air_c23_block_provenance COMMAND "${Python3_EXECUTABLE}"

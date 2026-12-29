@@ -9,15 +9,11 @@
 
 /* Native producer policy, not a scheduler/JIT tier or an ISA capability.
  * A zero-initialized AirFunction never selects these optional matchers.
- * CMake may compile out any matcher; header-only consumers leave them off
- * unless they define the macros themselves. */
-#ifndef AIR_EXPERIMENTAL_X64_LABEL_DISPATCH
-#define AIR_EXPERIMENTAL_X64_LABEL_DISPATCH 0
-#endif
+ * Header-only consumers leave these optional matchers off by default. */
 enum {
   /* Bit 0 belonged to the retired frame-XOR experiment; do not reuse it. */
   /* Bit 1 belonged to the retired narrow equality-load experiment. */
-  AIR_X64_SELECT_LABEL_DISPATCH = 4u,
+  /* Bit 2 belonged to the retired indexed label-table dispatch experiment. */
   /* C O3 AOT policy, independent of the scheduling tier. Requires REMAT. */
   AIR_X64_SELECT_GRAPH_LEAF_REMAT = 8u,
   AIR_X64_SELECT_LABEL_MASK = 16u,

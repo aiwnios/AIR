@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""A real aircc dispatch table should use the x64 scaled load; never relax the read."""
+"""GNU label dispatch must preserve mutable tables, index effects and barriers."""
 import argparse
 import os
 from pathlib import Path
-import re
 import subprocess as sp
 import tempfile
 
 opts = argparse.ArgumentParser()
 opts.add_argument('--cc', required=True)
-opts.add_argument('--enabled', type=int, choices=(0, 1), required=True)
 opts.add_argument('--baseline')  # extra differential evidence, not required by CTest
 a = opts.parse_args()
 source = r'''
@@ -73,8 +71,6 @@ int main(void) {
 '''
 def run(*args, **kw):
     return sp.run(args, check=True, stdout=sp.PIPE, stderr=sp.PIPE, **kw).stdout
-# Require an indirect jump loading its target directly with pointer scale.
-fold = re.compile(r'\bjmp[q]?\s+\*\([^),]+,[^),]+,8\)')
 with tempfile.TemporaryDirectory() as td:
     t=Path(td); src=t/'program.c'; src.write_text(source)
     drv=t/'driver.c'; drv.write_text(driver)
@@ -82,17 +78,13 @@ with tempfile.TemporaryDirectory() as td:
         obj=t/(name+'.o'); exe=t/(name+'.exe')
         defs=[] if name=='plain' else ['-D'+name]; flags={'DEBUG':['-g'],'UNWIND':['-fasynchronous-unwind-tables']}.get(name,[])
         build=['-std=gnu11','-O2',*defs,*flags,'-c',src]
-        run(a.cc,'--air-x64-label-dispatch',*build,'-o',obj)
-        asm=run('objdump','-d','--no-show-raw-insn','--disassemble=run',obj).decode()
-        shape=bool(fold.search(asm))
-        assert shape==(bool(a.enabled) and name=='plain'),(name,asm)
+        run(a.cc,*build,'-o',obj)
         run(os.environ.get('HOST_CC','cc'),'-O2','-no-pie',*defs,drv,obj,'-o',exe)
         out=run(exe).decode().strip(); assert out=='4096 dispatch results and index effects OK'
         if a.baseline:
             old=t/(name+'-old.o'); run(a.baseline,*build,'-o',old)
-            if a.enabled and name=='plain': assert not fold.search(run('objdump','-d','--no-show-raw-insn','--disassemble=run',old).decode())
-            else: assert old.read_bytes()==obj.read_bytes(),name
-        print(name, out, 'indexed memory jump:', shape)
+            assert old.read_bytes()==obj.read_bytes(),name
+        print(name, out)
     src.write_text('void invalid(void){ static void *tab[] = { &&not_declared }; goto *tab[0]; }')
     bad=sp.run([a.cc,'-std=gnu11','-O2','-c',src,'-o',t/'invalid.o'],capture_output=True)
     assert bad.returncode and not (t/'invalid.o').exists(),'undeclared target accepted'
