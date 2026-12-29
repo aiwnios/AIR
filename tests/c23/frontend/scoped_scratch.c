@@ -9,15 +9,16 @@
 #define CHECK(x) do { if(!(x)){fprintf(stderr,"%d: %s\n",__LINE__,#x);exit(1);} } while(0)
 typedef struct {
   unsigned block,entry_writer;
+  CirId scalar_writer;
   uint8_t private_bytes;
-  bool exported,virtual_local,fixed_frame;
+  bool exported,virtual_local,fixed_frame,sroa_copy_out;
   CirType type;
 } Value;
 typedef struct {
   const CirFn *src;
   Value *values;
   struct {uint32_t x64_opt_flags;} f;
-  unsigned promoted_locals,inner_promoted,dispatch_promoted,dispatch_scoped;
+  unsigned promoted_locals,inner_promoted,dispatch_promoted,dispatch_scoped,sroa_immutable;
   bool dispatch_homes,block_provenance,indirect_mem2reg,indirect_ssa,inner_mem2reg;
   uint8_t *inline_local;
 } Fn;
@@ -138,7 +139,36 @@ static void verified_case(unsigned failure,bool certified){
   CHECK(v[1].virtual_local==want&&v[1].fixed_frame==!want&&v[1].exported==!want);
   CHECK(attempts==certified&&!live);
 }
+/* Exercise the new immutable SROA version using the same wrapped scratch
+ * allocator: no publishing before the must-def proof or on allocation failure. */
+static void immutable_case(unsigned failure,bool twice,bool bypass){
+  Value v[7]={0};
+  v[1]=(Value){.block=1,.private_bytes=4,.exported=true,.sroa_copy_out=true};
+  v[2]=(Value){.block=2,.type=word};v[3]=(Value){.block=1,.type=word};
+  CirInst a[]={bypass?(CirInst){.op=CIR_BRANCH,.a=3,.yes=2,.no=3}:
+                       (CirInst){.op=CIR_JUMP,.yes=2}};
+  CirInst b[]={{.op=CIR_CONST,.id=2,.type=word},
+               {.op=CIR_STORE,.a=1,.b=2,.type=word},
+               {.op=CIR_STORE,.a=1,.b=2,.type=word},
+               {.op=CIR_JUMP,.yes=3}};
+  if(!twice)b[2]=b[3];
+  CirInst c[]={{.op=CIR_LOAD,.id=4,.a=1,.type=word},{.op=CIR_RETURN}};
+  CirBlock blocks[]={{a,1,1},{b,twice?4:3,4},{c,2,2}};
+  CirFn fn={.blocks=blocks,.len=3,.next_id=7};
+  Fn s={.src=&fn,.values=v};
+  reset(failure);plan_scoped_mem2reg(&s,false,NULL);
+  bool immutable=!failure&&!twice&&!bypass;
+  bool mutable=!failure&&twice&&!bypass;
+  CHECK(s.sroa_immutable==immutable&&s.promoted_locals==mutable);
+  CHECK(v[1].scalar_writer==(immutable?2:0));
+  CHECK(v[1].virtual_local==mutable);
+  CHECK(v[1].exported==(!immutable&&!mutable));
+  CHECK(v[2].exported==immutable);
+  CHECK(attempts==1&&!live);
+}
 int main(void){
+  immutable_case(0,false,false);immutable_case(1,false,false);
+  immutable_case(0,true,false);immutable_case(0,false,true);
   verified_case(0,true);verified_case(1,true);verified_case(0,false);
   const unsigned counts[]={0,1,63,64,65,127,128,129,2047,2048,2049};
   for(unsigned i=0;i<sizeof counts/sizeof *counts;i++)entry_case(counts[i],0,0,true);
