@@ -5161,8 +5161,74 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
     }
     const AirFeatures *sroa=options->features_valid&&options->target==CIR_TARGET_X86_64&&!m->lto
       ? &options->features : NULL;
-    changed|=cir_inline_module(m,touched,options->large_dispatch_leaves,
-      options->schedule!=CIR_SCHEDULE_FAST&&air_features_test(sroa,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES));
+    if(m->inline_small)
+      changed|=cir_inline_module(m,touched,options->large_dispatch_leaves,
+        options->schedule!=CIR_SCHEDULE_FAST&&air_features_test(sroa,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES));
+    /* Inlining helper calls like f(&p) can eliminate the only address-taken use
+     * of a caller local, leaving pure full-width direct loads/stores. Clear
+     * stale AST CIR_LOCAL_ADDR_TAKEN flags so mem2reg and store forwarding see it. */
+    for(size_t fi=0;fi<m->len;fi++){
+      CirFn *fn=m->fns[fi];
+      if(!fn||!fn->len||!fn->next_id||fn->next_id>65536)continue;
+      bool any_taken=false,has_frame_addr=false;
+      for(size_t b=0;b<fn->len;b++){
+        const CirBlock *bb=&fn->blocks[b];
+        for(size_t k=0;k<bb->len;k++){
+          const CirInst *i=&bb->inst[k];
+          if(i->op==CIR_FRAME_ADDRESS){has_frame_addr=true;break;}
+          if(i->op==CIR_LOCAL&&(i->subop&CIR_LOCAL_ADDR_TAKEN)&&
+             (i->imm==1||i->imm==2||i->imm==4||i->imm==8))
+            any_taken=true;
+        }
+        if(has_frame_addr)break;
+      }
+      if(!any_taken||has_frame_addr)continue;
+      size_t n=(size_t)fn->next_id+1u;
+      uint8_t *lsize=calloc(n,1);
+      if(!lsize)continue;
+      for(size_t b=0;b<fn->len;b++){
+        const CirBlock *bb=&fn->blocks[b];
+        for(size_t k=0;k<bb->len;k++){
+          const CirInst *i=&bb->inst[k];
+          if(i->op==CIR_LOCAL&&i->id&&i->id<n&&(i->subop&CIR_LOCAL_ADDR_TAKEN)&&
+             (i->imm==1||i->imm==2||i->imm==4||i->imm==8))
+            lsize[i->id]=(uint8_t)i->imm;
+        }
+      }
+      for(size_t b=0;b<fn->len;b++){
+        const CirBlock *bb=&fn->blocks[b];
+        for(size_t k=0;k<bb->len;k++){
+          const CirInst *i=&bb->inst[k];
+          if(i->a&&i->a<n&&lsize[i->a]){
+            if((i->op!=CIR_LOAD&&i->op!=CIR_STORE)||
+               (i->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK))||
+               i->type.size!=lsize[i->a])
+              lsize[i->a]=0;
+          }
+          if(i->b&&i->b<n)lsize[i->b]=0;
+          if(i->op==CIR_SELECT&&i->yes&&i->yes<n)lsize[i->yes]=0;
+          for(size_t a=0;a<cir_nargs(i);a++){
+            CirId arg=cir_arg(i,a);
+            if(arg&&arg<n)lsize[arg]=0;
+          }
+          const CirAsm *ca=cir_assembly(i);
+          if(ca)for(size_t a=0;a<ca->nops;a++){
+            if(ca->ops[a].address&&ca->ops[a].address<n)lsize[ca->ops[a].address]=0;
+            if(ca->ops[a].value&&ca->ops[a].value<n)lsize[ca->ops[a].value]=0;
+          }
+        }
+      }
+      for(size_t b=0;b<fn->len;b++){
+        CirBlock *bb=&fn->blocks[b];
+        for(size_t k=0;k<bb->len;k++){
+          CirInst *i=&bb->inst[k];
+          if(i->op==CIR_LOCAL&&i->id&&i->id<n&&lsize[i->id]){
+            i->subop=(uint8_t)((i->subop&~CIR_LOCAL_ADDR_TAKEN)|CIR_LOCAL_NO_ESCAPE);
+          }
+        }
+      }
+      free(lsize);
+    }
     changed|=cir_sroa_module(m,touched,
       air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_COPY_OUT),
       air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_SNAPSHOT),
