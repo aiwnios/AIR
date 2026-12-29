@@ -1696,7 +1696,6 @@ static inline unsigned air_remove_unreachable_blocks(AirFunction *f, AirAllocati
   return air_remove_unreachable_blocks_policy(f,alloc,64);
 }
 
-#include "edge_placement.h"
 #include "frame_reload.h"
 #include "closed_elf_labels.h"
 #include "local_combine.h"
@@ -3156,9 +3155,6 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
   unsigned *exit_var = source + prefix;
   for (unsigned j = 0; j < f->nvars; ++j) last_set[j] = UINT32_MAX;
 
-#if defined(AIR_ENABLE_EDGE_PLACEMENT) && AIR_ENABLE_EDGE_PLACEMENT
-  air_place_edge_values(f);
-#endif
   /* Track AirVars initialized in entry block before any read whose every
      write in the function guarantees narrow zero- or sign-extension.
      Store the exact 6-bit KnownBits zext/sext projection (512B vs 12KB)

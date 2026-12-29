@@ -200,11 +200,6 @@ reload reuse only for unexposed local frames. Extending live ranges in hot
 loops can add spills. Inline assembly, pinned registers, bounds-check slow
 paths, and Wasm linear memory are outside this optimization.
 
-**Experimental edge placement:** Configure CMake with
-`-DAIR_EXPERIMENTAL_EDGE_PLACEMENT=ON` (Bazel:
-`--copt=-DAIR_ENABLE_EDGE_PLACEMENT=1`). The pass moves a closed, nontrapping
-integer expression and its private slot assignment below a branch when only
-the single-entry fallthrough needs it. Kept off by default: it removes
-unnecessary instructions on a synthetic fork but has not demonstrated a whole
-workload runtime win. Ordinary elimination of unread private slot writes does
-not require the experiment.
+Ordinary elimination of unread private-slot writes remains independent of
+expression placement. See the [build-time selector audit](build-time-selector-audit.md)
+for the retired one-arm placement experiment.

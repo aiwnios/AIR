@@ -12,7 +12,7 @@
 #define V(opcode,x,y,imm_) {.op=AIR_##opcode,.type=AIR_U64,.a=x,.b=y,.imm=imm_}
 #define B(s,e,t,r,j) {.start=s,.end=e,.exit=AIR_##t,.result=r,.target=j}
 
-static void check(unsigned mode) {
+static void branch_result(void) {
   /* true returns x without needing (x*7)^19, false consumes the slot. */
   AirValue v[]={V(ARG,0,0,0),V(IMM,0,0,7),V(MUL,0,1,0),
                 V(IMM,0,0,19),V(XOR,2,3,0),V(VSET,4,0,0),
@@ -25,27 +25,7 @@ static void check(unsigned mode) {
   uint8_t abi[2]={0};
   AirFunction f={.v=v,.nv=N(v),.block=b,.nb=N(b),.nvars=2,.vars=slots,
                  .argc=N(abi),.param_f64=abi};
-  if (mode==1) v[2].op=AIR_UDIV;             /* trap must remain before the fork */
-  if (mode==2) v[10]= (AirValue)V(VGET,0,0,0); /* both arms read the value */
-  if (mode==3) b[3]=(AirBlock)B(11,12,JMP,0,1); /* other entry to demand arm */
-  if (mode==4) v[6]=(AirValue)V(VGET,0,0,0); /* condition reads just-written slot */
-  if (mode==5) v[8].a=4;                      /* condition shares a producer */
-  if (mode==6) {v[11]=(AirValue)V(LADDR,0,0,0);v[11].aux=1;}
-  if (mode==7) {b[2].exit=AIR_JMP;b[2].target=3;v[11]=(AirValue)V(VGET,0,0,0);}
-  if (mode==8) {b[2].exit=AIR_JMP;b[2].target=3;} /* skip chain, returns */
-  if (mode==9) {b[2].exit=AIR_JMP;b[2].target=2;} /* unknown cyclic use */
-  if (mode==10) {v[2]=(AirValue)V(LOAD,0,0,0);v[2].aux=8;} /* trapping read */
-  if (mode==11) {b[0].result=4;} /* branch consumes a value inside the closed expression */
-  if (mode==12) {v[2].op=AIR_UMOD;}
   assert(air_valid(&f));
-  air_place_edge_values(&f);
-  assert(air_valid(&f));
-  assert(b[0].end==((mode==0||mode==8)?3:9));
-  if (mode==0||mode==8) {
-    assert(v[2].op==AIR_ICMP && v[2].a==0 && v[2].b==1 && b[0].result==2);
-    assert(v[8].op==AIR_VSET && v[8].a==7 && b[1].start==3);
-  }
-  if (mode) return;
   for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_WASM32;t++) {
     AirMachineCode code={0};
     assert(air_compile_copy(t,&f,&code));
@@ -89,7 +69,7 @@ static void unread_writes(void) {
   free(a.last);free(a.reg);free(a.spill);
 }
 int main(void) {
-  for(unsigned i=0;i<13;i++) check(i);
+  branch_result();
   unread_writes();
-  puts("guarded one-arm placement and private-slot checks passed");
+  puts("branch result and private-slot checks passed");
 }

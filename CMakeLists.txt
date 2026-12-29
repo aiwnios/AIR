@@ -38,10 +38,6 @@ option(AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM "Fold single-use narrow memory equalit
 if(AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM)
   target_compile_definitions(air_headers INTERFACE AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM=1)
 endif()
-option(AIR_EXPERIMENTAL_EDGE_PLACEMENT "Sink pure expressions into their sole demanding edge" OFF)
-if(AIR_EXPERIMENTAL_EDGE_PLACEMENT)
-  target_compile_definitions(air_headers INTERFACE AIR_ENABLE_EDGE_PLACEMENT=1)
-endif()
 option(AIR_EXPERIMENTAL_LOOP_PHI_BRANCH "Fold proven natural-loop PHI comparisons" ON)
 option(AIR_EXPERIMENTAL_LOOP_TEST "Fold a loop-header test proven by every incoming edge" ON)
 target_compile_definitions(air_headers INTERFACE
