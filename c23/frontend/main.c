@@ -210,6 +210,7 @@ int main(int argc,char **argv) {
   bool icache_tuning=false;
   int air_icache_layout=0; /* Final unset/on/off selection. */
   int x64_scalar_fp_mem=-1;
+  bool x64_zext32=true;
   bool x64_void_return=true,x64_narrow_store_load=true,x64_bucket_layout=false;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   int air_cfg_cleanup=-1; /* Tier default; explicit on/off overrides the final -O. */
@@ -1217,6 +1218,10 @@ int main(int argc,char **argv) {
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_ICACHE_TUNING,
       native_cross_x64&&icache_tuning);
     cir_options.x64_void_return=aggressive&&native_cross_x64&&!explicit_mabi&&x64_void_return;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_X64_ZEXT32,
+      x64_zext32&&native_cross_x64&&opt_tier==3&&cir_options.schedule!=CIR_SCHEDULE_FAST&&
+      !explicit_mabi&&!debug&&!cir_options.async_unwind&&
+      !cir_options.pgo_gen_path&&!cir_options.pgo_use_path);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_X64_SCALAR_FP_MEM,
       x64_scalar_fp_mem!=0&&native_cross_x64&&
       opt_tier==3&&cir_options.global_regalloc&&

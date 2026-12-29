@@ -51,6 +51,7 @@ typedef enum {
    * frame/scratch allocation on a shared or serialized function. */
   AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN = 41,
   AIR_OPT_FEATURE_X64_PAIR_RETURN = 42, /* Allow folding a dedicated SysV result home. */
+  AIR_OPT_FEATURE_X64_ZEXT32,
   AIR_OPT_FEATURE_COUNT
 } AirOptFeatureId;
 enum { AIR_OPT_FEATURE_WORDS = (AIR_OPT_FEATURE_COUNT + 63) / 64 };

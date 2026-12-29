@@ -85,6 +85,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("loop-forward", loop_forward, false) \
   X("x64-void-return", x64_void_return, false) \
   X("x64-scalar-fp-mem", x64_scalar_fp_mem, 0) \
+  X("x64-zext32", x64_zext32, false) \
   X("x64-narrow-store-load", x64_narrow_store_load, false) \
   X("x64-bucket-layout", x64_bucket_layout, false) \
   X("sched-hazard-cert", sched_hazard_cert, false) \

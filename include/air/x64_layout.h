@@ -5965,6 +5965,19 @@ static inline int x64_has_seg_move_at(const AirFunction *f,
   return a->nmoves && pos < f->nv && a->move_off[pos] != a->move_off[pos + 1];
 }
 
+/* A dword destination also clears the upper half. Require an adjacent
+ * sole consumer in the same home: last[] alone cannot exclude an earlier
+ * full-width use. Keep the allocator's definitions and reads intact. */
+static inline int x64_adjacent_zext32(const AirFunction *f, const AirAllocation *a,
+                                      const AirBlock *b, unsigned i) {
+  if (i + 1 >= b->end || a->last[i] != i + 2 || a->reg[i] < 0 ||
+      a->reg[i] != a->reg[i + 1] || !a->last[i + 1]) return 0;
+  const AirValue *z = f->v + i + 1;
+  return z->op == AIR_ZEXT && z->a == i && z->aux == 4 &&
+         air_int_width(z->type) == 64 && air_int_width(f->v[i].type) == 64 &&
+         !x64_has_seg_move_at(f, a, i + 1);
+}
+
 static inline int x64_is_zero_emit_node(const AirFunction *f,
                                         const AirAllocation *a, unsigned u) {
   if (!a->last[u]) return 1;
@@ -6533,6 +6546,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
                              X64Layout *L, AirOffsets *off, X64Stream *s,
                              int keep_value_offsets) {
   if (!x64_edge_verify_native(f, a, L)) return 0;
+  int combine_zext32 = !AIR_X64_WIN64 && f->is_aot && !keep_value_offsets &&
+      air_function_feature_enabled(f, AIR_OPT_FEATURE_X64_ZEXT32) &&
+      !f->nasms && !f->npins && !f->has_setjmp && !f->x64_gnu_setjmp &&
+      !f->x64_debug && !f->x64_cfi && !L->abi.explicit_profile;
   /* Resolve the feature request once at generation entry, not during
    * individual paired emissions. Keep the expensive register proof lazy. */
   int pair_keep_x = (!AIR_X64_WIN64 && f->is_aot &&
@@ -6857,7 +6874,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
      * Track the emitted offset, not IR adjacency: dead address nodes emit
      * nothing, but any intervening instruction invalidates the scratch. */
     unsigned base_end = UINT_MAX, vec_mem_at = UINT_MAX, vec_base = 0;
-    unsigned scalar_mem_at = UINT_MAX;
+    unsigned scalar_mem_at = UINT_MAX, zext32_at = UINT_MAX;
     X64MemOpnd scalar_mem = {0};
     uint64_t base_literal = 0;
     X64StoreLiteral store_literal = {.end=UINT_MAX};
@@ -7283,7 +7300,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       case AIR_ZEXT: {
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
         unsigned src = x64_read_gpr(s, f, a, L, v->a, dst);
-        if ((v->aux == 4 && x64_mul_feeds_zext32(f, a, b, v->a, i)) ||
+        if (i == zext32_at || (v->aux == 4 && x64_mul_feeds_zext32(f, a, b, v->a, i)) ||
             x64_val_already_zext(f, v->a, v->aux))
           x64_mov(s, dst, src);
         else
@@ -7349,6 +7366,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           }
         }
         int wide = v->op != AIR_MUL || !x64_mul_feeds_zext32(f, a, b, i, a->last[i] - 1);
+        /* ADD/SUB and bitwise operations commute with low-word truncation.
+         * Decide only after memory and planned address forms have declined.
+         * Never publish dword flags as a test of the original qword. */
+        if (combine_zext32 && v->op != AIR_MUL && x64_adjacent_zext32(f, a, b, i)) {
+          wide = 0;
+          zext32_at = i + 1;
+        }
         int commutes = v->op != AIR_SUB;
         unsigned op_lhs = v->a, op_rhs = v->b;
         if (commutes && f->v[op_lhs].op == AIR_IMM && f->v[op_rhs].op != AIR_IMM) {
@@ -7384,17 +7408,17 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           } else if (v->op == AIR_ADD &&
                      air_x64_target_x64_add_imm_lea(f->v[op_rhs].imm) &&
                      x64_lea_available() && x64_cost_lea_displacement(dst, lhs)) {
-            x64_lea_disp(s, dst, lhs, imm);
+            x64_lea_disp_width(s, dst, lhs, imm, wide);
           } else if (v->op == AIR_SUB &&
                      air_x64_target_x64_sub_imm_lea(f->v[op_rhs].imm) &&
                      x64_lea_available() && x64_cost_lea_displacement(dst, lhs)) {
-            x64_lea_disp(s, dst, lhs, -imm);
+            x64_lea_disp_width(s, dst, lhs, -imm, wide);
           } else {
             x64_mov(s, dst, lhs);
             unsigned ext = v->op == AIR_ADD ? 0u : v->op == AIR_OR ? 1u
                          : v->op == AIR_AND ? 4u : v->op == AIR_SUB ? 5u : 6u;
-            x64_alu_imm32(s, ext, dst, imm);
-            zf_val = (int)i;
+            x64_alu_imm_width(s, ext, dst, imm, wide);
+            if (wide) zf_val = (int)i;
           }
         } else {
           unsigned lhs_scratch = dst;
@@ -7408,7 +7432,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (v->op == AIR_ADD &&
               air_x64_target_x64_add_reg_lea(air_int_width(v->type)) &&
               x64_lea_available() && x64_cost_lea_sum(dst, lhs, rhs)) {
-            x64_lea_sum(s, dst, lhs, rhs);
+            x64_lea_sum_width(s, dst, lhs, rhs, wide);
           } else if (dst == rhs && dst != lhs) {
             if (commutes) {
               x64_rr_width(s, op, dst, lhs, wide);
@@ -7416,8 +7440,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             } else {
               x64_mov(s, L->tmp1, rhs);
               x64_mov(s, dst, lhs);
-              x64_rr(s, op, dst, L->tmp1);
-              if (v->op != AIR_MUL) zf_val = (int)i;
+              x64_rr_width(s, op, dst, L->tmp1, wide);
+              if (wide) zf_val = (int)i;
             }
           } else {
             x64_mov(s, dst, lhs);
@@ -7466,7 +7490,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         if (f->v[v->b].op == AIR_IMM) {
           unsigned lhs = x64_read_gpr(s, f, a, L, v->a, dst);
           x64_mov(s, dst, lhs);
-          x64_shift_imm(s, ext, dst, (uint8_t)(f->v[v->b].imm & 63u));
+          /* A narrower shift masks its count modulo 32. Right shifts
+           * can also bring high bits into the low word. */
+          unsigned count = (unsigned)f->v[v->b].imm & 63u;
+          int narrow = combine_zext32 && v->op == AIR_SHL && count && count < 32 &&
+                       x64_adjacent_zext32(f, a, b, i);
+          if (narrow) zext32_at = i + 1;
+          x64_shift_imm_width(s, ext, dst, (uint8_t)count, !narrow);
         } else {
           unsigned work = (dst == 1 /* rcx */) ? L->tmp0 : dst;
           unsigned rhs = x64_read_gpr(s, f, a, L, v->b, L->tmp1);
