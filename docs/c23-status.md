@@ -50,7 +50,7 @@ Optimization policy in the public driver:
   and excludes locals live across calls. Disable it with
   `--no-air-c-scoped-mem2reg`. Explicit `--air-c-mem2reg` selects the legacy
   pass unless scoped promotion is explicitly requested.
-- `--air-c-sroa-copy-out` controls scalar replacement of a private
+- Native x86-64 SysV `-O3` scalar-replaces a private
   16-byte local copied out once by ordinary struct assignment. It requires
   two fully initialized 64-bit integer or pointer fields, no address escape
   and no incoming aggregate copy. The stores remain at the assignment.
@@ -58,20 +58,20 @@ Optimization policy in the public driver:
   proven single-store slice, including definitions outside entry. Mutable
   slices use ordinary scoped SSA; neither path widens cross-SSA admission.
   At `-O3` fully covered partitions of up to four disjoint 32/64-bit
-  integer fields in plain 16–32-byte records can flow through up to eight whole-object copy-outs,
+  integer fields in plain 16–32-byte records can flow through up to eight
+  whole-object copy-outs,
   incoming copies, and private-to-private copy chains. A shared bounded
   definite-initialization proof checks each observable copy and preserves
   copy order and external alignment; incomplete partitions stay in memory.
-  The same O3 option can feed exact, initialized 8-byte subobject copies
+  Scoped SROA can also feed exact, initialized 8-byte subobject copies
   from a private 16–32-byte plain record through those slices. It preserves
   unaligned destinations and declines variable offsets, byte overlaps,
   unverified definitions, escapes, and non-ordinary memory accesses.
-  This requires scoped promotion on native x86-64 SysV C at `-O2` or
-  `-O3` without debug, asynchronous unwind, LTO or PGO.
-  Enabled by default for eligible native `-O3` (not FAST); `-O2` remains
-  opt-in. `--no-air-c-sroa-copy-out` disables it.
-- `--air-c-sroa-snapshot` is an independent opt-in with the same target
-  and scoped promotion requirements. It removes a private unsigned
+  This requires scoped promotion on native x86-64 SysV C at `-O3` or
+  `-O3-aggressive` without FAST, debug, asynchronous unwind, LTO or PGO.
+  `-O2` keeps its ordinary scalar replacement policy.
+- `--air-c-sroa-snapshot` is an independent opt-in for native x86-64 SysV
+  with scoped promotion. It removes a private unsigned
   64-bit store staged for a single eight-byte copy at `-O2` and `-O3`.
   At `-O3` it can also keep a private 24-byte struct in three unsigned
   words between assignments, including a swap or updates to entire

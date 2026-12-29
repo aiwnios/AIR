@@ -1,12 +1,10 @@
 """Exercise the private two-word copy-out proof through the native driver."""
 from pathlib import Path
+import os
 import re
 import subprocess as sp
 import sys
 import tempfile
-
-ON = "--air-c-sroa-copy-out"
-OFF = "--no-air-c-sroa-copy-out"
 
 HEADER = r"""
 typedef unsigned long U;
@@ -330,62 +328,53 @@ def main(aircc, host):
             return sum("(" in line and not re.search(r"\b(lea|nop)", line)
                        for line in asm.splitlines() if "\t" in line)
 
+        def trace(*args):
+            p = sp.run([aircc, *args, "-c", src, "-o", obj], check=True,
+                       env={**os.environ, "AIR_SROA_TRACE": "1"},
+                       stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+            return p.stderr
+
         src.write_text(HEADER + POSITIVE)
-        for tier in ("-O0", "-O2", "-O3"):
-            ref = run(host, tier, src)
-            default = compile_obj(tier)
-            base = compile_obj(tier, OFF)
-            assert compile_obj(tier, ON, OFF) == base
-            names = ("snapshot", "indices", "report")
-            if tier == "-O3": names += ("partial_words",)
-            before = {name: accesses(name) for name in names}
+        for tier in ("-O0", "-O2", "-O3", "-O3-aggressive"):
+            ref = run(host, "-O3" if tier == "-O3-aggressive" else tier, src)
+            compile_obj(tier)
+            if tier.startswith("-O3"):
+                for name, limit in {"snapshot": 2, "indices": 2,
+                                    "report": 3, "partial_words": 4}.items():
+                    assert accesses(name) <= limit, (tier, name)
             assert run(aircc, obj) == ref
-            enabled = compile_obj(tier, ON)
-            assert compile_obj(tier, OFF, ON) == enabled
-            assert default == (enabled if tier == "-O3" else base)
-            assert run(aircc, obj) == ref
-            if tier == "-O0":
-                assert base == enabled
-            else:
-                for name, count in before.items():
-                    assert accesses(name) < count, (tier, name)
-                assert compile_obj(tier, "-g", ON) == compile_obj(tier, "-g", OFF)
-                no_scope = "--no-air-c-scoped-mem2reg"
-                assert compile_obj(tier, no_scope, ON) == compile_obj(tier, no_scope, OFF)
 
         src.write_text(HEADER + POSITIVE.split("#include", 1)[0])
-        for args in (("-O3", ON), ("-O2", ON), ("-O3", OFF)):
-            asm = sp.check_output([aircc, *args, "-fverbose-asm", "-S", src, "-o", "-"],
-                                  text=True)
-            assert ("AIR SROA SSA nonentry: immutable=1" in asm) == (args == ("-O3", ON)), args
+        for args in (("-O3",), ("-O3-aggressive",), ("-O2",), ("-O3", "--air-schedule=fast"),
+                     ("-O3", "-g"), ("-O3", "-fasynchronous-unwind-tables"),
+                     ("-O3", "--no-air-c-scoped-mem2reg")):
+            asm = sp.check_output([aircc, *args, "-fverbose-asm", "-S", src, "-o", "-"], text=True)
+            assert ("AIR SROA SSA nonentry: immutable=1" in asm) == (
+                args in (("-O3",), ("-O3-aggressive",))), args
             assert "AIR SROA SSA loop_versions" not in asm, args
-        for flags in (("-O1",), ("-O3", "-fasynchronous-unwind-tables"),
-                      ("-O3", "-ffreestanding", "--target=aarch64-linux-gnu")):
-            assert compile_obj(*flags, ON) == compile_obj(*flags, OFF), flags
 
         src.write_text(HEADER + NEGATIVE)
-        for tier in ("-O2", "-O3"):
-            assert compile_obj(tier, ON) == compile_obj(tier, OFF), tier
+        for tier in ("-O2", "-O3", "-O3-aggressive"):
+            assert "AIR_SROA_TRACE" not in trace(tier), tier
 
         src.write_text(HEADER + FULL_COPIES)
         ref = run(host, "-O3", src)
-        assert compile_obj("-O2", ON) == compile_obj("-O2", OFF)
-        old = compile_obj("-O3", OFF)
-        names = ("twice", "from_memory", "copy_chain", "mixed_out")
-        before = {name: accesses(name) for name in names}
-        # Too many scalar lanes or sub-word normalization can cost more
-        # than the original packed copy; both shapes remain in memory.
-        cost_veto = {name: accesses(name) for name in ("wide_out", "narrow_out")}
-        assert run(aircc, obj) == ref
-        enabled = compile_obj("-O3", ON)
-        assert enabled != old
-        assert compile_obj("-O3-aggressive") == compile_obj("-O3-aggressive", ON)
-        assert compile_obj("-O3", "--air-schedule=fast") == compile_obj("-O3", "--air-schedule=fast", OFF)
-        assert compile_obj("-O3") == enabled
-        for name, count in before.items():
-            assert accesses(name) < count, name
-        assert {name: accesses(name) for name in cost_veto} == cost_veto
-        assert run(aircc, obj) == ref
+        for args in (("-O2",), ("-O3", "--air-schedule=fast")):
+            report = trace(*args)
+            assert "locals_split=0 slices_created=0" in report or "AIR_SROA_TRACE" not in report, args
+            assert run(aircc, obj) == ref
+        for tier in ("-O3", "-O3-aggressive"):
+            assert "locals_split=6 slices_created=20" in trace(tier), tier
+            for name, limit in {"twice": 4, "from_memory": 4, "copy_chain": 10,
+                                "mixed_out": 21 if tier == "-O3-aggressive" else 14}.items():
+                assert accesses(name) <= limit, (tier, name)
+            assert accesses("wide_out") == 24
+            assert accesses("narrow_out") == 21
+            assert run(aircc, obj) == ref
+        # The former public switch no longer exists in either direction.
+        for flag in ("--air-c-sroa-copy-out", "--no-air-c-sroa-copy-out"):
+            p = sp.run([aircc, "-O3", flag, "-c", src, "-o", obj], capture_output=True)
+            assert p.returncode != 0, flag
 
 
 if __name__ == "__main__":

@@ -162,7 +162,6 @@ def main(aircc, host):
                         assert refs(name) < count, (tier, name)
                 if tier == "-O3":
                     assert refs("update") == 5  # two source loads, three stores
-                assert compile_obj(tier, "--air-c-sroa-copy-out", ON) == on
 
         for flag in ("-g", "-fasynchronous-unwind-tables", "--no-air-c-scoped-mem2reg"):
             assert compile_obj("-O3", flag, ON) == compile_obj("-O3", flag, OFF)
