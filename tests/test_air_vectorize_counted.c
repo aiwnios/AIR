@@ -61,6 +61,14 @@ static void begin(Fx *x, int vectorize) {
     .march_explicit=1,.target_features=AIR_FEATURE_AVX2|AIR_FEATURE_SSE4_1};
 }
 
+/* An explicit AOT ISA promise and permission to use AVX encodings are
+ * separate fields. Tests choosing an AVX target must set both; callers
+ * executing such code below are guarded by the actual host capabilities. */
+static void test_x64_features(Fx *x, uint32_t features) {
+  x->f.target_features=features;
+  x->f.use_avx=(features&(AIR_FEATURE_AVX2|AIR_FEATURE_FMA3|AIR_FEATURE_AVX512F))!=0;
+}
+
 /* Fixed CFG: 0 preheader, 1 header, 2 exit, 3 body. Header runs while i<n
  * (n is ARG(3)); the exit returns the index for map/fill or the accumulator
  * (slot 1, initialized from ARG(4)) for reductions. */
@@ -994,7 +1002,7 @@ static void test_vplan_lite(unsigned real) {
       for (int sgn = 0; sgn < 2; ++sgn) {
         for (int add = 0; add < 2; ++add) {
           build_widen_map(&x, sw, dw, sgn, add);
-          x.f.target_features = feat;
+          test_x64_features(&x,feat);
           int exp_vec = use_avx2 || dw < 8 || !add;
           for (uint64_t n = 0; n <= 40; n += 5)
             differential(&x, dw, n, 0, 512, 1024, 0, exp_vec);
@@ -1014,7 +1022,7 @@ static void test_vplan_lite(unsigned real) {
       unsigned sw = npairs[p][0], dw = npairs[p][1];
       for (int mode = 0; mode < 3; ++mode) {
         build_narrow_map(&x, sw, dw, mode);
-        x.f.target_features = feat;
+        test_x64_features(&x,feat);
         int exp_vec = use_avx2 || sw < 8;
         for (uint64_t n = 0; n <= 40; n += 5)
           differential(&x, sw, n, 0, 512, 1024, 0, exp_vec);
@@ -1026,7 +1034,7 @@ static void test_vplan_lite(unsigned real) {
     /* Multi-statement, multi-store body with shared subexpression. */
     for (unsigned bw = 1; bw <= 4; bw *= 2) {
       build_multi_store(&x, bw);
-      x.f.target_features = feat;
+      test_x64_features(&x,feat);
       AirMachineCode vec = {0}, scalar = {0};
       x.f.loop_vectorize = 0; x.f.use_cfg_analysis = 0;
       assert(air_compile_copy(AIR_TARGET_X64_SYSV, &x.f, &scalar));
@@ -1063,7 +1071,7 @@ static void test_vplan_lite(unsigned real) {
      * full 32-bit store. arg0=dst8, arg1=dst32, arg2=src32a, arg3=n, arg4=src32b. */
     {
       build_mixed_store_widths(&x, 1);
-      x.f.target_features = feat;
+      test_x64_features(&x,feat);
       AirMachineCode vec = {0}, scalar = {0};
       x.f.loop_vectorize = 0; x.f.use_cfg_analysis = 0;
       assert(air_compile_copy(AIR_TARGET_X64_SYSV, &x.f, &scalar));
@@ -1093,7 +1101,7 @@ static void test_vplan_lite(unsigned real) {
     /* Conditional in-place update (arm RMW). */
     for (unsigned rw = 1; rw <= 2; rw *= 2) {
       build_if_rmw(&x, rw, rw == 2);
-      x.f.target_features = feat;
+      test_x64_features(&x,feat);
       for (uint64_t n = 0; n <= 40; n += 5)
         differential(&x, rw, n, 0, 512, 1024, 0, 1);
       differential(&x, rw, 37, 1, 513, 1025, 0, 1);
@@ -1104,7 +1112,7 @@ static void test_vplan_lite(unsigned real) {
       const AirOp uops[] = {AIR_NEG, AIR_BNOT};
       for (unsigned oi = 0; oi < 2; ++oi) {
         build_unary_map(&x, uops[oi], uw);
-        x.f.target_features = feat;
+        test_x64_features(&x,feat);
         for (uint64_t n = 0; n <= 40; n += 5)
           differential(&x, uw, n, 0, 512, 1024, 0, 1);
         differential(&x, uw, 37, 1, 513, 1025, 0, 1);
@@ -1118,7 +1126,7 @@ static void test_vplan_lite(unsigned real) {
         for (int sgn = 0; sgn < 2; ++sgn) {
           if (ops[oi] == AIR_SHR && sgn) continue;
           build_promote_map(&x, ops[oi], sgn);
-          x.f.target_features = feat;
+          test_x64_features(&x,feat);
           for (uint64_t n = 0; n <= 40; n += 5)
             differential(&x, 1, n, 0, 512, 1024, 0, 1);
           differential(&x, 1, 37, 1, 513, 1025, 0, 1);
@@ -1129,7 +1137,7 @@ static void test_vplan_lite(unsigned real) {
     for (unsigned bw = 1; bw <= 4; bw *= 2) {
       for (int sgn = 0; sgn < 2; ++sgn) {
         build_if_else_renorm(&x, bw, sgn);
-        x.f.target_features = feat;
+        test_x64_features(&x,feat);
         for (uint64_t n = 0; n <= 40; n += 5)
           differential(&x, bw, n, 0, 0, 0, 0x80, 1);
         differential(&x, bw, 37, 1, 1, 1, 0x40, 1);
@@ -1143,7 +1151,7 @@ static void test_vplan_lite(unsigned real) {
     for (unsigned bw = 1; bw <= 4; bw *= 2) {
       for (int sgn = 0; sgn < 2; ++sgn) {
         build_if_1side(&x, bw, sgn, 1);
-        x.f.target_features = feat;
+        test_x64_features(&x,feat);
         int exp_vec = use_avx2 || bw < 4 || sgn;
         for (uint64_t n = 0; n <= 40; n += 5)
           differential(&x, bw, n, 0, 512, 1024, 0x70, exp_vec);
@@ -1155,7 +1163,7 @@ static void test_vplan_lite(unsigned real) {
     /* Inline AIR_SELECT ternary map (including width 8 EQ64 on AVX2!). */
     for (unsigned bw = 1; bw <= 8; bw *= 2) {
       build_select_map(&x, bw);
-      x.f.target_features = feat;
+      test_x64_features(&x,feat);
       int exp_vec = use_avx2 ? (bw <= 4) : (bw <= 2);
       for (uint64_t n = 0; n <= 40; n += 5)
         differential(&x, bw, n, 0, 512, 1024, 0x41, exp_vec);
@@ -1235,8 +1243,8 @@ static void test_invariant_frame_fill(unsigned real) {
     begin(&x,1);
     x.f.frame_size=8;
     x.f.cir_frame_private=1;
-    x.f.target_features=AIR_FEATURE_AVX2|AIR_FEATURE_SSE4_1|
-                         (zmm ? AIR_FEATURE_AVX512F : 0);
+    test_x64_features(&x,AIR_FEATURE_AVX2|AIR_FEATURE_SSE4_1|
+                          (zmm ? AIR_FEATURE_AVX512F : 0));
     ST(&x,E(&x,AIR_FRAME_ADDR,AIR_U64,0,0,0,0,(uint64_t)-8),ARG(&x,4),width);
     entry_blocks(&x,0);
     unsigned i=GET(&x,0), addr=ADDR(&x,ARG(&x,0),OFF(&x,i,width));
@@ -1478,7 +1486,7 @@ int main(void) {
   build_map(&x,2,AIR_MUL,0,0);
   assert(widened(&x,&(AirFunction){0}));
   build_map(&x,4,AIR_MUL,0,0);
-  { uint8_t saved=x.f.target_features; x.f.target_features=0;
+  { uint32_t saved=x.f.target_features; x.f.target_features=0;
     assert(!widened(&x,&(AirFunction){0})); /* no SSE2 32-bit lane multiply */
     x.f.target_features=saved; }
   for (unsigned w=2;w<=8;w*=2) {
@@ -1620,7 +1628,14 @@ int main(void) {
     assert(air_vectorize_counted_loop(&x.f,&wg,AIR_TARGET_X64_SYSV));
     unsigned g=0; for(unsigned i=0;i<wg.nv;i++) g+=wg.v[i].op==AIR_V256_LANE_MEM;
     assert(g==0);
+    /* AVX2 target bits alone do not authorize AVX encodings. */
     x.f.target_features=AIR_FEATURE_AVX2|AIR_FEATURE_SSE4_1;
+    assert(!x.f.use_avx);
+    AirFunction veto={0};
+    assert(air_vectorize_counted_loop(&x.f,&veto,AIR_TARGET_X64_SYSV));
+    for(unsigned i=0;i<veto.nv;i++) assert(veto.v[i].op!=AIR_V256_LANE_MEM);
+    air_vectorize_dispose(&x.f,&veto);
+    test_x64_features(&x,AIR_FEATURE_AVX2|AIR_FEATURE_SSE4_1);
     assert(air_vectorize_counted_loop(&x.f,&wn,AIR_TARGET_X64_SYSV));
     unsigned q=0; for(unsigned i=0;i<wn.nv;i++) q+=wn.v[i].op==AIR_V256_LANE_MEM;
     assert(q>0);
@@ -1628,15 +1643,15 @@ int main(void) {
   }
 #if defined(__linux__) && defined(__x86_64__)
   if (real & AIR_CPU_AVX2) {
-    build_fill(&x,4,0,0x5a); differential(&x,4,64,0,64,128,0,1);
-    build_map(&x,4,AIR_XOR,0,0); differential(&x,4,64,0,256,512,0,1);
-    build_reduce(&x,8,0,1); differential(&x,8,64,0,64,128,0,1);
-    build_reduce(&x,4,1,2); differential(&x,4,64,0,64,128,0,1);
-    build_reduce(&x,4,1,3); differential(&x,4,64,0,64,128,0,1);
-    build_reduce(&x,4,0,1); differential(&x,4,64,0,64,128,0,1);
-    build_any_all(&x,4,1,0); differential_mask(&x,4,64,0x41,0,UINT64_MAX,1,1);
-    build_any_all(&x,4,0,0); differential_mask(&x,4,64,0x41,0,UINT64_MAX,1,1);
-    build_search(&x,4,0); differential_mask(&x,4,64,0x41,0,17,0,1);
+    build_fill(&x,4,0,0x5a); test_x64_features(&x,x.f.target_features); differential(&x,4,64,0,64,128,0,1);
+    build_map(&x,4,AIR_XOR,0,0); test_x64_features(&x,x.f.target_features); differential(&x,4,64,0,256,512,0,1);
+    build_reduce(&x,8,0,1); test_x64_features(&x,x.f.target_features); differential(&x,8,64,0,64,128,0,1);
+    build_reduce(&x,4,1,2); test_x64_features(&x,x.f.target_features); differential(&x,4,64,0,64,128,0,1);
+    build_reduce(&x,4,1,3); test_x64_features(&x,x.f.target_features); differential(&x,4,64,0,64,128,0,1);
+    build_reduce(&x,4,0,1); test_x64_features(&x,x.f.target_features); differential(&x,4,64,0,64,128,0,1);
+    build_any_all(&x,4,1,0); test_x64_features(&x,x.f.target_features); differential_mask(&x,4,64,0x41,0,UINT64_MAX,1,1);
+    build_any_all(&x,4,0,0); test_x64_features(&x,x.f.target_features); differential_mask(&x,4,64,0x41,0,UINT64_MAX,1,1);
+    build_search(&x,4,0); test_x64_features(&x,x.f.target_features); differential_mask(&x,4,64,0x41,0,17,0,1);
   }
 #endif
   test_vplan_lite(real);
