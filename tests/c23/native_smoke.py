@@ -23,6 +23,67 @@ def main():
             path.write_text("#!/bin/sh\nexit 97\n")
             path.chmod(0o755)
         env["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+        # These opt/dialect matrices check local language behavior, not
+        # executable layout or linker/ABI routing. Keep the first case of
+        # each fixture as an ordinary source-to-executable smoke test; the
+        # remaining cases are compiled independently (including main) and
+        # share a single final link. Each test still runs in a fresh process.
+        # Only audited int main(void) fixtures with no other global symbols
+        # (including undefined references), TLS or runtime initializers may
+        # use this helper.
+        pure_cases = []
+        pure_seen = set()
+        def pure_case(name, *args):
+            if name not in pure_seen:
+                pure_seen.add(name)
+                run(cc, *args, "-o", name)
+                run(str(root / name))
+                return
+            index = len(pure_cases)
+            obj = f"pure-case-{index}.o"
+            run(cc, *args, "-c", "-o", obj)
+            pure_cases.append((name, args, obj))
+
+        def run_pure_cases():
+            if not pure_cases:
+                return
+            objects = [obj for _, _, obj in pure_cases]
+            # Include undefined references: a grouped case must not resolve
+            # any symbol from another case or the new dispatch wrapper.
+            symbols = run("nm", "-A", "-g", *objects,
+                          stdout=sp.PIPE).stdout
+            expected = {obj: ["T", "main"] for obj in objects}
+            actual = {}
+            for line in symbols.splitlines():
+                obj, _, symbol = line.partition(":")
+                assert obj in expected and obj not in actual, symbols
+                actual[obj] = symbol.split()[-2:]
+            assert actual == expected, symbols
+            sections = run("readelf", "-SW", *objects, stdout=sp.PIPE).stdout
+            assert not any(name in sections for name in
+                           (".init", ".fini", ".preinit_array", ".ctors", ".dtors",
+                            ".tdata", ".tbss")), sections
+            # Rename after compilation, not with -Dmain=..., so the frontend
+            # sees exactly the original source and dialect's main semantics.
+            entries = []
+            for index, obj in enumerate(objects):
+                entry = f"air_pure_case_{index}"
+                run("objcopy", "--redefine-sym", f"main={entry}", obj)
+                entries.append(entry)
+            dispatch = "\n".join(f"extern int {entry}(void);" for entry in entries)
+            cases = "\n".join(f"case {i}: return {entry}();" for i, entry in enumerate(entries))
+            (root / "pure-dispatch.c").write_text(
+                "#include <stdlib.h>\n" + dispatch +
+                "\nint main(int argc, char **argv) {\n"
+                "if (argc != 2) return 127;\n"
+                "switch (atoi(argv[1])) {\n" + cases +
+                "\ndefault: return 127; } }\n")
+            run(cc, "-O0", "pure-dispatch.c", *objects, "-o", "pure-dispatch")
+            for index, (name, args, _) in enumerate(pure_cases):
+                result = sp.run([str(root / "pure-dispatch"), str(index)],
+                                cwd=root, env=env, text=True, capture_output=True)
+                assert result.returncode == 0, (name, args, result)
+
         # Member ordinals include unnamed padding and remain stable across
         # index growth, qualification and a following positional initializer.
         fields = "".join(f"int f{i};" for i in range(130))
@@ -448,9 +509,8 @@ void *alloca(unsigned long n) { return (void*)(n+70); }
         )
         for opt in ("-O0", "-O2"):
             for flags, uns, uc in dialects:
-                run(cc, "-std=c23", opt, *flags, f"-DEXPECT_BITFIELD_UNSIGNED={uns}",
-                    f"-DCHAR_UNSIGNED={uc}", bitfields, "-o", "bitfield-dialect")
-                run(str(root / "bitfield-dialect"))
+                pure_case("bitfield-dialect", "-std=c23", opt, *flags,
+                          f"-DEXPECT_BITFIELD_UNSIGNED={uns}", f"-DCHAR_UNSIGNED={uc}", bitfields)
         enum_sources = Path(__file__).with_name("frontend")
         enum_definition = str(enum_sources / "gnu_short_enums_def.c")
         enum_use = str(enum_sources / "gnu_short_enums_use.c")
@@ -881,8 +941,7 @@ int main(void) {
         generic_c2y = str(Path(__file__).with_name("frontend") / "generic_type_c2y.c")
         for dialect in ("c23", "gnu23", "c2y"):
             for opt in ("-O0", "-O2"):
-                run(cc, "-std=" + dialect, opt, generic_c2y, "-o", "generic-c2y")
-                run(str(root / "generic-c2y"))
+                pure_case("generic-c2y", "-std=" + dialect, opt, generic_c2y)
         strict = sp.run([cc, "-std=c23", "-pedantic-errors", "-fsyntax-only", generic_c2y],
                         cwd=root, env=env, capture_output=True, text=True)
         assert strict.returncode and "use of type name" in strict.stderr
@@ -984,9 +1043,8 @@ int main(void) <%
         literal_names = str(Path(__file__).with_name("frontend") / "dialect_literal_names.c")
         for dialect in ("c89", "c99", "c11", "c17", "gnu17", "c23", "gnu23", "c2y"):
             for opt in ("-O0", "-O2"):
-                run(cc, "-std=" + dialect, opt, "-pedantic-errors", literal_names,
-                    "-o", "dialect-literal-names")
-                run(str(root / "dialect-literal-names"))
+                pure_case("dialect-literal-names", "-std=" + dialect, opt,
+                          "-pedantic-errors", literal_names)
         for name in ("true", "false", "nullptr"):
             (root / "undeclared-literal.c").write_text(f"void use(void) {{ (void){name}; }}\n")
             legacy = sp.run([cc, "-std=c17", "-fsyntax-only", "undeclared-literal.c"],
@@ -1252,8 +1310,7 @@ static_assert(0, "continues after bad auto declarations");
         run(str(root / "auto-valid"))
         control_scope = str(Path(__file__).with_name("frontend") / "control_scope.c")
         for std in ("c99", "gnu11", "c23"):
-            run(cc, f"-std={std}", control_scope, "-o", "control-scope")
-            run(str(root / "control-scope"))
+            pure_case("control-scope", f"-std={std}", control_scope)
         legacy = sp.run([cc, "-std=c89", "-fsyntax-only", control_scope],
                         cwd=root, env=env, capture_output=True, text=True)
         assert legacy.returncode and "redeclaration of 'left'" in legacy.stderr, legacy
@@ -1772,8 +1829,7 @@ int main(void) {
             "|| s.v[3]!=4 || s.x!=7 || local[0][3]!=11 || local[1][3]!=15 || local[2][0]; }")
         for standard in ("c11", "gnu23"):
             for opt in ("-O0", "-O2"):
-                run(cc, "-std="+standard, "-msse2", opt, "vector-brace-elision.c", "-o", "vector-brace-elision")
-                run(str(root / "vector-brace-elision"))
+                pure_case("vector-brace-elision", "-std="+standard, "-msse2", opt, "vector-brace-elision.c")
         # GCC treats void* arithmetic as byte arithmetic also in -std=c11,
         # e.g. CPython's subtraction of performance-trampoline endpoints.
         (root / "void-step.c").write_text(
@@ -1782,8 +1838,7 @@ int main(void) {
             "return q-p != 5 || (q-3) != a+3; }")
         for standard in ("c11", "c17", "c23"):
             for opt in ("-O0", "-O2"):
-                run(cc, "-std="+standard, opt, "void-step.c", "-o", "void-step")
-                run(str(root / "void-step"))
+                pure_case("void-step", "-std="+standard, opt, "void-step.c")
             for code in (
                 "void *f(void *p) { return p+1; }",
                 "long f(void *p, void *q) { return p-q; }",
@@ -1910,8 +1965,7 @@ int main(void) {
         fixture = str(Path(__file__).with_name("frontend") / "conditional_array_qualifiers.c")
         for dialect in ("gnu99", "c23"):
             for opt in ("-O0", "-O2"):
-                run(cc, "-std=" + dialect, opt, fixture, "-o", "qualified-array-conditional")
-                run(str(root / "qualified-array-conditional"))
+                pure_case("qualified-array-conditional", "-std=" + dialect, opt, fixture)
         for code in (
             "void f(int **a, const int **b) { (void)(1 ? a : b); }",
             "void f(int (*a)[2], const int (*b)[3]) { (void)(1 ? a : b); }",
@@ -2457,6 +2511,7 @@ int main(void) { return legacy() != 7; }
             run(cc, "-std=c23", opt, "shift-masked.c", "-o", "shift-masked")
             got = run(str(root / "shift-masked"), stdout=sp.PIPE).stdout
             assert got == "94ac710e 12345678 eeeeeec5 00000000\n", (opt, got)
+        run_pure_cases()
         bad = sp.run([cc, "-emit-llvm", "main.c", "-o", "forbidden.ll"], cwd=root,
                      env=env, capture_output=True, text=True)
         assert bad.returncode and not (root / "forbidden.ll").exists(), bad
