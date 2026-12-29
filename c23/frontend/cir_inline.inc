@@ -438,19 +438,11 @@ static bool cir_inline_clone_inst(CirInst *dst, const CirInst *src,
        It is immutable and carries no value IDs. Borrow it rather than
        treating cir_call_alloc(0)'s canonical NULL as a failed clone after
        committing the caller's block splice. */
-    CirCall *nc = cir_call_alloc(i.call->nargs, i.call->nfixed,
-                                 i.call->arg_types != NULL);
+    CirCall *nc = cir_call_remap_args(i.call, ids);
     if (!nc) return false;
-    nc->nargs = i.call->nargs;
-    nc->nfixed = i.call->nfixed;
-    nc->source_cold = i.call->source_cold;
     nc->native_ieee_fma = i.call->native_ieee_fma;
     nc->contracted_expression = i.call->contracted_expression;
     nc->llvm_shape_index = i.call->llvm_shape_index;
-    for (unsigned z = 0; z < i.call->nargs; z++) {
-      nc->args[z] = ids[i.call->args[z]];
-      if (i.call->arg_types) nc->arg_types[z] = i.call->arg_types[z];
-    }
     i.call = nc;
   }
   i.a = ids[i.a];

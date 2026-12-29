@@ -647,8 +647,7 @@ static const char *cl_function(FILE *out,CLModule *x,CLFunction *s,Names *names,
     else why=air_emit_llvm_c_fn(out,&f.f,&opt,&cb,&flat,cl_call_sig,x);
   }
   free(targets);x->fn=NULL;
-  free(f.llvm_calls);free(f.f.v);free(f.f.block);free(f.f.vars);free(f.f.calls);free(f.f.call_args);free(f.f.param_f64);free(f.f.param_restrict);free((void *)f.f.param_stack);
-  free(f.f.switches);free(f.f.switch_cases);free(f.inline_local);free(f.values);free(f.blockmap);free(f.args);free(f.param_slot);free(f.param_abi);free(f.shared_air_ids);free(f.shared_map);
+  free(f.llvm_calls);cir_air_free_lowered_core(&f.f);free(f.inline_local);free(f.values);free(f.blockmap);free(f.args);free(f.param_slot);free(f.param_abi);free(f.shared_air_ids);free(f.shared_map);
   return why;
 }
 const char *cir_emit_air_llvm_str(char **out,size_t *out_len,const CirModule *m){

@@ -350,6 +350,16 @@ CirCall *cir_call_alloc(size_t nargs, size_t nfixed, bool with_types) {
   c->contracted_expression = false;
   return c;
 }
+CirCall *cir_call_remap_args(const CirCall *call, const CirId *ids) {
+  CirCall *copy = cir_call_alloc(call->nargs, call->nfixed, call->arg_types != NULL);
+  if (!copy) return NULL;
+  copy->source_cold = call->source_cold;
+  for (unsigned z = 0; z < call->nargs; z++) {
+    copy->args[z] = ids[call->args[z]];
+    if (call->arg_types) copy->arg_types[z] = call->arg_types[z];
+  }
+  return copy;
+}
 CirId cir_push(CirFn *f, CirId block, CirInst inst) {
   if (!block || block>f->len) fe_error(inst.loc,"CIR: invalid block");
   CirBlock *b=&f->blocks[block-1];

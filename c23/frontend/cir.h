@@ -420,6 +420,9 @@ enum { CIR_LLVM_SHAPE_NONE, CIR_LLVM_SHAPE_PAIR, CIR_LLVM_SHAPE_I64_I32, CIR_LLV
 uint32_t cir_llvm_shape(const Type *t);
 uint32_t cir_llvm_call_shapes(CirModule *m,const uint32_t *shapes,size_t n);
 CirCall *cir_call_alloc(size_t nargs, size_t nfixed, bool with_types);
+/* Clone the arguments and common source heat, remapping value IDs.
+   Callers select any other transient or module-specific metadata. */
+CirCall *cir_call_remap_args(const CirCall *call, const CirId *ids);
 /* LTO word signature from lowered types (0 when a type has no exact code). */
 unsigned cir_lto_word_signature(CirType ret, const CirType *args, size_t nargs);
 CirId cir_push(CirFn *fn, CirId block, CirInst inst);

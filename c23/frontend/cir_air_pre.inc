@@ -1,3 +1,11 @@
+/* Native and LLVM lowering own the same core AirFunction arrays; their
+   front-end state, assembler and ABI-specific extras are disposed separately. */
+static void cir_air_free_lowered_core(AirFunction *f) {
+  free(f->v);free(f->block);free(f->vars);free(f->calls);free(f->call_args);
+  free(f->param_f64);free(f->param_restrict);free((void *)f->param_stack);
+  free(f->switches);free(f->switch_cases);
+}
+
 /* Private native AOT experiment. A true two-input join: the expression is
  * already available at one predecessor, not the other. Both flow solely to
  * the join. Keep one result in an addressless AirVar, never a source object.

@@ -4855,8 +4855,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(fclose(out))fe_error((SrcLoc){0},"cannot finish IPRA function assembly stream");
       out=saved_out;
     }
-    free(s.f.v);free(s.f.block);free(s.f.vars);free(s.f.calls);free(s.f.call_args);free(s.f.param_f64);free(s.f.param_restrict);free((void *)s.f.param_stack);
-    free(s.f.switches);free(s.f.switch_cases);
+    cir_air_free_lowered_core(&s.f);
     free(regleaf.inst);
     free(s.debug_locs);free(s.debug_rows);
     free(s.tail_source);free(s.tail_shift);free(s.tail_no_store);free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.regword_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);

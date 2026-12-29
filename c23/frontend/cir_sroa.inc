@@ -638,14 +638,9 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
         }
         continue;
       }
-      if (i->op == CIR_PTRADD) {
-        cir_sroa_disqualify_if(i->b, root_cand, max_id, cands);
-        if (i->a && i->a < max_id && root_cand[i->a] >= 0 &&
-            (!i->id || i->id >= max_id || root_cand[i->id] != root_cand[i->a]))
-          cands[root_cand[i->a]].disqualified = true;
-        continue;
-      }
-      if (i->op == CIR_CAST) {
+      if (i->op == CIR_PTRADD || i->op == CIR_CAST) {
+        if (i->op == CIR_PTRADD)
+          cir_sroa_disqualify_if(i->b, root_cand, max_id, cands);
         if (i->a && i->a < max_id && root_cand[i->a] >= 0 &&
             (!i->id || i->id >= max_id || root_cand[i->id] != root_cand[i->a]))
           cands[root_cand[i->a]].disqualified = true;

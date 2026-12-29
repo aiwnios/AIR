@@ -278,13 +278,8 @@ static size_t inline_one(CirFn *to,size_t bidx,size_t pos,const CirFn *from){
       else if(i.op==CIR_BRANCH){i.yes=(CirId)(old_blocks+i.yes);i.no=(CirId)(old_blocks+i.no);}
       else if(i.op==CIR_CALL&&i.call&&i.call->nargs){
         /* Source-only zero-argument descriptors have no IDs to remap. */
-        CirCall *nc=cir_call_alloc(i.call->nargs,i.call->nfixed,i.call->arg_types!=NULL);
+        CirCall *nc=cir_call_remap_args(i.call,ids);
         if(!nc)return 0;
-        nc->nargs=i.call->nargs;nc->nfixed=i.call->nfixed;nc->source_cold=i.call->source_cold;
-        for(unsigned z=0;z<i.call->nargs;z++){
-          nc->args[z]=ids[i.call->args[z]];
-          if(i.call->arg_types)nc->arg_types[z]=i.call->arg_types[z];
-        }
         i.call=nc;
       }
       i.a=ids[i.a];i.b=ids[i.b];if(i.id)i.id=ids[i.id];
