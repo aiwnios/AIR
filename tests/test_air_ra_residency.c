@@ -61,9 +61,10 @@ static int deep_occupancy(void){
   s[97]=(X64RaSeg){.start=322,.end=324,.prio=101};
   root=x64ra_insert(s,root,97);
   CHECK(root==97&&s[root].left==1&&s[root].right==81&&s[root].max_end==386);
+  CHECK(!s[root].parent&&s[1].parent==root&&s[81].parent==root);
   for(unsigned i=1;i<=96;i++)CHECK(s[i].max_end==(i<=80?322u:386u));
   root=x64ra_erase(s,root,97);
-  CHECK(root==1);
+  CHECK(root==1&&!s[root].parent&&s[81].parent==80);
   for(unsigned i=96;i;i--){
     CHECK(s[i].right==0&&s[root].max_end==s[i].end);
     root=x64ra_erase(s,root,i);
@@ -78,6 +79,7 @@ static int deep_occupancy(void){
   for(unsigned i=1;i<=4;i++)root=x64ra_insert(s,root,i);
   root=x64ra_erase(s,root,2);
   CHECK(root==4&&s[4].left==1&&s[1].right==3&&s[1].max_end==3);
+  CHECK(!s[4].parent&&s[1].parent==4&&s[3].parent==1);
   return 0;
 }
 int main(void){

@@ -10,7 +10,8 @@
 #include <stdio.h>
 #include "sort.h"
 typedef struct {
-  unsigned start,end,max_end,obj,next,left,right,prio;
+  /* Store an index, not a pointer. Adding later ranges can realloc seg. */
+  unsigned start,end,max_end,obj,next,left,right,prio,parent;
 } X64RaSeg;
 typedef struct {
   uint64_t benefit;               /* dynamic memory alternative, non-negative */
@@ -57,7 +58,7 @@ static inline int x64ra_seg(X64RaBank *p,unsigned id,unsigned start,unsigned end
     p->seg=s;p->cap=cap;
   }
   unsigned k=++p->ns;
-  p->seg[k]=(X64RaSeg){start,end,end,id,p->obj[id].first,0,0,x64ra_hash(k)};
+  p->seg[k]=(X64RaSeg){start,end,end,id,p->obj[id].first,0,0,x64ra_hash(k),0};
   p->obj[id].first=k;++p->obj[id].nseg;
   return 1;
 }
@@ -66,34 +67,38 @@ static inline int x64ra_seg(X64RaBank *p,unsigned id,unsigned start,unsigned end
  * tree. Priorities and the resulting shape matter to the query budget. */
 static inline unsigned x64ra_join(X64RaSeg *s,unsigned a,unsigned b) {
   if(!a||!b)return a?a:b;
-  unsigned head,*cur=&head;
+  unsigned head,*cur=&head,up=0;
   while(a&&b){
     if(s[a].prio>s[b].prio){
       s[a].max_end=s[b].max_end;
+      s[a].parent=up;up=a;
       *cur=a;cur=&s[a].right;a=*cur;
     }else{
+      s[b].parent=up;up=b;
       *cur=b;cur=&s[b].left;b=*cur;
     }
   }
-  *cur=a?a:b;
+  *cur=a?a:b;s[*cur].parent=up;
   return head;
 }
 static inline unsigned x64ra_insert(X64RaSeg *s,unsigned root,unsigned k) {
-  unsigned *link=&root,u=root,start=s[k].start,end=s[k].end,prio=s[k].prio;
+  unsigned *link=&root,u=root,start=s[k].start,end=s[k].end,prio=s[k].prio,up=0;
   while(u&&s[u].prio>=prio){
     if(end>s[u].max_end)s[u].max_end=end;
-    link=start<s[u].start?&s[u].left:&s[u].right;
+    up=u;link=start<s[u].start?&s[u].left:&s[u].right;
     u=*link;
   }
-  *link=k;
+  *link=k;s[k].parent=up;
   s[k].max_end=u&&s[u].max_end>end?s[u].max_end:end;
   /* Split at start. Only the right spine of the left half can lose
    * its old maximum. Stop before any untouched subtree. */
-  unsigned *left=&s[k].left,*right=&s[k].right,last=0;
+  unsigned *left=&s[k].left,*right=&s[k].right,last=0,lp=k,rp=k;
   while(u){
     if(s[u].start<start){
+      s[u].parent=lp;lp=u;
       *left=last=u;left=&s[u].right;u=*left;
     }else{
+      s[u].parent=rp;rp=u;
       *right=u;right=&s[u].left;u=*right;
     }
   }
@@ -105,22 +110,23 @@ static inline unsigned x64ra_insert(X64RaSeg *s,unsigned root,unsigned k) {
   return root;
 }
 static inline unsigned x64ra_erase(X64RaSeg *s,unsigned root,unsigned k) {
-  unsigned *link=&root,u=root,start=s[k].start,spine=0,parent=0;
-  while(u&&u!=k){
-    if(start<s[u].start){
-      spine=0;link=&s[u].left;
-    }else{
-      if(!spine)spine=u;
-      parent=u;link=&s[u].right;
+  /* The caller owns a colored segment. Its parent gives the incoming
+   * link directly. When k has no right child, only consecutive right
+   * edges above k can lose their maximum. */
+  unsigned up=s[k].parent;
+  unsigned rep=x64ra_join(s,s[k].left,s[k].right);
+  if(rep)s[rep].parent=up;
+  if(!up)return rep;
+  if(s[up].left==k)s[up].left=rep;
+  else{
+    s[up].right=rep;
+    if(!s[k].right){
+      unsigned hi=rep?s[rep].max_end:s[up].end;
+      do{
+        s[up].max_end=hi;
+        k=up;up=s[up].parent;
+      }while(up&&s[up].right==k);
     }
-    u=*link;
-  }
-  if(!u)return root;
-  *link=x64ra_join(s,s[k].left,s[k].right);
-  /* Only the final run of right edges can lose its maximum. */
-  if(spine&&!s[k].right){
-    unsigned hi=*link?s[*link].max_end:s[parent].end;
-    for(u=spine;u!=*link;u=s[u].right)s[u].max_end=hi;
   }
   return root;
 }
