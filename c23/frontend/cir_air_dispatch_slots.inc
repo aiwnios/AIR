@@ -38,7 +38,7 @@ static void plan_dispatch_words(Fn *s){
     if(!i->id)continue;
     m[i->id].def=i;
     if(!b&&i->op==CIR_LOCAL&&i->id!=s->return_local&&!s->values[i->id].virtual_local&&
-       !s->values[i->id].entry_writer&&i->hi<=8&&(i->imm==2||i->imm==4||i->imm==8)){
+       !s->values[i->id].scalar_writer&&i->hi<=8&&(i->imm==2||i->imm==4||i->imm==8)){
       m[i->id].bytes=(uint8_t)i->imm;m[i->id].root=i->id;
     }
   }
@@ -129,7 +129,7 @@ static void plan_hot_dispatch_homes(Fn *s) {
     if(i->op==CIR_SELECT)a[i->yes].bad=true;
     if(i->op!=CIR_LOAD&&i->op!=CIR_STORE){if(i->a)a[i->a].bad=true;continue;}
     Value *v=&s->values[i->a];Slot *p=a+i->a;
-    if(!p->bytes||v->entry_writer||v->virtual_local||v->block!=1||
+    if(!p->bytes||v->scalar_writer||v->virtual_local||v->block!=1||
        i->a==s->return_local||p->bad)continue;
     if(p->bytes!=i->type.size||!forwarded_type(i->type)||i->type.abi||i->type.kind==CIR_FLOAT||
        (p->uses&&!same_forwarded_type(p->type,i->type))||

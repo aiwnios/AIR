@@ -54,6 +54,9 @@ Optimization policy in the public driver:
   16-byte local copied out once by ordinary struct assignment. It requires
   two fully initialized 64-bit integer or pointer fields, no address escape
   and no incoming aggregate copy. The stores remain at the assignment.
+  At `-O3` the scoped planner can consume an existing scalar version for a
+  proven single-store slice, including definitions outside entry. Mutable
+  slices use ordinary scoped SSA; neither path widens cross-SSA admission.
   This requires scoped promotion on native x86-64 SysV C at `-O2` or
   `-O3` without debug, asynchronous unwind, LTO or PGO.
   `--no-air-c-sroa-copy-out` restores the default.

@@ -124,7 +124,7 @@ static void plan_regword_locals(Fn *s){
     const CirInst *i=f->blocks[0].inst+k;
     if(i->op!=CIR_LOCAL||!i->id||i->hi>8||(i->imm!=1&&i->imm!=2&&i->imm!=4&&i->imm!=8))continue;
     const Value *v=&s->values[i->id];
-    if(i->id!=s->return_local&&!v->virtual_local&&!v->entry_writer&&!v->block_value&&
+    if(i->id!=s->return_local&&!v->virtual_local&&!v->scalar_writer&&!v->block_value&&
        (!s->dispatch_word||!s->dispatch_word[i->id].value)){
       u[i->id].width=i->imm;
       u[i->id].pred=pred;

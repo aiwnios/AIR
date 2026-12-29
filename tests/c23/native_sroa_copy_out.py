@@ -62,6 +62,39 @@ void report(Error *dst, const char *s, U n, const char **end) {
     *dst = e;
 }
 
+extern U change(U);
+extern void opaque(void);
+/* One non-entry version stays live through a call and a merge. The other
+ * field is genuinely mutable and still belongs to the ordinary slot path. */
+__attribute__((noinline))
+void nonentry(Pair *dst, U x, U route) {
+    if (!route) return;
+    Pair v;
+    v.a = change(x);
+    v.b = x + 7;
+    if (route > 2) v.b ^= 3;
+    opaque();
+    *dst = v;
+}
+/* The later update depends on the previous dynamic value. Even though a
+ * lot of iterations can skip the update, keep the mutable version. */
+__attribute__((noinline))
+void loop_versions(Pair *dst, U x, U route) {
+    if (!route) return;
+    Pair v;
+    v.a = change(x);
+    v.b = 0;
+    for (U j = 0; j < route; ++j) {
+        if ((x + j) & 1) v.a ^= change(j);
+        v.b += v.a;
+    }
+    *dst = v;
+}
+
+static volatile U tick;
+__attribute__((noinline)) U change(U x) { return x * 71 + ++tick; }
+__attribute__((noinline)) void opaque(void) { ++tick; }
+
 #include <stdio.h>
 int main(void) {
     const char *s = "abcdefg";
@@ -73,8 +106,21 @@ int main(void) {
         snapshot(&p, i);
         indices(&a, i);
         report(&e, s, i, i & 1 ? &end : 0);
+        Pair n = {i, i + 1}, l = {i + 2, i + 3};
+        nonentry(&n, i, (i + 1) & 7);
+        loop_versions(&l, i, (i + 1) & 7);
+        printf("%lu %lu %lu %lu\n", n.a, n.b, l.a, l.b);
         printf("%lu %lu %lu %lu\n", a.a[0], a.a[1], checked(i), truth_index(i));
         printf("%lu %lu %d %lu %ld\n", p.a, p.b, e.p == s, e.pos, end - s);
+    }
+    U seed = 0x844c5f0059fd43e5UL;
+    for (U j = 0; j < 1024; ++j) {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+        U route = (seed >> 3) & 15;
+        Pair n = {seed, 2 * seed}, l = {3 * seed, 4 * seed};
+        nonentry(&n, seed, route);
+        loop_versions(&l, seed, route);
+        printf("%lu %lu %lu %lu\n", n.a, n.b, l.a, l.b);
     }
 }
 """
@@ -195,6 +241,11 @@ def main(aircc, host):
                 assert compile_obj(tier, no_scope, ON) == compile_obj(tier, no_scope, OFF)
 
         src.write_text(HEADER + POSITIVE.split("#include", 1)[0])
+        for args in (("-O3", ON), ("-O2", ON), ("-O3", OFF)):
+            asm = sp.check_output([aircc, *args, "-fverbose-asm", "-S", src, "-o", "-"],
+                                  text=True)
+            assert ("AIR SROA SSA nonentry: immutable=1" in asm) == (args == ("-O3", ON)), args
+            assert "AIR SROA SSA loop_versions" not in asm, args
         for flags in (("-O1",), ("-O3", "-fasynchronous-unwind-tables"),
                       ("-O3", "-ffreestanding", "--target=aarch64-linux-gnu")):
             assert compile_obj(*flags, ON) == compile_obj(*flags, OFF), flags

@@ -1194,6 +1194,8 @@ int main(int argc,char **argv) {
       !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_SROA_COPY_OUT,
       sroa_eligible&&sroa_copy_out);
+    cir_options.sroa_ssa_copy_out=sroa_eligible&&sroa_copy_out&&opt_tier==3&&
+      cir_options.schedule!=CIR_SCHEDULE_FAST&&!cir_options.async_unwind&&!module.lto;
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_SROA_SNAPSHOT,
       sroa_eligible&&sroa_snapshot);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_ICACHE_TUNING,

@@ -99,7 +99,7 @@ static bool is_local_data(const Names *s,const char *name) {
 }
 typedef struct {
   unsigned block,av,var;
-  CirId entry_writer, sret_dest;
+  CirId scalar_writer, sret_dest;
   int fixed_frame_offset;
   union {unsigned materialized_block;int32_t block_def_node;}; /* disjoint home policies */
   int32_t shared_node;
@@ -108,7 +108,7 @@ typedef struct {
   bool exported,entry_candidate,entry_read,virtual_local;
   uint8_t private_bytes,vec_bytes;
   bool vec_local:1,is_vec_val:1,vec_local_cand:1,vec_touched:1;
-  bool reg_ret_candidate:1,align_call_result:1;
+  bool reg_ret_candidate:1,align_call_result:1,sroa_copy_out:1;
   bool entry_pointer, reject_pointer, block_value;
   CirType type;
 } Value;
@@ -139,7 +139,7 @@ typedef struct {
   bool has_vector_ops;
   bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg,indirect_ssa;
   bool pn_private_entry_homes;
-  unsigned promoted_locals,block_homes,block_reads,block_writes;
+  unsigned promoted_locals,block_homes,block_reads,block_writes,sroa_immutable;
   const CirCalleeEffects *callee_effects;
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
   unsigned dispatch_scoped,dispatch_promoted,hot_dispatch_promoted,dispatch_words;
@@ -397,7 +397,7 @@ static unsigned get(Fn *s,CirId id) {
      Keep one local read per consuming block, not one per operand.
      A memory load's result is a snapshot, never a reusable memory read. */
   if(s->retain_exports && v->exported && !v->virtual_local && !v->block_value &&
-     !v->entry_writer && v->type.kind==CIR_INT && v->type.bits==64 && v->type.size==8 &&
+     !v->scalar_writer && v->type.kind==CIR_INT && v->type.bits==64 && v->type.size==8 &&
      !v->type.abi && !(v->type.flags&~CIR_UNSIGNED)){
     if(v->materialized_block==s->cur){++s->retained_exports;return v->av;}
     ++s->f.vars[v->var].uses;
@@ -441,11 +441,11 @@ static void entry_local_use(Fn *s,unsigned block,const CirInst *i){
     Value *v=&s->values[i->a];
     if(!v->private_bytes)v->entry_candidate=false;
     else if(i->op==CIR_STORE){
-      if(block!=1||v->entry_writer||!same_forwarded_type(i->type,s->values[i->b].type))
+      if(block!=1||v->scalar_writer||!same_forwarded_type(i->type,s->values[i->b].type))
         v->entry_candidate=false;
-      else v->entry_writer=i->b;
-    }else if(!v->entry_writer||
-             !same_forwarded_type(i->type,s->values[v->entry_writer].type))
+      else v->scalar_writer=i->b;
+    }else if(!v->scalar_writer||
+             !same_forwarded_type(i->type,s->values[v->scalar_writer].type))
       v->entry_candidate=false;
     else v->entry_read=true;
   }
@@ -1123,9 +1123,9 @@ static unsigned lower(Fn *s,const CirInst *i) {
     put(s,AIR_VSET,type,value,0,0,v->var);
     return 0;
   }
-  if(i->op==CIR_LOCAL&&s->values[i->id].entry_writer)return 0;
-  if((i->op==CIR_LOAD||i->op==CIR_STORE)&&s->values[i->a].entry_writer)
-    return i->op==CIR_LOAD?normalize(s,get(s,s->values[i->a].entry_writer),i->type):0;
+  if(i->op==CIR_LOCAL&&s->values[i->id].scalar_writer)return 0;
+  if((i->op==CIR_LOAD||i->op==CIR_STORE)&&s->values[i->a].scalar_writer)
+    return i->op==CIR_LOAD?normalize(s,get(s,s->values[i->a].scalar_writer),i->type):0;
   if(s->has_vector_ops){
     unsigned result=lower_vector(s,i);
     if(result!=UINT_MAX)return result;
@@ -1640,7 +1640,7 @@ static void cross_entry_locals(Fn *s){
       const CirInst *i=&block->inst[k];
       if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
       Value *v=&s->values[i->a];
-      if(v->block!=1||!v->private_bytes||v->virtual_local||v->entry_writer)continue;
+      if(v->block!=1||!v->private_bytes||v->virtual_local||v->scalar_writer)continue;
       Candidate *p=plan+i->a;
       if(!p->type.kind){
         if(b||i->op!=CIR_STORE)p->reject=true;
@@ -1697,7 +1697,7 @@ static void plan_block_provenance(Fn *s){
       if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
       Value *v=&s->values[i->a];
       bool epoch=s->inline_local&&s->inline_local[i->a];
-      if(!v->private_bytes||v->entry_writer)continue;
+      if(!v->private_bytes||v->scalar_writer)continue;
       if(!s->block_provenance&&!epoch){
         /* A private pointer temporary in a return block cannot be
            loop-carried. Keep its value even if this join is laid out
@@ -1874,6 +1874,7 @@ static void prepare(Fn *s) {
            !(i->subop&CIR_LOCAL_ADDR_TAKEN)){
           v->private_bytes=(uint8_t)i->imm;
           v->entry_candidate=j==0&&s->promote_entry_locals;
+          v->sroa_copy_out=(i->subop&CIR_LOCAL_SROA_COPY_OUT)!=0;
         }
         if(i->op==CIR_VECTOR_LANE||i->op==CIR_VECTOR_SPLAT||
            i->op==CIR_VECTOR_BLENDV||(i->op==CIR_VECTOR_MEM&&i->id)){
@@ -2004,11 +2005,11 @@ static void prepare(Fn *s) {
   if(s->promote_entry_locals){
     for(unsigned n=1;n<c->next_id;n++){
       Value *v=&s->values[n];
-      if(!v->entry_candidate||!v->entry_read||!v->private_bytes)v->entry_writer=0;
+      if(!v->entry_candidate||!v->entry_read||!v->private_bytes)v->scalar_writer=0;
       else if(v->exported){
         /* Any interblock use of the local address now consumes only the
            store operand, whose entry definition dominates the read. */
-        s->values[v->entry_writer].exported=true;v->exported=false;
+        s->values[v->scalar_writer].exported=true;v->exported=false;
       }
     }
   }
@@ -2036,7 +2037,7 @@ static void prepare(Fn *s) {
   }
   for(unsigned n=1;n<c->next_id;n++){
     Value *v=&s->values[n];
-    if(!s->rematerialize_frame||!v->exported||v->virtual_local||v->entry_writer||
+    if(!s->rematerialize_frame||!v->exported||v->virtual_local||v->scalar_writer||
        n==s->return_local||(private_frame_only&&!large_frame&&!v->private_bytes))
       v->fixed_frame=false;
     if(v->fixed_frame){
@@ -2364,7 +2365,7 @@ static void translate(Fn *s) {
   if(!s->debug)cir_loop_stage(c,&loop);
   if(loop.ready){
     const Value *home=&s->values[loop.home];
-    if(home->entry_writer||(home->virtual_local&&
+    if(home->scalar_writer||(home->virtual_local&&
        (home->var>=f->nvars||!cir_shared_i64(home->type)||f->vars[home->var].type!=AIR_I64)))
       loop.ready=0;
     else{
@@ -2391,7 +2392,7 @@ static void translate(Fn *s) {
   for(unsigned h=0;h<phi.count;h++){
     const Value *home=&s->values[phi.phi[h].home];
     unsigned kind=phi.phi[h].refs[2].type;
-    if(home->entry_writer||(home->virtual_local&&
+    if(home->scalar_writer||(home->virtual_local&&
        (home->var>=f->nvars||f->vars[home->var].type!=air_cir_phi_air_word(kind)||
         cir_phi_integer_kind(home->type)!=kind)))phi.count=0;
   }
@@ -4367,7 +4368,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       fprintf(out,"\t# AIR scalar ABI call results %s: %u\n",s.src->name,s.raw_calls);
     if(s.direct_scalar_homes&&(s.verbose_asm||options->opt_stats)){
       unsigned immutable=0;
-      for(CirId id=1;id<s.src->next_id;id++)immutable+=!!s.values[id].entry_writer;
+      for(CirId id=1;id<s.src->next_id;id++)immutable+=!!s.values[id].scalar_writer;
       fprintf(out,"\t# AIR direct scalar homes %s: immutable=%u mutable=%u\n",
                   s.src->name,immutable,s.promoted_locals);
     }
@@ -4383,6 +4384,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
               s.src->name,s.inner_promoted,s.inline_epochs);
     if(s.verbose_asm&&s.inner_mem2reg)
       fprintf(out,"\t# AIR C nonentry initialization %s: homes=%u\n",s.src->name,s.inner_promoted);
+    if(s.sroa_immutable&&(s.verbose_asm||options->opt_stats))
+      fprintf(out,"\t# AIR SROA SSA %s: immutable=%u\n",s.src->name,s.sroa_immutable);
     if(s.verbose_asm&&s.scoped_mem2reg)
       fprintf(out,"\t%s AIR scoped C mem2reg %s: locals=%u\n",
               s.target==CIR_TARGET_X86_64?"#":"//",s.src->name,s.promoted_locals);
@@ -5164,7 +5167,7 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
       air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_COPY_OUT),
       air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_SNAPSHOT),
       options->large_dispatch_slots==2&&options->indirect_mem2reg&&
-        air_features_test(sroa,AIR_OPT_FEATURE_WIDE_FLOW));
+        air_features_test(sroa,AIR_OPT_FEATURE_WIDE_FLOW),options->sroa_ssa_copy_out);
   }
   changed|=cir_lower_x87(m,touched);
   return changed;

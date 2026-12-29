@@ -449,6 +449,7 @@ static bool cir_sroa_duplicate_zeros(CirFn *fn, const CirSroaCand *cands,
 }
 
 static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,bool snapshot,
+                              bool ssa_copy_out,
                               unsigned *locals_split_out,
                               unsigned *slices_created_out, bool *retry) {
   if (!fn || !fn->len || fn->ms_abi ||
@@ -776,7 +777,9 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
         CirId nid = fn->next_id++;
         eb->inst[pos++] = (CirInst){
             .op = CIR_LOCAL,
-            .subop = CIR_LOCAL_NO_ESCAPE | CIR_LOCAL_SCALAR,
+            .subop = CIR_LOCAL_NO_ESCAPE | CIR_LOCAL_SCALAR |
+                ((ssa_copy_out && cd->copy_out && cd->slices[s].ty.kind != CIR_FLOAT) ?
+                 CIR_LOCAL_SROA_COPY_OUT : 0),
             .id = nid,
             .type = cd->ptr_ty,
             .imm = cd->slices[s].size,
@@ -896,9 +899,10 @@ decline:
 
 static inline bool cir_sroa_function(CirFn *fn,bool copy_out,bool snapshot,unsigned *locals,
                                      unsigned *slices,bool *retry){
-  return cir_sroa_function_mode(fn,false,copy_out,snapshot,locals,slices,retry);
+  return cir_sroa_function_mode(fn,false,copy_out,snapshot,false,locals,slices,retry);
 }
-static bool cir_sroa_module(CirModule *m,bool *touched,bool copy_out,bool snapshot,bool labels) {
+static bool cir_sroa_module(CirModule *m,bool *touched,bool copy_out,bool snapshot,bool labels,
+                            bool ssa_copy_out) {
   if (!m) return false;
   bool any = false;
   unsigned total_locals = 0, total_slices = 0;
@@ -908,7 +912,8 @@ static bool cir_sroa_module(CirModule *m,bool *touched,bool copy_out,bool snapsh
      * sweep changed storage; the cap bounds compile work on pathological TUs. */
     for (unsigned pass = 0; pass < 8; pass++) {
       bool retry = false;
-      if (!cir_sroa_function_mode(m->fns[f],labels,copy_out,snapshot, &total_locals, &total_slices, &retry))
+      if (!cir_sroa_function_mode(m->fns[f],labels,copy_out,snapshot,ssa_copy_out,
+                                  &total_locals,&total_slices,&retry))
         break;
       fn_any = true;
       if (!retry) break;

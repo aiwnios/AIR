@@ -126,6 +126,7 @@ enum {
   CIR_LOCAL_SINGLE_DEF = 1u << 2, /* AST proved: never mutated after initializer */
   CIR_LOCAL_ADDR_TAKEN = 1u << 3, /* AST proved: address taken / escaped */
   CIR_LOCAL_PLAIN_RECORD = 1u << 4, /* No volatile, atomic or segmented subobjects. */
+  CIR_LOCAL_SROA_COPY_OUT = 1u << 5, /* Scoped SSA may consider a non-entry scalar version. */
 };
 
 typedef struct {
@@ -344,6 +345,7 @@ typedef struct {
   bool async_unwind, sibling_calls, forward_local_stores, prefer_c_fallthrough;
   bool function_sections, data_sections, source_heat_hints;
   bool shared_ssa, leaf_ssa, shared_licm, scalar_mem2reg, scoped_mem2reg;
+  bool sroa_ssa_copy_out; /* Share the scalar-version planner for opt-in O3 copy-out. */
   bool cross_licm_o3; /* Native C O3 only, within the existing scalar cross-SSA gate. */
   /* Same-block private definitions: explicit all, automatic dispatch, or off. */
   uint8_t block_provenance;

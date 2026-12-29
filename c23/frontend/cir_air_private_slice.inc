@@ -48,7 +48,7 @@ static void slice_plan(Fn *s,SlicePlan *p){
       if(t->op==CIR_SWITCH&&i->op==CIR_STORE&&slice_word(i->type)&&
          slice_word(s->values[i->b].type)){
         const Value *v=&s->values[i->a];
-        if(v->block==1&&v->fixed_frame&&v->private_bytes==4&&!v->virtual_local&&!v->entry_writer)
+        if(v->block==1&&v->fixed_frame&&v->private_bytes==4&&!v->virtual_local&&!v->scalar_writer)
           p->blocks[j].stored=i->a;
       }
     }

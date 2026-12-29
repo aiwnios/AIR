@@ -11,7 +11,7 @@ static void plan_scalar_mem2reg(Fn *s) {
   unsigned count=0;
   for(unsigned id=1;id<c->next_id;++id) {
     Value *v=&values[id];
-    if(!v->private_bytes||v->entry_writer||v->block!=1)continue;
+    if(!v->private_bytes||v->scalar_writer||v->block!=1)continue;
     if(count==LIMIT)return;
     v->var=count;
     locals[count++]=v;
@@ -44,7 +44,7 @@ static void plan_scalar_mem2reg(Fn *s) {
                             cir_returns_twice(i)))||i->op==CIR_TLS_ADDR)return;
       if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
       Value *v=&values[i->a];
-      if(!v->private_bytes||v->block!=1||v->entry_writer)continue;
+      if(!v->private_bytes||v->block!=1||v->scalar_writer)continue;
       unsigned k=v->var;
       uint64_t bit=UINT64_C(1)<<k;
       if(!(candidates&bit))continue;

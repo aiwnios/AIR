@@ -16,9 +16,9 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
   typedef struct {
     Value *v;
     CirType type;
-    unsigned first_access;
+    uint16_t first_access,writer; /* bounded block and CIR value IDs */
     uint8_t accesses;
-    bool crosses_blocks,decl_seen;
+    bool crosses_blocks,decl_seen,writer_veto;
   } Slot;
   const CirFn *c=s->src;
   /* Large dispatch loops often mix address-taken objects with private
@@ -34,7 +34,7 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
   unsigned count=0,nedges=0,nindirect=0;
   for(unsigned id=1;id<c->next_id;++id){
     Value *v=&s->values[id];
-    if((verified?!verified[id]:!v->private_bytes)||v->entry_writer||(verified&&v->virtual_local)||v->block!=1)continue;
+    if((verified?!verified[id]:!v->private_bytes)||v->scalar_writer||(verified&&v->virtual_local)||v->block!=1)continue;
     if(count==MAX_SLOTS)return;
     ids[count++]=(uint16_t)id;
   }
@@ -42,7 +42,7 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
   if(!verified&&(s->inner_mem2reg||s->inline_local))
     for(unsigned id=1;id<c->next_id&&count<MAX_SLOTS;++id){
       Value *v=&s->values[id];
-      if(!v->private_bytes||v->entry_writer||v->block<=1||
+      if(!v->private_bytes||v->scalar_writer||v->block<=1||
          (!s->inner_mem2reg&&!s->inline_local[id]))continue;
       ids[count++]=(uint16_t)id;
     }
@@ -189,8 +189,21 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
       slot->type=i->type;
       if(!slot->first_access)slot->first_access=b+1;
       else slot->crosses_blocks|=slot->first_access!=b+1;
-      if(i->op==CIR_STORE)blocks[b].defs[word]|=bit;
-      else { reads[word]|=bit; blocks[b].needs[word]|=bit&~blocks[b].defs[word]; }
+      if(i->op==CIR_STORE){
+        blocks[b].defs[word]|=bit;
+        if(slot->v->sroa_copy_out){
+          /* The operand and store execute together, or the operand is
+             invocation-invariant because its entry block runs only once.
+             An operand from another loop block could get a newer version
+             along a path skipping this store. Likewise a prior read in this
+             block could see the old version. */
+          unsigned def=s->values[i->b].block;
+          if(slot->writer||!b||(def!=b+1&&def!=1)||
+             (blocks[b].needs[word]&bit)||i->type.abi||s->values[i->b].type.abi)
+            slot->writer_veto=true;
+          else slot->writer=i->b;
+        }
+      }else { reads[word]|=bit; blocks[b].needs[word]|=bit&~blocks[b].defs[word]; }
     }
   }
   bool precise=(verified||s->indirect_ssa)&&nindirect&&ntargets;
@@ -385,8 +398,19 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
          !blocks[v->block-1].reached)continue;
       ++s->inner_promoted;
     }
-    v->type=slots[i].type;v->exported=false;v->virtual_local=true;
-    s->promoted_locals++;
+    CirId writer=slots[i].writer;
+    if(!nindirect&&!blocks[0].pred&&!dispatch&&i<=entry_count&&writer&&!slots[i].writer_veto){
+      /* Must-def just proved this unique store reaches every read. Consume
+         the existing immutable CIR value path, not a second mutable home.
+         Multi-definition or unproved slices retain ordinary scoped SSA. */
+      v->scalar_writer=writer;
+      if(v->exported)s->values[writer].exported=true;
+      v->fixed_frame=v->exported=false;
+      ++s->sroa_immutable;
+    }else{
+      v->type=slots[i].type;v->exported=false;v->virtual_local=true;
+      s->promoted_locals++;
+    }
   }
 done:
   free(birth);free(scratch);
