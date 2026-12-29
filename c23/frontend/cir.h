@@ -321,6 +321,7 @@ typedef struct {
   bool direct_scalar_params; /* d.txt P1: bind read-only scalar params directly */
   bool mem_origin_census; /* d.txt P0: print declaration-level origin census */
   bool direct_scalar_locals; /* experimental shared entry-prefix read-only locals */
+  bool pair_leaves; /* Native SysV two-INTEGER leaf lowering. */
   bool sroa_record_snapshot; /* source-only request for record qualifier facts */
   bool sroa_word_copy_out; /* source-only plain record facts for bounded word copies */
 } CirModule;

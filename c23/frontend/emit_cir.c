@@ -276,7 +276,9 @@ static CV ctmp(CL *c,Type *t,SrcLoc l){
      automatic storage to bytes. Other emitters retain their old layout. */
   if(c->m->llvm_source_name&&t->kind==TY_ARRAY&&t->size>=16&&align<16)align=16;
   CirInst loc_inst={.op=CIR_LOCAL,.type=cir_type(c->ptr),.imm=t->size?t->size:1,.hi=align,.loc=l};
-  if(c->m->sroa_record_snapshot&&t->kind==TY_STRUCT&&t->size==24&&align==8){
+  if(t->kind==TY_STRUCT&&align==8&&
+     ((c->m->sroa_record_snapshot&&t->size==24)||
+      (c->m->pair_leaves&&t->size==16&&c->f->result.size==16&&!c->inline_active&&!c->fn_escape_barrier))){
     unsigned budget=32;
     if(cplain_snapshot_type(t,&budget))loc_inst.subop|=CIR_LOCAL_PLAIN_RECORD;
   }

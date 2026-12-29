@@ -1327,6 +1327,10 @@ int main(int argc,char **argv) {
   }
   /* Three live words are a separate profitability decision. At O2 only
      eliminate single-word staging, leaving aggregate copies intact. */
+  module.pair_leaves=native_cross_c&&native_cross_x64&&opt_tier>=2&&direct_scalar_homes>=0&&
+    cir_options.scoped_mem2reg&&!cir_options.async_unwind&&!cir_options.frame_pointer&&!debug&&
+    !cir_options.pgo_gen_path&&!cir_options.pgo_use_path&&!module.lto&&
+    cir_options.schedule!=CIR_SCHEDULE_FAST;
   module.sroa_word_copy_out=cir_options.sroa_ssa_copy_out&&cir_options.scoped_mem2reg;
   module.sroa_record_snapshot=opt_tier==3&&cir_options.scoped_mem2reg&&
     !cir_options.async_unwind&&!module.lto&&

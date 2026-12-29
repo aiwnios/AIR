@@ -152,6 +152,7 @@ typedef struct {
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
   unsigned dispatch_scoped,dispatch_promoted,hot_dispatch_promoted,dispatch_words;
   DispatchWord *dispatch_word;
+  struct PairPlan *pair;
   RegwordLocal *regword_local;unsigned raw_locals;
   uint8_t *dispatch_raw_call;unsigned raw_calls;uint64_t raw_param_mask;
   bool scalar_abi_carriers,scalar_record_result;
@@ -796,6 +797,7 @@ static unsigned scalar_mem_aux(CirType t,unsigned width,bool load) {
 #include "cir_air_shared.inc"
 static unsigned cir_block_succs(const CirFn *, unsigned, unsigned *, unsigned);
 #include "cir_sroa.inc"
+#include "cir_air_pair.inc"
 static unsigned widen_abi(Fn *s,unsigned p,CirType t){
   if(awide(t))return whome(s,wnorm(s,wread(s,p),t),t);
   return p;
@@ -1069,6 +1071,15 @@ static unsigned lower(Fn *s,const CirInst *i) {
       if(w.shift)v=put(s,AIR_SHR,AIR_U64,v,rawimm(s,w.shift),0,0);
       return normalize(s,v,i->type);
     }
+  }
+  if(s->pair){
+    if(i->op==CIR_LOAD){
+      unsigned off=s->pair->value[i->a].offset;
+      unsigned v=pair_word(s,i->a,off/8);
+      if(off&7)v=put(s,AIR_SHR,AIR_U64,v,rawimm(s,(off&7)*8),0,0);
+      return normalize(s,v,i->type);
+    }
+    if(i->op==CIR_STORE||i->op==CIR_COPY||s->pair->value[i->id].root)return 0;
   }
   if(s->regword_local){
     if(i->id&&s->regword_local[i->id].root)return 0;
@@ -2058,7 +2069,12 @@ static void prepare(Fn *s) {
   if(s->dispatch_only_provenance && !large_switch &&
      !(indirect_dispatch && label_blocks>16))s->block_provenance=false;
   plan_block_provenance(s);
+#if !AIR_EXPERIMENTAL_SHARED_CIR_LOOP && !AIR_EXPERIMENTAL_SHARED_CIR_PHI
+  if(s->module&&s->module->pair_leaves&&s->target==CIR_TARGET_X86_64&&
+     !s->llvm_module&&!s->placement&&!s->module->lto)s->pair=pair_plan(s);
+#endif
   for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local)s->values[n].var=f->nvars++;
+  if(s->pair){s->pair->first_var=f->nvars;f->nvars+=2*c->nparams;}
   f->vars=calloc(f->nvars?f->nvars:1,sizeof *f->vars); f->varcap=f->nvars;
   if(!f->vars||!f->block)fe_error(s->at,"out of memory");
   for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local){
@@ -2427,6 +2443,12 @@ static void translate(Fn *s) {
       }
       for(size_t p=0;p<c->nparams;p++)if(empty_abi(c->params[p])) {
         s->args[p]=frame(s,1,c->params[p].align);
+      }else if(s->pair){
+        for(unsigned lane=0;lane<2;lane++){
+          unsigned var=s->pair->first_var+2*p+lane;
+          f->vars[var]=(AirVar){AIR_U64,1};
+          put(s,AIR_VSET,AIR_U64,words[s->param_slot[p]+lane],0,0,var);
+        }
       }else if(p<64&&(s->raw_param_mask&(UINT64_C(1)<<p))){
         s->args[p]=words[s->param_slot[p]];
       }else if(s->param_abi[p]&&!air_x64_vec_abi_bytes(s->param_abi[p])){
@@ -2585,7 +2607,9 @@ static void translate(Fn *s) {
     }
     case CIR_RETURN:
       out->exit=term_exit;
-      if(term_value&&!empty_abi(c->result)&&
+      if(s->pair){
+        out->result=pair_result(s,term_value);
+      }else if(term_value&&!empty_abi(c->result)&&
          (s->values[term_value].vec_local||s->values[term_value].is_vec_val)&&
          air_x64_vec_abi_bytes(f->sysv_ret_abi)&&
          s->values[term_value].vec_bytes==c->result.size){
@@ -4265,6 +4289,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.src=&regleaf.fn;
     }
     translate(&s);
+    if(s.pair&&s.verbose_asm)fprintf(out,"\t# AIR pair ABI leaf %s: params=%zu\n",s.src->name,s.src->nparams);
     if(s.verbose_asm&&s.pn_private_entry_homes)fprintf(out,"\t# AIR tail framed locals %s: promoted=%u\n",s.src->name,s.promoted_locals);
     /* Previously a dummy 8-byte reservation forced rbp, costing at least
        32 bytes of actual frame growth in an otherwise register-only leaf.
@@ -4865,7 +4890,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       out=saved_out;
     }
     cir_air_free_lowered_core(&s.f);
-    free(regleaf.inst);
+    free(s.pair);free(regleaf.inst);
     free(s.debug_locs);free(s.debug_rows);
     free(s.tail_source);free(s.tail_shift);free(s.tail_no_store);free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.regword_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
     if(hazard_certs){

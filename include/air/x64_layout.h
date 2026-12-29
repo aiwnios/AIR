@@ -483,6 +483,7 @@ struct X64Layout {
   int saved_gpr_list[AIR_X64_MAX_SAVED_GPRS+4]; /* classic saves four more than native SysV */
   uint16_t classic_pop;
   uint8_t void_return, narrow_store_load, scalar_fp_mem, tmp2_used; /* Resolved at native layout admission. */
+  uint8_t pair_return; /* Only frame users are terminal two-word results. */
   int n_saved_gprs;
   int saved_gpr_bytes;
   int saved_xmm_list[AIR_X64_MAX_SAVED_XMMS];
@@ -676,6 +677,50 @@ static inline void x64_arg_scratch_dispose(X64ArgScratch *s) {
   *s=(X64ArgScratch){0};
 }
 
+/* A private SysV return home is redundant when every return block does
+ * nothing except assemble the result from scalar homes or literals. Check
+ * the final AIR after all optimizations. No address may be used elsewhere,
+ * even in a non-return block. Keep the ordinary path for other layouts. */
+static int x64_pair_returns(const AirFunction *f) {
+  if (AIR_X64_WIN64 || f->frame_size != 16 ||
+      !air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_PAIR_RETURN) ||
+      f->sysv_ret_abi != (AIR_ABI_INTEGER | (AIR_ABI_INTEGER << 2)) ||
+      f->abi_profile || f->param_stack || f->is_vararg || f->ncalls ||
+      f->nasms || f->npins || f->has_setjmp || f->x64_gnu_setjmp ||
+      f->extra_frame || f->neg_span || f->x64_cfi || f->x64_debug ||
+      f->nb > 48 || f->nv > 512 || f->bc_fail_fn) return 0;
+  unsigned returns = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = f->block + k;
+    unsigned stores = 0;
+    for (unsigned i = b->start; i < b->end; i++) {
+      const AirValue *v = f->v + i;
+      if (b->exit != AIR_RET) {
+        if (v->op == AIR_FRAME_ADDR) return 0;
+        continue;
+      }
+      switch (v->op) {
+      case AIR_NOP: case AIR_FRAME_ADDR: case AIR_IMM: case AIR_VGET: break;
+      case AIR_STORE: {
+        const AirValue *x = f->v + v->b, *addr = f->v + v->a;
+        if (stores >= 2 || v->aux != 8 || v->imm ||
+            addr->op != AIR_FRAME_ADDR || addr->imm != (uint64_t)-16 + 8*stores ||
+            (!stores && b->result != v->a) || x->type != AIR_U64 ||
+            (x->op != AIR_VGET && (x->op != AIR_IMM || x->symbol_kind))) return 0;
+        stores++;
+        break;
+      }
+      default: return 0;
+      }
+    }
+    if (b->exit == AIR_RET) {
+      if (stores != 2) return 0;
+      returns++;
+    }
+  }
+  return returns != 0;
+}
+
 /* Keep the scope narrow: compiler-owned integer slots in a short pure
  * leaf. Registers reserved here are unavailable to every block's SSA
  * allocator and to fixed-register instructions in this function. */
@@ -747,6 +792,9 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
         arg_last_def[v->imm] = i;
         if (a->last[i] > arg_last_use[v->imm]) arg_last_use[v->imm] = a->last[i];
       }
+      break;
+    case AIR_FRAME_ADDR:
+      if (!l->pair_return) return 0;
       break;
     case AIR_VGET:
       used |= 1u << v->imm;
@@ -2572,6 +2620,8 @@ static int x64_local_vector_bridge(const AirFunction *f, const AirAllocation *a,
          x64_next_direct_use(f, a, l, id, call + 1, end - 1) < end - 1;
 }
 
+static inline int x64_terminal_cmp(const AirFunction *,const AirAllocation *,const AirBlock *);
+
 static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                               X64Layout *L, X64ArgScratch *scratch, int classic,
                               const int *assigned, unsigned nassigned, X64Holes *holes) {
@@ -2723,7 +2773,12 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   if (!have_fn_flags)
     for (unsigned i = 0; i < f->nv && !live_frame_ref; i++)
       live_frame_ref = a->last[i] && f->v[i].op == AIR_FRAME_ADDR;
-  int needs_frame_storage = live_frame_ref || (f->frame_size > 0 && !f->cir_frame_private) ||
+  if (live_frame_ref && !assigned && !L->holes && !L->abi.explicit_profile &&
+      L->tmp0 == 0 && x64_pair_returns(f)) {
+    L->pair_return = 1;
+    live_frame_ref = 0;
+  }
+  int needs_frame_storage = live_frame_ref || (f->frame_size > 0 && !f->cir_frame_private && !L->pair_return) ||
       f->neg_span > 0 || f->extra_frame > 0 || f->nasms || f->has_setjmp || f->x64_gnu_setjmp;
   for (unsigned c = 0; !needs_frame_storage && c < f->ncalls; c++)
     if (f->calls[c].sysv_ret_abi) needs_frame_storage = 1;
@@ -2804,7 +2859,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   air_plan_native_operands(f, a, 1);
   unsigned frame_weights[X64_FRAME_WORDS] = {0};
   unsigned n_frame_slots = 0;
-  uint64_t frame_candidates = (n_cs || holes)
+  uint64_t frame_candidates = !L->pair_return && (n_cs || holes)
       ? x64_frame_weights_ex(f, a, frame_weights, L->frame_slot_offs, &n_frame_slots)
       : 0;
   L->n_frame_slots = (uint8_t)n_frame_slots;
@@ -3291,6 +3346,10 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       int clobbers = precomputed ? a->reg[i] : 0;
       const X64ClobberRecord *rec = precomputed ? &clobber_records[i - b->start] : NULL;
       a->reg[i] = -1;
+      /* The branch consumes the comparison directly. With four argument
+       * words resident, reserving a third temporary for the unmaterialized
+       * boolean can be the only reason for a frame. */
+      if (L->pair_return && i == b->result && x64_terminal_cmp(f,a,b) >= 0) continue;
       if (a->spill[i] == AIR_FRAME_FOLDED) continue;
       if (!a->last[i] || v->op == AIR_IMM || v->op == AIR_NOP ||
           v->op == AIR_VSET || v->op == AIR_PIN_SET || v->op == AIR_STORE ||
@@ -6810,6 +6869,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       if (s->len != pre_seg_len) { zf_val = -1; cmp_val = -1; }
       const AirValue *v = &f->v[i];
       if (keep_value_offsets) off->value[i] = s->len;
+      if (L->pair_return && b->exit == AIR_RET) continue;
       if(L->holes && L->holes->residency && L->holes->residency->trace>=3){
         const X64RaBinding *ra=L->holes->residency;
         int h=v->op==AIR_VSET||v->op==AIR_VGET?(int)v->imm:-1;
@@ -10059,6 +10119,18 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         } else if(f->sysv_ret_abi==AIR_ABI_SSE128){
           unsigned src=x64_read_gpr(s,f,a,L,b->result,L->tmp0);
           x64_movdqu_ldst(s,ret_x,src,0,0);
+        } else if (L->pair_return) {
+          /* Read immutable block-entry homes, not transient VGET copies.
+           * RAX is reserved scratch, so writing it first cannot destroy
+           * either home, even when the first source is RDX. */
+          unsigned lane = 0;
+          for (unsigned i = b->start; i < b->end; i++) if (f->v[i].op == AIR_STORE) {
+            unsigned dst = x64_ret_gpr(L, lane++);
+            const AirValue *x = f->v + f->v[i].b;
+            if (x->op == AIR_IMM) x64_imm(s, dst, x->imm);
+            else if (a->var_reg[x->imm] >= 0) x64_mov(s, dst, (unsigned)a->var_reg[x->imm]);
+            else x64_load_mem(s, dst, 5, x64_var_disp(L, a->var_slot[x->imm]), 8, 0);
+          }
         } else if(f->sysv_ret_abi){
           unsigned base=L->tmp0;
           unsigned r0=x64_ret_gpr(L,0), r1=x64_ret_gpr(L,1);
