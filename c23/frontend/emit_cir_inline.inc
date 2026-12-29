@@ -934,12 +934,112 @@ static bool cinline_body_writes(const Stmt *s,const Var *v){
   }
   return false;
 }
+/* A byte parameter has a small, exhaustive domain. For an already admitted
+   branchy leaf inside a loop, one shared byte table can replace the whole
+   decision tree at each expansion. Keep cheap predicates as arithmetic.
+   Only signed int operations on small operands are accepted. With at most
+   80 nodes, even a sum of all the literals cannot overflow int. */
+static bool cinline_map_expr(const Expr *e,const Var *key,unsigned *left){
+  if(!e||!*left||e->source_truth)return false;
+  --*left;
+  if(e->kind==X_VAR)return e->var==key;
+  if(e->type->kind!=TY_INT||e->type->bits!=32||e->type->uns)return false;
+  switch(e->kind){
+  case X_INT:return e->integer<=65535;
+  case X_CAST:return !e->of_type&&!e->posit_bits&&cinline_map_expr(e->a,key,left);
+  case X_ADD:case X_SUB:case X_LT:case X_LE:case X_GT:case X_GE:
+  case X_EQ:case X_NE:case X_LAND:case X_LOR:
+    return cinline_map_expr(e->a,key,left)&&cinline_map_expr(e->b,key,left);
+  default:return false;
+  }
+}
+static const Expr *cinline_map_result(const Stmt *s,Type *result){
+  if(s&&s->kind==S_BLOCK&&!s->next)s=s->body;
+  if(!s||s->kind!=S_RETURN||s->next||!s->expr)return NULL;
+  const Expr *e=s->expr;
+  if(e->kind==X_CAST&&e->type==result&&!e->of_type&&!e->posit_bits)e=e->a;
+  return e;
+}
+static __attribute__((noinline)) const char *cinline_map_build(CL *c,const Var *fn,const Var *key){
+  Type *result=fe_var_definition_type(fn)->base;
+  unsigned left=80,compound=0;
+  const Stmt *s=fn->body->body;
+  for(;s&&s->kind==S_IF;s=s->next){
+    if(s->other||!cinline_map_expr(s->expr,key,&left)||
+       !cinline_map_expr(cinline_map_result(s->body,result),key,&left))return NULL;
+    if(s->expr->kind==X_LAND||s->expr->kind==X_LOR)++compound;
+  }
+  const Expr *last=cinline_map_result(s,result);
+  /* Charge the 256 bytes only for at least three compound tests. */
+  if(compound<3||!last)return NULL;
+  bool neg=last->kind==X_NEG;
+  if(neg){
+    if(last->type->kind!=TY_INT||last->type->bits!=32||last->type->uns)return NULL;
+    last=last->a;
+  }
+  if(last->kind!=X_INT||last->type->kind!=TY_INT||last->type->bits!=32||
+     last->type->uns||last->integer>(neg?128:127))return NULL;
+  int64_t fallback=neg?-(int64_t)last->integer:(int64_t)last->integer;
+  CHome binding={.var=key,.has_const=true};
+  CL eval={.homes=&binding};
+  unsigned char data[256];
+  for(unsigned i=0;i<256;i++){
+    binding.const_val=i;
+    int64_t value=fallback;
+    for(const Stmt *q=fn->body->body;q!=s;q=q->next){
+      int64_t match;
+      if(!cstatic_eval_const(&eval,q->expr,&match))return NULL;
+      if(match){
+        if(!cstatic_eval_const(&eval,cinline_map_result(q->body,result),&value)||
+           value < -128||value > 127)return NULL;
+        break;
+      }
+    }
+    data[i]=(unsigned char)value;
+  }
+  char *name=fe_alloc(48);
+  snprintf(name,48,".Lc23_map.%zu",c->m->ndata);
+  unsigned char *bytes=fe_alloc(sizeof data);
+  memcpy(bytes,data,sizeof data);
+  cir_add_data(c->m,(CirData){.name=name,.size=sizeof data,.align=1,
+                              .internal=true,.readonly=true,.bytes=bytes});
+  return name;
+}
+static const char *cinline_byte_map(CL *c,const CInlinePlan *p){
+  const Var *key=p->params[0];
+  Type *t=key->type,*r=fe_var_definition_type(p->fn)->base;
+  if(t->kind!=TY_INT||t->bits!=8||!t->uns||t->rank!=1||
+     r->kind!=TY_INT||r->bits!=32||p->fn->locals||
+     !p->fn->body->body||p->fn->body->body->kind!=S_IF||p_is_ice((Expr*)p->args[0]))return NULL;
+  /* Cache failures too, bounding evaluation work per module. */
+  for(unsigned i=0;i<C_BYTE_MAP_LIMIT;i++){
+    CByteMap *map=&c->maps[i];
+    if(!map->fn){
+      map->fn=p->fn;
+      map->name=cinline_map_build(c,p->fn,key);
+    }
+    if(map->fn==p->fn)return map->name;
+  }
+  return NULL;
+}
 static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){
   CV args[CINLINE_PARAMS];
   /* Evaluate each runtime argument once in caller scope, before installing new
      parameter homes. A parameter also used as an output still gets a
      separate ordinary C object, changed only by that asm's writeback. */
   for(size_t n=0;n<p->nparams;n++)if(!p->omit_initial[n])args[n]=cexpr(c,p->args[n]);
+  if(c->cont&&p->native&&p->structured&&p->nparams==1&&!p->omit_initial[0]&&
+     c->m->merge_switch_returns&&c->m->inline_small&&!p->callback_origin){
+    const char *map=cinline_byte_map(c,p);
+    if(map){
+      SrcLoc at=call->loc;
+      CV key=ccast(c,p->args[0]->type,args[0],p->params[0]->type,at);
+      CV index=ccast(c,p->params[0]->type,key,c->u64,at);
+      CV base=ci(c,(CirInst){.op=CIR_SYMBOL,.type=cir_type(c->ptr),.sym=map,.loc=at});
+      Type *byte=fe_integer(8,false,1);
+      return ccast(c,byte,cload(c,byte,cptroff(c,base,index,at),at),call->type,at);
+    }
+  }
   CHome *outer=c->homes;
   size_t outer_count=c->home_count;
   CInlineActive active={p->fn,c->inline_active,p->callback_origin||

@@ -38,6 +38,8 @@ typedef struct CNamedControl {
 } CNamedControl;
 typedef struct CAsmLink CAsmLink;
 typedef struct CCallbacks CCallbacks;
+enum { C_BYTE_MAP_LIMIT=8 };
+typedef struct {const Var *fn;const char *name;} CByteMap;
 typedef struct CSwitch {struct CSwitch *prev;CCase *cases,*def;} CSwitch;
 typedef struct {
   CB end;
@@ -58,6 +60,7 @@ typedef struct {
   const CInlineReturn *inline_return;
   const CInlineActive *inline_active;
   CCallbacks *callbacks;
+  CByteMap *maps;
   unsigned inline_budget,dispatch_cost,inline_leaf_cost;
   CAsmLink *crossasm;CV cross_home[16];bool cross_named;
   unsigned unroll_budget,unroll_max_trip,peel_budget,trace_budget;
@@ -1513,6 +1516,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
   bool direct_scalar_opt = m->direct_scalar_params;
   CMemOriginCensus census = {0};
   CMemOriginCensus *census_ptr = m->mem_origin_census ? &census : NULL;
+  CByteMap maps[C_BYTE_MAP_LIMIT]={0};
   CirLiteralIndex literal_index={0};
   m->literal_index=&literal_index;
   if(m->constant_byte_order!=CIR_BYTES_UNKNOWN)
@@ -1562,7 +1566,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
     for(Var *p=ft->params;p;p=p->next)params[j++]=cir_type(ft->ms_abi&&p->type->kind==TY_VECTOR?pointer:p->type->transparent_union?p->type->fields->type:
         ft->old_style?fe_default_arg_type(p->type):p->type);
     CHome inline_homes[C_HOME_INLINE];
-    CL c={.home_inline=inline_homes,.m=m,.fn=v,.callbacks=callbacks,.inline_budget=m->inline_small?4096u:512u,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
+    CL c={.maps=maps,.home_inline=inline_homes,.m=m,.fn=v,.callbacks=callbacks,.inline_budget=m->inline_small?4096u:512u,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
       .u8=fe_integer(8,true,1),.ptr=pointer,.boolean=fe_basic(TY_BOOL,1),.sint=fe_integer(32,false,3)};
     c.unroll_budget=m->unroll_loops&&cunroll_eligible(v->body)?
       (m->unroll_budget?m->unroll_budget:96):0;

@@ -104,7 +104,33 @@ int post(int *p) {
 _Bool predicate(int a, int b, int *p) { return a && (b || ++*p); }
 _Bool truth(int a, double v) { return a || v; }
 
+#define SEGMENTS(x) \
+  if (x >= 1 && x <= 10) return x - 11; \
+  if (x >= 9 && x <= 20) return x + 1; \
+  if (x >= 200 && x <= 255) return x - 128;
+static int segment(unsigned char x) { SEGMENTS(x) return -128; }
+static int too_wide(unsigned char x) { SEGMENTS(x) return 128; }
+static int observable(volatile unsigned char x) { SEGMENTS(x) return -128; }
+#undef SEGMENTS
+int single(int x) { return segment(x); }
+int segments(int x, int n) {
+  for (int i = 0; i < n; ++i) {
+    int v = x & 255;
+    int want = v >= 1 && v <= 10 ? v - 11 :
+               v >= 11 && v <= 20 ? v + 1 : v >= 200 ? v - 128 : -128;
+    int a = segment(x++);
+    if (a != want || segment(v) != want || (x & 255) != ((v + 1) & 255)) return 1;
+  }
+  return 0;
+}
+int rejected(int x, int n) {
+  int sum = 0;
+  while (n--) sum += too_wide(x) + observable(x);
+  return sum;
+}
+
 int main(void) {
+  if (segments(-512, 1024) || rejected(77, 3) || single(255) != 127) return 15;
   int values[] = {255, 0, 17, 128};
   for (int i = -1; i <= 16; ++i) {
     int want = i < 0 || i >= 16 ? -1 : values[i % 4];
@@ -193,6 +219,9 @@ with tempfile.TemporaryDirectory() as work:
         for callee in ("pinned", "opaque"):
             assert "@" + callee in body("test_boundaries"), (flags, callee)
         if flags[0] in ("-O2", "-O3"):
+            assert body("segments").count("@.Lc23_map.") == (2 if small else 0), flags
+            assert text.count("object @.Lc23_map.") == int(small), flags
+            assert "@.Lc23_map." not in body("single") + body("rejected"), flags
             for name in ("category", "post"):
                 assert "load u8" in body(name) and "switch " not in body(name), body(name)
             for name in ("hole", "wide", "action"):
