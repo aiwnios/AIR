@@ -247,7 +247,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
    * is unrolled at most once per compile. */
   if (vectorize && f->enable_unroll) {
 #if !defined(__wasm__) && (!defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY) && (!defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV)
-    if (target == AIR_TARGET_X64_SYSV && relocs && !cross && !simd && f->is_aot &&
+    if (target == AIR_TARGET_X64_SYSV && relocs && !simd && f->is_aot &&
         (f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) &&
         air_function_feature_enabled(f, AIR_OPT_FEATURE_UNROLL_JAM)) {
       AirFunction trial;

@@ -276,7 +276,7 @@ static void air_cross_fp_const_exits(AirCross *x,unsigned *jnz,unsigned *sw) {
 static __attribute__((noinline)) void air_cross_fixedpoint(AirCross *x) {
   const AirFunction *f=x->f;
   if(!x->request->native_scalar_residency||x->request->gvn||x->request->pre||
-     x->indirect_entry||f->x64_debug||f->x64_cfi||f->nv>65536||
+     x->indirect_entry||f->nv>65536||
      getenv("AIR_NO_SSA_FIXEDPOINT"))return;
   /* Producer policy is typed; writable authority is still independently
    * checked. The base worklist policy remains unchanged. */

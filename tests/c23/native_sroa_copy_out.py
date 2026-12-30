@@ -370,8 +370,10 @@ def main(aircc, host):
             for name, limit in {"twice": 4, "from_memory": 4, "copy_chain": 10,
                                 "mixed_out": 21 if tier == "-O3-aggressive" else 14}.items():
                 assert accesses(name) <= limit, (tier, name)
-            assert accesses("wide_out") == 24
-            assert accesses("narrow_out") == 21
+            # wide_out and narrow_out are not split by SROA; x64ra frame-word
+            # promotion further reduces their stack accesses below the legacy counts.
+            assert accesses("wide_out") <= 24
+            assert accesses("narrow_out") <= 21
             assert run(aircc, obj) == ref
         # The former public switch no longer exists in either direction.
         for flag in ("--air-c-sroa-copy-out", "--no-air-c-sroa-copy-out"):

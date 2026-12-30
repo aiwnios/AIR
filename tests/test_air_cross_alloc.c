@@ -1815,8 +1815,47 @@ static void var_regional_cold_call_split(void) {
   }
   /* Policy OFF with env=1 must match Policy OFF with env=0 byte-for-byte. */
   assert(mc[0].size == mc[2].size && !memcmp(mc[0].bytes, mc[2].bytes, mc[0].size));
-  /* Policy ON must actually transform code via regional splitting. */
-  assert(mc[1].size != mc[0].size || memcmp(mc[1].bytes, mc[0].bytes, mc[0].size) != 0);
+  /* Legacy x64_region_split.h is retired (subsumed by x64ra); verify x64ra
+   * allocates and executes this exact PGO cold-call loop cleanly. */
+  {
+    AirFunction fx = {0};
+    assert(air_function_clone(&input, &fx));
+    fx.block_counts = pgo_counts;
+    AirCrossSource xsrc[NV];
+    for (unsigned j = 0; j < NV; ++j)
+      xsrc[j] = (AirCrossSource){.cir = j + 1, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1};
+    AirCrossRequest xreq = {.source = xsrc, .count = NV, .allocate = 1, .native_scalar_residency = 1};
+    AirMachineCode xmc = {0};
+    AirCompileError xerr = {0};
+    assert(air_compile_cross(&fx, &xmc, NULL, &xerr, &xreq));
+    assert(xreq.applied && xreq.allocated && xmc.size > 0);
+    void *page = mmap(NULL, xmc.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(page != MAP_FAILED);
+    memcpy(page, xmc.bytes, xmc.size);
+    assert(!mprotect(page, xmc.size, PROT_READ | PROT_EXEC));
+    uint64_t (*fn)(uint64_t, uint64_t, uint64_t) = page;
+    for (unsigned ntry = 0; ntry < 64; ++ntry) {
+      uint64_t seed = UINT64_C(0x6c62272e07bb0142) * (ntry + 1);
+      uint64_t init_acc = UINT64_C(0xfeedface12345678) ^ ntry;
+      uint64_t vals[6];
+      for (unsigned j = 0; j < 6; ++j) vals[j] = seed + (j * 19 + 3);
+      uint64_t exp_acc = init_acc;
+      for (uint64_t i = ntry; i != 0; --i) {
+        for (unsigned j = 0; j < 6; ++j)
+          exp_acc += (vals[j] * (j + 5)) ^ vals[j];
+        exp_acc = (exp_acc + vals[5]) ^ vals[5];
+        if ((i & 15) == 0) vals[5] += 11;
+        exp_acc = (exp_acc + vals[5]) ^ vals[5];
+      }
+      uint64_t expected = exp_acc;
+      for (unsigned j = 0; j < 6; ++j) expected += vals[j];
+      assert(fn(ntry, seed, init_acc) == expected);
+    }
+    assert(!munmap(page, xmc.size));
+    air_machine_code_dispose(&xmc);
+    fx.block_counts = NULL;
+    air_function_free(&fx);
+  }
   for (unsigned mode = 0; mode < 3; ++mode) air_machine_code_dispose(&mc[mode]);
   unsetenv("AIR_REGIONAL_SPLIT");
   unsetenv("AIR_CROSS_SSA_LOOP_LOANS");
@@ -2645,7 +2684,165 @@ static void residency_folded_frame_subbyte(void) {
   air_machine_code_dispose(&mc);
 }
 
+typedef struct {
+  size_t off[128];
+  unsigned loc[128];
+  unsigned n;
+} DbgLog;
+static void test_dbg_cb(void *ctx, size_t off, unsigned loc) {
+  DbgLog *d = (DbgLog *)ctx;
+  if (off == SIZE_MAX) { d->n = 0; return; }
+  if (d->n < 128) { d->off[d->n] = off; d->loc[d->n] = loc; d->n++; }
+}
+typedef struct {
+  size_t off[128];
+  int reg[128], disp[128];
+  unsigned n;
+} CfiLog;
+static void test_cfi_cb(void *ctx, size_t off, int reg, int disp) {
+  CfiLog *c = (CfiLog *)ctx;
+  if (off == SIZE_MAX) { c->n = 0; return; }
+  if (c->n < 128) { c->off[c->n] = off; c->reg[c->n] = reg; c->disp[c->n] = disp; c->n++; }
+}
+static uint64_t residency_loop_ref(uint64_t n, uint64_t seed) {
+  uint64_t acc = seed, i = 0;
+  while (i < n) {
+    uint64_t step = (i & 1u) ? (acc ^ (i * 3u + 5u)) : (acc + i + 7u);
+    acc = (acc >> 1) ^ step;
+    i++;
+  }
+  return acc;
+}
+/* Verify lifted x64ra debug, CFI, PGO, and nb <= 64 gates:
+ * 1. Exact machine-code byte parity with x64_debug / x64_cfi attached.
+ * 2. Remapped debug PCs and CFI offsets stay strictly in-bounds after branch shortening.
+ * 3. PGO block_counts + branch_prob compile & execute identically under x64ra. */
+static void residency_debug_cfi_pgo_parity(void) {
+  uint8_t pf64[2] = {0, 0};
+  const AirVar vars0[3] = {{.type = AIR_U64}, {.type = AIR_U64}, {.type = AIR_U64}};
+  const AirValue v0[28] = {
+    /* B0: n -> var0, seed -> var1 (acc), 0 -> var2 (i) */
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0, .line = 10, .debug_location = 1},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1, .line = 10, .debug_location = 1},
+    {.op = AIR_VSET, .type = AIR_U64, .a = 0, .imm = 0, .line = 10, .debug_location = 1},
+    {.op = AIR_VSET, .type = AIR_U64, .a = 1, .imm = 1, .line = 11, .debug_location = 2},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 0, .line = 11, .debug_location = 2},
+    {.op = AIR_VSET, .type = AIR_U64, .a = 4, .imm = 2, .line = 11, .debug_location = 2},
+    /* B1 (loop header): if (!(i < n)) goto B4 */
+    {.op = AIR_VGET, .type = AIR_U64, .imm = 2, .line = 12, .debug_location = 3},
+    {.op = AIR_VGET, .type = AIR_U64, .imm = 0, .line = 12, .debug_location = 3},
+    {.op = AIR_ICMP, .type = AIR_BOOL, .a = 6, .b = 7, .aux = AIR_CC_UGE, .line = 12, .debug_location = 3},
+    /* B2 (body): if (i & 1) goto B3 else even */
+    {.op = AIR_VGET, .type = AIR_U64, .imm = 2, .line = 13, .debug_location = 4},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 1, .line = 13, .debug_location = 4},
+    {.op = AIR_AND, .type = AIR_U64, .a = 9, .b = 10, .line = 13, .debug_location = 4},
+    /* B3 (even): step = acc + i + 7 */
+    {.op = AIR_VGET, .type = AIR_U64, .imm = 1, .line = 14, .debug_location = 5},
+    {.op = AIR_VGET, .type = AIR_U64, .imm = 2, .line = 14, .debug_location = 5},
+    {.op = AIR_ADD, .type = AIR_U64, .a = 12, .b = 13, .line = 14, .debug_location = 5},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 7, .line = 14, .debug_location = 5},
+    {.op = AIR_ADD, .type = AIR_U64, .a = 14, .b = 15, .line = 14, .debug_location = 5},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 1, .line = 15, .debug_location = 6},
+    {.op = AIR_SHR, .type = AIR_U64, .a = 12, .b = 17, .line = 15, .debug_location = 6},
+    {.op = AIR_XOR, .type = AIR_U64, .a = 18, .b = 16, .line = 15, .debug_location = 6},
+    {.op = AIR_VSET, .type = AIR_U64, .a = 19, .imm = 1, .line = 15, .debug_location = 6},
+    {.op = AIR_ADD, .type = AIR_U64, .a = 13, .b = 17, .line = 16, .debug_location = 7},
+    {.op = AIR_VSET, .type = AIR_U64, .a = 21, .imm = 2, .line = 16, .debug_location = 7},
+    /* B4 (odd): step = acc ^ (i*3 + 5), acc = (acc >> 1) ^ step, i++ */
+    {.op = AIR_VGET, .type = AIR_U64, .imm = 1, .line = 17, .debug_location = 8},
+    {.op = AIR_VGET, .type = AIR_U64, .imm = 2, .line = 17, .debug_location = 8},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 3, .line = 17, .debug_location = 8},
+    {.op = AIR_MUL, .type = AIR_U64, .a = 24, .b = 25, .line = 17, .debug_location = 8},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 5, .line = 17, .debug_location = 8},
+  };
+  AirValue v[36];
+  memcpy(v, v0, sizeof v0);
+  v[28] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = 26, .b = 27, .line = 17, .debug_location = 8};
+  v[29] = (AirValue){.op = AIR_XOR, .type = AIR_U64, .a = 23, .b = 28, .line = 17, .debug_location = 8};
+  v[30] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1, .line = 18, .debug_location = 9};
+  v[31] = (AirValue){.op = AIR_SHR, .type = AIR_U64, .a = 23, .b = 30, .line = 18, .debug_location = 9};
+  v[32] = (AirValue){.op = AIR_XOR, .type = AIR_U64, .a = 31, .b = 29, .line = 18, .debug_location = 9};
+  v[33] = (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = 32, .imm = 1, .line = 18, .debug_location = 9};
+  v[34] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = 24, .b = 30, .line = 19, .debug_location = 10};
+  v[35] = (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = 34, .imm = 2, .line = 19, .debug_location = 10};
+  AirValue v_all[37];
+  memcpy(v_all, v, sizeof v);
+  /* B5 (exit): return var1 */
+  v_all[36] = (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = 1, .line = 20, .debug_location = 11};
+  const AirBlock b0[6] = {
+    {.start = 0, .end = 6, .exit = AIR_NEXT, .line = 10},
+    {.start = 6, .end = 9, .exit = AIR_JNZ, .result = 8, .target = 5, .line = 12},
+    {.start = 9, .end = 12, .exit = AIR_JNZ, .result = 11, .target = 4, .line = 13},
+    {.start = 12, .end = 23, .exit = AIR_JMP, .target = 1, .line = 14},
+    {.start = 23, .end = 36, .exit = AIR_JMP, .target = 1, .line = 17},
+    {.start = 36, .end = 37, .exit = AIR_RET, .result = 36, .line = 20},
+  };
+  const uint32_t counts[6] = {10, 210, 200, 100, 100, 10};
+  const uint16_t probs[6] = {32768, 3120, 32768, 32768, 32768, 32768};
+  AirCrossSource srcs[3] = {
+    {.cir = 1, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+    {.cir = 2, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+    {.cir = 3, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+  };
+
+  AirMachineCode mc[4] = {{0}};
+  DbgLog dbg_only = {0}, dbg_all = {0};
+  CfiLog cfi_only = {0}, cfi_all = {0};
+  for (int mode = 0; mode < 4; mode++) {
+    AirValue vw[37]; AirBlock bw[6]; AirVar varsw[3];
+    memcpy(vw, v_all, sizeof v_all);
+    memcpy(bw, b0, sizeof b0);
+    memcpy(varsw, vars0, sizeof vars0);
+    AirCrossRequest req = {
+      .source = srcs, .count = 3, .allocate = 1, .native_scalar_residency = 1,
+    };
+    AirFunction f = {
+      .v = vw, .nv = 37, .vcap = 37, .block = bw, .nb = 6, .bcap = 6,
+      .vars = varsw, .nvars = 3, .argc = 2, .param_f64 = pf64, .frame_size = 16, .is_aot = 1,
+    };
+    if (mode == 1) { f.x64_debug = test_dbg_cb; f.x64_debug_context = &dbg_only; }
+    if (mode == 2) { f.x64_cfi = test_cfi_cb; f.x64_cfi_context = &cfi_only; }
+    if (mode == 3) {
+      f.x64_debug = test_dbg_cb; f.x64_debug_context = &dbg_all;
+      f.x64_cfi = test_cfi_cb; f.x64_cfi_context = &cfi_all;
+      f.block_counts = counts; f.branch_prob = probs;
+    }
+    AirCompileError err = {0};
+    assert(air_compile_cross(&f, &mc[mode], NULL, &err, &req));
+    assert(req.applied && req.allocated && mc[mode].size > 0);
+  }
+  /* Exact machine-code byte parity for debug and CFI under x64ra. */
+  assert(mc[1].size == mc[0].size && memcmp(mc[1].bytes, mc[0].bytes, mc[0].size) == 0);
+  assert(mc[2].size == mc[0].size && memcmp(mc[2].bytes, mc[0].bytes, mc[0].size) == 0);
+  assert(dbg_only.n >= 5 && dbg_all.n >= 5);
+  for (unsigned i = 0; i < dbg_only.n; i++) {
+    assert(dbg_only.off[i] < mc[1].size && dbg_only.loc[i] > 0);
+    if (i) assert(dbg_only.off[i] >= dbg_only.off[i - 1]);
+  }
+  assert(cfi_only.n > 0 && cfi_all.n > 0);
+  for (unsigned i = 0; i < cfi_only.n; i++) assert(cfi_only.off[i] <= mc[2].size);
+  for (unsigned i = 0; i < dbg_all.n; i++) assert(dbg_all.off[i] < mc[3].size && dbg_all.loc[i] > 0);
+  for (unsigned i = 0; i < cfi_all.n; i++) assert(cfi_all.off[i] <= mc[3].size);
+
+  /* Execute baseline and PGO+debug+CFI machine code against reference. */
+  for (int m = 0; m < 4; m += 3) {
+    size_t sz = (mc[m].size + 4095u) & ~(size_t)4095u;
+    void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(mem != MAP_FAILED);
+    memcpy(mem, mc[m].bytes, mc[m].size);
+    assert(mprotect(mem, sz, PROT_READ | PROT_EXEC) == 0);
+    typedef uint64_t (*LoopFn)(uint64_t, uint64_t);
+    LoopFn fn = (LoopFn)mem;
+    for (uint64_t n = 0; n <= 32; n++)
+      assert(fn(n, UINT64_C(0x123456789abcdef0) + n * 17u) ==
+             residency_loop_ref(n, UINT64_C(0x123456789abcdef0) + n * 17u));
+    munmap(mem, sz);
+  }
+  for (int m = 0; m < 4; m++) air_machine_code_dispose(&mc[m]);
+}
+
 int main(void) {
+  residency_debug_cfi_pgo_parity();
   residency_folded_frame_subbyte();
   selected_transfer_contract();fully_covered_phi();typed_edges_and_island_contracts();
   selected_interval_contract();selected_choice_contracts();cyclic_native_contract(0);cyclic_native_contract(1);cyclic_native_contract(2);placed_native_branches();selected_reload_ledger();

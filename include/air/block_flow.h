@@ -430,12 +430,15 @@ clear:
 }
 
 /* Shared admission for new transforms. Only SSA's existing target proof
- * may supply indirect edges. Do not disturb profile or unwind metadata. */
-static inline int air_flow_safe_mode(const AirFunction *f,int line_preserving) {
+ * may supply indirect edges. allow_meta permits PGO/debug/CFI metadata for
+ * consumers that project or remap them cleanly (e.g. x64ra residency). */
+static inline int air_flow_safe_ex(const AirFunction *f,int line_preserving,int allow_meta) {
   if (!f || !f->nb || !f->nv || f->nv > AIR_MAX_VALUES || f->nb > AIR_MAX_BLOCKS ||
       f->nvars > AIR_MAX_VALUES || f->npins || f->has_setjmp || f->x64_gnu_setjmp ||
-      f->bc_fail_fn || f->ncir_hazard_certs || f->block_counts || f->branch_prob || f->x64_cfi ||
-      (f->x64_debug&&!line_preserving) || f->is_vararg || !air_function_descriptor_valid(f))
+      f->bc_fail_fn || f->ncir_hazard_certs ||
+      (!allow_meta && (f->block_counts || f->branch_prob || f->x64_cfi ||
+                       (f->x64_debug&&!line_preserving))) ||
+      f->is_vararg || !air_function_descriptor_valid(f))
     return 0;
   /* Shared descriptor slices must not multiply verifier work. */
   unsigned budget = AIR_MAX_VALUES;
@@ -462,10 +465,14 @@ static inline int air_flow_safe_mode(const AirFunction *f,int line_preserving) {
   return 1;
 }
 
-static inline int air_flow_safe(const AirFunction *f) {return air_flow_safe_mode(f,0);}
+static inline int air_flow_safe_mode(const AirFunction *f,int line_preserving) {
+  return air_flow_safe_ex(f,line_preserving,0);
+}
 
-static inline int air_flow_direct(const AirFunction *f, AirFlow *g) {
-  if (!air_flow_safe(f) || f->nasms)
+static inline int air_flow_safe(const AirFunction *f) {return air_flow_safe_ex(f,0,0);}
+
+static inline int air_flow_direct_ex(const AirFunction *f, AirFlow *g, int allow_meta) {
+  if (!air_flow_safe_ex(f, allow_meta, allow_meta) || f->nasms)
     return 0;
   for (unsigned i = 0; i < f->nv; i++)
     if (f->v[i].op == AIR_LADDR || f->v[i].op == AIR_RAW_ASM)
@@ -473,15 +480,23 @@ static inline int air_flow_direct(const AirFunction *f, AirFlow *g) {
   return air_flow_build(f, g, NULL, 0);
 }
 
+static inline int air_flow_direct(const AirFunction *f, AirFlow *g) {
+  return air_flow_direct_ex(f, g, 0);
+}
+
 /* The caller owns the cache across value-only rewrites. A failed
  * construction leaves no partially initialized cache for the next pass. */
-static inline int air_flow_prepare(const AirFunction *f, AirFlow *g) {
+static inline int air_flow_prepare_ex(const AirFunction *f, AirFlow *g, int allow_meta) {
   if (g->idom)
     return 1;
-  if (air_flow_direct(f, g) && air_flow_index(g))
+  if (air_flow_direct_ex(f, g, allow_meta) && air_flow_index(g))
     return 1;
   air_flow_free(g);
   return 0;
+}
+
+static inline int air_flow_prepare(const AirFunction *f, AirFlow *g) {
+  return air_flow_prepare_ex(f, g, 0);
 }
 
 /* One-based definition, or zero when absent, repeated or cyclic. */

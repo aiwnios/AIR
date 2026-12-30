@@ -20,8 +20,8 @@ static inline int air_flow_indirect(const AirFunction *f,AirFlow *g){
  * origins, call metadata and all original label identities. The abstract
  * hub is suitable for analysis-only clients. Physical-edge consumers
  * request real edges and a stricter independent Cartesian cost bound. */
-static inline int air_flow_dispatch_cfg(const AirFunction *f,AirFlow *g,int indirect,int physical){
-  if(!air_flow_sparse_dispatch(f)||!air_flow_safe_mode(f,1))return 0;
+static inline int air_flow_dispatch_cfg_ex(const AirFunction *f,AirFlow *g,int indirect,int physical,int allow_meta){
+  if(!air_flow_sparse_dispatch(f)||!air_flow_safe_ex(f,1,allow_meta))return 0;
   if(g->off||g->idom)return 0; /* only a fresh, consumer-owned graph */
   unsigned *targets=NULL,nt=0;
   if(!air_ssa_indirect_targets(f,&targets,&nt))return 0;
@@ -36,6 +36,9 @@ static inline int air_flow_dispatch_cfg(const AirFunction *f,AirFlow *g,int indi
   ok=air_flow_build_mode(f,g,targets,nt,!physical)&&air_flow_index(g);
 done:
   free(targets);return ok;
+}
+static inline int air_flow_dispatch_cfg(const AirFunction *f,AirFlow *g,int indirect,int physical){
+  return air_flow_dispatch_cfg_ex(f,g,indirect,physical,0);
 }
 
 typedef struct {

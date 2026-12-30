@@ -17,9 +17,6 @@
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
 #include "air/block_tco.h"
-#if !AIR_X64_WIN64
-#include "air/x64_region_split.h"
-#endif
 #include "cfg_slot_branches.inc"
 #if !AIR_X64_WIN64
 #include "air/block_unroll.h"
@@ -198,6 +195,7 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   }
   if (!(residency?x64ra_prepare(&plan,&x,&l):x64_cross_plan(&x, &l)))
     goto done;
+  if (residency && plan.freq.edge_share) l.edge_share = plan.freq.edge_share;
   if (!residency && edges && !l.loan_id) {
     l.direct_edge = x64_cross_edge_take;
     l.direct_edge_ctx = &edge_plans;
@@ -327,7 +325,7 @@ static int x64_trial_schedule(AirFunction *f,AirAllocation *a,const AirSchedTarg
                               AirRelocs *relocs,int trace) {
   AirFlow g={0};X64RegionFreq rf={0};AirSchedStats stats={0};
   uint8_t *save=NULL; AirSchedResidency *pressure=NULL;int ok=0;
-  if(f->nv>65536u||f->nb>4096u||f->nvars>4096u||!f->nv||!f->nb)goto done;
+  if(f->nv>65536u||f->nb>4096u||f->nvars>4096u||!f->nv||f->nb<2u)goto done;
   for(unsigned j=0;j<f->nvars;j++)if(f->vars[j].type==AIR_SVEC)goto done;
   for(unsigned j=0;j<f->nv;j++)if(f->v[j].type==AIR_SVEC)goto done;
   if(!air_cross_prepare_flow_mode(f,&g,0,1)||!x64_region_freq_build_mode(f,&g,&rf,1))goto done;
@@ -348,7 +346,7 @@ static int x64_trial_schedule(AirFunction *f,AirAllocation *a,const AirSchedTarg
   const uint8_t *mask=air_flow_schedule_mask(f,&g);
   int sched=air_schedule_with_residency(f,a,&target,mode,trace?&stats:NULL,mask,pressure);
   memset(g.queued,0,g.n);
-  if(sched&&air_cross_refresh_flow(f,&g,prior.nv)&&
+  if(sched&&air_cross_refresh_flow_mode(f,&g,prior.nv,1)&&
      x64_cross_try_mode(f,req,out,relocs,0,0,1,&g,&rf,NULL)) {
     if(trace)x64_trace_sched(f,stats);
     ok=1;
@@ -384,7 +382,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   AirSchedMode sched_mode = air_native_sched_mode(f, sched_target);
   int ok = air_optimize(f, &a);
   if (f->x64_opt_stats) *f->x64_opt_stats = (AirX64OptStats){0};
-  if (ok && (!cross || (!simd&&air_flow_sparse_dispatch(f))) &&
+  if (ok && (!cross || (!simd && (f->nb <= AIR_CFG_MAX_BLOCKS || air_flow_sparse_dispatch(f)))) &&
       (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA)) {
     AirSsaStats ssa = cross ? air_global_ssa_wide_mode(f,&a,0,0,1) : air_global_ssa_policy(f, &a, 0);
     if (f->x64_opt_stats) {
@@ -558,45 +556,6 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   }
 #endif
   if (ok && f->ncalls) (void)air_mark_sibling_tail_calls(f);
-#if !AIR_X64_WIN64
-  if (ok && (!cross || !cross->applied) && x64_var_region_split_eligible(f)) {
-    AirX64OptStats pre_stats = {0};
-    if (f->x64_opt_stats) pre_stats = *f->x64_opt_stats;
-    X64Layout base_layout = {0};
-    int base_ok = x64_allocate_mode(f, &a, &base_layout, NULL, 0, NULL, 0, NULL);
-    if (base_ok && a.var_slots > 0 &&
-        x64_var_region_split_try(f, &a, &pre_stats, out, relocs, x64_codegen_assigned)) {
-      free(base_layout.arg_is_reg);
-      free(base_layout.arg_loc);
-      x64_layout_free_plans(&base_layout);
-      air_release_allocation(&a);
-#if !AIR_X64_WIN64
-      if (f == &guarded) entry->x64_frame_base_disp = guarded.x64_frame_base_disp;
-      free(guarded.v); free(guarded.block);
-#endif
-      return 1;
-    }
-    if (base_ok) {
-      ok = x64_generate_allocated(f, &a, &base_layout, out, relocs, error, NULL);
-    } else {
-      free(base_layout.arg_is_reg);
-      free(base_layout.arg_loc);
-      x64_layout_free_plans(&base_layout);
-      ok = air_compile_fail(error, "x86-64 code generation or relocation failed", 0);
-    }
-    air_release_allocation(&a);
-#if !AIR_X64_WIN64
-    if (ok && f == &guarded) {
-      entry->x64_frame_base_disp = guarded.x64_frame_base_disp;
-      entry->x64_clob_valid = guarded.x64_clob_valid;
-      entry->x64_clob_gpr = guarded.x64_clob_gpr;
-      entry->x64_clob_xmm = guarded.x64_clob_xmm;
-    }
-    free(guarded.v); free(guarded.block);
-#endif
-    return ok;
-  }
-#endif
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);
 #if !AIR_X64_WIN64
@@ -644,11 +603,9 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
     tier_res = tr ? atoi(tr) : 2;
     __atomic_store_n(&tier_res_init, tier_res, __ATOMIC_RELEASE);
   }
-  const uint32_t *saved_bc = f ? f->block_counts : NULL;
-  const uint16_t *saved_bp = f ? f->branch_prob : NULL;
-  if (f && tier_res > 0) { f->block_counts = NULL; f->branch_prob = NULL; }
   if (f && f->nvars && f->nb >= 2 && f->nb <= 512 && f->nvars <= 256 &&
-      !f->x64_no_sse && !f->nasms && air_flow_safe(f)) {
+      !f->x64_no_sse && !f->nasms &&
+      air_flow_safe_ex(f, tier_res > 0, tier_res > 0)) {
     for (unsigned i = 0; i < f->nv; ++i)
       if (f->v[i].op == AIR_NOP)
         f->v[i] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
@@ -680,30 +637,19 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
         if (use_res) {
           AirFlow g = {0};
           X64RegionFreq rf = {0};
-          if (air_cross_prepare_flow_mode(f, &g, 0, 1)) {
-            f->block_counts = saved_bc;
-            f->branch_prob = saved_bp;
-            int rf_ok = x64_region_freq_build_mode(f, &g, &rf, 1);
-            f->block_counts = NULL;
-            f->branch_prob = NULL;
-            if (rf_ok)
-              ok = x64_cross_try_mode(f, &req, out, relocs, 0, 0, 1, &g, &rf, NULL);
-          }
+          if (air_cross_prepare_flow_mode(f, &g, 0, 1) &&
+              x64_region_freq_build_mode(f, &g, &rf, 1))
+            ok = x64_cross_try_mode(f, &req, out, relocs, 0, 0, 1, &g, &rf, NULL);
           air_flow_free(&g);
           x64_region_freq_free(&rf);
         } else {
           ok = x64_cross_try(f, &req, out, relocs, simd, 0);
         }
         if (srcs != src_stack) free(srcs);
-        if (ok) {
-          f->block_counts = saved_bc;
-          f->branch_prob = saved_bp;
-          return 1;
-        }
+        if (ok) return 1;
       }
     }
   }
-  if (f) { f->block_counts = saved_bc; f->branch_prob = saved_bp; }
   return air_codegen_x64_sysv(f, a, out, relocs, error);
 }
 #endif

@@ -162,10 +162,10 @@ with tempfile.TemporaryDirectory() as work:
         result = run(cc, *flags, '-ftrapping-math', '-c', 'unit.c', '-o', 'unit.o', env=env)
         rows = {n.decode(): (int(h), int(loads)) for n, h, loads in re.findall(
             rb'^cross (\w+) applied=1 .*licm=(\d+) loads=(\d+)', result.stderr, re.M)}
-        if 'small_words' in rows:
-            raise RuntimeError(f'{mode}: unexpected expanded scalar SSA admission')
         if active:
-            if not rows.get('words', (0, 0))[0] or not rows.get('no_alias', (0, 0))[1]:
+            if (not rows.get('words', (0, 0))[0] or
+                not rows.get('small_words', (0, 0))[0] or
+                not rows.get('no_alias', (0, 0))[1]):
                 raise RuntimeError(f'{mode}: no default O3 word and load hoist:\n{result.stderr.decode()}')
             for n in ('changing_rounding', 'store_then_divide', 'same_alias', 'skipload'):
                 if rows.get(n, (0, 0))[1] or (n in ('changing_rounding', 'store_then_divide') and rows.get(n, (0, 0))[0]):

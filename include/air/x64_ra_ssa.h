@@ -75,7 +75,7 @@ static int x64ra_prepare(X64Ra *p,AirCross *x,AirCrossLower *l) {
   const AirFunction *f=x->f;unsigned size=x->max_id+1u;
   if(!f->nv||!f->nb||f->nv>65536u||f->nb>4096u||f->nvars>4096u||f->npins||
      f->has_setjmp||f->x64_gnu_setjmp||f->abi_profile||f->c_preserve_none||
-     f->is_vararg||f->sysv_ret_abi||f->bc_fail_fn||f->x64_debug||f->x64_cfi||
+     f->is_vararg||f->sysv_ret_abi||f->bc_fail_fn||
      f->x64_no_sse||f->x64_no_x87||x->graph.n!=f->nb)return 0;
   for(unsigned j=0;j<f->ncalls;j++)
     if(f->calls[j].x64_ms_abi||f->calls[j].x64_preserve_none||f->calls[j].x64_tls_gd)return 0;
@@ -1530,8 +1530,7 @@ static int x64ra_requested(const AirFunction *f,const AirCrossRequest *req) {
   /* Known unsupported metadata must retain its established allocator,
    * line map and rollback policy from before scheduling, not merely
    * fail a new trial and silently lose the old native request. */
-  if(f->x64_cfi||f->x64_debug||f->block_counts||f->branch_prob||
-     f->abi_profile||f->npins||f->has_setjmp||f->is_vararg||f->sysv_ret_abi||
+  if(f->abi_profile||f->npins||f->has_setjmp||f->is_vararg||f->sysv_ret_abi||
      f->x64_gnu_setjmp||f->bc_fail_fn||f->c_preserve_none||f->x64_no_sse||f->x64_no_x87)return 0;
   return 1;
 }

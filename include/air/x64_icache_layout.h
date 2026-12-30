@@ -181,6 +181,39 @@ static inline double air_x64_icache_jnz_prob(const AirFunction *f, unsigned k,
   return 0.5;
 }
 
+/* True when edge from src_rpo to dst is a backedge directly or through a
+ * single unconditional latch/edge-copy block (e.g., an SSA critical-edge split
+ * on a loop backedge). */
+static inline int air_x64_icache_is_backedge(const AirFunction *f,
+                                             const unsigned *rpo_index,
+                                             unsigned src_rpo, unsigned dst) {
+  if (dst >= f->nb || src_rpo == UINT32_MAX) return 0;
+  unsigned vi = rpo_index[dst];
+  if (vi != UINT32_MAX && vi <= src_rpo) return 1;
+  const AirBlock *d = &f->block[dst];
+  if (d->exit == AIR_JMP && d->target < f->nb) {
+    unsigned ti = rpo_index[d->target];
+    if (ti != UINT32_MAX && ti <= src_rpo) return 1;
+  } else if (d->exit == AIR_NEXT && dst + 1 < f->nb) {
+    unsigned ti = rpo_index[dst + 1];
+    if (ti != UINT32_MAX && ti <= src_rpo) return 1;
+  }
+  return 0;
+}
+
+static inline double air_x64_icache_jnz_prob_cfg(const AirFunction *f,
+                                                 const unsigned *rpo_index,
+                                                 unsigned src_rpo, unsigned k) {
+  const AirBlock *b = &f->block[k];
+  int taken_back = air_x64_icache_is_backedge(f, rpo_index, src_rpo, b->target);
+  if (taken_back || f->branch_prob || (!f->block_counts && air_source_taken_hint(f, k)))
+    return air_x64_icache_jnz_prob(f, k, taken_back);
+  unsigned ft = air_jnz_false(b, k);
+  if (ft < f->nb && air_x64_icache_is_backedge(f, rpo_index, src_rpo, ft))
+    return 0.1;
+  return air_x64_icache_jnz_prob(f, k, 0);
+}
+
 /* Estimated encoded bytes of one AIR value on x86-64. This is the explicit
  * cost model's size input: AIR keeps most values in registers, so each value is
  * one x86 instruction whose length is dominated by REX/ModRM/disp/imm. The
@@ -733,13 +766,7 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
       unsigned k = rpo[i];
       const AirBlock *b = &f->block[k];
       if (b->exit == AIR_JNZ && air_jnz_false(b, k) < nb && b->target < nb) {
-        unsigned ft = air_jnz_false(b, k);
-        unsigned vi = rpo_index[b->target], fi = rpo_index[ft];
-        int t_back = vi != UINT32_MAX && vi <= i;
-        int f_back = fi != UINT32_MAX && fi <= i;
-        double p = (f_back && !t_back)
-                       ? (1.0 - air_x64_icache_jnz_prob(f, k, 1))
-                       : air_x64_icache_jnz_prob(f, k, t_back);
+        double p = air_x64_icache_jnz_prob_cfg(f, rpo_index, i, k);
         edges[k].weight = p < 0 ? 0 : p > 1 ? 1 : p;
       }
     }
@@ -899,12 +926,7 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
         double sum = weight[ft] + weight[b->target];
         p = sum > 0 ? weight[b->target] / sum : 0.5;
       } else {
-        unsigned vi = rpo_index[b->target], fi = rpo_index[ft];
-        int t_back = vi != UINT32_MAX && vi <= rpo_index[k];
-        int f_back = fi != UINT32_MAX && fi <= rpo_index[k];
-        p = (f_back && !t_back)
-                ? (1.0 - air_x64_icache_jnz_prob(f, k, 1))
-                : air_x64_icache_jnz_prob(f, k, t_back);
+        p = air_x64_icache_jnz_prob_cfg(f, rpo_index, rpo_index[k], k);
       }
       double fall = weight[k] * (1.0 - p), taken = weight[k] * p;
       if (b->target == ft) {
@@ -960,6 +982,12 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
     unsigned u = edges[e].from, v = edges[e].to;
     /* The entry block must stay first: never chain anything in front of it. */
     if (u == v || v == 0 || succ[u] != UINT32_MAX || pred[v] != UINT32_MAX) continue;
+    /* Do not glue a cold non-entry unconditional trampoline (such as an SSA
+     * critical-edge copy block) onto an alignable hot loop header: leaving the
+     * header as a chain head lets the emitter align it without NOP fallthrough. */
+    if (u != 0 && f->block[u].exit == AIR_JMP && align[v] && loop_depth &&
+        loop_depth[u] < loop_depth[v] && edges[e].weight * 2.0 <= weight[v])
+      continue;
     int cycle = 0;
     for (unsigned x = v; x != UINT32_MAX; x = succ[x])
       if (x == u) { cycle = 1; break; }

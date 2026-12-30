@@ -243,7 +243,8 @@ with tempfile.TemporaryDirectory() as work:
     assert agg==policy('policy-cli',['-O3-aggressive','--air-cross-ssa','--air-cross-alloc',
         '--air-cross-simd','--air-cross-loop-loans'],legacy_off,True)
     agg_off=policy('policy-tier3-off',['--air-tier3','--no-air-cross-ssa'],clean,False)
-    assert agg_off==policy('policy-no-simd',['-O3-aggressive','--no-air-cross-simd'],legacy_on,False)
+    no_simd=policy('policy-no-simd-clean',['-O3-aggressive','--no-air-cross-simd'],clean,False)
+    assert no_simd==policy('policy-no-simd',['-O3-aggressive','--no-air-cross-simd'],legacy_on,False)
     assert agg_off==policy('policy-no-alloc',['-O3-aggressive','--no-air-cross-alloc'],legacy_on,False)
     assert agg_off==policy('policy-no-ssa',['-O3-aggressive','--no-air-cross-ssa'],legacy_on,False)
     print('aggressive cross SIMD policy/precedence: PASS')

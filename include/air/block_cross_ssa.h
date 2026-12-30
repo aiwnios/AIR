@@ -710,18 +710,19 @@ static inline int air_cross_vectors(const AirFunction *f) {
  * An indexed graph created before scheduling may be transferred to it
  * only after fresh value-map and topology verification. */
 static inline int air_cross_prepare_flow_mode(const AirFunction *f,AirFlow *g,int simd,int project_hints) {
+  int allow_meta = project_hints && !simd;
   if(air_flow_sparse_dispatch(f)&&!simd) {
     int indirect=0;for(unsigned b=0;b<f->nb;++b)indirect|=f->block[b].exit==AIR_JMPI;
-    return (!f->source_hints||project_hints)&&air_flow_dispatch_cfg(f,g,indirect,1);
+    return (!f->source_hints||project_hints)&&air_flow_dispatch_cfg_ex(f,g,indirect,1,allow_meta);
   }
-  return air_flow_prepare(f,g)&&(!simd||air_cross_vectors(f));
+  return air_flow_prepare_ex(f,g,allow_meta)&&(!simd||air_cross_vectors(f));
 }
 static inline int air_cross_prepare_flow(const AirFunction *f,AirFlow *g,int simd) {
   return air_cross_prepare_flow_mode(f,g,simd,0);
 }
-static inline int air_cross_refresh_flow(const AirFunction *f,AirFlow *g,unsigned cap) {
+static inline int air_cross_refresh_flow_mode(const AirFunction *f,AirFlow *g,unsigned cap,int allow_meta) {
   int sparse=air_flow_sparse_dispatch(f);unsigned *targets=NULL,nt=0;int ok=0;
-  if(!air_flow_safe_mode(f,sparse))return 0;
+  if(!air_flow_safe_ex(f,sparse||allow_meta,allow_meta))return 0;
   if(sparse) {
     if(!air_ssa_indirect_targets(f,&targets,&nt))goto done;
     if(nt) {unsigned nj=0;for(unsigned b=0;b<f->nb;++b)nj+=f->block[b].exit==AIR_JMPI;
@@ -734,6 +735,9 @@ static inline int air_cross_refresh_flow(const AirFunction *f,AirFlow *g,unsigne
   ok=air_flow_refresh_values(g,f,cap,targets,nt)&&air_flow_index(g);
 done:free(targets);return ok;
 }
+static inline int air_cross_refresh_flow(const AirFunction *f,AirFlow *g,unsigned cap) {
+  return air_cross_refresh_flow_mode(f,g,cap,0);
+}
 
 static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCrossRequest *r,
                                         int simd, int private_slots) {
@@ -745,7 +749,7 @@ static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCr
     for (unsigned i = 0; i < f->nvars; ++i)
       if (f->vars[i].type == AIR_SVEC) return 0;
   }
-  if(!x->graph.idom&&!air_cross_prepare_flow(f,&x->graph,simd))return 0;
+  if(!x->graph.idom&&!air_cross_prepare_flow_mode(f,&x->graph,simd,r->native_scalar_residency&&!simd))return 0;
   if(air_flow_sparse_dispatch(f)&&!simd){
     int indirect=0;for(unsigned b=0;b<f->nb;b++)indirect|=f->block[b].exit==AIR_JMPI;
     if(indirect){
@@ -851,6 +855,10 @@ struct AirCrossLower {
   AirFunction out;
   uint32_t *map, *scratch;
   AirSourceEdge *hint_rows; AirSourceHints hints; int project_hints;
+  /* Optional PGO projection across split edges (owned when allocated). */
+  const float *edge_share;
+  uint32_t *pgo_counts;
+  uint16_t *pgo_probs;
   /* Optional block-local materialization of immutable cross SSA roots.
    * This is not keyed by physical home: distinct roots may share a color. */
   AirCrossSnapshot *snapshots;
@@ -903,6 +911,8 @@ static inline void air_cross_dispose(AirCrossLower *l) {
     free(l->splits);
   }
   free(l->hint_rows);
+  free(l->pgo_counts);
+  free(l->pgo_probs);
   free(l->split_of);
   free(l->regs);
   free(l->locations);
@@ -1269,8 +1279,43 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   o->callcap = f->ncalls;
   o->call_argcap = f->ncall_args;
   if (nb != f->nb) {
-    o->block_counts = NULL;
-    o->branch_prob = NULL;
+    if (f->block_counts) {
+      l->pgo_counts = calloc(nb, sizeof *l->pgo_counts);
+      if (!l->pgo_counts) return 0;
+      for (unsigned b = 0; b < n; b++) {
+        uint32_t bc = f->block_counts[b];
+        l->pgo_counts[block[b]] = bc;
+        for (unsigned e = g->off[b]; e < g->off[b + 1]; e++) {
+          if (!split[e]) continue;
+          unsigned s = g->to[e];
+          uint32_t sc = f->block_counts[s];
+          if (!bc || !sc) {
+            l->pgo_counts[split[e]] = 0;
+          } else {
+            float share = l->edge_share ? l->edge_share[e] : 0.5f;
+            if (share < 0.0f) share = 0.0f;
+            else if (share > 1.0f) share = 1.0f;
+            double est = (double)bc * (double)share + 0.5;
+            uint32_t c = est >= (double)UINT32_MAX ? UINT32_MAX : (uint32_t)est;
+            if (!c && share > 0.0f) c = 1u;
+            if (c > bc) c = bc;
+            l->pgo_counts[split[e]] = c;
+          }
+        }
+      }
+      o->block_counts = l->pgo_counts;
+    } else {
+      o->block_counts = NULL;
+    }
+    if (f->branch_prob) {
+      l->pgo_probs = calloc(nb, sizeof *l->pgo_probs);
+      if (!l->pgo_probs) return 0;
+      for (unsigned b = 0; b < nb; b++) l->pgo_probs[b] = 32768u;
+      for (unsigned b = 0; b < n; b++) l->pgo_probs[block[b]] = f->branch_prob[b];
+      o->branch_prob = l->pgo_probs;
+    } else {
+      o->branch_prob = NULL;
+    }
   }
   o->v = malloc(bound * sizeof *o->v);
   o->block = calloc(nb, sizeof *o->block);

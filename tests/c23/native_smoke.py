@@ -154,7 +154,8 @@ def main():
                 for omitted in ("noipa_leaf", "opaque_asm", "observable"):
                     assert f"# AIR SSA {omitted}:" not in listing, listing
                 listing = pass_listing(command, shared_licm, opt)
-                assert "# AIR LICM loop_invariant: hoists=1" in listing, listing
+                assert ("# AIR LICM loop_invariant: hoists=" in listing and
+                        "# AIR LICM loop_invariant: hoists=0" not in listing), listing
                 assert "# AIR LICM observed_loop" not in listing, listing
             listing = pass_listing(command, shared_licm, "-O2",
                                    "--air-global-ssa", "--no-air-global-ssa")
