@@ -1243,6 +1243,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_x64_leaf_frame_chain COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_leaf_frame_chain.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_x64_fp_gpr_ra COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_fp_gpr_ra.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_private_debug_homes COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private_debug_homes.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
