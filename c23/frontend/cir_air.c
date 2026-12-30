@@ -3489,6 +3489,9 @@ static bool c23_direct_scalar_shape(const CirFn *f,const CirOptions *o){
       case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
       case CIR_STACK_SAVE:case CIR_STACK_RESTORE:case CIR_VLA_ALLOC:case CIR_ALLOCA:
       case CIR_VA_START:case CIR_VA_ARG:case CIR_VA_COPY:case CIR_VA_END:return false;
+      case CIR_SWITCH:
+        if(f->len>=64&&i->dispatch&&i->dispatch->count>=32)return false;
+        break;
       case CIR_TLS_ADDR:break;
       case CIR_ATOMIC_OP:
         if(i->imm!=C_ATOMIC_LOAD)return false;

@@ -1154,6 +1154,111 @@ static inline int air_ssa_combine_range_bounds(AirCc cc1, uint64_t k1,
   }
 }
 
+static inline AirValueId air_ssa_add_inst_before(AirSsa *ssa, AirBlockId b,
+                                                 AirValueId before,
+                                                 AirSsaVal tmpl) {
+  AirValueId id = air_ssa_new_val(ssa);
+  if (!id) return 0;
+  tmpl.kind = AIR_SSA_KIND_INST;
+  tmpl.dead = 0;
+  tmpl.root = id;
+  tmpl.block = b;
+  AirValueId p = ssa->vals[before].prev;
+  tmpl.prev = p;
+  tmpl.next = before;
+  ssa->vals[id] = tmpl;
+  if (p) ssa->vals[p].next = id;
+  else ssa->blocks[b].first_inst = id;
+  ssa->vals[before].prev = id;
+  ssa->uses_valid = 0;
+  ssa->pruned_clean = 0;
+  return id;
+}
+
+/* Push SEXT(ADD/SUB/MUL.nsw32(x, imm), 4) -> ADD/SUB/MUL(SEXT(x, 4), sext(imm))
+ * before GVN so multi-use loop IV updates (`++i` CSE'd with `a[i+1]`) still
+ * expose `(sext(i) + c) << s` for addressing-mode folding while sharing one
+ * SEXT(i, 4) across sibling `a[i+1]` / `a[i+2]` accesses. */
+static inline int air_ssa_nsw_sext_pass(AirSsa *ssa) {
+  int changed = 0;
+  for (uint32_t bi = 0; bi < ssa->nb; bi++) {
+    if (!ssa->flow.reachable[bi]) continue;
+    for (AirValueId id = ssa->blocks[bi].first_inst; id;) {
+      AirValueId nxt = ssa->vals[id].next;
+      AirSsaVal *ext = &ssa->vals[id];
+      if (ext->dead || ext->kind != AIR_SSA_KIND_INST ||
+          ext->op != AIR_SEXT || ext->aux != 4 ||
+          ext->symbol_kind != AIR_SYMBOL_NONE ||
+          air_int_width(ext->type) != 64u) {
+        id = nxt;
+        continue;
+      }
+      AirValueId vid = air_ssa_root(ssa, ext->a);
+      if (!vid || ssa->vals[vid].dead ||
+          ssa->vals[vid].kind != AIR_SSA_KIND_INST) {
+        id = nxt;
+        continue;
+      }
+      AirSsaVal *v = &ssa->vals[vid];
+      if (!(v->flags & AIR_FLAG_NSW32) || v->aux ||
+          v->symbol_kind != AIR_SYMBOL_NONE ||
+          (v->op != AIR_ADD && v->op != AIR_SUB && v->op != AIR_MUL) ||
+          air_int_width(v->type) < 32u) {
+        id = nxt;
+        continue;
+      }
+      AirValueId x = air_ssa_root(ssa, v->a);
+      AirValueId c = air_ssa_root(ssa, v->b);
+      if (!x || !c || ssa->vals[x].dead || ssa->vals[c].dead) {
+        id = nxt;
+        continue;
+      }
+      uint64_t raw_c = 0;
+      if (v->op != AIR_SUB && !air_ssa_is_const_int(ssa, c, &raw_c) &&
+          air_ssa_is_const_int(ssa, x, &raw_c)) {
+        AirValueId tmp = x;
+        x = c;
+        c = tmp;
+      }
+      if (!air_ssa_is_const_int(ssa, c, &raw_c) ||
+          air_ssa_is_const_int(ssa, x, NULL) ||
+          air_int_width(ssa->vals[x].type) < 32u) {
+        id = nxt;
+        continue;
+      }
+      int64_t sc = (int64_t)(int32_t)(uint32_t)raw_c;
+      if (v->op == AIR_MUL && sc != 2 && sc != 4 && sc != 8) {
+        id = nxt;
+        continue;
+      }
+      AirOp orig_op = v->op;
+      AirType dst_ty = ext->type;
+      int line = ext->line;
+      unsigned dloc = ext->debug_location;
+      AirValueId sx = air_ssa_add_inst_before(
+          ssa, bi, id,
+          (AirSsaVal){.op = AIR_SEXT, .type = dst_ty, .a = x, .aux = 4,
+                      .line = line, .debug_location = dloc});
+      if (!sx) return changed;
+      AirValueId ci = air_ssa_add_inst_before(
+          ssa, bi, id,
+          (AirSsaVal){.op = AIR_IMM, .type = dst_ty, .imm = (uint64_t)sc,
+                      .line = line, .debug_location = dloc});
+      if (!ci) return changed;
+      ext = &ssa->vals[id];
+      ext->op = orig_op;
+      ext->a = sx;
+      ext->b = ci;
+      ext->aux = 0;
+      ext->flags |= AIR_FLAG_NSW32;
+      ssa->uses_valid = 0;
+      changed = 1;
+      id = nxt;
+    }
+  }
+  return changed;
+}
+
 static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats) {
   const AirFlow *g = &ssa->flow;
   uint32_t nb = ssa->nb;
@@ -1733,7 +1838,21 @@ static inline int air_ssa_optimize_borrowed(AirSsa *ssa,
       round_changed |= c_sccp;
     }
 
-    if (c.enable_gvn && (run_gvn || c_sccp)) {
+    int c_nsw = 0;
+    if ((c.enable_sccp || c.enable_gvn) && (run_sccp || run_gvn || c_sccp)) {
+      if (air_ssa_nsw_sext_pass(ssa)) {
+        c_nsw = 1;
+        round_changed = 1;
+        ssa->pruned_clean = 0;
+        if (!air_ssa_prune_dead(ssa)) {
+          if (own_fa) air_aa_facts_dispose(&fa_local);
+          if (stats_out) *stats_out = st;
+          return 0;
+        }
+      }
+    }
+
+    if (c.enable_gvn && (run_gvn || c_sccp || c_nsw)) {
       c_gvn = air_ssa_gvn_pass(ssa, &st);
       round_changed |= c_gvn;
     }
@@ -1751,7 +1870,7 @@ static inline int air_ssa_optimize_borrowed(AirSsa *ssa,
     }
 
     int c_range = 0;
-    if (c.enable_sccp && (run_sccp || c_sccp || c_gvn || c_mem)) {
+    if (c.enable_sccp && (r == 0u || run_sccp || c_sccp || c_gvn || c_mem)) {
       c_range = air_ssa_range_combine_pass(ssa, &st);
       if (c_range) ssa->pruned_clean = 0;
       round_changed |= c_range;
