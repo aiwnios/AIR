@@ -14,9 +14,6 @@
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
 #include "air/block_tco.h"
-#if !AIR_X64_WIN64
-#include "air/x64_region_split.h"
-#endif
 #include "cfg_slot_branches.inc"
 #if !AIR_X64_WIN64
 #include "air/block_unroll.h"
@@ -533,45 +530,6 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   }
 #endif
   if (ok && f->ncalls) (void)air_mark_sibling_tail_calls(f);
-#if !AIR_X64_WIN64
-  if (ok && (!cross || !cross->applied) && x64_var_region_split_eligible(f)) {
-    AirX64OptStats pre_stats = {0};
-    if (f->x64_opt_stats) pre_stats = *f->x64_opt_stats;
-    X64Layout base_layout = {0};
-    int base_ok = x64_allocate_mode(f, &a, &base_layout, NULL, 0, NULL, 0, NULL);
-    if (base_ok && a.var_slots > 0 &&
-        x64_var_region_split_try(f, &a, &pre_stats, out, relocs, x64_codegen_assigned)) {
-      free(base_layout.arg_is_reg);
-      free(base_layout.arg_loc);
-      x64_layout_free_plans(&base_layout);
-      air_release_allocation(&a);
-#if !AIR_X64_WIN64
-      if (f == &guarded) entry->x64_frame_base_disp = guarded.x64_frame_base_disp;
-      free(guarded.v); free(guarded.block);
-#endif
-      return 1;
-    }
-    if (base_ok) {
-      ok = x64_generate_allocated(f, &a, &base_layout, out, relocs, error, NULL);
-    } else {
-      free(base_layout.arg_is_reg);
-      free(base_layout.arg_loc);
-      x64_layout_free_plans(&base_layout);
-      ok = air_compile_fail(error, "x86-64 code generation or relocation failed", 0);
-    }
-    air_release_allocation(&a);
-#if !AIR_X64_WIN64
-    if (ok && f == &guarded) {
-      entry->x64_frame_base_disp = guarded.x64_frame_base_disp;
-      entry->x64_clob_valid = guarded.x64_clob_valid;
-      entry->x64_clob_gpr = guarded.x64_clob_gpr;
-      entry->x64_clob_xmm = guarded.x64_clob_xmm;
-    }
-    free(guarded.v); free(guarded.block);
-#endif
-    return ok;
-  }
-#endif
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);
 #if !AIR_X64_WIN64
