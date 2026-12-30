@@ -4837,8 +4837,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       }
     }
     int compiled=0;
-    if((loop_forward||(dominated_facts&&!s.f.ncalls&&s.f.nb>=3&&s.f.nv<=AIR_DF_VALUES))&&!s.src->ms_abi&&s.f.is_aot&&
-       s.f.nb<=AIR_CFG_MAX_BLOCKS&&s.f.nv<=AIR_LF_VALUES&&
+    if((loop_forward||(dominated_facts&&!s.f.ncalls&&s.f.nb>=3&&s.f.nb<=AIR_CFG_MAX_BLOCKS&&s.f.nv<=AIR_DF_VALUES))&&!s.src->ms_abi&&s.f.is_aot&&
+       s.f.nb<=AIR_LF_MAX_BLOCKS-2&&s.f.nv<=AIR_LF_VALUES&&
        c23_passes_safe(s.src,options,false,false)){
       AirLoopForward lfplan; AirFunction trial;
       AirDominatedFacts facts;

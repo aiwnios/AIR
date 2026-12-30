@@ -29,6 +29,7 @@
 #include "block_vectorize.h"
 #include "air.h"
 #include "block_aa.h"
+#include "block_loop_info.h"
 #include "cpu.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -320,83 +321,31 @@ static int air_vp_in_loop(const AirVpPlan *p, unsigned blk) {
 }
 
 /* ---------------------------------------------------------------------------
- * Arbitrary-nb CFG & natural-loop discovery (no 64-block bitmask limit)
+ * Arbitrary-nb CFG & natural-loop discovery backed by shared AirFlow + AirLoopInfo
  * ------------------------------------------------------------------------- */
 typedef struct {
   unsigned nb;
-  unsigned *pred_off;
-  unsigned *pred_src;
-  uint8_t *vis;
-  unsigned *queue;
+  AirFlow flow;
+  AirLoopInfo li;
 } AirVpCfg;
 
 static void air_vp_cfg_dispose(AirVpCfg *c) {
-  free(c->pred_off);
-  free(c->pred_src);
-  free(c->vis);
-  free(c->queue);
+  air_loop_info_free(&c->li);
+  air_flow_free(&c->flow);
   *c = (AirVpCfg){0};
 }
 
 static int air_vp_cfg_build(const AirFunction *f, AirVpCfg *c) {
   *c = (AirVpCfg){0};
   if (!f->nb || f->nb > AIR_VP_MAX_BLOCKS) return 0;
-  unsigned nb = f->nb;
-  c->nb = nb;
-  c->pred_off = (unsigned *)calloc((size_t)nb + 1u, sizeof(unsigned));
-  c->vis = (uint8_t *)malloc(nb);
-  c->queue = (unsigned *)malloc((size_t)nb * sizeof(unsigned));
-  if (!c->pred_off || !c->vis || !c->queue) { air_vp_cfg_dispose(c); return 0; }
-  for (unsigned k = 0; k < nb; ++k) {
-    const AirBlock *b = &f->block[k];
-    if (b->exit == AIR_NEXT) {
-      if (k + 1 < nb) c->pred_off[k + 1]++;
-    } else if (b->exit == AIR_JMP) {
-      if (b->target < nb) c->pred_off[b->target]++;
-    } else if (b->exit == AIR_JNZ) {
-      if (b->target < nb) c->pred_off[b->target]++;
-      unsigned ft = air_jnz_false(b, k);
-      if (ft < nb && ft != b->target) c->pred_off[ft]++;
-    } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
-      const AirSwitch *sw = &f->switches[b->target];
-      if (sw->default_block < nb) c->pred_off[sw->default_block]++;
-      for (unsigned j = 0; j < sw->count; ++j) {
-        unsigned dst = f->switch_cases[sw->start + j].block;
-        if (dst < nb) c->pred_off[dst]++;
-      }
-    }
+  for (unsigned k = 0; k < f->nb; ++k)
+    if (f->block[k].exit == AIR_JMPI) return 0;
+  if (!air_flow_build(f, &c->flow, NULL, 0) || !air_flow_index(&c->flow) ||
+      !air_loop_info_build(f, &c->flow, &c->li)) {
+    air_vp_cfg_dispose(c);
+    return 0;
   }
-  unsigned total = 0;
-  for (unsigned k = 0; k < nb; ++k) {
-    unsigned d = c->pred_off[k];
-    c->pred_off[k] = total;
-    total += d;
-  }
-  c->pred_off[nb] = total;
-  c->pred_src = (unsigned *)malloc((total ? total : 1u) * sizeof(unsigned));
-  unsigned *cur = (unsigned *)malloc((size_t)nb * sizeof(unsigned));
-  if (!c->pred_src || !cur) { free(cur); air_vp_cfg_dispose(c); return 0; }
-  memcpy(cur, c->pred_off, (size_t)nb * sizeof(unsigned));
-  for (unsigned k = 0; k < nb; ++k) {
-    const AirBlock *b = &f->block[k];
-    if (b->exit == AIR_NEXT) {
-      if (k + 1 < nb) c->pred_src[cur[k + 1]++] = k;
-    } else if (b->exit == AIR_JMP) {
-      if (b->target < nb) c->pred_src[cur[b->target]++] = k;
-    } else if (b->exit == AIR_JNZ) {
-      if (b->target < nb) c->pred_src[cur[b->target]++] = k;
-      unsigned ft = air_jnz_false(b, k);
-      if (ft < nb && ft != b->target) c->pred_src[cur[ft]++] = k;
-    } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
-      const AirSwitch *sw = &f->switches[b->target];
-      if (sw->default_block < nb) c->pred_src[cur[sw->default_block]++] = k;
-      for (unsigned j = 0; j < sw->count; ++j) {
-        unsigned dst = f->switch_cases[sw->start + j].block;
-        if (dst < nb) c->pred_src[cur[dst]++] = k;
-      }
-    }
-  }
-  free(cur);
+  c->nb = f->nb;
   return 1;
 }
 
@@ -405,8 +354,9 @@ static int air_vp_cfg_build(const AirFunction *f, AirVpCfg *c) {
 static unsigned air_vp_cfg_preds(const AirVpCfg *c, unsigned blk,
                                  unsigned *out, unsigned cap) {
   unsigned n = 0;
-  for (unsigned i = c->pred_off[blk]; i < c->pred_off[blk + 1]; ++i) {
-    unsigned p = c->pred_src[i];
+  if (blk >= c->flow.n) return 0;
+  for (unsigned i = c->flow.roff[blk]; i < c->flow.roff[blk + 1]; ++i) {
+    unsigned p = c->flow.from[i];
     int dup = 0;
     for (unsigned j = 0; j < n && j < cap; ++j)
       if (out[j] == p) { dup = 1; break; }
@@ -431,47 +381,11 @@ static int air_vp_cfg_pred_is2(const AirVpCfg *c, unsigned blk,
          ((ps[0] == a && ps[1] == b) || (ps[0] == b && ps[1] == a));
 }
 
-/* Exact dominance check: does `dom` dominate `node` from block 0? */
+/* O(1) exact dominance check via shared Lengauer-Tarjan AirFlow index. */
 static int air_vp_cfg_dominates(const AirVpCfg *c, const AirFunction *f,
                                 unsigned dom, unsigned node) {
-  if (dom == 0 || dom == node) return 1;
-  if (node == 0) return 0;
-  memset(c->vis, 0, c->nb);
-  c->vis[dom] = 1; /* block off `dom` */
-  unsigned qh = 0, qt = 0;
-  c->vis[0] = 1;
-  c->queue[qt++] = 0;
-  while (qh < qt) {
-    unsigned u = c->queue[qh++];
-    const AirBlock *b = &f->block[u];
-    if (b->exit == AIR_NEXT) {
-      unsigned v = u + 1;
-      if (v == node) return 0;
-      if (v < c->nb && !c->vis[v]) { c->vis[v] = 1; c->queue[qt++] = v; }
-    } else if (b->exit == AIR_JMP) {
-      unsigned v = b->target;
-      if (v == node) return 0;
-      if (v < c->nb && !c->vis[v]) { c->vis[v] = 1; c->queue[qt++] = v; }
-    } else if (b->exit == AIR_JNZ) {
-      unsigned vs[2] = {b->target, air_jnz_false(b, u)};
-      for (unsigned j = 0; j < 2; ++j) {
-        unsigned v = vs[j];
-        if (v == node) return 0;
-        if (v < c->nb && !c->vis[v]) { c->vis[v] = 1; c->queue[qt++] = v; }
-      }
-    } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
-      const AirSwitch *sw = &f->switches[b->target];
-      unsigned v = sw->default_block;
-      if (v == node) return 0;
-      if (v < c->nb && !c->vis[v]) { c->vis[v] = 1; c->queue[qt++] = v; }
-      for (unsigned j = 0; j < sw->count; ++j) {
-        v = f->switch_cases[sw->start + j].block;
-        if (v == node) return 0;
-        if (v < c->nb && !c->vis[v]) { c->vis[v] = 1; c->queue[qt++] = v; }
-      }
-    }
-  }
-  return 1;
+  (void)f;
+  return air_flow_dominates(&c->flow, dom, node);
 }
 
 /* Compute natural loop members for backedge `latch -> head`. Returns 0 if
@@ -479,7 +393,23 @@ static int air_vp_cfg_dominates(const AirVpCfg *c, const AirFunction *f,
 static int air_vp_cfg_natural_loop(const AirVpCfg *c, const AirFunction *f,
                                    unsigned head, unsigned latch,
                                    unsigned *members, unsigned *nmembers_out) {
-  if (!air_vp_cfg_dominates(c, f, head, latch)) return 0;
+  (void)f;
+  if (!air_flow_dominates(&c->flow, head, latch)) return 0;
+  /* Fast path: single-latch loop already collected in shared AirLoopInfo. */
+  if (c->li.is_header && head < c->li.nb && c->li.is_header[head]) {
+    int32_t lid = air_loop_of(&c->li, head);
+    if (lid >= 0) {
+      const AirLoop *lp = &c->li.loops[lid];
+      if (lp->header == head && lp->single_latch &&
+          c->li.latches[lp->latch_off] == latch) {
+        if (lp->block_cnt > AIR_VP_MAX_LOOP_BLKS) return 0;
+        memcpy(members, c->li.blocks + lp->block_off,
+               (size_t)lp->block_cnt * sizeof *members);
+        *nmembers_out = lp->block_cnt;
+        return 1;
+      }
+    }
+  }
   unsigned n = 0;
   members[n++] = head;
   if (latch != head) members[n++] = latch;
@@ -488,8 +418,8 @@ static int air_vp_cfg_natural_loop(const AirVpCfg *c, const AirFunction *f,
   if (latch != head) q[qt++] = latch;
   while (qh < qt) {
     unsigned u = q[qh++];
-    for (unsigned i = c->pred_off[u]; i < c->pred_off[u + 1]; ++i) {
-      unsigned pr = c->pred_src[i];
+    for (unsigned i = c->flow.roff[u]; i < c->flow.roff[u + 1]; ++i) {
+      unsigned pr = c->flow.from[i];
       int seen = 0;
       for (unsigned j = 0; j < n; ++j)
         if (members[j] == pr) { seen = 1; break; }
@@ -1468,45 +1398,32 @@ static int air_vp_match_cfg(const AirFunction *f, const AirVpCfg *cfg,
  * before being overwritten by an AIR_VSET to `slot`. */
 static int air_vp_slot_live_at(const AirFunction *f, const AirVpCfg *cfg,
                                unsigned start_blk, unsigned slot) {
-  memset(cfg->vis, 0, cfg->nb);
+  const AirFlow *g = &cfg->flow;
+  if (start_blk >= g->n) return 0;
   unsigned qh = 0, qt = 0;
-  cfg->vis[start_blk] = 1;
-  cfg->queue[qt++] = start_blk;
+  int found = 0;
+  g->queued[start_blk] = 1;
+  g->queue[qt++] = start_blk;
   while (qh < qt) {
-    unsigned u = cfg->queue[qh++];
+    unsigned u = g->queue[qh++];
     const AirBlock *b = &f->block[u];
     int killed = 0;
     for (unsigned i = b->start; i < b->end; ++i) {
-      if (f->v[i].op == AIR_VGET && f->v[i].imm == slot) return 1;
+      if (f->v[i].op == AIR_VGET && f->v[i].imm == slot) { found = 1; break; }
       if (f->v[i].op == AIR_VSET && f->v[i].imm == slot) { killed = 1; break; }
     }
+    if (found) break;
     if (killed) continue;
-    if (b->exit == AIR_NEXT && u + 1 < cfg->nb && !cfg->vis[u + 1]) {
-      cfg->vis[u + 1] = 1; cfg->queue[qt++] = u + 1;
-    } else if (b->exit == AIR_JMP && b->target < cfg->nb && !cfg->vis[b->target]) {
-      cfg->vis[b->target] = 1; cfg->queue[qt++] = b->target;
-    } else if (b->exit == AIR_JNZ) {
-      if (b->target < cfg->nb && !cfg->vis[b->target]) {
-        cfg->vis[b->target] = 1; cfg->queue[qt++] = b->target;
-      }
-      unsigned ft = air_jnz_false(b, u);
-      if (ft < cfg->nb && !cfg->vis[ft]) {
-        cfg->vis[ft] = 1; cfg->queue[qt++] = ft;
-      }
-    } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
-      const AirSwitch *sw = &f->switches[b->target];
-      if (sw->default_block < cfg->nb && !cfg->vis[sw->default_block]) {
-        cfg->vis[sw->default_block] = 1; cfg->queue[qt++] = sw->default_block;
-      }
-      for (unsigned j = 0; j < sw->count; ++j) {
-        unsigned dst = f->switch_cases[sw->start + j].block;
-        if (dst < cfg->nb && !cfg->vis[dst]) {
-          cfg->vis[dst] = 1; cfg->queue[qt++] = dst;
-        }
+    for (unsigned e = g->off[u]; e < g->off[u + 1]; ++e) {
+      unsigned dst = g->to[e];
+      if (dst < g->n && !g->queued[dst]) {
+        g->queued[dst] = 1;
+        g->queue[qt++] = dst;
       }
     }
   }
-  return 0;
+  for (unsigned i = 0; i < qt; ++i) g->queued[g->queue[i]] = 0;
+  return found;
 }
 
 /* A promoted countdown merge must preserve the accessed lane's low bits.
@@ -6458,6 +6375,7 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
 
   int trace_rej = air_cv_reject_trace_on();
   for (unsigned h = 1; h < f->nb; ++h) {
+    if (!cfg.li.is_header || !cfg.li.is_header[h]) continue;
     AirVpPlan p = {0};
     int prebuilt = 0;
     if (!air_vp_match_cfg(f, &cfg, h, &p)) {

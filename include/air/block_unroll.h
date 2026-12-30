@@ -11,10 +11,12 @@
  * non-constant induction updates, raw asm, switches, indirect jumps and
  * exceptional control flow. It never mutates the input function. */
 #pragma once
-#include "block_cfg.h"
+#include "block_loop_info.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+
+enum { AIR_UNROLL_MAX_BLOCKS = 2048, AIR_UNROLL_MAX_MEMBERS = 64 };
 
 typedef struct {
   unsigned max_trip;           /* 0 disables the pass. */
@@ -54,11 +56,10 @@ static inline AirUnrollCaps air_unroll_caps_aggressive(void) {
 typedef struct {
   unsigned header, preheader, exit, latch, body;
   unsigned nmembers;
-  unsigned members[AIR_CFG_MAX_BLOCKS];
-  unsigned rank[AIR_CFG_MAX_BLOCKS]; /* Member position, UINT_MAX otherwise. */
-  unsigned member_pos[AIR_CFG_MAX_BLOCKS]; /* Layout position within a copy. */
-  unsigned guard_pass[AIR_CFG_MAX_BLOCKS]; /* retained invariant guard success target or UINT_MAX */
-  uint8_t trampoline[AIR_CFG_MAX_BLOCKS]; /* Rank needs a fall-through JMP. */
+  unsigned members[AIR_UNROLL_MAX_MEMBERS];
+  unsigned member_pos[AIR_UNROLL_MAX_MEMBERS]; /* Layout position within a copy. */
+  unsigned guard_pass[AIR_UNROLL_MAX_MEMBERS]; /* retained invariant guard success target or UINT_MAX */
+  uint8_t trampoline[AIR_UNROLL_MAX_MEMBERS]; /* Rank needs a fall-through JMP. */
   unsigned iter_blocks;
   unsigned clone_base;
   unsigned slot;
@@ -72,6 +73,12 @@ typedef struct {
   int memory;        /* The slot holds the IV address; values load/store it. */
   unsigned width;    /* Load/store width for the memory form. */
 } AirUnrollPlan;
+
+static inline unsigned air_unroll_rank_of(const AirUnrollPlan *p, unsigned blk) {
+  for (unsigned j = 0; j < p->nmembers; j++)
+    if (p->members[j] == blk) return j;
+  return UINT_MAX;
+}
 
 static inline unsigned air_unroll_swap_cc(AirCc cc) {
   switch (cc) {
@@ -413,13 +420,13 @@ static unsigned air_unroll_trap_edge(const AirFunction *f,unsigned k) {
 
 static int air_unroll_plan(const AirFunction *f, const AirUnrollCaps *caps,
                            AirUnrollPlan *p, int guarded) {
-  if (!f || !f->nb || f->nb > AIR_CFG_MAX_BLOCKS || f->nasms ||
+  if (!f || !f->nb || f->nb > AIR_UNROLL_MAX_BLOCKS || f->nasms ||
       f->nswitches || f->npins || f->e2k_blocks) return 0;
   if (guarded &&
       (f->nvars>64 || f->ncalls || f->npins || f->has_setjmp || f->x64_gnu_setjmp ||
        f->x64_cfi || f->x64_debug || f->x64_place_raw || f->block_counts ||
        f->branch_prob || f->ncir_hazard_certs || f->bc_fail_fn || f->is_vararg ||
-       f->nv>256 || f->nb>32)) return 0;
+       f->nv>512 || f->nb>256)) return 0;
   for (unsigned i = 0; i < f->nv; i++)
     switch (f->v[i].op) {
     case AIR_LADDR:
@@ -433,95 +440,79 @@ static int air_unroll_plan(const AirFunction *f, const AirUnrollCaps *caps,
     if (f->block[k].exit == AIR_JMPI || f->block[k].exit == AIR_SWITCH)
       return 0;
 
-  AirCfg cfg;
-  if (!air_cfg_analyze(f, &cfg)) return 0;
-  uint64_t pred[AIR_CFG_MAX_BLOCKS] = {0};
-  for (unsigned k = 0; k < f->nb; k++) {
-    uint64_t edges;
-    if (!air_cfg_successors(f, k, &edges)) return 0;
-    while (edges) pred[air_cfg_take(&edges)] |= air_cfg_bit(k);
+  AirFlow flow = {0};
+  AirLoopInfo li = {0};
+  if (!air_flow_build(f, &flow, NULL, 0) || !air_flow_index(&flow) ||
+      !air_loop_info_build(f, &flow, &li)) {
+    air_loop_info_free(&li);
+    air_flow_free(&flow);
+    return 0;
   }
 
-  for (unsigned h = 1; h < f->nb; h++) {
-    if (!(cfg.headers & air_cfg_bit(h))) continue;
-    memset(p, 0, sizeof *p);
-    for (unsigned k = 0; k < AIR_CFG_MAX_BLOCKS; k++) p->rank[k] = p->guard_pass[k] = UINT_MAX;
-    p->header = h;
-    uint64_t members = cfg.members[h];
-    unsigned nm = (unsigned)__builtin_popcountll(members);
-    if (!nm || nm > AIR_CFG_MAX_BLOCKS) continue;
-    p->nmembers = nm;
-    unsigned j = 0;
-    for (uint64_t left = members; left;) {
-      unsigned m = air_cfg_take(&left);
-      p->members[j] = m;
-      p->rank[m] = j;
-      j++;
-    }
-    p->preheader = cfg.entry_pred[h];
-    if (p->preheader == AIR_CFG_NO_BLOCK ||
-        !(cfg.dedicated_preheaders & air_cfg_bit(h)))
+  int found = 0;
+  for (unsigned h = 1; h < f->nb && !found; h++) {
+    if (!li.is_header || !li.is_header[h]) continue;
+    int32_t lid = air_loop_of(&li, h);
+    if (lid < 0 || li.loops[lid].header != h) continue;
+    const AirLoop *lp = &li.loops[lid];
+    if (lp->irreducible || !lp->single_latch ||
+        lp->preheader == AIR_FLOW_NONE || !lp->preheader_dedicated)
       continue;
-    uint64_t outside = 0;
+    if (!lp->block_cnt || lp->block_cnt > AIR_UNROLL_MAX_MEMBERS) continue;
+    memset(p, 0, sizeof *p);
+    for (unsigned k = 0; k < AIR_UNROLL_MAX_MEMBERS; k++) p->guard_pass[k] = UINT_MAX;
+    p->header = h;
+    p->preheader = lp->preheader;
+    p->nmembers = lp->block_cnt;
+    for (unsigned j = 0; j < p->nmembers; j++)
+      p->members[j] = li.blocks[lp->block_off + j];
+
+    /* Verify every outside predecessor of any member is solely preheader -> header. */
     int entries_ok = 1;
-    for (j = 0; j < p->nmembers && entries_ok; j++) {
+    for (unsigned j = 0; j < p->nmembers && entries_ok; j++) {
       unsigned m = p->members[j];
-      uint64_t from = pred[m] & ~members;
-      if (m == h) {
-        if (from != air_cfg_bit(p->preheader)) entries_ok = 0;
-      } else if (from) {
-        entries_ok = 0;
+      for (unsigned e = flow.roff[m]; e < flow.roff[m + 1]; e++) {
+        unsigned pr = flow.from[e];
+        if (!flow.reachable[pr]) continue;
+        if (air_loop_contains(&li, (uint32_t)lid, pr)) continue;
+        if (m != h || pr != p->preheader) { entries_ok = 0; break; }
       }
-      uint64_t edges;
-      if (!air_cfg_successors(f, m, &edges)) { entries_ok = 0; break; }
-      outside |= edges & ~members;
     }
-    if (!entries_ok || !outside) continue;
+    if (!entries_ok || !lp->exit_cnt) continue;
     const AirBlock *hb = &f->block[h];
     if (hb->exit != AIR_JNZ) continue;
+    unsigned h_ft = air_jnz_false(hb, h);
     if (guarded) {
       /* Only the true counted header exit is normal; all other external
        * successors must be empty traps, retained by the existing cloning
        * scheme. Do not equate any trap with an impossible execution. */
-      uint64_t head_edges;
-      if(!air_cfg_successors(f,h,&head_edges))continue;
-      head_edges &= ~members;
-      if(!head_edges || (head_edges&(head_edges-1))) continue;
-      p->exit=air_cfg_take(&head_edges);
-      uint64_t traps=outside & ~air_cfg_bit(p->exit);
-      if(!traps) continue; /* focus on a loop previously rejected by the cap */
-      uint64_t pending=traps;
-      while(pending) {
-        if(!air_unroll_trap_edge(f,air_cfg_take(&pending))) {entries_ok=0;break;}
+      int t_in = air_loop_contains(&li, (uint32_t)lid, hb->target);
+      int f_in = air_loop_contains(&li, (uint32_t)lid, h_ft);
+      if (t_in == f_in) continue;
+      p->exit = t_in ? h_ft : hb->target;
+      int has_trap = 0;
+      for (unsigned ei = 0; ei < lp->exit_cnt; ei++) {
+        unsigned tgt = li.exits[lp->exit_off + ei].target;
+        if (tgt == p->exit) continue;
+        has_trap = 1;
+        if (!air_unroll_trap_edge(f, tgt)) { entries_ok = 0; break; }
       }
-      if(!entries_ok)continue;
+      if (!entries_ok || !has_trap) continue;
     } else {
-      if(outside&(outside-1))continue;
-      p->exit=air_cfg_take(&outside);
+      if (!lp->single_exit) continue;
+      p->exit = li.exits[lp->exit_off].target;
     }
-    if (p->exit >= f->nb || (members & air_cfg_bit(p->exit))) continue;
-    unsigned h_ft = air_jnz_false(hb, h);
+    if (p->exit >= f->nb || air_loop_contains(&li, (uint32_t)lid, p->exit)) continue;
     if (hb->target == p->exit) p->body = h_ft;
     else if (h_ft == p->exit) p->body = hb->target;
     else continue;
-    if (p->body >= f->nb || !(members & air_cfg_bit(p->body)) ||
+    if (p->body >= f->nb || !air_loop_contains(&li, (uint32_t)lid, p->body) ||
         p->body == h)
       continue;
     p->continue_true = hb->target != p->exit;
 
-    unsigned latch = AIR_CFG_NO_BLOCK;
-    int latches = 0, bad = 0;
-    for (j = 0; j < p->nmembers; j++) {
-      unsigned m = p->members[j];
-      uint64_t edges;
-      if (!air_cfg_successors(f, m, &edges)) { bad = 1; break; }
-      if (edges & air_cfg_bit(h)) {
-        latch = m;
-        latches++;
-      }
-    }
-    if (bad || latches != 1 || latch == h) continue;
-    if (f->block[latch].exit != AIR_JMP || f->block[latch].target != h)
+    unsigned latch = li.latches[lp->latch_off];
+    if (latch == h || f->block[latch].exit != AIR_JMP || f->block[latch].target != h)
       continue;
     p->latch = latch;
     if (!air_unroll_header(f, p, guarded) || (guarded && p->memory)) continue;
@@ -529,7 +520,7 @@ static int air_unroll_plan(const AirFunction *f, const AirUnrollCaps *caps,
     if (!air_unroll_step(f, p)) continue;
     /* Only the latch may define the induction state. */
     int other_set = 0;
-    for (j = 0; j < p->nmembers && !other_set; j++) {
+    for (unsigned j = 0; j < p->nmembers && !other_set; j++) {
       unsigned m = p->members[j];
       for (unsigned i = f->block[m].start; i < f->block[m].end; i++) {
         const AirValue *v = &f->v[i];
@@ -558,31 +549,31 @@ static int air_unroll_plan(const AirFunction *f, const AirUnrollCaps *caps,
     if (other_set) continue;
     if (!air_unroll_trip_count(p, caps->max_trip)) continue;
     if(guarded) {
-      uint64_t writes=0, dominates_latch=air_cfg_dominator_chain(&cfg,latch);
-      for(j=0;j<p->nmembers;j++) {
+      uint64_t writes=0;
+      for(unsigned j=0;j<p->nmembers;j++) {
         const AirBlock *b=&f->block[p->members[j]];
         for(unsigned i=b->start;i<b->end;i++)
           if(f->v[i].op==AIR_VSET && f->v[i].imm<64) writes|=UINT64_C(1)<<f->v[i].imm;
       }
-      for(j=0;j<p->nmembers;j++) {
+      for(unsigned j=0;j<p->nmembers;j++) {
         unsigned m=p->members[j], budget=32;
         const AirBlock *b=&f->block[m];
-        if(m==h || b->exit!=AIR_JNZ || !(dominates_latch&air_cfg_bit(m))) continue;
+        if(m==h || b->exit!=AIR_JNZ || !air_flow_dominates(&flow, m, latch)) continue;
         unsigned to=b->target, no=air_jnz_false(b, m);
-        if ((members&air_cfg_bit(to)) && air_unroll_trap_edge(f,no) &&
+        if (air_loop_contains(&li, (uint32_t)lid, to) && air_unroll_trap_edge(f,no) &&
             air_unroll_invariant_test(f,b,b->result,writes,&budget)) p->guard_pass[j]=to;
-        else if ((members&air_cfg_bit(no)) && air_unroll_trap_edge(f,to) &&
+        else if (air_loop_contains(&li, (uint32_t)lid, no) && air_unroll_trap_edge(f,to) &&
             air_unroll_invariant_test(f,b,b->result,writes,&budget)) p->guard_pass[j]=no;
       }
     }
 
     unsigned member_values = 0, trampolines = 0;
-    for (j = 0; j < p->nmembers; j++) {
+    for (unsigned j = 0; j < p->nmembers; j++) {
       unsigned m = p->members[j];
       member_values += f->block[m].end - f->block[m].start;
       if (f->block[m].exit == AIR_JNZ &&
           !(f->block[m].flags & AIR_BLOCK_EXPLICIT_FALSE) &&
-          !(members & air_cfg_bit(m + 1))) {
+          !air_loop_contains(&li, (uint32_t)lid, m + 1u)) {
         p->trampoline[j] = 1;
         trampolines++;
       }
@@ -601,21 +592,23 @@ static int air_unroll_plan(const AirFunction *f, const AirUnrollCaps *caps,
       continue;
 
     unsigned pos = 0;
-    for (j = 0; j < p->nmembers; j++) {
+    for (unsigned j = 0; j < p->nmembers; j++) {
       p->member_pos[j] = pos++;
       if (p->trampoline[j]) pos++;
     }
     p->iter_blocks = pos;
     p->clone_base = f->nb;
-    return 1;
+    found = 1;
   }
-  return 0;
+  air_loop_info_free(&li);
+  air_flow_free(&flow);
+  return found;
 }
 
 static inline unsigned air_unroll_clone_index(const AirUnrollPlan *p,
                                               unsigned member, unsigned copy) {
   return p->clone_base + (copy - 1) * p->iter_blocks +
-         p->member_pos[p->rank[member]];
+         p->member_pos[air_unroll_rank_of(p, member)];
 }
 
 static unsigned air_unroll_clone_target(const AirUnrollPlan *p, unsigned t,
@@ -623,7 +616,7 @@ static unsigned air_unroll_clone_target(const AirUnrollPlan *p, unsigned t,
   if (t == p->header)
     return copy + 1 < p->trip ? air_unroll_clone_index(p, p->header, copy + 1)
                              : p->exit;
-  if (t < AIR_CFG_MAX_BLOCKS && p->rank[t] != UINT_MAX)
+  if (air_unroll_rank_of(p, t) != UINT_MAX)
     return air_unroll_clone_index(p, t, copy);
   return t;
 }
@@ -780,7 +773,7 @@ static inline int air_unroll_guarded_rotated(const AirFunction *f, AirFunction *
   if(!w || !caps)return 0;
   *w=(AirFunction){0};
   if(stats)*stats=(AirUnrollStats){0};
-  if(!f || f->nb<4 || f->nb>32 || f->nv>256 || !f->nvars || f->nvars>64 ||
+  if(!f || f->nb<4 || f->nb>256 || f->nv>512 || !f->nvars || f->nvars>64 ||
      f->nasms || f->npins || f->has_setjmp || f->x64_gnu_setjmp || f->ncalls ||
      f->nswitches || f->x64_debug || f->x64_cfi || f->x64_place_raw ||
      f->block_counts || f->branch_prob || f->bc_fail_fn || f->ncir_hazard_certs ||
@@ -794,31 +787,38 @@ static inline int air_unroll_guarded_rotated(const AirFunction *f, AirFunction *
   }
   if(!trap||!backedge)return 0;
   if(air_unroll_loop_impl(f,w,caps,stats,1,NULL))return 1;
-  AirCfg cfg;uint64_t pred[AIR_CFG_MAX_BLOCKS];
-  if(!air_cfg_analyze_predecessors(f,&cfg,pred))return 0;
-  uint64_t hs=cfg.headers;
-  for(unsigned budget=0;hs && budget<2;budget++){
-    unsigned h=air_cfg_take(&hs);
-    if(!(cfg.dedicated_preheaders&air_cfg_bit(h)))continue;
-    unsigned pre=cfg.entry_pred[h];
+  AirFlow flow={0}; AirLoopInfo li={0};
+  if(!air_flow_build(f,&flow,NULL,0)||!air_flow_index(&flow)||
+     !air_loop_info_build(f,&flow,&li)){
+    air_loop_info_free(&li);air_flow_free(&flow);return 0;
+  }
+  int ok=0;
+  unsigned budget=0;
+  for(unsigned h=1;h<f->nb && budget<2 && !ok;h++){
+    if(!li.is_header||!li.is_header[h])continue;
+    int32_t lid=air_loop_of(&li,h);
+    if(lid<0||li.loops[lid].header!=h)continue;
+    const AirLoop *lp=&li.loops[lid];
+    budget++;
+    if(!lp->preheader_dedicated||!lp->single_latch)continue;
+    unsigned pre=lp->preheader;
     if(f->block[pre].exit!=AIR_JMP || f->block[pre].target!=h)continue;
-    uint64_t latches=pred[h]&cfg.members[h];
-    if(!latches || (latches&(latches-1)))continue;
-    unsigned test=air_cfg_take(&latches);
+    unsigned test=li.latches[lp->latch_off];
     const AirBlock *b=&f->block[test];
     unsigned b_ft = air_jnz_false(b, test);
     if(b->exit!=AIR_JNZ || b->target==b_ft || test==h)continue;
     if(b->target!=h && b_ft!=h)continue;
-    if(cfg.members[h]&air_cfg_bit(b->target==h?b_ft:b->target))continue;
+    if(air_loop_contains(&li,(uint32_t)lid,b->target==h?b_ft:b->target))continue;
     AirUnrollPlan proof={.header=test,.preheader=pre,.continue_true=b->target==h};
     if(!air_unroll_header(f,&proof,1) || proof.memory ||
        !air_unroll_initial(f,&proof))continue;
     int yes=air_unroll_eval(proof.cc,(__int128)proof.start,proof.bound);
     if(yes<0 || yes!=proof.continue_true)continue;
-    AirBlock local[32];memcpy(local,f->block,f->nb*sizeof(*local));
+    AirBlock local[256];memcpy(local,f->block,f->nb*sizeof(*local));
     local[pre].target=test;
     AirFunction copy=*f;copy.block=local;
-    if(air_unroll_loop_impl(&copy,w,caps,stats,1,NULL))return 1;
+    ok=air_unroll_loop_impl(&copy,w,caps,stats,1,NULL);
   }
-  return 0;
+  air_loop_info_free(&li);air_flow_free(&flow);
+  return ok;
 }

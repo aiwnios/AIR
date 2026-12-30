@@ -15,9 +15,9 @@
  *    32-bit index wrap-around. */
 #pragma once
 #include "block_scalar_access.h"
-#include "block_ssa.h"
+#include "block_loop_info.h"
 
-enum { AIR_LF_VALUES = 1024, AIR_LF_TRIES = 32 };
+enum { AIR_LF_VALUES = 1024, AIR_LF_MAX_BLOCKS = 1024, AIR_LF_MAX_CHAIN = 64, AIR_LF_TRIES = 32 };
 
 typedef struct {
   int has_base;
@@ -34,7 +34,7 @@ typedef struct {
 
 typedef struct {
   unsigned head, pre, body_entry, exit_blk;
-  unsigned chain[AIR_CFG_MAX_BLOCKS], nchain;
+  unsigned chain[AIR_LF_MAX_CHAIN], nchain;
   unsigned ld, st, iv_set;
   unsigned iv_slot, width;
   int64_t iv_step;
@@ -334,8 +334,10 @@ static inline int air_lf_parse_iv_step(const AirFunction *f, unsigned vset_id,
  * either an explicit `AIR_SEXT(4)`, a 32-bit signed constant, or a loop-invariant
  * var whose preheader definition is itself `AIR_SEXT(4)` or a 32-bit constant. */
 static inline int air_lf_val_is_i32_bound(const AirFunction *f, unsigned pre,
-                                          unsigned id, uint64_t body_mask) {
+                                          unsigned id, const AirLoopInfo *li,
+                                          uint32_t lid) {
   unsigned cur = id;
+  const AirLoop *lp = &li->loops[lid];
   for (unsigned d = 0; d < 4; d++) {
     const AirValue *v = &f->v[cur];
     if (v->op == AIR_COPY) { cur = v->a; continue; }
@@ -345,8 +347,8 @@ static inline int air_lf_val_is_i32_bound(const AirFunction *f, unsigned pre,
       return c >= INT32_MIN && c <= INT32_MAX;
     if (v->op == AIR_VGET && v->imm < f->nvars && !v->aux) {
       unsigned slot = (unsigned)v->imm;
-      for (unsigned b = 0; b < f->nb; b++) {
-        if (!(body_mask & air_cfg_bit(b))) continue;
+      for (uint32_t mi = 0; mi < lp->block_cnt; mi++) {
+        unsigned b = li->blocks[lp->block_off + mi];
         for (unsigned k = f->block[b].start; k < f->block[b].end; k++)
           if (f->v[k].op == AIR_VSET && f->v[k].imm == slot) return 0;
       }
@@ -368,13 +370,59 @@ static inline int air_lf_val_is_i32_bound(const AirFunction *f, unsigned pre,
   return 0;
 }
 
+/* Find the unique reaching VSET for `slot` at the end of `pre` via sparse
+ * backward walk over AirFlow. Rejects if any path from entry reaches `pre`
+ * without defining `slot`, or if two distinct VSETs reach `pre`. */
+static inline int air_lf_unique_entry_vset(const AirFunction *f,
+                                           const AirFlow *flow, unsigned pre,
+                                           unsigned iv_slot,
+                                           unsigned *vset_out) {
+  unsigned found = UINT_MAX;
+  int ok = 1;
+  unsigned qh = 0, qt = 0;
+  flow->queued[pre] = 1;
+  flow->queue[qt++] = pre;
+  while (qh < qt && ok) {
+    unsigned b = flow->queue[qh++];
+    const AirBlock *bb = &f->block[b];
+    unsigned last_set = UINT_MAX;
+    for (unsigned i = bb->end; i-- > bb->start;) {
+      if (f->v[i].op == AIR_VSET && (unsigned)f->v[i].imm == iv_slot) {
+        last_set = i;
+        break;
+      }
+    }
+    if (last_set != UINT_MAX) {
+      if (found == UINT_MAX) found = last_set;
+      else if (found != last_set) ok = 0;
+      continue;
+    }
+    if (b == 0) { ok = 0; break; }
+    int any_pred = 0;
+    for (unsigned e = flow->roff[b]; e < flow->roff[b + 1]; e++) {
+      unsigned pr = flow->from[e];
+      if (!flow->reachable[pr]) continue;
+      any_pred = 1;
+      if (!flow->queued[pr]) {
+        flow->queued[pr] = 1;
+        flow->queue[qt++] = pr;
+      }
+    }
+    if (!any_pred) ok = 0;
+  }
+  for (unsigned i = 0; i < qt; i++) flow->queued[flow->queue[i]] = 0;
+  if (!ok || found == UINT_MAX) return 0;
+  *vset_out = found;
+  return 1;
+}
+
 /* For a 32-bit signed IV (`int i`), verify the loop header guards `i` with a
  * signed upper-bound test (`i < lim` or `lim > i`) against a proven 32-bit
  * upper bound (`<= INT32_MAX`) and a nonnegative constant initial IV. The
  * caller requires step=1 and at most one unit of bias under a cast. */
-static inline int air_lf_iv32_safe(const AirFunction *f, unsigned head,
-                                   unsigned pre, uint64_t body_mask,
-                                   unsigned iv_slot, unsigned entry, int header_exit_taken,
+static inline int air_lf_iv32_safe(const AirFunction *f, const AirLoopInfo *li,
+                                   uint32_t lid, unsigned head, unsigned pre,
+                                   unsigned iv_slot, int header_exit_taken,
                                    int64_t min_iv_off) {
   const AirBlock *hb = &f->block[head];
   if (hb->exit != AIR_JNZ) return 0;
@@ -407,13 +455,15 @@ static inline int air_lf_iv32_safe(const AirFunction *f, unsigned head,
     iv_lt_bound = 1;
     bound_raw = l_raw;
   }
-  if (!iv_lt_bound || !air_lf_val_is_i32_bound(f, pre, bound_raw, body_mask))
+  if (!iv_lt_bound || !air_lf_val_is_i32_bound(f, pre, bound_raw, li, lid))
     return 0;
 
   /* A single reaching initializer may precede the immediate preheader.
    * Decline a merge even if one of its inputs looks like a valid seed. */
-  if (entry < AIR_SSA_DEF_BASE || entry >= AIR_SSA_DEF_BASE + f->nv) return 0;
-  unsigned src = f->v[entry - AIR_SSA_DEF_BASE].a;
+  unsigned init_vset = 0;
+  if (!air_lf_unique_entry_vset(f, li->flow, pre, iv_slot, &init_vset))
+    return 0;
+  unsigned src = f->v[init_vset].a;
   while (f->v[src].op == AIR_COPY ||
          (f->v[src].op == AIR_SEXT && f->v[src].aux == 4))
     src = f->v[src].a;
@@ -437,11 +487,39 @@ static inline int air_lf_disjoint(const AirFunction *f,const AirAaFacts *fa,
   if(a.root&&a.root==b.root)a.exact=b.exact=0;
   return air_aa_access_disjoint(&a,&b);
 }
-static inline int air_lf_collect_chain(const AirFunction *f, const AirCfg *cfg,
-                                       const uint64_t *pred, unsigned h,
+static inline int air_lf_only_pred(const AirFlow *flow, unsigned b, unsigned p0) {
+  int saw = 0;
+  for (unsigned e = flow->roff[b]; e < flow->roff[b + 1]; e++) {
+    unsigned pr = flow->from[e];
+    if (!flow->reachable[pr]) continue;
+    if (pr != p0) return 0;
+    saw = 1;
+  }
+  return saw;
+}
+
+static inline int air_lf_only_preds2(const AirFlow *flow, unsigned b,
+                                     unsigned p0, unsigned p1) {
+  int saw0 = 0, saw1 = 0;
+  for (unsigned e = flow->roff[b]; e < flow->roff[b + 1]; e++) {
+    unsigned pr = flow->from[e];
+    if (!flow->reachable[pr]) continue;
+    if (pr == p0) saw0 = 1;
+    else if (pr == p1) saw1 = 1;
+    else return 0;
+  }
+  return saw0 && saw1;
+}
+
+static inline int air_lf_collect_chain(const AirFunction *f,
+                                       const AirLoopInfo *li, uint32_t lid,
                                        AirLoopForward *p) {
-  unsigned pre = cfg->entry_pred[h];
-  uint64_t members = cfg->members[h];
+  const AirLoop *lp = &li->loops[lid];
+  const AirFlow *flow = li->flow;
+  unsigned h = lp->header, pre = lp->preheader;
+  if (lp->irreducible || !lp->single_latch || pre == AIR_FLOW_NONE ||
+      !lp->preheader_dedicated)
+    return 0;
   const AirBlock *pb = &f->block[pre], *hb = &f->block[h];
   /* Require unconditional preheader -> head edge so redirecting pre -> h_first
    * never needs critical edge splitting. */
@@ -452,8 +530,8 @@ static inline int air_lf_collect_chain(const AirFunction *f, const AirCfg *cfg,
   unsigned s_fall = air_jnz_false(hb, h), s_tgt = hb->target;
   if (s_fall >= f->nb || s_tgt >= f->nb)
     return 0;
-  int fall_in = (members & air_cfg_bit(s_fall)) != 0;
-  int tgt_in  = (members & air_cfg_bit(s_tgt)) != 0;
+  int fall_in = air_loop_contains(li, lid, s_fall);
+  int tgt_in  = air_loop_contains(li, lid, s_tgt);
   if (fall_in == tgt_in) return 0; /* need exactly one body edge and one exit edge */
   unsigned body_entry = fall_in ? s_fall : s_tgt;
   unsigned exit_blk   = fall_in ? s_tgt  : s_fall;
@@ -469,13 +547,12 @@ static inline int air_lf_collect_chain(const AirFunction *f, const AirCfg *cfg,
 
   /* Walk the straight-line body chain back to header `h`. */
   unsigned nchain = 0, cur = body_entry, prev = h;
-  uint64_t visited = air_cfg_bit(h);
   while (cur != h) {
-    if (nchain >= AIR_CFG_MAX_BLOCKS || (visited & air_cfg_bit(cur)) ||
-        !(members & air_cfg_bit(cur)))
+    if (nchain >= AIR_LF_MAX_CHAIN || !air_loop_contains(li, lid, cur))
       return 0;
-    if (pred[cur] != air_cfg_bit(prev)) return 0;
-    visited |= air_cfg_bit(cur);
+    for (unsigned j = 0; j < nchain; j++)
+      if (p->chain[j] == cur) return 0;
+    if (!air_lf_only_pred(flow, cur, prev)) return 0;
     p->chain[nchain++] = cur;
     const AirBlock *cb = &f->block[cur];
     unsigned next = 0;
@@ -485,8 +562,8 @@ static inline int air_lf_collect_chain(const AirFunction *f, const AirCfg *cfg,
     prev = cur;
     cur = next;
   }
-  if (visited != members || !nchain) return 0;
-  if (pred[h] != (air_cfg_bit(pre) | air_cfg_bit(p->chain[nchain - 1])))
+  if (!nchain || nchain + 1u != lp->block_cnt) return 0;
+  if (!air_lf_only_preds2(flow, h, pre, p->chain[nchain - 1]))
     return 0;
 
   p->head = h;
@@ -499,10 +576,11 @@ static inline int air_lf_collect_chain(const AirFunction *f, const AirCfg *cfg,
 }
 
 static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
-                                    const AirCfg *cfg, const AirSsaEdges *g,
-                                    unsigned h, AirLoopForward *p) {
+                                    const AirLoopInfo *li, uint32_t lid,
+                                    AirLoopForward *p) {
   memset(p, 0, sizeof *p);
-  if (!air_lf_collect_chain(f, cfg, g->pred, h, p)) return 0;
+  if (!air_lf_collect_chain(f, li, lid, p)) return 0;
+  unsigned h = p->head;
 
   /* Flatten body chain value indices in exact execution order and verify
    * every instruction is in the safe allowlist. */
@@ -523,8 +601,8 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
 
   /* Try each scalar integer load in the body chain as the recurrence read. */
   unsigned tries = AIR_LF_TRIES;
-  for (unsigned li = 0; li < nbody && tries; li++) {
-    unsigned ld_id = body_ids[li];
+  for (unsigned li_idx = 0; li_idx < nbody && tries; li_idx++) {
+    unsigned ld_id = body_ids[li_idx];
     const AirValue *ld = &f->v[ld_id];
     if (!air_scalar_load(ld)) {
       /* The seed moves to the guard's taken edge. Keep writes, division
@@ -550,46 +628,34 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
       if (base_mut) continue;
     }
 
-    /* The latch must feed a single step definition back into the header
-     * phi. Record the reaching version at the address operand, including
-     * a captured index used after a later increment. */
-    uint8_t access[AIR_LF_VALUES] = {0};
-    for (unsigned i = 0; i < f->nv; i++) {
-      const AirValue *v = &f->v[i];
-      if (v->imm == iv_slot)
-        access[i] = v->op == AIR_VSET ? 2 : v->op == AIR_VGET;
-    }
-    AirSsaNames names;
-    if (!air_ssa_names(g, f, access, &names, 0) || !(names.phis & air_cfg_bit(h)))
-      continue;
-    unsigned latch = p->chain[p->nchain - 1], next = names.out[latch];
-    if (next < AIR_SSA_DEF_BASE || next >= AIR_SSA_DEF_BASE + f->nv)
-      continue;
-    uint16_t version[AIR_LF_VALUES];
-    unsigned iv_set_pos = UINT_MAX, changes = 0;
-    for (unsigned ci = 0, k = 0; ci < p->nchain; ci++) {
-      unsigned block = p->chain[ci], current = names.in[block];
-      for (unsigned i = f->block[block].start; i < f->block[block].end; i++, k++) {
-        version[i] = current;
-        if (access[i] == 2) {
-          current = AIR_SSA_DEF_BASE + i;
-          iv_set_pos = k;
-          changes++;
-        }
+    /* Straight-line body chain: find the sole VSET(iv_slot) in the loop and
+     * classify every body value as pre-increment (0) or post-increment (1).
+     * Header is guaranteed VSET-free by air_lf_header_pure(). */
+    uint8_t post_iv[AIR_LF_VALUES] = {0};
+    unsigned iv_set_pos = UINT_MAX, changes = 0, next_vset = UINT_MAX;
+    uint8_t cur_ver = 0;
+    for (unsigned k = 0; k < nbody; k++) {
+      unsigned i = body_ids[k];
+      post_iv[i] = cur_ver;
+      if (f->v[i].op == AIR_VSET && (unsigned)f->v[i].imm == iv_slot) {
+        cur_ver = 1;
+        iv_set_pos = k;
+        next_vset = i;
+        changes++;
       }
     }
-    if (changes != 1 || version[ld_a.iv_get] != names.in[h] || iv_set_pos <= li)
+    if (changes != 1 || post_iv[ld_a.iv_get] != 0 || iv_set_pos <= li_idx)
       continue;
     int64_t iv_step = 0;
     int iv_sext4 = 0;
-    if (!air_lf_parse_iv_step(f, next - AIR_SSA_DEF_BASE, iv_slot, &iv_step, &iv_sext4))
+    if (!air_lf_parse_iv_step(f, next_vset, iv_slot, &iv_step, &iv_sext4))
       continue;
     if (iv_step * ld_a.scale != (int64_t)w) continue; /* unit-stride forward only */
 
     /* Find the matching recurrence store after `ld` in the body chain. */
     unsigned st_pos = UINT_MAX;
     AirLfAddr st_a = {0};
-    for (unsigned si = li + 1; si < nbody; si++) {
+    for (unsigned si = li_idx + 1; si < nbody; si++) {
       unsigned st_id = body_ids[si];
       const AirValue *st = &f->v[st_id];
       if (!air_scalar_store(f, st, w)) continue;
@@ -600,10 +666,10 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
        * the old IV (e.g. a[i++]=v). Compare its defining VGET in body
        * execution order, not the STORE instruction or physical block ID. */
       int64_t expected_off = ld_a.off;
-      if (version[cand.iv_get] == names.in[h]) {
+      if (post_iv[cand.iv_get] == 0) {
         if (!air_lf_add_offset(&expected_off, w, 0))
           continue;
-      } else if (version[cand.iv_get] != next)
+      } else if (post_iv[cand.iv_get] != 1)
         continue;
       if (cand.off != expected_off) continue;
       st_pos = si;
@@ -616,8 +682,8 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
      * preheader init proof when accessing negative offsets like a[i-1]). */
     if (iv_sext4 || ld_a.iv_sext4 || st_a.iv_sext4) {
       int64_t min_iv_off = (ld_a.off < st_a.off ? ld_a.off : st_a.off) / ld_a.scale;
-      if (iv_step != 1 || !air_lf_iv32_safe(f, h, p->pre, cfg->members[h], iv_slot,
-                            names.out[p->pre], p->header_exit_taken, min_iv_off))
+      if (iv_step != 1 || !air_lf_iv32_safe(f, li, lid, h, p->pre, iv_slot,
+                            p->header_exit_taken, min_iv_off))
         continue;
     }
 
@@ -667,7 +733,7 @@ static inline int air_lf_match_loop(const AirFunction *f, const AirAaFacts *fa,
 }
 
 static inline int air_loop_forward_plan(const AirFunction *f, AirLoopForward *p) {
-  if (!f || f->nb < 3 || f->nb > AIR_CFG_MAX_BLOCKS - 2 || f->nv > AIR_LF_VALUES ||
+  if (!f || f->nb < 3 || f->nb > AIR_LF_MAX_BLOCKS - 2 || f->nv > AIR_LF_VALUES ||
       f->nvars > AIR_LF_VALUES || f->argc > 64 || f->nasms || f->nswitches ||
       f->ncall_args > AIR_LF_VALUES || f->ncalls > AIR_LF_VALUES || f->x64_place_raw || !f->block)
     return 0;
@@ -688,25 +754,28 @@ static inline int air_loop_forward_plan(const AirFunction *f, AirLoopForward *p)
   }
   if (!loads || !stores || !air_flow_safe(f))
     return 0;
-  AirSsaEdges g = {0};
-  AirCfg cfg;
-  AirAaFacts fa = {0};
-  if (!air_cfg_analyze_predecessors(f, &cfg, g.pred) || !cfg.headers)
+  AirFlow flow = {0};
+  AirLoopInfo li = {0};
+  if (!air_flow_build(f, &flow, NULL, 0) || !air_flow_index(&flow) ||
+      !air_loop_info_build(f, &flow, &li) || !li.nloops) {
+    air_loop_info_free(&li);
+    air_flow_free(&flow);
     return 0;
-  g.reachable = cfg.reachable;
-  for (uint64_t scan = g.reachable; scan;) {
-    unsigned k = air_cfg_take(&scan);
-    if (!air_cfg_successors(f, k, &g.succ[k]))
-      return 0;
   }
-  if (!air_aa_facts_build(f, &fa))
+  AirAaFacts fa = {0};
+  if (!air_aa_facts_build(f, &fa)) {
+    air_loop_info_free(&li);
+    air_flow_free(&flow);
     return 0;
+  }
   int ok = 0;
-  for (uint64_t headers = cfg.headers & cfg.dedicated_preheaders; headers && !ok;) {
-    unsigned h = air_cfg_take(&headers);
-    ok = air_lf_match_loop(f, &fa, &cfg, &g, h, p);
+  for (uint32_t lid = 0; lid < li.nloops && !ok; lid++) {
+    if (!li.loops[lid].preheader_dedicated) continue;
+    ok = air_lf_match_loop(f, &fa, &li, lid, p);
   }
   air_aa_facts_dispose(&fa);
+  air_loop_info_free(&li);
+  air_flow_free(&flow);
   return ok;
 }
 

@@ -283,11 +283,42 @@ static void memory_trip(void) {
   free(out.block);
 }
 
+/* Verify unrolling succeeds on functions with >64 blocks (beyond AirCfg limit). */
+static void large_cfg_unroll(void) {
+  LoopFixture x;
+  build_loop(&x, 4);
+  enum { PAD = 66 };
+  AirBlock b[5 + PAD];
+  /* Place 66 empty forwarding blocks after the loop exit (block 4) so nb > 64. */
+  b[0] = x.b[0];
+  b[1] = x.b[1];
+  b[2] = x.b[2];
+  b[3] = x.b[3];
+  /* Route exit through a 66-block chain ending in the original return block. */
+  b[1].target = 4;
+  for (unsigned k = 0; k < PAD; k++)
+    b[4 + k] = (AirBlock){.start = x.b[4].start, .end = x.b[4].start,
+                          .exit = AIR_JMP, .target = 4 + k + 1};
+  b[4 + PAD] = x.b[4];
+  AirFunction f = x.f;
+  f.block = b;
+  f.nb = 5 + PAD;
+  f.bcap = 5 + PAD;
+  assert(air_valid(&f));
+  AirFunction out;
+  AirUnrollStats stats;
+  assert(air_unroll_loop(&f, &out, NULL, &stats));
+  assert(stats.loops == 1 && out.nb > f.nb && air_valid(&out));
+  free(out.v);
+  free(out.block);
+}
+
 int main(void) {
   known_trip();
   memory_trip();
   unknown_trip();
   caps_and_guards();
+  large_cfg_unroll();
   puts("AIR_UNROLL_PASS");
   return 0;
 }

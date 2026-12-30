@@ -336,11 +336,46 @@ static void test_entry_versions(void) {
   assert(air_valid(&f) && !air_loop_forward_plan(&f, &p));
 }
 
+/* Verify loop forwarding succeeds on functions with >64 blocks (AirLoopInfo). */
+static void test_large_cfg(void) {
+  AirValue *orig;
+  AirBlock *blocks;
+  AirFunction f = build_i8_prefix(&orig, &blocks);
+  enum { PAD = 66 };
+  AirBlock b[4 + PAD];
+  /* Keep entry block 0 (with AIR_ARG) at index 0, chain 66 forwarding blocks
+   * before the loop header so the header itself sits at block index > 64! */
+  b[0] = blocks[0];
+  b[0].exit = AIR_JMP;
+  b[0].target = 1;
+  for (unsigned k = 0; k < PAD; k++)
+    b[1 + k] = (AirBlock){.start = blocks[0].end, .end = blocks[0].end,
+                          .exit = AIR_JMP, .target = 1 + k + 1};
+  for (unsigned k = 1; k < 4; k++) {
+    b[PAD + k] = blocks[k];
+    if (b[PAD + k].exit == AIR_JMP || b[PAD + k].exit == AIR_JNZ)
+      b[PAD + k].target += PAD;
+  }
+  f.block = b;
+  f.nb = 4 + PAD;
+  f.bcap = 4 + PAD;
+  assert(air_valid(&f));
+  AirLoopForward p;
+  assert(air_loop_forward_plan(&f, &p));
+  assert(p.head == PAD + 1 && p.pre == PAD);
+  AirFunction w;
+  assert(air_function_clone(&f, &w));
+  assert(air_loop_forward_apply(&w, &p));
+  assert(air_valid(&w) && w.nb == f.nb + 2);
+  air_function_free(&w);
+}
+
 int main(void) {
   test_entry_versions();
   test_affine_expression();
   for(unsigned i=0;i<4;i++)test_affine_order(i);
   test_basic_and_negatives();
+  test_large_cfg();
   puts("AIR loop forward: OK");
   return 0;
 }

@@ -24,9 +24,43 @@
 #pragma once
 #include <limits.h>
 #include <stdbool.h>
-#include "block_cfg.h"
+#include "block_loop_info.h"
 
-enum { AIR_LOOP_IDIOM_MAX_VALUES = 1024 };
+enum {
+  AIR_LOOP_IDIOM_MAX_VALUES = 1024,
+  AIR_LOOP_IDIOM_MAX_BLOCKS = 1024,
+  AIR_LOOP_IDIOM_MAX_MEMBERS = 16
+};
+
+typedef struct {
+  unsigned ids[AIR_LOOP_IDIOM_MAX_MEMBERS];
+  unsigned count;
+} AirLidMembers;
+
+static inline int air_lid_has_member(const AirLidMembers *m, unsigned b) {
+  for (unsigned i = 0; i < m->count; i++)
+    if (m->ids[i] == b) return 1;
+  return 0;
+}
+
+static inline int air_lid_members_equal(const AirLidMembers *a,
+                                        const AirLidMembers *b) {
+  if (a->count != b->count) return 0;
+  for (unsigned i = 0; i < a->count; i++)
+    if (!air_lid_has_member(b, a->ids[i])) return 0;
+  return 1;
+}
+
+static inline int air_lid_members_from_loop(const AirLoopInfo *li,
+                                            uint32_t lid,
+                                            AirLidMembers *out) {
+  const AirLoop *lp = &li->loops[lid];
+  if (!lp->block_cnt || lp->block_cnt > AIR_LOOP_IDIOM_MAX_MEMBERS) return 0;
+  out->count = lp->block_cnt;
+  for (unsigned i = 0; i < lp->block_cnt; i++)
+    out->ids[i] = li->blocks[lp->block_off + i];
+  return 1;
+}
 
 typedef enum { AIR_LOOP_IDIOM_COPY, AIR_LOOP_IDIOM_FILL, AIR_LOOP_IDIOM_COMPARE,
                AIR_LOOP_IDIOM_SEARCH, AIR_LOOP_IDIOM_STRLEN,
@@ -44,7 +78,7 @@ typedef struct {
   unsigned fill;              /* Fill byte. */
   unsigned success, fail;     /* Compare exits: equal return and mismatch return. */
   unsigned reverse;           /* Body visits the range from high to low. */
-  uint64_t members;
+  AirLidMembers members;
 } AirLoopIdiom;
 
 /* One bounded set of marked value ids. nv is capped at 1024 by supported(). */
@@ -323,17 +357,19 @@ typedef struct {
 
 /* Resolve a base value, and for a slot read its last preheader write. Only a
    frame address, or frame address plus a literal, yields an address origin. */
-static inline AirLidOrigin air_lid_origin(const AirFunction *f, const AirCfg *cfg,
+static inline AirLidOrigin air_lid_origin(const AirFunction *f,
+                                          const AirFlow *flow,
                                           unsigned base_slot, unsigned base_value,
-                                          unsigned pre, uint64_t members) {
+                                          unsigned pre,
+                                          const AirLidMembers *members) {
   AirLidOrigin none = {AIR_LID_ORIGIN_NONE, 0, UINT_MAX};
   const AirValue *v = &f->v[base_value];
   if (v->op == AIR_FRAME_ADDR)
     return (AirLidOrigin){AIR_LID_ORIGIN_FRAME, (int64_t)v->imm, base_value};
-  unsigned def = UINT_MAX, owner = AIR_CFG_NO_BLOCK;
+  unsigned def = UINT_MAX, owner = UINT_MAX;
   if (base_slot != UINT_MAX) {
     for (unsigned k = 0; k < f->nb; k++) {
-      if (members & air_cfg_bit(k)) continue; /* Entry value, before the loop. */
+      if (air_lid_has_member(members, k)) continue; /* Entry value, before the loop. */
       const AirBlock *b = &f->block[k];
       for (unsigned i = b->start; i < b->end; i++)
         if (f->v[i].op == AIR_VSET && f->v[i].imm == base_slot) {
@@ -341,8 +377,7 @@ static inline AirLidOrigin air_lid_origin(const AirFunction *f, const AirCfg *cf
           def = f->v[i].a; owner = k;
         }
     }
-    if (owner != AIR_CFG_NO_BLOCK &&
-        !(air_cfg_dominator_chain(cfg, pre) & air_cfg_bit(owner)))
+    if (owner != UINT_MAX && !air_flow_dominates(flow, owner, pre))
       return none;
   }
   if (def == UINT_MAX) return none;
@@ -364,13 +399,13 @@ static inline AirLidOrigin air_lid_origin(const AirFunction *f, const AirCfg *cf
 
 /* A forward byte loop is exact when dst <= src (writes stay behind the reads)
    or when the ranges are disjoint (dst >= src + bytes). Equal bases are both. */
-static inline int air_lid_copy_safe(const AirFunction *f, const AirCfg *cfg,
+static inline int air_lid_copy_safe(const AirFunction *f, const AirFlow *flow,
                                     const AirLoopIdiom *p) {
   if (p->dst_base == p->src_base) return 1;
-  AirLidOrigin d = air_lid_origin(f, cfg, p->dst_slot, p->dst_base, p->preheader,
-                                 p->members);
-  AirLidOrigin s = air_lid_origin(f, cfg, p->src_slot, p->src_base, p->preheader,
-                                 p->members);
+  AirLidOrigin d = air_lid_origin(f, flow, p->dst_slot, p->dst_base, p->preheader,
+                                 &p->members);
+  AirLidOrigin s = air_lid_origin(f, flow, p->src_slot, p->src_base, p->preheader,
+                                 &p->members);
   if (d.kind == AIR_LID_ORIGIN_VALUE && s.kind == AIR_LID_ORIGIN_VALUE &&
       d.value != UINT_MAX && d.value == s.value) return 1;
   if (d.kind != AIR_LID_ORIGIN_FRAME || s.kind != AIR_LID_ORIGIN_FRAME) return 0;
@@ -381,40 +416,37 @@ static inline int air_lid_copy_safe(const AirFunction *f, const AirCfg *cfg,
          d.offset >= s.offset + (int64_t)p->bytes;
 }
 
-/* Single-slot liveness. The idiom retires the latch increment, so the
-   counter must be dead on the loop exit; earlier unrelated uses of the same
-   reused AIR slot do not matter. */
-static inline int air_lid_slot_live_in(const AirFunction *f, const AirCfg *cfg,
+/* Single-slot liveness on arbitrary-nb AirFlow. The idiom retires the latch
+   increment, so the counter must be dead on the loop exit; earlier unrelated
+   uses of the same reused AIR slot do not matter. */
+static inline int air_lid_slot_live_in(const AirFunction *f, const AirFlow *flow,
                                        unsigned exit, unsigned slot) {
-  uint64_t use[AIR_CFG_MAX_BLOCKS] = {0}, kill[AIR_CFG_MAX_BLOCKS] = {0};
-  uint64_t live_in[AIR_CFG_MAX_BLOCKS] = {0}, live_out[AIR_CFG_MAX_BLOCKS] = {0};
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!(cfg->reachable & air_cfg_bit(k))) continue;
-    int defined = 0;
+  if (exit >= f->nb || exit >= flow->n) return 1;
+  unsigned qh = 0, qt = 0;
+  int live = 0;
+  flow->queued[exit] = 1;
+  flow->queue[qt++] = exit;
+  while (qh < qt) {
+    unsigned k = flow->queue[qh++];
+    int killed = 0;
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
-      if (v->op == AIR_VGET && v->imm == slot && !defined)
-        use[k] = 1;
-      if (v->op == AIR_VSET && v->imm == slot)
-        defined = 1, kill[k] = 1;
+      if (v->op == AIR_VGET && v->imm == slot) { live = 1; break; }
+      if (v->op == AIR_VSET && v->imm == slot) { killed = 1; break; }
     }
-  }
-  int changed = 1;
-  while (changed) {
-    changed = 0;
-    for (unsigned k = f->nb; k-- > 0;) {
-      if (!(cfg->reachable & air_cfg_bit(k))) continue;
-      uint64_t succ = 0, out = 0;
-      if (!air_cfg_successors(f, k, &succ)) return 1;
-      while (succ) out |= live_in[air_cfg_take(&succ)];
-      uint64_t in = use[k] | (kill[k] ? 0 : out);
-      if (out != live_out[k] || in != live_in[k]) {
-        live_out[k] = out; live_in[k] = in; changed = 1;
+    if (live) break;
+    if (killed) continue;
+    for (unsigned e = flow->off[k]; e < flow->off[k + 1]; e++) {
+      unsigned dst = flow->to[e];
+      if (dst < flow->n && !flow->queued[dst]) {
+        flow->queued[dst] = 1;
+        flow->queue[qt++] = dst;
       }
     }
   }
-  return exit < f->nb && (live_in[exit] & 1) != 0;
+  for (unsigned i = 0; i < qt; i++) flow->queued[flow->queue[i]] = 0;
+  return live;
 }
 
 static inline int air_lid_equal(const AirLoopIdiom *a, const AirLoopIdiom *b) {
@@ -429,67 +461,135 @@ static inline int air_lid_equal(const AirLoopIdiom *a, const AirLoopIdiom *b) {
          a->width == b->width && a->bytes == b->bytes &&
          a->fill == b->fill && a->success == b->success &&
          a->fail == b->fail && a->reverse == b->reverse &&
-         a->members == b->members;
+         air_lid_members_equal(&a->members, &b->members);
 }
 
 typedef struct {
-  AirCfg cfg;
-  uint64_t pred[AIR_CFG_MAX_BLOCKS];
+  AirFlow flow;
+  AirLoopInfo li;
 } AirLidCfgProof;
+
+static inline void air_lid_free_cfg(AirLidCfgProof *proof) {
+  if (!proof) return;
+  air_loop_info_free(&proof->li);
+  air_flow_free(&proof->flow);
+}
 
 static inline int air_lid_prepare_cfg(const AirFunction *f,
                                       AirLidCfgProof *proof) {
-  if (!f || !f->block || !f->v || !f->vars || !proof ||
-      f->nb < 3 || f->nb > AIR_CFG_MAX_BLOCKS ||
+  if (!proof) return 0;
+  *proof = (AirLidCfgProof){0};
+  if (!f || !f->block || !f->v || !f->vars ||
+      f->nb < 3 || f->nb > AIR_LOOP_IDIOM_MAX_BLOCKS ||
       f->nv > AIR_LOOP_IDIOM_MAX_VALUES || (!f->skip_verify && !air_valid(f)))
     return 0;
-  return air_cfg_analyze_predecessors(f, &proof->cfg, proof->pred);
+  for (unsigned k = 0; k < f->nb; k++)
+    if (f->block[k].exit == AIR_JMPI) return 0;
+  if (!air_flow_build(f, &proof->flow, NULL, 0) ||
+      !air_flow_index(&proof->flow) ||
+      !air_loop_info_build(f, &proof->flow, &proof->li)) {
+    air_lid_free_cfg(proof);
+    return 0;
+  }
+  return 1;
 }
 
-/* Matchers share the same validation, but retain their minimum block count
-   and may receive a proof already computed by the caller. */
-static inline const AirLidCfgProof *air_lid_match_proof(
-    const AirFunction *f, unsigned header, unsigned min_blocks,
-    const AirLoopIdiom *out, const AirLidCfgProof *proof,
-    AirLidCfgProof *local) {
-  if (!f || !f->block || !f->v || !f->vars || !out || header == 0 ||
-      header >= f->nb || f->nb < min_blocks || f->nb > AIR_CFG_MAX_BLOCKS ||
-      f->nv > AIR_LOOP_IDIOM_MAX_VALUES)
-    return NULL;
-  if (proof) return proof;
-  return air_lid_prepare_cfg(f, local) ? local : NULL;
+static inline int32_t air_lid_loop_for_header(const AirLidCfgProof *proof,
+                                              unsigned header) {
+  if (!proof || !proof->li.is_header || header >= proof->li.nb ||
+      !proof->li.is_header[header])
+    return -1;
+  int32_t lid = air_loop_of(&proof->li, header);
+  return (lid >= 0 && proof->li.loops[lid].header == header) ? lid : -1;
+}
+
+static inline int air_lid_pred_is1(const AirFlow *flow, unsigned b, unsigned p0) {
+  int saw = 0;
+  for (unsigned e = flow->roff[b]; e < flow->roff[b + 1]; e++) {
+    unsigned pr = flow->from[e];
+    if (!flow->reachable[pr]) continue;
+    if (pr != p0) return 0;
+    saw = 1;
+  }
+  return saw;
+}
+
+static inline int air_lid_pred_is2(const AirFlow *flow, unsigned b,
+                                   unsigned p0, unsigned p1) {
+  int saw0 = 0, saw1 = 0;
+  for (unsigned e = flow->roff[b]; e < flow->roff[b + 1]; e++) {
+    unsigned pr = flow->from[e];
+    if (!flow->reachable[pr]) continue;
+    if (pr == p0) saw0 = 1;
+    else if (pr == p1) saw1 = 1;
+    else return 0;
+  }
+  return saw0 && saw1;
+}
+
+static inline unsigned air_lid_pred_count(const AirFlow *flow, unsigned b) {
+  unsigned uniq[4], n = 0;
+  for (unsigned e = flow->roff[b]; e < flow->roff[b + 1]; e++) {
+    unsigned pr = flow->from[e];
+    if (!flow->reachable[pr]) continue;
+    int dup = 0;
+    for (unsigned j = 0; j < n && j < 4; j++)
+      if (uniq[j] == pr) { dup = 1; break; }
+    if (dup) continue;
+    if (n < 4) uniq[n] = pr;
+    n++;
+  }
+  return n;
+}
+
+static inline int air_lid_succ_single(const AirFlow *flow, unsigned b,
+                                      unsigned *dst_out) {
+  unsigned first = UINT_MAX;
+  for (unsigned e = flow->off[b]; e < flow->off[b + 1]; e++) {
+    unsigned t = flow->to[e];
+    if (first == UINT_MAX) first = t;
+    else if (t != first) return 0;
+  }
+  if (first == UINT_MAX) return 0;
+  *dst_out = first;
+  return 1;
 }
 
 typedef struct {
-  uint64_t members;
+  AirLidMembers members;
   unsigned pre, body, exit, latch;
 } AirLidCountedShape;
 
 static inline int air_lid_counted_shape(const AirFunction *f, unsigned header,
                                        const AirLidCfgProof *proof,
                                        AirLidCountedShape *shape) {
-  const AirCfg *cfg = &proof->cfg;
-  const uint64_t *pred = proof->pred;
-  uint64_t hb = air_cfg_bit(header);
-  if (!(cfg->headers & hb)) return 0;
-  uint64_t members = cfg->members[header];
-  if (__builtin_popcountll(members) != 3) return 0;
-  unsigned pre = cfg->entry_pred[header];
-  if (pre == AIR_CFG_NO_BLOCK || !(cfg->dedicated_preheaders & hb)) return 0;
+  int32_t lid = air_lid_loop_for_header(proof, header);
+  if (lid < 0) return 0;
+  const AirLoop *lp = &proof->li.loops[lid];
+  if (lp->irreducible || lp->block_cnt != 3u ||
+      lp->preheader == AIR_FLOW_NONE || !lp->preheader_dedicated)
+    return 0;
+  AirLidMembers members;
+  if (!air_lid_members_from_loop(&proof->li, (uint32_t)lid, &members)) return 0;
+  unsigned pre = lp->preheader;
   const AirBlock *h = &f->block[header];
   if (h->exit != AIR_JNZ || h->target >= f->nb || h->target == header) return 0;
   unsigned body = h->target, exit = air_jnz_false(h, header);
-  if (!(members & air_cfg_bit(body)) || exit >= f->nb ||
-      (members & air_cfg_bit(exit)) || pre == exit)
+  if (!air_lid_has_member(&members, body) || exit >= f->nb ||
+      air_lid_has_member(&members, exit) || pre == exit)
     return 0;
-  uint64_t rest = members & ~(hb | air_cfg_bit(body));
-  if (__builtin_popcountll(rest) != 1) return 0;
-  unsigned latch = air_cfg_take(&rest);
+  unsigned latch = UINT_MAX;
+  for (unsigned i = 0; i < members.count; i++) {
+    unsigned m = members.ids[i];
+    if (m != header && m != body) { latch = m; break; }
+  }
+  if (latch == UINT_MAX) return 0;
   if (f->block[body].exit != AIR_JMP || f->block[body].target != latch ||
       f->block[latch].exit != AIR_JMP || f->block[latch].target != header)
     return 0;
-  if (pred[header] != (air_cfg_bit(pre) | air_cfg_bit(latch)) ||
-      pred[body] != hb || pred[latch] != air_cfg_bit(body))
+  if (!air_lid_pred_is2(&proof->flow, header, pre, latch) ||
+      !air_lid_pred_is1(&proof->flow, body, header) ||
+      !air_lid_pred_is1(&proof->flow, latch, body))
     return 0;
   if (f->block[pre].exit != AIR_JMP && f->block[pre].exit != AIR_NEXT) return 0;
   if (f->block[pre].exit == AIR_JMP && f->block[pre].target != header) return 0;
@@ -498,32 +598,33 @@ static inline int air_lid_counted_shape(const AirFunction *f, unsigned header,
 }
 
 typedef struct {
-  uint64_t members;
+  AirLidMembers members;
   unsigned pre, body, exit, test;
 } AirLidBottomShape;
 
 static inline int air_lid_bottom_shape(const AirFunction *f, unsigned header,
                                       const AirLidCfgProof *proof,
                                       AirLidBottomShape *shape) {
-  const AirCfg *cfg = &proof->cfg;
-  const uint64_t *pred = proof->pred;
-  uint64_t hb = air_cfg_bit(header);
-  if (!(cfg->headers & hb)) return 0;
-  uint64_t members = cfg->members[header];
-  if (__builtin_popcountll(members) != 2) return 0;
-  unsigned pre = cfg->entry_pred[header];
-  if (pre == AIR_CFG_NO_BLOCK || !(cfg->dedicated_preheaders & hb)) return 0;
-  uint64_t rest = members & ~hb;
-  unsigned other = air_cfg_take(&rest), test, body;
+  int32_t lid = air_lid_loop_for_header(proof, header);
+  if (lid < 0) return 0;
+  const AirLoop *lp = &proof->li.loops[lid];
+  if (lp->irreducible || lp->block_cnt != 2u ||
+      lp->preheader == AIR_FLOW_NONE || !lp->preheader_dedicated)
+    return 0;
+  AirLidMembers members;
+  if (!air_lid_members_from_loop(&proof->li, (uint32_t)lid, &members)) return 0;
+  unsigned pre = lp->preheader;
+  unsigned other = (members.ids[0] == header) ? members.ids[1] : members.ids[0];
+  unsigned test, body;
   if (f->block[header].exit == AIR_JNZ) { test = header; body = other; }
   else if (f->block[other].exit == AIR_JNZ) { test = other; body = header; }
   else return 0;
   const AirBlock *tb = &f->block[test];
   if (tb->target != body) return 0;
   unsigned exit = air_jnz_false(tb, test);
-  if (exit >= f->nb || (members & air_cfg_bit(exit)) ||
-      pred[header] != (air_cfg_bit(pre) | air_cfg_bit(other)) ||
-      pred[other] != hb)
+  if (exit >= f->nb || air_lid_has_member(&members, exit) ||
+      !air_lid_pred_is2(&proof->flow, header, pre, other) ||
+      !air_lid_pred_is1(&proof->flow, other, header))
     return 0;
   if (f->block[pre].exit != AIR_JMP && f->block[pre].exit != AIR_NEXT) return 0;
   if (f->block[pre].exit == AIR_JMP && f->block[pre].target != header) return 0;
@@ -574,13 +675,10 @@ static inline int air_lid_prove_fill_copy(const AirFunction *f, AirLoopIdiom *p,
 static inline int air_lid_match_memory_cfg(const AirFunction *f, unsigned header,
                                            const AirLidCfgProof *proof,
                                            AirLoopIdiom *out) {
-  AirLidCfgProof local;
-  proof = air_lid_match_proof(f, header, 4, out, proof, &local);
-  if (!proof) return 0;
-  const AirCfg cfg = proof->cfg;
+  if (!f || !out || !proof || header == 0 || header >= f->nb || f->nb < 4) return 0;
   AirLidCountedShape shape;
   if (!air_lid_counted_shape(f, header, proof, &shape)) return 0;
-  uint64_t members = shape.members;
+  const AirLidMembers members = shape.members;
   unsigned pre = shape.pre, body = shape.body, exit = shape.exit, latch = shape.latch;
   const AirBlock *h = &f->block[header];
 
@@ -606,7 +704,7 @@ static inline int air_lid_match_memory_cfg(const AirFunction *f, unsigned header
   if (init == UINT_MAX) return 0;
   uint64_t zero;
   if (!air_lid_const(f, f->v[init].a, &zero) || zero) return 0;
-  if (air_lid_slot_live_in(f, &cfg, exit, iv)) return 0;
+  if (air_lid_slot_live_in(f, &proof->flow, exit, iv)) return 0;
 
   /* Latch increment: one write of counter + literal one. */
   AirLoopIdiomUsed inced = {{0}};
@@ -636,8 +734,8 @@ static inline int air_lid_match_memory_cfg(const AirFunction *f, unsigned header
       !air_lid_block_marked(f, &f->block[latch], &inced))
     return 0;
   /* Nothing else may write the counter inside the loop. */
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!(members & air_cfg_bit(k))) continue;
+  for (unsigned mi = 0; mi < members.count; mi++) {
+    unsigned k = members.ids[mi];
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++)
       if (f->v[i].op == AIR_VSET && f->v[i].imm == iv && i != bump) return 0;
@@ -654,8 +752,8 @@ static inline int air_lid_match_memory_cfg(const AirFunction *f, unsigned header
   unsigned loads[2], stores[2], lbase_slot[2], lbase[2], lwidth[2], loff[2];
   unsigned soff[2], sbase_slot = UINT_MAX, sbase = UINT_MAX, sstride = 0;
   unsigned nloads = 0, nstores = 0;
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!(members & air_cfg_bit(k))) continue;
+  for (unsigned mi = 0; mi < members.count; mi++) {
+    unsigned k = members.ids[mi];
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
@@ -748,8 +846,8 @@ static inline int air_lid_match_memory_cfg(const AirFunction *f, unsigned header
   }
   if (!air_lid_block_marked(f, &f->block[body], &bused)) return 0;
   /* Base slots must be loop invariants. */
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!(members & air_cfg_bit(k))) continue;
+  for (unsigned mi = 0; mi < members.count; mi++) {
+    unsigned k = members.ids[mi];
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
@@ -758,7 +856,7 @@ static inline int air_lid_match_memory_cfg(const AirFunction *f, unsigned header
         return 0;
     }
   }
-  if (p.kind == AIR_LOOP_IDIOM_COPY && !air_lid_copy_safe(f, &cfg, &p)) return 0;
+  if (p.kind == AIR_LOOP_IDIOM_COPY && !air_lid_copy_safe(f, &proof->flow, &p)) return 0;
   *out = p;
   return 1;
 }
@@ -850,10 +948,11 @@ static inline int air_lid_latch_increment(const AirFunction *f, unsigned latch,
   return 1;
 }
 
-static inline int air_lid_counter_unique(const AirFunction *f, uint64_t members,
+static inline int air_lid_counter_unique(const AirFunction *f,
+                                         const AirLidMembers *members,
                                          unsigned iv, unsigned bump) {
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!(members & air_cfg_bit(k))) continue;
+  for (unsigned mi = 0; mi < members->count; mi++) {
+    unsigned k = members->ids[mi];
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++)
       if (f->v[i].op == AIR_VSET && f->v[i].imm == iv && i != bump) return 0;
@@ -866,26 +965,26 @@ static inline int air_lid_counter_unique(const AirFunction *f, uint64_t members,
 static inline int air_lid_match_compare_cfg(const AirFunction *f, unsigned header,
                                             const AirLidCfgProof *proof,
                                             AirLoopIdiom *out) {
-  AirLidCfgProof local;
-  proof = air_lid_match_proof(f, header, 4, out, proof, &local);
-  if (!proof) return 0;
-  const AirCfg cfg = proof->cfg;
-  const uint64_t *pred = proof->pred;
-  uint64_t hb = air_cfg_bit(header);
-  if (!(cfg.headers & hb)) return 0;
-  uint64_t members = cfg.members[header];
-  unsigned pre = cfg.entry_pred[header];
-  if (pre == AIR_CFG_NO_BLOCK || !(cfg.dedicated_preheaders & hb)) return 0;
+  if (!f || !out || !proof || header == 0 || header >= f->nb || f->nb < 4) return 0;
+  int32_t lid = air_lid_loop_for_header(proof, header);
+  if (lid < 0) return 0;
+  const AirLoop *lp = &proof->li.loops[lid];
+  if (lp->irreducible || lp->preheader == AIR_FLOW_NONE || !lp->preheader_dedicated)
+    return 0;
+  AirLidMembers members;
+  if (!air_lid_members_from_loop(&proof->li, (uint32_t)lid, &members)) return 0;
+  unsigned pre = lp->preheader;
   const AirBlock *h = &f->block[header];
   if (h->exit != AIR_JNZ || h->target >= f->nb || h->target == header) return 0;
   unsigned body = h->target, success = air_jnz_false(h, header);
-  if (success >= f->nb || (members & air_cfg_bit(success)) ||
-      !(members & air_cfg_bit(body)) || pred[body] != hb ||
-      pred[success] != hb)
+  if (success >= f->nb || air_lid_has_member(&members, success) ||
+      !air_lid_has_member(&members, body) ||
+      !air_lid_pred_is1(&proof->flow, body, header) ||
+      !air_lid_pred_is1(&proof->flow, success, header))
     return 0;
 
   /* Forward bridge chain from the body's fallthrough to the latch. */
-  uint64_t expect = hb | air_cfg_bit(body);
+  AirLidMembers expect = {.ids = {header, body}, .count = 2};
   unsigned k = f->block[body].exit == AIR_JNZ ? air_jnz_false(&f->block[body], body) : body + 1;
   unsigned latch = UINT_MAX;
   for (unsigned steps = 0; steps <= f->nb; steps++) {
@@ -894,18 +993,23 @@ static inline int air_lid_match_compare_cfg(const AirFunction *f, unsigned heade
       latch = k;
       break;
     }
-    if (!air_lid_empty_block(f, k) || __builtin_popcountll(pred[k]) != 1)
+    if (!air_lid_empty_block(f, k) || air_lid_pred_count(&proof->flow, k) != 1u)
       return 0;
-    expect |= air_cfg_bit(k);
-    uint64_t succ;
-    if (!air_cfg_successors(f, k, &succ) || __builtin_popcountll(succ) != 1)
-      return 0;
-    k = air_cfg_take(&succ);
+    if (!air_lid_has_member(&expect, k)) {
+      if (expect.count >= AIR_LOOP_IDIOM_MAX_MEMBERS) return 0;
+      expect.ids[expect.count++] = k;
+    }
+    unsigned next = 0;
+    if (!air_lid_succ_single(&proof->flow, k, &next)) return 0;
+    k = next;
   }
   if (latch == UINT_MAX) return 0;
-  expect |= air_cfg_bit(latch);
-  if (expect != members) return 0;
-  if (pred[header] != (air_cfg_bit(pre) | air_cfg_bit(latch))) return 0;
+  if (!air_lid_has_member(&expect, latch)) {
+    if (expect.count >= AIR_LOOP_IDIOM_MAX_MEMBERS) return 0;
+    expect.ids[expect.count++] = latch;
+  }
+  if (!air_lid_members_equal(&expect, &members)) return 0;
+  if (!air_lid_pred_is2(&proof->flow, header, pre, latch)) return 0;
   if (f->block[pre].exit != AIR_JMP && f->block[pre].exit != AIR_NEXT) return 0;
   if (f->block[pre].exit == AIR_JMP && f->block[pre].target != header) return 0;
 
@@ -917,9 +1021,9 @@ static inline int air_lid_match_compare_cfg(const AirFunction *f, unsigned heade
   unsigned init, bump;
   if (!air_lid_counter_init(f, pre, iv, &init) ||
       !air_lid_latch_increment(f, latch, iv, &bump) ||
-      !air_lid_counter_unique(f, members, iv, bump))
+      !air_lid_counter_unique(f, &members, iv, bump))
     return 0;
-  if (air_lid_slot_live_in(f, &cfg, success, iv)) return 0;
+  if (air_lid_slot_live_in(f, &proof->flow, success, iv)) return 0;
 
   /* Body: exactly two loads of the same width, and a mismatch branch. */
   AirLoopIdiomUsed bused = {{0}};
@@ -989,10 +1093,10 @@ static inline int air_lid_match_compare_cfg(const AirFunction *f, unsigned heade
       !air_lid_block_marked(f, sb, &sused))
     return 0;
   unsigned fail = bb->target;
-  if (fail >= f->nb || fail == success || (members & air_cfg_bit(fail)) ||
-      pred[fail] != air_cfg_bit(body))
+  if (fail >= f->nb || fail == success || air_lid_has_member(&members, fail) ||
+      !air_lid_pred_is1(&proof->flow, fail, body))
     return 0;
-  if (air_lid_slot_live_in(f, &cfg, fail, iv)) return 0;
+  if (air_lid_slot_live_in(f, &proof->flow, fail, iv)) return 0;
   const AirBlock *fb = &f->block[fail];
   if (fb->exit != AIR_RET) return 0;
   AirLoopIdiomUsed fused = {{0}};
@@ -1010,8 +1114,8 @@ static inline int air_lid_match_compare_cfg(const AirFunction *f, unsigned heade
   p.dst_slot = lslot[0]; p.src_slot = lslot[1];
   p.dst_base = lbase[0]; p.src_base = lbase[1];
   p.members = members;
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!(members & air_cfg_bit(k))) continue;
+  for (unsigned mi = 0; mi < members.count; mi++) {
+    unsigned k = members.ids[mi];
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
@@ -1025,18 +1129,13 @@ static inline int air_lid_match_compare_cfg(const AirFunction *f, unsigned heade
 
 /* Bottom-tested counted loop: the counter is incremented in the body and the
    single JNZ test sits in the latch. It runs exactly N times for N >= 1. */
-/* Bottom-tested counted loop: the counter is incremented in the body and the
-   single JNZ test sits in the latch. It runs exactly N times for N >= 1. */
 static inline int air_lid_match_do_while_cfg(const AirFunction *f, unsigned header,
                                              const AirLidCfgProof *proof,
                                              AirLoopIdiom *out) {
-  AirLidCfgProof local;
-  proof = air_lid_match_proof(f, header, 3, out, proof, &local);
-  if (!proof) return 0;
-  const AirCfg cfg = proof->cfg;
+  if (!f || !out || !proof || header == 0 || header >= f->nb || f->nb < 3) return 0;
   AirLidBottomShape shape;
   if (!air_lid_bottom_shape(f, header, proof, &shape)) return 0;
-  uint64_t members = shape.members;
+  const AirLidMembers members = shape.members;
   unsigned pre = shape.pre, body = shape.body, exit = shape.exit, test = shape.test;
   const AirBlock *tb = &f->block[test];
 
@@ -1047,7 +1146,7 @@ static inline int air_lid_match_do_while_cfg(const AirFunction *f, unsigned head
   if (!air_lid_block_marked(f, tb, &tused)) return 0;
   unsigned init;
   if (!air_lid_counter_init(f, pre, iv, &init)) return 0;
-  if (air_lid_slot_live_in(f, &cfg, exit, iv)) return 0;
+  if (air_lid_slot_live_in(f, &proof->flow, exit, iv)) return 0;
 
   AirLoopIdiomUsed bused = {{0}};
   unsigned loads[2], stores[2], lbase_slot[2], lbase[2], lstride[2], lwidth[2];
@@ -1097,7 +1196,7 @@ static inline int air_lid_match_do_while_cfg(const AirFunction *f, unsigned head
   if (!air_lid_mark(f, iside, &bused) ||
       !air_lid_const(f, cside, &step) || step != 1 ||
       !air_lid_mark(f, cside, &bused) ||
-      !air_lid_counter_unique(f, members, iv, bump))
+      !air_lid_counter_unique(f, &members, iv, bump))
     return 0;
 
   AirLoopIdiom p = {0};
@@ -1115,8 +1214,8 @@ static inline int air_lid_match_do_while_cfg(const AirFunction *f, unsigned head
   if (!air_lid_prove_fill_copy(f, &p, &bused, stores[0], nloads, loads,
                                lwidth, lstride, lbase_slot, lbase)) return 0;
   if (!air_lid_block_marked(f, &f->block[body], &bused)) return 0;
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!(members & air_cfg_bit(k))) continue;
+  for (unsigned mi = 0; mi < members.count; mi++) {
+    unsigned k = members.ids[mi];
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
@@ -1126,7 +1225,7 @@ static inline int air_lid_match_do_while_cfg(const AirFunction *f, unsigned head
         return 0;
     }
   }
-  if (p.kind == AIR_LOOP_IDIOM_COPY && !air_lid_copy_safe(f, &cfg, &p)) return 0;
+  if (p.kind == AIR_LOOP_IDIOM_COPY && !air_lid_copy_safe(f, &proof->flow, &p)) return 0;
   *out = p;
   return 1;
 }
@@ -1137,13 +1236,10 @@ static inline int air_lid_match_do_while_cfg(const AirFunction *f, unsigned head
 static inline int air_lid_match_pointer_cfg(const AirFunction *f, unsigned header,
                                             const AirLidCfgProof *proof,
                                             AirLoopIdiom *out) {
-  AirLidCfgProof local;
-  proof = air_lid_match_proof(f, header, 3, out, proof, &local);
-  if (!proof) return 0;
-  const AirCfg cfg = proof->cfg;
+  if (!f || !out || !proof || header == 0 || header >= f->nb || f->nb < 3) return 0;
   AirLidBottomShape shape;
   if (!air_lid_bottom_shape(f, header, proof, &shape)) return 0;
-  uint64_t members = shape.members;
+  const AirLidMembers members = shape.members;
   unsigned pre = shape.pre, body = shape.body, exit = shape.exit, test = shape.test;
   const AirBlock *tb = &f->block[test];
   if (f->block[body].exit != AIR_JMP || f->block[body].target != test) return 0;
@@ -1203,7 +1299,7 @@ static inline int air_lid_match_pointer_cfg(const AirFunction *f, unsigned heade
   if (init == UINT_MAX) return 0;
   uint64_t trips;
   if (!air_lid_const(f, f->v[init].a, &trips) || !trips || trips > 128) return 0;
-  if (air_lid_slot_live_in(f, &cfg, exit, count_slot)) return 0;
+  if (air_lid_slot_live_in(f, &proof->flow, exit, count_slot)) return 0;
 
   /* Body: one advancing pointer per memory side, addressed directly. */
   AirLoopIdiomUsed bused = {{0}};
@@ -1255,8 +1351,8 @@ static inline int air_lid_match_pointer_cfg(const AirFunction *f, unsigned heade
       return 0;
   }
   if (base_slot[0] == base_slot[1] && nloads) return 0;
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!(members & air_cfg_bit(k))) continue;
+  for (unsigned mi = 0; mi < members.count; mi++) {
+    unsigned k = members.ids[mi];
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
@@ -1301,10 +1397,10 @@ static inline int air_lid_match_pointer_cfg(const AirFunction *f, unsigned heade
     if (root != load_id) return 0;
   }
   if (!air_lid_block_marked(f, &f->block[body], &bused)) return 0;
-  if (air_lid_slot_live_in(f, &cfg, exit, base_slot[0]) ||
-      (nloads && air_lid_slot_live_in(f, &cfg, exit, base_slot[1])))
+  if (air_lid_slot_live_in(f, &proof->flow, exit, base_slot[0]) ||
+      (nloads && air_lid_slot_live_in(f, &proof->flow, exit, base_slot[1])))
     return 0;
-  if (p.kind == AIR_LOOP_IDIOM_COPY && !air_lid_copy_safe(f, &cfg, &p)) return 0;
+  if (p.kind == AIR_LOOP_IDIOM_COPY && !air_lid_copy_safe(f, &proof->flow, &p)) return 0;
   *out = p;
   return 1;
 }
@@ -1314,13 +1410,10 @@ static inline int air_lid_match_pointer_cfg(const AirFunction *f, unsigned heade
 static inline int air_lid_match_reverse_cfg(const AirFunction *f, unsigned header,
                                             const AirLidCfgProof *proof,
                                             AirLoopIdiom *out) {
-  AirLidCfgProof local;
-  proof = air_lid_match_proof(f, header, 4, out, proof, &local);
-  if (!proof) return 0;
-  const AirCfg cfg = proof->cfg;
+  if (!f || !out || !proof || header == 0 || header >= f->nb || f->nb < 4) return 0;
   AirLidCountedShape shape;
   if (!air_lid_counted_shape(f, header, proof, &shape)) return 0;
-  uint64_t members = shape.members;
+  const AirLidMembers members = shape.members;
   unsigned pre = shape.pre, body = shape.body, exit = shape.exit, latch = shape.latch;
   const AirBlock *h = &f->block[header];
 
@@ -1387,7 +1480,7 @@ static inline int air_lid_match_reverse_cfg(const AirFunction *f, unsigned heade
   if (init == UINT_MAX) return 0;
   uint64_t trips;
   if (!air_lid_const(f, f->v[init].a, &trips) || !trips || trips > 128) return 0;
-  if (air_lid_slot_live_in(f, &cfg, exit, iv)) return 0;
+  if (air_lid_slot_live_in(f, &proof->flow, exit, iv)) return 0;
 
   AirLoopIdiomUsed bused = {{0}};
   unsigned loads[2], stores[2], lbase_slot[2], lbase[2], lstride[2], lwidth[2];
@@ -1435,8 +1528,8 @@ static inline int air_lid_match_reverse_cfg(const AirFunction *f, unsigned heade
   if (!air_lid_block_marked(f, &f->block[body], &bused)) return 0;
   AirLoopIdiomUsed lused = {{0}};
   if (!air_lid_block_marked(f, &f->block[latch], &lused)) return 0;
-  for (unsigned k = 0; k < f->nb; k++) {
-    if (!(members & air_cfg_bit(k))) continue;
+  for (unsigned mi = 0; mi < members.count; mi++) {
+    unsigned k = members.ids[mi];
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
@@ -1446,7 +1539,7 @@ static inline int air_lid_match_reverse_cfg(const AirFunction *f, unsigned heade
         return 0;
     }
   }
-  if (p.kind == AIR_LOOP_IDIOM_COPY && !air_lid_copy_safe(f, &cfg, &p)) return 0;
+  if (p.kind == AIR_LOOP_IDIOM_COPY && !air_lid_copy_safe(f, &proof->flow, &p)) return 0;
   *out = p;
   return 1;
 }
@@ -1457,39 +1550,45 @@ static inline int air_lid_match_reverse_cfg(const AirFunction *f, unsigned heade
 static inline int air_lid_match_search_cfg(const AirFunction *f, unsigned header,
                                            const AirLidCfgProof *proof,
                                            AirLoopIdiom *out) {
-  AirLidCfgProof local;
-  proof = air_lid_match_proof(f, header, 4, out, proof, &local);
-  if (!proof) return 0;
-  const AirCfg cfg = proof->cfg;
-  const uint64_t *pred = proof->pred;
-  uint64_t hb = air_cfg_bit(header);
-  if (!(cfg.headers & hb)) return 0;
-  uint64_t members = cfg.members[header];
-  unsigned pre = cfg.entry_pred[header];
-  if (pre == AIR_CFG_NO_BLOCK || !(cfg.dedicated_preheaders & hb)) return 0;
+  if (!f || !out || !proof || header == 0 || header >= f->nb || f->nb < 4) return 0;
+  int32_t lid = air_lid_loop_for_header(proof, header);
+  if (lid < 0) return 0;
+  const AirLoop *lp = &proof->li.loops[lid];
+  if (lp->irreducible || lp->preheader == AIR_FLOW_NONE || !lp->preheader_dedicated)
+    return 0;
+  AirLidMembers members;
+  if (!air_lid_members_from_loop(&proof->li, (uint32_t)lid, &members)) return 0;
+  unsigned pre = lp->preheader;
   const AirBlock *h = &f->block[header];
   if (h->exit != AIR_JNZ || h->target >= f->nb || h->target == header) return 0;
   unsigned body = h->target, success = air_jnz_false(h, header);
-  if (success >= f->nb || (members & air_cfg_bit(success)) ||
-      !(members & air_cfg_bit(body)) || pred[body] != hb)
+  if (success >= f->nb || air_lid_has_member(&members, success) ||
+      !air_lid_has_member(&members, body) ||
+      !air_lid_pred_is1(&proof->flow, body, header))
     return 0;
 
-  uint64_t expect = hb | air_cfg_bit(body);
+  AirLidMembers expect = {.ids = {header, body}, .count = 2};
   unsigned k = f->block[body].exit == AIR_JNZ ? air_jnz_false(&f->block[body], body) : body + 1;
   unsigned latch = UINT_MAX;
   for (unsigned steps = 0; steps <= f->nb; steps++) {
     if (k >= f->nb || k == header) return 0;
     if (f->block[k].exit == AIR_JMP && f->block[k].target == header) { latch = k; break; }
-    if (!air_lid_empty_block(f, k) || __builtin_popcountll(pred[k]) != 1) return 0;
-    expect |= air_cfg_bit(k);
-    uint64_t succ;
-    if (!air_cfg_successors(f, k, &succ) || __builtin_popcountll(succ) != 1) return 0;
-    k = air_cfg_take(&succ);
+    if (!air_lid_empty_block(f, k) || air_lid_pred_count(&proof->flow, k) != 1u) return 0;
+    if (!air_lid_has_member(&expect, k)) {
+      if (expect.count >= AIR_LOOP_IDIOM_MAX_MEMBERS) return 0;
+      expect.ids[expect.count++] = k;
+    }
+    unsigned next = 0;
+    if (!air_lid_succ_single(&proof->flow, k, &next)) return 0;
+    k = next;
   }
   if (latch == UINT_MAX) return 0;
-  expect |= air_cfg_bit(latch);
-  if (expect != members) return 0;
-  if (pred[header] != (air_cfg_bit(pre) | air_cfg_bit(latch))) return 0;
+  if (!air_lid_has_member(&expect, latch)) {
+    if (expect.count >= AIR_LOOP_IDIOM_MAX_MEMBERS) return 0;
+    expect.ids[expect.count++] = latch;
+  }
+  if (!air_lid_members_equal(&expect, &members)) return 0;
+  if (!air_lid_pred_is2(&proof->flow, header, pre, latch)) return 0;
   if (f->block[pre].exit != AIR_JMP && f->block[pre].exit != AIR_NEXT) return 0;
   if (f->block[pre].exit == AIR_JMP && f->block[pre].target != header) return 0;
 
@@ -1520,10 +1619,10 @@ static inline int air_lid_match_search_cfg(const AirFunction *f, unsigned header
 
   unsigned init;
   if (!air_lid_counter_init(f, pre, iv, &init)) return 0;
-  if (air_lid_slot_live_in(f, &cfg, success, iv)) return 0;
+  if (air_lid_slot_live_in(f, &proof->flow, success, iv)) return 0;
   unsigned bump;
   if (!air_lid_latch_increment(f, latch, iv, &bump) ||
-      !air_lid_counter_unique(f, members, iv, bump))
+      !air_lid_counter_unique(f, &members, iv, bump))
     return 0;
 
   /* Body: one byte load at src + i, compared equal to the needle slot. */
@@ -1571,15 +1670,15 @@ static inline int air_lid_match_search_cfg(const AirFunction *f, unsigned header
   if (!air_lid_block_marked(f, bb, &bused)) return 0;
 
   unsigned found = bb->target;
-  if (found >= f->nb || found == success || (members & air_cfg_bit(found)) ||
-      pred[found] != air_cfg_bit(body))
+  if (found >= f->nb || found == success || air_lid_has_member(&members, found) ||
+      !air_lid_pred_is1(&proof->flow, found, body))
     return 0;
 
   /* Not-found exit: literal zero. */
   const AirBlock *sb = &f->block[success];
   AirLoopIdiomUsed sused = {{0}};
   uint64_t sv;
-  if (sb->exit != AIR_RET || pred[success] != hb ||
+  if (sb->exit != AIR_RET || !air_lid_pred_is1(&proof->flow, success, header) ||
       !air_lid_mark_const(f, sb->result, &sused, &sv) || sv != 0 ||
       !air_lid_block_marked(f, sb, &sused))
     return 0;
@@ -1595,8 +1694,8 @@ static inline int air_lid_match_search_cfg(const AirFunction *f, unsigned header
   if (!air_lid_block_marked(f, fb, &fused)) return 0;
 
   /* Source/needle/count slots are loop invariants. */
-  for (unsigned j = 0; j < f->nb; j++) {
-    if (!(members & air_cfg_bit(j))) continue;
+  for (unsigned mi = 0; mi < members.count; mi++) {
+    unsigned j = members.ids[mi];
     const AirBlock *b = &f->block[j];
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
@@ -1623,13 +1722,10 @@ static inline int air_lid_match_search_cfg(const AirFunction *f, unsigned header
 static inline int air_lid_match_strlen_cfg(const AirFunction *f, unsigned header,
                                            const AirLidCfgProof *proof,
                                            AirLoopIdiom *out) {
-  AirLidCfgProof local;
-  proof = air_lid_match_proof(f, header, 3, out, proof, &local);
-  if (!proof) return 0;
-  const AirCfg cfg = proof->cfg;
+  if (!f || !out || !proof || header == 0 || header >= f->nb || f->nb < 3) return 0;
   AirLidBottomShape shape;
   if (!air_lid_bottom_shape(f, header, proof, &shape)) return 0;
-  uint64_t members = shape.members;
+  const AirLidMembers members = shape.members;
   unsigned pre = shape.pre, body = shape.body, exit = shape.exit, test = shape.test;
   const AirBlock *tb = &f->block[test];
   if (f->block[body].exit != AIR_JMP || f->block[body].target != test) return 0;
@@ -1683,7 +1779,7 @@ static inline int air_lid_match_strlen_cfg(const AirFunction *f, unsigned header
   if (!air_lid_counter_init(f, pre, iv, &init)) return 0;
   unsigned bump;
   if (!air_lid_latch_increment(f, body, iv, &bump) ||
-      !air_lid_counter_unique(f, members, iv, bump))
+      !air_lid_counter_unique(f, &members, iv, bump))
     return 0;
 
   /* The exit returns the counter: after the rewrite it is the string length,
@@ -1712,37 +1808,39 @@ static inline int air_lid_match_strlen_cfg(const AirFunction *f, unsigned header
 static inline int air_lid_match_search_copy_cfg(const AirFunction *f, unsigned header,
                                                 const AirLidCfgProof *proof,
                                                 AirLoopIdiom *out) {
-  AirLidCfgProof local;
-  proof = air_lid_match_proof(f, header, 4, out, proof, &local);
-  if (!proof) return 0;
-  const AirCfg cfg = proof->cfg;
-  const uint64_t *pred = proof->pred;
-  uint64_t hb = air_cfg_bit(header);
-  if (!(cfg.headers & hb)) return 0;
-  uint64_t members = cfg.members[header];
-  if (__builtin_popcountll(members) != 3) return 0;
-  unsigned pre = cfg.entry_pred[header];
-  if (pre == AIR_CFG_NO_BLOCK || !(cfg.dedicated_preheaders & hb)) return 0;
+  if (!f || !out || !proof || header == 0 || header >= f->nb || f->nb < 4) return 0;
+  int32_t lid = air_lid_loop_for_header(proof, header);
+  if (lid < 0) return 0;
+  const AirLoop *lp = &proof->li.loops[lid];
+  if (lp->irreducible || lp->block_cnt != 3u ||
+      lp->preheader == AIR_FLOW_NONE || !lp->preheader_dedicated)
+    return 0;
+  AirLidMembers members;
+  if (!air_lid_members_from_loop(&proof->li, (uint32_t)lid, &members)) return 0;
+  unsigned pre = lp->preheader;
   const AirBlock *h = &f->block[header];
   if (h->exit != AIR_JNZ || h->target >= f->nb) return 0;
   unsigned done = h->target, body = air_jnz_false(h, header);
-  if (body >= f->nb || (members & air_cfg_bit(done)) || !(members & air_cfg_bit(body)) ||
-      pred[body] != hb)
+  if (body >= f->nb || air_lid_has_member(&members, done) || !air_lid_has_member(&members, body) ||
+      !air_lid_pred_is1(&proof->flow, body, header))
     return 0;
-  uint64_t rest = members & ~(hb | air_cfg_bit(body));
-  if (__builtin_popcountll(rest) != 1) return 0;
-  unsigned latch = air_cfg_take(&rest);
+  unsigned latch = UINT_MAX;
+  for (unsigned i = 0; i < members.count; i++) {
+    unsigned m = members.ids[i];
+    if (m != header && m != body) { latch = m; break; }
+  }
+  if (latch == UINT_MAX) return 0;
   if (f->block[latch].exit != AIR_JMP || f->block[latch].target != header ||
-      pred[header] != (air_cfg_bit(pre) | air_cfg_bit(latch)) ||
-      pred[latch] != air_cfg_bit(body))
+      !air_lid_pred_is2(&proof->flow, header, pre, latch) ||
+      !air_lid_pred_is1(&proof->flow, latch, body))
     return 0;
   if (f->block[pre].exit != AIR_JMP && f->block[pre].exit != AIR_NEXT) return 0;
   if (f->block[pre].exit == AIR_JMP && f->block[pre].target != header) return 0;
   const AirBlock *bb = &f->block[body];
   if (bb->exit != AIR_JNZ || bb->target >= f->nb) return 0;
   unsigned found = bb->target;
-  if ((members & air_cfg_bit(found)) || found == done ||
-      pred[found] != air_cfg_bit(body))
+  if (air_lid_has_member(&members, found) || found == done ||
+      !air_lid_pred_is1(&proof->flow, found, body))
     return 0;
 
   /* Header: copy the index, then leave when !(i < n). */
@@ -1875,13 +1973,13 @@ static inline int air_lid_match_search_copy_cfg(const AirFunction *f, unsigned h
       !air_lid_root(f, db->result, &dused, &root) ||
       f->v[root].op != AIR_VGET || f->v[root].imm != result_slot)
     return 0;
-  if (air_lid_slot_live_in(f, &cfg, done, iv) ||
-      air_lid_slot_live_in(f, &cfg, done, copy_slot))
+  if (air_lid_slot_live_in(f, &proof->flow, done, iv) ||
+      air_lid_slot_live_in(f, &proof->flow, done, copy_slot))
     return 0;
 
   /* Invariant slots. */
-  for (unsigned j = 0; j < f->nb; j++) {
-    if (!(members & air_cfg_bit(j))) continue;
+  for (unsigned mi = 0; mi < members.count; mi++) {
+    unsigned j = members.ids[mi];
     const AirBlock *b = &f->block[j];
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
@@ -1911,13 +2009,10 @@ static inline int air_lid_match_search_copy_cfg(const AirFunction *f, unsigned h
 static inline int air_lid_match_diff_cfg(const AirFunction *f, unsigned header,
                                          const AirLidCfgProof *proof,
                                          AirLoopIdiom *out) {
-  AirLidCfgProof local;
-  proof = air_lid_match_proof(f, header, 4, out, proof, &local);
-  if (!proof) return 0;
-  const AirCfg cfg = proof->cfg;
+  if (!f || !out || !proof || header == 0 || header >= f->nb || f->nb < 4) return 0;
   AirLidCountedShape shape;
   if (!air_lid_counted_shape(f, header, proof, &shape)) return 0;
-  uint64_t members = shape.members;
+  const AirLidMembers members = shape.members;
   unsigned pre = shape.pre, body = shape.body, exit = shape.exit, latch = shape.latch;
   const AirBlock *h = &f->block[header];
 
@@ -1929,10 +2024,10 @@ static inline int air_lid_match_diff_cfg(const AirFunction *f, unsigned header,
   if (!air_lid_block_marked(f, h, &used)) return 0;
   unsigned init;
   if (!air_lid_counter_init(f, pre, iv, &init)) return 0;
-  if (air_lid_slot_live_in(f, &cfg, exit, iv)) return 0;
+  if (air_lid_slot_live_in(f, &proof->flow, exit, iv)) return 0;
   unsigned bump;
   if (!air_lid_latch_increment(f, latch, iv, &bump) ||
-      !air_lid_counter_unique(f, members, iv, bump))
+      !air_lid_counter_unique(f, &members, iv, bump))
     return 0;
 
   /* Body: two loads at the same index, XOR, OR into one accumulator. */
@@ -2000,7 +2095,7 @@ static inline int air_lid_match_diff_cfg(const AirFunction *f, unsigned header,
   if (acc_init == UINT_MAX || !air_lid_const(f, f->v[acc_init].a, &zero) || zero)
     return 0;
   const AirBlock *xb = &f->block[exit];
-  if (proof->pred[exit] != air_cfg_bit(header) || xb->exit != AIR_RET) return 0;
+  if (!air_lid_pred_is1(&proof->flow, exit, header) || xb->exit != AIR_RET) return 0;
   AirLoopIdiomUsed xused = {{0}};
   unsigned root;
   if (!air_lid_root(f, xb->result, &xused, &root) || root >= f->nv ||
@@ -2018,7 +2113,7 @@ static inline int air_lid_match_diff_cfg(const AirFunction *f, unsigned header,
   if (!air_lid_block_marked(f, xb, &xused)) return 0;
   /* No other outside read of the accumulator (call args and exits included). */
   for (unsigned k = 0; k < f->nb; k++) {
-    if (members & air_cfg_bit(k)) continue;
+    if (air_lid_has_member(&members, k)) continue;
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
@@ -2056,56 +2151,33 @@ static inline int air_lid_match_diff_cfg(const AirFunction *f, unsigned header,
   return 1;
 }
 
-static inline int air_lid_match_memory(const AirFunction *f, unsigned header, AirLoopIdiom *out) {
-  return air_lid_match_memory_cfg(f, header, NULL, out);
-}
-static inline int air_lid_match_compare(const AirFunction *f, unsigned header, AirLoopIdiom *out) {
-  return air_lid_match_compare_cfg(f, header, NULL, out);
-}
-static inline int air_lid_match_do_while(const AirFunction *f, unsigned header, AirLoopIdiom *out) {
-  return air_lid_match_do_while_cfg(f, header, NULL, out);
-}
-static inline int air_lid_match_pointer(const AirFunction *f, unsigned header, AirLoopIdiom *out) {
-  return air_lid_match_pointer_cfg(f, header, NULL, out);
-}
-static inline int air_lid_match_reverse(const AirFunction *f, unsigned header, AirLoopIdiom *out) {
-  return air_lid_match_reverse_cfg(f, header, NULL, out);
-}
-static inline int air_lid_match_search(const AirFunction *f, unsigned header, AirLoopIdiom *out) {
-  return air_lid_match_search_cfg(f, header, NULL, out);
-}
-static inline int air_lid_match_strlen(const AirFunction *f, unsigned header, AirLoopIdiom *out) {
-  return air_lid_match_strlen_cfg(f, header, NULL, out);
-}
-static inline int air_lid_match_search_copy(const AirFunction *f, unsigned header, AirLoopIdiom *out) {
-  return air_lid_match_search_copy_cfg(f, header, NULL, out);
-}
-static inline int air_lid_match_diff(const AirFunction *f, unsigned header, AirLoopIdiom *out) {
-  return air_lid_match_diff_cfg(f, header, NULL, out);
-}
-
 static inline int air_loop_idiom_match_cfg(const AirFunction *f, unsigned header,
                                            const AirLidCfgProof *proof,
                                            AirLoopIdiom *out) {
   if (!f || !out || header == 0 || header >= f->nb) return 0;
-  AirLidCfgProof local;
+  AirLidCfgProof local = {0};
+  int owned = 0;
   if (!proof) {
     if (!air_lid_prepare_cfg(f, &local)) return 0;
     proof = &local;
+    owned = 1;
   }
-  uint64_t hb = air_cfg_bit(header);
-  if (!(proof->cfg.headers & hb)) return 0;
-  unsigned nmem = (unsigned)__builtin_popcountll(proof->cfg.members[header]);
-  if (nmem == 3 && air_lid_match_memory_cfg(f, header, proof, out)) return 1;
-  if (air_lid_match_compare_cfg(f, header, proof, out)) return 1;
-  if (nmem == 2 && air_lid_match_do_while_cfg(f, header, proof, out)) return 1;
-  if (nmem == 2 && air_lid_match_pointer_cfg(f, header, proof, out)) return 1;
-  if (nmem == 3 && air_lid_match_reverse_cfg(f, header, proof, out)) return 1;
-  if (air_lid_match_search_cfg(f, header, proof, out)) return 1;
-  if (nmem == 3 && air_lid_match_search_copy_cfg(f, header, proof, out)) return 1;
-  if (nmem == 2 && air_lid_match_strlen_cfg(f, header, proof, out)) return 1;
-  if (nmem == 3 && air_lid_match_diff_cfg(f, header, proof, out)) return 1;
-  return 0;
+  int matched = 0;
+  int32_t lid = air_lid_loop_for_header(proof, header);
+  if (lid >= 0) {
+    unsigned nmem = proof->li.loops[lid].block_cnt;
+    if (nmem == 3 && air_lid_match_memory_cfg(f, header, proof, out)) matched = 1;
+    else if (air_lid_match_compare_cfg(f, header, proof, out)) matched = 1;
+    else if (nmem == 2 && air_lid_match_do_while_cfg(f, header, proof, out)) matched = 1;
+    else if (nmem == 2 && air_lid_match_pointer_cfg(f, header, proof, out)) matched = 1;
+    else if (nmem == 3 && air_lid_match_reverse_cfg(f, header, proof, out)) matched = 1;
+    else if (air_lid_match_search_cfg(f, header, proof, out)) matched = 1;
+    else if (nmem == 3 && air_lid_match_search_copy_cfg(f, header, proof, out)) matched = 1;
+    else if (nmem == 2 && air_lid_match_strlen_cfg(f, header, proof, out)) matched = 1;
+    else if (nmem == 3 && air_lid_match_diff_cfg(f, header, proof, out)) matched = 1;
+  }
+  if (owned) air_lid_free_cfg(&local);
+  return matched;
 }
 
 static inline int air_loop_idiom_match(const AirFunction *f, unsigned header,
@@ -2116,7 +2188,7 @@ static inline int air_lid_dead(const AirLoopIdiom *p, unsigned k) {
   if (p->kind == AIR_LOOP_IDIOM_COMPARE && k == p->fail) return 1;
   if (p->kind == AIR_LOOP_IDIOM_SEARCH && k == p->success) return 1;
   if (p->kind == AIR_LOOP_IDIOM_SEARCH_RESULT && k == p->fail) return 1;
-  return k != p->body && (p->members & air_cfg_bit(k)) != 0;
+  return k != p->body && air_lid_has_member(&p->members, k);
 }
 
 /* Can control fall through from `from` to `to` after dead blocks become NEXT? */
@@ -2476,12 +2548,12 @@ static inline unsigned air_rewrite_loop_idioms(AirFunction *f) {
   if (!f || !f->loop_idioms) return 0;
   unsigned rewritten = 0;
   while (rewritten < 4) {
-    AirLidCfgProof proof;
+    AirLidCfgProof proof = {0};
     if (!air_lid_prepare_cfg(f, &proof)) break;
-    uint64_t headers = proof.cfg.headers;
     int changed = 0;
-    while (headers) {
-      unsigned h = air_cfg_take(&headers);
+    for (uint32_t lid = 0; lid < proof.li.nloops; lid++) {
+      unsigned h = proof.li.loops[lid].header;
+      if (h == 0) continue;
       AirLoopIdiom match;
       if (!air_loop_idiom_match_cfg(f, h, &proof, &match)) continue;
       if (!air_rewrite_memory_idiom(f, h)) continue;
@@ -2489,6 +2561,7 @@ static inline unsigned air_rewrite_loop_idioms(AirFunction *f) {
       changed = 1;
       break;
     }
+    air_lid_free_cfg(&proof);
     if (!changed) break;
   }
   return rewritten;
