@@ -442,7 +442,69 @@ static void narrow_store_demands(void) {
   }
 }
 
+static void native_i32_x64(void) {
+  assert(air_target_native_i32(AIR_TARGET_X64_SYSV));
+  assert(air_target_native_i32(AIR_TARGET_X64_WIN64));
+  assert(!air_target_native_i32(AIR_TARGET_AARCH64));
+  assert(!air_target_native_i32(AIR_TARGET_RV64));
+  assert(!air_target_native_i32(AIR_TARGET_WASM64));
+  assert(!air_target_native_i32(AIR_TARGET_S390X));
+  assert(!air_target_native_i32(AIR_TARGET_E2K));
+
+  /* Pure i32 arithmetic needs NO integer legalization on x64, while AArch64/RV64 still legalize it. */
+  const char *add32 = "air 3\nfn f i32 i32 i32\nblock 0\n"
+    "0 = arg i32 0 0 0 0 0\n1 = arg i32 0 0 0 0 1\n2 = add i32 0 1 0 0 0\nret 2\n";
+  AirTextProgram *p = parse(add32);
+  const AirFunction *fn = air_text_function(p);
+  assert(!air_needs_integer_lowering_for(AIR_TARGET_X64_SYSV, fn));
+  assert(!air_needs_integer_lowering_for(AIR_TARGET_X64_WIN64, fn));
+  assert(air_needs_integer_lowering_for(AIR_TARGET_AARCH64, fn));
+  assert(air_needs_integer_lowering_for(AIR_TARGET_RV64, fn));
+  air_text_free(p);
+
+#if defined(__linux__) && defined(__x86_64__)
+  /* 32-bit I2F, U2F (branchless), ZERO, NEG, BNOT, ICMP, JNZ with high-bit garbage. */
+  size_t n = 0;
+  {
+    const char *ir = "air 3\nfn f f64 i32\nblock 0\n"
+      "0 = arg i32 0 0 0 0 0\n1 = i2f f64 0 0 0 0 0\nret 1\n";
+    double (*f)(uint64_t) = load(ir, &n);
+    assert(f(UINT64_C(0xdeadbeef00000000) | (uint32_t)-42) == -42.0);
+    assert(f(UINT64_C(0x1234567800000007)) == 7.0);
+    munmap((void *)f, n);
+  }
+  {
+    const char *ir = "air 3\nfn f f64 u32\nblock 0\n"
+      "0 = arg u32 0 0 0 0 0\n1 = u2f f64 0 0 0 0 0\nret 1\n";
+    double (*f)(uint64_t) = load(ir, &n);
+    assert(f(UINT64_C(0xdeadbeef80000001)) == 2147483649.0);
+    assert(f(UINT64_C(0xffffffff00000000)) == 0.0);
+    munmap((void *)f, n);
+  }
+  {
+    const char *ir = "air 3\nfn f i32 i32\nblock 0\n"
+      "0 = arg i32 0 0 0 0 0\n1 = zero bool 0 0 0 0 0\n2 = neg i32 0 0 0 0 0\n"
+      "3 = bnot i32 2 0 0 0 0\n4 = imm i32 0 0 0 0 99\n"
+      "5 = select i32 1 4 3 0 0\nret 5\n";
+    int64_t (*f)(uint64_t) = load(ir, &n);
+    assert(f(UINT64_C(0xdeadbeef00000000)) == 99);
+    assert(f(UINT64_C(0x1234567800000005)) == (int64_t)(int32_t)~(-5));
+    munmap((void *)f, n);
+  }
+  {
+    const char *ir = "air 3\nfn f u64 i32 i32\nblock 0\n"
+      "0 = arg i32 0 0 0 0 0\n1 = arg i32 0 0 0 0 1\n"
+      "2 = icmp bool 0 1 0 2 0\nret 2\n"; /* AIR_CC_SLT */
+    uint64_t (*f)(uint64_t, uint64_t) = load(ir, &n);
+    assert(f(UINT64_C(0x00000000ffffffff), UINT64_C(0xffffffff00000000)) == 1);
+    assert(f(UINT64_C(0xffffffff00000001), UINT64_C(0x00000000ffffffff)) == 0);
+    munmap((void *)f, n);
+  }
+#endif
+}
+
 int main(void) {
+  native_i32_x64();
   bounded_u32_reciprocal();
   narrow_store_demands();
   reciprocal_shape();

@@ -197,24 +197,33 @@ static inline void x64_alu_imm_width(X64Stream *s, unsigned ext, unsigned dst, i
 static inline void x64_alu_imm32(X64Stream *s, unsigned ext, unsigned dst, int32_t imm) {
   x64_alu_imm_width(s, ext, dst, imm, 1);
 }
-static inline void x64_cmp_rr(X64Stream *s, unsigned lhs, unsigned rhs) {
-  /* cmp lhs, rhs (0x39: r/m64 - r64 -> rm=lhs, reg=rhs) */
+static inline void x64_cmp_rr_width(X64Stream *s, unsigned lhs, unsigned rhs, int wide) {
+  /* cmp lhs, rhs (0x39: r/m - r -> rm=lhs, reg=rhs) */
   if (lhs >= 16 || rhs >= 16) { s->failed = 1; return; }
-  x64_put(s, x64_rex(rhs, lhs), 1);
+  x64_put_rex_opt(s, wide, rhs, 0, lhs);
   x64_put(s, 0x39, 1);
   x64_put(s, x64_modrm(rhs, lhs), 1);
 }
-static inline void x64_test_rr(X64Stream *s, unsigned a, unsigned b) {
+static inline void x64_cmp_rr(X64Stream *s, unsigned lhs, unsigned rhs) {
+  x64_cmp_rr_width(s, lhs, rhs, 1);
+}
+static inline void x64_test_rr_width(X64Stream *s, unsigned a, unsigned b, int wide) {
   if (a >= 16 || b >= 16) { s->failed = 1; return; }
-  x64_put(s, x64_rex(b, a), 1);
+  x64_put_rex_opt(s, wide, b, 0, a);
   x64_put(s, 0x85, 1);
   x64_put(s, x64_modrm(b, a), 1);
 }
-static inline void x64_neg(X64Stream *s, unsigned dst) {
+static inline void x64_test_rr(X64Stream *s, unsigned a, unsigned b) {
+  x64_test_rr_width(s, a, b, 1);
+}
+static inline void x64_neg_width(X64Stream *s, unsigned dst, int wide) {
   if (dst >= 16) { s->failed = 1; return; }
-  x64_put(s, x64_rex(0, dst), 1);
+  x64_put_rex_opt(s, wide, 0, 0, dst);
   x64_put(s, 0xf7, 1);
   x64_put(s, 0xd8u | (dst & 7u), 1);
+}
+static inline void x64_neg(X64Stream *s, unsigned dst) {
+  x64_neg_width(s, dst, 1);
 }
 static inline void x64_imul_imm(X64Stream *s, unsigned dst, unsigned src, int32_t imm,
                                  int wide) {
@@ -230,17 +239,23 @@ static inline void x64_imul_imm(X64Stream *s, unsigned dst, unsigned src, int32_
     x64_put(s, (uint32_t)imm, 4);
   }
 }
-static inline void x64_not(X64Stream *s, unsigned dst) {
+static inline void x64_not_width(X64Stream *s, unsigned dst, int wide) {
   if (dst >= 16) { s->failed = 1; return; }
-  x64_put(s, x64_rex(0, dst), 1);
+  x64_put_rex_opt(s, wide, 0, 0, dst);
   x64_put(s, 0xf7, 1);
   x64_put(s, 0xd0u | (dst & 7u), 1);
 }
-static inline void x64_shift_cl(X64Stream *s, unsigned ext, unsigned dst) {
+static inline void x64_not(X64Stream *s, unsigned dst) {
+  x64_not_width(s, dst, 1);
+}
+static inline void x64_shift_cl_width(X64Stream *s, unsigned ext, unsigned dst, int wide) {
   if (dst >= 16) { s->failed = 1; return; }
-  x64_put(s, x64_rex(0, dst), 1);
+  x64_put_rex_opt(s, wide, 0, 0, dst);
   x64_put(s, 0xd3, 1);
   x64_put(s, 0xc0u | ((ext & 7u) << 3) | (dst & 7u), 1);
+}
+static inline void x64_shift_cl(X64Stream *s, unsigned ext, unsigned dst) {
+  x64_shift_cl_width(s, ext, dst, 1);
 }
 static inline void x64_ror_imm(X64Stream *s,unsigned dst,unsigned bits,unsigned count) {
   if(dst>=16||(bits!=32&&bits!=64)||!count||count>=bits){s->failed=1;return;}
@@ -260,18 +275,25 @@ static inline void x64_shift_imm_width(X64Stream *s, unsigned ext, unsigned dst,
 static inline void x64_shift_imm(X64Stream *s, unsigned ext, unsigned dst, uint8_t sh) {
   x64_shift_imm_width(s, ext, dst, sh, 1);
 }
+static inline void x64_cdq(X64Stream *s) { x64_put(s, 0x99, 1); }
 static inline void x64_cqo(X64Stream *s) { x64_put(s, 0x9948, 2); }
-static inline void x64_idiv(X64Stream *s, unsigned src) {
+static inline void x64_idiv_width(X64Stream *s, unsigned src, int wide) {
   if (src >= 16) { s->failed = 1; return; }
-  x64_put(s, x64_rex(0, src), 1);
+  x64_put_rex_opt(s, wide, 0, 0, src);
   x64_put(s, 0xf7, 1);
   x64_put(s, 0xf8u | (src & 7u), 1);
 }
-static inline void x64_div(X64Stream *s, unsigned src) {
+static inline void x64_idiv(X64Stream *s, unsigned src) {
+  x64_idiv_width(s, src, 1);
+}
+static inline void x64_div_width(X64Stream *s, unsigned src, int wide) {
   if (src >= 16) { s->failed = 1; return; }
-  x64_put(s, x64_rex(0, src), 1);
+  x64_put_rex_opt(s, wide, 0, 0, src);
   x64_put(s, 0xf7, 1);
   x64_put(s, 0xf0u | (src & 7u), 1);
+}
+static inline void x64_div(X64Stream *s, unsigned src) {
+  x64_div_width(s, src, 1);
 }
 static inline void x64_mul_wide(X64Stream *s, unsigned src) {
   if (src >= 16) { s->failed = 1; return; }
@@ -299,12 +321,15 @@ static inline void x64_setcc(X64Stream *s, unsigned cc, unsigned dst) {
   x64_setcc_byte(s, cc, dst);
   if (!s->failed) x64_movzx_rr(s, dst, dst, 1);
 }
-static inline void x64_cmovcc(X64Stream *s, unsigned cc, unsigned dst, unsigned src) {
+static inline void x64_cmovcc_width(X64Stream *s, unsigned cc, unsigned dst, unsigned src, int wide) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
-  x64_put(s, x64_rex(dst, src), 1);
+  x64_put_rex_opt(s, wide, dst, 0, src);
   x64_put(s, 0x0f, 1);
   x64_put(s, 0x40u | (cc & 15u), 1);
   x64_put(s, x64_modrm(dst, src), 1);
+}
+static inline void x64_cmovcc(X64Stream *s, unsigned cc, unsigned dst, unsigned src) {
+  x64_cmovcc_width(s, cc, dst, src, 1);
 }
 static inline void x64_ctz(X64Stream *s, unsigned dst, unsigned src,
                            unsigned width, unsigned zero_count) {
@@ -887,20 +912,24 @@ static inline void x64_pd_op(X64Stream *s, unsigned op, unsigned dst, unsigned s
 static inline void x64_ucomisd(X64Stream *s, unsigned a, unsigned b) {
   x64_pd_op(s, 0x2e, a, b);
 }
-static inline void x64_cvtsi2scalar(X64Stream *s, unsigned dst_xmm, unsigned src_gpr, int single) {
+static inline void x64_cvtsi2scalar_width(X64Stream *s, unsigned dst_xmm,
+                                          unsigned src_gpr, int single, int wide) {
   if (dst_xmm >= 16 || src_gpr >= 16) { s->failed = 1; return; }
   /* Break false dependency on the prior value of dst_xmm; cvtsi2s[sd] merges
    * into the upper lanes in both legacy SSE and VEX encodings. */
   x64_ps_op(s, 0x57, dst_xmm, dst_xmm);
   if (s->use_vex_sse) {
-    x64_vex128_sib_w(s, dst_xmm, dst_xmm, src_gpr, 0, single ? 2u : 3u, 1, 1);
+    x64_vex128_sib_w(s, dst_xmm, dst_xmm, src_gpr, 0, single ? 2u : 3u, 1, wide ? 1 : 0);
     x64_put(s, 0x2a, 1);
   } else {
     x64_put(s, single ? 0xf3 : 0xf2, 1);
-    x64_put(s, x64_rex(dst_xmm, src_gpr), 1);
+    x64_put_rex_opt(s, wide, dst_xmm, 0, src_gpr);
     x64_put(s, 0x2a0f, 2);
   }
   x64_put(s, x64_modrm(dst_xmm, src_gpr), 1);
+}
+static inline void x64_cvtsi2scalar(X64Stream *s, unsigned dst_xmm, unsigned src_gpr, int single) {
+  x64_cvtsi2scalar_width(s, dst_xmm, src_gpr, single, 1);
 }
 static inline void x64_cvtsi2sd(X64Stream *s, unsigned dst_xmm, unsigned src_gpr) {
   x64_cvtsi2scalar(s, dst_xmm, src_gpr, 0);

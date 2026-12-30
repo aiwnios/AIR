@@ -474,18 +474,20 @@ static inline unsigned air_local_fold_bounds(const AirFunction *f, unsigned i) {
       !air_local_bound(f, &f->v[outer.input], &inner) ||
       outer.family != inner.family || f->v[i].type != f->v[inner.literal].type)
     return i;
+  unsigned w = air_int_width(f->v[i].type);
+  if (!w) return i;
   AirCc cc = outer.family == 1
               ? (outer.max ? AIR_CC_SLE : AIR_CC_SGE)
               : (outer.max ? AIR_CC_ULE : AIR_CC_UGE);
-  int nonrestrictive = air_fold_icmp(cc, f->v[outer.literal].imm,
-                                    f->v[inner.literal].imm);
+  int nonrestrictive = (int)air_eval_icmp_width(cc, w, f->v[outer.literal].imm,
+                                                f->v[inner.literal].imm);
   if (outer.max == inner.max) return nonrestrictive ? outer.input : i;
   /* With opposite directions, equal or crossed bounds force a constant. */
   AirCc opposite = outer.family == 1
                     ? (outer.max ? AIR_CC_SGE : AIR_CC_SLE)
                     : (outer.max ? AIR_CC_UGE : AIR_CC_ULE);
-  return air_fold_icmp(opposite, f->v[outer.literal].imm,
-                      f->v[inner.literal].imm) ? outer.literal : i;
+  return air_eval_icmp_width(opposite, w, f->v[outer.literal].imm,
+                             f->v[inner.literal].imm) ? outer.literal : i;
 }
 
 /* Recover a genuine ordered min/max select: SELECT(ICMP(p, x, y), arms) where
@@ -727,7 +729,8 @@ static inline int air_local_fold_interval(AirFunction *f, const AirBlock *blk,
   int alower, blower;
   if (!air_local_interval_end(f, a, &x, &lo, &alower) ||
       !air_local_interval_end(f, b, &y, &hi, &blower) ||
-      x != y || alower == blower || air_local_cc_family(a->aux) != air_local_cc_family(b->aux))
+      x != y || air_int_width(f->v[x].type) != 64 ||
+      alower == blower || air_local_cc_family(a->aux) != air_local_cc_family(b->aux))
     return 0;
   if (!alower) { unsigned t = lo; lo = hi; hi = t; }
   uint64_t low = f->v[lo].imm, high = f->v[hi].imm;

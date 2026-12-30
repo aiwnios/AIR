@@ -1448,16 +1448,19 @@ static int air_eval_vget_expr(const AirFunction *f, unsigned id,
     return air_eval_vget_expr(f, v->a, var_id, imm_val, depth + 1, out);
   if (v->op == AIR_ZERO) {
     uint64_t x = 0;
-    if (!air_eval_vget_expr(f, v->a, var_id, imm_val, depth + 1, &x)) return 0;
-    *out = !x;
+    unsigned w = air_int_width(f->v[v->a].type);
+    if (!w || !air_eval_vget_expr(f, v->a, var_id, imm_val, depth + 1, &x)) return 0;
+    *out = !(x & air_width_mask(w));
     return 1;
   }
   if (v->op == AIR_ICMP) {
     uint64_t x = 0, y = 0;
-    if (!air_eval_vget_expr(f, v->a, var_id, imm_val, depth + 1, &x) ||
+    unsigned w = air_int_width(f->v[v->a].type);
+    if (!w || w != air_int_width(f->v[v->b].type) ||
+        !air_eval_vget_expr(f, v->a, var_id, imm_val, depth + 1, &x) ||
         !air_eval_vget_expr(f, v->b, var_id, imm_val, depth + 1, &y))
       return 0;
-    *out = air_fold_icmp((AirCc)v->aux, x, y);
+    *out = air_eval_icmp_width((AirCc)v->aux, w, x, y);
     return 1;
   }
   return 0;
@@ -3733,8 +3736,12 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
       }
       if (arity == 1 && a->op == AIR_IMM) {
         uint64_t folded = 0;
-        if (air_fold_un(v->op, v->aux, a->imm, &folded) ||
+        unsigned aw = air_int_width(a->type);
+        uint64_t aimm = (v->op == AIR_ZERO && aw) ? (a->imm & air_width_mask(aw)) : a->imm;
+        if (air_fold_un(v->op, v->aux, aimm, &folded) ||
             air_fold_fp_un(v->op, v->type, a->type, a->imm, &folded)) {
+          unsigned vw = air_int_width(v->type);
+          if (vw && vw < 64) folded &= air_width_mask(vw);
           v->op = AIR_IMM;
           v->imm = folded;
           v->flags = 0;
@@ -3813,16 +3820,23 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
           if (v->op == AIR_ADD || v->op == AIR_SUB || v->op == AIR_MUL ||
               v->op == AIR_AND || v->op == AIR_OR || v->op == AIR_XOR ||
               v->op == AIR_SHL || v->op == AIR_SHR || v->op == AIR_SAR) {
-            v->imm = air_fold_bin(v->op, a->imm, rhs->imm);
-            v->op = AIR_IMM;
-            v->flags = 0;
-            continue;
+            unsigned vw = air_int_width(v->type);
+            uint64_t folded = 0;
+            if (vw && air_eval_bin_width(v->op, vw, a->imm, rhs->imm, 0, &folded)) {
+              v->imm = folded;
+              v->op = AIR_IMM;
+              v->flags = 0;
+              continue;
+            }
           }
           if (v->op == AIR_ICMP) {
-            v->imm = air_fold_icmp((AirCc)v->aux, a->imm, rhs->imm);
-            v->op = AIR_IMM;
-            v->flags = 0;
-            continue;
+            unsigned cw = air_int_width(a->type);
+            if (cw && cw == air_int_width(rhs->type)) {
+              v->imm = air_eval_icmp_width((AirCc)v->aux, cw, a->imm, rhs->imm);
+              v->op = AIR_IMM;
+              v->flags = 0;
+              continue;
+            }
           }
         }
 

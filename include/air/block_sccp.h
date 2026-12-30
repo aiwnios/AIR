@@ -95,10 +95,11 @@ static inline AirSccpLat air_sccp_eval(const AirFunction *f, const AirValue *v,
       (arity >= 2 && y.kind == AIR_SCCP_OVER) ||
       (arity >= 3 && z.kind == AIR_SCCP_OVER))
     return air_sccp_over();
-  /* Only full-width integer results fold: narrower AIR types carry target
-   * width semantics (partial-register writes) that a 64-bit fold would
-   * misrepresent. */
-  if (air_int_width(v->type) != 64)
+  /* Only full-width integer results and operands fold: narrower AIR types
+   * carry target width semantics that a 64-bit fold would misrepresent. */
+  if (air_int_width(v->type) != 64 ||
+      (arity >= 1 && air_int_width(f->v[v->a].type) != 64) ||
+      (arity >= 2 && air_int_width(f->v[v->b].type) != 64))
     return air_sccp_over();
   uint64_t folded = 0;
   if (air_sccp_fold(v->op, v->aux, arity >= 1 ? x.imm : 0,

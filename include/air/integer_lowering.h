@@ -3,11 +3,24 @@
 #include "air/block_ir.h"
 #include <limits.h>
 
+/* Targets that natively codegen AIR_I32 / AIR_U32 SSA values and AirVars
+ * without widening them to AIR_U64 + ZEXT/SEXT in integer legalization.
+ * Sibling backends (AArch64, RV64, Wasm, s390x, E2K) can opt in here once
+ * their native 32-bit emitters and allocators are wired up. */
+static inline int air_target_native_i32(AirTarget target) {
+  return target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64;
+}
+
 /* Legalize narrow integer SSA values to canonical low bits in GPRs. The
  * target allocators continue to choose their own physical registers. */
 static int narrow_int(AirType type) {
   unsigned n = air_int_width(type);
   return n && n < 64;
+}
+
+static inline int narrow_int_for(AirTarget target, AirType type) {
+  unsigned n = air_int_width(type);
+  return n && n < (air_target_native_i32(target) ? 32u : 64u);
 }
 
 typedef struct {
@@ -172,9 +185,25 @@ static const AirValue *air_match_divisibility(const AirFunction *f,
   return rem;
 }
 
+static int air_has_narrow_integers_for(AirTarget target, const AirFunction *f) {
+  for (unsigned i=0;i<f->nv;i++) if (narrow_int_for(target, f->v[i].type)) return 1;
+  for (unsigned i=0;i<f->nvars;i++) if (narrow_int_for(target, f->vars[i].type)) return 1;
+  return 0;
+}
+
 static int air_has_narrow_integers(const AirFunction *f) {
   for (unsigned i=0;i<f->nv;i++) if (narrow_int(f->v[i].type)) return 1;
   for (unsigned i=0;i<f->nvars;i++) if (narrow_int(f->vars[i].type)) return 1;
+  return 0;
+}
+
+static int air_needs_integer_lowering_for(AirTarget target, const AirFunction *f) {
+  for (unsigned i=0;i<f->nv;i++) {
+    AirLiteralArith lit;
+    if (narrow_int_for(target, f->v[i].type) || air_match_arithmetic(f,&f->v[i],&lit))
+      return 1;
+  }
+  for (unsigned i=0;i<f->nvars;i++) if (narrow_int_for(target, f->vars[i].type)) return 1;
   return 0;
 }
 
@@ -233,6 +262,9 @@ static unsigned air_word_apply_sign(AirFunction *w, unsigned x, unsigned sign) {
 static unsigned air_expand_divisibility(AirFunction *w, const AirLiteralArith *lit,
                                          unsigned x, AirCc cc) {
   unsigned width=lit->width;
+  if (x!=UINT_MAX && air_int_width(w->v[x].type)<64)
+    x=narrow_emit(w,(AirValue){.op=AIR_ZEXT,.type=AIR_U64,.a=x,
+                               .aux=(int)(air_int_width(w->v[x].type)/8)});
   uint64_t d=lit->magnitude, mask=air_width_mask(width);
   uint64_t high=UINT64_C(1)<<(width-1);
   uint64_t inv=1;
@@ -290,8 +322,21 @@ static unsigned air_expand_arithmetic(AirTarget target, const AirFunction *f,
   uint64_t d=lit->magnitude;
   int rem=v->op==AIR_SMOD || v->op==AIR_UMOD;
   int power=air_is_pow2(d,&shift);
-  if (v->op==AIR_MUL) return narrow_bin(w,AIR_SHL,x,narrow_imm(w,shift));
-  if (d==1) return rem ? narrow_imm(w,0) : x;
+  int native32 = air_target_native_i32(target) && width == 32u &&
+                 x != UINT_MAX && air_int_width(w->v[x].type) == 32u;
+  if (v->op==AIR_MUL) {
+    if (native32) {
+      unsigned sh=narrow_emit(w,(AirValue){.op=AIR_IMM,.type=v->type,.imm=shift});
+      return sh==UINT_MAX ? UINT_MAX
+          : narrow_emit(w,(AirValue){.op=AIR_SHL,.type=v->type,.a=x,.b=sh});
+    }
+    return narrow_bin(w,AIR_SHL,x,narrow_imm(w,shift));
+  }
+  if (d==1) {
+    if (rem) return native32 ? narrow_emit(w,(AirValue){.op=AIR_IMM,.type=v->type,.imm=0})
+                             : narrow_imm(w,0);
+    return x;
+  }
   uint64_t literal;
   if (air_integer_literal(f,lit->operand,&literal)) {
     uint64_t high=UINT64_C(1)<<(width-1), mask=air_width_mask(width);
@@ -299,12 +344,19 @@ static unsigned air_expand_arithmetic(AirTarget target, const AirFunction *f,
     if (neg) literal=(UINT64_C(0)-literal)&mask;
     uint64_t result=rem ? literal%d : literal/d;
     if (neg ^ (!rem && lit->negative)) result=UINT64_C(0)-result;
-    return narrow_imm(w,result & mask);
+    return native32 ? narrow_emit(w,(AirValue){.op=AIR_IMM,.type=v->type,.imm=result&mask})
+                    : narrow_imm(w,result & mask);
   }
   unsigned q;
   if (power) {
-    if (!lit->is_signed)
+    if (!lit->is_signed) {
+      if (native32) {
+        unsigned c=narrow_emit(w,(AirValue){.op=AIR_IMM,.type=v->type,.imm=rem?d-1:shift});
+        return c==UINT_MAX ? UINT_MAX
+            : narrow_emit(w,(AirValue){.op=rem?AIR_AND:AIR_SHR,.type=v->type,.a=x,.b=c});
+      }
       return narrow_bin(w,rem?AIR_AND:AIR_SHR,x,narrow_imm(w,rem?d-1:shift));
+    }
     x=narrow_ext(w,x,f->v[lit->operand].type,1);
     /* Bias negatives so the shift rounds toward zero. */
     unsigned sign=narrow_bin(w,AIR_SAR,x,narrow_imm(w,63));
@@ -314,6 +366,8 @@ static unsigned air_expand_arithmetic(AirTarget target, const AirFunction *f,
     if (rem) return narrow_bin(w,AIR_SUB,x,narrow_bin(w,AIR_SHL,q,k));
     return lit->negative ? air_word_unary(w,AIR_NEG,q) : q;
   }
+  if (native32 && !lit->is_signed)
+    x=narrow_emit(w,(AirValue){.op=AIR_ZEXT,.type=AIR_U64,.a=x,.aux=4});
   unsigned pos=memo->position_plus_one;
   /* abs(-d) and abs(d) have the same expansion; only the last sign
    * adjustment of the quotient differs. Never share signed and unsigned. */
@@ -392,7 +446,7 @@ static inline int air_result_fits_narrow(AirOp op, AirType dst, AirType a,
 }
 
 static unsigned abi_extend(AirFunction *w, unsigned id, AirType t, AirTarget target) {
-  if (!narrow_int(t)) return id;
+  if (!narrow_int_for(target, t)) return id;
   /* RV64 psABI widens u32 to 32, then sign extends it to XLEN. */
   int sign=air_int_signed(t) || (target == AIR_TARGET_RV64 && air_int_width(t)==32);
   return sign ? narrow_ext(w,id,t,1) : id;
@@ -522,15 +576,15 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
     const AirValue *v = &f->v[i];
     /* Pre-size w->v from legalization headroom during this existing scan so
      * narrow_emit() avoids repeated geometric reallocs on narrow/div heavy IR. */
-    if (narrow_int(v->type)) extra += 1;
+    if (narrow_int_for(target, v->type)) extra += 1;
     if (v->op == AIR_SDIV || v->op == AIR_SMOD ||
         v->op == AIR_UDIV || v->op == AIR_UMOD) {
-      extra += 12;
+      extra += 14;
     } else if (v->op == AIR_ICMP || v->op == AIR_SAR ||
                v->op == AIR_I2F || v->op == AIR_COPY || v->op == AIR_VSET) {
       int ar = air_arity(v->op);
-      if (ar >= 1 && narrow_int(f->v[v->a].type)) extra += 1;
-      if (ar >= 2 && narrow_int(f->v[v->b].type)) extra += 1;
+      if (ar >= 1 && narrow_int_for(target, f->v[v->a].type)) extra += 1;
+      if (ar >= 2 && narrow_int_for(target, f->v[v->b].type)) extra += 1;
     }
     if (!predicate_only_plan && v->op == AIR_ICMP &&
         (air_is_rem(f->v[v->a].op) || air_is_rem(f->v[v->b].op))) {
@@ -565,7 +619,7 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
   if (predicate_only_plan) air_plan_remainder_uses(f, map);
   for (unsigned i=0;i<f->nvars;i++) {
     w->vars[i]=f->vars[i];
-    if (narrow_int(w->vars[i].type)) w->vars[i].type=AIR_U64;
+    if (narrow_int_for(target, w->vars[i].type)) w->vars[i].type=AIR_U64;
   }
   for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
@@ -585,14 +639,14 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
       AirType btype=arity>=2 ? f->v[v.b].type : AIR_U64;
       /* Cancel before widening injects masks between a narrow compare and
        * its producers. Equality uses the low bits regardless of signedness. */
-      if (v.op==AIR_ICMP && narrow_int(a)) {
+      if (v.op==AIR_ICMP && narrow_int_for(target, a)) {
         unsigned x,y;
         if (air_local_equal_inputs(f,&v,&x,&y)) { v.a=x; v.b=y; }
       }
       if (arity>=1) v.a=map[v.a];
       if (arity>=2) v.b=map[v.b];
       if (arity==3) v.c=map[v.c];
-      if (narrow_int(type)) v.type=AIR_U64;
+      if (narrow_int_for(target, type)) v.type=AIR_U64;
       AirLiteralArith lit;
       unsigned id;
       if (air_match_divisibility(f,&f->v[i],&lit)) {
@@ -607,7 +661,12 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
         if (id==UINT_MAX) goto done;
         /* An identity may reuse an earlier definition; retain its line. */
         if (id!=map[lit.operand]) w->v[id].line=v.line;
-        map[i]=narrow_ext(w,id,type,0);
+        if (narrow_int_for(target, type))
+          map[i]=narrow_ext(w,id,type,0);
+        else if (air_int_width(type)==32 && air_int_width(w->v[id].type)==64)
+          map[i]=narrow_emit(w,(AirValue){.op=AIR_COPY,.type=type,.a=id,.line=v.line});
+        else
+          map[i]=id;
         if (map[i]==UINT_MAX) goto done;
         continue;
       }
@@ -616,20 +675,20 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
         if (narrow_int(type)) v.imm &= (UINT64_C(1)<<air_int_width(type))-1;
         break;
       case AIR_COPY:
-        if (air_int_signed(a) && air_int_width(type)>air_int_width(a))
+        if (narrow_int_for(target, a) && air_int_signed(a) && air_int_width(type)>air_int_width(a))
           v.a=narrow_ext(w,v.a,a,1);
         break;
       case AIR_SDIV: case AIR_SMOD:
-        v.a=narrow_ext(w,v.a,a,1);
-        v.b=narrow_ext(w,v.b,btype,1);
+        if (narrow_int_for(target, a)) v.a=narrow_ext(w,v.a,a,1);
+        if (narrow_int_for(target, btype)) v.b=narrow_ext(w,v.b,btype,1);
         break;
       case AIR_SAR: case AIR_I2F:
-        v.a=narrow_ext(w,v.a,a,1);
+        if (narrow_int_for(target, a)) v.a=narrow_ext(w,v.a,a,1);
         break;
       case AIR_ICMP:
         if (v.aux>=AIR_CC_SLT && v.aux<=AIR_CC_SGE) {
-          v.a=narrow_ext(w,v.a,a,1);
-          v.b=narrow_ext(w,v.b,btype,1);
+          if (narrow_int_for(target, a)) v.a=narrow_ext(w,v.a,a,1);
+          if (narrow_int_for(target, btype)) v.b=narrow_ext(w,v.b,btype,1);
         }
         break;
       case AIR_STORE: {
@@ -646,7 +705,7 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
       }
       case AIR_VSET: {
         AirType slot=f->vars[v.imm].type;
-        if (narrow_int(slot)) v.a=narrow_ext(w,v.a,slot,0);
+        if (narrow_int_for(target, slot)) v.a=narrow_ext(w,v.a,slot,0);
         break;
       }
       case AIR_CALL: {
@@ -669,7 +728,7 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
       }
       if (v.a==UINT_MAX || v.b==UINT_MAX || v.c==UINT_MAX) goto done;
       id=narrow_emit(w,v);
-      if (narrow_int(type) && v.op!=AIR_IMM && v.op!=AIR_VSET &&
+      if (narrow_int_for(target, type) && v.op!=AIR_IMM && v.op!=AIR_VSET &&
           !air_result_fits_narrow(v.op,type,a,btype,
                                   arity==3?f->v[f->v[i].c].type:AIR_U64))
         id=narrow_ext(w,id,type,0);
@@ -697,7 +756,7 @@ static inline int air_lower_integers_owned_report(AirTarget target,
                                                    AirFunction *f, int *changed) {
   if (changed) *changed=0;
   if (!f->skip_verify && !air_valid(f)) return 0;
-  if (!air_needs_integer_lowering(f)) return 1;
+  if (!air_needs_integer_lowering_for(target, f)) return 1;
   AirFunction next;
   if (!air_lower_integer_copy(target,f,&next) || (!f->skip_verify && !air_valid(&next))) {
     air_free_integer_copy(&next);

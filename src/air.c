@@ -333,7 +333,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
       if (error) *error = (AirCompileError){0};
     }
   }
-  if (legalize && air_needs_integer_lowering(f)) {
+  if (legalize && air_needs_integer_lowering_for(target, f)) {
     AirFunction legalized;
     if (air_lower_integer_copy(target,f,&legalized)) {
       int ok=compile_impl(target,&legalized,out,relocs,error,0,0,1,cross,simd);
@@ -346,7 +346,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     }
     air_free_integer_copy(&legalized);
     /* Expansion is optional for word-only IR. */
-    if (air_has_narrow_integers(f))
+    if (air_has_narrow_integers_for(target, f))
       return air_compile_fail(error,"integer legalization failed",0);
   }
   if (f->nasms) {
