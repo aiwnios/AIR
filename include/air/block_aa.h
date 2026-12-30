@@ -1719,16 +1719,25 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
          * address simply skips CSE for this load without wiping avail[]. */
         if (!air_aa_access(facts, f, i, &acc)) continue;
         unsigned hit = UINT_MAX;
-        int hit_narrow = 0;
+        int hit_narrow = 0, hit_copy = 0;
         for (unsigned j = 0; j < navail; j++) {
           const AaLoad *e = &avail[j];
           if (e->width != acc.width) continue;
+          int int64_bitcast = 0;
           if (e->narrow_store) {
             if (((unsigned)v->aux & 32u) || air_int_width(v->type) != 64 ||
                 air_int_width(e->type) != 64)
               continue;
           } else {
-            if (e->type != v->type) continue;
+            if (e->type != v->type) {
+              /* 8-byte AIR_I64 <-> AIR_U64 stores/loads carry identical 64-bit
+               * values; forward via AIR_COPY to preserve the consumer's type. */
+              if (e->width == 8u && !((e->aux | (unsigned)v->aux) & 32u) &&
+                  air_int_width(e->type) == 64 && air_int_width(v->type) == 64)
+                int64_bitcast = 1;
+              else
+                continue;
+            }
             int aux_ok = (e->aux == (unsigned)v->aux) ||
                          ((e->width == 8u || air_is_float_type(v->type)) &&
                           (e->aux & ~16u) == ((unsigned)v->aux & ~16u));
@@ -1739,17 +1748,18 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
               aa_same_addr_expr(f, b, e->addr, v->a, 0)) {
             hit = e->value;
             hit_narrow = e->narrow_store;
+            hit_copy = int64_bitcast;
             break;
           }
         }
         if (hit != UINT_MAX) {
-          if (hit_narrow) {
+          if (hit_narrow || hit_copy) {
             unsigned orig_addr = v->a, orig_aux = (unsigned)v->aux;
-            v->op = (orig_aux & 16u) ? AIR_SEXT : AIR_ZEXT;
+            v->op = hit_narrow ? ((orig_aux & 16u) ? AIR_SEXT : AIR_ZEXT) : AIR_COPY;
             v->a = hit;
             v->b = 0;
             v->c = 0;
-            v->aux = (int)acc.width;
+            v->aux = hit_narrow ? (int)acc.width : 0;
             v->imm = 0;
             if (navail == AA_AVAIL_MAX) {
               memmove(avail, avail + 1, (AA_AVAIL_MAX - 1) * sizeof *avail);

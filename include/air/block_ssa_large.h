@@ -32,7 +32,7 @@ static inline int air_flow_dispatch_cfg_ex(const AirFunction *f,AirFlow *g,int i
   if(physical&&nt){
     unsigned nj=0;
     for(unsigned b=0;b<f->nb;b++)nj+=f->block[b].exit==AIR_JMPI;
-    if(nj>65536u/nt)goto done;
+    if(nj>262144u/nt)goto done;
   }
   ok=air_flow_build_mode(f,g,targets,nt,!physical)&&air_flow_index(g);
 done:

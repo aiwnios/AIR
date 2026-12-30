@@ -716,7 +716,7 @@ int main(int argc,char **argv) {
   o.distinct_unreachable=distinct_unreachable>0||
     (distinct_unreachable<0&&(is_native_air||emit_llvm_ir));
   cir_options.block_provenance=opt_tier>=2 && block_provenance>0
-    ? CIR_HOME_BLOCK_ALL : (opt_tier>=3 && !block_provenance
+    ? CIR_HOME_BLOCK_ALL : (opt_tier>=2 && !block_provenance
     ? CIR_HOME_BLOCK_DISPATCH : CIR_HOME_BLOCK_OFF);
   cir_options.vplan_early_canonicalize=vplan_early_canonicalize>0||
     (vplan_early_canonicalize<0&&opt_tier>=2&&is_native_air);
@@ -1149,7 +1149,7 @@ int main(int argc,char **argv) {
     active_abi.preset==AIR_ABI_SYSV&&!o.x64_default_ms_abi&&!o.assembler_i386&&
     !cir_options.async_unwind&&!cir_options.pgo_gen_path&&!cir_options.pgo_use_path&&
     cir_options.scoped_mem2reg&&opt_tier>=2&&
-    (large_dispatch_slots>0||(large_dispatch_slots==0&&tune_dispatch));
+    large_dispatch_slots>=0;
   if(cir_options.large_dispatch_slots&&large_dispatch_slots>0)cir_options.large_dispatch_slots=2;
   bool native_tail_tuning=o.native_musttail&&native_cross_c&&tune_dispatch&&!module.lto&&
     cir_options.schedule!=CIR_SCHEDULE_FAST&&!cir_options.async_unwind&&

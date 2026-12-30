@@ -1787,7 +1787,7 @@ static void plan_block_provenance(Fn *s){
 #endif
   if((!s->block_provenance&&!s->inline_local&&!s->scoped_mem2reg)||
      !s->forward_local_stores||!s->rematerialize_frame||
-     c->next_id>65536)return;
+     c->next_id>262144)return;
   Home *homes=calloc(c->next_id,sizeof *homes);
   if(!homes)return;
   for(unsigned b=0;b<c->len;b++){
@@ -1957,12 +1957,10 @@ static void prepare(Fn *s) {
           if(term->dispatch->cases[n].target<=id){lowbits_may_cycle=true;break;}
       }
     }
-    if(s->dispatch_only_provenance||guard_lowbits){
-      /* Shape is a profitability selector, not evidence about indirect edges.
-         plan_block_provenance still verifies the actual uses and label positions. */
-      label_blocks += b->len && b->inst[0].op==CIR_LABEL_MARK;
-      indirect_dispatch |= term->op==CIR_INDIRECT_JUMP;
-    }
+    /* Shape is a profitability selector, not evidence about indirect edges.
+       plan_block_provenance still verifies the actual uses and label positions. */
+    label_blocks += b->len && b->inst[0].op==CIR_LABEL_MARK;
+    indirect_dispatch |= term->op==CIR_INDIRECT_JUMP;
     /* Above the x64 small-switch tree limit, keeping a cursor in a
        callee-saved register can avoid a reload at each dispatch. */
     if(term->op==CIR_SWITCH&&term->dispatch->count>16)large_switch=true;
@@ -2138,7 +2136,8 @@ static void prepare(Fn *s) {
     }
   }
   if(s->promote_entry_locals){
-    if(s->scoped_mem2reg||s->direct_scalar_homes)plan_scoped_mem2reg(s,large_switch&&
+    if(s->scoped_mem2reg||s->direct_scalar_homes)plan_scoped_mem2reg(s,
+        (large_switch||(indirect_dispatch&&label_blocks>16))&&
         s->target==CIR_TARGET_X86_64&&!c->ms_abi,NULL);
     else if(s->scalar_mem2reg)plan_scalar_mem2reg(s);
     if(s->cross)cross_entry_locals(s);
@@ -4556,7 +4555,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(s.dispatch_cfg&&air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_SSA,"AIR_CROSS_SSA")){
       /* The physical-edge cross allocator does not use a synthetic hub. */
       unsigned j=0;for(unsigned b=0;b<s.f.nb;b++)j+=s.f.block[b].exit==AIR_JMPI;
-      if(!j||(s.f.nasms&&j<=65536u/s.f.nasms))s.cross=true;
+      if(!j||(s.f.nasms&&j<=262144u/s.f.nasms))s.cross=true;
     }
     s.cross=s.cross&&s.f.is_aot&&s.f.nb>=2;
     AirFlow pass_flow={0};

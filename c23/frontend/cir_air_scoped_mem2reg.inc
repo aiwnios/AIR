@@ -4,7 +4,7 @@
  * Opaque control, debug/unwind and unsupported source ops are filtered before
  * this planner. No mutations to Fn until all allocation/CFG checks succeed. */
 static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *verified) {
-  enum { DISPATCH_CASES=64, HOT_ACCESSES=64, MAX_VALUES=65536, MAX_SLOTS=2048,
+  enum { DISPATCH_CASES=64, HOT_ACCESSES=64, MAX_VALUES=262144, MAX_SLOTS=4096,
          MAX_PASSES=64, WORDS=MAX_SLOTS/64 };
   typedef uint64_t Bits[WORDS];
   typedef struct { unsigned from, to, next_out, next_in; } Edge;
@@ -16,27 +16,26 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
   typedef struct {
     Value *v;
     CirType type;
-    uint16_t first_access,writer; /* bounded block and CIR value IDs */
+    uint32_t first_access,writer; /* bounded block and CIR value IDs */
     uint8_t accesses;
     bool crosses_blocks,decl_seen,writer_veto;
   } Slot;
   const CirFn *c=s->src;
   /* Large dispatch loops often mix address-taken objects with private
      scalars. Keep the existing per-object proof and scale only its CFG
-     budget for direct SysV x64 switches. */
+     budget for direct SysV x64 switches and computed-goto dispatchers. */
   bool wide=large_dispatch&&c->len>1024;
-  unsigned max_edges=verified?32768:wide?16384:4096;
-  if(c->len<2||c->len>(verified?8192:wide?4096:1024)||c->next_id>MAX_VALUES)return;
+  unsigned max_edges=verified?65536:wide?32768:8192;
+  if(c->len<2||c->len>(verified?16384:wide?8192:2048)||c->next_id>MAX_VALUES)return;
   /* Enumerate precisely the same entry-first cohort before acquiring any
-     scratch. No private candidate means no planner allocations at all.
-     A value ID is <=65535 and the slot budget is <=2048. */
-  uint16_t ids[MAX_SLOTS];
+     scratch. No private candidate means no planner allocations at all. */
+  uint32_t ids[MAX_SLOTS];
   unsigned count=0,nedges=0,nindirect=0;
   for(unsigned id=1;id<c->next_id;++id){
     Value *v=&s->values[id];
     if((verified?!verified[id]:!v->private_bytes)||v->scalar_writer||(verified&&v->virtual_local)||v->block!=1)continue;
-    if(count==MAX_SLOTS)return;
-    ids[count++]=(uint16_t)id;
+    if(count==MAX_SLOTS)break;
+    ids[count++]=(uint32_t)id;
   }
   unsigned entry_count=count;
   if(!verified&&(s->inner_mem2reg||s->inline_local))
@@ -59,7 +58,7 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
       if(!term->dispatch||term->dispatch->count>=max_edges)return;
       n=(unsigned)term->dispatch->count+1;
     }else if(term->op==CIR_INDIRECT_JUMP){
-      if(!s->indirect_mem2reg||(wide&&!verified))return;
+      if(!s->indirect_mem2reg)return;
     }else if(term->op!=CIR_RETURN&&term->op!=CIR_UNREACHABLE&&term->op!=CIR_SOURCE_UNREACHABLE)return;
     if(n>max_edges-edge_capacity)return;
     edge_capacity+=n;
@@ -124,6 +123,7 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
   }
   if(!count)goto done;
   unsigned words=(count+63)/64;
+  bool can_be_precise=true;
   for(unsigned b=0;b<c->len;++b){
     const CirBlock *cb=&c->blocks[b];
     const CirInst *term=&cb->inst[cb->len-1];
@@ -154,13 +154,19 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
     }
     for(size_t j=0;j<cb->len;++j){
       const CirInst *i=&cb->inst[j];
-      if((verified||s->indirect_ssa)&&(i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR)){
+      if((verified||s->indirect_ssa||s->indirect_mem2reg)&&(i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR)){
         /* Native C's block-leading label marks and explicit label addresses
            exhaust well-defined same-function computed-goto destinations. */
-        if(i->op==CIR_LABEL_MARK&&j)goto done;
-        if(i->op==CIR_LABEL_ADDR&&(!i->yes||i->yes>c->len))goto done;
-        unsigned target=i->op==CIR_LABEL_MARK?b:i->yes-1;
-        if(!indirect_dst[target]){indirect_dst[target]=1;++ntargets;}
+        if(i->op==CIR_LABEL_MARK&&j){
+          if(verified||s->indirect_ssa)goto done;
+          can_be_precise=false;
+        } else if(i->op==CIR_LABEL_ADDR&&(!i->yes||i->yes>c->len)){
+          if(verified||s->indirect_ssa)goto done;
+          can_be_precise=false;
+        } else {
+          unsigned target=i->op==CIR_LABEL_MARK?b:i->yes-1;
+          if(!indirect_dst[target]){indirect_dst[target]=1;++ntargets;}
+        }
       }
       if(birth){
         if(i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR)labelled=true;
@@ -219,7 +225,7 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
   bool any=false;
   for(unsigned w=0;w<words;++w){candidates[w]&=reads[w];any|=candidates[w]!=0;}
   if(!any)goto done;
-  bool precise=(verified||s->indirect_ssa)&&nindirect&&ntargets;
+  bool precise=can_be_precise&&(verified||s->indirect_ssa||s->indirect_mem2reg)&&nindirect&&ntargets;
   if(verified&&nindirect&&!precise)goto done;
   unsigned nqueue=1;blocks[0].reached=true;
   bool indirect_reached=false;
@@ -239,7 +245,8 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
   if(nindirect&&!precise){
     /* Unknown targets: every block is reachable, in index order. */
     nqueue=0;
-    for(unsigned b=0;b<c->len;++b){ blocks[b].reached=true;queue[nqueue++]=b; }
+    bool can_be_precise=true;
+  for(unsigned b=0;b<c->len;++b){ blocks[b].reached=true;queue[nqueue++]=b; }
   }
   /* Start with the greatest must-def lattice value; the real entry has no
    * incoming values even if a backedge happens to point at the entry. */

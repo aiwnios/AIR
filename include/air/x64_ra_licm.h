@@ -255,7 +255,7 @@ static inline int air_cross_licm_ps(AirCross *x, const X64RegionFreq *rf, AirPas
   const AirFunction *f = x->f;
   AirFlow *g = &x->graph;
   if (!x->request || !x->request->use_loop_invariants || !rf || !rf->header ||
-      !rf->depth || !g->idom || !f->nb || !f->nv || f->nb > 4096u || f->nv > 65536u)
+      !rf->depth || !g->idom || !f->nb || !f->nv || f->nb > 16384u || f->nv > 262144u)
     return 1;
   for (unsigned j = 0; j < f->nasms; j++)
     if (!air_x64_elf_label(f->asms + j)) return 1;

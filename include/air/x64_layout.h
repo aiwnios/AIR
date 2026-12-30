@@ -3104,19 +3104,21 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       a->saved_xmms |= (uint16_t)(1u << (unsigned)r);
   }
 
-  for (unsigned v = 0; v < f->nvars; v++) {
-    if (a->var_reg[v] < 0 && (!leaf_vars || (used & (1u << v)))) {
-      if (f->vars[v].type == AIR_SVEC) {
-        /* Reserve aligned 8-byte slots matching the vector's concrete width (16/32/64B). */
-        unsigned nslots = air_var_vec_bytes(&f->vars[v]) >> 3;
-        while (a->var_slots & (nslots - 1u)) a->var_slots++;
-        a->var_slot[v] = (int)a->var_slots;
-        a->var_slots += nslots;
+  if (!(!res && !leaf_vars && !classic && x64vh_color_slots(f, a, L))) {
+    for (unsigned v = 0; v < f->nvars; v++) {
+      if (a->var_reg[v] < 0 && (!leaf_vars || (used & (1u << v)))) {
+        if (f->vars[v].type == AIR_SVEC) {
+          /* Reserve aligned 8-byte slots matching the vector's concrete width (16/32/64B). */
+          unsigned nslots = air_var_vec_bytes(&f->vars[v]) >> 3;
+          while (a->var_slots & (nslots - 1u)) a->var_slots++;
+          a->var_slot[v] = (int)a->var_slots;
+          a->var_slots += nslots;
+        } else {
+          a->var_slot[v] = (int)(a->var_slots++);
+        }
       } else {
-        a->var_slot[v] = (int)(a->var_slots++);
+        a->var_slot[v] = -1;
       }
-    } else {
-      a->var_slot[v] = -1;
     }
   }
 

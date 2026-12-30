@@ -7,7 +7,7 @@
  * arbitrary 8-byte-aligned negative frame offsets for deeper frames and
  * larger functions (up to 4096 blocks / 32768 values). */
 enum { X64_FRAME_WORDS = 64, X64_FRAME_BLOCKS_STK = 256,
-       X64_FRAME_BLOCKS = 4096, X64_FRAME_VALUES = 32768 };
+       X64_FRAME_BLOCKS = 16384, X64_FRAME_VALUES = 262144 };
 
 static int x64_frame_slot(const AirFunction *f, int64_t off) {
   if (off > -8 || off < -8 * X64_FRAME_WORDS ||

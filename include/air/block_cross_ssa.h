@@ -729,7 +729,7 @@ static inline int air_cross_refresh_flow_mode(const AirFunction *f,AirFlow *g,un
   if(sparse) {
     if(!air_ssa_indirect_targets(f,&targets,&nt))goto done;
     if(nt) {unsigned nj=0;for(unsigned b=0;b<f->nb;++b)nj+=f->block[b].exit==AIR_JMPI;
-      if(nj>65536u/nt)goto done;}
+      if(nj>262144u/nt)goto done;}
     else for(unsigned i=0;i<f->nv;++i)if(f->v[i].op==AIR_RAW_ASM||f->v[i].op==AIR_LADDR)goto done;
   } else {
     if(!allow_meta&&f->nasms)goto done;

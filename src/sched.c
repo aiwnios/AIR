@@ -4219,7 +4219,26 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
     if(!(f->x64_opt_flags&AIR_X64_OPT_LABEL_SCHED)||f->npins||f->has_setjmp||
        f->x64_gnu_setjmp||f->x64_debug||f->x64_cfi||f->bc_fail_fn||
        f->ncir_hazard_certs||tgt->nhazard_certs||!air_valid(f)||
-       !air_closed_elf_labels_after_valid(f,NULL)) return 1;
+       !air_closed_elf_labels_after_valid(f,NULL)) {
+      /* Even when full instruction scheduling declines due to closed computed-goto
+       * ELF label marks, still run same-block store-to-load forwarding & RLE
+       * (in-place, preserving all label anchors and instruction order). */
+      if ((f->x64_opt_flags & AIR_X64_OPT_STRICT_ALIAS) && f->nb && f->nv &&
+          !f->npins && !f->has_setjmp && !f->x64_gnu_setjmp && !f->bc_fail_fn &&
+          (f->skip_verify || air_valid(f)) &&
+          air_closed_elf_labels_after_valid(f, NULL)) {
+        AirAaFacts aa_facts = {0};
+        const AirAaFacts *aa = air_aa_facts_build(f, &aa_facts) ? &aa_facts : NULL;
+        unsigned forwarded = 0;
+        int ok_rle = air_aa_eliminate_redundant_loads(f, aa, &forwarded);
+        air_aa_facts_dispose(&aa_facts);
+        if (!ok_rle) return 0;
+        if (stats) stats->aa_loads_forwarded = forwarded;
+        if (forwarded && alloc && alloc->last)
+          for (unsigned k = 0; k < f->nb; k++) air_liveness_block(f, alloc, &f->block[k]);
+      }
+      return 1;
+    }
     label_sched=1;
   }
   if (!f->nb || !f->nv) return 1;

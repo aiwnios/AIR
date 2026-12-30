@@ -699,7 +699,7 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
       if(in[(size_t)b*nw+wj]&bit)++nin;
     }
     unsigned need=nin+vsets[j]+2u;
-    if(need>65536u){
+    if(need>262144u){
       for(unsigned b=0;b<nb;b++){
         size_t off=(size_t)b*nw+wj;
         if((in[off]&bit)&&!(bits[off]&bit)){
@@ -924,7 +924,7 @@ static int x64ra_call_bridgeable(X64Ra *p,const AirFunction *f,X64Layout *L,
   return 1;
 }
 static unsigned x64ra_add_prices(X64RaBank *b,const uint32_t *cost){
-  if(b->nprice>=8192)return 0;
+  if(b->nprice>=32768)return 0;
   if(b->nprice+1>=b->price_cap){
     unsigned cap=b->price_cap?2*b->price_cap:32;
     void *q=realloc(b->prices,(size_t)cap*sizeof *b->prices);if(!q)return 0;
@@ -1008,7 +1008,7 @@ static int x64ra_region_children(X64Ra *p,const AirFunction *f,const AirAllocati
       if(kind!=1&&(kind!=0||!p->x->value[parent].home))continue;
       unsigned id=epoch[parent]==b+1u?last[parent]:0, at=x64ra_at(b,i);
       if(!id||at>p->uses[id]+64u){
-        if(p->bank.n+1>=p->shape_cap||p->bank.n-base+1u>=8192u)continue;
+        if(p->bank.n+1>=p->shape_cap||p->bank.n-base+1u>=32768u)continue;
         id=++p->bank.n;epoch[parent]=b+1u;last[parent]=id;
         p->bank.obj[id]=(X64RaObj){.origin=parent,.parent=parent,.kind=5,.cls=p->bank.obj[parent].cls,.vec_bytes=p->bank.obj[parent].vec_bytes};
         p->which[id]=i+1;p->start[id]=at;
@@ -1197,7 +1197,7 @@ static int x64ra_commit_bridges(X64Ra *p,const AirFunction *f,X64Layout *l){
           if((other.reg==o->color&&other.cls==o->cls)||
              (other.slot<(unsigned)o->slot+o_w&&(unsigned)o->slot<other.slot+other_w))return 0;
         }
-        if(p->bind.nbridge>=65536u)return 0;
+        if(p->bind.nbridge>=262144u)return 0;
         if(p->bind.nbridge+1u>=p->bind.cbridge){
           unsigned cap=p->bind.cbridge?2u*p->bind.cbridge:64u;
           void *q=realloc(p->bind.bridge,(size_t)cap*sizeof *p->bind.bridge);if(!q)return 0;
@@ -1622,7 +1622,7 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
  * Analysis budget failure changes only a scheduling hint. */
 static AirSchedResidency *x64ra_sched_pressure(const AirFunction *f,const AirAllocation *a,AirFlow *g,const X64RegionFreq *rf) {
   unsigned n=g->n,w=(f->nvars+63u)/64u;
-  if(!n||(uint64_t)n*w>262144u)return NULL;
+  if(!n||(uint64_t)n*w>524288u)return NULL;
   size_t len=(size_t)n*w; uint64_t *bits=calloc(3*len+2*w+1,sizeof *bits);
   AirSchedResidency *out=calloc(n,sizeof *out);uint8_t *queued=calloc(n,1);
   uint64_t *demand=calloc((size_t)f->nvars+1,sizeof *demand);

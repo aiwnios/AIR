@@ -37,7 +37,7 @@ static int x64ra_branch_add(const X64Stream *s,X64RaBranch *v,unsigned n,unsigne
  * veto is before edits and retains the original full-width branches. */
 static int x64ra_finalize_branches_meta(AirFunction *f,AirOffsets *off,X64Stream *s,X64FpPool *pool,
     const X64PgoFixup *physical,unsigned nf,unsigned trace,X64MetaBuf *meta){
-  if(!f->nb||f->nb>8192||s->len>INT32_MAX||(!physical&&nf)||nf>2u*f->nb||
+  if(!f->nb||f->nb>16384||s->len>INT32_MAX||(!physical&&nf)||nf>2u*f->nb||
      f->x64_place_raw||f->has_setjmp||f->x64_gnu_setjmp)return 1;
   for(unsigned j=0;j<f->nasms;j++)if(!air_x64_elf_label(f->asms+j))return 1;
   unsigned size=s->len,n=0,shorts=0,it=0;int ok=1;

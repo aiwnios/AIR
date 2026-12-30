@@ -87,7 +87,7 @@ done:
  * on which its initial contents could still be undefined; a full store kills
  * such a path. Model an unknown indirect edge as reaching every block. */
 static void plan_hot_dispatch_homes(Fn *s) {
-  enum { HOT=32, PICKS=8, MAX_IDS=131072, MAX_BB=16384 };
+  enum { HOT=32, PICKS=8, MAX_IDS=262144, MAX_BB=16384 };
   typedef struct { CirType type; unsigned uses,first_block; uint8_t bytes; bool bad,cross; } Slot;
   const CirFn *f=s->src;
   if(f->len<64||f->len>MAX_BB||f->next_id>MAX_IDS||!s->forward_local_stores||
@@ -95,11 +95,11 @@ static void plan_hot_dispatch_homes(Fn *s) {
      f->ms_abi||f->preserve_none||f->has_musttail||s->f.x64_cfi||s->llvm_module||s->placement)return;
   unsigned marks=0,jumps=0; size_t nodes=0,edges=0; bool sw=false;
   for(size_t b=0;b<f->len;b++){
-    const CirBlock *bb=&f->blocks[b];if(!bb->len||bb->len>262144u-nodes)return;
+    const CirBlock *bb=&f->blocks[b];if(!bb->len||bb->len>524288u-nodes)return;
     nodes+=bb->len;
     const CirInst *t=&bb->inst[bb->len-1];
     if(t->op==CIR_SWITCH&&t->dispatch){
-      if(t->dispatch->count>65536u-edges)return;
+      if(t->dispatch->count>131072u-edges)return;
       edges+=t->dispatch->count;sw|=t->dispatch->count>=32;
     }
     if(t->op==CIR_INDIRECT_JUMP)jumps++;
