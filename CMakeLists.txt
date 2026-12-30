@@ -371,6 +371,10 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_s390x_qemu COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/s390x_qemu.py" --aircc "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_s390x_qemu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_multiarch_native_i32 COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/multiarch_native_i32.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_multiarch_native_i32 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     air_add_shared_cir_c23_test("${CMAKE_CURRENT_SOURCE_DIR}")
     add_executable(air_scalar_reflect_unit tests/scalar_storage/check_reflect.c)
     target_include_directories(air_scalar_reflect_unit PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")

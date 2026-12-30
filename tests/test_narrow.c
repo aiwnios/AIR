@@ -445,21 +445,56 @@ static void narrow_store_demands(void) {
 static void native_i32_x64(void) {
   assert(air_target_native_i32(AIR_TARGET_X64_SYSV));
   assert(air_target_native_i32(AIR_TARGET_X64_WIN64));
-  assert(!air_target_native_i32(AIR_TARGET_AARCH64));
-  assert(!air_target_native_i32(AIR_TARGET_RV64));
-  assert(!air_target_native_i32(AIR_TARGET_WASM64));
-  assert(!air_target_native_i32(AIR_TARGET_S390X));
-  assert(!air_target_native_i32(AIR_TARGET_E2K));
+  assert(air_target_native_i32(AIR_TARGET_AARCH64));
+  assert(air_target_native_i32(AIR_TARGET_RV64));
+  assert(air_target_native_i32(AIR_TARGET_WASM32));
+  assert(air_target_native_i32(AIR_TARGET_WASM64));
+  assert(air_target_native_i32(AIR_TARGET_WASM64_AUX));
+  assert(air_target_native_i32(AIR_TARGET_S390X));
+  assert(air_target_native_i32(AIR_TARGET_E2K));
 
-  /* Pure i32 arithmetic needs NO integer legalization on x64, while AArch64/RV64 still legalize it. */
+  /* Pure i32 arithmetic needs NO integer legalization on any native-i32 target. */
   const char *add32 = "air 3\nfn f i32 i32 i32\nblock 0\n"
     "0 = arg i32 0 0 0 0 0\n1 = arg i32 0 0 0 0 1\n2 = add i32 0 1 0 0 0\nret 2\n";
   AirTextProgram *p = parse(add32);
   const AirFunction *fn = air_text_function(p);
   assert(!air_needs_integer_lowering_for(AIR_TARGET_X64_SYSV, fn));
   assert(!air_needs_integer_lowering_for(AIR_TARGET_X64_WIN64, fn));
-  assert(air_needs_integer_lowering_for(AIR_TARGET_AARCH64, fn));
-  assert(air_needs_integer_lowering_for(AIR_TARGET_RV64, fn));
+  assert(!air_needs_integer_lowering_for(AIR_TARGET_AARCH64, fn));
+  assert(!air_needs_integer_lowering_for(AIR_TARGET_RV64, fn));
+  assert(!air_needs_integer_lowering_for(AIR_TARGET_WASM32, fn));
+  assert(!air_needs_integer_lowering_for(AIR_TARGET_WASM64, fn));
+  assert(!air_needs_integer_lowering_for(AIR_TARGET_S390X, fn));
+  assert(!air_needs_integer_lowering_for(AIR_TARGET_E2K, fn));
+  /* Verify direct compilation of native i32/u32 ALU + var div + shift + cmp
+   * succeeds across all enabled native-i32 backends without integer lowering. */
+  {
+    const char *mix32 = "air 3\nfn f u32 i32 u32 u32\nblock 0\n"
+      "0 = arg i32 0 0 0 0 0\n1 = arg u32 0 0 0 0 1\n2 = arg u32 0 0 0 0 2\n"
+      "3 = imm i32 0 0 0 0 7\n4 = imm u32 0 0 0 0 3\n"
+      "5 = add i32 0 3 0 0 0\n6 = mul i32 5 0 0 0 0\n"
+      "7 = sar i32 6 3 0 0 0\n8 = udiv u32 1 2 0 0 0\n"
+      "9 = shr u32 8 4 0 0 0\n10 = copy u32 7 0 0 0 0\n"
+      "11 = xor u32 9 10 0 0 0\nret 11\n";
+    AirTextProgram *mp = parse(mix32);
+    const AirFunction *mf = air_text_function(mp);
+    const AirTarget tgts[] = {
+      AIR_TARGET_X64_SYSV, AIR_TARGET_X64_WIN64,
+      AIR_TARGET_AARCH64, AIR_TARGET_RV64,
+      AIR_TARGET_WASM32, AIR_TARGET_WASM64, AIR_TARGET_WASM64_AUX,
+      AIR_TARGET_S390X,
+#if defined(AIR_ENABLE_E2K_BACKEND) && AIR_ENABLE_E2K_BACKEND
+      AIR_TARGET_E2K,
+#endif
+    };
+    for (unsigned ti = 0; ti < sizeof tgts / sizeof *tgts; ti++) {
+      assert(!air_needs_integer_lowering_for(tgts[ti], mf));
+      AirMachineCode code = compile(mix32, tgts[ti]);
+      assert(code.bytes && code.size > 0);
+      air_machine_code_dispose(&code);
+    }
+    air_text_free(mp);
+  }
   air_text_free(p);
 
 #if defined(__linux__) && defined(__x86_64__)

@@ -999,9 +999,72 @@ static void opt_flag_producers(void) {
   CHECK(changed > 0);
 }
 
+static void native_i32_e2k(void) {
+  test_name = "native AIR_I32/AIR_U32 lowering and decode on E2K";
+  CHECK(air_target_native_i32(AIR_TARGET_E2K));
+  AirVar vars[] = {{.type=AIR_I32, .uses=2}};
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_I32,.imm=0},
+    {.op=AIR_ARG,.type=AIR_I32,.imm=1},
+    {.op=AIR_ADD,.type=AIR_I32,.a=0,.b=1},
+    {.op=AIR_SUB,.type=AIR_I32,.a=0,.b=1},
+    {.op=AIR_MUL,.type=AIR_I32,.a=2,.b=3},
+    {.op=AIR_IMM,.type=AIR_I32,.imm=3},
+    {.op=AIR_SAR,.type=AIR_I32,.a=4,.b=5},
+    {.op=AIR_VSET,.type=AIR_I32,.a=6,.imm=0},
+    {.op=AIR_ICMP,.type=AIR_U64,.a=6,.b=0,.aux=AIR_CC_SLT},
+    /* block 1 */
+    {.op=AIR_VGET,.type=AIR_I32,.imm=0},
+    {.op=AIR_IMM,.type=AIR_I32,.imm=1},
+    {.op=AIR_ADD,.type=AIR_I32,.a=9,.b=10},
+    /* block 2 */
+    {.op=AIR_VGET,.type=AIR_I32,.imm=0},
+  };
+  AirBlock b[] = {
+    {.start=0,.end=9,.exit=AIR_JNZ,.result=8,.target=1},
+    {.start=9,.end=12,.exit=AIR_RET,.result=11},
+    {.start=12,.end=13,.exit=AIR_RET,.result=12},
+  };
+  AirFunction f = FN(v, b, 2);
+  f.vars = vars;
+  f.nvars = COUNT(vars);
+  Image img = build(&f, NULL, 0);
+  CHECK(img.stats.code_bytes > 0);
+  /* Verify every emitted E2K bundle decodes cleanly under air_e2k_decode. */
+  size_t off = 0, bundles = 0;
+  while (off < img.stats.code_bytes) {
+    uint64_t dec[AIR_E2K_DEC_WORDS];
+    size_t sz = air_e2k_decode(img.entry + off, img.stats.code_bytes - off, dec);
+    CHECK(sz > 0);
+    off += sz;
+    ++bundles;
+  }
+  CHECK(off == img.stats.code_bytes && bundles > 0);
+  release(img);
+
+  /* Also verify u32 div/rem/shr compile cleanly via public air_compile_detailed. */
+  AirValue uv[] = {
+    {.op=AIR_ARG,.type=AIR_U32,.imm=0},
+    {.op=AIR_ARG,.type=AIR_U32,.imm=1},
+    {.op=AIR_UDIV,.type=AIR_U32,.a=0,.b=1},
+    {.op=AIR_UMOD,.type=AIR_U32,.a=0,.b=1},
+    {.op=AIR_ADD,.type=AIR_U32,.a=2,.b=3},
+    {.op=AIR_IMM,.type=AIR_U32,.imm=5},
+    {.op=AIR_SHR,.type=AIR_U32,.a=4,.b=5},
+  };
+  AirBlock ub[] = {RET(0, COUNT(uv), 6)};
+  AirFunction uf = FN(uv, ub, 2);
+  AirMachineCode mc = {0};
+  AirCompileError err = {0};
+  CHECK(air_compile_detailed(AIR_TARGET_E2K, &uf, &mc, NULL, &err));
+  CHECK(mc.bytes && mc.size > 0);
+  air_machine_code_dispose(&mc);
+}
+
 int main(void) {
   volatile_backend_option();
   invalid_memory_modes();
+  native_i32_e2k();
   leaves();
   control_flow();
   loop_entries();

@@ -112,15 +112,15 @@ def machine_events(output, name):
                 width=1 if op.endswith("b") else 2 if op.endswith("h") else 4 if m[1][0]=="w" else 8
                 events.append(("read" if op.startswith("ld") else "write",width))
         elif target == "s390x":
-            reads = {"llgc":1,"llgh":2,"llgf":4,"lg":8}
-            writes = {"stcy":1,"sthy":2,"sty":4,"stg":8}
+            reads = {"llgc":1,"llgh":2,"llgf":4,"l":4,"ly":4,"lg":8}
+            writes = {"stcy":1,"sthy":2,"st":4,"sty":4,"stg":8}
             if "(" in args and not args.endswith("(%r15)"):
                 if op in reads:
                     events.append(("read", reads[op]))
                 elif op in writes:
                     events.append(("write", writes[op]))
         else:
-            rv = {"sb":1,"sh":2,"sw":4,"sd":8,"lbu":1,"lhu":2,"lwu":4,"ld":8}
+            rv = {"sb":1,"sh":2,"sw":4,"sd":8,"lbu":1,"lhu":2,"lw":4,"lwu":4,"ld":8}
             if op in rv and "(" in args and not args.endswith("(sp)"):
                 events.append(("read" if op.startswith("l") else "write",rv[op]))
     return events
