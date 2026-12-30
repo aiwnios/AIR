@@ -335,6 +335,10 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/vplan_vectorize.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_vplan_vectorize PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_vplan_svec_kernels COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/vplan_svec_kernels.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_vplan_svec_kernels PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_vplan_promoted_key COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/vplan_promoted_key.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
@@ -1551,6 +1555,9 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_vectorize_counted tests/test_air_vectorize_counted.c)
   target_link_libraries(test_air_vectorize_counted PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_vectorize_counted COMMAND test_air_vectorize_counted)
+  add_executable(test_air_vplan_svec tests/test_air_vplan_svec.c)
+  target_link_libraries(test_air_vplan_svec PRIVATE ${AIR_TEST_LIBRARY})
+  add_test(NAME air_vplan_svec COMMAND test_air_vplan_svec)
   add_executable(bench_air_vectorize_counted tests/bench_air_vectorize_counted.c)
   target_link_libraries(bench_air_vectorize_counted PRIVATE AIR::air)
   add_executable(bench_air_jit_vectorize tests/bench_air_jit_vectorize.c)

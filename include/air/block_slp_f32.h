@@ -281,6 +281,7 @@ static int air_slp_f32_span_safe(const AirFunction *f, const AirAaFacts *fa,
         op == AIR_STACK_RESTORE || op == AIR_BOUNDS_CHECK ||
         op == AIR_MEMCPY_SMALL || op == AIR_MEMSET_SMALL ||
         op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM ||
+        op == AIR_V128_FMA_ACCUM_MEM || op == AIR_V128_STORE ||
         op == AIR_VSET)
       return 0;
     if (op == AIR_STORE) {
@@ -300,20 +301,333 @@ static void air_slp_f32_block_uses(const AirFunction *f, const AirBlock *b,
   for (unsigned i = b->start; i < b->end; i++) {
     const AirValue *v = &f->v[i];
     int ar = air_arity(v->op);
-    if (ar >= 1 && v->a >= b->start && v->a < b->end && uses[v->a] < 2) uses[v->a]++;
-    if (ar >= 2 && v->b >= b->start && v->b < b->end && uses[v->b] < 2) uses[v->b]++;
-    if (ar >= 3 && v->c >= b->start && v->c < b->end && uses[v->c] < 2) uses[v->c]++;
+    if (ar >= 1 && v->a >= b->start && v->a < b->end && uses[v->a] < 255) uses[v->a]++;
+    if (ar >= 2 && v->b >= b->start && v->b < b->end && uses[v->b] < 255) uses[v->b]++;
+    if (ar >= 3 && v->c >= b->start && v->c < b->end && uses[v->c] < 255) uses[v->c]++;
     if (v->op == AIR_CALL && f->calls && f->call_args) {
       const AirCall *c = &f->calls[v->aux];
       for (unsigned j = 0; j < c->nargs; j++) {
         unsigned a = f->call_args[c->arg_start + j].val;
-        if (a >= b->start && a < b->end && uses[a] < 2) uses[a]++;
+        if (a >= b->start && a < b->end && uses[a] < 255) uses[a]++;
       }
     }
   }
   if (air_exit_has_value(b->exit) && b->result >= b->start && b->result < b->end &&
-      uses[b->result] < 2)
+      uses[b->result] < 255)
     uses[b->result]++;
+}
+
+/* Complex F32 multiply expression:
+ *   re_id = b_re * w_re - b_im * w_im
+ *   im_id = b_re * w_im + b_im * w_re
+ * Supports both shared SSA loads and duplicate loads at the same address. */
+typedef struct {
+  unsigned re_op, im_op;
+  unsigned mul[4];        /* b_re*w_re, b_im*w_im, b_re*w_im, b_im*w_re */
+  unsigned b_ld[4];       /* br0, bi0, br1, bi1 (some may alias each other) */
+  unsigned w_ld[4];       /* wr0, wi0, wr1, wi1 */
+  AirSlpF32Addr b_addr;   /* address of b.r (b.i is b_addr + 4) */
+  AirSlpF32Addr w_addr;   /* address of w.r (w.i is w_addr + 4) */
+} AirSlpCmulExpr;
+
+static int air_slp_match_cmul_expr(const AirFunction *f, const AirBlock *b,
+                                   unsigned re_id, unsigned im_id,
+                                   AirSlpCmulExpr *out) {
+  if (re_id < b->start || re_id >= b->end || im_id < b->start || im_id >= b->end)
+    return 0;
+  const AirValue *rv = &f->v[re_id], *iv = &f->v[im_id];
+  if (rv->op != AIR_FSUB || rv->type != AIR_F32 ||
+      iv->op != AIR_FADD || iv->type != AIR_F32)
+    return 0;
+  unsigned m0 = rv->a, m1 = rv->b, m2 = iv->a, m3 = iv->b;
+  if (m0 < b->start || m1 < b->start || m2 < b->start || m3 < b->start)
+    return 0;
+  const AirValue *v0 = &f->v[m0], *v1 = &f->v[m1], *v2 = &f->v[m2], *v3 = &f->v[m3];
+  if (v0->op != AIR_FMUL || v0->type != AIR_F32 ||
+      v1->op != AIR_FMUL || v1->type != AIR_F32 ||
+      v2->op != AIR_FMUL || v2->type != AIR_F32 ||
+      v3->op != AIR_FMUL || v3->type != AIR_F32)
+    return 0;
+  if (!air_slp_f32_is_load(f, b, v0->a) || !air_slp_f32_is_load(f, b, v0->b) ||
+      !air_slp_f32_is_load(f, b, v1->a) || !air_slp_f32_is_load(f, b, v1->b) ||
+      !air_slp_f32_is_load(f, b, v2->a) || !air_slp_f32_is_load(f, b, v2->b) ||
+      !air_slp_f32_is_load(f, b, v3->a) || !air_slp_f32_is_load(f, b, v3->b))
+    return 0;
+  AirSlpF32Addr a0a, a0b, a1a, a1b, a2a, a2b, a3a, a3b;
+  if (!air_slp_f32_addr(f, b, f->v[v0->a].a, 0, &a0a) ||
+      !air_slp_f32_addr(f, b, f->v[v0->b].a, 0, &a0b) ||
+      !air_slp_f32_addr(f, b, f->v[v1->a].a, 0, &a1a) ||
+      !air_slp_f32_addr(f, b, f->v[v1->b].a, 0, &a1b) ||
+      !air_slp_f32_addr(f, b, f->v[v2->a].a, 0, &a2a) ||
+      !air_slp_f32_addr(f, b, f->v[v2->b].a, 0, &a2b) ||
+      !air_slp_f32_addr(f, b, f->v[v3->a].a, 0, &a3a) ||
+      !air_slp_f32_addr(f, b, f->v[v3->b].a, 0, &a3b))
+    return 0;
+  /* Try the 2 orientations of m0 = b_re * w_re (and 2 of m1 = b_im * w_im,
+   * 2 of FADD(m2, m3), and 2x2 of m2/m3). */
+  for (int s0 = 0; s0 < 2; s0++) {
+    unsigned br0 = s0 ? v0->b : v0->a, wr0 = s0 ? v0->a : v0->b;
+    AirSlpF32Addr ba = s0 ? a0b : a0a, wa = s0 ? a0a : a0b;
+    for (int s1 = 0; s1 < 2; s1++) {
+      unsigned bi0 = s1 ? v1->b : v1->a, wi0 = s1 ? v1->a : v1->b;
+      AirSlpF32Addr bia = s1 ? a1b : a1a, wia = s1 ? a1a : a1b;
+      if (!air_slp_f32_addr_step(&ba, &bia, 4) ||
+          !air_slp_f32_addr_step(&wa, &wia, 4))
+        continue;
+      for (int sw_add = 0; sw_add < 2; sw_add++) {
+        unsigned pm2 = sw_add ? m3 : m2, pm3 = sw_add ? m2 : m3;
+        const AirValue *pv2 = sw_add ? v3 : v2, *pv3 = sw_add ? v2 : v3;
+        AirSlpF32Addr p2a = sw_add ? a3a : a2a, p2b = sw_add ? a3b : a2b;
+        AirSlpF32Addr p3a = sw_add ? a2a : a3a, p3b = sw_add ? a2b : a3b;
+        /* pm2 should be b_re * w_im; pm3 should be b_im * w_re. */
+        unsigned br1 = UINT_MAX, wi1 = UINT_MAX, bi1 = UINT_MAX, wr1 = UINT_MAX;
+        if (air_slp_f32_addr_step(&ba, &p2a, 0) && air_slp_f32_addr_step(&wa, &p2b, 4))
+          { br1 = pv2->a; wi1 = pv2->b; }
+        else if (air_slp_f32_addr_step(&ba, &p2b, 0) && air_slp_f32_addr_step(&wa, &p2a, 4))
+          { br1 = pv2->b; wi1 = pv2->a; }
+        else continue;
+        if (air_slp_f32_addr_step(&ba, &p3a, 4) && air_slp_f32_addr_step(&wa, &p3b, 0))
+          { bi1 = pv3->a; wr1 = pv3->b; }
+        else if (air_slp_f32_addr_step(&ba, &p3b, 4) && air_slp_f32_addr_step(&wa, &p3a, 0))
+          { bi1 = pv3->b; wr1 = pv3->a; }
+        else continue;
+        *out = (AirSlpCmulExpr){
+            .re_op = re_id, .im_op = im_id,
+            .mul = {m0, m1, pm2, pm3},
+            .b_ld = {br0, bi0, br1, bi1},
+            .w_ld = {wr0, wi0, wr1, wi1},
+            .b_addr = ba, .w_addr = wa};
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static void air_slp_cmul_swap(AirSlpCmulExpr *c) {
+  AirSlpF32Addr ta = c->b_addr; c->b_addr = c->w_addr; c->w_addr = ta;
+  for (unsigned k = 0; k < 4; k++) {
+    unsigned t = c->b_ld[k]; c->b_ld[k] = c->w_ld[k]; c->w_ld[k] = t;
+  }
+}
+
+/* Emit pure register-SSA 2x complex F32 multiply into `slots[0..need-1]`:
+ *   slots needed: 10 (if !shared_w) or 11 (if shared_w). Returns result SSA id. */
+static unsigned air_slp_emit_cmul_rr(AirFunction *w, const unsigned *slots,
+                                     unsigned *idx_io, unsigned b_a0,
+                                     unsigned w_a0, int shared_w, int line) {
+  unsigned n = *idx_io;
+  unsigned vb = slots[n++];
+  w->v[vb] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_SVEC, .vec_bytes = 16,
+                        .a = b_a0, .line = line};
+  unsigned vw;
+  if (shared_w) {
+    unsigned wq = slots[n++];
+    w->v[wq] = (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = w_a0,
+                          .aux = 8, .line = line};
+    vw = slots[n++];
+    w->v[vw] = (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_SVEC, .vec_bytes = 16,
+                          .a = wq, .imm = 8, .line = line};
+  } else {
+    vw = slots[n++];
+    w->v[vw] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_SVEC, .vec_bytes = 16,
+                          .a = w_a0, .line = line};
+  }
+  unsigned b_re = slots[n++];
+  w->v[b_re] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC, .vec_bytes = 16,
+                          .a = vb, .b = vb, .aux = AIR_LANE_SHUFFLE,
+                          .imm = (0xa0u << 8) | 4u, .line = line};
+  unsigned b_im = slots[n++];
+  w->v[b_im] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC, .vec_bytes = 16,
+                          .a = vb, .b = vb, .aux = AIR_LANE_SHUFFLE,
+                          .imm = (0xf5u << 8) | 4u, .line = line};
+  unsigned w_sw = slots[n++];
+  w->v[w_sw] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC, .vec_bytes = 16,
+                          .a = vw, .b = vw, .aux = AIR_LANE_SHUFFLE,
+                          .imm = (0xb1u << 8) | 4u, .line = line};
+  unsigned p1 = slots[n++];
+  w->v[p1] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC, .vec_bytes = 16,
+                        .a = b_re, .b = vw, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
+  unsigned p2 = slots[n++];
+  w->v[p2] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC, .vec_bytes = 16,
+                        .a = b_im, .b = w_sw, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
+  unsigned csgn = slots[n++];
+  w->v[csgn] = (AirValue){.op = AIR_IMM, .type = AIR_U64,
+                          .imm = UINT64_C(0x0000000080000000), .line = line};
+  unsigned vsgn = slots[n++];
+  w->v[vsgn] = (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_SVEC, .vec_bytes = 16,
+                          .a = csgn, .imm = 8, .line = line};
+  unsigned p2s = slots[n++];
+  w->v[p2s] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC, .vec_bytes = 16,
+                         .a = p2, .b = vsgn, .aux = AIR_LANE_XOR, .imm = 4, .line = line};
+  unsigned res = slots[n++];
+  w->v[res] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC, .vec_bytes = 16,
+                         .a = p1, .b = p2s, .aux = AIR_LANE_FADD, .imm = 4, .line = line};
+  *idx_io = n;
+  return res;
+}
+
+typedef struct {
+  unsigned add_st[2], sub_st[2]; /* [0]=.r, [1]=.i */
+  unsigned add_op[2], sub_op[2];
+  unsigned a_ld[4];              /* a.r (add), a.i (add), a.r (sub), a.i (sub) */
+  AirSlpF32Addr out0, out1, a_addr;
+  AirSlpCmulExpr cm;
+  AirSlpCmulExpr cm_dup;
+  int has_dup;
+} AirSlpBflyOne;
+
+/* Match a single complex radix-2 butterfly around store `st0` (either out0.r or out1.r). */
+static int air_slp_match_bfly_one(const AirFunction *f, const AirBlock *b,
+                                  const uint8_t *uses, unsigned st0,
+                                  AirSlpBflyOne *B) {
+  const AirValue *s0 = &f->v[st0];
+  if (s0->op != AIR_STORE || s0->aux != (32 | 4) || uses[st0]) return 0;
+  unsigned o0 = s0->b;
+  if (o0 < b->start || o0 >= st0 || uses[o0] != 1) return 0;
+  AirOp op0 = f->v[o0].op;
+  if ((op0 != AIR_FADD && op0 != AIR_FSUB) || f->v[o0].type != AIR_F32) return 0;
+  AirSlpF32Addr d0;
+  if (!air_slp_f32_addr(f, b, s0->a, 0, &d0)) return 0;
+
+  /* Collect the 4 stores of this butterfly: same-op .i at d0+4, and the
+   * opposite-op .r/.i pair sharing the same `a` load and `t` complex mul. */
+  unsigned st_add_r = UINT_MAX, st_add_i = UINT_MAX;
+  unsigned st_sub_r = UINT_MAX, st_sub_i = UINT_MAX;
+  if (op0 == AIR_FADD) st_add_r = st0;
+  else st_sub_r = st0;
+
+  unsigned scan_end = st0 + 128 < b->end ? st0 + 128 : b->end;
+  AirSlpF32Addr opp_d = {0};
+  int have_opp_d = 0;
+  for (unsigned j = st0 + 1; j < scan_end; j++) {
+    const AirValue *sj = &f->v[j];
+    if (sj->op != AIR_STORE || sj->aux != (32 | 4) || uses[j]) continue;
+    unsigned oj = sj->b;
+    if (oj < b->start || oj >= j || uses[oj] != 1 || f->v[oj].type != AIR_F32)
+      continue;
+    AirOp opj = f->v[oj].op;
+    if (opj != AIR_FADD && opj != AIR_FSUB) continue;
+    AirSlpF32Addr dj;
+    if (!air_slp_f32_addr(f, b, sj->a, 0, &dj)) continue;
+    if (opj == op0 && air_slp_f32_addr_step(&d0, &dj, 4)) {
+      if (op0 == AIR_FADD && st_add_i == UINT_MAX) st_add_i = j;
+      else if (op0 == AIR_FSUB && st_sub_i == UINT_MAX) st_sub_i = j;
+    } else if (opj != op0) {
+      if (!have_opp_d) {
+        opp_d = dj;
+        have_opp_d = 1;
+        if (opj == AIR_FADD) st_add_r = j;
+        else st_sub_r = j;
+      } else if (air_slp_f32_addr_step(&opp_d, &dj, 4)) {
+        if (opj == AIR_FADD && st_add_i == UINT_MAX) st_add_i = j;
+        else if (opj == AIR_FSUB && st_sub_i == UINT_MAX) st_sub_i = j;
+      }
+    }
+    if (st_add_r != UINT_MAX && st_add_i != UINT_MAX &&
+        st_sub_r != UINT_MAX && st_sub_i != UINT_MAX)
+      break;
+  }
+  if (st_add_r == UINT_MAX || st_add_i == UINT_MAX ||
+      st_sub_r == UINT_MAX || st_sub_i == UINT_MAX)
+    return 0;
+
+  unsigned add_r = f->v[st_add_r].b, add_i = f->v[st_add_i].b;
+  unsigned sub_r = f->v[st_sub_r].b, sub_i = f->v[st_sub_i].b;
+  /* sub_r = a_r_sub - t_r_sub, sub_i = a_i_sub - t_i_sub (non-commutative!). */
+  unsigned a_r_sub = f->v[sub_r].a, t_r_sub = f->v[sub_r].b;
+  unsigned a_i_sub = f->v[sub_i].a, t_i_sub = f->v[sub_i].b;
+  if (!air_slp_f32_is_load(f, b, a_r_sub) || !air_slp_f32_is_load(f, b, a_i_sub))
+    return 0;
+  AirSlpF32Addr aa_r, aa_i;
+  if (!air_slp_f32_addr(f, b, f->v[a_r_sub].a, 0, &aa_r) ||
+      !air_slp_f32_addr(f, b, f->v[a_i_sub].a, 0, &aa_i) ||
+      !air_slp_f32_addr_step(&aa_r, &aa_i, 4))
+    return 0;
+  /* add_r = a_r_add + t_r_add (commutative), add_i = a_i_add + t_i_add. */
+  unsigned a_r_add = UINT_MAX, t_r_add = UINT_MAX;
+  unsigned a_i_add = UINT_MAX, t_i_add = UINT_MAX;
+  AirSlpF32Addr tmpa;
+  if (air_slp_f32_is_load(f, b, f->v[add_r].a) &&
+      air_slp_f32_addr(f, b, f->v[f->v[add_r].a].a, 0, &tmpa) &&
+      air_slp_f32_addr_step(&aa_r, &tmpa, 0)) {
+    a_r_add = f->v[add_r].a; t_r_add = f->v[add_r].b;
+  } else if (air_slp_f32_is_load(f, b, f->v[add_r].b) &&
+             air_slp_f32_addr(f, b, f->v[f->v[add_r].b].a, 0, &tmpa) &&
+             air_slp_f32_addr_step(&aa_r, &tmpa, 0)) {
+    a_r_add = f->v[add_r].b; t_r_add = f->v[add_r].a;
+  } else {
+    return 0;
+  }
+  if (air_slp_f32_is_load(f, b, f->v[add_i].a) &&
+      air_slp_f32_addr(f, b, f->v[f->v[add_i].a].a, 0, &tmpa) &&
+      air_slp_f32_addr_step(&aa_r, &tmpa, 4)) {
+    a_i_add = f->v[add_i].a; t_i_add = f->v[add_i].b;
+  } else if (air_slp_f32_is_load(f, b, f->v[add_i].b) &&
+             air_slp_f32_addr(f, b, f->v[f->v[add_i].b].a, 0, &tmpa) &&
+             air_slp_f32_addr_step(&aa_r, &tmpa, 4)) {
+    a_i_add = f->v[add_i].b; t_i_add = f->v[add_i].a;
+  } else {
+    return 0;
+  }
+
+  AirSlpCmulExpr cm, cm2 = {0};
+  if (!air_slp_match_cmul_expr(f, b, t_r_sub, t_i_sub, &cm)) return 0;
+  int has_dup = 0;
+  if (t_r_add != t_r_sub || t_i_add != t_i_sub) {
+    if (!air_slp_match_cmul_expr(f, b, t_r_add, t_i_add, &cm2)) return 0;
+    if (!(air_slp_f32_addr_step(&cm.b_addr, &cm2.b_addr, 0) &&
+          air_slp_f32_addr_step(&cm.w_addr, &cm2.w_addr, 0))) {
+      air_slp_cmul_swap(&cm2);
+      if (!(air_slp_f32_addr_step(&cm.b_addr, &cm2.b_addr, 0) &&
+            air_slp_f32_addr_step(&cm.w_addr, &cm2.w_addr, 0)))
+        return 0;
+    }
+    has_dup = 1;
+  }
+  AirSlpF32Addr out0, out1;
+  if (!air_slp_f32_addr(f, b, f->v[st_add_r].a, 0, &out0) ||
+      !air_slp_f32_addr(f, b, f->v[st_sub_r].a, 0, &out1))
+    return 0;
+  *B = (AirSlpBflyOne){
+      .add_st = {st_add_r, st_add_i}, .sub_st = {st_sub_r, st_sub_i},
+      .add_op = {add_r, add_i}, .sub_op = {sub_r, sub_i},
+      .a_ld = {a_r_add, a_i_add, a_r_sub, a_i_sub},
+      .out0 = out0, .out1 = out1, .a_addr = aa_r,
+      .cm = cm, .cm_dup = cm2, .has_dup = has_dup};
+  return 1;
+}
+
+static inline int air_slp_aa_disj16(const AirAaFacts *fa, const AirFunction *f,
+                                    unsigned id1, unsigned id2) {
+  AirAaAccess a1, a2;
+  if (!air_aa_access(fa, f, id1, &a1) || !air_aa_access(fa, f, id2, &a2))
+    return 0;
+  a1.width = 16; if (a1.frame.known) a1.frame.width = 16;
+  a2.width = 16; if (a2.frame.known) a2.frame.width = 16;
+  return air_aa_access_disjoint(&a1, &a2);
+}
+
+/* Mark candidate dead values in [lo..hi]: mark stores dead first, then walk
+ * backwards marking any value in `cand[]` dead once all its uses are dead. */
+static void air_slp_prune_dead_span(const AirFunction *f, const AirBlock *b,
+                                    unsigned lo, unsigned hi,
+                                    const uint8_t *uses, const uint8_t *cand,
+                                    uint8_t *dead) {
+  uint8_t rem[256];
+  for (unsigned p = lo; p <= hi; p++) rem[p - lo] = uses[p];
+  for (unsigned p = hi + 1; p-- > lo;) {
+    unsigned rel = p - lo;
+    if (!cand[rel]) continue;
+    if (f->v[p].op != AIR_STORE && rem[rel] != 0) continue;
+    dead[rel] = 1;
+    const AirValue *v = &f->v[p];
+    int ar = air_arity(v->op);
+    if (ar >= 1 && v->a >= lo && v->a <= hi && rem[v->a - lo]) rem[v->a - lo]--;
+    if (ar >= 2 && v->b >= lo && v->b <= hi && rem[v->b - lo]) rem[v->b - lo]--;
+    if (ar >= 3 && v->c >= lo && v->c <= hi && rem[v->c - lo]) rem[v->c - lo]--;
+  }
+  (void)b;
 }
 
 static int air_slp_f32_grow_v(AirFunction *w, unsigned add) {
@@ -557,6 +871,259 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
         }
       }
       if (w->v[i].op != AIR_STORE || w->v[i].aux != (32 | 4)) continue;
+
+      /* --- Pattern 6: kissfft 2x radix-2 complex F32 butterfly (rr_ok) ---
+       * Matches 2 adjacent complex butterflies:
+       *   out0[k] = a[k] + c_mul(b[k], w[k])  (or shared twiddle w0)
+       *   out1[k] = a[k] - c_mul(b[k], w[k])
+       * Emits pure register-SSA AIR_SVEC (zero stack scratch) on x64 & AArch64. */
+      if (rr_ok) {
+        AirSlpBflyOne bf[2];
+        if (air_slp_match_bfly_one(w, b, uses, i, &bf[0])) {
+          int found_b1 = 0, shared_w = 0;
+          for (unsigned j = i + 1; j < b->end && j - i < 192 && !found_b1; j++) {
+            if (j == bf[0].add_st[0] || j == bf[0].add_st[1] ||
+                j == bf[0].sub_st[0] || j == bf[0].sub_st[1])
+              continue;
+            if (w->v[j].op != AIR_STORE || w->v[j].aux != (32 | 4)) continue;
+            AirSlpBflyOne cand;
+            if (!air_slp_match_bfly_one(w, b, uses, j, &cand)) continue;
+            if (!air_slp_f32_addr_step(&bf[0].out0, &cand.out0, 8) ||
+                !air_slp_f32_addr_step(&bf[0].out1, &cand.out1, 8) ||
+                !air_slp_f32_addr_step(&bf[0].a_addr, &cand.a_addr, 8))
+              continue;
+            int matched = 0;
+            for (int sw0 = 0; sw0 < 2 && !matched; sw0++) {
+              AirSlpCmulExpr c0 = bf[0].cm;
+              if (sw0) air_slp_cmul_swap(&c0);
+              for (int sw1 = 0; sw1 < 2 && !matched; sw1++) {
+                AirSlpCmulExpr c1 = cand.cm;
+                if (sw1) air_slp_cmul_swap(&c1);
+                if (!air_slp_f32_addr_step(&c0.b_addr, &c1.b_addr, 8)) continue;
+                if (air_slp_f32_addr_step(&c0.w_addr, &c1.w_addr, 8)) {
+                  bf[0].cm = c0; cand.cm = c1; shared_w = 0; matched = 1;
+                } else if (air_slp_f32_addr_step(&c0.w_addr, &c1.w_addr, 0)) {
+                  bf[0].cm = c0; cand.cm = c1; shared_w = 1; matched = 1;
+                }
+              }
+            }
+            if (matched) { bf[1] = cand; found_b1 = 1; }
+          }
+          if (found_b1) {
+            int out0_is_a = air_slp_f32_addr_step(&bf[0].out0, &bf[0].a_addr, 0);
+            int out1_is_b = air_slp_f32_addr_step(&bf[0].out1, &bf[0].cm.b_addr, 0);
+            int aa_ok = air_slp_aa_disj16(&fa, f, bf[0].add_st[0], bf[0].sub_st[0]) &&
+                        (out0_is_a || air_slp_aa_disj16(&fa, f, bf[0].add_st[0], bf[0].a_ld[0])) &&
+                        air_slp_aa_disj16(&fa, f, bf[0].add_st[0], bf[0].cm.b_ld[0]) &&
+                        air_slp_aa_disj16(&fa, f, bf[0].add_st[0], bf[0].cm.w_ld[0]) &&
+                        (out1_is_b || air_slp_aa_disj16(&fa, f, bf[0].sub_st[0], bf[0].cm.b_ld[0])) &&
+                        air_slp_aa_disj16(&fa, f, bf[0].sub_st[0], bf[0].a_ld[0]) &&
+                        air_slp_aa_disj16(&fa, f, bf[0].sub_st[0], bf[0].cm.w_ld[0]);
+            if (aa_ok) {
+              unsigned lo = bf[0].add_st[0], hi = bf[0].add_st[0];
+              for (unsigned k = 0; k < 2; k++) {
+                unsigned ids[16] = {
+                    bf[k].add_st[0], bf[k].add_st[1], bf[k].sub_st[0], bf[k].sub_st[1],
+                    bf[k].add_op[0], bf[k].add_op[1], bf[k].sub_op[0], bf[k].sub_op[1],
+                    bf[k].a_ld[0], bf[k].a_ld[1], bf[k].a_ld[2], bf[k].a_ld[3],
+                    bf[k].cm.re_op, bf[k].cm.im_op, bf[k].cm.mul[0], bf[k].cm.mul[1]};
+                for (unsigned q = 0; q < 16; q++) {
+                  if (ids[q] < lo) lo = ids[q];
+                  if (ids[q] > hi) hi = ids[q];
+                }
+                for (unsigned q = 0; q < 4; q++) {
+                  unsigned extra[3] = {bf[k].cm.mul[q], bf[k].cm.b_ld[q], bf[k].cm.w_ld[q]};
+                  for (unsigned e = 0; e < 3; e++) {
+                    if (extra[e] < lo) lo = extra[e];
+                    if (extra[e] > hi) hi = extra[e];
+                  }
+                }
+                if (bf[k].has_dup) {
+                  if (bf[k].cm_dup.re_op < lo) lo = bf[k].cm_dup.re_op;
+                  if (bf[k].cm_dup.im_op < lo) lo = bf[k].cm_dup.im_op;
+                  for (unsigned q = 0; q < 4; q++) {
+                    if (bf[k].cm_dup.mul[q] < lo) lo = bf[k].cm_dup.mul[q];
+                    if (bf[k].cm_dup.b_ld[q] < lo) lo = bf[k].cm_dup.b_ld[q];
+                    if (bf[k].cm_dup.w_ld[q] < lo) lo = bf[k].cm_dup.w_ld[q];
+                  }
+                }
+              }
+              if (hi - lo < 256) {
+                uint8_t cand[256] = {0}, dead[256] = {0};
+                for (unsigned k = 0; k < 2; k++) {
+                  cand[bf[k].add_st[0] - lo] = 1; cand[bf[k].add_st[1] - lo] = 1;
+                  cand[bf[k].sub_st[0] - lo] = 1; cand[bf[k].sub_st[1] - lo] = 1;
+                  cand[bf[k].add_op[0] - lo] = 1; cand[bf[k].add_op[1] - lo] = 1;
+                  cand[bf[k].sub_op[0] - lo] = 1; cand[bf[k].sub_op[1] - lo] = 1;
+                  cand[bf[k].cm.re_op - lo] = 1;  cand[bf[k].cm.im_op - lo] = 1;
+                  for (unsigned q = 0; q < 4; q++) {
+                    cand[bf[k].a_ld[q] - lo] = 1;
+                    cand[bf[k].cm.mul[q] - lo] = 1;
+                    cand[bf[k].cm.b_ld[q] - lo] = 1;
+                    cand[bf[k].cm.w_ld[q] - lo] = 1;
+                  }
+                  if (bf[k].has_dup) {
+                    cand[bf[k].cm_dup.re_op - lo] = 1;
+                    cand[bf[k].cm_dup.im_op - lo] = 1;
+                    for (unsigned q = 0; q < 4; q++) {
+                      cand[bf[k].cm_dup.mul[q] - lo] = 1;
+                      cand[bf[k].cm_dup.b_ld[q] - lo] = 1;
+                      cand[bf[k].cm_dup.w_ld[q] - lo] = 1;
+                    }
+                  }
+                }
+                air_slp_prune_dead_span(w, b, lo, hi, uses, cand, dead);
+                unsigned out0_a0 = w->v[bf[0].add_st[0]].a;
+                unsigned out1_a0 = w->v[bf[0].sub_st[0]].a;
+                unsigned a_a0 = w->v[bf[0].a_ld[0]].a;
+                unsigned b_a0 = w->v[bf[0].cm.b_ld[0]].a;
+                unsigned w_a0 = w->v[bf[0].cm.w_ld[0]].a;
+                unsigned min_pos = out0_a0;
+                if (out1_a0 > min_pos) min_pos = out1_a0;
+                if (a_a0 > min_pos) min_pos = a_a0;
+                if (b_a0 > min_pos) min_pos = b_a0;
+                if (w_a0 > min_pos) min_pos = w_a0;
+                unsigned need = (shared_w ? 12u : 11u) + 5u;
+                unsigned slots[20], nslots = 0;
+                for (unsigned p = min_pos + 1; p <= hi && nslots < need; p++)
+                  if (p >= lo && dead[p - lo]) slots[nslots++] = p;
+                AirAaAccess dummy_dst = {0};
+                if (nslots == need &&
+                    air_slp_f32_span_safe(w, &fa, lo, hi, dead, &dummy_dst, 0)) {
+                  int line = w->v[hi].line;
+                  for (unsigned p = lo; p <= hi; p++)
+                    if (dead[p - lo])
+                      w->v[p] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+                  unsigned n = 0;
+                  unsigned va = slots[n++];
+                  w->v[va] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_SVEC,
+                                        .vec_bytes = 16, .a = a_a0, .line = line};
+                  unsigned vt = air_slp_emit_cmul_rr(w, slots, &n, b_a0, w_a0,
+                                                     shared_w, line);
+                  unsigned v0 = slots[n++];
+                  w->v[v0] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC,
+                                        .vec_bytes = 16, .a = va, .b = vt,
+                                        .aux = AIR_LANE_FADD, .imm = 4, .line = line};
+                  unsigned v1 = slots[n++];
+                  w->v[v1] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC,
+                                        .vec_bytes = 16, .a = va, .b = vt,
+                                        .aux = AIR_LANE_FSUB, .imm = 4, .line = line};
+                  w->v[slots[n++]] = (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
+                                                .vec_bytes = 16, .a = out0_a0, .b = v0, .line = line};
+                  w->v[slots[n++]] = (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
+                                                .vec_bytes = 16, .a = out1_a0, .b = v1, .line = line};
+                  packs++;
+                  air_slp_f32_block_uses(w, b, uses);
+                  continue;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      /* --- Pattern 5: kissfft 2x complex F32 multiply (rr_ok) ---
+       * Matches 4 contiguous F32 stores dst[0..1] = c_mul(b[0..1], w[0..1] or w0). */
+      if (rr_ok && !uses[i]) {
+        AirSlpF32Addr d0;
+        unsigned st_r[2] = {i, UINT_MAX}, st_i[2] = {UINT_MAX, UINT_MAX};
+        AirSlpCmulExpr cm[2];
+        if (air_slp_f32_addr(w, b, w->v[i].a, 0, &d0) &&
+            w->v[i].b >= b->start && w->v[i].b < i &&
+            w->v[w->v[i].b].op == AIR_FSUB && w->v[w->v[i].b].type == AIR_F32) {
+          unsigned scan_end = i + 160 < b->end ? i + 160 : b->end;
+          for (unsigned j = i + 1; j < scan_end; j++) {
+            if (w->v[j].op != AIR_STORE || w->v[j].aux != (32 | 4) || uses[j]) continue;
+            AirSlpF32Addr dj;
+            if (!air_slp_f32_addr(w, b, w->v[j].a, 0, &dj)) continue;
+            if (st_i[0] == UINT_MAX && air_slp_f32_addr_step(&d0, &dj, 4)) st_i[0] = j;
+            else if (st_r[1] == UINT_MAX && air_slp_f32_addr_step(&d0, &dj, 8)) st_r[1] = j;
+            else if (st_i[1] == UINT_MAX && air_slp_f32_addr_step(&d0, &dj, 12)) st_i[1] = j;
+            if (st_i[0] != UINT_MAX && st_r[1] != UINT_MAX && st_i[1] != UINT_MAX) break;
+          }
+          if (st_i[0] != UINT_MAX && st_r[1] != UINT_MAX && st_i[1] != UINT_MAX &&
+              air_slp_match_cmul_expr(w, b, w->v[st_r[0]].b, w->v[st_i[0]].b, &cm[0]) &&
+              air_slp_match_cmul_expr(w, b, w->v[st_r[1]].b, w->v[st_i[1]].b, &cm[1])) {
+            int matched = 0, shared_w = 0;
+            for (int sw0 = 0; sw0 < 2 && !matched; sw0++) {
+              AirSlpCmulExpr c0 = cm[0];
+              if (sw0) air_slp_cmul_swap(&c0);
+              for (int sw1 = 0; sw1 < 2 && !matched; sw1++) {
+                AirSlpCmulExpr c1 = cm[1];
+                if (sw1) air_slp_cmul_swap(&c1);
+                if (!air_slp_f32_addr_step(&c0.b_addr, &c1.b_addr, 8)) continue;
+                if (air_slp_f32_addr_step(&c0.w_addr, &c1.w_addr, 8)) {
+                  cm[0] = c0; cm[1] = c1; shared_w = 0; matched = 1;
+                } else if (air_slp_f32_addr_step(&c0.w_addr, &c1.w_addr, 0)) {
+                  cm[0] = c0; cm[1] = c1; shared_w = 1; matched = 1;
+                }
+              }
+            }
+            if (matched) {
+              int dst_is_b = air_slp_f32_addr_step(&d0, &cm[0].b_addr, 0);
+              int dst_is_w = !shared_w && air_slp_f32_addr_step(&d0, &cm[0].w_addr, 0);
+              int aa_ok = (dst_is_b || air_slp_aa_disj16(&fa, f, st_r[0], cm[0].b_ld[0])) &&
+                          (dst_is_w || air_slp_aa_disj16(&fa, f, st_r[0], cm[0].w_ld[0]));
+              if (aa_ok) {
+                unsigned lo = st_r[0], hi = st_r[0];
+                for (unsigned k = 0; k < 2; k++) {
+                  unsigned base_ids[4] = {st_r[k], st_i[k], cm[k].re_op, cm[k].im_op};
+                  for (unsigned q = 0; q < 4; q++) {
+                    if (base_ids[q] < lo) lo = base_ids[q];
+                    if (base_ids[q] > hi) hi = base_ids[q];
+                  }
+                  for (unsigned q = 0; q < 4; q++) {
+                    unsigned ex[3] = {cm[k].mul[q], cm[k].b_ld[q], cm[k].w_ld[q]};
+                    for (unsigned e = 0; e < 3; e++) {
+                      if (ex[e] < lo) lo = ex[e];
+                      if (ex[e] > hi) hi = ex[e];
+                    }
+                  }
+                }
+                if (hi - lo < 256) {
+                  uint8_t cand[256] = {0}, dead[256] = {0};
+                  for (unsigned k = 0; k < 2; k++) {
+                    cand[st_r[k] - lo] = 1; cand[st_i[k] - lo] = 1;
+                    cand[cm[k].re_op - lo] = 1; cand[cm[k].im_op - lo] = 1;
+                    for (unsigned q = 0; q < 4; q++) {
+                      cand[cm[k].mul[q] - lo] = 1;
+                      cand[cm[k].b_ld[q] - lo] = 1;
+                      cand[cm[k].w_ld[q] - lo] = 1;
+                    }
+                  }
+                  air_slp_prune_dead_span(w, b, lo, hi, uses, cand, dead);
+                  unsigned dst_a0 = w->v[st_r[0]].a;
+                  unsigned b_a0 = w->v[cm[0].b_ld[0]].a;
+                  unsigned w_a0 = w->v[cm[0].w_ld[0]].a;
+                  unsigned min_pos = dst_a0;
+                  if (b_a0 > min_pos) min_pos = b_a0;
+                  if (w_a0 > min_pos) min_pos = w_a0;
+                  unsigned need = (shared_w ? 12u : 11u) + 1u;
+                  unsigned slots[16], nslots = 0;
+                  for (unsigned p = min_pos + 1; p <= hi && nslots < need; p++)
+                    if (p >= lo && dead[p - lo]) slots[nslots++] = p;
+                  AirAaAccess dummy_dst = {0};
+                  if (nslots == need &&
+                      air_slp_f32_span_safe(w, &fa, lo, hi, dead, &dummy_dst, 0)) {
+                    int line = w->v[hi].line;
+                    for (unsigned p = lo; p <= hi; p++)
+                      if (dead[p - lo])
+                        w->v[p] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+                    unsigned n = 0;
+                    unsigned res = air_slp_emit_cmul_rr(w, slots, &n, b_a0, w_a0,
+                                                        shared_w, line);
+                    w->v[slots[n++]] = (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
+                                                  .vec_bytes = 16, .a = dst_a0, .b = res, .line = line};
+                    packs++;
+                    air_slp_f32_block_uses(w, b, uses);
+                    continue;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
 
       /* --- Pattern 1: Frame-dest dual-term mul-add/sub (minimp3 S0/S1/S2) --- */
       AirSlpDualLane dl[4];
@@ -991,6 +1558,117 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
                 w->nv = saved_nv;
               }
               free(new_vars);
+            }
+          }
+        }
+      }
+
+      /* --- Pattern 4: 4-lane F32 binary op dst[0..3] = a[0..3] op b[0..3] ---
+       * Handles 2x complex C_ADD/C_SUB and 4D float vector arithmetic via
+       * register-SSA AIR_SVEC on x64/AArch64 and AIR_V128_LANE_MEM fallback. */
+      if (!uses[i] && w->v[i].op == AIR_STORE && w->v[i].aux == (32 | 4) &&
+          !air_mem_is_volatile(&w->v[i]) && !air_mem_has_unknown_mode(&w->v[i])) {
+        unsigned st_id[4] = {i, 0, 0, 0}, op_id[4], la[4], lb[4];
+        AirSlpF32Addr da[4], aa0[4], bb0[4];
+        unsigned o0 = w->v[i].b;
+        AirOp bop = (o0 >= b->start && o0 < i && uses[o0] == 1 &&
+                     w->v[o0].type == AIR_F32) ? w->v[o0].op : AIR_NOP;
+        if ((bop == AIR_FADD || bop == AIR_FSUB || bop == AIR_FMUL || bop == AIR_FDIV) &&
+            air_slp_f32_is_load(w, b, w->v[o0].a) && uses[w->v[o0].a] == 1 &&
+            air_slp_f32_is_load(w, b, w->v[o0].b) && uses[w->v[o0].b] == 1 &&
+            air_slp_f32_addr(w, b, w->v[i].a, 0, &da[0]) &&
+            air_slp_f32_addr(w, b, w->v[w->v[o0].a].a, 0, &aa0[0]) &&
+            air_slp_f32_addr(w, b, w->v[w->v[o0].b].a, 0, &bb0[0])) {
+          op_id[0] = o0; la[0] = w->v[o0].a; lb[0] = w->v[o0].b;
+          unsigned got = 1;
+          for (unsigned j = i + 1; j < b->end && got < 4 && j - i < 96; j++) {
+            if (w->v[j].op != AIR_STORE || w->v[j].aux != (32 | 4) || uses[j] ||
+                air_mem_is_volatile(&w->v[j]) || air_mem_has_unknown_mode(&w->v[j]))
+              continue;
+            unsigned oj = w->v[j].b;
+            if (oj < b->start || oj >= j || uses[oj] != 1 ||
+                w->v[oj].op != bop || w->v[oj].type != AIR_F32)
+              break;
+            unsigned aj = w->v[oj].a, bj = w->v[oj].b;
+            if (!air_slp_f32_is_load(w, b, aj) || uses[aj] != 1 ||
+                !air_slp_f32_is_load(w, b, bj) || uses[bj] != 1)
+              break;
+            AirSlpF32Addr dj, aaj, bbj;
+            if (!air_slp_f32_addr(w, b, w->v[j].a, 0, &dj) ||
+                !air_slp_f32_addr(w, b, w->v[aj].a, 0, &aaj) ||
+                !air_slp_f32_addr(w, b, w->v[bj].a, 0, &bbj))
+              break;
+            int64_t delta = (int64_t)got * 4;
+            if (!air_slp_f32_addr_step(&da[0], &dj, delta)) break;
+            if (air_slp_f32_addr_step(&aa0[0], &aaj, delta) &&
+                air_slp_f32_addr_step(&bb0[0], &bbj, delta)) {
+              st_id[got] = j; op_id[got] = oj; la[got] = aj; lb[got] = bj;
+              da[got] = dj; aa0[got] = aaj; bb0[got] = bbj;
+              got++;
+            } else if ((bop == AIR_FADD || bop == AIR_FMUL) &&
+                       air_slp_f32_addr_step(&aa0[0], &bbj, delta) &&
+                       air_slp_f32_addr_step(&bb0[0], &aaj, delta)) {
+              st_id[got] = j; op_id[got] = oj; la[got] = bj; lb[got] = aj;
+              da[got] = dj; aa0[got] = bbj; bb0[got] = aaj;
+              got++;
+            } else {
+              break;
+            }
+          }
+          if (got == 4) {
+            int same_a = air_slp_f32_addr_step(&da[0], &aa0[0], 0);
+            int same_b = air_slp_f32_addr_step(&da[0], &bb0[0], 0);
+            int disj_a = same_a || air_slp_aa_disj16(&fa, f, st_id[0], la[0]);
+            int disj_b = same_b || air_slp_aa_disj16(&fa, f, st_id[0], lb[0]);
+            unsigned lo = st_id[0], hi = st_id[3];
+            for (unsigned m = 0; m < 4; m++) {
+              if (la[m] < lo) lo = la[m];
+              if (lb[m] < lo) lo = lb[m];
+            }
+            if (disj_a && disj_b && hi - lo < 256) {
+              uint8_t dead[256] = {0};
+              for (unsigned m = 0; m < 4; m++) {
+                dead[st_id[m] - lo] = 1;
+                dead[op_id[m] - lo] = 1;
+                dead[la[m] - lo] = 1;
+                dead[lb[m] - lo] = 1;
+              }
+              unsigned dst_a0 = w->v[st_id[0]].a;
+              unsigned a_a0 = w->v[la[0]].a;
+              unsigned b_a0 = w->v[lb[0]].a;
+              unsigned min_pos = dst_a0;
+              if (a_a0 > min_pos) min_pos = a_a0;
+              if (b_a0 > min_pos) min_pos = b_a0;
+              unsigned slots[4], nslots = 0;
+              for (unsigned p = min_pos + 1; p <= hi && nslots < 4; p++)
+                if (p >= lo && dead[p - lo]) slots[nslots++] = p;
+              AirAaAccess dummy_dst = {0};
+              if (nslots >= 1 &&
+                  air_slp_f32_span_safe(w, &fa, lo, hi, dead, &dummy_dst, 0)) {
+                int lane_op = bop == AIR_FADD ? AIR_LANE_FADD :
+                              bop == AIR_FSUB ? AIR_LANE_FSUB :
+                              bop == AIR_FMUL ? AIR_LANE_FMUL : AIR_LANE_FDIV;
+                int line = w->v[hi].line;
+                for (unsigned p = lo; p <= hi; p++)
+                  if (dead[p - lo])
+                    w->v[p] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+                if (rr_ok && nslots == 4) {
+                  unsigned va = slots[0], vb = slots[1], vr = slots[2];
+                  w->v[va] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_SVEC, .vec_bytes = 16, .a = a_a0, .line = line};
+                  w->v[vb] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_SVEC, .vec_bytes = 16, .a = b_a0, .line = line};
+                  w->v[vr] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC, .vec_bytes = 16,
+                                        .a = va, .b = vb, .aux = lane_op, .imm = 4, .line = line};
+                  w->v[slots[3]] = (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC, .vec_bytes = 16,
+                                              .a = dst_a0, .b = vr, .line = line};
+                } else {
+                  w->v[slots[0]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64,
+                                              .a = dst_a0, .b = a_a0, .c = b_a0,
+                                              .aux = lane_op, .imm = 4, .line = line};
+                }
+                packs++;
+                air_slp_f32_block_uses(w, b, uses);
+                continue;
+              }
             }
           }
         }
