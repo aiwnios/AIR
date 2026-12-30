@@ -76,6 +76,60 @@ passes. Independent GCC-oracle matrix: all 44 runs passed (11 workloads from
 all 20 project/tier pairs; the interpreter gains are not independent-project
 speedups.
 
+### Whole-interpreter runtime and compiler cost
+
+Five independently shuffled pairs on the 201-TU executable (not a ceval-only
+substitution), same workloads/oracles and PMU as above. Paired median
+**runtime** percent change (cycles / retired instructions):
+
+| Workload | A/A | R | RS |
+|---|---:|---:|---:|
+| Richards | +0.65 / 0.00 | −2.75 / −7.33 | −3.92 / −8.21 |
+| DeltaBlue | −0.32 / −0.02 | −6.77 / −8.85 | −6.58 / −10.14 |
+| n-body | +0.23 / 0.00 | −9.34 / −8.59 | −8.55 / −8.59 |
+
+R won all five pairs on each workload. Richards has the largest noise:
+its A/A cycle range is −5.67% to +1.88%, and the eval-only comparison above
+did not show a reliable win. CPython's 21-module correctness subset returned
+the same outcomes in all three independently linked whole builds as well.
+
+The initial R path spent 31.12% of **the compiler's** sampled time in the two
+machine-code bodies for physical recoloring (23.68% + 7.44%; flat profile,
+not a call graph). Of 363,623 linked ranges on the evaluator, 350,232 belong
+to just 120 objects with at least 64 ranges. Pair refinement did 1,920,274
+physical-tree inserts/removes and swap refinement did 3,729,494. Each rejected
+large trial could unlink/relink thousands of ranges.
+
+An exact read-only trial leaves the current placement in its tree, tests
+interval interference against either a specific endpoint or everything *except*
+that endpoint, and changes tree membership only when an exchange wins. The
+corresponding counts drop to 10,764 and 5,192 operations (−99.72% over both
+refinements). This is not a reduction of 99.72% in elapsed time. The 64-segment
+trigger applies only once a bank passes 262,144 entries. The alternative
+standalone physical index described below also keeps the original placement.
+
+**Compiler, real ceval translation unit.** Identical GCC Release host flags
+(no mimalloc), pinned CPU 6, seven randomized rounds; median child user+system
+CPU, wall, peak RSS (MiB), instructions retired in compilation, and output
+equivalence:
+
+| Compiler configuration | CPU s | Wall s | Peak MiB | Instructions | ceval.o |
+|---|---:|---:|---:|---:|---|
+| A: stock fallback | 0.566 | 0.570 | 90.0 | 1.214 B | original |
+| R: resource-shape baseline | 1.350 | 1.358 | 130.7 | 3.735 B | optimized |
+| R: identical binary rerun | 1.351 | 1.354 | 129.3 | 3.735 B | identical to R |
+| R + read-only trials | 0.965 | 0.968 | 131.2 | 2.889 B | identical to R |
+| R + physical bins only (prototype) | 1.083 | 1.086 | 131.0 | 3.392 B | identical to R |
+
+Read-only trials recover around 29% of the R compiler CPU, but the optimized
+ceval translation unit still costs 71.3% more CPU than A. Peak memory is not
+meaningfully reduced. All seven optimized artifacts in every arm have SHA256
+`4907af1db0ef005426c75818d154e19e1639d31ae4cbcb5a46cf258aa1475d8f`.
+Strict 56-TU/stage native self-host completed for the initial R implementation;
+all 59 stage2/3 digests were identical. The read-only helper has a separate
+native allocator regression for half-open endpoints, multiple lifetimes per
+owner, holes, moves, removals and exhausted probe budget.
+
 ## Why not split every large SSA graph?
 
 Three different operations can be called “splitting.” Adding CFG blocks doesn't
@@ -94,7 +148,10 @@ each phi, and require a verified parallel-transfer program or agreed
 canonical home on every crossing edge. Don't put moves before a multi-target
 jump if targets need different programs. At unsplittable indirect edges,
 either agree on a common location or keep the connected region global.
-Count dynamic boundary traffic and hot-vs-cold spill costs, not just fewer
+In this actual graph, 260 blocks have more than 32 successors (maximum 235).
+Naively partitioning every 64 layout blocks would cross 60,604 of 65,169
+edges; even 256-block regions cut 88.34%. Those are static CFG edges, not
+observed runtime transfers. Count dynamic boundary traffic and hot-vs-cold spill costs, not just fewer
 intervals in each region. The existing `x64ra_cfg` and edge verifier already
 provide global predecessor/split-site provenance: reuse those facts rather
 than rebuilding a second SSA or allocator. The global resource guard remains
