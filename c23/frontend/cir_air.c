@@ -1737,7 +1737,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
        types[0].kind==CIR_FLOAT&&types[0].bits==t.bits&&
        types[1].kind==CIR_FLOAT&&types[1].bits==t.bits&&
        types[2].kind==CIR_FLOAT&&types[2].bits==t.bits) {
-      unsigned fused=put(s,AIR_FMA,word(s,t),args[0],args[1],0,0);
+      unsigned fused=put(s,AIR_FMA,word(s,t),args[0],args[1],0,
+        i->call->contracted_expression&&s->module->fp_contract_vector&&!s->src->ms_abi?AIR_FMA_ALLOW_PACK:0);
       s->f.v[fused].c=args[2];
       return fused;
     }

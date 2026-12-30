@@ -1072,6 +1072,8 @@ int main(int argc,char **argv) {
   CirModule module={.fp_contract=o.fp_contract&&!cir_options.no_sse&&o.target==FE_TARGET_X86_64,
                     .fp_contract_risc=o.fp_contract&&(o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64),
                     .fp_contract_private_array=o.fp_contract&&o.target==FE_TARGET_X86_64,
+                    .fp_contract_vector=o.fp_contract&&cir_options.fp_no_traps&&o.target==FE_TARGET_X86_64&&
+                      active_abi.preset==AIR_ABI_SYSV&&!o.x64_default_ms_abi&&!o.assembler_i386&&!o.holyc&&!o.jit&&!cir_options.no_sse,
                     .x64_vector_base=o.x64_subfeatures,.prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.inline_branchy=(inline_branchy>0||(inline_branchy<0&&opt_tier>=3))&&opt_tier>=3&&o.target==FE_TARGET_X86_64&&!kernel&&!cir_options.async_unwind,
                     .inline_proven_callbacks=(inline_proven_callbacks>0||(inline_proven_callbacks<0&&opt_tier>=2))&&opt_tier>=2&&o.target==FE_TARGET_X86_64&&
                       active_abi.preset==AIR_ABI_SYSV&&!o.x64_default_ms_abi&&!o.assembler_i386&&!o.holyc&&!o.jit&&

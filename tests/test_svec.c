@@ -11,6 +11,7 @@
 #include "air/cpu.h"
 #include "air/block_svec.h"
 #include <math.h>
+#include <fenv.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -373,6 +374,71 @@ static int test_svec_scratch(void) {
   return ok;
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+/* Exact-mode AOT FMA must remain one rounding under register pressure.
+ * All 24 input vectors survive until after all eight fused outputs; exercise
+ * overlapping allocation homes and spills independently of the C frontend. */
+static int exact_fma_pressure(unsigned bytes,unsigned width,int full) {
+  B b;b_init(&b,2,AIR_FEATURE_FMA3|AIR_FEATURE_X64_FMA3_AOT|
+                          (bytes==32?AIR_FEATURE_AVX2:0),0);
+  b.f.is_aot=1;b.f.march_explicit=1;b.f.use_avx=1;
+  if(full){b.f.native_schedule_full=1;b.f.x64_opt_flags=AIR_X64_OPT_GLOBAL_REGALLOC|AIR_X64_OPT_NO_EGRAPH;}
+  unsigned block=bb_new(&b),dst=be(&b,AIR_ARG,AIR_U64,0,0,0,0,0),
+    src=be(&b,AIR_ARG,AIR_U64,0,0,0,0,1),v[24],r[8];
+  for(unsigned j=0;j<24;j++) {
+    unsigned off=bi(&b,(int64_t)j*bytes),a=be(&b,AIR_ADD,AIR_U64,src,off,0,0,0);
+    v[j]=be(&b,AIR_V128_LOAD,AIR_SVEC,a,0,0,0,0);b.f.v[v[j]].vec_bytes=bytes;
+  }
+  for(unsigned j=0;j<8;j++) {
+    r[j]=be(&b,AIR_V256_FMADD_RR,AIR_SVEC,v[j],v[j+8],v[j+16],AIR_LANE_FMA_EXACT,width);
+    b.f.v[r[j]].vec_bytes=bytes;
+  }
+  for(unsigned j=0;j<32;j++) {
+    unsigned off=bi(&b,(int64_t)j*bytes),a=be(&b,AIR_ADD,AIR_U64,dst,off,0,0,0);
+    unsigned st=be(&b,AIR_V128_STORE,AIR_SVEC,a,j<8?r[j]:v[j-8],0,0,0);b.f.v[st].vec_bytes=bytes;
+  }
+  unsigned zero=bi(&b,0);bb_end(&b,block,AIR_RET,zero,0);
+  AirMachineCode mc={0};AirRelocs rel={0};AirCompileError err={0};
+  int ok=air_compile_detailed(AIR_TARGET_X64_SYSV,&b.f,&mc,&rel,&err)&&!rel.count;
+  b_free(&b);free(rel.items);
+  if(!ok){fprintf(stderr,"exact packed FMA failed: %s\n",err.message?err.message:"reloc");free(mc.bytes);return 0;}
+  /* VEX map 0F38, opcode A8: VFMADD213PS/PD. A memory r/m proves the
+   * spilled-addend route was exercised; check arithmetic independently. */
+  unsigned mem=0;
+  for(size_t j=0;j+4<mc.size;j++)
+    if(mc.bytes[j]==0xc4&&(mc.bytes[j+1]&31u)==2u&&mc.bytes[j+3]==0xa8&&
+       (mc.bytes[j+4]&0xc0u)!=0xc0u)++mem;
+  size_t len=mc.size;void *rx=mmap(NULL,len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  if(rx==MAP_FAILED){free(mc.bytes);return 0;}
+  memcpy(rx,mc.bytes,len);free(mc.bytes);
+  if(mprotect(rx,len,PROT_READ|PROT_EXEC)){munmap(rx,len);return 0;}
+  typedef uint64_t (*Fn)(void *,const void *);Fn fn=(Fn)(uintptr_t)rx;
+  union {double d[24*4];float s[24*8];unsigned char raw[24*32];} in;
+  union {double d[32*4];float s[32*8];unsigned char raw[32*32];} out;
+  unsigned lanes=bytes/width;
+  int rounds[]={FE_TONEAREST,FE_DOWNWARD,FE_UPWARD,FE_TOWARDZERO};
+  int saved=fegetround();
+  for(unsigned k=0;k<4&&ok;k++) {
+    fesetround(rounds[k]);
+    for(unsigned j=0;j<8*lanes;j++) {
+      if(width==4) {in.s[j]=1+0x1p-13f;in.s[j+8*lanes]=1-0x1p-13f;in.s[j+16*lanes]=-1;}
+      else {in.d[j]=1+0x1p-27;in.d[j+8*lanes]=1-0x1p-27;in.d[j+16*lanes]=-1;}
+    }
+    feclearexcept(FE_ALL_EXCEPT);
+    (void)fn(out.raw,in.raw);
+    int flags=fetestexcept(FE_ALL_EXCEPT);feclearexcept(FE_ALL_EXCEPT);
+    for(unsigned j=0;j<8*lanes;j++) {
+      if(width==4) {float x=fmaf(in.s[j],in.s[j+8*lanes],in.s[j+16*lanes]);ok&=!memcmp(&x,&out.s[j],4);}
+      else {double x=fma(in.d[j],in.d[j+8*lanes],in.d[j+16*lanes]);ok&=!memcmp(&x,&out.d[j],8);}
+    }
+    ok&=flags==fetestexcept(FE_ALL_EXCEPT)&&!memcmp(in.raw,out.raw+8*bytes,24*bytes);
+  }
+  fesetround(saved);munmap(rx,len);
+  if(!ok||!mem)fprintf(stderr,"exact packed FMA pressure bytes=%u width=%u full=%d ok=%d mem=%u\n",bytes,width,full,ok,mem);
+  return ok&&mem;
+}
+#endif
+
 int main(void) {
   if (!test_svec_scratch()) return 36;
   enum { N = 37 }; /* non-power-of-two to exercise vector + tail */
@@ -423,6 +489,14 @@ int main(void) {
   typedef int64_t (*CmpFn)(const double *, double *, int64_t);
 
 #if defined(__x86_64__) || defined(_M_X64)
+
+  if(air_cpu_features()&AIR_CPU_FMA3) {
+    for(unsigned bytes=16;bytes<=32;bytes*=2) {
+      if(bytes==32&&!(air_cpu_features()&AIR_CPU_AVX2))continue;
+      for(unsigned width=4;width<=8;width*=2)
+        for(int full=0;full<=1;full++)if(!exact_fma_pressure(bytes,width,full))return 26;
+    }
+  }
 
   /* 2. Host SSE2 (VL=2) execution */
   {

@@ -120,7 +120,14 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     unsigned vb = air_val_vec_bytes(&f->v[i]);
     if (f->v[i].op==AIR_V128_STORE && f->v[i].b<f->nv) vb = air_val_vec_bytes(&f->v[f->v[i].b]);
     else if (f->v[i].op==AIR_VEC_CMP_MASK && f->v[i].a<f->nv) vb = air_val_vec_bytes(&f->v[f->v[i].a]);
-    if(vb == 64u) {
+    if(f->v[i].op==AIR_V256_FMADD_RR && f->v[i].aux==AIR_LANE_FMA_EXACT) {
+      if(target!=AIR_TARGET_X64_SYSV || !relocs || f->x64_no_sse ||
+         !(f->target_features&AIR_FEATURE_X64_FMA3_AOT) ||
+         !(f->target_features&AIR_FEATURE_FMA3) ||
+         (vb==32u && !(f->target_features&AIR_FEATURE_AVX2)))
+        return air_compile_fail(error,"exact vector FMA requires x64 SysV FMA3 AOT target",
+                                (unsigned)f->v[i].line);
+    } else if(vb == 64u) {
       if ((target!=AIR_TARGET_X64_SYSV && target!=AIR_TARGET_X64_WIN64) ||
           f->x64_no_sse || !(f->target_features & AIR_FEATURE_AVX512F))
         return air_compile_fail(error,"512-bit register-SSA vector op requires x86-64 AVX-512F",

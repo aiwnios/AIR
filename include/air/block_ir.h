@@ -376,7 +376,7 @@ static int air_f32_operands_valid(const AirFunction *f, const AirValue *v, int a
   int single = v->type == AIR_F32;
   if (v->op == AIR_FMA)
     return air_is_float_type(v->type) && a == v->type && b == v->type &&
-           c == v->type && !v->aux && !v->imm;
+           c == v->type && !v->aux && v->imm <= AIR_FMA_ALLOW_PACK;
   if (v->op == AIR_FCONVERT)
     return (a == AIR_F32 && v->type == AIR_F64) || (a == AIR_F64 && single);
   if ((v->op == AIR_VSET || v->op == AIR_VGET) &&
@@ -960,7 +960,8 @@ static int air_valid(const AirFunction *f) {
               air_val_vec_bytes(&f->v[v->a]) != vb ||
               air_val_vec_bytes(&f->v[v->b]) != vb ||
               air_val_vec_bytes(&f->v[v->c]) != vb ||
-              (v->aux != 0 && (v->aux != AIR_LANE_BLENDV || vb != 32u)) ||
+              (v->aux != 0 && (v->aux != AIR_LANE_BLENDV || vb != 32u) &&
+               (v->aux != AIR_LANE_FMA_EXACT || (vb != 16u && vb != 32u))) ||
               (v->imm != 4 && v->imm != 8))
             return 0;
         }

@@ -6963,6 +6963,13 @@ static inline int x64_vec_mem_rhs_mode(const AirFunction *f, const AirAllocation
            v->aux == AIR_LANE_FMUL || v->aux == AIR_LANE_FMIN ||
            v->aux == AIR_LANE_FMAX;
   }
+  /* Exact FMA213 can fold its sole-use adjacent addend load directly.
+   * Unlike the old permissive vector FMA, never substitute split rounding.
+   * The same checked base-register lifetime and segment-move guards above
+   * apply; neither multiplier may be the skipped load. */
+  if(v->op==AIR_V256_FMADD_RR&&v->aux==AIR_LANE_FMA_EXACT&&w==32&&
+     (f->target_features&AIR_FEATURE_FMA3)&&v->c==i&&v->a!=i&&v->b!=i)
+    return 1;
   if (v->op == AIR_V256_FMADD_RR && !v->aux && v->c != i &&
       (w == 64 || (f->target_features & AIR_FEATURE_FMA3)) &&
       ((v->b == i && v->a != i) || (v->a == i && v->b != i))) {
@@ -10686,6 +10693,34 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
       case AIR_V256_FMADD_RR: {
         unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
         unsigned vb=air_val_vec_bytes(v);
+        if (v->aux == AIR_LANE_FMA_EXACT) {
+          /* Always fused, even when the allocator spilled all three values.
+           * Reserved XMM14/15 hold multiplier operands; the addend is a
+           * register or the genuine spill home. The result is moved only
+           * after the fused operation, so aliasing allocated input homes is safe. */
+          if ((vb != 16u && vb != 32u) || !(f->target_features&AIR_FEATURE_FMA3)) {
+            s->failed=1;break;
+          }
+          unsigned m1=x64_read_xmm(s,f,a,L,v->a,x64_xmm_tmp0);
+          unsigned m2=x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp1);
+          int cr=-1,cs=-1,dr,ds;
+          int fold=i==vec_mem_at;
+          if(!fold)x64_selected_home(s,a,L,v->c,0,&cr,&cs);
+          x64_selected_home(s,a,L,i,1,&dr,&ds);
+          if(!fold&&cr<0&&cs<0){s->failed=1;break;}
+          unsigned acc=dr>=0&&(unsigned)dr!=m2&&dr!=cr?(unsigned)dr:x64_xmm_tmp0;
+          x64_vec_mov(s,vb,acc,m1);
+          unsigned add=fold?vec_base:cr>=0?(unsigned)cr:5u;
+          unsigned w=v->imm==8;
+          if(vb==32u)x64_vex256_map_w(s,acc,m2,add,1,2,w);
+          else x64_vex128_sib_w(s,acc,m2,add,0,1,2,w);
+          x64_put(s,0xa8,1); /* vfmadd213ps/pd */
+          if(fold)x64_mem_disp(s,acc,add,0);
+          else if(cr>=0)x64_put(s,x64_modrm(acc,add),1);
+          else x64_mem_disp(s,acc,5,x64_spill_disp(L,cs));
+          x64_store_result_vec(s,a,L,i,vb,acc);
+          break;
+        }
         if (v->aux == AIR_LANE_BLENDV) {
           if (vb != 32u) { s->failed = 1; break; }
           int b_reg, b_spill;
