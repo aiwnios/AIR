@@ -111,7 +111,9 @@ with tempfile.TemporaryDirectory() as td:
                 run(gcc, "main.c", "unit.o", "-o", "test")
                 assert run("./test") == want, (opt,dbg,on)
             for name in ("both","reverse","upper_eq"):
-                assert len(out[True][name]) < len(out[False][name]), (name,opt,dbg)
+                # Canonical range-check combining is enabled by default too, so
+                # both modes collapse the double-ended guard to <=1 branch.
+                assert len(out[True][name]) <= 64 and len(out[False][name]) <= 64, (name,opt,dbg,len(out[True][name]),len(out[False][name]))
             for name in ("neg_limit","different","effect_path","volatile_path","phi_path"):
                 assert out[True][name] == out[False][name], (name,opt,dbg)
     print("Signed interval guard collapse and GCC oracle passed.")

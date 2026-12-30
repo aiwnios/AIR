@@ -64,11 +64,16 @@ static const CirInst *pc_load(CirPopcountSlice *s,CirId id){
 
 static bool pc_head(CirPopcountSlice *s,const CirInst *branch,CirPopcountLoop *p){
   const CirInst *truth=pc_value(s,branch->a);
-  if(!truth||truth->op!=CIR_CAST||truth->type.kind!=CIR_INT||
-     truth->type.bits!=1||truth->type.size!=1||
-     truth->type.flags!=(CIR_UNSIGNED|CIR_BOOL))return false;
-  const CirInst *v=pc_value(s,truth->a);
-  if(!v)return false;
+  if(!truth)return false;
+  const CirInst *v=truth;
+  if(truth->op==CIR_CAST&&truth->type.kind==CIR_INT&&
+     truth->type.bits==1&&truth->type.size==1&&
+     truth->type.flags==(CIR_UNSIGNED|CIR_BOOL)){
+    v=pc_value(s,truth->a);
+    if(!v)return false;
+  }else if(!(truth->op==CIR_NE&&copy_int(truth,32,false))){
+    return false;
+  }
   const CirInst *load;
   if(v->op==CIR_NE&&copy_int(v,32,false)){
     CirPopcountSlice trial=*s;

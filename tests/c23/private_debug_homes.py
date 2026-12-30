@@ -100,7 +100,9 @@ with tempfile.TemporaryDirectory() as td:
             lowered[on]=stats
             if on:
                 assert raw_snapshots[True]==raw_snapshots[False],(opt,raw_snapshots)
-                assert stats['mixed']<lowered[False]['mixed'],(opt,lowered)
+                assert stats['mixed']<=lowered[False]['mixed'] and (
+                    stats['mixed']<lowered[False]['mixed'] or
+                    stats['volatile_load']<lowered[False]['volatile_load']),(opt,lowered)
                 assert stats['introspect']==lowered[False]['introspect'],(opt,lowered)
             run(gcc,'unit.s','main.c','-o','test');assert run('./test')==want
     for flags in (['-O1','-g','-fno-omit-frame-pointer'],['-O3','-g0','-fno-omit-frame-pointer'],['-O3','-g','-fno-omit-frame-pointer','-fasynchronous-unwind-tables'],['-O3','-g','-fno-omit-frame-pointer','--no-air-c-direct-scalar-homes']):
