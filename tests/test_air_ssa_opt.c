@@ -568,6 +568,55 @@ static void test_debug_line_ownership(void) {
   assert(!air_ssa_build(&f,&ssa));
 }
 
+/* Root lookup must keep the original validity/forwarding contract, including
+ * a malformed chain. A path cache may reuse topology but not alias answers. */
+static void test_root_and_path_cache(void) {
+  AirSsaVal vals[7] = {0};
+  vals[1].root = 2; vals[2].root = 3; vals[3].root = 3;
+  vals[4].root = 7; vals[5].root = 6; vals[6].root = 5;
+  AirSsa ssa = {.nvals = 6, .vals = vals};
+  assert(air_ssa_root(&ssa, 1) == 3 && vals[1].root == 3 && vals[2].root == 3);
+  assert(air_ssa_root(&ssa, 3) == 3);
+  assert(!air_ssa_root(&ssa, 0) && !air_ssa_root(&ssa, 7));
+  assert(!air_ssa_root(&ssa, 4) && vals[4].root == 7);
+  assert(!air_ssa_root(&ssa, 5) && vals[5].root == 6 && vals[6].root == 5);
+
+  enum { N = 67 };
+  uint32_t roff[N + 1], enter[N], leave[N], offsets[N + 1], stamps[N] = {0};
+  AirBlockId from[N], queue[N];
+  uint8_t reachable[N], all[N] = {0}, nonframe[N] = {0};
+  unsigned edges = 0;
+  for (unsigned b = 0; b < N; ++b) {
+    roff[b] = edges;
+    if (b) from[edges++] = b - 1;
+    enter[b] = b; leave[b] = N; reachable[b] = 1;
+    offsets[b] = b > 2;
+  }
+  roff[N] = edges; offsets[N] = 1;
+  nonframe[1] = 1;
+  AirMemStoreRec store = {.key = {.base_kind = AIR_MEM_BASE_FRAME,
+                                    .width = 8, .offset = -16}};
+  AirSsa graph = {.nb = N, .flow = {.n = N, .roff = roff, .from = from,
+                                   .reachable = reachable, .enter = enter, .leave = leave}};
+  AirMemSummary ms = {.clobber_all = all, .clobber_nonframe = nonframe,
+                      .st_off = offsets, .stores = &store, .nstores = 1,
+                      .vis_stamp = stamps, .vis_queue = queue, .epoch = UINT32_MAX};
+  AirMemKey disjoint = {.base_kind = AIR_MEM_BASE_FRAME, .width = 8, .offset = -32};
+  AirMemKey alias = store.key;
+  AirMemKey nonlocal = {.base_kind = AIR_MEM_BASE_DATA, .width = 8};
+  assert(air_mem_path_unclobbered(&graph, NULL, &ms, 0, 3, &disjoint, 0));
+  assert(!air_mem_path_unclobbered(&graph, NULL, &ms, 0, 3, &alias, 0));
+  assert(!air_mem_path_unclobbered(&graph, NULL, &ms, 0, 3, &nonlocal, 0));
+  assert(air_mem_path_unclobbered(&graph, NULL, &ms, 0, 3, &disjoint, 0));
+  /* Exactly 64 visited blocks are permitted, 65 are not, even when
+   * all intervening memory effects are disjoint from this query. */
+  assert(air_mem_path_unclobbered(&graph, NULL, &ms, 0, 65, &disjoint, 0));
+  assert(!air_mem_path_unclobbered(&graph, NULL, &ms, 0, 66, &disjoint, 0));
+  assert(!air_mem_path_unclobbered(&graph, NULL, &ms, 0, 66, &disjoint, 0));
+  assert(air_mem_path_unclobbered(&graph, NULL, &ms, 1, 3, &disjoint, 0));
+  assert(!air_mem_path_unclobbered(&graph, NULL, &ms, 1, 3, &alias, 0));
+}
+
 int main(void) {
   test_debug_line_ownership();
   test_cross_guard_gvn();
@@ -575,6 +624,7 @@ int main(void) {
   test_ssa_licm_split_preheader();
   test_dominated_load_forwarding();
   test_alias_safety();
+  test_root_and_path_cache();
   printf("test_air_ssa_opt: all tests passed\n");
   return 0;
 }
