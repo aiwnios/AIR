@@ -54,7 +54,7 @@ static inline AirSsaOptConfig air_ssa_opt_config_default(void) {
  * Phase 1: Sparse Conditional Constant Propagation (SCCP) + CFG Cleanup
  * ------------------------------------------------------------------------- */
 
-static inline int air_ssa_sccp_eval_inst(const AirSsa *ssa, const AirSsaVal *v,
+static inline int air_ssa_sccp_eval_rooted_inst(const AirSsaVal *v,
                                          const AirConstLat *lat,
                                          AirConstLat *out) {
   if (v->symbol_kind != AIR_SYMBOL_NONE) {
@@ -81,9 +81,11 @@ static inline int air_ssa_sccp_eval_inst(const AirSsa *ssa, const AirSsaVal *v,
     *out = (AirConstLat){.kind = AIR_CLAT_OVER};
     return 1;
   }
-  AirValueId a_id = air_ssa_root_const(ssa, v->a);
-  AirValueId b_id = ar >= 2 ? air_ssa_root_const(ssa, v->b) : 0;
-  AirValueId c_id = ar == 3 ? air_ssa_root_const(ssa, v->c) : 0;
+  /* SCCP's use rebuild canonicalizes every reachable operand before the
+   * analysis; forwarding links are unchanged until the commit phase. */
+  AirValueId a_id = v->a;
+  AirValueId b_id = ar >= 2 ? v->b : 0;
+  AirValueId c_id = ar == 3 ? v->c : 0;
   AirConstLat lx = a_id ? lat[a_id] : (AirConstLat){.kind = AIR_CLAT_OVER};
   AirConstLat ly = b_id ? lat[b_id] : (AirConstLat){.kind = AIR_CLAT_OVER};
   AirConstLat lz = c_id ? lat[c_id] : (AirConstLat){.kind = AIR_CLAT_OVER};
@@ -218,7 +220,7 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
         SCCP_PUSH_VAL(p);
       for (AirValueId id = bb->first_inst; id; id = ssa->vals[id].next) {
         AirConstLat next = {0};
-        air_ssa_sccp_eval_inst(ssa, &ssa->vals[id], lat, &next);
+        air_ssa_sccp_eval_rooted_inst(&ssa->vals[id], lat, &next);
         AirConstLat merged = air_clat_meet(lat[id], next);
         if (merged.kind != lat[id].kind || merged.imm != lat[id].imm ||
             merged.type != lat[id].type) {
@@ -236,7 +238,7 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
       if (bb->exit == AIR_JMP || bb->exit == AIR_NEXT) {
         if (first < end) SCCP_MARK_EDGE(first);
       } else if (bb->exit == AIR_JNZ) {
-        AirValueId cond = air_ssa_root(ssa, bb->result);
+        AirValueId cond = bb->result;
         AirConstLat cl = cond ? lat[cond] : (AirConstLat){.kind = AIR_CLAT_OVER};
         if (cl.kind == AIR_CLAT_CONST &&
             (air_int_width(cl.type) == 64u || cl.type == AIR_BOOL)) {
@@ -247,7 +249,7 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
           SCCP_MARK_EDGE(first + 1u);
         }
       } else if (bb->exit == AIR_SWITCH) {
-        AirValueId key = air_ssa_root(ssa, bb->result);
+        AirValueId key = bb->result;
         AirConstLat kl = key ? lat[key] : (AirConstLat){.kind = AIR_CLAT_OVER};
         if (kl.kind == AIR_CLAT_CONST && air_int_width(kl.type) == 64u) {
           const AirSwitch *sw = &ssa->switches[bb->target];
@@ -280,12 +282,12 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
         for (uint32_t j = 0; j < v->arg_count; j++) {
           const AirSsaPhiArg *arg = &ssa->phi_args[v->arg_first + j];
           if (arg->edge < ne && edge_exec[arg->edge]) {
-            AirValueId av = air_ssa_root(ssa, arg->val);
+            AirValueId av = arg->val;
             if (av) next = air_clat_meet(next, lat[av]);
           }
         }
       } else {
-        air_ssa_sccp_eval_inst(ssa, v, lat, &next);
+        air_ssa_sccp_eval_rooted_inst(v, lat, &next);
       }
       AirConstLat merged = air_clat_meet(lat[id], next);
       if (merged.kind != lat[id].kind || merged.imm != lat[id].imm ||
@@ -545,15 +547,14 @@ static inline int air_ssa_gvn_is_pure(const AirSsaVal *v) {
 
 /* Algebraic simplifications preserving exact type and width semantics.
  * Returns replacement AirValueId (existing value) or 0 if none. */
-static inline AirValueId air_ssa_simplify_identity(AirSsa *ssa, AirValueId id,
+static inline AirValueId air_ssa_simplify_rooted_identity(AirSsa *ssa, int ar,
                                                    AirSsaVal *v,
                                                    int *const_folded) {
   *const_folded = 0;
   if (v->symbol_kind != AIR_SYMBOL_NONE || air_int_width(v->type) != 64u)
     return 0;
-  int ar = air_arity(v->op);
   if (ar == 1) {
-    AirValueId a = air_ssa_root(ssa, v->a);
+    AirValueId a = v->a;
     const AirSsaVal *va = &ssa->vals[a];
     if ((v->op == AIR_ZEXT || v->op == AIR_SEXT) &&
         va->kind == AIR_SSA_KIND_INST && va->op == v->op &&
@@ -562,11 +563,11 @@ static inline AirValueId air_ssa_simplify_identity(AirSsa *ssa, AirValueId id,
     return 0;
   }
   if (ar == 2) {
-    AirValueId a = air_ssa_root(ssa, v->a);
-    AirValueId b = air_ssa_root(ssa, v->b);
+    AirValueId a = v->a;
+    AirValueId b = v->b;
     uint64_t ca = 0, cb = 0;
-    int has_a = air_ssa_is_const_i64(ssa, a, &ca);
-    int has_b = air_ssa_is_const_i64(ssa, b, &cb);
+    int has_a = air_ssa_is_const_i64_root(ssa, a, &ca);
+    int has_b = air_ssa_is_const_i64_root(ssa, b, &cb);
     int same_ta = ssa->vals[a].type == v->type;
     int same_tb = ssa->vals[b].type == v->type;
     switch (v->op) {
@@ -619,11 +620,10 @@ static inline AirValueId air_ssa_simplify_identity(AirSsa *ssa, AirValueId id,
       break;
     }
   } else if (ar == 3 && v->op == AIR_SELECT) {
-    AirValueId b = air_ssa_root(ssa, v->b);
-    AirValueId c = air_ssa_root(ssa, v->c);
+    AirValueId b = v->b;
+    AirValueId c = v->c;
     if (b == c && ssa->vals[b].type == v->type) return b;
   }
-  (void)id;
   return 0;
 }
 
@@ -642,10 +642,10 @@ static inline int air_ssa_gvn_allow_cross_block(const AirSsa *ssa,
   case AIR_ADD:
   case AIR_SUB: {
     uint64_t imm = 0;
-    if (air_ssa_is_const_i64(ssa, v->b, &imm) &&
+    if (air_ssa_is_const_i64_root(ssa, v->b, &imm) &&
         (int64_t)imm >= INT32_MIN && (int64_t)imm <= INT32_MAX)
       return 0;
-    if (v->op == AIR_ADD && air_ssa_is_const_i64(ssa, v->a, &imm) &&
+    if (v->op == AIR_ADD && air_ssa_is_const_i64_root(ssa, v->a, &imm) &&
         (int64_t)imm >= INT32_MIN && (int64_t)imm <= INT32_MAX)
       return 0;
     return 1;
@@ -677,11 +677,10 @@ static inline int air_ssa_gvn_key_eq(const AirSsaGvnKey *x, const AirSsaGvnKey *
 /* Value-number key for canonicalizing operands: numeric literals with identical
  * (type, imm) get the same canonical value number so `r << 5` in block A and
  * `r << 5` (with a separate AIR_IMM 5!) in block B hash to the EXACT same key! */
-static inline AirValueId air_ssa_gvn_canon_op(AirSsa *ssa, AirValueId id,
+static inline AirValueId air_ssa_gvn_canon_root_op(AirSsa *ssa, AirValueId id,
                                               AirValueId *imm_table,
                                               uint32_t imm_mask) {
-  id = air_ssa_root(ssa, id);
-  if (!id || !air_ssa_is_literal(ssa, id)) return id;
+  if (!air_ssa_is_literal_root(ssa, id)) return id;
   const AirSsaVal *v = &ssa->vals[id];
   uint32_t h = ((uint32_t)v->imm ^ (uint32_t)(v->imm >> 32)) * 2654435761u ^
                ((uint32_t)v->type * 16777619u);
@@ -769,7 +768,7 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
 
         /* 1. Try algebraic identity first. */
         int cfold = 0;
-        AirValueId simp = air_ssa_simplify_identity(ssa, id, v, &cfold);
+        AirValueId simp = air_ssa_simplify_rooted_identity(ssa, ar, v, &cfold);
         if (simp) {
           air_ssa_replace_with(ssa, id, simp);
           stats->gvn_identities++;
@@ -792,9 +791,9 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
             .op = (uint32_t)v->op,
             .type = (uint32_t)v->type,
             .aux = (uint32_t)v->aux,
-            .a = ar >= 1 ? air_ssa_gvn_canon_op(ssa, v->a, imm_tbl, hmask) : 0,
-            .b = ar >= 2 ? air_ssa_gvn_canon_op(ssa, v->b, imm_tbl, hmask) : 0,
-            .c = ar == 3 ? air_ssa_gvn_canon_op(ssa, v->c, imm_tbl, hmask) : 0,
+            .a = ar >= 1 ? air_ssa_gvn_canon_root_op(ssa, v->a, imm_tbl, hmask) : 0,
+            .b = ar >= 2 ? air_ssa_gvn_canon_root_op(ssa, v->b, imm_tbl, hmask) : 0,
+            .c = ar == 3 ? air_ssa_gvn_canon_root_op(ssa, v->c, imm_tbl, hmask) : 0,
             .vec_bytes = v->vec_bytes,
         };
         if (ar == 2 && air_op_commutes(v->op, v->aux) && key.a > key.b) {
