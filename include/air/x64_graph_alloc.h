@@ -209,6 +209,13 @@ static void x64g_block_weights(const AirFunction *f, unsigned *w) {
       diff[b->target]++;
       diff[k + 1]--;
     }
+    if (b->exit == AIR_JNZ) {
+      unsigned ft = air_jnz_false(b, k);
+      if (ft < k && ft != b->target) {
+        diff[ft]++;
+        diff[k + 1]--;
+      }
+    }
   }
   int d = 0;
   for (unsigned k = 0; k < f->nb; k++) {

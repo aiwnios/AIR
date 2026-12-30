@@ -1967,7 +1967,7 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
       lb_coerce_to_i64(&buf, tc, blk->result, f->v[blk->result].type);
       lb_printf(&buf, "  %%jc%u = icmp ne i64 %%ci%u, 0\n"
                       "  br i1 %%jc%u, label %%b%u, label %%b%u\n",
-                k, tc, k, blk->target, k + 1);
+                k, tc, k, blk->target, air_jnz_false(blk, k));
       break;
     }
     case AIR_SWITCH: {

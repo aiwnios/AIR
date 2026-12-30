@@ -240,7 +240,7 @@ static void risc_promote_frame(RiscLayout *l) {
   uint32_t max_count = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    loop |= (b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k;
+    loop |= air_block_has_backedge(b, k);
     if (f->block_counts && f->block_counts[k] > max_count)
       max_count = f->block_counts[k];
   }
@@ -685,6 +685,12 @@ static int risc_promote_vars(RiscLayout *l) {
     const AirBlock *b = &f->block[k];
     if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
       for (unsigned j = b->target; j <= k; j++) in_loop[j] = 1;
+    }
+    if (b->exit == AIR_JNZ) {
+      unsigned ft = air_jnz_false(b, k);
+      if (ft <= k && ft != b->target) {
+        for (unsigned j = ft; j <= k; j++) in_loop[j] = 1;
+      }
     }
   }
   for (unsigned k = 0; k < f->nb; k++) {
@@ -3426,8 +3432,15 @@ static void arm_emit_masked_branch(RiscLayout *l, const AirBlock *b) {
 
 enum { RV_BR_FAR = 0, RV_BR_MED = 1, RV_BR_SHORT = 2 };
 
+typedef struct {
+  unsigned site;
+  unsigned target;
+  uint8_t kind; /* RV_BR_FAR, RV_BR_MED, RV_BR_SHORT */
+} RiscBranchFixup;
+
 static int risc_emit_blocks(RiscLayout *l, int frameless, int keep_value_offsets,
-                            const uint8_t *rv_plan, const char **reason) {
+                            const uint8_t *rv_plan, RiscBranchFixup *fix,
+                            unsigned *nfix, unsigned max_fix, const char **reason) {
   const AirFunction *f = l->f;
   AirAllocation *a = l->a;
   AirOffsets *off = l->off;
@@ -3519,20 +3532,42 @@ static int risc_emit_blocks(RiscLayout *l, int frameless, int keep_value_offsets
         else
           risc_skip(s, ra, 0, skip_n);
       }
-      if (s->rv && plan == RV_BR_SHORT) break;
-      if (s->rv && plan == RV_BR_MED) {
+      if (s->rv && plan == RV_BR_SHORT) {
+        if (fix && *nfix < max_fix)
+          fix[(*nfix)++] = (RiscBranchFixup){s->len - 4u, b->target, RV_BR_SHORT};
+      } else if (s->rv && plan == RV_BR_MED) {
+        unsigned site = s->len;
         risc_word(s, rv_jal_x0(0));
-        break;
+        if (fix && *nfix < max_fix)
+          fix[(*nfix)++] = (RiscBranchFixup){site, b->target, RV_BR_MED};
+      } else {
+        unsigned site = s->len;
+        risc_relative(s, l->tmp, 1);
+        if (fix && *nfix < max_fix)
+          fix[(*nfix)++] = (RiscBranchFixup){site, b->target, RV_BR_FAR};
       }
-      risc_relative(s, l->tmp, 1);
+      unsigned false_t = air_jnz_false(b, k);
+      if (false_t != k + 1u) {
+        unsigned fsite = s->len;
+        risc_relative(s, l->tmp, 1);
+        if (fix && *nfix < max_fix)
+          fix[(*nfix)++] = (RiscBranchFixup){fsite, false_t, RV_BR_FAR};
+      }
       break;
     }
     case AIR_JMP:
       if (b->target == k + 1) break;
-      if (s->rv && rv_plan && rv_plan[k] >= RV_BR_MED)
+      if (s->rv && rv_plan && rv_plan[k] >= RV_BR_MED) {
+        unsigned site = s->len;
         risc_word(s, rv_jal_x0(0));
-      else
+        if (fix && *nfix < max_fix)
+          fix[(*nfix)++] = (RiscBranchFixup){site, b->target, RV_BR_MED};
+      } else {
+        unsigned site = s->len;
         risc_relative(s, l->tmp, 1);
+        if (fix && *nfix < max_fix)
+          fix[(*nfix)++] = (RiscBranchFixup){site, b->target, RV_BR_FAR};
+      }
       break;
     case AIR_TRAP: risc_trap(s); break;
     case AIR_EXIT_COUNT: break;
@@ -3646,7 +3681,18 @@ static int risc_generate_trial(const AirFunction *f, AirAllocation *a, AirOffset
     }
   }
 
-  if (!risc_emit_blocks(&l, frameless, keep_value_offsets, rv_plan, reason)) {
+  RiscBranchFixup fix_stack[256];
+  unsigned max_fix = f->nb * 2u, nfix = 0;
+  RiscBranchFixup *fix = f->nb <= 128u
+      ? fix_stack
+      : (RiscBranchFixup *)malloc((size_t)max_fix * sizeof *fix);
+  if (!fix) {
+    if (rv_plan != rv_plan_stack) free(rv_plan);
+    return 0;
+  }
+
+  if (!risc_emit_blocks(&l, frameless, keep_value_offsets, rv_plan, fix, &nfix, max_fix, reason)) {
+    if (fix != fix_stack) free(fix);
     if (rv_plan != rv_plan_stack) free(rv_plan);
     return 0;
   }
@@ -3659,7 +3705,8 @@ static int risc_generate_trial(const AirFunction *f, AirAllocation *a, AirOffset
       const AirBlock *b = &f->block[k];
       if (b->exit != AIR_JNZ && (b->exit != AIR_JMP || b->target == k + 1)) continue;
       unsigned block_next = k + 1 < f->nb ? off->block[k + 1] : s->len;
-      unsigned br_site = block_next - (b->exit == AIR_JNZ ? 12u : 8u);
+      unsigned extra_false = (b->exit == AIR_JNZ && air_jnz_false(b, k) != k + 1u) ? 8u : 0u;
+      unsigned br_site = block_next - extra_false - (b->exit == AIR_JNZ ? 12u : 8u);
       int64_t d_short = (int64_t)off->block[b->target] - (int64_t)br_site;
       int64_t d_med = (int64_t)off->block[b->target] -
                       (int64_t)(br_site + (b->exit == AIR_JNZ ? 4u : 0u));
@@ -3675,7 +3722,9 @@ static int risc_generate_trial(const AirFunction *f, AirAllocation *a, AirOffset
       s->len = body_start;
       off->nblob_refs = 0;
       off->nlabels = 0;
-      if (!risc_emit_blocks(&l, frameless, keep_value_offsets, rv_plan, reason)) {
+      nfix = 0;
+      if (!risc_emit_blocks(&l, frameless, keep_value_offsets, rv_plan, fix, &nfix, max_fix, reason)) {
+        if (fix != fix_stack) free(fix);
         if (rv_plan != rv_plan_stack) free(rv_plan);
         return 0;
       }
@@ -3688,38 +3737,36 @@ static int risc_generate_trial(const AirFunction *f, AirAllocation *a, AirOffset
     if (!risc_patch_relative(s->bytes + ref->site, s->rv,
                              (int64_t)off->block[ref->target] - ref->site)) ok = 0;
   }
-  for (unsigned k = 0; ok && k < f->nb; k++) {
-    const AirBlock *b = &f->block[k];
-    if (keep_value_offsets) for (unsigned i = b->start; i < b->end; i++) {
-      if (a->last[i] && f->v[i].op == AIR_LADDR) {
-        unsigned site = off->value[i];
-        if (!risc_patch_relative(s->bytes + site, s->rv, (int64_t)off->block[f->v[i].aux] - site)) {
-          ok = 0;
-          break;
+  if (keep_value_offsets) {
+    for (unsigned k = 0; ok && k < f->nb; k++) {
+      const AirBlock *b = &f->block[k];
+      for (unsigned i = b->start; i < b->end; i++) {
+        if (a->last[i] && f->v[i].op == AIR_LADDR) {
+          unsigned site = off->value[i];
+          if (!risc_patch_relative(s->bytes + site, s->rv, (int64_t)off->block[f->v[i].aux] - site)) {
+            ok = 0;
+            break;
+          }
         }
       }
     }
-    if (!ok) break;
-    if (b->exit == AIR_JMP && b->target == k + 1) continue;
-    if (b->exit == AIR_JMP || b->exit == AIR_JNZ) {
-      uint8_t plan = (s->rv && rv_plan) ? rv_plan[k] : RV_BR_FAR;
-      unsigned block_end = k + 1 < f->nb ? off->block[k + 1] : s->len;
-      if (!s->rv || plan == RV_BR_FAR) {
-        unsigned site = block_end - (s->rv ? 8u : 4u);
-        if (!risc_patch_relative(s->bytes + site, s->rv, (int64_t)off->block[b->target] - site))
-          ok = 0;
-      } else if (plan == RV_BR_MED) {
-        unsigned site = block_end - 4u;
-        int64_t delta = (int64_t)off->block[b->target] - (int64_t)site;
-        if ((delta & 1) || delta < -(1 << 20) || delta >= (1 << 20)) ok = 0;
-        else risc_write_word(s->bytes + site, rv_jal_x0(delta));
-      } else {
-        unsigned site = block_end - 4u;
-        if (!rv_patch_branch(s->bytes + site, (int64_t)off->block[b->target] - (int64_t)site))
-          ok = 0;
-      }
+  }
+  for (unsigned i = 0; ok && i < nfix; i++) {
+    unsigned site = fix[i].site;
+    unsigned target = fix[i].target;
+    if (!s->rv || fix[i].kind == RV_BR_FAR) {
+      if (!risc_patch_relative(s->bytes + site, s->rv, (int64_t)off->block[target] - (int64_t)site))
+        ok = 0;
+    } else if (fix[i].kind == RV_BR_MED) {
+      int64_t delta = (int64_t)off->block[target] - (int64_t)site;
+      if ((delta & 1) || delta < -(1 << 20) || delta >= (1 << 20)) ok = 0;
+      else risc_write_word(s->bytes + site, rv_jal_x0(delta));
+    } else {
+      if (!rv_patch_branch(s->bytes + site, (int64_t)off->block[target] - (int64_t)site))
+        ok = 0;
     }
   }
+  if (fix != fix_stack) free(fix);
   if (rv_plan != rv_plan_stack) free(rv_plan);
   if (!ok) return 0;
   /* Only switch terminators are re-emitted after all target offsets are known.

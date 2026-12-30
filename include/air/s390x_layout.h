@@ -1725,6 +1725,12 @@ static int s390x_generate_mode(const AirFunction *f, AirAllocation *a, AirS390xO
   } else {
     s390x_prologue(&l);
   }
+  struct { unsigned site, target; } fix_stack[256], *fix = fix_stack;
+  unsigned nfix = 0;
+  if (f->nb > 128) {
+    fix = malloc((size_t)f->nb * 2u * sizeof *fix);
+    if (!fix) return 0;
+  }
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     off->block[k] = s->len;
@@ -1742,7 +1748,7 @@ static int s390x_generate_mode(const AirFunction *f, AirAllocation *a, AirS390xO
       if (i == tail_idx) {
         if (!s390x_tail_call(&l, &f->v[i], frameless) || s->failed) {
           s->rejected_line = (unsigned)f->v[i].line;
-          return 0;
+          goto fail;
         }
         tail_returned = 1;
         continue;
@@ -1752,7 +1758,7 @@ static int s390x_generate_mode(const AirFunction *f, AirAllocation *a, AirS390xO
            !s390x_record_label(off, s->len, (unsigned)f->v[i].aux)) ||
           !s390x_value(&l, i, reason) || s->failed) {
         s->rejected_line = (unsigned)f->v[i].line;
-        return 0;
+        goto fail;
       }
     }
     off->end[k] = s->len;
@@ -1768,7 +1774,7 @@ static int s390x_generate_mode(const AirFunction *f, AirAllocation *a, AirS390xO
       }
       break;
     case AIR_SWITCH:
-      if (!s390x_emit_switch(&l, b, NULL)) return 0;
+      if (!s390x_emit_switch(&l, b, NULL)) goto fail;
       break;
     case AIR_JMPI:
       s390x_read(&l, b->result, l.tmp);
@@ -1796,29 +1802,45 @@ static int s390x_generate_mode(const AirFunction *f, AirAllocation *a, AirS390xO
         s390x_rre(s, 0xb902u, c, c); /* ltgr c, c */
         mask = 6u;
       }
+      fix[nfix].site = s->len;
+      fix[nfix++].target = b->target;
       s390x_brcl(s, mask, 0);
+      unsigned ft = air_jnz_false(b, k);
+      if (ft != k + 1u) {
+        fix[nfix].site = s->len;
+        fix[nfix++].target = ft;
+        s390x_brcl(s, 15u, 0);
+      }
       break;
     }
     case AIR_JMP:
+      fix[nfix].site = s->len;
+      fix[nfix++].target = b->target;
       s390x_brcl(s, 15u, 0);
       break;
     case AIR_TRAP:
       s390x_trap(s);
       break;
     default:
-      return 0;
+      goto fail;
     }
   }
-  if (s->failed) return 0;
+  if (s->failed) goto fail;
   for (unsigned i = 0; i < off->nlabels; i++) {
     const AirS390xLabelRef *ref = &off->labels[i];
     if (!s390x_patch_relative(s->bytes + ref->site,
                               (int64_t)off->block[ref->target] - ref->site))
-      return 0;
+      goto fail;
   }
-  for (unsigned k = 0; k < f->nb; k++) {
-    const AirBlock *b = &f->block[k];
-    if (keep_value_offsets) {
+  for (unsigned i = 0; i < nfix; i++) {
+    if (!s390x_patch_relative(s->bytes + fix[i].site,
+                              (int64_t)off->block[fix[i].target] - fix[i].site))
+      goto fail;
+  }
+  if (fix != fix_stack) { free(fix); fix = fix_stack; }
+  if (keep_value_offsets) {
+    for (unsigned k = 0; k < f->nb; k++) {
+      const AirBlock *b = &f->block[k];
       for (unsigned i = b->start; i < b->end; i++) {
         if (a->last[i] && f->v[i].op == AIR_LADDR) {
           unsigned site = off->value[i];
@@ -1826,11 +1848,6 @@ static int s390x_generate_mode(const AirFunction *f, AirAllocation *a, AirS390xO
             return 0;
         }
       }
-    }
-    if (b->exit == AIR_JMP || b->exit == AIR_JNZ) {
-      unsigned site = (k + 1 < f->nb ? off->block[k + 1] : s->len) - 6;
-      if (!s390x_patch_relative(s->bytes + site, (int64_t)off->block[b->target] - site))
-        return 0;
     }
   }
   if (f->nswitches) {
@@ -1846,6 +1863,9 @@ static int s390x_generate_mode(const AirFunction *f, AirAllocation *a, AirS390xO
     s->len = total;
   }
   return 1;
+fail:
+  if (fix != fix_stack) free(fix);
+  return 0;
 }
 
 static inline int s390x_generate(const AirFunction *f, AirAllocation *a, AirS390xOffsets *off,

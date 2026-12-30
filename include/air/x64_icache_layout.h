@@ -77,7 +77,8 @@ static inline unsigned air_x64_icache_succs(const AirFunction *f, unsigned k,
   switch (b->exit) {
   case AIR_JNZ: {
     unsigned n = 0;
-    if (k + 1 < f->nb) out[n++] = k + 1;
+    unsigned ft = air_jnz_false(b, k);
+    if (ft < f->nb) out[n++] = ft;
     if (b->target < f->nb && (n == 0 || out[0] != b->target)) out[n++] = b->target;
     return n;
   }
@@ -504,7 +505,7 @@ static inline int air_x64_icache_falls(const AirFunction *f, unsigned u,
   const AirBlock *b = &f->block[u];
   if (b->exit == AIR_JMP) return b->target == v;
   if (b->exit == AIR_NEXT) return u + 1 == v;
-  if (b->exit == AIR_JNZ) return u + 1 == v || b->target == v;
+  if (b->exit == AIR_JNZ) return air_jnz_false(b, u) == v || b->target == v;
   return 0;
 }
 
@@ -526,6 +527,10 @@ static inline void air_x64_icache_hot_targets(const AirFunction *f,
     const AirBlock *b = &f->block[k];
     if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target < f->nb)
       hot[b->target] = 1;
+    if (b->exit == AIR_JNZ) {
+      unsigned ft = air_jnz_false(b, k);
+      if (ft < f->nb && ft != k + 1) hot[ft] = 1;
+    }
     if(cfg && b->exit==AIR_SWITCH) {
       unsigned ns=cfg->off[k+1]-cfg->off[k];
       if(ns && weight[k]/(double)ns>=threshold)
@@ -725,7 +730,7 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
     for (unsigned i = 0; i < nrpo; i++) {
       unsigned k = rpo[i];
       const AirBlock *b = &f->block[k];
-      if (b->exit == AIR_JNZ && k + 1 < nb && b->target < nb) {
+      if (b->exit == AIR_JNZ && air_jnz_false(b, k) < nb && b->target < nb) {
         unsigned vi = rpo_index[b->target];
         double p = air_x64_icache_jnz_prob(f, k, vi != UINT32_MAX && vi <= i);
         edges[k].weight = p < 0 ? 0 : p > 1 ? 1 : p;
@@ -740,9 +745,10 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
         double wk = weight[k];
         if (wk <= 0) continue;
         const AirBlock *b = &f->block[k];
-        if (b->exit == AIR_JNZ && k + 1 < nb && b->target < nb) {
+        if (b->exit == AIR_JNZ && air_jnz_false(b, k) < nb && b->target < nb) {
+          unsigned ft = air_jnz_false(b, k);
           double p = edges[k].weight;
-          next[k + 1] += wk * (1.0 - p);
+          next[ft] += wk * (1.0 - p);
           next[b->target] += wk * p;
         } else {
           unsigned tmp[2],ns;
@@ -877,25 +883,26 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
   unsigned nedges = 0;
   for (unsigned k = 0; k < nb; k++) {
     const AirBlock *b = &f->block[k];
-    if (b->exit == AIR_JNZ && k + 1 < nb && b->target < nb) {
+    if (b->exit == AIR_JNZ && air_jnz_false(b, k) < nb && b->target < nb) {
+      unsigned ft = air_jnz_false(b, k);
       double p;
       if (have_counts && f->branch_prob)
         p = (double)f->branch_prob[k] / 65536.0;
       else if (have_counts) {
-        double sum = weight[k + 1] + weight[b->target];
+        double sum = weight[ft] + weight[b->target];
         p = sum > 0 ? weight[b->target] / sum : 0.5;
       } else {
         unsigned vi = rpo_index[b->target];
         p = air_x64_icache_jnz_prob(f, k, vi != UINT32_MAX && vi <= rpo_index[k]);
       }
       double fall = weight[k] * (1.0 - p), taken = weight[k] * p;
-      if (b->target == k + 1) {
+      if (b->target == ft) {
         /* Both JNZ edges reach the same block: one full-weight edge. */
         if (weight[k] > 0)
-          edges[nedges++] = (AirX64IcacheEdge){k, k + 1, weight[k]};
+          edges[nedges++] = (AirX64IcacheEdge){k, ft, weight[k]};
       } else {
-        if (weight[k + 1] > 0)
-          edges[nedges++] = (AirX64IcacheEdge){k, k + 1, fall};
+        if (weight[ft] > 0)
+          edges[nedges++] = (AirX64IcacheEdge){k, ft, fall};
         if (weight[b->target] > 0)
           edges[nedges++] = (AirX64IcacheEdge){k, b->target, taken};
       }

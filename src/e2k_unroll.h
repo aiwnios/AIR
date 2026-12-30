@@ -163,10 +163,9 @@ static int e2k_loop_incoming(const AirFunction *f, E2kLoop *l) {
       l->pre = k;
       l->old_entry = b->target;
     }
-    if ((b->exit == AIR_NEXT || b->exit == AIR_JNZ) && e2k_in_loop(l, k+1)) {
-      /* Retargeting a conditional fallthrough would change dense block
-       * numbering; do not rewrite it or manufacture new source labels. */
-      if (b->exit != AIR_NEXT || l->pre != UINT_MAX) return 0;
+    if (b->exit == AIR_JNZ && e2k_in_loop(l, air_jnz_false(b, k))) return 0;
+    if (b->exit == AIR_NEXT && e2k_in_loop(l, k+1)) {
+      if (l->pre != UINT_MAX) return 0;
       l->pre = k;
       l->old_entry = k+1;
     }
@@ -290,7 +289,7 @@ static int e2k_find_loop(const AirFunction *f, E2kLoop *l, unsigned factor, int 
                f->frame_size || f->neg_span || f->extra_frame)) return 0;
   for (unsigned k = 0; k+1 < f->nb; ++k) {
     const AirBlock *b = f->block+k;
-    if (b->exit != AIR_JNZ) continue;
+    if (b->exit != AIR_JNZ || air_jnz_false(b, k) != k + 1u) continue;
     if (lean && (b->target != k || b->end-b->start > 32)) continue;
     *l = (E2kLoop){.body=b->target, .test=k};
     if (e2k_loop_match(f, l, factor, 1

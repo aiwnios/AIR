@@ -83,7 +83,7 @@ static inline unsigned air_x64_bucket_term(const AirFunction *f,
     return *fall==next?0:5;
   }
   if(b->exit==AIR_JNZ) {
-    *fall=u+1;*taken=b->target;
+    *fall=air_jnz_false(b,u);*taken=b->target;
     if(*taken!=*fall&&next==*taken&&n[*taken].weight>n[*fall].weight) {
       unsigned t=*fall;*fall=*taken;*taken=t;
     }
@@ -153,7 +153,7 @@ static inline int air_x64_bucket_weights(const AirFunction *f,AirX64BucketNode *
     const AirBlock *b=&f->block[u];
     if(b->exit==AIR_JNZ) {
       if(sum&&!f->branch_prob) {
-        double t=f->block_counts[b->target],a=f->block_counts[u+1]+t;
+        double t=f->block_counts[b->target],a=f->block_counts[air_jnz_false(b,u)]+t;
         n[u].prob=a>0?t/a:.5;
       } else n[u].prob=air_x64_icache_jnz_prob(f,u,rank[b->target]<=rank[u]);
       if(!(n[u].prob>=0&&n[u].prob<=1))return 0;
@@ -186,9 +186,9 @@ static inline int air_x64_bucket_plan_build(const AirFunction *f,AirX64IcachePla
     const AirBlock *b=&f->block[k];
     if((b->exit!=AIR_NEXT&&b->exit!=AIR_JNZ&&b->exit!=AIR_JMP&&
         b->exit!=AIR_RET&&b->exit!=AIR_TRAP)||
-       ((b->exit==AIR_NEXT||b->exit==AIR_JNZ)&&k+1>=nb)||
-       ((b->exit==AIR_JNZ||b->exit==AIR_JMP)&&b->target>=nb)||
-       (b->exit==AIR_JNZ&&b->target==k+1))return 0;
+       (b->exit==AIR_NEXT&&k+1>=nb)||
+       (b->exit==AIR_JNZ&&(air_jnz_false(b,k)>=nb||b->target==air_jnz_false(b,k)))||
+       ((b->exit==AIR_JNZ||b->exit==AIR_JMP)&&b->target>=nb))return 0;
   }
   /* Opaque label address uses are left to the existing complete planner. */
   for(unsigned i=0;i<f->nv;i++)if(f->v[i].op==AIR_LADDR)return 0;

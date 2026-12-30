@@ -333,7 +333,9 @@ AirScalarBundle *air_scalar_bundle_create(const AirScalarBundleFn *functions,
       df->block[k] = (AirBlock){
         .start = b->start, .end = b->end, .exit = b->exit,
         .result = air_exit_has_value(b->exit) ? b->result : 0,
-        .target = (b->exit == AIR_JMP || b->exit == AIR_JNZ) ? b->target : 0
+        .target = (b->exit == AIR_JMP || b->exit == AIR_JNZ) ? b->target : 0,
+        .target_false = (b->exit == AIR_JNZ && (b->flags & AIR_BLOCK_EXPLICIT_FALSE)) ? b->target_false : 0,
+        .flags = (b->exit == AIR_JNZ) ? b->flags : 0
       };
       unsigned local = b->end - b->start;
       if (local > max_local) max_local = local;
@@ -532,7 +534,7 @@ AirInterpretStatus air_scalar_bundle_run(const AirScalarBundle *bundle,
       status = AIR_INTERPRET_TRAP;
       goto done;
     case AIR_JNZ:
-      fr->block_idx = fr->scratch[b->result - b->start] ? b->target : fr->block_idx + 1;
+      fr->block_idx = fr->scratch[b->result - b->start] ? b->target : air_jnz_false(b, fr->block_idx);
       fr->next_val = f->block[fr->block_idx].start;
       break;
     case AIR_JMP:
