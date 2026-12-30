@@ -12,6 +12,7 @@
 #include "air/x64_phase.h"
 #include "air/x64_ra_ssa.h"
 #include "air/block_ssa.h"
+#include "air/block_ssa_opt.h"
 #include "air/block_licm.h"
 #include "air/block_loop_unswitch.h"
 #include "air/block_iv_sr.h"
@@ -458,8 +459,9 @@ static int x64_trial_schedule(AirFunction *f,AirAllocation *a,const AirSchedTarg
   }
 done:free(save);free(pressure);return ok;
 }
-static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
-                          AirCompileError *error, AirCrossRequest *cross, int simd) {
+static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
+                          AirCompileError *error, AirCrossRequest *cross, int simd,
+                          const AirSsaOptStats *canon_stats) {
   if (!x64_validate_fn(f, error)) return 0;
 #if AIR_EXPERIMENTAL_DEMAND_BITS
   /* Resolve once; no getenv on every function. Off liveness dispatches to
@@ -474,21 +476,30 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   int db_mode=__atomic_load_n(&air_db_policy,__ATOMIC_RELAXED);
 #endif
   if (simd && (!air_flow_safe(f) || !air_cross_vectors(f))) return 0;
-  (void)air_rewrite_loop_idioms(f);
+  if (!canon_stats) (void)air_rewrite_loop_idioms(f);
   AirAllocation a = {0};
   AirPassState ps;
   air_pass_state_init(&ps, f);
   AirTarget sched_target = AIR_X64_WIN64 ? AIR_TARGET_X64_WIN64 : AIR_TARGET_X64_SYSV;
   AirSchedMode sched_mode = air_native_sched_mode(f, sched_target);
   int ok = air_optimize(f, &a);
-  if (f->x64_opt_stats) *f->x64_opt_stats = (AirX64OptStats){0};
+  if (f->x64_opt_stats) {
+    *f->x64_opt_stats = (AirX64OptStats){0};
+    if (canon_stats) {
+      f->x64_opt_stats->ssa_folds =
+          canon_stats->sccp_consts + canon_stats->sccp_phis +
+          canon_stats->gvn_reused + canon_stats->gvn_identities +
+          canon_stats->mem_loads_fwd;
+      f->x64_opt_stats->licm_hoists = canon_stats->licm_hoists;
+    }
+  }
   if (ok && (!cross || (!simd && (f->nb <= AIR_CFG_MAX_BLOCKS || air_flow_sparse_dispatch(f)))) &&
       (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA)) {
     AirSsaStats ssa = cross ? air_global_ssa_wide_ps(f,&a,0,0,1,&ps) : air_global_ssa_policy(f, &a, 0);
     if (f->x64_opt_stats) {
-      f->x64_opt_stats->ssa_slots = ssa.slots;
-      f->x64_opt_stats->ssa_folds = ssa.folds;
-      f->x64_opt_stats->ssa_dead = ssa.dead;
+      f->x64_opt_stats->ssa_slots += ssa.slots;
+      f->x64_opt_stats->ssa_folds += ssa.folds;
+      f->x64_opt_stats->ssa_dead += ssa.dead;
     }
     if (ssa.folds || ssa.dead) {
       unsigned nb_pre = f->nb;
@@ -515,7 +526,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     /* One bounded hoist, and no speculation of C memory (even private
        frame storage). The opt-in wide path admits calls and switches. */
     unsigned hoisted = air_licm_policy_ps(f, &a, 1, 0, 0, &ps) != 0;
-    if (f->x64_opt_stats) f->x64_opt_stats->licm_hoists = hoisted;
+    if (f->x64_opt_stats) f->x64_opt_stats->licm_hoists += hoisted;
     if (hoisted) {
       unsigned nb_pre = f->nb;
       ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
@@ -536,7 +547,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
       air_pass_invalidate(&ps, f->nb != nb_pre ? AIR_MUT_CFG : (AIR_MUT_VALUES | AIR_MUT_SLOTS));
     }
-    if(f->x64_opt_stats)f->x64_opt_stats->licm_hoists=hoisted;
+    if(f->x64_opt_stats)f->x64_opt_stats->licm_hoists+=hoisted;
   }
   if (ok) {
     unsigned nb_pre = f->nb, nv_pre = f->nv;
@@ -738,6 +749,78 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
 #endif
   if (loop_copied) air_loop_opt_copy_end(&loop_copy);
   return ok;
+}
+
+static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
+                          AirCompileError *error, AirCrossRequest *cross, int simd) {
+  if (!simd && f->is_aot && x64_validate_fn(f, error)) {
+    (void)air_rewrite_loop_idioms(f);
+    AirSsaOptConfig cfg = air_ssa_opt_config_default();
+    if (f->x64_opt_flags & AIR_X64_OPT_NO_CFG_CLEANUP) {
+      cfg.enable_sccp = 0;
+      cfg.enable_licm = 0;
+    } else if (cross) {
+      cfg.enable_licm = cross->use_loop_invariants ? 1 : 0;
+      cfg.enable_licm_loads = cross->use_loop_invariants ? 1 : 0;
+    } else if (!(f->x64_opt_flags & (AIR_X64_OPT_VIRTUAL_LICM | AIR_X64_OPT_PRIVATE_SCALE_LICM))) {
+      cfg.enable_licm = 0;
+    }
+    AirFunction canon_fn = {0};
+    AirSsaOptStats cst = {0};
+    if (air_ssa_run_canonical(f, &cfg, &canon_fn, &cst)) {
+      AirCrossRequest canon_req = {0};
+      AirCrossSource *canon_srcs = NULL;
+      AirCrossRequest *use_cross = cross;
+      if (cross) {
+        canon_req = *cross;
+        if (canon_fn.nvars) {
+          canon_srcs = (AirCrossSource *)calloc(canon_fn.nvars, sizeof *canon_srcs);
+          if (canon_srcs) {
+            for (unsigned v = 0; v < canon_fn.nvars; ++v) {
+              AirType vt = canon_fn.vars[v].type;
+              if (vt == AIR_I64 || vt == AIR_U64 || vt == AIR_F64 ||
+                  vt == AIR_F32 || vt == AIR_BOOL) {
+                canon_srcs[v] = (AirCrossSource){
+                    .cir = v + 1u, .type = vt, .local = 1,
+                    .bits = (vt == AIR_BOOL) ? 1u : 64u,
+                    .is_unsigned = (vt == AIR_U64 || vt == AIR_BOOL) ? 1u : 0u};
+              }
+            }
+            canon_req.source = canon_srcs;
+            canon_req.count = canon_fn.nvars;
+            use_cross = &canon_req;
+          } else {
+            use_cross = NULL;
+          }
+        } else {
+          canon_req.source = NULL;
+          canon_req.count = 0;
+          use_cross = &canon_req;
+        }
+      }
+      int ok = x64_entry_core(&canon_fn, out, relocs, error, use_cross, simd, &cst);
+      if (ok) {
+        f->x64_frame_base_disp = canon_fn.x64_frame_base_disp;
+        f->x64_clob_valid = canon_fn.x64_clob_valid;
+        f->x64_clob_gpr = canon_fn.x64_clob_gpr;
+        f->x64_clob_xmm = canon_fn.x64_clob_xmm;
+        if (cross && use_cross == &canon_req) {
+          const AirCrossSource *orig_src = cross->source;
+          unsigned orig_cnt = cross->count;
+          *cross = canon_req;
+          cross->source = orig_src;
+          cross->count = orig_cnt;
+          cross->reused += cst.gvn_reused;
+          cross->licm_hoists += cst.licm_hoists;
+          cross->licm_loads += cst.licm_loads;
+        }
+      }
+      free(canon_srcs);
+      air_ssa_destroy_free(&canon_fn);
+      return ok;
+    }
+  }
+  return x64_entry_core(f, out, relocs, error, cross, simd, NULL);
 }
 
 int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {

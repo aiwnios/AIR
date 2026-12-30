@@ -6,6 +6,7 @@
 #include "air/block_licm.h"
 #include "air/block_loop_unswitch.h"
 #include "air/block_iv_sr.h"
+#include "air/block_ssa_opt.h"
 #include "air/pass_state.h"
 #include "air/risc64_layout.h"
 #include "cfg_slot_branches.inc"
@@ -257,12 +258,21 @@ int air_codegen_risc_cross(AirFunction *f, AirAllocation *a, AirMachineCode *out
 }
 
 int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
+  (void)air_rewrite_loop_idioms(f);
+  AirFunction canon_fn = {0};
+  int have_canon = 0;
+  if (f->is_aot) {
+    AirSsaOptConfig cfg = air_ssa_opt_config_default();
+    if (air_ssa_run_canonical(f, &cfg, &canon_fn, NULL)) {
+      f = &canon_fn;
+      have_canon = 1;
+    }
+  }
   AirAllocation a = {0};
   AirPassState ps;
   air_pass_state_init(&ps, f);
   AirTarget sched_target = rv ? AIR_TARGET_RV64 : AIR_TARGET_AARCH64;
   AirSchedMode sched_mode = air_native_sched_mode(f, sched_target);
-  (void)air_rewrite_loop_idioms(f);
   int ok = air_optimize(f, &a);
   if (ok && f->is_aot && (f->heavy_opt || (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA)) &&
       f->nvars && !f->nasms && !f->has_setjmp) {
@@ -339,5 +349,6 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
   air_pass_state_dispose(&ps);
   if (loop_copied) air_loop_opt_copy_end(&loop_copy);
   air_release_allocation(&a);
+  if (have_canon) air_ssa_destroy_free(&canon_fn);
   return ok;
 }

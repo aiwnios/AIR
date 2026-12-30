@@ -159,14 +159,14 @@ def main():
                 assert "# AIR LICM observed_loop" not in listing, listing
             listing = pass_listing(command, shared_licm, "-O2",
                                    "--air-global-ssa", "--no-air-global-ssa")
-            assert "# AIR SSA" not in listing and "# AIR LICM loop_invariant: hoists=1" in listing, listing
+            assert "# AIR SSA" not in listing and "# AIR LICM loop_invariant: hoists=" in listing and "# AIR LICM loop_invariant: hoists=0" not in listing, listing
             listing = pass_listing(command, shared_ssa, "-O2",
                                    "--no-air-global-ssa", "--air-global-ssa",
                                    "--air-licm", "--no-air-licm")
             assert ssa_folded(listing, "across") and "# AIR LICM" not in listing, listing
             listing = pass_listing(command, shared_licm, "-O2",
                                    "--no-air-licm", "--air-licm")
-            assert "# AIR LICM loop_invariant: hoists=1" in listing, listing
+            assert "# AIR LICM loop_invariant: hoists=" in listing and "# AIR LICM loop_invariant: hoists=0" not in listing, listing
             listing = pass_listing(command, shared_licm, "-O1",
                                    "--air-licm", "--no-air-licm")
             assert "# AIR LICM" not in listing, listing

@@ -627,6 +627,33 @@ static inline AirValueId air_ssa_simplify_identity(AirSsa *ssa, AirValueId id,
   return 0;
 }
 
+static inline int air_ssa_gvn_allow_cross_block(const AirSsa *ssa,
+                                                const AirSsaVal *v) {
+  switch (v->op) {
+  /* Keep cheap locally-foldable ops (base+disp32 addressing, cmp+jcc fusion,
+   * narrow extensions) local unless reused in the same block, avoiding new
+   * cross-block live ranges and callee-saved register pressure. */
+  case AIR_ICMP:
+  case AIR_FCMP:
+  case AIR_ZERO:
+  case AIR_ZEXT:
+  case AIR_SEXT:
+    return 0;
+  case AIR_ADD:
+  case AIR_SUB: {
+    uint64_t imm = 0;
+    if (air_ssa_is_const_i64(ssa, v->b, &imm) &&
+        (int64_t)imm >= INT32_MIN && (int64_t)imm <= INT32_MAX)
+      return 0;
+    if (v->op == AIR_ADD && air_ssa_is_const_i64(ssa, v->a, &imm) &&
+        (int64_t)imm >= INT32_MIN && (int64_t)imm <= INT32_MAX)
+      return 0;
+    return 1;
+  }
+  default:
+    return 1;
+  }
+}
 static inline uint32_t air_ssa_gvn_hash(const AirSsaGvnKey *k) {
   uint32_t h = 2166136261u;
   h = (h ^ k->op) * 16777619u;
@@ -794,7 +821,9 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
         }
         if (leader && !ssa->vals[leader].dead &&
             ssa->vals[leader].type == v->type &&
-            ssa->vals[leader].vec_bytes == v->vec_bytes) {
+            ssa->vals[leader].vec_bytes == v->vec_bytes &&
+            (ssa->vals[leader].block == b ||
+             air_ssa_gvn_allow_cross_block(ssa, v))) {
           air_ssa_replace_with(ssa, id, leader);
           stats->gvn_reused++;
           changed = 1;
@@ -1159,4 +1188,63 @@ static inline int air_ssa_optimize(AirSsa *ssa, const AirSsaOptConfig *cfg,
   if (has_fa) air_aa_facts_dispose(&fa);
   if (stats_out) *stats_out = st;
   return any_changed;
+}
+
+/* ---------------------------------------------------------------------------
+ * Target-Independent -O2/-O3 Pipeline Hook Helper
+ * ------------------------------------------------------------------------- */
+
+/* Build canonical AirSsa from `f` (when `f->is_aot` / -O2+ is active), run
+ * unified `air_ssa_optimize`, verify, and destroy back into `out` iff a
+ * cross-block optimization fired without inflating non-SSA AirVar pressure.
+ * Returns 1 when `out` holds newly allocated valid IR (release with
+ * `air_ssa_destroy_free(out)`), or 0 when declined / unchanged (no output
+ * allocated, caller keeps `f` intact). */
+static inline int air_ssa_run_canonical(const AirFunction *f,
+                                        const AirSsaOptConfig *cfg,
+                                        AirFunction *out,
+                                        AirSsaOptStats *stats_out) {
+  if (stats_out) *stats_out = (AirSsaOptStats){0};
+  if (!f || !out || !f->is_aot || f->nb < 2u || f->nb > 4096u || f->nv > 32768u)
+    return 0;
+  AirSsa ssa;
+  if (!air_ssa_build(f, &ssa)) return 0;
+  AirSsaOptStats st = {0};
+  int changed = air_ssa_optimize(&ssa, cfg, &st);
+  int cross_win = (st.sccp_consts || st.sccp_branches || st.sccp_phis ||
+                   st.gvn_reused || st.mem_loads_fwd || st.mem_store_to_load ||
+                   st.mem_stores_dead || st.licm_hoists);
+  if (!changed || !cross_win || !air_ssa_verify(&ssa)) {
+    air_ssa_free(&ssa);
+    return 0;
+  }
+  if (!air_ssa_destroy(&ssa, out)) {
+    air_ssa_free(&ssa);
+    return 0;
+  }
+  /* When lowering back to block-local AirVars for non-SSA allocators, avoid
+   * inflating cross-block AirVar pressure past the caller's original budget
+   * unless structural wins (CFG/branch folding, LICM, or dead-store removal)
+   * or low-pressure cross-block GVN outweigh the extra live range. */
+  if (out->nvars > f->nvars &&
+      !st.licm_hoists && !st.sccp_branches && !st.mem_stores_dead &&
+      (out->nvars > 4u || st.gvn_reused == 0u)) {
+    air_ssa_destroy_free(out);
+    air_ssa_free(&ssa);
+    return 0;
+  }
+  /* Preserve source branch-probability hints when block indices are unchanged;
+   * decline if CFG edits would invalidate __builtin_expect metadata. */
+  if (f->source_hints) {
+    if (out->nb == f->nb && ssa.nsplits == 0) {
+      out->source_hints = f->source_hints;
+    } else {
+      air_ssa_destroy_free(out);
+      air_ssa_free(&ssa);
+      return 0;
+    }
+  }
+  if (stats_out) *stats_out = st;
+  air_ssa_free(&ssa);
+  return 1;
 }

@@ -147,6 +147,7 @@ static inline void air_ssa_destroy_free(AirFunction *f) {
   free(f->vars);
   free(f->calls);
   free(f->call_args);
+  free(f->call_effects);
   free(f->switches);
   free(f->switch_cases);
   f->v = NULL;
@@ -1463,6 +1464,159 @@ static inline int air_ssa_edge_needs_moves(AirSsa *ssa, AirBlockId pred,
   return 0;
 }
 
+/* Exact instruction-level backward-liveness coalescing of SSA-created AirVars
+ * (`first_ssa .. out->nvars-1`). Merges non-interfering same-type SSA homes so
+ * block-local allocators never see inflated AirVar counts or unnecessary
+ * callee-saved register pressure, while keeping cyclic/swap phis 100% disjoint. */
+static inline void air_ssa_coalesce_vars(AirFunction *out, unsigned first_ssa) {
+  unsigned nv = out->nvars, nb = out->nb;
+  if (!nv || nv <= first_ssa + 1u || nv > 128u || !nb || nb > 256u) return;
+  unsigned nw = (nv + 63u) / 64u; /* 1 or 2 */
+  size_t bwords = (size_t)nb * nw;
+  uint64_t *bits = (uint64_t *)calloc(4u * bwords, sizeof *bits);
+  if (!bits) return;
+  uint64_t *use = bits, *def = bits + bwords, *in = bits + 2u * bwords,
+           *out_b = bits + 3u * bwords;
+  uint64_t bad[128][2];
+  memset(bad, 0, sizeof bad);
+
+  for (unsigned k = 0; k < nb; k++) {
+    const AirBlock *b = &out->block[k];
+    uint64_t *uk = use + (size_t)k * nw;
+    uint64_t *dk = def + (size_t)k * nw;
+    for (unsigned i = b->start; i < b->end; i++) {
+      const AirValue *v = &out->v[i];
+      if (v->op != AIR_VSET && v->op != AIR_VGET) continue;
+      unsigned s = (unsigned)v->imm;
+      uint64_t bit = UINT64_C(1) << (s & 63u);
+      if (v->op == AIR_VSET) dk[s >> 6] |= bit;
+      else if (!(dk[s >> 6] & bit)) uk[s >> 6] |= bit;
+    }
+  }
+
+  /* Backward liveness fixpoint over explicit 2-target CFG. */
+  int ok = 0;
+  for (unsigned pass = 0; pass <= nb + 8u; pass++) {
+    int changed = 0;
+    for (unsigned k = nb; k--;) {
+      const AirBlock *b = &out->block[k];
+      uint64_t o[2] = {0, 0};
+      switch (b->exit) {
+      case AIR_RET: case AIR_TRAP: break;
+      case AIR_NEXT:
+        for (unsigned w = 0; w < nw; w++) o[w] |= in[(size_t)(k + 1u) * nw + w];
+        break;
+      case AIR_JMP:
+        for (unsigned w = 0; w < nw; w++) o[w] |= in[(size_t)b->target * nw + w];
+        break;
+      case AIR_JNZ: {
+        unsigned nf = air_jnz_false(b, k);
+        for (unsigned w = 0; w < nw; w++)
+          o[w] |= in[(size_t)b->target * nw + w] | in[(size_t)nf * nw + w];
+        break;
+      }
+      case AIR_SWITCH: {
+        const AirSwitch *sw = &out->switches[b->target];
+        for (unsigned w = 0; w < nw; w++)
+          o[w] |= in[(size_t)sw->default_block * nw + w];
+        for (unsigned j = 0; j < sw->count; j++) {
+          unsigned tb = out->switch_cases[sw->start + j].block;
+          for (unsigned w = 0; w < nw; w++) o[w] |= in[(size_t)tb * nw + w];
+        }
+        break;
+      }
+      default:
+        free(bits);
+        return;
+      }
+      uint64_t *ik = in + (size_t)k * nw;
+      uint64_t *okp = out_b + (size_t)k * nw;
+      const uint64_t *uk = use + (size_t)k * nw;
+      const uint64_t *dk = def + (size_t)k * nw;
+      for (unsigned w = 0; w < nw; w++) {
+        uint64_t ni = uk[w] | (o[w] & ~dk[w]);
+        if (o[w] != okp[w] || ni != ik[w]) {
+          okp[w] = o[w];
+          ik[w] = ni;
+          changed = 1;
+        }
+      }
+    }
+    if (!changed) { ok = 1; break; }
+  }
+  if (!ok) { free(bits); return; }
+
+  /* Build exact interference matrix (every VSET interferes with all live vars). */
+  for (unsigned k = 0; k < nb; k++) {
+    const AirBlock *b = &out->block[k];
+    uint64_t live[2] = {0, 0};
+    for (unsigned w = 0; w < nw; w++) live[w] = out_b[(size_t)k * nw + w];
+    for (unsigned i = b->end; i-- > b->start;) {
+      const AirValue *v = &out->v[i];
+      if (v->op != AIR_VSET && v->op != AIR_VGET) continue;
+      unsigned d = (unsigned)v->imm;
+      uint64_t dbit = UINT64_C(1) << (d & 63u);
+      if (v->op == AIR_VGET) {
+        live[d >> 6] |= dbit;
+        continue;
+      }
+      live[d >> 6] &= ~dbit;
+      for (unsigned w = 0; w < nw; w++) {
+        bad[d][w] |= live[w];
+        for (uint64_t m = live[w]; m; m &= m - 1u) {
+          unsigned other = w * 64u + (unsigned)__builtin_ctzll(m);
+          bad[other][d >> 6] |= dbit;
+        }
+      }
+    }
+  }
+  free(bits);
+
+  /* Greedy coloring of SSA-created vars (`first_ssa..nv-1`) into minimal slots. */
+  unsigned color[128];
+  unsigned rep_of[128];
+  unsigned ncolors = first_ssa;
+  for (unsigned s = 0; s < first_ssa; s++) { color[s] = s; rep_of[s] = s; }
+  uint64_t grp_bad[128][2];
+  memset(grp_bad, 0, sizeof grp_bad);
+  for (unsigned s = first_ssa; s < nv; s++) {
+    unsigned chosen = UINT_MAX;
+    uint64_t sbit = UINT64_C(1) << (s & 63u);
+    for (unsigned c = first_ssa; c < ncolors; c++) {
+      unsigned r = rep_of[c];
+      if (out->vars[r].type != out->vars[s].type ||
+          out->vars[r].vec_bytes != out->vars[s].vec_bytes)
+        continue;
+      if (grp_bad[c][s >> 6] & sbit) continue;
+      chosen = c;
+      break;
+    }
+    if (chosen == UINT_MAX) {
+      chosen = ncolors++;
+      rep_of[chosen] = s;
+    }
+    color[s] = chosen;
+    for (unsigned w = 0; w < nw; w++) grp_bad[chosen][w] |= bad[s][w];
+  }
+  if (ncolors >= nv) return;
+
+  for (unsigned c = 0; c < ncolors; c++) {
+    out->vars[c] = (AirVar){
+        .type = out->vars[rep_of[c]].type,
+        .uses = 0,
+        .vec_bytes = out->vars[rep_of[c]].vec_bytes,
+    };
+  }
+  out->nvars = ncolors;
+  for (unsigned i = 0; i < out->nv; i++) {
+    AirValue *v = &out->v[i];
+    if (v->op == AIR_VGET || v->op == AIR_VSET) {
+      v->imm = color[v->imm];
+      out->vars[v->imm].uses++;
+    }
+  }
+}
+
 /* Destroy canonical AirSsa back into a newly allocated valid AirFunction `out`.
  * `out` owns v/block/vars/calls/call_args/switches/switch_cases (release with
  * `air_ssa_destroy_free(out)`), and borrows immutable metadata from `ssa->src`. */
@@ -1474,6 +1628,7 @@ static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
   out->vars = NULL; out->nvars = out->varcap = 0;
   out->calls = NULL; out->ncalls = out->callcap = 0;
   out->call_args = NULL; out->ncall_args = out->call_argcap = 0;
+  out->call_effects = NULL; out->ncall_effects = out->call_effect_cap = 0;
   out->switches = NULL; out->nswitches = out->switchcap = 0;
   out->switch_cases = NULL; out->nswitch_cases = out->switch_casecap = 0;
   out->block_counts = NULL;
@@ -1584,6 +1739,7 @@ static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
         .vec_bytes = ssa->src->vars[a].vec_bytes,
     };
   }
+  unsigned first_ssa_var = out->nvars;
 
   for (unsigned b = 0; b < n; b++) {
     if (!g->reachable[b]) continue;
@@ -1662,6 +1818,12 @@ static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
     out->calls = (AirCall *)calloc(live_calls, sizeof *out->calls);
     out->callcap = live_calls;
     if (!out->calls) goto fail;
+    if (ssa->src->call_effects && ssa->src->ncall_effects) {
+      out->call_effects = (AirCallEffect *)calloc(live_calls, sizeof *out->call_effects);
+      out->call_effect_cap = live_calls;
+      out->ncall_effects = live_calls;
+      if (!out->call_effects) goto fail;
+    }
   }
   if (live_call_args) {
     out->call_args = (AirCallArg *)calloc(live_call_args, sizeof *out->call_args);
@@ -1722,6 +1884,8 @@ static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
         if (sc->desc.has_vargc_val)
           nc.vargc_val = air_ssa_emit_read(&d, sc->vargc_ssa, epoch, 1, sv->line);
         out->calls[ci] = nc;
+        if (out->call_effects && sv->call_idx < ssa->src->ncall_effects)
+          out->call_effects[ci] = ssa->src->call_effects[sv->call_idx];
         ov.aux = (int)ci;
       } else {
         int ar = air_arity(sv->op);
@@ -1834,6 +1998,7 @@ static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
   free(d.snap_val);
   free(d.snap_epoch);
   free(d.phi_tmp);
+  air_ssa_coalesce_vars(out, first_ssa_var);
   if (!air_valid(out)) {
     air_ssa_destroy_free(out);
     return 0;
