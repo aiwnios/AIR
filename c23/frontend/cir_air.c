@@ -59,6 +59,32 @@ static void cir_air_free_lowered_core(AirFunction *f) {
   free(f->v);free(f->block);free(f->vars);free(f->calls);free(f->call_args);
   free(f->param_f64);free(f->param_restrict);free((void *)f->param_stack);
   free(f->switches);free(f->switch_cases);
+  free(f->obj_facts);free(f->call_effects);
+}
+
+static void cir_air_add_obj_fact(AirFunction *f, AirObjFact fact) {
+  if (f->nobj_facts >= f->obj_fact_cap) {
+    unsigned ncap = f->obj_fact_cap ? f->obj_fact_cap * 2u : 8u;
+    AirObjFact *p = realloc(f->obj_facts, (size_t)ncap * sizeof *p);
+    if (!p) return;
+    f->obj_facts = p;
+    f->obj_fact_cap = ncap;
+  }
+  f->obj_facts[f->nobj_facts++] = fact;
+}
+
+static void cir_air_set_call_effect(AirFunction *f, unsigned ci, AirCallEffect eff) {
+  if (ci >= f->call_effect_cap) {
+    unsigned ncap = f->call_effect_cap ? f->call_effect_cap * 2u : 8u;
+    while (ncap <= ci) ncap *= 2u;
+    AirCallEffect *p = realloc(f->call_effects, (size_t)ncap * sizeof *p);
+    if (!p) return;
+    memset(p + f->call_effect_cap, 0, (size_t)(ncap - f->call_effect_cap) * sizeof *p);
+    f->call_effects = p;
+    f->call_effect_cap = ncap;
+  }
+  if (ci >= f->ncall_effects) f->ncall_effects = ci + 1u;
+  f->call_effects[ci] = eff;
 }
 
 
@@ -1378,6 +1404,15 @@ static unsigned lower(Fn *s,const CirInst *i) {
     unsigned addr=frame(s,i->imm,i->hi);
     if(s->values[i->id].fixed_frame||(i->imm==16&&(i->subop&CIR_LOCAL_PLAIN_RECORD)))
       s->values[i->id].fixed_frame_offset=-s->f.frame_size;
+    if(s->src->has_escape_facts&&
+       (i->subop&(CIR_LOCAL_NO_ESCAPE|CIR_LOCAL_SCALAR))==(CIR_LOCAL_NO_ESCAPE|CIR_LOCAL_SCALAR)&&
+       !(i->subop&CIR_LOCAL_ADDR_TAKEN)&&
+       !s->src->has_alloca&&!s->src->gnu_setjmp&&!s->src->variadic&&
+       i->hi<=8&&i->imm>0&&i->imm<=8&&s->f.frame_size>0){
+      cir_air_add_obj_fact(&s->f,(AirObjFact){
+        .offset=-s->f.frame_size,.size=(uint32_t)i->imm,
+        .kind=AIR_OBJ_FRAME,.flags=AIR_OBJ_NON_ESCAPED});
+    }
     return addr;
   }
   case CIR_TLS_ADDR:{
@@ -1621,8 +1656,13 @@ static unsigned lower(Fn *s,const CirInst *i) {
       }
       if(!dest&&s->f.ncalls&&cir_private_direct_call(i)&&i->sym&&s->callee_effects&&
          cir_callee_is_readonly(s->callee_effects,i->sym)){
-        s->f.calls[s->f.ncalls-1].mem_read_only=1;
-        s->f.calls[s->f.ncalls-1].frame_read_only=1;
+        unsigned ci=s->f.ncalls-1;
+        s->f.calls[ci].mem_read_only=1;
+        s->f.calls[ci].frame_read_only=1;
+        uint32_t eff_flags=AIR_CALL_EFF_PURE|AIR_CALL_EFF_READONLY|AIR_CALL_EFF_NO_FRAME_WRITE;
+        if(cir_callee_is_nocapture(s->callee_effects,i->sym))
+          eff_flags|=AIR_CALL_EFF_NOCAPTURE;
+        cir_air_set_call_effect(&s->f,ci,(AirCallEffect){.flags=eff_flags});
       }
       if(s->values[i->id].align_call_result){
         unsigned aligned=frame(s,t.size,t.align);
@@ -2152,7 +2192,11 @@ static void prepare(Fn *s) {
       if(byref(t)){if(!mem)mem=fe_alloc(cap*sizeof *mem);mem[f->argc]=memory_arg(s,t);}
       /* A restrict-qualified pointer parameter is one GP word; record the
          source permission on its AIR_ARG slot. It is not a proof. */
-      f->param_restrict[f->argc]=c->param_restrict?c->param_restrict[p]:0;
+      uint8_t is_r=c->param_restrict?c->param_restrict[p]:0;
+      f->param_restrict[f->argc]=is_r;
+      if(is_r)
+        cir_air_add_obj_fact(f,(AirObjFact){
+          .offset=0,.size=f->argc,.kind=AIR_OBJ_PARAM,.flags=AIR_OBJ_NOALIAS});
       f->param_f64[f->argc++]=fp(t);
     }
   }
@@ -5102,7 +5146,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       AirFunction *wf=&wasm_fns[u].f;
       free(wf->v);free(wf->block);free(wf->vars);free(wf->calls);free(wf->call_args);
       free(wf->param_f64);free(wf->param_restrict);free((void *)wf->param_stack);free(wf->switches);
-      free(wf->switch_cases);free(wf->asms);
+      free(wf->switch_cases);free(wf->asms);free(wf->obj_facts);free(wf->call_effects);
     }
     for(unsigned t=0;t<ntypes;t++)free((void *)types[t].params);
     free(types);
@@ -5491,7 +5535,7 @@ static AirFunction lower_airbc_function(const CirModule *m,const CirFn *f,Names 
 }
 static void free_airbc_function(AirFunction *f){
   free(f->v);free(f->block);free(f->vars);free(f->param_f64);free(f->param_restrict);
-  free(f->calls);free(f->call_args);
+  free(f->calls);free(f->call_args);free(f->obj_facts);free(f->call_effects);
 }
 static int cmp_airbc_fn(const void *a,const void *b){
   return strcmp((*(const CirFn *const *)a)->name,(*(const CirFn *const *)b)->name);

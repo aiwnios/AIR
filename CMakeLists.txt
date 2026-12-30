@@ -219,6 +219,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_narrow_ssa_licm COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/narrow_ssa_licm.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_narrow_ssa_licm PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_pass_state_provenance COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/pass_state_provenance.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_pass_state_provenance PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_cross_simd COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/cross_simd.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_cross_sums COMMAND "${Python3_EXECUTABLE}" -B

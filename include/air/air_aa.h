@@ -194,6 +194,63 @@ static inline int air_aa_call_may_write_frame(const AirCall *c) {
   return c ? !c->frame_read_only : 1;
 }
 
+/* CIR-to-AIR provenance queries (allocation-free, safe when metadata is NULL). */
+static inline const AirCallEffect *air_aa_call_effect(const AirFunction *f,
+                                                      unsigned call_idx) {
+  if (!f || !f->call_effects || call_idx >= f->ncall_effects) return NULL;
+  return &f->call_effects[call_idx];
+}
+
+static inline int air_aa_call_is_readonly(const AirFunction *f, unsigned call_idx) {
+  if (!f || !f->calls || call_idx >= f->ncalls) return 0;
+  if (f->calls[call_idx].mem_read_only) return 1;
+  const AirCallEffect *ef = air_aa_call_effect(f, call_idx);
+  return ef && (ef->flags & (AIR_CALL_EFF_PURE | AIR_CALL_EFF_READONLY)) != 0;
+}
+
+static inline int air_aa_call_is_frame_readonly(const AirFunction *f, unsigned call_idx) {
+  if (!f || !f->calls || call_idx >= f->ncalls) return 0;
+  if (f->calls[call_idx].frame_read_only || f->calls[call_idx].mem_read_only) return 1;
+  const AirCallEffect *ef = air_aa_call_effect(f, call_idx);
+  return ef && (ef->flags & (AIR_CALL_EFF_PURE | AIR_CALL_EFF_READONLY |
+                             AIR_CALL_EFF_NO_FRAME_WRITE)) != 0;
+}
+
+static inline int air_aa_call_arg_nocapture(const AirFunction *f, unsigned call_idx,
+                                            unsigned arg_idx) {
+  const AirCallEffect *ef = air_aa_call_effect(f, call_idx);
+  if (!ef) return 0;
+  if (arg_idx < 64u && ((ef->nocapture_args >> arg_idx) & 1u)) return 1;
+  return (ef->flags & AIR_CALL_EFF_NOCAPTURE) != 0 && ef->nocapture_args == 0;
+}
+
+static inline int air_aa_param_noalias(const AirFunction *f, unsigned param_idx) {
+  if (!f || param_idx >= f->argc) return 0;
+  if (f->param_restrict && f->param_restrict[param_idx]) return 1;
+  if (f->obj_facts) {
+    for (unsigned i = 0; i < f->nobj_facts; i++) {
+      const AirObjFact *of = &f->obj_facts[i];
+      if (of->kind == AIR_OBJ_PARAM && of->size == param_idx &&
+          (of->flags & AIR_OBJ_NOALIAS))
+        return 1;
+    }
+  }
+  return 0;
+}
+
+static inline int air_aa_frame_obj_private(const AirFunction *f, AirFrameRange access) {
+  if (!f || !f->obj_facts || !access.known || f->has_setjmp || f->nasms ||
+      f->npins || f->bc_fail_fn)
+    return 0;
+  for (unsigned i = 0; i < f->nobj_facts; i++) {
+    const AirObjFact *of = &f->obj_facts[i];
+    if (of->kind == AIR_OBJ_FRAME && (of->flags & AIR_OBJ_NON_ESCAPED) && of->size &&
+        air_aa_ranges_contains((AirFrameRange){(int64_t)of->offset, of->size, 1}, access))
+      return 1;
+  }
+  return 0;
+}
+
 /* ---------------------------------------------------------------------------
  * Pointer-root alias facts
  *
@@ -346,7 +403,8 @@ static inline int air_aa_wide_addr_access(const AirAaFacts *fa,
   if (air_aa_frame_offset_ex(fa, f, addr, &off) &&
       off <= -(int64_t)width && off >= -(int64_t)f->frame_size) {
     a.frame = (AirFrameRange){off, width, 1};
-    if (fa && fa->frame_no_escape) a.frame_private = 1;
+    if ((fa && fa->frame_no_escape) || air_aa_frame_obj_private(f, a.frame))
+      a.frame_private = 1;
   }
   a.root = air_aa_facts_root(fa, addr);
   a.exact = air_aa_facts_exact(fa, addr);
@@ -556,7 +614,8 @@ static inline int air_aa_access(const AirAaFacts *fa, const AirFunction *f,
   int64_t frame_off;
   if (air_aa_frame_offset_ex(fa, f, v->a, &frame_off)) {
     a.frame = (AirFrameRange){frame_off, width, 1};
-    if (fa && fa->frame_no_escape) a.frame_private = 1;
+    if ((fa && fa->frame_no_escape) || air_aa_frame_obj_private(f, a.frame))
+      a.frame_private = 1;
   }
   a.root = air_aa_facts_root(fa, v->a);
   a.exact = air_aa_facts_exact(fa, v->a);

@@ -344,11 +344,122 @@ static void test_value_growth_and_rebind(void) {
   air_pass_state_dispose(&ps);
 }
 
+/* 5. CIR-to-AIR provenance carry-through (AirObjFact + AirCallEffect):
+ *    - AIR_OBJ_PARAM (NOALIAS + ZEXT) seeds air_ps_aa and air_ps_known.
+ *    - AIR_OBJ_FRAME (NON_ESCAPED) proves private disjointness even when
+ *      another local in the same function escapes (frame_no_escape == 0).
+ *    - AIR_CALL_EFF_NOCAPTURE + PURE/READONLY preserves restrict cleanliness
+ *      and redundant-load forwarding across calls! */
+static void test_cir_provenance_carry_through(void) {
+  /* Block 0:
+   *   0: ARG 0 (restrict ptr dst via AirObjFact, NOT param_restrict!)
+   *   1: ARG 1 (restrict ptr src via AirObjFact)
+   *   2: ARG 2 (u8 param via AIR_OBJ_ZEXT ext_bytes=1)
+   *   3: LOAD4 [v1]           (first read of *src)
+   *   4: CALL helper(v1)      (pure + readonly + nocapture)
+   *   5: STORE4 [v0] = v4     (write to *dst — disjoint from *src!)
+   *   6: LOAD4 [v1]           (second read of *src — RLE-forwardable!)
+   *   7: FRAME_ADDR -8        (non-escaped local A)
+   *   8: FRAME_ADDR -16       (escaped local B, passed to opaque call or returned)
+   *   9: LOAD4 [v7]           (access to non-escaped local A)
+   *  10: STORE4 [v0] = v8     (escapes local B's address -> frame_no_escape == 0)
+   *  11: ADD(v6, v9)
+   *  RET v11
+   */
+  AirValue v[12] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 2},
+    {.op = AIR_LOAD, .type = AIR_I64, .a = 1, .aux = 4},
+    {.op = AIR_CALL, .type = AIR_I64, .aux = 0},
+    {.op = AIR_STORE, .type = AIR_I64, .a = 0, .b = 4, .aux = 4},
+    {.op = AIR_LOAD, .type = AIR_I64, .a = 1, .aux = 4},
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8},
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-16},
+    {.op = AIR_LOAD, .type = AIR_I64, .a = 7, .aux = 4},
+    {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 8, .aux = 8},
+    {.op = AIR_ADD, .type = AIR_I64, .a = 6, .b = 9},
+  };
+  AirBlock b[1] = {{.start = 0, .end = 12, .exit = AIR_RET, .result = 11}};
+  AirCall calls[1] = {{.arg_start = 0, .nargs = 1, .is_short = 1}};
+  AirCallArg cargs[1] = {{.val = 1}};
+  uint8_t pf64[3] = {0, 0, 0};
+  AirObjFact ofacts[3] = {
+    {.offset = 0, .size = 0, .kind = AIR_OBJ_PARAM, .flags = AIR_OBJ_NOALIAS},
+    {.offset = 0, .size = 1, .kind = AIR_OBJ_PARAM, .flags = AIR_OBJ_NOALIAS},
+    {.offset = 0, .size = 2, .kind = AIR_OBJ_PARAM, .ext_bytes = 1, .flags = AIR_OBJ_ZEXT},
+  };
+  AirObjFact ofacts_with_frame[4] = {
+    ofacts[0], ofacts[1], ofacts[2],
+    {.offset = -8, .size = 8, .kind = AIR_OBJ_FRAME, .flags = AIR_OBJ_NON_ESCAPED},
+  };
+  AirCallEffect ceffs[1] = {{
+    .flags = AIR_CALL_EFF_PURE | AIR_CALL_EFF_READONLY |
+             AIR_CALL_EFF_NO_FRAME_WRITE | AIR_CALL_EFF_NOCAPTURE,
+  }};
+
+  AirFunction f;
+  air_function_init(&f);
+  f.v = v; f.nv = 12; f.vcap = 12;
+  f.block = b; f.nb = 1; f.bcap = 1;
+  f.calls = calls; f.ncalls = 1; f.callcap = 1;
+  f.call_args = cargs; f.ncall_args = 1; f.call_argcap = 1;
+  f.argc = 3; f.param_f64 = pf64;
+  f.frame_size = 16;
+  f.obj_facts = ofacts_with_frame; f.nobj_facts = 4;
+  f.call_effects = ceffs; f.ncall_effects = 1;
+
+  AirPassState ps;
+  air_pass_state_init(&ps, &f);
+
+  /* Known-bits seeded from AIR_OBJ_PARAM AIR_OBJ_ZEXT(1) on arg 2! */
+  const AirKnownState *ks = air_ps_known(&ps);
+  assert(ks != NULL);
+  assert(air_kb_is_zext(air_ps_known_of(ks, 2), 1));
+  assert((air_ps_known_flags(ks, 2) & AIR_KB_FLAG_ZEXT8) != 0);
+
+  /* AA seeded from AIR_OBJ_NOALIAS + AIR_CALL_EFF_NOCAPTURE:
+   * - Local B escaped so whole-frame frame_no_escape == 0,
+   * - Yet local A (-8, size 8) has AIR_OBJ_NON_ESCAPED so load v9 is frame_private == 1
+   *   and disjoint from store v5 (non-frame ptr)!
+   * - Arg 1 passed to nocapture call v4 remains root_clean == 1 so load v6 is disjoint
+   *   from store v5! */
+  const AirAaFacts *aa = air_ps_aa(&ps);
+  assert(aa != NULL);
+  assert(aa->frame_no_escape == 0);
+  assert(air_aa_facts_root(aa, 0) == 1 && air_aa_facts_clean(aa, 1));
+  assert(air_aa_facts_root(aa, 1) == 2 && air_aa_facts_clean(aa, 2));
+
+  AirAaAccess acc_st5, acc_ld6, acc_ld9;
+  assert(air_aa_access(aa, &f, 5, &acc_st5));
+  assert(air_aa_access(aa, &f, 6, &acc_ld6));
+  assert(air_aa_access(aa, &f, 9, &acc_ld9));
+  assert(air_aa_access_disjoint(&acc_st5, &acc_ld6));
+  assert(acc_ld9.frame_private == 1);
+  assert(air_aa_access_disjoint(&acc_st5, &acc_ld9));
+
+  /* RLE forwards load v6 from load v3 across BOTH the pure/readonly/nocapture call v4
+   * AND the disjoint restrict store v5! */
+  unsigned forwarded = 0;
+  assert(air_aa_eliminate_redundant_loads(&f, aa, &forwarded));
+  assert(forwarded == 1);
+  assert(f.v[6].op == AIR_NOP || (f.v[6].op == AIR_COPY && f.v[6].a == 3));
+  assert(f.v[11].a == 3 || (f.v[6].op == AIR_COPY && f.v[6].a == 3));
+
+  /* Cache hit reuse on repeated air_ps_aa(&ps) */
+  uint32_t h0 = ps.hits, r0 = ps.rebuilds;
+  assert(air_ps_aa(&ps) == aa);
+  assert(ps.hits == h0 + 1 && ps.rebuilds == r0);
+
+  air_pass_state_dispose(&ps);
+}
+
 int main(void) {
   test_lazy_init_and_reuse();
   test_surgical_invalidation();
   test_known_bits_propagation();
   test_value_growth_and_rebind();
-  printf("test_air_pass_state: all 4 suites passed\n");
+  test_cir_provenance_carry_through();
+  printf("test_air_pass_state: all 5 suites passed\n");
   return 0;
 }

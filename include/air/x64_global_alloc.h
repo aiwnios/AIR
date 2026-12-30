@@ -87,7 +87,7 @@ static int x64_has_in_range(const unsigned *v, unsigned n, unsigned start, unsig
 /* Weight per block: PGO counts when present, else CFG/dominance natural-loop
  * nesting depth (never lexical backward block indices). Falls back to uniform
  * weight 1 when the CFG cannot be analyzed (e.g. indirect jumps). */
-static void x64_global_block_weights(const AirFunction *f, unsigned *weight, AirPassState *ps) {
+static void x64_global_block_weights_ps(const AirFunction *f, unsigned *weight, AirPassState *ps) {
   if (f->block_counts) {
     for (unsigned k = 0; k < f->nb; k++) {
       uint32_t c = f->block_counts[k];
@@ -102,6 +102,10 @@ static void x64_global_block_weights(const AirFunction *f, unsigned *weight, Air
     weight[k] = d > 3u ? 512u : (1u << d);
   }
   free(depth);
+}
+
+static inline void x64_global_block_weights(const AirFunction *f, unsigned *weight) {
+  x64_global_block_weights_ps(f, weight, NULL);
 }
 
 /* True when the value needs no register home of its own. */
@@ -536,7 +540,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
   unsigned ncall = 0, ndiv = 0, nshift = 0, npend = 0, pend_cap = 0, nslots = 0;
   if (!bw || !piece_last || !slot_of) goto done;
   if (!x64_index_reads(f,a,L,region,&reads)) goto done;
-  x64_global_block_weights(f, bw, L->ps);
+  x64_global_block_weights_ps(f, bw, L->ps);
   /* Sparse barrier tables. A position belongs to at most one class, and
    * classic-only blocks cannot clobber a selected block's local SSA value. */
   for(unsigned pass=0;pass<2;pass++) {

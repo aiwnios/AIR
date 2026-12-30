@@ -353,11 +353,11 @@ static inline int air_cross_licm_ps(AirCross *x, const X64RegionFreq *rf, AirPas
         if (v->op == AIR_CALL) {
           loop_has_call = 1;
           const AirCall *c = aa_call_record(f, v);
-          if (!c || !c->mem_read_only) {
+          if (!c || !air_aa_call_is_readonly(f, (unsigned)v->aux)) {
             has_any_write = 1;
             writes_overflow = 1;
           }
-          if (!c || !c->frame_read_only || c->sysv_ret_abi)
+          if (!c || !air_aa_call_is_frame_readonly(f, (unsigned)v->aux) || c->sysv_ret_abi)
             frame_calls_write = 1;
         } else if (v->op == AIR_STORE && !air_mem_is_volatile(v) &&
                    !air_mem_has_unknown_mode(v)) {

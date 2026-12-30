@@ -281,6 +281,16 @@ static inline AirKnownBits air_kb_eval_step(const AirFunction *f, unsigned i,
       v->type == AIR_BOOL)
     return air_kb_bool();
   if (v->op == AIR_LOAD) return air_kb_load(v->aux);
+  if (v->op == AIR_ARG && f->obj_facts) {
+    for (unsigned k = 0; k < f->nobj_facts; k++) {
+      const AirObjFact *of = &f->obj_facts[k];
+      if (of->kind == AIR_OBJ_PARAM && of->size == (unsigned)v->imm &&
+          (of->ext_bytes == 1u || of->ext_bytes == 2u || of->ext_bytes == 4u)) {
+        if (of->flags & AIR_OBJ_ZEXT) return air_kb_zext(air_kb_unknown(), of->ext_bytes);
+        if (of->flags & AIR_OBJ_SEXT) return air_kb_sext(air_kb_unknown(), of->ext_bytes);
+      }
+    }
+  }
   if (v->op == AIR_VGET && vars && v->imm < nvars) return vars[v->imm];
   switch (v->op) {
   case AIR_COPY:

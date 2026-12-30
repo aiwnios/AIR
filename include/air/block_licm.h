@@ -496,7 +496,7 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
          * memory, so a call inside this loop disables frame-load speculation. */
         if (inside && v->op == AIR_CALL) {
           if (level >= 3 && !f->calls[v->aux].sysv_ret_abi &&
-              (f->calls[v->aux].frame_read_only || f->calls[v->aux].mem_read_only))
+              air_aa_call_is_frame_readonly(f, (unsigned)v->aux))
             read_only_calls++;
           else modified = UINT32_MAX;
         }

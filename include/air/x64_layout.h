@@ -2675,7 +2675,9 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                               X64Layout *L, X64ArgScratch *scratch, int classic,
                               const int *assigned, unsigned nassigned, X64Holes *holes) {
   air_allocation_segments_dispose(a);
+  struct AirPassState *saved_ps = L->ps;
   memset(L, 0, sizeof *L);
+  L->ps = saved_ps;
   L->addr_plans = L->addr_plans_inline;
   L->addr_plans_cap = X64_ADDR_PLAN_INLINE;
   L->holes = holes;

@@ -12,6 +12,7 @@ typedef struct CirCalleeEffects {
   size_t hcap;
   int *htab;
   uint8_t *is_ro;
+  uint8_t *is_nocapture;
   unsigned nro;
 } CirCalleeEffects;
 
@@ -25,10 +26,17 @@ static bool cir_callee_is_readonly(const CirCalleeEffects *e, const char *name) 
   return idx >= 0 && e->is_ro[idx] != 0;
 }
 
+static bool cir_callee_is_nocapture(const CirCalleeEffects *e, const char *name) {
+  if (!e || !e->nro || !e->is_nocapture || !name) return false;
+  int idx = cir_eff_lookup(e, name);
+  return idx >= 0 && e->is_nocapture[idx] != 0;
+}
+
 static void cir_callee_effects_dispose(CirCalleeEffects *e) {
   if (!e) return;
   free(e->htab);
   free(e->is_ro);
+  free(e->is_nocapture);
   *e = (CirCalleeEffects){0};
 }
 
@@ -39,12 +47,13 @@ static void cir_callee_effects_build(const CirModule *m, CirCalleeEffects *out) 
   while (hcap < m->len * 2) hcap *= 2;
   int *htab = malloc(hcap * sizeof *htab);
   uint8_t *is_ro = calloc(m->len, 1);
+  uint8_t *is_nocapture = calloc(m->len, 1);
   uint8_t *cand = calloc(m->len, 1);
   enum { EFF_MAX_CALLEES = 8 };
   int *deps = calloc(m->len * EFF_MAX_CALLEES, sizeof *deps);
   uint8_t *ndeps = calloc(m->len, 1);
-  if (!htab || !is_ro || !cand || !deps || !ndeps) {
-    free(htab); free(is_ro); free(cand); free(deps); free(ndeps);
+  if (!htab || !is_ro || !is_nocapture || !cand || !deps || !ndeps) {
+    free(htab); free(is_ro); free(is_nocapture); free(cand); free(deps); free(ndeps);
     return;
   }
   for (size_t i = 0; i < hcap; i++) htab[i] = -1;
@@ -57,6 +66,7 @@ static void cir_callee_effects_build(const CirModule *m, CirCalleeEffects *out) 
   out->hcap = hcap;
   out->htab = htab;
   out->is_ro = is_ro;
+  out->is_nocapture = is_nocapture;
 
   uint8_t *loc_ptr = NULL;
   size_t loc_cap = 0;
@@ -165,6 +175,15 @@ static void cir_callee_effects_build(const CirModule *m, CirCalleeEffects *out) 
       }
     }
     if (!changed) break;
+  }
+
+  /* Any proven readonly callee writes zero observable memory, so if it returns
+   * neither a pointer nor an aggregate it cannot capture any pointer argument. */
+  for (size_t fi = 0; fi < m->len; fi++) {
+    if (!is_ro[fi]) continue;
+    const CirFn *fn = m->fns[fi];
+    if (fn && fn->result.kind != CIR_PTR && fn->result.kind != CIR_AGG)
+      is_nocapture[fi] = 1;
   }
 
   free(cand);

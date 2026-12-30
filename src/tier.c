@@ -233,6 +233,8 @@ void air_function_free(AirFunction *f) {
   free(f->param_f64);
   free(f->param_restrict);
   free((void *)f->param_stack);
+  free(f->obj_facts);
+  free(f->call_effects);
   memset(f, 0, sizeof *f);
 }
 
@@ -252,6 +254,8 @@ int air_function_clone(const AirFunction *src, AirFunction *dst) {
   dst->param_f64 = NULL; dst->param_cap = 0;
   dst->param_restrict = NULL;
   dst->param_stack = NULL;
+  dst->obj_facts = NULL; dst->obj_fact_cap = 0;
+  dst->call_effects = NULL; dst->call_effect_cap = 0;
   /* Non-owning frontend callbacks, stats, and PGO pointers must not outlive
    * the initial compilation frame across deferred Tier 1 / Tier 2 compiles. */
   dst->x64_opt_stats = NULL;
@@ -378,6 +382,20 @@ int air_function_clone(const AirFunction *src, AirFunction *dst) {
       dst->param_stack = (const AirStackArg *)tier_dup_mem(src->param_stack, (size_t)src->argc * sizeof *src->param_stack);
       ok &= dst->param_stack != NULL;
     }
+  }
+  if (ok && src->nobj_facts && src->obj_facts) {
+    dst->obj_facts = (AirObjFact *)tier_dup_mem(src->obj_facts, (size_t)src->nobj_facts * sizeof *src->obj_facts);
+    dst->obj_fact_cap = src->nobj_facts;
+    ok &= dst->obj_facts != NULL;
+  } else {
+    dst->nobj_facts = 0;
+  }
+  if (ok && src->ncall_effects && src->call_effects) {
+    dst->call_effects = (AirCallEffect *)tier_dup_mem(src->call_effects, (size_t)src->ncall_effects * sizeof *src->call_effects);
+    dst->call_effect_cap = src->ncall_effects;
+    ok &= dst->call_effects != NULL;
+  } else {
+    dst->ncall_effects = 0;
   }
   if (!ok) air_function_free(dst);
   return ok;

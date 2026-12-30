@@ -686,6 +686,43 @@ typedef struct {
 typedef struct { unsigned target; int line; uint16_t taken; } AirSourceEdge;
 typedef struct { unsigned nb; const AirSourceEdge *edge; } AirSourceHints;
 
+/* CIR-to-AIR object-level provenance facts (stack objects and parameters).
+ * Populated directly by the frontend to avoid re-discovery across passes. */
+enum {
+  AIR_OBJ_FRAME = 0, /* stack frame byte interval [offset, offset + size) */
+  AIR_OBJ_PARAM = 1  /* incoming AIR_ARG slot (stored in size) */
+};
+
+enum {
+  AIR_OBJ_NOALIAS     = 1u << 0, /* restrict / disjoint object permission */
+  AIR_OBJ_NON_ESCAPED = 1u << 1, /* object address never escapes the function */
+  AIR_OBJ_READONLY    = 1u << 2, /* object is never modified through this root */
+  AIR_OBJ_ZEXT        = 1u << 3, /* guaranteed zero-extended from ext_bytes */
+  AIR_OBJ_SEXT        = 1u << 4  /* guaranteed sign-extended from ext_bytes */
+};
+
+typedef struct {
+  int32_t offset;    /* AIR_OBJ_FRAME: negative frame offset; AIR_OBJ_PARAM: 0 */
+  uint32_t size;     /* AIR_OBJ_FRAME: object byte size; AIR_OBJ_PARAM: param slot */
+  uint8_t kind;      /* AIR_OBJ_FRAME or AIR_OBJ_PARAM */
+  uint8_t ext_bytes; /* 1/2/4 when AIR_OBJ_ZEXT or AIR_OBJ_SEXT is set */
+  uint16_t flags;    /* AIR_OBJ_* bitmask */
+} AirObjFact;
+
+/* CIR-to-AIR per-call effect summary (indexed parallel to f->calls[]). */
+enum {
+  AIR_CALL_EFF_PURE           = 1u << 0, /* pure: no writes, no side effects */
+  AIR_CALL_EFF_READONLY       = 1u << 1, /* writes zero observable memory */
+  AIR_CALL_EFF_NO_FRAME_WRITE = 1u << 2, /* cannot write caller private frame */
+  AIR_CALL_EFF_NOCAPTURE      = 1u << 3  /* does not capture pointer arguments */
+};
+
+typedef struct {
+  uint32_t flags;          /* AIR_CALL_EFF_* bitmask */
+  uint64_t nocapture_args; /* bit j=1: arg j does not escape (0 + EFF_NOCAPTURE = all) */
+  uint64_t readonly_args;  /* bit j=1: arg j is not written through this call */
+} AirCallEffect;
+
 typedef struct AirFunction {
   AirValue *v;
   unsigned nv, vcap;
@@ -830,6 +867,12 @@ typedef struct AirFunction {
    * library together. Not serialized, never a hardware capability. */
   AirFeatures features;
   const AirSourceHints *source_hints; /* borrowed; stable old field offsets, rebuild consumers */
+  /* Optional CIR-to-AIR provenance metadata arrays (owned by AirFunction;
+   * NULL keeps zero-cost legacy path). */
+  AirObjFact *obj_facts;
+  unsigned nobj_facts, obj_fact_cap;
+  AirCallEffect *call_effects; /* parallel to calls[0..ncall_effects) */
+  unsigned ncall_effects, call_effect_cap;
 } AirFunction;
 
 /* Typed consumers do not infer features from ISA. A zero feature record

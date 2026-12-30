@@ -514,6 +514,8 @@ int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out
   w.param_f64 = NULL; w.param_cap = 0;
   w.param_restrict = NULL;
   w.param_stack = NULL;
+  w.obj_facts = NULL; w.obj_fact_cap = 0;
+  w.call_effects = NULL; w.call_effect_cap = 0;
 
   int ok = 1;
   if (f->nv) {
@@ -566,6 +568,20 @@ int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out
       w.param_stack = copy_array(f->param_stack, f->argc, sizeof *f->param_stack);
       ok &= w.param_stack != NULL;
     }
+  }
+  if (ok && f->nobj_facts && f->obj_facts) {
+    w.obj_facts = copy_array(f->obj_facts, f->nobj_facts, sizeof *f->obj_facts);
+    w.obj_fact_cap = f->nobj_facts;
+    ok &= w.obj_facts != NULL;
+  } else {
+    w.nobj_facts = 0;
+  }
+  if (ok && f->ncall_effects && f->call_effects) {
+    w.call_effects = copy_array(f->call_effects, f->ncall_effects, sizeof *f->call_effects);
+    w.call_effect_cap = f->ncall_effects;
+    ok &= w.call_effects != NULL;
+  } else {
+    w.ncall_effects = 0;
   }
   if (ok && f->nasms) {
     w.asms = copy_array(f->asms, f->nasms, sizeof *f->asms);

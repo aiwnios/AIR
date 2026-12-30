@@ -63,8 +63,8 @@ static inline int aa_param_home_store(const AirFunction *f, const AaHome *homes,
                                unsigned nhomes, const AirValue *v) {
   if (v->op != AIR_STORE || v->b >= f->nv) return 0;
   const AirValue *src = &f->v[v->b];
-  if (src->op != AIR_ARG || src->imm >= f->argc || !f->param_restrict ||
-      !f->param_restrict[src->imm]) return 0;
+  if (src->op != AIR_ARG || src->imm >= f->argc ||
+      !air_aa_param_noalias(f, (unsigned)src->imm)) return 0;
   int64_t off;
   return air_aa_frame_offset(f, v->a, &off) &&
          aa_home_slot(homes, nhomes, off) == src->imm + 1;
@@ -238,11 +238,11 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
        !f->bc_fail_fn)
           ? 1u
           : aa_frame_no_escape(f, out);
-  if (!f->argc || !f->param_restrict) return 1;
+  if (!f->argc || (!f->param_restrict && !f->obj_facts)) return 1;
   unsigned nv = f->nv, nr = f->argc;
   int has_restrict = 0;
   for (unsigned r = 0; r < nr; r++)
-    if (f->param_restrict[r]) { has_restrict = 1; break; }
+    if (air_aa_param_noalias(f, r)) { has_restrict = 1; break; }
   if (!has_restrict) return 1;
   AirAaFacts fa = {nv, nr, out->nvars, NULL, NULL, NULL, NULL,
                    out->var_frame_known, out->var_frame_off, out->frame_no_escape};
@@ -256,7 +256,7 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
     air_aa_facts_dispose(&fa);
     return 0;
   }
-  for (unsigned r = 0; r < nr; r++) fa.root_clean[r] = f->param_restrict[r] ? 1 : 0;
+  for (unsigned r = 0; r < nr; r++) fa.root_clean[r] = air_aa_param_noalias(f, r) ? 1 : 0;
 
   /* Locate the entry spill of each restrict AIR_ARG into a frame home.
    * Two stores to the same home or two homes for one slot make it unusable. */
@@ -271,7 +271,7 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
     const AirValue *v = &f->v[i];
     if (v->op != AIR_STORE || v->b >= f->nv) continue;
     const AirValue *src = &f->v[v->b];
-    if (src->op != AIR_ARG || src->imm >= nr || !f->param_restrict[src->imm]) continue;
+    if (src->op != AIR_ARG || src->imm >= nr || !air_aa_param_noalias(f, (unsigned)src->imm)) continue;
     int64_t off;
     if (!air_aa_frame_offset(f, v->a, &off)) continue;
     int merged = 0;
@@ -346,7 +346,7 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
       int exact = 0;
       switch (v->op) {
       case AIR_ARG:
-        if (v->imm < nr && f->param_restrict[v->imm]) {
+        if (v->imm < nr && air_aa_param_noalias(f, (unsigned)v->imm)) {
           root = (uint32_t)v->imm + 1;
           exact = 1;
         }
@@ -469,8 +469,10 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
       }
       if (!c->is_short) aa_mark_escaped(&fa, v->a);
       if (c->has_vargc_val) aa_mark_escaped(&fa, c->vargc_val);
-      for (unsigned j = 0; j < c->nargs; j++)
-        aa_mark_escaped(&fa, f->call_args[c->arg_start + j].val);
+      for (unsigned j = 0; j < c->nargs; j++) {
+        if (!air_aa_call_arg_nocapture(f, (unsigned)v->aux, j))
+          aa_mark_escaped(&fa, f->call_args[c->arg_start + j].val);
+      }
       continue;
     }
     if (v->op == AIR_STORE && aa_param_home_store(f, homes, nhomes, v)) {
@@ -1256,7 +1258,8 @@ static AirMssaResult air_mssa_query(const AirFunction *f, const AirAaFacts *fact
     if (d->is_call) {
       const AirCall *call = aa_call_record(f, &f->v[d->val_idx]);
       if (!call || aa_call_writes_home(call, lacc->frame)) return none;
-      if (call->mem_read_only || (lacc->frame_private && facts->frame_no_escape)) {
+      if (air_aa_call_is_readonly(f, (unsigned)f->v[d->val_idx].aux) ||
+          (lacc->frame_private && facts->frame_no_escape)) {
         cur_def = previous;
         continue;
       }
@@ -1772,7 +1775,7 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
         }
       } else if (v->op == AIR_CALL) {
         const AirCall *cr = aa_call_record(f, v);
-        if (!cr || !cr->mem_read_only) navail = 0;
+        if (!cr || !air_aa_call_is_readonly(f, (unsigned)v->aux)) navail = 0;
         else if (cr->sysv_ret_abi) {
           unsigned kept = 0;
           for (unsigned j = 0; j < navail; j++)
