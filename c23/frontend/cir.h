@@ -130,6 +130,12 @@ enum {
   CIR_LOCAL_PLAIN_WORD_RECORD = 1u << 6, /* Candidate for exact initialized word copies. */
 };
 
+/* Metadata flags carried on CIR_SYMBOL.subop / CIR_TLS_ADDR.subop (zero struct growth). */
+enum {
+  CIR_SYM_FUNC = 1u << 0,       /* CIR_SYMBOL: non-weak ordinary SysV C function symbol */
+  CIR_TLS_LOCAL_DEF = 1u << 0,  /* CIR_TLS_ADDR: TU-local / hidden / defined non-weak TLS object */
+};
+
 typedef struct {
   SrcLoc loc;         /* 16 B */
   CirType type;       /* 16 B: result type, or stored/copied type for STORE/COPY */

@@ -446,8 +446,21 @@ static CV chome_resolved(CL *c,const Var *v,const CHome *h){
     }
     fe_error(v->loc,"use of undeclared C IR local '%s'",v->name?v->name:"<unnamed>");
   }
+  const FeAttrs *attrs=fe_var_attrs(v);
+  uint8_t sym_subop=0;
+  if(v->tls){
+    bool vis_local=attrs&&(attrs->visibility==FE_VIS_HIDDEN||attrs->visibility==FE_VIS_INTERNAL);
+    bool is_weak=attrs&&attrs->weak;
+    bool custom_sec=attrs&&attrs->section;
+    if(!is_weak&&!custom_sec&&(v->internal||v->defined||!v->external||vis_local))
+      sym_subop=CIR_TLS_LOCAL_DEF;
+  }else if(v->kind==V_FUNCTION&&v->type&&v->type->kind==TY_FN&&
+           !v->type->vararg&&!v->type->ms_abi&&!v->type->preserve_none&&
+           !(attrs&&(attrs->weak||attrs->returns_twice))){
+    sym_subop=CIR_SYM_FUNC;
+  }
   return ci(c,(CirInst){.op=v->tls?CIR_TLS_ADDR:CIR_SYMBOL,.type=cir_type(c->ptr),
-                      .sym=linkname(v),.loc=v->loc});
+                      .subop=sym_subop,.sym=linkname(v),.loc=v->loc});
 }
 static CV chome(CL *c,const Var *v){
   return chome_resolved(c,v,v->local?cfind_home(c,v):NULL);

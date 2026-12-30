@@ -1213,14 +1213,16 @@ static bool cir_inline_one(CirFn *to, size_t bidx, size_t pos,
 }
 
 /* Devirtualize indirect calls exposed by inlining (e.g. PyStackRef_CLOSE_SPECIALIZED
- * calling a destructor function-pointer argument such as _PyFloat_ExactDealloc)
- * whenever the callee pointer resolves to a same-TU function with an identical ABI. */
+ * calling a destructor function-pointer argument such as _PyFloat_ExactDealloc,
+ * or _PyFreeList_Free calling PyObject_Free) whenever the callee pointer resolves
+ * to a known non-weak ordinary SysV function symbol. */
 static bool cir_inline_devirt_fn(const CirModule *m, CirFn *f,
                                  const int *all_htab, size_t all_hcap) {
   if (!f || !f->len || !f->next_id || f->next_id > CIR_INLINE_MAX_CALLER_IDS) return false;
   size_t n = (size_t)f->next_id + 1u;
   const char **sym_of = calloc(n, sizeof *sym_of);
-  if (!sym_of) return false;
+  uint8_t *func_sym = calloc(n, 1);
+  if (!sym_of || !func_sym) { free(sym_of); free(func_sym); return false; }
 
   bool changed = false;
   for (size_t b = 0; b < f->len; b++) {
@@ -1229,38 +1231,48 @@ static bool cir_inline_devirt_fn(const CirModule *m, CirFn *f,
       CirInst *i = &bb->inst[k];
       if (i->op == CIR_SYMBOL && i->id && i->id < n && i->sym && !i->sym_imm) {
         sym_of[i->id] = i->sym;
+        func_sym[i->id] = (i->subop & CIR_SYM_FUNC) != 0;
       } else if (i->op == CIR_CAST && i->id && i->id < n &&
                  i->type.kind == CIR_PTR && i->a < n && sym_of[i->a]) {
         sym_of[i->id] = sym_of[i->a];
+        func_sym[i->id] = func_sym[i->a];
       } else if (i->op == CIR_CALL && !i->sym && i->a && i->a < n && !i->b &&
                  sym_of[i->a] &&
                  !(i->call_flags & (CIR_CALL_VARIADIC | CIR_CALL_MS_ABI |
                                     CIR_CALL_RETURNS_TWICE | CIR_CALL_PRESERVE_NONE |
                                     CIR_CALL_MUSTTAIL))) {
         int idx = cir_name_index_lookup(m, all_htab, all_hcap, sym_of[i->a]);
-        if (idx < 0) continue;
-        const CirFn *target = m->fns[idx];
-        if (!target || target->variadic || target->ms_abi || target->preserve_none)
-          continue;
-        if (!cir_type_identical(target->result, i->type)) continue;
-        if (target->nparams != cir_nargs(i)) continue;
-        const CirType *at = cir_arg_types(i);
-        bool match = true;
-        for (size_t p = 0; p < target->nparams; p++) {
-          if (!at || !cir_type_identical(target->params[p], at[p])) {
-            match = false;
-            break;
+        if (idx >= 0) {
+          const CirFn *target = m->fns[idx];
+          if (!target || target->variadic || target->ms_abi || target->preserve_none)
+            continue;
+          if (!cir_type_identical(target->result, i->type)) continue;
+          if (target->nparams != cir_nargs(i)) continue;
+          const CirType *at = cir_arg_types(i);
+          bool match = true;
+          for (size_t p = 0; p < target->nparams; p++) {
+            if (!at || !cir_type_identical(target->params[p], at[p])) {
+              match = false;
+              break;
+            }
           }
+          if (!match) continue;
+          i->sym = target->name;
+          i->a = 0;
+          if (target->internal && !target->noipa && !target->weak && !target->section)
+            i->call_flags |= CIR_CALL_PRIVATE_DIRECT;
+          changed = true;
+        } else if (func_sym[i->a]) {
+          const CirVisibility *vis = cir_symbol_visibility(m, sym_of[i->a]);
+          if (vis && vis->weak_undefined) continue;
+          i->sym = sym_of[i->a];
+          i->a = 0;
+          changed = true;
         }
-        if (!match) continue;
-        i->sym = target->name;
-        i->a = 0;
-        if (target->internal && !target->noipa && !target->weak && !target->section)
-          i->call_flags |= CIR_CALL_PRIVATE_DIRECT;
-        changed = true;
       }
     }
   }
+  free(func_sym);
   free(sym_of);
   return changed;
 }
@@ -1548,7 +1560,7 @@ static bool cir_inline_module(CirModule *m, bool *touched, bool dispatch_leaves,
               }
               /* Whole-TU growth cap (exempt tiny always_inline helpers). */
               bool exempt_tu = ci->fn->always_inline && ci->eff_insts <= 32;
-              if (!exempt_tu && tu_added_insts + ci->total_insts > CIR_INLINE_MAX_TU_GROWTH) {
+              if (!exempt_tu && tu_added_insts + ci->eff_insts > CIR_INLINE_MAX_TU_GROWTH) {
                 pos++;
                 continue;
               }
@@ -1557,27 +1569,28 @@ static bool cir_inline_module(CirModule *m, bool *touched, bool dispatch_leaves,
               bool guard = false, used_hint_budget = false;
               if (oversized) {
                 if (caller->next_id > id_limit - (CIR_INLINE_MAX_IDS + CIR_INLINE_MAX_PARAMS + 2) ||
-                    caller_insts + ci->total_insts > CIR_INLINE_DISPATCH_INSTS) {
+                    caller_insts + ci->eff_insts > CIR_INLINE_DISPATCH_INSTS) {
                   pos++;
                   continue;
                 }
                 if (callee_hinted &&
                     (ci->single_block_leaf || ci->tiny_guard_call ||
                      (ci->fn->always_inline && ci->fn->len <= 12 && ci->eff_insts <= 64))) {
-                  if (!ci->single_block_leaf &&
-                      (caller->len + ci->fn->len + 1 > CIR_INLINE_DISPATCH_BLOCKS ||
-                       caller->preserve_none || caller->has_musttail ||
-                       (inst->call_flags & (CIR_CALL_PRESERVE_NONE | CIR_CALL_MUSTTAIL)))) {
-                    pos++;
-                    continue;
+                  if (!ci->single_block_leaf) {
+                    if (caller->len + ci->fn->len + 1 > CIR_INLINE_DISPATCH_BLOCKS ||
+                        caller->preserve_none || caller->has_musttail ||
+                        (inst->call_flags & (CIR_CALL_PRESERVE_NONE | CIR_CALL_MUSTTAIL))) {
+                      pos++;
+                      continue;
+                    }
+                    if (!exempt_tu &&
+                        (nhint_sites >= CIR_INLINE_HINT_DISPATCH_SITES ||
+                         hint_growth + ci->eff_insts > CIR_INLINE_HINT_DISPATCH_GROWTH)) {
+                      pos++;
+                      continue;
+                    }
+                    used_hint_budget = true;
                   }
-                  if (!exempt_tu &&
-                      (nhint_sites >= CIR_INLINE_HINT_DISPATCH_SITES ||
-                       hint_growth + ci->total_insts > CIR_INLINE_HINT_DISPATCH_GROWTH)) {
-                    pos++;
-                    continue;
-                  }
-                  used_hint_budget = true;
                 } else {
                   /* Plain static (non-inline) helpers in oversized dispatchers keep
                    * the exact bounded dispatch_leaves / guarded caps. */
@@ -1699,11 +1712,11 @@ static bool cir_inline_module(CirModule *m, bool *touched, bool dispatch_leaves,
               }
               spliced |= ci->fn->len > 1;
               had_indirect |= ci->has_indirect_call;
-              caller_insts += ci->total_insts;
-              tu_added_insts += ci->total_insts;
+              caller_insts += ci->eff_insts;
+              tu_added_insts += ci->eff_insts;
               if (used_hint_budget) {
                 nhint_sites++;
-                hint_growth += ci->total_insts;
+                hint_growth += ci->eff_insts;
                 if (ci->single_block_leaf) leaf_inlined++;
                 else multi_inlined++;
               } else if (!ci->single_block_leaf) {
