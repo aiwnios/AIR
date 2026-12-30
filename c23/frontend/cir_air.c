@@ -3457,7 +3457,7 @@ static bool c23_dispatch_ordinary_abi(const CirFn *f){
   return true;
 }
 static bool c23_direct_scalar_shape(const CirFn *f,const CirOptions *o){
-  if(!f->len||f->len>128||f->next_id>2048||f->variadic||f->gnu_setjmp||f->has_alloca||
+  if(!f->len||f->len>1024||f->next_id>16384||f->variadic||f->gnu_setjmp||f->has_alloca||
      f->ms_abi||f->preserve_none||f->has_musttail||f->noipa||o->async_unwind||o->schedule==CIR_SCHEDULE_FAST||
      o->code_model==CIR_ABSOLUTE_KERNEL||f->nparams>12||
      (byref(f->result)&&!regleaf_record(f->result)))return false;
@@ -3471,7 +3471,7 @@ static bool c23_direct_scalar_shape(const CirFn *f,const CirOptions *o){
   }
   size_t ops=0;bool private=false;
   for(size_t b=0;b<f->len;b++){
-    const CirBlock *bb=&f->blocks[b];if(!bb->len||bb->len>4096-ops)return false;ops+=bb->len;
+    const CirBlock *bb=&f->blocks[b];if(!bb->len||bb->len>16384-ops)return false;ops+=bb->len;
     for(size_t j=0;j<bb->len;j++){
       const CirInst *i=bb->inst+j;
       if(cir_opaque_memory_barrier(i)||cir_returns_twice(i)||
@@ -3479,17 +3479,17 @@ static bool c23_direct_scalar_shape(const CirFn *f,const CirOptions *o){
          ((i->type.flags&CIR_ATOMIC)&&i->op!=CIR_ATOMIC_OP))return false;
       switch(i->op){
       case CIR_LOCAL:
-        if(i->hi>8)return false;
-        private|=!b&&i->imm<=8&&!(i->subop&CIR_LOCAL_ADDR_TAKEN);break;
+        if(i->hi<=8)private|=!b&&i->imm<=8&&!(i->subop&CIR_LOCAL_ADDR_TAKEN);
+        break;
       case CIR_CALL:
-        if(cir_ms_abi(i)||cir_variadic(i)||(i->call_flags&(CIR_CALL_NO_PROTOTYPE|CIR_CALL_PRESERVE_NONE|CIR_CALL_MUSTTAIL))||
+        if(cir_ms_abi(i)||(i->call_flags&(CIR_CALL_NO_PROTOTYPE|CIR_CALL_PRESERVE_NONE|CIR_CALL_MUSTTAIL))||
            (!i->sym&&!i->a))return false;
         break;
       case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:case CIR_GNU_SETJMP:case CIR_GNU_LONGJMP:
       case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
       case CIR_STACK_SAVE:case CIR_STACK_RESTORE:case CIR_VLA_ALLOC:case CIR_ALLOCA:
       case CIR_VA_START:case CIR_VA_ARG:case CIR_VA_COPY:case CIR_VA_END:return false;
-      case CIR_TLS_ADDR:if(!o->tls_exec_mode)return false;break;
+      case CIR_TLS_ADDR:break;
       case CIR_ATOMIC_OP:
         if(i->imm!=C_ATOMIC_LOAD)return false;
         break;

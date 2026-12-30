@@ -32,6 +32,17 @@ __attribute__((noinline)) U direct_leaf(U x,U y){
     U z=x+y; return (z^x)+y;
 }
 __attribute__((noinline)) U indirect(U x,U (*fn)(U,U)){U a=x+1;return fn(a,x);}
+extern void log_var(const char *, ...);
+__attribute__((noinline)) U with_varcall_and_buf(U x, unsigned n){
+    U buf[4] = {0, 0, 0, 0};
+    U acc = x;
+    if (n > 1000000u) log_var("%lu", acc);
+    for (unsigned i = 0; i < n; i++) {
+        acc = (acc * 3u) ^ (i + 1u);
+        buf[i & 3u] ^= acc;
+    }
+    return acc ^ buf[0] ^ buf[1] ^ buf[2] ^ buf[3];
+}
 __attribute__((noinline)) U observed(U x){
     volatile U a=x; a+=1; return a;
 }
@@ -41,12 +52,13 @@ __attribute__((noinline)) U with_asm(U x){
 '''
 driver=r'''
 #include <stdio.h>
-typedef unsigned long U; extern U fixed(U,U),step(U,U*,unsigned),direct_leaf(U,U),indirect(U,U(*)(U,U)),observed(U),with_asm(U);
+typedef unsigned long U; extern U fixed(U,U),step(U,U*,unsigned),direct_leaf(U,U),indirect(U,U(*)(U,U)),with_varcall_and_buf(U,unsigned),observed(U),with_asm(U);
+void log_var(const char *fmt, ...) { (void)fmt; }
 void bump(U *p,U x){*p=(*p+x)*0x100000001b3UL;}
 int main(void){U h=1;for(unsigned i=0;i<8192;i++){
  U alias=h*6364136223846793005UL;h^=step(h,&alias,i%23);
  h+=fixed(h,i);
- h+=indirect(i,direct_leaf)^observed(h)^with_asm(alias);
+ h+=indirect(i,direct_leaf)^with_varcall_and_buf(h,i%9)^observed(h)^with_asm(alias);
 }printf("%016lx\n",h);}
 '''
 with tempfile.TemporaryDirectory() as td:
@@ -69,6 +81,7 @@ with tempfile.TemporaryDirectory() as td:
         m=re.search(pat,asm); assert bool(m)==active,(flags,m)
         if active:assert int(m[1])+int(m[2])>0
         if active:assert 'AIR direct scalar homes indirect:' in asm
+        if active:assert 'AIR direct scalar homes with_varcall_and_buf:' in asm
         for n in ('observed','with_asm'):assert f'AIR direct scalar homes {n}:' not in asm
         run(host,'unit.s','h.o','-o','run');assert run('./run')==expected,flags
         if '-fno-omit-frame-pointer' in flags:
