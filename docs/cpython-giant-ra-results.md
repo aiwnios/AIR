@@ -165,3 +165,16 @@ intervals in each region. The existing `x64ra_cfg` and edge verifier already
 provide global predecessor/split-site provenance: reuse those facts rather
 than rebuilding a second SSA or allocator. The global resource guard remains
 the bounded fallback for pathological shapes.
+
+**Decision on physical regions:** Of 363,623 linked ranges, 348,865 fit
+entirely in one of 256 layout-coordinate bins. The prototype kept spanning
+ranges in the global index and verified that global/local intervals agreed;
+it did not change SSA semantics or insert boundary spills. In isolation it
+cut compiler time relative to R. On top of read-only trials, however, seven
+new randomized CPU6 rounds gave 0.9573 s vs 0.9481 s median ceval compile
+CPU (paired −0.9%, A/A +0.7%), −1.0% compiler cycles, and less than 0.04%
+fewer instructions. All optimized ceval objects remained bit-identical.
+That increment on one translation unit does not justify a second indexing
+mode and duplicated local/global consistency checks. Retain the simpler
+read-only trial; do not turn the bin prototype or an untested region-local
+SSA allocator on by default.
