@@ -194,32 +194,41 @@ static inline AirValueId air_ssa_root_const(const AirSsa *ssa, AirValueId id) {
 /* Follow union-find forwarding links with path compression. */
 static inline AirValueId air_ssa_root(AirSsa *ssa, AirValueId id) {
   if (!ssa || !id || id > ssa->nvals) return 0;
-  AirValueId r = id;
+  AirSsaVal *vals = ssa->vals;
+  const unsigned nvals = ssa->nvals;
+  AirValueId r = id, next = vals[id].root;
+  /* The ordinary case is a canonical value, including most already
+   * resolved operands. Do not enter either path-compression loop. */
+  if (next == id) return id;
   unsigned guard = 0;
-  while (r && r <= ssa->nvals && ssa->vals[r].root != r) {
-    if (++guard > 1024u) return 0;
-    r = ssa->vals[r].root;
+  while (next != r) {
+    if (++guard > 1024u || !next || next > nvals) return 0;
+    r = next;
+    next = vals[r].root;
   }
-  if (!r || r > ssa->nvals) return 0;
   while (id != r) {
-    AirValueId next = ssa->vals[id].root;
-    ssa->vals[id].root = r;
+    next = vals[id].root;
+    if (next == r) break; /* already compressed */
+    vals[id].root = r;
     id = next;
   }
   return r;
 }
 
-static inline int air_ssa_is_literal(const AirSsa *ssa, AirValueId id) {
-  id = air_ssa_root_const(ssa, id);
+/* Root-specialized helpers for callers that just canonicalized operands. */
+static inline int air_ssa_is_literal_root(const AirSsa *ssa, AirValueId id) {
   if (!id) return 0;
   const AirSsaVal *v = &ssa->vals[id];
   return v->kind == AIR_SSA_KIND_INST && v->op == AIR_IMM &&
          v->symbol_kind == AIR_SYMBOL_NONE && !v->aux && v->type != AIR_SVEC;
 }
 
-static inline int air_ssa_is_const_i64(const AirSsa *ssa, AirValueId id,
-                                       uint64_t *out) {
-  id = air_ssa_root_const(ssa, id);
+static inline int air_ssa_is_literal(const AirSsa *ssa, AirValueId id) {
+  return air_ssa_is_literal_root(ssa, air_ssa_root_const(ssa, id));
+}
+
+static inline int air_ssa_is_const_i64_root(const AirSsa *ssa, AirValueId id,
+                                            uint64_t *out) {
   if (!id) return 0;
   const AirSsaVal *v = &ssa->vals[id];
   if (v->kind != AIR_SSA_KIND_INST || v->op != AIR_IMM ||
@@ -228,6 +237,11 @@ static inline int air_ssa_is_const_i64(const AirSsa *ssa, AirValueId id,
   if (air_int_width(v->type) != 64u && v->type != AIR_BOOL) return 0;
   if (out) *out = v->imm;
   return 1;
+}
+
+static inline int air_ssa_is_const_i64(const AirSsa *ssa, AirValueId id,
+                                       uint64_t *out) {
+  return air_ssa_is_const_i64_root(ssa, air_ssa_root_const(ssa, id), out);
 }
 
 static inline void air_ssa_unlink_inst(AirSsa *ssa, AirValueId id) {
@@ -450,9 +464,9 @@ static inline int air_ssa_rebuild_flow(AirSsa *ssa) {
  * On-Demand Def-Use Chains
  * ------------------------------------------------------------------------- */
 
-static inline int air_ssa_record_use(AirSsa *ssa, AirValueId def,
+static inline int air_ssa_record_root_use(AirSsa *ssa, AirValueId def,
                                      AirValueId user, AirBlockId block) {
-  def = air_ssa_root(ssa, def);
+  /* All callers resolve and store the root before recording the use. */
   if (!def) return 1;
   uint32_t need = ssa->nuses + 2u;
   if (need > ssa->use_cap) {
@@ -484,7 +498,7 @@ static inline int air_ssa_rebuild_uses(AirSsa *ssa) {
         AirSsaPhiArg *arg = &ssa->phi_args[pv->arg_first + j];
         if (!ssa->flow.reachable[arg->pred]) continue;
         arg->val = air_ssa_root(ssa, arg->val);
-        if (!air_ssa_record_use(ssa, arg->val, p, b)) return 0;
+        if (!air_ssa_record_root_use(ssa, arg->val, p, b)) return 0;
       }
     }
     for (AirValueId id = bb->first_inst; id; id = ssa->vals[id].next) {
@@ -494,36 +508,36 @@ static inline int air_ssa_rebuild_uses(AirSsa *ssa) {
         AirSsaCall *c = &ssa->calls[v->call_idx];
         if (!c->desc.is_short) {
           v->a = air_ssa_root(ssa, v->a);
-          if (!air_ssa_record_use(ssa, v->a, id, b)) return 0;
+          if (!air_ssa_record_root_use(ssa, v->a, id, b)) return 0;
         }
         for (unsigned j = 0; j < c->desc.nargs; j++) {
           AirValueId *av = &ssa->call_args[c->desc.arg_start + j].val;
           *av = air_ssa_root(ssa, *av);
-          if (!air_ssa_record_use(ssa, *av, id, b)) return 0;
+          if (!air_ssa_record_root_use(ssa, *av, id, b)) return 0;
         }
         if (c->desc.has_vargc_val) {
           c->vargc_ssa = air_ssa_root(ssa, c->vargc_ssa);
-          if (!air_ssa_record_use(ssa, c->vargc_ssa, id, b)) return 0;
+          if (!air_ssa_record_root_use(ssa, c->vargc_ssa, id, b)) return 0;
         }
       } else {
         int ar = air_arity(v->op);
         if (ar >= 1) {
           v->a = air_ssa_root(ssa, v->a);
-          if (!air_ssa_record_use(ssa, v->a, id, b)) return 0;
+          if (!air_ssa_record_root_use(ssa, v->a, id, b)) return 0;
         }
         if (ar >= 2) {
           v->b = air_ssa_root(ssa, v->b);
-          if (!air_ssa_record_use(ssa, v->b, id, b)) return 0;
+          if (!air_ssa_record_root_use(ssa, v->b, id, b)) return 0;
         }
         if (ar == 3) {
           v->c = air_ssa_root(ssa, v->c);
-          if (!air_ssa_record_use(ssa, v->c, id, b)) return 0;
+          if (!air_ssa_record_root_use(ssa, v->c, id, b)) return 0;
         }
       }
     }
     if (air_exit_has_value(bb->exit)) {
       bb->result = air_ssa_root(ssa, bb->result);
-      if (!air_ssa_record_use(ssa, bb->result, 0, b)) return 0;
+      if (!air_ssa_record_root_use(ssa, bb->result, 0, b)) return 0;
     }
   }
   ssa->uses_valid = 1;
@@ -570,9 +584,9 @@ static inline int air_ssa_prune_dead(AirSsa *ssa) {
   }
   unsigned top = 0;
 
-#define SSA_MARK_LIVE(id_)                                                    \
+#define SSA_MARK_ROOT_LIVE(id_)                                                    \
   do {                                                                        \
-    AirValueId r_ = air_ssa_root(ssa, (id_));                                 \
+    AirValueId r_ = (id_);                                 \
     if (r_ && !live[r_] && !ssa->vals[r_].dead) {                             \
       live[r_] = 1;                                                           \
       stack[top++] = r_;                                                      \
@@ -584,12 +598,12 @@ static inline int air_ssa_prune_dead(AirSsa *ssa) {
     AirSsaBlock *bb = &ssa->blocks[b];
     if (air_exit_has_value(bb->exit)) {
       bb->result = air_ssa_root(ssa, bb->result);
-      SSA_MARK_LIVE(bb->result);
+      SSA_MARK_ROOT_LIVE(bb->result);
     }
     for (AirValueId id = bb->first_inst; id; id = ssa->vals[id].next) {
       const AirSsaVal *v = &ssa->vals[id];
       if (!v->dead && air_ssa_inst_is_root(ssa, v))
-        SSA_MARK_LIVE(id);
+        SSA_MARK_ROOT_LIVE(air_ssa_root(ssa, id));
     }
   }
 
@@ -601,7 +615,7 @@ static inline int air_ssa_prune_dead(AirSsa *ssa) {
         AirSsaPhiArg *arg = &ssa->phi_args[v->arg_first + j];
         if (!ssa->flow.reachable[arg->pred]) continue;
         arg->val = air_ssa_root(ssa, arg->val);
-        SSA_MARK_LIVE(arg->val);
+        SSA_MARK_ROOT_LIVE(arg->val);
       }
       continue;
     }
@@ -609,25 +623,25 @@ static inline int air_ssa_prune_dead(AirSsa *ssa) {
       AirSsaCall *c = &ssa->calls[v->call_idx];
       if (!c->desc.is_short) {
         v->a = air_ssa_root(ssa, v->a);
-        SSA_MARK_LIVE(v->a);
+        SSA_MARK_ROOT_LIVE(v->a);
       }
       for (unsigned j = 0; j < c->desc.nargs; j++) {
         AirValueId *av = &ssa->call_args[c->desc.arg_start + j].val;
         *av = air_ssa_root(ssa, *av);
-        SSA_MARK_LIVE(*av);
+        SSA_MARK_ROOT_LIVE(*av);
       }
       if (c->desc.has_vargc_val) {
         c->vargc_ssa = air_ssa_root(ssa, c->vargc_ssa);
-        SSA_MARK_LIVE(c->vargc_ssa);
+        SSA_MARK_ROOT_LIVE(c->vargc_ssa);
       }
     } else {
       int ar = air_arity(v->op);
-      if (ar >= 1) { v->a = air_ssa_root(ssa, v->a); SSA_MARK_LIVE(v->a); }
-      if (ar >= 2) { v->b = air_ssa_root(ssa, v->b); SSA_MARK_LIVE(v->b); }
-      if (ar == 3) { v->c = air_ssa_root(ssa, v->c); SSA_MARK_LIVE(v->c); }
+      if (ar >= 1) { v->a = air_ssa_root(ssa, v->a); SSA_MARK_ROOT_LIVE(v->a); }
+      if (ar >= 2) { v->b = air_ssa_root(ssa, v->b); SSA_MARK_ROOT_LIVE(v->b); }
+      if (ar == 3) { v->c = air_ssa_root(ssa, v->c); SSA_MARK_ROOT_LIVE(v->c); }
     }
   }
-#undef SSA_MARK_LIVE
+#undef SSA_MARK_ROOT_LIVE
 
   unsigned nphis = 0;
   for (unsigned b = 0; b < ssa->nb; b++) {
@@ -725,7 +739,11 @@ static inline AirScevSsaView air_ssa_scev_view(const AirSsa *ssa) {
  * ------------------------------------------------------------------------- */
 
 static inline int air_ssa_can_build(const AirFunction *f) {
-  if (!air_flow_safe(f) || f->nasms) return 0;
+  /* x64_debug is a source-ID/PC line sink, not a variable-home map.
+   * Surviving original instructions retain their IDs; synthesized phi moves,
+   * reloads and LICM materializations have no source ID. Check that invariant
+   * again before destruction. CFI, PGO, pins and other metadata remain vetoes. */
+  if (!air_flow_safe_mode(f, 1) || f->nasms) return 0;
   for (unsigned b = 0; b < f->nb; b++)
     if (f->block[b].exit == AIR_JMPI) return 0;
   for (unsigned i = 0; i < f->nv; i++) {
@@ -1623,6 +1641,22 @@ static inline void air_ssa_coalesce_vars(AirFunction *out, unsigned first_ssa) {
  * `air_ssa_destroy_free(out)`), and borrows immutable metadata from `ssa->src`. */
 static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
   if (!ssa || !out || !ssa->src || !ssa->flow.idom) return 0;
+  /* Debug line IDs name producer-owned source locations, never SSA values or
+   * block/slot indices. Do not invent a source location for an inserted
+   * instruction, nor move an original ID to an unrelated source instruction.
+   * Optimized-away expressions need not have line rows. LICM explicitly
+   * clears the location on moved operations; synthetic edge moves are zero. */
+  if (ssa->src->x64_debug) {
+    for (AirValueId i = 1; i <= ssa->nvals; ++i) {
+      const AirSsaVal *v = &ssa->vals[i];
+      if (v->dead || !v->debug_location) continue;
+      if (v->kind != AIR_SSA_KIND_INST || !v->orig_id ||
+          v->orig_id > ssa->src->nv ||
+          ssa->src->v[v->orig_id - 1u].debug_location != v->debug_location ||
+          ssa->src->v[v->orig_id - 1u].line != v->line)
+        return 0;
+    }
+  }
   *out = *ssa->src;
   out->v = NULL; out->nv = out->vcap = 0;
   out->block = NULL; out->nb = out->bcap = 0;

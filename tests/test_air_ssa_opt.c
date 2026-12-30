@@ -489,12 +489,165 @@ static void test_alias_safety(void) {
   }
 }
 
+/* The source-ID callback is independent of SSA slot numbering. A debug
+ * build must optimize this guard too, with genuine locations on emitted ops,
+ * and no fake locations for rematerialized values/edge moves. */
+typedef struct { size_t pc[32]; unsigned id[32], n; } SsaDebugRows;
+static void ssa_debug_row(void *ctx, size_t pc, unsigned id) {
+  SsaDebugRows *r = ctx;
+  if (pc == SIZE_MAX) { r->n = 0; return; }
+  assert(r->n < 32);
+  r->pc[r->n] = pc; r->id[r->n++] = id;
+}
+static void ssa_debug_cfi(void *ctx, size_t pc, int reg, int off) {
+  (void)ctx; (void)pc; (void)reg; (void)off;
+}
+static void test_debug_line_ownership(void) {
+  uint8_t pf[] = {0};
+  AirVar vars[] = {{.type=AIR_U64}};
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0,.line=10,.debug_location=101},
+    {.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0,.line=10,.debug_location=101},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=5,.line=11,.debug_location=102},
+    {.op=AIR_SHL,.type=AIR_U64,.a=0,.b=2,.line=11,.debug_location=102},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=0,.line=12,.debug_location=103},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=0,.line=13,.debug_location=104},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=5,.line=13,.debug_location=104},
+    {.op=AIR_SHL,.type=AIR_U64,.a=5,.b=6,.line=13,.debug_location=104},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=7,.line=14,.debug_location=105},
+    {.op=AIR_ADD,.type=AIR_U64,.a=7,.b=8,.line=14,.debug_location=105},
+  };
+  AirBlock b[] = {
+    {.start=0,.end=4,.exit=AIR_JNZ,.result=3,.target=2,.target_false=1,.flags=AIR_BLOCK_EXPLICIT_FALSE},
+    {.start=4,.end=5,.exit=AIR_RET,.result=4},
+    {.start=5,.end=10,.exit=AIR_RET,.result=9},
+  };
+  SsaDebugRows rows={0};
+  AirFunction f={AIR_LITERAL(v,b),.vars=vars,.nvars=1,.argc=1,.param_f64=pf,
+                 .is_aot=1,.x64_debug=ssa_debug_row,.x64_debug_context=&rows};
+  AirSsa ssa;
+  assert(air_valid(&f) && air_ssa_build(&f,&ssa));
+  AirSsaOptStats st={0};
+  assert(air_ssa_optimize(&ssa,NULL,&st) && st.gvn_reused);
+  AirFunction out={0};
+  /* A bogus inherited ID must not escape to the producer callback. */
+  AirSsaVal *marked=NULL;
+  for (AirValueId i=1;i<=ssa.nvals;i++)
+    if (!ssa.vals[i].dead && ssa.vals[i].debug_location) {marked=&ssa.vals[i];break;}
+  assert(marked); unsigned old=marked->debug_location;
+  marked->debug_location=999;
+  assert(!air_ssa_destroy(&ssa,&out)); marked->debug_location=old;
+  assert(air_ssa_destroy(&ssa,&out));
+  assert(count_op(&out,AIR_SHL)==1);
+  assert(out.x64_debug==f.x64_debug && out.x64_debug_context==&rows);
+  for(unsigned i=0;i<out.nv;i++) if(out.v[i].debug_location) {
+    assert(out.v[i].debug_location>=101 && out.v[i].debug_location<=105);
+    assert(out.v[i].line==(int)out.v[i].debug_location-91);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  assert(jit_run2(&out,3,0)==103);
+  assert(rows.n>0);
+  for(unsigned i=0;i<rows.n;i++) {
+    assert(rows.id[i]>=101 && rows.id[i]<=105);
+    if(i) assert(rows.pc[i]>=rows.pc[i-1]);
+  }
+#endif
+  air_ssa_destroy_free(&out); air_ssa_free(&ssa);
+  assert(air_ssa_run_canonical(&f,NULL,&out,&st));
+  assert(st.gvn_reused && count_op(&out,AIR_SHL)==1);
+  air_ssa_destroy_free(&out);
+#if defined(__linux__) && defined(__x86_64__)
+  assert(jit_run2(&f,3,0)==103);
+  assert(jit_run2(&f,0,0)==0);
+  assert(rows.n>0);
+#endif
+  f.x64_cfi=ssa_debug_cfi;
+  assert(!air_ssa_build(&f,&ssa));
+  f.x64_cfi=NULL;
+  uint32_t counts[]={1,1,1}; f.block_counts=counts;
+  assert(!air_ssa_build(&f,&ssa));
+}
+
+/* Root lookup must keep the original validity/forwarding contract, including
+ * a malformed chain. A path cache may reuse topology but not alias answers. */
+static void test_root_and_path_cache(void) {
+  AirSsaVal vals[7] = {0};
+  vals[1].root = 2; vals[2].root = 3; vals[3].root = 3;
+  vals[4].root = 7; vals[5].root = 6; vals[6].root = 5;
+  AirSsa ssa = {.nvals = 6, .vals = vals};
+  assert(air_ssa_root(&ssa, 1) == 3 && vals[1].root == 3 && vals[2].root == 3);
+  assert(air_ssa_root(&ssa, 3) == 3);
+  assert(!air_ssa_root(&ssa, 0) && !air_ssa_root(&ssa, 7));
+  assert(!air_ssa_root(&ssa, 4) && vals[4].root == 7);
+  assert(!air_ssa_root(&ssa, 5) && vals[5].root == 6 && vals[6].root == 5);
+
+  enum { N = 67 };
+  uint32_t roff[N + 1], enter[N], leave[N], offsets[N + 1], stamps[N] = {0};
+  AirBlockId from[N], queue[N];
+  uint8_t reachable[N], all[N] = {0}, nonframe[N] = {0};
+  unsigned edges = 0;
+  for (unsigned b = 0; b < N; ++b) {
+    roff[b] = edges;
+    if (b) from[edges++] = b - 1;
+    enter[b] = b; leave[b] = N; reachable[b] = 1;
+    offsets[b] = b > 2;
+  }
+  roff[N] = edges; offsets[N] = 1;
+  nonframe[1] = 1;
+  AirMemStoreRec store = {.key = {.base_kind = AIR_MEM_BASE_FRAME,
+                                    .width = 8, .offset = -16}};
+  AirSsa graph = {.nb = N, .flow = {.n = N, .roff = roff, .from = from,
+                                   .reachable = reachable, .enter = enter, .leave = leave}};
+  AirMemSummary ms = {.clobber_all = all, .clobber_nonframe = nonframe,
+                      .st_off = offsets, .stores = &store, .nstores = 1,
+                      .vis_stamp = stamps, .vis_queue = queue, .epoch = UINT32_MAX};
+  AirMemKey disjoint = {.base_kind = AIR_MEM_BASE_FRAME, .width = 8, .offset = -32};
+  AirMemKey alias = store.key;
+  AirMemKey nonlocal = {.base_kind = AIR_MEM_BASE_DATA, .width = 8};
+  assert(air_mem_path_unclobbered(&graph, NULL, &ms, 0, 3, &disjoint, 0));
+  assert(!air_mem_path_unclobbered(&graph, NULL, &ms, 0, 3, &alias, 0));
+  assert(!air_mem_path_unclobbered(&graph, NULL, &ms, 0, 3, &nonlocal, 0));
+  assert(air_mem_path_unclobbered(&graph, NULL, &ms, 0, 3, &disjoint, 0));
+  /* Exactly 64 visited blocks are permitted, 65 are not, even when
+   * all intervening memory effects are disjoint from this query. */
+  assert(air_mem_path_unclobbered(&graph, NULL, &ms, 0, 65, &disjoint, 0));
+  assert(!air_mem_path_unclobbered(&graph, NULL, &ms, 0, 66, &disjoint, 0));
+  assert(!air_mem_path_unclobbered(&graph, NULL, &ms, 0, 66, &disjoint, 0));
+  assert(air_mem_path_unclobbered(&graph, NULL, &ms, 1, 3, &disjoint, 0));
+  assert(!air_mem_path_unclobbered(&graph, NULL, &ms, 1, 3, &alias, 0));
+}
+
+/* The solver's in-place meet is equivalent to the shared by-value lattice
+ * even for unseen/overdefined cells containing nonzero logical fields. */
+static void test_lattice_merge_equivalence(void) {
+  const uint64_t bits[] = {0, 1, UINT64_MAX, UINT64_C(0x80000000),
+                            UINT64_C(0x8000000000000000), UINT64_C(0x1020304050607080)};
+  for (unsigned k = 0; k <= AIR_CLAT_OVER; ++k)
+    for (unsigned t = 0; t < AIR_TYPE_COUNT; ++t)
+      for (unsigned x = 0; x < sizeof bits / sizeof *bits; ++x)
+        for (unsigned m = 0; m <= AIR_CLAT_OVER; ++m)
+          for (unsigned u = 0; u < AIR_TYPE_COUNT; ++u)
+            for (unsigned y = 0; y < sizeof bits / sizeof *bits; ++y) {
+              AirConstLat a = {.kind = k, .type = (AirType)t, .imm = bits[x]};
+              AirConstLat b = {.kind = m, .type = (AirType)u, .imm = bits[y]};
+              AirConstLat expected = air_clat_meet(a, b), actual = a;
+              int changed = air_ssa_clat_merge(&actual, &b);
+              assert(expected.kind == actual.kind && expected.type == actual.type &&
+                     expected.imm == actual.imm);
+              assert(changed == (a.kind != expected.kind || a.type != expected.type ||
+                                 a.imm != expected.imm));
+            }
+}
+
 int main(void) {
+  test_debug_line_ownership();
   test_cross_guard_gvn();
   test_sccp_branch_fold();
   test_ssa_licm_split_preheader();
   test_dominated_load_forwarding();
   test_alias_safety();
+  test_root_and_path_cache();
+  test_lattice_merge_equivalence();
   printf("test_air_ssa_opt: all tests passed\n");
   return 0;
 }

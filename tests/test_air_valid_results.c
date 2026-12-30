@@ -36,7 +36,29 @@ static void accepts(const char *text, const char *what) {
   air_text_free(p);
 }
 
+/* Both default scalar dispatch and specialized opcode cases retain their
+ * shared descriptor, operand and mode checks. */
+static void test_dispatched_value_constraints(void) {
+  AirValue v[] = {{.op = AIR_IMM, .type = AIR_U64},
+                  {.op = AIR_IMM, .type = AIR_U64},
+                  {.op = AIR_ADD, .type = AIR_U64, .a = 0, .b = 1}};
+  AirBlock b[] = {{.start = 0, .end = 3, .exit = AIR_RET, .result = 2}};
+  AirFunction f = {AIR_LITERAL(v, b)};
+  assert(air_valid(&f));
+  v[2].a = 3; assert(!air_valid(&f)); v[2].a = 0;
+  v[2].flags = UINT8_MAX; assert(!air_valid(&f)); v[2].flags = 0;
+  v[2] = (AirValue){.op = AIR_ZEXT, .type = AIR_U64, .a = 0, .aux = 4};
+  assert(air_valid(&f)); v[2].aux = 8; assert(!air_valid(&f));
+  v[2] = (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8};
+  assert(air_valid(&f)); v[2].aux = 128 | 8; assert(!air_valid(&f));
+  v[2] = (AirValue){.op = AIR_X64_ROR_IMM, .type = AIR_U64, .a = 0, .aux = 999};
+  assert(!air_valid(&f));
+  v[2] = (AirValue){.op = AIR_RAW_ASM, .type = AIR_U64, .aux = 0};
+  assert(!air_valid(&f));
+}
+
 int main(void) {
+  test_dispatched_value_constraints();
   /* Effect-only values as ordinary operands. */
   rejects("air 3\nfn f i64\nblock 0\n0 = imm i64 0 0 0 0 0\n"
           "1 = nop i64 0 0 0 0 0\n2 = add i64 1 0 0 0 0\nret 2\n",

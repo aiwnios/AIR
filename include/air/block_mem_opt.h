@@ -211,6 +211,11 @@ typedef struct {
   uint32_t *vis_stamp;      /* nb */
   AirBlockId *vis_queue;    /* nb */
   uint32_t epoch;
+  /* Consecutive inherited memory entries usually share the same defining
+   * block. Reuse only the key-independent path shape, never alias answers. */
+  AirBlockId path_def, path_use;
+  unsigned path_count;
+  uint8_t path_valid, path_ok;
 } AirMemSummary;
 
 static inline void air_mem_summary_free(AirMemSummary *ms) {
@@ -317,46 +322,51 @@ static inline int air_mem_path_unclobbered(const AirSsa *ssa,
                                            const AirMemKey *key,
                                            uint32_t orig_id) {
   if (def_blk == use_blk) return 1;
-  const AirFlow *g = &ssa->flow;
-  if (!air_flow_dominates(g, def_blk, use_blk)) return 0;
+  if (!ms->path_valid || ms->path_def != def_blk || ms->path_use != use_blk) {
+    ms->path_valid = 1;
+    ms->path_ok = 0;
+    ms->path_def = def_blk;
+    ms->path_use = use_blk;
+    const AirFlow *g = &ssa->flow;
+    if (!air_flow_dominates(g, def_blk, use_blk)) return 0;
 
-  /* Fast O(1) path: single reachable predecessor == def_blk (e.g. guard fallthrough). */
-  AirBlockId sole_pred = AIR_FLOW_NONE;
-  unsigned rpreds = 0;
-  for (unsigned j = g->roff[use_blk]; j < g->roff[use_blk + 1u]; j++) {
-    AirBlockId p = g->from[j];
-    if (!g->reachable[p]) continue;
-    if (p != sole_pred) {
-      sole_pred = p;
-      rpreds++;
+    /* Bounded backward BFS. The exact same 64-block budget applies to
+     * the unfiltered path, not just memory-effect blocks. A path that
+     * exceeds it or crosses an unconditional barrier fails for every key. */
+    uint32_t ep = ++ms->epoch;
+    if (!ep) {
+      memset(ms->vis_stamp, 0, (size_t)ssa->nb * sizeof *ms->vis_stamp);
+      ep = ++ms->epoch;
     }
-  }
-  if (rpreds == 1u && sole_pred == def_blk) return 1;
-
-  /* Bounded backward BFS from predecessors of `use_blk`, stopping at `def_blk`. */
-  uint32_t ep = ++ms->epoch;
-  if (!ep) {
-    memset(ms->vis_stamp, 0, (size_t)ssa->nb * sizeof *ms->vis_stamp);
-    ep = ++ms->epoch;
-  }
-  unsigned qh = 0, qt = 0, budget = 64u;
-  for (unsigned j = g->roff[use_blk]; j < g->roff[use_blk + 1u]; j++) {
-    AirBlockId p = g->from[j];
-    if (!g->reachable[p] || p == def_blk || ms->vis_stamp[p] == ep) continue;
-    ms->vis_stamp[p] = ep;
-    ms->vis_queue[qt++] = p;
-  }
-  while (qh < qt) {
-    if (!budget--) return 0;
-    AirBlockId m = ms->vis_queue[qh++];
-    if (air_mem_block_clobbers(ssa, fa, ms, m, key, orig_id)) return 0;
-    for (unsigned j = g->roff[m]; j < g->roff[m + 1u]; j++) {
+    unsigned qh = 0, qt = 0, effects = 0;
+    for (unsigned j = g->roff[use_blk]; j < g->roff[use_blk + 1u]; j++) {
       AirBlockId p = g->from[j];
       if (!g->reachable[p] || p == def_blk || ms->vis_stamp[p] == ep) continue;
+      if (qt == 64u) return 0;
       ms->vis_stamp[p] = ep;
       ms->vis_queue[qt++] = p;
     }
+    while (qh < qt) {
+      AirBlockId m = ms->vis_queue[qh++];
+      if (ms->clobber_all[m]) return 0;
+      /* Compact the already visited prefix; future queue entries are
+       * untouched. Empty-effect blocks need not repeat alias work. */
+      if (ms->clobber_nonframe[m] || ms->st_off[m] != ms->st_off[m + 1u])
+        ms->vis_queue[effects++] = m;
+      for (unsigned j = g->roff[m]; j < g->roff[m + 1u]; j++) {
+        AirBlockId p = g->from[j];
+        if (!g->reachable[p] || p == def_blk || ms->vis_stamp[p] == ep) continue;
+        if (qt == 64u) return 0;
+        ms->vis_stamp[p] = ep;
+        ms->vis_queue[qt++] = p;
+      }
+    }
+    ms->path_count = effects;
+    ms->path_ok = 1;
   }
+  if (!ms->path_ok) return 0;
+  for (unsigned i = 0; i < ms->path_count; i++)
+    if (air_mem_block_clobbers(ssa, fa, ms, ms->vis_queue[i], key, orig_id)) return 0;
   return 1;
 }
 

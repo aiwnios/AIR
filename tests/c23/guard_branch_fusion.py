@@ -111,6 +111,12 @@ int narrow_cmp_matrix(const PyTypeObject *tp, uint8_t u8, int8_t s8,
     if (tp->tp_version_tag > 0x80000000u) acc |= 2048;
     if ((tp->tp_flags & 0x00040000ULL) != 0) acc |= 4096;
     if ((tp->tp_flags & 0x100000000ULL) != 0) acc |= 8192;
+    /* Native i32 comparisons must interpret the bits according to the
+       comparison, not the signedness of the folded load. */
+    if ((int32_t)tp->tp_version_tag < 0) acc |= 16384;
+    if ((int32_t)tp->tp_version_tag < (int32_t)u32) acc |= 32768;
+    if ((int32_t)u32 < (int32_t)tp->tp_version_tag) acc |= 65536;
+    if ((int32_t)tp->tp_version_tag >= -1) acc |= 131072;
     return acc;
 }
 '''

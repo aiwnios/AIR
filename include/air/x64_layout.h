@@ -6593,6 +6593,10 @@ static inline int x64_try_fold_mem_rmw(const AirFunction *f, const AirAllocation
                                  : (int64_t)f->v[imm_id].imm;
   if (is_sub && raw_imm == INT64_MIN) return 0;
   int64_t eff_imm = is_sub ? -raw_imm : raw_imm;
+  /* A dword store observes the low 32 bits. In particular subtracting
+   * INT32_MIN is the same modulo-32 update as adding INT32_MIN. The qword
+   * form must still fit a signed 32-bit immediate without truncation. */
+  if (width == 4) eff_imm = (int64_t)(int32_t)(uint32_t)eff_imm;
   if (eff_imm == 0 || eff_imm < INT32_MIN || eff_imm > INT32_MAX) return 0;
 
   /* Locate the matching AIR_STORE within a small pure window after op_id. */

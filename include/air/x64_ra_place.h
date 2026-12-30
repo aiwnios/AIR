@@ -111,20 +111,26 @@ static inline void x64ra_split(X64RaSeg *s,unsigned k,unsigned u) {
 }
 static inline unsigned x64ra_insert(X64RaSeg *s,unsigned root,unsigned k) {
   X64RaSeg *item=s+k;
-  unsigned *link=&root,u=root,start=item->start,end=item->end,prio=item->prio,up=0;
+  unsigned u=root,start=item->start,end=item->end,prio=item->prio,up=0;
   while(u){
     X64RaSeg *node=s+u;
     if(node->prio<prio)break;
     up=u;
     /* Disjoint intervals: going left cannot extend the maximum. */
-    if(start<node->start)link=&node->left;
+    if(start<node->start)u=node->left;
     else{
       if(end>node->max_end)node->max_end=end;
-      link=&node->right;
+      u=node->right;
     }
-    u=*link;
   }
-  *link=k;item->parent=up;
+  /* Do not take the address of the root local. All descended links
+   * belong to the segment array; only the last parent needs updating. */
+  if(up){
+    X64RaSeg *parent=s+up;
+    if(start<parent->start)parent->left=k;
+    else parent->right=k;
+  }else root=k;
+  item->parent=up;
   item->max_end=end;
   if(u){
     unsigned hi=s[u].max_end;
@@ -213,8 +219,16 @@ static inline int x64ra_query(X64RaBank *p,unsigned r,unsigned lo,unsigned hi,
 static inline void x64ra_color(X64RaBank *p,unsigned id,int r) {
   X64RaObj *o=p->obj+id;
   unsigned *tree=&p->tree[o->cls][r<0?o->color:r];
-  for(unsigned k=o->first;k;k=p->seg[k].next)
-    *tree=r<0?x64ra_erase(p->seg,*tree,k):x64ra_insert(p->seg,*tree,k);
+  X64RaSeg *seg=p->seg;
+  unsigned root=*tree;
+  /* Segment edits never change the bank's segment allocation or inspect
+   * the tree root slot. Keep it in a value and dispatch only once. */
+  if(r<0){
+    for(unsigned k=o->first;k;k=seg[k].next)root=x64ra_erase(seg,root,k);
+  }else{
+    for(unsigned k=o->first;k;k=seg[k].next)root=x64ra_insert(seg,root,k);
+  }
+  *tree=root;
   if(p->occ_ready&&o->span){
     unsigned c=o->cls;
     if(r<0){
