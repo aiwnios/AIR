@@ -1169,8 +1169,30 @@ static inline uint32_t air_scev_eval_air(AirScev *sc, uint32_t loop_id,
   } else if (v->op == AIR_ARG || v->op == AIR_FRAME_ADDR || v->op == AIR_DATA_ADDR) {
     uint8_t wb = (uint8_t)air_int_width(v->type);
     if (wb) res = air_scev_invariant(sc, val_id, wb, AIR_SCEV_WRAP_NONE);
-  } else if (v->op == AIR_VGET && !v->aux && v->imm < f->nvars) {
+  } else if (v->op == AIR_VGET && !v->aux && v->imm < f->nvars &&
+             air_int_width(v->type) && b < f->nb) {
     unsigned slot = (unsigned)v->imm;
+    /* A VGET outside the loop is a snapshot at its original program point,
+     * not the slot's value on entry to the loop.  In particular, a preheader
+     * can read a reused slot, then overwrite it before entering the loop.
+     * Resolve a preceding same-block definition where possible; otherwise
+     * retain the value identity so consumers must prove materializability. */
+    if (!air_loop_contains(sc->li, loop_id, b)) {
+      const AirBlock *bb = &f->block[b];
+      /* Bound the local fold; the snapshot remains valid when we stop. */
+      unsigned first = val_id - bb->start > 128u ? val_id - 128u : bb->start;
+      for (unsigned j = val_id; j-- > first;) {
+        if (f->v[j].op == AIR_VSET && f->v[j].imm == slot) {
+          res = air_scev_eval_air(sc, loop_id, f->v[j].a, depth + 1u);
+          break;
+        }
+      }
+      if (!res)
+        res = air_scev_invariant(sc, val_id, (uint8_t)air_int_width(v->type),
+                                 AIR_SCEV_WRAP_NONE);
+      sc->val_cache[val_id] = res ? res : (UINT32_MAX - 1u);
+      return res;
+    }
     uint32_t pre_sc = air_scev_eval_slot(sc, loop_id, slot, depth + 1u);
     if (pre_sc) {
       if (sc->slot_writes[slot] == 0) {
