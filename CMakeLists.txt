@@ -1226,6 +1226,8 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/logical_value_chains.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_private_record_copy COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private_record_copy.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_bitfield_span_loads COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/bitfield_span_loads.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_record_select_inline COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/record_select_inline.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_large_dispatch_leaves COMMAND "${Python3_EXECUTABLE}" -B

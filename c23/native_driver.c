@@ -1541,6 +1541,7 @@ static void help(void) {
          "  --[no-]air-tail-once-blocks         Flatten safe literal do/while(0) in mandatory tail handlers (-O3)\n"
          "  --[no-]air-logical-value-chains      Share nested short-circuit value joins (native x64 -O3)\n"
          "  --[no-]air-private-record-copy       Stage small private integer-record transfers at native O3\n"
+         "  --[no-]air-bitfield-span-loads     Read the exact span of ordinary unsigned pointer bit-fields at native O3\n"
          "  --[no-]air-record-select-inline      Normalize private small-record selections for native O3 inlining\n"
          "  --[no-]air-large-dispatch-leaves     Inline small private leaves and conditional record helpers in large x64 dispatches (-O3)\n"
          "  --[no-]air-inline-constant-dispatch     Inline private constant switches (aggressive default)\n"
