@@ -2841,7 +2841,475 @@ static void residency_debug_cfi_pgo_parity(void) {
   for (int m = 0; m < 4; m++) air_machine_code_dispose(&mc[m]);
 }
 
+extern __attribute__((ms_abi)) double s4_win64_helper(double x, uint64_t k);
+__asm__(".text\n"
+        ".type s4_win64_helper,@function\n"
+        "s4_win64_helper:\n"
+        /* Verify Win64 16B stack alignment before call (rsp % 16 == 8 on entry). */
+        "movq %rsp, %rax\n"
+        "andl $15, %eax\n"
+        "cmpl $8, %eax\n"
+        "jne 1f\n"
+        /* Clobber Win64 32B shadow space [rsp+8..rsp+39] and volatile xmm1..5. */
+        "movq %rcx, 8(%rsp)\n"
+        "movq %rdx, 16(%rsp)\n"
+        "movq %r8,  24(%rsp)\n"
+        "movq %r9,  32(%rsp)\n"
+        "pxor %xmm1, %xmm1\n"
+        "pxor %xmm2, %xmm2\n"
+        "pxor %xmm3, %xmm3\n"
+        "pxor %xmm4, %xmm4\n"
+        "pxor %xmm5, %xmm5\n"
+        /* Return xmm0 + (double)(rdx & 15) * 0.5 */
+        "andl $15, %edx\n"
+        "cvtsi2sdq %rdx, %xmm1\n"
+        "addsd %xmm1, %xmm0\n"
+        "addsd %xmm0, %xmm0\n"
+        "ret\n"
+        "1: ud2\n"
+        ".size s4_win64_helper,.-s4_win64_helper\n");
+
+static __attribute__((noinline)) uint64_t s4_sysv_helper(uint64_t x, uint64_t y) {
+  return (x * 3u + y) ^ 0x55u;
+}
+
+static void *s4_map_exec(const AirMachineCode *mc, size_t *sz_out) {
+  size_t sz = (mc->size + 4095u) & ~(size_t)4095u;
+  void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(mem != MAP_FAILED);
+  memcpy(mem, mc->bytes, mc->size);
+  assert(mprotect(mem, sz, PROT_READ | PROT_EXEC) == 0);
+  *sz_out = sz;
+  return mem;
+}
+
+static void residency_s4_abi_asm_win64(void) {
+  /* 1. Win64 x64ra: 10 live F64 cross-block vars (forcing xmm6..15 saves)
+   *    plus a Win64 ms_abi call inside the loop writing its 32B shadow space. */
+  {
+    enum { NF = 10 };
+    AirVar vars[NF + 2];
+    AirCrossSource srcs[NF + 2];
+    for (unsigned j = 0; j < NF; j++) {
+      vars[j] = (AirVar){.type = AIR_F64};
+      srcs[j] = (AirCrossSource){.cir = j + 1u, .type = AIR_F64, .local = 1, .bits = 64};
+    }
+    vars[NF] = (AirVar){.type = AIR_U64};     /* n */
+    vars[NF + 1] = (AirVar){.type = AIR_U64}; /* i */
+    srcs[NF] = (AirCrossSource){.cir = NF + 1u, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1};
+    srcs[NF + 1] = (AirCrossSource){.cir = NF + 2u, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1};
+
+    AirValue v[128];
+    unsigned nv = 0;
+    /* B0: entry args (n, base_f64, helper_ptr) */
+    unsigned b0_start = nv;
+    unsigned a_n = nv; v[nv++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0};
+    unsigned a_x = nv; v[nv++] = (AirValue){.op = AIR_ARG, .type = AIR_F64, .imm = 1};
+    unsigned a_fn = nv; v[nv++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 2};
+    v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = a_n, .imm = NF};
+    unsigned z0 = nv; v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 0};
+    v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = z0, .imm = NF + 1u};
+    for (unsigned j = 0; j < NF; j++) {
+      double off = (double)(j + 1u);
+      uint64_t bits;
+      memcpy(&bits, &off, 8);
+      unsigned c = nv; v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_F64, .imm = bits};
+      unsigned s = nv; v[nv++] = (AirValue){.op = AIR_FADD, .type = AIR_F64, .a = a_x, .b = c};
+      v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_F64, .a = s, .imm = j};
+    }
+    unsigned b0_end = nv;
+
+    /* B1: header if (i >= n) goto B3 */
+    unsigned b1_start = nv;
+    unsigned gi = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = NF + 1u};
+    unsigned gn = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = NF};
+    unsigned cmp = nv; v[nv++] = (AirValue){.op = AIR_ICMP, .type = AIR_BOOL, .a = gi, .b = gn, .aux = AIR_CC_UGE};
+    unsigned b1_end = nv;
+
+    /* B2: body calls helper(var0, i) and rotates/updates all 10 F64 vars */
+    unsigned b2_start = nv;
+    unsigned bi = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = NF + 1u};
+    unsigned fv[NF];
+    for (unsigned j = 0; j < NF; j++) {
+      fv[j] = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_F64, .imm = j};
+    }
+    unsigned fn_imm = nv; v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = (uintptr_t)s4_win64_helper};
+    unsigned call_res = nv; v[nv++] = (AirValue){.op = AIR_CALL, .type = AIR_F64, .a = fn_imm, .aux = 0};
+    for (unsigned j = 0; j < NF; j++) {
+      unsigned upd = nv; v[nv++] = (AirValue){.op = AIR_FADD, .type = AIR_F64, .a = fv[j], .b = call_res};
+      v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_F64, .a = upd, .imm = j};
+    }
+    unsigned one = nv; v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1};
+    unsigned inc = nv; v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = bi, .b = one};
+    v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = inc, .imm = NF + 1u};
+    unsigned b2_end = nv;
+
+    /* B3: sum all 10 F64 vars and return */
+    unsigned b3_start = nv;
+    unsigned sum = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_F64, .imm = 0};
+    for (unsigned j = 1; j < NF; j++) {
+      unsigned g = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_F64, .imm = j};
+      unsigned s = nv; v[nv++] = (AirValue){.op = AIR_FADD, .type = AIR_F64, .a = sum, .b = g};
+      sum = s;
+    }
+    unsigned b3_end = nv;
+    (void)a_fn;
+
+    AirBlock blk[4] = {
+      {.start = b0_start, .end = b0_end, .exit = AIR_NEXT},
+      {.start = b1_start, .end = b1_end, .exit = AIR_JNZ, .result = cmp, .target = 3},
+      {.start = b2_start, .end = b2_end, .exit = AIR_JMP, .target = 1},
+      {.start = b3_start, .end = b3_end, .exit = AIR_RET, .result = sum},
+    };
+    AirCallArg cargs[2] = {{.val = fv[0], .is_f64 = 1}, {.val = bi, .is_f64 = 0}};
+    AirCall calls[1] = {{.arg_start = 0, .nargs = 2, .ret_f64 = 1}};
+    uint8_t pf64[3] = {0, 1, 0};
+    AirFunction f = {
+      .v = v, .nv = nv, .vcap = 128, .block = blk, .nb = 4, .bcap = 4,
+      .vars = vars, .nvars = NF + 2u, .argc = 3, .param_f64 = pf64, .ret_f64 = 1,
+      .calls = calls, .ncalls = 1, .call_args = cargs, .ncall_args = 2, .is_aot = 1,
+    };
+    AirCrossRequest req = {.source = srcs, .count = NF + 2u, .allocate = 1, .native_scalar_residency = 1};
+    AirMachineCode mc = {0};
+    AirCompileError err = {0};
+    assert(air_compile_cross_target(AIR_TARGET_X64_WIN64, &f, &mc, NULL, &err, &req));
+    assert(req.applied && req.allocated && req.residents >= 8);
+
+    size_t sz;
+    void *mem = s4_map_exec(&mc, &sz);
+    double (__attribute__((ms_abi)) *volatile fn)(uint64_t, double, uint64_t) = mem;
+    for (uint64_t n = 0; n <= 6; n++) {
+      double acc[NF];
+      for (unsigned j = 0; j < NF; j++) acc[j] = 1.25 + (double)(j + 1u);
+      for (uint64_t i = 0; i < n; i++) {
+        double r = (acc[0] + (double)(i & 15u)) * 2.0;
+        for (unsigned j = 0; j < NF; j++) acc[j] += r;
+      }
+      double ref = 0.0;
+      for (unsigned j = 0; j < NF; j++) ref += acc[j];
+      double got = fn(n, 1.25, 0);
+      assert(got == ref);
+    }
+    munmap(mem, sz);
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 2. Opaque AIR_RAW_ASM (explicit clobber contract) + npins (AIR_PIN_GET/SET). */
+  {
+    static const uint8_t nop_byte[1] = {0x90};
+    AirRawAsm asms[1] = {{
+      .bytes = nop_byte, .len = 1, .contract = 1,
+      .gpr_clobbers = (1u << 3) | (1u << 12), /* rbx, r12 */
+    }};
+    AirVar vars[2] = {{.type = AIR_U64}, {.type = AIR_U64}};
+    AirCrossSource srcs[2] = {
+      {.cir = 1, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+      {.cir = 2, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+    };
+    AirValue v[] = {
+      /* B0 */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 0, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 7},
+      {.op = AIR_PIN_SET, .type = AIR_U64, .a = 2, .aux = 15},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 4, .imm = 1},
+      /* B1: header if (n == 0) goto B3 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ICMP, .type = AIR_BOOL, .a = 6, .b = 7, .aux = AIR_CC_EQ},
+      /* B2: body with raw asm + pin get/set */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+      {.op = AIR_RAW_ASM, .type = AIR_U64, .aux = 0},
+      {.op = AIR_PIN_GET, .type = AIR_U64, .aux = 15},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 10, .b = 12},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 13, .imm = 1},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 1},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 12, .b = 15},
+      {.op = AIR_PIN_SET, .type = AIR_U64, .a = 16, .aux = 15},
+      {.op = AIR_SUB, .type = AIR_U64, .a = 9, .b = 15},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 18, .imm = 0},
+      /* B3: exit */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+    };
+    AirBlock blk[4] = {
+      {.start = 0, .end = 6, .exit = AIR_NEXT},
+      {.start = 6, .end = 9, .exit = AIR_JNZ, .result = 8, .target = 3},
+      {.start = 9, .end = 20, .exit = AIR_JMP, .target = 1},
+      {.start = 20, .end = 21, .exit = AIR_RET, .result = 20},
+    };
+    uint8_t pf64[1] = {0};
+    AirFunction f = {
+      .v = v, .nv = 21, .vcap = 21, .block = blk, .nb = 4, .bcap = 4,
+      .vars = vars, .nvars = 2, .argc = 1, .param_f64 = pf64,
+      .asms = asms, .nasms = 1, .npins = 1, .pin_regs = {15}, .is_aot = 1,
+    };
+    AirCrossRequest req = {.source = srcs, .count = 2, .allocate = 1, .native_scalar_residency = 1};
+    AirMachineCode mc = {0};
+    AirRelocs rel = {0};
+    AirCompileError err = {0};
+    assert(air_compile_cross(&f, &mc, &rel, &err, &req));
+    assert(req.applied && req.allocated && req.residents >= 1);
+    size_t sz;
+    void *mem = s4_map_exec(&mc, &sz);
+    uint64_t (*fn)(uint64_t) = mem;
+    /* sum_{k=0..n-1} (7 + k) = 7*n + n*(n-1)/2 */
+    for (uint64_t n = 0; n <= 10; n++)
+      assert(fn(n) == 7u * n + n * (n ? n - 1u : 0u) / 2u);
+    munmap(mem, sz);
+    air_relocs_dispose(&rel);
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 3. is_vararg + AIR_SYSV_VA_START in multi-block x64ra function. */
+  {
+    AirVar vars[2] = {{.type = AIR_U64}, {.type = AIR_U64}};
+    AirCrossSource srcs[2] = {
+      {.cir = 1, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+      {.cir = 2, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+    };
+    AirValue v[] = {
+      /* B0: va_start(&frame[0]), read reg_save_area (offset 16 in va_list) */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 0, .imm = 0},
+      {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = 0},
+      {.op = AIR_SYSV_VA_START, .type = AIR_U64, .a = 2},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 16},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 2, .b = 4},
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 5, .aux = 8}, /* reg_save_area */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 8},          /* arg1 slot in reg_save_area */
+      {.op = AIR_ADD, .type = AIR_U64, .a = 6, .b = 7},
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 8, .aux = 8}, /* first variadic arg */
+      {.op = AIR_VSET, .type = AIR_U64, .a = 9, .imm = 1},
+      /* B1: if (arg0 == 0) goto B3 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ICMP, .type = AIR_BOOL, .a = 11, .b = 12, .aux = AIR_CC_EQ},
+      /* B2: acc += arg0; arg0-- */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 15, .b = 14},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 16, .imm = 1},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 1},
+      {.op = AIR_SUB, .type = AIR_U64, .a = 14, .b = 18},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 19, .imm = 0},
+      /* B3: return acc */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+    };
+    AirBlock blk[4] = {
+      {.start = 0, .end = 11, .exit = AIR_NEXT},
+      {.start = 11, .end = 14, .exit = AIR_JNZ, .result = 13, .target = 3},
+      {.start = 14, .end = 21, .exit = AIR_JMP, .target = 1},
+      {.start = 21, .end = 22, .exit = AIR_RET, .result = 21},
+    };
+    uint8_t pf64[1] = {0};
+    AirFunction f = {
+      .v = v, .nv = 22, .vcap = 22, .block = blk, .nb = 4, .bcap = 4,
+      .vars = vars, .nvars = 2, .argc = 1, .param_f64 = pf64,
+      .frame_size = 24, .is_vararg = 1, .is_aot = 1,
+    };
+    AirCrossRequest req = {.source = srcs, .count = 2, .allocate = 1, .native_scalar_residency = 1};
+    AirMachineCode mc = {0};
+    AirCompileError err = {0};
+    assert(air_compile_cross(&f, &mc, NULL, &err, &req));
+    assert(req.applied && req.allocated);
+    size_t sz;
+    void *mem = s4_map_exec(&mc, &sz);
+    uint64_t (*fn)(uint64_t, ...) = mem;
+    assert(fn(5, UINT64_C(100)) == 100u + 15u);
+    assert(fn(0, UINT64_C(42)) == 42u);
+    munmap(mem, sz);
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 4. has_setjmp + call in multi-block x64ra function. */
+  {
+    AirVar vars[2] = {{.type = AIR_U64}, {.type = AIR_U64}};
+    AirCrossSource srcs[2] = {
+      {.cir = 1, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+      {.cir = 2, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+    };
+    AirValue v[] = {
+      /* B0 */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 0, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 1, .imm = 1},
+      /* B1: if (n == 0) goto B3 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ICMP, .type = AIR_BOOL, .a = 4, .b = 5, .aux = AIR_CC_EQ},
+      /* B2: acc = s4_sysv_helper(acc, n); n-- */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = (uintptr_t)s4_sysv_helper},
+      {.op = AIR_CALL, .type = AIR_U64, .a = 9, .aux = 0},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 10, .imm = 1},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 1},
+      {.op = AIR_SUB, .type = AIR_U64, .a = 7, .b = 12},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 13, .imm = 0},
+      /* B3 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+    };
+    AirBlock blk[4] = {
+      {.start = 0, .end = 4, .exit = AIR_NEXT},
+      {.start = 4, .end = 7, .exit = AIR_JNZ, .result = 6, .target = 3},
+      {.start = 7, .end = 15, .exit = AIR_JMP, .target = 1},
+      {.start = 15, .end = 16, .exit = AIR_RET, .result = 15},
+    };
+    AirCallArg cargs[2] = {{.val = 8}, {.val = 7}};
+    AirCall calls[1] = {{.arg_start = 0, .nargs = 2}};
+    uint8_t pf64[2] = {0, 0};
+    AirFunction f = {
+      .v = v, .nv = 16, .vcap = 16, .block = blk, .nb = 4, .bcap = 4,
+      .vars = vars, .nvars = 2, .argc = 2, .param_f64 = pf64,
+      .calls = calls, .ncalls = 1, .call_args = cargs, .ncall_args = 2,
+      .has_setjmp = 1, .is_aot = 1,
+    };
+    AirCrossRequest req = {.source = srcs, .count = 2, .allocate = 1, .native_scalar_residency = 1};
+    AirMachineCode mc = {0};
+    AirCompileError err = {0};
+    assert(air_compile_cross(&f, &mc, NULL, &err, &req));
+    assert(req.applied && req.allocated);
+    size_t sz;
+    void *mem = s4_map_exec(&mc, &sz);
+    uint64_t (*fn)(uint64_t, uint64_t) = mem;
+    uint64_t acc = 9;
+    for (uint64_t n = 4; n > 0; n--) acc = s4_sysv_helper(acc, n);
+    assert(fn(4, 9) == acc);
+    munmap(mem, sz);
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 5. x64_no_sse + AIR_STACK_SAVE/ALLOC/RESTORE + AIR_STRLEN + AIR_MEMCMP_SMALL
+   *    + AIR_ATOMIC_RMW + AIR_ATOMIC_CAS in multi-block x64ra loop. */
+  {
+    AirVar vars[3] = {{.type = AIR_U64}, {.type = AIR_U64}, {.type = AIR_U64}};
+    AirCrossSource srcs[3] = {
+      {.cir = 1, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+      {.cir = 2, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+      {.cir = 3, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+    };
+    AirValue v[] = {
+      /* B0: arg0 = ptr, arg1 = n, arg2 = str */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 2},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 0, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 1, .imm = 1},
+      {.op = AIR_STACK_SAVE, .type = AIR_U64},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 32},
+      {.op = AIR_STACK_ALLOC, .type = AIR_U64, .a = 6, .aux = 16},
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 2, .aux = 8},
+      {.op = AIR_STORE, .type = AIR_U64, .a = 7, .b = 8, .aux = 8},
+      {.op = AIR_STRLEN, .type = AIR_U64, .a = 7},
+      {.op = AIR_MEMCMP_SMALL, .type = AIR_U64, .a = 7, .b = 2, .imm = 8},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 10, .b = 11},
+      {.op = AIR_STACK_RESTORE, .type = AIR_U64, .a = 5},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 12, .imm = 2},
+      /* B1: if (n == 0) goto B3 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ICMP, .type = AIR_BOOL, .a = 15, .b = 16, .aux = AIR_CC_EQ},
+      /* B2: old = atomic_add(ptr, 3); cas(ptr, old+3, old+5); acc += old; n-- */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 2},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 3},
+      {.op = AIR_ATOMIC_RMW, .type = AIR_U64, .a = 18, .b = 21, .aux = 8},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 22, .b = 21},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 5},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 22, .b = 24},
+      {.op = AIR_ATOMIC_CAS, .type = AIR_U64, .a = 18, .b = 23, .c = 25, .aux = 8},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 20, .b = 26},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 27, .imm = 2},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 1},
+      {.op = AIR_SUB, .type = AIR_U64, .a = 19, .b = 29},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 30, .imm = 1},
+      /* B3 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 2},
+    };
+    AirBlock blk[4] = {
+      {.start = 0, .end = 15, .exit = AIR_NEXT},
+      {.start = 15, .end = 18, .exit = AIR_JNZ, .result = 17, .target = 3},
+      {.start = 18, .end = 32, .exit = AIR_JMP, .target = 1},
+      {.start = 32, .end = 33, .exit = AIR_RET, .result = 32},
+    };
+    uint8_t pf64[3] = {0, 0, 0};
+    AirFunction f = {
+      .v = v, .nv = 33, .vcap = 33, .block = blk, .nb = 4, .bcap = 4,
+      .vars = vars, .nvars = 3, .argc = 3, .param_f64 = pf64,
+      .x64_no_sse = 1, .x64_no_x87 = 1, .is_aot = 1,
+    };
+    AirCrossRequest req = {.source = srcs, .count = 3, .allocate = 1, .native_scalar_residency = 1};
+    AirMachineCode mc = {0};
+    AirCompileError err = {0};
+    assert(air_compile_cross(&f, &mc, NULL, &err, &req));
+    assert(req.applied && req.allocated && req.residents >= 2);
+    size_t sz;
+    void *mem = s4_map_exec(&mc, &sz);
+    uint64_t (*fn)(uint64_t *, uint64_t, const char *) = mem;
+    uint64_t counter = 10;
+    const char word[8] = "hello\0\0";
+    uint64_t got = fn(&counter, 4, word);
+    /* Initial acc = strlen("hello") + memcmp("hello", "hello", 8) = 5 + 0 = 5.
+     * Iter 0: counter 10->13, cas(13->15) returns 13; acc=18
+     * Iter 1: counter 15->18, cas(18->20) returns 18; acc=36
+     * Iter 2: counter 20->23, cas(23->25) returns 23; acc=59
+     * Iter 3: counter 25->28, cas(28->30) returns 28; acc=87 */
+    assert(counter == 30u && got == 87u);
+    munmap(mem, sz);
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 6. c_preserve_none multi-block x64ra verification. */
+  {
+    AirVar vars[2] = {{.type = AIR_U64}, {.type = AIR_U64}};
+    AirCrossSource srcs[2] = {
+      {.cir = 1, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+      {.cir = 2, .type = AIR_U64, .local = 1, .bits = 64, .is_unsigned = 1},
+    };
+    AirValue v[] = {
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 0, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 1},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 2, .imm = 1},
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ICMP, .type = AIR_BOOL, .a = 4, .b = 5, .aux = AIR_CC_EQ},
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 8, .b = 7},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 9, .imm = 1},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 1},
+      {.op = AIR_SUB, .type = AIR_U64, .a = 7, .b = 11},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 12, .imm = 0},
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+    };
+    AirBlock blk[4] = {
+      {.start = 0, .end = 4, .exit = AIR_NEXT},
+      {.start = 4, .end = 7, .exit = AIR_JNZ, .result = 6, .target = 3},
+      {.start = 7, .end = 14, .exit = AIR_JMP, .target = 1},
+      {.start = 14, .end = 15, .exit = AIR_RET, .result = 14},
+    };
+    uint8_t pf64[1] = {0};
+    AirFunction f = {
+      .v = v, .nv = 15, .vcap = 15, .block = blk, .nb = 4, .bcap = 4,
+      .vars = vars, .nvars = 2, .argc = 1, .param_f64 = pf64,
+      .c_preserve_none = 1, .is_aot = 1,
+    };
+    AirCrossRequest req = {.source = srcs, .count = 2, .allocate = 1, .native_scalar_residency = 1};
+    AirMachineCode mc = {0};
+    AirCompileError err = {0};
+    assert(air_compile_cross(&f, &mc, NULL, &err, &req));
+    assert(req.applied && req.allocated && req.residents >= 1);
+    air_machine_code_dispose(&mc);
+  }
+}
+
 int main(void) {
+  residency_s4_abi_asm_win64();
   residency_debug_cfi_pgo_parity();
   residency_folded_frame_subbyte();
   selected_transfer_contract();fully_covered_phi();typed_edges_and_island_contracts();

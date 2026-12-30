@@ -385,7 +385,9 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     return air_compile_fail(error,"x64_sysv backend was not enabled in this build",0);
 #endif
 #if !defined(AIR_NO_X64_WIN64) || !AIR_NO_X64_WIN64
-  case AIR_TARGET_X64_WIN64: return air_compile_x64_win64(f,out,relocs,error);
+  case AIR_TARGET_X64_WIN64:
+    if (cross) return air_compile_x64_win64_cross(f,out,relocs,error,cross,simd);
+    return air_compile_x64_win64(f,out,relocs,error);
 #else
   case AIR_TARGET_X64_WIN64:
     return air_compile_fail(error,"x64_win64 backend was not enabled in this build",0);
@@ -440,10 +442,15 @@ int air_compile_relocatable(AirTarget target, AirFunction *f, AirMachineCode *ou
   return relocs && compile(target,f,out,relocs,NULL);
 }
 
+int air_compile_cross_target(AirTarget target, AirFunction *f, AirMachineCode *out,
+                             AirRelocs *relocs, AirCompileError *error, AirCrossRequest *cross) {
+  if (error) *error=(AirCompileError){0};
+  return compile_impl(target,f,out,relocs,error,1,1,0,cross,0);
+}
+
 int air_compile_cross(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                       AirCompileError *error, AirCrossRequest *cross) {
-  if (error) *error=(AirCompileError){0};
-  return compile_impl(AIR_TARGET_X64_SYSV,f,out,relocs,error,1,1,0,cross,0);
+  return air_compile_cross_target(AIR_TARGET_X64_SYSV,f,out,relocs,error,cross);
 }
 
 int air_compile_cross_simd(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,

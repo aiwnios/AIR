@@ -1,19 +1,15 @@
 #include "private.h"
-#if !AIR_X64_WIN64
 #include "air/block_cross_ssa.h"
 #if AIR_EXPERIMENTAL_DEMAND_BITS
 #include "air/block_demand_bits.h"
 #endif
-#endif
 #include "air/block_sched.h"
 #include "air/block_aa.h"
 #include "air/x64_layout.h"
-#if !AIR_X64_WIN64
 #include "air/x64_cross_alloc.h"
 #include "air/x64_ra_licm.h"
 #include "air/x64_phase.h"
 #include "air/x64_ra_ssa.h"
-#endif
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
 #include "air/block_tco.h"
@@ -156,12 +152,12 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out,
   return x64_codegen_assigned(f, a, out, relocs, error, NULL, 0, NULL);
 }
 
-#if !AIR_X64_WIN64
 /* Nothing borrowed from the scheduled function may remain mutated by a
- * rejected plan. SSA literal edits are journaled and restored by air_cross_free. In particular sibling marking changes call records,
+ * rejected plan. SSA literal edits are journaled and restored by air_cross_free.
+ * In particular sibling marking changes call records,
  * and a failed local allocation must not leave the retry stale stats. */
 static int x64_cross_edge_enabled(const AirFunction *f, const AirCrossRequest *r, int simd) {
-  return f->is_aot && !simd && r->source && r->count && r->allocate &&
+  return !AIR_X64_WIN64 && f->is_aot && !simd && r->source && r->count && r->allocate &&
       air_function_feature_enabled(f, AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS) &&
       !f->nasms && !f->npins && !f->has_setjmp && !f->x64_gnu_setjmp &&
       !f->x64_cfi && !f->x64_debug && !f->block_counts && !f->branch_prob &&
@@ -185,7 +181,7 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
     if(epoch){plan.freq=*epoch;*epoch=(X64RegionFreq){0};}}
   if (!air_cross_build_mode(&x, f, &trial, simd))
     goto done;
-  if (residency && !simd && trial.use_loop_invariants) {
+  if (residency && !simd && trial.use_loop_invariants && !f->has_setjmp && !f->npins) {
     if (!plan.freq.consistent && !x64_region_freq_build_mode(f, &x.graph, &plan.freq, 1))
       goto done;
     clock_t licm_start = air_x64_phase_begin();
@@ -312,7 +308,6 @@ static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCod
   }
   return 0;
 }
-#endif
 
 #define X64_INTERNAL_VALID(fn) ((fn)->skip_verify || air_valid(fn))
 
@@ -332,7 +327,6 @@ static void x64_trace_sched(AirFunction *f,AirSchedStats tbaa_stats){
             tbaa_stats.apter64_regions+tbaa_stats.csr_regions,
             tbaa_stats.tbaa_edges_skipped,vranges);
   }
-#if !AIR_X64_WIN64
 /* Scheduler mutation journal. Its optimizer can compact AIR, renumber shared
  * argument tables, and forward memory into AirVar reads. Closed raw labels
  * acquire machine offsets during emission. Restore the complete write set
@@ -375,7 +369,6 @@ static int x64_trial_schedule(AirFunction *f,AirAllocation *a,const AirSchedTarg
   }
 done:free(save);free(pressure);air_flow_free(&g);x64_region_freq_free(&rf);return ok;
 }
-#endif
 static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                           AirCompileError *error, AirCrossRequest *cross, int simd) {
   if (!x64_validate_fn(f, error)) return 0;
@@ -391,9 +384,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   }
   int db_mode=__atomic_load_n(&air_db_policy,__ATOMIC_RELAXED);
 #endif
-#if !AIR_X64_WIN64
   if (simd && (!air_flow_safe(f) || !air_cross_vectors(f))) return 0;
-#endif
   (void)air_rewrite_loop_idioms(f);
   AirAllocation a = {0};
   AirTarget sched_target = AIR_X64_WIN64 ? AIR_TARGET_X64_WIN64 : AIR_TARGET_X64_SYSV;
@@ -420,10 +411,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     }
     if (vs.forwards || vs.copies_dead || vs.reg_phis) ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
   }
-  int replace_licm=0;
-#if !AIR_X64_WIN64
-  replace_licm=cross&&cross->allocate&&cross->use_loop_invariants&&!simd&&x64ra_requested(f,cross);
-#endif
+  int replace_licm=cross&&cross->allocate&&cross->use_loop_invariants&&!simd&&x64ra_requested(f,cross);
   if (ok && !replace_licm && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_LICM)) {
     /* One bounded hoist, and no speculation of C memory (even private
        frame storage). The opt-in wide path admits calls and switches. */
@@ -465,10 +453,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   /* Pressure-aware scheduling budget: compute the actual local GPR and XMM
    * pool left after cross-block AirVars claim callee-saved GPRs and XMM homes,
    * so high-pressure blocks trigger live-range shortening before allocation. */
-  int want_residency=0;
-#if !AIR_X64_WIN64
-  want_residency=cross&&cross->allocate&&!simd&&x64ra_requested(f,cross);
-#endif
+  int want_residency=cross&&cross->allocate&&!simd&&x64ra_requested(f,cross);
   if (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) {
     unsigned n_gpr_vars = 0, n_xmm_vars = 0;
     for (unsigned vi = 0; vi < f->nvars; vi++) {
@@ -523,7 +508,6 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     tbaa_trace = getenv("AIR_TBAA_TRACE") != NULL ? 1 : 0;
     __atomic_store_n(&tbaa_trace_init, tbaa_trace, __ATOMIC_RELEASE);
   }
-#if !AIR_X64_WIN64
   if(ok&&want_residency&&x64_trial_schedule(f,&a,&tgt,sched_mode,cross,out,relocs,tbaa_trace)) {
     air_release_allocation(&a);
 #if !AIR_X64_WIN64
@@ -533,10 +517,8 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
 #endif
     return 1;
   }
-#endif
   ok=ok&&air_schedule_with_residency(f,&a,&tgt,sched_mode,tbaa_trace?&tbaa_stats:NULL,NULL,NULL);
   if(tbaa_trace)x64_trace_sched(f,tbaa_stats);
-#if !AIR_X64_WIN64
   /* No renumbering between constructing SSA and destroying it for RA.
    * Keep the scheduled function intact on any unsupported input or OOM. */
   AirCrossLower lowered = {0};
@@ -572,11 +554,9 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     }
     air_cross_free(&x);
   }
-#endif
   if (ok && f->ncalls) (void)air_mark_sibling_tail_calls(f);
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);
-#if !AIR_X64_WIN64
   if (f != scheduled) {
     scheduled->x64_frame_base_disp = f->x64_frame_base_disp;
     scheduled->x64_clob_valid = f->x64_clob_valid;
@@ -585,7 +565,6 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     f = scheduled;
   }
   air_cross_dispose(&lowered);
-#endif
   air_release_allocation(&a);
 #if !AIR_X64_WIN64
   if(ok && f==&guarded){
@@ -602,11 +581,11 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
 int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
   return x64_entry_impl(f, out, relocs, error, NULL, 0);
 }
-#if !AIR_X64_WIN64
-int air_compile_x64_sysv_cross(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
-                               AirCompileError *error, AirCrossRequest *cross, int simd) {
+int AIR_X64_CROSS_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
+                        AirCompileError *error, AirCrossRequest *cross, int simd) {
   return x64_entry_impl(f, out, relocs, error, cross, simd);
 }
+#if !AIR_X64_WIN64
 
 /* Tiered-JIT Cross-SSA codegen on already-optimized/scheduled IR: colors
  * private scalar machine-word/FP slots together with concrete 16/32/64B
@@ -622,7 +601,7 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
     __atomic_store_n(&tier_res_init, tier_res, __ATOMIC_RELEASE);
   }
   if (f && f->nvars && f->nb >= 2 && f->nb <= 512 && f->nvars <= 256 &&
-      !f->x64_no_sse && !f->nasms &&
+      !f->nasms &&
       air_flow_safe_ex(f, tier_res > 0, tier_res > 0)) {
     for (unsigned i = 0; i < f->nv; ++i)
       if (f->v[i].op == AIR_NOP)
@@ -630,7 +609,7 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
     int has_svec = 0;
     for (unsigned i = 0; i < f->nvars; ++i)
       if (f->vars[i].type == AIR_SVEC) { has_svec = 1; break; }
-    int simd = has_svec ? air_cross_vectors(f) : 0;
+    int simd = has_svec && !f->x64_no_sse ? air_cross_vectors(f) : 0;
     if (!has_svec || simd) {
       AirCrossSource src_stack[64];
       AirCrossSource *srcs = (f->nvars <= 64u)
@@ -647,17 +626,17 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
                 .is_unsigned = (vt == AIR_U64 || vt == AIR_BOOL) ? 1u : 0u};
           }
         }
-        int use_res = !simd && tier_res > 0;
+        int use_res = tier_res > 0;
         AirCrossRequest req = {.source = srcs, .count = f->nvars, .allocate = 1,
                                .native_scalar_residency = use_res,
-                               .use_loop_invariants = tier_res >= 2};
+                               .use_loop_invariants = tier_res >= 2 && !simd};
         int ok = 0;
         if (use_res) {
           AirFlow g = {0};
           X64RegionFreq rf = {0};
-          if (air_cross_prepare_flow_mode(f, &g, 0, 1) &&
+          if (air_cross_prepare_flow_mode(f, &g, simd, 1) &&
               x64_region_freq_build_mode(f, &g, &rf, 1))
-            ok = x64_cross_try_mode(f, &req, out, relocs, 0, 0, 1, &g, &rf, NULL);
+            ok = x64_cross_try_mode(f, &req, out, relocs, simd, 0, 1, &g, &rf, NULL);
           air_flow_free(&g);
           x64_region_freq_free(&rf);
         } else {

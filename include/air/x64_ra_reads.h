@@ -38,7 +38,7 @@ static int x64ra_read_leaf(X64Ra *p,const AirFunction *f,const AirAllocation *a,
   const AirValue *v=f->v+vi;
   if(v->op==AIR_IMM||v->op==AIR_FRAME_ADDR)return 1;
   if(a->spill[vi]==X64_REMAT&&(v->op==AIR_DATA_ADDR||v->op==AIR_SHORT_ADDR||
-     v->op==AIR_LADDR))return 1; /* relocation-only recomputation */
+     v->op==AIR_LADDR||v->op==AIR_X64_ABS_ADDR32||v->op==AIR_PIN_ADDR))return 1; /* relocation-only recomputation */
   /* The caller uses the terminal read position to prove a mutable alias
    * stays clean. Never accept a missing ordinary value or a folded shape
    * whose actual machine children we cannot enumerate. */
@@ -100,8 +100,10 @@ static int x64ra_record_reads(X64Ra *p,const AirFunction *f,const AirAllocation 
       unsigned ids[5],n=x64_machine_inputs(v,L,i,ids);
       const X64AddrPlan *ap=L->n_addr_plans?x64_addr_plan_at(L,i,0):NULL;
       int address=v->op==AIR_LOAD||v->op==AIR_STORE||v->op==AIR_V128_LOAD||
-        v->op==AIR_V128_STORE||v->op==AIR_MEMSET_SMALL||
-        v->op==AIR_MEMCPY_SMALL||v->op==AIR_PREFETCH;
+        v->op==AIR_V128_STORE||v->op==AIR_V128_BIN_RR||v->op==AIR_MEMSET_SMALL||
+        v->op==AIR_MEMCPY_SMALL||v->op==AIR_MEMCMP_SMALL||v->op==AIR_STRLEN||
+        v->op==AIR_ATOMIC_RMW||v->op==AIR_ATOMIC_CAS||v->op==AIR_SYSV_VA_START||
+        v->op==AIR_PREFETCH;
       for(unsigned j=0;j<n;j++){
         int addr=(ap&&(j<2||ap->is_lea))||(address&&j==0)||
           (v->op==AIR_MEMCPY_SMALL&&j<n-1);

@@ -41,3 +41,5 @@ int air_compile_cross_simd(AirFunction *, AirMachineCode *, AirRelocs *,
                            AirCompileError *, AirCrossRequest *);
 int air_compile_cross(AirFunction *, AirMachineCode *, AirRelocs *,
                       AirCompileError *, AirCrossRequest *);
+int air_compile_cross_target(AirTarget, AirFunction *, AirMachineCode *, AirRelocs *,
+                             AirCompileError *, AirCrossRequest *);

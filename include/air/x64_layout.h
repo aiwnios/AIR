@@ -9797,17 +9797,19 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
       }
       case AIR_MEMCHR: {
         unsigned out = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-        unsigned t[7], nt = 0, pushed[4], np = 0;
+        unsigned t[7], nt = 0, pushed[5], np = 0;
         unsigned pool[3] = {L->tmp0, L->tmp1, L->tmp2};
         for (unsigned j = 0; j < 3; j++)
           if (pool[j] != out) t[nt++] = pool[j];
-        unsigned cand[4] = {3, 12, 13, 14};
-        for (unsigned j = 0; j < 4 && nt < 7; j++)
-          if (cand[j] != out) {
-            pushed[np++] = cand[j];
-            x64_push(s, cand[j]);
-            t[nt++] = cand[j];
+        unsigned cand[7] = {3, 12, 13, 14, 15, 6, 7};
+        for (unsigned j = 0; j < 7 && nt < 7; j++) {
+          unsigned r = cand[j];
+          if (r != out && r != L->tmp0 && r != L->tmp1 && r != L->tmp2) {
+            pushed[np++] = r;
+            x64_push(s, r);
+            t[nt++] = r;
           }
+        }
         if (nt < 7) { s->failed = 1; break; }
         unsigned sa = x64_read_gpr(s, f, a, L, v->a, t[0]);
         unsigned sc = x64_read_gpr(s, f, a, L, v->c, t[1]);
@@ -9822,17 +9824,19 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
       }
       case AIR_STRLEN: {
         unsigned out = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-        unsigned t[6], nt = 0, pushed[3], np = 0;
+        unsigned t[6], nt = 0, pushed[4], np = 0;
         unsigned pool[3] = {L->tmp0, L->tmp1, L->tmp2};
         for (unsigned j = 0; j < 3; j++)
           if (pool[j] != out) t[nt++] = pool[j];
-        unsigned cand[3] = {3, 12, 13};
-        for (unsigned j = 0; j < 3 && nt < 6; j++)
-          if (cand[j] != out) {
-            pushed[np++] = cand[j];
-            x64_push(s, cand[j]);
-            t[nt++] = cand[j];
+        unsigned cand[7] = {3, 12, 13, 14, 15, 6, 7};
+        for (unsigned j = 0; j < 7 && nt < 6; j++) {
+          unsigned r = cand[j];
+          if (r != out && r != L->tmp0 && r != L->tmp1 && r != L->tmp2) {
+            pushed[np++] = r;
+            x64_push(s, r);
+            t[nt++] = r;
           }
+        }
         if (nt < 6) { s->failed = 1; break; }
         unsigned sa = x64_read_gpr(s, f, a, L, v->a, t[0]);
         x64_push(s, sa);

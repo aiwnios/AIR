@@ -294,6 +294,81 @@ def main() -> int:
             if run(str(pgo_exe), cwd=work).stdout.strip() != ref:
                 raise RuntimeError(f"{opt}-pgo-use: oracle mismatch")
 
+        # 5. Slice S4 C23 gates: -mno-sse, variadic va_start, inline asm, atomics, VLA.
+        s4_unit = work / "s4_unit.c"
+        s4_driver = work / "s4_driver.c"
+        s4_unit.write_text(r"""
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdint.h>
+
+uint64_t s4_vararg_sum(unsigned n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    uint64_t acc = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        acc += va_arg(ap, uint64_t) * (uint64_t)(i + 1u);
+    }
+    va_end(ap);
+    return acc;
+}
+
+uint64_t s4_inline_asm_loop(unsigned n, uint64_t seed) {
+    uint64_t acc = seed;
+    for (unsigned i = 0; i < n; ++i) {
+        uint64_t x = acc ^ (uint64_t)i;
+        __asm__ volatile("nop" : "+r"(x) : : "rbx", "r12");
+        acc = (acc * 5ull) ^ x;
+    }
+    return acc;
+}
+
+uint64_t s4_atomic_vla_loop(unsigned n, _Atomic uint64_t *ctr) {
+    unsigned len = n + 4u;
+    uint64_t buf[len];
+    uint64_t acc = 0;
+    for (unsigned i = 0; i < len; ++i) {
+        buf[i] = atomic_fetch_add(ctr, (uint64_t)(i + 1u));
+        acc ^= buf[i] + (uint64_t)i;
+    }
+    return acc ^ buf[len - 1u];
+}
+""")
+        s4_driver.write_text(r"""
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+
+extern uint64_t s4_vararg_sum(unsigned, ...);
+extern uint64_t s4_inline_asm_loop(unsigned, uint64_t);
+extern uint64_t s4_atomic_vla_loop(unsigned, _Atomic uint64_t *);
+
+int main(void) {
+    _Atomic uint64_t ctr = 10;
+    uint64_t a = s4_vararg_sum(4u, 10ull, 20ull, 30ull, 40ull);
+    uint64_t b = s4_inline_asm_loop(12u, 0x123456789abcdef0ull);
+    uint64_t c = s4_atomic_vla_loop(8u, &ctr);
+    printf("%016llx %016llx %016llx %llu\n",
+           (unsigned long long)a, (unsigned long long)b,
+           (unsigned long long)c, (unsigned long long)atomic_load(&ctr));
+    return 0;
+}
+""")
+        run("gcc", "-O0", str(s4_unit), str(s4_driver), "-o", "s4_oracle", cwd=work)
+        s4_ref = run("./s4_oracle", cwd=work).stdout.strip()
+        for tag, extra in (("o2", []), ("o2-nosse", ["-mno-sse"])):
+            obj = work / f"s4_{tag}.o"
+            res = run(cc, "-O2", *extra, "-c", str(s4_unit), "-o", str(obj), cwd=work, env=trace_env)
+            got = applied_fns(res.stderr)
+            want = {"s4_vararg_sum", "s4_inline_asm_loop", "s4_atomic_vla_loop"}
+            if not (want <= got):
+                raise RuntimeError(f"s4-{tag}: missing x64ra functions: got={got}\n{res.stderr.decode()}")
+            exe = work / f"s4_run_{tag}"
+            run("gcc", "-O0", str(obj), str(s4_driver), "-o", str(exe), cwd=work)
+            out = run(str(exe), cwd=work).stdout.strip()
+            if out != s4_ref:
+                raise RuntimeError(f"s4-{tag}: oracle mismatch {out} != {s4_ref}")
+
     print("air_c23_x64ra_gates: ok")
     return 0
 

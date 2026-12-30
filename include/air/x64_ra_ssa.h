@@ -73,14 +73,12 @@ static int x64ra_edge_stage(AirCrossLower *l,unsigned e,unsigned ord,unsigned b,
 }
 static int x64ra_prepare(X64Ra *p,AirCross *x,AirCrossLower *l) {
   const AirFunction *f=x->f;unsigned size=x->max_id+1u;
-  if(!f->nv||!f->nb||f->nv>65536u||f->nb>4096u||f->nvars>4096u||f->npins||
-     f->has_setjmp||f->x64_gnu_setjmp||f->abi_profile||f->c_preserve_none||
-     f->is_vararg||f->sysv_ret_abi||f->bc_fail_fn||
-     f->x64_no_sse||f->x64_no_x87||x->graph.n!=f->nb)return 0;
-  for(unsigned j=0;j<f->ncalls;j++)
-    if(f->calls[j].x64_ms_abi||f->calls[j].x64_preserve_none||f->calls[j].x64_tls_gd)return 0;
-  for(unsigned j=0;j<f->nasms;j++)if(!air_x64_elf_label(f->asms+j))return 0;
-  if(f->nasms&&!air_closed_elf_labels_after_valid(f,NULL))return 0;
+  if(!f->nv||!f->nb||f->nv>65536u||f->nb>4096u||f->nvars>4096u||
+     f->x64_gnu_setjmp||f->abi_profile||f->bc_fail_fn||
+     x->graph.n!=f->nb)return 0;
+  int has_elf_label=0;
+  for(unsigned j=0;j<f->nasms;j++)if(air_x64_elf_label(f->asms+j))has_elf_label=1;
+  if(has_elf_label&&!air_closed_elf_labels_after_valid(f,NULL))return 0;
   if(!x64_cross_collapse(x)||(!p->freq.consistent&&!x64_region_freq_build_mode(f,&x->graph,&p->freq,1)))return 0;
   p->x=x;p->l=l;const char *trace=getenv("AIR_RA_TRACE");p->trace=trace?(trace[0]=='3'?3:trace[0]=='2'?2:1):0;
   p->opaque=x->max_id+1u;p->frames=p->opaque+f->nvars;p->extra=p->frames+X64_FRAME_WORDS;
@@ -294,16 +292,29 @@ static int x64ra_ranges(X64Ra *p,const AirFunction *f) {
 static int x64ra_roles(const AirFunction *f,unsigned i,X64Layout *l,unsigned *gm,unsigned *xm) {
   const AirValue *v=f->v+i;*gm=*xm=0;
   switch(v->op) {
-  case AIR_CALL:
-    *gm=x64_call_clob_mask(f,i,0,~x64_call_clobber_gprs()&0xffffu);
-    *xm=x64_call_clob_mask(f,i,1,0);return 1;
-  case AIR_RAW_ASM:
-    return air_x64_elf_label(f->asms+v->aux);
+  case AIR_CALL: {
+    const AirCall *c=f->calls+v->aux;
+    if(f->has_setjmp||c->x64_preserve_none){*gm=0xffffu;*xm=0xffffu;}
+    else if(AIR_X64_WIN64){*gm=x64_call_clobber_gprs();*xm=x64_call_clobber_fprs();}
+    else{*gm=x64_call_clob_mask(f,i,0,~x64_call_clobber_gprs()&0xffffu);
+         *xm=x64_call_clob_mask(f,i,1,0);}
+    return 1;
+  }
+  case AIR_RAW_ASM: {
+    uint32_t g=0,x=0;
+    if(!air_x64_elf_label(f->asms+v->aux))x64_raw_asm_clobbers(f->asms+v->aux,&g,&x);
+    *gm=g;*xm=x;return 1;
+  }
   case AIR_SHL:case AIR_SHR:case AIR_SAR:if(f->v[v->b].op!=AIR_IMM)*gm=1u<<1;return 1;
   case AIR_SDIV:case AIR_SMOD:case AIR_UDIV:case AIR_UMOD:case AIR_UMULHI:
     *gm=AIR_X64_WORD_DIV_FIXED_MASK;return 1;
-  case AIR_MEMCHR:case AIR_BOUNDS_CHECK:*gm=x64_call_clobber_gprs();*xm=0xffff;return 1;
-  case AIR_PREFETCH:case AIR_MEMCPY_SMALL:case AIR_MEMSET_SMALL:case AIR_X64_PAUSE:
+  case AIR_ATOMIC_RMW:case AIR_ATOMIC_CAS:
+    *gm=1u<<0;return 1;
+  case AIR_MEMCHR:case AIR_STRLEN:case AIR_BOUNDS_CHECK:*gm=x64_call_clobber_gprs();*xm=0xffff;return 1;
+  case AIR_PREFETCH:case AIR_MEMCPY_SMALL:case AIR_MEMSET_SMALL:case AIR_MEMCMP_SMALL:
+  case AIR_X64_PAUSE:case AIR_SYSV_VA_START:case AIR_STACK_ALLOC:case AIR_STACK_SAVE:
+  case AIR_STACK_RESTORE:case AIR_PIN_GET:case AIR_PIN_SET:case AIR_PIN_ADDR:
+  case AIR_X64_ABS_ADDR32:
   case AIR_SHORT_ADDR:case AIR_DATA_ADDR:case AIR_FRAME_ADDR:case AIR_LADDR:
   case AIR_NOP:case AIR_ARG:case AIR_IMM:case AIR_COPY:case AIR_VGET:case AIR_VSET:
   case AIR_LOAD:case AIR_STORE:case AIR_ADD:case AIR_SUB:case AIR_MUL:case AIR_AND:
@@ -316,7 +327,7 @@ static int x64ra_roles(const AirFunction *f,unsigned i,X64Layout *l,unsigned *gm
   case AIR_FNEG:case AIR_FABS:case AIR_FSQRT:case AIR_FCONVERT:
   case AIR_X64_ROR_IMM:case AIR_X64_CTZ:case AIR_X64_TZCNT:case AIR_X64_BSR32:
   case AIR_X64_BSR64:case AIR_X64_BMI:case AIR_X64_CRC32:
-  case AIR_V128_LOAD:case AIR_V128_STORE:case AIR_V128_LANE_RR:
+  case AIR_V128_LOAD:case AIR_V128_STORE:case AIR_V128_BIN_RR:case AIR_V128_LANE_RR:
   case AIR_V128_SPLAT_RR:case AIR_V256_FMADD_RR:case AIR_VEC_CMP_MASK:
   case AIR_SVEC_REDUCE:case AIR_V128_BIN_MEM:case AIR_V128_LANE_MEM:
   case AIR_V256_LANE_MEM:case AIR_V128_FMA_ACCUM_MEM:
@@ -830,7 +841,7 @@ done:free(vmap);free(out);free(in);free(queued);free(reach);free(seen_b);free(of
 static int x64ra_call_bridgeable(X64Ra *p,const AirFunction *f,X64Layout *L,
                                  unsigned id,unsigned vi,X64RaSeg s,unsigned mark) {
   const AirValue *v=f->v+vi;const AirCall *c=f->calls+v->aux;
-  if(s.start>=mark||s.end<=mark+1u||c->is_sibling_tail||c->x64_preserve_none||
+  if(f->has_setjmp||s.start>=mark||s.end<=mark+1u||c->is_sibling_tail||c->x64_preserve_none||
      c->x64_tls_gd||c->x64_ms_abi||c->sysv_ret_abi||p->bank.obj[id].kind==2||
      p->bank.obj[id].kind>=5)return 0;
   (void)L;if(p->parallel_call[vi])return 1;
@@ -848,10 +859,11 @@ static unsigned x64ra_add_prices(X64RaBank *b,const uint32_t *cost){
   unsigned k=++b->nprice;memcpy(b->prices[k],cost,sizeof *b->prices);return k;
 }
 static void x64ra_constraints(X64Ra *p,const AirFunction *f,const AirAllocation *a,X64Layout *L,unsigned first) {
-  unsigned gm=0,xm=0;
-  for(unsigned j=0;j<L->abi.n_callee_gprs;j++)p->bank.saved|=1u<<L->abi.callee_gprs[j];
-  gm=(p->bank.saved|0x3c6u)&~((1u<<L->tmp0)|(1u<<L->tmp1)|(1u<<L->tmp2)|L->pinned_mask);
-  xm=0xffffu&~((1u<<x64_xmm_tmp0)|(1u<<x64_xmm_tmp1));
+  unsigned cs_g=0,gm=0,xm=0;
+  for(unsigned j=0;j<L->abi.n_callee_gprs;j++)cs_g|=1u<<L->abi.callee_gprs[j];
+  if(!f->c_preserve_none)p->bank.saved|=cs_g;
+  gm=(cs_g|x64_call_clobber_gprs())&~((1u<<4)|(1u<<5)|(1u<<L->tmp0)|(1u<<L->tmp1)|(1u<<L->tmp2)|L->pinned_mask);
+  xm=f->x64_no_sse?0u:(0xffffu&~((1u<<x64_xmm_tmp0)|(1u<<x64_xmm_tmp1)));
   p->mask[0]=gm;p->mask[1]=xm;
   unsigned max_lastarg[2]={0,0};
   for(unsigned c=0;c<2;c++)for(unsigned r=0;r<16;r++)
@@ -1439,7 +1451,7 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
   {uint64_t need=64ull*(p->bank.ns+p->bank.n+32u);if(p->bank.budget<need)p->bank.budget=need;}
   p->canonical=malloc((size_t)f->nv*sizeof *p->canonical);
   if(!p->canonical)return 0;memcpy(p->canonical,p->map,(size_t)f->nv*sizeof *p->canonical);
-  if(f->frame_size>=8&&!f->nasms) {
+  if(f->frame_size>=8&&!f->nasms&&!f->has_setjmp&&!f->npins) {
     uint8_t *cache=calloc((size_t)2*f->nb,1);
     if(!cache)return 0;
     uint8_t *reachable=cache;
@@ -1483,6 +1495,12 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
   for(unsigned id=1;id<=p->bank.n;id++){
     X64RaObj *o=p->bank.obj+id;
     if(o->color>=0&&!o->cls&&(p->bank.saved&(1u<<o->color)))a->saved_gprs|=1u<<o->color;
+#if AIR_X64_WIN64
+    if(o->color>=0&&o->cls){
+      for(unsigned j=0;j<(unsigned)x64_abi.n_saved_xmms;j++)
+        if(x64_abi.saved_xmms[j]==o->color){a->saved_xmms|=1u<<o->color;break;}
+    }
+#endif
     if(p->trace>1&&o->first&&o->benefit)
       fprintf(stderr,"ssa-residency obj=%u kind=%u origin=%u benefit=%llu legal=%x reg=%d stack=%d bridge=%u\n",
         id,o->kind,o->origin,(unsigned long long)o->benefit,o->mask,o->color,o->slot,o->bridge);
@@ -1583,8 +1601,7 @@ static int x64ra_can_run(const AirFunction *f) {
   /* Known unsupported metadata must retain its established allocator,
    * line map and rollback policy from before scheduling, not merely
    * fail a new trial and silently lose the old native request. */
-  if(f->abi_profile||f->npins||f->has_setjmp||f->is_vararg||f->sysv_ret_abi||
-     f->x64_gnu_setjmp||f->bc_fail_fn||f->c_preserve_none||f->x64_no_sse||f->x64_no_x87)return 0;
+  if(f->abi_profile||f->x64_gnu_setjmp||f->bc_fail_fn||x64_pair_returns(f))return 0;
   return 1;
 }
 static int x64ra_requested(const AirFunction *f,const AirCrossRequest *req) {

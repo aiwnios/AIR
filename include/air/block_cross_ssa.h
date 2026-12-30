@@ -729,8 +729,8 @@ static inline int air_cross_refresh_flow_mode(const AirFunction *f,AirFlow *g,un
       if(nj>65536u/nt)goto done;}
     else for(unsigned i=0;i<f->nv;++i)if(f->v[i].op==AIR_RAW_ASM||f->v[i].op==AIR_LADDR)goto done;
   } else {
-    if(f->nasms)goto done;
-    for(unsigned i=0;i<f->nv;++i)if(f->v[i].op==AIR_RAW_ASM||f->v[i].op==AIR_LADDR)goto done;
+    if(!allow_meta&&f->nasms)goto done;
+    for(unsigned i=0;i<f->nv;++i)if(f->v[i].op==AIR_LADDR||(!allow_meta&&f->v[i].op==AIR_RAW_ASM))goto done;
   }
   ok=air_flow_refresh_values(g,f,cap,targets,nt)&&air_flow_index(g);
 done:free(targets);return ok;

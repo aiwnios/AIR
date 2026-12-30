@@ -434,11 +434,12 @@ clear:
  * consumers that project or remap them cleanly (e.g. x64ra residency). */
 static inline int air_flow_safe_ex(const AirFunction *f,int line_preserving,int allow_meta) {
   if (!f || !f->nb || !f->nv || f->nv > AIR_MAX_VALUES || f->nb > AIR_MAX_BLOCKS ||
-      f->nvars > AIR_MAX_VALUES || f->npins || f->has_setjmp || f->x64_gnu_setjmp ||
+      f->nvars > AIR_MAX_VALUES || f->x64_gnu_setjmp ||
       f->bc_fail_fn || f->ncir_hazard_certs ||
-      (!allow_meta && (f->block_counts || f->branch_prob || f->x64_cfi ||
+      (!allow_meta && (f->npins || f->has_setjmp || f->is_vararg ||
+                       f->block_counts || f->branch_prob || f->x64_cfi ||
                        (f->x64_debug&&!line_preserving))) ||
-      f->is_vararg || !air_function_descriptor_valid(f))
+      !air_function_descriptor_valid(f))
     return 0;
   /* Shared descriptor slices must not multiply verifier work. */
   unsigned budget = AIR_MAX_VALUES;
@@ -472,10 +473,10 @@ static inline int air_flow_safe_mode(const AirFunction *f,int line_preserving) {
 static inline int air_flow_safe(const AirFunction *f) {return air_flow_safe_ex(f,0,0);}
 
 static inline int air_flow_direct_ex(const AirFunction *f, AirFlow *g, int allow_meta) {
-  if (!air_flow_safe_ex(f, allow_meta, allow_meta) || f->nasms)
+  if (!air_flow_safe_ex(f, allow_meta, allow_meta) || (!allow_meta && f->nasms))
     return 0;
   for (unsigned i = 0; i < f->nv; i++)
-    if (f->v[i].op == AIR_LADDR || f->v[i].op == AIR_RAW_ASM)
+    if (f->v[i].op == AIR_LADDR || (!allow_meta && f->v[i].op == AIR_RAW_ASM))
       return 0;
   return air_flow_build(f, g, NULL, 0);
 }

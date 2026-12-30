@@ -3272,10 +3272,19 @@ static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped,
   return true;
 }
 static bool c23_cross_safe(const CirFn *f,const CirOptions *o){
-  CirOptions relaxed=*o;
-  relaxed.debug_input=NULL;
-  relaxed.async_unwind=false;
-  return c23_passes_safe(f,&relaxed,false,false);
+  if(o->code_model==CIR_ABSOLUTE_KERNEL||f->noipa)return false;
+  for(size_t j=0;j<f->len;j++)for(size_t k=0;k<f->blocks[j].len;k++){
+    const CirInst *i=&f->blocks[j].inst[k];
+    if(i->type.flags&CIR_VOLATILE)return false;
+    switch(i->op){
+    case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:
+    case CIR_GNU_SETJMP:case CIR_GNU_LONGJMP:
+    case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
+      return false;
+    default:break;
+    }
+  }
+  return true;
 }
 /* Keep the builtin an opaque, ordinary call so neither code stores nor
    following execution can move across it. COMDAT gives all translation

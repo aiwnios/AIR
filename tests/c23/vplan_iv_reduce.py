@@ -78,9 +78,10 @@ def packed_loop(body, reg):
         m=re.match(r"\s*([0-9a-f]+):\s+(\S.*)",line)
         if m: lines.append((int(m[1],16),m[2]))
     for addr,op in lines:
-        br=re.match(r"j(?:ae|nb)\s+([0-9a-f]+)\s+<",op)
+        br=re.match(r"j(?:ae|nb|mp)\s+([0-9a-f]+)\s+<",op)
         if not br: continue
         target=int(br[1],16)
+        if target>=addr: continue
         loop=[ins for a,ins in lines if target<=a<=addr]
         if any("psubq" in ins and reg in ins for ins in loop):
             assert all(("(" not in ins or ins.startswith("lea")) and not ins.startswith(("push","pop","call"))
