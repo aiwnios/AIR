@@ -419,6 +419,7 @@ typedef struct {
   bool tail_framed_locals; /* checked private PN homes with the actual RBP reservation retained */
   bool tail_handler_homes; /* native checked scalar handler with real debug lines */
   bool large_dispatch_leaves; /* native source-only: private aggregate leaf budget */
+  bool wrapv; /* -fwrapv / -fno-strict-overflow: suppress AIR_FLAG_NSW on signed ops */
 } CirOptions;
 
 CirType cir_type(const Type *t);

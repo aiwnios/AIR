@@ -1038,6 +1038,11 @@ static int air_valid(const AirFunction *f) {
                                         v->aux || v->imm)) return 0;
       if (v->op == AIR_RAW_ASM && (unsigned)v->aux >= f->nasms)
         return 0;
+      if (v->flags & (uint8_t)~AIR_VALUE_KNOWN_FLAGS)
+        return 0;
+      if (v->flags && v->op != AIR_NOP &&
+          (!air_op_allows_wrap_flags(v->op) || !air_int_width(v->type)))
+        return 0;
       if (has_f32 && !air_f32_operands_valid(f,v,arity))
         return 0;
     }
@@ -3700,6 +3705,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
             air_fold_fp_un(v->op, v->type, a->type, a->imm, &folded)) {
           v->op = AIR_IMM;
           v->imm = folded;
+          v->flags = 0;
           continue;
         }
       }
@@ -3755,6 +3761,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
             v->imm = v->op == AIR_ICMP
                          ? air_fold_icmp((AirCc)v->aux, 0, 0) : 0;
             v->op = AIR_IMM;
+            v->flags = 0;
             continue;
           }
         }
@@ -3766,6 +3773,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
           if (air_is_zero_rhs(v->op, rhs->imm)) {
             v->op = AIR_IMM;
             v->imm = 0;
+            v->flags = 0;
             continue;
           }
         }
@@ -3775,11 +3783,13 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
               v->op == AIR_SHL || v->op == AIR_SHR || v->op == AIR_SAR) {
             v->imm = air_fold_bin(v->op, a->imm, rhs->imm);
             v->op = AIR_IMM;
+            v->flags = 0;
             continue;
           }
           if (v->op == AIR_ICMP) {
             v->imm = air_fold_icmp((AirCc)v->aux, a->imm, rhs->imm);
             v->op = AIR_IMM;
+            v->flags = 0;
             continue;
           }
         }
@@ -3904,6 +3914,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
             source[i] = hit;
             v->op = AIR_COPY;
             v->a = hit;
+            v->flags = 0;
             air_local_new_use(&local, hit);
           }
         }

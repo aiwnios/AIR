@@ -94,7 +94,7 @@ static void air_local_rewrite_imm_users(AirFunction *f, unsigned imm, AirOp from
     AirBlock *b=&f->block[k];
     for (unsigned j=b->start;j<b->end;j++) {
       AirValue *v=&f->v[j];
-      if (v->op==from && v->b==imm) v->op=to;
+      if (v->op==from && v->b==imm) { v->op=to; v->flags=0; }
     }
   }
 }
@@ -108,6 +108,7 @@ static unsigned air_local_other(const AirValue *v, unsigned id, int commutes) {
 static void air_local_imm(AirValue *v, uint64_t bits) {
   v->op=AIR_IMM;
   v->imm=bits;
+  v->flags=0;
   /* A folded number is not the symbol identity the old value may have had. */
   v->symbol_kind=AIR_SYMBOL_NONE;
   v->symbol_id=0;
@@ -224,7 +225,7 @@ static inline int air_local_factor_products(AirFunction *f, const AirBlock *blk,
   if (x>=i || a>=sum || b>=sum) return 0;
   f->v[sum]=(AirValue){.op=v->op,.type=v->type,.a=a,.b=b,
                         .line=v->line,.debug_location=v->debug_location};
-  v->op=AIR_MUL; v->a=x; v->b=sum;
+  v->op=AIR_MUL; v->a=x; v->b=sum; v->flags=0;
   air_local_new_use(uses,x); air_local_new_use(uses,a); air_local_new_use(uses,b);
   return 1;
 }
@@ -2511,7 +2512,7 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
   unsigned slot=v->a;
   if (!air_local_only_user(uses,f,blk,slot,i)) return i;
   air_local_imm(a,c);
-  v->op=op; v->a=lhs; v->b=slot;
+  v->op=op; v->a=lhs; v->b=slot; v->flags=0;
   air_local_new_use(uses,lhs);
   return i;
 }

@@ -30,7 +30,7 @@ static unsigned air_vpe_constants(AirFunction *f) {
       }else if(v->op==AIR_VGET&&v->imm<64){
         unsigned id=last[v->imm];
         if(id!=UINT_MAX&&f->v[id].type==v->type){
-          v->op=AIR_IMM;v->a=v->b=v->c=0;v->aux=0;v->imm=f->v[id].imm;
+          v->op=AIR_IMM;v->a=v->b=v->c=0;v->aux=0;v->flags=0;v->imm=f->v[id].imm;
           count++;
         }
       }
@@ -58,7 +58,7 @@ static unsigned air_vpe_constants(AirFunction *f) {
       r=air_eval_icmp_width((AirCc)v->aux,64u,a,b);break;
     default:continue;
     }
-    v->op=AIR_IMM;v->a=v->b=v->c=0;v->aux=0;v->imm=r;
+    v->op=AIR_IMM;v->a=v->b=v->c=0;v->aux=0;v->flags=0;v->imm=r;
     count++;
     }
   }

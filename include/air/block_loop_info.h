@@ -1052,7 +1052,11 @@ static inline uint32_t air_scev_eval_slot(AirScev *sc, uint32_t loop_id,
       const AirValue *rhs = rhs_id < f->nv ? &f->v[rhs_id] : NULL;
       if (rhs && !rhs->aux && !rhs->symbol_kind &&
           (rhs->op == AIR_ADD || rhs->op == AIR_SUB)) {
-        wrap |= air_scev_val_wrap_flags(rhs);
+        if (wrap & AIR_SCEV_SEXT32) {
+          if (air_val_has_nsw32(rhs)) wrap |= AIR_SCEV_NSW;
+        } else {
+          wrap |= air_scev_val_wrap_flags(rhs);
+        }
         unsigned a_id = air_scev_peel_ext(f, rhs->a, NULL);
         unsigned b_id = air_scev_peel_ext(f, rhs->b, NULL);
         int a_self = (a_id < f->nv && f->v[a_id].op == AIR_VGET &&
@@ -1284,7 +1288,11 @@ static inline uint32_t air_scev_eval_ssa(AirScev *sc, uint32_t loop_id,
         }
         if (upd && !upd->aux && !upd->symbol_kind &&
             (upd->op == AIR_ADD || upd->op == AIR_SUB)) {
-          wrap |= air_scev_val_wrap_flags(upd);
+          if (wrap & AIR_SCEV_SEXT32) {
+            if (air_val_has_nsw32(upd)) wrap |= AIR_SCEV_NSW;
+          } else {
+            wrap |= air_scev_val_wrap_flags(upd);
+          }
           unsigned ra = ssa->root_of(ssa->ctx, upd->a + 1u);
           unsigned rb = ssa->root_of(ssa->ctx, upd->b + 1u);
           int a_self = (ra == ssa_id);

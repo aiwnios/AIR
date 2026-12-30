@@ -199,7 +199,7 @@ typedef struct {
   CirType stored_type;
   CirCodeModel code_model;
   CirTarget target;
-  unsigned fn_align;bool verbose_asm,function_sections,cold_text,hot_text,source_heat_hints;
+  unsigned fn_align;bool verbose_asm,function_sections,cold_text,hot_text,source_heat_hints,wrapv;
   uint8_t *cold_blocks; /* only for O1+ callers with a direct cold call; CIR block IDs */
   AirSourceEdge *source_edges;
   AirSourceHints source_hints;
@@ -1699,7 +1699,13 @@ static unsigned lower(Fn *s,const CirInst *i) {
   }
   default:fe_error(s->at,"CIR backend: no value lowering for opcode %u",i->op);
   }
-  return normalize(s,put(s,op,at,a,b,0,0),t);
+  unsigned id=put(s,op,at,a,b,0,0);
+  if(!s->wrapv&&t.kind==CIR_INT&&!(t.flags&(CIR_UNSIGNED|CIR_BOOL))&&
+     air_op_allows_wrap_flags(op)){
+    if(t.bits==32)s->f.v[id].flags|=(uint8_t)(AIR_FLAG_NSW|AIR_FLAG_NSW32);
+    else if(t.bits==64)s->f.v[id].flags|=AIR_FLAG_NSW;
+  }
+  return normalize(s,id,t);
 }
 /* A value returned through an inlined int helper is often converted
  * back to _Bool and negated before the branch. Peel only tests of zero
@@ -4398,6 +4404,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         }
       }
       s.verbose_asm=options->verbose_asm;
+      s.wrapv=options->wrapv;
       if(s.target==CIR_TARGET_X86_64){
         if(options->debug_input){
           s.debug=&debug_files;s.f.x64_debug=record_debug;s.f.x64_debug_context=&s;

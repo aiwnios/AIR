@@ -201,6 +201,19 @@ typedef enum {
   AIR_SYMBOL_WASM_TABLE = 1
 } AirSymbolKind;
 
+/* Arithmetic wrap-guarantee flags carried on AirValue.flags (uses existing
+ * trailing struct padding — zero sizeof(AirValue) growth). Valid only on
+ * integer ADD, SUB, MUL, NEG, and SHL. Macros match #ifdef checks in SCEV. */
+#define AIR_FLAG_NSW   (1u << 0) /* No Signed Wrap at value width */
+#define AIR_FLAG_NUW   (1u << 1) /* No Unsigned Wrap at value width */
+#define AIR_FLAG_NSW32 (1u << 2) /* No 32-bit Signed Wrap (on 64-bit carrier) */
+#define AIR_VALUE_KNOWN_FLAGS (AIR_FLAG_NSW | AIR_FLAG_NUW | AIR_FLAG_NSW32)
+
+static inline int air_op_allows_wrap_flags(AirOp op) {
+  return op == AIR_ADD || op == AIR_SUB || op == AIR_MUL ||
+         op == AIR_NEG || op == AIR_SHL;
+}
+
 typedef struct {
   AirOp op;
   AirType type;
@@ -212,7 +225,14 @@ typedef struct {
   AirSymbolKind symbol_kind; /* zero: imm is an ordinary number */
   unsigned symbol_id;        /* symbol table index when symbol_kind != 0 */
   uint8_t vec_bytes;         /* AIR_SVEC width in bytes: 0=scalable, 16=V128, 32=V256, 64=V512 */
+  uint8_t flags;             /* AIR_FLAG_NSW | AIR_FLAG_NUW | AIR_FLAG_NSW32 */
 } AirValue;
+
+static inline int air_val_has_nsw32(const AirValue *v) {
+  if (!v) return 0;
+  if (v->type == AIR_I32) return (v->flags & AIR_FLAG_NSW) != 0;
+  return (v->flags & AIR_FLAG_NSW32) != 0;
+}
 
 /* Canonical dead-value scrubber: clears stale vector/FP types and operands so
  * downstream passes and backends never need ad-hoc AIR_NOP type-cleanup loops. */

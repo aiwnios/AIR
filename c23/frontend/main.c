@@ -355,14 +355,16 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-fno-asynchronous-unwind-tables"))cir_options.async_unwind=false;
     else if(!strcmp(a,"-mtune=generic")||
             !strcmp(a,"-fno-unwind-tables")||!strcmp(a,"-fno-delete-null-pointer-checks")||
-            !strcmp(a,"-fno-strict-overflow")||!strcmp(a,"-fno-stack-check")) {
+            !strcmp(a,"-fno-stack-check")) {
       /* Generic scheduling, no unwind/stack-check table instrumentation,
-         and no pointer/overflow UB assumptions are baseline AIR invariants. */
+         and no pointer-null UB assumptions are baseline AIR invariants. */
     }
-    else if(!strcmp(a,"-fwrapv")||!strcmp(a,"-fno-wrapv")) {
-      /* AIR signed add/sub/mul are modular at the result width and the
-         optimizer does not assume these operations cannot overflow. Do
-         not change ICE rules, signed division, shifts or pointer math. */
+    else if(!strcmp(a,"-fno-strict-overflow")||!strcmp(a,"-fwrapv")) {
+      /* Signed add/sub/mul/neg wrap modulo result width; suppress NSW. */
+      cir_options.wrapv=true;
+    }
+    else if(!strcmp(a,"-fstrict-overflow")||!strcmp(a,"-fno-wrapv")) {
+      cir_options.wrapv=false;
     }
     else if(!strcmp(a,"-fstrict-flex-arrays=3"))o.strict_flex_arrays=true;
     else if(!strcmp(a,"-fno-stack-clash-protection")) {

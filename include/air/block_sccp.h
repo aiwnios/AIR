@@ -313,6 +313,7 @@ static inline AirSccpStats air_sccp_commit(AirFunction *f, const AirSccpLat *vl,
         v->imm = vl[i].imm;
         v->a = v->b = v->c = 0;
         v->aux = 0;
+        v->flags = 0;
         ++st.folds;
       }
     }

@@ -795,6 +795,97 @@ static void test_scev_non_iv_rejections(void) {
   air_flow_free(&gc);
 }
 
+/* 11. AIR_FLAG_NSW -> AIR_SCEV_NSW propagation and validation. */
+static void test_scev_nsw_flag(void) {
+  uint8_t p64[1] = {0};
+  /* Reject unknown flags or wrap flags on non-wrap/non-integer ops. */
+  {
+    AirValue bad1[] = {{.op = AIR_IMM, .type = AIR_I64, .imm = 1, .flags = AIR_FLAG_NSW}};
+    AirBlock b1[] = {{.start = 0, .end = 1, .result = 0, .exit = AIR_RET}};
+    AirFunction f1 = {AIR_LITERAL(bad1, b1)};
+    assert(!air_valid(&f1));
+
+    AirValue bad2[] = {
+        {.op = AIR_IMM, .type = AIR_I64, .imm = 1},
+        {.op = AIR_IMM, .type = AIR_I64, .imm = 2},
+        {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 1, .flags = 8u},
+    };
+    AirBlock b2[] = {{.start = 0, .end = 3, .result = 2, .exit = AIR_RET}};
+    AirFunction f2 = {AIR_LITERAL(bad2, b2)};
+    assert(!air_valid(&f2));
+  }
+
+  /* Counted 32-bit int loop: i = sext32(i + 1), addr_idx = sext32(i) * 4.
+   * mode=0: no flags -> *4 stays MUL_CONST.
+   * mode=1: 64-bit AIR_FLAG_NSW only -> does NOT prove 32-bit no-wrap -> stays MUL_CONST.
+   * mode=2: AIR_FLAG_NSW | AIR_FLAG_NSW32 -> proves 32-bit no-wrap -> distributes *4 into {0, +, 4}. */
+  for (int mode = 0; mode <= 2; ++mode) {
+    uint8_t add_flags = mode == 2 ? (uint8_t)(AIR_FLAG_NSW | AIR_FLAG_NSW32)
+                      : mode == 1 ? (uint8_t)AIR_FLAG_NSW : 0u;
+    AirValue v[] = {
+        /* bb0: i = 0 */
+        {.op = AIR_IMM, .type = AIR_I64, .imm = 0},                    /* 0 */
+        {.op = AIR_VSET, .type = AIR_I64, .a = 0, .imm = 0},           /* 1 */
+        {.op = AIR_ARG, .type = AIR_I64, .imm = 0},                    /* 2 */
+        {.op = AIR_VSET, .type = AIR_I64, .a = 2, .imm = 1},           /* 3 */
+        /* bb1 (header/body/latch): scaled = sext32(i) * 4; i = sext32(i + 1) */
+        {.op = AIR_VGET, .type = AIR_I64, .imm = 0},                   /* 4: i */
+        {.op = AIR_SEXT, .type = AIR_I64, .a = 4, .aux = 4},           /* 5: sext32(i) */
+        {.op = AIR_IMM, .type = AIR_I64, .imm = 4},                    /* 6 */
+        {.op = AIR_MUL, .type = AIR_I64, .a = 5, .b = 6},              /* 7: sext32(i)*4 */
+        {.op = AIR_IMM, .type = AIR_I64, .imm = 1},                    /* 8 */
+        {.op = AIR_ADD, .type = AIR_I64, .a = 4, .b = 8,
+         .flags = add_flags},                                          /* 9: i + 1 */
+        {.op = AIR_SEXT, .type = AIR_I64, .a = 9, .aux = 4},           /* 10: sext32(i+1) */
+        {.op = AIR_VSET, .type = AIR_I64, .a = 10, .imm = 0},          /* 11 */
+        {.op = AIR_VGET, .type = AIR_I64, .imm = 1},                   /* 12: n */
+        {.op = AIR_ICMP, .type = AIR_BOOL, .a = 10, .b = 12, .aux = AIR_CC_SLT}, /* 13 */
+        /* bb2 (exit) */
+        {.op = AIR_VGET, .type = AIR_I64, .imm = 0},                   /* 14 */
+    };
+    AirBlock b[] = {
+        {.start = 0, .end = 4, .exit = AIR_JMP, .target = 1},
+        {.start = 4, .end = 14, .result = 13, .exit = AIR_JNZ, .target = 1,
+         .target_false = 2, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+        {.start = 14, .end = 15, .result = 14, .exit = AIR_RET},
+    };
+    AirVar vars[] = {{.type = AIR_I64}, {.type = AIR_I64}};
+    AirFunction f = {AIR_LITERAL(v, b), .vars = vars, .nvars = 2,
+                     .argc = 1, .param_f64 = p64};
+    assert(air_valid(&f));
+
+    AirFlow g;
+    build_flow(&f, &g);
+    AirLoopInfo li;
+    assert(air_loop_info_build(&f, &g, &li));
+    AirScev sc;
+    assert(air_scev_init_air(&sc, &f, &li));
+
+    uint32_t iv_sc = air_scev_get_slot(&sc, 0, 0);
+    assert(iv_sc != 0 && sc.nodes[iv_sc].kind == AIR_SCEV_ADD_REC);
+    if (mode == 2) {
+      assert((sc.nodes[iv_sc].flags & AIR_SCEV_NSW) != 0);
+    } else {
+      assert((sc.nodes[iv_sc].flags & AIR_SCEV_NSW) == 0);
+    }
+
+    uint32_t scaled_sc = air_scev_get(&sc, 0, 7);
+    assert(scaled_sc != 0);
+    if (mode == 2) {
+      const AirScevNode *sn = air_scev_node(&sc, scaled_sc);
+      assert(sn->kind == AIR_SCEV_ADD_REC);
+      assert(air_scev_node(&sc, sn->b)->kind == AIR_SCEV_CONST &&
+             air_scev_node(&sc, sn->b)->imm == 4);
+    } else {
+      assert(air_scev_node(&sc, scaled_sc)->kind == AIR_SCEV_MUL_CONST);
+    }
+
+    air_scev_free(&sc);
+    air_loop_info_free(&li);
+    air_flow_free(&g);
+  }
+}
+
 int main(void) {
   test_acyclic();
   test_simple_loop();
@@ -806,6 +897,7 @@ int main(void) {
   test_scev_invariant_step_and_countdown();
   test_scev_air_cross_ssa();
   test_scev_non_iv_rejections();
-  printf("test_air_loop_info: all 10 suites passed\n");
+  test_scev_nsw_flag();
+  printf("test_air_loop_info: all 11 suites passed\n");
   return 0;
 }
