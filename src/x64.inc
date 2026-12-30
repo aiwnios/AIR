@@ -12,6 +12,7 @@
 #include "air/x64_ra_ssa.h"
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
+#include "air/block_iv_sr.h"
 #include "air/block_tco.h"
 #include "cfg_slot_branches.inc"
 #if !AIR_X64_WIN64
@@ -448,6 +449,8 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   /* Slot-branch rewriting above can leave whole blocks unreachable after the
    * shared optimizer's own cleanup already ran; drop them before scheduling. */
   if (ok) (void)air_remove_unreachable_blocks(f, &a);
+  if (ok && f->is_aot && !simd && air_iv_sr(f, NULL))
+    ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
   /* Honor frontend CIR hazard certificates like the RISC scheduler does. */
   AirSchedTarget tgt = air_sched_target_default(sched_target);
   /* Pressure-aware scheduling budget: compute the actual local GPR and XMM

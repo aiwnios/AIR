@@ -4,6 +4,7 @@
 #include "air/block_cross_ssa.h"
 #include "air/block_loop_info.h"
 #include "air/block_licm.h"
+#include "air/block_iv_sr.h"
 #include "air/risc64_layout.h"
 #include "cfg_slot_branches.inc"
 
@@ -248,6 +249,8 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
   /* Same as x64: slot-branch rewriting can strand blocks after the shared
    * optimizer's cleanup, so drop them before scheduling and emission. */
   if (ok) (void)air_remove_unreachable_blocks(f, &a);
+  if (ok && f->is_aot && air_iv_sr(f, NULL))
+    ok = (f->skip_verify || air_valid(f)) && air_optimize(f, &a);
   AirSchedTarget tgt = air_sched_target_default(sched_target);
   tgt.hazard_certs = f->cir_hazard_certs;
   tgt.nhazard_certs = f->ncir_hazard_certs;

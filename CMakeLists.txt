@@ -320,6 +320,10 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/aa_restrict.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_aa_restrict PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_loop_iv_sr COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/loop_iv_sr.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_loop_iv_sr PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_vplan_vectorize COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/vplan_vectorize.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
@@ -2076,7 +2080,7 @@ if(AIR_BUILD_TESTS)
       "-DNATIVE=${AIR_TEXT_NATIVE}" ${AIR_TEXT_RUN_ARGS}
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/text.cmake")
   endif()
-  set(AIR_TESTS air_cfg air_flow air_flow_freq air_loop_info air_ra_residency air_inline air_sort air_sort_merge air_ssa risc_offsets risc_frame_vars risc_o2_codegen arm64_logical_fields)
+  set(AIR_TESTS air_cfg air_flow air_flow_freq air_loop_info air_iv_sr air_ra_residency air_inline air_sort air_sort_merge air_ssa risc_offsets risc_frame_vars risc_o2_codegen arm64_logical_fields)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
       list(APPEND AIR_TESTS arm64_isel)
@@ -2101,6 +2105,11 @@ if(AIR_BUILD_TESTS)
   if(TARGET test_air_loop_info)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(test_air_loop_info PRIVATE -Wall -Wextra -Werror=unused-function)
+    endif()
+  endif()
+  if(TARGET test_air_iv_sr)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(test_air_iv_sr PRIVATE -Wall -Wextra -Werror=unused-function)
     endif()
   endif()
   if(TARGET test_air_cross_fixedpoint)
