@@ -106,11 +106,8 @@ static inline bool air_cfg_loop_test_fact(const AirFunction *f, const AirBlock *
     return false;
   if (inverted) mask ^= 7; /* zero(cmp) is the complementary outcome set. */
   int fam = air_local_cc_family(cmp->aux);
-  uint64_t imm = vw == 32
-      ? (fam == 1 ? (uint64_t)(int64_t)(int32_t)(uint32_t)c->imm
-                  : (c->imm & UINT32_MAX))
-      : c->imm;
-  *out = (AirEdgeTest){id, mask, fam, imm};
+  uint64_t imm = vw == 32 ? (c->imm & UINT32_MAX) : c->imm;
+  *out = (AirEdgeTest){id, mask, fam, imm, (uint8_t)vw};
   *observed = id;
   return true;
 }
@@ -188,13 +185,14 @@ static inline bool air_cfg_loop_walk_edge(const AirFunction *f, const uint64_t *
  * same typed word forms as the existing PHI outcome proof are admitted. */
 static inline AirEdgeTest air_cfg_loop_value_test(const AirFunction *f, unsigned value,
                                                   AirType type, uint64_t key) {
-  AirEdgeTest none = {0, 0, 0, key};
+  unsigned vw = air_int_width(type);
+  AirEdgeTest none = {0, 0, 0, key, (uint8_t)vw};
   if (value >= f->nv) return none;
   const AirValue *v = &f->v[value];
   if (v->type != type) return none;
-  uint64_t mask_w = air_int_width(type) == 32 ? UINT32_MAX : UINT64_MAX;
+  uint64_t mask_w = vw == 32 ? UINT32_MAX : UINT64_MAX;
   uint64_t k = key & mask_w;
-  if (v->op == AIR_IMM) return (AirEdgeTest){0, (v->imm & mask_w) == k ? 2u : 5u, 0, k};
+  if (v->op == AIR_IMM) return (AirEdgeTest){0, (v->imm & mask_w) == k ? 2u : 5u, 0, k, (uint8_t)vw};
   if (v->op != AIR_OR) return none;
   const AirValue *x = &f->v[v->a], *m = &f->v[v->b];
   if (x->op == AIR_IMM) {
@@ -205,7 +203,7 @@ static inline AirEdgeTest air_cfg_loop_value_test(const AirFunction *f, unsigned
   if (x->op != AIR_ARG || m->op != AIR_IMM || x->type != type || m->type != type ||
       !((m->imm & mask_w) & ~k))
     return none;
-  return (AirEdgeTest){0, 5u, 0, k};
+  return (AirEdgeTest){0, 5u, 0, k, (uint8_t)vw};
 }
 
 /* Query and prove the complete incoming edge set of one loop header. The
@@ -229,11 +227,12 @@ static inline bool air_cfg_prove_loop_test(const AirFunction *f, unsigned head,
   if (!air_cfg_loop_test_entry(&cfg, pred, head)) return false;
 
   AirCfgLoopTest p = {.owner = f, .test = t, .type = f->v[t.read].type};
-  uint64_t qimm = air_int_width(p.type) == 32 ? (f->v[t.bound].imm & UINT32_MAX)
-                                              : f->v[t.bound].imm;
+  unsigned qvw = air_int_width(p.type);
+  uint64_t qimm = qvw == 32 ? (f->v[t.bound].imm & UINT32_MAX)
+                            : f->v[t.bound].imm;
   p.query = (AirEdgeTest){t.read,
                           f->v[t.result].aux == AIR_CC_EQ ? 2u : 5u, 0,
-                          qimm};
+                          qimm, (uint8_t)qvw};
   p.preheader = pred[head] & ~cfg.members[head];
   p.latch = pred[head] & cfg.members[head];
   uint64_t work = pred[head];

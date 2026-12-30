@@ -11,7 +11,7 @@ typedef struct {
 } AirCfgBridgeBranch;
 
 static inline bool air_cfg_bridge_branch_test_equal(AirEdgeTest a,AirEdgeTest b) {
-  return a.id==b.id && a.mask==b.mask && a.family==b.family && a.imm==b.imm;
+  return a.id==b.id && a.mask==b.mask && a.family==b.family && a.imm==b.imm && a.width==b.width;
 }
 
 static inline bool air_cfg_bridge_outside_cycles(const AirCfg *cfg,uint64_t region) {

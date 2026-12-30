@@ -95,7 +95,7 @@ static int air_vpe_prove(const AirFunction *f,const AirVpCfg *cfg,unsigned k,
       uint64_t c;
       if(src->type!=type)return 0;
       if(air_vpe_literal(src,&c)) {
-        AirEdgeTest fact={0,2u,0,c};
+        AirEdgeTest fact={0,2u,0,c,query->width};
         unsigned outcomes=air_edge_outcomes(&fact,query);
         unsigned hits=outcomes&query->mask;
         if(!outcomes||(hits&&hits!=outcomes))return 0;

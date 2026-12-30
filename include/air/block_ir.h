@@ -2791,6 +2791,7 @@ typedef struct {
   unsigned mask; /* lt, eq, gt */
   int family;    /* equality, signed, unsigned */
   uint64_t imm;
+  uint8_t width; /* operand bit width (32 or 64; 0 defaults to 64) */
 } AirEdgeTest;
 
 static inline int air_edge_test(const AirFunction *f, const AirBlock *b,
@@ -2799,8 +2800,9 @@ static inline int air_edge_test(const AirFunction *f, const AirBlock *b,
   if (cmp->op == AIR_VGET || cmp->op == AIR_ZERO) {
     unsigned id = cmp->op == AIR_VGET ? b->result : cmp->a;
     const AirValue *v = &f->v[id];
-    if (v->op != AIR_VGET || !air_int_width(v->type)) return 0;
-    *t = (AirEdgeTest){id, cmp->op == AIR_ZERO ? 2u : 5u, 0, 0};
+    unsigned vw = air_int_width(v->type);
+    if (v->op != AIR_VGET || !vw) return 0;
+    *t = (AirEdgeTest){id, cmp->op == AIR_ZERO ? 2u : 5u, 0, 0, (uint8_t)vw};
     return 1;
   }
   if (cmp->op != AIR_ICMP) return 0;
@@ -2817,11 +2819,8 @@ static inline int air_edge_test(const AirFunction *f, const AirBlock *b,
       (vw != 32 && vw != 64) || air_int_width(c->type) != vw)
     return 0;
   int fam = air_local_cc_family(cmp->aux);
-  uint64_t imm = vw == 32
-      ? (fam == 1 ? (uint64_t)(int64_t)(int32_t)(uint32_t)c->imm
-                  : (c->imm & UINT32_MAX))
-      : c->imm;
-  *t = (AirEdgeTest){id, mask, fam, imm};
+  uint64_t imm = vw == 32 ? (c->imm & UINT32_MAX) : c->imm;
+  *t = (AirEdgeTest){id, mask, fam, imm, (uint8_t)vw};
   return 1;
 }
 
@@ -2842,7 +2841,16 @@ static int air_edge_slot_unchanged(const AirFunction *f, unsigned from,
  * prove; deliberately don't infer adjacency or interval endpoints. */
 static inline unsigned air_edge_outcomes(const AirEdgeTest *fact,
                                          const AirEdgeTest *query) {
-  if (fact->imm == query->imm) {
+  unsigned fw = fact->width ? fact->width : 64u;
+  unsigned qw = query->width ? query->width : 64u;
+  if (fw != qw) return 7;
+  int is_signed = (fact->family == 1 || query->family == 1);
+  uint64_t fi = fact->imm, qi = query->imm;
+  if (fw == 32u) {
+    fi = is_signed ? (uint64_t)(int64_t)(int32_t)(uint32_t)fi : (fi & UINT32_MAX);
+    qi = is_signed ? (uint64_t)(int64_t)(int32_t)(uint32_t)qi : (qi & UINT32_MAX);
+  }
+  if (fi == qi) {
     if (!fact->family || !query->family || fact->family == query->family)
       return fact->mask;
     return (fact->mask & 2u) | ((fact->mask & 5u) ? 5u : 0u);
@@ -2851,9 +2859,8 @@ static inline unsigned air_edge_outcomes(const AirEdgeTest *fact,
     return fact->mask == 2 ? 5 : 7;
   if (fact->family && query->family && fact->family != query->family)
     return 7;
-  const uint64_t bias = (fact->family == 1 || query->family == 1)
-                           ? UINT64_C(1) << 63 : 0;
-  if ((fact->imm ^ bias) < (query->imm ^ bias))
+  const uint64_t bias = is_signed ? UINT64_C(1) << 63 : 0;
+  if ((fi ^ bias) < (qi ^ bias))
     return ((fact->mask & 3u) ? 1u : 0u) | ((fact->mask & 4u) ? 7u : 0u);
   return ((fact->mask & 6u) ? 4u : 0u) | ((fact->mask & 1u) ? 7u : 0u);
 }
