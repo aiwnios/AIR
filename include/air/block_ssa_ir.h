@@ -925,36 +925,40 @@ static inline int air_ssa_build_borrowed(const AirFunction *f,
     sb->target = fb->target;
     sb->target_false = (fb->exit == AIR_JNZ) ? air_jnz_false(fb, b) : 0;
     sb->line = fb->line;
-    if (!g->reachable[b]) continue;
+    if (!g->reachable[b] || fb->start == fb->end) continue;
+    /* Range ownership was checked by air_flow_build. Original IDs are
+     * contiguous here, and all slots are fresh from calloc: set the links
+     * directly without copying an entire temporary or appending individually. */
+    sb->first_inst = fb->start + 1u;
+    sb->last_inst = fb->end;
     for (unsigned i = fb->start; i < fb->end; i++) {
       const AirValue *fv = &f->v[i];
       AirValueId id = i + 1u;
+      AirSsaVal *sv = &ssa->vals[id];
       int ar = air_arity(fv->op);
-      AirSsaVal sv = {
-          .kind = AIR_SSA_KIND_INST,
-          .vec_bytes = fv->vec_bytes,
-          .flags = fv->flags,
-          .op = fv->op,
-          .type = fv->type,
-          .block = b,
-          .root = id,
-          .a = (ar >= 1 || (fv->op == AIR_CALL && !f->calls[fv->aux].is_short))
-                   ? (fv->a + 1u)
-                   : 0,
-          .b = (ar >= 2) ? (fv->b + 1u) : 0,
-          .c = (ar == 3) ? (fv->c + 1u) : 0,
-          .aux = fv->aux,
-          .imm = fv->imm,
-          .line = fv->line,
-          .debug_location = fv->debug_location,
-          .symbol_kind = fv->symbol_kind,
-          .symbol_id = fv->symbol_id,
-          .call_idx = (fv->op == AIR_CALL) ? (uint32_t)fv->aux : 0,
-          .orig_id = id,
-      };
-      ssa->vals[id] = sv;
-      air_ssa_append_inst(ssa, b, id);
+      sv->kind = AIR_SSA_KIND_INST;
+      sv->vec_bytes = fv->vec_bytes;
+      sv->flags = fv->flags;
+      sv->op = fv->op;
+      sv->type = fv->type;
+      sv->block = b;
+      sv->root = sv->orig_id = id;
+      if (ar >= 1 || (fv->op == AIR_CALL && !f->calls[fv->aux].is_short))
+        sv->a = fv->a + 1u;
+      if (ar >= 2) sv->b = fv->b + 1u;
+      if (ar == 3) sv->c = fv->c + 1u;
+      sv->aux = fv->aux;
+      sv->imm = fv->imm;
+      sv->line = fv->line;
+      sv->debug_location = fv->debug_location;
+      sv->symbol_kind = fv->symbol_kind;
+      sv->symbol_id = fv->symbol_id;
+      if (fv->op == AIR_CALL) sv->call_idx = (uint32_t)fv->aux;
+      sv->prev = id - 1u;
+      sv->next = id + 1u;
     }
+    ssa->vals[sb->first_inst].prev = 0;
+    ssa->vals[sb->last_inst].next = 0;
   }
   for (unsigned j = 0; j < f->ncalls; j++) {
     ssa->calls[j].desc = f->calls[j];
@@ -1685,7 +1689,8 @@ static inline void air_ssa_coalesce_vars(AirFunction *out, unsigned first_ssa) {
 /* Destroy canonical AirSsa back into a newly allocated valid AirFunction `out`.
  * `out` owns v/block/vars/calls/call_args/switches/switch_cases (release with
  * `air_ssa_destroy_free(out)`), and borrows immutable metadata from `ssa->src`. */
-static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
+static inline int air_ssa_destroy_impl(AirSsa *ssa, AirFunction *out,
+                                       int freshly_pruned) {
   if (!ssa || !out || !ssa->src || !ssa->flow.idom) return 0;
   /* Debug line IDs name producer-owned source locations, never SSA values or
    * block/slot indices. Do not invent a source location for an inserted
@@ -1716,7 +1721,7 @@ static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
   out->branch_prob = NULL;
   out->source_hints = NULL;
 
-  if (!ssa->pruned_clean && !air_ssa_prune_dead(ssa)) return 0;
+  if (!freshly_pruned && !air_ssa_prune_dead(ssa)) return 0;
 
   const AirFlow *g = &ssa->flow;
   unsigned n = ssa->nb, edges = g->off[n];
@@ -2101,4 +2106,8 @@ fail:
   free(d.phi_tmp);
   air_ssa_destroy_free(out);
   return 0;
+}
+
+static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
+  return air_ssa_destroy_impl(ssa, out, 0);
 }

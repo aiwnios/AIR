@@ -57,13 +57,12 @@ static inline unsigned air_sort_node_power(size_t n, size_t s1, size_t n1,
                                               size_t n2) {
   uint64_t l = (uint64_t)s1 * 2u + (uint64_t)n1;
   uint64_t r = l + (uint64_t)n1 + (uint64_t)n2;
-#if defined(__SIZEOF_INT128__) && (defined(__GNUC__) || defined(__clang__))
-  __extension__ typedef unsigned __int128 air_u128_t;
-  uint64_t a = (uint64_t)((((air_u128_t)l) << 63) / (air_u128_t)n);
-  uint64_t b = (uint64_t)((((air_u128_t)r) << 63) / (air_u128_t)n);
-  uint64_t x = a ^ b;
-  return x ? (unsigned)__builtin_clzll((unsigned long long)x) + 1u : 64u;
-#else
+  /* Compare successive binary digits of the two run midpoints directly.
+   * For valid adjacent nonempty runs, l < r < 2*n and n <= 2^63;
+   * after subtracting their common leading digit both are < n. The
+   * doubling below therefore stays in uint64_t. This returns the same
+   * first differing digit as the two scaled 128-bit divisions, without
+   * materializing wide quotients (or requiring wide division support). */
   unsigned power = 0u;
   while (power < 64u) {
     power++;
@@ -77,7 +76,6 @@ static inline unsigned air_sort_node_power(size_t n, size_t s1, size_t n1,
     r <<= 1;
   }
   return power;
-#endif
 }
 
 #define AIR_DEFINE_SORT(NAME, T, LESS)                                      \

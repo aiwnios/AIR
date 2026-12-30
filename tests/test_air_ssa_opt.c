@@ -91,6 +91,30 @@ static void test_cross_guard_gvn(void) {
   assert(air_valid(&f));
   assert(count_op(&f, AIR_SHL) == 2);
 
+  /* A fresh-prune witness is true only immediately after a changing final
+   * round. A later unchanged pass must invalidate it. Verify the sealed
+   * fast path against ordinary destruction, which still prunes new edits. */
+  AirSsaOptConfig one = {.max_rounds = 1, .enable_gvn = 1};
+  AirSsa quick;
+  AirSsaOptStats qs;
+  int freshly_pruned = -1;
+  assert(air_ssa_build(&f, &quick));
+  assert(air_ssa_optimize_impl(&quick, &one, &qs, &freshly_pruned));
+  assert(freshly_pruned && air_ssa_verify(&quick));
+  AirFunction fast, slow;
+  assert(air_ssa_destroy_impl(&quick, &fast, freshly_pruned));
+  assert(!air_ssa_optimize_impl(&quick, &one, &qs, &freshly_pruned));
+  assert(!freshly_pruned);
+  assert(air_ssa_add_inst(&quick, 0, (AirSsaVal){.op = AIR_IMM,
+                    .type = AIR_U64, .imm = UINT64_C(0xbadc0ffee)}));
+  assert(air_ssa_destroy(&quick, &slow));
+  assert(fast.nv == slow.nv && fast.nb == slow.nb);
+  for (unsigned i = 0; i < slow.nv; i++) {
+    assert(fast.v[i].op == slow.v[i].op && fast.v[i].imm == slow.v[i].imm);
+    assert(slow.v[i].op != AIR_IMM || slow.v[i].imm != UINT64_C(0xbadc0ffee));
+  }
+  air_ssa_destroy_free(&fast); air_ssa_destroy_free(&slow); air_ssa_free(&quick);
+
   AirSsa ssa;
   assert(air_ssa_build(&f, &ssa));
   AirSsaOptStats st = {0};
@@ -639,7 +663,71 @@ static void test_lattice_merge_equivalence(void) {
             }
 }
 
+/* Summary growth must not change block boundaries, record order, or the
+ * conservative result for the 33rd retained store. Dead and unreachable
+ * stores do not consume the cap; a volatile store is a barrier, not a key. */
+static void test_memory_summary_store_bounds(void) {
+  for (unsigned count = 0; count <= 35; count++) {
+    enum { NB = 3, MAX = 128 };
+    AirSsaVal vals[MAX] = {0};
+    AirSsaBlock blocks[NB] = {0};
+    uint8_t reachable[] = {1, 0, 1};
+    uint32_t ids[MAX] = {0}, off[NB + 1];
+    unsigned n = 2, total = 0;
+    vals[1] = (AirSsaVal){.op = AIR_FRAME_ADDR, .root = 1, .type = AIR_U64};
+    vals[2] = (AirSsaVal){.op = AIR_IMM, .root = 2, .type = AIR_U64};
+    for (unsigned b = 0; b < NB; ++b) {
+      off[b] = total;
+      for (unsigned j = 0; j < count; ++j) {
+        unsigned id = ++n;
+        vals[id] = (AirSsaVal){.op = AIR_STORE, .root = id, .a = 1, .b = 2,
+                               .orig_id = id, .aux = 8, .imm = id};
+        if (b == 2 && j == 0) vals[id].dead = 1;
+        if (b == 2 && j == 1) vals[id].aux |= AIR_MEM_VOLATILE;
+        if (j) vals[id - 1].next = id; else blocks[b].first_inst = id;
+        if (reachable[b] && !vals[id].dead && vals[id].aux == 8 &&
+            total - off[b] < 32u) ids[total++] = id;
+      }
+    }
+    off[NB] = total;
+    AirSsa s = {.nb = NB, .nvals = n, .blocks = blocks, .vals = vals,
+                .flow = {.reachable = reachable}};
+    AirMemSummary ms;
+    assert(air_mem_summary_build(&s, NULL, &ms));
+    assert(ms.nstores == total && !memcmp(ms.st_off, off, sizeof off));
+    assert(ms.clobber_all[0] == (count > 32) && !ms.clobber_all[1] &&
+           ms.clobber_all[2] == (count >= 2));
+    for (unsigned j = 0; j < total; ++j) {
+      assert(ms.stores[j].orig_id == ids[j]);
+      assert(ms.stores[j].key.base_kind == AIR_MEM_BASE_FRAME &&
+             ms.stores[j].key.width == 8 && ms.stores[j].key.type_tag == ids[j]);
+    }
+    air_mem_summary_free(&ms);
+  }
+}
+
+static void test_sccp_result_fields(void) {
+  AirConstLat lat[4] = {0};
+  AirSsaVal op = {.op = AIR_ARG, .type = AIR_U64};
+  assert(air_ssa_sccp_update_inst(&op, lat, 3));
+  assert(lat[3].kind == AIR_CLAT_OVER && lat[3].type == AIR_I64 && !lat[3].imm);
+  assert(!air_ssa_sccp_update_inst(&op, lat, 3));
+  lat[3] = (AirConstLat){0};
+  op.op = AIR_ADD; op.a = 1; op.b = 2;
+  assert(!air_ssa_sccp_update_inst(&op, lat, 3));
+  assert(lat[3].kind == AIR_CLAT_UNSEEN && !lat[3].imm);
+  lat[1] = lat[2] = (AirConstLat){.kind = AIR_CLAT_CONST, .type = AIR_U64, .imm = 5};
+  assert(air_ssa_sccp_update_inst(&op, lat, 3));
+  assert(lat[3].kind == AIR_CLAT_CONST && lat[3].type == AIR_U64 && lat[3].imm == 10);
+  assert(!air_ssa_sccp_update_inst(&op, lat, 3));
+  lat[2].imm = 7;
+  assert(air_ssa_sccp_update_inst(&op, lat, 3));
+  assert(lat[3].kind == AIR_CLAT_OVER && lat[3].type == AIR_I64 && !lat[3].imm);
+}
+
 int main(void) {
+  test_memory_summary_store_bounds();
+  test_sccp_result_fields();
   test_debug_line_ownership();
   test_cross_guard_gvn();
   test_sccp_branch_fold();

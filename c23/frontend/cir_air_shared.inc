@@ -17,14 +17,17 @@ static AirCirType cir_type_to_shared(CirType t) {
   case CIR_PTR:   kind = AIR_CIR_TY_PTR; break;
   case CIR_AGG:   kind = AIR_CIR_TY_AGG; break;
   }
-  uint8_t flags = AIR_CIR_TF_NONE;
-  if (t.flags & CIR_UNSIGNED)  flags |= AIR_CIR_TF_UNSIGNED;
-  if (t.flags & CIR_VOLATILE)  flags |= AIR_CIR_TF_VOLATILE;
-  if (t.flags & CIR_ATOMIC)    flags |= AIR_CIR_TF_ATOMIC;
-  if (t.flags & CIR_BOOL)      flags |= AIR_CIR_TF_BOOL;
-  if (t.flags & CIR_BY_MEMORY) flags |= AIR_CIR_TF_BY_MEMORY;
-  if (t.flags & CIR_SEG_FS)    flags |= AIR_CIR_TF_SEG_FS;
-  if (t.flags & CIR_SEG_GS)    flags |= AIR_CIR_TF_SEG_GS;
+  /* The frontend and shared arena use the same seven storage qualifier
+     bits. Bit 7 is different (BF16 vs restrict) and must not cross over. */
+  _Static_assert((int)CIR_UNSIGNED == (int)AIR_CIR_TF_UNSIGNED &&
+                 (int)CIR_VOLATILE == (int)AIR_CIR_TF_VOLATILE &&
+                 (int)CIR_ATOMIC == (int)AIR_CIR_TF_ATOMIC &&
+                 (int)CIR_BOOL == (int)AIR_CIR_TF_BOOL &&
+                 (int)CIR_BY_MEMORY == (int)AIR_CIR_TF_BY_MEMORY &&
+                 (int)CIR_SEG_FS == (int)AIR_CIR_TF_SEG_FS &&
+                 (int)CIR_SEG_GS == (int)AIR_CIR_TF_SEG_GS, "CIR flag mapping");
+  uint8_t flags = t.flags & (CIR_UNSIGNED | CIR_VOLATILE | CIR_ATOMIC | CIR_BOOL |
+                             CIR_BY_MEMORY | CIR_SEG_FS | CIR_SEG_GS);
   uint8_t as = (t.flags & CIR_SEG_GS) ? AIR_CIR_AS_GS
              : (t.flags & CIR_SEG_FS) ? AIR_CIR_AS_FS : AIR_CIR_AS_FLAT;
   return (AirCirType){
@@ -165,7 +168,7 @@ static void shared_node_fill(Fn *s, AirCirNode *n, const CirInst *i, uint32_t bi
   n->block = bid;
   n->source_id = i->id;
   n->line = i->loc.line;
-  n->storage_type = cir_type_to_shared(i->type);
+  /* air_cir_new initialized both value_type and storage_type from i->type. */
   n->sym = cir_symbol(i);
   if (i->op == CIR_LOCAL) {
     AirCirStorageHome home = {
