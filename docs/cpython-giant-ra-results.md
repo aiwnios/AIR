@@ -309,3 +309,46 @@ in work retired are considerably more consistent than elapsed time. The
 original full-program experiment on fb80ff63, above, recorded approximately
 98–100% median sibling idle and provides independent evidence on that pin.
 Separate Lua and whole-build gates did not log sibling occupancy per run.
+
+### Final regression gate and integration base
+
+Source pin `e745b419` on top of `35adbf4c`: the first full CTest exposed a
+cache contract not covered by the focused indirect-dispatch test. Growing the
+value-to-block map should preserve loop/frequency facts when every successor
+ordinal is unchanged. Before reallocating the slab, check every edge against
+the existing graph without writing the undersized map. Retain the derived
+facts only after successful replacement with that verified topology. The
+existing value-growth assertion is unchanged; a new equal-edge-count case
+redirects the latch and proves stale loop facts are not retained.
+
+- Full GCC native CTest: **596 passed, 3 skipped, 0 failed**, 305.95 s.
+  Skips: two s390x environment checks and the AIRDB terminal test. JDK was
+  deliberately not run. The six-suite native cache test also passed with
+  AddressSanitizer and UndefinedBehaviorSanitizer.
+- Clean strict bootstrap: 56 native TUs in each of three stages, 59 identical
+  stage-2/stage-3 digests, all nine compiler smokes passed.
+- Rebuilt all 201 CPython executable TUs for both R and RS on the corrected
+  compiler. All 402 objects matched their respective measured versions in
+  every executable and allocated section checked; the two linked executables’
+  allocated sections also matched (excluding build ID and fileless NOBITS).
+  Each binary freshly passed the 21-module CPython selection: 1,639 executed
+  and 31 skipped. This is not a full upstream CPython test-suite claim.
+- Rebuilt R and RS at O2/O3 across the ten external C projects: all 44
+  workload checks matched GCC and all forty candidate executables were
+  byte-identical to their benchmarked versions.
+- Seven new evaluator-only compile rotations retained the real cost:
+  +86.33% compiler cycles, +137.84% instructions, +44.35% peak RSS.
+  Observed process CPU was +66.4%, with A/A +8.5%. CPU7 was 63.6% busy at
+  median; the sibling was not isolated. A nine-minute, two-second sampling
+  window (270 observations) never met the predeclared 3.5% quiescence threshold
+  for a whole-runtime rerun. No new quiet-sibling result is claimed.
+- Separately checked application to `c2393699`: the three intervening commits
+  alter only E2K, s390x and wasm backend sources; no touched paths overlap.
+  Git's simulated three-way merge and an independent exact cached patch check
+  both succeed. No CTest, self-host, or runtime claim is made for that merge.
+
+Recommendation: the guarded native-AOT allocator is useful for large, sparse
+functions where both resource guards and the allocator verifier admit the
+program. Full-project compile cost and giant-TU cost are not interchangeable.
+Keep the frontend scalar snapshot optional, and do not claim a fix to owner
+reloads or the evaluator's extra jumps.
