@@ -109,6 +109,9 @@ extern void on_zero(Counter *c);
 void rmw_inc64(Counter *c) { c->count++; }
 void rmw_dec64(Counter *c) { c->count--; }
 void rmw_add64(Counter *c) { c->count += 7; }
+void rmw_and64(Counter *c) { c->count &= 1; }
+void rmw_or64(Counter *c) { c->count |= 4; }
+void rmw_xor64(Counter *c) { c->count ^= 2; }
 void rmw_dec32_branch(Counter *c) {
     if (--c->rc == 0) on_zero(c);
 }
@@ -234,6 +237,9 @@ PyObj *ext_no_mem(void) { return NULL; }
 extern void rmw_inc64(Counter *);
 extern void rmw_dec64(Counter *);
 extern void rmw_add64(Counter *);
+extern void rmw_and64(Counter *);
+extern void rmw_or64(Counter *);
+extern void rmw_xor64(Counter *);
 extern void rmw_dec32_branch(Counter *);
 extern void rmw_alias_hazard(int64_t *, int64_t *);
 extern void rmw_volatile_inc(volatile int64_t *);
@@ -246,6 +252,10 @@ int main(void) {
     rmw_add64(&c);
     rmw_dec64(&c);
     if (c.count != 17) return 1;
+    rmw_and64(&c);
+    rmw_or64(&c);
+    rmw_xor64(&c);
+    if (c.count != 7) return 1;
     rmw_dec32_branch(&c);
     if (c.rc != 1 || zero_hits != 0) return 2;
     rmw_dec32_branch(&c);
@@ -457,6 +467,9 @@ def main() -> int:
         assert re.search(r"\bincq\s+\(", extract_fn(dis, "rmw_inc64")), extract_fn(dis, "rmw_inc64")
         assert re.search(r"\bdecq\s+\(", extract_fn(dis, "rmw_dec64")), extract_fn(dis, "rmw_dec64")
         assert re.search(r"\baddq\s+\$0x7,", extract_fn(dis, "rmw_add64")), extract_fn(dis, "rmw_add64")
+        assert re.search(r"\bandq\s+\$0x1,", extract_fn(dis, "rmw_and64")), extract_fn(dis, "rmw_and64")
+        assert re.search(r"\borq\s+\$0x4,", extract_fn(dis, "rmw_or64")), extract_fn(dis, "rmw_or64")
+        assert re.search(r"\bxorq\s+\$0x2,", extract_fn(dis, "rmw_xor64")), extract_fn(dis, "rmw_xor64")
         dec32_body = extract_fn(dis, "rmw_dec32_branch")
         assert re.search(r"\bdecl\s+", dec32_body) and "\ttest " not in dec32_body, dec32_body
         assert not re.search(r"\b(inc|dec|add)[lq]\s+.*\(", extract_fn(dis, "rmw_alias_hazard")), \
@@ -478,7 +491,8 @@ def main() -> int:
         # TLS AIR_X64_ABS_ADDR32 must pass air_valid() so x64ra allocates cleanly
         # in caller-saved registers with zero callee-saved pushes and zero stack spills!
         assert "(%rbp)" not in flt_dealloc, flt_dealloc
-        assert not re.search(r"\bpush\s+%r(bx|1[2-5])\b", flt_dealloc), flt_dealloc
+        assert not re.search(r"\bpush\s+%r(bx|1[2-5]|di)\b", flt_dealloc), flt_dealloc
+        assert re.search(r"\bcmpq\s+\$0x63,", flt_dealloc), flt_dealloc
 
         sp.run([gcc, "-O2", str(d / "rmw_host.c"), str(d / "rmw_flt.o"),
                 "-o", str(d / "rmw_test")], check=True)
