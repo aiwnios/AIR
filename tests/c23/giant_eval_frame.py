@@ -246,10 +246,21 @@ def check_load_attr_guard_no_spill(insns, label: str):
     """Verify OP_1 (right after OP_0's ret) keeps owner/tp/index in regs across the version guard."""
     ret_idx = next((i for i, l in enumerate(insns) if "\tret" in l), None)
     assert ret_idx is not None, f"{label}: missing ret in eval_frame"
-    # OP_1 starts immediately after OP_0's ret and runs up to the first deopt call.
-    call_idx = next((i for i in range(ret_idx + 1, min(ret_idx + 40, len(insns))) if "\tcall" in insns[i]), None)
-    assert call_idx is not None, f"{label}: missing deopt_load_attr call after OP_0 ret"
-    guard_slice = insns[ret_idx + 1 : call_idx]
+    # OP_1 starts immediately after OP_0's ret. Its deopt call may either sit
+    # inline or be sunk out-of-line behind the version-guard conditional jump.
+    window = insns[ret_idx + 1 : min(ret_idx + 40, len(insns))]
+    call_rel = next((i for i, l in enumerate(window) if "\tcall" in l), None)
+    if call_rel is not None:
+        guard_slice = window[:call_rel]
+    else:
+        br_rel = next((i for i, l in enumerate(window) if re.search(r"\t(je|jne)\s+([0-9a-f]+)", l)), None)
+        assert br_rel is not None, f"{label}: missing deopt_load_attr call or guard branch after OP_0 ret"
+        tgt = re.search(r"\t(?:je|jne)\s+([0-9a-f]+)", window[br_rel]).group(1)
+        tgt_idx = next((i for i, l in enumerate(insns) if l.lstrip().startswith(tgt + ":")), None)
+        assert tgt_idx is not None and any("\tcall" in l for l in insns[tgt_idx : tgt_idx + 12]), (
+            f"{label}: guard target {tgt} does not reach deopt_load_attr call"
+        )
+        guard_slice = window[:br_rel]
     stack_refs = [l for l in guard_slice if "(%rbp)" in l or "(%rsp)" in l]
     assert not stack_refs, f"{label}: LOAD_ATTR_INSTANCE_VALUE guard spilled to stack:\n" + "\n".join(guard_slice)
 
