@@ -766,12 +766,13 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
           if (canon_srcs) {
             for (unsigned v = 0; v < canon_fn.nvars; ++v) {
               AirType vt = canon_fn.vars[v].type;
-              if (vt == AIR_I64 || vt == AIR_U64 || vt == AIR_F64 ||
-                  vt == AIR_F32 || vt == AIR_BOOL) {
+              if (vt == AIR_I64 || vt == AIR_U64 || vt == AIR_I32 ||
+                  vt == AIR_U32 || vt == AIR_F64 || vt == AIR_F32 ||
+                  vt == AIR_BOOL) {
                 canon_srcs[v] = (AirCrossSource){
                     .cir = v + 1u, .type = vt, .local = 1,
-                    .bits = (vt == AIR_BOOL) ? 1u : 64u,
-                    .is_unsigned = (vt == AIR_U64 || vt == AIR_BOOL) ? 1u : 0u};
+                    .bits = (vt == AIR_BOOL) ? 1u : (vt == AIR_I32 || vt == AIR_U32) ? 32u : 64u,
+                    .is_unsigned = (vt == AIR_U64 || vt == AIR_U32 || vt == AIR_BOOL) ? 1u : 0u};
               }
             }
             canon_req.source = canon_srcs;

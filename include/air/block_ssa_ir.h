@@ -884,6 +884,7 @@ static inline int air_ssa_build(const AirFunction *f, AirSsa *ssa) {
       AirSsaVal sv = {
           .kind = AIR_SSA_KIND_INST,
           .vec_bytes = fv->vec_bytes,
+          .flags = fv->flags,
           .op = fv->op,
           .type = fv->type,
           .block = b,
@@ -1864,6 +1865,7 @@ static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
           .symbol_kind = sv->symbol_kind,
           .symbol_id = sv->symbol_id,
           .vec_bytes = sv->vec_bytes,
+          .flags = sv->flags,
       };
       if (sv->op == AIR_CALL) {
         const AirSsaCall *sc = &ssa->calls[sv->call_idx];
