@@ -288,3 +288,24 @@ Three independent same-core sweeps covering all 201 native CPython TUs
 neutral: −0.56% CPU / +0.03% wall vs A/A −0.59% / −0.61%. In the separate
 ceval-only five-rotation PMU gate R took +75.5% CPU and +44.0% peak RSS.
 This cost must be considered separately from interpreter execution time.
+
+Eleven shuffled same-CPU rotations of each full CPython executable and a stock
+repeat produced the following *median paired* changes. Entries are cycles /
+retired instructions versus the stock executable; negative is better.
+Every Richards/DeltaBlue/n-body output matched its reference in all 165 runs.
+
+| Workload | Stock repeat (A/A) | Snapshot only | Allocator + cache fix | Both |
+|---|---:|---:|---:|---:|
+| Richards | +2.91% / +0.00% | −0.42% / −0.89% | −2.12% / −7.41% | −1.05% / −8.30% |
+| DeltaBlue | +0.38% / +0.01% | −3.37% / −1.29% | −6.58% / −8.92% | −8.31% / −10.21% |
+| n-body | −0.46% / +0.00% | +3.45% / −0.00% | −4.22% / −8.83% | −8.26% / −8.84% |
+
+These latest cycle timings are **contended**, not a quiet-machine forecast.
+CPU6 was pinned and the shared timing lock held; per-invocation OS counters
+nonetheless recorded median busy time on sibling CPU7 of 37.7%, 46.6%, and
+69.5% respectively. The allocator used fewer cycles in 8/11, 9/11, and 7/11
+pairs; do not claim a Richards cycle win over its A/A noise. The reductions
+in work retired are considerably more consistent than elapsed time. The
+original full-program experiment on fb80ff63, above, recorded approximately
+98–100% median sibling idle and provides independent evidence on that pin.
+Separate Lua and whole-build gates did not log sibling occupancy per run.
