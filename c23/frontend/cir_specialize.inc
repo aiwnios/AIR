@@ -474,6 +474,9 @@ static bool cir_spec_forward_dom_loads(CirFn *f) {
       }
     }
   }
+  typedef struct { const char *sym; uint64_t off; CirId id; } CanonSym;
+  CanonSym syms[32];
+  unsigned nsyms = 0;
   for (unsigned pass = 0; pass < 2; pass++)
   for (size_t b = 0; b < nb; b++) {
     const CirBlock *bb = &f->blocks[b];
@@ -486,6 +489,22 @@ static bool cir_spec_forward_dom_loads(CirFn *f) {
       } else if (i->op == CIR_CAST && i->a < n && is_c[i->a] && cir_spec_int_type(i->type)) {
         is_c[i->id] = 1;
         cval[i->id] = (int64_t)cir_spec_norm((uint64_t)cval[i->a], i->type);
+      } else if (i->op == CIR_SYMBOL && i->sym) {
+        CirId cid = 0;
+        for (unsigned s = 0; s < nsyms; s++) {
+          if (syms[s].off == i->sym_imm && !strcmp(syms[s].sym, i->sym)) {
+            cid = syms[s].id;
+            break;
+          }
+        }
+        if (!cid && nsyms < 32) {
+          cid = i->id;
+          syms[nsyms++] = (CanonSym){i->sym, i->sym_imm, cid};
+        }
+        if (cid) {
+          canon_base[i->id] = cid;
+          canon_off[i->id] = 0;
+        }
       } else if (i->op == CIR_LOAD && i->a < n && loc_ro[i->a] == 2 && i->type.kind == CIR_PTR) {
         canon_base[i->id] = i->a;
         canon_off[i->id] = 0;
@@ -870,6 +889,8 @@ static CirFn *cir_spec_clone_fn(CirModule *m, const CirFn *src, unsigned serial,
   dst->x64_isa = src->x64_isa;
   dst->source_restrict_byte_pair = src->source_restrict_byte_pair;
   dst->source_heat = src->source_heat;
+  dst->inline_hint = src->inline_hint;
+  dst->always_inline = src->always_inline;
   dst->has_escape_facts = src->has_escape_facts;
   if (src->param_restrict && src->nparams) {
     dst->param_restrict = fe_alloc(src->nparams * sizeof *dst->param_restrict);

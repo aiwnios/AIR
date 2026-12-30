@@ -211,7 +211,7 @@ typedef struct {
   unsigned alignment;
   uint16_t lto_sig;
   bool internal, variadic, weak, has_alloca, ms_abi, preserve_none, gnu_setjmp;
-  bool retain, maybe_unused_private, private_unplaced, noipa, noinline, inline_hint, has_musttail;
+  bool retain, maybe_unused_private, private_unplaced, noipa, noinline, inline_hint, always_inline, has_musttail;
   uint32_t x64_vector_on, x64_vector_off; /* source-only per-function ISA delta */
   unsigned char x64_isa;
   /* Set only on this source definition. No type/ABI or CIR wire meaning. */

@@ -5285,9 +5285,9 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
      helper text. Do not expose this attestation in the direct API. */
   *no_source_file_asm=!m->file_asm.len;
   bool changed=false;
-  if(options&&options->scoped_mem2reg&&!options->async_unwind&&
-     options->target!=CIR_TARGET_WASM32&&options->target!=CIR_TARGET_WASM64){
-    if(options->target==CIR_TARGET_X86_64&&!m->lto&&!m->file_asm.len){
+  bool is_wasm=options&&(options->target==CIR_TARGET_WASM32||options->target==CIR_TARGET_WASM64);
+  if(options&&options->scoped_mem2reg&&!options->async_unwind){
+    if(!is_wasm&&options->target==CIR_TARGET_X86_64&&!m->lto&&!m->file_asm.len){
 #if AIR_EXPERIMENTAL_C_OUTPUT_INLINE
       changed|=cir_specialize_module(m,&touched,options);
 #else
@@ -5295,11 +5295,15 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
 #endif
       *touched_out=touched;
     }
-    const AirFeatures *sroa=options->features_valid&&options->target==CIR_TARGET_X86_64&&!m->lto
+    const AirFeatures *sroa=!is_wasm&&options->features_valid&&options->target==CIR_TARGET_X86_64&&!m->lto
       ? &options->features : NULL;
-    if(m->inline_small)
-      changed|=cir_inline_module(m,touched,options->large_dispatch_leaves,
-        options->schedule!=CIR_SCHEDULE_FAST&&air_features_test(sroa,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES));
+    bool inlined=false;
+    if(m->inline_small){
+      inlined=cir_inline_module(m,touched,options->large_dispatch_leaves,
+        options->schedule!=CIR_SCHEDULE_FAST&&air_features_test(sroa,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES),
+        options->target==CIR_TARGET_WASM32?32u:64u);
+      changed|=inlined;
+    }
     if(options->target==CIR_TARGET_X86_64 && !m->lto &&
        !m->file_asm.len && !options->pgo_gen_path && !options->pgo_use_path &&
        options->private_scalar_snapshot)
@@ -5373,28 +5377,31 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
       }
       free(lsize);
     }
-    /* Fold single-writer constant locals, prune constant branches, and forward
-     * redundant heap/struct loads across unique-predecessor branch edges at -O3. */
-    if(options&&options->heavy){
-      bool want_dom_loads=!options->aggressive_aot;
+    /* Fold constant args/branches exposed by inlining across all targets and
+     * -O2/-O3, plus dominating load forwarding at -O3 on native targets. */
+    if(inlined||(options&&options->heavy&&!is_wasm)){
+      bool want_dom_loads=!is_wasm&&options&&options->heavy&&!options->aggressive_aot;
       for(size_t fi=0;fi<m->len;fi++){
         CirFn *fn=m->fns[fi];
-        if(!fn||fn->noipa||fn->len<2||fn->len>1024||!fn->next_id||fn->next_id>65536)continue;
-        if(cir_spec_fold_fn(fn)){
+        if(!fn||fn->noipa||!fn->len||!fn->next_id||fn->next_id>65536)continue;
+        bool do_fold=(inlined&&touched&&touched[fi]&&fn->len<=4096)||
+                     (!is_wasm&&options->heavy&&fn->len>=2&&fn->len<=1024);
+        if(do_fold&&cir_spec_fold_fn(fn)){
           changed=true;
           if(touched&&fi<m->len)touched[fi]=true;
         }
-        if(want_dom_loads&&cir_spec_forward_dom_loads(fn)){
+        if(want_dom_loads&&fn->len>=2&&fn->len<=1024&&cir_spec_forward_dom_loads(fn)){
           changed=true;
           if(touched&&fi<m->len)touched[fi]=true;
         }
       }
     }
-    changed|=cir_sroa_module(m,touched,
-      air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_COPY_OUT),
-      air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_SNAPSHOT),
-      options->large_dispatch_slots==2&&options->indirect_mem2reg&&
-        air_features_test(sroa,AIR_OPT_FEATURE_WIDE_FLOW),options->sroa_ssa_copy_out);
+    if(!is_wasm)
+      changed|=cir_sroa_module(m,touched,
+        air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_COPY_OUT),
+        air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_SNAPSHOT),
+        options->large_dispatch_slots==2&&options->indirect_mem2reg&&
+          air_features_test(sroa,AIR_OPT_FEATURE_WIDE_FLOW),options->sroa_ssa_copy_out);
   }
   if(changed&&touched&&options->target==CIR_TARGET_X86_64&&!m->lto&&!m->file_asm.len&&
      !options->debug_input&&!options->async_unwind&&!options->pgo_gen_path&&!options->pgo_use_path){

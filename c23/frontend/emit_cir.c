@@ -1623,7 +1623,8 @@ void fe_lower_cir(CirModule *m,Var *globals){
     c.f->has_musttail=v->rare&&v->rare->has_musttail;
     c.f->noipa=csource_noipa(v);
     c.f->noinline=(va&&va->noinline)||ctail_boundary(v);
-    c.f->inline_hint=v->inline_hint&&!c.f->noinline;
+    c.f->always_inline=(va&&va->always_inline)&&!c.f->noinline;
+    c.f->inline_hint=(v->inline_hint||c.f->always_inline)&&!c.f->noinline;
     const char *van=fe_var_asm_name(v);
     c.f->private_unplaced=v->internal&&!van&&!la&&!c.f->noipa&&
       !(va&&(va->used||va->retain||va->weak||va->section||va->alias));
