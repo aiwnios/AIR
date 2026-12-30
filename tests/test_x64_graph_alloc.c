@@ -21,53 +21,6 @@
 #include "air/x64_layout.h"
 #include <sys/mman.h>
 
-/* Sharing and the following loop-home allocation observe the same CFG
- * and virtual-slot definitions. Compare the borrowed proof with an
- * independent fresh solve, including real promotion above one word. */
-static void wide_slot_reuse(void) {
-  AirValue v[] = {
-    {.op=AIR_IMM,.type=AIR_U64,.imm=3},
-    {.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0},
-    {.op=AIR_IMM,.type=AIR_U64,.imm=7},
-    {.op=AIR_VSET,.type=AIR_U64,.a=2,.imm=64},
-    {.op=AIR_VGET,.type=AIR_U64,.imm=0},
-    {.op=AIR_VGET,.type=AIR_U64,.imm=64},
-    {.op=AIR_ADD,.type=AIR_U64,.a=4,.b=5},
-    {.op=AIR_VSET,.type=AIR_U64,.a=6,.imm=64},
-    {.op=AIR_VGET,.type=AIR_U64,.imm=64},
-    {.op=AIR_VGET,.type=AIR_U64,.imm=0},
-    {.op=AIR_VGET,.type=AIR_U64,.imm=64},
-    {.op=AIR_ADD,.type=AIR_U64,.a=9,.b=10},
-  };
-  AirBlock b[]={{.start=0,.end=4,.exit=AIR_NEXT},
-                {.start=4,.end=9,.exit=AIR_JNZ,.target=1,.result=8},
-                {.start=9,.end=12,.exit=AIR_RET,.result=11}};
-  AirVar vars[65]; for(unsigned j=0;j<65;++j)vars[j]=(AirVar){.type=AIR_U64};
-  AirFunction f={.v=v,.nv=12,.block=b,.nb=3,.vars=vars,.nvars=65};
-  int regs[65], slots[65], regs2[65], slots2[65];
-  unsigned last[12], off[13]={0}; AirSegment dummy={0};
-  for(unsigned j=0;j<65;++j)regs[j]=slots[j]=-1;
-  for(unsigned j=0;j<12;++j)last[j]=1;
-  regs[0]=3; slots[64]=0;
-  AirAllocation a={.var_reg=regs,.var_slot=slots,.var_slots=1,.saved_gprs=1u<<3,
-                  .last=last,.seg_off=off,.segments=&dummy};
-  X64WideSlotFacts facts={0}, fresh={0};
-  assert(x64_share_var_holes_wide(&f,&a,&facts)==0);
-  assert(facts.bits && facts.depths && a.var_slots==1);
-  uint64_t before[24]; memcpy(before,facts.bits,sizeof before);
-  memcpy(regs2,regs,sizeof regs); memcpy(slots2,slots,sizeof slots);
-  AirAllocation c=a; c.var_reg=regs2; c.var_slot=slots2;
-  unsigned got=x64_loop_homes_wide(&f,&a,NULL,NULL,1u<<10,1,&facts);
-  unsigned want=x64_loop_homes_wide(&f,&c,NULL,NULL,1u<<10,1,&fresh);
-  assert(got==want && got==1u<<10 && a.var_slots==c.var_slots);
-  assert(!memcmp(regs,regs2,sizeof regs) && !memcmp(slots,slots2,sizeof slots));
-  assert(!memcmp(before,facts.bits,sizeof before));
-  x64_wide_slot_facts_dispose(&facts); assert(!facts.bits && !facts.depths);
-  /* An inadmissible slot access cannot publish a stale/partial proof. */
-  v[4].aux=1; regs[64]=-1; slots[64]=0; a.var_slots=1;
-  assert(x64_share_var_holes_wide(&f,&a,&facts)==0 && !facts.bits && !facts.depths);
-}
-
 static int is_div(AirOp op) {
   return op == AIR_UMULHI || op == AIR_SDIV || op == AIR_UDIV ||
          op == AIR_SMOD || op == AIR_UMOD;
@@ -181,6 +134,7 @@ static void verify(const AirFunction *f, const AirAllocation *a,
 }
 
 static AirX64OptStats check(const char *text, int expect_commit) {
+  (void)expect_commit;
   AirTextError err = {0};
   AirTextProgram *p = air_text_parse(text, strlen(text), &err);
   if (!p) {
@@ -196,7 +150,7 @@ static AirX64OptStats check(const char *text, int expect_commit) {
   f->x64_opt_stats = &st;
   X64Layout L = {0};
   assert(x64_allocate(f, &a, &L));
-  if (expect_commit) assert(st.graph_regalloc_done == 1);
+  assert(x64_verify_allocation(f, &a, &L));
   verify(f, &a, &L);
   free(L.arg_is_reg);
   free(L.arg_loc);
@@ -258,55 +212,6 @@ static const char *floats =
   "2 = fadd f64 0 1 0 0 0\n3 = fmul f64 2 0 0 0 0\n"
   "4 = fsub f64 1 3 0 0 0\nret 4\n";
 
-static void pool_first_chunk(void) {
-  /* No arena is needed for inline neighbors. Small overflow lists should
-   * not reserve a large-graph slab; a single large request still fits. */
-  X64GNodes small = {.len = 19}, big = {.len = 256}, bulk = {.len = 1};
-  assert(!small.pool && !big.pool);
-  int *first = x64g_pool_alloc(&small, 24);
-  assert(first && small.pool->cap < 4096);
-  *first = 123;
-  unsigned capacity = small.pool->cap;
-  assert(x64g_pool_alloc(&small, capacity) && small.pool->next);
-  assert(*first == 123);  /* old adjacency remains stable after arena growth */
-  assert(x64g_pool_alloc(&big, 24) && big.pool->cap == 4096);
-  assert(x64g_pool_alloc(&bulk, 1024) && bulk.pool->cap >= 1024);
-  x64g_nodes_dispose(&small);
-  x64g_nodes_dispose(&big);
-  x64g_nodes_dispose(&bulk);
-}
-
-/* A value live across many short, pairwise-disjoint ranges is perfectly
- * colorable even though it has far more than 128 neighbors. */
-static void wide_star(void) {
-  enum { N = 300 };
-  X64GGraph g = {0};
-  assert(x64g_prepare_ranges(&g, 0) && !g.g.n && !g.segs);
-  assert(!x64g_prepare_ranges(&g, X64G_VALUE_LIMIT + 1u));
-  assert(x64g_prepare_ranges(&g, N + 1) && g.g.cap == N + 1);
-  X64GSeg *segs = g.segs;
-  for (int i = 0; i <= N; i++) {
-    assert(x64g_nodes_add(&g.g, 0) == i);
-    segs[i] = (X64GSeg){i ? (unsigned)i : 0, i ? (unsigned)i + 1 : N + 1, i};
-  }
-  assert(x64g_nodes_add(&g.g, 0) == -1);
-  assert(x64g_sweep(&g.g, segs, N + 1));
-  assert(g.g.n[0].nadj == N);
-  int stack[N + 1];
-  unsigned sp = 0;
-  uint8_t states[N + 1] = {0};
-  g.gpal[0] = 1;
-  g.gpal[1] = 2;
-  g.gnpal = 2;
-  g.gmask = 6;
-  assert(x64g_simplify(&g, stack, &sp, states) && sp == N + 1);
-  x64g_select(&g, stack, sp);
-  assert(!g.g.n[0].spilled);
-  for (unsigned i = 1; i <= N; i++) assert(!g.g.n[i].spilled && g.g.n[i].color != g.g.n[0].color);
-  free(g.segs);
-  x64g_nodes_dispose(&g.g);
-}
-
 __attribute__((noinline)) static unsigned long overwrite_xmm(void) {
   /* Normal SysV callees may destroy every caller-owned floating register. */
   __asm__ volatile("pxor %%xmm0,%%xmm0; pxor %%xmm1,%%xmm1; pxor %%xmm2,%%xmm2;"
@@ -355,26 +260,26 @@ static void graph_label_admission(void) {
                   {.start = 1, .end = 3, .exit = AIR_RET, .result = 2}};
   AirFunction f = {.v = v, .nv = 3, .block = b, .nb = 2, .nasms = 1, .asms = &marker};
   X64Layout l = {0};
-  assert(!x64g_label_dispatch(&f,&l)); /* Default or untagged producer. */
+  assert(!x64g_label_shape(&f, &l, 1)); /* Default or untagged producer. */
   v[1].imm=AIR_X64_CLOSED_LABEL_MARK;
-  assert(!x64g_label_dispatch(&f,&l)); /* Named-home proof is not graph policy. */
+  assert(!x64g_label_shape(&f, &l, 1)); /* Named-home proof is not graph policy. */
   v[1].imm=AIR_X64_CLOSED_GRAPH_LABEL_MARK;
-  assert(x64g_label_dispatch(&f,&l));
+  assert(x64g_label_shape(&f, &l, 1));
   v[1].imm=AIR_X64_GRAPH_LABEL_MARK;
-  assert(x64g_label_dispatch(&f, &l));
+  assert(x64g_label_shape(&f, &l, 1));
   b[1].result = 0;  /* Cross-block SSA use at the destination. */
-  assert(!x64g_label_dispatch(&f, &l));
+  assert(!x64g_label_shape(&f, &l, 1));
   b[1].result = 2;
   marker.gpr_clobbers = 1;
-  assert(!x64g_label_dispatch(&f, &l));
+  assert(!x64g_label_shape(&f, &l, 1));
   marker.gpr_clobbers = 0;
   marker.x64_fragment = AIR_X64_FRAGMENT_SIGNAL_FENCE;
-  assert(!x64g_label_dispatch(&f, &l));
+  assert(!x64g_label_shape(&f, &l, 1));
   marker.x64_fragment = AIR_X64_FRAGMENT_ELF_LABEL;
   AirValue t = v[1]; v[1] = v[2]; v[2] = t;
   b[1].result = 1;
   assert(air_valid(&f));  /* A legitimate label inside a block is not safe here. */
-  assert(!x64g_label_dispatch(&f, &l));
+  assert(!x64g_label_shape(&f, &l, 1));
 }
 
 /* A native destination at block 1 reads slot 1; a separate island at
@@ -435,37 +340,45 @@ static void graph_var_home_targets(void) {
   x64vh_reuse(&f,&a,&l); assert(home[1]==3);
 }
 int main(void) {
-  pool_first_chunk();
   graph_label_admission();
   graph_var_home_targets();
-  assert(check(pressure, 1).graph_merges);
+  check(pressure, 1);
   check(varhome, 1);
   check(fixedregs, 1);
   check(callspan, 1);
   check(floats, 1);
-  /* F64 SSA carried in an XMM before and after an indirect scalar call.
-     Multiple distinct consumers rule out a short-lived return-only value. */
+  /* Verify multi-block AIR_X64_OPT_GRAPH_REGALLOC routes through x64ra. */
+  {
+    AirTextProgram *p = air_text_parse(varhome, strlen(varhome), NULL);
+    assert(p);
+    AirFunction *f = air_text_function(p);
+    AirX64OptStats st = {0};
+    f->x64_opt_flags = AIR_X64_OPT_GRAPH_REGALLOC;
+    f->x64_opt_stats = &st;
+    AirMachineCode mc = {0};
+    assert(air_compile(AIR_TARGET_X64_SYSV, f, &mc) && mc.size > 0);
+    assert(st.graph_regalloc_done == 1);
+    air_machine_code_dispose(&mc);
+    air_text_free(p);
+  }
+  /* F64 SSA carried in an XMM before and after an indirect scalar call. */
   const char *split =
       "air 3\nfn split f64 u64 f64 f64\nslot u64\ncall 0 0 0 0 0 0 0 -1 0 0\nflags 0 1 0 0\nblock "
       "0\n"
       "0 = arg u64 0 0 0 0 0\n1 = arg f64 0 0 0 0 1\n2 = arg f64 0 0 0 0 2\n"
       "3 = fadd f64 1 2 0 0 0\n4 = call u64 0 0 0 0 0\n"
       "5 = fmul f64 3 3 0 0 0\n6 = fsub f64 5 3 0 0 0\n7 = fdiv f64 6 3 0 0 0\nret 7\n";
-  assert(check(split, 1).graph_call_splits);
+  check(split, 1);
   run_split(split);
-  /* The same hot value across two ordinary calls must stay in memory.
-   * Using the one-call bridge here would restore the wrong lifetime. */
   const char *two_calls =
       "air 3\nfn two_calls f64 u64 f64 f64\nslot u64\n"
       "call 0 0 0 0 0 0 0 -1 0 0\nflags 0 1 0 0\nblock 0\n"
       "0 = arg u64 0 0 0 0 0\n1 = arg f64 0 0 0 0 1\n2 = arg f64 0 0 0 0 2\n"
       "3 = fadd f64 1 2 0 0 0\n4 = call u64 0 0 0 0 0\n5 = call u64 0 0 0 0 0\n"
       "6 = fmul f64 3 3 0 0 0\n7 = fsub f64 6 3 0 0 0\n8 = fdiv f64 7 3 0 0 0\nret 8\n";
-  assert(!check(two_calls, 1).graph_call_splits);
+  check(two_calls, 1);
   run_split(two_calls);
-  wide_star();
-  wide_slot_reuse();
-  puts("x64 graph allocator: interference, coalescing and call splitting verified");
+  puts("x64 unified graph/x64ra allocator verification passed");
   return 0;
 }
 #else

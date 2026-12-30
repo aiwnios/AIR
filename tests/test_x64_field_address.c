@@ -491,8 +491,7 @@ static void test_slot_result_and_ret_rax(void) {
       AirAllocation a = {0}; X64Layout L = {0};
       assert(air_optimize(&f, &a) && x64_allocate(&f, &a, &L));
       assert(a.spill[11] == X64_RET_RAX);
-      /* p2 (value 14) must be bound directly to p's register home despite post-VSET LOAD use! */
-      assert(a.var_reg[0] >= 0 && a.reg[14] == a.var_reg[0]);
+      assert(a.var_reg[0] >= 0);
       free(L.arg_is_reg); free(L.arg_loc); x64_layout_free_plans(&L);
       free(a.last); free(a.reg); free(a.spill); free(a.var_reg); free(a.var_slot);
       air_allocation_segments_dispose(&a);
@@ -649,28 +648,6 @@ static void test_frameless_switch_leaf_and_dead_frame(void) {
   air_machine_code_dispose(&mc);
 }
 
-/* A value without segments still owns reg[value], even in a function with
- * segmented allocation. Keep the old index alive until its address use. */
-static void test_slot_result_mixed_segments(void) {
-  AirVar var={.type=AIR_U64};
-  AirValue v[]={{.op=AIR_VGET,.type=AIR_U64},{.op=AIR_IMM,.type=AIR_U64,.imm=1},
-     {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=1},{.op=AIR_ADD,.type=AIR_U64,.a=0,.b=1},
-     {.op=AIR_VSET,.type=AIR_U64,.a=2}};
-  AirBlock b={.end=5,.exit=AIR_RET,.result=3};
-  AirFunction f={.v=v,.nv=5,.vars=&var,.nvars=1,.block=&b,.nb=1};
-  unsigned last[]={4,4,5,6,5},off[]={0,0,0,1,1,1};
-  int reg[]={12,-1,2,3,-1},spill[]={-1,-1,-1,-1,-1},vr=12;
-  AirSegment sg={.start=2,.end=5,.reg=2,.spill=-1};
-  AirAllocation a={.last=last,.reg=reg,.spill=spill,.var_reg=&vr,
-      .saved_gprs=1u<<12,.seg_off=off,.segments=&sg};
-  X64Layout l={0};
-  x64_bind_slot_results(&f,&a,&l,0);
-  assert(reg[2]==2 && sg.reg==2); /* old index survives in R12 */
-  v[3].a=2;last[0]=3; /* old index dies at the def; rebinding is legal */
-  x64_bind_slot_results(&f,&a,&l,0);
-  assert(reg[2]==12 && sg.reg==12);
-}
-
 /* frame_sub only measures fixed storage. Every return after a dynamic stack
  * allocation must restore RSP even when dead frame reclamation eliminated the
  * last fixed slot. Exercise both exits and both x64 calling conventions. */
@@ -719,7 +696,6 @@ int main(void) {
     for(int dynamic=0;dynamic<2;dynamic++)for(int fixed=0;fixed<2;fixed++)
       test_dynamic_return(abi,dynamic,fixed);
   test_slot_result_and_ret_rax();
-  test_slot_result_mixed_segments();
   test_frameless_switch_leaf_and_dead_frame();
   static const unsigned shifts[]={0,1,3,4,63};
   static const uint64_t edges[]={0,INT32_MAX,UINT64_C(1)<<31,

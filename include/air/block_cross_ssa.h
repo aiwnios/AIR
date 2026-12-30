@@ -292,7 +292,10 @@ static inline int air_cross_place(AirCross *x) {
         }
       }
     }
-    if(dynamic_phi){x->eligible[a]=0;continue;}
+    if (dynamic_phi || (x->request->native_scalar_residency && live[0] == stamp)) {
+      x->eligible[a] = 0;
+      continue;
+    }
     if(a<x->request->count&&x->request->source[a].local)x->request->promoted++;
     while (nd) {
       unsigned b = work[--nd];

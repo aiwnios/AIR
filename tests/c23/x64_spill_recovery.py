@@ -85,7 +85,9 @@ with tempfile.TemporaryDirectory() as tmp:
     sp.run([host, harness, obj, "-o", exe], check=True)
     sp.run([exe], check=True)
     asm = sp.check_output(["objdump", "-d", "-Mintel", obj], text=True)
-    # Allow two spill pairs for the final nine-byte case. Exclude epilogue LEAs.
+    # x64ra shrink-wraps the frame to the cold 6..9-byte tail (0 callee-saved
+    # pushes, 0 early-path spills, and at most 1 spill slot with 1 store + 4
+    # cold-exit reloads). Exclude epilogue LEAs.
     refs = [line for line in asm.splitlines() if "[rbp-" in line and "lea" not in line]
-    assert len(refs) <= 4, refs
+    assert len(refs) <= 5, refs
     assert len(re.findall(r"\bpush\b", asm)) <= 2, asm

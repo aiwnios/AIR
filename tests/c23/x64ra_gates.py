@@ -247,11 +247,11 @@ def main() -> int:
                 if out != ref:
                     raise RuntimeError(f"{tag}: oracle mismatch {out} != {ref}")
 
-        # 3. Legacy opt-outs keep working cleanly.
+        # 3. Explicit cross-SSA opt-outs stay off x64ra, while --air-graph-regalloc
+        #    now routes cleanly through x64ra.
         for tag, flags in (
             ("no-cross-ssa", ["-O2", "--no-air-cross-ssa"]),
             ("no-cross-alloc", ["-O2", "--no-air-cross-alloc"]),
-            ("graph-regalloc-o2", ["-O2", "--air-graph-regalloc"]),
         ):
             obj = work / f"unit_{tag}.o"
             res = run(cc, *flags, "-c", str(unit), "-o", str(obj), cwd=work, env=trace_env)
@@ -263,6 +263,15 @@ def main() -> int:
             run("gcc", "-O0", str(obj), str(driver), "-o", str(exe), cwd=work)
             if run(str(exe), cwd=work).stdout.strip() != ref:
                 raise RuntimeError(f"{tag}: oracle mismatch")
+
+        graph_obj = work / "unit_graph_regalloc_o2.o"
+        r_gr = run(cc, "-O2", "--air-graph-regalloc", "-c", str(unit), "-o", str(graph_obj), cwd=work, env=trace_env)
+        if not (expected_x64ra <= applied_fns(r_gr.stderr)) or b"ssa-residency applied" not in r_gr.stderr:
+            raise RuntimeError(f"graph-regalloc-o2: expected x64ra routing:\n{r_gr.stderr.decode()}")
+        gr_exe = work / "run_graph_regalloc_o2"
+        run("gcc", "-O0", str(graph_obj), str(driver), "-o", str(gr_exe), cwd=work)
+        if run(str(gr_exe), cwd=work).stdout.strip() != ref:
+            raise RuntimeError("graph-regalloc-o2: oracle mismatch")
 
         # 4. PGO-guided x64ra on nb <= 64 and nb > 64 functions.
         for opt in ("-O2", "-O3"):

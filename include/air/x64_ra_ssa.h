@@ -71,6 +71,57 @@ static int x64ra_edge_stage(AirCrossLower *l,unsigned e,unsigned ord,unsigned b,
   p->edge[p->ne++]=(X64RaEdge){e,ord,b,t,lo,l->out.nv};
   return l->overflow?-1:1;
 }
+static unsigned x64_cross_key(const AirCrossValue *d) {
+  return d->bytes ? AIR_TYPE_COUNT + (d->bytes == 16 ? 0 : d->bytes == 32 ? 1 : 2) : d->type;
+}
+static unsigned x64_cross_root(AirCross *x, unsigned id) {
+  while (x->value[id].root != id) {
+    unsigned next = x->value[id].root;
+    x->value[id].root = x->value[next].root;
+    id = next;
+  }
+  return id;
+}
+static int x64_cross_collapse(AirCross *x) {
+  unsigned changed;
+  do {
+    changed = 0;
+    for (unsigned p = 1; p <= x->np; p++) {
+      AirCrossPhi *phi = x->phi + p;
+      AirCrossValue *d = x->value + phi->id;
+      if (d->root != phi->id) continue;
+      if (!air_flow_charge(&x->budget, phi->count + 1)) return 0;
+      unsigned same = 0;
+      for (unsigned j = 0; j < phi->count; j++) {
+        AirCrossInput *in = x->input + phi->first + j;
+        unsigned id = x64_cross_root(x, in->value);
+        if (id == phi->id) continue;
+        if (in->lhs || (same && id != same) ||
+            x64_cross_key(x->value + id) != x64_cross_key(d)) {
+          same = 0;
+          break;
+        }
+        same = id;
+      }
+      if (same) {
+        d->root = same;
+        x->request->trivial++;
+        changed++;
+      }
+    }
+  } while (changed);
+  for (unsigned i = 1; i <= x->f->nv; i++)
+    x->value[i].root = x64_cross_root(x, i);
+  for (unsigned i = 0; i < x->ni; i++) {
+    AirCrossInput *in = x->input + i;
+    in->value = x64_cross_root(x, in->value);
+    if (in->lhs) {
+      in->lhs = x64_cross_root(x, in->lhs);
+      in->rhs = x64_cross_root(x, in->rhs);
+    }
+  }
+  return 1;
+}
 static int x64ra_prepare(X64Ra *p,AirCross *x,AirCrossLower *l) {
   const AirFunction *f=x->f;unsigned size=x->max_id+1u;
   if(!f->nv||!f->nb||f->nv>65536u||f->nb>4096u||f->nvars>4096u||
@@ -1596,13 +1647,16 @@ static AirSchedResidency *x64ra_sched_pressure(const AirFunction *f,const AirAll
   }
 done:free(bits);free(queued);free(demand);free(sf);return out;
 }
-static int x64ra_can_run(const AirFunction *f) {
-  if(!f||!f->is_aot)return 0;
+static int x64ra_can_run_ex(const AirFunction *f,int allow_non_aot) {
+  if(!f||(!allow_non_aot&&!f->is_aot))return 0;
   /* Known unsupported metadata must retain its established allocator,
    * line map and rollback policy from before scheduling, not merely
    * fail a new trial and silently lose the old native request. */
   if(f->abi_profile||f->x64_gnu_setjmp||f->bc_fail_fn||x64_pair_returns(f))return 0;
   return 1;
+}
+static int x64ra_can_run(const AirFunction *f) {
+  return x64ra_can_run_ex(f,0);
 }
 static int x64ra_requested(const AirFunction *f,const AirCrossRequest *req) {
   /* The producer's typed request is the policy. Environment variables must

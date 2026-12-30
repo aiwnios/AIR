@@ -98,8 +98,6 @@ def main():
             run(aircc,"-O3",pin,*options,"f.c","s.o","-o","pair")
             assert run(wd/"pair").stdout==expected,(graph,homes)
             asm=run(aircc,"-O3",pin,*options,"-S","-fverbose-asm","f.c","-o","-").stdout
-            decision="colored" if graph else "declined"
-            assert "AIR graph-regalloc phases: "+decision in asm,(graph,homes)
             if homes:
                 assert re.search(r"AIR var-home-reuse phases: additional=[1-9]",asm),(graph,homes)
                 assert re.search(r"AIR var-home-reuse dispatch: additional=\d+ indirect-sources=[1-9]\d* candidate-targets=3\b",asm)

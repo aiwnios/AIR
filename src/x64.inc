@@ -7,7 +7,6 @@
 #include "air/block_aa.h"
 #include "air/pass_state.h"
 #include "air/x64_layout.h"
-#include "air/x64_cross_alloc.h"
 #include "air/x64_ra_licm.h"
 #include "air/x64_phase.h"
 #include "air/x64_ra_ssa.h"
@@ -116,7 +115,6 @@ static int x64_generate_allocated(AirFunction *f, AirAllocation *a, X64Layout *l
     air_x64_notify_layout(f,a,layout->var_base_disp,off.block,off.end,code.bytes,code.len);
   }
   if (ok) x64_compute_clobbers(f, a, layout);
-  if (holes) free(holes->tree);
   free(layout->arg_is_reg);
   free(layout->arg_loc);
   x64_layout_free_plans(layout);
@@ -144,7 +142,6 @@ static int x64_codegen_assigned_ps(AirFunction *f, AirAllocation *a, AirMachineC
   X64Layout layout = {0};
   layout.ps = (ps && ps->f == f) ? ps : NULL;
   if (!x64_allocate_mode(f, a, &layout, NULL, 0, assigned, nassigned, holes)) {
-    if (holes) free(holes->tree);
     free(layout.arg_is_reg);
     free(layout.arg_loc);
     x64_layout_free_plans(&layout);
@@ -162,19 +159,6 @@ static int x64_codegen_assigned(AirFunction *f, AirAllocation *a, AirMachineCode
 int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out,
                     AirRelocs *relocs, AirCompileError *error) {
   return x64_codegen_assigned(f, a, out, relocs, error, NULL, 0, NULL);
-}
-
-/* Nothing borrowed from the scheduled function may remain mutated by a
- * rejected plan. SSA literal edits are journaled and restored by air_cross_free.
- * In particular sibling marking changes call records,
- * and a failed local allocation must not leave the retry stale stats. */
-static int x64_cross_edge_enabled(const AirFunction *f, const AirCrossRequest *r, int simd) {
-  return !AIR_X64_WIN64 && f->is_aot && !simd && r->source && r->count && r->allocate &&
-      air_function_feature_enabled(f, AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS) &&
-      !f->nasms && !f->npins && !f->has_setjmp && !f->x64_gnu_setjmp &&
-      !f->x64_cfi && !f->x64_debug && !f->block_counts && !f->branch_prob &&
-      !f->bc_fail_fn && !(f->x64_opt_flags & (AIR_X64_OPT_ICACHE_LAYOUT |
-       AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_LABEL_SCHED | AIR_X64_OPT_LABEL_COMBINE));
 }
 
 /* Borrow a physical-edge AirFlow from AirPassState while enforcing the exact
@@ -217,26 +201,26 @@ static int x64_cross_prepare_ps(AirPassState *ps, const AirFunction *f, int simd
   return *out_flow != NULL && (*out_flow)->idom != NULL;
 }
 
+/* Unified x64ra cross-block SSA allocator trial (scalar + 16/32/64B SIMD,
+ * SysV + Win64, AOT + tiered JIT). */
 static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
-                              AirRelocs *relocs, int simd, int edges, int residency,
-                              AirPassState *ps, int *attempted) {
+                              AirRelocs *relocs, int simd, AirPassState *ps) {
   AirCrossRequest trial = *request;
-  AirCross x = {.fp_mutable=residency&&!simd&&f->is_aot?f->v:NULL};
-  AirCrossLower l = {.project_hints=residency,.reuse_snapshots = air_cross_snapshot_enabled(f)};
-  X64EdgePlans edge_plans = {0};
+  AirCross x = {.fp_mutable = !simd && f->is_aot ? f->v : NULL};
+  AirCrossLower l = {.project_hints = 1, .reuse_snapshots = air_cross_snapshot_enabled(f)};
   AirAllocation a = {0};
   AirX64OptStats stats = {0};
   AirMachineCode code = {0};
   AirRelocs refs = {0};
   int ok = 0;
   int borrowed_graph = 0, borrowed_freq = 0;
-  X64Ra plan={0};
+  X64Ra plan = {0};
   if (ps && ps->f == f) {
     AirFlow *pg = NULL;
-    if (x64_cross_prepare_ps(ps, f, simd, residency, &pg)) {
+    if (x64_cross_prepare_ps(ps, f, simd, 1, &pg)) {
       x.graph = *pg;
       borrowed_graph = 1;
-      if (residency && (ps->valid & AIR_CACHE_FREQ) && ps->freq.consistent) {
+      if ((ps->valid & AIR_CACHE_FREQ) && ps->freq.consistent) {
         const X64RegionFreq *prf = air_ps_freq_mode(ps, 1);
         if (prf && prf->consistent) {
           plan.freq = *prf;
@@ -247,7 +231,7 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   }
   if (!air_cross_build_mode(&x, f, &trial, simd))
     goto done;
-  if (residency && !simd && trial.use_loop_invariants && !f->has_setjmp && !f->npins) {
+  if (!simd && trial.use_loop_invariants && !f->has_setjmp && !f->npins) {
     if (!plan.freq.consistent) {
       if (ps && ps->f == f && borrowed_graph) {
         const X64RegionFreq *prf = air_ps_freq_mode(ps, 1);
@@ -263,27 +247,13 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
     air_x64_phase_end(licm_start, "ssa-licm", trial.trace_name, f->nb, f->nv,
                       trial.licm_loads, trial.licm_hoists);
   }
-  if (!(residency?x64ra_prepare(&plan,&x,&l):x64_cross_plan_ps(&x, &l, (ps && ps->f == f) ? ps : NULL)))
+  if (!x64ra_prepare(&plan, &x, &l))
     goto done;
-  if (residency && plan.freq.edge_share) l.edge_share = plan.freq.edge_share;
-  if (!residency && edges && !l.loan_id) {
-    l.direct_edge = x64_cross_edge_take;
-    l.direct_edge_ctx = &edge_plans;
-  }
-  if (!air_cross_lower(&x, &l) || !x64_cross_edges_verify(&l, &edge_plans) ||
-      !air_reserve_values(&l.out, &a))
+  if (plan.freq.edge_share) l.edge_share = plan.freq.edge_share;
+  if (!air_cross_lower(&x, &l) || !air_reserve_values(&l.out, &a))
     goto done;
   unsigned widths[3] = {0}, spills = 0, phis = 0;
-  if (simd && !residency) {
-    for (unsigned i = 1; i <= x.max_id; ++i) {
-      const AirCrossValue *d = x.value + i;
-      if (!d->bytes || !d->home) continue;
-      if (l.regs[d->home - 1] < 0) ++spills;
-      else ++widths[d->bytes == 16 ? 0 : d->bytes == 32 ? 1 : 2];
-      phis += !!d->phi;
-    }
-    if (!widths[0] && !widths[1] && !widths[2] && !spills) goto done;
-  } else if (simd) {
+  if (simd) {
     int has_vec_home = 0;
     for (unsigned i = 1; i <= x.max_id; ++i) {
       const AirCrossValue *d = x.value + i;
@@ -295,17 +265,17 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   if (f->x64_opt_stats) stats = *f->x64_opt_stats;
   for (unsigned b = 0; b < l.out.nb; b++)
     air_liveness_block(&l.out, &a, l.out.block + b);
-  if (l.out.ncalls) (void)air_mark_sibling_tail_calls_mode(&l.out, !residency);
-  plan.bind.ctx=&plan;plan.bind.assign=x64ra_assign;plan.bind.trace=plan.trace;
-  X64Holes holes = {.residency=residency?&plan.bind:NULL,.out = l.live_out, .simd = simd, .loan_read = l.loan_read,
-                    .edge_plans = edge_plans.count ? &edge_plans : NULL,
-                    .regional_splits = l.nsplits};
+  if (l.out.ncalls) (void)air_mark_sibling_tail_calls_mode(&l.out, 0);
+  plan.bind.ctx = &plan;
+  plan.bind.assign = x64ra_assign;
+  plan.bind.trace = plan.trace;
+  X64Holes holes = {.residency = &plan.bind, .simd = (unsigned)simd};
   if (!x64_codegen_assigned(&l.out, &a, &code, relocs ? &refs : NULL, NULL,
                             l.regs, l.nlocations, &holes)) {
     if (f->x64_opt_stats) *f->x64_opt_stats = stats;
     goto done;
   }
-  if (simd && residency) {
+  if (simd) {
     for (unsigned i = 1; i <= x.max_id; ++i) {
       const AirCrossValue *d = x.value + i;
       if (!d->bytes || !d->home) continue;
@@ -318,35 +288,22 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   f->x64_clob_valid = l.out.x64_clob_valid;
   f->x64_clob_gpr = l.out.x64_clob_gpr;
   f->x64_clob_xmm = l.out.x64_clob_xmm;
-  if(residency)for(unsigned j=0;j<l.nlocations;j++) {if(a.var_reg[j]>=0)++trial.residents;else ++trial.stack;}
-  if(residency && f->x64_opt_stats && trial.licm_hoists)
-    f->x64_opt_stats->licm_hoists += trial.licm_hoists;
-  trial.hole_local = holes.local;
-  trial.hole_segments = holes.segmented;
-  trial.hole_frames = holes.frames;
-  trial.hole_vars = holes.vars;
-  trial.applied = trial.allocated = 1;
-  if(residency&&plan.paired_edges&&air_function_feature_enabled(f,AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS)&&
-     getenv("AIR_CROSS_SSA_TRACE"))
-    fprintf(stderr,"cross-edge-transfer x64 edges=%u moves=%u removed=%u machine=%u pipeline=residency\n",
-            plan.paired_edges,plan.paired_moves,2u*plan.paired_moves,plan.bind.used);
-  if (edge_plans.count && getenv("AIR_CROSS_SSA_TRACE")) {
-    unsigned moves=0,steps=0,cycles=0,noops=0,splits=0;
-    for (unsigned k=0;k<edge_plans.count;++k) {
-      const X64EdgeTransfer *e=edge_plans.edge+k;
-      moves+=e->moves; steps+=e->nsteps; cycles+=e->ncycles;
-      splits+=e->block!=l.block_map[e->pred];
-      for(unsigned m=e->dst_mask;m;m&=m-1) {
-        unsigned d=__builtin_ctz(m);noops+=e->input[d]==d+1;
-      }
-    }
-    fprintf(stderr,"cross-edge-transfer x64 edges=%u moves=%u removed=%u machine=%u cycles=%u noops=%u splits=%u\n",
-            edge_plans.count,moves,2*moves,steps,cycles,noops,splits);
+  for (unsigned j = 0; j < l.nlocations; j++) {
+    if (a.var_reg[j] >= 0) ++trial.residents;
+    else ++trial.stack;
   }
-  if (l.nsplits && getenv("AIR_CROSS_SSA_TRACE"))
-    fprintf(stderr, "cross-regional-split blocks=%u splits=%u evictions=%u reloads=%u stores=%u traffic=%.1f->%.1f\n",
-            f->nb, l.nsplits, l.region_evictions, l.region_reloads, l.region_stores,
-            l.weighted_spill_before, l.weighted_spill_after);
+  if (f->x64_opt_stats) {
+    if (trial.licm_hoists) f->x64_opt_stats->licm_hoists += trial.licm_hoists;
+    if (f->x64_opt_flags & AIR_X64_OPT_GRAPH_REGALLOC) {
+      f->x64_opt_stats->graph_regalloc_tried++;
+      f->x64_opt_stats->graph_regalloc_done++;
+    }
+  }
+  trial.applied = trial.allocated = 1;
+  if (plan.paired_edges && air_function_feature_enabled(f, AIR_OPT_FEATURE_CROSS_EDGE_TRANSFERS) &&
+      getenv("AIR_CROSS_SSA_TRACE"))
+    fprintf(stderr, "cross-edge-transfer x64 edges=%u moves=%u removed=%u machine=%u pipeline=residency\n",
+            plan.paired_edges, plan.paired_moves, 2u * plan.paired_moves, plan.bind.used);
   if (l.snapshots && getenv("AIR_CROSS_SSA_TRACE"))
     fprintf(stderr, "cross-snapshot x64 blocks=%u reads=%u reused=%u values=%u->%u\n",
             f->nb, l.snapshot_reads, l.snapshot_reuses, f->nv, l.out.nv);
@@ -358,10 +315,8 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   if (relocs) *relocs = refs;
   ok = 1;
 done:
-  if (attempted) *attempted = l.direct_edge && (edge_plans.count != 0 || l.overflow);
   if (borrowed_freq) plan.freq = (X64RegionFreq){0};
   x64ra_free(&plan);
-  x64_cross_edges_dispose(&edge_plans);
   air_release_allocation(&a);
   air_cross_dispose(&l);
   if (borrowed_graph) {
@@ -373,19 +328,9 @@ done:
 }
 
 static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
-                         AirRelocs *relocs, int simd, int native_aot, AirPassState *ps) {
-  int attempted = 0;
-  if (simd && x64ra_requested_simd(f, request))
-    return x64_cross_try_mode(f, request, out, relocs, 1, 0, 1, ps, NULL);
-  int edges = native_aot && x64_cross_edge_enabled(f, request, simd);
-  if (x64_cross_try_mode(f, request, out, relocs, simd, edges, 0, ps, &attempted)) return 1;
-  /* A failed native-private plan must not suppress a working ordinary
-   * colored trial. Reconstruct from the pristine scheduled source. */
-  if (attempted) {
-    if (getenv("AIR_CROSS_SSA_TRACE")) fprintf(stderr,"cross-edge-rollback x64\n");
-    return x64_cross_try_mode(f, request, out, relocs, simd, 0, 0, ps, NULL);
-  }
-  return 0;
+                         AirRelocs *relocs, int simd, AirPassState *ps) {
+  if (simd ? !x64ra_requested_simd(f, request) : !x64ra_can_run_ex(f, 1)) return 0;
+  return x64_cross_try_mode(f, request, out, relocs, simd, ps);
 }
 
 #define X64_INTERNAL_VALID(fn) ((fn)->skip_verify || air_valid(fn))
@@ -444,14 +389,17 @@ static int x64_trial_schedule(AirFunction *f,AirAllocation *a,const AirSchedTarg
   const uint8_t *mask=air_flow_schedule_mask(f,g);
   int sched=air_schedule_with_residency(f,a,&target,mode,trace?&stats:NULL,mask,pressure);
   memset(g->queued,0,g->n);
-  if(sched&&air_cross_refresh_flow_mode(f,g,ps->flow_vcap,1)){
-    ps->flow_values_dirty = 0;
-    if(x64_cross_try_mode(f,req,out,relocs,0,0,1,ps,NULL)) {
-      if(trace)x64_trace_sched(f,stats,ps);
-      ok=1;
+  if (sched) {
+    if (air_cross_refresh_flow_mode(f, g, ps->flow_vcap, 1))
+      ps->flow_values_dirty = 0;
+    else
+      air_pass_invalidate(ps, AIR_MUT_CFG);
+    if (x64_cross_try_mode(f, req, out, relocs, 0, ps)) {
+      if (trace) x64_trace_sched(f, stats, ps);
+      ok = 1;
     }
   }
-  if(!ok) {
+  if (!ok) {
     *f=prior;if(f->x64_opt_stats)*f->x64_opt_stats=prior_stats;
     for(size_t i=0,k=0;i<n;i++)if(slices[i].len){memcpy(slices[i].ptr,save+k,slices[i].len);k+=slices[i].len;}
     air_pass_invalidate(ps, AIR_MUT_VALUES | AIR_MUT_MEM);
@@ -604,7 +552,14 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   /* Pressure-aware scheduling budget: compute the actual local GPR and XMM
    * pool left after cross-block AirVars claim callee-saved GPRs and XMM homes,
    * so high-pressure blocks trigger live-range shortening before allocation. */
-  int want_residency=cross&&cross->allocate&&!simd&&x64ra_requested(f,cross);
+  int synth_residency = !cross && !simd && f->nb >= 2 &&
+      (f->x64_opt_flags & (AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_GRAPH_REGALLOC)) != 0 &&
+      (!(f->x64_opt_flags & AIR_OPT_FEATURES) ||
+       (air_function_feature_enabled(f, AIR_OPT_FEATURE_CROSS_SSA) &&
+        air_function_feature_enabled(f, AIR_OPT_FEATURE_CROSS_ALLOC))) &&
+      x64ra_can_run_ex(f, 1);
+  int want_residency = (cross && cross->allocate && !simd && x64ra_requested(f, cross)) ||
+                       synth_residency;
   if (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) {
     unsigned n_gpr_vars = 0, n_xmm_vars = 0;
     for (unsigned vi = 0; vi < f->nvars; vi++) {
@@ -660,17 +615,50 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     tbaa_trace = getenv("AIR_TBAA_TRACE") != NULL ? 1 : 0;
     __atomic_store_n(&tbaa_trace_init, tbaa_trace, __ATOMIC_RELEASE);
   }
-  if(ok&&want_residency&&x64_trial_schedule(f,&a,&tgt,sched_mode,cross,out,relocs,tbaa_trace,&ps)) {
-    air_ps_trace_summary(&ps, "x64");
-    air_pass_state_dispose(&ps);
-    air_release_allocation(&a);
-    if(f!=orig_f){orig_f->x64_frame_base_disp=f->x64_frame_base_disp;
-      orig_f->x64_clob_valid=f->x64_clob_valid;orig_f->x64_clob_gpr=f->x64_clob_gpr;orig_f->x64_clob_xmm=f->x64_clob_xmm;}
+  if (ok && want_residency) {
+    AirCrossRequest synth = {0};
+    AirCrossSource *srcs = NULL;
+    AirCrossRequest *use_req = cross;
+    int ready = 1;
+    if (!use_req) {
+      if (f->nvars) {
+        srcs = (AirCrossSource *)calloc(f->nvars, sizeof *srcs);
+        if (!srcs) ready = 0;
+        else {
+          for (unsigned vi = 0; vi < f->nvars; vi++) {
+            AirType vt = f->vars[vi].type;
+            if (vt == AIR_I64 || vt == AIR_U64 || vt == AIR_F64 || vt == AIR_F32 ||
+                vt == AIR_BOOL || vt == AIR_SVEC)
+              srcs[vi] = (AirCrossSource){
+                  .cir = vi + 1u, .type = vt, .local = 1,
+                  .bits = (vt == AIR_BOOL) ? 1u : (vt == AIR_F32) ? 32u : 64u,
+                  .is_unsigned = (vt == AIR_U64 || vt == AIR_BOOL) ? 1u : 0u};
+          }
+        }
+      }
+      synth = (AirCrossRequest){.source = srcs, .count = f->nvars, .allocate = 1,
+                                .native_scalar_residency = 1};
+      use_req = &synth;
+    }
+    int done = ready && x64_trial_schedule(f, &a, &tgt, sched_mode, use_req, out, relocs, tbaa_trace, &ps);
+    free(srcs);
+    if (done) {
+      air_ps_trace_summary(&ps, "x64");
+      air_pass_state_dispose(&ps);
+      air_release_allocation(&a);
+      if (f != orig_f) {
+        orig_f->x64_frame_base_disp = f->x64_frame_base_disp;
+        orig_f->x64_clob_valid = f->x64_clob_valid;
+        orig_f->x64_clob_gpr = f->x64_clob_gpr;
+        orig_f->x64_clob_xmm = f->x64_clob_xmm;
+      }
 #if !AIR_X64_WIN64
-    free(guarded.v);free(guarded.block);
+      free(guarded.v);
+      free(guarded.block);
 #endif
-    if(loop_copied)air_loop_opt_copy_end(&loop_copy);
-    return 1;
+      if (loop_copied) air_loop_opt_copy_end(&loop_copy);
+      return 1;
+    }
   }
   ok=ok&&air_schedule_with_residency(f,&a,&tgt,sched_mode,tbaa_trace?&tbaa_stats:NULL,NULL,NULL);
   if(tbaa_trace)x64_trace_sched(f,tbaa_stats,&ps);
@@ -687,7 +675,7 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       for (unsigned i = 0; i < f->nv; ++i)
         if (f->v[i].op == AIR_NOP)
           air_make_nop(&f->v[i]);
-    if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, 1, &ps)) {
+    if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, &ps)) {
       air_ps_trace_summary(&ps, "x64");
       air_pass_state_dispose(&ps);
       air_release_allocation(&a);
@@ -878,15 +866,13 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
         int ok = 0;
         AirPassState ps;
         air_pass_state_init(&ps, f);
-        if (use_res) {
+        if (tier_res > 0) {
           AirFlow *pg = NULL;
           if (x64_cross_prepare_ps(&ps, f, simd, 1, &pg)) {
             const X64RegionFreq *prf = air_ps_freq_mode(&ps, 1);
             if (prf && prf->consistent)
-              ok = x64_cross_try_mode(f, &req, out, relocs, simd, 0, 1, &ps, NULL);
+              ok = x64_cross_try_mode(f, &req, out, relocs, simd, &ps);
           }
-        } else {
-          ok = x64_cross_try(f, &req, out, relocs, simd, 0, &ps);
         }
         air_ps_trace_summary(&ps, "x64-jit-cross");
         air_pass_state_dispose(&ps);

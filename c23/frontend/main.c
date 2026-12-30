@@ -1165,8 +1165,8 @@ int main(int argc,char **argv) {
   if((native_cross_x64||native_cross_a64)&&native_cross_c){
     bool aggressive=cir_options.aggressive_aot&&!debug&&!cir_options.async_unwind&&
                     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
-    bool cross_default=aggressive||(native_cross_x64&&opt_tier>=2&&
-                                    !(cir_options.graph_regalloc&&!cir_options.global_regalloc));
+    bool fast_veto=cir_options.schedule==CIR_SCHEDULE_FAST&&graph_regalloc<=0&&global_regalloc<=0;
+    bool cross_default=!fast_veto&&(aggressive||(native_cross_x64&&(opt_tier>=2||cir_options.graph_regalloc||cir_options.global_regalloc)));
     bool cross_requested=native_cross_option(cross_ssa,cross_default);
     bool alloc_requested=native_cross_option(cross_alloc,cross_default);
     /* SSA-specific native transforms share the producer's parent policy.

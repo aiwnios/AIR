@@ -11,7 +11,6 @@
 #include "air/tier.h"
 #include "air/x64_layout.h"
 #include <assert.h>
-#include "air/x64_cross_alloc.h"
 #include "air/block_sched.h"
 #include "air/x64_ra_ssa.h"
 #define V(OP,A,B,I) (AirValue){.op=AIR_##OP,.type=AIR_U64,.a=A,.b=B,.imm=I}

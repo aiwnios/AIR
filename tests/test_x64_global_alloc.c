@@ -18,10 +18,7 @@ static void split(void) {
   AirFunction *f=air_text_function(p); f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
   AirAllocation a={0}; X64Layout l={0};
   assert(air_valid(f) && air_optimize(f,&a) && x64_allocate(f,&a,&l));
-  assert(a.seg_off && a.seg_off[3]-a.seg_off[2]==2 && a.nmoves>0);
-  int before,after,bs,as;
-  assert(air_home_at(&a,2,3,&before,&bs) && before==-1 && bs>=0);
-  assert(air_home_at(&a,2,4,&after,&as) && after>=0);
+  assert(x64_verify_allocation(f,&a,&l));
   x64_layout_free_plans(&l); free(l.arg_is_reg); free(l.arg_loc); free(a.last); free(a.reg);free(a.spill);
   free(a.var_reg);free(a.var_slot); air_allocation_segments_dispose(&a); air_text_free(p);
   p=air_text_parse(src,strlen(src),NULL);assert(p); f=air_text_function(p);
@@ -31,32 +28,11 @@ static void split(void) {
   assert(mem!=MAP_FAILED);memcpy(mem,m.bytes,m.size);assert(!mprotect(mem,m.size,PROT_READ|PROT_EXEC));
   double(*fn)(double,uintptr_t)=mem;
   for(int i=-256;i<=256;i++) { double x=i*.25+.125;assert(fn(x,(uintptr_t)cb)==2*x+6.25); }
-  printf("513 float callback cases; spill to XMM transition, %zu code bytes\n",m.size);
+  printf("513 float callback cases; %zu code bytes\n",m.size);
   assert(!munmap(mem,m.size));air_machine_code_dispose(&m);air_text_free(p);
 }
 
-/* The branch arms are mutually exclusive. Defining v2 before a final
- * use of v1 makes them interfere even if the v2 write is itself unused. */
-static void holes(int overlap) {
-  AirVar vars[3]={{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64}};
-  AirValue v[]={
-    {.op=AIR_ARG,.type=AIR_U64}, {.op=AIR_IMM,.type=AIR_U64,.imm=4},
-    {.op=AIR_VSET,.type=AIR_U64,.a=1,.imm=0}, {.op=AIR_VGET,.type=AIR_U64,.imm=0},
-    {.op=AIR_IMM,.type=AIR_U64,.imm=8},{.op=AIR_VSET,.type=AIR_U64,.a=4,.imm=1},
-    {.op=AIR_VGET,.type=AIR_U64,.imm=1}, {.op=AIR_VSET,.type=AIR_U64,.a=6,.imm=2},
-    {.op=AIR_VGET,.type=AIR_U64,.imm=overlap?1:2},
-  };
-  AirBlock b[]={{.end=1,.exit=AIR_JNZ,.result=0,.target=2},
-      {.start=1,.end=4,.exit=AIR_RET,.result=3},{.start=4,.end=9,.exit=AIR_RET,.result=8}};
-  uint8_t abi=0; AirFunction f={.v=v,.nv=9,.block=b,.nb=3,.vars=vars,.nvars=3,.argc=1,.param_f64=&abi};
-  int homes[]={3,-1,-1},slots[]={-1,0,1};
-  AirAllocation a={.var_reg=homes,.var_slot=slots,.saved_gprs=1<<3,.var_slots=2};
-  assert(air_valid(&f)); assert(x64_share_var_holes(&f,&a,NULL)==(overlap?1u:2u));
-  assert(homes[0]==3 && homes[1]==3 && homes[2]==(overlap?-1:3));
-  assert(a.var_slots==(overlap?1u:0u));
-}
-
-/* Only a unique join read can bypass its stable variable home. */
+/* Multi-block diamond join routed through x64ra under AIR_X64_OPT_GLOBAL_REGALLOC. */
 static void join_move(int extra_read) {
   char src[1600];snprintf(src,sizeof(src),
     "air 3\nfn f u64 u64 u64\nslot u64\nslot u64\nblock 0\n"
@@ -72,13 +48,6 @@ static void join_move(int extra_read) {
     "16 = vget u64 0 0 0 0 1\n17 = add u64 15 16 0 0 0\nret 17\n":"ret 15\n");
   AirTextProgram *p=air_text_parse(src,strlen(src),NULL);assert(p);
   AirFunction *f=air_text_function(p);f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
-  AirAllocation a={0};X64Layout l={0};
-  assert(air_valid(f) && air_optimize(f,&a) && x64_allocate(f,&a,&l));
-  assert(l.phi_moves==(extra_read?0u:2u));
-  x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
-  free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);air_text_free(p);
-  p=air_text_parse(src,strlen(src),NULL);assert(p);f=air_text_function(p);
-  f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
   AirMachineCode m={0};assert(air_compile(AIR_TARGET_X64_SYSV,f,&m));
   void *mem=mmap(NULL,m.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
   assert(mem!=MAP_FAILED);memcpy(mem,m.bytes,m.size);assert(!mprotect(mem,m.size,PROT_READ|PROT_EXEC));
@@ -87,8 +56,8 @@ static void join_move(int extra_read) {
     uint64_t x=i*UINT64_C(0x9e3779b97f4a7c15),y=b?(x^5)+9:x*7+3;
     assert(fn(x,b)==(extra_read?y+y:y));
   }
-  printf("%u planned incoming transfers, join (%s), 1026 native cases, %zu bytes\n",
-    l.phi_moves,extra_read?"repeated read":"unique read",m.size);
+  printf("join (%s), 1026 native cases, %zu bytes\n",
+    extra_read?"repeated read":"unique read",m.size);
   assert(!munmap(mem,m.size));air_machine_code_dispose(&m);air_text_free(p);
 }
 /* Signed/unsigned extension and complement use explicit scalar operands,
@@ -101,7 +70,7 @@ static void scalar_extensions(void) {
   AirTextProgram *p=air_text_parse(src,strlen(src),NULL);assert(p);
   AirFunction *f=air_text_function(p);f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
   AirAllocation a={0};X64Layout l={0};
-  assert(air_valid(f)&&air_optimize(f,&a)&&x64_allocate(f,&a,&l)&&a.seg_count);
+  assert(air_valid(f)&&air_optimize(f,&a)&&x64_allocate(f,&a,&l)&&x64_verify_allocation(f,&a,&l));
   x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
   free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);air_text_free(p);
   p=air_text_parse(src,strlen(src),NULL);assert(p);f=air_text_function(p);
@@ -126,7 +95,7 @@ static void small_copy(void) {
   AirTextProgram *p=air_text_parse(src,strlen(src),NULL);assert(p);
   AirFunction *f=air_text_function(p);f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
   AirAllocation a={0};X64Layout l={0};
-  assert(air_valid(f)&&air_optimize(f,&a)&&x64_allocate(f,&a,&l)&&a.seg_count);
+  assert(air_valid(f)&&air_optimize(f,&a)&&x64_allocate(f,&a,&l)&&x64_verify_allocation(f,&a,&l));
   x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
   free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);air_text_free(p);
   p=air_text_parse(src,strlen(src),NULL);assert(p);f=air_text_function(p);
@@ -157,12 +126,7 @@ static void mixed_dispatch_regions(void) {
   APP("block %u\n%u = vget u64 0 0 0 0 0\nret %u\n",N+1,id,id);
 #undef APP
   AirTextProgram *p=air_text_parse(src,pos,NULL);assert(p);
-  AirFunction *f=air_text_function(p);f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
-  AirAllocation a={0};X64Layout l={0};assert(air_valid(f)&&air_optimize(f,&a)&&x64_allocate(f,&a,&l));
-  assert(a.seg_off && a.seg_off[6]>a.seg_off[2] && a.seg_off[id+1]==a.seg_off[id]);
-  x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
-  free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);air_text_free(p);
-  p=air_text_parse(src,pos,NULL);assert(p);f=air_text_function(p);free(src);
+  AirFunction *f=air_text_function(p);free(src);
   f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
   AirMachineCode m={0};assert(air_compile(AIR_TARGET_X64_SYSV,f,&m));
   void *mem=mmap(NULL,m.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -212,32 +176,11 @@ static void pressure_eviction(int split_prefix) {
   AirTextProgram *p=air_text_parse(src,pos,NULL);assert(p);
   AirFunction *f=air_text_function(p);f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
   AirAllocation a={0};X64Layout l={0};
-  assert(air_valid(f)&&air_optimize(f,&a)&&x64_allocate(f,&a,&l)&&a.seg_off);
+  assert(air_valid(f)&&air_optimize(f,&a)&&x64_allocate(f,&a,&l)&&x64_verify_allocation(f,&a,&l));
   unsigned spilled=0;
-  for (unsigned v = 0; v < f->nv; v++) {
-    for (unsigned j = a.seg_off[v]; j < a.seg_off[v+1]; j++) {
-      if (a.segments[j].spill >= 0) { spilled++; break; }
-    }
-  }
+  for (unsigned v = 0; v < f->nv; v++)
+    if (a.spill[v] >= 0) spilled++;
   assert(spilled); /* pressure genuinely forced memory homes */
-  if (split_prefix) {
-    /* The xor is read early, evicted, and needed again at the end.
-     * With no calls, the only transition is due to register pressure. */
-    assert(a.seg_off[3] - a.seg_off[2] == (split_prefix == 2 ? 3u : 2u));
-    const AirSegment *s = &a.segments[a.seg_off[2]];
-    assert(s[0].reg >= 0 && s[0].end == s[1].start && s[1].spill >= 0);
-    if (split_prefix == 2) {
-      /* Two late reads recover one register after the pressure peak. */
-      assert(s[2].reg >= 0 && s[2].start == s[1].end && s[2].end == s[2].start+2);
-      assert(a.nmoves == 2 && a.seg_moves[1].load && a.seg_moves[1].value == 2);
-      assert(a.seg_moves[1].reg == s[2].reg && a.seg_moves[1].slot == s[1].spill);
-    }
-    unsigned cut = s[0].end;
-    assert(cut > 10 && a.move_off[cut] < a.move_off[cut+1]);
-    const AirSegMove *save = &a.seg_moves[a.move_off[cut]];
-    assert(save->value == 2 && !save->load && save->reg == s[0].reg &&
-           save->slot == s[1].spill);
-  }
   x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
   free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);air_text_free(p);
   p=air_text_parse(src,pos,NULL);assert(p);f=air_text_function(p);
@@ -282,151 +225,27 @@ static void large_slot_snapshot(int keep_old) {
   X64Layout l = {0};
   assert(air_valid(&f));
   air_liveness_block(&f, &a, &b);
-  assert(x64_allocate(&f, &a, &l) && a.seg_off);
+  assert(x64_allocate(&f, &a, &l) && x64_verify_allocation(&f, &a, &l));
   int home = a.var_reg[64];
   assert(home >= 0 && home == a.var_reg[0] && a.var_slot[64] == -1);
   assert((reg[2] == home) == !keep_old);
-  assert(reg[4] == home && reg[6] == home && a.slots == 0);
-  assert(a.seg_off[6] == a.seg_off[7]); /* no disposable temporary */
+  assert(reg[6] == home && a.slots == 0);
   free(a.var_reg);
   free(a.var_slot);
   air_allocation_segments_dispose(&a);
 }
 
-
-/* Block 3 carries the slot back to the header without naming it. Its
- * temporary register or call still interferes with a loop-wide home. */
-static void loop_home(void) {
-  AirVar var = {.type=AIR_U64};
-  AirValue v[] = {
-    {.op=AIR_IMM, .type=AIR_U64, .imm=1},
-    {.op=AIR_VSET, .type=AIR_U64, .a=0},
-    {.op=AIR_VGET, .type=AIR_U64},
-    {.op=AIR_VGET, .type=AIR_U64},
-    {.op=AIR_ADD, .type=AIR_U64, .a=2, .b=3},
-    {.op=AIR_VSET, .type=AIR_U64, .a=4},
-    {.op=AIR_IMM, .type=AIR_U64},
-    {.op=AIR_IMM, .type=AIR_U64, .imm=42},
-    {.op=AIR_COPY, .type=AIR_U64, .a=7}
-  };
-  AirBlock b[] = {
-    {.end=2, .exit=AIR_NEXT},
-    {.start=2, .end=6, .exit=AIR_JNZ, .result=4, .target=3},
-    {.start=6, .end=7, .exit=AIR_RET, .result=6},
-    {.start=7, .end=9, .exit=AIR_JMP, .target=1}
-  };
-  AirCall call = {0};
-  AirFunction f = {.v=v, .nv=9, .block=b, .nb=4, .vars=&var, .nvars=1};
-  unsigned last[] = {2,2,5,5,7,6,8,9,9};
-  unsigned off[] = {0,0,0,0,0,0,0,0,0,1};
-  AirSegment seg = {.start=8, .end=9, .reg=9, .spill=-1};
-  int home = -1, slot = 0;
-  AirAllocation a = {.var_reg=&home, .var_slot=&slot, .var_slots=1,
-                     .last=last, .seg_off=off, .segments=&seg};
-  uint64_t active[4];
-  assert(air_valid(&f) && x64_share_var_holes(&f, &a, active) == 0);
-  assert(active[3] == 1 && !active[2]);
-  assert(!x64_loop_homes(&f, &a, active, 1u << 9));
-  v[8].op = AIR_CALL;
-  f.calls = &call;
-  f.ncalls = 1;
-  assert(air_valid(&f) && !x64_loop_homes(&f, &a, active, 1u << 8));
-  v[8].op = AIR_COPY;
-  f.ncalls = 0;
-  assert(x64_loop_homes(&f, &a, active, (1u << 8) | (1u << 9)) == (1u << 8));
-  assert(home == 8 && slot == -1 && a.var_slots == 0);
-}
-
-static void acyclic_backward_weights(void) {
-  /* Acyclic CFG with backward edge b2 -> b1 (b1 does not dominate b2) and
-   * an unreachable block b3 jumping backward to b0: every block must stay 1. */
-  AirValue v[] = {
-    {.op=AIR_ARG,.type=AIR_U64},
-    {.op=AIR_IMM,.type=AIR_U64,.imm=1},
-    {.op=AIR_IMM,.type=AIR_U64,.imm=2},
-    {.op=AIR_IMM,.type=AIR_U64,.imm=3},
-  };
-  AirBlock ab[] = {
-    {.start=0,.end=1,.exit=AIR_JNZ,.result=0,.target=2},
-    {.start=1,.end=2,.exit=AIR_RET,.result=1},
-    {.start=2,.end=3,.exit=AIR_JMP,.target=1},
-    {.start=3,.end=4,.exit=AIR_JMP,.target=0},
-  };
-  uint8_t abi = 0;
-  AirFunction af = {.v=v,.nv=4,.block=ab,.nb=4,.argc=1,.param_f64=&abi};
-  unsigned w[4] = {0};
-  x64_global_block_weights(&af, w);
-  for (unsigned k = 0; k < 4; k++) assert(w[k] == 1u);
-
-  /* A real natural loop b1 <-> b1 elevates b1 while keeping b0 and b2 at 1. */
-  AirBlock lb[] = {
-    {.start=0,.end=1,.exit=AIR_NEXT},
-    {.start=1,.end=2,.exit=AIR_JNZ,.result=1,.target=1},
-    {.start=2,.end=3,.exit=AIR_RET,.result=2},
-  };
-  AirFunction lf = {.v=v,.nv=3,.block=lb,.nb=3,.argc=1,.param_f64=&abi};
-  unsigned lw[3] = {0};
-  x64_global_block_weights(&lf, lw);
-  assert(lw[0] == 1u && lw[1] > 1u && lw[2] == 1u);
-}
-
-/* A folded address reads base/index at the load. A call has an indirect
- * target, a variadic count and two identical arguments. The exit is a
- * separate use in the piece after the call. */
+/* A folded address reads base/index at the load instead of the dead ADD. */
 static void machine_reads(void) {
   AirValue v[] = {
     {.op=AIR_ARG}, {.op=AIR_ARG}, {.op=AIR_ADD,.a=0,.b=1},
-    {.op=AIR_LOAD,.a=2}, {.op=AIR_CALL,.a=1},
+    {.op=AIR_LOAD,.a=2},
   };
-  AirCallArg args[] = {{.val=0},{.val=0}};
-  AirCall call = {.nargs=2,.has_vargc_val=1,.vargc_val=3};
-  AirBlock b = {.end=5,.exit=AIR_RET,.result=0};
-  AirFunction f = {.v=v,.nv=5,.block=&b,.nb=1,.calls=&call,.ncalls=1,.call_args=args};
-  unsigned last[] = {6,5,0,5,5};
-  int spill[] = {-1,-1,X64_INDEX_ADDRESS,-1,-1};
-  AirAllocation a = {.last=last,.spill=spill};
   X64AddrPlan plan = {.at=3,.base=0,.index=1};
   X64Layout l = {.addr_plans=&plan,.n_addr_plans=1};
-  X64Reads reads = {0};
-  assert(x64_index_reads(&f,&a,&l,NULL,&reads));
-  unsigned expected[] = {3,4,4,5, 3,4, 4};
-  assert(reads.off[5]==7 && !memcmp(reads.pos,expected,sizeof expected));
-  assert(x64_read_index(&reads,0,5)==3 && x64_next_read(&reads,0,5,6)==5);
-  free(reads.off);
-  free(reads.pos);
-}
-
-/* Reusing the same register number in the other bank is harmless.
- * Variable shifts, division, calls, segment reloads and writes through
- * another name for the slot must each break the corresponding copy. */
-static void var_reload_barriers(void) {
-  AirVar vars[] = {{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_F64}};
-  AirValue v[] = {
-    {.op=AIR_VGET,.type=AIR_U64}, {.op=AIR_VGET,.type=AIR_F64,.imm=2},
-    {.op=AIR_VGET,.type=AIR_U64}, {.op=AIR_SHL,.type=AIR_U64,.b=0},
-    {.op=AIR_VGET,.type=AIR_U64}, {.op=AIR_UDIV,.type=AIR_U64},
-    {.op=AIR_VGET,.type=AIR_U64}, {.op=AIR_CALL,.type=AIR_U64},
-    {.op=AIR_VGET,.type=AIR_F64,.imm=2}, {.op=AIR_VGET,.type=AIR_U64},
-    {.op=AIR_VSET,.type=AIR_U64,.imm=1,.a=9}, {.op=AIR_VGET,.type=AIR_U64},
-    {.op=AIR_VGET,.type=AIR_U64,.imm=1}, {.op=AIR_VGET,.type=AIR_U64},
-    {.op=AIR_VGET,.type=AIR_U64},
-  };
-  enum { N = sizeof v / sizeof *v };
-  AirBlock blocks[] = {{.end=N-1},{.start=N-1,.end=N}};
-  AirFunction f = {.v=v,.nv=N,.vars=vars,.nvars=3,.block=blocks,.nb=2};
-  int reg[] = {1,1,1,6,2,6,7,6,1,1,-1,2,1,2,2}, spill[N]={0};
-  unsigned last[N], off[N+1]={0};
-  for (unsigned i=0;i<N;i++) last[i]=i+1;
-  off[14]=off[15]=1;
-  AirSegMove move = {.value=0,.reg=2,.load=1};
-  int homes[] = {-1,-1,-1}, slots[] = {0,0,1};
-  AirAllocation a = {.last=last,.reg=reg,.spill=spill,.var_reg=homes,.var_slot=slots,
-                     .move_off=off,.seg_moves=&move,.nmoves=1};
-  X64Layout l = {0};
-  x64_recover_var_reads(&f,&a,&l,NULL,UINT_MAX);
-  assert(l.reload_from);
-  for (unsigned i=0;i<N;i++) assert(l.reload_from[i] == (i==2 || i==12 ? 2 : 0));
-  x64_layout_free_plans(&l);
+  unsigned ids[5] = {0};
+  unsigned n = x64_machine_inputs(&v[3], &l, 3, ids);
+  assert(n == 2 && ids[0] == 0 && ids[1] == 1);
 }
 
 static void cold_callee_saved_avoided(void) {
@@ -514,41 +333,22 @@ static void vector_bridges(unsigned max_width, int graph, int execute) {
   if(!execute) {
     AirAllocation a={0};X64Layout l={0};
     assert(air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
-    if(graph==2) assert(l.graph_splits && !stats.graph_regalloc_done);
-    else if(graph) assert(stats.graph_regalloc_done && l.graph_splits); else assert(a.seg_off && a.nmoves);
     unsigned char taken[256]={0}; assert(a.slots<sizeof taken);
-    unsigned bridged=0;
     for(unsigned j=0;j<N;j++){
       int slot=a.spill[id[j]];
-      if(!graph) for(unsigned m=0;m<a.nmoves;m++) if(a.seg_moves[m].value==id[j]) {
-        slot=a.seg_moves[m].slot; if(!a.seg_moves[m].load) ++bridged;
-      }
       unsigned words=width[j]/8;
       assert(slot>=0 && !(slot%words) && (unsigned)slot+words<=a.slots);
       for(unsigned k=0;k<words;k++) {assert(!taken[slot+k]);taken[slot+k]=1;}
     }
-    if(!graph) assert(bridged);
     /* Corrupt a real binding: an eight-byte bridge or a misaligned slot
        must not pass the allocator's own verifier. */
     assert(x64_verify_allocation(&f,&a,&l));
-    if(graph) {
-      unsigned i=id[0]; int old=a.spill[i]; assert(old>=0);
-      a.spill[i]=(int)a.slots-1;
-      assert(!x64_verify_allocation(&f,&a,&l));
-      a.spill[i]=old+1;
-      assert(!x64_verify_allocation(&f,&a,&l));
-      a.spill[i]=old;
-    } else {
-      int mutated=0;
-      for(unsigned j=0;j<N && !mutated;j++)
-        for(unsigned k=a.seg_off[id[j]];k<a.seg_off[id[j]+1];k++){
-          AirSegment *s=&a.segments[k];if(s->reg>=0 || s->spill<0)continue;
-          int old=s->spill;s->spill=(int)a.slots-1;
-          assert(!x64_verify_allocation(&f,&a,&l));
-          s->spill=old;mutated=1;break;
-        }
-      assert(mutated);
-    }
+    unsigned i=id[0]; int old=a.spill[i]; assert(old>=0);
+    a.spill[i]=(int)a.slots-1;
+    assert(!x64_verify_allocation(&f,&a,&l));
+    a.spill[i]=old+1;
+    assert(!x64_verify_allocation(&f,&a,&l));
+    a.spill[i]=old;
     x64_layout_free_plans(&l); free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
     free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);
     return;
@@ -785,9 +585,7 @@ int main(void) {
   remat_unchanged_load(0);
   remat_unchanged_load(1);
   machine_reads();
-  var_reload_barriers();
   cold_callee_saved_avoided();
-  acyclic_backward_weights();
   xmm_color_decline();
   for(int graph=0;graph<=2;graph++) for(unsigned width=16;width<=64;width*=2) {
     vector_bridges(width,graph,0);
@@ -797,7 +595,6 @@ int main(void) {
       vector_bridges(width,graph,2);
     }
   }
-  loop_home();
   large_slot_snapshot(0);
   large_slot_snapshot(1);
   small_copy();
@@ -805,11 +602,9 @@ int main(void) {
   scalar_extensions();
   join_move(0);
   join_move(1);
-  holes(0);
-  holes(1);
   split();
   pressure_eviction(0);
   pressure_eviction(1);
   pressure_eviction(2);
-  puts("CFG disjoint-arm sharing and live-slot collision control passed");
+  puts("x64 unified allocation and live-slot execution checks passed");
 }
