@@ -382,6 +382,7 @@ static inline uint64_t x64ra_density(const X64RaBank *p,unsigned id) {
   uint64_t len=0;
   for(unsigned k=o->first;k;k=p->seg[k].next)len+=(uint64_t)(p->seg[k].end-p->seg[k].start);
   uint64_t denom=(len>>1)+100ull;
+  if(denom>10240ull)denom=10240ull;
   uint64_t prio=(o->benefit<=(UINT64_MAX>>10))?((o->benefit<<10)/denom):(o->benefit/denom);
   return prio?prio:1ull;
 }

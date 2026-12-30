@@ -1036,69 +1036,98 @@ static int x64ra_region_children(X64Ra *p,const AirFunction *f,const AirAllocati
 typedef struct {unsigned id,lo,hi;} X64RaSlotRange;
 #define X64RA_SLOT_LESS(a,b) ((a).lo!=(b).lo?(a).lo<(b).lo:(a).id<(b).id)
 AIR_DEFINE_SORT(x64ra_sort_slot,X64RaSlotRange,X64RA_SLOT_LESS)
-/* Small numeric min-heaps: active uses packed (end,slot), free uses slot
- * alone. Reuse the lowest eligible slot in O(S log S), even on high pressure. */
-static void x64ra_heap_push(uint64_t *a,unsigned *n,uint64_t v) {
-  unsigned i=(*n)++;while(i){unsigned parent=(i-1)/2;
-    if(a[parent]<=v)break;a[i]=a[parent];i=parent;}
-  a[i]=v;
-}
-static uint64_t x64ra_heap_pop(uint64_t *a,unsigned *n) {
-  uint64_t top=a[0],v=a[--*n];unsigned i=0;
-  while(2*i+1<*n){unsigned k=2*i+1;if(k+1<*n&&a[k+1]<a[k])++k;
-    if(a[k]>=v)break;a[i]=a[k];i=k;}
-  a[i]=v;return top;
+typedef struct { unsigned obj, hi, next; } X64RaSlotNode;
+static int x64ra_objs_overlap(const X64RaBank *b,unsigned a,unsigned c,
+                              uint64_t spa,uint64_t spc,unsigned *budget) {
+  if(!(spa&spc))return 0;
+  for(unsigned ka=b->obj[a].first;ka;ka=b->seg[ka].next){
+    unsigned as=b->seg[ka].start,ae=b->seg[ka].end;
+    for(unsigned kc=b->obj[c].first;kc;kc=b->seg[kc].next){
+      if(!--(*budget))return 1;
+      if(as<b->seg[kc].end&&b->seg[kc].start<ae)return 1;
+    }
+  }
+  return 0;
 }
 static int x64ra_assign_slots(X64Ra *p,unsigned *slots) {
   X64RaSlotRange *q=malloc((size_t)(p->bank.n+1)*sizeof *q);
-  uint64_t *ends=malloc(2u*(size_t)(p->bank.n+1)*sizeof *ends);
-  if(!q||!ends){free(q);free(ends);return 0;}
-  unsigned n=0,used=0;int has_wide=0;
+  uint64_t *spans=calloc((size_t)(p->bank.n+1),sizeof *spans);
+  if(!q||!spans){free(q);free(spans);return 0;}
+  unsigned sh=p->bank.occ_shift;
+  if(!p->bank.occ_ready){
+    unsigned max_end=1u;
+    for(unsigned k=1;k<=p->bank.ns;k++)if(p->bank.seg[k].end>max_end)max_end=p->bank.seg[k].end;
+    sh=0;while((max_end>>sh)>=64u)++sh;
+  }
+  unsigned n=0,used=0,total_nodes=0;
   for(unsigned id=1;id<=p->bank.n;id++){
     X64RaObj *o=p->bank.obj+id;if(!o->first||(o->color>=0&&!o->bridge)||o->kind==2||o->kind>=5)continue;
-    if(o->vec_bytes)has_wide=1;
-    unsigned lo=UINT_MAX,hi=0;for(unsigned k=o->first;k;k=p->bank.seg[k].next){
+    unsigned lo=UINT_MAX,hi=0;uint64_t sp=0;
+    for(unsigned k=o->first;k;k=p->bank.seg[k].next){
       if(p->bank.seg[k].start<lo)lo=p->bank.seg[k].start;
       if(p->bank.seg[k].end>hi)hi=p->bank.seg[k].end;
+      sp|=x64ra_seg_bits(p->bank.seg[k].start,p->bank.seg[k].end,sh);
     }
+    spans[id]=sp;
     q[n++]=(X64RaSlotRange){id,lo,hi};
+    total_nodes+=o->vec_bytes?(unsigned)(o->vec_bytes/8u):1u;
   }
   x64ra_sort_slot(q,n);
-  if(!has_wide){
-    uint64_t *free_slots=ends+p->bank.n+1;unsigned active=0,available=0;
-    for(unsigned i=0;i<n;i++){
-      while(active&&(ends[0]>>32)<=q[i].lo)
-        x64ra_heap_push(free_slots,&available,(uint32_t)x64ra_heap_pop(ends,&active));
-      unsigned slot=available?(unsigned)x64ra_heap_pop(free_slots,&available):used++;
-      x64ra_heap_push(ends,&active,((uint64_t)q[i].hi<<32)|slot);
-      p->bank.obj[q[i].id].slot=(int)slot;
-    }
-  }else{
-    unsigned cap=64u;uint32_t *slot_end=calloc(cap,sizeof *slot_end);
-    if(!slot_end){free(q);free(ends);return 0;}
-    for(unsigned i=0;i<n;i++){
-      X64RaObj *o=p->bank.obj+q[i].id;
-      unsigned w=o->vec_bytes?(unsigned)(o->vec_bytes/8u):1u;
-      unsigned s=0;
-      for(;;s+=w){
-        int ok=1;
-        for(unsigned j=0;j<w;j++)
-          if(s+j<used&&slot_end[s+j]>q[i].lo){ok=0;break;}
-        if(ok)break;
-      }
-      if(s+w>cap){
-        unsigned nc=cap;while(nc<s+w)nc*=2u;
-        uint32_t *ns=realloc(slot_end,(size_t)nc*sizeof *ns);
-        if(!ns){free(slot_end);free(q);free(ends);return 0;}
-        memset(ns+cap,0,(size_t)(nc-cap)*sizeof *ns);slot_end=ns;cap=nc;
-      }
-      for(unsigned j=0;j<w;j++)slot_end[s+j]=q[i].hi;
-      if(s+w>used)used=s+w;
-      o->slot=(int)s;
-    }
-    free(slot_end);
+  unsigned cap=64u;
+  uint32_t *slot_hi=calloc(cap,sizeof *slot_hi);
+  uint64_t *slot_occ=calloc(cap,sizeof *slot_occ);
+  unsigned *slot_head=calloc(cap,sizeof *slot_head);
+  X64RaSlotNode *nodes=malloc((size_t)(total_nodes+1u)*sizeof *nodes);
+  if(!slot_hi||!slot_occ||!slot_head||!nodes){
+    free(slot_hi);free(slot_occ);free(slot_head);free(nodes);free(q);free(spans);return 0;
   }
-  *slots=used;free(q);free(ends);return 1;
+  unsigned nnode=0;
+  for(unsigned i=0;i<n;i++){
+    unsigned id=q[i].id,lo=q[i].lo,hi=q[i].hi;
+    X64RaObj *o=p->bank.obj+id;
+    unsigned w=o->vec_bytes?(unsigned)(o->vec_bytes/8u):1u;
+    uint64_t sp=spans[id];
+    unsigned budget=4096u,s=0;
+    for(;;s+=w){
+      int ok=1;
+      for(unsigned j=0;j<w&&ok;j++){
+        unsigned idx=s+j;
+        if(idx>=used||slot_hi[idx]<=lo||!(slot_occ[idx]&sp))continue;
+        for(unsigned nd=slot_head[idx];nd;nd=nodes[nd].next){
+          if(nodes[nd].hi<=lo)continue;
+          if(x64ra_objs_overlap(&p->bank,id,nodes[nd].obj,sp,spans[nodes[nd].obj],&budget)){
+            ok=0;break;
+          }
+        }
+      }
+      if(ok)break;
+    }
+    if(s+w>cap){
+      unsigned nc=cap;while(nc<s+w)nc*=2u;
+      uint32_t *nhi=realloc(slot_hi,(size_t)nc*sizeof *nhi);
+      uint64_t *nocc=realloc(slot_occ,(size_t)nc*sizeof *nocc);
+      unsigned *nhd=realloc(slot_head,(size_t)nc*sizeof *nhd);
+      if(!nhi||!nocc||!nhd){
+        free(nhi?nhi:slot_hi);free(nocc?nocc:slot_occ);free(nhd?nhd:slot_head);
+        free(nodes);free(q);free(spans);return 0;
+      }
+      memset(nhi+cap,0,(size_t)(nc-cap)*sizeof *nhi);
+      memset(nocc+cap,0,(size_t)(nc-cap)*sizeof *nocc);
+      memset(nhd+cap,0,(size_t)(nc-cap)*sizeof *nhd);
+      slot_hi=nhi;slot_occ=nocc;slot_head=nhd;cap=nc;
+    }
+    for(unsigned j=0;j<w;j++){
+      unsigned idx=s+j;
+      if(hi>slot_hi[idx])slot_hi[idx]=hi;
+      slot_occ[idx]|=sp;
+      nodes[++nnode]=(X64RaSlotNode){id,hi,slot_head[idx]};
+      slot_head[idx]=nnode;
+    }
+    if(s+w>used)used=s+w;
+    o->slot=(int)s;
+  }
+  free(slot_hi);free(slot_occ);free(slot_head);free(nodes);
+  *slots=used;free(q);free(spans);return 1;
 }
 static int x64ra_place_of(const X64Ra *p,unsigned id,X64RaPlace *out) {
   if(!id||id>p->bank.n)return 0;const X64RaObj *o=p->bank.obj+id;
@@ -1481,7 +1510,7 @@ static int x64ra_verify_bank(const X64Ra *p){
 }
 static void x64ra_thread_empty(X64Ra *p){
   AirFunction *f=&p->l->out;
-  if(f->nasms)return;
+  for(unsigned j=0;j<f->nasms;j++)if(!air_x64_elf_label(f->asms+j))return;
   unsigned *target=calloc(f->nb,sizeof *target);
   if(!target)return;
   for(unsigned b=1;b<f->nb;b++){

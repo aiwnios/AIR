@@ -539,9 +539,20 @@ static void x64_plan_scalar_arg_homes(const AirFunction *f, const AirAllocation 
                                       X64Layout *l) {
   if (!f->argc || !f->nb) return;
   unsigned direct_end = f->block[0].end;
+  int jmpi_cannot_hit_entry = 0;
+  if (f->is_aot && !l->opaque_asm && f->nasms &&
+      air_closed_elf_labels_after_valid(f, NULL)) {
+    jmpi_cannot_hit_entry = 1;
+    for (unsigned i = f->block[0].start; i < f->block[0].end; i++)
+      if (f->v[i].op == AIR_RAW_ASM) { jmpi_cannot_hit_entry = 0; break; }
+    for (unsigned i = 0; jmpi_cannot_hit_entry && i < f->nv; i++)
+      if (f->v[i].op == AIR_LADDR && (unsigned)f->v[i].aux == 0u)
+        jmpi_cannot_hit_entry = 0;
+  }
   for (unsigned k = 0; k < f->nb && direct_end; k++) {
     const AirBlock *b = &f->block[k];
-    if (b->exit == AIR_JMPI || air_block_targets_entry(b, k))
+    if ((b->exit == AIR_JMPI && !jmpi_cannot_hit_entry) ||
+        air_block_targets_entry(b, k))
       direct_end = 0;
     if (b->exit == AIR_SWITCH) {
       const AirSwitch *sw = &f->switches[b->target];
@@ -1823,7 +1834,8 @@ static void x64_plan_address_modes(const AirFunction *f, AirAllocation *a, X64La
       if (m->op == AIR_LOAD || m->op == AIR_STORE) {
         if (x64_promoted_frame_reg(f, L, m->a) >= 0) continue;
         if (m->op == AIR_STORE && m->a == m->b) continue;
-        nslots = 1; addrs[0] = m->a; allow_idx[0] = 1; allow_frame_root[0] = 0;
+        nslots = 1; addrs[0] = m->a; allow_idx[0] = 1;
+        allow_frame_root[0] = (m->a >= b->start && m->a < i && a->spill[m->a] == -1);
       } else if (m->op == AIR_V128_LOAD && !m->aux) {
         unsigned vb = air_val_vec_bytes(m);
         if ((vb == 16u || vb == 32u) && !(L->holes && L->holes->simd)) {
@@ -1865,10 +1877,12 @@ static void x64_plan_address_modes(const AirFunction *f, AirAllocation *a, X64La
                                 .slot = (uint8_t)sl, .is_lea = 0, .is_multi = 0,
                                 .disp = (int32_t)sdisp};
             if (!x64_addr_plan_push(L, plan)) goto done;
-            if (a->spill[addr] == -1 && uc[addr - b->start] == 1 && a->last[addr] == i + 1) {
-              x64_addr_uc_kill(f, b, uc, addr);
-              a->last[addr] = 0;
-              a->spill[addr] = X64_DISP_ADDRESS;
+            if (a->spill[addr] == -1 && a->last[addr] <= b->end &&
+                uc[addr - b->start] > 0 && uc[addr - b->start] < UINT16_MAX) {
+              if (--uc[addr - b->start] == 0) {
+                a->last[addr] = 0;
+                a->spill[addr] = X64_DISP_ADDRESS;
+              }
             }
             continue;
           }
@@ -7195,6 +7209,7 @@ static inline unsigned x64_follow_empty_jmp(const AirFunction *f, const AirAlloc
     if (tb->exit != AIR_JMP && tb->exit != AIR_NEXT) break;
     int empty = 1;
     for (unsigned i = tb->start; i < tb->end; i++) {
+      if (ra && ra->skip && ra->skip[i]) continue;
       if (x64_has_seg_move_at(f, a, i) || !x64_is_zero_emit_node(f, a, i)) {
         empty = 0;
         break;
@@ -7568,7 +7583,8 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
     }
   }
   if (f->is_aot && !keep_value_offsets && !f->has_setjmp && !f->x64_gnu_setjmp &&
-      !f->x64_debug && (!f->nasms || closed_labels_ok)) {
+      (!f->x64_debug || (L->holes && L->holes->residency)) &&
+      (!f->nasms || closed_labels_ok)) {
     sc->reach = x64_compute_reachable_blocks(f, sc->label_dest);
   }
   if (air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_BUCKET_LAYOUT)) {
@@ -7603,7 +7619,8 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
   if (!pgo_order && f->is_aot &&
       (f->x64_opt_flags & (AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_REMAT)) &&
       !keep_value_offsets && !f->has_setjmp && !f->x64_gnu_setjmp &&
-      !f->x64_debug && (!f->nasms || closed_labels_ok)) {
+      (!f->x64_debug || (L->holes && L->holes->residency)) &&
+      (!f->nasms || closed_labels_ok)) {
     if (air_x64_guard_layout_build(f, sc->label_dest, &sc->owned_order, &sc->guard_switch_end))
       pgo_order = sc->owned_order;
   }
@@ -11700,7 +11717,8 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
       }
     } else if (b->exit == AIR_JMP) {
       int can_thread = (f->is_aot || (pgo_order && f->heavy_opt)) &&
-                       (!f->nasms || closed_labels_ok) && !f->x64_debug;
+                       (!f->nasms || closed_labels_ok) &&
+                       (!f->x64_debug || (L->holes && L->holes->residency));
       unsigned jt = x64_follow_empty_jmp(f, a, L, can_thread, b->target);
       unsigned nt = next_k < f->nb ? x64_follow_empty_jmp(f, a, L, can_thread, next_k) : next_k;
       if (jt != next_k && (!can_thread || jt != nt)) {
@@ -11716,7 +11734,8 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
       /* Always invert when the taken target is physically next (eliminating
        * `jcc +skip; jmp` double-branches) and thread empty forwarder JMPs. */
       int can_thread = (f->is_aot || (pgo_order && f->heavy_opt)) &&
-                       (!f->nasms || closed_labels_ok) && !f->x64_debug;
+                       (!f->nasms || closed_labels_ok) &&
+                       (!f->x64_debug || (L->holes && L->holes->residency));
       unsigned orig_ft = air_jnz_false(b, k);
       unsigned true_t = x64_follow_empty_jmp(f, a, L, can_thread, b->target);
       unsigned false_t = (orig_ft < f->nb)
@@ -11808,7 +11827,8 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
       prev_fell_through = 1;
       if (pgo_order || sc->reach) {
         int can_thread = (f->is_aot || f->heavy_opt) &&
-                         (!f->nasms || closed_labels_ok) && !f->x64_debug;
+                         (!f->nasms || closed_labels_ok) &&
+                         (!f->x64_debug || (L->holes && L->holes->residency));
         unsigned nt = (k + 1 < f->nb)
                           ? x64_follow_empty_jmp(f, a, L, can_thread, k + 1)
                           : k + 1;

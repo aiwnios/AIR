@@ -5,7 +5,7 @@
  * An ineligible metadata contract leaves the original bytes untouched. */
 #pragma once
 typedef struct {unsigned site,target;} X64PgoFixup;
-typedef struct {unsigned start,end,target,removed;uint8_t code,small;} X64RaBranch;
+typedef struct {unsigned start,end,target,removed;uint8_t code,small,dead;} X64RaBranch;
 static unsigned x64ra_before(const X64RaBranch *v,unsigned n,unsigned at){
   unsigned lo=0;while(lo<n){unsigned m=lo+(n-lo)/2u;if(v[m].end<=at)lo=m+1;else n=m;}return lo;
 }
@@ -30,7 +30,7 @@ static int x64ra_branch_add(const X64Stream *s,X64RaBranch *v,unsigned n,unsigne
     start=site-1u;op=0xeb;
   }else return 0;
   if((n&&v[n-1].end>start)||(int64_t)end+x64ra_disp(s->bytes+site)!=target)return 0;
-  v[n]=(X64RaBranch){start,end,target,0,op,0};return 1;
+  v[n]=(X64RaBranch){start,end,target,0,op,0,0};return 1;
 }
 /* Returns 0 only for a failed postcondition AFTER editing the private trial;
  * the caller then discards its complete machine image. Every admission
@@ -97,23 +97,61 @@ static inline int x64ra_finalize_branches_full(AirFunction *f,AirOffsets *off,X6
     for(unsigned j=0;j<meta->ndbg;j++)if(meta->dbg[j].at>size||
         !x64ra_whole(v,n,(unsigned)meta->dbg[j].at,0,size)){free(tidx);goto done;}
   }
-  unsigned dropped=0;
+  unsigned dropped=0,deads=0;
+  /* Collapse adjacent `jcc Lnext; jmp Lother` where `Lnext` is the very next
+   * byte after `jmp` and no block/label/metadata boundary lands between them. */
+  for(unsigned j=0;j+1u<n;j++){
+    if(v[j].code==0xeb||v[j+1u].code!=0xeb||v[j].end!=v[j+1u].start)continue;
+    if(v[j].target!=v[j+1u].end)continue;
+    unsigned mid=v[j+1u].start;
+    int anchored=0;
+    for(unsigned m=0;m<n&&!anchored;m++)if(v[m].target==mid)anchored=1;
+    for(unsigned k=0;k<f->nb&&!anchored;k++)
+      if(off->block[k]==mid||off->end[k]==mid||(switch_end&&switch_end[k]==mid))anchored=1;
+    for(unsigned m=0;m<f->nasms&&!anchored;m++)if((unsigned)f->asms[m].emit_off==mid)anchored=1;
+    if(meta){
+      for(unsigned m=0;m<meta->ncfi&&!anchored;m++)if((unsigned)meta->cfi[m].at==mid)anchored=1;
+      for(unsigned m=0;m<meta->ndbg&&!anchored;m++)if((unsigned)meta->dbg[m].at==mid)anchored=1;
+    }
+    if(anchored)continue;
+    v[j].code^=1u;
+    v[j].target=v[j+1u].target;
+    tidx[j]=tidx[j+1u];
+    v[j+1u].dead=1;
+    ++deads;
+  }
+  if(deads){
+    dropped=0;
+    for(unsigned j=0;j<n;j++){if(v[j].dead)dropped+=v[j].end-v[j].start;v[j].removed=dropped;}
+  }
   for(;it<16;it++){
     unsigned newcount=0;
-    for(unsigned j=0;j<n;j++)if(!v[j].small){
+    for(unsigned j=0;j<n;j++){
+      if(v[j].dead)continue;
       unsigned lo=v[j].start-(j?v[j-1].removed:0u);
       unsigned tk=tidx[j],to=v[j].target-(tk?v[tk-1].removed:0u);
-      unsigned saving=v[j].end-v[j].start-2u;
-      int64_t d=(int64_t)to-(v[j].target>=v[j].end?saving:0u)-lo-2;
-      if(d>=INT8_MIN&&d<=INT8_MAX){v[j].small=1;++newcount;}
+      unsigned cur_w=v[j].small?2u:(v[j].end-v[j].start);
+      if(v[j].target>=v[j].end&&to==lo+cur_w){
+        v[j].dead=1;v[j].small=0;++deads;++newcount;continue;
+      }
+      if(!v[j].small){
+        unsigned saving=v[j].end-v[j].start-2u;
+        int64_t d=(int64_t)to-(v[j].target>=v[j].end?saving:0u)-lo-2;
+        if(d>=INT8_MIN&&d<=INT8_MAX){v[j].small=1;++newcount;}
+      }
     }
     if(!newcount)break;shorts+=newcount;dropped=0;
-    for(unsigned j=0;j<n;j++){if(v[j].small)dropped+=v[j].end-v[j].start-2u;v[j].removed=dropped;}
+    for(unsigned j=0;j<n;j++){
+      if(v[j].dead)dropped+=v[j].end-v[j].start;
+      else if(v[j].small)dropped+=v[j].end-v[j].start-2u;
+      v[j].removed=dropped;
+    }
   }
-  if(!shorts){free(tidx);goto done;}
+  if(!shorts&&!deads){free(tidx);goto done;}
   unsigned r=0,w=0;
   for(unsigned j=0;j<n;j++){const X64RaBranch *b=v+j;unsigned k=b->start-r;
     memmove(s->bytes+w,s->bytes+r,k);w+=k;
+    if(b->dead){r=b->end;continue;}
     unsigned tk=tidx[j],to=b->target-(tk?v[tk-1].removed:0u),width=b->small?2u:b->end-b->start;
     int64_t d=(int64_t)to-w-width;
     if(b->small){
@@ -128,6 +166,7 @@ static inline int x64ra_finalize_branches_full(AirFunction *f,AirOffsets *off,X6
   }
   memmove(s->bytes+w,s->bytes+r,size-r);s->len=w+size-r;
   for(unsigned j=0;j<n;j++){
+    if(v[j].dead)continue;
     unsigned start=v[j].start-(j?v[j-1].removed:0u),end=v[j].end-v[j].removed;
     unsigned tk=tidx[j],to=v[j].target-(tk?v[tk-1].removed:0u);
     int64_t d=v[j].small?(int8_t)s->bytes[end-1]:x64ra_disp(s->bytes+end-4);

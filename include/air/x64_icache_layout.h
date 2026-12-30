@@ -161,12 +161,14 @@ static inline const unsigned *air_x64_icache_succ_view(const AirFunction *f,
   *n=air_x64_icache_succs(f,k,tmp);return tmp;
 }
 /* Static Ball-Larus coldness classification: follow up to 3 empty forwarders
- * and classify direct exit/trap/indirect blocks (2) vs call / call-to-exit
- * slow paths like CPython deopt/error handlers (1) vs normal hot blocks (0). */
+ * and classify direct exit/trap blocks (2) vs call / call-to-exit
+ * slow paths like CPython deopt/error handlers (1) vs normal hot blocks (0).
+ * Computed-goto indirect jumps (AIR_JMPI) are hot dispatch transitions, never
+ * cold function exits. */
 static inline unsigned air_x64_icache_block_coldness(const AirFunction *f, unsigned k) {
   for (unsigned hop = 0; hop < 3 && k < f->nb; hop++) {
     const AirBlock *b = &f->block[k];
-    if (b->exit == AIR_RET || b->exit == AIR_TRAP || b->exit == AIR_JMPI) {
+    if (b->exit == AIR_RET || b->exit == AIR_TRAP) {
       /* Check if block also executes a call before returning, or is pure exit. */
       return 2u;
     }
@@ -209,7 +211,7 @@ static inline double air_x64_icache_jnz_prob(const AirFunction *f, unsigned k,
   const AirBlock *t = &f->block[b->target];
   /* A branch into a block that only leaves the function is usually an
    * unlikely error path; the fallthrough continues the hot code. */
-  if (t->exit == AIR_RET || t->exit == AIR_TRAP || t->exit == AIR_JMPI)
+  if (t->exit == AIR_RET || t->exit == AIR_TRAP)
     return 0.2;
   unsigned ft_idx = air_jnz_false(b, k);
   if (ft_idx < f->nb) {
@@ -1314,14 +1316,41 @@ static inline int air_x64_guard_layout_build(const AirFunction *f,
     else weight[0] = weight[0] > 0 ? weight[0] : 1.0;
   }
   if (!have_counts) {
+    uint32_t *indeg = (uint32_t *)calloc(nb, sizeof *indeg);
+    if (indeg) {
+      for (unsigned i = 0; i < nrpo; i++) {
+        unsigned k = rpo[i];
+        const AirBlock *b = &f->block[k];
+        if (b->exit == AIR_SWITCH && sw_off) {
+          for (unsigned j = sw_off[k]; j < sw_off[k + 1]; j++) indeg[sw_to[j]]++;
+        } else {
+          unsigned tmp[2], ns = air_x64_icache_succs(f, k, tmp);
+          for (unsigned j = 0; j < ns; j++) indeg[tmp[j]]++;
+        }
+      }
+    }
     for (unsigned i = 0; i < nrpo; i++) {
       unsigned k = rpo[i];
       const AirBlock *b = &f->block[k];
       if (b->exit == AIR_JNZ && air_jnz_false(b, k) < nb && b->target < nb) {
         double p = air_x64_icache_jnz_prob_cfg(f, rpo_index, i, k);
+        if (indeg && !f->branch_prob && !air_source_taken_hint_threaded(f, k) &&
+            !air_x64_icache_is_backedge(f, rpo_index, i, b->target) &&
+            !air_x64_icache_is_backedge(f, rpo_index, i, air_jnz_false(b, k))) {
+          unsigned ft = air_jnz_false(b, k), tg = b->target;
+          int tg_sink = !is_root[tg] && indeg[tg] >= 4u;
+          int ft_sink = !is_root[ft] && indeg[ft] >= 4u;
+          int ft_exit = f->block[ft].exit == AIR_RET || f->block[ft].exit == AIR_TRAP;
+          int tg_exit = f->block[tg].exit == AIR_RET || f->block[tg].exit == AIR_TRAP;
+          if (tg_sink && indeg[ft] == 1u && !ft_exit)
+            p = (f->block[ft].exit == AIR_JMPI || indeg[tg] >= 8u) ? 0.15 : 0.35;
+          else if (ft_sink && indeg[tg] == 1u && !tg_exit)
+            p = (f->block[tg].exit == AIR_JMPI || indeg[ft] >= 8u) ? 0.85 : 0.65;
+        }
         jnz_p[k] = p < 0 ? 0 : p > 1 ? 1 : p;
       }
     }
+    free(indeg);
     for (unsigned k = 0; k < nb; k++)
       if (is_root[k]) weight[k] = 1.0;
     unsigned max_iter = nb > 4096 ? 8u : 32u;
@@ -1329,24 +1358,54 @@ static inline int air_x64_guard_layout_build(const AirFunction *f,
       memset(next, 0, nb * sizeof *next);
       for (unsigned k = 0; k < nb; k++)
         if (is_root[k]) next[k] = 1.0;
+      if (iter > 0) {
+        /* Seed backedges from previous iteration's weights. */
+        for (unsigned i = 0; i < nrpo; i++) {
+          unsigned k = rpo[i];
+          double wk = weight[k];
+          if (wk <= 0) continue;
+          const AirBlock *b = &f->block[k];
+          if (b->exit == AIR_JNZ && air_jnz_false(b, k) < nb && b->target < nb) {
+            unsigned ft = air_jnz_false(b, k);
+            double p = jnz_p[k];
+            volatile double pf = wk * (1.0 - p);
+            volatile double pt = wk * p;
+            if (rpo_index[ft] <= i) next[ft] += pf;
+            if (rpo_index[b->target] <= i) next[b->target] += pt;
+          } else if (b->exit == AIR_SWITCH && sw_off) {
+            unsigned ns = sw_off[k + 1] - sw_off[k];
+            double ew = ns ? wk / (double)ns : 0.0;
+            for (unsigned j = sw_off[k]; j < sw_off[k + 1]; j++)
+              if (rpo_index[sw_to[j]] <= i) next[sw_to[j]] += ew;
+          } else {
+            unsigned tmp[2], ns = air_x64_icache_succs(f, k, tmp);
+            for (unsigned j = 0; j < ns; j++)
+              if (rpo_index[tmp[j]] <= i) next[tmp[j]] += wk;
+          }
+        }
+      }
+      /* Forward RPO sweep propagates weights across arbitrary chain depth in 1 pass. */
       for (unsigned i = 0; i < nrpo; i++) {
         unsigned k = rpo[i];
-        double wk = weight[k];
+        double wk = next[k];
         if (wk <= 0) continue;
         const AirBlock *b = &f->block[k];
         if (b->exit == AIR_JNZ && air_jnz_false(b, k) < nb && b->target < nb) {
           unsigned ft = air_jnz_false(b, k);
           double p = jnz_p[k];
-          next[ft] += air_x64_icache_mul_nofma(wk, 1.0 - p);
-          next[b->target] += air_x64_icache_mul_nofma(wk, p);
+          double pf = air_x64_icache_mul_nofma(wk, 1.0 - p);
+          double pt = air_x64_icache_mul_nofma(wk, p);
+          if (rpo_index[ft] > i) next[ft] += pf;
+          if (rpo_index[b->target] > i) next[b->target] += pt;
         } else if (b->exit == AIR_SWITCH && sw_off) {
           unsigned ns = sw_off[k + 1] - sw_off[k];
           double ew = ns ? wk / (double)ns : 0.0;
           for (unsigned j = sw_off[k]; j < sw_off[k + 1]; j++)
-            next[sw_to[j]] += ew;
+            if (rpo_index[sw_to[j]] > i) next[sw_to[j]] += ew;
         } else {
           unsigned tmp[2], ns = air_x64_icache_succs(f, k, tmp);
-          for (unsigned j = 0; j < ns; j++) next[tmp[j]] += wk;
+          for (unsigned j = 0; j < ns; j++)
+            if (rpo_index[tmp[j]] > i) next[tmp[j]] += wk;
         }
       }
       double delta = 0;
@@ -1358,6 +1417,8 @@ static inline int air_x64_guard_layout_build(const AirFunction *f,
       double *swp = weight; weight = next; next = swp;
       if (delta < 1e-6) break;
     }
+    for (unsigned i = 0; i < nrpo; i++)
+      if (weight[rpo[i]] <= 0.0) weight[rpo[i]] = 1e-12;
   }
 
   unsigned nedges = 0;
@@ -1403,6 +1464,20 @@ static inline int air_x64_guard_layout_build(const AirFunction *f,
     if (f->block[u].exit == AIR_JNZ && edges[e].weight < weight[u] * 0.25 &&
         air_x64_icache_block_coldness(f, v) && !air_x64_icache_block_coldness(f, u))
       continue;
+    succ[u] = v;
+    pred[v] = u;
+    unsigned h = chain_head[u], t = chain_tail[v];
+    chain_tail[h] = t;
+    chain_head[t] = h;
+  }
+  /* Pass 2: if a JNZ block still has no fallthrough successor (because its
+   * hotter target was already claimed by another predecessor), chain its
+   * remaining free non-exit successor to eliminate the `jcc + jmp` pair. */
+  for (unsigned e = 0; e < nedges; e++) {
+    unsigned u = edges[e].from, v = edges[e].to;
+    if (u == v || v == 0 || succ[u] != UINT32_MAX || pred[v] != UINT32_MAX) continue;
+    if (f->block[u].exit != AIR_JNZ || chain_head[u] == v) continue;
+    if (f->block[v].exit == AIR_TRAP || air_x64_icache_block_coldness(f, v) >= 2u) continue;
     succ[u] = v;
     pred[v] = u;
     unsigned h = chain_head[u], t = chain_tail[v];
