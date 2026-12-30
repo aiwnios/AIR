@@ -391,8 +391,13 @@ static inline AirLinkRecipe *air_link_compose(AirLinkIndex *x,uint32_t id,unsign
   AirFunction f={0};
   unsigned edits=0;
   int ok=air_function_clone(&r->body->f,&f);
+  AirBlockStore bs;
+  int bs_init=0;
+  if (ok && !air_valid(&f)) ok=0;
   for (unsigned k=f.nb; ok && k--;) {
-    for (unsigned at=f.block[k].end; ok && at-- > f.block[k].start;) {
+    unsigned blen=f.block[k].end-f.block[k].start;
+    for (unsigned pos=blen; ok && pos--;) {
+      unsigned at=f.block[k].start+pos;
       const AirValue *v=&f.v[at];
       if (v->op!=AIR_CALL) continue;
       const AirCall *c=&f.calls[v->aux];
@@ -400,14 +405,23 @@ static inline AirLinkRecipe *air_link_compose(AirLinkIndex *x,uint32_t id,unsign
       uint32_t target=air_link_resolve(x,ref);
       if (!target || target==id || !air_link_call_matches(&f,k,at,&ref->sig)) { ok=0; break; }
       AirLinkRecipe *dep=air_link_compose(x,target,depth+1);
-      if (!dep || f.nv>(unsigned)AIR_INLINE_SOURCE_VALUES-dep->n) { ok=0; break; }
+      unsigned cur_nv=bs_init?bs.nv:f.nv;
+      if (!dep || cur_nv>(unsigned)AIR_INLINE_SOURCE_VALUES-dep->n) { ok=0; break; }
       AirInlineLeaf leaf;
       air_link_unpack(dep,&leaf);
-      if (!air_inline_splice_bounded(&f,k,at,&leaf,AIR_INLINE_SOURCE_VALUES)) {
+      if (!bs_init) {
+        if (!air_bstore_from_fn(&bs,&f)) { ok=0; break; }
+        bs_init=1;
+      }
+      if (!air_inline_splice_bs(&bs,&f,k,pos,&leaf,AIR_INLINE_SOURCE_VALUES)) {
         ok=0; break;
       }
       ++edits;
     }
+  }
+  if (bs_init) {
+    if (ok && edits) ok=air_bstore_commit_to_fn(&bs,&f);
+    air_bstore_free(&bs);
   }
   if (ok && edits) {
     air_link_shrink_body(&f);

@@ -18,31 +18,35 @@
  * caller can renumber first. The pass leaves an already-postordered function
  * byte-for-byte untouched. */
 #pragma once
-#include "ir.h"
+#include "block_ir.h"
 #include <stdlib.h>
 #include <string.h>
 
 /* order[new_index] = old_index; a permutation of [0, f->nb).
+ * Permutes via AirBlockStore in a single O(nv + nb) commit pass.
  * Returns 1 on success, 0 when the function is refused. */
 static int air_renumber_blocks(AirFunction *f, const unsigned *order) {
   if (!f || !f->nb || !f->block || !order) return 0;
   if (f->block_counts || f->branch_prob || f->e2k_blocks || f->cir_hazard_certs) return 0;
   unsigned n = f->nb;
   unsigned char *seen = (unsigned char *)calloc(n, 1);
-  unsigned *newidx = (unsigned *)malloc(n * sizeof *newidx);
-  unsigned *vmap = f->nv ? (unsigned *)malloc(f->nv * sizeof *vmap) : NULL;
-  AirValue *nv = f->nv ? (AirValue *)malloc(f->nv * sizeof *nv) : NULL;
-  AirBlock *nblk = (AirBlock *)malloc(n * sizeof *nblk);
+  uint32_t *newidx = (uint32_t *)malloc(n * sizeof *newidx);
   int identity = 1;
-  if (!seen || !newidx || (f->nv && (!vmap || !nv)) || !nblk) goto fail;
+  if (!seen || !newidx) {
+    free(seen); free(newidx);
+    return 0;
+  }
   for (unsigned i = 0; i < n; i++) {
-    if (order[i] >= n || seen[order[i]]) goto fail;
+    if (order[i] >= n || seen[order[i]]) {
+      free(seen); free(newidx);
+      return 0;
+    }
     seen[order[i]] = 1;
     if (order[i] != i) identity = 0;
   }
   /* Nothing to permute: keep the caller's arrays byte-identical. */
   if (identity) {
-    free(seen); free(newidx); free(vmap); free(nv); free(nblk);
+    free(seen); free(newidx);
     return 1;
   }
   /* Validate fallthrough edges and build old -> new block map. */
@@ -50,77 +54,36 @@ static int air_renumber_blocks(AirFunction *f, const unsigned *order) {
     unsigned old = order[i];
     AirExit ex = f->block[old].exit;
     if (ex == AIR_JNZ) {
-      if (air_jnz_false(&f->block[old], old) >= n) goto fail;
+      if (air_jnz_false(&f->block[old], old) >= n) {
+        free(seen); free(newidx);
+        return 0;
+      }
     } else if (ex == AIR_NEXT) {
-      if (old + 1 >= n) goto fail;
+      if (old + 1 >= n) {
+        free(seen); free(newidx);
+        return 0;
+      }
     }
     newidx[old] = i;
   }
-  /* Copy values block by block in the new order; operands are block-local. */
-  unsigned cur = 0;
-  for (unsigned p = 0; p < n; p++) {
-    const AirBlock *b = &f->block[order[p]];
-    for (unsigned i = b->start; i < b->end; i++) {
-      vmap[i] = cur;
-      nv[cur++] = f->v[i];
+  AirBlockStore bs;
+  int ok = air_bstore_from_fn(&bs, f);
+  if (ok) {
+    /* Normalize AIR_JNZ false flags after permutation: clear EXPLICIT_FALSE
+     * when the false target becomes physically adjacent (p + 1). */
+    ok = air_bstore_commit_ex(&bs, f, newidx, n, NULL);
+    air_bstore_free(&bs);
+  }
+  if (ok) {
+    for (unsigned p = 0; p < n; p++) {
+      AirBlock *b = &f->block[p];
+      if (b->exit == AIR_JNZ && air_jnz_false(b, p) == p + 1u)
+        air_block_clear_jnz_false(b);
     }
   }
-  if (cur != f->nv) goto fail;
-  cur = 0;
-  for (unsigned p = 0; p < n; p++) {
-    unsigned ent = order[p];
-    const AirBlock *old = &f->block[ent];
-    unsigned len = old->end - old->start;
-    AirBlock b = *old;
-    b.start = cur;
-    b.end = cur + len;
-    cur += len;
-    if (air_exit_has_value(b.exit)) b.result = vmap[old->result];
-    if (b.exit == AIR_JMP || b.exit == AIR_JNZ)
-      b.target = newidx[old->target];
-    if (b.exit == AIR_JNZ) {
-      unsigned nf = newidx[air_jnz_false(old, ent)];
-      if (nf != p + 1u) air_block_set_jnz_false(&b, nf);
-      else air_block_clear_jnz_false(&b);
-    } else if (b.exit == AIR_NEXT) {
-      unsigned want = newidx[ent + 1];
-      if (p + 1 == want) b.target = 0;
-      else { b.exit = AIR_JMP; b.target = want; }
-    }
-    nblk[p] = b;
-  }
-  for (unsigned i = 0; i < f->nv; i++) {
-    AirValue *v = &nv[i];
-    int arity = air_arity(v->op);
-    if (arity >= 1) v->a = vmap[v->a];
-    if (arity >= 2) v->b = vmap[v->b];
-    if (arity == 3) v->c = vmap[v->c];
-    /* AIR_CALL has arity 0: its callee value lives in AirValue.a. */
-    if (v->op == AIR_CALL && !f->calls[v->aux].is_short) v->a = vmap[v->a];
-    if (v->op == AIR_LADDR) v->aux = (int)newidx[(unsigned)v->aux];
-  }
-  for (unsigned j = 0; j < f->ncall_args; j++)
-    if (f->call_args[j].val < f->nv)
-      f->call_args[j].val = vmap[f->call_args[j].val];
-  for (unsigned j = 0; j < f->ncalls; j++)
-    if (f->calls[j].has_vargc_val)
-      f->calls[j].vargc_val = vmap[f->calls[j].vargc_val];
-  for (unsigned s = 0; s < f->nswitches; s++)
-    f->switches[s].default_block = newidx[f->switches[s].default_block];
-  for (unsigned s = 0; s < f->nswitch_cases; s++)
-    f->switch_cases[s].block = newidx[f->switch_cases[s].block];
-  if (f->vcap > 0) free(f->v);
-  if (f->bcap > 0) free(f->block);
-  f->v = nv;
-  f->vcap = f->nv;
-  f->block = nblk;
-  f->nb = n;
-  f->bcap = n;
-  free(seen); free(newidx); free(vmap);
-  return 1;
-fail:
-  free(seen); free(newidx); free(vmap); free(nv); free(nblk);
-  return 0;
+  free(seen);
+  free(newidx);
+  return ok;
 }
 
 /* The j-th successor of block k for a traversal that only needs coverage:

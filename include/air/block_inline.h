@@ -356,47 +356,132 @@ static inline unsigned air_inline_pgo_budget(const AirFunction *f,
   return base_limit;
 }
 
-/* Insert already-validated values immediately before at, keeping block
- * boundaries and the otherwise non-arity call metadata in sync. Inserted
- * operands refer to the final IDs; the client replaces the old value. */
-static inline int air_inline_insert_values(AirFunction *f,unsigned block,
-    unsigned at,const AirValue *add,unsigned count) {
+/* Insert already-validated values immediately before `at` via AirBlockStore,
+ * keeping block boundaries and out-of-line call metadata in sync without
+ * manual O(nv) memmove() or call_args[] shifting. Inserted operands refer to
+ * the final flat IDs; the client replaces the old value if needed. */
+static inline int air_inline_insert_values(AirFunction *f, unsigned block,
+    unsigned at, const AirValue *add, unsigned count) {
   if (!count) return 1;
-  if (f->vcap < f->nv + count) {
-    unsigned cap = (f->nv + count) * 2;
-    AirValue *v = (AirValue *)realloc(f->v, cap * sizeof *v);
-    if (!v) return 0;
-    f->v = v;
-    f->vcap = cap;
+  if (!f || !f->vcap || block >= f->nb || at < f->block[block].start ||
+      at > f->block[block].end || count > AIR_MAX_VALUES - f->nv)
+    return 0;
+  AirBlockStore bs;
+  if (!air_bstore_from_fn(&bs, f)) return 0;
+  uint32_t orig_nv = bs.nv;
+  uint32_t pos = at - f->block[block].start;
+  uint32_t id_buf[64];
+  uint32_t *new_ids = count <= 64u ? id_buf
+                                   : (uint32_t *)malloc((size_t)count * sizeof *new_ids);
+  int ok = new_ids != NULL;
+  for (unsigned i = 0; ok && i < count; i++) {
+    AirValue v = add[i];
+    int n = air_arity(v.op);
+    if (n >= 1)
+      v.a = (v.a >= at && v.a < at + count) ? (orig_nv + (v.a - at))
+          : (v.a >= at + count)             ? (v.a - count) : v.a;
+    if (n >= 2)
+      v.b = (v.b >= at && v.b < at + count) ? (orig_nv + (v.b - at))
+          : (v.b >= at + count)             ? (v.b - count) : v.b;
+    if (n == 3)
+      v.c = (v.c >= at && v.c < at + count) ? (orig_nv + (v.c - at))
+          : (v.c >= at + count)             ? (v.c - count) : v.c;
+    new_ids[i] = air_bstore_alloc_val(&bs, v, block);
+    if (new_ids[i] == AIR_BSTORE_NONE) ok = 0;
   }
-  memmove(f->v + at + count, f->v + at, (f->nv - at) * sizeof *f->v);
-  f->nv += count;
-  memcpy(f->v + at, add, count * sizeof *add);
-  f->block[block].end += count;
-  for (unsigned k = block; k < f->nb; k++) {
-    AirBlock *b = &f->block[k];
-    if (k != block) { b->start += count; b->end += count; }
-    if (air_exit_has_value(b->exit) &&
-        b->result >= at) b->result += count;
+  if (ok) ok = air_bstore_insert_ids_before(&bs, block, pos, new_ids, count);
+  if (ok) ok = air_bstore_commit_to_fn(&bs, f);
+  if (new_ids && new_ids != id_buf) free(new_ids);
+  air_bstore_free(&bs);
+  return ok;
+}
+
+/* Splice a validated leaf directly into an open AirBlockStore at block `block`,
+ * instruction index `pos`, in O(leaf->n + block_len) with ZERO f->v[] copies
+ * or call_args[] relocations. Callers inlining multiple calls into one function
+ * can batch all splices in a single AirBlockStore and commit once in O(nv). */
+static inline int air_inline_splice_bs(AirBlockStore *bs, const AirFunction *f,
+                                       uint32_t block, uint32_t pos,
+                                       const AirInlineLeaf *leaf,
+                                       unsigned caller_limit) {
+  if (!bs || !f || block >= bs->nb || bs->nv > caller_limit || caller_limit > 16384 ||
+      (f->block_counts && f->block_counts[0] > 0 && block < f->nb && f->block_counts[block] == 0) ||
+      pos >= bs->blocks[block].len || !leaf || !leaf->n || leaf->n > AIR_INLINE_VALUES ||
+      leaf->argc > AIR_INLINE_ARGS || leaf->result >= leaf->n)
+    return 0;
+  uint32_t at_id = air_bslot_ids_const(&bs->blocks[block])[pos];
+  if (at_id >= bs->nv) return 0;
+  const AirValue *call_v = &bs->v[at_id];
+  if (call_v->op != AIR_CALL || call_v->type == AIR_F32 ||
+      (unsigned)call_v->aux >= f->ncalls)
+    return 0;
+  const AirCall *call = &f->calls[call_v->aux];
+  int leaf_ret_f64 = leaf->value[leaf->result].type == AIR_F64;
+  if (!!call->ret_f64 != leaf_ret_f64 || call->is_vararg || call->has_vargc_val ||
+      call->sysv_ret_abi || call->x64_tls_gd || call->x64_ms_abi || call->is_self_tail ||
+      call->nargs != leaf->argc)
+    return 0;
+  uint32_t args[AIR_INLINE_ARGS];
+  for (unsigned j = 0; j < call->nargs; j++) {
+    const AirCallArg *arg = &f->call_args[call->arg_start + j];
+    if (arg->val >= bs->nv) return 0;
+    AirType aty = bs->v[arg->val].type;
+    if (arg->on_stack.size || aty == AIR_F32 || !!arg->is_f64 != (aty == AIR_F64))
+      return 0;
+    args[j] = arg->val;
   }
-  for (unsigned i = at + count + 1; i < f->nv; i++) {
-    AirValue *v = &f->v[i];
-    int n = air_arity(v->op);
-    if (n >= 1 && v->a >= at) v->a += count;
-    if (n >= 2 && v->b >= at) v->b += count;
-    if (n == 3 && v->c >= at) v->c += count;
-    if (v->op == AIR_CALL) {
-      const AirCall *c = &f->calls[v->aux];
-      if (!c->is_short && v->a >= at) v->a += count;
+  if (!air_inline_types_fit(leaf->value[leaf->result].type, call_v->type))
+    return 0;
+
+  /* Pre-validate every template instruction before allocating into `bs`. */
+  uint32_t count = 0;
+  for (unsigned i = 0; i < leaf->n; i++) {
+    const AirValue *v = &leaf->value[i];
+    if (v->type == AIR_F32) return 0;
+    if (v->op == AIR_ARG) {
+      if (v->imm >= call->nargs ||
+          !air_inline_types_fit(v->type, bs->v[args[v->imm]].type))
+        return 0;
+      continue;
     }
+    if (!air_inline_pure(v) && !air_inline_reference_load(v, leaf->value, i))
+      return 0;
+    int n = air_arity(v->op);
+    if ((n >= 1 && v->a >= i) || (n >= 2 && v->b >= i) || (n == 3 && v->c >= i))
+      return 0;
+    count++;
   }
-  /* Update shared metadata once, even if a descriptor is referenced more
-   * than once. Values before the insertion point retain their IDs. */
-  for (unsigned i = 0; i < f->ncall_args; i++)
-    if (f->call_args[i].val >= at) f->call_args[i].val += count;
-  for (unsigned i = 0; i < f->ncalls; i++)
-    if (f->calls[i].has_vargc_val && f->calls[i].vargc_val >= at)
-      f->calls[i].vargc_val += count;
+  if (count > AIR_MAX_VALUES - bs->nv) return 0;
+
+  uint32_t ids[AIR_INLINE_VALUES], new_ids[AIR_INLINE_VALUES], nnew = 0;
+  int call_line = call_v->line;
+  AirType call_type = call_v->type;
+  uint32_t saved_nv = bs->nv;
+  for (unsigned i = 0; i < leaf->n; i++) {
+    AirValue v = leaf->value[i];
+    if (v.op == AIR_ARG) {
+      ids[i] = args[v.imm];
+      continue;
+    }
+    int n = air_arity(v.op);
+    if (n >= 1) v.a = ids[v.a];
+    if (n >= 2) v.b = ids[v.b];
+    if (n == 3) v.c = ids[v.c];
+    v.line = call_line;
+    uint32_t nid = air_bstore_alloc_val(bs, v, block);
+    if (nid == AIR_BSTORE_NONE) {
+      bs->nv = saved_nv;
+      return 0;
+    }
+    ids[i] = nid;
+    new_ids[nnew++] = nid;
+  }
+  if (!air_bstore_insert_ids_before(bs, block, pos, new_ids, nnew)) {
+    bs->nv = saved_nv;
+    return 0;
+  }
+  bs->v[at_id] = (AirValue){.op = AIR_COPY, .type = call_type,
+                            .a = ids[leaf->result], .line = call_line};
   return 1;
 }
 
@@ -407,57 +492,16 @@ static inline int air_inline_splice_bounded(AirFunction *f, unsigned block,
                                             unsigned at, const AirInlineLeaf *leaf,
                                             unsigned caller_limit) {
   if (block >= f->nb || f->nv > caller_limit || caller_limit > 2048 ||
-      (f->block_counts && f->block_counts[0] > 0 && f->block_counts[block] == 0) ||
       at < f->block[block].start || at >= f->block[block].end ||
-      f->v[at].op != AIR_CALL || f->v[at].type == AIR_F32 ||
-      (unsigned)f->v[at].aux >= f->ncalls || !leaf->n || leaf->n > AIR_INLINE_VALUES ||
-      leaf->argc > AIR_INLINE_ARGS || leaf->result >= leaf->n ||
-      (!f->skip_verify && !air_valid(f))) return 0;
-  const AirCall *call = &f->calls[f->v[at].aux];
-  int leaf_ret_f64 = leaf->value[leaf->result].type == AIR_F64;
-  /* The template carries scalar values, not special ABI return homes,
-   * by-value aggregates, recursive transfers or TLS resolver semantics. */
-  if (!!call->ret_f64 != leaf_ret_f64 || call->is_vararg || call->has_vargc_val ||
-      call->sysv_ret_abi || call->x64_tls_gd || call->x64_ms_abi || call->is_self_tail ||
-      call->nargs != leaf->argc) return 0;
-  unsigned args[AIR_INLINE_ARGS];
-  for (unsigned j = 0; j < call->nargs; j++) {
-    const AirCallArg *arg = &f->call_args[call->arg_start + j];
-    AirType aty = f->v[arg->val].type;
-    if (arg->on_stack.size || aty == AIR_F32 || !!arg->is_f64 != (aty == AIR_F64)) return 0;
-    args[j] = arg->val;
-  }
-
-  AirValue add[AIR_INLINE_VALUES];
-  unsigned ids[AIR_INLINE_VALUES], count = 0;
-  for (unsigned i = 0; i < leaf->n; i++) {
-    AirValue v = leaf->value[i];
-    if (v.type == AIR_F32) return 0;
-    if (v.op == AIR_ARG) {
-      if (v.imm >= call->nargs ||
-          !air_inline_types_fit(v.type, f->v[args[v.imm]].type)) return 0;
-      ids[i] = args[v.imm];
-      continue;
-    }
-    if (!air_inline_pure(&v) && !air_inline_reference_load(&v, leaf->value, i))
-      return 0;
-    int n = air_arity(v.op);
-    if ((n >= 1 && v.a >= i) || (n >= 2 && v.b >= i) ||
-        (n == 3 && v.c >= i)) return 0;
-    if (n >= 1) v.a = ids[v.a];
-    if (n >= 2) v.b = ids[v.b];
-    if (n == 3) v.c = ids[v.c];
-    v.line = f->v[at].line;
-    ids[i] = at + count;
-    add[count++] = v;
-  }
-  if (!air_inline_types_fit(leaf->value[leaf->result].type, f->v[at].type))
+      (!f->skip_verify && !air_valid(f)))
     return 0;
-  if (!air_inline_insert_values(f,block,at,add,count)) return 0;
-  AirValue *old = &f->v[at + count];
-  *old = (AirValue){.op = AIR_COPY, .type = old->type,
-                    .a = ids[leaf->result], .line = old->line};
-  return 1;
+  AirBlockStore bs;
+  if (!air_bstore_from_fn(&bs, f)) return 0;
+  int ok = air_inline_splice_bs(&bs, f, block, at - f->block[block].start,
+                                leaf, caller_limit) &&
+           air_bstore_commit_to_fn(&bs, f);
+  air_bstore_free(&bs);
+  return ok;
 }
 
 static inline int air_inline_splice(AirFunction *f, unsigned block,
