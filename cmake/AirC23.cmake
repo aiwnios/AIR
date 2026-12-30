@@ -209,6 +209,12 @@ if(AIR_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_sroa_copy_out.py"
     "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
   set_tests_properties(air_c23_native_sroa_copy_out PROPERTIES TIMEOUT 90)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    add_test(NAME air_c23_unified_ra_large COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/unified_ra_large.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_unified_ra_large PROPERTIES TIMEOUT 90)
+  endif()
   add_test(NAME air_c23_private_scalar_snapshot COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private_scalar_snapshot.py"
     "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
