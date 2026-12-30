@@ -477,7 +477,93 @@ static void test_cfg_thread_compact_and_constfold(void) {
 #endif
 }
 
-/* 6. C23 frontend trampoline elimination check (optional, when airc23-fe passed). */
+/* 6. x64 -O3 entry fast-guard with non-adjacent target_false and decoy b[1] AIR_RET. */
+static void test_x64_entry_fast_guard_non_adjacent_false(void) {
+  /* Case A (fe_xf_index shape):
+   *   b0: cmp arg0 == 4 -> jnz true=b2, false=b3 (neither is fast-ret)
+   *   b1: decoy AIR_RET 0 (reached only from b2 when arg1 == 1)
+   *   b2: cmp arg1 == 1 -> jnz true=b1, false=b4
+   *   b3: ret arg0 * 3 + 7 (non-adjacent false target of b0)
+   *   b4: ret arg0 + 100
+   * Frame size > 0 + heavy_opt + is_aot forces x64_emit_entry_fast_guard to run.
+   * Before the fix, it inspected physical b[1] (AIR_RET 0) instead of b0's
+   * explicit target_false (b3), miscompiling arg0 != 4 to return 0! */
+  AirValue v[16] = {
+    {.op=AIR_ARG, .type=AIR_I64, .imm=0},                          /* 0 (b0) */
+    {.op=AIR_IMM, .type=AIR_I64, .imm=4},                          /* 1 */
+    {.op=AIR_ICMP, .type=AIR_BOOL, .a=0, .b=1, .aux=AIR_CC_EQ},    /* 2 */
+    {.op=AIR_IMM, .type=AIR_I64, .imm=0},                          /* 3 (b1: decoy AIR_RET 0) */
+    {.op=AIR_ARG, .type=AIR_I64, .imm=1},                          /* 4 (b2) */
+    {.op=AIR_IMM, .type=AIR_I64, .imm=1},                          /* 5 */
+    {.op=AIR_ICMP, .type=AIR_BOOL, .a=4, .b=5, .aux=AIR_CC_EQ},    /* 6 */
+    {.op=AIR_ARG, .type=AIR_I64, .imm=0},                          /* 7 (b3: false arm) */
+    {.op=AIR_IMM, .type=AIR_I64, .imm=3},                          /* 8 */
+    {.op=AIR_MUL, .type=AIR_I64, .a=7, .b=8},                      /* 9 */
+    {.op=AIR_IMM, .type=AIR_I64, .imm=7},                          /* 10 */
+    {.op=AIR_ADD, .type=AIR_I64, .a=9, .b=10},                     /* 11 */
+    {.op=AIR_ARG, .type=AIR_I64, .imm=0},                          /* 12 (b4) */
+    {.op=AIR_IMM, .type=AIR_I64, .imm=100},                        /* 13 */
+    {.op=AIR_ADD, .type=AIR_I64, .a=12, .b=13},                    /* 14 */
+    {.op=AIR_FRAME_ADDR, .type=AIR_U64, .imm=0},                   /* 15 (unused) */
+  };
+  AirBlock b[5] = {
+    {.start=0, .end=3},
+    {.start=3, .end=4, .exit=AIR_RET, .result=3},
+    {.start=4, .end=7},
+    {.start=7, .end=12, .exit=AIR_RET, .result=11},
+    {.start=12, .end=15, .exit=AIR_RET, .result=14},
+  };
+  air_block_set_jnz(&b[0], 2, 2, 3);
+  air_block_set_jnz(&b[2], 6, 1, 4);
+  uint8_t abi[2] = {0, 0};
+  AirFunction f = {.v=v, .nv=15, .block=b, .nb=5, .argc=2, .param_f64=abi,
+                   .frame_size=32, .is_aot=1, .heavy_opt=1};
+  assert(air_valid(&f));
+#if defined(__linux__) && defined(__x86_64__)
+  assert(jit2(&f, 4, 1) == 0);
+  assert(jit2(&f, 4, 0) == 104);
+  assert(jit2(&f, 5, 1) == 22);
+  assert(jit2(&f, 0, 0) == 7);
+  assert(jit2(&f, 10, 0) == 37);
+#endif
+
+  /* Case B: b0's explicit target_false (b3) IS a fast-ret (55), while physical
+   * b[1] is a decoy AIR_RET 999. Entry fast guard must return 55, not 999! */
+  AirValue v2[12] = {
+    {.op=AIR_ARG, .type=AIR_I64, .imm=0},                          /* 0 (b0) */
+    {.op=AIR_IMM, .type=AIR_I64, .imm=4},                          /* 1 */
+    {.op=AIR_ICMP, .type=AIR_BOOL, .a=0, .b=1, .aux=AIR_CC_EQ},    /* 2 */
+    {.op=AIR_IMM, .type=AIR_I64, .imm=999},                        /* 3 (b1: decoy AIR_RET 999) */
+    {.op=AIR_ARG, .type=AIR_I64, .imm=1},                          /* 4 (b2) */
+    {.op=AIR_IMM, .type=AIR_I64, .imm=1},                          /* 5 */
+    {.op=AIR_ICMP, .type=AIR_BOOL, .a=4, .b=5, .aux=AIR_CC_EQ},    /* 6 */
+    {.op=AIR_IMM, .type=AIR_I64, .imm=55},                         /* 7 (b3: real false fast-ret) */
+    {.op=AIR_ARG, .type=AIR_I64, .imm=0},                          /* 8 (b4) */
+    {.op=AIR_IMM, .type=AIR_I64, .imm=100},                        /* 9 */
+    {.op=AIR_ADD, .type=AIR_I64, .a=8, .b=9},                      /* 10 */
+    {.op=AIR_NOP, .type=AIR_I64},                                  /* 11 */
+  };
+  AirBlock b2[5] = {
+    {.start=0, .end=3},
+    {.start=3, .end=4, .exit=AIR_RET, .result=3},
+    {.start=4, .end=7},
+    {.start=7, .end=8, .exit=AIR_RET, .result=7},
+    {.start=8, .end=11, .exit=AIR_RET, .result=10},
+  };
+  air_block_set_jnz(&b2[0], 2, 2, 3);
+  air_block_set_jnz(&b2[2], 6, 1, 4);
+  AirFunction f2 = {.v=v2, .nv=11, .block=b2, .nb=5, .argc=2, .param_f64=abi,
+                    .frame_size=32, .is_aot=1, .heavy_opt=1};
+  assert(air_valid(&f2));
+#if defined(__linux__) && defined(__x86_64__)
+  assert(jit2(&f2, 4, 1) == 999);
+  assert(jit2(&f2, 4, 0) == 104);
+  assert(jit2(&f2, 5, 1) == 55);
+  assert(jit2(&f2, 0, 0) == 55);
+#endif
+}
+
+/* 7. C23 frontend trampoline elimination check (optional, when airc23-fe passed). */
 static void test_c23_trampoline_elimination(const char *airc23_fe) {
 #if defined(__unix__)
   char cpath[] = "/tmp/air_jnz_c23_XXXXXX.c";
@@ -546,6 +632,7 @@ int main(int argc, char **argv) {
   test_false_edge_backedge_and_opts();
   test_text_roundtrip();
   test_cfg_thread_compact_and_constfold();
+  test_x64_entry_fast_guard_non_adjacent_false();
   if (argc > 1 && argv[1] && argv[1][0])
     test_c23_trampoline_elimination(argv[1]);
   printf("test_air_jnz_explicit: all checks passed\n");

@@ -115,7 +115,8 @@ static inline int air_x64_icache_cfg_build(const AirFunction *f, AirX64IcacheCFG
   for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
     if (b->exit==AIR_JMPI) return 0;
-    if ((b->exit==AIR_NEXT || b->exit==AIR_JNZ) && k+1>=f->nb) return 0;
+    if (b->exit==AIR_NEXT && k+1>=f->nb) return 0;
+    if (b->exit==AIR_JNZ && air_jnz_false(b,k)>=f->nb) return 0;
     if ((b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target>=f->nb) return 0;
     if (b->exit!=AIR_SWITCH) {
       if(b->exit!=AIR_NEXT&&b->exit!=AIR_JMP&&b->exit!=AIR_JNZ&&
@@ -172,8 +173,9 @@ static inline double air_x64_icache_jnz_prob(const AirFunction *f, unsigned k,
    * unlikely error path; the fallthrough continues the hot code. */
   if (t->exit == AIR_RET || t->exit == AIR_TRAP || t->exit == AIR_JMPI)
     return 0.2;
-  if (k + 1 < f->nb) {
-    const AirBlock *ft = &f->block[k + 1];
+  unsigned ft_idx = air_jnz_false(b, k);
+  if (ft_idx < f->nb) {
+    const AirBlock *ft = &f->block[ft_idx];
     if (ft->exit == AIR_RET || ft->exit == AIR_TRAP) return 0.8;
   }
   return 0.5;

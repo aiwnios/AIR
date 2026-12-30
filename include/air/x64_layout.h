@@ -6676,7 +6676,7 @@ static void x64_emit_entry_fast_guard(X64Stream *s, const AirFunction *f, const 
   /* Ensure block[0] is never a jump target. */
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *bk = &f->block[k];
-    if ((bk->exit == AIR_JMP || bk->exit == AIR_JNZ) && bk->target == 0) return;
+    if (air_block_targets_entry(bk, k)) return;
     if (bk->exit == AIR_SWITCH && f->switches && bk->target < f->nswitches) {
       const AirSwitch *sw = &f->switches[bk->target];
       if (sw->default_block == 0) return;
@@ -6701,10 +6701,12 @@ static void x64_emit_entry_fast_guard(X64Stream *s, const AirFunction *f, const 
   int is_imm = 0, arg_sext = 0, ret_on_true = 0;
   uint64_t ret_imm = 0;
   unsigned ret_arg_p = 0, ret_arg_w = 8;
+  unsigned b0_ft = air_jnz_false(b0, 0);
+  if (b0_ft >= f->nb || b0->target == b0_ft) return;
   if (x64_entry_fast_ret_target(f, L, b0->target, &is_imm, &ret_imm,
                                 &ret_arg_p, &ret_arg_w, &arg_sext)) {
     ret_on_true = 1;
-  } else if (x64_entry_fast_ret_target(f, L, 1, &is_imm, &ret_imm,
+  } else if (x64_entry_fast_ret_target(f, L, b0_ft, &is_imm, &ret_imm,
                                        &ret_arg_p, &ret_arg_w, &arg_sext)) {
     ret_on_true = 0;
   } else {

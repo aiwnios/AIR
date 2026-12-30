@@ -73,7 +73,7 @@ static inline bool air_cfg_prove_bridge_branch(const AirCfgSlotJoinGraph *g,unsi
   unsigned outcomes=air_edge_outcomes(&observed,&later);
   unsigned hits=outcomes&later.mask;
   if (!outcomes || (hits && hits!=outcomes) ||
-      !air_cfg_query_edge(f,&g->cfg,dst,hits?end->target:dst+1,&chosen) || chosen.backedge)
+      !air_cfg_query_edge(f,&g->cfg,dst,hits?end->target:air_jnz_false(end,dst),&chosen) || chosen.backedge)
     return false;
 
   *out=(AirCfgBridgeBranch){.owner=f,.first=first,.through=through,.chosen=chosen,

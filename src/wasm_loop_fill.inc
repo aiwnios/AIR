@@ -22,7 +22,7 @@ static int fill_step(const AirFunction *f,unsigned id,unsigned slot,uint64_t ste
 static void wasm_try_vector_fill(Wasm *w,const AirFunction *f,const AirAllocation *alloc,
                                  unsigned k,unsigned nargs) {
   const AirBlock *h=&f->block[k];
-  if (h->exit!=AIR_JNZ || k+2>=f->nb || h->target!=k+2 || h->end-h->start>8) return;
+  if (h->exit!=AIR_JNZ || k+2>=f->nb || h->target!=k+2 || air_jnz_false(h,k)!=k+1 || h->end-h->start>8) return;
   const AirBlock *b=h+1;
   if (b->exit!=AIR_JMP || b->target!=k || b->end-b->start>32) return;
   const AirValue *cond=&f->v[h->result];
