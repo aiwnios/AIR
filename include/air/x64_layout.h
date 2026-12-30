@@ -8798,6 +8798,33 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           x64_vex256_map_w(s, dst, 0, addr, 1, 2, 0);
           x64_put(s, wop[v->aux - 1], 1);
           x64_mem_disp(s, dst, addr, 0);
+        } else if (vb == 16u && v->aux >= 1 && v->aux <= 6) {
+          /* SSE2 / VEX.128 widening loads (1..3 signed, 4..6 unsigned). */
+          unsigned tmp = x64_xmm_tmp1;
+          unsigned nbytes = (v->aux == 1 || v->aux == 4) ? 4u : 8u;
+          x64_movdq_small_ldst(s, dst, addr, 0, nbytes, 0);
+          if (v->aux >= 4) {
+            x64_pd_op(s, 0xef, tmp, tmp); /* pxor tmp, tmp */
+            if (v->aux == 4) {
+              x64_pd_op(s, 0x60, dst, tmp); /* punpcklbw */
+              x64_pd_op(s, 0x61, dst, tmp); /* punpcklwd */
+            } else if (v->aux == 5) {
+              x64_pd_op(s, 0x61, dst, tmp); /* punpcklwd */
+            } else {
+              x64_pd_op(s, 0x62, dst, tmp); /* punpckldq */
+            }
+          } else if (v->aux == 1) {
+            x64_pd_op(s, 0x60, dst, dst);
+            x64_pd_op(s, 0x61, dst, dst);
+            x64_pshift_imm(s, 0x72, 4, dst, 24); /* psrad 24 */
+          } else if (v->aux == 2) {
+            x64_pd_op(s, 0x61, dst, dst);
+            x64_pshift_imm(s, 0x72, 4, dst, 16); /* psrad 16 */
+          } else {
+            x64_movapd(s, tmp, dst);
+            x64_pshift_imm(s, 0x72, 4, tmp, 31); /* psrad 31 */
+            x64_pd_op(s, 0x62, dst, tmp);       /* punpckldq */
+          }
         } else {
           x64_vec_load(s,vb,dst,addr,0);
         }
@@ -8895,7 +8922,8 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
            * Uses vpandq/vporq/vpxorq/vpandnq (AVX-512F) rather than vandpd (AVX-512DQ). */
           unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
           unsigned lhs=x64_read_xmm(s,f,a,L,v->a,x64_xmm_tmp0);
-          unsigned rhs=(v->aux==AIR_LANE_FSQRT)?lhs:x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp1);
+          unsigned rhs=(v->aux==AIR_LANE_FSQRT || v->aux==AIR_LANE_I32_TO_F32)
+                       ? lhs : x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp1);
           unsigned w=(v->imm==8)?1u:0u;
           unsigned fpp=(v->imm==4)?0u:1u;
           switch ((unsigned)v->aux) {
@@ -8906,6 +8934,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           case AIR_LANE_FMIN:  x64_zmm_op(s,dst,lhs,rhs,fpp,1,w,0x5d); break;
           case AIR_LANE_FMAX:  x64_zmm_op(s,dst,lhs,rhs,fpp,1,w,0x5f); break;
           case AIR_LANE_FSQRT: x64_zmm_op(s,dst,0,lhs,fpp,1,w,0x51); break;
+          case AIR_LANE_I32_TO_F32: x64_zmm_op(s,dst,0,lhs,0,1,0,0x5b); break;
           case AIR_LANE_ADD:   x64_zmm_op(s,dst,lhs,rhs,1,1,w,w?0xd4u:0xfeu); break;
           case AIR_LANE_SUB:   x64_zmm_op(s,dst,lhs,rhs,1,1,w,w?0xfbu:0xfau); break;
           case AIR_LANE_MUL:   x64_zmm_op(s,dst,lhs,rhs,1,2,0,0x40); break; /* vpmulld */
@@ -8925,7 +8954,9 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
           unsigned lhs=x64_read_xmm(s,f,a,L,v->a,x64_xmm_tmp0);
           unsigned rhs=(v->aux==AIR_LANE_FSQRT || v->aux==AIR_LANE_SCAN_ADD ||
-                        v->aux==AIR_LANE_SPLAT_LAST)
+                        v->aux==AIR_LANE_SPLAT_LAST || v->aux==AIR_LANE_I32_TO_F32 ||
+                        v->aux==AIR_LANE_SHL || v->aux==AIR_LANE_SHR ||
+                        v->aux==AIR_LANE_ROTL)
                        ? lhs : x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp1);
           unsigned pp=((v->imm&0xffu)==4u)?0u:1u;
           switch ((unsigned)v->aux) {
@@ -8936,6 +8967,26 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           case AIR_LANE_FMIN:  x64_ymm_op(s,dst,lhs,rhs,pp,0x5d); break;
           case AIR_LANE_FMAX:  x64_ymm_op(s,dst,lhs,rhs,pp,0x5f); break;
           case AIR_LANE_FSQRT: x64_ymm_op(s,dst,0,lhs,pp,0x51); break;
+          case AIR_LANE_I32_TO_F32: x64_ymm_op(s,dst,0,lhs,0,0x5b); break;
+          case AIR_LANE_SHL:
+          case AIR_LANE_SHR: {
+            unsigned eb = (unsigned)(v->imm & 0xffu);
+            unsigned cnt = (unsigned)((v->imm >> 8) & 0xffu);
+            unsigned sop = eb == 2u ? 0x71u : (eb == 4u ? 0x72u : 0x73u);
+            unsigned grp = (v->aux == AIR_LANE_SHL) ? 6u : 2u;
+            x64_ymm_op_imm(s, grp, dst, lhs, 1, sop, cnt);
+            break;
+          }
+          case AIR_LANE_ROTL: {
+            unsigned eb = (unsigned)(v->imm & 0xffu);
+            unsigned cnt = (unsigned)((v->imm >> 8) & 0xffu);
+            unsigned sop = (eb == 4u) ? 0x72u : 0x73u;
+            unsigned t = x64_xmm_tmp1;
+            x64_ymm_op_imm(s, 6, t, lhs, 1, sop, cnt);
+            x64_ymm_op_imm(s, 2, dst, lhs, 1, sop, eb * 8u - cnt);
+            x64_ymm_op(s, dst, dst, t, 1, 0xeb);
+            break;
+          }
           case AIR_LANE_SCAN_ADD: {
             /* Intra-YMM Hillis-Steele inclusive prefix sum (8xI32 or 4xI64):
              *   vpslldq t, x, 4/8; vpadd{d,q} d, x, t; ...; vperm2i128(0x08); vpadd */
@@ -8984,7 +9035,40 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           }
           case AIR_LANE_MUL:
             if (v->imm == 2) x64_ymm_op(s,dst,lhs,rhs,1,0xd5);
-            else x64_ymm_op38(s,dst,lhs,rhs,1,0x40); /* vpmulld */
+            else if (v->imm == 4) x64_ymm_op38(s,dst,lhs,rhs,1,0x40); /* vpmulld */
+            else {
+              /* 4x64-bit lane multiply via vpmuludq: lo*lo + ((hi*lo + lo*hi) << 32). */
+              unsigned t0 = x64_xmm_tmp0, t1 = x64_xmm_tmp1;
+              int lreg = -1, lspill = -1, rreg = -1, rspill = -1;
+              x64_selected_home(s, a, L, v->a, 0, &lreg, &lspill);
+              x64_selected_home(s, a, L, v->b, 0, &rreg, &rspill);
+              if (lreg >= 0 && rreg >= 0) {
+                x64_ymm_op_imm(s, 2, t0, (unsigned)lreg, 1, 0x73, 32);
+                x64_ymm_op(s, t0, t0, (unsigned)rreg, 1, 0xf4);
+                x64_ymm_op_imm(s, 2, t1, (unsigned)rreg, 1, 0x73, 32);
+                x64_ymm_op(s, t1, t1, (unsigned)lreg, 1, 0xf4);
+                x64_ymm_op(s, t0, t0, t1, 1, 0xd4);
+                x64_ymm_op_imm(s, 6, t0, t0, 1, 0x73, 32);
+                x64_ymm_op(s, t1, (unsigned)lreg, (unsigned)rreg, 1, 0xf4);
+                x64_ymm_op(s, dst, t1, t0, 1, 0xd4);
+              } else {
+                unsigned mem_id = (lreg < 0) ? v->a : v->b;
+                unsigned oth_id = (lreg < 0) ? v->b : v->a;
+                int mem_sp = (lreg < 0) ? lspill : rspill;
+                int32_t mdisp = x64_spill_disp(L, mem_sp);
+                unsigned mv = x64_read_xmm(s, f, a, L, mem_id, t0);
+                unsigned ov = x64_read_xmm(s, f, a, L, oth_id, t1);
+                x64_ymm_op_imm(s, 2, t0, mv, 1, 0x73, 32);
+                x64_ymm_op(s, t0, t0, ov, 1, 0xf4);
+                x64_ymm_op_imm(s, 2, t1, ov, 1, 0x73, 32);
+                x64_vex256(s, t1, t1, 5, 1); x64_put(s, 0xf4, 1); x64_mem_disp(s, t1, 5, mdisp);
+                x64_ymm_op(s, t0, t0, t1, 1, 0xd4);
+                x64_ymm_op_imm(s, 6, t0, t0, 1, 0x73, 32);
+                ov = x64_read_xmm(s, f, a, L, oth_id, t1);
+                x64_vex256(s, t1, ov, 5, 1); x64_put(s, 0xf4, 1); x64_mem_disp(s, t1, 5, mdisp);
+                x64_ymm_op(s, dst, t1, t0, 1, 0xd4);
+              }
+            }
             break;
           case AIR_LANE_AND:  x64_ymm_op(s,dst,lhs,rhs,1,0xdb); break;
           case AIR_LANE_ANDN: x64_ymm_op(s,dst,lhs,rhs,1,0xdf); break;
@@ -9011,9 +9095,101 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         }
         /* 2-address SSE2/VEX.128 register-SSA lane op: preserve rhs if dst aliases it. */
         unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
+        if (v->aux == AIR_LANE_MUL &&
+            (v->imm == 8u || (v->imm == 4u && !s->use_vex_sse &&
+                              !(f->target_features & AIR_FEATURE_SSE4_1)))) {
+          unsigned t0 = x64_xmm_tmp0, t1 = x64_xmm_tmp1;
+          int lreg = -1, lspill = -1, rreg = -1, rspill = -1;
+          x64_selected_home(s, a, L, v->a, 0, &lreg, &lspill);
+          x64_selected_home(s, a, L, v->b, 0, &rreg, &rspill);
+          if (v->imm == 4u) {
+            /* SSE2 4x32-bit lane multiply via two pmuludq + unpack. */
+            if (lreg >= 0 && rreg >= 0) {
+              x64_movapd(s, t0, (unsigned)lreg);
+              x64_pshift_imm(s, 0x73, 2, t0, 32);
+              x64_movapd(s, t1, (unsigned)rreg);
+              x64_pshift_imm(s, 0x73, 2, t1, 32);
+              x64_pd_op(s, 0xf4, t1, t0);
+              x64_pd_op_imm(s, 0x70, t1, t1, 0x08);
+              x64_movapd(s, t0, (unsigned)lreg);
+              x64_pd_op(s, 0xf4, t0, (unsigned)rreg);
+              x64_pd_op_imm(s, 0x70, t0, t0, 0x08);
+              x64_pd_op(s, 0x62, t0, t1);
+              x64_movapd(s, dst, t0);
+            } else {
+              unsigned mem_id = (lreg < 0) ? v->a : v->b;
+              unsigned oth_id = (lreg < 0) ? v->b : v->a;
+              int mem_sp = (lreg < 0) ? lspill : rspill;
+              int32_t mdisp = x64_spill_disp(L, mem_sp);
+              unsigned mv = x64_read_xmm(s, f, a, L, mem_id, t0);
+              unsigned ov = x64_read_xmm(s, f, a, L, oth_id, t1);
+              x64_movapd(s, t0, mv);
+              x64_pshift_imm(s, 0x73, 2, t0, 32);
+              x64_movapd(s, t1, ov);
+              x64_pshift_imm(s, 0x73, 2, t1, 32);
+              x64_pd_op(s, 0xf4, t1, t0);
+              x64_pd_op_imm(s, 0x70, t1, t1, 0x08);
+              ov = x64_read_xmm(s, f, a, L, oth_id, t0);
+              x64_movapd(s, t0, ov);
+              x64_pd_op_mem(s, 0xf4, t0, 5, mdisp);
+              x64_pd_op_imm(s, 0x70, t0, t0, 0x08);
+              x64_pd_op(s, 0x62, t0, t1);
+              x64_movapd(s, dst, t0);
+            }
+          } else {
+            /* SSE2/VEX.128 2x64-bit lane multiply via 3x pmuludq. */
+            if (lreg >= 0 && rreg >= 0) {
+              x64_movapd(s, t0, (unsigned)lreg);
+              x64_pshift_imm(s, 0x73, 2, t0, 32);
+              x64_pd_op(s, 0xf4, t0, (unsigned)rreg);
+              x64_movapd(s, t1, (unsigned)rreg);
+              x64_pshift_imm(s, 0x73, 2, t1, 32);
+              x64_pd_op(s, 0xf4, t1, (unsigned)lreg);
+              x64_pd_op(s, 0xd4, t0, t1);
+              x64_pshift_imm(s, 0x73, 6, t0, 32);
+              x64_movapd(s, t1, (unsigned)lreg);
+              x64_pd_op(s, 0xf4, t1, (unsigned)rreg);
+              x64_pd_op(s, 0xd4, t1, t0);
+              x64_movapd(s, dst, t1);
+            } else {
+              unsigned mem_id = (lreg < 0) ? v->a : v->b;
+              unsigned oth_id = (lreg < 0) ? v->b : v->a;
+              int mem_sp = (lreg < 0) ? lspill : rspill;
+              int32_t mdisp = x64_spill_disp(L, mem_sp);
+              unsigned mv = x64_read_xmm(s, f, a, L, mem_id, t0);
+              unsigned ov = x64_read_xmm(s, f, a, L, oth_id, t1);
+              x64_movapd(s, t0, mv);
+              x64_pshift_imm(s, 0x73, 2, t0, 32);
+              x64_pd_op(s, 0xf4, t0, ov);
+              x64_movapd(s, t1, ov);
+              x64_pshift_imm(s, 0x73, 2, t1, 32);
+              if (s->use_vex_sse) {
+                x64_vex128_sib_w(s, t1, t1, 5, 0, 1, 1, 0); x64_put(s, 0xf4, 1); x64_mem_disp(s, t1, 5, mdisp);
+              } else {
+                x64_pd_op_mem(s, 0xf4, t1, 5, mdisp);
+              }
+              x64_pd_op(s, 0xd4, t0, t1);
+              x64_pshift_imm(s, 0x73, 6, t0, 32);
+              ov = x64_read_xmm(s, f, a, L, oth_id, t1);
+              x64_movapd(s, t1, ov);
+              if (s->use_vex_sse) {
+                x64_vex128_sib_w(s, t1, t1, 5, 0, 1, 1, 0); x64_put(s, 0xf4, 1); x64_mem_disp(s, t1, 5, mdisp);
+              } else {
+                x64_pd_op_mem(s, 0xf4, t1, 5, mdisp);
+              }
+              x64_pd_op(s, 0xd4, t1, t0);
+              x64_movapd(s, dst, t1);
+            }
+          }
+          x64_store_result_vec(s, a, L, i, 16u, dst);
+          break;
+        }
+        int is_unary16 = (v->aux == AIR_LANE_FSQRT || v->aux == AIR_LANE_I32_TO_F32 ||
+                          v->aux == AIR_LANE_SHL || v->aux == AIR_LANE_SHR ||
+                          v->aux == AIR_LANE_ROTL);
         unsigned lhs=x64_read_xmm(s,f,a,L,v->a,dst);
-        unsigned rhs=x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp1);
-        if (dst == rhs && dst != lhs) {
+        unsigned rhs=is_unary16 ? lhs : x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp1);
+        if (!is_unary16 && dst == rhs && dst != lhs) {
           x64_movapd(s, x64_xmm_tmp1, rhs);
           rhs = x64_xmm_tmp1;
         }
@@ -9047,6 +9223,44 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           if (v->imm == 4) x64_ps_op(s, 0x51, dst, dst);
           else x64_pd_op(s, 0x51, dst, dst);
           break;
+        case AIR_LANE_I32_TO_F32:
+          x64_ps_op(s, 0x5b, dst, dst);
+          break;
+        case AIR_LANE_SHL:
+        case AIR_LANE_SHR: {
+          unsigned eb = (unsigned)(v->imm & 0xffu);
+          unsigned cnt = (unsigned)((v->imm >> 8) & 0xffu);
+          unsigned sop = eb == 2u ? 0x71u : (eb == 4u ? 0x72u : 0x73u);
+          x64_pshift_imm(s, sop, (v->aux == AIR_LANE_SHL) ? 6u : 2u, dst, cnt);
+          break;
+        }
+        case AIR_LANE_ROTL: {
+          unsigned eb = (unsigned)(v->imm & 0xffu);
+          unsigned cnt = (unsigned)((v->imm >> 8) & 0xffu);
+          unsigned sop = (eb == 4u) ? 0x72u : 0x73u;
+          x64_movapd(s, x64_xmm_tmp1, dst);
+          x64_pshift_imm(s, sop, 6u, dst, cnt);
+          x64_pshift_imm(s, sop, 2u, x64_xmm_tmp1, eb * 8u - cnt);
+          x64_pd_op(s, 0xeb, dst, x64_xmm_tmp1);
+          break;
+        }
+        case AIR_LANE_MUL:
+          if (v->imm == 2) x64_pd_op(s, 0xd5, dst, rhs);
+          else if (s->use_vex_sse) {
+            x64_vex128_sib_w(s, dst, dst, rhs, 0, 1, 2, 0);
+            x64_put(s, 0x40, 1);
+            x64_put(s, x64_modrm(dst, rhs), 1);
+          } else {
+            x64_pd_op38(s, 0x40, dst, rhs);
+          }
+          break;
+        case AIR_LANE_SHUFFLE: {
+          unsigned eb = (unsigned)(v->imm & 0xffu);
+          unsigned imm8 = (unsigned)((v->imm >> 8) & 0xffu);
+          if (eb == 4u) x64_ps_op_imm(s, 0xc6, dst, rhs, imm8);
+          else x64_pd_op_imm(s, 0xc6, dst, rhs, imm8);
+          break;
+        }
         case AIR_LANE_ADD: {
           static const uint8_t code[4]={0xfc,0xfd,0xfe,0xd4};
           x64_pd_op(s, code[__builtin_ctz((unsigned)v->imm)], dst, rhs);
@@ -9122,8 +9336,13 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         } else {
           unsigned src=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
           x64_movq_i2f(s,dst,src,f->use_avx);
-          if (v->imm == 8) x64_pd_op(s, 0x6c, dst, dst); /* punpcklqdq */
-          else x64_pd_op_imm(s, 0x70, dst, dst, 0x00);   /* pshufd 0 */
+          if (v->imm == 8) {
+            x64_pd_op(s, 0x6c, dst, dst); /* punpcklqdq */
+          } else {
+            if (v->imm == 1) x64_pd_op(s, 0x60, dst, dst); /* punpcklbw */
+            if (v->imm <= 2) x64_pd_op(s, 0x61, dst, dst); /* punpcklwd */
+            x64_pd_op_imm(s, 0x70, dst, dst, 0x00);        /* pshufd 0 */
+          }
         }
         x64_store_result_vec(s, a, L, i, 16u, dst);
         break;

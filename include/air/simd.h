@@ -95,7 +95,8 @@ static inline int air_lane_op_is_fp(unsigned lane) {
 
 static inline int air_lane_op_is_unary(unsigned lane) {
   return lane == AIR_LANE_FSQRT || lane == AIR_LANE_SCAN_ADD ||
-         lane == AIR_LANE_SPLAT_LAST;
+         lane == AIR_LANE_SPLAT_LAST || lane == AIR_LANE_I32_TO_F32 ||
+         lane == AIR_LANE_ROTL;
 }
 
 static inline int air_lane_op_commutes(unsigned lane) {
@@ -170,8 +171,25 @@ static inline int air_simd_lane_rr_valid(unsigned lane, unsigned vb, uint64_t im
   if (air_lane_op_is_fp(lane) || lane == AIR_LANE_UNPACKLO ||
       lane == AIR_LANE_UNPACKHI)
     return imm == 4u || imm == 8u;
-  if (lane == AIR_LANE_SHUFFLE || lane == AIR_LANE_FCMP ||
-      lane == AIR_LANE_PERMUTE2F128) {
+  if (lane == AIR_LANE_I32_TO_F32)
+    return imm == 4u && (vb == 16u || vb == 32u || vb == 64u);
+  if (lane == AIR_LANE_ROTL) {
+    unsigned eb = (unsigned)(imm & 0xffu);
+    unsigned cnt = (unsigned)((imm >> 8) & 0xffu);
+    return (vb == 16u || vb == 32u) && (eb == 4u || eb == 8u) &&
+           cnt >= 1u && cnt < eb * 8u && (imm >> 16) == 0u;
+  }
+  if (lane == AIR_LANE_SHL || lane == AIR_LANE_SHR) {
+    unsigned eb = (unsigned)(imm & 0xffu);
+    unsigned cnt = (unsigned)((imm >> 8) & 0xffu);
+    return (vb == 16u || vb == 32u) && (eb == 2u || eb == 4u || eb == 8u) &&
+           cnt < eb * 8u && (imm >> 16) == 0u;
+  }
+  if (lane == AIR_LANE_SHUFFLE) {
+    unsigned eb = (unsigned)(imm & 0xffu);
+    return (vb == 16u || vb == 32u) && (eb == 4u || eb == 8u) && (imm >> 16) == 0u;
+  }
+  if (lane == AIR_LANE_FCMP || lane == AIR_LANE_PERMUTE2F128) {
     unsigned eb = (unsigned)(imm & 0xffu);
     if (lane == AIR_LANE_FCMP && (imm >> 8) > 31u) return 0;
     return vb == 32u && (eb == 4u || eb == 8u) && (imm >> 16) == 0u;
@@ -179,8 +197,8 @@ static inline int air_simd_lane_rr_valid(unsigned lane, unsigned vb, uint64_t im
   if (lane == AIR_LANE_SCAN_ADD || lane == AIR_LANE_SPLAT_LAST)
     return vb == 32u && (imm == 4u || imm == 8u);
   if (lane == AIR_LANE_MUL) {
-    if (vb == 16u) return imm == 1u || imm == 2u || imm == 4u;
-    if (vb == 32u) return imm == 2u || imm == 4u;
+    if (vb == 16u) return imm == 1u || imm == 2u || imm == 4u || imm == 8u;
+    if (vb == 32u) return imm == 2u || imm == 4u || imm == 8u;
     if (vb == 64u) return imm == 4u;
     return 0;
   }
@@ -396,6 +414,6 @@ static inline int air_simd_prefer_reg_ssa(const AirTargetSimdCaps *caps,
                                           unsigned max_nb) {
   (void)max_nb;
   if (!caps || !caps->reg_ssa || !f) return 0;
-  if (!caps->has_cmp_mask) return 0; /* x64 RR path; AArch64 uses NEON mem/svec */
+  if (!caps->has_cmp_mask && !caps->has_neon_mask) return 0;
   return 1;
 }

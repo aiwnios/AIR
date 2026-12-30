@@ -240,7 +240,8 @@ static int widened_on(const Fx *x, AirTarget t, AirFunction *w) {
   unsigned vec=0;
   for (unsigned i=0;i<w->nv;i++)
     vec += w->v[i].op==AIR_V128_BIN_MEM || w->v[i].op==AIR_V128_LANE_MEM ||
-           w->v[i].op==AIR_V256_LANE_MEM || w->v[i].op==AIR_X64_V128_CMP ||
+           w->v[i].op==AIR_V256_LANE_MEM || w->v[i].op==AIR_V128_LANE_RR ||
+           w->v[i].op==AIR_V128_STORE || w->v[i].op==AIR_X64_V128_CMP ||
            w->v[i].op==AIR_X64_V128_MOVEMASK || w->v[i].op==AIR_X64_V256_CMP ||
            w->v[i].op==AIR_X64_V256_MOVEMASK;
   assert(vec && air_valid(w) && w->vars==x->f.vars);
@@ -255,7 +256,10 @@ static int wide_compiles(Fx *x, unsigned features) {
   AirFunction w={0};
   if (!air_vectorize_counted_loop_features(&x->f,&w,AIR_TARGET_X64_SYSV,features)) return 0;
   unsigned v256=0;
-  for (unsigned i=0;i<w.nv;i++) v256 += w.v[i].op==AIR_V256_LANE_MEM;
+  for (unsigned i=0;i<w.nv;i++)
+    v256 += w.v[i].op==AIR_V256_LANE_MEM ||
+            ((w.v[i].op==AIR_V128_LOAD || w.v[i].op==AIR_V128_STORE ||
+              w.v[i].op==AIR_V128_LANE_RR) && air_val_vec_bytes(&w.v[i])==32u);
   assert(air_valid(&w));
   free(w.v); free(w.block);
   AirMachineCode code={0};
@@ -272,7 +276,8 @@ static unsigned count_vec_ops(const AirFunction *w) {
   unsigned n = 0;
   for (unsigned i = 0; i < w->nv; ++i)
     n += w->v[i].op == AIR_V128_BIN_MEM || w->v[i].op == AIR_V128_LANE_MEM ||
-         w->v[i].op == AIR_V256_LANE_MEM || w->v[i].op == AIR_X64_V128_CMP ||
+         w->v[i].op == AIR_V256_LANE_MEM || w->v[i].op == AIR_V128_LANE_RR ||
+         w->v[i].op == AIR_V128_STORE || w->v[i].op == AIR_X64_V128_CMP ||
          w->v[i].op == AIR_X64_V128_MOVEMASK || w->v[i].op == AIR_X64_V256_CMP ||
          w->v[i].op == AIR_X64_V256_MOVEMASK;
   return n;
@@ -846,7 +851,8 @@ static void test_vplan_lite(unsigned real) {
   assert(air_vectorize_counted_loop_features(&x.f, &w, AIR_TARGET_X64_SYSV, AIR_CPU_SSE2));
   {
     unsigned vops = 0;
-    for (unsigned i = 0; i < w.nv; ++i) vops += w.v[i].op == AIR_V128_LANE_MEM;
+    for (unsigned i = 0; i < w.nv; ++i)
+      vops += w.v[i].op == AIR_V128_LANE_MEM || w.v[i].op == AIR_V128_LANE_RR;
     assert(vops >= 1 && vops <= 2); /* UF=1 or UF=2, not 4 */
   }
   free(w.v); free(w.block); w = (AirFunction){0};
@@ -858,8 +864,9 @@ static void test_vplan_lite(unsigned real) {
     AirFunction wt = {0};
     assert(air_vectorize_counted_loop_policy(&x.f, &wt, AIR_TARGET_X64_SYSV, AIR_CPU_SSE2, &tight));
     unsigned vops = 0;
-    for (unsigned i = 0; i < wt.nv; ++i) vops += wt.v[i].op == AIR_V128_BIN_MEM;
-    assert(vops >= 1 && vops <= 4); /* budget allowed only 1 loop (and stepped UF down if needed) */
+    for (unsigned i = 0; i < wt.nv; ++i)
+      vops += wt.v[i].op == AIR_V128_BIN_MEM || wt.v[i].op == AIR_V128_STORE;
+    assert(vops >= 1 && vops <= 5); /* budget allowed only 1 loop (and stepped UF down if needed) */
     free(wt.v); free(wt.block);
   }
 
@@ -1259,13 +1266,9 @@ static void test_invariant_frame_fill(unsigned real) {
     unsigned copies=0, full_bcast=0;
     for (unsigned k=0;k<w.nv;++k) {
       const AirValue *v=&w.v[k];
-      if (zmm) {
-        copies+=v->op==AIR_V128_LOAD && air_val_vec_bytes(v)==64;
-        full_bcast+=v->op==AIR_V128_SPLAT_RR && air_val_vec_bytes(v)==64;
-      } else {
-        copies+=v->op==AIR_V256_LANE_MEM && v->aux==AIR_LANE_OR;
-        full_bcast+=v->op==AIR_V256_LANE_MEM && v->aux==AIR_LANE_SPLAT;
-      }
+      unsigned want_vb = zmm ? 64u : 32u;
+      copies += v->op==AIR_V128_LOAD && air_val_vec_bytes(v)==want_vb;
+      full_bcast += v->op==AIR_V128_SPLAT_RR && air_val_vec_bytes(v)==want_vb;
     }
     assert(copies);
     w.loop_vectorize=0;
@@ -1323,8 +1326,8 @@ int main(void) {
     assert(air_vectorize_counted_loop_policy(&x.f,&w1,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2,&one));
     assert(air_vectorize_counted_loop_policy(&x.f,&w2,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2,&many));
     unsigned c1=0,c2=0;
-    for(unsigned i=0;i<w1.nv;i++) c1 += w1.v[i].op==AIR_V128_BIN_MEM;
-    for(unsigned i=0;i<w2.nv;i++) c2 += w2.v[i].op==AIR_V128_BIN_MEM;
+    for(unsigned i=0;i<w1.nv;i++) c1 += w1.v[i].op==AIR_V128_BIN_MEM || w1.v[i].op==AIR_V128_LOAD;
+    for(unsigned i=0;i<w2.nv;i++) c2 += w2.v[i].op==AIR_V128_BIN_MEM || w2.v[i].op==AIR_V128_LOAD;
     assert(c1 == 4 && c2 == 8); /* one unrolled fill per loop */
     free(w1.v); free(w1.block); free(w2.v); free(w2.block);
   }
@@ -1626,18 +1629,18 @@ int main(void) {
     build_fill(&x,4,0,0x5a);
     x.f.march_explicit=1; x.f.target_features=0;
     assert(air_vectorize_counted_loop(&x.f,&wg,AIR_TARGET_X64_SYSV));
-    unsigned g=0; for(unsigned i=0;i<wg.nv;i++) g+=wg.v[i].op==AIR_V256_LANE_MEM;
+    unsigned g=0; for(unsigned i=0;i<wg.nv;i++) g+=wg.v[i].op==AIR_V256_LANE_MEM || (wg.v[i].op==AIR_V128_STORE && air_val_vec_bytes(&wg.v[i])==32u);
     assert(g==0);
     /* AVX2 target bits alone do not authorize AVX encodings. */
     x.f.target_features=AIR_FEATURE_AVX2|AIR_FEATURE_SSE4_1;
     assert(!x.f.use_avx);
     AirFunction veto={0};
     assert(air_vectorize_counted_loop(&x.f,&veto,AIR_TARGET_X64_SYSV));
-    for(unsigned i=0;i<veto.nv;i++) assert(veto.v[i].op!=AIR_V256_LANE_MEM);
+    for(unsigned i=0;i<veto.nv;i++) assert(veto.v[i].op!=AIR_V256_LANE_MEM && !(veto.v[i].op==AIR_V128_STORE && air_val_vec_bytes(&veto.v[i])==32u));
     air_vectorize_dispose(&x.f,&veto);
     test_x64_features(&x,AIR_FEATURE_AVX2|AIR_FEATURE_SSE4_1);
     assert(air_vectorize_counted_loop(&x.f,&wn,AIR_TARGET_X64_SYSV));
-    unsigned q=0; for(unsigned i=0;i<wn.nv;i++) q+=wn.v[i].op==AIR_V256_LANE_MEM;
+    unsigned q=0; for(unsigned i=0;i<wn.nv;i++) q+=wn.v[i].op==AIR_V256_LANE_MEM || (wn.v[i].op==AIR_V128_STORE && air_val_vec_bytes(&wn.v[i])==32u);
     assert(q>0);
     free(wg.v); free(wg.block); free(wn.v); free(wn.block);
   }

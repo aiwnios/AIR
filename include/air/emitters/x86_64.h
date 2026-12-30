@@ -860,7 +860,7 @@ static inline void x64_ucomis(X64Stream *s, unsigned a, unsigned b, int single) 
 static inline void x64_ps_op(X64Stream *s, unsigned op, unsigned dst, unsigned src) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
   if (s->use_vex_sse) {
-    unsigned nds = (op == 0x51 || op == 0x2e || op == 0x2f || op == 0x28 || op == 0x5a) ? 0u : dst;
+    unsigned nds = (op == 0x51 || op == 0x5b || op == 0x2e || op == 0x2f || op == 0x28 || op == 0x5a) ? 0u : dst;
     x64_vex128_sib_w(s, dst, nds, src, 0, 0, 1, 0);
     x64_put(s, op, 1);
   } else {
@@ -1372,6 +1372,21 @@ static inline void x64_psrad_imm(X64Stream *s, unsigned xmm, unsigned imm) {
   x64_put(s, 0x0f, 1);
   x64_put(s, 0x72, 1);
   x64_put(s, (uint8_t)(0xc0u | (4u << 3) | (xmm & 7u)), 1);
+  x64_put(s, (uint8_t)imm, 1);
+}
+
+/* Legacy SSE / VEX.128 packed-single op with imm8 (e.g. shufps 0xC6). */
+static inline void x64_ps_op_imm(X64Stream *s, unsigned opcode, unsigned dst,
+                                 unsigned src, unsigned imm) {
+  if (s->use_vex_sse) {
+    x64_vex128_sib_w(s, dst, dst, src, 0, 0, 1, 0);
+    x64_put(s, (uint8_t)opcode, 1);
+  } else {
+    x64_put_rex_opt(s, 0, dst, 0, src);
+    x64_put(s, 0x0f, 1);
+    x64_put(s, (uint8_t)opcode, 1);
+  }
+  x64_put(s, (uint8_t)(0xc0u | ((dst & 7u) << 3) | (src & 7u)), 1);
   x64_put(s, (uint8_t)imm, 1);
 }
 

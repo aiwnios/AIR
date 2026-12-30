@@ -159,7 +159,8 @@ typedef enum {
   AIR_VPR_REDUCE,
   AIR_VPR_MASK,
   AIR_VPR_SEARCH,
-  AIR_VPR_SPLAT_LOAD
+  AIR_VPR_SPLAT_LOAD,
+  AIR_VPR_I2F
 } AirVpRecipeKind;
 
 typedef struct {
@@ -285,6 +286,7 @@ typedef struct {
   unsigned step;         /* vf * uf */
   unsigned min_trip;     /* Runtime guard minimum trip count */
   int is_x64;            /* x86-64 target (allows AIR_X64_V128/V256 ops) */
+  int is_a64;            /* AArch64 NEON target (register-SSA AIR_SVEC 16B) */
   int hreduce;           /* Horizontal vector fold supported */
   int sse2_const_mul;    /* SSE2-only planning: expand inexpensive constants. */
   int sse41;             /* SSE4.1 available */
@@ -1096,6 +1098,7 @@ static int air_vp_block_ops_ok(const AirFunction *f, unsigned k,
     case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SUB:
     case AIR_NEG: case AIR_BNOT:
     case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV: case AIR_FNEG:
+    case AIR_I2F: case AIR_U2F: case AIR_FCONVERT:
     case AIR_COPY: case AIR_ICMP: case AIR_SELECT: case AIR_ZERO:
     case AIR_ZEXT: case AIR_SEXT:
       break;
@@ -1916,7 +1919,8 @@ static unsigned air_vp_infer_width(const AirVpLowerCtx *ctx, unsigned id,
     return w;
   }
   if (v->op == AIR_FADD || v->op == AIR_FSUB || v->op == AIR_FMUL ||
-      v->op == AIR_FDIV || v->op == AIR_FNEG)
+      v->op == AIR_FDIV || v->op == AIR_FNEG ||
+      v->op == AIR_I2F || v->op == AIR_U2F || v->op == AIR_FCONVERT)
     return v->type == AIR_F32 ? 4u : v->type == AIR_F64 ? 8u : 0u;
   if (v->op == AIR_COPY)
     return air_vp_infer_width(ctx, v->a, is_signed_out, depth + 1);
@@ -2759,6 +2763,75 @@ static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
     return 1;
   }
 
+  /* Integer-to-F32 widening conversion (e.g. stb u8/i8/u16/i16/i32 -> f32). */
+  if ((v->op == AIR_I2F || v->op == AIR_U2F || v->op == AIR_FCONVERT) &&
+      v->type == AIR_F32 && target_w == 4u) {
+    unsigned cvt_id = id;
+    int via_f64 = 0;
+    if (v->op == AIR_FCONVERT) {
+      if (v->a < ctx->blk_start || v->a >= f->nv) return 0;
+      const AirValue *iv = &f->v[v->a];
+      if ((iv->op != AIR_I2F && iv->op != AIR_U2F) || iv->type != AIR_F64)
+        return 0;
+      cvt_id = v->a;
+      via_f64 = 1;
+    }
+    const AirValue *cv = &f->v[cvt_id];
+    unsigned src_id = cv->a;
+    int explicit_sext = 0, explicit_zext = 0;
+    for (unsigned step = 0; step < 6u && src_id >= ctx->blk_start && src_id < f->nv; ++step) {
+      const AirValue *sv = &f->v[src_id];
+      if (sv->op == AIR_COPY) { src_id = sv->a; continue; }
+      if (sv->op == AIR_SEXT && (sv->aux == 1 || sv->aux == 2 || sv->aux == 4)) {
+        explicit_sext = 1; explicit_zext = 0; src_id = sv->a; continue;
+      }
+      if (sv->op == AIR_ZEXT && (sv->aux == 1 || sv->aux == 2 || sv->aux == 4)) {
+        explicit_zext = 1; explicit_sext = 0; src_id = sv->a; continue;
+      }
+      break;
+    }
+    if (src_id >= ctx->blk_start && src_id < f->nv && f->v[src_id].op == AIR_LOAD) {
+      const AirValue *ld = &f->v[src_id];
+      unsigned lw = (unsigned)ld->aux & 15u;
+      int ls = ((unsigned)ld->aux & 16u) != 0;
+      int is_flt = ((unsigned)ld->aux & 32u) != 0;
+      int is_s = explicit_sext ? 1 : (explicit_zext ? 0 : ls);
+      int exact = !is_flt &&
+                  ((lw == 1u || lw == 2u) ||
+                   (lw == 4u && !via_f64 && cv->op == AIR_I2F && is_s));
+      if (exact) {
+        unsigned base, se = 0, le = 0;
+        unsigned want_se = ctx->stride_elems > 1 ? ctx->stride_elems : 1u;
+        if (air_vp_affine_addr(ctx, ld->a, p->index, lw, &base, &se, &le, 0) &&
+            se == want_se && le == 0) {
+          if (ctx->in_cond_arm && !air_vp_base_is_uncond(ctx, base)) return 0;
+          unsigned ai = air_vp_add_access(p, f, ctx->facts, ctx->have_aa, base,
+                                          lw, is_s, 0, 0, src_id);
+          if (ai == UINT_MAX) return 0;
+          AirVpOpnd dst = pref_dst;
+          if (dst.kind == AIR_VPO_NONE) {
+            unsigned t = air_vp_alloc_temp(p);
+            if (t == UINT_MAX) return 0;
+            dst = (AirVpOpnd){AIR_VPO_TEMP, t};
+          }
+          if (!air_vp_emit_recipe(p, (AirVpRecipe){
+                .kind = AIR_VPR_I2F, .dst = dst, .lhs = {AIR_VPO_MEM, ai},
+                .width = 4u, .src_width = lw, .is_signed = is_s,
+                .lane = AIR_LANE_I32_TO_F32}))
+            return 0;
+          if (id >= ctx->blk_start && id - ctx->blk_start < AIR_CV_MAX_BODY &&
+              dst.kind == AIR_VPO_TEMP) {
+            ctx->val_opnd[id - ctx->blk_start] = dst;
+            ctx->val_width[id - ctx->blk_start] = target_w;
+          }
+          *out = dst;
+          return 1;
+        }
+      }
+    }
+    return 0;
+  }
+
   /* Binary floating-point arithmetic (IEEE-754 packed f32 / f64). */
   if (v->op == AIR_FADD || v->op == AIR_FSUB ||
       v->op == AIR_FMUL || v->op == AIR_FDIV) {
@@ -2981,6 +3054,7 @@ static unsigned air_vp_estimate_scalar_cost(const AirFunction *f,
         blk_cost += tm->sc_shift; break;
       case AIR_MUL: blk_cost += tm->sc_mul; break;
       case AIR_FADD: case AIR_FSUB: case AIR_FMUL: blk_cost += 4; break;
+      case AIR_I2F: case AIR_U2F: case AIR_FCONVERT: blk_cost += 4; break;
       case AIR_FDIV: blk_cost += 12; break;
       case AIR_FNEG: blk_cost += 2; break;
       case AIR_ICMP: case AIR_ZERO: blk_cost += tm->sc_cmp; break;
@@ -3020,6 +3094,8 @@ static int air_vp_mem_coverage_ok(const AirVpPlan *p) {
         if (r->width != mw || r->src_width != aw || aw >= mw) return 0;
       } else if (r->kind == AIR_VPR_WIDEN && k == 1) {
         if (r->width != mw || r->src_width > aw) return 0;
+      } else if (r->kind == AIR_VPR_I2F && k == 1) {
+        if (r->width != mw || r->src_width != aw || aw > mw) return 0;
       } else if (r->kind == AIR_VPR_NARROW && k == 0) {
         if (r->src_width != mw) return 0;
       } else if (r->kind == AIR_VPR_NARROW && k == 1) {
@@ -4235,6 +4311,8 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
      * AVX2-only byte/16-bit/widen/narrow/cmp-mask forms stay on 32B/16B. */
     if (r->kind == AIR_VPR_FILL || r->kind == AIR_VPR_COPY)
       return 1;
+    if (r->kind == AIR_VPR_I2F)
+      return r->width == 4 && r->src_width == 4 && r->is_signed;
     if (r->kind == AIR_VPR_BIN) {
       if (r->width != 4 && r->width != 8) return 0;
       if (r->lane < 0) return 1;
@@ -4282,6 +4360,10 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
     if (r->src_width >= r->width) return 0;
     if ((vec_bytes / r->width) * r->src_width < 4) return 0;
     return 1;
+  case AIR_VPR_I2F:
+    return (tm->is_x64 || tm->has_neon_mask) && r->width == 4u &&
+           (r->src_width == 1u || r->src_width == 2u ||
+            (r->src_width == 4u && r->is_signed));
   case AIR_VPR_NARROW:
     if (!tm->has_lane_ops || tm->target == AIR_TARGET_RV64 || tm->target == AIR_TARGET_S390X) return 0;
     if (r->src_width <= r->width) return 0;
@@ -4341,6 +4423,8 @@ static unsigned air_vp_recipe_cost(const AirVpTargetModel *tm,
     return tm->vec_fill;
   case AIR_VPR_WIDEN:
     return wide ? (tm->vec_widen > 2 ? tm->vec_widen - 2 : tm->vec_widen) : tm->vec_widen;
+  case AIR_VPR_I2F:
+    return (r->src_width < 4u ? tm->vec_widen : 0u) + tm->vec_lane;
   case AIR_VPR_NARROW:
     return wide ? tm->vec_narrow + 4 : tm->vec_narrow;
   case AIR_VPR_CMP:
@@ -4566,6 +4650,7 @@ static int air_vp_select_vf_uf(AirVpPlan *p, const AirVpTargetModel *tm,
   p->scalar_cost = best_sc;
   p->vec_cost = best_vc;
   p->is_x64 = tm->is_x64;
+  p->is_a64 = tm->target == AIR_TARGET_AARCH64;
   p->hreduce = tm->has_hreduce;
   p->sse41 = tm->has_sse41;
   p->max_new_values = max_val_cap;
@@ -4918,6 +5003,8 @@ static int air_vp_lane_rr_ok(int lane, unsigned width) {
       lane == AIR_LANE_AND || lane == AIR_LANE_OR ||
       lane == AIR_LANE_XOR || lane == AIR_LANE_ANDN)
     return width == 1 || width == 2 || width == 4 || width == 8;
+  if (lane == AIR_LANE_MUL)
+    return width == 2 || width == 4;
   return 0;
 }
 
@@ -4947,6 +5034,8 @@ static int air_vp_resident_ok(const AirVpPlan *p) {
         return 0;
     } else if (r->kind == AIR_VPR_FILL) {
       if (r->lhs.kind != AIR_VPO_BCAST || r->dst.kind != AIR_VPO_MEM) return 0;
+    } else if (r->kind == AIR_VPR_I2F) {
+      if (r->lhs.kind != AIR_VPO_MEM) return 0;
     } else if (r->kind != AIR_VPR_BIN ||
                (r->lane >= 0 && !air_vp_lane_rr_ok(r->lane, r->width) &&
                 !(p->vector_bytes == 64 && r->lane == AIR_LANE_MUL && r->width == 4)))
@@ -4974,9 +5063,10 @@ static int air_vp_emit_init(AirFunction *w, const AirFunction *f,
   for (unsigned i = 0; i < p->nbcasts; ++i) {
     const AirVpBcast *bc = &p->bcasts[i];
     int64_t base_off = p->scratch + bc->scratch_off;
-    /* This memory-based splat writes at most 32 bytes. A ZMM plan must
-     * initialize all 64 bytes via the full-width path below. */
-    if (!resident && p->vector_bytes != 64u && p->hreduce && !bc->is_shift_count &&
+    /* This memory-based splat writes at most 32 bytes. On x64/AArch64 use the
+     * register-SSA AIR_V128_SPLAT_RR path below instead of legacy *_LANE_MEM. */
+    if (!resident && !p->is_x64 && !p->is_a64 && p->vector_bytes != 64u &&
+        p->hreduce && !bc->is_shift_count &&
         !bc->clamp_max && bc->val_id != UINT_MAX &&
         !bc->xor_signbit && f->v[bc->val_id].op == AIR_LOAD &&
         ((unsigned)f->v[bc->val_id].aux & 15u) == bc->width) {
@@ -5042,13 +5132,13 @@ static int air_vp_emit_init(AirFunction *w, const AirFunction *f,
       uint64_t rep = 0;
       for (unsigned k = 0; k < 8; k += bc->width) rep |= lane_v << (k * 8);
       unsigned rv = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = rep});
-      if (p->vector_bytes == 64u) {
+      if ((p->is_x64 && !f->x64_no_sse) || p->is_a64) {
         unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
             .imm = (uint64_t)base_off});
         unsigned sv = air_vec_emit(w, (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_SVEC,
-            .vec_bytes = 64, .a = rv, .imm = 8});
+            .vec_bytes = (uint8_t)p->vector_bytes, .a = rv, .imm = 8});
         air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
-            .vec_bytes = 64, .a = addr, .b = sv});
+            .vec_bytes = (uint8_t)p->vector_bytes, .a = addr, .b = sv});
       } else if (p->hreduce) {
         unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
             .imm = (uint64_t)base_off});
@@ -5065,16 +5155,18 @@ static int air_vp_emit_init(AirFunction *w, const AirFunction *f,
                                      .b = rv, .aux = 8});
         }
       }
-    } else if (p->is_x64 && !f->x64_no_sse && (p->vector_bytes == 16u || p->vector_bytes == 64u) &&
-               (bc->width == 8 || bc->width == 4) &&
+    } else if (((p->is_x64 && !f->x64_no_sse) || p->is_a64) &&
+               (bc->width == 8 || bc->width == 4 ||
+                (p->vector_bytes <= 32u && (bc->width == 2 || bc->width == 1))) &&
                ((bc->width == 8 && (w->v[val].type == AIR_F64 || air_int_width(w->v[val].type) == 64)) ||
-                (bc->width == 4 && (w->v[val].type == AIR_F32 || air_int_width(w->v[val].type) >= 32)))) {
+                (bc->width == 4 && (w->v[val].type == AIR_F32 || air_int_width(w->v[val].type) >= 32)) ||
+                (bc->width <= 2 && air_int_width(w->v[val].type) != 0))) {
       unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
           .imm = (uint64_t)base_off});
       unsigned sv = air_vec_emit(w, (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_SVEC,
-          .vec_bytes = p->vector_bytes, .a = val, .imm = bc->width});
+          .vec_bytes = (uint8_t)p->vector_bytes, .a = val, .imm = bc->width});
       air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
-          .vec_bytes = p->vector_bytes, .a = addr, .b = sv});
+          .vec_bytes = (uint8_t)p->vector_bytes, .a = addr, .b = sv});
     } else if (p->vector_bytes != 64u && p->hreduce && !bc->xor_signbit && f->v[bc->val_id].op == AIR_LOAD &&
                ((unsigned)f->v[bc->val_id].aux & 15u) == bc->width) {
       /* Direct memory-to-vector splat from the invariant frame/scalar address! */
@@ -5228,25 +5320,26 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
                                             .a = base, .b = idx_off[slot]});
   }
 
-  /* On x86-64 (128-bit XMM / 512-bit AVX-512F ZMM) and AArch64 (128-bit NEON
-   * Q-registers), keep pure AIR_VPR_BIN temp chains in SIMD registers
-   * (AIR_V128_LOAD -> LANE_RR -> STORE) instead of spilling intermediates to
-   * stack scratch slots. x64_global_allocate() supports AIR_SVEC 16B ops directly. */
+  /* On x86-64 (16B XMM / 32B YMM / 64B ZMM) and AArch64 (16B NEON Q),
+   * emit register-SSA AIR_SVEC ops (AIR_V128_LOAD -> LANE_RR -> STORE),
+   * keeping legacy *_MEM fallback intact for Wasm / s390x / RV64 / E2K. */
   int is_zmm = p->vector_bytes == 64u;
-  int is_a64 = !p->is_x64 && !p->wide && p->vector_bytes == 16u &&
-               !(f->target_features & AIR_FEATURE_SIMD128);
-  uint8_t rr_vb = resident ? p->vector_bytes : is_zmm ? 64u : 16u;
-  int use_rr = resident || is_zmm || is_a64 || (p->is_x64 && !p->wide && !f->x64_no_sse);
+  int is_a64 = p->is_a64 && !p->wide && p->vector_bytes == 16u;
+  uint8_t rr_vb = (uint8_t)p->vector_bytes;
+  int use_rr = resident || is_zmm || is_a64 || (p->is_x64 && !f->x64_no_sse);
   uint8_t temp_need_mem[AIR_VP_MAX_TEMPS] = {0};
   if (use_rr) {
     for (unsigned ri = 0; ri < p->nrecipes; ++ri) {
       const AirVpRecipe *r = &p->recipes[ri];
       int ln = r->lane < 0 ? air_cv_lane_of_bit(r->bit) : r->lane;
       int rr_bin = (r->kind == AIR_VPR_BIN) &&
-                   (air_vp_lane_rr_ok(ln, r->width) || (is_zmm && ln == AIR_LANE_MUL && r->width == 4));
-      int rr_splat = (r->kind == AIR_VPR_SPLAT_LOAD) && p->is_x64 && !p->wide &&
+                   (air_vp_lane_rr_ok(ln, r->width) &&
+                    (!is_zmm || (r->width >= 4 && (ln != AIR_LANE_MUL || r->width == 4))));
+      int rr_i2f = (r->kind == AIR_VPR_I2F) &&
+                   (!is_zmm || (r->src_width == 4 && r->is_signed));
+      int rr_splat = (r->kind == AIR_VPR_SPLAT_LOAD) && !is_zmm &&
                      (r->width == 4 || r->width == 8) && r->dst.kind == AIR_VPO_TEMP;
-      if (!rr_bin && !rr_splat) {
+      if (!rr_bin && !rr_i2f && !rr_splat) {
         if (r->dst.kind == AIR_VPO_TEMP && r->dst.idx < AIR_VP_MAX_TEMPS) temp_need_mem[r->dst.idx] = 1;
         if (r->lhs.kind == AIR_VPO_TEMP && r->lhs.idx < AIR_VP_MAX_TEMPS) temp_need_mem[r->lhs.idx] = 1;
         if (r->rhs.kind == AIR_VPO_TEMP && r->rhs.idx < AIR_VP_MAX_TEMPS) temp_need_mem[r->rhs.idx] = 1;
@@ -5270,7 +5363,7 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
         }
         unsigned src = air_vp_clone_iv(w, f, acc->base_id, p, iv_u, 0);
         if (src == UINT_MAX) return UINT_MAX;
-        if (use_rr && p->is_x64 && !p->wide && (r->width == 4 || r->width == 8) &&
+        if (use_rr && !is_zmm && (r->width == 4 || r->width == 8) &&
             r->dst.kind == AIR_VPO_TEMP && r->dst.idx < AIR_VP_MAX_TEMPS &&
             !temp_need_mem[r->dst.idx]) {
           unsigned sv_ld = air_vec_emit(w, (AirValue){.op = AIR_LOAD,
@@ -5298,11 +5391,11 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
         }
         unsigned src = air_vp_opnd_addr_ex(w, f, p, r->lhs, u, idx_off, acc_ptr);
         if (dst == UINT_MAX || src == UINT_MAX) return UINT_MAX;
-        if (is_zmm) {
+        if (use_rr) {
           unsigned lv = air_vec_emit(w, (AirValue){.op = AIR_V128_LOAD, .type = AIR_SVEC,
-              .vec_bytes = 64, .a = src});
+              .vec_bytes = rr_vb, .a = src});
           air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
-              .vec_bytes = 64, .a = dst, .b = lv});
+              .vec_bytes = rr_vb, .a = dst, .b = lv});
         } else if (p->wide)
           air_vec_emit(w, (AirValue){.op = AIR_V256_LANE_MEM, .type = AIR_U64,
               .a = dst, .b = src, .c = src, .aux = AIR_LANE_OR, .imm = r->width});
@@ -5362,9 +5455,9 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
             }
           }
         }
-        /* Register-SSA x86-64 128-bit / 512-bit chain: eliminate stack temp round-trips! */
-        if (use_rr && (air_vp_lane_rr_ok(lane, r->width) || (is_zmm && lane == AIR_LANE_MUL && r->width == 4)) &&
-            (resident || is_zmm || r->dst.kind == AIR_VPO_TEMP || lhs_in_reg || rhs_in_reg)) {
+        /* Register-SSA x86-64 (16B/32B/64B) & AArch64 (16B): eliminate stack temp round-trips! */
+        if (use_rr && air_vp_lane_rr_ok(lane, r->width) &&
+            (!is_zmm || (r->width >= 4 && (lane != AIR_LANE_MUL || r->width == 4)))) {
           unsigned lv = lhs_in_reg ? temp_reg[r->lhs.idx] : UINT_MAX;
           unsigned rv = rhs_in_reg ? temp_reg[r->rhs.idx] : UINT_MAX;
           if (resident) {
@@ -5416,6 +5509,32 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
               .a = dst, .b = lhs, .c = rhs,
               .aux = r->lane | ((r->lane==AIR_LANE_PAIR_ADD64||r->lane==AIR_LANE_PAIR_MUL32)?AIR_LANE_ACCUMULATE:0),
               .imm = r->width});
+        break;
+      }
+      case AIR_VPR_I2F: {
+        unsigned src = air_vp_opnd_addr_ex(w, f, p, r->lhs, u, idx_off, acc_ptr);
+        if (src == UINT_MAX) return UINT_MAX;
+        int waux = (r->src_width == 4u) ? 0
+                 : (r->is_signed ? (r->src_width == 1u ? 1 : 2)
+                                 : (r->src_width == 1u ? 4 : 5));
+        unsigned lv = air_vec_emit(w, (AirValue){.op = AIR_V128_LOAD, .type = AIR_SVEC,
+            .vec_bytes = rr_vb, .a = src, .aux = waux});
+        unsigned fv = air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC,
+            .vec_bytes = rr_vb, .a = lv, .b = lv, .aux = AIR_LANE_I32_TO_F32, .imm = 4u});
+        if (r->dst.kind == AIR_VPO_TEMP && r->dst.idx < AIR_VP_MAX_TEMPS) {
+          temp_reg[r->dst.idx] = fv;
+          if (temp_need_mem[r->dst.idx]) {
+            unsigned da = air_vp_opnd_addr_ex(w, f, p, r->dst, u, idx_off, acc_ptr);
+            if (da == UINT_MAX) return UINT_MAX;
+            air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
+                .vec_bytes = rr_vb, .a = da, .b = fv});
+          }
+        } else {
+          unsigned da = air_vp_opnd_addr_ex(w, f, p, r->dst, u, idx_off, acc_ptr);
+          if (da == UINT_MAX) return UINT_MAX;
+          air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
+              .vec_bytes = rr_vb, .a = da, .b = fv});
+        }
         break;
       }
       case AIR_VPR_WIDEN:

@@ -842,7 +842,8 @@ static int air_valid(const AirFunction *f) {
       if (v->op == AIR_V128_LOAD &&
           (!air_is_xmm_type(v->type) || air_int_width(f->v[v->a].type) != 64 ||
            (v->aux != 0 && v->aux != AIR_VEC_MEM_ALIGNED &&
-            (air_val_vec_bytes(v) != 32u || (unsigned)v->aux > 6u))))
+            ((air_val_vec_bytes(v) != 16u && air_val_vec_bytes(v) != 32u) ||
+             (unsigned)v->aux > 6u))))
         return 0;
       if (v->op == AIR_V128_STORE &&
           (air_int_width(f->v[v->a].type) != 64 ||

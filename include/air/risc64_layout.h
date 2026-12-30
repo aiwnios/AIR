@@ -2837,18 +2837,18 @@ static int risc_vec_value(RiscLayout *l, unsigned id) {
     }
     return 1;
   case AIR_V128_LOAD:
-    if (air_val_vec_bytes(v) != 16u || v->aux != 0) return 0;
+    if (air_val_vec_bytes(v) != 16u || (unsigned)v->aux > 6u) return 0;
     {
       const AirValue *addr = &l->f->v[v->a];
       int marker = l->a->spill[v->a];
-      if (addr->op == AIR_ADD && (marker == AIR_ARM_INDEX_LHS || marker == AIR_ARM_INDEX_RHS)) {
+      if (!v->aux && addr->op == AIR_ADD && (marker == AIR_ARM_INDEX_LHS || marker == AIR_ARM_INDEX_RHS)) {
         arm_emit_index(l, v, dst, marker, 1);
         risc_vec_result(l, id, dst);
         return 1;
       }
       unsigned ptr;
       int64_t off = 0;
-      if (addr->op == AIR_ADD && marker == AIR_RISC_DISP_ADDR) {
+      if (!v->aux && addr->op == AIR_ADD && marker == AIR_RISC_DISP_ADDR) {
         int rhs_imm = l->f->v[addr->b].op == AIR_IMM;
         unsigned base_id = rhs_imm ? addr->a : addr->b;
         unsigned imm_id  = rhs_imm ? addr->b : addr->a;
@@ -2857,12 +2857,30 @@ static int risc_vec_value(RiscLayout *l, unsigned id) {
       } else {
         ptr = risc_operand(l, v->a, l->t0);
       }
-      s->pair_allow = 1;
-      if (!arm_try_pair_qmem(s, 1, dst, ptr, off)) {
-        uint32_t imm12 = (uint32_t)(off >> 4) & 0xfffu;
-        risc_word(s, 0x3dc00000u | (imm12 << 10) | (ptr << 5) | dst); /* ldr qd, [ptr, #imm12*16] */
+      if (!v->aux) {
+        s->pair_allow = 1;
+        if (!arm_try_pair_qmem(s, 1, dst, ptr, off)) {
+          uint32_t imm12 = (uint32_t)(off >> 4) & 0xfffu;
+          risc_word(s, 0x3dc00000u | (imm12 << 10) | (ptr << 5) | dst); /* ldr qd, [ptr, #imm12*16] */
+        }
+        s->pair_allow = 0;
+      } else if (v->aux == 1 || v->aux == 4) {
+        /* 4x i8/u8 -> 4x i32: ldr s_dst, [ptr]; {s,u}xtl.8h; {s,u}xtl.4s */
+        uint32_t ubit = (v->aux == 4) ? 0x20000000u : 0u;
+        risc_word(s, 0xbd400000u | (ptr << 5) | dst);
+        risc_word(s, (0x0f08a400u | ubit) | (dst << 5) | dst);
+        risc_word(s, (0x0f10a400u | ubit) | (dst << 5) | dst);
+      } else if (v->aux == 2 || v->aux == 5) {
+        /* 4x i16/u16 -> 4x i32: ldr d_dst, [ptr]; {s,u}xtl.4s */
+        uint32_t ubit = (v->aux == 5) ? 0x20000000u : 0u;
+        risc_word(s, 0xfd400000u | (ptr << 5) | dst);
+        risc_word(s, (0x0f10a400u | ubit) | (dst << 5) | dst);
+      } else {
+        /* 2x i32/u32 -> 2x i64: ldr d_dst, [ptr]; {s,u}xtl.2d */
+        uint32_t ubit = (v->aux == 6) ? 0x20000000u : 0u;
+        risc_word(s, 0xfd400000u | (ptr << 5) | dst);
+        risc_word(s, (0x0f20a400u | ubit) | (dst << 5) | dst);
       }
-      s->pair_allow = 0;
       risc_vec_result(l, id, dst);
     }
     return 1;
@@ -2918,10 +2936,74 @@ static int risc_vec_value(RiscLayout *l, unsigned id) {
     if (air_val_vec_bytes(v) != 16u) return 0;
     {
       unsigned lane = (unsigned)v->aux;
-      unsigned width = (unsigned)v->imm;
+      unsigned width = (unsigned)(v->imm & 0xffu);
       unsigned sz = (unsigned)__builtin_ctz(width);
+      int is_un = (lane == AIR_LANE_FSQRT || lane == AIR_LANE_I32_TO_F32 ||
+                   lane == AIR_LANE_SHL || lane == AIR_LANE_SHR ||
+                   lane == AIR_LANE_ROTL);
       unsigned va = risc_vec_operand(l, v->a, 28u);
-      unsigned vb = (lane == AIR_LANE_FSQRT) ? 0u : risc_vec_operand(l, v->b, 29u);
+      unsigned vb = is_un ? 0u : risc_vec_operand(l, v->b, 29u);
+      if (lane == AIR_LANE_SHL || lane == AIR_LANE_SHR) {
+        unsigned cnt = (unsigned)((v->imm >> 8) & 0xffu);
+        if (cnt == 0u) {
+          risc_vec_mov(s, dst, va);
+        } else if (lane == AIR_LANE_SHL) {
+          unsigned ih = width * 8u + cnt;
+          risc_word(s, 0x4f005400u | (ih << 16) | (va << 5) | dst);
+        } else {
+          unsigned ih = width * 16u - cnt;
+          risc_word(s, 0x6f000400u | (ih << 16) | (va << 5) | dst);
+        }
+        risc_vec_result(l, id, dst);
+        return 1;
+      }
+      if (lane == AIR_LANE_ROTL) {
+        unsigned cnt = (unsigned)((v->imm >> 8) & 0xffu);
+        unsigned out = (dst == va) ? 29u : dst;
+        unsigned ih_l = width * 8u + cnt;
+        unsigned ih_r = width * 16u - (width * 8u - cnt);
+        risc_word(s, 0x4f005400u | (ih_l << 16) | (va << 5) | out); /* shl */
+        risc_word(s, 0x6f001400u | (ih_r << 16) | (va << 5) | out); /* usra */
+        risc_vec_mov(s, dst, out);
+        risc_vec_result(l, id, dst);
+        return 1;
+      }
+      if (lane == AIR_LANE_MUL && width == 8u) {
+        /* 2x64-bit lane multiply via umull + umlal in scratch v28..v30. */
+        risc_word(s, 0x4e805800u | (va << 16) | (va << 5) | 30u); /* uzp2 v30.4s, va, va (a_hi) */
+        risc_word(s, 0x4e801800u | (vb << 16) | (vb << 5) | 28u); /* uzp1 v28.4s, vb, vb (b_lo) */
+        risc_word(s, 0x2ea0c000u | (28u << 16) | (30u << 5) | 30u); /* umull v30.2d, v30.2s, v28.2s */
+        va = risc_vec_operand(l, v->a, 28u);
+        risc_word(s, 0x4e801800u | (va << 16) | (va << 5) | 28u); /* uzp1 v28.4s, va, va (a_lo) */
+        risc_word(s, 0x4e805800u | (vb << 16) | (vb << 5) | 29u); /* uzp2 v29.4s, vb, vb (b_hi) */
+        risc_word(s, 0x2ea08000u | (29u << 16) | (28u << 5) | 30u); /* umlal v30.2d, v28.2s, v29.2s */
+        risc_word(s, 0x4f605400u | (30u << 5) | 30u);               /* shl v30.2d, v30.2d, #32 */
+        vb = risc_vec_operand(l, v->b, 29u);
+        risc_word(s, 0x4e801800u | (vb << 16) | (vb << 5) | 29u); /* uzp1 v29.4s, vb, vb (b_lo) */
+        risc_word(s, 0x2ea08000u | (29u << 16) | (28u << 5) | 30u); /* umlal v30.2d, v28.2s, v29.2s */
+        risc_vec_mov(s, dst, 30u);
+        risc_vec_result(l, id, dst);
+        return 1;
+      }
+      if (lane == AIR_LANE_SHUFFLE && width == 4u) {
+        unsigned imm8 = (unsigned)((v->imm >> 8) & 0xffu);
+        if (va == vb && imm8 == 0xa0u) {
+          risc_word(s, 0x4e802800u | (va << 16) | (va << 5) | dst); /* trn1 vd.4s, va, va */
+        } else if (va == vb && imm8 == 0xf5u) {
+          risc_word(s, 0x4e806800u | (va << 16) | (va << 5) | dst); /* trn2 vd.4s, va, va */
+        } else if (va == vb && imm8 == 0xb1u) {
+          risc_word(s, 0x4ea00800u | (va << 5) | dst);              /* rev64 vd.4s, va */
+        } else {
+          for (unsigned k = 0; k < 4u; ++k) {
+            unsigned src_r = (k < 2u) ? va : vb;
+            unsigned sl = (imm8 >> (k * 2u)) & 3u;
+            risc_word(s, 0x6e040400u | (k << 19) | (sl << 13) | (src_r << 5) | 30u);
+          }
+          risc_vec_mov(s, dst, 30u);
+        }
+        risc_vec_result(l, id, dst);
+        return 1;
+      }
       uint32_t insn = 0;
       switch (lane) {
       case AIR_LANE_AND:   insn = 0x4e201c00u | (vb<<16) | (va<<5) | dst; break;
@@ -2941,6 +3023,7 @@ static int risc_vec_value(RiscLayout *l, unsigned id) {
       case AIR_LANE_FMIN:  insn = 0x4ea0f400u | ((sz&1u)<<22) | (vb<<16) | (va<<5) | dst; break;
       case AIR_LANE_FMAX:  insn = 0x4e20f400u | ((sz&1u)<<22) | (vb<<16) | (va<<5) | dst; break;
       case AIR_LANE_FSQRT: insn = 0x6ea1f800u | ((sz&1u)<<22) | (va<<5) | dst; break;
+      case AIR_LANE_I32_TO_F32: insn = 0x4e21d800u | (va<<5) | dst; break;
       default: return 0;
       }
       risc_word(s, insn);
