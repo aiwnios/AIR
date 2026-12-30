@@ -84,10 +84,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert homes and all(int(n)>0 for n in homes.groups()), (tier, text)
         enabled = obj(tier, off, on)
         assert enabled == obj(tier, on)
-        # O3 already enables dispatch block provenance by default. O2 must
-        # still show a distinct positive machine-code witness.
+        # Both -O2 and -O3 enable dispatch block provenance by default; verify
+        # a distinct positive machine-code witness against explicit opt-out.
         if tier == "-O2":
-            assert enabled != default
+            assert enabled != obj(tier, "--no-air-c-block-provenance")
         run("cc", "-O2", "main.c", "unit.o", "-o", "app")
         assert run("./app") == expected
     assert obj("-O1") == obj("-O1", on)

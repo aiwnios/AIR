@@ -123,10 +123,10 @@ with tempfile.TemporaryDirectory() as t:
         assert not off and counts(OFF,ON)==full
         for key in ("wide","labels","narrow","confined","final_pointer"):
             assert full[key]>0,(key,full)
-            if opt=="-O3" and key=="final_pointer":
-                # Only p qualifies by default. Explicit enable also takes before.
+            if key=="final_pointer":
+                # Only p qualifies by default at -O2/-O3. Explicit enable also takes before.
                 assert defaults[key]==1 and full[key]==2,(defaults,full)
-            elif opt=="-O3" and key in ("wide","labels"):
+            elif key in ("wide","labels"):
                 assert defaults[key]==full[key],(key,defaults,full)
             else:
                 assert defaults.get(key,0)==0,(key,defaults)

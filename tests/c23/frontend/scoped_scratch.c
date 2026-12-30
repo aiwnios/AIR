@@ -58,10 +58,10 @@ static void entry_case(unsigned n,unsigned highest,unsigned failure,bool split){
   CirFn fn={.blocks=blocks,.len=2,.next_id=max};
   Fn s={.src=&fn,.values=values};
   reset(failure);plan_scoped_mem2reg(&s,false,NULL);
-  unsigned want=n>2048||failure||!split?0:n;
+  unsigned want=failure||!split?0:(n>4096?4096:n);
   CHECK(s.promoted_locals==want);CHECK(!live);
-  CHECK(attempts==(n&&n<=2048?1:0));
-  for(unsigned j=0;j<n;++j)CHECK(values[highest?65535:j+1].virtual_local==(want!=0));
+  CHECK(attempts==(n?1:0));
+  for(unsigned j=0;j<n;++j)CHECK(values[highest?65535:j+1].virtual_local==(j<want));
   if(n<=64&&!highest&&n&&!failure)CHECK(requested<8192);
   free(stores);free(loads);free(values);
 }
@@ -92,8 +92,8 @@ static void edge_case(unsigned cases,bool bad_target){
   CirFn fn={.blocks=blocks,.len=2,.next_id=5};
   Fn s={.src=&fn,.values=v};
   reset(0);plan_scoped_mem2reg(&s,false,NULL);
-  CHECK(s.promoted_locals==(cases<4096&&!bad_target?1:0));
-  CHECK(attempts==(cases<4096?1:0));CHECK(!live);
+  CHECK(s.promoted_locals==(cases<8192&&!bad_target?1:0));
+  CHECK(attempts==(cases<8192?1:0));CHECK(!live);
   free(rows);
 }
 /* Each arm goes to the same initializer. A bypassing default invalidates
@@ -118,7 +118,7 @@ static void wide_case(unsigned nb,unsigned cases,bool bypass,bool wide,unsigned 
   CirFn fn={.blocks=blocks,.len=nb,.next_id=5};
   Fn s={.src=&fn,.values=v};
   reset(failure);plan_scoped_mem2reg(&s,wide,NULL);
-  bool fits=wide&&nb<=4096&&cases+nb-1<=16384;
+  bool fits=(wide?(nb<=8192&&cases+nb-1<=32768):(nb<=2048&&cases+nb-1<=8192));
   CHECK(attempts==fits&&!live);
   CHECK(v[1].virtual_local==(fits&&!bypass&&!failure));
   free(rows);free(blocks);free(jumps);
@@ -201,16 +201,16 @@ int main(void){
   immutable_case(0,false,false);immutable_case(1,false,false);
   immutable_case(0,true,false);immutable_case(0,false,true);
   verified_case(0,true);verified_case(1,true);verified_case(0,false);
-  const unsigned counts[]={0,1,63,64,65,127,128,129,2047,2048,2049};
+  const unsigned counts[]={0,1,63,64,65,127,128,129,2047,2048,2049,4095,4096,4097};
   for(unsigned i=0;i<sizeof counts/sizeof *counts;i++)entry_case(counts[i],0,0,true);
   entry_case(1,1,0,true);entry_case(65,0,1,true);
   inner_case(0);inner_case(1);inner_case(2);
-  edge_case(4095,false);edge_case(4096,false);edge_case(10,true);
-  wide_case(4096,12289,false,true,0); /* exactly 16,384 edges */
-  wide_case(4096,12290,false,true,0);
-  wide_case(4097,64,false,true,0);
-  wide_case(1025,64,false,false,0);
-  wide_case(1025,64,true,true,0);
-  wide_case(1025,64,false,true,1);
+  edge_case(8191,false);edge_case(8192,false);edge_case(10,true);
+  wide_case(8192,24577,false,true,0); /* exactly 32,768 edges */
+  wide_case(8192,24578,false,true,0);
+  wide_case(8193,64,false,true,0);
+  wide_case(2049,64,false,false,0);
+  wide_case(2049,64,true,true,0);
+  wide_case(2049,64,false,true,1);
   puts("scoped scratch: exact cohort/word/edge limits and two allocation failures passed");
 }

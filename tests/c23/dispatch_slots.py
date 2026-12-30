@@ -67,7 +67,8 @@ with tempfile.TemporaryDirectory() as td:
         (d/'k.c').write_text(generate(indirect))
         run(host,'-O2','k.c','h.o','-o','ref')
         want=run('./ref')
-        for flags,active in [(('-O2',),False), (('-O3',),True), (('-O3','-g'),True),
+        for flags,active in [(('-O2',),True), (('-O3',),True), (('-O3','-g'),True),
+                            (('-O2','--no-air-c-large-dispatch'),False),
                             (('-O3','--no-air-c-large-dispatch'),False),
                             (('-O2','-g','-fno-omit-frame-pointer'),True),
                             (('-O2','--air-c-large-dispatch'),True),
