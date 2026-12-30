@@ -257,3 +257,34 @@ emits 85,925 bytes and 2,793 accesses, matching the prior optimized evaluator's
 exact code and 1,216 relocation records. This is separate from the optional
 frontend snapshot improvement. Latest full-runtime and strict-bootstrap results
 must come from the corrected replay, not the silently declining one.
+
+**Clean latest checks.** At `7f972a61`, native strict bootstrap verified 56
+translation units in each of three stages, all 59 stage-2/stage-3 digests
+matched, and all nine compiler smokes passed. Four independent 201-object
+CPython executables (stock, snapshot, corrected dynamic allocator, combined)
+passed the same 21-module upstream test selection: 1,639 executed and 31
+skipped per arm. On this pin the corrected allocator changed executable ELF
+sections in exactly `Python/ceval.o` and `Modules/_sre/sre.o`.
+The snapshot alone changed executable sections in four TUs; the combined
+arm changed five. Comparing all objects to a *different* AIR revision, or
+including normally variable compiler include paths in DWARF instead of
+examining executable sections, overstates the number of changes.
+
+Across 10 independent C projects and eleven workloads, all 66 reference
+comparisons passed (stock/R/RS, O2/O3). R left 19 of 20 executables
+byte-identical to latest stock. The exception, O3 Lua, reduced
+`luaV_execute` from 28,840 to 20,443 bytes. Eleven randomized same-CPU
+trials measured −7.50% cycles (10/11 wins) and −7.66% instructions;
+A/A was −0.12% cycles and +0.20% instructions. A separate compiler with
+**only the graph-cache correction** produces exactly the same entire Lua
+executable as full R and the same executable sections as R for CPython's
+`_sre`. It still emits the stock giant evaluator. Attribute the Lua win to
+restoring pre-existing allocator eligibility; only the giant evaluator
+requires the new dynamic limits.
+
+Three independent same-core sweeps covering all 201 native CPython TUs
+(1,809 successful A/AA/R compiles) measured R +0.49% total compile CPU and
++0.79% wall; A/A −0.51% CPU / −0.53% wall. The other 200 TUs were effectively
+neutral: −0.56% CPU / +0.03% wall vs A/A −0.59% / −0.61%. In the separate
+ceval-only five-rotation PMU gate R took +75.5% CPU and +44.0% peak RSS.
+This cost must be considered separately from interpreter execution time.
