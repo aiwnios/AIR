@@ -3810,6 +3810,18 @@ static void eval_order_csr(const SchedDag *d, const SchedWinOps *win_ops,
   *cycles_out = iss.cyc + 1;
 }
 
+typedef struct {
+  SchedNode nodes[SCHED_WINDOW_FULL];
+  unsigned var_reader_next[SCHED_WINDOW_FULL];
+  MemAccess loads[SCHED_MEM_TRACK_MAX];
+  MemAccess stores[SCHED_MEM_TRACK_MAX];
+  unsigned orig_order[SCHED_WINDOW_FULL];
+  SchedReady top_ready;
+  SchedReady bot_ready;
+  unsigned rem_top[SCHED_WINDOW_FULL];
+  uint8_t live_bot[SCHED_WINDOW_FULL];
+} SchedCsrWorkspace;
+
 static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
                                const AirAaFacts *aa,
                                unsigned block_idx, unsigned win_lo,
@@ -3820,7 +3832,9 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
                                unsigned *order_out, AirSchedStats *stats,
                                unsigned *cycles_out) {
   unsigned n = win_hi - win_lo;
-  SchedNode nodes[SCHED_WINDOW_FULL];
+  SchedCsrWorkspace *ws = (SchedCsrWorkspace *)calloc(1, sizeof *ws);
+  if (!ws) return 0;
+  SchedNode *nodes = ws->nodes;
   SchedDag d = {n, nodes, NULL, NULL, 0, 0};
   const AirBlock *b = &f->block[block_idx];
   unsigned win_blk_off = win_lo - b->start;
@@ -3849,10 +3863,10 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     };
   }
 
-  unsigned var_reader_next[SCHED_WINDOW_FULL];
+  unsigned *var_reader_next = ws->var_reader_next;
   unsigned *var_last_set = NULL, *var_reader_head = NULL;
   if (min_v < max_v) {
-    if (!sched_var_scratch_ensure(vs, f->nvars)) return 0;
+    if (!sched_var_scratch_ensure(vs, f->nvars)) { free(ws); return 0; }
     var_last_set = vs->var_last;
     var_reader_head = vs->var_reader_head;
     for (unsigned v = min_v; v < max_v; v++) {
@@ -3867,7 +3881,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
   SchedWinOps win_ops;
   win_ops_init(&win_ops);
 
-  MemAccess loads[SCHED_MEM_TRACK_MAX], stores[SCHED_MEM_TRACK_MAX];
+  MemAccess *loads = ws->loads, *stores = ws->stores;
   unsigned nloads = 0, nstores = 0, last_trap = SCHED_NONE, last_arg = SCHED_NONE;
   int ok = 1;
 
@@ -3997,6 +4011,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
   if (!ok) {
     win_ops_free(&win_ops);
     free(d.out_edges); free(d.in_edges);
+    free(ws);
     return 0;
   }
 
@@ -4025,16 +4040,16 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     nodes[i].slack = max_path > tot ? max_path - tot : 0;
   }
 
-  unsigned orig_order[SCHED_WINDOW_FULL];
+  unsigned *orig_order = ws->orig_order;
   for (unsigned i = 0; i < n; i++) orig_order[i] = i;
   unsigned before_gpr = 0, before_fpr = 0, before_cyc = 0;
   eval_order_csr(&d, &win_ops, orig_order, n, t,
                  &before_gpr, &before_fpr, &before_cyc);
 
-  SchedReady top_ready = {.active = {0}};
-  SchedReady bot_ready = {.active = {0}};
-  unsigned rem_top[SCHED_WINDOW_FULL];
-  uint8_t live_bot[SCHED_WINDOW_FULL];
+  SchedReady *top_ready = &ws->top_ready;
+  SchedReady *bot_ready = &ws->bot_ready;
+  unsigned *rem_top = ws->rem_top;
+  uint8_t *live_bot = ws->live_bot;
   int top_gpr = 0, top_fpr = 0, top_max_g = 0, top_max_f = 0;
   int bot_gpr = 0, bot_fpr = 0, bot_max_g = 0, bot_max_f = 0;
   for (unsigned i = 0; i < n; i++) {
@@ -4044,9 +4059,9 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       if (nodes[i].rc == RC_GPR) bot_gpr++;
       else if (nodes[i].rc == RC_FPR) bot_fpr++;
     }
-    top_ready.pos[i] = bot_ready.pos[i] = SCHED_WINDOW_FULL;
-    if (nodes[i].preds_left == 0) ready_push(&top_ready, i);
-    if (nodes[i].succs_left == 0) ready_push(&bot_ready, i);
+    top_ready->pos[i] = bot_ready->pos[i] = SCHED_WINDOW_FULL;
+    if (nodes[i].preds_left == 0) ready_push(top_ready, i);
+    if (nodes[i].succs_left == 0) ready_push(bot_ready, i);
   }
   bot_max_g = bot_gpr; bot_max_f = bot_fpr;
   unsigned top_pos = 0, bot_pos = n;
@@ -4057,11 +4072,11 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
   while (top_pos < bot_pos) {
     SchedCand best = {.valid = 0};
     SchedStepPressure top_step = sched_step_pressure(top_gpr, top_fpr, t);
-    for (unsigned groups = top_ready.groups; groups; groups &= groups - 1) {
+    for (unsigned groups = top_ready->groups; groups; groups &= groups - 1) {
       unsigned group = (unsigned)__builtin_ctz(groups);
-      for (uint64_t active = top_ready.active[group]; active; active &= active - 1) {
+      for (uint64_t active = top_ready->active[group]; active; active &= active - 1) {
         unsigned r = group * 64 + (unsigned)__builtin_ctzll(active);
-        unsigned u = top_ready.node[r];
+        unsigned u = top_ready->node[r];
         int dg = 0, df = 0;
         if (nodes[u].rc == RC_GPR && rem_top[u] > 0) dg++;
         else if (nodes[u].rc == RC_FPR && rem_top[u] > 0) df++;
@@ -4084,11 +4099,11 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     }
     if (bidirectional) {
       SchedStepPressure bot_step = sched_step_pressure(bot_gpr, bot_fpr, t);
-      for (unsigned groups = bot_ready.groups; groups; groups &= groups - 1) {
+      for (unsigned groups = bot_ready->groups; groups; groups &= groups - 1) {
         unsigned group = (unsigned)__builtin_ctz(groups);
-        for (uint64_t active = bot_ready.active[group]; active; active &= active - 1) {
+        for (uint64_t active = bot_ready->active[group]; active; active &= active - 1) {
           unsigned r = group * 64 + (unsigned)__builtin_ctzll(active);
-          unsigned u = bot_ready.node[r];
+          unsigned u = bot_ready->node[r];
           int dg = 0, df = 0;
           if (live_bot[u]) {
             if (nodes[u].rc == RC_GPR) dg--;
@@ -4116,12 +4131,13 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       for (unsigned i = 0; i < n; i++) order_out[i] = i;
       win_ops_free(&win_ops);
       free(d.out_edges); free(d.in_edges);
+      free(ws);
       return 1;
     }
     unsigned u = best.node;
     nodes[u].scheduled = 1;
-    ready_remove(&top_ready, u);
-    ready_remove(&bot_ready, u);
+    ready_remove(top_ready, u);
+    ready_remove(bot_ready, u);
     if (best.at_top) {
       order_out[top_pos++] = u;
       sched_issue_advance(&top_iss, nodes[u].top_ready_cyc, nodes[u].unit, &im);
@@ -4143,7 +4159,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
         unsigned arr = top_iss.cyc + d.out_edges[e].lat;
         if (arr > nodes[v].top_ready_cyc) nodes[v].top_ready_cyc = arr;
         if (nodes[v].preds_left > 0 && --nodes[v].preds_left == 0 && !nodes[v].scheduled)
-          ready_push(&top_ready, v);
+          ready_push(top_ready, v);
       }
     } else {
       order_out[--bot_pos] = u;
@@ -4170,7 +4186,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
         unsigned arr = bot_iss.cyc + d.in_edges[e].lat;
         if (arr > nodes[p].bot_ready_cyc) nodes[p].bot_ready_cyc = arr;
         if (nodes[p].succs_left > 0 && --nodes[p].succs_left == 0 && !nodes[p].scheduled)
-          ready_push(&bot_ready, p);
+          ready_push(bot_ready, p);
       }
     }
   }
@@ -4188,6 +4204,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
   if (cycles_out) *cycles_out = final_cyc;
   win_ops_free(&win_ops);
   free(d.out_edges); free(d.in_edges);
+  free(ws);
   return 1;
 }
 
