@@ -178,7 +178,7 @@ typedef struct {
   bool has_vector_ops;
   bool has_wide_int,has_overaligned_register_return,has_result_home_candidate; /* necessary typed admission facts */
   bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg,indirect_ssa;
-  bool pn_private_entry_homes;
+  bool pn_private_entry_homes,private_debug_homes_trial;
   unsigned promoted_locals,block_homes,block_reads,block_writes,sroa_immutable;
   const CirCalleeEffects *callee_effects;
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
@@ -2095,7 +2095,7 @@ static void prepare(Fn *s) {
     f->has_setjmp=f->x64_gnu_setjmp=1;
     s->forward_local_stores=s->rematerialize_frame=false;
   }
-  s->promote_entry_locals=s->forward_local_stores&&(!f->extra_frame||((s->direct_scalar_homes||s->pn_private_entry_homes||(s->scoped_mem2reg&&s->indirect_mem2reg&&c->len>AIR_CFG_MAX_BLOCKS))&&f->extra_frame==8))&&
+  s->promote_entry_locals=s->forward_local_stores&&(!f->extra_frame||((s->direct_scalar_homes||s->pn_private_entry_homes||s->private_debug_homes_trial||(s->scoped_mem2reg&&s->indirect_mem2reg&&c->len>AIR_CFG_MAX_BLOCKS))&&f->extra_frame==8))&&
     !f->x64_cfi&&!c->variadic&&!c->has_alloca;
   s->values=calloc(c->next_id,sizeof *s->values);s->blockmap=calloc(c->len+1,sizeof *s->blockmap);
   if(!s->values||!s->blockmap)fe_error(s->at,"out of memory");
@@ -2221,7 +2221,7 @@ static void prepare(Fn *s) {
             reaching definitions. An ordinary indirect call has the same
             clobbers as a direct call, including writes through pointers. */
          (i->op==CIR_CALL&&(cir_returns_twice(i)||
-          (!i->sym&&((!s->scoped_mem2reg&&!s->direct_scalar_homes)||s->target!=CIR_TARGET_X86_64||
+          (!i->sym&&((!s->scoped_mem2reg&&!s->direct_scalar_homes&&!s->private_debug_homes_trial)||s->target!=CIR_TARGET_X86_64||
                      c->ms_abi||cir_ms_abi(i))))))
         s->promote_entry_locals=false;
     }
@@ -2303,7 +2303,7 @@ static void prepare(Fn *s) {
     }
   }
   if(s->promote_entry_locals){
-    if(s->scoped_mem2reg||s->direct_scalar_homes)plan_scoped_mem2reg(s,
+    if(s->scoped_mem2reg||s->direct_scalar_homes||s->private_debug_homes_trial)plan_scoped_mem2reg(s,
         (large_switch||(indirect_dispatch&&label_blocks>16))&&
         s->target==CIR_TARGET_X86_64&&!c->ms_abi,NULL);
     else if(s->scalar_mem2reg)plan_scalar_mem2reg(s);
@@ -3590,6 +3590,32 @@ static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped,
   }
   return true;
 }
+/* Debug line tables and a forced frame chain do not expose independent
+ * local objects. The direct scalar ABI admission deliberately rejects
+ * many mixed-call functions (e.g. ordinary varargs errors). For private
+ * storage only, reuse the existing scoped proof; never enable its ABI
+ * carrier or raw-result transforms here. */
+static bool c23_private_debug_shape(const CirFn *f,const CirOptions *o){
+  if(!f->len||f->len>128||f->next_id>2048||f->ms_abi||f->has_musttail||
+     f->preserve_none||f->gnu_setjmp||f->nparams>16||o->schedule==CIR_SCHEDULE_FAST)return false;
+  CirOptions local=*o;local.debug_input=false;
+  if(!c23_passes_safe(f,&local,true,false))return false;
+  size_t ops=0;
+  bool private=false;
+  for(size_t b=0;b<f->len;b++){
+    const CirBlock *bb=&f->blocks[b];if(!bb->len||bb->len>4096-ops)return false;
+    ops+=bb->len;
+    for(size_t j=0;j<bb->len;j++){
+      const CirInst *i=bb->inst+j;
+      if(i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP||
+         (i->op==CIR_CALL&&(cir_ms_abi(i)||(i->call_flags&(CIR_CALL_NO_PROTOTYPE|CIR_CALL_PRESERVE_NONE|CIR_CALL_MUSTTAIL)))))return false;
+      private|=!b&&i->op==CIR_LOCAL&&i->hi<=8&&(i->imm==1||i->imm==2||i->imm==4||i->imm==8)&&
+               !(i->subop&CIR_LOCAL_ADDR_TAKEN);
+    }
+  }
+  return private;
+}
+
 static bool c23_cross_safe(const CirFn *f,const CirOptions *o){
   if(o->code_model==CIR_ABSOLUTE_KERNEL||f->noipa)return false;
   for(size_t j=0;j<f->len;j++)for(size_t k=0;k<f->blocks[j].len;k++){
@@ -4645,10 +4671,17 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.direct_scalar_homes=ordinary_dispatch_abi&&s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
         options->scoped_mem2reg&&air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES)&&
         c23_direct_scalar_shape(s.src,options);
+      s.private_debug_homes_trial=ordinary_dispatch_abi&&!s.direct_scalar_homes&&
+        s.scalar_abi_carriers&&s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
+        options->scoped_mem2reg&&options->debug_input&&options->frame_pointer&&
+        !options->pgo_gen_path&&!options->pgo_use_path&&
+        getenv("AIR_PRIVATE_DEBUG_HOMES_TRIAL")&&c23_private_debug_shape(s.src,options);
+      if(s.private_debug_homes_trial&&getenv("AIR_PRIVATE_DEBUG_HOMES_TRACE"))
+        fprintf(stderr,"private debug proof %s: blocks=%zu ids=%u\n",s.src->name,s.src->len,s.src->next_id);
 #if AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI
       /* Alternative experimental translators may consume the original
          address directly outside lower(); never publish a carrier there. */
-      s.scalar_abi_carriers=s.direct_scalar_homes=false;
+      s.scalar_abi_carriers=s.direct_scalar_homes=s.private_debug_homes_trial=false;
 #endif
       s.large_dispatch_slots=ordinary_dispatch_abi&&options->large_dispatch_slots&&options->schedule!=CIR_SCHEDULE_FAST;
       s.full_dispatch_scope=options->large_dispatch_slots==2||

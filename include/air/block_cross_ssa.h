@@ -32,6 +32,9 @@ typedef struct {
 typedef struct { unsigned id; AirValue old; } AirCrossFpUndo;
 typedef struct {
   AirFlow graph;
+  /* Reachable-predecessor CSR, owned only when compaction removes edges.
+   * Keep the original reverse CSR intact for borrowed pass-state graphs. */
+  unsigned *private_reverse;
   const AirFunction *f;
   /* Explicitly borrowed writable scheduled values for a native trial.
    * Sparse undo entries restore the source on every success or decline. */
@@ -84,6 +87,7 @@ static inline const AirCrossSource *air_cross_origin(const AirCross *x, AirValue
 
 static inline void air_cross_free(AirCross *x) {
   air_flow_free(&x->graph);
+  free(x->private_reverse);
   free(x->live);
   while(x->fp_nundo){
     const AirCrossFpUndo *u=x->fp_undo+--x->fp_nundo;
@@ -586,6 +590,10 @@ static inline int air_cross_prune(AirCross *x) {
     if (d->root != id) {
       if (id <= f->nv && air_cross_binary(f->v + id - 1))
         x->request->reused++;
+      if (!d->root || d->root > x->max_id) {
+        free(stack);
+        return 0;
+      }
       air_cross_mark(x, stack, &top, d->root, 0);
       continue;
     }
@@ -593,6 +601,15 @@ static inline int air_cross_prune(AirCross *x) {
       const AirCrossPhi *phi = x->phi + d->phi;
       for (unsigned j = 0; j < phi->count; j++) {
         const AirCrossInput *in = x->input + phi->first + j;
+        /* A live phi must have a concrete incoming definition for each
+         * retained edge. A malformed trial must decline, not make
+         * sentinel value zero live and inspect its uninitialized root. */
+        if (!in->value || in->value > x->max_id ||
+            (in->lhs && (in->lhs > x->max_id || !in->rhs ||
+                         in->rhs > x->max_id))) {
+          free(stack);
+          return 0;
+        }
         if (in->lhs) {
           /* Synthetic PRE definitions have no original instruction. */
           x->live[in->value] = AIR_CROSS_LIVE;
@@ -801,22 +818,40 @@ static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCr
   if (simd)
     for (unsigned a = 0; a < f->nvars; a++)
       if (f->vars[a].type == AIR_SVEC) x->eligible[a] = 1;
+  /* A borrowed graph must remain a full forward/reverse CSR pair for
+   * future consumers. Reject a previously compacted/inconsistent graph.
+   * Build the ordinal map against the original reverse CSR order. */
+  if (g->roff[n] != e) return 0;
   memcpy(g->tail, g->roff, n * sizeof *g->tail);
-  for (unsigned j = 0; j < e; j++)
-    x->edge[g->tail[g->to[j]]++] = j;
-  /* Restrict incoming edges to reachable predecessors before walking
-   * idoms. Keep forward ordinals stable for switch and branch rewriting. */
-  unsigned kept = 0;
+  unsigned removed = 0;
   for (unsigned b = 0; b < n; b++) {
-    unsigned start = g->roff[b];
-    g->roff[b] = kept;
-    for (unsigned j = start; j < g->roff[b + 1]; j++)
-      if (g->reachable[g->from[j]]) {
-        g->from[kept] = g->from[j];
-        x->edge[kept++] = x->edge[j];
-      }
+    if (!g->reachable[b]) removed += g->off[b + 1] - g->off[b];
+    for (unsigned j = g->off[b]; j < g->off[b + 1]; j++) {
+      unsigned t = g->to[j], k = g->tail[t]++;
+      if (k >= g->roff[t + 1] || g->from[k] != b) return 0;
+      x->edge[k] = j;
+    }
   }
-  g->roff[n] = kept;
+  /* Only if an unreachable incoming edge exists, create a private
+   * compacted reverse CSR. Preserve forward ordinals and all cached
+   * pass-state graph arrays; the all-reachable path allocates nothing. */
+  if (removed) {
+    x->private_reverse = malloc(((size_t)n + 1 + e - removed) * sizeof(unsigned));
+    if (!x->private_reverse) return 0;
+    unsigned *roff = x->private_reverse, *from = roff + n + 1;
+    unsigned kept = 0;
+    for (unsigned b = 0; b < n; b++) {
+      roff[b] = kept;
+      for (unsigned j = g->roff[b]; j < g->roff[b + 1]; j++)
+        if (g->reachable[g->from[j]]) {
+          from[kept] = g->from[j];
+          x->edge[kept++] = x->edge[j];
+        }
+    }
+    roff[n] = kept;
+    g->roff = roff;
+    g->from = from;
+  }
   AIR_CROSS_GROW(x->value, x->vcap, f->nv + 1);
   unsigned before = x->budget;
   if (!air_cross_place(x)) return 0;

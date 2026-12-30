@@ -81,6 +81,102 @@ done:
   free(out);free(m);
 }
 
+/* Same proof as plan_hot_dispatch_homes, expressed in reverse for a large
+ * cohort of short-lived records. Build direct predecessor lists once.
+ * Unknown source labels conservatively connect every computed-goto source
+ * to every certified target, but expand that complete bipartite graph only
+ * once per candidate. Walking from reads stops as soon as a full write
+ * is reached, instead of revisiting all unrelated opcode handlers. */
+typedef struct { unsigned source,next; } DispatchPred;
+typedef struct {
+  unsigned *head,*indirect;
+  DispatchPred *edges;
+  unsigned nedge,nindirect,nblocks;
+} DispatchPredGraph;
+
+static void dispatch_pred_free(DispatchPredGraph *g){
+  free(g->head);free(g->indirect);free(g->edges);
+  *g=(DispatchPredGraph){0};
+}
+
+static bool dispatch_pred_build(const CirFn *f,DispatchPredGraph *g){
+  enum { MAX_EDGES=262144 };
+  unsigned cap=0;
+  g->nblocks=(unsigned)f->len;
+  for(unsigned b=0;b<f->len;b++){
+    const CirBlock *bb=f->blocks+b;
+    if(!bb->len)return false;
+    const CirInst *t=bb->inst+bb->len-1;
+    unsigned n=0;
+    switch(t->op){
+    case CIR_BRANCH:n=2;break;
+    case CIR_JUMP:n=1;break;
+    case CIR_SWITCH:
+      if(!t->dispatch||t->dispatch->count>=MAX_EDGES)return false;
+      n=(unsigned)t->dispatch->count+1;break;
+    case CIR_INDIRECT_JUMP:
+    case CIR_RETURN:case CIR_UNREACHABLE:case CIR_SOURCE_UNREACHABLE:break;
+    default:return false;
+    }
+    if(n>MAX_EDGES-cap)return false;
+    cap+=n;
+  }
+  g->head=calloc(f->len,sizeof *g->head);
+  g->indirect=malloc(f->len*sizeof *g->indirect);
+  g->edges=malloc(((size_t)cap+1)*sizeof *g->edges);
+  if(!g->head||!g->indirect||!g->edges)goto fail;
+  for(unsigned b=0;b<f->len;b++){
+    const CirBlock *bb=f->blocks+b;
+    const CirInst *t=bb->inst+bb->len-1;
+#define DEF_EDGE(v_) do{unsigned v=(v_);if(!v||v>f->len)goto fail; \
+    unsigned e=++g->nedge;g->edges[e]=(DispatchPred){b,g->head[v-1]};g->head[v-1]=e;}while(0)
+    switch(t->op){
+    case CIR_BRANCH:DEF_EDGE(t->no); /* fall through */
+    case CIR_JUMP:DEF_EDGE(t->yes);break;
+    case CIR_SWITCH:
+      DEF_EDGE(t->dispatch->fallback);
+      for(size_t j=0;j<t->dispatch->count;j++)DEF_EDGE(t->dispatch->cases[j].target);
+      break;
+    case CIR_INDIRECT_JUMP:g->indirect[g->nindirect++]=b;break;
+    default:break;
+    }
+#undef DEF_EDGE
+  }
+  return true;
+fail:
+  dispatch_pred_free(g);return false;
+}
+
+static bool dispatch_reads_defined(const DispatchPredGraph *g,const uint8_t *first,
+                                   const uint8_t *targets,uint8_t *seen,
+                                   unsigned *q,unsigned *budget){
+  memset(seen,0,g->nblocks);
+  unsigned nqueue=0;bool expanded=false;
+  if(g->nblocks>*budget)return false;
+  *budget-=g->nblocks;
+  for(unsigned b=0;b<g->nblocks;b++)if(first[b]==2){seen[b]=1;q[nqueue++]=b;}
+  for(unsigned at=0;at<nqueue;at++){
+    if(!*budget)return false;
+    --*budget;
+    unsigned b=q[at];
+    if(first[b]==1)continue;
+    if(!b)return false;
+#define DEF_PRED(v_) do{unsigned v=(v_);if(!seen[v]){seen[v]=1;q[nqueue++]=v;}}while(0)
+    for(unsigned e=g->head[b];e;e=g->edges[e].next){
+      if(!*budget)return false;
+      --*budget;
+      DEF_PRED(g->edges[e].source);
+    }
+    if(targets[b]&&!expanded){
+      if(g->nindirect>*budget)return false;
+      *budget-=g->nindirect;expanded=true;
+      for(unsigned j=0;j<g->nindirect;j++)DEF_PRED(g->indirect[j]);
+    }
+#undef DEF_PRED
+  }
+  return true;
+}
+
 /* Large bytecode dispatchers contain many private automatic objects but only
  * a handful of very frequently accessed scalar cells. Shortlist by static
  * traffic (never by recorded execution). For each candidate walk only paths
