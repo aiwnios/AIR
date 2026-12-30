@@ -418,36 +418,120 @@ static inline void air_ivsr_measure(const AirFunction *f, const AirScev *sc,
   }
 }
 
-/* Detect trivial `base + iv * {1,2,4,8}` (or `base + (iv << {0..3})`) that
- * already folds into a single target SIB memory operand. */
+/* Detect trivial `base + iv * {1,2,4,8}` (or `base + (iv << {0..3})`, with
+ * optional signed 32-bit displacement and 32->64 SEXT/ZEXT on the IV) that
+ * already folds into a single target `[base + idx*scale + disp]` SIB operand. */
+static inline int air_ivsr_is_sib_scaled(const AirFunction *f,
+                                         const AirBlock *bb,
+                                         unsigned idx_id) {
+  if (idx_id < bb->start) return 0;
+  const AirValue *iv = &f->v[idx_id];
+  /* Peel optional `+ imm32` / `- imm32` on the scaled index. */
+  if ((iv->op == AIR_ADD || iv->op == AIR_SUB) &&
+      iv->a >= bb->start && iv->b >= bb->start) {
+    if (f->v[iv->b].op == AIR_IMM && !f->v[iv->b].symbol_kind &&
+        (int64_t)f->v[iv->b].imm >= INT32_MIN && (int64_t)f->v[iv->b].imm <= INT32_MAX) {
+      idx_id = iv->a;
+      iv = &f->v[idx_id];
+    } else if (iv->op == AIR_ADD && f->v[iv->a].op == AIR_IMM &&
+               !f->v[iv->a].symbol_kind &&
+               (int64_t)f->v[iv->a].imm >= INT32_MIN && (int64_t)f->v[iv->a].imm <= INT32_MAX) {
+      idx_id = iv->b;
+      iv = &f->v[idx_id];
+    }
+  }
+  unsigned raw_idx = UINT32_MAX;
+  if (iv->op == AIR_SHL && iv->a >= bb->start && iv->b >= bb->start &&
+      f->v[iv->b].op == AIR_IMM && !f->v[iv->b].symbol_kind &&
+      f->v[iv->b].imm <= 3u) {
+    raw_idx = iv->a;
+  } else if (iv->op == AIR_MUL && iv->a >= bb->start && iv->b >= bb->start) {
+    if (f->v[iv->b].op == AIR_IMM && !f->v[iv->b].symbol_kind &&
+        air_ivsr_is_pow2_scale((int64_t)f->v[iv->b].imm))
+      raw_idx = iv->a;
+    else if (f->v[iv->a].op == AIR_IMM && !f->v[iv->a].symbol_kind &&
+             air_ivsr_is_pow2_scale((int64_t)f->v[iv->a].imm))
+      raw_idx = iv->b;
+  }
+  if (raw_idx == UINT32_MAX || raw_idx < bb->start) return 0;
+  const AirValue *rv = &f->v[raw_idx];
+  /* Peel SEXT/ZEXT(4) and NSW32 `iv +/- imm` in either order (before or after
+   * SEXT-pushdown) so `[base + iv*scale + disp]` stays a single SIB operand. */
+  for (unsigned step = 0; step < 3u; ++step) {
+    if (rv->op == AIR_COPY && !rv->aux && rv->a >= bb->start) {
+      rv = &f->v[rv->a];
+    } else if ((rv->op == AIR_SEXT || rv->op == AIR_ZEXT) && rv->aux == 4 &&
+               rv->a >= bb->start) {
+      rv = &f->v[rv->a];
+    } else if ((rv->op == AIR_ADD || rv->op == AIR_SUB) &&
+               (air_val_has_nsw32(rv) || air_int_width(rv->type) == 64u) &&
+               rv->a >= bb->start && rv->b >= bb->start) {
+      if (f->v[rv->b].op == AIR_IMM && !f->v[rv->b].symbol_kind)
+        rv = &f->v[rv->a];
+      else if (rv->op == AIR_ADD && f->v[rv->a].op == AIR_IMM &&
+               !f->v[rv->a].symbol_kind)
+        rv = &f->v[rv->b];
+      else
+        break;
+    } else {
+      break;
+    }
+  }
+  return rv->op == AIR_VGET;
+}
+
 static inline int air_ivsr_is_simple_sib(const AirFunction *f,
                                          const AirBlock *bb,
-                                         unsigned id) {
+                                         unsigned id);
+
+static inline int air_ivsr_is_simple_sib_addr(const AirFunction *f,
+                                              const AirBlock *bb,
+                                              unsigned id) {
   const AirValue *v = &f->v[id];
+  if ((v->op == AIR_ADD || v->op == AIR_SUB) &&
+      v->a >= bb->start && v->b >= bb->start) {
+    /* Peel outer `+ imm32` / `- imm32` displacement on `(base + idx*scale)`. */
+    if (f->v[v->b].op == AIR_IMM && !f->v[v->b].symbol_kind &&
+        (int64_t)f->v[v->b].imm >= INT32_MIN && (int64_t)f->v[v->b].imm <= INT32_MAX) {
+      id = v->a;
+      v = &f->v[id];
+    } else if (v->op == AIR_ADD && f->v[v->a].op == AIR_IMM &&
+               !f->v[v->a].symbol_kind &&
+               (int64_t)f->v[v->a].imm >= INT32_MIN && (int64_t)f->v[v->a].imm <= INT32_MAX) {
+      id = v->b;
+      v = &f->v[id];
+    }
+  }
   if (v->op != AIR_ADD) return 0;
   for (int side = 0; side < 2; ++side) {
     unsigned base_id = side ? v->b : v->a;
     unsigned idx_id = side ? v->a : v->b;
     if (base_id < bb->start || idx_id < bb->start) continue;
     const AirValue *bv = &f->v[base_id];
-    const AirValue *iv = &f->v[idx_id];
     if (bv->op != AIR_VGET && bv->op != AIR_FRAME_ADDR && bv->op != AIR_DATA_ADDR)
       continue;
-    if (iv->op == AIR_SHL && iv->a >= bb->start &&
-        f->v[iv->a].op == AIR_VGET &&
-        f->v[iv->b].op == AIR_IMM && !f->v[iv->b].symbol_kind &&
-        f->v[iv->b].imm <= 3u)
-      return 1;
-    if (iv->op == AIR_MUL && iv->a >= bb->start && iv->b >= bb->start) {
-      if (f->v[iv->a].op == AIR_VGET && f->v[iv->b].op == AIR_IMM &&
-          !f->v[iv->b].symbol_kind &&
-          air_ivsr_is_pow2_scale((int64_t)f->v[iv->b].imm))
-        return 1;
-      if (f->v[iv->b].op == AIR_VGET && f->v[iv->a].op == AIR_IMM &&
-          !f->v[iv->a].symbol_kind &&
-          air_ivsr_is_pow2_scale((int64_t)f->v[iv->a].imm))
-        return 1;
+    if (air_ivsr_is_sib_scaled(f, bb, idx_id)) return 1;
+  }
+  return 0;
+}
+
+static inline int air_ivsr_is_simple_sib(const AirFunction *f,
+                                         const AirBlock *bb,
+                                         unsigned id) {
+  if (air_ivsr_is_simple_sib_addr(f, bb, id)) return 1;
+  if (air_ivsr_is_sib_scaled(f, bb, id)) {
+    /* Don't strength-reduce `(iv +/- imm) * {1,2,4,8}` when every in-block
+     * use feeds a `[base + idx*scale + disp]` SIB addressing mode. */
+    int any_use = 0, all_sib = 1;
+    for (unsigned j = id + 1u; j < bb->end; ++j) {
+      const AirValue *u = &f->v[j];
+      int ar = air_arity(u->op);
+      if ((ar >= 1 && u->a == id) || (ar >= 2 && u->b == id) || (ar >= 3 && u->c == id)) {
+        any_use = 1;
+        if (!air_ivsr_is_simple_sib_addr(f, bb, j)) { all_sib = 0; break; }
+      }
     }
+    if (any_use && all_sib) return 1;
   }
   return 0;
 }
@@ -812,6 +896,7 @@ static inline int air_iv_sr(AirFunction *f, AirIvSrStats *stats) {
           if (!sn || sn->kind != AIR_SCEV_ADD_REC || sn->loop_id != lid)
             continue;
           /* Exact 64-bit modular arithmetic or proven NSW/NUW only. */
+          if (sn->width_bits != 64u) continue;
           if ((sn->flags & (AIR_SCEV_SEXT32 | AIR_SCEV_ZEXT32)) &&
               !(sn->flags & (AIR_SCEV_NSW | AIR_SCEV_NUW)))
             continue;

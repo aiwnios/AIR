@@ -94,13 +94,17 @@ with tempfile.TemporaryDirectory() as work:
     assert re.search(r"0x4\(%r\w+,%r\w+,4\)", body_loop), (
         f"expected 0x4(base,idx,4) in sum_next:\n{body_loop}"
     )
-    # In sum_next, the entry may sign-extend parameter `n`, and the load itself
-    # is `movslq 0x4(%rdi,%r8,4),%rdx`; inside the loop body (between `jmp` and
-    # the backedge `jl`) there must be ZERO reg-to-reg `movslq %e..,%r..`.
+    # Under native 32-bit AIR_I32, `i` is a 32-bit IV widened once for SIB
+    # indexing, while `i + 1` folds directly into the `+0x4` displacement with
+    # ZERO `lea 0x1(...)` and at most one reg-to-reg `movslq` inside the loop.
     loop_m = re.search(r"\bjmp\b.*?\n(.*?\bjl\b[^\n]*)", body_loop, re.S)
     assert loop_m, f"could not locate loop body in sum_next:\n{body_loop}"
-    assert not re.search(r"movslq\s+%e[a-z0-9]+,%r", loop_m.group(1)), (
-        f"unexpected reg-to-reg movslq inside NSW sum_next loop:\n{loop_m.group(1)}"
+    assert not re.search(r"\blea\s+0x1\(", loop_m.group(1)), (
+        f"unexpected unwrapped i+1 lea inside NSW sum_next loop:\n{loop_m.group(1)}"
+    )
+    sext_cnt = len(re.findall(r"movslq\s+%(?:e[a-z]+|r(?:[89]|1[0-5])d),%r", loop_m.group(1)))
+    assert sext_cnt <= 1, (
+        f"unexpected extra reg-to-reg movslq ({sext_cnt}) inside NSW sum_next loop:\n{loop_m.group(1)}"
     )
 
     # 2. -fwrapv (-O2 -fwrapv, NSW suppressed): exact wrap semantics + no NSW fold

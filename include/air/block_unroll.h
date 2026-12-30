@@ -572,12 +572,6 @@ static int air_unroll_plan(const AirFunction *f, const AirUnrollCaps *caps,
     for (unsigned j = 0; j < p->nmembers; j++) {
       unsigned m = p->members[j];
       member_values += f->block[m].end - f->block[m].start;
-      if (f->block[m].exit == AIR_JNZ &&
-          !(f->block[m].flags & AIR_BLOCK_EXPLICIT_FALSE) &&
-          !air_loop_contains(&li, (uint32_t)lid, m + 1u)) {
-        p->trampoline[j] = 1;
-        trampolines++;
-      }
     }
     if (!member_values) continue;
     unsigned copies = p->trip - 1;
@@ -726,8 +720,8 @@ static inline int air_unroll_loop_impl(const AirFunction *f, AirFunction *w,
       }
       if (out.exit == AIR_JMP || out.exit == AIR_JNZ)
         out.target = air_unroll_clone_target(&p, out.target, copy);
-      if (out.exit == AIR_JNZ && (src->flags & AIR_BLOCK_EXPLICIT_FALSE))
-        air_block_set_jnz_false(&out, air_unroll_clone_target(&p, src->target_false, copy));
+      if (out.exit == AIR_JNZ)
+        air_block_set_jnz_false(&out, air_unroll_clone_target(&p, air_jnz_false(src, m), copy));
       if (bmap) bmap[w->nb] = m;
       w->block[w->nb++] = out;
       if (p.trampoline[j]) {

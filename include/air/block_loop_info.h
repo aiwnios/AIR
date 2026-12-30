@@ -1094,6 +1094,16 @@ static inline uint32_t air_scev_eval_slot(AirScev *sc, uint32_t loop_id,
   return res;
 }
 
+static inline int64_t air_scev_imm_val(AirType t, uint64_t imm) {
+  if (t == AIR_I8)  return (int64_t)(int8_t)(uint8_t)imm;
+  if (t == AIR_I16) return (int64_t)(int16_t)(uint16_t)imm;
+  if (t == AIR_I32) return (int64_t)(int32_t)(uint32_t)imm;
+  if (t == AIR_U8)  return (int64_t)(uint64_t)(uint8_t)imm;
+  if (t == AIR_U16) return (int64_t)(uint64_t)(uint16_t)imm;
+  if (t == AIR_U32) return (int64_t)(uint64_t)(uint32_t)imm;
+  return (int64_t)imm;
+}
+
 static inline uint32_t air_scev_eval_op(AirScev *sc, uint32_t loop_id,
                                         const AirValue *v, uint32_t a_sc,
                                         uint32_t b_sc, unsigned depth) {
@@ -1102,7 +1112,7 @@ static inline uint32_t air_scev_eval_op(AirScev *sc, uint32_t loop_id,
   uint8_t wflags = air_scev_val_wrap_flags(v);
   switch (v->op) {
   case AIR_IMM:
-    return v->aux ? 0 : air_scev_const(sc, (int64_t)v->imm, wbits);
+    return v->aux ? 0 : air_scev_const(sc, air_scev_imm_val(v->type, v->imm), wbits);
   case AIR_COPY:
     return v->aux ? 0 : a_sc;
   case AIR_SEXT:
@@ -1112,13 +1122,24 @@ static inline uint32_t air_scev_eval_op(AirScev *sc, uint32_t loop_id,
     if (sc->nodes[a_sc].kind == AIR_SCEV_ADD_REC) {
       AirScevNode n = sc->nodes[a_sc];
       if (n.flags & AIR_SCEV_NSW) {
+        AirScevNode na = sc->nodes[n.a];
+        AirScevNode nb = sc->nodes[n.b];
+        if (na.kind == AIR_SCEV_CONST)
+          n.a = air_scev_const(sc, (int64_t)(int32_t)(uint32_t)na.imm, 64u);
+        else if (na.width_bits != 64u)
+          return 0;
+        if (nb.kind == AIR_SCEV_CONST)
+          n.b = air_scev_const(sc, (int64_t)(int32_t)(uint32_t)nb.imm, 64u);
+        else if (nb.width_bits != 64u)
+          return 0;
+        if (!n.a || !n.b) return 0;
         n.width_bits = 64u;
         return air_scev_alloc(sc, n);
       }
       n.flags |= AIR_SCEV_SEXT32;
       return air_scev_alloc(sc, n);
     }
-    return a_sc;
+    return 0;
   case AIR_ZEXT:
     if (v->aux != 4 || !a_sc) return 0;
     if (sc->nodes[a_sc].kind == AIR_SCEV_CONST)
@@ -1126,13 +1147,24 @@ static inline uint32_t air_scev_eval_op(AirScev *sc, uint32_t loop_id,
     if (sc->nodes[a_sc].kind == AIR_SCEV_ADD_REC) {
       AirScevNode n = sc->nodes[a_sc];
       if (n.flags & AIR_SCEV_NUW) {
+        AirScevNode na = sc->nodes[n.a];
+        AirScevNode nb = sc->nodes[n.b];
+        if (na.kind == AIR_SCEV_CONST)
+          n.a = air_scev_const(sc, (int64_t)(uint64_t)(uint32_t)na.imm, 64u);
+        else if (na.width_bits != 64u)
+          return 0;
+        if (nb.kind == AIR_SCEV_CONST)
+          n.b = air_scev_const(sc, (int64_t)(uint64_t)(uint32_t)nb.imm, 64u);
+        else if (nb.width_bits != 64u)
+          return 0;
+        if (!n.a || !n.b) return 0;
         n.width_bits = 64u;
         return air_scev_alloc(sc, n);
       }
       n.flags |= AIR_SCEV_ZEXT32;
       return air_scev_alloc(sc, n);
     }
-    return a_sc;
+    return 0;
   case AIR_ADD:
     return v->aux ? 0 : air_scev_add(sc, loop_id, a_sc, b_sc, wflags, depth + 1u);
   case AIR_SUB: {
@@ -1169,7 +1201,7 @@ static inline uint32_t air_scev_eval_air(AirScev *sc, uint32_t loop_id,
   uint32_t res = 0;
 
   if (v->op == AIR_IMM && !v->symbol_kind && !v->aux && air_int_width(v->type)) {
-    res = air_scev_const(sc, (int64_t)v->imm, (uint8_t)air_int_width(v->type));
+    res = air_scev_const(sc, air_scev_imm_val(v->type, v->imm), (uint8_t)air_int_width(v->type));
   } else if (v->op == AIR_ARG || v->op == AIR_FRAME_ADDR || v->op == AIR_DATA_ADDR) {
     uint8_t wb = (uint8_t)air_int_width(v->type);
     if (wb) res = air_scev_invariant(sc, val_id, wb, AIR_SCEV_WRAP_NONE);
@@ -1245,7 +1277,7 @@ static inline uint32_t air_scev_eval_ssa(AirScev *sc, uint32_t loop_id,
     if (ssa_id <= f->nv) {
       const AirValue *v = &f->v[ssa_id - 1u];
       if (v->op == AIR_IMM && !v->symbol_kind && !v->aux && air_int_width(v->type))
-        res = air_scev_const(sc, (int64_t)v->imm, (uint8_t)air_int_width(v->type));
+        res = air_scev_const(sc, air_scev_imm_val(v->type, v->imm), (uint8_t)air_int_width(v->type));
       else if (air_int_width(v->type))
         res = air_scev_invariant(sc, ssa_id, (uint8_t)air_int_width(v->type),
                                  AIR_SCEV_WRAP_NONE);
