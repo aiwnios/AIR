@@ -293,6 +293,57 @@ static inline unsigned air_local_extend(AirFunction *f, const AirBlock *b,
         (f->v[v->b].imm&63u)>=64u-width*8u)
       return ext->a;
   }
+  /* NSW32 SEXT(4) elision and pushdown:
+   * 1) If v is ADD/SUB/MUL/NEG with proven 32-bit no-signed-wrap and its
+   *    operands are already sign-extended 32-bit on a 64-bit carrier, the
+   *    64-bit result already equals sext32(v), so SEXT(4) is redundant.
+   * 2) Otherwise, for single-use ADD/SUB/MUL.nsw32 with an int32 constant
+   *    (MUL restricted to scale factors 2/4/8), push SEXT(4) onto the variable
+   *    operand in place so SEXT(ADD.nsw(x, c), 4) -> ADD.nsw(SEXT(x, 4), c),
+   *    exposing ((idx + c) << s) directly to addressing-mode folding. */
+  if (ext->op==AIR_SEXT && width==4 && air_val_has_nsw32(v) && !v->aux && !v->symbol_kind) {
+    if (air_int_width(v->type)==64) {
+      int a_sext=air_kb_ext_mask_has(air_kb_ext_mask(air_kb_value(f,v->a,NULL,0,3)),1,4);
+      if (v->op==AIR_NEG && a_sext) return ext->a;
+      if ((v->op==AIR_ADD || v->op==AIR_SUB || v->op==AIR_MUL) && a_sext &&
+          air_kb_ext_mask_has(air_kb_ext_mask(air_kb_value(f,v->b,NULL,0,3)),1,4))
+        return ext->a;
+    }
+    if ((v->op==AIR_ADD || v->op==AIR_SUB || v->op==AIR_MUL) &&
+        air_int_width(v->type)>=32 && air_local_only_user(uses,f,b,ext->a,i)) {
+      unsigned x=v->a, c=v->b;
+      if (v->op!=AIR_SUB && f->v[x].op==AIR_IMM && f->v[c].op!=AIR_IMM) {
+        unsigned tmp=x; x=c; c=tmp;
+      }
+      if (f->v[c].op==AIR_IMM && !f->v[c].symbol_kind && f->v[x].op!=AIR_IMM &&
+          x>=b->start && x<ext->a && c>=b->start && c<ext->a &&
+          air_int_width(f->v[x].type)>=32) {
+        int64_t sc=(int64_t)(int32_t)(uint32_t)f->v[c].imm;
+        int ok_const=(v->op==AIR_MUL) ? (sc==2 || sc==4 || sc==8) : 1;
+        int c_ready=(air_int_width(f->v[c].type)==64 && (int64_t)f->v[c].imm==sc);
+        if (ok_const && !c_ready && air_int_width(f->v[c].type)==32 &&
+            air_local_only_user(uses,f,b,c,ext->a)) {
+          f->v[c].type=ext->type;
+          f->v[c].imm=(uint64_t)sc;
+          c_ready=1;
+        }
+        if (ok_const && c_ready) {
+          unsigned vid=ext->a;
+          AirOp orig_op=v->op;
+          uint8_t orig_flags=v->flags;
+          int v_line=v->line;
+          unsigned v_dbg=v->debug_location;
+          f->v[vid]=(AirValue){.op=AIR_SEXT,.type=ext->type,.a=x,.aux=4,
+                               .line=v_line,.debug_location=v_dbg};
+          *ext=(AirValue){.op=orig_op,.type=ext->type,.a=vid,.b=c,
+                          .flags=(uint8_t)(orig_flags|AIR_FLAG_NSW|AIR_FLAG_NSW32),
+                          .line=ext->line,.debug_location=ext->debug_location};
+          air_local_new_use(uses,c);
+          return i;
+        }
+      }
+    }
+  }
   if (v->op!=AIR_LOAD || (v->aux&~31) || air_int_width(v->type)!=64) return i;
   unsigned bytes=(unsigned)v->aux&15u, is_signed=(unsigned)v->aux&16u;
   if (width<bytes || (bytes!=1 && bytes!=2 && bytes!=4)) return i;

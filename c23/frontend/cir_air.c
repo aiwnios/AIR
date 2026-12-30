@@ -348,6 +348,7 @@ static unsigned cir_emit_scalar(void *ctx,AirValue v) {
   Fn *s=ctx;
   if(s->shared_mem_tag&&(v.op==AIR_LOAD||v.op==AIR_STORE))v.imm=s->shared_mem_tag;
   unsigned id=put(s,v.op,v.type,v.a,v.b,v.aux,v.imm);
+  s->f.v[id].flags=v.flags;
   /* First emitted value of a shared node is its memory/result op; keep it
      for the scheduler hazard certificate (0 is a valid AIR value id). */
   if(s->cur_shared_id>0&&s->shared_air_ids&&s->shared_air_ids[s->cur_shared_id]<0)

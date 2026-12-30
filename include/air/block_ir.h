@@ -3658,12 +3658,44 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
             continue;
           }
         }
+        /* NSW32 SEXT(4) elision using tracked AirVar sign-extension proofs:
+         * e.g. loop IV `i` proven sext32 -> `SEXT(ADD.nsw32(VGET(i), 1), 4)`
+         * equals `ADD.nsw32(VGET(i), 1)` with zero movsxd in the loop. */
+        if (v->op == AIR_SEXT && v->aux == 4 && tracked_vars &&
+            air_int_width(v->type) == 64 && air_int_width(a->type) == 64 &&
+            air_val_has_nsw32(a) && !a->aux && !a->symbol_kind) {
+          unsigned oa = a->a, ob = a->b;
+          int a_ok = air_kb_ext_mask_has(air_kb_ext_mask(air_kb_value(f, oa, NULL, 0, 3)), 1, 4);
+          if (!a_ok && f->v[oa].op == AIR_VGET && air_int_width(f->v[oa].type) == 64 &&
+              var_init[f->v[oa].imm] && var_seen_set[f->v[oa].imm])
+            a_ok = air_kb_ext_mask_has(var_ext_mask[f->v[oa].imm], 1, 4);
+          if (a->op == AIR_NEG && a_ok) {
+            source[i] = v->a;
+            continue;
+          }
+          if ((a->op == AIR_ADD || a->op == AIR_SUB || a->op == AIR_MUL) && a_ok) {
+            int b_ok = air_kb_ext_mask_has(air_kb_ext_mask(air_kb_value(f, ob, NULL, 0, 3)), 1, 4);
+            if (!b_ok && f->v[ob].op == AIR_VGET && air_int_width(f->v[ob].type) == 64 &&
+                var_init[f->v[ob].imm] && var_seen_set[f->v[ob].imm])
+              b_ok = air_kb_ext_mask_has(var_ext_mask[f->v[ob].imm], 1, 4);
+            if (b_ok) {
+              source[i] = v->a;
+              continue;
+            }
+          }
+        }
         if (AIR_ENABLE_LOCAL_COMBINE) {
           unsigned kept = air_local_extend(f, b, &local, &cache, i);
           if (kept != i) { source[i] = kept; continue; }
+          if (v->op != AIR_ZEXT && v->op != AIR_SEXT) {
+            arity = air_arity(v->op);
+            a = &f->v[v->a];
+            rhs = arity >= 2 ? &f->v[v->b] : a;
+          }
         }
         /* Truncation composition across extensions. */
-        if ((a->op == AIR_ZEXT || a->op == AIR_SEXT) &&
+        if ((v->op == AIR_ZEXT || v->op == AIR_SEXT) &&
+            (a->op == AIR_ZEXT || a->op == AIR_SEXT) &&
             (v->aux == 1 || v->aux == 2 || v->aux == 4) &&
             (a->aux == 1 || a->aux == 2 || a->aux == 4)) {
           if (a->type == v->type && v->aux >= a->aux &&

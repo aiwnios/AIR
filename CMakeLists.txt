@@ -636,6 +636,8 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/frame_slp.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_canonical_scalar_load COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/canonical_scalar_load.py" "$<TARGET_FILE:aircc>")
+    add_test(NAME air_c23_nsw_addr_fold COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/nsw_addr_fold.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_product_factor COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/product-factor/check.sh"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")

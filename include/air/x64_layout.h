@@ -1151,7 +1151,9 @@ static int x64_addr_absorb(const AirFunction *f, const AirAllocation *a,
         !(is_root && v->op == AIR_ADD && v->a == v->b && st->base == X64_ADDR_NONE)) {
       X64AddrBuild snap = *st;
       if (is_root || x64_addr_kill_push(st, id)) {
-        /* Distributive fold: ((idx + c) << s) == (idx << s) + (c << s) mod 2^64. */
+        /* Distributive fold: ((idx + c) << s) == (idx << s) + (c << s) mod 2^64.
+         * Also look through SEXT(4) over an NSW32 displaced index when the base
+         * index is already proven sign-extended 32-bit. */
         unsigned ibase = 0;
         int32_t idisp = 0;
         if (ssrc >= b->start && ssrc < id && a->last[ssrc] &&
@@ -1167,6 +1169,29 @@ static int x64_addr_absorb(const AirFunction *f, const AirAllocation *a,
             st->scale = sscale;
             st->udisp += (uint64_t)scaled_c;
             return 1;
+          }
+        }
+        if (ssrc >= b->start && ssrc < id && a->last[ssrc] &&
+            a->spill[ssrc] == -1 && uc[ssrc - b->start] == 1 &&
+            f->v[ssrc].op == AIR_SEXT && f->v[ssrc].aux == 4 &&
+            air_int_width(f->v[ssrc].type) == 64 && st->nkilled + 1u < 8u) {
+          unsigned inner = f->v[ssrc].a;
+          if (inner >= b->start && inner < ssrc && a->last[inner] &&
+              a->spill[inner] == -1 && air_val_has_nsw32(&f->v[inner]) &&
+              x64_displaced_address(f, inner, &ibase, &idisp) &&
+              ibase >= b->start && ibase < inner && a->last[ibase] &&
+              a->spill[ibase] == -1 && f->v[ibase].op != AIR_IMM &&
+              air_kb_ext_mask_has(air_kb_ext_mask(air_kb_value(f, ibase, NULL, 0, 3)), 1, 4)) {
+            int64_t scaled_c = (int64_t)idisp * (INT64_C(1) << sscale);
+            if (scaled_c >= INT32_MIN && scaled_c <= INT32_MAX) {
+              x64_addr_kill_push(st, ssrc);
+              if (uc[inner - b->start] == 1 && st->nkilled < 8u)
+                x64_addr_kill_push(st, inner);
+              st->index = ibase;
+              st->scale = sscale;
+              st->udisp += (uint64_t)scaled_c;
+              return 1;
+            }
           }
         }
         if (ssrc >= b->start && ssrc < id && a->last[ssrc] &&

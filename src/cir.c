@@ -1977,8 +1977,15 @@ bool air_cir_lower_node(void *ctx, AirScalarEmit emit,
     case AIR_CIR_OP_BNOT:   aop = AIR_BNOT; break;
     default: return false;
     }
+    uint8_t vflags = 0;
+    if (policy->signed_nsw && (AirCirOp)n->op != AIR_CIR_OP_PTRADD &&
+        vt.kind == AIR_CIR_TY_INT && !is_uns && !(vt.flags & AIR_CIR_TF_BOOL) &&
+        air_op_allows_wrap_flags(aop)) {
+      if (vt.bits == 32u) vflags = (uint8_t)(AIR_FLAG_NSW | AIR_FLAG_NSW32);
+      else if (vt.bits == 64u) vflags = AIR_FLAG_NSW;
+    }
     unsigned raw = emit(ctx, (AirValue){
-        .op = aop, .type = at, .a = a, .b = unary ? 0u : b});
+        .op = aop, .type = at, .a = a, .b = unary ? 0u : b, .flags = vflags});
     *result_out = cir_normalize_value(ctx, emit, policy, raw, vt);
     return true;
   }
