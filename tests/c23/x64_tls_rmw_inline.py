@@ -209,6 +209,20 @@ PyObj *my_float_from_double(double fval) {
 void my_float_exact_dealloc(PyObj *obj) {
     fl_free(fl_get(), obj, 100, ext_free);
 }
+
+void py_incref_u32_cmp(PyObj *op) {
+    uint32_t cur = op->ob_refcnt;
+    uint32_t next = cur + 1;
+    if ((uint64_t)cur >= 0xc0000000ULL) return;
+    op->ob_refcnt = next;
+}
+
+int py_incref_u32_lhs(PyObj *op) {
+    uint32_t cur = op->ob_refcnt;
+    if (0xc0000000ULL <= (uint64_t)cur) return 1;
+    op->ob_refcnt = cur + 1;
+    return 0;
+}
 """
 
 RMW_AND_FLOAT_HOST_C = r"""
@@ -245,6 +259,8 @@ extern void rmw_alias_hazard(int64_t *, int64_t *);
 extern void rmw_volatile_inc(volatile int64_t *);
 extern PyObj *my_float_from_double(double);
 extern void my_float_exact_dealloc(PyObj *);
+extern void py_incref_u32_cmp(PyObj *);
+extern int py_incref_u32_lhs(PyObj *);
 
 int main(void) {
     Counter c = {10, 2, 0};
@@ -291,6 +307,18 @@ int main(void) {
         void *p = main_interp.floats.freelist;
         main_interp.floats.freelist = *(void **)p;
         free(p);
+    }
+
+    /* Verify narrowed 32-bit unsigned compare against 0xc0000000 across sign boundary. */
+    static const uint32_t rc_in[] = {0u, 1u, 0x7fffffffu, 0x80000000u, 0xbfffffffu, 0xc0000000u, 0xffffffffu};
+    static const uint32_t rc_ex[] = {1u, 2u, 0x80000000u, 0x80000001u, 0xc0000000u, 0xc0000000u, 0xffffffffu};
+    for (size_t i = 0; i < sizeof(rc_in)/sizeof(rc_in[0]); i++) {
+        PyObj o1 = {rc_in[i], 0, NULL};
+        py_incref_u32_cmp(&o1);
+        if (o1.ob_refcnt != rc_ex[i]) return 20 + (int)i;
+        PyObj o2 = {rc_in[i], 0, NULL};
+        int imm = py_incref_u32_lhs(&o2);
+        if (o2.ob_refcnt != rc_ex[i] || imm != (rc_in[i] >= 0xc0000000u)) return 30 + (int)i;
     }
     return 0;
 }
@@ -476,6 +504,11 @@ def main() -> int:
             extract_fn(dis, "rmw_alias_hazard")
         assert not re.search(r"\b(inc|dec|add)[lq]\s+.*\(", extract_fn(dis, "rmw_volatile_inc")), \
             extract_fn(dis, "rmw_volatile_inc")
+
+        for fn_name in ("py_incref_u32_cmp", "py_incref_u32_lhs"):
+            body = extract_fn(dis, fn_name)
+            assert re.search(r"\bcmp[l]?\s+\$0xc0000000,", body), (fn_name, body)
+            assert not re.search(r"\bmov\s+\$0xc0000000,", body), (fn_name, body)
 
         flt_from = extract_fn(dis, "my_float_from_double")
         assert "R_X86_64_GOTTPOFF" in flt_from and "__tls_get_addr" not in flt_from, flt_from

@@ -6078,6 +6078,51 @@ static inline AirCc x64_signed_to_unsigned_cc(AirCc cc) {
   }
 }
 
+static AirCc x64_cmp_value_ex(X64Stream *s, const AirFunction *f,
+                              const AirAllocation *a, const X64Layout *L,
+                              const uint8_t *var_zext, const AirValue *cmp,
+                              int *narrowed_out) {
+  AirCc cc = (AirCc)cmp->aux;
+  if (narrowed_out) *narrowed_out = 0;
+  int wide = air_int_width(f->v[cmp->a].type) != 32;
+  const AirValue *lhs_v = &f->v[cmp->a];
+  const AirValue *rhs_v = &f->v[cmp->b];
+  if (wide) {
+    /* Narrow 64-bit compares between a proven zero-extended u32 value and an
+     * unsigned 32-bit constant in [2^31, 2^32-1] to a 32-bit CMP imm32.
+     * Both operands lie in [0, UINT32_MAX] (sign bit 63 == 0), so signed and
+     * unsigned 64-bit comparisons agree with unsigned 32-bit CMP (avoiding a
+     * scratch constant load, e.g. CPython Py_INCREF `rc >= 0xc0000000u`). */
+    if (rhs_v->op == AIR_IMM && rhs_v->symbol_kind == AIR_SYMBOL_NONE &&
+        rhs_v->imm <= UINT32_MAX &&
+        ((int64_t)rhs_v->imm < INT32_MIN || (int64_t)rhs_v->imm > INT32_MAX) &&
+        x64_val_already_zext_var(f, var_zext, cmp->a, 4)) {
+      unsigned lhs = x64_read_gpr(s, f, a, L, cmp->a, L->tmp0);
+      if (cc == AIR_CC_SLT || cc == AIR_CC_SLE ||
+          cc == AIR_CC_SGT || cc == AIR_CC_SGE)
+        cc = x64_signed_to_unsigned_cc(cc);
+      x64_alu_imm_width(s, 7 /* cmp */, lhs, (int32_t)(uint32_t)rhs_v->imm, 0);
+      if (narrowed_out) *narrowed_out = 1;
+      return cc;
+    }
+    if (lhs_v->op == AIR_IMM && lhs_v->symbol_kind == AIR_SYMBOL_NONE &&
+        lhs_v->imm <= UINT32_MAX &&
+        ((int64_t)lhs_v->imm < INT32_MIN || (int64_t)lhs_v->imm > INT32_MAX) &&
+        x64_val_already_zext_var(f, var_zext, cmp->b, 4)) {
+      unsigned rhs = x64_read_gpr(s, f, a, L, cmp->b, L->tmp0);
+      cc = x64_swap_air_cc(cc);
+      if (cc == AIR_CC_SLT || cc == AIR_CC_SLE ||
+          cc == AIR_CC_SGT || cc == AIR_CC_SGE)
+        cc = x64_signed_to_unsigned_cc(cc);
+      x64_alu_imm_width(s, 7 /* cmp */, rhs, (int32_t)(uint32_t)lhs_v->imm, 0);
+      if (narrowed_out) *narrowed_out = 1;
+      return cc;
+    }
+  }
+  x64_cmp_value(s, f, a, L, cmp);
+  return cc;
+}
+
 static inline int x64_has_seg_move_at(const AirFunction *f,
                                       const AirAllocation *a, unsigned pos) {
   return a->nmoves && pos < f->nv && a->move_off[pos] != a->move_off[pos + 1];
@@ -8738,8 +8783,9 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
            * AIR_ICMP (SETcc + MOVZX + MOV do not modify flags). */
           cmp_val = prev_cmp;
         } else if (!x64_cmp_matches_zf(f, v, prev_zf)) {
-          x64_cmp_value(s, f, a, L, v);
-          cmp_val = (int)i;
+          int narrowed = 0;
+          eff_cc = x64_cmp_value_ex(s, f, a, L, sc->var_zext, v, &narrowed);
+          if (!narrowed) cmp_val = (int)i;
         }
         if (flags_copy >= 0 && i == b->result) {
           flags_copy_cc = x64_cc_from_air(eff_cc) + 1u;
@@ -8789,10 +8835,13 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           unsigned cc = 0x5u; /* ne for a materialized boolean */
           if (fused) {
             const AirValue *cmp = &f->v[v->a];
+            AirCc eff_cc = (AirCc)cmp->aux;
             if (!(prev_cmp >= 0 &&
-                  f->v[prev_cmp].a == cmp->a && f->v[prev_cmp].b == cmp->b))
-              x64_cmp_value(s, f, a, L, cmp);
-            cc = x64_cc_from_air((AirCc)cmp->aux);
+                  f->v[prev_cmp].a == cmp->a && f->v[prev_cmp].b == cmp->b)) {
+              int narrowed = 0;
+              eff_cc = x64_cmp_value_ex(s, f, a, L, sc->var_zext, cmp, &narrowed);
+            }
+            cc = x64_cc_from_air(eff_cc);
           }
           int cwide = air_int_width(f->v[v->a].type) != 32;
           int rwide = air_int_width(v->type) != 32;
@@ -11826,7 +11875,8 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
             }
             if (mo.cc_override) eff_cc = (AirCc)(mo.cc_override - 1u);
           } else if (!x64_cmp_matches_zf(f, cv, zf_val)) {
-            x64_cmp_value(s, f, a, L, cv);
+            int narrowed = 0;
+            eff_cc = x64_cmp_value_ex(s, f, a, L, sc->var_zext, cv, &narrowed);
           }
         }
         unsigned cc = (flags_copy >= 0 && flags_copy_cc)
