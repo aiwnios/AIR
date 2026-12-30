@@ -1,0 +1,101 @@
+# Large functions: prove eligibility, then count actual frame traffic
+
+## Exact original comparison
+
+AIR `fb80ff639c1ecbbf6db850109ce2e736e9a2e837`, native SysV x86-64.
+CPython 3.15.3 `3c3c05ec04b647b404a16fc93ec6ab8bd2e1e2d3`; its
+ordinary `Python/ceval.c`, same configured headers, computed-goto dispatch,
+`-fno-omit-frame-pointer -fno-strict-aliasing -DNDEBUG -g -O3 -std=c11`.
+This measures the regular `aircc -c` entry point, not a surrogate IR builder.
+A = stock; S = only the private scalar snapshot flag; R = only resource-shaped
+unified RA; RS = both. No hot helper/list specialization or opcode-specific
+rewrite is involved.
+
+Before scheduling, `_PyEval_EvalFrameDefault` has 4,453 blocks, 65,298 IR
+values and 1,699 variables. The old 4,096-block cliff rejected it. The
+ordinary cross allocator still did useful work: the fallback was not “no
+register allocation.” After lowering the unified candidate has 4,483 blocks
+and 196 opaque mutable names. There are 346,221 intersections in which a
+mutable name enters a block without a local read-before-write requirement.
+Merely raising that block ceiling still overflows the independent 262,144
+interval limit and produces the stock object. R verifies all 368,822 intervals;
+the admission logic is described in [the budget note](x64-unified-ra-budgets.md).
+
+| Evaluator symbol only | A | S | R | RS |
+|---|---:|---:|---:|---:|
+| Text bytes, nm -S | 114082 | 113492 | 85925 | 85360 |
+| Static instructions | 25295 | 25199 | 21725 | 21632 |
+| Prologue stack subtraction (bytes) | 6168 | 5896 | 5560 | 5304 |
+| Instructions naming RBP/RSP memory operands, including LEA | 4622 | 4532 | 3208 | 3123 |
+| Same count excluding LEA and NOP | 4207 | 4146 | 2793 | 2737 |
+| Unconditional JMP / CALL | 2237 / 612 | 2237 / 612 | 2250 / 612 | 2250 / 612 |
+
+Prologue bytes include frontend frame objects; the counts aren't a count of
+compiler spills or of dynamic memory transactions. In stock, 4,440 bytes were
+already reserved by the producer. For the instance-value type guard,
+S captures the exact typed scalar at the memcpy point and removes the private
+store/reload for the version. R changes allocation across the whole evaluator.
+RS **still** re-fetches, unmasks and re-types the escaped owner and retains the
+JE/JMP deopt shape; this is not the GCC memory-compare sequence.
+
+## Isolating generated code from the compiler
+
+Only `ceval.o` was substituted in the exact upstream 201-object interpreter
+link. Randomized per-workload rotations (7 each), CPU 6, shared timing lock,
+logical sibling 7 approximately 98–100% idle at median. Each invocation ran
+the real pyperformance code with its result oracle, with 12 Richards, 160
+DeltaBlue or 5 n-body iterations. Numbers below are paired median PMU changes
+relative to A: **cycles / instructions (%)**. A/A uses a second run of exactly
+the stock executable. The combined result need not equal the sum of the two
+isolated changes.
+
+| | A/A | S | R | RS |
+|---|---:|---:|---:|---:|
+| Richards | −0.16 / 0.00 | +2.49 / −0.88 | −0.38 / −7.33 | −2.42 / −8.21 |
+| DeltaBlue | −0.58 / −0.01 | −1.21 / −1.31 | −5.17 / −8.88 | −7.22 / −10.15 |
+| n-body | +0.05 / 0.00 | +1.19 / −0.01 | −9.28 / −8.59 | −10.03 / −8.59 |
+
+R won 7/7 cycles pairs for DeltaBlue and n-body, 4/7 for Richards. The smaller
+Richards result is not a robust cycle win. The frontend feature is independent
+and remains opt-in: the short private-copy sequence is better, but its runtime
+impact alone is not uniformly positive. Do not extrapolate these numbers to a
+GCC comparison, different AIR revision, or the cost of compiling CPython.
+
+The complete 201-translation-unit executable was also rebuilt with an identical
+source timestamp, independently on each arm. R changed just `Python/ceval.o`
+and `Objects/obmalloc.o`. RS also changed `Objects/floatobject.o`,
+`Objects/memoryobject.o`, and `Python/perf_jit_trampoline.o`. The interpreter
+links all those candidate objects; CPython extension modules/stdlib are the
+same control build. In the 21-module upstream subset, the ceval-only A/R/RS
+each executed 1,639 tests with 227 skips and the same three failing modules.
+The control CPython had intentionally disabled `_testcapi` and
+`_testinternalcapi`; those missing modules account for `test_call`,
+`test_list`, and `test_sys`. This is not a claim that the entire CPython suite
+passes. Independent GCC-oracle matrix: all 44 runs passed (11 workloads from
+10 projects, R/RS, O2/O3). R produced identical executables to stock in
+all 20 project/tier pairs; the interpreter gains are not independent-project
+speedups.
+
+## Why not split every large SSA graph?
+
+Three different operations can be called “splitting.” Adding CFG blocks doesn't
+shorten a value live across all the new edges. Independently allocating each
+block also gives up the global residency this experiment recovered. A safer
+first experiment partitions the **physical occupancy index**, not the logical
+CFG: same object, same chosen register on both sides, no new edge copies.
+Intervals confined to one coordinate region use that region's tree; longer
+intervals stay globally visible. Both trees must be queried; all colored slots
+and cross-region interference must still be verified.
+
+A region-local allocator with genuinely different locations per side is a
+larger, distinct experiment. Compute live-ins/outs over the actual graph
+(including every indirect-target edge), respect the predecessor ordinal of
+each phi, and require a verified parallel-transfer program or agreed
+canonical home on every crossing edge. Don't put moves before a multi-target
+jump if targets need different programs. At unsplittable indirect edges,
+either agree on a common location or keep the connected region global.
+Count dynamic boundary traffic and hot-vs-cold spill costs, not just fewer
+intervals in each region. The existing `x64ra_cfg` and edge verifier already
+provide global predecessor/split-site provenance: reuse those facts rather
+than rebuilding a second SSA or allocator. The global resource guard remains
+the bounded fallback for pathological shapes.
