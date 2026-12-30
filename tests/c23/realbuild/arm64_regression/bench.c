@@ -47,15 +47,9 @@ int main(int argc, char **argv) {
 }
 #elif defined(B_JSON)
 #include "cJSON.h"
+#include "../../../../bench/projects/cases/cjson_fixture.h"
 int main(int argc, char **argv) {
-  size_t cap = 4 << 20;
-  char *s = malloc(cap);
-  CHECK(s);
-  int z = sprintf(s, "[");
-  for (int i = 0; i < 32000; ++i)
-    z += sprintf(s + z, "%s{\"id\":%d,\"name\":\"sample-%d\",\"v\":[1,%d,3],\"ok\":true}",
-                 i ? "," : "", i, i % 19, i % 31);
-  sprintf(s + z, "]");
+  char *s = json_fixture();
   long long sum = 0;
   for (int j = 0; j < loops(argc, argv); ++j) {
     cJSON *v = cJSON_Parse(s);
@@ -69,6 +63,7 @@ int main(int argc, char **argv) {
     cJSON_Delete(v);
   }
   printf("%lld\n", sum);
+  free(s);
   return 0;
 }
 #elif defined(B_XXHASH)

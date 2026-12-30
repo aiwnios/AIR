@@ -62,10 +62,10 @@ int main(int argc,char **argv){FILE *f=fopen(argv[2],"rb");CHECK(f);CHECK(!fseek
  CHECK(frames);printf("%d %016llx\n",frames,(unsigned long long)sig);}
 #elif defined(B_JSON)
 #include "cJSON.h"
-int main(int argc,char **argv){size_t cap=4<<20;char *s=malloc(cap);CHECK(s);int z=0;
- z+=sprintf(s+z,"[");for(int i=0;i<32000;++i)z+=sprintf(s+z,"%s{\"id\":%d,\"name\":\"sample-%d\",\"v\":[1,%d,3],\"ok\":true}",i?",":"",i,i%19,i%31);sprintf(s+z,"]");
+#include "../../../../bench/projects/cases/cjson_fixture.h"
+int main(int argc,char **argv){char *s=json_fixture();
  long long sum=0;for(int j=0;j<atoi(argv[1]);++j){cJSON *v=cJSON_Parse(s);CHECK(v);cJSON *row; cJSON_ArrayForEach(row,v){cJSON *id=cJSON_GetObjectItemCaseSensitive(row,"id");CHECK(id);sum+=id->valueint;}cJSON_Delete(v);}
- printf("%lld\n",sum);}
+ printf("%lld\n",sum);free(s);}
 #elif defined(B_SQLITE)
 #include "sqlite3.h"
 static void sql(sqlite3 *d,const char *q){char *err=0;if(sqlite3_exec(d,q,0,0,&err)!=SQLITE_OK){fprintf(stderr,"%s\n",err?err:sqlite3_errmsg(d));exit(2);}}
