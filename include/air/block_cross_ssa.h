@@ -1499,7 +1499,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
      * lexical block number. A taken edge may now land on a split block. */
     o->source_hints=NULL;
     for(unsigned b=0;b<n;b++){
-      unsigned h=air_source_taken_hint(f,b);if(!h)continue;
+      unsigned h=air_source_taken_hint_threaded(f,b);if(!h)continue;
       unsigned old=g->off[b],bb=block[b];
       if(g->off[b+1]-old!=2||g->to[old+1]!=f->block[b].target)return 0;
       unsigned next=split[old+1]?split[old+1]:block[g->to[old+1]];

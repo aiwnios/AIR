@@ -913,6 +913,30 @@ static inline unsigned air_source_taken_hint(const AirFunction *f,unsigned k) {
      h->edge[k].line!=f->block[k].line||h->edge[k].taken>1001)return 0;
   return h->edge[k].taken;
 }
+/* Follow empty JMP/NEXT trampolines so source branch hints survive jump
+ * threading (air_thread_jumps) without loosening air_source_taken_hint(). */
+static inline unsigned air_source_taken_hint_threaded(const AirFunction *f,unsigned k) {
+  unsigned direct=air_source_taken_hint(f,k);
+  if(direct)return direct;
+  if(!air_function_feature_enabled(f,AIR_OPT_FEATURE_SOURCE_HINTS))return 0;
+  const AirSourceHints *h=f->source_hints;
+  if(!h||!h->edge||h->nb!=f->nb||k>=f->nb||f->block[k].exit!=AIR_JNZ||
+     f->block[k].target>=f->nb||h->edge[k].line!=f->block[k].line||
+     !h->edge[k].taken||h->edge[k].taken>1001)return 0;
+  unsigned cur=h->edge[k].target;
+  for(unsigned hop=0;hop<8&&cur<f->nb&&cur!=f->block[k].target;hop++){
+    const AirBlock *tb=&f->block[cur];
+    if(tb->exit!=AIR_JMP&&tb->exit!=AIR_NEXT)return 0;
+    for(unsigned i=tb->start;i<tb->end;i++){
+      AirOp op=f->v[i].op;
+      if(op!=AIR_NOP&&op!=AIR_IMM)return 0;
+    }
+    unsigned nxt=tb->exit==AIR_JMP?tb->target:cur+1u;
+    if(nxt==cur)return 0;
+    cur=nxt;
+  }
+  return cur==f->block[k].target?h->edge[k].taken:0;
+}
 /* Migrated feature consumers use a legacy request only for unmarked
  * producers. A marked empty feature set is an explicit veto. */
 static inline int air_function_feature_or_legacy(const AirFunction *f, AirOptFeatureId id,

@@ -29,6 +29,7 @@
 #include <string.h>
 
 #include "ir.h"
+#include "closed_elf_labels.h"
 #ifdef AIR_X64_SORT_IMPLEMENT
 #include "sort.h"
 #endif
@@ -108,7 +109,7 @@ static inline void air_x64_icache_cfg_dispose(AirX64IcacheCFG *g) {
   free(g->off);free(g->to);memset(g,0,sizeof *g);
 }
 static inline int air_x64_icache_cfg_build(const AirFunction *f, AirX64IcacheCFG *g) {
-  enum { MAX_BLOCKS=8192, MAX_EDGES=65536 };
+  enum { MAX_BLOCKS=65536, MAX_EDGES=262144 };
   memset(g,0,sizeof *g);
   if (!f || !f->nb || f->nb>MAX_BLOCKS || f->nasms) return 0;
   size_t cap=(size_t)2*f->nb;
@@ -159,12 +160,49 @@ static inline const unsigned *air_x64_icache_succ_view(const AirFunction *f,
   if(g){*n=g->off[k+1]-g->off[k];return g->to+g->off[k];}
   *n=air_x64_icache_succs(f,k,tmp);return tmp;
 }
+/* Static Ball-Larus coldness classification: follow up to 3 empty forwarders
+ * and classify direct exit/trap/indirect blocks (2) vs call / call-to-exit
+ * slow paths like CPython deopt/error handlers (1) vs normal hot blocks (0). */
+static inline unsigned air_x64_icache_block_coldness(const AirFunction *f, unsigned k) {
+  for (unsigned hop = 0; hop < 3 && k < f->nb; hop++) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_RET || b->exit == AIR_TRAP || b->exit == AIR_JMPI) {
+      /* Check if block also executes a call before returning, or is pure exit. */
+      return 2u;
+    }
+    int has_call = 0, has_real = 0;
+    for (unsigned i = b->start; i < b->end; i++) {
+      AirOp op = f->v[i].op;
+      if (op == AIR_NOP || op == AIR_IMM) continue;
+      has_real = 1;
+      if (op == AIR_CALL) { has_call = 1; break; }
+    }
+    if (has_call) return 1u;
+    if (!has_real && (b->exit == AIR_JMP || b->exit == AIR_NEXT)) {
+      unsigned nxt = b->exit == AIR_JMP ? b->target : k + 1u;
+      if (nxt == k || nxt >= f->nb) break;
+      k = nxt;
+      continue;
+    }
+    /* One-hop error stub: e.g. `err = N; goto error;` where `error` calls/exits. */
+    if (b->exit == AIR_JMP && b->target < f->nb && b->target != k &&
+        b->end - b->start <= 6u) {
+      const AirBlock *t = &f->block[b->target];
+      if (t->exit == AIR_RET || t->exit == AIR_TRAP) return 1u;
+      for (unsigned i = t->start; i < t->end; i++)
+        if (f->v[i].op == AIR_CALL) return 1u;
+    }
+    break;
+  }
+  return 0u;
+}
+
 /* Taken-branch probability for JNZ k. Uses attached Q16 probabilities when
  * present, otherwise a conservative static guess. */
 static inline double air_x64_icache_jnz_prob(const AirFunction *f, unsigned k,
                                              int target_is_backedge) {
   if (f->branch_prob) return (double)f->branch_prob[k] / 65536.0;
-  unsigned source=air_source_taken_hint(f,k);
+  unsigned source=air_source_taken_hint_threaded(f,k);
   if(!f->block_counts&&source)return (double)(source-1)/1000.0;
   const AirBlock *b = &f->block[k];
   if (target_is_backedge) return 0.9;
@@ -177,6 +215,10 @@ static inline double air_x64_icache_jnz_prob(const AirFunction *f, unsigned k,
   if (ft_idx < f->nb) {
     const AirBlock *ft = &f->block[ft_idx];
     if (ft->exit == AIR_RET || ft->exit == AIR_TRAP) return 0.8;
+    unsigned tc = air_x64_icache_block_coldness(f, b->target);
+    unsigned fc = air_x64_icache_block_coldness(f, ft_idx);
+    if (tc && !fc) return 0.15;
+    if (fc && !tc) return 0.85;
   }
   return 0.5;
 }
@@ -206,7 +248,7 @@ static inline double air_x64_icache_jnz_prob_cfg(const AirFunction *f,
                                                  unsigned src_rpo, unsigned k) {
   const AirBlock *b = &f->block[k];
   int taken_back = air_x64_icache_is_backedge(f, rpo_index, src_rpo, b->target);
-  if (taken_back || f->branch_prob || (!f->block_counts && air_source_taken_hint(f, k)))
+  if (taken_back || f->branch_prob || (!f->block_counts && air_source_taken_hint_threaded(f, k)))
     return air_x64_icache_jnz_prob(f, k, taken_back);
   unsigned ft = air_jnz_false(b, k);
   if (ft < f->nb && air_x64_icache_is_backedge(f, rpo_index, src_rpo, ft))
@@ -334,6 +376,29 @@ static inline int air_x64_icache_btest(const uint64_t *set, unsigned bit) {
   return (set[bit >> 6] >> (bit & 63)) & 1;
 }
 
+/* Cooper-Harvey-Kennedy immediate-dominator helpers (O(nb) space). */
+static inline unsigned air_x64_icache_idom_intersect(const unsigned *idom,
+                                                     const unsigned *rpo_index,
+                                                     unsigned a, unsigned b) {
+  while (a != b) {
+    while (rpo_index[a] > rpo_index[b]) a = idom[a];
+    while (rpo_index[b] > rpo_index[a]) b = idom[b];
+  }
+  return a;
+}
+static inline int air_x64_icache_doms(const unsigned *idom,
+                                      const unsigned *rpo_index,
+                                      unsigned u, unsigned v) {
+  unsigned vi = rpo_index[v];
+  if (vi == UINT32_MAX || rpo_index[u] == UINT32_MAX) return 0;
+  while (rpo_index[u] > vi) {
+    unsigned p = idom[u];
+    if (p == UINT32_MAX || p == u) return 0;
+    u = p;
+  }
+  return u == v;
+}
+
 /* Natural-loop headers and per-block loop depth from exact dominators.
  * Returns 1 on success. Memory is caller-owned; arrays have nb entries. */
 static inline int air_x64_icache_loops(const AirFunction *f, const unsigned *rpo,
@@ -343,18 +408,17 @@ static inline int air_x64_icache_loops(const AirFunction *f, const unsigned *rpo
                                        const uint32_t *block_bytes,
                                        uint32_t *loop_bytes, unsigned *entry_pred,const AirX64IcacheCFG *cfg) {
   unsigned nb = f->nb, words = (nb + 63) / 64;
-  if (nb > 8192) return 0; /* Keep the quadratic dominator scratch bounded. */
-  uint64_t *dom = (uint64_t *)malloc((size_t)nrpo * words * sizeof *dom);
-  uint64_t *tmp = (uint64_t *)calloc(words, sizeof *tmp);
+  if (nb > 65536) return 0;
+  unsigned *idom = (unsigned *)malloc((size_t)nb * sizeof *idom);
   unsigned *pred_off = (unsigned *)calloc(nb + 1, sizeof *pred_off);
   unsigned *pred = (unsigned *)malloc((cfg?(size_t)cfg->n:(size_t)nb*2) * sizeof *pred);
   unsigned *work = (unsigned *)malloc((size_t)nb * sizeof *work);
   uint8_t *queued = (uint8_t *)calloc(nb, 1);
-  if (!dom || !tmp || !pred_off || !pred || !work || !queued) {
-    free(dom); free(tmp); free(pred_off); free(pred); free(work); free(queued);
+  if (!idom || !pred_off || !pred || !work || !queued) {
+    free(idom); free(pred_off); free(pred); free(work); free(queued);
     return 0;
   }
-  /* Predecessor lists (bounded: each block has at most two successors). */
+  /* Predecessor lists. */
   for (unsigned i = 0; i < nrpo; i++) {
     unsigned k = rpo[i],tmp[2],ns;
     const unsigned *succ=air_x64_icache_succ_view(f,cfg,k,tmp,&ns);
@@ -366,7 +430,7 @@ static inline int air_x64_icache_loops(const AirFunction *f, const unsigned *rpo
   for (unsigned k = 0; k < nb; k++) pred_off[k + 1] += pred_off[k];
   unsigned *fill = (unsigned *)calloc(nb, sizeof *fill);
   if (!fill) {
-    free(dom); free(tmp); free(pred_off); free(pred); free(work); free(queued);
+    free(idom); free(pred_off); free(pred); free(work); free(queued);
     return 0;
   }
   for (unsigned i = 0; i < nrpo; i++) {
@@ -379,44 +443,29 @@ static inline int air_x64_icache_loops(const AirFunction *f, const unsigned *rpo
   }
   free(fill);
 
-  uint64_t *entry = dom; /* dom[i] is the set for rpo[i] */
-  for (unsigned i = 0; i < nrpo; i++) {
-    if (i == 0) {
-      memset(entry, 0, (size_t)words * sizeof *entry);
-      air_x64_icache_bset(entry, rpo[0]);
-    } else {
-      for (unsigned w = 0; w < words; w++) entry[w] = ~UINT64_C(0);
-    }
-    entry += words;
-  }
+  for (unsigned k = 0; k < nb; k++) idom[k] = UINT32_MAX;
+  idom[rpo[0]] = rpo[0];
   int changed = 1;
   for (unsigned iter = 0; changed && iter < 200; iter++) {
     changed = 0;
     for (unsigned i = 1; i < nrpo; i++) {
       unsigned k = rpo[i];
-      uint64_t *d = dom + (size_t)i * words;
-      int have = 0;
-      for (unsigned w = 0; w < words; w++) tmp[w] = ~UINT64_C(0);
+      unsigned new_idom = UINT32_MAX;
       for (unsigned p = pred_off[k]; p < pred_off[k + 1]; p++) {
-        unsigned pi = rpo_index[pred[p]];
-        const uint64_t *pd = dom + (size_t)pi * words;
-        if (!have) {
-          memcpy(tmp, pd, (size_t)words * sizeof *tmp);
-          have = 1;
-        } else {
-          for (unsigned w = 0; w < words; w++) tmp[w] &= pd[w];
-        }
+        unsigned u = pred[p];
+        if (idom[u] == UINT32_MAX) continue;
+        new_idom = new_idom == UINT32_MAX
+            ? u
+            : air_x64_icache_idom_intersect(idom, rpo_index, new_idom, u);
       }
-      if (!have) tmp[0] = 0;
-      air_x64_icache_bset(tmp, k);
-      if (memcmp(d, tmp, (size_t)words * sizeof *d) != 0) {
-        memcpy(d, tmp, (size_t)words * sizeof *d);
+      if (new_idom != UINT32_MAX && idom[k] != new_idom) {
+        idom[k] = new_idom;
         changed = 1;
       }
     }
   }
 
-  if (cfg && changed) {free(dom);free(tmp);free(pred_off);free(pred);free(work);free(queued);return 0;}
+  if (cfg && changed) {free(idom);free(pred_off);free(pred);free(work);free(queued);return 0;}
   memset(headers, 0, (size_t)words * sizeof *headers);
   memset(depth, 0, (size_t)nb * sizeof *depth);
   memset(header_weight, 0, (size_t)nb * sizeof *header_weight);
@@ -430,9 +479,7 @@ static inline int air_x64_icache_loops(const AirFunction *f, const unsigned *rpo
       unsigned v = succ[j];
       unsigned vi = rpo_index[v];
       if (vi == UINT32_MAX) continue;
-      /* A back edge u->v needs v to dominate u (dom[i] is the dominator set
-       * of rpo[i]); testing u in dom(v) would accept forward edges. */
-      if (!air_x64_icache_btest(dom + (size_t)i * words, v)) continue;
+      if (!air_x64_icache_doms(idom, rpo_index, u, v)) continue;
       air_x64_icache_bset(headers, v);
       if (weight && weight[u] > header_weight[v]) header_weight[v] = weight[u];
       unsigned nq = 0;
@@ -467,7 +514,7 @@ static inline int air_x64_icache_loops(const AirFunction *f, const unsigned *rpo
     for (unsigned p=pred_off[h];p<pred_off[h+1];p++) {
       unsigned u=pred[p],ui=rpo_index[u];
       if (ui==UINT32_MAX) {unique=0;break;}
-      if (air_x64_icache_btest(dom+(size_t)ui*words,h)) continue;
+      if (air_x64_icache_doms(idom, rpo_index, u, h)) continue;
       if (entry!=UINT32_MAX && entry!=u) {unique=0;break;}
       entry=u;
     }
@@ -476,7 +523,7 @@ static inline int air_x64_icache_loops(const AirFunction *f, const unsigned *rpo
     if ((b->exit==AIR_JMP && b->target==h) ||
         (b->exit==AIR_NEXT && entry+1==h)) entry_pred[h]=entry;
   }
-  free(dom); free(tmp); free(pred_off); free(pred); free(work); free(queued);
+  free(idom); free(pred_off); free(pred); free(work); free(queued);
   return 1;
 }
 
@@ -976,8 +1023,12 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
   free(sw_indeg);
   x64i_edge_sort(edges, nedges);
 
-  /* ---- Chain build ---- */
-  for (unsigned k = 0; k < nb; k++) { succ[k] = UINT32_MAX; pred[k] = UINT32_MAX; }
+  /* ---- Chain build (O(1) endpoint tracking) ---- */
+  unsigned *chain_head = rpo, *chain_tail = rpo_index;
+  for (unsigned k = 0; k < nb; k++) {
+    succ[k] = UINT32_MAX; pred[k] = UINT32_MAX;
+    chain_head[k] = k; chain_tail[k] = k;
+  }
   for (unsigned e = 0; e < nedges; e++) {
     unsigned u = edges[e].from, v = edges[e].to;
     /* The entry block must stay first: never chain anything in front of it. */
@@ -988,12 +1039,12 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
     if (u != 0 && f->block[u].exit == AIR_JMP && align[v] && loop_depth &&
         loop_depth[u] < loop_depth[v] && edges[e].weight * 2.0 <= weight[v])
       continue;
-    int cycle = 0;
-    for (unsigned x = v; x != UINT32_MAX; x = succ[x])
-      if (x == u) { cycle = 1; break; }
-    if (cycle) continue;
+    if (chain_head[u] == v) continue;
     succ[u] = v;
     pred[v] = u;
+    unsigned h = chain_head[u], t = chain_tail[v];
+    chain_tail[h] = t;
+    chain_head[t] = h;
   }
   AirX64IcacheChain *chains = (AirX64IcacheChain *)malloc(nb * sizeof *chains);
   if (!chains) {
@@ -1112,4 +1163,290 @@ static inline int air_x64_icache_plan_build_mode(const AirFunction *f,
 static inline int air_x64_icache_plan_build(const AirFunction *f,
     unsigned max_align_log2,AirX64IcachePlan *out) {
   return air_x64_icache_plan_build_mode(f,max_align_log2,out,1);
+}
+
+/* Fast O(nb log nb) hot-trace + cold-deopt layout for AOT functions without
+ * loop-header alignment padding. Scales to giant switch and computed-goto
+ * (closed ELF label) evaluators (up to 65536 blocks) so hot guard chains fall
+ * through cleanly and cold deopt/error handlers sink out of line. */
+static inline int air_x64_guard_layout_build(const AirFunction *f,
+                                             const unsigned *label_dest,
+                                             unsigned **order_out,
+                                             unsigned **switch_end_out) {
+  enum { MAX_BLOCKS = 65536, MAX_EDGES = 262144 };
+  *order_out = NULL;
+  if (switch_end_out) *switch_end_out = NULL;
+  if (!f || f->nb < 3 || f->nb > MAX_BLOCKS) return 0;
+  unsigned nb = f->nb;
+  size_t sw_edges = 0;
+  for (unsigned k = 0; k < nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_NEXT && k + 1 >= nb) return 0;
+    if (b->exit == AIR_JNZ && (air_jnz_false(b, k) >= nb || b->target >= nb)) return 0;
+    if (b->exit == AIR_JMP && b->target >= nb) return 0;
+    if (b->exit == AIR_SWITCH) {
+      if (b->target >= f->nswitches || !f->switches) return 0;
+      const AirSwitch *sw = &f->switches[b->target];
+      if (sw->start > f->nswitch_cases || sw->count > f->nswitch_cases - sw->start ||
+          (sw->count && !f->switch_cases) || sw->default_block >= nb ||
+          (size_t)sw->count + 1 > MAX_EDGES - sw_edges)
+        return 0;
+      sw_edges += (size_t)sw->count + 1;
+    } else if (b->exit != AIR_NEXT && b->exit != AIR_JMP && b->exit != AIR_JNZ &&
+               b->exit != AIR_RET && b->exit != AIR_TRAP && b->exit != AIR_JMPI) {
+      return 0;
+    }
+  }
+  uint8_t *is_root = (uint8_t *)calloc(nb, 1);
+  uint8_t *state = (uint8_t *)calloc(nb, 1);
+  unsigned *pending = (unsigned *)calloc(nb, sizeof *pending);
+  unsigned *stack = (unsigned *)malloc(nb * sizeof *stack);
+  unsigned *rpo = (unsigned *)malloc(nb * sizeof *rpo);
+  unsigned *rpo_index = (unsigned *)malloc(nb * sizeof *rpo_index);
+  double *weight = (double *)calloc(nb, sizeof *weight);
+  double *next = (double *)calloc(nb, sizeof *next);
+  double *jnz_p = (double *)calloc(nb, sizeof *jnz_p);
+  unsigned *succ = (unsigned *)malloc(nb * sizeof *succ);
+  unsigned *pred = (unsigned *)malloc(nb * sizeof *pred);
+  AirX64IcacheEdge *edges = (AirX64IcacheEdge *)malloc((size_t)nb * 2u * sizeof *edges);
+  AirX64IcacheChain *chains = (AirX64IcacheChain *)malloc(nb * sizeof *chains);
+  unsigned *order = (unsigned *)malloc(nb * sizeof *order);
+  unsigned *sw_off = f->nswitches ? (unsigned *)calloc(nb + 1u, sizeof *sw_off) : NULL;
+  unsigned *sw_to = (f->nswitches && sw_edges) ? (unsigned *)malloc(sw_edges * sizeof *sw_to) : NULL;
+  unsigned *sw_seen = f->nswitches ? (unsigned *)calloc(nb, sizeof *sw_seen) : NULL;
+  int ok = 0;
+  if (!is_root || !state || !pending || !stack || !rpo || !rpo_index ||
+      !weight || !next || !jnz_p || !succ || !pred || !edges || !chains || !order ||
+      (f->nswitches && (!sw_off || (sw_edges && !sw_to) || !sw_seen)))
+    goto done;
+
+  if (f->nswitches) {
+    unsigned sn = 0;
+    for (unsigned k = 0; k < nb; k++) {
+      sw_off[k] = sn;
+      if (f->block[k].exit != AIR_SWITCH) continue;
+      const AirSwitch *sw = &f->switches[f->block[k].target];
+      unsigned d = sw->default_block;
+      sw_seen[d] = k + 1u;
+      sw_to[sn++] = d;
+      for (unsigned j = 0; j < sw->count; j++) {
+        unsigned t = f->switch_cases[sw->start + j].block;
+        if (t >= nb) goto done;
+        if (sw_seen[t] != k + 1u) {
+          sw_seen[t] = k + 1u;
+          sw_to[sn++] = t;
+        }
+      }
+    }
+    sw_off[nb] = sn;
+  }
+
+  is_root[0] = 1;
+  if (label_dest)
+    for (unsigned k = 0; k < nb; k++)
+      if (label_dest[k]) is_root[k] = 1;
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (f->v[i].op == AIR_LADDR && (unsigned)f->v[i].aux < nb)
+      is_root[(unsigned)f->v[i].aux] = 1;
+  }
+
+  for (unsigned k = 0; k < nb; k++) rpo_index[k] = UINT32_MAX;
+  unsigned nrpo = 0;
+  /* Visit non-entry roots first, then block 0 last, so reversing postorder
+   * places block 0 at rpo[0] and keeps all computed-goto targets reachable. */
+  for (unsigned pass = 0; pass < 2; pass++) {
+    unsigned start = pass == 0 ? 1u : 0u;
+    unsigned end = pass == 0 ? nb : 1u;
+    for (unsigned root = start; root < end; root++) {
+      if (!is_root[root] || state[root]) continue;
+      unsigned sp = 0;
+      state[root] = 1;
+      stack[sp++] = root;
+      while (sp) {
+        unsigned k = stack[sp - 1];
+        const AirBlock *b = &f->block[k];
+        unsigned tmp[2], ns;
+        const unsigned *sv;
+        if (b->exit == AIR_SWITCH && sw_off) {
+          ns = sw_off[k + 1] - sw_off[k];
+          sv = sw_to + sw_off[k];
+        } else {
+          ns = air_x64_icache_succs(f, k, tmp);
+          sv = tmp;
+        }
+        int pushed = 0;
+        while (pending[k] < ns) {
+          unsigned t = sv[pending[k]++];
+          if (state[t]) continue;
+          state[t] = 1;
+          stack[sp++] = t;
+          pushed = 1;
+          break;
+        }
+        if (pushed) continue;
+        state[k] = 2;
+        sp--;
+        rpo[nrpo++] = k;
+      }
+    }
+  }
+  if (!nrpo) goto done;
+  for (unsigned i = 0; i < nrpo / 2; i++) {
+    unsigned t = rpo[i];
+    rpo[i] = rpo[nrpo - 1 - i];
+    rpo[nrpo - 1 - i] = t;
+  }
+  for (unsigned i = 0; i < nrpo; i++) rpo_index[rpo[i]] = i;
+
+  int have_counts = f->block_counts != NULL;
+  if (have_counts) {
+    double total = 0;
+    for (unsigned k = 0; k < nb; k++) {
+      weight[k] = (double)f->block_counts[k];
+      total += weight[k];
+    }
+    if (total <= 0) have_counts = 0;
+    else weight[0] = weight[0] > 0 ? weight[0] : 1.0;
+  }
+  if (!have_counts) {
+    for (unsigned i = 0; i < nrpo; i++) {
+      unsigned k = rpo[i];
+      const AirBlock *b = &f->block[k];
+      if (b->exit == AIR_JNZ && air_jnz_false(b, k) < nb && b->target < nb) {
+        double p = air_x64_icache_jnz_prob_cfg(f, rpo_index, i, k);
+        jnz_p[k] = p < 0 ? 0 : p > 1 ? 1 : p;
+      }
+    }
+    for (unsigned k = 0; k < nb; k++)
+      if (is_root[k]) weight[k] = 1.0;
+    unsigned max_iter = nb > 4096 ? 8u : 32u;
+    for (unsigned iter = 0; iter < max_iter; iter++) {
+      memset(next, 0, nb * sizeof *next);
+      for (unsigned k = 0; k < nb; k++)
+        if (is_root[k]) next[k] = 1.0;
+      for (unsigned i = 0; i < nrpo; i++) {
+        unsigned k = rpo[i];
+        double wk = weight[k];
+        if (wk <= 0) continue;
+        const AirBlock *b = &f->block[k];
+        if (b->exit == AIR_JNZ && air_jnz_false(b, k) < nb && b->target < nb) {
+          unsigned ft = air_jnz_false(b, k);
+          double p = jnz_p[k];
+          next[ft] += wk * (1.0 - p);
+          next[b->target] += wk * p;
+        } else if (b->exit == AIR_SWITCH && sw_off) {
+          unsigned ns = sw_off[k + 1] - sw_off[k];
+          double ew = ns ? wk / (double)ns : 0.0;
+          for (unsigned j = sw_off[k]; j < sw_off[k + 1]; j++)
+            next[sw_to[j]] += ew;
+        } else {
+          unsigned tmp[2], ns = air_x64_icache_succs(f, k, tmp);
+          for (unsigned j = 0; j < ns; j++) next[tmp[j]] += wk;
+        }
+      }
+      double delta = 0;
+      for (unsigned k = 0; k < nb; k++) {
+        if (next[k] > 1e12) next[k] = 1e12;
+        double d = next[k] - weight[k];
+        delta += d < 0 ? -d : d;
+      }
+      double *swp = weight; weight = next; next = swp;
+      if (delta < 1e-6) break;
+    }
+  }
+
+  unsigned nedges = 0;
+  for (unsigned k = 0; k < nb; k++) {
+    if (weight[k] <= 0) continue;
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_JNZ && air_jnz_false(b, k) < nb && b->target < nb) {
+      unsigned ft = air_jnz_false(b, k);
+      double p;
+      if (have_counts && f->branch_prob) p = (double)f->branch_prob[k] / 65536.0;
+      else if (have_counts) {
+        double sum = weight[ft] + weight[b->target];
+        p = sum > 0 ? weight[b->target] / sum : 0.5;
+      } else p = jnz_p[k];
+      if (b->target == ft) {
+        edges[nedges++] = (AirX64IcacheEdge){k, ft, weight[k]};
+      } else {
+        if (weight[ft] > 0) edges[nedges++] = (AirX64IcacheEdge){k, ft, weight[k] * (1.0 - p)};
+        if (weight[b->target] > 0) edges[nedges++] = (AirX64IcacheEdge){k, b->target, weight[k] * p};
+      }
+    } else if (b->exit == AIR_JMP && b->target < nb && weight[b->target] > 0) {
+      edges[nedges++] = (AirX64IcacheEdge){k, b->target, weight[k]};
+    } else if (b->exit == AIR_NEXT && k + 1 < nb && weight[k + 1] > 0) {
+      edges[nedges++] = (AirX64IcacheEdge){k, k + 1, weight[k]};
+    }
+  }
+  x64i_edge_sort(edges, nedges);
+
+  /* O(1) Pettis-Hansen chain build using rpo/rpo_index as head/tail arrays. */
+  unsigned *chain_head = rpo, *chain_tail = rpo_index;
+  for (unsigned k = 0; k < nb; k++) {
+    succ[k] = UINT32_MAX; pred[k] = UINT32_MAX;
+    chain_head[k] = k; chain_tail[k] = k;
+  }
+  for (unsigned e = 0; e < nedges; e++) {
+    unsigned u = edges[e].from, v = edges[e].to;
+    if (u == v || v == 0 || succ[u] != UINT32_MAX || pred[v] != UINT32_MAX) continue;
+    if (chain_head[u] == v) continue;
+    /* Do not glue a cold deopt/call chain onto the end of a hot guard chain
+     * when the edge is cold (< 25% of source weight) and target is cold.
+     * Cold sources (e.g. a deopt handler falling into its unique error stub)
+     * may still chain freely to eliminate trailing jumps. */
+    if (f->block[u].exit == AIR_JNZ && edges[e].weight < weight[u] * 0.25 &&
+        air_x64_icache_block_coldness(f, v) && !air_x64_icache_block_coldness(f, u))
+      continue;
+    succ[u] = v;
+    pred[v] = u;
+    unsigned h = chain_head[u], t = chain_tail[v];
+    chain_tail[h] = t;
+    chain_head[t] = h;
+  }
+
+  /* Sort chains by max block weight (so cold multi-block error/deopt tails
+   * sink cleanly behind every hot handler chain, breaking ties by source order). */
+  unsigned nchains = 0;
+  for (unsigned k = 0; k < nb; k++) {
+    if (pred[k] != UINT32_MAX) continue;
+    double mw = 0;
+    for (unsigned x = k; x != UINT32_MAX; x = succ[x]) {
+      double wx = weight[x];
+      if (wx > mw) mw = wx;
+    }
+    chains[nchains++] = (AirX64IcacheChain){k, mw};
+  }
+  x64i_chain_sort(chains, nchains);
+  for (unsigned c = 0; c < nchains; c++) {
+    if (chains[c].head == 0 && c) {
+      AirX64IcacheChain t = chains[0];
+      chains[0] = chains[c];
+      chains[c] = t;
+      break;
+    }
+  }
+  unsigned n = 0;
+  int moved = 0;
+  for (unsigned c = 0; c < nchains; c++)
+    for (unsigned x = chains[c].head; x != UINT32_MAX; x = succ[x]) {
+      moved |= (x != n);
+      order[n++] = x;
+    }
+  if (n != nb || order[0] != 0 || !moved) goto done;
+
+  if (f->nswitches && switch_end_out) {
+    unsigned *se = (unsigned *)calloc(nb, sizeof *se);
+    if (!se) goto done;
+    *switch_end_out = se;
+  }
+  *order_out = order;
+  order = NULL;
+  ok = 1;
+done:
+  free(is_root); free(state); free(pending); free(stack);
+  free(rpo); free(rpo_index); free(weight); free(next); free(jnz_p);
+  free(succ); free(pred); free(edges); free(chains); free(order);
+  free(sw_off); free(sw_to); free(sw_seen);
+  return ok;
 }

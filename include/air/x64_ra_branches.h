@@ -35,9 +35,10 @@ static int x64ra_branch_add(const X64Stream *s,X64RaBranch *v,unsigned n,unsigne
 /* Returns 0 only for a failed postcondition AFTER editing the private trial;
  * the caller then discards its complete machine image. Every admission
  * veto is before edits and retains the original full-width branches. */
-static int x64ra_finalize_branches_meta(AirFunction *f,AirOffsets *off,X64Stream *s,X64FpPool *pool,
-    const X64PgoFixup *physical,unsigned nf,unsigned trace,X64MetaBuf *meta){
-  if(!f->nb||f->nb>16384||s->len>INT32_MAX||(!physical&&nf)||nf>2u*f->nb||
+static inline int x64ra_finalize_branches_full(AirFunction *f,AirOffsets *off,X64Stream *s,X64FpPool *pool,
+    const X64PgoFixup *physical,unsigned nf,unsigned trace,X64MetaBuf *meta,
+    unsigned *switch_end,unsigned shared_epilogue){
+  if(!f->nb||f->nb>65536||s->len>INT32_MAX||(!physical&&nf)||nf>2u*f->nb||
      f->x64_place_raw||f->has_setjmp||f->x64_gnu_setjmp)return 1;
   for(unsigned j=0;j<f->nasms;j++)if(!air_x64_elf_label(f->asms+j))return 1;
   unsigned size=s->len,n=0,shorts=0,it=0;int ok=1;
@@ -45,7 +46,11 @@ static int x64ra_finalize_branches_meta(AirFunction *f,AirOffsets *off,X64Stream
   if(physical){
     for(unsigned j=0;j<nf;j++){
       unsigned t=physical[j].target;
-      if(t>=f->nb||!x64ra_branch_add(s,v,n,physical[j].site,off->block[t],0))goto done;
+      unsigned target_off;
+      if(t<f->nb)target_off=off->block[t];
+      else if(t==f->nb&&shared_epilogue<=size)target_off=shared_epilogue;
+      else goto done;
+      if(!x64ra_branch_add(s,v,n,physical[j].site,target_off,0))goto done;
       ++n;
     }
   }else for(unsigned k=0;k<f->nb;k++){
@@ -67,6 +72,7 @@ static int x64ra_finalize_branches_meta(AirFunction *f,AirOffsets *off,X64Stream
   for(unsigned k=0,cur=0;k<f->nb;k++){
     unsigned b0=off->block[k],e0=off->end[k];
     if(b0>size||e0>size){free(tidx);goto done;}
+    if(switch_end&&switch_end[k]&&!x64ra_whole(v,n,switch_end[k],0,size)){free(tidx);goto done;}
     if(k&&b0<off->block[k-1]){
       if(!x64ra_whole(v,n,b0,0,size)||!x64ra_whole(v,n,e0,0,size)){free(tidx);goto done;}
       continue;
@@ -138,6 +144,7 @@ static int x64ra_finalize_branches_meta(AirFunction *f,AirOffsets *off,X64Stream
     unsigned c2=cur;
     while(c2<n&&v[c2].end<=e0)++c2;
     off->end[k]=e0-(c2?v[c2-1].removed:0u);
+    if(switch_end&&switch_end[k])X64RA_MAP(switch_end[k]);
   }
   for(unsigned j=0;j<off->nblob_refs;j++)X64RA_MAP(off->blob_refs[j].site);
   for(unsigned j=0;j<off->nladdr_refs;j++)X64RA_MAP(off->laddr_refs[j].site);
@@ -151,7 +158,11 @@ static int x64ra_finalize_branches_meta(AirFunction *f,AirOffsets *off,X64Stream
   if(trace)fprintf(stderr,"ssa-branches branches=%u short=%u bytes_removed=%u rounds=%u\n",n,shorts,dropped,it);
 done:free(v);return ok;
 }
+static inline int x64ra_finalize_branches_meta(AirFunction *f,AirOffsets *off,X64Stream *s,X64FpPool *pool,
+    const X64PgoFixup *physical,unsigned nf,unsigned trace,X64MetaBuf *meta){
+  return x64ra_finalize_branches_full(f,off,s,pool,physical,nf,trace,meta,NULL,UINT32_MAX);
+}
 static inline int x64ra_finalize_branches(AirFunction *f,AirOffsets *off,X64Stream *s,X64FpPool *pool,
     const X64PgoFixup *physical,unsigned nf,unsigned trace){
-  return x64ra_finalize_branches_meta(f,off,s,pool,physical,nf,trace,NULL);
+  return x64ra_finalize_branches_full(f,off,s,pool,physical,nf,trace,NULL,NULL,UINT32_MAX);
 }
