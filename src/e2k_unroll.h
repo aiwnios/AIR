@@ -19,6 +19,7 @@ typedef struct {
   AirValue bound_address, iv_address;
   unsigned frame_iv;
   unsigned is_signed;
+  unsigned iv_width;
 } E2kLoop;
 
 static unsigned e2k_loop_peel(const AirFunction *f, unsigned i) {
@@ -35,7 +36,8 @@ static int e2k_loop_imm(const AirFunction *f, unsigned i, uint64_t bits) {
  * HolyC conditions. Otherwise decline; a second composed predicate may
  * encode an additional exit that may not be removed from a wide body. */
 static int e2k_loop_test(const AirFunction *f, const AirBlock *b, int inverted,
-                         unsigned *iv, unsigned *bound, unsigned *is_signed) {
+                         unsigned *iv, unsigned *bound, unsigned *is_signed,
+                         unsigned *iv_width) {
   unsigned i = e2k_loop_peel(f, b->result);
   for (unsigned n = 0; n < 8; ++n) {
     const AirValue *v = f->v + i;
@@ -55,12 +57,14 @@ static int e2k_loop_test(const AirFunction *f, const AirBlock *b, int inverted,
     }
     if (cc != AIR_CC_SLT && cc != AIR_CC_ULT && cc != AIR_CC_SGT && cc != AIR_CC_UGT)
       return 0;
-    if (air_int_width(f->v[a].type) != 64 || air_int_width(f->v[d].type) != 64)
+    unsigned wa = air_int_width(f->v[a].type), wd = air_int_width(f->v[d].type);
+    if ((wa != 64 && wa != 32) || wa != wd)
       return 0;
     int swap = cc == AIR_CC_SGT || cc == AIR_CC_UGT;
     *iv = swap ? d : a;
     *bound = swap ? a : d;
     *is_signed = cc == AIR_CC_SLT || cc == AIR_CC_SGT;
+    *iv_width = wa;
     return 1;
   }
   return 0;
@@ -75,7 +79,7 @@ static int e2k_loop_op(const AirValue *v) {
   case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
   case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
   case AIR_ICMP: case AIR_SELECT:
-  case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+  case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV: case AIR_FMA:
   case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: case AIR_FCONVERT:
   case AIR_I2F: case AIR_U2F: case AIR_F2I: case AIR_F2U: case AIR_FCMP:
   case AIR_BITCAST_F2I: case AIR_BITCAST_I2F:
@@ -101,7 +105,7 @@ static int e2k_loop_frame(const AirFunction *f, const AirValue *v, int64_t *offs
 static int e2k_loop_read_iv(const AirFunction *f, const E2kLoop *l,
                            const AirValue *v) {
   if (!l->frame_iv) return v->op == AIR_VGET && v->imm == l->iv &&
-                          air_int_width(v->type) == 64;
+                          air_int_width(v->type) == l->iv_width;
   int64_t off;
   return v->op == AIR_LOAD && e2k_loop_frame(f, v, &off) &&
          (uint64_t)off == l->iv_address.imm;
@@ -196,11 +200,11 @@ static int e2k_loop_match(const AirFunction *f, E2kLoop *l, unsigned factor, int
       !((body->exit == AIR_NEXT && l->body+1 == l->test) ||
         (body->exit == AIR_JMP && body->target == l->test))) return 0;
   unsigned iv, bound;
-  if (!e2k_loop_test(f, test, !taken, &iv, &bound, &l->is_signed)) return 0;
+  if (!e2k_loop_test(f, test, !taken, &iv, &bound, &l->is_signed, &l->iv_width)) return 0;
   l->bound = f->v[bound];
   if (l->bound.op == AIR_LOAD) {
     int64_t off;
-    if (!e2k_loop_frame(f, &l->bound, &off)) return 0;
+    if (l->iv_width != 64 || !e2k_loop_frame(f, &l->bound, &off)) return 0;
     l->bound_address = f->v[l->bound.a];
   } else if (l->bound.op != AIR_IMM && l->bound.op != AIR_VGET &&
              !(l->bound.op == AIR_ARG && l->bound.imm < 8)) return 0;
@@ -212,21 +216,22 @@ static int e2k_loop_match(const AirFunction *f, E2kLoop *l, unsigned factor, int
     unsigned stored;
     if (v->op == AIR_VSET) {
       if (l->bound.op == AIR_VGET && l->bound.imm == v->imm) return 0;
-      if (air_int_width(v->type) != 64 || air_int_width(f->vars[v->imm].type) != 64)
+      if (air_int_width(v->type) != l->iv_width ||
+          air_int_width(f->vars[v->imm].type) != l->iv_width)
         continue;
       candidate.frame_iv = 0;
       candidate.iv = (unsigned)v->imm;
       stored = v->a;
     } else if (v->op == AIR_STORE) {
       int64_t off;
-      if (!e2k_loop_frame(f, v, &off)) continue;
+      if (l->iv_width != 64 || !e2k_loop_frame(f, v, &off)) continue;
       candidate.frame_iv = 1;
       candidate.iv_address = f->v[v->a];
       stored = v->b;
     } else continue;
     unsigned update = e2k_loop_peel(f, stored);
     const AirValue *u = f->v+update;
-    if (u->op != AIR_ADD || air_int_width(u->type) != 64) continue;
+    if (u->op != AIR_ADD || air_int_width(u->type) != l->iv_width) continue;
     unsigned a = e2k_loop_peel(f, u->a), b = e2k_loop_peel(f, u->b);
     if (e2k_loop_imm(f, a, 1)) { unsigned tmp=a; a=b; b=tmp; }
     if (!e2k_loop_imm(f, b, 1) || !e2k_loop_read_iv(f, &candidate, f->v+a)) continue;
@@ -287,25 +292,42 @@ static int e2k_find_loop(const AirFunction *f, E2kLoop *l, unsigned factor, int 
       f->bc_fail_fn || f->is_vararg) return 0;
   if (lean && (f->ncalls || !f->nvars || f->nvars>8 || f->nb>8 || f->nv>128 ||
                f->frame_size || f->neg_span || f->extra_frame)) return 0;
+  /* Use AirLoopInfo nesting depth so nested loops prefer unrolling the
+   * innermost natural loop rather than blindly picking the first outer loop. */
+  uint8_t *depths = lean ? NULL : air_loop_depths_for_fn(f, 5u);
+  int found = 0;
+  unsigned best_depth = 0;
+  E2kLoop best = {0};
   for (unsigned k = 0; k+1 < f->nb; ++k) {
     const AirBlock *b = f->block+k;
     if (b->exit != AIR_JNZ || air_jnz_false(b, k) != k + 1u) continue;
     if (lean && (b->target != k || b->end-b->start > 32)) continue;
-    *l = (E2kLoop){.body=b->target, .test=k};
-    if (e2k_loop_match(f, l, factor, 1
+    E2kLoop cand = {.body=b->target, .test=k};
+    if (e2k_loop_match(f, &cand, factor, 1
 #if AIR_EXPERIMENTAL_E2K_PACKED
                        , hard
 #endif
-                      )) return 1;
+                      )) {
+      unsigned d = depths ? depths[cand.body] : 1u;
+      if (!found || d > best_depth) { best = cand; best_depth = d; found = 1; }
+      if (!depths) break;
+      continue;
+    }
     if (lean) continue;
-    *l = (E2kLoop){.body=k+1, .test=k};
-    if (e2k_loop_match(f, l, factor, 0
+    cand = (E2kLoop){.body=k+1, .test=k};
+    if (e2k_loop_match(f, &cand, factor, 0
 #if AIR_EXPERIMENTAL_E2K_PACKED
                        , hard
 #endif
-                      )) return 1;
+                      )) {
+      unsigned d = depths ? depths[cand.body] : 1u;
+      if (!found || d > best_depth) { best = cand; best_depth = d; found = 1; }
+      if (!depths) break;
+    }
   }
-  return 0;
+  free(depths);
+  if (found) *l = best;
+  return found;
 }
 
 /* Restrict exact-only policies to a small, memory-free body.
@@ -409,7 +431,16 @@ static unsigned e2k_loop_exact_trip(const AirFunction *f, const E2kLoop *l,
     const AirValue *v = f->v+j;
     if (v->op != AIR_VSET || v->imm != l->iv) continue;
     const AirValue *value = f->v+e2k_loop_peel(f, v->a);
-    if (value->op != AIR_IMM || air_int_width(value->type) != 64) return 0;
+    if (value->op != AIR_IMM || air_int_width(value->type) != l->iv_width) return 0;
+    if (l->iv_width == 32) {
+      uint32_t mask = l->is_signed ? (UINT32_C(1) << 31) : 0u;
+      uint32_t lo = (uint32_t)value->imm, hi = (uint32_t)l->bound.imm;
+      if ((lo ^ mask) >= (hi ^ mask)) return 0;
+      uint32_t count = hi - lo;
+      if (count > factor) return 0;
+      *first = (uint64_t)lo;
+      return (unsigned)count;
+    }
     uint64_t mask = l->is_signed ? UINT64_C(1)<<63 : 0;
     if ((value->imm^mask) >= (l->bound.imm^mask)) return 0;
     uint64_t count = l->bound.imm-value->imm;
@@ -433,7 +464,8 @@ static int e2k_loop_copy_exact(const AirFunction *f, const E2kLoop *l,
       AirValue v = e2k_loop_rename(f->v[j], delta);
       if (v.op == AIR_VGET && v.imm == l->iv) {
         v.op = AIR_IMM;
-        v.imm = first+i+(j>l->set_iv);
+        uint64_t val = first+i+(j>l->set_iv);
+        v.imm = l->iv_width == 32 ? (uint32_t)val : val;
       } else if (j == l->set_iv && i+1 < n) {
         /* This private SSA variable has no address. There are no calls or
          * observation points; subsequent IV reads were replaced above. */
@@ -492,7 +524,8 @@ static int e2k_loop_copy(const AirFunction *f, const E2kLoop *l, unsigned factor
   if (hard && l->body != l->test && l->old_entry == l->test) enough_cc = AIR_CC_UGE;
 #endif
   const unsigned guard = f->nb, wide = guard+2, start = w->nv;
-  const AirValue fv = {.op=AIR_IMM, .type=AIR_U64, .imm=factor, .line=line};
+  const AirType dist_type = l->iv_width == 32 ? AIR_U32 : AIR_U64;
+  const AirValue fv = {.op=AIR_IMM, .type=dist_type, .imm=factor, .line=line};
   unsigned i;
   if (l->frame_iv) {
     unsigned addr = e2k_loop_emit(w,l->iv_address);
@@ -502,7 +535,7 @@ static int e2k_loop_copy(const AirFunction *f, const E2kLoop *l, unsigned factor
   }
   unsigned bound = e2k_latch_bound(w,l);
   unsigned limit_v = e2k_loop_emit(w, fv);
-  unsigned distance = e2k_loop_emit(w, (AirValue){.op=AIR_SUB, .type=AIR_U64, .a=bound, .b=i, .line=line});
+  unsigned distance = e2k_loop_emit(w, (AirValue){.op=AIR_SUB, .type=dist_type, .a=bound, .b=i, .line=line});
   unsigned enough = e2k_loop_emit(w, (AirValue){.op=AIR_ICMP, .type=AIR_BOOL,
       .a=distance, .b=limit_v, .aux=enough_cc, .line=line});
   unsigned increasing = e2k_loop_emit(w, (AirValue){.op=AIR_ICMP, .type=AIR_BOOL,
@@ -522,7 +555,7 @@ static int e2k_loop_copy(const AirFunction *f, const E2kLoop *l, unsigned factor
   }
   bound = e2k_latch_bound(w,l);
   limit_v = e2k_loop_emit(w, fv);
-  distance = e2k_loop_emit(w, (AirValue){.op=AIR_SUB, .type=AIR_U64, .a=bound, .b=iv_after, .line=line});
+  distance = e2k_loop_emit(w, (AirValue){.op=AIR_SUB, .type=dist_type, .a=bound, .b=iv_after, .line=line});
   enough = e2k_loop_emit(w, (AirValue){.op=AIR_ICMP, .type=AIR_BOOL,
       .a=distance, .b=limit_v, .aux=enough_cc, .line=line});
   e2k_loop_block(w, wide_start, AIR_JNZ, wide, enough, line);
