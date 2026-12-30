@@ -90,7 +90,7 @@ static inline bool air_cfg_commit_phi_merge(AirFunction *f,
   b->target = now.bridge;
   AirCfg cfg;
   uint64_t pred[AIR_CFG_MAX_BLOCKS];
-  bool ok = air_valid(f) && air_cfg_analyze_predecessors(f, &cfg, pred) &&
+  bool ok = (f->skip_verify || air_valid(f)) && air_cfg_analyze_predecessors(f, &cfg, pred) &&
             pred[now.head] == (now.old_pred_head & ~air_cfg_bit(now.from)) &&
             pred[now.bridge] == (now.old_pred_bridge | air_cfg_bit(now.from));
   if (!ok) {

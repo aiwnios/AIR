@@ -46,7 +46,7 @@ static int air_ssa_indirect_targets(const AirFunction *f, unsigned **out,
   for(unsigned k=0;k<f->nb;k++) indirect|=f->block[k].exit==AIR_JMPI;
   if(!indirect) return !f->nasms;
   if(f->has_setjmp||f->x64_gnu_setjmp||f->npins||f->bc_fail_fn||
-     !f->nb||f->nb>AIR_MAX_BLOCKS||(f->nv>65536u&&!air_flow_sparse_dispatch(f)&&!air_flow_enabled())||!air_valid(f)) return 0;
+     !f->nb||f->nb>AIR_MAX_BLOCKS||(f->nv>65536u&&!air_flow_sparse_dispatch(f)&&!air_flow_enabled())||(!f->skip_verify&&!air_valid(f))) return 0;
   int certified=f->nasms!=0;
   if(certified&&(!f->is_aot||!f->asms||f->nasms>f->nb))return 0;
   unsigned *dest=calloc(f->nb,sizeof *dest);

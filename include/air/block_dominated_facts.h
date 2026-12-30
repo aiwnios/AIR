@@ -300,7 +300,7 @@ static inline int air_df_apply_field(AirFunction *f,const AirDfField *p){
     if(air_exit_has_value(b->exit))b->result=map[b->result];
   }
   free(f->v);f->v=nv;f->nv=n;f->vcap=cap;
-  return air_valid(f);
+  return f->skip_verify || air_valid(f);
 }
 
 /* Only on a private trial. Removing edges preserves the original dominance
@@ -327,5 +327,5 @@ static inline int air_df_apply(AirFunction *f,const AirDominatedFacts *d,
   *threads=0;
   if(*fields>=2)while(*threads<4&&air_df_thread(f,f->nvars-*fields))++*threads;
   AirCfg cfg;
-  return (d->fold||*fields)&&air_valid(f)&&(!*threads||air_cfg_analyze(f,&cfg));
+  return (d->fold||*fields)&&(f->skip_verify||air_valid(f))&&(!*threads||air_cfg_analyze(f,&cfg));
 }

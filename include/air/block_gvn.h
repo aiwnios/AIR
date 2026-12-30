@@ -180,7 +180,7 @@ static inline unsigned air_gvn_cached(AirFunction *f,int indirect,AirFlow *flow)
      !f->nvars || f->nvars>AIR_GVN_SLOTS || !f->vars || !f->block || !f->v ||
      f->nasms || f->npins || f->ncalls || f->has_setjmp || f->nswitches ||
      f->ncir_hazard_certs || f->block_counts || f->branch_prob ||
-     f->x64_cfi || f->x64_debug || f->is_vararg || !air_valid(f))return 0;
+     f->x64_cfi || f->x64_debug || f->is_vararg || (!f->skip_verify && !air_valid(f)))return 0;
   AirCfg cfg;
   if(!air_cfg_analyze_predecessors(f,&cfg,NULL))return 0;
   AirGvnKey keys[AIR_GVN_NV+1];

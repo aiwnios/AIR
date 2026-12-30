@@ -113,6 +113,8 @@ typedef struct {
   AirSsaUse *uses;
   uint32_t nuses, use_cap;
   uint8_t uses_valid;
+  uint8_t pruned_clean;
+  uint8_t borrowed_flow;
   /* Stats & budget. */
   uint32_t nphis;
   uint32_t promoted_slots;
@@ -126,7 +128,13 @@ typedef struct {
 
 static inline void air_ssa_free(AirSsa *ssa) {
   if (!ssa) return;
-  air_flow_free(&ssa->flow);
+  if (ssa->borrowed_flow) {
+    if (ssa->flow.queued) memset(ssa->flow.queued, 0, ssa->flow.n);
+    if (ssa->flow.tail) memset(ssa->flow.tail, 0, (size_t)ssa->flow.n * sizeof *ssa->flow.tail);
+    ssa->flow = (AirFlow){0};
+  } else {
+    air_flow_free(&ssa->flow);
+  }
   free(ssa->blocks);
   free(ssa->vals);
   free(ssa->phi_args);
@@ -313,6 +321,7 @@ static inline AirValueId air_ssa_add_inst(AirSsa *ssa, AirBlockId b,
   ssa->vals[id] = tmpl;
   air_ssa_append_inst(ssa, b, id);
   ssa->uses_valid = 0;
+  ssa->pruned_clean = 0;
   return id;
 }
 
@@ -346,6 +355,7 @@ static inline void air_ssa_replace_with(AirSsa *ssa, AirValueId id,
   v->root = rep;
   v->dead = 1;
   ssa->uses_valid = 0;
+  ssa->pruned_clean = 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -354,7 +364,14 @@ static inline void air_ssa_replace_with(AirSsa *ssa, AirValueId id,
 
 static inline int air_ssa_rebuild_flow(AirSsa *ssa) {
   if (!ssa || !ssa->nb || ssa->nb > AIR_MAX_BLOCKS) return 0;
-  air_flow_free(&ssa->flow);
+  if (ssa->borrowed_flow) {
+    if (ssa->flow.queued) memset(ssa->flow.queued, 0, ssa->flow.n);
+    if (ssa->flow.tail) memset(ssa->flow.tail, 0, (size_t)ssa->flow.n * sizeof *ssa->flow.tail);
+    ssa->flow = (AirFlow){0};
+    ssa->borrowed_flow = 0;
+  } else {
+    air_flow_free(&ssa->flow);
+  }
   AirFlow *w = &ssa->flow;
   unsigned n = ssa->nb, edges = 0;
   w->n = n;
@@ -483,9 +500,16 @@ static inline int air_ssa_record_root_use(AirSsa *ssa, AirValueId def,
 
 static inline int air_ssa_rebuild_uses(AirSsa *ssa) {
   if (!ssa || !ssa->flow.idom) return 0;
+  if (ssa->uses_valid && ssa->use_head) return 1;
   free(ssa->use_head);
   ssa->use_head = (uint32_t *)calloc((size_t)ssa->nvals + 1u, sizeof *ssa->use_head);
   if (!ssa->use_head) return 0;
+  if (!ssa->uses && ssa->nvals) {
+    uint32_t est = ssa->nvals * 2u + 32u;
+    void *p = air_ssa_grow(ssa->uses, &ssa->use_cap, est, sizeof *ssa->uses,
+                           8u * AIR_MAX_VALUES);
+    if (p) ssa->uses = (AirSsaUse *)p;
+  }
   ssa->nuses = 0;
 
   for (unsigned b = 0; b < ssa->nb; b++) {
@@ -684,6 +708,7 @@ static inline int air_ssa_prune_dead(AirSsa *ssa) {
   }
   ssa->nphis = nphis;
   ssa->uses_valid = 0;
+  ssa->pruned_clean = 1;
   free(live);
   free(stack);
   return 1;
@@ -827,12 +852,18 @@ static inline int air_ssa_create_phi(AirSsa *ssa, AirBlockId b, AirSlotId slot,
   return 1;
 }
 
-static inline int air_ssa_build(const AirFunction *f, AirSsa *ssa) {
+static inline int air_ssa_build_borrowed(const AirFunction *f,
+                                         AirFlow *borrowed_flow,
+                                         AirSsa *ssa) {
   if (!ssa) return 0;
   *ssa = (AirSsa){0};
   if (!air_ssa_can_build(f)) return 0;
 
-  if (!air_flow_build(f, &ssa->flow, NULL, 0) || !air_flow_index(&ssa->flow)) {
+  if (borrowed_flow && borrowed_flow->idom && borrowed_flow->n == f->nb &&
+      borrowed_flow->block != NULL) {
+    ssa->flow = *borrowed_flow;
+    ssa->borrowed_flow = 1;
+  } else if (!air_flow_build(f, &ssa->flow, NULL, 0) || !air_flow_index(&ssa->flow)) {
     air_ssa_free(ssa);
     return 0;
   }
@@ -1065,7 +1096,10 @@ static inline int air_ssa_build(const AirFunction *f, AirSsa *ssa) {
   free(df);
   free(buf);
 
-  /* 3. Iterative dominator-tree preorder rename (eliminating eligible VSET/VGET/COPY). */
+  /* 3. Iterative dominator-tree preorder rename (eliminating eligible VSET/VGET/COPY).
+   * When borrowed_flow and promoted_slots == 0, there are zero phis and zero
+   * eligible slots; operands were already initialized to orig_id + 1. */
+  if (!(borrowed_flow && ssa->promoted_slots == 0)) {
   uint32_t *rbuf = (uint32_t *)calloc((size_t)ssa->nvals + 1u + s + e + 1u, sizeof *rbuf);
   if (!rbuf) {
     free(edge_of_rev);
@@ -1172,12 +1206,24 @@ static inline int air_ssa_build(const AirFunction *f, AirSsa *ssa) {
     if (!top) break;
   }
   free(rbuf);
+  } else {
+    free(edge_of_rev);
+  }
 
-  if (!air_ssa_prune_dead(ssa)) {
+  int need_prune = !borrowed_flow;
+  if (!need_prune) {
+    for (unsigned bk = 0; bk < n; bk++)
+      if (!g->reachable[bk]) { need_prune = 1; break; }
+  }
+  if (need_prune && !air_ssa_prune_dead(ssa)) {
     air_ssa_free(ssa);
     return 0;
   }
   return 1;
+}
+
+static inline int air_ssa_build(const AirFunction *f, AirSsa *ssa) {
+  return air_ssa_build_borrowed(f, NULL, ssa);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1670,7 +1716,7 @@ static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
   out->branch_prob = NULL;
   out->source_hints = NULL;
 
-  if (!air_ssa_prune_dead(ssa)) return 0;
+  if (!ssa->pruned_clean && !air_ssa_prune_dead(ssa)) return 0;
 
   const AirFlow *g = &ssa->flow;
   unsigned n = ssa->nb, edges = g->off[n];
@@ -1682,11 +1728,11 @@ static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
   AirSsaDestroyCtx d = {.ssa = ssa, .out = out};
   d.home = (uint32_t *)calloc((size_t)ssa->nvals + 1u, sizeof *d.home);
   d.opaque_map = (uint32_t *)calloc(ssa->orig_nvars ? ssa->orig_nvars : 1u, sizeof *d.opaque_map);
-  d.local_val = (uint32_t *)calloc((size_t)ssa->nvals + 1u, sizeof *d.local_val);
+  d.local_val = (uint32_t *)malloc(((size_t)ssa->nvals + 1u) * sizeof *d.local_val);
   d.local_epoch = (uint32_t *)calloc((size_t)ssa->nvals + 1u, sizeof *d.local_epoch);
-  d.snap_val = (uint32_t *)calloc((size_t)ssa->nvals + 1u, sizeof *d.snap_val);
+  d.snap_val = (uint32_t *)malloc(((size_t)ssa->nvals + 1u) * sizeof *d.snap_val);
   d.snap_epoch = (uint32_t *)calloc((size_t)ssa->nvals + 1u, sizeof *d.snap_epoch);
-  d.phi_tmp = (uint32_t *)calloc((size_t)ssa->nvals + 1u, sizeof *d.phi_tmp);
+  d.phi_tmp = (uint32_t *)malloc(((size_t)ssa->nvals + 1u) * sizeof *d.phi_tmp);
 
   if (!block_map || !edge_split || !d.home || !d.opaque_map || !d.local_val ||
       !d.local_epoch || !d.snap_val || !d.snap_epoch || !d.phi_tmp)
@@ -2035,7 +2081,7 @@ static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
   free(d.snap_epoch);
   free(d.phi_tmp);
   air_ssa_coalesce_vars(out, first_ssa_var);
-  if (!air_valid(out)) {
+  if (!out->skip_verify && !air_valid(out)) {
     air_ssa_destroy_free(out);
     return 0;
   }

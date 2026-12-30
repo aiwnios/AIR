@@ -944,5 +944,5 @@ static inline int air_loop_forward_apply(AirFunction *f, const AirLoopForward *p
   free(f->v); free(f->block);
   f->v = nv; f->nv = n; f->vcap = cap_v;
   f->block = nb; f->nb = cap_b; f->bcap = cap_b;
-  return air_valid(f);
+  return f->skip_verify || air_valid(f);
 }

@@ -207,6 +207,8 @@ typedef struct {
   uint32_t *st_off;         /* nb + 1 */
   AirMemStoreRec *stores;
   uint32_t nstores;
+  uint8_t nloads; /* saturated at 2 */
+  uint8_t has_store;
   /* Scratch for backward path-clobber BFS. */
   uint32_t *vis_stamp;      /* nb */
   AirBlockId *vis_queue;    /* nb */
@@ -243,7 +245,7 @@ static inline int air_mem_summary_build(const AirSsa *ssa, const AirAaFacts *fa,
     return 0;
   }
 
-  uint32_t total = 0;
+  uint32_t total = 0, scap = 0;
   for (unsigned b = 0; b < nb; b++) {
     ms->st_off[b] = total;
     if (!ssa->flow.reachable[b]) continue;
@@ -251,13 +253,23 @@ static inline int air_mem_summary_build(const AirSsa *ssa, const AirAaFacts *fa,
     for (AirValueId id = ssa->blocks[b].first_inst; id; id = ssa->vals[id].next) {
       const AirSsaVal *v = &ssa->vals[id];
       if (v->dead) continue;
-      if (v->op == AIR_STORE) {
+      if (v->op == AIR_LOAD) {
+        if (ms->nloads < 2u) ms->nloads++;
+      } else if (v->op == AIR_STORE) {
+        ms->has_store = 1;
         AirMemKey k;
         if (!air_mem_build_key(ssa, v, &k) || bcnt >= 32u) {
           ms->clobber_all[b] = 1;
         } else {
+          if (total == scap) {
+            uint32_t nc = scap ? scap * 2u : 64u;
+            AirMemStoreRec *ns = (AirMemStoreRec *)realloc(ms->stores, (size_t)nc * sizeof *ns);
+            if (!ns) { air_mem_summary_free(ms); return 0; }
+            ms->stores = ns;
+            scap = nc;
+          }
+          ms->stores[total++] = (AirMemStoreRec){.key = k, .orig_id = v->orig_id};
           bcnt++;
-          total++;
         }
       } else if (v->op == AIR_CALL) {
         const AirSsaCall *c = &ssa->calls[v->call_idx];
@@ -277,23 +289,6 @@ static inline int air_mem_summary_build(const AirSsa *ssa, const AirAaFacts *fa,
   }
   ms->st_off[nb] = total;
   ms->nstores = total;
-  if (total) {
-    ms->stores = (AirMemStoreRec *)malloc((size_t)total * sizeof *ms->stores);
-    if (!ms->stores) { air_mem_summary_free(ms); return 0; }
-    uint32_t pos = 0;
-    for (unsigned b = 0; b < nb; b++) {
-      if (!ssa->flow.reachable[b]) continue;
-      unsigned bcnt = 0;
-      for (AirValueId id = ssa->blocks[b].first_inst; id; id = ssa->vals[id].next) {
-        const AirSsaVal *v = &ssa->vals[id];
-        if (v->dead || v->op != AIR_STORE) continue;
-        AirMemKey k;
-        if (!air_mem_build_key(ssa, v, &k) || bcnt >= 32u) continue;
-        ms->stores[pos++] = (AirMemStoreRec){.key = k, .orig_id = v->orig_id};
-        bcnt++;
-      }
-    }
-  }
   return 1;
 }
 
@@ -560,6 +555,11 @@ static inline int air_mem_opt_ssa(AirSsa *ssa, const AirAaFacts *fa,
     if (stats_out) *stats_out = st;
     return 0;
   }
+  if ((!ms.has_store && ms.nloads < 2u) || (!ms.nloads && ms.nstores < 2u)) {
+    air_mem_summary_free(&ms);
+    if (stats_out) *stats_out = st;
+    return 0;
+  }
 
   /* Iterative dominator-tree walk with per-level saved available-memory table. */
   typedef struct {
@@ -570,7 +570,8 @@ static inline int air_mem_opt_ssa(AirSsa *ssa, const AirAaFacts *fa,
   } AirMemFrame;
 
   unsigned nb = ssa->nb;
-  AirMemFrame *stack = (AirMemFrame *)malloc((size_t)nb * sizeof *stack);
+  unsigned stack_cap = nb < 32u ? nb : 32u;
+  AirMemFrame *stack = (AirMemFrame *)malloc((size_t)stack_cap * sizeof *stack);
   if (!stack) {
     air_mem_summary_free(&ms);
     if (stats_out) *stats_out = st;
@@ -591,15 +592,73 @@ static inline int air_mem_opt_ssa(AirSsa *ssa, const AirAaFacts *fa,
       AirMemEntry *avail = fr->avail;
       unsigned navail = fr->navail;
 
-      /* Filter inherited entries from dominating ancestors against CFG path clobbers. */
+      /* Filter inherited entries from dominating ancestors against CFG path clobbers.
+       * By induction on the dominator tree, every inherited entry in `avail` is
+       * already proven unclobbered at exit of `parent = idom[b]`, and every path
+       * from entry to `b` passes through `parent`. Therefore a SINGLE backward BFS
+       * from `b`'s predecessors stopping at `parent` captures every intermediate
+       * block (including backedge cycles re-entering `b`) for ALL entries at once! */
       if (b != 0 && navail) {
-        unsigned kept = 0;
-        for (unsigned j = 0; j < navail; j++) {
-          if (air_mem_path_unclobbered(ssa, fa, &ms, avail[j].def_blk, b,
-                                       &avail[j].key, avail[j].orig_id))
-            avail[kept++] = avail[j];
+        AirBlockId parent_blk = g->idom[b];
+        AirBlockId sole_pred = AIR_FLOW_NONE;
+        unsigned rpreds = 0;
+        for (unsigned j = g->roff[b]; j < g->roff[b + 1u]; j++) {
+          AirBlockId p = g->from[j];
+          if (!g->reachable[p]) continue;
+          if (p != sole_pred) {
+            sole_pred = p;
+            rpreds++;
+          }
         }
-        navail = kept;
+        if (!(rpreds == 1u && sole_pred == parent_blk)) {
+          uint32_t ep = ++ms.epoch;
+          if (!ep) {
+            memset(ms.vis_stamp, 0, (size_t)nb * sizeof *ms.vis_stamp);
+            ep = ++ms.epoch;
+          }
+          unsigned qh = 0, qt = 0, budget = 64u;
+          int clob_all = 0, clob_nonframe = 0, overflow = 0;
+          for (unsigned j = g->roff[b]; j < g->roff[b + 1u]; j++) {
+            AirBlockId p = g->from[j];
+            if (!g->reachable[p] || p == parent_blk || ms.vis_stamp[p] == ep) continue;
+            ms.vis_stamp[p] = ep;
+            ms.vis_queue[qt++] = p;
+          }
+          while (qh < qt) {
+            if (!budget--) { overflow = 1; break; }
+            AirBlockId m = ms.vis_queue[qh++];
+            if (ms.clobber_all[m]) { clob_all = 1; break; }
+            if (ms.clobber_nonframe[m]) clob_nonframe = 1;
+            for (unsigned j = g->roff[m]; j < g->roff[m + 1u]; j++) {
+              AirBlockId p = g->from[j];
+              if (!g->reachable[p] || p == parent_blk || ms.vis_stamp[p] == ep) continue;
+              ms.vis_stamp[p] = ep;
+              ms.vis_queue[qt++] = p;
+            }
+          }
+          if (overflow || clob_all) {
+            navail = 0;
+          } else {
+            unsigned kept = 0;
+            for (unsigned j = 0; j < navail; j++) {
+              if (clob_nonframe && avail[j].key.base_kind != AIR_MEM_BASE_FRAME)
+                continue;
+              int clob = 0;
+              for (unsigned mi = 0; mi < qt && !clob; mi++) {
+                AirBlockId m = ms.vis_queue[mi];
+                for (uint32_t si = ms.st_off[m]; si < ms.st_off[m + 1u]; si++) {
+                  if (air_mem_may_alias(ssa, fa, &avail[j].key, avail[j].orig_id,
+                                        &ms.stores[si].key, ms.stores[si].orig_id)) {
+                    clob = 1;
+                    break;
+                  }
+                }
+              }
+              if (!clob) avail[kept++] = avail[j];
+            }
+            navail = kept;
+          }
+        }
       }
 
       for (AirValueId id = ssa->blocks[b].first_inst; id;) {
@@ -744,6 +803,15 @@ static inline int air_mem_opt_ssa(AirSsa *ssa, const AirAaFacts *fa,
     if (child != AIR_FLOW_NONE) {
       fr->next_child = g->next[child];
       if (sp < nb) {
+        if (sp == stack_cap) {
+          unsigned nc = stack_cap * 2u;
+          if (nc > nb) nc = nb;
+          AirMemFrame *ns = (AirMemFrame *)realloc(stack, (size_t)nc * sizeof *ns);
+          if (!ns) { sp--; if (processed_top > sp) processed_top = sp; continue; }
+          stack = ns;
+          stack_cap = nc;
+          fr = &stack[sp - 1u];
+        }
         AirMemFrame *cf = &stack[sp++];
         cf->block = child;
         cf->next_child = g->child[child];
@@ -758,11 +826,14 @@ static inline int air_mem_opt_ssa(AirSsa *ssa, const AirAaFacts *fa,
   }
 
   free(stack);
+  int had_store = ms.has_store;
   air_mem_summary_free(&ms);
 
   /* Follow-up dead-store passes (exposed by forwarding). */
-  st.dead_stores += air_mem_dse_block_overwrites(ssa, fa);
-  st.dead_stores += air_mem_dse_private_frame(ssa, fa);
+  if (had_store) {
+    st.dead_stores += air_mem_dse_block_overwrites(ssa, fa);
+    st.dead_stores += air_mem_dse_private_frame(ssa, fa);
+  }
 
   if (stats_out) *stats_out = st;
   return (st.loads_forwarded + st.redundant_stores + st.dead_stores) != 0;

@@ -373,7 +373,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
     trial.call_args = ncall_args;
   }
 
-  if (!air_valid(&trial)) goto fail;
+  if (!trial.skip_verify && !air_valid(&trial)) goto fail;
 
   /* Atomic commit into caller-owned heap arrays. */
   free(f->v);
@@ -415,7 +415,10 @@ fail:
 /* Run target-independent Loop Unswitching on `f`.
  * Requires caller-owned heap storage (`f->vcap > 0` and `f->bcap > 0`).
  * Returns 1 if any loop was unswitched. */
-static inline int air_loop_unswitch(AirFunction *f, AirLoopUnswitchStats *stats) {
+static inline int air_loop_unswitch_borrowed(AirFunction *f,
+                                             AirFlow *borrowed_g,
+                                             const AirLoopInfo *borrowed_li,
+                                             AirLoopUnswitchStats *stats) {
   if (stats) *stats = (AirLoopUnswitchStats){0};
   if (!f || !f->v || !f->block || !f->vcap || !f->bcap ||
       f->nb < 3 || f->nb > AIR_UNSWITCH_MAX_BLOCKS ||
@@ -433,12 +436,18 @@ static inline int air_loop_unswitch(AirFunction *f, AirLoopUnswitchStats *stats)
   }
   if (disabled) return 0;
 
-  int has_back = 0;
-  for (unsigned k = 0; k < f->nb; ++k) {
-    if (f->block[k].exit == AIR_JMPI) return 0;
-    if (air_block_has_backedge(&f->block[k], k)) has_back = 1;
+  if (!borrowed_g || !borrowed_li) {
+    int has_back = 0;
+    for (unsigned k = 0; k < f->nb; ++k) {
+      if (f->block[k].exit == AIR_JMPI) return 0;
+      if (air_block_has_backedge(&f->block[k], k)) has_back = 1;
+    }
+    if (!has_back) return 0;
+  } else {
+    if (!borrowed_li->nloops) return 0;
+    for (unsigned k = 0; k < f->nb; ++k)
+      if (f->block[k].exit == AIR_JMPI) return 0;
   }
-  if (!has_back) return 0;
   for (unsigned i = 0; i < f->nv; ++i)
     if (f->v[i].op == AIR_LADDR) return 0;
 
@@ -447,26 +456,36 @@ static inline int air_loop_unswitch(AirFunction *f, AirLoopUnswitchStats *stats)
   unsigned ndone_hdrs = 0;
 
   for (unsigned round = 0; round < AIR_UNSWITCH_MAX_PER_FN; ++round) {
-    AirFlow g = {0};
-    AirLoopInfo li = {0};
-    if (!air_flow_build(f, &g, NULL, 0) || !air_flow_index(&g) ||
-        !air_loop_info_build(f, &g, &li) || !li.nloops) {
-      air_loop_info_free(&li);
-      air_flow_free(&g);
+    AirFlow g_local = {0};
+    AirLoopInfo li_local = {0};
+    int use_borrowed = (round == 0 && borrowed_g && borrowed_li &&
+                        borrowed_g->n == f->nb && borrowed_li->nb == f->nb);
+    AirFlow *gp = use_borrowed ? borrowed_g : &g_local;
+    const AirLoopInfo *lip = use_borrowed ? borrowed_li : &li_local;
+    if (!use_borrowed) {
+      if (!air_flow_build(f, &g_local, NULL, 0) || !air_flow_index(&g_local) ||
+          !air_loop_info_build(f, &g_local, &li_local) || !li_local.nloops) {
+        air_loop_info_free(&li_local);
+        air_flow_free(&g_local);
+        break;
+      }
+    } else if (!lip->nloops) {
       break;
     }
 
     uint8_t *slot_written = f->nvars ? (uint8_t *)calloc(f->nvars, 1) : NULL;
     if (f->nvars && !slot_written) {
-      air_loop_info_free(&li);
-      air_flow_free(&g);
+      if (!use_borrowed) {
+        air_loop_info_free(&li_local);
+        air_flow_free(&g_local);
+      }
       break;
     }
 
     int changed = 0;
     /* Innermost natural loops first. */
-    for (uint32_t lid = li.nloops; lid-- > 0 && !changed;) {
-      const AirLoop *lp = &li.loops[lid];
+    for (uint32_t lid = lip->nloops; lid-- > 0 && !changed;) {
+      const AirLoop *lp = &lip->loops[lid];
       if (lp->first_child != AIR_FLOW_NONE || lp->irreducible ||
           lp->preheader == AIR_FLOW_NONE || lp->pre_edge == AIR_FLOW_NONE ||
           lp->block_cnt < 2u || lp->block_cnt > AIR_UNSWITCH_MAX_LOOP_BLOCKS)
@@ -494,7 +513,7 @@ static inline int air_loop_unswitch(AirFunction *f, AirLoopUnswitchStats *stats)
       int bad_loop = 0;
       if (slot_written) memset(slot_written, 0, f->nvars);
       for (uint32_t bi = 0; bi < lp->block_cnt && !bad_loop; ++bi) {
-        AirBlockId b = li.blocks[lp->block_off + bi];
+        AirBlockId b = lip->blocks[lp->block_off + bi];
         const AirBlock *bb = &f->block[b];
         if (bb->exit == AIR_SWITCH || bb->exit == AIR_JMPI) {
           bad_loop = 1;
@@ -531,16 +550,16 @@ static inline int air_loop_unswitch(AirFunction *f, AirLoopUnswitchStats *stats)
       AirBlockId cand_u = AIR_FLOW_NONE;
       AirUnswCondDag dag = {0};
       for (uint32_t bi = 0; bi < lp->block_cnt; ++bi) {
-        AirBlockId b = li.blocks[lp->block_off + bi];
+        AirBlockId b = lip->blocks[lp->block_off + bi];
         const AirBlock *bb = &f->block[b];
         if (bb->exit != AIR_JNZ) continue;
         AirBlockId yes = bb->target;
         AirBlockId no = air_jnz_false(bb, b);
         if (yes == no) continue;
-        if (!air_loop_contains(&li, lid, yes) || !air_loop_contains(&li, lid, no))
+        if (!air_loop_contains(lip, lid, yes) || !air_loop_contains(lip, lid, no))
           continue;
         dag = (AirUnswCondDag){0};
-        if (air_unsw_collect_cond(f, &g, bb, pre, slot_written, bb->result, &dag, 0) &&
+        if (air_unsw_collect_cond(f, gp, bb, pre, slot_written, bb->result, &dag, 0) &&
             dag.count > 0 && dag.has_runtime_leaf) {
           cand_u = b;
           break;
@@ -549,7 +568,7 @@ static inline int air_loop_unswitch(AirFunction *f, AirLoopUnswitchStats *stats)
       if (cand_u == AIR_FLOW_NONE) continue;
 
       AirBlockId clone_hdr = AIR_FLOW_NONE;
-      if (air_unsw_apply_loop(f, &li, lid, cand_u, &dag, raw_ops, &clone_hdr)) {
+      if (air_unsw_apply_loop(f, lip, lid, cand_u, &dag, raw_ops, &clone_hdr)) {
         total.loops_unswitched++;
         total.blocks_cloned += lp->block_cnt + (!lp->preheader_dedicated ? 1u : 0u);
         total.ops_cloned += raw_ops + dag.count;
@@ -562,8 +581,10 @@ static inline int air_loop_unswitch(AirFunction *f, AirLoopUnswitchStats *stats)
     }
 
     free(slot_written);
-    air_loop_info_free(&li);
-    air_flow_free(&g);
+    if (!use_borrowed) {
+      air_loop_info_free(&li_local);
+      air_flow_free(&g_local);
+    }
     if (!changed) break;
   }
 
@@ -573,6 +594,10 @@ static inline int air_loop_unswitch(AirFunction *f, AirLoopUnswitchStats *stats)
             total.loops_unswitched, total.blocks_cloned, total.ops_cloned,
             f->nv, f->nb);
   return total.loops_unswitched != 0;
+}
+
+static inline int air_loop_unswitch(AirFunction *f, AirLoopUnswitchStats *stats) {
+  return air_loop_unswitch_borrowed(f, NULL, NULL, stats);
 }
 
 /* Private heap-owned copy of the mutable IR arrays (v, block, vars, calls,

@@ -452,7 +452,7 @@ static inline int air_flow_safe_ex(const AirFunction *f,int line_preserving,int 
       if (j >= f->ncalls || !air_flow_charge(&budget, f->calls[j].nargs))
         return 0;
     }
-  if (!air_valid(f))
+  if (!f->skip_verify && !air_valid(f))
     return 0;
   for (unsigned i = 0; i < f->nv; i++)
     switch (f->v[i].op) {

@@ -653,11 +653,74 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
     for(unsigned j=0;j<nw;j++)if(u[j]){queued[b]=1;p->queue[top++]=b;break;}
   }
   memcpy(in,bits,words*sizeof *in);
+  /* Exact JMPI-hub compression for dense computed-goto CFGs: when every
+   * reachable JMPI block jumps to the same target set, merging target->hub
+   * once and broadcasting hub->JMPI yields bit-identical liveness in
+   * O((nt + nj) * nw) instead of O(nt * nj * nw). */
+  uint8_t *is_jmpi=NULL,*is_hub_t=NULL;
+  unsigned *jmpi_list=NULL,nj=0,nhub_t=0;
+  uint64_t *hub_bits=NULL;
+  if(p->roff[nb]>4u*nb+1024u){
+    for(unsigned b=0;b<nb;b++)if(f->block[b].exit==AIR_JMPI)++nj;
+    if(nj>=8u){
+      is_jmpi=calloc(nb,1);is_hub_t=calloc(nb,1);
+      jmpi_list=malloc((size_t)nj*sizeof *jmpi_list);
+      hub_bits=calloc(nw,sizeof *hub_bits);
+      if(is_jmpi&&is_hub_t&&jmpi_list&&hub_bits){
+        unsigned ji=0;
+        for(unsigned b=0;b<nb;b++)if(f->block[b].exit==AIR_JMPI){is_jmpi[b]=1;jmpi_list[ji++]=b;}
+        for(unsigned b=0;b<nb;b++){
+          unsigned cnt=0;
+          for(unsigned e=p->roff[b];e<p->roff[b+1];e++)if(is_jmpi[p->from[e]])++cnt;
+          if(cnt==nj){is_hub_t[b]=1;++nhub_t;}
+        }
+        if(nhub_t<8u){free(is_jmpi);free(is_hub_t);free(jmpi_list);free(hub_bits);is_jmpi=is_hub_t=NULL;jmpi_list=NULL;hub_bits=NULL;}
+      }else{
+        free(is_jmpi);free(is_hub_t);free(jmpi_list);free(hub_bits);
+        is_jmpi=is_hub_t=NULL;jmpi_list=NULL;hub_bits=NULL;
+      }
+    }
+  }
   while(top){
     unsigned b=p->queue[--top];queued[b]=0;
+    if(is_hub_t&&is_hub_t[b]){
+      int hchg=0;
+      for(unsigned j=0;j<nw;j++){
+        uint64_t v=in[(size_t)b*nw+j];
+        uint64_t add=v&~hub_bits[j];
+        if(add){hub_bits[j]|=add;hchg=1;}
+      }
+      if(hchg){
+        for(unsigned ji=0;ji<nj;ji++){
+          unsigned pred=jmpi_list[ji],changed=0;
+          if(p->bank.budget<nw){free(is_jmpi);free(is_hub_t);free(jmpi_list);free(hub_bits);goto done;}
+          p->bank.budget-=nw;
+          for(unsigned j=0;j<nw;j++){
+            size_t k=(size_t)pred*nw+j;
+            uint64_t v=hub_bits[j];out[k]|=v;
+            uint64_t add=v&~def[k]&~in[k];in[k]|=add;changed|=!!add;
+          }
+          if(changed&&!queued[pred]){queued[pred]=1;p->queue[top++]=pred;}
+        }
+      }
+      for(unsigned e=p->roff[b];e<p->roff[b+1];e++){
+        unsigned pred=p->from[e],changed=0;
+        if(is_jmpi[pred])continue;
+        if(p->bank.budget<nw){free(is_jmpi);free(is_hub_t);free(jmpi_list);free(hub_bits);goto done;}
+        p->bank.budget-=nw;
+        for(unsigned j=0;j<nw;j++){
+          size_t k=(size_t)pred*nw+j;
+          uint64_t v=in[(size_t)b*nw+j];out[k]|=v;
+          uint64_t add=v&~def[k]&~in[k];in[k]|=add;changed|=!!add;
+        }
+        if(changed&&!queued[pred]){queued[pred]=1;p->queue[top++]=pred;}
+      }
+      continue;
+    }
     for(unsigned e=p->roff[b];e<p->roff[b+1];e++){
       unsigned pred=p->from[e],changed=0;
-      if(p->bank.budget<nw)goto done;p->bank.budget-=nw;
+      if(p->bank.budget<nw){free(is_jmpi);free(is_hub_t);free(jmpi_list);free(hub_bits);goto done;}
+      p->bank.budget-=nw;
       for(unsigned j=0;j<nw;j++){
         size_t k=(size_t)pred*nw+j;
         uint64_t v=in[(size_t)b*nw+j];out[k]|=v;
@@ -666,6 +729,7 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
       if(changed&&!queued[pred]){queued[pred]=1;p->queue[top++]=pred;}
     }
   }
+  free(is_jmpi);free(is_hub_t);free(jmpi_list);free(hub_bits);
   /* A dense dispatch may carry the same named home across thousands of
    * blocks. Each true live-through needs a real interval for later edge
    * validation. Count these only when the old small-bank capacity could
@@ -1191,14 +1255,27 @@ static int x64ra_location_at(void *ctx,unsigned ref,unsigned pos,int def,int *r,
 }
 static int x64ra_machine_places(X64Ra *p,const AirFunction *f,const AirAllocation *a){
   free(p->view_end);p->view_end=calloc(f->nv+1u,sizeof *p->view_end);
-  X64RaExtent *ranges=malloc((size_t)(p->bank.ns+1u)*sizeof *ranges);
-  if(!p->view_end||!ranges){free(ranges);return 0;}
-  unsigned n=0;
-  for(unsigned j=1;j<=p->bank.ns;j++){
-    const X64RaSeg s=p->bank.seg[j];const X64RaObj *o=p->bank.obj+s.obj;
-    if(o->color<0&&o->slot<0)continue;ranges[n++]=(X64RaExtent){s.obj,s.start,s.end};
+  if(!p->view_end)return 0;
+  /* Fast path: objects with <= 8 segments are checked directly via their
+   * intrusive segment list in O(1), avoiding sorting/searching >95% of all
+   * segments. Only build the sorted extent array for objects with > 8 segs. */
+  unsigned n_big=0;
+  for(unsigned id=1;id<=p->bank.n;id++){
+    const X64RaObj *o=p->bank.obj+id;
+    if(o->nseg>8u && (o->color>=0||o->slot>=0)) n_big+=o->nseg;
   }
-  x64ra_sort_extent(ranges,n);
+  X64RaExtent *ranges=NULL;
+  unsigned n=0;
+  if(n_big){
+    ranges=malloc((size_t)n_big*sizeof *ranges);
+    if(!ranges)return 0;
+    for(unsigned j=1;j<=p->bank.ns;j++){
+      const X64RaSeg s=p->bank.seg[j];const X64RaObj *o=p->bank.obj+s.obj;
+      if(o->nseg<=8u || (o->color<0&&o->slot<0))continue;
+      ranges[n++]=(X64RaExtent){s.obj,s.start,s.end};
+    }
+    x64ra_sort_extent(ranges,n);
+  }
   for(unsigned i=0;i<f->nv;i++)p->view_end[i]=a->last[i]>p->read_end[i]?a->last[i]:p->read_end[i];
   for(unsigned j=0;j<p->noperand;j++){
     X64RaOperand e=p->operand[j];unsigned b=p->pb[e.producer],id=p->map[e.producer],src=p->canonical[e.producer];
@@ -1207,11 +1284,25 @@ static int x64ra_machine_places(X64Ra *p,const AirFunction *f,const AirAllocatio
     unsigned end=e.consumer==f->block[b].end?x64ra_endpos(f,b):x64ra_at(b,e.consumer)+e.phase;
     if(e.edge&&e.consumer<f->block[b].end&&p->bind.skip[e.consumer]&&f->v[e.consumer].op==AIR_VSET)
       end=x64ra_endpos(f,b);
+    const X64RaObj *o=p->bank.obj+id;
+    if(o->nseg<=8u){
+      if(o->color<0&&o->slot<0){free(ranges);return 0;}
+      int covered=0;
+      for(unsigned k=o->first;k;k=p->bank.seg[k].next){
+        const X64RaSeg *s=p->bank.seg+k;
+        if(s->start<end && s->end>=end){covered=1;break;}
+      }
+      if(!covered){
+        if(p->trace)fprintf(stderr,"ssa-location missing interval id=%u producer=%u consumer=%u end=%u kind=%u src=%u edge=%u b=%u\n",id,e.producer,e.consumer,end,o->kind,src,e.edge,b);
+        free(ranges);return 0;
+      }
+      continue;
+    }
     unsigned lo=0,hi=n;
     while(lo<hi){unsigned mid=lo+(hi-lo)/2u;X64RaExtent v=ranges[mid];
       if(v.id<id||(v.id==id&&v.lo<end))lo=mid+1;else hi=mid;}
     if(!lo||ranges[lo-1].id!=id||ranges[lo-1].hi<end){
-      if(p->trace)fprintf(stderr,"ssa-location missing interval id=%u producer=%u consumer=%u end=%u kind=%u src=%u edge=%u b=%u best=%u:%u:%u\n",id,e.producer,e.consumer,end,p->bank.obj[id].kind,src,e.edge,b,lo?ranges[lo-1].id:0,lo?ranges[lo-1].lo:0,lo?ranges[lo-1].hi:0);
+      if(p->trace)fprintf(stderr,"ssa-location missing interval id=%u producer=%u consumer=%u end=%u kind=%u src=%u edge=%u b=%u best=%u:%u:%u\n",id,e.producer,e.consumer,end,o->kind,src,e.edge,b,lo?ranges[lo-1].id:0,lo?ranges[lo-1].lo:0,lo?ranges[lo-1].hi:0);
       free(ranges);return 0;
     }
   }
@@ -1682,11 +1773,68 @@ static AirSchedResidency *x64ra_sched_pressure(const AirFunction *f,const AirAll
     }
     for(unsigned j=0;j<w;j++)if(bits[(size_t)b*w+j]){g->queue[top++]=b;queued[b]=1;break;}
   }
+  uint8_t *is_jmpi=NULL,*is_hub_t=NULL;
+  unsigned *jmpi_list=NULL,nj=0,nhub_t=0;
+  uint64_t *hub_bits=NULL;
+  if(n==f->nb && g->off[n]>4u*n+1024u){
+    for(unsigned b=0;b<n;b++)if(g->reachable[b]&&f->block[b].exit==AIR_JMPI)++nj;
+    if(nj>=8u){
+      is_jmpi=calloc(n,1);is_hub_t=calloc(n,1);
+      jmpi_list=malloc((size_t)nj*sizeof *jmpi_list);
+      hub_bits=calloc(w,sizeof *hub_bits);
+      if(is_jmpi&&is_hub_t&&jmpi_list&&hub_bits){
+        unsigned ji=0;
+        for(unsigned b=0;b<n;b++)if(g->reachable[b]&&f->block[b].exit==AIR_JMPI){is_jmpi[b]=1;jmpi_list[ji++]=b;}
+        for(unsigned b=0;b<n;b++){
+          if(!g->reachable[b])continue;
+          unsigned cnt=0;
+          for(unsigned e=g->roff[b];e<g->roff[b+1];e++)if(is_jmpi[g->from[e]])++cnt;
+          if(cnt==nj){is_hub_t[b]=1;++nhub_t;}
+        }
+        if(nhub_t<8u){free(is_jmpi);free(is_hub_t);free(jmpi_list);free(hub_bits);is_jmpi=is_hub_t=NULL;jmpi_list=NULL;hub_bits=NULL;}
+      }else{
+        free(is_jmpi);free(is_hub_t);free(jmpi_list);free(hub_bits);
+        is_jmpi=is_hub_t=NULL;jmpi_list=NULL;hub_bits=NULL;
+      }
+    }
+  }
   while(top){
     unsigned b=g->queue[--top];queued[b]=0;
+    if(is_hub_t&&is_hub_t[b]){
+      int hchg=0;
+      for(unsigned j=0;j<w;j++){
+        uint64_t in=bits[(size_t)b*w+j];
+        uint64_t add=in&~hub_bits[j];
+        if(add){hub_bits[j]|=add;hchg=1;}
+      }
+      if(hchg){
+        for(unsigned ji=0;ji<nj;ji++){
+          unsigned pred=jmpi_list[ji],changed=0;
+          if(budget<w){free(is_jmpi);free(is_hub_t);free(jmpi_list);free(hub_bits);free(out);out=NULL;goto done;}
+          budget-=w;
+          for(unsigned j=0;j<w;j++){
+            size_t k=(size_t)pred*w+j;uint64_t in=hub_bits[j];
+            liveout[k]|=in;uint64_t add=in&~def[k]&~bits[k];bits[k]|=add;changed|=!!add;
+          }
+          if(changed&&!queued[pred]){queued[pred]=1;g->queue[top++]=pred;}
+        }
+      }
+      for(unsigned e=g->roff[b];e<g->roff[b+1];e++){
+        unsigned pred=g->from[e],changed=0;if(!g->reachable[pred]||is_jmpi[pred])continue;
+        if(budget<w){free(is_jmpi);free(is_hub_t);free(jmpi_list);free(hub_bits);free(out);out=NULL;goto done;}
+        budget-=w;
+        for(unsigned j=0;j<w;j++){
+          size_t k=(size_t)pred*w+j;uint64_t in=bits[(size_t)b*w+j];
+          liveout[k]|=in;uint64_t add=in&~def[k]&~bits[k];bits[k]|=add;changed|=!!add;
+        }
+        if(changed&&!queued[pred]){queued[pred]=1;g->queue[top++]=pred;}
+      }
+      continue;
+    }
     for(unsigned e=g->roff[b];e<g->roff[b+1];e++){
       unsigned pred=g->from[e],changed=0;if(!g->reachable[pred])continue;
-      if(budget<w){free(out);out=NULL;goto done;}budget-=w;
+      if(budget<w){free(is_jmpi);free(is_hub_t);free(jmpi_list);free(hub_bits);free(out);out=NULL;goto done;}
+      budget-=w;
       for(unsigned j=0;j<w;j++){
         size_t k=(size_t)pred*w+j;uint64_t in=bits[(size_t)b*w+j];
         liveout[k]|=in;uint64_t add=in&~def[k]&~bits[k];bits[k]|=add;changed|=!!add;
@@ -1694,6 +1842,7 @@ static AirSchedResidency *x64ra_sched_pressure(const AirFunction *f,const AirAll
       if(changed&&!queued[pred]){queued[pred]=1;g->queue[top++]=pred;}
     }
   }
+  free(is_jmpi);free(is_hub_t);free(jmpi_list);free(hub_bits);
   /* A name carried through a region is a pressure claim only if its
    * function-wide access demand can amortize a callee-save open. This
    * estimate guides scheduling, never the legality of actual allocation. */

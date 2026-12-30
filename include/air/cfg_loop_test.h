@@ -38,7 +38,7 @@ static inline bool air_cfg_loop_test_supported(const AirFunction *f) {
       f->e2k_stats || f->bc_fail_fn || f->sysv_ret_abi || f->ret_f64 ||
       f->is_vararg || f->param_stack || (f->nvars && !f->vars))
     return false;
-  if (!air_valid(f)) return false;
+  if (!f->skip_verify && !air_valid(f)) return false;
   for (unsigned k = 0; k < f->nb; k++)
     if (f->block[k].exit == AIR_SWITCH || f->block[k].exit == AIR_JMPI) return false;
   for (unsigned i = 0; i < f->nv; i++) {

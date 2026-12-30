@@ -30,7 +30,7 @@ static inline bool air_cfg_prove_edge_split(const AirFunction *f, unsigned src,
       f->nb >= AIR_CFG_MAX_BLOCKS || f->nb >= AIR_MAX_BLOCKS ||
       f->nv > AIR_CFG_SPLIT_VALUES || f->nasms || f->npins ||
       f->nswitches || f->nswitch_cases || f->block_counts || f->branch_prob ||
-      f->e2k_blocks || f->e2k_stats || !air_valid(f) ||
+      f->e2k_blocks || f->e2k_stats || (!f->skip_verify && !air_valid(f)) ||
       !air_cfg_analyze_predecessors(f, &cfg, pred))
     return false;
   for (unsigned k = 0; k < f->nb; k++)
@@ -80,7 +80,7 @@ static inline bool air_cfg_commit_edge_split(AirFunction *f,
 
   AirCfg cfg;
   uint64_t pred[AIR_CFG_MAX_BLOCKS];
-  bool ok = air_valid(f) && air_cfg_analyze_predecessors(f, &cfg, pred) &&
+  bool ok = (f->skip_verify || air_valid(f)) && air_cfg_analyze_predecessors(f, &cfg, pred) &&
             pred[bridge] == air_cfg_bit(src) &&
             pred[dst] == ((now.old_pred_dst & ~air_cfg_bit(src)) | air_cfg_bit(bridge));
   if (!ok) {

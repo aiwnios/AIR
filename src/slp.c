@@ -360,7 +360,7 @@ unsigned air_slp_pack_frame_ex(AirTarget target, AirFunction *f, unsigned cert,
       f->frame_size < 16 || f->x64_gnu_setjmp ||
       f->has_setjmp || f->npins || f->ncalls || f->nasms || f->bc_fail_fn ||
       f->is_vararg || f->x64_debug || f->x64_cfi ||
-      f->cir_hazard_certs || !air_valid(f))
+      f->cir_hazard_certs || (!f->skip_verify && !air_valid(f)))
     return 0;
   uint8_t uses[MAX_VALUES] = {0};
   if (!private_uses(f, uses))

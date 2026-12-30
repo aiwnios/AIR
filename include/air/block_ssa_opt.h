@@ -84,8 +84,12 @@ static inline int air_ssa_sccp_eval_rooted_inst(const AirSsaVal *v,
     return 1;
   }
   if (v->op == AIR_IMM) {
-    if (air_int_width(v->type) == 64u || v->type == AIR_BOOL) {
-      *out = (AirConstLat){.kind = AIR_CLAT_CONST, .type = v->type, .imm = v->imm};
+    unsigned bits = air_int_width(v->type);
+    if (bits == 64u || bits == 32u || v->type == AIR_BOOL) {
+      uint64_t imm = (bits == 32u)
+          ? (v->type == AIR_I32 ? (uint64_t)(int64_t)(int32_t)v->imm : (uint32_t)v->imm)
+          : v->imm;
+      *out = (AirConstLat){.kind = AIR_CLAT_CONST, .type = v->type, .imm = imm};
       return 1;
     }
     *out = (AirConstLat){.kind = AIR_CLAT_OVER};
@@ -141,30 +145,39 @@ static inline int air_ssa_sccp_eval_rooted_inst(const AirSsaVal *v,
     *out = (AirConstLat){.kind = AIR_CLAT_OVER};
     return 1;
   }
-  /* Only fold exact 64-bit integer and boolean ops. */
-  if (air_int_width(v->type) != 64u && v->type != AIR_BOOL) {
+  /* Fold exact 64-bit, 32-bit, and boolean ops. */
+  unsigned vw = air_int_width(v->type);
+  unsigned xw = air_int_width(lx->type);
+  unsigned yw = ar >= 2 ? air_int_width(ly->type) : 0u;
+  if (vw != 64u && vw != 32u && v->type != AIR_BOOL) {
     *out = (AirConstLat){.kind = AIR_CLAT_OVER};
     return 1;
   }
-  if (air_int_width(lx->type) != 64u && lx->type != AIR_BOOL) {
+  if (xw != 64u && xw != 32u && lx->type != AIR_BOOL) {
     *out = (AirConstLat){.kind = AIR_CLAT_OVER};
     return 1;
   }
-  if (ar >= 2 && air_int_width(ly->type) != 64u && ly->type != AIR_BOOL) {
+  if (ar >= 2 && yw != 64u && yw != 32u && ly->type != AIR_BOOL) {
     *out = (AirConstLat){.kind = AIR_CLAT_OVER};
     return 1;
   }
   uint64_t folded = 0;
   if (v->op == AIR_ICMP) {
-    if ((unsigned)v->aux <= (unsigned)AIR_CC_UGE) {
-      folded = air_eval_icmp_width((AirCc)v->aux, 64u, lx->imm, ly->imm);
+    unsigned cw = (lx->type == AIR_BOOL && ly->type == AIR_BOOL) ? 64u :
+                  (xw == yw && (xw == 64u || xw == 32u)) ? xw : 0u;
+    if (cw && (unsigned)v->aux <= (unsigned)AIR_CC_UGE) {
+      folded = air_eval_icmp_width((AirCc)v->aux, cw, lx->imm, ly->imm);
       *out = (AirConstLat){.kind = AIR_CLAT_CONST, .type = v->type, .imm = folded};
       return 1;
     }
-  } else if (ar == 2 && air_eval_bin_width(v->op, 64u, lx->imm, ly->imm, 1, &folded)) {
+  } else if (ar == 2 && (vw == 64u || vw == 32u) && xw == vw && yw == vw &&
+             air_eval_bin_width(v->op, vw, lx->imm, ly->imm, 1, &folded)) {
+    if (v->type == AIR_I32) folded = (uint64_t)(int64_t)(int32_t)folded;
     *out = (AirConstLat){.kind = AIR_CLAT_CONST, .type = v->type, .imm = folded};
     return 1;
-  } else if (ar == 1 && v->op != AIR_X64_ROR_IMM && v->op != AIR_X64_CTZ &&
+  } else if (ar == 1 && (vw == 64u || v->type == AIR_BOOL) &&
+             (xw == 64u || lx->type == AIR_BOOL) &&
+             v->op != AIR_X64_ROR_IMM && v->op != AIR_X64_CTZ &&
              air_eval_un(v->op, v->aux, lx->imm, &folded)) {
     *out = (AirConstLat){.kind = AIR_CLAT_CONST, .type = v->type, .imm = folded};
     return 1;
@@ -188,17 +201,19 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
   const AirFlow *g = &ssa->flow;
   unsigned nb = ssa->nb, nv = ssa->nvals, ne = g->off[nb];
 
+  size_t ne_sz = ne ? (size_t)ne : 1u;
   AirConstLat *lat = (AirConstLat *)calloc((size_t)nv + 1u, sizeof *lat);
-  uint8_t *blk_exec = (uint8_t *)calloc(nb, 1);
-  uint8_t *edge_exec = (uint8_t *)calloc(ne ? ne : 1u, 1);
-  uint8_t *val_in_q = (uint8_t *)calloc((size_t)nv + 1u, 1);
-  AirBlockId *cfg_q = (AirBlockId *)malloc(((size_t)ne + nb + 2u) * sizeof *cfg_q);
-  AirValueId *ssa_q = (AirValueId *)malloc(((size_t)nv + 2u) * sizeof *ssa_q);
-  if (!lat || !blk_exec || !edge_exec || !val_in_q || !cfg_q || !ssa_q) {
-    free(lat); free(blk_exec); free(edge_exec); free(val_in_q);
-    free(cfg_q); free(ssa_q);
+  uint8_t *flags_buf = (uint8_t *)calloc((size_t)nb + ne_sz + (size_t)nv + 1u, 1);
+  AirValueId *q_buf = (AirValueId *)malloc(((size_t)ne + nb + nv + 4u) * sizeof *q_buf);
+  if (!lat || !flags_buf || !q_buf) {
+    free(lat); free(flags_buf); free(q_buf);
     return 0;
   }
+  uint8_t *blk_exec = flags_buf;
+  uint8_t *edge_exec = blk_exec + nb;
+  uint8_t *val_in_q = edge_exec + ne_sz;
+  AirBlockId *cfg_q = q_buf;
+  AirValueId *ssa_q = cfg_q + (ne + nb + 2u);
 
   unsigned cfg_h = 0, cfg_t = 0, ssa_h = 0, ssa_t = 0;
   unsigned ssa_qcap = nv + 2u;
@@ -206,7 +221,7 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
 #define SCCP_PUSH_VAL(id_)                                                    \
   do {                                                                        \
     AirValueId vid_ = (id_);                                                  \
-    if (vid_ && !val_in_q[vid_]) {                                            \
+    if (vid_ && !val_in_q[vid_] && lat[vid_].kind != AIR_CLAT_OVER) {         \
       val_in_q[vid_] = 1;                                                     \
       ssa_q[ssa_t++] = vid_;                                                  \
       if (ssa_t == ssa_qcap) ssa_t = 0;                                       \
@@ -246,9 +261,12 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
         air_ssa_sccp_eval_rooted_inst(&ssa->vals[id], lat, &next);
         if (air_ssa_clat_merge(&lat[id], &next)) {
           for (uint32_t u = ssa->use_head[id]; u; u = ssa->uses[u].next) {
-            if (ssa->uses[u].user) {
-              if (blk_exec[ssa->vals[ssa->uses[u].user].block])
-                SCCP_PUSH_VAL(ssa->uses[u].user);
+            AirValueId user = ssa->uses[u].user;
+            if (user) {
+              AirBlockId ub = ssa->vals[user].block;
+              if (blk_exec[ub] &&
+                  (ub != b || ssa->vals[user].kind == AIR_SSA_KIND_PHI))
+                SCCP_PUSH_VAL(user);
             }
           }
         }
@@ -261,9 +279,11 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
         AirValueId cond = bb->result;
         AirConstLat cl = cond ? lat[cond] : (AirConstLat){.kind = AIR_CLAT_OVER};
         if (cl.kind == AIR_CLAT_CONST &&
-            (air_int_width(cl.type) == 64u || cl.type == AIR_BOOL)) {
+            (air_int_width(cl.type) == 64u || air_int_width(cl.type) == 32u ||
+             cl.type == AIR_BOOL)) {
+          uint64_t cv = (air_int_width(cl.type) == 32u) ? (uint32_t)cl.imm : cl.imm;
           /* Edge 0 = false, Edge 1 = true (matching block_flow.h). */
-          SCCP_MARK_EDGE(cl.imm ? first + 1u : first);
+          SCCP_MARK_EDGE(cv ? first + 1u : first);
         } else if (cl.kind == AIR_CLAT_OVER) {
           SCCP_MARK_EDGE(first);
           SCCP_MARK_EDGE(first + 1u);
@@ -322,8 +342,12 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
             unsigned first = g->off[ub], end = g->off[ub + 1u];
             if (ubb->exit == AIR_JNZ) {
               if (merged->kind == AIR_CLAT_CONST &&
-                  (air_int_width(merged->type) == 64u || merged->type == AIR_BOOL)) {
-                SCCP_MARK_EDGE(merged->imm ? first + 1u : first);
+                  (air_int_width(merged->type) == 64u ||
+                   air_int_width(merged->type) == 32u ||
+                   merged->type == AIR_BOOL)) {
+                uint64_t cv = (air_int_width(merged->type) == 32u)
+                                  ? (uint32_t)merged->imm : merged->imm;
+                SCCP_MARK_EDGE(cv ? first + 1u : first);
               } else if (merged->kind == AIR_CLAT_OVER) {
                 SCCP_MARK_EDGE(first);
                 SCCP_MARK_EDGE(first + 1u);
@@ -371,8 +395,11 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
           stats->sccp_branches++;
         } else if (cond && lat[cond].kind == AIR_CLAT_CONST &&
                    (air_int_width(lat[cond].type) == 64u ||
+                    air_int_width(lat[cond].type) == 32u ||
                     lat[cond].type == AIR_BOOL)) {
-          AirBlockId taken = lat[cond].imm ? bb->target : bb->target_false;
+          uint64_t cv = (air_int_width(lat[cond].type) == 32u)
+                            ? (uint32_t)lat[cond].imm : lat[cond].imm;
+          AirBlockId taken = cv ? bb->target : bb->target_false;
           bb->exit = AIR_JMP;
           bb->target = taken;
           bb->target_false = 0;
@@ -399,6 +426,13 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
       for (AirValueId p = bb->first_phi; p;) {
         AirValueId nxt = ssa->vals[p].next;
         AirSsaVal *pv = &ssa->vals[p];
+        if (!ssa->use_head[p]) {
+          air_ssa_unlink_phi(ssa, p);
+          pv->dead = 1;
+          if (ssa->nphis) ssa->nphis--;
+          p = nxt;
+          continue;
+        }
         if (lat[p].kind == AIR_CLAT_CONST && lat[p].type == pv->type) {
           AirValueId imm_id = air_ssa_add_inst(
               ssa, b, (AirSsaVal){.op = AIR_IMM, .type = pv->type,
@@ -445,7 +479,7 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
       /* 3. Replace pure instructions proven constant with AIR_IMM in place. */
       for (AirValueId id = bb->first_inst; id; id = ssa->vals[id].next) {
         AirSsaVal *v = &ssa->vals[id];
-        if (v->dead || v->op == AIR_IMM || v->op == AIR_VSET ||
+        if (v->dead || !ssa->use_head[id] || v->op == AIR_IMM || v->op == AIR_VSET ||
             v->op == AIR_ARG || air_ssa_inst_is_root(ssa, v))
           continue;
         if (lat[id].kind == AIR_CLAT_CONST && lat[id].type == v->type) {
@@ -463,8 +497,7 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
     }
   }
 
-  free(lat); free(blk_exec); free(edge_exec); free(val_in_q);
-  free(cfg_q); free(ssa_q);
+  free(lat); free(flags_buf); free(q_buf);
 
   if (cfg_changed) {
     /* Rebuild flow CSR and compact surviving phi arguments to match new edges! */
@@ -521,7 +554,7 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
       }
     }
   }
-  if (changed) ssa->uses_valid = 0;
+  if (changed) { ssa->uses_valid = 0; ssa->pruned_clean = 0; }
   return changed;
 }
 
@@ -721,7 +754,7 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
   while (hcap < nv * 2u + 32u) hcap *= 2u;
   uint32_t hmask = hcap - 1u;
 
-  AirSsaGvnKey *ht_keys = (AirSsaGvnKey *)calloc(hcap, sizeof *ht_keys);
+  AirSsaGvnKey *ht_keys = (AirSsaGvnKey *)malloc((size_t)hcap * sizeof *ht_keys);
   AirValueId *ht_vals = (AirValueId *)calloc(hcap, sizeof *ht_vals);
   AirValueId *imm_tbl = (AirValueId *)calloc(hcap, sizeof *imm_tbl);
   AirSsaGvnUndo *undo = (AirSsaGvnUndo *)malloc(((size_t)nv + 16u) * sizeof *undo);
@@ -748,6 +781,8 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
       undo_mark[idx] = undo_top;
       AirBlockId b = stk_blk[idx];
       AirSsaBlock *bb = &ssa->blocks[b];
+      int is_leaf = (g->child[b] == AIR_FLOW_NONE);
+      int leaf_cross_only = is_leaf && ssa->borrowed_flow;
 
       /* Collapse trivial phis during dominator walk too. */
       for (AirValueId p = bb->first_phi; p;) {
@@ -803,6 +838,18 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
 
         /* 2. Dominator-scoped value numbering for pure ops. */
         if (!air_ssa_gvn_is_pure(v)) { id = nxt; continue; }
+        if (leaf_cross_only) {
+          /* In a dom-tree leaf after local air_optimize, only expressions whose
+           * operands strictly dominate `b` can match a dominating ancestor, and
+           * nothing in `b` can ever be reused by a descendant. */
+          if (!air_ssa_gvn_allow_cross_block(ssa, v)) { id = nxt; continue; }
+          if ((ar >= 1 && v->a && ssa->vals[v->a].block == b && !air_ssa_is_literal(ssa, v->a)) ||
+              (ar >= 2 && v->b && ssa->vals[v->b].block == b && !air_ssa_is_literal(ssa, v->b)) ||
+              (ar == 3 && v->c && ssa->vals[v->c].block == b && !air_ssa_is_literal(ssa, v->c))) {
+            id = nxt;
+            continue;
+          }
+        }
 
         AirSsaGvnKey key = {
             .imm = v->imm,
@@ -844,7 +891,7 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
           air_ssa_replace_with(ssa, id, leader);
           stats->gvn_reused++;
           changed = 1;
-        } else if (empty_slot != UINT32_MAX && undo_top < nv + 16u) {
+        } else if (!leaf_cross_only && empty_slot != UINT32_MAX && undo_top < nv + 16u) {
           ht_keys[empty_slot] = key;
           ht_vals[empty_slot] = id;
           undo[undo_top++] = (AirSsaGvnUndo){.slot = empty_slot, .prev_val = 0};
@@ -873,6 +920,7 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
 
   free(ht_keys); free(ht_vals); free(imm_tbl); free(undo);
   free(undo_mark); free(stk_blk); free(stk_child);
+  if (changed) ssa->pruned_clean = 0;
   return changed;
 }
 
@@ -945,6 +993,11 @@ static inline AirBlockId air_ssa_split_preheader(AirSsa *ssa, AirBlockId pre,
 static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
                                     int hoist_loads, AirSsaOptStats *stats) {
   if (!ssa || !ssa->flow.idom || ssa->nb < 2u) return 0;
+  int any_cyclic = 0;
+  for (unsigned b = 0; b < ssa->nb; b++) {
+    if (ssa->flow.reachable[b] && ssa->flow.cyclic[b]) { any_cyclic = 1; break; }
+  }
+  if (!any_cyclic) return 0;
   AirLoopInfo li;
   if (!air_loop_info_build(ssa->src, &ssa->flow, &li)) return 0;
   if (!li.nloops) { air_loop_info_free(&li); return 0; }
@@ -1160,7 +1213,7 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
   if (cfg_split) {
     if (!air_ssa_rebuild_flow(ssa)) return 0;
   }
-  if (changed) ssa->uses_valid = 0;
+  if (changed) { ssa->uses_valid = 0; ssa->pruned_clean = 0; }
   return changed;
 }
 
@@ -1168,8 +1221,10 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
  * Unified Fixpoint Driver: air_ssa_optimize
  * ------------------------------------------------------------------------- */
 
-static inline int air_ssa_optimize(AirSsa *ssa, const AirSsaOptConfig *cfg,
-                                   AirSsaOptStats *stats_out) {
+static inline int air_ssa_optimize_borrowed(AirSsa *ssa,
+                                            const AirSsaOptConfig *cfg,
+                                            const AirAaFacts *borrowed_fa,
+                                            AirSsaOptStats *stats_out) {
   AirSsaOptConfig c = cfg ? *cfg : air_ssa_opt_config_default();
   if (!c.max_rounds) c.max_rounds = 2u;
   AirSsaOptStats st = {0};
@@ -1178,51 +1233,91 @@ static inline int air_ssa_optimize(AirSsa *ssa, const AirSsaOptConfig *cfg,
     return 0;
   }
 
-  /* Build AirAaFacts once from immutable source function (reused by MemOpt & LICM). */
-  AirAaFacts fa = {0};
-  int has_fa = (c.enable_mem_opt || c.enable_licm_loads) && ssa->src &&
-               air_aa_facts_build(ssa->src, &fa);
+  /* Reuse borrowed AirAaFacts from AirPassState when available. */
+  AirAaFacts fa_local = {0};
+  const AirAaFacts *fa_ptr = NULL;
+  int own_fa = 0;
+  if (c.enable_mem_opt || c.enable_licm_loads) {
+    if (borrowed_fa) {
+      fa_ptr = borrowed_fa;
+    } else if (ssa->src && air_aa_facts_build(ssa->src, &fa_local)) {
+      fa_ptr = &fa_local;
+      own_fa = 1;
+    }
+  }
 
   int any_changed = 0;
+  int skip_local_only = (ssa->borrowed_flow && ssa->promoted_slots == 0);
+  int run_sccp = c.enable_sccp && !skip_local_only;
+  int run_gvn = c.enable_gvn && !skip_local_only;
+  int run_mem = c.enable_mem_opt;
+  int run_licm = c.enable_licm;
   for (unsigned r = 0; r < c.max_rounds; r++) {
     int round_changed = 0;
+    AirSsaOptStats pre = st;
     st.rounds++;
 
-    if (c.enable_sccp)
-      round_changed |= air_ssa_sccp_pass(ssa, &st);
+    int c_sccp = 0, c_gvn = 0, c_mem = 0, c_licm = 0;
+    if (run_sccp) {
+      c_sccp = air_ssa_sccp_pass(ssa, &st);
+      round_changed |= c_sccp;
+    }
 
-    if (c.enable_gvn)
-      round_changed |= air_ssa_gvn_pass(ssa, &st);
+    if (c.enable_gvn && (run_gvn || c_sccp)) {
+      c_gvn = air_ssa_gvn_pass(ssa, &st);
+      round_changed |= c_gvn;
+    }
 
-    if (c.enable_mem_opt) {
+    if (c.enable_mem_opt && (run_mem || c_sccp || c_gvn)) {
       AirMemOptStats mst = {0};
-      if (air_mem_opt_ssa(ssa, has_fa ? &fa : NULL, &mst)) {
+      if (air_mem_opt_ssa(ssa, fa_ptr, &mst)) {
         st.mem_loads_fwd += mst.loads_forwarded;
         st.mem_store_to_load += mst.store_to_load;
         st.mem_stores_dead += mst.redundant_stores + mst.dead_stores;
+        ssa->pruned_clean = 0;
+        c_mem = 1;
         round_changed = 1;
       }
     }
 
-    if (c.enable_licm)
-      round_changed |= air_ssa_licm_pass(ssa, has_fa ? &fa : NULL,
-                                         c.enable_licm_loads, &st);
+    if (c.enable_licm && (run_licm || c_sccp || c_gvn || c_mem)) {
+      c_licm = air_ssa_licm_pass(ssa, fa_ptr,
+                                 c.enable_licm_loads, &st);
+      round_changed |= c_licm;
+    }
 
     if (round_changed) {
       any_changed = 1;
       if (!air_ssa_prune_dead(ssa)) {
-        if (has_fa) air_aa_facts_dispose(&fa);
+        if (own_fa) air_aa_facts_dispose(&fa_local);
         if (stats_out) *stats_out = st;
         return 0;
       }
+      /* Gate follow-up round sub-passes to only those whose inputs changed. */
+      int d_consts = (st.sccp_consts != pre.sccp_consts) ||
+                     (st.sccp_branches != pre.sccp_branches) ||
+                     (st.gvn_identities != pre.gvn_identities) ||
+                     (st.mem_loads_fwd != pre.mem_loads_fwd);
+      int d_fwd_hoist = (st.mem_loads_fwd != pre.mem_loads_fwd) ||
+                        (st.licm_hoists != pre.licm_hoists);
+      run_sccp = c.enable_sccp && d_consts;
+      run_gvn  = c.enable_gvn  && d_fwd_hoist;
+      run_mem  = c.enable_mem_opt && (st.licm_hoists != pre.licm_hoists);
+      run_licm = c.enable_licm && (st.licm_splits != pre.licm_splits);
+      if (!run_sccp && !run_gvn && !run_mem && !run_licm) break;
     } else {
       break;
     }
   }
 
-  if (has_fa) air_aa_facts_dispose(&fa);
+  if (own_fa) air_aa_facts_dispose(&fa_local);
   if (stats_out) *stats_out = st;
   return any_changed;
+}
+
+static inline int air_ssa_optimize(AirSsa *ssa, const AirSsaOptConfig *cfg,
+                                   AirSsaOptStats *stats_out) {
+  return air_ssa_optimize_borrowed(ssa, cfg, NULL, stats_out);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1235,21 +1330,27 @@ static inline int air_ssa_optimize(AirSsa *ssa, const AirSsaOptConfig *cfg,
  * Returns 1 when `out` holds newly allocated valid IR (release with
  * `air_ssa_destroy_free(out)`), or 0 when declined / unchanged (no output
  * allocated, caller keeps `f` intact). */
-static inline int air_ssa_run_canonical(const AirFunction *f,
-                                        const AirSsaOptConfig *cfg,
-                                        AirFunction *out,
-                                        AirSsaOptStats *stats_out) {
+static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,
+                                                 const AirSsaOptConfig *cfg,
+                                                 AirFlow *borrowed_flow,
+                                                 const AirAaFacts *borrowed_fa,
+                                                 AirFunction *out,
+                                                 AirSsaOptStats *stats_out,
+                                                 int *all_promoted_out) {
   if (stats_out) *stats_out = (AirSsaOptStats){0};
+  if (all_promoted_out) *all_promoted_out = 0;
   if (!f || !out || !f->is_aot || f->nb < 2u || f->nb > 4096u || f->nv > 32768u)
     return 0;
   AirSsa ssa;
-  if (!air_ssa_build(f, &ssa)) return 0;
+  if (!air_ssa_build_borrowed(f, borrowed_flow, &ssa)) return 0;
+  int all_prom = (ssa.promoted_slots == f->nvars);
   AirSsaOptStats st = {0};
-  int changed = air_ssa_optimize(&ssa, cfg, &st);
+  int changed = air_ssa_optimize_borrowed(&ssa, cfg, borrowed_fa, &st);
+  if (all_promoted_out) *all_promoted_out = all_prom;
   int cross_win = (st.sccp_consts || st.sccp_branches || st.sccp_phis ||
                    st.gvn_reused || st.mem_loads_fwd || st.mem_store_to_load ||
                    st.mem_stores_dead || st.licm_hoists);
-  if (!changed || !cross_win || !air_ssa_verify(&ssa)) {
+  if (!changed || !cross_win || (!f->skip_verify && !air_ssa_verify(&ssa))) {
     air_ssa_free(&ssa);
     return 0;
   }
@@ -1282,4 +1383,11 @@ static inline int air_ssa_run_canonical(const AirFunction *f,
   if (stats_out) *stats_out = st;
   air_ssa_free(&ssa);
   return 1;
+}
+
+static inline int air_ssa_run_canonical(const AirFunction *f,
+                                        const AirSsaOptConfig *cfg,
+                                        AirFunction *out,
+                                        AirSsaOptStats *stats_out) {
+  return air_ssa_run_canonical_borrowed(f, cfg, NULL, NULL, out, stats_out, NULL);
 }

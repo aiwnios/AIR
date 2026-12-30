@@ -134,7 +134,7 @@ static AirVpEarlyStats air_vp_early_canonicalize_policy(AirFunction *f, int sour
      f->nasms||f->npins||f->nswitches||f->bc_fail_fn||f->is_vararg||
      f->has_setjmp||f->x64_gnu_setjmp||f->x64_debug||f->x64_cfi||
      f->block_counts||f->branch_prob||f->cir_hazard_certs||f->ncir_hazard_certs||
-     f->e2k_blocks||!air_valid(f)||(f->x64_opt_flags&AIR_X64_OPT_NO_CFG_CLEANUP))return st;
+     f->e2k_blocks||(!f->skip_verify&&!air_valid(f))||(f->x64_opt_flags&AIR_X64_OPT_NO_CFG_CLEANUP))return st;
   for(unsigned i=0;i<f->nv;i++) switch(f->v[i].op){
     case AIR_LADDR:case AIR_WASM_TRY:case AIR_WASM_LONGJMP:case AIR_WASM_AOT_YIELD:
     case AIR_RAW_ASM:case AIR_PIN_ADDR:case AIR_PIN_SET:return st;

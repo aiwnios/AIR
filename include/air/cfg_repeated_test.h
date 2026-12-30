@@ -31,7 +31,7 @@ static inline int air_cfg_repeated_test_supported(const AirFunction *f) {
       f->x64_place_raw || f->block_counts || f->branch_prob || f->e2k_blocks ||
       f->e2k_stats || f->bc_fail_fn)
     return 0;
-  if (!air_valid(f)) return 0;
+  if (!f->skip_verify && !air_valid(f)) return 0;
   for (unsigned k=0;k<f->nb;k++)
     if (f->block[k].exit==AIR_SWITCH || f->block[k].exit==AIR_JMPI) return 0;
   for (unsigned i=0;i<f->nv;i++) {

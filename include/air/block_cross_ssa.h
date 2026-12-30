@@ -1511,7 +1511,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
     if(l->hint_rows){l->hints=(AirSourceHints){nb,l->hint_rows};o->source_hints=&l->hints;}
   }
   x->request->splits = nb - n;
-  return !l->overflow && air_valid(o)&&(!x->indirect_entry||!o->nasms||air_closed_elf_labels_after_valid(o,NULL));
+  return !l->overflow && (o->skip_verify||air_valid(o))&&(!x->indirect_entry||!o->nasms||air_closed_elf_labels_after_valid(o,NULL));
 }
 
 /* Optional AirScev SSA adapter when block_loop_info.h is included alongside

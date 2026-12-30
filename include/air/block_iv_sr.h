@@ -749,7 +749,7 @@ static inline int air_ivsr_apply_loop(AirFunction *f, const AirScev *sc,
       if (ncall_args[j].val < f->nv) ncall_args[j].val = map[ncall_args[j].val];
     trial.call_args = ncall_args;
   }
-  if (!air_valid(&trial)) goto fail;
+  if (!trial.skip_verify && !air_valid(&trial)) goto fail;
 
   /* Commit atomically into caller-owned heap arrays. */
   free(f->v);
@@ -788,7 +788,10 @@ fail:
 /* Run target-independent IV strength reduction on `f`.
  * Requires caller-owned heap storage (`f->vcap > 0`, `f->bcap > 0`, and
  * `f->varcap > 0` when `f->nvars > 0`). Returns 1 if any loop was transformed. */
-static inline int air_iv_sr(AirFunction *f, AirIvSrStats *stats) {
+static inline int air_iv_sr_borrowed(AirFunction *f,
+                                     AirFlow *borrowed_g,
+                                     const AirLoopInfo *borrowed_li,
+                                     AirIvSrStats *stats) {
   if (stats) *stats = (AirIvSrStats){0};
   if (!f || !f->v || !f->block || !f->vcap || !f->bcap ||
       (f->nvars && !f->varcap) || f->nb < 2 || f->nb > AIR_IVSR_MAX_BLOCKS ||
@@ -805,50 +808,54 @@ static inline int air_iv_sr(AirFunction *f, AirIvSrStats *stats) {
   }
   if (disabled) return 0;
 
-  int has_back = 0;
-  for (unsigned k = 0; k < f->nb; ++k) {
-    if (f->block[k].exit == AIR_JMPI) return 0;
-    if (air_block_has_backedge(&f->block[k], k)) has_back = 1;
+  if (!borrowed_g || !borrowed_li) {
+    int has_back = 0;
+    for (unsigned k = 0; k < f->nb; ++k) {
+      if (f->block[k].exit == AIR_JMPI) return 0;
+      if (air_block_has_backedge(&f->block[k], k)) has_back = 1;
+    }
+    if (!has_back) return 0;
+  } else {
+    if (!borrowed_li->nloops) return 0;
+    for (unsigned k = 0; k < f->nb; ++k)
+      if (f->block[k].exit == AIR_JMPI) return 0;
   }
-  if (!has_back) return 0;
 
   AirIvSrStats total = {0};
   for (unsigned round = 0; round < 4u; ++round) {
-    AirFlow g = {0};
-    AirLoopInfo li = {0};
+    AirFlow g_local = {0};
+    AirLoopInfo li_local = {0};
     AirScev sc = {0};
-    if (!air_flow_build(f, &g, NULL, 0) || !air_flow_index(&g) ||
-        !air_loop_info_build(f, &g, &li) || !li.nloops ||
-        !air_scev_init_air(&sc, f, &li)) {
-      air_scev_free(&sc);
-      air_loop_info_free(&li);
-      air_flow_free(&g);
+    int sc_init = 0;
+    int use_borrowed = (round == 0 && borrowed_g && borrowed_li &&
+                        borrowed_g->n == f->nb && borrowed_li->nb == f->nb);
+    AirFlow *gp = use_borrowed ? borrowed_g : &g_local;
+    const AirLoopInfo *lip = use_borrowed ? borrowed_li : &li_local;
+    if (!use_borrowed) {
+      if (!air_flow_build(f, &g_local, NULL, 0) || !air_flow_index(&g_local) ||
+          !air_loop_info_build(f, &g_local, &li_local) || !li_local.nloops) {
+        air_loop_info_free(&li_local);
+        air_flow_free(&g_local);
+        break;
+      }
+    } else if (!lip->nloops) {
       break;
     }
 
     int changed = 0;
-    uint8_t *is_cand = (uint8_t *)calloc(f->nv, 1);
-    uint8_t *live = (uint8_t *)calloc(f->nv, 1);
-    if (!is_cand || !live) {
-      free(is_cand);
-      free(live);
-      air_scev_free(&sc);
-      air_loop_info_free(&li);
-      air_flow_free(&g);
-      break;
-    }
+    uint8_t *is_cand = NULL, *live = NULL;
 
     /* Process innermost natural loops first. */
-    for (uint32_t lid = li.nloops; lid-- > 0 && !changed;) {
-      const AirLoop *lp = &li.loops[lid];
+    for (uint32_t lid = lip->nloops; lid-- > 0 && !changed;) {
+      const AirLoop *lp = &lip->loops[lid];
       if (lp->first_child != AIR_FLOW_NONE || lp->irreducible ||
           !lp->single_latch || lp->preheader == AIR_FLOW_NONE ||
           lp->pre_edge == AIR_FLOW_NONE ||
-          (!lp->preheader_dedicated && li.block_depth[lp->preheader] != 0) ||
+          (!lp->preheader_dedicated && lip->block_depth[lp->preheader] != 0) ||
           lp->block_cnt > AIR_IVSR_MAX_LOOP_BLOCKS)
         continue;
       AirBlockId pre = lp->preheader;
-      AirBlockId latch = li.latches[lp->latch_off];
+      AirBlockId latch = lip->latches[lp->latch_off];
       if (pre >= f->nb || latch >= f->nb) continue;
 
       /* Estimate loop register pressure: count distinct AirVars used and calls. */
@@ -856,7 +863,7 @@ static inline int air_iv_sr(AirFunction *f, AirIvSrStats *stats) {
       uint8_t var_seen[AIR_IVSR_MAX_VARS] = {0};
       unsigned n_loop_vars = 0;
       for (uint32_t bi = 0; bi < lp->block_cnt; ++bi) {
-        const AirBlock *bb = &f->block[li.blocks[lp->block_off + bi]];
+        const AirBlock *bb = &f->block[lip->blocks[lp->block_off + bi]];
         for (unsigned i = bb->start; i < bb->end; ++i) {
           const AirValue *v = &f->v[i];
           if (v->op == AIR_CALL || v->op == AIR_BOUNDS_CHECK || v->op == AIR_MEMCHR)
@@ -874,11 +881,20 @@ static inline int air_iv_sr(AirFunction *f, AirIvSrStats *stats) {
       if (max_groups > AIR_IVSR_MAX_GROUPS) max_groups = AIR_IVSR_MAX_GROUPS;
       if (!max_groups) continue;
 
+      /* Lazily initialize AirScev and scratch only when an eligible loop exists. */
+      if (!sc_init) {
+        if (!air_scev_init_air(&sc, f, lip)) break;
+        is_cand = (uint8_t *)calloc(f->nv, 1);
+        live = (uint8_t *)calloc(f->nv, 1);
+        if (!is_cand || !live) break;
+        sc_init = 1;
+      }
+
       /* Discover profitable affine ADD_REC candidates in the loop. */
       AirIvSrCand raw[AIR_IVSR_MAX_REPLACES];
       unsigned nraw = 0;
       for (uint32_t bi = 0; bi < lp->block_cnt; ++bi) {
-        AirBlockId b = li.blocks[lp->block_off + bi];
+        AirBlockId b = lip->blocks[lp->block_off + bi];
         const AirBlock *bb = &f->block[b];
         air_ivsr_mark_block_live(f, bb, live);
         for (unsigned i = bb->start; i < bb->end; ++i) {
@@ -929,7 +945,7 @@ static inline int air_iv_sr(AirFunction *f, AirIvSrStats *stats) {
           int64_t const_off = 0;
           air_scev_split_const_offset(&sc, sn->a, &base_key, &const_off, 0);
           unsigned init_ops = 0;
-          if (base_key && !air_ivsr_can_emit_scev(&sc, f, &li, lid, pre,
+          if (base_key && !air_ivsr_can_emit_scev(&sc, f, lip, lid, pre,
                                                   base_key, &init_ops, 0))
             continue;
           if (nraw < AIR_IVSR_MAX_REPLACES) {
@@ -971,7 +987,7 @@ static inline int air_iv_sr(AirFunction *f, AirIvSrStats *stats) {
           if (ngroups >= max_groups) continue;
           unsigned init_ops = 0;
           if (raw[r].base_key &&
-              !air_ivsr_can_emit_scev(&sc, f, &li, lid, pre,
+              !air_ivsr_can_emit_scev(&sc, f, lip, lid, pre,
                                       raw[r].base_key, &init_ops, 0))
             continue;
           groups[ngroups] = (AirIvSrGroup){
@@ -994,7 +1010,7 @@ static inline int air_iv_sr(AirFunction *f, AirIvSrStats *stats) {
       for (unsigned r = 0; r < nraw; ++r) is_cand[raw[r].val_id] = 0;
       if (!nkept || !ngroups) continue;
 
-      if (air_ivsr_apply_loop(f, &sc, &g, pre, latch, groups, ngroups,
+      if (air_ivsr_apply_loop(f, &sc, gp, pre, latch, groups, ngroups,
                               kept, nkept)) {
         total.loops_transformed++;
         total.derived_ivs += ngroups;
@@ -1005,9 +1021,11 @@ static inline int air_iv_sr(AirFunction *f, AirIvSrStats *stats) {
 
     free(is_cand);
     free(live);
-    air_scev_free(&sc);
-    air_loop_info_free(&li);
-    air_flow_free(&g);
+    if (sc_init) air_scev_free(&sc);
+    if (!use_borrowed) {
+      air_loop_info_free(&li_local);
+      air_flow_free(&g_local);
+    }
     if (!changed) break;
   }
 
@@ -1017,4 +1035,8 @@ static inline int air_iv_sr(AirFunction *f, AirIvSrStats *stats) {
             total.loops_transformed, total.derived_ivs,
             total.expressions_replaced, f->nv, f->nb);
   return total.loops_transformed != 0;
+}
+
+static inline int air_iv_sr(AirFunction *f, AirIvSrStats *stats) {
+  return air_iv_sr_borrowed(f, NULL, NULL, stats);
 }

@@ -33,7 +33,7 @@ static inline bool air_cfg_slot_graph_supported_mode(const AirFunction *f,bool r
   for (unsigned k=0;k<f->nb;k++)
     if (f->block[k].exit==AIR_SWITCH || f->block[k].exit==AIR_JMPI) return false;
   /* The array and operand bounds are checked before inspecting slot operands. */
-  if (!air_valid(f)) return false;
+  if (!f->skip_verify && !air_valid(f)) return false;
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
     /* Bridge-only mode may leave a validated integer volatile access in

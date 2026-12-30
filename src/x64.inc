@@ -411,7 +411,8 @@ done:free(save);free(pressure);return ok;
 }
 static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                           AirCompileError *error, AirCrossRequest *cross, int simd,
-                          const AirSsaOptStats *canon_stats) {
+                          const AirSsaOptStats *canon_stats, int skip_legacy_ssa,
+                          AirPassState *pre_ps) {
   if (!x64_validate_fn(f, error)) return 0;
 #if AIR_EXPERIMENTAL_DEMAND_BITS
   /* Resolve once; no getenv on every function. Off liveness dispatches to
@@ -426,13 +427,25 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   int db_mode=__atomic_load_n(&air_db_policy,__ATOMIC_RELAXED);
 #endif
   if (simd && (!air_flow_safe(f) || !air_cross_vectors(f))) return 0;
-  if (!canon_stats) (void)air_rewrite_loop_idioms(f);
+  if (!canon_stats && !pre_ps) (void)air_rewrite_loop_idioms(f);
   AirAllocation a = {0};
   AirPassState ps;
-  air_pass_state_init(&ps, f);
+  if (pre_ps && pre_ps->f == f) {
+    ps = *pre_ps;
+    *pre_ps = (AirPassState){0};
+  } else {
+    air_pass_state_init(&ps, f);
+  }
   AirTarget sched_target = AIR_X64_WIN64 ? AIR_TARGET_X64_WIN64 : AIR_TARGET_X64_SYSV;
   AirSchedMode sched_mode = air_native_sched_mode(f, sched_target);
+  unsigned nb_pre_opt = f->nb;
   int ok = air_optimize(f, &a);
+  if (ok && pre_ps) {
+    /* air_optimize may rewrite values/terminators in place; force flow_values_dirty
+     * so air_ps_flow_targets re-checks edges and refreshes block[] without full rebuild. */
+    if (f->nb != nb_pre_opt) air_pass_invalidate(&ps, AIR_MUT_CFG);
+    else air_pass_invalidate(&ps, AIR_MUT_VALUES | AIR_MUT_MEM);
+  }
   if (f->x64_opt_stats) {
     *f->x64_opt_stats = (AirX64OptStats){0};
     if (canon_stats) {
@@ -443,7 +456,8 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       f->x64_opt_stats->licm_hoists = canon_stats->licm_hoists;
     }
   }
-  if (ok && (!cross || (!simd && (f->nb <= AIR_CFG_MAX_BLOCKS || air_flow_sparse_dispatch(f)))) &&
+  if (ok && !skip_legacy_ssa &&
+      (!cross || (!simd && (f->nb <= AIR_CFG_MAX_BLOCKS || air_flow_sparse_dispatch(f)))) &&
       (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA)) {
     AirSsaStats ssa = cross ? air_global_ssa_wide_ps(f,&a,0,0,1,&ps) : air_global_ssa_policy(f, &a, 0);
     if (f->x64_opt_stats) {
@@ -524,28 +538,53 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   AirFunction loop_copy = {0};
   int loop_copied = 0;
   if (ok && f->is_aot && !simd && !f->x64_debug && !f->x64_cfi &&
-      !f->block_counts && !f->branch_prob && !f->cir_hazard_certs) {
-    int has_back = 0;
-    for (unsigned k = 0; k < f->nb; ++k)
-      if (air_block_has_backedge(&f->block[k], k)) { has_back = 1; break; }
-    if (has_back && air_loop_opt_copy_begin(f, &loop_copy)) {
-      int lc_changed = 0;
-      if (air_loop_unswitch(&loop_copy, NULL)) {
-        lc_changed = 1;
-        ok = X64_INTERNAL_VALID(&loop_copy) && air_optimize(&loop_copy, &a);
-        if (ok) (void)air_remove_unreachable_blocks(&loop_copy, &a);
+      !f->block_counts && !f->branch_prob && !f->cir_hazard_certs &&
+      !f->nasms && !f->npins && !f->has_setjmp && !f->x64_gnu_setjmp &&
+      !f->is_vararg && !f->x64_place_raw && !f->bc_fail_fn && !f->e2k_blocks &&
+      f->nb >= 2u && f->nb <= AIR_UNSWITCH_MAX_BLOCKS && f->nv <= AIR_UNSWITCH_MAX_VALUES) {
+    int has_back = 0, has_jmpi = 0;
+    for (unsigned k = 0; k < f->nb; ++k) {
+      if (f->block[k].exit == AIR_JMPI) { has_jmpi = 1; break; }
+      if (air_block_has_backedge(&f->block[k], k)) has_back = 1;
+    }
+    if (has_back && !has_jmpi) {
+      /* Reuse cached AirFlow + AirLoopInfo from AirPassState to skip copying
+       * functions with no eligible innermost loops and avoid redundant builds. */
+      AirFlow *lg = air_ps_flow_mode(&ps, 0);
+      const AirLoopInfo *lli = lg ? air_ps_loops(&ps) : NULL;
+      int any_eligible = 0;
+      if (lli && lli->nloops) {
+        for (uint32_t lid = 0; lid < lli->nloops; ++lid) {
+          const AirLoop *lp = &lli->loops[lid];
+          if (lp->first_child == AIR_FLOW_NONE && !lp->irreducible &&
+              lp->preheader != AIR_FLOW_NONE && lp->pre_edge != AIR_FLOW_NONE &&
+              lp->block_cnt <= AIR_UNSWITCH_MAX_LOOP_BLOCKS) {
+            any_eligible = 1;
+            break;
+          }
+        }
       }
-      if (ok && air_iv_sr(&loop_copy, NULL)) {
-        lc_changed = 1;
-        ok = X64_INTERNAL_VALID(&loop_copy) && air_optimize(&loop_copy, &a);
-      }
-      if (ok && lc_changed) {
-        f = &loop_copy;
-        loop_copied = 1;
-        air_pass_state_rebind(&ps, f);
-      } else {
-        air_loop_opt_copy_end(&loop_copy);
-        if (!ok) ok = air_optimize(f, &a);
+      if (any_eligible && air_loop_opt_copy_begin(f, &loop_copy)) {
+        int lc_changed = 0;
+        if (air_loop_unswitch_borrowed(&loop_copy, lg, lli, NULL)) {
+          lc_changed = 1;
+          ok = X64_INTERNAL_VALID(&loop_copy) && air_optimize(&loop_copy, &a);
+          if (ok) (void)air_remove_unreachable_blocks(&loop_copy, &a);
+        }
+        if (ok && air_iv_sr_borrowed(&loop_copy,
+                                     lc_changed ? NULL : lg,
+                                     lc_changed ? NULL : lli, NULL)) {
+          lc_changed = 1;
+          ok = X64_INTERNAL_VALID(&loop_copy) && air_optimize(&loop_copy, &a);
+        }
+        if (ok && lc_changed) {
+          f = &loop_copy;
+          loop_copied = 1;
+          air_pass_state_rebind(&ps, f);
+        } else {
+          air_loop_opt_copy_end(&loop_copy);
+          if (!ok) ok = air_optimize(f, &a);
+        }
       }
     }
   }
@@ -743,8 +782,11 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
 
 static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                           AirCompileError *error, AirCrossRequest *cross, int simd) {
+  int skip_legacy_ssa = 0;
   if (!simd && f->is_aot && x64_validate_fn(f, error)) {
     (void)air_rewrite_loop_idioms(f);
+    AirPassState pre_ps;
+    air_pass_state_init(&pre_ps, f);
     AirSsaOptConfig cfg = air_ssa_opt_config_default();
     if (f->x64_opt_flags & AIR_X64_OPT_NO_CFG_CLEANUP) {
       cfg.enable_sccp = 0;
@@ -757,7 +799,25 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     }
     AirFunction canon_fn = {0};
     AirSsaOptStats cst = {0};
-    if (air_ssa_run_canonical(f, &cfg, &canon_fn, &cst)) {
+    int all_promoted = 0;
+    AirFlow *bg = NULL;
+    const AirAaFacts *bfa = NULL;
+    if (f->nb >= 2u && f->nb <= 4096u && f->nv <= 32768u && air_ssa_can_build(f)) {
+      int worth = (f->nvars > 0);
+      if (!worth) {
+        for (unsigned i = 0; i < f->nv; ++i) {
+          AirOp op = f->v[i].op;
+          if (op == AIR_LOAD || op == AIR_STORE) { worth = 1; break; }
+        }
+      }
+      if (worth) {
+        bg = air_ps_flow_mode(&pre_ps, 0);
+        if (bg && (cfg.enable_mem_opt || cfg.enable_licm_loads))
+          bfa = air_ps_aa(&pre_ps);
+      }
+    }
+    if (bg && air_ssa_run_canonical_borrowed(f, &cfg, bg, bfa, &canon_fn, &cst, &all_promoted)) {
+      air_pass_state_dispose(&pre_ps);
       AirCrossRequest canon_req = {0};
       AirCrossSource *canon_srcs = NULL;
       AirCrossRequest *use_cross = cross;
@@ -789,7 +849,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
           use_cross = &canon_req;
         }
       }
-      int ok = x64_entry_core(&canon_fn, out, relocs, error, use_cross, simd, &cst);
+      int ok = x64_entry_core(&canon_fn, out, relocs, error, use_cross, simd, &cst, all_promoted, NULL);
       if (ok) {
         f->x64_frame_base_disp = canon_fn.x64_frame_base_disp;
         f->x64_clob_valid = canon_fn.x64_clob_valid;
@@ -810,8 +870,12 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       air_ssa_destroy_free(&canon_fn);
       return ok;
     }
+    skip_legacy_ssa = all_promoted;
+    int ok = x64_entry_core(f, out, relocs, error, cross, simd, NULL, skip_legacy_ssa, &pre_ps);
+    air_pass_state_dispose(&pre_ps);
+    return ok;
   }
-  return x64_entry_core(f, out, relocs, error, cross, simd, NULL);
+  return x64_entry_core(f, out, relocs, error, cross, simd, NULL, skip_legacy_ssa, NULL);
 }
 
 int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
