@@ -331,6 +331,18 @@ static void test_value_growth_and_rebind(void) {
   assert((ps.valid & AIR_CACHE_LOOPS) != 0);
   assert(air_ps_loops(&ps) != NULL && ps.rebuilds == r0 + 1);
 
+  /* Same edge count is not enough: a request that grows the slab and
+   * redirects the latch to the exit has no backedge. Do not retain the old
+   * natural loop or frequency even if only value mutation was declared. */
+  assert(air_ps_freq(&ps) && (ps.valid & AIR_CACHE_FREQ));
+  t.v[22] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+  t.b[4].end = t.f.nv = 23;
+  t.b[3].target = 4;
+  air_pass_invalidate(&ps, AIR_MUT_VALUES);
+  assert(air_ps_flow(&ps) && ps.flow.block[22] == 4);
+  assert(!(ps.valid & (AIR_CACHE_LOOPS | AIR_CACHE_FREQ)));
+  assert(air_ps_loops(&ps) && !ps.loops.nloops);
+
   /* Rebinding to a second function invalidates all caches while preserving counters. */
   TestLoopFn t2;
   make_loop_fn(&t2);

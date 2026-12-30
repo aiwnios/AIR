@@ -541,11 +541,12 @@ static inline void air_pass_state_rebind(AirPassState *ps, const AirFunction *f)
   ps->flow_values_dirty = 0;
 }
 
-static inline int air_ps_flow_refresh_compressed(AirFlow *g, const AirFunction *f,
-                                                 unsigned cap,
-                                                 const unsigned *targets,
-                                                 unsigned nt, int compressed) {
-  if (!g->off || !g->to || !f || !f->block || f->nv > cap || (nt && !targets))
+/* Validate exact edge ordinals against the old CSR. An enlarged value map
+ * must not be written before the slab is reallocated. */
+static inline int air_ps_flow_check_edges(AirFlow *g, const AirFunction *f,
+                                          unsigned cap, const unsigned *targets,
+                                          unsigned nt, int compressed, int write_map) {
+  if (!g->off || !g->to || !f || !f->block || (write_map && f->nv > cap) || (nt && !targets))
     return 0;
   int hub = nt > 1 && compressed;
   unsigned want_n = f->nb + (hub ? 1u : 0u);
@@ -560,7 +561,7 @@ static inline int air_ps_flow_refresh_compressed(AirFlow *g, const AirFunction *
     for (unsigned j = 0; j < n; ++j)
       if (air_flow_edge_at(f, k, j, targets, hub) != g->to[g->off[k] + j])
         return 0;
-    for (unsigned i = b->start; i < b->end; ++i) g->block[i] = k;
+    if (write_map) for (unsigned i = b->start; i < b->end; ++i) g->block[i] = k;
     end = b->end;
   }
   if (end != f->nv) return 0;
@@ -602,6 +603,7 @@ static inline AirFlow *air_ps_flow_targets(AirPassState *ps,
   const AirFunction *f = ps->f;
   int want_compressed = !physical && nt > 1;
   int want_indirect = nt > 0;
+  uint32_t keep = 0;
   if ((ps->valid & AIR_CACHE_FLOW) && ps->flow.idom &&
       ps->flow_has_indirect == (uint8_t)want_indirect &&
       (!physical || !ps->flow_compressed)) {
@@ -612,16 +614,23 @@ static inline AirFlow *air_ps_flow_targets(AirPassState *ps,
       return &ps->flow;
     }
     if (f->nv <= ps->flow_vcap &&
-        air_ps_flow_refresh_compressed(&ps->flow, f, ps->flow_vcap, targets, nt,
-                                       ps->flow_compressed)) {
+        air_ps_flow_check_edges(&ps->flow, f, ps->flow_vcap, targets, nt,
+                                ps->flow_compressed, 1)) {
       ps->flow_values_dirty = 0;
       ps->hits++;
       ps->hit_by[AIR_CACHE_IDX_FLOW]++;
       return &ps->flow;
     }
+    /* The structure still lives at &ps->flow after a rebuild. A larger
+     * contiguous value map needs a new slab, but ordinal-indexed loop/freq
+     * facts remain valid if every ordered successor is unchanged. */
+    if (f->nv > ps->flow_vcap && want_compressed == ps->flow_compressed &&
+        (ps->valid & (AIR_CACHE_LOOPS | AIR_CACHE_FREQ)) &&
+        air_ps_flow_check_edges(&ps->flow, f, 0, targets, nt, want_compressed, 0))
+      keep = ps->valid & (AIR_CACHE_LOOPS | AIR_CACHE_FREQ);
   }
-  /* Equal edge counts do not imply equal edges or ordinals. A rebuilt graph
-   * cannot inherit a predecessor graph's loop tree or edge frequencies. */
+  /* Equal counts alone never establish equality: restore only facts whose
+   * exact ordered graph was checked above, and only after a successful build. */
   air_flow_free(&ps->flow);
   ps->valid &= ~(uint32_t)(AIR_CACHE_FLOW | AIR_CACHE_LOOPS | AIR_CACHE_FREQ);
   if (!air_flow_build_mode(f, &ps->flow, targets, nt, want_compressed) ||
@@ -634,7 +643,7 @@ static inline AirFlow *air_ps_flow_targets(AirPassState *ps,
   ps->flow_compressed = (uint8_t)(want_compressed != 0);
   ps->flow_has_indirect = (uint8_t)(want_indirect != 0);
   ps->flow_values_dirty = 0;
-  ps->valid |= AIR_CACHE_FLOW;
+  ps->valid |= AIR_CACHE_FLOW | keep;
   ps->rebuilds++;
   ps->rebuild_by[AIR_CACHE_IDX_FLOW]++;
   return &ps->flow;
