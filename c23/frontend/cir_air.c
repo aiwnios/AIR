@@ -5239,6 +5239,7 @@ static bool requires_sysv_short_quad(CirType t){
 #include "cir_specialize.inc"
 #include "cir_inline.inc"
 #include "cir_scrub_unreachable.inc"
+#include "cir_private_snapshot.inc"
 #if AIR_EXPERIMENTAL_C_OUTPUT_INLINE
 #include "cir_output_inline.inc"
 #endif
@@ -5299,6 +5300,14 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
     if(m->inline_small)
       changed|=cir_inline_module(m,touched,options->large_dispatch_leaves,
         options->schedule!=CIR_SCHEDULE_FAST&&air_features_test(sroa,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES));
+    if(options->target==CIR_TARGET_X86_64 && !m->lto &&
+       !m->file_asm.len && !options->pgo_gen_path && !options->pgo_use_path &&
+       options->private_scalar_snapshot)
+      for(size_t j=0;j<m->len;j++){
+        unsigned n=cir_private_snapshot(m->fns[j]);
+        if(n){changed=true;if(touched)touched[j]=true;
+          if(getenv("AIR_SROA_TRACE"))fprintf(stderr,"private-snapshot %s n=%u\n",m->fns[j]->name,n);}
+      }
     /* Inlining helper calls like f(&p) can eliminate the only address-taken use
      * of a caller local, leaving pure full-width direct loads/stores. Clear
      * stale AST CIR_LOCAL_ADDR_TAKEN flags so mem2reg and store forwarding see it. */

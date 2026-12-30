@@ -3308,7 +3308,54 @@ static void residency_s4_abi_asm_win64(void) {
   }
 }
 
+/* Compare the read-only trial tree to explicit interval intersection. Two
+ * disjoint lifetimes belong to one owner, so its hole must stay available.
+ * A move or removal must change what the next hypothetical query observes. */
+static void readonly_recolor_overlap(void) {
+  X64RaObj obj[6]={0};
+  X64RaBank bank={.n=5,.obj=obj,.budget=100000000};
+  const unsigned ids[]={1,2,1,3,4,5};
+  const unsigned lo[]={1,6,12,16,30,45},hi[]={4,11,15,29,41,46};
+  for(unsigned id=1;id<=5;id++)obj[id].color=obj[id].slot=-1;
+  for(unsigned i=0;i<6;i++)assert(x64ra_seg(&bank,ids[i],lo[i],hi[i]));
+  for(unsigned id=1;id<=5;id++)x64ra_color(&bank,id,1);
+  for(unsigned phase=0;phase<3;phase++){
+    if(phase==1)x64ra_color(&bank,1,-1);
+    if(phase==2)x64ra_color(&bank,1,2);
+    for(unsigned reg=1;reg<=2;reg++)for(unsigned id=1;id<=5;id++)
+      for(unsigned a=0;a<47;a++)for(unsigned b=a+1;b<=48;b++){
+        int hit=0,others=0;
+        for(unsigned k=0;k<6;k++)if(obj[ids[k]].color==(int)reg && lo[k]<b && a<hi[k]){
+          if(ids[k]==id)hit=1;else others=1;
+        }
+        assert(x64ra_clear_selected(&bank,bank.tree[0][reg],a,b,id,0)==!others);
+        assert(x64ra_clear_selected(&bank,bank.tree[0][reg],a,b,id,1)==!hit);
+      }
+  }
+  bank.budget=0;
+  assert(!x64ra_clear_selected(&bank,bank.tree[0][2],1,2,1,1));
+  free(bank.seg);
+}
+
+static void resource_shaped_ra(void) {
+  /* Same values: sparse large blocks fit, but the dense live-name matrix
+   * does not. Reject invalid representation sizes before multiplication. */
+  assert(x64ra_fits_shape(65536,4096,4096,0));
+  assert(x64ra_fits_shape(75000,6000,128,0));
+  assert(!x64ra_fits_shape(75000,6000,8192,0));
+  assert(x64ra_fits_shape(140000,9000,256,1));
+  assert(!x64ra_fits_shape(~0u,~0u,~0u,1));
+  assert(!x64ra_fits_shape(32,0,1,0));
+  X64RaObj obj[2]={0};
+  X64RaBank bank={.n=1,.obj=obj,.seg_limit=257};
+  for(unsigned j=0;j<257;j++)assert(x64ra_seg(&bank,1,2*j,2*j+1));
+  assert(bank.cap==258&&!x64ra_seg(&bank,1,999,1000)&&bank.ns==257);
+  free(bank.seg);
+}
+
 int main(void) {
+  readonly_recolor_overlap();
+  resource_shaped_ra();
   residency_s4_abi_asm_win64();
   residency_debug_cfi_pgo_parity();
   residency_folded_frame_subbyte();
