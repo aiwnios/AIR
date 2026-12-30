@@ -785,6 +785,43 @@ static inline void x64_alu_mem_imm32(X64Stream *s, unsigned ext, unsigned base,
   }
 }
 
+/* Single-instruction memory RMW: INC/DEC [base + idx*scale + disp] (width 4 or 8). */
+static inline void x64_inc_dec_mem(X64Stream *s, int is_dec, unsigned base, int idx,
+                                   unsigned scale, int32_t disp, int width) {
+  if (base >= 16 || idx < -1 || idx >= 16 || idx == 4 || scale > 3u ||
+      (width != 4 && width != 8)) {
+    s->failed = 1;
+    return;
+  }
+  x64_put_rex_opt(s, width == 8, 0, idx < 0 ? 0u : (unsigned)idx, base);
+  x64_put(s, 0xff, 1);
+  unsigned ext = is_dec ? 1u : 0u;
+  if (idx < 0) x64_mem_disp(s, ext, base, disp);
+  else x64_mem_scaled_disp(s, ext, base, (unsigned)idx, scale, disp);
+}
+
+/* Single-instruction memory RMW: ADD/SUB [base + idx*scale + disp], imm32 (width 4 or 8). */
+static inline void x64_alu_mem_imm32_ex(X64Stream *s, unsigned ext, unsigned base, int idx,
+                                        unsigned scale, int32_t disp, int32_t imm, int width) {
+  if (base >= 16 || idx < -1 || idx >= 16 || idx == 4 || scale > 3u ||
+      ext >= 8 || (width != 4 && width != 8)) {
+    s->failed = 1;
+    return;
+  }
+  x64_put_rex_opt(s, width == 8, 0, idx < 0 ? 0u : (unsigned)idx, base);
+  if (imm >= -128 && imm <= 127) {
+    x64_put(s, 0x83, 1);
+    if (idx < 0) x64_mem_disp(s, ext, base, disp);
+    else x64_mem_scaled_disp(s, ext, base, (unsigned)idx, scale, disp);
+    x64_put(s, (uint8_t)imm, 1);
+  } else {
+    x64_put(s, 0x81, 1);
+    if (idx < 0) x64_mem_disp(s, ext, base, disp);
+    else x64_mem_scaled_disp(s, ext, base, (unsigned)idx, scale, disp);
+    x64_put(s, (uint32_t)imm, 4);
+  }
+}
+
 /* ---- SSE2 / VEX.128 F64 & F32 operations ----
  * When s->use_vex_sse is set (any AVX/AVX2/AVX-512 function), scalar and 128-bit
  * operations emit VEX.128 encodings so mixing 512-bit EVEX / 256-bit VEX with
@@ -1050,6 +1087,67 @@ static inline void x64_seg_load(X64Stream *s, unsigned dst, uint32_t off, int us
   x64_put(s, ((dst & 7u) << 3) | 4u, 1);
   x64_put(s, 0x25, 1);
   x64_put(s, off, 4);
+}
+
+/* Initial-Exec TLS offset load: movq sym@GOTTPOFF(%rip), %dst.
+ * Returns the 4-byte relocation site offset for R_X86_64_GOTTPOFF. */
+static inline unsigned x64_mov_gottpoff(X64Stream *s, unsigned dst) {
+  if (dst >= 16) { s->failed = 1; return 0; }
+  x64_put_rex_opt(s, 1, dst, 0, 0);
+  x64_put(s, 0x8b, 1);
+  x64_put(s, ((dst & 7u) << 3) | 5u, 1);
+  unsigned site = s->len;
+  x64_put(s, 0, 4);
+  return site;
+}
+
+/* 1-instruction Local-Exec TLS load: mov %fs:sym@TPOFF, %dst (widths 1/2/4/8).
+ * Returns the 4-byte relocation site offset for R_X86_64_TPOFF32. */
+static inline unsigned x64_fs_tpoff_load(X64Stream *s, unsigned dst, int width, int is_signed) {
+  if (dst >= 16 || (width != 1 && width != 2 && width != 4 && width != 8)) {
+    s->failed = 1;
+    return 0;
+  }
+  x64_put(s, 0x64, 1);
+  if (width == 8) {
+    x64_put_rex_opt(s, 1, dst, 0, 0);
+    x64_put(s, 0x8b, 1);
+  } else if (width == 4) {
+    x64_put_rex_opt(s, is_signed != 0, dst, 0, 0);
+    x64_put(s, is_signed ? 0x63 : 0x8b, 1);
+  } else if (width == 2) {
+    x64_put_rex_opt(s, is_signed != 0, dst, 0, 0);
+    x64_put(s, 0x0f, 1);
+    x64_put(s, is_signed ? 0xbf : 0xb7, 1);
+  } else {
+    x64_put_rex_opt(s, is_signed != 0, dst, 0, 0);
+    x64_put(s, 0x0f, 1);
+    x64_put(s, is_signed ? 0xbe : 0xb6, 1);
+  }
+  x64_put(s, ((dst & 7u) << 3) | 4u, 1);
+  x64_put(s, 0x25, 1);
+  unsigned site = s->len;
+  x64_put(s, 0, 4);
+  return site;
+}
+
+/* 1-instruction Local-Exec TLS store: mov %src, %fs:sym@TPOFF (widths 1/2/4/8).
+ * Returns the 4-byte relocation site offset for R_X86_64_TPOFF32. */
+static inline unsigned x64_fs_tpoff_store(X64Stream *s, unsigned src, int width) {
+  if (src >= 16 || (width != 1 && width != 2 && width != 4 && width != 8)) {
+    s->failed = 1;
+    return 0;
+  }
+  x64_put(s, 0x64, 1);
+  if (width == 2) x64_put(s, 0x66, 1);
+  if (width == 1 && src >= 4 && src < 8) x64_put(s, 0x40, 1);
+  else x64_put_rex_opt(s, width == 8, src, 0, 0);
+  x64_put(s, width == 1 ? 0x88 : 0x89, 1);
+  x64_put(s, ((src & 7u) << 3) | 4u, 1);
+  x64_put(s, 0x25, 1);
+  unsigned site = s->len;
+  x64_put(s, 0, 4);
+  return site;
 }
 
 static inline void x64_atomic_bit(X64Stream *s, unsigned dst, unsigned addr,

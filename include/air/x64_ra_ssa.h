@@ -1141,6 +1141,16 @@ static int x64ra_sole_local_read(void *ctx,unsigned ref,unsigned use){
          !p->edge_read[ref] && (use>=p->l->out.block[p->pb[ref]].end || !p->bind.skip[use]) &&
          p->read_count[ref]==1 && p->read_end[ref]==use+1u;
 }
+static int x64ra_two_local_reads(void *ctx,unsigned ref,unsigned use1,unsigned use2){
+  const X64Ra *p=ctx;
+  unsigned id=p->map[ref];
+  return id && id<=p->x->max_id && p->x->value[id].root==id &&
+         !p->x->value[id].home && p->which[id]==ref+1u && p->count[id]==1 &&
+         !p->edge_read[ref] &&
+         (use1>=p->l->out.block[p->pb[ref]].end || !p->bind.skip[use1]) &&
+         (use2>=p->l->out.block[p->pb[ref]].end || !p->bind.skip[use2]) &&
+         p->read_count[ref]==2 && p->read_end[ref]==use2+1u;
+}
 static int x64ra_location_at(void *ctx,unsigned ref,unsigned pos,int def,int *r,int *spill){
   const X64Ra *p=ctx;unsigned id=p->map[ref];if(!id)return 0;
   const X64RaObj *o=p->bank.obj+id;if(o->color<0&&o->slot<0)return def==1?0:-1;
@@ -1604,6 +1614,7 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
   }
   a->slots=a->var_slots=slots;
   p->bind.sole_local_read=x64ra_sole_local_read;
+  p->bind.two_local_reads=x64ra_two_local_reads;
   p->bind.ids=p->map;p->bind.var_ids=p->var;p->bind.trace=p->trace;p->bind.loc_at=x64ra_location_at;p->bind.var_at=x64ra_var_at;
   if(!x64ra_commit_bridges(p,f,L)||!x64ra_resolve(p,f,L)){if(p->trace)fprintf(stderr,"ssa-residency decline edge proof\n");return 0;}
   /* Physical parallel semantics are mandatory. Threading the surviving

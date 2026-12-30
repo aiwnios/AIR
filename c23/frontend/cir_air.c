@@ -143,6 +143,8 @@ typedef struct {
   uint8_t private_bytes,vec_bytes;
   bool vec_local:1,is_vec_val:1,vec_local_cand:1,vec_touched:1;
   bool reg_ret_candidate:1,align_call_result:1,sroa_copy_out:1,dead_local:1,shared_frame_slot:1;
+  bool tls_direct_only:1,tls_le:1;
+  unsigned tls_sym_idx;
   bool entry_pointer, reject_pointer, block_value;
   CirType type;
 } Value;
@@ -198,6 +200,7 @@ typedef struct {
   unsigned stored_value;
   CirType stored_type;
   CirCodeModel code_model;
+  uint8_t tls_exec_mode;
   CirTarget target;
   unsigned fn_align;bool verbose_asm,function_sections,cold_text,hot_text,source_heat_hints,wrapv;
   uint8_t *cold_blocks; /* only for O1+ callers with a direct cold call; CIR block IDs */
@@ -1254,6 +1257,21 @@ static unsigned lower(Fn *s,const CirInst *i) {
   unsigned wide_result=0;
   if(s->has_wide_int&&(wllvm(s,i,&wide_result)||wlower(s,i,&wide_result)))return wide_result;
   CirType t=i->type,l=i->a?s->values[i->a].type:(CirType){0};
+  if((i->op==CIR_LOAD||i->op==CIR_STORE)&&i->a&&s->values[i->a].tls_direct_only){
+    Value *tv=&s->values[i->a];
+    unsigned n=mem_width(s,t);
+    unsigned off=put(s,AIR_X64_ABS_ADDR32,AIR_U64,0,0,(int)tv->tls_sym_idx,0);
+    s->f.v[off].symbol_kind=tv->tls_le?AIR_SYMBOL_X64_TLS_TPOFF:AIR_SYMBOL_X64_TLS_GOTTPOFF;
+    if(i->op==CIR_LOAD){
+      unsigned bits=put(s,AIR_X64_SEG_LOAD,AIR_U64,off,0,(int)(n|(!fp(t)&&!uns(t)?16:0)),0);
+      return fp(t)?put(s,AIR_BITCAST_I2F,word(s,t),bits,0,0,0):normalize(s,bits,t);
+    }
+    unsigned bv=get(s,i->b);
+    if(fp(t))bv=put(s,AIR_BITCAST_F2I,AIR_U64,bv,0,0,0);
+    else if(air_int_width(s->f.v[bv].type)==32)bv=put(s,AIR_ZEXT,AIR_U64,bv,0,4,0);
+    put(s,AIR_X64_SEG_STORE,AIR_U64,off,bv,(int)n,0);
+    return 0;
+  }
   unsigned a=i->a?get(s,i->a):0,b=i->b?get(s,i->b):0;
   if(s->llvm_module&&(llvm_ext_type(t)||llvm_ext_type(l))){
     const bool dst_ext=llvm_ext_type(t),src_ext=llvm_ext_type(l);
@@ -1483,6 +1501,15 @@ static unsigned lower(Fn *s,const CirInst *i) {
     AirFunction *f=&s->f;
     if(s->code_model==CIR_ABSOLUTE_KERNEL)
       fe_error(s->at,"ELF TLS addresses are unsupported with the kernel code model");
+    if(s->values[i->id].tls_direct_only)return 0;
+    if(s->tls_exec_mode&&!s->src->ms_abi){
+      unsigned sym_idx=symbol(s->symbols,i->sym,false);
+      bool is_le=(s->tls_exec_mode==2)||((i->subop&CIR_TLS_LOCAL_DEF)!=0);
+      unsigned off=put(s,AIR_X64_ABS_ADDR32,AIR_U64,0,0,(int)sym_idx,0);
+      s->f.v[off].symbol_kind=is_le?AIR_SYMBOL_X64_TLS_TPOFF:AIR_SYMBOL_X64_TLS_GOTTPOFF;
+      unsigned tp=put(s,AIR_X64_SEG_LOAD,AIR_U64,rawimm(s,0),0,8,0);
+      return put(s,AIR_ADD,AIR_U64,tp,off,0,0);
+    }
     f->calls=more(f->calls,&f->callcap,f->ncalls+1,sizeof *f->calls);
     unsigned idx=f->ncalls++;
     f->calls[idx]=(AirCall){.is_short=1,.x64_tls_gd=1,
@@ -2231,6 +2258,57 @@ static void prepare(Fn *s) {
      !s->llvm_module&&!s->placement&&!s->module->lto)s->pair=pair_plan(s);
 #endif
   plan_frame_coloring(s);
+  if(s->tls_exec_mode&&s->target==CIR_TARGET_X86_64&&
+     s->code_model!=CIR_ABSOLUTE_KERNEL&&!c->ms_abi){
+    bool any_tls=false;
+    for(size_t b=0;b<c->len;b++){
+      const CirBlock *bb=&c->blocks[b];
+      for(size_t k=0;k<bb->len;k++){
+        const CirInst *i=&bb->inst[k];
+        if(i->op==CIR_TLS_ADDR&&i->id&&i->id<c->next_id){
+          Value *tv=&s->values[i->id];
+          tv->tls_direct_only=1;
+          tv->tls_le=(s->tls_exec_mode==2)||((i->subop&CIR_TLS_LOCAL_DEF)!=0);
+          tv->tls_sym_idx=symbol(s->symbols,i->sym,false);
+          any_tls=true;
+        }
+      }
+    }
+    if(any_tls){
+      for(size_t b=0;b<c->len;b++){
+        const CirBlock *bb=&c->blocks[b];
+        for(size_t k=0;k<bb->len;k++){
+          const CirInst *i=&bb->inst[k];
+          if(i->a&&i->a<c->next_id&&s->values[i->a].tls_direct_only){
+            bool ok=(i->op==CIR_LOAD||i->op==CIR_STORE)&&
+                    !(i->type.flags&(CIR_SEG_MASK|CIR_ATOMIC|CIR_VOLATILE))&&
+                    i->type.kind!=CIR_AGG&&!awide(i->type)&&
+                    !(i->type.kind==CIR_FLOAT&&i->type.bits>64)&&
+                    (i->type.size==1||i->type.size==2||i->type.size==4||i->type.size==8);
+            if(!ok)s->values[i->a].tls_direct_only=0;
+          }
+          if(i->b&&i->b<c->next_id&&s->values[i->b].tls_direct_only)
+            s->values[i->b].tls_direct_only=0;
+          if(i->op==CIR_SELECT&&i->yes&&i->yes<c->next_id&&s->values[i->yes].tls_direct_only)
+            s->values[i->yes].tls_direct_only=0;
+          for(size_t z=0;z<cir_nargs(i);z++){
+            CirId arg=cir_arg(i,z);
+            if(arg&&arg<c->next_id&&s->values[arg].tls_direct_only)
+              s->values[arg].tls_direct_only=0;
+          }
+          const CirAsm *ca=cir_assembly(i);
+          if(ca)for(size_t z=0;z<ca->nops;z++){
+            if(ca->ops[z].address&&ca->ops[z].address<c->next_id)
+              s->values[ca->ops[z].address].tls_direct_only=0;
+            if(ca->ops[z].value&&ca->ops[z].value<c->next_id)
+              s->values[ca->ops[z].value].tls_direct_only=0;
+          }
+        }
+      }
+      for(unsigned n=1;n<c->next_id;n++)
+        if(s->values[n].tls_direct_only)s->values[n].exported=false;
+    }
+  }
   for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local)s->values[n].var=f->nvars++;
   if(s->pair){s->pair->first_var=f->nvars;f->nvars+=2*c->nparams;}
   f->vars=calloc(f->nvars?f->nvars:1,sizeof *f->vars); f->varcap=f->nvars;
@@ -3082,15 +3160,18 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
       used=r.site+8;
       continue;
     }
-    bool abs=r.kind==AIR_RELOC_X64_ABS32||r.kind==AIR_RELOC_X64_ABS32S;
-    bool tls=r.kind==AIR_RELOC_X64_TLSGD;
+    bool abs=r.kind==AIR_RELOC_X64_ABS32||r.kind==AIR_RELOC_X64_ABS32S||r.kind==AIR_RELOC_X64_TPOFF32;
+    bool tls=r.kind==AIR_RELOC_X64_TLSGD||r.kind==AIR_RELOC_X64_TPOFF32||r.kind==AIR_RELOC_X64_GOTTPOFF;
     if(!abs&&!tls&&r.kind!=AIR_RELOC_X64_DATA&&r.kind!=AIR_RELOC_X64_SHORT_ADDR&&r.kind!=AIR_RELOC_X64_SHORT_CALL)
       fe_error((SrcLoc){0},"CIR backend: unsupported relocation %u",r.kind);
     const Sym *sym=&symbols->data[r.id];
     if(tls){
       fputs("\t.type ",out);quoted(out,sym->name);fputs(",@tls_object\n",out);
     }
-    AirIasReloc32 rk=tls?AIR_IAS_TLSGD:r.kind==AIR_RELOC_X64_ABS32?AIR_IAS_ABS32:
+    AirIasReloc32 rk=r.kind==AIR_RELOC_X64_TLSGD?AIR_IAS_TLSGD:
+      r.kind==AIR_RELOC_X64_TPOFF32?AIR_IAS_TPOFF32:
+      r.kind==AIR_RELOC_X64_GOTTPOFF?AIR_IAS_GOTTPOFF:
+      r.kind==AIR_RELOC_X64_ABS32?AIR_IAS_ABS32:
       r.kind==AIR_RELOC_X64_ABS32S?AIR_IAS_ABS32S:
       r.kind==AIR_RELOC_X64_SHORT_CALL?AIR_IAS_PLT32:AIR_IAS_PC32;
     int64_t addend=(int64_t)((uint64_t)r.addend-(abs?0u:4u));
@@ -3101,7 +3182,8 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
         fe_error(s->at,"cannot buffer native object fixup");
     }else{
       static const char *const kind[]={NULL,"R_X86_64_PC32","R_X86_64_PLT32",
-          "R_X86_64_32","R_X86_64_32S","R_X86_64_TLSGD"};
+          "R_X86_64_32","R_X86_64_32S","R_X86_64_TLSGD",
+          "R_X86_64_TPOFF32","R_X86_64_GOTTPOFF"};
       fprintf(out,"\t.reloc ., %s, ",kind[rk]);
       if(sym->cell)fputs(name,out);else quoted(out,name);
       fprintf(out,"%+lld\n\t.long 0\n",(long long)addend);
@@ -3249,7 +3331,7 @@ static void c23_sibling_calls(Fn *s){
     for(size_t j=0;j<s->src->nparams;++j)
       if(s->src->params[j].kind!=CIR_PTR&&s->src->params[j].kind!=CIR_INT)return;
   }
-  if(f->ret_f64||f->extra_frame||f->x64_realign_rsp)return;
+  if(f->ret_f64||(f->extra_frame&&(f->extra_frame!=8||s->has_frame_address))||f->x64_realign_rsp)return;
   for(size_t j=0;j<s->src->len;++j)
     for(size_t k=0;k<s->src->blocks[j].len;++k)
       if(cir_returns_twice(&s->src->blocks[j].inst[k]))return;
@@ -3270,7 +3352,25 @@ static void c23_sibling_calls(Fn *s){
      just the call's own extension; restore it on every unmarked edge. */
   unsigned *original=fe_alloc(f->nb*sizeof(*original));
   CirType rt=s->src->result;
-  if(rt.kind==CIR_INT&&!(rt.flags&CIR_BOOL)&&(rt.bits==8||rt.bits==16||rt.bits==32)){
+  if(rt.kind==CIR_VOID){
+    for(size_t j=0;j<s->src->len;++j){
+      const CirBlock *b=&s->src->blocks[j];
+      if(b->len<2)continue;
+      const CirInst *term=&b->inst[b->len-1],*call=&b->inst[b->len-2];
+      if(term->op!=CIR_RETURN||term->a||call->op!=CIR_CALL||call->type.kind!=CIR_VOID)continue;
+      unsigned bi=s->blockmap[j+1];
+      if(bi>=f->nb||f->block[bi].exit!=AIR_RET)continue;
+      unsigned r=f->block[bi].result;
+      if(r>=f->nv||f->v[r].op!=AIR_IMM||f->v[r].imm)continue;
+      unsigned cid=UINT32_MAX;
+      for(unsigned vi=f->block[bi].end;vi-- > f->block[bi].start;){
+        if(f->v[vi].op==AIR_CALL){cid=vi;break;}
+        if(f->v[vi].op!=AIR_NOP&&f->v[vi].op!=AIR_IMM)break;
+      }
+      if(cid==UINT32_MAX)continue;
+      original[bi]=r;f->block[bi].result=cid;
+    }
+  }else if(rt.kind==CIR_INT&&!(rt.flags&CIR_BOOL)&&(rt.bits==8||rt.bits==16||rt.bits==32)){
     for(size_t j=0;j<s->src->len;++j){
       const CirBlock *b=&s->src->blocks[j];
       if(b->len<2)continue;
@@ -3342,7 +3442,7 @@ static bool c23_direct_scalar_shape(const CirFn *f,const CirOptions *o){
       case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
       case CIR_STACK_SAVE:case CIR_STACK_RESTORE:case CIR_VLA_ALLOC:case CIR_ALLOCA:
       case CIR_VA_START:case CIR_VA_ARG:case CIR_VA_COPY:case CIR_VA_END:return false;
-      case CIR_TLS_ADDR:return false;
+      case CIR_TLS_ADDR:if(!o->tls_exec_mode)return false;break;
       case CIR_ATOMIC_OP:
         if(i->imm!=C_ATOMIC_LOAD)return false;
         break;
@@ -3371,7 +3471,7 @@ static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped,
            (w!=1&&w!=2&&w!=4&&w!=8))return false;
       }
     }
-    if(scoped&&i->op==CIR_TLS_ADDR)return false;
+    if(scoped&&i->op==CIR_TLS_ADDR&&!o->tls_exec_mode)return false;
     switch(i->op){
     case CIR_ASM:case CIR_X64_PAUSE:case CIR_ATOMIC_OP:case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:
     case CIR_GNU_SETJMP:case CIR_GNU_LONGJMP:
@@ -4352,6 +4452,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
           s.f.x64_icache_tuning=options->x64_icache_tuning;
       }
       s.code_model=options->code_model;
+      s.tls_exec_mode=options->tls_exec_mode;
       s.function_sections=options->function_sections;
       if(s.src->ms_abi&&(options->kernel_stack8||s.code_model==CIR_ABSOLUTE_KERNEL||s.target!=CIR_TARGET_X86_64))
         fe_error(s.src->loc,"ms_abi definitions require standard x86-64 stack alignment");
@@ -4577,6 +4678,28 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
        (s.target==CIR_TARGET_X86_64||
         ((s.target==CIR_TARGET_AARCH64||s.target==CIR_TARGET_RV64)&&
          !options->debug_input&&options->code_model!=CIR_ABSOLUTE_KERNEL)))c23_sibling_calls(&s);
+    if(options&&options->frame_pointer&&options->features_valid&&
+       air_features_test(&options->features,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN)&&
+       (s.direct_scalar_homes||regleaf.inst)&&s.f.is_aot&&s.target==CIR_TARGET_X86_64&&
+       !s.src->ms_abi&&!s.src->preserve_none&&!s.src->has_musttail&&
+       s.f.extra_frame==8&&!s.f.frame_size&&!s.f.neg_span&&
+       s.f.ncalls&&!s.f.nasms&&!s.f.npins&&!s.f.has_setjmp&&!s.f.x64_gnu_setjmp&&
+       !s.f.x64_realign_rsp&&!s.f.is_vararg&&!s.f.x64_cfi&&!s.f.abi_profile&&
+       !s.f.param_stack&&s.f.argc<=6&&!s.f.sysv_ret_abi&&!s.f.bc_fail_fn){
+      bool all_sibling=true;
+      for(unsigned ci=0;ci<s.f.ncalls;ci++)
+        if(!s.f.calls[ci].is_sibling_tail){all_sibling=false;break;}
+      int user_frame=0;
+      for(unsigned vi=0;vi<s.f.nv&&all_sibling;vi++)switch(s.f.v[vi].op){
+        case AIR_FRAME_ADDR:case AIR_PIN_GET:case AIR_PIN_SET:case AIR_PIN_ADDR:
+        case AIR_STACK_ALLOC:case AIR_STACK_SAVE:case AIR_STACK_RESTORE:user_frame=1;break;
+        default:break;
+      }
+      if(all_sibling&&!user_frame){
+        s.f.extra_frame=0;
+        air_features_set(&s.f.features,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN,1);
+      }
+    }
     if(options && options->warn_frame_gt!=UINT32_MAX &&
        (unsigned)s.f.frame_size>options->warn_frame_gt)
       fe_warn(s.src->blocks[0].inst[0].loc,"local frame for %s is at least %d bytes (limit %u)",

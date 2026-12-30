@@ -415,6 +415,7 @@ typedef struct {
   AirX64IcacheTuning x64_icache_tuning;
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;
+  uint8_t tls_exec_mode; /* 0 = TLSGD, 1 = executable IE/LE, 2 = force LE */
   unsigned fn_align_log2; /* 0 is default 16, otherwise log2(alignment)+1 */
   unsigned fn_layout_align_log2; /* 0 is default 64, otherwise log2(alignment)+1 */
   double fn_layout_cold_percent;

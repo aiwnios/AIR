@@ -65,7 +65,9 @@ typedef enum {
   AIR_RELOC_S390X_REL, /* 6-byte larl with 32-bit signed halfword disp at +2. */
   AIR_RELOC_S390X_PLT, /* Same field, but a brasl/jg call target (R_390_PLT32DBL). */
   AIR_RELOC_X64_ABS32, AIR_RELOC_X64_ABS32S, /* ELF absolute 32-bit address */
-  AIR_RELOC_X64_TLSGD /* ELF general-dynamic TLS index */
+  AIR_RELOC_X64_TLSGD, /* ELF general-dynamic TLS index */
+  AIR_RELOC_X64_TPOFF32, /* ELF local-exec TLS TP offset */
+  AIR_RELOC_X64_GOTTPOFF /* ELF initial-exec TLS GOT TP offset */
 } AirRelocKind;
 
 typedef struct {

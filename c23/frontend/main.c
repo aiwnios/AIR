@@ -822,6 +822,14 @@ int main(int argc,char **argv) {
   if (o.tls_model_spec && air_tls_model_parse(o.tls_model_spec,&active_abi.tls_model)!=0) {
     fe_error((SrcLoc){0},"invalid -mtls-model=: %s",o.tls_model_spec);
   }
+  if (o.target == FE_TARGET_X86_64 && !kernel && !o.jit) {
+    if (active_abi.tls_model == AIR_TLS_LOCAL_EXEC)
+      cir_options.tls_exec_mode = 2;
+    else if (active_abi.tls_model == AIR_TLS_GLOBAL_EXEC)
+      cir_options.tls_exec_mode = 0;
+    else if (opt_tier >= 1 && (!pic || pie || pic_level == 0))
+      cir_options.tls_exec_mode = 1;
+  }
   air_abi_push_profile(&active_abi);
   /* One data model drives pointer types, long and the predefines: wasm32 is
      ILP32, every other target is LP64. */

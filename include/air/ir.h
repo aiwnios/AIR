@@ -198,7 +198,10 @@ typedef enum {
   /* Wasm object function-table identity. symbol_id is the Wasm module symbol
    * index; imm keeps the legacy encoded placeholder for consumers that do not
    * interpret the tag. Only the Wasm object emitter reads this kind. */
-  AIR_SYMBOL_WASM_TABLE = 1
+  AIR_SYMBOL_WASM_TABLE = 1,
+  /* x86-64 ELF TLS offset relocation kinds carried on AIR_X64_ABS_ADDR32. */
+  AIR_SYMBOL_X64_TLS_TPOFF = 2,
+  AIR_SYMBOL_X64_TLS_GOTTPOFF = 3
 } AirSymbolKind;
 
 /* Arithmetic wrap-guarantee flags carried on AirValue.flags (uses existing

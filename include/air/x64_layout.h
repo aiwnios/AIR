@@ -124,7 +124,7 @@ static int x64_patch_rel32(X64Stream *s, unsigned site, int32_t disp) {
   return 1;
 }
 
-enum { X64_REF_TLSGD=5 };
+enum { X64_REF_TLSGD=5, X64_REF_TPOFF32=6, X64_REF_GOTTPOFF=7 };
 
 typedef struct {
   unsigned site;
@@ -432,6 +432,7 @@ typedef struct {
   int (*var_at)(void *,unsigned,int *,int *);
   uint8_t *skip;
   int (*sole_local_read)(void *, unsigned, unsigned);
+  int (*two_local_reads)(void *, unsigned, unsigned, unsigned);
   const unsigned *ids,*var_ids; unsigned *bridge_head,nbridge,cbridge;X64RaBridge *bridge;int trace;
   /* Flat indexed physical programs; the index is one plus the step offset. */
   unsigned *index,*length,*in_index,*in_length;X64RaCopy *steps;unsigned used,cap;
@@ -2233,7 +2234,7 @@ static unsigned x64_remat_cost(const AirFunction *f, unsigned i) {
   case AIR_SHORT_ADDR:
   case AIR_LADDR:
   case AIR_X64_ABS_ADDR32:
-    return 1;
+    return v->symbol_kind == AIR_SYMBOL_NONE ? 1u : 0u;
   case AIR_PIN_ADDR:
     /* PIN_SET updates the pin's home cell; an old snapshot cannot be
        reconstructed from the current register. */
@@ -6502,6 +6503,214 @@ static inline int x64_try_fold_mem_alu_ex(const AirFunction *f,
   return 0;
 }
 
+typedef struct {
+  unsigned ld_id;
+  unsigned op_id;
+  unsigned st_id;
+  unsigned base_reg;
+  int index_reg;
+  unsigned scale;
+  int32_t disp;
+  int width;
+  int32_t imm;
+  int sets_zf;
+} X64MemRmw;
+
+/* Verify two memory instructions in block b target the exact same SSA address. */
+static inline int x64_same_mem_addr_ssa(const AirFunction *f, const X64Layout *L,
+                                        unsigned id1, unsigned id2) {
+  const X64AddrPlan *ap1 = x64_addr_plan_at(L, id1, 0);
+  const X64AddrPlan *ap2 = x64_addr_plan_at(L, id2, 0);
+  if (ap1 && !ap1->is_lea && ap2 && !ap2->is_lea) {
+    return ap1->base == ap2->base && ap1->index == ap2->index &&
+           ap1->scale == ap2->scale && ap1->disp == ap2->disp;
+  }
+  if ((ap1 && !ap1->is_lea) || (ap2 && !ap2->is_lea)) return 0;
+  const AirValue *v1 = &f->v[id1], *v2 = &f->v[id2];
+  if (v1->a == v2->a) return 1;
+  if (v1->a < f->nv && v2->a < f->nv &&
+      f->v[v1->a].op == AIR_FRAME_ADDR && f->v[v2->a].op == AIR_FRAME_ADDR &&
+      f->v[v1->a].imm == f->v[v2->a].imm)
+    return 1;
+  return 0;
+}
+
+/* Try folding `ld = LOAD [addr]; op = ADD/SUB(ld, imm); st = STORE [addr], op`
+ * into a single x86-64 memory RMW (`inc`/`dec`/`add`/`sub [mem]`).
+ * Strictly preserves aliasing (only pure non-mem/non-call ops in (ld, st)),
+ * single-use invariants, and optional ZF-only flag reuse at block exit. */
+static inline int x64_try_fold_mem_rmw(const AirFunction *f, const AirAllocation *a,
+                                       const X64Layout *L, const AirBlock *b,
+                                       unsigned blk_idx, unsigned ld_id, unsigned op_id,
+                                       int fused_cmp, int flags_copy, unsigned fp_branch_cc,
+                                       X64MemRmw *out) {
+  if (!(f->x64_opt_flags & (AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_REMAT)))
+    return 0;
+  if (ld_id < b->start || op_id <= ld_id || op_id >= b->end) return 0;
+  const AirValue *ld = &f->v[ld_id];
+  const AirValue *op = &f->v[op_id];
+  if (ld->op != AIR_LOAD || air_mem_is_volatile(ld) || air_mem_has_unknown_mode(ld) ||
+      ((unsigned)ld->aux & 32u))
+    return 0;
+  int width = (int)((unsigned)ld->aux & 15u);
+  if (width != 4 && width != 8) return 0;
+  if (x64_promoted_frame_reg(f, L, ld->a) >= 0) return 0;
+  if (a->spill[ld_id] == AIR_FRAME_FOLDED || a->spill[ld_id] == X64_REMAT ||
+      a->spill[ld_id] == X64_MASK_BYTE_FRAME)
+    return 0;
+  if (op->op != AIR_ADD && op->op != AIR_SUB) return 0;
+  if (x64_addr_plan_at(L, op_id, 0)) return 0;
+  unsigned opw = air_int_width(op->type);
+  if (opw != 32 && opw != 64) return 0;
+  if (width == 8 && opw != 64) return 0;
+
+  unsigned imm_id = UINT32_MAX;
+  int is_sub = (op->op == AIR_SUB);
+  if (op->a == ld_id && op->b < f->nv && f->v[op->b].op == AIR_IMM &&
+      f->v[op->b].symbol_kind == AIR_SYMBOL_NONE) {
+    imm_id = op->b;
+  } else if (!is_sub && op->b == ld_id && op->a < f->nv && f->v[op->a].op == AIR_IMM &&
+             f->v[op->a].symbol_kind == AIR_SYMBOL_NONE) {
+    imm_id = op->a;
+  } else {
+    return 0;
+  }
+  int64_t raw_imm = (width == 4) ? (int64_t)(int32_t)(uint32_t)f->v[imm_id].imm
+                                 : (int64_t)f->v[imm_id].imm;
+  if (is_sub && raw_imm == INT64_MIN) return 0;
+  int64_t eff_imm = is_sub ? -raw_imm : raw_imm;
+  if (eff_imm == 0 || eff_imm < INT32_MIN || eff_imm > INT32_MAX) return 0;
+
+  /* Locate the matching AIR_STORE within a small pure window after op_id. */
+  const X64RaBinding *ra = (L->holes && L->holes->residency) ? L->holes->residency : NULL;
+  unsigned st_id = UINT32_MAX;
+  unsigned scan_lim = op_id + 6u;
+  if (scan_lim > b->end) scan_lim = b->end;
+  for (unsigned j = op_id + 1u; j < scan_lim; j++) {
+    const AirValue *u = &f->v[j];
+    if (u->op == AIR_STORE && u->b == op_id) { st_id = j; break; }
+    if ((ra && ra->skip[j]) || x64_is_zero_emit_node(f, a, j)) continue;
+    if (!x64_mem_fold_pure_op(u->op)) return 0;
+  }
+  if (st_id == UINT32_MAX || st_id - ld_id > 12u) return 0;
+  const AirValue *st = &f->v[st_id];
+  if (air_mem_is_volatile(st) || air_mem_has_unknown_mode(st) ||
+      ((unsigned)st->aux & 32u) || ((int)((unsigned)st->aux & 15u)) != width)
+    return 0;
+  if (x64_promoted_frame_reg(f, L, st->a) >= 0) return 0;
+  if (!x64_same_mem_addr_ssa(f, L, ld_id, st_id)) return 0;
+
+  X64MemOpnd mo_ld = {0}, mo_st = {0};
+  int died = 0, st_died = 0;
+  if (!x64_fold_load_address_ex(f, a, L, ld_id, st_id, &mo_ld, &died)) return 0;
+  if (!x64_fold_load_address_ex(f, a, L, st_id, st_id, &mo_st, &st_died)) return 0;
+  if (mo_ld.base_reg != mo_st.base_reg || mo_ld.index_reg != mo_st.index_reg ||
+      mo_ld.scale != mo_st.scale || mo_ld.disp != mo_st.disp)
+    return 0;
+
+  /* Verify ld_id is solely used by op_id and (ld_id, op_id) is pure & preserves addr regs. */
+  if (!x64_mem_fold_verify_span(f, a, L, b, blk_idx, ld_id, UINT32_MAX,
+                                op_id, op_id, &mo_ld, 0))
+    return 0;
+  if (x64_has_seg_move_at(f, a, st_id)) return 0;
+
+  /* Verify (op_id, st_id) is pure, preserves addr regs, and never uses ld_id or op_id. */
+  for (unsigned j = op_id + 1u; j < st_id; j++) {
+    if (x64_has_seg_move_at(f, a, j)) return 0;
+    const AirValue *u = &f->v[j];
+    if (a->last[j] && (x64_val_refs_id(u, ld_id) || x64_val_refs_id(u, op_id)))
+      return 0;
+    if ((ra && ra->skip[j]) || x64_is_zero_emit_node(f, a, j)) continue;
+    if (!x64_mem_fold_pure_op(u->op)) return 0;
+    if (a->reg[j] == (int)mo_ld.base_reg ||
+        (mo_ld.index_reg >= 0 && a->reg[j] == mo_ld.index_reg))
+      return 0;
+    if (ra && ra->loc_at) {
+      int rj = -1, spj = -1;
+      if (ra->loc_at(ra->ctx, j, j, 1, &rj, &spj) > 0 &&
+          (rj == (int)mo_ld.base_reg || (mo_ld.index_reg >= 0 && rj == mo_ld.index_reg)))
+        return 0;
+    }
+    if ((u->op == AIR_SHL || u->op == AIR_SHR || u->op == AIR_SAR) &&
+        f->v[u->b].op != AIR_IMM &&
+        (mo_ld.base_reg == 1u || mo_ld.index_reg == 1))
+      return 0;
+  }
+
+  /* Check op_id uses: either dead after st_id, or used solely by st_id + terminal ZF JNZ. */
+  int sets_zf = 0;
+  if (a->last[op_id] == st_id + 1u &&
+      !(air_exit_has_value(b->exit) && b->result == op_id)) {
+    if (ra && (!ra->sole_local_read || !ra->sole_local_read(ra->ctx, op_id, st_id)))
+      return 0;
+  } else if (b->exit == AIR_JNZ && flags_copy < 0 && !fp_branch_cc &&
+             a->spill[b->result] != AIR_MASKED_BRANCH_FUSED &&
+             opw == (unsigned)width * 8u &&
+             !(ra && ra->index && ra->index[blk_idx]) &&
+             !x64_has_seg_move_at(f, a, b->end)) {
+    unsigned zuse = UINT32_MAX;
+    if (fused_cmp < 0 && b->result == op_id) {
+      zuse = b->end;
+    } else if (fused_cmp >= 0 && (unsigned)fused_cmp > st_id) {
+      const AirValue *cv = &f->v[b->result];
+      if ((cv->op == AIR_ZERO && cv->a == op_id) ||
+          x64_cmp_matches_zf(f, cv, (int)op_id))
+        zuse = (unsigned)fused_cmp;
+    }
+    if (zuse == UINT32_MAX) return 0;
+    if (a->last[op_id] != zuse + 1u && !(zuse == b->end && a->last[op_id] == b->end + 1u))
+      return 0;
+    if (ra && (!ra->two_local_reads || !ra->two_local_reads(ra->ctx, op_id, st_id, zuse)))
+      return 0;
+    /* Nothing after st_id before JNZ may emit instructions that clobber ZF or read op_id. */
+    for (unsigned j = st_id + 1u; j < b->end; j++) {
+      if ((int)j == fused_cmp) continue;
+      if (x64_has_seg_move_at(f, a, j)) return 0;
+      const AirValue *u = &f->v[j];
+      if ((ra && ra->skip[j]) || x64_is_zero_emit_node(f, a, j)) continue;
+      return 0;
+    }
+    sets_zf = 1;
+  } else {
+    return 0;
+  }
+
+  *out = (X64MemRmw){
+    .ld_id = ld_id, .op_id = op_id, .st_id = st_id,
+    .base_reg = mo_ld.base_reg, .index_reg = mo_ld.index_reg,
+    .scale = mo_ld.scale, .disp = mo_ld.disp,
+    .width = width, .imm = (int32_t)eff_imm, .sets_zf = sets_zf,
+  };
+  return 1;
+}
+
+/* Check if AIR_X64_ABS_ADDR32(AIR_SYMBOL_X64_TLS_TPOFF) can fold directly into
+ * its sole same-block AIR_X64_SEG_LOAD / AIR_X64_SEG_STORE (%fs:sym@TPOFF). */
+static inline unsigned x64_tpoff_seg_fold_target(const AirFunction *f,
+                                                 const AirAllocation *a,
+                                                 const X64Layout *L,
+                                                 const AirBlock *b, unsigned i) {
+  const AirValue *v = &f->v[i];
+  if (v->op != AIR_X64_ABS_ADDR32 || v->symbol_kind != AIR_SYMBOL_X64_TLS_TPOFF)
+    return UINT32_MAX;
+  if (a->last[i] <= i + 1u || a->last[i] > b->end) return UINT32_MAX;
+  unsigned u_idx = a->last[i] - 1u;
+  const AirValue *u = &f->v[u_idx];
+  if ((u->op != AIR_X64_SEG_LOAD && u->op != AIR_X64_SEG_STORE) ||
+      u->imm != 0 || u->a != i || (u->op == AIR_X64_SEG_STORE && u->b == i))
+    return UINT32_MAX;
+  if (air_exit_has_value(b->exit) && b->result == i) return UINT32_MAX;
+  if (x64_has_seg_move_at(f, a, u_idx)) return UINT32_MAX;
+  const X64RaBinding *ra = (L->holes && L->holes->residency) ? L->holes->residency : NULL;
+  if (ra && (!ra->sole_local_read || !ra->sole_local_read(ra->ctx, i, u_idx)))
+    return UINT32_MAX;
+  for (unsigned j = i + 1u; j < u_idx; j++) {
+    if (x64_has_seg_move_at(f, a, j)) return UINT32_MAX;
+    if (a->last[j] && x64_val_refs_id(&f->v[j], i)) return UINT32_MAX;
+  }
+  return u_idx;
+}
+
 /* Fold single-use AIR_LOAD feeding AIR_ZERO(load) or direct AIR_JNZ(load)
  * into `cmp [mem], 0`. */
 static inline int x64_try_fold_mem_zero(const AirFunction *f,
@@ -7694,6 +7903,9 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
     unsigned base_end = UINT_MAX, vec_mem_at = UINT_MAX, vec_base = 0;
     unsigned scalar_mem_at = UINT_MAX, zext32_at = UINT_MAX;
     unsigned skip_folded_ext = UINT32_MAX;
+    unsigned folded_tpoff_id = UINT32_MAX, folded_tpoff_use = UINT32_MAX;
+    X64MemRmw active_rmw = {0};
+    int active_rmw_valid = 0;
     X64MemOpnd scalar_mem = {0};
     uint64_t base_literal = 0;
     X64StoreLiteral store_literal = {.end=UINT_MAX};
@@ -7718,11 +7930,24 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           a->spill[i] == AIR_FRAME_FOLDED || a->spill[i] == X64_REMAT) continue;
       if ((int)i == fused_cmp) continue;
       if (i == skip_folded_ext) { skip_folded_ext = UINT32_MAX; continue; }
+      if (active_rmw_valid && i == active_rmw.op_id) continue;
 
       if (L->scalar_fp_mem && (v->op == AIR_LOAD || v->op == AIR_VGET) &&
           x64_scalar_mem_rhs(f, a, L, b, i, &scalar_mem)) {
         scalar_mem_at = a->last[i] - 1;
         continue;
+      }
+      if (v->op == AIR_LOAD && !active_rmw_valid &&
+          !air_mem_is_volatile(v) && !((unsigned)v->aux & 32u) &&
+          (((unsigned)v->aux & 15u) == 4u || ((unsigned)v->aux & 15u) == 8u) &&
+          a->last[i] > i + 1u && a->last[i] <= b->end) {
+        unsigned op_cand = a->last[i] - 1u;
+        if ((f->v[op_cand].op == AIR_ADD || f->v[op_cand].op == AIR_SUB) &&
+            x64_try_fold_mem_rmw(f, a, L, b, k, i, op_cand,
+                                 fused_cmp, flags_copy, fp_branch_cc, &active_rmw)) {
+          active_rmw_valid = 1;
+          continue;
+        }
       }
       if (v->op == AIR_LOAD) {
         X64MemOpnd fold_chk;
@@ -8059,6 +8284,32 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_X64_ABS_ADDR32: {
+        if (v->symbol_kind == AIR_SYMBOL_X64_TLS_TPOFF) {
+          unsigned fuse_u = x64_tpoff_seg_fold_target(f, a, L, b, i);
+          if (fuse_u != UINT32_MAX) {
+            folded_tpoff_id = i;
+            folded_tpoff_use = fuse_u;
+            break;
+          }
+          unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
+          x64_put_rex_opt(s, 1, 0, 0, dst);
+          x64_put(s, 0xc7, 1);
+          x64_put(s, x64_modrm(0, dst), 1);
+          unsigned site = s->len;
+          x64_put(s, 0, 4);
+          if (!x64_record_blob_ref(off, site, v->aux, (int64_t)v->imm, X64_REF_TPOFF32))
+            return 0;
+          x64_store_result_gpr(s, a, L, i, dst);
+          break;
+        }
+        if (v->symbol_kind == AIR_SYMBOL_X64_TLS_GOTTPOFF) {
+          unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
+          unsigned site = x64_mov_gottpoff(s, dst);
+          if (!x64_record_blob_ref(off, site, v->aux, (int64_t)v->imm, X64_REF_GOTTPOFF))
+            return 0;
+          x64_store_result_gpr(s, a, L, i, dst);
+          break;
+        }
         unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:L->tmp0;
         unsigned sign=v->type==AIR_I64;
         if(sign){
@@ -8845,6 +9096,20 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_STORE: {
+        if (active_rmw_valid && i == active_rmw.st_id) {
+          if (active_rmw.imm == 1 || active_rmw.imm == -1) {
+            x64_inc_dec_mem(s, active_rmw.imm == -1, active_rmw.base_reg,
+                            active_rmw.index_reg, active_rmw.scale,
+                            active_rmw.disp, active_rmw.width);
+          } else {
+            x64_alu_mem_imm32_ex(s, 0 /* add */, active_rmw.base_reg,
+                                 active_rmw.index_reg, active_rmw.scale,
+                                 active_rmw.disp, active_rmw.imm, active_rmw.width);
+          }
+          if (active_rmw.sets_zf) zf_val = (int)active_rmw.op_id;
+          active_rmw_valid = 0;
+          break;
+        }
         int home = x64_promoted_frame_reg(f, L, v->a);
         if (home >= 0) {
           unsigned val = x64_read_gpr(s, f, a, L, v->b, (unsigned)home);
@@ -8916,18 +9181,36 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_X64_SEG_LOAD: {
-        unsigned addr = x64_read_gpr(s, f, a, L, v->a, L->tmp1);
-        unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
         if (!air_x64_segment_mode_valid(v)) return 0;
+        unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
+        if (i == folded_tpoff_use && v->a == folded_tpoff_id && v->imm == 0) {
+          const AirValue *tv = &f->v[folded_tpoff_id];
+          unsigned site = x64_fs_tpoff_load(s, dst, v->aux & 15, (v->aux & 16) != 0);
+          if (!x64_record_blob_ref(off, site, tv->aux, (int64_t)tv->imm, X64_REF_TPOFF32))
+            return 0;
+          folded_tpoff_id = folded_tpoff_use = UINT32_MAX;
+          x64_store_result_gpr(s, a, L, i, dst);
+          break;
+        }
+        unsigned addr = x64_read_gpr(s, f, a, L, v->a, L->tmp1);
         x64_put(s, v->imm ? 0x65 : 0x64, 1);
         x64_load_mem(s, dst, addr, 0, v->aux & 15, (v->aux & 16)!=0);
         x64_store_result_gpr(s, a, L, i, dst);
         break;
       }
       case AIR_X64_SEG_STORE: {
+        if (!air_x64_segment_mode_valid(v)) return 0;
+        if (i == folded_tpoff_use && v->a == folded_tpoff_id && v->imm == 0) {
+          const AirValue *tv = &f->v[folded_tpoff_id];
+          unsigned val = x64_read_gpr(s, f, a, L, v->b, L->tmp0);
+          unsigned site = x64_fs_tpoff_store(s, val, v->aux & 15);
+          if (!x64_record_blob_ref(off, site, tv->aux, (int64_t)tv->imm, X64_REF_TPOFF32))
+            return 0;
+          folded_tpoff_id = folded_tpoff_use = UINT32_MAX;
+          break;
+        }
         unsigned addr = x64_read_gpr(s, f, a, L, v->a, L->tmp1);
         unsigned val = x64_read_gpr(s, f, a, L, v->b, L->tmp0);
-        if (!air_x64_segment_mode_valid(v)) return 0;
         x64_put(s, v->imm ? 0x65 : 0x64, 1);
         x64_store_mem(s, addr, 0, val, v->aux & 15);
         break;

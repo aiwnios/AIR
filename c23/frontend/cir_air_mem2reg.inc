@@ -41,7 +41,8 @@ static void plan_scalar_mem2reg(Fn *s) {
       /* Verified AIRBC calls are internal and word-only. No callee can
          access a promoted local or the caller's separate VM frame. */
       if((i->op==CIR_CALL&&((s->target!=CIR_TARGET_AIRBC&&!cir_private_direct_call(i))||
-                            cir_returns_twice(i)))||i->op==CIR_TLS_ADDR)return;
+                            cir_returns_twice(i)))||
+         (i->op==CIR_TLS_ADDR&&!s->tls_exec_mode))return;
       if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
       Value *v=&values[i->a];
       if(!v->private_bytes||v->block!=1||v->scalar_writer)continue;

@@ -37,7 +37,7 @@ int air_ias_stream_bytes(AirIasStream *s,size_t at,const void *p,size_t n) {
 
 int air_ias_stream_reloc32(AirIasStream *s,size_t at,AirIasReloc32 type,
                            const char *name,int64_t addend) {
-  if(type<AIR_IAS_PC32 || type>AIR_IAS_TLSGD || !name || !*name)return 0;
+  if(type<AIR_IAS_PC32 || type>AIR_IAS_GOTTPOFF || !name || !*name)return 0;
   return stream_add(s,at,type,addend,name,strlen(name)+1);
 }
 
@@ -69,7 +69,8 @@ static void emit_stream_chunk(As *a,const AirIasStream *s,const AirIasChunk *c) 
   if(!c->type){append_data(a,p,c->size,0);return;}
   if(a->machine!=EM_X86_64)die(a,-1,"AMD64 fixup in a foreign object");
   static const unsigned kind[]={0,R_X86_64_PC32,R_X86_64_PLT32,R_X86_64_32,
-                                  R_X86_64_32S,R_X86_64_TLSGD};
+                                  R_X86_64_32S,R_X86_64_TLSGD,R_X86_64_TPOFF32,
+                                  R_X86_64_GOTTPOFF};
   if(c->size>NAMEMAX)die(a,1,"symbol too long");
   for(size_t i=0;i+1<c->size;i++)if(p[i]<32||p[i]==127)
     die(a,-1,"control character in symbol");
