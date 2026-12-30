@@ -14,11 +14,17 @@
 #define V(OP, A, B, I)                                                                             \
   (AirValue) { .op = AIR_##OP, .type = AIR_U64, .a = A, .b = B, .imm = I }
 
-static size_t fail_words, fail_bytes;
+static size_t fail_words, fail_bytes,fail_slot_malloc,fail_slot_grow;
+void *__real_malloc(size_t size);
+void *__wrap_malloc(size_t size) {
+  if(fail_slot_malloc && size==fail_slot_malloc){fail_slot_malloc=0;return NULL;}
+  return __real_malloc(size);
+}
 static int late_native_arm,late_native_seen,late_native_failed;
 void *__real_calloc(size_t count, size_t size);
 void *__real_realloc(void *ptr,size_t size);
 void *__wrap_realloc(void *ptr,size_t size) {
+  if(fail_slot_grow&&ptr&&size==fail_slot_grow){fail_slot_grow=0;return NULL;}
   if(late_native_arm&&!ptr&&size==256*sizeof(X64RaLink))late_native_seen=1;
   return __real_realloc(ptr,size);
 }
@@ -1622,7 +1628,72 @@ static void resource_shaped_ra(void) {
   free(bank.seg);
 }
 
+/* Compare every visible result, including the precise unsigned budget:
+ * near exhaustion the original loop may report a collision on a hole. */
+static void packed_slot_oracle(void){
+  X64RaSlotSeg seg[80];
+  uint64_t groups[8];
+  const unsigned lens[]={1,15,16,17,31,32,33};
+  const unsigned budgets[]={0,1,2,15,16,17,31,32,33,35,4095,4096,UINT_MAX};
+  uint32_t state=0x912eb3u;
+  for(unsigned trial=0;trial<224;trial++){
+    unsigned xn=lens[trial%7],yn=lens[(trial/7)%7],sh=trial%6;
+    unsigned off=(trial&8)?UINT_MAX-2048u:0;
+    X64RaSlotList x={0,xn,0},y={40,yn,4};
+    uint64_t xspan=0,yspan=0;
+    memset(groups,0,sizeof groups);
+    for(unsigned lane=0;lane<2;lane++){
+      X64RaSlotList list=lane?y:x;
+      for(unsigned j=0;j<list.n;j++){
+        state=state*1664525u+1013904223u;
+        unsigned lo=off+(state%1536u),hi=lo+1u+((state>>16)%33u);
+        /* Exact endpoint adjacency and sparse holes, shuffled list order. */
+        if(trial%3==1){lo=off+2u*((state>>8)%500u)+lane;hi=lo+1u;}
+        seg[list.at+j]=(X64RaSlotSeg){lo,hi};
+        uint64_t bits=x64ra_seg_bits(lo,hi,sh);
+        groups[list.block+j/X64RA_SLOT_BLOCK]|=bits;
+        if(lane)yspan|=bits;else xspan|=bits;
+      }
+    }
+    for(unsigned z=0;z<sizeof(budgets)/sizeof(*budgets);z++){
+      unsigned initial=budgets[z],left=initial,actual=initial;int want=0;
+      if(xspan&yspan)for(unsigned i=0;i<xn&&!want;i++)for(unsigned j=0;j<yn;j++){
+        if(!--left || (seg[i].lo<seg[40+j].hi && seg[40+j].lo<seg[i].hi)){want=1;break;}
+      }
+      int got=(xspan&yspan)?x64ra_packed_overlap(seg,groups,sh,yspan,&x,&y,&actual):0;
+      assert(got==want && actual==left);
+    }
+  }
+}
+
+static void optional_slot_index_oom(void){
+  enum {N=80};
+  X64Ra p={0};int expected[N];unsigned nslot=0;
+  p.bank.n=N;p.bank.obj=calloc(N+1u,sizeof *p.bank.obj);assert(p.bank.obj);
+  for(unsigned id=1;id<=N;id++){
+    X64RaObj *o=p.bank.obj+id;o->color=-1;o->slot=-1;
+    if(id%4u==0)o->vec_bytes=16;
+    assert(x64ra_seg(&p.bank,id,4,11));
+    assert(x64ra_seg(&p.bank,id,40u+id,41u+id));
+  }
+  assert(x64ra_assign_slots(&p,&nslot) && nslot>64);
+  for(unsigned id=1;id<=N;id++)expected[id-1]=p.bank.obj[id].slot;
+  for(unsigned pass=0;pass<2;pass++){
+    unsigned n=0;
+    for(unsigned id=1;id<=N;id++)p.bank.obj[id].slot=-1;
+    if(pass==0)fail_slot_malloc=(N+2u*N/X64RA_SLOT_BLOCK)*sizeof(uint64_t)
+                               +N*sizeof(X64RaSlotList)+2u*N*sizeof(X64RaSlotSeg);
+    else fail_slot_grow=128u*sizeof(uint32_t);
+    assert(x64ra_assign_slots(&p,&n)&&n==nslot);
+    assert(!fail_slot_malloc&&!fail_slot_grow);
+    for(unsigned id=1;id<=N;id++)assert(p.bank.obj[id].slot==expected[id-1]);
+  }
+  free(p.bank.obj);free(p.bank.seg);
+}
+
 int main(void) {
+  packed_slot_oracle();
+  optional_slot_index_oom();
   readonly_recolor_overlap();
   resource_shaped_ra();
   residency_s4_abi_asm_win64();
