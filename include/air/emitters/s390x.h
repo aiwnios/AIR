@@ -6,12 +6,42 @@
 
 #include "s390x_fields.h"
 
+static inline int s390x_is_i32(AirType t) {
+  return t == AIR_I32 || t == AIR_U32;
+}
+
 static inline void s390x_mov(AirS390xCode *s, unsigned dst, unsigned src) {
   if (dst != src) s390x_rre(s, 0xb904u, dst, src); /* lgr */
 }
 
+static inline void s390x_mov32(AirS390xCode *s, unsigned dst, unsigned src) {
+  if (dst != src) s390x_rr(s, 0x18u, dst, src); /* lr */
+}
+
+static inline void s390x_extend_for_64(AirS390xCode *s, unsigned dst, unsigned src, AirType t) {
+  if (t == AIR_I32) s390x_rre(s, 0xb914u, dst, src);      /* lgfr */
+  else if (t == AIR_U32) s390x_rre(s, 0xb916u, dst, src); /* llgfr */
+  else s390x_mov(s, dst, src);
+}
+
 static inline void s390x_fmov(AirS390xCode *s, unsigned dst, unsigned src) {
   if (dst != src) s390x_rr(s, 0x28u, dst, src); /* ldr */
+}
+
+static inline void s390x_imm32(AirS390xCode *s, unsigned dst, uint32_t val) {
+  int32_t sv = (int32_t)val;
+  if (sv >= -32768 && sv <= 32767)
+    s390x_ri(s, 0xa7u, dst, 0x8u, (int16_t)sv); /* lhi */
+  else
+    s390x_ril(s, 0xc0u, dst, 0x9u, val); /* iilf */
+}
+
+/* RIE-d format: [0xec:8][r1:4][r3:4][i2:16][0x00:8][op2:8] (ahik=0xd8, aghik=0xd9). */
+static inline void s390x_rie_d(AirS390xCode *s, uint8_t op2, unsigned r1, unsigned r3, int16_t imm16) {
+  uint64_t w = ((uint64_t)0xecu << 40) | ((uint64_t)(r1 & 15u) << 36) |
+               ((uint64_t)(r3 & 15u) << 32) | ((uint64_t)(uint16_t)imm16 << 16) |
+               (uint64_t)op2;
+  s390x_emit48(s, w);
 }
 
 static inline void s390x_imm(AirS390xCode *s, unsigned dst, uint64_t val) {
@@ -56,6 +86,11 @@ static inline void s390x_mem_reg(AirS390xCode *s, int load, unsigned reg, unsign
       base = tmp;
       disp = 0;
     }
+    if (disp >= 0 && disp < 4096) {
+      uint8_t rx_op = width == 4 ? (load ? 0x78u : 0x70u) : (load ? 0x68u : 0x60u);
+      s390x_rx(s, rx_op, reg, idx, base, (uint16_t)disp); /* le/ste/ld/std (4B RX) */
+      return;
+    }
     uint8_t op2 = width == 4 ? (load ? 0x64u : 0x66u) : (load ? 0x65u : 0x67u);
     s390x_rxy(s, 0xedu, op2, reg, idx, base, (int32_t)disp); /* ley/stey/ldy/stdy */
     return;
@@ -88,6 +123,29 @@ static inline void s390x_mem_reg(AirS390xCode *s, int load, unsigned reg, unsign
     else op2 = 0x24u;                 /* stg */
   }
   s390x_rxy(s, 0xe3u, op2, reg, idx, base, (int32_t)disp);
+}
+
+/* Native 32-bit word load into low 32 bits (4-byte RX L or 6-byte RXY LY). */
+static inline void s390x_mem32_load(AirS390xCode *s, unsigned reg, unsigned base,
+                                    unsigned idx, int64_t disp, unsigned tmp) {
+  if (base == 0 || !s390x_disp20_ok(disp)) {
+    unsigned addr_reg = tmp;
+    if (addr_reg == reg || addr_reg == idx) {
+      s390x_imm(s, tmp, (uint64_t)disp);
+      if (base) s390x_rre(s, 0xb908u, tmp, base);
+      if (idx) s390x_rre(s, 0xb908u, tmp, idx);
+      idx = 0;
+    } else {
+      s390x_imm(s, addr_reg, (uint64_t)disp);
+      if (base) s390x_rre(s, 0xb908u, addr_reg, base);
+    }
+    base = addr_reg;
+    disp = 0;
+  }
+  if (disp >= 0 && disp < 4096)
+    s390x_rx(s, 0x58u, reg, idx, base, (uint16_t)disp); /* l (4B RX) */
+  else
+    s390x_rxy(s, 0xe3u, 0x58u, reg, idx, base, (int32_t)disp); /* ly (6B RXY) */
 }
 
 static inline void s390x_mem(AirS390xCode *s, int load, unsigned reg, unsigned base, int64_t disp,
@@ -153,6 +211,22 @@ static inline void s390x_cmp_imm(AirS390xCode *s, unsigned a, uint64_t imm, AirC
     s390x_ril(s, 0xc2u, a, 0xcu, (uint32_t)(int32_t)(int64_t)imm); /* cgfi */
 }
 
+static inline void s390x_cmp32_regs(AirS390xCode *s, unsigned a, unsigned b, AirCc cc) {
+  s390x_rr(s, s390x_cc_unsigned(cc) ? 0x15u : 0x19u, a, b); /* clr / cr (2B RR) */
+}
+
+static inline void s390x_cmp32_imm(AirS390xCode *s, unsigned a, uint32_t imm, AirCc cc) {
+  if (s390x_cc_unsigned(cc)) {
+    s390x_ril(s, 0xc2u, a, 0xfu, imm); /* clfi */
+  } else {
+    int32_t sv = (int32_t)imm;
+    if (sv >= -32768 && sv <= 32767)
+      s390x_ri(s, 0xa7u, a, 0xeu, (int16_t)sv); /* chi (4B RI) */
+    else
+      s390x_ril(s, 0xc2u, a, 0xdu, imm); /* cfi (6B RIL) */
+  }
+}
+
 static inline void s390x_setcc_tf(AirS390xCode *s, unsigned dst, unsigned mask,
                                   uint32_t tf) {
   if (tf & AIR_FEATURE_S390_LOC2) {
@@ -169,19 +243,47 @@ static inline void s390x_setcc_tf(AirS390xCode *s, unsigned dst, unsigned mask,
   s390x_ri(s, 0xa7u, dst, 0x9u, 0);
 }
 
+static inline void s390x_setcc32_tf(AirS390xCode *s, unsigned dst, unsigned mask,
+                                    uint32_t tf) {
+  if (tf & AIR_FEATURE_S390_LOC2) {
+    /* z13+ branchless 32-bit setcc: lhi dst, 0; lochi dst, 1, mask */
+    s390x_ri(s, 0xa7u, dst, 0x8u, 0);
+    s390x_emit48(s, ((uint64_t)0xecu << 40) | ((uint64_t)(dst & 15u) << 36) |
+                        ((uint64_t)(mask & 15u) << 32) | ((uint64_t)1u << 16) |
+                        0x42u);
+    return;
+  }
+  s390x_ri(s, 0xa7u, dst, 0x8u, 1);
+  s390x_brc(s, mask, 4);
+  s390x_ri(s, 0xa7u, dst, 0x8u, 0);
+}
+
 static inline void s390x_setcc(AirS390xCode *s, unsigned dst, unsigned mask) {
   s390x_setcc_tf(s, dst, mask, 0u);
 }
 
-/* z196+ Load on Condition (LOCGR r1, r2, m3): branchless r1 = cond ? r2 : r1. */
+/* z196+ Load on Condition: LOCGR (64-bit) and LOCR (32-bit). */
 static inline void s390x_locgr(AirS390xCode *s, unsigned dst, unsigned src, unsigned mask) {
   s390x_rrf_m(s, 0xb9e2u, dst, src, mask);
+}
+
+static inline void s390x_locr(AirS390xCode *s, unsigned dst, unsigned src, unsigned mask) {
+  s390x_rrf_m(s, 0xb9f2u, dst, src, mask);
 }
 
 /* z13+ Vector Facility (VX) 6-byte instruction encoders (v16..v31 caller-saved). */
 static inline unsigned s390x_vrxb(unsigned v1, unsigned v2, unsigned v3, unsigned v4) {
   return (((v1 >> 4) & 1u) << 3) | (((v2 >> 4) & 1u) << 2) |
          (((v3 >> 4) & 1u) << 1) | ((v4 >> 4) & 1u);
+}
+
+static inline void s390x_vrr_a(AirS390xCode *s, uint8_t op2, unsigned v1, unsigned v2,
+                               unsigned m3) {
+  unsigned rxb = s390x_vrxb(v1, v2, 0, 0);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(v1 & 15u) << 36) |
+               ((uint64_t)(v2 & 15u) << 32) | ((uint64_t)(m3 & 15u) << 12) |
+               ((uint64_t)rxb << 8) | op2;
+  s390x_emit48(s, w);
 }
 
 static inline void s390x_vrx(AirS390xCode *s, uint8_t op2, unsigned v1, unsigned b2,
