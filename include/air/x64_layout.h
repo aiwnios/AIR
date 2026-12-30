@@ -442,7 +442,7 @@ typedef struct {
 } X64EdgePlans;
 #include "x64_ra_transfer.h"
 typedef struct X64Layout X64Layout;
-typedef struct {unsigned next,id,slot;uint8_t cls,reg;} X64RaBridge;
+typedef struct {unsigned next,id,slot;uint8_t cls,reg,vec_bytes;} X64RaBridge;
 typedef struct {
   void *ctx; int (*assign)(void *,const AirFunction *,AirAllocation *,X64Layout *);
   int (*loc_at)(void *,unsigned,unsigned,int,int *,int *);
@@ -4418,8 +4418,9 @@ static int x64_graph_call_bridge(X64Stream *s, const AirFunction *f, const AirAl
      * definition and last use are in different blocks. */
     for(unsigned k=ra->bridge_head[pos];k;k=ra->bridge[k].next){
       X64RaBridge v=ra->bridge[k];int d=x64_spill_disp(l,v.slot);
-      if(!x64_ensure(s,16))return 0;
-      if(v.cls){if(load)x64_movsd_load(s,v.reg,5,d);else x64_movsd_store(s,5,d,v.reg);}
+      if(!x64_ensure(s,24))return 0;
+      if(v.vec_bytes){if(load)x64_vec_load(s,v.vec_bytes,v.reg,5,d);else x64_vec_store(s,v.vec_bytes,v.reg,5,d);}
+      else if(v.cls){if(load)x64_movsd_load(s,v.reg,5,d);else x64_movsd_store(s,5,d,v.reg);}
       else{if(load)x64_load_mem(s,v.reg,5,d,8,0);else x64_store_mem(s,5,d,v.reg,8);}
     }
     return 1;
@@ -6056,35 +6057,11 @@ static inline int x64_is_zero_emit_node(const AirFunction *f,
  * Its only possible use is that operand. Both the base and register operand(s)
  * are already in registers and no segment move may intervene. SSE2 memory ALU
  * needs alignment, so this is restricted to AVX2 (32B) and AVX-512F (64B). */
+static inline int x64_vec_mem_rhs_mode(const AirFunction *f, const AirAllocation *a,
+                                       const X64Layout *L, const AirBlock *b, unsigned i);
 static inline int x64_vec_mem_rhs(const AirFunction *f, const AirAllocation *a,
                                   const AirBlock *b, unsigned i) {
-  const AirValue *m = f->v + i;
-  unsigned w = m->vec_bytes;
-  if (m->op != AIR_V128_LOAD || i + 1 >= b->end || m->aux || a->last[i] != i + 2 ||
-      !((w == 32 && (f->target_features & AIR_FEATURE_AVX2)) ||
-        (w == 64 && (f->target_features & AIR_FEATURE_AVX512F)))) return 0;
-  const AirValue *v = m + 1;
-  if (v->vec_bytes != w || (v->imm != 4 && v->imm != 8) ||
-      x64_is_zero_emit_node(f, a, i + 1) || x64_has_seg_move_at(f, a, i + 1) ||
-      x64_reg_at(a, m->a, i) < 0)
-    return 0;
-  if (v->op == AIR_V128_LANE_RR && v->b == i && v->a != i &&
-      x64_reg_at(a, v->a, i + 1) >= 0) {
-    return v->aux == AIR_LANE_ADD || v->aux == AIR_LANE_XOR ||
-           v->aux == AIR_LANE_FADD || v->aux == AIR_LANE_FSUB ||
-           v->aux == AIR_LANE_FMUL || v->aux == AIR_LANE_FMIN ||
-           v->aux == AIR_LANE_FMAX;
-  }
-  if (v->op == AIR_V256_FMADD_RR && !v->aux && v->c != i &&
-      (w == 64 || (f->target_features & AIR_FEATURE_FMA3)) &&
-      ((v->b == i && v->a != i) || (v->a == i && v->b != i))) {
-    unsigned other = (v->b == i) ? v->a : v->b;
-    int dst = a->reg[i + 1];
-    int oreg = x64_reg_at(a, other, i + 1);
-    int creg = x64_reg_at(a, v->c, i + 1);
-    return dst >= 0 && oreg >= 0 && creg >= 0 && dst != oreg;
-  }
-  return 0;
+  return x64_vec_mem_rhs_mode(f, a, NULL, b, i);
 }
 
 static inline int x64_fold_load_address(const AirFunction *f, const AirAllocation *a,
@@ -6178,9 +6155,41 @@ static inline int x64_try_fold_mem_alu(const AirFunction *f,
 /* A late fold is an alternative, not a demanded machine input. Do not
  * clamp a dead SSA reference to the color its bytes used to occupy. */
 static inline int x64_optional_reg(const X64Layout *l,const AirAllocation *a,unsigned ref,unsigned use){
-  const X64RaBinding *p=l->holes?l->holes->residency:NULL;
+  const X64RaBinding *p=l&&l->holes?l->holes->residency:NULL;
   if(p&&p->loc_at){int r=-1,h=-1;int ok=p->loc_at(p->ctx,ref,use,2,&r,&h);if(ok)return ok>0?r:-1;}
   return x64_reg_at(a,ref,use);
+}
+static inline int x64_vec_mem_rhs_mode(const AirFunction *f, const AirAllocation *a,
+                                       const X64Layout *L, const AirBlock *b, unsigned i) {
+  const AirValue *m = f->v + i;
+  unsigned w = m->vec_bytes;
+  if (m->op != AIR_V128_LOAD || i + 1 >= b->end || m->aux || a->last[i] != i + 2 ||
+      !((w == 32 && (f->target_features & AIR_FEATURE_AVX2)) ||
+        (w == 64 && (f->target_features & AIR_FEATURE_AVX512F)))) return 0;
+  const X64RaBinding *ra = L && L->holes ? L->holes->residency : NULL;
+  if (ra && (!ra->sole_local_read || !ra->sole_local_read(ra->ctx, i, i + 1))) return 0;
+  const AirValue *v = m + 1;
+  if (v->vec_bytes != w || (v->imm != 4 && v->imm != 8) ||
+      x64_is_zero_emit_node(f, a, i + 1) || x64_has_seg_move_at(f, a, i + 1) ||
+      x64_optional_reg(L, a, m->a, i) < 0)
+    return 0;
+  if (v->op == AIR_V128_LANE_RR && v->b == i && v->a != i &&
+      x64_optional_reg(L, a, v->a, i + 1) >= 0) {
+    return v->aux == AIR_LANE_ADD || v->aux == AIR_LANE_XOR ||
+           v->aux == AIR_LANE_FADD || v->aux == AIR_LANE_FSUB ||
+           v->aux == AIR_LANE_FMUL || v->aux == AIR_LANE_FMIN ||
+           v->aux == AIR_LANE_FMAX;
+  }
+  if (v->op == AIR_V256_FMADD_RR && !v->aux && v->c != i &&
+      (w == 64 || (f->target_features & AIR_FEATURE_FMA3)) &&
+      ((v->b == i && v->a != i) || (v->a == i && v->b != i))) {
+    unsigned other = (v->b == i) ? v->a : v->b;
+    int dst = a->reg[i + 1];
+    int oreg = x64_optional_reg(L, a, other, i + 1);
+    int creg = x64_optional_reg(L, a, v->c, i + 1);
+    return dst >= 0 && oreg >= 0 && creg >= 0 && dst != oreg;
+  }
+  return 0;
 }
 static inline int x64_fold_load_address(const AirFunction *f, const AirAllocation *a,
                                         const X64Layout *L, unsigned ld, unsigned use_pos,
@@ -6562,20 +6571,32 @@ static inline int x64_region_emit(X64Stream *s, const X64Layout *l, unsigned b,i
       if(!x64_ensure(s,48))return 0;
       X64RaPlace a=r->steps[first+j].src,d=r->steps[first+j].dst;
       /* tmp2 belongs to the cycle resolver. tmp1, not tmp2, is the
-       * encoding scratch for a slot/constant to slot/XMM transfer. */
+       * encoding scratch for a slot/constant to slot/XMM transfer;
+       * x64_xmm_tmp1 breaks vector cycles while x64_xmm_tmp0 encodes slot-to-slot. */
       unsigned from=(unsigned)a.id,to=(unsigned)d.id,t=l->tmp1;
+      unsigned vb=d.width?d.width:a.width;
       if(d.kind==X64_RA_GPR){
         if(a.kind==X64_RA_GPR)x64_mov(s,to,from);
         else if(a.kind==X64_RA_XMM)x64_movq_f2i(s,to,from,0);
         else if(a.kind==X64_RA_SLOT)x64_load_mem(s,to,5,x64_spill_disp(l,(int)from),8,0);
         else x64_imm(s,to,a.id);
       }else if(d.kind==X64_RA_XMM){
-        if(a.kind==X64_RA_XMM)x64_movapd(s,to,from);
+        if(vb){
+          if(a.kind==X64_RA_XMM)x64_vec_mov(s,vb,to,from);
+          else if(a.kind==X64_RA_SLOT)x64_vec_load(s,vb,to,5,x64_spill_disp(l,(int)from));
+          else return 0;
+        }else if(a.kind==X64_RA_XMM)x64_movapd(s,to,from);
         else if(a.kind==X64_RA_SLOT)x64_movsd_load(s,to,5,x64_spill_disp(l,(int)from));
         else {if(a.kind==X64_RA_CONST){x64_imm(s,t,a.id);from=t;}x64_movq_i2f(s,to,from,0);}
       }else if(d.kind==X64_RA_SLOT){
         int disp=x64_spill_disp(l,(int)to);
-        if(a.kind==X64_RA_XMM)x64_movsd_store(s,5,disp,from);
+        if(vb){
+          if(a.kind==X64_RA_XMM)x64_vec_store(s,vb,from,5,disp);
+          else if(a.kind==X64_RA_SLOT){
+            x64_vec_load(s,vb,x64_xmm_tmp0,5,x64_spill_disp(l,(int)from));
+            x64_vec_store(s,vb,x64_xmm_tmp0,5,disp);
+          }else return 0;
+        }else if(a.kind==X64_RA_XMM)x64_movsd_store(s,5,disp,from);
         else {if(a.kind==X64_RA_SLOT){x64_load_mem(s,t,5,x64_spill_disp(l,(int)from),8,0);from=t;}
           if(a.kind==X64_RA_CONST){x64_imm(s,t,a.id);from=t;}x64_store_mem(s,5,disp,from,8);}
       }else return 0;
@@ -8960,9 +8981,9 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
       }
       case AIR_V128_LOAD: {
         if (v->aux != AIR_VEC_MEM_ALIGNED && L->holes && L->holes->simd &&
-            x64_vec_mem_rhs(f, a, b, i)) {
+            x64_vec_mem_rhs_mode(f, a, L, b, i)) {
           vec_mem_at = i + 1;
-          vec_base = (unsigned)x64_reg_at(a, v->a, i);
+          vec_base = (unsigned)x64_optional_reg(L, a, v->a, i);
           break;
         }
         unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
@@ -9067,7 +9088,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         }
         if (i == vec_mem_at) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
-          unsigned lhs = (unsigned)x64_reg_at(a, v->a, i);
+          unsigned lhs = (unsigned)x64_optional_reg(L, a, v->a, i);
           unsigned pp = 1u, wbit = (v->imm == 8) ? 1u : 0u, op = 0;
           switch ((unsigned)v->aux) {
           case AIR_LANE_ADD:  op = (v->imm == 8) ? 0xd4u : 0xfeu; break;
@@ -9333,7 +9354,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         if (v->aux == AIR_LANE_BLENDV) {
           if (vb != 32u) { s->failed = 1; break; }
           int b_reg, b_spill;
-          air_home_at(a, v->b, s->value_pos, &b_reg, &b_spill);
+          x64_selected_home(s, a, L, v->b, 0, &b_reg, &b_spill);
           unsigned lhs = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
           unsigned msk = x64_read_xmm(s, f, a, L, v->c, x64_xmm_tmp1);
           uint8_t bop = (v->imm == 8) ? 0x4bu : 0x4au; /* vblendvpd / vblendvps */
@@ -9357,8 +9378,8 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         if (i == vec_mem_at) {
           /* Fold adjacent unaligned vector load into vfmadd231{ps,pd} dst, reg, [base]. */
           unsigned other = (v->b == i - 1u) ? v->a : v->b;
-          unsigned oreg = (unsigned)x64_reg_at(a, other, i);
-          unsigned creg = (unsigned)x64_reg_at(a, v->c, i);
+          unsigned oreg = (unsigned)x64_optional_reg(L, a, other, i);
+          unsigned creg = (unsigned)x64_optional_reg(L, a, v->c, i);
           x64_vec_mov(s, vb, dst, creg);
           if (vb == 64u) {
             x64_evex512(s, dst, oreg, vec_base, 1, 2, w);
@@ -9375,7 +9396,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         unsigned m1=x64_read_xmm(s,f,a,L,v->a,x64_xmm_tmp0);
         unsigned m2=x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp1);
         int c_reg, c_spill;
-        air_home_at(a,v->c,s->value_pos,&c_reg,&c_spill);
+        x64_selected_home(s,a,L,v->c,0,&c_reg,&c_spill);
         if (vb == 64u) {
           /* Pure AVX-512F EVEX.512 vfmadd231{ps,pd} / vfmadd132{ps,pd}. */
           if (a->reg[i] >= 0 && dst != m1 && dst != m2) {

@@ -135,7 +135,7 @@ static int x64ra_carriers(X64Ra *p,const AirFunction *f,const AirAllocation *a,X
       if((!cuts&&!joins)||(!latch&&(!carried||n<2))||gain<=cost){++cheap;continue;}
       for(unsigned t=0;t<n;t++)if(v[q[t]].end>v[q[t]].hi)goto reject;
       unsigned c=++p->bank.n;p->def[c]=hb+1;++offered;
-      p->bank.obj[c]=(X64RaObj){.origin=id,.parent=id,.kind=7,.cls=p->bank.obj[id].cls,.benefit=gain-cost};
+      p->bank.obj[c]=(X64RaObj){.origin=id,.parent=id,.kind=7,.cls=p->bank.obj[id].cls,.vec_bytes=p->bank.obj[id].vec_bytes,.benefit=gain-cost};
       for(unsigned t=0;t<n;t++){
         unsigned b=q[t];if(!x64ra_seg(&p->bank,c,x64ra_at(b,f->block[b].start),v[b].end))goto fail;
       }

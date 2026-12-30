@@ -132,7 +132,7 @@ static int x64ra_islands(X64Ra *p,const AirFunction *f,const AirAllocation *a,X6
         uint64_t cost=(uint64_t)(exclusive?0u:2u)*x64ra_w(p,b);
         if(h->total<=cost||p->bank.n+1>=p->shape_cap||p->bank.n-base+1>=8192u)continue;
         unsigned c=++p->bank.n;h->id=c;p->def[c]=b+1;
-        p->bank.obj[c]=(X64RaObj){.origin=id,.parent=id,.kind=6,.cls=p->bank.obj[id].cls,.benefit=h->total-cost};
+        p->bank.obj[c]=(X64RaObj){.origin=id,.parent=id,.kind=6,.cls=p->bank.obj[id].cls,.vec_bytes=p->bank.obj[id].vec_bytes,.benefit=h->total-cost};
         if(h->phi){
           p->phi_region[id]=c;p->only_region[id]=(uint8_t)exclusive;
           const AirCrossPhi *d=x->phi+phi;

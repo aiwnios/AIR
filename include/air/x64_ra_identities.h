@@ -13,7 +13,8 @@ static int x64ra_transfer_form(const X64Ra *p,const AirFunction *f,const AirAllo
                                unsigned i,unsigned *ref,unsigned *home){
   const AirValue *v=f->v+i;if(v->op!=AIR_VSET||v->aux||!a->last[i]||v->a>=i||
     v->imm>=f->nvars||v->imm<p->l->nlocations||p->edge_of[i]||
-    f->vars[v->imm].type!=f->v[v->a].type||v->type!=f->v[v->a].type)return 0;
+    f->vars[v->imm].type!=f->v[v->a].type||v->type!=f->v[v->a].type||
+    air_var_vec_bytes(&f->vars[v->imm])!=air_val_vec_bytes(&f->v[v->a]))return 0;
   unsigned r=v->a,h=x64ra_var_obj(p,i,v->imm);const AirValue *s=f->v+r;
   if(!h||p->bank.obj[h].kind!=1||p->pb[r]!=p->pb[i]||p->edge_read[r]||p->edge_of[r]||
      p->bind.skip[r]||!a->last[r]||a->spill[r]<-1||s->op==AIR_VGET||s->op==AIR_ARG||

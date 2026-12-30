@@ -778,9 +778,9 @@ static AirValue vec(AirOp op, unsigned width, unsigned a, unsigned b, unsigned s
  * The exit snapshots half the vectors before an opaque clobber and reads
  * the other half afterwards. Verify all bytes, including untouched gaps. */
 static void vector_swaps(unsigned pairs, unsigned max_width, int call, int portable) {
-  AirValue v[256];
+  AirValue v[320];
   AirBlock blocks[4];
-  AirVar vars[16] = {{AIR_U64, 4}, {AIR_U64, 2}, {AIR_F64, 4}};
+  AirVar vars[24] = {{AIR_U64, 4}, {AIR_U64, 2}, {AIR_F64, 4}};
   AirCrossSource source[] = {{1, 0, AIR_U64}, {2, 0, AIR_U64}, {3, 0, AIR_F64}};
   AirSwitch sw = {0, 2, 1};
   AirSwitchCase cases[] = {{.key = 1, .block = 1}, {.key = 2, .block = 1}};
@@ -788,7 +788,7 @@ static void vector_swaps(unsigned pairs, unsigned max_width, int call, int porta
    * the switch goes straight to the exit, bypassing the header phis. */
   if (portable) cases[0] = (AirSwitchCase){.key = 0, .block = 2};
   AirCall callee = {0};
-  unsigned n = 0, count = 2 * pairs, width[12], read[12];
+  unsigned n = 0, count = 2 * pairs, width[20], read[20];
   v[n++] = V(ARG, 0, 0, 0);
   v[n++] = V(VSET, 0, 0, 0);
   v[n++] = V(ARG, 0, 0, 1);
@@ -856,15 +856,15 @@ static void vector_swaps(unsigned pairs, unsigned max_width, int call, int porta
   assert(air_compile_cross_simd(&f, &mc, NULL, NULL, &r));
   assert(r.allocated && r.phis >= count && r.splits >= (portable ? 2 : 3) &&
          r.copies >= (portable ? 2 : 3) * pairs);
-  if (count > 6 || call) assert(r.stack);
-  else assert(!r.stack);
+  if (count > 14) assert(r.stack);
+  else if (!call) assert(!r.stack);
   void *page = mmap(NULL, mc.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   assert(page != MAP_FAILED);
   memcpy(page, mc.bytes, mc.size);
   assert(!mprotect(page, mc.size, PROT_READ | PROT_EXEC));
   double (*fn)(uint64_t, unsigned char *, double) = page;
   for (unsigned it = 0; it < 24; ++it) {
-    unsigned char data[769], expected[769];
+    unsigned char data[1281], expected[1281];
     for (unsigned i = 0; i < sizeof data; ++i)
       data[i] = expected[i] = (i * 13 + (i >> 5) + it) & 255;
     if (it & 1)
@@ -1075,8 +1075,8 @@ static void vector_fallback(void) {
   assert(air_function_clone(&input, &f));
   assert(air_compile_cross(&f, &ref, NULL, NULL, &r) && !r.applied);
   air_function_free(&f);
-  /* Fail after scheduling, then after lowering at the hole index. */
-  size_t words[] = {input.nv + 1 + 2 * input.nb, 2 * input.nv};
+  /* Fail during x64ra prepare (before lowering), then during x64ra shape (after lowering). */
+  size_t words[] = {input.nv + 1, input.nv + 1 + input.nvars + X64_FRAME_WORDS + 2 * input.nv + 16 + 1};
   for (unsigned i = 0; i < 2; ++i) {
     assert(air_function_clone(&input, &f));
     fail_words = words[i];
@@ -2889,6 +2889,7 @@ int main(void) {
     vector_swaps(5, w, 0, 0);
     vector_swaps(5, w, 1, 0);
     vector_swaps(1, w, 0, 1);
+    vector_swaps(8, w, 0, 0);
   }
   vector_mem_guards();
   vector_fallback();

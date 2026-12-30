@@ -184,7 +184,7 @@ with tempfile.TemporaryDirectory() as work:
                     assert sum('phis=0 ' not in s for s in lines) == 4 + widened
                     assert all('spilled=0 ' in s for s in lines)
                     asm = sp.check_output(['objdump', '-d', '-Mintel', obj], cwd=root, text=True)
-                    assert re.search(r'\bv?paddd\s+' + reg + r'(?:[89]|1[0-3]),', asm), asm
+                    assert re.search(r'\bv?paddd\s+' + reg + r'(?:[0-9]|1[0-3]),', asm), asm
                     for name in ('signsum', 'sum', 'sum64', 'xors'):
                         body = asm.split('<' + name + '>:')[1].split('\n\n')[0]
                         # A scratch vector store is invisible to the allocator's spill count.

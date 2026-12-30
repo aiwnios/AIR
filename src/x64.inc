@@ -204,7 +204,7 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
       !air_reserve_values(&l.out, &a))
     goto done;
   unsigned widths[3] = {0}, spills = 0, phis = 0;
-  if (simd) {
+  if (simd && !residency) {
     for (unsigned i = 1; i <= x.max_id; ++i) {
       const AirCrossValue *d = x.value + i;
       if (!d->bytes || !d->home) continue;
@@ -213,6 +213,13 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
       phis += !!d->phi;
     }
     if (!widths[0] && !widths[1] && !widths[2] && !spills) goto done;
+  } else if (simd) {
+    int has_vec_home = 0;
+    for (unsigned i = 1; i <= x.max_id; ++i) {
+      const AirCrossValue *d = x.value + i;
+      if (d->bytes && d->home) { has_vec_home = 1; break; }
+    }
+    if (!has_vec_home) goto done;
   }
   /* Preserve the stats pointer used to match the layout observer. */
   if (f->x64_opt_stats) stats = *f->x64_opt_stats;
@@ -227,6 +234,15 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
                             l.regs, l.nlocations, &holes)) {
     if (f->x64_opt_stats) *f->x64_opt_stats = stats;
     goto done;
+  }
+  if (simd && residency) {
+    for (unsigned i = 1; i <= x.max_id; ++i) {
+      const AirCrossValue *d = x.value + i;
+      if (!d->bytes || !d->home) continue;
+      if (a.var_reg[d->home - 1] < 0) ++spills;
+      else ++widths[d->bytes == 16 ? 0 : d->bytes == 32 ? 1 : 2];
+      phis += !!d->phi;
+    }
   }
   f->x64_frame_base_disp = l.out.x64_frame_base_disp;
   f->x64_clob_valid = l.out.x64_clob_valid;
@@ -284,6 +300,8 @@ done:
 static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
                          AirRelocs *relocs, int simd, int native_aot) {
   int attempted = 0;
+  if (simd && x64ra_requested_simd(f, request))
+    return x64_cross_try_mode(f, request, out, relocs, 1, 0, 1, NULL, NULL, NULL);
   int edges = native_aot && x64_cross_edge_enabled(f, request, simd);
   if (x64_cross_try_mode(f, request, out, relocs, simd, edges, 0, NULL,NULL,&attempted)) return 1;
   /* A failed native-private plan must not suppress a working ordinary
@@ -326,8 +344,8 @@ static int x64_trial_schedule(AirFunction *f,AirAllocation *a,const AirSchedTarg
   AirFlow g={0};X64RegionFreq rf={0};AirSchedStats stats={0};
   uint8_t *save=NULL; AirSchedResidency *pressure=NULL;int ok=0;
   if(f->nv>65536u||f->nb>4096u||f->nvars>4096u||!f->nv||f->nb<2u)goto done;
-  for(unsigned j=0;j<f->nvars;j++)if(f->vars[j].type==AIR_SVEC)goto done;
-  for(unsigned j=0;j<f->nv;j++)if(f->v[j].type==AIR_SVEC)goto done;
+  for(unsigned j=0;j<f->nvars;j++)if(f->vars[j].type==AIR_SVEC&&!air_var_vec_bytes(&f->vars[j]))goto done;
+  for(unsigned j=0;j<f->nv;j++)if(f->v[j].type==AIR_SVEC&&!air_val_vec_bytes(&f->v[j]))goto done;
   if(!air_cross_prepare_flow_mode(f,&g,0,1)||!x64_region_freq_build_mode(f,&g,&rf,1))goto done;
   if(!a->last||a->cap<f->nv||a->bcap<f->nb)goto done;
   AirFunction prior=*f; AirX64OptStats prior_stats={0};

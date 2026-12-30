@@ -19,7 +19,7 @@ typedef struct {
   unsigned first,origin,parent,aff,aff_w,price,split_allowed,degree,nseg; /* aff heads all incident copy events */
   unsigned fixed,fixed_w;
   uint16_t mask,bridge_mask;
-  uint8_t cls,kind,evicted,bridge;
+  uint8_t cls,kind,evicted,bridge,vec_bytes;
   int color,slot;
 } X64RaObj;
 typedef struct {unsigned peer,next,weight;} X64RaLink;

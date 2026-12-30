@@ -710,7 +710,7 @@ static inline int air_cross_vectors(const AirFunction *f) {
  * An indexed graph created before scheduling may be transferred to it
  * only after fresh value-map and topology verification. */
 static inline int air_cross_prepare_flow_mode(const AirFunction *f,AirFlow *g,int simd,int project_hints) {
-  int allow_meta = project_hints && !simd;
+  int allow_meta = project_hints;
   if(air_flow_sparse_dispatch(f)&&!simd) {
     int indirect=0;for(unsigned b=0;b<f->nb;++b)indirect|=f->block[b].exit==AIR_JMPI;
     return (!f->source_hints||project_hints)&&air_flow_dispatch_cfg_ex(f,g,indirect,1,allow_meta);
@@ -743,13 +743,18 @@ static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCr
                                         int simd, int private_slots) {
   if (!f || !r || (r->count && !r->source) || f->nv > AIR_MAX_VALUES ||
       f->nvars > AIR_MAX_VALUES || (f->nv && !f->v) || (f->nvars && !f->vars)) return 0;
-  if (!simd) {
+  if (!simd && !r->native_scalar_residency) {
     for (unsigned i = 0; i < f->nv; ++i)
       if (f->v[i].type == AIR_SVEC) return 0;
     for (unsigned i = 0; i < f->nvars; ++i)
       if (f->vars[i].type == AIR_SVEC) return 0;
+  } else if (!simd) {
+    for (unsigned i = 0; i < f->nv; ++i)
+      if (f->v[i].type == AIR_SVEC && !air_val_vec_bytes(&f->v[i])) return 0;
+    for (unsigned i = 0; i < f->nvars; ++i)
+      if (f->vars[i].type == AIR_SVEC && !air_var_vec_bytes(&f->vars[i])) return 0;
   }
-  if(!x->graph.idom&&!air_cross_prepare_flow_mode(f,&x->graph,simd,r->native_scalar_residency&&!simd))return 0;
+  if(!x->graph.idom&&!air_cross_prepare_flow_mode(f,&x->graph,simd,r->native_scalar_residency||simd))return 0;
   if(air_flow_sparse_dispatch(f)&&!simd){
     int indirect=0;for(unsigned b=0;b<f->nb;b++)indirect|=f->block[b].exit==AIR_JMPI;
     if(indirect){

@@ -55,7 +55,7 @@ static int x64ra_home(X64Ra *p,unsigned id) {
   if(!id||id>x->max_id)return 0;
   if(air_cross_literal(x,id)||x->value[id].home)return 1;
   unsigned h=l->nlocations++;
-  l->regs[h]=-1;l->locations[h]=(AirVar){.type=x->value[id].type};
+  l->regs[h]=-1;l->locations[h]=(AirVar){.type=x->value[id].type,.vec_bytes=x->value[id].bytes};
   p->home[h]=id;x->value[id].home=h+1;return 1;
 }
 static int x64ra_edge_stage(AirCrossLower *l,unsigned e,unsigned ord,unsigned b,unsigned t,void *ctx) {
@@ -94,9 +94,11 @@ static int x64ra_prepare(X64Ra *p,AirCross *x,AirCrossLower *l) {
   for(unsigned id=1;id<=x->max_id;id++){
     if(!x->live[id]||x->value[id].root!=id)continue;
     p->bank.obj[id].origin=id;p->bank.obj[id].cls=!!air_is_xmm_type(x->value[id].type);
+    p->bank.obj[id].vec_bytes=x->value[id].bytes;
   }
   for(unsigned j=0;j<f->nvars;j++){X64RaObj *o=p->bank.obj+p->opaque+j;
-    o->kind=1;o->origin=j;o->cls=!!air_is_xmm_type(f->vars[j].type);}
+    o->kind=1;o->origin=j;o->cls=!!air_is_xmm_type(f->vars[j].type);
+    o->vec_bytes=(uint8_t)air_var_vec_bytes(&f->vars[j]);}
   for(unsigned j=0;j<X64_FRAME_WORDS;j++){p->bank.obj[p->frames+j].kind=2;p->bank.obj[p->frames+j].origin=j;}
   for(unsigned k=1;k<=x->np;k++){
     AirCrossPhi *phi=x->phi+k;
@@ -249,7 +251,8 @@ static unsigned x64ra_dying(const AirFunction *f,unsigned i,unsigned t,const X64
   /* A full-width, same-class VSET captures the source before overwriting
    * its scalar home. A later source use still keeps its original interval
    * live; mixed-width/view stores and every unknown form retain overlap. */
-  if(v->op==AIR_VSET&&v->a==i&&!v->aux&&v->imm<f->nvars&&f->vars[v->imm].type==f->v[i].type)return 1;
+  if(v->op==AIR_VSET&&v->a==i&&!v->aux&&v->imm<f->nvars&&f->vars[v->imm].type==f->v[i].type&&
+     air_var_vec_bytes(&f->vars[v->imm])==air_val_vec_bytes(&f->v[i]))return 1;
   if(x64ra_lhs(v->op)&&(v->a==i||(x64ra_commute(v->op)&&v->b==i)))return 1;
   return 3;
 }
@@ -312,7 +315,14 @@ static int x64ra_roles(const AirFunction *f,unsigned i,X64Layout *l,unsigned *gm
   case AIR_F2U:case AIR_BITCAST_I2F:case AIR_BITCAST_F2I:
   case AIR_FNEG:case AIR_FABS:case AIR_FSQRT:case AIR_FCONVERT:
   case AIR_X64_ROR_IMM:case AIR_X64_CTZ:case AIR_X64_TZCNT:case AIR_X64_BSR32:
-  case AIR_X64_BSR64:case AIR_X64_BMI:case AIR_X64_CRC32:return 1;
+  case AIR_X64_BSR64:case AIR_X64_BMI:case AIR_X64_CRC32:
+  case AIR_V128_LOAD:case AIR_V128_STORE:case AIR_V128_LANE_RR:
+  case AIR_V128_SPLAT_RR:case AIR_V256_FMADD_RR:case AIR_VEC_CMP_MASK:
+  case AIR_SVEC_REDUCE:case AIR_V128_BIN_MEM:case AIR_V128_LANE_MEM:
+  case AIR_V256_LANE_MEM:case AIR_V128_FMA_ACCUM_MEM:
+  case AIR_X64_V128_CMP:case AIR_X64_V128_MOVEMASK:
+  case AIR_X64_V128_SHR_BYTES:case AIR_X64_V128_MOVNTDQ:
+  case AIR_X64_V256_CMP:case AIR_X64_V256_MOVEMASK:return 1;
   default:(void)l;return 0;
   }
 }
@@ -445,6 +455,7 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
       if(!id){id=++p->bank.n;if(id>=N)return 0;p->bank.obj[id].kind=3;}
       p->map[i]=id;
       X64RaObj *o=p->bank.obj+id;o->cls=!!air_is_xmm_type(v->type);
+      if(v->type==AIR_SVEC)o->vec_bytes=(uint8_t)air_val_vec_bytes(v);
       unsigned start=at+(v->op==AIR_CALL?3u:x64ra_lhs(v->op)?1u:0u);
       unsigned last=a->last[i]-1u;
       unsigned end=last>=f->block[b].end?x64ra_endpos(f,b):x64ra_at(b,last)+x64ra_dying(f,i,last,L);
@@ -560,7 +571,7 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
       const AirValue *v=f->v+i;if(!a->last[i]||(v->op!=AIR_VGET&&v->op!=AIR_VSET)||v->imm<base)continue;
       unsigned h=v->imm,id=p->var[h];if(!id)goto done;
       unsigned j=h-base;uint64_t bit=UINT64_C(1)<<(j%64);
-      if(v->type!=f->vars[h].type||v->aux)p->bank.obj[id].kind=4;
+      if(v->type!=f->vars[h].type||air_val_vec_bytes(v)!=air_var_vec_bytes(&f->vars[h])||v->aux)p->bank.obj[id].kind=4;
       if(v->op==AIR_VSET){d[j/64]|=bit;++vsets[j];}else u[j/64]|=bit&~d[j/64];
       p->web[i]=id;
     }
@@ -652,7 +663,7 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
           if(!ncomp){rmap[r]=base_id;}
           else if(p->bank.n+1u<p->shape_cap){
             unsigned wid=++p->bank.n;
-            p->bank.obj[wid]=(X64RaObj){.kind=1,.origin=p->bank.obj[base_id].origin,.cls=p->bank.obj[base_id].cls};
+            p->bank.obj[wid]=(X64RaObj){.kind=1,.origin=p->bank.obj[base_id].origin,.cls=p->bank.obj[base_id].cls,.vec_bytes=p->bank.obj[base_id].vec_bytes};
             rmap[r]=wid;++p->nwebs;
           }else{valid_split=0;break;}
           ++ncomp;
@@ -748,7 +759,7 @@ static int x64ra_verify_webs(const X64Ra *p,const AirFunction *f,const AirAlloca
     const X64RaObj *wo=p->bank.obj+wid,*bo=p->bank.obj+base_id;
     if(wo->color<0&&wo->slot<0){free(vmap);return 0;}
     if(wid!=base_id){
-      if(wo->kind!=1||bo->kind!=1||wo->origin!=bo->origin||wo->cls!=bo->cls){free(vmap);return 0;}
+      if(wo->kind!=1||bo->kind!=1||wo->origin!=bo->origin||wo->cls!=bo->cls||wo->vec_bytes!=bo->vec_bytes){free(vmap);return 0;}
       if(!vmap[j])vmap[j]=++nsplit;
     }
   }
@@ -862,7 +873,7 @@ static void x64ra_constraints(X64Ra *p,const AirFunction *f,const AirAllocation 
       for(;z<p->nbars&&p->bar_pos[z]<s.end;z++){
         unsigned vi=p->bar_id[z];int call=f->v[vi].op==AIR_CALL;
         if(call?p->bar_pos[z]<s.start:p->bar_pos[z]+3u<=s.start)continue;
-        unsigned cm=o->cls?p->bar_x[z]:p->bar_g[z];
+        unsigned cm=o->cls?(o->vec_bytes>16u?0xffffu:p->bar_x[z]):p->bar_g[z];
         if(call){
           call_forbid|=cm;
           if(!(cm&allowed))continue;
@@ -913,7 +924,7 @@ static int x64ra_region_children(X64Ra *p,const AirFunction *f,const AirAllocati
       if(!id||at>p->uses[id]+64u){
         if(p->bank.n+1>=p->shape_cap||p->bank.n-base+1u>=8192u)continue;
         id=++p->bank.n;epoch[parent]=b+1u;last[parent]=id;
-        p->bank.obj[id]=(X64RaObj){.origin=parent,.parent=parent,.kind=5,.cls=p->bank.obj[parent].cls};
+        p->bank.obj[id]=(X64RaObj){.origin=parent,.parent=parent,.kind=5,.cls=p->bank.obj[parent].cls,.vec_bytes=p->bank.obj[parent].vec_bytes};
         p->which[id]=i+1;p->start[id]=at;
       }
       unsigned until=x64ra_capture_bound(p,f,a,L,i);
@@ -956,9 +967,10 @@ static int x64ra_assign_slots(X64Ra *p,unsigned *slots) {
   X64RaSlotRange *q=malloc((size_t)(p->bank.n+1)*sizeof *q);
   uint64_t *ends=malloc(2u*(size_t)(p->bank.n+1)*sizeof *ends);
   if(!q||!ends){free(q);free(ends);return 0;}
-  unsigned n=0,used=0;
+  unsigned n=0,used=0;int has_wide=0;
   for(unsigned id=1;id<=p->bank.n;id++){
     X64RaObj *o=p->bank.obj+id;if(!o->first||(o->color>=0&&!o->bridge)||o->kind==2||o->kind>=5)continue;
+    if(o->vec_bytes)has_wide=1;
     unsigned lo=UINT_MAX,hi=0;for(unsigned k=o->first;k;k=p->bank.seg[k].next){
       if(p->bank.seg[k].start<lo)lo=p->bank.seg[k].start;
       if(p->bank.seg[k].end>hi)hi=p->bank.seg[k].end;
@@ -966,20 +978,46 @@ static int x64ra_assign_slots(X64Ra *p,unsigned *slots) {
     q[n++]=(X64RaSlotRange){id,lo,hi};
   }
   x64ra_sort_slot(q,n);
-  uint64_t *free_slots=ends+p->bank.n+1;unsigned active=0,available=0;
-  for(unsigned i=0;i<n;i++){
-    while(active&&(ends[0]>>32)<=q[i].lo)
-      x64ra_heap_push(free_slots,&available,(uint32_t)x64ra_heap_pop(ends,&active));
-    unsigned slot=available?(unsigned)x64ra_heap_pop(free_slots,&available):used++;
-    x64ra_heap_push(ends,&active,((uint64_t)q[i].hi<<32)|slot);
-    p->bank.obj[q[i].id].slot=(int)slot;
+  if(!has_wide){
+    uint64_t *free_slots=ends+p->bank.n+1;unsigned active=0,available=0;
+    for(unsigned i=0;i<n;i++){
+      while(active&&(ends[0]>>32)<=q[i].lo)
+        x64ra_heap_push(free_slots,&available,(uint32_t)x64ra_heap_pop(ends,&active));
+      unsigned slot=available?(unsigned)x64ra_heap_pop(free_slots,&available):used++;
+      x64ra_heap_push(ends,&active,((uint64_t)q[i].hi<<32)|slot);
+      p->bank.obj[q[i].id].slot=(int)slot;
+    }
+  }else{
+    unsigned cap=64u;uint32_t *slot_end=calloc(cap,sizeof *slot_end);
+    if(!slot_end){free(q);free(ends);return 0;}
+    for(unsigned i=0;i<n;i++){
+      X64RaObj *o=p->bank.obj+q[i].id;
+      unsigned w=o->vec_bytes?(unsigned)(o->vec_bytes/8u):1u;
+      unsigned s=0;
+      for(;;s+=w){
+        int ok=1;
+        for(unsigned j=0;j<w;j++)
+          if(s+j<used&&slot_end[s+j]>q[i].lo){ok=0;break;}
+        if(ok)break;
+      }
+      if(s+w>cap){
+        unsigned nc=cap;while(nc<s+w)nc*=2u;
+        uint32_t *ns=realloc(slot_end,(size_t)nc*sizeof *ns);
+        if(!ns){free(slot_end);free(q);free(ends);return 0;}
+        memset(ns+cap,0,(size_t)(nc-cap)*sizeof *ns);slot_end=ns;cap=nc;
+      }
+      for(unsigned j=0;j<w;j++)slot_end[s+j]=q[i].hi;
+      if(s+w>used)used=s+w;
+      o->slot=(int)s;
+    }
+    free(slot_end);
   }
   *slots=used;free(q);free(ends);return 1;
 }
 static int x64ra_place_of(const X64Ra *p,unsigned id,X64RaPlace *out) {
   if(!id||id>p->bank.n)return 0;const X64RaObj *o=p->bank.obj+id;
-  if(o->color>=0){*out=(X64RaPlace){o->cls?X64_RA_XMM:X64_RA_GPR,(unsigned)o->color};return 1;}
-  if(o->slot>=0){*out=(X64RaPlace){X64_RA_SLOT,(unsigned)o->slot};return 1;}
+  if(o->color>=0){*out=(X64RaPlace){o->cls?X64_RA_XMM:X64_RA_GPR,(unsigned)o->color,o->vec_bytes};return 1;}
+  if(o->slot>=0){*out=(X64RaPlace){X64_RA_SLOT,(unsigned)o->slot,o->vec_bytes};return 1;}
   return 0;
 }
 static int x64ra_value_place(X64Ra *p,const AirFunction *f,unsigned vi,X64RaPlace *loc) {
@@ -1064,11 +1102,14 @@ static int x64ra_commit_bridges(X64Ra *p,const AirFunction *f,X64Layout *l){
       unsigned z=x64g_lower_bound(p->bar_pos,p->nbars,s.start);
       for(;z<p->nbars&&p->bar_pos[z]<s.end;z++){
         unsigned vi=p->bar_id[z];if(f->v[vi].op!=AIR_CALL)continue;
-        if(!((o->cls?p->bar_x[z]:p->bar_g[z])&(1u<<o->color)))continue;
+        if(!((o->cls?(o->vec_bytes>16u?0xffffu:p->bar_x[z]):p->bar_g[z])&(1u<<o->color)))continue;
         if(!x64ra_call_bridgeable(p,f,l,id,vi,s,p->bar_pos[z]))return 0;
+        unsigned o_w=o->vec_bytes?(unsigned)(o->vec_bytes/8u):1u;
         for(unsigned j=p->bind.bridge_head[vi];j;j=p->bind.bridge[j].next){
           X64RaBridge other=p->bind.bridge[j];
-          if((other.reg==o->color&&other.cls==o->cls)||other.slot==(unsigned)o->slot)return 0;
+          unsigned other_w=other.vec_bytes?(unsigned)(other.vec_bytes/8u):1u;
+          if((other.reg==o->color&&other.cls==o->cls)||
+             (other.slot<(unsigned)o->slot+o_w&&(unsigned)o->slot<other.slot+other_w))return 0;
         }
         if(p->bind.nbridge>=65536u)return 0;
         if(p->bind.nbridge+1u>=p->bind.cbridge){
@@ -1077,7 +1118,7 @@ static int x64ra_commit_bridges(X64Ra *p,const AirFunction *f,X64Layout *l){
           p->bind.bridge=q;p->bind.cbridge=cap;
         }
         unsigned j=++p->bind.nbridge;
-        p->bind.bridge[j]=(X64RaBridge){p->bind.bridge_head[vi],id,(unsigned)o->slot,o->cls,(uint8_t)o->color};
+        p->bind.bridge[j]=(X64RaBridge){p->bind.bridge_head[vi],id,(unsigned)o->slot,o->cls,(uint8_t)o->color,o->vec_bytes};
         p->bind.bridge_head[vi]=j;paid+=4u*x64ra_w(p,p->pb[vi])+4u;
       }
     }
@@ -1231,8 +1272,8 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
       }
       p->entry_mark[q.child]=e+1;++m;
     }
-    X64RaProgram prog;X64RaPlace tmp={X64_RA_GPR,L->tmp2};
-    if(n!=m||!x64ra_parallel(copies,n,tmp,&prog)||!x64ra_check_program(contract,m,&prog,tmp))EDGE_REJECT();
+    X64RaProgram prog;X64RaPlace tmp={X64_RA_GPR,L->tmp2,0},vtmp={X64_RA_XMM,x64_xmm_tmp1,0};
+    if(n!=m||!x64ra_parallel_ex(copies,n,tmp,vtmp,&prog)||!x64ra_check_program_ex(contract,m,&prog,tmp,vtmp))EDGE_REJECT();
     for(unsigned k=p->entry_head[v->target];k;k=p->entry_next[k]){
       unsigned id=p->bank.seg[k].obj;if(p->entry_mark[id]==e+1)continue;
       int local=0;if(p->site)for(unsigned j=p->site[v->target].established;j;j=p->proof[j].next)local|=p->proof[j].child==id;
@@ -1263,8 +1304,8 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
     for(unsigned k=p->site[b].established;k;k=p->proof[k].next){X64RaCut q=p->proof[k];
       if(m==X64_RA_EDGE_MAX||!x64ra_place_of(p,q.child,&expected[m].dst)||
         !x64ra_place_of(p,q.source,&expected[m].src))return 0;++m;}
-    X64RaProgram prog;X64RaPlace tmp={X64_RA_GPR,L->tmp2};
-    if(m!=n||!x64ra_parallel(code,n,tmp,&prog)||!x64ra_check_program(expected,m,&prog,tmp))return 0;
+    X64RaProgram prog;X64RaPlace tmp={X64_RA_GPR,L->tmp2,0},vtmp={X64_RA_XMM,x64_xmm_tmp1,0};
+    if(m!=n||!x64ra_parallel_ex(code,n,tmp,vtmp,&prog)||!x64ra_check_program_ex(expected,m,&prog,tmp,vtmp))return 0;
     if(!n)continue;
     if(p->bind.used+prog.n>p->bind.cap){unsigned cap=2u*p->bind.cap+prog.n+32u;
       void *v=realloc(p->bind.steps,(size_t)cap*sizeof *p->bind.steps);if(!v)return 0;p->bind.steps=v;p->bind.cap=cap;}
@@ -1287,7 +1328,11 @@ static int x64ra_verify_bank(const X64Ra *p){
       if(o->color>=16||!((o->bridge?o->bridge_mask:o->mask)&(1u<<o->color)))return 0;
       ++reg_expected;
     }
-    if(o->slot>=0){++slot_n;if((unsigned)o->slot>=max_slot)max_slot=(unsigned)o->slot+1u;}
+    if(o->slot>=0){
+      unsigned w=o->vec_bytes?(unsigned)(o->vec_bytes/8u):1u;
+      if((unsigned)o->slot%w)return 0;
+      slot_n+=w;if((unsigned)o->slot+w>max_slot)max_slot=(unsigned)o->slot+w;
+    }
   }
   unsigned *stk=malloc(((size_t)p->bank.ns+1u)*sizeof *stk);
   if(!stk)return 0;
@@ -1315,13 +1360,19 @@ static int x64ra_verify_bank(const X64Ra *p){
   if(!off||!pos||!q){free(off);free(pos);free(q);return 0;}
   for(unsigned k=1;k<=p->bank.ns;k++){
     const X64RaObj *o=p->bank.obj+p->bank.seg[k].obj;
-    if(o->slot>=0)++off[(unsigned)o->slot+1u];
+    if(o->slot>=0){
+      unsigned w=o->vec_bytes?(unsigned)(o->vec_bytes/8u):1u;
+      for(unsigned j=0;j<w;j++)++off[(unsigned)o->slot+j+1u];
+    }
   }
   for(unsigned s=0;s<max_slot;s++)off[s+1u]+=off[s];
   memcpy(pos,off,(size_t)max_slot*sizeof *pos);
   for(unsigned k=1;k<=p->bank.ns;k++){
     const X64RaSeg seg=p->bank.seg[k];const X64RaObj *o=p->bank.obj+seg.obj;
-    if(o->slot>=0)q[pos[(unsigned)o->slot]++]=(X64RaSlotCheck){seg.start,seg.end,seg.obj};
+    if(o->slot>=0){
+      unsigned w=o->vec_bytes?(unsigned)(o->vec_bytes/8u):1u;
+      for(unsigned j=0;j<w;j++)q[pos[(unsigned)o->slot+j]++]=(X64RaSlotCheck){seg.start,seg.end,seg.obj};
+    }
   }
   int ok=1;
   for(unsigned s=0;s<max_slot&&ok;s++){
@@ -1448,7 +1499,11 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
     a->var_reg[h]=o->color;a->var_slot[h]=o->slot;
     /* Unused/ineligible homes keep a private slot, including reads with
      * unknown entry contents. Never let a dead home alias a live slot. */
-    if(o->color<0&&o->slot<0)a->var_slot[h]=(int)slots++;
+    if(o->color<0&&o->slot<0){
+      unsigned w=o->vec_bytes?(unsigned)(o->vec_bytes/8u):1u;
+      if(w>1u)slots=(slots+w-1u)&~(w-1u);
+      a->var_slot[h]=(int)slots;slots+=w;
+    }
   }
   for(unsigned i=0;i<f->nv;i++){
     a->reg[i]=-1;unsigned id=p->map[i];if(!id||a->spill[i]<-1)continue;
@@ -1523,14 +1578,20 @@ static AirSchedResidency *x64ra_sched_pressure(const AirFunction *f,const AirAll
   }
 done:free(bits);free(queued);free(demand);free(sf);return out;
 }
-static int x64ra_requested(const AirFunction *f,const AirCrossRequest *req) {
-  /* The producer's typed request is the policy. Environment variables must
-   * not silently change the allocator selected for an otherwise identical TU. */
-  if(!f->is_aot||!req||!req->native_scalar_residency)return 0;
+static int x64ra_can_run(const AirFunction *f) {
+  if(!f||!f->is_aot)return 0;
   /* Known unsupported metadata must retain its established allocator,
    * line map and rollback policy from before scheduling, not merely
    * fail a new trial and silently lose the old native request. */
   if(f->abi_profile||f->npins||f->has_setjmp||f->is_vararg||f->sysv_ret_abi||
      f->x64_gnu_setjmp||f->bc_fail_fn||f->c_preserve_none||f->x64_no_sse||f->x64_no_x87)return 0;
   return 1;
+}
+static int x64ra_requested(const AirFunction *f,const AirCrossRequest *req) {
+  /* The producer's typed request is the policy. Environment variables must
+   * not silently change the allocator selected for an otherwise identical TU. */
+  return req&&req->native_scalar_residency&&x64ra_can_run(f);
+}
+static int x64ra_requested_simd(const AirFunction *f,const AirCrossRequest *req) {
+  return req&&req->allocate&&x64ra_can_run(f);
 }

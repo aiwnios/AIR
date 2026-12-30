@@ -99,7 +99,8 @@ static int x64ra_record_reads(X64Ra *p,const AirFunction *f,const AirAllocation 
       }
       unsigned ids[5],n=x64_machine_inputs(v,L,i,ids);
       const X64AddrPlan *ap=L->n_addr_plans?x64_addr_plan_at(L,i,0):NULL;
-      int address=v->op==AIR_LOAD||v->op==AIR_STORE||v->op==AIR_MEMSET_SMALL||
+      int address=v->op==AIR_LOAD||v->op==AIR_STORE||v->op==AIR_V128_LOAD||
+        v->op==AIR_V128_STORE||v->op==AIR_MEMSET_SMALL||
         v->op==AIR_MEMCPY_SMALL||v->op==AIR_PREFETCH;
       for(unsigned j=0;j<n;j++){
         int addr=(ap&&(j<2||ap->is_lea))||(address&&j==0)||
