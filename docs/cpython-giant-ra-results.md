@@ -63,7 +63,10 @@ GCC comparison, different AIR revision, or the cost of compiling CPython.
 
 The complete 201-translation-unit executable was also rebuilt with an identical
 source timestamp, independently on each arm. R changed just `Python/ceval.o`
-and `Objects/obmalloc.o`. RS also changed `Objects/floatobject.o`,
+and `Objects/obmalloc.o` at the file level. Auditing every executable ELF
+section shows that **only ceval changed machine code**. The allocator TU
+recorded a different absolute path to the host compiler’s `xmmintrin.h`;
+its .text SHA256 stayed identical in A/R/RS. RS also changed `Objects/floatobject.o`,
 `Objects/memoryobject.o`, and `Python/perf_jit_trampoline.o`. The interpreter
 links all those candidate objects; CPython extension modules/stdlib are the
 same control build. In the 21-module upstream subset, the ceval-only A/R/RS
@@ -128,7 +131,13 @@ meaningfully reduced. All seven optimized artifacts in every arm have SHA256
 Strict 56-TU/stage native self-host completed for the initial R implementation;
 all 59 stage2/3 digests were identical. The read-only helper has a separate
 native allocator regression for half-open endpoints, multiple lifetimes per
-owner, holes, moves, removals and exhausted probe budget.
+owner, holes, moves, removals and exhausted probe budget. An independent sanitizer
+differential tested 400 deterministic allocation graphs against the previous
+physical trial implementation, temporarily enabling the large-bank path on
+small graphs for coverage. All colors and bridge bits matched, including
+129 accepted pair and 82 accepted swap recolors, with per-coordinate overlap
+and physical-mask assertions. The production gate was used for native ceval.
+
 
 ## Why not split every large SSA graph?
 
