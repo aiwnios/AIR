@@ -1250,17 +1250,23 @@ static inline int air_lid_match_pointer_cfg(const AirFunction *f, unsigned heade
   if (cond >= f->nv) return 0;
   air_lid_use(&tused, cond);
   const AirValue *cv = &f->v[cond];
-  if (cv->op != AIR_ICMP || cv->aux != AIR_CC_NE) return 0;
-  uint64_t zero;
-  if (air_lid_vget(f, cv->a, &count_slot) && air_lid_const(f, cv->b, &zero) && !zero)
-    tested = cv->a;
-  else if (air_lid_vget(f, cv->b, &count_slot) && air_lid_const(f, cv->a, &zero) && !zero)
-    tested = cv->b;
-  else return 0;
-  if (count_slot >= f->nvars ||
-      !air_lid_mark(f, tested, &tused) ||
-      !air_lid_mark(f, tested == cv->a ? cv->b : cv->a, &tused))
-    return 0;
+  if (air_lid_vget(f, cond, &count_slot)) {
+    tested = cond;
+    if (count_slot >= f->nvars || !air_lid_mark(f, tested, &tused))
+      return 0;
+  } else {
+    if (cv->op != AIR_ICMP || cv->aux != AIR_CC_NE) return 0;
+    uint64_t zero;
+    if (air_lid_vget(f, cv->a, &count_slot) && air_lid_const(f, cv->b, &zero) && !zero)
+      tested = cv->a;
+    else if (air_lid_vget(f, cv->b, &count_slot) && air_lid_const(f, cv->a, &zero) && !zero)
+      tested = cv->b;
+    else return 0;
+    if (count_slot >= f->nvars ||
+        !air_lid_mark(f, tested, &tused) ||
+        !air_lid_mark(f, tested == cv->a ? cv->b : cv->a, &tused))
+      return 0;
+  }
 
   unsigned bump = UINT_MAX;
   for (unsigned i = tb->start; i < tb->end; i++)
@@ -1433,14 +1439,18 @@ static inline int air_lid_match_reverse_cfg(const AirFunction *f, unsigned heade
       cv = &f->v[cond];
     }
   }
-  if (cv->op != AIR_ICMP || (cv->aux != AIR_CC_NE && cv->aux != AIR_CC_UGT))
-    return 0;
-  uint64_t z;
-  if (air_lid_vget(f, cv->a, &iv) && air_lid_const_mark(f, cv->b, &z, &tused, 0) && !z)
-    tested = cv->a;
-  else if (air_lid_vget(f, cv->b, &iv) && air_lid_const_mark(f, cv->a, &z, &tused, 0) && !z)
-    tested = cv->b;
-  else return 0;
+  if (air_lid_vget(f, cond, &iv)) {
+    tested = cond;
+  } else {
+    if (cv->op != AIR_ICMP || (cv->aux != AIR_CC_NE && cv->aux != AIR_CC_UGT))
+      return 0;
+    uint64_t z;
+    if (air_lid_vget(f, cv->a, &iv) && air_lid_const_mark(f, cv->b, &z, &tused, 0) && !z)
+      tested = cv->a;
+    else if (air_lid_vget(f, cv->b, &iv) && air_lid_const_mark(f, cv->a, &z, &tused, 0) && !z)
+      tested = cv->b;
+    else return 0;
+  }
   if (!air_lid_mark(f, tested, &tused) || iv >= f->nvars) return 0;
 
   unsigned bump = UINT_MAX;
@@ -1752,18 +1762,24 @@ static inline int air_lid_match_strlen_cfg(const AirFunction *f, unsigned header
     air_lid_use(&used, cond);
     cv = &f->v[cond];
   }
-  if (cv->op != AIR_ICMP || cv->aux != AIR_CC_NE) return 0;
-  unsigned ra, rb;
-  if (!air_lid_root(f, cv->a, &used, &ra) ||
-      !air_lid_root(f, cv->b, &used, &rb))
-    return 0;
   unsigned load = UINT_MAX;
-  if (f->v[ra].op == AIR_LOAD) load = ra;
-  else if (f->v[rb].op == AIR_LOAD) load = rb;
-  else return 0;
-  uint64_t zero;
-  if (!air_lid_mark_const(f, load == ra ? rb : ra, &used, &zero) || zero)
-    return 0;
+  if (cv->op == AIR_ICMP && cv->aux == AIR_CC_NE) {
+    unsigned ra, rb;
+    if (!air_lid_root(f, cv->a, &used, &ra) ||
+        !air_lid_root(f, cv->b, &used, &rb))
+      return 0;
+    if (f->v[ra].op == AIR_LOAD) load = ra;
+    else if (f->v[rb].op == AIR_LOAD) load = rb;
+    else return 0;
+    uint64_t zero;
+    if (!air_lid_mark_const(f, load == ra ? rb : ra, &used, &zero) || zero)
+      return 0;
+  } else {
+    unsigned ra;
+    if (!air_lid_root(f, cond, &used, &ra) || f->v[ra].op != AIR_LOAD)
+      return 0;
+    load = ra;
+  }
   const AirValue *lv = &f->v[load];
   if (air_mem_is_volatile(lv) || air_mem_has_unknown_mode(lv) ||
       air_is_float_type(lv->type) || (lv->aux & 15) != 1 || lv->aux != 1)
@@ -1849,12 +1865,15 @@ static inline int air_lid_match_search_copy_cfg(const AirFunction *f, unsigned h
   if (cond >= f->nv) return 0;
   air_lid_use(&used, cond);
   const AirValue *cv = &f->v[cond];
-  if (cv->op != AIR_ZERO) return 0;
-  unsigned cmp = cv->a;
-  air_lid_use(&used, cmp);
-  if (cmp >= f->nv) return 0;
-  cv = &f->v[cmp];
-  if (cv->op != AIR_ICMP || cv->aux != AIR_CC_ULT) return 0;
+  if (cv->op == AIR_ZERO) {
+    unsigned cmp = cv->a;
+    air_lid_use(&used, cmp);
+    if (cmp >= f->nv) return 0;
+    cv = &f->v[cmp];
+    if (cv->op != AIR_ICMP || cv->aux != AIR_CC_ULT) return 0;
+  } else if (cv->op != AIR_ICMP || cv->aux != AIR_CC_UGE) {
+    return 0;
+  }
   unsigned ra, rb;
   if (!air_lid_root(f, cv->a, &used, &ra) ||
       !air_lid_root(f, cv->b, &used, &rb))

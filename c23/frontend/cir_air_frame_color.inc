@@ -19,39 +19,41 @@
  * 4. Tree layout runs in O(nscopes + nlocals): siblings share the exact same
  *    parent high-water mark, preserving alignment and exact negative offsets. */
 
-static void plan_frame_coloring(Fn *s) {
+static void plan_frame_coloring(Fn *s, bool large_frame, bool private_frame_only) {
   const CirFn *c = s->src;
   if (!s->f.is_aot || !c->len || !c->blocks[0].len || c->next_id <= 1 ||
       c->gnu_setjmp || c->has_alloca || s->f.has_setjmp ||
       s->llvm_module || s->pair || s->code_model == CIR_ABSOLUTE_KERNEL)
     return;
 
-  /* Abort conservatively if frame introspection or returns_twice is present. */
+  /* Abort conservatively if escaping frame introspection or returns_twice is present. */
+  if (s->has_frame_address) return;
   for (size_t b = 0; b < c->len; b++) {
     const CirBlock *bb = &c->blocks[b];
     for (size_t k = 0; k < bb->len; k++) {
       const CirInst *i = &bb->inst[k];
-      if (i->op == CIR_FRAME_ADDRESS || i->op == CIR_GNU_SETJMP ||
-          cir_returns_twice(i))
+      if (i->op == CIR_GNU_SETJMP || cir_returns_twice(i))
         return;
     }
   }
 
-  /* Collect entry-block CIR_LOCALs that will actually allocate stack storage. */
-  const CirBlock *eb = &c->blocks[0];
+  /* Collect CIR_LOCALs across all blocks that will allocate fixed stack storage. */
   unsigned nloc = 0;
-  for (size_t k = 0; k < eb->len; k++) {
-    const CirInst *i = &eb->inst[k];
-    if (i->op != CIR_LOCAL || !i->id || i->id >= c->next_id) continue;
-    const Value *v = &s->values[i->id];
-    if (i->id == s->return_local || v->virtual_local || v->scalar_writer ||
-        v->block_value ||
-        (s->dispatch_word && s->dispatch_word[i->id].value == UINT_MAX) ||
-        (s->regword_local && s->regword_local[i->id].width))
-      continue;
-    uint64_t align = i->hi ? i->hi : 1;
-    if ((align & (align - 1)) || align > INT_MAX || i->imm > INT_MAX) return;
-    nloc++;
+  for (size_t b = 0; b < c->len; b++) {
+    const CirBlock *bb = &c->blocks[b];
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *i = &bb->inst[k];
+      if (i->op != CIR_LOCAL || !i->id || i->id >= c->next_id) continue;
+      const Value *v = &s->values[i->id];
+      if (i->id == s->return_local || v->virtual_local || v->scalar_writer ||
+          v->block_value ||
+          (s->dispatch_word && s->dispatch_word[i->id].value == UINT_MAX) ||
+          (s->regword_local && s->regword_local[i->id].width))
+        continue;
+      uint64_t align = i->hi ? i->hi : 1;
+      if ((align & (align - 1)) || align > INT_MAX || i->imm > INT_MAX) return;
+      nloc++;
+    }
   }
   if (nloc < 2) return;
 
@@ -76,29 +78,32 @@ static void plan_frame_coloring(Fn *s) {
   }
 
   unsigned idx = 0;
-  for (size_t k = 0; k < eb->len; k++) {
-    const CirInst *i = &eb->inst[k];
-    if (i->op != CIR_LOCAL || !i->id || i->id >= c->next_id) continue;
-    const Value *v = &s->values[i->id];
-    if (i->id == s->return_local || v->virtual_local || v->scalar_writer ||
-        v->block_value ||
-        (s->dispatch_word && s->dispatch_word[i->id].value == UINT_MAX) ||
-        (s->regword_local && s->regword_local[i->id].width))
-      continue;
-    uint64_t align = i->hi ? i->hi : 1;
-    uint64_t need = i->imm + (align > 8 ? align - 1 : 0);
-    need = (need + 7) & ~UINT64_C(7);
-    if (!need) need = 8;
-    uint32_t sc = (c->local_scope && i->id < c->local_scope_cap &&
-                   c->local_scope[i->id] <= c->nscopes)
-                      ? c->local_scope[i->id] : 0u;
-    objs[idx] = (FrameObj){
-        .id = i->id, .size = i->imm, .align = align, .need = need,
-        .scope = sc, .subop = i->subop, .next = -1,
-    };
-    id_to_obj[i->id] = idx + 1u;
-    ptr_root[i->id] = i->id;
-    idx++;
+  for (size_t b = 0; b < c->len; b++) {
+    const CirBlock *bb = &c->blocks[b];
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *i = &bb->inst[k];
+      if (i->op != CIR_LOCAL || !i->id || i->id >= c->next_id) continue;
+      const Value *v = &s->values[i->id];
+      if (i->id == s->return_local || v->virtual_local || v->scalar_writer ||
+          v->block_value ||
+          (s->dispatch_word && s->dispatch_word[i->id].value == UINT_MAX) ||
+          (s->regword_local && s->regword_local[i->id].width))
+        continue;
+      uint64_t align = i->hi ? i->hi : 1;
+      uint64_t need = i->imm + (align > 8 ? align - 1 : 0);
+      need = (need + 7) & ~UINT64_C(7);
+      if (!need) need = 8;
+      uint32_t sc = (c->local_scope && i->id < c->local_scope_cap &&
+                     c->local_scope[i->id] <= c->nscopes)
+                        ? c->local_scope[i->id] : 0u;
+      objs[idx] = (FrameObj){
+          .id = i->id, .size = i->imm, .align = align, .need = need,
+          .scope = sc, .subop = i->subop, .next = -1,
+      };
+      id_to_obj[i->id] = idx + 1u;
+      ptr_root[i->id] = i->id;
+      idx++;
+    }
   }
 
   /* Track constant-offset CIR_PTRADD chains derived from candidate locals,
@@ -183,71 +188,52 @@ static void plan_frame_coloring(Fn *s) {
     }
   }
 
-  /* Assign virtual child scopes for non-escaping locals confined to one
-   * non-entry block with a full overwrite before any read (catches unbraced
-   * switch cases and unpromoted single-block scalars/arrays). */
+  /* Assign virtual child scopes under a dedicated overlay root anchored at
+   * max_real_frame for non-escaping locals confined to one non-entry block
+   * with a full overwrite before any read (catches unbraced switch cases,
+   * inlined temps, and single-block scalars/arrays). Locals in the same block
+   * share one virtual scope (distinct offsets); locals in different blocks get
+   * sibling virtual scopes under overlay_root (reusing the same stack slots
+   * strictly above every real scope). */
   uint32_t base_scopes = c->nscopes + 1u;
-  uint32_t max_vscopes = nloc;
+  uint32_t overlay_root = base_scopes;
+  uint32_t max_vscopes = nloc + 1u;
   uint32_t *vparent = malloc(((size_t)base_scopes + max_vscopes) * sizeof *vparent);
-  uint32_t *vblock = calloc(max_vscopes, sizeof *vblock);
-  uint32_t *vorig = calloc(max_vscopes, sizeof *vorig);
-  if (!vparent || !vblock || !vorig) {
-    free(vparent); free(vblock); free(vorig);
+  if (!vparent) {
     free(objs); free(id_to_obj); free(ptr_root);
     return;
   }
   vparent[0] = 0;
   for (uint32_t sc = 1; sc <= c->nscopes; sc++)
     vparent[sc] = c->scope_parent ? c->scope_parent[sc] : 0u;
-  uint32_t total_scopes = base_scopes;
+  vparent[overlay_root] = 0u;
+  uint32_t total_scopes = base_scopes + 1u;
 
-  /* Mark scopes that have any descendant scope containing a frame local.
-   * Only leaf scopes (no descendant locals) may subdivide single-block
-   * non-escaping locals into virtual per-block children; otherwise a virtual
-   * child of an ancestor scope would become a sibling of a real child scope! */
-  uint8_t *has_child_local = calloc(base_scopes, 1);
-  if (has_child_local) {
-    for (unsigned i = 0; i < nloc; i++) {
-      if (!objs[i].uses) continue;
-      uint32_t sc = objs[i].scope;
-      while (sc && sc < base_scopes) {
-        uint32_t p = vparent[sc];
-        if (has_child_local[p]) break;
-        has_child_local[p] = 1;
-        sc = p;
-      }
-    }
-  }
-
-  /* Map (parent_scope, block) -> virtual scope id using a small open-addressed
-   * hash table so this stays O(nloc) even on huge switch functions. */
+  /* Map only_block -> virtual scope id under overlay_root in O(nloc). */
   unsigned hcap = 16;
   while (hcap < nloc * 2u) hcap *= 2u;
   uint64_t *hkey = calloc(hcap, sizeof *hkey);
   uint32_t *hval = calloc(hcap, sizeof *hval);
-  if (has_child_local && hkey && hval) {
+  if (hkey && hval) {
     unsigned hmask = hcap - 1u;
     for (unsigned i = 0; i < nloc; i++) {
       FrameObj *o = &objs[i];
       if (!o->uses || o->escaped || o->only_block <= 1 ||
-          o->only_block == UINT_MAX || o->first_access != 2u ||
-          has_child_local[o->scope])
+          o->only_block == UINT_MAX || o->first_access != 2u)
         continue;
-      uint64_t key = ((uint64_t)(o->scope + 1u) << 32) | (uint64_t)o->only_block;
+      uint64_t key = (uint64_t)o->only_block;
       unsigned slot = (unsigned)((key * UINT64_C(11400714819323198485)) >> 32) & hmask;
       while (hkey[slot] && hkey[slot] != key) slot = (slot + 1u) & hmask;
       if (!hkey[slot]) {
         uint32_t vid = total_scopes++;
-        vparent[vid] = o->scope;
+        vparent[vid] = overlay_root;
         hkey[slot] = key;
         hval[slot] = vid;
       }
       o->scope = hval[slot];
     }
   }
-  free(has_child_local);
   free(hkey); free(hval);
-  free(vblock); free(vorig);
 
   /* Group live locals by scope and lay out the scope tree in one O(S + N) pass.
    * Sibling scopes share their parent's high-water mark top[parent]. */
@@ -278,6 +264,11 @@ static void plan_frame_coloring(Fn *s) {
   uint64_t max_frame = base_frame;
   bool overflow = false;
   for (uint32_t sc = 0; sc < total_scopes && !overflow; sc++) {
+    if (sc == overlay_root) {
+      /* Anchor the single-block overlay pool above every real scope's high-water mark. */
+      top[sc] = max_frame;
+      continue;
+    }
     uint64_t cur = (sc == 0) ? base_frame : top[vparent[sc]];
     for (int oi = head[sc]; oi >= 0; oi = objs[oi].next) {
       if (objs[oi].need > (uint64_t)(INT_MAX / 2) - cur) {
@@ -295,6 +286,7 @@ static void plan_frame_coloring(Fn *s) {
   if (!overflow && max_frame <= (uint64_t)(INT_MAX / 2) &&
       max_frame < base_frame + naive_total) {
     for (uint32_t sc = 0; sc < total_scopes; sc++) {
+      if (sc == overlay_root) continue;
       uint64_t cur = (sc == 0) ? base_frame : top[vparent[sc]];
       for (int oi = head[sc]; oi >= 0; oi = objs[oi].next) {
         FrameObj *o = &objs[oi];
@@ -302,6 +294,14 @@ static void plan_frame_coloring(Fn *s) {
         Value *v = &s->values[o->id];
         v->colored_frame_offset = -(int)cur;
         v->shared_frame_slot = (sc != 0u);
+        if (s->rematerialize_frame && o->align <= 8 && (large_frame || o->size <= 8) &&
+            v->exported && !v->virtual_local && !v->scalar_writer &&
+            o->id != s->return_local &&
+            (!private_frame_only || large_frame || v->private_bytes)) {
+          v->fixed_frame = true;
+          v->fixed_frame_offset = v->colored_frame_offset;
+          v->exported = false;
+        }
         if (v->fixed_frame || (o->size == 16 && (o->subop & CIR_LOCAL_PLAIN_RECORD)))
           v->fixed_frame_offset = v->colored_frame_offset;
       }

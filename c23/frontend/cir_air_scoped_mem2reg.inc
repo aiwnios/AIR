@@ -43,7 +43,7 @@ static void plan_scoped_mem2reg(Fn *s, bool large_dispatch,const unsigned char *
       Value *v=&s->values[id];
       if(!v->private_bytes||v->scalar_writer||v->block<=1||
          (!s->inner_mem2reg&&!s->inline_local[id]))continue;
-      ids[count++]=(uint16_t)id;
+      ids[count++]=(uint32_t)id;
     }
   if(!count)return;
   unsigned edge_capacity=0;

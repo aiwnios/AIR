@@ -77,7 +77,7 @@ typedef struct {
   unsigned block,writer;
   uint64_t cval;
   uint8_t width,read,bad,record,zero,is_const,cross;
-  uint8_t packed_sub,packed_full,packed_bad;
+  uint8_t packed_sub,packed_full,packed_bad,packed_write,packed_record;
 } RegwordUse;
 static void regword_note(RegwordUse *p,unsigned b,int valid,int write,int record){
   if(!p->width||p->bad)return;
@@ -117,13 +117,14 @@ static void plan_regword_locals(Fn *s){
       const CirInst *i=bb->inst+j;
       if(i->op==CIR_LABEL_MARK)pred[b+1]=UINT_MAX;
       if(i->op==CIR_LABEL_ADDR)pred[i->yes]=UINT_MAX;
-      if(cir_opaque_memory_barrier(i)||cir_returns_twice(i)||i->op==CIR_FRAME_ADDRESS)goto done;
+      if(cir_opaque_memory_barrier(i)||cir_returns_twice(i)||
+         (i->op==CIR_FRAME_ADDRESS&&cir_frame_address_escapes(f)))goto done;
     }
   }
   pred[1]=0;
   for(unsigned b=1;b<=f->len;b++)if(pred[b]==UINT_MAX)pred[b]=0;
-  for(size_t k=0;k<f->blocks[0].len;k++){
-    const CirInst *i=f->blocks[0].inst+k;
+  for(unsigned b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
+    const CirInst *i=f->blocks[b].inst+k;
     if(i->op!=CIR_LOCAL||!i->id||i->hi>8||(i->imm!=1&&i->imm!=2&&i->imm!=4&&i->imm!=8))continue;
     const Value *v=&s->values[i->id];
     if(i->id!=s->return_local&&!v->virtual_local&&!v->scalar_writer&&!v->block_value&&
@@ -177,25 +178,28 @@ static void plan_regword_locals(Fn *s){
       bool ok_packed_copy=!i->id&&i->op==CIR_COPY&&!ob&&i->type.kind==CIR_AGG&&
                           !i->type.flags&&i->type.size==v->width;
       regword_note(v,b,ok_copy,0,1);
-      if(ok_packed_copy){v->read=1;v->packed_full=1;}else v->packed_bad=1;
+      if(ok_packed_copy){v->read=1;v->packed_full=1;if(ok_copy)v->packed_record=1;}else v->packed_bad=1;
     }
     if(a->width){
       if(i->op==CIR_COPY){
         bool ok=!i->id&&!oa&&dispatch_integer_aggregate(i->type)&&i->type.size==a->width;
         bool ok_packed=!i->id&&!oa&&i->type.kind==CIR_AGG&&!i->type.flags&&i->type.size==a->width;
         regword_note(a,b,ok,1,1);
-        if(ok_packed)a->packed_full=1;else a->packed_bad=1;
+        if(ok_packed){a->packed_full=1;a->packed_write=1;if(ok)a->packed_record=1;}else a->packed_bad=1;
       }else if(i->op==CIR_STORE){
-        bool type_ok=!i->id&&forwarded_type(i->type)&&i->type.kind!=CIR_FLOAT&&!i->type.abi&&
+        bool type_ok=!i->id&&forwarded_type(i->type)&&i->type.kind!=CIR_FLOAT&&
+                     !(i->type.flags&CIR_BOOL)&&!i->type.abi&&
                      same_forwarded_type(i->type,s->values[i->b].type);
         bool full_ok=type_ok&&!oa&&i->type.size==a->width;
         bool sub_ok=type_ok&&i->type.size>0&&(unsigned)oa+i->type.size<=a->width;
         regword_note(a,b,full_ok,1,0);
         if(sub_ok){
+          a->packed_write=1;
           if(oa||i->type.size<a->width)a->packed_sub=1;else a->packed_full=1;
         }else a->packed_bad=1;
       }else if(i->op==CIR_LOAD){
-        bool type_ok=forwarded_type(i->type)&&i->type.kind!=CIR_FLOAT&&!i->type.abi;
+        bool type_ok=forwarded_type(i->type)&&i->type.kind!=CIR_FLOAT&&
+                     !(i->type.flags&CIR_BOOL)&&!i->type.abi;
         bool zero_ok=type_ok&&!oa&&i->type.size<=a->width;
         bool sub_ok=type_ok&&i->type.size>0&&(unsigned)oa+i->type.size<=a->width;
         regword_note(a,b,zero_ok,0,0);
@@ -206,7 +210,7 @@ static void plan_regword_locals(Fn *s){
       }else if(i->op==CIR_RETURN){
         bool ok=!oa&&s->scalar_record_result&&a->width==f->result.size;
         regword_note(a,b,ok,0,1);
-        if(ok){a->read=1;a->packed_full=1;}else a->packed_bad=1;
+        if(ok){a->read=1;a->packed_full=1;a->packed_record=1;}else a->packed_bad=1;
       }else{a->bad=1;a->packed_bad=1;}
     }
     if(i->op==CIR_SELECT){
@@ -230,7 +234,7 @@ static void plan_regword_locals(Fn *s){
           !cir_returns_twice(i)&&!(i->call_flags&(CIR_CALL_NO_PROTOTYPE|CIR_CALL_PRESERVE_NONE|CIR_CALL_MUSTTAIL))&&types&&abi==AIR_ABI_INTEGER&&
           dispatch_integer_aggregate(types[n])&&types[n].size==u[arg].width;
         regword_note(&u[arg],b,ok,0,1);
-        if(ok){u[arg].read=1;u[arg].packed_full=1;}else u[arg].packed_bad=1;
+        if(ok){u[arg].read=1;u[arg].packed_full=1;u[arg].packed_record=1;}else u[arg].packed_bad=1;
       }
     }
   }
@@ -241,10 +245,16 @@ static void plan_regword_locals(Fn *s){
        to eliminate partial-store-to-full-load forwarding stalls. */
     bool packed_ok=!orig_ok&&!f->ms_abi&&!s->debug&&u[id].width>=2&&u[id].read&&
                    u[id].packed_sub&&u[id].packed_full&&!u[id].packed_bad;
-    if(!orig_ok&&!packed_ok)continue;
+    /* Promote non-escaping 1/2/4/8-byte full-word integer aggregates across
+       joins (e.g. _PyStackRef locals conditionally updated before a by-value
+       call) into a zero-initialized AirVar so x64ra keeps them in registers. */
+    bool join_ok=!orig_ok&&!packed_ok&&!f->ms_abi&&s->dispatch_cfg&&u[id].width&&u[id].read&&
+                 u[id].packed_write&&u[id].packed_record&&u[id].packed_full&&
+                 !u[id].packed_sub&&!u[id].packed_bad;
+    if(!orig_ok&&!packed_ok&&!join_ok)continue;
     Value *v=&s->values[id];v->fixed_frame=v->exported=false;v->private_bytes=0;
-    if(packed_ok||u[id].cross){v->virtual_local=true;out[id].slot=id;}
-    if(packed_ok)out[id].init_zero=1;
+    if(packed_ok||join_ok||u[id].cross){v->virtual_local=true;out[id].slot=id;}
+    if(packed_ok||join_ok)out[id].init_zero=1;
     out[id].width=u[id].width;++s->raw_locals;
   }
   for(CirId id=1;id<f->next_id;id++)if(out[id].root){

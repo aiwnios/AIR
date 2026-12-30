@@ -6,6 +6,23 @@
  * initialize the whole object. A single whole-object copy out is allowed for
  * fully defined small float records and opt-in pairs of integer words. */
 
+static inline void cir_sroa_set_scope(CirFn *fn, CirId id, uint32_t sc) {
+  if (!fn || !fn->local_scope || !id || sc > fn->nscopes) return;
+  if (id >= fn->local_scope_cap) {
+    uint32_t ncap = fn->local_scope_cap ? fn->local_scope_cap : 32u;
+    while (ncap <= id) {
+      if (ncap > UINT32_MAX / 2u) return;
+      ncap *= 2u;
+    }
+    uint32_t *p = (uint32_t *)realloc(fn->local_scope, (size_t)ncap * sizeof *p);
+    if (!p) return;
+    memset(p + fn->local_scope_cap, 0, (size_t)(ncap - fn->local_scope_cap) * sizeof *p);
+    fn->local_scope = p;
+    fn->local_scope_cap = ncap;
+  }
+  fn->local_scope[id] = sc;
+}
+
 enum {
   CIR_SROA_MAX_CANDS = 128,
   CIR_SROA_MAX_SLICES = 32,
@@ -404,10 +421,13 @@ static bool cir_sroa_vectors(CirFn *fn, CirSroaCand *cands, unsigned ncands,
     size_t out = 0;
     if (growth[b]) memmove(bb->inst + growth[b], bb->inst, bb->len * sizeof *bb->inst);
     if (!b) for (unsigned c = 0; c < ncands; c++) {
+      uint32_t csc = (fn->local_scope && cands[c].local_id < fn->local_scope_cap)
+                         ? fn->local_scope[cands[c].local_id] : 0u;
       for (unsigned j = 0; j < rec[c].count; j++) {
         rec[c].field[j] = fn->next_id++;
         bb->inst[out++] = (CirInst){.op=CIR_LOCAL, .type=cands[c].ptr_ty,
             .id=rec[c].field[j], .imm=width, .hi=width, .loc=cands[c].loc};
+        if (csc) cir_sroa_set_scope(fn, rec[c].field[j], csc);
       }
     }
     for (size_t k = 0; k < bb->len; k++) {
@@ -480,7 +500,7 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
                               unsigned *slices_created_out, bool *retry) {
   if (!fn || !fn->len || fn->ms_abi ||
       (label_policy&&(fn->preserve_none||fn->has_musttail)) || fn->gnu_setjmp || fn->variadic ||
-      fn->has_alloca || fn->noipa || fn->next_id <= 1 || fn->next_id > 65536)
+      fn->has_alloca || fn->noipa || fn->next_id <= 1 || fn->next_id > 262144)
     return false;
   bool float_copy_out = true;
   unsigned vector_width = 0;
@@ -496,7 +516,7 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
       const CirInst *i=&bb->inst[k];CirOp op=i->op;
       if(label_policy&&op==CIR_CALL&&(i->call_flags&(CIR_CALL_PRESERVE_NONE|CIR_CALL_MUSTTAIL)))return false;
       if(op==CIR_VECTOR_LANE&&i->type.size>vector_width)vector_width=i->type.size;
-      if(op==CIR_FRAME_ADDRESS||op==CIR_RETURN_ADDRESS||cir_returns_twice(i)){
+      if((op==CIR_FRAME_ADDRESS&&cir_frame_address_escapes(fn))||op==CIR_RETURN_ADDRESS||cir_returns_twice(i)){
         unsafe=true;float_copy_out=copy_out=snapshot=false;
       }
       if(op==CIR_ASM||op==CIR_ALLOCA||op==CIR_VLA_ALLOC||op==CIR_GNU_SETJMP)return false;
@@ -841,6 +861,8 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
     for (unsigned c = 0; c < ncands; c++) {
       CirSroaCand *cd = &cands[c];
       if (cd->disqualified || cd->snapshot_block) continue;
+      uint32_t csc = (fn->local_scope && cd->local_id < fn->local_scope_cap)
+                         ? fn->local_scope[cd->local_id] : 0u;
       for (unsigned s = 0; s < cd->nslices; s++) {
         CirId nid = fn->next_id++;
         eb->inst[pos++] = (CirInst){
@@ -855,6 +877,7 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
             .hi = cd->slices[s].size,
             .loc = cd->loc,
         };
+        if (csc) cir_sroa_set_scope(fn, nid, csc);
         cd->slices[s].new_local = nid;
       }
     }

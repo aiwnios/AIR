@@ -496,6 +496,9 @@ static bool forwarded_type(CirType t){
   if((t.kind==CIR_INT||t.kind==CIR_PTR)&&!(t.flags&~CIR_UNSIGNED)&&
      (t.bits==8||t.bits==16||t.bits==32||t.bits==64)&&t.size==t.bits/8)
     return true;
+  if(t.kind==CIR_INT&&!(t.flags&~(CIR_UNSIGNED|CIR_BOOL))&&(t.flags&CIR_BOOL)&&
+     (t.bits==1||t.bits==8)&&t.size==1&&!t.abi)
+    return true;
   return t.kind==CIR_FLOAT&&!t.flags&&(t.bits==32||t.bits==64)&&t.size==t.bits/8;
 }
 static bool same_forwarded_type(CirType a,CirType b){
@@ -1588,8 +1591,9 @@ static unsigned lower(Fn *s,const CirInst *i) {
     unsigned mode=scalar_mem_aux(t,n,false);
     if(t.flags&CIR_VOLATILE)mode|=AIR_MEM_VOLATILE;
     put(s,AIR_STORE,AIR_U64,a,b,(int)mode,i->imm);
-    if(s->forward_local_stores&&s->values[i->a].private_bytes&&
-       same_forwarded_type(t,s->values[i->b].type)){
+    if(s->forward_local_stores&&(s->values[i->a].private_bytes||s->values[i->a].fixed_frame)&&
+       !(t.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK))&&
+       forwarded_type(t)&&same_forwarded_type(t,s->values[i->b].type)){
       s->stored_local=i->a;s->stored_value=b;s->stored_type=t;
     }
     return 0;
@@ -1791,7 +1795,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
  * block numbering and probability metadata, and never invert an FP
  * predicate (NaNs). Only the branch use changes. */
 static unsigned branch_truth(Fn *s,unsigned cond,bool negate){
-  if(s->prefer_c_fallthrough&&(s->direct_scalar_homes||s->dispatch_cfg||s->pn_private_entry_homes)){
+  if(s->f.is_aot||(s->prefer_c_fallthrough&&(s->direct_scalar_homes||s->dispatch_cfg||s->pn_private_entry_homes))){
     const AirValue *v=s->f.v;
     for(unsigned n=0;n<16;n++){
       const AirValue *x=v+cond;
@@ -1799,11 +1803,52 @@ static unsigned branch_truth(Fn *s,unsigned cond,bool negate){
       else if(x->op==AIR_ICMP&&(x->aux==AIR_CC_EQ||x->aux==AIR_CC_NE)&&
               v[x->b].op==AIR_IMM&&!v[x->b].symbol_kind&&!v[x->b].imm)
         negate^=x->aux==AIR_CC_EQ;
-      else if(x->op==AIR_ZEXT||x->op==AIR_SEXT){
-        AirOp op=v[x->a].op;
-        if(op!=AIR_ZERO&&op!=AIR_ICMP&&op!=AIR_FCMP)break;
+      else if(x->op==AIR_COPY||x->op==AIR_ZEXT||x->op==AIR_SEXT){
+        unsigned r=x->a;
+        for(unsigned m=0;m<8&&(v[r].op==AIR_COPY||v[r].op==AIR_ZEXT||v[r].op==AIR_SEXT);m++)r=v[r].a;
+        AirOp op=v[r].op;
+        bool ok=(op==AIR_ZERO||op==AIR_ICMP||op==AIR_FCMP);
+        if(!ok&&r==x->a){
+          if(x->op==AIR_COPY&&air_int_width(x->type)&&air_int_width(x->type)==air_int_width(v[r].type))
+            ok=true;
+          else if(op==AIR_AND){
+            uint64_t lim=0;
+            if(x->op==AIR_ZEXT&&x->aux>=1&&x->aux<=4)
+              lim=(x->aux==4)?0xffffffffull:((UINT64_C(1)<<(8*x->aux))-1u);
+            else if(x->op==AIR_COPY&&air_int_width(x->type)==32)
+              lim=0xffffffffull;
+            else if(x->op==AIR_COPY&&air_int_width(x->type)==64)
+              lim=UINT64_MAX;
+            if(lim){
+              const AirValue *av=v+r;
+              if((v[av->b].op==AIR_IMM&&!v[av->b].symbol_kind&&v[av->b].imm<=lim)||
+                 (v[av->a].op==AIR_IMM&&!v[av->a].symbol_kind&&v[av->a].imm<=lim))
+                ok=true;
+            }
+          }
+        }
+        if(!ok)break;
       }else break;
       cond=x->a;
+    }
+    if(negate&&v[cond].op==AIR_ICMP){
+      const AirValue *x=v+cond;
+      AirCc inv=(AirCc)x->aux;
+      switch(inv){
+        case AIR_CC_EQ:  inv=AIR_CC_NE;  break;
+        case AIR_CC_NE:  inv=AIR_CC_EQ;  break;
+        case AIR_CC_SLT: inv=AIR_CC_SGE; break;
+        case AIR_CC_SGE: inv=AIR_CC_SLT; break;
+        case AIR_CC_SLE: inv=AIR_CC_SGT; break;
+        case AIR_CC_SGT: inv=AIR_CC_SLE; break;
+        case AIR_CC_ULT: inv=AIR_CC_UGE; break;
+        case AIR_CC_UGE: inv=AIR_CC_ULT; break;
+        case AIR_CC_ULE: inv=AIR_CC_UGT; break;
+        case AIR_CC_UGT: inv=AIR_CC_ULE; break;
+        default: return put(s,AIR_ZERO,AIR_U64,cond,0,0,0);
+      }
+      AirType ty=x->type;unsigned xa=x->a,xb=x->b;
+      return put(s,AIR_ICMP,ty,xa,xb,inv,0);
     }
   }
   return negate?put(s,AIR_ZERO,AIR_U64,cond,0,0,0):cond;
@@ -2016,12 +2061,13 @@ static void prepare(Fn *s) {
     f->has_setjmp=f->x64_gnu_setjmp=1;
     s->forward_local_stores=s->rematerialize_frame=false;
   }
-  s->promote_entry_locals=s->forward_local_stores&&(!f->extra_frame||((s->direct_scalar_homes||s->pn_private_entry_homes)&&f->extra_frame==8))&&
+  s->promote_entry_locals=s->forward_local_stores&&(!f->extra_frame||((s->direct_scalar_homes||s->pn_private_entry_homes||(s->scoped_mem2reg&&s->indirect_mem2reg&&c->len>AIR_CFG_MAX_BLOCKS))&&f->extra_frame==8))&&
     !f->x64_cfi&&!c->variadic&&!c->has_alloca;
   s->values=calloc(c->next_id,sizeof *s->values);s->blockmap=calloc(c->len+1,sizeof *s->blockmap);
   if(!s->values||!s->blockmap)fe_error(s->at,"out of memory");
   bool all_locals_no_escape=c->has_escape_facts&&!c->has_alloca&&!c->gnu_setjmp&&
                             !c->variadic&&!byref(c->result);
+  const bool frame_addr_escapes=cir_frame_address_escapes(c);
   for(size_t p=0;p<c->nparams&&all_locals_no_escape;p++)
     if(byref(c->params[p]))all_locals_no_escape=false;
   for(size_t j=0;j<c->len;j++){
@@ -2100,15 +2146,16 @@ static void prepare(Fn *s) {
          (i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||
           i->op==CIR_VLA_ALLOC||i->op==CIR_ALLOCA||(i->op==CIR_LABEL_MARK&&k)))
         s->rematerialize_frame=false;
-      /* Physical frame introspection exposes addresses not expressed in CIR. */
-      if(i->op==CIR_FRAME_ADDRESS){s->forward_local_stores=false;s->has_frame_address=true;all_locals_no_escape=false;}
+      /* Physical frame introspection exposes addresses not expressed in CIR,
+       * unless __builtin_frame_address(0) is only used for non-escaping stack-limit checks. */
+      if(i->op==CIR_FRAME_ADDRESS&&frame_addr_escapes){s->forward_local_stores=false;s->has_frame_address=true;all_locals_no_escape=false;}
       if(!s->llvm_module&&cir_returns_twice(i))s->f.has_setjmp=1;
-      if(cir_returns_twice(i)||cir_opaque_memory_barrier(i)||i->op==CIR_FRAME_ADDRESS||
+      if(cir_returns_twice(i)||cir_opaque_memory_barrier(i)||(i->op==CIR_FRAME_ADDRESS&&frame_addr_escapes)||
          i->op==CIR_RETURN_ADDRESS||i->op==CIR_ALLOCA||i->op==CIR_VLA_ALLOC||
          i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||
          i->op==CIR_COPY||
          i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP){
-        if(i->op==CIR_FRAME_ADDRESS||i->op==CIR_RETURN_ADDRESS||
+        if((i->op==CIR_FRAME_ADDRESS&&frame_addr_escapes)||i->op==CIR_RETURN_ADDRESS||
            cir_returns_twice(i)||cir_opaque_memory_barrier(i))
           s->rematerialize_frame=false;
         all_locals_no_escape=false;
@@ -2257,7 +2304,7 @@ static void prepare(Fn *s) {
   if(s->module&&s->module->pair_leaves&&s->target==CIR_TARGET_X86_64&&
      !s->llvm_module&&!s->placement&&!s->module->lto)s->pair=pair_plan(s);
 #endif
-  plan_frame_coloring(s);
+  plan_frame_coloring(s, large_frame, private_frame_only);
   if(s->tls_exec_mode&&s->target==CIR_TARGET_X86_64&&
      s->code_model!=CIR_ABSOLUTE_KERNEL&&!c->ms_abi){
     bool any_tls=false;
@@ -3456,9 +3503,10 @@ static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped,
                              bool virtual_only){
   if(o->code_model==CIR_ABSOLUTE_KERNEL||o->debug_input||o->async_unwind||
      f->variadic||f->has_alloca||f->noipa)return false;
+  bool scoped_only=scoped&&!virtual_only;
   for(size_t j=0;j<f->len;j++)for(size_t k=0;k<f->blocks[j].len;k++){
     const CirInst *i=&f->blocks[j].inst[k];
-    if(cir_returns_twice(i)||(i->type.flags&CIR_ATOMIC))return false;
+    if(cir_returns_twice(i)||(!scoped_only&&(i->type.flags&CIR_ATOMIC)))return false;
     if(i->type.flags&CIR_VOLATILE){
       if(!scoped&&!virtual_only)return false;
       /* C assignment may leave the lvalue qualifier on its scalar RHS
@@ -3471,9 +3519,15 @@ static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped,
            (w!=1&&w!=2&&w!=4&&w!=8))return false;
       }
     }
-    if(scoped&&i->op==CIR_TLS_ADDR&&!o->tls_exec_mode)return false;
+    if(scoped&&virtual_only&&i->op==CIR_TLS_ADDR&&!o->tls_exec_mode)return false;
     switch(i->op){
-    case CIR_ASM:case CIR_X64_PAUSE:case CIR_ATOMIC_OP:case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:
+    case CIR_ATOMIC_OP:
+      if(!scoped_only)return false;
+      break;
+    case CIR_FRAME_ADDRESS:
+      if(cir_frame_address_escapes(f))return false;
+      break;
+    case CIR_ASM:case CIR_X64_PAUSE:case CIR_RETURN_ADDRESS:
     case CIR_GNU_SETJMP:case CIR_GNU_LONGJMP:
     case CIR_STACK_SAVE:case CIR_STACK_RESTORE:case CIR_VLA_ALLOC:case CIR_ALLOCA:
     case CIR_VA_START:case CIR_VA_ARG:case CIR_VA_COPY:case CIR_VA_END:
@@ -4503,11 +4557,23 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         s.cross=air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_SSA,"AIR_CROSS_SSA")&&
                 c23_cross_safe(s.src,options);
       }
-      s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,homes_options,true,false);
       s.scalar_abi_carriers=air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES);
       bool ordinary_dispatch_abi=!(s.scalar_abi_carriers||options->large_dispatch_slots)||
         c23_dispatch_ordinary_abi(s.src);
       s.scalar_abi_carriers&=ordinary_dispatch_abi;
+      /* Native line tables do not pin addresses in registers. Recreate
+         fixed entry addresses at each use block under the same SysV policy
+         as scalar homes. prepare() still rejects frame observers, opaque
+         control and dynamic storage. */
+      bool debug_frame=s.scalar_abi_carriers&&!s.src->ms_abi&&!m->lto&&!s.placement&&
+        options->schedule!=CIR_SCHEDULE_FAST;
+      CirOptions scoped_proof;const CirOptions *scoped_options=homes_options;
+      if(debug_frame&&options->debug_input&&s.target==CIR_TARGET_X86_64&&
+         !options->async_unwind&&s.src->len>512){
+        scoped_proof=*options;scoped_proof.debug_input=false;
+        scoped_options=&scoped_proof;
+      }
+      s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,scoped_options,true,false);
       s.direct_scalar_homes=ordinary_dispatch_abi&&s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
         options->scoped_mem2reg&&air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES)&&
         c23_direct_scalar_shape(s.src,options);
@@ -4532,12 +4598,6 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.indirect_mem2reg=options->indirect_mem2reg;
       s.indirect_ssa=options->indirect_ssa&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&
         !options->debug_input&&!options->async_unwind&&!s.src->noipa;
-      /* Native line tables do not pin addresses in registers. Recreate
-         fixed entry addresses at each use block under the same SysV policy
-         as scalar homes. prepare() still rejects frame observers, opaque
-         control and dynamic storage. */
-      bool debug_frame=s.scalar_abi_carriers&&!s.src->ms_abi&&!m->lto&&!s.placement&&
-        options->schedule!=CIR_SCHEDULE_FAST;
       s.rematerialize_frame=s.forward_local_stores&&(!options->debug_input||debug_tail||debug_frame)&&
         !options->async_unwind&&!s.src->variadic&&!s.src->has_alloca&&!s.src->noipa;
       s.prefer_c_fallthrough=options->prefer_c_fallthrough&&s.code_model!=CIR_ABSOLUTE_KERNEL;
@@ -5503,9 +5563,10 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
     }
     if(options->target==CIR_TARGET_X86_64 && !m->lto &&
        !m->file_asm.len && !options->pgo_gen_path && !options->pgo_use_path &&
-       options->private_scalar_snapshot)
+       options->schedule!=CIR_SCHEDULE_FAST)
       for(size_t j=0;j<m->len;j++){
-        unsigned n=cir_private_snapshot(m->fns[j]);
+        unsigned n=cir_scalarize_word_copies(m->fns[j]);
+        if(options->private_scalar_snapshot)n+=cir_private_snapshot(m->fns[j]);
         if(n){changed=true;if(touched)touched[j]=true;
           if(getenv("AIR_SROA_TRACE"))fprintf(stderr,"private-snapshot %s n=%u\n",m->fns[j]->name,n);}
       }
@@ -5514,20 +5575,19 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
      * stale AST CIR_LOCAL_ADDR_TAKEN flags so mem2reg and store forwarding see it. */
     for(size_t fi=0;fi<m->len;fi++){
       CirFn *fn=m->fns[fi];
-      if(!fn||!fn->len||!fn->next_id||fn->next_id>65536)continue;
-      bool any_taken=false,has_frame_addr=false;
+      if(!fn||!fn->len||!fn->next_id||fn->next_id>262144)continue;
+      bool any_taken=false;
+      if(cir_frame_address_escapes(fn))continue;
       for(size_t b=0;b<fn->len;b++){
         const CirBlock *bb=&fn->blocks[b];
         for(size_t k=0;k<bb->len;k++){
           const CirInst *i=&bb->inst[k];
-          if(i->op==CIR_FRAME_ADDRESS){has_frame_addr=true;break;}
           if(i->op==CIR_LOCAL&&(i->subop&CIR_LOCAL_ADDR_TAKEN)&&
              (i->imm==1||i->imm==2||i->imm==4||i->imm==8))
             any_taken=true;
         }
-        if(has_frame_addr)break;
       }
-      if(!any_taken||has_frame_addr)continue;
+      if(!any_taken)continue;
       size_t n=(size_t)fn->next_id+1u;
       uint8_t *lsize=calloc(n,1);
       if(!lsize)continue;
@@ -5597,7 +5657,7 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
       changed|=cir_sroa_module(m,touched,
         air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_COPY_OUT),
         air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_SNAPSHOT),
-        options->large_dispatch_slots==2&&options->indirect_mem2reg&&
+        options->large_dispatch_slots&&options->indirect_mem2reg&&
           air_features_test(sroa,AIR_OPT_FEATURE_WIDE_FLOW),options->sroa_ssa_copy_out);
   }
   if(changed&&touched&&options->target==CIR_TARGET_X86_64&&!m->lto&&!m->file_asm.len&&

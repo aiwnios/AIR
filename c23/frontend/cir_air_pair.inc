@@ -61,7 +61,8 @@ static bool pair_leaf(const CirFn *f,PairPlan *p){
         break;
       case CIR_LOAD:case CIR_STORE:{
         unsigned n=i->type.size,off=a->offset;
-        if(!a->root||!forwarded_type(i->type)||i->type.kind!=CIR_INT||i->type.abi||
+        if(!a->root||!forwarded_type(i->type)||i->type.kind!=CIR_INT||
+           (i->type.flags&CIR_BOOL)||i->type.abi||
            (off&7)+n>8)return false;
         if(i->op==CIR_LOAD){
           if(!id||!obj->param||!obj->writer)return false;

@@ -5,6 +5,7 @@
 #include "air/features.h"
 #include "bit_intrinsics.h"
 #include "overflow_builtin.h"
+#include <stdlib.h>
 #include <string.h>
 
 /* C's typed value/control-flow IR. IDs are local to a function and 1-based.
@@ -485,5 +486,132 @@ FILE *cir_compile_air_object(CirModule *m, const CirOptions *options,
  * unit (freestanding subset; no libc imports). */
 FILE *cir_compile_wasm_module(CirModule *m, const CirOptions *options,
                              const char *path);
+
+static inline bool cir_frame_address_escapes(const CirFn *c) {
+  if (!c || !c->len || c->next_id <= 1) return false;
+  bool has_fa = false;
+  for (size_t b = 0; b < c->len; b++) {
+    const CirBlock *bb = &c->blocks[b];
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *i = &bb->inst[k];
+      if (i->op == CIR_FRAME_ADDRESS) {
+        if (i->imm != 0) return true;
+        has_fa = true;
+      }
+    }
+  }
+  if (!has_fa) return false;
+  if (c->next_id > 524288u) return true;
+  uint8_t *taint = calloc(c->next_id, 1);
+  uint8_t *priv_loc = calloc(c->next_id, 1);
+  uint8_t *loc_taint = calloc(c->next_id, 1);
+  if (!taint || !priv_loc || !loc_taint) {
+    free(taint); free(priv_loc); free(loc_taint);
+    return true;
+  }
+  for (size_t b = 0; b < c->len; b++) {
+    const CirBlock *bb = &c->blocks[b];
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *i = &bb->inst[k];
+      if (i->op == CIR_FRAME_ADDRESS && i->id && i->id < c->next_id)
+        taint[i->id] = 1;
+      else if (i->op == CIR_LOCAL && i->id && i->id < c->next_id &&
+               !(i->subop & CIR_LOCAL_ADDR_TAKEN) && i->imm > 0 && i->imm <= 8)
+        priv_loc[i->id] = 1;
+    }
+  }
+  for (size_t b = 0; b < c->len; b++) {
+    const CirBlock *bb = &c->blocks[b];
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *i = &bb->inst[k];
+      if (i->op == CIR_LOCAL) continue;
+      bool direct_mem = (i->op == CIR_LOAD || i->op == CIR_STORE) &&
+                        !(i->type.flags & (CIR_VOLATILE | CIR_ATOMIC));
+      if (i->a && i->a < c->next_id && priv_loc[i->a] && !direct_mem) priv_loc[i->a] = 0;
+      if (i->b && i->b < c->next_id && priv_loc[i->b]) priv_loc[i->b] = 0;
+      if (i->op == CIR_SELECT && i->yes && i->yes < c->next_id && priv_loc[i->yes])
+        priv_loc[i->yes] = 0;
+      for (size_t n = 0; n < cir_nargs(i); n++) {
+        CirId a = cir_arg(i, n);
+        if (a && a < c->next_id && priv_loc[a]) priv_loc[a] = 0;
+      }
+      const CirAsm *ca = cir_assembly(i);
+      if (ca) {
+        for (size_t n = 0; n < ca->nops; n++) {
+          if (ca->ops[n].address && ca->ops[n].address < c->next_id) priv_loc[ca->ops[n].address] = 0;
+          if (ca->ops[n].value && ca->ops[n].value < c->next_id) priv_loc[ca->ops[n].value] = 0;
+        }
+      }
+    }
+  }
+  bool escaped = false, changed = true;
+  for (unsigned pass = 0; pass < 8 && changed && !escaped; pass++) {
+    changed = false;
+    for (size_t b = 0; b < c->len && !escaped; b++) {
+      const CirBlock *bb = &c->blocks[b];
+      for (size_t k = 0; k < bb->len && !escaped; k++) {
+        const CirInst *i = &bb->inst[k];
+        bool a_t = i->a && i->a < c->next_id && taint[i->a];
+        bool b_t = i->b && i->b < c->next_id && taint[i->b];
+        bool y_t = i->op == CIR_SELECT && i->yes && i->yes < c->next_id && taint[i->yes];
+        for (size_t n = 0; n < cir_nargs(i); n++) {
+          CirId a = cir_arg(i, n);
+          if (a && a < c->next_id && taint[a]) { escaped = true; break; }
+        }
+        if (escaped) break;
+        const CirAsm *ca = cir_assembly(i);
+        if (ca) {
+          for (size_t n = 0; n < ca->nops; n++) {
+            if ((ca->ops[n].address && ca->ops[n].address < c->next_id && taint[ca->ops[n].address]) ||
+                (ca->ops[n].value && ca->ops[n].value < c->next_id && taint[ca->ops[n].value])) {
+              escaped = true;
+              break;
+            }
+          }
+          if (escaped) break;
+        }
+        switch (i->op) {
+        case CIR_FRAME_ADDRESS:
+          break;
+        case CIR_CAST: case CIR_ADD: case CIR_SUB: case CIR_AND: case CIR_OR:
+        case CIR_XOR: case CIR_SHL: case CIR_SHR: case CIR_NEG: case CIR_BNOT:
+        case CIR_SELECT:
+          if ((a_t || b_t || y_t) && i->id && i->id < c->next_id && !taint[i->id]) {
+            taint[i->id] = 1;
+            changed = true;
+          }
+          break;
+        case CIR_EQ: case CIR_NE: case CIR_LT: case CIR_LE: case CIR_GT: case CIR_GE:
+        case CIR_BRANCH:
+          break;
+        case CIR_STORE:
+          if (a_t) { escaped = true; break; }
+          if (b_t) {
+            if (i->a && i->a < c->next_id && priv_loc[i->a] &&
+                !(i->type.flags & (CIR_VOLATILE | CIR_ATOMIC))) {
+              if (!loc_taint[i->a]) { loc_taint[i->a] = 1; changed = true; }
+            } else {
+              escaped = true;
+            }
+          }
+          break;
+        case CIR_LOAD:
+          if (a_t) { escaped = true; break; }
+          if (i->a && i->a < c->next_id && loc_taint[i->a] &&
+              i->id && i->id < c->next_id && !taint[i->id]) {
+            taint[i->id] = 1;
+            changed = true;
+          }
+          break;
+        default:
+          if (a_t || b_t) escaped = true;
+          break;
+        }
+      }
+    }
+  }
+  free(taint); free(priv_loc); free(loc_taint);
+  return escaped || changed;
+}
 
 #endif
