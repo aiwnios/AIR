@@ -236,6 +236,8 @@ def cmd_run(args):
     mem_projs = [p for p in selected if p in MEMORY_PROJECTS]
     app_projs = [p for p in selected if p in LARGE_APP_PROJECTS]
 
+    if args.cjson_integer_strtod and "cjson" not in core_projs:
+        raise SystemExit("--cjson-integer-strtod requires selecting cjson")
     if args.cpython_interpreter!="default" and "cpython" not in app_projs:
         raise SystemExit("--cpython-interpreter requires selecting CPython")
 
@@ -285,6 +287,8 @@ def cmd_run(args):
         cmd += ["--compiler", "gcc"]
         if args.clang:
             cmd += ["--clang", args.clang, "--compiler", "clang"]
+        if args.cjson_integer_strtod:
+            cmd.append("--cjson-integer-strtod")
         for p in core_projs:
             cmd += ["--project", p]
         if args.mode in ("smoke", "build-only"):
@@ -460,6 +464,8 @@ def main():
     run.add_argument("--isa", choices=("avx2", "sse2", "nonative"), default="avx2",
                      help="Box2D SIMDe ISA tier")
     run.add_argument("--rounds", type=positive, help="default 1 for smoke, 5 for full")
+    run.add_argument("--cjson-integer-strtod", action="store_true",
+                     help="also run the separate core cJSON exact-integer conversion variant")
     run.add_argument("--cpython-interpreter",choices=("default","computed-goto","switch","tail"),default="default",
                      help="same interpreter mode on both CPython compiler arms")
     run.add_argument("--jobs", type=positive, default=1, help="parallel make jobs for large_apps builds")

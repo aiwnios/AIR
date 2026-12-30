@@ -166,3 +166,33 @@ program writes its CSV files in its working directory. Do **not** invoke it
 with `-h` as a dry run: this release prints help and then proceeds into the
 benchmarks. Its own timings/counters are distinct from the supplemental fixed
 oracle workloads above; building or printing its path is not a timing result.
+
+### Optional cJSON exact-integer conversion
+
+The stock `cjson` workload still calls the host libc's `strtod`. To measure
+compiler-generated conversion on the **same JSON bytes**, select both arms:
+
+```sh
+python3 bench/projects/run.py --source-root /path/to/benchmark-sources \
+  --project cjson --cjson-integer-strtod --aircc /path/to/aircc \
+  --compiler aircc --compiler gcc --compiler clang --compiler tcc \
+  --level 2 --level 3 --out /tmp/cjson-comparison
+python3 bench/projects/test_cjson_integer_strtod.py /tmp/cjson-comparison --locale ro_RO.utf8
+```
+
+`--workload cjson-integer-strtod` requests just the experiment. The unified
+`suite.py run` accepts `--cjson-integer-strtod` alongside `--project cjson`.
+Only the variant compiles the pinned cJSON translation unit with
+`-Dstrtod=cjson_bench_integer_strtod`. **Each compiler builds its own shim**
+at the same settings as its cJSON object; other code still calls libc normally.
+The variant accepts complete ASCII decimal integers with optional sign and
+magnitude at most 2^53. These are exactly representable in binary64 under any
+rounding mode, including signed zero. For a suffix, locale separator, exponent,
+larger magnitude, non-digit or other unproved case it calls libc on the original
+input; it is not a general replacement for libc.
+
+Both arms still parse/traverse/delete 32,000 records six times. The variant's
+BENCH time includes numeric conversion, just as stock does; process timings
+add startup, corpus creation and final output. Variant records, source/object
+hashes and ratios use their own workload identity and are excluded from the stock
+geomean. Report the experiment separately from unmodified upstream performance.

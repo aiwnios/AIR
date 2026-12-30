@@ -36,6 +36,11 @@ WORK = {
 }
 
 
+# Keep WORK (also imported by other benchmark tools) and the default
+# project suite unchanged. This experimental build has its own identity.
+CJSON_INT = "cjson-integer-strtod"
+
+
 def positive(value):
     n = int(value)
     if n < 1:
@@ -126,7 +131,9 @@ def main():
     p.add_argument("--source-root", type=Path, required=True, help="directory of pinned upstream checkouts")
     p.add_argument("--out", type=Path, required=True, help="new results directory, never overwritten")
     p.add_argument("--project", choices=PROJECTS, action="append", help="select all workloads of this project, repeatable")
-    p.add_argument("--workload", choices=WORK, action="append", help="select exact workload, repeatable")
+    p.add_argument("--workload", choices=(*WORK, CJSON_INT), action="append", help="select exact workload, repeatable")
+    p.add_argument("--cjson-integer-strtod", action="store_true",
+                   help="also build the opt-in integer-conversion variant of the selected cjson workload")
     p.add_argument("--compiler", choices=COMPILERS, action="append", help="select compiler, repeatable; GCC oracle included")
     p.add_argument("--level", choices=("0", "1", "2", "3"), action="append", help="optimization levels, default 2")
     p.add_argument("--aircc", default="aircc")
@@ -152,18 +159,24 @@ def main():
         p.error("original comparison targets x86-64 Linux")
     src = args.source_root.resolve()
     selected_work = set(args.workload or ()) | {w for w, (pr, _) in WORK.items() if pr in (args.project or ())}
-    works = [w for w in WORK if not selected_work or w in selected_work]
-    projects = [pr for pr in PROJECTS if any(WORK[w][0] == pr for w in works)]
+    workloads = {**WORK, CJSON_INT: (CJSON_INT, WORK["cjson"][1])}
+    if args.cjson_integer_strtod:
+        if selected_work and not selected_work.intersection({"cjson", CJSON_INT}):
+            p.error("--cjson-integer-strtod requires selecting cjson")
+        selected_work = (selected_work or set(WORK)) | {CJSON_INT}
+    works = [w for w in workloads if w in (selected_work or WORK)]
+    projects = [pr for pr in (*PROJECTS, CJSON_INT) if any(workloads[w][0] == pr for w in works)]
+    upstream = list(dict.fromkeys("cjson" if pr == CJSON_INT else pr for pr in projects))
     selected_cc = list(dict.fromkeys(args.compiler or COMPILERS))
     ccs = selected_cc if "gcc" in selected_cc else selected_cc + ["gcc"]
     levels = list(dict.fromkeys(args.level or ["2"]))
     try:
         use_pinned_tcc = "tcc" in ccs and not args.tcc
-        pins = {name: source_pin(src / name, name) for name in projects + (["tcc"] if use_pinned_tcc else [])}
+        pins = {name: source_pin(src / name, name) for name in upstream + (["tcc"] if use_pinned_tcc else [])}
         executables = {cc: executable(args.tcc or src / "tcc/tcc" if cc == "tcc" else getattr(args, cc)) for cc in ccs}
         size = executable("size")
         pin = [executable("taskset"), "-c", str(args.cpu)] if args.cpu is not None else []
-        specs = project_specs(src, projects)
+        specs = project_specs(src, upstream)
         support = {}
         if "sqlite" in projects:
             for filename in ("sqlite3.c", "sqlite3.h"):
@@ -232,8 +245,10 @@ def main():
     apps = {}
     failed = False
     for name in projects:
-        define, inc, sources, extra = specs[name]
+        define, inc, sources, extra = specs["cjson" if name == CJSON_INT else name]
         tus = sources + ([CASES / "bench.c"] if define else [])
+        if name == CJSON_INT:
+            tus.append(CASES / "cjson_integer_strtod.c")
         source_hashes = {source: sha256(source) for source in tus}
         for level in levels:
             for rep in range(args.compile_rounds):
@@ -261,10 +276,16 @@ def main():
                     flags += ["-I" + str(inc), *args.flag, *getattr(args, cc + "_flag")]
                     record = {"project": name, "compiler": cc, "level": level, "round": rep, "position": position,
                               "flags": flags, "source_flags": extra, "translation_units": [], "state": "compile", "link": None}
+                    if name == CJSON_INT:
+                        record["upstream_project"] = "cjson"
                     objs = []
                     for i, source in enumerate(tus):
                         obj = where / f"{i}.o"
                         defs = extra + (["-DB_" + define] if define and source == CASES / "bench.c" else [])
+                        # Redirect only the pinned cJSON translation unit (not the driver
+                        # or fallback); no global ELF interposition or external object.
+                        if name == CJSON_INT and source == inc / "cJSON.c":
+                            defs = [*defs, "-Dstrtod=cjson_bench_integer_strtod"]
                         obs = invoke([*pin, executables[cc], *flags, *defs, "-c", source, "-o", obj], args.build_timeout, log)
                         record["translation_units"].append({"source": str(source), "source_sha256": source_hashes[source], "flags": defs,
                             **{k: v for k, v in obs.items() if k not in ("stdout", "stderr")},
@@ -317,7 +338,7 @@ def main():
     save()
 
     def timed(name, app):
-        project, argv = WORK[name]
+        project, argv = workloads[name]
         if project == "lua":
             argv = [CASES / "lua.lua", *argv]
         elif project == "minimp3":
@@ -337,7 +358,7 @@ def main():
         return obs["returncode"] == 0 and obs["benchmark_seconds"] is not None and matches(name, obs["output"], ref)
 
     for name in works:
-        project, _ = WORK[name]
+        project, _ = workloads[name]
         for level in levels:
             key = name + "-O" + level
             work = {"project": project, "workload": name, "level": level,
@@ -351,7 +372,9 @@ def main():
                 continue
             ref = timed(name, apps[project, "gcc", level])
             work["gcc_reference"] = ref
-            if not valid(name, ref, ref["output"]):
+            # The experimental GCC build is not an independent corpus oracle by itself.
+            expected = str(6 * 32000 * 31999 // 2) if name == CJSON_INT else ref["output"]
+            if not valid(name, ref, expected):
                 work["error"] = "GCC oracle failed"
                 failed = True
                 save()
@@ -425,8 +448,8 @@ def main():
         for level in levels:
             result["geomean_vs_gcc"][level] = {}
             for cc in ccs:
-                ratios = [result["workloads"][name + "-O" + level]["summary"].get(cc, {}).get("median_ratio_vs_gcc") for name in works]
-                if all(r is not None for r in ratios):
+                ratios = [result["workloads"][name + "-O" + level]["summary"].get(cc, {}).get("median_ratio_vs_gcc") for name in works if name != CJSON_INT]
+                if ratios and all(r is not None for r in ratios):
                     result["geomean_vs_gcc"][level][cc] = math.exp(statistics.mean(math.log(r) for r in ratios))
         print("\nEqual-weight geomean time ratios vs GCC:", result["geomean_vs_gcc"])
     result["success"] = not failed
