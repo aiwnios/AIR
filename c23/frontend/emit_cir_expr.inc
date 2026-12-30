@@ -684,6 +684,48 @@ static CV ccontract_fma(CL *c,const Expr *e) {
   if(negate)z=cv(c,CIR_NEG,t,z,0,e->loc);
   return cfma_emit(c,t,left,right,z,e->loc);
 }
+/* Both compared operands have already been evaluated on every path.  Reuse
+   their values only when the chosen arms are precisely the same ordinary
+   integer reads, with no possible side effects, conversions or address
+   changes. This is not a general eager conditional or speculative load. */
+static bool cminmax_same(const Expr *a,const Expr *b,unsigned depth){
+  if(!a||!b||!depth||a->kind!=b->kind||a->register_compound||b->register_compound||
+     a->type->is_volatile||b->type->is_volatile||a->type->is_atomic||b->type->is_atomic||
+     a->type->address_space||b->type->address_space||
+     !fe_types_compatible(a->type,b->type,true))return false;
+  switch(a->kind){
+  case X_INT:return fe_is_integer(a->type)&&a->type->bits<=64&&a->integer==b->integer;
+  case X_VAR:return a->var==b->var&&cfma_auto_object(a->var)&&
+      !fe_var_link_alias(a->var)&&!fe_var_asm_name(a->var);
+  case X_INDEX:return a->a->type->kind==TY_PTR&&
+      !a->a->type->base->is_volatile&&!a->a->type->base->is_atomic&&
+      fe_is_integer(a->b->type)&&
+      cminmax_same(a->a,b->a,depth-1)&&cminmax_same(a->b,b->b,depth-1);
+  case X_CAST:return !a->of_type&&!b->of_type&&
+      fe_types_compatible(a->type,a->a->type,true)&&
+      fe_types_compatible(b->type,b->a->type,true)&&cminmax_same(a->a,b->a,depth-1);
+  default:return false;
+  }
+}
+static CV cminmax_select(CL *c,const Expr *e){
+  const Expr *cond=e->a;
+  Type *t=e->type;
+  if(c->cont==CNO||c->inline_active||t->kind!=TY_INT||t->bits!=32||t->size!=4||cond->source_truth||
+     (cond->kind!=X_LT&&cond->kind!=X_LE&&cond->kind!=X_GT&&cond->kind!=X_GE)||
+     !fe_types_compatible(t,cond->a->type,true)||!fe_types_compatible(t,cond->b->type,true))return 0;
+  /* The measured benefit is an indexed map.  Do not force scalar local
+     min/max branchless (e.g. PNG Paeth predictor recurrences). */
+  const Expr *lhs=cond->a,*rhs=cond->b;
+  while(lhs->kind==X_CAST&&!lhs->of_type&&fe_types_compatible(lhs->type,lhs->a->type,true))lhs=lhs->a;
+  while(rhs->kind==X_CAST&&!rhs->of_type&&fe_types_compatible(rhs->type,rhs->a->type,true))rhs=rhs->a;
+  if(lhs->kind!=X_INDEX&&rhs->kind!=X_INDEX)return 0;
+  if((lhs->kind!=X_INDEX&&lhs->kind!=X_INT)||(rhs->kind!=X_INDEX&&rhs->kind!=X_INT))return 0;
+  bool forward=cminmax_same(cond->a,e->b,5)&&cminmax_same(cond->b,e->c,5);
+  if(!forward&&!(cminmax_same(cond->b,e->b,5)&&cminmax_same(cond->a,e->c,5)))return 0;
+  CV a=cexpr(c,cond->a),b=cexpr(c,cond->b);
+  CV compare=cbinary(c,cond->kind,t,a,b,e->loc);
+  return ci(c,(CirInst){.op=CIR_SELECT,.type=cir_type(t),.a=forward?a:b,.b=forward?b:a,.yes=compare,.loc=e->loc});
+}
 /* Joining the selected record bytes, rather than a private address, keeps
    the inliner escape test intact. Limit this to small fixed ordinary local
    records in private inline-hinted value helpers; no extra evaluation of
@@ -1246,6 +1288,9 @@ static CV cexpr(CL *c,const Expr *e){
   }
   case X_LAND:case X_LOR:case X_COND:{
     bool logical=e->kind!=X_COND;
+    if(!logical&&!e->integer&&c->m->minmax_select&&!c->f->ms_abi){
+      CV minmax=cminmax_select(c,e);if(minmax)return minmax;
+    }
     if(!logical&&!e->integer&&c->m->inline_small&&e->a->kind==X_INT&&
        (fe_is_integer(t)||t->kind==TY_PTR)){
       int truth=cstatic_truth(e->a);

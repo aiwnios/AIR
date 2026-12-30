@@ -2742,6 +2742,36 @@ static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
 
   /* Ternary / AIR_SELECT inside body. */
   if (v->op == AIR_SELECT) {
+    /* Integer min/max is exact when the selected values are the same two
+     * ordered comparison inputs, and their extension proves dword order.
+     * Keep all other select expressions on the existing mask/blend path. */
+    if(target_w==4 && v->aux==1 && !air_is_float_type(v->type) &&
+       (f->target_features&AIR_FEATURE_SSE4_1)) {
+      unsigned rel; int inv;
+      if(air_cv_relation(f,v->a,&rel,&inv)) {
+        const AirValue *cmp=&f->v[rel];
+        int lt=cmp->aux==AIR_CC_SLT||cmp->aux==AIR_CC_SLE||cmp->aux==AIR_CC_ULT||cmp->aux==AIR_CC_ULE;
+        int gt=cmp->aux==AIR_CC_SGT||cmp->aux==AIR_CC_SGE||cmp->aux==AIR_CC_UGT||cmp->aux==AIR_CC_UGE;
+        int sign=cmp->aux==AIR_CC_SLT||cmp->aux==AIR_CC_SLE||cmp->aux==AIR_CC_SGT||cmp->aux==AIR_CC_SGE;
+        unsigned ca=air_vp_resolve_local(ctx,cmp->a),cb=air_vp_resolve_local(ctx,cmp->b);
+        unsigned va=air_vp_resolve_local(ctx,inv?v->c:v->b),vb=air_vp_resolve_local(ctx,inv?v->b:v->c);
+        int direct=va==ca&&vb==cb,reverse=va==cb&&vb==ca;
+        if((lt||gt)&&(direct||reverse)&&air_vp_has_ext(ctx,ca,4,sign,0)&&air_vp_has_ext(ctx,cb,4,sign,0)&&
+           getenv("AIR_EXPERIMENTAL_C_MINMAX_SELECT")) {
+          AirVpOpnd a,b,dst=pref_dst;
+          if(!air_vp_lower_expr(ctx,ca,4,(AirVpOpnd){0},&a,depth+1)||
+             !air_vp_lower_expr(ctx,cb,4,(AirVpOpnd){0},&b,depth+1))return 0;
+          if(dst.kind==AIR_VPO_NONE) {
+            unsigned tmp=air_vp_alloc_temp(p);if(tmp==UINT_MAX)return 0;
+            dst=(AirVpOpnd){AIR_VPO_TEMP,tmp};
+          }
+          int min=(lt&&direct)||(gt&&reverse);
+          int lane=min?(sign?AIR_LANE_MIN_S:AIR_LANE_MIN_U):(sign?AIR_LANE_MAX_S:AIR_LANE_MAX_U);
+          if(!air_vp_emit_recipe(p,(AirVpRecipe){.kind=AIR_VPR_BIN,.dst=dst,.lhs=a,.rhs=b,.width=4,.lane=lane}))return 0;
+          *out=dst;return 1;
+        }
+      }
+    }
     AirVpOpnd mask;
     int swap_arms = 0;
     if (!air_vp_lower_cond(ctx, v->a, target_w, &mask, &swap_arms, depth + 1))
@@ -4501,7 +4531,8 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
       return r->width == 2 || (r->width == 4 && (tm->has_mul32 ||
                (tm->is_x64 && !wide && r->const_mul32)));
     case AIR_LANE_MIN_U: case AIR_LANE_MAX_U:
-      return r->width == 1 || (!tm->is_x64 && (r->width == 2 || r->width == 4));
+      return r->width == 1 || (!tm->is_x64 && (r->width == 2 || r->width == 4)) ||
+             (tm->is_x64 && tm->has_sse41 && r->kind==AIR_VPR_BIN && r->width==4);
     case AIR_LANE_MIN_S: case AIR_LANE_MAX_S:
       return r->width == 2 || r->width == 4;
     case AIR_LANE_SUBUS:
@@ -4972,7 +5003,8 @@ static void air_vp_emit_guard(AirFunction *w, const AirFunction *f,
   int need_align16 = 0;
   if (p->is_x64)
     for (unsigned r = 0; r < p->nrecipes; ++r)
-      if ((p->recipes[r].lane == AIR_LANE_MIN_S || p->recipes[r].lane == AIR_LANE_MAX_S) &&
+      if ((p->recipes[r].kind!=AIR_VPR_BIN||!(f->target_features&AIR_FEATURE_SSE4_1)) &&
+          (p->recipes[r].lane == AIR_LANE_MIN_S || p->recipes[r].lane == AIR_LANE_MAX_S) &&
           p->recipes[r].width == 4)
         need_align16 = 1;
 

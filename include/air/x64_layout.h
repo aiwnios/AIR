@@ -11129,10 +11129,17 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           if(v->imm==1||v->imm==8) s->failed=1; else x64_pd_op(s,code[__builtin_ctz((unsigned)v->imm)],x64_xmm_tmp0,x64_xmm_tmp1);
           break;
         }
-        case AIR_LANE_MIN_U: if(v->imm==1) x64_pd_op(s,0xda,x64_xmm_tmp0,x64_xmm_tmp1); else s->failed=1; break;
-        case AIR_LANE_MAX_U: if(v->imm==1) x64_pd_op(s,0xde,x64_xmm_tmp0,x64_xmm_tmp1); else s->failed=1; break;
+        case AIR_LANE_MIN_U:
+          if(v->imm==1)x64_pd_op(s,0xda,x64_xmm_tmp0,x64_xmm_tmp1);
+          else if(v->imm==4&&!accumulate&&(f->target_features&AIR_FEATURE_SSE4_1))x64_pd_op38(s,0x3b,x64_xmm_tmp0,x64_xmm_tmp1);
+          else s->failed=1; break;
+        case AIR_LANE_MAX_U:
+          if(v->imm==1)x64_pd_op(s,0xde,x64_xmm_tmp0,x64_xmm_tmp1);
+          else if(v->imm==4&&!accumulate&&(f->target_features&AIR_FEATURE_SSE4_1))x64_pd_op38(s,0x3f,x64_xmm_tmp0,x64_xmm_tmp1);
+          else s->failed=1; break;
         case AIR_LANE_MIN_S:
           if(v->imm==2) x64_pd_op(s,0xea,x64_xmm_tmp0,x64_xmm_tmp1);
+          else if(v->imm==4&&!accumulate&&(f->target_features&AIR_FEATURE_SSE4_1))x64_pd_op38(s,0x39,x64_xmm_tmp0,x64_xmm_tmp1);
           else if(v->imm==4) {
             /* min = (a>b) ? b : a, with only two XMM scratch registers. */
             x64_pd_op(s,0x66,x64_xmm_tmp0,x64_xmm_tmp1);      /* mask=a>b */
@@ -11145,6 +11152,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           break;
         case AIR_LANE_MAX_S:
           if(v->imm==2) x64_pd_op(s,0xee,x64_xmm_tmp0,x64_xmm_tmp1);
+          else if(v->imm==4&&!accumulate&&(f->target_features&AIR_FEATURE_SSE4_1))x64_pd_op38(s,0x3d,x64_xmm_tmp0,x64_xmm_tmp1);
           else if(v->imm==4) {
             x64_pd_op(s,0x66,x64_xmm_tmp0,x64_xmm_tmp1);
             x64_pd_op_mem(s,0xdf,x64_xmm_tmp0,rhs,0);         /* ~mask&b */
@@ -11309,10 +11317,15 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           if(v->imm==1||v->imm==8) s->failed=1; else x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,code[__builtin_ctz((unsigned)v->imm)]);
           break;
         }
-        case AIR_LANE_MIN_U: if(v->imm==1) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xda); else s->failed=1; break;
-        case AIR_LANE_MAX_U: if(v->imm==1) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xde); else s->failed=1; break;
+        case AIR_LANE_MIN_U:
+          if(v->imm==1)x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xda);
+          else if(v->imm==4)x64_ymm_op38(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0x3b);else s->failed=1; break;
+        case AIR_LANE_MAX_U:
+          if(v->imm==1)x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xde);
+          else if(v->imm==4)x64_ymm_op38(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0x3f);else s->failed=1; break;
         case AIR_LANE_MIN_S:
           if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xea);
+          else if(v->imm==4&&!accumulate)x64_ymm_op38(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0x39);
           else if(v->imm==4) {
             x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0x66);
             x64_ymm_op_mem(s,x64_xmm_tmp0,x64_xmm_tmp0,rhs,1,0xdb);
@@ -11324,6 +11337,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           break;
         case AIR_LANE_MAX_S:
           if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xee);
+          else if(v->imm==4&&!accumulate)x64_ymm_op38(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0x3d);
           else if(v->imm==4) {
             x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0x66);
             x64_ymm_op_mem(s,x64_xmm_tmp0,x64_xmm_tmp0,rhs,1,0xdf);
