@@ -6,14 +6,56 @@ that historically called abort(): line splicing, escaped string literal
 growth, _Generic association tables, #embed parameter stacks and nested
 aggregate initializers.  mimalloc's own address-space startup failure is
 skipped: it is a property of the host allocator, not of frontend failure
-handling.  Any other terminating signal is a regression.
+handling.  Likewise, limits below the kernel's exec floor (the frontend's
+own PT_LOAD image plus its ELF interpreter) are skipped: execve() kills the
+process with SIGSEGV before any frontend code runs.  Any other terminating
+signal is a regression.
 """
 import pathlib
 import resource
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+
+MIB = 1 << 20
+PAGE = 4096
+
+
+def elf_load_span(path):
+    """Return (mapped PT_LOAD bytes, PT_INTERP path) of a 64-bit LE ELF."""
+    try:
+        data = pathlib.Path(path).read_bytes()
+    except OSError:
+        return 0, None
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return 0, None
+    phoff, = struct.unpack_from("<Q", data, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+    lo, hi, interp = None, 0, None
+    for i in range(phnum):
+        off = phoff + i * phentsize
+        p_type, = struct.unpack_from("<I", data, off)
+        p_offset, p_vaddr, _, p_filesz, p_memsz = struct.unpack_from(
+            "<QQQQQ", data, off + 8)
+        if p_type == 1:  # PT_LOAD
+            start = p_vaddr & ~(PAGE - 1)
+            end = (p_vaddr + p_memsz + PAGE - 1) & ~(PAGE - 1)
+            lo = start if lo is None else min(lo, start)
+            hi = max(hi, end)
+        elif p_type == 3:  # PT_INTERP
+            interp = data[p_offset:p_offset + p_filesz].rstrip(b"\0").decode()
+    return (hi - lo if lo is not None else 0), interp
+
+
+def exec_floor_mib(frontend):
+    """Smallest RLIMIT_AS (MiB) at which execve() can map the frontend."""
+    image, interp = elf_load_span(frontend)
+    if interp:
+        image += elf_load_span(interp)[0]
+    # One extra MiB covers the initial stack, vDSO and vvar mappings.
+    return (image + MIB - 1) // MIB + 1
 
 SOURCE = r'''#define ADD(x, y) \
   ((x) + (y))
@@ -76,7 +118,7 @@ def main():
         return apply
 
     bad = []
-    for mb in range(10, 65):
+    for mb in range(max(10, exec_floor_mib(frontend)), 65):
         try:
             run = subprocess.run(
                 [frontend, "-std=c23", "-O2", "--emit-air-asm",
