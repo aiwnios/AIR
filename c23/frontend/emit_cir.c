@@ -918,6 +918,15 @@ static void cinit_inner(CL *c,Type *t,CV p,const Expr *e,CInitOnce **cache){
       CV val_b=cint(c,c->u8,(unsigned char)e->str_bytes[j],e->loc);
       cstore(c,c->u8,dst_p,val_b,e->loc);
     }return;}
+  /* The destination is already the by-value join: don't allocate a
+     second record just to copy it here after both source arms meet. */
+  if(csmall_record_cond(c,t,e)){
+    CB yes=cblock(c),no=cblock(c),end=cblock(c);
+    ccondition(c,e->a,yes,no,e->loc);cplace(c,yes,e->b->loc);
+    cstore(c,t,p,cexpr(c,e->b),e->b->loc);cjump(c,end,e->loc);
+    cplace(c,no,e->c->loc);cstore(c,t,p,cexpr(c,e->c),e->c->loc);
+    cjump(c,end,e->loc);cplace(c,end,e->loc);return;
+  }
   if(e->kind!=X_INIT_LIST){cstore(c,t,p,cexpr(c,e),e->loc);return;}
   if(t->kind==TY_COMPLEX){
     if(e->a)cinit_inner(c,t,p,e->a,cache);

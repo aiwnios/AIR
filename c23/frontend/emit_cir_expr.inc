@@ -634,6 +634,37 @@ static CV ccontract_fma(CL *c,const Expr *e) {
   return ci(c,(CirInst){.op=CIR_CALL,.type=fp,.loc=e->loc,
                         .sym=t->bits==32?"fmaf":"fma",.call=call});
 }
+/* Joining the selected record bytes, rather than a private address, keeps
+   the inliner escape test intact. Limit this to small fixed ordinary local
+   records in private inline-hinted value helpers; no extra evaluation of
+   a dead expression, volatile field, or special-ABI object. */
+static bool csmall_record_cond(const CL *c,Type *t,const Expr *e){
+  if(!c->m->record_select_inline||!e||e->kind!=X_COND||e->integer||!c->fn||!c->f||
+     !c->fn->internal||!c->fn->inline_hint||c->inline_active||c->fn_escape_barrier||c->regions||c->active||
+     c->f->ms_abi||c->f->variadic||c->f->preserve_none||c->f->has_musttail||
+     t->kind!=TY_STRUCT||!t->size||t->size>16||t->align>8||
+     c->f->result.kind!=CIR_AGG||c->f->result.size!=t->size||c->f->result.flags||
+     (c->f->result.abi!=AIR_ABI_INTEGER&&c->f->result.abi!=(AIR_ABI_INTEGER|(AIR_ABI_INTEGER<<2)))||
+     !fe_types_identical(t,c->fn->type->base)||
+     !e->b||!e->c||e->b->kind!=X_VAR||e->c->kind!=X_VAR)return false;
+  const Var *x=e->b->var,*y=e->c->var;
+  if(!x||!y||!x->local||!y->local||x->kind!=V_OBJECT||y->kind!=V_OBJECT||
+     x->cir_addr_taken||y->cir_addr_taken||x->tls||y->tls||
+     fe_var_capture_slot(x)||fe_var_capture_slot(y)||fe_var_register_name(x)||fe_var_register_name(y)||
+     x->type->is_volatile||y->type->is_volatile||x->type->is_atomic||y->type->is_atomic||
+     x->type->address_space||y->type->address_space||
+     t->is_volatile||t->is_atomic||t->address_space||t->incomplete||t->transparent_union||
+     (fe_tag_attrs(t)&&fe_tag_attrs(t)->packed))return false;
+  unsigned nf=0;
+  for(const Field *f=t->fields;f;f=f->next){
+    const Type *ft=f->type;
+    if(++nf>4||!f->name||f->pending.bit||f->pending.packed||f->bit_width||f->bit_offset||
+       !ft||ft->kind!=TY_INT||ft->bits!=ft->size*8u||
+       (ft->size!=1&&ft->size!=2&&ft->size!=4&&ft->size!=8)||
+       ft->is_volatile||ft->is_atomic||ft->address_space)return false;
+  }
+  return nf!=0;
+}
 static CV cexpr(CL *c,const Expr *e){
   if(e->type->kind==TY_VECTOR&&e->type->is_volatile)
     fe_error(e->loc,"native volatile V4SF accesses are not implemented");
@@ -1195,7 +1226,8 @@ static CV cexpr(CL *c,const Expr *e){
        promotable temporary instead of forcing both arms to have addresses. */
     bool vec=t->kind==TY_VECTOR&&c->m->inline_small&&!t->is_volatile&&
              (t->size==16||t->size==32);
-    Type *slot=crecord(t)&&!vec?c->ptr:t;CV dst=t->kind==TY_VOID?0:ctmp(c,slot,l);
+    bool record=csmall_record_cond(c,t,e);
+    Type *slot=crecord(t)&&!vec&&!record?c->ptr:t;CV dst=t->kind==TY_VOID?0:ctmp(c,slot,l);
     /* In GNU a ?: b, the condition's value is also the true result. */
     a=0;
     if(!logical&&e->integer){
@@ -1210,7 +1242,7 @@ static CV cexpr(CL *c,const Expr *e){
     b=e->kind==X_LAND?cint(c,t,0,l):cexpr(c,logical?e->b:e->c);
     if(e->kind==X_LOR)b=ccast(c,c->boolean,ccast(c,e->b->type,b,c->boolean,l),t,l);
     if(t->kind!=TY_VOID)cstore(c,slot,dst,b,l);
-    cjump(c,end,l);cplace(c,end,l);return vec?dst:t->kind==TY_VOID?0:cload(c,slot,dst,l);
+    cjump(c,end,l);cplace(c,end,l);return (vec||record)?dst:t->kind==TY_VOID?0:cload(c,slot,dst,l);
   }
   case X_ABORT:
     /* Keep the true extern call: SIGABRT semantics and freestanding

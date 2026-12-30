@@ -179,6 +179,7 @@ int main(int argc,char **argv) {
   int aes_explicit=0, pclmul_explicit=0, crc32_explicit=0;
   int inline_small=-1;
   int rotate_idioms=-1;
+  bool record_select_inline=true;
   bool source_heat_hints=true,large_dispatch_leaves=true,logical_value_chains=true;
   bool tail_handler_homes=true,tail_framed_locals=true,tail_once_blocks=true,tail_word_forward=true;
   bool lowbits_operands=true;
@@ -1156,6 +1157,12 @@ int main(int argc,char **argv) {
   module.logical_value_chains=logical_value_chains&&opt_tier==3&&native_cross_c&&native_cross_x64&&
     !module.lto&&!emit_llvm_ir&&!emit_air_bc&&!dump_cir&&cir_options.schedule!=CIR_SCHEDULE_FAST&&
     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+  air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_RECORD_SELECT_INLINE,
+    record_select_inline&&module.inline_small&&native_cross_x64&&native_cross_c&&
+    opt_tier==3&&!debug&&!kernel&&!explicit_mabi&&!module.lto&&!emit_llvm_ir&&!emit_air_bc&&!dump_cir&&
+    !cir_options.async_unwind&&cir_options.schedule!=CIR_SCHEDULE_FAST&&
+    !cir_options.pgo_gen_path&&!cir_options.pgo_use_path);
+  module.record_select_inline=air_features_test(&cir_options.features,AIR_OPT_FEATURE_C_RECORD_SELECT_INLINE);
   bool tune_dispatch=opt_tier>=3||(opt_tier==2&&native_cross_x64&&cir_options.frame_pointer);
   cir_options.large_dispatch_leaves=large_dispatch_leaves&&module.inline_small&&tune_dispatch&&
     native_cross_c&&o.target==FE_TARGET_X86_64&&active_abi.preset==AIR_ABI_SYSV&&

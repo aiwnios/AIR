@@ -65,6 +65,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("tail-word-forward", tail_word_forward, false) \
   X("logical-value-chains", logical_value_chains, false) \
   X("tail-once-blocks", tail_once_blocks, false) \
+  X("record-select-inline", record_select_inline, false) \
   X("large-dispatch-leaves", large_dispatch_leaves, false) \
   X("inline-branchy", inline_branchy, 0) \
   X("icache-align16", cir_options.x64_icache_selective16, false) \
