@@ -97,8 +97,9 @@ change versus independent main's original parent-admission defaults.
 * [Inline constant dispatch](inline-constant-dispatch.md) is enabled by
   default for native x86-64 SysV C at `-O3-aggressive`.
   Use `--no-air-inline-constant-dispatch` to veto it.
-* [Dominated facts](dominated-facts.md) requires both `-O3-aggressive` and
-  `--air-dominated-facts` on x86-64 SysV. The explicit veto is
+* [Dominated facts](dominated-facts.md) is available at `-O3` or
+  `-O3-aggressive` with `--air-dominated-facts` on x86-64 SysV. It requires
+  whole-function allocation (`--air-global-regalloc` at O2); defaults remain off. The explicit veto is
   `--no-air-dominated-facts`.
 * `--air-loop-forward` defaults on for native x86-64 SysV C at
   `-O3-aggressive`. Use `--no-air-loop-forward` to veto it or request it

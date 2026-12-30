@@ -167,6 +167,7 @@ typedef struct {
   CirId *tail_source;uint8_t *tail_shift,*tail_no_store;
   unsigned tail_word_objects;bool tail_word_requested;
   unsigned direct_frame_offsets, colored_frame_saved;
+  bool private_record_copy; /* native ordinary two-word record snapshots */
   bool direct_risc_frame_offsets; /* opt-in shared typed PTRADD normalization */
   unsigned *blockmap,*args,cur; SrcLoc at; const CirModule *module;
   const char **raw_text;unsigned raw_cap;FrameAsmRef *frame_asm_refs;
@@ -1626,6 +1627,18 @@ static unsigned lower(Fn *s,const CirInst *i) {
     return 0;
   }
   case CIR_COPY:{
+    /* Read the complete original object before any write. This is a
+     * bytewise snapshot even when src and dst alias; exact-width accesses
+     * preserve padding without touching a byte beyond either object. */
+    if(s->private_record_copy&&t.kind==CIR_AGG&&!t.flags&&t.align<=8&&
+       t.size==s->src->result.size&&t.abi==s->src->result.abi){
+      unsigned tail=(unsigned)t.size-8u;
+      unsigned lo=put(s,AIR_LOAD,AIR_U64,b,0,8,0);
+      unsigned hi=put(s,AIR_LOAD,AIR_U64,byte_offset(s,b,8),0,(int)tail,0);
+      put(s,AIR_STORE,AIR_U64,a,lo,8,0);
+      put(s,AIR_STORE,AIR_U64,byte_offset(s,a,8),hi,(int)tail,0);
+      return a;
+    }
     unsigned before=s->f.ncalls;
     unsigned result=copy_object(s,t,a,b);
     /* Record only the single compiler-synthesized call produced by this
@@ -3637,13 +3650,21 @@ static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped,
  * many mixed-call functions (e.g. ordinary varargs errors). For private
  * storage only, reuse the existing scoped proof; never enable its ABI
  * carrier or raw-result transforms here. */
-static bool c23_private_debug_shape(const CirFn *f,const CirOptions *o){
+static bool c23_private_debug_shape(const CirFn *f,const CirOptions *o,bool profitable){
   if(!f->len||f->len>128||f->next_id>2048||f->ms_abi||f->has_musttail||
      f->preserve_none||f->gnu_setjmp||f->nparams>16||o->schedule==CIR_SCHEDULE_FAST)return false;
   CirOptions local=*o;local.debug_input=false;
   if(!c23_passes_safe(f,&local,true,false))return false;
   size_t ops=0;
   bool private=false;
+  /* A cheap profitability witness, not a legality check. Prefer call-bearing
+   * functions whose private scalar homes are read in multiple blocks. The
+   * existing scoped planner still proves every actual promotion. */
+  /* Zero means not eligible, 255 marks an eligible unread home, 254 marks
+   * a home read in multiple blocks; other values are the first block+1. */
+  uint8_t reads[2048];
+  if(profitable)memset(reads,0,f->next_id);
+  unsigned calls=0,cross_homes=0;
   for(size_t b=0;b<f->len;b++){
     const CirBlock *bb=&f->blocks[b];if(!bb->len||bb->len>4096-ops)return false;
     ops+=bb->len;
@@ -3651,11 +3672,22 @@ static bool c23_private_debug_shape(const CirFn *f,const CirOptions *o){
       const CirInst *i=bb->inst+j;
       if(i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP||
          (i->op==CIR_CALL&&(cir_ms_abi(i)||(i->call_flags&(CIR_CALL_NO_PROTOTYPE|CIR_CALL_PRESERVE_NONE|CIR_CALL_MUSTTAIL)))))return false;
-      private|=!b&&i->op==CIR_LOCAL&&i->hi<=8&&(i->imm==1||i->imm==2||i->imm==4||i->imm==8)&&
-               !(i->subop&CIR_LOCAL_ADDR_TAKEN);
+      bool cell=!b&&i->op==CIR_LOCAL&&i->hi<=8&&(i->imm==1||i->imm==2||i->imm==4||i->imm==8)&&
+                !(i->subop&CIR_LOCAL_ADDR_TAKEN);
+      private|=cell;
+      if(profitable){
+        if(cell&&i->id<f->next_id)reads[i->id]=UINT8_MAX;
+        else if(i->op==CIR_CALL)calls++;
+        else if(i->op==CIR_LOAD&&i->a<f->next_id&&reads[i->a]&&reads[i->a]!=UINT8_MAX-1){
+          if(reads[i->a]==UINT8_MAX)reads[i->a]=(uint8_t)(b+1u);
+          else if(reads[i->a]!=b+1u){reads[i->a]=UINT8_MAX-1;cross_homes++;}
+        }
+      }
     }
   }
-  return private;
+  if(profitable&&getenv("AIR_PRIVATE_DEBUG_HOMES_TRACE"))
+    fprintf(stderr,"private debug profit %s: calls=%u cross_homes=%u admit=%d\n",f->name,calls,cross_homes,private&&calls>=2&&cross_homes>=2);
+  return private&&(!profitable||(calls>=2&&cross_homes>=2));
 }
 
 static bool c23_cross_safe(const CirFn *f,const CirOptions *o){
@@ -4413,6 +4445,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   /* Resolve TU policy once. In particular a generic option/feature record
    * may request the load selector, but cannot certify a void result. */
   AirFeatures native_features=options?options->features:(AirFeatures){0};
+  /* Frontend lowering consumes this request; never leak a C-only policy
+   * bit into the generated AIR function or the backend's policy record. */
+  bool record_copy_request=air_features_test(&native_features,AIR_OPT_FEATURE_C_PRIVATE_RECORD_COPY);
+  air_features_set(&native_features,AIR_OPT_FEATURE_C_PRIVATE_RECORD_COPY,0);
   bool scalar_sinks=options&&options->features_valid&&options->aggressive_aot&&
       mod_target==CIR_TARGET_X86_64&&!m->lto&&local_pic&&m->nlinks<=32&&!verify_placement;
   bool void_request=scalar_sinks&&options->x64_void_return;
@@ -4431,10 +4467,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       !m->lto&&!options->pgo_gen_path&&!options->pgo_use_path&&!verify_placement&&
       options->schedule!=CIR_SCHEDULE_FAST&&mod_target==CIR_TARGET_X86_64&&!wasm_target;
   bool loop_forward=loop_candidate&&air_features_test(&options->features,AIR_OPT_FEATURE_LOOP_FORWARD);
-  bool dominated_facts=options&&options->features_valid&&options->aggressive_aot&&
-      air_features_test(&options->features,AIR_OPT_FEATURE_DOMINATED_FACTS)&&
-      !m->lto&&options->global_regalloc&&!options->pgo_gen_path&&!options->pgo_use_path&&
-      !verify_placement&&mod_target==CIR_TARGET_X86_64&&!wasm_target;
+  /* Explicit dominated-facts uses the same native O2+ candidate gate as
+   * loop forwarding; ordinary O2/O3 need no aggressive-tier side effects. */
+  bool dominated_facts=loop_candidate&&
+      air_features_test(&options->features,AIR_OPT_FEATURE_DOMINATED_FACTS);
   const bool sched_hazard_cert=mod_target!=CIR_TARGET_X86_64&&
       !(options&&air_features_test(&options->features,AIR_OPT_FEATURE_NO_SCHED_HAZARD_CERT));
   bool retain_values=options&&options->aggressive_aot&&!m->lto&&
@@ -4597,6 +4633,17 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->features_valid&&
          (s.target==CIR_TARGET_X86_64||s.target==CIR_TARGET_AARCH64)) {
         AirFeatures features=native_features;
+        /* Keep the general copy operation for non-native, special ABI, debug
+         * and ordinary unrelated functions. No assumptions about aliasing. */
+        const unsigned two_int=AIR_ABI_INTEGER|(AIR_ABI_INTEGER<<2);
+        CirType res=s.src->result;
+        s.private_record_copy=record_copy_request&&
+          s.target==CIR_TARGET_X86_64&&!s.llvm_module&&!s.placement&&no_source_file_asm&&
+          s.src->internal&&s.src->inline_hint&&!s.src->noinline&&!s.src->noipa&&
+          !s.src->ms_abi&&!s.src->preserve_none&&!s.src->gnu_setjmp&&!s.src->variadic&&
+          !s.src->has_alloca&&!s.src->has_musttail&&res.kind==CIR_AGG&&!res.flags&&
+          res.abi==two_int&&res.align<=8&&
+          (res.size==9||res.size==10||res.size==12||res.size==16);
         if(s.src->ms_abi||s.src->preserve_none||s.src->gnu_setjmp||s.src->variadic||
            s.src->has_alloca||s.src->has_musttail||s.placement||m->lto||verify_placement||
            s.target!=CIR_TARGET_X86_64||!no_source_file_asm)
@@ -4713,11 +4760,19 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.direct_scalar_homes=ordinary_dispatch_abi&&s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
         options->scoped_mem2reg&&air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES)&&
         c23_direct_scalar_shape(s.src,options);
-      s.private_debug_homes_trial=ordinary_dispatch_abi&&!s.direct_scalar_homes&&
+      bool private_debug_eligible=ordinary_dispatch_abi&&!s.direct_scalar_homes&&
         s.scalar_abi_carriers&&s.target==CIR_TARGET_X86_64&&!m->lto&&!s.placement&&
         options->scoped_mem2reg&&options->debug_input&&options->frame_pointer&&
-        !options->pgo_gen_path&&!options->pgo_use_path&&
-        getenv("AIR_PRIVATE_DEBUG_HOMES_TRIAL")&&c23_private_debug_shape(s.src,options);
+        !options->pgo_gen_path&&!options->pgo_use_path;
+      if(private_debug_eligible){
+        const char *policy=getenv("AIR_PRIVATE_DEBUG_HOMES_TRIAL");
+        /* Default to the bounded profitable shape only at native O3 with
+         * graph allocation. Explicit 1 retains the original broad proof;
+         * 0 is a veto, and profit selects the bounded shape for experiments. */
+        bool profitable=policy?!strcmp(policy,"profit"):(options->heavy&&options->graph_regalloc);
+        bool broad=policy&&strcmp(policy,"0")&&strcmp(policy,"profit");
+        s.private_debug_homes_trial=(profitable||broad)&&c23_private_debug_shape(s.src,options,profitable);
+      }
       if(s.private_debug_homes_trial&&getenv("AIR_PRIVATE_DEBUG_HOMES_TRACE"))
         fprintf(stderr,"private debug proof %s: blocks=%zu ids=%u\n",s.src->name,s.src->len,s.src->next_id);
 #if AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI

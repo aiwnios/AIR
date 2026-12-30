@@ -1198,18 +1198,53 @@ static void x64ra_promote_fp_to_gpr(X64Ra *p,const AirFunction *f) {
 typedef struct {unsigned id,lo,hi;} X64RaSlotRange;
 #define X64RA_SLOT_LESS(a,b) ((a).lo!=(b).lo?(a).lo<(b).lo:(a).id<(b).id)
 AIR_DEFINE_SORT(x64ra_sort_slot,X64RaSlotRange,X64RA_SLOT_LESS)
-typedef struct { unsigned obj, hi, next; } X64RaSlotNode;
+typedef struct { unsigned item, hi, next; } X64RaSlotNode;
 static int x64ra_objs_overlap(const X64RaBank *b,unsigned a,unsigned c,
                               uint64_t spa,uint64_t spc,unsigned *budget) {
   if(!(spa&spc))return 0;
-  for(unsigned ka=b->obj[a].first;ka;ka=b->seg[ka].next){
-    unsigned as=b->seg[ka].start,ae=b->seg[ka].end;
-    for(unsigned kc=b->obj[c].first;kc;kc=b->seg[kc].next){
-      if(!--(*budget))return 1;
-      if(as<b->seg[kc].end&&b->seg[kc].start<ae)return 1;
+  const X64RaSeg *seg=b->seg;
+  unsigned head=b->obj[c].first,left=*budget;
+  for(unsigned ka=b->obj[a].first;ka;){
+    const X64RaSeg *x=seg+ka;
+    unsigned as=x->start,ae=x->end;
+    for(unsigned kc=head;kc;){
+      const X64RaSeg *y=seg+kc;
+      if(!--left || (as<y->end && y->start<ae)){*budget=left;return 1;}
+      kc=y->next;
     }
+    ka=x->next;
   }
-  return 0;
+  *budget=left;return 0;
+}
+enum {X64RA_SLOT_BLOCK=16u};
+typedef struct {unsigned lo,hi;} X64RaSlotSeg;
+typedef struct {unsigned at,n,block;} X64RaSlotList;
+/* A missing bucket rules out intersection; a bucket hit is never enough
+ * to prove one. An exact hit keeps its original ordinal in y. */
+static int x64ra_packed_overlap(const X64RaSlotSeg *segs,const uint64_t *masks,
+                                unsigned shift,uint64_t cspan,
+                                const X64RaSlotList *x,const X64RaSlotList *y,
+                                unsigned *budget) {
+  unsigned left=*budget,yn=y->n;
+  const X64RaSlotSeg *xs=segs+x->at,*ys=segs+y->at;
+  const uint64_t *ym=masks+y->block;
+  for(unsigned i=0;i<x->n;i++){
+    unsigned lo=xs[i].lo,hi=xs[i].hi;
+    /* The old loop predecrements before it compares. A starting zero
+     * wraps on its first tick; a positive exhausted budget reports a
+     * conservative collision even for this otherwise-disjoint pair. */
+    unsigned n=left && left<=yn ? left-1u : yn;
+    uint64_t span=x64ra_seg_bits(lo,hi,shift);
+    if(span&cspan)for(unsigned j=0;j<n;){
+      unsigned end=n-j<X64RA_SLOT_BLOCK?n:j+X64RA_SLOT_BLOCK;
+      if(span&ym[j/X64RA_SLOT_BLOCK])for(unsigned k=j;k<end;k++)
+        if(lo<ys[k].hi && ys[k].lo<hi){*budget=left-(k+1u);return 1;}
+      j=end;
+    }
+    if(n!=yn){*budget=0;return 1;}
+    left-=n;
+  }
+  *budget=left;return 0;
 }
 static int x64ra_assign_slots(X64Ra *p,unsigned *slots) {
   X64RaSlotRange *q=malloc((size_t)(p->bank.n+1)*sizeof *q);
@@ -1221,13 +1256,17 @@ static int x64ra_assign_slots(X64Ra *p,unsigned *slots) {
     for(unsigned k=1;k<=p->bank.ns;k++)if(p->bank.seg[k].end>max_end)max_end=p->bank.seg[k].end;
     sh=0;while((max_end>>sh)>=64u)++sh;
   }
-  unsigned n=0,used=0,total_nodes=0;
+  /* Optional scratch; an allocation miss preserves the linked fallback. */
+  X64RaSlotList *lists=NULL;
+  X64RaSlotSeg *segs=NULL;uint64_t *masks=NULL;
+  unsigned n=0,used=0,total_nodes=0,nrange=0;
   for(unsigned id=1;id<=p->bank.n;id++){
     X64RaObj *o=p->bank.obj+id;if(!o->first||(o->color>=0&&!o->bridge)||o->fp_gpr||o->kind==2||o->kind>=5)continue;
     unsigned lo=UINT_MAX,hi=0;uint64_t sp=0;
     for(unsigned k=o->first;k;k=p->bank.seg[k].next){
       if(p->bank.seg[k].start<lo)lo=p->bank.seg[k].start;
       if(p->bank.seg[k].end>hi)hi=p->bank.seg[k].end;
+      ++nrange;
       sp|=x64ra_seg_bits(p->bank.seg[k].start,p->bank.seg[k].end,sh);
     }
     spans[id]=sp;
@@ -1243,6 +1282,31 @@ static int x64ra_assign_slots(X64Ra *p,unsigned *slots) {
   if(!slot_hi||!slot_occ||!slot_head||!nodes){
     free(slot_hi);free(slot_occ);free(slot_head);free(nodes);free(q);free(spans);return 0;
   }
+  /* Preserve the segment list order: it determines both the first hit
+   * and the exact tick at which the collision budget is exhausted. The
+   * summaries reject only consecutive blocks of that original order.
+   * Build only after all mandatory allocations, and never require this
+   * cache for correctness. n <= nrange <= bank.ns for live slot ranges. */
+  if(n>1 && nrange>n){
+    size_t group_cap=(size_t)n+nrange/X64RA_SLOT_BLOCK;
+    size_t bytes=group_cap*sizeof *masks+(size_t)n*sizeof *lists+(size_t)nrange*sizeof *segs;
+    masks=malloc(bytes);
+    if(masks){
+      lists=(X64RaSlotList *)(masks+group_cap);
+      segs=(X64RaSlotSeg *)(lists+n);
+      unsigned count=0,ng=0;
+      for(unsigned i=0;i<n;i++){
+        unsigned at=count,block=ng;
+        for(unsigned k=p->bank.obj[q[i].id].first;k;k=p->bank.seg[k].next){
+          const X64RaSeg *sg=p->bank.seg+k;
+          if((count-at)%X64RA_SLOT_BLOCK==0)masks[ng++]=0;
+          masks[ng-1u]|=x64ra_seg_bits(sg->start,sg->end,sh);
+          segs[count++]=(X64RaSlotSeg){sg->start,sg->end};
+        }
+        lists[i]=(X64RaSlotList){at,count-at,block};
+      }
+    }
+  }
   unsigned nnode=0;
   for(unsigned i=0;i<n;i++){
     unsigned id=q[i].id,lo=q[i].lo,hi=q[i].hi;
@@ -1257,7 +1321,10 @@ static int x64ra_assign_slots(X64Ra *p,unsigned *slots) {
         if(idx>=used||slot_hi[idx]<=lo||!(slot_occ[idx]&sp))continue;
         for(unsigned nd=slot_head[idx];nd;nd=nodes[nd].next){
           if(nodes[nd].hi<=lo)continue;
-          if(x64ra_objs_overlap(&p->bank,id,nodes[nd].obj,sp,spans[nodes[nd].obj],&budget)){
+          unsigned other=nodes[nd].item,oid=q[other].id;
+          if(!(sp&spans[oid]))continue;
+          if(masks?x64ra_packed_overlap(segs,masks,sh,spans[oid],&lists[i],&lists[other],&budget):
+              x64ra_objs_overlap(&p->bank,id,oid,sp,spans[oid],&budget)){
             ok=0;break;
           }
         }
@@ -1269,9 +1336,17 @@ static int x64ra_assign_slots(X64Ra *p,unsigned *slots) {
       uint32_t *nhi=realloc(slot_hi,(size_t)nc*sizeof *nhi);
       uint64_t *nocc=realloc(slot_occ,(size_t)nc*sizeof *nocc);
       unsigned *nhd=realloc(slot_head,(size_t)nc*sizeof *nhd);
+      if(masks&&(!nhi||!nocc||!nhd)){
+        /* Release optional storage before retrying any failed mandatory
+         * growth; successful reallocs already own their new pointer. */
+        free(masks);masks=NULL;
+        if(!nhi)nhi=realloc(slot_hi,(size_t)nc*sizeof *nhi);
+        if(!nocc)nocc=realloc(slot_occ,(size_t)nc*sizeof *nocc);
+        if(!nhd)nhd=realloc(slot_head,(size_t)nc*sizeof *nhd);
+      }
       if(!nhi||!nocc||!nhd){
         free(nhi?nhi:slot_hi);free(nocc?nocc:slot_occ);free(nhd?nhd:slot_head);
-        free(nodes);free(q);free(spans);return 0;
+        free(masks);free(nodes);free(q);free(spans);return 0;
       }
       memset(nhi+cap,0,(size_t)(nc-cap)*sizeof *nhi);
       memset(nocc+cap,0,(size_t)(nc-cap)*sizeof *nocc);
@@ -1282,13 +1357,13 @@ static int x64ra_assign_slots(X64Ra *p,unsigned *slots) {
       unsigned idx=s+j;
       if(hi>slot_hi[idx])slot_hi[idx]=hi;
       slot_occ[idx]|=sp;
-      nodes[++nnode]=(X64RaSlotNode){id,hi,slot_head[idx]};
+      nodes[++nnode]=(X64RaSlotNode){i,hi,slot_head[idx]};
       slot_head[idx]=nnode;
     }
     if(s+w>used)used=s+w;
     o->slot=(int)s;
   }
-  free(slot_hi);free(slot_occ);free(slot_head);free(nodes);
+  free(masks);free(slot_hi);free(slot_occ);free(slot_head);free(nodes);
   *slots=used;free(q);free(spans);return 1;
 }
 static int x64ra_place_of(const X64Ra *p,unsigned id,X64RaPlace *out) {

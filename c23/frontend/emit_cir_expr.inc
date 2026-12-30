@@ -130,6 +130,35 @@ static void cfield_store_byte(CL *c,Type *byte,CV p,CV v,uint8_t mask,SrcLoc at)
   }
   cstore(c,byte,p,v,at);
 }
+static bool cfield_plain_storage(const Expr *);
+/* Only the byte(s) intersecting this field contribute to its value. Use
+   one unaligned scalar read for a one- or two-byte span. Do not widen a
+   read to a convenient power of two, touch a neighboring byte, or replace
+   the byte definitions of a local object that can be scalarized. */
+static bool cfield_span_read(CL *c,const Expr *e,CV base,CV *out){
+  if(!c->m->bitfield_span_loads||!c->f||c->f->ms_abi||!e->a||!e->field||
+     !e->type||e->type->kind!=TY_INT||!e->type->uns||
+     e->type->bits>64||e->type->bits!=e->type->size*8u)return false;
+  const Expr *owner=e->a;
+  if(owner->kind!=X_DEREF||!owner->a||owner->a->kind!=X_VAR||
+     !owner->type||owner->type->kind!=TY_STRUCT||!cfield_plain_storage(e))return false;
+  const Field *f=e->field;const Type *t=owner->type;
+  if(!f->type||f->type->is_volatile||f->type->is_atomic||f->type->address_space||
+     f->pending.pack||f->pending.packed||(fe_tag_attrs(t)&&fe_tag_attrs(t)->packed))return false;
+  unsigned width=f->bit_width,off=f->bit_offset;
+  if(!width||width>16||off+width>64)return false;
+  unsigned first=off/8u,shift=off&7u,n=(shift+width+7u)/8u;
+  if((n!=1&&n!=2)||(!first&&n==1)||f->offset>t->size||first+n>t->size-f->offset)return false;
+  Type *word=n==1?c->u8:fe_integer(16,true,2);
+  Type access=*word;access.align=1;
+  SrcLoc loc=e->loc;
+  CV addr=first?cptroff(c,base,cint(c,c->i64,first,loc),loc):base;
+  CV v=cload(c,&access,addr,loc);
+  if(shift)v=cbinary(c,X_SHR,word,v,cint(c,word,shift,loc),loc);
+  if(width<n*8u)v=cbinary(c,X_AND,word,v,cint(c,word,(UINT64_C(1)<<width)-1,loc),loc);
+  *out=ccast(c,word,v,e->type,loc);
+  return true;
+}
 static CV cfield_read(CL *c,const Expr *e,CV p){
   if(e->kind!=X_FIELD||!e->field->bit_width){
     unsigned tag=ctbaa_access(c,e);
@@ -137,6 +166,7 @@ static CV cfield_read(CL *c,const Expr *e,CV p){
     CirType t=cir_type(e->type);
     return ci(c,(CirInst){.op=CIR_LOAD,.type=t,.a=p,.imm=tag,.loc=e->loc});
   }
+  CV direct;if(cfield_span_read(c,e,p,&direct))return direct;
   unsigned width=e->field->bit_width,off=e->field->bit_offset;
   bool wide=width>64||off+width>64;
   Type *u=wide?fe_integer(128,true,6):c->u64;

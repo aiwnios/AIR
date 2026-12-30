@@ -116,89 +116,124 @@ static void air_local_imm(AirValue *v, uint64_t bits) {
 
 typedef struct { uint64_t zero, one; } AirLocalBits;
 
-static AirLocalBits air_local_bits_depth(const AirFunction *f, const AirValue *v,
-                                         int depth) {
-  AirLocalBits k={0,0};
-  if (air_is_float_type(v->type)) return k;
-  unsigned vw=air_int_width(v->type);
+/* Keep the record interface at the query boundary, not at every recursive
+ * edge. Return the known-zero word and write the known-one word. Below,
+ * az/ao denote the zero/one masks for operand a, and likewise for b/c. */
+static uint64_t air_local_bits_masks(const AirFunction *f, const AirValue *v,
+                                     int depth, uint64_t *known_one) {
+  uint64_t zero=0,one=0;
+  bool is32;
+again:
+  if (air_is_float_type(v->type)) goto done;
+  is32=v->type==AIR_I32||v->type==AIR_U32;
   if (v->op==AIR_IMM) {
-    uint64_t im=vw==32?(v->imm&UINT32_MAX):v->imm;
-    return (AirLocalBits){~im,im};
+    uint64_t im=is32?(v->imm&UINT32_MAX):v->imm;
+    zero=~im;one=im;goto done;
   }
-  if (air_is_boolean(v)) return (AirLocalBits){~UINT64_C(1),0};
+  if (air_is_boolean(v)) {zero=~UINT64_C(1);goto done;}
   if (v->op==AIR_ZEXT ||
       (v->op==AIR_LOAD && !(v->aux&~15))) {
     unsigned width=(unsigned)v->aux;
     if (width==1 || width==2 || width==4)
-      k.zero=UINT64_MAX<<(width*8);
-    return k;
+      zero=UINT64_MAX<<(width*8);
+    goto done;
   }
-  if (depth<=0 || (vw!=32 && vw!=64)) return k;
-  if (v->op==AIR_COPY) {
-    unsigned aw=air_int_width(f->v[v->a].type);
-    AirLocalBits ka=air_local_bits_depth(f,&f->v[v->a],depth-1);
-    if (vw==32) {
-      k.zero=ka.zero|(UINT64_MAX<<32);
-      k.one=ka.one&UINT32_MAX;
-    } else if (aw==64) {
-      k=ka;
-    } else if (aw==32 && f->v[v->a].type==AIR_U32) {
-      k.zero=ka.zero|(UINT64_MAX<<32);
-      k.one=ka.one&UINT32_MAX;
-    } else if (aw==32 && f->v[v->a].type==AIR_I32) {
-      k.zero=ka.zero&UINT32_MAX;
-      k.one=ka.one&UINT32_MAX;
-      if ((ka.zero>>31)&1u) k.zero|=UINT64_MAX<<32;
-      else if ((ka.one>>31)&1u) k.one|=UINT64_MAX<<32;
+  if (depth<=0 || (!is32 && v->type!=AIR_I64 && v->type!=AIR_U64)) goto done;
+  switch(v->op){
+  case AIR_COPY: {
+    AirType at=f->v[v->a].type;
+    if (!is32 && (at==AIR_I64 || at==AIR_U64)) {
+      /* Identity transfer. Charge the original depth step even for a
+       * self-copy; this query never assumes acyclicity to terminate. */
+      v=&f->v[v->a]; --depth; goto again;
     }
-    return k;
+    uint64_t ao,az=air_local_bits_masks(f,&f->v[v->a],depth-1,&ao);
+    if (is32 || at==AIR_U32) {
+      zero=az|(UINT64_MAX<<32);
+      one=ao&UINT32_MAX;
+    } else if (at==AIR_I32) {
+      zero=az&UINT32_MAX;
+      one=ao&UINT32_MAX;
+      if ((az>>31)&1u) zero|=UINT64_MAX<<32;
+      else if ((ao>>31)&1u) one|=UINT64_MAX<<32;
+    }
+    goto done;
   }
-  if (v->op==AIR_AND || v->op==AIR_OR || v->op==AIR_XOR) {
-    AirLocalBits ka=air_local_bits_depth(f,&f->v[v->a],depth-1);
-    AirLocalBits kb=air_local_bits_depth(f,&f->v[v->b],depth-1);
+  case AIR_AND: case AIR_OR: case AIR_XOR: {
+    uint64_t ao,az=air_local_bits_masks(f,&f->v[v->a],depth-1,&ao);
+    uint64_t mask=is32?UINT32_MAX:UINT64_MAX;
+    /* AND zero and OR all-ones absorb any second operand. For XOR,
+     * no known bits on the left means none can be learned on the right.
+     * Apply the usual zero-padding of 32-bit results in each case. */
+    if (v->op==AIR_AND && (az&mask)==mask) { zero=UINT64_MAX; break; }
+    if (v->op==AIR_OR && (ao&mask)==mask) { zero=~mask; one=mask; break; }
+    if (v->op==AIR_XOR && !((az|ao)&mask)) { zero=~mask; break; }
+    uint64_t bo,bz=air_local_bits_masks(f,&f->v[v->b],depth-1,&bo);
     if (v->op==AIR_AND) {
-      k.zero=ka.zero|kb.zero;
-      k.one=ka.one&kb.one;
+      zero=az|bz;
+      one=ao&bo;
     } else if (v->op==AIR_OR) {
-      k.zero=ka.zero&kb.zero;
-      k.one=ka.one|kb.one;
+      zero=az&bz;
+      one=ao|bo;
     } else {
-      k.zero=(ka.zero&kb.zero)|(ka.one&kb.one);
-      k.one=(ka.zero&kb.one)|(ka.one&kb.zero);
+      zero=(az&bz)|(ao&bo);
+      one=(az&bo)|(ao&bz);
     }
-    if (vw==32) { k.zero|=UINT64_MAX<<32; k.one&=UINT32_MAX; }
-  } else if ((v->op==AIR_SHR || v->op==AIR_SHL) && f->v[v->b].op==AIR_IMM) {
-    unsigned sh=(unsigned)(f->v[v->b].imm&(vw==32?31u:63u));
-    AirLocalBits ka=air_local_bits_depth(f,&f->v[v->a],depth-1);
-    if (vw==32) { ka.zero|=UINT64_MAX<<32; ka.one&=UINT32_MAX; }
+    if (is32) { zero|=UINT64_MAX<<32; one&=UINT32_MAX; }
+    break;
+  }
+  case AIR_SHR: case AIR_SHL: {
+    if(f->v[v->b].op!=AIR_IMM)break;
+    unsigned sh=(unsigned)(f->v[v->b].imm&(is32?31u:63u));
+    uint64_t ao,az=air_local_bits_masks(f,&f->v[v->a],depth-1,&ao);
+    if (is32) { az|=UINT64_MAX<<32; ao&=UINT32_MAX; }
     if (v->op==AIR_SHR) {
       uint64_t top=sh?(UINT64_MAX<<(64-sh)):0;
-      k.zero=top|(ka.zero>>sh);
-      k.one=ka.one>>sh;
+      zero=top|(az>>sh);
+      one=ao>>sh;
     } else {
       uint64_t low=sh?((UINT64_C(1)<<sh)-1):0;
-      k.zero=low|(ka.zero<<sh);
-      k.one=ka.one<<sh;
+      zero=low|(az<<sh);
+      one=ao<<sh;
     }
-    if (vw==32) { k.zero|=UINT64_MAX<<32; k.one&=UINT32_MAX; }
-  } else if (v->op==AIR_SELECT) {
-    AirLocalBits kb=air_local_bits_depth(f,&f->v[v->b],depth-1);
-    AirLocalBits kc=air_local_bits_depth(f,&f->v[v->c],depth-1);
-    k.zero=kb.zero&kc.zero;
-    k.one=kb.one&kc.one;
-    if (vw==32) { k.zero|=UINT64_MAX<<32; k.one&=UINT32_MAX; }
-  } else if (v->op==AIR_SEXT && (v->aux==1 || v->aux==2 || v->aux==4)) {
+    if (is32) { zero|=UINT64_MAX<<32; one&=UINT32_MAX; }
+    break;
+  }
+  case AIR_SELECT: {
+    uint64_t bo,bz=air_local_bits_masks(f,&f->v[v->b],depth-1,&bo);
+    uint64_t mask=is32?UINT32_MAX:UINT64_MAX;
+    /* A select keeps only facts shared by both arms. */
+    if (!((bz|bo)&mask)) { zero=~mask; break; }
+    uint64_t co,cz=air_local_bits_masks(f,&f->v[v->c],depth-1,&co);
+    zero=bz&cz;
+    one=bo&co;
+    if (is32) { zero|=UINT64_MAX<<32; one&=UINT32_MAX; }
+    break;
+  }
+  case AIR_SEXT: {
+    if(v->aux!=1&&v->aux!=2&&v->aux!=4)break;
     /* The upper bits repeat the sign bit: they are known zero when it is
      * known zero and known one when it is known one. */
-    AirLocalBits ka=air_local_bits_depth(f,&f->v[v->a],depth-1);
+    uint64_t ao,az=air_local_bits_masks(f,&f->v[v->a],depth-1,&ao);
     unsigned sign=(unsigned)v->aux*8u-1u;
     uint64_t low=sign==63?UINT64_MAX:((UINT64_C(1)<<(sign+1))-1);
-    k.zero=ka.zero&low;
-    k.one=ka.one&low;
-    if ((ka.zero>>sign)&1u) k.zero|=~low;
-    else if ((ka.one>>sign)&1u) k.one|=~low;
-    if (vw==32) { k.zero|=UINT64_MAX<<32; k.one&=UINT32_MAX; }
+    zero=az&low;
+    one=ao&low;
+    if ((az>>sign)&1u) zero|=~low;
+    else if ((ao>>sign)&1u) one|=~low;
+    if (is32) { zero|=UINT64_MAX<<32; one&=UINT32_MAX; }
   }
+  default: break;
+  }
+done:
+  *known_one=one;
+  return zero;
+}
+
+static AirLocalBits air_local_bits_depth(const AirFunction *f, const AirValue *v,
+                                         int depth) {
+  AirLocalBits k;
+  k.zero=air_local_bits_masks(f,v,depth,&k.one);
   return k;
 }
 
