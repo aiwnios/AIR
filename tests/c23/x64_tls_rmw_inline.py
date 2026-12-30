@@ -415,7 +415,7 @@ def main() -> int:
         (d / "tls_def.c").write_text(TLS_DEF_C)
         (d / "tls_drv.c").write_text(TLS_DRIVER_C)
 
-        for mode_flags in (["-O3"], ["-O3", "-fPIE"], ["-O3", "-fno-pie"]):
+        for mode_flags in (["-O3"], ["-O3", "-g"], ["-O3", "-fPIE"], ["-O3", "-fno-pie"], ["-O3", "-g", "-fno-pie"]):
             obj = d / "tls_mod.o"
             sp.run([aircc, *mode_flags, "-c", str(d / "tls_mod.c"), "-o", str(obj)], check=True)
             dis = sp.check_output(["objdump", "-dr", str(obj)], text=True)
