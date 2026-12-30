@@ -161,29 +161,29 @@ static int air_licm_collect(AirLicmExpr *e, unsigned id) {
   return 1;
 }
 
-static unsigned air_licm_clone_operand(const AirLicmExpr *e, unsigned base,
-                                       unsigned id) {
-  for (unsigned j = 0; j < e->count; j++)
-    if (e->ids[j] == id) return base + j;
-  abort(); /* The collector included every operand. */
-}
-
 /* Generic AIR treats loads as observable. Remove only the original copies
- * of proven-safe loads whose values the rewritten block no longer needs. */
-static void air_licm_remove_unused_inputs(AirFunction *f, unsigned body,
-                                         unsigned shift, const AirLicmExpr *e) {
-  unsigned char live[AIR_LICM_VALUES + AIR_LICM_NODES + 1] = {0};
-  const AirBlock *b = &f->block[body];
-  if (air_exit_has_value(b->exit))
-    live[b->result] = 1;
-  for (unsigned i = b->end; i > b->start;) {
-    AirValue *v = &f->v[--i];
-    if (!live[i]) {
+ * of proven-safe loads/divides in `body` whose values the rewritten block
+ * no longer needs. Operates directly on AirBlockStore (stable IDs, zero shifts). */
+static void air_licm_remove_unused_inputs_bs(AirBlockStore *bs, const AirFunction *f,
+                                             unsigned body, const AirLicmExpr *e) {
+  const AirBlockSlot *sb = &bs->blocks[body];
+  const uint32_t *ids = air_bslot_ids_const(sb);
+  unsigned char live_buf[AIR_LICM_VALUES + AIR_LICM_NODES + 64];
+  unsigned char *live = bs->nv <= sizeof live_buf
+                            ? (memset(live_buf, 0, bs->nv), live_buf)
+                            : (unsigned char *)calloc(bs->nv, 1);
+  if (!live) return;
+  if (air_exit_has_value(sb->exit) && sb->result < bs->nv)
+    live[sb->result] = 1;
+  for (uint32_t idx = sb->len; idx > 0;) {
+    uint32_t id = ids[--idx];
+    AirValue *v = &bs->v[id];
+    if (!live[id]) {
       if (!air_has_side_effect(v->op)) continue;
       if (v->op == AIR_LOAD || v->op == AIR_SDIV || v->op == AIR_UDIV ||
           v->op == AIR_SMOD || v->op == AIR_UMOD) {
         unsigned j = 0;
-        while (j < e->count && e->ids[j] + shift != i) j++;
+        while (j < e->count && e->ids[j] != id) j++;
         if (j < e->count) {
           v->op = AIR_NOP;
           continue;
@@ -192,98 +192,84 @@ static void air_licm_remove_unused_inputs(AirFunction *f, unsigned body,
     }
     if (v->op == AIR_CALL) {
       const AirCall *c = &f->calls[v->aux];
-      if (!c->is_short) live[v->a] = 1;
-      for (unsigned j = 0; j < c->nargs; j++) live[f->call_args[c->arg_start + j].val] = 1;
-      if (c->has_vargc_val) live[c->vargc_val] = 1;
+      if (!c->is_short && v->a < bs->nv) live[v->a] = 1;
+      for (unsigned j = 0; j < c->nargs; j++) {
+        unsigned av = f->call_args[c->arg_start + j].val;
+        if (av < bs->nv) live[av] = 1;
+      }
+      if (c->has_vargc_val && c->vargc_val < bs->nv) live[c->vargc_val] = 1;
     }
     int n = air_arity(v->op);
-    if (n >= 1) live[v->a] = 1;
-    if (n >= 2) live[v->b] = 1;
-    if (n == 3) live[v->c] = 1;
+    if (n >= 1 && v->a < bs->nv) live[v->a] = 1;
+    if (n >= 2 && v->b < bs->nv) live[v->b] = 1;
+    if (n == 3 && v->c < bs->nv) live[v->c] = 1;
   }
+  if (live != live_buf) free(live);
 }
 
-static int air_licm_rewrite(AirFunction *f, unsigned pre, unsigned body,
-                            const AirLicmExpr *e) {
-  unsigned cut = f->block[pre].end, added = e->count + 1;
-  unsigned root = e->ids[e->count - 1], slot = f->nvars;
-  AirValue clone[AIR_LICM_NODES + 1];
-  for (unsigned j = 0; j < e->count; j++) {
-    AirValue v = f->v[e->ids[j]];
-    int n = air_arity(v.op);
-    if (n >= 1) v.a = air_licm_clone_operand(e, cut, v.a);
-    if (n >= 2) v.b = air_licm_clone_operand(e, cut, v.b);
-    if (n == 3) v.c = air_licm_clone_operand(e, cut, v.c);
-    if(air_flow_sparse_dispatch(f)){
-      /* This instruction is newly speculated at the preheader; its old
-         body line does not describe that PC. Keep source origin at use. */
-      v.debug_location=0;v.line=f->block[pre].line;
-    }
-    clone[j] = v;
-  }
-  AirType type = f->v[root].type;
-  uint8_t vb = f->v[root].vec_bytes;
-  clone[e->count] = (AirValue){.op = AIR_VSET, .type = type, .vec_bytes = vb,
-                             .a = cut + e->count - 1, .imm = slot,
-                             .line = f->block[pre].line};
-  if (f->vcap < f->nv + added) {
-    unsigned cap = (f->nv + added) * 2;
-    AirValue *v = (AirValue *)realloc(f->v, cap * sizeof *v);
-    if (!v) return 0;
-    f->v = v;
-    f->vcap = cap;
-  }
+/* Hoist one invariant expression onto `pre` inside an AirBlockStore in
+ * O(e->count) with ZERO memmove() or call_args[]/block shifting. Existing
+ * stable IDs in `body` (and all other blocks) stay valid so multiple hoists
+ * compose in a single pass before one O(nv) commit. */
+static int air_licm_rewrite_bs(AirBlockStore *bs, AirFunction *f, unsigned pre,
+                               unsigned body, const AirLicmExpr *e) {
+  unsigned root = e->ids[e->count - 1];
+  unsigned slot = f->nvars;
+  if (slot >= AIR_MAX_VALUES) return 0;
   if (f->varcap <= slot) {
-    unsigned cap = (slot + 1) * 2;
+    unsigned cap = (slot + 1u) * 2u;
     AirVar *v = (AirVar *)realloc(f->vars, cap * sizeof *v);
     if (!v) return 0;
     f->vars = v;
     f->varcap = cap;
   }
-  memmove(f->v + cut + added, f->v + cut, (f->nv - cut) * sizeof *f->v);
-  f->nv += added;
-  for (unsigned i = cut + added; i < f->nv; i++) {
-    AirValue *v = &f->v[i];
-    int n = air_arity(v->op);
-    /* Every descriptor belongs to one call and its operands are block-local. */
-    if (v->op == AIR_CALL) {
-      AirCall *c = &f->calls[v->aux];
-      if (!c->is_short) v->a += added;
-      if(!e->graph){
-        for (unsigned j = 0; j < c->nargs; j++)
-          f->call_args[c->arg_start + j].val += added;
-        if (c->has_vargc_val) c->vargc_val += added;
-      }
+  uint32_t mapped[AIR_LICM_NODES];
+  int sparse = air_flow_sparse_dispatch(f);
+  int pre_line = bs->blocks[pre].line;
+  for (unsigned j = 0; j < e->count; j++) {
+    AirValue v = bs->v[e->ids[j]];
+    int n = air_arity(v.op);
+    if (n >= 1) {
+      unsigned k = 0;
+      while (k < j && e->ids[k] != v.a) k++;
+      v.a = mapped[k];
     }
-    if (n >= 1) v->a += added;
-    if (n >= 2) v->b += added;
-    if (n == 3) v->c += added;
+    if (n >= 2) {
+      unsigned k = 0;
+      while (k < j && e->ids[k] != v.b) k++;
+      v.b = mapped[k];
+    }
+    if (n == 3) {
+      unsigned k = 0;
+      while (k < j && e->ids[k] != v.c) k++;
+      v.c = mapped[k];
+    }
+    if (sparse) {
+      /* This instruction is newly speculated at the preheader; its old
+         body line does not describe that PC. Keep source origin at use. */
+      v.debug_location = 0;
+      v.line = pre_line;
+    }
+    mapped[j] = air_bstore_append(bs, pre, v);
+    if (mapped[j] == AIR_BSTORE_NONE) return 0;
   }
-  if(e->graph){
-    /* Descriptors and argument spans may be shared. Shift each ID once. */
-    for(unsigned j=0;j<f->ncall_args;j++)
-      if(f->call_args[j].val>=cut)f->call_args[j].val+=added;
-    for(unsigned j=0;j<f->ncalls;j++)
-      if(f->calls[j].has_vargc_val&&f->calls[j].vargc_val>=cut)f->calls[j].vargc_val+=added;
-  }
-  memcpy(f->v + cut, clone, added * sizeof *clone);
-  for (unsigned k = pre + 1; k < f->nb; k++) {
-    AirBlock *b = &f->block[k];
-    b->start += added;
-    b->end += added;
-    if (air_exit_has_value(b->exit)) b->result += added;
-  }
-  f->block[pre].end += added;
+  AirType type = bs->v[root].type;
+  uint8_t vb = bs->v[root].vec_bytes;
+  uint32_t vset_id = air_bstore_append(bs, pre, (AirValue){
+      .op = AIR_VSET, .type = type, .vec_bytes = vb,
+      .a = mapped[e->count - 1], .imm = slot, .line = pre_line});
+  if (vset_id == AIR_BSTORE_NONE) return 0;
   f->nvars++;
   f->vars[slot] = (AirVar){.type = type, .uses = 2, .vec_bytes = vb};
   for (unsigned j = 0; j < e->count; j++)
-    if (clone[j].op == AIR_VGET) f->vars[clone[j].imm].uses++;
-  unsigned shift = body > pre ? added : 0;
-  AirValue *old = &f->v[root + shift];
-  *old = (AirValue){.op = AIR_VGET, .type = type, .vec_bytes = vb, .imm = slot, .line = old->line, .debug_location=old->debug_location};
+    if (bs->v[mapped[j]].op == AIR_VGET) f->vars[bs->v[mapped[j]].imm].uses++;
+  AirValue *old = &bs->v[root];
+  *old = (AirValue){.op = AIR_VGET, .type = type, .vec_bytes = vb,
+                    .imm = slot, .line = old->line,
+                    .debug_location = old->debug_location};
   /* Wide candidates are pure. Only the small path can leave dead
    * potentially trapping inputs which require the special cleanup. */
-  if(!e->graph)air_licm_remove_unused_inputs(f, body, shift, e);
+  if (!e->graph) air_licm_remove_unused_inputs_bs(bs, f, body, e);
   return 1;
 }
 
@@ -329,6 +315,9 @@ static inline int air_licm_wide(AirFunction *f, AirAllocation *a, unsigned level
   AirFlow g = {0};
   int changed = 0;
   AirValueId *writer = NULL;
+  uint8_t *hoisted = NULL;
+  AirBlockStore bs;
+  int bs_init = 0;
   int indirect=0;
   if(air_flow_sparse_dispatch(f))
     for(unsigned b=0;b<f->nb;b++)indirect|=f->block[b].exit==AIR_JMPI;
@@ -336,21 +325,25 @@ static inline int air_licm_wide(AirFunction *f, AirAllocation *a, unsigned level
       !(air_flow_sparse_dispatch(f)?air_flow_dispatch_cfg(f,&g,indirect,0):air_flow_prepare(f,&g)))
     goto done;
   writer = calloc(1, f->nvars * sizeof *writer + (scales_only ? f->nv : 0));
-  if (!writer)
+  hoisted = calloc(f->nv ? f->nv : 1u, 1);
+  if (!writer || !hoisted)
     goto done;
   air_flow_writers(f, &g, writer);
   unsigned char *address = (unsigned char *)(writer + f->nvars);
   if (scales_only)
     air_licm_address_uses(f, a, address);
-  for (unsigned k = 0; k < f->nb; k++) {
+  unsigned orig_nv = f->nv, orig_nvars = f->nvars;
+  unsigned max_hoists = scales_only ? 4u : 16u;
+  unsigned nhoisted = 0;
+  for (unsigned k = 0; k < f->nb && nhoisted < max_hoists; k++) {
     if (!g.cyclic[k])
       continue;
     AirBlockId pre = g.pre[g.component[k]];
     if (pre>=f->nb) continue; /* never emit a computation in an abstract fan-out hub */
     const AirBlock *b = f->block + k;
-    for (unsigned i = b->end; i > b->start;) {
+    for (unsigned i = b->end; i > b->start && nhoisted < max_hoists;) {
       const AirValue *v = f->v + --i;
-      if (!a->last[i] || air_licm_cost(f, v, level) <= 0 ||
+      if (hoisted[i] || !a->last[i] || air_licm_cost(f, v, level) <= 0 ||
           (b->exit == AIR_JNZ && i == b->result) ||
           (scales_only && (!address[i] || !air_licm_scaled_var(f, v))))
         continue;
@@ -362,18 +355,43 @@ static inline int air_licm_wide(AirFunction *f, AirAllocation *a, unsigned level
                        .level = level,
                        .budget = 3 * AIR_LICM_NODES};
       if (air_licm_collect(&e, i) && e.reads && e.cost >= 2) {
-        changed = air_licm_rewrite(f, pre, k, &e);
-        goto done;
+        int conflict = 0;
+        for (unsigned j = 0; j < e.count; j++) {
+          unsigned eid = e.ids[j];
+          if (eid >= orig_nv || (bs_init && bs.v[eid].op == AIR_NOP) ||
+              (hoisted[eid] & 2u)) {
+            conflict = 1;
+            break;
+          }
+        }
+        if (conflict) continue;
+        if (!bs_init) {
+          if (!air_bstore_from_fn(&bs, f)) goto done;
+          bs_init = 1;
+        }
+        if (bs.nv > AIR_MAX_VALUES - (e.count + 1u) || f->nvars >= AIR_MAX_VALUES)
+          break;
+        if (!air_licm_rewrite_bs(&bs, f, pre, k, &e)) break;
+        for (unsigned j = 0; j < e.count; j++) hoisted[e.ids[j]] |= 1u;
+        hoisted[e.ids[e.count - 1]] |= 2u;
+        nhoisted++;
       }
     }
   }
+  if (bs_init && nhoisted) {
+    if (air_bstore_commit_to_fn(&bs, f)) changed = 1;
+    else f->nvars = orig_nvars;
+  }
 done:
+  if (bs_init) air_bstore_free(&bs);
+  free(hoisted);
   free(writer);
   air_flow_free(&g);
   return changed;
 }
 
-/* Run after folding/threading and liveness. One bounded rewrite per scan.
+/* Run after folding/threading and liveness. Multi-hoist single scan via
+ * AirBlockStore (zero per-hoist O(nv) memmove or call_args shifting).
  * No new edges, arbitrary loads, FP environment effects or physical pins. */
 static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAllocation *a,
                                                      unsigned level, int frame_slots, int scales_only) {
@@ -410,12 +428,19 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
   unsigned ns = frame_slots ? air_licm_slots(f, a, slots, level) : 0;
   uint64_t headers = cfg.headers;
   unsigned char address[AIR_LICM_VALUES];
+  unsigned char hoisted[AIR_LICM_VALUES] = {0};
   if(scales_only){
     memset(address,0,f->nv);
     air_licm_address_uses(f,a,address);
   }
+  AirBlockStore bs;
+  int bs_init = 0;
+  unsigned orig_nv = f->nv, orig_nvars = f->nvars;
+  unsigned max_hoists = scales_only ? 4u : 8u;
+  unsigned nhoisted = 0;
+  int ret_code = 0;
   unsigned attempts = level >= 2 ? 64 : 32;
-  while (headers && attempts) {
+  while (headers && attempts && nhoisted < max_hoists) {
     unsigned h = air_cfg_take(&headers), pre = cfg.entry_pred[h];
     if (pre == AIR_CFG_NO_BLOCK) continue;
     /* A conditional entry also works: speculated operations cannot trap
@@ -430,7 +455,7 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
       for (unsigned i = f->block[k].start; i < f->block[k].end; i++) {
         const AirValue *v = &f->v[i];
         if (!a->last[i]) continue;
-        if (v->op == AIR_VSET) stable_var[v->imm] |= inside ? 2 : 1;
+        if (v->op == AIR_VSET && v->imm < orig_nvars) stable_var[v->imm] |= inside ? 2 : 1;
         /* Calls never access compiler-owned virtual slots. They may change
          * memory, so a call inside this loop disables frame-load speculation. */
         if (inside && v->op == AIR_CALL) {
@@ -470,13 +495,13 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
         }
       }
     }
-    for (unsigned i = 0; i < f->nvars; i++) stable_var[i] = stable_var[i] == 1;
-    while (loop && attempts) {
+    for (unsigned i = 0; i < orig_nvars; i++) stable_var[i] = stable_var[i] == 1;
+    while (loop && attempts && nhoisted < max_hoists) {
       unsigned body = air_cfg_take(&loop);
       const AirBlock *b = &f->block[body];
-      for (unsigned i = b->end; i > b->start && attempts;) {
+      for (unsigned i = b->end; i > b->start && attempts && nhoisted < max_hoists;) {
         --i;
-        if (!a->last[i] || air_licm_cost(f, &f->v[i], level) <= 0 ||
+        if (hoisted[i] || !a->last[i] || air_licm_cost(f, &f->v[i], level) <= 0 ||
             (b->exit == AIR_JNZ && i == b->result)) continue;
         /* In a private C call-bearing loop consider only scaled indices:
          * otherwise the outer loops consume the bounded attempt budget on
@@ -488,13 +513,41 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
                         .start = b->start, .level = level, .budget = 3 * AIR_LICM_NODES};
         if (air_licm_collect(&e, i) && e.reads &&
             (e.cost >= 2 || (level >= 2 && e.frame_reads))) {
-          if (!air_licm_rewrite(f, pre, body, &e)) return 0;
-          return read_only_calls && e.frame_reads ? 2 : 1;
+          int conflict = 0;
+          for (unsigned j = 0; j < e.count; j++) {
+            unsigned eid = e.ids[j];
+            if (eid >= orig_nv || (bs_init && bs.v[eid].op == AIR_NOP) ||
+                (hoisted[eid] & 2u)) {
+              conflict = 1;
+              break;
+            }
+          }
+          if (conflict) continue;
+          if (!bs_init) {
+            if (!air_bstore_from_fn(&bs, f)) { f->nvars = orig_nvars; return 0; }
+            bs_init = 1;
+          }
+          if (!air_licm_rewrite_bs(&bs, f, pre, body, &e)) goto commit;
+          for (unsigned j = 0; j < e.count; j++) hoisted[e.ids[j]] |= 1u;
+          hoisted[e.ids[e.count - 1]] |= 2u;
+          nhoisted++;
+          if (read_only_calls && e.frame_reads) ret_code = 2;
+          else if (!ret_code) ret_code = 1;
         }
       }
     }
   }
-  return 0;
+commit:
+  if (bs_init) {
+    if (nhoisted) {
+      if (!air_bstore_commit_to_fn(&bs, f)) {
+        f->nvars = orig_nvars;
+        ret_code = 0;
+      }
+    }
+    air_bstore_free(&bs);
+  }
+  return ret_code;
 }
 
 /* Preserve callers' independent memory-speculation and cost policies. */
