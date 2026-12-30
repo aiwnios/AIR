@@ -3306,13 +3306,16 @@ static int schedule_window_apter64(const AirFunction *f,
       /* Transitive collapse is only sound when this store cannot be proven
        * disjoint from ANY prior or future access:
        *  - !cert && !ma.is_frame
-       *  - no AirAaFacts, or (!aa->frame_no_escape && !ma.acc.frame.known &&
-       *    !ma.acc.root && !ma.acc.type_tag && !ma.tbaa_tag).
-       * When aa->frame_no_escape is 1, even an opaque non-frame store is
-       * disjoint from private-frame entries and must not evict them. */
+       *  - no AirAaFacts, or (!aa->frame_no_escape && !aa->obj_frame_private &&
+       *    !ma.acc.frame.known && !ma.acc.root && !ma.acc.type_tag && !ma.tbaa_tag).
+       * When aa->frame_no_escape or aa->obj_frame_private is set, an opaque
+       * non-frame store is disjoint from private-frame entries and must not
+       * evict them (otherwise a later store to that same private slot loses
+       * its WAR/WAW edge). */
       if (!cert && !ma.is_frame &&
-          (!aa || (!aa->frame_no_escape && !ma.acc.frame.known &&
-                   !ma.acc.root && !ma.acc.type_tag && !ma.tbaa_tag))) {
+          (!aa || (!aa->frame_no_escape && !aa->obj_frame_private &&
+                   !ma.acc.frame.known && !ma.acc.root &&
+                   !ma.acc.type_tag && !ma.tbaa_tag))) {
         nloads = 0;
         nstores = 0;
         stores[nstores++] = ma;
@@ -3919,8 +3922,9 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       /* Transitive collapse is only sound when this store cannot be proven
        * disjoint from ANY prior or future access (see Apter-64 comment). */
       if (!cert && !ma.is_frame &&
-          (!aa || (!aa->frame_no_escape && !ma.acc.frame.known &&
-                   !ma.acc.root && !ma.acc.type_tag && !ma.tbaa_tag))) {
+          (!aa || (!aa->frame_no_escape && !aa->obj_frame_private &&
+                   !ma.acc.frame.known && !ma.acc.root &&
+                   !ma.acc.type_tag && !ma.tbaa_tag))) {
         nloads = 0;
         nstores = 0;
         stores[nstores++] = ma;

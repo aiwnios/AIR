@@ -682,8 +682,9 @@ static inline const AirLoopInfo *air_ps_loops(AirPassState *ps) {
 static inline const AirAaFacts *air_ps_aa(AirPassState *ps) {
   if (!ps || !ps->f) return NULL;
   if ((ps->valid & AIR_CACHE_AA) &&
-      (!ps->aa.value_root || ps->aa.nvalues == ps->f->nv) &&
-      (!ps->aa.var_frame_known || ps->aa.nvars == ps->f->nvars)) {
+      ps->aa.nvalues == ps->f->nv &&
+      ps->aa.nvars == ps->f->nvars &&
+      (!ps->aa.obj_frame_private || ps->aa.nobj_facts == ps->f->nobj_facts)) {
     ps->hits++;
     ps->hit_by[AIR_CACHE_IDX_AA]++;
     return &ps->aa;

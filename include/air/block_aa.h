@@ -228,26 +228,182 @@ static inline uint8_t aa_frame_no_escape(const AirFunction *f, const AirAaFacts 
   return escaped ? 0u : 1u;
 }
 
+/* Verify per-object AIR_OBJ_FRAME | AIR_OBJ_NON_ESCAPED facts at the AIR
+ * level: an object is only safe to mark frame_private when every AIR value
+ * derived from its AIR_FRAME_ADDR stays within frame.known == 1 accesses
+ * (never escapes into an untracked AirVar, call, store value, select, or
+ * non-constant offset). */
+static inline uint32_t aa_obj_match(const AirFunction *f, uint8_t *ok, int64_t off) {
+  uint32_t found = 0;
+  for (unsigned k = 0; k < f->nobj_facts; k++) {
+    if (!ok[k]) continue;
+    const AirObjFact *of = &f->obj_facts[k];
+    if (off >= (int64_t)of->offset && off < (int64_t)of->offset + (int64_t)of->size) {
+      if (found) {
+        if (found != UINT32_MAX) ok[found - 1u] = 0;
+        ok[k] = 0;
+        found = UINT32_MAX;
+      } else {
+        found = k + 1u;
+      }
+    }
+  }
+  return found;
+}
+
+static inline uint32_t aa_obj_merge(uint32_t a, uint32_t b) {
+  if (!a) return b;
+  if (!b) return a;
+  return a == b ? a : UINT32_MAX;
+}
+
+static inline void aa_obj_poison(uint8_t *ok, unsigned nobj, uint32_t t) {
+  if (!t) return;
+  if (t == UINT32_MAX) memset(ok, 0, nobj);
+  else if (t - 1u < nobj) ok[t - 1u] = 0;
+}
+
+static inline void aa_verify_frame_obj_facts(const AirFunction *f, AirAaFacts *out) {
+  if (!f || !out || out->frame_no_escape || !f->nv || !f->v ||
+      !f->obj_facts || !f->nobj_facts || f->has_setjmp || f->nasms ||
+      f->npins || f->bc_fail_fn || f->is_vararg)
+    return;
+  unsigned ncand = 0;
+  for (unsigned k = 0; k < f->nobj_facts; k++) {
+    const AirObjFact *of = &f->obj_facts[k];
+    if (of->kind == AIR_OBJ_FRAME && (of->flags & AIR_OBJ_NON_ESCAPED) &&
+        of->size > 0 && of->offset < 0 &&
+        (int64_t)of->offset + (int64_t)of->size <= 0)
+      ncand++;
+  }
+  if (!ncand) return;
+  uint8_t *ok = aa_array(f->nobj_facts, 1);
+  uint32_t *tag = aa_array(f->nv, sizeof *tag);
+  if (!ok || !tag) { free(ok); free(tag); return; }
+  for (unsigned k = 0; k < f->nobj_facts; k++) {
+    const AirObjFact *of = &f->obj_facts[k];
+    if (of->kind == AIR_OBJ_FRAME && (of->flags & AIR_OBJ_NON_ESCAPED) &&
+        of->size > 0 && of->offset < 0 &&
+        (int64_t)of->offset + (int64_t)of->size <= 0)
+      ok[k] = 1;
+  }
+  int vec_aa = (f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA) != 0;
+  for (unsigned i = 0; i < f->nv; i++) {
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_NOP || v->op == AIR_PREFETCH) continue;
+    if (v->op == AIR_FRAME_ADDR) {
+      tag[i] = aa_obj_match(f, ok, (int64_t)v->imm);
+      continue;
+    }
+    if (v->op == AIR_VGET) {
+      if (out->var_frame_known && v->imm < out->nvars && out->var_frame_known[v->imm])
+        tag[i] = aa_obj_match(f, ok, out->var_frame_off[v->imm]);
+      continue;
+    }
+    if (v->op == AIR_VSET && out->var_frame_known && v->imm < out->nvars &&
+        out->var_frame_known[v->imm])
+      continue;
+    if (v->op == AIR_COPY) {
+      if (v->a < f->nv) tag[i] = tag[v->a];
+      continue;
+    }
+    if (v->op == AIR_ADD || v->op == AIR_SUB) {
+      uint32_t ta = v->a < f->nv ? tag[v->a] : 0u;
+      uint32_t tb = v->b < f->nv ? tag[v->b] : 0u;
+      tag[i] = aa_obj_merge(ta, tb);
+      continue;
+    }
+    if (v->op == AIR_LOAD) {
+      if (v->a < f->nv && tag[v->a] && !air_aa_frame_offset_ex(out, f, v->a, NULL))
+        aa_obj_poison(ok, f->nobj_facts, tag[v->a]);
+      continue;
+    }
+    if (v->op == AIR_STORE) {
+      if (v->b < f->nv && tag[v->b]) aa_obj_poison(ok, f->nobj_facts, tag[v->b]);
+      if (v->a < f->nv && tag[v->a] && !air_aa_frame_offset_ex(out, f, v->a, NULL))
+        aa_obj_poison(ok, f->nobj_facts, tag[v->a]);
+      continue;
+    }
+    {
+      unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
+      int hw = 0;
+      if (air_aa_wide_op_raw(f, v, raddr, rw, &nr, &wa, &ww, &hw)) {
+        if (v->op == AIR_V128_STORE && v->b < f->nv && tag[v->b])
+          aa_obj_poison(ok, f->nobj_facts, tag[v->b]);
+        if (v->op == AIR_V128_BIN_RR) {
+          if (v->b < f->nv && tag[v->b]) aa_obj_poison(ok, f->nobj_facts, tag[v->b]);
+          if (v->c < f->nv && tag[v->c]) aa_obj_poison(ok, f->nobj_facts, tag[v->c]);
+        }
+        if (hw && wa < f->nv && tag[wa] &&
+            (!vec_aa || !air_aa_frame_offset_ex(out, f, wa, NULL)))
+          aa_obj_poison(ok, f->nobj_facts, tag[wa]);
+        for (unsigned r = 0; r < nr; r++) {
+          if (raddr[r] < f->nv && tag[raddr[r]] &&
+              (!vec_aa || !air_aa_frame_offset_ex(out, f, raddr[r], NULL)))
+            aa_obj_poison(ok, f->nobj_facts, tag[raddr[r]]);
+        }
+        if (hw && v->op != AIR_V128_STORE && wa < f->nv && tag[wa])
+          tag[i] = tag[wa];
+        continue;
+      }
+    }
+    if (v->op == AIR_CALL) {
+      const AirCall *c = aa_call_record(f, v);
+      if (!c) { memset(ok, 0, f->nobj_facts); break; }
+      if (!c->is_short && v->a < f->nv && tag[v->a])
+        aa_obj_poison(ok, f->nobj_facts, tag[v->a]);
+      if (c->has_vargc_val && c->vargc_val < f->nv && tag[c->vargc_val])
+        aa_obj_poison(ok, f->nobj_facts, tag[c->vargc_val]);
+      for (unsigned j = 0; j < c->nargs; j++) {
+        unsigned av = f->call_args[c->arg_start + j].val;
+        if (av < f->nv && tag[av]) aa_obj_poison(ok, f->nobj_facts, tag[av]);
+      }
+      continue;
+    }
+    int ar = air_arity(v->op);
+    if (ar >= 1 && v->a < f->nv && tag[v->a]) aa_obj_poison(ok, f->nobj_facts, tag[v->a]);
+    if (ar >= 2 && v->b < f->nv && tag[v->b]) aa_obj_poison(ok, f->nobj_facts, tag[v->b]);
+    if (ar == 3 && v->c < f->nv && tag[v->c]) aa_obj_poison(ok, f->nobj_facts, tag[v->c]);
+  }
+  for (unsigned k = 0; k < f->nb; k++) {
+    if (air_exit_has_value(f->block[k].exit) && f->block[k].result < f->nv &&
+        tag[f->block[k].result])
+      aa_obj_poison(ok, f->nobj_facts, tag[f->block[k].result]);
+  }
+  free(tag);
+  int any = 0;
+  for (unsigned k = 0; k < f->nobj_facts; k++)
+    if (ok[k]) { any = 1; break; }
+  if (!any) { free(ok); return; }
+  out->nobj_facts = f->nobj_facts;
+  out->obj_frame_private = ok;
+}
+
 static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
   if (!out) return 0;
   *out = (AirAaFacts){0};
   if (!f || !f->nv) return 1;
+  out->nvalues = f->nv;
+  out->nvars = f->nvars;
   aa_build_var_frame_bases(f, out);
   out->frame_no_escape =
       (f->cir_frame_private && !f->has_setjmp && !f->nasms && !f->npins &&
        !f->bc_fail_fn)
           ? 1u
           : aa_frame_no_escape(f, out);
+  aa_verify_frame_obj_facts(f, out);
   if (!f->argc || (!f->param_restrict && !f->obj_facts)) return 1;
   unsigned nv = f->nv, nr = f->argc;
   int has_restrict = 0;
   for (unsigned r = 0; r < nr; r++)
     if (air_aa_param_noalias(f, r)) { has_restrict = 1; break; }
   if (!has_restrict) return 1;
-  AirAaFacts fa = {nv, nr, out->nvars, NULL, NULL, NULL, NULL,
-                   out->var_frame_known, out->var_frame_off, out->frame_no_escape};
+  AirAaFacts fa = {nv, nr, out->nvars, out->nobj_facts, NULL, NULL, NULL, NULL,
+                   out->var_frame_known, out->var_frame_off,
+                   out->obj_frame_private, out->frame_no_escape};
   out->var_frame_known = NULL;
   out->var_frame_off = NULL;
+  out->obj_frame_private = NULL;
   fa.value_root = aa_array(nv, sizeof *fa.value_root);
   fa.value_offset = aa_array(nv, sizeof *fa.value_offset);
   fa.value_exact = aa_array(nv, 1);

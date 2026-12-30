@@ -188,7 +188,7 @@ typedef struct {
   uint8_t *inline_local;
   bool inner_mem2reg,rotate_idioms,lowbits_operands,lowbits_guard_loops;
   unsigned lowbits_edges;
-  bool rematerialize_frame;
+  bool rematerialize_frame, has_frame_address;
   bool llvm_module; /* LLVM owns symbol addresses, not native ELF GOT cells. */
   const CirInst **llvm_calls; unsigned llvm_call_cap;
   bool wasm_table; /* function address taken or indirect call lowered */
@@ -1404,7 +1404,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
     unsigned addr=frame(s,i->imm,i->hi);
     if(s->values[i->id].fixed_frame||(i->imm==16&&(i->subop&CIR_LOCAL_PLAIN_RECORD)))
       s->values[i->id].fixed_frame_offset=-s->f.frame_size;
-    if(s->src->has_escape_facts&&
+    if(s->src->has_escape_facts&&!s->has_frame_address&&
        (i->subop&(CIR_LOCAL_NO_ESCAPE|CIR_LOCAL_SCALAR))==(CIR_LOCAL_NO_ESCAPE|CIR_LOCAL_SCALAR)&&
        !(i->subop&CIR_LOCAL_ADDR_TAKEN)&&
        !s->src->has_alloca&&!s->src->gnu_setjmp&&!s->src->variadic&&
@@ -2006,7 +2006,7 @@ static void prepare(Fn *s) {
           i->op==CIR_VLA_ALLOC||i->op==CIR_ALLOCA||(i->op==CIR_LABEL_MARK&&k)))
         s->rematerialize_frame=false;
       /* Physical frame introspection exposes addresses not expressed in CIR. */
-      if(i->op==CIR_FRAME_ADDRESS){s->forward_local_stores=false;all_locals_no_escape=false;}
+      if(i->op==CIR_FRAME_ADDRESS){s->forward_local_stores=false;s->has_frame_address=true;all_locals_no_escape=false;}
       if(cir_returns_twice(i)||cir_opaque_memory_barrier(i)||i->op==CIR_FRAME_ADDRESS||
          i->op==CIR_RETURN_ADDRESS||i->op==CIR_ALLOCA||i->op==CIR_VLA_ALLOC||
          i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||

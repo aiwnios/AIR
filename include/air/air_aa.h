@@ -238,19 +238,6 @@ static inline int air_aa_param_noalias(const AirFunction *f, unsigned param_idx)
   return 0;
 }
 
-static inline int air_aa_frame_obj_private(const AirFunction *f, AirFrameRange access) {
-  if (!f || !f->obj_facts || !access.known || f->has_setjmp || f->nasms ||
-      f->npins || f->bc_fail_fn)
-    return 0;
-  for (unsigned i = 0; i < f->nobj_facts; i++) {
-    const AirObjFact *of = &f->obj_facts[i];
-    if (of->kind == AIR_OBJ_FRAME && (of->flags & AIR_OBJ_NON_ESCAPED) && of->size &&
-        air_aa_ranges_contains((AirFrameRange){(int64_t)of->offset, of->size, 1}, access))
-      return 1;
-  }
-  return 0;
-}
-
 /* ---------------------------------------------------------------------------
  * Pointer-root alias facts
  *
@@ -271,13 +258,14 @@ static inline int air_aa_frame_obj_private(const AirFunction *f, AirFrameRange a
  * ------------------------------------------------------------------------- */
 
 typedef struct {
-  unsigned nvalues, nroots, nvars;
+  unsigned nvalues, nroots, nvars, nobj_facts;
   uint32_t *value_root;  /* nvalues: 0 unknown, else root + 1 */
   int64_t *value_offset; /* nvalues: meaningful only when value_exact[id] */
   uint8_t *value_exact;  /* nvalues: the offset is a constant byte offset */
   uint8_t *root_clean;   /* nroots: restrict-qualified and never escaped */
   uint8_t *var_frame_known; /* nvars: 1 when slot has sole VSET of const frame off */
   int64_t *var_frame_off;   /* nvars: frame offset when var_frame_known[s] == 1 */
+  uint8_t *obj_frame_private; /* nobj_facts: 1 when AIR_OBJ_FRAME verified non-escaped in AIR */
   uint8_t frame_no_escape; /* 1 when no AIR_FRAME_ADDR escapes or uses var idx */
 } AirAaFacts;
 
@@ -289,7 +277,25 @@ static inline void air_aa_facts_dispose(AirAaFacts *facts) {
   free(facts->root_clean);
   free(facts->var_frame_known);
   free(facts->var_frame_off);
+  free(facts->obj_frame_private);
   *facts = (AirAaFacts){0};
+}
+
+static inline int air_aa_frame_obj_private(const AirAaFacts *fa,
+                                           const AirFunction *f,
+                                           AirFrameRange access) {
+  if (!fa || !fa->obj_frame_private || !f || !f->obj_facts ||
+      fa->nobj_facts != f->nobj_facts || !access.known || f->has_setjmp ||
+      f->nasms || f->npins || f->bc_fail_fn)
+    return 0;
+  for (unsigned i = 0; i < f->nobj_facts; i++) {
+    if (!fa->obj_frame_private[i]) continue;
+    const AirObjFact *of = &f->obj_facts[i];
+    if (of->kind == AIR_OBJ_FRAME && (of->flags & AIR_OBJ_NON_ESCAPED) && of->size &&
+        air_aa_ranges_contains((AirFrameRange){(int64_t)of->offset, of->size, 1}, access))
+      return 1;
+  }
+  return 0;
 }
 
 static inline unsigned air_aa_facts_root(const AirAaFacts *fa, unsigned id) {
@@ -403,7 +409,7 @@ static inline int air_aa_wide_addr_access(const AirAaFacts *fa,
   if (air_aa_frame_offset_ex(fa, f, addr, &off) &&
       off <= -(int64_t)width && off >= -(int64_t)f->frame_size) {
     a.frame = (AirFrameRange){off, width, 1};
-    if ((fa && fa->frame_no_escape) || air_aa_frame_obj_private(f, a.frame))
+    if ((fa && fa->frame_no_escape) || air_aa_frame_obj_private(fa, f, a.frame))
       a.frame_private = 1;
   }
   a.root = air_aa_facts_root(fa, addr);
@@ -614,7 +620,7 @@ static inline int air_aa_access(const AirAaFacts *fa, const AirFunction *f,
   int64_t frame_off;
   if (air_aa_frame_offset_ex(fa, f, v->a, &frame_off)) {
     a.frame = (AirFrameRange){frame_off, width, 1};
-    if ((fa && fa->frame_no_escape) || air_aa_frame_obj_private(f, a.frame))
+    if ((fa && fa->frame_no_escape) || air_aa_frame_obj_private(fa, f, a.frame))
       a.frame_private = 1;
   }
   a.root = air_aa_facts_root(fa, v->a);

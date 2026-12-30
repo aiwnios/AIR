@@ -79,13 +79,39 @@ int multi_var_nested_loop(int *restrict dst, const int *restrict src, int n) {
     return dst[n - 1];
 }
 
+/* Regression for scheduler transitive-collapse WAR preservation:
+ * esc escapes (-> frame_no_escape == 0), while separated stays frame_private
+ * via per-object AIR_OBJ_NON_ESCAPED. An opaque non-frame byte store between
+ * loading separated and resetting separated=0 must NOT evict the prior load
+ * of separated and let the scheduler hoist separated=0 above its load. */
+typedef struct { unsigned char kind; unsigned char flags; int payload; } MiniTok;
+
+__attribute__((noinline))
+int mixed_escape_war_barrier(MiniTok *d, int n) {
+    int esc = n;
+    sink_ptr(&esc);
+    unsigned char separated = 0;
+    int w = 1;
+    for (int j = 1; j < n; j++) {
+        if (d[j].kind == 8) { separated = 1; continue; }
+        d[j].flags = (unsigned char)((d[j].flags & 0xfe) | ((d[j].flags | separated) & 1));
+        separated = 0;
+        d[w++] = d[j];
+    }
+    return w + esc + (int)d[2].flags * 100 + (int)d[3].flags * 1000;
+}
+
 int main(void) {
     int src[4] = {11, 29, 3, 5};
     int dst[16] = {0};
+    MiniTok toks[5] = {
+        {1, 0, 10}, {1, 0, 20}, {1, 0, 30}, {8, 0, 40}, {1, 0, 50},
+    };
     int r1 = restrict_pure_loop(dst, src, 16);
     int r2 = mixed_escape_locals(dst, 16);
     int r3 = multi_var_nested_loop(dst, src, 16);
-    printf("%d %d %d %d %d\n", r1, r2, r3, dst[0], dst[15]);
+    int r4 = mixed_escape_war_barrier(toks, 5);
+    printf("%d %d %d %d %d %d\n", r1, r2, r3, r4, dst[0], dst[15]);
     return 0;
 }
 """

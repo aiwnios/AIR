@@ -452,6 +452,49 @@ static void test_cir_provenance_carry_through(void) {
   assert(ps.hits == h0 + 1 && ps.rebuilds == r0);
 
   air_pass_state_dispose(&ps);
+
+  /* Negative soundness regression: if an AIR_OBJ_FRAME | AIR_OBJ_NON_ESCAPED
+   * local's AIR_FRAME_ADDR flows into a non-entry AirVar (AIR_VSET in block 1,
+   * AIR_VGET in block 2), air_aa_facts_build MUST poison that object's
+   * obj_frame_private bit so direct frame.known==1 accesses are NEVER declared
+   * disjoint from untracked frame.known==0 accesses to the same local. */
+  AirValue nv[6] = {
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 1},
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8},
+    {.op = AIR_VSET, .type = AIR_U64, .a = 1, .imm = 0},
+    {.op = AIR_STORE, .type = AIR_I64, .a = 1, .b = 0, .aux = 4},
+    {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+    {.op = AIR_LOAD, .type = AIR_I64, .a = 4, .aux = 4},
+  };
+  AirBlock nb[3] = {
+    {.start = 0, .end = 1, .exit = AIR_JMP, .target = 1},
+    {.start = 1, .end = 4, .exit = AIR_JMP, .target = 2},
+    {.start = 4, .end = 6, .exit = AIR_RET, .result = 5},
+  };
+  AirVar nvars[1] = {{.type = AIR_U64, .uses = 2}};
+  AirObjFact nofacts[1] = {
+    {.offset = -8, .size = 4, .kind = AIR_OBJ_FRAME, .flags = AIR_OBJ_NON_ESCAPED},
+  };
+  AirFunction nf;
+  air_function_init(&nf);
+  nf.v = nv; nf.nv = 6; nf.vcap = 6;
+  nf.block = nb; nf.nb = 3; nf.bcap = 3;
+  nf.vars = nvars; nf.nvars = 1; nf.varcap = 1;
+  nf.frame_size = 8;
+  nf.obj_facts = nofacts; nf.nobj_facts = 1;
+
+  AirPassState nps;
+  air_pass_state_init(&nps, &nf);
+  const AirAaFacts *naa = air_ps_aa(&nps);
+  assert(naa != NULL);
+  assert(naa->frame_no_escape == 0);
+  AirAaAccess acc_dir, acc_vget;
+  assert(air_aa_access(naa, &nf, 3, &acc_dir));
+  assert(air_aa_access(naa, &nf, 5, &acc_vget));
+  assert(acc_dir.frame.known == 1 && acc_vget.frame.known == 0);
+  assert(acc_dir.frame_private == 0);
+  assert(!air_aa_access_disjoint(&acc_dir, &acc_vget));
+  air_pass_state_dispose(&nps);
 }
 
 int main(void) {
