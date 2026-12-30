@@ -922,11 +922,147 @@ static inline int x64ra_fill_free(X64RaBank *p){
   }
   free(q);return 1;
 }
+/* Group-open unopened callee-saved GPRs when multiple disjoint spilled or
+ * call-bridged objects (or a true spill in a function that already opens a
+ * callee-saved register) jointly amortize the save/restore cost. */
+static inline int x64ra_objs_disjoint_trial(const X64RaBank *p,unsigned a,unsigned b,
+                                            uint64_t *budget){
+  const X64RaObj *oa=p->obj+a,*ob=p->obj+b;
+  if(p->occ_ready&&!(oa->span&ob->span))return 1;
+  for(unsigned ka=oa->first;ka;ka=p->seg[ka].next){
+    unsigned as=p->seg[ka].start,ae=p->seg[ka].end;
+    for(unsigned kb=ob->first;kb;kb=p->seg[kb].next){
+      if(!*budget)return 0;
+      --(*budget);
+      if(as<p->seg[kb].end&&p->seg[kb].start<ae)return 0;
+    }
+  }
+  return 1;
+}
+static inline int x64ra_group_open(X64RaBank *p){
+  unsigned unopened=p->saved&~p->opened;
+  if(!unopened||!p->budget)return 1;
+  unsigned n=0;
+  for(unsigned id=1;id<=p->n;id++){
+    const X64RaObj *o=p->obj+id;
+    if(o->cls||!o->first||!o->benefit||!(o->mask&unopened))continue;
+    if(o->color<0||o->bridge)++n;
+  }
+  if(!n)return 1;
+  X64RaPriority *q=malloc((size_t)n*sizeof *q);
+  unsigned *picked=malloc((size_t)n*sizeof *picked);
+  if(!q||!picked){free(q);free(picked);return 0;}
+  unsigned m_cnt=0;
+  for(unsigned id=1;id<=p->n;id++){
+    const X64RaObj *o=p->obj+id;
+    if(o->cls||!o->first||!o->benefit||!(o->mask&unopened))continue;
+    if(o->color<0){
+      q[m_cnt++]=(X64RaPriority){o->benefit,id};
+    }else if(o->bridge){
+      uint64_t bc=x64ra_bridge_cost(p,o,(unsigned)o->color);
+      if(bc)q[m_cnt++]=(X64RaPriority){bc,id};
+    }
+  }
+  if(!m_cnt){free(q);free(picked);return 1;}
+  x64ra_sort_prio(q,m_cnt);
+  if(m_cnt>256u)m_cnt=256u;
+  uint64_t work=8192u;
+  unsigned *peers=malloc((size_t)(m_cnt+16u)*sizeof *peers);
+  if(!peers){free(picked);free(q);return 0;}
+  for(unsigned um=unopened;um&&p->budget&&work;um&=um-1u){
+    unsigned r=__builtin_ctz(um);
+    if(p->tree[0][r])continue;
+    uint64_t total_gain=0,trial_occ=0;
+    unsigned np=0,npeers=0;
+    int has_spill=0;
+    for(unsigned i=0;i<m_cnt&&work;i++){
+      unsigned id=q[i].id;
+      X64RaObj *o=p->obj+id;
+      if(o->color>=0&&!o->bridge)continue;
+      if(!(o->mask&(1u<<r)))continue;
+      int ok=1;
+      if(!p->occ_ready||(o->span&trial_occ)){
+        for(unsigned j=0;j<np;j++){
+          if(!x64ra_objs_disjoint_trial(p,id,picked[j],&work)){ok=0;break;}
+        }
+        for(unsigned j=0;ok&&j<npeers;j++){
+          if(!x64ra_objs_disjoint_trial(p,id,peers[j],&work)){ok=0;break;}
+        }
+      }
+      if(!ok)continue;
+      uint64_t hits[16]={0};
+      if(o->fixed||o->aff)x64ra_scores(p,id,hits);
+      uint64_t g;
+      unsigned peer_mark=npeers;
+      if(o->color<0){
+        g=o->benefit+hits[r];
+      }else{
+        unsigned old_c=(unsigned)o->color;
+        uint64_t bc=x64ra_bridge_cost(p,o,old_c);
+        uint64_t old_h=hits[old_c];
+        /* Refund affinity to unbridged peers at old_c that can move cleanly
+         * into r alongside this bridged object (e.g. post-merge phi web). */
+        uint64_t refund=0;
+        for(unsigned lk=o->aff;lk;lk=p->link[lk].next){
+          unsigned peer=p->link[lk].peer;
+          const X64RaObj *po=p->obj+peer;
+          if(po->cls||po->color!=(int)old_c||po->bridge||!(po->mask&(1u<<r)))continue;
+          int already=0;
+          for(unsigned j=0;j<npeers;j++)if(peers[j]==peer){already=1;break;}
+          if(already){refund+=p->link[lk].weight;continue;}
+          if(npeers>=m_cnt+16u)continue;
+          int pok=x64ra_objs_disjoint_trial(p,peer,id,&work);
+          for(unsigned j=0;pok&&j<np;j++)
+            if(!x64ra_objs_disjoint_trial(p,peer,picked[j],&work))pok=0;
+          for(unsigned j=0;pok&&j<npeers;j++)
+            if(!x64ra_objs_disjoint_trial(p,peer,peers[j],&work))pok=0;
+          if(!pok)continue;
+          uint64_t ph[16]={0};
+          if(po->fixed||po->aff)x64ra_scores(p,peer,ph);
+          /* Peer's external fixed/aff loss at old_c (excluding its edge to id)
+           * must be <= the edge weight we keep by moving peer with id. */
+          uint64_t ext_loss=ph[old_c]>p->link[lk].weight?ph[old_c]-p->link[lk].weight:0;
+          if(ext_loss<=ph[r]+p->link[lk].weight){
+            peers[npeers++]=peer;
+            refund+=p->link[lk].weight;
+            if(ext_loss>ph[r])old_h+=ext_loss-ph[r];
+          }
+        }
+        old_h=old_h>refund?old_h-refund:0;
+        if(bc+hits[r]<=old_h){npeers=peer_mark;continue;}
+        g=bc+hits[r]-old_h;
+      }
+      if(!g){npeers=peer_mark;continue;}
+      picked[np++]=id;
+      trial_occ|=o->span;
+      for(unsigned j=peer_mark;j<npeers;j++)trial_occ|=p->obj[peers[j]].span;
+      total_gain+=g;
+      if(o->color<0)has_spill=1;
+    }
+    uint64_t thresh=p->open_cost;
+    if(p->opened)thresh=has_spill?((p->open_cost*3u)>>3):(p->open_cost>>1);
+    if(np&&total_gain>thresh){
+      for(unsigned j=0;j<np;j++){
+        unsigned id=picked[j];X64RaObj *o=p->obj+id;
+        if(o->color>=0)x64ra_color(p,id,-1);
+        x64ra_color(p,id,(int)r);
+        o->bridge=0;
+      }
+      for(unsigned j=0;j<npeers;j++){
+        unsigned peer=peers[j];X64RaObj *po=p->obj+peer;
+        if(po->color>=0)x64ra_color(p,peer,-1);
+        x64ra_color(p,peer,(int)r);
+        po->bridge=0;
+      }
+    }
+  }
+  free(peers);free(picked);free(q);return 1;
+}
 static inline int x64ra_place_all(X64RaBank *p){
   uint64_t fine_buf[2u*16u*X64RA_FINE_MAX_WORDS];
   int owns_fine=(p->occ_fine==NULL);
   if(owns_fine){p->occ_fine=fine_buf;p->fine_words=0;}
-  int ok=x64ra_place_range(p,1,1)&&x64ra_refine(p)&&x64ra_transport_refine(p)&&x64ra_fill_free(p);
+  int ok=x64ra_place_range(p,1,1)&&x64ra_refine(p)&&x64ra_transport_refine(p)&&x64ra_group_open(p)&&x64ra_fill_free(p);
   if(owns_fine){p->occ_fine=NULL;p->fine_words=0;}
   return ok;
 }
