@@ -2141,7 +2141,7 @@ static int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
                                  int *weights) {
   uint8_t *depth = NULL;
   if (!f->block_counts) {
-    depth = x64_loop_depths(f);
+    depth = air_loop_depths_for_fn(f, 6u);
     if (!depth) return 0;
     unsigned k = 0;
     while (k < f->nb && !depth[k]) ++k;

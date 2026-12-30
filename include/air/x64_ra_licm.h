@@ -21,16 +21,10 @@
  *     immutable SSA values allocated and verified by x64ra. */
 #pragma once
 #include "block_cross_ssa.h"
+#include "block_loop_info.h"
 #include "x64_region_freq.h"
 #include "x64_phase.h"
 #include "block_aa.h"
-#include "sort.h"
-
-typedef struct {
-  unsigned enter, block;
-} X64LicmOrd;
-#define X64LICM_ORD_LESS(a, b) ((a).enter < (b).enter)
-AIR_DEFINE_SORT(x64licm_sort_ord, X64LicmOrd, X64LICM_ORD_LESS)
 
 static inline int x64licm_safe_div_imm(const AirFunction *f, const AirValue *v) {
   if (v->symbol_kind || v->aux) return 0;
@@ -264,14 +258,13 @@ static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
     return 1;
   for (unsigned j = 0; j < f->nasms; j++)
     if (!air_x64_elf_label(f->asms + j)) return 1;
-  unsigned nh = 0;
-  for (unsigned b = 0; b < f->nb; b++)
-    if (g->reachable[b] && rf->header[b] && rf->depth[b]) nh++;
-  if (!nh) return 1;
+  AirLoopInfo li = {0};
+  if (!air_loop_info_build(f, g, &li) || !li.nloops) {
+    air_loop_info_free(&li);
+    return 1;
+  }
 
   unsigned nv = f->nv, nb = f->nb, ne = g->off[g->n], max_id = x->max_id;
-  unsigned *headers = malloc((size_t)nh * sizeof *headers);
-  X64LicmOrd *members = malloc((size_t)nb * sizeof *members);
   uint32_t *in_loop = calloc(nb, sizeof *in_loop);
   uint32_t *exec_guar = calloc(nb, sizeof *exec_guar);
   uint32_t *cand_mark = calloc((size_t)nv + 1u, sizeof *cand_mark);
@@ -288,46 +281,29 @@ static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
   unsigned use_scans = 0;
   AirAaFacts fa = {0};
   int fa_ready = 0, fa_ok = 0;
-  if (!headers || !members || !in_loop || !exec_guar || !cand_mark || !keep_mark ||
+  if (!in_loop || !exec_guar || !cand_mark || !keep_mark ||
       !seen_root || !cands || !dag_cost || !cand_is_load || !use_flags)
     goto cleanup;
 
-  /* Collect loop headers innermost-to-outermost (descending depth). */
-  unsigned hi = 0;
-  for (unsigned d = 7; d--;)
-    for (unsigned b = 0; b < nb; b++)
-      if (g->reachable[b] && rf->header[b] && rf->depth[b] == d && d > 0)
-        headers[hi++] = b;
-  nh = hi;
-
-  unsigned loop_budget = 64u * (ne + nb + 16u);
   unsigned epoch = 0;
   enum { MAX_LOOP_WRITES = 64 };
   unsigned writes[MAX_LOOP_WRITES];
 
-  for (unsigned hidx = 0; hidx < nh && loop_budget; hidx++) {
-    unsigned h = headers[hidx];
-    unsigned count = 0;
-    AirBlockId pre = AIR_FLOW_NONE;
-    if (!air_flow_loop(g, h, &loop_budget, &count, &pre)) continue;
-    if (pre >= nb || pre == h || !g->reachable[pre] ||
-        f->block[pre].exit == AIR_JMPI || !air_flow_dominates(g, pre, h))
+  /* AirLoopInfo.loops[] is ordered outermost-to-innermost; reverse traversal
+   * visits natural loops innermost-to-outermost for multi-level hoisting. */
+  for (uint32_t lidx = li.nloops; lidx-- > 0;) {
+    const AirLoop *lp = &li.loops[lidx];
+    unsigned h = lp->header;
+    AirBlockId pre = lp->preheader;
+    unsigned pre_edge = lp->pre_edge;
+    unsigned count = lp->block_cnt;
+    if (lp->irreducible || pre >= nb || pre == h || !g->reachable[pre] ||
+        pre_edge >= ne || count > 512u || !air_flow_dominates(g, pre, h))
       continue;
-    if (count > 512u) continue;
-    /* Find the unique edge pre -> h. Duplicate switch cases to h are skipped. */
-    unsigned pre_edge = AIR_FLOW_NONE, n_pre_edges = 0;
-    for (unsigned e = g->off[pre]; e < g->off[pre + 1]; e++)
-      if (g->to[e] == h) { pre_edge = e; n_pre_edges++; }
-    if (n_pre_edges != 1u || pre_edge >= ne) continue;
-    /* Avoid splitting a block that already has a source branch hint if it's
-       not already handled; split_map preserves source hints cleanly. */
+    const AirBlockId *lblocks = li.blocks + lp->block_off;
     ++epoch;
-    for (unsigned j = 0; j < count; j++) {
-      unsigned b = g->queue[j];
-      in_loop[b] = epoch;
-      members[j] = (X64LicmOrd){g->enter[b], b};
-    }
-    x64licm_sort_ord(members, count);
+    for (unsigned j = 0; j < count; j++)
+      in_loop[lblocks[j]] = epoch;
 
     /* Entry from pre_edge (either end of unconditional pre, or dedicated split
        preheader block on pre_edge) ALWAYS reaches h unconditionally! */
@@ -360,7 +336,7 @@ static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
       }
     }
     for (unsigned j = 0; j < count; j++) {
-      unsigned b = members[j].block;
+      unsigned b = lblocks[j];
       const AirBlock *bb = f->block + b;
       for (unsigned i = bb->start; i < bb->end; i++) {
         if (!(x->live[i + 1] & AIR_CROSS_LIVE)) continue;
@@ -429,7 +405,7 @@ static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
     /* Forward invariance discovery in dominator preorder across loop blocks. */
     unsigned ncands = 0;
     for (unsigned j = 0; j < count; j++) {
-      unsigned b = members[j].block;
+      unsigned b = lblocks[j];
       const AirBlock *bb = f->block + b;
       int guar_here = (exec_guar[b] == epoch);
       /* First consider items previously hoisted to an outgoing edge of b (from an inner loop). */
@@ -752,8 +728,7 @@ cleanup:
   free(hoist_pre);
   free(hoist_ext);
   free(hoist_map);
-  free(headers);
-  free(members);
+  air_loop_info_free(&li);
   free(in_loop);
   free(exec_guar);
   free(cand_mark);

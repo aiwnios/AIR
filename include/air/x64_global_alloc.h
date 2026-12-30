@@ -95,7 +95,7 @@ static void x64_global_block_weights(const AirFunction *f, unsigned *weight) {
     }
     return;
   }
-  uint8_t *depth = x64_loop_depths(f);
+  uint8_t *depth = air_loop_depths_for_fn(f, 6u);
   for (unsigned k = 0; k < f->nb; k++) {
     unsigned d = depth ? depth[k] : 0;
     weight[k] = d > 3u ? 512u : (1u << d);

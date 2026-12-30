@@ -162,7 +162,7 @@ static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a,
   uint64_t *in = bits ? bits + 2u*bwords : NULL, *out = bits ? bits + 3u*bwords : NULL;
   uint64_t *bad = (uint64_t *)calloc((size_t)f->nvars * nw, sizeof *bad);
   uint32_t *weight = (uint32_t *)calloc(f->nvars, sizeof *weight);
-  uint8_t *depth = f->block_counts ? NULL : x64_loop_depths(f);
+  uint8_t *depth = f->block_counts ? NULL : air_loop_depths_for_fn(f, 6u);
   if (!bits || !bad || !weight || (!depth && !f->block_counts)) {
     free(bits); free(bad); free(weight); free(depth);
     return 0;
@@ -408,7 +408,7 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
   uint64_t *use = bits, *def = bits ? bits + bwords : NULL;
   uint64_t *in = bits ? bits + 2u*bwords : NULL, *out = bits ? bits + 3u*bwords : NULL;
   int borrowed_depths = facts->depths != NULL;
-  uint8_t *depths = borrowed_depths ? facts->depths : x64_loop_depths(f);
+  uint8_t *depths = borrowed_depths ? facts->depths : air_loop_depths_for_fn(f, 6u);
   unsigned *legal = (unsigned *)malloc(f->nvars * sizeof *legal);
   unsigned *score = (unsigned *)calloc(f->nvars, sizeof *score);
   unsigned *reads = (unsigned *)calloc(f->nvars, sizeof *reads);

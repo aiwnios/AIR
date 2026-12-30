@@ -47,7 +47,7 @@ static uint64_t x64_frame_weights_cached(const AirFunction *f, const AirAllocati
     depth = (uint8_t *)(defs + 2 * f->nb);
   }
   uint64_t *needs = defs + f->nb;
-  if(!flow_weight)x64_region_depths(&g,depth);
+  if(!flow_weight)air_loop_depths(&g,depth,6u);
   int loop = 0;
   /* Optional discovery pass: switch to sparse mode only when at least one
    * eligible 8-byte frame access lies below -512B. */

@@ -5,7 +5,7 @@
  * the CFG dominator/natural-loop structure. */
 #pragma once
 
-#include "block_flow.h"
+#include "block_loop_info.h"
 #include <math.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -147,32 +147,6 @@ static inline float x64_region_edge_ordinal_freq(const AirFlow *g,const X64Regio
   return q>1.f/64.f?q:1.f/64.f;
 }
 
-/* Depth-only clients need neither branch probabilities nor edge frequencies.
- * Count each dominating header once even when several cases are latches. */
-static inline void x64_region_depths(AirFlow *g, uint8_t *depth) {
-  unsigned n = g->n, edges = g->off[n];
-  memset(depth, 0, n);
-  unsigned loop_budget = 8u * (n + edges + 16u);
-  for (unsigned h = 0; h < n && loop_budget; ++h) {
-    if (!g->cyclic[h]) continue;
-    unsigned e = g->roff[h];
-    while (e < g->roff[h + 1] && !air_flow_dominates(g, h, g->from[e])) ++e;
-    if (e == g->roff[h + 1]) continue;
-    unsigned count = 0;
-    AirBlockId pre = AIR_FLOW_NONE;
-    if (air_flow_loop(g, h, &loop_budget, &count, &pre)) {
-      for (unsigned k = 0; k < count; ++k) {
-        unsigned m = g->queue[k];
-        if (depth[m] < 6u) depth[m]++;
-      }
-    }
-  }
-  /* Irreducible cyclic components without a dominating header still get depth >= 1. */
-  for (unsigned b = 0; b < n; ++b)
-    if (g->reachable[b] && g->cyclic[b] && depth[b] == 0)
-      depth[b] = 1;
-}
-
 static inline uint32_t x64_home_weight(const AirFunction *f, unsigned k,
                                        const uint8_t *depth) {
   if (f->block_counts) return f->block_counts[k];
@@ -242,7 +216,7 @@ static inline int x64_region_freq_build_mode(const AirFunction *f, AirFlow *g, X
       }
     }
   }
-  x64_region_depths(g, rf->depth);
+  air_loop_depths(g, rf->depth, 6u);
   if(consistent){
     free(fwd_preds);free(done);
     if(x64_flow_frequency(f,g,rf))return 1;
@@ -341,13 +315,4 @@ static inline int x64_region_flow_build(const AirFunction *f, AirFlow *g) {
     return 1;
   air_flow_free(g);
   return 0;
-}
-
-static inline uint8_t *x64_loop_depths(const AirFunction *f) {
-  AirFlow g;
-  if (!x64_region_flow_build(f, &g)) return NULL;
-  uint8_t *depth = (uint8_t *)malloc(g.n);
-  if (depth) x64_region_depths(&g, depth);
-  air_flow_free(&g);
-  return depth;
 }
