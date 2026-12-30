@@ -852,7 +852,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
           use_cross = &canon_req;
         }
       }
-      int ok = x64_entry_core(&canon_fn, out, relocs, error, use_cross, simd, &cst, all_promoted, NULL);
+      int ok = x64_entry_core(&canon_fn, out, relocs, error, use_cross, simd, &cst, canon_fn.nvars == 0, NULL);
       if (ok) {
         f->x64_frame_base_disp = canon_fn.x64_frame_base_disp;
         f->x64_clob_valid = canon_fn.x64_clob_valid;
@@ -873,8 +873,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       air_ssa_destroy_free(&canon_fn);
       return ok;
     }
-    skip_legacy_ssa = all_promoted;
-    int ok = x64_entry_core(f, out, relocs, error, cross, simd, NULL, skip_legacy_ssa, &pre_ps);
+    int ok = x64_entry_core(f, out, relocs, error, cross, simd, NULL, 0, &pre_ps);
     air_pass_state_dispose(&pre_ps);
     return ok;
   }

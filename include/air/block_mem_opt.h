@@ -713,6 +713,7 @@ static inline int air_mem_opt_ssa(AirSsa *ssa, const AirAaFacts *fa,
                   v->aux = (int)lk.width;
                   v->imm = 0;
                   v->orig_id = 0;
+                  v->debug_location = 0;
                   ssa->uses_valid = 0;
                   st.loads_forwarded++;
                   st.store_to_load++;
@@ -729,6 +730,7 @@ static inline int air_mem_opt_ssa(AirSsa *ssa, const AirAaFacts *fa,
                   v->aux = 4;
                   v->imm = 0;
                   v->orig_id = 0;
+                  v->debug_location = 0;
                   ssa->uses_valid = 0;
                   st.loads_forwarded++;
                   st.store_to_load++;
@@ -742,6 +744,7 @@ static inline int air_mem_opt_ssa(AirSsa *ssa, const AirAaFacts *fa,
                   v->aux = 0;
                   v->imm = 0;
                   v->orig_id = 0;
+                  v->debug_location = 0;
                   ssa->uses_valid = 0;
                   st.loads_forwarded++;
                   st.store_to_load++;

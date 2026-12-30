@@ -490,6 +490,7 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
           v->symbol_kind = AIR_SYMBOL_NONE;
           v->symbol_id = 0;
           v->orig_id = 0;
+          v->debug_location = 0;
           stats->sccp_consts++;
           changed = 1;
         }
@@ -628,13 +629,13 @@ static inline AirValueId air_ssa_simplify_rooted_identity(AirSsa *ssa, int ar,
       break;
     case AIR_SUB:
       if (has_b && cb == 0 && same_ta) return a;
-      if (a == b) { v->op = AIR_IMM; v->imm = 0; v->a = v->b = v->aux = 0; v->orig_id = 0; *const_folded = 1; return 0; }
+      if (a == b) { v->op = AIR_IMM; v->imm = 0; v->a = v->b = v->aux = 0; v->orig_id = 0; v->debug_location = 0; *const_folded = 1; return 0; }
       break;
     case AIR_MUL:
       if (has_a && ca == 1 && same_tb) return b;
       if (has_b && cb == 1 && same_ta) return a;
       if ((has_a && ca == 0) || (has_b && cb == 0)) {
-        v->op = AIR_IMM; v->imm = 0; v->a = v->b = v->aux = 0; v->orig_id = 0; *const_folded = 1; return 0;
+        v->op = AIR_IMM; v->imm = 0; v->a = v->b = v->aux = 0; v->orig_id = 0; v->debug_location = 0; *const_folded = 1; return 0;
       }
       break;
     case AIR_AND:
@@ -642,7 +643,7 @@ static inline AirValueId air_ssa_simplify_rooted_identity(AirSsa *ssa, int ar,
       if (has_a && ca == UINT64_MAX && same_tb) return b;
       if (has_b && cb == UINT64_MAX && same_ta) return a;
       if ((has_a && ca == 0) || (has_b && cb == 0)) {
-        v->op = AIR_IMM; v->imm = 0; v->a = v->b = v->aux = 0; v->orig_id = 0; *const_folded = 1; return 0;
+        v->op = AIR_IMM; v->imm = 0; v->a = v->b = v->aux = 0; v->orig_id = 0; v->debug_location = 0; *const_folded = 1; return 0;
       }
       break;
     case AIR_OR:
@@ -650,13 +651,13 @@ static inline AirValueId air_ssa_simplify_rooted_identity(AirSsa *ssa, int ar,
       if (has_a && ca == 0 && same_tb) return b;
       if (has_b && cb == 0 && same_ta) return a;
       if ((has_a && ca == UINT64_MAX) || (has_b && cb == UINT64_MAX)) {
-        v->op = AIR_IMM; v->imm = UINT64_MAX; v->a = v->b = v->aux = 0; v->orig_id = 0; *const_folded = 1; return 0;
+        v->op = AIR_IMM; v->imm = UINT64_MAX; v->a = v->b = v->aux = 0; v->orig_id = 0; v->debug_location = 0; *const_folded = 1; return 0;
       }
       break;
     case AIR_XOR:
       if (has_a && ca == 0 && same_tb) return b;
       if (has_b && cb == 0 && same_ta) return a;
-      if (a == b) { v->op = AIR_IMM; v->imm = 0; v->a = v->b = v->aux = 0; v->orig_id = 0; *const_folded = 1; return 0; }
+      if (a == b) { v->op = AIR_IMM; v->imm = 0; v->a = v->b = v->aux = 0; v->orig_id = 0; v->debug_location = 0; *const_folded = 1; return 0; }
       break;
     case AIR_SHL: case AIR_SHR: case AIR_SAR:
       if (has_b && cb == 0 && same_ta) return a;
@@ -664,7 +665,7 @@ static inline AirValueId air_ssa_simplify_rooted_identity(AirSsa *ssa, int ar,
     case AIR_ICMP:
       if (a == b) {
         uint64_t r = air_eval_icmp_width((AirCc)v->aux, 64u, 0, 0);
-        v->op = AIR_IMM; v->imm = r; v->a = v->b = v->aux = 0; v->orig_id = 0; *const_folded = 1; return 0;
+        v->op = AIR_IMM; v->imm = r; v->a = v->b = v->aux = 0; v->orig_id = 0; v->debug_location = 0; *const_folded = 1; return 0;
       }
       break;
     default:
@@ -1234,16 +1235,15 @@ static inline int air_ssa_nsw_sext_pass(AirSsa *ssa) {
       AirOp orig_op = v->op;
       AirType dst_ty = ext->type;
       int line = ext->line;
-      unsigned dloc = ext->debug_location;
       AirValueId sx = air_ssa_add_inst_before(
           ssa, bi, id,
           (AirSsaVal){.op = AIR_SEXT, .type = dst_ty, .a = x, .aux = 4,
-                      .line = line, .debug_location = dloc});
+                      .line = line, .debug_location = 0u});
       if (!sx) return changed;
       AirValueId ci = air_ssa_add_inst_before(
           ssa, bi, id,
           (AirSsaVal){.op = AIR_IMM, .type = dst_ty, .imm = (uint64_t)sc,
-                      .line = line, .debug_location = dloc});
+                      .line = line, .debug_location = 0u});
       if (!ci) return changed;
       ext = &ssa->vals[id];
       ext->op = orig_op;
@@ -1383,30 +1383,30 @@ static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats)
       }
       if (!phis_ok) continue;
 
-      /* Synthesize unsigned range check in block A: ((x - lo) <=u span). */
+      /* Synthesize unsigned range check in block A: ((x - lo) <=u span).
+       * Synthesized instructions have orig_id == 0 and must keep debug_location == 0
+       * so air_ssa_destroy's line-ownership invariant holds under -g. */
       int line = ssa->blocks[a].line;
-      AirValueId orig_res = air_ssa_root(ssa, ssa->blocks[a].result);
-      unsigned dloc = orig_res ? ssa->vals[orig_res].debug_location : 0u;
       AirValueId lhs = x1;
       if (lo != 0u) {
         AirValueId lo_id = air_ssa_add_inst(
             ssa, a, (AirSsaVal){.op = AIR_IMM, .type = ty1, .imm = lo,
-                                .line = line, .debug_location = dloc});
+                                .line = line, .debug_location = 0u});
         if (!lo_id) break;
         AirValueId sub_id = air_ssa_add_inst(
             ssa, a, (AirSsaVal){.op = AIR_SUB, .type = ty1, .a = x1, .b = lo_id,
-                                .line = line, .debug_location = dloc});
+                                .line = line, .debug_location = 0u});
         if (!sub_id) break;
         lhs = sub_id;
       }
       AirValueId span_id = air_ssa_add_inst(
           ssa, a, (AirSsaVal){.op = AIR_IMM, .type = ty1, .imm = span,
-                              .line = line, .debug_location = dloc});
+                              .line = line, .debug_location = 0u});
       if (!span_id) break;
       AirValueId cond_id = air_ssa_add_inst(
           ssa, a, (AirSsaVal){.op = AIR_ICMP, .type = AIR_BOOL, .a = lhs,
                               .b = span_id, .aux = AIR_CC_ULE,
-                              .line = line, .debug_location = dloc});
+                              .line = line, .debug_location = 0u});
       if (!cond_id) break;
 
       ssa->blocks[a].result = cond_id;
