@@ -894,8 +894,11 @@ static void cinit_inner(CL *c,Type *t,CV p,const Expr *e,CInitOnce **cache){
   if(t->kind==TY_ARRAY&&e->kind==X_INIT_LIST&&e->a&&fe_expr_index(e->a)==0&&
      e->a->kind==X_STRING&&!e->a->next&&e->a->type==t)e=e->a;
   if(e->kind==X_STRING&&t->kind==TY_ARRAY){czero(c,t,p,e->loc);
-    for(size_t j=0;j<t->size&&j<e->len;j++)cstore(c,c->u8,cptroff(c,p,cint(c,c->i64,j,e->loc),e->loc),
-      cint(c,c->u8,(unsigned char)e->str_bytes[j],e->loc),e->loc);return;}
+    for(size_t j=0;j<t->size&&j<e->len;j++){
+      CV dst_p=cptroff(c,p,cint(c,c->i64,j,e->loc),e->loc);
+      CV val_b=cint(c,c->u8,(unsigned char)e->str_bytes[j],e->loc);
+      cstore(c,c->u8,dst_p,val_b,e->loc);
+    }return;}
   if(e->kind!=X_INIT_LIST){cstore(c,t,p,cexpr(c,e),e->loc);return;}
   if(t->kind==TY_COMPLEX){
     if(e->a)cinit_inner(c,t,p,e->a,cache);

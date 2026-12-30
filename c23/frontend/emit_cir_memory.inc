@@ -112,7 +112,8 @@ static CV cclear_padding(CL *c,const Expr *e){
         CV zero=cint(c,byte,0,l);
         if(end-j>8){
           CB done=cblock(c);
-          cmemloop(c,cptroff(c,p,offset,l),zero,cint(c,c->u64,end-j,l),true,false,e->real_raw,l,done);
+          CV dst_p=cptroff(c,p,offset,l),len_v=cint(c,c->u64,end-j,l);
+          cmemloop(c,dst_p,zero,len_v,true,false,e->real_raw,l,done);
           cplace(c,done,l);j=end;
         }else{
           for(;j<end;++j)cmemstore(c,byte,p,cint(c,c->u64,j,l),zero,l);

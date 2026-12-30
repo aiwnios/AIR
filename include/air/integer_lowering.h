@@ -401,8 +401,13 @@ static unsigned air_expand_arithmetic(AirTarget target, const AirFunction *f,
     uint64_t max=air_width_mask(width);
     uint64_t recip=max/d+(max%d==d-1);
     unsigned m=narrow_imm(w,recip);
-    q=width==64 ? narrow_bin(w,AIR_UMULHI,n,m) :
-      narrow_bin(w,AIR_SHR,narrow_bin(w,AIR_MUL,n,m),narrow_imm(w,width));
+    if (width == 64) {
+      q = narrow_bin(w, AIR_UMULHI, n, m);
+    } else {
+      unsigned prod = narrow_bin(w, AIR_MUL, n, m);
+      unsigned shift = narrow_imm(w, width);
+      q = narrow_bin(w, AIR_SHR, prod, shift);
+    }
     divisor=narrow_imm(w,d);
     r=narrow_bin(w,AIR_SUB,n,narrow_bin(w,AIR_MUL,q,divisor));
     ge=air_word_cmp(w,AIR_CC_UGE,r,divisor);

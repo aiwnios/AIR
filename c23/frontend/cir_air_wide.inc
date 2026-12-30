@@ -9,10 +9,14 @@ static unsigned wcmp(Fn *s,AirCc cc,unsigned a,unsigned b){return put(s,AIR_ICMP
 static unsigned wsel(Fn *s,unsigned cond,unsigned x,unsigned y){
   unsigned v=put(s,AIR_SELECT,AIR_U64,cond,x,0,0);s->f.v[v].c=y;return v;
 }
-static WPair wpsel(Fn *s,unsigned cond,WPair a,WPair b){return (WPair){wsel(s,cond,a.lo,b.lo),wsel(s,cond,a.hi,b.hi)};}
+static WPair wpsel(Fn *s,unsigned cond,WPair a,WPair b){
+  unsigned lo=wsel(s,cond,a.lo,b.lo),hi=wsel(s,cond,a.hi,b.hi);
+  return (WPair){lo,hi};
+}
 static WPair wread(Fn *s,unsigned ptr){
   unsigned hi=wop(s,AIR_ADD,ptr,rawimm(s,8));
-  return (WPair){put(s,AIR_LOAD,AIR_U64,ptr,0,8,0),put(s,AIR_LOAD,AIR_U64,hi,0,8,0)};
+  unsigned lo_v=put(s,AIR_LOAD,AIR_U64,ptr,0,8,0),hi_v=put(s,AIR_LOAD,AIR_U64,hi,0,8,0);
+  return (WPair){lo_v,hi_v};
 }
 static WPair wnorm(Fn *s,WPair pair,CirType t){
   unsigned bits=t.bits-64;
@@ -32,7 +36,10 @@ static unsigned whome(Fn *s,WPair pair,CirType t){
 static unsigned wtruth(Fn *s,unsigned addr){
   WPair p=wread(s,addr);return wop(s,AIR_OR,p.lo,p.hi);
 }
-static WPair wbit(Fn *s,AirOp op,WPair x,WPair y){return (WPair){wop(s,op,x.lo,y.lo),wop(s,op,x.hi,y.hi)};}
+static WPair wbit(Fn *s,AirOp op,WPair x,WPair y){
+  unsigned lo=wop(s,op,x.lo,y.lo),hi=wop(s,op,x.hi,y.hi);
+  return (WPair){lo,hi};
+}
 static WPair waddsub(Fn *s,bool sub,WPair x,WPair y){
   AirOp op=sub?AIR_SUB:AIR_ADD;unsigned lo=wop(s,op,x.lo,y.lo);
   unsigned carry=sub?wcmp(s,AIR_CC_ULT,x.lo,y.lo):wcmp(s,AIR_CC_ULT,lo,x.lo);
@@ -50,12 +57,16 @@ static WPair wshift(Fn *s,WPair x,unsigned count,bool right,bool sign){
   unsigned inv=wop(s,AIR_SUB,sixty4,k),nz=wcmp(s,AIR_CC_NE,k,z),large=wcmp(s,AIR_CC_UGE,count,sixty4);
   if(!right){
     unsigned cross=wsel(s,nz,wop(s,AIR_SHR,x.lo,inv),z),lo=wop(s,AIR_SHL,x.lo,k);
-    return (WPair){wsel(s,large,z,lo),wsel(s,large,lo,wop(s,AIR_OR,wop(s,AIR_SHL,x.hi,k),cross))};
+    unsigned rlo=wsel(s,large,z,lo);
+    unsigned hi_sh=wop(s,AIR_SHL,x.hi,k),hi_or=wop(s,AIR_OR,hi_sh,cross);
+    unsigned rhi=wsel(s,large,lo,hi_or);
+    return (WPair){rlo,rhi};
   }
   AirOp shift=sign?AIR_SAR:AIR_SHR;
   unsigned fill=sign?wop(s,AIR_SAR,x.hi,rawimm(s,63)):z,hi=wop(s,shift,x.hi,k);
   unsigned cross=wsel(s,nz,wop(s,AIR_SHL,x.hi,inv),z),lo=wop(s,AIR_OR,wop(s,AIR_SHR,x.lo,k),cross);
-  return (WPair){wsel(s,large,hi,lo),wsel(s,large,fill,hi)};
+  unsigned rlo=wsel(s,large,hi,lo),rhi=wsel(s,large,fill,hi);
+  return (WPair){rlo,rhi};
 }
 /* IEEE binary32/64 conversions, done in limbs to avoid double rounding.
    In particular, converting the upper and lower words separately through
@@ -76,7 +87,9 @@ static unsigned wtofp(Fn *s,WPair value,CirType source,CirType target){
   unsigned negative=uns(source)?z:wcmp(s,AIR_CC_SLT,value.hi,z);
   if(!uns(source))value=wpsel(s,negative,wneg(s,value),value);
   unsigned hi_nonzero=wcmp(s,AIR_CC_NE,value.hi,z);
-  unsigned top=wop(s,AIR_ADD,wtop(s,wsel(s,hi_nonzero,value.hi,value.lo)),wsel(s,hi_nonzero,rawimm(s,64),z));
+  unsigned top_a=wtop(s,wsel(s,hi_nonzero,value.hi,value.lo));
+  unsigned top_b=wsel(s,hi_nonzero,rawimm(s,64),z);
+  unsigned top=wop(s,AIR_ADD,top_a,top_b);
   unsigned cut=wcmp(s,AIR_CC_UGT,top,fb);
   unsigned delta=wsel(s,cut,wop(s,AIR_SUB,top,fb),z);
   unsigned sig=wshift(s,value,delta,true,false).lo;
@@ -85,14 +98,18 @@ static unsigned wtofp(Fn *s,WPair value,CirType source,CirType target){
   WPair halfway=wshift(s,(WPair){one,z},wsel(s,cut,wop(s,AIR_SUB,delta,one),z),false,false);
   WPair dif=wbit(s,AIR_XOR,rest,halfway);
   unsigned tie=wcmp(s,AIR_CC_EQ,wop(s,AIR_OR,dif.lo,dif.hi),z);
-  unsigned round=wop(s,AIR_OR,wless(s,halfway,rest,false),wop(s,AIR_AND,tie,wop(s,AIR_AND,sig,one)));
+  unsigned round_a=wless(s,halfway,rest,false);
+  unsigned round_b=wop(s,AIR_AND,tie,wop(s,AIR_AND,sig,one));
+  unsigned round=wop(s,AIR_OR,round_a,round_b);
   round=wop(s,AIR_AND,round,cut);
   unsigned rounded=wop(s,AIR_ADD,sig,round);
   unsigned overflow=wcmp(s,AIR_CC_EQ,rounded,rawimm(s,UINT64_C(1)<<(fraction+1)));
-  unsigned small=wop(s,AIR_SHL,sig,wop(s,AIR_AND,wop(s,AIR_SUB,fb,top),rawimm(s,63)));
+  unsigned small_sh=wop(s,AIR_SUB,fb,top),small_m=rawimm(s,63);
+  unsigned small=wop(s,AIR_SHL,sig,wop(s,AIR_AND,small_sh,small_m));
   unsigned mantissa=wsel(s,cut,wsel(s,overflow,wop(s,AIR_SHR,rounded,one),rounded),small);
   mantissa=wop(s,AIR_AND,mantissa,rawimm(s,(UINT64_C(1)<<fraction)-1));
-  unsigned exponent=wop(s,AIR_SHL,wop(s,AIR_ADD,wop(s,AIR_ADD,top,overflow),rawimm(s,bias)),fb);
+  unsigned exp_a=wop(s,AIR_ADD,top,overflow),exp_b=rawimm(s,bias);
+  unsigned exponent=wop(s,AIR_SHL,wop(s,AIR_ADD,exp_a,exp_b),fb);
   unsigned bits=wop(s,AIR_OR,exponent,mantissa);
   bits=wsel(s,wcmp(s,AIR_CC_EQ,wop(s,AIR_OR,value.lo,value.hi),z),z,bits);
   bits=wop(s,AIR_OR,bits,wop(s,AIR_SHL,negative,rawimm(s,target.bits-1)));
@@ -104,10 +121,13 @@ static WPair wfromfp(Fn *s,unsigned f,CirType source){
   unsigned z=rawimm(s,0),fb=rawimm(s,fraction),em=rawimm(s,2*bias+1);
   unsigned bits=put(s,AIR_BITCAST_F2I,AIR_U64,f,0,0,0);
   unsigned exponent=wop(s,AIR_AND,wop(s,AIR_SHR,bits,fb),em);
-  unsigned valid_exp=wop(s,AIR_AND,wcmp(s,AIR_CC_UGE,exponent,rawimm(s,bias)),
-    wcmp(s,AIR_CC_ULT,exponent,rawimm(s,bias+128)));
+  unsigned ge_b=wcmp(s,AIR_CC_UGE,exponent,rawimm(s,bias));
+  unsigned lt_b=wcmp(s,AIR_CC_ULT,exponent,rawimm(s,bias+128));
+  unsigned valid_exp=wop(s,AIR_AND,ge_b,lt_b);
   unsigned pos=wop(s,AIR_SUB,exponent,rawimm(s,bias));
-  unsigned sig=wop(s,AIR_OR,wop(s,AIR_AND,bits,rawimm(s,(UINT64_C(1)<<fraction)-1)),rawimm(s,UINT64_C(1)<<fraction));
+  unsigned sig_m=wop(s,AIR_AND,bits,rawimm(s,(UINT64_C(1)<<fraction)-1));
+  unsigned sig_hi=rawimm(s,UINT64_C(1)<<fraction);
+  unsigned sig=wop(s,AIR_OR,sig_m,sig_hi);
   unsigned right=wcmp(s,AIR_CC_ULT,pos,fb);
   WPair lo={wop(s,AIR_SHR,sig,wop(s,AIR_SUB,fb,pos)),z};
   WPair hi=wshift(s,(WPair){sig,z},wop(s,AIR_SUB,pos,fb),false,false);
@@ -129,7 +149,8 @@ static WPair wdivide(Fn *s,WPair n,WPair d,bool sign,bool remainder,unsigned bit
   for(unsigned j=bits;j-- >0;){
     unsigned src=j>=64?n.hi:n.lo;
     unsigned bit=wop(s,AIR_AND,wop(s,AIR_SHR,src,rawimm(s,j%64)),one);
-    r.hi=wop(s,AIR_OR,wop(s,AIR_SHL,r.hi,one),wop(s,AIR_SHR,r.lo,top));
+    unsigned rhi_a=wop(s,AIR_SHL,r.hi,one),rhi_b=wop(s,AIR_SHR,r.lo,top);
+    r.hi=wop(s,AIR_OR,rhi_a,rhi_b);
     r.lo=wop(s,AIR_OR,wop(s,AIR_SHL,r.lo,one),bit);
     unsigned ge=wop(s,AIR_XOR,wless(s,r,d,false),one);
     r=wpsel(s,ge,waddsub(s,true,r,d),r);
@@ -137,7 +158,11 @@ static WPair wdivide(Fn *s,WPair n,WPair d,bool sign,bool remainder,unsigned bit
       *limb=wop(s,AIR_OR,*limb,wop(s,AIR_SHL,ge,rawimm(s,j%64)));}
   }
   WPair out=remainder?r:q;
-  if(sign)out=wpsel(s,remainder?sn:wop(s,AIR_XOR,sn,sd),wneg(s,out),out);
+  if(sign){
+    unsigned neg_cond=remainder?sn:wop(s,AIR_XOR,sn,sd);
+    WPair neg_out=wneg(s,out);
+    out=wpsel(s,neg_cond,neg_out,out);
+  }
   return out;
 }
 /* 16-byte atomics have no AIR instruction. Use the same libatomic entry
@@ -162,7 +187,7 @@ static bool wllvm(Fn *s,const CirInst *i,unsigned *result){
   if(!tw&&!lw&&!rw)return false;
   unsigned a=i->a?get(s,i->a):0,b=i->b?get(s,i->b):0,d,v;
   switch(i->op){
-  case CIR_CONST:*result=whome(s,(WPair){rawimm(s,i->imm),rawimm(s,i->hi)},t);return true;
+  case CIR_CONST:{unsigned lo=rawimm(s,i->imm),hi=rawimm(s,i->hi);*result=whome(s,(WPair){lo,hi},t);return true;}
   case CIR_LOAD:d=frame(s,16,16);*result=put(s,AIR_MEMCPY_SMALL,AIR_U64,d,a,0,16);return true;
   case CIR_STORE:put(s,AIR_MEMCPY_SMALL,AIR_U64,a,b,0,16);*result=0;return true;
   case CIR_CAST:
@@ -209,7 +234,7 @@ static bool wlower(Fn *s,const CirInst *i,unsigned *result){
   if(awide(l))x=wread(s,a);
   if(awide(r))y=wread(s,b);
   switch(i->op){
-  case CIR_CONST:out=(WPair){rawimm(s,i->imm),rawimm(s,i->hi)};break;
+  case CIR_CONST:{unsigned lo=rawimm(s,i->imm),hi=rawimm(s,i->hi);out=(WPair){lo,hi};break;}
   case CIR_LOAD:
     if(t.flags&CIR_ATOMIC){
       CirType types[]={ptr_type(),wscalar_type(32)};
@@ -266,9 +291,15 @@ static bool wlower(Fn *s,const CirInst *i,unsigned *result){
   case CIR_AND:case CIR_OR:case CIR_XOR:out=wbit(s,i->op==CIR_AND?AIR_AND:i->op==CIR_OR?AIR_OR:AIR_XOR,x,y);break;
   case CIR_BNOT:{unsigned ones=rawimm(s,UINT64_MAX);out=wbit(s,AIR_XOR,x,(WPair){ones,ones});break;}
   case CIR_NEG:out=wneg(s,x);break;
-  case CIR_MUL:
+  case CIR_MUL:{
     out.lo=wop(s,AIR_MUL,x.lo,y.lo);
-    out.hi=wop(s,AIR_ADD,wop(s,AIR_UMULHI,x.lo,y.lo),wop(s,AIR_ADD,wop(s,AIR_MUL,x.hi,y.lo),wop(s,AIR_MUL,x.lo,y.hi)));break;
+    unsigned umh=wop(s,AIR_UMULHI,x.lo,y.lo);
+    unsigned m1=wop(s,AIR_MUL,x.hi,y.lo);
+    unsigned m2=wop(s,AIR_MUL,x.lo,y.hi);
+    unsigned cross=wop(s,AIR_ADD,m1,m2);
+    out.hi=wop(s,AIR_ADD,umh,cross);
+    break;
+  }
   case CIR_DIV:case CIR_MOD:out=wdivide(s,x,y,!uns(t),i->op==CIR_MOD,t.bits);break;
   case CIR_SHL:case CIR_SHR:
     if(!awide(l)){*result=normalize(s,wop(s,i->op==CIR_SHL?AIR_SHL:uns(t)?AIR_SHR:AIR_SAR,a,y.lo),t);return true;}

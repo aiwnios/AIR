@@ -685,6 +685,11 @@ static inline unsigned air_x64_icache_header_pad(const AirFunction *f,
  * every block, plus a count of hot taken targets sharing a 256B window.
  * Alignment follows the emitter's rule (see x64_layout.h): pad only when it
  * reduces the estimated lines the loop touches. */
+static inline double air_x64_icache_mul_nofma(double a, double b) {
+  volatile double p = a * b;
+  return p;
+}
+
 static inline double air_x64_icache_line_cost_policy(const AirFunction *f,
                                               const unsigned *order,
                                               const double *weight,
@@ -707,12 +712,12 @@ static inline double air_x64_icache_line_cost_policy(const AirFunction *f,
                                                 k,off,align_log2[k],loop_bytes[k],spent,cold);
       /* Charge executed rare preheader padding in addition to block span.
        * The frequency gate budgets up to two multi-byte NOPs per entry. */
-      if (cold && pad) cost += weight[prev]*(double)(1u+(pad+7u)/8u);
+      if (cold && pad) cost += air_x64_icache_mul_nofma(weight[prev], (double)(1u+(pad+7u)/8u));
       off += pad;
       if (f->x64_opt_flags & AIR_X64_OPT_ICACHE_ELF_ENTRY) spent += pad;
     }
     unsigned span = ((off & 63) + block_bytes[k] + 63) / 64;
-    cost += weight[k] * (double)span;
+    cost += air_x64_icache_mul_nofma(weight[k], (double)span);
     lines += span;
     if (hot_target && hot_target[k]) {
       /* BTB set of this target: the 256B window (modulo the 256-entry
@@ -829,8 +834,8 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
         if (b->exit == AIR_JNZ && air_jnz_false(b, k) < nb && b->target < nb) {
           unsigned ft = air_jnz_false(b, k);
           double p = edges[k].weight;
-          next[ft] += wk * (1.0 - p);
-          next[b->target] += wk * p;
+          next[ft] += air_x64_icache_mul_nofma(wk, 1.0 - p);
+          next[b->target] += air_x64_icache_mul_nofma(wk, p);
         } else {
           unsigned tmp[2],ns;
           const unsigned *s=air_x64_icache_succ_view(f,cfg,k,tmp,&ns);
@@ -1332,8 +1337,8 @@ static inline int air_x64_guard_layout_build(const AirFunction *f,
         if (b->exit == AIR_JNZ && air_jnz_false(b, k) < nb && b->target < nb) {
           unsigned ft = air_jnz_false(b, k);
           double p = jnz_p[k];
-          next[ft] += wk * (1.0 - p);
-          next[b->target] += wk * p;
+          next[ft] += air_x64_icache_mul_nofma(wk, 1.0 - p);
+          next[b->target] += air_x64_icache_mul_nofma(wk, p);
         } else if (b->exit == AIR_SWITCH && sw_off) {
           unsigned ns = sw_off[k + 1] - sw_off[k];
           double ew = ns ? wk / (double)ns : 0.0;

@@ -123,8 +123,11 @@ static CV cfield_value(CL *c,Type *carrier,CV bits,const Expr *field){
 /* Preserve surrounding bits with precisely one original-width read only
    when a partial byte is written. 'byte' carries the field's volatility. */
 static void cfield_store_byte(CL *c,Type *byte,CV p,CV v,uint8_t mask,SrcLoc at){
-  if(mask!=255)v=cbinary(c,X_OR,byte,v,
-      cbinary(c,X_AND,byte,cload(c,byte,p,at),cint(c,byte,(uint8_t)~mask,at),at),at);
+  if(mask!=255){
+    CV cur=cload(c,byte,p,at);
+    CV keep=cint(c,byte,(uint8_t)~mask,at);
+    v=cbinary(c,X_OR,byte,v,cbinary(c,X_AND,byte,cur,keep,at),at);
+  }
   cstore(c,byte,p,v,at);
 }
 static CV cfield_read(CL *c,const Expr *e,CV p){
@@ -657,7 +660,8 @@ static CV cexpr(CL *c,const Expr *e){
        a signed overflow or duplicating the argument. ABS(MIN) has C UB. */
     a=cexpr(c,e->a);Type *u=fe_integer(t->bits,true,t->rank);
     CV ux=ccast(c,t,a,u,l),neg=cbinary(c,X_LT,t,a,cint(c,t,0,l),l);
-    CV mask=cbinary(c,X_SUB,u,cint(c,u,0,l),ccast(c,c->sint,neg,u,l),l);
+    CV zero_u=cint(c,u,0,l),neg_u=ccast(c,c->sint,neg,u,l);
+    CV mask=cbinary(c,X_SUB,u,zero_u,neg_u,l);
     return ccast(c,u,cbinary(c,X_SUB,u,cbinary(c,X_XOR,u,ux,mask,l),mask,l),t,l);
   }
   case X_FABS:{
@@ -666,8 +670,9 @@ static CV cexpr(CL *c,const Expr *e){
     Type *word=width==32?fe_integer(32,true,3):width==80?fe_integer(16,true,2):c->u64;
     a=cexpr(c,e->a);p=ctmp(c,t,l);cstore(c,t,p,a,l);
     CV addr=width==80?cptroff(c,p,cint(c,c->i64,8,l),l):p;
-    CV bits=cbinary(c,X_AND,word,cload(c,word,addr,l),
-                    cint(c,word,(UINT64_C(1)<<(word->bits-1))-1,l),l);
+    CV cur_w=cload(c,word,addr,l);
+    CV mask_w=cint(c,word,(UINT64_C(1)<<(word->bits-1))-1,l);
+    CV bits=cbinary(c,X_AND,word,cur_w,mask_w,l);
     cstore(c,word,addr,bits,l);return cload(c,t,p,l);
   }
   case X_FPCLASSIFY:{
@@ -680,20 +685,23 @@ static CV cexpr(CL *c,const Expr *e){
     CV emask=cint(c,word,s.exponent,l), ex=cbinary(c,X_AND,word,raw,emask,l);
     CV zero=cint(c,c->sint,0,l),exp_zero=cequal(c,word,ex,cint(c,word,0,l),l), exp_max=cequal(c,word,ex,emask,l);
     CV frac=zero;
-    if(s.fraction)frac=cbinary(c,X_NE,word,cbinary(c,X_AND,word,raw,cint(c,word,s.fraction,l),l),cint(c,word,0,l),l);
+    if(s.fraction){
+      CV fm=cbinary(c,X_AND,word,raw,cint(c,word,s.fraction,l),l);
+      CV fz=cint(c,word,0,l);
+      frac=cbinary(c,X_NE,word,fm,fz,l);
+    }
     if(s.low_fraction){
         CV low=cload(c,c->u64,p,l);
         if(s.low_fraction!=UINT64_MAX)low=cbinary(c,X_AND,c->u64,low,cint(c,c->u64,s.low_fraction,l),l);
         frac=cbinary(c,X_OR,c->sint,frac,cbinary(c,X_NE,c->u64,low,cint(c,c->u64,0,l),l),l);
     }
     CV nofrac=cequal(c,c->sint,frac,zero,l);
-    CV tests[FE_FPCOUNT]={
-      [FE_FPNAN]=cbinary(c,X_AND,c->sint,exp_max,frac,l),
-      [FE_FPINF]=cbinary(c,X_AND,c->sint,exp_max,nofrac,l),
-      [FE_FPNORMAL]=cequal(c,c->sint,cbinary(c,X_OR,c->sint,exp_max,exp_zero,l),zero,l),
-      [FE_FPSUBNORMAL]=cbinary(c,X_AND,c->sint,exp_zero,frac,l),
-      [FE_FPZERO]=cbinary(c,X_AND,c->sint,exp_zero,nofrac,l),
-    };
+    CV tests[FE_FPCOUNT];
+    tests[FE_FPNAN]=cbinary(c,X_AND,c->sint,exp_max,frac,l);
+    tests[FE_FPINF]=cbinary(c,X_AND,c->sint,exp_max,nofrac,l);
+    tests[FE_FPNORMAL]=cequal(c,c->sint,cbinary(c,X_OR,c->sint,exp_max,exp_zero,l),zero,l);
+    tests[FE_FPSUBNORMAL]=cbinary(c,X_AND,c->sint,exp_zero,frac,l);
+    tests[FE_FPZERO]=cbinary(c,X_AND,c->sint,exp_zero,nofrac,l);
     CV result=zero;
     for(unsigned j=0;j<FE_FPCOUNT;j++)if(e->fpclasses[j]){
       CV mask=cbinary(c,X_SUB,c->sint,zero,tests[j],l);
@@ -713,11 +721,13 @@ static CV cexpr(CL *c,const Expr *e){
     uint64_t pattern=width==32?UINT32_C(0x7f800000):
                      width==64?UINT64_C(0x7ff0000000000000):0x7fff;
     CV inf=cequal(c,word,mag,cint(c,word,pattern,l),l);
-    if(width==80)inf=cbinary(c,X_AND,c->sint,inf,
-        cequal(c,c->u64,cload(c,c->u64,p,l),cint(c,c->u64,UINT64_C(1)<<63,l),l),l);
+    if(width==80){
+      CV lo_w=cload(c,c->u64,p,l),hi_bit=cint(c,c->u64,UINT64_C(1)<<63,l);
+      inf=cbinary(c,X_AND,c->sint,inf,cequal(c,c->u64,lo_w,hi_bit,l),l);
+    }
     CV sg=ccast(c,word,sign,c->sint,l);
-    return cbinary(c,X_SUB,c->sint,inf,cbinary(c,X_SHL,c->sint,
-                   cbinary(c,X_AND,c->sint,inf,sg,l),cint(c,c->sint,1,l),l),l);
+    CV inf_sg=cbinary(c,X_AND,c->sint,inf,sg,l),one_s=cint(c,c->sint,1,l);
+    return cbinary(c,X_SUB,c->sint,inf,cbinary(c,X_SHL,c->sint,inf_sg,one_s,l),l);
   }
   case X_SIGNBIT:{
     /* A negative zero or NaN is not less than zero. Use the sign bit of
@@ -731,7 +741,8 @@ static CV cexpr(CL *c,const Expr *e){
       p=cptroff(c,p,cint(c,c->i64,8,l),l);
       shift=15;
     }
-    return ccast(c,word,cbinary(c,X_SHR,word,cload(c,word,p,l),cint(c,word,shift,l),l),t,l);
+    CV raw_w=cload(c,word,p,l),sh_w=cint(c,word,shift,l);
+    return ccast(c,word,cbinary(c,X_SHR,word,raw_w,sh_w,l),t,l);
   }
   case X_ISFINITE:{
     /* Do not use a floating comparison: classifying an sNaN must not

@@ -27,7 +27,8 @@ static unsigned ov_narrow(Fn *s,CirOverflow op,unsigned a,unsigned b,unsigned ad
     if(op==C_OV_SUB)bn=ov_not(s,bn);
     unsigned same=wcmp(s,AIR_CC_EQ,an,bn);
     unsigned sum=wop(s,AIR_ADD,ma,mb),smaller=wcmp(s,AIR_CC_ULT,ma,mb);
-    unsigned dif=wsel(s,smaller,wop(s,AIR_SUB,mb,ma),wop(s,AIR_SUB,ma,mb));
+    unsigned dif_a=wop(s,AIR_SUB,mb,ma),dif_b=wop(s,AIR_SUB,ma,mb);
+    unsigned dif=wsel(s,smaller,dif_a,dif_b);
     mag=wsel(s,same,sum,dif);
     neg=wsel(s,same,an,wsel(s,smaller,bn,an));
     large=ov_and(s,same,wcmp(s,AIR_CC_ULT,sum,ma));
@@ -46,15 +47,21 @@ static WPair ov_pair_mul(Fn *s,WPair a,WPair b,unsigned *large){
   unsigned x=wop(s,AIR_MUL,a.lo,b.hi), y=wop(s,AIR_MUL,a.hi,b.lo);
   unsigned low_hi=wop(s,AIR_UMULHI,a.lo,b.lo);
   unsigned half=wop(s,AIR_ADD,low_hi,x),high=wop(s,AIR_ADD,half,y);
-  unsigned upper=ov_or(s,wop(s,AIR_UMULHI,a.lo,b.hi),wop(s,AIR_UMULHI,a.hi,b.lo));
-  unsigned carry=ov_or(s,wcmp(s,AIR_CC_ULT,half,low_hi),wcmp(s,AIR_CC_ULT,high,half));
-  *large=ov_or(s,ov_and(s,ov_nonzero(s,a.hi),ov_nonzero(s,b.hi)),ov_or(s,ov_nonzero(s,upper),carry));
+  unsigned up_a=wop(s,AIR_UMULHI,a.lo,b.hi),up_b=wop(s,AIR_UMULHI,a.hi,b.lo);
+  unsigned upper=ov_or(s,up_a,up_b);
+  unsigned c_a=wcmp(s,AIR_CC_ULT,half,low_hi),c_b=wcmp(s,AIR_CC_ULT,high,half);
+  unsigned carry=ov_or(s,c_a,c_b);
+  unsigned nz_a=ov_nonzero(s,a.hi),nz_b=ov_nonzero(s,b.hi);
+  unsigned both_hi=ov_and(s,nz_a,nz_b);
+  unsigned nz_up=ov_nonzero(s,upper);
+  *large=ov_or(s,both_hi,ov_or(s,nz_up,carry));
   return (WPair){wop(s,AIR_MUL,a.lo,b.lo),high};
 }
 static WPair ov_limit(Fn *s,unsigned neg,CirType t){
-  if(t.bits<=64)return (WPair){ov_abslimit(s,neg,t),rawimm(s,0)};
+  if(t.bits<=64){unsigned lo=ov_abslimit(s,neg,t),hi=rawimm(s,0);return (WPair){lo,hi};}
   unsigned bits=t.bits-64-!uns(t);
-  WPair limit={rawimm(s,UINT64_MAX),rawimm(s,bits?UINT64_MAX>>(64-bits):0)};
+  unsigned lo=rawimm(s,UINT64_MAX),hi=rawimm(s,bits?UINT64_MAX>>(64-bits):0);
+  WPair limit={lo,hi};
   if(uns(t))return limit;
   WPair add={neg,rawimm(s,0)};return waddsub(s,false,limit,add);
 }
@@ -70,7 +77,8 @@ static unsigned ov_wide(Fn *s,CirOverflow op,unsigned a,unsigned b,unsigned addr
     if(op==C_OV_SUB)bn=ov_not(s,bn);
     unsigned same=wcmp(s,AIR_CC_EQ,an,bn),smaller=wless(s,ma,mb,false);
     WPair sum=waddsub(s,false,ma,mb);
-    WPair dif=wpsel(s,smaller,waddsub(s,true,mb,ma),waddsub(s,true,ma,mb));
+    WPair d_a=waddsub(s,true,mb,ma),d_b=waddsub(s,true,ma,mb);
+    WPair dif=wpsel(s,smaller,d_a,d_b);
     mag=wpsel(s,same,sum,dif);
     neg=wsel(s,same,an,wsel(s,smaller,bn,an));
     large=ov_and(s,same,wless(s,sum,ma,false));

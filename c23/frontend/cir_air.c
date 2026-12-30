@@ -1194,7 +1194,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
     /* SSA carrier of a non-address-observable, one-INTEGER-eightbyte
        SysV return. A copy remains a write at the original program point. */
     if(i->op==CIR_COPY&&s->dispatch_raw_call[i->b]){
-      put(s,AIR_STORE,AIR_U64,get(s,i->a),get(s,i->b),(int)i->type.size,0);
+      unsigned dst_a=get(s,i->a),src_b=get(s,i->b);
+      put(s,AIR_STORE,AIR_U64,dst_a,src_b,(int)i->type.size,0);
       return 0;
     }
     if(i->op==CIR_LOAD&&s->dispatch_raw_call[i->a])return normalize(s,get(s,i->a),i->type);

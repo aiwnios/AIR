@@ -1056,6 +1056,10 @@ if(AIR_BUILD_TESTS)
         add_test(NAME air_c23_x64_mem_cmp_fold COMMAND "${Python3_EXECUTABLE}"
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_mem_cmp_fold.py"
           "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+        add_test(NAME air_c23_stage_determinism COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/stage_determinism.py"
+          "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/include")
       endif()
       add_test(NAME air_c23_x64_add_immediate COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_add_immediate.py"
