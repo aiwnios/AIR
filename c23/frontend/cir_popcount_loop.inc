@@ -68,10 +68,12 @@ static bool pc_head(CirPopcountSlice *s,const CirInst *branch,CirPopcountLoop *p
   const CirInst *v=truth;
   if(truth->op==CIR_CAST&&truth->type.kind==CIR_INT&&
      truth->type.bits==1&&truth->type.size==1&&
-     truth->type.flags==(CIR_UNSIGNED|CIR_BOOL)){
+     truth->type.flags==(CIR_UNSIGNED|CIR_BOOL)) {
     v=pc_value(s,truth->a);
     if(!v)return false;
-  }else if(!(truth->op==CIR_NE&&copy_int(truth,32,false))){
+  }else if(truth->op!=CIR_NE||!copy_int(truth,32,false)) {
+    /* Native O3 may branch directly on the C int comparison's 0/1 result.
+     * Only admit the same != zero pattern proved below without its bool cast. */
     return false;
   }
   const CirInst *load;

@@ -127,6 +127,25 @@ def main():
             dis = run([objdump, "-d", obj])
             check(all(has_native_cycle(dis, fn) for fn in POSITIVES),
                   f"{mode}: the native debug lane did not retain the old loop")
+            if mode == "-O3":
+                # Native O3 can branch directly on a C int comparison, while
+                # --emit-cir retains the bool cast. Exercise both real native
+                # forms explicitly (s16 uses the reversed `0 != x` guard).
+                for flag in ("--air-logical-value-chains", "--no-air-logical-value-chains"):
+                    run([*cc, flag])
+                    dis = run([objdump, "-d", obj])
+                    check(all(not has_native_cycle(dis, fn) for fn in POSITIVES),
+                          f"{mode} {flag}: positive loop not collapsed")
+                    check(all(has_native_cycle(dis, fn) for fn in NEGATIVES),
+                          f"{mode} {flag}: declined loop changed")
+                    check(not re.search(r"\bpopcnt\w*\s", dis),
+                          f"{mode} {flag}: default x64 assumes POPCNT")
+                    run(link)
+                    check(run([exe]) == oracle, f"{mode} {flag}: bad native oracle marker")
+                    run([*cc, flag, "-g"])
+                    dis = run([objdump, "-d", obj])
+                    check(all(has_native_cycle(dis, fn) for fn in expected),
+                          f"{mode} {flag}: debug lane did not retain the old loops")
         print(mode, oracle.strip())
 
 
