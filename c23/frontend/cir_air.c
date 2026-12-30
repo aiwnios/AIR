@@ -5556,9 +5556,11 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
       ? &options->features : NULL;
     bool inlined=false;
     if(m->inline_small){
+      bool allow_local_global=!is_wasm&&options->target==CIR_TARGET_X86_64&&
+                              !m->lto&&!m->file_asm.len&&options->tls_exec_mode>=1;
       inlined=cir_inline_module(m,touched,options->large_dispatch_leaves,
         options->schedule!=CIR_SCHEDULE_FAST&&air_features_test(sroa,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES),
-        options->target==CIR_TARGET_WASM32?32u:64u);
+        options->target==CIR_TARGET_WASM32?32u:64u,allow_local_global);
       changed|=inlined;
     }
     if(options->target==CIR_TARGET_X86_64 && !m->lto &&
