@@ -1039,6 +1039,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_x64_dead_call_result COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_dead_call_result.py"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_bitfield_zero_mask COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/bitfield_zero_mask.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_native_global_rsp COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/global-rsp/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
@@ -2117,6 +2120,9 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_local tests/test_air_local.c)
   target_link_libraries(test_air_local PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_local COMMAND test_air_local)
+  add_executable(test_air_demand_bits_experiment tests/test_air_demand_bits_experiment.c)
+  target_link_libraries(test_air_demand_bits_experiment PRIVATE ${AIR_TEST_LIBRARY})
+  add_test(NAME air_demand_bits_experiment COMMAND test_air_demand_bits_experiment)
   add_executable(test_air_local_bootstrap tests/test_air_local.c)
   target_link_libraries(test_air_local_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
   target_compile_definitions(test_air_local_bootstrap PRIVATE AIR_FORCE_BOOTSTRAP_RULES=1)

@@ -162,6 +162,40 @@ static CV cfield_read(CL *c,const Expr *e,CV p){
   }
   return cfield_value(c,u,v,e);
 }
+/* Only ordinary C storage participates. Follow the actual containing
+   lvalue, including pointer pointees, rather than relying on the scalar
+   member's qualifiers alone. Unknown lvalue forms remain conservative. */
+static bool cfield_plain_storage(const Expr *e){
+  for(unsigned depth=0;e&&depth<32;depth++){
+    if(!e->type||e->type->is_volatile||e->type->is_atomic||e->type->address_space)
+      return false;
+    switch(e->kind){
+    case X_VAR:case X_INIT_LIST:return true;
+    case X_FIELD:e=e->a;continue;
+    case X_DEREF:case X_INDEX:{
+      const Expr *ptr=e->a;
+      Type *p=ptr?ptr->type:NULL;
+      if(!p||!p->base||p->base->is_volatile||p->base->is_atomic||
+         p->address_space||p->base->address_space)return false;
+      /* Array decay can lose the containing aggregate's qualifiers.
+         Follow the original array lvalue and explicit address-of rather
+         than relying on the resulting pointer type alone. */
+      if(ptr->kind==X_CAST){
+        if(!ptr->a||!ptr->a->type||ptr->a->type->kind!=TY_ARRAY)return false;
+        e=ptr->a;continue;
+      }
+      if(ptr->kind==X_ADDR){e=ptr->a;continue;}
+      /* These are pointer values read or returned directly. Pointer
+         arithmetic, conditional and comma expressions can hide a decay
+         from qualified array storage; leave those unknown paths alone. */
+      return ptr->kind==X_VAR||ptr->kind==X_FIELD||
+             ptr->kind==X_INDEX||ptr->kind==X_DEREF||ptr->kind==X_CALL;
+    }
+    default:return false;
+    }
+  }
+  return false;
+}
 static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
   if(lhs->type->kind==TY_VECTOR&&lhs->type->is_volatile)
     fe_error(lhs->loc,"native volatile V4SF accesses are not implemented");
@@ -177,6 +211,21 @@ static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
     unsigned bytes=(off+w+7)/8;
     for(unsigned i=0;i<bytes&&i<16;i++){
       uint8_t m=(uint8_t)(i<8?mlo>>(i*8):mhi>>((i-8)*8));
+      /* Unpacked fields can start several bytes into their allocation
+         unit. Earlier bytes have no field bits: even an unchanged RMW
+         accesses bytes outside this field. The lvalue and RHS are already
+         evaluated. Keep volatile/atomic/segmented access behavior intact. */
+      if(!m&&(c->omit_zero_bitfield_bytes||c->trace_zero_bitfield_bytes)){
+        bool plain=cfield_plain_storage(lhs);
+        if(c->trace_zero_bitfield_bytes){
+          FILE *f=fopen(c->trace_zero_bitfield_bytes,"a");
+          if(f){
+            fprintf(f,"%s %u %u %u %u %u\n",c->fn->name,l.line,w,off,i,plain);
+            fclose(f);
+          }
+        }
+        if(plain&&c->omit_zero_bitfield_bytes)continue;
+      }
       CV q=cptroff(c,p,cint(c,c->i64,i,l),l);
       CV tmp=i?cbinary(c,X_SHR,u,truncated,ccarrier_bits(c,u,8*i,0,l),l):truncated;
       CV b=ccast(c,u,tmp,&byte,l);

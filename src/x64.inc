@@ -1,6 +1,9 @@
 #include "private.h"
 #if !AIR_X64_WIN64
 #include "air/block_cross_ssa.h"
+#if AIR_EXPERIMENTAL_DEMAND_BITS
+#include "air/block_demand_bits.h"
+#endif
 #endif
 #include "air/block_sched.h"
 #include "air/block_aa.h"
@@ -157,8 +160,8 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out,
 }
 
 #if !AIR_X64_WIN64
-/* Nothing borrowed from the scheduled function may be mutated by a
- * rejected plan. In particular sibling marking changes call records,
+/* Nothing borrowed from the scheduled function may remain mutated by a
+ * rejected plan. SSA literal edits are journaled and restored by air_cross_free. In particular sibling marking changes call records,
  * and a failed local allocation must not leave the retry stale stats. */
 static int x64_cross_edge_enabled(const AirFunction *f, const AirCrossRequest *r, int simd) {
   return f->is_aot && !simd && r->source && r->count && r->allocate &&
@@ -172,7 +175,7 @@ static int x64_cross_edge_enabled(const AirFunction *f, const AirCrossRequest *r
 static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
                               AirRelocs *relocs, int simd, int edges, int residency, AirFlow *cached, X64RegionFreq *epoch, int *attempted) {
   AirCrossRequest trial = *request;
-  AirCross x = {0};
+  AirCross x = {.fp_mutable=residency&&!simd&&f->is_aot?f->v:NULL};
   AirCrossLower l = {.project_hints=residency,.reuse_snapshots = air_cross_snapshot_enabled(f)};
   X64EdgePlans edge_plans = {0};
   AirAllocation a = {0};
@@ -360,6 +363,18 @@ done:free(save);free(pressure);air_flow_free(&g);x64_region_freq_free(&rf);retur
 static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                           AirCompileError *error, AirCrossRequest *cross, int simd) {
   if (!x64_validate_fn(f, error)) return 0;
+#if AIR_EXPERIMENTAL_DEMAND_BITS
+  /* Resolve once; no getenv on every function. Off liveness dispatches to
+     the constant-specialized baseline transfer, not the summary worker. */
+  static int db_init;
+  if(!__atomic_load_n(&db_init,__ATOMIC_ACQUIRE)){
+    const char *q=getenv("AIR_EXPERIMENT_DEMANDED_BITS");
+    int mode=q&&q[0]=='t'?1:q&&q[0]=='1'?2:q&&q[0]=='a'?3:0;
+    __atomic_store_n(&air_db_policy,mode,__ATOMIC_RELAXED);
+    __atomic_store_n(&db_init,1,__ATOMIC_RELEASE);
+  }
+  int db_mode=__atomic_load_n(&air_db_policy,__ATOMIC_RELAXED);
+#endif
 #if !AIR_X64_WIN64
   if (simd && (!air_flow_safe(f) || !air_cross_vectors(f))) return 0;
 #endif
@@ -471,6 +486,17 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
         air_release_allocation(&a);a=ga;f=&guarded;
       } else air_release_allocation(&ga);
     }
+  }
+#endif
+#if AIR_EXPERIMENTAL_DEMAND_BITS
+  /* Read-only census and mutation use the same proof; disabled by default.
+     Late enough to exclude already optimized-away local masks. */
+  if(ok&&f->is_aot&&!simd&&!f->x64_debug&&!f->x64_cfi&&db_mode){
+    AirDemandBitsStats ds=air_demand_bits(f,&a,db_mode==1?1:2);
+    if(ds.seeds&&db_mode!=2)fprintf(stderr,"AIR_DB seeds=%u blocks=%u ext=%u mask=%u removed=%u oversize=%u fn=%s\n",
+                        ds.seeds,ds.blocks,ds.ext,ds.mask,ds.removed,ds.oversize,
+                        cross&&cross->trace_name?cross->trace_name:"?");
+    if(ds.removed)ok=X64_INTERNAL_VALID(f);
   }
 #endif
   /* Trace only: avoid forcing extra score replays in normal builds. */
