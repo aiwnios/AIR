@@ -668,17 +668,19 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
         else {
           for (unsigned vi = 0; vi < f->nvars; vi++) {
             AirType vt = f->vars[vi].type;
-            if (vt == AIR_I64 || vt == AIR_U64 || vt == AIR_F64 || vt == AIR_F32 ||
-                vt == AIR_BOOL || vt == AIR_SVEC)
+            if (vt == AIR_I64 || vt == AIR_U64 || vt == AIR_I32 || vt == AIR_U32 ||
+                vt == AIR_F64 || vt == AIR_F32 || vt == AIR_BOOL || vt == AIR_SVEC)
               srcs[vi] = (AirCrossSource){
                   .cir = vi + 1u, .type = vt, .local = 1,
-                  .bits = (vt == AIR_BOOL) ? 1u : (vt == AIR_F32) ? 32u : 64u,
-                  .is_unsigned = (vt == AIR_U64 || vt == AIR_BOOL) ? 1u : 0u};
+                  .bits = (vt == AIR_BOOL) ? 1u :
+                          (vt == AIR_I32 || vt == AIR_U32 || vt == AIR_F32) ? 32u : 64u,
+                  .is_unsigned = (vt == AIR_U64 || vt == AIR_U32 || vt == AIR_BOOL) ? 1u : 0u};
           }
         }
       }
       synth = (AirCrossRequest){.source = srcs, .count = f->nvars, .allocate = 1,
-                                .native_scalar_residency = 1};
+                                .native_scalar_residency = 1,
+                                .use_loop_invariants = (f->x64_opt_flags & (AIR_X64_OPT_VIRTUAL_LICM | AIR_X64_OPT_PRIVATE_SCALE_LICM)) != 0};
       use_req = &synth;
     }
     int done = ready && x64_trial_schedule(f, &a, &tgt, sched_mode, use_req, out, relocs, tbaa_trace, &ps);

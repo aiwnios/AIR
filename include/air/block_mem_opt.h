@@ -678,7 +678,12 @@ static inline int air_mem_opt_ssa(AirSsa *ssa, const AirAaFacts *fa,
             const AirMemEntry *e = &avail[j];
             if (!air_mem_same_location(&e->key, &lk)) continue;
             if (e->key.is_float != lk.is_float) continue;
-            if (e->key.type != lk.type) continue;
+            int same_type = (e->key.type == lk.type);
+            int store32_fwd = (e->is_store && lk.width == 4u &&
+                               air_int_width(e->key.type) == 32u &&
+                               (air_int_width(lk.type) == 32u ||
+                                air_int_width(lk.type) == 64u));
+            if (!same_type && !store32_fwd) continue;
             if (!e->is_store && e->key.is_signed != lk.is_signed) continue;
             hit_idx = j;
             break;
@@ -686,31 +691,63 @@ static inline int air_mem_opt_ssa(AirSsa *ssa, const AirAaFacts *fa,
           if (hit_idx >= 0) {
             AirMemEntry e = avail[hit_idx];
             AirValueId rep = air_ssa_root(ssa, e.val);
-            if (rep && !ssa->vals[rep].dead && ssa->vals[rep].type == v->type &&
+            if (rep && !ssa->vals[rep].dead &&
                 ssa->vals[rep].vec_bytes == v->vec_bytes) {
-              if (!e.is_store || lk.width == 8u || lk.is_float ||
-                  air_mem_val_already_extended(ssa, rep, lk.width, lk.is_signed)) {
-                air_ssa_replace_with(ssa, id, rep);
-                st.loads_forwarded++;
-                if (e.is_store) st.store_to_load++;
-                id = nxt;
-                continue;
-              }
-              if (air_int_width(v->type) == 64u &&
-                  air_int_width(ssa->vals[rep].type) == 64u &&
-                  (lk.width == 1u || lk.width == 2u || lk.width == 4u)) {
-                /* Turn narrow store->load into register ZEXT/SEXT in place! */
-                v->op = lk.is_signed ? AIR_SEXT : AIR_ZEXT;
-                v->a = rep;
-                v->b = v->c = 0;
-                v->aux = (int)lk.width;
-                v->imm = 0;
-                v->orig_id = 0;
-                ssa->uses_valid = 0;
-                st.loads_forwarded++;
-                st.store_to_load++;
-                id = nxt;
-                continue;
+              if (ssa->vals[rep].type == v->type) {
+                if (!e.is_store || lk.width == 8u || lk.is_float ||
+                    (air_int_width(v->type) == 32u && lk.width == 4u) ||
+                    air_mem_val_already_extended(ssa, rep, lk.width, lk.is_signed)) {
+                  air_ssa_replace_with(ssa, id, rep);
+                  st.loads_forwarded++;
+                  if (e.is_store) st.store_to_load++;
+                  id = nxt;
+                  continue;
+                }
+                if (air_int_width(v->type) == 64u &&
+                    air_int_width(ssa->vals[rep].type) == 64u &&
+                    (lk.width == 1u || lk.width == 2u || lk.width == 4u)) {
+                  /* Turn narrow store->load into register ZEXT/SEXT in place! */
+                  v->op = lk.is_signed ? AIR_SEXT : AIR_ZEXT;
+                  v->a = rep;
+                  v->b = v->c = 0;
+                  v->aux = (int)lk.width;
+                  v->imm = 0;
+                  v->orig_id = 0;
+                  ssa->uses_valid = 0;
+                  st.loads_forwarded++;
+                  st.store_to_load++;
+                  id = nxt;
+                  continue;
+                }
+              } else if (e.is_store && lk.width == 4u &&
+                         air_int_width(ssa->vals[rep].type) == 32u) {
+                if (air_int_width(v->type) == 64u) {
+                  /* Forward 4-byte I32/U32 store to 4-byte I64/U64 load via SEXT/ZEXT! */
+                  v->op = lk.is_signed ? AIR_SEXT : AIR_ZEXT;
+                  v->a = rep;
+                  v->b = v->c = 0;
+                  v->aux = 4;
+                  v->imm = 0;
+                  v->orig_id = 0;
+                  ssa->uses_valid = 0;
+                  st.loads_forwarded++;
+                  st.store_to_load++;
+                  id = nxt;
+                  continue;
+                } else if (air_int_width(v->type) == 32u) {
+                  /* Forward 4-byte I32<->U32 store to load via register COPY. */
+                  v->op = AIR_COPY;
+                  v->a = rep;
+                  v->b = v->c = 0;
+                  v->aux = 0;
+                  v->imm = 0;
+                  v->orig_id = 0;
+                  ssa->uses_valid = 0;
+                  st.loads_forwarded++;
+                  st.store_to_load++;
+                  id = nxt;
+                  continue;
+                }
               }
             }
           }

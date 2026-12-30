@@ -937,10 +937,26 @@ static inline int air_ssa_licm_pure_cost(const AirSsa *ssa, const AirSsaVal *v) 
     return v->symbol_kind != AIR_SYMBOL_NONE ? 2 : -1;
   case AIR_DATA_ADDR:
     return 2;
-  case AIR_ADD: case AIR_SUB: case AIR_AND: case AIR_OR: case AIR_XOR:
+  case AIR_ADD: case AIR_SUB: {
+    if (air_int_width(v->type) != 64u) return -1;
+    /* Do not hoist base + disp32 address adjustments out of loops: they fold
+     * into [base + disp32] memory operands and hoisting them inflates register
+     * pressure / breaks SLP lane-offset matching (xxhash, stb). */
+    uint64_t k = 0;
+    if (air_ssa_is_const_i64(ssa, v->b, &k) && (int64_t)(int32_t)k == (int64_t)k)
+      return -1;
+    if (v->op == AIR_ADD && air_ssa_is_const_i64(ssa, v->a, &k) &&
+        (int64_t)(int32_t)k == (int64_t)k)
+      return -1;
+    return 1;
+  }
+  case AIR_AND: case AIR_OR: case AIR_XOR:
   case AIR_SHL: case AIR_SHR: case AIR_SAR: case AIR_NEG: case AIR_BNOT:
-  case AIR_ZERO: case AIR_SEXT: case AIR_ZEXT: case AIR_ICMP: case AIR_SELECT:
+  case AIR_SELECT:
     return (air_int_width(v->type) == 64u || v->type == AIR_BOOL) ? 1 : -1;
+  case AIR_ZERO: case AIR_SEXT: case AIR_ZEXT: case AIR_ICMP:
+    /* Cheap locally-folded compares/extensions increase cross-block pressure. */
+    return -1;
   case AIR_MUL: case AIR_UMULHI:
     return air_int_width(v->type) == 64u ? 3 : -1;
   case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD: {

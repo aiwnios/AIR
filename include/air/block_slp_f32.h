@@ -1384,7 +1384,29 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
                   clean = 0;
                 continue;
               }
-              if (op == AIR_STORE || op == AIR_CALL ||
+              if (op == AIR_STORE) {
+                /* Allow idempotent stores to a known private frame slot (e.g.
+                 * out_pixel_index = x*4) that are disjoint from dst/src and not
+                 * read earlier in [b->start..p), so re-executing preamble in
+                 * scal_bk is strictly equivalent. */
+                AirAaAccess st_acc = {0};
+                if (!air_aa_access(&fa, w, p, &st_acc) ||
+                    !st_acc.frame.known || !st_acc.frame_private || !st_acc.width ||
+                    !air_aa_access_disjoint(&st_acc, &dst_acc) ||
+                    !air_aa_access_disjoint(&st_acc, &src_acc)) {
+                  clean = 0;
+                  break;
+                }
+                for (unsigned q = b->start; q < p && clean; q++) {
+                  if (w->v[q].op != AIR_LOAD) continue;
+                  AirAaAccess ld_acc = {0};
+                  if (!air_aa_access(&fa, w, q, &ld_acc) ||
+                      !air_aa_access_disjoint(&st_acc, &ld_acc))
+                    clean = 0;
+                }
+                continue;
+              }
+              if (op == AIR_CALL ||
                   op == AIR_RAW_ASM || op == AIR_ATOMIC_RMW || op == AIR_ATOMIC_CAS ||
                   op == AIR_MEMCPY_SMALL || op == AIR_MEMSET_SMALL ||
                   op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM ||

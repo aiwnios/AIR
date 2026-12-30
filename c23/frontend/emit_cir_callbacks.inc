@@ -15,9 +15,9 @@ struct CCallbacks {
 static bool ccallback_private(const Var *v){
   const FeAttrs *va=fe_var_attrs(v);
   if(v->kind!=V_FUNCTION||!v->internal||!v->native_live||!v->body||v->inline_only||fe_var_lexical_owner(v)||
-     v->has_nested||fe_var_asm_name(v)||fe_var_link_alias(v)||cnoipa(v)||v->x64_isa||
+     v->has_nested||fe_var_asm_name(v)||fe_var_link_alias(v)||cnoipa(v)||
      (va&&(va->weak||va->alias||va->used||va->retain||
-                 va->section||va->returns_twice)))return false;
+                 va->section||va->returns_twice||va->vector_on||va->vector_off)))return false;
   const Type *ft=fe_var_definition_type(v);
   return ft->prototype&&!ft->vararg&&!ft->old_style&&!ft->ms_abi;
 }
@@ -171,7 +171,8 @@ static CCallbacks *ccallbacks(Var *globals){
         const Var *v=p->inputs[j];
         CCallback *src=ccallback_slot(c,v);
         if(src)v=src->depth<round?src->target:NULL;
-        if(!v||!ccallback_private(v)||v==p->param->lexical_owner||(target&&target!=v)){
+        if(!v||!ccallback_private(v)||v==p->param->lexical_owner||
+           v->x64_isa!=p->param->lexical_owner->x64_isa||(target&&target!=v)){
           target=NULL;break;
         }
         target=v;

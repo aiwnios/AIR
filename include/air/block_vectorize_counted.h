@@ -3271,20 +3271,61 @@ static int air_vp_pair_rmw(const AirVpLowerCtx *ctx,unsigned sid,int swapped,
   return 0;
 }
 
+static int air_vp_pair_literal_any(const AirFunction *f,unsigned id,uint64_t n) {
+  if(id>=f->nv || f->v[id].op!=AIR_IMM)return 0;
+  unsigned w=air_int_width(f->v[id].type);
+  if(w==64u)return f->v[id].imm==n;
+  if(w==32u)return (uint32_t)f->v[id].imm==n;
+  return 0;
+}
+
+static int air_vp_pair_zext32_src(const AirVpLowerCtx *ctx,unsigned id,int allow_shr32,
+                                  unsigned *src_out) {
+  const AirFunction *f=ctx->f;
+  id=air_vp_pair_core(ctx,id);
+  if(id>=f->nv||f->v[id].type!=AIR_U64)return 0;
+  const AirValue *v=&f->v[id];
+  if(v->op==AIR_ZEXT && v->aux==4){
+    unsigned s=v->a;
+    for(unsigned n=0;n<6 && s<f->nv;n++){
+      unsigned next=air_vp_resolve_local(ctx,s);
+      if(next!=s){s=next;continue;}
+      if(f->v[s].op==AIR_COPY &&
+         (air_int_width(f->v[s].type)==32u || air_int_width(f->v[s].type)==64u)){
+        s=f->v[s].a;continue;
+      }
+      break;
+    }
+    *src_out=air_vp_pair_core(ctx,s);
+    return 1;
+  }
+  if(v->op==AIR_AND){
+    for(unsigned k=0;k<2;k++){
+      if(air_vp_pair_literal(f,k?v->a:v->b,0xffffffffULL)){
+        *src_out=air_vp_pair_core(ctx,k?v->b:v->a);
+        return 1;
+      }
+    }
+  }
+  if(allow_shr32 && v->op==AIR_SHR && air_vp_pair_literal_any(f,v->b,32)){
+    *src_out=id;
+    return 1;
+  }
+  return 0;
+}
+
 static int air_vp_pair_mul_key(const AirVpLowerCtx *ctx,unsigned id,unsigned x,unsigned *y) {
   const AirFunction *f=ctx->f;
   const AirValue *v=&f->v[id];
   if(v->op!=AIR_MUL||v->type!=AIR_U64)return 0;
   for(unsigned k=0;k<2;k++){
-    const AirValue *lo=&f->v[air_vp_pair_core(ctx,k?v->a:v->b)];
-    const AirValue *hi=&f->v[air_vp_pair_core(ctx,k?v->b:v->a)];
-    if(lo->op!=AIR_ZEXT||hi->op!=AIR_ZEXT||lo->aux!=4||hi->aux!=4||
-       lo->type!=AIR_U64||hi->type!=AIR_U64)continue;
-    unsigned key=air_vp_pair_core(ctx,lo->a);
-    const AirValue *sh=&f->v[air_vp_pair_core(ctx,hi->a)];
-    if(sh->op!=AIR_SHR||sh->type!=AIR_U64||!air_vp_pair_literal(f,sh->b,32)||
-       air_vp_pair_core(ctx,sh->a)!=key)continue;
-    const AirValue *xorv=&f->v[key];
+    unsigned lo_src=0,hi_src=0;
+    if(!air_vp_pair_zext32_src(ctx,k?v->a:v->b,0,&lo_src))continue;
+    if(!air_vp_pair_zext32_src(ctx,k?v->b:v->a,1,&hi_src))continue;
+    const AirValue *sh=&f->v[hi_src];
+    if(sh->op!=AIR_SHR||sh->type!=AIR_U64||!air_vp_pair_literal_any(f,sh->b,32)||
+       air_vp_pair_core(ctx,sh->a)!=lo_src)continue;
+    const AirValue *xorv=&f->v[lo_src];
     if(xorv->op!=AIR_XOR||xorv->type!=AIR_U64)continue;
     unsigned a=air_vp_pair_core(ctx,xorv->a),b=air_vp_pair_core(ctx,xorv->b);
     if(a==x){*y=b;return 1;}
