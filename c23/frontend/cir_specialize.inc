@@ -136,6 +136,11 @@ static bool cir_spec_prune_cfg(CirFn *f) {
       }
       memcpy(b->inst + b->len - 1u, next->inst, next->len * sizeof *b->inst);
       b->len = need;
+      if (b->scope != next->scope || next->scope_mixed) {
+        b->scope = (b->scope_mixed || next->scope_mixed)
+                       ? 0u : cir_scope_lca(f, b->scope, next->scope);
+        b->scope_mixed = 1u;
+      }
       free(next->inst);
       *next = (CirBlock){0};
       pred[dest] = 0;
