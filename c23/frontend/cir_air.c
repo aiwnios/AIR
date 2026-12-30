@@ -203,6 +203,7 @@ typedef struct {
   unsigned stored_value;
   CirType stored_type;
   CirCodeModel code_model;
+  bool x64_gotpcrelx;
   uint8_t tls_exec_mode;
   CirTarget target;
   unsigned fn_align;bool verbose_asm,function_sections,cold_text,hot_text,source_heat_hints,wrapv;
@@ -1571,6 +1572,14 @@ static unsigned lower(Fn *s,const CirInst *i) {
         (vis->visibility==FE_VIS_HIDDEN||vis->visibility==FE_VIS_INTERNAL)) ||
        (!vis&&is_local_data(s->symbols,i->sym)))
       return put(s,AIR_DATA_ADDR,AIR_U64,0,0,(int)symbol(s->symbols,i->sym,false),i->sym_imm);
+    if(s->x64_gotpcrelx&&!i->sym_imm){
+      /* Preserve ELF interposition, undefined weak symbols and address
+       * identity. Emit a real GOT slot reference, not a TU-local pointer
+       * cell. The linker may relax the MOV into LEA in executables. */
+      unsigned v=put(s,AIR_X64_ABS_ADDR32,AIR_U64,0,0,(int)symbol(s->symbols,i->sym,false),0);
+      s->f.v[v].symbol_kind=AIR_SYMBOL_X64_GOTPCRELX;
+      return v;
+    }
     /* An explicit read-only address slot gives the linker a PIC-compatible
        reference even for preemptible or undefined ELF objects/functions. */
     unsigned addr=put(s,AIR_DATA_ADDR,AIR_U64,0,0,(int)symbol(s->symbols,i->sym,true),0);
@@ -3247,13 +3256,14 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
     }
     bool abs=r.kind==AIR_RELOC_X64_ABS32||r.kind==AIR_RELOC_X64_ABS32S||r.kind==AIR_RELOC_X64_TPOFF32;
     bool tls=r.kind==AIR_RELOC_X64_TLSGD||r.kind==AIR_RELOC_X64_TPOFF32||r.kind==AIR_RELOC_X64_GOTTPOFF;
-    if(!abs&&!tls&&r.kind!=AIR_RELOC_X64_DATA&&r.kind!=AIR_RELOC_X64_SHORT_ADDR&&r.kind!=AIR_RELOC_X64_SHORT_CALL)
+    if(!abs&&!tls&&r.kind!=AIR_RELOC_X64_REX_GOTPCRELX&&r.kind!=AIR_RELOC_X64_DATA&&r.kind!=AIR_RELOC_X64_SHORT_ADDR&&r.kind!=AIR_RELOC_X64_SHORT_CALL)
       fe_error((SrcLoc){0},"CIR backend: unsupported relocation %u",r.kind);
     const Sym *sym=&symbols->data[r.id];
     if(tls){
       fputs("\t.type ",out);quoted(out,sym->name);fputs(",@tls_object\n",out);
     }
-    AirIasReloc32 rk=r.kind==AIR_RELOC_X64_TLSGD?AIR_IAS_TLSGD:
+    AirIasReloc32 rk=r.kind==AIR_RELOC_X64_REX_GOTPCRELX?AIR_IAS_REX_GOTPCRELX:
+      r.kind==AIR_RELOC_X64_TLSGD?AIR_IAS_TLSGD:
       r.kind==AIR_RELOC_X64_TPOFF32?AIR_IAS_TPOFF32:
       r.kind==AIR_RELOC_X64_GOTTPOFF?AIR_IAS_GOTTPOFF:
       r.kind==AIR_RELOC_X64_ABS32?AIR_IAS_ABS32:
@@ -3268,7 +3278,7 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
     }else{
       static const char *const kind[]={NULL,"R_X86_64_PC32","R_X86_64_PLT32",
           "R_X86_64_32","R_X86_64_32S","R_X86_64_TLSGD",
-          "R_X86_64_TPOFF32","R_X86_64_GOTTPOFF"};
+          "R_X86_64_TPOFF32","R_X86_64_GOTTPOFF","R_X86_64_REX_GOTPCRELX"};
       fprintf(out,"\t.reloc ., %s, ",kind[rk]);
       if(sym->cell)fputs(name,out);else quoted(out,name);
       fprintf(out,"%+lld\n\t.long 0\n",(long long)addend);
@@ -4338,6 +4348,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   bool scalar_sinks=options&&options->features_valid&&options->aggressive_aot&&
       mod_target==CIR_TARGET_X86_64&&!m->lto&&local_pic&&m->nlinks<=32&&!verify_placement;
   bool void_request=scalar_sinks&&options->x64_void_return;
+  const char *got_policy=getenv("AIR_EXPERIMENTAL_C_GOTPCRELX");
+  bool got_request=got_policy&&!strcmp(got_policy,"1")&&options&&options->features_valid&&
+      options->schedule!=CIR_SCHEDULE_FAST&&mod_target==CIR_TARGET_X86_64&&
+      !m->lto&&local_pic&&!verify_placement;
   bool narrow_request=scalar_sinks&&air_features_test(&native_features,AIR_OPT_FEATURE_NARROW_STORE_LOAD);
   /* This policy belongs to C lowering, not the backend or a serialized IR. */
   air_features_set(&native_features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES,0);
@@ -4559,6 +4573,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
           s.f.x64_icache_tuning=options->x64_icache_tuning;
       }
       s.code_model=options->code_model;
+      s.x64_gotpcrelx=got_request&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.tls_exec_mode=options->tls_exec_mode;
       s.function_sections=options->function_sections;
       if(s.src->ms_abi&&(options->kernel_stack8||s.code_model==CIR_ABSOLUTE_KERNEL||s.target!=CIR_TARGET_X86_64))
@@ -4748,6 +4763,25 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         air_features_set(&s.f.features,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN,1);
         if(s.verbose_asm)fprintf(out,"\t# AIR frame chain %s: no dummy scratch\n",s.src->name);
       }
+    }
+    /* The exact physical-frame observer leaf needs a saved RBP anchor,
+       but no scratch storage. Its only AIR value returns the current
+       frame address; no other stack or physical-register observation
+       exists. Keep the existing frame-chain feature and its veto. */
+    if(options&&options->frame_pointer&&options->features_valid&&
+       air_features_test(&options->features,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN)&&
+       s.f.is_aot&&s.target==CIR_TARGET_X86_64&&
+       !s.src->ms_abi&&!s.src->preserve_none&&!s.src->has_musttail&&
+       s.f.extra_frame==8&&!s.f.frame_size&&!s.f.neg_span&&!s.f.nvars&&
+       !s.f.ncalls&&!s.f.nasms&&!s.f.npins&&!s.f.has_setjmp&&!s.f.x64_gnu_setjmp&&
+       !s.f.x64_realign_rsp&&!s.f.is_vararg&&!s.f.x64_cfi&&!s.f.abi_profile&&
+       !s.f.param_stack&&!s.f.argc&&!s.f.sysv_ret_abi&&!s.f.bc_fail_fn&&
+       s.f.nb==1&&s.f.nv==1&&s.f.block[0].start==0&&s.f.block[0].end==1&&
+       s.f.block[0].exit==AIR_RET&&s.f.block[0].result==0&&
+       s.f.v[0].op==AIR_PIN_GET&&s.f.v[0].type==AIR_U64&&s.f.v[0].aux==5){
+      s.f.extra_frame=0;
+      air_features_set(&s.f.features,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN,1);
+      if(s.verbose_asm)fprintf(out,"\t# AIR physical frame observer %s: no dummy scratch\n",s.src->name);
     }
     if(s.verbose_asm&&s.tail_word_objects)fprintf(out,"\t# AIR tail-word extract %s: objects=%u\n",s.src->name,s.tail_word_objects);
     if(retain_trace){

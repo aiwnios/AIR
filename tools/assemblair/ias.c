@@ -1101,6 +1101,7 @@ static void rawrel(As *a, char *p) {
     RT(R_X86_64_PC32);
     else RT(R_X86_64_PLT32);
     else RT(R_X86_64_GOTPCREL);
+    else RT(R_X86_64_REX_GOTPCRELX);
     else RT(R_X86_64_TLSGD);
     else RT(R_X86_64_GOTTPOFF);
     else RT(R_X86_64_TPOFF32);

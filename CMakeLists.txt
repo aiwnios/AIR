@@ -1232,6 +1232,12 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/static_loop_inline.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_x64_tls_rmw_inline COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_tls_rmw_inline.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_x64_gotpcrelx COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_gotpcrelx.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      set_tests_properties(air_c23_x64_gotpcrelx PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+      add_test(NAME air_c23_x64_tls_symbol_alias COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_tls_symbol_alias.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      set_tests_properties(air_c23_x64_tls_symbol_alias PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
       add_test(NAME air_c23_x64_leaf_frame_chain COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_leaf_frame_chain.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
@@ -1468,6 +1474,9 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_valid_results tests/test_air_valid_results.c)
   target_link_libraries(test_air_valid_results PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_valid_results COMMAND test_air_valid_results)
+  add_executable(test_x64_tls_symbol_provenance tests/test_x64_tls_symbol_provenance.c)
+  target_link_libraries(test_x64_tls_symbol_provenance PRIVATE ${AIR_TEST_LIBRARY})
+  add_test(NAME air_x64_tls_symbol_provenance COMMAND test_x64_tls_symbol_provenance)
   add_executable(test_air_descriptor_init tests/test_air_descriptor_init.c)
   target_link_libraries(test_air_descriptor_init PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_descriptor_init COMMAND test_air_descriptor_init)

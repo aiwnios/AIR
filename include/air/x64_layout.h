@@ -124,7 +124,7 @@ static int x64_patch_rel32(X64Stream *s, unsigned site, int32_t disp) {
   return 1;
 }
 
-enum { X64_REF_TLSGD=5, X64_REF_TPOFF32=6, X64_REF_GOTTPOFF=7 };
+enum { X64_REF_TLSGD=5, X64_REF_TPOFF32=6, X64_REF_GOTTPOFF=7, X64_REF_REX_GOTPCRELX=8 };
 
 typedef struct {
   unsigned site;
@@ -3771,6 +3771,13 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       case AIR_X64_BSR32: case AIR_X64_BSR64: case AIR_X64_BMI: case AIR_X64_CRC32:
       case AIR_F2I: case AIR_F2U: case AIR_BITCAST_F2I:
         op_ok = 1; break;
+      case AIR_PIN_GET:
+        /* An exact current-frame observer reads reserved RBP, never
+           an allocator scratch register. Return it directly in RAX. */
+        op_ok = f->nb==1 && f->nv==1 && v->aux==5 &&
+                v->type==AIR_U64 &&
+                air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN);
+        break;
       case AIR_LOAD:
         op_ok = !((v->aux >> 5) & 1); break;
       case AIR_CALL:
@@ -8327,6 +8334,17 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           unsigned site = s->len;
           x64_put(s, 0, 4);
           if (!x64_record_blob_ref(off, site, v->aux, (int64_t)v->imm, X64_REF_TPOFF32))
+            return 0;
+          x64_store_result_gpr(s, a, L, i, dst);
+          break;
+        }
+        if (v->symbol_kind == AIR_SYMBOL_X64_GOTPCRELX) {
+          if (!f->is_aot || AIR_X64_WIN64 || v->imm) return 0;
+          unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
+          /* REX.W MOV reg,[RIP+disp32], precisely the opcode the ELF
+           * linker can relax to LEA for nonpreemptible definitions. */
+          unsigned site = x64_mov_gottpoff(s, dst);
+          if (!x64_record_blob_ref(off, site, v->aux, 0, X64_REF_REX_GOTPCRELX))
             return 0;
           x64_store_result_gpr(s, a, L, i, dst);
           break;

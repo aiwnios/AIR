@@ -190,8 +190,8 @@ typedef enum {
 } AirVecArithOp;
 #endif
 
-/* Provenance of an AIR_IMM. The numeric immediate alone never identifies a
- * symbol: a value is a symbol identity only when this tag says so. Keep the
+/* Provenance of an immediate or a sealed native address relocation.
+ * The numeric immediate alone never identifies a symbol: a value is a symbol identity only when this tag says so. Keep the
  * tag disjoint from the value so no integer range can alias a symbol. */
 typedef enum {
   AIR_SYMBOL_NONE = 0,
@@ -201,7 +201,9 @@ typedef enum {
   AIR_SYMBOL_WASM_TABLE = 1,
   /* x86-64 ELF TLS offset relocation kinds carried on AIR_X64_ABS_ADDR32. */
   AIR_SYMBOL_X64_TLS_TPOFF = 2,
-  AIR_SYMBOL_X64_TLS_GOTTPOFF = 3
+  AIR_SYMBOL_X64_TLS_GOTTPOFF = 3,
+  /* Native ELF pointer-valued GOT load, carried on AIR_X64_ABS_ADDR32. */
+  AIR_SYMBOL_X64_GOTPCRELX = 4
 } AirSymbolKind;
 
 /* Arithmetic wrap-guarantee flags carried on AirValue.flags (uses existing

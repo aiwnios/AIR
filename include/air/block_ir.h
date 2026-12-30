@@ -682,20 +682,25 @@ static int air_valid(const AirFunction *f) {
         return 0;
       if (v->op == AIR_LADDR && (unsigned)v->aux >= f->nb)
         return 0;
-      /* Symbol provenance: WASM_TABLE is carried on AIR_IMM; x86-64 ELF TLS
-       * relocation kinds (TPOFF/GOTTPOFF) are carried on AIR_X64_ABS_ADDR32.
-       * Reject any other opcode/tag combination so passes cannot keep stale tags. */
-      if (v->symbol_kind != AIR_SYMBOL_NONE) {
-        if (v->type != AIR_I64 && v->type != AIR_U64) return 0;
-        if (v->symbol_kind == AIR_SYMBOL_X64_TLS_TPOFF ||
-            v->symbol_kind == AIR_SYMBOL_X64_TLS_GOTTPOFF) {
-          if (v->op != AIR_X64_ABS_ADDR32) return 0;
-        } else if (v->symbol_kind == AIR_SYMBOL_WASM_TABLE) {
-          if (v->op != AIR_IMM) return 0;
-        } else {
-          return 0;
-        }
+      /* Keep symbolic provenance only on its explicit representation: an
+       * AIR_IMM symbol identity or sealed native GOT address load. */
+      if (v->symbol_kind == AIR_SYMBOL_X64_GOTPCRELX) {
+        if (v->op != AIR_X64_ABS_ADDR32 || v->type != AIR_U64 ||
+            !f->is_aot || v->imm) return 0;
       }
+      /* The native C TLS producer uses an address-relocation opcode for
+       * ELF LE/IE offsets, not a literal. Admit the exact AOT descriptor
+       * through shared flow/SSA; the linker symbol identity stays opaque. */
+      else if (v->symbol_kind == AIR_SYMBOL_X64_TLS_TPOFF ||
+          v->symbol_kind == AIR_SYMBOL_X64_TLS_GOTTPOFF) {
+        if (v->op != AIR_X64_ABS_ADDR32 || v->type != AIR_U64 ||
+            !f->is_aot || v->imm || v->aux < 0 || v->symbol_id ||
+            v->a || v->b || v->c) return 0;
+      } else if (v->symbol_kind == AIR_SYMBOL_WASM_TABLE) {
+        if (v->op != AIR_IMM || (v->type != AIR_I64 && v->type != AIR_U64))
+          return 0;
+      } else if (v->symbol_kind != AIR_SYMBOL_NONE)
+        return 0;
       if (arity >= 1 && !air_operand_defined(f, b->start, i, v->a))
         return 0;
       if (arity >= 2 && !air_operand_defined(f, b->start, i, v->b))

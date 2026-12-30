@@ -29,7 +29,7 @@ typedef struct { unsigned serial, length, alignment, phase; } AirIasSpanProof;
  * zeroed four-byte field with an explicit symbol-relative ELF fixup. */
 typedef enum {
   AIR_IAS_PC32=1, AIR_IAS_PLT32, AIR_IAS_ABS32, AIR_IAS_ABS32S, AIR_IAS_TLSGD,
-  AIR_IAS_TPOFF32, AIR_IAS_GOTTPOFF
+  AIR_IAS_TPOFF32, AIR_IAS_GOTTPOFF, AIR_IAS_REX_GOTPCRELX
 } AirIasReloc32;
 struct AirIasChunk;
 typedef struct AirIasStream {
