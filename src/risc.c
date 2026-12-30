@@ -4,6 +4,7 @@
 #include "air/block_cross_ssa.h"
 #include "air/block_loop_info.h"
 #include "air/block_licm.h"
+#include "air/block_loop_unswitch.h"
 #include "air/block_iv_sr.h"
 #include "air/risc64_layout.h"
 #include "cfg_slot_branches.inc"
@@ -249,8 +250,35 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
   /* Same as x64: slot-branch rewriting can strand blocks after the shared
    * optimizer's cleanup, so drop them before scheduling and emission. */
   if (ok) (void)air_remove_unreachable_blocks(f, &a);
-  if (ok && f->is_aot && air_iv_sr(f, NULL))
-    ok = (f->skip_verify || air_valid(f)) && air_optimize(f, &a);
+  AirFunction loop_copy = {0};
+  int loop_copied = 0;
+  if (ok && f->is_aot && !f->x64_debug && !f->x64_cfi &&
+      !f->block_counts && !f->branch_prob && !f->cir_hazard_certs) {
+    int has_back = 0;
+    for (unsigned k = 0; k < f->nb; ++k)
+      if (air_block_has_backedge(&f->block[k], k)) { has_back = 1; break; }
+    if (has_back && air_loop_opt_copy_begin(f, &loop_copy)) {
+      int lc_changed = 0;
+      if (air_loop_unswitch(&loop_copy, NULL)) {
+        lc_changed = 1;
+        ok = (loop_copy.skip_verify || air_valid(&loop_copy)) &&
+             air_optimize(&loop_copy, &a);
+        if (ok) (void)air_remove_unreachable_blocks(&loop_copy, &a);
+      }
+      if (ok && air_iv_sr(&loop_copy, NULL)) {
+        lc_changed = 1;
+        ok = (loop_copy.skip_verify || air_valid(&loop_copy)) &&
+             air_optimize(&loop_copy, &a);
+      }
+      if (ok && lc_changed) {
+        f = &loop_copy;
+        loop_copied = 1;
+      } else {
+        air_loop_opt_copy_end(&loop_copy);
+        if (!ok) ok = air_optimize(f, &a);
+      }
+    }
+  }
   AirSchedTarget tgt = air_sched_target_default(sched_target);
   tgt.hazard_certs = f->cir_hazard_certs;
   tgt.nhazard_certs = f->ncir_hazard_certs;
@@ -270,6 +298,7 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
   if (ok) ok = air_codegen_risc(rv, f, &a, out, relocs, error);
   else air_compile_fail(error, "RISC optimization or scheduling failed", 0);
   if (ok) risc_cross_try(rv, f, &a, out, relocs);
+  if (loop_copied) air_loop_opt_copy_end(&loop_copy);
   air_release_allocation(&a);
   return ok;
 }

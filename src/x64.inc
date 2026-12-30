@@ -12,6 +12,7 @@
 #include "air/x64_ra_ssa.h"
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
+#include "air/block_loop_unswitch.h"
 #include "air/block_iv_sr.h"
 #include "air/block_tco.h"
 #include "cfg_slot_branches.inc"
@@ -449,8 +450,34 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   /* Slot-branch rewriting above can leave whole blocks unreachable after the
    * shared optimizer's own cleanup already ran; drop them before scheduling. */
   if (ok) (void)air_remove_unreachable_blocks(f, &a);
-  if (ok && f->is_aot && !simd && air_iv_sr(f, NULL))
-    ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
+  AirFunction *orig_f = f;
+  AirFunction loop_copy = {0};
+  int loop_copied = 0;
+  if (ok && f->is_aot && !simd && !f->x64_debug && !f->x64_cfi &&
+      !f->block_counts && !f->branch_prob && !f->cir_hazard_certs) {
+    int has_back = 0;
+    for (unsigned k = 0; k < f->nb; ++k)
+      if (air_block_has_backedge(&f->block[k], k)) { has_back = 1; break; }
+    if (has_back && air_loop_opt_copy_begin(f, &loop_copy)) {
+      int lc_changed = 0;
+      if (air_loop_unswitch(&loop_copy, NULL)) {
+        lc_changed = 1;
+        ok = X64_INTERNAL_VALID(&loop_copy) && air_optimize(&loop_copy, &a);
+        if (ok) (void)air_remove_unreachable_blocks(&loop_copy, &a);
+      }
+      if (ok && air_iv_sr(&loop_copy, NULL)) {
+        lc_changed = 1;
+        ok = X64_INTERNAL_VALID(&loop_copy) && air_optimize(&loop_copy, &a);
+      }
+      if (ok && lc_changed) {
+        f = &loop_copy;
+        loop_copied = 1;
+      } else {
+        air_loop_opt_copy_end(&loop_copy);
+        if (!ok) ok = air_optimize(f, &a);
+      }
+    }
+  }
   /* Honor frontend CIR hazard certificates like the RISC scheduler does. */
   AirSchedTarget tgt = air_sched_target_default(sched_target);
   /* Pressure-aware scheduling budget: compute the actual local GPR and XMM
@@ -479,7 +506,6 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   tgt.nhazard_certs = f->ncir_hazard_certs;
 #if !AIR_X64_WIN64
   AirFunction guarded={0};
-  AirFunction *entry=f;
   if(ok && !simd && !AIR_X64_WIN64 && f->is_aot && f->enable_unroll &&
       (f->x64_opt_flags&AIR_X64_OPT_GLOBAL_REGALLOC)) {
     AirUnrollCaps caps=air_unroll_caps_default();
@@ -513,11 +539,12 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   }
   if(ok&&want_residency&&x64_trial_schedule(f,&a,&tgt,sched_mode,cross,out,relocs,tbaa_trace)) {
     air_release_allocation(&a);
+    if(f!=orig_f){orig_f->x64_frame_base_disp=f->x64_frame_base_disp;
+      orig_f->x64_clob_valid=f->x64_clob_valid;orig_f->x64_clob_gpr=f->x64_clob_gpr;orig_f->x64_clob_xmm=f->x64_clob_xmm;}
 #if !AIR_X64_WIN64
-    if(f==&guarded){entry->x64_frame_base_disp=f->x64_frame_base_disp;
-      entry->x64_clob_valid=f->x64_clob_valid;entry->x64_clob_gpr=f->x64_clob_gpr;entry->x64_clob_xmm=f->x64_clob_xmm;}
     free(guarded.v);free(guarded.block);
 #endif
+    if(loop_copied)air_loop_opt_copy_end(&loop_copy);
     return 1;
   }
   ok=ok&&air_schedule_with_residency(f,&a,&tgt,sched_mode,tbaa_trace?&tbaa_stats:NULL,NULL,NULL);
@@ -537,15 +564,26 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
           air_make_nop(&f->v[i]);
     if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, 1)) {
       air_release_allocation(&a);
+      if (f != orig_f) {
+        orig_f->x64_frame_base_disp = f->x64_frame_base_disp;
+        orig_f->x64_clob_valid = f->x64_clob_valid;
+        orig_f->x64_clob_gpr = f->x64_clob_gpr;
+        orig_f->x64_clob_xmm = f->x64_clob_xmm;
+      }
 #if !AIR_X64_WIN64
-      if (f == &guarded) entry->x64_frame_base_disp = f->x64_frame_base_disp;
       free(guarded.v);
       free(guarded.block);
 #endif
+      if (loop_copied) air_loop_opt_copy_end(&loop_copy);
       return 1;
     }
     if (simd) {
       air_release_allocation(&a);
+#if !AIR_X64_WIN64
+      free(guarded.v);
+      free(guarded.block);
+#endif
+      if (loop_copied) air_loop_opt_copy_end(&loop_copy);
       return 0; /* The caller owns a pristine pre-vectorization retry. */
     }
     AirCross x = {0};
@@ -569,15 +607,16 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   }
   air_cross_dispose(&lowered);
   air_release_allocation(&a);
-#if !AIR_X64_WIN64
-  if(ok && f==&guarded){
-    entry->x64_frame_base_disp=guarded.x64_frame_base_disp;
-    entry->x64_clob_valid=guarded.x64_clob_valid;
-    entry->x64_clob_gpr=guarded.x64_clob_gpr;
-    entry->x64_clob_xmm=guarded.x64_clob_xmm;
+  if (ok && f != orig_f) {
+    orig_f->x64_frame_base_disp = f->x64_frame_base_disp;
+    orig_f->x64_clob_valid = f->x64_clob_valid;
+    orig_f->x64_clob_gpr = f->x64_clob_gpr;
+    orig_f->x64_clob_xmm = f->x64_clob_xmm;
   }
+#if !AIR_X64_WIN64
   free(guarded.v);free(guarded.block);
 #endif
+  if (loop_copied) air_loop_opt_copy_end(&loop_copy);
   return ok;
 }
 
