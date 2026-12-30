@@ -661,7 +661,16 @@ static inline const AirLoopInfo *air_ps_loops(AirPassState *ps) {
     ps->hit_by[AIR_CACHE_IDX_LOOPS]++;
     return &ps->loops;
   }
-  AirFlow *g = air_ps_flow(ps);
+  AirFlow *g = NULL;
+  if ((ps->valid & AIR_CACHE_FLOW) && ps->flow.idom &&
+      !ps->flow_values_dirty && ps->f->nv <= ps->flow_vcap &&
+      ps->flow_has_indirect) {
+    ps->hits++;
+    ps->hit_by[AIR_CACHE_IDX_FLOW]++;
+    g = &ps->flow;
+  } else {
+    g = air_ps_flow(ps);
+  }
   if (!g) {
     ps->valid &= ~(uint32_t)AIR_CACHE_LOOPS;
     return NULL;
@@ -732,7 +741,16 @@ static inline const X64RegionFreq *air_ps_freq_mode(AirPassState *ps, int consis
     ps->hit_by[AIR_CACHE_IDX_FREQ]++;
     return &ps->freq;
   }
-  AirFlow *g = air_ps_flow_mode(ps, consistent ? 1 : 0);
+  AirFlow *g = NULL;
+  if ((ps->valid & AIR_CACHE_FLOW) && ps->flow.idom &&
+      !ps->flow_values_dirty && ps->f->nv <= ps->flow_vcap &&
+      ps->flow_has_indirect && (!consistent || !ps->flow_compressed)) {
+    ps->hits++;
+    ps->hit_by[AIR_CACHE_IDX_FLOW]++;
+    g = &ps->flow;
+  } else {
+    g = air_ps_flow_mode(ps, consistent ? 1 : 0);
+  }
   if (!g) {
     ps->valid &= ~(uint32_t)AIR_CACHE_FREQ;
     return NULL;

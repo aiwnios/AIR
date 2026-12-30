@@ -3654,6 +3654,32 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         if (pick >= 0) {
           a->reg[i] = gpr_pool[pick];
           g_until[pick] = end_use;
+        } else if (!coalesced && f->nb == 1 && !a->has_calls && !f->nasms &&
+                   n_cs_ssa > 0 &&
+                   (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC)) {
+          /* In 1-block leaf functions, spill to unused callee-saved GPRs
+           * before creating stack temp slots (preferring already-opened CS). */
+          int cpick = -1, cspare = -1;
+          for (int ci = 0; ci < n_cs_ssa; ci++) {
+            int cs = cs_ssa[ci];
+            if (cs_until[cs] > i) continue;
+            if (i < last_arg_pos && (incoming_gpr_mask & (1u << (unsigned)cs)))
+              continue;
+            if (crosses_div && (AIR_X64_WORD_DIV_FIXED_MASK & (1u << (unsigned)cs)))
+              continue;
+            if (crosses_sh && cs == 1) continue;
+            if (precise_asm && x64_clobber_blocks_reg(rec, (unsigned)cs, 0))
+              continue;
+            if (cs_ssa_used & (1u << cs)) { cpick = cs; break; }
+            if (cspare < 0) cspare = cs;
+          }
+          if (cpick < 0) cpick = cspare;
+          if (cpick >= 0) {
+            a->reg[i] = cpick;
+            cs_until[cpick] = end_use;
+            cs_ssa_used |= (uint16_t)(1u << cpick);
+            a->saved_gprs |= (uint16_t)(1u << cpick);
+          }
         }
       }
       if (a->reg[i] < 0) {
