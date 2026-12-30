@@ -40,6 +40,7 @@ enum {
   AIR_BLK_HAS_VA_START   = 1u << 10, /* AIR_SYSV_VA_START */
   AIR_BLK_HAS_LOAD_STORE = 1u << 11, /* AIR_LOAD, AIR_STORE */
   AIR_BLK_HAS_FRAME_ADDR = 1u << 12, /* AIR_FRAME_ADDR */
+  AIR_BLK_HAS_DBIT_SEED = 1u << 13, /* extension/constant bitwise candidate summary */
   AIR_BLK_VALID          = 1u << 15  /* block_flags & uses populated by air_liveness_block */
 };
 
@@ -1307,8 +1308,16 @@ static inline void air_liveness_use(AirAllocation *alloc, unsigned id, unsigned 
   if (alloc->uses && alloc->uses[id] < UINT16_MAX) alloc->uses[id]++;
 }
 
+#if AIR_EXPERIMENTAL_DEMAND_BITS
+#include "block_demand_bits_seed.h"
+/* Constant-specialized workers: the disabled path compiles the original
+ * liveness transfer without any per-value demanded-bit work. */
+static inline __attribute__((always_inline)) void air_liveness_block_mode(
+    const AirFunction *f, AirAllocation *alloc,const AirBlock *b,int db) {
+#else
 static void air_liveness_block(const AirFunction *f, AirAllocation *alloc,
                                const AirBlock *b) {
+#endif
   if (b->end > b->start) {
     memset(alloc->last + b->start, 0, (b->end - b->start) * sizeof *alloc->last);
     if (alloc->uses)
@@ -1325,6 +1334,16 @@ static void air_liveness_block(const AirFunction *f, AirAllocation *alloc,
     if (!alloc->last[i]) continue;
     if (v->type == AIR_SVEC) bf |= AIR_BLK_HAS_SVEC;
     switch (v->op) {
+#if AIR_EXPERIMENTAL_DEMAND_BITS
+    case AIR_ZEXT:case AIR_SEXT:case AIR_AND:case AIR_OR:case AIR_XOR:
+      /* The existing opcode dispatch is the sparse seed filter: never call
+       * the seed predicate for any other kind of value. */
+      if(db&&!(bf&AIR_BLK_HAS_DBIT_SEED)){
+        unsigned src;uint64_t changed;
+        if(air_db_seed(f,i,&src,&changed))bf|=AIR_BLK_HAS_DBIT_SEED;
+      }
+      break;
+#endif
     case AIR_CALL: {
       bf |= AIR_BLK_HAS_CALL;
       const AirCall *c = &f->calls[v->aux];
@@ -1371,6 +1390,14 @@ static void air_liveness_block(const AirFunction *f, AirAllocation *alloc,
     if (idx < alloc->bcap) alloc->block_flags[idx] = bf | AIR_BLK_VALID;
   }
 }
+
+#if AIR_EXPERIMENTAL_DEMAND_BITS
+static void air_liveness_block(const AirFunction *f,AirAllocation *alloc,const AirBlock *b) {
+  if(__atomic_load_n(&air_db_policy,__ATOMIC_RELAXED)>0)
+    air_liveness_block_mode(f,alloc,b,1);
+  else air_liveness_block_mode(f,alloc,b,0);
+}
+#endif
 
 static unsigned air_follow_empty(const unsigned *empty_next, unsigned target) {
   for (unsigned hops = 0; hops < 16; hops++) {
