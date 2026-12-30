@@ -194,16 +194,22 @@ static inline AirValueId air_ssa_root_const(const AirSsa *ssa, AirValueId id) {
 /* Follow union-find forwarding links with path compression. */
 static inline AirValueId air_ssa_root(AirSsa *ssa, AirValueId id) {
   if (!ssa || !id || id > ssa->nvals) return 0;
-  AirValueId r = id;
+  AirSsaVal *vals = ssa->vals;
+  const unsigned nvals = ssa->nvals;
+  AirValueId r = id, next = vals[id].root;
+  /* The ordinary case is a canonical value, including most already
+   * resolved operands. Do not enter either path-compression loop. */
+  if (next == id) return id;
   unsigned guard = 0;
-  while (r && r <= ssa->nvals && ssa->vals[r].root != r) {
-    if (++guard > 1024u) return 0;
-    r = ssa->vals[r].root;
+  while (next != r) {
+    if (++guard > 1024u || !next || next > nvals) return 0;
+    r = next;
+    next = vals[r].root;
   }
-  if (!r || r > ssa->nvals) return 0;
   while (id != r) {
-    AirValueId next = ssa->vals[id].root;
-    ssa->vals[id].root = r;
+    next = vals[id].root;
+    if (next == r) break; /* already compressed */
+    vals[id].root = r;
     id = next;
   }
   return r;
@@ -450,9 +456,9 @@ static inline int air_ssa_rebuild_flow(AirSsa *ssa) {
  * On-Demand Def-Use Chains
  * ------------------------------------------------------------------------- */
 
-static inline int air_ssa_record_use(AirSsa *ssa, AirValueId def,
+static inline int air_ssa_record_root_use(AirSsa *ssa, AirValueId def,
                                      AirValueId user, AirBlockId block) {
-  def = air_ssa_root(ssa, def);
+  /* All callers resolve and store the root before recording the use. */
   if (!def) return 1;
   uint32_t need = ssa->nuses + 2u;
   if (need > ssa->use_cap) {
@@ -484,7 +490,7 @@ static inline int air_ssa_rebuild_uses(AirSsa *ssa) {
         AirSsaPhiArg *arg = &ssa->phi_args[pv->arg_first + j];
         if (!ssa->flow.reachable[arg->pred]) continue;
         arg->val = air_ssa_root(ssa, arg->val);
-        if (!air_ssa_record_use(ssa, arg->val, p, b)) return 0;
+        if (!air_ssa_record_root_use(ssa, arg->val, p, b)) return 0;
       }
     }
     for (AirValueId id = bb->first_inst; id; id = ssa->vals[id].next) {
@@ -494,36 +500,36 @@ static inline int air_ssa_rebuild_uses(AirSsa *ssa) {
         AirSsaCall *c = &ssa->calls[v->call_idx];
         if (!c->desc.is_short) {
           v->a = air_ssa_root(ssa, v->a);
-          if (!air_ssa_record_use(ssa, v->a, id, b)) return 0;
+          if (!air_ssa_record_root_use(ssa, v->a, id, b)) return 0;
         }
         for (unsigned j = 0; j < c->desc.nargs; j++) {
           AirValueId *av = &ssa->call_args[c->desc.arg_start + j].val;
           *av = air_ssa_root(ssa, *av);
-          if (!air_ssa_record_use(ssa, *av, id, b)) return 0;
+          if (!air_ssa_record_root_use(ssa, *av, id, b)) return 0;
         }
         if (c->desc.has_vargc_val) {
           c->vargc_ssa = air_ssa_root(ssa, c->vargc_ssa);
-          if (!air_ssa_record_use(ssa, c->vargc_ssa, id, b)) return 0;
+          if (!air_ssa_record_root_use(ssa, c->vargc_ssa, id, b)) return 0;
         }
       } else {
         int ar = air_arity(v->op);
         if (ar >= 1) {
           v->a = air_ssa_root(ssa, v->a);
-          if (!air_ssa_record_use(ssa, v->a, id, b)) return 0;
+          if (!air_ssa_record_root_use(ssa, v->a, id, b)) return 0;
         }
         if (ar >= 2) {
           v->b = air_ssa_root(ssa, v->b);
-          if (!air_ssa_record_use(ssa, v->b, id, b)) return 0;
+          if (!air_ssa_record_root_use(ssa, v->b, id, b)) return 0;
         }
         if (ar == 3) {
           v->c = air_ssa_root(ssa, v->c);
-          if (!air_ssa_record_use(ssa, v->c, id, b)) return 0;
+          if (!air_ssa_record_root_use(ssa, v->c, id, b)) return 0;
         }
       }
     }
     if (air_exit_has_value(bb->exit)) {
       bb->result = air_ssa_root(ssa, bb->result);
-      if (!air_ssa_record_use(ssa, bb->result, 0, b)) return 0;
+      if (!air_ssa_record_root_use(ssa, bb->result, 0, b)) return 0;
     }
   }
   ssa->uses_valid = 1;
