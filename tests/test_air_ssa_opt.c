@@ -617,6 +617,28 @@ static void test_root_and_path_cache(void) {
   assert(!air_mem_path_unclobbered(&graph, NULL, &ms, 1, 3, &alias, 0));
 }
 
+/* The solver's in-place meet is equivalent to the shared by-value lattice
+ * even for unseen/overdefined cells containing nonzero logical fields. */
+static void test_lattice_merge_equivalence(void) {
+  const uint64_t bits[] = {0, 1, UINT64_MAX, UINT64_C(0x80000000),
+                            UINT64_C(0x8000000000000000), UINT64_C(0x1020304050607080)};
+  for (unsigned k = 0; k <= AIR_CLAT_OVER; ++k)
+    for (unsigned t = 0; t < AIR_TYPE_COUNT; ++t)
+      for (unsigned x = 0; x < sizeof bits / sizeof *bits; ++x)
+        for (unsigned m = 0; m <= AIR_CLAT_OVER; ++m)
+          for (unsigned u = 0; u < AIR_TYPE_COUNT; ++u)
+            for (unsigned y = 0; y < sizeof bits / sizeof *bits; ++y) {
+              AirConstLat a = {.kind = k, .type = (AirType)t, .imm = bits[x]};
+              AirConstLat b = {.kind = m, .type = (AirType)u, .imm = bits[y]};
+              AirConstLat expected = air_clat_meet(a, b), actual = a;
+              int changed = air_ssa_clat_merge(&actual, &b);
+              assert(expected.kind == actual.kind && expected.type == actual.type &&
+                     expected.imm == actual.imm);
+              assert(changed == (a.kind != expected.kind || a.type != expected.type ||
+                                 a.imm != expected.imm));
+            }
+}
+
 int main(void) {
   test_debug_line_ownership();
   test_cross_guard_gvn();
@@ -625,6 +647,7 @@ int main(void) {
   test_dominated_load_forwarding();
   test_alias_safety();
   test_root_and_path_cache();
+  test_lattice_merge_equivalence();
   printf("test_air_ssa_opt: all tests passed\n");
   return 0;
 }
