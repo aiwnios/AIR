@@ -475,6 +475,10 @@ def main() -> int:
         assert "R_X86_64_GOTTPOFF" in flt_dealloc and "__tls_get_addr" not in flt_dealloc, flt_dealloc
         assert re.search(r"\bincq\s+", flt_dealloc), flt_dealloc
         assert "call   *" not in flt_dealloc and re.search(r"\bjmp\b.*\n.*ext_free", flt_dealloc), flt_dealloc
+        # TLS AIR_X64_ABS_ADDR32 must pass air_valid() so x64ra allocates cleanly
+        # in caller-saved registers with zero callee-saved pushes and zero stack spills!
+        assert "(%rbp)" not in flt_dealloc, flt_dealloc
+        assert not re.search(r"\bpush\s+%r(bx|1[2-5])\b", flt_dealloc), flt_dealloc
 
         sp.run([gcc, "-O2", str(d / "rmw_host.c"), str(d / "rmw_flt.o"),
                 "-o", str(d / "rmw_test")], check=True)

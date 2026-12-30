@@ -678,11 +678,20 @@ static int air_valid(const AirFunction *f) {
         return 0;
       if (v->op == AIR_LADDR && (unsigned)v->aux >= f->nb)
         return 0;
-      /* Symbol provenance is an AIR_IMM property only. A pass that turns a
-       * tagged value into another opcode must not keep the identity. */
-      if (v->symbol_kind != AIR_SYMBOL_NONE &&
-          (v->op != AIR_IMM || (v->type != AIR_I64 && v->type != AIR_U64)))
-        return 0;
+      /* Symbol provenance: WASM_TABLE is carried on AIR_IMM; x86-64 ELF TLS
+       * relocation kinds (TPOFF/GOTTPOFF) are carried on AIR_X64_ABS_ADDR32.
+       * Reject any other opcode/tag combination so passes cannot keep stale tags. */
+      if (v->symbol_kind != AIR_SYMBOL_NONE) {
+        if (v->type != AIR_I64 && v->type != AIR_U64) return 0;
+        if (v->symbol_kind == AIR_SYMBOL_X64_TLS_TPOFF ||
+            v->symbol_kind == AIR_SYMBOL_X64_TLS_GOTTPOFF) {
+          if (v->op != AIR_X64_ABS_ADDR32) return 0;
+        } else if (v->symbol_kind == AIR_SYMBOL_WASM_TABLE) {
+          if (v->op != AIR_IMM) return 0;
+        } else {
+          return 0;
+        }
+      }
       if (arity >= 1 && !air_operand_defined(f, b->start, i, v->a))
         return 0;
       if (arity >= 2 && !air_operand_defined(f, b->start, i, v->b))
