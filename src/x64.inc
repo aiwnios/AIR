@@ -375,7 +375,7 @@ static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCod
                          AirRelocs *relocs, int simd, int native_aot, AirPassState *ps) {
   int attempted = 0;
   if (simd && x64ra_requested_simd(f, request))
-    return x64_cross_try_mode(f, request, out, relocs, 1, 0, 1, NULL, NULL, NULL);
+    return x64_cross_try_mode(f, request, out, relocs, 1, 0, 1, ps, NULL);
   int edges = native_aot && x64_cross_edge_enabled(f, request, simd);
   if (x64_cross_try_mode(f, request, out, relocs, simd, edges, 0, ps, &attempted)) return 1;
   /* A failed native-private plan must not suppress a working ordinary
