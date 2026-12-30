@@ -300,7 +300,17 @@ static bool wlower(Fn *s,const CirInst *i,unsigned *result){
     out.hi=wop(s,AIR_ADD,umh,cross);
     break;
   }
-  case CIR_DIV:case CIR_MOD:out=wdivide(s,x,y,!uns(t),i->op==CIR_MOD,t.bits);break;
+  case CIR_DIV:case CIR_MOD:
+    if(s->wide_div_helper){
+      /* Inputs are already normalized limb pairs. Return the requested result
+       * in the standard RDX:RAX integer-pair ABI and reuse its private home. */
+      unsigned mode=(i->op==CIR_MOD?1u:0u)|(uns(t)?0u:2u);
+      unsigned args[]={x.lo,x.hi,y.lo,y.hi,rawimm(s,mode)};
+      CirType u=wscalar_type(64),types[]={u,u,u,u,u};
+      *result=call(s,s->wide_div_helper,0,args,types,5,wscalar_type(128),false,0);
+      return true;
+    }
+    out=wdivide(s,x,y,!uns(t),i->op==CIR_MOD,t.bits);break;
   case CIR_SHL:case CIR_SHR:
     if(!awide(l)){*result=normalize(s,wop(s,i->op==CIR_SHL?AIR_SHL:uns(t)?AIR_SHR:AIR_SAR,a,y.lo),t);return true;}
     out=wshift(s,x,awide(r)?y.lo:b,i->op==CIR_SHR,!uns(t));break;

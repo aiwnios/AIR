@@ -179,7 +179,7 @@ int main(int argc,char **argv) {
   int aes_explicit=0, pclmul_explicit=0, crc32_explicit=0;
   int inline_small=-1;
   int rotate_idioms=-1;
-  bool source_heat_hints=true,large_dispatch_leaves=true;
+  bool source_heat_hints=true,large_dispatch_leaves=true,logical_value_chains=true;
   bool tail_handler_homes=true,tail_framed_locals=true,tail_once_blocks=true,tail_word_forward=true;
   bool lowbits_operands=true;
   int inline_branchy=-1,inline_proven_callbacks=-1;
@@ -212,6 +212,7 @@ int main(int argc,char **argv) {
   int x64_scalar_fp_mem=-1;
   bool x64_zext32=true;
   bool ssa_fp_constants=false;
+  bool compact_wide_div=true,abi_transfer=true;
   bool x64_void_return=true,x64_narrow_store_load=true,x64_bucket_layout=false;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   int air_cfg_cleanup=-1; /* Tier default; explicit on/off overrides the final -O. */
@@ -1147,8 +1148,14 @@ int main(int argc,char **argv) {
                         !o.x64_default_ms_abi&&!o.assembler_i386;
   bool native_cross_a64=o.target==FE_TARGET_AARCH64&&active_abi.preset==AIR_ABI_AAPCS64;
   bool native_cross_c=is_native_air&&!emit_wasm&&!o.holyc&&!o.jit&&!kernel;
+  cir_options.compact_wide_div=compact_wide_div&&opt_tier==3&&native_cross_c&&native_cross_x64&&
+    !explicit_mabi&&!module.lto&&cir_options.schedule!=CIR_SCHEDULE_FAST&&
+    !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
   /* A forced frame chain at -O2 still permits private locals and
      bounded dispatch inlining. Keep allocator and frame policy separate. */
+  module.logical_value_chains=logical_value_chains&&opt_tier==3&&native_cross_c&&native_cross_x64&&
+    !module.lto&&!emit_llvm_ir&&!emit_air_bc&&!dump_cir&&cir_options.schedule!=CIR_SCHEDULE_FAST&&
+    !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
   bool tune_dispatch=opt_tier>=3||(opt_tier==2&&native_cross_x64&&cir_options.frame_pointer);
   cir_options.large_dispatch_leaves=large_dispatch_leaves&&module.inline_small&&tune_dispatch&&
     native_cross_c&&o.target==FE_TARGET_X86_64&&active_abi.preset==AIR_ABI_SYSV&&
@@ -1190,6 +1197,10 @@ int main(int argc,char **argv) {
       loop_eligible&&native_cross_option(loop_forward,aggressive));
     if(native_cross_x64)cir_options.cross_licm_o3&=native_ssa_policy;
     cir_options.features_valid=true;
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_X64_ABI_TRANSFER,
+        abi_transfer&&native_cross_x64&&native_cross_c&&opt_tier==3&&!explicit_mabi&&
+        !module.lto&&!debug&&!cir_options.async_unwind&&cir_options.schedule!=CIR_SCHEDULE_FAST&&
+        !cir_options.pgo_gen_path&&!cir_options.pgo_use_path);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES,
         native_cross_x64&&native_cross_c&&cir_options.scoped_mem2reg&&
         (debug||cir_options.frame_pointer)&&!cir_options.async_unwind&&

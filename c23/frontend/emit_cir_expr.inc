@@ -1162,6 +1162,34 @@ static CV cexpr(CL *c,const Expr *e){
       (void)cexpr(c,e->a); /* left-side effects always execute */
       return cint(c,t,e->kind==X_LOR,l);
     }
+    /* Each intermediate && / || result is already the C int 0 or 1.
+       If its only consumer is the next logical operator, branch on the
+       operands instead of materializing a temporary int and converting it
+       back to bool at every join. Do not lower through a source-truth hint
+       or prune a source subtree that may carry effects or an entry label. */
+    if(logical && c->m->logical_value_chains && !e->source_truth &&
+       (e->b->kind==X_LAND||e->b->kind==X_LOR) && !e->b->source_truth &&
+       !cshort_plain(e->b)){
+      CV dst=ctmp(c,t,l);
+      CB end=cblock(c);
+      const Expr *q=e;
+      while((q->kind==X_LAND||q->kind==X_LOR)&&!q->source_truth&&!cshort_plain(q)){
+        bool either=q->kind==X_LOR;
+        CB stop=cblock(c),rhs=cblock(c);
+        ccondition(c,q->a,either?stop:rhs,either?rhs:stop,q->loc);
+        cplace(c,stop,q->loc);
+        cstore(c,t,dst,cint(c,t,either,q->loc),q->loc);
+        cjump(c,end,q->loc);
+        cplace(c,rhs,q->b->loc);
+        q=q->b;
+      }
+      CV value=cexpr(c,q);
+      value=ccast(c,q->type,value,c->boolean,q->loc);
+      cstore(c,t,dst,ccast(c,c->boolean,value,t,q->loc),q->loc);
+      cjump(c,end,q->loc);
+      cplace(c,end,l);
+      return cload(c,t,dst,l);
+    }
     CB yes=cblock(c),no=cblock(c),end=cblock(c);
     /* A vector conditional produces a value. Merge full vectors in a
        promotable temporary instead of forcing both arms to have addresses. */

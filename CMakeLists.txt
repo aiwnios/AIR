@@ -1053,6 +1053,14 @@ if(AIR_BUILD_TESTS)
         add_test(NAME air_c23_guard_branch_fusion COMMAND "${Python3_EXECUTABLE}"
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/guard_branch_fusion.py"
           "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+        add_test(NAME air_c23_abi_transfer COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/abi_transfer.py"
+          "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+        set_tests_properties(air_c23_abi_transfer PROPERTIES TIMEOUT 180)
+        add_test(NAME air_c23_compact_wide_divmod COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/wide_divmod.py"
+          "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+        set_tests_properties(air_c23_compact_wide_divmod PROPERTIES TIMEOUT 240)
         add_test(NAME air_c23_x64_rmw_immediate COMMAND "${Python3_EXECUTABLE}"
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_rmw_immediate.py"
           "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
@@ -1212,6 +1220,10 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_ceval_frame_layout COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/ceval_frame_layout.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_canonical_branch_inputs COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/canonical_branch_inputs.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_logical_value_chains COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/logical_value_chains.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_large_dispatch_leaves COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/large_dispatch_leaves.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_inline_refcount_helpers COMMAND "${Python3_EXECUTABLE}" -B

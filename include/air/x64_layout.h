@@ -2125,8 +2125,16 @@ static void x64_plan_masked_branches(const AirFunction *f, AirAllocation *a,
 static inline int x64_parallel_call_ok(const AirFunction *f, const X64Layout *L,
                                        const AirCall *c) {
   if (f->npins || L->opaque_asm || (c->is_vararg && (AIR_X64_WIN64 || c->x64_ms_abi || c->x64_tls_gd)) ||
-      c->sysv_ret_abi || c->nargs > x64_abi.n_arg_gprs)
+      c->nargs > x64_abi.n_arg_gprs)
     return 0;
+  /* Input parallel moves do not depend on the result being scalar. For
+   * an ordinary SysV two-lane result, use the same mover and then run
+   * the common ABI result delivery (spill normally, or forward). */
+  if(c->sysv_ret_abi && (AIR_X64_WIN64 || air_x87_result_slots(c->sysv_ret_abi) ||
+      c->sysv_ret_abi>=16 || !(c->sysv_ret_abi>>2) ||
+      c->is_vararg || c->x64_ms_abi || c->x64_tls_gd || c->x64_preserve_none ||
+      c->musttail || c->is_sibling_tail || L->abi.explicit_profile ||
+      !air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_ABI_TRANSFER)))return 0;
   for (unsigned j = 0; j < c->nargs; j++)
     if (f->call_args[c->arg_start + j].is_f64 || f->call_args[c->arg_start+j].on_stack.size) return 0;
   return 1;
@@ -7898,7 +7906,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
     int ymm_dirty = 0;
     int zf_val = -1;
     int cmp_val = -1; /* last AIR_ICMP whose full EFLAGS (CMP/TEST) are live */
-    int tail_returned = 0;
+    int tail_returned = 0, abi_return_live = 0;
 
     /* Check if block ends with JNZ of a single-use ICMP that is the last live
      * instruction in the block (so its operands cannot be clobbered before exit). */
@@ -11138,6 +11146,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         if (c->musttail && !is_tail) return 0; /* Never silently degrade the guarantee. */
         if (x64_ordinary_call_pack(c,is_tail) && x64_parallel_call_ok(f, L, c)) {
           if (!x64_parallel_call(s, f, a, L, v, c, off)) return 0;
+          if(c->sysv_ret_abi)goto deliver_abi_result;
           if (scalar_result_used && !x64_call_result_feeds_ext(f, a, b, i)) {
             if (c->ret_f64) x64_store_result_xmm(s, a, L, i, x64_ret_xmm(L, 0));
             else x64_store_result_gpr(s, a, L, i, x64_ret_gpr(L, 0));
@@ -11506,6 +11515,23 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           for(unsigned j=0;j<6;++j)x64_pop(s,restore[j]);
         }
 #endif
+        deliver_abi_result:;
+        /* Preserve ordinary call semantics. A positive producer witness
+         * alone is insufficient: recheck the final IR, identity and ABI
+         * after optimization. No call reload/edge bridge may clobber the
+         * live physical result lanes before the ordinary epilogue. */
+        const AirValue *rh=b->exit==AIR_RET?f->v+b->result:NULL;
+        const X64RaBinding *rb=L->holes?L->holes->residency:NULL;
+        if(!AIR_X64_WIN64&&air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_ABI_TRANSFER)&&
+           c->x64_private_return&&i+1==b->end&&rh&&
+           rh->op==AIR_FRAME_ADDR&&(int64_t)rh->imm==c->sysv_ret_offset&&
+           c->sysv_ret_abi==f->sysv_ret_abi&&!air_x87_result_slots(c->sysv_ret_abi)&&
+           c->sysv_ret_abi<16&&(c->sysv_ret_abi>>2)&&
+           !L->graph_splits&&(!rb||!rb->index||!rb->index[k])&&!f->abi_profile&&
+           !f->nasms&&!f->npins&&!f->has_setjmp&&!f->x64_gnu_setjmp&&
+           !c->x64_preserve_none&&!f->x64_debug&&!f->x64_cfi){
+          abi_return_live=1;break;
+        }
         unsigned x87_count=air_x87_result_slots(c->sysv_ret_abi);
         if(x87_count){
           /* Spill real ST0, then imaginary ST1 for COMPLEX_X87. */
@@ -11625,7 +11651,8 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         }
         unsigned ret_g = x64_ret_gpr(L, 0), ret_x = x64_ret_xmm(L, 0);
         unsigned x87_count=air_x87_result_slots(f->sysv_ret_abi);
-        if(x87_count){
+        if(abi_return_live){ /* Same physical lanes as the incoming call result. */
+        } else if(x87_count){
           unsigned src=x64_read_gpr(s,f,a,L,b->result,L->tmp0);
           /* Load imaginary first so the real component is on top at ret. */
           while(x87_count)x64_x87_mem(s,src,(int32_t)(--x87_count)*16,0);

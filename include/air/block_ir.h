@@ -605,6 +605,10 @@ static int air_valid(const AirFunction *f) {
   for (unsigned j = 0; j < f->ncalls; j++) {
     const AirCall *c = &f->calls[j];
     if (!air_call_descriptor_valid(c) || !air_vec_abi_permitted(f,air_x64_vec_abi_bytes(c->sysv_ret_abi))) return 0;
+    /* This optional C AOT certificate occupies former descriptor padding;
+       legacy producers that never request the feature need not initialize it. */
+    if(air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_ABI_TRANSFER)&&
+       (c->x64_private_return>1||(c->x64_private_return&&!c->sysv_ret_abi)))return 0;
     if (c->arg_start > f->ncall_args ||
         c->nargs > f->ncall_args - c->arg_start ||
         c->vararg_fixed > c->nargs || (!c->is_vararg && c->vararg_fixed))

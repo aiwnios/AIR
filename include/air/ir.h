@@ -437,6 +437,7 @@ typedef struct {
   int vargc_imm;
   unsigned vargc_val;
   uint8_t sysv_ret_abi;
+  uint8_t x64_private_return; /* C producer: this call's fresh result home is directly returned. */
   int32_t sysv_ret_offset; /* logical frame offset of padded result home */
   /* Relocatable x86-64 ELF TLS access. A zero-argument AIR_CALL reserves a
      normal ABI call boundary; the ELF sequence supplies the TLS index in RDI.

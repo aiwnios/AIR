@@ -143,7 +143,7 @@ typedef struct {
   uint8_t private_bytes,vec_bytes;
   bool vec_local:1,is_vec_val:1,vec_local_cand:1,vec_touched:1;
   bool reg_ret_candidate:1,align_call_result:1,sroa_copy_out:1,dead_local:1,shared_frame_slot:1;
-  bool tls_direct_only:1,tls_le:1;
+  bool tls_direct_only:1,tls_le:1,wide_param_home:1;
   unsigned tls_sym_idx;
   bool entry_pointer, reject_pointer, block_value;
   CirType type;
@@ -161,6 +161,9 @@ typedef struct {unsigned value;CirId root,slot,stamp;uint8_t width,byte_off,init
 typedef struct FrameAsmRef {struct FrameAsmRef *next;unsigned raw_index;const char *symbol;int64_t offset;} FrameAsmRef;
 typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
+  unsigned fresh_abi_home,fresh_abi_call_plus1,nabi_homes;
+  struct {unsigned raw,root;int limit;} abi_homes[16];
+  const char *wide_div_helper; /* TU-local scalar helper, native SysV only. */
   CirId *tail_source;uint8_t *tail_shift,*tail_no_store;
   unsigned tail_word_objects;bool tail_word_requested;
   unsigned direct_frame_offsets, colored_frame_saved;
@@ -439,6 +442,7 @@ static unsigned get_vec(Fn *s,CirId id,unsigned vb){
   if(v->is_vec_val&&v->vec_bytes==vb)return get_svec(s,id);
   return put_vec(s,AIR_V128_LOAD,vb,get(s,id),0,0,0);
 }
+static void plan_wide_divmod_params(Fn *s);
 static unsigned frame(Fn *s,uint64_t size,uint64_t align);
 static unsigned get(Fn *s,CirId id) {
   if(!id||id>=s->src->next_id||!s->values[id].block)fe_error(s->at,"CIR backend: undefined value %u",id);
@@ -602,8 +606,14 @@ static unsigned frame(Fn *s,uint64_t size,uint64_t align) {
   uint64_t need=(unsigned)s->f.frame_size+size+(align>8?align-1:0);
   need=(need+7)&~UINT64_C(7);
   if(need>INT_MAX/2)fe_error(s->at,"CIR backend: stack frame too large");
+  int prior=s->f.frame_size;unsigned raw=s->f.nv;
   s->f.frame_size=(int)need;
-  return frame_at(s,-(int)need,align);
+  unsigned addr=frame_at(s,-(int)need,align);
+  if(size==16&&align<=16&&s->src->len==1&&addr<256&&s->nabi_homes<16&&
+     air_function_feature_enabled(&s->f,AIR_OPT_FEATURE_X64_ABI_TRANSFER)){
+    unsigned j=s->nabi_homes++;s->abi_homes[j].raw=raw;s->abi_homes[j].root=addr;s->abi_homes[j].limit=-prior;
+  }
+  return addr;
 }
 static unsigned cast(Fn *s,unsigned a,CirType from,CirType to) {
   if(to.flags&CIR_BOOL)return truth(s,a,from);
@@ -834,6 +844,9 @@ static unsigned call_result(Fn *s,CirId dest,const char *sym,unsigned addr,unsig
     .short_data_idx=sym?(int)symbol(s->symbols,sym,false):0,.is_vararg=variadic,.vararg_fixed=variadic?fixed_slots:0,
     .sysv_ret_abi=(uint8_t)abi,.sysv_ret_offset=result_slot};
   unsigned value=put(s,AIR_CALL,word(s,ret),addr,0,(int)ci,0);
+  if(abi&&!dest&&air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_ABI_TRANSFER)){
+    s->fresh_abi_home=result;s->fresh_abi_call_plus1=value+1;
+  }
   return abi?result:empty_ret?frame(s,1,ret.align):normalize_abi(s,value,ret);
 }
 static unsigned call(Fn *s,const char *sym,unsigned addr,unsigned *args,CirType *types,size_t argc,CirType ret,bool variadic,size_t nfixed) {
@@ -1437,7 +1450,12 @@ static unsigned lower(Fn *s,const CirInst *i) {
     if(s->llvm_module)return lower_llvm_va_arg(s,a,*i->va_type);
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"direct __builtin_va_arg is not supported for this target; use va_arg from <stdarg.h>");
     return va_arg_address(s,a,*i->va_type);
-  case CIR_PARAM:return awide(t)?widen_abi(s,s->args[i->imm],t):normalize_abi(s,s->args[i->imm],t);
+  case CIR_PARAM:
+    /* The register-to-frame ABI adapter already populated a fresh aligned
+       128-bit private pair; this exact-width snapshot needs no second copy. */
+    if(s->values[i->id].wide_param_home&&t.bits==128&&s->param_abi[i->imm]&&
+       !(i->imm<64&&(s->raw_param_mask&(UINT64_C(1)<<i->imm))))return s->args[i->imm];
+    return awide(t)?widen_abi(s,s->args[i->imm],t):normalize_abi(s,s->args[i->imm],t);
   case CIR_STACK_SAVE:
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"dynamic stack allocation (alloca/VLA) is not supported for this target");
     return put(s,AIR_STACK_SAVE,AIR_U64,0,0,0,0);
@@ -1746,7 +1764,14 @@ static unsigned lower(Fn *s,const CirInst *i) {
         x=call_result(s,dest,i->sym,a,args,types,nargs,call_ret,cir_variadic(i),cir_nfixed(i));
         if(s->f.x64_skip_rax_setup&&cir_variadic(i)&&cir_private_direct_call(i))
           s->f.calls[s->f.ncalls-1].x64_skip_rax_setup=1;
-        if(awide(t))x=widen_abi(s,x,t);
+        if(awide(t)){
+          const CirBlock *b=&s->src->blocks[s->cur-1];
+          /* Only the immediate, full-width return consumes the padded slot;
+             nobody can observe its address or require natural alignment. */
+          if(!(t.bits==128&&s->fresh_abi_call_plus1==s->f.nv&&x==s->fresh_abi_home&&
+               b->len>=2&&i==&b->inst[b->len-2]&&b->inst[b->len-1].op==CIR_RETURN&&
+               b->inst[b->len-1].a==i->id))x=widen_abi(s,x,t);
+        }
       }
       if(!dest&&s->f.ncalls&&cir_private_direct_call(i)&&i->sym&&s->callee_effects&&
          cir_callee_is_readonly(s->callee_effects,i->sym)){
@@ -2304,6 +2329,7 @@ static void prepare(Fn *s) {
   if(s->module&&s->module->pair_leaves&&s->target==CIR_TARGET_X86_64&&
      !s->llvm_module&&!s->placement&&!s->module->lto)s->pair=pair_plan(s);
 #endif
+  if(s->wide_div_helper&&s->has_wide_int)plan_wide_divmod_params(s);
   plan_frame_coloring(s, large_frame, private_frame_only);
   if(s->tls_exec_mode&&s->target==CIR_TARGET_X86_64&&
      s->code_model!=CIR_ABSOLUTE_KERNEL&&!c->ms_abi){
@@ -2930,8 +2956,19 @@ static void translate(Fn *s) {
           if(!local_record&&(!s->dispatch_raw_call||!s->dispatch_raw_call[term_value]))
             out->result=put(s,AIR_LOAD,AIR_U64,out->result,0,(int)c->result.size,0);
         }else if(f->sysv_ret_abi&&!air_x87_result_slots(f->sysv_ret_abi)){
-          unsigned dst=frame(s,air_x64_result_home_bytes(f->sysv_ret_abi),8);
-          out->result=copy_object(s,c->result,dst,out->result);
+          /* A fresh register-result home immediately returned by identity
+             already contains both ABI lanes. Never use a caller-chosen
+             destination, a partial object, or anything across a block. */
+          const unsigned last=f->nv-1;
+          if(s->fresh_abi_call_plus1==f->nv&&out->start<=last&&
+             out->result==s->fresh_abi_home&&f->v[last].op==AIR_CALL&&
+             c->result.size==16&&f->sysv_ret_abi<16&&(f->sysv_ret_abi>>2)&&
+             f->calls[f->v[last].aux].sysv_ret_abi==f->sysv_ret_abi){
+            f->calls[f->v[last].aux].x64_private_return=1;
+          }else{
+            unsigned dst=frame(s,air_x64_result_home_bytes(f->sysv_ret_abi),8);
+            out->result=copy_object(s,c->result,dst,out->result);
+          }
         }else if(s->memret){
           if(term_value!=s->return_local&&s->values[term_value].sret_dest!=UINT_MAX)
             out->result=copy_object(s,c->result,return_buffer(s),out->result);
@@ -2959,6 +2996,7 @@ static void translate(Fn *s) {
             c->name,s->shared_cir->n,s->shared_cir->nhomes,
             s->shared_cir->nhazards,s->shared_lowered_count);
 }
+#include "cir_air_abi_transfer.inc"
 #include "cir_air_llvm_module.inc"
 
 static void quoted(FILE *out,const char *sym){
@@ -4159,10 +4197,15 @@ static bool object_neutral_template(const char *p){
   return !*p;
 }
 
+#include "cir_air_wide_divmod.inc"
+
 static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *options,
                               bool no_source_file_asm,PlacementMark **direct_proof, AirIasStream *object){
   if(options&&options->target==CIR_TARGET_AIRBC)
     fe_error((SrcLoc){0},"CIR backend: use the checked bundle emitter for AIRBC");
+  const char *wide_helper=NULL;
+  bool want_wide=options&&options->compact_wide_div&&options->target==CIR_TARGET_X86_64&&
+                 no_source_file_asm&&!m->lto&&!m->file_asm.len, need_wide=false;
   AsmPlacement **placement=m->len?fe_alloc(m->len*sizeof(*placement)):NULL;
   bool verify_placement=false;
   const char *asm_mode=getenv("AIRCC_INTERNAL_AS");
@@ -4172,9 +4215,13 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   for(size_t j=0;j<m->len;j++){
     placement[j]=construct_placement(m->fns[j]);
     verify_placement|=placement[j]&&placement[j]->requires_verification;
-    for(size_t k=0;(!verify_placement||local_pic||object)&&k<m->fns[j]->len;k++)
-      for(size_t i=0;(!verify_placement||local_pic||object)&&i<m->fns[j]->blocks[k].len;i++){
+    bool check_wide=want_wide&&!need_wide&&wide_divmod_eligible(m->fns[j]);
+    for(size_t k=0;(!verify_placement||local_pic||object||check_wide)&&k<m->fns[j]->len;k++)
+      for(size_t i=0;(!verify_placement||local_pic||object||check_wide)&&i<m->fns[j]->blocks[k].len;i++){
         const CirInst *in=&m->fns[j]->blocks[k].inst[i];
+        if(check_wide&&(in->op==CIR_DIV||in->op==CIR_MOD)&&awide(in->type)){
+          need_wide=true;check_wide=false;
+        }
         if(in->op!=CIR_ASM)continue;
         const char *p=in->asm_data->text;
         /* An assembler directive can change binding; plain instructions
@@ -4187,6 +4234,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
           verify_placement=fe_asm_flag_constraint(in->asm_data->ops[j].constraint);
       }
   }
+  if(need_wide)wide_helper=wide_divmod_symbol(m);
   FILE *destination=out;
   char *verified_text=NULL;size_t verified_len=0;
   PlacementMark *proof=NULL;
@@ -4418,6 +4466,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     }
     CirTarget fn_target=mod_target;
     Fn s={.object=parts?&parts[j]:object,.src=m->fns[j],.symbols=&names,.module=m,
+      .wide_div_helper=wide_divmod_eligible(m->fns[j])?wide_helper:NULL,
       .target=fn_target,.fn_align=fn_target!=CIR_TARGET_X86_64?2:4,
       .placement=placement[j],.asm_proof=&proof,.shared_cir=&shared_cir,
       .callee_effects=callee_eff.htab?&callee_eff:NULL,
@@ -4466,6 +4515,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->features_valid&&
          (s.target==CIR_TARGET_X86_64||s.target==CIR_TARGET_AARCH64)) {
         AirFeatures features=native_features;
+        if(s.src->ms_abi||s.src->preserve_none||s.src->gnu_setjmp||s.src->variadic||
+           s.src->has_alloca||s.src->has_musttail||s.placement||m->lto||verify_placement||
+           s.target!=CIR_TARGET_X86_64||!no_source_file_asm)
+          air_features_set(&features,AIR_OPT_FEATURE_X64_ABI_TRANSFER,0);
         s.allow_closed_dispatch=air_features_test(&features,AIR_OPT_FEATURE_WIDE_FLOW);
         air_features_set(&features,AIR_OPT_FEATURE_WIDE_FLOW,0);
         if(s.src->ms_abi||m->lto||verify_placement){
@@ -4669,6 +4722,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.src=&regleaf.fn;
     }
     translate(&s);
+    forward_abi_transfers(&s);
     if(s.pair&&s.verbose_asm)fprintf(out,"\t# AIR pair ABI leaf %s: params=%zu\n",s.src->name,s.src->nparams);
     if(s.verbose_asm&&s.pn_private_entry_homes)fprintf(out,"\t# AIR tail framed locals %s: promoted=%u\n",s.src->name,s.promoted_locals);
     /* Previously a dummy 8-byte reservation forced rbp, costing at least
@@ -5454,6 +5508,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   }
   free(pgo_recs);
   air_pgo_profile_free(&pgo_prof);
+  if(wide_helper)emit_wide_divmod(out,options->async_unwind);
   cir_emit_links(out,m);
   fputs("\t.section .note.GNU-stack,\"\",@progbits\n",out);free(names.local_data);free(names.slots);free(names.data);free(debug_files.paths.data);
   if(direct_proof)*direct_proof=proof;
