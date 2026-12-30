@@ -59,6 +59,7 @@ typedef enum {
   AIR_OPT_FEATURE_CROSS_FIXEDPOINT_LITERALS,
   AIR_OPT_FEATURE_X64_ABI_TRANSFER, /* C AOT: honor proven private SysV ABI transfers. */
   AIR_OPT_FEATURE_C_RECORD_SELECT_INLINE, /* Native C: join plain private records by value. */
+  AIR_OPT_FEATURE_C_PRIVATE_RECORD_COPY, /* exact two-word snapshots in private C helpers */
   AIR_OPT_FEATURE_COUNT
 } AirOptFeatureId;
 enum { AIR_OPT_FEATURE_WORDS = (AIR_OPT_FEATURE_COUNT + 63) / 64 };

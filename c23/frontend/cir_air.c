@@ -167,6 +167,7 @@ typedef struct {
   CirId *tail_source;uint8_t *tail_shift,*tail_no_store;
   unsigned tail_word_objects;bool tail_word_requested;
   unsigned direct_frame_offsets, colored_frame_saved;
+  bool private_record_copy; /* native ordinary two-word record snapshots */
   bool direct_risc_frame_offsets; /* opt-in shared typed PTRADD normalization */
   unsigned *blockmap,*args,cur; SrcLoc at; const CirModule *module;
   const char **raw_text;unsigned raw_cap;FrameAsmRef *frame_asm_refs;
@@ -1626,6 +1627,18 @@ static unsigned lower(Fn *s,const CirInst *i) {
     return 0;
   }
   case CIR_COPY:{
+    /* Read the complete original object before any write. This is a
+     * bytewise snapshot even when src and dst alias; exact-width accesses
+     * preserve padding without touching a byte beyond either object. */
+    if(s->private_record_copy&&t.kind==CIR_AGG&&!t.flags&&t.align<=8&&
+       t.size==s->src->result.size&&t.abi==s->src->result.abi){
+      unsigned tail=(unsigned)t.size-8u;
+      unsigned lo=put(s,AIR_LOAD,AIR_U64,b,0,8,0);
+      unsigned hi=put(s,AIR_LOAD,AIR_U64,byte_offset(s,b,8),0,(int)tail,0);
+      put(s,AIR_STORE,AIR_U64,a,lo,8,0);
+      put(s,AIR_STORE,AIR_U64,byte_offset(s,a,8),hi,(int)tail,0);
+      return a;
+    }
     unsigned before=s->f.ncalls;
     unsigned result=copy_object(s,t,a,b);
     /* Record only the single compiler-synthesized call produced by this
@@ -4374,6 +4387,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   /* Resolve TU policy once. In particular a generic option/feature record
    * may request the load selector, but cannot certify a void result. */
   AirFeatures native_features=options?options->features:(AirFeatures){0};
+  /* Frontend lowering consumes this request; never leak a C-only policy
+   * bit into the generated AIR function or the backend's policy record. */
+  bool record_copy_request=air_features_test(&native_features,AIR_OPT_FEATURE_C_PRIVATE_RECORD_COPY);
+  air_features_set(&native_features,AIR_OPT_FEATURE_C_PRIVATE_RECORD_COPY,0);
   bool scalar_sinks=options&&options->features_valid&&options->aggressive_aot&&
       mod_target==CIR_TARGET_X86_64&&!m->lto&&local_pic&&m->nlinks<=32&&!verify_placement;
   bool void_request=scalar_sinks&&options->x64_void_return;
@@ -4558,6 +4575,17 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->features_valid&&
          (s.target==CIR_TARGET_X86_64||s.target==CIR_TARGET_AARCH64)) {
         AirFeatures features=native_features;
+        /* Keep the general copy operation for non-native, special ABI, debug
+         * and ordinary unrelated functions. No assumptions about aliasing. */
+        const unsigned two_int=AIR_ABI_INTEGER|(AIR_ABI_INTEGER<<2);
+        CirType res=s.src->result;
+        s.private_record_copy=record_copy_request&&
+          s.target==CIR_TARGET_X86_64&&!s.llvm_module&&!s.placement&&no_source_file_asm&&
+          s.src->internal&&s.src->inline_hint&&!s.src->noinline&&!s.src->noipa&&
+          !s.src->ms_abi&&!s.src->preserve_none&&!s.src->gnu_setjmp&&!s.src->variadic&&
+          !s.src->has_alloca&&!s.src->has_musttail&&res.kind==CIR_AGG&&!res.flags&&
+          res.abi==two_int&&res.align<=8&&
+          (res.size==9||res.size==10||res.size==12||res.size==16);
         if(s.src->ms_abi||s.src->preserve_none||s.src->gnu_setjmp||s.src->variadic||
            s.src->has_alloca||s.src->has_musttail||s.placement||m->lto||verify_placement||
            s.target!=CIR_TARGET_X86_64||!no_source_file_asm)
