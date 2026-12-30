@@ -1032,6 +1032,15 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
         int is_load = (v->op == AIR_LOAD);
         int cost = is_load ? (hoist_loads ? 4 : -1) : air_ssa_licm_pure_cost(ssa, v);
         if (cost < 0) { id = nxt; continue; }
+        /* A symbolic/data address is one RIP-relative lea that backends
+         * rematerialize at each use. Hoisting it out of a loop that calls
+         * pins a copy in a callee-saved register or a spill slot for the
+         * whole loop, which costs more than recomputing it. */
+        if (has_call && (v->op == AIR_DATA_ADDR ||
+                         (v->op == AIR_IMM && v->symbol_kind != AIR_SYMBOL_NONE))) {
+          id = nxt;
+          continue;
+        }
 
         /* Every operand must be defined outside the loop (and dominate preheader). */
         int ar = air_arity(v->op);
