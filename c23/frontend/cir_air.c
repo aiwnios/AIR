@@ -3432,8 +3432,8 @@ static void c23_sibling_calls(Fn *s){
       if(cir_returns_twice(&s->src->blocks[j].inst[k]))return;
   for(unsigned j=0;j<f->ncalls;++j){
     const AirCall *c=&f->calls[j];
-    if(!c->is_short||c->is_vararg||c->ret_f64||c->x64_ms_abi||c->x64_tls_gd||
-       (risc&&(c->is_short!=2||c->nargs>8)))return;
+    if(c->is_vararg||c->ret_f64||c->x64_ms_abi||c->x64_tls_gd||
+       (risc&&(!c->is_short||c->is_short!=2||c->nargs>8)))return;
   }
   for(unsigned j=0;j<f->ncall_args;++j)if(f->call_args[j].is_f64)return;
   for(unsigned j=0;j<f->nv;++j){
@@ -3446,24 +3446,53 @@ static void c23_sibling_calls(Fn *s){
      directly: the caller only observes the declared low bits. Try peeling
      just the call's own extension; restore it on every unmarked edge. */
   unsigned *original=fe_alloc(f->nb*sizeof(*original));
+  uint8_t *orig_exit=fe_alloc(f->nb);
+  unsigned *orig_target=fe_alloc(f->nb*sizeof(*orig_target));
   CirType rt=s->src->result;
   if(rt.kind==CIR_VOID){
     for(size_t j=0;j<s->src->len;++j){
       const CirBlock *b=&s->src->blocks[j];
       if(b->len<2)continue;
       const CirInst *term=&b->inst[b->len-1],*call=&b->inst[b->len-2];
-      if(term->op!=CIR_RETURN||term->a||call->op!=CIR_CALL||call->type.kind!=CIR_VOID)continue;
+      if(call->op!=CIR_CALL||
+         (call->type.kind!=CIR_VOID&&call->type.kind!=CIR_INT&&call->type.kind!=CIR_PTR))continue;
       unsigned bi=s->blockmap[j+1];
-      if(bi>=f->nb||f->block[bi].exit!=AIR_RET)continue;
-      unsigned r=f->block[bi].result;
-      if(r>=f->nv||f->v[r].op!=AIR_IMM||f->v[r].imm)continue;
-      unsigned cid=UINT32_MAX;
-      for(unsigned vi=f->block[bi].end;vi-- > f->block[bi].start;){
-        if(f->v[vi].op==AIR_CALL){cid=vi;break;}
-        if(f->v[vi].op!=AIR_NOP&&f->v[vi].op!=AIR_IMM)break;
+      if(bi>=f->nb)continue;
+      if(term->op==CIR_RETURN&&!term->a){
+        if(f->block[bi].exit!=AIR_RET)continue;
+        unsigned r=f->block[bi].result;
+        if(r>=f->nv||f->v[r].op!=AIR_IMM||f->v[r].imm)continue;
+        unsigned cid=UINT32_MAX;
+        for(unsigned vi=f->block[bi].end;vi-- > f->block[bi].start;){
+          if(f->v[vi].op==AIR_CALL){cid=vi;break;}
+          if(f->v[vi].op!=AIR_NOP&&f->v[vi].op!=AIR_IMM)break;
+        }
+        if(cid==UINT32_MAX)continue;
+        original[bi]=r;f->block[bi].result=cid;
+      }else if(term->op==CIR_JUMP&&term->yes>=1&&term->yes<=s->src->len){
+        const CirBlock *tb=&s->src->blocks[term->yes-1];
+        if(tb->len!=1||tb->inst[0].op!=CIR_RETURN||tb->inst[0].a)continue;
+        if(f->block[bi].exit!=AIR_JMP&&f->block[bi].exit!=AIR_NEXT)continue;
+        unsigned tbi=f->block[bi].exit==AIR_JMP?f->block[bi].target:bi+1u;
+        if(tbi>=f->nb||f->block[tbi].exit!=AIR_RET)continue;
+        unsigned tr=f->block[tbi].result;
+        if(tr>=f->nv||f->v[tr].op!=AIR_IMM||f->v[tr].imm)continue;
+        bool pure_ret=true;
+        for(unsigned vi=f->block[tbi].start;vi<f->block[tbi].end;vi++)
+          if(f->v[vi].op!=AIR_NOP&&f->v[vi].op!=AIR_IMM){pure_ret=false;break;}
+        if(!pure_ret)continue;
+        unsigned cid=UINT32_MAX;
+        for(unsigned vi=f->block[bi].end;vi-- > f->block[bi].start;){
+          if(f->v[vi].op==AIR_CALL){cid=vi;break;}
+          if(f->v[vi].op!=AIR_NOP&&f->v[vi].op!=AIR_IMM)break;
+        }
+        if(cid==UINT32_MAX)continue;
+        orig_exit[bi]=(uint8_t)(f->block[bi].exit+1u);
+        orig_target[bi]=f->block[bi].target;
+        original[bi]=f->block[bi].result;
+        f->block[bi].exit=AIR_RET;
+        f->block[bi].result=cid;
       }
-      if(cid==UINT32_MAX)continue;
-      original[bi]=r;f->block[bi].result=cid;
     }
   }else if(rt.kind==CIR_INT&&!(rt.flags&CIR_BOOL)&&(rt.bits==8||rt.bits==16||rt.bits==32)){
     for(size_t j=0;j<s->src->len;++j){
@@ -3480,9 +3509,19 @@ static void c23_sibling_calls(Fn *s){
     }
   }
   air_mark_sibling_tail_calls(f);
-  for(unsigned j=0;j<f->nb;++j)if(original[j]&&f->v[original[j]].op!=AIR_NOP)
-    f->block[j].result=original[j];
-  free(original);
+  for(unsigned j=0;j<f->nb;++j){
+    if(orig_exit[j]){
+      unsigned cid=f->block[j].result;
+      if(cid>=f->nv||f->v[cid].op!=AIR_CALL||!f->calls[f->v[cid].aux].is_sibling_tail){
+        f->block[j].exit=(AirExit)(orig_exit[j]-1u);
+        f->block[j].target=orig_target[j];
+        f->block[j].result=original[j];
+      }
+    }else if(original[j]&&f->v[original[j]].op!=AIR_NOP){
+      f->block[j].result=original[j];
+    }
+  }
+  free(orig_exit);free(orig_target);free(original);
 }
 /* These machine passes operate on compiler-owned virtual slots,
    never C storage. Keep the first use independent of opaque control paths
@@ -4866,20 +4905,17 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
        air_features_test(&options->features,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN)&&
        (s.direct_scalar_homes||regleaf.inst)&&s.f.is_aot&&s.target==CIR_TARGET_X86_64&&
        !s.src->ms_abi&&!s.src->preserve_none&&!s.src->has_musttail&&
-       s.f.extra_frame==8&&!s.f.frame_size&&!s.f.neg_span&&
+       s.f.extra_frame==8&&!s.f.frame_size&&!s.f.neg_span&&!s.has_frame_address&&
        s.f.ncalls&&!s.f.nasms&&!s.f.npins&&!s.f.has_setjmp&&!s.f.x64_gnu_setjmp&&
        !s.f.x64_realign_rsp&&!s.f.is_vararg&&!s.f.x64_cfi&&!s.f.abi_profile&&
        !s.f.param_stack&&s.f.argc<=6&&!s.f.sysv_ret_abi&&!s.f.bc_fail_fn){
-      bool all_sibling=true;
-      for(unsigned ci=0;ci<s.f.ncalls;ci++)
-        if(!s.f.calls[ci].is_sibling_tail){all_sibling=false;break;}
       int user_frame=0;
-      for(unsigned vi=0;vi<s.f.nv&&all_sibling;vi++)switch(s.f.v[vi].op){
+      for(unsigned vi=0;vi<s.f.nv;vi++)switch(s.f.v[vi].op){
         case AIR_FRAME_ADDR:case AIR_PIN_GET:case AIR_PIN_SET:case AIR_PIN_ADDR:
         case AIR_STACK_ALLOC:case AIR_STACK_SAVE:case AIR_STACK_RESTORE:user_frame=1;break;
         default:break;
       }
-      if(all_sibling&&!user_frame){
+      if(!user_frame){
         s.f.extra_frame=0;
         air_features_set(&s.f.features,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN,1);
       }
