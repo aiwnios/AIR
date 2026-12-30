@@ -3308,7 +3308,24 @@ static void residency_s4_abi_asm_win64(void) {
   }
 }
 
+static void resource_shaped_ra(void) {
+  /* Same values: sparse large blocks fit, but the dense live-name matrix
+   * does not. Reject invalid representation sizes before multiplication. */
+  assert(x64ra_fits_shape(65536,4096,4096,0));
+  assert(x64ra_fits_shape(75000,6000,128,0));
+  assert(!x64ra_fits_shape(75000,6000,8192,0));
+  assert(x64ra_fits_shape(140000,9000,256,1));
+  assert(!x64ra_fits_shape(~0u,~0u,~0u,1));
+  assert(!x64ra_fits_shape(32,0,1,0));
+  X64RaObj obj[2]={0};
+  X64RaBank bank={.n=1,.obj=obj,.seg_limit=257};
+  for(unsigned j=0;j<257;j++)assert(x64ra_seg(&bank,1,2*j,2*j+1));
+  assert(bank.cap==258&&!x64ra_seg(&bank,1,999,1000)&&bank.ns==257);
+  free(bank.seg);
+}
+
 int main(void) {
+  resource_shaped_ra();
   residency_s4_abi_asm_win64();
   residency_debug_cfi_pgo_parity();
   residency_folded_frame_subbyte();

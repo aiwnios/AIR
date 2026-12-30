@@ -28,9 +28,9 @@ typedef struct {
   X64RaLink *link; unsigned nlink,link_cap,open_count[16],pair_moves;
   X64RaObj *obj; X64RaSeg *seg;
   uint32_t (*prices)[16]; unsigned nprice,price_cap;
-  unsigned n,ns,cap,tree[2][16];
+  unsigned n,ns,cap,seg_limit,tree[2][16];
   uint64_t occ[2][16];
-  uint16_t bcnt[2][16][64];
+  uint32_t bcnt[2][16][64];
   uint8_t occ_shift,occ_ready;
   uint16_t saved,opened;
   uint64_t budget,open_cost,exchanges,relocations;int trace;
@@ -50,9 +50,11 @@ static inline unsigned x64ra_hash(unsigned a) {
   a^=a>>16;a*=0x7feb352du;a^=a>>15;a*=0x846ca68bu;return a^(a>>16);
 }
 static inline int x64ra_seg(X64RaBank *p,unsigned id,unsigned start,unsigned end) {
-  if(!id||id>p->n||start>=end||p->ns>=262144u)return 0;
+  unsigned limit=p->seg_limit?p->seg_limit:262144u;
+  if(!id||id>p->n||start>=end||p->ns>=limit)return 0;
   if(p->ns+1>=p->cap){
     unsigned cap=p->cap?p->cap*2u:256u;
+    if(cap>limit+1u)cap=limit+1u;
     X64RaSeg *s=(X64RaSeg*)realloc(p->seg,(size_t)cap*sizeof *s);
     if(!s)return 0;
     p->seg=s;p->cap=cap;
@@ -217,14 +219,14 @@ static inline void x64ra_color(X64RaBank *p,unsigned id,int r) {
     unsigned c=o->cls;
     if(r<0){
       unsigned old=(unsigned)o->color;
-      uint16_t *cnt=p->bcnt[c][old];uint64_t mask=p->occ[c][old];
+      uint32_t *cnt=p->bcnt[c][old];uint64_t mask=p->occ[c][old];
       for(uint64_t m=o->span;m;m&=m-1u){
         unsigned b=(unsigned)__builtin_ctzll(m);
         if(!--cnt[b])mask&=~(UINT64_C(1)<<b);
       }
       p->occ[c][old]=mask;
     }else{
-      uint16_t *cnt=p->bcnt[c][r];uint64_t mask=p->occ[c][r];
+      uint32_t *cnt=p->bcnt[c][r];uint64_t mask=p->occ[c][r];
       for(uint64_t m=o->span;m;m&=m-1u){
         unsigned b=(unsigned)__builtin_ctzll(m);
         if(!cnt[b]++)mask|=UINT64_C(1)<<b;
@@ -358,7 +360,7 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
           sp|=x64ra_seg_bits(p->seg[k].start,p->seg[k].end,sh);
         o->span=sp;
         if(o->color>=0&&sp){
-          uint16_t *cnt=p->bcnt[o->cls][o->color];uint64_t mask=p->occ[o->cls][o->color];
+          uint32_t *cnt=p->bcnt[o->cls][o->color];uint64_t mask=p->occ[o->cls][o->color];
           for(uint64_t m=sp;m;m&=m-1u){unsigned b=(unsigned)__builtin_ctzll(m);if(!cnt[b]++)mask|=UINT64_C(1)<<b;}
           p->occ[o->cls][o->color]=mask;
         }
