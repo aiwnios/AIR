@@ -2298,9 +2298,17 @@ static void prepare(Fn *s) {
     free(vec_cast_src);
   }
   if(s->promote_entry_locals){
+    /* Retain the single private scalar writer for an unread home. The
+       same complete-use proof (including hidden/derived operands) that
+       admits read-bearing entry homes still applies; lowering keeps the
+       RHS effects but does not allocate or write the unused address. */
+    bool dead_entry=s->module&&s->module->dead_entry_homes&&
+      s->target==CIR_TARGET_X86_64&&s->f.is_aot&&!s->debug&&!s->llvm_module&&
+      !s->placement&&!s->has_frame_address&&!c->ms_abi&&!c->preserve_none&&
+      !c->has_musttail&&!c->noipa&&c->len==1;
     for(unsigned n=1;n<c->next_id;n++){
       Value *v=&s->values[n];
-      if(!v->entry_candidate||!v->entry_read||!v->private_bytes)v->scalar_writer=0;
+      if(!v->entry_candidate||(!v->entry_read&&!dead_entry)||!v->private_bytes)v->scalar_writer=0;
       else if(v->exported){
         /* Any interblock use of the local address now consumes only the
            store operand, whose entry definition dominates the read. */

@@ -322,6 +322,8 @@ typedef struct {
   bool tail_once_blocks; /* preserve_none mandatory-handler source blocks */
   bool logical_value_chains; /* Materialize nested short-circuit C values only once. */
   bool bitfield_span_loads; /* Narrow regular pointer-based unsigned bit-field loads at native O3. */
+  bool dead_entry_homes; /* Elide unread scalar homes using the existing private-use proof. */
+  bool sroa_small_partitions; /* Fully covered ordinary private 12-byte record copies. */
   bool record_select_inline; /* O3 native small by-value record joins. */
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */

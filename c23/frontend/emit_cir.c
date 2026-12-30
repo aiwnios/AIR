@@ -297,7 +297,8 @@ static CV ctmp(CL *c,Type *t,SrcLoc l){
   }
   if(c->m->sroa_word_copy_out&&!c->inline_active&&!c->fn_escape_barrier&&
      t->kind==TY_STRUCT&&
-     t->size>=16&&t->size<=32&&align>=8){
+     ((t->size>=16&&t->size<=32&&align>=8)||
+      (t->size==12&&align==4&&c->m->sroa_small_partitions))){
     unsigned budget=32;
     if(cplain_snapshot_type(t,&budget))loc_inst.subop|=CIR_LOCAL_PLAIN_WORD_RECORD;
   }

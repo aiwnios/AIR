@@ -67,6 +67,8 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("tail-once-blocks", tail_once_blocks, false) \
   X("private-record-copy", private_record_copy, false) \
   X("bitfield-span-loads", bitfield_span_loads, false) \
+  X("dead-entry-homes", dead_entry_homes, false) \
+  X("sroa-small-partitions", sroa_small_partitions, false) \
   X("record-select-inline", record_select_inline, false) \
   X("large-dispatch-leaves", large_dispatch_leaves, false) \
   X("inline-branchy", inline_branchy, 0) \

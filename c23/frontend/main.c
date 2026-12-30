@@ -180,6 +180,7 @@ int main(int argc,char **argv) {
   int inline_small=-1;
   int rotate_idioms=-1;
   bool record_select_inline=true,private_record_copy=true,bitfield_span_loads=true;
+  bool dead_entry_homes=true,sroa_small_partitions=true;
   bool source_heat_hints=true,large_dispatch_leaves=true,logical_value_chains=true;
   bool tail_handler_homes=true,tail_framed_locals=true,tail_once_blocks=true,tail_word_forward=true;
   bool lowbits_operands=true;
@@ -1174,6 +1175,12 @@ int main(int argc,char **argv) {
     opt_tier==3&&!debug&&!kernel&&!explicit_mabi&&!module.lto&&!emit_llvm_ir&&!emit_air_bc&&!dump_cir&&
     !cir_options.async_unwind&&cir_options.schedule!=CIR_SCHEDULE_FAST&&
     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+  bool short_home_policy=native_cross_x64&&native_cross_c&&
+    opt_tier==3&&!debug&&!kernel&&!explicit_mabi&&!module.lto&&!emit_llvm_ir&&!emit_air_bc&&!dump_cir&&
+    !cir_options.async_unwind&&cir_options.schedule!=CIR_SCHEDULE_FAST&&
+    !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+  module.dead_entry_homes=dead_entry_homes&&short_home_policy;
+  module.sroa_small_partitions=sroa_small_partitions&&short_home_policy;
   bool tune_dispatch=opt_tier>=3||(opt_tier==2&&native_cross_x64&&cir_options.frame_pointer);
   cir_options.large_dispatch_leaves=large_dispatch_leaves&&module.inline_small&&tune_dispatch&&
     native_cross_c&&o.target==FE_TARGET_X86_64&&active_abi.preset==AIR_ABI_SYSV&&

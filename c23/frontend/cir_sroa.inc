@@ -713,6 +713,8 @@ static bool cir_sroa_function_mode(CirFn *fn,bool label_policy,bool copy_out,boo
          * split the destination using its newly exposed field definitions. */
         if (ssa_copy_out && copy_out && sc >= 0 && sc != dc &&
             cands[sc].word_record && !cands[sc].word_only &&
+            (cands[sc].local_size>=16 ||
+             (dc>=0 && cands[dc].word_record && !cands[dc].word_only)) &&
             !cands[sc].copy_out && !cands[sc].word_copies &&
             cands[sc].full_copies < 8 && !ptr_off[i->b] &&
             (dc < 0 || !ptr_off[i->a]) && i->type.kind == CIR_AGG &&
