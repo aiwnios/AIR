@@ -1,0 +1,500 @@
+/* Unit tests for unified canonical AirSsa fixpoint optimizer (block_ssa_opt.h
+ * + block_mem_opt.h):
+ *   1. Cross-guard GVN: reuse `r << 5` across `if (cond) return 0;` guard
+ *   2. SCCP constant propagation + branch/switch folding + dead edge pruning
+ *   3. Unified SSA LICM: hoist loop-invariant pure op & invariant load (with
+ *      lazy split preheader on zero-trip guarded loop)
+ *   4. Dominated load forwarding across guards (`p->seg`) + store-to-load + DSE
+ *   5. Alias safety: calls, volatile accesses, aliasing stores, and loop-backedge
+ *      clobbers MUST block load forwarding!
+ */
+#define _GNU_SOURCE
+#undef NDEBUG
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "air/air.h"
+#include "air/block_ssa_opt.h"
+#include "air/interpret.h"
+
+#if defined(__linux__) && defined(__x86_64__)
+#include <sys/mman.h>
+static uint64_t jit_run2(const AirFunction *f, uint64_t a0, uint64_t a1) {
+  AirMachineCode mc = {0};
+  assert(air_compile_copy(AIR_TARGET_X64_SYSV, f, &mc));
+  assert(mc.size > 0);
+  void *p = mmap(NULL, mc.size, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(p != MAP_FAILED);
+  memcpy(p, mc.bytes, mc.size);
+  assert(!mprotect(p, mc.size, PROT_READ | PROT_EXEC));
+  uint64_t (*fn)(uint64_t, uint64_t) = (uint64_t (*)(uint64_t, uint64_t))p;
+  uint64_t r = fn(a0, a1);
+  assert(!munmap(p, mc.size));
+  air_machine_code_dispose(&mc);
+  return r;
+}
+#endif
+
+static uint64_t interp_mem(const AirFunction *f, const uint64_t *args,
+                           size_t argc) {
+  uint64_t res = 0;
+  AirInterpretStatus st = air_interpret_memory(f, args, argc, 100000u, 4096u, &res);
+  assert(st == AIR_INTERPRET_OK);
+  return res;
+}
+
+static unsigned count_op(const AirFunction *f, AirOp op) {
+  unsigned n = 0;
+  for (unsigned i = 0; i < f->nv; i++)
+    if (f->v[i].op == op) n++;
+  return n;
+}
+
+/* 1. Cross-guard GVN:
+ *    t1 = r << 5;
+ *    if (t1 == 0) return 0;
+ *    t2 = r << 5;   // MUST be reused from t1!
+ *    return t2 + 7;
+ */
+static void test_cross_guard_gvn(void) {
+  uint8_t pf[] = {0};
+  AirVar vars[] = {{.type = AIR_U64}};
+  AirValue v[] = {
+      /* b0: var0 = arg0; t1 = arg0 << 5; jnz(t1, b2, b1) */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 0, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 5},
+      {.op = AIR_SHL, .type = AIR_U64, .a = 0, .b = 2},
+      /* b1 (early return 0) */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+      /* b2 (after guard): recompute r << 5 with fresh VGET and fresh IMM(5) */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 5},
+      {.op = AIR_SHL, .type = AIR_U64, .a = 5, .b = 6},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 7},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 7, .b = 8},
+  };
+  AirBlock b[] = {
+      {.start = 0, .end = 4, .exit = AIR_JNZ, .result = 3, .target = 2, .target_false = 1, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+      {.start = 4, .end = 5, .exit = AIR_RET, .result = 4},
+      {.start = 5, .end = 10, .exit = AIR_RET, .result = 9},
+  };
+  AirFunction f = {
+      AIR_LITERAL(v, b),
+      .vars = vars, .nvars = 1,
+      .argc = 1, .param_f64 = pf,
+  };
+  assert(air_valid(&f));
+  assert(count_op(&f, AIR_SHL) == 2);
+
+  AirSsa ssa;
+  assert(air_ssa_build(&f, &ssa));
+  AirSsaOptStats st = {0};
+  assert(air_ssa_optimize(&ssa, NULL, &st));
+  assert(st.gvn_reused >= 1);
+  assert(air_ssa_verify(&ssa));
+
+  AirFunction out;
+  assert(air_ssa_destroy(&ssa, &out));
+  assert(count_op(&out, AIR_SHL) == 1); /* second `r << 5` eliminated! */
+
+  uint64_t cases[] = {0, 1, 3, 100};
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    uint64_t exp = interp_mem(&f, &cases[i], 1);
+    assert(interp_mem(&out, &cases[i], 1) == exp);
+  }
+
+  air_ssa_destroy_free(&out);
+  air_ssa_free(&ssa);
+}
+
+/* 2. SCCP constant propagation + JNZ branch folding + unreachable block pruning. */
+static void test_sccp_branch_fold(void) {
+  uint8_t pf[] = {0};
+  AirVar vars[] = {{.type = AIR_U64}};
+  AirValue v[] = {
+      /* b0: x = 42; cond = (x == 42); jnz(cond, b2, b1) */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 42},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 0, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 42},
+      {.op = AIR_ICMP, .type = AIR_U64, .a = 0, .b = 2, .aux = AIR_CC_EQ},
+      /* b1 (dead false arm): x = arg0 + 999 */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 999},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 4, .b = 5},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 6, .imm = 0},
+      /* b2 (live true arm): x = x + 8 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 8},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 8, .b = 9},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 10, .imm = 0},
+      /* b3 (join): return x * 2 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 2},
+      {.op = AIR_MUL, .type = AIR_U64, .a = 12, .b = 13},
+  };
+  AirBlock b[] = {
+      {.start = 0, .end = 4, .exit = AIR_JNZ, .result = 3, .target = 2, .target_false = 1, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+      {.start = 4, .end = 8, .exit = AIR_JMP, .target = 3},
+      {.start = 8, .end = 12, .exit = AIR_JMP, .target = 3},
+      {.start = 12, .end = 15, .exit = AIR_RET, .result = 14},
+  };
+  AirFunction f = {
+      AIR_LITERAL(v, b),
+      .vars = vars, .nvars = 1,
+      .argc = 1, .param_f64 = pf,
+  };
+  assert(air_valid(&f));
+
+  AirSsa ssa;
+  assert(air_ssa_build(&f, &ssa));
+  AirSsaOptStats st = {0};
+  assert(air_ssa_optimize(&ssa, NULL, &st));
+  assert(st.sccp_branches >= 1);
+  assert(st.sccp_consts >= 2);
+  assert(!ssa.flow.reachable[1]); /* b1 pruned! */
+  assert(air_ssa_verify(&ssa));
+
+  AirFunction out;
+  assert(air_ssa_destroy(&ssa, &out));
+  assert(out.nb == 3); /* b1 dropped! */
+  assert(count_op(&out, AIR_MUL) == 0); /* folded to 100! */
+  uint64_t a0 = 12345;
+  assert(interp_mem(&f, &a0, 1) == 100u);
+  assert(interp_mem(&out, &a0, 1) == 100u);
+
+  air_ssa_destroy_free(&out);
+  air_ssa_free(&ssa);
+}
+
+/* 3. Unified SSA LICM: zero-trip guarded loop computing invariant `a1 * 7`
+ *    inside body -> hoisted to lazy split preheader! */
+static void test_ssa_licm_split_preheader(void) {
+  uint8_t pf[] = {0, 0};
+  /* vars: 0=i, 1=sum, 2=n, 3=k */
+  AirVar vars[] = {
+      {.type = AIR_U64}, {.type = AIR_U64},
+      {.type = AIR_U64}, {.type = AIR_U64},
+  };
+  AirValue v[] = {
+      /* b0 (zero-trip guard): if (a0 > 0) goto b1 else goto b2 */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 2, .imm = 0}, /* i = 0 */
+      {.op = AIR_VSET, .type = AIR_U64, .a = 2, .imm = 1}, /* sum = 0 */
+      {.op = AIR_VSET, .type = AIR_U64, .a = 0, .imm = 2}, /* n = a0 */
+      {.op = AIR_VSET, .type = AIR_U64, .a = 1, .imm = 3}, /* k = a1 */
+      {.op = AIR_ICMP, .type = AIR_U64, .a = 0, .b = 2, .aux = AIR_CC_UGT},
+      /* b1 (loop header/body): sum += (k * 7) + i; i++; if (i < n) goto b1 else b2 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 3},         /* 8: k */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 7},          /* 9: 7 */
+      {.op = AIR_MUL, .type = AIR_U64, .a = 8, .b = 9},    /* 10: INVARIANT k*7 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},         /* 11: i */
+      {.op = AIR_ADD, .type = AIR_U64, .a = 10, .b = 11},  /* 12 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},         /* 13: sum */
+      {.op = AIR_ADD, .type = AIR_U64, .a = 13, .b = 12},  /* 14 */
+      {.op = AIR_VSET, .type = AIR_U64, .a = 14, .imm = 1},/* 15 */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 1},          /* 16 */
+      {.op = AIR_ADD, .type = AIR_U64, .a = 11, .b = 16},  /* 17: i+1 */
+      {.op = AIR_VSET, .type = AIR_U64, .a = 17, .imm = 0},/* 18 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 2},         /* 19: n */
+      {.op = AIR_ICMP, .type = AIR_U64, .a = 17, .b = 19, .aux = AIR_CC_ULT}, /* 20 */
+      /* b2 (exit): return sum */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+  };
+  AirBlock b[] = {
+      {.start = 0, .end = 8, .exit = AIR_JNZ, .result = 7, .target = 1, .target_false = 2, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+      {.start = 8, .end = 21, .exit = AIR_JNZ, .result = 20, .target = 1, .target_false = 2, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+      {.start = 21, .end = 22, .exit = AIR_RET, .result = 21},
+  };
+  AirFunction f = {
+      AIR_LITERAL(v, b),
+      .vars = vars, .nvars = 4,
+      .argc = 2, .param_f64 = pf,
+  };
+  assert(air_valid(&f));
+
+  AirSsa ssa;
+  assert(air_ssa_build(&f, &ssa));
+  AirSsaOptStats st = {0};
+  assert(air_ssa_optimize(&ssa, NULL, &st));
+  assert(st.licm_hoists >= 1);
+  assert(st.licm_splits >= 1); /* split preheader created for b0->b1! */
+  assert(air_ssa_verify(&ssa));
+
+  AirFunction out;
+  assert(air_ssa_destroy(&ssa, &out));
+  /* Verify MUL moved OUT of loop block 1 into split preheader! */
+  unsigned mul_in_b1 = 0;
+  for (unsigned i = out.block[1].start; i < out.block[1].end; i++)
+    if (out.v[i].op == AIR_MUL) mul_in_b1++;
+  assert(mul_in_b1 == 0);
+  assert(count_op(&out, AIR_MUL) == 1);
+
+  uint64_t cases[][2] = {{0, 11}, {1, 11}, {5, 11}, {10, 3}};
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    uint64_t exp = interp_mem(&f, cases[i], 2);
+    assert(interp_mem(&out, cases[i], 2) == exp);
+#if defined(__linux__) && defined(__x86_64__)
+    assert(jit_run2(&out, cases[i][0], cases[i][1]) == exp);
+#endif
+  }
+
+  air_ssa_destroy_free(&out);
+  air_ssa_free(&ssa);
+}
+
+/* 4. Dominated load forwarding across guard (`p->seg`) + disjoint store + DSE:
+ *    b0: store 8B(p+0, a1); x = load 8B(p+16); store 8B(p+8, 99);
+ *        if (x == 0) return 0;
+ *    b2: y = load 8B(p+16);   // MUST forward from x (p+8 is disjoint from p+16!)
+ *        z = load 8B(p+0);    // MUST forward from a1 (store-to-load!)
+ *        store 8B(p+8, 99);   // redundant same-value store -> eliminated!
+ *        return y + z;
+ */
+static void test_dominated_load_forwarding(void) {
+  uint8_t pf[] = {0, 0};
+  AirVar vars[] = {{.type = AIR_U64}};
+  AirValue v[] = {
+      /* b0: 0..11 */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},          /* 0: p */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 1},          /* 1: a1 */
+      {.op = AIR_VSET, .type = AIR_U64, .a = 0, .imm = 0}, /* 2: var0 = p */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 1, .aux = 8}, /* 3: *(p+0)=a1 */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 16},         /* 4 */
+      {.op = AIR_ADD, .type = AIR_U64, .a = 0, .b = 4},    /* 5: p+16 */
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 5, .aux = 8}, /* 6: x = *(p+16) */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 8},          /* 7 */
+      {.op = AIR_ADD, .type = AIR_U64, .a = 0, .b = 7},    /* 8: p+8 */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 99},         /* 9 */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 8, .b = 9, .aux = 8}, /* 10: *(p+8)=99 */
+      /* b1: return 0 */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0},          /* 11 */
+      /* b2: reload *(p+16) and *(p+0), redundant store *(p+8)=99 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},         /* 12: p */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 16},         /* 13 */
+      {.op = AIR_ADD, .type = AIR_U64, .a = 12, .b = 13},  /* 14: p+16 */
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 14, .aux = 8},/* 15: y = *(p+16) */
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 12, .aux = 8},/* 16: z = *(p+0) */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 8},          /* 17 */
+      {.op = AIR_ADD, .type = AIR_U64, .a = 12, .b = 17},  /* 18: p+8 */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 99},         /* 19 */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 18, .b = 19, .aux = 8}, /* 20 */
+      {.op = AIR_ADD, .type = AIR_U64, .a = 15, .b = 16},  /* 21: y + z */
+  };
+  AirBlock b[] = {
+      {.start = 0, .end = 11, .exit = AIR_JNZ, .result = 6, .target = 2, .target_false = 1, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+      {.start = 11, .end = 12, .exit = AIR_RET, .result = 11},
+      {.start = 12, .end = 22, .exit = AIR_RET, .result = 21},
+  };
+  AirFunction f = {
+      AIR_LITERAL(v, b),
+      .vars = vars, .nvars = 1,
+      .argc = 2, .param_f64 = pf,
+  };
+  assert(air_valid(&f));
+  assert(count_op(&f, AIR_LOAD) == 3);
+  assert(count_op(&f, AIR_STORE) == 3);
+
+  AirSsa ssa;
+  assert(air_ssa_build(&f, &ssa));
+  AirSsaOptStats st = {0};
+  assert(air_ssa_optimize(&ssa, NULL, &st));
+  assert(st.mem_loads_fwd == 2); /* both y=*(p+16) and z=*(p+0) forwarded! */
+  assert(st.mem_store_to_load == 1);
+  assert(st.mem_stores_dead >= 1); /* redundant *(p+8)=99 removed! */
+  assert(air_ssa_verify(&ssa));
+
+  AirFunction out;
+  assert(air_ssa_destroy(&ssa, &out));
+  assert(count_op(&out, AIR_LOAD) == 1);
+  assert(count_op(&out, AIR_STORE) == 2);
+
+  /* Execute with real host memory buffer via x64 JIT! */
+#if defined(__linux__) && defined(__x86_64__)
+  uint64_t buf[4] = {0, 0, 55, 0};
+  assert(jit_run2(&out, (uint64_t)(uintptr_t)buf, 123) == 55u + 123u);
+  assert(buf[0] == 123u && buf[1] == 99u);
+  buf[2] = 0;
+  assert(jit_run2(&out, (uint64_t)(uintptr_t)buf, 77) == 0u);
+#endif
+
+  air_ssa_destroy_free(&out);
+  air_ssa_free(&ssa);
+}
+
+/* 5. Alias safety (negative tests):
+ *    (a) May-alias store through second pointer q MUST block forwarding!
+ *    (b) Volatile load MUST NOT be forwarded!
+ *    (c) Loop backedge store MUST block forwarding from preheader into loop!
+ *    (d) Clobbering call in one diamond arm MUST block forwarding at join! */
+static void test_alias_safety(void) {
+  uint8_t pf[] = {0, 0};
+
+  /* (a) May-alias store through arg1 (q) between two loads of arg0 (p). */
+  {
+    AirValue v[] = {
+        {.op = AIR_ARG, .type = AIR_U64, .imm = 0}, /* 0: p */
+        {.op = AIR_ARG, .type = AIR_U64, .imm = 1}, /* 1: q */
+        {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8},
+        {.op = AIR_IMM, .type = AIR_U64, .imm = 777},
+        {.op = AIR_STORE, .type = AIR_U64, .a = 1, .b = 3, .aux = 8}, /* *q = 777 */
+        {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8},          /* MUST NOT forward! */
+        {.op = AIR_ADD, .type = AIR_U64, .a = 2, .b = 5},
+    };
+    AirBlock b[] = {{.start = 0, .end = 7, .exit = AIR_RET, .result = 6}};
+    AirFunction f = {AIR_LITERAL(v, b), .argc = 2, .param_f64 = pf};
+    AirSsa ssa;
+    assert(air_ssa_build(&f, &ssa));
+    AirSsaOptStats st = {0};
+    air_ssa_optimize(&ssa, NULL, &st);
+    assert(st.mem_loads_fwd == 0);
+    AirFunction out;
+    assert(air_ssa_destroy(&ssa, &out));
+    assert(count_op(&out, AIR_LOAD) == 2);
+#if defined(__linux__) && defined(__x86_64__)
+    uint64_t cell = 10;
+    /* Pass p == q == &cell: result MUST be 10 + 777 = 787! */
+    assert(jit_run2(&out, (uint64_t)(uintptr_t)&cell, (uint64_t)(uintptr_t)&cell) == 787u);
+#endif
+    air_ssa_destroy_free(&out);
+    air_ssa_free(&ssa);
+  }
+
+  /* (b) Volatile load MUST NOT be forwarded or hoisted. */
+  {
+    AirValue v[] = {
+        {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+        {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8 | AIR_MEM_VOLATILE},
+        {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8 | AIR_MEM_VOLATILE},
+        {.op = AIR_ADD, .type = AIR_U64, .a = 1, .b = 2},
+    };
+    AirBlock b[] = {{.start = 0, .end = 4, .exit = AIR_RET, .result = 3}};
+    AirFunction f = {AIR_LITERAL(v, b), .argc = 1, .param_f64 = pf};
+    AirSsa ssa;
+    assert(air_ssa_build(&f, &ssa));
+    AirSsaOptStats st = {0};
+    air_ssa_optimize(&ssa, NULL, &st);
+    assert(st.mem_loads_fwd == 0);
+    AirFunction out;
+    assert(air_ssa_destroy(&ssa, &out));
+    assert(count_op(&out, AIR_LOAD) == 2);
+    air_ssa_destroy_free(&out);
+    air_ssa_free(&ssa);
+  }
+
+  /* (c) Loop backedge store clobbers *p: preheader load of *p MUST NOT
+   *     be forwarded into loop header load of *p! */
+  {
+    AirVar vars[] = {{.type = AIR_U64}, {.type = AIR_U64}, {.type = AIR_U64}};
+    AirValue v[] = {
+        /* b0 (preheader): x = *p; sum = 0; i = a1; p_var = p; */
+        {.op = AIR_ARG, .type = AIR_U64, .imm = 0},          /* 0: p */
+        {.op = AIR_ARG, .type = AIR_U64, .imm = 1},          /* 1: n */
+        {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8}, /* 2: pre *p */
+        {.op = AIR_VSET, .type = AIR_U64, .a = 0, .imm = 0}, /* 3: var0 = p */
+        {.op = AIR_VSET, .type = AIR_U64, .a = 1, .imm = 1}, /* 4: var1 = i */
+        {.op = AIR_VSET, .type = AIR_U64, .a = 2, .imm = 2}, /* 5: var2 = sum */
+        /* b1 (loop): y = *p; sum += y; *p = y + 1; i--; if (i) goto b1 else b2 */
+        {.op = AIR_VGET, .type = AIR_U64, .imm = 0},         /* 6: p */
+        {.op = AIR_LOAD, .type = AIR_U64, .a = 6, .aux = 8}, /* 7: MUST NOT forward from 2! */
+        {.op = AIR_VGET, .type = AIR_U64, .imm = 2},         /* 8: sum */
+        {.op = AIR_ADD, .type = AIR_U64, .a = 8, .b = 7},    /* 9 */
+        {.op = AIR_VSET, .type = AIR_U64, .a = 9, .imm = 2}, /* 10 */
+        {.op = AIR_IMM, .type = AIR_U64, .imm = 1},          /* 11 */
+        {.op = AIR_ADD, .type = AIR_U64, .a = 7, .b = 11},   /* 12: y+1 */
+        {.op = AIR_STORE, .type = AIR_U64, .a = 6, .b = 12, .aux = 8}, /* 13: *p = y+1 */
+        {.op = AIR_VGET, .type = AIR_U64, .imm = 1},         /* 14: i */
+        {.op = AIR_SUB, .type = AIR_U64, .a = 14, .b = 11},  /* 15: i-1 */
+        {.op = AIR_VSET, .type = AIR_U64, .a = 15, .imm = 1},/* 16 */
+        /* b2 (exit): return sum */
+        {.op = AIR_VGET, .type = AIR_U64, .imm = 2},         /* 17 */
+    };
+    AirBlock b[] = {
+        {.start = 0, .end = 6, .exit = AIR_JMP, .target = 1},
+        {.start = 6, .end = 17, .exit = AIR_JNZ, .result = 15, .target = 1, .target_false = 2, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+        {.start = 17, .end = 18, .exit = AIR_RET, .result = 17},
+    };
+    AirFunction f = {
+        AIR_LITERAL(v, b),
+        .vars = vars, .nvars = 3,
+        .argc = 2, .param_f64 = pf,
+    };
+    AirSsa ssa;
+    assert(air_ssa_build(&f, &ssa));
+    AirSsaOptStats st = {0};
+    air_ssa_optimize(&ssa, NULL, &st);
+    assert(st.mem_loads_fwd == 0);
+    assert(st.licm_loads == 0);
+    AirFunction out;
+    assert(air_ssa_destroy(&ssa, &out));
+    assert(count_op(&out, AIR_LOAD) == 2);
+#if defined(__linux__) && defined(__x86_64__)
+    uint64_t cell = 1;
+    /* preheader loads 1; iter1 loads 1 -> sum=2, *p=2; iter2 loads 2 -> sum=4, *p=3; iter3 loads 3 -> sum=7, *p=4 */
+    assert(jit_run2(&out, (uint64_t)(uintptr_t)&cell, 3) == 7u);
+    assert(cell == 4u);
+#endif
+    air_ssa_destroy_free(&out);
+    air_ssa_free(&ssa);
+  }
+
+  /* (d) Non-readonly call in one diamond arm MUST block load forwarding at join! */
+  {
+    AirVar vars[] = {{.type = AIR_U64}};
+    AirCall calls[] = {{.nargs = 0, .arg_start = 0, .is_short = 0, .mem_read_only = 0}};
+    AirValue v[] = {
+        /* b0: x = *p; jnz(a1, b1, b2) */
+        {.op = AIR_ARG, .type = AIR_U64, .imm = 0},          /* 0: p */
+        {.op = AIR_ARG, .type = AIR_U64, .imm = 1},          /* 1: fn_or_cond */
+        {.op = AIR_VSET, .type = AIR_U64, .a = 0, .imm = 0}, /* 2 */
+        {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8}, /* 3: *p */
+        /* b1: indirect call(arg1) clobbers memory! */
+        {.op = AIR_ARG, .type = AIR_U64, .imm = 1},          /* 4 */
+        {.op = AIR_CALL, .type = AIR_U64, .a = 4, .aux = 0}, /* 5 */
+        /* b2: empty arm */
+        /* b3 (join): reload *p -> MUST NOT forward from b0! */
+        {.op = AIR_VGET, .type = AIR_U64, .imm = 0},         /* 6 */
+        {.op = AIR_LOAD, .type = AIR_U64, .a = 6, .aux = 8}, /* 7 */
+    };
+    AirBlock b[] = {
+        {.start = 0, .end = 4, .exit = AIR_JNZ, .result = 1, .target = 1, .target_false = 2, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+        {.start = 4, .end = 6, .exit = AIR_JMP, .target = 3},
+        {.start = 6, .end = 6, .exit = AIR_JMP, .target = 3},
+        {.start = 6, .end = 8, .exit = AIR_RET, .result = 7},
+    };
+    AirFunction f = {
+        AIR_LITERAL(v, b),
+        .vars = vars, .nvars = 1,
+        .calls = calls, .ncalls = 1,
+        .argc = 2, .param_f64 = pf,
+    };
+    assert(air_valid(&f));
+    AirSsa ssa;
+    assert(air_ssa_build(&f, &ssa));
+    AirSsaOptStats st = {0};
+    air_ssa_optimize(&ssa, NULL, &st);
+    assert(st.mem_loads_fwd == 0); /* blocked by call in b1! */
+    assert(air_ssa_verify(&ssa));
+    AirFunction out;
+    assert(air_ssa_destroy(&ssa, &out));
+    assert(count_op(&out, AIR_LOAD) == 2);
+    air_ssa_destroy_free(&out);
+    air_ssa_free(&ssa);
+  }
+}
+
+int main(void) {
+  test_cross_guard_gvn();
+  test_sccp_branch_fold();
+  test_ssa_licm_split_preheader();
+  test_dominated_load_forwarding();
+  test_alias_safety();
+  printf("test_air_ssa_opt: all tests passed\n");
+  return 0;
+}
