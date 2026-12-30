@@ -2849,6 +2849,50 @@ static void extension_aux_contract(void) {
   assert(!air_valid(&f));
 }
 
+/* For each bitwise operator, four independent choices of unknown operand
+ * bits give both the exact mask and a concrete soundness oracle. Include
+ * absorbing constants, two completely unknown words and partially known
+ * masks on either side; 32-bit results must retain their high padding. */
+static void known_bits_transfers(void) {
+  const uint64_t shape[][2]={{0,0},{0,UINT64_MAX},{UINT64_MAX,0},
+      {UINT64_C(0x5500000055),UINT64_C(0xa0000000a0)},
+      {UINT64_C(0xffff0000ffff0000),UINT64_C(0xf0)}};
+  const AirOp ops[]={AIR_AND,AIR_OR,AIR_XOR,AIR_SELECT};
+  for(unsigned w=32;w<=64;w+=32) {
+    AirType t=w==32?AIR_U32:AIR_U64;
+    uint64_t mask=w==32?UINT32_MAX:UINT64_MAX;
+    for(unsigned a=0;a<ARRAY_SIZE(shape);a++)for(unsigned b=0;b<ARRAY_SIZE(shape);b++){
+      AirValue v[11]={{.op=AIR_ARG,.type=t},{.op=AIR_IMM,.type=t,.imm=shape[a][0]&mask},
+        {.op=AIR_AND,.type=t,.a=0,.b=1},{.op=AIR_IMM,.type=t,.imm=shape[a][1]&mask},
+        {.op=AIR_OR,.type=t,.a=2,.b=3},{.op=AIR_ARG,.type=t,.imm=1},
+        {.op=AIR_IMM,.type=t,.imm=shape[b][0]&mask},{.op=AIR_AND,.type=t,.a=5,.b=6},
+        {.op=AIR_IMM,.type=t,.imm=shape[b][1]&mask},{.op=AIR_OR,.type=t,.a=7,.b=8}};
+      AirFunction f={.v=v,.nv=11};
+      for(unsigned j=0;j<ARRAY_SIZE(ops);j++){
+        const AirOp op=ops[j];
+        uint64_t any=0,all=mask;
+        v[10]=(AirValue){.op=op,.type=t,.a=op==AIR_SELECT?0:4,.b=op==AIR_SELECT?4:9,.c=9};
+        for(unsigned state=0;state<8;state++){
+          uint64_t x=(shape[a][1]|((state&1)?shape[a][0]:0))&mask;
+          uint64_t y=(shape[b][1]|((state&2)?shape[b][0]:0))&mask;
+          uint64_t r=op==AIR_SELECT?((state&4)?x:y):op==AIR_AND?x&y:op==AIR_OR?x|y:x^y;
+          any|=r;all&=r;
+        }
+        AirLocalBits facts=air_local_bits(&f,&v[10]);
+        assert(facts.zero==~any && facts.one==all);
+      }
+    }
+  }
+  /* Invalid SSA must still be rejected. The bounded fact query itself
+   * terminates without deriving facts from an in-range cyclic copy. */
+  AirValue loop={.op=AIR_COPY,.type=AIR_U64,.a=0};
+  AirBlock bb={.end=1,.exit=AIR_RET,.result=0};
+  AirFunction f={.v=&loop,.nv=1,.block=&bb,.nb=1};
+  assert(!air_valid(&f));
+  AirLocalBits k=air_local_bits_depth(&f,&loop,4);
+  assert(!k.zero&&!k.one);
+}
+
 /* Known bits bound the value; a signed compare inside that bound decides. */
 static void known_bits_signed_compare(void) {
   AirValue v[] = {
@@ -2920,6 +2964,7 @@ int main(void) {
   fallthrough_slot_returns();
   conditional_returns();
   and_all_bits_width();
+  known_bits_transfers();
   known_bits_sext();
   known_bits_signed_compare();
   extension_aux_contract();
