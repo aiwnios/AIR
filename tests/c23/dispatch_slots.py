@@ -116,9 +116,17 @@ with tempfile.TemporaryDirectory() as td:
         assert 'cross-alloc dispatch allocated=1' in result.stderr,result.stderr[-700:]
         run(host,'-g','k.s','h.o','-o','run')
         assert run('./run')==expected,(indirect,'mutable labels and phis')
-        result=sp.run((cc,*flags,'-fasynchronous-unwind-tables','-c','k.c','-o','k.o'),
+        result=sp.run((cc,*flags,'-fasynchronous-unwind-tables','-fverbose-asm','-S','k.c','-o','k_cfi.s'),
                       cwd=d,env=env,check=True,capture_output=True,text=True)
-        assert 'cross-alloc dispatch allocated=1' not in result.stderr
+        if indirect:
+            # Computed-goto large dispatch remains off under async-unwind.
+            assert 'cross-alloc dispatch allocated=1' not in result.stderr
+        else:
+            # Direct switch dispatch now activates x64ra even under CFI unwind tables.
+            assert 'cross-alloc dispatch allocated=1' in result.stderr,result.stderr[-700:]
+            assert '.cfi_startproc' in (d/'k_cfi.s').read_text()
+            run(host,'-g','k_cfi.s','h.o','-o','run_cfi')
+            assert run('./run_cfi')==expected,(indirect,'cfi switch')
         # Restore the common harness for the next positive/negative mode.
         (d/'h.c').write_text(harness);run(host,'-O2','-c','h.c','-o','h.o')
 

@@ -101,7 +101,7 @@ static void air_cross_fp_enqueue(uint32_t *queue,uint32_t *head,unsigned *tail,
 static __attribute__((noinline)) void air_cross_fixedpoint(AirCross *x) {
   const AirFunction *f=x->f;
   if(!x->request->native_scalar_residency||x->request->gvn||x->request->pre||
-     x->indirect_entry||f->x64_debug||f->x64_cfi||f->nv>65536||
+     x->indirect_entry||f->nv>65536||
      getenv("AIR_NO_SSA_FIXEDPOINT"))return;
   unsigned n=f->nv+x->np,first=0,candidates=0,capacity=0,seeds=0;
 #if defined(AIR_EXPERIMENT_SSA_FP_MIN_SEEDS)

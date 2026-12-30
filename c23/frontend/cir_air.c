@@ -3263,6 +3263,12 @@ static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped,
   }
   return true;
 }
+static bool c23_cross_safe(const CirFn *f,const CirOptions *o){
+  CirOptions relaxed=*o;
+  relaxed.debug_input=NULL;
+  relaxed.async_unwind=false;
+  return c23_passes_safe(f,&relaxed,false,false);
+}
 /* Keep the builtin an opaque, ordinary call so neither code stores nor
    following execution can move across it. COMDAT gives all translation
    units one callable implementation, including address-taken uses. */
@@ -4259,9 +4265,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
 #endif
       if(s.target==CIR_TARGET_X86_64&&options->schedule!=CIR_SCHEDULE_FAST&&
          s.src->len>AIR_CFG_MAX_BLOCKS&&
-         !s.src->ms_abi&&!options->pgo_gen_path&&!options->pgo_use_path){
+         !s.src->ms_abi){
         s.cross=air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_SSA,"AIR_CROSS_SSA")&&
-                c23_passes_safe(s.src,options,false,false);
+                c23_cross_safe(s.src,options);
       }
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,homes_options,true,false);
       s.scalar_abi_carriers=air_features_test(&options->features,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES);
@@ -4514,7 +4520,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_SSA;
       if(s.verbose_asm||options->opt_stats)s.f.x64_opt_stats=&shared_stats;
     }
-    if(s.dispatch_cfg&&!s.cross&&options->large_dispatch_slots==2&&
+    if(s.dispatch_cfg&&(!s.cross||s.dispatch_indirect)&&options->large_dispatch_slots==2&&
        options->shared_licm&&s.f.nvars){
       s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_LICM;
       if(s.verbose_asm||options->opt_stats)s.f.x64_opt_stats=&shared_stats;

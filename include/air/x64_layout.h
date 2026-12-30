@@ -469,8 +469,19 @@ typedef struct {
   X64EdgePlans *edge_plans;
 } X64Holes;
 
+typedef struct { size_t at; int reg, offset; } X64CfiEvent;
+typedef struct { size_t at; unsigned id; } X64DebugEvent;
+typedef struct {
+  X64CfiEvent *cfi;
+  unsigned ncfi, cfi_cap;
+  X64DebugEvent *dbg;
+  unsigned ndbg, dbg_cap;
+  int failed;
+} X64MetaBuf;
+
 struct X64Layout {
   X64Holes *holes;
+  X64MetaBuf *meta;
   X64AbiView abi; /* Active ABI: native default or a client profile. */
   uint64_t registered_frame_slots;
   uint8_t frame_regs[X64_FRAME_WORDS];
@@ -1568,7 +1579,8 @@ static void x64ra_addr_complete(const AirFunction *f,AirAllocation *a,X64Layout 
 static void x64_plan_address_modes(const AirFunction *f, AirAllocation *a, X64Layout *L) {
   int allow_multi = (f->x64_opt_flags & AIR_X64_OPT_MULTI_ADDRESS) &&
       !f->npins && !f->has_setjmp && !f->x64_gnu_setjmp &&
-      !f->x64_debug && !f->x64_cfi && !L->abi.explicit_profile && !L->classic_pop;
+      (!f->x64_debug || (L->holes && L->holes->residency)) && !f->x64_cfi &&
+      !L->abi.explicit_profile && !L->classic_pop;
 
   X64RaAddrChoice *choices=NULL;
   uint16_t uc_stk[512], bar_stk[513], call_stk[513];
@@ -3166,8 +3178,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   }
   if ((global_alloc || res) && !has_v128_val && scalar_fp_mem && !AIR_X64_WIN64 && !classic &&
       !f->abi_profile && !L->abi.explicit_profile && f->is_aot && !f->x64_no_sse && !f->nasms &&
-      !f->is_vararg && !f->has_setjmp && !f->x64_gnu_setjmp && !f->x64_cfi && !f->x64_debug &&
-      !f->bc_fail_fn && !L->phi_moves)
+      !f->is_vararg && !f->has_setjmp && !f->x64_gnu_setjmp && !f->x64_cfi &&
+      (!f->x64_debug || res) && !f->bc_fail_fn && !L->phi_moves)
     L->scalar_fp_mem = 1;
 
   /* Opt-in whole-function graph coloring. It fills the same reg/spill/
@@ -4706,8 +4718,38 @@ static inline unsigned x64_ret_xmm(const X64Layout *L, unsigned i) {
   return i < L->abi.n_ret_xmms ? (unsigned)L->abi.ret_xmms[i] : 0u;
 }
 
-static void x64_cfi(const AirFunction *f,size_t off,int reg,int offset){
-  if(f->x64_cfi)f->x64_cfi(f->x64_cfi_context,off,reg,offset);
+static void x64_cfi_emit(const AirFunction *f, const X64Layout *L, size_t off, int reg, int offset){
+  if(!f->x64_cfi)return;
+  if(L && L->meta){
+    X64MetaBuf *m=L->meta;
+    if(off==SIZE_MAX){m->ncfi=0;return;}
+    if(m->ncfi==m->cfi_cap){
+      unsigned nc=m->cfi_cap?2u*m->cfi_cap:32u;
+      X64CfiEvent *p=(X64CfiEvent *)realloc(m->cfi,(size_t)nc*sizeof *p);
+      if(!p){m->failed=1;return;}
+      m->cfi=p;m->cfi_cap=nc;
+    }
+    m->cfi[m->ncfi++]=(X64CfiEvent){off,reg,offset};
+    return;
+  }
+  f->x64_cfi(f->x64_cfi_context,off,reg,offset);
+}
+static void x64_debug_emit(const AirFunction *f, const X64Layout *L, size_t off, unsigned id){
+  if(!f->x64_debug)return;
+  if(L && L->meta){
+    X64MetaBuf *m=L->meta;
+    if(off==SIZE_MAX){m->ndbg=0;return;}
+    if(m->ndbg && m->dbg[m->ndbg-1].id==id)return;
+    if(m->ndbg==m->dbg_cap){
+      unsigned nc=m->dbg_cap?2u*m->dbg_cap:64u;
+      X64DebugEvent *p=(X64DebugEvent *)realloc(m->dbg,(size_t)nc*sizeof *p);
+      if(!p){m->failed=1;return;}
+      m->dbg=p;m->dbg_cap=nc;
+    }
+    m->dbg[m->ndbg++]=(X64DebugEvent){off,id};
+    return;
+  }
+  f->x64_debug(f->x64_debug_context,off,id);
 }
 
 static bool x64_abi_saved_gpr(const X64Layout *L, int reg) {
@@ -4729,11 +4771,11 @@ static void x64_emit_epilogue_body(X64Stream *s, const AirFunction *f, const X64
       x64_lea_disp(s, 4 /* rsp */, 5 /* rbp */, -L->saved_gpr_bytes);
     for (int i = L->n_saved_gprs - 1; i >= 0; i--) {
       x64_pop(s, (unsigned)L->saved_gpr_list[i]);
-      x64_cfi(f,s->len,L->saved_gpr_list[i],0);
+      x64_cfi_emit(f,L,s->len,L->saved_gpr_list[i],0);
     }
     x64_pop(s, 5 /* rbp */);
-    x64_cfi(f,s->len,5,0);
-    x64_cfi(f,s->len,-1,0);
+    x64_cfi_emit(f,L,s->len,5,0);
+    x64_cfi_emit(f,L,s->len,-1,0);
   }
 }
 
@@ -4833,16 +4875,16 @@ static void x64_emit_epilogue(X64Stream *s, const AirFunction *f, const X64Layou
 static void x64_emit_prologue(X64Stream *s, const AirFunction *f, const X64Layout *L) {
   if (!L->leaf_noframe) {
     x64_push(s, 5 /* rbp */);
-    x64_cfi(f,s->len,-2,0);
-    x64_cfi(f,s->len,5,-16);
+    x64_cfi_emit(f,L,s->len,-2,0);
+    x64_cfi_emit(f,L,s->len,5,-16);
     /* Use the canonical register-to-r/m MOV encoding for the ABI frame.
        Linux objtool recognizes this opcode as the CFA transition; its
        decoder treats the opposite MOV opcode only as a memory load. */
     x64_put(s, 0xe58948u, 3); /* mov %rsp, %rbp */
-    x64_cfi(f,s->len,-3,0);
+    x64_cfi_emit(f,L,s->len,-3,0);
     for (int i = 0; i < L->n_saved_gprs; i++) {
       x64_push(s, (unsigned)L->saved_gpr_list[i]);
-      x64_cfi(f,s->len,L->saved_gpr_list[i],-24-i*8);
+      x64_cfi_emit(f,L,s->len,L->saved_gpr_list[i],-24-i*8);
     }
     if (L->frame_sub > 0) {
 #if AIR_X64_WIN64
@@ -4950,7 +4992,7 @@ static int x64_plan_shrink_wrap(const AirFunction *f, const AirAllocation *a,
   if (!f || !a || !L || !prefix_out || !slow_entry_out) return 0;
   if (L->leaf_noframe || (L->n_saved_gprs == 0 && L->frame_sub <= 0)) return 0;
   if (air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN)||
-      f->x64_cfi || f->x64_debug || f->extra_frame || f->has_setjmp ||
+      f->x64_cfi || (f->x64_debug && !(L->holes && L->holes->residency)) || f->extra_frame || f->has_setjmp ||
       f->x64_gnu_setjmp || f->nasms || f->npins || f->is_vararg ||
       f->x64_realign_rsp || f->param_stack || f->nb < 3 || f->nb > 512)
     return 0;
@@ -5554,7 +5596,7 @@ static void x64_emit_masked_branch(X64Stream *s, const AirFunction *f,
  * PC and exact RSP. C23 owns the returns-twice CFG edge and pinned R11;
  * the AIR backend owns every instruction and the final unwind transition. */
 static inline int x64_emit_native_fragment(X64Stream *s,const AirFunction *f,
-                                           AirX64Fragment kind) {
+                                           const X64Layout *L, AirX64Fragment kind) {
   enum { AX=0, SP=4, BP=5, PC=10, BUF=11 };
   if(AIR_X64_WIN64 || !x64_ensure(s,48))return 0;
   if(kind==AIR_X64_FRAGMENT_GNU_SETJMP||kind==AIR_X64_FRAGMENT_GNU_LONGJMP){
@@ -5590,11 +5632,11 @@ static inline int x64_emit_native_fragment(X64Stream *s,const AirFunction *f,
     if(f->x64_cfi){
       /* The receiver's FDE owns the resumed frame. Do not advertise a
        * recoverable return PC at the final transfer in this frame. */
-      f->x64_cfi(f->x64_cfi_context,s->len,AIR_X64_CFI_REMEMBER,0);
-      f->x64_cfi(f->x64_cfi_context,s->len,AIR_X64_CFI_UNDEFINED_RETURN,0);
+      x64_cfi_emit(f,L,s->len,AIR_X64_CFI_REMEMBER,0);
+      x64_cfi_emit(f,L,s->len,AIR_X64_CFI_UNDEFINED_RETURN,0);
     }
     x64_jmp_reg(s,PC);
-    if(f->x64_cfi)f->x64_cfi(f->x64_cfi_context,s->len,AIR_X64_CFI_RESTORE_STATE,0);
+    if(f->x64_cfi)x64_cfi_emit(f,L,s->len,AIR_X64_CFI_RESTORE_STATE,0);
     break;
   default:return 0;
   }
@@ -6660,7 +6702,7 @@ static void x64_emit_entry_fast_guard(X64Stream *s, const AirFunction *f, const 
   if (!f->heavy_opt || !f->is_aot) return;
   if (L->leaf_noframe || (L->n_saved_gprs == 0 && L->frame_sub <= 0)) return;
   if (air_function_feature_enabled(f, AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN) ||
-      f->x64_cfi || f->x64_debug || f->extra_frame || f->has_setjmp ||
+      f->x64_cfi || (f->x64_debug && !(L->holes && L->holes->residency)) || f->extra_frame || f->has_setjmp ||
       f->x64_gnu_setjmp || f->nasms || f->npins || f->is_vararg ||
       f->x64_realign_rsp || L->classic_pop || L->abi.explicit_profile ||
       f->c_preserve_none == 2 || f->nb < 2 || f->block[0].exit != AIR_JNZ ||
@@ -6762,14 +6804,14 @@ static void x64_emit_entry_fast_guard(X64Stream *s, const AirFunction *f, const 
 #endif
 }
 
-static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
-                             X64Layout *L, AirOffsets *off, X64Stream *s,
-                             int keep_value_offsets) {
+static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
+                                  X64Layout *L, AirOffsets *off, X64Stream *s,
+                                  int keep_value_offsets) {
   if (!x64_edge_verify_native(f, a, L)) return 0;
   int combine_zext32 = !AIR_X64_WIN64 && f->is_aot && !keep_value_offsets &&
       air_function_feature_enabled(f, AIR_OPT_FEATURE_X64_ZEXT32) &&
       !f->nasms && !f->npins && !f->has_setjmp && !f->x64_gnu_setjmp &&
-      !f->x64_debug && !f->x64_cfi && !L->abi.explicit_profile;
+      (!f->x64_debug || (L->holes && L->holes->residency)) && !f->x64_cfi && !L->abi.explicit_profile;
   /* Resolve the feature request once at generation entry, not during
    * individual paired emissions. Keep the expensive register proof lazy. */
   int pair_keep_x = (!AIR_X64_WIN64 && f->is_aot &&
@@ -6882,8 +6924,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   unsigned sw_slow_entry = UINT32_MAX;
   int sw_active = x64_plan_shrink_wrap(f, a, L, sw_prefix, &sw_slow_entry);
 
-  x64_cfi(f,SIZE_MAX,0,0);
-  if(f->x64_debug)f->x64_debug(f->x64_debug_context,SIZE_MAX,0);
+  x64_cfi_emit(f,L,SIZE_MAX,0,0);
+  x64_debug_emit(f,L,SIZE_MAX,0);
   /* ---- Prologue ---- */
   if (!x64_ensure(s, 384 + 9 * (unsigned)__builtin_popcount(L->scalar_home_mask))) return 0;
   int pn_entry = 0;
@@ -7064,14 +7106,14 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       if (!x64_ensure(s, 16)) return 0;
       x64_vzeroupper(s);
     }
+    if(f->x64_cfi&&pos&&!L->leaf_noframe){
+      x64_cfi_emit(f,L,s->len,-3,0);x64_cfi_emit(f,L,s->len,5,-16);
+      for(int i=0;i<L->n_saved_gprs;i++)x64_cfi_emit(f,L,s->len,L->saved_gpr_list[i],-24-i*8);
+    }
     if(L->holes&&L->holes->residency&&!x64_region_emit(s,L,k,1))return 0;
     int ymm_dirty = 0;
     int zf_val = -1;
     int cmp_val = -1; /* last AIR_ICMP whose full EFLAGS (CMP/TEST) are live */
-    if(f->x64_cfi&&pos&&!L->leaf_noframe){
-      x64_cfi(f,s->len,-3,0);x64_cfi(f,s->len,5,-16);
-      for(int i=0;i<L->n_saved_gprs;i++)x64_cfi(f,s->len,L->saved_gpr_list[i],-24-i*8);
-    }
     int tail_returned = 0;
 
     /* Check if block ends with JNZ of a single-use ICMP that is the last live
@@ -10337,7 +10379,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         }
         if(ra->x64_fragment){
           if(ra->bytes||ra->len||ra->reloc_start||ra->nrelocs||
-             !x64_emit_native_fragment(s,f,(AirX64Fragment)ra->x64_fragment))return 0;
+             !x64_emit_native_fragment(s,f,L,(AirX64Fragment)ra->x64_fragment))return 0;
           break;
         }
         if (f->x64_place_raw)
@@ -10361,7 +10403,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       if(L->graph_splits && v->op==AIR_CALL && !x64_graph_call_bridge(s,f,a,L,b,i,1)) return 0;
       if(f->x64_debug&&v->debug_location&&s->len>debug_start)
-        f->x64_debug(f->x64_debug_context,debug_start,v->debug_location);
+        x64_debug_emit(f,L,debug_start,v->debug_location);
     }
 
     /* ---- Block Terminator ---- */
@@ -10582,7 +10624,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         if (!icache_on) free(pgo_order);
         return 0;
       }
-    int final_ok=!relax||f->nswitches||x64ra_finalize_branches(f,off,s,&fp_pool,pgo_fix,pgo_nfix,placed->trace);
+    int final_ok=!relax||f->nswitches||x64ra_finalize_branches_meta(f,off,s,&fp_pool,pgo_fix,pgo_nfix,placed->trace,L->meta);
     free(pgo_fix);
     if (!icache_on) free(pgo_order);
     if(!final_ok)return 0;
@@ -10596,7 +10638,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         if (end<4 || !x64_fixup(s,end-4,off->block[b->target])) return 0;
       }
     }
-    if(relax&&!x64ra_finalize_branches(f,off,s,&fp_pool,NULL,0,placed->trace))return 0;
+    if(relax&&!x64ra_finalize_branches_meta(f,off,s,&fp_pool,NULL,0,placed->trace,L->meta))return 0;
   }
   /* Only switch terminators are re-emitted after all target offsets are known.
    * Position-independent table entries need no host/linker relocations. */
@@ -10625,6 +10667,35 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   }
   air_x64_icache_plan_dispose(&icache);
   return !s->failed && s->len > 0 && x64_fp_pool_finish(s, &fp_pool);
+}
+
+static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
+                             X64Layout *L, AirOffsets *off, X64Stream *s,
+                             int keep_value_offsets) {
+  X64MetaBuf meta = {0};
+  int buffered = (f->x64_cfi != NULL || f->x64_debug != NULL);
+  L->meta = buffered ? &meta : NULL;
+  int ok = x64_generate_mode_impl(f, a, L, off, s, keep_value_offsets);
+  L->meta = NULL;
+  if (ok && buffered) {
+    if (meta.failed) {
+      ok = 0;
+    } else {
+      if (f->x64_cfi) {
+        f->x64_cfi(f->x64_cfi_context, SIZE_MAX, 0, 0);
+        for (unsigned i = 0; i < meta.ncfi; i++)
+          f->x64_cfi(f->x64_cfi_context, meta.cfi[i].at, meta.cfi[i].reg, meta.cfi[i].offset);
+      }
+      if (f->x64_debug) {
+        f->x64_debug(f->x64_debug_context, SIZE_MAX, 0);
+        for (unsigned i = 0; i < meta.ndbg; i++)
+          f->x64_debug(f->x64_debug_context, meta.dbg[i].at, meta.dbg[i].id);
+      }
+    }
+  }
+  free(meta.cfi);
+  free(meta.dbg);
+  return ok;
 }
 
 /* Embedded consumers may need every offset for debugger line maps. */

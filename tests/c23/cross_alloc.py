@@ -122,11 +122,23 @@ def main():
                 if not direct:
                     assert not re.search(rb'cross-placement .*exports=[1-9]\d*',result.stderr)
                 check_object('unit.o', (level, mode, snapshot, direct))
-            for mode in ('0', '1'):
-                flags = ['--air-cross-ssa', '--air-cross-alloc' if mode == '1' else '--no-air-cross-alloc']
-                run(cc, level, *flags, '-fprofile-generate=graph.prof', '-c', 'unit.c',
-                    '-o', mode+'.o')
-            assert (root / '0.o').read_bytes() == (root / '1.o').read_bytes()
+            # PGO generate + use both support cross-SSA residency allocation
+            # and keep matching fingerprints + exact oracle parity.
+            pgo_env = dict(os.environ, AIR_CROSS_SSA_TRACE='1', AIR_ALLOC_VERIFY='1',
+                           AIR_PGO_TRACE='1')
+            pgo_flags = ['--air-cross-ssa', '--air-cross-alloc']
+            prof = root / f'graph_{level[1:]}.prof'
+            r_gen = run(cc, level, *pgo_flags, f'-fprofile-generate={prof}', '-c', 'unit.c',
+                        '-o', 'pgo_gen.o', env=pgo_env)
+            assert len(re.findall(rb'cross-alloc graph[0-9]+ allocated=1 ', r_gen.stderr)) == count, r_gen.stderr
+            run(cc, level, '-no-pie', f'-fprofile-generate={prof}', 'pgo_gen.o', 'main.o', '-o', 'pgo_train')
+            assert run('./pgo_train').stdout == ref, (level, 'pgo-gen')
+            assert prof.exists() and prof.stat().st_size > 40, 'profile not created'
+            r_use = run(cc, level, *pgo_flags, f'-fprofile-use={prof}', '-c', 'unit.c',
+                        '-o', 'pgo_use.o', env=pgo_env)
+            assert len(re.findall(rb'cross-alloc graph[0-9]+ allocated=1 ', r_use.stderr)) == count, r_use.stderr
+            assert b'missed=0' in r_use.stderr, r_use.stderr
+            check_object('pgo_use.o', (level, 'pgo-use'))
 
             flags = ['--air-cross-ssa','--air-cross-alloc','--no-air-cross-simd','--no-air-cross-loop-loans']
             edge_objects = {}
