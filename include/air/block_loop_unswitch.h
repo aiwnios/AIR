@@ -33,11 +33,12 @@
 enum {
   AIR_UNSWITCH_MAX_BLOCKS = 2048,
   AIR_UNSWITCH_MAX_VALUES = 32768,
-  AIR_UNSWITCH_MAX_LOOP_BLOCKS = 16,
+  AIR_UNSWITCH_MAX_LOOP_BLOCKS = 24,
   AIR_UNSWITCH_MAX_LOOP_OPS = 128,
   AIR_UNSWITCH_MAX_RAW_OPS = 256,
+  AIR_UNSWITCH_MAX_SWITCH_CASES = 32,
   AIR_UNSWITCH_MAX_COND_OPS = 12,
-  AIR_UNSWITCH_MAX_PER_FN = 2
+  AIR_UNSWITCH_MAX_PER_FN = 4
 };
 
 typedef struct {
@@ -179,7 +180,6 @@ static inline unsigned air_unsw_emit_cond(const AirFunction *f,
   for (unsigned ci = 0; ci < dag->count; ++ci) {
     AirValue cv = f->v[dag->ids[ci]];
     cv.line = line;
-    cv.debug_location = 0;
     int ar = air_arity(cv.op);
     if (ar >= 1) {
       unsigned mapped = 0;
@@ -227,14 +227,41 @@ static inline int air_unsw_apply_loop(AirFunction *f,
   unsigned new_nb = f->nb + extra_b;
   unsigned new_vcap = f->nv + extra_v + 16u;
 
+  unsigned extra_sw = 0, extra_sw_cases = 0;
+  for (unsigned bi = 0; bi < B; ++bi) {
+    AirBlockId orig = li->blocks[lp->block_off + bi];
+    if (f->block[orig].exit == AIR_SWITCH) {
+      unsigned si = f->block[orig].target;
+      if (si >= f->nswitches) return 0;
+      extra_sw++;
+      extra_sw_cases += f->switches[si].count;
+    }
+  }
+  if (extra_sw &&
+      (!f->switchcap || !f->switch_casecap ||
+       f->nswitches > AIR_MAX_BLOCKS - extra_sw ||
+       f->nswitch_cases > AIR_MAX_VALUES - extra_sw_cases))
+    return 0;
+
   AirBlockId *clone_of = (AirBlockId *)malloc((size_t)f->nb * sizeof *clone_of);
   AirValue *nv = (AirValue *)malloc((size_t)new_vcap * sizeof *nv);
   unsigned *map = (unsigned *)malloc((size_t)(f->nv ? f->nv : 1u) * sizeof *map);
   AirBlock *nb = (AirBlock *)malloc((size_t)new_nb * sizeof *nb);
   AirVar *nvars = f->nvars ? (AirVar *)malloc((size_t)f->nvars * sizeof *nvars) : NULL;
-  if (!clone_of || !nv || !map || !nb || (f->nvars && !nvars)) {
+  AirSwitch *nswitches = extra_sw
+      ? (AirSwitch *)malloc((size_t)(f->nswitches + extra_sw) * sizeof *nswitches) : NULL;
+  AirSwitchCase *nswitch_cases = extra_sw
+      ? (AirSwitchCase *)malloc((size_t)(f->nswitch_cases + extra_sw_cases + 1u) * sizeof *nswitch_cases) : NULL;
+  if (!clone_of || !nv || !map || !nb || (f->nvars && !nvars) ||
+      (extra_sw && (!nswitches || !nswitch_cases))) {
     free(clone_of); free(nv); free(map); free(nb); free(nvars);
+    free(nswitches); free(nswitch_cases);
     return 0;
+  }
+  unsigned sw_pos = f->nswitches, swc_pos = f->nswitch_cases;
+  if (extra_sw) {
+    if (f->nswitches) memcpy(nswitches, f->switches, (size_t)f->nswitches * sizeof *nswitches);
+    if (f->nswitch_cases) memcpy(nswitch_cases, f->switch_cases, (size_t)f->nswitch_cases * sizeof *nswitch_cases);
   }
   for (unsigned k = 0; k < f->nb; ++k) clone_of[k] = AIR_FLOW_NONE;
   for (unsigned bi = 0; bi < B; ++bi)
@@ -337,6 +364,25 @@ static inline int air_unsw_apply_loop(AirFunction *f,
       ty = (clone_of[ty] != AIR_FLOW_NONE) ? clone_of[ty] : ty;
       tn = (clone_of[tn] != AIR_FLOW_NONE) ? clone_of[tn] : tn;
       air_block_set_jnz(&cb, cmap[ob.result - ob.start], ty, tn);
+    } else if (ob.exit == AIR_SWITCH) {
+      const AirSwitch *osw = &f->switches[ob.target];
+      unsigned nsi = sw_pos++;
+      AirBlockId def_b = osw->default_block;
+      if (def_b < f->nb && clone_of[def_b] != AIR_FLOW_NONE) def_b = clone_of[def_b];
+      nswitches[nsi] = (AirSwitch){
+          .start = swc_pos,
+          .count = osw->count,
+          .default_block = def_b,
+      };
+      for (unsigned ci = 0; ci < osw->count; ++ci) {
+        AirSwitchCase sc = f->switch_cases[osw->start + ci];
+        if (sc.block < f->nb && clone_of[sc.block] != AIR_FLOW_NONE)
+          sc.block = clone_of[sc.block];
+        nswitch_cases[swc_pos++] = sc;
+      }
+      cb.exit = AIR_SWITCH;
+      cb.target = nsi;
+      cb.result = cmap[ob.result - ob.start];
     } else {
       cb.exit = ob.exit;
       if (air_exit_has_value(cb.exit))
@@ -353,6 +399,14 @@ static inline int air_unsw_apply_loop(AirFunction *f,
   trial.nb = new_nb;
   trial.bcap = new_nb;
   if (nvars) trial.vars = nvars;
+  if (extra_sw) {
+    trial.switches = nswitches;
+    trial.nswitches = sw_pos;
+    trial.switchcap = f->nswitches + extra_sw;
+    trial.switch_cases = nswitch_cases;
+    trial.nswitch_cases = swc_pos;
+    trial.switch_casecap = f->nswitch_cases + extra_sw_cases + 1u;
+  }
 
   AirCall *ncalls = NULL;
   AirCallArg *ncall_args = NULL;
@@ -396,12 +450,25 @@ static inline int air_unsw_apply_loop(AirFunction *f,
     memcpy(f->call_args, ncall_args, (size_t)f->ncall_args * sizeof *ncall_args);
     free(ncall_args);
   }
+  if (extra_sw) {
+    free(f->switches);
+    f->switches = nswitches;
+    f->nswitches = sw_pos;
+    f->switchcap = f->nswitches;
+    free(f->switch_cases);
+    f->switch_cases = nswitch_cases;
+    f->nswitch_cases = swc_pos;
+    f->switch_casecap = f->nswitch_cases + 1u;
+  }
+  f->source_hints = NULL;
   free(clone_of);
   free(map);
   if (out_clone_header) *out_clone_header = clone_hdr;
   return 1;
 
 fail:
+  free(nswitches);
+  free(nswitch_cases);
   free(ncalls);
   free(ncall_args);
   free(clone_of);
@@ -423,7 +490,7 @@ static inline int air_loop_unswitch_borrowed(AirFunction *f,
   if (!f || !f->v || !f->block || !f->vcap || !f->bcap ||
       f->nb < 3 || f->nb > AIR_UNSWITCH_MAX_BLOCKS ||
       f->nv > AIR_UNSWITCH_MAX_VALUES ||
-      f->x64_debug || f->x64_cfi || f->block_counts || f->branch_prob ||
+      f->x64_cfi || f->block_counts || f->branch_prob ||
       f->cir_hazard_certs || f->nasms || f->npins || f->has_setjmp ||
       f->x64_gnu_setjmp || f->is_vararg || f->x64_place_raw || f->bc_fail_fn ||
       f->e2k_blocks)
@@ -508,16 +575,28 @@ static inline int air_loop_unswitch_borrowed(AirFunction *f,
       }
 
       /* Inspect loop blocks: enforce op budget (<=128 real ops, <=256 raw AirValues),
-       * forbid calls/switches/asm, and record all AirVar slots written inside `lp`. */
-      unsigned loop_ops = 0, raw_ops = 0;
+       * allow small AIR_SWITCHes (<=32 cases), forbid calls/indirect jumps/asm,
+       * and record all AirVar slots written inside `lp`. */
+      unsigned loop_ops = 0, raw_ops = 0, loop_sw_cases = 0;
       int bad_loop = 0;
       if (slot_written) memset(slot_written, 0, f->nvars);
       for (uint32_t bi = 0; bi < lp->block_cnt && !bad_loop; ++bi) {
         AirBlockId b = lip->blocks[lp->block_off + bi];
         const AirBlock *bb = &f->block[b];
-        if (bb->exit == AIR_SWITCH || bb->exit == AIR_JMPI) {
+        if (bb->exit == AIR_JMPI) {
           bad_loop = 1;
           break;
+        }
+        if (bb->exit == AIR_SWITCH) {
+          if (!f->switchcap || !f->switch_casecap || bb->target >= f->nswitches) {
+            bad_loop = 1;
+            break;
+          }
+          loop_sw_cases += f->switches[bb->target].count;
+          if (loop_sw_cases > AIR_UNSWITCH_MAX_SWITCH_CASES) {
+            bad_loop = 1;
+            break;
+          }
         }
         raw_ops += bb->end - bb->start;
         if (raw_ops > AIR_UNSWITCH_MAX_RAW_OPS) {

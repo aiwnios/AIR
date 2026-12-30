@@ -537,7 +537,7 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   AirFunction *orig_f = f;
   AirFunction loop_copy = {0};
   int loop_copied = 0;
-  if (ok && f->is_aot && !simd && !f->x64_debug && !f->x64_cfi &&
+  if (ok && f->is_aot && !simd && !f->x64_cfi &&
       !f->block_counts && !f->branch_prob && !f->cir_hazard_certs &&
       !f->nasms && !f->npins && !f->has_setjmp && !f->x64_gnu_setjmp &&
       !f->is_vararg && !f->x64_place_raw && !f->bc_fail_fn && !f->e2k_blocks &&
@@ -571,9 +571,10 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
           ok = X64_INTERNAL_VALID(&loop_copy) && air_optimize(&loop_copy, &a);
           if (ok) (void)air_remove_unreachable_blocks(&loop_copy, &a);
         }
-        if (ok && air_iv_sr_borrowed(&loop_copy,
-                                     lc_changed ? NULL : lg,
-                                     lc_changed ? NULL : lli, NULL)) {
+        if (ok && !f->x64_debug &&
+            air_iv_sr_borrowed(&loop_copy,
+                               lc_changed ? NULL : lg,
+                               lc_changed ? NULL : lli, NULL)) {
           lc_changed = 1;
           ok = X64_INTERNAL_VALID(&loop_copy) && air_optimize(&loop_copy, &a);
         }

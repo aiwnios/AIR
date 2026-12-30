@@ -290,14 +290,14 @@ static void test_block_budget_declined(void) {
   hfn_addv(&h, (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = z, .imm = 1});
   hfn_addb(&h, (AirBlock){.start = s0, .end = h.f.nv, .exit = AIR_JMP, .target = 1});
 
-  /* b1: header -> b19 (exit) or b2 */
+  /* b1: header -> exit (b27) or b2 */
   unsigned s1 = h.f.nv;
   unsigned ih = hfn_addv(&h, (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0});
   unsigned nh = hfn_addv(&h, (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 2});
   unsigned ge = hfn_addv(&h, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
                                         .a = ih, .b = nh, .aux = AIR_CC_SGE});
   AirBlock b1 = {.start = s1, .end = h.f.nv};
-  air_block_set_jnz(&b1, ge, 19, 2);
+  air_block_set_jnz(&b1, ge, 27, 2);
   hfn_addb(&h, b1);
 
   /* b2: invariant JNZ -> b3 or b4 */
@@ -307,13 +307,13 @@ static void test_block_budget_declined(void) {
   air_block_set_jnz(&b2, md, 3, 4);
   hfn_addb(&h, b2);
 
-  /* b3..b17: chain of 15 blocks inside the loop (total loop blocks = 18 > 16!) */
+  /* b3..b25: chain of 23 blocks inside the loop (total loop blocks = 26 > 24!) */
   hfn_addb(&h, (AirBlock){.start = h.f.nv, .end = h.f.nv, .exit = AIR_JMP, .target = 5});
   hfn_addb(&h, (AirBlock){.start = h.f.nv, .end = h.f.nv, .exit = AIR_JMP, .target = 5});
-  for (unsigned b = 5; b <= 17; ++b)
+  for (unsigned b = 5; b <= 25; ++b)
     hfn_addb(&h, (AirBlock){.start = h.f.nv, .end = h.f.nv, .exit = AIR_JMP, .target = b + 1});
 
-  /* b18 (latch): i++; JMP b1 */
+  /* b26 (latch): i++; JMP b1 */
   unsigned s18 = h.f.nv;
   unsigned ib = hfn_addv(&h, (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0});
   unsigned one = hfn_addv(&h, (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 1});
@@ -321,7 +321,7 @@ static void test_block_budget_declined(void) {
   hfn_addv(&h, (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = inc, .imm = 0});
   hfn_addb(&h, (AirBlock){.start = s18, .end = h.f.nv, .exit = AIR_JMP, .target = 1});
 
-  /* b19 (exit) */
+  /* b27 (exit) */
   unsigned s19 = h.f.nv;
   unsigned rv = hfn_addv(&h, (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 1});
   hfn_addb(&h, (AirBlock){.start = s19, .end = h.f.nv, .exit = AIR_RET, .result = rv});
@@ -332,14 +332,11 @@ static void test_block_budget_declined(void) {
   hfn_free(&h);
 }
 
-/* Negative control 3: debug / CFI / PGO decline. */
+/* Negative control 3: CFI / PGO decline; debug_location preserved under x64_debug. */
 static void test_guards_declined(void) {
   HeapFn h;
   build_qoi_channels_loop(&h, 0);
   AirLoopUnswitchStats st = {0};
-  h.f.x64_debug = dummy_debug;
-  assert(air_loop_unswitch(&h.f, &st) == 0);
-  h.f.x64_debug = NULL;
   h.f.x64_cfi = dummy_cfi;
   assert(air_loop_unswitch(&h.f, &st) == 0);
   h.f.x64_cfi = NULL;
@@ -347,7 +344,15 @@ static void test_guards_declined(void) {
   h.f.block_counts = counts;
   assert(air_loop_unswitch(&h.f, &st) == 0);
   h.f.block_counts = NULL;
+  /* Debug line callbacks are preserved across loop unswitching. */
+  for (unsigned i = 0; i < h.f.nv; ++i) h.f.v[i].debug_location = i + 1u;
+  h.f.x64_debug = dummy_debug;
   assert(air_loop_unswitch(&h.f, &st) == 1);
+  assert(air_valid(&h.f));
+  unsigned nonzero_dloc = 0;
+  for (unsigned i = 0; i < h.f.nv; ++i)
+    if (h.f.v[i].debug_location) nonzero_dloc++;
+  assert(nonzero_dloc == h.f.nv);
   hfn_free(&h);
 }
 
@@ -422,6 +427,102 @@ static void test_large_cfg_unswitch(void) {
   hfn_free(&h);
 }
 
+/* 6. Unswitch a loop that contains an internal AIR_SWITCH (ascii_escape_size shape). */
+static void test_switch_in_loop_unswitch(void) {
+  HeapFn h;
+  hfn_init(&h, 2, 4); /* args: (n, mode); vars: 0=i, 1=acc, 2=n, 3=mode */
+  h.f.switches = (AirSwitch *)malloc(sizeof(AirSwitch));
+  h.f.switch_cases = (AirSwitchCase *)malloc(2u * sizeof(AirSwitchCase));
+  assert(h.f.switches && h.f.switch_cases);
+  h.f.nswitches = 1; h.f.switchcap = 1;
+  h.f.nswitch_cases = 2; h.f.switch_casecap = 2;
+  h.f.switches[0] = (AirSwitch){.start = 0, .count = 2, .default_block = 6};
+  h.f.switch_cases[0] = (AirSwitchCase){.key = 0, .block = 5};
+  h.f.switch_cases[1] = (AirSwitchCase){.key = 1, .block = 5};
+
+  /* b0 (preheader): i=0, acc=0, n=arg0, mode=arg1; JMP b1 */
+  unsigned s0 = h.f.nv;
+  unsigned a0 = hfn_addv(&h, (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 0});
+  unsigned a1 = hfn_addv(&h, (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 1});
+  unsigned z = hfn_addv(&h, (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 0});
+  hfn_addv(&h, (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = z, .imm = 0});
+  hfn_addv(&h, (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = z, .imm = 1});
+  hfn_addv(&h, (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = a0, .imm = 2});
+  hfn_addv(&h, (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = a1, .imm = 3});
+  hfn_addb(&h, (AirBlock){.start = s0, .end = h.f.nv, .exit = AIR_JMP, .target = 1});
+
+  /* b1 (header): if (i >= n) goto b8 else goto b2 */
+  unsigned s1 = h.f.nv;
+  unsigned ih = hfn_addv(&h, (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0});
+  unsigned nh = hfn_addv(&h, (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 2});
+  unsigned ge = hfn_addv(&h, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+                                        .a = ih, .b = nh, .aux = AIR_CC_SGE});
+  AirBlock b1 = {.start = s1, .end = h.f.nv};
+  air_block_set_jnz(&b1, ge, 8, 2);
+  hfn_addb(&h, b1);
+
+  /* b2: invariant branch on mode -> b3 or b4 */
+  unsigned s2 = h.f.nv;
+  unsigned md = hfn_addv(&h, (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 3});
+  AirBlock b2 = {.start = s2, .end = h.f.nv};
+  air_block_set_jnz(&b2, md, 3, 4);
+  hfn_addb(&h, b2);
+
+  /* b3: switch (i & 3) -> b5 or b6 */
+  unsigned s3 = h.f.nv;
+  unsigned i3 = hfn_addv(&h, (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0});
+  unsigned m3 = hfn_addv(&h, (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 3});
+  unsigned k3 = hfn_addv(&h, (AirValue){.op = AIR_AND, .type = AIR_I64, .a = i3, .b = m3});
+  hfn_addb(&h, (AirBlock){.start = s3, .end = h.f.nv, .exit = AIR_SWITCH, .target = 0, .result = k3});
+
+  /* b4: acc += 10; JMP b7 */
+  unsigned s4 = h.f.nv;
+  unsigned ac4 = hfn_addv(&h, (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 1});
+  unsigned c10 = hfn_addv(&h, (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 10});
+  unsigned ad4 = hfn_addv(&h, (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = ac4, .b = c10});
+  hfn_addv(&h, (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = ad4, .imm = 1});
+  hfn_addb(&h, (AirBlock){.start = s4, .end = h.f.nv, .exit = AIR_JMP, .target = 7});
+
+  /* b5: acc += 2; JMP b7 */
+  unsigned s5 = h.f.nv;
+  unsigned ac5 = hfn_addv(&h, (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 1});
+  unsigned c2 = hfn_addv(&h, (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 2});
+  unsigned ad5 = hfn_addv(&h, (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = ac5, .b = c2});
+  hfn_addv(&h, (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = ad5, .imm = 1});
+  hfn_addb(&h, (AirBlock){.start = s5, .end = h.f.nv, .exit = AIR_JMP, .target = 7});
+
+  /* b6: acc += 6; JMP b7 */
+  unsigned s6 = h.f.nv;
+  unsigned ac6 = hfn_addv(&h, (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 1});
+  unsigned c6 = hfn_addv(&h, (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 6});
+  unsigned ad6 = hfn_addv(&h, (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = ac6, .b = c6});
+  hfn_addv(&h, (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = ad6, .imm = 1});
+  hfn_addb(&h, (AirBlock){.start = s6, .end = h.f.nv, .exit = AIR_JMP, .target = 7});
+
+  /* b7 (latch): i++; JMP b1 */
+  unsigned s7 = h.f.nv;
+  unsigned i7 = hfn_addv(&h, (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0});
+  unsigned one = hfn_addv(&h, (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 1});
+  unsigned inc = hfn_addv(&h, (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = i7, .b = one});
+  hfn_addv(&h, (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = inc, .imm = 0});
+  hfn_addb(&h, (AirBlock){.start = s7, .end = h.f.nv, .exit = AIR_JMP, .target = 1});
+
+  /* b8 (exit): return acc */
+  unsigned s8 = h.f.nv;
+  unsigned rv = hfn_addv(&h, (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 1});
+  hfn_addb(&h, (AirBlock){.start = s8, .end = h.f.nv, .exit = AIR_RET, .result = rv});
+
+  assert(air_valid(&h.f));
+  AirLoopUnswitchStats st = {0};
+  assert(air_loop_unswitch(&h.f, &st) == 1);
+  assert(st.loops_unswitched == 1);
+  assert(h.f.nswitches == 2);
+  assert(air_valid(&h.f));
+  free(h.f.switches);
+  free(h.f.switch_cases);
+  hfn_free(&h);
+}
+
 int main(void) {
   verify_qoi_unswitch(0);
   verify_qoi_unswitch(1);
@@ -429,6 +530,7 @@ int main(void) {
   test_block_budget_declined();
   test_guards_declined();
   test_large_cfg_unswitch();
-  printf("test_air_loop_unswitch: all 6 suites passed\n");
+  test_switch_in_loop_unswitch();
+  printf("test_air_loop_unswitch: all 7 suites passed\n");
   return 0;
 }
