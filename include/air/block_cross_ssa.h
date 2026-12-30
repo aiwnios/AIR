@@ -1435,3 +1435,32 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   x->request->splits = nb - n;
   return !l->overflow && air_valid(o)&&(!x->indirect_entry||!o->nasms||air_closed_elf_labels_after_valid(o,NULL));
 }
+
+/* Optional AirScev SSA adapter when block_loop_info.h is included alongside
+ * block_cross_ssa.h. Exposes AirCross phis directly to AirScev without
+ * introducing a circular header dependency. */
+static inline unsigned air_cross_scev_root(const void *ctx, unsigned id) {
+  const AirCross *x = (const AirCross *)ctx;
+  return (x && id && id <= x->max_id) ? x->value[id].root : 0;
+}
+static inline AirBlockId air_cross_scev_block(const void *ctx, unsigned id) {
+  const AirCross *x = (const AirCross *)ctx;
+  return (x && id && id <= x->max_id) ? x->value[id].block : AIR_FLOW_NONE;
+}
+static inline unsigned air_cross_scev_phi_inputs(const void *ctx, unsigned id,
+                                                 AirBlockId *preds,
+                                                 unsigned *vals, unsigned cap) {
+  const AirCross *x = (const AirCross *)ctx;
+  if (!x || !id || id > x->max_id) return 0;
+  unsigned p = x->value[id].phi;
+  if (!p) return 0;
+  const AirCrossPhi *phi = &x->phi[p];
+  unsigned cnt = phi->count;
+  unsigned n = cnt < cap ? cnt : cap;
+  for (unsigned j = 0; j < n; ++j) {
+    const AirCrossInput *in = &x->input[phi->first + j];
+    preds[j] = in->pred;
+    vals[j] = in->lhs ? 0u : in->value;
+  }
+  return cnt;
+}
