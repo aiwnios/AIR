@@ -2464,8 +2464,15 @@ int main(void) { return legacy() != 7; }
             assert "unused_hidden" not in symbols, symbols
             for name in ("hidden_data", "internal_data"):
                 assert any("R_X86_64_PC32" in line and name in line for line in rel.splitlines()), rel
-            for name in ("hidden_data", "default_data", "missing_weak"):
-                assert any("R_X86_64_64" in line and name in line for line in rel.splitlines()), rel
+            # A static initializer retains its absolute relocation. For
+            # preemptible/weak address loads, the explicitly requested native
+            # GOT experiment uses the relaxable relocation only on full AOT.
+            assert any("R_X86_64_64" in line and "hidden_data" in line for line in rel.splitlines()), rel
+            external = ("R_X86_64_REX_GOTPCRELX"
+                        if opt == "-O2" and env.get("AIR_EXPERIMENTAL_C_GOTPCRELX") == "1"
+                        else "R_X86_64_64")
+            for name in ("default_data", "missing_weak"):
+                assert any(external in line and name in line for line in rel.splitlines()), rel
             run(cc, "-shared", "-nostdlib", "-Wl,--no-undefined",
                 "visibility-1.o", "visibility-2.o", "-o", "libvisibility.so")
             run(cc, "-shared", "-nostdlib", "-Wl,--no-undefined",

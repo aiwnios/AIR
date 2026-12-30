@@ -78,6 +78,7 @@ typedef struct {
   uint64_t cval;
   uint8_t width,read,bad,record,zero,is_const,cross;
   uint8_t packed_sub,packed_full,packed_bad,packed_write,packed_record;
+  uint8_t can_prove,unproven;
 } RegwordUse;
 static void regword_note(RegwordUse *p,unsigned b,int valid,int write,int record){
   if(!p->width||p->bad)return;
@@ -92,12 +93,74 @@ static void regword_note(RegwordUse *p,unsigned b,int valid,int write,int record
        later in traversal order simply misses the optimization. */
     unsigned v=b;
     for(unsigned n=0;n<12&&v&&v!=p->writer;n++)v=p->pred[v];
-    if(!v||v!=p->writer)p->bad=1;
+    if(!v||v!=p->writer){
+      if(p->can_prove)p->unproven=1;else p->bad=1;
+    }
   }
   p->read|=!write;p->record|=record;
 }
+/* The linear predecessor fast path cannot prove a private record at a
+ * join even when every predecessor initializes it. Only revisit exact
+ * full-width, nonescaping objects rejected by that path. Collect first
+ * accesses in one CIR scan; then apply the dispatch must-def proof
+ * in reverse from reads, avoiding unrelated opcode handlers.
+ * Do not change escape, alias, partial-store or ABI admissibility. */
+static void prove_regword_joins(Fn *s,RegwordUse *u,RegwordLocal *out){
+  enum { MAX_CANDS=512,MAX_CELLS=1u<<23,WORK=1u<<22 };
+  const CirFn *f=s->src;
+  if(!f->len||f->len>16384||f->next_id>262144)return;
+  unsigned ids[MAX_CANDS],n=0;
+  for(CirId id=1;id<f->next_id;id++)if(u[id].width&&u[id].read&&u[id].record&&
+      u[id].unproven&&!u[id].bad){
+    if(n==MAX_CANDS||((size_t)n+1)*f->len>MAX_CELLS)break;
+    ids[n++]=id;
+  }
+  if(!n)return;
+  DispatchPredGraph graph={0};
+  uint16_t *idx=calloc(f->next_id,sizeof *idx);
+  uint8_t *first=calloc((size_t)n*f->len,1),*targets=calloc(f->len,1),*seen=malloc(f->len);
+  unsigned *q=malloc(f->len*sizeof *q);
+  if(!idx||!first||!targets||!seen||!q)goto done;
+  for(unsigned j=0;j<n;j++)idx[ids[j]]=j+1;
+  unsigned nt=0;
+  /* A source label embedded in a block has another entry position. Such
+   * a function is not eligible regardless of the previous planner. */
+  for(unsigned b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
+    const CirInst *i=f->blocks[b].inst+k;
+    if(i->op!=CIR_LABEL_MARK&&i->op!=CIR_LABEL_ADDR)continue;
+    if((i->op==CIR_LABEL_MARK&&k)||(i->op==CIR_LABEL_ADDR&&(!i->yes||i->yes>f->len)))goto done;
+    unsigned t=i->op==CIR_LABEL_MARK?b:i->yes-1;
+    if(!targets[t])targets[t]=1,++nt;
+  }
+  if(!nt||!dispatch_pred_build(f,&graph))goto done;
+  /* Record the same access order as regword_note, including the read
+   * before the write in a self-copy and aggregate call arguments. */
+  for(unsigned b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
+    const CirInst *i=f->blocks[b].inst+k;
+    if(i->id&&out[i->id].root)continue;
+#define REGWORD_FIRST(id_,kind_) do { \
+      CirId raw=(id_); unsigned j=raw<f->next_id?idx[regword_root(out,raw)]:0; \
+      if(j){uint8_t *v=first+(size_t)(j-1)*f->len+b;if(!*v)*v=(kind_);} \
+    } while(0)
+    if(i->b)REGWORD_FIRST(i->b,2);
+    if(i->a)REGWORD_FIRST(i->a,(i->op==CIR_STORE||i->op==CIR_COPY)?1:2);
+    for(size_t arg=0;arg<cir_nargs(i);arg++)REGWORD_FIRST(cir_arg(i,arg),2);
+#undef REGWORD_FIRST
+  }
+  unsigned budget=WORK,accepted=0;
+  for(unsigned j=0;j<n&&budget;j++){
+    if(dispatch_reads_defined(&graph,first+(size_t)j*f->len,targets,seen,q,&budget)){
+      u[ids[j]].unproven=0;++accepted;
+    }
+  }
+  if(getenv("AIR_REGWORD_JOIN_TRACE"))fprintf(stderr,"regword join candidates=%u accepted=%u budget=%u\n",n,accepted,budget);
+done:
+  dispatch_pred_free(&graph);free(idx);free(first);free(targets);free(seen);free(q);
+}
 static void plan_regword_locals(Fn *s){
   const CirFn *f=s->src;
+  bool join_trial=s->dispatch_cfg&&s->dispatch_indirect&&!s->f.x64_cfi&&
+                  getenv("AIR_REGWORD_JOIN_TRIAL")!=NULL;
   RegwordUse *u=calloc(f->next_id,sizeof *u);
   RegwordLocal *out=calloc(f->next_id,sizeof *out);
   unsigned *pred=calloc(f->len+1,sizeof *pred);
@@ -131,6 +194,7 @@ static void plan_regword_locals(Fn *s){
        (!s->dispatch_word||!s->dispatch_word[i->id].value)){
       u[i->id].width=i->imm;
       u[i->id].pred=pred;
+      u[i->id].can_prove=join_trial;
     }
   }
   /* Track constant-offset field pointers (including chained PTRADD(PTRADD(loc,0),off)
@@ -238,8 +302,9 @@ static void plan_regword_locals(Fn *s){
       }
     }
   }
+  if(join_trial)prove_regword_joins(s,u,out);
   for(CirId id=1;id<f->next_id;id++){
-    bool orig_ok=u[id].width&&u[id].read&&u[id].record&&!u[id].bad;
+    bool orig_ok=u[id].width&&u[id].read&&u[id].record&&!u[id].bad&&!u[id].unproven;
     /* Promote non-escaping 2/4/8-byte unions/packed structs that mix sub-field
        and full-word accesses (e.g. RGBA unions) into a zero-initialized AirVar
        to eliminate partial-store-to-full-load forwarding stalls. */

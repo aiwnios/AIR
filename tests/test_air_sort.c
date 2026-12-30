@@ -203,8 +203,7 @@ static void test_scalar_and_strings(void) {
   sort_pairs(NULL, 0);
 }
 
-/* Exercise the pure size arithmetic without constructing huge arrays.
- * Compile with -U__SIZEOF_INT128__ to exercise the portable branch. */
+/* Exercise the pure size arithmetic without constructing huge arrays. */
 static void test_node_power_boundaries(void) {
 #if SIZE_MAX >= UINT64_MAX
   const size_t h = (size_t)UINT64_C(1) << 62;
@@ -216,8 +215,37 @@ static void test_node_power_boundaries(void) {
 #endif
 }
 
+#if SIZE_MAX >= UINT64_MAX && defined(__SIZEOF_INT128__) && (defined(__GNUC__) || defined(__clang__))
+/* Independent scaled-quotient oracle for the binary common-prefix loop. */
+static unsigned reference_node_power(uint64_t n,uint64_t s,uint64_t a,uint64_t b) {
+  __extension__ typedef unsigned __int128 U128;
+  uint64_t l=2u*s+a,r=l+a+b;
+  uint64_t x=(uint64_t)(((U128)l<<63)/n)^(uint64_t)(((U128)r<<63)/n);
+  return x?(unsigned)__builtin_clzll((unsigned long long)x)+1u:64u;
+}
+static uint64_t power_rng=UINT64_C(0x9e3779b97f4a7c15);
+static uint64_t power_sample(void){
+  power_rng^=power_rng<<13;power_rng^=power_rng>>7;power_rng^=power_rng<<17;
+  return power_rng;
+}
+static void test_node_power_wide_equivalence(void){
+  for(unsigned i=0;i<100000u;i++){
+    uint64_t n=2u+power_sample()%((UINT64_C(1)<<63)-1u);
+    uint64_t s=power_sample()%(n-1u),a=1u+power_sample()%(n-s-1u),b=1u+power_sample()%(n-s-a);
+    assert(air_sort_node_power(n,s,a,b)==reference_node_power(n,s,a,b));
+  }
+  for(unsigned bit=2;bit<=63;bit++)for(int d=-1;d<=1;d++){
+    if(bit==63u&&d>0)continue;
+    uint64_t n=(UINT64_C(1)<<bit)+d,spots[]={0,1,n/2u,n-2u};
+    for(unsigned k=0;k<4;k++)assert(air_sort_node_power(n,spots[k],1,1)==reference_node_power(n,spots[k],1,1));
+  }
+}
+#endif
 int main(void) {
   test_node_power_boundaries();
+#if SIZE_MAX >= UINT64_MAX && defined(__SIZEOF_INT128__) && (defined(__GNUC__) || defined(__clang__))
+  test_node_power_wide_equivalence();
+#endif
   test_exhaustive_small5();
   test_distributions();
   test_inplace_merge_oom_fallback();

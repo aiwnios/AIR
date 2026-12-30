@@ -694,6 +694,31 @@ static void cross_loop(void) {
     assert(interpret(&l.out, i) == (i % 2 ? 73 : 31));
   air_cross_dispose(&l);
   air_cross_free(&x);
+  /* Borrow the very same full CSR for two trials. Its unreachable incoming
+   * edge must not shorten/mutate the parent cache's reverse arrays. */
+  AirFlow retained = {0};
+  assert(air_flow_build(&f, &retained, NULL, 0) && air_flow_index(&retained));
+  unsigned n = retained.n, e = retained.off[n];
+  unsigned *reverse = malloc(((size_t)n + 1 + e) * sizeof *reverse);
+  assert(reverse && retained.roff[n] == e);
+  memcpy(reverse, retained.roff, (n + 1) * sizeof *reverse);
+  memcpy(reverse + n + 1, retained.from, e * sizeof *reverse);
+  for (unsigned trial = 0; trial < 2; ++trial) {
+    r = (AirCrossRequest){.source = source, .count = 3, .gvn = 1, .pre = 1};
+    x.graph = retained;
+    assert(air_cross_build(&x, &f, &r) && r.phis == 3 && r.inputs == 9);
+    assert(x.graph.roff[n] < e && retained.roff[n] == e);
+    assert(!memcmp(reverse, retained.roff, (n + 1) * sizeof *reverse));
+    assert(!memcmp(reverse + n + 1, retained.from, e * sizeof *reverse));
+    assert(air_cross_lower(&x, &l));
+    for (unsigned i = 0; i < 32; ++i)
+      assert(interpret(&l.out, i) == (i % 2 ? 73 : 31));
+    air_cross_dispose(&l);
+    x.graph = (AirFlow){0};
+    air_cross_free(&x);
+  }
+  free(reverse);
+  air_flow_free(&retained);
   /* The swapped values only feed each other now. The counter and its
    * backedge must survive even when its phi index changes. */
   v[7] = V(IMM, 0, 0, 42);

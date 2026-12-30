@@ -258,7 +258,7 @@ static inline int air_mem_summary_build(const AirSsa *ssa, const AirAaFacts *fa,
       } else if (v->op == AIR_STORE) {
         ms->has_store = 1;
         AirMemKey k;
-        if (!air_mem_build_key(ssa, v, &k) || bcnt >= 32u) {
+        if (bcnt >= 32u || !air_mem_build_key(ssa, v, &k)) {
           ms->clobber_all[b] = 1;
         } else {
           if (total == scap) {
@@ -417,7 +417,9 @@ static inline unsigned air_mem_dse_block_overwrites(AirSsa *ssa,
     for (AirValueId id = ssa->blocks[b].last_inst; id;) {
       AirValueId prev = ssa->vals[id].prev;
       AirSsaVal *v = &ssa->vals[id];
-      if (v->dead) { id = prev; continue; }
+      /* Until an overwrite is recorded, a load/barrier can only remove
+       * entries from an empty set. Do not construct alias keys for it. */
+      if (v->dead || (!nkilled && v->op != AIR_STORE)) { id = prev; continue; }
       if (v->op == AIR_STORE) {
         AirMemKey k;
         if (!air_mem_build_key(ssa, v, &k)) {
@@ -831,7 +833,7 @@ static inline int air_mem_opt_ssa(AirSsa *ssa, const AirAaFacts *fa,
             }
             navail = kept;
           }
-        } else if (air_mem_inst_is_barrier(ssa, v)) {
+        } else if (navail && air_mem_inst_is_barrier(ssa, v)) {
           navail = 0;
         }
         id = nxt;

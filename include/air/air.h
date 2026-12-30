@@ -67,7 +67,8 @@ typedef enum {
   AIR_RELOC_X64_ABS32, AIR_RELOC_X64_ABS32S, /* ELF absolute 32-bit address */
   AIR_RELOC_X64_TLSGD, /* ELF general-dynamic TLS index */
   AIR_RELOC_X64_TPOFF32, /* ELF local-exec TLS TP offset */
-  AIR_RELOC_X64_GOTTPOFF /* ELF initial-exec TLS GOT TP offset */
+  AIR_RELOC_X64_GOTTPOFF, /* ELF initial-exec TLS GOT TP offset */
+  AIR_RELOC_X64_REX_GOTPCRELX /* ELF relaxable address through GOT */
 } AirRelocKind;
 
 typedef struct {

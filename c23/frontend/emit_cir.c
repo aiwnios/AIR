@@ -864,7 +864,13 @@ static void ctest_known(CL *c,const Expr *e,CV value,CB yes,CB no,SrcLoc at){
     const Expr *q=e;
     while(!q->source_truth&&q->kind==X_CAST&&fe_is_integer(q->a->type)&&
           fe_is_integer(q->type)&&(q->type->kind==TY_BOOL||q->type->bits>=q->a->type->bits))q=q->a;
-    ci(c,(CirInst){.op=CIR_BRANCH,.a=ccast(c,e->type,value,c->boolean,at),
+    /* Scalar C comparisons produce int 0 or 1, including floating and
+       pointer predicates. Branch on the evaluated result itself rather than
+       building a second comparison against zero to materialize _Bool.
+       Keep the normal conversion for every other source expression. */
+    bool compared=c->m->logical_value_chains && e->type->kind==TY_INT &&
+      e->type->bits==32 && e->kind>=X_LT && e->kind<=X_NE;
+    ci(c,(CirInst){.op=CIR_BRANCH,.a=compared?value:ccast(c,e->type,value,c->boolean,at),
        .yes=yes,.no=no,.source_truth=q->source_truth,.loc=at});c->ended=true;
   }
 }
@@ -912,6 +918,15 @@ static void cinit_inner(CL *c,Type *t,CV p,const Expr *e,CInitOnce **cache){
       CV val_b=cint(c,c->u8,(unsigned char)e->str_bytes[j],e->loc);
       cstore(c,c->u8,dst_p,val_b,e->loc);
     }return;}
+  /* The destination is already the by-value join: don't allocate a
+     second record just to copy it here after both source arms meet. */
+  if(csmall_record_cond(c,t,e)){
+    CB yes=cblock(c),no=cblock(c),end=cblock(c);
+    ccondition(c,e->a,yes,no,e->loc);cplace(c,yes,e->b->loc);
+    cstore(c,t,p,cexpr(c,e->b),e->b->loc);cjump(c,end,e->loc);
+    cplace(c,no,e->c->loc);cstore(c,t,p,cexpr(c,e->c),e->c->loc);
+    cjump(c,end,e->loc);cplace(c,end,e->loc);return;
+  }
   if(e->kind!=X_INIT_LIST){cstore(c,t,p,cexpr(c,e),e->loc);return;}
   if(t->kind==TY_COMPLEX){
     if(e->a)cinit_inner(c,t,p,e->a,cache);

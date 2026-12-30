@@ -101,7 +101,8 @@ static int x64_generate_allocated(AirFunction *f, AirAllocation *a, X64Layout *l
   if (ok && relocs) {
     for (unsigned i=0;i<off.nblob_refs;i++) {
       const X64BlobRef *r = &off.blob_refs[i];
-      AirRelocKind k = r->is_short==X64_REF_GOTTPOFF ? AIR_RELOC_X64_GOTTPOFF :
+      AirRelocKind k = r->is_short==X64_REF_REX_GOTPCRELX ? AIR_RELOC_X64_REX_GOTPCRELX :
+                      r->is_short==X64_REF_GOTTPOFF ? AIR_RELOC_X64_GOTTPOFF :
                       r->is_short==X64_REF_TPOFF32 ? AIR_RELOC_X64_TPOFF32 :
                       r->is_short==X64_REF_TLSGD ? AIR_RELOC_X64_TLSGD :
                       r->is_short==4 ? AIR_RELOC_X64_ABS32S :

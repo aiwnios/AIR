@@ -590,7 +590,10 @@ static bool ctrace_return(CL *c,const Stmt *s){
    once on the other edge. Keep cexpr's dead-call and truth handling. */
 static bool cbool_return(CL *c,const Expr *e){
   Type *result=c->fn->type->base;
-  if(!e||result->kind!=TY_BOOL||!c->m->tail_cond_returns||!c->m->inline_small||
+  /* Logical result splitting is not a sibling call and does not rely on
+     eliding a debug frame. Preserve each operand's source location. */
+  if(!e||result->kind!=TY_BOOL||(!c->m->tail_cond_returns&&!c->m->logical_value_chains)||
+     !c->m->inline_small||
      c->inline_return||c->f->ms_abi||c->f->variadic||
      c->active||c->regions||c->fn->has_nested||fe_var_lexical_owner(c->fn))return false;
   if(e->kind==X_CAST&&!e->of_type&&!e->posit_bits&&e->type->kind==TY_BOOL)e=e->a;

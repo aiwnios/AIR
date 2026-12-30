@@ -319,6 +319,8 @@ typedef struct {
   bool inline_branchy; /* experimental direct branch-only leaves */
   uint32_t x64_vector_base; /* TU permission baseline for source inlining contracts */
   bool tail_once_blocks; /* preserve_none mandatory-handler source blocks */
+  bool logical_value_chains; /* Materialize nested short-circuit C values only once. */
+  bool record_select_inline; /* O3 native small by-value record joins. */
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */
   bool scalar_tbaa; /* source-only, opt-in scalar alias provenance; never serialized */
@@ -411,6 +413,7 @@ typedef struct {
   
   bool dom_gvn, simple_pre; /* independent opt-in AOT experiments */
   bool features_valid;
+  bool compact_wide_div; /* Local normalized 65..128-bit divmod in native x64 C AOT. */
   bool x64_void_return; /* Request only. The result certificate is per definition. */
   AirFeatures features; /* resolved per TU; producer capabilities, not ISA */
   AirX64IcacheTuning x64_icache_tuning;

@@ -427,7 +427,35 @@ static void test_dead_phi_and_verify_negative(void) {
   air_ssa_free(&ssa);
 }
 
+/* Initial contiguous IDs must remain separate lists across empty and
+ * unreachable blocks; a singleton has no predecessor or successor. */
+static void test_initial_range_links(void) {
+  uint8_t pf[] = {0};
+  AirValue v[] = {{.op = AIR_ARG, .type = AIR_U64},
+                  {.op = AIR_IMM, .type = AIR_U64, .imm = 99},
+                  {.op = AIR_ARG, .type = AIR_U64},
+                  {.op = AIR_IMM, .type = AIR_U64, .imm = 3},
+                  {.op = AIR_ADD, .type = AIR_U64, .a = 2, .b = 3}};
+  AirBlock b[] = {{.start = 0, .end = 1, .exit = AIR_JNZ, .result = 0,
+                   .target = 3, .target_false = 1, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+                  {.start = 1, .end = 1, .exit = AIR_JMP, .target = 3},
+                  {.start = 1, .end = 2, .exit = AIR_RET, .result = 1},
+                  {.start = 2, .end = 5, .exit = AIR_RET, .result = 4}};
+  AirFunction f = {AIR_LITERAL(v,b), .argc = 1, .param_f64 = pf};
+  AirSsa s;
+  assert(air_valid(&f) && air_ssa_build(&f, &s) && air_ssa_verify(&s));
+  assert(s.blocks[0].first_inst == 1 && s.blocks[0].last_inst == 1);
+  assert(!s.vals[1].prev && !s.vals[1].next);
+  assert(!s.blocks[1].first_inst && !s.blocks[1].last_inst);
+  assert(!s.blocks[2].first_inst && !s.blocks[2].last_inst);
+  assert(s.blocks[3].first_inst == 3 && s.blocks[3].last_inst == 5);
+  assert(!s.vals[3].prev && s.vals[3].next == 4 && s.vals[4].prev == 3);
+  assert(s.vals[4].next == 5 && s.vals[5].prev == 4 && !s.vals[5].next);
+  air_ssa_free(&s);
+}
+
 int main(void) {
+  test_initial_range_links();
   test_diamond();
   test_nested_loops();
   test_swap_phis();
