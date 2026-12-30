@@ -1086,25 +1086,34 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
           stats->licm_splits++;
         }
 
-        /* Clone any numeric literal operands defined inside the loop into dst_pre
+        /* Clone any numeric literal operands not dominating dst_pre into dst_pre
          * BEFORE moving `id` (so dominance holds strictly inside dst_pre!). */
         for (int o = 0; o < ar; o++) {
           AirValueId r = air_ssa_root(ssa, ops[o]);
-          if (r && air_ssa_is_literal(ssa, r) &&
-              ssa->vals[r].block < nb && in_loop[ssa->vals[r].block] == epoch) {
-            AirValueId cloned = air_ssa_add_inst(
-                ssa, dst_pre,
-                (AirSsaVal){.op = AIR_IMM, .type = ssa->vals[r].type,
-                            .imm = ssa->vals[r].imm, .line = ssa->blocks[dst_pre].line});
-            if (!cloned) { all_inv = 0; break; }
-            if (o == 0) v->a = cloned;
-            else if (o == 1) v->b = cloned;
-            else v->c = cloned;
+          if (r && air_ssa_is_literal(ssa, r)) {
+            AirBlockId rb = ssa->vals[r].block;
+            if (rb != dst_pre &&
+                (rb >= nb || in_loop[rb] == epoch ||
+                 !air_flow_dominates(&ssa->flow, rb, pre))) {
+              AirType rt = ssa->vals[r].type;
+              uint64_t rimm = ssa->vals[r].imm;
+              AirValueId cloned = air_ssa_add_inst(
+                  ssa, dst_pre,
+                  (AirSsaVal){.op = AIR_IMM, .type = rt,
+                              .imm = rimm, .line = ssa->blocks[dst_pre].line});
+              if (!cloned) { all_inv = 0; break; }
+              /* air_ssa_add_inst may realloc ssa->vals; reload v! */
+              v = &ssa->vals[id];
+              if (o == 0) v->a = cloned;
+              else if (o == 1) v->b = cloned;
+              else v->c = cloned;
+            }
           }
         }
         if (!all_inv) { id = nxt; continue; }
 
         air_ssa_move_inst(ssa, id, dst_pre);
+        v = &ssa->vals[id];
         v->line = ssa->blocks[dst_pre].line;
         v->debug_location = 0;
         hoisted_here++;
