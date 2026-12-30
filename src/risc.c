@@ -6,6 +6,7 @@
 #include "air/block_licm.h"
 #include "air/block_loop_unswitch.h"
 #include "air/block_iv_sr.h"
+#include "air/pass_state.h"
 #include "air/risc64_layout.h"
 #include "cfg_slot_branches.inc"
 
@@ -48,7 +49,8 @@ int air_codegen_risc(int rv, AirFunction *f, AirAllocation *a, AirMachineCode *o
  * by the ordinary temporaries and spill allocator. Keep the emitted baseline
  * and its relocations intact until the entire candidate has succeeded. */
 static void risc_cross_try_mode(int rv, const AirFunction *f, const AirAllocation *base,
-                                AirMachineCode *out, AirRelocs *relocs, int force) {
+                                AirMachineCode *out, AirRelocs *relocs, int force,
+                                AirPassState *ps) {
   if (!f->nvars || f->nb < 2 || f->nb > 2048 || f->nvars > 1024)
     return;
   if (!force && (!f->is_aot || !air_native_cross_enabled(f,AIR_OPT_FEATURE_CROSS_SSA,"AIR_CROSS_SSA") ||
@@ -92,6 +94,24 @@ static void risc_cross_try_mode(int rv, const AirFunction *f, const AirAllocatio
   AirFunction scheduled = *f;
   scheduled.cir_hazard_certs = NULL;
   scheduled.ncir_hazard_certs = 0;
+  int borrowed_graph = 0;
+  if (ps && ps->f == f && !air_flow_sparse_dispatch(&scheduled) &&
+      air_flow_safe(&scheduled) && !scheduled.nasms &&
+      (!simd || air_cross_vectors(&scheduled))) {
+    int direct = 1;
+    for (unsigned i = 0; i < scheduled.nv; ++i)
+      if (scheduled.v[i].op == AIR_LADDR || scheduled.v[i].op == AIR_RAW_ASM) {
+        direct = 0;
+        break;
+      }
+    if (direct) {
+      AirFlow *pg = air_ps_flow_mode(ps, 1);
+      if (pg && pg->idom) {
+        x.graph = *pg;
+        borrowed_graph = 1;
+      }
+    }
+  }
   if (!air_cross_build_slots(&x, &scheduled, &request, simd, 1)) goto done;
   if (!air_cross_lower(&x, &l) || !l.out.nvars || l.out.nvars > 1024 ||
       l.out.nb > 2048 || !air_reserve_values(&l.out, &a)) goto done;
@@ -134,12 +154,16 @@ done:
   air_relocs_dispose(&refs);
   air_release_allocation(&a);
   air_cross_dispose(&l);
+  if (borrowed_graph) {
+    if (x.graph.queued) memset(x.graph.queued, 0, x.graph.n);
+    x.graph = (AirFlow){0};
+  }
   air_cross_free(&x);
 }
 
 static void risc_cross_try(int rv, const AirFunction *f, const AirAllocation *base,
-                           AirMachineCode *out, AirRelocs *relocs) {
-  risc_cross_try_mode(rv, f, base, out, relocs, 0);
+                           AirMachineCode *out, AirRelocs *relocs, AirPassState *ps) {
+  risc_cross_try_mode(rv, f, base, out, relocs, 0, ps);
 }
 
 /* AirLoopInfo-backed LICM for AArch64 and RV64 (scales beyond 64 blocks).
@@ -228,12 +252,14 @@ int air_codegen_risc_cross(AirFunction *f, AirAllocation *a, AirMachineCode *out
     if (f->v[i].op == AIR_NOP)
       air_make_nop(&f->v[i]);
   int ok = air_codegen_risc(0, f, a, out, relocs, error);
-  if (ok) risc_cross_try_mode(0, f, a, out, relocs, 1);
+  if (ok) risc_cross_try_mode(0, f, a, out, relocs, 1, NULL);
   return ok;
 }
 
 int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
   AirAllocation a = {0};
+  AirPassState ps;
+  air_pass_state_init(&ps, f);
   AirTarget sched_target = rv ? AIR_TARGET_RV64 : AIR_TARGET_AARCH64;
   AirSchedMode sched_mode = air_native_sched_mode(f, sched_target);
   (void)air_rewrite_loop_idioms(f);
@@ -241,15 +267,24 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
   if (ok && f->is_aot && (f->heavy_opt || (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA)) &&
       f->nvars && !f->nasms && !f->has_setjmp) {
     AirSsaStats ssa = air_global_ssa_policy(f, &a, 0);
-    if (ssa.folds || ssa.dead) ok = air_optimize(f, &a);
+    if (ssa.folds || ssa.dead) {
+      ok = air_optimize(f, &a);
+      air_pass_invalidate(&ps, AIR_MUT_CFG);
+    }
   }
   if (ok && f->is_aot && (f->heavy_opt || (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_LICM))) {
-    (void)risc_licm_pass(f, &a);
+    if (risc_licm_pass(f, &a))
+      air_pass_invalidate(&ps, AIR_MUT_CFG);
   }
-  if (ok) air_rewrite_slot_branches(f, &a);
+  if (ok) {
+    unsigned nb_pre = f->nb, nv_pre = f->nv;
+    air_rewrite_slot_branches(f, &a);
+    if (f->nb != nb_pre || f->nv != nv_pre) air_pass_invalidate(&ps, AIR_MUT_CFG);
+  }
   /* Same as x64: slot-branch rewriting can strand blocks after the shared
    * optimizer's cleanup, so drop them before scheduling and emission. */
-  if (ok) (void)air_remove_unreachable_blocks(f, &a);
+  if (ok && air_remove_unreachable_blocks(f, &a))
+    air_pass_invalidate(&ps, AIR_MUT_CFG);
   AirFunction loop_copy = {0};
   int loop_copied = 0;
   if (ok && f->is_aot && !f->x64_debug && !f->x64_cfi &&
@@ -273,6 +308,7 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
       if (ok && lc_changed) {
         f = &loop_copy;
         loop_copied = 1;
+        air_pass_state_rebind(&ps, f);
       } else {
         air_loop_opt_copy_end(&loop_copy);
         if (!ok) ok = air_optimize(f, &a);
@@ -282,6 +318,7 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
   AirSchedTarget tgt = air_sched_target_default(sched_target);
   tgt.hazard_certs = f->cir_hazard_certs;
   tgt.nhazard_certs = f->ncir_hazard_certs;
+  tgt.pass_state = &ps;
   /* Read once per process: this runs for every RISC compile. */
   static int cir_trace = -1;
   int trace = __atomic_load_n(&cir_trace, __ATOMIC_RELAXED);
@@ -297,7 +334,9 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
             stats.cert_edges_skipped, stats.blocks_scheduled, stats.blocks_reordered);
   if (ok) ok = air_codegen_risc(rv, f, &a, out, relocs, error);
   else air_compile_fail(error, "RISC optimization or scheduling failed", 0);
-  if (ok) risc_cross_try(rv, f, &a, out, relocs);
+  if (ok) risc_cross_try(rv, f, &a, out, relocs, &ps);
+  air_ps_trace_summary(&ps, "risc");
+  air_pass_state_dispose(&ps);
   if (loop_copied) air_loop_opt_copy_end(&loop_copy);
   air_release_allocation(&a);
   return ok;

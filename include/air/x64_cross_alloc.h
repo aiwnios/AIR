@@ -5,6 +5,7 @@
 #include "block_cross_ssa.h"
 #include "x64_layout.h"
 #include "x64_region_freq.h"
+#include "pass_state.h"
 
 /* Different views of one SIMD register interfere in a single class,
  * but only equal views can share a handle, spill slot or phi move. */
@@ -1532,10 +1533,11 @@ static int x64_cross_edges_verify(AirCrossLower *l, const X64EdgePlans *p) {
   return 1;
 }
 
-static int x64_cross_plan(AirCross *x, AirCrossLower *l) {
+static inline int x64_cross_plan_ps(AirCross *x, AirCrossLower *l, AirPassState *ps) {
   X64CrossRanges r = {0};
   X64GGraph *gr = &r.gr;
-  X64RegionFreq rf = {0};
+  X64RegionFreq rf_local = {0};
+  const X64RegionFreq *rf = NULL;
   unsigned size = x->max_id + 1, n = x->f->nb, capacity = 0;
   int ok = 0;
   X64AbiView abi;
@@ -1581,17 +1583,20 @@ static int x64_cross_plan(AirCross *x, AirCrossLower *l) {
   }
   if (!count || !x64g_prepare_ranges(gr, count))
     goto done;
-  int have_rf = air_native_cross_enabled(x->f, AIR_OPT_FEATURE_REGIONAL_SPLIT, "AIR_REGIONAL_SPLIT") &&
-      x64_region_freq_build(x->f, &x->graph, &rf);
+  int want_rf = air_native_cross_enabled(x->f, AIR_OPT_FEATURE_REGIONAL_SPLIT, "AIR_REGIONAL_SPLIT");
+  if (want_rf) {
+    if (ps && ps->f == x->f) rf = air_ps_freq(ps);
+    else if (x64_region_freq_build(x->f, &x->graph, &rf_local)) rf = &rf_local;
+  }
   capacity = count;
   for (unsigned id = 1; id < size; id++)
-    if (r.first[id] && !x64_cross_range(&r, x, id, &capacity, have_rf ? &rf : NULL))
+    if (r.first[id] && !x64_cross_range(&r, x, id, &capacity, rf))
       goto done;
   ok = x64_cross_color(gr, x, l);
-  if (ok && x64_cross_loop_loan(&r, x, l) && have_rf)
-    x64_cross_regional_split(&r, x, l, &rf, &abi);
+  if (ok && x64_cross_loop_loan(&r, x, l) && rf)
+    x64_cross_regional_split(&r, x, l, rf, &abi);
 done:
-  x64_region_freq_free(&rf);
+  x64_region_freq_free(&rf_local);
   free(r.first);
   free(r.uses);
   free(gr->node_of_value);
@@ -1599,4 +1604,8 @@ done:
   free(gr->segs);
   x64g_nodes_dispose(&gr->g);
   return ok;
+}
+
+static inline int x64_cross_plan(AirCross *x, AirCrossLower *l) {
+  return x64_cross_plan_ps(x, l, NULL);
 }

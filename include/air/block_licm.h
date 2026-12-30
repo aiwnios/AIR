@@ -3,6 +3,7 @@
 #pragma once
 #include "block_ssa.h" /* certified indirect dispatch CFG admission */
 #include "air_aa.h"
+#include "pass_state.h"
 
 enum { AIR_LICM_VALUES = 512, AIR_LICM_NODES = 12, AIR_LICM_SLOTS = 24 };
 
@@ -311,24 +312,50 @@ static inline void air_licm_address_uses(const AirFunction *f,
   }
 }
 
-static inline int air_licm_wide(AirFunction *f, AirAllocation *a, unsigned level, int scales_only) {
-  AirFlow g = {0};
+static inline int air_licm_wide_ps(AirFunction *f, AirAllocation *a, unsigned level,
+                                     int scales_only, AirPassState *ps) {
+  AirFlow g_local = {0};
+  AirFlow *g = &g_local;
+  int borrowed = 0;
   int changed = 0;
   AirValueId *writer = NULL;
   uint8_t *hoisted = NULL;
   AirBlockStore bs;
   int bs_init = 0;
-  int indirect=0;
-  if(air_flow_sparse_dispatch(f))
-    for(unsigned b=0;b<f->nb;b++)indirect|=f->block[b].exit==AIR_JMPI;
-  if (!f->nvars || f->nv > AIR_MAX_VALUES - AIR_LICM_NODES - 1 || f->nvars >= AIR_MAX_VALUES ||
-      !(air_flow_sparse_dispatch(f)?air_flow_dispatch_cfg(f,&g,indirect,0):air_flow_prepare(f,&g)))
+  unsigned *targets = NULL, nt = 0;
+  int sparse = air_flow_sparse_dispatch(f);
+  int indirect = 0;
+  if (sparse)
+    for (unsigned b = 0; b < f->nb; b++) indirect |= f->block[b].exit == AIR_JMPI;
+  if (!f->nvars || f->nv > AIR_MAX_VALUES - AIR_LICM_NODES - 1 || f->nvars >= AIR_MAX_VALUES)
     goto done;
+  if (ps) {
+    if (sparse) {
+      if (!air_flow_safe_mode(f, 1) || !air_ssa_indirect_targets(f, &targets, &nt))
+        goto done;
+      if (indirect != !!nt) goto done;
+      if (!nt)
+        for (unsigned i = 0; i < f->nv; i++)
+          if (f->v[i].op == AIR_RAW_ASM || f->v[i].op == AIR_LADDR) goto done;
+      g = air_ps_flow_targets(ps, targets, nt, 0);
+    } else {
+      if (!air_flow_safe(f) || f->nasms) goto done;
+      for (unsigned i = 0; i < f->nv; i++)
+        if (f->v[i].op == AIR_LADDR || f->v[i].op == AIR_RAW_ASM) goto done;
+      g = air_ps_flow(ps);
+    }
+    if (!g || !g->idom) goto done;
+    borrowed = 1;
+  } else {
+    if (!(sparse ? air_flow_dispatch_cfg(f, &g_local, indirect, 0)
+                 : air_flow_prepare(f, &g_local)))
+      goto done;
+  }
   writer = calloc(1, f->nvars * sizeof *writer + (scales_only ? f->nv : 0));
   hoisted = calloc(f->nv ? f->nv : 1u, 1);
   if (!writer || !hoisted)
     goto done;
-  air_flow_writers(f, &g, writer);
+  air_flow_writers(f, g, writer);
   unsigned char *address = (unsigned char *)(writer + f->nvars);
   if (scales_only)
     air_licm_address_uses(f, a, address);
@@ -336,9 +363,9 @@ static inline int air_licm_wide(AirFunction *f, AirAllocation *a, unsigned level
   unsigned max_hoists = scales_only ? 4u : 16u;
   unsigned nhoisted = 0;
   for (unsigned k = 0; k < f->nb && nhoisted < max_hoists; k++) {
-    if (!g.cyclic[k])
+    if (!g->cyclic[k])
       continue;
-    AirBlockId pre = g.pre[g.component[k]];
+    AirBlockId pre = g->pre[g->component[k]];
     if (pre>=f->nb) continue; /* never emit a computation in an abstract fan-out hub */
     const AirBlock *b = f->block + k;
     for (unsigned i = b->end; i > b->start && nhoisted < max_hoists;) {
@@ -348,7 +375,7 @@ static inline int air_licm_wide(AirFunction *f, AirAllocation *a, unsigned level
           (scales_only && (!address[i] || !air_licm_scaled_var(f, v))))
         continue;
       AirLicmExpr e = {.f = f,
-                       .graph = &g,
+                       .graph = g,
                        .writer = writer,
                        .pre = pre,
                        .start = b->start,
@@ -379,15 +406,24 @@ static inline int air_licm_wide(AirFunction *f, AirAllocation *a, unsigned level
     }
   }
   if (bs_init && nhoisted) {
-    if (air_bstore_commit_to_fn(&bs, f)) changed = 1;
-    else f->nvars = orig_nvars;
+    if (air_bstore_commit_to_fn(&bs, f)) {
+      changed = 1;
+      if (ps) air_pass_invalidate(ps, AIR_MUT_VALUES | AIR_MUT_SLOTS);
+    } else {
+      f->nvars = orig_nvars;
+    }
   }
 done:
   if (bs_init) air_bstore_free(&bs);
   free(hoisted);
+  free(targets);
   free(writer);
-  air_flow_free(&g);
+  if (!borrowed) air_flow_free(&g_local);
   return changed;
+}
+
+static inline int air_licm_wide(AirFunction *f, AirAllocation *a, unsigned level, int scales_only) {
+  return air_licm_wide_ps(f, a, level, scales_only, NULL);
 }
 
 /* Run after folding/threading and liveness. Multi-hoist single scan via
@@ -551,6 +587,21 @@ commit:
 }
 
 /* Preserve callers' independent memory-speculation and cost policies. */
+static inline int air_licm_policy_ps(AirFunction *f, AirAllocation *a,
+                                     unsigned level, int frame_slots, int scales_only,
+                                     AirPassState *ps) {
+  if (ps && f->nb >= 2 && (f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_LICM_VALUES ||
+      f->nvars > AIR_LICM_VALUES || f->ncall_args > 2 * AIR_LICM_VALUES ||
+      f->nswitch_cases > AIR_LICM_VALUES) &&
+      (air_flow_sparse_dispatch(f) || air_flow_enabled()))
+    return air_licm_wide_ps(f, a, level, scales_only, ps);
+  if (ps && (ps->valid & AIR_CACHE_ANALYSIS) && !ps->analysis.has_backedge)
+    return 0;
+  int res = air_licm_policy_mode(f, a, level, frame_slots, scales_only);
+  if (res && ps) air_pass_invalidate(ps, AIR_MUT_VALUES | AIR_MUT_SLOTS);
+  return res;
+}
+
 static inline int air_licm_policy(AirFunction *f, AirAllocation *a,
                                   unsigned level, int frame_slots) {
   return air_licm_policy_mode(f,a,level,frame_slots,0);

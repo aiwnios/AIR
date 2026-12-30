@@ -121,6 +121,7 @@ static int x64_share_var_holes(const AirFunction *f, AirAllocation *a, uint64_t 
 typedef struct {
   uint64_t *bits;
   uint8_t *depths;
+  const AirLoopInfo *loops; /* optional borrowed AirLoopInfo from AirPassState */
 } X64WideSlotFacts;
 
 static inline void x64_wide_slot_facts_dispose(X64WideSlotFacts *facts) {
@@ -162,8 +163,9 @@ static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a,
   uint64_t *in = bits ? bits + 2u*bwords : NULL, *out = bits ? bits + 3u*bwords : NULL;
   uint64_t *bad = (uint64_t *)calloc((size_t)f->nvars * nw, sizeof *bad);
   uint32_t *weight = (uint32_t *)calloc(f->nvars, sizeof *weight);
-  uint8_t *depth = f->block_counts ? NULL : air_loop_depths_for_fn(f, 6u);
-  if (!bits || !bad || !weight || (!depth && !f->block_counts)) {
+  const AirLoopInfo *cached_li = (!f->block_counts && facts && facts->loops) ? facts->loops : NULL;
+  uint8_t *depth = (f->block_counts || cached_li) ? NULL : air_loop_depths_for_fn(f, 6u);
+  if (!bits || !bad || !weight || (!depth && !cached_li && !f->block_counts)) {
     free(bits); free(bad); free(weight); free(depth);
     return 0;
   }
@@ -172,7 +174,12 @@ static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a,
   for (unsigned k = 0; k < f->nb && valid; k++) {
     const AirBlock *b = &f->block[k];
     if (b->exit == AIR_JMPI) { valid = 0; break; }
-    uint32_t bw = x64_home_weight(f, k, depth);
+    uint32_t bw;
+    if (f->block_counts) bw = f->block_counts[k];
+    else {
+      unsigned d = cached_li ? air_ps_loop_depth(cached_li, k, 6u) : (depth ? depth[k] : 0u);
+      bw = 1u << (3u * (d > 4u ? 4u : d));
+    }
     uint64_t *uk = use + (size_t)k * nw;
     uint64_t *dk = def + (size_t)k * nw;
     for (unsigned i = b->start; i < b->end; i++) {
@@ -407,13 +414,16 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
   uint64_t *bits = borrowed ? facts->bits : (uint64_t *)calloc(4u*bwords, sizeof *bits);
   uint64_t *use = bits, *def = bits ? bits + bwords : NULL;
   uint64_t *in = bits ? bits + 2u*bwords : NULL, *out = bits ? bits + 3u*bwords : NULL;
-  int borrowed_depths = facts->depths != NULL;
-  uint8_t *depths = borrowed_depths ? facts->depths : air_loop_depths_for_fn(f, 6u);
+  const AirLoopInfo *cached_li = facts->loops ? facts->loops
+      : (L && L->ps && L->ps->f == f ? air_ps_loops(L->ps) : NULL);
+  int borrowed_depths = facts->depths != NULL || cached_li != NULL;
+  uint8_t *depths = facts->depths ? facts->depths
+      : (cached_li ? NULL : air_loop_depths_for_fn(f, 6u));
   unsigned *legal = (unsigned *)malloc(f->nvars * sizeof *legal);
   unsigned *score = (unsigned *)calloc(f->nvars, sizeof *score);
   unsigned *reads = (unsigned *)calloc(f->nvars, sizeof *reads);
   unsigned *act_blocks = (unsigned *)calloc(f->nvars, sizeof *act_blocks);
-  if (!bits || !depths || !legal || !score || !reads || !act_blocks) {
+  if (!bits || (!depths && !cached_li) || !legal || !score || !reads || !act_blocks) {
     if (!borrowed) free(bits);
     if (!borrowed_depths) free(depths);
     free(legal); free(score); free(reads); free(act_blocks);
@@ -442,7 +452,7 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
     uint64_t updated[4] = {0, 0, 0, 0};
     for (unsigned v = 0; v < f->nvars; v++) legal[v] = available;
     for (unsigned k = 0; k < f->nb; k++) {
-      unsigned depth = depths[k];
+      unsigned depth = depths ? depths[k] : air_ps_loop_depth(cached_li, k, 6u);
       unsigned weight = f->block_counts ? f->block_counts[k]
                         : (1u << (depth > 3 ? 3 : depth));
       unsigned busy = 0;

@@ -87,7 +87,7 @@ static int x64_has_in_range(const unsigned *v, unsigned n, unsigned start, unsig
 /* Weight per block: PGO counts when present, else CFG/dominance natural-loop
  * nesting depth (never lexical backward block indices). Falls back to uniform
  * weight 1 when the CFG cannot be analyzed (e.g. indirect jumps). */
-static void x64_global_block_weights(const AirFunction *f, unsigned *weight) {
+static void x64_global_block_weights(const AirFunction *f, unsigned *weight, AirPassState *ps) {
   if (f->block_counts) {
     for (unsigned k = 0; k < f->nb; k++) {
       uint32_t c = f->block_counts[k];
@@ -95,9 +95,10 @@ static void x64_global_block_weights(const AirFunction *f, unsigned *weight) {
     }
     return;
   }
-  uint8_t *depth = air_loop_depths_for_fn(f, 6u);
+  const AirLoopInfo *li = (ps && ps->f == f) ? air_ps_loops(ps) : NULL;
+  uint8_t *depth = li ? NULL : air_loop_depths_for_fn(f, 6u);
   for (unsigned k = 0; k < f->nb; k++) {
-    unsigned d = depth ? depth[k] : 0;
+    unsigned d = li ? air_ps_loop_depth(li, k, 6u) : (depth ? depth[k] : 0u);
     weight[k] = d > 3u ? 512u : (1u << d);
   }
   free(depth);
@@ -535,7 +536,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
   unsigned ncall = 0, ndiv = 0, nshift = 0, npend = 0, pend_cap = 0, nslots = 0;
   if (!bw || !piece_last || !slot_of) goto done;
   if (!x64_index_reads(f,a,L,region,&reads)) goto done;
-  x64_global_block_weights(f, bw);
+  x64_global_block_weights(f, bw, L->ps);
   /* Sparse barrier tables. A position belongs to at most one class, and
    * classic-only blocks cannot clobber a selected block's local SSA value. */
   for(unsigned pass=0;pass<2;pass++) {
@@ -1255,6 +1256,8 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
     int use_wide_holes = !has_vec_var && !use_classic_holes && !fixed_homes && f->nvars && f->nvars <= 256 && f->nb <= 1024 && a->var_slots;
     int wide_changed = 0;
     X64WideSlotFacts wide_facts = {0};
+    if (use_wide_holes && L->ps && L->ps->f == f)
+      wide_facts.loops = air_ps_loops(L->ps);
     size_t var_bytes = (size_t)f->nvars * sizeof *homes;
     if (use_classic_holes) {
       t.var_reg = memcpy(homes, a->var_reg, var_bytes);

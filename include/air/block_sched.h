@@ -35,6 +35,8 @@ typedef struct {
   uint8_t lat, rtq, uops, unit;
 } AirSchedOpCost;
 
+struct AirPassState;
+
 typedef struct {
   unsigned gpr_limit;     /* GPR live budget before spilling begins. */
   unsigned fpr_limit;     /* FPR/XMM live budget before spilling begins. */
@@ -60,6 +62,9 @@ typedef struct {
    * scalar class latencies above; air_sched_target_default() installs the
    * Agner-derived x64 table for the x86-64 targets. */
   const AirSchedOpCost *op_costs;
+  /* Optional borrowed per-function analysis cache (air/pass_state.h).
+   * NULL keeps standalone rebuild behavior. */
+  struct AirPassState *pass_state;
 } AirSchedTarget;
 
 /* Zero a scheduling model before filling it in. All-zero fields mean the

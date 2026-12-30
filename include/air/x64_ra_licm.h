@@ -25,6 +25,7 @@
 #include "x64_region_freq.h"
 #include "x64_phase.h"
 #include "block_aa.h"
+#include "pass_state.h"
 
 static inline int x64licm_safe_div_imm(const AirFunction *f, const AirValue *v) {
   if (v->symbol_kind || v->aux) return 0;
@@ -250,7 +251,7 @@ static inline void x64licm_classify_uses(AirCross *x, X64LicmUseIndex *index,
   }
 }
 
-static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
+static inline int air_cross_licm_ps(AirCross *x, const X64RegionFreq *rf, AirPassState *ps) {
   const AirFunction *f = x->f;
   AirFlow *g = &x->graph;
   if (!x->request || !x->request->use_loop_invariants || !rf || !rf->header ||
@@ -258,9 +259,15 @@ static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
     return 1;
   for (unsigned j = 0; j < f->nasms; j++)
     if (!air_x64_elf_label(f->asms + j)) return 1;
-  AirLoopInfo li = {0};
-  if (!air_loop_info_build(f, g, &li) || !li.nloops) {
-    air_loop_info_free(&li);
+  AirLoopInfo li_local = {0};
+  const AirLoopInfo *li = NULL;
+  if (ps && ps->f == f) {
+    li = air_ps_loops(ps);
+  } else {
+    if (air_loop_info_build(f, g, &li_local)) li = &li_local;
+  }
+  if (!li || !li->nloops) {
+    air_loop_info_free(&li_local);
     return 1;
   }
 
@@ -279,7 +286,8 @@ static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
   uint8_t *hoist_ext = NULL;
   X64LicmUseIndex uses = {0};
   unsigned use_scans = 0;
-  AirAaFacts fa = {0};
+  AirAaFacts fa_local = {0};
+  const AirAaFacts *fa = NULL;
   int fa_ready = 0, fa_ok = 0;
   if (!in_loop || !exec_guar || !cand_mark || !keep_mark ||
       !seen_root || !cands || !dag_cost || !cand_is_load || !use_flags)
@@ -291,8 +299,8 @@ static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
 
   /* AirLoopInfo.loops[] is ordered outermost-to-innermost; reverse traversal
    * visits natural loops innermost-to-outermost for multi-level hoisting. */
-  for (uint32_t lidx = li.nloops; lidx-- > 0;) {
-    const AirLoop *lp = &li.loops[lidx];
+  for (uint32_t lidx = li->nloops; lidx-- > 0;) {
+    const AirLoop *lp = &li->loops[lidx];
     unsigned h = lp->header;
     AirBlockId pre = lp->preheader;
     unsigned pre_edge = lp->pre_edge;
@@ -300,7 +308,7 @@ static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
     if (lp->irreducible || pre >= nb || pre == h || !g->reachable[pre] ||
         pre_edge >= ne || count > 512u || !air_flow_dominates(g, pre, h))
       continue;
-    const AirBlockId *lblocks = li.blocks + lp->block_off;
+    const AirBlockId *lblocks = li->blocks + lp->block_off;
     ++epoch;
     for (unsigned j = 0; j < count; j++)
       in_loop[lblocks[j]] = epoch;
@@ -490,14 +498,20 @@ static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
              * facts on behalf of the many candidates these loops veto. */
             if (!fa_ready) {
               clock_t start = air_x64_phase_begin();
-              fa_ok = air_aa_facts_build(f, &fa);
+              if (ps && ps->f == f) {
+                fa = air_ps_aa(ps);
+                fa_ok = fa != NULL;
+              } else {
+                fa_ok = air_aa_facts_build(f, &fa_local);
+                fa = fa_ok ? &fa_local : NULL;
+              }
               fa_ready = 1;
               air_x64_phase_end(start, "ssa-licm-aa", x->request->trace_name,
                                 f->nb, f->nv, nwrites, (unsigned)fa_ok);
             }
             if (fa_ok) {
               AirAaAccess la;
-              if (air_aa_access(&fa, f, i, &la)) {
+              if (air_aa_access(fa, f, i, &la)) {
                 int frame_valid = la.frame_private && la.frame.known &&
                                   la.frame.offset < 0 &&
                                   la.frame.offset >= -(int64_t)f->frame_size &&
@@ -507,8 +521,8 @@ static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
                   int alias = 0;
                   for (unsigned w = 0; w < nwrites; w++) {
                     AirAaAccess wa;
-                    if (!air_aa_access(&fa, f, writes[w], &wa) ||
-                        air_aa_access_may_alias(&fa, &la, &wa)) { alias = 1; break; }
+                    if (!air_aa_access(fa, f, writes[w], &wa) ||
+                        air_aa_access_may_alias(fa, &la, &wa)) { alias = 1; break; }
                   }
                   if (!alias) safe_load = 1;
                 }
@@ -720,7 +734,7 @@ static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
 cleanup:
   free(uses.head);
   free(uses.uses);
-  if (fa_ready) air_aa_facts_dispose(&fa);
+  air_aa_facts_dispose(&fa_local);
   free(hoist_edge);
   free(hoist_ehead);
   free(hoist_etail);
@@ -728,7 +742,7 @@ cleanup:
   free(hoist_pre);
   free(hoist_ext);
   free(hoist_map);
-  air_loop_info_free(&li);
+  air_loop_info_free(&li_local);
   free(in_loop);
   free(exec_guar);
   free(cand_mark);
@@ -739,4 +753,8 @@ cleanup:
   free(cand_is_load);
   free(use_flags);
   return 1;
+}
+
+static inline int air_cross_licm(AirCross *x, const X64RegionFreq *rf) {
+  return air_cross_licm_ps(x, rf, NULL);
 }

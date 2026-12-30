@@ -104,11 +104,18 @@ static void x64vh_color(const AirFunction *f, AirAllocation *a, const X64Layout 
     if ((unsigned)a->var_reg[v]<16 && !!air_is_xmm_type(f->vars[v].type)==!!xmm)
       occ[a->var_reg[v]][v/64] |= UINT64_C(1)<<(v%64);
   }
-  uint8_t *depth = f->block_counts ? NULL : air_loop_depths_for_fn(f, 6u);
+  const AirLoopInfo *cached_li = (!f->block_counts && l && l->ps && l->ps->f == f)
+      ? air_ps_loops(l->ps) : NULL;
+  uint8_t *depth = (f->block_counts || cached_li) ? NULL : air_loop_depths_for_fn(f, 6u);
   for (unsigned k=0;k<nb;k++) {
     size_t off=(size_t)k*w;
     const AirBlock *b=&f->block[k];
-    uint64_t bw = x64_home_weight(f, k, depth);
+    uint64_t bw;
+    if (f->block_counts) bw = f->block_counts[k];
+    else {
+      unsigned d = cached_li ? air_ps_loop_depth(cached_li, k, 6u) : (depth ? depth[k] : 0u);
+      bw = 1u << (3u * (d > 4u ? 4u : d));
+    }
 
     for (unsigned i=b->start;i<b->end;i++) {
       const AirValue *v=&f->v[i];

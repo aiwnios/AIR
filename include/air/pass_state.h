@@ -126,7 +126,7 @@ static inline int air_analysis_build(const AirFunction *f, AirAnalysis *an) {
       return 0;
     }
     if (b->exit == AIR_JMPI) an->has_indirect = 1;
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k)
+    if (air_block_has_backedge(b, k))
       an->has_backedge = 1;
     if (b->exit == AIR_SWITCH) an->has_backedge = 1;
     if (air_exit_has_value(b->exit)) air_analysis_note_use(an, b->result);
@@ -396,8 +396,9 @@ static inline int air_known_state_build(const AirFunction *f, AirKnownState *ks)
           spine = sb->target;
         } else if (sb->exit == AIR_NEXT && spine + 1u < f->nb) {
           spine = spine + 1u;
-        } else if (sb->exit == AIR_JNZ && sb->target < f->nb && spine + 1u < f->nb) {
-          unsigned a_blk = sb->target, b_blk = spine + 1u;
+        } else if (sb->exit == AIR_JNZ && sb->target < f->nb &&
+                   air_jnz_false(sb, spine) < f->nb) {
+          unsigned a_blk = sb->target, b_blk = air_jnz_false(sb, spine);
           int a_ret = f->block[a_blk].exit == AIR_RET || f->block[a_blk].exit == AIR_TRAP;
           int b_ret = f->block[b_blk].exit == AIR_RET || f->block[b_blk].exit == AIR_TRAP;
           if (a_ret == b_ret) break;
@@ -740,6 +741,22 @@ static inline const X64RegionFreq *air_ps_freq_mode(AirPassState *ps, int consis
 
 static inline const X64RegionFreq *air_ps_freq(AirPassState *ps) {
   return air_ps_freq_mode(ps, 0);
+}
+
+/* Clamped natural-loop nesting depth helper over cached AirLoopInfo. */
+static inline uint8_t air_ps_loop_depth(const AirLoopInfo *li, AirBlockId b,
+                                        uint8_t max_depth) {
+  uint8_t d = air_loop_depth_of(li, b);
+  return (max_depth && d > max_depth) ? max_depth : d;
+}
+
+/* AirPassState-aware jump threading: invalidates CFG caches only on rewrite. */
+static inline unsigned air_cfg_thread_jumps_ps(AirFunction *f, unsigned budget,
+                                               unsigned *pruned_out,
+                                               AirPassState *ps) {
+  unsigned threaded = air_cfg_thread_jumps(f, budget, pruned_out);
+  if (threaded && ps) air_pass_invalidate(ps, AIR_MUT_CFG);
+  return threaded;
 }
 
 /* Optional stderr summary when AIR_PASS_STATE_TRACE=1 is set. */

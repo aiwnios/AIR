@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include "block_flow.h"
+#include "pass_state.h"
 #define AIR_SSA_WIDE_LIMIT 65536u
 #define AIR_SSA_WIDE_EDGE_LIMIT AIR_FLOW_EDGE_LIMIT
 #define AIR_SSA_WIDE_WORK (1u<<23)
@@ -147,13 +148,14 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
  * projection, but prove definite initialization on the actual conservative
  * CFG, including the shared GNU-label target hub. No C memory facts.
  * Only consider slots with a potentially removable observed extension. */
-static unsigned air_ssa_dispatch_extensions(AirFunction *f,AirSsaWide *w){
+static unsigned air_ssa_dispatch_extensions_ps(AirFunction *f, AirSsaWide *w, AirPassState *ps){
   enum { MAX_PICK=12, EXT_WORK=1u<<22 };
   unsigned m=f->nv,s=f->nvars,n=w->graph.n,budget=EXT_WORK,folds=0;
   if(!air_flow_sparse_dispatch(f)||!m||!s||m>262144||s>8192||n>16385||
      f->npins||f->has_setjmp||f->x64_gnu_setjmp||f->bc_fail_fn||f->is_vararg||
      f->x64_cfi||f->block_counts||f->branch_prob||f->ncir_hazard_certs)return 0;
   if(!air_flow_charge(&budget,3*m+(MAX_PICK+3)*s))return 0;
+  const AirKnownState *ks = ps ? air_ps_known(ps) : NULL;
   memset(w->head,0,s*sizeof *w->head);memset(w->writes,0,s*sizeof *w->writes);
   memset(w->read,0,s);memset(w->write,0,s);
   for(unsigned i=m;i--;){
@@ -165,7 +167,8 @@ static unsigned air_ssa_dispatch_extensions(AirFunction *f,AirSsaWide *w){
     if(v->a>=m||!air_flow_charge(&budget,32))return 0;
     uint8_t mask=!v->symbol_kind&&!f->v[v->a].symbol_kind&&
       air_int_width(f->vars[slot].type)==64&&air_int_width(f->v[v->a].type)==64?
-      air_kb_ext_mask(air_kb_value(f,v->a,NULL,0,3)):0;
+      (ks ? (uint8_t)(air_ps_known_flags(ks, v->a) & 63u)
+          : air_kb_ext_mask(air_kb_value(f,v->a,NULL,0,3))):0;
     w->read[slot]=w->write[slot]?(uint8_t)(w->read[slot]&mask):mask;w->write[slot]=1;
   }
   for(unsigned i=0;i<m;i++){
@@ -210,15 +213,25 @@ apply:
   return folds;
 }
 
-static AirSsaStats air_global_ssa_wide_mode(AirFunction *f, AirAllocation *a,
-                                      unsigned max_slots,unsigned work_budget,int keep_ids) {
+static AirSsaStats air_global_ssa_wide_ps(AirFunction *f, AirAllocation *a,
+                                      unsigned max_slots,unsigned work_budget,int keep_ids,
+                                      AirPassState *ps) {
   AirSsaStats stats={0}; AirSsaWide w={0};
+  int borrowed_graph = 0;
   unsigned n=f->nb,m=f->nv,s=f->nvars,budget=work_budget ? work_budget : AIR_SSA_WIDE_WORK;
   if(!n || n>AIR_MAX_BLOCKS || m>AIR_MAX_VALUES || !s || s>AIR_MAX_VALUES)return stats;
   if((m>AIR_SSA_WIDE_LIMIT || s>AIR_SSA_WIDE_LIMIT)&&!air_flow_sparse_dispatch(f)&&!air_flow_enabled())return stats;
   unsigned *targets=NULL,nt=0;
   if(!air_ssa_indirect_targets(f,&targets,&nt))return stats;
-  if(!air_flow_build(f,&w.graph,targets,nt))goto done;
+  if(ps) {
+    int physical = !(air_flow_sparse_dispatch(f) || air_flow_enabled());
+    AirFlow *g = air_ps_flow_targets(ps, targets, nt, physical);
+    if(!g) goto done;
+    w.graph = *g;
+    borrowed_graph = 1;
+  } else {
+    if(!air_flow_build(f,&w.graph,targets,nt))goto done;
+  }
   n=w.graph.n;
   /* Pack slot scratch arrays into one zeroed slab ordered by
    * alignment (AirSsaFact -> unsigned -> uint8_t). */
@@ -259,7 +272,7 @@ static AirSsaStats air_global_ssa_wide_mode(AirFunction *f, AirAllocation *a,
     if(!air_ssa_wide_slot(f,a,&w,slot,&budget,&stats)) break;
   }
   if(!max_slots&&(!work_budget||work_budget==AIR_SSA_WIDE_WORK))
-    stats.folds+=air_ssa_dispatch_extensions(f,&w);
+    stats.folds+=air_ssa_dispatch_extensions_ps(f,&w,ps);
   if(stats.folds||stats.dead) {
     if(!keep_ids)air_ssa_compact_vars_buf(f,w.head);
     else{
@@ -269,9 +282,19 @@ static AirSsaStats air_global_ssa_wide_mode(AirFunction *f, AirAllocation *a,
       for(unsigned i=0;i<m;i++)if(f->v[i].op==AIR_VSET||f->v[i].op==AIR_VGET)
         ++f->vars[f->v[i].imm].uses;
     }
+    if(ps) air_pass_invalidate(ps, AIR_MUT_VALUES | AIR_MUT_SLOTS);
   }
 done:
-  free(targets); air_ssa_wide_free(&w); return stats;
+  free(targets);
+  if(borrowed_graph) {
+    if(w.graph.queued) memset(w.graph.queued, 0, w.graph.n);
+    w.graph = (AirFlow){0};
+  }
+  air_ssa_wide_free(&w); return stats;
+}
+static inline AirSsaStats air_global_ssa_wide_mode(AirFunction *f, AirAllocation *a,
+                                      unsigned max_slots,unsigned work_budget,int keep_ids) {
+  return air_global_ssa_wide_ps(f,a,max_slots,work_budget,keep_ids,NULL);
 }
 static inline AirSsaStats air_global_ssa_wide_caps(AirFunction *f,AirAllocation *a,
                                                     unsigned max_slots,unsigned work_budget){

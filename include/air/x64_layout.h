@@ -479,9 +479,12 @@ typedef struct {
   int failed;
 } X64MetaBuf;
 
+struct AirPassState;
+
 struct X64Layout {
   X64Holes *holes;
   X64MetaBuf *meta;
+  struct AirPassState *ps; /* Optional borrowed per-function analysis cache. */
   X64AbiView abi; /* Active ABI: native default or a client profile. */
   uint64_t registered_frame_slots;
   uint8_t frame_regs[X64_FRAME_WORDS];
@@ -2148,29 +2151,42 @@ static inline int x64_outgoing_arg_hint(const AirFunction *f, const AirAllocatio
 }
 
 #include "x64_region_freq.h"
+#include "pass_state.h"
 
 /* Compute per-block loop nesting depth using CFG/dominance natural-loop
  * analysis so innermost hot loops outweigh outer loops (1 / 8 / 64 / 512 /
  * 4096) without inflating acyclic backward block indices. When PGO block
  * counts are attached, those take precedence. Only ranks already-valid
  * AirVar candidates. */
-static int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
-                                 int *weights) {
+static int x64_loop_slot_weights_ps(const AirFunction *f, const AirAllocation *a,
+                                    int *weights, AirPassState *ps) {
   uint8_t *depth = NULL;
+  const AirLoopInfo *li = NULL;
   if (!f->block_counts) {
-    depth = air_loop_depths_for_fn(f, 6u);
-    if (!depth) return 0;
-    unsigned k = 0;
-    while (k < f->nb && !depth[k]) ++k;
-    if (k == f->nb) {
-      free(depth);
-      return 0;
+    if (ps && ps->f == f) {
+      li = air_ps_loops(ps);
+      if (!li) return 0;
+      if (!li->nloops && !li->has_irreducible) return 0;
+    } else {
+      depth = air_loop_depths_for_fn(f, 6u);
+      if (!depth) return 0;
+      unsigned k = 0;
+      while (k < f->nb && !depth[k]) ++k;
+      if (k == f->nb) {
+        free(depth);
+        return 0;
+      }
     }
   }
   if (f->block_counts && f->x64_opt_stats) f->x64_opt_stats->pgo_loop_weighted = 1;
   memset(weights, 0, (size_t)f->nvars * sizeof *weights);
   for (unsigned k = 0; k < f->nb; k++) {
-    uint32_t pw = x64_home_weight(f, k, depth);
+    uint32_t pw;
+    if (f->block_counts) pw = f->block_counts[k];
+    else {
+      unsigned d = li ? air_ps_loop_depth(li, k, 6u) : (depth ? depth[k] : 0u);
+      pw = 1u << (3u * (d > 4u ? 4u : d));
+    }
     int weight = pw > (uint32_t)INT_MAX ? INT_MAX : (int)pw;
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
@@ -2181,6 +2197,11 @@ static int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
   }
   free(depth);
   return 1;
+}
+
+static inline int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
+                                        int *weights) {
+  return x64_loop_slot_weights_ps(f, a, weights, NULL);
 }
 
 static int x64_promoted_frame_reg(const AirFunction *f, const X64Layout *L,
@@ -2887,9 +2908,13 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   air_plan_native_operands(f, a, 1);
   unsigned frame_weights[X64_FRAME_WORDS] = {0};
   unsigned n_frame_slots = 0;
-  uint64_t frame_candidates = !L->pair_return && (n_cs || holes)
-      ? x64_frame_weights_ex(f, a, frame_weights, L->frame_slot_offs, &n_frame_slots)
-      : 0;
+  uint64_t frame_candidates = 0;
+  if (!L->pair_return && (n_cs || holes)) {
+    AirFlow *cf = (L->ps && L->ps->f == f) ? air_ps_flow(L->ps) : NULL;
+    if (!L->ps || L->ps->f != f || cf)
+      frame_candidates = x64_frame_weights_cached(f, a, frame_weights, L->frame_slot_offs,
+                                                  &n_frame_slots, cf, NULL);
+  }
   L->n_frame_slots = (uint8_t)n_frame_slots;
 
   /* Build candidate XMM pool for AIR_F64 AirVar promotion:
@@ -2936,7 +2961,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       (frame_candidates || f->nvars > (unsigned)n_cs ||
        (n_xmm_vars && n_f64_vars > 0)) &&
       f->nvars && (n_cs || n_xmm_vars) && !f->nasms &&
-      x64_loop_slot_weights(f, a, a->var_slot);
+      x64_loop_slot_weights_ps(f, a, a->var_slot, L->ps);
   unsigned loop_uses[AIR_COPY_SLOTS] = {0};
   if (leaf_vars)
     for (unsigned k = 0; k < f->nb; k++) {

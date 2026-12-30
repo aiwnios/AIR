@@ -34,6 +34,7 @@
 #include "rules/integer_rhs.h"
 #include "air/block_sched.h"
 #include "air/block_aa.h"
+#include "air/pass_state.h"
 #include "air/closed_elf_labels.h"
 
 #include <limits.h>
@@ -4245,8 +4246,13 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
    * yields an empty set (all roots unknown) when there is no restrict info. */
   AirAaFacts aa_facts = {0};
   const AirAaFacts *aa = NULL;
+  AirPassState *ps = (tgt && tgt->pass_state && tgt->pass_state->f == f) ? tgt->pass_state : NULL;
   int strict_alias = !label_sched && (f->x64_opt_flags & AIR_X64_OPT_STRICT_ALIAS) != 0;
-  if (strict_alias && air_aa_facts_build(f, &aa_facts)) aa = &aa_facts;
+  if (strict_alias) {
+    if (ps) aa = air_ps_aa(ps);
+    else if (air_aa_facts_build(f, &aa_facts)) aa = &aa_facts;
+  }
+  unsigned rle_forwarded = 0;
   if (strict_alias) {
     unsigned forwarded = 0;
     if (!air_aa_eliminate_redundant_loads(f, aa, &forwarded)) {
@@ -4254,6 +4260,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
       air_aa_facts_dispose(&aa_facts);
       return 0;
     }
+    rle_forwarded = forwarded;
     if (stats) stats->aa_loads_forwarded = forwarded;
     /* Forwarding adds uses to earlier values and removes the later load, so
      * any caller liveness snapshot is stale. Recompute it per block; a
@@ -4282,6 +4289,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
   sched_var_scratch_init(&var_scratch);
   int ok = 1;
   unsigned compacted = 0;
+  int any_reordered = 0, any_egraph = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     AirBlock *b = &f->block[k];
     if (compacted) eg_slide_block(f, b, alloc, compacted);
@@ -4381,6 +4389,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
         pos_in_blk = reg_end;
       }
       if (egraph_changed) {
+        any_egraph = 1;
         if (alloc && alloc->last) air_liveness_block(f, alloc, b);
         if (len >= 4) compute_block_last_use(f, b, last_use);
       }
@@ -4527,6 +4536,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
     }
 
     if (ok && changed) {
+      any_reordered = 1;
       if (stats) stats->blocks_reordered++;
       /* AirSwitch/AirSwitchCase and AirRawAsm carry no AirValue indices.
        * Certified ELF labels remain block-leading memory barriers. */
@@ -4554,6 +4564,12 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
   if (tmp_v != tmp_v_buf) free(tmp_v);
   if (last_use != last_use_buf) free(last_use);
   air_aa_facts_dispose(&aa_facts);
+  if (ps) {
+    if (any_reordered || any_egraph || compacted)
+      air_pass_invalidate(ps, AIR_MUT_VALUES | AIR_MUT_MEM);
+    else if (rle_forwarded)
+      air_pass_invalidate(ps, AIR_MUT_VALUES);
+  }
   if(ok&&label_sched)ok=air_valid(f)&&air_closed_elf_labels_after_valid(f,NULL);
   return ok;
 }
