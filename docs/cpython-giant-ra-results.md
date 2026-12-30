@@ -178,3 +178,25 @@ That increment on one translation unit does not justify a second indexing
 mode and duplicated local/global consistency checks. Retain the simpler
 read-only trial; do not turn the bin prototype or an untested region-local
 SSA allocator on by default.
+
+## Whole-project compile cost
+
+Compile the 201 TUs linked into the CPython executable with the captured
+source flags, not merely the evaluator. Three rotations per TU, four arms in
+random order, single CPU 6, shared timing lock, 2,412 successful invocations.
+The table reports median paired changes in each sweep’s **sum** of compilation
+CPU/wall time; it does not weight all TUs equally or include configure/link.
+The timings in this section use original stock AIR `fb80ff63`.
+
+| Compiler / workload | Compile CPU | Compile wall |
+|---|---:|---:|
+| A/A, all 201 | −0.027% | −0.209% |
+| Initial dynamic R, all 201 | +2.099% | +1.900% |
+| R with read-only recolor, all 201 | +1.047% | +1.036% |
+| R with read-only recolor, 200 outside ceval | −0.003% | +0.009% |
+| R with read-only recolor, ceval TU | +75.734% | +75.228% |
+
+The three whole-project CPU changes were +1.047%, +1.110%, +1.031%.
+The highest RSS for any single TU remained about 159 MiB in every arm.
+The giant evaluator itself still uses additional memory and CPU: this is an
+explicit trade for better generated code, not a free compile-time speedup.
