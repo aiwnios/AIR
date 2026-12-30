@@ -23,11 +23,22 @@ typedef enum {
 } AirTarget;
 
 /* Targets that natively codegen AIR_I32 / AIR_U32 SSA values and AirVars
- * without widening them to AIR_U64 + ZEXT/SEXT in integer legalization.
- * Sibling backends (AArch64, RV64, Wasm, s390x, E2K) can opt in here once
- * their native 32-bit emitters and allocators are wired up. */
+ * without widening them to AIR_U64 + ZEXT/SEXT in integer legalization. */
 static inline int air_target_native_i32(AirTarget target) {
-  return target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64;
+  switch (target) {
+  case AIR_TARGET_X64_SYSV:
+  case AIR_TARGET_X64_WIN64:
+  case AIR_TARGET_AARCH64:
+  case AIR_TARGET_RV64:
+  case AIR_TARGET_WASM64:
+  case AIR_TARGET_WASM32:
+  case AIR_TARGET_WASM64_AUX:
+  case AIR_TARGET_S390X:
+  case AIR_TARGET_E2K:
+    return 1;
+  default:
+    return 0;
+  }
 }
 
 typedef struct {

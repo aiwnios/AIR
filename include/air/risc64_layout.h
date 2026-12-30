@@ -2224,7 +2224,9 @@ static __attribute__((noinline)) void arm_emit_index(RiscLayout *l, const AirVal
     return;
   }
   unsigned reg = load ? dst : risc_operand(l, v->b, l->t1);
-  unsigned opc = !load ? 0 : (v->aux & 16) && size < 3 ? 2 : 1;
+  unsigned opc = !load ? 0
+               : (load && risc_is_int32(v->type)) ? ((v->aux & 16) && size < 2 ? 3 : 1)
+               : (v->aux & 16) && size < 3 ? 2 : 1;
   risc_word(l->s, 0x38200800u | (uint32_t)size << 30 | opc << 22 |
             index << 16 | option << 13 | (unsigned)scaled << 12 | base << 5 | reg);
 }
@@ -2237,11 +2239,13 @@ static int risc_ext_is_redundant(const AirFunction *f, int rv, const AirValue *v
     return 1;
   if (src->op == AIR_LOAD && !(src->aux & 32)) {
     unsigned lw = (unsigned)src->aux & 15u;
-    int ls = ((src->aux & 16) != 0) || (rv && risc_is_int32(src->type) && lw == 4);
+    int a64_w = !rv && risc_is_int32(src->type);
+    int orig_s = (src->aux & 16) != 0;
+    int ls = a64_w ? 0 : (orig_s || (rv && risc_is_int32(src->type) && lw == 4));
     if (lw && lw <= bytes) {
-      if (!want_sign && !ls) return 1;
+      if (!want_sign && !ls && !orig_s) return 1;
       if (want_sign && ls) return 1;
-      if (want_sign && !ls && lw < bytes) return 1;
+      if (want_sign && !ls && !orig_s && lw < bytes) return 1;
     }
   }
   if (src->op == AIR_ZEXT && (unsigned)src->aux <= bytes) {
@@ -2358,8 +2362,15 @@ static int risc_direct_value(RiscLayout *l, unsigned id) {
     unsigned reg = fp ? (unsigned)l->a->reg[load ? id : v->b]
                       : load ? dst : risc_operand(l, v->b, l->t1);
     unsigned width = (unsigned)v->aux & 15u;
-    int sign = (v->aux & 16) != 0 ||
-               (load && s->rv && !fp && width == 4 && risc_is_int32(v->type));
+    int sign;
+    if (load && !s->rv && !fp && risc_is_int32(v->type)) {
+      /* Maintain AArch64 32-bit zero-extension invariant: 4B loads use LDR wD,
+       * signed 1B/2B loads use LDRSB/LDRSH wD (sign=2). */
+      sign = (width < 4 && (v->aux & 16)) ? 2 : 0;
+    } else {
+      sign = (v->aux & 16) != 0 ||
+             (load && s->rv && !fp && width == 4 && risc_is_int32(v->type));
+    }
     int can_pair = !air_mem_is_volatile(v);
     if (can_pair) s->pair_allow = 1;
     risc_mem(s, load, reg, base, off, width, fp, sign, l->tmp);
@@ -3490,7 +3501,8 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
   }
   case AIR_F2I: case AIR_F2U:
     fp0 = risc_float_operand(l, v->a, 28);
-    risc_fp_width(s, v->op, x, fp0, 0, l->f->v[v->a].type==AIR_F32);
+    risc_fp_f2i_width(s, v->op, x, fp0, l->f->v[v->a].type==AIR_F32,
+                      risc_is_int32(v->type));
     if (s->rv) {
       /* RV64 saturates NaNs to the positive limit. Air requires zero. */
       risc_fcmp(s, y, fp0, fp0, AIR_CC_EQ, l->f->v[v->a].type==AIR_F32);

@@ -304,8 +304,17 @@ static bool fp(CirType t){return t.kind==CIR_FLOAT;}
 static bool uns(CirType t){return t.kind==CIR_PTR || (t.flags&CIR_UNSIGNED);}
 static bool llvm_ext_type(CirType t){return t.kind==CIR_FLOAT&&t.bits==80&&t.size==16&&t.align==16&&!t.abi&&!t.flags;}
 static bool use_native_i32(const Fn *s){
-  return !s->llvm_module && s->target==CIR_TARGET_X86_64 &&
-         air_target_native_i32(AIR_TARGET_X64_SYSV);
+  if(s->llvm_module)return false;
+  switch(s->target){
+  case CIR_TARGET_X86_64:  return air_target_native_i32(AIR_TARGET_X64_SYSV)!=0;
+  case CIR_TARGET_AARCH64: return air_target_native_i32(AIR_TARGET_AARCH64)!=0;
+  case CIR_TARGET_RV64:    return air_target_native_i32(AIR_TARGET_RV64)!=0;
+  case CIR_TARGET_WASM32:  return air_target_native_i32(AIR_TARGET_WASM32)!=0;
+  case CIR_TARGET_WASM64:  return air_target_native_i32(AIR_TARGET_WASM64)!=0;
+  case CIR_TARGET_S390X:   return air_target_native_i32(AIR_TARGET_S390X)!=0;
+  case CIR_TARGET_E2K:     return air_target_native_i32(AIR_TARGET_E2K)!=0;
+  default: return false;
+  }
 }
 static bool is_native_i32_type(const Fn *s,CirType t){
   return use_native_i32(s) && t.kind==CIR_INT && !(t.flags&CIR_BOOL) &&
@@ -1295,6 +1304,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
       }
     }
   }
+  if(i->op==CIR_PTRADD && i->b && air_int_width(s->f.v[b].type)==32)
+    b=widen_to_64(s,b,s->values[i->b].type);
 #if AIR_EXPERIMENTAL_SHARED_CIR_SCALAR
   unsigned shared_result;
   if(cir_try_shared_binary(s,i,a,b,&shared_result))return shared_result;

@@ -1406,6 +1406,10 @@ static inline int ae_is_boolean_node(const AeNode *n) {
          ae_type(n) == AIR_BOOL;
 }
 
+static inline int ae_same_carrier(AirType src, AirType dst) {
+  return src == dst || (ae_type_width(src) == 64u && ae_type_width(dst) == 64u);
+}
+
 static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
                                        uint16_t ca, uint16_t cb, uint16_t cc,
                                        int aux, uint64_t imm, int line,
@@ -1479,7 +1483,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
                      debug_location, NULL);
 
   if (op == AIR_COPY) {
-    if (ca != AE_NONE && ae_type_width(ae_type(ae_node(ae, ca))) == w) {
+    if (ca != AE_NONE && ae_same_carrier(ae_type(ae_node(ae, ca)), ty)) {
       (*rewrites)++;
       return ca;
     }
@@ -1536,7 +1540,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     }
     if ((op == AIR_NEG || op == AIR_BNOT) && !ae_is_opaque(na) && ae_op(na) == op &&
         ae_type(na) == ty && na->a != AE_NONE &&
-        ae_type_width(ae_type(ae_node(ae, na->a))) == w) {
+        ae_same_carrier(ae_type(ae_node(ae, na->a)), ty)) {
       (*rewrites)++;
       return na->a;
     }
@@ -1590,12 +1594,12 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     const AeNode *nf = ae_node(ae, cc);
     if (ae_is_const(nc)) {
       uint16_t picked = ae_imm(ae, ca) ? cb : cc;
-      if (ae_type_width(ae_type(ae_node(ae, picked))) == w) {
+      if (ae_same_carrier(ae_type(ae_node(ae, picked)), ty)) {
         (*rewrites)++;
         return picked;
       }
     }
-    if (ae_child_eq(ae, cb, cc) && ae_type_width(ae_type(nt)) == w) {
+    if (ae_child_eq(ae, cb, cc) && ae_same_carrier(ae_type(nt), ty)) {
       (*rewrites)++;
       return cb;
     }
@@ -1642,8 +1646,11 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
   if (ae_child_eq(ae, ca, cb)) {
     switch (air_integer_equal_rewrite(op, aw, w)) {
     case AIR_EQUAL_LHS:
-      (*rewrites)++;
-      return ca;
+      if (ae_same_carrier(ae_type(na), ty)) {
+        (*rewrites)++;
+        return ca;
+      }
+      break;
     case AIR_EQUAL_ZERO:
       (*rewrites)++;
       return ae_make_const(ae, ty, 0, line);
@@ -2129,8 +2136,11 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
       AirIntegerRhsRewrite rhs_rule = air_integer_rhs_rewrite(op, cv, mask);
       switch (rhs_rule) {
       case AIR_RHS_LHS:
-        (*rewrites)++;
-        return ca;
+        if (ae_same_carrier(ae_type(na), ty)) {
+          (*rewrites)++;
+          return ca;
+        }
+        break;
       case AIR_RHS_ZERO:
         (*rewrites)++;
         return ae_make_const(ae, ty, 0, line);

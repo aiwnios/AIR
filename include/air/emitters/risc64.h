@@ -294,7 +294,7 @@ static inline void risc_mem(AirRiscCode *s, int load, unsigned reg, unsigned bas
         arm_try_pair_mem(s, load, reg, base, off, fp, width))
       return;
     uint32_t op = (uint32_t)w << 30 | (fp ? 0x3d000000 : 0x39000000);
-    if (load) op |= sign && w < 3 ? 0x00800000 : 0x00400000;
+    if (load) op |= (sign == 2 && w < 2) ? 0x00c00000 : (sign && w < 3) ? 0x00800000 : 0x00400000;
     if (off >= 0 && off % width == 0 && off / width < 4096) {
       risc_word(s, arm_i12(op,reg,base,(unsigned)(off / width)));
     } else if (off >= -256 && off < 256) {
@@ -419,6 +419,22 @@ static inline void risc_fp_width(AirRiscCode *s, AirOp op, unsigned d, unsigned 
 
 static inline void risc_fp(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned b) {
   risc_fp_width(s,op,d,a,b,0);
+}
+
+/* FP-to-integer conversion to a 32-bit integer register (wN on AArch64 via
+ * fcvtzs/fcvtzu wD, sign-extended 32-bit GPR on RV64 via fcvt.{w,wu}.{s,d}). */
+static inline void risc_fp_f2i_width(AirRiscCode *s, AirOp op, unsigned d, unsigned a,
+                                     int single, int int32) {
+  if (!int32) { risc_fp_width(s, op, d, a, 0, single); return; }
+  if (s->rv) {
+    uint32_t rv_op = (op == AIR_F2I) ? (single ? 0xc0001053u : 0xc2001053u)
+                                     : (single ? 0xc0101053u : 0xc2101053u);
+    risc_word(s, rv_r(rv_op, d, a, 0));
+  } else {
+    uint32_t arm_op = (op == AIR_F2I) ? (single ? 0x1e380000u : 0x1e780000u)
+                                      : (single ? 0x1e390000u : 0x1e790000u);
+    risc_word(s, arm_r(arm_op, d, a, 0));
+  }
 }
 
 /* Integer-to-FP conversion from a 32-bit integer register (wN on AArch64,

@@ -1684,6 +1684,8 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     s390x_stack(l, 1, x, l->vars + (unsigned)v->imm * 8, 0);
     break;
   case AIR_VSET:
+    if (!s390x_is_i32(l->f->vars[v->imm].type) && s390x_is_i32(l->f->v[v->a].type))
+      s390x_extend_for_64(s, x, x, l->f->v[v->a].type);
     s390x_stack(l, 0, x, l->vars + (unsigned)v->imm * 8, 0);
     return 1;
   case AIR_PIN_GET:
