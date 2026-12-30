@@ -28,9 +28,9 @@ typedef struct {
   X64RaLink *link; unsigned nlink,link_cap,open_count[16],pair_moves;
   X64RaObj *obj; X64RaSeg *seg;
   uint32_t (*prices)[16]; unsigned nprice,price_cap;
-  unsigned n,ns,cap,tree[2][16];
+  unsigned n,ns,cap,seg_limit,tree[2][16];
   uint64_t occ[2][16];
-  uint16_t bcnt[2][16][64];
+  uint32_t bcnt[2][16][64];
   uint8_t occ_shift,occ_ready;
   uint16_t saved,opened;
   uint64_t budget,open_cost,exchanges,relocations;int trace;
@@ -50,9 +50,11 @@ static inline unsigned x64ra_hash(unsigned a) {
   a^=a>>16;a*=0x7feb352du;a^=a>>15;a*=0x846ca68bu;return a^(a>>16);
 }
 static inline int x64ra_seg(X64RaBank *p,unsigned id,unsigned start,unsigned end) {
-  if(!id||id>p->n||start>=end||p->ns>=262144u)return 0;
+  unsigned limit=p->seg_limit?p->seg_limit:262144u;
+  if(!id||id>p->n||start>=end||p->ns>=limit)return 0;
   if(p->ns+1>=p->cap){
     unsigned cap=p->cap?p->cap*2u:256u;
+    if(cap>limit+1u)cap=limit+1u;
     X64RaSeg *s=(X64RaSeg*)realloc(p->seg,(size_t)cap*sizeof *s);
     if(!s)return 0;
     p->seg=s;p->cap=cap;
@@ -217,14 +219,14 @@ static inline void x64ra_color(X64RaBank *p,unsigned id,int r) {
     unsigned c=o->cls;
     if(r<0){
       unsigned old=(unsigned)o->color;
-      uint16_t *cnt=p->bcnt[c][old];uint64_t mask=p->occ[c][old];
+      uint32_t *cnt=p->bcnt[c][old];uint64_t mask=p->occ[c][old];
       for(uint64_t m=o->span;m;m&=m-1u){
         unsigned b=(unsigned)__builtin_ctzll(m);
         if(!--cnt[b])mask&=~(UINT64_C(1)<<b);
       }
       p->occ[c][old]=mask;
     }else{
-      uint16_t *cnt=p->bcnt[c][r];uint64_t mask=p->occ[c][r];
+      uint32_t *cnt=p->bcnt[c][r];uint64_t mask=p->occ[c][r];
       for(uint64_t m=o->span;m;m&=m-1u){
         unsigned b=(unsigned)__builtin_ctzll(m);
         if(!cnt[b]++)mask|=UINT64_C(1)<<b;
@@ -282,6 +284,45 @@ static inline int x64ra_clear(X64RaBank *p,unsigned id,unsigned r){
     const X64RaSeg *sg=p->seg+k;
     if(p->occ_ready&&!(x64ra_seg_bits(sg->start,sg->end,sh)&rocc))continue;
     if(!x64ra_clear_seg(p,root,sg->start,sg->end))return 0;
+  }
+  return 1;
+}
+/* Stay on the ordinary fast path for banks that fit the historical capacity.
+ * Above it, one long-lived endpoint can own thousands of disjoint segments.
+ * Probing those resident segments is cheaper than erasing/reinserting them on
+ * each rejected trial. This threshold affects cost, never eligibility. */
+static inline int x64ra_long_recolor(const X64RaBank *p,const X64RaObj *a,const X64RaObj *b){
+  return p->ns>262144u && a->nseg+b->nseg>=64u;
+}
+/* Answer interference with a selected object still resident. only=0 ignores
+ * the named object (temporarily omit it); only=1 tests that object's actual
+ * intervals exclusively. Testing the live, disjoint physical tree preserves
+ * holes, half-open endpoints and work limits without rebuilding long ranges. */
+static inline int x64ra_clear_selected(X64RaBank *p,unsigned root,unsigned lo,
+                                      unsigned hi,unsigned id,int only){
+  while(root){
+    const X64RaSeg *s=p->seg+root;
+    if(s->max_end<=lo)return 1;
+    if(!p->budget)return 0;
+    --p->budget;
+    if(lo>=s->end){root=s->right;continue;}
+    if(hi<=s->start){root=s->left;continue;}
+    if((s->obj==id)==only)return 0;
+    if(lo<s->start && !x64ra_clear_selected(p,s->left,lo,hi,id,only))return 0;
+    if(hi<=s->end)return 1;
+    root=s->right;
+  }
+  return 1;
+}
+static inline int x64ra_clear_peer(X64RaBank *p,unsigned moving,unsigned reg,
+                                  unsigned peer,int only){
+  const X64RaObj *o=p->obj+moving;
+  uint64_t footprint=only?p->obj[peer].span:p->occ[o->cls][reg];
+  if(p->occ_ready&&!(o->span&footprint))return 1;
+  for(unsigned k=o->first;k;k=p->seg[k].next){
+    const X64RaSeg *s=p->seg+k;
+    if(p->occ_ready&&!(x64ra_seg_bits(s->start,s->end,p->occ_shift)&footprint))continue;
+    if(!x64ra_clear_selected(p,p->tree[o->cls][reg],s->start,s->end,peer,only))return 0;
   }
   return 1;
 }
@@ -358,7 +399,7 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
           sp|=x64ra_seg_bits(p->seg[k].start,p->seg[k].end,sh);
         o->span=sp;
         if(o->color>=0&&sp){
-          uint16_t *cnt=p->bcnt[o->cls][o->color];uint64_t mask=p->occ[o->cls][o->color];
+          uint32_t *cnt=p->bcnt[o->cls][o->color];uint64_t mask=p->occ[o->cls][o->color];
           for(uint64_t m=sp;m;m&=m-1u){unsigned b=(unsigned)__builtin_ctzll(m);if(!cnt[b]++)mask|=UINT64_C(1)<<b;}
           p->occ[o->cls][o->color]=mask;
         }
@@ -507,6 +548,36 @@ static inline int x64ra_refine(X64RaBank *p){
       if(val>threshold)cand_mask|=1u<<r;
     }
     if(!cand_mask)continue;
+    /* The trial physical insertion of a many-block endpoint is expensive even
+     * when the move loses. If one endpoint is already resident, its existing
+     * tree proves pair interference; use filtered queries only where a
+     * resident would otherwise have to be removed. Commit only the winner. */
+    if(x64ra_long_recolor(p,x,y) && (ra>=0||rb>=0)){
+      int choice=-1;
+      for(unsigned m=cand_mask;m&&p->budget;m&=m-1u){
+        unsigned r=__builtin_ctz(m);
+        int64_t val=x64ra_return(p,a,r,hx)+x64ra_return(p,b,r,hy)+(int64_t)w;
+        if(!x->cls&&(p->saved&~opened_after&(1u<<r)))val-=p->open_cost;
+        if(val<=threshold)continue;
+        if(ra==(int)r){if(!x64ra_clear_peer(p,b,r,a,0))continue;}
+        else if(rb==(int)r){if(!x64ra_clear_peer(p,a,r,b,0))continue;}
+        else if(!x64ra_clear(p,a,r)||!x64ra_clear(p,b,r))continue;
+        if(choice<0){
+          int disjoint=(ra>=0&&(rb<0||y->nseg<=x->nseg))?
+            x64ra_clear_peer(p,b,(unsigned)ra,a,1):x64ra_clear_peer(p,a,(unsigned)rb,b,1);
+          if(!disjoint)break;
+        }
+        choice=(int)r;threshold=val;
+      }
+      if(choice>=0){
+        if(ra>=0&&ra!=choice)x64ra_color(p,a,-1);
+        if(rb>=0&&rb!=choice)x64ra_color(p,b,-1);
+        if(ra!=choice)x64ra_color(p,a,choice);
+        if(rb!=choice)x64ra_color(p,b,choice);
+        x->bridge=!(x->mask&(1u<<choice));y->bridge=!(y->mask&(1u<<choice));++p->pair_moves;
+      }
+      continue;
+    }
     /* Leave each endpoint in its own tree until a probe needs that
      * register. Other registers see exactly the same occupancy, and
      * opened_after already prices the hypothetical removals. */
@@ -566,6 +637,35 @@ static inline void x64ra_swap_toward(X64RaBank *p,unsigned id,unsigned target,ui
     if(actor>prior){
       x64ra_color(p,id,-1);x64ra_color(p,id,(int)target);
       a->bridge=!(a->mask&(1u<<target));++p->chain_moves;
+    }
+    return;
+  }
+  if(x64ra_long_recolor(p,a,b)){
+    /* v proved that b is the sole clash at target. Price the exchange with
+     * both endpoints absent, without disturbing either occupancy tree. */
+    uint64_t ah[16]={0},bh[16]={0},w=x64ra_pair_weight(p,id,peer);
+    x64ra_scores(p,id,ah);x64ra_scores(p,peer,bh);ah[target]-=w;bh[old]-=w;
+    unsigned closed=0;
+    if(!a->cls){
+      if((p->saved&(1u<<old))&&p->open_count[old]==1u)closed|=1u<<old;
+      if((p->saved&(1u<<target))&&p->open_count[target]==1u)closed|=1u<<target;
+    }
+    unsigned unpaid=(a->cls?0u:p->saved)&~(p->opened&~closed);
+    int64_t prior=x64ra_return(p,id,old,ah)+x64ra_return(p,peer,(int)target,bh)
+      -(int64_t)__builtin_popcount(closed)*p->open_cost;
+    int64_t actor=x64ra_return(p,id,(int)target,ah)-((unpaid&(1u<<target))?(int64_t)p->open_cost:0);
+    int pick=-1;
+    for(unsigned m=(b->mask|b->bridge_mask)&~(1u<<target);m&&p->budget;m&=m-1u){
+      unsigned r=__builtin_ctz(m);
+      int64_t val=actor+x64ra_return(p,peer,(int)r,bh)-((unpaid&(1u<<r))?(int64_t)p->open_cost:0);
+      if(val>prior && (r==(unsigned)old?x64ra_clear_peer(p,peer,r,id,0):x64ra_clear(p,peer,r))){
+        pick=(int)r;prior=val;
+      }
+    }
+    if(pick>=0){
+      x64ra_color(p,id,-1);x64ra_color(p,peer,-1);
+      x64ra_color(p,id,(int)target);x64ra_color(p,peer,pick);
+      a->bridge=!(a->mask&(1u<<target));b->bridge=!(b->mask&(1u<<pick));++p->chain_moves;
     }
     return;
   }

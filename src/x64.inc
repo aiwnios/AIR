@@ -365,7 +365,7 @@ static int x64_trial_schedule(AirFunction *f,AirAllocation *a,const AirSchedTarg
                               AirRelocs *relocs,int trace,AirPassState *ps) {
   AirSchedStats stats={0};
   uint8_t *save=NULL; AirSchedResidency *pressure=NULL;int ok=0;
-  if(f->nv>65536u||f->nb>4096u||f->nvars>4096u||!f->nv||f->nb<2u)goto done;
+  if(!x64ra_fits_shape(f->nv,f->nb,f->nvars,0)||f->nb<2u)goto done;
   for(unsigned j=0;j<f->nvars;j++)if(f->vars[j].type==AIR_SVEC&&!air_var_vec_bytes(&f->vars[j]))goto done;
   for(unsigned j=0;j<f->nv;j++)if(f->v[j].type==AIR_SVEC&&!air_val_vec_bytes(&f->v[j]))goto done;
   AirFlow *g = NULL;

@@ -164,7 +164,7 @@ int main(int argc,char **argv) {
   bool explicit_target_isa=false; /* any -m ISA/feature selection */
   bool signaling_nans=false,optimize_switches=false,exceptions=false;
   bool unroll_jam=false;
-  bool private_copy_loop=false,sroa_snapshot=false;
+  bool private_copy_loop=false,sroa_snapshot=false,private_scalar_snapshot=false;
   int direct_risc_frame_offsets=-1; /* aggressive C AOT only by default */
   int loop_idioms=-1; /* -1: default on where eligible; 0/1 explicit. */
   int frame_slp=0; /* Default on in optimizing native x64 AOT modes. */
@@ -1209,6 +1209,8 @@ int main(int argc,char **argv) {
       native_cross_x64&&aggressive&&!explicit_mabi&&cir_options.air_unroll&&unroll_jam);
     bool sroa_eligible=native_ssa_policy&&opt_tier>=2&&!debug&&!cir_options.no_sse&&
       !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
+    cir_options.private_scalar_snapshot=native_cross_x64&&opt_tier>=2&&!explicit_mabi&&!kernel&&
+      !cir_options.pgo_gen_path&&!cir_options.pgo_use_path&&!module.lto&&private_scalar_snapshot;
     bool sroa_o3=sroa_eligible&&opt_tier==3&&cir_options.scoped_mem2reg&&
       cir_options.schedule!=CIR_SCHEDULE_FAST&&!cir_options.async_unwind&&!module.lto;
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_SROA_COPY_OUT,sroa_o3);

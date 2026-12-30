@@ -122,9 +122,10 @@ static int x64_cross_collapse(AirCross *x) {
   }
   return 1;
 }
+#include "x64_ra_budget.h"
 static int x64ra_prepare(X64Ra *p,AirCross *x,AirCrossLower *l) {
   const AirFunction *f=x->f;unsigned size=x->max_id+1u;
-  if(!f->nv||!f->nb||f->nv>65536u||f->nb>4096u||f->nvars>4096u||
+  if(!x64ra_fits_shape(f->nv,f->nb,f->nvars,0)||
      f->x64_gnu_setjmp||f->abi_profile||f->bc_fail_fn||
      x->graph.n!=f->nb)return 0;
   int has_elf_label=0;
@@ -134,7 +135,12 @@ static int x64ra_prepare(X64Ra *p,AirCross *x,AirCrossLower *l) {
   p->x=x;p->l=l;const char *trace=getenv("AIR_RA_TRACE");p->trace=trace?(trace[0]=='3'?3:trace[0]=='2'?2:1):0;
   p->opaque=x->max_id+1u;p->frames=p->opaque+f->nvars;p->extra=p->frames+X64_FRAME_WORDS;
   /* Allocate true objects before making the block-local selector view. */
-  unsigned n=p->extra+2u*f->nv+4u*x->ni+16u;
+  /* Until now only an estimate was available. Charge actual expanded SSA
+   * IDs and phi inputs before allocating the object bank; never wrap a
+   * 32-bit capacity and leave the prior allocation intact on decline. */
+  uint64_t capacity=(uint64_t)p->extra+2ull*f->nv+4ull*x->ni+16u;
+  if(capacity+1u>(96ull<<20)/sizeof *p->bank.obj)return 0;
+  unsigned n=(unsigned)capacity;
   p->bank.obj=calloc((size_t)n+1,sizeof *p->bank.obj);
   p->home=calloc(size,sizeof *p->home);
   l->regs=malloc((size_t)size*sizeof *l->regs);l->locations=calloc(size,sizeof *l->locations);
@@ -616,6 +622,9 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
   unsigned nw=(ns+63u)/64u,nb=f->nb;
   if((size_t)nw*nb>1u<<20)return 0;
   size_t words=(size_t)nw*nb;
+  /* A dense predecessor fan-in multiplied by live names must not turn a
+   * bounded matrix into an unbounded web-construction CPU bill. */
+  uint64_t web_work=UINT64_C(64)<<20;
   uint64_t *bits=calloc(4*words,sizeof *bits);
   unsigned *end=calloc((size_t)5*ns,sizeof *end);
   uint8_t *queued=calloc(nb,1);
@@ -656,6 +665,17 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
       }
       if(changed&&!queued[pred]){queued[pred]=1;p->queue[top++]=pred;}
     }
+  }
+  /* A dense dispatch may carry the same named home across thousands of
+   * blocks. Each true live-through needs a real interval for later edge
+   * validation. Count these only when the old small-bank capacity could
+   * be exhausted; there is no need to change ordinary-sized workloads.
+   * Keep a byte ceiling including each segment's verifier/index scratch. */
+  if ((uint64_t)nb*ns+p->bank.ns+2ull*f->nv>262144u) {
+    uint64_t need=p->bank.ns+2ull*f->nv+8ull*nb;
+    for(size_t k=0;k<words;k++)need+=(unsigned)__builtin_popcountll(in[k]);
+    unsigned maxseg=(32u<<20)/(sizeof(X64RaSeg)+28u);
+    if(need>262144u)p->bank.seg_limit=(unsigned)(need>maxseg?maxseg:need);
   }
   /* Split clean multi-VSET mutable variables into connected def-use webs,
    * and directly emit live-through segments for blocks without local ops. */
@@ -708,7 +728,10 @@ static int x64ra_slots(X64Ra *p,const AirFunction *f,const AirAllocation *a,cons
     }
     if(valid_split){
       for(unsigned b=0;b<nb&&valid_split;b++)if(enode[b]){
-        if(p->roff[b]==p->roff[b+1]){valid_split=0;break;}
+        unsigned preds=p->roff[b+1]-p->roff[b];
+        if(!preds){valid_split=0;break;}
+        if(preds>web_work)goto done;
+        web_work-=preds;
         for(unsigned e=p->roff[b];e<p->roff[b+1];e++){
           unsigned pred=p->from[e];
           if(!xnode[pred]){valid_split=0;break;}
@@ -1494,7 +1517,7 @@ static void x64ra_thread_empty(X64Ra *p){
 }
 static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layout *L) {
   X64Ra *p=ctx;AirCross *x=p->x;unsigned slots=0;
-  if(L->abi.explicit_profile||f->nv>131072u||f->nb>8192u)return 0;
+  if(L->abi.explicit_profile||f->nvars<p->l->nlocations||!x64ra_fits_shape(f->nv,f->nb,f->nvars-p->l->nlocations,1))return 0;
   p->bank.budget=512ull*(f->nv+f->nb+x->ni+32u);
   p->bank.open_cost=2u*1024u;p->bank.trace=p->trace;
   if(!x64ra_shape(p,f,a,L)){if(p->trace)fprintf(stderr,"ssa-residency decline shape blocks=%u\n",f->nb);return 0;}
@@ -1599,7 +1622,7 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
  * Analysis budget failure changes only a scheduling hint. */
 static AirSchedResidency *x64ra_sched_pressure(const AirFunction *f,const AirAllocation *a,AirFlow *g,const X64RegionFreq *rf) {
   unsigned n=g->n,w=(f->nvars+63u)/64u;
-  if(!n||w>128||n>4096||(size_t)n*w>262144u)return NULL;
+  if(!n||(uint64_t)n*w>262144u)return NULL;
   size_t len=(size_t)n*w; uint64_t *bits=calloc(3*len+2*w+1,sizeof *bits);
   AirSchedResidency *out=calloc(n,sizeof *out);uint8_t *queued=calloc(n,1);
   uint64_t *demand=calloc((size_t)f->nvars+1,sizeof *demand);
@@ -1607,7 +1630,8 @@ static AirSchedResidency *x64ra_sched_pressure(const AirFunction *f,const AirAll
   if(!bits||!out||!queued||!demand||!sf){free(out);free(bits);free(queued);free(demand);free(sf);return NULL;}
   uint64_t *def=bits+len,*liveout=def+len,*fp=liveout+len,*eligible=fp+w;
   for(unsigned j=0;j<f->nvars;j++)if(air_is_xmm_type(f->vars[j].type))fp[j/64]|=UINT64_C(1)<<(j%64);
-  unsigned top=0;uint64_t budget=16ull*(f->nv+g->off[n]+n+16)*w;
+  unsigned top=0;uint64_t budget=16ull*((uint64_t)f->nv+g->off[n]+n+16)*w;
+  if(budget>(UINT64_C(64)<<20))budget=UINT64_C(64)<<20;
   for(unsigned b=0;b<n;b++){
     if(!g->reachable[b])continue;
     for(unsigned i=f->block[b].start;i<f->block[b].end;i++){
