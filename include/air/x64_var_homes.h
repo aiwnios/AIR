@@ -42,7 +42,7 @@ static void x64vh_out(const AirFunction *f, unsigned k, const uint64_t *in,
   switch (b->exit) {
   case AIR_RET: case AIR_TRAP: break;
   case AIR_NEXT: memcpy(out,in+(size_t)(k+1)*w,w*sizeof *out); break;
-  case AIR_JNZ: x64vh_join(out,in+(size_t)(k+1)*w,w); /* fall through */
+  case AIR_JNZ: x64vh_join(out,in+(size_t)air_jnz_false(b,k)*w,w); /* fall through */
   case AIR_JMP: x64vh_join(out,in+(size_t)b->target*w,w); break;
   case AIR_JMPI: memcpy(out,indirect,w*sizeof *out); break;
   case AIR_SWITCH: {

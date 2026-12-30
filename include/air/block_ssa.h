@@ -762,7 +762,10 @@ static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *
         unsigned p = air_cfg_take(&q);
         const AirBlock *pb = &f->block[p];
         if (!((pb->exit == AIR_JMP && pb->target == merge) ||
-              (pb->exit == AIR_JNZ && pb->target == merge))) valid = 0;
+              (pb->exit == AIR_JNZ &&
+               (pb->target == merge ||
+                ((pb->flags & AIR_BLOCK_EXPLICIT_FALSE) && pb->target_false == merge)))))
+          valid = 0;
       }
       /* One read of the home at the merge, before any write to it. */
       unsigned read = UINT_MAX;
@@ -811,6 +814,10 @@ static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *
           if ((f->block[pr].exit == AIR_JMP || f->block[pr].exit == AIR_JNZ) &&
               f->block[pr].target == merge)
             f->block[pr].target = blk;
+          if (f->block[pr].exit == AIR_JNZ &&
+              (f->block[pr].flags & AIR_BLOCK_EXPLICIT_FALSE) &&
+              f->block[pr].target_false == merge)
+            f->block[pr].target_false = blk;
           stats.split_blocks++;
         }
         stats.reg_phis++;
@@ -895,6 +902,10 @@ static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *
       if ((f->block[p].exit == AIR_JMP || f->block[p].exit == AIR_JNZ) &&
           f->block[p].target == pending_merge)
         f->block[p].target = q;
+      if (f->block[p].exit == AIR_JNZ &&
+          (f->block[p].flags & AIR_BLOCK_EXPLICIT_FALSE) &&
+          f->block[p].target_false == pending_merge)
+        f->block[p].target_false = q;
       stats.split_blocks++;
     }
   }

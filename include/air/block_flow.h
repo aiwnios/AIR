@@ -60,7 +60,7 @@ static inline unsigned air_flow_edge_at(const AirFunction *f,unsigned k,unsigned
                                          const unsigned *targets,int hub) {
   const AirBlock *b=f->block+k;
   switch(b->exit) {
-  case AIR_JNZ:return j?b->target:k+1;
+  case AIR_JNZ:return j?b->target:air_jnz_false(b,k);
   case AIR_NEXT:return k+1;
   case AIR_JMP:return b->target;
   case AIR_JMPI:return hub?f->nb:targets[j];
@@ -204,8 +204,10 @@ static inline const uint8_t *air_flow_schedule_mask(const AirFunction *f,AirFlow
   for(unsigned k=f->nb;k-->0;) {
     const AirBlock *b=f->block+k;
     if(b->exit==AIR_JMP||b->exit==AIR_JNZ) {
-      unsigned target=g->to[g->off[k+1]-1];
-      if(target<=k&&target<min)min=target;
+      for(unsigned e=g->off[k];e<g->off[k+1];e++) {
+        unsigned target=g->to[e];
+        if(target<=k&&target<min)min=target;
+      }
     }
     g->queued[k]=min<=k;
   }

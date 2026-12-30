@@ -33,7 +33,7 @@ static inline bool air_cfg_prove_bridge_branch(const AirCfgSlotJoinGraph *g,unsi
   const AirBlock *src=&f->block[source];
   if (src->exit!=AIR_JNZ) return false;
 
-  unsigned via=arm==AIR_CFG_EDGE_TAKEN?src->target:source+1;
+  unsigned via=arm==AIR_CFG_EDGE_TAKEN?src->target:air_jnz_false(src,source);
   AirCfgEdgeFact first,through,chosen;
   if (!via || !air_cfg_query_edge(f,&g->cfg,source,via,&first) || first.kind!=arm ||
       first.backedge || g->pred[via]!=air_cfg_bit(source))
@@ -47,7 +47,7 @@ static inline bool air_cfg_prove_bridge_branch(const AirCfgSlotJoinGraph *g,unsi
   if (!air_cfg_bridge_outside_cycles(&g->cfg,air_cfg_bit(source)|air_cfg_bit(via)|air_cfg_bit(dst)))
     return false;
   const AirBlock *end=&f->block[dst];
-  if (end->exit!=AIR_JNZ || end->target==dst+1) return false;
+  if (end->exit!=AIR_JNZ || end->target==air_jnz_false(end,dst)) return false;
 
   AirEdgeTest earlier,later;
   if (!air_edge_test(f,src,&earlier) || !air_edge_test(f,end,&later)) return false;
@@ -73,7 +73,7 @@ static inline bool air_cfg_prove_bridge_branch(const AirCfgSlotJoinGraph *g,unsi
   unsigned outcomes=air_edge_outcomes(&observed,&later);
   unsigned hits=outcomes&later.mask;
   if (!outcomes || (hits && hits!=outcomes) ||
-      !air_cfg_query_edge(f,&g->cfg,dst,hits?end->target:dst+1,&chosen) || chosen.backedge)
+      !air_cfg_query_edge(f,&g->cfg,dst,hits?end->target:air_jnz_false(end,dst),&chosen) || chosen.backedge)
     return false;
 
   *out=(AirCfgBridgeBranch){.owner=f,.first=first,.through=through,.chosen=chosen,
@@ -96,10 +96,11 @@ static inline bool air_cfg_commit_bridge_branch_mode(AirFunction *f,const AirCfg
       now.source_target!=p->source_target || now.later_target!=p->later_target)
     return false;
   AirBlock *b=&f->block[now.chosen.from];
-  bool taken=now.chosen.kind==AIR_CFG_EDGE_TAKEN;
-  b->exit=taken?AIR_JMP:AIR_NEXT;
-  b->target=taken?now.chosen.to:0;
+  unsigned chosen_dst = now.chosen.to;
+  b->exit = (chosen_dst == now.chosen.from + 1) ? AIR_NEXT : AIR_JMP;
+  b->target = (b->exit == AIR_NEXT) ? 0 : chosen_dst;
   b->result=0;
+  air_block_clear_jnz_false(b);
   return true;
 }
 

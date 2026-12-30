@@ -1358,6 +1358,14 @@ static void x64ra_thread_empty(X64Ra *p){
     AirBlock *bb=f->block+i;
     if((bb->exit==AIR_JMP||bb->exit==AIR_JNZ)&&bb->target<f->nb&&target[bb->target])
       bb->target=target[bb->target]-1u;
+    if(bb->exit==AIR_JNZ){
+      unsigned orig_ft=air_jnz_false(bb,i);
+      if(orig_ft<f->nb&&target[orig_ft]){
+        unsigned nft=target[orig_ft]-1u;
+        if(nft==i+1u)air_block_clear_jnz_false(bb);
+        else air_block_set_jnz_false(bb,nft);
+      }
+    }
     if(bb->exit==AIR_SWITCH){
       AirSwitch *sw=f->switches+bb->target;
       if(sw->default_block<f->nb&&target[sw->default_block])

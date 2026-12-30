@@ -1052,7 +1052,15 @@ static int air_valid(const AirFunction *f) {
       return 0;
     if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target >= f->nb)
       return 0;
-    if ((b->exit == AIR_NEXT || b->exit == AIR_JNZ) && k + 1 >= f->nb)
+    if (b->exit == AIR_JNZ) {
+      if (b->flags & (uint8_t)~AIR_BLOCK_EXPLICIT_FALSE)
+        return 0;
+      if (!(b->flags & AIR_BLOCK_EXPLICIT_FALSE) && b->target_false)
+        return 0;
+      if (air_jnz_false(b, k) >= f->nb)
+        return 0;
+    }
+    if (b->exit == AIR_NEXT && k + 1 >= f->nb)
       return 0;
     end = b->end;
   }
@@ -1467,15 +1475,16 @@ static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
           int taken = 0;
           if (!air_eval_pure_vget_branch(f, alloc, t, exit_var[k], exit_imm[k], &taken))
             break;
-          unsigned next = air_follow_empty(empty_next, taken ? f->block[t].target : t + 1);
+          unsigned next = air_follow_empty(empty_next, taken ? f->block[t].target : air_jnz_false(&f->block[t], t));
           if (next == t) break;
           t = next;
         }
       }
       air_rewrite_commit_direct_jump(f, k, b, t);
     } else if (b->exit == AIR_JNZ) {
+      unsigned orig_ft = air_jnz_false(b, k);
       unsigned t = air_follow_empty(empty_next, b->target);
-      unsigned ft = air_follow_empty(empty_next, k + 1);
+      unsigned ft = air_follow_empty(empty_next, orig_ft);
       b->target = t;
       if (t == ft) {
         if (ft == k + 1) {
@@ -1486,17 +1495,21 @@ static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
           b->target = ft;
         }
         b->result = 0;
+        air_block_clear_jnz_false(b);
         air_liveness_block(f, alloc, b);
+      } else if ((b->flags & AIR_BLOCK_EXPLICIT_FALSE) && ft != orig_ft) {
+        if (ft == k + 1u) air_block_clear_jnz_false(b);
+        else air_block_set_jnz_false(b, ft);
       }
     } else if (b->exit == AIR_NEXT && exit_var[k] != UINT32_MAX) {
       unsigned t = air_follow_empty(empty_next, k + 1);
       int taken = 0;
       if (air_eval_pure_vget_branch(f, alloc, t, exit_var[k], exit_imm[k], &taken)) {
-        unsigned dest = air_follow_empty(empty_next, taken ? f->block[t].target : t + 1);
+        unsigned dest = air_follow_empty(empty_next, taken ? f->block[t].target : air_jnz_false(&f->block[t], t));
         for (unsigned h = 0; h < 7; h++) {
           if (!air_eval_pure_vget_branch(f, alloc, dest, exit_var[k], exit_imm[k], &taken))
             break;
-          unsigned next = air_follow_empty(empty_next, taken ? f->block[dest].target : dest + 1);
+          unsigned next = air_follow_empty(empty_next, taken ? f->block[dest].target : air_jnz_false(&f->block[dest], dest));
           if (next == dest) break;
           dest = next;
         }
@@ -1587,7 +1600,14 @@ static unsigned air_compact_blocks(AirFunction *f, AirAllocation *alloc,
     const AirBlock *b = &f->block[k];
     switch (b->exit) {
     case AIR_JMP: AIR_UNREACH_MARK(b->target); break;
-    case AIR_JNZ: AIR_UNREACH_MARK(b->target); /* fall through */
+    case AIR_JNZ: {
+      unsigned ft = air_jnz_false(b, k);
+      AIR_UNREACH_MARK(b->target);
+      AIR_UNREACH_MARK(ft);
+      if (merge_returns && !(b->flags & AIR_BLOCK_EXPLICIT_FALSE))
+        fallthrough |= UINT64_C(1) << ft;
+      break;
+    }
     case AIR_NEXT:
       AIR_UNREACH_MARK(k + 1);
       if (merge_returns) fallthrough |= UINT64_C(1) << (k + 1);
@@ -1651,10 +1671,26 @@ static unsigned air_compact_blocks(AirFunction *f, AirAllocation *alloc,
     nbk.start = start;
     nbk.end = w;
     if (air_exit_has_value(nbk.exit)) nbk.result = vmap[nbk.result];
-    if (nbk.exit == AIR_JMP || nbk.exit == AIR_JNZ) nbk.target = bmap[nbk.target];
-    if (merge_returns && nbk.exit == AIR_JNZ && nbk.target == newnb + 1) {
-      nbk.exit = AIR_NEXT;
-      nbk.target = nbk.result = 0;
+    if (nbk.exit == AIR_JMP) nbk.target = bmap[nbk.target];
+    else if (nbk.exit == AIR_JNZ) {
+      unsigned orig_ft = air_jnz_false(&f->block[k], k);
+      unsigned new_ft = bmap[orig_ft];
+      nbk.target = bmap[nbk.target];
+      if ((nbk.flags & AIR_BLOCK_EXPLICIT_FALSE) || new_ft != newnb + 1)
+        air_block_set_jnz_false(&nbk, new_ft);
+      else
+        air_block_clear_jnz_false(&nbk);
+      if (merge_returns && nbk.target == new_ft) {
+        if (new_ft == newnb + 1) {
+          nbk.exit = AIR_NEXT;
+          nbk.target = 0;
+        } else {
+          nbk.exit = AIR_JMP;
+          nbk.target = new_ft;
+        }
+        nbk.result = 0;
+        air_block_clear_jnz_false(&nbk);
+      }
     }
     f->block[newnb++] = nbk;
   }
@@ -1778,7 +1814,7 @@ static inline int air_diamond_pure_op(AirOp op) {
 
 static inline int air_slot_diamond_shape(const AirFunction *f, unsigned k) {
   const AirBlock *b = &f->block[k];
-  return f->nvars && b->exit == AIR_JNZ && k + 1 < f->nb;
+  return f->nvars && b->exit == AIR_JNZ && air_jnz_false(b, k) < f->nb;
 }
 
 /* Recover an already evaluated SSA value, not a speculative slot read. A
@@ -1826,12 +1862,13 @@ static inline int air_find_pure_diamond_arms(const AirFunction *f,
                                             const unsigned *pred, unsigned k,
                                             AirDiamondArms *arms) {
   const AirBlock *head = &f->block[k];
-  if (head->exit != AIR_JNZ || k + 1 >= f->nb ||
+  if (head->exit != AIR_JNZ ||
       air_pgo_branch_biased(f, k) ||
       air_is_float_type(f->v[head->result].type))
     return 0;
   unsigned yes_k = head->target;
-  unsigned fall_k = k + 1;
+  unsigned fall_k = air_jnz_false(head, k);
+  if (fall_k >= f->nb) return 0;
   unsigned no_k = fall_k;
   int fall_tramp = 0;
   if (fall_k < f->nb && pred[fall_k] == 1 &&
@@ -1865,6 +1902,7 @@ static inline int air_rebuild_diamond_block(AirFunction *f, unsigned b,
     blk->exit = AIR_TRAP;
     blk->target = 0;
     blk->result = 0;
+    air_block_clear_jnz_false(blk);
     return 0;
   }
   unsigned new_lo = cur;
@@ -2020,7 +2058,7 @@ static int air_diamond_load_safe(const AirFunction *f, const unsigned *pred,
       const AirBlock *pb = &f->block[p];
       if ((pb->exit == AIR_JMP && pb->target == cur) ||
           (pb->exit == AIR_NEXT && p + 1u == cur) ||
-          (pb->exit == AIR_JNZ && (pb->target == cur || p + 1u == cur))) {
+          (pb->exit == AIR_JNZ && (pb->target == cur || air_jnz_false(pb, p) == cur))) {
         pblk = p;
         break;
       }
@@ -2046,10 +2084,12 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
     if (b->exit == AIR_JMPI) return;
     if (b->exit == AIR_SWITCH) air_switch_count_preds(f, b, pred);
     if (b->exit == AIR_JMP || b->exit == AIR_JNZ) pred[b->target]++;
-    if (b->exit == AIR_NEXT || b->exit == AIR_JNZ) pred[k + 1]++;
+    if (b->exit == AIR_NEXT) pred[k + 1]++;
+    else if (b->exit == AIR_JNZ) pred[air_jnz_false(b, k)]++;
   }
   for (unsigned k = 0; k + 3 < f->nb; k++) {
     if (f->block[k].exit != AIR_JNZ || f->block[k].target != k + 2 ||
+        air_jnz_false(&f->block[k], k) != k + 1 ||
         pred[k + 1] != 1 || pred[k + 2] != 1)
       continue;
     AirBlock *head = &f->block[k], *no = &f->block[k + 1], *yes = &f->block[k + 2];
@@ -2141,6 +2181,9 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
     head->end = no->start = no->end = yes->start = yes->end;
     head->exit = no->exit = yes->exit = AIR_NEXT;
     head->result = head->target = no->target = yes->target = 0;
+    air_block_clear_jnz_false(head);
+    air_block_clear_jnz_false(no);
+    air_block_clear_jnz_false(yes);
     for (unsigned j = k; j < k + 3; j++) exit_var[j] = UINT32_MAX;
     air_liveness_block(f, a, head);
     /* The only changed predecessor counts are these consumed arms and
@@ -2245,6 +2288,7 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
         blk->exit = AIR_JMP;
         blk->target = join_no;
         blk->result = 0;
+        air_block_clear_jnz_false(blk);
       } else {
         if (air_exit_has_value(blk->exit))
           blk->result = new_lo + (blk->result - old_lo);
@@ -2338,8 +2382,12 @@ static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a
       if (b->exit == AIR_SWITCH) air_switch_count_preds(f, b, pred);
       if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target < f->nb)
         pred[b->target]++;
-      if ((b->exit == AIR_NEXT || b->exit == AIR_JNZ) && k + 1 < f->nb)
+      if (b->exit == AIR_NEXT && k + 1 < f->nb)
         pred[k + 1]++;
+      else if (b->exit == AIR_JNZ) {
+        unsigned ft = air_jnz_false(b, k);
+        if (ft < f->nb) pred[ft]++;
+      }
     }
     for (unsigned k = 0; k < f->nb; k++) { merge_dst[k] = UINT32_MAX; absorbed[k] = 0; }
     unsigned nmerges = 0;
@@ -2429,6 +2477,7 @@ static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a
       blk->exit = AIR_TRAP;
       blk->target = 0;
       blk->result = 0;
+      air_block_clear_jnz_false(blk);
       if (a->block_flags && b < a->bcap) a->block_flags[b] = AIR_BLK_VALID;
     }
     memcpy(f->v, out_v, (size_t)cur * sizeof *out_v);
@@ -2546,7 +2595,8 @@ static unsigned air_convert_ret_diamonds(AirFunction *f, AirAllocation *a) {
     const AirBlock *b = &f->block[k];
     if (b->exit == AIR_JMPI || b->exit == AIR_SWITCH) return 0;
     if (b->exit == AIR_JMP || b->exit == AIR_JNZ) pred[b->target]++;
-    if (b->exit == AIR_NEXT || b->exit == AIR_JNZ) pred[k + 1]++;
+    if (b->exit == AIR_NEXT) pred[k + 1]++;
+    else if (b->exit == AIR_JNZ) pred[air_jnz_false(b, k)]++;
   }
   AirValue out_v[320];
   unsigned folded = 0;
@@ -2680,6 +2730,7 @@ static unsigned air_convert_ret_diamonds(AirFunction *f, AirAllocation *a) {
           blk->exit = AIR_RET;
           blk->target = 0;
           blk->result = sel_id;
+          air_block_clear_jnz_false(blk);
         } else {
           if (air_exit_has_value(blk->exit))
             blk->result = new_lo + (blk->result - old_lo);
@@ -2797,16 +2848,18 @@ static void air_fold_edge_branches(AirFunction *f, AirAllocation *a,
     const AirBlock *b = &f->block[k];
     if (b->exit == AIR_SWITCH) air_switch_count_preds(f, b, pred);
     if (b->exit == AIR_JMP || b->exit == AIR_JNZ) pred[b->target]++;
-    if (b->exit == AIR_NEXT || b->exit == AIR_JNZ) pred[k + 1]++;
+    if (b->exit == AIR_NEXT) pred[k + 1]++;
+    else if (b->exit == AIR_JNZ) pred[air_jnz_false(b, k)]++;
   }
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *head = &f->block[k];
     AirEdgeTest fact;
-    if (head->exit != AIR_JNZ || head->target == k + 1 ||
+    unsigned head_ft = air_jnz_false(head, k);
+    if (head->exit != AIR_JNZ || head->target == head_ft ||
         !air_edge_test(f, head, &fact))
       continue;
     for (unsigned taken = 0; taken <= 1; taken++) {
-      unsigned dst = taken ? head->target : k + 1;
+      unsigned dst = taken ? head->target : head_ft;
       AirBlock *b = &f->block[dst];
       AirEdgeTest query;
       if (!dst || dst==k || (dst <= k && !(AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST && f->is_aot && (f->x64_opt_flags&AIR_X64_OPT_GLOBAL_REGALLOC))) || pred[dst] != 1 || b->exit != AIR_JNZ ||
@@ -2822,9 +2875,11 @@ static void air_fold_edge_branches(AirFunction *f, AirAllocation *a,
       if (!air_edge_slot_unchanged(f, fact.id + 1, head->end, v->imm) ||
           !air_edge_slot_unchanged(f, b->start, query.id, v->imm))
         continue;
-      b->exit = hits && b->target != dst + 1 ? AIR_JMP : AIR_NEXT;
-      if (b->exit == AIR_NEXT) b->target = 0;
+      unsigned chosen = hits ? b->target : air_jnz_false(b, dst);
+      b->exit = chosen != dst + 1 ? AIR_JMP : AIR_NEXT;
+      b->target = b->exit == AIR_NEXT ? 0 : chosen;
       b->result = 0;
+      air_block_clear_jnz_false(b);
       air_liveness_block(f, a, b);
     }
   }
@@ -2890,7 +2945,7 @@ static int air_coalesce_slot_copies(AirFunction *f, AirAllocation *a) {
   int backedge = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    backedge |= (b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k;
+    backedge |= air_block_has_backedge(b, k);
   }
   if (!backedge) return 0;
   unsigned short copies[AIR_COALESCE_VALUES] = {0};
@@ -2901,7 +2956,7 @@ static int air_coalesce_slot_copies(AirFunction *f, AirAllocation *a) {
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     switch (b->exit) {
-    case AIR_JNZ: succ[k] = (UINT64_C(1) << (k + 1)) | (UINT64_C(1) << b->target);
+    case AIR_JNZ: succ[k] = (UINT64_C(1) << air_jnz_false(b, k)) | (UINT64_C(1) << b->target);
       break;
     case AIR_JMP: succ[k] = UINT64_C(1) << b->target; break;
     case AIR_NEXT: succ[k] = UINT64_C(1) << (k + 1); break;
@@ -3368,8 +3423,8 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
       if (f->nasms) break;
       if (sb->exit == AIR_JMP && sb->target < f->nb) {
         spine = sb->target;
-      } else if (sb->exit == AIR_JNZ && sb->target < f->nb && spine + 1u < f->nb) {
-        unsigned a_blk = sb->target, b_blk = spine + 1u;
+      } else if (sb->exit == AIR_JNZ && sb->target < f->nb && air_jnz_false(sb, spine) < f->nb) {
+        unsigned a_blk = sb->target, b_blk = air_jnz_false(sb, spine);
         int a_ret = f->block[a_blk].exit == AIR_RET || f->block[a_blk].exit == AIR_TRAP;
         int b_ret = f->block[b_blk].exit == AIR_RET || f->block[b_blk].exit == AIR_TRAP;
         if (a_ret == b_ret) break;
@@ -3872,9 +3927,11 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
         b->exit = AIR_JMP;
         b->result = 0;
       } else if (b->exit == AIR_JNZ && r->op == AIR_IMM && !air_is_float_type(r->type)) {
-        b->exit = r->imm && b->target != k + 1 ? AIR_JMP : AIR_NEXT;
-        if (b->exit == AIR_NEXT) b->target = 0;
+        unsigned dst = r->imm ? b->target : air_jnz_false(b, k);
+        b->exit = dst != k + 1 ? AIR_JMP : AIR_NEXT;
+        b->target = b->exit == AIR_NEXT ? 0 : dst;
         b->result = 0;
+        air_block_clear_jnz_false(b);
       } else if (b->exit == AIR_JMPI && r->op == AIR_LADDR) {
         /* The only address a computed jump can name here is a block label,
          * so the edge is direct. Other JMPI forms stay opaque. */
@@ -3886,11 +3943,15 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
 
     if (!slot_diamond && air_slot_diamond_shape(f, k)) slot_diamond = 1;
     opaque_edges |= b->exit == AIR_JMPI;
-    if (!edge_candidate && !opaque_edges && f->nvars && b->exit == AIR_JNZ &&
-        (f->block[k + 1].exit == AIR_JNZ ||
-         ((b->target > k || (AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST && f->is_aot && (f->x64_opt_flags&AIR_X64_OPT_GLOBAL_REGALLOC))) && f->block[b->target].exit == AIR_JNZ))) {
-      AirEdgeTest test;
-      edge_candidate = air_edge_test(f, b, &test);
+    if (!edge_candidate && !opaque_edges && f->nvars && b->exit == AIR_JNZ) {
+      unsigned ft = air_jnz_false(b, k);
+      int bwd = AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST && f->is_aot &&
+                (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC);
+      if (((ft > k || bwd) && f->block[ft].exit == AIR_JNZ) ||
+          ((b->target > k || bwd) && f->block[b->target].exit == AIR_JNZ)) {
+        AirEdgeTest test;
+        edge_candidate = air_edge_test(f, b, &test);
+      }
     }
     air_liveness_block(f, alloc, b);
   }

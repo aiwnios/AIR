@@ -4230,6 +4230,10 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
     if(!loop_hint) {
       if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) &&
           b->target <= k && b->target < min_tgt) min_tgt = b->target;
+      if (b->exit == AIR_JNZ) {
+        unsigned ft = air_jnz_false(b, k);
+        if (ft <= k && ft < min_tgt) min_tgt = ft;
+      }
       in_loop[k] = min_tgt <= k;
     }
   }

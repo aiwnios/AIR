@@ -44,11 +44,13 @@ static int native_admit(const AirFunction *f, uint64_t fuel) {
     case AIR_NEXT:
       tail = worst[k + 1];
       break;
-    case AIR_JNZ:
-      if (f->v[b->result].type != AIR_BOOL || b->target <= k) return 0;
-      tail = worst[k + 1];
+    case AIR_JNZ: {
+      unsigned ft = air_jnz_false(b, k);
+      if (f->v[b->result].type != AIR_BOOL || b->target <= k || ft <= k) return 0;
+      tail = worst[ft];
       if (tail < worst[b->target]) tail = worst[b->target];
       break;
+    }
     case AIR_JMP:
       if (b->target <= k) return 0;
       tail = worst[b->target];
@@ -96,7 +98,9 @@ static int native_run(const AirFunction *f, const uint64_t *args, uint64_t *resu
     const AirBlock *b = &f->block[k];
     blocks[k] = (AirBlock){.start=b->start, .end=b->end, .exit=b->exit,
       .result=b->exit == AIR_RET || b->exit == AIR_JNZ ? b->result : 0,
-      .target=b->exit == AIR_JMP || b->exit == AIR_JNZ ? b->target : 0};
+      .target=b->exit == AIR_JMP || b->exit == AIR_JNZ ? b->target : 0,
+      .target_false=b->exit == AIR_JNZ && (b->flags & AIR_BLOCK_EXPLICIT_FALSE) ? b->target_false : 0,
+      .flags=b->exit == AIR_JNZ ? (uint8_t)(b->flags & AIR_BLOCK_EXPLICIT_FALSE) : 0};
   }
   const AirFunction clean = {
     .v=vals, .nv=f->nv, .block=blocks, .nb=f->nb, .argc=f->argc, .param_f64=abi

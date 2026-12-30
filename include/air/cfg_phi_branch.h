@@ -22,7 +22,7 @@ static inline bool air_cfg_match_phi_test(const AirFunction *f,unsigned head,
     return false;
   const AirBlock *b=&f->block[head];
   unsigned result=b->result;
-  if (b->exit!=AIR_JNZ || b->target>=f->nb || b->target==head+1 ||
+  if (b->exit!=AIR_JNZ || b->target>=f->nb || b->target==air_jnz_false(b,head) ||
       result<b->start || result>=b->end || result>=f->nv)
     return false;
   const AirValue *cmp=&f->v[result];
@@ -106,9 +106,11 @@ static inline bool air_cfg_commit_phi_branch(AirFunction *f,AirAllocation *a,
       old->literal!=now.literal || old->cc!=now.cc || old->truth!=now.truth)
     return false;
   AirBlock *b=&f->block[t.head];
-  b->exit=now.truth?AIR_JMP:AIR_NEXT;
-  b->target=now.truth?t.taken:0;
+  unsigned dst = now.truth ? t.taken : air_jnz_false(b, t.head);
+  b->exit = (dst == t.head + 1) ? AIR_NEXT : AIR_JMP;
+  b->target = (b->exit == AIR_NEXT) ? 0 : dst;
   b->result=0;
+  air_block_clear_jnz_false(b);
   air_liveness_block(f,a,b);
   return true;
 }

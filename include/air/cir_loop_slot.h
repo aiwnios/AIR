@@ -116,8 +116,9 @@ static inline int air_cir_loop_publish(AirFunction *f,const AirCirLoopSlot *p,
   if (pre || test>=f->nb || body>=f->nb || out>=f->nb || !test || !body || !out ||
       test==body || test==out || body==out) goto decline;
   const AirBlock *h=&f->block[test];
+  unsigned h_ft=h->exit==AIR_JNZ?air_jnz_false(h,test):UINT32_MAX;
   if (!air_cir_loop_jump(&f->block[pre],pre,test) || !air_cir_loop_jump(&f->block[body],body,test) ||
-      h->exit!=AIR_JNZ || !((h->target==body&&test+1==out)||(h->target==out&&test+1==body)) ||
+      h->exit!=AIR_JNZ || !((h->target==body&&h_ft==out)||(h->target==out&&h_ft==body)) ||
       f->block[out].exit!=AIR_RET) goto decline;
   for (unsigned i=0;i<2;i++) {
     const AirBlock *q=&f->block[b->block[p->write[i].part]]; unsigned v=b->set[i];

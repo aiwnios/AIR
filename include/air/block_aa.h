@@ -615,9 +615,10 @@ static inline int aa_build_small_cfg(const AirFunction *f,
         if (preds) preds[b->target] |= bit;
         if (succs) succs[k] |= UINT64_C(1) << b->target;
       }
-      if (k + 1 < f->nb) {
-        if (preds) preds[k + 1] |= bit;
-        if (succs) succs[k] |= UINT64_C(1) << (k + 1);
+      unsigned ft = air_jnz_false(b, k);
+      if (ft < f->nb) {
+        if (preds) preds[ft] |= bit;
+        if (succs) succs[k] |= UINT64_C(1) << ft;
       }
     } else if (b->exit == AIR_SWITCH && b->target < f->nswitches) {
       const AirSwitch *sw = &f->switches[b->target];

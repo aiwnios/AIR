@@ -837,7 +837,7 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
             if (clean) {
               AirBlock orig_b = *b;
               int is_jnz = orig_b.exit == AIR_JNZ;
-              unsigned add_b = is_jnz ? 5u : 3u;
+              unsigned add_b = 3u;
               unsigned blen = orig_b.end - orig_b.start;
               unsigned pre_len = lo - orig_b.start;
               unsigned tail_len = orig_b.end - (hi + 1);
@@ -861,12 +861,11 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
                 new_vars[v_dst] = (AirVar){.type = AIR_U64, .uses = 2, .vec_bytes = 0};
                 new_vars[v_src] = (AirVar){.type = AIR_U64, .uses = 2, .vec_bytes = 0};
                 new_vars[v_c]   = (AirVar){.type = AIR_F32, .uses = 2, .vec_bytes = 0};
-                /* Layout:
-                 *   AIR_JMP: guard_bk, scal_bk, simd_bk
-                 *   AIR_JNZ: guard_bk, scal_bk, scal_fall(JMP bk+1), simd_bk, simd_fall(JMP bk+1) */
+                /* Layout: guard_bk, scal_bk, simd_bk (explicit 2-target AIR_JNZ
+                 * eliminates synthetic fallthrough trampolines). */
                 unsigned guard_bk = w->nb;
                 unsigned scal_bk = w->nb + 1;
-                unsigned simd_bk = is_jnz ? (w->nb + 3) : (w->nb + 2);
+                unsigned simd_bk = w->nb + 2;
                 unsigned g_start = w->nv;
                 for (unsigned m = 0; m < pre_len; m++) {
                   AirValue pv = saved_v[m];
@@ -974,13 +973,13 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
                   w->block[bk].exit = AIR_JMP;
                   w->block[bk].result = 0;
                   w->block[bk].target = guard_bk;
+                  air_block_clear_jnz_false(&w->block[bk]);
+                  unsigned orig_ft = is_jnz ? air_jnz_false(&orig_b, bk) : bk + 1;
                   w->block[guard_bk] = (AirBlock){.start = g_start, .end = g_end, .exit = AIR_JNZ, .result = okc, .target = simd_bk, .line = line};
                   w->block[scal_bk]  = (AirBlock){.start = sc_start, .end = sc_end, .exit = orig_b.exit, .result = sc_res, .target = orig_b.target, .line = orig_b.line};
-                  if (is_jnz)
-                    w->block[scal_bk + 1] = (AirBlock){.start = sc_end, .end = sc_end, .exit = AIR_JMP, .target = bk + 1, .line = orig_b.line};
+                  if (is_jnz) air_block_set_jnz_false(&w->block[scal_bk], orig_ft);
                   w->block[simd_bk]  = (AirBlock){.start = sm_start, .end = sm_end, .exit = orig_b.exit, .result = sm_res, .target = orig_b.target, .line = orig_b.line};
-                  if (is_jnz)
-                    w->block[simd_bk + 1] = (AirBlock){.start = sm_end, .end = sm_end, .exit = AIR_JMP, .target = bk + 1, .line = orig_b.line};
+                  if (is_jnz) air_block_set_jnz_false(&w->block[simd_bk], orig_ft);
                   w->nb += add_b;
                   if (w->vars != f->vars) free((void *)w->vars);
                   w->vars = new_vars;

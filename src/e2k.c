@@ -563,7 +563,7 @@ static int plan_frame(Emitter *e) {
   int logical = 0, reentry = 0;
   for (unsigned k = 0; k < f->nb; ++k) {
     const AirBlock *b = &f->block[k];
-    reentry |= ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && !b->target) ||
+    reentry |= air_block_targets_entry(b, k) ||
                 b->exit == AIR_SWITCH || b->exit == AIR_JMPI;
   }
   e->blk_prior_call = f->nb ? calloc(f->nb, 1) : NULL;
@@ -642,8 +642,12 @@ static int plan_frame(Emitter *e) {
         const AirBlock *b = &f->block[k];
         uint8_t out_call = e->blk_prior_call[k] | (e->blk_first_call[k] < b->end);
         unsigned succs[4], ns = 0;
-        if (b->exit == AIR_NEXT || b->exit == AIR_JNZ)
+        if (b->exit == AIR_NEXT) {
           if (k + 1 < f->nb) succs[ns++] = k + 1;
+        } else if (b->exit == AIR_JNZ) {
+          unsigned ft = air_jnz_false(b, k);
+          if (ft < f->nb) succs[ns++] = ft;
+        }
         if (b->exit == AIR_JMP || b->exit == AIR_JNZ)
           if (b->target < f->nb) succs[ns++] = b->target;
         for (unsigned s = 0; s < ns; ++s) {
@@ -787,6 +791,10 @@ static int plan_frame(Emitter *e) {
           if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
             for (unsigned j = b->target; j <= k; ++j) in_loop[j] = 1;
           }
+          if (b->exit == AIR_JNZ) {
+            unsigned ft = air_jnz_false(b, k);
+            if (ft <= k) for (unsigned j = ft; j <= k; ++j) in_loop[j] = 1;
+          }
         }
         for (unsigned k = 0; k < f->nb; ++k) {
           const AirBlock *b = &f->block[k];
@@ -865,6 +873,10 @@ static int plan_frame(Emitter *e) {
         if (b->exit == AIR_RET) ++n_rets;
         if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
           for (unsigned j = b->target; j <= k; ++j) in_loop[j] = 1;
+        }
+        if (b->exit == AIR_JNZ) {
+          unsigned ft = air_jnz_false(b, k);
+          if (ft <= k) for (unsigned j = ft; j <= k; ++j) in_loop[j] = 1;
         }
       }
       for (unsigned k = 0; k < f->nb; ++k) {
@@ -967,6 +979,10 @@ static int plan_frame(Emitter *e) {
           const AirBlock *b = &f->block[k];
           if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
             for (unsigned j = b->target; j <= k; ++j) in_loop[j] = 1;
+          }
+          if (b->exit == AIR_JNZ) {
+            unsigned ft = air_jnz_false(b, k);
+            if (ft <= k) for (unsigned j = ft; j <= k; ++j) in_loop[j] = 1;
           }
         }
         for (unsigned k = 0; k < f->nb; ++k) {
@@ -2311,15 +2327,23 @@ static int exit_block(Emitter *e, unsigned cur_block, const AirBlock *b,
     control(e, AIR_E2K_CT, 3, IMM(0), 0);
     return flush(e);
   case AIR_JMP: return end_branch(e, cur_block, b->target, AIR_E2K_ALWAYS);
-  case AIR_JNZ:
+  case AIR_JNZ: {
     if (!condition) {
       unsigned pr = pick_pred(e);
       alu(e, AIR_E2K_CMPEDB, pr, U(0), read_value(e, b->result, pick_tmp(e, X)));
       condition = P(pr, 1);
     }
-    if (!prepared) return end_branch(e, cur_block, b->target, condition);
-    control(e, AIR_E2K_CT, 2, IMM(0), condition);
-    return flush(e);
+    unsigned ft = air_jnz_false(b, cur_block);
+    if (!prepared) {
+      if (!end_branch(e, cur_block, b->target, condition)) return 0;
+    } else {
+      control(e, AIR_E2K_CT, 2, IMM(0), condition);
+      if (!flush(e)) return 0;
+    }
+    if (ft != cur_block + 1u)
+      return end_branch(e, cur_block, ft, AIR_E2K_ALWAYS);
+    return 1;
+  }
   case AIR_JMPI:
     control(e, AIR_E2K_PREP_MOVTD, 1, read_value(e, b->result, X), 0);
     control(e, AIR_E2K_CT, 1, IMM(0), 0);
@@ -2345,7 +2369,7 @@ static int exit_block(Emitter *e, unsigned cur_block, const AirBlock *b,
 static int self_loop(const Emitter *e, unsigned k) {
   const AirFunction *f = e->f;
   const AirBlock *b = f->block + k;
-  if (b->exit != AIR_JNZ || b->target != k) return 0;
+  if (b->exit != AIR_JNZ || b->target != k || air_jnz_false(b, k) != k + 1u) return 0;
   for (unsigned j = b->start; j < b->end; ++j) {
     if (!e->a.last[j]) continue;
     const AirValue *v = f->v + j;
@@ -2436,7 +2460,8 @@ static int ifconv_hyper_plan(const Emitter *e, const uint8_t *in_deg, unsigned k
     }
     if (in_deg[m] != preds) return 0;
     if (bm->exit == AIR_NEXT) continue;
-    if ((bm->exit == AIR_JMP || bm->exit == AIR_JNZ) &&
+    if (bm->exit == AIR_JMP && bm->target > m && bm->target <= join) continue;
+    if (bm->exit == AIR_JNZ && air_jnz_false(bm, m) == m + 1u &&
         bm->target > m && bm->target <= join) continue;
     return 0;
   }
@@ -2619,7 +2644,8 @@ static int match_hw_loop_2blk(const Emitter *e, const uint8_t *in_deg,
       f->e2k_blocks || !in_deg || k + 2 >= f->nb)
     return 0;
   const AirBlock *test = &f->block[k];
-  if (test->exit != AIR_JNZ || test->target == k || test->target == k + 1) return 0;
+  if (test->exit != AIR_JNZ || test->target == k || test->target == k + 1 ||
+      air_jnz_false(test, k) != k + 1u) return 0;
   if (test->end - test->start > 16) return 0;
 
   /* Find loop backedge block `tail` in [k+1 .. min(k+12, nb-1)]. */
@@ -2651,6 +2677,7 @@ static int match_hw_loop_2blk(const Emitter *e, const uint8_t *in_deg,
     if (bm->exit == AIR_NEXT) {
       if (in_deg[m + 1] != 0) return 0;
     } else if (bm->exit == AIR_JNZ && m + 2 <= tail && bm->target == m + 2 &&
+               air_jnz_false(bm, m) == m + 1u &&
                in_deg[m + 1] == 0 && (f->e2k_opt_flags & AIR_E2K_OPT_IFCONV) &&
                !air_pgo_branch_biased(f, m)) {
       const AirBlock *b1 = &f->block[m + 1];
@@ -2868,6 +2895,13 @@ static int generate(Emitter *e) {
         if ((bk->exit == AIR_JMP || bk->exit == AIR_JNZ) && bk->target < f->nb) {
           if (in_deg[bk->target] < 255) ++in_deg[bk->target];
           if (loop_hdr && bk->target <= k) loop_hdr[bk->target] = 1;
+        }
+        if (bk->exit == AIR_JNZ) {
+          unsigned ft = air_jnz_false(bk, k);
+          if (ft != k + 1u && ft < f->nb) {
+            if (in_deg[ft] < 255) ++in_deg[ft];
+            if (loop_hdr && ft <= k) loop_hdr[ft] = 1;
+          }
         }
         if (bk->exit == AIR_SWITCH) {
           const AirSwitch *sw = f->switches + bk->target;
@@ -3095,6 +3129,7 @@ static int generate(Emitter *e) {
      * eliminating ibranch (+6c) and letting both paths co-issue. */
     if (in_deg && (f->e2k_opt_flags & AIR_E2K_OPT_IFCONV) && !prepared &&
         b->exit == AIR_JNZ && k + 2 < f->nb &&
+        air_jnz_false(b, k) == k + 1u &&
         !air_pgo_branch_biased(f, k) &&
         b->target == k + 2 && in_deg[k + 1] == 0 && e->n + 48 < e->region_cap) {
       const AirBlock *b1 = &f->block[k + 1];
@@ -3144,6 +3179,7 @@ static int generate(Emitter *e) {
      * ifconv_hyper_plan before anything is emitted. */
     if (in_deg && (f->e2k_opt_flags & AIR_E2K_OPT_IFCONV) && !prepared &&
         b->exit == AIR_JNZ && k + 2 < f->nb && b->target > k + 2 &&
+        air_jnz_false(b, k) == k + 1u &&
         b->target < f->nb && in_deg[k + 1] == 0 &&
         !air_pgo_branch_biased(f, k) && e->n + 48 < e->region_cap) {
       uint32_t masks[HYPER_MAX_BLOCKS];
@@ -3277,8 +3313,10 @@ static int publish_blocks(Emitter *e) {
         mark_entry(e, (unsigned)f->v[i].aux, queue, &count);
     if (b->exit == AIR_JMP || b->exit == AIR_JNZ)
       mark_entry(e, b->target, queue, &count);
-    if (b->exit == AIR_NEXT || b->exit == AIR_JNZ)
+    if (b->exit == AIR_NEXT)
       mark_entry(e, k + 1, queue, &count);
+    else if (b->exit == AIR_JNZ)
+      mark_entry(e, air_jnz_false(b, k), queue, &count);
     if (b->exit == AIR_SWITCH) {
       const AirSwitch *sw = f->switches + b->target;
       mark_entry(e, sw->default_block, queue, &count);

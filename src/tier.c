@@ -123,7 +123,7 @@ static uint64_t tier_tel_backedges(const AirTierEntry *te) {
   uint64_t sum = 0;
   for (unsigned k = 0; k < te->f.nb; k++) {
     const AirBlock *b = &te->f.block[k];
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
+    if (air_block_has_backedge(b, k)) {
       uint32_t c = h->block_counts[k];
       sum = sum > UINT64_MAX - c ? UINT64_MAX : sum + c;
     }
@@ -191,7 +191,7 @@ static void tier_write_le32(uint8_t *dst, int32_t v) {
 static int tier_has_backedge(const AirFunction *f) {
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k)
+    if (air_block_has_backedge(b, k))
       return 1;
   }
   return 0;
@@ -1516,6 +1516,13 @@ static void *tier_promote_hot_impl(AirTierEntry *te, int tier, int from_t0,
         if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
           for (unsigned j = b->target; j <= k; j++)
             static_pgo_counts[j] = air_pgo_add_sat(static_pgo_counts[j], loop_boost);
+        }
+        if (b->exit == AIR_JNZ) {
+          unsigned ft = air_jnz_false(b, k);
+          if (ft <= k && ft != b->target) {
+            for (unsigned j = ft; j <= k; j++)
+              static_pgo_counts[j] = air_pgo_add_sat(static_pgo_counts[j], loop_boost);
+          }
         }
       }
       opt_f->block_counts = static_pgo_counts;

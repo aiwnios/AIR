@@ -128,7 +128,7 @@ static inline bool air_cfg_loop_walk_edge(const AirFunction *f, const uint64_t *
     const AirBlock *b = &f->block[cur];
     /* One physical arm must be identifiable; both arms to the same block
      * would make the taken/fallthrough fact ambiguous. */
-    if (b->exit == AIR_JNZ && b->target == cur + 1) return false;
+    if (b->exit == AIR_JNZ && b->target == air_jnz_false(b, cur)) return false;
     AirEdgeTest test;
     unsigned observed = 0;
     if (air_cfg_loop_test_fact(f, b, &test, &observed)) {
@@ -288,9 +288,11 @@ static inline bool air_cfg_commit_loop_test(AirFunction *f, AirAllocation *a,
       old->type != now.type || old->truth != now.truth)
     return false;
   AirBlock *b = &f->block[now.test.head];
-  b->exit = now.truth ? AIR_JMP : AIR_NEXT;
-  b->target = now.truth ? now.test.taken : 0;
+  unsigned dst = now.truth ? now.test.taken : air_jnz_false(b, now.test.head);
+  b->exit = (dst == now.test.head + 1) ? AIR_NEXT : AIR_JMP;
+  b->target = (b->exit == AIR_NEXT) ? 0 : dst;
   b->result = 0;
+  air_block_clear_jnz_false(b);
   air_liveness_block(f, a, b);
   return true;
 }

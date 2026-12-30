@@ -26,7 +26,7 @@ static inline bool air_cfg_read_named_taken(const AirFunction *f, unsigned src,
 
   const AirBlock *b=&f->block[src];
   if (b->exit!=AIR_JNZ || b->target>=f->nb || b->target==src ||
-      b->target==src+1 || b->result>=f->nv || b->result<b->start || b->result>=b->end)
+      b->target==air_jnz_false(b,src) || b->result>=f->nv || b->result<b->start || b->result>=b->end)
     return false;
   AirType ty=f->v[b->result].type;
   if (ty!=AIR_BOOL && !air_int_width(ty)) return false;

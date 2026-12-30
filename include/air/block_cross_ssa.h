@@ -1381,9 +1381,17 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       }
       bb->target = o->nswitches;
       o->switches[o->nswitches++] = sw;
-    } else if (bb->exit == AIR_JMP || bb->exit == AIR_JNZ) {
+    } else if (bb->exit == AIR_JMP) {
       unsigned e = end - 1;
       bb->target = split[e] ? split[e] : block[g->to[e]];
+    } else if (bb->exit == AIR_JNZ) {
+      unsigned e = end - 1;
+      unsigned new_ft = split[first] ? split[first] : block[g->to[first]];
+      bb->target = split[e] ? split[e] : block[g->to[e]];
+      if ((old->flags & AIR_BLOCK_EXPLICIT_FALSE) || new_ft != block[b] + 1)
+        air_block_set_jnz_false(bb, new_ft);
+      else
+        air_block_clear_jnz_false(bb);
     }
     if (bb->exit == AIR_JNZ && split[first]) {
       AirBlock *edge = o->block + split[first];

@@ -549,8 +549,7 @@ static void x64_plan_scalar_arg_homes(const AirFunction *f, const AirAllocation 
   unsigned direct_end = f->block[0].end;
   for (unsigned k = 0; k < f->nb && direct_end; k++) {
     const AirBlock *b = &f->block[k];
-    if (b->exit == AIR_JMPI ||
-        ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && !b->target))
+    if (b->exit == AIR_JMPI || air_block_targets_entry(b, k))
       direct_end = 0;
     if (b->exit == AIR_SWITCH) {
       const AirSwitch *sw = &f->switches[b->target];
@@ -744,7 +743,7 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
     unsigned returns = 0;
     for (unsigned k = 0; k < f->nb; k++) {
       const AirBlock *b = &f->block[k];
-      loop |= (b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k;
+      loop |= air_block_has_backedge(b, k);
       returns += b->exit == AIR_RET;
     }
     if (!sysv_leaf && loop && !small) return 0;
@@ -765,8 +764,7 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
       eff_frame_size || f->extra_frame || f->neg_span) return 0;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    if (b->exit == AIR_JMPI ||
-        ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && !b->target))
+    if (b->exit == AIR_JMPI || air_block_targets_entry(b, k))
       return 0; /* Incoming registers must not be reread on an entry backedge. */
     if (b->exit == AIR_SWITCH) {
       const AirSwitch *sw = &f->switches[b->target];
@@ -897,6 +895,13 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
       if ((bb->exit == AIR_JMP || bb->exit == AIR_JNZ) && bb->target <= kb) {
         for (unsigned m = bb->target; m <= kb && m < 48; m++)
           if (bdepth[m] < 3) bdepth[m]++;
+      }
+      if (bb->exit == AIR_JNZ) {
+        unsigned ft = air_jnz_false(bb, kb);
+        if (ft <= kb && ft != bb->target) {
+          for (unsigned m = ft; m <= kb && m < 48; m++)
+            if (bdepth[m] < 3) bdepth[m]++;
+        }
       }
     }
     for (unsigned kb = 0; kb < f->nb && kb < 48; kb++) {
@@ -4976,7 +4981,8 @@ static int x64_plan_shrink_wrap(const AirFunction *f, const AirAllocation *a,
     } else if (b->exit == AIR_JMP) {
       if (b->target < f->nb) preds[b->target]++;
     } else if (b->exit == AIR_JNZ) {
-      if (k + 1u < f->nb) preds[k + 1u]++;
+      unsigned ft = air_jnz_false(b, k);
+      if (ft < f->nb) preds[ft]++;
       if (b->target < f->nb) preds[b->target]++;
     } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
       const AirSwitch *sw = &f->switches[b->target];
@@ -5021,7 +5027,7 @@ static int x64_plan_shrink_wrap(const AirFunction *f, const AirAllocation *a,
       break;
     }
     if (b->exit == AIR_JNZ) {
-      unsigned s0 = cur + 1u, s1 = b->target;
+      unsigned s0 = air_jnz_false(b, cur), s1 = b->target;
       if (s0 >= f->nb || s1 >= f->nb || s0 == s1 || prefix_out[s0] || prefix_out[s1])
         return 0;
       pref_preds[s0]++;
@@ -5663,7 +5669,8 @@ static unsigned *x64_source_block_order(const AirFunction *f) {
       changed|=n!=k;order[n++]=k;seen[k]=1;
       const AirBlock *b=&f->block[k];
       if(b->exit==AIR_JNZ&&air_source_taken_hint(f,k)>501&&!seen[b->target])k=b->target;
-      else if(b->exit==AIR_NEXT||b->exit==AIR_JNZ)k++;
+      else if(b->exit==AIR_JNZ)k=air_jnz_false(b,k);
+      else if(b->exit==AIR_NEXT)k++;
       else break;
     }
   }
@@ -6669,7 +6676,7 @@ static void x64_emit_entry_fast_guard(X64Stream *s, const AirFunction *f, const 
   /* Ensure block[0] is never a jump target. */
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *bk = &f->block[k];
-    if ((bk->exit == AIR_JMP || bk->exit == AIR_JNZ) && bk->target == 0) return;
+    if (air_block_targets_entry(bk, k)) return;
     if (bk->exit == AIR_SWITCH && f->switches && bk->target < f->nswitches) {
       const AirSwitch *sw = &f->switches[bk->target];
       if (sw->default_block == 0) return;
@@ -6694,10 +6701,12 @@ static void x64_emit_entry_fast_guard(X64Stream *s, const AirFunction *f, const 
   int is_imm = 0, arg_sext = 0, ret_on_true = 0;
   uint64_t ret_imm = 0;
   unsigned ret_arg_p = 0, ret_arg_w = 8;
+  unsigned b0_ft = air_jnz_false(b0, 0);
+  if (b0_ft >= f->nb || b0->target == b0_ft) return;
   if (x64_entry_fast_ret_target(f, L, b0->target, &is_imm, &ret_imm,
                                 &ret_arg_p, &ret_arg_w, &arg_sext)) {
     ret_on_true = 1;
-  } else if (x64_entry_fast_ret_target(f, L, 1, &is_imm, &ret_imm,
+  } else if (x64_entry_fast_ret_target(f, L, b0_ft, &is_imm, &ret_imm,
                                        &ret_arg_p, &ret_arg_w, &arg_sext)) {
     ret_on_true = 0;
   } else {
@@ -6865,15 +6874,18 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         icache_bias_block = k;
       }
   }
-  X64PgoFixup *pgo_fix = NULL;
+  X64PgoFixup fix_stack[256];
+  X64PgoFixup *pgo_fix = f->nb <= 128u
+      ? fix_stack
+      : (X64PgoFixup *)malloc((size_t)f->nb * 2u * sizeof *pgo_fix);
   unsigned pgo_nfix = 0;
-  if (pgo_order) {
-    pgo_fix = (X64PgoFixup *)malloc((size_t)f->nb * 2u * sizeof *pgo_fix);
-    if (!pgo_fix) {
+  if (!pgo_fix) {
+    if (pgo_order) {
       if (!icache_on) free(pgo_order);
       else air_x64_icache_plan_dispose(&icache);
       pgo_order = NULL;
     }
+    return 0;
   }
 
 
@@ -6991,7 +7003,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         if (bb->exit == AIR_NEXT && bk + 1 < f->nb) succs[ns++] = bk + 1;
         else if (bb->exit == AIR_JMP && bb->target < f->nb) succs[ns++] = bb->target;
         else if (bb->exit == AIR_JNZ) {
-          if (bk + 1 < f->nb) succs[ns++] = bk + 1;
+          unsigned ft = air_jnz_false(bb, bk);
+          if (ft < f->nb) succs[ns++] = ft;
           if (bb->target < f->nb) succs[ns++] = bb->target;
         } else if (bb->exit == AIR_SWITCH && f->switches && bb->target < f->nswitches) {
           const AirSwitch *sw = &f->switches[bb->target];
@@ -7015,6 +7028,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   /* First ordinary return emits the epilogue; later ones jump to it. */
   unsigned shared_epilogue = UINT32_MAX, shared_epilogue_bytes = 0, shared_jumps=0;
   unsigned icache_pad_spent = 0;
+  int prev_fell_through = 1;
   for (unsigned pos = 0; pos < f->nb; pos++) {
     unsigned k = pgo_order ? pgo_order[pos] : pos;
     unsigned next_k = pgo_order ? (pos + 1 < f->nb ? pgo_order[pos + 1] : UINT32_MAX)
@@ -7025,8 +7039,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     if (icache_on && pos && icache.align_log2 && icache.align_log2[k]) {
       unsigned prev = pgo_order ? pgo_order[pos-1] : pos-1;
       unsigned size = icache.loop_bytes ? icache.loop_bytes[k] : 0;
-      int cold=icache.cold_entry_pred && icache.cold_entry_pred[k]==prev && !icache_bias;
-      unsigned pad = air_x64_icache_header_pad_policy(f,prev,k,s->len,icache.align_log2[k],
+      int cold=prev_fell_through && icache.cold_entry_pred && icache.cold_entry_pred[k]==prev && !icache_bias;
+      unsigned pad = air_x64_icache_header_pad_policy(f,prev_fell_through?prev:UINT32_MAX,k,s->len,icache.align_log2[k],
                                                      size,icache_pad_spent,cold);
       if (cold && pad && icache_sel_trace)
         fprintf(stderr,"ICACHE_COLD16 block=%u pred=%u off=%u pad=%u loop_bytes=%u\n",
@@ -10371,6 +10385,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
      * boundary, so all physical branch/switch fixups see their bytes. */
     if (!x64_edge_emit(s, L, k)) return 0;
     off->end[k] = s->len;
+    prev_fell_through = 0;
     if (b->exit == AIR_RET) {
       if (!tail_returned) {
         if (fn_has_ymm && (ymm_dirty || fn_has_v256_var || s->use_vex_sse)) {
@@ -10468,28 +10483,39 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (pgo_nfix < f->nb * 2u)
             pgo_fix[pgo_nfix++] = (X64PgoFixup){site, jt};
           if (f->x64_opt_stats&&!source_order) f->x64_opt_stats->pgo_extra_jmps++;
+          prev_fell_through = 0;
+        } else {
+          prev_fell_through = 1;
         }
       } else if (b->target != k + 1) {
-        (void)x64_jmp_rel32(s);
+        unsigned site = x64_jmp_rel32(s);
+        if (pgo_nfix < f->nb * 2u)
+          pgo_fix[pgo_nfix++] = (X64PgoFixup){site, b->target};
+        prev_fell_through = 0;
+      } else {
+        prev_fell_through = 1;
       }
     } else if (b->exit == AIR_JNZ) {
       /* At -O3 (heavy_opt), always invert when the taken target is physically
        * next to eliminate `jcc +5; jmp` sequences and thread empty forwarder JMPs.
        * At -O2, retain the weight-ordered inversion expected by icache tests. */
       int can_thread = pgo_order && f->heavy_opt && !f->nasms && !L->phi_moves && !(L->holes && L->holes->residency) && !f->x64_debug;
+      unsigned orig_ft = air_jnz_false(b, k);
       unsigned true_t = x64_follow_empty_jmp(f, L, can_thread, b->target);
-      unsigned false_t = (k + 1 < f->nb)
-                             ? x64_follow_empty_jmp(f, L, can_thread, k + 1)
-                             : k + 1;
+      unsigned false_t = (orig_ft < f->nb)
+                             ? x64_follow_empty_jmp(f, L, can_thread, orig_ft)
+                             : orig_ft;
       unsigned next_t = x64_follow_empty_jmp(f, L, can_thread, next_k);
-      int invert = pgo_order && k + 1 < f->nb && true_t != false_t &&
-                   (f->heavy_opt
-                        ? (next_k == true_t || next_t == true_t)
-                        : (next_k == b->target &&
-                           (icache_on && icache.weight
-                                ? icache.weight[b->target] > icache.weight[k + 1]
-                                : f->block_counts ? f->block_counts[b->target] > f->block_counts[k + 1]
-                                                  : air_source_taken_hint(f, k) > 501)));
+      int invert = true_t != false_t && (
+          pgo_order
+              ? (f->heavy_opt
+                     ? (next_k == true_t || next_t == true_t)
+                     : (next_k == b->target &&
+                        (icache_on && icache.weight
+                             ? icache.weight[b->target] > icache.weight[orig_ft]
+                             : f->block_counts ? f->block_counts[b->target] > f->block_counts[orig_ft]
+                                               : air_source_taken_hint(f, k) > 501)))
+              : (next_k == true_t && next_k != false_t));
       unsigned site;
       if (a->spill[b->result] == AIR_MASKED_BRANCH_FUSED) {
         x64_emit_masked_branch(s, f, a, L, b);
@@ -10526,24 +10552,28 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         }
         site = x64_jcc_rel32(s, invert ? 0x4u /* je */ : 0x5u /* jne */);
       }
-      if (pgo_order) {
-        if (pgo_nfix < f->nb * 2u)
-          pgo_fix[pgo_nfix++] = (X64PgoFixup){site, invert ? false_t : true_t};
-        if (invert) {
-          if(f->x64_opt_stats){
-            if(source_order)f->x64_opt_stats->source_inverted++;
-            else f->x64_opt_stats->pgo_branch_inverted++;
-          }
-        } else if (next_k != false_t && next_t != false_t) {
-          /* Keep the not-taken edge correct when the fallthrough block was
-           * moved out of line. */
-          unsigned js = x64_jmp_rel32(s);
-          if (pgo_nfix < f->nb * 2u)
-            pgo_fix[pgo_nfix++] = (X64PgoFixup){js, false_t};
-          if (f->x64_opt_stats&&!source_order) f->x64_opt_stats->pgo_extra_jmps++;
+      if (pgo_nfix < f->nb * 2u)
+        pgo_fix[pgo_nfix++] = (X64PgoFixup){site, invert ? false_t : true_t};
+      if (invert) {
+        if (pgo_order && f->x64_opt_stats) {
+          if (source_order) f->x64_opt_stats->source_inverted++;
+          else f->x64_opt_stats->pgo_branch_inverted++;
         }
+        prev_fell_through = 1;
+      } else if (next_k != false_t && (!pgo_order || next_t != false_t)) {
+        /* Keep the not-taken edge correct when the false target is not the
+         * physically next block. */
+        unsigned js = x64_jmp_rel32(s);
+        if (pgo_nfix < f->nb * 2u)
+          pgo_fix[pgo_nfix++] = (X64PgoFixup){js, false_t};
+        if (pgo_order && f->x64_opt_stats && !source_order)
+          f->x64_opt_stats->pgo_extra_jmps++;
+        prev_fell_through = 0;
+      } else {
+        prev_fell_through = 1;
       }
     } else if (b->exit == AIR_NEXT) {
+      prev_fell_through = 1;
       if (pgo_order) {
         int can_thread = f->heavy_opt && !f->nasms && !L->phi_moves && !(L->holes && L->holes->residency) && !f->x64_debug;
         unsigned nt = (k + 1 < f->nb)
@@ -10555,6 +10585,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (pgo_nfix < f->nb * 2u)
             pgo_fix[pgo_nfix++] = (X64PgoFixup){site, nt};
           if (f->x64_opt_stats&&!source_order) f->x64_opt_stats->pgo_extra_jmps++;
+          prev_fell_through = 0;
         }
       }
     } else if (b->exit == AIR_SWITCH) {
@@ -10564,39 +10595,36 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       unsigned sw_next=icache.switch_end?UINT32_MAX:k+1;
       if (!x64_emit_switch(s, f, b, a, L, sw_next, NULL)) return 0;
       if(icache.switch_end)icache.switch_end[k]=s->len;
+      prev_fell_through = 0;
     } else if (b->exit == AIR_JMPI) {
       unsigned tgt = x64_read_gpr(s, f, a, L, b->result, L->tmp0);
       x64_jmp_reg(s, tgt);
+      prev_fell_through = 0;
     } else if (b->exit == AIR_TRAP) {
       x64_ud2(s);
+      prev_fell_through = 0;
+    } else {
+      prev_fell_through = 0;
     }
   }
 
   /* ---- Fixups ---- */
   const X64RaBinding *placed=L->holes?L->holes->residency:NULL;
   int relax=placed&&!keep_value_offsets&&!icache_on&&!shared_jumps;
-  if (pgo_order) {
-    for (unsigned i = 0; i < pgo_nfix; i++)
-      if (!x64_fixup(s, pgo_fix[i].site, off->block[pgo_fix[i].target])) {
-        free(pgo_fix);
-        if (!icache_on) free(pgo_order);
-        return 0;
-      }
-    int final_ok=!relax||f->nswitches||x64ra_finalize_branches(f,off,s,&fp_pool,pgo_fix,pgo_nfix,placed->trace);
-    free(pgo_fix);
-    if (!icache_on) free(pgo_order);
-    if(!final_ok)return 0;
+  for (unsigned i = 0; i < pgo_nfix; i++)
+    if (!x64_fixup(s, pgo_fix[i].site, off->block[pgo_fix[i].target])) {
+      if (pgo_fix != fix_stack) free(pgo_fix);
+      if (pgo_order && !icache_on) free(pgo_order);
+      return 0;
+    }
+  {
+    int final_ok = !relax || (pgo_order && f->nswitches) ||
+                   x64ra_finalize_branches(f, off, s, &fp_pool, pgo_fix, pgo_nfix, placed->trace);
+    if (pgo_fix != fix_stack) free(pgo_fix);
+    if (pgo_order && !icache_on) free(pgo_order);
+    if (!final_ok) return 0;
     pgo_fix = NULL;
     pgo_order = NULL;
-  } else {
-    for (unsigned k = 0; k < f->nb; k++) {
-      const AirBlock *b=&f->block[k];
-      if (b->exit==AIR_JNZ || (b->exit==AIR_JMP && b->target!=k+1)) {
-        unsigned end=k+1<f->nb?off->block[k+1]:s->len;
-        if (end<4 || !x64_fixup(s,end-4,off->block[b->target])) return 0;
-      }
-    }
-    if(relax&&!x64ra_finalize_branches(f,off,s,&fp_pool,NULL,0,placed->trace))return 0;
   }
   /* Only switch terminators are re-emitted after all target offsets are known.
    * Position-independent table entries need no host/linker relocations. */

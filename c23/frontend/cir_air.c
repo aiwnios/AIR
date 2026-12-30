@@ -1914,9 +1914,9 @@ static void prepare(Fn *s) {
     /* Above the x64 small-switch tree limit, keeping a cursor in a
        callee-saved register can avoid a reload at each dispatch. */
     if(term->op==CIR_SWITCH&&term->dispatch->count>16)large_switch=true;
-    /* When neither CIR successor is the next physical block, AIR JNZ
-       requires a private jump block for its false edge. */
-    if(term->op==CIR_BRANCH&&term->no!=j+2&&!invert_for_fallthrough(s,term,j+2))f->nb++;
+    /* AIRBC v1.2 requires adjacent JNZ fallthrough; all other targets emit
+       explicit 2-target AIR_JNZ directly without a synthetic jump block. */
+    if(s->target==CIR_TARGET_AIRBC&&term->op==CIR_BRANCH&&term->no!=j+2&&!invert_for_fallthrough(s,term,j+2))f->nb++;
     for(size_t k=0;k<b->len;k++){const CirInst *i=&b->inst[k];
       if(awide(i->type))s->has_wide_int=true;
       if(!s->has_result_home_candidate&&i->op==CIR_CALL&&
@@ -2621,21 +2621,29 @@ static void translate(Fn *s) {
     }
     case CIR_BRANCH:{
       bool invert=invert_for_fallthrough(s,term,j+1);
+      bool need_trampoline=(s->target==CIR_TARGET_AIRBC)&&!invert&&term_no!=j+1;
       CirId join=lower_fp_choice(s,b);
       if(join){
         out->exit=AIR_JMP;out->target=s->blockmap[join];
-        if(!invert&&term_no!=j+1)
+        if(need_trampoline)
           f->block[bi+1]=(AirBlock){.start=f->nv,.end=f->nv,.exit=AIR_JMP,
             .target=s->blockmap[term_no],.line=(int)s->at.line};
         break;
       }
-      out->exit=term_exit;out->target=s->blockmap[invert?term_no:term_yes];
       unsigned cond=get(s,term_value);CirType t=s->values[term_value].type;
       cond=awide(t)?wtruth(s,cond):fp(t)?truth(s,cond,t):cond;
       /* Negate the evaluated truth, not a floating comparison: ordered
          comparisons and their complements differ for NaN. AIR folds an
          integer comparison followed by ZERO directly to inverse flags. */
-      out->result=branch_truth(s,cond,invert);
+      unsigned cond_val=branch_truth(s,cond,invert);
+      unsigned true_blk=s->blockmap[invert?term_no:term_yes];
+      unsigned false_blk=s->blockmap[invert?term_yes:term_no];
+      if(term_exit==AIR_JNZ&&!need_trampoline&&false_blk!=bi+1u){
+        air_block_set_jnz(out,cond_val,true_blk,false_blk);
+      }else{
+        out->exit=term_exit;out->target=true_blk;out->result=cond_val;
+        air_block_clear_jnz_false(out);
+      }
       unsigned source=term->source_truth;
       if(!source&&s->cold_blocks){
         bool y=s->cold_blocks[term_yes]==2,n=s->cold_blocks[term_no]==2;
@@ -2652,7 +2660,7 @@ static void translate(Fn *s) {
         }
         s->source_edges[bi]=(AirSourceEdge){out->target,out->line,invert?1002-source:source};
       }
-      if(!invert&&term_no!=j+1)
+      if(need_trampoline)
         f->block[bi+1]=(AirBlock){.start=f->nv,.end=f->nv,.exit=AIR_JMP,
           .target=s->blockmap[term_no],.line=(int)s->at.line};
       break;

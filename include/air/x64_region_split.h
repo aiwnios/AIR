@@ -95,7 +95,7 @@ static inline int x64_var_region_split_eligible(const AirFunction *f) {
    * longest_match) so hot loops can borrow volatile regs used in cold blocks. */
   for (unsigned b = 0; b < f->nb; ++b) {
     const AirBlock *bb = &f->block[b];
-    if ((bb->exit == AIR_JMP || bb->exit == AIR_JNZ) && bb->target <= b)
+    if (air_block_has_backedge(bb, b))
       return 1;
   }
   return 0;
@@ -595,9 +595,17 @@ static int x64_var_region_split_try(AirFunction *f, const AirAllocation *ba_in,
       }
       bb->target = trial.nswitches;
       trial.switches[trial.nswitches++] = sw;
-    } else if (bb->exit == AIR_JMP || bb->exit == AIR_JNZ) {
+    } else if (bb->exit == AIR_JMP) {
       unsigned e = end - 1u;
       bb->target = split_blk[e] ? split_blk[e] : block_map[g.to[e]];
+    } else if (bb->exit == AIR_JNZ) {
+      unsigned e = end - 1u;
+      unsigned new_ft = split_blk[first] ? split_blk[first] : block_map[g.to[first]];
+      bb->target = split_blk[e] ? split_blk[e] : block_map[g.to[e]];
+      if ((old->flags & AIR_BLOCK_EXPLICIT_FALSE) || new_ft != block_map[b] + 1u)
+        air_block_set_jnz_false(bb, new_ft);
+      else
+        air_block_clear_jnz_false(bb);
     }
     if (bb->exit == AIR_JNZ && split_blk[first]) {
       AirBlock *edge = trial.block + split_blk[first];

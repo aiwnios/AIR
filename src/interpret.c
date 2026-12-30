@@ -254,7 +254,7 @@ static AirInterpretStatus air_interpret_memory_impl(const AirFunction *f,
     switch (b->exit) {
     case AIR_RET: *result = scratch[b->result - b->start]; goto done;
     case AIR_TRAP: status = AIR_INTERPRET_TRAP; goto done;
-    case AIR_JNZ: k = scratch[b->result - b->start] ? b->target : k + 1; break;
+    case AIR_JNZ: k = scratch[b->result - b->start] ? b->target : air_jnz_false(b, k); break;
     case AIR_JMP: k = b->target; break;
     case AIR_NEXT: ++k; break;
     default: status = AIR_INTERPRET_UNSUPPORTED; goto done;

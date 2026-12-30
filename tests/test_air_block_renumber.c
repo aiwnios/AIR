@@ -144,11 +144,16 @@ static void trampoline_preserves_fallthrough(void) {
   assert(before[0] == 10 && before[1] == 115);
   assert(air_renumber_blocks_postorder(&f) == 1);
   assert(air_valid(&f));
-  assert(f.nb == 4); /* one inserted AIR_JMP trampoline */
-  assert(f.block[0].exit == AIR_JNZ && f.block[0].target == 2);
-  assert(f.block[1].exit == AIR_JMP && f.block[1].target == 3);
-  for (unsigned i = 0; i < 2; i++)
-    assert(interpret(&f, i ? 5 : 0) == before[i ? 1 : 0]);
+  assert(f.nb == 3); /* explicit 2-target AIR_JNZ: no trampoline needed */
+  assert(f.block[0].exit == AIR_JNZ && f.block[0].target == 1);
+  assert(air_jnz_false(&f.block[0], 0) == 2);
+  for (unsigned i = 0; i < 2; i++) {
+    uint64_t arg = i ? 5 : 0;
+    assert(interpret(&f, arg) == before[i ? 1 : 0]);
+#if defined(__linux__) && defined(__x86_64__)
+    assert(jit(&f, arg) == before[i ? 1 : 0]);
+#endif
+  }
 }
 
 static void laddr_follows_block(void) {
@@ -157,8 +162,8 @@ static void laddr_follows_block(void) {
   assert(air_valid(&f));
   assert(air_renumber_blocks_postorder(&f) == 1);
   assert(air_valid(&f));
-  /* RPO [0,2,1] plus trampoline: old block 1 is now block 3. */
-  assert(f.v[8].op == AIR_LADDR && f.v[8].aux == 3);
+  /* RPO [0,2,1] with zero trampolines: old block 1 is now block 2. */
+  assert(f.v[8].op == AIR_LADDR && f.v[8].aux == 2);
 }
 
 static void switch_cases_follow_blocks(void) {

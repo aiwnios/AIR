@@ -128,24 +128,35 @@ static int jam_plan(const AirFunction *f, AirJamPlan *plan) {
   }
   for (unsigned h = 1; h < f->nb; h++) {
     if (b[h].exit != AIR_JNZ) continue;
+    unsigned h_exit = air_jnz_false(&b[h], h);
     unsigned init = b[h].target;
     if (b[init].exit != AIR_JMP) continue;
     unsigned j = b[init].target;
-    if (b[j].exit != AIR_JNZ || b[j+1].exit != AIR_JMP ||
-        b[j+1].start != b[j+1].end) continue;
-    unsigned body = b[j].target, outer_latch = b[j+1].target;
+    if (b[j].exit != AIR_JNZ) continue;
+    unsigned j_ft = air_jnz_false(&b[j], j);
+    unsigned body = b[j].target, outer_latch;
+    uint64_t nest_extra = 0;
+    if (b[j_ft].exit == AIR_JMP && b[j_ft].start == b[j_ft].end &&
+        pred[j_ft] == air_cfg_bit(j)) {
+      outer_latch = b[j_ft].target;
+      nest_extra = air_cfg_bit(j_ft);
+      if (pred[outer_latch] != air_cfg_bit(j_ft)) continue;
+    } else {
+      outer_latch = j_ft;
+      if (pred[outer_latch] != air_cfg_bit(j)) continue;
+    }
     if (b[body].exit != AIR_JMP || b[outer_latch].exit != AIR_JMP ||
         b[outer_latch].target != h) continue;
     unsigned latch = b[body].target;
     if (b[latch].exit != AIR_JMP || b[latch].target != j) continue;
     uint64_t nest = air_cfg_bit(h) | air_cfg_bit(init) | air_cfg_bit(j) |
-        air_cfg_bit(body) | air_cfg_bit(latch) | air_cfg_bit(j+1) | air_cfg_bit(outer_latch);
+        air_cfg_bit(body) | air_cfg_bit(latch) | nest_extra | air_cfg_bit(outer_latch);
     uint64_t outside = pred[h] & ~nest;
-    if (__builtin_popcountll(nest) != 7 || (nest & (1 | air_cfg_bit(h+1))) ||
+    unsigned want_cnt = nest_extra ? 7u : 6u;
+    if ((unsigned)__builtin_popcountll(nest) != want_cnt || (nest & (1 | air_cfg_bit(h_exit))) ||
         __builtin_popcountll(outside) != 1 || pred[init] != air_cfg_bit(h) ||
         pred[j] != (air_cfg_bit(init) | air_cfg_bit(latch)) ||
-        pred[body] != air_cfg_bit(j) || pred[latch] != air_cfg_bit(body) ||
-        pred[j+1] != air_cfg_bit(j) || pred[outer_latch] != air_cfg_bit(j+1)) continue;
+        pred[body] != air_cfg_bit(j) || pred[latch] != air_cfg_bit(body)) continue;
     unsigned pre = air_cfg_take(&outside);
     if (b[pre].exit != AIR_JMP || b[pre].target != h) continue;
     AirUnrollPlan inner = {.header=j, .preheader=init, .latch=latch};

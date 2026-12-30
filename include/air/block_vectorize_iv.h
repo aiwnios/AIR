@@ -106,11 +106,13 @@ static int air_vp_iv_expr(AirVpIv *c, unsigned id, AirVpOpnd *out, unsigned dept
 static int air_vp_match_iv(const AirFunction *f, const AirVpCfg *cfg, unsigned head,
                            AirVpPlan *p) {
   const AirBlock *h=f->block+head;
-  if (h->exit!=AIR_JNZ || head+1>=f->nb || h->target>=f->nb ||
+  if (h->exit!=AIR_JNZ) return 0;
+  unsigned h_ft = air_jnz_false(h, head);
+  if (h_ft>=f->nb || h->target>=f->nb ||
       h->result<h->start || h->result>=h->end || !air_vp_iv_ops(f,h,1)) return 0;
   int inv=0;
   unsigned index=air_vp_iv_test(f,h->result,&inv);
-  unsigned body=inv?head+1:h->target;
+  unsigned body=inv?h_ft:h->target;
   if (index==UINT_MAX || body==head || h->target==head+1 || !body) return 0;
   const AirBlock *b=f->block+body;
   if (b->exit!=AIR_JMP || b->target!=head ||

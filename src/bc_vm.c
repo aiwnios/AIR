@@ -3493,12 +3493,13 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
     case AIR_TRAP:
       status = AIR_INTERPRET_TRAP;
       goto cleanup;
-    case AIR_JNZ:
-      if (b->target >= f->nb) { status = AIR_INTERPRET_INVALID; goto cleanup; }
-      fr->block_idx = scratch[b->result - bstart] ? b->target : fr->block_idx + 1u;
-      if (fr->block_idx >= f->nb) { status = AIR_INTERPRET_INVALID; goto cleanup; }
+    case AIR_JNZ: {
+      unsigned ft = air_jnz_false(b, fr->block_idx);
+      if (b->target >= f->nb || ft >= f->nb) { status = AIR_INTERPRET_INVALID; goto cleanup; }
+      fr->block_idx = scratch[b->result - bstart] ? b->target : ft;
       fr->next_val = f->block[fr->block_idx].start;
       break;
+    }
     case AIR_JMP:
       if (b->target >= f->nb) { status = AIR_INTERPRET_INVALID; goto cleanup; }
       fr->block_idx = b->target;

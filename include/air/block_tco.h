@@ -445,6 +445,8 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
         nb_out.result = b->result - old_start + new_start;
       if (nb_out.exit == AIR_JMP || nb_out.exit == AIR_JNZ)
         nb_out.target = b->target + 1;
+      if (nb_out.exit == AIR_JNZ && (b->flags & AIR_BLOCK_EXPLICIT_FALSE))
+        air_block_set_jnz_false(&nb_out, b->target_false + 1);
       new_block[k + 1] = nb_out;
     }
   }

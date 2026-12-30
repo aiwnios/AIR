@@ -65,7 +65,8 @@ static inline int air_cfg_prove_repeated_test(const AirFunction *f, unsigned joi
     return 0;
   const AirBlock *b=&f->block[join];
   AirEdgeTest query;
-  if (b->exit!=AIR_JNZ || join+1>=f->nb || b->target==join+1 ||
+  unsigned j_ft = b->exit == AIR_JNZ ? air_jnz_false(b, join) : f->nb;
+  if (b->exit!=AIR_JNZ || j_ft>=f->nb || b->target==j_ft ||
       !air_edge_test(f,b,&query) || !query.mask)
     return 0;
   const AirValue *q=&f->v[query.id];
@@ -94,9 +95,10 @@ static inline int air_cfg_prove_repeated_test(const AirFunction *f, unsigned joi
       p.bridge_prev[dst]=(uint8_t)(src+1);
       from=&f->block[src];
     }
-    if (from->exit!=AIR_JNZ || from->target==src+1) return 0;
+    unsigned src_ft = from->exit == AIR_JNZ ? air_jnz_false(from, src) : UINT_MAX;
+    if (from->exit!=AIR_JNZ || from->target==src_ft) return 0;
     int taken=from->target==dst;
-    if (!taken && src+1!=dst) return 0;
+    if (!taken && src_ft!=dst) return 0;
     AirEdgeTest fact;
     if (!air_edge_test(f,from,&fact) || !fact.mask) return 0;
     const AirValue *v=&f->v[fact.id];
@@ -132,9 +134,11 @@ static inline int air_cfg_commit_repeated_test(AirFunction *f, AirAllocation *a,
     return 0;
 
   AirBlock *b=&f->block[now.join];
-  b->exit=now.truth?AIR_JMP:AIR_NEXT;
-  b->target=now.truth?now.old_target:0;
+  unsigned dst = now.truth ? now.old_target : air_jnz_false(b, now.join);
+  b->exit = (dst == now.join + 1) ? AIR_NEXT : AIR_JMP;
+  b->target = (b->exit == AIR_NEXT) ? 0 : dst;
   b->result=0;
+  air_block_clear_jnz_false(b);
   air_liveness_block(f,a,b);
   return 1;
 }

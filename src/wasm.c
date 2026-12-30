@@ -1639,7 +1639,7 @@ static void wasm_emit_switch(Wasm *w, const AirFunction *f, const WasmRegion *re
 
 static int backedge(const AirFunction *f,unsigned k) {
   const AirBlock *b=&f->block[k];
-  if (b->exit==AIR_JMP || b->exit==AIR_JNZ) return b->target<=k;
+  if (air_block_has_backedge(b, k)) return 1;
   if (b->exit!=AIR_SWITCH) return 0;
   const AirSwitch *sw=&f->switches[b->target];
   if (sw->default_block<=k) return 1;
@@ -1663,8 +1663,12 @@ static WasmRegion *structured_loops(const AirFunction *f) {
   p[root].end=root;
   for (unsigned k=0;k<root;k++) {
     const AirBlock *b=&f->block[k];
-    if ((b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target<=k) {
-      if (k+1>p[b->target].end) p[b->target].end=k+1;
+    if (b->exit==AIR_JMP || b->exit==AIR_JNZ) {
+      if (b->target<=k && k+1>p[b->target].end) p[b->target].end=k+1;
+      if (b->exit==AIR_JNZ) {
+        unsigned ft=air_jnz_false(b,k);
+        if (ft<=k && k+1>p[ft].end) p[ft].end=k+1;
+      }
     } else if (b->exit==AIR_SWITCH) {
       const AirSwitch *sw=&f->switches[b->target];
       unsigned dft=air_switch_case_body(f,sw->default_block);
@@ -1692,9 +1696,18 @@ static WasmRegion *structured_loops(const AirFunction *f) {
   unsigned open=p[root].labels;
   for (unsigned k=0;k<root;k++) {
     const AirBlock *b=&f->block[k];
-    if ((b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target>k) {
-      unsigned landing=p[b->target].parent;
-      if (landing!=root && k<landing) goto fallback; /* side entry */
+    if (b->exit==AIR_JMP || b->exit==AIR_JNZ) {
+      if (b->target>k) {
+        unsigned landing=p[b->target].parent;
+        if (landing!=root && k<landing) goto fallback; /* side entry */
+      }
+      if (b->exit==AIR_JNZ) {
+        unsigned ft=air_jnz_false(b,k);
+        if (ft>k) {
+          unsigned landing=p[ft].parent;
+          if (landing!=root && k<landing) goto fallback; /* side entry */
+        }
+      }
     } else if (b->exit==AIR_SWITCH) {
       const AirSwitch *sw=&f->switches[b->target];
       unsigned dft=air_switch_case_body(f,sw->default_block);
@@ -1889,17 +1902,26 @@ static unsigned *wasm_relayout(AirFunction *f,AirBlock **original) {
   uint64_t members[64] = {0}, headers = 0;
   for (unsigned k = 0; k < nb; ++k) {
     const AirBlock *b = &f->block[k];
-    if ((b->exit != AIR_JMP && b->exit != AIR_JNZ) || b->target > k) continue;
-    if (reaches_without(f, 0, k, b->target)) continue; /* forward/cross edge */
-    uint64_t set = air_cfg_bit(b->target), work = air_cfg_bit(k);
-    while (work) {
-      unsigned x = air_cfg_take(&work);
-      if (set & air_cfg_bit(x)) continue;
-      set |= air_cfg_bit(x);
-      work |= pred[x] & ~set & ~air_cfg_bit(b->target);
+    if (b->exit != AIR_JMP && b->exit != AIR_JNZ) continue;
+    unsigned tlist[2], nt = 0;
+    if (b->target <= k) tlist[nt++] = b->target;
+    if (b->exit == AIR_JNZ) {
+      unsigned ft = air_jnz_false(b, k);
+      if (ft <= k && (nt == 0 || ft != tlist[0])) tlist[nt++] = ft;
     }
-    members[b->target] |= set;
-    headers |= air_cfg_bit(b->target);
+    for (unsigned ti = 0; ti < nt; ++ti) {
+      unsigned hdr = tlist[ti];
+      if (reaches_without(f, 0, k, hdr)) continue; /* forward/cross edge */
+      uint64_t set = air_cfg_bit(hdr), work = air_cfg_bit(k);
+      while (work) {
+        unsigned x = air_cfg_take(&work);
+        if (set & air_cfg_bit(x)) continue;
+        set |= air_cfg_bit(x);
+        work |= pred[x] & ~set & ~air_cfg_bit(hdr);
+      }
+      members[hdr] |= set;
+      headers |= air_cfg_bit(hdr);
+    }
   }
   for (unsigned h1 = 0; h1 < nb; ++h1) if (headers & air_cfg_bit(h1))
     for (unsigned h2 = h1 + 1; h2 < nb; ++h2) if (headers & air_cfg_bit(h2)) {
@@ -1931,14 +1953,17 @@ static unsigned *wasm_relayout(AirFunction *f,AirBlock **original) {
   for (unsigned p = 0; p < nb; ++p) {
     unsigned old = order[p];
     blocks[p] = f->block[old];
-    unsigned old_fall = old + 1;
+    unsigned old_fall = blocks[p].exit == AIR_JNZ ? air_jnz_false(&f->block[old], old) : old + 1;
     fall[p] = old_fall < nb ? pos[old_fall] : p + 1;
     if (blocks[p].exit == AIR_NEXT) {
       if (old_fall >= nb) { free(blocks); free(fall); return NULL; }
       blocks[p].exit = AIR_JMP;
       blocks[p].target = fall[p];
-    } else if (blocks[p].exit == AIR_JMP || blocks[p].exit == AIR_JNZ) {
+    } else if (blocks[p].exit == AIR_JMP) {
       blocks[p].target = pos[blocks[p].target];
+    } else if (blocks[p].exit == AIR_JNZ) {
+      blocks[p].target = pos[blocks[p].target];
+      air_block_set_jnz_false(&blocks[p], fall[p]);
     }
   }
   *original = f->block;
@@ -2728,10 +2753,10 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     case AIR_SWITCH:
       wasm_emit_switch(&w, f, regions, b, k+emitted_tries, cases, ssa_loc[b->result], dispatch, pc);
       break;
-    case AIR_JNZ:
+    case AIR_JNZ: {
+      unsigned fall = wasm_fall ? wasm_fall[k] : air_jnz_false(b, k);
       if (wt(f->v[b->result].type)!=W_I64) { line=(unsigned)b->line; goto fail; }
-      if (!dispatch || (!has_try && b->target>k)) {
-        unsigned fall = wasm_fall ? wasm_fall[k] : k+1;
+      if (!dispatch || (!has_try && b->target>k && fall>k)) {
         if (b->target!=fall) {
           if (use_mask_branch) wasm_masked_condition(&w,f,ssa_loc,mask_branch);
           else if (use_cmp_branch) wasm_cmp_condition(&w,f,ssa_loc,b->result);
@@ -2745,17 +2770,18 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
         break;
       }
       if (use_mask_branch) {
-        iconst(&w,0x41,b->target); iconst(&w,0x41,k+1);
+        iconst(&w,0x41,b->target); iconst(&w,0x41,fall);
         wasm_masked_condition(&w,f,ssa_loc,mask_branch);
       } else if (use_cmp_branch) {
-        iconst(&w,0x41,b->target); iconst(&w,0x41,k+1);
+        iconst(&w,0x41,b->target); iconst(&w,0x41,fall);
         wasm_cmp_condition(&w,f,ssa_loc,b->result);
       } else {
-        iconst(&w,0x41,k+1); iconst(&w,0x41,b->target);
+        iconst(&w,0x41,fall); iconst(&w,0x41,b->target);
         wasm_get(&w,f,ssa_loc,b->result); put(&w,0x50);
       }
       put(&w,0x1b);
       local(&w,0x21,pc); local(&w,0x0c,cases-k-emitted_tries); break;
+    }
     case AIR_NEXT: case AIR_JMP:
       if (!dispatch || (!has_try && (b->exit==AIR_NEXT || b->target>k))) {
         if (b->exit==AIR_JMP && b->target!=k+1) {

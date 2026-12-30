@@ -68,7 +68,7 @@ static inline AirCfgSlotJoinStatus air_cfg_query_slot_join(const AirCfgSlotJoinG
     unsigned src=air_cfg_take(&work);
     if (src>=f->nb) return AIR_CFG_SLOT_JOIN_UNSUPPORTED;
     const AirBlock *b=&f->block[src];
-    if (b->exit==AIR_JNZ && b->target==target && src+1==target)
+    if (b->exit==AIR_JNZ && b->target==target && air_jnz_false(b,src)==target)
       return AIR_CFG_SLOT_JOIN_DUPLICATE;
     AirCfgEdgeFact edge;
     if (!air_cfg_query_edge(f,&g->cfg,src,target,&edge))

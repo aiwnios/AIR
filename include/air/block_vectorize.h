@@ -124,7 +124,7 @@ static int air_vec_match(const AirFunction *f, unsigned head, const uint64_t *pr
 #endif
                         ) {
   const AirBlock *h=&f->block[head];
-  if (h->exit!=AIR_JNZ || h->target==head+1 || h->end-h->start>8) return 0;
+  if (h->exit!=AIR_JNZ || h->target==air_jnz_false(h, head) || h->end-h->start>8) return 0;
 #if AIR_EXPERIMENTAL_E2K_PACKED
   unsigned compare=h->result,invert=0,wrapped=0,wrappers[4];
   if (e2k_arith) {
@@ -527,6 +527,12 @@ static inline int air_vectorize_frame_copy(const AirFunction *f, AirFunction *w)
     if (p.needs_tail && (out.exit==AIR_JMP || out.exit==AIR_JNZ) &&
         !(k==p.preheader && out.target==p.head))
       out.target=air_vec_shift_block(p.head,out.target);
+    if (p.needs_tail && out.exit==AIR_JNZ && (b->flags & AIR_BLOCK_EXPLICIT_FALSE)) {
+      unsigned ft = b->target_false;
+      if (!(k==p.preheader && ft==p.head))
+        ft = air_vec_shift_block(p.head, ft);
+      air_block_set_jnz_false(&out, ft);
+    }
     w->block[w->nb++]=out;
   }
   if (air_valid(w)) return 1;

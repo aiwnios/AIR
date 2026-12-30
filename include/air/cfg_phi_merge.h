@@ -33,7 +33,7 @@ static inline bool air_cfg_prove_phi_merge(const AirFunction *f, unsigned head,
   if (!a || !b || a->value != b->value || a->type != b->type) return false;
   /* Retargeting only the taken arm of a JNZ cannot remove an implicit
    * fallthrough edge that still reaches head. */
-  if (f->block[from].exit == AIR_JNZ && from + 1 == head) return false;
+  if (f->block[from].exit == AIR_JNZ && air_jnz_false(&f->block[from], from) == head) return false;
   const AirBlock *bb = &f->block[bridge];
   if (bb->start != bb->end || (bb->exit != AIR_JMP && bb->exit != AIR_NEXT))
     return false;

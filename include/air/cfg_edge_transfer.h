@@ -105,7 +105,7 @@ static inline bool air_cfg_prove_same_slot_latch(const AirFunction *f,unsigned s
                                                  AirCfgSlotLatch *out) {
   if (!out || !air_cfg_slot_graph_supported(f) || source>=f->nb) return false;
   const AirBlock *src=&f->block[source];
-  if (src->exit!=AIR_JNZ || src->target==source || src->target==source+1) return false;
+  if (src->exit!=AIR_JNZ || src->target==source || src->target==air_jnz_false(src,source)) return false;
   unsigned via=src->target;
   const AirBlock *mid=&f->block[via];
   if (mid->exit!=AIR_JMP || mid->line || mid->end-mid->start!=2) return false;

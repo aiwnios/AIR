@@ -448,9 +448,10 @@ static inline int air_lf_collect_chain(const AirFunction *f, const AirCfg *cfg,
   if (!((pb->exit == AIR_NEXT && pre + 1u == h) ||
         (pb->exit == AIR_JMP && pb->target == h)))
     return 0;
-  if (hb->exit != AIR_JNZ || h + 1u >= f->nb || hb->target >= f->nb)
+  if (hb->exit != AIR_JNZ) return 0;
+  unsigned s_fall = air_jnz_false(hb, h), s_tgt = hb->target;
+  if (s_fall >= f->nb || s_tgt >= f->nb)
     return 0;
-  unsigned s_fall = h + 1u, s_tgt = hb->target;
   int fall_in = (members & air_cfg_bit(s_fall)) != 0;
   int tgt_in  = (members & air_cfg_bit(s_tgt)) != 0;
   if (fall_in == tgt_in) return 0; /* need exactly one body edge and one exit edge */
@@ -672,7 +673,7 @@ static inline int air_loop_forward_plan(const AirFunction *f, AirLoopForward *p)
     return 0;
   int back = 0;
   for (unsigned k = 0; k < f->nb; k++)
-    if ((f->block[k].exit == AIR_JMP || f->block[k].exit == AIR_JNZ) && f->block[k].target <= k) {
+    if (air_block_has_backedge(&f->block[k], k)) {
       back = 1;
       break;
     }
@@ -773,6 +774,7 @@ static inline int air_loop_forward_apply(AirFunction *f, const AirLoopForward *p
       b.exit = AIR_JMP;
       b.result = 0;
       b.target = b_hfirst;
+      air_block_clear_jnz_false(&b);
     }
     nb[k] = b;
   }
