@@ -620,11 +620,10 @@ static inline AirFlow *air_ps_flow_targets(AirPassState *ps,
       return &ps->flow;
     }
   }
-  unsigned old_n = ps->flow.n;
-  unsigned old_edges = ps->flow.off ? ps->flow.off[old_n] : 0;
-  int had_valid = (ps->valid & AIR_CACHE_FLOW) != 0;
+  /* Equal edge counts do not imply equal edges or ordinals. A rebuilt graph
+   * cannot inherit a predecessor graph's loop tree or edge frequencies. */
   air_flow_free(&ps->flow);
-  ps->valid &= ~(uint32_t)AIR_CACHE_FLOW;
+  ps->valid &= ~(uint32_t)(AIR_CACHE_FLOW | AIR_CACHE_LOOPS | AIR_CACHE_FREQ);
   if (!air_flow_build_mode(f, &ps->flow, targets, nt, want_compressed) ||
       !air_flow_index(&ps->flow)) {
     air_flow_free(&ps->flow);
@@ -636,10 +635,6 @@ static inline AirFlow *air_ps_flow_targets(AirPassState *ps,
   ps->flow_has_indirect = (uint8_t)(want_indirect != 0);
   ps->flow_values_dirty = 0;
   ps->valid |= AIR_CACHE_FLOW;
-  if (!had_valid || ps->flow.n != old_n || ps->flow.off[ps->flow.n] != old_edges) {
-    /* Topology changed or first build: downstream flow-derived caches stale. */
-    ps->valid &= ~(uint32_t)(AIR_CACHE_LOOPS | AIR_CACHE_FREQ);
-  }
   ps->rebuilds++;
   ps->rebuild_by[AIR_CACHE_IDX_FLOW]++;
   return &ps->flow;
@@ -653,6 +648,22 @@ static inline AirFlow *air_ps_flow(AirPassState *ps) {
   return air_ps_flow_targets(ps, NULL, 0, 0);
 }
 
+/* A caller can have borrowed the exact physical CSR of an indirect dispatch.
+ * Looking it up again without its target set is a different request and can
+ * free the borrowed storage. Loop and frequency consumers need that same
+ * graph, not a reconstruction that drops its computed-goto edges. */
+static inline AirFlow *air_ps_derived_flow(AirPassState *ps, int physical) {
+  if ((ps->valid & AIR_CACHE_FLOW) && ps->flow_has_indirect) {
+    if (!ps->flow.idom || ps->flow_values_dirty || ps->f->nv > ps->flow_vcap ||
+        ps->flow.n != ps->f->nb + !!ps->flow_compressed ||
+        (physical && ps->flow_compressed)) return NULL;
+    ps->hits++;
+    ps->hit_by[AIR_CACHE_IDX_FLOW]++;
+    return &ps->flow;
+  }
+  return air_ps_flow_mode(ps, physical);
+}
+
 /* Lazy getter: AirLoopInfo natural-loop nest tree. */
 static inline const AirLoopInfo *air_ps_loops(AirPassState *ps) {
   if (!ps || !ps->f) return NULL;
@@ -661,7 +672,7 @@ static inline const AirLoopInfo *air_ps_loops(AirPassState *ps) {
     ps->hit_by[AIR_CACHE_IDX_LOOPS]++;
     return &ps->loops;
   }
-  AirFlow *g = air_ps_flow(ps);
+  AirFlow *g = air_ps_derived_flow(ps, 0);
   if (!g) {
     ps->valid &= ~(uint32_t)AIR_CACHE_LOOPS;
     return NULL;
@@ -732,7 +743,7 @@ static inline const X64RegionFreq *air_ps_freq_mode(AirPassState *ps, int consis
     ps->hit_by[AIR_CACHE_IDX_FREQ]++;
     return &ps->freq;
   }
-  AirFlow *g = air_ps_flow_mode(ps, consistent ? 1 : 0);
+  AirFlow *g = air_ps_derived_flow(ps, consistent ? 1 : 0);
   if (!g) {
     ps->valid &= ~(uint32_t)AIR_CACHE_FREQ;
     return NULL;

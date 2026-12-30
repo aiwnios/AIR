@@ -497,12 +497,43 @@ static void test_cir_provenance_carry_through(void) {
   air_pass_state_dispose(&nps);
 }
 
+/* A cheap direct-only fixture missed a failure on native computed goto: the
+ * frequency getter discarded the physical dispatch graph supplied by SSA. */
+static void test_indirect_derived_cache(void) {
+  TestLoopFn t;
+  make_loop_fn(&t);
+  t.b[0].exit = AIR_JMPI;
+  t.b[0].result = 0;
+  const unsigned targets[] = {1, 4};
+  AirPassState ps;
+  air_pass_state_init(&ps, &t.f);
+  AirFlow *g = air_ps_flow_targets(&ps, targets, 2, 1);
+  assert(g && g->off[1] == 2 && g->to[0] == 1 && g->to[1] == 4);
+  const unsigned *to = g->to;
+  unsigned builds = ps.rebuild_by[AIR_CACHE_IDX_FLOW];
+  assert(air_ps_freq_mode(&ps, 1) && ps.freq.consistent);
+  assert(air_ps_loops(&ps) && ps.loops.nloops);
+  assert(g->to == to && g->idom && ps.flow_has_indirect);
+  assert(ps.rebuild_by[AIR_CACHE_IDX_FLOW] == builds);
+  /* A compressed analysis request cannot be passed to a consumer that depends
+   * on one executable machine edge per target. Decline without destroying it. */
+  air_pass_invalidate(&ps, AIR_MUT_CFG);
+  g = air_ps_flow_targets(&ps, targets, 2, 0);
+  assert(g && ps.flow_compressed && g->n == t.f.nb + 1);
+  to = g->to;
+  assert(!air_ps_freq_mode(&ps, 1) && g->to == to);
+  g = air_ps_flow_targets(&ps, targets, 2, 1);
+  assert(g && !ps.flow_compressed && air_ps_freq_mode(&ps, 1));
+  air_pass_state_dispose(&ps);
+}
+
 int main(void) {
+  test_indirect_derived_cache();
   test_lazy_init_and_reuse();
   test_surgical_invalidation();
   test_known_bits_propagation();
   test_value_growth_and_rebind();
   test_cir_provenance_carry_through();
-  printf("test_air_pass_state: all 5 suites passed\n");
+  printf("test_air_pass_state: all 6 suites passed\n");
   return 0;
 }
