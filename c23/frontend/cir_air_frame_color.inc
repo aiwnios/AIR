@@ -8,8 +8,8 @@
  * Proof rules (all checked before mutating any Value or frame_size):
  * 1. Lexical scope tree (C23 §6.2.4p6): locals in sibling lexical scopes cannot
  *    have overlapping lifetimes, even when address-taken inside their scope.
- *    Every direct use in block b is cross-checked against blocks[b].scope and
- *    widened via LCA if any rewrite moved a use outside the declared scope.
+ *    Entry-block uses widen to root scope 0, and CIR inlining only nests a
+ *    callee scope under blocks[b].scope when b has a single unmixed scope.
  * 2. Same-scope single-block non-escaping locals: a local whose address never
  *    escapes (only direct LOAD/STORE/COPY/const-PTRADD), is accessed in only
  *    one non-entry block b, and whose first access in b fully overwrites the
@@ -301,6 +301,7 @@ static void plan_frame_coloring(Fn *s) {
         cur += o->need;
         Value *v = &s->values[o->id];
         v->colored_frame_offset = -(int)cur;
+        v->shared_frame_slot = (sc != 0u);
         if (v->fixed_frame || (o->size == 16 && (o->subop & CIR_LOCAL_PLAIN_RECORD)))
           v->fixed_frame_offset = v->colored_frame_offset;
       }

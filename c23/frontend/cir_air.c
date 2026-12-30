@@ -142,7 +142,7 @@ typedef struct {
   bool exported,entry_candidate,entry_read,virtual_local;
   uint8_t private_bytes,vec_bytes;
   bool vec_local:1,is_vec_val:1,vec_local_cand:1,vec_touched:1;
-  bool reg_ret_candidate:1,align_call_result:1,sroa_copy_out:1,dead_local:1;
+  bool reg_ret_candidate:1,align_call_result:1,sroa_copy_out:1,dead_local:1,shared_frame_slot:1;
   bool entry_pointer, reject_pointer, block_value;
   CirType type;
 } Value;
@@ -1413,9 +1413,10 @@ static unsigned lower(Fn *s,const CirInst *i) {
     int local_off=v->colored_frame_offset?v->colored_frame_offset:-s->f.frame_size;
     if(v->fixed_frame||(i->imm==16&&(i->subop&CIR_LOCAL_PLAIN_RECORD)))
       v->fixed_frame_offset=local_off;
-    /* A colored slot may be shared with locals of sibling scopes; the AIR
-     * verifier (aa_verify_frame_obj_facts) re-proves non-escape per range. */
-    if(s->src->has_escape_facts&&!s->has_frame_address&&
+    /* Colored slots in non-root scopes may share bytes with locals of sibling
+     * scopes (including escaped ones), so only emit AIR_OBJ_NON_ESCAPED when
+     * this frame slot is dedicated and never overlapped by another scope. */
+    if(!v->shared_frame_slot&&s->src->has_escape_facts&&!s->has_frame_address&&
        (i->subop&(CIR_LOCAL_NO_ESCAPE|CIR_LOCAL_SCALAR))==(CIR_LOCAL_NO_ESCAPE|CIR_LOCAL_SCALAR)&&
        !(i->subop&CIR_LOCAL_ADDR_TAKEN)&&
        !s->src->has_alloca&&!s->src->gnu_setjmp&&!s->src->variadic&&

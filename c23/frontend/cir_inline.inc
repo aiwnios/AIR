@@ -869,10 +869,12 @@ static bool cir_inline_one_ex(CirFn *to, size_t bidx, size_t pos,
   CirId saved_next_id = to->next_id;
   uint32_t used_pool_mask = 0;
 
-  const uint32_t caller_scope =
-      (to->blocks[bidx].scope != UINT32_MAX && to->blocks[bidx].scope <= to->nscopes)
-          ? to->blocks[bidx].scope : 0u;
-  const uint32_t inl_scope = cir_push_scope(to, caller_scope);
+  const bool caller_scope_exact =
+      !to->blocks[bidx].scope_mixed &&
+      to->blocks[bidx].scope != UINT32_MAX &&
+      to->blocks[bidx].scope <= to->nscopes;
+  const uint32_t caller_scope = caller_scope_exact ? to->blocks[bidx].scope : 0u;
+  const uint32_t inl_scope = caller_scope_exact ? cir_push_scope(to, caller_scope) : 0u;
 
   /* Pass A: allocate new IDs for params and all non-elided callee defs. */
   for (size_t j = 0; j < from->len; j++) {
@@ -1148,6 +1150,7 @@ static bool cir_inline_one_ex(CirFn *to, size_t bidx, size_t pos,
   cont->len = cused + tail;
   cont->cap = cont_cap;
   cont->scope = b->scope;
+  cont->scope_mixed = b->scope_mixed;
 
   b->inst[pos] = (CirInst){
       .op = CIR_JUMP, .yes = (CirId)(old_blocks + 1), .loc = call.loc,
@@ -1161,6 +1164,7 @@ static bool cir_inline_one_ex(CirFn *to, size_t bidx, size_t pos,
     dst->inst = calloc(dcap, sizeof *dst->inst);
     if (!dst->inst) return false;
     dst->scope = inl_scope ? inl_scope : caller_scope;
+    dst->scope_mixed = inl_scope ? 0u : 1u;
     size_t used = 0;
     if (j == 0) {
       for (size_t c = 0; c < nparam_copies; c++) dst->inst[used++] = param_copies[c];

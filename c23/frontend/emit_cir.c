@@ -106,9 +106,14 @@ static bool ctail_boundary(const Var *v){return (v->rare&&v->rare->has_musttail)
 static bool cnoipa(const Var *v){return csource_noipa(v)||ctail_boundary(v);}
 static CV ci(CL *c,CirInst i){
   if(c->ended)fe_error(i.loc,"internal: instruction after C IR terminator");
-  if(c->block&&c->block<=c->f->len){
+  if(c->block&&c->block<=c->f->len&&i.op!=CIR_JUMP&&i.op!=CIR_LABEL_MARK){
     CirBlock *b=&c->f->blocks[c->block-1];
-    b->scope=b->scope==UINT32_MAX?c->cur_scope:cir_scope_lca(c->f,b->scope,c->cur_scope);
+    if(b->scope==UINT32_MAX){
+      b->scope=c->cur_scope;
+    }else if(b->scope!=c->cur_scope){
+      b->scope=cir_scope_lca(c->f,b->scope,c->cur_scope);
+      b->scope_mixed=1;
+    }
   }
   return cir_push(c->f,c->block,i);
 }

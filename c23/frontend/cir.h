@@ -196,7 +196,7 @@ static inline bool cir_private_direct_call(const CirInst *i) {
   return (i->call_flags&CIR_CALL_PRIVATE_DIRECT)!=0;
 }
 
-typedef struct { CirInst *inst; size_t len, cap; uint32_t scope; } CirBlock;
+typedef struct { CirInst *inst; size_t len, cap; uint32_t scope, scope_mixed; } CirBlock;
 /* Place the tail flags after the pointer-sized fields to avoid internal padding. */
 typedef struct {
   const char *name;
