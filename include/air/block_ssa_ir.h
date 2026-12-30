@@ -725,7 +725,11 @@ static inline AirScevSsaView air_ssa_scev_view(const AirSsa *ssa) {
  * ------------------------------------------------------------------------- */
 
 static inline int air_ssa_can_build(const AirFunction *f) {
-  if (!air_flow_safe(f) || f->nasms) return 0;
+  /* x64_debug is a source-ID/PC line sink, not a variable-home map.
+   * Surviving original instructions retain their IDs; synthesized phi moves,
+   * reloads and LICM materializations have no source ID. Check that invariant
+   * again before destruction. CFI, PGO, pins and other metadata remain vetoes. */
+  if (!air_flow_safe_mode(f, 1) || f->nasms) return 0;
   for (unsigned b = 0; b < f->nb; b++)
     if (f->block[b].exit == AIR_JMPI) return 0;
   for (unsigned i = 0; i < f->nv; i++) {
@@ -1623,6 +1627,22 @@ static inline void air_ssa_coalesce_vars(AirFunction *out, unsigned first_ssa) {
  * `air_ssa_destroy_free(out)`), and borrows immutable metadata from `ssa->src`. */
 static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {
   if (!ssa || !out || !ssa->src || !ssa->flow.idom) return 0;
+  /* Debug line IDs name producer-owned source locations, never SSA values or
+   * block/slot indices. Do not invent a source location for an inserted
+   * instruction, nor move an original ID to an unrelated source instruction.
+   * Optimized-away expressions need not have line rows. LICM explicitly
+   * clears the location on moved operations; synthetic edge moves are zero. */
+  if (ssa->src->x64_debug) {
+    for (AirValueId i = 1; i <= ssa->nvals; ++i) {
+      const AirSsaVal *v = &ssa->vals[i];
+      if (v->dead || !v->debug_location) continue;
+      if (v->kind != AIR_SSA_KIND_INST || !v->orig_id ||
+          v->orig_id > ssa->src->nv ||
+          ssa->src->v[v->orig_id - 1u].debug_location != v->debug_location ||
+          ssa->src->v[v->orig_id - 1u].line != v->line)
+        return 0;
+    }
+  }
   *out = *ssa->src;
   out->v = NULL; out->nv = out->vcap = 0;
   out->block = NULL; out->nb = out->bcap = 0;

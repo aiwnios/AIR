@@ -81,4 +81,32 @@ with tempfile.TemporaryDirectory() as td:
             local_args=re.findall(r'lea\s+-0x[0-9a-f]+\(%rbp\),%rdi',dump)
             assert (len(local_args)==3)==active,(flags,dump)
         if '-g' in flags:assert 'unit.c' in run('readelf','-wL','run')
-print('direct/escaped/volatile/frame/ABI checks:',expected.strip())
+    # Canonical SSA may eliminate source expressions or insert unlocated
+    # copies, but its emitted line rows must refer to the original source
+    # file and line, at a real instruction boundary. Exercise separate source
+    # files rather than relying on matching numeric line numbers alone.
+    (d/'line-ownership.c').write_text(r'''#line 101 "owner.c"
+__attribute__((noinline)) unsigned long f(unsigned long x){
+  unsigned long a=x<<5;
+  if(!a) return 0;
+#line 203 "other.c"
+  unsigned long b=x<<5;
+  return b+7;
+}
+#line 301 "owner.c"
+int main(void){for(unsigned long i=0;i<4096;i++)if(f(i)!=(i?((i<<5)+7):0))return 1;return 0;}
+''')
+    for opt in ('-O2','-O3'):
+        for extra in ([],['-fno-omit-frame-pointer'],['-fasynchronous-unwind-tables']):
+            flags=(opt,'-g',*extra)
+            run(cc,*flags,'line-ownership.c','-o','line-run')
+            run('./line-run')
+            decoded=run('readelf','-wL','line-run')
+            insn={int(a,16) for a in re.findall(r'(?m)^\s*([0-9a-f]+):\s',run('objdump','-d','line-run'))}
+            rows=re.findall(r'(?m)^\s*(owner\.c|other\.c)\s+(\d+)\s+(0x[0-9a-f]+)',decoded)
+            assert {file for file,_,_ in rows}=={'owner.c','other.c'},(flags,decoded)
+            for file,line,pc in rows:
+                n=int(line)
+                assert (file=='owner.c' and (101<=n<=104 or n==301)) or (file=='other.c' and 203<=n<=205),(flags,file,line)
+                assert int(pc,16) in insn,(flags,file,line,pc)
+print('direct/escaped/volatile/frame/ABI and DWARF line checks:',expected.strip())

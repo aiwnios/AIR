@@ -489,7 +489,87 @@ static void test_alias_safety(void) {
   }
 }
 
+/* The source-ID callback is independent of SSA slot numbering. A debug
+ * build must optimize this guard too, with genuine locations on emitted ops,
+ * and no fake locations for rematerialized values/edge moves. */
+typedef struct { size_t pc[32]; unsigned id[32], n; } SsaDebugRows;
+static void ssa_debug_row(void *ctx, size_t pc, unsigned id) {
+  SsaDebugRows *r = ctx;
+  if (pc == SIZE_MAX) { r->n = 0; return; }
+  assert(r->n < 32);
+  r->pc[r->n] = pc; r->id[r->n++] = id;
+}
+static void ssa_debug_cfi(void *ctx, size_t pc, int reg, int off) {
+  (void)ctx; (void)pc; (void)reg; (void)off;
+}
+static void test_debug_line_ownership(void) {
+  uint8_t pf[] = {0};
+  AirVar vars[] = {{.type=AIR_U64}};
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0,.line=10,.debug_location=101},
+    {.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0,.line=10,.debug_location=101},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=5,.line=11,.debug_location=102},
+    {.op=AIR_SHL,.type=AIR_U64,.a=0,.b=2,.line=11,.debug_location=102},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=0,.line=12,.debug_location=103},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=0,.line=13,.debug_location=104},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=5,.line=13,.debug_location=104},
+    {.op=AIR_SHL,.type=AIR_U64,.a=5,.b=6,.line=13,.debug_location=104},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=7,.line=14,.debug_location=105},
+    {.op=AIR_ADD,.type=AIR_U64,.a=7,.b=8,.line=14,.debug_location=105},
+  };
+  AirBlock b[] = {
+    {.start=0,.end=4,.exit=AIR_JNZ,.result=3,.target=2,.target_false=1,.flags=AIR_BLOCK_EXPLICIT_FALSE},
+    {.start=4,.end=5,.exit=AIR_RET,.result=4},
+    {.start=5,.end=10,.exit=AIR_RET,.result=9},
+  };
+  SsaDebugRows rows={0};
+  AirFunction f={AIR_LITERAL(v,b),.vars=vars,.nvars=1,.argc=1,.param_f64=pf,
+                 .is_aot=1,.x64_debug=ssa_debug_row,.x64_debug_context=&rows};
+  AirSsa ssa;
+  assert(air_valid(&f) && air_ssa_build(&f,&ssa));
+  AirSsaOptStats st={0};
+  assert(air_ssa_optimize(&ssa,NULL,&st) && st.gvn_reused);
+  AirFunction out={0};
+  /* A bogus inherited ID must not escape to the producer callback. */
+  AirSsaVal *marked=NULL;
+  for (AirValueId i=1;i<=ssa.nvals;i++)
+    if (!ssa.vals[i].dead && ssa.vals[i].debug_location) {marked=&ssa.vals[i];break;}
+  assert(marked); unsigned old=marked->debug_location;
+  marked->debug_location=999;
+  assert(!air_ssa_destroy(&ssa,&out)); marked->debug_location=old;
+  assert(air_ssa_destroy(&ssa,&out));
+  assert(count_op(&out,AIR_SHL)==1);
+  assert(out.x64_debug==f.x64_debug && out.x64_debug_context==&rows);
+  for(unsigned i=0;i<out.nv;i++) if(out.v[i].debug_location) {
+    assert(out.v[i].debug_location>=101 && out.v[i].debug_location<=105);
+    assert(out.v[i].line==(int)out.v[i].debug_location-91);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  assert(jit_run2(&out,3,0)==103);
+  assert(rows.n>0);
+  for(unsigned i=0;i<rows.n;i++) {
+    assert(rows.id[i]>=101 && rows.id[i]<=105);
+    if(i) assert(rows.pc[i]>=rows.pc[i-1]);
+  }
+#endif
+  air_ssa_destroy_free(&out); air_ssa_free(&ssa);
+  assert(air_ssa_run_canonical(&f,NULL,&out,&st));
+  assert(st.gvn_reused && count_op(&out,AIR_SHL)==1);
+  air_ssa_destroy_free(&out);
+#if defined(__linux__) && defined(__x86_64__)
+  assert(jit_run2(&f,3,0)==103);
+  assert(jit_run2(&f,0,0)==0);
+  assert(rows.n>0);
+#endif
+  f.x64_cfi=ssa_debug_cfi;
+  assert(!air_ssa_build(&f,&ssa));
+  f.x64_cfi=NULL;
+  uint32_t counts[]={1,1,1}; f.block_counts=counts;
+  assert(!air_ssa_build(&f,&ssa));
+}
+
 int main(void) {
+  test_debug_line_ownership();
   test_cross_guard_gvn();
   test_sccp_branch_fold();
   test_ssa_licm_split_preheader();
