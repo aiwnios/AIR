@@ -29,9 +29,19 @@ typedef struct {
 typedef struct {
   uint32_t to, next;
 } AirCrossLink;
+typedef struct { unsigned id; AirValue old; } AirCrossFpUndo;
 typedef struct {
   AirFlow graph;
   const AirFunction *f;
+  /* Explicitly borrowed writable scheduled values for a native trial.
+   * Sparse undo entries restore the source on every success or decline. */
+  AirValue *fp_mutable;
+  AirCrossFpUndo *fp_undo;
+  unsigned fp_nundo,fp_capundo;
+  /* Monotone literal facts indexed by stable synthetic phi IDs. Lazy and
+   * separate from machine allocation; unknown is distinct from zero. */
+  uint64_t *fp_phi_bits;
+  unsigned fp_phi_n;
   AirCrossRequest *request;
   AirCrossValue *value;
   AirCrossPhi *phi;
@@ -75,6 +85,11 @@ static inline const AirCrossSource *air_cross_origin(const AirCross *x, AirValue
 static inline void air_cross_free(AirCross *x) {
   air_flow_free(&x->graph);
   free(x->live);
+  while(x->fp_nundo){
+    const AirCrossFpUndo *u=x->fp_undo+--x->fp_nundo;
+    memcpy(x->fp_mutable+u->id-1,&u->old,sizeof u->old);
+  }
+  free(x->fp_undo);free(x->fp_phi_bits);
   free(x->value);
   free(x->phi);
   free(x->input);

@@ -1,0 +1,7 @@
+# Exact literal facts in native SSA
+
+The existing dirty-user queue can materialize full-width exact integer and Boolean values after slot renaming, and represent equal-literal phi facts separately from their stable SSA IDs. Only the native writable residency trial can journal original instructions; every exit restores the source byte-for-byte. The existing final effect-root sweep preserves trapping and observable operations. No CFG edits are made.
+
+Opt in with `--air-ssa-fp-constants` (`--no-air-ssa-fp-constants` vetoes it). The typed C-producer option inherits the existing native scalar SSA worklist eligibility and default dense admission. O0, FAST, JIT, unsupported targets and default behavior remain unaffected. The old research extension environment toggle is not used. Existing worklist master vetoes still apply.
+
+Research checkpoint 270571a4: 1,404 corpus builds, 132 GCC oracle checks, all 468 stock/off pairs exact; strict three-stage bootstrap converged with 59 identical stage2/3 artifacts and nine smoke checks. Dense AIR source .text -24,433/-20,849 B O2/O3, 14/56 TUs changed; external O2 SQLite -80 B and O3 LZ4 -192 B. Same-driver producer CPU +0.175/+0.110% (controls 0.142/0.147%); same-source generated compiler O2 -0.163% (A/A 0.053%). No broad runtime speedup claimed. V4/V5 additional rules not included because of low measured yield. Integration retains opt-in policy.

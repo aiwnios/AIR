@@ -211,6 +211,7 @@ int main(int argc,char **argv) {
   int air_icache_layout=0; /* Final unset/on/off selection. */
   int x64_scalar_fp_mem=-1;
   bool x64_zext32=true;
+  bool ssa_fp_constants=false;
   bool x64_void_return=true,x64_narrow_store_load=true,x64_bucket_layout=false;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   int air_cfg_cleanup=-1; /* Tier default; explicit on/off overrides the final -O. */
@@ -1229,6 +1230,8 @@ int main(int argc,char **argv) {
        experimental policy for direct comparisons. =0 vetoes both. */
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_FIXEDPOINT_DENSE,
       iterative_ssa&&!ssa_fixedpoint_policy);
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_FIXEDPOINT_LITERALS,
+      iterative_ssa&&ssa_fp_constants);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_SROA_SNAPSHOT,
       sroa_eligible&&sroa_snapshot);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_ICACHE_TUNING,

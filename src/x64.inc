@@ -160,8 +160,8 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out,
 }
 
 #if !AIR_X64_WIN64
-/* Nothing borrowed from the scheduled function may be mutated by a
- * rejected plan. In particular sibling marking changes call records,
+/* Nothing borrowed from the scheduled function may remain mutated by a
+ * rejected plan. SSA literal edits are journaled and restored by air_cross_free. In particular sibling marking changes call records,
  * and a failed local allocation must not leave the retry stale stats. */
 static int x64_cross_edge_enabled(const AirFunction *f, const AirCrossRequest *r, int simd) {
   return f->is_aot && !simd && r->source && r->count && r->allocate &&
@@ -175,7 +175,7 @@ static int x64_cross_edge_enabled(const AirFunction *f, const AirCrossRequest *r
 static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
                               AirRelocs *relocs, int simd, int edges, int residency, AirFlow *cached, X64RegionFreq *epoch, int *attempted) {
   AirCrossRequest trial = *request;
-  AirCross x = {0};
+  AirCross x = {.fp_mutable=residency&&!simd&&f->is_aot?f->v:NULL};
   AirCrossLower l = {.project_hints=residency,.reuse_snapshots = air_cross_snapshot_enabled(f)};
   X64EdgePlans edge_plans = {0};
   AirAllocation a = {0};
