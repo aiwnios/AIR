@@ -1264,13 +1264,17 @@ static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats)
   uint32_t nb = ssa->nb;
   if (nb < 3u) return 0;
   if (!ssa->uses_valid && !air_ssa_rebuild_uses(ssa)) return 0;
+  uint32_t use_nvals = ssa->nvals;
 
-  uint8_t *dead_blk = (uint8_t *)calloc(nb, 1);
-  if (!dead_blk) return 0;
+  /* Bit 1: dead/eliminated middle block B.
+   * Bit 2: block whose instructions or incoming CFG edges changed this pass
+   *        (cannot be safely analyzed as a middle block B against stale g/use_head). */
+  uint8_t *blk_flags = (uint8_t *)calloc(nb, 1);
+  if (!blk_flags) return 0;
   int changed = 0;
 
   for (unsigned a = 0; a < nb; a++) {
-    if (!g->reachable[a] || dead_blk[a]) continue;
+    if (!g->reachable[a] || (blk_flags[a] & 1u)) continue;
     if (ssa->blocks[a].exit != AIR_JNZ) continue;
     AirBlockId s_yes = ssa->blocks[a].target;
     AirBlockId s_no = ssa->blocks[a].target_false;
@@ -1281,7 +1285,7 @@ static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats)
       AirBlockId fblk = dir ? s_yes : s_no;
       int inv1 = dir;
       if (b == 0u || b == a || b == fblk || !g->reachable[b] ||
-          dead_blk[b] || dead_blk[fblk])
+          blk_flags[b] || (blk_flags[fblk] & 1u))
         continue;
       if (ssa->blocks[b].exit != AIR_JNZ) continue;
 
@@ -1290,7 +1294,7 @@ static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats)
       AirBlockId sole_pred = AIR_FLOW_NONE;
       for (unsigned j = g->roff[b]; j < g->roff[b + 1u]; j++) {
         AirBlockId pr = g->from[j];
-        if (!g->reachable[pr] || dead_blk[pr]) continue;
+        if (!g->reachable[pr] || (blk_flags[pr] & 1u)) continue;
         npred++;
         sole_pred = pr;
       }
@@ -1314,7 +1318,7 @@ static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats)
       } else {
         continue;
       }
-      if (tblk == a || tblk == b || tblk == fblk || dead_blk[tblk]) continue;
+      if (tblk == a || tblk == b || tblk == fblk || (blk_flags[tblk] & 1u)) continue;
 
       /* Every live instruction in B must be pure and used only inside B. */
       int b_pure = 1;
@@ -1322,6 +1326,7 @@ static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats)
            id = ssa->vals[id].next) {
         const AirSsaVal *v = &ssa->vals[id];
         if (v->dead) continue;
+        if (id > use_nvals) { b_pure = 0; break; }
         if (v->op != AIR_IMM && v->op != AIR_COPY && v->op != AIR_ZERO &&
             v->op != AIR_ICMP && v->op != AIR_ZEXT && v->op != AIR_SEXT &&
             v->op != AIR_ADD && v->op != AIR_SUB && v->op != AIR_AND &&
@@ -1422,17 +1427,20 @@ static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats)
             ssa->phi_args[pv->arg_first + j].pred = a;
         }
       }
-      /* Mark B dead/unreachable. */
+      /* Mark B dead/unreachable and mark A & T modified so stale g/use_head
+       * cannot treat them as a middle block B later in this sweep. */
       for (AirValueId id = ssa->blocks[b].first_inst; id; id = ssa->vals[id].next)
         ssa->vals[id].dead = 1;
-      dead_blk[b] = 1;
+      blk_flags[b] |= 1u;
+      blk_flags[a] |= 2u;
+      blk_flags[tblk] |= 2u;
       stats->sccp_branches++;
       changed = 1;
       break;
     }
   }
 
-  free(dead_blk);
+  free(blk_flags);
   if (!changed) return 0;
 
   /* Rebuild flow CSR and compact surviving phi arguments to match new edges. */
