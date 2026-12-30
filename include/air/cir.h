@@ -787,6 +787,7 @@ typedef struct {
   uint8_t use_x64_atomic_ops; /* 1: lower atomic load/store via AIR_X64_ATOMIC_* */
   uint8_t use_x64_seg_ops;    /* 1: lower FS/GS load/store via AIR_X64_SEG_* */
   uint8_t signed_nsw;         /* 1: tag signed ADD/SUB/MUL/NEG with AIR_FLAG_NSW */
+  uint8_t native_i32;         /* 1: keep 32-bit integers on native AIR_I32/AIR_U32 */
   /* Optional multi-way terminator materialization (currently SWITCH). The
    * block ids in desc/cases are AirCirBlock ids; a producer maps them to its
    * own blocks. Return false to leave the terminator to the legacy path. */
@@ -825,7 +826,6 @@ static inline AirCirLowerPolicy air_cir_policy_c23_x64(void) {
     .normalize_narrow = 1,
     .use_x64_atomic_ops = 1,
     .use_x64_seg_ops = 1,
-    .signed_nsw = 1,
   };
 }
 
@@ -836,7 +836,6 @@ static inline AirCirLowerPolicy air_cir_policy_c23_generic(void) {
     .normalize_narrow = 1,
     .use_x64_atomic_ops = 0,
     .use_x64_seg_ops = 0,
-    .signed_nsw = 1,
   };
 }
 

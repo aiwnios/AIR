@@ -52,7 +52,8 @@ static bool pre_search(const AirFunction *f,CirAirPre *plan,const AirCfg *cfg,
       /* Nothing with observable state or a potential fault may intervene
        * between the chosen incoming edge and the original computation. */
       if(x->op==AIR_LOAD||x->op==AIR_STORE||x->op==AIR_CALL)break;
-      if(!pre_binary(x->op)||x->aux||(x->type!=AIR_U64&&x->type!=AIR_I64))continue;
+      if(!pre_binary(x->op)||x->aux||
+         (x->type!=AIR_U64&&x->type!=AIR_I64&&x->type!=AIR_U32&&x->type!=AIR_I32))continue;
       const AirValue *leaf[2]={f->v+x->a,f->v+x->b};
       bool ok=true;
       for(unsigned n=0;n<2;n++){

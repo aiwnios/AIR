@@ -61,7 +61,12 @@ int main(void) {
     int offset = (int)(i % 62u) - 32;
     int sb = b < 128 ? (int)b : (int)b - 256;
     if (rgba_lookup(p, table) != table[index]) return 1;
-    if (add_fits(b) != 2147483392L + b || add_wraps(b) != sx32(2147483393u + b)) return 2;
+    if (add_fits(b) != 2147483392L + b) return 2;
+#ifdef NARROW_WRAPV
+    if (add_wraps(b) != sx32(2147483393u + b)) return 2;
+#else
+    if (b < 255 && add_wraps(b) != 2147483393L + b) return 2;
+#endif
     if (mul_fits(w) != 32767L * w || mul_wraps(w) != sx32(32769u * w)) return 3;
     if (unsigned_wraps(s) != sx32(s * 134217731u) || negative_input((signed char)sb) != sb + 1)
       return 4;
@@ -81,12 +86,15 @@ with tempfile.TemporaryDirectory(prefix="air-narrow-index-") as tmp:
     (w / "oracle.c").write_text(oracle)
     for flags in (("-O2",), ("-O2", "-fwrapv"), ("-O2", "-fno-wrapv"), ("-O0",)):
         run(aircc, *flags, "-c", w / "units.c", "-o", w / "units.o")
-        run(hostcc, "-O2", w / "oracle.c", w / "units.o", "-o", w / "run")
+        wrapv = "-fwrapv" in flags
+        defs = ["-DNARROW_WRAPV"] if wrapv else []
+        run(hostcc, "-O2", *defs, w / "oracle.c", w / "units.o", "-o", w / "run")
         run(w / "run")
         if flags[0] == "-O0":
             continue
         for fn, required in (("rgba_lookup", False), ("add_fits", False), ("mul_fits", False),
-                             ("add_wraps", True), ("mul_wraps", True)):
+                             ("unsigned_wraps", True),
+                             ("add_wraps", wrapv), ("mul_wraps", True)):
             code = run(dump, "-d", "-Mintel", f"--disassemble={fn}", w / "units.o")
             assert f"<{fn}>:" in code, code
             assert bool(re.search(r"\bmovsxd\b", code)) == required, (fn, flags, code)

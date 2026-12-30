@@ -23,6 +23,8 @@ static unsigned axchg(Fn *s,CirType t,unsigned address,unsigned value){
     fe_error(s->at,"scalar atomic store/exchange is not supported for this target");
   unsigned n=asize(s,t,true);
   if(fp(t))value=put(s,AIR_BITCAST_F2I,AIR_U64,value,0,0,0);
+  else if(air_int_width(s->f.v[value].type)==32)
+    value=put(s,AIR_ZEXT,AIR_U64,value,0,4,0);
   /* x86 instructions accept ordinary allocated operands: there is no need
      to pin R10/R11 across other operations such as ELF TLS helper calls. */
   unsigned old=put(s,AIR_X64_ATOMIC_EXCHANGE,AIR_U64,address,value,(int)n,0);
@@ -41,10 +43,13 @@ static unsigned lower_atomic(Fn *s,const CirInst *i,unsigned a,unsigned b){
   unsigned width=asize(s,i->type,false);
   if(i->imm==C_ATOMIC_COMPARE){
     unsigned desired=get(s,(CirId)i->hi);
+    if(air_int_width(s->f.v[b].type)==32)b=put(s,AIR_ZEXT,AIR_U64,b,0,4,0);
+    if(air_int_width(s->f.v[desired].type)==32)desired=put(s,AIR_ZEXT,AIR_U64,desired,0,4,0);
     unsigned old=put(s,AIR_ATOMIC_CAS,AIR_U64,a,b,(int)width,0);
     s->f.v[old].c=desired;
     return normalize(s,old,i->type);
   }
+  if(air_int_width(s->f.v[b].type)==32)b=put(s,AIR_ZEXT,AIR_U64,b,0,4,0);
   AirRmwOp op;
   switch(i->imm){
   case C_ATOMIC_ADD: op=AIR_RMW_ADD;break;

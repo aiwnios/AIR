@@ -72,9 +72,12 @@ static inline int air_lf_body_op_ok(AirOp op) {
 
 static inline int air_lf_imm64(const AirFunction *f, unsigned id, int64_t *out) {
   const AirValue *v = &f->v[id];
-  if (v->op != AIR_IMM || v->symbol_kind || air_int_width(v->type) != 64)
+  unsigned w = air_int_width(v->type);
+  if (v->op != AIR_IMM || v->symbol_kind || (w != 32 && w != 64))
     return 0;
-  *out = (int64_t)v->imm;
+  *out = w == 32 ? (air_int_signed(v->type) ? (int64_t)(int32_t)(uint32_t)v->imm
+                                            : (int64_t)(uint32_t)v->imm)
+                 : (int64_t)v->imm;
   return 1;
 }
 
@@ -103,8 +106,13 @@ static inline int air_lf_parse_scaled_iv(const AirFunction *f, unsigned id,
   unsigned cur = id;
   for (unsigned d = 0; d < 8; d++) {
     const AirValue *v = &f->v[cur];
-    if (v->symbol_kind || air_int_width(v->type) != 64) return 0;
-    if (v->op == AIR_COPY) { cur = v->a; continue; }
+    if (v->symbol_kind || air_int_width(v->type) < 32) return 0;
+    if (v->op == AIR_COPY) {
+      if (air_int_width(v->type) == 64 && f->v[v->a].type == AIR_I32) sext4 = 1;
+      else if (air_int_width(v->type) == 64 && f->v[v->a].type == AIR_U32) return 0;
+      cur = v->a;
+      continue;
+    }
     if (v->op == AIR_SHL) {
       int64_t sh = 0;
       if (!air_lf_imm64(f, v->b, &sh) || sh < 0 || sh > 3) return 0;
@@ -155,6 +163,7 @@ static inline int air_lf_parse_scaled_iv(const AirFunction *f, unsigned id,
       if (v->imm >= f->nvars || v->aux || v->type != f->vars[v->imm].type)
         return 0;
       if (scale != 1 && scale != 2 && scale != 4 && scale != 8) return 0;
+      if (v->type == AIR_I32) sext4 = 1;
       *iv_slot = (unsigned)v->imm;
       *scale_out = scale;
       *byte_off_out = byte_off;
@@ -172,7 +181,7 @@ static inline int air_lf_parse_base(const AirFunction *f, unsigned id, AirLfAddr
   unsigned cur = id;
   for (unsigned d = 0; d < 8; d++) {
     const AirValue *v = &f->v[cur];
-    if (v->symbol_kind || air_int_width(v->type) != 64) return 0;
+    if (v->symbol_kind || air_int_width(v->type) < 32) return 0;
     if (v->op == AIR_COPY) { cur = v->a; continue; }
     if (v->op == AIR_ADD || v->op == AIR_SUB) {
       int64_t c = 0;
@@ -226,7 +235,7 @@ static inline int air_lf_parse_addr(const AirFunction *f, unsigned id,
   unsigned cur = id;
   for (unsigned d = 0; d < 8; d++) {
     const AirValue *v = &f->v[cur];
-    if (v->symbol_kind || air_int_width(v->type) != 64) return 0;
+    if (v->symbol_kind || air_int_width(v->type) < 32) return 0;
     if (v->op == AIR_COPY) { cur = v->a; continue; }
     if (v->op == AIR_ADD || v->op == AIR_SUB) {
       int64_t c = 0;
@@ -306,7 +315,7 @@ static inline int air_lf_parse_iv_step(const AirFunction *f, unsigned vset_id,
   if (vs->op != AIR_VSET || vs->imm != iv_slot || vs->aux || vs->symbol_kind)
     return 0;
   unsigned cur = vs->a;
-  int sext4 = 0;
+  int sext4 = vs->type == AIR_I32;
   for (unsigned d = 0; d < 4; d++) {
     const AirValue *v = &f->v[cur];
     if (v->op == AIR_COPY) { cur = v->a; continue; }
@@ -340,6 +349,7 @@ static inline int air_lf_val_is_i32_bound(const AirFunction *f, unsigned pre,
   const AirLoop *lp = &li->loops[lid];
   for (unsigned d = 0; d < 4; d++) {
     const AirValue *v = &f->v[cur];
+    if (v->type == AIR_I32) return 1;
     if (v->op == AIR_COPY) { cur = v->a; continue; }
     if (v->op == AIR_SEXT && v->aux == 4) return 1;
     int64_t c = 0;
@@ -889,7 +899,9 @@ static inline int air_loop_forward_apply(AirFunction *f, const AirLoopForward *p
     if (la->has_base) {
       unsigned idx = iv_v;
       if (la->iv_sext4) {
-        nv[n++] = (AirValue){.op = AIR_SEXT, .type = AIR_I64, .a = idx, .aux = 4};
+        nv[n++] = nv[idx].type == AIR_I32
+            ? (AirValue){.op = AIR_COPY, .type = AIR_I64, .a = idx}
+            : (AirValue){.op = AIR_SEXT, .type = AIR_I64, .a = idx, .aux = 4};
         idx = n - 1u;
       }
       if (la->scale != 1) {

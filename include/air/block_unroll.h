@@ -131,7 +131,7 @@ static int air_unroll_const_chain(const AirFunction *f, unsigned block,
                                   unsigned value, uint64_t *out, int guarded) {
   if(guarded) {
     const AirBlock *b=&f->block[block];
-    if(value<b->start || value>=b->end || f->v[value].op!=AIR_IMM || air_int_width(f->v[value].type)!=64)return 0;
+    if(value<b->start || value>=b->end || f->v[value].op!=AIR_IMM || air_int_width(f->v[value].type)<32)return 0;
     *out=f->v[value].imm;return 1;
   }
   if (!air_unroll_strip(f, block, &value)) return 0;
@@ -202,7 +202,7 @@ static int air_unroll_initial(const AirFunction *f, AirUnrollPlan *p) {
     const AirValue *v = &f->v[i];
     if (!p->memory) {
       if (v->op != AIR_VSET || v->imm != p->slot) continue;
-      if(p->guarded && air_int_width(v->type)!=64)return 0;
+      if(p->guarded && air_int_width(v->type)<32)return 0;
       if (!air_unroll_const_chain(f, p->preheader, v->a, &value,p->guarded)) return 0;
     } else {
       if (v->op != AIR_STORE) continue;
@@ -235,14 +235,15 @@ static int air_unroll_step(const AirFunction *f, AirUnrollPlan *p) {
       if (found) return 0;
       unsigned at = v->a;
       while (at >= latch->start && at < latch->end && f->v[at].op == AIR_COPY) {
-        if(p->guarded && air_int_width(f->v[at].type)!=64)return 0;
+        if(p->guarded && air_int_width(f->v[at].type)<32)return 0;
         at = f->v[at].a;
       }
       if (at < latch->start || at >= latch->end) return 0;
       const AirValue *u = &f->v[at];
       if (u->op != AIR_ADD && u->op != AIR_SUB) return 0;
-      if(p->guarded && (air_int_width(u->type)!=64 || air_int_width(v->type)!=64 ||
-           air_int_width(f->v[u->a].type)!=64 || air_int_width(f->v[u->b].type)!=64))return 0;
+      if(p->guarded && (air_int_width(u->type)<32 || air_int_width(v->type)<32 ||
+           air_int_width(f->v[u->a].type)!=air_int_width(u->type) ||
+           air_int_width(f->v[u->b].type)!=air_int_width(u->type)))return 0;
       uint64_t k;
       if (air_unroll_const_chain(f, p->latch, u->b, &k,p->guarded) &&
           f->v[u->a].op == AIR_VGET && f->v[u->a].imm == p->slot) {
@@ -358,8 +359,8 @@ static int air_unroll_header(const AirFunction *f, AirUnrollPlan *p, int guarded
   AirCc cc = (AirCc)cmp->aux;
   unsigned slot, load = UINT_MAX, width = 0;
   int memory;
-  if(guarded && !((f->v[va].op==AIR_VGET && air_int_width(f->v[va].type)==64 && f->v[vb].op==AIR_IMM) ||
-                   (f->v[vb].op==AIR_VGET && air_int_width(f->v[vb].type)==64 && f->v[va].op==AIR_IMM))) return 0;
+  if(guarded && !((f->v[va].op==AIR_VGET && air_int_width(f->v[va].type)>=32 && f->v[vb].op==AIR_IMM) ||
+                   (f->v[vb].op==AIR_VGET && air_int_width(f->v[vb].type)>=32 && f->v[va].op==AIR_IMM))) return 0;
   if (air_unroll_iv_ref(f, p->header, va, &slot, &memory, &load, &width)) {
     if (!air_unroll_const_chain(f, p->header, vb, &p->bound,p->guarded)) return 0;
   } else if (air_unroll_iv_ref(f, p->header, vb, &slot, &memory, &load,
@@ -372,7 +373,7 @@ static int air_unroll_header(const AirFunction *f, AirUnrollPlan *p, int guarded
   if ((unsigned)cc > AIR_CC_UGE || slot >= f->nvars) return 0;
   AirType t = f->vars[slot].type;
   if (air_is_float_type(t)) return 0;
-  if (!memory && air_int_width(t) != 64) return 0;
+  if (!memory && air_int_width(t) < 32) return 0;
   if (memory && !width) return 0;
   for (unsigned i = b->start; i < b->end; i++) {
     if (f->v[i].op == AIR_LOAD && i == load) continue;

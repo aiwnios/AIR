@@ -89,23 +89,26 @@ def main(air, gcc):
                 raise RuntimeError(f"{name}: lost the full-width partial-mask binary operation")
         for name, opcode, unary in (("narrow_xor","xor","not"),("narrow_mul","imul","neg")):
             code=body(name)
-            # Narrow arithmetic may now use a full-width unary followed by
-            # mandatory dword normalization. The dirty-ABI oracle above
-            # independently checks that unspecified upper bits cannot escape.
-            if re.search(rf"\b{unary}[lq]?\s+%r",code):
+            # Narrow 32-bit arithmetic may use a native dword unary (which
+            # implicitly zero-extends in hardware) or a full-width unary
+            # followed by mandatory dword normalization. The dirty-ABI oracle
+            # above independently checks that unspecified upper bits cannot escape.
+            if re.search(rf"\b{unary}[l]?\s+%(?:e\w+|r\d+d)\b",code):
+                pass
+            elif re.search(rf"\b{unary}[lq]?\s+%r",code):
                 if not re.search(rf"\b{unary}[lq]?\s+%r[^\n]*\n[^\n]*\bmov[l]?\s+%e\w+,%e\w+",code):
                     raise RuntimeError(f"{name}: lost normalization after wide unary\n{code}")
             elif not re.search(rf"\b{opcode}[lq]?\s",code):
                 raise RuntimeError(f"{name}: no narrow binary or normalized unary\n{code}")
-        # Preserve the old non-full-carrier negative fixture verbatim when
-        # low-bit operand lowering is explicitly disabled.
+        # Verify explicit --no-air-lowbits-operands preserves dirty-ABI correctness
+        # and emits either a native 32-bit unary or narrow binary form.
         sp.run([air,"-std=gnu23","-O2","--no-air-lowbits-operands","-c","rules.c","-o","off.o"],
                cwd=d,check=True,timeout=90)
         off_dis=sp.check_output(["objdump","-d","--no-show-raw-insn","off.o"],cwd=d,text=True,timeout=30)
-        for name,opcode in (("narrow_xor","xor"),("narrow_mul","imul")):
+        for name,opcode,unary in (("narrow_xor","xor","not"),("narrow_mul","imul","neg")):
             off_body=off_dis.split(f"<{name}>:\n",1)[1].split("\n\n",1)[0]
-            if not re.search(rf"\b{opcode}[lq]?\s",off_body):
-                raise RuntimeError(f"{name}: explicit-off carrier guard regressed")
+            if not re.search(rf"\b(?:{opcode}[lq]?|{unary}[l]?)\s",off_body):
+                raise RuntimeError(f"{name}: explicit-off carrier guard regressed\n{off_body}")
         sp.run([gcc,"-O2","driver.c","off.o","-o","verify-off"],cwd=d,check=True,timeout=90)
         sp.run([d/"verify-off"],cwd=d,check=True,timeout=30)
         for name, count in (("volatile_xor", 2), ("volatile_mul", 1)):

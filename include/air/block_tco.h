@@ -162,7 +162,10 @@ static int air_tco_find_tail_call(const AirFunction *f, unsigned k,
 
   if (b->exit == AIR_RET) {
     unsigned r = b->result;
-    while (f->v[r].op == AIR_COPY) r = f->v[r].a;
+    while (f->v[r].op == AIR_COPY &&
+           (f->v[r].type == f->v[f->v[r].a].type ||
+            (air_int_width(f->v[r].type) == 64 && air_int_width(f->v[f->v[r].a].type) == 64)))
+      r = f->v[r].a;
     if (f->v[r].op == AIR_CALL) {
       for (unsigned i = r + 1; i < b->end; i++) {
         AirOp op = f->v[i].op;

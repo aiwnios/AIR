@@ -55,7 +55,9 @@ static inline bool air_shift_rotate_is_pow2_byte_width(unsigned bits) {
 static inline bool air_shift_rotate_desc_valid(AirShiftRotateDesc d) {
   if ((unsigned)d.op > AIR_ROTATE_ROR || (unsigned)d.mask_mode > AIR_SHIFT_MASK_WIDTH)
     return false;
-  if (d.carrier != AIR_I64 && d.carrier != AIR_U64)
+  if (d.carrier != AIR_I64 && d.carrier != AIR_U64 &&
+      !((d.carrier == AIR_I32 || d.carrier == AIR_U32) &&
+        d.bits == 32 && d.op <= AIR_SHIFT_SAR))
     return false;
   if (d.op == AIR_ROTATE_ROL || d.op == AIR_ROTATE_ROR) {
     /* Rotates are only defined on power-of-two byte widths and always use
@@ -78,7 +80,7 @@ static inline bool air_shift_rotate_desc_valid(AirShiftRotateDesc d) {
 static inline unsigned air_shift_rotate_normalize(void *ctx, AirScalarEmit emit,
                                                   unsigned val, unsigned bits,
                                                   bool is_signed, AirType carrier) {
-  if (bits >= 64)
+  if (bits >= 64 || air_int_width(carrier) == bits)
     return val;
   if (bits == 8 || bits == 16 || bits == 32) {
     return emit(ctx, air_integer_extend_bytes(val, bits / 8u, is_signed, carrier));

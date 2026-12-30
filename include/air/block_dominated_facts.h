@@ -51,7 +51,7 @@ typedef struct {
 static inline unsigned air_df_arg(const AirFunction *f,const AirDominatedFacts *d,
                                   unsigned id) {
   const AirValue *v=&f->v[id];
-  if(v->aux||v->symbol_kind||air_int_width(v->type)!=64)return 0;
+  if(v->aux||v->symbol_kind||air_int_width(v->type)<32)return 0;
   if(v->op==AIR_VGET && v->imm<AIR_DF_SLOTS && f->vars[v->imm].type==v->type)
     return d->arg[v->imm];
   if(v->op!=AIR_ARG || (f->param_f64&&f->param_f64[v->imm]) ||
@@ -181,14 +181,14 @@ static inline unsigned air_df_home(const AirFunction *f,const AirBlock *b,
                                    unsigned i,unsigned first){
   const AirValue *v=&f->v[i];
   if(v->op==AIR_ADD&&aa_numeric_imm(&f->v[v->b])&&!f->v[v->b].imm&&
-     air_int_width(v->type)==64&&air_int_width(f->v[v->b].type)==64){
+     air_int_width(v->type)>=32&&air_int_width(f->v[v->b].type)==air_int_width(v->type)){
     i=v->a;
     v=&f->v[i];
   }
   if(v->op==AIR_LOAD&&i+1<b->end&&f->v[i+1].op==AIR_VSET&&f->v[i+1].a==i)
     v=&f->v[++i];
   else if(v->op!=AIR_VGET)return 0;
-  if(v->imm<first||air_int_width(v->type)!=64||
+  if(v->imm<first||air_int_width(v->type)<32||
      !air_edge_slot_unchanged(f,i+1,b->end,v->imm))return 0;
   return (unsigned)v->imm+1;
 }
@@ -200,7 +200,7 @@ static inline int air_df_pair(const AirFunction *f,unsigned k,unsigned first,Air
   if(b->exit!=AIR_JNZ||b->target==air_jnz_false(b,k))return 0;
   unsigned inv,id=air_df_unwrap(f,b->result,&inv);
   const AirValue *v=&f->v[id];
-  if(v->op!=AIR_ICMP||air_int_width(v->type)!=64)return 0;
+  if(v->op!=AIR_ICMP||air_int_width(v->type)<32)return 0;
   p->lhs=air_df_home(f,b,v->a,first);
   p->rhs=air_df_home(f,b,v->b,first);
   p->test=(AirEdgeTest){id,(unsigned)air_local_cc_mask(v->aux)^(inv?7u:0u),

@@ -82,6 +82,10 @@ static const char *from_scalar(XL *x,CirType t){
   if(t.kind!=CIR_INT)fe_error(x->at,"x87 conversion from nonnumeric value");
   if((t.flags&CIR_UNSIGNED)&&t.bits==64)
     return basic(x,"from_u64",format("push %%rsi\nfildq (%%rsp)\ntest %%rsi,%%rsi\njns 1f\nfldt %s(%%rip)\nfaddp\n1: fstpt (%%rdi)\nadd $8,%%rsp",pow2(x,64)));
+  if(!(t.flags&CIR_BOOL)&&t.bits==32)
+    return (t.flags&CIR_UNSIGNED)
+      ? basic(x,"from_u32","mov %esi,%esi\npush %rsi\nfildq (%rsp)\nfstpt (%rdi)\nadd $8,%rsp")
+      : basic(x,"from_i32","movslq %esi,%rsi\npush %rsi\nfildq (%rsp)\nfstpt (%rdi)\nadd $8,%rsp");
   return basic(x,"from_i64","push %rsi\nfildq (%rsp)\nfstpt (%rdi)\nadd $8,%rsp");
 }
 /* The x86-64 baseline predates SSE3 FISTTP. Use only the original x87

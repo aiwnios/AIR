@@ -176,11 +176,14 @@ static int lane(const AirFunction *f, const uint8_t *uses, unsigned id, Lane *p,
     unsigned *idp = j ? &p->ld[j - 1] : &p->bin;
     const AirValue *v = &f->v[*idp];
     unsigned depth = 0;
-    while (v->op == AIR_ZEXT || v->op == AIR_SEXT) {
+    while (v->op == AIR_ZEXT || v->op == AIR_SEXT || v->op == AIR_COPY) {
       if (++depth > 4)
         return 0;
-      if (uses[*idp] != 1 || (v->aux != 1 && v->aux != 2 && v->aux != 4) ||
-          (unsigned)v->aux < w || air_int_width(v->type) < w * 8)
+      if (uses[*idp] != 1 || air_int_width(v->type) < w * 8 ||
+          air_int_width(f->v[v->a].type) < w * 8)
+        return 0;
+      if (v->op != AIR_COPY &&
+          ((v->aux != 1 && v->aux != 2 && v->aux != 4) || (unsigned)v->aux < w))
         return 0;
       p->ext[p->ne++] = *idp;
       *idp = v->a;

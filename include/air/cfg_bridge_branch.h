@@ -52,7 +52,7 @@ static inline bool air_cfg_prove_bridge_branch(const AirCfgSlotJoinGraph *g,unsi
   AirEdgeTest earlier,later;
   if (!air_edge_test(f,src,&earlier) || !air_edge_test(f,end,&later)) return false;
   const AirValue *first_read=&f->v[earlier.id], *last_read=&f->v[later.id];
-  if (air_int_width(first_read->type)!=64 || first_read->type!=last_read->type ||
+  if (air_int_width(first_read->type)<32 || first_read->type!=last_read->type ||
       first_read->imm!=last_read->imm)
     return false;
   unsigned slot=(unsigned)first_read->imm;

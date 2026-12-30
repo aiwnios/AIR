@@ -16,10 +16,10 @@ static inline int air_scalar_pure(AirOp op) {
 }
 static inline int air_scalar_load(const AirValue *v) {
   unsigned w=(unsigned)v->aux&15;
-  return v->op==AIR_LOAD && !v->symbol_kind && (v->type==AIR_U64||v->type==AIR_I64) &&
+  return v->op==AIR_LOAD && !v->symbol_kind && air_int_width(v->type)>=32 &&
       (w==1||w==2||w==4||w==8) && !((unsigned)v->aux&~31u);
 }
 static inline int air_scalar_store(const AirFunction *f,const AirValue *v,unsigned w) {
   return v->op==AIR_STORE && (unsigned)v->aux==w && !v->symbol_kind &&
-         air_int_width(f->v[v->b].type)==64;
+         air_int_width(f->v[v->b].type)>=32;
 }

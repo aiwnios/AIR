@@ -84,6 +84,8 @@ static unsigned ov_wide(Fn *s,CirOverflow op,unsigned a,unsigned b,unsigned addr
 }
 static unsigned lower_overflow(Fn *s,const CirInst *i,unsigned a,unsigned b){
   CirType l=s->values[i->a].type,r=s->values[i->b].type,t=i->call->arg_types[0];
+  if(!awide(l))a=widen_to_64(s,a,l);
+  if(!awide(r))b=widen_to_64(s,b,r);
   unsigned dst=get(s,i->call->args[0]);
   CirOverflow op=(CirOverflow)i->subop;
   return awide(l)||awide(r)||awide(t)?ov_wide(s,op,a,b,dst,l,r,t):ov_narrow(s,op,a,b,dst,l,r,t);

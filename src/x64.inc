@@ -852,11 +852,12 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
         if (f->nvars <= 64u) memset(srcs, 0, f->nvars * sizeof *srcs);
         for (unsigned v = 0; v < f->nvars; ++v) {
           AirType vt = f->vars[v].type;
-          if (vt == AIR_I64 || vt == AIR_U64 || vt == AIR_F64 || vt == AIR_BOOL) {
+          if (vt == AIR_I64 || vt == AIR_U64 || vt == AIR_I32 || vt == AIR_U32 ||
+              vt == AIR_F64 || vt == AIR_BOOL) {
             srcs[v] = (AirCrossSource){
                 .cir = v + 1u, .type = vt, .local = 1,
-                .bits = (vt == AIR_BOOL) ? 1u : 64u,
-                .is_unsigned = (vt == AIR_U64 || vt == AIR_BOOL) ? 1u : 0u};
+                .bits = (vt == AIR_BOOL) ? 1u : (vt == AIR_I32 || vt == AIR_U32) ? 32u : 64u,
+                .is_unsigned = (vt == AIR_U64 || vt == AIR_U32 || vt == AIR_BOOL) ? 1u : 0u};
           }
         }
         int use_res = tier_res > 0;

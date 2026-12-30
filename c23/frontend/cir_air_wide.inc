@@ -203,6 +203,8 @@ static bool wlower(Fn *s,const CirInst *i,unsigned *result){
   if(i->op==CIR_CALL||i->op==CIR_PARAM)return false; /* ABI adapter owns both boundaries */
   if(!awide(t)&&!awide(l)&&!awide(r))return false;
   unsigned a=i->a?get(s,i->a):0,b=i->b?get(s,i->b):0,z=rawimm(s,0);
+  if(i->a&&!awide(l))a=widen_to_64(s,a,l);
+  if(i->b&&!awide(r))b=widen_to_64(s,b,r);
   WPair x={0},y={0},out={z,z};
   if(awide(l))x=wread(s,a);
   if(awide(r))y=wread(s,b);

@@ -1738,6 +1738,17 @@ void air_cir_dump(FILE *out, const AirCirArena *a) {
   }
 }
 
+static inline bool cir_is_native_i32(const AirCirLowerPolicy *policy, AirCirType t) {
+  return policy->native_i32 && t.kind == AIR_CIR_TY_INT &&
+         !(t.flags & AIR_CIR_TF_BOOL) && t.bits == 32u && t.size == 4u;
+}
+
+static inline AirType cir_word_type(const AirCirLowerPolicy *policy, AirCirType t) {
+  if (cir_is_native_i32(policy, t))
+    return air_cir_type_is_unsigned(t) ? AIR_U32 : AIR_I32;
+  return air_cir_type_to_air_word(t, policy->default_int_carrier);
+}
+
 /* ---- Shared typed CIR -> AIR lowering consumer ---- */
 static unsigned cir_normalize_value(void *ctx, AirScalarEmit emit,
                                     const AirCirLowerPolicy *policy,
@@ -1747,6 +1758,8 @@ static unsigned cir_normalize_value(void *ctx, AirScalarEmit emit,
   if (t.kind == AIR_CIR_TY_BOOL || (t.flags & AIR_CIR_TF_BOOL))
     return air_lower_scalar_truth(ctx, emit, AIR_U64, AIR_U64, val);
   if (t.kind != AIR_CIR_TY_INT || t.bits >= 64u)
+    return val;
+  if (cir_is_native_i32(policy, t))
     return val;
   AirType at = air_cir_type_to_air_word(t, policy->default_int_carrier);
   if (t.bits == 8u || t.bits == 16u || t.bits == 32u) {
@@ -1818,7 +1831,7 @@ bool air_cir_lower_node(void *ctx, AirScalarEmit emit,
       return false;
     if (air_cir_type_is_int(st) && st.bits > 64u)
       return false;
-    AirType at = air_cir_type_to_air_word(vt, policy->default_int_carrier);
+    AirType at = cir_word_type(policy, vt);
     bool is_fp = air_cir_type_is_fp(st);
     bool is_uns = air_cir_type_is_unsigned(st);
     if (st.flags & AIR_CIR_TF_SEG_MASK) {
@@ -1834,6 +1847,8 @@ bool air_cir_lower_node(void *ctx, AirScalarEmit emit,
       });
       *result_out = is_fp
           ? emit(ctx, (AirValue){.op = AIR_BITCAST_I2F, .type = at, .a = bits})
+          : cir_is_native_i32(policy, vt)
+          ? emit(ctx, (AirValue){.op = AIR_COPY, .type = at, .a = bits})
           : cir_normalize_value(ctx, emit, policy, bits, vt);
       return true;
     }
@@ -1844,6 +1859,8 @@ bool air_cir_lower_node(void *ctx, AirScalarEmit emit,
           .op = AIR_X64_ATOMIC_LOAD, .type = AIR_U64, .a = a, .aux = (int)st.size});
       *result_out = is_fp
           ? emit(ctx, (AirValue){.op = AIR_BITCAST_I2F, .type = at, .a = old})
+          : cir_is_native_i32(policy, vt)
+          ? emit(ctx, (AirValue){.op = AIR_COPY, .type = at, .a = old})
           : cir_normalize_value(ctx, emit, policy, old, vt);
       return true;
     }
@@ -1872,6 +1889,8 @@ bool air_cir_lower_node(void *ctx, AirScalarEmit emit,
         return false;
       unsigned val = is_fp
           ? emit(ctx, (AirValue){.op = AIR_BITCAST_F2I, .type = AIR_U64, .a = b})
+          : cir_is_native_i32(policy, st)
+          ? emit(ctx, (AirValue){.op = AIR_ZEXT, .type = AIR_U64, .a = b, .aux = 4})
           : b;
       emit(ctx, (AirValue){
           .op = AIR_X64_SEG_STORE,
@@ -1887,15 +1906,17 @@ bool air_cir_lower_node(void *ctx, AirScalarEmit emit,
     if ((st.flags & AIR_CIR_TF_ATOMIC) || air_cir_mem_order_is_atomic(n->mem_order)) {
       if (!policy->use_x64_atomic_ops || !cir_valid_atomic_scalar(st))
         return false;
-      AirType at = air_cir_type_to_air_word(st, policy->default_int_carrier);
+      AirType at = cir_word_type(policy, st);
       unsigned val = is_fp
           ? emit(ctx, (AirValue){.op = AIR_BITCAST_F2I, .type = AIR_U64, .a = b})
+          : cir_is_native_i32(policy, st)
+          ? emit(ctx, (AirValue){.op = AIR_ZEXT, .type = AIR_U64, .a = b, .aux = 4})
           : b;
       unsigned old = emit(ctx, (AirValue){
           .op = AIR_X64_ATOMIC_EXCHANGE, .type = AIR_U64, .a = a, .b = val, .aux = (int)st.size});
       if (is_fp)
         (void)emit(ctx, (AirValue){.op = AIR_BITCAST_I2F, .type = at, .a = old});
-      else
+      else if (!cir_is_native_i32(policy, st))
         (void)cir_normalize_value(ctx, emit, policy, old, st);
       *result_out = 0;
       return true;
@@ -1914,7 +1935,7 @@ bool air_cir_lower_node(void *ctx, AirScalarEmit emit,
     if (!air_cir_type_is_scalar_int_or_ptr(vt))
       return false;
     bool is_signed = !air_cir_type_is_unsigned(vt);
-    AirType at = air_cir_type_to_air_word(vt, policy->default_int_carrier);
+    AirType at = cir_word_type(policy, vt);
     AirShiftRotateDesc desc = {
       .op = n->op == AIR_CIR_OP_SHL ? AIR_SHIFT_SHL
             : is_signed ? AIR_SHIFT_SAR : AIR_SHIFT_SHR,
@@ -1922,7 +1943,7 @@ bool air_cir_lower_node(void *ctx, AirScalarEmit emit,
       .is_signed = is_signed,
       .carrier = at,
       .mask_mode = AIR_SHIFT_MASK_NONE,
-      .normalize_result = policy->normalize_narrow != 0,
+      .normalize_result = policy->normalize_narrow != 0 && !cir_is_native_i32(policy, vt),
     };
     return air_lower_shift_rotate(ctx, emit, desc, a, b, result_out);
   }
@@ -1959,7 +1980,7 @@ bool air_cir_lower_node(void *ctx, AirScalarEmit emit,
     }
     if (!air_cir_type_is_scalar_int_or_ptr(vt))
       return false;
-    AirType at = air_cir_type_to_air_word(vt, policy->default_int_carrier);
+    AirType at = cir_word_type(policy, vt);
     bool is_uns = air_cir_type_is_unsigned(vt);
     bool unary = (n->op == AIR_CIR_OP_NEG || n->op == AIR_CIR_OP_BNOT);
     AirOp aop;
@@ -2041,12 +2062,12 @@ bool air_cir_lower_node(void *ctx, AirScalarEmit emit,
       bool from_fp = air_cir_type_is_fp(from) && (from.bits == 32u || from.bits == 64u);
       if (!from_scalar && !from_fp)
         return false;
-      AirType zt = air_cir_type_to_air_word(from, policy->default_int_carrier);
+      AirType zt = cir_word_type(policy, from);
       *result_out = air_lower_scalar_truth(ctx, emit, zt, AIR_U64, a);
       return true;
     }
     bool to_fp = air_cir_type_is_fp(to), from_fp = air_cir_type_is_fp(from);
-    AirType at = air_cir_type_to_air_word(to, policy->default_int_carrier);
+    AirType at = cir_word_type(policy, to);
     if (to_fp && from_fp) {
       if ((to.bits != 32u && to.bits != 64u) || (from.bits != 32u && from.bits != 64u))
         return false;
@@ -2070,6 +2091,24 @@ bool air_cir_lower_node(void *ctx, AirScalarEmit emit,
     } else if (!air_cir_type_is_scalar_int_or_ptr(from) ||
                !air_cir_type_is_scalar_int_or_ptr(to)) {
       return false;
+    } else if (cir_is_native_i32(policy, from) && !cir_is_native_i32(policy, to)) {
+      if (to.kind == AIR_CIR_TY_PTR || to.bits >= 64u) {
+        *result_out = emit(ctx, (AirValue){
+            .op = air_cir_type_is_unsigned(from) ? AIR_ZEXT : AIR_SEXT,
+            .type = at, .a = a, .aux = 4});
+        return true;
+      }
+      if (to.bits > 32u) {
+        a = emit(ctx, (AirValue){
+            .op = air_cir_type_is_unsigned(from) ? AIR_ZEXT : AIR_SEXT,
+            .type = air_cir_type_is_unsigned(from) ? AIR_U64 : AIR_I64,
+            .a = a, .aux = 4});
+      }
+    } else if (cir_is_native_i32(policy, to)) {
+      AirType ft = cir_word_type(policy, from);
+      *result_out = (ft == at)
+          ? a : emit(ctx, (AirValue){.op = AIR_COPY, .type = at, .a = a});
+      return true;
     }
     *result_out = cir_normalize_value(ctx, emit, policy, a, to);
     return true;

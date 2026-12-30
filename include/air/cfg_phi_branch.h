@@ -34,7 +34,7 @@ static inline bool air_cfg_match_phi_test(const AirFunction *f,unsigned head,
   if (f->v[read].op==AIR_IMM) { unsigned swap=read; read=bound; bound=swap; }
   const AirValue *r=&f->v[read], *k=&f->v[bound];
   if (r->op!=AIR_VGET || k->op!=AIR_IMM || r->type!=k->type ||
-      (r->type!=AIR_I64 && r->type!=AIR_U64))
+      air_int_width(r->type)<32)
     return false;
   *out=(AirCfgPhiTest){head,result,read,bound,b->target};
   return true;
@@ -67,18 +67,19 @@ static inline bool air_cfg_prove_phi_outcomes(const AirFunction *f,const AirCfgP
                                                 const AirCfgPhiOperands *p,AirCfgPhiBranch *out) {
   if (p->owner!=f || p->join!=t->head || p->read!=t->read || p->count<2 || p->count>AIR_CFG_MAX_BLOCKS)
     return false;
-  uint64_t key=f->v[t->bound].imm;
+  uint64_t mask_w=air_int_width(p->type)==32?UINT32_MAX:UINT64_MAX;
+  uint64_t key=f->v[t->bound].imm&mask_w;
   AirCc cc=f->v[t->result].aux;
   bool truth=false;
   for (unsigned i=0;i<p->count;i++) {
     const AirValue *v=&f->v[p->operands[i].value];
     bool equal;
-    if (v->op==AIR_IMM) equal=v->imm==key;
+    if (v->op==AIR_IMM) equal=(v->imm&mask_w)==key;
     else if (v->op==AIR_OR) {
       const AirValue *x=&f->v[v->a], *mask=&f->v[v->b];
       if (x->op==AIR_IMM) { const AirValue *swap=x; x=mask; mask=swap; }
       if (x->op!=AIR_ARG || mask->op!=AIR_IMM || x->type!=p->type ||
-          mask->type!=p->type || !(mask->imm&~key))
+          mask->type!=p->type || !((mask->imm&mask_w)&~key))
         return false;
       equal=false;
     } else return false;

@@ -303,11 +303,20 @@ static unsigned alloc_regabi(AbiBank *b,CirType t){
 static bool fp(CirType t){return t.kind==CIR_FLOAT;}
 static bool uns(CirType t){return t.kind==CIR_PTR || (t.flags&CIR_UNSIGNED);}
 static bool llvm_ext_type(CirType t){return t.kind==CIR_FLOAT&&t.bits==80&&t.size==16&&t.align==16&&!t.abi&&!t.flags;}
+static bool use_native_i32(const Fn *s){
+  return !s->llvm_module && s->target==CIR_TARGET_X86_64 &&
+         air_target_native_i32(AIR_TARGET_X64_SYSV);
+}
+static bool is_native_i32_type(const Fn *s,CirType t){
+  return use_native_i32(s) && t.kind==CIR_INT && !(t.flags&CIR_BOOL) &&
+         t.bits==32 && t.size==4;
+}
 static AirType word(Fn *s,CirType t) {
   if(s->llvm_module&&llvm_ext_type(t))return AIR_U64;
   if(awide(t))return AIR_U64; /* private address of the full two-limb value */
   if(fp(t)){if(t.bits==32)return AIR_F32;if(t.bits==64)return AIR_F64;}
   else if(t.kind==CIR_VOID)return AIR_U64;
+  else if(is_native_i32_type(s,t))return uns(t)?AIR_U32:AIR_I32;
   else if(t.kind==CIR_PTR || byref(t) || empty_abi(t) || (t.kind==CIR_INT && t.bits && t.bits<=64))return uns(t)?AIR_U64:AIR_I64;
   fe_error(s->at,"CIR backend: unsupported scalar ABI in %s (kind %u, %u bits)",s->src->name,t.kind,t.bits);
 }
@@ -335,7 +344,7 @@ static unsigned put(Fn *s,AirOp op,AirType type,unsigned a,unsigned b,int aux,ui
      previously emitted constant may have other users: never edit it. */
   if((op==AIR_ZEXT||op==AIR_SEXT)&&(aux==1||aux==2||aux==4)&&
      air_int_width(type)==64&&a<f->nv&&f->v[a].op==AIR_IMM&&
-     air_int_width(f->v[a].type)==64&&native_numeric_literals(s)){
+     air_int_width(f->v[a].type)>=32&&native_numeric_literals(s)){
     air_fold_un(op,aux,f->v[a].imm,&imm);
     op=AIR_IMM;a=b=0;aux=0;
   }
@@ -359,11 +368,20 @@ static unsigned truth(Fn *s,unsigned a,CirType t){
   if(s->llvm_module&&llvm_ext_type(t))return put(s,AIR_F80_TO,AIR_U64,a,0,AIR_F80_TRUTH,0);
   return air_lower_scalar_truth(s,cir_emit_scalar,word(s,t),AIR_U64,a);
 }
-/* Integer temporaries are canonical sign/zero-extended words. This also covers
-   non-power-of-two _BitInt widths, which cannot use a normal byte extension. */
+static unsigned widen_to_64(Fn *s,unsigned a,CirType from){
+  if(air_int_width(s->f.v[a].type)!=32)return a;
+  return put(s,uns(from)?AIR_ZEXT:AIR_SEXT,uns(from)?AIR_U64:AIR_I64,a,0,4,0);
+}
+/* Integer temporaries are canonical sign/zero-extended words, except on
+   targets with native 32-bit integer carriers (AIR_I32/AIR_U32). This also
+   covers non-power-of-two _BitInt widths, which cannot use a byte extension. */
 static unsigned normalize(Fn *s,unsigned a,CirType t) {
   if(t.kind!=CIR_INT||t.bits>=64)return a;
   if(t.flags&CIR_BOOL)return air_lower_scalar_truth(s,cir_emit_scalar,AIR_U64,AIR_U64,a);
+  if(is_native_i32_type(s,t)){
+    AirType want=word(s,t);
+    return s->f.v[a].type==want?a:put(s,AIR_COPY,want,a,0,0,0);
+  }
   if(t.bits==8||t.bits==16||t.bits==32){
     AirValue ext=air_integer_extend_bytes(a,t.bits/8,!uns(t),word(s,t));
     return put(s,ext.op,ext.type,ext.a,0,ext.aux,0);
@@ -578,6 +596,11 @@ static unsigned cast(Fn *s,unsigned a,CirType from,CirType to) {
   if(fp(to)&&fp(from))return to.bits==from.bits?a:put(s,AIR_FCONVERT,t,a,0,0,0);
   if(fp(to))return put(s,uns(from)?AIR_U2F:AIR_I2F,t,a,0,0,0);
   if(fp(from))a=put(s,uns(to)?AIR_F2U:AIR_F2I,t,a,0,0,0);
+  else if(air_int_width(s->f.v[a].type)==32&&air_int_width(t)==64){
+    if(to.kind==CIR_PTR||to.bits>=64)
+      return put(s,uns(from)?AIR_ZEXT:AIR_SEXT,t,a,0,4,0);
+    if(to.bits>32)a=widen_to_64(s,a,from);
+  }
   return normalize(s,a,to);
 }
 static AirStackArg memory_arg(Fn *s,CirType t){
@@ -945,7 +968,10 @@ static bool lower_rotate(Fn *s,const CirBlock *b,size_t k,unsigned *out){
      !rotate_count(b,(size_t)(l-b->inst),l->b,w,&lc)||rc+lc!=w||
      !rotate_input(s,b,k,r->a,l->a,w))return false;
   s->stored_local=0;
-  *out=put(s,AIR_X64_ROR_IMM,AIR_U64,get(s,r->a),0,(int)((w<<8)|rc),0);
+  unsigned rsrc=get(s,r->a);
+  if(air_int_width(s->f.v[rsrc].type)==32)rsrc=put(s,AIR_ZEXT,AIR_U64,rsrc,0,4,0);
+  unsigned ror=put(s,AIR_X64_ROR_IMM,AIR_U64,rsrc,0,(int)((w<<8)|rc),0);
+  *out=normalize(s,ror,i->type);
   return true;
 }
 /* Narrow wrapping arithmetic observes only its low result-width bits from
@@ -1027,6 +1053,7 @@ static unsigned lower_vector(Fn *s,const CirInst *i){
   if(i->op==CIR_VECTOR_SPLAT){
     unsigned vb=i->type.size;
     unsigned sc=get(s,i->a);
+    if(air_int_width(s->f.v[sc].type)==32)sc=put(s,AIR_ZEXT,AIR_U64,sc,0,4,0);
     return put_vec(s,AIR_V128_SPLAT_RR,vb,sc,0,0,i->imm);
   }
   if(i->op==CIR_VECTOR_MEM){
@@ -1133,6 +1160,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
       uint8_t off=s->regword_local[i->a].byte_off;
       unsigned sz=(unsigned)i->type.size;
       unsigned val=get(s,i->b);
+      if(air_int_width(s->f.v[val].type)==32)val=put(s,AIR_ZEXT,AIR_U64,val,0,4,0);
       if(!off&&sz==a->width){
         if(sz<8)val=put(s,AIR_ZEXT,AIR_U64,val,0,(int)sz,0);
         regword_write(s,a,val);
@@ -1304,14 +1332,21 @@ static unsigned lower(Fn *s,const CirInst *i) {
   case CIR_VECTOR_MOVEMASK:
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"x86-64 SIMD intrinsic is not supported for this target");
     return put(s,AIR_X64_V128_MOVEMASK,AIR_U64,a,0,0,0);
-  case CIR_X64_BMI:
+  case CIR_X64_BMI: {
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"x86-64 BMI intrinsic is not supported for this target");
-    if(air_x64_bmi_operation((unsigned)i->imm)==AIR_BMI_TZCNT)
-      return put(s,AIR_X64_TZCNT,AIR_U64,a,0,(int)air_x64_bmi_width((unsigned)i->imm),0);
-    return put(s,AIR_X64_BMI,AIR_U64,a,b,(int)i->imm,0);
-  case CIR_X64_CRC32:
+    if(air_int_width(s->f.v[a].type)==32)a=put(s,AIR_ZEXT,AIR_U64,a,0,4,0);
+    if(i->b&&air_int_width(s->f.v[b].type)==32)b=put(s,AIR_ZEXT,AIR_U64,b,0,4,0);
+    unsigned res=air_x64_bmi_operation((unsigned)i->imm)==AIR_BMI_TZCNT
+        ? put(s,AIR_X64_TZCNT,AIR_U64,a,0,(int)air_x64_bmi_width((unsigned)i->imm),0)
+        : put(s,AIR_X64_BMI,AIR_U64,a,b,(int)i->imm,0);
+    return normalize(s,res,t);
+  }
+  case CIR_X64_CRC32: {
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"x86-64 CRC32 intrinsic is not supported for this target");
-    return put(s,AIR_X64_CRC32,AIR_U64,a,b,(int)i->imm,0);
+    if(air_int_width(s->f.v[a].type)==32)a=put(s,AIR_ZEXT,AIR_U64,a,0,4,0);
+    if(air_int_width(s->f.v[b].type)==32)b=put(s,AIR_ZEXT,AIR_U64,b,0,4,0);
+    return normalize(s,put(s,AIR_X64_CRC32,AIR_U64,a,b,(int)i->imm,0),t);
+  }
   case CIR_VECTOR_MOVNTDQ:{
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"x86-64 SIMD intrinsic is not supported for this target");
     CirType src=s->values[i->b].type;
@@ -1352,7 +1387,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
       return put(s,AIR_LOAD,AIR_U64,wop(s,AIR_ADD,fp,rawimm(s,8)),0,8,0);
     return fp;
   }
-  case CIR_BIT_INTRINSIC:return bit_word(s,(FeBitOp)i->imm,a,l);
+  case CIR_BIT_INTRINSIC:return normalize(s,bit_word(s,(FeBitOp)i->imm,a,l),t);
   case CIR_VA_START:
     if(s->target!=CIR_TARGET_X86_64&&s->target!=CIR_TARGET_AARCH64&&s->target!=CIR_TARGET_RV64)fe_error(i->loc,"va_start/stdarg is not supported for this target");
     put(s,AIR_SYSV_VA_START,AIR_U64,a,0,0,0);return 0;
@@ -1397,6 +1432,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
     return put(s,AIR_STACK_ALLOC,AIR_U64,a,0,(int)i->hi,0);
   case CIR_CONST:
     /* Do not materialize an unused raw constant before its normalization. */
+    if(is_native_i32_type(s,t))
+      return put(s,AIR_IMM,at,0,0,0,i->imm&UINT32_MAX);
     if(t.kind==CIR_INT&&!(t.flags&CIR_BOOL)&&(t.bits==8||t.bits==16||t.bits==32)&&
        native_numeric_literals(s)){
       uint64_t bits;
@@ -1504,6 +1541,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
     if(t.flags&CIR_SEG_MASK){
       if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"named address-space segments are only supported on x86-64");
       if(fp(t))b=put(s,AIR_BITCAST_F2I,AIR_U64,b,0,0,0);
+      else if(air_int_width(s->f.v[b].type)==32)b=put(s,AIR_ZEXT,AIR_U64,b,0,4,0);
       put(s,AIR_X64_SEG_STORE,AIR_U64,a,b,(int)n,(t.flags&CIR_SEG_GS)!=0);
       return 0;
     }
@@ -1554,7 +1592,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
       .is_signed=is_signed,
       .carrier=at,
       .mask_mode=AIR_SHIFT_MASK_NONE,
-      .normalize_result=true,
+      .normalize_result=!is_native_i32_type(s,t),
     };
     if(!air_lower_shift_rotate(s,cir_emit_scalar,desc,a,b,&out))
       fe_error(s->at,"CIR backend: invalid integer shift descriptor (width %u)",t.bits);
@@ -2025,6 +2063,7 @@ static void prepare(Fn *s) {
         s->rematerialize_frame=false;
       /* Physical frame introspection exposes addresses not expressed in CIR. */
       if(i->op==CIR_FRAME_ADDRESS){s->forward_local_stores=false;s->has_frame_address=true;all_locals_no_escape=false;}
+      if(!s->llvm_module&&cir_returns_twice(i))s->f.has_setjmp=1;
       if(cir_returns_twice(i)||cir_opaque_memory_barrier(i)||i->op==CIR_FRAME_ADDRESS||
          i->op==CIR_RETURN_ADDRESS||i->op==CIR_ALLOCA||i->op==CIR_VLA_ALLOC||
          i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||
@@ -2658,13 +2697,15 @@ static void translate(Fn *s) {
     /* Multi-way terminators lower from the shared typed switch table when
        staging captured one; otherwise the legacy CIR dispatch below runs. */
     bool term_shared=false;
+    unsigned sw_val=term->op==CIR_SWITCH
+        ?widen_to_64(s,get(s,term->a),s->values[term->a].type):0;
     if(term->op==CIR_SWITCH&&s->shared_cir&&shared_cursor>0){
       const AirCirNode *sn=shared_node_at(s,term,shared_cursor,(uint32_t)(j+1));
       CirSharedSwitchCtx swx={s,out};
       AirCirLowerPolicy pol=s->target==CIR_TARGET_X86_64
           ?air_cir_policy_c23_x64():air_cir_policy_c23_generic();
       pol.emit_switch=cir_emit_shared_switch;
-      if(sn)term_shared=air_cir_lower_terminator(s->shared_cir,&swx,&pol,sn,get(s,term->a));
+      if(sn)term_shared=air_cir_lower_terminator(s->shared_cir,&swx,&pol,sn,sw_val);
     }
     if(!term_shared)switch(term->op){
     case CIR_JUMP:out->exit=term_exit;out->target=s->blockmap[term_yes];break;
@@ -2675,7 +2716,7 @@ static void translate(Fn *s) {
       if(d->count>AIR_MAX_VALUES-start||
          !air_switch_reserve(f,f->nswitches+1,start+(unsigned)d->count))
         fe_error(term->loc,"CIR to AIR: cannot allocate switch in %s",c->name);
-      out->exit=AIR_SWITCH;out->target=f->nswitches++;out->result=get(s,term->a);
+      out->exit=AIR_SWITCH;out->target=f->nswitches++;out->result=sw_val;
       f->switches[out->target]=(AirSwitch){start,(unsigned)d->count,s->blockmap[d->fallback]};
       for(size_t n=0;n<d->count;n++){
         const CirSwitchCase *cs=d->cases+n;

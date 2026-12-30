@@ -120,7 +120,11 @@ static AirLocalBits air_local_bits_depth(const AirFunction *f, const AirValue *v
                                          int depth) {
   AirLocalBits k={0,0};
   if (air_is_float_type(v->type)) return k;
-  if (v->op==AIR_IMM) return (AirLocalBits){~v->imm,v->imm};
+  unsigned vw=air_int_width(v->type);
+  if (v->op==AIR_IMM) {
+    uint64_t im=vw==32?(v->imm&UINT32_MAX):v->imm;
+    return (AirLocalBits){~im,im};
+  }
   if (air_is_boolean(v)) return (AirLocalBits){~UINT64_C(1),0};
   if (v->op==AIR_ZEXT ||
       (v->op==AIR_LOAD && !(v->aux&~15))) {
@@ -129,7 +133,26 @@ static AirLocalBits air_local_bits_depth(const AirFunction *f, const AirValue *v
       k.zero=UINT64_MAX<<(width*8);
     return k;
   }
-  if (depth<=0 || air_int_width(v->type)!=64) return k;
+  if (depth<=0 || (vw!=32 && vw!=64)) return k;
+  if (v->op==AIR_COPY) {
+    unsigned aw=air_int_width(f->v[v->a].type);
+    AirLocalBits ka=air_local_bits_depth(f,&f->v[v->a],depth-1);
+    if (vw==32) {
+      k.zero=ka.zero|(UINT64_MAX<<32);
+      k.one=ka.one&UINT32_MAX;
+    } else if (aw==64) {
+      k=ka;
+    } else if (aw==32 && f->v[v->a].type==AIR_U32) {
+      k.zero=ka.zero|(UINT64_MAX<<32);
+      k.one=ka.one&UINT32_MAX;
+    } else if (aw==32 && f->v[v->a].type==AIR_I32) {
+      k.zero=ka.zero&UINT32_MAX;
+      k.one=ka.one&UINT32_MAX;
+      if ((ka.zero>>31)&1u) k.zero|=UINT64_MAX<<32;
+      else if ((ka.one>>31)&1u) k.one|=UINT64_MAX<<32;
+    }
+    return k;
+  }
   if (v->op==AIR_AND || v->op==AIR_OR || v->op==AIR_XOR) {
     AirLocalBits ka=air_local_bits_depth(f,&f->v[v->a],depth-1);
     AirLocalBits kb=air_local_bits_depth(f,&f->v[v->b],depth-1);
@@ -143,9 +166,11 @@ static AirLocalBits air_local_bits_depth(const AirFunction *f, const AirValue *v
       k.zero=(ka.zero&kb.zero)|(ka.one&kb.one);
       k.one=(ka.zero&kb.one)|(ka.one&kb.zero);
     }
+    if (vw==32) { k.zero|=UINT64_MAX<<32; k.one&=UINT32_MAX; }
   } else if ((v->op==AIR_SHR || v->op==AIR_SHL) && f->v[v->b].op==AIR_IMM) {
-    unsigned sh=(unsigned)(f->v[v->b].imm&63u);
+    unsigned sh=(unsigned)(f->v[v->b].imm&(vw==32?31u:63u));
     AirLocalBits ka=air_local_bits_depth(f,&f->v[v->a],depth-1);
+    if (vw==32) { ka.zero|=UINT64_MAX<<32; ka.one&=UINT32_MAX; }
     if (v->op==AIR_SHR) {
       uint64_t top=sh?(UINT64_MAX<<(64-sh)):0;
       k.zero=top|(ka.zero>>sh);
@@ -155,11 +180,13 @@ static AirLocalBits air_local_bits_depth(const AirFunction *f, const AirValue *v
       k.zero=low|(ka.zero<<sh);
       k.one=ka.one<<sh;
     }
+    if (vw==32) { k.zero|=UINT64_MAX<<32; k.one&=UINT32_MAX; }
   } else if (v->op==AIR_SELECT) {
     AirLocalBits kb=air_local_bits_depth(f,&f->v[v->b],depth-1);
     AirLocalBits kc=air_local_bits_depth(f,&f->v[v->c],depth-1);
     k.zero=kb.zero&kc.zero;
     k.one=kb.one&kc.one;
+    if (vw==32) { k.zero|=UINT64_MAX<<32; k.one&=UINT32_MAX; }
   } else if (v->op==AIR_SEXT && (v->aux==1 || v->aux==2 || v->aux==4)) {
     /* The upper bits repeat the sign bit: they are known zero when it is
      * known zero and known one when it is known one. */
@@ -170,6 +197,7 @@ static AirLocalBits air_local_bits_depth(const AirFunction *f, const AirValue *v
     k.one=ka.one&low;
     if ((ka.zero>>sign)&1u) k.zero|=~low;
     else if ((ka.one>>sign)&1u) k.one|=~low;
+    if (vw==32) { k.zero|=UINT64_MAX<<32; k.one&=UINT32_MAX; }
   }
   return k;
 }
@@ -237,7 +265,9 @@ static inline int air_local_factor_products(AirFunction *f, const AirBlock *blk,
 static uint64_t air_local_s32_ceiling(const AirFunction *f, const AirValue *v,
                                      unsigned depth) {
   const uint64_t limit = UINT64_C(1) << 31;
-  if (air_int_width(v->type) != 64) return limit;
+  if (air_int_width(v->type) < 32) return limit;
+  if (depth && v->op == AIR_COPY)
+    return air_local_s32_ceiling(f, &f->v[v->a], depth - 1);
   uint64_t ceiling;
   if (depth && (v->op == AIR_ADD || v->op == AIR_MUL)) {
     uint64_t a = air_local_s32_ceiling(f, &f->v[v->a], depth - 1);
@@ -264,6 +294,15 @@ static inline unsigned air_local_extend(AirFunction *f, const AirBlock *b,
   if (air_int_width(ext->type)!=64 || air_is_float_type(v->type)) return i;
   unsigned width=(unsigned)ext->aux;
   if (width!=1 && width!=2 && width!=4) return i;
+  /* Peel a narrowing 64->32 AIR_COPY beneath a 32-bit extension so patterns
+   * like (uint64_t)(uint32_t)(a * b) expose the 64-bit producer directly to
+   * downstream x64 32-bit op narrowing (x64_alu_feeds_zext32). */
+  if (width==4 && v->op==AIR_COPY && air_int_width(v->type)==32 &&
+      v->a>=b->start && v->a<ext->a && air_int_width(f->v[v->a].type)==64) {
+    ext->a=v->a;
+    air_local_new_use(uses,ext->a);
+    v=&f->v[ext->a];
+  }
 #if AIR_COMBINE_EXT_MASK
   /* An extension observes only the low width bytes, so a preceding mask
    * that keeps every one of them is transparent. */
@@ -2237,8 +2276,10 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
       }
     }
     AirLocalBits k=air_local_bits(f,a);
+    unsigned cmp_w=air_int_width(a->type);
+    uint64_t cu=cmp_w==32?(c&UINT32_MAX):c;
     int eq=v->aux==AIR_CC_EQ, ne=v->aux==AIR_CC_NE;
-    if ((eq || ne) && ((c&k.zero) || (~c&k.one))) {
+    if ((eq || ne) && ((cu&k.zero) || (~cu&k.one))) {
       air_local_imm(v,ne);
       return i;
     }
@@ -2246,16 +2287,16 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
       uint64_t lo=k.one, hi=~k.zero;
       switch (v->aux) {
       case AIR_CC_ULT:
-        if (hi<c || lo>=c) air_local_imm(v,hi<c);
+        if (hi<cu || lo>=cu) air_local_imm(v,hi<cu);
         break;
       case AIR_CC_ULE:
-        if (hi<=c || lo>c) air_local_imm(v,hi<=c);
+        if (hi<=cu || lo>cu) air_local_imm(v,hi<=cu);
         break;
       case AIR_CC_UGT:
-        if (lo>c || hi<=c) air_local_imm(v,lo>c);
+        if (lo>cu || hi<=cu) air_local_imm(v,lo>cu);
         break;
       case AIR_CC_UGE:
-        if (lo>=c || hi<c) air_local_imm(v,lo>=c);
+        if (lo>=cu || hi<cu) air_local_imm(v,lo>=cu);
         break;
       default: break;
       }
@@ -2283,13 +2324,13 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
       }
     }
     if (v->op==AIR_ICMP && (eq || ne) && a->op==AIR_AND &&
-        (c==0 ? (air_local_fold_sign_bit_zero(f,blk,uses,i) ||
-                 (ne && air_local_fold_zero32_bit(f,blk,uses,i)))
-              : air_local_fold_one_hot_compare(f,blk,uses,i))) return i;
+        (cu==0 ? (air_local_fold_sign_bit_zero(f,blk,uses,i) ||
+                  (ne && air_local_fold_zero32_bit(f,blk,uses,i)))
+               : air_local_fold_one_hot_compare(f,blk,uses,i))) return i;
     if (v->op==AIR_ICMP && (eq || ne) && a->op==AIR_AND &&
         air_local_fold_shifted_mask_compare(f,blk,uses,i)) return i;
     /* x & 1 is already 0/1: its NE-zero comparison is the value itself. */
-    if ((eq || ne) && a->op==AIR_AND && !c && a->type==v->type) {
+    if ((eq || ne) && a->op==AIR_AND && !cu && a->type==v->type) {
       unsigned x=a->a, mask=a->b;
       if (f->v[x].op==AIR_IMM) { unsigned t=x; x=mask; mask=t; }
       if (f->v[mask].op==AIR_IMM && f->v[mask].type==a->type &&

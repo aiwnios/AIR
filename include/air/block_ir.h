@@ -2615,6 +2615,22 @@ static unsigned air_convert_ret_diamonds(AirFunction *f, AirAllocation *a) {
   for (unsigned pass = 0; pass < 4; pass++) {
     int did = 0;
     for (unsigned k = f->nb; k-- > 0;) {
+      AirExit h_ex = bs_init ? bs.blocks[k].exit : f->block[k].exit;
+      unsigned h_res = bs_init ? bs.blocks[k].result : f->block[k].result;
+      const AirValue *hv = bs_init ? bs.v : f->v;
+      unsigned h_nv = bs_init ? bs.nv : f->nv;
+      /* Leave multi-predecessor join blocks testing a slot against an
+       * immediate for air_rewrite_repeated_test_join / loop_test, which can
+       * eliminate the comparison completely instead of lowering it to CMOV. */
+      if (pred[k] > 1 && h_ex == AIR_JNZ && h_res < h_nv) {
+        const AirValue *cv = &hv[h_res];
+        if (cv->op == AIR_VGET ||
+            (cv->op == AIR_ZERO && cv->a < h_nv && hv[cv->a].op == AIR_VGET) ||
+            (cv->op == AIR_ICMP && cv->a < h_nv && cv->b < h_nv &&
+             ((hv[cv->a].op == AIR_VGET && hv[cv->b].op == AIR_IMM) ||
+              (hv[cv->b].op == AIR_VGET && hv[cv->a].op == AIR_IMM))))
+          continue;
+      }
       AirDiamondArms arms;
       if (bs_init) {
         if (!air_find_pure_diamond_arms_bs(&bs, pred, k, &arms)) continue;
@@ -2796,10 +2812,16 @@ static inline int air_edge_test(const AirFunction *f, const AirBlock *b,
     mask = ((mask & 1u) << 2) | (mask & 2u) | ((mask & 4u) >> 2);
   }
   const AirValue *v = &f->v[id], *c = &f->v[lit];
+  unsigned vw = air_int_width(v->type);
   if (v->op != AIR_VGET || c->op != AIR_IMM ||
-      air_int_width(v->type) != 64 || air_int_width(c->type) != 64)
+      (vw != 32 && vw != 64) || air_int_width(c->type) != vw)
     return 0;
-  *t = (AirEdgeTest){id, mask, air_local_cc_family(cmp->aux), c->imm};
+  int fam = air_local_cc_family(cmp->aux);
+  uint64_t imm = vw == 32
+      ? (fam == 1 ? (uint64_t)(int64_t)(int32_t)(uint32_t)c->imm
+                  : (c->imm & UINT32_MAX))
+      : c->imm;
+  *t = (AirEdgeTest){id, mask, fam, imm};
   return 1;
 }
 
@@ -3595,8 +3617,22 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
       const AirValue *rhs = arity >= 2 ? &f->v[v->b] : a;
 
       if (v->op == AIR_COPY) {
-        if (a->type == v->type || (!air_is_float_type(a->type) && !air_is_float_type(v->type))) {
+        if (a->type == v->type ||
+            (air_int_width(a->type) == 64 && air_int_width(v->type) == 64)) {
           source[i] = v->a;
+          continue;
+        }
+        if (a->op == AIR_IMM && !a->symbol_kind &&
+            air_int_width(v->type) == 32 && air_int_width(a->type) >= 32) {
+          v->op = AIR_IMM;
+          v->a = 0;
+          v->b = 0;
+          v->c = 0;
+          v->aux = 0;
+          v->imm = (v->type == AIR_I32)
+              ? (uint64_t)(int64_t)(int32_t)a->imm
+              : (uint64_t)(uint32_t)a->imm;
+          v->flags = 0;
           continue;
         }
       }

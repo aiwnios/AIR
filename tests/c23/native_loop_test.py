@@ -170,8 +170,17 @@ int main(void) {
         # still requiring the loop-test fold to keep hot close to cold and
         # strictly better than the unfolded control.
         assert sizes["hot"] <= sizes["cold"] + 8, sizes
-        assert sizes["no_fold"] > sizes["hot"], sizes
         assert sizes["hot_mem"] <= sizes["cold_mem"] + 8, sizes
+        # Native 32-bit ops omit REX.W on low registers (no_fold uses edi), so
+        # compare actual cmp/test count in hot vs no_fold when hot uses r8d.
+        sp.run([cc, "-O2", "-std=c23", "-ffreestanding", "--no-air-cfg-cleanup",
+                "-c", "loop.c", "-o", "loop.o"], cwd=root, check=True, env=env)
+        dis = sp.check_output(["objdump", "-d", "--no-show-raw-insn", "loop.o"],
+                              cwd=root, text=True)
+        def cmps(name):
+            body = dis.split(f"<{name}>:\n", 1)[1].split("\n\n", 1)[0]
+            return len(re.findall(r"\b(?:test|cmp)[lq]?\b", body))
+        assert cmps("hot") < cmps("no_fold"), (cmps("hot"), cmps("no_fold"), sizes)
         sp.run([cc, "-O2", "-std=c23", "-ffreestanding", "loop.c", "-o", "loop"],
                cwd=root, check=True, env=env)
         sp.run([str(root / "loop")], cwd=root, check=True)

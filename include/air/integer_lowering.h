@@ -3,14 +3,6 @@
 #include "air/block_ir.h"
 #include <limits.h>
 
-/* Targets that natively codegen AIR_I32 / AIR_U32 SSA values and AirVars
- * without widening them to AIR_U64 + ZEXT/SEXT in integer legalization.
- * Sibling backends (AArch64, RV64, Wasm, s390x, E2K) can opt in here once
- * their native 32-bit emitters and allocators are wired up. */
-static inline int air_target_native_i32(AirTarget target) {
-  return target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64;
-}
-
 /* Legalize narrow integer SSA values to canonical low bits in GPRs. The
  * target allocators continue to choose their own physical registers. */
 static int narrow_int(AirType type) {

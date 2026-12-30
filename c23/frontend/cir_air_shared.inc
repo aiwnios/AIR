@@ -508,6 +508,7 @@ static bool cir_try_lower_shared_apter(Fn *s, const CirInst *i,
   AirCirLowerPolicy policy = s->target == CIR_TARGET_X86_64
       ? air_cir_policy_c23_x64() : air_cir_policy_c23_generic();
   policy.signed_nsw = s->wrapv ? 0u : 1u;
+  policy.native_i32 = use_native_i32(s) ? 1u : 0u;
   AirCirType lhs_ty = i->a ? cir_type_to_shared(s->values[i->a].type)
                            : air_cir_type_void();
   s->cur_shared_id = sn->idx;

@@ -26,14 +26,15 @@ static int air_vp_iv_ops(const AirFunction *f, const AirBlock *b, int header) {
   if (b->end <= b->start || b->end-b->start > AIR_CV_MAX_BODY) return 0;
   for (unsigned i=b->start;i<b->end;i++) {
     const AirValue *v=f->v+i;
-    if (v->symbol_kind || (v->type!=AIR_U64 && v->type!=AIR_I64 && v->type!=AIR_BOOL))
+    if (v->symbol_kind || (!air_int_width(v->type) && v->type!=AIR_BOOL))
       return 0;
     int arity=air_arity(v->op);
     if ((arity>=1 && (v->a<b->start || v->a>=i)) ||
         (arity>=2 && (v->b<b->start || v->b>=i))) return 0;
     switch (v->op) {
     case AIR_VGET: case AIR_VSET:
-      if (v->imm>=f->nvars || f->vars[v->imm].type!=AIR_U64 || v->type!=AIR_U64 || v->aux)
+      if (v->imm>=f->nvars || air_int_width(f->vars[v->imm].type)<32 ||
+          v->type!=f->vars[v->imm].type || v->aux)
         return 0;
       break;
     case AIR_COPY:
@@ -46,7 +47,7 @@ static int air_vp_iv_ops(const AirFunction *f, const AirBlock *b, int header) {
       if (!header) return 0;
       break;
     case AIR_ADD: case AIR_SUB: case AIR_AND: case AIR_OR: case AIR_XOR:
-      if (header || v->type!=AIR_U64 || v->aux) return 0;
+      if (header || air_int_width(v->type)<32 || v->aux) return 0;
       break;
     default: return 0;
     }
@@ -181,7 +182,7 @@ static unsigned air_vp_iv_lane(AirFunction *w, unsigned bytes, int lane,
       .vec_bytes=bytes,.a=a,.b=b,.aux=lane,.imm=8u|(control<<8)});
 }
 static void air_vp_iv_init(AirFunction *w, const AirVpPlan *p) {
-  unsigned n=air_vec_emit(w,(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=p->index});
+  unsigned n=air_vp_vget_u64(w,p->index);
   unsigned one=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=1});
   unsigned m=air_vec_emit(w,(AirValue){.op=AIR_SUB,.type=AIR_U64,.a=n,.b=one});
   unsigned vb=p->vector_bytes, a=air_vp_iv_splat(w,vb,n), b=air_vp_iv_splat(w,vb,m);
@@ -220,9 +221,9 @@ static unsigned air_vp_iv_chunk(AirFunction *w,const AirFunction *f,const AirVpP
     iv=air_vp_iv_lane(w,p->vector_bytes,AIR_LANE_SUB,iv,stride,0);
   }
   air_vp_slot(w,AIR_VSET,w->nvars-2,iv);
-  unsigned n=air_vec_emit(w,(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=p->index});
+  unsigned n=air_vp_vget_u64(w,p->index);
   unsigned step=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=p->step});
   unsigned next=air_vec_emit(w,(AirValue){.op=AIR_SUB,.type=AIR_U64,.a=n,.b=step});
-  air_vec_emit(w,(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=next,.imm=p->index});
+  air_vp_vset_u64(w,p->index,next);
   return next;
 }

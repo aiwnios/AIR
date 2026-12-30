@@ -795,7 +795,8 @@ static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCr
   if (private_slots)
     for (unsigned a = 0; a < f->nvars; a++) {
       AirType t = f->vars[a].type;
-      x->eligible[a] = t == AIR_I64 || t == AIR_U64 || t == AIR_F64 || t == AIR_BOOL;
+      x->eligible[a] = t == AIR_I64 || t == AIR_U64 || t == AIR_I32 || t == AIR_U32 ||
+                       t == AIR_F64 || t == AIR_BOOL;
     }
   if (simd)
     for (unsigned a = 0; a < f->nvars; a++)
@@ -989,7 +990,8 @@ static inline unsigned air_cross_block_read(AirCrossLower *l, unsigned id, unsig
   if (air_cross_has_split(l, id))
     return air_cross_read_at(l, id, b);
   if (!l->snapshots || d->bytes || !d->home ||
-      (d->type != AIR_U64 && d->type != AIR_I64 && d->type != AIR_BOOL &&
+      (d->type != AIR_U64 && d->type != AIR_I64 &&
+       d->type != AIR_U32 && d->type != AIR_I32 && d->type != AIR_BOOL &&
        d->type != AIR_F64 && d->type != AIR_F32) ||
       air_cross_literal(l->x, id) || l->loan_id == id)
     return air_cross_read(l, id);

@@ -16,7 +16,7 @@ static int jam_increment(const AirFunction *f, unsigned id, unsigned slot,
                          int counter, unsigned *delta) {
   const AirValue *v = f->v;
   if (counter)
-    while (v[id].op == AIR_SEXT && v[id].aux == 4) id = v[id].a;
+    while ((v[id].op == AIR_SEXT && v[id].aux == 4) || v[id].op == AIR_COPY) id = v[id].a;
   if (v[id].op != AIR_ADD) return 0;
   unsigned a = v[id].a, b = v[id].b;
   if (v[a].op != AIR_VGET || v[a].imm != slot ||
@@ -37,7 +37,7 @@ static int jam_count(const AirFunction *f, AirUnrollPlan *p, unsigned pointer,
   unsigned iv = 0, ptr = 0;
   for (unsigned i = b->start; i < b->end; i++) {
     const AirValue *v = &f->v[i];
-    if (air_int_width(v->type) != 64) return 0;
+    if (air_int_width(v->type) < 32) return 0;
     if (v->op == AIR_VSET) {
       if (v->imm == p->slot) {
         if (iv++ || !jam_increment(f, v->a, p->slot, 1, delta)) return 0;
@@ -61,6 +61,10 @@ static int jam_address(const AirValue *v, unsigned id, unsigned pointer,
   if (v[base].op != AIR_VGET || v[base].imm != pointer ||
       v[mul].op != AIR_MUL) return 0;
   unsigned j = v[mul].a, scale = v[mul].b;
+  while ((v[j].op == AIR_SEXT && v[j].aux == 4) ||
+         (v[j].op == AIR_ZEXT && v[j].aux == 4) ||
+         v[j].op == AIR_COPY)
+    j = v[j].a;
   return v[j].op == AIR_VGET && v[j].imm == column &&
          v[scale].op == AIR_IMM && v[scale].imm == width;
 }
@@ -82,7 +86,7 @@ static int jam_body(const AirFunction *f, const AirUnrollPlan *inner,
       !jam_address(v, store->a, pointer, inner->slot, width)) return 0;
   unsigned load = UINT_MAX;
   for (unsigned i = b->start; i < b->end - 1; i++) {
-    if (air_int_width(v[i].type) != 64 && !air_is_float_type(v[i].type)) return 0;
+    if (air_int_width(v[i].type) < 32 && !air_is_float_type(v[i].type)) return 0;
     switch (v[i].op) {
     case AIR_LOAD:
       if (load != UINT_MAX || v[i].aux != store->aux ||
@@ -94,7 +98,7 @@ static int jam_body(const AirFunction *f, const AirUnrollPlan *inner,
       /* Only the load address may vary between rows. */
       if (load != UINT_MAX) return 0;
       break;
-    case AIR_IMM: case AIR_ADD: case AIR_SUB: case AIR_MUL:
+    case AIR_IMM: case AIR_COPY: case AIR_ADD: case AIR_SUB: case AIR_MUL:
     case AIR_NEG: case AIR_BNOT: case AIR_XOR: case AIR_AND: case AIR_OR:
     case AIR_SEXT: case AIR_ZEXT: case AIR_FNEG:
       break;

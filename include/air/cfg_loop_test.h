@@ -100,11 +100,17 @@ static inline bool air_cfg_loop_test_fact(const AirFunction *f, const AirBlock *
     mask = ((mask & 1u) << 2) | (mask & 2u) | ((mask & 4u) >> 2);
   }
   const AirValue *v = &f->v[id], *c = &f->v[lit];
-  if (c->op != AIR_IMM || air_int_width(v->type) != 64 ||
-      air_int_width(c->type) != 64)
+  unsigned vw = air_int_width(v->type);
+  if (c->op != AIR_IMM || (vw != 32 && vw != 64) ||
+      air_int_width(c->type) != vw)
     return false;
   if (inverted) mask ^= 7; /* zero(cmp) is the complementary outcome set. */
-  *out = (AirEdgeTest){id, mask, air_local_cc_family(cmp->aux), c->imm};
+  int fam = air_local_cc_family(cmp->aux);
+  uint64_t imm = vw == 32
+      ? (fam == 1 ? (uint64_t)(int64_t)(int32_t)(uint32_t)c->imm
+                  : (c->imm & UINT32_MAX))
+      : c->imm;
+  *out = (AirEdgeTest){id, mask, fam, imm};
   *observed = id;
   return true;
 }
@@ -133,7 +139,7 @@ static inline bool air_cfg_loop_walk_edge(const AirFunction *f, const uint64_t *
     unsigned observed = 0;
     if (air_cfg_loop_test_fact(f, b, &test, &observed)) {
       unsigned this_arm = b->target == toward ? AIR_CFG_EDGE_TAKEN
-                        : toward == cur + 1 ? AIR_CFG_EDGE_NOT_TAKEN : 0;
+                        : toward == air_jnz_false(b, cur) ? AIR_CFG_EDGE_NOT_TAKEN : 0;
       if (!this_arm) return false;
       if (!have_test) {
         e.test = test;
@@ -186,7 +192,9 @@ static inline AirEdgeTest air_cfg_loop_value_test(const AirFunction *f, unsigned
   if (value >= f->nv) return none;
   const AirValue *v = &f->v[value];
   if (v->type != type) return none;
-  if (v->op == AIR_IMM) return (AirEdgeTest){0, v->imm == key ? 2u : 5u, 0, key};
+  uint64_t mask_w = air_int_width(type) == 32 ? UINT32_MAX : UINT64_MAX;
+  uint64_t k = key & mask_w;
+  if (v->op == AIR_IMM) return (AirEdgeTest){0, (v->imm & mask_w) == k ? 2u : 5u, 0, k};
   if (v->op != AIR_OR) return none;
   const AirValue *x = &f->v[v->a], *m = &f->v[v->b];
   if (x->op == AIR_IMM) {
@@ -195,9 +203,9 @@ static inline AirEdgeTest air_cfg_loop_value_test(const AirFunction *f, unsigned
     m = swap;
   }
   if (x->op != AIR_ARG || m->op != AIR_IMM || x->type != type || m->type != type ||
-      !(m->imm & ~key))
+      !((m->imm & mask_w) & ~k))
     return none;
-  return (AirEdgeTest){0, 5u, 0, key};
+  return (AirEdgeTest){0, 5u, 0, k};
 }
 
 /* Query and prove the complete incoming edge set of one loop header. The
@@ -221,9 +229,11 @@ static inline bool air_cfg_prove_loop_test(const AirFunction *f, unsigned head,
   if (!air_cfg_loop_test_entry(&cfg, pred, head)) return false;
 
   AirCfgLoopTest p = {.owner = f, .test = t, .type = f->v[t.read].type};
+  uint64_t qimm = air_int_width(p.type) == 32 ? (f->v[t.bound].imm & UINT32_MAX)
+                                              : f->v[t.bound].imm;
   p.query = (AirEdgeTest){t.read,
                           f->v[t.result].aux == AIR_CC_EQ ? 2u : 5u, 0,
-                          f->v[t.bound].imm};
+                          qimm};
   p.preheader = pred[head] & ~cfg.members[head];
   p.latch = pred[head] & cfg.members[head];
   uint64_t work = pred[head];

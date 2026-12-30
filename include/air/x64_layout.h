@@ -2046,6 +2046,7 @@ static int x64_alu_feeds_zext32(const AirFunction *f, const AirAllocation *a,
       z->op != AIR_ZEXT || z->aux != 4 || z->a != op_id || air_int_width(z->type) != 64)
     return 0;
   for (unsigned j = op_id + 1; j < ext; ++j) {
+    if (!a->last[j]) continue;
     const AirValue *u = &f->v[j];
     int n = air_arity(u->op);
     if (n < 0 || u->op == AIR_CALL || u->op == AIR_RAW_ASM ||
@@ -5744,7 +5745,7 @@ static X64LowStoreSinks x64_store_only_loads(const AirFunction *f,const X64Layou
   for(unsigned i=b->end;i-- > b->start;) {
     const AirValue *v=&f->v[i];
     const uint64_t bit=x64_block_use_bit(b,i);
-    if(v->op==AIR_LOAD && air_int_width(v->type)==64) {
+    if(v->op==AIR_LOAD && air_int_width(v->type)>=32) {
       if(v->aux==1||v->aux==(1|16))l8|=bit;
       if(v->aux==(2|16))l16|=bit;
       if(v->aux==(4|16))l32|=bit;
@@ -5761,8 +5762,8 @@ static X64LowStoreSinks x64_store_only_loads(const AirFunction *f,const X64Layou
        * selector rules can assume the load already performed it. */
       const AirValue *p=&f->v[v->a];
       int dead_normalize=(v->op==AIR_SEXT||v->op==AIR_ZEXT) &&
-        (v->aux==1||v->aux==2||v->aux==4) && air_int_width(v->type)==64 && !(uses&bit) &&
-        p->op==AIR_LOAD && p->aux==(v->aux|(v->op==AIR_SEXT?16:0)) && air_int_width(p->type)==64;
+        (v->aux==1||v->aux==2||v->aux==4) && air_int_width(v->type)>=32 && !(uses&bit) &&
+        p->op==AIR_LOAD && p->aux==(v->aux|(v->op==AIR_SEXT?16:0)) && air_int_width(p->type)>=32;
       if(!dead_normalize)reject|=lhs;
       uses|=lhs;
     }
@@ -5835,6 +5836,7 @@ static inline unsigned x64_peel_ext_copies(const AirFunction *f,unsigned id) {
   for(unsigned n=0;n<8 && id<f->nv && f->v[id].op==AIR_COPY;n++) {
     unsigned src=f->v[id].a;
     if(src>=id) break;
+    if(air_int_width(f->v[id].type)==64 && air_int_width(f->v[src].type)==32) break;
     id=src;
   }
   return id;
@@ -5850,6 +5852,9 @@ static inline int x64_val_already_zext(const AirFunction *f, unsigned id, int w)
     unsigned lw = (unsigned)p->aux & 15u;
     return !((unsigned)p->aux & (16u | 32u)) && lw > 0 && lw <= (unsigned)w;
   }
+  case AIR_COPY:
+    return w == 4 && air_int_width(p->type) == 64 &&
+           p->a < f->nv && f->v[p->a].type == AIR_U32;
   case AIR_ZEXT:
     return p->aux > 0 && p->aux <= w;
   case AIR_ICMP: case AIR_FCMP: case AIR_ZERO:
@@ -5894,6 +5899,9 @@ static inline int x64_val_already_sext(const AirFunction *f, unsigned id, int w)
     if ((unsigned)p->aux & 16u) return lw > 0 && lw <= (unsigned)w;
     return lw > 0 && lw < (unsigned)w;
   }
+  case AIR_COPY:
+    return w == 4 && air_int_width(p->type) == 64 &&
+           p->a < f->nv && f->v[p->a].type == AIR_I32;
   case AIR_SEXT:
     return p->aux > 0 && p->aux <= w;
   case AIR_ZEXT:
@@ -5901,6 +5909,16 @@ static inline int x64_val_already_sext(const AirFunction *f, unsigned id, int w)
   case AIR_ICMP: case AIR_FCMP: case AIR_ZERO:
   case AIR_X64_CTZ: case AIR_X64_TZCNT: case AIR_X64_BSR32: case AIR_X64_BSR64:
     return 1;
+  case AIR_IMM:
+    if (p->symbol_kind) return 0;
+    if (air_int_width(p->type) == 32) return (uint32_t)p->imm <= smax;
+    return (int64_t)p->imm >= -(int64_t)(smax + 1u) && (int64_t)p->imm <= (int64_t)smax;
+  case AIR_ADD: case AIR_MUL:
+    /* Native 32-bit ADD/MUL implicitly zero-extends [31:0] -> [63:32]. When the
+     * bounded nonnegative ceiling is provably < 2^31, the hardware zero-extension
+     * already equals the 64-bit sign extension, eliminating redundant movsxd. */
+    return w == 4 && air_int_width(p->type) == 32 &&
+           air_local_s32_ceiling(f, p, 4) < (UINT64_C(1) << 31);
   case AIR_AND:
     return (p->a < f->nv && f->v[p->a].op == AIR_IMM && f->v[p->a].imm <= smax) ||
            (p->b < f->nv && f->v[p->b].op == AIR_IMM && f->v[p->b].imm <= smax);
@@ -5919,7 +5937,8 @@ static inline int x64_value_nonneg_u64(const AirFunction *f, unsigned id) {
   for (unsigned n = 0; n < 8 && id < f->nv; n++) {
     const AirValue *p = &f->v[id];
     if (p->op == AIR_COPY) {
-      if (p->a >= id) return 0;
+      if (p->a >= id || air_int_width(p->type) != air_int_width(f->v[p->a].type))
+        return 0;
       id = p->a;
       continue;
     }
@@ -5983,16 +6002,21 @@ static inline int x64_has_seg_move_at(const AirFunction *f,
  * sole consumer in the same home: last[] alone cannot exclude an earlier
  * full-width use. Keep the allocator's definitions and reads intact. */
 static inline int x64_adjacent_zext32(const AirFunction *f, const AirAllocation *a,
-                                      const X64Layout *L, const AirBlock *b, unsigned i) {
-  if (i + 1 >= b->end || a->last[i] != i + 2 || a->reg[i] < 0 ||
-      a->reg[i] != a->reg[i + 1] || !a->last[i + 1]) return 0;
-  const AirValue *z = f->v + i + 1;
+                                      const X64Layout *L, const AirBlock *b, unsigned i,
+                                      unsigned *z_out) {
+  unsigned j = i + 1;
+  while (j < b->end && !a->last[j]) ++j;
+  if (j >= b->end || a->last[i] != j + 1 || a->reg[i] < 0 ||
+      a->reg[i] != a->reg[j] || !a->last[j]) return 0;
+  const AirValue *z = f->v + j;
   if (z->op != AIR_ZEXT || z->a != i || z->aux != 4 ||
       air_int_width(z->type) != 64 || air_int_width(f->v[i].type) != 64 ||
-      x64_has_seg_move_at(f, a, i + 1)) return 0;
+      x64_has_seg_move_at(f, a, j)) return 0;
   /* The selected SSA object can also feed an edge or another view. */
   const X64RaBinding *ra = L->holes ? L->holes->residency : NULL;
-  return !ra || (ra->sole_local_read && ra->sole_local_read(ra->ctx, i, i + 1));
+  if (ra && (!ra->sole_local_read || !ra->sole_local_read(ra->ctx, i, j))) return 0;
+  if (z_out) *z_out = j;
+  return 1;
 }
 
 static inline int x64_is_zero_emit_node(const AirFunction *f,
@@ -7522,9 +7546,11 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         }
         /* ADD/SUB and bitwise operations commute with low-word truncation.
          * Never publish dword flags as a test of the original qword. */
-        if (wide && combine_zext32 && v->op != AIR_MUL && x64_adjacent_zext32(f, a, L, b, i)) {
+        unsigned z_idx = UINT_MAX;
+        if (wide && combine_zext32 && v->op != AIR_MUL &&
+            x64_adjacent_zext32(f, a, L, b, i, &z_idx)) {
           wide = 0;
-          zext32_at = i + 1;
+          zext32_at = z_idx;
         }
         int commutes = v->op != AIR_SUB;
         unsigned op_lhs = v->a, op_rhs = v->b;
@@ -7664,9 +7690,10 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           /* A narrower shift masks its count modulo 32. Right shifts
            * can also bring high bits into the low word. */
           unsigned count = (unsigned)f->v[v->b].imm & (is_i32 ? 31u : 63u);
+          unsigned z_idx = UINT_MAX;
           int narrow = is_i32 || (combine_zext32 && v->op == AIR_SHL && count && count < 32 &&
-                                  x64_adjacent_zext32(f, a, L, b, i));
-          if (!is_i32 && narrow) zext32_at = i + 1;
+                                  x64_adjacent_zext32(f, a, L, b, i, &z_idx));
+          if (!is_i32 && narrow) zext32_at = z_idx;
           x64_shift_imm_width(s, ext, dst, (uint8_t)count, !narrow);
         } else {
           unsigned work = (dst == 1 /* rcx */) ? L->tmp0 : dst;
