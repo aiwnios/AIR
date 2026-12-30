@@ -4428,10 +4428,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       !m->lto&&!options->pgo_gen_path&&!options->pgo_use_path&&!verify_placement&&
       options->schedule!=CIR_SCHEDULE_FAST&&mod_target==CIR_TARGET_X86_64&&!wasm_target;
   bool loop_forward=loop_candidate&&air_features_test(&options->features,AIR_OPT_FEATURE_LOOP_FORWARD);
-  bool dominated_facts=options&&options->features_valid&&options->aggressive_aot&&
-      air_features_test(&options->features,AIR_OPT_FEATURE_DOMINATED_FACTS)&&
-      !m->lto&&options->global_regalloc&&!options->pgo_gen_path&&!options->pgo_use_path&&
-      !verify_placement&&mod_target==CIR_TARGET_X86_64&&!wasm_target;
+  /* Explicit dominated-facts uses the same native O2+ candidate gate as
+   * loop forwarding; ordinary O2/O3 need no aggressive-tier side effects. */
+  bool dominated_facts=loop_candidate&&
+      air_features_test(&options->features,AIR_OPT_FEATURE_DOMINATED_FACTS);
   const bool sched_hazard_cert=mod_target!=CIR_TARGET_X86_64&&
       !(options&&air_features_test(&options->features,AIR_OPT_FEATURE_NO_SCHED_HAZARD_CERT));
   bool retain_values=options&&options->aggressive_aot&&!m->lto&&

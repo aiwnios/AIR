@@ -112,6 +112,18 @@ int main(void) {
         r=orig; check(observe(&r),&r);
         r=orig; check(atomic_word(&r),&r);
     }
+    /* Character reads may alias the position or limit itself. In the first
+       case an increment can change the next byte read by scan(). */
+    for (W n=0;n<=sizeof(W);n++) for (W start=0;start<=n+1;start++) {
+        for (unsigned limit=1;limit<=256;limit*=2) {
+            Range r={start,n,NULL};
+            r.data=(const unsigned char *)&r.pos;
+            check(scan(&r,limit),&r);
+            r=(Range){start,n,NULL};
+            r.data=(const unsigned char *)&r.end;
+            check(scan(&r,limit),&r);
+        }
+    }
     printf("%lu\n",sum);
     return 0;
 }
@@ -145,7 +157,6 @@ def main(cc, host):
         base = build()
         assert result() == reference
         assert base == build(off) == build(on, off)
-        assert build(tier="-O3") == build(on, tier="-O3")
         assert build("-DNEGATIVE_ONLY") == build(on, "-DNEGATIVE_ONLY")
         enabled = build(on)
         assert enabled != base and result() == reference
@@ -156,6 +167,23 @@ def main(cc, host):
                    for line in reports), reports
         assert all(" scan:" in line or " advance:" in line for line in reports), reports
         print(*reports, sep="\n")
+        # Ordinary O3 can now request the same bounded proof explicitly.
+        # Preserve default/veto equivalence and independently check the
+        # runtime oracle and no-hit object parity in the ordinary tier.
+        for tier, regalloc in (("-O3", ()), ("-O2", ("--air-global-regalloc",))):
+            base = build(*regalloc, tier=tier)
+            assert result() == reference
+            assert base == build(*regalloc, off, tier=tier) == build(*regalloc, on, off, tier=tier)
+            enabled = build(*regalloc, on, tier=tier)
+            assert enabled != base and result() == reference
+            assert build(*regalloc, off, on, tier=tier) == enabled
+            assert build(*regalloc, "-DNEGATIVE_ONLY", tier=tier) == build(*regalloc, on, "-DNEGATIVE_ONLY", tier=tier)
+            run(cc, tier, *regalloc, on, "--air-opt-stats", "-S", src, "-o", asm)
+            reports = [line for line in asm.read_text().splitlines() if "AIR dominated facts" in line]
+            assert any(" scan:" in line and "fields=2" in line for line in reports), reports
+            assert all(" scan:" in line or " advance:" in line for line in reports), reports
+        # O2 without explicit whole-function allocation still declines.
+        assert build(tier="-O2") == build(on, tier="-O2")
     return 0
 
 

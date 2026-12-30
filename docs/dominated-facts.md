@@ -1,7 +1,8 @@
 # Dominated argument and memory facts
 
-Use `aircc -O3-aggressive --air-dominated-facts` for the experimental
-x86-64 SysV C AOT path. `--no-air-dominated-facts` explicitly disables it.
+Use `aircc -O3 --air-dominated-facts` (or `-O3-aggressive`) for the experimental
+x86-64 SysV C AOT path. The pass requires whole-function register allocation;
+`-O2 --air-global-regalloc --air-dominated-facts` requests that combination explicitly. `--no-air-dominated-facts` explicitly disables it.
 The last option wins. The default is off, including at the aggressive tier.
 The request uses typed feature ID 34. With `-S --air-opt-stats`, successful
 trials report folded branches, new field homes, replaced loads and threaded
@@ -58,3 +59,25 @@ The once-reused content pointer still reloads. A trial with three homes
 caused the allocator to reserve a stack frame for the terminal comparison.
 These counts describe the generated path. Runtime profitability needs
 separate measurement.
+
+### Ordinary O3 explicit request (cb7bfa57 baseline)
+
+On the pinned formatter-free cJSON parse/traverse/free workload, the existing
+pass folds two repeated null checks and replaces four loads in
+`buffer_skip_whitespace`, reducing the helper from 85 to 68 bytes while
+retaining every offset store. The modified `-O3` driver with the flag disabled
+produced the exact baseline cJSON object. Seven same-core A/A/B/GCC rotations
+(12 iterations each, all identical output, sibling activity at most 4.8%)
+gave median B/A cycles -2.88%, instructions -1.31%, branches -2.04%, and
+internal elapsed time -2.19%; A/A cycles +0.17% and instructions unchanged.
+GCC remains faster. This is a workload-specific result, not a default policy.
+
+Nine upstream translation units (cJSON, SQLite, two Lua units, zlib, xxHash,
+LZ4, QOI, minimp3) over three A/A/B rotations gave identical A/A objects;
+only cJSON and zlib changed with the option. Weighted retired compile
+instructions rose 0.035% median (A/A -0.001%); CPU and wall are within the
+noisy A/A variation. Explicit opt-in remains appropriate until more runtime
+and cost evidence is available. The driver regression now checks ordinary O3,
+O2 with explicit whole-function allocation, veto parity, and a byte read
+aliasing the position/limit fields themselves, in addition to the prior
+proofs and aggressive-tier tests.
