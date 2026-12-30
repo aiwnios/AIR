@@ -974,13 +974,15 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
                   w->block[bk].exit = AIR_JMP;
                   w->block[bk].result = 0;
                   w->block[bk].target = guard_bk;
+                  air_block_clear_jnz_false(&w->block[bk]);
+                  unsigned orig_ft = is_jnz ? air_jnz_false(&orig_b, bk) : bk + 1;
                   w->block[guard_bk] = (AirBlock){.start = g_start, .end = g_end, .exit = AIR_JNZ, .result = okc, .target = simd_bk, .line = line};
                   w->block[scal_bk]  = (AirBlock){.start = sc_start, .end = sc_end, .exit = orig_b.exit, .result = sc_res, .target = orig_b.target, .line = orig_b.line};
                   if (is_jnz)
-                    w->block[scal_bk + 1] = (AirBlock){.start = sc_end, .end = sc_end, .exit = AIR_JMP, .target = bk + 1, .line = orig_b.line};
+                    w->block[scal_bk + 1] = (AirBlock){.start = sc_end, .end = sc_end, .exit = AIR_JMP, .target = orig_ft, .line = orig_b.line};
                   w->block[simd_bk]  = (AirBlock){.start = sm_start, .end = sm_end, .exit = orig_b.exit, .result = sm_res, .target = orig_b.target, .line = orig_b.line};
                   if (is_jnz)
-                    w->block[simd_bk + 1] = (AirBlock){.start = sm_end, .end = sm_end, .exit = AIR_JMP, .target = bk + 1, .line = orig_b.line};
+                    w->block[simd_bk + 1] = (AirBlock){.start = sm_end, .end = sm_end, .exit = AIR_JMP, .target = orig_ft, .line = orig_b.line};
                   w->nb += add_b;
                   if (w->vars != f->vars) free((void *)w->vars);
                   w->vars = new_vars;

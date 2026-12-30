@@ -355,7 +355,8 @@ static int air_vp_cfg_build(const AirFunction *f, AirVpCfg *c) {
       if (b->target < nb) c->pred_off[b->target]++;
     } else if (b->exit == AIR_JNZ) {
       if (b->target < nb) c->pred_off[b->target]++;
-      if (k + 1 < nb && k + 1 != b->target) c->pred_off[k + 1]++;
+      unsigned ft = air_jnz_false(b, k);
+      if (ft < nb && ft != b->target) c->pred_off[ft]++;
     } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
       const AirSwitch *sw = &f->switches[b->target];
       if (sw->default_block < nb) c->pred_off[sw->default_block]++;
@@ -384,7 +385,8 @@ static int air_vp_cfg_build(const AirFunction *f, AirVpCfg *c) {
       if (b->target < nb) c->pred_src[cur[b->target]++] = k;
     } else if (b->exit == AIR_JNZ) {
       if (b->target < nb) c->pred_src[cur[b->target]++] = k;
-      if (k + 1 < nb && k + 1 != b->target) c->pred_src[cur[k + 1]++] = k;
+      unsigned ft = air_jnz_false(b, k);
+      if (ft < nb && ft != b->target) c->pred_src[cur[ft]++] = k;
     } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
       const AirSwitch *sw = &f->switches[b->target];
       if (sw->default_block < nb) c->pred_src[cur[sw->default_block]++] = k;
@@ -451,7 +453,7 @@ static int air_vp_cfg_dominates(const AirVpCfg *c, const AirFunction *f,
       if (v == node) return 0;
       if (v < c->nb && !c->vis[v]) { c->vis[v] = 1; c->queue[qt++] = v; }
     } else if (b->exit == AIR_JNZ) {
-      unsigned vs[2] = {b->target, u + 1};
+      unsigned vs[2] = {b->target, air_jnz_false(b, u)};
       for (unsigned j = 0; j < 2; ++j) {
         unsigned v = vs[j];
         if (v == node) return 0;
@@ -1224,7 +1226,8 @@ static int air_vp_match_cfg(const AirFunction *f, const AirVpCfg *cfg,
 #define AIR_VP_REJ(r) do { p->reject_reason = (r); return 0; } while (0)
   p->reject_reason = "cfg_unknown";
   const AirBlock *h = &f->block[head];
-  if (h->exit != AIR_JNZ || h->target == head + 1 || h->end - h->start > 24)
+  unsigned h_ft = h->exit == AIR_JNZ ? air_jnz_false(h, head) : UINT_MAX;
+  if (h->exit != AIR_JNZ || h->target == h_ft || h->end - h->start > 24)
     AIR_VP_REJ("cfg_header_exit");
   unsigned rel_id;
   int invert;
@@ -1236,12 +1239,12 @@ static int air_vp_match_cfg(const AirFunction *f, const AirVpCfg *cfg,
   int inclusive = 0;
   switch (cmp->aux) {
   case AIR_CC_SLT: case AIR_CC_ULT: body = h->target; break;
-  case AIR_CC_SGE: case AIR_CC_UGE: body = head + 1; break;
+  case AIR_CC_SGE: case AIR_CC_UGE: body = h_ft; break;
   case AIR_CC_SLE: case AIR_CC_ULE: body = h->target; inclusive = 1; break;
-  case AIR_CC_SGT: case AIR_CC_UGT: body = head + 1; inclusive = 1; break;
+  case AIR_CC_SGT: case AIR_CC_UGT: body = h_ft; inclusive = 1; break;
   default: AIR_VP_REJ("cfg_header_cc");
   }
-  if (invert) body = body == h->target ? head + 1 : h->target;
+  if (invert) body = body == h->target ? h_ft : h->target;
   if (!body || body == head || !air_vp_cfg_pred_is1(cfg, body, head)) AIR_VP_REJ("cfg_body_pred");
 
   /* `head` must have exactly two unique predecessors: unique dominating `pre`
@@ -1289,12 +1292,12 @@ static int air_vp_match_cfg(const AirFunction *f, const AirVpCfg *cfg,
     } else {
       int to_latch = (b->exit == AIR_JMP && b->target == latch) ||
                      (b->exit == AIR_NEXT && body + 1 == latch) ||
-                     (b->exit == AIR_JNZ && (b->target == latch || body + 1 == latch));
+                     (b->exit == AIR_JNZ && (b->target == latch || air_jnz_false(b, body) == latch));
       if (!to_latch || !air_vp_cfg_pred_is1(cfg, latch, body)) AIR_VP_REJ("cfg_interior_rot");
       is_search_cfg = b->exit == AIR_JNZ;
     }
-  } else if (b->exit == AIR_JNZ && b->target != body + 1 && latch != body) {
-    unsigned t_edge = b->target, fl_edge = body + 1;
+  } else if (b->exit == AIR_JNZ && b->target != air_jnz_false(b, body) && latch != body) {
+    unsigned t_edge = b->target, fl_edge = air_jnz_false(b, body);
     int t_in = 0, fl_in = 0;
     for (unsigned i = 0; i < nmembers; ++i) {
       if (members[i] == t_edge) t_in = 1;
@@ -1486,8 +1489,9 @@ static int air_vp_slot_live_at(const AirFunction *f, const AirVpCfg *cfg,
       if (b->target < cfg->nb && !cfg->vis[b->target]) {
         cfg->vis[b->target] = 1; cfg->queue[qt++] = b->target;
       }
-      if (u + 1 < cfg->nb && !cfg->vis[u + 1]) {
-        cfg->vis[u + 1] = 1; cfg->queue[qt++] = u + 1;
+      unsigned ft = air_jnz_false(b, u);
+      if (ft < cfg->nb && !cfg->vis[ft]) {
+        cfg->vis[ft] = 1; cfg->queue[qt++] = ft;
       }
     } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
       const AirSwitch *sw = &f->switches[b->target];
@@ -1540,7 +1544,7 @@ static int air_vp_match_countdown(const AirFunction *f, const AirVpCfg *cfg,
   if (latch == UINT_MAX || pre == UINT_MAX || pre == head ||
       !air_vp_cfg_dominates(cfg, f, pre, head))
     return 0;
-  unsigned loop_exit = latch + 1;
+  unsigned loop_exit = air_jnz_false(&f->block[latch], latch);
   if (loop_exit >= f->nb || loop_exit == head) return 0;
 
   unsigned members[AIR_VP_MAX_LOOP_BLKS];
@@ -3761,7 +3765,7 @@ static int air_vp_match_sums(const AirFunction *f, const AirVpCfg *cfg,
   const AirBlock *h = f->block + head;
   unsigned rel;
   int invert;
-  if (h->exit != AIR_JNZ || !h->target || h->target == head + 1 ||
+  if (h->exit != AIR_JNZ || !h->target || h->target == air_jnz_false(h, head) ||
       !air_vp_sum_ops(f, head, 1) || !air_cv_relation(f, h->result, &rel, &invert) ||
       invert) return 0;
   const AirValue *cmp = f->v + rel, *idx = f->v + cmp->a, *limit = f->v + cmp->b;
@@ -6206,6 +6210,9 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
         } else if ((out.exit == AIR_JMP || out.exit == AIR_JNZ) &&
                    out.target == p->head) {
           out.target = guard;
+        } else if (out.exit == AIR_JNZ && (out.flags & AIR_BLOCK_EXPLICIT_FALSE) &&
+                   out.target_false == p->head) {
+          out.target_false = guard;
         } else {
           goto fail;
         }
@@ -6214,6 +6221,10 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
           (out.exit == AIR_JMP || out.exit == AIR_JNZ) &&
           out.target == p->head)
         out.target = scalar_header;
+      if (p->append_trampoline && k == p->latch &&
+          out.exit == AIR_JNZ && (out.flags & AIR_BLOCK_EXPLICIT_FALSE) &&
+          out.target_false == p->head)
+        out.target_false = scalar_header;
       w->block[w->nb++] = out;
     }
     if (!air_vp_emit_vec_blocks(w, f, p, guard, scalar_header, p->loop_exit, resident)) goto fail;
@@ -6233,8 +6244,8 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
       out.end = w->nv;
       if (air_exit_has_value(out.exit)) out.result = st + (out.result - hb->start);
       w->block[w->nb++] = out;
-      /* Fallthrough forwarder from cloned scalar_header to original head + 1. */
-      w->block[w->nb++] = (AirBlock){w->nv, w->nv, 0, p->head + 1, AIR_JMP, 0};
+      /* Fallthrough forwarder from cloned scalar_header to original false target. */
+      w->block[w->nb++] = (AirBlock){w->nv, w->nv, 0, air_jnz_false(hb, p->head), AIR_JMP, 0};
     }
   } else {
     /* Insert-before-header mode: guard sits at block[p->head]. */
@@ -6262,6 +6273,12 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
       if (out.exit == AIR_JMP || out.exit == AIR_JNZ) {
         if (k == p->pre && out.target == p->head) out.target = guard;
         else out.target = air_cv_shift(p->head, out.target, inserted);
+      }
+      if (out.exit == AIR_JNZ && (b->flags & AIR_BLOCK_EXPLICIT_FALSE)) {
+        if (k == p->pre && b->target_false == p->head)
+          air_block_set_jnz_false(&out, guard);
+        else
+          air_block_set_jnz_false(&out, air_cv_shift(p->head, b->target_false, inserted));
       }
       w->block[w->nb++] = out;
     }
@@ -6468,11 +6485,11 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
     if (use_append) {
       const AirBlock *pb = &f->block[p.pre];
       if (pb->exit == AIR_JNZ && pb->target != p.head) {
-        if (p.pre + 1 != p.head) {
+        if (air_jnz_false(pb, p.pre) != p.head) {
           if (trace_rej) fprintf(stderr, "AIR_CV_REJECT reason=append_pre_exit head=%u nb=%u nv=%u\n", h, f->nb, f->nv);
           continue;
         }
-        use_tramp = 1;
+        if (!(pb->flags & AIR_BLOCK_EXPLICIT_FALSE)) use_tramp = 1;
       } else if (pb->exit != AIR_NEXT && pb->exit != AIR_JMP && pb->exit != AIR_JNZ) {
         if (trace_rej) fprintf(stderr, "AIR_CV_REJECT reason=append_pre_switch head=%u nb=%u nv=%u\n", h, f->nb, f->nv);
         continue;

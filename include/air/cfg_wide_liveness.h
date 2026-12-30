@@ -30,9 +30,12 @@ static inline int air_cfg_wide_slot_live(const AirFunction *f, unsigned nw,
           const uint64_t *si = in + (size_t)b->target * nw;
           for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
         }
-        if (b->exit == AIR_JNZ && k + 1u < f->nb) {
-          const uint64_t *si = in + (size_t)(k + 1u) * nw;
-          for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
+        if (b->exit == AIR_JNZ) {
+          unsigned ft = air_jnz_false(b, k);
+          if (ft < f->nb) {
+            const uint64_t *si = in + (size_t)ft * nw;
+            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
+          }
         }
       } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
         const AirSwitch *sw = &f->switches[b->target];

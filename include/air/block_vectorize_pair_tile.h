@@ -80,7 +80,8 @@ static int air_pt_match(const AirFunction *f, const AirVpPlan *p, AirVpCfg *g, A
   if (r->kind != AIR_VPR_BIN || r->width != 8 ||
       (r->lane != AIR_LANE_PAIR_ADD64 && r->lane != AIR_LANE_PAIR_MUL32) ||
       r->dst.kind != AIR_VPO_MEM || r->lhs.kind != AIR_VPO_MEM || r->rhs.kind != AIR_VPO_MEM) return 0;
-  s->pre=p->pre; s->ih=p->head; s->ib=p->body; s->latch=s->ih+1;
+  s->pre=p->pre; s->ih=p->head; s->ib=p->body;
+  s->latch = f->block[s->ih].exit == AIR_JNZ ? air_jnz_false(&f->block[s->ih], s->ih) : UINT_MAX;
   if (s->latch >= f->nb || f->block[s->ih].exit != AIR_JNZ ||
       f->block[s->ih].target != s->ib || f->block[s->ib].exit != AIR_JMP ||
       f->block[s->ib].target != s->ih || f->block[s->pre].exit != AIR_JMP ||
@@ -94,7 +95,8 @@ static int air_pt_match(const AirFunction *f, const AirVpPlan *p, AirVpCfg *g, A
   if (h->exit != AIR_JNZ || h->target != s->pre || l->exit != AIR_JMP || l->target != s->h ||
       !air_vp_cfg_dominates(g,f,s->h,s->latch) ||
       !air_vp_cfg_pred_is1(g,s->ib,s->ih) || !air_vp_cfg_pred_is2(g,s->ih,s->ib,s->pre)) return 0;
-  for (unsigned z=0; z<5; ++z) if (s->h+1==bs[z]) return 0; /* false arm leaves nest */
+  unsigned h_ft = air_jnz_false(h, s->h);
+  for (unsigned z=0; z<5; ++z) if (h_ft==bs[z]) return 0; /* false arm leaves nest */
   unsigned rel; int inv;
   if (!air_cv_relation(f,h->result,&rel,&inv) || inv) return 0;
   const AirValue *cmp=f->v+rel;

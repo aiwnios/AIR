@@ -123,16 +123,17 @@ static inline int air_sccp_edge(const AirFunction *f, const AirBlock *b,
   case AIR_TRAP:
     return 1;
   case AIR_JNZ: {
-    if (k + 1 >= f->nb || b->target >= f->nb) return 0;
+    unsigned ft = air_jnz_false(b, k);
+    if (ft >= f->nb || b->target >= f->nb) return 0;
     AirSccpLat c = vl[b->result];
     /* A float condition's truth value is not its bit pattern (signed zero,
      * NaN), and narrow integers may be partially defined in the register. */
     if (c.kind == AIR_SCCP_CONST && !air_is_float_type(c.type) &&
         air_int_width(c.type) == 64) {
-      *taken = air_cfg_bit(c.imm ? b->target : k + 1);
+      *taken = air_cfg_bit(c.imm ? b->target : ft);
       return 1;
     }
-    *taken = air_cfg_bit(k + 1) | air_cfg_bit(b->target);
+    *taken = air_cfg_bit(ft) | air_cfg_bit(b->target);
     return 1;
   }
   case AIR_JMP:
@@ -297,8 +298,10 @@ static inline AirSccpStats air_sccp_commit(AirFunction *f, const AirSccpLat *vl,
       ++st.blocks;
       if (b->exit == AIR_JNZ && vl[b->result].kind == AIR_SCCP_CONST &&
           air_int_width(vl[b->result].type) == 64) {
-        b->target = vl[b->result].imm ? b->target : k + 1;
+        b->target = vl[b->result].imm ? b->target : air_jnz_false(b, k);
         b->exit = AIR_JMP;
+        b->result = 0;
+        air_block_clear_jnz_false(b);
         ++st.branches;
       }
       for (unsigned i = b->start; i < b->end; i++) {
@@ -408,7 +411,7 @@ static inline AirSccpStats air_sccp_wide(AirFunction *f, int indirect) {
     for (unsigned j = g.off[k]; j < g.off[k + 1]; j++) {
       unsigned t = g.to[j];
       if (b->exit == AIR_JNZ && vl[b->result].kind == AIR_SCCP_CONST &&
-          t != (vl[b->result].imm ? b->target : k + 1))
+          t != (vl[b->result].imm ? b->target : air_jnz_false(b, k)))
         continue;
       if (!ever[t]) {
         ever[t] = 1;
@@ -472,9 +475,10 @@ static inline AirSccpStats air_sccp_indirect(AirFunction *f) {
     case AIR_NEXT:EDGE(k+1);break;
     case AIR_JMP:EDGE(b->target);break;
     case AIR_JNZ:{
+      unsigned ft = air_jnz_false(b, k);
       AirSccpLat c=vl[b->result];
-      if(c.kind==AIR_SCCP_CONST&&air_int_width(c.type)==64)EDGE(c.imm?b->target:k+1);
-      else{EDGE(k+1);EDGE(b->target);}
+      if(c.kind==AIR_SCCP_CONST&&air_int_width(c.type)==64)EDGE(c.imm?b->target:ft);
+      else{EDGE(ft);EDGE(b->target);}
       break;
     }
     case AIR_SWITCH:{

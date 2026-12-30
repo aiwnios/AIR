@@ -420,10 +420,15 @@ static const char *register_statement(Program *p, RegisterText *a, int n, char *
     for (unsigned i=0;i<AIR_EXIT_COUNT;i++) if (word(w[0],air_exit_name((AirExit)i))) {
       AirExit exit=(AirExit)i;
       int value=air_exit_has_value(exit), target=exit==AIR_JMP || exit==AIR_JNZ || exit==AIR_SWITCH;
-      unsigned v=0,dst=0;
-      if (n!=1+value+target || (value && !operand(p,w[1],&v)) ||
-          (target && !number(w[1+value],FULL_MAX_BLOCKS,&dst))) return "bad terminator operands";
-      return seal_block(p,a,exit,v,dst) ? NULL : "too many values";
+      unsigned v=0,dst=0,dst_false=0;
+      int has_false = (exit == AIR_JNZ && n == 1 + value + target + 1);
+      if ((n!=1+value+target && !has_false) || (value && !operand(p,w[1],&v)) ||
+          (target && !number(w[1+value],FULL_MAX_BLOCKS,&dst)) ||
+          (has_false && !number(w[2+value],FULL_MAX_BLOCKS,&dst_false)))
+        return "bad terminator operands";
+      if (!seal_block(p,a,exit,v,dst)) return "too many values";
+      if (has_false) air_block_set_jnz_false(&p->f.block[p->f.nb - 1], dst_false);
+      return NULL;
     }
     return "expected an AIR record or ';' after register instruction";
   }
@@ -643,8 +648,10 @@ static const char *validate_registers(Program *p, const RegisterText *regs) {
       uint64_t out=in[k]|writes[k];
       if (b->exit==AIR_JMP || b->exit==AIR_JNZ)
         changed|=join_regs(reached,in,b->target,out);
-      if (b->exit==AIR_NEXT || b->exit==AIR_JNZ)
+      if (b->exit==AIR_NEXT)
         changed|=join_regs(reached,in,k+1,out);
+      else if (b->exit==AIR_JNZ)
+        changed|=join_regs(reached,in,air_jnz_false(b,k),out);
       if (b->exit==AIR_SWITCH) {
         const AirSwitch *sw=&f->switches[b->target];
         changed|=join_regs(reached,in,sw->default_block,out);

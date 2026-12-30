@@ -266,11 +266,54 @@ static inline int air_exit_has_value(AirExit exit) {
   return exit == AIR_RET || exit == AIR_JNZ || exit == AIR_JMPI || exit == AIR_SWITCH;
 }
 
+enum {
+  AIR_BLOCK_EXPLICIT_FALSE = 1u << 0
+};
+
 typedef struct {
   unsigned start, end, result, target; /* SWITCH target indexes switches. */
   AirExit exit;
   int line;
+  unsigned target_false; /* JNZ(no) target when flags & AIR_BLOCK_EXPLICIT_FALSE */
+  uint8_t flags;         /* AIR_BLOCK_* flags; 0 preserves legacy k+1 fallthrough */
 } AirBlock;
+
+static inline unsigned air_jnz_false(const AirBlock *b, unsigned k) {
+  return (b->flags & AIR_BLOCK_EXPLICIT_FALSE) ? b->target_false : k + 1u;
+}
+
+static inline void air_block_set_jnz(AirBlock *b, unsigned cond,
+                                     unsigned yes, unsigned no) {
+  b->exit = AIR_JNZ;
+  b->result = cond;
+  b->target = yes;
+  b->target_false = no;
+  b->flags |= AIR_BLOCK_EXPLICIT_FALSE;
+}
+
+static inline void air_block_set_jnz_false(AirBlock *b, unsigned no) {
+  b->target_false = no;
+  b->flags |= AIR_BLOCK_EXPLICIT_FALSE;
+}
+
+static inline void air_block_clear_jnz_false(AirBlock *b) {
+  b->target_false = 0;
+  b->flags &= (uint8_t)~AIR_BLOCK_EXPLICIT_FALSE;
+}
+
+static inline int air_block_has_backedge(const AirBlock *b, unsigned k) {
+  if (b->exit == AIR_JMP) return b->target <= k;
+  if (b->exit == AIR_JNZ)
+    return b->target <= k || air_jnz_false(b, k) <= k;
+  return 0;
+}
+
+static inline int air_block_targets_entry(const AirBlock *b, unsigned k) {
+  if (b->exit == AIR_JMP) return b->target == 0;
+  if (b->exit == AIR_JNZ)
+    return b->target == 0 || air_jnz_false(b, k) == 0;
+  return 0;
+}
 
 /* Disjoint inclusive intervals in signed 64-bit key order. A singleton
  * has span == 0; span is the unsigned distance from key to the last key.

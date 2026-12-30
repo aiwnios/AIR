@@ -390,7 +390,7 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
   unsigned switch_budget = AIR_LICM_VALUES;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) back = 1;
+    if (air_block_has_backedge(b, k)) back = 1;
     if (b->exit == AIR_SWITCH) {
       /* Several terminators can reuse the same case array. Bound CFG work by
        * actual traversals, not only the number of stored cases. */

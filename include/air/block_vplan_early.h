@@ -108,7 +108,7 @@ static int air_vpe_prove(const AirFunction *f,const AirVpCfg *cfg,unsigned k,
     if(k==0||air_vp_cfg_preds(cfg,k,p,2)!=1||p[0]==k)return 0;
     const AirBlock *pred=&f->block[p[0]];
     AirEdgeTest fact;
-    if(pred->exit==AIR_JNZ&&pred->target!=p[0]+1&&
+    if(pred->exit==AIR_JNZ&&pred->target!=air_jnz_false(pred,p[0])&&
        air_vpe_test(f,pred,&fact)&&f->v[fact.id].op==AIR_VGET&&
        f->v[fact.id].imm==slot&&f->v[fact.id].type==type&&
        air_edge_slot_unchanged(f,fact.id+1,pred->end,slot)) {
@@ -155,7 +155,8 @@ static AirVpEarlyStats air_vp_early_canonicalize_policy(AirFunction *f, int sour
       AirEdgeTest q;
       if(v->op==AIR_IMM&&!v->symbol_kind&&!air_is_float_type(v->type))taken=v->imm!=0;
       else if(!air_vpe_test(f,b,&q)||!air_vpe_prove(f,&cfg,k,&q,&taken))continue;
-      b->target=taken?b->target:k+1;b->exit=AIR_JMP;b->result=0;
+      b->target=taken?b->target:air_jnz_false(b,k);b->exit=AIR_JMP;b->result=0;
+      air_block_clear_jnz_false(b);
       changed++;
     }
     air_vp_cfg_dispose(&cfg);

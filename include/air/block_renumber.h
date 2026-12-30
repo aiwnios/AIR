@@ -55,10 +55,11 @@ static int air_renumber_blocks(AirFunction *f, const unsigned *order) {
     layout[nlay++] = old;
     AirExit ex = f->block[old].exit;
     if (ex == AIR_JNZ || ex == AIR_NEXT) {
-      unsigned want = old + 1;
+      unsigned want = ex == AIR_JNZ ? air_jnz_false(&f->block[old], old) : old + 1;
       if (want >= n) goto fail; /* rejected by air_valid as well */
       if (i + 1 >= n || order[i + 1] != want) {
-        if (ex == AIR_JNZ) layout[nlay++] = n + want;
+        if (ex == AIR_JNZ && !(f->block[old].flags & AIR_BLOCK_EXPLICIT_FALSE))
+          layout[nlay++] = n + want;
         /* AIR_NEXT is materialized as AIR_JMP during the rebuild. */
       }
     }
@@ -93,6 +94,8 @@ static int air_renumber_blocks(AirFunction *f, const unsigned *order) {
     if (air_exit_has_value(b.exit)) b.result = vmap[old->result];
     if (b.exit == AIR_JMP || b.exit == AIR_JNZ)
       b.target = newidx[old->target];
+    if (b.exit == AIR_JNZ && (old->flags & AIR_BLOCK_EXPLICIT_FALSE))
+      air_block_set_jnz_false(&b, newidx[old->target_false]);
     else if (b.exit == AIR_NEXT) {
       unsigned want = newidx[ent + 1];
       if (p + 1 == want) b.target = 0;
@@ -145,7 +148,10 @@ static int air_renumber_edge(const AirFunction *f, unsigned k, unsigned j,
     return 0;
   case AIR_JNZ:
     if (j == 0) { *out = b->target; return 1; }
-    if (j == 1 && k + 1 < f->nb) { *out = k + 1; return 1; }
+    if (j == 1) {
+      unsigned ft = air_jnz_false(b, k);
+      if (ft < f->nb) { *out = ft; return 1; }
+    }
     return 0;
   case AIR_NEXT:
     if (j == 0 && k + 1 < f->nb) { *out = k + 1; return 1; }

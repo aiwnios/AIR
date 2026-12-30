@@ -478,7 +478,7 @@ static inline int air_lid_counted_shape(const AirFunction *f, unsigned header,
   if (pre == AIR_CFG_NO_BLOCK || !(cfg->dedicated_preheaders & hb)) return 0;
   const AirBlock *h = &f->block[header];
   if (h->exit != AIR_JNZ || h->target >= f->nb || h->target == header) return 0;
-  unsigned body = h->target, exit = header + 1;
+  unsigned body = h->target, exit = air_jnz_false(h, header);
   if (!(members & air_cfg_bit(body)) || exit >= f->nb ||
       (members & air_cfg_bit(exit)) || pre == exit)
     return 0;
@@ -878,7 +878,7 @@ static inline int air_lid_match_compare_cfg(const AirFunction *f, unsigned heade
   if (pre == AIR_CFG_NO_BLOCK || !(cfg.dedicated_preheaders & hb)) return 0;
   const AirBlock *h = &f->block[header];
   if (h->exit != AIR_JNZ || h->target >= f->nb || h->target == header) return 0;
-  unsigned body = h->target, success = header + 1;
+  unsigned body = h->target, success = air_jnz_false(h, header);
   if (success >= f->nb || (members & air_cfg_bit(success)) ||
       !(members & air_cfg_bit(body)) || pred[body] != hb ||
       pred[success] != hb)
@@ -1468,7 +1468,7 @@ static inline int air_lid_match_search_cfg(const AirFunction *f, unsigned header
   if (pre == AIR_CFG_NO_BLOCK || !(cfg.dedicated_preheaders & hb)) return 0;
   const AirBlock *h = &f->block[header];
   if (h->exit != AIR_JNZ || h->target >= f->nb || h->target == header) return 0;
-  unsigned body = h->target, success = header + 1;
+  unsigned body = h->target, success = air_jnz_false(h, header);
   if (success >= f->nb || (members & air_cfg_bit(success)) ||
       !(members & air_cfg_bit(body)) || pred[body] != hb)
     return 0;
@@ -1723,8 +1723,8 @@ static inline int air_lid_match_search_copy_cfg(const AirFunction *f, unsigned h
   if (pre == AIR_CFG_NO_BLOCK || !(cfg.dedicated_preheaders & hb)) return 0;
   const AirBlock *h = &f->block[header];
   if (h->exit != AIR_JNZ || h->target >= f->nb) return 0;
-  unsigned done = h->target, body = header + 1;
-  if ((members & air_cfg_bit(done)) || !(members & air_cfg_bit(body)) ||
+  unsigned done = h->target, body = air_jnz_false(h, header);
+  if (body >= f->nb || (members & air_cfg_bit(done)) || !(members & air_cfg_bit(body)) ||
       pred[body] != hb)
     return 0;
   uint64_t rest = members & ~(hb | air_cfg_bit(body));
@@ -2147,6 +2147,7 @@ static inline void air_lid_retire_dead_blocks(AirFunction *f,
     f->block[k].exit = AIR_NEXT;
     f->block[k].target = 0;
     f->block[k].result = 0;
+    air_block_clear_jnz_false(&f->block[k]);
   }
 }
 
@@ -2185,6 +2186,7 @@ static inline int air_lid_commit_compare(AirFunction *f, const AirLoopIdiom *p) 
   pre->exit = p->preheader + 1 == p->body ? AIR_NEXT : AIR_JMP;
   pre->target = pre->exit == AIR_NEXT ? 0 : p->body;
   pre->result = 0;
+  air_block_clear_jnz_false(pre);
 
   unsigned chain = p->body + 1;
   while (chain < f->nb && chain < p->success && air_lid_dead(p, chain)) chain++;
@@ -2192,6 +2194,7 @@ static inline int air_lid_commit_compare(AirFunction *f, const AirLoopIdiom *p) 
   body->exit = chain == p->success ? AIR_NEXT : AIR_JMP;
   body->target = body->exit == AIR_NEXT ? 0 : p->success;
   body->result = 0;
+  air_block_clear_jnz_false(body);
 
   AirBlock *sb = &f->block[p->success];
   f->v[sb->start] = (AirValue){.op = AIR_VGET,
@@ -2237,11 +2240,13 @@ static inline int air_lid_commit_search_result(AirFunction *f, const AirLoopIdio
   pre->exit = p->preheader + 1 == p->body ? AIR_NEXT : AIR_JMP;
   pre->target = pre->exit == AIR_NEXT ? 0 : p->body;
   pre->result = 0;
+  air_block_clear_jnz_false(pre);
 
   body = &f->block[p->body];
   body->exit = air_lid_fallthrough(p, p->body + 1, p->exit, f->nb) ? AIR_NEXT : AIR_JMP;
   body->target = body->exit == AIR_NEXT ? 0 : p->exit;
   body->result = 0;
+  air_block_clear_jnz_false(body);
   return 1;
 }
 
@@ -2268,11 +2273,13 @@ static inline int air_lid_commit_strlen(AirFunction *f, const AirLoopIdiom *p) {
   pre->exit = p->preheader + 1 == p->body ? AIR_NEXT : AIR_JMP;
   pre->target = pre->exit == AIR_NEXT ? 0 : p->body;
   pre->result = 0;
+  air_block_clear_jnz_false(pre);
 
   body = &f->block[p->body];
   body->exit = air_lid_fallthrough(p, p->body + 1, p->exit, f->nb) ? AIR_NEXT : AIR_JMP;
   body->target = body->exit == AIR_NEXT ? 0 : p->exit;
   body->result = 0;
+  air_block_clear_jnz_false(body);
   return 1;
 }
 
@@ -2310,11 +2317,13 @@ static inline int air_lid_commit_search(AirFunction *f, const AirLoopIdiom *p) {
   pre->exit = p->preheader + 1 == p->body ? AIR_NEXT : AIR_JMP;
   pre->target = pre->exit == AIR_NEXT ? 0 : p->body;
   pre->result = 0;
+  air_block_clear_jnz_false(pre);
 
   body = &f->block[p->body];
   body->exit = air_lid_fallthrough(p, p->body + 1, p->fail, f->nb) ? AIR_NEXT : AIR_JMP;
   body->target = body->exit == AIR_NEXT ? 0 : p->fail;
   body->result = 0;
+  air_block_clear_jnz_false(body);
 
   AirBlock *fb = &f->block[p->fail];
   f->v[fb->start] = (AirValue){.op = AIR_VGET,
@@ -2356,11 +2365,13 @@ static inline int air_lid_commit_diff(AirFunction *f, const AirLoopIdiom *p) {
   pre->exit = p->preheader + 1 == p->body ? AIR_NEXT : AIR_JMP;
   pre->target = pre->exit == AIR_NEXT ? 0 : p->body;
   pre->result = 0;
+  air_block_clear_jnz_false(pre);
 
   body = &f->block[p->body];
   body->exit = air_lid_fallthrough(p, p->body + 1, p->exit, f->nb) ? AIR_NEXT : AIR_JMP;
   body->target = body->exit == AIR_NEXT ? 0 : p->exit;
   body->result = 0;
+  air_block_clear_jnz_false(body);
   return 1;
 }
 
@@ -2429,12 +2440,14 @@ static inline int air_loop_idiom_commit(AirFunction *f, const AirLoopIdiom *want
     f->block[k].exit = AIR_NEXT;
     f->block[k].target = 0;
     f->block[k].result = 0;
+    air_block_clear_jnz_false(&f->block[k]);
   }
 
   AirBlock *pre = &f->block[now.preheader];
   pre->exit = now.preheader + 1 == now.body ? AIR_NEXT : AIR_JMP;
   pre->target = pre->exit == AIR_NEXT ? 0 : now.body;
   pre->result = 0;
+  air_block_clear_jnz_false(pre);
 
   unsigned chain = now.body + 1;
   while (chain < now.exit && air_lid_dead(&now, chain)) chain++;
@@ -2442,6 +2455,7 @@ static inline int air_loop_idiom_commit(AirFunction *f, const AirLoopIdiom *want
   body->exit = chain == now.exit ? AIR_NEXT : AIR_JMP;
   body->target = body->exit == AIR_NEXT ? 0 : now.exit;
   body->result = 0;
+  air_block_clear_jnz_false(body);
   return 1;
 }
 

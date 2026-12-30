@@ -747,6 +747,7 @@ uint64_t air_pgo_cfg_hash(const AirFunction *f) {
     case AIR_JNZ:
       norm_exit = 2u;
       target = b->target;
+      fall = air_jnz_false(b, k);
       break;
     case AIR_NEXT:
       norm_exit = 3u;
@@ -932,7 +933,8 @@ static void count_cfg_preds(const AirFunction *f, uint32_t *preds) {
       if (b->target < nb) preds[b->target]++;
     } else if (b->exit == AIR_JNZ) {
       if (b->target < nb) preds[b->target]++;
-      if (k + 1u < nb) preds[k + 1u]++;
+      unsigned fl = air_jnz_false(b, k);
+      if (fl < nb) preds[fl]++;
     } else if (b->exit == AIR_NEXT) {
       if (k + 1u < nb) preds[k + 1u]++;
     } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
@@ -988,7 +990,7 @@ int air_pgo_derive_hints(const AirFunction *f, const uint64_t *raw_counts,
     if (c == 0) continue;
 
     unsigned t = b->target;
-    unsigned fl = k + 1u;
+    unsigned fl = air_jnz_false(b, k);
     if (t == fl) continue;
 
     uint64_t ct = (t < nb) ? raw_counts[t] : 0;

@@ -50,16 +50,20 @@ static void air_rewrite_phi_edges(AirFunction *f, AirAllocation *a) {
       uint64_t work=pred[head];
       while (work) {
         unsigned from=air_cfg_take(&work);
-        unsigned bridge=from+1;
         const AirBlock *fb=&f->block[from];
+        unsigned bridge = fb->exit == AIR_JNZ ? air_jnz_false(fb, from) : f->nb;
         if (bridge>=f->nb || !(pred[head]&air_cfg_bit(bridge)) ||
             fb->exit!=AIR_JNZ || fb->target!=head) continue;
         AirCfgPhiMerge proof;
         if (!air_cfg_prove_phi_merge(f,head,read,from,bridge,&proof)) continue;
         if (!air_cfg_commit_phi_merge(f,&proof)) continue;
         AirBlock *b=&f->block[from];
-        if (b->exit==AIR_JNZ && b->target==from+1) {
-          b->exit=AIR_NEXT; b->target=0; b->result=0;
+        unsigned b_ft = air_jnz_false(b, from);
+        if (b->exit==AIR_JNZ && b->target==b_ft) {
+          b->exit = (b_ft == from + 1) ? AIR_NEXT : AIR_JMP;
+          b->target = (b->exit == AIR_NEXT) ? 0 : b_ft;
+          b->result = 0;
+          air_block_clear_jnz_false(b);
         }
         air_liveness_block(f,a,b);
         return;
@@ -81,16 +85,20 @@ static void air_rewrite_slot_branches(AirFunction *f, AirAllocation *a) {
     return;
   uint64_t once=0, multiple=0, all_once=0, all_multiple=0, forwarded=0;
   AirSlotBridgeCandidate bridge={.source=AIR_CFG_NO_BLOCK};
-  for (unsigned k=0;k+1<f->nb;k++) {
+  for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
     uint64_t edges=0;
-    if (b->exit==AIR_NEXT || b->exit==AIR_JNZ) edges=air_cfg_bit(k+1);
+    if (b->exit==AIR_NEXT && k+1<f->nb) edges=air_cfg_bit(k+1);
+    else if (b->exit==AIR_JNZ) {
+      unsigned ft = air_jnz_false(b, k);
+      if (ft<f->nb) edges=air_cfg_bit(ft);
+    }
     if ((b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target<f->nb)
       edges|=air_cfg_bit(b->target);
     all_multiple|=all_once&edges;
     all_once|=edges;
     if (b->exit==AIR_NEXT || b->exit==AIR_JMP) forwarded|=edges;
-    if (b->exit!=AIR_JNZ || b->target>=f->nb || b->target==k+1) continue;
+    if (b->exit!=AIR_JNZ || b->target>=f->nb || b->target==air_jnz_false(b,k)) continue;
     multiple|=once&edges;
     once|=edges;
     if (bridge.source==AIR_CFG_NO_BLOCK && !f->skip_verify &&

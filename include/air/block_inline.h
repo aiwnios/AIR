@@ -250,12 +250,13 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
     return air_inline_extract_block(f, ctx, b->target, depth + 1);
   case AIR_JNZ: {
     unsigned cond = ids[b->result];
-    if (cond == UINT32_MAX || b->target <= k ||
+    unsigned ft = air_jnz_false(b, k);
+    if (cond == UINT32_MAX || b->target <= k || ft <= k ||
         ++ctx->branches > AIR_INLINE_BRANCHES) return UINT32_MAX;
-    if (b->target == k + 1) return air_inline_extract_block(f, ctx, k + 1, depth + 1);
+    if (b->target == ft) return air_inline_extract_block(f, ctx, ft, depth + 1);
     unsigned tv = air_inline_extract_block(f, ctx, b->target, depth + 1);
     if (tv == UINT32_MAX) return UINT32_MAX;
-    unsigned fv = air_inline_extract_block(f, ctx, k + 1, depth + 1);
+    unsigned fv = air_inline_extract_block(f, ctx, ft, depth + 1);
     if (fv == UINT32_MAX || leaf->value[tv].type != leaf->value[fv].type ||
         leaf->n == AIR_INLINE_VALUES) return UINT32_MAX;
     unsigned result = leaf->n++;

@@ -500,8 +500,9 @@ static int air_unroll_plan(const AirFunction *f, const AirUnrollCaps *caps,
       p->exit=air_cfg_take(&outside);
     }
     if (p->exit >= f->nb || (members & air_cfg_bit(p->exit))) continue;
-    if (hb->target == p->exit) p->body = h + 1;
-    else if (h + 1 == p->exit) p->body = hb->target;
+    unsigned h_ft = air_jnz_false(hb, h);
+    if (hb->target == p->exit) p->body = h_ft;
+    else if (h_ft == p->exit) p->body = hb->target;
     else continue;
     if (p->body >= f->nb || !(members & air_cfg_bit(p->body)) ||
         p->body == h)
@@ -567,7 +568,7 @@ static int air_unroll_plan(const AirFunction *f, const AirUnrollCaps *caps,
         unsigned m=p->members[j], budget=32;
         const AirBlock *b=&f->block[m];
         if(m==h || b->exit!=AIR_JNZ || !(dominates_latch&air_cfg_bit(m))) continue;
-        unsigned to=b->target, no=m+1;
+        unsigned to=b->target, no=air_jnz_false(b, m);
         if ((members&air_cfg_bit(to)) && air_unroll_trap_edge(f,no) &&
             air_unroll_invariant_test(f,b,b->result,writes,&budget)) p->guard_pass[j]=to;
         else if ((members&air_cfg_bit(no)) && air_unroll_trap_edge(f,to) &&
@@ -579,7 +580,9 @@ static int air_unroll_plan(const AirFunction *f, const AirUnrollCaps *caps,
     for (j = 0; j < p->nmembers; j++) {
       unsigned m = p->members[j];
       member_values += f->block[m].end - f->block[m].start;
-      if (f->block[m].exit == AIR_JNZ && !(members & air_cfg_bit(m + 1))) {
+      if (f->block[m].exit == AIR_JNZ &&
+          !(f->block[m].flags & AIR_BLOCK_EXPLICIT_FALSE) &&
+          !(members & air_cfg_bit(m + 1))) {
         p->trampoline[j] = 1;
         trampolines++;
       }
@@ -692,7 +695,7 @@ static inline int air_unroll_loop_impl(const AirFunction *f, AirFunction *w,
           *v=(AirValue){.op=AIR_IMM,.type=v->type,.imm=p.start,.line=v->line,.debug_location=v->debug_location};
       }
     }
-    AirBlock *b=&w->block[p.header]; b->exit=AIR_JMP;b->target=p.body;b->result=0;
+    AirBlock *b=&w->block[p.header]; b->exit=AIR_JMP;b->target=p.body;b->result=0;air_block_clear_jnz_false(b);
   }
 
   for (unsigned copy = 1; copy < p.trip; copy++) {
@@ -721,6 +724,7 @@ static inline int air_unroll_loop_impl(const AirFunction *f, AirFunction *w,
         out.result = start + (out.result - src->start);
       if(guarded && (m==p.header || p.guard_pass[j]!=UINT_MAX)) {
         out.exit=AIR_JMP;out.result=0;out.target=m==p.header?p.body:p.guard_pass[j];
+        air_block_clear_jnz_false(&out);
       }
       if (out.exit == AIR_NEXT) {
         out.exit = AIR_JMP;
@@ -728,6 +732,8 @@ static inline int air_unroll_loop_impl(const AirFunction *f, AirFunction *w,
       }
       if (out.exit == AIR_JMP || out.exit == AIR_JNZ)
         out.target = air_unroll_clone_target(&p, out.target, copy);
+      if (out.exit == AIR_JNZ && (src->flags & AIR_BLOCK_EXPLICIT_FALSE))
+        air_block_set_jnz_false(&out, air_unroll_clone_target(&p, src->target_false, copy));
       if (bmap) bmap[w->nb] = m;
       w->block[w->nb++] = out;
       if (p.trampoline[j]) {
@@ -783,7 +789,7 @@ static inline int air_unroll_guarded_rotated(const AirFunction *f, AirFunction *
   for(unsigned k=0;k<f->nb;k++){
     const AirBlock *b=&f->block[k];
     trap|=b->exit==AIR_TRAP && b->start==b->end;
-    backedge|=(b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target<=k;
+    backedge|=air_block_has_backedge(b, k);
     if(trap&&backedge)break;
   }
   if(!trap||!backedge)return 0;
@@ -800,9 +806,10 @@ static inline int air_unroll_guarded_rotated(const AirFunction *f, AirFunction *
     if(!latches || (latches&(latches-1)))continue;
     unsigned test=air_cfg_take(&latches);
     const AirBlock *b=&f->block[test];
-    if(b->exit!=AIR_JNZ || b->target==test+1 || test==h)continue;
-    if(b->target!=h && test+1!=h)continue;
-    if(cfg.members[h]&air_cfg_bit(b->target==h?test+1:b->target))continue;
+    unsigned b_ft = air_jnz_false(b, test);
+    if(b->exit!=AIR_JNZ || b->target==b_ft || test==h)continue;
+    if(b->target!=h && b_ft!=h)continue;
+    if(cfg.members[h]&air_cfg_bit(b->target==h?b_ft:b->target))continue;
     AirUnrollPlan proof={.header=test,.preheader=pre,.continue_true=b->target==h};
     if(!air_unroll_header(f,&proof,1) || proof.memory ||
        !air_unroll_initial(f,&proof))continue;

@@ -21,7 +21,7 @@ static inline int air_cfg_entry_reentered(const AirFunction *f,
   int block0_reentered = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target == 0)
+    if (air_block_targets_entry(b, k))
       block0_reentered = 1;
     if (b->exit == AIR_SWITCH) {
       const AirSwitch *sw = &f->switches[b->target];
@@ -56,10 +56,12 @@ static inline int air_cfg_successors(const AirFunction *f, unsigned k,
   case AIR_RET:
   case AIR_TRAP:
     return 1;
-  case AIR_JNZ:
-    if (k + 1 >= f->nb) return 0;
-    *edges = air_cfg_bit(k + 1);
-    /* fall through */
+  case AIR_JNZ: {
+    unsigned ft = air_jnz_false(b, k);
+    if (ft >= f->nb || b->target >= f->nb) return 0;
+    *edges = air_cfg_bit(ft) | air_cfg_bit(b->target);
+    return 1;
+  }
   case AIR_JMP:
     if (b->target >= f->nb) return 0;
     *edges |= air_cfg_bit(b->target);
@@ -123,12 +125,14 @@ static inline int air_cfg_query_edge(const AirFunction *f, const AirCfg *cfg,
     if (to!=b->target) return 0;
     kind=AIR_CFG_EDGE_JUMP;
     break;
-  case AIR_JNZ:
-    if (from+1>=f->nb || b->target>=f->nb || b->target==from+1) return 0;
+  case AIR_JNZ: {
+    unsigned ft = air_jnz_false(b, from);
+    if (ft>=f->nb || b->target>=f->nb || b->target==ft) return 0;
     if (to==b->target) kind=AIR_CFG_EDGE_TAKEN;
-    else if (to==from+1) kind=AIR_CFG_EDGE_NOT_TAKEN;
+    else if (to==ft) kind=AIR_CFG_EDGE_NOT_TAKEN;
     else return 0;
     break;
+  }
   default:return 0;
   }
   *out=(AirCfgEdgeFact){from,to,kind,(air_cfg_dominator_chain(cfg,from)&air_cfg_bit(to))!=0};
@@ -286,7 +290,7 @@ static inline int air_cfg_analyze_predecessors(const AirFunction *f,AirCfg *cfg,
          * becoming an outside predecessor of a member (which the consumers
          * check). Duplicate arms are a single edge and are not marked. */
         int one_arm = exit == AIR_JNZ &&
-                      ((f->block[pre].target == header) != (pre + 1 == header));
+                      ((f->block[pre].target == header) != (air_jnz_false(&f->block[pre], pre) == header));
         if (exit == AIR_JMP || exit == AIR_NEXT || one_arm)
           cfg->dedicated_preheaders |= head;
       }
@@ -348,7 +352,7 @@ static void air_cfg_reachable_set(const AirFunction *f, uint64_t *seen,
       break;
     case AIR_JNZ:
       air_cfg_mark(b->target, nb, seen, stack, &depth);
-      air_cfg_mark(k + 1, nb, seen, stack, &depth);
+      air_cfg_mark(air_jnz_false(b, k), nb, seen, stack, &depth);
       break;
     case AIR_NEXT:
       air_cfg_mark(k + 1, nb, seen, stack, &depth);
@@ -422,6 +426,14 @@ static inline unsigned air_cfg_thread_jumps(AirFunction *f, unsigned budget,
           b->target = 0;
         }
       }
+      if (b->exit == AIR_JNZ && (b->flags & AIR_BLOCK_EXPLICIT_FALSE) && rewrites < budget) {
+        unsigned orig_ft = air_jnz_false(b, k);
+        unsigned ft = air_cfg_follow_forwarders(f, orig_ft, AIR_CFG_THREAD_HOPS);
+        if (ft != orig_ft) {
+          air_block_set_jnz_false(b, ft);
+          rewrites++;
+        }
+      }
     }
   }
   if (rewrites && can_prune && before) {
@@ -436,6 +448,7 @@ static inline unsigned air_cfg_thread_jumps(AirFunction *f, unsigned budget,
             b->start != b->end || b->exit == AIR_NEXT) continue;
         b->exit = AIR_NEXT;
         b->target = b->result = 0;
+        air_block_clear_jnz_false(b);
         pruned++;
       }
       if (pruned_out) *pruned_out = pruned;

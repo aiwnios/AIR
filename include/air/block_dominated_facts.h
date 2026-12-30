@@ -103,7 +103,7 @@ static inline int air_df_analyze(const AirFunction *f,AirDominatedFacts *d){
     unsigned k=air_cfg_take(&s);
     const AirBlock *b=&f->block[k];
     d->dom[k]=air_cfg_dominator_chain(&cfg,k);
-    if(b->exit==AIR_JNZ&&b->target!=k+1)
+    if(b->exit==AIR_JNZ&&b->target!=air_jnz_false(b,k))
       arg[k]=air_df_arg(f,d,air_df_unwrap(f,b->result,&inv[k]));
   }
   /* A dominating block alone doesn't name an arm. Require a dominating
@@ -197,7 +197,7 @@ typedef struct {unsigned lhs,rhs; AirEdgeTest test;} AirDfPair;
 
 static inline int air_df_pair(const AirFunction *f,unsigned k,unsigned first,AirDfPair *p){
   const AirBlock *b=&f->block[k];
-  if(b->exit!=AIR_JNZ||b->target==k+1)return 0;
+  if(b->exit!=AIR_JNZ||b->target==air_jnz_false(b,k))return 0;
   unsigned inv,id=air_df_unwrap(f,b->result,&inv);
   const AirValue *v=&f->v[id];
   if(v->op!=AIR_ICMP||air_int_width(v->type)!=64)return 0;
@@ -220,7 +220,7 @@ static inline int air_df_thread(AirFunction *f,unsigned first){
     unsigned k=63u-(unsigned)__builtin_clzll(s);
     s&=~air_cfg_bit(k);
     AirBlock *b=&f->block[k];
-    if(b->exit!=AIR_JMP&&(b->exit!=AIR_JNZ||b->target==k+1))continue;
+    if(b->exit!=AIR_JMP&&(b->exit!=AIR_JNZ||b->target==air_jnz_false(b,k)))continue;
     unsigned t=b->target;
     AirDfPair query;
     for(unsigned hops=0;hops<4;hops++){
@@ -242,8 +242,8 @@ static inline int air_df_thread(AirFunction *f,unsigned first){
           unsigned outcomes=air_edge_outcomes(&fact.test,&query.test);
           unsigned hits=outcomes&query.test.mask;
           if(hits&&hits!=outcomes)break;
-          unsigned dest=hits?q->target:t+1;
-          if(!dest||dest==k||dest==b->target||(b->exit==AIR_JNZ&&dest==k+1))break;
+          unsigned dest=hits?q->target:air_jnz_false(q,t);
+          if(!dest||dest==k||dest==b->target||(b->exit==AIR_JNZ&&dest==air_jnz_false(b,k)))break;
           b->target=dest;
           return 1;
         }
@@ -301,9 +301,11 @@ static inline int air_df_apply(AirFunction *f,const AirDominatedFacts *d,
   for(uint64_t s=d->fold;s;){
     unsigned k=air_cfg_take(&s);
     AirBlock *b=&f->block[k];
-    b->exit=(d->taken&air_cfg_bit(k))?AIR_JMP:AIR_NEXT;
-    if(b->exit==AIR_NEXT)b->target=0;
+    unsigned dst=(d->taken&air_cfg_bit(k))?b->target:air_jnz_false(b,k);
+    b->exit=(dst==k+1)?AIR_NEXT:AIR_JMP;
+    b->target=(b->exit==AIR_NEXT)?0:dst;
     b->result=0;
+    air_block_clear_jnz_false(b);
   }
   unsigned tries=AIR_DF_TRIES;
   *fields=*reads=0;

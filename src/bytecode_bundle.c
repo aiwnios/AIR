@@ -112,6 +112,11 @@ AirBytecodeStatus air_bytecode_bundle_encode(const AirScalarBundle *bundle,
     for (unsigned j = 0; j < f->nvars; ++j) *p++ = (uint8_t)tag_type(f->vars[j].type);
     for (unsigned j = 0; j < f->nb; ++j, p += BLOCK) {
       const AirBlock *b = &f->block[j];
+      if (b->exit == AIR_JNZ && air_jnz_false(b, j) != j + 1u) {
+        free(bytes);
+        return fail(error, AIR_BYTECODE_UNSUPPORTED, SIZE_MAX,
+                    "AIRBC bundle requires adjacent JNZ false target");
+      }
       put(p, b->end - b->start, 4); p[4] = (uint8_t)tag_exit(b->exit);
       if (air_exit_has_value(b->exit)) put(p + 5, b->result - b->start, 4);
       if (has_target(b->exit)) put(p + 9, b->target, 4);

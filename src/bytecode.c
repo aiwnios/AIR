@@ -143,6 +143,11 @@ static AirBytecodeStatus encode(const AirFunction *f, size_t guest_bytes, AirByt
   uint8_t *record = br + (size_t)f->nb * BLOCK_SIZE;
   for (unsigned k = 0; k < f->nb; ++k, br += BLOCK_SIZE) {
     const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_JNZ && air_jnz_false(b, k) != k + 1u) {
+      free(bytes);
+      return fail(error, AIR_BYTECODE_UNSUPPORTED, SIZE_MAX,
+                  "AIRBC requires adjacent JNZ false target");
+    }
     put_le(br, 4, b->end - b->start);
     br[4] = (uint8_t)encode_exit(b->exit);
     if (air_exit_has_value(b->exit)) put_le(br + 5, 4, b->result - b->start);
