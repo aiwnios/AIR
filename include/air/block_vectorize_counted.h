@@ -6436,15 +6436,23 @@ static inline void air_vectorize_dispose(const AirFunction *orig, AirFunction *w
   if (!w) return;
   free(w->v);
   free(w->block);
+  if (w->vars && (!orig || w->vars != orig->vars)) free(w->vars);
+  if (w->calls && (!orig || w->calls != orig->calls)) free(w->calls);
+  if (w->call_args && (!orig || w->call_args != orig->call_args)) free(w->call_args);
   if (w->block_counts && (!orig || w->block_counts != orig->block_counts))
     free((void *)w->block_counts);
   if (w->branch_prob && (!orig || w->branch_prob != orig->branch_prob))
     free((void *)w->branch_prob);
   w->v = NULL;
   w->block = NULL;
+  w->vars = NULL;
+  w->calls = NULL;
+  w->call_args = NULL;
   w->block_counts = NULL;
   w->branch_prob = NULL;
 }
+
+#include "block_vectorize_lane4.h"
 
 /* ---------------------------------------------------------------------------
  * Top-level multi-loop driver with code-size budget
@@ -6584,9 +6592,14 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
     }
   }
 
+  if (!have_best) {
+    int l4_ok = air_vp_try_lane4(f, w, &cfg, &tm, trial);
+    air_vp_cfg_dispose(&cfg);
+    if (have_aa) air_aa_facts_dispose(&aa_facts);
+    return l4_ok;
+  }
   air_vp_cfg_dispose(&cfg);
   if (have_aa) air_aa_facts_dispose(&aa_facts);
-  if (!have_best) return 0;
   int resident = trial && air_vp_resident_ok(&best);
   /* The legacy memory fold cannot implement a typed widening load or
    * restore a signed accumulator. Never send these recipes to it. */
@@ -6637,7 +6650,14 @@ static inline int air_cv_policy_mode(const AirFunction *f, AirFunction *w, AirTa
     AirFunction next;
     if (!air_cv_try_one(&cur, &next, target, features, policy, rem, trial)) break;
     unsigned grew = next.nv > cur.nv ? next.nv - cur.nv : 0;
-    if (owned) air_vectorize_dispose(f, &cur);
+    if (owned) {
+      if (next.vars == cur.vars) cur.vars = f->vars;
+      if (next.calls == cur.calls) cur.calls = f->calls;
+      if (next.call_args == cur.call_args) cur.call_args = f->call_args;
+      if (next.block_counts == cur.block_counts) cur.block_counts = f->block_counts;
+      if (next.branch_prob == cur.branch_prob) cur.branch_prob = f->branch_prob;
+      air_vectorize_dispose(f, &cur);
+    }
     cur = next;
     owned = 1;
     nvec++;

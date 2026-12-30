@@ -1079,6 +1079,22 @@ static int tier_vectorize_function(const AirTierEntry *te, AirFunction *f,
   if (nvec <= 0) return 0;
   free(f->v);
   free(f->block);
+  if (widened.vars && widened.vars != f->vars) {
+    free(f->vars);
+    f->vars = widened.vars;
+    f->nvars = widened.nvars;
+    f->varcap = widened.varcap;
+  }
+  if (widened.calls && widened.calls != f->calls) {
+    free(f->calls);
+    f->calls = widened.calls;
+    f->callcap = widened.callcap;
+  }
+  if (widened.call_args && widened.call_args != f->call_args) {
+    free(f->call_args);
+    f->call_args = widened.call_args;
+    f->call_argcap = widened.call_argcap;
+  }
   f->v = widened.v;
   f->block = widened.block;
   f->nv = widened.nv;
