@@ -863,7 +863,11 @@ static CV cinline_cfg_lower(CL *c,const Expr *call,const CInlinePlan *p){
   if(single)result.direct=&direct;
   else{
     result.end=cblock(c);
-    if(result.type->kind!=TY_VOID)result.slot=ctmp(c,call->type,call->loc);
+    if(result.type->kind!=TY_VOID){
+      result.slot=ctmp(c,call->type,call->loc);
+      if(c->inline_active&&!c->fn->has_nested)
+        cir_set_local_scope(c->f,result.slot,c->inline_active->caller_scope);
+    }
   }
   const CInlineReturn *outer=c->inline_return;
   CLabel *outer_labels=c->labels;
@@ -1042,12 +1046,17 @@ static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){
   }
   CHome *outer=c->homes;
   size_t outer_count=c->home_count;
+  uint32_t outer_scope=c->cur_scope;
   CInlineActive active={p->fn,c->inline_active,p->callback_origin||
-    (c->inline_active&&c->inline_active->callback_origin),p};
+    (c->inline_active&&c->inline_active->callback_origin),outer_scope,p};
   if(active.callback_origin){
     c->f->inline_residency|=c->m->inline_residency;
   }
   c->inline_active=&active;
+  if(!c->fn->has_nested&&!crecord(call->type)){
+    uint32_t sid=cir_push_scope(c->f,outer_scope);
+    if(sid)c->cur_scope=sid;
+  }
   for(size_t n=0;n<p->nparams;n++){
     Var *v=(Var*)p->params[n];SrcLoc at=call->loc;
     if(p->omit_initial[n]){cbind(c,v);continue;}
@@ -1080,6 +1089,7 @@ static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){
     p->assembly&&p->assembly->assembly->labels.len?
     cinline_goto(c,call,p,which):cinline_result(c,call,p->ret);
   c->unroll_index=outer_unroll;
+  c->cur_scope=outer_scope;
   chome_restore(c,outer,outer_count);
   c->inline_active=active.parent;
   return result;

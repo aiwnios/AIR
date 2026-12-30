@@ -688,8 +688,15 @@ static void cstmt(CL *c,const Stmt *s){
     case S_EMPTY:break;
     case S_ASM:casm_statement(c,s);break;
     case S_BLOCK:{
-      CRegion *outer=c->active;cstmt(c,s->body);
+      CRegion *outer=c->active;
+      uint32_t prev_scope=c->cur_scope;
+      if(s->lexical_scope&&!c->fn->has_nested){
+        uint32_t sid=cir_push_scope(c->f,prev_scope);
+        if(sid)c->cur_scope=sid;
+      }
+      cstmt(c,s->body);
       if(s->lexical_scope)cclose(c,outer,s->loc);
+      c->cur_scope=prev_scope;
       break;
     }
     case S_EXPR:if(s->expr)cstatement_value(c,s->expr);break;
@@ -793,6 +800,11 @@ static void cstmt(CL *c,const Stmt *s){
         }
       }
       if(cunroll_for(c,s))break;
+      uint32_t prev_loop_scope=c->cur_scope;
+      if(s->kind==S_FOR&&s->lexical_scope&&!c->fn->has_nested){
+        uint32_t sid=cir_push_scope(c->f,prev_loop_scope);
+        if(sid)c->cur_scope=sid;
+      }
       CB oldb=c->brk,oldc=c->cont,body=cblock(c),test=cblock(c),end=cblock(c);
       CRegion *outer=c->active,*oldbr=c->breakregion,*oldcr=c->contregion;
       CB step=s->kind==S_FOR?cblock(c):test;c->brk=end;c->cont=step;
@@ -817,6 +829,7 @@ static void cstmt(CL *c,const Stmt *s){
       cstmt(c,s->body);c->named=named.outer;
       cjump(c,step,s->loc);
       if(s->kind==S_FOR){cplace(c,step,s->loc);if(s->step)cexpr(c,s->step);cjump(c,test,s->loc);}
+      c->cur_scope=prev_loop_scope;
       cplace(c,end,s->loc);cclose(c,outer,s->loc);
       c->brk=oldb;c->cont=oldc;c->breakregion=oldbr;c->contregion=oldcr;break;
     }

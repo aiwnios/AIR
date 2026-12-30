@@ -869,6 +869,11 @@ static bool cir_inline_one_ex(CirFn *to, size_t bidx, size_t pos,
   CirId saved_next_id = to->next_id;
   uint32_t used_pool_mask = 0;
 
+  const uint32_t caller_scope =
+      (to->blocks[bidx].scope != UINT32_MAX && to->blocks[bidx].scope <= to->nscopes)
+          ? to->blocks[bidx].scope : 0u;
+  const uint32_t inl_scope = cir_push_scope(to, caller_scope);
+
   /* Pass A: allocate new IDs for params and all non-elided callee defs. */
   for (size_t j = 0; j < from->len; j++) {
     const CirBlock *bb = &from->blocks[j];
@@ -883,6 +888,7 @@ static bool cir_inline_one_ex(CirFn *to, size_t bidx, size_t pos,
               .op = CIR_LOCAL, .id = copy_id, .type = ptr_ty,
               .imm = pt.size, .hi = pt.align ? pt.align : 1, .loc = call.loc,
           };
+          if (inl_scope) cir_set_local_scope(to, copy_id, inl_scope);
           param_copies[nparam_copies++] = (CirInst){
               .op = CIR_COPY, .a = copy_id, .b = cir_arg(&call, p),
               .type = pt, .loc = call.loc,
@@ -926,8 +932,8 @@ static bool cir_inline_one_ex(CirFn *to, size_t bidx, size_t pos,
           CirInst loc = *i;
           loc.id = ids[i->id];
           loc.loc = call.loc;
-          if (ci->direct_ret_local && i->id == ci->direct_ret_local &&
-              call.type.align > loc.hi)
+          bool is_ret_local = (ci->direct_ret_local && i->id == ci->direct_ret_local);
+          if (is_ret_local && call.type.align > loc.hi)
             loc.hi = call.type.align;
           if (i->id < CIR_INLINE_MAX_IDS && pool_idx[i->id] >= 0 && pool) {
             loc.subop = (uint8_t)((loc.subop & ~CIR_LOCAL_ADDR_TAKEN) |
@@ -935,6 +941,8 @@ static bool cir_inline_one_ex(CirFn *to, size_t bidx, size_t pos,
             pool->fresh_local++;
           }
           hoisted[nhoisted++] = loc;
+          uint32_t lscope = is_ret_local ? caller_scope : inl_scope;
+          if (lscope) cir_set_local_scope(to, loc.id, lscope);
         }
       }
     }
@@ -987,6 +995,7 @@ static bool cir_inline_one_ex(CirFn *to, size_t bidx, size_t pos,
           .hi = call.type.align ? call.type.align : 1,
           .loc = call.loc,
       };
+      if (caller_scope) cir_set_local_scope(to, ret_home, caller_scope);
     }
     const CirBlock *src = &from->blocks[0];
     CirInst body[CIR_INLINE_MAX_INSTS + CIR_INLINE_MAX_PARAMS + 4];
@@ -1093,12 +1102,18 @@ static bool cir_inline_one_ex(CirFn *to, size_t bidx, size_t pos,
           .hi = call.type.align ? call.type.align : call.type.size,
           .loc = call.loc,
       };
+      /* Pooled return slots are reused by later inline sites in other lexical
+       * scopes, so they stay in the function root scope (0) for coloring. */
+      bool pooled = false;
       if (scalar_ret && pool) {
-        if (pool->aggressive_pool || pool->fresh_ret >= CIR_INLINE_POOL_THRESHOLD)
+        if (pool->aggressive_pool || pool->fresh_ret >= CIR_INLINE_POOL_THRESHOLD) {
           cir_inline_pool_add(pool, call.type, ret_slot, call_depth, true, &used_pool_mask);
-        else
+          pooled = true;
+        } else {
           pool->fresh_ret++;
+        }
       }
+      if (!pooled && caller_scope) cir_set_local_scope(to, ret_slot, caller_scope);
     }
   }
   if (nhoisted && !cir_inline_prepend_locals(to, hoisted, nhoisted))
@@ -1132,6 +1147,7 @@ static bool cir_inline_one_ex(CirFn *to, size_t bidx, size_t pos,
     memcpy(cont->inst + cused, b->inst + pos + 1, tail * sizeof *cont->inst);
   cont->len = cused + tail;
   cont->cap = cont_cap;
+  cont->scope = b->scope;
 
   b->inst[pos] = (CirInst){
       .op = CIR_JUMP, .yes = (CirId)(old_blocks + 1), .loc = call.loc,
@@ -1144,6 +1160,7 @@ static bool cir_inline_one_ex(CirFn *to, size_t bidx, size_t pos,
     size_t dcap = src->len + (j == 0 ? nparam_copies : 0) + 2;
     dst->inst = calloc(dcap, sizeof *dst->inst);
     if (!dst->inst) return false;
+    dst->scope = inl_scope ? inl_scope : caller_scope;
     size_t used = 0;
     if (j == 0) {
       for (size_t c = 0; c < nparam_copies; c++) dst->inst[used++] = param_copies[c];

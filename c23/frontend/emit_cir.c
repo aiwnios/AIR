@@ -51,10 +51,12 @@ typedef struct CInlineActive {
   const Var *fn;
   const struct CInlineActive *parent;
   bool callback_origin;
+  uint32_t caller_scope;
   const struct CInlinePlan *plan; /* valid while lowering this call */
 } CInlineActive;
 typedef struct {
   CirModule *m;CirFn *f;const Var *fn;CB block,brk,cont;bool ended;
+  uint32_t cur_scope;
   CRegion *regions,*active,*breakregion,*contregion;CDim *dims;CTypeEval *typeofs;
   CNamedControl *named;
   const CInlineReturn *inline_return;
@@ -104,6 +106,10 @@ static bool ctail_boundary(const Var *v){return (v->rare&&v->rare->has_musttail)
 static bool cnoipa(const Var *v){return csource_noipa(v)||ctail_boundary(v);}
 static CV ci(CL *c,CirInst i){
   if(c->ended)fe_error(i.loc,"internal: instruction after C IR terminator");
+  if(c->block&&c->block<=c->f->len){
+    CirBlock *b=&c->f->blocks[c->block-1];
+    b->scope=b->scope==UINT32_MAX?c->cur_scope:cir_scope_lca(c->f,b->scope,c->cur_scope);
+  }
   return cir_push(c->f,c->block,i);
 }
 static CB cblock(CL *c){return cir_block(c->f);}
@@ -290,9 +296,9 @@ static CV ctmp(CL *c,Type *t,SrcLoc l){
     unsigned budget=32;
     if(cplain_snapshot_type(t,&budget))loc_inst.subop|=CIR_LOCAL_PLAIN_WORD_RECORD;
   }
-  if(c->block>1&&!c->m->llvm_source_name)
-    return cir_push_entry_local(c->f,loc_inst);
-  return ci(c,loc_inst);
+  CV id=(c->block>1&&!c->m->llvm_source_name)?cir_push_entry_local(c->f,loc_inst):ci(c,loc_inst);
+  if(c->cur_scope&&!c->fn->has_nested)cir_set_local_scope(c->f,id,c->cur_scope);
+  return id;
 }
 /* A private frame contains its parent link followed by addresses, not
    copies, of the enclosing automatic objects a nested body can use. */
@@ -957,13 +963,19 @@ static void cdecl(CL *c,const Stmt *s){
     if(v->initializer&&(v->initializer->kind!=X_INIT_LIST||v->initializer->a))
       fe_error(v->loc,"variable length arrays require an empty initializer");
     if(v->initializer||v->auto_zero)cauto_clear(c,object,bytes,cvolatile_storage(v->type),v->loc);
-  }else if(v->initializer){
-    cinit(c,v->type,chome(c,v),v->initializer);
-    if(v->inferred_vm)ccapture(c,v->type);
-  }else if(v->auto_zero&&v->type->size){
-    CV object=chome(c,v);bool vol=cvolatile_storage(v->type);
-    if(v->type->size<=128)czero_widths(c,v->type,object,v->loc,vol);
-    else cauto_clear(c,object,cint(c,c->u64,v->type->size,v->loc),vol,v->loc);
+  }else{
+    if(c->cur_scope&&!c->fn->has_nested&&!(v->rare&&v->rare->capture_slot)){
+      CV ptr=chome(c,v);
+      if(ptr)cir_set_local_scope(c->f,ptr,c->cur_scope);
+    }
+    if(v->initializer){
+      cinit(c,v->type,chome(c,v),v->initializer);
+      if(v->inferred_vm)ccapture(c,v->type);
+    }else if(v->auto_zero&&v->type->size){
+      CV object=chome(c,v);bool vol=cvolatile_storage(v->type);
+      if(v->type->size<=128)czero_widths(c,v->type,object,v->loc,vol);
+      else cauto_clear(c,object,cint(c,c->u64,v->type->size,v->loc),vol,v->loc);
+    }
   }
   if(fe_var_cleanup_fn(v)&&!cvla(v->type))(void)center_lifetime(c,s);
 }

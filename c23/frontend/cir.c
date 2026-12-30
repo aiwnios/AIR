@@ -106,8 +106,48 @@ CirFn *cir_function(CirModule *m, const char *name, CirType result,
 CirId cir_block(CirFn *f) {
   if (f->len >= UINT_MAX) fe_error((SrcLoc){0}, "CIR: too many blocks");
   f->blocks=grow(f->blocks,&f->cap,f->len,sizeof *f->blocks);
-  f->blocks[f->len++]=(CirBlock){0};
+  f->blocks[f->len++]=(CirBlock){.scope=UINT32_MAX};
   return (CirId)f->len;
+}
+uint32_t cir_push_scope(CirFn *f, uint32_t parent) {
+  if (!f || parent > f->nscopes || f->nscopes >= UINT32_MAX - 2u) return 0;
+  uint32_t id = f->nscopes + 1u;
+  if (id >= f->scope_cap) {
+    uint32_t ncap = f->scope_cap ? f->scope_cap * 2u : 16u;
+    if (ncap <= id) ncap = id + 1u;
+    uint32_t *p = realloc(f->scope_parent, (size_t)ncap * sizeof *p);
+    if (!p) return 0;
+    if (!f->scope_cap) p[0] = 0;
+    f->scope_parent = p;
+    f->scope_cap = ncap;
+  }
+  f->scope_parent[id] = parent;
+  f->nscopes = id;
+  return id;
+}
+uint32_t cir_scope_lca(const CirFn *f, uint32_t a, uint32_t b) {
+  if (!f || !f->scope_parent || !a || !b || a > f->nscopes || b > f->nscopes) return 0;
+  while (a != b) {
+    if (a > b) a = f->scope_parent[a];
+    else b = f->scope_parent[b];
+  }
+  return a;
+}
+void cir_set_local_scope(CirFn *f, CirId id, uint32_t scope) {
+  if (!f || !id || scope > f->nscopes) return;
+  if (id >= f->local_scope_cap) {
+    uint32_t ncap = f->local_scope_cap ? f->local_scope_cap : 32u;
+    while (ncap <= id) {
+      if (ncap > UINT32_MAX / 2u) return;
+      ncap *= 2u;
+    }
+    uint32_t *p = realloc(f->local_scope, (size_t)ncap * sizeof *p);
+    if (!p) return;
+    memset(p + f->local_scope_cap, 0, (size_t)(ncap - f->local_scope_cap) * sizeof *p);
+    f->local_scope = p;
+    f->local_scope_cap = ncap;
+  }
+  f->local_scope[id] = scope;
 }
 static bool terminator(CirOp op) {
   return (op>=CIR_JUMP&&op<=CIR_UNREACHABLE)||op==CIR_INDIRECT_JUMP||op==CIR_SWITCH||op==CIR_SOURCE_UNREACHABLE;

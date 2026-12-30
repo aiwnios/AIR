@@ -196,7 +196,7 @@ static inline bool cir_private_direct_call(const CirInst *i) {
   return (i->call_flags&CIR_CALL_PRIVATE_DIRECT)!=0;
 }
 
-typedef struct { CirInst *inst; size_t len, cap; } CirBlock;
+typedef struct { CirInst *inst; size_t len, cap; uint32_t scope; } CirBlock;
 /* Place the tail flags after the pointer-sized fields to avoid internal padding. */
 typedef struct {
   const char *name;
@@ -230,6 +230,13 @@ typedef struct {
   unsigned constant_dispatches,constant_tests; /* source-only call-site count */
   unsigned early_source_assumes; /* native source-only branch proofs */
   const uint32_t *llvm_shapes; /* source result, then logical params; opt-in side facts */
+  /* Source-only lexical scope tree for CIR_LOCAL frame-slot coloring (not serialized).
+   * Scope 0 is the function root scope; scope IDs 1..nscopes have parent scope_parent[s].
+   * local_scope[id] records the enclosing lexical scope of a CIR_LOCAL value ID. */
+  uint32_t *scope_parent;
+  uint32_t nscopes, scope_cap;
+  uint32_t *local_scope;
+  uint32_t local_scope_cap;
 } CirFn;
 
 typedef struct {
@@ -429,6 +436,9 @@ CirCall *cir_call_remap_args(const CirCall *call, const CirId *ids);
 unsigned cir_lto_word_signature(CirType ret, const CirType *args, size_t nargs);
 CirId cir_push(CirFn *fn, CirId block, CirInst inst);
 CirId cir_push_entry_local(CirFn *fn, CirInst inst);
+uint32_t cir_push_scope(CirFn *f, uint32_t parent);
+uint32_t cir_scope_lca(const CirFn *f, uint32_t a, uint32_t b);
+void cir_set_local_scope(CirFn *f, CirId id, uint32_t scope);
 void cir_add_data(CirModule *m, CirData data);
 void cir_add_link(CirModule *m, CirLink link);
 void cir_add_visibility(CirModule *m, CirVisibility visibility, SrcLoc loc);

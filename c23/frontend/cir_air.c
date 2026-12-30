@@ -134,7 +134,7 @@ static bool is_local_data(const Names *s,const char *name) {
 typedef struct {
   unsigned block,av,var;
   CirId scalar_writer, sret_dest;
-  int fixed_frame_offset;
+  int fixed_frame_offset, colored_frame_offset;
   union {unsigned materialized_block;int32_t block_def_node;}; /* disjoint home policies */
   int32_t shared_node;
   uint32_t shared_home;
@@ -142,7 +142,7 @@ typedef struct {
   bool exported,entry_candidate,entry_read,virtual_local;
   uint8_t private_bytes,vec_bytes;
   bool vec_local:1,is_vec_val:1,vec_local_cand:1,vec_touched:1;
-  bool reg_ret_candidate:1,align_call_result:1,sroa_copy_out:1;
+  bool reg_ret_candidate:1,align_call_result:1,sroa_copy_out:1,dead_local:1;
   bool entry_pointer, reject_pointer, block_value;
   CirType type;
 } Value;
@@ -161,7 +161,7 @@ typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
   CirId *tail_source;uint8_t *tail_shift,*tail_no_store;
   unsigned tail_word_objects;bool tail_word_requested;
-  unsigned direct_frame_offsets;
+  unsigned direct_frame_offsets, colored_frame_saved;
   bool direct_risc_frame_offsets; /* opt-in shared typed PTRADD normalization */
   unsigned *blockmap,*args,cur; SrcLoc at; const CirModule *module;
   const char **raw_text;unsigned raw_cap;FrameAsmRef *frame_asm_refs;
@@ -552,6 +552,14 @@ static void call_result_use(Fn *s,const CirInst *i){
     }
   }
 }
+static unsigned frame_at(Fn *s,int offset,uint64_t align) {
+  unsigned addr=put(s,AIR_FRAME_ADDR,AIR_U64,0,0,0,(uint64_t)(int64_t)offset);
+  if(align>8){
+    addr=put(s,AIR_ADD,AIR_U64,addr,rawimm(s,align-1),0,0);
+    addr=put(s,AIR_AND,AIR_U64,addr,rawimm(s,-align),0,0);
+  }
+  return addr;
+}
 static unsigned frame(Fn *s,uint64_t size,uint64_t align) {
   if(!align)align=1;
   if((align&(align-1))||align>INT_MAX||size>INT_MAX)fe_error(s->at,"CIR backend: invalid stack object");
@@ -561,11 +569,7 @@ static unsigned frame(Fn *s,uint64_t size,uint64_t align) {
   need=(need+7)&~UINT64_C(7);
   if(need>INT_MAX/2)fe_error(s->at,"CIR backend: stack frame too large");
   s->f.frame_size=(int)need;
-  unsigned addr=put(s,AIR_FRAME_ADDR,AIR_U64,0,0,0,(uint64_t)-(int64_t)need);
-  if(align>8){
-    addr=put(s,AIR_ADD,AIR_U64,addr,rawimm(s,align-1),0,0);
-    addr=put(s,AIR_AND,AIR_U64,addr,rawimm(s,-align),0,0);
-  }return addr;
+  return frame_at(s,-(int)need,align);
 }
 static unsigned cast(Fn *s,unsigned a,CirType from,CirType to) {
   if(to.flags&CIR_BOOL)return truth(s,a,from);
@@ -1401,16 +1405,23 @@ static unsigned lower(Fn *s,const CirInst *i) {
     return normalize(s,put(s,AIR_IMM,at,0,0,0,i->imm),t);
   case CIR_FCONST:return put(s,AIR_IMM,at,0,0,0,i->imm);
   case CIR_LOCAL:{
-    unsigned addr=frame(s,i->imm,i->hi);
-    if(s->values[i->id].fixed_frame||(i->imm==16&&(i->subop&CIR_LOCAL_PLAIN_RECORD)))
-      s->values[i->id].fixed_frame_offset=-s->f.frame_size;
+    Value *v=&s->values[i->id];
+    if(v->dead_local)return 0;
+    unsigned addr=v->colored_frame_offset
+      ? frame_at(s,v->colored_frame_offset,i->hi?i->hi:1)
+      : frame(s,i->imm,i->hi);
+    int local_off=v->colored_frame_offset?v->colored_frame_offset:-s->f.frame_size;
+    if(v->fixed_frame||(i->imm==16&&(i->subop&CIR_LOCAL_PLAIN_RECORD)))
+      v->fixed_frame_offset=local_off;
+    /* A colored slot may be shared with locals of sibling scopes; the AIR
+     * verifier (aa_verify_frame_obj_facts) re-proves non-escape per range. */
     if(s->src->has_escape_facts&&!s->has_frame_address&&
        (i->subop&(CIR_LOCAL_NO_ESCAPE|CIR_LOCAL_SCALAR))==(CIR_LOCAL_NO_ESCAPE|CIR_LOCAL_SCALAR)&&
        !(i->subop&CIR_LOCAL_ADDR_TAKEN)&&
        !s->src->has_alloca&&!s->src->gnu_setjmp&&!s->src->variadic&&
-       i->hi<=8&&i->imm>0&&i->imm<=8&&s->f.frame_size>0){
+       i->hi<=8&&i->imm>0&&i->imm<=8&&s->f.frame_size>0&&local_off<0){
       cir_air_add_obj_fact(&s->f,(AirObjFact){
-        .offset=-s->f.frame_size,.size=(uint32_t)i->imm,
+        .offset=local_off,.size=(uint32_t)i->imm,
         .kind=AIR_OBJ_FRAME,.flags=AIR_OBJ_NON_ESCAPED});
     }
     return addr;
@@ -1759,6 +1770,7 @@ static void cross_entry_locals(Fn *s){
 #include "cir_air_scoped_mem2reg.inc"
 #include "cir_air_dispatch_slots.inc"
 #include "cir_air_regword_calls.inc"
+#include "cir_air_frame_color.inc"
 
 /* Typed block-local reaching definitions. The whole-function use walk in
  * local_use already revoked private_bytes on every pointer escape, partial
@@ -2160,6 +2172,7 @@ static void prepare(Fn *s) {
   if(s->module&&s->module->pair_leaves&&s->target==CIR_TARGET_X86_64&&
      !s->llvm_module&&!s->placement&&!s->module->lto)s->pair=pair_plan(s);
 #endif
+  plan_frame_coloring(s);
   for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local)s->values[n].var=f->nvars++;
   if(s->pair){s->pair->first_var=f->nvars;f->nvars+=2*c->nparams;}
   f->vars=calloc(f->nvars?f->nvars:1,sizeof *f->vars); f->varcap=f->nvars;
