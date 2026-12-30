@@ -191,11 +191,19 @@ static unsigned risc_licm_pass(AirFunction *f, AirAllocation *a) {
             .f = f, .stable_var = stable, .start = hb->start, .level = 1, .budget = 32
           };
           if (air_licm_collect(&e, i) && e.reads && e.cost >= 2) {
-            if (air_licm_rewrite(f, pre, lp->header, &e)) {
-              did = 1;
-              hoisted++;
-              break;
+            AirBlockStore bs;
+            unsigned orig_nvars = f->nvars;
+            if (air_bstore_from_fn(&bs, f)) {
+              if (air_licm_rewrite_bs(&bs, f, pre, lp->header, &e) &&
+                  air_bstore_commit_to_fn(&bs, f)) {
+                did = 1;
+                hoisted++;
+              } else {
+                f->nvars = orig_nvars;
+              }
+              air_bstore_free(&bs);
             }
+            if (did) break;
           }
         }
       }
