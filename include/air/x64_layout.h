@@ -6276,8 +6276,6 @@ static inline int x64_mem_fold_verify_span(const AirFunction *f,
     if (x64_has_seg_move_at(f, a, b->end)) return 0;
     if (addr_died) {
       if (ra && ra->index && ra->index[blk_idx]) return 0;
-      if (L->holes && L->holes->edge_plans && L->holes->edge_plans->by_block[blk_idx])
-        return 0;
     }
   }
   for (unsigned j = ld + 1u; j < stop_pos; j++) {
