@@ -731,8 +731,13 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
       unsigned k = rpo[i];
       const AirBlock *b = &f->block[k];
       if (b->exit == AIR_JNZ && air_jnz_false(b, k) < nb && b->target < nb) {
-        unsigned vi = rpo_index[b->target];
-        double p = air_x64_icache_jnz_prob(f, k, vi != UINT32_MAX && vi <= i);
+        unsigned ft = air_jnz_false(b, k);
+        unsigned vi = rpo_index[b->target], fi = rpo_index[ft];
+        int t_back = vi != UINT32_MAX && vi <= i;
+        int f_back = fi != UINT32_MAX && fi <= i;
+        double p = (f_back && !t_back)
+                       ? (1.0 - air_x64_icache_jnz_prob(f, k, 1))
+                       : air_x64_icache_jnz_prob(f, k, t_back);
         edges[k].weight = p < 0 ? 0 : p > 1 ? 1 : p;
       }
     }
@@ -892,8 +897,12 @@ static inline int air_x64_icache_plan_build_impl(const AirFunction *f,
         double sum = weight[ft] + weight[b->target];
         p = sum > 0 ? weight[b->target] / sum : 0.5;
       } else {
-        unsigned vi = rpo_index[b->target];
-        p = air_x64_icache_jnz_prob(f, k, vi != UINT32_MAX && vi <= rpo_index[k]);
+        unsigned vi = rpo_index[b->target], fi = rpo_index[ft];
+        int t_back = vi != UINT32_MAX && vi <= rpo_index[k];
+        int f_back = fi != UINT32_MAX && fi <= rpo_index[k];
+        p = (f_back && !t_back)
+                ? (1.0 - air_x64_icache_jnz_prob(f, k, 1))
+                : air_x64_icache_jnz_prob(f, k, t_back);
       }
       double fall = weight[k] * (1.0 - p), taken = weight[k] * p;
       if (b->target == ft) {

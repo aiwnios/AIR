@@ -426,11 +426,12 @@ static inline unsigned air_cfg_thread_jumps(AirFunction *f, unsigned budget,
           b->target = 0;
         }
       }
-      if (b->exit == AIR_JNZ && (b->flags & AIR_BLOCK_EXPLICIT_FALSE) && rewrites < budget) {
+      if (b->exit == AIR_JNZ && rewrites < budget) {
         unsigned orig_ft = air_jnz_false(b, k);
         unsigned ft = air_cfg_follow_forwarders(f, orig_ft, AIR_CFG_THREAD_HOPS);
         if (ft != orig_ft) {
-          air_block_set_jnz_false(b, ft);
+          if (ft == k + 1u) air_block_clear_jnz_false(b);
+          else air_block_set_jnz_false(b, ft);
           rewrites++;
         }
       }

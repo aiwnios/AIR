@@ -1613,10 +1613,11 @@ static int air_vp_match_countdown(const AirFunction *f, const AirVpCfg *cfg,
   /* Verify `head` is a 2-sided diamond feeding `merge -> latch`:
    *   head (JNZ) -> [tramp] -> {then_blk, else_blk} -> merge_blk -> latch. */
   const AirBlock *hb = &f->block[head];
-  if (hb->exit != AIR_JNZ || hb->target == head + 1 ||
+  unsigned fl_edge = hb->exit == AIR_JNZ ? air_jnz_false(hb, head) : UINT_MAX;
+  if (hb->exit != AIR_JNZ || hb->target == fl_edge ||
       !air_vp_block_ops_ok(f, head, 1, 1))
     return 0;
-  unsigned t_edge = hb->target, fl_edge = head + 1;
+  unsigned t_edge = hb->target;
   unsigned t = t_edge, fl = fl_edge;
   unsigned t_tramp = UINT_MAX, fl_tramp = UINT_MAX, dst_tmp;
   if (air_vp_cfg_pred_is1(cfg, t_edge, head) && air_vp_is_forwarder(f, t_edge, &dst_tmp)) {

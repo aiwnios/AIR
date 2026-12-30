@@ -520,7 +520,7 @@ static inline int air_lid_bottom_shape(const AirFunction *f, unsigned header,
   else return 0;
   const AirBlock *tb = &f->block[test];
   if (tb->target != body) return 0;
-  unsigned exit = test + 1;
+  unsigned exit = air_jnz_false(tb, test);
   if (exit >= f->nb || (members & air_cfg_bit(exit)) ||
       pred[header] != (air_cfg_bit(pre) | air_cfg_bit(other)) ||
       pred[other] != hb)
@@ -886,7 +886,8 @@ static inline int air_lid_match_compare_cfg(const AirFunction *f, unsigned heade
 
   /* Forward bridge chain from the body's fallthrough to the latch. */
   uint64_t expect = hb | air_cfg_bit(body);
-  unsigned k = body + 1, latch = UINT_MAX;
+  unsigned k = f->block[body].exit == AIR_JNZ ? air_jnz_false(&f->block[body], body) : body + 1;
+  unsigned latch = UINT_MAX;
   for (unsigned steps = 0; steps <= f->nb; steps++) {
     if (k >= f->nb || k == header) return 0;
     if (f->block[k].exit == AIR_JMP && f->block[k].target == header) {
@@ -1474,7 +1475,8 @@ static inline int air_lid_match_search_cfg(const AirFunction *f, unsigned header
     return 0;
 
   uint64_t expect = hb | air_cfg_bit(body);
-  unsigned k = body + 1, latch = UINT_MAX;
+  unsigned k = f->block[body].exit == AIR_JNZ ? air_jnz_false(&f->block[body], body) : body + 1;
+  unsigned latch = UINT_MAX;
   for (unsigned steps = 0; steps <= f->nb; steps++) {
     if (k >= f->nb || k == header) return 0;
     if (f->block[k].exit == AIR_JMP && f->block[k].target == header) { latch = k; break; }

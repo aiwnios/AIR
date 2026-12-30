@@ -221,38 +221,48 @@ static inline int air_df_thread(AirFunction *f,unsigned first){
     s&=~air_cfg_bit(k);
     AirBlock *b=&f->block[k];
     if(b->exit!=AIR_JMP&&(b->exit!=AIR_JNZ||b->target==air_jnz_false(b,k)))continue;
-    unsigned t=b->target;
-    AirDfPair query;
-    for(unsigned hops=0;hops<4;hops++){
-      const AirBlock *q=&f->block[t];
-      unsigned i=q->start;
-      while(i<q->end&&air_edge_pure(f->v[i].op)&&!air_is_float_type(f->v[i].type))i++;
-      if(i!=q->end)break;
-      if(q->exit==AIR_NEXT){t++;continue;}
-      if(q->exit==AIR_JMP){t=q->target;continue;}
-      if(!air_df_pair(f,t,first,&query))break;
-      unsigned from=k,to=b->target;
-      for(unsigned depth=0;depth<4;depth++){
-        const AirBlock *a=&f->block[from];
-        AirCfgEdgeFact edge;
-        AirDfPair fact;
-        if(!air_cfg_query_edge(f,&cfg,from,to,&edge))break;
-        if(air_df_pair(f,from,first,&fact)&&fact.lhs==query.lhs&&fact.rhs==query.rhs){
-          if(edge.kind==AIR_CFG_EDGE_NOT_TAKEN)fact.test.mask^=7;
-          unsigned outcomes=air_edge_outcomes(&fact.test,&query.test);
-          unsigned hits=outcomes&query.test.mask;
-          if(hits&&hits!=outcomes)break;
-          unsigned dest=hits?q->target:air_jnz_false(q,t);
-          if(!dest||dest==k||dest==b->target||(b->exit==AIR_JNZ&&dest==air_jnz_false(b,k)))break;
-          b->target=dest;
-          return 1;
+    unsigned nedges=(b->exit==AIR_JNZ)?2u:1u;
+    for(unsigned ei=0;ei<nedges;ei++){
+      unsigned orig_edge=ei?air_jnz_false(b,k):b->target;
+      unsigned other_edge=ei?b->target:air_jnz_false(b,k);
+      unsigned t=orig_edge;
+      AirDfPair query;
+      for(unsigned hops=0;hops<4;hops++){
+        const AirBlock *q=&f->block[t];
+        unsigned i=q->start;
+        while(i<q->end&&air_edge_pure(f->v[i].op)&&!air_is_float_type(f->v[i].type))i++;
+        if(i!=q->end)break;
+        if(q->exit==AIR_NEXT){t++;continue;}
+        if(q->exit==AIR_JMP){t=q->target;continue;}
+        if(!air_df_pair(f,t,first,&query))break;
+        unsigned from=k,to=orig_edge;
+        for(unsigned depth=0;depth<4;depth++){
+          const AirBlock *a=&f->block[from];
+          AirCfgEdgeFact edge;
+          AirDfPair fact;
+          if(!air_cfg_query_edge(f,&cfg,from,to,&edge))break;
+          if(air_df_pair(f,from,first,&fact)&&fact.lhs==query.lhs&&fact.rhs==query.rhs){
+            if(edge.kind==AIR_CFG_EDGE_NOT_TAKEN)fact.test.mask^=7;
+            unsigned outcomes=air_edge_outcomes(&fact.test,&query.test);
+            unsigned hits=outcomes&query.test.mask;
+            if(hits&&hits!=outcomes)break;
+            unsigned dest=hits?q->target:air_jnz_false(q,t);
+            if(!dest||dest==k||dest==orig_edge||(b->exit==AIR_JNZ&&dest==other_edge))break;
+            if(ei){
+              if(dest==k+1u)air_block_clear_jnz_false(b);
+              else air_block_set_jnz_false(b,dest);
+            }else{
+              b->target=dest;
+            }
+            return 1;
+          }
+          if(!from||!pred[from]||(pred[from]&(pred[from]-1))||
+             !air_edge_slot_unchanged(f,a->start,a->end,query.lhs-1)||
+             !air_edge_slot_unchanged(f,a->start,a->end,query.rhs-1))break;
+          to=from;from=(unsigned)__builtin_ctzll(pred[from]);
         }
-        if(!from||!pred[from]||(pred[from]&(pred[from]-1))||
-           !air_edge_slot_unchanged(f,a->start,a->end,query.lhs-1)||
-           !air_edge_slot_unchanged(f,a->start,a->end,query.rhs-1))break;
-        to=from;from=(unsigned)__builtin_ctzll(pred[from]);
+        break;
       }
-      break;
     }
   }
   return 0;

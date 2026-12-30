@@ -1498,7 +1498,8 @@ static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
         air_block_clear_jnz_false(b);
         air_liveness_block(f, alloc, b);
       } else if ((b->flags & AIR_BLOCK_EXPLICIT_FALSE) && ft != orig_ft) {
-        air_block_set_jnz_false(b, ft);
+        if (ft == k + 1u) air_block_clear_jnz_false(b);
+        else air_block_set_jnz_false(b, ft);
       }
     } else if (b->exit == AIR_NEXT && exit_var[k] != UINT32_MAX) {
       unsigned t = air_follow_empty(empty_next, k + 1);
