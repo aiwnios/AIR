@@ -211,3 +211,22 @@ no test was edited. Re-running the same 21 modules on each entire original-pin
 stock, dynamic-only and combined interpreter now passes: 1,639 tests reported,
 31 skipped, zero failures per arm. This includes isolated child interpreters; it
 is still a 21-module CPython gate rather than a full CPython test-suite claim.
+
+**Occupancy compression follow-up (isolated 79cb702d prototype, not enabled).**
+A sweep of 363,623 linked intervals after assignment found 350,613 successive
+same-owner gaps containing no live range from any owner. In a bounded scratch
+view during the first physical placement, the prototype removed the globally
+empty coordinates and joined touching ranges of the same owner. It then
+restored the original interval set before adding children, assigning stack
+homes and running the independent verifiers. No CFG edges or phi copies
+were changed. The actual initial placement shrank from 368,461 interval
+records to 12,633. The resulting evaluator still verified, but register choices
+changed slightly (86,055 vs 85,925 text bytes). Five randomized ceval compiler
+comparisons gave −0.036% median paired CPU, −0.035% wall, −2.35% compiler
+cycles and −2.82% retired compiler instructions, with A/A +0.012% CPU.
+The extra scratch construction and original-view restoration erased the
+elapsed-time benefit. This is **not** a production change or a runtime gain.
+Independent phase timing in the simpler candidate attributed about 94 ms to
+initial placement, 73 ms to mutable liveness, and 7 ms to bank verification
+on this evaluator. Reducing the number of records alone cannot resolve all
+three costs.
