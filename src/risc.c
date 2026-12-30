@@ -57,6 +57,7 @@ static void arm_cross_try_mode(const AirFunction *f, const AirAllocation *base,
       if (v->vec_bytes != 16) return;
       simd = 1;
     } else if (v->type != AIR_U64 && v->type != AIR_I64 &&
+               v->type != AIR_U32 && v->type != AIR_I32 &&
                v->type != AIR_F64 && v->type != AIR_BOOL) return;
   }
   if (simd && !force && !air_native_cross_enabled(f,AIR_OPT_FEATURE_CROSS_SIMD,"AIR_CROSS_SSA_SIMD")) return;
@@ -69,7 +70,8 @@ static void arm_cross_try_mode(const AirFunction *f, const AirAllocation *base,
       /* Mixed signed/unsigned word stores may survive legalization. Keep
        * that slot opaque in AirCross and retain its original writes. */
       if (v->op == AIR_VSET && f->v[v->a].type != v->type &&
-          !(air_int_width(f->v[v->a].type) == 64 && air_int_width(v->type) == 64))
+          !(air_int_width(f->v[v->a].type) == air_int_width(v->type) &&
+            (air_int_width(v->type) == 64 || air_int_width(v->type) == 32)))
         return;
     }
   }
