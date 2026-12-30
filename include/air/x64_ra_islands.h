@@ -54,7 +54,7 @@ static int x64ra_islands(X64Ra *p,const AirFunction *f,const AirAllocation *a,X6
   for(unsigned b=0;b<nb;b++)if(!rank[b]){pred[b]=0;rank[b]=++no;}
   for(unsigned k=0;k<p->ne;k++)edge[p->edge[k].edge]=k+1;
   for(unsigned i=0;i<nv;i++){
-    unsigned id=p->map[i];if(!id||id>x->max_id||!x->value[id].home||p->bank.obj[id].color>=0)continue;
+    unsigned id=p->map[i];if(!id||id>x->max_id||!x->value[id].home||p->bank.obj[id].color>=0||p->bank.obj[id].fp_gpr)continue;
     const AirValue *v=f->v+i;
     if(v->op!=AIR_VGET||v->aux||!p->bind.skip[i]||p->edge_of[i]||
        p->edge_read[i]||!p->read_count[i]){outside[id]=1;continue;}

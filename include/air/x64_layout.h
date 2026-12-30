@@ -434,6 +434,7 @@ typedef struct {
   int (*sole_local_read)(void *, unsigned, unsigned);
   int (*two_local_reads)(void *, unsigned, unsigned, unsigned);
   const unsigned *ids,*var_ids; unsigned *bridge_head,nbridge,cbridge;X64RaBridge *bridge;int trace;
+  uint8_t has_fp_gpr;
   /* Flat indexed physical programs; the index is one plus the step offset. */
   unsigned *index,*length,*in_index,*in_length;X64RaCopy *steps;unsigned used,cap;
 } X64RaBinding;
@@ -965,7 +966,15 @@ enum { X64_SCALED_ADDRESS = -6, X64_INDEX_ADDRESS = -7, X64_DISP_ADDRESS = -8, X
        X64_REMAT = -12,
        /* Former indexed-dispatch marker -13 stays reserved. */
        /* Terminal AIR_RET integer value computed directly into L->tmp0 (RAX). */
-       X64_RET_RAX = X64_REMAT - 2 };
+       X64_RET_RAX = X64_REMAT - 2,
+       /* Callee-saved GPR home for cross-call scalar f64/f32: -32..-47 encodes GPR 0..15. */
+       X64_SPILL_FP_GPR_BASE = -32 };
+static inline int x64_spill_is_fp_gpr(int sp) {
+  return sp <= X64_SPILL_FP_GPR_BASE && sp > X64_SPILL_FP_GPR_BASE - 16;
+}
+static inline unsigned x64_spill_fp_gpr(int sp) {
+  return (unsigned)(X64_SPILL_FP_GPR_BASE - sp);
+}
 
 typedef struct {
   unsigned base, index, shift, scale;
@@ -4093,6 +4102,20 @@ static inline int x64_verify_allocation(const AirFunction *f,
       if (sp < -1) continue; /* Folded/remat/fused sentinel. */
 
       int is_xmm = air_is_xmm_type(v->type);
+      if (is_xmm && a->reg[i] < 0 && sp < 0 && L->holes && L->holes->residency &&
+          L->holes->residency->has_fp_gpr && L->holes->residency->loc_at) {
+        int lr = -1, lsp = -1;
+        if (L->holes->residency->loc_at(L->holes->residency->ctx, i, i, 2, &lr, &lsp) > 0 &&
+            lr < 0 && x64_spill_is_fp_gpr(lsp)) {
+          unsigned gr = x64_spill_fp_gpr(lsp);
+          uint16_t gbit = (uint16_t)(1u << gr);
+          if (gr >= 16 || (forbidden_gpr & gbit) || !(cs_gpr_mask & gbit)) {
+            fprintf(stderr, "AIR_ALLOC_VERIFY fail: invalid fp_gpr=%u v=%u\n", gr, i);
+            return 0;
+          }
+          continue;
+        }
+      }
       unsigned words = x64_spill_words(v);
       /* On Win64 even XMM6..15 preserve only the low 128 bits. */
       uint16_t preserved = is_xmm ? (words > 2 ? 0 : cs_xmm_mask) : cs_gpr_mask;
@@ -4617,6 +4640,10 @@ static unsigned x64_read_xmm(X64Stream *s, const AirFunction *f,
     return scratch_xmm;
   }
   if (spill == X64_REMAT) return x64_remat_xmm(s, f, a, L, id, scratch_xmm);
+  if (x64_spill_is_fp_gpr(spill)) {
+    x64_movq_i2f(s, scratch_xmm, x64_spill_fp_gpr(spill), f->use_avx);
+    return scratch_xmm;
+  }
   if(L->holes&&L->holes->residency&&spill<0){s->failed=1;return scratch_xmm;}
   if (f->v[id].type == AIR_SVEC) {
     x64_vec_load(s, air_val_vec_bytes(&f->v[id]), scratch_xmm, 5 /* rbp */, x64_spill_disp(L, spill));
@@ -4657,6 +4684,8 @@ static inline void x64_store_result_xmm(X64Stream *s, const AirAllocation *a,
   x64_selected_home(s,a,L,id,1,&home,&spill);
   if (home >= 0) {
     x64_movapd(s, (unsigned)home, xmm);
+  } else if (x64_spill_is_fp_gpr(spill)) {
+    x64_movq_f2i(s, x64_spill_fp_gpr(spill), xmm, s->use_vex_sse);
   } else if (spill >= 0) {
     x64_movsd_store(s, 5 /* rbp */, x64_spill_disp(L, spill), xmm);
   }
@@ -4962,6 +4991,7 @@ static int x64_plan_shrink_wrap(const AirFunction *f, const AirAllocation *a,
   return 0;
 #else
   if (!f || !a || !L || !prefix_out || !slow_entry_out) return 0;
+  if (L->holes && L->holes->residency && L->holes->residency->has_fp_gpr) return 0;
   if (L->leaf_noframe || (L->n_saved_gprs == 0 && L->frame_sub <= 0)) return 0;
   if (air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_KEEP_FRAME_CHAIN)||
       f->x64_cfi || (f->x64_debug && !(L->holes && L->holes->residency)) || f->extra_frame || f->has_setjmp ||
@@ -7230,7 +7260,7 @@ static inline int x64_region_emit(X64Stream *s, const X64Layout *l, unsigned b,i
     unsigned vb=d.width?d.width:a.width;
     if(d.kind==X64_RA_GPR){
       if(a.kind==X64_RA_GPR)x64_mov(s,to,from);
-      else if(a.kind==X64_RA_XMM)x64_movq_f2i(s,to,from,0);
+      else if(a.kind==X64_RA_XMM)x64_movq_f2i(s,to,from,s->use_vex_sse);
       else if(a.kind==X64_RA_SLOT)x64_load_mem(s,to,5,x64_spill_disp(l,(int)from),8,0);
       else x64_imm(s,to,a.id);
     }else if(d.kind==X64_RA_XMM){
@@ -7240,7 +7270,7 @@ static inline int x64_region_emit(X64Stream *s, const X64Layout *l, unsigned b,i
         else return 0;
       }else if(a.kind==X64_RA_XMM)x64_movapd(s,to,from);
       else if(a.kind==X64_RA_SLOT)x64_movsd_load(s,to,5,x64_spill_disp(l,(int)from));
-      else {if(a.kind==X64_RA_CONST){x64_imm(s,t,a.id);from=t;}x64_movq_i2f(s,to,from,0);}
+      else {if(a.kind==X64_RA_CONST){x64_imm(s,t,a.id);from=t;}x64_movq_i2f(s,to,from,s->use_vex_sse);}
     }else if(d.kind==X64_RA_SLOT){
       int disp=x64_spill_disp(l,(int)to);
       if(vb){
@@ -8160,14 +8190,26 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           if(width>16)x64_alu_imm32(s,4 /* and */,dst,-width);
           x64_store_result_gpr(s,a,L,i,dst);
         } else if (air_is_xmm_type(v->type)) {
-          unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
-          if (L->arg_is_reg[idx]) {
-            if (dst != (unsigned)L->arg_loc[idx])
-              x64_movapd(s, dst, (unsigned)L->arg_loc[idx]);
+          int ahome, aspill;
+          x64_selected_home(s, a, L, i, 1, &ahome, &aspill);
+          if (ahome < 0 && x64_spill_is_fp_gpr(aspill)) {
+            unsigned gpr = x64_spill_fp_gpr(aspill);
+            if (L->arg_is_reg[idx]) {
+              x64_movq_f2i(s, gpr, (unsigned)L->arg_loc[idx], f->use_avx);
+            } else {
+              x64_load_mem(s, gpr, 5 /* rbp */, L->arg_loc[idx],
+                           v->type == AIR_F32 ? 4 : 8, 0);
+            }
           } else {
-            x64_movsd_load(s, dst, 5 /* rbp */, L->arg_loc[idx]);
+            unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
+            if (L->arg_is_reg[idx]) {
+              if (dst != (unsigned)L->arg_loc[idx])
+                x64_movapd(s, dst, (unsigned)L->arg_loc[idx]);
+            } else {
+              x64_movsd_load(s, dst, 5 /* rbp */, L->arg_loc[idx]);
+            }
+            x64_store_result_xmm(s, a, L, i, dst);
           }
-          x64_store_result_xmm(s, a, L, i, dst);
         } else if (a->reg[i] >= 0) {
           unsigned dst = (unsigned)a->reg[i];
           if (L->arg_is_reg[idx]) {
@@ -8236,6 +8278,8 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
               x64_movapd(s, dst, (unsigned)vreg);
             else
               x64_movq_i2f(s, dst, (unsigned)vreg, f->use_avx);
+          } else if (x64_spill_is_fp_gpr(vslot)) {
+            x64_movq_i2f(s, dst, x64_spill_fp_gpr(vslot), f->use_avx);
           } else if (f->vars[vid].type == AIR_SVEC) {
             x64_vec_load(s, air_var_vec_bytes(&f->vars[vid]), dst, 5 /* rbp */, x64_var_disp(L, vslot));
           } else {
@@ -8252,6 +8296,8 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
               x64_movq_f2i(s, dst, (unsigned)vreg, f->use_avx);
             else
               x64_mov(s, dst, (unsigned)vreg);
+          } else if (x64_spill_is_fp_gpr(vslot)) {
+            x64_mov(s, dst, x64_spill_fp_gpr(vslot));
           } else {
             x64_load_mem(s, dst, 5 /* rbp */, x64_var_disp(L, vslot), 8, 0);
           }
@@ -8280,6 +8326,21 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
             } else {
               unsigned src = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
               x64_movq_i2f(s, (unsigned)vreg, src, f->use_avx);
+            }
+          } else if (x64_spill_is_fp_gpr(vslot)) {
+            unsigned dgpr = x64_spill_fp_gpr(vslot);
+            if (air_is_xmm_type(f->v[v->a].type)) {
+              int sr, ssp;
+              x64_selected_home(s, a, L, v->a, 0, &sr, &ssp);
+              if (sr < 0 && x64_spill_is_fp_gpr(ssp)) {
+                x64_mov(s, dgpr, x64_spill_fp_gpr(ssp));
+              } else {
+                unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
+                x64_movq_f2i(s, dgpr, src, f->use_avx);
+              }
+            } else {
+              unsigned src = x64_read_gpr(s, f, a, L, v->a, dgpr);
+              x64_mov(s, dgpr, src);
             }
           } else if (air_is_xmm_type(f->v[v->a].type)) {
             unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
@@ -9251,11 +9312,20 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                       : (int)x64_read_gpr(s, f, a, L, ap->index, L->tmp2);
           }
           if (is_f64) {
-            unsigned xval = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
-            if (idx < 0)
-              x64_scalar_store(s, base, disp, xval, f->v[v->b].type == AIR_F32);
-            else
-              x64_scalar_store_scaled_disp(s, base, (unsigned)idx, ap->scale, disp, xval, f->v[v->b].type == AIR_F32);
+            int svr, svsp;
+            x64_selected_home(s, a, L, v->b, 0, &svr, &svsp);
+            if (svr < 0 && x64_spill_is_fp_gpr(svsp)) {
+              unsigned sgpr = x64_spill_fp_gpr(svsp);
+              int st_w = (f->v[v->b].type == AIR_F32) ? 4 : 8;
+              if (idx < 0) x64_store_mem(s, base, disp, sgpr, st_w);
+              else x64_store_scaled_disp(s, base, (unsigned)idx, ap->scale, sgpr, st_w, disp);
+            } else {
+              unsigned xval = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
+              if (idx < 0)
+                x64_scalar_store(s, base, disp, xval, f->v[v->b].type == AIR_F32);
+              else
+                x64_scalar_store_scaled_disp(s, base, (unsigned)idx, ap->scale, disp, xval, f->v[v->b].type == AIR_F32);
+            }
           } else {
             x64_store_integer_value(s, f, a, L, &store_literal, v->b, base, idx, ap->scale, disp, width);
           }
@@ -9267,8 +9337,15 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         int64_t fdisp = folded ? (int64_t)L->frame_base_disp + (int64_t)f->v[v->a].imm : 0;
         if (folded && fdisp >= INT32_MIN && fdisp <= INT32_MAX) {
           if (is_f64) {
-            unsigned val = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
-            x64_scalar_store(s, 5 /* rbp */, (int32_t)fdisp, val, f->v[v->b].type == AIR_F32);
+            int svr, svsp;
+            x64_selected_home(s, a, L, v->b, 0, &svr, &svsp);
+            if (svr < 0 && x64_spill_is_fp_gpr(svsp)) {
+              x64_store_mem(s, 5 /* rbp */, (int32_t)fdisp, x64_spill_fp_gpr(svsp),
+                            f->v[v->b].type == AIR_F32 ? 4 : 8);
+            } else {
+              unsigned val = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
+              x64_scalar_store(s, 5 /* rbp */, (int32_t)fdisp, val, f->v[v->b].type == AIR_F32);
+            }
           } else {
             x64_store_integer_value(s, f, a, L, &store_literal, v->b, 5 /* rbp */, -1, 0, (int32_t)fdisp, width);
           }
@@ -9280,8 +9357,15 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           else
             addr = x64_read_gpr(s, f, a, L, v->a, addr);
           if (is_f64) {
-            unsigned val = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
-            x64_scalar_store(s, addr, disp, val, f->v[v->b].type == AIR_F32);
+            int svr, svsp;
+            x64_selected_home(s, a, L, v->b, 0, &svr, &svsp);
+            if (svr < 0 && x64_spill_is_fp_gpr(svsp)) {
+              x64_store_mem(s, addr, disp, x64_spill_fp_gpr(svsp),
+                            f->v[v->b].type == AIR_F32 ? 4 : 8);
+            } else {
+              unsigned val = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
+              x64_scalar_store(s, addr, disp, val, f->v[v->b].type == AIR_F32);
+            }
           } else {
             x64_store_integer_value(s, f, a, L, &store_literal, v->b, addr, -1, 0, disp, width);
           }

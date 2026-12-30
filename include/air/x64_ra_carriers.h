@@ -62,7 +62,7 @@ static int x64ra_carriers(X64Ra *p,const AirFunction *f,const AirAllocation *a,X
       unsigned b=members[j];
       for(unsigned i=f->block[b].start;i<f->block[b].end;i++){
         unsigned id=p->map[i];const AirValue *t=f->v+i;
-        if(!id||id>=cap||!x->value[id].home||p->bank.obj[id].color>=0||
+        if(!id||id>=cap||!x->value[id].home||p->bank.obj[id].color>=0||p->bank.obj[id].fp_gpr||
            t->op!=AIR_VGET||t->aux||!p->bind.skip[i]||p->edge_of[i]||p->edge_read[i]||!p->read_count[i])continue;
         unsigned db=x->value[id].block;
         if(db>=g->n||(!x->value[id].phi&&db==h)||
