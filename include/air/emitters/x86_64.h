@@ -585,6 +585,72 @@ static inline void x64_cmp_narrow_mem_imm(X64Stream *s, unsigned base, int32_t d
   x64_mem_disp(s, 7, base, disp);
   x64_put(s, imm, (unsigned)width);
 }
+/* CMP m8/16/32/64, imm. Uses sign-extended imm8 (0x83 /7) when exact.
+ * Never widens the memory access beyond `width` bytes. */
+static inline void x64_cmp_mem_imm(X64Stream *s, unsigned base, int idx,
+                                   unsigned scale, int32_t disp, int width, uint64_t imm) {
+  if (base >= 16 || idx < -1 || idx >= 16 || idx == 4 || scale > 3u ||
+      (width != 1 && width != 2 && width != 4 && width != 8)) {
+    s->failed = 1; return;
+  }
+  if (width == 2) x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, width == 8, 0, idx < 0 ? 0u : (unsigned)idx, base);
+  int imm8 = 0;
+  if (width == 2) {
+    int16_t sv = (int16_t)(uint16_t)imm;
+    imm8 = (sv >= INT8_MIN && sv <= INT8_MAX);
+  } else if (width == 4) {
+    int32_t sv = (int32_t)(uint32_t)imm;
+    imm8 = (sv >= INT8_MIN && sv <= INT8_MAX);
+  } else if (width == 8) {
+    int64_t sv = (int64_t)imm;
+    if (sv < INT32_MIN || sv > INT32_MAX) { s->failed = 1; return; }
+    imm8 = (sv >= INT8_MIN && sv <= INT8_MAX);
+  }
+  unsigned op = width == 1 ? 0x80u : (imm8 ? 0x83u : 0x81u);
+  x64_put(s, op, 1);
+  if (idx < 0) x64_mem_disp(s, 7, base, disp);
+  else x64_mem_scaled_disp(s, 7, base, (unsigned)idx, scale, disp);
+  x64_put(s, imm, (width == 1 || imm8) ? 1u : (width == 2 ? 2u : 4u));
+}
+/* CMP m{8,16,32,64}, r (mem_lhs=1) or CMP r, m{8,16,32,64} (mem_lhs=0). */
+static inline void x64_cmp_mem_reg(X64Stream *s, int width, int mem_lhs,
+                                   unsigned reg, unsigned base, int idx,
+                                   unsigned scale, int32_t disp) {
+  if (reg >= 16 || base >= 16 || idx < -1 || idx >= 16 || idx == 4 || scale > 3u ||
+      (width != 1 && width != 2 && width != 4 && width != 8)) {
+    s->failed = 1; return;
+  }
+  unsigned uidx = idx < 0 ? 0u : (unsigned)idx;
+  if (width == 1) {
+    if (reg >= 4 || base >= 8 || idx >= 8)
+      x64_put(s, x64_rex_w(0, reg, uidx, base), 1);
+    x64_put(s, mem_lhs ? 0x38u : 0x3au, 1);
+  } else {
+    if (width == 2) x64_put(s, 0x66, 1);
+    x64_put_rex_opt(s, width == 8, reg, uidx, base);
+    x64_put(s, mem_lhs ? 0x39u : 0x3bu, 1);
+  }
+  if (idx < 0) x64_mem_disp(s, reg, base, disp);
+  else x64_mem_scaled_disp(s, reg, base, uidx, scale, disp);
+}
+/* TEST m{8,16,32,64}, imm. Caller must keep width <= original load width. */
+static inline void x64_test_mem_imm(X64Stream *s, unsigned base, int idx,
+                                    unsigned scale, int32_t disp, int width, uint64_t imm) {
+  if (base >= 16 || idx < -1 || idx >= 16 || idx == 4 || scale > 3u ||
+      (width != 1 && width != 2 && width != 4 && width != 8)) {
+    s->failed = 1; return;
+  }
+  if (width == 8 && ((int64_t)imm < INT32_MIN || (int64_t)imm > INT32_MAX)) {
+    s->failed = 1; return;
+  }
+  if (width == 2) x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, width == 8, 0, idx < 0 ? 0u : (unsigned)idx, base);
+  x64_put(s, width == 1 ? 0xf6u : 0xf7u, 1);
+  if (idx < 0) x64_mem_disp(s, 0, base, disp);
+  else x64_mem_scaled_disp(s, 0, base, (unsigned)idx, scale, disp);
+  x64_put(s, imm, width < 4 ? (unsigned)width : 4u);
+}
 /* MOV r/m, imm. An index of -1 selects base+disp, including the special
  * rsp/r12 and rbp/r13 cases handled by x64_mem_disp. For a qword the caller
  * must prove that sign extending imm32 reproduces all 64 stored bits. */

@@ -1138,7 +1138,7 @@ static int x64ra_sole_local_read(void *ctx,unsigned ref,unsigned use){
   unsigned id=p->map[ref];
   return id && id<=p->x->max_id && p->x->value[id].root==id &&
          !p->x->value[id].home && p->which[id]==ref+1u && p->count[id]==1 &&
-         !p->edge_read[ref] && !p->bind.skip[use] &&
+         !p->edge_read[ref] && (use>=p->l->out.block[p->pb[ref]].end || !p->bind.skip[use]) &&
          p->read_count[ref]==1 && p->read_end[ref]==use+1u;
 }
 static int x64ra_location_at(void *ctx,unsigned ref,unsigned pos,int def,int *r,int *spill){
