@@ -458,7 +458,7 @@ def disasm_stats(obj: Path, fn_name: str):
             mem_test += 1
         if mn == "ret":
             ret_addrs.append(addr)
-        if mn == "call" and raw_bytes.startswith("e8 "):
+        if mn == "call" and raw_bytes == "e8 00 00 00 00":
             call_addrs.append(addr)
         prev_mn = mn
     sz = int(sp.check_output(["size", str(obj)], text=True).splitlines()[1].split()[0])
