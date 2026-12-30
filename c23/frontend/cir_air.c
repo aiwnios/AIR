@@ -4264,8 +4264,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       (void)retain_values;
 #endif
       if(s.target==CIR_TARGET_X86_64&&options->schedule!=CIR_SCHEDULE_FAST&&
-         s.src->len>AIR_CFG_MAX_BLOCKS&&
-         !s.src->ms_abi){
+         s.src->len>=2&&!s.src->ms_abi){
         s.cross=air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_SSA,"AIR_CROSS_SSA")&&
                 c23_cross_safe(s.src,options);
       }
@@ -4485,7 +4484,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       unsigned j=0;for(unsigned b=0;b<s.f.nb;b++)j+=s.f.block[b].exit==AIR_JMPI;
       if(!j||(s.f.nasms&&j<=65536u/s.f.nasms))s.cross=true;
     }
-    s.cross=s.cross&&s.f.is_aot&&s.f.nb>AIR_CFG_MAX_BLOCKS;
+    s.cross=s.cross&&s.f.is_aot&&s.f.nb>=2;
     AirFlow pass_flow={0};
     AirFlow *wide_flow=options&&!options->pgo_gen_path&&!options->pgo_use_path&&
         !s.src->ms_abi?&pass_flow:NULL;
@@ -4784,8 +4783,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         /* O3 augments the existing certified scalar path. Retain the old
          * private-slot LICM wherever it is already requested, including if
          * the cross-SSA trial would decline; never do both by default. */
-        bool legacy_licm=(s.f.x64_opt_flags&
-                          (AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))!=0;
+        bool legacy_licm=(s.f.x64_opt_flags&AIR_X64_OPT_PRIVATE_SCALE_LICM)!=0 ||
+                         ((s.f.x64_opt_flags&AIR_X64_OPT_VIRTUAL_LICM)!=0 && s.dispatch_indirect);
         bool cross_licm=options->cross_licm_o3&&!legacy_licm;
         request=(AirCrossRequest){.source=sources,.count=s.f.nvars,.native_scalar_residency=1,.trace_name=s.src->name,
                                   .allocate=allocate,
@@ -4821,7 +4820,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       }
     }
     int compiled=0;
-    if((loop_forward||(dominated_facts&&!s.f.ncalls&&s.f.nb>=3&&s.f.nv<=AIR_DF_VALUES))&&!sources&&!s.src->ms_abi&&s.f.is_aot&&
+    if((loop_forward||(dominated_facts&&!s.f.ncalls&&s.f.nb>=3&&s.f.nv<=AIR_DF_VALUES))&&!s.src->ms_abi&&s.f.is_aot&&
        s.f.nb<=AIR_CFG_MAX_BLOCKS&&s.f.nv<=AIR_LF_VALUES&&
        c23_passes_safe(s.src,options,false,false)){
       AirLoopForward lfplan; AirFunction trial;
@@ -4843,8 +4842,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
           /* For small functions the C adapter uses its existing virtual-home
            * allocator. Do not invent a source identity or change the global
            * AirCross size gate to force experimental allocator activation. */
-          compiled=simd?air_compile_cross_simd(&trial,&tc,&tr,NULL,NULL):
-                        air_compile_detailed(air_target,&trial,&tc,&tr,NULL);
+          AirCrossRequest trial_req=request;
+          compiled=simd?air_compile_cross_simd(&trial,&tc,&tr,NULL,sources?&trial_req:NULL):
+                   sources?air_compile_cross(&trial,&tc,&tr,NULL,&trial_req):
+                           air_compile_detailed(air_target,&trial,&tc,&tr,NULL);
+          if(compiled&&sources)request=trial_req;
           if(compiled){
             code=tc;rel=tr;s.f.x64_frame_base_disp=trial.x64_frame_base_disp;
             s.f.x64_clob_valid=trial.x64_clob_valid;

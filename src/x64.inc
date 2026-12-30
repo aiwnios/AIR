@@ -325,7 +325,7 @@ static int x64_trial_schedule(AirFunction *f,AirAllocation *a,const AirSchedTarg
                               AirRelocs *relocs,int trace) {
   AirFlow g={0};X64RegionFreq rf={0};AirSchedStats stats={0};
   uint8_t *save=NULL; AirSchedResidency *pressure=NULL;int ok=0;
-  if(f->nv>65536u||f->nb>4096u||f->nvars>4096u||!f->nv||!f->nb)goto done;
+  if(f->nv>65536u||f->nb>4096u||f->nvars>4096u||!f->nv||f->nb<2u)goto done;
   for(unsigned j=0;j<f->nvars;j++)if(f->vars[j].type==AIR_SVEC)goto done;
   for(unsigned j=0;j<f->nv;j++)if(f->v[j].type==AIR_SVEC)goto done;
   if(!air_cross_prepare_flow_mode(f,&g,0,1)||!x64_region_freq_build_mode(f,&g,&rf,1))goto done;
@@ -370,7 +370,7 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   AirSchedMode sched_mode = air_native_sched_mode(f, sched_target);
   int ok = air_optimize(f, &a);
   if (f->x64_opt_stats) *f->x64_opt_stats = (AirX64OptStats){0};
-  if (ok && (!cross || (!simd&&air_flow_sparse_dispatch(f))) &&
+  if (ok && (!cross || (!simd && (f->nb <= AIR_CFG_MAX_BLOCKS || air_flow_sparse_dispatch(f)))) &&
       (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA)) {
     AirSsaStats ssa = cross ? air_global_ssa_wide_mode(f,&a,0,0,1) : air_global_ssa_policy(f, &a, 0);
     if (f->x64_opt_stats) {
