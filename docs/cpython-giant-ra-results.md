@@ -200,3 +200,14 @@ The three whole-project CPU changes were +1.047%, +1.110%, +1.031%.
 The highest RSS for any single TU remained about 159 MiB in every arm.
 The giant evaluator itself still uses additional memory and CPU: this is an
 explicit trade for better generated code, not a free compile-time speedup.
+
+## Test-support follow-up
+
+Those three CPython module failures were verified as harness limitations, not
+just assumed. An isolated layout supplied the upstream test-only extensions
+`_testcapi`, `_testinternalcapi`, and `_testlimitedcapi`, built with host GCC
+from the same frozen CPython source. No candidate interpreter was relinked and
+no test was edited. Re-running the same 21 modules on each entire original-pin
+stock, dynamic-only and combined interpreter now passes: 1,639 tests reported,
+31 skipped, zero failures per arm. This includes isolated child interpreters; it
+is still a 21-module CPython gate rather than a full CPython test-suite claim.
