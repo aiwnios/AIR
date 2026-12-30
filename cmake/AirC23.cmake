@@ -209,6 +209,9 @@ if(AIR_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_sroa_copy_out.py"
     "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
   set_tests_properties(air_c23_native_sroa_copy_out PROPERTIES TIMEOUT 90)
+  add_test(NAME air_c23_private_scalar_snapshot COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private_scalar_snapshot.py"
+    "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
   add_test(NAME air_c23_native_sroa_snapshot COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_sroa_snapshot.py"
     "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")

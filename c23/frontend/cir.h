@@ -348,6 +348,7 @@ typedef struct {
   bool async_unwind, sibling_calls, forward_local_stores, prefer_c_fallthrough;
   bool function_sections, data_sections, source_heat_hints;
   bool shared_ssa, leaf_ssa, shared_licm, scalar_mem2reg, scoped_mem2reg;
+  bool private_scalar_snapshot; /* Exact ordinary byte copies into a scalar home. */
   bool sroa_ssa_copy_out; /* Share the scalar-version planner for opt-in O3 copy-out. */
   bool cross_licm_o3; /* Native C O3 only, within the existing scalar cross-SSA gate. */
   /* Same-block private definitions: explicit all, automatic dispatch, or off. */

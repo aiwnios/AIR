@@ -1543,6 +1543,7 @@ static void help(void) {
          "  --[no-]air-inline-constant-dispatch     Inline private constant switches (aggressive default)\n"
          "  --[no-]air-dominated-facts              Reuse guarded values in small x64 AOT leaves (opt-in)\n"
          "  --air-x64-icache-align=N / --air-x64-icache-pad=N  Tune active x64 I-cache layout (default 64/0)\n"
+         "  --[no-]air-c-private-scalar-snapshot      Forward exact private scalar memcpy reads (x64 O2+, opt-in)\n"
          "  --[no-]air-c-sroa-snapshot               Elide short private copy temporaries (x64 O2+, opt-in)\n"
          "  --[no-]air-loop-forward                  Loop recurrence forwarding (x64 O3-aggressive)\n"
          "  --[no-]air-x64-void-return               Omit synthetic zero results for native C void returns (aggressive)\n"
