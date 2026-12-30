@@ -193,7 +193,7 @@ def main():
             if name == "ordered":
                 assert sum(insn & 0xffc00000 == 0xf9400000 for insn in w[:i]) == 2, w
         assert not branch_bits(code["general"])[1]
-        assert sum(insn & 0xfff80000 == 0xb6280000 for insn in words(code["single"])) == 1
+        assert sum(insn & 0xfef80000 == 0xb6280000 for insn in words(code["single"])) == 1
         sizes = {name: int(size, 16) for name, _, _, size in (
             line.split() for line in run(nm, "--format=posix", "-S", exe).decode().splitlines()
             if line.startswith(("air_lexer ", "ref_lexer ")))}

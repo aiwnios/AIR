@@ -195,39 +195,79 @@ static inline void risc_addr(AirRiscCode *s, unsigned d, unsigned base, int64_t 
 }
 
 static inline uint32_t arm_ldp_stp_word(int load, unsigned rt1, unsigned rt2,
-                                        unsigned base, int64_t off, int fp) {
-  uint32_t opc = fp ? (load ? 0x6d400000u : 0x6d000000u)
-                    : (load ? 0xa9400000u : 0xa9000000u);
-  uint32_t imm7 = (uint32_t)((off / 8) & 0x7f);
+                                        unsigned base, int64_t off, int fp, unsigned width) {
+  uint32_t opc = width == 4
+      ? (load ? 0x29400000u : 0x29000000u)
+      : fp ? (load ? 0x6d400000u : 0x6d000000u)
+           : (load ? 0xa9400000u : 0xa9000000u);
+  uint32_t imm7 = (uint32_t)((off / (int64_t)width) & 0x7f);
   return opc | (imm7 << 15) | ((rt2 & 31u) << 10) | ((base & 31u) << 5) | (rt1 & 31u);
 }
 
 static inline int arm_try_pair_mem(AirRiscCode *s, int load, unsigned reg,
-                                   unsigned base, int64_t off, int fp) {
+                                   unsigned base, int64_t off, int fp, unsigned width) {
   if (s->rv || !s->pair_allow || s->failed || s->len < s->pair_fence + 4)
     return 0;
-  if ((off & 7) != 0 || off < -512 || off > 504)
+  if (width != 8 && (width != 4 || fp))
+    return 0;
+  int64_t step = (int64_t)width;
+  int64_t min_off = -64 * step, max_off = 63 * step;
+  if ((off & (step - 1)) != 0 || off < min_off || off > max_off)
     return 0;
   uint32_t prev = risc_read_word(s->bytes + s->len - 4);
-  uint32_t want = fp ? (load ? 0xfd400000u : 0xfd000000u)
-                     : (load ? 0xf9400000u : 0xf9000000u);
+  uint32_t want = width == 4
+      ? (load ? 0xb9400000u : 0xb9000000u)
+      : fp ? (load ? 0xfd400000u : 0xfd000000u)
+           : (load ? 0xf9400000u : 0xf9000000u);
   if ((prev & 0xffc00000u) != want) return 0;
   if (((prev >> 5) & 31u) != (base & 31u)) return 0;
   unsigned prev_rt = prev & 31u;
-  int64_t prev_off = (int64_t)(((prev >> 10) & 0xfffu) * 8u);
-  if (off == prev_off + 8 && prev_off <= 504) {
+  int64_t prev_off = (int64_t)(((prev >> 10) & 0xfffu) * (uint64_t)step);
+  if (off == prev_off + step && prev_off <= max_off) {
     if (load && (prev_rt == (reg & 31u) || (!fp && prev_rt == (base & 31u))))
       return 0;
     risc_write_word(s->bytes + s->len - 4,
-                    arm_ldp_stp_word(load, prev_rt, reg, base, prev_off, fp));
+                    arm_ldp_stp_word(load, prev_rt, reg, base, prev_off, fp, width));
     s->pair_fence = s->len;
     return 1;
   }
-  if (off + 8 == prev_off && off >= -512 && off <= 504) {
+  if (off + step == prev_off && off >= min_off && off <= max_off) {
     if (load && (prev_rt == (reg & 31u) || (!fp && prev_rt == (base & 31u))))
       return 0;
     risc_write_word(s->bytes + s->len - 4,
-                    arm_ldp_stp_word(load, reg, prev_rt, base, off, fp));
+                    arm_ldp_stp_word(load, reg, prev_rt, base, off, fp, width));
+    s->pair_fence = s->len;
+    return 1;
+  }
+  return 0;
+}
+
+static inline int arm_try_pair_qmem(AirRiscCode *s, int load, unsigned qt,
+                                    unsigned base, int64_t off) {
+  if (s->rv || !s->pair_allow || s->failed || s->len < s->pair_fence + 4)
+    return 0;
+  if ((off & 15) != 0 || off < -1024 || off > 1008)
+    return 0;
+  uint32_t prev = risc_read_word(s->bytes + s->len - 4);
+  uint32_t want = load ? 0x3dc00000u : 0x3d800000u;
+  if ((prev & 0xffc00000u) != want) return 0;
+  if (((prev >> 5) & 31u) != (base & 31u)) return 0;
+  unsigned prev_qt = prev & 31u;
+  int64_t prev_off = (int64_t)(((prev >> 10) & 0xfffu) * 16u);
+  uint32_t opc = load ? 0xad400000u : 0xad000000u;
+  if (off == prev_off + 16 && prev_off <= 1008) {
+    if (load && prev_qt == (qt & 31u)) return 0;
+    uint32_t imm7 = (uint32_t)((prev_off / 16) & 0x7fu);
+    risc_write_word(s->bytes + s->len - 4,
+                    opc | (imm7 << 15) | ((qt & 31u) << 10) | ((base & 31u) << 5) | prev_qt);
+    s->pair_fence = s->len;
+    return 1;
+  }
+  if (off + 16 == prev_off && off >= -1024 && off <= 1008) {
+    if (load && prev_qt == (qt & 31u)) return 0;
+    uint32_t imm7 = (uint32_t)((off / 16) & 0x7fu);
+    risc_write_word(s->bytes + s->len - 4,
+                    opc | (imm7 << 15) | (prev_qt << 10) | ((base & 31u) << 5) | (qt & 31u));
     s->pair_fence = s->len;
     return 1;
   }
@@ -250,7 +290,8 @@ static inline void risc_mem(AirRiscCode *s, int load, unsigned reg, unsigned bas
       risc_word(s, rv_s((fp ? 0x27 : 0x23) | w << 12, base, reg, off));
     }
   } else {
-    if (width == 8 && !sign && arm_try_pair_mem(s, load, reg, base, off, fp))
+    if ((width == 8 || (width == 4 && !fp)) && !sign &&
+        arm_try_pair_mem(s, load, reg, base, off, fp, width))
       return;
     uint32_t op = (uint32_t)w << 30 | (fp ? 0x3d000000 : 0x39000000);
     if (load) op |= sign && w < 3 ? 0x00800000 : 0x00400000;
@@ -542,6 +583,64 @@ static inline void arm_skip_bit(AirRiscCode *s, unsigned reg, unsigned bit, int 
   if (s->rv || reg >= 32 || bit >= 64) { s->failed = 1; return; }
   risc_word(s, (nonzero ? 0x37000000u : 0x36000000u) |
       ((bit & 32u) << 26) | ((bit & 31u) << 19) | (2u << 5) | reg);
+}
+
+static inline void arm_tbz_taken(AirRiscCode *s, unsigned reg, unsigned bit, int nonzero) {
+  if (s->rv || reg >= 32 || bit >= 64) { s->failed = 1; return; }
+  risc_word(s, (nonzero ? 0x37000000u : 0x36000000u) |
+      ((bit & 32u) << 26) | ((bit & 31u) << 19) | reg);
+}
+
+static inline void arm_cbz_taken(AirRiscCode *s, unsigned reg, int nonzero, int is32) {
+  if (s->rv || reg >= 32) { s->failed = 1; return; }
+  risc_word(s, (is32 ? 0x34000000u : 0xb4000000u) | ((unsigned)nonzero << 24) | reg);
+}
+
+static inline void arm_cmp_branch_taken(AirRiscCode *s, unsigned a, unsigned b,
+                                        AirCc cc, int is32) {
+  static const unsigned cond[] = {0, 1, 11, 13, 12, 10, 3, 9, 8, 2};
+  risc_word(s, arm_r(is32 ? 0x6b000000u : 0xeb000000u, 31, a, b));
+  risc_word(s, 0x54000000u | cond[cc]);
+}
+
+static inline int arm_cmp_imm_branch_taken(AirRiscCode *s, unsigned a, uint64_t imm,
+                                           AirCc cc, int is32) {
+  static const unsigned cond[] = {0, 1, 11, 13, 12, 10, 3, 9, 8, 2};
+  if (!arm_cmp_imm_flags_w(s, a, imm, is32)) return 0;
+  risc_word(s, 0x54000000u | cond[cc]);
+  return 1;
+}
+
+static inline int arm_patch_branch19(uint8_t *p, int64_t delta) {
+  if ((delta & 3) || delta < -(1 << 20) || delta >= (1 << 20)) return 0;
+  uint32_t w = risc_read_word(p);
+  risc_write_word(p, (w & ~AIR_ARM_BRANCH19_FIELD_MASK) |
+                     ((((uint32_t)(delta / 4)) << 5) & AIR_ARM_BRANCH19_FIELD_MASK));
+  return 1;
+}
+
+static inline int arm_patch_tbz(uint8_t *p, int64_t delta) {
+  if ((delta & 3) || delta < -32768 || delta > 32764) return 0;
+  uint32_t w = risc_read_word(p);
+  risc_write_word(p, (w & ~UINT32_C(0x0007ffe0)) |
+                     ((((uint32_t)(delta / 4)) & 0x3fffu) << 5));
+  return 1;
+}
+
+static inline void arm_stp_pre(AirRiscCode *s, unsigned rt1, unsigned rt2,
+                               unsigned base, int64_t off) {
+  if (s->rv || rt1 >= 32 || rt2 >= 32 || base >= 32 || (off & 7) ||
+      off < -512 || off > 504) { s->failed = 1; return; }
+  uint32_t imm7 = (uint32_t)((off / 8) & 0x7fu);
+  risc_word(s, 0xa9800000u | (imm7 << 15) | (rt2 << 10) | (base << 5) | rt1);
+}
+
+static inline void arm_ldp_post(AirRiscCode *s, unsigned rt1, unsigned rt2,
+                                unsigned base, int64_t off) {
+  if (s->rv || rt1 >= 32 || rt2 >= 32 || base >= 32 || (off & 7) ||
+      off < -512 || off > 504) { s->failed = 1; return; }
+  uint32_t imm7 = (uint32_t)((off / 8) & 0x7fu);
+  risc_word(s, 0xa8c00000u | (imm7 << 15) | (rt2 << 10) | (base << 5) | rt1);
 }
 
 static inline void risc_indirect(AirRiscCode *s, unsigned reg, int call) {
