@@ -73,6 +73,8 @@ typedef struct {
   CHomeBlock *home_blocks;
   unsigned home_inline_used,home_used;
   bool fn_escape_barrier;
+  bool omit_zero_bitfield_bytes;
+  const char *trace_zero_bitfield_bytes;
   size_t home_count,home_capacity,home_sorted;
   CHomeEntry *home_entries;
 } CL;
@@ -1515,6 +1517,10 @@ static bool cclassify_direct_scalars(const CirModule *m,const Var *fn,const Type
 }
 
 void fe_lower_cir(CirModule *m,Var *globals){
+  const char *zero_mask=getenv("AIR_C23_EXPERIMENT_BITFIELD_ZERO_MASK");
+  bool omit_zero_bitfield_bytes=zero_mask&&!strcmp(zero_mask,"1")&&
+      !m->kernel_image&&!m->llvm_source_name;
+  const char *trace_zero_bitfield_bytes=getenv("AIR_C23_TRACE_BITFIELD_ZERO_MASK");
   bool direct_scalar_opt = m->direct_scalar_params;
   CMemOriginCensus census = {0};
   CMemOriginCensus *census_ptr = m->mem_origin_census ? &census : NULL;
@@ -1570,6 +1576,8 @@ void fe_lower_cir(CirModule *m,Var *globals){
     CHome inline_homes[C_HOME_INLINE];
     CL c={.maps=maps,.home_inline=inline_homes,.m=m,.fn=v,.callbacks=callbacks,.inline_budget=m->inline_small?4096u:512u,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
       .u8=fe_integer(8,true,1),.ptr=pointer,.boolean=fe_basic(TY_BOOL,1),.sint=fe_integer(32,false,3)};
+    c.omit_zero_bitfield_bytes=omit_zero_bitfield_bytes;
+    c.trace_zero_bitfield_bytes=trace_zero_bitfield_bytes;
     c.unroll_budget=m->unroll_loops&&cunroll_eligible(v->body)?
       (m->unroll_budget?m->unroll_budget:96):0;
     c.unroll_max_trip=m->unroll_max_trip?m->unroll_max_trip:8;

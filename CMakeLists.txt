@@ -1035,6 +1035,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_x64_dead_call_result COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_dead_call_result.py"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_bitfield_zero_mask COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/bitfield_zero_mask.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_native_global_rsp COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/global-rsp/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
