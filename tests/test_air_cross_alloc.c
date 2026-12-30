@@ -14,7 +14,11 @@
 #define V(OP, A, B, I)                                                                             \
   (AirValue) { .op = AIR_##OP, .type = AIR_U64, .a = A, .b = B, .imm = I }
 
-static size_t fail_words, fail_bytes,fail_slot_malloc,fail_slot_grow;
+static size_t fail_words, fail_bytes;
+/* The inline allocator calls ordinary malloc/realloc in this TU. The
+ * linker redirects those calls to the test wrappers, a transformation the
+ * host C optimizer cannot see; keep the injection counters observable. */
+static volatile size_t fail_slot_malloc,fail_slot_grow;
 void *__real_malloc(size_t size);
 void *__wrap_malloc(size_t size) {
   if(fail_slot_malloc && size==fail_slot_malloc){fail_slot_malloc=0;return NULL;}

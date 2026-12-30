@@ -27,6 +27,17 @@ __attribute__((noinline)) unsigned long profit(W *input,long k){
     else { a^=record((W){b},r);b+=r+a; }
     return checksum(k,a)+a+b;
 }
+/* Current direct scalar homes also cover profit() above. Keep an actual
+ * remaining scoped-only case: an independent observable volatile read
+ * vetoes that ABI path without exposing the private scalar locals. */
+__attribute__((noinline)) unsigned long profitv(W *input,long k){
+    unsigned long seed=*(volatile unsigned long *)&input->v;
+    unsigned long a=seed+17,b=seed*3+9;
+    unsigned long r=checksum(k,a);
+    if(k&1){ a+=record((W){b},r);b^=r+a; }
+    else { a^=record((W){b},r);b+=r+a; }
+    return checksum(k,a)+a+b;
+}
 __attribute__((noinline)) unsigned long small(W *input,long k){
     unsigned long a=input->v+17;
     return checksum(k,a)+a;
@@ -79,12 +90,12 @@ unsigned long record(W a,long k){return a.v*37+(unsigned long)k;}
 void touch(W *a){a->v+=state+3;}
 void frame_seen(void *p){if(p)state+=71;}
 void touch_scalar(unsigned long *p){*p^=state+13;}
-extern unsigned long mixed(W*,long),profit(W*,long),small(W*,long),escape(W*,long),vararg(W*,long);
+extern unsigned long mixed(W*,long),profit(W*,long),profitv(W*,long),small(W*,long),escape(W*,long),vararg(W*,long);
 extern unsigned long partial(W*,long),volatile_load(W*,long),introspect(W*,long),scalar_escape(W*,long);
 int main(void){
     W a={11}; unsigned long s=0;
     for(long k=0;k<1024;k++){
-        s+=mixed(&a,k);s^=escape(&a,k);s+=profit(&a,k);s^=small(&a,k);
+        s+=mixed(&a,k);s^=escape(&a,k);s+=profit(&a,k);s^=profitv(&a,k);s^=small(&a,k);
         s+=vararg(&a,k);s^=partial(&a,k);
         s+=volatile_load(&a,k);s^=introspect(&a,k);s+=scalar_escape(&a,k);
         a.v+=s;
@@ -119,19 +130,26 @@ with tempfile.TemporaryDirectory() as td:
         # Keep the original broad proof test above; separately verify the
         # proposed default, explicit profitability shape, and exact veto.
         artifacts={}
+        lengths={}
         for mode in ('0','profit','default'):
             e=dict(os.environ);e.pop('AIR_PRIVATE_DEBUG_HOMES_TRIAL',None)
             if mode!='default':e['AIR_PRIVATE_DEBUG_HOMES_TRIAL']=mode
             e['AIR_PRIVATE_DEBUG_HOMES_TRACE']='1'
             p=sp.run([str(cc),opt,'-g','-fno-omit-frame-pointer','-c','unit.c','-o','unit.o'],cwd=d,env=e,capture_output=True,text=True,check=True)
             artifacts[mode]=(d/'unit.o').read_bytes()
+            lengths[mode]={n:int(size,16) for size,n in re.findall(r'^[0-9a-f]+ ([0-9a-f]+) T (\w+)$',run('nm','-S','--defined-only','unit.o'),re.M)}
             if mode=='profit' or (mode=='default' and opt=='-O3'):
-                assert re.search(r'private debug profit profit: calls=\d+ cross_homes=\d+ admit=1',p.stderr),p.stderr
-                assert re.search(r'private debug profit small: calls=1 cross_homes=\d+ admit=0',p.stderr),p.stderr
+                assert re.search(r'private debug profit profitv: calls=\d+ cross_homes=\d+ admit=1',p.stderr),p.stderr
+                assert re.search(r'private debug profit volatile_load: calls=2 cross_homes=0 admit=0',p.stderr),p.stderr
+                # The original positive now uses the widened direct-scalar path.
+                assert 'private debug proof profit:' not in p.stderr,p.stderr
+                assert 'private debug proof small:' not in p.stderr,p.stderr
                 assert 'private debug proof introspect:' not in p.stderr,p.stderr
             run(gcc,'unit.o','main.c','-o','test');assert run('./test')==want
         assert artifacts['default']==artifacts['profit' if opt=='-O3' else '0']
         assert artifacts['profit']!=artifacts['0'],opt
+        assert lengths['profit']['profitv']<lengths['0']['profitv'],(opt,lengths)
+        assert lengths['profit']['profit']==lengths['0']['profit'] and lengths['profit']['small']==lengths['0']['small'],(opt,lengths)
     for flags in (['-O1','-g','-fno-omit-frame-pointer'],['-O3','-g0','-fno-omit-frame-pointer'],['-O3','-g','-fno-omit-frame-pointer','-fasynchronous-unwind-tables'],['-O3','-g','-fno-omit-frame-pointer','--no-air-c-direct-scalar-homes']):
         objs=[]
         for mode in ('0','1','profit','default'):
