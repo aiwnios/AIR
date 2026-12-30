@@ -496,12 +496,74 @@ static void test_large_cfg_iv_sr(void) {
   hfn_free(&h);
 }
 
+/* The source-level reuse of an AirVar home must not change a value read
+ * earlier in the preheader.  This is the shape produced by the paired XXH3
+ * stripe VPlan when a scoped local's home is reused after its last read. */
+static void test_preheader_slot_snapshot(void) {
+  HeapFn h;
+  /* args: old base, replacement, n; vars: i, sum, reused, n, snapshot */
+  hfn_init(&h, 3, 5);
+  unsigned a = hfn_addv(&h, (AirValue){.op=AIR_ARG,.type=AIR_I64,.imm=0});
+  unsigned b = hfn_addv(&h, (AirValue){.op=AIR_ARG,.type=AIR_I64,.imm=1});
+  unsigned n = hfn_addv(&h, (AirValue){.op=AIR_ARG,.type=AIR_I64,.imm=2});
+  hfn_addv(&h, (AirValue){.op=AIR_VSET,.type=AIR_I64,.a=a,.imm=2});
+  unsigned snap = hfn_addv(&h, (AirValue){.op=AIR_VGET,.type=AIR_I64,.imm=2});
+  hfn_addv(&h, (AirValue){.op=AIR_VSET,.type=AIR_I64,.a=snap,.imm=4});
+  hfn_addv(&h, (AirValue){.op=AIR_VSET,.type=AIR_I64,.a=b,.imm=2});
+  hfn_addv(&h, (AirValue){.op=AIR_VSET,.type=AIR_I64,.a=n,.imm=3});
+  unsigned zero = hfn_addv(&h, (AirValue){.op=AIR_IMM,.type=AIR_I64,.imm=0});
+  hfn_addv(&h, (AirValue){.op=AIR_VSET,.type=AIR_I64,.a=zero,.imm=0});
+  hfn_addv(&h, (AirValue){.op=AIR_VSET,.type=AIR_I64,.a=zero,.imm=1});
+  hfn_addb(&h, (AirBlock){.start=0,.end=h.f.nv,.exit=AIR_JMP,.target=1});
+
+  unsigned start=h.f.nv;
+  unsigned i=hfn_addv(&h,(AirValue){.op=AIR_VGET,.type=AIR_I64,.imm=0});
+  unsigned lim=hfn_addv(&h,(AirValue){.op=AIR_VGET,.type=AIR_I64,.imm=3});
+  unsigned ge=hfn_addv(&h,(AirValue){.op=AIR_ICMP,.type=AIR_BOOL,.a=i,.b=lim,.aux=AIR_CC_SGE});
+  AirBlock head={.start=start,.end=h.f.nv};
+  air_block_set_jnz(&head,ge,3,2);
+  hfn_addb(&h,head);
+
+  start=h.f.nv;
+  i=hfn_addv(&h,(AirValue){.op=AIR_VGET,.type=AIR_I64,.imm=0});
+  unsigned old=hfn_addv(&h,(AirValue){.op=AIR_VGET,.type=AIR_I64,.imm=4});
+  unsigned stride=hfn_addv(&h,(AirValue){.op=AIR_IMM,.type=AIR_I64,.imm=24});
+  unsigned off=hfn_addv(&h,(AirValue){.op=AIR_MUL,.type=AIR_I64,.a=i,.b=stride});
+  unsigned val=hfn_addv(&h,(AirValue){.op=AIR_ADD,.type=AIR_I64,.a=old,.b=off});
+  unsigned sum=hfn_addv(&h,(AirValue){.op=AIR_VGET,.type=AIR_I64,.imm=1});
+  unsigned acc=hfn_addv(&h,(AirValue){.op=AIR_ADD,.type=AIR_I64,.a=sum,.b=val});
+  hfn_addv(&h,(AirValue){.op=AIR_VSET,.type=AIR_I64,.a=acc,.imm=1});
+  unsigned one=hfn_addv(&h,(AirValue){.op=AIR_IMM,.type=AIR_I64,.imm=1});
+  unsigned next=hfn_addv(&h,(AirValue){.op=AIR_ADD,.type=AIR_I64,.a=i,.b=one});
+  hfn_addv(&h,(AirValue){.op=AIR_VSET,.type=AIR_I64,.a=next,.imm=0});
+  hfn_addb(&h,(AirBlock){.start=start,.end=h.f.nv,.exit=AIR_JMP,.target=1});
+
+  start=h.f.nv;
+  unsigned ret=hfn_addv(&h,(AirValue){.op=AIR_VGET,.type=AIR_I64,.imm=1});
+  hfn_addb(&h,(AirBlock){.start=start,.end=h.f.nv,.exit=AIR_RET,.result=ret});
+  assert(air_valid(&h.f));
+  AirIvSrStats st={0};
+  assert(air_iv_sr(&h.f,&st)==1);
+  assert(st.derived_ivs==1);
+  assert(air_valid(&h.f));
+#if defined(__linux__) && defined(__x86_64__)
+  size_t len=0;
+  typedef int64_t (*Fn)(int64_t,int64_t,int64_t);
+  Fn fn=(Fn)jit_compile_x64(&h.f,&len);
+  for(int64_t count=0;count<=16;++count)
+    assert(fn(7,101,count)==7*count+12*count*(count-1));
+  munmap((void *)fn,len);
+#endif
+  hfn_free(&h);
+}
+
 int main(void) {
   test_stb_shifted_affine();
   test_non_pow2_stride_and_sibling_sharing();
   test_simple_sib_not_reduced();
   test_guards_and_pressure_budget();
   test_large_cfg_iv_sr();
-  printf("test_air_iv_sr: all 5 suites passed\n");
+  test_preheader_slot_snapshot();
+  printf("test_air_iv_sr: all 6 suites passed\n");
   return 0;
 }
