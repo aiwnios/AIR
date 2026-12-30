@@ -990,8 +990,8 @@ static inline int air_ssa_build_borrowed(const AirFunction *f,
   /* 1. Determine eligible AirVars and collect per-slot access chains. */
   for (unsigned a = 0; a < s; a++) {
     AirType vt = f->vars[a].type;
-    int ok_type = (air_int_width(vt) == 64u || vt == AIR_F64 ||
-                   vt == AIR_F32 || vt == AIR_BOOL ||
+    int ok_type = (air_int_width(vt) == 64u || air_int_width(vt) == 32u ||
+                   vt == AIR_F64 || vt == AIR_F32 || vt == AIR_BOOL ||
                    (vt == AIR_SVEC &&
                     (f->vars[a].vec_bytes == 16u || f->vars[a].vec_bytes == 32u ||
                      f->vars[a].vec_bytes == 64u)));

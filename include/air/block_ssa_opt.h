@@ -925,6 +925,460 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Phase 2.5: Range-Check Combining (x >= lo && x <= hi -> (u)(x - lo) <= hi - lo)
+ *
+ * Collapses two chained single-pred JNZ range checks on the same SSA value
+ * (both short-circuit `&&` and De Morgan `||` forms, signed or unsigned,
+ * 32-bit or 64-bit) into a single unsigned range test in block A.
+ * ------------------------------------------------------------------------- */
+
+static inline AirCc air_ssa_cc_invert(AirCc cc) {
+  switch (cc) {
+  case AIR_CC_EQ:  return AIR_CC_NE;
+  case AIR_CC_NE:  return AIR_CC_EQ;
+  case AIR_CC_SLT: return AIR_CC_SGE;
+  case AIR_CC_SLE: return AIR_CC_SGT;
+  case AIR_CC_SGT: return AIR_CC_SLE;
+  case AIR_CC_SGE: return AIR_CC_SLT;
+  case AIR_CC_ULT: return AIR_CC_UGE;
+  case AIR_CC_ULE: return AIR_CC_UGT;
+  case AIR_CC_UGT: return AIR_CC_ULE;
+  case AIR_CC_UGE: return AIR_CC_ULT;
+  default:         return cc;
+  }
+}
+
+static inline AirCc air_ssa_cc_swap(AirCc cc) {
+  switch (cc) {
+  case AIR_CC_SLT: return AIR_CC_SGT;
+  case AIR_CC_SLE: return AIR_CC_SGE;
+  case AIR_CC_SGT: return AIR_CC_SLT;
+  case AIR_CC_SGE: return AIR_CC_SLE;
+  case AIR_CC_ULT: return AIR_CC_UGT;
+  case AIR_CC_ULE: return AIR_CC_UGE;
+  case AIR_CC_UGT: return AIR_CC_ULT;
+  case AIR_CC_UGE: return AIR_CC_ULE;
+  default:         return cc;
+  }
+}
+
+static inline int air_ssa_is_const_int(const AirSsa *ssa, AirValueId id,
+                                       uint64_t *out) {
+  for (unsigned step = 0; step < 4u; step++) {
+    id = air_ssa_root_const(ssa, id);
+    if (!id) return 0;
+    const AirSsaVal *v = &ssa->vals[id];
+    if (v->dead || v->kind != AIR_SSA_KIND_INST ||
+        v->symbol_kind != AIR_SYMBOL_NONE)
+      return 0;
+    unsigned w = air_int_width(v->type);
+    if (w != 32u && w != 64u) return 0;
+    if (v->op == AIR_IMM && !v->aux) {
+      if (out) *out = (w == 32u) ? (v->imm & UINT64_C(0xffffffff)) : v->imm;
+      return 1;
+    }
+    if (v->op == AIR_COPY && !v->aux) {
+      id = v->a;
+      continue;
+    }
+    if ((v->op == AIR_ZEXT || v->op == AIR_SEXT) &&
+        (v->aux == 1 || v->aux == 2 || v->aux == 4)) {
+      uint64_t inner = 0;
+      if (!air_ssa_is_const_int(ssa, v->a, &inner)) return 0;
+      unsigned bits = (unsigned)v->aux * 8u;
+      uint64_t mask = (bits == 64u) ? UINT64_MAX : ((UINT64_C(1) << bits) - 1u);
+      uint64_t val = inner & mask;
+      if (v->op == AIR_SEXT && (val & (UINT64_C(1) << (bits - 1u))))
+        val |= ~mask;
+      if (w == 32u) val &= UINT64_C(0xffffffff);
+      if (out) *out = val;
+      return 1;
+    }
+    return 0;
+  }
+  return 0;
+}
+
+static inline int air_ssa_is_bool_val(const AirSsa *ssa, AirValueId id) {
+  id = air_ssa_root_const(ssa, id);
+  if (!id || ssa->vals[id].dead) return 0;
+  const AirSsaVal *v = &ssa->vals[id];
+  if (v->type == AIR_BOOL) return 1;
+  return v->kind == AIR_SSA_KIND_INST &&
+         (v->op == AIR_ICMP || v->op == AIR_FCMP || v->op == AIR_ZERO);
+}
+
+static inline int air_ssa_extract_range_cmp(AirSsa *ssa, AirValueId cid, int inv,
+                                            AirValueId *out_x, AirType *out_ty,
+                                            AirCc *out_cc, uint64_t *out_k) {
+  for (unsigned step = 0; step < 8u; step++) {
+    cid = air_ssa_root(ssa, cid);
+    if (!cid || ssa->vals[cid].dead || ssa->vals[cid].kind != AIR_SSA_KIND_INST)
+      return 0;
+    const AirSsaVal *v = &ssa->vals[cid];
+    if ((v->op == AIR_COPY || v->op == AIR_ZEXT || v->op == AIR_SEXT) &&
+        v->symbol_kind == AIR_SYMBOL_NONE) {
+      if (v->op == AIR_COPY && v->aux) return 0;
+      if (v->op != AIR_COPY && !air_ssa_is_bool_val(ssa, v->a)) return 0;
+      cid = v->a;
+      continue;
+    }
+    if (v->op == AIR_ZERO && !v->aux && v->symbol_kind == AIR_SYMBOL_NONE) {
+      if (air_ssa_is_bool_val(ssa, v->a)) {
+        inv ^= 1;
+        cid = v->a;
+        continue;
+      }
+      return 0;
+    }
+    if (v->op != AIR_ICMP || v->symbol_kind != AIR_SYMBOL_NONE)
+      return 0;
+    AirValueId a = air_ssa_root(ssa, v->a);
+    AirValueId b = air_ssa_root(ssa, v->b);
+    if (!a || !b || ssa->vals[a].dead || ssa->vals[b].dead) return 0;
+    AirCc cc = (AirCc)v->aux;
+    uint64_t k = 0;
+    /* Unwrap truth-cast wrappers `ICMP(NE/EQ, inner_cmp, 0)` produced by C23. */
+    if ((cc == AIR_CC_NE || cc == AIR_CC_EQ)) {
+      if (air_ssa_is_const_int(ssa, b, &k) && k == 0u &&
+          air_ssa_is_bool_val(ssa, a)) {
+        if (cc == AIR_CC_EQ) inv ^= 1;
+        cid = a;
+        continue;
+      }
+      if (air_ssa_is_const_int(ssa, a, &k) && k == 0u &&
+          air_ssa_is_bool_val(ssa, b)) {
+        if (cc == AIR_CC_EQ) inv ^= 1;
+        cid = b;
+        continue;
+      }
+    }
+    AirType ta = ssa->vals[a].type, tb = ssa->vals[b].type;
+    unsigned wa = air_int_width(ta), wb = air_int_width(tb);
+    if (wa != wb || (wa != 32u && wa != 64u)) return 0;
+    AirValueId x = 0;
+    AirType xty = ta;
+    if (air_ssa_is_const_int(ssa, b, &k) && !air_ssa_is_const_int(ssa, a, NULL)) {
+      x = a;
+      xty = ta;
+    } else if (air_ssa_is_const_int(ssa, a, &k) && !air_ssa_is_const_int(ssa, b, NULL)) {
+      x = b;
+      xty = tb;
+      cc = air_ssa_cc_swap(cc);
+    } else {
+      return 0;
+    }
+    if (inv) cc = air_ssa_cc_invert(cc);
+    if (cc < AIR_CC_SLT || cc > AIR_CC_UGE) return 0;
+    *out_x = x;
+    *out_ty = xty;
+    *out_cc = cc;
+    *out_k = k;
+    return 1;
+  }
+  return 0;
+}
+
+static inline int air_ssa_combine_range_bounds(AirCc cc1, uint64_t k1,
+                                               AirCc cc2, uint64_t k2,
+                                               unsigned width,
+                                               uint64_t *out_lo,
+                                               uint64_t *out_span) {
+  int s1_signed = (cc1 >= AIR_CC_SLT && cc1 <= AIR_CC_SGE);
+  int s2_signed = (cc2 >= AIR_CC_SLT && cc2 <= AIR_CC_SGE);
+  if (s1_signed != s2_signed) return 0;
+  uint64_t maskW = (width == 32u) ? UINT64_C(0xffffffff) : UINT64_MAX;
+  if (s1_signed) {
+    int64_t smin = (width == 32u) ? (int64_t)INT32_MIN : INT64_MIN;
+    int64_t smax = (width == 32u) ? (int64_t)INT32_MAX : INT64_MAX;
+    int has_lo = 0, has_hi = 0;
+    int64_t lo = 0, hi = 0;
+    AirCc ccs[2] = {cc1, cc2};
+    uint64_t ks[2] = {k1, k2};
+    for (int i = 0; i < 2; i++) {
+      int64_t sv = (width == 32u) ? (int64_t)(int32_t)(uint32_t)ks[i] : (int64_t)ks[i];
+      if (ccs[i] == AIR_CC_SGE) {
+        if (has_lo) return 0;
+        has_lo = 1; lo = sv;
+      } else if (ccs[i] == AIR_CC_SGT) {
+        if (has_lo || sv == smax) return 0;
+        has_lo = 1; lo = sv + 1;
+      } else if (ccs[i] == AIR_CC_SLE) {
+        if (has_hi) return 0;
+        has_hi = 1; hi = sv;
+      } else if (ccs[i] == AIR_CC_SLT) {
+        if (has_hi || sv == smin) return 0;
+        has_hi = 1; hi = sv - 1;
+      } else {
+        return 0;
+      }
+    }
+    if (!has_lo || !has_hi || lo > hi) return 0;
+    uint64_t span = ((uint64_t)hi - (uint64_t)lo) & maskW;
+    if (span == maskW) return 0;
+    if (lo < (int64_t)INT32_MIN || lo > (int64_t)INT32_MAX) return 0;
+    if (span > (uint64_t)INT32_MAX) return 0;
+    *out_lo = (uint64_t)lo & maskW;
+    *out_span = span;
+    return 1;
+  } else {
+    int has_lo = 0, has_hi = 0;
+    uint64_t lo = 0, hi = 0;
+    AirCc ccs[2] = {cc1, cc2};
+    uint64_t ks[2] = {k1 & maskW, k2 & maskW};
+    for (int i = 0; i < 2; i++) {
+      uint64_t uv = ks[i];
+      if (ccs[i] == AIR_CC_UGE) {
+        if (has_lo) return 0;
+        has_lo = 1; lo = uv;
+      } else if (ccs[i] == AIR_CC_UGT) {
+        if (has_lo || uv == maskW) return 0;
+        has_lo = 1; lo = uv + 1u;
+      } else if (ccs[i] == AIR_CC_ULE) {
+        if (has_hi) return 0;
+        has_hi = 1; hi = uv;
+      } else if (ccs[i] == AIR_CC_ULT) {
+        if (has_hi || uv == 0u) return 0;
+        has_hi = 1; hi = uv - 1u;
+      } else {
+        return 0;
+      }
+    }
+    if (!has_lo || !has_hi || lo > hi) return 0;
+    uint64_t span = hi - lo;
+    if (span == maskW) return 0;
+    if (lo > (uint64_t)INT32_MAX || span > (uint64_t)INT32_MAX) return 0;
+    *out_lo = lo;
+    *out_span = span;
+    return 1;
+  }
+}
+
+static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats) {
+  const AirFlow *g = &ssa->flow;
+  uint32_t nb = ssa->nb;
+  if (nb < 3u) return 0;
+  if (!ssa->uses_valid && !air_ssa_rebuild_uses(ssa)) return 0;
+
+  uint8_t *dead_blk = (uint8_t *)calloc(nb, 1);
+  if (!dead_blk) return 0;
+  int changed = 0;
+
+  for (unsigned a = 0; a < nb; a++) {
+    if (!g->reachable[a] || dead_blk[a]) continue;
+    if (ssa->blocks[a].exit != AIR_JNZ) continue;
+    AirBlockId s_yes = ssa->blocks[a].target;
+    AirBlockId s_no = ssa->blocks[a].target_false;
+    if (s_yes == s_no || s_yes >= nb || s_no >= nb) continue;
+
+    for (int dir = 0; dir < 2; dir++) {
+      AirBlockId b = dir ? s_no : s_yes;
+      AirBlockId fblk = dir ? s_yes : s_no;
+      int inv1 = dir;
+      if (b == 0u || b == a || b == fblk || !g->reachable[b] ||
+          dead_blk[b] || dead_blk[fblk])
+        continue;
+      if (ssa->blocks[b].exit != AIR_JNZ) continue;
+
+      /* B must have exactly one reachable predecessor: A. */
+      unsigned npred = 0;
+      AirBlockId sole_pred = AIR_FLOW_NONE;
+      for (unsigned j = g->roff[b]; j < g->roff[b + 1u]; j++) {
+        AirBlockId pr = g->from[j];
+        if (!g->reachable[pr] || dead_blk[pr]) continue;
+        npred++;
+        sole_pred = pr;
+      }
+      if (npred != 1u || sole_pred != a) continue;
+
+      /* B must have no live phis. */
+      int has_phi = 0;
+      for (AirValueId p = ssa->blocks[b].first_phi; p; p = ssa->vals[p].next)
+        if (!ssa->vals[p].dead) { has_phi = 1; break; }
+      if (has_phi) continue;
+
+      AirBlockId b_yes = ssa->blocks[b].target;
+      AirBlockId b_no = ssa->blocks[b].target_false;
+      if (b_yes == b_no || b_yes >= nb || b_no >= nb) continue;
+      AirBlockId tblk = AIR_FLOW_NONE;
+      int inv2 = 0;
+      if (b_no == fblk && b_yes != fblk) {
+        tblk = b_yes; inv2 = 0;
+      } else if (b_yes == fblk && b_no != fblk) {
+        tblk = b_no; inv2 = 1;
+      } else {
+        continue;
+      }
+      if (tblk == a || tblk == b || tblk == fblk || dead_blk[tblk]) continue;
+
+      /* Every live instruction in B must be pure and used only inside B. */
+      int b_pure = 1;
+      for (AirValueId id = ssa->blocks[b].first_inst; id && b_pure;
+           id = ssa->vals[id].next) {
+        const AirSsaVal *v = &ssa->vals[id];
+        if (v->dead) continue;
+        if (v->op != AIR_IMM && v->op != AIR_COPY && v->op != AIR_ZERO &&
+            v->op != AIR_ICMP && v->op != AIR_ZEXT && v->op != AIR_SEXT &&
+            v->op != AIR_ADD && v->op != AIR_SUB && v->op != AIR_AND &&
+            v->op != AIR_OR && v->op != AIR_XOR && v->op != AIR_SHL &&
+            v->op != AIR_SHR && v->op != AIR_SAR) {
+          b_pure = 0;
+          break;
+        }
+        for (uint32_t u = ssa->use_head[id]; u; u = ssa->uses[u].next) {
+          const AirSsaUse *use = &ssa->uses[u];
+          if (use->user == 0u) {
+            if (use->block != b) { b_pure = 0; break; }
+          } else if (!ssa->vals[use->user].dead &&
+                     ssa->vals[use->user].block != b) {
+            b_pure = 0;
+            break;
+          }
+        }
+      }
+      if (!b_pure) continue;
+
+      AirValueId x1 = 0, x2 = 0;
+      AirType ty1 = AIR_I64, ty2 = AIR_I64;
+      AirCc cc1 = AIR_CC_EQ, cc2 = AIR_CC_EQ;
+      uint64_t k1 = 0, k2 = 0;
+      if (!air_ssa_extract_range_cmp(ssa, ssa->blocks[a].result, inv1,
+                                     &x1, &ty1, &cc1, &k1) ||
+          !air_ssa_extract_range_cmp(ssa, ssa->blocks[b].result, inv2,
+                                     &x2, &ty2, &cc2, &k2))
+        continue;
+      if (x1 != x2 || ty1 != ty2 || ssa->vals[x1].block == b) continue;
+
+      uint64_t lo = 0, span = 0;
+      if (!air_ssa_combine_range_bounds(cc1, k1, cc2, k2, air_int_width(ty1),
+                                        &lo, &span))
+        continue;
+
+      /* Every live phi in F must receive the exact same root value from A and B. */
+      int phis_ok = 1;
+      for (AirValueId p = ssa->blocks[fblk].first_phi; p && phis_ok;
+           p = ssa->vals[p].next) {
+        const AirSsaVal *pv = &ssa->vals[p];
+        if (pv->dead) continue;
+        AirValueId va = 0, vb = 0;
+        for (uint32_t j = 0; j < pv->arg_count; j++) {
+          const AirSsaPhiArg *arg = &ssa->phi_args[pv->arg_first + j];
+          if (arg->pred == a) va = air_ssa_root(ssa, arg->val);
+          else if (arg->pred == b) vb = air_ssa_root(ssa, arg->val);
+        }
+        if (!va || !vb || va != vb) phis_ok = 0;
+      }
+      /* T must not already have a phi arg from A (A only targeted {B, F}). */
+      for (AirValueId p = ssa->blocks[tblk].first_phi; p && phis_ok;
+           p = ssa->vals[p].next) {
+        const AirSsaVal *pv = &ssa->vals[p];
+        if (pv->dead) continue;
+        for (uint32_t j = 0; j < pv->arg_count; j++)
+          if (ssa->phi_args[pv->arg_first + j].pred == a) { phis_ok = 0; break; }
+      }
+      if (!phis_ok) continue;
+
+      /* Synthesize unsigned range check in block A: ((x - lo) <=u span). */
+      int line = ssa->blocks[a].line;
+      AirValueId orig_res = air_ssa_root(ssa, ssa->blocks[a].result);
+      unsigned dloc = orig_res ? ssa->vals[orig_res].debug_location : 0u;
+      AirValueId lhs = x1;
+      if (lo != 0u) {
+        AirValueId lo_id = air_ssa_add_inst(
+            ssa, a, (AirSsaVal){.op = AIR_IMM, .type = ty1, .imm = lo,
+                                .line = line, .debug_location = dloc});
+        if (!lo_id) break;
+        AirValueId sub_id = air_ssa_add_inst(
+            ssa, a, (AirSsaVal){.op = AIR_SUB, .type = ty1, .a = x1, .b = lo_id,
+                                .line = line, .debug_location = dloc});
+        if (!sub_id) break;
+        lhs = sub_id;
+      }
+      AirValueId span_id = air_ssa_add_inst(
+          ssa, a, (AirSsaVal){.op = AIR_IMM, .type = ty1, .imm = span,
+                              .line = line, .debug_location = dloc});
+      if (!span_id) break;
+      AirValueId cond_id = air_ssa_add_inst(
+          ssa, a, (AirSsaVal){.op = AIR_ICMP, .type = AIR_BOOL, .a = lhs,
+                              .b = span_id, .aux = AIR_CC_ULE,
+                              .line = line, .debug_location = dloc});
+      if (!cond_id) break;
+
+      ssa->blocks[a].result = cond_id;
+      ssa->blocks[a].target = tblk;
+      ssa->blocks[a].target_false = fblk;
+
+      /* Redirect T's incoming phi edge from B to A. */
+      for (AirValueId p = ssa->blocks[tblk].first_phi; p; p = ssa->vals[p].next) {
+        AirSsaVal *pv = &ssa->vals[p];
+        if (pv->dead) continue;
+        for (uint32_t j = 0; j < pv->arg_count; j++) {
+          if (ssa->phi_args[pv->arg_first + j].pred == b)
+            ssa->phi_args[pv->arg_first + j].pred = a;
+        }
+      }
+      /* Mark B dead/unreachable. */
+      for (AirValueId id = ssa->blocks[b].first_inst; id; id = ssa->vals[id].next)
+        ssa->vals[id].dead = 1;
+      dead_blk[b] = 1;
+      stats->sccp_branches++;
+      changed = 1;
+      break;
+    }
+  }
+
+  free(dead_blk);
+  if (!changed) return 0;
+
+  /* Rebuild flow CSR and compact surviving phi arguments to match new edges. */
+  if (!air_ssa_rebuild_flow(ssa)) return 0;
+  const AirFlow *ng = &ssa->flow;
+  for (unsigned b = 0; b < ssa->nb; b++) {
+    if (!ng->reachable[b]) continue;
+    for (AirValueId p = ssa->blocks[b].first_phi; p;) {
+      AirValueId nxt = ssa->vals[p].next;
+      AirSsaVal *pv = &ssa->vals[p];
+      if (pv->dead) { p = nxt; continue; }
+      uint32_t w = 0;
+      for (unsigned j = ng->roff[b]; j < ng->roff[b + 1u]; j++) {
+        AirBlockId pred = ng->from[j];
+        if (!ng->reachable[pred]) continue;
+        AirValueId matched_val = 0;
+        for (uint32_t k = 0; k < pv->arg_count; k++) {
+          if (ssa->phi_args[pv->arg_first + k].pred == pred) {
+            matched_val = air_ssa_root(ssa, ssa->phi_args[pv->arg_first + k].val);
+            break;
+          }
+        }
+        if (!matched_val) continue;
+        uint32_t fwd_e = AIR_FLOW_NONE;
+        for (unsigned e = ng->off[pred]; e < ng->off[pred + 1u]; e++) {
+          if (ng->to[e] == b) { fwd_e = e; break; }
+        }
+        if (w < pv->arg_count) {
+          ssa->phi_args[pv->arg_first + w++] = (AirSsaPhiArg){
+              .pred = pred, .edge = fwd_e, .val = matched_val};
+        }
+      }
+      pv->arg_count = w;
+      if (w == 1u) {
+        AirValueId only = air_ssa_root(ssa, ssa->phi_args[pv->arg_first].val);
+        if (only && only != p && ssa->vals[only].type == pv->type &&
+            ssa->vals[only].vec_bytes == pv->vec_bytes &&
+            air_flow_dominates(ng, ssa->vals[only].block, b) &&
+            (ssa->vals[only].block != b || ssa->vals[only].kind == AIR_SSA_KIND_PHI)) {
+          air_ssa_replace_with(ssa, p, only);
+          stats->sccp_phis++;
+        }
+      }
+      p = nxt;
+    }
+  }
+  ssa->uses_valid = 0;
+  return 1;
+}
+
+/* ---------------------------------------------------------------------------
  * Phase 4: Unified SSA LICM over AirLoopInfo + AirAaFacts
  * ------------------------------------------------------------------------- */
 
@@ -1296,7 +1750,14 @@ static inline int air_ssa_optimize_borrowed(AirSsa *ssa,
       }
     }
 
-    if (c.enable_licm && (run_licm || c_sccp || c_gvn || c_mem)) {
+    int c_range = 0;
+    if (c.enable_sccp && (run_sccp || c_sccp || c_gvn || c_mem)) {
+      c_range = air_ssa_range_combine_pass(ssa, &st);
+      if (c_range) ssa->pruned_clean = 0;
+      round_changed |= c_range;
+    }
+
+    if (c.enable_licm && (run_licm || c_sccp || c_gvn || c_mem || c_range)) {
       c_licm = air_ssa_licm_pass(ssa, fa_ptr,
                                  c.enable_licm_loads, &st);
       round_changed |= c_licm;

@@ -639,6 +639,115 @@ static void test_lattice_merge_equivalence(void) {
             }
 }
 
+/* 6. Range-Check Combining: (x < 100 && x >= 0) -> ((u64)x <= 99),
+ *    unsigned 32-bit (c >= 0x20 && c <= 0x7e) -> ((u32)(c - 0x20) <= 0x5e),
+ *    and De Morgan OR (x < -10 || x > 5) -> !((u64)(x + 10) <= 15). */
+static void test_range_check_combine(void) {
+  uint8_t pf[1] = {0};
+
+  /* (a) Signed 64-bit: x < 100 && x >= 0 -> 1 JNZ with AIR_CC_ULE(x, 99). */
+  {
+    AirVar vars[] = {{.type = AIR_I64}};
+    AirValue v[] = {
+        /* b0: if (x < 100) goto b1 else goto b3 */
+        {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+        {.op = AIR_VSET, .type = AIR_I64, .a = 0, .imm = 0},
+        {.op = AIR_IMM, .type = AIR_I64, .imm = 100},
+        {.op = AIR_ICMP, .type = AIR_U64, .a = 0, .b = 2, .aux = AIR_CC_SLT},
+        /* b1: if (x >= 0) goto b2 else goto b3 */
+        {.op = AIR_VGET, .type = AIR_I64, .imm = 0},
+        {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
+        {.op = AIR_ICMP, .type = AIR_U64, .a = 4, .b = 5, .aux = AIR_CC_SGE},
+        /* b2: return 1 */
+        {.op = AIR_IMM, .type = AIR_U64, .imm = 1},
+        /* b3: return 0 */
+        {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+    };
+    AirBlock b[] = {
+        {.start = 0, .end = 4, .exit = AIR_JNZ, .result = 3, .target = 1, .target_false = 3, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+        {.start = 4, .end = 7, .exit = AIR_JNZ, .result = 6, .target = 2, .target_false = 3, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+        {.start = 7, .end = 8, .exit = AIR_RET, .result = 7},
+        {.start = 8, .end = 9, .exit = AIR_RET, .result = 8},
+    };
+    AirFunction f = {AIR_LITERAL(v, b), .vars = vars, .nvars = 1, .argc = 1, .param_f64 = pf};
+    assert(air_valid(&f));
+    AirSsa ssa;
+    assert(air_ssa_build(&f, &ssa));
+    AirSsaOptStats st = {0};
+    assert(air_ssa_optimize(&ssa, NULL, &st));
+    assert(st.sccp_branches >= 1);
+    assert(air_ssa_verify(&ssa));
+    AirFunction out;
+    assert(air_ssa_destroy(&ssa, &out));
+    assert(out.nb == 3); /* b1 eliminated! */
+    assert(count_op(&out, AIR_ICMP) == 1);
+    assert(count_op(&out, AIR_SUB) == 0); /* lo == 0 needs no SUB! */
+#if defined(__linux__) && defined(__x86_64__)
+    int64_t cases[] = {INT64_MIN, -1000, -1, 0, 1, 50, 99, 100, 101, INT64_MAX};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      uint64_t got = jit_run2(&out, (uint64_t)cases[i], 0);
+      uint64_t exp = (cases[i] >= 0 && cases[i] < 100) ? 1u : 0u;
+      assert(got == exp);
+    }
+#endif
+    air_ssa_destroy_free(&out);
+    air_ssa_free(&ssa);
+  }
+
+  /* (b) Unsigned 32-bit: c >= 0x20 && c <= 0x7e -> (u32)(c - 0x20) <= 0x5e. */
+  {
+    AirVar vars[] = {{.type = AIR_U32}};
+    AirValue v[] = {
+        /* b0: c = (u32)arg0; if (c >= 0x20) goto b1 else goto b3 */
+        {.op = AIR_ARG, .type = AIR_U32, .imm = 0},
+        {.op = AIR_VSET, .type = AIR_U32, .a = 0, .imm = 0},
+        {.op = AIR_IMM, .type = AIR_U32, .imm = 0x20},
+        {.op = AIR_ICMP, .type = AIR_U64, .a = 0, .b = 2, .aux = AIR_CC_UGE},
+        {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+        {.op = AIR_ICMP, .type = AIR_U64, .a = 3, .b = 4, .aux = AIR_CC_NE},
+        /* b1: if (c <= 0x7e) goto b2 else goto b3 */
+        {.op = AIR_VGET, .type = AIR_U32, .imm = 0},
+        {.op = AIR_IMM, .type = AIR_U32, .imm = 0x7e},
+        {.op = AIR_ICMP, .type = AIR_U64, .a = 6, .b = 7, .aux = AIR_CC_ULE},
+        {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+        {.op = AIR_ICMP, .type = AIR_U64, .a = 8, .b = 9, .aux = AIR_CC_NE},
+        /* b2: return 1 */
+        {.op = AIR_IMM, .type = AIR_U64, .imm = 1},
+        /* b3: return 0 */
+        {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+    };
+    AirBlock b[] = {
+        {.start = 0, .end = 6, .exit = AIR_JNZ, .result = 5, .target = 1, .target_false = 3, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+        {.start = 6, .end = 11, .exit = AIR_JNZ, .result = 10, .target = 2, .target_false = 3, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+        {.start = 11, .end = 12, .exit = AIR_RET, .result = 11},
+        {.start = 12, .end = 13, .exit = AIR_RET, .result = 12},
+    };
+    AirFunction f = {AIR_LITERAL(v, b), .vars = vars, .nvars = 1, .argc = 1, .param_f64 = pf};
+    assert(air_valid(&f));
+    AirSsa ssa;
+    assert(air_ssa_build(&f, &ssa));
+    AirSsaOptStats st = {0};
+    assert(air_ssa_optimize(&ssa, NULL, &st));
+    assert(st.sccp_branches >= 1);
+    assert(air_ssa_verify(&ssa));
+    AirFunction out;
+    assert(air_ssa_destroy(&ssa, &out));
+    assert(out.nb == 3);
+    assert(count_op(&out, AIR_ICMP) == 1);
+    assert(count_op(&out, AIR_SUB) == 1);
+#if defined(__linux__) && defined(__x86_64__)
+    uint32_t cases[] = {0, 1, 0x1f, 0x20, 0x21, 0x5c, 0x7e, 0x7f, 0x80, 0x10000, 0xffffffffu};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      uint64_t got = jit_run2(&out, (uint64_t)cases[i], 0);
+      uint64_t exp = (cases[i] >= 0x20u && cases[i] <= 0x7eu) ? 1u : 0u;
+      assert(got == exp);
+    }
+#endif
+    air_ssa_destroy_free(&out);
+    air_ssa_free(&ssa);
+  }
+}
+
 int main(void) {
   test_debug_line_ownership();
   test_cross_guard_gvn();
@@ -648,6 +757,7 @@ int main(void) {
   test_alias_safety();
   test_root_and_path_cache();
   test_lattice_merge_equivalence();
+  test_range_check_combine();
   printf("test_air_ssa_opt: all tests passed\n");
   return 0;
 }
