@@ -1053,6 +1053,9 @@ if(AIR_BUILD_TESTS)
         add_test(NAME air_c23_guard_branch_fusion COMMAND "${Python3_EXECUTABLE}"
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/guard_branch_fusion.py"
           "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+        add_test(NAME air_c23_x64_mem_cmp_fold COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_mem_cmp_fold.py"
+          "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
       endif()
       add_test(NAME air_c23_x64_add_immediate COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_add_immediate.py"
