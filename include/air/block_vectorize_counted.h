@@ -4917,18 +4917,25 @@ static void air_vp_emit_guard(AirFunction *w, const AirFunction *f,
   }
 
   /* Runtime overlap checks for pairs NOT proved disjoint by air_aa_access_disjoint().
-   * Exact asymmetric interval overlap: (W - R) < ext_R || (R - W) < ext_W. */
+   * Exact single-compare asymmetric interval overlap:
+   *   [wv, wv+ext_w) overlaps [ov, ov+ext_o) iff (uint64_t)(wv - ov + ext_w - 1) < ext_w + ext_o - 1
+   * (valid since trip >= vf*uf >= 1 guarantees ext_w >= 1, ext_o >= 1, and wrap
+   * checks above bound ext_w + ext_o well below UINT64_MAX). */
+  unsigned one_u64 = p->nrt_checks
+      ? air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1})
+      : 0;
   for (unsigned k = 0; k < p->nrt_checks; ++k) {
     unsigned wi = p->rt_checks[k].write_acc;
     unsigned oi = p->rt_checks[k].other_acc;
     unsigned wv = acc_base[wi], ov = acc_base[oi];
     unsigned ext_w = acc_ext[wi], ext_o = acc_ext[oi];
-    unsigned d1 = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = wv, .b = ov});
+    unsigned diff = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = wv, .b = ov});
+    unsigned sh = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = diff, .b = ext_w});
+    unsigned lhs = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = sh, .b = one_u64});
+    unsigned span = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = ext_w, .b = ext_o});
+    unsigned rhs = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = span, .b = one_u64});
     VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
-        .a = d1, .b = ext_o, .aux = AIR_CC_ULT}));
-    unsigned d2 = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = ov, .b = wv});
-    VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
-        .a = d2, .b = ext_w, .aux = AIR_CC_ULT}));
+        .a = lhs, .b = rhs, .aux = AIR_CC_ULT}));
   }
 #undef VP_OR_FAIL
   if (forced) fail = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1});
@@ -5136,15 +5143,16 @@ static int air_vp_emit_init(AirFunction *w, const AirFunction *f,
                                      .b = rv, .aux = 8});
         }
       }
-    } else if (p->vector_bytes == 64u && (bc->width == 8 || bc->width == 4) &&
+    } else if (p->is_x64 && !f->x64_no_sse && (p->vector_bytes == 16u || p->vector_bytes == 64u) &&
+               (bc->width == 8 || bc->width == 4) &&
                ((bc->width == 8 && (w->v[val].type == AIR_F64 || air_int_width(w->v[val].type) == 64)) ||
                 (bc->width == 4 && (w->v[val].type == AIR_F32 || air_int_width(w->v[val].type) >= 32)))) {
       unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
           .imm = (uint64_t)base_off});
       unsigned sv = air_vec_emit(w, (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_SVEC,
-          .vec_bytes = 64, .a = val, .imm = bc->width});
+          .vec_bytes = p->vector_bytes, .a = val, .imm = bc->width});
       air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
-          .vec_bytes = 64, .a = addr, .b = sv});
+          .vec_bytes = p->vector_bytes, .a = addr, .b = sv});
     } else if (p->vector_bytes != 64u && p->hreduce && !bc->xor_signbit && f->v[bc->val_id].op == AIR_LOAD &&
                ((unsigned)f->v[bc->val_id].aux & 15u) == bc->width) {
       /* Direct memory-to-vector splat from the invariant frame/scalar address! */
@@ -5301,14 +5309,12 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
   /* On x86-64 (128-bit XMM / 512-bit AVX-512F ZMM) and AArch64 (128-bit NEON
    * Q-registers), keep pure AIR_VPR_BIN temp chains in SIMD registers
    * (AIR_V128_LOAD -> LANE_RR -> STORE) instead of spilling intermediates to
-   * stack scratch slots. */
+   * stack scratch slots. x64_global_allocate() supports AIR_SVEC 16B ops directly. */
   int is_zmm = p->vector_bytes == 64u;
   int is_a64 = !p->is_x64 && !p->wide && p->vector_bytes == 16u &&
                !(f->target_features & AIR_FEATURE_SIMD128);
   uint8_t rr_vb = resident ? p->vector_bytes : is_zmm ? 64u : 16u;
-  int use_rr = resident || is_zmm || is_a64 || (p->is_x64 && !p->wide && !f->x64_no_sse &&
-      (!(f->x64_opt_flags & (AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_GRAPH_REGALLOC)) ||
-       f->nb <= 6));
+  int use_rr = resident || is_zmm || is_a64 || (p->is_x64 && !p->wide && !f->x64_no_sse);
   uint8_t temp_need_mem[AIR_VP_MAX_TEMPS] = {0};
   if (use_rr) {
     for (unsigned ri = 0; ri < p->nrecipes; ++ri) {
@@ -5316,7 +5322,9 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
       int ln = r->lane < 0 ? air_cv_lane_of_bit(r->bit) : r->lane;
       int rr_bin = (r->kind == AIR_VPR_BIN) &&
                    (air_vp_lane_rr_ok(ln, r->width) || (is_zmm && ln == AIR_LANE_MUL && r->width == 4));
-      if (!rr_bin) {
+      int rr_splat = (r->kind == AIR_VPR_SPLAT_LOAD) && p->is_x64 && !p->wide &&
+                     (r->width == 4 || r->width == 8) && r->dst.kind == AIR_VPO_TEMP;
+      if (!rr_bin && !rr_splat) {
         if (r->dst.kind == AIR_VPO_TEMP && r->dst.idx < AIR_VP_MAX_TEMPS) temp_need_mem[r->dst.idx] = 1;
         if (r->lhs.kind == AIR_VPO_TEMP && r->lhs.idx < AIR_VP_MAX_TEMPS) temp_need_mem[r->lhs.idx] = 1;
         if (r->rhs.kind == AIR_VPO_TEMP && r->rhs.idx < AIR_VP_MAX_TEMPS) temp_need_mem[r->rhs.idx] = 1;
@@ -5339,8 +5347,19 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
                                               .imm = (uint64_t)u * p->vf})});
         }
         unsigned src = air_vp_clone_iv(w, f, acc->base_id, p, iv_u, 0);
+        if (src == UINT_MAX) return UINT_MAX;
+        if (use_rr && p->is_x64 && !p->wide && (r->width == 4 || r->width == 8) &&
+            r->dst.kind == AIR_VPO_TEMP && r->dst.idx < AIR_VP_MAX_TEMPS &&
+            !temp_need_mem[r->dst.idx]) {
+          unsigned sv_ld = air_vec_emit(w, (AirValue){.op = AIR_LOAD,
+              .type = r->width == 4 ? AIR_F32 : AIR_F64,
+              .a = src, .aux = 32 | (int)r->width});
+          temp_reg[r->dst.idx] = air_vec_emit(w, (AirValue){.op = AIR_V128_SPLAT_RR,
+              .type = AIR_SVEC, .vec_bytes = rr_vb, .a = sv_ld, .imm = r->width});
+          break;
+        }
         unsigned dst = air_vp_opnd_addr_ex(w, f, p, r->dst, u, idx_off, acc_ptr);
-        if (src == UINT_MAX || dst == UINT_MAX) return UINT_MAX;
+        if (dst == UINT_MAX) return UINT_MAX;
         air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64,
             .a = dst, .b = src, .c = src, .aux = AIR_LANE_SPLAT, .imm = r->width});
         break;
@@ -5378,7 +5397,7 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
                          r->rhs.idx < AIR_VP_MAX_TEMPS && temp_reg[r->rhs.idx] != UINT_MAX;
         /* Fuse FMUL(temp, lhs, rhs) + FADD(dst_mem, dst_mem, temp) into a single
          * strict-IEEE (imm |= 1) AIR_V128_FMA_ACCUM_MEM when operands are in memory. */
-        int fma_ok = !resident && !is_zmm && (p->is_x64 || (!p->wide && p->vector_bytes == 16 &&
+        int fma_ok = !use_rr && !resident && !is_zmm && (p->is_x64 || (!p->wide && p->vector_bytes == 16 &&
                                    !(f->target_features & AIR_FEATURE_SIMD128)));
         if (fma_ok && !lhs_in_reg && !rhs_in_reg && r->lane == AIR_LANE_FMUL &&
             (r->width == 4 || r->width == 8) &&

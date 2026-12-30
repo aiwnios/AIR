@@ -134,7 +134,7 @@ static inline void x64_wide_slot_facts_dispose(X64WideSlotFacts *facts) {
 static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a,
                                      X64WideSlotFacts *facts) {
   if (!f || !a || !a->var_slots || !f->nvars || f->nvars > 256 || !f->nb ||
-      f->nb > 512 || f->nv > 65536 || f->nasms || f->has_setjmp ||
+      f->nb > 1024 || f->nv > 65536 || f->nasms || f->has_setjmp ||
       f->x64_gnu_setjmp || f->is_vararg)
     return 0;
   for (unsigned v = 0; v < f->nvars; v++)
@@ -399,7 +399,7 @@ static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
                                     unsigned available, int allow_invariant,
                                     const X64WideSlotFacts *facts) {
   if (!available || !a->var_slots || !f->nvars || f->nvars > 256 ||
-      !f->nb || f->nb > 512 || !a->seg_off || !a->segments)
+      !f->nb || f->nb > 1024 || !a->seg_off || !a->segments)
     return 0;
   unsigned nw = (f->nvars + 63u) / 64u;
   size_t bwords = (size_t)f->nb * nw;

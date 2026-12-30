@@ -394,9 +394,8 @@ static inline AirTargetSimdCaps air_target_simd_caps_from_cpu(AirTarget target,
 static inline int air_simd_prefer_reg_ssa(const AirTargetSimdCaps *caps,
                                           const AirFunction *f,
                                           unsigned max_nb) {
+  (void)max_nb;
   if (!caps || !caps->reg_ssa || !f) return 0;
   if (!caps->has_cmp_mask) return 0; /* x64 RR path; AArch64 uses NEON mem/svec */
-  if (f->x64_opt_flags & (AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_GRAPH_REGALLOC))
-    return f->nb <= max_nb;
   return 1;
 }

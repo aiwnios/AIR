@@ -6,15 +6,15 @@
  * multi-block/switch helpers) while capping caller growth to avoid I-cache bloat. */
 
 enum {
-  CIR_INLINE_MAX_INSTS = 112,
+  CIR_INLINE_MAX_INSTS = 144,
   CIR_INLINE_LEAF_INSTS = 56,
-  CIR_INLINE_MAX_BLOCKS = 16,
-  CIR_INLINE_MAX_IDS = 192,
+  CIR_INLINE_MAX_BLOCKS = 24,
+  CIR_INLINE_MAX_IDS = 224,
   CIR_INLINE_MAX_HOME = 64,
   CIR_INLINE_MAX_PARAMS = 16,
   CIR_INLINE_MAX_CALLER_GROWTH = 512,
-  CIR_INLINE_MAX_CALLER_INSTS = 4096,
-  CIR_INLINE_MAX_CALLER_BLOCKS = 256,
+  CIR_INLINE_MAX_CALLER_INSTS = 16384,
+  CIR_INLINE_MAX_CALLER_BLOCKS = 1024,
   CIR_INLINE_LEAF_CALLER_INSTS = 32768,
   CIR_INLINE_LEAF_CALLER_BLOCKS = 1024,
   CIR_INLINE_MAX_MULTI_PER_CALLER = 20,
@@ -50,6 +50,11 @@ typedef struct {
   /* Both indices fit in a byte under the bounded callee screen. */
   uint8_t alias_local[CIR_INLINE_MAX_PARAMS];
   uint8_t alias_copy_pos[CIR_INLINE_MAX_PARAMS];
+  /* Read-only scalar/pointer parameter homes (`local = LOCAL; STORE(local, param)`
+   * read only via matching `LOAD(local)`): elided during inlining so caller `&x`
+   * arguments do not lose `private_bytes` when stored into a dead param home. */
+  uint8_t scalar_alias_local[CIR_INLINE_MAX_PARAMS];
+  uint8_t scalar_alias_pos[CIR_INLINE_MAX_PARAMS];
 } CirInlineInfo;
 
 static bool cir_inline_type_ok(CirType t, bool allow_void) {
@@ -64,9 +69,11 @@ static bool cir_inline_type_ok(CirType t, bool allow_void) {
 
 static void cir_inline_screen(const CirFn *f, CirInlineInfo *out, bool guarded) {
   *out = (CirInlineInfo){.fn = f};
+  size_t max_blocks = (f && f->inline_hint && guarded) ? CIR_INLINE_MAX_BLOCKS
+                                                       : (guarded ? 16 : 8);
   if (!f || !f->internal || f->noipa || f->noinline || f->weak || f->section ||
       f->variadic || f->has_alloca || f->ms_abi || f->gnu_setjmp ||
-      !f->len || f->len > (guarded ? CIR_INLINE_MAX_BLOCKS : 8) ||
+      !f->len || f->len > max_blocks ||
       !f->next_id || f->next_id > CIR_INLINE_MAX_IDS ||
       !cir_inline_type_ok(f->result, true))
     return;
@@ -79,14 +86,17 @@ static void cir_inline_screen(const CirFn *f, CirInlineInfo *out, bool guarded) 
   /* Aggregate helpers have
    * extra entry copies and field-address instructions removed by SROA. */
   out->aggregate = any_agg_param || f->result.kind == CIR_AGG;
-  if (!out->aggregate && f->next_id > 128) return;
+  if (!out->aggregate && !f->inline_hint && f->next_id > 128) return;
 
   unsigned total = 0, nlocals = 0, nreturns = 0, ncalls = 0;
   for (size_t b = 0; b < f->len; b++) {
     if (!f->blocks[b].len) return;
     total += (unsigned)f->blocks[b].len;
   }
-  if (!total || total > (out->aggregate ? CIR_INLINE_MAX_INSTS : guarded ? 96 : 56)) return;
+  unsigned max_insts = out->aggregate ? 112u
+                     : (f->inline_hint && guarded) ? (unsigned)CIR_INLINE_MAX_INSTS
+                     : guarded ? 96u : 56u;
+  if (!total || total > max_insts) return;
 
   bool seen[CIR_INLINE_MAX_IDS + 1] = {false};
   bool home[CIR_INLINE_MAX_IDS + 1] = {false};
@@ -99,6 +109,9 @@ static void cir_inline_screen(const CirFn *f, CirInlineInfo *out, bool guarded) 
   uint8_t alias_of[CIR_INLINE_MAX_IDS + 1] = {0};
   CirId alias_root[CIR_INLINE_MAX_IDS + 1] = {0};
   uint8_t alias_pos[CIR_INLINE_MAX_IDS + 1] = {0};
+  uint8_t scalar_param_of[CIR_INLINE_MAX_IDS + 1] = {0};
+  uint8_t salias_of[CIR_INLINE_MAX_IDS + 1] = {0};
+  uint8_t salias_pos[CIR_INLINE_MAX_IDS + 1] = {0};
   uint16_t param_mutated = 0, direct_uses = 0;
   bool has_ext_write = false;
   CirId single_ret_a = 0;
@@ -122,6 +135,7 @@ static void cir_inline_screen(const CirFn *f, CirInlineInfo *out, bool guarded) 
         for (unsigned z = 0; z < i->call->nargs; z++) {
           CirId arg = i->call->args[z];
           if (!arg || arg >= f->next_id || !seen[arg]) return;
+          salias_of[arg] = 0;
           if (param_of[arg]) direct_uses |= (uint16_t)(1u << (param_of[arg] - 1u));
           bool by_val_agg = i->call->arg_types &&
                             i->call->arg_types[z].kind == CIR_AGG;
@@ -132,8 +146,11 @@ static void cir_inline_screen(const CirFn *f, CirInlineInfo *out, bool guarded) 
         for (unsigned z = 0; z < i->call->nargs; z++) {
           CirId arg = i->call->args[z];
           if (!arg || arg >= f->next_id || !seen[arg]) return;
+          salias_of[arg] = 0;
         }
       }
+      if (i->op == CIR_SELECT && i->yes && i->yes < f->next_id)
+        salias_of[i->yes] = 0;
       bool derive = (i->op == CIR_PTRADD || i->op == CIR_CAST);
       bool from_home = false;
       uint8_t derived_param = 0;
@@ -198,6 +215,22 @@ static void cir_inline_screen(const CirFn *f, CirInlineInfo *out, bool guarded) 
         alias_root[i->a] = i->a;
         alias_pos[i->a] = (uint8_t)k;
       }
+      /* Recognize entry read-only scalar/pointer param home:
+       * local = CIR_LOCAL(sz); CIR_STORE(local, param); only direct matching CIR_LOAD(local). */
+      if (i->a && salias_of[i->a]) {
+        unsigned sp = salias_of[i->a] - 1u;
+        if (i->op != CIR_LOAD || i->b ||
+            !cir_type_identical(i->type, f->params[sp]))
+          salias_of[i->a] = 0;
+      }
+      if (i->b && salias_of[i->b]) salias_of[i->b] = 0;
+      if (b == 0 && k < CIR_INLINE_MAX_INSTS && i->op == CIR_STORE &&
+          home[i->a] && !home_used[i->a] && scalar_param_of[i->b] &&
+          cir_type_identical(i->type, f->params[scalar_param_of[i->b] - 1u]) &&
+          local_size[i->a] == i->type.size) {
+        salias_of[i->a] = scalar_param_of[i->b];
+        salias_pos[i->a] = (uint8_t)k;
+      }
       if (i->a && home[i->a]) home_used[i->a] = true;
       if (i->b && home[i->b]) home_used[i->b] = true;
       if (from_home && i->id) homeptr[i->id] = true;
@@ -211,6 +244,9 @@ static void cir_inline_screen(const CirFn *f, CirInlineInfo *out, bool guarded) 
         if (i->type.kind == CIR_AGG && i->id) {
           param_of[i->id] = (uint8_t)(i->imm + 1u);
           param_direct[i->id] = true;
+        } else if (i->type.kind != CIR_AGG && i->id && i->imm < CIR_INLINE_MAX_PARAMS &&
+                   !(i->type.flags & (CIR_VOLATILE | CIR_ATOMIC))) {
+          scalar_param_of[i->id] = (uint8_t)(i->imm + 1u);
         }
         break;
       case CIR_LOCAL:
@@ -309,8 +345,20 @@ static void cir_inline_screen(const CirFn *f, CirInlineInfo *out, bool guarded) 
     }
   }
 
+  unsigned n_salias = 0;
+  for (CirId id = 1; id < f->next_id; id++) {
+    if (!salias_of[id]) continue;
+    unsigned p = salias_of[id] - 1u;
+    if (p < CIR_INLINE_MAX_PARAMS && !out->scalar_alias_local[p]) {
+      out->scalar_alias_local[p] = id;
+      out->scalar_alias_pos[p] = salias_pos[id];
+      n_salias++;
+    }
+  }
+  unsigned eff_total = total > n_salias * 3u ? total - n_salias * 3u : total;
+
   out->total_insts = total;
-  out->nlocals = nlocals;
+  out->nlocals = nlocals > n_salias ? nlocals - n_salias : 0;
   out->nreturns = nreturns;
   out->ncalls = ncalls;
   out->agg_result = (f->result.kind == CIR_AGG);
@@ -328,7 +376,7 @@ static void cir_inline_screen(const CirFn *f, CirInlineInfo *out, bool guarded) 
   }
   out->eligible = true;
   out->single_block_leaf = (f->len == 1 && nreturns == 1 && ncalls == 0 &&
-                            total <= (out->aggregate ? CIR_INLINE_LEAF_INSTS : 20));
+                            eff_total <= (out->aggregate ? CIR_INLINE_LEAF_INSTS : 40));
 }
 
 /* A single test on a register-sized record is common in dispatch handlers.
@@ -477,11 +525,18 @@ static bool cir_inline_one(CirFn *to, size_t bidx, size_t pos,
   bool skip_b0[CIR_INLINE_MAX_INSTS + 1] = {false};
   CirType ptr_ty = {.kind = CIR_PTR, .bits = 64, .size = 8, .align = 8};
 
+  CirId salias_arg[CIR_INLINE_MAX_IDS + 1] = {0};
   for (unsigned p = 0; p < CIR_INLINE_MAX_PARAMS; p++) {
     if (ci->alias_local[p]) {
       ids[ci->alias_local[p]] = cir_arg(&call, p);
       if (ci->alias_copy_pos[p] < CIR_INLINE_MAX_INSTS)
         skip_b0[ci->alias_copy_pos[p]] = true;
+    }
+    if (ci->scalar_alias_local[p]) {
+      salias_arg[ci->scalar_alias_local[p]] = cir_arg(&call, p);
+      ids[ci->scalar_alias_local[p]] = cir_arg(&call, p);
+      if (ci->scalar_alias_pos[p] < CIR_INLINE_MAX_INSTS)
+        skip_b0[ci->scalar_alias_pos[p]] = true;
     }
   }
 
@@ -509,6 +564,10 @@ static bool cir_inline_one(CirFn *to, size_t bidx, size_t pos,
         continue;
       }
       if (i->op == CIR_RETURN) continue;
+      if (i->op == CIR_LOAD && i->a < CIR_INLINE_MAX_IDS && salias_arg[i->a]) {
+        if (i->id) ids[i->id] = salias_arg[i->a];
+        continue;
+      }
       if (i->id) {
         if (ids[i->id]) continue;
         ids[i->id] = to->next_id++;
@@ -547,6 +606,7 @@ static bool cir_inline_one(CirFn *to, size_t bidx, size_t pos,
     for (size_t n = 0; n < src->len; n++) {
       const CirInst *i = &src->inst[n];
       if (i->op == CIR_PARAM || i->op == CIR_LOCAL) continue;
+      if (i->op == CIR_LOAD && i->a < CIR_INLINE_MAX_IDS && salias_arg[i->a]) continue;
       if (n < CIR_INLINE_MAX_INSTS && skip_b0[n]) continue;
       if (i->op == CIR_RETURN) {
         if (!is_void) {
@@ -679,6 +739,7 @@ static bool cir_inline_one(CirFn *to, size_t bidx, size_t pos,
     for (size_t n = 0; n < src->len; n++) {
       const CirInst *i = &src->inst[n];
       if (i->op == CIR_PARAM || i->op == CIR_LOCAL) continue;
+      if (i->op == CIR_LOAD && i->a < CIR_INLINE_MAX_IDS && salias_arg[i->a]) continue;
       if (j == 0 && n < CIR_INLINE_MAX_INSTS && skip_b0[n]) continue;
       if (i->op == CIR_RETURN) {
         if (!is_void) {
@@ -910,9 +971,14 @@ static bool cir_inline_module(CirModule *m, bool *touched, bool dispatch_leaves,
               guard = true;
             }
           }
-          if (!ci->aggregate && !oversized && (nmulti + nleaf >= CIR_INLINE_MAX_TOTAL_PER_CALLER ||
+          bool tiny_leaf = ci->single_block_leaf ||
+                           (!ci->ncalls && !ci->nlocals && ci->fn->len <= 4 && ci->total_insts <= 24);
+          unsigned max_growth = ci->fn->inline_hint ? 1024u : (unsigned)CIR_INLINE_MAX_CALLER_GROWTH;
+          unsigned max_multi = ci->fn->inline_hint ? 28u : 16u;
+          if (!ci->aggregate && !oversized && (
               caller_insts > 16384 || caller->next_id > 32768 ||
-              (!ci->single_block_leaf && (nmulti >= 12 || growth + ci->total_insts > 320)))) {
+              (!tiny_leaf && (nmulti + nleaf >= CIR_INLINE_MAX_TOTAL_PER_CALLER ||
+                              nmulti >= max_multi || growth + ci->total_insts > max_growth)))) {
             pos++;
             continue;
           }
@@ -921,12 +987,13 @@ static bool cir_inline_module(CirModule *m, bool *touched, bool dispatch_leaves,
             /* Leaf expansions count toward the site limit. Give aggregate
              * splices that add no CFG edges more room after those leaves.
              * Keep the instruction, growth and non-leaf limits unchanged. */
-            unsigned sites = ci->aggregate && ci->fn->len == 1
+            unsigned sites = (ci->aggregate && ci->fn->len == 1) || tiny_leaf
                 ? CIR_INLINE_MAX_STRAIGHT_AGG_SITES : CIR_INLINE_MAX_TOTAL_PER_CALLER;
+            unsigned multi_cap = tiny_leaf ? 64u : ci->fn->inline_hint ? 28u : (unsigned)CIR_INLINE_MAX_MULTI_PER_CALLER;
             if (!allow_multi ||
-                nmulti >= CIR_INLINE_MAX_MULTI_PER_CALLER ||
+                nmulti >= multi_cap ||
                 nmulti + nleaf >= sites ||
-                growth + ci->total_insts > CIR_INLINE_MAX_CALLER_GROWTH ||
+                (!tiny_leaf && growth + ci->total_insts > max_growth) ||
                 caller_insts + ci->total_insts > CIR_INLINE_MAX_CALLER_INSTS ||
                 caller->len + ci->fn->len + 1 > CIR_INLINE_MAX_CALLER_BLOCKS) {
               pos++;

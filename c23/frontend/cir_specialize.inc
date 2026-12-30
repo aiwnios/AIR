@@ -48,15 +48,195 @@ static bool cir_spec_same_int_type(CirType a, CirType b) {
 
 /* Fold constant integer operations, branches, and switches inside a single
  * function in place. Preserves SSA IDs and CIR verifier invariants. */
+static bool cir_spec_prune_cfg(CirFn *f) {
+  if (!f || f->len < 2 || f->len > 2048 || !f->next_id) return false;
+  for (size_t b = 0; b < f->len; b++) {
+    const CirBlock *bb = &f->blocks[b];
+    if (!bb->len) return false;
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *i = &bb->inst[k];
+      if (i->op == CIR_LABEL_MARK || i->op == CIR_LABEL_ADDR ||
+          i->op == CIR_INDIRECT_JUMP || cir_returns_twice(i))
+        return false;
+    }
+  }
+  size_t nb = f->len;
+  uint8_t *reach = calloc(nb, 1);
+  size_t *q = malloc(nb * sizeof *q);
+  CirId *pred = calloc(nb + 1u, sizeof *pred);
+  if (!reach || !q || !pred) { free(reach); free(q); free(pred); return false; }
+
+  size_t qh = 0, qt = 0;
+  reach[0] = 1;
+  q[qt++] = 0;
+  while (qh < qt) {
+    size_t b = q[qh++];
+    const CirBlock *bb = &f->blocks[b];
+    const CirInst *t = &bb->inst[bb->len - 1u];
+    if (t->op == CIR_JUMP || t->op == CIR_BRANCH) {
+      if (t->yes >= 1 && t->yes <= nb && !reach[t->yes - 1u]) {
+        reach[t->yes - 1u] = 1; q[qt++] = t->yes - 1u;
+      }
+      if (t->op == CIR_BRANCH && t->no >= 1 && t->no <= nb && !reach[t->no - 1u]) {
+        reach[t->no - 1u] = 1; q[qt++] = t->no - 1u;
+      }
+    } else if (t->op == CIR_SWITCH && t->dispatch) {
+      CirId fb = t->dispatch->fallback;
+      if (fb >= 1 && fb <= nb && !reach[fb - 1u]) { reach[fb - 1u] = 1; q[qt++] = fb - 1u; }
+      for (size_t c = 0; c < t->dispatch->count; c++) {
+        CirId tgt = t->dispatch->cases[c].target;
+        if (tgt >= 1 && tgt <= nb && !reach[tgt - 1u]) { reach[tgt - 1u] = 1; q[qt++] = tgt - 1u; }
+      }
+    }
+  }
+  free(q);
+
+  bool changed = (qt < nb);
+  for (size_t b = 0; b < nb; b++) {
+    if (!reach[b]) continue;
+    const CirInst *t = &f->blocks[b].inst[f->blocks[b].len - 1u];
+    if (t->op == CIR_JUMP || t->op == CIR_BRANCH) pred[t->yes]++;
+    if (t->op == CIR_BRANCH) pred[t->no]++;
+    if (t->op == CIR_SWITCH && t->dispatch) {
+      pred[t->dispatch->fallback]++;
+      for (size_t c = 0; c < t->dispatch->count; c++) pred[t->dispatch->cases[c].target]++;
+    }
+  }
+  bool can_merge = false;
+  for (size_t b = 0; b < nb && !can_merge; b++) {
+    if (!reach[b]) continue;
+    const CirInst *t = &f->blocks[b].inst[f->blocks[b].len - 1u];
+    if (t->op == CIR_JUMP && t->yes > 1 && t->yes != b + 1u &&
+        reach[t->yes - 1u] && pred[t->yes] == 1)
+      can_merge = true;
+  }
+  if (!changed && !can_merge) { free(reach); free(pred); return false; }
+
+  for (size_t b = 0; b < nb; b++) {
+    if (!reach[b]) {
+      free(f->blocks[b].inst);
+      f->blocks[b] = (CirBlock){0};
+    }
+  }
+  free(reach);
+
+  for (size_t j = 0; j < nb; j++) {
+    CirBlock *b = &f->blocks[j];
+    while (b->len && b->inst[b->len - 1u].op == CIR_JUMP) {
+      CirId dest = b->inst[b->len - 1u].yes;
+      if (dest <= 1 || dest == j + 1u || dest > nb || pred[dest] != 1) break;
+      CirBlock *next = &f->blocks[dest - 1u];
+      if (!next->len || b->len + next->len > 4096) break;
+      size_t need = b->len - 1u + next->len;
+      if (need > b->cap) {
+        CirInst *buf = realloc(b->inst, 2u * need * sizeof *buf);
+        if (!buf) break;
+        b->inst = buf;
+        b->cap = 2u * need;
+      }
+      memcpy(b->inst + b->len - 1u, next->inst, next->len * sizeof *b->inst);
+      b->len = need;
+      free(next->inst);
+      *next = (CirBlock){0};
+      pred[dest] = 0;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    size_t n = 0;
+    for (size_t j = 0; j < nb; j++) {
+      if (!f->blocks[j].len) continue;
+      if (n != j) f->blocks[n] = f->blocks[j];
+      n++;
+      pred[j + 1u] = (CirId)n;
+    }
+    memset(f->blocks + n, 0, (nb - n) * sizeof *f->blocks);
+    f->len = n;
+    for (size_t j = 0; j < n; j++) {
+      CirBlock *b = &f->blocks[j];
+      for (size_t k = 0; k < b->len; k++) {
+        CirInst *i = &b->inst[k];
+        if (i->op == CIR_JUMP || i->op == CIR_BRANCH) i->yes = pred[i->yes];
+        if (i->op == CIR_BRANCH) i->no = pred[i->no];
+        if (i->op == CIR_SWITCH && i->dispatch) {
+          CirSwitch *sw = fe_alloc(sizeof *sw);
+          *sw = *i->dispatch;
+          CirSwitchCase *cs = fe_alloc(sw->count * sizeof *cs);
+          sw->fallback = pred[sw->fallback];
+          for (size_t c = 0; c < sw->count; c++) {
+            cs[c] = sw->cases[c];
+            cs[c].target = pred[cs[c].target];
+          }
+          sw->cases = cs;
+          i->dispatch = sw;
+        }
+      }
+    }
+  }
+  free(pred);
+  return changed;
+}
+
 static bool cir_spec_fold_fn(CirFn *f) {
   if (!f || !f->len || !f->next_id || f->next_id > 65536) return false;
   size_t n = (size_t)f->next_id + 1u;
   uint8_t *is_c = calloc(n, 1);
   uint64_t *val = calloc(n, sizeof *val);
   CirType *ty = calloc(n, sizeof *ty);
-  if (!is_c || !val || !ty) { free(is_c); free(val); free(ty); return false; }
+  /* Track entry-block scalar locals with a single constant store (common for
+   * specialized parameter homes): 0=ineligible, 1=eligible-unwritten, 2=const, 3=invalid. */
+  uint8_t *loc_st = calloc(n, 1);
+  uint64_t *loc_val = calloc(n, sizeof *loc_val);
+  CirType *loc_ty = calloc(n, sizeof *loc_ty);
+  if (!is_c || !val || !ty || !loc_st || !loc_val || !loc_ty) {
+    free(is_c); free(val); free(ty); free(loc_st); free(loc_val); free(loc_ty);
+    return false;
+  }
+  {
+    for (size_t b = 0; b < f->len; b++) {
+      const CirBlock *bb = &f->blocks[b];
+      for (size_t k = 0; k < bb->len; k++) {
+        const CirInst *i = &bb->inst[k];
+        if (i->op == CIR_LOCAL && i->id && i->id < n &&
+            (i->imm == 1 || i->imm == 2 || i->imm == 4 || i->imm == 8) &&
+            !(i->subop & CIR_LOCAL_ADDR_TAKEN))
+          loc_st[i->id] = 1;
+      }
+    }
+    for (size_t b = 0; b < f->len; b++) {
+      const CirBlock *bb = &f->blocks[b];
+      for (size_t k = 0; k < bb->len; k++) {
+        const CirInst *i = &bb->inst[k];
+        if (i->op == CIR_FRAME_ADDRESS) { memset(loc_st, 0, n); b = f->len; break; }
+        if (i->a && i->a < n && loc_st[i->a]) {
+          if (i->op == CIR_STORE) {
+            if (loc_st[i->a] != 1 || !cir_spec_int_type(i->type)) loc_st[i->a] = 3;
+            else { loc_st[i->a] = 2; loc_val[i->a] = i->b; loc_ty[i->a] = i->type; }
+          } else if (i->op != CIR_LOAD || !cir_spec_int_type(i->type)) {
+            loc_st[i->a] = 3;
+          }
+        }
+        if (i->b && i->b < n && loc_st[i->b]) loc_st[i->b] = 3;
+        if (i->op == CIR_SELECT && i->yes && i->yes < n && loc_st[i->yes]) loc_st[i->yes] = 3;
+        for (size_t a = 0; a < cir_nargs(i); a++) {
+          CirId arg = cir_arg(i, a);
+          if (arg && arg < n && loc_st[arg]) loc_st[arg] = 3;
+        }
+        const CirAsm *ca = cir_assembly(i);
+        if (ca) for (size_t a = 0; a < ca->nops; a++) {
+          if (ca->ops[a].address && ca->ops[a].address < n && loc_st[ca->ops[a].address])
+            loc_st[ca->ops[a].address] = 3;
+          if (ca->ops[a].value && ca->ops[a].value < n && loc_st[ca->ops[a].value])
+            loc_st[ca->ops[a].value] = 3;
+        }
+      }
+    }
+  }
 
-  bool changed = false;
+  bool changed = false, cfg_changed = false;
+  for (unsigned pass = 0; pass < 2; pass++) {
+  bool pass_changed = false;
   for (size_t b = 0; b < f->len; b++) {
     CirBlock *bb = &f->blocks[b];
     for (size_t k = 0; k < bb->len; k++) {
@@ -66,6 +246,21 @@ static bool cir_spec_fold_fn(CirFn *f) {
         val[i->id] = cir_spec_norm(i->imm, i->type);
         ty[i->id] = i->type;
         continue;
+      }
+      if (i->op == CIR_LOAD && i->id && i->id < n && i->a < n &&
+          loc_st[i->a] == 2 && cir_spec_same_int_type(i->type, loc_ty[i->a])) {
+        CirId src = (CirId)loc_val[i->a];
+        if (src < n && is_c[src]) {
+          uint64_t res = cir_spec_norm(val[src], i->type);
+          CirInst rep = {.loc = i->loc, .type = i->type, .id = i->id,
+                         .op = CIR_CONST, .imm = res, .hi = 0};
+          *i = rep;
+          is_c[i->id] = 1;
+          val[i->id] = res;
+          ty[i->id] = i->type;
+          changed = pass_changed = true;
+          continue;
+        }
       }
       if (i->id && i->id < n && cir_spec_int_type(i->type)) {
         bool folded = false;
@@ -134,7 +329,7 @@ static bool cir_spec_fold_fn(CirFn *f) {
         CirId target = val[i->a] ? i->yes : i->no;
         CirInst rep = {.loc = i->loc, .type = i->type, .op = CIR_JUMP, .yes = target};
         *i = rep;
-        changed = true;
+        changed = pass_changed = cfg_changed = true;
       } else if (i->op == CIR_SWITCH && i->a < n && is_c[i->a] && i->dispatch) {
         const CirSwitch *sw = i->dispatch;
         uint64_t key_ord = cir_switch_order(val[i->a]);
@@ -148,13 +343,274 @@ static bool cir_spec_fold_fn(CirFn *f) {
         }
         CirInst rep = {.loc = i->loc, .type = i->type, .op = CIR_JUMP, .yes = target};
         *i = rep;
-        changed = true;
+        changed = pass_changed = cfg_changed = true;
+      }
+    }
+  }
+  if (!pass_changed) break;
+  }
+
+  free(is_c); free(val); free(ty); free(loc_st); free(loc_val); free(loc_ty);
+  if (cfg_changed) cir_spec_prune_cfg(f);
+  return changed;
+}
+
+/* Forward redundant non-volatile heap/struct field loads across unique-predecessor
+ * branch edges (e.g. `if (!p->budget) return 0; --p->budget;` or `if (p->seg[r]...)`).
+ * Strictly sound: requires unique predecessor dominance and zero intervening
+ * stores, calls, copies, atomics, inline asm, or memory barriers. */
+static bool cir_spec_inst_mem_barrier(const CirInst *i) {
+  switch (i->op) {
+  case CIR_STORE: case CIR_COPY: case CIR_CALL: case CIR_ASM:
+  case CIR_ATOMIC_OP: case CIR_VA_START: case CIR_VA_COPY:
+  case CIR_VA_END: case CIR_VA_ARG: case CIR_VECTOR_MEM: case CIR_VECTOR_MOVNTDQ:
+  case CIR_GNU_SETJMP: case CIR_GNU_LONGJMP:
+    return true;
+  default:
+    return (i->type.flags & (CIR_VOLATILE | CIR_ATOMIC)) != 0 ||
+           cir_opaque_memory_barrier(i) || cir_returns_twice(i);
+  }
+}
+
+static bool cir_spec_forward_dom_loads(CirFn *f) {
+  if (!f || f->len < 2 || f->len > 512 || !f->next_id || f->next_id > 32768)
+    return false;
+  size_t nb = f->len, n = (size_t)f->next_id + 1u;
+  unsigned *pred = calloc(nb + 1u, sizeof *pred);
+  if (!pred) return false;
+  for (size_t b = 0; b < nb; b++) {
+    const CirBlock *bb = &f->blocks[b];
+    if (!bb->len) { free(pred); return false; }
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *i = &bb->inst[k];
+      if (i->op == CIR_LABEL_MARK || i->op == CIR_LABEL_ADDR ||
+          i->op == CIR_INDIRECT_JUMP || i->op == CIR_FRAME_ADDRESS ||
+          cir_returns_twice(i)) {
+        free(pred);
+        return false;
+      }
+    }
+  }
+  /* Verify reachability from entry block 0 so unreachable dead cycles cannot
+   * falsely appear to have a unique dominating predecessor. */
+  uint8_t *reach = calloc(nb, 1);
+  size_t *rq = malloc(nb * sizeof *rq);
+  if (!reach || !rq) { free(reach); free(rq); free(pred); return false; }
+  size_t qh = 0, qt = 0;
+  reach[0] = 1; rq[qt++] = 0;
+  while (qh < qt) {
+    size_t cur = rq[qh++];
+    const CirBlock *cb = &f->blocks[cur];
+    const CirInst *t = &cb->inst[cb->len - 1u];
+    if (t->op == CIR_JUMP || t->op == CIR_BRANCH) {
+      if (t->yes >= 1 && t->yes <= nb && !reach[t->yes - 1u]) { reach[t->yes - 1u] = 1; rq[qt++] = t->yes - 1u; }
+      if (t->op == CIR_BRANCH && t->no >= 1 && t->no <= nb && !reach[t->no - 1u]) { reach[t->no - 1u] = 1; rq[qt++] = t->no - 1u; }
+    } else if (t->op == CIR_SWITCH && t->dispatch) {
+      CirId fb = t->dispatch->fallback;
+      if (fb >= 1 && fb <= nb && !reach[fb - 1u]) { reach[fb - 1u] = 1; rq[qt++] = fb - 1u; }
+      for (size_t c = 0; c < t->dispatch->count; c++) {
+        CirId tgt = t->dispatch->cases[c].target;
+        if (tgt >= 1 && tgt <= nb && !reach[tgt - 1u]) { reach[tgt - 1u] = 1; rq[qt++] = tgt - 1u; }
+      }
+    }
+  }
+  free(rq);
+  for (size_t b = 0; b < nb; b++) {
+    if (!reach[b]) { pred[b + 1u] = 0; continue; }
+    const CirBlock *bb = &f->blocks[b];
+    const CirInst *t = &bb->inst[bb->len - 1u];
+    if (t->op == CIR_JUMP || t->op == CIR_BRANCH) {
+      if (t->yes >= 1 && t->yes <= nb)
+        pred[t->yes] = pred[t->yes] ? UINT_MAX : (unsigned)(b + 1u);
+      if (t->op == CIR_BRANCH && t->no >= 1 && t->no <= nb)
+        pred[t->no] = pred[t->no] ? UINT_MAX : (unsigned)(b + 1u);
+    } else if (t->op == CIR_SWITCH && t->dispatch) {
+      if (t->dispatch->fallback >= 1 && t->dispatch->fallback <= nb)
+        pred[t->dispatch->fallback] = UINT_MAX;
+      for (size_t c = 0; c < t->dispatch->count; c++) {
+        CirId tgt = t->dispatch->cases[c].target;
+        if (tgt >= 1 && tgt <= nb) pred[tgt] = UINT_MAX;
+      }
+    }
+  }
+  free(reach);
+  pred[1] = 0;
+
+  uint8_t *is_c = calloc(n, 1);
+  int64_t *cval = calloc(n, sizeof *cval);
+  uint8_t *loc_ro = calloc(n, 1); /* 1=entry local, 2=written once in bb1, 3=bad */
+  CirId *canon_base = calloc(n, sizeof *canon_base);
+  int64_t *canon_off = calloc(n, sizeof *canon_off);
+  CirId *remap = calloc(n, sizeof *remap);
+  if (!is_c || !cval || !loc_ro || !canon_base || !canon_off || !remap) {
+    free(pred); free(is_c); free(cval); free(loc_ro);
+    free(canon_base); free(canon_off); free(remap);
+    return false;
+  }
+  for (size_t k = 0; k < f->blocks[0].len; k++) {
+    const CirInst *i = &f->blocks[0].inst[k];
+    if (i->op == CIR_LOCAL && i->id && i->id < n && i->imm == 8 &&
+        !(i->subop & CIR_LOCAL_ADDR_TAKEN))
+      loc_ro[i->id] = 1;
+  }
+  for (size_t b = 0; b < nb; b++) {
+    const CirBlock *bb = &f->blocks[b];
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *i = &bb->inst[k];
+      if (i->a && i->a < n && loc_ro[i->a]) {
+        if (i->op == CIR_STORE) {
+          if (b != 0 || loc_ro[i->a] != 1 || i->type.kind != CIR_PTR) loc_ro[i->a] = 3;
+          else loc_ro[i->a] = 2;
+        } else if (i->op != CIR_LOAD || i->type.kind != CIR_PTR ||
+                   (b == 0 && loc_ro[i->a] != 2)) {
+          loc_ro[i->a] = 3;
+        }
+      }
+      if (i->b && i->b < n && loc_ro[i->b]) loc_ro[i->b] = 3;
+      if (i->op == CIR_SELECT && i->yes && i->yes < n && loc_ro[i->yes]) loc_ro[i->yes] = 3;
+      for (size_t a = 0; a < cir_nargs(i); a++) {
+        CirId arg = cir_arg(i, a);
+        if (arg && arg < n && loc_ro[arg]) loc_ro[arg] = 3;
+      }
+    }
+  }
+  for (unsigned pass = 0; pass < 2; pass++)
+  for (size_t b = 0; b < nb; b++) {
+    const CirBlock *bb = &f->blocks[b];
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *i = &bb->inst[k];
+      if (!i->id || i->id >= n) continue;
+      if (i->op == CIR_CONST && cir_spec_int_type(i->type)) {
+        is_c[i->id] = 1;
+        cval[i->id] = (int64_t)cir_spec_norm(i->imm, i->type);
+      } else if (i->op == CIR_CAST && i->a < n && is_c[i->a] && cir_spec_int_type(i->type)) {
+        is_c[i->id] = 1;
+        cval[i->id] = (int64_t)cir_spec_norm((uint64_t)cval[i->a], i->type);
+      } else if (i->op == CIR_LOAD && i->a < n && loc_ro[i->a] == 2 && i->type.kind == CIR_PTR) {
+        canon_base[i->id] = i->a;
+        canon_off[i->id] = 0;
+      } else if (i->op == CIR_PTRADD && i->a < n && i->b < n && is_c[i->b] &&
+                 !(i->type.flags & (CIR_VOLATILE | CIR_ATOMIC | CIR_SEG_MASK))) {
+        CirId cb = canon_base[i->a] ? canon_base[i->a] : i->a;
+        if (cb && !loc_ro[cb]) {
+          /* Only track pointer bases that are NOT mutable stack locals. */
+        }
+        canon_base[i->id] = cb;
+        canon_off[i->id] = canon_off[i->a] + cval[i->b];
+      }
+    }
+  }
+  /* Mark all CIR_LOCALs so we never forward direct local loads (mem2reg owns them). */
+  uint8_t *is_local = calloc(n, 1);
+  if (!is_local) {
+    free(pred); free(is_c); free(cval); free(loc_ro);
+    free(canon_base); free(canon_off); free(remap);
+    return false;
+  }
+  for (size_t b = 0; b < nb; b++)
+    for (size_t k = 0; k < f->blocks[b].len; k++)
+      if (f->blocks[b].inst[k].op == CIR_LOCAL && f->blocks[b].inst[k].id < n)
+        is_local[f->blocks[b].inst[k].id] = 1;
+
+  typedef struct { CirId id, base; int64_t off; CirType ty; } DomLoad;
+  bool any_fwd = false;
+  for (size_t b = 1; b < nb; b++) {
+    unsigned p1 = pred[b + 1u];
+    if (!p1 || p1 == UINT_MAX || p1 == b + 1u) continue;
+    /* Collect trailing pure loads from up to 2 unique-predecessor ancestors. */
+    DomLoad avail[16];
+    unsigned navail = 0;
+    unsigned anc = p1;
+    for (unsigned hop = 0; hop < 2 && anc >= 1 && anc <= nb; hop++) {
+      const CirBlock *pb = &f->blocks[anc - 1u];
+      bool blocked = false;
+      for (size_t k = pb->len; k-- > 0;) {
+        const CirInst *i = &pb->inst[k];
+        if (cir_spec_inst_mem_barrier(i)) { blocked = true; break; }
+        if (i->op == CIR_LOAD && i->id && i->id < n && i->a && i->a < n &&
+            !is_local[i->a] && !(i->type.flags & (CIR_VOLATILE | CIR_ATOMIC | CIR_SEG_MASK)) &&
+            (i->type.kind == CIR_INT || i->type.kind == CIR_PTR || i->type.kind == CIR_FLOAT) &&
+            navail < 16) {
+          CirId cb = canon_base[i->a] ? canon_base[i->a] : i->a;
+          /* Only forward when base is a param/SSA pointer or read-only param home. */
+          if (!is_local[cb] || loc_ro[cb] == 2) {
+            avail[navail++] = (DomLoad){i->id, cb, canon_off[i->a], i->type};
+          }
+        }
+      }
+      if (blocked) break;
+      unsigned next_anc = pred[anc];
+      if (!next_anc || next_anc == UINT_MAX || next_anc == anc || next_anc == b + 1u) break;
+      anc = next_anc;
+    }
+    if (!navail) continue;
+    CirBlock *bb = &f->blocks[b];
+    for (size_t k = 0; k < bb->len; k++) {
+      const CirInst *i = &bb->inst[k];
+      if (cir_spec_inst_mem_barrier(i)) break;
+      if (i->op == CIR_LOAD && i->id && i->id < n && i->a && i->a < n &&
+          !is_local[i->a] && !(i->type.flags & (CIR_VOLATILE | CIR_ATOMIC | CIR_SEG_MASK))) {
+        CirId cb = canon_base[i->a] ? canon_base[i->a] : i->a;
+        int64_t co = canon_off[i->a];
+        if (!is_local[cb] || loc_ro[cb] == 2) {
+          for (unsigned j = 0; j < navail; j++) {
+            if (avail[j].base == cb && avail[j].off == co &&
+                cir_type_identical(avail[j].ty, i->type)) {
+              CirId root = avail[j].id;
+              while (root < n && remap[root]) root = remap[root];
+              if (root != i->id) {
+                remap[i->id] = root;
+                any_fwd = true;
+              }
+              break;
+            }
+          }
+        }
       }
     }
   }
 
-  free(is_c); free(val); free(ty);
-  return changed;
+  if (any_fwd) {
+    /* Resolve transitive remap chains, rewrite all operand refs, drop dead loads. */
+    for (size_t id = 1; id < n; id++) {
+      CirId r = remap[id];
+      while (r && r < n && remap[r]) r = remap[r];
+      remap[id] = r;
+    }
+    for (size_t b = 0; b < nb; b++) {
+      CirBlock *bb = &f->blocks[b];
+      size_t w = 0;
+      for (size_t k = 0; k < bb->len; k++) {
+        CirInst inst = bb->inst[k];
+        if (inst.op == CIR_LOAD && inst.id && inst.id < n && remap[inst.id])
+          continue;
+        if (inst.a && inst.a < n && remap[inst.a]) inst.a = remap[inst.a];
+        if (inst.b && inst.b < n && remap[inst.b]) inst.b = remap[inst.b];
+        if (inst.op == CIR_SELECT && inst.yes && inst.yes < n && remap[inst.yes])
+          inst.yes = remap[inst.yes];
+        if ((inst.op == CIR_CALL || inst.op == CIR_VECTOR_BLENDV) &&
+            inst.call && inst.call->nargs) {
+          for (unsigned a = 0; a < inst.call->nargs; a++) {
+            CirId arg = inst.call->args[a];
+            if (arg && arg < n && remap[arg]) inst.call->args[a] = remap[arg];
+          }
+        }
+        CirAsm *ca = cir_assembly(&inst);
+        if (ca) for (size_t a = 0; a < ca->nops; a++) {
+          if (ca->ops[a].address && ca->ops[a].address < n && remap[ca->ops[a].address])
+            ca->ops[a].address = remap[ca->ops[a].address];
+          if (ca->ops[a].value && ca->ops[a].value < n && remap[ca->ops[a].value])
+            ca->ops[a].value = remap[ca->ops[a].value];
+        }
+        bb->inst[w++] = inst;
+      }
+      bb->len = w;
+    }
+  }
+
+  free(pred); free(is_c); free(cval); free(loc_ro);
+  free(canon_base); free(canon_off); free(remap); free(is_local);
+  return any_fwd;
 }
 
 /* Sub-pass A: Fold non-volatile/non-atomic scalar integer CIR_LOADs from
@@ -556,6 +1012,229 @@ static bool cir_spec_call_matches_fn(const CirInst *i, const CirFn *callee) {
   return true;
 }
 
+/* Check if a target block (following at most 2 trivial CIR_JUMP forwarders)
+ * unconditionally returns a compile-time integer constant or is unreachable.
+ * Returns: 1 = const return (*val_out normalized to ret_ty), 2 = unreachable, 0 = other. */
+static int cir_spec_const_ret_block(const CirFn *f, CirId blk_id, CirType ret_ty,
+                                    uint64_t *val_out) {
+  for (unsigned hop = 0; hop < 256; hop++) {
+    if (!blk_id || blk_id > f->len) return 0;
+    const CirBlock *bb = &f->blocks[blk_id - 1u];
+    if (!bb->len) return 0;
+    const CirInst *t = &bb->inst[bb->len - 1u];
+    if (bb->len == 1 && t->op == CIR_JUMP) { blk_id = t->yes; continue; }
+    if (bb->len == 1 && (t->op == CIR_UNREACHABLE || t->op == CIR_SOURCE_UNREACHABLE))
+      return 2;
+    if (t->op != CIR_RETURN || !t->a || bb->len > 8) return 0;
+    CirId ids[8];
+    uint64_t vals[8];
+    unsigned n = 0;
+    for (size_t k = 0; k + 1u < bb->len; k++) {
+      const CirInst *i = &bb->inst[k];
+      if (!i->id || !cir_spec_int_type(i->type)) return 0;
+      uint64_t v = 0;
+      if (i->op == CIR_CONST) {
+        v = cir_spec_norm(i->imm, i->type);
+      } else if (i->op == CIR_CAST || i->op == CIR_NEG || i->op == CIR_BNOT) {
+        bool found = false;
+        for (unsigned j = 0; j < n; j++)
+          if (ids[j] == i->a) { v = vals[j]; found = true; break; }
+        if (!found) return 0;
+        if (i->op == CIR_NEG) v = 0ULL - v;
+        else if (i->op == CIR_BNOT) v = ~v;
+        v = cir_spec_norm(v, i->type);
+      } else {
+        return 0;
+      }
+      ids[n] = i->id;
+      vals[n++] = v;
+    }
+    for (unsigned j = 0; j < n; j++) {
+      if (ids[j] == t->a) {
+        *val_out = cir_spec_norm(vals[j], ret_ty);
+        return 1;
+      }
+    }
+    return 0;
+  }
+  return 0;
+}
+
+/* Lower dense pure constant-return CIR_SWITCH statements (e.g. air_arity,
+ * opcode-property tables) into compact static readonly LUT lookups so they
+ * execute branchlessly and become small enough for the CIR inliner. */
+static bool cir_spec_switch_to_lut(CirModule *m, bool *touched) {
+  if (!m || !m->len) return false;
+  bool any = false;
+  unsigned serial = 0;
+  for (size_t fi = 0; fi < m->len; fi++) {
+    CirFn *f = m->fns[fi];
+    if (!f || !f->len || f->noipa || f->len > 512 || !f->next_id ||
+        f->next_id > 32768 || !cir_spec_int_type(f->result))
+      continue;
+    bool has_indirect = false;
+    for (size_t b = 0; b < f->len && !has_indirect; b++) {
+      const CirBlock *bb = &f->blocks[b];
+      for (size_t k = 0; k < bb->len; k++) {
+        CirOp op = bb->inst[k].op;
+        if (op == CIR_LABEL_MARK || op == CIR_LABEL_ADDR ||
+            op == CIR_INDIRECT_JUMP || cir_returns_twice(&bb->inst[k])) {
+          has_indirect = true;
+          break;
+        }
+      }
+    }
+    if (has_indirect) continue;
+
+    bool fn_changed = false;
+    for (size_t b = 0; b < f->len; b++) {
+      CirBlock *bb = &f->blocks[b];
+      if (!bb->len) continue;
+      CirInst term = bb->inst[bb->len - 1u];
+      if (term.op != CIR_SWITCH || !term.dispatch || !term.a) continue;
+      const CirSwitch *sw = term.dispatch;
+      if (sw->count < 8 || sw->count > 256) continue;
+      uint64_t min_ord = cir_switch_order(sw->cases[0].key);
+      uint64_t max_ord = cir_switch_order(sw->cases[sw->count - 1u].key) +
+                         sw->cases[sw->count - 1u].span;
+      if (max_ord < min_ord || max_ord - min_ord > 255u) continue;
+      size_t nentries = (size_t)(max_ord - min_ord) + 1u;
+
+      uint64_t fb_val = 0;
+      int fb_kind = cir_spec_const_ret_block(f, sw->fallback, f->result, &fb_val);
+      if (!fb_kind) continue;
+
+      uint64_t table_vals[256];
+      for (size_t e = 0; e < nentries; e++) table_vals[e] = fb_val;
+      bool all_const = true;
+      for (size_t c = 0; c < sw->count; c++) {
+        uint64_t cv = 0;
+        if (cir_spec_const_ret_block(f, sw->cases[c].target, f->result, &cv) != 1) {
+          all_const = false;
+          break;
+        }
+        uint64_t lo = cir_switch_order(sw->cases[c].key) - min_ord;
+        uint64_t sp = sw->cases[c].span;
+        if (lo >= nentries || sp >= nentries - lo) { all_const = false; break; }
+        for (uint64_t d = 0; d <= sp; d++) table_vals[lo + d] = cv;
+      }
+      if (!all_const) continue;
+
+      /* Find the key's defining type so we sign/zero-extend identically to CIR_SWITCH. */
+      CirType key_ty = {0};
+      for (size_t bk = 0; bk < f->len && !key_ty.kind; bk++) {
+        const CirBlock *kb = &f->blocks[bk];
+        for (size_t kk = 0; kk < kb->len; kk++) {
+          if (kb->inst[kk].id == term.a) { key_ty = kb->inst[kk].type; break; }
+        }
+      }
+      if (!cir_spec_int_type(key_ty)) continue;
+
+      /* Pick narrowest lossless integer element type for the readonly LUT. */
+      bool fits_i8 = true, fits_u8 = true, fits_i16 = true, fits_u16 = true,
+           fits_i32 = true, fits_u32 = true;
+      bool res_uns = (f->result.flags & CIR_UNSIGNED) != 0;
+      for (size_t e = 0; e < nentries; e++) {
+        uint64_t v = table_vals[e];
+        int64_t sv = (int64_t)v;
+        if (res_uns) {
+          if (v > UINT8_MAX) fits_u8 = false;
+          if (v > UINT16_MAX) fits_u16 = false;
+          if (v > UINT32_MAX) fits_u32 = false;
+          fits_i8 = fits_i16 = fits_i32 = false;
+        } else {
+          if (sv < INT8_MIN || sv > INT8_MAX) fits_i8 = false;
+          if (sv < INT16_MIN || sv > INT16_MAX) fits_i16 = false;
+          if (sv < INT32_MIN || sv > INT32_MAX) fits_i32 = false;
+          if (sv < 0 || sv > UINT8_MAX) fits_u8 = false;
+          if (sv < 0 || sv > UINT16_MAX) fits_u16 = false;
+          if (sv < 0 || sv > UINT32_MAX) fits_u32 = false;
+        }
+      }
+      CirType elem_ty;
+      if (fits_u8) elem_ty = (CirType){.kind=CIR_INT,.bits=8,.size=1,.align=1,.flags=CIR_UNSIGNED};
+      else if (fits_i8) elem_ty = (CirType){.kind=CIR_INT,.bits=8,.size=1,.align=1};
+      else if (fits_u16) elem_ty = (CirType){.kind=CIR_INT,.bits=16,.size=2,.align=2,.flags=CIR_UNSIGNED};
+      else if (fits_i16) elem_ty = (CirType){.kind=CIR_INT,.bits=16,.size=2,.align=2};
+      else if (fits_u32) elem_ty = (CirType){.kind=CIR_INT,.bits=32,.size=4,.align=4,.flags=CIR_UNSIGNED};
+      else if (fits_i32) elem_ty = (CirType){.kind=CIR_INT,.bits=32,.size=4,.align=4};
+      else continue;
+
+      size_t elem_sz = elem_ty.size;
+      size_t nbytes = nentries * elem_sz;
+      unsigned char *raw = fe_alloc(nbytes);
+      for (size_t e = 0; e < nentries; e++) {
+        uint64_t v = table_vals[e];
+        for (size_t j = 0; j < elem_sz; j++)
+          raw[e * elem_sz + j] = (unsigned char)((v >> (j * 8u)) & 0xffu);
+      }
+      char namebuf[64];
+      snprintf(namebuf, sizeof namebuf, ".c23.cir_lut.%zu.%u", fi, serial++);
+      char *lut_name = fe_copy(namebuf, strlen(namebuf));
+      cir_add_data(m, (CirData){
+          .name = lut_name, .size = nbytes, .align = elem_ty.align,
+          .bytes = raw, .internal = true, .readonly = true,
+      });
+
+      CirType u64_ty = {.kind=CIR_INT,.bits=64,.size=8,.align=8,.flags=CIR_UNSIGNED};
+      CirType i64_ty = {.kind=CIR_INT,.bits=64,.size=8,.align=8};
+      CirType i32_ty = {.kind=CIR_INT,.bits=32,.size=4,.align=4};
+      CirType u1_ty  = {.kind=CIR_INT,.bits=1,.size=1,.align=1,.flags=CIR_UNSIGNED|CIR_BOOL};
+      CirType ptr_ty = {.kind=CIR_PTR,.bits=64,.size=8,.align=8};
+      SrcLoc loc = term.loc;
+      CirId fb_blk = sw->fallback;
+      uint64_t min_key = sw->cases[0].key;
+      uint64_t span = max_ord - min_ord;
+
+      /* Allocate lookup block before mutating block b (cir_block may realloc f->blocks). */
+      CirId cur_blk = (CirId)(b + 1u);
+      CirId lut_blk = cir_block(f);
+      f->blocks[b].len--; /* remove CIR_SWITCH terminator */
+
+      CirId k64 = term.a;
+      if (key_ty.bits < 64 || !(key_ty.flags & CIR_UNSIGNED)) {
+        if (!(key_ty.flags & CIR_UNSIGNED) && key_ty.bits < 64)
+          k64 = cir_push(f, cur_blk, (CirInst){.op=CIR_CAST,.type=i64_ty,.loc=loc,.a=k64});
+        k64 = cir_push(f, cur_blk, (CirInst){.op=CIR_CAST,.type=u64_ty,.loc=loc,.a=k64});
+      }
+      CirId off = k64;
+      if (min_key != 0) {
+        CirId mk = cir_push(f, cur_blk, (CirInst){.op=CIR_CONST,.type=u64_ty,.loc=loc,.imm=min_key});
+        off = cir_push(f, cur_blk, (CirInst){.op=CIR_SUB,.type=u64_ty,.loc=loc,.a=k64,.b=mk});
+      }
+      if (fb_kind == 2) {
+        cir_push(f, cur_blk, (CirInst){.op=CIR_JUMP,.loc=loc,.yes=lut_blk});
+      } else {
+        CirId sp_c = cir_push(f, cur_blk, (CirInst){.op=CIR_CONST,.type=u64_ty,.loc=loc,.imm=span});
+        CirId cmp = cir_push(f, cur_blk, (CirInst){.op=CIR_LE,.type=i32_ty,.loc=loc,.a=off,.b=sp_c});
+        CirId cond = cir_push(f, cur_blk, (CirInst){.op=CIR_CAST,.type=u1_ty,.loc=loc,.a=cmp});
+        cir_push(f, cur_blk, (CirInst){.op=CIR_BRANCH,.loc=loc,.a=cond,.yes=lut_blk,.no=fb_blk});
+      }
+
+      CirId sym = cir_push(f, lut_blk, (CirInst){.op=CIR_SYMBOL,.type=ptr_ty,.loc=loc,.sym=lut_name});
+      CirId boff = cir_push(f, lut_blk, (CirInst){.op=CIR_CAST,.type=i64_ty,.loc=loc,.a=off});
+      if (elem_sz > 1) {
+        CirId esz = cir_push(f, lut_blk, (CirInst){.op=CIR_CONST,.type=i64_ty,.loc=loc,.imm=elem_sz});
+        boff = cir_push(f, lut_blk, (CirInst){.op=CIR_MUL,.type=i64_ty,.loc=loc,.a=boff,.b=esz});
+      }
+      CirId ptr = cir_push(f, lut_blk, (CirInst){.op=CIR_PTRADD,.type=ptr_ty,.loc=loc,.a=sym,.b=boff});
+      CirId ld = cir_push(f, lut_blk, (CirInst){.op=CIR_LOAD,.type=elem_ty,.loc=loc,.a=ptr});
+      CirId rv = ld;
+      if (!cir_spec_same_int_type(elem_ty, f->result))
+        rv = cir_push(f, lut_blk, (CirInst){.op=CIR_CAST,.type=f->result,.loc=loc,.a=ld});
+      cir_push(f, lut_blk, (CirInst){.op=CIR_RETURN,.loc=loc,.a=rv});
+      fn_changed = true;
+      break;
+    }
+    if (fn_changed) {
+      cir_spec_prune_cfg(f);
+      any = true;
+      if (touched && fi < m->len) touched[fi] = true;
+    }
+  }
+  return any;
+}
+
 #ifndef AIR_EXPERIMENTAL_C_OUTPUT_INLINE
 #define AIR_EXPERIMENTAL_C_OUTPUT_INLINE 1
 #endif
@@ -572,6 +1251,23 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
 
   /* Sub-pass A: readonly internal scalar CirData folding. */
   any |= cir_spec_fold_readonly_data(m, touched, &nfolded_data);
+
+  /* Lower dense constant-return switches (e.g. air_arity) to readonly LUTs
+   * before inlining so they execute branchlessly and inline cleanly. */
+  any |= cir_spec_switch_to_lut(m, touched);
+
+  /* Fold constant branches/switches in small internal functions (e.g. endianness
+   * or sizeof guards) and prune dead blocks before the inliner screens them. */
+  for (size_t fi = 0; fi < m->len; fi++) {
+    CirFn *f = m->fns[fi];
+    if (!f || !f->internal || f->noipa || f->len < 2 || f->len > 32 ||
+        !f->next_id || f->next_id > 512)
+      continue;
+    if (cir_spec_fold_fn(f)) {
+      any = true;
+      if (touched && fi < m->len) touched[fi] = true;
+    }
+  }
 
   size_t orig_len = m->len;
   if (orig_len < 2) goto trace;

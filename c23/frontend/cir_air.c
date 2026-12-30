@@ -129,7 +129,7 @@ typedef struct PlacementMark {
 } PlacementMark;
 struct RawPhase;
 typedef struct {CirId value;uint8_t shift;} DispatchWord;
-typedef struct {unsigned value;CirId root,slot,stamp;uint8_t width;} RegwordLocal;
+typedef struct {unsigned value;CirId root,slot,stamp;uint8_t width,byte_off,init_zero;} RegwordLocal;
 typedef struct FrameAsmRef {struct FrameAsmRef *next;unsigned raw_index;const char *symbol;int64_t offset;} FrameAsmRef;
 typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
@@ -1098,8 +1098,29 @@ static unsigned lower(Fn *s,const CirInst *i) {
       if(a->width)regword_write(s,a,v);else put(s,AIR_STORE,AIR_U64,get(s,i->a),v,(int)i->type.size,0);
       return 0;
     }
-    if(i->op==CIR_STORE&&a->width){regword_write(s,a,get(s,i->b));return 0;}
-    if(i->op==CIR_LOAD&&a->width)return normalize(s,regword_read(s,a),i->type);
+    if(i->op==CIR_STORE&&a->width){
+      uint8_t off=s->regword_local[i->a].byte_off;
+      unsigned sz=(unsigned)i->type.size;
+      unsigned val=get(s,i->b);
+      if(!off&&sz==a->width){
+        if(sz<8)val=put(s,AIR_ZEXT,AIR_U64,val,0,(int)sz,0);
+        regword_write(s,a,val);
+      }else{
+        unsigned cur=regword_read(s,a);
+        uint64_t fmask=sz>=8?UINT64_MAX:((UINT64_C(1)<<(sz*8u))-1u);
+        unsigned vbits=sz<8?put(s,AIR_AND,AIR_U64,val,rawimm(s,fmask),0,0):val;
+        if(off)vbits=put(s,AIR_SHL,AIR_U64,vbits,rawimm(s,(uint64_t)off*8u),0,0);
+        unsigned keep=put(s,AIR_AND,AIR_U64,cur,rawimm(s,~(fmask<<((uint64_t)off*8u))),0,0);
+        regword_write(s,a,put(s,AIR_OR,AIR_U64,keep,vbits,0,0));
+      }
+      return 0;
+    }
+    if(i->op==CIR_LOAD&&a->width){
+      uint8_t off=s->regword_local[i->a].byte_off;
+      unsigned v=regword_read(s,a);
+      if(off)v=put(s,AIR_SHR,AIR_U64,v,rawimm(s,(uint64_t)off*8u),0,0);
+      return normalize(s,v,i->type);
+    }
   }
   if(s->dispatch_raw_call){
     /* SSA carrier of a non-address-observable, one-INTEGER-eightbyte
@@ -2074,7 +2095,9 @@ static void prepare(Fn *s) {
   s->scalar_record_result=s->direct_scalar_homes&&s->scalar_abi_carriers&&dispatch_integer_aggregate(c->result);
   if(s->scalar_abi_carriers&&(s->direct_scalar_homes||s->dispatch_cfg)){
     plan_dispatch_raw_returns(s);plan_regword_locals(s);
-  }else if(s->pn_private_entry_homes&&s->scoped_mem2reg){
+  }else if((s->pn_private_entry_homes||
+            (s->promote_entry_locals&&s->target==CIR_TARGET_X86_64&&!c->ms_abi))&&
+           s->scoped_mem2reg){
     /* Preserve the handler ABI. Only private local copies may disappear. */
     plan_regword_locals(s);
   }
@@ -2495,6 +2518,11 @@ static void translate(Fn *s) {
         s->alloca_floor=f->nvars++;
         f->vars[s->alloca_floor]=(AirVar){AIR_U64,1};
         put(s,AIR_VSET,AIR_U64,rawimm(s,UINT64_MAX),0,0,s->alloca_floor);
+      }
+      if(s->regword_local){
+        for(CirId id=1;id<c->next_id;id++)
+          if(s->regword_local[id].init_zero)
+            regword_write(s,&s->regword_local[id],rawimm(s,0));
       }
     }
 #if AIR_EXPERIMENTAL_SHARED_CIR_COLUMNS
@@ -5199,8 +5227,91 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
     }
     const AirFeatures *sroa=options->features_valid&&options->target==CIR_TARGET_X86_64&&!m->lto
       ? &options->features : NULL;
-    changed|=cir_inline_module(m,touched,options->large_dispatch_leaves,
-      options->schedule!=CIR_SCHEDULE_FAST&&air_features_test(sroa,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES));
+    if(m->inline_small)
+      changed|=cir_inline_module(m,touched,options->large_dispatch_leaves,
+        options->schedule!=CIR_SCHEDULE_FAST&&air_features_test(sroa,AIR_OPT_FEATURE_C_DIRECT_SCALAR_HOMES));
+    /* Inlining helper calls like f(&p) can eliminate the only address-taken use
+     * of a caller local, leaving pure full-width direct loads/stores. Clear
+     * stale AST CIR_LOCAL_ADDR_TAKEN flags so mem2reg and store forwarding see it. */
+    for(size_t fi=0;fi<m->len;fi++){
+      CirFn *fn=m->fns[fi];
+      if(!fn||!fn->len||!fn->next_id||fn->next_id>65536)continue;
+      bool any_taken=false,has_frame_addr=false;
+      for(size_t b=0;b<fn->len;b++){
+        const CirBlock *bb=&fn->blocks[b];
+        for(size_t k=0;k<bb->len;k++){
+          const CirInst *i=&bb->inst[k];
+          if(i->op==CIR_FRAME_ADDRESS){has_frame_addr=true;break;}
+          if(i->op==CIR_LOCAL&&(i->subop&CIR_LOCAL_ADDR_TAKEN)&&
+             (i->imm==1||i->imm==2||i->imm==4||i->imm==8))
+            any_taken=true;
+        }
+        if(has_frame_addr)break;
+      }
+      if(!any_taken||has_frame_addr)continue;
+      size_t n=(size_t)fn->next_id+1u;
+      uint8_t *lsize=calloc(n,1);
+      if(!lsize)continue;
+      for(size_t b=0;b<fn->len;b++){
+        const CirBlock *bb=&fn->blocks[b];
+        for(size_t k=0;k<bb->len;k++){
+          const CirInst *i=&bb->inst[k];
+          if(i->op==CIR_LOCAL&&i->id&&i->id<n&&(i->subop&CIR_LOCAL_ADDR_TAKEN)&&
+             (i->imm==1||i->imm==2||i->imm==4||i->imm==8))
+            lsize[i->id]=(uint8_t)i->imm;
+        }
+      }
+      for(size_t b=0;b<fn->len;b++){
+        const CirBlock *bb=&fn->blocks[b];
+        for(size_t k=0;k<bb->len;k++){
+          const CirInst *i=&bb->inst[k];
+          if(i->a&&i->a<n&&lsize[i->a]){
+            if((i->op!=CIR_LOAD&&i->op!=CIR_STORE)||
+               (i->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK))||
+               i->type.size!=lsize[i->a])
+              lsize[i->a]=0;
+          }
+          if(i->b&&i->b<n)lsize[i->b]=0;
+          if(i->op==CIR_SELECT&&i->yes&&i->yes<n)lsize[i->yes]=0;
+          for(size_t a=0;a<cir_nargs(i);a++){
+            CirId arg=cir_arg(i,a);
+            if(arg&&arg<n)lsize[arg]=0;
+          }
+          const CirAsm *ca=cir_assembly(i);
+          if(ca)for(size_t a=0;a<ca->nops;a++){
+            if(ca->ops[a].address&&ca->ops[a].address<n)lsize[ca->ops[a].address]=0;
+            if(ca->ops[a].value&&ca->ops[a].value<n)lsize[ca->ops[a].value]=0;
+          }
+        }
+      }
+      for(size_t b=0;b<fn->len;b++){
+        CirBlock *bb=&fn->blocks[b];
+        for(size_t k=0;k<bb->len;k++){
+          CirInst *i=&bb->inst[k];
+          if(i->op==CIR_LOCAL&&i->id&&i->id<n&&lsize[i->id]){
+            i->subop=(uint8_t)((i->subop&~CIR_LOCAL_ADDR_TAKEN)|CIR_LOCAL_NO_ESCAPE);
+          }
+        }
+      }
+      free(lsize);
+    }
+    /* Fold single-writer constant locals, prune constant branches, and forward
+     * redundant heap/struct loads across unique-predecessor branch edges at -O3. */
+    if(options&&options->heavy){
+      bool want_dom_loads=!options->aggressive_aot;
+      for(size_t fi=0;fi<m->len;fi++){
+        CirFn *fn=m->fns[fi];
+        if(!fn||fn->noipa||fn->len<2||fn->len>1024||!fn->next_id||fn->next_id>65536)continue;
+        if(cir_spec_fold_fn(fn)){
+          changed=true;
+          if(touched&&fi<m->len)touched[fi]=true;
+        }
+        if(want_dom_loads&&cir_spec_forward_dom_loads(fn)){
+          changed=true;
+          if(touched&&fi<m->len)touched[fi]=true;
+        }
+      }
+    }
     changed|=cir_sroa_module(m,touched,
       air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_COPY_OUT),
       air_features_test(sroa,AIR_OPT_FEATURE_C_SROA_SNAPSHOT),
