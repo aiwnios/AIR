@@ -230,3 +230,30 @@ Independent phase timing in the simpler candidate attributed about 94 ms to
 initial placement, 73 ms to mutable liveness, and 7 ms to bank verification
 on this evaluator. Reducing the number of records alone cannot resolve all
 three costs.
+
+## Replay on the newer pass-state backend
+
+The clean replay on main `35adbf4c` built and even passed strict three-stage
+bootstrap, but it silently fell back on the actual evaluator. A frequency
+lookup after acquiring the physical computed-goto CFG requested another graph
+with zero indirect targets. Building that graph fails on JMPI and released
+the previously borrowed CSR. Before trusting the allocator gate, verify the
+native IR actually enters allocation: fallback can preserve output exactly.
+
+The cache correction derives frequencies and loop information from the physical
+graph already validated with its indirect targets. An incompatible compressed
+or stale indirect graph is declined without destroying the borrowed object;
+a true graph replacement invalidates dependent caches even when edge counts
+happen to match. The sanitizer-covered pass-state test and public-driver
+regression now cover this: the latter compiles a >4,096-block CFG twice, once
+with direct branches and once with four computed gotos dispatching to sixteen
+handlers. It checks every generated result against an independent C calculation
+and requires an actual successful residency trace. Prior to the cache fix the
+direct arm passed and the indirect arm failed the trace; both now pass.
+
+Pinned CPython `Python/ceval.c`, same flags: the first replay emitted 114,082
+evaluator bytes and 4,207 actual frame accesses; the corrected native compiler
+emits 85,925 bytes and 2,793 accesses, matching the prior optimized evaluator's
+exact code and 1,216 relocation records. This is separate from the optional
+frontend snapshot improvement. Latest full-runtime and strict-bootstrap results
+must come from the corrected replay, not the silently declining one.
