@@ -1012,6 +1012,25 @@ static bool cir_spec_call_matches_fn(const CirInst *i, const CirFn *callee) {
   return true;
 }
 
+static void cir_spec_rescan_caller(const CirModule *m, size_t fi,
+                                   const int *htab, size_t hcap,
+                                   const uint8_t *escaped, CirSpecCalls *calls) {
+  calls->len = 0;
+  const CirFn *caller = m->fns[fi];
+  if (!caller || !caller->next_id) return;
+  for (size_t b = 0; b < caller->len; b++) {
+    CirBlock *bb = &caller->blocks[b];
+    for (size_t k = 0; k < bb->len; k++) {
+      CirInst *i = &bb->inst[k];
+      if (i->op != CIR_CALL || !i->sym) continue;
+      int idx = cir_name_index_lookup(m, htab, hcap, i->sym);
+      if (idx < 0 || escaped[idx]) continue;
+      if (cir_spec_call_matches_fn(i, m->fns[idx]))
+        cir_spec_record(calls, i, b, idx);
+    }
+  }
+}
+
 /* Check if a target block (following at most 2 trivial CIR_JUMP forwarders)
  * unconditionally returns a compile-time integer constant or is unreachable.
  * Returns: 1 = const return (*val_out normalized to ret_ty), 2 = unreachable, 0 = other. */
@@ -1398,7 +1417,13 @@ static bool cir_specialize_module(CirModule *m, bool **touched_io) {
         }
         if (fn_ch) {
           cir_spec_fold_fn(f);
-          cir_spec_refresh(m, fi, &calls[fi]);
+          /* Folding may prune unreachable blocks or merge/reallocate block
+           * instruction arrays via cir_spec_prune_cfg(), invalidating cached
+           * CirInst* pointers and block indices in calls[fi]. */
+          if (calls[fi].len) {
+            cir_spec_rescan_caller(m, fi, htab, hcap, escaped, &calls[fi]);
+            cir_spec_refresh(m, fi, &calls[fi]);
+          }
           if (touched) touched[fi] = true;
           nprop_params += (unsigned)__builtin_popcount(pmask);
           round_changed = true;

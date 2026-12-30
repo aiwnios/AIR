@@ -269,6 +269,10 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private_specialize.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_private_specialize PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_private_specialize_prune_refresh COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private_specialize_prune_refresh.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_private_specialize_prune_refresh PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_x64_ipra COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_ipra.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
