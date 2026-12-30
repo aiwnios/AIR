@@ -31,10 +31,27 @@ with tempfile.TemporaryDirectory() as name:
         return 0;
       }
     '''.replace('N',str(n)))
-    r = sp.run([cc,'-O2','-c',src,'-o',obj], check=True, capture_output=True,
-               text=True, env={**os.environ,'AIR_RA_TRACE':'1'})
-    blocks = [int(x) for x in re.findall(r'ssa-residency applied blocks=(\d+)',r.stderr)]
-    if not any(b > 4096 for b in blocks):
-        raise AssertionError('large function did not complete unified allocation: '+r.stderr)
-    sp.run([host,'-O1',driver,obj,'-o',exe],check=True)
-    sp.run([exe],check=True)
+    # Direct branches and one computed-goto dispatch must complete allocation.
+    # A pass-state cache used to discard the indirect graph during its first
+    # frequency lookup; the fallback preserved outputs and hid the regression.
+    for indirect in (False, True):
+        data = src.read_text()
+        if indirect:
+            labels = ','.join(f'&&op{j}' for j in range(16))
+            branches = ''.join(f'if((a[1]&3u)=={j}) goto *table[(a[0]+{j}u)&15u];'
+                               for j in range(3))
+            handlers = ''.join(f'op{j}: x ^= {j}u; goto join;' for j in range(16))
+            dispatch = (f'static void *const table[]={{{labels}}}; {branches}'
+                        f'goto *table[(a[0]+3u)&15u]; {handlers} join: ')
+            src.write_text(data.replace('if(a[0]', dispatch + 'if(a[0]', 1))
+            driver.write_text(driver.read_text().replace('unsigned ref=seed;',
+                'unsigned ref=seed ^ ((a[0]+(a[1]&3u))&15u);'))
+        flags = ['-O3', '-g', '-fno-omit-frame-pointer'] if indirect else ['-O2']
+        r = sp.run([cc,*flags,'-c',src,'-o',obj], check=True, capture_output=True,
+                   text=True, env={**os.environ,'AIR_RA_TRACE':'1'})
+        blocks = [int(x) for x in re.findall(r'ssa-residency applied blocks=(\d+)',r.stderr)]
+        if not any(b > 4096 for b in blocks):
+            raise AssertionError(f'large function (indirect={indirect}) did not complete '
+                                 f'unified allocation: {r.stderr}')
+        sp.run([host,'-O1',driver,obj,'-o',exe],check=True)
+        sp.run([exe],check=True)
