@@ -219,6 +219,50 @@ struct S { int head; __extension__ int tail[0]; };
         self.assertNotEqual(after.returncode, 0)
         self.assertEqual(after.stderr.count("ISO C forbids zero-size arrays"), 1, after.stderr)
 
+    def test_member_array_preserves_aggregate_cv(self):
+        ok = r"""
+struct S { int a[2]; int m[2][2]; int *ptrs[2]; };
+const struct S s={0}; volatile struct S v={0}; struct S regular={0};
+_Static_assert(_Generic(s.a, const int*:1, default:0), "const array member");
+_Static_assert(_Generic(s.m, const int (*)[2]:1, default:0), "const multidimensional member");
+_Static_assert(_Generic(s.ptrs, int *const*:1, default:0), "pointer element qualification");
+_Static_assert(_Generic(v.a, volatile int*:1, default:0), "volatile array member");
+_Static_assert(_Generic(regular.a, int*:1, default:0), "unqualified array member");
+int f(void) { int i=0; regular.m[0][i]=3; return s.m[0][i]+v.a[i]; }
+"""
+        for dialect in ("-std=c17", "-std=c23"):
+            with self.subTest(dialect=dialect):
+                result = self.front(ok, dialect, "-pedantic-errors")
+                self.assertEqual(result.returncode, 0, result.stderr)
+        for expression in ("s.a[0]=3;", "s.m[0][1]=3;", "s.ptrs[0]=0;", "int *p=s.a;"):
+            with self.subTest(expression=expression):
+                result = self.front(ok + "void bad(void) { " + expression + " }",
+                                    "-std=c23", "-pedantic-errors")
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+
+    def test_aggregate_assignment_with_const_subobjects(self):
+        for kind, members in (
+            ("struct", "const int x;"),
+            ("union", "const int x; int y;"),
+            ("struct", "struct { const int x; } nested;"),
+            ("struct", "const int x[2][2];"),
+            ("struct", "struct { const int x; } nested[2];"),
+            ("struct", "const int *const ptr;"),
+            ("struct", "const int :0; int x;"),
+        ):
+            with self.subTest(kind=kind, members=members):
+                result = self.front(f"{kind} S {{ {members} }}; void f(void) {{ "
+                                    f"{kind} S a={{0}}, b={{0}}; a=b; }}")
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn("read-only", result.stderr)
+        ok = self.front(r"""
+struct S { const int *p; struct { int v; } nest[2]; };
+struct T { const int c; int m; };
+void f(void) { struct S a={0}, b={0}; a=b;
+               struct T t={1,2}; t.m=9; }
+""")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
     def test_array_declarator_static_and_qualifier_constraints(self):
         valid = self.front("""
 void f1(int a[static 3]);

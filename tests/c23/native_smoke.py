@@ -1070,6 +1070,14 @@ int main(void) <%
             "int f(void){constexpr auto a=(constexpr int){(constexpr int){5}};"
             "static_assert(a==5);return a;}")
         run(cc, "-std=c23", "-pedantic-errors", "-fsyntax-only", "constexpr-compound-chain.c")
+        int_float_round = str(Path(__file__).with_name("frontend") / "int_float_round.c")
+        for opt in ("-O0", "-O2"):
+            run(cc, "-std=c23", "-pedantic-errors", opt, int_float_round, "-o", "int-float-round")
+            run(str(root / "int-float-round"))
+        double_arithmetic_round = str(Path(__file__).with_name("frontend") / "double_arithmetic_round.c")
+        for opt in ("-O0", "-O2"):
+            run(cc, "-std=c23", "-pedantic-errors", opt, double_arithmetic_round, "-o", "double-arithmetic-round")
+            run(str(root / "double-arithmetic-round"))
         constexpr_bad_storage = str(Path(__file__).with_name("frontend") / "constexpr_storage_invalid.c")
         bad = sp.run([cc, "-std=c23", "-pedantic-errors", "-c", constexpr_bad_storage,
                       "-o", "invalid-constexpr-storage.o"],

@@ -137,7 +137,7 @@ static FieldPath *require_member(Parser *p,Type *t,Tok name){
 }
 static Type *member_qualified(Type *record,Type *field){
     if(!record->is_const&&!record->is_volatile)return field;
-    Type *q=fe_ast_alloc(sizeof(*q));*q=*field;q->is_const|=record->is_const;q->is_volatile|=record->is_volatile;return q;
+    return fe_member_cv_type(record,field);
 }
 static bool vector_lane(const Expr *e){return e->kind==X_INDEX&&e->a->type->kind==TY_VECTOR;}
 static bool lv(const Expr *e){return e->kind==X_INVALID_LITERAL || e->kind==X_VAR || e->kind==X_DEREF || (e->kind==X_INDEX&&(!vector_lane(e)||lv(e->a))) || e->kind==X_STRING || (e->kind==X_INIT_LIST&&!e->non_lvalue_initializer) || (e->kind==X_FIELD && lv(e->a));}
@@ -237,12 +237,26 @@ static bool nullvalue(Expr *e){
     if(e->kind==X_CAST && ptr(e->type) && e->type->base->kind==TY_VOID&&!e->type->base->address_space&&!qual(e->type->base))e=e->a;
     return fe_is_integer(e->type)&&p_is_ice(e)&&const_value(NULL,e)==0;
 }
+/* A record lvalue is not modifiable if any actual member or nested
+   array element is const-qualified. Pointer referents are not members. */
+static bool const_subobject(Type *t){
+    while(t->kind==TY_ARRAY){
+        if(t->is_const)return true;
+        t=t->base;
+    }
+    if(t->is_const)return true;
+    if(aggregate(t))
+        for(Field *f=t->fields;f;f=f->next)
+            if(const_subobject(f->type))return true;
+    return false;
+}
 static void modifiable(Expr *e){
     if(e->kind==X_VAR && e->var->kind==V_GLOBAL_RSP)
         fe_error(e->loc,"cannot assign to the reserved stack register from C");
     if(!lv(e)||e->type->incomplete||e->type->kind==TY_ARRAY||e->type->kind==TY_FN||e->type->kind==TY_VOID)
         fe_error(e->loc,"expected a modifiable lvalue");
-    if(e->type->is_const)fe_semantic_error(e->loc,"assignment of read-only location; expected a modifiable lvalue");
+    if(e->type->is_const||(aggregate(e->type)&&const_subobject(e->type)))
+        fe_semantic_error(e->loc,"assignment of read-only location; expected a modifiable lvalue");
 }
 /* C23 arrays have their element's cv-qualification, even through multiple
    dimensions. A pointer element is a boundary: int ** and const int ** do
@@ -3738,12 +3752,36 @@ long double p_const_real(Parser *p,Expr *e){
             if(u&UINT64_C(0x7fffffffffffffff))u|=UINT64_C(0x4000000000000000);
             memcpy(raw,&u,8);memcpy(raw+8,&e->real_exponent,2);memcpy(&x,raw,sizeof x);}
         break;
-    case X_CAST:x=p_const_real(p,e->a);break;
+    case X_CAST:
+        /* An integer (in particular a wide _BitInt or __int128) can lie
+           just beyond a midpoint in the destination format. Rounding it
+           through host long double first can collapse it onto that midpoint
+           and produce a different result from one direct conversion. */
+        if(fe_is_integer(e->a->type)&&(e->type->bits==32||e->type->bits==64)){
+            FoldWord u=const_value(p,e->a);
+            if(e->type->bits==32)return e->a->type->uns?(long double)(float)u:(long double)(float)(FoldSigned)u;
+            return e->a->type->uns?(long double)(double)u:(long double)(double)(FoldSigned)u;
+        }
+        x=p_const_real(p,e->a);break;
     case X_NEG:x=-p_const_real(p,e->a);break;
-    case X_ADD:x=p_const_real(p,e->a)+p_const_real(p,e->b);break;
-    case X_SUB:x=p_const_real(p,e->a)-p_const_real(p,e->b);break;
-    case X_MUL:x=p_const_real(p,e->a)*p_const_real(p,e->b);break;
-    case X_DIV:x=p_const_real(p,e->a)/p_const_real(p,e->b);break;
+    case X_ADD:case X_SUB:case X_MUL:case X_DIV:{
+        long double l=p_const_real(p,e->a),r=p_const_real(p,e->b);
+        /* Native targets evaluate binary32/64 arithmetic at its own
+           precision. A host long-double intermediate can round a result
+           onto a midpoint and then round it the other way a second time. */
+        if(e->type->bits==32){
+            float a=(float)l,b=(float)r;
+            return e->kind==X_ADD?(float)(a+b):e->kind==X_SUB?(float)(a-b):
+                   e->kind==X_MUL?(float)(a*b):(float)(a/b);
+        }
+        if(e->type->bits==64){
+            double a=(double)l,b=(double)r;
+            return e->kind==X_ADD?(double)(a+b):e->kind==X_SUB?(double)(a-b):
+                   e->kind==X_MUL?(double)(a*b):(double)(a/b);
+        }
+        x=e->kind==X_ADD?l+r:e->kind==X_SUB?l-r:e->kind==X_MUL?l*r:l/r;
+        break;
+    }
     case X_VAR:case X_FIELD:case X_INDEX:case X_INIT_LIST:{Expr *v=constant_object(e);
         if(!v)fe_nonconstant(e->loc,"initializer is not a floating constant");
         x=p_const_real(p,v);break;}

@@ -816,6 +816,13 @@ static Type *qualify_elements(Type *t,unsigned q){
   *next=qualify(t,q);
   return result;
 }
+/* A member of a cv-qualified aggregate has that qualification. Arrays
+   represent it on their elements, just as declarations do, so decay must
+   retain it through every dimension and stop at pointer elements. */
+Type *fe_member_cv_type(Type *record,Type *field){
+  unsigned q=(record->is_const?Q_CONST:0)|(record->is_volatile?Q_VOLATILE:0);
+  return qualify_elements(field,q);
+}
 /* Declaration-specifier qualification crosses array dimensions but stops
    at the pointer element. Do not mutate a typedef or qualify its referent. */
 Type *fe_restrict_type(Type *t,SrcLoc at,const char *alias){

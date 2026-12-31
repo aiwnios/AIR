@@ -1060,6 +1060,7 @@ bool p_is_type(Parser *p);
 const FieldSlot *p_indexed_member(FieldIndex *index,const char *name);
 Type *fe_adjust_parameter(Type *type);
 Type *fe_restrict_type(Type *type,SrcLoc at,const char *alias);
+Type *fe_member_cv_type(Type *record,Type *field);
 Type *fe_reapply_decl_attrs(Type *type,Type *placeholder);
 Type *fe_default_arg_type(Type *type);
 Type *p_typespec(Parser *p,unsigned *storage);
