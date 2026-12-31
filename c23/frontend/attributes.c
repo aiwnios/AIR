@@ -175,6 +175,27 @@ void fe_attr_ignored(Parser *p,Tok scope,Tok name) {
     else fe_warn(name.loc,"'%s' attribute ignored [-Wattributes]",name.text);
   }
 }
+/* Linkage attributes keep only the bytes of their string argument.
+   A single plain ASCII token needs neither a string expression nor its
+   array and element types. Use the usual parser for escapes, concatenation,
+   UTF-8, nested expressions and any malformed or nonliteral argument. */
+static const char *linkage_string(Parser *p,Tok first,const char *what) {
+  if(!p->expression_depth && p->pos+1<p->len && fe_eq(p->toks[p->pos+1],")")){
+    const char *start=first.text+1,*end=start;
+    while((unsigned char)*end>=32 && (unsigned char)*end<127 && *end!='\\' && *end!='"')
+      ++end;
+    if(end!=start && *end=='"' && !end[1]){
+      p->pos+=2;
+      return fe_spell_save(start,end-start);
+    }
+  }
+  Expr *e=p_assignment(p);p_expect(p,")");
+  if(e->kind!=X_STRING||e->len<2||strlen(e->str_bytes)+1!=e->len)
+    fe_error(first.loc,"%s requires a nonempty string without embedded NUL",what);
+  for(size_t n=0;n+1<e->len;n++)if((unsigned char)e->str_bytes[n]<32||(unsigned char)e->str_bytes[n]==127)
+    fe_error(first.loc,"control character in ELF %s name",what);
+  return e->str_bytes;
+}
 void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
   FeAttrs *a=attrs_at(attrs,name.loc);
   if(kind==ATTR_NORETURN){
@@ -230,22 +251,18 @@ void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
     const char *what=kind==ATTR_SECTION?"section":kind==ATTR_ALIAS?"alias":"visibility";
     p_expect(p,"(");Tok first=p_peek(p);
     if(first.kind!=T_STRING||first.text[0]!='"')fe_error(first.loc,"%s name requires an ordinary string literal",what);
-    Expr *e=p_assignment(p);p_expect(p,")");
-    if(e->kind!=X_STRING||e->len<2||strlen(e->str_bytes)+1!=e->len)
-      fe_error(first.loc,"%s requires a nonempty string without embedded NUL",what);
-    for(size_t n=0;n+1<e->len;n++)if((unsigned char)e->str_bytes[n]<32||(unsigned char)e->str_bytes[n]==127)
-      fe_error(first.loc,"control character in ELF %s name",what);
+    const char *value=linkage_string(p,first,what);
     if(kind==ATTR_VISIBILITY){
-      FeVisibility vis=!strcmp(e->str_bytes,"hidden")?FE_VIS_HIDDEN:
-        !strcmp(e->str_bytes,"internal")?FE_VIS_INTERNAL:!strcmp(e->str_bytes,"protected")?FE_VIS_PROTECTED:
-        !strcmp(e->str_bytes,"default")?FE_VIS_DEFAULT:FE_VIS_NONE;
-      if(vis==FE_VIS_NONE)fe_error(first.loc,"unknown ELF visibility '%s'",e->str_bytes);
+      FeVisibility vis=!strcmp(value,"hidden")?FE_VIS_HIDDEN:
+        !strcmp(value,"internal")?FE_VIS_INTERNAL:!strcmp(value,"protected")?FE_VIS_PROTECTED:
+        !strcmp(value,"default")?FE_VIS_DEFAULT:FE_VIS_NONE;
+      if(vis==FE_VIS_NONE)fe_error(first.loc,"unknown ELF visibility '%s'",value);
       if(a->visibility&&a->visibility!=vis)fe_error(first.loc,"conflicting ELF visibility attributes");
       a->visibility=vis;return;
     }
     const char **slot=kind==ATTR_SECTION?&a->section:&a->alias;
-    if(*slot&&strcmp(*slot,e->str_bytes))fe_error(first.loc,"conflicting %s attribute names",what);
-    *slot=e->str_bytes;return;
+    if(*slot&&strcmp(*slot,value))fe_error(first.loc,"conflicting %s attribute names",what);
+    *slot=value;return;
   }
   /* Preserve the original spelling for used/retain/weak diagnostics. */
   const char *flag=NULL;

@@ -1066,7 +1066,7 @@ Type *p_typespec(Parser *p,unsigned *storage);
 Type *p_typespec_literal(Parser *p,unsigned *storage);
 bool p_legacy_identifier(Parser *p,Tok token);
 Type *p_typespec_attrs(Parser *p,unsigned *storage,FeAttrs **attrs);
-Type *p_declarator_attrs(Parser *p,Type *base,const char **name,bool abstract,FeAttrs **attrs);
+Type *p_named_declarator(Parser *p,Type *base,const char **name,unsigned storage,FeAttrs **attrs);
 Type *p_parameter_declarator(Parser *p,Type *base,const char **name,bool abstract,FeAttrs **attrs);
 Type *p_declarator(Parser *p,Type *base,const char **name, bool abstract);
 Type *p_typename(Parser *p);

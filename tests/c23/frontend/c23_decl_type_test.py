@@ -76,6 +76,44 @@ int main(void) { return flag != 17 || count != 42 || pointer != 9 || p != nullpt
         out = self.front(src, "-std=c23", "-pedantic-errors", "-Wno-attributes")
         self.assertEqual(out.returncode, 0, out.stderr)
 
+    def test_typedef_attributes_per_declarator(self):
+        ok = self.front("""
+typedef int Plain, Low __attribute__((__aligned__(1))), Other;
+typedef Plain __attribute__((aligned(16))) High, AlsoHigh;
+typedef High Another, LowAgain __attribute__((aligned(2)));
+typedef int Wrapped __attribute__((____aligned____(32)));
+static_assert(alignof(Plain) == alignof(int) && alignof(Other) == alignof(int));
+static_assert(alignof(Low) == 1 && alignof(LowAgain) == 2);
+static_assert(alignof(High) == 16 && alignof(AlsoHigh) == 16);
+static_assert(alignof(const Another) == 16 && alignof(Wrapped) == alignof(int));
+struct __attribute__((__packed__)) S { char c; High h; };
+static_assert(__builtin_offsetof(struct S, h) == 1);
+int f(Plain *, const High *, void (*)(void));
+int f(int *p, const High *q, void (*fn)(void)) { fn(); return *p + *q; }
+""", "-std=gnu23", "-Wno-attributes")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+    def test_linkage_string_arguments(self):
+        ok = self.front(r"""
+int value __attribute__((__visibility__("hidden"), section(".items")));
+extern int value [[gnu::visibility("hid" "den"), gnu::__section__(".it\145ms")]];
+extern int alias __attribute__((alias("val" "ue")));
+static_assert(__builtin_has_attribute(value, visibility("hidden")));
+static_assert(__builtin_has_attribute(value, section(".items")));
+""")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        for arg, diagnostic in (
+            ('""', "nonempty string"),
+            (r'"hi\0dden"', "embedded NUL"),
+            (r'"hidden\t"', "control character"),
+            ('"hiddenx"', "unknown ELF visibility"),
+            ('"hid" "denx"', "unknown ELF visibility"),
+        ):
+            with self.subTest(arg=arg):
+                bad = self.front(f'int x __attribute__((visibility({arg})));')
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn(diagnostic, bad.stderr)
+
     def test_auto_with_alignment_specifiers_and_underalign(self):
         ok = self.front("""
 alignas(16) auto g1 = 1;

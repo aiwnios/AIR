@@ -893,7 +893,11 @@ typedef struct {
 } SelectionDeclaration;
 static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selection) {
   unsigned char x64_isa=file?p_peek(p).x64_isa:0;
-  Tok begin=p_peek(p); Stmt *out=statement(S_BLOCK,begin.loc); Stmt **tail=&out->body;
+  Tok begin=p_peek(p);
+  /* File declarations attach directly to the globals list. Only a parse
+     observer consumes their otherwise empty statement groups. */
+  Stmt *out=!file || (p->options && p->options->parse_observe) ? statement(S_BLOCK,begin.loc) : NULL;
+  Stmt **tail=out?&out->body:NULL;
   if (is_assert(p)) { p_static_assertion(p); return out; }
   /* C90 permits a function definition without declaration-specifiers. Only
      synthesize the return type here, never in the general type-name parser:
@@ -944,7 +948,7 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
   do {
     const char *name=NULL; Tok decl=p_peek(p);SrcLoc loc=decl.loc;
     FeAttrs *attrs=NULL;fe_attr_merge(&attrs,leading);
-    Type *t=p_declarator_attrs(p,base,&name,false,&attrs);
+    Type *t=p_named_declarator(p,base,&name,sc,&attrs);
     if (!name) fe_error(loc,"missing declarator name");
     if(t->address_space&&!(sc&SC_TYPEDEF))
       fe_error(loc,"x86 named address space object declarations are unsupported; use a pointer to qualified storage");

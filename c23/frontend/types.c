@@ -170,10 +170,22 @@ static bool attr_start(Parser *p) {
   if (s[0]=='_') return gnu_attribute(p);
   return (s[0]=='[' || s[0]=='<') && fe_has_brackets(p);
 }
-static bool attr_name(Tok t,const char *s) {
-  size_t n=strlen(t.text),z=strlen(s);
-  return eq(t,s)||(n==z+4&&!strncmp(t.text,"__",2)&&!strncmp(t.text+2,s,z)&&!strcmp(t.text+2+z,"__"));
+/* GNU accepts both name and __name__. Normalize the comparison span
+   once per attribute, keeping the original token for diagnostics. */
+typedef struct { const char *text; size_t len; } AttrName;
+static AttrName attribute_name(Tok t) {
+  const char *s=t.text;
+  size_t n=strlen(s);
+  if(n>=4 && s[0]=='_' && s[1]=='_' && s[n-2]=='_' && s[n-1]=='_'){
+    s+=2;n-=4;
+  }
+  return (AttrName){s,n};
 }
+static inline bool attr_matches(AttrName name,const char *s,size_t len) {
+  return name.len==len && !memcmp(name.text,s,len);
+}
+#define attr_is(name,word) attr_matches((name),"" word,sizeof(word)-1)
+#define attr_name(t,word) attr_is(attribute_name(t),word)
 static void expect_alignment(Attrs *a,Tok at,uint64_t n) {
   if(n>UINT_MAX || (n && (n & (n-1))))fe_error(at.loc,"alignment must be zero or a power of two");
   if(n>a->alignment)a->alignment=(unsigned)n;
@@ -201,58 +213,59 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
         scope=w;vendor=attr_name(w,"gnu");foreign=!vendor;w=p_next(p);
         if(w.kind!=T_IDENT)fe_error(w.loc,"expected attribute identifier after '::'");
       }
-      if((vendor||(scope.text&&attr_name(scope,"clang")))&&attr_name(w,"musttail"))
+      AttrName name=attribute_name(w);
+      if((vendor||(scope.text&&attr_name(scope,"clang")))&&attr_is(name,"musttail"))
         fe_error(w.loc,"musttail must be a standalone attribute immediately before return");
       FeAttrKind standard=bracket&&!vendor&&!foreign?fe_standard_attr(w):ATTR_NONE;
       if(standard)fe_attr_parse(p,&a->diagnostics,standard,w);
-      else if(vendor && attr_name(w,"deprecated"))
+      else if(vendor && attr_is(name,"deprecated"))
         fe_attr_parse(p,bracket?&a->diagnostics:legacy,bracket?ATTR_DEPRECATED:ATTR_LEGACY_DEPRECATED,w);
-      else if(bracket&&!vendor&&!foreign&&attr_name(w,"fallthrough"))
+      else if(bracket&&!vendor&&!foreign&&attr_is(name,"fallthrough"))
         fe_attr_parse(p,&a->diagnostics,ATTR_FALLTHROUGH,w);
-      else if(bracket && vendor && attr_name(w,"const"))fe_attr_parse(p,&a->diagnostics,ATTR_GNU_CONST,w);
-      else if(vendor && attr_name(w,"unused"))fe_attr_parse(p,&a->diagnostics,ATTR_MAYBE_UNUSED,w);
-      else if(vendor && attr_name(w,"cleanup"))fe_attr_parse(p,&a->diagnostics,ATTR_CLEANUP,w);
-      else if(vendor && attr_name(w,"used"))fe_attr_parse(p,&a->diagnostics,ATTR_USED,w);
-      else if(vendor && attr_name(w,"retain"))fe_attr_parse(p,&a->diagnostics,ATTR_RETAIN,w);
-      else if(vendor && attr_name(w,"section"))fe_attr_parse(p,&a->diagnostics,ATTR_SECTION,w);
-      else if(vendor && attr_name(w,"weak"))fe_attr_parse(p,&a->diagnostics,ATTR_WEAK,w);
-      else if(vendor && attr_name(w,"alias")){
+      else if(bracket && vendor && attr_is(name,"const"))fe_attr_parse(p,&a->diagnostics,ATTR_GNU_CONST,w);
+      else if(vendor && attr_is(name,"unused"))fe_attr_parse(p,&a->diagnostics,ATTR_MAYBE_UNUSED,w);
+      else if(vendor && attr_is(name,"cleanup"))fe_attr_parse(p,&a->diagnostics,ATTR_CLEANUP,w);
+      else if(vendor && attr_is(name,"used"))fe_attr_parse(p,&a->diagnostics,ATTR_USED,w);
+      else if(vendor && attr_is(name,"retain"))fe_attr_parse(p,&a->diagnostics,ATTR_RETAIN,w);
+      else if(vendor && attr_is(name,"section"))fe_attr_parse(p,&a->diagnostics,ATTR_SECTION,w);
+      else if(vendor && attr_is(name,"weak"))fe_attr_parse(p,&a->diagnostics,ATTR_WEAK,w);
+      else if(vendor && attr_is(name,"alias")){
         if(alias_site==ALIAS_TYPE||(bracket&&alias_site==ALIAS_BRACKET_TYPE))fe_attr_type_alias(p,w);
         else fe_attr_parse(p,bracket?&a->diagnostics:legacy,ATTR_ALIAS,w);
       }
-      else if(vendor && attr_name(w,"visibility"))fe_attr_parse(p,&a->diagnostics,ATTR_VISIBILITY,w);
-      else if(vendor && attr_name(w,"uninitialized"))fe_attr_parse(p,&a->diagnostics,ATTR_UNINITIALIZED,w);
-      else if(vendor && attr_name(w,"returns_twice"))fe_attr_parse(p,&a->diagnostics,ATTR_RETURNS_TWICE,w);
-      else if(vendor && attr_name(w,"constructor"))fe_attr_parse(p,&a->diagnostics,ATTR_CONSTRUCTOR,w);
-      else if(vendor && attr_name(w,"destructor"))fe_attr_parse(p,&a->diagnostics,ATTR_DESTRUCTOR,w);
-      else if(vendor && attr_name(w,"gnu_inline"))fe_attr_parse(p,&a->diagnostics,ATTR_GNU_INLINE,w);
-      else if(vendor && attr_name(w,"hot"))fe_attr_parse(p,&a->diagnostics,ATTR_HOT,w);
-      else if(vendor && attr_name(w,"cold"))fe_attr_parse(p,&a->diagnostics,ATTR_COLD,w);
-      else if(vendor && attr_name(w,"noinline"))fe_attr_parse(p,&a->diagnostics,ATTR_NOINLINE,w);
-      else if(vendor && attr_name(w,"noipa"))fe_attr_parse(p,&a->diagnostics,ATTR_NOIPA,w);
-      else if(vendor && attr_name(w,"always_inline"))fe_attr_parse(p,&a->diagnostics,ATTR_ALWAYS_INLINE,w);
-      else if(vendor && attr_name(w,"target"))fe_attr_x64_target(p,&a->diagnostics,w);
-      else if(vendor && attr_name(w,"address_space"))
+      else if(vendor && attr_is(name,"visibility"))fe_attr_parse(p,&a->diagnostics,ATTR_VISIBILITY,w);
+      else if(vendor && attr_is(name,"uninitialized"))fe_attr_parse(p,&a->diagnostics,ATTR_UNINITIALIZED,w);
+      else if(vendor && attr_is(name,"returns_twice"))fe_attr_parse(p,&a->diagnostics,ATTR_RETURNS_TWICE,w);
+      else if(vendor && attr_is(name,"constructor"))fe_attr_parse(p,&a->diagnostics,ATTR_CONSTRUCTOR,w);
+      else if(vendor && attr_is(name,"destructor"))fe_attr_parse(p,&a->diagnostics,ATTR_DESTRUCTOR,w);
+      else if(vendor && attr_is(name,"gnu_inline"))fe_attr_parse(p,&a->diagnostics,ATTR_GNU_INLINE,w);
+      else if(vendor && attr_is(name,"hot"))fe_attr_parse(p,&a->diagnostics,ATTR_HOT,w);
+      else if(vendor && attr_is(name,"cold"))fe_attr_parse(p,&a->diagnostics,ATTR_COLD,w);
+      else if(vendor && attr_is(name,"noinline"))fe_attr_parse(p,&a->diagnostics,ATTR_NOINLINE,w);
+      else if(vendor && attr_is(name,"noipa"))fe_attr_parse(p,&a->diagnostics,ATTR_NOIPA,w);
+      else if(vendor && attr_is(name,"always_inline"))fe_attr_parse(p,&a->diagnostics,ATTR_ALWAYS_INLINE,w);
+      else if(vendor && attr_is(name,"target"))fe_attr_x64_target(p,&a->diagnostics,w);
+      else if(vendor && attr_is(name,"address_space"))
         fe_error(w.loc,"address_space attribute is unsupported; use __seg_fs or __seg_gs for x86 named address spaces");
-      else if(vendor && attr_name(w,"transparent_union"))a->transparent=w;
-      else if(vendor && (attr_name(w,"ms_abi")||attr_name(w,"sysv_abi")||attr_name(w,"preserve_none"))){
+      else if(vendor && attr_is(name,"transparent_union"))a->transparent=w;
+      else if(vendor && (attr_is(name,"ms_abi")||attr_is(name,"sysv_abi")||attr_is(name,"preserve_none"))){
         if(p_accept(p,"("))
           fe_error(w.loc,"'%s' calling convention attribute does not take arguments",w.text);
-        if(attr_name(w,"preserve_none")&&(!p->options||!p->options->native_musttail))
+        if(attr_is(name,"preserve_none")&&(!p->options||!p->options->native_musttail))
           fe_error(w.loc,"preserve_none requires the native x86-64 SysV scalar ABI");
-        if(a->call_abi.text&&(attr_name(a->call_abi,"ms_abi")!=attr_name(w,"ms_abi")||
-                             attr_name(a->call_abi,"preserve_none")!=attr_name(w,"preserve_none")))
+        if(a->call_abi.text&&(attr_name(a->call_abi,"ms_abi")!=attr_is(name,"ms_abi")||
+                             attr_name(a->call_abi,"preserve_none")!=attr_is(name,"preserve_none")))
           fe_error(w.loc,"conflicting ms_abi and sysv_abi attributes");
         a->call_abi=w;
       }
-      else if(vendor && attr_name(w,"packed"))a->packed=true;
-      else if(vendor && attr_name(w,"aligned")) {
+      else if(vendor && attr_is(name,"packed"))a->packed=true;
+      else if(vendor && attr_is(name,"aligned")) {
         uint64_t n=16;if(p_accept(p,"(")){n=constant(p);p_expect(p,")");}expect_alignment(a,w,n);
-      } else if(vendor && attr_name(w,"mode")) {
+      } else if(vendor && attr_is(name,"mode")) {
         p_expect(p,"(");a->mode=p_next(p);p_expect(p,")");
         if(attr_name(a->mode,"V4SF")&&(!p->options||p->options->no_sse||p->options->no_sse2))
           fe_error(w.loc,"mode V4SF requires native SSE vector support");
-      } else if(vendor && attr_name(w,"vector_size")) {
+      } else if(vendor && attr_is(name,"vector_size")) {
         p_expect(p,"(");uint64_t size=constant(p);p_expect(p,")");
         if((size!=8&&size!=16&&size!=32&&size!=64)||!p->options||
            (size>16&&fe_current_target!=FE_TARGET_X86_64)||p->options->no_sse||p->options->no_sse2)
@@ -265,14 +278,14 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
                        (features&(1u<<FE_XF_AVX))?32:16;
         a->vector_at=w;a->vector_bytes=(unsigned)size;
         a->vector_align=size<limit?(unsigned)size:limit;
-      } else if(!foreign&&(attr_name(w,"reproducible")||attr_name(w,"unsequenced"))) {
+      } else if(!foreign&&(attr_is(name,"reproducible")||attr_is(name,"unsequenced"))) {
         /* Retain the attached type property without making an optimizer
            assumption about bodies or calls. Placement is checked below. */
         Tok paren=p_peek(p);
-        bool unsequenced=attr_name(w,"unsequenced");
+        bool unsequenced=attr_is(name,"unsequenced");
         if(p_accept(p,"(")){
-          const char *name=unsequenced?"unsequenced":"reproducible";
-          fe_semantic_error(paren.loc,"'%s' attribute does not take any arguments",name);
+          const char *effect=unsequenced?"unsequenced":"reproducible";
+          fe_semantic_error(paren.loc,"'%s' attribute does not take any arguments",effect);
           Tok arg=p_peek(p);
           if(!eq(arg,")"))fe_semantic_error(arg.loc,"expected ')' before attribute argument '%s'",arg.text);
           p_skip_attr_args(p);
@@ -287,13 +300,13 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
           w.text=unsequenced?"unsequenced":"reproducible";w.has_spelling=false;
           *at=(FunctionEffectAttr){w,a->standard_effect_at};a->standard_effect_at=at;
         }
-      } else if(vendor && (attr_name(w,"scalar_storage_order")||attr_name(w,"weakref")))
+      } else if(vendor && (attr_is(name,"scalar_storage_order")||attr_is(name,"weakref")))
         fe_error(w.loc,"unsupported ABI-affecting attribute '%s'",w.text);
       else {
         /* Do not diagnose known standard spellings whose placement/codegen
            policy is not implemented here. GNU legacy annotations likewise
            retain their historic permissiveness. */
-        bool gnu_hint=vendor&&attr_name(w,"pure");
+        bool gnu_hint=vendor&&attr_is(name,"pure");
         if(bracket&&!gnu_hint)fe_attr_ignored(p,scope,w);
         if(p_accept(p,"("))p_skip_attr_args(p);
       }
@@ -358,24 +371,30 @@ typedef struct SpecAttr SpecAttr;
 struct SpecAttr { Type *anchor,*base; Attrs attrs; SpecAttr *next; };
 enum { ATTR_BUCKETS=256 };
 static SpecAttr *decl_attrs[ATTR_BUCKETS];
-static unsigned attr_bucket(Type *t){return (unsigned)(((uintptr_t)t>>4) % ATTR_BUCKETS);}
-static Attrs final_attrs(Type *t) {
-  for(SpecAttr *r=decl_attrs[attr_bucket(t)];r;r=r->next)if(r->anchor==t && !r->base)return r->attrs;
-  return (Attrs){0};
+static unsigned attr_bucket(const Type *t){return (unsigned)(((uintptr_t)t>>4) % ATTR_BUCKETS);}
+static const Attrs *final_attrs(const Type *t) {
+  static const Attrs empty;
+  for(SpecAttr *r=decl_attrs[attr_bucket(t)];r;r=r->next)
+    if(r->anchor==t && !r->base)return &r->attrs;
+  return &empty;
 }
 unsigned fe_aggregate_preferred_alignment(const Type *t) {
   unsigned preferred=t->kind==TY_ARRAY?fe_vector_preferred_alignment(t->base):
                      t->tag?t->tag->preferred_align:t->align;
   if(preferred<=t->align)return t->align;
-  Attrs a=final_attrs((Type *)t);
-  if(a.type_alias&&(a.alignment||a.packed))return t->align;
+  const Attrs *a=final_attrs(t);
+  if(a->type_alias&&(a->alignment||a->packed))return t->align;
   return preferred;
 }
-static Type *record_attrs(Type *t,Attrs a) {
-  if(!a.alignment && !a.packed && !a.standard_align.text && !a.mode.text && !a.transparent.text && !a.call_abi.text && !a.type_alias && !a.vector_at.text &&
-     !a.gnu_effects && !a.leading_effect_at)return t;
+static Type *record_attrs(Type *t,const Attrs *a) {
+  /* A typedef with no prefix attributes needs no temporary type or table
+     entry. Its storage class travels with each declarator, including any
+     suffix attributes that can change the alignment of the alias. */
+  if(!a->alignment && !a->packed && !a->standard_align.text && !a->mode.text &&
+     !a->transparent.text && !a->call_abi.text && !a->vector_at.text &&
+     !a->gnu_effects && !a->leading_effect_at)return t;
   Type *anchor=fe_ast_alloc(sizeof *anchor);*anchor=*t;
-  unsigned h=attr_bucket(anchor);SpecAttr *r=fe_ast_alloc(sizeof *r);*r=(SpecAttr){anchor,t,a,decl_attrs[h]};decl_attrs[h]=r;
+  unsigned h=attr_bucket(anchor);SpecAttr *r=fe_ast_alloc(sizeof *r);*r=(SpecAttr){anchor,t,*a,decl_attrs[h]};decl_attrs[h]=r;
   return anchor;
 }
 /* The native SysV path uses a scalar parameter home. Restrict transparent
@@ -520,23 +539,24 @@ static Type *apply_attrs(Type *t,const Attrs *a) {
 
 static Type *clone_final_type(Type *t) {
   Type *r=fe_ast_alloc(sizeof *r);*r=*t;
-  Attrs a=final_attrs(t);
-  if(a.alignment||a.packed||a.standard_align.text) {
+  const Attrs *a=final_attrs(t);
+  if(a->alignment||a->packed||a->standard_align.text) {
     unsigned h=attr_bucket(r);
-    SpecAttr *m=fe_ast_alloc(sizeof *m);*m=(SpecAttr){r,NULL,a,decl_attrs[h]};decl_attrs[h]=m;
+    SpecAttr *m=fe_ast_alloc(sizeof *m);*m=(SpecAttr){r,NULL,*a,decl_attrs[h]};decl_attrs[h]=m;
   }
   return r;
 }
 /* Restore the type's own alignment when typeof/typeof_unqual inspects an
    object or member whose declaration carries alignas/aligned/packed. */
-static Type *type_without_decl_align(Type *t, Attrs a) {
+static Type *type_without_decl_align(Type *t,const Attrs *a) {
   Type *r=fe_ast_alloc(sizeof *r);*r=*t;
-  r->align=a.unaltered_alignment;
+  r->align=a->unaltered_alignment;
   return r;
 }
 Type *fe_reapply_decl_attrs(Type *t, Type *placeholder) {
-  Attrs a=final_attrs(placeholder);
-  if(!a.alignment && !a.packed && !a.standard_align.text)return t;
+  const Attrs *attrs=final_attrs(placeholder);
+  if(!attrs->alignment && !attrs->packed && !attrs->standard_align.text)return t;
+  Attrs a=*attrs;
   a.type_alias=false;
   return apply_attrs(t,&a);
 }
@@ -1103,9 +1123,9 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
         }
         p_expect(p,")");
         /* typeof queries the type, not the spelling of its declaration. */
-        Attrs decl=final_attrs(special);
-        bool strip_decl_align=!from_type&&!decl.type_alias&&
-          (decl.alignment||decl.packed||decl.standard_align.text);
+        const Attrs *decl=final_attrs(special);
+        bool strip_decl_align=!from_type&&!decl->type_alias&&
+          (decl->alignment||decl->packed||decl->standard_align.text);
         if(unqual||value_unqual||vm_operand||special->explicit_int_sign||strip_decl_align) {
           if(unqual)special=unqual_array_elements(special);
           Type *u=strip_decl_align?type_without_decl_align(special,decl):clone_final_type(special);
@@ -1225,8 +1245,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
   if(decl_attrs_out)fe_attr_merge(decl_attrs_out,attrs.diagnostics);
   else fe_attr_validate(p,attrs.diagnostics,ATTR_TYPE_ONLY);
   attrs.diagnostics=NULL;
-  attrs.type_alias=!!(sc&SC_TYPEDEF);
-  if(attrs.type_alias&&attrs.standard_align.text)
+  if((sc&SC_TYPEDEF)&&attrs.standard_align.text)
     fe_error(attrs.standard_align.loc,"standard alignment specifier is not allowed on a typedef");
   attrs.introduced_tag=NULL;
   if((q&Q_ATOMIC)&&!(sc&SC_INFER)&&!atomic_type_ok(r,false,atomic_token,type_alias.text))q&=~Q_ATOMIC;
@@ -1255,7 +1274,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
   }
   check_segment_qualifiers(r,q,start.loc);
   if(enum_base&&(q&Q_SEG))fe_error(start.loc,"named address space on an enum underlying type");
-  return record_attrs(qualify_elements(r,q),attrs);
+  return record_attrs(qualify_elements(r,q),&attrs);
 }
 Type *p_typespec_attrs(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out) {
   return typespec(p,storage,decl_attrs_out,false,false);
@@ -1341,6 +1360,11 @@ static bool recover_attributed_ellipsis(Parser *p) {
 static void parameters(Parser *p,Shape *d) {
   d->prototype=true;
   if(p_accept(p,")")) { d->prototype=!p->options || p->options->c23; return; }
+  /* A sole, literal void contributes no parameter or binding. Keep
+     qualified, attributed and typedef spellings on the diagnostic path. */
+  if(eq(p_peek(p),"void") && p->pos+1<p->len && eq(p->toks[p->pos+1],")")){
+    p->pos+=2;return;
+  }
   Var **next=&d->params;
   if(p_legacy_identifier(p,p_peek(p))){
     /* Parse the extension here, then diagnose it as a definition (or a
@@ -1612,7 +1636,8 @@ static inline bool simple_decl_term(const Tok *t) {
          (t->text[0] == ';' || t->text[0] == ',' || t->text[0] == ')' ||
           t->text[0] == '=' || t->text[0] == ':');
 }
-static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,FeAttrs **attrs_out,bool param) {
+typedef enum { DECL_ORDINARY, DECL_PARAMETER, DECL_TYPEDEF } DeclRole;
+static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,FeAttrs **attrs_out,DeclRole role) {
   const char *ignored=NULL;if(!name) name=&ignored; *name=NULL;
   /* Fast path for the common unattributed `T x` and `T *x` declarators
    * terminated directly by `; , ) = :`: skips zeroing Attrs/Chain/Shape
@@ -1624,9 +1649,9 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
     prefix_attr=prefix_attr->next;
   if(!prefix_attr && !(p->options && p->options->parse_observe)) {
     const Tok *t0=p_current(p);
-    /* An abstract parameter such as the first int in f(int, char *)
-       has no derived type, name, or attribute to construct. */
-    if(abstr && param && (fe_token_eq(t0,",") || fe_token_eq(t0,")"))) return base;
+    /* Both unnamed parameters and type names such as (T) can end
+       here, without a shape, a name or additional attributes. */
+    if(abstr && (fe_token_eq(t0,",") || fe_token_eq(t0,")"))) return base;
     if(t0->kind==T_IDENT && p->pos+1<p->len && simple_decl_term(&p->toks[p->pos+1]) &&
        !type_keyword(p,t0) && !gnu_attribute(p)) {
       p_check_c23_identifier(p,*t0);
@@ -1634,9 +1659,14 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
       ++p->pos;
       return base;
     }
-    if(base->kind!=TY_POSIT && t0->kind==T_PUNCT && t0->text[0]=='*' &&
-       t0->text[1]==0 && p->pos+2<p->len) {
-      const Tok *t1=&p->toks[p->pos+1], *t2=&p->toks[p->pos+2];
+    if(base->kind!=TY_POSIT && base->kind!=TY_FN && t0->kind==T_PUNCT && t0->text[0]=='*' &&
+       t0->text[1]==0 && p->pos+1<p->len) {
+      const Tok *t1=&p->toks[p->pos+1];
+      if(abstr && (fe_token_eq(t1,",") || fe_token_eq(t1,")"))){
+        ++p->pos;
+        return fe_ptr(base);
+      }
+      const Tok *t2=p->pos+2<p->len?&p->toks[p->pos+2]:&p->eof;
       if(t1->kind==T_IDENT && simple_decl_term(t2) && t2->text[0]!=':' &&
          !type_keyword(p,t1) &&
          !(t1->text[0]=='_' && (!strcmp(t1->text,"__attribute__")||!strcmp(t1->text,"__attribute")))) {
@@ -1647,13 +1677,16 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
       }
     }
   }
-  Attrs prefix={0};
-  if(prefix_attr){prefix=prefix_attr->attrs;base=prefix_attr->base;}
-  parse_attributes(p,&prefix,false,NULL,&prefix.diagnostics,attrs_out?ALIAS_BRACKET_TYPE:ALIAS_TYPE);
-  reject_standard_effects(p,prefix.standard_effect_at,EFFECT_IGNORED);
-  prefix.standard_effects=0;prefix.standard_effect_at=NULL;
   Shape inline_shapes[SHAPE_INLINE];
-  Chain c={.inline_nodes=inline_shapes,.attrs=prefix,.has_entity=attrs_out!=NULL}; c.tail=&c.head; shape(p,&c,name,abstr);
+  Chain c={.inline_nodes=inline_shapes,.has_entity=attrs_out!=NULL};
+  if(prefix_attr){c.attrs=prefix_attr->attrs;base=prefix_attr->base;}
+  c.attrs.type_alias=role==DECL_TYPEDEF;
+  if(attr_start(p))
+    parse_attributes(p,&c.attrs,false,NULL,&c.attrs.diagnostics,attrs_out?ALIAS_BRACKET_TYPE:ALIAS_TYPE);
+  reject_standard_effects(p,c.attrs.standard_effect_at,EFFECT_IGNORED);
+  c.attrs.standard_effects=0;c.attrs.standard_effect_at=NULL;
+  c.tail=&c.head;shape(p,&c,name,abstr);
+  bool param=role==DECL_PARAMETER;
   for(Shape *s=c.head;s;s=s->next)if(s->k==TY_ARRAY&&(!param||s!=c.head)){
     if(s->has_static)
       fe_semantic_error(s->loc,"'static' used in array declarator %s",
@@ -1695,14 +1728,14 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
   if(c.attrs.gnu_effects&&!function_or_pointer(t))misplaced_function_effect(p,c.attrs.gnu_effect_at);
   return apply_attrs(t,&c.attrs);
 }
-Type *p_declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,FeAttrs **attrs_out){
-  return declarator_attrs(p,base,name,abstr,attrs_out,false);
+Type *p_named_declarator(Parser *p,Type *base,const char **name,unsigned storage,FeAttrs **attrs_out){
+  return declarator_attrs(p,base,name,false,attrs_out,storage&SC_TYPEDEF?DECL_TYPEDEF:DECL_ORDINARY);
 }
 Type *p_parameter_declarator(Parser *p,Type *base,const char **name,bool abstr,FeAttrs **attrs_out){
-  return declarator_attrs(p,base,name,abstr,attrs_out,true);
+  return declarator_attrs(p,base,name,abstr,attrs_out,DECL_PARAMETER);
 }
 Type *p_declarator(Parser *p,Type *base,const char **name,bool abstr) {
-  return p_declarator_attrs(p,base,name,abstr,NULL);
+  return declarator_attrs(p,base,name,abstr,NULL,DECL_ORDINARY);
 }
 Type *p_post_attributes(Parser *p,Type *t,FeAttrs **attrs) {
   if (!attr_start(p)) return t;
@@ -2008,7 +2041,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
       FeAttrs *member_attrs=NULL;fe_attr_merge(&member_attrs,lead);
       const char *fn=NULL; Type *ft=base;
       if(!eq(p_peek(p),";"))
-        ft=p_declarator_attrs(p,base,&fn,eq(p_peek(p),":"),&member_attrs);
+        ft=declarator_attrs(p,base,&fn,eq(p_peek(p),":"),&member_attrs,DECL_ORDINARY);
       if(ft->kind==TY_POSIT)fe_error(first.loc,"posit record members are not supported");
       if(ft->address_space)fe_error(first.loc,"address-space-qualified record member storage is unsupported");
       bool bit=p_accept(p,":"); uint64_t width=bit?constant(p):0;
@@ -2018,9 +2051,9 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
         fe_attr_merge(&member_attrs,post.diagnostics);
         if(post.mode.text||post.call_abi.text||post.transparent.text)
           fe_error(first.loc,"invalid GNU type attribute after bit-field width");
-        Attrs layout=final_attrs(ft);
-        if(layout.standard_align.text)
-          fe_semantic_error(layout.standard_align.loc,"standard alignment specifier cannot be applied to a bit-field");
+        const Attrs *layout=final_attrs(ft);
+        if(layout->standard_align.text)
+          fe_semantic_error(layout->standard_align.loc,"standard alignment specifier cannot be applied to a bit-field");
       }
       fe_attr_validate(p,member_attrs,ATTR_MEMBER);
       if(bit && (!fe_is_integer(ft) || width>ft->bits || (!width&&fn)))fe_error(first.loc,"invalid bit-field");
@@ -2058,13 +2091,13 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
   fe_attr_validate(p,att.diagnostics,ATTR_TAG_DEF);
   for(Field *f=t->fields;f;f=f->next) {
     Type *ft=f->type;unsigned width=f->bit_width;
-    Attrs fa=final_attrs(ft);
+    const Attrs *fa=final_attrs(ft);
     /* A field's own attribute is queryable. Neither a packed containing
        record nor pragma pack decorates its individual field declarations. */
-    if((fa.packed&&!fa.type_alias)||f->pending.packed)
+    if((fa->packed&&!fa->type_alias)||f->pending.packed)
       fe_attr_merge(&f->attrs,&(FeAttrs){.loc=start.loc,.packed=true});
-    bool packed=att.packed||fa.packed||f->pending.packed;
-    unsigned a=packed?1:ft->align,requested=fa.type_alias?0:fa.alignment;
+    bool packed=att.packed||fa->packed||f->pending.packed;
+    unsigned a=packed?1:ft->align,requested=fa->type_alias?0:fa->alignment;
     /* Alignment of the typedef is part of the member type. Unlike an
        aligned attribute on the member itself, it does not defeat packed. */
     if(f->pending.align_log_plus_1) {
@@ -2097,8 +2130,8 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
       /* A GNU alignment attribute moves the start of this field, not just
          the end of the record. It leaves the base type's storage unit
          intact. A pragma-pack cap applies to nonzero-width fields only. */
-      unsigned storage_align=fa.unaltered_alignment&&!fa.type_alias?
-                              fa.unaltered_alignment:ft->align;
+      unsigned storage_align=fa->unaltered_alignment&&!fa->type_alias?
+                              fa->unaltered_alignment:ft->align;
       size_t unit=(size_t)storage_align*8;
       if(width&&f->pending.pack&&requested>f->pending.pack)requested=f->pending.pack;
       if(requested)startbit=roundup(startbit,(size_t)requested*8);
