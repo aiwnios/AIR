@@ -227,3 +227,7 @@ AIR_OPCODE(AIR_CUSE, cuse)
 /* NUL-terminated string copy: a=dst, b=src -> pointer to terminating NUL in dst.
  * Emits hardware IBM Z MOVE STRING (MVST 0xB255) on s390x, inline loop elsewhere. */
 AIR_OPCODE(AIR_STRCPY, strcpy)
+/* Color-keyed 8-bit blit: a=dst, b=src, c=len, imm=key_byte (0..255).
+ * Copies src[i] -> dst[i] whenever src[i] != imm; returns dst.
+ * Emits 32B/16B VX VLM+VCEQB+VSEL+VSTM on s390x, SSE2 PCMPEQB on x64. */
+AIR_OPCODE(AIR_BLIT_KEY8, blit_key8)

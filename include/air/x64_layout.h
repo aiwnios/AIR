@@ -2445,7 +2445,7 @@ static int x64_remat_load_plan(const AirFunction *f, const AirAllocation *a,
       case AIR_CALL: case AIR_BOUNDS_CHECK: case AIR_RAW_ASM:
       case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
       case AIR_MEMCHR: case AIR_STRLEN:
-      case AIR_BYTE_XLAT: case AIR_BYTE_SCAN_LUT: case AIR_CUSE: case AIR_STRCPY:
+      case AIR_BYTE_XLAT: case AIR_BYTE_SCAN_LUT: case AIR_CUSE: case AIR_STRCPY: case AIR_BLIT_KEY8:
         return 0;
       default:
         break;
@@ -2595,7 +2595,7 @@ static inline void x64_compute_clobbers(AirFunction *f, const AirAllocation *a,
     case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
     case AIR_MEMCHR: case AIR_STRLEN: case AIR_SYSV_VA_START:
     case AIR_BYTE_XLAT: case AIR_BYTE_SCAN_LUT: case AIR_GF2P8AFFINE:
-    case AIR_CLMUL: case AIR_CUSE: case AIR_STRCPY:
+    case AIR_CLMUL: case AIR_CUSE: case AIR_STRCPY: case AIR_BLIT_KEY8:
     case AIR_STACK_SAVE: case AIR_STACK_RESTORE: case AIR_STACK_ALLOC:
       return;
     case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD: case AIR_UMULHI:
@@ -3002,8 +3002,15 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
    * evaluated i32 values feed one costed select and the terminal branch.
    * Keep the original operands live through the edge, never reload a
    * source-level object or remove a compare with another consumer. */
+  static int mm_sel_env = -1;
+  int mm_env = __atomic_load_n(&mm_sel_env, __ATOMIC_ACQUIRE);
+  if (__builtin_expect(mm_env < 0, 0)) {
+    mm_env = (getenv("AIR_EXPERIMENTAL_C_LOCAL_MINMAX_SELECT") != NULL ? 1 : 0) |
+             (getenv("AIR_MINMAX_SHARED_TRACE") != NULL ? 2 : 0);
+    __atomic_store_n(&mm_sel_env, mm_env, __ATOMIC_RELEASE);
+  }
   if (!AIR_X64_WIN64 && f->is_aot && f->heavy_opt && !f->nasms && !f->x64_debug &&
-      !f->has_setjmp && a->uses && getenv("AIR_EXPERIMENTAL_C_LOCAL_MINMAX_SELECT"))
+      !f->has_setjmp && a->uses && (mm_env & 1))
     for (unsigned bi=0; bi<f->nb; bi++) {
       const AirBlock *bb=&f->block[bi];
       unsigned cid=bb->result;
@@ -3032,7 +3039,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       if (!valid||select==UINT_MAX||!a->last[select]) continue;
       a->last[cid]=0; a->uses[cid]=0; a->spill[cid]=AIR_CMP_SELECT_FUSED;
       air_mark_use(a,cv->a,bb->end+1); air_mark_use(a,cv->b,bb->end+1);
-      if (getenv("AIR_MINMAX_SHARED_TRACE")) fprintf(stderr,"shared minmax select=%u compare=%u block=%u\n",select,cid,bi);
+      if (mm_env & 2) fprintf(stderr,"shared minmax select=%u compare=%u block=%u\n",select,cid,bi);
     }
   unsigned frame_weights[X64_FRAME_WORDS] = {0};
   unsigned n_frame_slots = 0;
@@ -5047,7 +5054,7 @@ static int x64_block_frameless_ok(const AirFunction *f, const AirAllocation *a,
     case AIR_STACK_ALLOC: case AIR_SYSV_VA_START: case AIR_MEMCPY_SMALL:
     case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL: case AIR_MEMCHR: case AIR_STRLEN:
     case AIR_BYTE_XLAT: case AIR_BYTE_SCAN_LUT: case AIR_GF2P8AFFINE:
-    case AIR_CLMUL: case AIR_CUSE: case AIR_STRCPY:
+    case AIR_CLMUL: case AIR_CUSE: case AIR_STRCPY: case AIR_BLIT_KEY8:
     case AIR_ATOMIC_RMW: case AIR_ATOMIC_CAS: case AIR_X64_ATOMIC_EXCHANGE:
     case AIR_BITOP: case AIR_V128_BIN_MEM: case AIR_V128_LANE_MEM:
     case AIR_V256_LANE_MEM: case AIR_V128_FMA_ACCUM_MEM:
@@ -6632,7 +6639,7 @@ static inline int x64_val_refs_id(const AirValue *v, unsigned id) {
     return v->a == id;
   case AIR_SELECT: case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL:
   case AIR_MEMCMP_SMALL: case AIR_MEMCHR: case AIR_ATOMIC_CAS:
-  case AIR_BYTE_XLAT: case AIR_CUSE:
+  case AIR_BYTE_XLAT: case AIR_CUSE: case AIR_BLIT_KEY8:
   case AIR_V256_FMADD_RR:
     return v->a == id || v->b == id || v->c == id;
   default:
@@ -12969,6 +12976,32 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         x64_push(s, sa); x64_push(s, sb);
         x64_pop(s, t[1]); x64_pop(s, t[0]);
         x64_strcpy(s, out, t[0], t[1], t[2]);
+        for (unsigned j = np; j-- > 0;) x64_pop(s, pushed[j]);
+        x64_store_result_gpr(s, a, L, i, out);
+        break;
+      }
+      case AIR_BLIT_KEY8: {
+        unsigned out = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
+        unsigned t[4], nt = 0, pushed[3], np = 0;
+        unsigned pool[3] = {L->tmp0, L->tmp1, L->tmp2};
+        for (unsigned j = 0; j < 3; j++)
+          if (pool[j] != out) t[nt++] = pool[j];
+        unsigned cand[8] = {3, 12, 13, 14, 15, 6, 7, 2};
+        for (unsigned j = 0; j < 8 && nt < 4; j++) {
+          unsigned r = cand[j];
+          if (r != out && r != L->tmp0 && r != L->tmp1 && r != L->tmp2) {
+            pushed[np++] = r;
+            x64_push(s, r);
+            t[nt++] = r;
+          }
+        }
+        if (nt < 4) { s->failed = 1; break; }
+        unsigned sa = x64_read_gpr(s, f, a, L, v->a, t[0]);
+        unsigned sb = x64_read_gpr(s, f, a, L, v->b, t[1]);
+        unsigned sc = x64_read_gpr(s, f, a, L, v->c, t[2]);
+        x64_push(s, sa); x64_push(s, sb); x64_push(s, sc);
+        x64_pop(s, t[2]); x64_pop(s, t[1]); x64_pop(s, t[0]);
+        x64_blit_key8(s, out, t[0], t[1], t[2], t[3], (uint8_t)(v->imm & 0xffu));
         for (unsigned j = np; j-- > 0;) x64_pop(s, pushed[j]);
         x64_store_result_gpr(s, a, L, i, out);
         break;

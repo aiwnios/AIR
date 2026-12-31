@@ -53,4 +53,5 @@ static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT] = {
   [AIR_BYTE_SCAN_LUT] = {4, 4, 2, UNIT_MEM}, /* hardware EXRL+TRT 0xDD (256B/insn) */
   [AIR_CUSE] = {6, 6, 2, UNIT_MEM}, /* hardware CUSE 0xB257 */
   [AIR_STRCPY] = {4, 4, 2, UNIT_MEM}, /* hardware MVST 0xB255 */
+  [AIR_BLIT_KEY8] = {4, 4, 2, UNIT_MEM}, /* 32B/iter VX VLM+VCEQB+VSEL+VSTM */
 };

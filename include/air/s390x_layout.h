@@ -8,7 +8,7 @@
 #include "atomic_rmw.h"
 #include "emitters/s390x.h"
 #include "masked_branch.h"
-#include "s390x_nnpa_graph.h"
+#include "coproc.h"
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_target.h>
 #else
@@ -173,7 +173,9 @@ typedef struct {
 enum {
   S390X_STACK_HEADER_SIZE = 160,
   S390X_CMP_JNZ_FUSED = -4,
-  S390X_ADDR_FOLDED = -5
+  S390X_ADDR_FOLDED = -5,
+  S390X_VGET_FOLDED = -6,
+  S390X_ARG_FOLDED = -7
 };
 
 static S390xArg s390x_arg_loc(const S390xAbiView *abi, S390xArgs *used, int fp) {
@@ -198,7 +200,7 @@ static int s390x_clobbers(AirOp op) {
          op == AIR_MEMSET_SMALL || op == AIR_MEMCMP_SMALL ||
          op == AIR_STRLEN || op == AIR_MEMCHR ||
          op == AIR_BYTE_XLAT || op == AIR_BYTE_SCAN_LUT || op == AIR_GF2P8AFFINE ||
-         op == AIR_CLMUL || op == AIR_CUSE || op == AIR_STRCPY ||
+         op == AIR_CLMUL || op == AIR_CUSE || op == AIR_STRCPY || op == AIR_BLIT_KEY8 ||
          op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM ||
          op == AIR_V128_FMA_ACCUM_MEM || op == AIR_U2F || op == AIR_F2U;
 }
@@ -470,119 +472,183 @@ static int s390x_allocate(S390xLayout *l) {
       }
     }
     /* Build whole-function block-level AirVar liveness & interference graph:
-     * On IBM z17 (arch15), exact I = L^T * L is computed directly on the on-chip
-     * AIU via raw NNPA 0xB93B (NNPA-TRANSFORM + NNPA-MATMUL-OP), allowing
-     * multiple non-interfering AirVars to share callee-saved GPRs {r10, r9}! */
-    uint64_t (*act)[4] = NULL;
+     * On IBM z17 (arch15), the entire backward liveness fixpoint + ACT union +
+     * boolean interference I = (ACT^T * ACT) > 0 (with hardware TC1=1 transpose)
+     * runs end-to-end inside on-chip AIU stick memory via raw NNPA 0xB93B! */
     uint64_t (*interf)[4] = NULL;
     if (f->nb > 1u && f->nb <= 2048u && ncheck >= 2u) {
-      act = (uint64_t (*)[4])calloc(f->nb, sizeof *act);
-      uint64_t (*gen)[4] = (uint64_t (*)[4])calloc(f->nb, sizeof *gen);
-      uint64_t (*kill)[4] = (uint64_t (*)[4])calloc(f->nb, sizeof *kill);
-      uint64_t (*lin)[4] = (uint64_t (*)[4])calloc(f->nb, sizeof *lin);
-      uint64_t (*lout)[4] = (uint64_t (*)[4])calloc(f->nb, sizeof *lout);
       interf = (uint64_t (*)[4])calloc(ncheck, sizeof *interf);
-      if (act && gen && kill && lin && lout && interf) {
-        for (unsigned k = 0; k < f->nb; k++) {
-          const AirBlock *b = &f->block[k];
-          for (unsigned i = b->start; i < b->end; i++) {
-            if (!a->last[i]) continue;
-            const AirValue *v = &f->v[i];
-            if ((v->op == AIR_VGET || v->op == AIR_VSET) && v->imm < ncheck) {
-              unsigned w = (unsigned)v->imm >> 6, bit = (unsigned)v->imm & 63u;
-              uint64_t m = UINT64_C(1) << bit;
-              act[k][w] |= m;
-              if (v->op == AIR_VGET) {
-                if (!(kill[k][w] & m)) gen[k][w] |= m;
-              } else {
-                kill[k][w] |= m;
-              }
-            }
-          }
-        }
-        int changed = 1;
-        for (unsigned iter = 0; changed && iter < 64u; iter++) {
-          changed = 0;
-          for (unsigned k = f->nb; k-- > 0;) {
-            const AirBlock *b = &f->block[k];
-            uint64_t out_w[4] = {0, 0, 0, 0};
-            if (b->exit == AIR_NEXT && k + 1u < f->nb) {
-              for (int w = 0; w < 4; w++) out_w[w] |= lin[k + 1u][w];
-            } else if (b->exit == AIR_JMP && b->target < f->nb) {
-              for (int w = 0; w < 4; w++) out_w[w] |= lin[b->target][w];
-            } else if (b->exit == AIR_JNZ) {
-              if (b->target < f->nb)
-                for (int w = 0; w < 4; w++) out_w[w] |= lin[b->target][w];
-              unsigned ft = air_jnz_false(b, k);
-              if (ft < f->nb)
-                for (int w = 0; w < 4; w++) out_w[w] |= lin[ft][w];
-            } else if (b->exit == AIR_SWITCH && b->target < f->nswitches) {
-              const AirSwitch *sw = &f->switches[b->target];
-              if (sw->default_block < f->nb)
-                for (int w = 0; w < 4; w++) out_w[w] |= lin[sw->default_block][w];
-              for (unsigned ci = 0; ci < sw->count; ci++) {
-                unsigned t = f->switch_cases[sw->start + ci].block;
-                if (t < f->nb)
-                  for (int w = 0; w < 4; w++) out_w[w] |= lin[t][w];
-              }
-            } else if (b->exit == AIR_JMPI) {
-              for (unsigned j = 0; j < f->nb; j++)
-                for (int w = 0; w < 4; w++) out_w[w] |= lin[j][w];
-            }
-            for (int w = 0; w < 4; w++) {
-              uint64_t in_w = gen[k][w] | (out_w[w] & ~kill[k][w]);
-              if (in_w != lin[k][w] || out_w[w] != lout[k][w]) changed = 1;
-              lin[k][w] = in_w;
-              lout[k][w] = out_w[w];
-            }
-          }
-        }
-        for (unsigned k = 0; k < f->nb; k++)
-          for (int w = 0; w < 4; w++) act[k][w] |= lin[k][w] | lout[k][w];
-        /* Compute exact boolean interference matrix I = act^T * act (z17 NNPA 0xB93B or CPU bitset). */
-        if (!air_s390x_nnpa_interference(interf, act, f->nb, ncheck)) {
+      const AirCoprocOps *cop = air_get_coproc_ops();
+      if (interf && f->precomputed_interf &&
+          (f->precomputed_interf_nv == (ncheck | 0x80000000u) ||
+           (f->precomputed_interf_nv == ncheck && !f->use_cfg_analysis &&
+            !f->loop_vectorize && !f->enable_unroll))) {
+        memcpy(interf, f->precomputed_interf, (size_t)ncheck * sizeof *interf);
+      } else if (interf && !(cop && cop->liveness_and_interference &&
+                             cop->liveness_and_interference(interf, f, a, ncheck))) {
+        uint64_t (*act)[4] = (uint64_t (*)[4])calloc(f->nb, sizeof *act);
+        uint64_t (*gen)[4] = (uint64_t (*)[4])calloc(f->nb, sizeof *gen);
+        uint64_t (*kill)[4] = (uint64_t (*)[4])calloc(f->nb, sizeof *kill);
+        uint64_t (*lin)[4] = (uint64_t (*)[4])calloc(f->nb, sizeof *lin);
+        uint64_t (*lout)[4] = (uint64_t (*)[4])calloc(f->nb, sizeof *lout);
+        if (act && gen && kill && lin && lout) {
           for (unsigned k = 0; k < f->nb; k++) {
-            for (int w = 0; w < 4; w++) {
-              uint64_t m = act[k][w];
-              while (m) {
-                unsigned u = (unsigned)(w * 64 + __builtin_ctzll(m));
-                m &= m - 1u;
-                if (u < ncheck)
-                  for (int w2 = 0; w2 < 4; w2++) interf[u][w2] |= act[k][w2];
+            const AirBlock *b = &f->block[k];
+            for (unsigned i = b->start; i < b->end; i++) {
+              if (!a->last[i]) continue;
+              const AirValue *v = &f->v[i];
+              if ((v->op == AIR_VGET || v->op == AIR_VSET) && v->imm < ncheck) {
+                unsigned w = (unsigned)v->imm >> 6, bit = (unsigned)v->imm & 63u;
+                uint64_t m = UINT64_C(1) << bit;
+                act[k][w] |= m;
+                if (v->op == AIR_VGET) {
+                  if (!(kill[k][w] & m)) gen[k][w] |= m;
+                } else {
+                  kill[k][w] |= m;
+                }
               }
             }
           }
+          int changed = 1;
+          for (unsigned iter = 0; changed && iter < 64u; iter++) {
+            changed = 0;
+            for (unsigned k = f->nb; k-- > 0;) {
+              const AirBlock *b = &f->block[k];
+              uint64_t out_w[4] = {0, 0, 0, 0};
+              if (b->exit == AIR_NEXT && k + 1u < f->nb) {
+                for (int w = 0; w < 4; w++) out_w[w] |= lin[k + 1u][w];
+              } else if (b->exit == AIR_JMP && b->target < f->nb) {
+                for (int w = 0; w < 4; w++) out_w[w] |= lin[b->target][w];
+              } else if (b->exit == AIR_JNZ) {
+                if (b->target < f->nb)
+                  for (int w = 0; w < 4; w++) out_w[w] |= lin[b->target][w];
+                unsigned ft = air_jnz_false(b, k);
+                if (ft < f->nb)
+                  for (int w = 0; w < 4; w++) out_w[w] |= lin[ft][w];
+              } else if (b->exit == AIR_SWITCH && b->target < f->nswitches) {
+                const AirSwitch *sw = &f->switches[b->target];
+                if (sw->default_block < f->nb)
+                  for (int w = 0; w < 4; w++) out_w[w] |= lin[sw->default_block][w];
+                for (unsigned ci = 0; ci < sw->count; ci++) {
+                  unsigned t = f->switch_cases[sw->start + ci].block;
+                  if (t < f->nb)
+                    for (int w = 0; w < 4; w++) out_w[w] |= lin[t][w];
+                }
+              } else if (b->exit == AIR_JMPI) {
+                for (unsigned j = 0; j < f->nb; j++)
+                  for (int w = 0; w < 4; w++) out_w[w] |= lin[j][w];
+              }
+              for (int w = 0; w < 4; w++) {
+                uint64_t in_w = gen[k][w] | (out_w[w] & ~kill[k][w]);
+                if (in_w != lin[k][w] || out_w[w] != lout[k][w]) changed = 1;
+                lin[k][w] = in_w;
+                lout[k][w] = out_w[w];
+              }
+            }
+          }
+          for (unsigned k = 0; k < f->nb; k++)
+            for (int w = 0; w < 4; w++) act[k][w] |= lin[k][w] | lout[k][w];
+          if (!air_s390x_nnpa_interference(interf, act, f->nb, ncheck)) {
+            for (unsigned k = 0; k < f->nb; k++) {
+              for (int w = 0; w < 4; w++) {
+                uint64_t m = act[k][w];
+                while (m) {
+                  unsigned u = (unsigned)(w * 64 + __builtin_ctzll(m));
+                  m &= m - 1u;
+                  if (u < ncheck)
+                    for (int w2 = 0; w2 < 4; w2++) interf[u][w2] |= act[k][w2];
+                }
+              }
+            }
+          }
+        } else {
+          free(interf); interf = NULL;
         }
-      } else {
-        free(interf); interf = NULL;
+        free(gen); free(kill); free(lin); free(lout); free(act);
       }
-      free(gen); free(kill); free(lin); free(lout); free(act);
     }
 
     /* Promote up to 5 AirVar GPRs in leaf functions ({r10,r9,r8,r7,r6}; SSA uses
      * r2..r5 + 16x64-bit %v24..%v31 VR bank), or 3 in non-leaf ({r10,r9,r8},
-     * keeping r7 always available for cross-call SSA). */
+     * keeping r7 always available for cross-call SSA).
+     *
+     * On s390x host, ranks eligible AirVars in O(N + K log N) via hardware
+     * UPDATE TREE (UPT, 0x0102, SA22-7832-14 p. 7-486) with 0x8000000000000000
+     * bit-0 early-exit tournament-tree initialization! */
+    uint8_t var_order[256];
+    unsigned nelig = 0;
+#if defined(__s390x__)
+    if (ncheck >= 8u) {
+      unsigned P = 16u;
+      while (P < ncheck) P <<= 1;
+      uint64_t tree[512] __attribute__((aligned(16)));
+      for (unsigned ti = 0; ti < P; ti++) {
+        tree[2u * ti]      = UINT64_C(0x8000000000000000);
+        tree[2u * ti + 1u] = 0u;
+      }
+      uint64_t champ_k = 0, champ_v = 0;
+      for (unsigned vi = 0; vi < P; vi++) {
+        unsigned w = (vi < ncheck && vweight[vi] > 7u) ? vweight[vi] : 0u;
+        if (w) nelig++;
+        uint64_t k = w ? (((uint64_t)w << 16) | (0xFFFFu - vi)) : (uint64_t)(0xFFFFu - vi);
+        uint64_t v = vi;
+        register uint64_t r0 __asm__("0") = k;
+        register uint64_t r1 __asm__("1") = v;
+        register uint64_t r2 __asm__("2") = 0;
+        register uint64_t r3 __asm__("3") = 0;
+        register uint64_t r4 __asm__("4") = (uint64_t)(uintptr_t)tree;
+        register uint64_t r5 __asm__("5") = (uint64_t)(P + vi) << 4;
+        __asm__ __volatile__("0: .insn e,0x0102\n\t jz 0b"
+                             : "+d"(r0), "+d"(r1), "=d"(r2), "=d"(r3), "+d"(r5)
+                             : "a"(r4) : "cc", "memory");
+        champ_k = r0;
+        champ_v = r1;
+      }
+      for (unsigned pi = 0; pi < nelig; pi++) {
+        var_order[pi] = (uint8_t)champ_v;
+        register uint64_t r0 __asm__("0") = 0;
+        register uint64_t r1 __asm__("1") = 0;
+        register uint64_t r2 __asm__("2") = 0;
+        register uint64_t r3 __asm__("3") = 0;
+        register uint64_t r4 __asm__("4") = (uint64_t)(uintptr_t)tree;
+        register uint64_t r5 __asm__("5") = (uint64_t)(P + champ_v) << 4;
+        __asm__ __volatile__("0: .insn e,0x0102\n\t jz 0b"
+                             : "+d"(r0), "+d"(r1), "=d"(r2), "=d"(r3), "+d"(r5)
+                             : "a"(r4) : "cc", "memory");
+        champ_k = r0;
+        champ_v = r1;
+      }
+      (void)champ_k;
+    } else
+#endif
+    {
+      for (unsigned vi = 0; vi < ncheck; vi++) {
+        if (vweight[vi] <= 7u) continue;
+        unsigned pos = nelig++;
+        while (pos > 0 && vweight[var_order[pos - 1u]] < vweight[vi]) {
+          var_order[pos] = var_order[pos - 1u];
+          pos--;
+        }
+        var_order[pos] = (uint8_t)vi;
+      }
+    }
+
     static const unsigned var_cands_leaf[] = {10, 9, 8, 7, 6};
     static const unsigned var_cands_call[] = {10, 9, 8};
     const unsigned *var_cands = f->ncalls ? var_cands_call : var_cands_leaf;
     unsigned n_var_cands = f->ncalls ? 3u : 5u;
-    for (unsigned ci = 0; ci < n_var_cands; ci++) {
+    for (unsigned ci = 0; ci < n_var_cands && nelig > 0; ci++) {
       unsigned reg = var_cands[ci];
       if (!s390x_reg_free_for_var(l, reg)) continue;
       uint64_t reg_interf[4] = {0, 0, 0, 0};
-      for (;;) {
-        unsigned best = ncheck, best_w = 7u; /* promote loop-hot or >=8-use vars */
-        for (unsigned vi = 0; vi < ncheck; vi++) {
-          if (l->var_reg[vi] >= 0 || vweight[vi] <= best_w) continue;
-          if (interf && ((reg_interf[vi >> 6] >> (vi & 63u)) & 1u)) continue;
-          best = vi;
-          best_w = vweight[vi];
-        }
-        if (best == ncheck) break;
-        l->var_reg[best] = (int8_t)reg;
+      for (unsigned oi = 0; oi < nelig; oi++) {
+        unsigned vi = var_order[oi];
+        if (l->var_reg[vi] >= 0) continue;
+        if (interf && ((reg_interf[vi >> 6] >> (vi & 63u)) & 1u)) continue;
+        l->var_reg[vi] = (int8_t)reg;
         l->var_reg_mask |= 1u << reg;
         if (!interf) break; /* without interference graph, 1 var per reg */
-        for (int w = 0; w < 4; w++) reg_interf[w] |= interf[best][w];
+        for (int w = 0; w < 4; w++) reg_interf[w] |= interf[vi][w];
       }
     }
     free(interf);
@@ -611,6 +677,95 @@ static int s390x_allocate(S390xLayout *l) {
     }
   }
 
+  /* Zero-copy folding of promoted AIR_VGET, live incoming AIR_ARG, and
+   * in-place AIR_VSET destination forwarding: eliminates redundant LGR copies
+   * around loop induction variables and accumulators (e.g. `i++` -> `aghi r10,1`). */
+  for (unsigned i = 0; i < f->nv; i++) a->reg[i] = -1;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    for (unsigned i = b->start; i < b->end; i++) {
+      if (a->last[i] <= i + 1 || a->spill[i] != -1) continue;
+      const AirValue *v = &f->v[i];
+      if (v->op == AIR_VGET && v->imm < 256u && l->var_reg[v->imm] >= 0 &&
+          !air_is_float_type(v->type) && v->type != AIR_SVEC &&
+          s390x_is_i32(v->type) == s390x_is_i32(f->vars[v->imm].type)) {
+        int8_t vreg = l->var_reg[v->imm];
+        unsigned end_j = a->last[i] <= b->end ? a->last[i] - 1u : b->end;
+        int ok = 1;
+        for (unsigned j = i + 1u; j < end_j; j++) {
+          if (a->last[j] && f->v[j].op == AIR_VSET && f->v[j].imm < 256u &&
+              l->var_reg[f->v[j].imm] == vreg) {
+            ok = 0;
+            break;
+          }
+        }
+        if (ok) a->spill[i] = S390X_VGET_FOLDED;
+      } else if (v->op == AIR_ARG && v->imm < 32u &&
+                 (l->arg_live_mask & (1u << v->imm)) &&
+                 !l->arg_live_fp[v->imm] &&
+                 !air_is_float_type(v->type) && v->type != AIR_SVEC) {
+        /* Caller-saved arg regs (r2..r6) are clobbered by calls/clobber ops,
+         * including when the clobber op itself consumes the arg (e.g. call arg setup). */
+        unsigned chk_end = a->last[i] <= b->end ? a->last[i] : b->end;
+        int ok = 1;
+        for (unsigned j = i + 1u; j < chk_end; j++) {
+          if (a->last[j] && s390x_clobbers(f->v[j].op)) { ok = 0; break; }
+        }
+        if (ok) a->spill[i] = S390X_ARG_FOLDED;
+      }
+    }
+    for (unsigned w = b->start; w < b->end; w++) {
+      if (!a->last[w] || f->v[w].op != AIR_VSET || f->v[w].imm >= 256u ||
+          l->var_reg[f->v[w].imm] < 0)
+        continue;
+      unsigned var = (unsigned)f->v[w].imm;
+      int8_t vreg = l->var_reg[var];
+      unsigned u = f->v[w].a;
+      if (u < b->start || u >= w || a->reg[u] >= 0 || a->spill[u] != -1) continue;
+      if (!s390x_value_single_use_by(f, a, u, w)) continue;
+      const AirValue *uv = &f->v[u];
+      if (air_is_float_type(uv->type) || uv->type == AIR_SVEC ||
+          s390x_is_i32(uv->type) != s390x_is_i32(f->vars[var].type))
+        continue;
+      int op_ok = 0;
+      switch (uv->op) {
+      case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_AND: case AIR_OR:
+      case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
+      case AIR_LOAD: case AIR_COPY: case AIR_ICMP: case AIR_ZERO:
+        op_ok = 1;
+        break;
+      case AIR_BNOT:
+        op_ok = (f->target_features & AIR_FEATURE_S390_MI3) != 0;
+        break;
+      case AIR_SELECT:
+        op_ok = (a->spill[uv->a] == AIR_CMP_SELECT_FUSED);
+        break;
+      default:
+        break;
+      }
+      if (!op_ok) continue;
+      int safe = 1;
+      for (unsigned j = u + 1u; j < w; j++) {
+        if (a->reg[j] == (int)vreg) { safe = 0; break; }
+        if (a->last[j] && (f->v[j].op == AIR_VGET || f->v[j].op == AIR_VSET) &&
+            f->v[j].imm < 256u && l->var_reg[f->v[j].imm] == vreg) {
+          safe = 0;
+          break;
+        }
+      }
+      if (safe) {
+        for (unsigned j = b->start; j < w; j++) {
+          if (a->spill[j] == S390X_VGET_FOLDED &&
+              l->var_reg[f->v[j].imm] == vreg && a->last[j] > u + 1u) {
+            safe = 0;
+            break;
+          }
+        }
+      }
+      if (safe) a->reg[u] = (int)vreg;
+    }
+  }
+
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     unsigned busy[9] = {0}, owner[9] = {0}, fp_busy[6] = {0}, fp_owner[6] = {0};
@@ -621,14 +776,15 @@ static int s390x_allocate(S390xLayout *l) {
         barrier = i + 1;
         while (barrier < b->end && !s390x_clobbers(f->v[barrier].op)) barrier++;
       }
-      a->reg[i] = -1;
+      if (a->reg[i] >= 0) continue; /* pre-assigned (e.g. in-place VSET target) */
       if (a->spill[i] == AIR_FRAME_FOLDED || a->spill[i] == S390X_CMP_JNZ_FUSED ||
           a->spill[i] == AIR_CMP_SELECT_FUSED || a->spill[i] == S390X_ADDR_FOLDED ||
+          a->spill[i] == S390X_VGET_FOLDED || a->spill[i] == S390X_ARG_FOLDED ||
           a->last[i] <= i + 1 || f->v[i].op == AIR_IMM)
         continue;
       int call_local = a->last[i] <= barrier + 1;
       int pre_barrier = (barrier >= b->end) || (a->last[i] <= barrier);
-      if (f->v[i].type == AIR_F64) {
+      if (air_is_float_type(f->v[i].type)) {
         if (call_local) {
           for (unsigned r = 0; r < sizeof fpr_pool / sizeof *fpr_pool; r++) {
             unsigned freg = fpr_pool[r];
@@ -716,19 +872,21 @@ static int s390x_allocate(S390xLayout *l) {
   l->spill_bank_cap = 0;
   if (a->slots && !f->ncalls && !f->nasms && !f->has_setjmp &&
       !f->bc_fail_fn && !l->abi.explicit_profile) {
-    int has_wide_copy = 0;
+    int has_wide_copy = 0, has_float_spill = 0;
     for (unsigned i = 0; i < f->nv; i++) {
-      if (a->last[i] && f->v[i].op == AIR_MEMCPY_SMALL && f->v[i].imm > 112u) {
-        has_wide_copy = 1;
-        break;
-      }
+      if (!a->last[i]) continue;
+      if (f->v[i].op == AIR_MEMCPY_SMALL && f->v[i].imm > 112u) has_wide_copy = 1;
+      if (a->reg[i] < 0 && a->spill[i] >= 0 && air_is_float_type(f->v[i].type))
+        has_float_spill = 1;
     }
-    if ((f->target_features & AIR_FEATURE_S390_VX) && !has_wide_copy) {
-      l->vr_spill_bank = 1;
-      l->spill_bank_cap = 16u;
-    } else if (!(f->target_features & AIR_FEATURE_S390_VX)) {
-      l->ar_spill_bank = 1;
-      l->spill_bank_cap = 5u;
+    if (!has_float_spill) {
+      if ((f->target_features & AIR_FEATURE_S390_VX) && !has_wide_copy) {
+        l->vr_spill_bank = 1;
+        l->spill_bank_cap = 16u;
+      } else if (!(f->target_features & AIR_FEATURE_S390_VX)) {
+        l->ar_spill_bank = 1;
+        l->spill_bank_cap = 5u;
+      }
     }
   }
   unsigned mem_slots = a->slots > l->spill_bank_cap ? a->slots - l->spill_bank_cap : 0u;
@@ -758,10 +916,14 @@ static void s390x_stack(S390xLayout *l, int load, unsigned reg, unsigned off, in
 static void s390x_read(S390xLayout *l, unsigned id, unsigned dst) {
   if (l->f->v[id].op == AIR_IMM) {
     s390x_imm(l->s, dst, l->f->v[id].imm);
+  } else if (l->a->spill[id] == S390X_VGET_FOLDED) {
+    s390x_mov(l->s, dst, (unsigned)l->var_reg[l->f->v[id].imm]);
+  } else if (l->a->spill[id] == S390X_ARG_FOLDED) {
+    s390x_mov(l->s, dst, (unsigned)l->arg_live_reg[l->f->v[id].imm]);
   } else if (l->a->reg[id] >= 0) {
     unsigned reg = (unsigned)l->a->reg[id];
-    if (l->f->v[id].type == AIR_F64)
-      s390x_bitcast_f2i(l->s, dst, reg, 0);
+    if (air_is_float_type(l->f->v[id].type))
+      s390x_bitcast_f2i(l->s, dst, reg, l->f->v[id].type == AIR_F32);
     else
       s390x_mov(l->s, dst, reg);
   } else {
@@ -773,6 +935,9 @@ static void s390x_read(S390xLayout *l, unsigned id, unsigned dst) {
       s390x_ear(l->s, dst, ar_hi);
       s390x_rsy(l->s, 0xebu, 0x0du, dst, dst, 0u, 32); /* sllg dst, dst, 32 */
       s390x_ear(l->s, dst, ar_hi + 1u); /* preserves bits 0..31 */
+    } else if (l->f->v[id].type == AIR_F32) {
+      unsigned off = l->spill + (slot - l->spill_bank_cap) * 8u;
+      s390x_mem(l->s, 1, dst, l->sp, (int64_t)off + 4, 4, 0, 0, l->tmp);
     } else {
       s390x_stack(l, 1, dst, l->spill + (slot - l->spill_bank_cap) * 8u, 0);
     }
@@ -782,8 +947,8 @@ static void s390x_read(S390xLayout *l, unsigned id, unsigned dst) {
 static void s390x_result(S390xLayout *l, unsigned id, unsigned src) {
   if (l->a->reg[id] >= 0) {
     unsigned reg = (unsigned)l->a->reg[id];
-    if (l->f->v[id].type == AIR_F64)
-      s390x_bitcast_i2f(l->s, reg, src, 0, l->tmp);
+    if (air_is_float_type(l->f->v[id].type))
+      s390x_bitcast_i2f(l->s, reg, src, l->f->v[id].type == AIR_F32, l->tmp);
     else
       s390x_mov(l->s, reg, src);
   } else if (l->a->spill[id] >= 0) {
@@ -795,6 +960,9 @@ static void s390x_result(S390xLayout *l, unsigned id, unsigned src) {
       s390x_sar(l->s, ar_hi + 1u, src);
       s390x_rsy(l->s, 0xebu, 0x0cu, l->tmp, src, 0u, 32); /* srlg r1, src, 32 */
       s390x_sar(l->s, ar_hi, l->tmp);
+    } else if (l->f->v[id].type == AIR_F32) {
+      unsigned off = l->spill + (slot - l->spill_bank_cap) * 8u;
+      s390x_mem(l->s, 0, src, l->sp, (int64_t)off + 4, 4, 0, 0, l->tmp);
     } else {
       s390x_stack(l, 0, src, l->spill + (slot - l->spill_bank_cap) * 8u, 0);
     }
@@ -802,7 +970,11 @@ static void s390x_result(S390xLayout *l, unsigned id, unsigned src) {
 }
 
 static unsigned s390x_operand(S390xLayout *l, unsigned id, unsigned scratch) {
-  if (l->a->reg[id] >= 0 && l->f->v[id].type != AIR_F64)
+  if (l->a->spill[id] == S390X_VGET_FOLDED)
+    return (unsigned)l->var_reg[l->f->v[id].imm];
+  if (l->a->spill[id] == S390X_ARG_FOLDED)
+    return (unsigned)l->arg_live_reg[l->f->v[id].imm];
+  if (l->a->reg[id] >= 0 && !air_is_float_type(l->f->v[id].type))
     return (unsigned)l->a->reg[id];
   s390x_read(l, id, scratch);
   return scratch;
@@ -810,12 +982,14 @@ static unsigned s390x_operand(S390xLayout *l, unsigned id, unsigned scratch) {
 
 static unsigned s390x_float_operand(S390xLayout *l, unsigned id, unsigned scratch) {
   int single = l->f->v[id].type == AIR_F32;
-  if (!single && l->a->reg[id] >= 0) return (unsigned)l->a->reg[id];
+  if (l->a->reg[id] >= 0) return (unsigned)l->a->reg[id];
   if (l->f->v[id].op == AIR_IMM) {
     s390x_imm(l->s, l->tmp, l->f->v[id].imm);
     s390x_bitcast_i2f(l->s, scratch, l->tmp, single, l->tmp);
-  } else if (l->a->spill[id] >= 0 && !single) {
-    s390x_stack(l, 1, scratch, l->spill + (unsigned)l->a->spill[id] * 8, 1);
+  } else if (l->a->spill[id] >= 0) {
+    unsigned off = l->spill + ((unsigned)l->a->spill[id] - l->spill_bank_cap) * 8u;
+    if (single) s390x_mem(l->s, 1, scratch, l->sp, (int64_t)off + 4, 4, 1, 0, l->tmp);
+    else        s390x_stack(l, 1, scratch, off, 1);
   } else {
     s390x_read(l, id, l->tmp);
     s390x_bitcast_i2f(l->s, scratch, l->tmp, single, l->tmp);
@@ -826,8 +1000,13 @@ static unsigned s390x_float_operand(S390xLayout *l, unsigned id, unsigned scratc
 static void s390x_float_result(S390xLayout *l, unsigned id, unsigned fsrc) {
   if (l->a->reg[id] >= 0)
     s390x_fmov(l->s, (unsigned)l->a->reg[id], fsrc);
-  else if (l->a->spill[id] >= 0)
-    s390x_stack(l, 0, fsrc, l->spill + (unsigned)l->a->spill[id] * 8, 1);
+  else if (l->a->spill[id] >= 0) {
+    unsigned off = l->spill + ((unsigned)l->a->spill[id] - l->spill_bank_cap) * 8u;
+    if (l->f->v[id].type == AIR_F32)
+      s390x_mem(l->s, 0, fsrc, l->sp, (int64_t)off + 4, 4, 1, 0, l->tmp);
+    else
+      s390x_stack(l, 0, fsrc, off, 1);
+  }
 }
 
 static int s390x_record_blob(S390xLayout *l, int idx, int64_t extra, int plt) {
@@ -932,7 +1111,7 @@ static int s390x_can_omit_frame(const S390xLayout *l) {
     }
     for (unsigned i = b->start; i < b->end; i++) {
       if (!l->a->last[i]) continue;
-      if (l->a->reg[i] >= 0 && f->v[i].type != AIR_F64) return 0;
+      if (l->a->reg[i] >= 0 && !air_is_float_type(f->v[i].type)) return 0;
       switch (f->v[i].op) {
       case AIR_ARG:
         if (f->v[i].imm >= 32 || !(l->arg_live_mask & (1u << f->v[i].imm)))
@@ -1072,8 +1251,12 @@ static int s390x_tail_call(S390xLayout *l, const AirValue *v, int frameless) {
     AirType aty = l->f->v[arg->val].type;
     int single = aty == AIR_F32;
     if (a.fp) {
-      s390x_read(l, arg->val, l->t0);
-      s390x_bitcast_i2f(s, a.reg, l->t0, single, l->tmp);
+      if (l->a->reg[arg->val] >= 0 && air_is_float_type(aty))
+        s390x_fmov(s, a.reg, (unsigned)l->a->reg[arg->val]);
+      else {
+        s390x_read(l, arg->val, l->t0);
+        s390x_bitcast_i2f(s, a.reg, l->t0, single, l->tmp);
+      }
     } else {
       s390x_read(l, arg->val, a.reg);
       if (s390x_is_i32(aty)) s390x_extend_for_64(s, a.reg, a.reg, aty);
@@ -1113,8 +1296,12 @@ static int s390x_call(S390xLayout *l, const AirValue *v) {
       else
         s390x_stack(l, 0, l->t0, (unsigned)a.stack, 0);
     } else if (a.fp) {
-      s390x_read(l, arg->val, l->t0);
-      s390x_bitcast_i2f(s, a.reg, l->t0, single, l->tmp);
+      if (l->a->reg[arg->val] >= 0 && air_is_float_type(aty))
+        s390x_fmov(s, a.reg, (unsigned)l->a->reg[arg->val]);
+      else {
+        s390x_read(l, arg->val, l->t0);
+        s390x_bitcast_i2f(s, a.reg, l->t0, single, l->tmp);
+      }
     } else {
       s390x_read(l, arg->val, a.reg);
       if (s390x_is_i32(aty)) s390x_extend_for_64(s, a.reg, a.reg, aty);
@@ -1630,10 +1817,10 @@ static int s390x_float_value(S390xLayout *l, unsigned id) {
   const AirValue *v = &l->f->v[id];
   AirS390xCode *s = l->s;
   int single = v->type == AIR_F32;
-  unsigned dst = !single && l->a->reg[id] >= 0 ? (unsigned)l->a->reg[id] : l->ftmp0;
+  unsigned dst = l->a->reg[id] >= 0 ? (unsigned)l->a->reg[id] : l->ftmp0;
   switch (v->op) {
   case AIR_ARG:
-    if (v->type == AIR_F64 && v->imm < 32 &&
+    if (air_is_float_type(v->type) && v->imm < 32 &&
         (l->arg_live_mask & (1u << v->imm)) && l->arg_live_fp[v->imm]) {
       s390x_fmov(s, dst, l->arg_live_reg[v->imm]);
       break;
@@ -1730,12 +1917,7 @@ static int s390x_float_value(S390xLayout *l, unsigned id) {
   default:
     return 0;
   }
-  if (single) {
-    s390x_bitcast_f2i(s, l->t0, dst, 1);
-    s390x_result(l, id, l->t0);
-  } else {
-    s390x_float_result(l, id, dst);
-  }
+  s390x_float_result(l, id, dst);
   return 1;
 }
 
@@ -1768,6 +1950,8 @@ static void s390x_emit_cmp(S390xLayout *l, const AirValue *cv, AirCc *cc_out) {
     if (s390x_is_i32(left->type)) { s390x_extend_for_64(s, l->t0, r, left->type); r = l->t0; }
     s390x_cmp_imm(s, r, right->imm, cc);
   } else {
+    /* Keep register-register CGR/CLGR (fuses with BRCL on z15/z16/z17 Telum II;
+     * memory-operand CG cracks into 2 uops and breaks compare+branch fusion). */
     unsigned ra = s390x_operand(l, cv->a, l->t0);
     unsigned rb = s390x_operand(l, cv->b, l->t1);
     if (s390x_is_i32(left->type)) { s390x_extend_for_64(s, l->t0, ra, left->type); ra = l->t0; }
@@ -1779,6 +1963,23 @@ static void s390x_emit_cmp(S390xLayout *l, const AirValue *cv, AirCc *cc_out) {
 
 static int s390x_val_live_at(const S390xLayout *l, unsigned val_id, unsigned cur_id) {
   if (val_id >= cur_id) return 0;
+  if (l->a->spill[val_id] == S390X_ARG_FOLDED) {
+    if (val_id < l->blk_start) return 0;
+    for (unsigned j = val_id + 1u; j < cur_id; j++)
+      if (l->a->last[j] && s390x_clobbers(l->f->v[j].op)) return 0;
+    return 1;
+  }
+  if (l->a->spill[val_id] == S390X_VGET_FOLDED) {
+    if (val_id < l->blk_start) return 0;
+    int8_t vreg = l->var_reg[l->f->v[val_id].imm];
+    for (unsigned j = val_id + 1u; j < cur_id; j++) {
+      if (l->a->reg[j] == (int)vreg) return 0;
+      if (l->a->last[j] && l->f->v[j].op == AIR_VSET &&
+          l->f->v[j].imm < 256u && l->var_reg[l->f->v[j].imm] == vreg)
+        return 0;
+    }
+    return 1;
+  }
   int r = l->a->reg[val_id];
   if (r < 0) {
     return l->a->spill[val_id] >= 0 ||
@@ -1801,7 +2002,7 @@ static int s390x_val_live_at(const S390xLayout *l, unsigned val_id, unsigned cur
 static int s390x_direct_value(S390xLayout *l, unsigned id) {
   const AirValue *v = &l->f->v[id];
   AirS390xCode *s = l->s;
-  int fp_dst = l->a->reg[id] >= 0 && v->type == AIR_F64;
+  int fp_dst = l->a->reg[id] >= 0 && air_is_float_type(v->type);
   unsigned dst = l->a->reg[id] >= 0 && !fp_dst ? (unsigned)l->a->reg[id] : l->t0;
   switch (v->op) {
   case AIR_FRAME_ADDR:
@@ -1809,11 +2010,16 @@ static int s390x_direct_value(S390xLayout *l, unsigned id) {
       s390x_addr(s, dst, l->sp, (int64_t)l->frame + (int64_t)v->imm, l->tmp);
     break;
   case AIR_VGET:
+    if (l->a->spill[id] == S390X_VGET_FOLDED) return 1;
     if (v->imm < 256u && l->var_reg[v->imm] >= 0) {
       if (s390x_is_i32(v->type) && s390x_is_i32(l->f->vars[v->imm].type))
         s390x_mov32(s, dst, (unsigned)l->var_reg[v->imm]);
       else
         s390x_mov(s, dst, (unsigned)l->var_reg[v->imm]);
+      break;
+    }
+    if (!fp_dst) {
+      s390x_stack(l, 1, dst, l->vars + (unsigned)v->imm * 8u, 0);
       break;
     }
     return 0;
@@ -1833,8 +2039,9 @@ static int s390x_direct_value(S390xLayout *l, unsigned id) {
   case AIR_LOAD: case AIR_STORE: {
     int load = v->op == AIR_LOAD;
     unsigned mw = (unsigned)v->aux & 15u;
-    int fp = load ? fp_dst : (v->aux & 32) &&
-                             l->f->v[v->b].type == AIR_F64 && l->a->reg[v->b] >= 0;
+    int fp = load ? (fp_dst && (mw == 4u || mw == 8u))
+                  : ((v->aux & 32) && air_is_float_type(l->f->v[v->b].type) &&
+                     l->a->reg[v->b] >= 0 && (mw == 4u || mw == 8u));
     S390xAddrMode am;
     int matched = (l->f->v[v->a].op == AIR_FRAME_ADDR ||
                    l->a->spill[v->a] == S390X_ADDR_FOLDED) &&
@@ -1902,6 +2109,7 @@ static int s390x_direct_value(S390xLayout *l, unsigned id) {
     return !s->failed;
   }
   case AIR_ARG:
+    if (l->a->spill[id] == S390X_ARG_FOLDED) return 1;
     if (v->imm < 32 && (l->arg_live_mask & (1u << v->imm))) {
       if (l->arg_live_fp[v->imm])
         s390x_bitcast_f2i(s, dst, l->arg_live_reg[v->imm], v->type == AIR_F32);
@@ -2657,9 +2865,13 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
   }
   case AIR_CALL:
     if (!s390x_call(l, v)) return 0;
+    s390x_save_call_pins(l, 1);
+    if (l->f->calls[v->aux].ret_f64 && l->a->reg[id] >= 0 && air_is_float_type(v->type)) {
+      s390x_fmov(s, (unsigned)l->a->reg[id], l->fp_ret);
+      return 1;
+    }
     if (l->f->calls[v->aux].ret_f64) s390x_bitcast_f2i(s, x, l->fp_ret, v->type == AIR_F32);
     else s390x_mov(s, x, l->int_ret);
-    s390x_save_call_pins(l, 1);
     break;
   case AIR_RAW_ASM: {
     AirRawAsm *a = &l->f->asms[v->aux];
@@ -2797,6 +3009,84 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     s390x_mvst(s, 2u, 3u);                         /* mvst r2, r3 */
     s390x_ri(s, 0xa7u, 1u, 0x4u, (int16_t)-2);     /* brc 1 (CC=3 partial), .-4 */
     s390x_mov(s, x, 2u);
+    break;
+  }
+  case AIR_BLIT_KEY8: {
+    /* Color-keyed 8-bit blit: x=dst (preserved as return), y=src, v->c=len, imm=key.
+     * On z13+ VX (incl. z17): 32B/iter VLM+VCEQB+VSEL+VSTM + 16B + scalar tail.
+     * Only uses %v16..%v23 so leaf %v24..%v31 spill bank stays 100% untouched! */
+    unsigned dst = 2u, src = 3u, rem = 4u, ch = 5u;
+    uint8_t key = (uint8_t)(v->imm & 0xffu);
+    s390x_read(l, v->c, rem);
+    s390x_mov(s, dst, x);
+    s390x_mov(s, src, y);
+    s390x_rre(s, 0xb902u, rem, rem);                   /* ltgr rem, rem */
+    unsigned br_le0 = s->len;
+    s390x_ri(s, 0xa7u, 12u, 0x4u, 0);                  /* brc 12 (LE 0), done */
+    if (l->f->target_features & AIR_FEATURE_S390_VX) {
+      s390x_vrepi(s, 18u, (int16_t)(int8_t)key, 0u);   /* vrepib v18, key */
+      /* 32B/iter unrolled dual-vector loop */
+      unsigned l32 = s->len;
+      s390x_cmp_imm(s, rem, 32u, AIR_CC_ULT);
+      unsigned br_t16 = s->len;
+      s390x_ri(s, 0xa7u, 4u, 0x4u, 0);                 /* brc 4 (LT), tail16 */
+      s390x_vlm(s, 16u, 17u, src, 0u);                 /* vlm v16,v17,0(src) */
+      s390x_vlm(s, 20u, 21u, dst, 0u);                 /* vlm v20,v21,0(dst) */
+      s390x_vrr_b(s, 0xf8u, 22u, 16u, 18u, 0u, 0u);    /* vceqb v22,v16,v18 */
+      s390x_vrr_b(s, 0xf8u, 23u, 17u, 18u, 0u, 0u);    /* vceqb v23,v17,v18 */
+      s390x_vsel(s, 16u, 20u, 16u, 22u);               /* vsel v16,v20,v16,v22 */
+      s390x_vsel(s, 17u, 21u, 17u, 23u);               /* vsel v17,v21,v17,v23 */
+      s390x_vstm(s, 16u, 17u, dst, 0u);                /* vstm v16,v17,0(dst) */
+      s390x_ri(s, 0xa7u, src, 0xbu, 32);               /* aghi src, 32 */
+      s390x_ri(s, 0xa7u, dst, 0xbu, 32);               /* aghi dst, 32 */
+      s390x_ri(s, 0xa7u, rem, 0xbu, -32);              /* aghi rem, -32 */
+      s390x_ri(s, 0xa7u, 15u, 0x4u, (int16_t)(((int)l32 - (int)s->len) / 2));
+      unsigned t16_at = s->len;
+      int16_t f16 = (int16_t)(((int)t16_at - (int)br_t16) / 2);
+      s->bytes[br_t16 + 2] = (uint8_t)((f16 >> 8) & 0xffu);
+      s->bytes[br_t16 + 3] = (uint8_t)(f16 & 0xffu);
+      /* Optional 16B chunk */
+      s390x_cmp_imm(s, rem, 16u, AIR_CC_ULT);
+      unsigned br_ts = s->len;
+      s390x_ri(s, 0xa7u, 4u, 0x4u, 0);                 /* brc 4 (LT), scalar */
+      s390x_vrx(s, 0x06u, 16u, src, 0u, 0u);           /* vl v16, 0(src) */
+      s390x_vrx(s, 0x06u, 20u, dst, 0u, 0u);           /* vl v20, 0(dst) */
+      s390x_vrr_b(s, 0xf8u, 22u, 16u, 18u, 0u, 0u);    /* vceqb v22,v16,v18 */
+      s390x_vsel(s, 16u, 20u, 16u, 22u);               /* vsel v16,v20,v16,v22 */
+      s390x_vrx(s, 0x0eu, 16u, dst, 0u, 0u);           /* vst v16, 0(dst) */
+      s390x_ri(s, 0xa7u, src, 0xbu, 16);
+      s390x_ri(s, 0xa7u, dst, 0xbu, 16);
+      s390x_ri(s, 0xa7u, rem, 0xbu, -16);
+      unsigned ts_at = s->len;
+      int16_t fs = (int16_t)(((int)ts_at - (int)br_ts) / 2);
+      s->bytes[br_ts + 2] = (uint8_t)((fs >> 8) & 0xffu);
+      s->bytes[br_ts + 3] = (uint8_t)(fs & 0xffu);
+    }
+    /* Scalar tail (0..15 bytes on VX, or full length on non-VX) */
+    unsigned sloop = s->len;
+    s390x_rre(s, 0xb902u, rem, rem);                   /* ltgr rem, rem */
+    unsigned br_done = s->len;
+    s390x_ri(s, 0xa7u, 8u, 0x4u, 0);                   /* brc 8 (EQ), done */
+    s390x_rxy(s, 0xe3u, 0x90u, ch, 0u, src, 0);        /* llgc ch, 0(src) */
+    s390x_cmp_imm(s, ch, (uint64_t)key, AIR_CC_EQ);
+    unsigned br_skip = s->len;
+    s390x_ri(s, 0xa7u, 8u, 0x4u, 0);                   /* brc 8 (EQ), skip */
+    s390x_rx(s, 0x42u, ch, 0u, dst, 0);                /* stc ch, 0(dst) */
+    unsigned skip_at = s->len;
+    int16_t fsk = (int16_t)(((int)skip_at - (int)br_skip) / 2);
+    s->bytes[br_skip + 2] = (uint8_t)((fsk >> 8) & 0xffu);
+    s->bytes[br_skip + 3] = (uint8_t)(fsk & 0xffu);
+    s390x_ri(s, 0xa7u, src, 0xbu, 1);
+    s390x_ri(s, 0xa7u, dst, 0xbu, 1);
+    s390x_ri(s, 0xa7u, rem, 0xbu, -1);
+    s390x_ri(s, 0xa7u, 15u, 0x4u, (int16_t)(((int)sloop - (int)s->len) / 2));
+    unsigned done_at = s->len;
+    int16_t fdn = (int16_t)(((int)done_at - (int)br_done) / 2);
+    s->bytes[br_done + 2] = (uint8_t)((fdn >> 8) & 0xffu);
+    s->bytes[br_done + 3] = (uint8_t)(fdn & 0xffu);
+    int16_t fle = (int16_t)(((int)done_at - (int)br_le0) / 2);
+    s->bytes[br_le0 + 2] = (uint8_t)((fle >> 8) & 0xffu);
+    s->bytes[br_le0 + 3] = (uint8_t)(fle & 0xffu);
     break;
   }
   case AIR_BOUNDS_CHECK: {
@@ -3003,6 +3293,10 @@ static unsigned s390x_emit_masked_branch(S390xLayout *l, const AirBlock *b) {
 }
 
 static int s390x_live_gpr(const S390xLayout *l, unsigned id) {
+  if (l->a->spill[id] == S390X_VGET_FOLDED)
+    return (int)l->var_reg[l->f->v[id].imm];
+  if (l->a->spill[id] == S390X_ARG_FOLDED)
+    return (int)l->arg_live_reg[l->f->v[id].imm];
   if (l->a->reg[id] > 0) return l->a->reg[id];
   const AirValue *v = &l->f->v[id];
   if (v->op == AIR_ARG && v->imm < 32u &&
@@ -3205,11 +3499,15 @@ static int s390x_generate_mode(const AirFunction *f, AirAllocation *a, AirS390xO
     case AIR_NEXT: break;
     case AIR_RET:
       if (!tail_returned) {
-        s390x_read(&l, b->result, l.int_ret);
-        if (s390x_is_i32(f->v[b->result].type))
-          s390x_extend_for_64(s, l.int_ret, l.int_ret, f->v[b->result].type);
-        if (f->ret_f64)
-          s390x_bitcast_i2f(s, l.fp_ret, l.int_ret, f->v[b->result].type == AIR_F32, l.tmp);
+        if (f->ret_f64 && l.a->reg[b->result] >= 0 && air_is_float_type(f->v[b->result].type)) {
+          s390x_fmov(s, l.fp_ret, (unsigned)l.a->reg[b->result]);
+        } else {
+          s390x_read(&l, b->result, l.int_ret);
+          if (s390x_is_i32(f->v[b->result].type))
+            s390x_extend_for_64(s, l.int_ret, l.int_ret, f->v[b->result].type);
+          if (f->ret_f64)
+            s390x_bitcast_i2f(s, l.fp_ret, l.int_ret, f->v[b->result].type == AIR_F32, l.tmp);
+        }
         if (frameless) s390x_return(&l);
         else s390x_epilogue(&l);
       }

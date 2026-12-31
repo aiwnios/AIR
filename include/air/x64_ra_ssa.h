@@ -371,7 +371,7 @@ static int x64ra_roles(const AirFunction *f,unsigned i,X64Layout *l,unsigned *gm
   case AIR_ATOMIC_RMW:case AIR_ATOMIC_CAS:
     *gm=1u<<0;return 1;
   case AIR_MEMCHR:case AIR_STRLEN:case AIR_BOUNDS_CHECK:
-  case AIR_BYTE_XLAT:case AIR_BYTE_SCAN_LUT:case AIR_CUSE:case AIR_STRCPY:*gm=x64_call_clobber_gprs();*xm=0xffff;return 1;
+  case AIR_BYTE_XLAT:case AIR_BYTE_SCAN_LUT:case AIR_CUSE:case AIR_STRCPY:case AIR_BLIT_KEY8:*gm=x64_call_clobber_gprs();*xm=0xffff;return 1;
   case AIR_GF2P8AFFINE:case AIR_CLMUL:*xm=0x3u;return 1;
   case AIR_PREFETCH:case AIR_MEMCPY_SMALL:case AIR_MEMSET_SMALL:case AIR_MEMCMP_SMALL:
   case AIR_X64_PAUSE:case AIR_SYSV_VA_START:case AIR_STACK_ALLOC:case AIR_STACK_SAVE:

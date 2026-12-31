@@ -1729,6 +1729,38 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
         snprintf(cur_bb, sizeof cur_bb, "scp_d_%u", i);
         break;
       }
+      case AIR_BLIT_KEY8: {
+        unsigned ta = ++tmp_seq, tb = ++tmp_seq, tc = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
+        lb_coerce_to_i64(&buf, tc, v->c, f->v[v->c].type);
+        unsigned key = (unsigned)(v->imm & 0xffu);
+        lb_printf(&buf,
+                  "  %%bk_d%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  %%bk_s%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  br label %%bk_l%u\n"
+                  "bk_l%u:\n"
+                  "  %%bki%u = phi i64 [ 0, %%%s ], [ %%bkn%u, %%bk_b%u ]\n"
+                  "  %%bko%u = icmp ult i64 %%bki%u, %%ci%u\n"
+                  "  br i1 %%bko%u, label %%bk_b%u, label %%bk_e%u\n"
+                  "bk_b%u:\n"
+                  "  %%bkps%u = getelementptr inbounds i8, ptr %%bk_s%u, i64 %%bki%u\n"
+                  "  %%bkpd%u = getelementptr inbounds i8, ptr %%bk_d%u, i64 %%bki%u\n"
+                  "  %%bks%u = load i8, ptr %%bkps%u, align 1\n"
+                  "  %%bkd%u = load i8, ptr %%bkpd%u, align 1\n"
+                  "  %%bkeq%u = icmp eq i8 %%bks%u, %u\n"
+                  "  %%bkres%u = select i1 %%bkeq%u, i8 %%bkd%u, i8 %%bks%u\n"
+                  "  store i8 %%bkres%u, ptr %%bkpd%u, align 1\n"
+                  "  %%bkn%u = add i64 %%bki%u, 1\n"
+                  "  br label %%bk_l%u\n"
+                  "bk_e%u:\n"
+                  "  %%v%u = add i64 %%ci%u, 0\n",
+                  i, ta, i, tb, i, i, i, cur_bb, i, i, i, i, tc, i, i, i,
+                  i, i, i, i, i, i, i, i, i, i, i, i, i, key, i, i, i, i,
+                  i, i, i, i, i, i, i, ta);
+        snprintf(cur_bb, sizeof cur_bb, "bk_e%u", i);
+        break;
+      }
       case AIR_BYTE_SCAN_LUT: {
         unsigned ta = ++tmp_seq, tb = ++tmp_seq;
         lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);

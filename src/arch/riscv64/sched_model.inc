@@ -48,4 +48,5 @@ static const AirSchedOpCost sched_costs_rv64[AIR_OP_COUNT] = {
   [AIR_BYTE_XLAT] = {8, 12, 4, UNIT_MEM}, [AIR_BYTE_SCAN_LUT] = {8, 12, 4,
     UNIT_MEM},
   [AIR_CUSE] = {10, 12, 4, UNIT_MEM}, [AIR_STRCPY] = {8, 12, 4, UNIT_MEM},
+  [AIR_BLIT_KEY8] = {6, 8, 4, UNIT_MEM},
 };

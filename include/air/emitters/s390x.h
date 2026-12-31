@@ -644,6 +644,23 @@ static inline void s390x_vrep(AirS390xCode *s, unsigned v1, unsigned v3,
                ((uint64_t)(m4 & 15u) << 12) | ((uint64_t)rxb << 8) | 0x4du;
   s390x_emit48(s, w);
 }
+/* Vector Replicate Immediate (VREPI, 0xE745, VRI-a): m3=0 byte, 1 hw, 2 w, 3 dw. */
+static inline void s390x_vrepi(AirS390xCode *s, unsigned v1, int16_t i2, unsigned m3) {
+  unsigned rxb = s390x_vrxb(v1, 0, 0, 0);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(v1 & 15u) << 36) |
+               ((uint64_t)(uint16_t)i2 << 16) | ((uint64_t)(m3 & 15u) << 12) |
+               ((uint64_t)rxb << 8) | 0x45u;
+  s390x_emit48(s, w);
+}
+/* Vector Select (VSEL, 0xE78D, VRR-e): v1 = (v2 & v4) | (v3 & ~v4). */
+static inline void s390x_vsel(AirS390xCode *s, unsigned v1, unsigned v2,
+                              unsigned v3, unsigned v4) {
+  unsigned rxb = s390x_vrxb(v1, v2, v3, v4);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(v1 & 15u) << 36) |
+               ((uint64_t)(v2 & 15u) << 32) | ((uint64_t)(v3 & 15u) << 28) |
+               ((uint64_t)(v4 & 15u) << 12) | ((uint64_t)rxb << 8) | 0x8du;
+  s390x_emit48(s, w);
+}
 /* z15 VXE2 Vector String Search (VSTRS, 0xE78B, VRR-d). */
 static inline void s390x_vstrs(AirS390xCode *s, unsigned v1, unsigned v2,
                                unsigned v3, unsigned v4, unsigned m5, unsigned m6) {

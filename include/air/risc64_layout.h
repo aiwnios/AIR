@@ -6,6 +6,7 @@
 #include "block_cfg.h"
 #include "block_loop_info.h"
 #include "cfg_wide_liveness.h"
+#include "coproc.h"
 #include "atomic_rmw.h"
 #include "emitters/risc64.h"
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
@@ -1011,7 +1012,38 @@ static int risc_promote_vars(RiscLayout *l) {
     unsigned nw = (f->nvars + 63u) / 64u;
     uint64_t *interf = NULL;
     uint64_t crosses_call[16] = {0};
-    if (use_graph) {
+    int risc_cop_done = 0;
+    if (use_graph && f->nvars >= 2u && f->nvars <= 256u) {
+      int has_clob = 0;
+      for (unsigned i = 0; i < f->nv && !has_clob; i++)
+        if (a->last[i] && risc_clobbers(f->v[i].op)) has_clob = 1;
+      if (!has_clob) {
+        const uint64_t (*src_intf)[4] = NULL;
+        uint64_t local_intf[256][4];
+        const AirCoprocOps *cop = air_get_coproc_ops();
+        if (f->precomputed_interf &&
+            (f->precomputed_interf_nv == (f->nvars | 0x80000000u) ||
+             (f->precomputed_interf_nv == f->nvars && !f->use_cfg_analysis &&
+              !f->loop_vectorize && !f->enable_unroll))) {
+          src_intf = (const uint64_t (*)[4])f->precomputed_interf;
+        } else if (cop && cop->liveness_and_interference &&
+                   cop->liveness_and_interference(local_intf, f, a, f->nvars)) {
+          src_intf = (const uint64_t (*)[4])local_intf;
+        }
+        if (src_intf) {
+          interf = (uint64_t *)calloc((size_t)f->nvars * nw, sizeof *interf);
+          if (interf) {
+            for (unsigned u = 0; u < f->nvars; u++) {
+              for (unsigned wi = 0; wi < nw; wi++)
+                interf[(size_t)u * nw + wi] = src_intf[u][wi];
+              interf[(size_t)u * nw + (u >> 6)] &= ~(1ULL << (u & 63));
+            }
+            risc_cop_done = 1;
+          }
+        }
+      }
+    }
+    if (use_graph && !risc_cop_done) {
       size_t blk_words = (size_t)f->nb * nw;
       uint64_t *gen = (uint64_t *)calloc(blk_words, sizeof *gen);
       uint64_t *kill = (uint64_t *)calloc(blk_words, sizeof *kill);
@@ -3429,6 +3461,40 @@ static void risc_emit_cuse(RiscLayout *l, const AirValue *v) {
   risc_addr(s, l->sp, l->sp, 32, T);
 }
 
+static void risc_emit_blit_key8(RiscLayout *l, const AirValue *v) {
+  AirRiscCode *s = l->s;
+  unsigned D = l->t0, S = l->t1, Len = l->t2, T = l->t3, X = l->tmp;
+  unsigned rel = s->rv ? 2u : 1u;
+  uint8_t key = (uint8_t)(v->imm & 0xffu);
+  risc_read(l, v->c, Len);
+  risc_addr(s, l->sp, l->sp, -16, X);
+  risc_mem(s, 0, D, l->sp, 0, 8, 0, 0, X); /* save orig dst */
+  unsigned loop = s->len;
+  risc_skip(s, Len, 1, rel);
+  unsigned j_done = s->len;
+  risc_relative(s, X, 1);
+  risc_mem(s, 1, T, S, 0, 1, 0, 0, X);
+  risc_imm(s, X, (uint64_t)key);
+  risc_icmp(s, X, T, X, AIR_CC_NE);
+  risc_skip(s, X, 1, rel);
+  unsigned j_skip = s->len;
+  risc_relative(s, X, 1);
+  risc_mem(s, 0, T, D, 0, 1, 0, 0, X);
+  unsigned skip = s->len;
+  risc_addr(s, S, S, 1, X);
+  risc_addr(s, D, D, 1, X);
+  risc_addr(s, Len, Len, -1, X);
+  unsigned j_back = s->len;
+  risc_relative(s, X, 1);
+  unsigned done = s->len;
+  if (!risc_patch_relative(s->bytes + j_done, s->rv, (int64_t)done - (int64_t)j_done) ||
+      !risc_patch_relative(s->bytes + j_skip, s->rv, (int64_t)skip - (int64_t)j_skip) ||
+      !risc_patch_relative(s->bytes + j_back, s->rv, (int64_t)loop - (int64_t)j_back))
+    s->failed = 1;
+  risc_mem(s, 1, D, l->sp, 0, 8, 0, 0, X);
+  risc_addr(s, l->sp, l->sp, 16, X);
+}
+
 static void risc_emit_strcpy(RiscLayout *l) {
   AirRiscCode *s = l->s;
   unsigned D = l->t0, S = l->t1, T = l->t2, X = l->tmp;
@@ -4159,6 +4225,9 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     break;
   case AIR_STRCPY:
     risc_emit_strcpy(l);
+    break;
+  case AIR_BLIT_KEY8:
+    risc_emit_blit_key8(l, v);
     break;
   case AIR_CALL:
     if (!risc_call(l, v)) return 0;

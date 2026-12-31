@@ -1001,7 +1001,7 @@ static inline void x64_ps_op(X64Stream *s, unsigned op, unsigned dst, unsigned s
 static inline void x64_pd_op(X64Stream *s, unsigned op, unsigned dst, unsigned src) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
   if (s->use_vex_sse) {
-    unsigned nds = (op == 0x51 || op == 0x2e || op == 0x2f || op == 0x28 || op == 0x5a) ? 0u : dst;
+    unsigned nds = (op == 0x51 || op == 0x2e || op == 0x2f || op == 0x28 || op == 0x5a || op == 0x6f) ? 0u : dst;
     x64_vex128_sib_w(s, dst, nds, src, 0, 1, 1, 0);
     x64_put(s, op, 1);
   } else {
@@ -1942,6 +1942,62 @@ static inline void x64_strcpy(X64Stream *s, unsigned out, unsigned D,
   x64_patch_jump(s, back, loop);
   x64_patch_jump(s, to_done, s->len);
   x64_mov(s, out, D);
+}
+
+/* SSE2 16B/iter color-keyed 8-bit blit: copies S[i] -> D[i] when S[i] != key.
+ * All 5 registers (out, D, S, Len, T) must be distinct; clobbers xmm0..xmm3. */
+static inline void x64_blit_key8(X64Stream *s, unsigned out, unsigned D,
+                                 unsigned S, unsigned Len, unsigned T,
+                                 uint8_t key) {
+  x64_mov(s, out, D);
+  x64_test_rr(s, Len, Len);
+  unsigned to_zero = x64_jcc_rel32(s, 0xeu); /* jle done */
+  if (key == 0xffu) {
+    x64_pd_op(s, 0x74, 2, 2); /* pcmpeqb xmm2, xmm2 -> all 0xff */
+  } else {
+    x64_imm(s, T, (uint64_t)key * UINT64_C(0x0101010101010101));
+    x64_put(s, 0x66, 1);
+    x64_put(s, x64_rex(0, T), 1);
+    x64_put(s, 0x0f, 1);
+    x64_put(s, 0x6e, 1);
+    x64_put(s, x64_modrm(2, T), 1);
+    x64_pd_op(s, 0x6c, 2, 2); /* punpcklqdq xmm2, xmm2 */
+  }
+  unsigned vloop = s->len;
+  x64_alu_imm32(s, 7, Len, 16);
+  unsigned to_tail = x64_jcc_rel32(s, 0x2u); /* jb tail */
+  x64_movdqu_ldst(s, 0, S, 0, 0); /* xmm0 = src[0..15] */
+  x64_movdqu_ldst(s, 1, D, 0, 0); /* xmm1 = dst[0..15] */
+  x64_pd_op(s, 0x28, 3, 0);       /* movapd xmm3, xmm0 */
+  x64_pd_op(s, 0x74, 3, 2);       /* pcmpeqb xmm3, xmm2 (ff where src==key) */
+  x64_pd_op(s, 0xdb, 1, 3);       /* pand xmm1, xmm3 (keep dst where key) */
+  x64_pd_op(s, 0xdf, 3, 0);       /* pandn xmm3, xmm0 (keep src where !key) */
+  x64_pd_op(s, 0xeb, 1, 3);       /* por xmm1, xmm3 */
+  x64_movdqu_ldst(s, 1, D, 0, 1); /* dst[0..15] = xmm1 */
+  x64_alu_imm32(s, 0, S, 16);
+  x64_alu_imm32(s, 0, D, 16);
+  x64_alu_imm32(s, 0, Len, -16);
+  unsigned vback = x64_jmp_rel32(s);
+  x64_patch_jump(s, vback, vloop);
+  unsigned tail = s->len;
+  x64_patch_jump(s, to_tail, tail);
+  unsigned sloop = s->len;
+  x64_test_rr(s, Len, Len);
+  unsigned to_done = x64_jcc_rel32(s, 0x4u); /* jz done */
+  x64_load_mem(s, T, S, 0, 1, 0);
+  x64_alu_imm32(s, 7, T, (int32_t)key);
+  unsigned to_skip = x64_jcc_rel32(s, 0x4u); /* je skip */
+  x64_store_mem(s, D, 0, T, 1);
+  unsigned skip = s->len;
+  x64_patch_jump(s, to_skip, skip);
+  x64_alu_imm32(s, 0, S, 1);
+  x64_alu_imm32(s, 0, D, 1);
+  x64_alu_imm32(s, 0, Len, -1);
+  unsigned sback = x64_jmp_rel32(s);
+  x64_patch_jump(s, sback, sloop);
+  unsigned done = s->len;
+  x64_patch_jump(s, to_done, done);
+  x64_patch_jump(s, to_zero, done);
 }
 
 /* Hardware Intel GFNI 8x8 GF(2) affine byte-matrix transform:

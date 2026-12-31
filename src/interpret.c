@@ -22,6 +22,7 @@ static int scalar_op(AirOp op) {
   case AIR_BYTE_SCAN_LUT:
   case AIR_CUSE:
   case AIR_STRCPY:
+  case AIR_BLIT_KEY8:
   case AIR_SEXT: case AIR_ZEXT:
   case AIR_ADD: case AIR_SUB: case AIR_MUL:
   case AIR_SDIV: case AIR_SMOD: case AIR_UDIV: case AIR_UMOD:
@@ -68,6 +69,8 @@ static int scalar_operands(const AirFunction *f, const AirValue *v) {
     return word_type(v->type) && word_type(a->type) && word_type(b->type) && word_type(c->type) && v->imm >= 1u && v->imm <= 255u;
   case AIR_STRCPY:
     return word_type(v->type) && word_type(a->type) && word_type(b->type);
+  case AIR_BLIT_KEY8:
+    return word_type(v->type) && word_type(a->type) && word_type(b->type) && word_type(c->type) && v->imm <= 255u;
   case AIR_BYTE_XLAT:
     return word_type(v->type) && word_type(a->type) && word_type(b->type) && word_type(c->type);
   case AIR_BYTE_SCAN_LUT:
@@ -127,7 +130,7 @@ AirInterpretStatus air_scalar_validate_memory(const AirFunction *f, size_t guest
     if (!scalar_type(v->type) || (!scalar_op(v->op) &&
         !(guest_bytes && (v->op == AIR_LOAD || v->op == AIR_STORE ||
                           v->op == AIR_MEMCHR || v->op == AIR_STRLEN ||
-                          v->op == AIR_BYTE_XLAT || v->op == AIR_BYTE_SCAN_LUT || v->op == AIR_CUSE || v->op == AIR_STRCPY))))
+                          v->op == AIR_BYTE_XLAT || v->op == AIR_BYTE_SCAN_LUT || v->op == AIR_CUSE || v->op == AIR_STRCPY || v->op == AIR_BLIT_KEY8))))
       return AIR_INTERPRET_UNSUPPORTED;
   }
 
@@ -318,6 +321,20 @@ static AirInterpretStatus air_interpret_memory_impl(const AirFunction *f,
           dp++;
         }
         x = (uint64_t)dp;
+        break;
+      }
+      case AIR_BLIT_KEY8: {
+        size_t dp = (size_t)a, sp = (size_t)rhs, len = (size_t)scratch[v->c - b->start];
+        if (dp > guest_bytes || guest_bytes - dp < len ||
+            sp > guest_bytes || guest_bytes - sp < len) {
+          status = AIR_INTERPRET_MEMORY_BOUNDS; goto done;
+        }
+        uint8_t key = (uint8_t)(v->imm & 0xffu);
+        for (size_t idx = 0; idx < len; idx++) {
+          uint8_t ch = guest[sp + idx];
+          if (ch != key) guest[dp + idx] = ch;
+        }
+        x = a;
         break;
       }
       case AIR_BYTE_SCAN_LUT: {

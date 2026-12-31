@@ -659,6 +659,7 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
     case AIR_BYTE_SCAN_LUT:
     case AIR_CUSE:
     case AIR_STRCPY:
+    case AIR_BLIT_KEY8:
     case AIR_MEMCPY_SMALL:
     case AIR_MEMCMP_SMALL:
     case AIR_MEMCHR:
@@ -1115,7 +1116,7 @@ static unsigned air_aa_bitset_private_dse(AirFunction *f,
     if (v->op == AIR_LADDR || v->op == AIR_STACK_ALLOC ||
         v->op == AIR_WASM_TRY || v->op == AIR_WASM_LONGJMP ||
         v->op == AIR_MEMCHR || v->op == AIR_STRLEN ||
-        v->op == AIR_BYTE_XLAT || v->op == AIR_BYTE_SCAN_LUT || v->op == AIR_CUSE || v->op == AIR_STRCPY ||
+        v->op == AIR_BYTE_XLAT || v->op == AIR_BYTE_SCAN_LUT || v->op == AIR_CUSE || v->op == AIR_STRCPY || v->op == AIR_BLIT_KEY8 ||
         v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
         v->op == AIR_BITOP || v->op == AIR_X64_ATOMIC_LOAD ||
         v->op == AIR_X64_ATOMIC_EXCHANGE)

@@ -228,6 +228,7 @@ static void test_scalar_ext(uint32_t tf) {
     jit_free((void *)fn, mc.size);
     air_machine_code_dispose(&mc);
   }
+
 }
 
 /* ---- 3. 128-bit Vector ops (s390x z13/z14 VX/VXE + RV64 RVV 1.0) ---- */
@@ -352,6 +353,7 @@ static void test_vec128(uint32_t tf, int test_f32) {
     jit_free((void *)fn, mc.size);
     air_machine_code_dispose(&mc);
   }
+
 }
 
 /* ---- 4. Live VPlan autovectorization execution (RVV 1.0, z13 VX, NEON, x64) ---- */
@@ -926,6 +928,128 @@ static void test_hw_intrinsics(uint32_t tf) {
     jit_free((void *)fn, mc.size);
     air_machine_code_dispose(&mc);
   }
+
+  /* 13. AIR_BLIT_KEY8: color-keyed 8-bit blit (s390x 32B/16B VX VCEQB+VSEL, x64 SSE2). */
+  {
+    AirValue v[] = {
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 2},
+      {.op = AIR_BLIT_KEY8, .type = AIR_U64, .a = 0, .b = 1, .c = 2, .imm = 0xffu},
+    };
+    AirBlock b = {.start = 0, .end = 4, .exit = AIR_RET, .result = 3};
+    AirFunction f = {.v = v, .nv = 4, .block = &b, .nb = 1, .argc = 3,
+                     .target_features = tf, .march_explicit = 1};
+    AirMachineCode mc;
+    typedef uint8_t *(*Fn)(uint8_t *, const uint8_t *, uint64_t);
+    Fn fn = (Fn)compile_fn(&f, &mc);
+    static const size_t lens[] = {0, 1, 7, 15, 16, 17, 31, 32, 33, 48, 63, 64, 97};
+    for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+      size_t n = lens[li];
+      uint8_t dst[128], src[128], ref[128];
+      for (size_t k = 0; k < 128; k++) {
+        dst[k] = ref[k] = (uint8_t)(0x40u + (k & 31u));
+        src[k] = ((k % 3u) == 0u || k == n - 1u) ? 0xffu : (uint8_t)(k & 15u);
+      }
+      for (size_t k = 0; k < n; k++)
+        if (src[k] != 0xffu) ref[k] = src[k];
+      assert(fn(dst, src, (uint64_t)n) == dst);
+      assert(memcmp(dst, ref, 128) == 0);
+    }
+#if defined(__s390x__)
+    if (tf & AIR_FEATURE_S390_VX) {
+      int has_vceqb = 0, has_vsel = 0;
+      for (size_t k = 0; k + 6 <= mc.size; k += 2) {
+        if (mc.bytes[k] == 0xe7u && mc.bytes[k + 5] == 0xf8u) has_vceqb = 1;
+        if (mc.bytes[k] == 0xe7u && mc.bytes[k + 5] == 0x8du) has_vsel = 1;
+      }
+      assert(has_vceqb && has_vsel);
+    }
+#endif
+    jit_free((void *)fn, mc.size);
+    air_machine_code_dispose(&mc);
+  }
+}
+
+static void test_compile_batch(uint32_t tf) {
+  /* Compile 40 multi-block, 8-AirVar loop+diamond functions in one
+   * air_compile_batch() call (exercises E4=32 wave batching + UPT on IBM z17
+   * NNPA, SIMT-1024 on CUDA when AIR_CUDA_COPROC>=1, and precomputed_interf
+   * consumption across x86-64 / AArch64 / RV64 / s390x). */
+  enum { BCNT = 40 };
+  static uint8_t pf[2] = {0, 0};
+  AirFunction fns[BCNT];
+  AirFunction *ptrs[BCNT];
+  AirMachineCode codes[BCNT];
+  AirRelocs rels[BCNT];
+  AirCompileError errs[BCNT];
+  memset(fns, 0, sizeof fns);
+  memset(codes, 0, sizeof codes);
+  memset(rels, 0, sizeof rels);
+  memset(errs, 0, sizeof errs);
+
+  for (unsigned fi = 0; fi < BCNT; fi++) {
+    AirValue *v = calloc(24, sizeof *v);
+    AirBlock *b = calloc(4, sizeof *b);
+    AirVar *vr = calloc(8, sizeof *vr);
+    assert(v && b && vr);
+    for (unsigned vi = 0; vi < 8u; vi++)
+      vr[vi] = (AirVar){.type = AIR_I64, .uses = 4};
+    uint64_t k0 = 3u + fi, k1 = 17u + 2u * fi;
+    v[0]  = (AirValue){.op = AIR_ARG,  .type = AIR_I64, .imm = 0};
+    v[1]  = (AirValue){.op = AIR_ARG,  .type = AIR_I64, .imm = 1};
+    v[2]  = (AirValue){.op = AIR_IMM,  .type = AIR_I64, .imm = 0};
+    v[3]  = (AirValue){.op = AIR_IMM,  .type = AIR_I64, .imm = k0};
+    v[4]  = (AirValue){.op = AIR_IMM,  .type = AIR_I64, .imm = k1};
+    v[5]  = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = 0, .imm = 0};
+    v[6]  = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = 1, .imm = 1};
+    v[7]  = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = 2, .imm = 2};
+    v[8]  = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = 3, .imm = 3};
+    v[9]  = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = 4, .imm = 4};
+    v[10] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 2};
+    v[11] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 1};
+    v[12] = (AirValue){.op = AIR_ICMP, .type = AIR_BOOL, .a = 10, .b = 11, .aux = AIR_CC_SGE};
+    v[13] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0};
+    v[14] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 3};
+    v[15] = (AirValue){.op = AIR_ADD,  .type = AIR_I64, .a = 13, .b = 14};
+    v[16] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 4};
+    v[17] = (AirValue){.op = AIR_XOR,  .type = AIR_I64, .a = 15, .b = 16};
+    v[18] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = 17, .imm = 0};
+    v[19] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 2};
+    v[20] = (AirValue){.op = AIR_IMM,  .type = AIR_I64, .imm = 1};
+    v[21] = (AirValue){.op = AIR_ADD,  .type = AIR_I64, .a = 19, .b = 20};
+    v[22] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = 21, .imm = 2};
+    v[23] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0};
+    b[0] = (AirBlock){.start = 0,  .end = 10, .exit = AIR_NEXT};
+    b[1] = (AirBlock){.start = 10, .end = 13, .exit = AIR_JNZ, .result = 12, .target = 3};
+    b[2] = (AirBlock){.start = 13, .end = 23, .exit = AIR_JMP, .target = 1};
+    b[3] = (AirBlock){.start = 23, .end = 24, .exit = AIR_RET, .result = 23};
+    fns[fi] = (AirFunction){
+      .v = v, .nv = 24, .vcap = 24,
+      .block = b, .nb = 4, .bcap = 4,
+      .vars = vr, .nvars = 8, .varcap = 8,
+      .argc = 2, .param_f64 = pf, .is_aot = 1,
+      .x64_opt_flags = (host_target() == AIR_TARGET_X64_SYSV) ? AIR_X64_OPT_VAR_HOME_REUSE : 0,
+      .target_features = tf, .march_explicit = 1,
+    };
+    ptrs[fi] = &fns[fi];
+  }
+  assert(air_compile_batch(host_target(), ptrs, codes, rels, errs, BCNT));
+  typedef int64_t (*BatchFn)(int64_t, int64_t);
+  for (unsigned fi = 0; fi < BCNT; fi++) {
+    assert(codes[fi].bytes && codes[fi].size > 0);
+    void *mem = jit_alloc(&codes[fi]);
+    BatchFn fn = (BatchFn)mem;
+    int64_t acc = 42, k0 = (int64_t)(3u + fi), k1 = (int64_t)(17u + 2u * fi);
+    for (int it = 0; it < 19; it++) acc = (acc + k0) ^ k1;
+    assert(fn(42, 19) == acc);
+    jit_free(mem, codes[fi].size);
+    air_machine_code_dispose(&codes[fi]);
+    air_relocs_dispose(&rels[fi]);
+    free(fns[fi].v);
+    free(fns[fi].block);
+    free(fns[fi].vars);
+  }
 }
 
 int main(void) {
@@ -939,11 +1063,13 @@ int main(void) {
   test_scalar_ext(0u);
   test_vplan_autovec(0u);
   test_hw_intrinsics(0u);
+  test_compile_batch(0u);
   if (isa.target_features) {
     test_atomics(isa.target_features);
     test_scalar_ext(isa.target_features);
     test_vplan_autovec(isa.target_features);
     test_hw_intrinsics(isa.target_features);
+    test_compile_batch(isa.target_features);
   }
 #if defined(__s390x__)
   if (isa.target_features & AIR_FEATURE_S390_Z196) {

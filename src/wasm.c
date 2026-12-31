@@ -4047,7 +4047,7 @@ static int wasm_linked_signature(const AirFunction *f,WasmLinkedType *type) {
     case AIR_DATA_ADDR: case AIR_WASM_TRY: case AIR_WASM_LONGJMP:
     case AIR_ATOMIC_CAS: case AIR_ATOMIC_RMW: case AIR_BITOP:
     case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
-    case AIR_MEMCHR: case AIR_STRLEN: case AIR_BYTE_XLAT: case AIR_BYTE_SCAN_LUT: case AIR_CUSE: case AIR_STRCPY:
+    case AIR_MEMCHR: case AIR_STRLEN: case AIR_BYTE_XLAT: case AIR_BYTE_SCAN_LUT: case AIR_CUSE: case AIR_STRCPY: case AIR_BLIT_KEY8:
     case AIR_V128_BIN_MEM: case AIR_V128_LANE_MEM:
     case AIR_STACK_ALLOC: case AIR_STACK_SAVE: case AIR_STACK_RESTORE:
       return 0;

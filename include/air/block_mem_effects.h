@@ -47,7 +47,7 @@ static inline AirOpMemClass air_op_mem_class(AirOp op) {
   case AIR_SMOD:
   case AIR_UMOD:
     return AIR_OP_MEM_TRAP;
-  case AIR_STRCPY: case AIR_BYTE_XLAT: /* Dynamic, multi-address read/write footprint. */
+  case AIR_STRCPY: case AIR_BYTE_XLAT: case AIR_BLIT_KEY8: /* Dynamic, multi-address read/write footprint. */
   case AIR_V256_FMADD_RR: case AIR_SVEC_FMADD: /* Observable FP status, like AIR_FMA. */
   case AIR_V128_FMA_ACCUM_MEM: /* Read/write memory and update FP status. */
   case AIR_FMA: /* Do not move round/status changes across calls or effects. */
