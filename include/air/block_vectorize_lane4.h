@@ -16,6 +16,8 @@
  * registers, and unpacks acc[0..3] in a 1-block exit trampoline. */
 #pragma once
 
+#include "loop_call_tables.h"
+
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1206,26 +1208,9 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
   out.ncir_hazard_certs = 0;
 
   /* Remap call_args / calls outside the loop if any exist. */
-  AirCall *ncalls = NULL;
-  AirCallArg *ncall_args = NULL;
-  if (f->ncalls) {
-    ncalls = (AirCall *)malloc((size_t)f->ncalls * sizeof *ncalls);
-    if (!ncalls) goto fail;
-    memcpy(ncalls, f->calls, (size_t)f->ncalls * sizeof *ncalls);
-    for (unsigned j = 0; j < f->ncalls; ++j)
-    if (ncalls[j].has_vargc_val) ncalls[j].vargc_val = map[ncalls[j].vargc_val];
-    out.calls = ncalls;
-    out.callcap = f->ncalls;
-  }
-  if (f->ncall_args) {
-    ncall_args = (AirCallArg *)malloc((size_t)f->ncall_args * sizeof *ncall_args);
-    if (!ncall_args) goto fail;
-    memcpy(ncall_args, f->call_args, (size_t)f->ncall_args * sizeof *ncall_args);
-    for (unsigned j = 0; j < f->ncall_args; ++j)
-    if (ncall_args[j].val < f->nv) ncall_args[j].val = map[ncall_args[j].val];
-    out.call_args = ncall_args;
-    out.call_argcap = f->ncall_args;
-  }
+  if (!air_loop_stage_calls(&out, f, map)) goto fail;
+  if (f->ncalls) out.callcap = f->ncalls;
+  if (f->ncall_args) out.call_argcap = f->ncall_args;
 
   if (!air_valid(&out)) {
     if (air_cv_reject_trace_on())
@@ -1250,8 +1235,7 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
 
   fail :
   free(body_dead);
-  free(ncalls);
-  free(ncall_args);
+  air_loop_discard_calls(&out, f);
   free(nv);
   free(nb);
   free(map);

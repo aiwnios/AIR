@@ -26,6 +26,7 @@
 #pragma once
 
 #include "block_loop_info.h"
+#include "loop_call_tables.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -378,25 +379,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
     trial.switch_casecap = f->nswitch_cases + extra_sw_cases + 1u;
   }
 
-  AirCall *ncalls = NULL;
-  AirCallArg *ncall_args = NULL;
-  if (f->ncalls) {
-    ncalls = (AirCall *)malloc((size_t)f->ncalls * sizeof *ncalls);
-    if (!ncalls) goto fail;
-    memcpy(ncalls, f->calls, (size_t)f->ncalls * sizeof *ncalls);
-    for (unsigned j = 0; j < f->ncalls; ++j)
-    if (ncalls[j].has_vargc_val) ncalls[j].vargc_val = map[ncalls[j].vargc_val];
-    trial.calls = ncalls;
-  }
-  if (f->ncall_args) {
-    ncall_args = (AirCallArg *)malloc((size_t)f->ncall_args * sizeof *ncall_args);
-    if (!ncall_args) goto fail;
-    memcpy(ncall_args, f->call_args, (size_t)f->ncall_args * sizeof *ncall_args);
-    for (unsigned j = 0; j < f->ncall_args; ++j)
-    if (ncall_args[j].val < f->nv) ncall_args[j].val = map[ncall_args[j].val];
-    trial.call_args = ncall_args;
-  }
-
+  if (!air_loop_stage_calls(&trial, f, map)) goto fail;
   if (!trial.skip_verify && !air_valid(&trial)) goto fail;
 
   /* Atomic commit into caller-owned heap arrays. */
@@ -412,14 +395,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
     memcpy(f->vars, nvars, (size_t)f->nvars * sizeof *nvars);
     free(nvars);
   }
-  if (ncalls) {
-    memcpy(f->calls, ncalls, (size_t)f->ncalls * sizeof *ncalls);
-    free(ncalls);
-  }
-  if (ncall_args) {
-    memcpy(f->call_args, ncall_args, (size_t)f->ncall_args * sizeof *ncall_args);
-    free(ncall_args);
-  }
+  air_loop_commit_calls(f, &trial);
   if (extra_sw) {
     free(f->switches);
     f->switches = nswitches;
@@ -439,8 +415,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
   fail :
   free(nswitches);
   free(nswitch_cases);
-  free(ncalls);
-  free(ncall_args);
+  air_loop_discard_calls(&trial, f);
   free(clone_of);
   free(nv);
   free(map);

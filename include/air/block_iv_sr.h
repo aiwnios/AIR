@@ -24,6 +24,7 @@
 #pragma once
 
 #include "block_loop_info.h"
+#include "loop_call_tables.h"
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -738,24 +739,7 @@ static inline int air_ivsr_apply_loop(AirFunction *f, const AirScev *sc,
   trial.vars = nvars;
   trial.nvars = f->nvars + ngroups;
   trial.varcap = f->nvars + ngroups;
-  AirCall *ncalls = NULL;
-  AirCallArg *ncall_args = NULL;
-  if (f->ncalls) {
-    ncalls = (AirCall *)malloc((size_t)f->ncalls * sizeof *ncalls);
-    if (!ncalls) goto fail;
-    memcpy(ncalls, f->calls, (size_t)f->ncalls * sizeof *ncalls);
-    for (unsigned j = 0; j < f->ncalls; ++j)
-    if (ncalls[j].has_vargc_val) ncalls[j].vargc_val = map[ncalls[j].vargc_val];
-    trial.calls = ncalls;
-  }
-  if (f->ncall_args) {
-    ncall_args = (AirCallArg *)malloc((size_t)f->ncall_args * sizeof *ncall_args);
-    if (!ncall_args) goto fail;
-    memcpy(ncall_args, f->call_args, (size_t)f->ncall_args * sizeof *ncall_args);
-    for (unsigned j = 0; j < f->ncall_args; ++j)
-    if (ncall_args[j].val < f->nv) ncall_args[j].val = map[ncall_args[j].val];
-    trial.call_args = ncall_args;
-  }
+  if (!air_loop_stage_calls(&trial, f, map)) goto fail;
   if (!trial.skip_verify && !air_valid(&trial)) goto fail;
 
   /* Commit atomically into caller-owned heap arrays. */
@@ -769,21 +753,13 @@ static inline int air_ivsr_apply_loop(AirFunction *f, const AirScev *sc,
   f->vars = nvars;
   f->nvars += ngroups;
   f->varcap = f->nvars;
-  if (ncalls) {
-    memcpy(f->calls, ncalls, (size_t)f->ncalls * sizeof *ncalls);
-    free(ncalls);
-  }
-  if (ncall_args) {
-    memcpy(f->call_args, ncall_args, (size_t)f->ncall_args * sizeof *ncall_args);
-    free(ncall_args);
-  }
+  air_loop_commit_calls(f, &trial);
   free(map);
   free(cand_idx);
   return 1;
 
   fail :
-  free(ncalls);
-  free(ncall_args);
+  air_loop_discard_calls(&trial, f);
   free(nv);
   free(map);
   free(cand_idx);
