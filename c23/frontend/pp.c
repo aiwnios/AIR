@@ -761,23 +761,29 @@ static const char *stringify(Seq a) {
 static const char *plain(Tok *d, size_t n);
 static bool defined(PP *p, Tok t);
 static Seq expand(PP *p, Seq s, unsigned depth);
-static Seq prescan_arg(PP *p, Seq raw, unsigned depth) {
-  /* A prescan is the identity on this bounded, previously validated
-     argument if no token is eligible for expansion, no disabled name
-     must be normalized, and its target pragmas are already current.
-     #if has additional operators; never shortcut those. A rejected
-     candidate uses the complete rescan and the usual depth diagnostic. */
+static inline bool maybe_builtin_spelling(const char *s);
+static Seq prescan_arg(PP *p, Seq raw, unsigned depth, bool *borrowed) {
+  /* The simple substitution loop can read a validated argument in place.
+     Prescan would clear every hide set here, since we reject any identifier
+     hidden from itself. Apply that normalization to the copy and leave the
+     input untouched. Other callers require normalized tokens in the span.
+     Keep the full rescan for conditional operators and depth diagnostics. */
+  if (borrowed) *borrowed = false;
   if (depth <= 512 && !p->testing) {
     PToken *v = raw.first;
     for (; v; v = span_next(raw, v)) {
-      if (v->hide || v->source_token || v->t.pack != p->pack || v->t.x64_isa != p->x64_isa)
+      if ((!borrowed && v->hide) || v->source_token || v->t.pack != p->pack ||
+          v->t.x64_isa != p->x64_isa)
         break;
       if (v->t.kind == T_IDENT &&
-          (v->t.text[0] == '_' || !v->t.hash || macro_filter_hit(p, v->t.hash)))
+          (maybe_builtin_spelling(v->t.text) || !v->t.hash || macro_filter_hit(p, v->t.hash) ||
+           (v->hide && has(v->hide, v->t.text))))
         break;
     }
-    if (!v)
+    if (!v) {
+      if (borrowed) *borrowed = true;
       return raw;
+    }
   }
   ++p->prescan_depth;
   Seq out = expand(p, clone(p, raw), depth);
@@ -829,7 +835,7 @@ static bool header_probe(Tok t) {
 
 typedef struct {
   Seq raw, expanded;
-  bool ready;
+  bool ready, borrowed;
 } Arg;
 /* Classify the immutable body once. A parameter inside __VA_OPT__ has
  * the same ordinal as it does in the outer replacement list. */
@@ -913,7 +919,7 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
         fe_error(t.loc, "unclosed __VA_OPT__");
       Arg *va = &a[m->nargs - 1];
       if (!va->ready) {
-        va->expanded = prescan_arg(p, va->raw, depth + 1);
+        va->expanded = prescan_arg(p, va->raw, depth + 1, NULL);
         va->ready = true;
       }
       PToken *noncomment=va->expanded.first;
@@ -946,7 +952,7 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
       }
       else {
         if (!a[j].ready) {
-          a[j].expanded = prescan_arg(p, a[j].raw, depth + 1);
+          a[j].expanded = prescan_arg(p, a[j].raw, depth + 1, NULL);
           a[j].ready = true;
         }
         Seq arg = a[j].expanded;
@@ -1919,18 +1925,21 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
       bool any = false;
       for (rest = next_token(rest); rest; rest = next_token(rest)) {
         check_source_token(p, rest);
-        Tok u = rest->t;
-        if (!nest && fe_eq(u, ")"))
+        /* None of these three delimiters has a digraph spelling. */
+        const char *s = rest->t.text;
+        char delimiter = *s && !s[1] ? *s : 0;
+        if (!nest && delimiter == ')')
           break;
-        if (!nest && fe_eq(u, ",") && (!m->var || idx + 1 < slots)) {
+        if (!nest && delimiter == ',' && (!m->var || idx + 1 < slots)) {
           idx++;
           any = true;
           if (idx >= slots)
             fe_error(t.loc, "too many arguments to %s", t.text);
           continue;
         }
-        if (u.kind==T_COMMENT) {
-          if(!slots)continue;
+        if (rest->t.kind == T_COMMENT) {
+          if (!slots) continue;
+          Tok u = rest->t;
           /* A line comment substituted into a replacement list must
              not swallow the remaining tokens on the expansion line. */
           if(u.text[1]=='/'){
@@ -1947,9 +1956,9 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
         }
         if (!slots)
           fe_error(t.loc, "unexpected argument to %s", t.text);
-        if (fe_eq(u, "("))
+        if (delimiter == '(')
           nest++;
-        else if (fe_eq(u, ")"))
+        else if (delimiter == ')')
           nest--;
         raw_arg_token(p, &a[idx].raw, rest);
         any = true;
@@ -2004,7 +2013,7 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
         if (op >= 0) {
           Arg *arg = &a[op];
           if (!arg->ready) {
-            arg->expanded = prescan_arg(p, arg->raw, depth + 1);
+            arg->expanded = prescan_arg(p, arg->raw, depth + 1, &arg->borrowed);
             arg->ready = true;
           }
           add = seq_len(arg->expanded);
@@ -2036,8 +2045,8 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
               space |= spaced;
               continue;
             }
-            expansion_token(w++, &u->t, combine(p, u->hide, h), &t, el, ec,
-                            spaced || space, false);
+            Hidden *disabled = a[op].borrowed ? h : combine(p, u->hide, h);
+            expansion_token(w++, &u->t, disabled, &t, el, ec, spaced || space, false);
             space = false;
           }
         }
@@ -2140,9 +2149,16 @@ static bool same_definition(Macro *a, Macro *b) {
   return true;
 }
 static bool protected_macro(Tok t) {
+  /* Most protected spellings belong to the __STDC family. */
+  if (t.text[0] != '_' || t.text[1] != '_')
+    return false;
+  if (strncmp(t.text, "__STDC", 6))
+    return !strcmp(t.text, "__has_include") || !strcmp(t.text, "__has_embed") ||
+           !strcmp(t.text, "__has_c_attribute") || !strcmp(t.text, "__DATE__") ||
+           !strcmp(t.text, "__TIME__") || !strcmp(t.text, "__FILE__") ||
+           !strcmp(t.text, "__LINE__");
   static const char *const names[] = {
-    "__has_include", "__has_embed", "__has_c_attribute",
-    "__DATE__", "__TIME__", "__FILE__", "__LINE__", "__STDC__",
+    "__STDC__",
     "__STDC_EMBED_NOT_FOUND__", "__STDC_EMBED_FOUND__", "__STDC_EMBED_EMPTY__",
     "__STDC_HOSTED__", "__STDC_VERSION__", "__STDC_UTF_16__", "__STDC_UTF_32__",
     "__STDC_ISO_10646__", "__STDC_MB_MIGHT_NEQ_WC__", "__STDC_ANALYZABLE__",
@@ -2693,13 +2709,13 @@ static bool header_name(PToken **cursor, bool *angle, SmallString *name) {
   return true;
 }
 static bool special(const char *s) {
-  const char *const names[] = {"__LINE__",          "__FILE__",
-                               "__FILE_NAME__",     "__COUNTER__",       "__BASE_FILE__",
-                               "__INCLUDE_LEVEL__", "__has_embed",
-                               "__has_include",     "__has_include_next",
-                               "__has_c_attribute", "__has_cpp_attribute", "__has_attribute",
-                               "__has_builtin",     "__has_feature",
-                               "__has_extension",   "__is_identifier", NULL};
+  /* defined() first filters these names through maybe_builtin_spelling. */
+  static const char *const names[] = {
+    "__LINE__", "__FILE__", "__FILE_NAME__", "__COUNTER__", "__BASE_FILE__",
+    "__INCLUDE_LEVEL__", "__has_embed", "__has_include", "__has_include_next",
+    "__has_c_attribute", "__has_cpp_attribute", "__has_attribute",
+    "__has_builtin", "__has_feature", "__has_extension", "__is_identifier", NULL
+  };
   for (size_t i = 0; names[i]; i++)
     if (!strcmp(names[i], s))
       return true;
@@ -3126,7 +3142,7 @@ static Val evalbin(ExprCursor *c, int min, bool live, unsigned depth) {
   return a;
 }
 static bool defined(PP *p, Tok t) {
-  return special(t.text) || lookup(p, t.text) != NULL;
+  return lookup_tok(p, &t) || (maybe_builtin_spelling(t.text) && special(t.text));
 }
 typedef struct {
   Seq prefix, suffix, empty;
@@ -3478,6 +3494,43 @@ static void embed(PP *p, const char *file, EmbedArgs r, Tok t, Tokens *out) {
     fe_push(out, n->t);
   (void)p;
 }
+/* Classify the directive once. The spelling is authoritative even for
+ * unknown directives and numeric GNU line markers. */
+typedef enum {
+  DIR_UNKNOWN, DIR_IF, DIR_IFDEF, DIR_IFNDEF, DIR_ELIF, DIR_ELIFDEF,
+  DIR_ELIFNDEF, DIR_ELSE, DIR_ENDIF, DIR_DEFINE, DIR_UNDEF, DIR_INCLUDE,
+  DIR_INCLUDE_NEXT, DIR_IMPORT, DIR_EMBED, DIR_PRAGMA, DIR_LINE,
+  DIR_ERROR, DIR_WARNING
+} Directive;
+
+static Directive directive_kind(const char *s) {
+  switch (*s) {
+    case 'd': if (!strcmp(s, "define")) return DIR_DEFINE; break;
+    case 'i':
+      if (!strcmp(s, "if")) return DIR_IF;
+      if (!strcmp(s, "ifdef")) return DIR_IFDEF;
+      if (!strcmp(s, "ifndef")) return DIR_IFNDEF;
+      if (!strcmp(s, "include")) return DIR_INCLUDE;
+      if (!strcmp(s, "include_next")) return DIR_INCLUDE_NEXT;
+      if (!strcmp(s, "import")) return DIR_IMPORT;
+      break;
+    case 'e':
+      if (!strcmp(s, "endif")) return DIR_ENDIF;
+      if (!strcmp(s, "else")) return DIR_ELSE;
+      if (!strcmp(s, "elif")) return DIR_ELIF;
+      if (!strcmp(s, "elifdef")) return DIR_ELIFDEF;
+      if (!strcmp(s, "elifndef")) return DIR_ELIFNDEF;
+      if (!strcmp(s, "embed")) return DIR_EMBED;
+      if (!strcmp(s, "error")) return DIR_ERROR;
+      break;
+    case 'u': if (!strcmp(s, "undef")) return DIR_UNDEF; break;
+    case 'p': if (!strcmp(s, "pragma")) return DIR_PRAGMA; break;
+    case 'l': if (!strcmp(s, "line")) return DIR_LINE; break;
+    case 'w': if (!strcmp(s, "warning")) return DIR_WARNING; break;
+  }
+  return DIR_UNKNOWN;
+}
+
 /* Incremental include-guard tracker updated one logical line at a time so
  * headers can be streamed via FeLexCursor without materializing a full-file
  * lex vector just for outer_guard(). */
@@ -3788,17 +3841,17 @@ static void process(PP *p, const char *path, const char *input, int idir,
     if (n == 1)
       continue;
     Tok op = d[1];
+    Directive kind = directive_kind(op.text);
     d += 2;
     n -= 2;
-    bool initial = fe_eq(op, "if") || fe_eq(op, "ifdef") || fe_eq(op, "ifndef");
-    bool alt =
-        fe_eq(op, "elif") || fe_eq(op, "elifdef") || fe_eq(op, "elifndef");
+    bool initial = kind == DIR_IF || kind == DIR_IFDEF || kind == DIR_IFNDEF;
+    bool alt = kind == DIR_ELIF || kind == DIR_ELIFDEF || kind == DIR_ELIFNDEF;
     bool conditional_directive =
-        initial || alt || fe_eq(op, "else") || fe_eq(op, "endif");
+        initial || alt || kind == DIR_ELSE || kind == DIR_ENDIF;
     /* __extension__ immediately preceding an expression directive
        suppresses the dialect warning, just as on GNU expression tokens. */
-    bool embed_extension=fe_eq(op,"embed")&&pending.last&&
-      fe_eq(pending.last->t,"__extension__");
+    bool embed_extension = kind == DIR_EMBED && pending.last &&
+                           fe_eq(pending.last->t, "__extension__");
     /* Kernel struct_group uses conditionals inside macro arguments. Retain the
      * unfinished call across these directives, collecting only active tokens.
      */
@@ -3823,7 +3876,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
       } else if (!condstack) {
         fe_semantic_error(op.loc, "'#%s' without '#if'", op.text);
         continue;
-      } else if (fe_eq(op, "endif")) {
+      } else if (kind == DIR_ENDIF) {
         if (condstack->outer && n)
           fe_semantic_error(d[0].loc, "extra tokens at end of '#endif' directive");
         --levels_len;
@@ -3837,7 +3890,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
         condstack->active = false;
         continue;
       }
-      if (fe_eq(op, "else")) {
+      if (kind == DIR_ELSE) {
         if (condstack->outer && n)
           fe_semantic_error(d[0].loc, "extra tokens at end of '#else' directive");
         condstack->active = condstack->outer && !condstack->taken;
@@ -3846,8 +3899,9 @@ static void process(PP *p, const char *path, const char *input, int idir,
       }
       bool q = false;
       if (condstack->outer && !condstack->taken) {
-        for (size_t j = 0; j < n; ++j) reject_poison(p, d[j]);
-        if (fe_eq(op, "if") || fe_eq(op, "elif"))
+        if (p->poisoned.len)
+          for (size_t j = 0; j < n; ++j) reject_poison(p, d[j]);
+        if (kind == DIR_IF || kind == DIR_ELIF)
           q = cond(p, d, n, op.loc, path, idir);
         else {
           if (!n)
@@ -3858,7 +3912,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
             if (n > 1)
               fe_semantic_error(d[1].loc, "extra tokens at end of '#%s' directive", op.text);
             q = defined(p, d[0]);
-            if (fe_eq(op, "ifndef") || fe_eq(op, "elifndef"))
+            if (kind == DIR_IFNDEF || kind == DIR_ELIFNDEF)
               q = !q;
           }
         }
@@ -3870,24 +3924,23 @@ static void process(PP *p, const char *path, const char *input, int idir,
     }
     if (!active)
       continue;
-    bool is_pragma = fe_eq(op, "pragma");
     bool poisoned = false;
-    if (!is_pragma && !fe_eq(op, "include") && !fe_eq(op, "include_next") &&
-        !fe_eq(op, "import") && !fe_eq(op, "embed") && !fe_eq(op, "error") &&
-        !fe_eq(op, "warning"))
+    if (p->poisoned.len && kind != DIR_PRAGMA && kind != DIR_INCLUDE &&
+        kind != DIR_INCLUDE_NEXT && kind != DIR_IMPORT && kind != DIR_EMBED &&
+        kind != DIR_ERROR && kind != DIR_WARNING)
       for (size_t j = 0; j < n; ++j) poisoned |= reject_poison(p, d[j]);
-    if (poisoned && (fe_eq(op, "define") || fe_eq(op, "undef"))) continue;
-    if (fe_eq(op, "define"))
+    if (poisoned && (kind == DIR_DEFINE || kind == DIR_UNDEF)) continue;
+    if (kind == DIR_DEFINE)
       define(p, d, n, op.loc, false);
-    else if (fe_eq(op, "undef")) {
+    else if (kind == DIR_UNDEF) {
       if (n != 1 || d[0].kind != T_IDENT)
         fe_error(op.loc, "#undef expects an identifier");
       if (!check_macro_name(p, d[0]))
         continue;
       remove_macro(p, d[0].text);
-    } else if (fe_eq(op, "include") || fe_eq(op, "include_next") ||
-               fe_eq(op, "embed") || fe_eq(op, "import")) {
-      bool isembed = fe_eq(op, "embed"), angle = false;
+    } else if (kind == DIR_INCLUDE || kind == DIR_INCLUDE_NEXT ||
+               kind == DIR_EMBED || kind == DIR_IMPORT) {
+      bool isembed = kind == DIR_EMBED, angle = false;
       int found = -1;
       Seq raw = seq(p, d, n);
       if (isembed) {
@@ -3912,7 +3965,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
         fe_error(op.loc, "expected header name after macro expansion in #%s",
                  op.text);
       const char *name = ss_data(&spelling);
-      bool next = fe_eq(op, "include_next");
+      bool next = kind == DIR_INCLUDE_NEXT;
       if (next && primary)
         fe_warn(op.loc, "#include_next in primary source file");
       const char *file = NULL;
@@ -3963,19 +4016,19 @@ static void process(PP *p, const char *path, const char *input, int idir,
           if (open_fd >= 0) close(open_fd);
 #endif
         }
-        if (fe_eq(op, "import"))
+        if (kind == DIR_IMPORT)
           once_add(p, fk);
       }
       ss_clear(&spelling);
-    } else if (fe_eq(op, "pragma")) {
+    } else if (kind == DIR_PRAGMA) {
       Tok printed = handle_pragma(p,op,d,n,0);
       if(printed.kind==T_PRAGMA||printed.kind==T_X64_TARGET_PRAGMA)fe_push(out,printed);
-    } else if (fe_eq(op, "error"))
+    } else if (kind == DIR_ERROR)
       fe_error(op.loc, "#error %s", plain(d, n));
-    else if (fe_eq(op, "warning"))
+    else if (kind == DIR_WARNING)
       fe_warn(op.loc, "#warning %s", plain(d, n));
-    else if (fe_eq(op, "line") || op.kind == T_NUMBER) {
-      Seq v = fe_eq(op, "line") ? expand(p, seq(p, d, n), 0) : seq(p, d - 1, n + 1);
+    else if (kind == DIR_LINE || op.kind == T_NUMBER) {
+      Seq v = kind == DIR_LINE ? expand(p, seq(p, d, n), 0) : seq(p, d - 1, n + 1);
       if (!v.first || v.first->t.kind != T_NUMBER)
         fe_error(op.loc, "#line expects a line number");
       bool marker = op.kind == T_NUMBER;

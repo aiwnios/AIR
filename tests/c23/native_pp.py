@@ -162,6 +162,35 @@ def main():
                 assert proc.returncode == 0, (proc.args, proc.stderr)
             return proc
 
+        # A reused argument may carry the enclosing macro's hide set.
+        # Keep a recursive name unavailable and expand side effects once.
+        nested = """%:define DUP(x) x x
+#define WRAP(x) DUP(x)
+#define SELF(x) WRAP(SELF(x))
+#define PAIR(a, b) WRAP((a, b))
+#define REDIRECT WRAP
+WRAP(_ordinary)
+SELF(7)
+PAIR(a, (b,c))
+REDIRECT(__COUNTER__)
+__COUNTER__
+"""
+        assert run(nested, "-E", "-P").stdout.split() == [
+            "_ordinary", "_ordinary", "SELF(7)", "SELF(7)",
+            "(a,", "(b,c))", "(a,", "(b,c))", "0", "0", "1"]
+        # Special names with no ordinary macro-table entry still satisfy
+        # defined. A longer spelling with the same prefix must not match.
+        specials = ("__LINE__ __FILE__ __FILE_NAME__ __COUNTER__ __BASE_FILE__ "
+                    "__INCLUDE_LEVEL__ __has_embed __has_include __has_include_next "
+                    "__has_c_attribute __has_cpp_attribute __has_attribute "
+                    "__has_builtin __has_feature __has_extension __is_identifier")
+        for_defined = " && ".join(f"defined({name})" for name in specials.split())
+        assert run(f"#if {for_defined} && !defined(__has_feature_extra)\n"
+                   "present\n#endif\n", "-E", "-P").stdout.split() == ["present"]
+        for directive in ("#if defined(blocked)", "#ifdef blocked", "%:ifndef blocked"):
+            run(f"#pragma GCC poison blocked\n{directive}\n#endif\n",
+                "-E", "-P", diag="attempt to use poisoned identifier 'blocked'")
+
         # Paste both arms of the inline boundary (128 includes the NUL).
         # UCN operands must preserve the preprocessing spelling, not
         # borrow pointers into the buffer used to relex the joined token.

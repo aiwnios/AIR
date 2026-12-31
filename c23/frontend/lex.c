@@ -436,17 +436,10 @@ static int lex_slow_token(FeLexCursor *cur, Tokens *dst, size_t bol,
   return 0;
 }
 
-/* One-character identifiers use single_byte_text and never reach this
- * path. Compare all bytes of the short incoming slice without unaligned
- * typed loads or reading a byte beyond its end. Overlap is intentional. */
+/* Hash and length only reject mismatches. Compare the entire slice once.
+ * The self-hosted lexer otherwise calls memcmp twice for common short
+ * identifiers, even where a host compiler inlines both comparisons. */
 static inline bool lex_equal_id(const char *a, const char *b, size_t n) {
-  if (n <= 8) {
-    if (n >= 4)
-      return !memcmp(a, b, 4) && !memcmp(a + n - 4, b + n - 4, 4);
-    return !memcmp(a, b, 2) && a[n - 1] == b[n - 1];  /* 2 or 3 */
-  }
-  if (n <= 16)
-    return !memcmp(a, b, 8) && !memcmp(a + n - 8, b + n - 8, 8);
   return !memcmp(a, b, n);
 }
 
@@ -507,8 +500,10 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
       } while (p >= next_splice);
     }
     unsigned char c = (unsigned char)*p;
-    switch (lex_dispatch[c]) {
-    case LD_IDENT: {
+    /* AIR lowers the switch to a comparison tree. Keep identifiers and
+     * single-byte delimiters on short paths through that dispatch. */
+    unsigned dispatch = lex_dispatch[c];
+    if (dispatch == LD_IDENT) {
       const char *q = p + 1;
       while (lex_char_tab[(unsigned char)*q]) ++q;
       unsigned char stop = (unsigned char)*q;
@@ -557,14 +552,15 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
                       (unsigned)line + 1, (unsigned)(p - line_start) + 1, spaced);
         p = q; spaced = false; continue;
       }
-      break;
+      goto slow;
     }
-    case LD_SINGLE: {
+    if (dispatch == LD_SINGLE) {
       Tok *t; LEX_NEXT_SLOT(t);
       lex_write_tok(t, T_PUNCT, 0, single_byte_text[c], path,
                     (unsigned)line + 1, (unsigned)(p - line_start) + 1, spaced);
       ++p; spaced = false; continue;
     }
+    switch (dispatch) {
     case LD_NL: {
       unsigned nl_line = (unsigned)line + 1;
       ++p; ++line; line_start = p;
@@ -751,6 +747,7 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
       break;
     default: break;
     }
+  slow:
     dst->len = (size_t)(out_cur - dst->data);
     int done = lex_slow_token(cur, dst, bol, macro_filter, filter_words_mask,
                               &p, &line, &line_start, &splice_idx, &next_splice,
