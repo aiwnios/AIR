@@ -2489,18 +2489,18 @@ static unsigned s390x_try_coalesce_multi_mem(S390xLayout *l, const AirBlock *b,
   unsigned r0 = 0, base0 = 0;
   int64_t d0 = 0;
   if (!s390x_mem64_multi_info(l, i, &ld0, &r0, &base0, &d0)) return 0;
+  if (ld0 && r0 == base0) return 0;
   unsigned cnt = 1, last_j = i;
   for (unsigned j = i + 1; j < b->end && cnt < 4u; j++) {
     AirOp jop = l->f->v[j].op;
-    if (!l->a->last[j] || jop == AIR_NOP || jop == AIR_IMM ||
-        jop == AIR_FRAME_ADDR) continue;
+    if (!l->a->last[j] || jop == AIR_NOP || jop == AIR_IMM) continue;
     int ld2 = 0;
     unsigned r2 = 0, base2 = 0;
     int64_t d2 = 0;
     if (!s390x_mem64_multi_info(l, j, &ld2, &r2, &base2, &d2)) break;
     if (ld2 != ld0 || base2 != base0 || d2 != d0 + (int64_t)cnt * 8 ||
         r2 != r0 + cnt) break;
-    if (ld0 && (r0 + cnt - 1u) == base0) break;
+    if (ld0 && r2 == base0) break;
     cnt++;
     last_j = j;
   }
