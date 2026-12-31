@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory() as d:
    assert run(app)==ref,(tier,fl)
    for name in ('r32','l32','r32_local','r64','l64','mismatch','distinct','signed_shift','mixed_width','narrow_promote','vol','variable','twice'):
     dis=run('objdump','-d','-M','intel','--disassemble='+name,obj).decode()
-    fixed=bool(re.search(r'\b(?:ror|rol)\s+(?:e[a-z]+|r\w+d|r[a-z0-9]+),',dis))
-    expect=name in ('r32','l32','r32_local','r64','l64') and fl==['--air-rotate-idioms']
+    fixed=bool(re.search(r'\b(?:ror|rol|rorx)\s+(?:e[a-z]+|r\w+d|r[a-z0-9]+),',dis))
+    expect=name in ('r32','l32','r32_local','r64','l64')
     assert fixed==expect,(tier,fl,name,dis)
  print('8192 defined inputs × 13 functions; O2/O3 native selection and opt-out passed')
