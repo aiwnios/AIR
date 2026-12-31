@@ -204,6 +204,76 @@ static int x64_cross_prepare_ps(AirPassState *ps, const AirFunction *f, int simd
   return *out_flow != NULL && (*out_flow)->idom != NULL;
 }
 
+/* Cross-block lowering can turn reused variables into single-definition
+ * frame bases. Prove privacy again on this private copy, including all
+ * edge copies and call arguments, before calculating native liveness.
+ * Keep indices stable for the edge and origin maps. */
+static void x64_drop_write_only_frame(AirFunction *f) {
+  if (AIR_X64_WIN64 || !f->is_aot || !f->heavy_opt || !(f->x64_opt_flags & AIR_OPT_FEATURES) ||
+      !f->frame_size || f->extra_frame || f->neg_span || f->sysv_ret_abi ||
+      f->nasms || f->npins || f->has_setjmp || f->x64_gnu_setjmp || f->is_vararg ||
+      f->x64_debug || f->x64_cfi || f->x64_place_raw || f->bc_fail_fn) return;
+  unsigned first = f->nv;
+  for (unsigned i = 0; i < f->nv; ++i) {
+    const AirValue *v = f->v + i;
+    if (air_is_scalar_memory(v->op)) {
+      if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) return;
+      if (v->op == AIR_LOAD && f->v[v->a].op == AIR_FRAME_ADDR) return;
+      if (v->op == AIR_STORE && first == f->nv) first = i;
+    } else if (v->op == AIR_CALL) {
+      const AirCall *c = aa_call_record(f, v);
+      if (!c || c->sysv_ret_abi) return;
+    } else {
+      /* Only plain scalar operations. Wide memory, atomics, raw assembly,
+       * dynamic stack operations and implicit memory effects veto the trial. */
+      if (v->op == AIR_PIN_GET || v->op == AIR_PIN_SET || v->op == AIR_PIN_ADDR ||
+          v->op == AIR_LADDR) return;
+      if (v->op > AIR_BITCAST_F2I && v->op != AIR_X64_ROR_IMM &&
+          v->op != AIR_X64_CTZ && v->op != AIR_POPCNT) return;
+    }
+  }
+  if (first == f->nv) return;
+  AirAaFacts facts = {0};
+  aa_build_var_frame_bases(f, &facts);
+  /* Only accept direct, word-sized entry definitions as tracked bases.
+   * In particular, never infer a pointer through a truncating copy. */
+  if (facts.var_frame_known) {
+    for (unsigned i = 0; i < f->block[0].end; ++i) {
+      const AirValue *v = f->v + i;
+      if (v->op == AIR_VSET && v->imm < facts.nvars && facts.var_frame_known[v->imm] &&
+          (f->v[v->a].op != AIR_FRAME_ADDR || air_int_width(f->vars[v->imm].type) != 64))
+        goto done;
+    }
+  }
+  if (!aa_frame_no_escape(f, &facts)) goto done;
+  /* Any frame read, even an indirect or partial one, keeps every store. */
+  for (unsigned i = 0; i < f->nv; ++i) {
+    const AirValue *v = f->v + i;
+    if (v->op == AIR_LOAD && air_aa_frame_offset_ex(&facts, f, v->a, NULL)) goto done;
+  }
+  AirFrameRange local = {-(int64_t)f->frame_size, f->frame_size, 1};
+  for (unsigned i = first; i < f->nv; ++i) {
+    AirValue *v = f->v + i;
+    if (v->op != AIR_STORE) continue;
+    AirFrameRange store;
+    if (!air_aa_mem_range(f, i, &store)) {
+      unsigned base = v->a;
+      const AirValue *addr = f->v + base;
+      if (addr->op == AIR_ADD && air_int_width(addr->type) == 64 &&
+          f->v[addr->b].op == AIR_IMM && f->v[addr->b].imm <= INT32_MAX)
+        base = addr->a;
+      if (f->v[base].op != AIR_VGET || air_int_width(f->v[base].type) != 64 ||
+          !air_aa_frame_offset_ex(&facts, f, v->a, &store.offset)) continue;
+      store.width = (unsigned)v->aux & 15u;
+      if (store.width != 1 && store.width != 2 && store.width != 4 && store.width != 8) continue;
+      store.known = 1;
+    }
+    if (air_aa_ranges_contains(local, store)) air_make_nop(v);
+  }
+done:
+  air_aa_facts_dispose(&facts);
+}
+
 /* Unified x64ra cross-block SSA allocator trial (scalar + 16/32/64B SIMD,
  * SysV + Win64, AOT + tiered JIT). */
 static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
@@ -255,6 +325,7 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
   if (plan.freq.edge_share) l.edge_share = plan.freq.edge_share;
   if (!air_cross_lower(&x, &l) || !air_reserve_values(&l.out, &a))
     goto done;
+  if (!simd && trial.native_scalar_residency) x64_drop_write_only_frame(&l.out);
   unsigned widths[3] = {0}, spills = 0, phis = 0;
   if (simd) {
     int has_vec_home = 0;

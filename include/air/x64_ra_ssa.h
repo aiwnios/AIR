@@ -562,6 +562,16 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
         continue;
       }
       if(p->bind.skip[i])continue;
+      /* A folded rotate without BMI2 is destructive. Prefer the actual
+       * source over the two shifts that the selector may elide. All
+       * interference checks, including a live-through source, still apply. */
+      if ((v->op == AIR_OR || v->op == AIR_XOR || v->op == AIR_ADD) && p->map[i] &&
+          !AIR_X64_WIN64 && f->is_aot && f->heavy_opt && !f->x64_debug && !f->x64_cfi &&
+          !(f->target_features & AIR_FEATURE_BMI2)) {
+        unsigned src, bits, count;
+        if (x64_rotate_pair(f, a, f->block + b, i, &src, &bits, &count) &&
+            !x64ra_affinity(&p->bank, p->map[src], p->map[i], w)) return 0;
+      }
       int ar=air_arity(v->op);
       for(int k=0;k<ar;k++){
         unsigned j=k==0?v->a:k==1?v->b:v->c,id=p->map[j];if(!id)continue;

@@ -3817,7 +3817,10 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   } /* !ra_done */
 
   /* Compute terminal AIR_RET integer results directly into RAX (L->tmp0). */
-  if (!res && !f->ret_f64 && !f->sysv_ret_abi && !f->nasms && !f->npins &&
+  int resident_ret = res && !AIR_X64_WIN64 && f->is_aot && res->sole_local_read &&
+      !f->has_setjmp && !f->x64_gnu_setjmp && !f->x64_debug && !f->x64_cfi &&
+      air_function_feature_enabled(f, AIR_OPT_FEATURE_X64_ABI_TRANSFER);
+  if ((!res || resident_ret) && !f->ret_f64 && !f->sysv_ret_abi && !f->nasms && !f->npins &&
       !L->abi.explicit_profile && L->tmp0==0) {
     for (unsigned k = 0; k < f->nb; k++) {
       const AirBlock *b = &f->block[k];
@@ -3856,6 +3859,15 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       default: break;
       }
       if (!op_ok) continue;
+      if (res) {
+        /* Only redirect the final definition with one exit read. Loads,
+         * comparisons and addresses can choose RAX without first copying
+         * a destructive input there. Keep all other allocated homes. */
+        if ((v->op != AIR_LOAD && v->op != AIR_ICMP && v->op != AIR_ZERO &&
+             v->op != AIR_FRAME_ADDR && v->op != AIR_DATA_ADDR) || res->skip[id] ||
+            (res->index && res->index[k]) || !res->sole_local_read(res->ctx, id, b->end) ||
+            id + 1 != b->end || a->seg_off || a->reg[id] < 0 || a->spill[id] != -1) continue;
+      }
       if (a->seg_off) {
         if (a->seg_off[id + 1] - a->seg_off[id] != 1) continue;
         if (a->move_off) {
@@ -4584,6 +4596,12 @@ static unsigned x64_remat_xmm(X64Stream *s, const AirFunction *f,
 static inline void x64_selected_home(X64Stream *s,const AirAllocation *a,const X64Layout *l,
                                      unsigned id,int def,int *r,int *sp){
   const X64RaBinding *p=l->holes?l->holes->residency:NULL;
+  /* The terminal marker supersedes the earlier residency assignment. */
+  if (p && def && a->spill[id] == X64_RET_RAX) {
+    *r = -1;
+    *sp = X64_RET_RAX;
+    return;
+  }
   if(p&&p->loc_at){int rc=p->loc_at(p->ctx,id,s->value_pos,def,r,sp);
     if(rc>0)return;if(rc<0){s->failed=1;*r=*sp=-1;return;}}
   air_home_at(a,id,s->value_pos,r,sp);
@@ -8002,6 +8020,43 @@ static inline int x64_terminal_cmp(const AirFunction *f,const AirAllocation *a,c
 }
 #include "x64_ra_branches.h"
 
+/* The residency ledger records a fused comparison's inputs at the exit,
+ * not at the AIR_ICMP/AIR_ZERO. Only bypass the result home if that
+ * physical read is unique and no other view or edge needs the definition.
+ * Keep the normal compare and return selectors (including ABI widening). */
+static unsigned x64_exit_call(const AirFunction *f, const AirAllocation *a,
+                              const X64Layout *L, unsigned k, int fused_cmp) {
+  const AirBlock *b = f->block + k;
+  if (b->exit != AIR_JNZ && b->exit != AIR_RET) return UINT32_MAX;
+  unsigned id = b->result;
+  if (fused_cmp >= 0) {
+    const AirValue *cmp = f->v + id;
+    if (a->spill[id] == AIR_CMP_SELECT_FUSED ||
+        (cmp->op == AIR_ICMP && f->v[cmp->b].op != AIR_IMM)) return UINT32_MAX;
+    id = cmp->a;
+  }
+  if (id < b->start || id >= b->end || f->v[id].op != AIR_CALL ||
+      a->reg[id] < 0 || a->spill[id] != -1) return UINT32_MAX;
+  const AirCall *c = f->calls + f->v[id].aux;
+  const X64RaBinding *ra = L->holes->residency;
+  if (c->ret_f64 || c->sysv_ret_abi || c->x64_ms_abi || c->x64_tls_gd ||
+      c->x64_preserve_none || c->is_sibling_tail || c->musttail ||
+      (b->exit == AIR_RET && (f->ret_f64 || f->sysv_ret_abi)) ||
+      (ra->index && ra->index[k]) || !ra->sole_local_read ||
+      !ra->sole_local_read(ra->ctx, id, b->end)) return UINT32_MAX;
+  /* The only permitted intervening instructions are call-bridge reloads
+   * into other registers. No segment program or outgoing edge program. */
+  if (L->graph_splits)
+    for (unsigned j = ra->bridge_head[id]; j; j = ra->bridge[j].next)
+      if (!ra->bridge[j].cls && ra->bridge[j].reg == 0) return UINT32_MAX;
+  for (unsigned j = id + 1; j < b->end; ++j) {
+    if (x64_has_seg_move_at(f, a, j)) return UINT32_MAX;
+    if ((int)j != fused_cmp && f->v[j].op != AIR_IMM && f->v[j].op != AIR_NOP)
+      return UINT32_MAX;
+  }
+  return id;
+}
+
 static inline unsigned x64_follow_empty_jmp(const AirFunction *f, const AirAllocation *a,
                                             const X64Layout *L, int allow, unsigned target) {
   if (!allow) return target;
@@ -8029,14 +8084,11 @@ static inline unsigned x64_follow_empty_jmp(const AirFunction *f, const AirAlloc
   return target;
 }
 
-/* Match `(x << c1) | (x >> c2)` (or `^` / `+`) with `c1 + c2 == width`
- * (32 or 64) where both shifts are single-use local values and `x`'s GPR is
- * preserved intact until `or_id`. Emits `rorx` (BMI2) or `ror`. */
-static inline int x64_try_fold_rotate(const AirFunction *f, const AirAllocation *a,
-                                      const X64Layout *L, const AirBlock *b,
-                                      unsigned or_id, unsigned *src_reg_out,
-                                      unsigned *bits_out, unsigned *ror_cnt_out,
-                                      unsigned *s1_out, unsigned *s2_out) {
+/* Share the rotate shape with native placement. A match here justifies
+ * a register preference. Emission still proves sole uses and preservation. */
+static inline int x64_rotate_pair(const AirFunction *f, const AirAllocation *a,
+                                  const AirBlock *b, unsigned or_id, unsigned *src,
+                                  unsigned *bits, unsigned *count) {
   if (or_id < b->start || or_id >= b->end) return 0;
   const AirValue *v = &f->v[or_id];
   if (v->op != AIR_OR && v->op != AIR_XOR && v->op != AIR_ADD) return 0;
@@ -8047,12 +8099,6 @@ static inline int x64_try_fold_rotate(const AirFunction *f, const AirAllocation 
   if (a->last[va] != or_id + 1u || a->last[vb] != or_id + 1u) return 0;
   if (a->spill[va] < -1 || a->spill[vb] < -1) return 0;
   if (air_exit_has_value(b->exit) && (b->result == va || b->result == vb)) return 0;
-  const X64RaBinding *ra = (L->holes && L->holes->residency) ? L->holes->residency : NULL;
-  if (ra) {
-    if (!ra->sole_local_read || !ra->sole_local_read(ra->ctx, va, or_id) ||
-        !ra->sole_local_read(ra->ctx, vb, or_id))
-      return 0;
-  }
   const AirValue *sa = &f->v[va], *sb = &f->v[vb];
   unsigned shl_id, shr_id;
   if (sa->op == AIR_SHL && sb->op == AIR_SHR) { shl_id = va; shr_id = vb; }
@@ -8068,8 +8114,31 @@ static inline int x64_try_fold_rotate(const AirFunction *f, const AirAllocation 
   uint64_t c_shl = f->v[shl->b].imm, c_shr = f->v[shr->b].imm;
   if (!c_shl || !c_shr || c_shl >= w || c_shr >= w || c_shl + c_shr != w) return 0;
   unsigned s1 = va < vb ? va : vb;
-  unsigned s2 = va < vb ? vb : va;
   if (or_id - s1 > 16u) return 0;
+  *src = x;
+  *bits = w;
+  *count = (unsigned)c_shr;
+  return 1;
+}
+
+/* Match `(x << c1) | (x >> c2)` (or `^` / `+`) with `c1 + c2 == width`
+ * (32 or 64) where both shifts are single-use local values and `x`'s GPR is
+ * preserved intact until `or_id`. Emits `rorx` (BMI2) or `ror`. */
+static inline int x64_try_fold_rotate(const AirFunction *f, const AirAllocation *a,
+                                      const X64Layout *L, const AirBlock *b,
+                                      unsigned or_id, unsigned *src_reg_out,
+                                      unsigned *bits_out, unsigned *ror_cnt_out,
+                                      unsigned *s1_out, unsigned *s2_out) {
+  unsigned x, w, c_shr;
+  if (!x64_rotate_pair(f, a, b, or_id, &x, &w, &c_shr)) return 0;
+  unsigned va = f->v[or_id].a, vb = f->v[or_id].b;
+  unsigned s1 = va < vb ? va : vb, s2 = va < vb ? vb : va;
+  const X64RaBinding *ra = (L->holes && L->holes->residency) ? L->holes->residency : NULL;
+  if (ra) {
+    if (!ra->sole_local_read || !ra->sole_local_read(ra->ctx, va, or_id) ||
+        !ra->sole_local_read(ra->ctx, vb, or_id))
+      return 0;
+  }
   int xr = x64_optional_reg(L, a, x, s1);
   if (xr < 0 || (unsigned)xr == L->tmp0 || (unsigned)xr == L->tmp1 || (unsigned)xr == L->tmp2)
     return 0;
@@ -8665,6 +8734,11 @@ static void x64_emit_entry_fast_guard(X64Stream *s, const AirFunction *f, const 
 static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                                   X64Layout *L, AirOffsets *off, X64Stream *s,
                                   int keep_value_offsets, X64GenScratch *sc) {
+  int forward_calls = !AIR_X64_WIN64 && f->is_aot && f->ncalls && !keep_value_offsets &&
+      L->holes && L->holes->residency && !L->abi.explicit_profile && L->tmp0 == 0 &&
+      !f->nasms && !f->npins && !f->has_setjmp && !f->x64_gnu_setjmp &&
+      !f->x64_debug && !f->x64_cfi &&
+      air_function_feature_enabled(f, AIR_OPT_FEATURE_X64_ABI_TRANSFER);
   int combine_zext32 = !AIR_X64_WIN64 && f->is_aot && !keep_value_offsets &&
       air_function_feature_enabled(f, AIR_OPT_FEATURE_X64_ZEXT32) &&
       !f->nasms && !f->npins && !f->has_setjmp && !f->x64_gnu_setjmp &&
@@ -9054,6 +9128,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
       }
     }
 
+    unsigned exit_call = forward_calls ? x64_exit_call(f, a, L, k, fused_cmp) : UINT32_MAX;
     X64LowStoreSinks low_sinks={0};
     if(L->narrow_store_load)low_sinks=x64_store_only_loads(f,L,b);
 
@@ -12936,8 +13011,8 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         const AirCall *c = &f->calls[v->aux];
         /* The intrinsic side effect gives a dead-result call a last use of
          * its own index plus one. Preserve all call/ABI side effects and
-         * avoid copying its unobserved scalar return value. */
-        int scalar_result_used = a->last[i] != i+1 || f->nasms || f->npins;
+         * avoid copying dead results or those read directly at the exit. */
+        int scalar_result_used = i != exit_call && (a->last[i] != i+1 || f->nasms || f->npins);
 
 #if !AIR_X64_WIN64
         if(c->x64_ms_abi){
@@ -13575,6 +13650,10 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
      * boundary, so all physical branch/switch fixups see their bytes. */
     unsigned edge_begin=s->len;
     if (!x64_edge_emit(s, L, k)) return 0;
+    if (exit_call != UINT32_MAX) {
+      L->redir_val = exit_call;
+      L->redir_reg = x64_ret_gpr(L, 0);
+    }
     if (!x64_edge_preserves_flags(L, k)) zf_val = -1;
     if (s->len != edge_begin || !x64_edge_preserves_flags(L, k)) cmp_val = -1;
     off->end[k] = s->len;

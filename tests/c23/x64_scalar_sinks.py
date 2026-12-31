@@ -113,4 +113,69 @@ with TemporaryDirectory() as td:
         opts=['-O3-aggressive','-ffreestanding','--target='+target]
         if target.startswith('wasm'):opts.append('--wasm-object')
         assert build([*opts,void,narrow])==build([*opts,no_void,no_narrow]),target
-print('x64 scalar sinks: independent selectors, native oracles, ABI and cross-target vetoes passed')
+
+# A local length forwarded from a call should not also be written to
+# its stack home. Compare stores with reloads so caller saves are allowed.
+with TemporaryDirectory() as td:
+    d = Path(td)
+    (d / "frame.c").write_text("""
+        extern unsigned long length(const char *);
+        extern int consume(const char *, unsigned long, const char **, int);
+        extern int inspect(const unsigned *);
+        int measure(const char *p, const char **q, int n) {
+            unsigned long l;
+            if (!p) return 0;
+            l = length(p) + 1;
+            return consume(p, l, q, n);
+        }
+        int escaped(unsigned x) {
+            unsigned a[2] = {x, x + 7};
+            if (x) return inspect(a);
+            return 0;
+        }
+        unsigned partial(unsigned x, unsigned index) {
+            unsigned a[2] = {x, x + 7};
+            if (!x) return 0;
+            return ((unsigned char *)a)[index];
+        }
+        unsigned observed(unsigned x) {
+            volatile unsigned a[2];
+            if (!x) return 0;
+            a[0] = x;
+            a[0] = x + 1;
+            return a[0];
+        }
+    """)
+    (d / "host.c").write_text("""
+        extern int measure(const char *, const char **, int), escaped(unsigned);
+        extern unsigned partial(unsigned, unsigned), observed(unsigned);
+        unsigned long length(const char *p) { return *p; }
+        int consume(const char *p, unsigned long l, const char **q, int n) {
+            *q = p; return n + l;
+        }
+        int inspect(const unsigned *p) { return p[0] + p[1]; }
+        int main(void) {
+            const char *p = "a", *q = 0;
+            if (measure(0,&q,1) || measure(p,&q,2) != 100 || q != p) return 1;
+            for (unsigned i = 1; i < 2048; ++i) {
+                unsigned x = i * 0x1234567u, a[2] = {x, x + 7};
+                if (escaped(i) != 2*i+7 || observed(x) != x+1) return 2;
+                for (unsigned j = 0; j < sizeof a; ++j)
+                    if (partial(x,j) != ((unsigned char *)a)[j]) return 3;
+            }
+        }
+    """)
+    obj = d / "frame.o"
+    sp.run([cc, "-O3", "-c", d / "frame.c", "-o", obj], check=True)
+    sp.run([host, "-O2", obj, d / "host.c", "-o", d / "frame"], check=True)
+    sp.run([d / "frame"], check=True)
+    def frame_ops(name):
+        return sp.check_output(["objdump", "-d", "-Mintel", "--no-show-raw-insn",
+                                "--disassemble=" + name, obj], text=True)
+    code = frame_ops("measure")
+    stores = re.findall(r"mov\s+QWORD PTR (\[rbp-0x[0-9a-f]+\]),", code)
+    for slot in stores:
+        assert ",QWORD PTR " + slot in code, code
+    code = frame_ops("observed")
+    assert len(re.findall(r"mov\s+DWORD PTR \[", code)) >= 2, code
+print('x64 scalar sinks, write-only frames, native oracles and ABI vetoes passed')

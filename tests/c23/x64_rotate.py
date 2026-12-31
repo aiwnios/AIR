@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Compare x86 byte/word rotates over all masked counts with GCC."""
+"""Check x86 masked counts and folded rotates against GCC."""
 from pathlib import Path
+import re
 import subprocess as sp
 import sys
 import tempfile
@@ -38,6 +39,68 @@ int main(void) {
 '''
 
 
+# Two independent accumulators allow in-place rotates. In live(), the
+# unrotated input is still needed after the rotate on every iteration.
+LOOPS = r"""
+unsigned fold(unsigned x, const unsigned *p, unsigned n) {
+    unsigned y = ~x;
+    while (n >= 2) {
+        unsigned a = x + p[0] * 11u;
+        unsigned b = y + p[1] * 11u;
+        x = ((a << 9) | (a >> 23)) * 37u;
+        y = ((b << 9) | (b >> 23)) * 37u;
+        n -= 2;
+        p += 2;
+    }
+    return x ^ y;
+}
+unsigned long mix(unsigned long x, const unsigned long *p, unsigned n) {
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned long s = x ^ p[i];
+        x = ((s << 13) | (s >> 51)) * 37ul;
+    }
+    return x;
+}
+unsigned long live(unsigned long x, const unsigned long *p, unsigned n) {
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned long s = x + p[i];
+        x = ((s << 13) ^ (s >> 51)) + s;
+    }
+    return x;
+}
+"""
+
+DRIVER = r"""
+#define fold ref_fold
+#define mix ref_mix
+#define live ref_live
+#include "loops.c"
+#undef fold
+#undef mix
+#undef live
+extern unsigned fold(unsigned, const unsigned *, unsigned);
+extern unsigned long mix(unsigned long, const unsigned long *, unsigned);
+extern unsigned long live(unsigned long, const unsigned long *, unsigned);
+int main(void) {
+    unsigned a[257];
+    unsigned long b[257];
+    unsigned long seed = 0x8000000000000001ul;
+    for (unsigned i = 0; i < 257; ++i) {
+        seed = seed * 6364136223846793005ul + 1;
+        a[i] = seed >> 20;
+        b[i] = seed;
+    }
+    for (unsigned n = 0; n <= 257; ++n) {
+        unsigned long x = b[n % 257];
+        if (fold(x, a, n) != ref_fold(x, a, n) ||
+            mix(x, b, n) != ref_mix(x, b, n) ||
+            live(x, b, n) != ref_live(x, b, n)) return 1;
+    }
+    return 0;
+}
+"""
+
+
 def main(air,gcc):
     with tempfile.TemporaryDirectory(prefix='air-c23-rotate-') as name:
         work=Path(name)
@@ -46,6 +109,16 @@ def main(air,gcc):
             for opt in ('-O0','-O2'):
                 sp.run([cc,'-std=gnu11',opt,'-fno-builtin','rotate.c','-o','rotate'],cwd=work,check=True)
                 sp.run([work/'rotate'],cwd=work,check=True)
+
+        (work/'loops.c').write_text(LOOPS)
+        (work/'driver.c').write_text(DRIVER)
+        sp.run([air, '-O3', '-c', 'loops.c', '-o', 'loops.o'], cwd=work, check=True)
+        sp.run([gcc, '-O2', 'driver.c', 'loops.o', '-o', 'check'], cwd=work, check=True)
+        sp.run([work/'check'], check=True)
+        code = sp.check_output(['objdump', '-d', '-Mintel', '--no-show-raw-insn',
+                                '--disassemble=fold', 'loops.o'], cwd=work, text=True)
+        assert len(re.findall(r'\bror\s', code)) == 2, code
+        assert not re.search(r'\bmov\s+\w+,\w+\s+\w+:\s+ror\s', code), code
 
 
 if __name__ == '__main__':
