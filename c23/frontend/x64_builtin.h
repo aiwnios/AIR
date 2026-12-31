@@ -6,7 +6,8 @@
 #  include "fe.h"
 
 static inline unsigned fe_x64_bmi_isa(unsigned mode) {
-  return air_x64_bmi_operation(mode) <= AIR_BMI_BEXTR ? FE_X64_BMI : FE_X64_BMI2;
+  return air_x64_bmi_operation(mode) <= AIR_BMI_BEXTR
+      ? FE_X64_BMI : FE_X64_BMI2;
 }
 
 /* The shared XMM asm lowering already knows how to allocate vector operands.
@@ -17,18 +18,26 @@ typedef struct {
   unsigned char isa, vectors, immediate;
 } FeWmmOp;
 static const FeWmmOp fe_wmm_ops[] = {
-  {"aesenc128","aesenc %1,%0",FE_X64_AES,2,0},
-  {"aesenclast128","aesenclast %1,%0",FE_X64_AES,2,0},
-  {"aesdec128","aesdec %1,%0",FE_X64_AES,2,0},
-  {"aesdeclast128","aesdeclast %1,%0",FE_X64_AES,2,0},
-  {"aesimc128","aesimc %0,%0",FE_X64_AES,1,0},
-  {"aeskeygenassist128","aeskeygenassist %1,%0,%0",FE_X64_AES,1,1},
-  {"pclmulqdq128","pclmulqdq %2,%1,%0",FE_X64_PCLMUL,2,1},
+  {"aesenc128", "aesenc %1,%0", FE_X64_AES, 2, 0},
+  {
+    "aesenclast128", "aesenclast %1,%0", FE_X64_AES, 2, 0
+  },
+  {"aesdec128", "aesdec %1,%0", FE_X64_AES, 2, 0},
+  {
+    "aesdeclast128", "aesdeclast %1,%0", FE_X64_AES, 2, 0
+  },
+  {"aesimc128", "aesimc %0,%0", FE_X64_AES, 1, 0},
+  {
+    "aeskeygenassist128", "aeskeygenassist %1,%0,%0", FE_X64_AES, 1, 1
+  },
+  {
+    "pclmulqdq128", "pclmulqdq %2,%1,%0", FE_X64_PCLMUL, 2, 1
+  },
 };
 static inline const FeWmmOp *fe_wmm_find(const char *s) {
-  if(strncmp(s,"aes",3) && strncmp(s,"pclmul",6))return NULL;
-  for(size_t i=0;i<sizeof fe_wmm_ops/sizeof *fe_wmm_ops;++i)
-    if(!strcmp(s,fe_wmm_ops[i].suffix))return &fe_wmm_ops[i];
+  if (strncmp(s,"aes",3) && strncmp(s,"pclmul",6))return NULL;
+  for (size_t i=0;i<sizeof fe_wmm_ops/sizeof *fe_wmm_ops;++i)
+  if (!strcmp(s,fe_wmm_ops[i].suffix))return &fe_wmm_ops[i];
   return NULL;
 }
 
@@ -55,9 +64,6 @@ static inline unsigned fe_x64_crc32_suffix(const char *s) {
     return 0;
   }
 }
-static inline unsigned fe_x64_crc32(const char *s) {
-  return strncmp(s, "__builtin_ia32_", 15) ? 0 : fe_x64_crc32_suffix(s + 15);
-}
 
 typedef enum {
   FE_X64_COUNTER_NONE, FE_X64_RDPMC, FE_X64_RDTSC, FE_X64_RDTSCP
@@ -76,10 +82,6 @@ static inline FeX64Counter fe_x64_counter_suffix(const char *s) {
     return FE_X64_RDTSCP;
   }
   return FE_X64_COUNTER_NONE;
-}
-static inline FeX64Counter fe_x64_counter(const char *s) {
-  return strncmp(s, "__builtin_ia32_", 15) ? FE_X64_COUNTER_NONE
-  : fe_x64_counter_suffix(s + 15);
 }
 
 /* Low two bits are width in bytes; bit 2 selects right rotation. */
@@ -100,9 +102,6 @@ static inline unsigned fe_x64_rotate_suffix(const char *s) {
   return dir | 2u;
   return 0;
 }
-static inline unsigned fe_x64_rotate(const char *s) {
-  return strncmp(s, "__builtin_ia32_", 15) ? 0 : fe_x64_rotate_suffix(s + 15);
-}
 
 /* The x86-64 ABI exposes only the u64 RFLAGS spellings. */
 static inline unsigned fe_x64_flags_suffix(const char *s) {
@@ -111,9 +110,6 @@ static inline unsigned fe_x64_flags_suffix(const char *s) {
   if (s[0] == 'w')
   return !strcmp(s, "writeeflags_u64") ? 2 : 0;
   return 0;
-}
-static inline unsigned fe_x64_flags(const char *s) {
-  return strncmp(s, "__builtin_ia32_", 15) ? 0 : fe_x64_flags_suffix(s + 15);
 }
 
 /* Width in bytes; bit 4 selects subtraction/borrow. GCC exposes both
@@ -140,9 +136,6 @@ static inline unsigned fe_x64_carry_suffix(const char *s) {
     return 0;
   }
   return 0;
-}
-static inline unsigned fe_x64_carry(const char *s) {
-  return strncmp(s, "__builtin_ia32_", 15) ? 0 : fe_x64_carry_suffix(s + 15);
 }
 
 /* Mode is operation:width. The spelling is part of GCC's C interface. */
@@ -198,8 +191,5 @@ static inline unsigned fe_x64_bmi_suffix(const char *s) {
     default :
     return 0;
   }
-}
-static inline unsigned fe_x64_bmi(const char *s) {
-  return strncmp(s, "__builtin_ia32_", 15) ? 0 : fe_x64_bmi_suffix(s + 15);
 }
 #endif

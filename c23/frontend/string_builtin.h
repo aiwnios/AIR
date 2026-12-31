@@ -44,10 +44,4 @@ static inline const FeStringBuiltin *fe_string_builtin_suffix(const char *s) {
   }
 }
 
-static inline const FeStringBuiltin *fe_string_builtin(const char *name) {
-  if (strncmp(name, "__builtin_", 10))
-  return NULL;
-  return fe_string_builtin_suffix(name + 10);
-}
-
 #endif

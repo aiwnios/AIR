@@ -36,17 +36,8 @@ static inline int memory_name_suffix(const char *s) {
   }
 }
 
-static inline int memory_name(const char *s) {
-  if (strncmp(s, "__builtin_", 10))
-  return -1;
-  return memory_name_suffix(s + 10);
-}
-
 static inline bool fe_memory_builtin_suffix(const char *s) {
   return memory_name_suffix(s) >= 0;
 }
 
-static inline bool fe_memory_builtin(const char *name) {
-  return memory_name(name) >= 0;
-}
 #endif

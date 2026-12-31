@@ -127,11 +127,4 @@ static inline FeBitOp fe_bit_intrinsic_suffix(const char *s, unsigned *bits,
   }
 }
 
-static inline FeBitOp fe_bit_intrinsic(const char *name, unsigned *bits,
-                                       unsigned *rank) {
-  if (strncmp(name, "__builtin_", 10))
-  return FE_BIT_NONE;
-  return fe_bit_intrinsic_suffix(name + 10, bits, rank);
-}
-
 #endif
