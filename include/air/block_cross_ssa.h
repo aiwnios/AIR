@@ -1,5 +1,6 @@
 #pragma once
 #include "block_gvn.h"
+#include "coproc.h"
 #include "cross_source.h"
 #include "x64_reduce.h"
 
@@ -260,7 +261,93 @@ static inline int air_cross_place(AirCross *x) {
     if (mutable && !air_cross_frontiers(x, seen, front, &df, &used, &cap))
       goto fail;
   }
-  for (unsigned a = 0; a < s; a++) {
+  int cross_cop_done = 0;
+  if (!x->indirect_entry && !air_flow_sparse_dispatch(f) &&
+      n >= 16u && n <= 1024u && s >= 16u && s <= 256u) {
+    const AirCoprocOps *cop = air_get_coproc_ops();
+    if (cop && cop->csr_fixpoint) {
+      unsigned nw = (s + 63u) >> 6;
+      size_t words = (size_t)n * nw;
+      uint64_t *c_buf = (uint64_t *)calloc(words * 6u, sizeof(uint64_t));
+      uint32_t *rdf_off = (uint32_t *)calloc(n + 1u, sizeof(uint32_t));
+      uint32_t *rdf_to = used ? (uint32_t *)malloc((size_t)used * sizeof(uint32_t)) : NULL;
+      if (c_buf && rdf_off && (!used || rdf_to)) {
+        uint64_t *c_gen = c_buf, *c_def = c_gen + words, *c_in = c_def + words,
+                 *c_out = c_in + words, *c_phi = c_out + words, *c_nln = c_phi + words;
+        for (unsigned a = 0; a < s; a++) {
+          if (!x->eligible[a] || !access[a] || (x->direct && x->direct[a])) continue;
+          uint64_t bit = UINT64_C(1) << (a & 63u);
+          unsigned wi = a >> 6, stamp = a + 1u;
+          for (unsigned k = access[a]; k; k = link[k - 1u]) {
+            unsigned b = g->block[k - 1u];
+            if (def[b] == stamp) continue;
+            if (f->v[k - 1u].op == AIR_VSET) {
+              def[b] = stamp;
+              c_def[(size_t)b * nw + wi] |= bit;
+            } else {
+              c_gen[(size_t)b * nw + wi] |= bit;
+            }
+          }
+        }
+        int conv1 = 0, conv2 = 0;
+        if (cop->csr_fixpoint(n, nw, n + 4u, g->off, g->to,
+                              c_gen, c_def, c_in, c_out, &conv1) && conv1) {
+          /* Reject entry-live variables when native_scalar_residency is active. */
+          for (unsigned a = 0; a < s; a++) {
+            if (!x->eligible[a] || !access[a] || (x->direct && x->direct[a])) continue;
+            uint64_t bit = UINT64_C(1) << (a & 63u);
+            unsigned wi = a >> 6;
+            if (x->request->native_scalar_residency && (c_in[wi] & bit)) {
+              x->eligible[a] = 0;
+              for (unsigned b = 0; b < n; b++) {
+                c_def[(size_t)b * nw + wi] &= ~bit;
+                c_in[(size_t)b * nw + wi] &= ~bit;
+              }
+            }
+          }
+          for (size_t q = 0; q < words; q++) c_nln[q] = ~c_in[q];
+          /* Build reversed Dominance Frontier CSR (t -> b iff t in DF(b)). */
+          for (unsigned b = 0; b < n; b++)
+            for (unsigned j = front[b]; j; j = df[j].next)
+              rdf_off[df[j].to + 1u]++;
+          for (unsigned b = 0; b < n; b++) rdf_off[b + 1u] += rdf_off[b];
+          uint32_t *cur_r = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+          if (cur_r) {
+            memcpy(cur_r, rdf_off, (size_t)n * sizeof(uint32_t));
+            for (unsigned b = 0; b < n; b++)
+              for (unsigned j = front[b]; j; j = df[j].next)
+                rdf_to[cur_r[df[j].to]++] = b;
+            free(cur_r);
+            /* Solve W = DEF | ((revDF * W > 0) & IN), so c_out = revDF * W, PHI = c_out & IN! */
+            if (cop->csr_fixpoint(n, nw, n + 4u, rdf_off, rdf_to,
+                                  c_def, c_nln, c_phi, c_out, &conv2) && conv2) {
+              cross_cop_done = 1;
+              for (unsigned a = 0; a < s; a++) {
+                if (!x->eligible[a] || !access[a] || (x->direct && x->direct[a])) continue;
+                if (a < x->request->count && x->request->source[a].local)
+                  x->request->promoted++;
+                uint64_t bit = UINT64_C(1) << (a & 63u);
+                unsigned wi = a >> 6;
+                for (unsigned t = 0; t < n; t++) {
+                  if ((c_out[(size_t)t * nw + wi] & c_in[(size_t)t * nw + wi]) & bit) {
+                    if (!air_cross_phi(x, t, a, 0)) {
+                      free(rdf_to); free(rdf_off); free(c_buf);
+                      goto fail;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      free(rdf_to);
+      free(rdf_off);
+      free(c_buf);
+      if (!cross_cop_done) memset(def, 0, (size_t)n * sizeof *def);
+    }
+  }
+  if (!cross_cop_done) for (unsigned a = 0; a < s; a++) {
     if (!x->eligible[a] || !access[a] || (x->direct && x->direct[a]))
       continue;
     unsigned stamp = a + 1, nd = 0, nl = 0;

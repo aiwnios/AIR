@@ -173,6 +173,7 @@ int main(int argc,char **argv) {
   int frame_slp=0; /* Default on in optimizing native x64 AOT modes. */
   int loop_vectorize=-1; /* -1: default on for AOT -O2/-O3; 0/1 explicit. */
   int vector_ssa=-1; /* Default on only for explicit aggressive AOT; 0/1 override. */
+  int cuda_coproc=0; /* Default disabled in aircc (--air-cuda-coproc enables). */
   bool direct_scalar=true;
   int large_dispatch_slots=0,direct_scalar_homes=0,x64_frame_chain=0;
   int direct_locals=-1; /* Read-only entry locals: explicit aggressive default. */
@@ -738,6 +739,7 @@ int main(int argc,char **argv) {
   cir_options.shared_licm=opt_tier>=2&&shared_licm>=0;
   cir_options.cross_licm_o3=opt_tier>=3&&shared_licm>=0&&!kernel&&!o.jit;
   cir_options.call_affinity=call_affinity;
+  cir_options.cuda_coproc=(int8_t)(cuda_coproc>0?1:(cuda_coproc<0?-1:0));
   bool is_native_air=!emit_llvm_ir&&!emit_air_bc&&o.target!=FE_TARGET_AIRBC;
   o.distinct_unreachable=distinct_unreachable>0||
     (distinct_unreachable<0&&(is_native_air||emit_llvm_ir));

@@ -29,6 +29,53 @@
 #include "air/function_layout.h"
 #include "air/sort.h"
 #include "../posit_runtime.h"
+#include "air/cuda_coproc.h"
+
+typedef struct {
+  uint8_t shared_phi_trace, shared_cfg_trace, shared_loop_trace, shared_cir_trace;
+  uint8_t priv_dbg_trace, priv_dbg_mode; /* 0=unset, 1=0, 2=profit, 3=broad */
+  uint8_t internal_as_off, pgo_trace, got_request;
+  uint8_t vplan_early_trace, tbaa_trace, loop_fwd_trace, cross_ssa_trace;
+  uint8_t ipra_trace, sroa_trace, scrub_mode /* 0=unset, 1=off, 2=on */, post_cleanup_trace;
+  uint8_t direct_obj_off, direct_obj_trace;
+  const char *opt_report_path;
+} CirAirEnv;
+
+static inline const CirAirEnv *cir_air_env(void) {
+  static CirAirEnv e;
+  static int ready = 0;
+  if (__builtin_expect(__atomic_load_n(&ready, __ATOMIC_ACQUIRE), 1)) return &e;
+  CirAirEnv t = {0};
+  t.shared_phi_trace = getenv("AIWN_SHARED_CIR_PHI_TRACE") != NULL;
+  t.shared_cfg_trace = getenv("AIWN_SHARED_CIR_CFG_TRACE") != NULL;
+  t.shared_loop_trace = getenv("AIWN_SHARED_CIR_LOOP_TRACE") != NULL;
+  t.shared_cir_trace = getenv("AIR_SHARED_CIR_TRACE") != NULL;
+  t.priv_dbg_trace = getenv("AIR_PRIVATE_DEBUG_HOMES_TRACE") != NULL;
+  const char *pd = getenv("AIR_PRIVATE_DEBUG_HOMES_TRIAL");
+  t.priv_dbg_mode = !pd ? 0 : (!strcmp(pd, "0") ? 1 : (!strcmp(pd, "profit") ? 2 : 3));
+  const char *am = getenv("AIRCC_INTERNAL_AS");
+  t.internal_as_off = (am && !strcmp(am, "0")) ? 1 : 0;
+  t.pgo_trace = getenv("AIR_PGO_TRACE") != NULL;
+  const char *rp = getenv("AIR_OPT_REPORT");
+  t.opt_report_path = (rp && *rp) ? rp : NULL;
+  const char *gp = getenv("AIR_EXPERIMENTAL_C_GOTPCRELX");
+  t.got_request = (gp && !strcmp(gp, "1")) ? 1 : 0;
+  t.vplan_early_trace = getenv("AIR_VPLAN_EARLY_TRACE") != NULL;
+  t.tbaa_trace = getenv("AIR_TBAA_TRACE") != NULL;
+  t.loop_fwd_trace = getenv("AIR_LOOP_FORWARD_TRACE") != NULL;
+  t.cross_ssa_trace = getenv("AIR_CROSS_SSA_TRACE") != NULL;
+  t.ipra_trace = getenv("AIR_IPRA_TRACE") != NULL;
+  t.sroa_trace = getenv("AIR_SROA_TRACE") != NULL;
+  const char *sc = getenv("AIR_C23_EXPERIMENT_SCRUB_UNREACHABLE");
+  t.scrub_mode = !sc ? 0 : (!strcmp(sc, "1") ? 2 : 1);
+  t.post_cleanup_trace = getenv("AIR_C23_POST_CLEANUP_TRACE") != NULL;
+  const char *do_env = getenv("AIRCC_DIRECT_OBJECT");
+  t.direct_obj_off = (do_env && !strcmp(do_env, "0")) ? 1 : 0;
+  t.direct_obj_trace = getenv("AIRCC_DIRECT_OBJECT_TRACE") != NULL;
+  e = t;
+  __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
+  return &e;
+}
 #ifndef AIR_EXPERIMENTAL_SHARED_CIR_LOOP
 #define AIR_EXPERIMENTAL_SHARED_CIR_LOOP 0
 #endif
@@ -2633,7 +2680,7 @@ static unsigned cir_phi_lower(Fn *s,const CirInst *i,const AirCirPhiGroup *p,
     s->f.vars[slot].uses++;
     result=put(s,plan.op,plan.type,0,0,0,slot);
   }
-  if(getenv("AIWN_SHARED_CIR_PHI_TRACE"))
+  if(cir_air_env()->shared_phi_trace)
     fprintf(stderr,"shared-cir-phi: C23 %s block=%u value=%u op=%s\n",
             s->src->name,s->cur,plan.identity,plan.op==AIR_VSET?"vset":"vget");
   return result;
@@ -2887,7 +2934,7 @@ static void translate(Fn *s) {
         term_yes=x.yes;
         term_no=x.no;
         term_exit=x.lower_exit;
-        if(getenv("AIWN_SHARED_CIR_CFG_TRACE"))
+        if(cir_air_env()->shared_cfg_trace)
           fprintf(stderr,"shared-cir-cfg: C23 %s block=%u op=%u value=%u yes=%u no=%u join=%u\n",
                   c->name,x.block,(unsigned)op,x.value,x.yes,x.no,(unsigned)cfg.join);
       }
@@ -3025,10 +3072,10 @@ static void translate(Fn *s) {
 #endif
   }
 #if AIR_EXPERIMENTAL_SHARED_CIR_LOOP
-  if(loop.ready&&air_cir_loop_publish(f,&loop,&loop_bind)&&getenv("AIWN_SHARED_CIR_LOOP_TRACE"))
+  if(loop.ready&&air_cir_loop_publish(f,&loop,&loop_bind)&&cir_air_env()->shared_loop_trace)
     fprintf(stderr,"shared-cir-loop: C23 %s stores=2 reads=%u\n",c->name,loop.nread);
 #endif
-  if(s->shared_cir&&getenv("AIR_SHARED_CIR_TRACE"))
+  if(s->shared_cir&&cir_air_env()->shared_cir_trace)
     fprintf(stderr,"shared-apter-cir: C23 %s nodes=%d homes=%u hazards=%u lowered=%u\n",
             c->name,s->shared_cir->n,s->shared_cir->nhomes,
             s->shared_cir->nhazards,s->shared_lowered_count);
@@ -3700,7 +3747,7 @@ static bool c23_private_debug_shape(const CirFn *f,const CirOptions *o,bool prof
       }
     }
   }
-  if(profitable&&getenv("AIR_PRIVATE_DEBUG_HOMES_TRACE"))
+  if(profitable&&cir_air_env()->priv_dbg_trace)
     fprintf(stderr,"private debug profit %s: calls=%u cross_homes=%u admit=%d\n",f->name,calls,cross_homes,private&&calls>=2&&cross_homes>=2);
   return private&&(!profitable||(calls>=2&&cross_homes>=2));
 }
@@ -4333,8 +4380,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                  no_source_file_asm&&!m->lto&&!m->file_asm.len, need_wide=false;
   AsmPlacement **placement=m->len?fe_alloc(m->len*sizeof(*placement)):NULL;
   bool verify_placement=false;
-  const char *asm_mode=getenv("AIRCC_INTERNAL_AS");
-  bool native_asm=!asm_mode||strcmp(asm_mode,"0");
+  const CirAirEnv *cenv=cir_air_env();
+  /* CUDA coprocessor is default DISABLED in aircc unless --air-cuda-coproc is passed. */
+  air_cuda_coproc_set_mode((options && options->cuda_coproc > 0) ? 1 : 0);
+  bool native_asm=!cenv->internal_as_off;
   if(!no_source_file_asm)object=NULL;
   bool local_pic=no_source_file_asm&&options&&options->code_model==CIR_PIC;
   for(size_t j=0;j<m->len;j++){
@@ -4443,16 +4492,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
               options->pgo_use_path,(unsigned long long)pgo_prof.build_id,
               (unsigned long long)options->pgo_build_id);
   }
-  static int pgo_trace_cached=-1;
-  if(pgo_trace_cached<0)pgo_trace_cached=getenv("AIR_PGO_TRACE")!=NULL;
-  bool pgo_trace=pgo_trace_cached!=0;
-  static int opt_report_init=0;
-  static const char *opt_report_path=NULL;
-  if(!opt_report_init){
-    opt_report_init=1;
-    const char *rp=getenv("AIR_OPT_REPORT");
-    if(rp&&*rp)opt_report_path=rp;
-  }
+  bool pgo_trace=cenv->pgo_trace!=0;
+  const char *opt_report_path=cenv->opt_report_path;
   FILE *opt_report_fp=NULL;
   if(opt_report_path){
     opt_report_fp=!strcmp(opt_report_path,"-")?stderr:fopen(opt_report_path,"a");
@@ -4467,8 +4508,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   bool scalar_sinks=options&&options->features_valid&&options->aggressive_aot&&
       mod_target==CIR_TARGET_X86_64&&!m->lto&&local_pic&&m->nlinks<=32&&!verify_placement;
   bool void_request=scalar_sinks&&options->x64_void_return;
-  const char *got_policy=getenv("AIR_EXPERIMENTAL_C_GOTPCRELX");
-  bool got_request=got_policy&&!strcmp(got_policy,"1")&&options&&options->features_valid&&
+  bool got_request=cenv->got_request&&options&&options->features_valid&&
       options->schedule!=CIR_SCHEDULE_FAST&&mod_target==CIR_TARGET_X86_64&&
       !m->lto&&local_pic&&!verify_placement;
   bool narrow_request=scalar_sinks&&air_features_test(&native_features,AIR_OPT_FEATURE_NARROW_STORE_LOAD);
@@ -4491,7 +4531,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   bool retain_values=options&&options->aggressive_aot&&!m->lto&&
     !verify_placement&&!wasm_target&&mod_target==CIR_TARGET_X86_64&&
     options->schedule!=CIR_SCHEDULE_FAST&&!options->pgo_gen_path&&!options->pgo_use_path;
-  bool retain_trace=getenv("AIR_SHARED_CIR_TRACE")!=NULL;
+  bool retain_trace=cenv->shared_cir_trace!=0;
   unsigned pgo_matched=0,pgo_missed=0,pgo_sw_enabled=0;
   CirPgoRec *pgo_recs=NULL;
   unsigned npgo_recs=0,cap_pgo_recs=0;
@@ -4780,15 +4820,12 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         options->scoped_mem2reg&&options->debug_input&&options->frame_pointer&&
         !options->pgo_gen_path&&!options->pgo_use_path;
       if(private_debug_eligible){
-        const char *policy=getenv("AIR_PRIVATE_DEBUG_HOMES_TRIAL");
-        /* Default to the bounded profitable shape only at native O3 with
-         * graph allocation. Explicit 1 retains the original broad proof;
-         * 0 is a veto, and profit selects the bounded shape for experiments. */
-        bool profitable=policy?!strcmp(policy,"profit"):(options->heavy&&options->graph_regalloc);
-        bool broad=policy&&strcmp(policy,"0")&&strcmp(policy,"profit");
+        uint8_t pm=cenv->priv_dbg_mode;
+        bool profitable=pm?(pm==2):(options->heavy&&options->graph_regalloc);
+        bool broad=(pm==3);
         s.private_debug_homes_trial=(profitable||broad)&&c23_private_debug_shape(s.src,options,profitable);
       }
-      if(s.private_debug_homes_trial&&getenv("AIR_PRIVATE_DEBUG_HOMES_TRACE"))
+      if(s.private_debug_homes_trial&&cenv->priv_dbg_trace)
         fprintf(stderr,"private debug proof %s: blocks=%zu ids=%u\n",s.src->name,s.src->len,s.src->next_id);
 #if AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI
       /* Alternative experimental translators may consume the original
@@ -4956,7 +4993,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         }
         s.f.cir_hazard_certs=hazard_certs;
         s.f.ncir_hazard_certs=s.f.nb;
-        if(getenv("AIR_SHARED_CIR_TRACE")){
+        if(cenv->shared_cir_trace){
           unsigned live=0;
           for(unsigned bi=0;bi<s.f.nb;bi++)if(hazard_certs[bi].count)live++;
           fprintf(stderr,"shared-cir-cert: C23 %s blocks=%u\n",s.src->name,live);
@@ -5188,11 +5225,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
        s.target!=CIR_TARGET_WASM32&&s.target!=CIR_TARGET_WASM64){
       AirVpEarlyStats es=air_vp_early_canonicalize_policy(&s.f,s.src->early_source_assumes!=0);
       if((es.constants||es.branches||es.blocks_removed)&&!air_valid(&s.f))fe_error(s.at,"pre-VPlan canonicalization produced invalid AIR");
-      if(getenv("AIR_VPLAN_EARLY_TRACE"))
+      if(cenv->vplan_early_trace)
         fprintf(stderr,"VPLAN_EARLY %s source_edges=%u constants=%u branches=%u blocks=%u nv=%u nb=%u\n",
                 s.src->name,s.src->early_source_assumes,es.constants,es.branches,es.blocks_removed,s.f.nv,s.f.nb);
     }
-    if(getenv("AIR_TBAA_TRACE")){
+    if(cenv->tbaa_trace){
       unsigned loads=0,stores=0,ints=0,floats=0;
       for(unsigned vi=0;vi<s.f.nv;vi++){
         const AirValue *v=&s.f.v[vi];
@@ -5403,7 +5440,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
             if(dominated&&options->opt_stats)
               fprintf(out,"\t# AIR dominated facts %s: branches=%u fields=%u loads=%u threads=%u\n",
                   s.src->name,(unsigned)__builtin_popcountll(facts.fold),fields,reads,threads);
-            if(forward&&getenv("AIR_LOOP_FORWARD_TRACE"))
+            if(forward&&cenv->loop_fwd_trace)
               fprintf(stderr,"loop-forward %s header=%u body=%u width=%u step=%lld reads=%u sext4=%d\n",
                   s.src->name,lfplan.head,lfplan.body_entry,lfplan.width,
                   (long long)lfplan.iv_step,lfplan.nreads,lfplan.iv_sext4);
@@ -5416,15 +5453,15 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(!compiled)compiled=simd?air_compile_cross_simd(&s.f,&code,&rel,&err,sources?&request:NULL):
                  sources?air_compile_cross(&s.f,&code,&rel,&err,&request):
                          air_compile_detailed(air_target,&s.f,&code,&rel,&err);
-    if(sources&&getenv("AIR_CROSS_SSA_TRACE"))
+    if(sources&&cenv->cross_ssa_trace)
       fprintf(stderr,"cross %s applied=%d locals=%u phis=%u inputs=%u gvn=%u pre=%u licm=%u loads=%u splits=%u\n",
               s.src->name,request.applied,request.promoted,request.phis,request.inputs,
               request.reused,request.partial,request.licm_hoists,request.licm_loads,request.splits);
-    if(sources&&getenv("AIR_CROSS_SSA_TRACE"))
+    if(sources&&cenv->cross_ssa_trace)
       fprintf(stderr,"cross-placement %s applied=%d exports=%u reads=%u rejected=%u steps=%u\n",
               s.src->name,request.applied,request.direct_exports,request.direct_reads,
               request.direct_rejected,request.placement_steps);
-    if(sources&&request.allocate&&getenv("AIR_CROSS_SSA_TRACE"))
+    if(sources&&request.allocate&&cenv->cross_ssa_trace)
       fprintf(stderr,"cross-alloc %s allocated=%d trivial=%u ranges=%u residents=%u merged=%u stack=%u copies=%u local=%u segments=%u frames=%u vars=%u\n",
               s.src->name,request.allocated,request.trivial,request.ranges,request.residents,
               request.merged,request.stack,request.copies,request.hole_local,
@@ -5547,9 +5584,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       }
       free(ipra_bufs[j]);
     }
-    static int ipra_trace=-1;
-    if(ipra_trace<0)ipra_trace=getenv("AIR_IPRA_TRACE")!=NULL;
-    if(ipra_trace&&(ipra_recorded||ipra_attached))
+    if(cenv->ipra_trace&&(ipra_recorded||ipra_attached))
       fprintf(stderr,"AIR_IPRA_TRACE recorded=%u attached=%u\n",ipra_recorded,ipra_attached);
   }
   free(parts);free(ipra_order);free(ipra_htab);free(ipra_elig);free(ipra_valid);
@@ -5801,7 +5836,7 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
         unsigned n=cir_scalarize_word_copies(m->fns[j]);
         if(options->private_scalar_snapshot)n+=cir_private_snapshot(m->fns[j]);
         if(n){changed=true;if(touched)touched[j]=true;
-          if(getenv("AIR_SROA_TRACE"))fprintf(stderr,"private-snapshot %s n=%u\n",m->fns[j]->name,n);}
+          if(cir_air_env()->sroa_trace)fprintf(stderr,"private-snapshot %s n=%u\n",m->fns[j]->name,n);}
       }
     /* Inlining helper calls like f(&p) can eliminate the only address-taken use
      * of a caller local, leaving pure full-width direct loads/stores. Clear
@@ -5895,11 +5930,11 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
   }
   if(changed&&touched&&options->target==CIR_TARGET_X86_64&&!m->lto&&!m->file_asm.len&&
      !options->debug_input&&!options->async_unwind&&!options->pgo_gen_path&&!options->pgo_use_path){
-    const char *q=getenv("AIR_C23_EXPERIMENT_SCRUB_UNREACHABLE");
-    if(q?!strcmp(q,"1"):air_features_test(&options->features,AIR_OPT_FEATURE_C_SCRUB_UNREACHABLE)){
+    uint8_t sm=cir_air_env()->scrub_mode;
+    if(sm?(sm==2):air_features_test(&options->features,AIR_OPT_FEATURE_C_SCRUB_UNREACHABLE)){
       unsigned blocks=0;
       for(size_t k=0;k<m->len;k++)if(touched[k])blocks+=cir_scrub_unreachable(m->fns[k]);
-      if(getenv("AIR_C23_POST_CLEANUP_TRACE"))fprintf(stderr,"POST_SCRUB blocks=%u\n",blocks);
+      if(cir_air_env()->post_cleanup_trace)fprintf(stderr,"POST_SCRUB blocks=%u\n",blocks);
     }
   }
   changed|=cir_lower_x87(m,touched);
@@ -6130,8 +6165,7 @@ FILE *cir_compile_air_object(CirModule *m,const CirOptions *options,
   if(!asm_mem)fe_error((SrcLoc){0},"cannot buffer AIR assembly for integrated assembler");
   PlacementMark *proof=NULL;
   AirIasStream stream={0};
-  const char *direct=getenv("AIRCC_DIRECT_OBJECT");
-  bool typed=options&&options->target==CIR_TARGET_X86_64&&(!direct||strcmp(direct,"0"));
+  bool typed=options&&options->target==CIR_TARGET_X86_64&&!cir_air_env()->direct_obj_off;
   emit_verified_air(asm_mem,m,options,no_source_file_asm,&proof,typed?&stream:NULL);
   if(fclose(asm_mem)){free(asm_text);fe_error((SrcLoc){0},"cannot finalize AIR assembly buffer");}
   FILE *asm_in=fmemopen(asm_text,asm_len,"rb");
@@ -6150,7 +6184,7 @@ FILE *cir_compile_air_object(CirModule *m,const CirOptions *options,
   for(PlacementMark *p=proof;p;p=p->next)
     checks[i++]=(AirIasSpanProof){p->serial,p->len,p->alignment,p->phase};
   int status=air_ias_assemble_stream(asm_in,stream.count?&stream:NULL,out,src_name,ias_flags,checks,count,reason,sizeof reason);
-  if(getenv("AIRCC_DIRECT_OBJECT_TRACE"))
+  if(cir_air_env()->direct_obj_trace)
     fprintf(stderr,"AIRCC_DIRECT_OBJECT events=%zu payload=%zu metadata=%zu\n",
             stream.count,stream.used,asm_len);
   air_ias_stream_dispose(&stream);

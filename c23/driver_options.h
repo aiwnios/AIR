@@ -114,7 +114,8 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("retain-exports", retain_exports, false) \
   X("direct-scalar", direct_scalar, false) \
   X("direct-locals", direct_locals, 0) \
-  X("vector-ssa", vector_ssa, 0)
+  X("vector-ssa", vector_ssa, 0) \
+  X("cuda-coproc", cuda_coproc, 0)
 
 /* The driver forwards only the final setting, in this order. PAIR has
    driver and frontend fields, ON enables a CirOptions field of the same name. */

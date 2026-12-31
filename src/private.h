@@ -25,6 +25,8 @@ int air_compile_x64_sysv(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
 int air_compile_x64_win64(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
+int air_s390x_prepare(AirFunction *f, AirAllocation *a, AirCompileError *error);
+int air_codegen_s390x(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 int air_compile_s390x(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 
 /* Backend codegen entry points for pre-optimized/pre-scheduled IR (used by tiering). */

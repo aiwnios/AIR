@@ -13,6 +13,7 @@
 #include "block_flow.h"
 #include "block_loop_info.h"
 #include "canonicalize.h"
+#include "coproc.h"
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1031,6 +1032,213 @@ static inline int air_ssa_build_borrowed(const AirFunction *f,
     return 0;
   }
 
+  int nnpa_ssa_done = 0;
+#if defined(__s390x__) && defined(__linux__)
+  if (any_eligible) {
+    AirNnpaSsaCtx nctx;
+    if (air_s390x_nnpa_ssa_begin(&nctx, n, s)) {
+      unsigned pages_n = (n + 31u) >> 5;
+      for (unsigned b = 0; b < n; b++) {
+        if (!g->reachable[b]) continue;
+        for (unsigned ed = g->off[b]; ed < g->off[b + 1u]; ed++) {
+          unsigned succ = g->to[ed];
+          if (g->reachable[succ])
+            air_nnpa_set_stick_elem(nctx.sA, pages_n, b, succ);
+        }
+      }
+      int any_gen = 0, any_def = 0;
+      for (unsigned a = 0; a < s; a++) {
+        if (!ssa->eligible[a] || !access[a]) continue;
+        unsigned stamp = a + 1u;
+        size_t col_base = (size_t)(a >> 6) * pages_n * 2048u + (a & 63u);
+        for (unsigned k = access[a]; k; k = link[k - 1u]) {
+          unsigned b = g->block[k - 1u];
+          if (def[b] == stamp) continue;
+          size_t idx = col_base + (size_t)(b >> 5) * 2048u + (size_t)(b & 31u) * 64u;
+          if (f->v[k - 1u].op == AIR_VSET) {
+            def[b] = stamp;
+            nctx.sDEF[idx] = 0x3E00u;
+            nctx.sT[idx] = 0u;
+            any_def = 1;
+          } else if (live[b] != stamp) {
+            live[b] = stamp;
+            nctx.sG[idx] = 0x3E00u;
+            any_gen = 1;
+          }
+        }
+      }
+      uint16_t *sIN = NULL;
+      if (air_s390x_nnpa_ssa_liveness(&nctx, n, s, any_gen, &sIN)) {
+        /* Read row 0 of AIU-resident sIN directly to prune entry_exposed slots! */
+        for (unsigned a = 0; a < s; a++) {
+          if (!ssa->eligible[a] || !access[a]) continue;
+          size_t idx0 = (size_t)(a >> 6) * pages_n * 2048u + (a & 63u);
+          if (sIN[idx0] != 0u) {
+            ssa->eligible[a] = 0;
+            size_t col_base = idx0;
+            for (unsigned k = access[a]; k; k = link[k - 1u]) {
+              unsigned b = g->block[k - 1u];
+              nctx.sDEF[col_base + (size_t)(b >> 5) * 2048u + (size_t)(b & 31u) * 64u] = 0u;
+            }
+          } else {
+            ssa->promoted_slots++;
+          }
+        }
+        if (ssa->promoted_slots == 0 || !any_def || !df_used) {
+          nnpa_ssa_done = 1;
+        } else {
+          /* Reuse sA (buf[0]) in place for Dominance Frontier matrix sF! */
+          air_nnpa_zero_active(nctx.sA, n, n);
+          for (unsigned b = 0; b < n; b++) {
+            for (unsigned j = front[b]; j; j = df[j].next)
+              air_nnpa_set_stick_elem(nctx.sA, pages_n, b, df[j].to);
+          }
+          uint16_t *sPHI = NULL, *sROW_ANY = NULL;
+          if (air_s390x_nnpa_ssa_df_plus(&nctx, n, s, sIN, &sPHI, &sROW_ANY)) {
+            unsigned nw = (s + 63u) >> 6;
+            for (unsigned t = 0; t < n; t++) {
+              if (sROW_ANY && sROW_ANY[(t >> 5) * 2048u + (t & 31u) * 64u] == 0u)
+                continue;
+              for (unsigned cw = 0; cw < nw; cw++) {
+                const uint16_t *src = sPHI + (cw * pages_n + (t >> 5)) * 2048u + (t & 31u) * 64u;
+                unsigned lim = cw * 64u + 64u <= s ? 64u : (s > cw * 64u ? s - cw * 64u : 0u);
+                uint64_t mask = air_nnpa_unpack_64_row(src, lim);
+                while (mask) {
+                  unsigned bit = (unsigned)__builtin_ctzll(mask);
+                  mask &= mask - 1u;
+                  unsigned a = cw * 64u + bit;
+                  if (!air_ssa_create_phi(ssa, t, a, f->vars[a].type,
+                                          f->vars[a].vec_bytes, edge_of_rev)) {
+                    free(df);
+                    free(edge_of_rev);
+                    free(buf);
+                    air_ssa_free(ssa);
+                    return 0;
+                  }
+                }
+              }
+            }
+            nnpa_ssa_done = 1;
+          } else {
+            /* Reset promoted_slots & def/live stamps for clean CPU fallback. */
+            ssa->promoted_slots = 0;
+            memset(def, 0, (size_t)n * sizeof *def);
+            memset(live, 0, (size_t)n * sizeof *live);
+          }
+        }
+      } else {
+        memset(def, 0, (size_t)n * sizeof *def);
+        memset(live, 0, (size_t)n * sizeof *live);
+      }
+    }
+  }
+#endif
+  if (!nnpa_ssa_done && any_eligible && s >= 2u && s <= 1024u && n >= 2u && n <= 1024u) {
+    const AirCoprocOps *cop = air_get_coproc_ops();
+    if (cop && cop->csr_fixpoint) {
+      unsigned nw = (s + 63u) >> 6;
+      size_t bw = (size_t)n * nw;
+      uint64_t *cbuf = (uint64_t *)calloc(5u * bw, sizeof *cbuf);
+      if (cbuf) {
+        uint64_t *c_gen = cbuf, *c_def = cbuf + bw, *c_in = cbuf + 2u * bw,
+                 *c_out = cbuf + 3u * bw, *c_nkin = cbuf + 4u * bw;
+        int any_def = 0;
+        for (unsigned a = 0; a < s; a++) {
+          if (!ssa->eligible[a] || !access[a]) continue;
+          unsigned stamp = a + 1u, aw = a >> 6;
+          uint64_t abit = UINT64_C(1) << (a & 63u);
+          for (unsigned k = access[a]; k; k = link[k - 1u]) {
+            unsigned b = g->block[k - 1u];
+            if (!g->reachable[b] || def[b] == stamp) continue;
+            if (f->v[k - 1u].op == AIR_VSET) {
+              def[b] = stamp;
+              c_def[(size_t)b * nw + aw] |= abit;
+              any_def = 1;
+            } else if (live[b] != stamp) {
+              live[b] = stamp;
+              c_gen[(size_t)b * nw + aw] |= abit;
+            }
+          }
+        }
+        int conv1 = 0;
+        if (cop->csr_fixpoint(n, nw, n + 4u, g->off, g->to, c_gen, c_def,
+                              c_in, c_out, &conv1) && conv1) {
+          for (unsigned a = 0; a < s; a++) {
+            if (!ssa->eligible[a] || !access[a]) continue;
+            unsigned aw = a >> 6;
+            uint64_t abit = UINT64_C(1) << (a & 63u);
+            if (c_in[aw] & abit) {
+              ssa->eligible[a] = 0;
+              for (unsigned b = 0; b < n; b++)
+                c_def[(size_t)b * nw + aw] &= ~abit;
+            } else {
+              ssa->promoted_slots++;
+            }
+          }
+          if (ssa->promoted_slots == 0 || !any_def || !df_used) {
+            nnpa_ssa_done = 1;
+          } else {
+            /* Build reverse DF CSR (t -> b for t in DF(b)) and solve DF+ via csr_fixpoint! */
+            uint32_t *r_off = (uint32_t *)calloc((size_t)n + 1u + df_used, sizeof *r_off);
+            if (r_off) {
+              uint32_t *r_to = r_off + n + 1u;
+              for (unsigned b = 0; b < n; b++)
+                for (unsigned j = front[b]; j; j = df[j].next)
+                  r_off[df[j].to + 1u]++;
+              for (unsigned t = 1u; t <= n; t++) r_off[t] += r_off[t - 1u];
+              memcpy(seen, r_off, (size_t)n * sizeof *seen);
+              for (unsigned b = 0; b < n; b++)
+                for (unsigned j = front[b]; j; j = df[j].next)
+                  r_to[seen[df[j].to]++] = b;
+              for (size_t idx = 0; idx < bw; idx++) c_nkin[idx] = ~c_in[idx];
+              memset(c_out, 0, bw * sizeof *c_out);
+              memcpy(c_gen, c_def, bw * sizeof *c_gen); /* W_0 = DEF */
+              int conv2 = 0, ok_phi = 1;
+              if (cop->csr_fixpoint(n, nw, n + 4u, r_off, r_to, c_def, c_nkin,
+                                    c_gen, c_out, &conv2) && conv2) {
+                for (unsigned t = 0; t < n && ok_phi; t++) {
+                  for (unsigned cw = 0; cw < nw; cw++) {
+                    uint64_t mask = c_out[(size_t)t * nw + cw] & c_in[(size_t)t * nw + cw];
+                    while (mask) {
+                      unsigned bit = (unsigned)__builtin_ctzll(mask);
+                      mask &= mask - 1u;
+                      unsigned a = cw * 64u + bit;
+                      if (a < s && !air_ssa_create_phi(ssa, t, a, f->vars[a].type,
+                                                       f->vars[a].vec_bytes, edge_of_rev)) {
+                        ok_phi = 0;
+                        break;
+                      }
+                    }
+                  }
+                }
+                if (!ok_phi) {
+                  free(r_off); free(cbuf); free(df); free(edge_of_rev); free(buf);
+                  air_ssa_free(ssa);
+                  return 0;
+                }
+                nnpa_ssa_done = 1;
+              } else {
+                ssa->promoted_slots = 0;
+                memset(def, 0, (size_t)n * sizeof *def);
+                memset(live, 0, (size_t)n * sizeof *live);
+              }
+              free(r_off);
+            } else {
+              ssa->promoted_slots = 0;
+              memset(def, 0, (size_t)n * sizeof *def);
+              memset(live, 0, (size_t)n * sizeof *live);
+            }
+          }
+        } else {
+          memset(def, 0, (size_t)n * sizeof *def);
+          memset(live, 0, (size_t)n * sizeof *live);
+        }
+        free(cbuf);
+      }
+    }
+  }
+
+  if (!nnpa_ssa_done) {
   for (unsigned a = 0; a < s; a++) {
     if (!ssa->eligible[a] || !access[a]) continue;
     unsigned stamp = a + 1u, nd = 0, nl = 0;
@@ -1096,6 +1304,7 @@ static inline int air_ssa_build_borrowed(const AirFunction *f,
         if (def[t] != stamp) work[nd++] = t;
       }
     }
+  }
   }
   free(df);
   free(buf);
@@ -1563,8 +1772,12 @@ static inline void air_ssa_coalesce_vars(AirFunction *out, unsigned first_ssa) {
     }
   }
 
-  /* Backward liveness fixpoint over explicit 2-target CFG. */
+  /* Backward liveness fixpoint over explicit 2-target CFG (z17 NNPA 0xB93B or CPU). */
   int ok = 0;
+  int nnpa_ok = 0;
+  if (air_s390x_nnpa_slot_live(out, nw, nb + 9u, use, def, in, out_b, &nnpa_ok)) {
+    ok = nnpa_ok;
+  } else {
   for (unsigned pass = 0; pass <= nb + 8u; pass++) {
     int changed = 0;
     for (unsigned k = nb; k--;) {
@@ -1612,6 +1825,7 @@ static inline void air_ssa_coalesce_vars(AirFunction *out, unsigned first_ssa) {
       }
     }
     if (!changed) { ok = 1; break; }
+  }
   }
   if (!ok) { free(bits); return; }
 

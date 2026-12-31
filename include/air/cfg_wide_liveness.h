@@ -4,6 +4,7 @@
  * legacy x64 and fixed-width RISC allocators are retained. */
 #pragma once
 #include "block_ir.h"
+#include "coproc.h"
 
 /* in/out are initialized by the caller, with at most 16 words (1024 vars) per
  * block. Uses reverse block order and returns true only after a stable pass
@@ -13,6 +14,11 @@ static inline int air_cfg_wide_slot_live(const AirFunction *f, unsigned nw,
                                          const uint64_t *use, const uint64_t *def,
                                          uint64_t *in, uint64_t *out) {
   if (!nw || nw > 16) return 0;
+  int cop_conv = 0;
+  const AirCoprocOps *cop = air_get_coproc_ops();
+  if (cop && cop->slot_live &&
+      cop->slot_live(f, nw, max_passes, use, def, in, out, &cop_conv))
+    return cop_conv;
   int changed = 1;
   for (unsigned pass = 0; changed && pass < max_passes; pass++) {
     changed = 0;

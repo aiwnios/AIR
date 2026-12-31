@@ -4,6 +4,7 @@
 #pragma once
 
 #include "x64_region_freq.h"
+#include "cfg_wide_liveness.h"
 #include <stddef.h>
 #include <stdint.h>
 #ifdef AIR_X64_SORT_IMPLEMENT
@@ -138,8 +139,53 @@ static void x64vh_color(const AirFunction *f, AirAllocation *a, const X64Layout 
   for(unsigned k=0;k<nb;k++)nt+=targets[k];
   if(ind&&!nt) { memset(targets,1,nb); nt=nb; } /* Missing target provenance. */
   unsigned sweep=0;
+  int cop_done = 0, adj_done = 0;
+  if (!xmm && !ind && n >= 2u && n <= 256u) {
+    int has_pred0 = 0;
+    for (unsigned k = 0; k < nb && !has_pred0; k++) {
+      const AirBlock *b = &f->block[k];
+      if (b->exit == AIR_JMP && b->target == 0u) has_pred0 = 1;
+      else if (b->exit == AIR_JNZ && (b->target == 0u || air_jnz_false(b, k) == 0u)) has_pred0 = 1;
+      else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
+        const AirSwitch *sw = &f->switches[b->target];
+        if (sw->default_block == 0u) has_pred0 = 1;
+        for (unsigned ci = 0; ci < sw->count && !has_pred0; ci++)
+          if (f->switch_cases[sw->start + ci].block == 0u) has_pred0 = 1;
+      }
+    }
+    if (!has_pred0) {
+      const uint64_t (*src_intf)[4] = NULL;
+      uint64_t local_intf[256][4];
+      const AirCoprocOps *cop = air_get_coproc_ops();
+      if (f->precomputed_interf && f->precomputed_interf_nv == n &&
+          !f->use_cfg_analysis && !f->loop_vectorize && !f->enable_unroll) {
+        src_intf = (const uint64_t (*)[4])f->precomputed_interf;
+      } else if (cop && cop->liveness_and_interference &&
+                 cop->liveness_and_interference(local_intf, f, a, n)) {
+        src_intf = (const uint64_t (*)[4])local_intf;
+      }
+      if (src_intf) {
+        for (unsigned j = 0; j < w; j++) in[j] = use[j];
+        for (unsigned v = 0; v < n; v++)
+          for (unsigned j = 0; j < w; j++)
+            adj[(size_t)v * w + j] = src_intf[v][j];
+        cop_done = 1;
+        adj_done = 1;
+      }
+    }
+  }
+  if (!cop_done && !ind && w <= 16u) {
+    uint64_t *tmp_out = calloc((size_t)nb * w, sizeof *tmp_out);
+    if (tmp_out) {
+      if (air_cfg_wide_slot_live(f, w, MAX_SWEEPS, use, def, in, tmp_out))
+        cop_done = 1;
+      else
+        memset(in, 0, (size_t)nb * w * sizeof *in);
+      free(tmp_out);
+    }
+  }
   size_t sweep_cost=((size_t)3*nb+f->nswitch_cases)*w;
-  for(;;) {
+  if (!cop_done) for(;;) {
     if (++sweep>MAX_SWEEPS || sweep*sweep_cost>MAX_WORD_OPS) goto done;
     int changed=0;
     if(ind) for(unsigned k=0;k<nb;k++)
@@ -158,6 +204,7 @@ static void x64vh_color(const AirFunction *f, AirAllocation *a, const X64Layout 
    * the definition's result is dead. Reads also constrain jointly-live
    * entry values with no local definition. Capture snapshots taken by VGET
    * remain governed by the physical next-write checks in the SSA allocator. */
+  if (!adj_done) {
   for(unsigned k=0;k<nb;k++) {
     const AirBlock *b=&f->block[k];
     x64vh_out(f,k,in,jump,w,out);
@@ -187,6 +234,7 @@ static void x64vh_color(const AirFunction *f, AirAllocation *a, const X64Layout 
         unsigned u=j*64u+(unsigned)__builtin_ctzll(m);
         adj[(size_t)u*w+v/64] |= UINT64_C(1)<<(v%64);
       }
+  }
   x64vh_sort(ord,n);
   unsigned reused=0;
   for(unsigned idx=0;idx<n;idx++) {
@@ -287,8 +335,19 @@ static int x64vh_color_slots(const AirFunction *f, AirAllocation *a, const X64La
   if (ind && !nt) memset(targets, 1, nb);
 
   unsigned sweep = 0;
+  int slot_cop_done = 0;
+  if (!ind && w <= 16u) {
+    uint64_t *tmp_out = calloc((size_t)nb * w, sizeof *tmp_out);
+    if (tmp_out) {
+      if (air_cfg_wide_slot_live(f, w, MAX_SWEEPS, use, def, in, tmp_out))
+        slot_cop_done = 1;
+      else
+        memset(in, 0, (size_t)nb * w * sizeof *in);
+      free(tmp_out);
+    }
+  }
   size_t sweep_cost = ((size_t)3u * nb + f->nswitch_cases) * w;
-  for (;;) {
+  if (!slot_cop_done) for (;;) {
     if (++sweep > MAX_SWEEPS || sweep * sweep_cost > MAX_WORD_OPS) goto done;
     int changed = 0;
     if (ind) {

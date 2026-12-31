@@ -6,6 +6,7 @@
 #include "air/block_vectorize_counted.h"
 #include "air/block_slp_f32.h"
 #include "air/tier.h"
+#include "air/coproc.h"
 #if !defined(__wasm__) && (!defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY) && (!defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV)
 #include "unroll_jam.inc"
 #endif
@@ -491,6 +492,159 @@ int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *out,
                          AirRelocs *relocs, AirCompileError *error) {
   if (error) *error=(AirCompileError){0};
   return compile(target,f,out,relocs,error);
+}
+
+static void air_batch_solve_coproc(const AirCoprocOps *cop, unsigned count,
+                                   AirFunction *const *fns,
+                                   const AirAllocation *alloc_arr,
+                                   int exact_post_sched,
+                                   uint64_t (**slab_out)[4]) {
+  *slab_out = NULL;
+  if (!cop || !cop->batch_liveness_and_interference || count < 2u) return;
+  const AirFunction **efns = (const AirFunction **)malloc((size_t)count * sizeof *efns);
+  const AirAllocation **eals = (const AirAllocation **)calloc(count, sizeof *eals);
+  unsigned *envs = (unsigned *)malloc((size_t)count * sizeof *envs);
+  unsigned *eidx = (unsigned *)malloc((size_t)count * sizeof *eidx);
+  uint64_t (**ptrs)[4] = (uint64_t (**)[4])malloc((size_t)count * sizeof *ptrs);
+  unsigned ne = 0;
+  size_t tot_rows = 0;
+  if (efns && eals && envs && eidx && ptrs) {
+    for (unsigned i = 0; i < count; i++) {
+      AirFunction *f = fns[i];
+      if (!f) continue;
+      if (!exact_post_sched && (f->use_cfg_analysis || f->loop_vectorize || f->enable_unroll))
+        continue;
+      unsigned nv = f->nvars < 256u ? f->nvars : 256u;
+      if (f->nb >= 2u && f->nb <= 512u && nv >= 2u && !f->nasms && !f->has_setjmp) {
+        efns[ne] = f;
+        eals[ne] = alloc_arr ? &alloc_arr[i] : NULL;
+        envs[ne] = nv;
+        eidx[ne] = i;
+        tot_rows += nv;
+        ne++;
+      }
+    }
+    if (ne >= 2u && tot_rows > 0) {
+      uint64_t (*slab)[4] = (uint64_t (*)[4])malloc(tot_rows * sizeof *slab);
+      if (slab) {
+        size_t off = 0;
+        for (unsigned j = 0; j < ne; j++) {
+          ptrs[j] = slab + off;
+          off += envs[j];
+        }
+        if (cop->batch_liveness_and_interference(ne, ptrs, efns, eals, envs)) {
+          for (unsigned j = 0; j < ne; j++) {
+            fns[eidx[j]]->precomputed_interf = ptrs[j];
+            fns[eidx[j]]->precomputed_interf_nv =
+                envs[j] | (exact_post_sched ? 0x80000000u : 0u);
+          }
+        } else if (ne > 32u) {
+          /* Wave-32 fallback for IBM z17 E4<=32 NNPA hardware batching:
+           * apply per-wave results so a tail chunk of 1 still lets earlier
+           * 32-function waves use batched E4 hardware! */
+          for (unsigned j0 = 0; j0 + 2u <= ne; j0 += 32u) {
+            unsigned chunk = (ne - j0 < 32u) ? (ne - j0) : 32u;
+            if (cop->batch_liveness_and_interference(chunk, ptrs + j0,
+                                                     efns + j0, eals + j0,
+                                                     envs + j0)) {
+              for (unsigned k = 0; k < chunk; k++) {
+                fns[eidx[j0 + k]]->precomputed_interf = ptrs[j0 + k];
+                fns[eidx[j0 + k]]->precomputed_interf_nv =
+                    envs[j0 + k] | (exact_post_sched ? 0x80000000u : 0u);
+              }
+            }
+          }
+        }
+        *slab_out = slab;
+      }
+    }
+  }
+  free(ptrs);
+  free(eidx);
+  free(envs);
+  free((void *)eals);
+  free((void *)efns);
+}
+
+int air_compile_batch(AirTarget target, AirFunction *const *fns,
+                      AirMachineCode *codes, AirRelocs *relocs,
+                      AirCompileError *errors, unsigned count) {
+  if (!fns || !codes || !count) return 0;
+  const AirCoprocOps *cop = (count >= 2u) ? air_get_coproc_ops() : NULL;
+  uint64_t (*slab)[4] = NULL;
+
+#if !defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY
+#if !defined(AIR_NO_S390X) || !AIR_NO_S390X
+  /* Two-stage post-SSA/post-LICM/post-schedule batch pipeline on s390x so
+   * E4=32 NNPA (and SIMT-1024 CUDA) solves exact scheduled AirAllocations
+   * even when use_cfg_analysis=1! */
+  if (cop && target == AIR_TARGET_S390X) {
+    int can_2stage = 1;
+    for (unsigned i = 0; i < count; i++) {
+      const AirFunction *f = fns[i];
+      if (!f || !compile_inputs_valid(f, &codes[i], relocs != NULL) ||
+          f->loop_vectorize || f->enable_unroll || air_has_svec(f) ||
+          (!f->skip_verify && !air_valid(f))) {
+        can_2stage = 0;
+        break;
+      }
+    }
+    if (can_2stage) {
+      AirAllocation *als = (AirAllocation *)calloc(count, sizeof *als);
+      uint8_t *prep_ok = (uint8_t *)calloc(count, 1);
+      AirFunction **pfns = (AirFunction **)calloc(count, sizeof *pfns);
+      if (als && prep_ok && pfns) {
+        int all_ok = 1;
+        for (unsigned i = 0; i < count; i++) {
+          if (errors) errors[i] = (AirCompileError){0};
+          if (air_lower_integers_owned(target, fns[i]) &&
+              air_s390x_prepare(fns[i], &als[i], errors ? &errors[i] : NULL)) {
+            prep_ok[i] = 1;
+            pfns[i] = fns[i];
+          } else {
+            all_ok = 0;
+          }
+        }
+        air_batch_solve_coproc(cop, count, pfns, als, 1, &slab);
+        for (unsigned i = 0; i < count; i++) {
+          if (prep_ok[i]) {
+            if (!air_codegen_s390x(fns[i], &als[i], &codes[i],
+                                   relocs ? &relocs[i] : NULL,
+                                   errors ? &errors[i] : NULL))
+              all_ok = 0;
+          }
+          fns[i]->precomputed_interf = NULL;
+          fns[i]->precomputed_interf_nv = 0;
+          air_release_allocation(&als[i]);
+        }
+        free(slab);
+        free(pfns);
+        free(prep_ok);
+        free(als);
+        return all_ok;
+      }
+      free(pfns);
+      free(prep_ok);
+      free(als);
+    }
+  }
+#endif
+#endif
+
+  air_batch_solve_coproc(cop, count, fns, NULL, 0, &slab);
+  int all_ok = 1;
+  for (unsigned i = 0; i < count; i++) {
+    int ok = air_compile_detailed(target, fns[i], &codes[i],
+                                  relocs ? &relocs[i] : NULL,
+                                  errors ? &errors[i] : NULL);
+    if (fns[i]) {
+      fns[i]->precomputed_interf = NULL;
+      fns[i]->precomputed_interf_nv = 0;
+    }
+    if (!ok) all_ok = 0;
+  }
+  free(slab);
+  return all_ok;
 }
 
 void air_relocs_dispose(AirRelocs *relocs) {

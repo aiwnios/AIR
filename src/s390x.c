@@ -36,26 +36,41 @@ int air_codegen_s390x(AirFunction *f, AirAllocation *a, AirMachineCode *out,
   return 1;
 }
 
-int air_compile_s390x(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
-                      AirCompileError *error) {
-  AirAllocation a = {0};
+int air_s390x_prepare(AirFunction *f, AirAllocation *a, AirCompileError *error) {
   AirSchedMode sched_mode = air_native_sched_mode(f, AIR_TARGET_S390X);
-  (void)air_rewrite_loop_idioms(f);
+  if (air_rewrite_loop_idioms(f)) {
+    f->precomputed_interf = NULL;
+    f->precomputed_interf_nv = 0;
+  }
   AirSchedTarget tgt = air_sched_target_default(AIR_TARGET_S390X);
   tgt.hazard_certs = f->cir_hazard_certs;
   tgt.nhazard_certs = f->ncir_hazard_certs;
-  int ok = air_optimize(f, &a);
+  int ok = air_optimize(f, a);
   if (ok && !f->nasms && !f->has_setjmp) {
-    AirSsaStats ssa = air_global_ssa_policy(f, &a, 0);
-    if (ssa.folds || ssa.dead) ok = air_optimize(f, &a);
+    AirSsaStats ssa = air_global_ssa_policy(f, a, 0);
+    if (ssa.folds || ssa.dead) {
+      f->precomputed_interf = NULL;
+      f->precomputed_interf_nv = 0;
+      ok = air_optimize(f, a);
+    }
     if (ok && f->use_cfg_analysis) {
-      for (unsigned round = 0; ok && round < 2 && air_licm(f, &a, 1); round++)
-        ok = air_optimize(f, &a);
+      for (unsigned round = 0; ok && round < 2 && air_licm(f, a, 1); round++) {
+        f->precomputed_interf = NULL;
+        f->precomputed_interf_nv = 0;
+        ok = air_optimize(f, a);
+      }
     }
   }
-  if (ok) ok = air_schedule_with_target(f, &a, &tgt, sched_mode, NULL);
-  if (ok) ok = air_codegen_s390x(f, &a, out, relocs, error);
-  else air_compile_fail(error, "s390x optimization or scheduling failed", 0);
+  if (ok) ok = air_schedule_with_target(f, a, &tgt, sched_mode, NULL);
+  if (!ok) air_compile_fail(error, "s390x optimization or scheduling failed", 0);
+  return ok;
+}
+
+int air_compile_s390x(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
+                      AirCompileError *error) {
+  AirAllocation a = {0};
+  int ok = air_s390x_prepare(f, &a, error) &&
+           air_codegen_s390x(f, &a, out, relocs, error);
   air_release_allocation(&a);
   return ok;
 }
