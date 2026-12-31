@@ -636,10 +636,6 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
       return "vector virtual slot";
   }
   for (unsigned i = 0; i < f->nv; ++i) {
-    /* AIRcc omits optional hints in the LLVM producer path. Direct AIR
-     * clients must not silently get a placeholder result for a native hint. */
-    if (f->v[i].op == AIR_PREFETCH)
-      return "native AIR prefetch hint is unsupported by this LLVM emitter";
     if (f->v[i].type == AIR_SVEC)
       return "vector value";
   }
@@ -1621,6 +1617,17 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
         snprintf(cur_bb, sizeof cur_bb, "sl_done%u", i);
         break;
       }
+      case AIR_PREFETCH: {
+        unsigned ta = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        int rw = (v->aux & 4) ? 1 : 0;
+        int loc = v->aux ? (v->aux & 3) : 3;
+        lb_printf(&buf,
+                  "  %%pfp%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  call void @llvm.prefetch.p0(ptr %%pfp%u, i32 %d, i32 %d, i32 1)\n",
+                  i, ta, i, rw, loc);
+        break;
+      }
       case AIR_POPCNT: {
         unsigned ta = ++tmp_seq;
         lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
@@ -2276,6 +2283,7 @@ const char *air_llvm_intrinsics_str(void) {
          "declare void @llvm.memset.inline.p0.i64(ptr, i8, i64, i1)\n"
          "declare i64 @llvm.cttz.i64(i64, i1)\n"
          "declare i64 @llvm.ctpop.i64(i64)\n"
+         "declare void @llvm.prefetch.p0(ptr, i32, i32, i32)\n"
          "declare i32 @llvm.cttz.i32(i32, i1)\n"
          "declare i16 @llvm.cttz.i16(i16, i1)\n"
          "declare i64 @llvm.ctlz.i64(i64, i1)\n"

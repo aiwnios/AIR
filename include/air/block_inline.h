@@ -5,8 +5,8 @@
 
 #define AIR_HAVE_INLINE_CALL_FREE 1
 
-#ifdef __e2k__
-/* E2K-v5 has 128 KiB L1I (256-byte lines), 6-wide VLIW, and ~20-cycle guest
+#if defined(__e2k__) || defined(__s390x__)
+/* E2K-v5 and IBM z15-z17 both have 128 KiB L1I (256-byte lines), 6-wide issue, and ~20-cycle
  * call/return overhead, so aggressive leaf inlining pays off far more than
  * on OoO x86/ARM. */
 enum { AIR_INLINE_VALUES = 24, AIR_INLINE_SOURCE_VALUES = 64,

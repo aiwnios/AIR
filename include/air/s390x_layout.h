@@ -397,8 +397,13 @@ static void s390x_plan_addr_folding(const AirFunction *f, AirAllocation *a) {
 static int s390x_reg_free_for_var(const S390xLayout *l, unsigned reg) {
   if (reg >= 64 || !((l->abi.saved_gpr_mask >> reg) & 1u)) return 0;
   if (reg == l->abi.int_ret || s390x_pinned(l->f, reg)) return 0;
-  for (unsigned i = 0; i < l->abi.n_int_args; i++)
-    if (l->abi.int_args[i] == reg) return 0;
+  for (unsigned i = 0; i < l->abi.n_int_args; i++) {
+    if (l->abi.int_args[i] == reg) {
+      /* Allow r6 (5th int arg) when function has <5 args and is not vararg. */
+      if (reg == 6u && !l->f->is_vararg && l->f->argc < 5u) continue;
+      return 0;
+    }
+  }
   return 1;
 }
 
@@ -554,8 +559,14 @@ static int s390x_allocate(S390xLayout *l) {
       free(gen); free(kill); free(lin); free(lout); free(act);
     }
 
-    static const unsigned var_cands[] = {10, 9};
-    for (unsigned ci = 0; ci < sizeof var_cands / sizeof *var_cands; ci++) {
+    /* Promote up to 5 AirVar GPRs in leaf functions ({r10,r9,r8,r7,r6}; SSA uses
+     * r2..r5 + 16x64-bit %v24..%v31 VR bank), or 3 in non-leaf ({r10,r9,r8},
+     * keeping r7 always available for cross-call SSA). */
+    static const unsigned var_cands_leaf[] = {10, 9, 8, 7, 6};
+    static const unsigned var_cands_call[] = {10, 9, 8};
+    const unsigned *var_cands = f->ncalls ? var_cands_call : var_cands_leaf;
+    unsigned n_var_cands = f->ncalls ? 3u : 5u;
+    for (unsigned ci = 0; ci < n_var_cands; ci++) {
       unsigned reg = var_cands[ci];
       if (!s390x_reg_free_for_var(l, reg)) continue;
       uint64_t reg_interf[4] = {0, 0, 0, 0};
