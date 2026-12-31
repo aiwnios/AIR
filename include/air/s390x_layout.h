@@ -931,7 +931,15 @@ static int s390x_tail_call(S390xLayout *l, const AirValue *v, int frameless) {
   } else {
     s390x_read(l, v->a, l->tmp);
   }
+  unsigned bpp_pos = s->len;
+  int emit_bpp = !frameless && (l->f->target_features & AIR_FEATURE_S390_LOC2);
+  if (emit_bpp) s390x_bpp(s, 7u, l->tmp, 0u, 0); /* BPP before epilogue -> 6+ cycles lead */
   if (!frameless) s390x_epilogue_body(l);
+  if (emit_bpp) {
+    int16_t ri2 = (int16_t)(((int)s->len - (int)bpp_pos) / 2);
+    s->bytes[bpp_pos + 4] = (uint8_t)((ri2 >> 8) & 0xffu);
+    s->bytes[bpp_pos + 5] = (uint8_t)(ri2 & 0xffu);
+  }
   s390x_rr(s, 0x07u, 15, l->tmp); /* br r1 */
   return 1;
 }
@@ -2322,6 +2330,8 @@ static int s390x_emit_switch(S390xLayout *l, const AirBlock *b, const unsigned *
   s390x_rsy(s, 0xebu, 0x0du, l->t0, l->t0, 0, 2); /* sllg t0, t0, 2 */
   s390x_rxy(s, 0xe3u, 0x14u, l->t0, l->t0, l->t1, 0); /* lgf t0, 0(t0, t1) */
   s390x_rre(s, 0xb908u, l->t0, l->t1);               /* agr t0, t1 */
+  if (l->f->target_features & AIR_FEATURE_S390_LOC2)
+    s390x_bpp(s, 7u, l->t0, 0u, 3);                  /* bpp 7, +6, 0(t0) -> preload br t0 */
   s390x_rr(s, 0x07u, 15, l->t0);                     /* br t0 */
   unsigned table = s->len;
   if (s->failed || !s390x_patch_relative(s->bytes + tbl_larl, (int64_t)table - tbl_larl))
