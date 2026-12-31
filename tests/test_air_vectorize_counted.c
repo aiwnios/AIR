@@ -338,6 +338,160 @@ static void direct_sse2_mul32(void) {
   air_machine_code_dispose(&code);
 }
 
+/* Distinct base IDs may name one restrict allocation. A scalar alias
+ * proof about their base bytes cannot discharge the loop's span guard. */
+static void direct_same_restrict_root(void) {
+  Fx x; begin(&x,1);
+  static uint8_t restrict_args[5]={1,0,0,0,0};
+  x.f.param_restrict=restrict_args;
+  test_x64_features(&x,0);
+  entry_blocks(&x,0);
+  unsigned i=GET(&x,0), off=OFF(&x,i,4);
+  unsigned srcbase=ARG(&x,0), dstbase=ADDR(&x,ARG(&x,0),IMM(&x,4));
+  unsigned src=ADDR(&x,srcbase,off), dst=ADDR(&x,dstbase,off);
+  ST(&x,dst,BIN(&x,AIR_ADD,LD(&x,src,4,0),IMM(&x,1)),4);
+  body_end(&x);
+  assert(air_valid(&x.f));
+  AirAaFacts aa={0};
+  assert(air_aa_facts_build(&x.f,&aa));
+  assert(air_aa_facts_root(&aa,srcbase) &&
+         air_aa_facts_root(&aa,srcbase)==air_aa_facts_root(&aa,dstbase) &&
+         air_aa_facts_offset(&aa,dstbase)-air_aa_facts_offset(&aa,srcbase)==4);
+  air_aa_facts_dispose(&aa);
+  AirFunction w={0};
+  /* Keep the VPlan eligible; only its runtime interval proof changes. */
+  assert(air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2));
+  assert(air_valid(&w) && count_vec_ops(&w));
+  w.loop_vectorize=0; w.use_cfg_analysis=0;
+  AirMachineCode mc={0}; assert(air_compile_copy(AIR_TARGET_X64_SYSV,&w,&mc));
+  void *pv=exec_code(&mc);
+  const uint64_t ns[]={0,1,3,4,15,16,17,31,32,63,64,65};
+  for (unsigned k=0;k<sizeof ns/sizeof *ns;++k) {
+    uint32_t buf[100], want[100];
+    for (unsigned j=0;j<100;++j) buf[j]=want[j]=100+j*7;
+    for (unsigned j=0;j<ns[k];++j) want[j+1]=want[j]+1;
+    assert(((Call5)pv)(buf,NULL,NULL,ns[k],0)==ns[k]);
+    assert(!memcmp(buf,want,sizeof buf));
+  }
+  assert(!munmap(pv,mc.size));
+  air_machine_code_dispose(&mc);
+  air_vectorize_dispose(&x.f,&w);
+}
+
+/* A 32-bit modular producer remains 32-bit inside a constant bound.
+ * The old evaluator widened the wrapping add before a shift and proved a
+ * 17-iteration vector trip for a scalar loop with only one iteration. */
+static void direct_typed_constant_bound(void) {
+  for (unsigned extra=0;extra<=32;extra+=32) {
+    Fx x; begin(&x,1); test_x64_features(&x,0);
+    SET(&x,0,IMM(&x,0)); seal(&x,AIR_NEXT,0,0);
+    unsigned i=GET(&x,0);
+    unsigned max=E(&x,AIR_IMM,AIR_U32,0,0,0,0,UINT32_MAX);
+    unsigned one=E(&x,AIR_IMM,AIR_U32,0,0,0,0,1);
+    unsigned sum=E(&x,AIR_ADD,AIR_U32,max,one,0,0,0);
+    unsigned count=E(&x,AIR_IMM,AIR_U32,0,0,0,0,28);
+    unsigned shift=E(&x,AIR_SHR,AIR_U32,sum,count,0,0,0);
+    unsigned u=E(&x,AIR_IMM,AIR_U32,0,0,0,0,extra);
+    unsigned adjust=E(&x,AIR_ADD,AIR_U32,shift,u,0,0,0);
+    unsigned lim=E(&x,AIR_ZEXT,AIR_U64,adjust,0,0,4,0);
+    seal(&x,AIR_JNZ,CMP(&x,AIR_CC_ULE,i,lim),3);
+    seal(&x,AIR_RET,GET(&x,0),0);
+    i=GET(&x,0);
+    ST(&x,ADDR(&x,ARG(&x,0),OFF(&x,i,4)),IMM(&x,42),4);
+    body_end(&x);
+    uint64_t folded;
+    assert(air_valid(&x.f) && air_cv_const(&x.f,lim,&folded) && folded==extra);
+    AirFunction w={0};
+    int accepted=air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2);
+    assert(accepted==(extra!=0));
+    AirFunction *chosen=accepted?&w:&x.f;
+    assert(air_valid(chosen));
+    chosen->loop_vectorize=0; chosen->use_cfg_analysis=0;
+    AirMachineCode mc={0}; assert(air_compile_copy(AIR_TARGET_X64_SYSV,chosen,&mc));
+    void *pv=exec_code(&mc);
+    uint32_t buf[128]={0};
+    assert(((Call5)pv)(buf,NULL,NULL,0,0)==extra+1);
+    for (unsigned j=0;j<128;++j) assert(buf[j]==(j<=extra?42u:0u));
+    assert(!munmap(pv,mc.size)); air_machine_code_dispose(&mc);
+    if (accepted) air_vectorize_dispose(&x.f,&w);
+  }
+  /* Conversion and typed-shift checks independent of plan profitability. */
+  Fx x; begin(&x,0);
+  unsigned wide=IMM(&x,UINT64_C(0x100000005));
+  unsigned narrow=E(&x,AIR_COPY,AIR_U32,wide,0,0,0,0);
+  uint64_t result;
+  assert(air_cv_const(&x.f,narrow,&result) && result==5);
+  unsigned neg=E(&x,AIR_IMM,AIR_I32,0,0,0,0,UINT32_C(0x80000000));
+  unsigned cnt=E(&x,AIR_IMM,AIR_I32,0,0,0,0,32);
+  unsigned shifted=E(&x,AIR_SAR,AIR_I32,neg,cnt,0,0,0);
+  assert(air_cv_const(&x.f,shifted,&result) && result==UINT64_C(0xffffffff80000000));
+}
+
+/* Removing a sub-32-bit index conversion from an address drops integer
+ * wrap/sign semantics. The contiguous vector lowering cannot model it. */
+static void direct_narrow_index(void) {
+  for (unsigned bytes=1;bytes<=2;++bytes) for (unsigned mode=0;mode<3;++mode)
+    for (unsigned which=0;which<2;++which) {
+      Fx x; begin(&x,1); test_x64_features(&x,0); entry_blocks(&x,0);
+      unsigned i=GET(&x,0), narrow;
+      if (mode==2) {
+        narrow=E(&x,AIR_COPY,bytes==1?AIR_U8:AIR_U16,i,0,0,0,0);
+        narrow=E(&x,AIR_COPY,AIR_U64,narrow,0,0,0,0);
+      } else {
+        narrow=E(&x,mode?AIR_SEXT:AIR_ZEXT,AIR_U64,i,0,0,(int)bytes,0);
+      }
+      unsigned so=OFF(&x,which?i:narrow,4), doff=OFF(&x,which?narrow:i,4);
+      unsigned src=ADDR(&x,ARG(&x,1),so), dst=ADDR(&x,ARG(&x,0),doff);
+      ST(&x,dst,BIN(&x,AIR_ADD,LD(&x,src,4,0),IMM(&x,1)),4); body_end(&x);
+      assert(air_valid(&x.f));
+      AirFunction w={0};
+      assert(!air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2));
+    }
+}
+
+/* A widened packed logical shift must not observe discarded bits of the
+ * 64-bit load through a typed 32-bit COPY. */
+static void direct_typed_right_shift(void) {
+  if (!(air_cpu_features() & AIR_CPU_AVX2)) return;
+  for (unsigned in_w=4;in_w<=8;in_w*=2) {
+    for (unsigned out_w=2;out_w<=8;out_w*=2) {
+      Fx x; begin(&x,1); test_x64_features(&x,AIR_FEATURE_AVX2|AIR_FEATURE_SSE4_1); entry_blocks(&x,0);
+      unsigned i=GET(&x,0);
+      unsigned src=ADDR(&x,ARG(&x,1),OFF(&x,i,in_w));
+      unsigned dst=ADDR(&x,ARG(&x,0),OFF(&x,i,out_w));
+      unsigned val=E(&x,AIR_COPY,AIR_U32,LD(&x,src,in_w,0),0,0,0,0);
+      unsigned count=E(&x,AIR_IMM,AIR_U32,0,0,0,0,17);
+      unsigned shr=E(&x,AIR_SHR,AIR_U32,val,count,0,0,0);
+      unsigned widened=E(&x,AIR_ZEXT,AIR_U64,shr,0,0,4,0);
+      ST(&x,dst,widened,out_w);body_end(&x);
+      assert(air_valid(&x.f));
+      AirFunction w={0};
+      int accepted=air_vectorize_counted_loop_features(&x.f,&w,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2|AIR_CPU_SSE4_1|AIR_CPU_AVX|AIR_CPU_AVX2);
+      if(in_w==8) assert(!accepted);
+      if(in_w==4 && out_w==4) assert(accepted);
+      AirFunction *chosen=accepted?&w:&x.f;
+      assert(air_valid(chosen));
+      chosen->loop_vectorize=0; chosen->use_cfg_analysis=0;
+      AirMachineCode mc={0};assert(air_compile_copy(AIR_TARGET_X64_SYSV,chosen,&mc));
+      void *pv=exec_code(&mc);
+      uint64_t src64[128]; uint32_t src32[128];
+      uint8_t got[1024]={0}, want[1024]={0};
+      for(unsigned j=0;j<128;++j) {
+        src32[j]=(j*UINT32_C(0x129fe632)+7u);
+        src64[j]=UINT64_C(0x0000ffff00000000)|src32[j];
+      }
+      for(unsigned j=0;j<65;++j) {
+        uint64_t v=src32[j]>>17;
+        memcpy(want+j*out_w,&v,out_w);
+      }
+      assert(((Call5)pv)(got,in_w==8?(void*)src64:(void*)src32,NULL,65,0)==65);
+      assert(!memcmp(got,want,sizeof got));
+      assert(!munmap(pv,mc.size));air_machine_code_dispose(&mc);
+      if(accepted)air_vectorize_dispose(&x.f,&w);
+    }
+  }
+}
+
 static void differential(Fx *x, unsigned w, uint64_t n, unsigned dstoff,
                          unsigned srcoff, unsigned otheroff, uint64_t acc,
                          int expect_vec) {
@@ -1335,6 +1489,10 @@ int main(void) {
   air_cpu_features_override(AIR_CPU_SSE2);
 #if defined(__linux__) && defined(__x86_64__)
   direct_sse2_mul32();
+  direct_same_restrict_root();
+  direct_typed_constant_bound();
+  direct_narrow_index();
+  direct_typed_right_shift();
 #endif
   negative_cases();
   build_any_all(&x,4,1,0); assert(widened(&x,&(AirFunction){0}));

@@ -473,54 +473,42 @@ static int air_vp_eval_const_rec(const AirFunction *f, unsigned id,
                                  uint64_t *imm, unsigned depth) {
   if (depth > 8 || id >= f->nv) return 0;
   const AirValue *v = &f->v[id];
+  unsigned bits = air_int_width(v->type);
+  if ((!bits && v->type != AIR_BOOL) || v->symbol_kind) return 0;
+  uint64_t result;
   switch (v->op) {
   case AIR_IMM:
-    if (v->type == AIR_I32) *imm = (uint64_t)(int64_t)(int32_t)(uint32_t)v->imm;
-    else if (v->type == AIR_U32) *imm = v->imm & UINT32_MAX;
-    else *imm = v->imm;
-    return 1;
-  case AIR_COPY:
-    return air_vp_eval_const_rec(f, v->a, imm, depth + 1);
-  case AIR_ZEXT: {
+    result = v->imm;
+    break;
+  case AIR_COPY: case AIR_ZEXT: case AIR_SEXT: {
     uint64_t a;
-    if (!air_vp_eval_const_rec(f, v->a, &a, depth + 1)) return 0;
-    unsigned w = (unsigned)v->aux;
-    if (w == 1 || w == 2 || w == 4) a &= (UINT64_C(1) << (w * 8)) - 1;
-    *imm = a;
-    return 1;
-  }
-  case AIR_SEXT: {
-    uint64_t a;
-    if (!air_vp_eval_const_rec(f, v->a, &a, depth + 1)) return 0;
-    unsigned w = (unsigned)v->aux;
-    if (w == 1 || w == 2 || w == 4) {
-      unsigned sh = 64u - w * 8u;
-      a = (uint64_t)((int64_t)(a << sh) >> sh);
-    }
-    *imm = a;
-    return 1;
+    if (!air_vp_eval_const_rec(f, v->a, &a, depth + 1) ||
+        !air_eval_un(v->op, v->aux, a, &result)) return 0;
+    break;
   }
   case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_AND: case AIR_OR: case AIR_XOR:
   case AIR_SHL: case AIR_SHR: case AIR_SAR: {
     uint64_t a, b;
     if (!air_vp_eval_const_rec(f, v->a, &a, depth + 1) ||
-        !air_vp_eval_const_rec(f, v->b, &b, depth + 1)) return 0;
-    switch (v->op) {
-    case AIR_ADD: *imm = a + b; return 1;
-    case AIR_SUB: *imm = a - b; return 1;
-    case AIR_MUL: *imm = a * b; return 1;
-    case AIR_AND: *imm = a & b; return 1;
-    case AIR_OR:  *imm = a | b; return 1;
-    case AIR_XOR: *imm = a ^ b; return 1;
-    case AIR_SHL: *imm = a << (b & 63u); return 1;
-    case AIR_SHR: *imm = a >> (b & 63u); return 1;
-    case AIR_SAR: *imm = (uint64_t)((int64_t)a >> (b & 63u)); return 1;
-    default: return 0;
-    }
+        !air_vp_eval_const_rec(f, v->b, &b, depth + 1) ||
+        !air_eval_bin_width(v->op, bits, a, b, 0, &result)) return 0;
+    break;
   }
   default:
     return 0;
   }
+  /* Canonicalize at every producer, not just at the root. A wrapped U32
+   * value may feed an extension or right shift in a folded loop bound. */
+  if (bits && bits < 64u) {
+    uint64_t mask = air_width_mask(bits);
+    result &= mask;
+    if (air_int_signed(v->type) && (result & (UINT64_C(1) << (bits - 1u))))
+      result |= ~mask;
+  } else if (v->type == AIR_BOOL) {
+    if (result > 1u) return 0;
+  }
+  *imm = result;
+  return 1;
 }
 
 static int air_cv_const(const AirFunction *f, unsigned id, uint64_t *imm) {
@@ -679,7 +667,7 @@ static unsigned air_vp_clone_iv(AirFunction *w, const AirFunction *f, unsigned i
   if (v->type != AIR_F32 && v->type != AIR_F64) {
     uint64_t cv;
     if (v->op != AIR_IMM && air_vp_eval_const_rec(f, id, &cv, 0))
-      return air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = cv});
+      return air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = v->type, .imm = cv});
   }
   switch (v->op) {
   case AIR_FRAME_ADDR: case AIR_ARG: case AIR_IMM:
@@ -776,24 +764,45 @@ static int air_vp_same_root(const AirFunction *f, unsigned a, unsigned b) {
   return air_vp_same_expr(f, ra, rb, 0);
 }
 
+/* An index narrowed to byte/word precision wraps at its own boundary,
+ * independently of the loop IV. It cannot describe a unit-stride stream
+ * without a separate range proof. Keep existing 32-bit IV admission and
+ * runtime guards; never silently peel a smaller address conversion. */
+static int air_vp_address_wrapper_ok(const AirFunction *f, const AirValue *v) {
+  return air_int_width(v->type) >= 32 &&
+         air_int_width(f->v[v->a].type) >= 32 &&
+         (v->op == AIR_COPY || v->aux >= 4);
+}
+
+static unsigned air_vp_address_core(const AirFunction *f, unsigned id) {
+  for (unsigned k = 0; k < 8; ++k) {
+    const AirValue *v = &f->v[id];
+    if (v->op != AIR_COPY && v->op != AIR_SEXT && v->op != AIR_ZEXT) break;
+    if (!air_vp_address_wrapper_ok(f, v)) return UINT_MAX;
+    id = v->a;
+  }
+  return id;
+}
+
 static int air_vp_scaled_index(const AirFunction *f, unsigned id, unsigned index,
                                unsigned width) {
-  unsigned core = air_cv_core(f, id);
+  unsigned core = air_vp_address_core(f, id);
+  if (core == UINT_MAX) return 0;
   const AirValue *v = &f->v[core];
   if (v->op == AIR_VGET && v->imm == index) return width == 1;
   if (v->op == AIR_SHL) {
-    unsigned a = air_cv_core(f, v->a);
+    unsigned a = air_vp_address_core(f, v->a);
     uint64_t sh;
-    return f->v[a].op == AIR_VGET && f->v[a].imm == index &&
+    return a != UINT_MAX && f->v[a].op == AIR_VGET && f->v[a].imm == index &&
            air_cv_const(f, v->b, &sh) && sh == (unsigned)__builtin_ctz(width);
   }
   if (v->op == AIR_MUL) {
-    unsigned a = air_cv_core(f, v->a), b = air_cv_core(f, v->b);
+    unsigned a = air_vp_address_core(f, v->a), b = air_vp_address_core(f, v->b);
     uint64_t imm;
-    if (f->v[a].op == AIR_VGET && f->v[a].imm == index &&
+    if (a != UINT_MAX && f->v[a].op == AIR_VGET && f->v[a].imm == index &&
         air_cv_const(f, v->b, &imm) && imm == width)
       return 1;
-    if (f->v[b].op == AIR_VGET && f->v[b].imm == index &&
+    if (b != UINT_MAX && f->v[b].op == AIR_VGET && f->v[b].imm == index &&
         air_cv_const(f, v->a, &imm) && imm == width)
       return 1;
   }
@@ -2315,7 +2324,8 @@ static int air_vp_decompose_iv_off(const AirVpLowerCtx *ctx, unsigned id,
     return 1;
   }
   if (v->op == AIR_COPY || v->op == AIR_SEXT || v->op == AIR_ZEXT)
-    return air_vp_decompose_iv_off(ctx, v->a, index, stride_out, off_out, depth + 1);
+    return air_vp_address_wrapper_ok(f, v) &&
+           air_vp_decompose_iv_off(ctx, v->a, index, stride_out, off_out, depth + 1);
   if (v->op == AIR_ADD) {
     int64_t sa, oa, sb, ob;
     if (!air_vp_decompose_iv_off(ctx, v->a, index, &sa, &oa, depth + 1) ||
@@ -2417,7 +2427,8 @@ static int air_vp_iv_byte_stride(const AirVpLowerCtx *ctx, unsigned id,
   if (v->op == AIR_VGET && v->imm == index) { *stride_out = 1; return 1; }
   if (air_vp_cloneable(f, id, ctx->p, 0)) { *stride_out = 0; return 1; }
   if (v->op == AIR_COPY || v->op == AIR_SEXT || v->op == AIR_ZEXT)
-    return air_vp_iv_byte_stride(ctx, v->a, index, stride_out, depth + 1);
+    return air_vp_address_wrapper_ok(f, v) &&
+           air_vp_iv_byte_stride(ctx, v->a, index, stride_out, depth + 1);
   if (v->op == AIR_ADD) {
     int64_t sa, sb;
     if (!air_vp_iv_byte_stride(ctx, v->a, index, &sa, depth + 1) ||
@@ -3023,6 +3034,14 @@ static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
     AirVpOpnd lo, ro;
     if (is_shift) {
       if (comp_w == 1) return 0;
+      /* A wider packed right shift is not a modular extension of a narrow
+       * scalar shift. In particular a typed U32 COPY can discard the high
+       * half of a U64 load before SHR. The widened recipe must not let
+       * those bits shift back into the low half. Keep the scalar path
+       * until the planner can explicitly preserve the producer width. */
+      unsigned shift_bits = air_int_width(v->type);
+      if ((v->op == AIR_SHR || v->op == AIR_SAR) &&
+          shift_bits && comp_w * 8 > shift_bits) return 0;
       int native_shift32 = (comp_w == 4 && air_int_width(v->type) == 32);
       if (v->op == AIR_SAR && (comp_w == 8 || (!native_shift32 && !air_vp_has_ext(ctx, v->a, comp_w, 1, 0))))
         return 0;
@@ -3230,8 +3249,16 @@ static int air_vp_check_legality(const AirFunction *f, AirVpPlan *p) {
           if (diff < 64) return 0; /* potential cross-lane dependence */
         }
       }
-      /* Ask the shared AirAA disjointness query + non-escaping frame vs caller/global! */
-      if (air_aa_access_disjoint(&wi->aa, &oj->aa) ||
+      /* A restrict root identifies the allocation, not separation between
+       * streams derived from that same root. Non-frame facts describe only
+       * one byte at each base; distinct offsets do not prove disjoint loop
+       * spans. Keep a runtime interval guard for these pairs even when the
+       * scalar access query proves the two base bytes disjoint. Frame facts
+       * already carry conservative whole-stream spans. */
+      int same_aa_root = wi->aa.root && wi->aa.root == oj->aa.root;
+      int both_frames = wi->aa.frame.known && oj->aa.frame.known;
+      if (((!same_aa_root || both_frames) &&
+           air_aa_access_disjoint(&wi->aa, &oj->aa)) ||
           (wi->frame_clean && oj->non_frame) || (oj->frame_clean && wi->non_frame)) {
         p->aa_elided++;
         continue;

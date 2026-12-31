@@ -367,6 +367,123 @@ def main():
                   "\n".join(trace_lines), file=sys.stderr)
             return 1
 
+        # A byte cast of a size_t array subscript is not a unit-stride
+        # address after iteration 255. Compile the independent scalar oracle
+        # with GCC so AIR cannot transform both the subject and the expected
+        # sequence into the same incorrect result.
+        idx_src=d / "narrow_index.c"
+        idx_src.write_text(r"""#include <stdint.h>
+#include <stddef.h>
+void put32(uint32_t *dst,const uint32_t *src,size_t n){
+  for(size_t i=0;i<n;++i) dst[(uint8_t)i]=src[i]+1;
+}
+void get32(uint32_t *dst,const uint32_t *src,size_t n){
+  for(size_t i=0;i<n;++i) dst[i]=src[(uint8_t)i]+1;
+}
+void put8(uint8_t *dst,const uint8_t *src,size_t n){
+  for(size_t i=0;i<n;++i) dst[(uint8_t)i]=src[i]+1;
+}
+void get8(uint8_t *dst,const uint8_t *src,size_t n){
+  for(size_t i=0;i<n;++i) dst[i]=src[(uint8_t)i]+1;
+}
+""")
+        idx_oracle=d / "narrow_index_oracle.c"
+        idx_oracle.write_text(r"""#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+void put32(uint32_t *,const uint32_t *,size_t),get32(uint32_t *,const uint32_t *,size_t);
+void put8(uint8_t *,const uint8_t *,size_t),get8(uint8_t *,const uint8_t *,size_t);
+int main(void){
+  uint32_t src[512],dst[512],want[512];
+  uint8_t ss[512],dd[512],ww[512];
+  for(unsigned i=0;i<512;++i){src[i]=i*7+11;ss[i]=(i*13+i/256*7)&255;}
+  for(unsigned n=250;n<304;++n){
+    memset(dst,0,sizeof dst);memset(want,0,sizeof want);
+    for(unsigned i=0;i<n;i++)want[(uint8_t)i]=src[i]+1;
+    put32(dst,src,n);if(memcmp(dst,want,sizeof dst))return 1;
+    memset(dst,0,sizeof dst);memset(want,0,sizeof want);
+    for(unsigned i=0;i<n;i++)want[i]=src[(uint8_t)i]+1;
+    get32(dst,src,n);if(memcmp(dst,want,sizeof dst))return 2;
+    memset(dd,0,sizeof dd);memset(ww,0,sizeof ww);
+    for(unsigned i=0;i<n;i++)ww[(uint8_t)i]=ss[i]+1;
+    put8(dd,ss,n);if(memcmp(dd,ww,sizeof dd))return 3;
+    memset(dd,0,sizeof dd);memset(ww,0,sizeof ww);
+    for(unsigned i=0;i<n;i++)ww[i]=ss[(uint8_t)i]+1;
+    get8(dd,ss,n);if(memcmp(dd,ww,sizeof dd))return 4;
+  }
+  return 0;
+}
+""")
+        idx_host=d / "narrow_index_oracle.o"
+        r=run([gcc,"-O0","-c",str(idx_oracle),"-o",str(idx_host)],d)
+        if r.returncode:
+            print(r.stderr,file=sys.stderr);return 1
+        for i,flags in enumerate((("-O2",),("-O3","-march=native"),
+                                  ("-O3","-march=native","--no-air-loop-vectorize"))):
+            obj=d / f"narrow_index_{i}.o";exe=d / f"narrow_index_{i}"
+            r=run([aircc,*flags,"-c",str(idx_src),"-o",str(obj)],d)
+            if r.returncode:
+                print(r.stderr,file=sys.stderr);return 1
+            r=run([gcc,str(idx_host),str(obj),"-o",str(exe)],d)
+            if r.returncode or run([str(exe)],d).returncode:
+                print(f"narrow index differential failed: {flags}",file=sys.stderr)
+                return 1
+
+        # Logical shift after a narrowing uint32_t conversion must not
+        # observe the discarded high half of the source uint64_t load.
+        shift_src=d / "narrow_shift.c"
+        shift_src.write_text(r"""#include <stdint.h>
+#include <stddef.h>
+void put16(uint16_t *d,const uint64_t *a,size_t n){
+  for(size_t i=0;i<n;++i)d[i]=(uint16_t)((uint32_t)a[i]>>17);
+}
+void put32(uint32_t *d,const uint64_t *a,size_t n){
+  for(size_t i=0;i<n;++i)d[i]=(uint32_t)a[i]>>17;
+}
+void put64(uint64_t *d,const uint64_t *a,size_t n){
+  for(size_t i=0;i<n;++i)d[i]=(uint32_t)a[i]>>17;
+}
+void mix32(uint32_t *d,const uint64_t *a,size_t n){
+  for(size_t i=0;i<n;++i)d[i]=((uint32_t)a[i]&255u)+((uint32_t)a[i]>>8);
+}
+""")
+        shift_oracle=d / "narrow_shift_oracle.c"
+        shift_oracle.write_text(r"""#include <stdint.h>
+#include <stddef.h>
+void put16(uint16_t *,const uint64_t *,size_t);
+void put32(uint32_t *,const uint64_t *,size_t);
+void put64(uint64_t *,const uint64_t *,size_t);
+void mix32(uint32_t *,const uint64_t *,size_t);
+int main(void){
+  uint64_t a[128], d64[128];uint32_t d32[128], mix[128];uint16_t d16[128];
+  for(unsigned i=0;i<128;++i)
+    a[i]=UINT64_C(0x0000ffff00000000)|(uint32_t)(i*UINT32_C(0x129fe632)+7u);
+  for(unsigned n=0;n<128;++n){
+    put16(d16,a,n);put32(d32,a,n);put64(d64,a,n);mix32(mix,a,n);
+    for(unsigned i=0;i<n;++i){
+      uint32_t v=(uint32_t)a[i],want=v>>17;
+      if(d16[i]!=want || d32[i]!=want || d64[i]!=want ||
+         mix[i]!=(v&255u)+(v>>8))return 1;
+    }
+  }
+  return 0;
+}
+""")
+        shift_host=d / "narrow_shift_oracle.o"
+        r=run([gcc,"-O0","-c",str(shift_oracle),"-o",str(shift_host)],d)
+        if r.returncode:
+            print(r.stderr,file=sys.stderr);return 1
+        for i,flags in enumerate((("-O2",),("-O3","-march=native"),
+                                  ("-O3","-march=native","--no-air-loop-vectorize"))):
+            obj=d / f"narrow_shift_{i}.o";exe=d / f"narrow_shift_{i}"
+            r=run([aircc,*flags,"-c",str(shift_src),"-o",str(obj)],d)
+            if r.returncode:
+                print(r.stderr,file=sys.stderr);return 1
+            r=run([gcc,str(shift_host),str(obj),"-o",str(exe)],d)
+            if r.returncode or run([str(exe)],d).returncode:
+                print(f"narrow shift differential failed: {flags}",file=sys.stderr)
+                return 1
+
         # Do not let the restored virtual-temporary recipe admit a volatile
         # access, a live-out merge slot, or a narrowing cast below lane width.
         # These are independently executed on native x86-64; Wasm does not
