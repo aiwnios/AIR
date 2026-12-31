@@ -26,7 +26,17 @@ reject() {
     test ! -f "$TMP/bad.o"
 }
 reject 'requires plain' 'typedef long double V __attribute__((vector_size(16))); V x;'
-reject '32 bytes with AVX' 'typedef float V __attribute__((vector_size(32))); V x;' -mno-avx
+# Wide types are valid storage with baseline SSE2. Only value/ABI
+# materialization is forbidden without the required ISA.
+cat >"$TMP/storage.c" <<'SRC'
+typedef float V __attribute__((vector_size(32)));
+V storage;
+_Static_assert(sizeof(V)==32 && _Alignof(V)==16, "wide storage ABI");
+void *address(void) { return &storage; }
+SRC
+"$AIR" -std=gnu11 -mno-avx -c "$TMP/storage.c" -o "$TMP/storage.o"
+reject 'wide vector ABI requires AVX' 'typedef float V __attribute__((vector_size(32))); V f(V x) { return x; }' -mno-avx
+reject 'wide vector ABI requires AVX512F' 'typedef float V __attribute__((vector_size(64))); V f(V x) { return x; }' -mavx -mno-avx512f
 reject 'native vector_size requires 8/16 bytes with SSE' 'typedef float V __attribute__((vector_size(16))); V x;' -mno-sse
 reject 'cannot take address of vector element' 'typedef float V __attribute__((vector_size(16))); V x; float *f(void) { return &x[0]; }'
 reject 'unsupported native vector binary' 'typedef float V __attribute__((vector_size(16))); V f(V x,V y) { return x+y; }'
