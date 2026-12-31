@@ -22,6 +22,7 @@ typedef struct {
   int enable_mem_opt;      /* 1 = enabled */
   int enable_licm;         /* 1 = enabled */
   int enable_licm_loads;   /* 1 = hoist proven-safe loop-invariant loads */
+  int enable_frame_loop_cells; /* explicit native frame cell forwarding trial */
 } AirSsaOptConfig;
 
 typedef struct {
@@ -38,6 +39,7 @@ typedef struct {
   unsigned licm_loads;
   unsigned licm_splits;
   unsigned interval_guards;
+  unsigned frame_loop_cells;
 } AirSsaOptStats;
 
 static inline AirSsaOptConfig air_ssa_opt_config_default(void) {
@@ -1955,6 +1957,200 @@ static inline int air_ssa_interval_guard_pass(AirSsa *ssa){
  * Unified Fixpoint Driver: air_ssa_optimize
  * ------------------------------------------------------------------------- */
 
+/* Initialized frame cells carried through an entered self-loop.
+ * Keep write-through stores: no exit writeback, speculative loads or CFG
+ * edits. Preheader incoming value is an actual reaching store RHS, never
+ * reconstructed from an address or guessed initialization. Only complete
+ * scalar accesses to an in-bounds frame range qualify. The same alias and
+ * effect proof as ordinary memory forwarding is required; address escape
+ * assumptions are not needed because the original stores remain observable. */
+typedef struct {
+  AirMemKey key;
+  AirValueId load, init, next;
+} AirSsaFrameLoopCell;
+
+static inline int air_ssa_loop_cell_bounded(const AirSsa *ssa,
+                                            const AirAaFacts *fa,
+                                            const AirMemKey *k) {
+  const AirFunction *f = ssa->src;
+  if (!f || !fa || k->base_kind != AIR_MEM_BASE_FRAME ||
+      (k->width != 4u && k->width != 8u) ||
+      air_int_width(k->type) != k->width * 8u ||
+      k->offset >= 0 || k->offset < -(int64_t)f->frame_size ||
+      k->offset > -(int64_t)k->width)
+    return 0;
+  return 1;
+}
+
+/* Find the exact reaching initialized scalar along a bounded, single-
+ * predecessor chain ending at the dedicated loop entry. No store movement:
+ * if a join, opaque effect, or potentially aliasing intervening store is
+ * encountered before a matching definition, decline. */
+static inline AirValueId air_ssa_loop_cell_init(const AirSsa *ssa,
+                                               const AirAaFacts *fa,
+                                               AirBlockId pre,
+                                               const AirMemKey *key,
+                                               uint32_t orig) {
+  const AirFlow *g = &ssa->flow;
+  AirBlockId b = pre;
+  unsigned visited = 0;
+  for (unsigned depth = 0; depth < 8u; ++depth) {
+    for (AirValueId id = ssa->blocks[b].last_inst; id; id = ssa->vals[id].prev) {
+      const AirSsaVal *v = &ssa->vals[id];
+      if (v->dead) continue;
+      if (++visited > 256u || v->op == AIR_CALL || air_mem_inst_is_barrier(ssa, v)) return 0;
+      if (v->op != AIR_STORE) continue;
+      AirMemKey sk;
+      if (!air_mem_build_key(ssa, v, &sk)) return 0;
+      if (air_mem_same_location(key, &sk)) {
+        AirValueId rhs = air_ssa_root_const(ssa, v->b);
+        return sk.type == key->type && rhs &&
+               ssa->vals[rhs].type == key->type ? rhs : 0;
+      }
+      if (air_mem_may_alias(ssa, fa, key, orig, &sk, v->orig_id)) return 0;
+    }
+    AirBlockId pred = AIR_FLOW_NONE;
+    unsigned n = 0;
+    for (unsigned i = g->roff[b]; i < g->roff[b + 1u]; ++i) {
+      AirBlockId p = g->from[i];
+      if (!g->reachable[p]) continue;
+      pred = p; ++n;
+    }
+    if (n != 1u || pred == b || !air_flow_dominates(g,pred,b)) return 0;
+    b = pred;
+  }
+  return 0;
+}
+
+/* Return the number of actual header loads replaced with loop phis.
+ * Plan all updates to each loop before mutation. New phis are ordinary
+ * canonical SSA values without original AirVar slots. */
+static inline unsigned air_ssa_frame_loop_cells_pass(AirSsa *ssa,
+                                                        const AirAaFacts *fa) {
+  const AirFunction *f = ssa->src;
+  if (!fa || !f || f->has_setjmp || f->nasms || f->npins || f->bc_fail_fn ||
+      f->is_vararg || f->x64_cfi || f->x64_place_raw ||
+      f->frame_size <= 0 || ssa->nb < 3u)
+    return 0;
+  /* The first implementation deliberately targets already-entered one-block
+   * loops. The self-edge store executes once for every taken loop iteration,
+   * and the unique incoming entry already contains an initialized value. */
+  const AirFlow *g = &ssa->flow;
+  unsigned changed = 0;
+  /* A self-loop with exactly one other incoming edge is already represented
+   * in the indexed CFG. No separate natural-loop/alias analysis is needed. */
+  for (AirBlockId h = 1u; h < ssa->nb; ++h) {
+    if (!g->reachable[h] || ssa->blocks[h].exit != AIR_JNZ ||
+        g->off[h + 1u] - g->off[h] != 2u ||
+        g->roff[h + 1u] - g->roff[h] != 2u) continue;
+    unsigned aedge = g->to[g->off[h]], bedge = g->to[g->off[h] + 1u];
+    if ((aedge == h) == (bedge == h)) continue; /* exactly one self edge */
+    AirBlockId pa = g->from[g->roff[h]], pb = g->from[g->roff[h]+1u];
+    if ((pa == h) == (pb == h)) continue;
+    AirBlockId pre = pa == h ? pb : pa;
+    if (pre >= ssa->nb || !g->reachable[pre] ||
+        !air_flow_dominates(g,pre,h) ||
+        g->off[pre + 1u] - g->off[pre] != 1u ||
+        g->to[g->off[pre]] != h) continue;
+
+    typedef struct { AirMemKey key; AirValueId id; uint8_t store; } Access;
+    Access a[64];
+    unsigned na = 0, ni = 0;
+    int bad = 0;
+    for (AirValueId id = ssa->blocks[h].first_inst; id; id = ssa->vals[id].next) {
+      const AirSsaVal *v = &ssa->vals[id];
+      if (v->dead) continue;
+      if (++ni > 160u || v->op == AIR_CALL || air_mem_inst_is_barrier(ssa,v)) {
+        bad = 1; break;
+      }
+      if (v->op != AIR_LOAD && v->op != AIR_STORE) continue;
+      if (na == 64u || !air_mem_build_key(ssa,v,&a[na].key)) {
+        bad = 1; break;
+      }
+      a[na].id = id;
+      a[na].store = v->op == AIR_STORE;
+      ++na;
+    }
+    if (bad || na < 4u) continue;
+    AirSsaFrameLoopCell plan[4];
+    unsigned np = 0;
+    for (unsigned q = 0; q < na && np < 4u; ++q) {
+      const Access *x = &a[q];
+      if (x->store || !air_ssa_loop_cell_bounded(ssa,fa,&x->key)) continue;
+      unsigned nr = 0, nw = 0, sw = 0;
+      int alias = 0;
+      for (unsigned j = 0; j < na; ++j) {
+        const Access *y = &a[j];
+        if (air_mem_same_location(&x->key,&y->key)) {
+          if (y->key.type != x->key.type) { alias = 1; break; }
+          if (y->store) { ++nw; sw = j; } else ++nr;
+        } else if (y->store && air_mem_may_alias(ssa,fa,&x->key,
+                       ssa->vals[x->id].orig_id,&y->key,
+                       ssa->vals[y->id].orig_id)) {
+          alias = 1; break;
+        }
+      }
+      if (alias || nr != 1u || nw != 1u || sw <= q) continue;
+      AirValueId next = air_ssa_root_const(ssa,ssa->vals[a[sw].id].b);
+      if (!next || next == x->id || ssa->vals[next].type != x->key.type) continue;
+      AirValueId init = air_ssa_loop_cell_init(ssa,fa,pre,&x->key,
+                                             ssa->vals[x->id].orig_id);
+      if (!init) continue;
+      plan[np++] = (AirSsaFrameLoopCell){x->key,x->id,init,next};
+    }
+    /* A group of at least two cells amortizes extra cross-block live ranges;
+     * each removed per-iteration memory read is already initialized. */
+    if (np < 2u || ssa->budget < 3u*np) continue;
+
+    /* Exact reverse-edge ordinals: do not infer them from borrowed CSR order.
+     * Reserve both value and operand storage before making any change. */
+    unsigned edge_end = g->roff[h + 1u];
+    uint32_t *edge_of_rev = (uint32_t *)calloc(edge_end,sizeof *edge_of_rev);
+    if (!edge_of_rev) continue;
+    unsigned seen = 0;
+    for (unsigned j = g->roff[h]; j < edge_end; ++j) {
+      AirBlockId p = g->from[j];
+      if (!g->reachable[p] || (p != h && p != pre) ||
+          (seen & (p == h ? 1u : 2u))) { bad = 1; break; }
+      seen |= p == h ? 1u : 2u;
+      unsigned edge = AIR_FLOW_NONE;
+      for (unsigned e = g->off[p]; e < g->off[p + 1u]; ++e) {
+        if (g->to[e] != h) continue;
+        if (edge != AIR_FLOW_NONE) { bad = 1; break; }
+        edge = e;
+      }
+      if (edge == AIR_FLOW_NONE || bad) { bad = 1; break; }
+      edge_of_rev[j] = edge;
+    }
+    if (bad || seen != 3u) { free(edge_of_rev); continue; }
+    void *vals = air_ssa_grow(ssa->vals,&ssa->vcap,ssa->nvals+np+1u,
+                             sizeof *ssa->vals,2u*AIR_MAX_VALUES);
+    if (!vals) { free(edge_of_rev); continue; }
+    ssa->vals = vals;
+    void *args = air_ssa_grow(ssa->phi_args,&ssa->phi_arg_cap,
+                             ssa->nphi_args+2u*np,sizeof *ssa->phi_args,
+                             4u*AIR_MAX_VALUES);
+    if (!args) { free(edge_of_rev); continue; }
+    ssa->phi_args = args;
+    for (unsigned j = 0; j < np; ++j) {
+      AirSsaFrameLoopCell *p = &plan[j];
+      if (!air_ssa_create_phi(ssa,h,AIR_FLOW_NONE,p->key.type,0,edge_of_rev)) break;
+      AirValueId phi = ssa->nvals;
+      AirSsaVal *pv = &ssa->vals[phi];
+      /* Synthetic phi moves have no producer-owned source location.
+       * The eliminated load's original source row may disappear. */
+      for (unsigned k = 0; k < pv->arg_count; ++k) {
+        AirSsaPhiArg *arg = &ssa->phi_args[pv->arg_first+k];
+        arg->val = arg->pred == h ? p->next : p->init;
+      }
+      air_ssa_replace_with(ssa,p->load,phi);
+      ++changed;
+    }
+    free(edge_of_rev);
+  }
+  return changed;
+}
+
 static inline int air_ssa_optimize_borrowed_impl(AirSsa *ssa,
                                             const AirSsaOptConfig *cfg,
                                             const AirAaFacts *borrowed_fa,
@@ -2086,6 +2282,21 @@ static inline int air_ssa_optimize_borrowed_impl(AirSsa *ssa,
     }
   }
 
+  if(c.enable_frame_loop_cells&&c.enable_mem_opt){
+    unsigned n=air_ssa_frame_loop_cells_pass(ssa,fa_ptr);
+    if(n){
+      st.frame_loop_cells+=n;
+      st.mem_loads_fwd+=n;
+      any_changed=1;
+      if(freshly_pruned)*freshly_pruned=0;
+      if(!air_ssa_prune_dead(ssa)){
+        if(own_fa)air_aa_facts_dispose(&fa_local);
+        if(stats_out)*stats_out=st;
+        return 0;
+      }
+      if(freshly_pruned)*freshly_pruned=1;
+    }
+  }
   if (own_fa) air_aa_facts_dispose(&fa_local);
   if (stats_out) *stats_out = st;
   return any_changed;
@@ -2139,7 +2350,7 @@ static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,
   int cross_win = (st.sccp_consts || st.sccp_branches || st.sccp_phis ||
                    st.gvn_reused || st.mem_loads_fwd || st.mem_store_to_load ||
                    st.mem_stores_dead || st.licm_hoists || st.interval_guards);
-  if (!changed || !cross_win || ((!f->skip_verify || st.interval_guards) && !air_ssa_verify(&ssa))) {
+  if (!changed || !cross_win || ((!f->skip_verify || st.interval_guards || st.frame_loop_cells) && !air_ssa_verify(&ssa))) {
     air_ssa_free(&ssa);
     return 0;
   }
@@ -2170,6 +2381,9 @@ static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,
       return 0;
     }
   }
+  if(st.frame_loop_cells&&getenv("AIR_SSA_FRAME_LOOP_CELLS_TRACE"))
+    fprintf(stderr,"SSA_FRAME_LOOP_CELLS cells=%u blocks=%u->%u values=%u->%u homes=%u->%u\n",
+      st.frame_loop_cells,f->nb,out->nb,f->nv,out->nv,f->nvars,out->nvars);
   if(st.interval_guards&&getenv("AIR_SSA_INTERVAL_GUARD_TRACE"))
     fprintf(stderr,"SSA_INTERVAL_GUARDS hits=%u blocks=%u->%u values=%u->%u\n",
             st.interval_guards,f->nb,out->nb,f->nv,out->nv);

@@ -834,7 +834,113 @@ static void test_sccp_result_fields(void) {
   assert(lat[3].kind == AIR_CLAT_OVER && lat[3].type == AIR_I64 && !lat[3].imm);
 }
 
+
+/* Frame loop cells: two initialized, full-width cells, with an entered
+ * self-loop and a separate zero-trip path. A pointer to cell A is written
+ * into an ordinary frame home, so whole-frame no-escape is deliberately
+ * not available. The write-through pass keeps every store. */
+static void test_frame_loop_cells(void) {
+  uint8_t pf[] = {0, 0};
+  AirVar vars[] = {{.type=AIR_U64}};
+  AirValue base[] = {
+    /* b0: initialize A,B and the pointer home; n==0 skips the loop. */
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},                          /* 0 n */
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},                          /* 1 seed */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-16},       /* 2 A */
+    {.op=AIR_STORE,.type=AIR_U64,.a=2,.b=1,.aux=8},             /* 3 */
+    {.op=AIR_IMM,.type=AIR_U64,.imm=7},                         /* 4 */
+    {.op=AIR_ADD,.type=AIR_U64,.a=1,.b=4},                      /* 5 seed+7 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-8},        /* 6 B */
+    {.op=AIR_STORE,.type=AIR_U64,.a=6,.b=5,.aux=8},             /* 7 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-24},       /* 8 P */
+    {.op=AIR_STORE,.type=AIR_U64,.a=8,.b=2,.aux=8},             /* 9 P=A */
+    {.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0},                   /* 10 */
+    /* b1: dedicated entered preheader */
+    {.op=AIR_NOP,.type=AIR_U64},                               /* 11 */
+    /* b2: one block, 2 scalar frame read/modify/write recurrences */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-16},       /* 12 */
+    {.op=AIR_LOAD,.type=AIR_U64,.a=12,.aux=8},                  /* 13 old A */
+    {.op=AIR_IMM,.type=AIR_U64,.imm=3},                         /* 14 */
+    {.op=AIR_ADD,.type=AIR_U64,.a=13,.b=14},                    /* 15 new A */
+    {.op=AIR_STORE,.type=AIR_U64,.a=12,.b=15,.aux=8},           /* 16 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-8},        /* 17 */
+    {.op=AIR_LOAD,.type=AIR_U64,.a=17,.aux=8},                  /* 18 old B */
+    {.op=AIR_IMM,.type=AIR_U64,.imm=5},                         /* 19 */
+    {.op=AIR_XOR,.type=AIR_U64,.a=18,.b=19},                    /* 20 new B */
+    {.op=AIR_STORE,.type=AIR_U64,.a=17,.b=20,.aux=8},           /* 21 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-24},       /* 22 */
+    {.op=AIR_LOAD,.type=AIR_U64,.a=22,.aux=8},                  /* 23 P */
+    {.op=AIR_NOP,.type=AIR_U64},                               /* 24 alias veto slot */
+    {.op=AIR_VGET,.type=AIR_U64,.imm=0},                        /* 25 n */
+    {.op=AIR_IMM,.type=AIR_U64,.imm=1},                         /* 26 */
+    {.op=AIR_SUB,.type=AIR_U64,.a=25,.b=26},                    /* 27 n-1 */
+    {.op=AIR_VSET,.type=AIR_U64,.a=27,.imm=0},                  /* 28 */
+    /* b3: read the actual memory state (also on zero trips). */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-16},       /* 29 */
+    {.op=AIR_LOAD,.type=AIR_U64,.a=29,.aux=8},                  /* 30 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-8},        /* 31 */
+    {.op=AIR_LOAD,.type=AIR_U64,.a=31,.aux=8},                  /* 32 */
+    {.op=AIR_XOR,.type=AIR_U64,.a=30,.b=32},                    /* 33 */
+  };
+  AirBlock b[] = {
+    {.start=0,.end=11,.exit=AIR_JNZ,.result=0,.target=1,.target_false=3,.flags=AIR_BLOCK_EXPLICIT_FALSE},
+    {.start=11,.end=12,.exit=AIR_JMP,.target=2},
+    {.start=12,.end=29,.exit=AIR_JNZ,.result=27,.target=2,.target_false=3,.flags=AIR_BLOCK_EXPLICIT_FALSE},
+    {.start=29,.end=34,.exit=AIR_RET,.result=33},
+  };
+  for(unsigned arm=0;arm<6;arm++){
+    AirValue v[sizeof base/sizeof *base];memcpy(v,base,sizeof v);
+    if(arm==1) v[24]=(AirValue){.op=AIR_STORE,.type=AIR_U64,.a=23,.b=20,.aux=8}; /* exact alias through loaded pointer */
+    if(arm==2) v[24]=(AirValue){.op=AIR_STORE,.type=AIR_U64,.a=12,.b=20,.aux=4}; /* overlapping partial store */
+    if(arm==3) v[13].aux|=AIR_MEM_VOLATILE;
+    if(arm==4) v[3]=(AirValue){.op=AIR_NOP,.type=AIR_U64}; /* no reaching init: proof only */
+    AirFunction f={AIR_LITERAL(v,b),.vars=vars,.nvars=1,.argc=2,.param_f64=pf,.frame_size=24,.is_aot=1};
+    SsaDebugRows rows={0};
+    if(arm==5){
+      /* Original source IDs belong to surviving instructions, not new phis. */
+      v[13].debug_location=101;v[13].line=10;
+      v[18].debug_location=102;v[18].line=11;
+      v[16].debug_location=103;v[16].line=12;
+      f.x64_debug=ssa_debug_row;f.x64_debug_context=&rows;
+    }
+    assert(air_valid(&f));
+    AirAaFacts fa={0};assert(air_aa_facts_build(&f,&fa));
+    assert(!fa.frame_no_escape); /* pointer is stored into a memory home */
+    AirSsa ssa;assert(air_ssa_build(&f,&ssa));
+    unsigned n=air_ssa_frame_loop_cells_pass(&ssa,&fa);
+    assert(n==((arm==0||arm==5)?2u:0u));
+    assert(air_ssa_prune_dead(&ssa)&&air_ssa_verify(&ssa));
+    AirFunction out;assert(air_ssa_destroy(&ssa,&out));
+    assert(count_op(&out,AIR_STORE)==count_op(&f,AIR_STORE));
+    if(arm==0||arm==5){
+      assert(count_op(&out,AIR_LOAD)==count_op(&f,AIR_LOAD)-2u); /* only the two carried reads removed */
+    }
+    if(arm==5){
+      unsigned source_rows=0;
+      for(unsigned i=0;i<out.nv;i++)if(out.v[i].debug_location){
+        assert(out.v[i].debug_location==103&&out.v[i].line==12&&out.v[i].op==AIR_STORE);
+        ++source_rows;
+      }
+      assert(source_rows==1);
+    }
+#if defined(__linux__) && defined(__x86_64__)
+    /* The small interpreter rejects native frame layouts. Execute both
+       real x64 versions, including zero trips and the alias negatives. */
+    if(arm<3u)for(uint64_t trips=0;trips<32;trips++){
+      uint64_t seed=0x1234+trips;
+      uint64_t ref=jit_run2(&f,trips,seed);
+      if(arm==0)assert(ref==((seed+3*trips)^((seed+7)^(trips&1u?5u:0u))));
+      assert(jit_run2(&out,trips,seed)==ref);
+    }
+#endif
+    air_ssa_destroy_free(&out);
+    air_ssa_free(&ssa);
+    air_aa_facts_dispose(&fa);
+  }
+}
+
 int main(void) {
+  test_frame_loop_cells();
   test_memory_summary_store_bounds();
   test_sccp_result_fields();
   test_debug_line_ownership();

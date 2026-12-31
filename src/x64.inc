@@ -792,6 +792,15 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     AirPassState pre_ps;
     air_pass_state_init(&pre_ps, f);
     AirSsaOptConfig cfg = air_ssa_opt_config_default();
+#if !AIR_X64_WIN64
+    const char *lc_trial=getenv("AIR_SSA_FRAME_LOOP_CELLS_TRIAL");
+    /* Only the marked native C O3/aggressive route defaults on.
+       A literal 0 vetoes it; the original explicit trial remains available. */
+    int lc_enabled=lc_trial?!strcmp(lc_trial,"1"):
+        f->heavy_opt&&(f->x64_opt_flags&AIR_OPT_FEATURES);
+    cfg.enable_frame_loop_cells=lc_enabled&&cross&&cross->native_scalar_residency&&
+        !f->x64_cfi&&!f->x64_place_raw;
+#endif
     if (f->x64_opt_flags & AIR_X64_OPT_NO_CFG_CLEANUP) {
       cfg.enable_sccp = 0;
       cfg.enable_licm = 0;

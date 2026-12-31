@@ -160,7 +160,8 @@ typedef enum {
   AIR_VPR_MASK,
   AIR_VPR_SEARCH,
   AIR_VPR_SPLAT_LOAD,
-  AIR_VPR_I2F
+  AIR_VPR_I2F,
+  AIR_VPR_FMA /* Explicit fused operation with producer nontrapping witness */
 } AirVpRecipeKind;
 
 typedef struct {
@@ -217,7 +218,11 @@ typedef struct {
   int mask_any, mask_ne, mask_count, mask_wrap32;
   unsigned search_flip;
   unsigned acc_slot;    /* For MASK. */
-  unsigned eq_expr, eq_load, eq_key; /* Exact scalar operands for MASK/SEARCH. */
+  union {
+    struct { unsigned eq_expr, eq_load; }; /* MASK/SEARCH */
+    AirVpOpnd addend; /* FMA only; avoid growing every recipe */
+  };
+  unsigned eq_key; /* MASK/SEARCH */
   int const_mul32;     /* Fixed low-dword multiply, eligible for SSE2 emulation. */
 } AirVpRecipe;
 
@@ -1055,11 +1060,12 @@ static int air_vp_emit_recipe(AirVpPlan *p, AirVpRecipe r) {
    * writes the same address is fine: lane ops read all operands before
    * writing the destination, so the write is only recorded afterwards. */
   unsigned dst_acc = r.dst.kind == AIR_VPO_MEM ? r.dst.idx : UINT_MAX;
-  unsigned reads[2] = {
+  unsigned reads[3] = {
     r.lhs.kind == AIR_VPO_MEM ? r.lhs.idx : UINT_MAX,
-    r.rhs.kind == AIR_VPO_MEM ? r.rhs.idx : UINT_MAX
+    r.rhs.kind == AIR_VPO_MEM ? r.rhs.idx : UINT_MAX,
+    r.kind==AIR_VPR_FMA&&r.addend.kind == AIR_VPO_MEM ? r.addend.idx : UINT_MAX
   };
-  for (unsigned k = 0; k < 2; ++k) {
+  for (unsigned k = 0; k < 2u+(r.kind==AIR_VPR_FMA); ++k) {
     unsigned a = reads[k];
     if (a == UINT_MAX || !p->fn) continue;
     for (unsigned j = 0; j < p->nwritten; ++j)
@@ -1095,6 +1101,7 @@ static int air_vp_block_ops_ok(const AirFunction *f, unsigned k,
                                int allow_mem, int allow_vset) {
   const AirBlock *b = &f->block[k];
   if (b->end - b->start > AIR_CV_MAX_BODY) return 0;
+  unsigned fma = UINT_MAX;
   for (unsigned i = b->start; i < b->end; ++i) {
     const AirValue *v = &f->v[i];
     switch (v->op) {
@@ -1108,6 +1115,10 @@ static int air_vp_block_ops_ok(const AirFunction *f, unsigned k,
     case AIR_COPY: case AIR_ICMP: case AIR_SELECT: case AIR_ZERO:
     case AIR_ZEXT: case AIR_SEXT:
       break;
+    case AIR_FMA:
+      if(fma!=UINT_MAX||!allow_mem||v->imm!=AIR_FMA_ALLOW_PACK||v->aux||
+         !f->is_aot||!(f->target_features&AIR_FEATURE_X64_FMA3_AOT))return 0;
+      fma=i;break;
     case AIR_LOAD:
     case AIR_STORE:
       if (!allow_mem || air_mem_is_volatile(v) || air_mem_has_unknown_mode(v))
@@ -1119,6 +1130,17 @@ static int air_vp_block_ops_ok(const AirFunction *f, unsigned k,
     default:
       return 0;
     }
+  }
+  if(fma!=UINT_MAX) {
+    unsigned uses=0,stores=0,fma_store=0;
+    for(unsigned i=b->start;i<b->end;i++) {
+      const AirValue *v=&f->v[i];
+      if(v->op==AIR_STORE){++stores;fma_store+=v->b==fma;}
+      if(i>fma){int ar=air_arity(v->op);
+        uses+=(ar>=1&&v->a==fma)+(ar>=2&&v->b==fma)+(ar==3&&v->c==fma);}
+    }
+    if(stores!=1||fma_store!=1||uses!=1||
+       (air_exit_has_value(b->exit)&&b->result==fma))return 0;
   }
   return 1;
 }
@@ -1927,7 +1949,7 @@ static unsigned air_vp_infer_width(const AirVpLowerCtx *ctx, unsigned id,
     return w;
   }
   if (v->op == AIR_FADD || v->op == AIR_FSUB || v->op == AIR_FMUL ||
-      v->op == AIR_FDIV || v->op == AIR_FNEG ||
+      v->op == AIR_FDIV || v->op == AIR_FNEG || v->op == AIR_FMA ||
       v->op == AIR_I2F || v->op == AIR_U2F || v->op == AIR_FCONVERT)
     return v->type == AIR_F32 ? 4u : v->type == AIR_F64 ? 8u : 0u;
   if (v->op == AIR_COPY)
@@ -2843,6 +2865,26 @@ static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
     return 0;
   }
 
+  /* Preserve the scalar source's explicit fused operation, including the
+   * scalar tail. Never infer contraction from ordinary FMUL/FADD (two roundings).
+   * Start with an unconditional direct store and three ordinary memory
+   * operands; no deferred/shared expression or effect duplication. */
+  if(v->op==AIR_FMA) {
+    unsigned fw=v->type==AIR_F32?4u:v->type==AIR_F64?8u:0u;
+    AirVpOpnd a,b,c;
+    if(v->imm!=AIR_FMA_ALLOW_PACK||fw!=target_w||!(f->target_features&AIR_FEATURE_X64_FMA3_AOT)||p->has_if_conv||
+       ctx->in_cond_arm||pref_dst.kind!=AIR_VPO_MEM||p->nrecipes||
+       !air_vp_lower_expr(ctx,v->a,fw,(AirVpOpnd){0},&a,depth+1)||
+       !air_vp_lower_expr(ctx,v->b,fw,(AirVpOpnd){0},&b,depth+1)||
+       !air_vp_lower_expr(ctx,v->c,fw,(AirVpOpnd){0},&c,depth+1)||p->nrecipes||
+       (a.kind!=AIR_VPO_MEM&&a.kind!=AIR_VPO_BCAST)||
+       (b.kind!=AIR_VPO_MEM&&b.kind!=AIR_VPO_BCAST)||
+       (c.kind!=AIR_VPO_MEM&&c.kind!=AIR_VPO_BCAST))return 0;
+    if(!air_vp_emit_recipe(p,(AirVpRecipe){.kind=AIR_VPR_FMA,.dst=pref_dst,
+       .lhs=a,.rhs=b,.addend=c,.width=fw}))return 0;
+    *out=pref_dst;return 1;
+  }
+
   /* Binary floating-point arithmetic (IEEE-754 packed f32 / f64). */
   if (v->op == AIR_FADD || v->op == AIR_FSUB ||
       v->op == AIR_FMUL || v->op == AIR_FDIV) {
@@ -3065,7 +3107,7 @@ static unsigned air_vp_estimate_scalar_cost(const AirFunction *f,
       case AIR_SHL: case AIR_SHR: case AIR_SAR:
         blk_cost += tm->sc_shift; break;
       case AIR_MUL: blk_cost += tm->sc_mul; break;
-      case AIR_FADD: case AIR_FSUB: case AIR_FMUL: blk_cost += 4; break;
+      case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FMA: blk_cost += 4; break;
       case AIR_I2F: case AIR_U2F: case AIR_FCONVERT: blk_cost += 4; break;
       case AIR_FDIV: blk_cost += 12; break;
       case AIR_FNEG: blk_cost += 2; break;
@@ -3097,8 +3139,9 @@ static int air_vp_mem_coverage_ok(const AirVpPlan *p) {
   for (unsigned i = 0; i < p->nrecipes; ++i) {
     const AirVpRecipe *r = &p->recipes[i];
     if (r->kind == AIR_VPR_SPLAT_LOAD) continue;
-    AirVpOpnd ops[3] = {r->dst, r->lhs, r->rhs};
-    for (unsigned k = 0; k < 3; ++k) {
+    AirVpOpnd ops[4] = {r->dst, r->lhs, r->rhs, {0}};
+    if(r->kind==AIR_VPR_FMA)ops[3]=r->addend;
+    for (unsigned k = 0; k < 3u+(r->kind==AIR_VPR_FMA); ++k) {
       if (ops[k].kind != AIR_VPO_MEM) continue;
       unsigned aw = p->accesses[ops[k].idx].width;
       if (r->kind == AIR_VPR_REDUCE && r->src_width && k == 1) {
@@ -4361,6 +4404,8 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
   int wide = vec_bytes == 32;
   int zmm = vec_bytes == 64;
   if (wide && !tm->has_avx2) return 0;
+  if(r->kind==AIR_VPR_FMA)return tm->target==AIR_TARGET_X64_SYSV&&!zmm&&
+    (tm->features&AIR_CPU_FMA3)&&(r->width==4u||r->width==8u);
   if (r->kind == AIR_VPR_REDUCE && r->src_width) {
     /* Only the YMM LOAD form has VPMOVZXBD/WD/DQ in fixed-width AIR. */
     return tm->is_x64 && wide && !r->is_signed && r->lane == AIR_LANE_ADD &&
@@ -4480,6 +4525,7 @@ static unsigned air_vp_recipe_cost(const AirVpTargetModel *tm,
                                    const AirVpRecipe *r, unsigned vec_bytes) {
   int wide = vec_bytes == 32;
   switch (r->kind) {
+  case AIR_VPR_FMA: return tm->vec_mul + tm->vec_fill + 2;
   case AIR_VPR_FILL:
   case AIR_VPR_COPY:
     return tm->vec_fill;
@@ -5445,6 +5491,39 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
     for (unsigned ri = 0; ri < p->nrecipes; ++ri) {
       const AirVpRecipe *r = &p->recipes[ri];
       switch (r->kind) {
+      case AIR_VPR_FMA: {
+        if(!use_rr||resident||is_zmm||!p->is_x64)return UINT_MAX;
+        /* In-place accumulation already has an exact native packed-memory
+         * opcode. Avoid unnecessary temporary accumulator copies; the same
+         * alias/width guards above prove lane-for-lane identity. */
+        if(r->addend.kind==AIR_VPO_MEM) {
+          const AirVpAccess *d=p->accesses+r->dst.idx,*c=p->accesses+r->addend.idx;
+          if(d->base_id==c->base_id&&d->width==c->width&&d->is_inv_vec==c->is_inv_vec&&
+             d->is_scalar_splat==c->is_scalar_splat) {
+            unsigned dst=air_vp_opnd_addr_ex(w,f,p,r->dst,u,idx_off,acc_ptr);
+            unsigned a=air_vp_opnd_addr_ex(w,f,p,r->lhs,u,idx_off,acc_ptr);
+            unsigned b=air_vp_opnd_addr_ex(w,f,p,r->rhs,u,idx_off,acc_ptr);
+            if(dst==UINT_MAX||a==UINT_MAX||b==UINT_MAX)return UINT_MAX;
+            air_vec_emit(w,(AirValue){.op=AIR_V128_FMA_ACCUM_MEM,.type=AIR_U64,
+              .a=dst,.b=a,.c=b,.aux=(int)r->width,.imm=p->wide?32u:0u});
+            break;
+          }
+        }
+        AirVpOpnd operands[3]={r->lhs,r->rhs,r->addend};
+        unsigned vv[3];
+        for(unsigned j=0;j<3;j++) {
+          unsigned addr=air_vp_opnd_addr_ex(w,f,p,operands[j],u,idx_off,acc_ptr);
+          if(addr==UINT_MAX)return UINT_MAX;
+          vv[j]=air_vec_emit(w,(AirValue){.op=AIR_V128_LOAD,.type=AIR_SVEC,
+            .vec_bytes=rr_vb,.a=addr});
+        }
+        unsigned res=air_vec_emit(w,(AirValue){.op=AIR_V256_FMADD_RR,.type=AIR_SVEC,
+          .vec_bytes=rr_vb,.a=vv[0],.b=vv[1],.c=vv[2],.aux=AIR_LANE_FMA_EXACT,.imm=r->width});
+        unsigned dst=air_vp_opnd_addr_ex(w,f,p,r->dst,u,idx_off,acc_ptr);
+        if(dst==UINT_MAX)return UINT_MAX;
+        air_vec_emit(w,(AirValue){.op=AIR_V128_STORE,.type=AIR_SVEC,.vec_bytes=rr_vb,.a=dst,.b=res});
+        break;
+      }
       case AIR_VPR_SPLAT_LOAD: {
         const AirVpAccess *acc = &p->accesses[r->lhs.idx];
         unsigned iv_u = i;
@@ -6639,6 +6718,18 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
                 p.has_if_conv ? "build_if_conv" : "build_straight",
                 h, f->nb, f->nv, f->block[p.body].end - f->block[p.body].start);
       continue;
+    }
+    /* A fused operation is effectful even if its numerical value is unused.
+     * Refuse every specialized planner that did not account for it exactly
+     * once, and refuse conditional/vector-search/countdown admissions. */
+    if(f->target_features&AIR_FEATURE_X64_FMA3_AOT) {
+      unsigned nfma=0,npacked=0;
+      for(unsigned k=0;k<p.nmembers;k++) {
+        const AirBlock *bb=&f->block[p.members[k]];
+        for(unsigned j=bb->start;j<bb->end;j++)nfma+=f->v[j].op==AIR_FMA;
+      }
+      for(unsigned r=0;r<p.nrecipes;r++)npacked+=p.recipes[r].kind==AIR_VPR_FMA;
+      if(nfma!=npacked||(nfma&&(nfma!=1||p.nrecipes!=1||p.has_if_conv||p.is_search||p.is_countdown)))continue;
     }
     /* Column VF and trip count use bytes, one load and add per byte. */
     p.scalar_iter_cost = p.columns ? tm.sc_load + tm.sc_alu

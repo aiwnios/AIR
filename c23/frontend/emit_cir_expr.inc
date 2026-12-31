@@ -623,6 +623,21 @@ static bool cfma_leaf(const CL *c,const Expr *e,unsigned width) {
     return false;
   if(e->kind==X_FLOAT)return true;
   if(e->kind==X_VAR)return cfma_auto_object(e->var);
+  /* The nontrapping source tier also permits plain pointer subscripts.
+     Accept only an automatic pointer and automatic integer index or literal;
+     no calls, casts, volatile/atomic loads, or index side effects. */
+  if(c->m->fp_contract_vector&&!c->f->ms_abi&&e->kind==X_INDEX&&!e->register_compound&&
+     e->a&&e->a->type->kind==TY_PTR&&!e->a->type->address_space&&e->b&&
+     fe_is_integer(e->b->type)&&(e->b->kind==X_INT||
+       (e->b->kind==X_VAR&&cfma_auto_object(e->b->var)))) {
+    if(e->a->kind==X_VAR&&cfma_auto_object(e->a->var))return true;
+    const Expr *array=e->a->kind==X_CAST?e->a->a:NULL;
+    if(array&&array->kind==X_VAR&&array->type->kind==TY_ARRAY&&
+       !array->type->incomplete&&!fe_vla_dimension(array->type)&&
+       array->var->kind==V_OBJECT&&!array->var->tls&&!fe_var_register_name(array->var)&&
+       !array->type->is_volatile&&!array->type->is_atomic&&!array->type->address_space&&
+       fe_types_compatible(array->type->base,e->a->type->base,true))return true;
+  }
   /* Preserve scalar contraction when SLP is declined. Still require a
      bounded direct automatic array: no indirect, variable index or VLA. */
   if(!c->m->fp_contract_private_array||e->kind!=X_INDEX||e->register_compound||
@@ -635,6 +650,16 @@ static bool cfma_leaf(const CL *c,const Expr *e,unsigned width) {
   const Type *el=array->type->base;
   return el->kind==TY_FLOAT&&el->bits==width&&!el->is_volatile&&!el->is_atomic&&!el->address_space;
 }
+static CV cfma_emit(CL *c,Type *t,CV a,CV b,CV z,SrcLoc loc) {
+  CirType fp=cir_type(t);
+  CirCall *call=cir_call_alloc(3,0,true);
+  call->native_ieee_fma=true;
+  call->contracted_expression=true;
+  call->args[0]=a;call->args[1]=b;call->args[2]=z;
+  for(unsigned j=0;j<3;j++)call->arg_types[j]=fp;
+  return ci(c,(CirInst){.op=CIR_CALL,.type=fp,.loc=loc,
+                       .sym=t->bits==32?"fmaf":"fma",.call=call});
+}
 static CV ccontract_fma(CL *c,const Expr *e) {
   if(c->inline_active||
      !(c->m->fp_contract_risc||(c->m->fp_contract&&(c->fn->x64_isa&FE_X64_FMA))))return 0;
@@ -642,6 +667,8 @@ static CV ccontract_fma(CL *c,const Expr *e) {
   Type *t=e->type;
   if(t->kind!=TY_FLOAT||(t->bits!=32&&t->bits!=64))return 0;
   const Expr *mul=cfma_unwrap(e->a),*add=cfma_unwrap(e->b);
+  bool reverse=c->m->fp_contract_vector&&!c->f->ms_abi&&e->kind==X_ADD&&mul->kind!=X_MUL&&add->kind==X_MUL;
+  if(reverse){const Expr *tmp=mul;mul=add;add=tmp;}
   if(mul->kind!=X_MUL||mul->type->kind!=TY_FLOAT||mul->type->bits!=t->bits||
      !cfma_leaf(c,mul->a,t->bits)||!cfma_leaf(c,mul->b,t->bits))return 0;
   bool negate=e->kind==X_SUB;
@@ -650,19 +677,12 @@ static CV ccontract_fma(CL *c,const Expr *e) {
     negate=!negate;add=add->a;
   }
   if(!cfma_leaf(c,add,t->bits))return 0;
-  CirType fp=cir_type(t);
-  CirCall *call=cir_call_alloc(3,0,true);
-  call->native_ieee_fma=true;
-  call->contracted_expression=true;
-  call->args[0]=cexpr(c,mul->a);
-  call->args[1]=cexpr(c,mul->b);
-  call->args[2]=cexpr(c,add);
-  if(negate)call->args[2]=cv(c,CIR_NEG,t,call->args[2],0,e->loc);
-  for(unsigned j=0;j<3;j++)call->arg_types[j]=fp;
-  /* Reuse the effectful CIR call representation for the native ternary
-     operation. It is an error to lower it into an actual library call. */
-  return ci(c,(CirInst){.op=CIR_CALL,.type=fp,.loc=e->loc,
-                        .sym=t->bits==32?"fmaf":"fma",.call=call});
+  CV z=reverse?cexpr(c,add):0;
+  CV left=cexpr(c,mul->a);
+  CV right=cexpr(c,mul->b);
+  if(!reverse)z=cexpr(c,add);
+  if(negate)z=cv(c,CIR_NEG,t,z,0,e->loc);
+  return cfma_emit(c,t,left,right,z,e->loc);
 }
 /* Joining the selected record bytes, rather than a private address, keeps
    the inliner escape test intact. Limit this to small fixed ordinary local
@@ -1182,6 +1202,19 @@ static CV cexpr(CL *c,const Expr *e){
       b=cexpr(c,e->b);
       if(!cpointer(ct)&&e->integer!=X_SHL&&e->integer!=X_SHR){b=ccast(c,rt,b,ct,l);rt=ct;}
       return catomic_update(c,e->a->type,ct,rt,p,b,(ExprKind)e->integer,false,l);
+    }
+    /* Compound addition is one source expression. The destination address
+       has already been evaluated exactly once; preserve its original load. */
+    const Expr *mul=cfma_unwrap(e->b);
+    if(c->m->fp_contract_vector&&!c->f->ms_abi&&!c->inline_active&&(c->fn->x64_isa&FE_X64_FMA)&&
+       e->integer==X_ADD&&t->kind==TY_FLOAT&&(t->bits==32||t->bits==64)&&
+       ct->kind==TY_FLOAT&&ct->bits==t->bits&&mul->kind==X_MUL&&
+       mul->type->kind==TY_FLOAT&&mul->type->bits==t->bits&&
+       cfma_leaf(c,e->a,t->bits)&&cfma_leaf(c,mul->a,t->bits)&&cfma_leaf(c,mul->b,t->bits)) {
+      CV old=cfield_read(c,e->a,p);
+      CV left=cexpr(c,mul->a);
+      CV right=cexpr(c,mul->b);
+      return cwrite(c,e->a,p,cfma_emit(c,t,left,right,old,l));
     }
     a=ccast(c,e->a->type,cfield_read(c,e->a,p),ct,l);b=cexpr(c,e->b);
     if(!cpointer(ct)&&e->integer!=X_SHL&&e->integer!=X_SHR){b=ccast(c,rt,b,ct,l);rt=ct;}

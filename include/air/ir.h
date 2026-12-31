@@ -176,8 +176,10 @@ typedef enum {
   AIR_LANE_SCAN_ADD=67, AIR_LANE_SPLAT_LAST=68,
   AIR_LANE_UNPACKLO=69, AIR_LANE_UNPACKHI=70,
   AIR_LANE_SHUFFLE=71, AIR_LANE_PERMUTE2F128=72, AIR_LANE_FCMP=73,
-  AIR_LANE_BLENDV=74, AIR_LANE_I32_TO_F32=75, AIR_LANE_ROTL=76
+  AIR_LANE_BLENDV=74, AIR_LANE_I32_TO_F32=75, AIR_LANE_ROTL=76,
+  AIR_LANE_FMA_EXACT=77 /* AIR_V256_FMADD_RR: never separate rounding fallback */
 } AirVecLaneOp;
+enum { AIR_FMA_ALLOW_PACK = 1 }; /* AIR_FMA imm: producer promises nonobservable per-op FP traps */
 enum { AIR_LANE_ACCUMULATE = 32, AIR_CMP_MASK_FP = 16, AIR_VEC_MEM_ALIGNED = 16 };
 #if AIR_EXPERIMENTAL_E2K_PACKED
 /* Modulo arithmetic within each lane, never carries across lanes. The
