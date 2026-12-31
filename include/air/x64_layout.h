@@ -4308,6 +4308,7 @@ static inline int x64_verify_allocation(const AirFunction *f,
 
 static inline int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
                                          X64Layout *L, X64ArgScratch *scratch) {
+  L->ps = NULL;
   return x64_allocate_mode(f,a,L,scratch,0,NULL,0,NULL);
 }
 

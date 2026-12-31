@@ -54,7 +54,8 @@ static inline int air_isa_features(const char *name, unsigned cpu,
   } else if (!strcmp(name, "z14")) {
     cpu = AIR_CPU_S390_Z196 | AIR_CPU_S390_LOC2 | AIR_CPU_S390_VX |
           AIR_CPU_S390_VXE;
-  } else if (!strcmp(name, "z15") || !strcmp(name, "z16")) {
+  } else if (!strcmp(name, "z15") || !strcmp(name, "z16") ||
+             !strcmp(name, "z17") || !strcmp(name, "arch15")) {
     cpu = AIR_CPU_S390_Z196 | AIR_CPU_S390_LOC2 | AIR_CPU_S390_VX |
           AIR_CPU_S390_VXE | AIR_CPU_S390_VXE2;
   } else {

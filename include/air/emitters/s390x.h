@@ -376,3 +376,10 @@ static inline void s390x_fp_arith(AirS390xCode *s, AirOp op, unsigned fdst, unsi
   }
   s390x_rre(s, opc, fdst, fb);
 }
+
+/* IBM z16/z17 Telum NNPA (Neural Network Processing Assist, facility 165):
+ * r0 = function code, r1 = 4KB-aligned parameter block; retries on CC=3. */
+static inline void s390x_nnpa(AirS390xCode *s) {
+  s390x_rre(s, 0xb93bu, 0, 0);               /* nnpa (0xB93B0000) */
+  s390x_ri(s, 0xa7u, 1u, 0x4u, (int16_t)-2); /* brc 1, .-4 (retry while CC=3) */
+}
