@@ -1,5 +1,6 @@
 #include "air/isa_features.h"
 #include "cir.h"
+#include "../sanitize_contract.h"
 #include "air/pgo.h"
 #include "cir_llvm.h"
 #include "static_image.h"
@@ -158,6 +159,7 @@ int main(int argc,char **argv) {
   const char *in=NULL,*out="-",*depout=NULL,*target=NULL,*ignored_debug=NULL;
   const char *airbc_entry=NULL;
   bool emit_llvm_ir=false,emit_air_bc=false;
+  unsigned sanitize=0,sanitize_recover=0;bool sanitize_scope=false;
   bool end=false,preprocess=false,syntax=false,dep=false,dep_only=false,no_system=false,phony=false;
   bool standard_dirs=true,asm_source_lines=false,no_line_markers=false;
   int signed_char_opt=0;
@@ -398,6 +400,11 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-fpeel-loops"))peel_loops=true;
     else if(!strcmp(a,"-fno-peel-loops"))peel_loops=false;
     else if(!strcmp(a,"--optimize-switches"))optimize_switches=true;
+    else if(!strcmp(a,"--air-sanitize-address"))sanitize|=AIR_SAN_ADDRESS;
+    else if(!strcmp(a,"--air-sanitize-undefined"))sanitize|=AIR_SAN_UNDEFINED;
+    else if(!strcmp(a,"--air-sanitize-scope"))sanitize_scope=true;
+    else if(!strcmp(a,"--air-sanitize-recover-address"))sanitize_recover|=AIR_SAN_ADDRESS;
+    else if(!strcmp(a,"--air-sanitize-recover-undefined"))sanitize_recover|=AIR_SAN_UNDEFINED;
     else if(!strncmp(a,"-march=",7)) {
       if(!a[7]) fe_error((SrcLoc){0},"-march= requires a CPU name");
       march=a+7; explicit_target_isa=true;
@@ -1429,7 +1436,20 @@ int main(int argc,char **argv) {
   module.sroa_record_snapshot=opt_tier==3&&cir_options.scoped_mem2reg&&
     !cir_options.async_unwind&&!module.lto&&
     air_features_test(&cir_options.features,AIR_OPT_FEATURE_C_SROA_SNAPSHOT);
+  if(sanitize&&(!o.hosted||o.target!=FE_TARGET_X86_64||!is_native_air||o.jit||o.holyc||module.lto||kernel))
+    fe_error((SrcLoc){0},"native sanitizers currently require hosted x86-64 C AOT");
+  module.sanitizer=sanitize;module.sanitizer_recover=sanitize_recover;module.sanitizer_wrapv=cir_options.wrapv;
+  module.sanitizer_strict_flex=o.strict_flex_arrays;module.sanitizer_scope=sanitize_scope;
+  if(sanitize){
+    /* Do not erase observable sanitizer checks using early source-only
+       shortcuts. Ordinary native backend optimization still applies. */
+    module.inline_small=false;module.inline_branchy=false;module.inline_constant_dispatch=false;
+    module.unroll_loops=false;module.peel_loops=false;module.constant_byte_order=CIR_BYTES_UNKNOWN;
+    module.native_byte_loops=false;module.tail_cond_returns=false;module.pair_leaves=false;
+    module.sroa_word_copy_out=false;module.sroa_record_snapshot=false;
+  }
   fe_lower_cir(&module,program,default_visibility);
+  if(sanitize){cir_instrument_sanitizers(&module,sanitize,cir_options.wrapv,in);cir_verify(&module);}
   /* Reuse upstream branch/empty-forwarder discovery, but admit only
      explicit source UB terminators in the source-owned proof path. */
   if((cir_options.vplan_early_canonicalize&&o.distinct_unreachable&&cir_options.loop_vectorize)||

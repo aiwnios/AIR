@@ -6,7 +6,10 @@ static bool cvla(const Type *t){
 }
 static CV cbound(CL *c,const Expr *expr,bool capture){
   for(CDim *d=c->dims;d;d=d->next)if(d->expr==expr)return d->bound;
-  CV value=ccast(c,expr->type,cexpr(c,expr),c->u64,expr->loc);
+  CV value=cexpr(c,expr);
+  if((c->m->sanitizer&AIR_SAN_UNDEFINED)&&fe_is_integer(expr->type)&&expr->type->bits&&expr->type->bits<=64)
+    cir_ubsan_check(c->m,c->f,c->block,AIR_UB_VLA_BOUND,expr->type->bits,expr->type->uns?AIR_UB_UNSIGNED:0,value,0,expr->loc);
+  value=ccast(c,expr->type,value,c->u64,expr->loc);
   if(capture){
     CDim *d=fe_alloc(sizeof(*d));
     *d=(CDim){.expr=expr,.bound=value,.next=c->dims};
@@ -50,6 +53,8 @@ static CV cextent(CL *c,Type *t,Type *as,SrcLoc at){
   Expr *vc=fe_type_vla_count(t);
   CV n=vc?ccast(c,c->u64,cbound(c,vc,false),as,at):cint(c,as,t->count,at);
   CV unit=cextent(c,t->base,as,at);
+  if((c->m->sanitizer&AIR_SAN_UNDEFINED)&&as->bits==64)
+    cir_ubsan_check(c->m,c->f,c->block,AIR_UB_SIZE_MUL,64,AIR_UB_UNSIGNED,n,unit,at);
   return cbinary(c,X_MUL,as,n,unit,at);
 }
 

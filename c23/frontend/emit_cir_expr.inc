@@ -9,12 +9,41 @@ static CV cscale(CL *c,CV n,Type *it,Type *elem,SrcLoc at){
   CV wide=ccast(c,it,n,c->i64,at),sz=cextent(c,elem,c->i64,at);
   return cbinary(c,X_MUL,c->i64,wide,sz,at);
 }
-static CV caddr(CL *c,const Expr *e){
+static unsigned caccess_alignment(const Expr *e){
+  unsigned a=e->type->align;
+  if(e->kind==X_FIELD){unsigned fa=fe_field_alignment(e->field),owner=caccess_alignment(e->a);if(fa&&fa<a)a=fa;if(owner<a)a=owner;}
+  else if(e->kind==X_INDEX){const Expr *base=e->a;
+    if(base->kind==X_CAST&&base->a&&base->a->type->kind==TY_ARRAY)base=base->a;
+    if(base->type->kind==TY_ARRAY){unsigned ba=caccess_alignment(base);if(ba<a)a=ba;}}
+  return a;
+}
+static void csan_alignment(CL *c,const Expr *e,CV address){
+  if(!(c->m->sanitizer&AIR_SAN_UNDEFINED)||e->type->address_space||e->type->kind==TY_FN)return;
+  SrcLoc l=e->loc;
+  if(e->kind==X_DEREF)cir_ubsan_check(c->m,c->f,c->block,AIR_UB_NULL,64,AIR_UB_UNSIGNED,address,0,l);
+  unsigned a=caccess_alignment(e);
+  if(a>1)cir_ubsan_check(c->m,c->f,c->block,AIR_UB_ALIGN,64,AIR_UB_UNSIGNED,address,cint(c,c->u64,a,l),l);
+}
+static CV caddr(CL *c,const Expr *e);
+static CV caddr_impl(CL *c,const Expr *e,bool access){
   switch(e->kind){
   case X_VAR:return chome(c,e->var);
   case X_STRING:return cstring(c,e);
-  case X_DEREF:return cexpr(c,e->a);
-  case X_INDEX:{CV a=cexpr(c,e->a),b=cexpr(c,e->b);return cptroff(c,a,cscale(c,b,e->b->type,e->type,e->loc),e->loc);}
+  case X_DEREF:{CV p=cexpr(c,e->a);if(access)csan_alignment(c,e,p);return p;}
+  case X_INDEX:{CV a=cexpr(c,e->a),b=cexpr(c,e->b);
+    if(access&&(c->m->sanitizer&AIR_SAN_UNDEFINED)){
+      const Expr *arr=e->a;if(arr->kind==X_CAST&&arr->a&&arr->a->type->kind==TY_ARRAY)arr=arr->a;
+      /* The GNU default treats trailing member arrays as flexible. The
+         strict level 3 option checks exactly their declared bound. */
+      bool trailing=arr->kind==X_FIELD&&arr->a->type->kind==TY_STRUCT&&!arr->field->next;
+      if(arr->type->kind==TY_ARRAY&&!arr->type->incomplete&&!p_is_vm(arr->type)&&arr->type->count&&e->b->type->bits<=64&&
+         (!trailing||c->m->sanitizer_strict_flex)){
+        unsigned flags=e->b->type->uns?AIR_UB_UNSIGNED:0;
+        cir_ubsan_check(c->m,c->f,c->block,AIR_UB_BOUNDS,e->b->type->bits,flags,b,cint(c,c->u64,arr->type->count,e->loc),e->loc);
+      }
+    }
+    CV p=cptroff(c,a,cscale(c,b,e->b->type,e->type,e->loc),e->loc);if(access)csan_alignment(c,e,p);return p;}
+
   case X_FIELD:{
     const Expr *owner=e->a;
     /* Selecting a member uses the containing lvalue's address, not a
@@ -22,7 +51,8 @@ static CV caddr(CL *c,const Expr *e){
        volatile qualification and is accessed separately, if required. */
     CV base=cvolatile_record(owner->type)&&p_expr_is_lvalue(owner)?
             caddr(c,owner):cexpr(c,owner);
-    return cptroff(c,base,cint(c,c->i64,e->field->offset,e->loc),e->loc);
+    CV p=cptroff(c,base,cint(c,c->i64,e->field->offset,e->loc),e->loc);
+    if(access&&!e->field->pending.bit&&!e->field->bit_width)csan_alignment(c,e,p);return p;
   }
   case X_INIT_LIST:{
     if(e->of_type)ccapture(c,e->of_type);
@@ -31,6 +61,8 @@ static CV caddr(CL *c,const Expr *e){
   default:fe_error(e->loc,"C IR: expression kind %d has no address",e->kind);
   }
 }
+static CV caddr(CL *c,const Expr *e){return caddr_impl(c,e,false);}
+static CV caccess_addr(CL *c,const Expr *e){return caddr_impl(c,e,true);}
 /* Bit-field lowering works on a 64-bit carrier, or on a 128-bit carrier
    when a field exceeds or crosses one word. */
 static CV ccarrier_bits(CL *c,Type *t,uint64_t lo,uint64_t hi,SrcLoc at){
@@ -286,7 +318,26 @@ static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
   else cstore(c,lhs->type,p,v,lhs->loc);
   return v;
 }
+static void csan_integer(CL *c,ExprKind k,Type *x,Type *y,CV a,CV b,SrcLoc at){
+  if(!(c->m->sanitizer&AIR_SAN_UNDEFINED)||!fe_is_integer(x)||!x->bits||x->bits>64||(x->bits<32&&x->rank)||fe_is_bool(x)||!a)return;
+  if(y&&(!fe_is_integer(y)||!y->bits||y->bits>64))return;
+  bool u=x->uns;bool wrap=c->m->sanitizer_wrapv;unsigned op=0;
+  switch(k){
+  case X_ADD:if(!u&&!wrap)op=AIR_UB_ADD;break;
+  case X_SUB:if(!u&&!wrap)op=AIR_UB_SUB;break;
+  case X_MUL:if(!u&&!wrap)op=AIR_UB_MUL;break;
+  case X_NEG:if(!u&&!wrap)op=AIR_UB_NEG;break;
+  case X_DIV:case X_MOD:op=AIR_UB_DIV;break;
+  case X_SHL:op=AIR_UB_SHL;break;
+  case X_SHR:op=AIR_UB_SHR;break;
+  default:break;
+  }
+  if(op){unsigned flags=(u?AIR_UB_UNSIGNED:0)|(wrap?AIR_UB_WRAP:0);
+    if(y){if(y->uns)flags|=AIR_UB_RIGHT_UNSIGNED;flags|=y->bits<<8;}
+    cir_ubsan_check(c->m,c->f,c->block,op,x->bits,flags,a,b,at);}
+}
 static CV cbinary_values(CL *c,ExprKind k,Type *x,Type *y,CV a,CV b,Type *result,SrcLoc at){
+  if(c->m->sanitizer&AIR_SAN_UNDEFINED)csan_integer(c,k,x,y,a,b,at);
   if((k==X_ADD||k==X_SUB)&&(cpointer(x)||cpointer(y))){
     if(cpointer(x)&&cpointer(y)){
       CV lhs=ccast(c,x,a,c->i64,at),rhs=ccast(c,y,b,c->i64,at);
@@ -1175,7 +1226,7 @@ static CV cexpr(CL *c,const Expr *e){
       return ccast(c,c->ptr,sp,t,l);
     }
     if(cvolatile_record(t)&&p_expr_is_lvalue(e))fe_error(l,"whole volatile struct/union reads are not implemented");
-    p=e->kind==X_VAR?chome_resolved(c,e->var,h):caddr(c,e);
+    p=e->kind==X_VAR?chome_resolved(c,e->var,h):caccess_addr(c,e);
     return t->kind==TY_ARRAY||t->kind==TY_FN||crecord(t)?p:cfield_read(c,e,p);
   }
   case X_CAST: {
@@ -1189,6 +1240,8 @@ static CV cexpr(CL *c,const Expr *e){
       CComplexPair parts=ccomplex_parts_at(c,src,value,t->base,l);
       return ccomplex_temporary(c,&result,parts,l);
     }
+    if((c->m->sanitizer&AIR_SAN_UNDEFINED)&&src->kind==TY_FLOAT&&(src->bits==32||src->bits==64)&&fe_is_integer(t)&&!fe_is_bool(t)&&t->bits<=64)
+      cir_ubsan_float_check(c->m,c->f,c->block,value,src->bits,t->bits,t->uns,l);
     return ccast(c,src,value,t,l);
   }
   case X_ADDR:return caddr(c,e->a);
@@ -1197,7 +1250,7 @@ static CV cexpr(CL *c,const Expr *e){
     .yes=cuser(c,e->label_name,0,l),.loc=l});
   case X_FRAME_ADDRESS:case X_RETURN_ADDRESS:return ci(c,(CirInst){.op=e->kind==X_FRAME_ADDRESS?CIR_FRAME_ADDRESS:CIR_RETURN_ADDRESS,.type=cir_type(t),
     .imm=e->integer,.loc=l});
-  case X_NEG:case X_NOT:case X_BNOT:return cunary(c,e->kind,e->a->type,cexpr(c,e->a),t,l);
+  case X_NEG:case X_NOT:case X_BNOT:{CV x=cexpr(c,e->a);if(e->kind==X_NEG)csan_integer(c,X_NEG,t,NULL,x,0,l);return cunary(c,e->kind,e->a->type,x,t,l);}
   case X_POSIT_CMP: {
     /* Posit 2022 §5.3 compares encodings as signed two's-complement
        integers of the same width, including NaR first. Evaluate the
@@ -1321,7 +1374,7 @@ static CV cexpr(CL *c,const Expr *e){
     return result;
   }
   case X_ASSIGN:{
-    p=caddr(c,e->a);
+    p=caccess_addr(c,e->a);
     if(!e->integer)return cwrite(c,e->a,p,cexpr(c,e->b));
     Type *ct=e->c?e->c->type:t,*rt=e->b->type;
     if(t->kind==TY_POSIT){
@@ -1362,7 +1415,7 @@ static CV cexpr(CL *c,const Expr *e){
     b=cbinary_values(c,(ExprKind)e->integer,ct,rt,a,b,ct,l);return cwrite(c,e->a,p,ccast(c,ct,b,t,l));
   }
   case X_PREINC:case X_PREDEC:case X_POSTINC:case X_POSTDEC:{
-    p=caddr(c,e->a);
+    p=caccess_addr(c,e->a);
     ExprKind k=e->kind==X_PREINC||e->kind==X_POSTINC?X_ADD:X_SUB;
     bool post=e->kind==X_POSTINC||e->kind==X_POSTDEC;
     if(t->kind==TY_COMPLEX){

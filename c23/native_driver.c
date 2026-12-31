@@ -25,6 +25,7 @@
 #endif
 #include "native_foreign_link.h"
 #include "posit_runtime.h"
+#include "sanitize_contract.h"
 #include "driver_options.h"
 #include "../src/abi_profile.c"
 
@@ -49,13 +50,14 @@ typedef struct {
     Args frontend, assembler_flags, dep_targets;
     Input *inputs;
     size_t count, capacity;
-    const char *fe, *assembler, *linker, *runtime, *posit_runtime, *memory_archive, *pgo_archive, *llvm_clang, *llvm_opt;
+    const char *fe, *assembler, *linker, *runtime, *posit_runtime, *memory_archive, *pgo_archive, *sanitize_archive, *llvm_clang, *llvm_opt;
     const char *output, *standard, *gnuc_version, *schedule, *dep, *depfile, *x64_abi, *tls_model;
     const char *target_triple, *sysroot, *airbc_entry;
 #if defined(AIR_ENABLE_REFLECTION) && !defined(AIR_C23_WASI_HOST)
     const char *reflect_output;
 #endif
     Stage stage;
+    unsigned sanitize,sanitize_recover;bool sanitize_scope;
     LtoMode lto;
     TargetKind target;
     AirAbiProfile abi_profile;
@@ -347,6 +349,34 @@ static void parse(Options *o, const Args *a) {
         if (!end && eq(s,"--")) { end=true; continue; }
         if (end || eq(s,"-") || s[0]!='-') { add_input(o,source_kind(s,language),s); continue; }
         if (prefix(s,"--air-fe=")) { o->fe=s+9; o->explicit_fe=true; }
+        else if(eq(s,"-fsanitize-address-use-after-scope"))o->sanitize_scope=true;
+        else if(eq(s,"-fno-sanitize-address-use-after-scope"))o->sanitize_scope=false;
+        else if(eq(s,"-fno-sanitize-recover"))o->sanitize_recover=0;
+        else if(eq(s,"-fsanitize-recover"))o->sanitize_recover=AIR_SAN_ADDRESS|AIR_SAN_UNDEFINED;
+        else if(prefix(s,"-fsanitize-recover=")||prefix(s,"-fno-sanitize-recover=")){
+            bool on=prefix(s,"-fsanitize-recover=");const char *q=strchr(s,'=')+1;
+            if(!*q)error("empty sanitizer recovery list",NULL);
+            while(*q){const char *e=strchr(q,',');size_t n=e?(size_t)(e-q):strlen(q);unsigned bit=0;
+                if(n==3&&!memcmp(q,"all",3))bit=AIR_SAN_ADDRESS|AIR_SAN_UNDEFINED;
+                else if(n==7&&!memcmp(q,"address",7))bit=AIR_SAN_ADDRESS;
+                else if(n==9&&!memcmp(q,"undefined",9))bit=AIR_SAN_UNDEFINED;
+                else error("unsupported sanitizer recovery",q);
+                if(on)o->sanitize_recover|=bit;else o->sanitize_recover&=~bit;
+                if(!e)break;q=e+1;if(!*q)error("trailing comma in sanitizer recovery list",NULL);
+            }
+        }
+        else if (prefix(s,"-fsanitize=") || prefix(s,"-fno-sanitize=")) {
+            bool on=prefix(s,"-fsanitize=");const char *q=s+(on?11:14);
+            if(!*q)error("empty sanitizer list",NULL);
+            while(*q){const char *e=strchr(q,',');size_t n=e?(size_t)(e-q):strlen(q);unsigned bit=0;
+                if(n==7&&!memcmp(q,"address",7))bit=AIR_SAN_ADDRESS;
+                else if(n==9&&!memcmp(q,"undefined",9))bit=AIR_SAN_UNDEFINED;
+                else if(!on&&n==3&&!memcmp(q,"all",3))bit=AIR_SAN_ADDRESS|AIR_SAN_UNDEFINED;
+                else error("unsupported sanitizer",q);
+                if(on)o->sanitize|=bit;else o->sanitize&=~bit;
+                if(!e)break;q=e+1;if(!*q)error("trailing comma in sanitizer list",NULL);
+            }
+        }
         else if (prefix(s,"--air-llvm-clang=")) o->llvm_clang=s+17;
         else if (prefix(s,"--air-as=")) { o->assembler=s+9; o->explicit_as=true; }
         else if (prefix(s,"--air-linker=")) { o->linker=s+13; o->explicit_linker=true; }
@@ -897,6 +927,10 @@ static Args frontend_args(const Options *o, const Args *deps, const char *mode,
     if (o->gnuc_version) push(&cmd,o->gnuc_version);
     if (o->x64_abi) push(&cmd,o->x64_abi);
     extend(&cmd,&o->frontend);
+    if(o->sanitize&AIR_SAN_ADDRESS){push(&cmd,"--air-sanitize-address");if(o->sanitize_scope)push(&cmd,"--air-sanitize-scope");}
+    if(o->sanitize&AIR_SAN_UNDEFINED)push(&cmd,"--air-sanitize-undefined");
+    if((o->sanitize&o->sanitize_recover)&AIR_SAN_ADDRESS)push(&cmd,"--air-sanitize-recover-address");
+    if((o->sanitize&o->sanitize_recover)&AIR_SAN_UNDEFINED)push(&cmd,"--air-sanitize-recover-undefined");
     extend(&cmd,deps);
     /* Native definitions in a plain executable link cannot be preempted.
        Unknown linker controls (including -shared, -r, scripts and --wrap)
@@ -1261,6 +1295,13 @@ static void compile(const Options *o) {
         o->target!=TARGET_E2K)
         error("C23 code generation is not implemented for this target "
               "(supported: x86_64, aarch64, riscv64, s390x, e2k, wasm64)",o->target_triple);
+    if(o->sanitize&&(o->target!=TARGET_X86_64||o->freestanding||o->holyc||o->jit||o->emit_llvm||o->lto||o->mode16||o->memory_profile))
+        error("native sanitizers currently require hosted x86-64 C AOT",NULL);
+    if(o->sanitize&&linking)for(size_t j=0;j<o->count;++j)if(o->inputs[j].kind==LINK_OPTION){
+        const char *p=o->inputs[j].path;
+        if(no_default_runtime(p)||eq(p,"-nostartfiles")||((o->sanitize&AIR_SAN_ADDRESS)&&eq(p,"-static")))
+            error("native sanitizer requires the hosted runtime and supported link mode",p);
+    }
     validate_cross_contract(o,linking);
     /* Inline assembly is GNU-syntax text; only the x86-64 IAS understands it.
        RISC C code still goes through the integrated assembler directly. */
@@ -1272,6 +1313,7 @@ static void compile(const Options *o) {
     if(o->emit_llvm){emit_llvm_units(o);return;}
     Args link={0};
     push(&link,o->linker);
+    if(o->sanitize&AIR_SAN_ADDRESS)push(&link,"-fsanitize=address");
     if (o->target != TARGET_X86_64 && o->sysroot) push(&link,cat("--sysroot=",o->sysroot));
     bool use_runtime = o->target == TARGET_X86_64;
     for (size_t i=0;i<o->count;++i) {
@@ -1464,6 +1506,10 @@ static void compile(const Options *o) {
             push(&link,o->memory_archive);
             push(&link,"-Wl,--pop-state");
         }
+        if(o->sanitize){
+            if(!o->sanitize_archive)error("cannot locate libaircc-sanitize.a",NULL);
+            push(&link,o->sanitize_archive);
+        }
         if(o->pgo_gen){
             if(!o->pgo_archive)error("cannot locate libaircc-pgo.a next to aircc or in its libexec directory",NULL);
             push(&link,"-Wl,-u,__air_pgo_rt_anchor");
@@ -1518,6 +1564,8 @@ static void help(void) {
 #endif
          "  -fsyntax-only       check syntax and types\n"
          "  --emit-cir          dump typed C IR\n"
+         "  -fsanitize=address,undefined  native hosted x86-64 sanitizer instrumentation\n"
+         "  -fno-sanitize-recover=LIST     abort on the selected sanitizer report\n"
          "  --airbc-entry=NAME  select C symbol as entry 0 of an AIRBC bundle\n"
          "  -emit-llvm -S       write LLVM IR via the common CIR->AIR scalar backend\n"
          "  -emit-llvm -c       write LLVM bitcode via Clang (LTO mode optional)\n"
@@ -1639,6 +1687,9 @@ static void default_tools(Options *o) {
     const char *mem_archive=joinpath(dir,"libaircc-memory.a");
     if(access(mem_archive,R_OK))mem_archive=joinpath(installed,"libaircc-memory.a");
     if(!access(mem_archive,R_OK))o->memory_archive=mem_archive;
+    const char *san_archive=joinpath(dir,"libaircc-sanitize.a");
+    if(access(san_archive,R_OK))san_archive=joinpath(installed,"libaircc-sanitize.a");
+    if(!access(san_archive,R_OK))o->sanitize_archive=san_archive;
     const char *pgo_archive=joinpath(dir,"libaircc-pgo.a");
     if(access(pgo_archive,R_OK))pgo_archive=joinpath(installed,"libaircc-pgo.a");
     if(!access(pgo_archive,R_OK))o->pgo_archive=pgo_archive;
@@ -1713,13 +1764,13 @@ int main(int argc, char **argv) {
        files. A GNU compatibility profile must not advertise GCC plugins. */
     if (plugin_query(&a)) { puts("plugin"); return 0; }
 #ifdef AIR_C23_WASI_HOST
-    Options o={.integrated_as=true,.unroll_loops=-1,.slp=-1};
+    Options o={.integrated_as=true,.unroll_loops=-1,.slp=-1,.sanitize_recover=AIR_SAN_UNDEFINED,.sanitize_scope=true};
     default_tools(&o);
     if (single && (eq(single,"-print-libgcc-file-name") || eq(single,"-print-search-dirs") ||
                    prefix(single,"-print-file-name=") || prefix(single,"-print-prog-name=")))
         error("host linker queries are not supported in WASI aircc",single);
 #else
-    Options o={.integrated_as=AIR_C23_DEFAULT_INTEGRATED_AS!=0,.unroll_loops=-1,.slp=-1};
+    Options o={.integrated_as=AIR_C23_DEFAULT_INTEGRATED_AS!=0,.unroll_loops=-1,.slp=-1,.sanitize_recover=AIR_SAN_UNDEFINED,.sanitize_scope=true};
     default_tools(&o);
     if (single && (eq(single,"-print-libgcc-file-name") || eq(single,"-print-search-dirs") ||
                    prefix(single,"-print-file-name=") || prefix(single,"-print-prog-name="))) {

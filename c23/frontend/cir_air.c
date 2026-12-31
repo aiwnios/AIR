@@ -1473,6 +1473,11 @@ static unsigned lower(Fn *s,const CirInst *i) {
       unsigned selected=put(s,AIR_SELECT,AIR_U64,cond,a,0,0);
       s->f.v[selected].c=floor;a=selected;
     }
+    if(i->subop){
+      unsigned low=put(s,AIR_STACK_SAVE,AIR_U64,0,0,0,0);
+      unsigned args[]={low,a};CirType ts[]={ptr_type(),ptr_type()};
+      (void)call_result(s,0,"__asan_allocas_unpoison",0,args,ts,2,(CirType){.kind=CIR_VOID},false,0);
+    }
     put(s,AIR_STACK_RESTORE,AIR_U64,a,0,0,0);return 0;
   case CIR_ALLOCA:{
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"alloca is not supported for this target");

@@ -132,6 +132,8 @@ void cir_emit_data_stream(FILE *out, const CirModule *m, CirCodeModel model, boo
     }
     bytes(out,nobits?NULL:d->bytes,cursor,d->size,stream);
     fputs("\t.size ",out); symbol(out,d->name); fprintf(out,", %zu\n",d->size);
+    if(j<m->asan_global_count&&m->asan_global_tail[j])
+      fprintf(out,"\t.zero %zu\n",m->asan_global_tail[j]);
   }
 }
 

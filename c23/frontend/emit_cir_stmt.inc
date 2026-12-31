@@ -698,7 +698,7 @@ static void cstmt(CL *c,const Stmt *s){
         if(sid)c->cur_scope=sid;
       }
       cstmt(c,s->body);
-      if(s->lexical_scope)cclose(c,outer,s->loc);
+      if(s->lexical_scope){cclose(c,outer,s->loc);csan_scope_leave(c,prev_scope,s->loc);}
       c->cur_scope=prev_scope;
       break;
     }
@@ -809,6 +809,8 @@ static void cstmt(CL *c,const Stmt *s){
         if(sid)c->cur_scope=sid;
       }
       CB oldb=c->brk,oldc=c->cont,body=cblock(c),test=cblock(c),end=cblock(c);
+      uint32_t oldbs=c->san_break_scope,oldcs=c->san_continue_scope;
+      c->san_break_scope=c->san_continue_scope=c->cur_scope;
       CRegion *outer=c->active,*oldbr=c->breakregion,*oldcr=c->contregion;
       CB step=s->kind==S_FOR?cblock(c):test;c->brk=end;c->cont=step;
       cstmt(c,fe_stmt_initial(s));
@@ -832,8 +834,11 @@ static void cstmt(CL *c,const Stmt *s){
       cstmt(c,s->body);c->named=named.outer;
       cjump(c,step,s->loc);
       if(s->kind==S_FOR){cplace(c,step,s->loc);if(s->step)cexpr(c,s->step);cjump(c,test,s->loc);}
-      c->cur_scope=prev_loop_scope;
+      if(!c->san_scope)c->cur_scope=prev_loop_scope;
       cplace(c,end,s->loc);cclose(c,outer,s->loc);
+      csan_scope_leave(c,prev_loop_scope,s->loc);
+      c->cur_scope=prev_loop_scope;
+      c->san_break_scope=oldbs;c->san_continue_scope=oldcs;
       c->brk=oldb;c->cont=oldc;c->breakregion=oldbr;c->contregion=oldcr;break;
     }
     case S_BREAK:case S_CONTINUE:{
@@ -847,6 +852,7 @@ static void cstmt(CL *c,const Stmt *s){
       }
       if(dest==CNO)fe_error(s->loc,"jump outside enclosing construct");
       cunwind(c,scope,s->loc);
+      csan_scope_leave(c,br?c->san_break_scope:c->san_continue_scope,s->loc);
       cjump(c,dest,s->loc);break;
     }
     case S_LABEL:{

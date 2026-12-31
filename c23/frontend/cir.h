@@ -134,6 +134,7 @@ enum {
   CIR_LOCAL_PLAIN_RECORD = 1u << 4, /* No volatile, atomic or segmented subobjects. */
   CIR_LOCAL_SROA_COPY_OUT = 1u << 5, /* Scoped SSA may consider a non-entry scalar version. */
   CIR_LOCAL_PLAIN_WORD_RECORD = 1u << 6, /* Candidate for exact initialized word copies. */
+  CIR_LOCAL_SAN_SCOPE = 1u << 7, /* Source declaration, not a compiler-created temporary. */
 };
 
 /* Metadata flags carried on CIR_SYMBOL.subop / CIR_TLS_ADDR.subop (zero struct growth). */
@@ -301,6 +302,8 @@ typedef struct {
   size_t len, cap;
   CirData *data;
   size_t ndata, datacap;
+  size_t *asan_global_tail; /* native ELF only: physical padding, never symbol extent */
+  size_t asan_global_count;
   CirLink *links;
   size_t nlinks, linkcap;
   CirVisibility *visibility;
@@ -315,6 +318,10 @@ typedef struct {
   CirLLVMInlineAttr *llvm_inline_attrs; /* sorted attributed source symbols only */
   size_t llvm_ninline_attrs;
   bool prune_orphan_statics;
+  unsigned sanitizer,sanitizer_recover; /* source checks retain typed operands */
+  bool sanitizer_wrapv,sanitizer_strict_flex,sanitizer_scope;
+  size_t sanitizer_next_string;
+  const char *sanitizer_last_path,*sanitizer_last_symbol;
   bool fp_contract, fp_contract_risc; /* native source AOT only */
   bool fp_contract_private_array; /* bounded native x64 scalar contraction */
   bool fp_contract_vector; /* source permits nontrapping contraction of indexed expressions */
@@ -463,6 +470,10 @@ uint32_t cir_push_scope(CirFn *f, uint32_t parent);
 uint32_t cir_scope_lca(const CirFn *f, uint32_t a, uint32_t b);
 void cir_set_local_scope(CirFn *f, CirId id, uint32_t scope);
 void cir_add_data(CirModule *m, CirData data);
+void cir_instrument_sanitizers(CirModule *m,unsigned enabled,bool wrapv,const char *input);
+void cir_ubsan_check(CirModule *m,CirFn *f,CirId b,unsigned op,unsigned width,unsigned flags,CirId a,CirId z,SrcLoc l);
+void cir_asan_scope_marker(CirFn *f,CirId b,CirId object,uint64_t size,bool end,SrcLoc l);
+void cir_ubsan_float_check(CirModule *m,CirFn *f,CirId b,CirId a,unsigned source_bits,unsigned dest_bits,bool uns,SrcLoc l);
 void cir_add_link(CirModule *m, CirLink link);
 void cir_add_visibility(CirModule *m, CirVisibility visibility, SrcLoc loc);
 const CirVisibility *cir_symbol_visibility(const CirModule *m, const char *name);

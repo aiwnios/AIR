@@ -1186,6 +1186,20 @@ cc_static_library(
 )
 
 cc_library(
+    name = "aircc_sanitize_objects",
+    srcs = ["c23/sanitize_runtime.c", "c23/asan_runtime.c", "c23/sanitize_contract.h"],
+    copts = ["-fPIC"],
+    linkstatic = True,
+    target_compatible_with = AIRCC_NATIVE,
+    visibility = ["//visibility:private"],
+)
+cc_static_library(
+    name = "aircc-sanitize",
+    target_compatible_with = AIRCC_NATIVE,
+    deps = [":aircc_sanitize_objects"],
+)
+
+cc_library(
     name = "airc23_fe_embedded",
     srcs = glob(["c23/frontend/*.c"], exclude = [
         "c23/frontend/cir_full_artifact.c",
@@ -1204,7 +1218,7 @@ cc_binary(
         "c23/e2k_pack.c",
         "c23/native_driver.c",
     ] + AIRCC_ASM,
-    data = [":airc23-fe", ":aircc_headers", ":aircc-posit", ":aircc-memory"],
+    data = [":airc23-fe", ":aircc_headers", ":aircc-posit", ":aircc-memory", ":aircc-sanitize"],
     local_defines = ["AIRCC_INPROC_FE=1"],
     linkopts = ["-lm", "-pthread"],
     target_compatible_with = AIRCC_NATIVE,

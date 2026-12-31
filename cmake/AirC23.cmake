@@ -35,7 +35,7 @@ set(AIRC23_FE_CORE
   "${AIRC23_SRC}/common.c"
   "${AIRC23_SRC}/attributes.c" "${AIRC23_SRC}/lex.c" "${AIRC23_SRC}/pp.c" "${AIRC23_SRC}/types.c"
   "${AIRC23_SRC}/expr.c" "${AIRC23_SRC}/parser.c"
-  "${AIRC23_SRC}/cir.c" "${AIRC23_SRC}/cir_data.c"
+  "${AIRC23_SRC}/cir.c" "${AIRC23_SRC}/cir_data.c" "${AIRC23_SRC}/cir_sanitize.c"
   "${AIRC23_SRC}/reflect.c"
   "${AIRC23_SRC}/static_image.c" "${AIRC23_SRC}/emit_cir.c"
   "${AIRC23_SRC}/cir_x87.c" "${AIRC23_SRC}/cir_air.c" "${AIRC23_SRC}/wasm_module.c" "${AIRC23_SRC}/asm_air.c" "${AIRC23_SRC}/asm_registers.c"
@@ -170,6 +170,12 @@ target_compile_definitions(aircc_posit PRIVATE
 # archive members permit independently supplied memcpy/memmove/etc.
 # The implementation is SSE2 x86-64 code, so it is built only on x86-64 hosts;
 # the compiler itself uses the host libc elsewhere.
+add_library(aircc_sanitize STATIC c23/sanitize_runtime.c c23/asan_runtime.c)
+set_target_properties(aircc_sanitize PROPERTIES OUTPUT_NAME "aircc-sanitize" POSITION_INDEPENDENT_CODE ON)
+if(AIR_SANITIZE)
+  target_compile_options(aircc_sanitize PRIVATE -fno-sanitize=all)
+endif()
+add_dependencies(aircc aircc_sanitize)
 add_library(aircc_pgo STATIC c23/pgo_runtime.c src/pgo.c)
 set_target_properties(aircc_pgo PROPERTIES OUTPUT_NAME "aircc-pgo" POSITION_INDEPENDENT_CODE ON)
 target_include_directories(aircc_pgo PRIVATE include)
@@ -190,6 +196,14 @@ else()
   add_dependencies(aircc airc23-fe aircc_headers aircc_posit aircc_pgo)
 endif()
 if(AIR_BUILD_TESTS)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    find_program(AIR_SANITIZER_GCC gcc)
+    if(AIR_SANITIZER_GCC)
+      add_test(NAME air_c23_native_sanitizers COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_sanitizers.py" "$<TARGET_FILE:aircc>" "${AIR_SANITIZER_GCC}")
+      set_tests_properties(air_c23_native_sanitizers PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 150)
+    endif()
+  endif()
   add_test(NAME airfmt_roundtrip COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/airfmt.py"
     "$<TARGET_FILE:airfmt>" "$<TARGET_FILE:airc23-fe>" "${CMAKE_C_COMPILER}")
@@ -419,6 +433,7 @@ if(AIR_BUILD_TESTS)
 endif()
 install(TARGETS aircc airfmt RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(TARGETS airc23-fe RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23")
+install(TARGETS aircc_sanitize ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23")
 install(TARGETS aircc_posit ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23")
 if(TARGET aircc_memory)
   install(TARGETS aircc_memory ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23" COMPONENT aircc-freestanding-memory)

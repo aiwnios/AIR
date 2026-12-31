@@ -11,6 +11,7 @@
 #include "air/air_aa.h"
 #include "air/small_fill.h"
 #include "../posit_runtime.h"
+#include "../sanitize_contract.h"
 #include "air/posit_math.h"
 #include "air/sort.h"
 #include <limits.h>
@@ -57,7 +58,8 @@ typedef struct CInlineActive {
 } CInlineActive;
 typedef struct {
   CirModule *m;CirFn *f;const Var *fn;CB block,brk,cont;bool ended;
-  uint32_t cur_scope;
+  uint32_t cur_scope,san_break_scope,san_continue_scope;
+  bool san_scope;
   CRegion *regions,*active,*breakregion,*contregion;CDim *dims;CTypeEval *typeofs;
   CNamedControl *named;
   const CInlineReturn *inline_return;
@@ -997,6 +999,18 @@ static void cauto_clear(CL *c,CV p,CV bytes,bool vol,SrcLoc at){
   cmemloop(c,p,cint(c,c->u8,0,at),bytes,true,false,vol,at,done);
   cplace(c,done,at);
 }
+/* Only source scopes without arbitrary labels/entries participate. Mark
+   after cleanup effects, and reopen on each ordinary declaration execution. */
+static void csan_scope_leave(CL *c,uint32_t target,SrcLoc l){
+  if(!c->san_scope||c->ended)return;
+  for(uint32_t scope=c->cur_scope;scope&&scope!=target;scope=c->f->scope_parent[scope]){
+    size_t n=c->f->blocks[0].len;
+    for(size_t k=0;k<n;++k){const CirInst i=c->f->blocks[0].inst[k];
+      if(i.op==CIR_LOCAL&&(i.subop&CIR_LOCAL_SAN_SCOPE)&&i.id<c->f->local_scope_cap&&c->f->local_scope[i.id]==scope)
+        cir_asan_scope_marker(c->f,c->block,i.id,i.imm,true,l);
+    }
+  }
+}
 static void cdecl(CL *c,const Stmt *s){
   Var *v=s->var;if(!v||v->native_immediate_alias)return;
   /* Explicit declarator bounds precede the initializer. Inferred pointers
@@ -1019,7 +1033,13 @@ static void cdecl(CL *c,const Stmt *s){
   }else{
     if(c->cur_scope&&!c->fn->has_nested&&!(v->rare&&v->rare->capture_slot)){
       CV ptr=chome(c,v);
-      if(ptr)cir_set_local_scope(c->f,ptr,c->cur_scope);
+      if(ptr){cir_set_local_scope(c->f,ptr,c->cur_scope);
+        if(c->san_scope&&v->type->size){
+          for(size_t k=0;k<c->f->blocks[0].len;++k){CirInst *i=&c->f->blocks[0].inst[k];
+            if(i->op==CIR_LOCAL&&i->id==ptr){i->subop|=CIR_LOCAL_SAN_SCOPE;cir_asan_scope_marker(c->f,c->block,ptr,v->type->size,false,v->loc);break;}
+          }
+        }
+      }
     }
     if(v->initializer){
       cinit(c,v->type,chome(c,v),v->initializer);
@@ -1713,6 +1733,7 @@ void fe_lower_cir(CirModule *m,Var *globals,FeVisibility default_visibility){
     unsigned vla=fe_var_link_alignment(v);
     c.f->alignment=vla>ft->align?vla:ft->align;
     c.block=cblock(&c);
+    c.san_scope=(m->sanitizer&AIR_SAN_ADDRESS)&&m->sanitizer_scope&&!v->has_nested&&!cstmt_has_label(v->body);
     c.fn_escape_barrier=cclassify_direct_scalars(m,v,ft,direct_scalar_opt!=0,census_ptr);
     c.f->has_escape_facts=!c.fn_escape_barrier;
     j=0;
