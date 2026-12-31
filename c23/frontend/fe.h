@@ -446,6 +446,7 @@ typedef struct {
   Type *identity;
   const char *name;
   FeAttrs *attrs;
+  unsigned preferred_align; /* GNU wide-vector-containing record placement */
 } FeTypeTag;
 /* Variably-modified bounds and typeof(vm) operands are rare; keep them off the
    common Type slab and share the slot with record FieldIndex. */
@@ -493,8 +494,20 @@ struct Type {
   union {
     FeTypeVm *vm; /* TY_ARRAY, TY_PTR, TY_FN: rare VLA bound / typeof(vm) operand */
     FieldIndex *field_index; /* TY_STRUCT, TY_UNION: direct lookup for wide records without promoted names */
+    unsigned vector_preferred_align; /* TY_VECTOR: GNU preferred placement, distinct from ABI minimum */
   };
 };
+/* GCC's wide vector storage has natural placement even when the target ISA
+ * caps the type's minimum alignment. Other types preserve their old layout. */
+unsigned fe_aggregate_preferred_alignment(const Type *t);
+static inline unsigned fe_vector_preferred_alignment(const Type *t){
+  if(t->kind==TY_VECTOR)
+    return t->vector_preferred_align>t->align?t->vector_preferred_align:t->align;
+  if(t->kind==TY_ARRAY ||
+     ((t->kind==TY_STRUCT||t->kind==TY_UNION)&&t->tag&&t->tag->preferred_align>t->align))
+    return fe_aggregate_preferred_alignment(t);
+  return t->align;
+}
 static inline bool fe_type_is_tag(const Type *t) {
   return t && (t->kind == TY_STRUCT || t->kind == TY_UNION
                || t->kind == TY_ENUM);
@@ -716,7 +729,7 @@ typedef enum {
   X_POSIT_NEG, X_POSIT_CMP, X_POSIT_MATH, X_POSIT_STRING, X_FABS, X_ISINF,
   X_ABS, X_FPCLASSIFY, X_SOURCE_UNREACHABLE,
   X_VECTOR_LANE, X_VECTOR_SPLAT, X_VECTOR_LOAD, X_VECTOR_STORE, X_VECTOR_BLENDV, X_X64_WMM,
-  X_BRANCHLESS_CHOICE
+  X_BRANCHLESS_CHOICE, X_FP_QUIET_CMP
 } ExprKind;
 enum { FE_ATOMIC_GNU_FETCH = 1, FE_ATOMIC_FETCH_NEW = 2 };
 typedef struct FeNoDiscard FeNoDiscard;

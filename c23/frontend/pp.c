@@ -1338,7 +1338,7 @@ static unsigned feature(PP *p, Tok op, Seq a) {
         }
         return !strcmp(s, "inff") || !strcmp(s, "isnan") ||
                !strcmp(s, "isfinite") || !strcmp(s, "isinf") ||
-               !strcmp(s, "isinf_sign");
+               !strcmp(s, "isinf_sign") || fe_quiet_cmp_suffix(s);
       case 'l':
         if (!strcmp(s, "labs") || !strcmp(s, "llabs") || !strcmp(s, "longjmp"))
           return 1;
@@ -1358,7 +1358,7 @@ static unsigned feature(PP *p, Tok op, Seq a) {
       case 'r':
         return !strcmp(s, "rawmemchr") || !strcmp(s, "return_address");
       case 's':
-        if (!strcmp(s, "setjmp") || !strcmp(s, "signbit"))
+        if (!strcmp(s, "setjmp") || fe_signbit_suffix(s,NULL))
           return 1;
         return fe_memory_builtin_suffix(s) || fe_string_builtin_suffix(s) ||
                fe_overflow_builtin_suffix(s) ||

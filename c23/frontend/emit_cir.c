@@ -3,6 +3,7 @@
  * generate AIR instructions, machine instructions or LLVM syntax. */
 #include "static_image.h"
 #include "float_shape.h"
+#include "math_builtin.h"
 #include "asm_registers.h"
 #include "x64_builtin.h"
 #include "memory_builtin.h"
@@ -257,7 +258,16 @@ static CV ccast(CL *c,Type *s,CV v,Type *t,SrcLoc at){
   CirType a=cir_type(s),b=cir_type(t);if(a.kind==b.kind&&a.bits==b.bits&&a.flags==b.flags)return v;
   return cv(c,CIR_CAST,t,v,0,at);
 }
-static CV cload(CL *c,Type *t,CV ptr,SrcLoc at){return cv(c,CIR_LOAD,t,ptr,0,at);}
+static unsigned fn_vector_features(unsigned base,const FeAttrs *a);
+static void check_vector_width(const Type *t,unsigned features,SrcLoc at);
+static void check_vector_value(CL *c,const Type *t,SrcLoc at){
+  if(t->kind==TY_VECTOR&&t->size>16)
+    check_vector_width(t,fn_vector_features(c->m->x64_vector_base,fe_var_attrs(c->fn)),at);
+}
+static CV cload(CL *c,Type *t,CV ptr,SrcLoc at){
+  check_vector_value(c,t,at);
+  return cv(c,CIR_LOAD,t,ptr,0,at);
+}
 /* The shared marker describes a scalar access with a fixed width. Do not
    pass an entire volatile struct/union to ordinary CIR_COPY (which may
    choose SIMD or a libc memmove). Complex and vector semantics have their
@@ -266,6 +276,7 @@ static bool cvolatile_record(const Type *t){
   return t->is_volatile&&(t->kind==TY_STRUCT||t->kind==TY_UNION);
 }
 static void cstore(CL *c,Type *t,CV p,CV v,SrcLoc at){
+  check_vector_value(c,t,at);
   if(cvolatile_record(t))fe_error(at,"whole volatile struct/union stores are not implemented");
   cv(c,crecord(t)||t->kind==TY_ARRAY?CIR_COPY:CIR_STORE,t,p,v,at);
 }
@@ -284,7 +295,7 @@ static bool cplain_snapshot_type(const Type *t,unsigned *budget){
 }
 static CV ctmp(CL *c,Type *t,SrcLoc l){
   if(t->incomplete)fe_error(l,"incomplete type in fixed C IR local");
-  size_t align=t->align;
+  size_t align=fe_vector_preferred_alignment(t);
   /* Apply the SysV array-variable minimum before the LLVM path erases
      automatic storage to bytes. Other emitters retain their old layout. */
   if(c->m->llvm_source_name&&t->kind==TY_ARRAY&&t->size>=16&&align<16)align=16;
@@ -596,6 +607,11 @@ static unsigned fn_vector_features(unsigned base,const FeAttrs *a){
   return a?(base&~a->vector_off)|a->vector_on:base;
 }
 static void check_vector_width(const Type *t,unsigned features,SrcLoc at){
+  if(t->kind==TY_ARRAY){check_vector_width(t->base,features,at);return;}
+  if(t->kind==TY_STRUCT||t->kind==TY_UNION){
+    for(const Field *f=t->fields;f;f=f->next)check_vector_width(f->type,features,at);
+    return;
+  }
   if(t->kind!=TY_VECTOR)return;
   if((t->size==64&&!(features&(1u<<FE_XF_AVX512F)))||
      (t->size==32&&!(features&(1u<<FE_XF_AVX))))

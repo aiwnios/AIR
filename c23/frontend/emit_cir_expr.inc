@@ -796,7 +796,33 @@ static bool csmall_record_cond(const CL *c,Type *t,const Expr *e){
   }
   return nf!=0;
 }
+/* Representation-only NaN test for a value already evaluated. Avoid
+   touching floating flags when the target's quiet ordered predicates
+   promise not to signal even on sNaN (GCC RV64). */
+static CV cquiet_nan_bits(CL *c,Type *type,CV value,SrcLoc at){
+  Type scalar=*type;scalar.is_volatile=scalar.is_atomic=false;
+  FeFloatShape shape=fe_float_shape(&scalar);
+  CV p=ctmp(c,&scalar,at);cstore(c,&scalar,p,value,at);
+  Type *word=shape.word_bits==16?fe_integer(16,true,2):
+             shape.word_bits==32?fe_integer(32,true,3):c->u64;
+  CV addr=shape.offset?cptroff(c,p,cint(c,c->i64,shape.offset,at),at):p;
+  CV raw=cload(c,word,addr,at),emask=cint(c,word,shape.exponent,at);
+  CV exponent=cbinary(c,X_AND,word,raw,emask,at);
+  CV frac=cint(c,c->sint,0,at);
+  if(shape.fraction){
+    CV bits=cbinary(c,X_AND,word,raw,cint(c,word,shape.fraction,at),at);
+    frac=cbinary(c,X_NE,word,bits,cint(c,word,0,at),at);
+  }
+  if(shape.low_fraction){
+    CV bits=cload(c,c->u64,p,at);
+    if(shape.low_fraction!=UINT64_MAX)
+      bits=cbinary(c,X_AND,c->u64,bits,cint(c,c->u64,shape.low_fraction,at),at);
+    frac=cbinary(c,X_OR,c->sint,frac,cbinary(c,X_NE,c->u64,bits,cint(c,c->u64,0,at),at),at);
+  }
+  return cbinary(c,X_AND,c->sint,cequal(c,word,exponent,emask,at),frac,at);
+}
 static CV cexpr(CL *c,const Expr *e){
+  check_vector_value(c,e->type,e->loc);
   if(e->type->kind==TY_VECTOR&&e->type->is_volatile)
     fe_error(e->loc,"native volatile V4SF accesses are not implemented");
   Type *t=e->type;SrcLoc l=e->loc;CV a,b,p;switch(e->kind){
@@ -896,15 +922,49 @@ static CV cexpr(CL *c,const Expr *e){
        the value's representation; a volatile source is read only once. */
     Type scalar=*e->a->type;scalar.is_volatile=scalar.is_atomic=false;
     a=cexpr(c,e->a);p=ctmp(c,&scalar,l);cstore(c,&scalar,p,a,l);
-    unsigned shift=scalar.bits-1;
-    Type *word=scalar.bits==32?fe_integer(32,true,3):c->u64;
-    if(scalar.bits==80){
-      word=fe_integer(16,true,2);
-      p=cptroff(c,p,cint(c,c->i64,8,l),l);
-      shift=15;
-    }
+    const FeFloatShape shape=fe_float_shape(&scalar);
+    unsigned shift=shape.word_bits-1;
+    Type *word=shape.word_bits==16?fe_integer(16,true,2):
+               shape.word_bits==32?fe_integer(32,true,3):c->u64;
+    if(shape.offset)p=cptroff(c,p,cint(c,c->i64,shape.offset,l),l);
     CV raw_w=cload(c,word,p,l),sh_w=cint(c,word,shift,l);
     return ccast(c,word,cbinary(c,X_SHR,word,raw_w,sh_w,l),t,l);
+  }
+  case X_FP_QUIET_CMP:{
+    Type *operand=e->a->type;
+    a=cexpr(c,e->a);b=cexpr(c,e->b);
+    /* Both operands evaluated once. Native scalar comparisons use
+       unordered-aware floating comparisons; the ordered relations
+       all return false on NaN. */
+    unsigned r=e->integer&~(FE_FCMP_GUARD|FE_FCMP_NAN_BITS);
+    bool guarded=(e->integer&FE_FCMP_GUARD)&&r!=FE_FCMP_UNORDERED;
+    CV unordered=0,dst=0;CB end=0;
+    if(guarded||r==FE_FCMP_UNORDERED){
+      bool raw=(e->integer&FE_FCMP_NAN_BITS)!=0;
+      CV x=raw?cquiet_nan_bits(c,operand,a,l):cbinary_values(c,X_NE,operand,operand,a,a,t,l);
+      CV y=raw?cquiet_nan_bits(c,operand,b,l):cbinary_values(c,X_NE,operand,operand,b,b,t,l);
+      unordered=cbinary(c,X_OR,t,x,y,l);
+      if(!guarded)return unordered;
+      dst=ctmp(c,t,l);
+      end=cblock(c);CB nan=cblock(c),ordered=cblock(c);
+      cbranch(c,unordered,nan,ordered,l);cplace(c,nan,l);
+      cstore(c,t,dst,cint(c,t,0,l),l);cjump(c,end,l);
+      cplace(c,ordered,l);
+    }
+    CV result;
+    if(r==FE_FCMP_LG){
+      CV x=cbinary_values(c,X_LT,operand,operand,a,b,t,l);
+      CV y=cbinary_values(c,X_GT,operand,operand,a,b,t,l);
+      result=cbinary(c,X_OR,t,x,y,l);
+    }else{
+      ExprKind k=r==FE_FCMP_GT?X_GT:r==FE_FCMP_GE?X_GE:r==FE_FCMP_LT?X_LT:X_LE;
+      result=cbinary_values(c,k,operand,operand,a,b,t,l);
+    }
+    if(guarded){
+      cstore(c,t,dst,result,l);cjump(c,end,l);cplace(c,end,l);
+      return cload(c,t,dst,l);
+    }
+    return result;
   }
   case X_ISFINITE:{
     /* Do not use a floating comparison: classifying an sNaN must not

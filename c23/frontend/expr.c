@@ -1248,6 +1248,8 @@ static Expr *complex_projection(Expr *z,bool imaginary,SrcLoc at){
 }
 static bool constexpr_arithmetic(Expr *e);
 static bool constant_signbit(Expr *e){
+    if(e->type->bits==128){uint64_t lo,hi;p_quad_words(NULL,e,&lo,&hi);return (hi>>63)!=0;}
+    if(e->type->bits==16)return (p_short_word(NULL,e,e->type->float_family==FE_FLOAT_BF16)>>15)!=0;
     uint64_t bits;uint16_t exponent;
     if(p_raw_real(e,&bits,&exponent))
         return e->type->bits==80?(exponent&0x8000)!=0:(bits>>(e->type->bits-1))!=0;
@@ -2060,6 +2062,39 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
     case 'i':
         if(!strncmp(s,"ia32_",5))return ia32_builtin(p,t,s+5);
         if(s[1]=='s'){
+            unsigned relation=fe_quiet_cmp_suffix(s);
+            if(relation){
+                p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,",");
+                Expr *b=p_value(p_assignment(p));p_expect(p,")");
+                if((a->type->kind!=TY_FLOAT&&!fe_is_integer(a->type))||
+                   (b->type->kind!=TY_FLOAT&&!fe_is_integer(b->type))||
+                   (a->type->kind!=TY_FLOAT&&b->type->kind!=TY_FLOAT))
+                    fe_error(t.loc,"ordered floating comparison requires real arithmetic operands with at least one floating operand");
+                Type *common=fe_usual(promote(a)->type,promote(b)->type);
+                a=p_convert(a,common);b=p_convert(b,common);
+                if(common->bits<=80&&constexpr_arithmetic(a)&&constexpr_arithmetic(b)){
+                    long double x=p_const_real(NULL,a),y=p_const_real(NULL,b);
+                    bool unordered=x!=x||y!=y;
+                    bool v=relation==FE_FCMP_UNORDERED?unordered:!unordered&&
+                       (relation==FE_FCMP_GT?x>y:relation==FE_FCMP_GE?x>=y:
+                        relation==FE_FCMP_LT?x<y:relation==FE_FCMP_LE?x<=y:x!=y);
+                    return integer(t.loc,sint(),v);
+                }
+                Expr *e=mk(X_FP_QUIET_CMP,sint(),t.loc,a,b);
+                /* RV64 ordered FLT/FLE signal quiet NaNs. Guard ordered
+                   relations using quiet equality, while still observing an
+                   sNaN in either operand. Other unproven targets and
+                   binary128 helper calls use the conservative form too. */
+                if(common->bits==128||(p->options&&p->options->target!=FE_TARGET_X86_64&&p->options->target!=FE_TARGET_AARCH64))
+                    relation|=FE_FCMP_GUARD;
+                /* GCC RV64 restores fflags after FLT/FLE; these four
+                   ordered predicates do not raise invalid, even for sNaN.
+                   Lessgreater/unordered still use FEQ and observe sNaNs. */
+                if(p->options&&p->options->target==FE_TARGET_RV64&&
+                   (relation&~FE_FCMP_GUARD)<=FE_FCMP_LE)
+                    relation|=FE_FCMP_NAN_BITS;
+                e->integer=relation;return e;
+            }
             if(!strcmp(s+2,"inf")||!strcmp(s+2,"inf_sign")){
                 p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,")");
                 if(a->type->kind!=TY_FLOAT)fe_error(t.loc,"infinity test requires a real floating argument");
@@ -2214,11 +2249,15 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
         if(!strcmp(s,"return_address"))return address_builtin(p,t,true);
         return NULL;
     case 's':{
-        if(!strcmp(s,"signbit")){
+        if(fe_signbit_suffix(s,&width)){
             p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,")");
-            if(a->type->kind!=TY_FLOAT)fe_error(t.loc,"__builtin_signbit requires a real floating argument");
-            if(a->type->bits!=32&&a->type->bits!=64&&a->type->bits!=80)
-                fe_error(t.loc,"unsupported floating format for __builtin_signbit");
+            if(width){
+                Type *f=width==80?fe_long_double(p->options):fe_basic(TY_FLOAT,width);
+                if(width==128)f->float_family=128;
+                a=assign_in(p,a,f);
+            }
+            if(a->type->kind!=TY_FLOAT||!fe_float_shape(a->type).word_bits)
+                fe_error(t.loc,"__builtin_signbit requires a supported real floating argument");
             if(constexpr_arithmetic(a))return integer(t.loc,sint(),constant_signbit(a));
             return mk(X_SIGNBIT,sint(),t.loc,a,NULL);
         }
@@ -2832,7 +2871,7 @@ static Expr *unary_inner(Parser *p){
             bool named_function=gnu_operator&&ty->kind==TY_FN&&operand->kind==X_VAR&&
                                 operand->var->kind==V_FUNCTION;
             if(named_function||ty->kind==TY_ARRAY||(!ty->incomplete&&ty->kind!=TY_VOID&&ty->kind!=TY_FN)){
-                unsigned alignment=ty->align;
+                unsigned alignment=gnu_operator?fe_vector_preferred_alignment(ty):ty->align;
                 if(fe_expr_field(operand)&&fe_field_alignment(fe_expr_field(operand)))alignment=fe_field_alignment(fe_expr_field(operand));
                 else if(operand->kind==X_VAR&&fe_var_link_alignment(operand->var)>alignment)
                     alignment=fe_var_link_alignment(operand->var);
@@ -2865,7 +2904,8 @@ static Expr *unary_inner(Parser *p){
             return integer(t.loc,usize(),1);
         }
         if(ty->incomplete||ty->kind==TY_FN||ty->kind==TY_VOID)fe_error(t.loc,"size or alignment of incomplete/non-object type");
-        if(!size)return integer(t.loc,usize(),ty->align);
+        if(!size)return integer(t.loc,usize(),(fe_eq(t,"__alignof__")||fe_eq(t,"__alignof"))?
+            fe_vector_preferred_alignment(ty):ty->align);
         Expr *e=p_size_expr(ty,t.loc);
         /* Only a VLA sizeof expression computes its operand's location.
            The fixed-size case and a type-name operand do not do so. */

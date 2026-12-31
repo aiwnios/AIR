@@ -165,3 +165,48 @@ done
 grep -q '^#define __GNUC__ 7$' "$tmp/redefined.macros"
 "$cc" -DMARK=7 -UMARK -dM -E -x c /dev/null >"$tmp/removed.macros"
 if grep -q '^#define MARK ' "$tmp/removed.macros"; then exit 1; fi
+
+# GCC 4 exposes quiet comparison and fixed-width signbit spellings in glibc.
+# Check every NaN/zero/infinity pair (including sNaN exception behavior) and
+# exact single evaluation under the explicit compatibility profile.
+srcdir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+for opt in O0 O2 O3; do
+    gcc -"$opt" "$srcdir/gnuc4_math.c" -lm -o "$tmp/gnu4-math-gcc"
+    "$cc" -std=gnu11 -"$opt" -fgnuc-version=4 "$srcdir/gnuc4_math.c" -lm -o "$tmp/gnu4-math-air"
+    "$tmp/gnu4-math-gcc" >"$tmp/gnu4-math-gcc.out"
+    "$tmp/gnu4-math-air" >"$tmp/gnu4-math-air.out"
+    cmp "$tmp/gnu4-math-gcc.out" "$tmp/gnu4-math-air.out"
+done
+
+# Declaring wide storage does not grant AVX permission. GCC has two alignment
+# notions for these types: ABI required and GNU preferred placement.
+gcc "$srcdir/gnuc4_vector_layout.c" -o "$tmp/gnu4-layout-gcc"
+"$cc" -fgnuc-version=4 "$srcdir/gnuc4_vector_layout.c" -o "$tmp/gnu4-layout-air"
+"$tmp/gnu4-layout-gcc" >"$tmp/gnu4-layout-gcc.out"
+"$tmp/gnu4-layout-air" >"$tmp/gnu4-layout-air.out"
+cmp "$tmp/gnu4-layout-gcc.out" "$tmp/gnu4-layout-air.out"
+cat >"$tmp/gnu4-vector-noisa.c" <<'SRC'
+typedef float wide __attribute__((vector_size(32)));
+wide x,y;
+int main(void) { x=x+y; return 0; }
+SRC
+if "$cc" -fgnuc-version=4 "$tmp/gnu4-vector-noisa.c" -o "$tmp/gnu4-vector-noisa" >"$tmp/gnu4-vector-noisa.log" 2>&1; then
+    echo "wide vector declaration incorrectly granted AVX permission" >&2
+    exit 1
+fi
+
+# RV64 FLT/FLE (unlike FEQ) signal quiet NaNs. Exercise actual target
+# exceptions through a GCC-hosted executable when cross tools are available.
+for arch in aarch64 riscv64; do
+    crossgcc="$arch-linux-gnu-gcc"
+    qemu="qemu-$arch"
+    if command -v "$crossgcc" >/dev/null 2>&1 && command -v "$qemu" >/dev/null 2>&1; then
+        "$crossgcc" -O2 -c "$srcdir/gnuc4_cross_pred.c" -o "$tmp/cross-gcc.o"
+        "$cc" --target="$arch-linux-gnu" -ffreestanding -O2 -fgnuc-version=4              -c "$srcdir/gnuc4_cross_pred.c" -o "$tmp/cross-air.o"
+        for arm in gcc air; do
+            "$crossgcc" -static -O2 "$srcdir/gnuc4_cross_harness.c" "$tmp/cross-$arm.o" -lm -o "$tmp/cross-$arm"
+            "$qemu" "$tmp/cross-$arm" >"$tmp/cross-$arm.out"
+        done
+        cmp "$tmp/cross-gcc.out" "$tmp/cross-air.out"
+    fi
+done

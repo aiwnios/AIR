@@ -9,6 +9,31 @@ static inline bool fe_float_width_suffix(const char *s, unsigned *width) {
   return bits != 0;
 }
 
+/* Glibc's GCC 4 math macros use these exact spellings. A zero width
+   marks the type-generic signbit, the others denote fixed signatures. */
+static inline bool fe_signbit_suffix(const char *s,unsigned *width) {
+  unsigned w;
+  if(!strcmp(s,"signbit"))w=0;
+  else if(!strcmp(s,"signbitf"))w=32;
+  else if(!strcmp(s,"signbitl"))w=80;
+  else if(!strcmp(s,"signbitf128"))w=128;
+  else return false;
+  if(width)*width=w;
+  return true;
+}
+enum { FE_FCMP_NONE, FE_FCMP_GT, FE_FCMP_GE, FE_FCMP_LT, FE_FCMP_LE,
+       FE_FCMP_LG, FE_FCMP_UNORDERED };
+enum { FE_FCMP_GUARD = 16, FE_FCMP_NAN_BITS = 32 };
+static inline unsigned fe_quiet_cmp_suffix(const char *s) {
+  if(!strcmp(s,"isgreater"))return FE_FCMP_GT;
+  if(!strcmp(s,"isgreaterequal"))return FE_FCMP_GE;
+  if(!strcmp(s,"isless"))return FE_FCMP_LT;
+  if(!strcmp(s,"islessequal"))return FE_FCMP_LE;
+  if(!strcmp(s,"islessgreater"))return FE_FCMP_LG;
+  if(!strcmp(s,"isunordered"))return FE_FCMP_UNORDERED;
+  return FE_FCMP_NONE;
+}
+
 /* Hosted math entry points with same-precision real arguments/results.
    The target's libm controls rounding, traps and errno as for a normal call. */
 static inline unsigned fe_math_builtin_suffix(const char *s, unsigned *width) {

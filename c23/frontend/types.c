@@ -151,7 +151,7 @@ static bool oneof(Tok t,const char *const *words) {
 typedef struct FunctionEffectAttr FunctionEffectAttr;
 struct FunctionEffectAttr { Tok token; FunctionEffectAttr *next; };
 typedef struct {
-  unsigned alignment,unaltered_alignment,standard_alignment,vector_bytes; bool packed,type_alias;
+  unsigned alignment,unaltered_alignment,standard_alignment,vector_bytes,vector_align; bool packed,type_alias;
   Tok mode,transparent,call_abi,standard_align,gnu_effect_at,vector_at;
   FunctionEffectAttr *standard_effect_at,*leading_effect_at;
   unsigned standard_effects,gnu_effects;
@@ -255,9 +255,16 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
       } else if(vendor && attr_name(w,"vector_size")) {
         p_expect(p,"(");uint64_t size=constant(p);p_expect(p,")");
         if((size!=8&&size!=16&&size!=32&&size!=64)||!p->options||
-           (size==64&&(!(p->options->march_avx512||(!p->function&&(p->pragma_xfeatures&(1u<<FE_XF_AVX512F))))||fe_current_target!=FE_TARGET_X86_64))||(size==32&&(!(p->options->march_avx||(!p->function&&(p->pragma_xfeatures&(1u<<FE_XF_AVX))))||fe_current_target!=FE_TARGET_X86_64))||p->options->no_sse||p->options->no_sse2)
-          fe_error(w.loc,"native vector_size requires 8/16 bytes with SSE or 32 bytes with AVX or 64 bytes with AVX512F on x86-64 SysV");
+           (size>16&&fe_current_target!=FE_TARGET_X86_64)||p->options->no_sse||p->options->no_sse2)
+          fe_error(w.loc,"native vector_size requires 8/16 bytes with SSE or 32/64-byte storage on x86-64 SysV");
+        /* GCC supports declaring storage for wide vectors even at SSE2,
+           e.g. the dynamic linker's audit ABI. Value operations still
+           require the corresponding ISA. Match baseline SysV alignment. */
+        unsigned features=p->function?p->options->x64_subfeatures:p->pragma_xfeatures;
+        unsigned limit=(features&(1u<<FE_XF_AVX512F))?64:
+                       (features&(1u<<FE_XF_AVX))?32:16;
         a->vector_at=w;a->vector_bytes=(unsigned)size;
+        a->vector_align=size<limit?(unsigned)size:limit;
       } else if(!foreign&&(attr_name(w,"reproducible")||attr_name(w,"unsequenced"))) {
         /* Retain the attached type property without making an optimizer
            assumption about bodies or calls. Placement is checked below. */
@@ -356,6 +363,14 @@ static Attrs final_attrs(Type *t) {
   for(SpecAttr *r=decl_attrs[attr_bucket(t)];r;r=r->next)if(r->anchor==t && !r->base)return r->attrs;
   return (Attrs){0};
 }
+unsigned fe_aggregate_preferred_alignment(const Type *t) {
+  unsigned preferred=t->kind==TY_ARRAY?fe_vector_preferred_alignment(t->base):
+                     t->tag?t->tag->preferred_align:t->align;
+  if(preferred<=t->align)return t->align;
+  Attrs a=final_attrs((Type *)t);
+  if(a.type_alias&&(a.alignment||a.packed))return t->align;
+  return preferred;
+}
 static Type *record_attrs(Type *t,Attrs a) {
   if(!a.alignment && !a.packed && !a.standard_align.text && !a.mode.text && !a.transparent.text && !a.call_abi.text && !a.type_alias && !a.vector_at.text &&
      !a.gnu_effects && !a.leading_effect_at)return t;
@@ -407,11 +422,11 @@ static Type *apply_call_abi(Type *t,Tok at) {
   else r->base=apply_call_abi(r->base,at);
   return r;
 }
-static Type *apply_vector(Type *t,Tok at,unsigned bytes) {
+static Type *apply_vector(Type *t,Tok at,unsigned bytes,unsigned align) {
   if(t->kind==TY_VECTOR)return t;
   Type *r=fe_alloc(sizeof(*r));*r=*t;
   if(t->kind==TY_PTR||t->kind==TY_FN||t->kind==TY_ARRAY){
-    r->base=apply_vector(t->base,at,bytes);
+    r->base=apply_vector(t->base,at,bytes,align);
     if(t->kind==TY_ARRAY){
       r->align=r->base->align;
       /* A nested zero-length array has a zero-size element type; the
@@ -432,7 +447,7 @@ static Type *apply_vector(Type *t,Tok at,unsigned bytes) {
   Type *lane=fe_alloc(sizeof(*lane));*lane=*t;
   lane->is_const=lane->is_volatile=lane->is_restrict=false;
   r->kind=TY_VECTOR;r->base=lane;
-  r->align=r->size=bytes;r->bits=8*bytes;r->count=r->bits/t->bits;
+  r->align=align;r->size=bytes;r->bits=8*bytes;r->vector_preferred_align=bytes;r->count=r->bits/t->bits;
   return r;
 }
 static Type *clone_final_type(Type *t);
@@ -459,7 +474,7 @@ static Type *apply_attrs(Type *t,const Attrs *a) {
     if(lane->kind!=TY_FLOAT||lane->bits!=32||lane->float_family||
        (t->kind==TY_VECTOR&&t->size!=16))
       fe_error(a->mode.loc,"mode V4SF requires a float type");
-    t=apply_vector(t,a->mode,16);
+    t=apply_vector(t,a->mode,16,16);
   } else if(a->mode.text) {
     unsigned bits=attr_name(a->mode,"QI")?8:attr_name(a->mode,"HI")?16:attr_name(a->mode,"SI")?32:
         attr_name(a->mode,"DI")||attr_name(a->mode,"word")||attr_name(a->mode,"pointer")?64:attr_name(a->mode,"TI")?128:0;
@@ -478,7 +493,7 @@ static Type *apply_attrs(Type *t,const Attrs *a) {
     r->is_const=t->is_const;r->is_volatile=t->is_volatile;r->is_atomic=t->is_atomic;t=r;
     }
   }
-  if(a->vector_at.text)t=apply_vector(t,a->vector_at,a->vector_bytes);
+  if(a->vector_at.text)t=apply_vector(t,a->vector_at,a->vector_bytes,a->vector_align);
   if(a->alignment || a->packed || a->standard_align.text) {
     unsigned old_align=t->align;
     /* C23 6.7.6 forbids reducing an object or member's alignment below its
@@ -489,6 +504,10 @@ static Type *apply_attrs(Type *t,const Attrs *a) {
                         a->standard_align.text,t->align,a->standard_alignment);
     Type *r=fe_alloc(sizeof *r);*r=*t;r->align=a->alignment?a->alignment:1;
     if(!a->packed && !a->type_alias && r->align<t->align)r->align=t->align;
+    if(r->kind==TY_VECTOR){
+      if(a->type_alias||a->packed)r->vector_preferred_align=r->align;
+      else if(r->align>r->vector_preferred_align)r->vector_preferred_align=r->align;
+    }
     unsigned h=attr_bucket(r);SpecAttr *m=fe_alloc(sizeof *m);*m=(SpecAttr){r,NULL,*a,decl_attrs[h]};
     m->attrs.unaltered_alignment=old_align;decl_attrs[h]=m;
     t=r;
@@ -1974,7 +1993,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
   FieldIndex *index=NULL;
   size_t field_count=0;
   bool promoted=false;
-  size_t endbits=0; unsigned maxalign=1;Field **tail=&t->fields;
+  size_t endbits=0; unsigned maxalign=1,maxplacement=1;Field **tail=&t->fields;
   while(!p_accept(p,"}")) {
     Tok first=p_peek(p);
     if(p->options&&p->options->gnu&&p_accept(p,";"))continue;
@@ -2054,14 +2073,25 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
     }
     if(requested>a)a=requested;
     if(f->pending.pack && f->pending.pack<a)a=f->pending.pack;
-    fe_field_set_alignment(f,a);
+    /* The vector's preferred placement is independent of the aggregate's
+       required alignment; GCC caps the whole record, not these offsets.
+       Explicit packing still caps the member placement. */
+    unsigned placement=a;
+    if(!packed&&!f->pending.pack&&!f->pending.bit){
+      unsigned preferred=fe_vector_preferred_alignment(ft);
+      if(preferred>placement)placement=preferred;
+    }
+    fe_field_set_alignment(f,placement);
     /* GNU pack caps member alignment, but bit-fields become consecutive
        bits even when the cap equals the natural alignment. */
     if(f->pending.pack)packed=true;
     /* On SysV x86, unnamed bit-fields reserve bits and obey the same
        allocation-unit boundaries, but do not raise aggregate alignment.
        This applies to nonzero widths in structs and unions as well. */
-    if((!f->pending.bit||f->name)&&a>maxalign)maxalign=a;
+    if(!f->pending.bit||f->name){
+      if(a>maxalign)maxalign=a;
+      if(placement>maxplacement)maxplacement=placement;
+    }
     size_t startbit=k==TY_UNION?0:endbits,finish;
     if(f->pending.bit) {
       /* A GNU alignment attribute moves the start of this field, not just
@@ -2080,18 +2110,20 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
       /* a is the member alignment and can be as large as UINT_MAX. Compute
          the bit alignment in size_t: a*8 in 32 bits wraps to zero for
          alignments >= 2^29 and roundup() would divide by zero. */
-      startbit=roundup(startbit,(size_t)a*8);f->offset=startbit/8;finish=startbit+(size_t)ft->size*8;
+      startbit=roundup(startbit,(size_t)placement*8);f->offset=startbit/8;finish=startbit+(size_t)ft->size*8;
     }
     if(finish>endbits)endbits=finish;
     if(finish>((uint64_t)UINT_MAX)*8)fe_error(start.loc,"record too large");
   }
   if(att.alignment>maxalign)maxalign=att.alignment;
+  if(maxalign>maxplacement)maxplacement=maxalign;
   /* Keep the layout arithmetic in 64 bits: rounding the last 4 GiB record up
      to its alignment used to wrap the 32-bit size to zero. Type.size is an
      unsigned field, so a larger object cannot be represented at all. */
-  uint64_t object_bytes=roundup((endbits+7)/8,maxalign);
+  uint64_t object_bytes=roundup((endbits+7)/8,maxplacement);
   if(object_bytes>MAX_RECORD_BYTES)fe_error(start.loc,"record too large");
   t->size=(unsigned)object_bytes;t->bits=t->size*8;t->align=maxalign;t->incomplete=false;
+  if(maxplacement>maxalign)fe_type_tag_ensure(t)->preferred_align=maxplacement;
   active_tags=active.outer;
   if(repeated) {
     if(!same_member_type(tag,t,true)){
