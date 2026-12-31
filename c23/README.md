@@ -20,3 +20,5 @@ and Posit runtime archive in the AIRcc libexec directory.
 See the [AIRcc guide](../docs/c23.md) for building and supported C features.
 
 For the optional x86-64 Linux userspace support archive, see [freestanding memory and string builtins](../runtime/mem/freestanding/README.md).
+
+See [explicit precompiled headers](../docs/aircc-precompiled-headers.md) for the opt-in Linux preprocessing-prefix format.

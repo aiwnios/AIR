@@ -341,7 +341,10 @@ void fe_strpush(Strs *v,const char *s) {
   v->data[v->len++]=s;
 }
 
+static unsigned diagnostic_count;
+unsigned fe_diagnostic_count(void) { return diagnostic_count; }
 static void diagnostic(SrcLoc loc,const char *level,const char *fmt,va_list args) {
+  ++diagnostic_count;
   if (loc.path) fprintf(stderr,"%s:%u:%u: ",loc.path,loc.line,loc.column);
   else fputs("airc23-fe: ",stderr);
   fprintf(stderr,"%s: ",level);

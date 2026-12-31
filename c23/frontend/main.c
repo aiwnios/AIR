@@ -158,7 +158,7 @@ int main(int argc,char **argv) {
   FeVisibility default_visibility=FE_VIS_DEFAULT;
   const char *in=NULL,*out="-",*depout=NULL,*target=NULL,*ignored_debug=NULL;
   const char *airbc_entry=NULL;
-  bool emit_llvm_ir=false,emit_air_bc=false;
+  bool emit_llvm_ir=false,emit_air_bc=false,write_pch=false;
   unsigned sanitize=0,sanitize_recover=0;bool sanitize_scope=false;
   bool end=false,preprocess=false,syntax=false,dep=false,dep_only=false,no_system=false,phony=false;
   bool standard_dirs=true,asm_source_lines=false,no_line_markers=false;
@@ -535,6 +535,11 @@ int main(int argc,char **argv) {
     } else if (!strcmp(a,"-MF")) depout=argument(argc,argv,&i);
     else if (!strcmp(a,"-MT")) target=argument(argc,argv,&i);
     else if (!strcmp(a,"-MP")) phony=true;
+    else if (!strcmp(a,"--air-write-pch")) write_pch=true;
+    else if (!strcmp(a,"-include-pch")) {
+      if(o.pch_load)fe_error((SrcLoc){0},"only one -include-pch is supported");
+      o.pch_load=argument(argc,argv,&i);
+    }
     else if (!strcmp(a,"-include")) fe_strpush(&o.forced_includes,argument(argc,argv,&i));
     else if (!strcmp(a,"-isystem")) fe_strpush(&o.system_dirs,argument(argc,argv,&i));
     else if (pref(a,"-iquote")) fe_strpush(&o.quote_dirs,a[7]?a+7:argument(argc,argv,&i));
@@ -1037,7 +1042,14 @@ int main(int argc,char **argv) {
   }
 #endif
   /* Let fe_pp() read and immediately free the raw source buffer after lexing. */
+  if(write_pch || o.pch_load){
+    if(o.forced_includes.len || (write_pch && o.pch_load) || o.assembler_cpp || o.holyc ||
+       (write_pch && (dep || !strcmp(out,"-") || !strcmp(in,"-"))) || o.parse_observe)
+      fe_error((SrcLoc){0},"PCH needs one named C prefix, without other forced includes");
+    if(write_pch)o.pch_save=out;
+  }
   Tokens t=fe_pp(in,NULL,&o);
+  if(write_pch)return fe_semantic_failed()?1:0;
   if (dep) {
     FILE *f=fe_open_output(depout ? depout : dep_only ? out : "-");
     fputs(target ? target : "input.o",f); fputc(':',f);

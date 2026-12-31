@@ -176,6 +176,7 @@ typedef struct X64OptionEntry {
 } X64OptionEntry;
 enum { GUARD_BUCKETS = 512, MACRO_FILTER_WORDS = 1024 };
 typedef struct {
+  struct FePchBuild *pch; /* NULL outside explicit prefix generation */
   TokenPool *pool;
   TokenBlock *free_blocks;
   HiddenBlock *hidden_blocks;
@@ -217,6 +218,11 @@ typedef struct {
   int include_dir;
   const char *base;
 } PP;
+static void pch_macro(PP *,const Tok *,size_t,bool);
+static void pch_pragma_mode(PP *);
+static void pch_target(PP *,Tok,const Tok *,size_t);
+static char *pch_input(PP *,const char *,FileKey,int);
+
 /* Bump allocate the aligned, escaping macro records. All their payload
  * bytes are initialized by their callers; avoid zeroing cold capacity.
  * Keep old blocks stable until dumping or preprocessing finishes. */
@@ -1674,6 +1680,17 @@ static Tok printable_pragma(PP *p, Tok at, Tok *v, size_t n, unsigned depth) {
 }
 
 static Tok handle_pragma(PP *p,Tok at,Tok *v,size_t n,unsigned depth) {
+  /* State-changing pragmas need replayable stacks, not just output tokens.
+     The first format deliberately does not admit those prefixes. */
+  if(p->pch && n && !fe_eq(v[0],"once")){
+    if(!p->testing)pch_pragma_mode(p);
+    bool gcc=n>=2 && fe_eq(v[0],"GCC");
+    if(gcc && (fe_eq(v[1],"push_options")||fe_eq(v[1],"pop_options")||
+               fe_eq(v[1],"reset_options")||fe_eq(v[1],"target")) && !p->testing)
+      pch_target(p,at,v,n);
+    else if(!(gcc && (fe_eq(v[1],"system_header")||fe_eq(v[1],"diagnostic")||fe_eq(v[1],"visibility"))))
+      fe_error(at.loc,"unsupported pragma in AIR PCH prefix: %s",v[0].text);
+  }
   /* LLVM output uses ordinary FP instructions, not constrained intrinsics.
      Both active #pragma and macro-expanded _Pragma enter here. */
   if(p->opt->fp_contract&&!p->testing&&n>=2&&fe_eq(v[0],"STDC")&&
@@ -2117,6 +2134,8 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
       else if (fe_eq(t, "__COUNTER__"))
         v = num(p->counter++);
       else if (fe_eq(t, "__FILE__") || fe_eq(t, "__BASE_FILE__")) {
+        if(p->pch && fe_eq(t,"__BASE_FILE__"))
+          fe_error(t.loc,"__BASE_FILE__ expansion is not supported in AIR PCH prefix");
         k = T_STRING;
         v = quote(fe_macro_path(p->opt, fe_eq(t, "__FILE__") ? t.loc.path : p->base));
       } else if (fe_eq(t, "__FILE_NAME__")) {
@@ -2139,6 +2158,7 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
        (fe_eq(t,"__DATE__")||fe_eq(t,"__TIME__")||fe_eq(t,"__TIMESTAMP__")))
       fe_error(t.loc,"expansion of %s is not reproducible [-Werror=date-time]",t.text);
     if (m == p->timestamp_macro || m == p->date_macro || m == p->time_macro) {
+      if(p->pch)fe_error(t.loc,"time-dependent macro expansion in AIR PCH prefix");
       if (m != p->timestamp_macro)
         clock_strings(p, t.loc);
       t = synth(t, T_STRING, m == p->timestamp_macro ? source_timestamp(p)
@@ -2247,6 +2267,7 @@ static inline bool pp_punct1(const Tok *t,char c) {
 static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
   if (!count || ts[0].kind != T_IDENT)
     fe_error(loc, "#define expects an identifier");
+  if(p->pch && !internal)pch_macro(p,ts,count,false);
   if (!internal && !check_macro_name(p, ts[0]))
     return;
   Macro header = {0}, *m = &header;
@@ -2724,6 +2745,7 @@ static bool resolve(PP *p, const char *from, const char *name, bool angle,
 /* Binary resources use --embed-dir, not C header search directories. */
 static bool resource(PP *p, const char *from, const char *name, bool angle,
                      const char **path, struct stat *info) {
+  if(p->pch)fe_error((SrcLoc){from,1,1},"embed resources/probes are not supported in AIR PCH prefix");
   if (name[0] == '/')
     return probe_path(p, NULL, 0, false, name, path, info, NULL);
   if (!angle && probe_relative(p, from, name, path, info, NULL))
@@ -3757,7 +3779,8 @@ static void process(PP *p, const char *path, const char *input, int idir,
   if (input) {
     fe_lex_cursor_init(&cur, path, input, p->opt->assembler_cpp, p->opt->keep_comments);
   } else {
-    char *owned = open_fd >= 0 ? fe_read_fd(open_fd, path, size_hint) : fe_read(path);
+    char *owned = p->pch ? pch_input(p,path,key,open_fd) :
+                  open_fd >= 0 ? fe_read_fd(open_fd, path, size_hint) : fe_read(path);
     fe_lex_cursor_take(&cur, path, owned, p->opt->assembler_cpp, p->opt->keep_comments);
   }
   /* Pre-size the PP output vector once for the primary TU so clean lines
@@ -3995,6 +4018,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
         fe_error(op.loc, "#undef expects an identifier");
       if (!check_macro_name(p, d[0]))
         continue;
+      if(p->pch)pch_macro(p,d,1,true);
       remove_macro(p, d[0].text);
     } else if (kind == DIR_INCLUDE || kind == DIR_INCLUDE_NEXT ||
                kind == DIR_EMBED || kind == DIR_IMPORT) {
@@ -4257,6 +4281,8 @@ void fe_dump_macros(FILE *out) {
   if (ferror(out))
     fe_error((SrcLoc){0}, "cannot write macro definitions");
 }
+#include "pp_pch.inc"
+
 Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   PP *p = fe_alloc(sizeof *p);
   p->opt = options;
@@ -4818,7 +4844,12 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
     process(p, f, NULL, found, &out, false, false,
             fk.valid ? &fk : NULL, open_fd, size_hint);
   }
-  process(p, path, input, INCLUDE_NO_ORIGIN, &out, true, false, NULL, -1, -1);
+  if(options->pch_save) {
+    pch_create(p,path,&out);
+  } else {
+    if(options->pch_load)pch_load(p,&out);
+    process(p, path, input, INCLUDE_NO_ORIGIN, &out, true, false, NULL, -1, -1);
+  }
   free(p->once.keys);
   free(p->once.used);
   free(p->dep_set.keys);

@@ -162,11 +162,16 @@ int main(int argc, char **argv) {
   if(argc==2 && !strcmp(argv[1],"--token-layout-check")){int r=token_layout_probe();if(r)return r;r=literal_context_probe();return r?r:separator_probe();}
   FeOptions o = {.c23 = true, .hosted = true, .gnu = true};
   const char *in = NULL;
-  bool tokens = false, raw = false, deps = false;
+  bool tokens = false, raw = false, deps = false, token_state = false;
   fe_strpush(&o.defines, "__AIRCC__=1");
   for (int i = 1; i < argc; ++i) {
     const char *s = argv[i];
-    if (!strcmp(s, "--deps"))
+    if (!strcmp(s, "--emit-pch") && i + 1 < argc)
+      o.pch_save = argv[++i];
+    else if (!strcmp(s, "-include-pch") && i + 1 < argc)
+      o.pch_load = argv[++i];
+    else if (!strcmp(s, "--token-state")) token_state = true;
+    else if (!strcmp(s, "--deps"))
       deps = true;
     else if (!strcmp(s, "--tokens"))
       tokens = true;
@@ -221,6 +226,14 @@ int main(int argc, char **argv) {
   if (deps) {
     for (size_t i = 0; i < o.dependencies.len; ++i)
       puts(o.dependencies.data[i]);
+  } else if (token_state) {
+    for(size_t i=0;i<ts.len;i++){
+      Tok t=ts.data[i];
+      printf("%u %u %u %u %u %u %u %u %u %u %u %u %u %s\n%s\n%s\n",t.kind,t.pack,t.x64_isa,
+        t.spaced,t.source_start,t.system_header,t.has_spelling,fe_token_hash(&t),t.loc.line,t.loc.column,
+        t.expansion_kind,fe_token_expansion_line(&t),fe_token_expansion_column(&t),
+        t.loc.path?t.loc.path:"",t.text,fe_spelling(t));
+    }
   } else if (o.dump_macros)
     fe_dump_macros(stdout);
   else if (tokens) {

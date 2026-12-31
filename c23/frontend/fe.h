@@ -187,6 +187,7 @@ typedef struct {
       forced_includes, dependencies, embed_dirs, macro_prefix_maps;
   FeParseObserve parse_observe; /* optional AST region observer callback (e.g. airfmt) */
   void *parse_observe_ctx;
+  const char *pch_load, *pch_save; /* explicit local preprocessed prefix */
 } FeOptions;
 /* -fno-asm drops GNU keywords but cannot unreserve standard keywords.
    Double-underscore aliases are available independently of this option. */
@@ -339,6 +340,7 @@ static inline const char *fe_spell_save(const char *text,size_t bytes) {
    later source. The frontend must never emit after this diagnostic. */
 void fe_semantic_error(SrcLoc loc,const char *fmt,...);
 bool fe_semantic_failed(void);
+unsigned fe_diagnostic_count(void);
 void fe_warn(SrcLoc loc,const char *fmt,...);
 void fe_c23_extension(const FeOptions *o, SrcLoc at, const char *feature);
 void fe_floatn_compat(const FeOptions *o, SrcLoc at, const char *type_name);

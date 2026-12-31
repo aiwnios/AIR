@@ -37,7 +37,7 @@
 #endif
 
 typedef struct { char **v; size_t n, cap; } Args;
-typedef enum { C_SOURCE, C_PREPROCESSED, ASM_INPUT, ASM_CPP, ELF_INPUT, LINK_OPTION } InputKind;
+typedef enum { C_SOURCE, C_HEADER, C_PREPROCESSED, ASM_INPUT, ASM_CPP, ELF_INPUT, LINK_OPTION } InputKind;
 typedef struct { InputKind kind; const char *path; } Input;
 typedef enum { LINK, OBJECT, ASSEMBLY, SYNTAX, PREPROCESS, DEPENDENCIES, DUMP_CIR } Stage;
 typedef enum { LTO_OFF, LLVM_LTO_THIN, LLVM_LTO_FULL } LtoMode;
@@ -52,7 +52,7 @@ typedef struct {
     size_t count, capacity;
     const char *fe, *assembler, *linker, *runtime, *posit_runtime, *memory_archive, *pgo_archive, *sanitize_archive, *llvm_clang, *llvm_opt;
     const char *output, *standard, *gnuc_version, *schedule, *dep, *depfile, *x64_abi, *tls_model;
-    const char *target_triple, *sysroot, *airbc_entry;
+    const char *target_triple, *sysroot, *airbc_entry, *pch_load, *self;
 #if defined(AIR_ENABLE_REFLECTION) && !defined(AIR_C23_WASI_HOST)
     const char *reflect_output;
 #endif
@@ -178,9 +178,27 @@ extern int airc23_fe_main(int argc, char **argv);
 extern int air_fe_inproc_capture;
 extern jmp_buf air_fe_inproc_jmp;
 extern char air_fe_inproc_err[512];
+static bool pch_requested(const Options *o) {
+    return o->pch_load || (o->count==1 && o->inputs[0].kind==C_HEADER);
+}
+static bool pch_embedded(const Options *o) {
+    return pch_requested(o) && !o->explicit_fe && !getenv("AIRC23_FE") &&
+           !getenv("AIRCC_FE") && !getenv("AIRCC_NO_INPROC");
+}
 static bool fe_inproc_allowed(const Options *o) {
     return o->count==1 && !o->dry && !o->verbose && !o->explicit_fe &&
+           !(pch_requested(o) && getenv("AIRC23_FE")) &&
            !getenv("AIRCC_FE") && !getenv("AIRCC_NO_INPROC");
+}
+/* PCHs are bound to their actual frontend image, never a caller-provided
+ * version string. An invocation that needs an isolated child (link, multiple
+ * inputs, -v, etc.) re-execs the very same embedded image. Do not fork and
+ * reuse mutable compiler globals or parent atexit/scratch cleanup handlers. */
+static void pch_child_frontend(const Options *o,Args *cmd){
+    if(!pch_embedded(o))return;
+    Args child={0};push(&child,o->self);push(&child,"--air-internal-pch-frontend");
+    for(size_t i=1;i<cmd->n;i++)push(&child,cmd->v[i]);
+    free(cmd->v);*cmd=child;
 }
 #endif
 #endif
@@ -264,6 +282,7 @@ static void add_input(Options *o, InputKind kind, const char *path) {
 }
 static InputKind source_kind(const char *path, const char *language) {
     if (eq(language,"c")) return C_SOURCE;
+    if (eq(language,"c-header")) return C_HEADER;
     if (eq(language,"cpp-output")) return C_PREPROCESSED;
     if (eq(language,"assembler")) return ASM_INPUT;
     if (eq(language,"assembler-with-cpp")) return ASM_CPP;
@@ -451,7 +470,7 @@ static void parse(Options *o, const Args *a) {
         else if (prefix(s,"-x")) {
             language=s[2]?s+2:required(a,&i,s);
             if (eq(language,"none")) language=NULL;
-            else if (!eq(language,"c") && !eq(language,"cpp-output") &&
+            else if (!eq(language,"c") && !eq(language,"c-header") && !eq(language,"cpp-output") &&
                      !eq(language,"assembler") && !eq(language,"assembler-with-cpp"))
                 error("unsupported input language",language);
         } else if (eq(s,"--jit")) {
@@ -499,6 +518,10 @@ static void parse(Options *o, const Args *a) {
             else if (eq(s,"--no-air-freestanding-memory")) o->memory_profile=false;
             else if (eq(s,"-nostdinc")) o->nostdinc=true;
             push(&o->frontend,s);
+        }
+        else if (eq(s,"-include-pch")) {
+            if(o->pch_load)error("only one -include-pch is supported",NULL);
+            o->pch_load=required(a,&i,s);push(&o->frontend,s);push(&o->frontend,o->pch_load);
         }
         else if (among(s,frontend_params)) { push(&o->frontend,s); push(&o->frontend,required(a,&i,s)); }
         else if (prefix(s,"--embed-dir=") || prefix(s,"--embed-directory=")) {
@@ -788,8 +811,8 @@ static void run(const Options *o, const Args *cmd) {
 /* Like run(), but returns the child's status so the caller can fall back.
  * Standard error is captured instead of printed: a rejected attempt must not
  * look like a compiler diagnostic when the retry succeeds. */
-static int run_capture(const Options *o, const Args *cmd, char **diagnostic) {
-    *diagnostic=NULL;
+static int run_capture(const Options *o, const Args *cmd, char **diagnostic, const char **complete_log) {
+    *diagnostic=NULL;*complete_log=NULL;
     if (o->dry || o->verbose) print_command(cmd);
     if (o->dry) return 0;
     /* The default single-TU route can reach this external frontend before
@@ -814,8 +837,10 @@ static int run_capture(const Options *o, const Args *cmd, char **diagnostic) {
     if (WIFEXITED(status)) code=WEXITSTATUS(status);
     else if (WIFSIGNALED(status)) code=128+WTERMSIG(status);
     else error("unexpected subprocess state",cmd->v[0]);
-    /* Warnings on a successful compile are part of the compiler's output;
-       only the failed-attempt diagnostic is held back for a retry. */
+    /* Keep a short prefix only for classifying a retry, never as the
+       user's diagnostics. The complete file is streamed on the final path. */
+    *complete_log=log;
+    if(!code)return code;
     FILE *f=fopen(log,"rb");
     if (f) {
         char text[4096];size_t n=fread(text,1,sizeof text-1,f);text[n]=0;
@@ -823,8 +848,19 @@ static int run_capture(const Options *o, const Args *cmd, char **diagnostic) {
         while (n && (text[n-1]=='\n' || text[n-1]=='\r')) text[--n]=0;
         if (n) *diagnostic=cat("",text);
     }
-    unlink(log);
     return code;
+}
+static void finish_capture(const char *log,bool emit){
+    if(!log)return;
+    if(emit){
+        FILE *f=fopen(log,"rb");if(!f)error("cannot read frontend diagnostics",log);
+        char buf[8192];size_t n;
+        while((n=fread(buf,1,sizeof buf,f))!=0)
+            if(fwrite(buf,1,n,stderr)!=n)error("cannot replay frontend diagnostics",NULL);
+        if(ferror(f))error("cannot read frontend diagnostics",log);
+        fclose(f);
+    }
+    unlink(log);
 }
 static const char *prebuilt(const Options *o, const char *arg, bool *bitcode) {
     const char *path=absolute(arg);
@@ -959,6 +995,7 @@ static void frontend(const Options *o, const Args *deps, const char *mode,
         if (code) exit(code);
         return;
     }
+    pch_child_frontend(o,&cmd);
 #endif
     run(o,&cmd);
     free(cmd.v);
@@ -970,7 +1007,7 @@ static bool frontend_object(const Options *o, const Args *deps,
                             const char *destination, const char *source,
                             char **diagnostic) {
     Args cmd=frontend_args(o,deps,"--emit-air-obj",destination,source);
-    int code;
+    int code;const char *complete_log=NULL;
 #ifdef AIRCC_INPROC_FE
     if (fe_inproc_allowed(o) && o->stage==OBJECT) {
         air_fe_inproc_capture=1;
@@ -982,11 +1019,16 @@ static bool frontend_object(const Options *o, const Args *deps,
             *diagnostic=strdup(air_fe_inproc_err);
         }
         air_fe_inproc_capture=0;
-    } else
+    } else {
+        pch_child_frontend(o,&cmd);
+        code=run_capture(o,&cmd,diagnostic,&complete_log);
+    }
+#else
+    code=run_capture(o,&cmd,diagnostic,&complete_log);
 #endif
-    code=run_capture(o,&cmd,diagnostic);
     free(cmd.v);
     if (!code) {
+        finish_capture(complete_log,true);
         if (*diagnostic) { fprintf(stderr,"%s\n",*diagnostic); free(*diagnostic); *diagnostic=NULL; }
         return true;
     }
@@ -1000,7 +1042,12 @@ static bool frontend_object(const Options *o, const Args *deps,
          strstr(*diagnostic,"final inline assembler starts at a different alignment phase")||
          strstr(*diagnostic,"unsupported instruction")||
          strstr(*diagnostic,"unsupported assembler directive"));
-    if (code==1&&unsupported&&!o->explicit_integrated_as && o->target!=TARGET_X86_64) return false;
+    if (code==1&&unsupported&&!o->explicit_integrated_as && o->target!=TARGET_X86_64) {
+        finish_capture(complete_log,false);return false;
+    }
+    if(complete_log){
+        finish_capture(complete_log,true);free(*diagnostic);*diagnostic=NULL;
+    }
     if (*diagnostic) { fprintf(stderr,"%s\n",*diagnostic); free(*diagnostic); *diagnostic=NULL; }
     exit(code);
 }
@@ -1363,6 +1410,13 @@ static void compile(const Options *o) {
             if(o->march_i386)push(&deps,"--assembler-tune-i386");
             if(o->debug)push(&deps,"--assembler-source-lines");
         }
+        if (kind==C_HEADER) {
+            /* The frontend publishes atomically beside the destination after
+               checking the original input(s). No assembler or linker runs. */
+            push(&deps,"--air-write-pch");
+            frontend(o,&deps,o->stage==PREPROCESS?"-E":o->stage==SYNTAX?"-fsyntax-only":"--emit-air-obj",output,path);
+            continue;
+        }
         if (o->stage==SYNTAX) {
             if (!c_source) error("-fsyntax-only requires C input",NULL);
             frontend(o,&deps,"-fsyntax-only","-",path);
@@ -1579,6 +1633,7 @@ static void help(void) {
          "  -mlong-double-64 / -mlong-double-80    select the x86-64 long double ABI\n"
          "  -fno-exceptions    accepted (exception handling is unsupported)\n"
          "  -### / -v           show commands without / with execution\n"
+         "  -x c-header HEADER -o FILE.pch; -include-pch FILE.pch (explicit native prefix)\n"
          "  -I, -iquote, -isystem, -D, -U, -include, -std=, -nostdinc, -ffreestanding\n"
          "  -MD, -MMD, -MF, -MT, -MQ, -MP\n"
          "  -fuse-ld=bfd|gold|lld|mold, -L, -l, -Wl,..., -Xlinker, -shared, -static, -pthread\n"
@@ -1669,6 +1724,7 @@ static bool version_requested(const Args *a) {
 static void default_tools(Options *o) {
     const char *exe=realpath("/proc/self/exe",NULL);
     if (!exe) error("cannot locate aircc executable",strerror(errno));
+    o->self=exe;
     const char *dir=dirname_of(exe);
     const char *installed=joinpath(dir,AIRCC_LIBEXEC_REL);
     const char *frontend_path=joinpath(dir,"airc23-fe");
@@ -1714,6 +1770,10 @@ static bool plugin_query(const Args *a) {
 #endif
 
 int main(int argc, char **argv) {
+#if defined(AIRCC_INPROC_FE) && !defined(AIR_C23_WASI_HOST)
+    if(argc>1 && eq(argv[1],"--air-internal-pch-frontend"))
+        return airc23_fe_main(argc-1,argv+1);
+#endif
 #ifdef AIRCC_PAIRED_ENTRYPOINTS
     /* The legacy shell owns its argument grammar, including literal @files.
      * Choose the personality on raw argv, never on a response expansion or
@@ -1779,6 +1839,27 @@ int main(int argc, char **argv) {
     }
 #endif
     parse(&o,&a);
+    if(o.pch_load){
+#if !defined(__linux__) || defined(AIR_C23_WASI_HOST)
+        error("native GNU/Linux host required for AIR PCH",NULL);
+#endif
+        size_t c_inputs=0;
+        for(size_t i=0;i<o.count;i++) {
+            if(o.inputs[i].kind==C_SOURCE)++c_inputs;
+            else if(o.inputs[i].kind<ELF_INPUT)error("-include-pch requires ordinary C input",NULL);
+        }
+        if(!c_inputs||o.jit||o.holyc)error("-include-pch requires ordinary C input",NULL);
+    }
+    for(size_t i=0;i<o.count;i++)if(o.inputs[i].kind==C_HEADER){
+#if !defined(__linux__) || defined(AIR_C23_WASI_HOST)
+        error("native GNU/Linux host required for AIR PCH",NULL);
+#endif
+        if(o.count!=1||!o.output||eq(o.output,"-")||eq(o.inputs[i].path,"-")||o.dep||
+           o.lto||o.emit_llvm||o.jit||o.holyc||o.cir||
+           (o.stage!=LINK&&o.stage!=OBJECT&&o.stage!=PREPROCESS&&o.stage!=SYNTAX))
+            error("-x c-header requires one C header and a named -o artifact",NULL);
+        if(o.stage==LINK)o.stage=OBJECT;
+    }
     compile(&o);
     return 0;
 }

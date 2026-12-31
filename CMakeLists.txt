@@ -1253,6 +1253,17 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_x64_gotpcrelx COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_gotpcrelx.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       set_tests_properties(air_c23_x64_gotpcrelx PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+      add_test(NAME air_c23_driver_complete_diagnostics COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/driver_diagnostic_replay.py" "$<TARGET_FILE:aircc>")
+      add_test(NAME air_c23_pch_wire_bounds COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/pch_wire_bounds.py" "$<TARGET_FILE:aircc>")
+      set_tests_properties(air_c23_pch_wire_bounds PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+      add_test(NAME air_c23_pch_edges COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/pch_edges.py" "$<TARGET_FILE:aircc>")
+      set_tests_properties(air_c23_pch_edges PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+      add_test(NAME air_c23_pch_prefix COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/pch_prefix.py" "$<TARGET_FILE:aircc>")
+      set_tests_properties(air_c23_pch_prefix PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
       add_test(NAME air_c23_full_visibility_index COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/full_visibility_index.py" "${CMAKE_C_COMPILER}")
       set_tests_properties(air_c23_full_visibility_index PROPERTIES TIMEOUT 120)
