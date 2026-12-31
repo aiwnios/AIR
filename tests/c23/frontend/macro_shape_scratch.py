@@ -73,6 +73,19 @@ int main(void) { return 0; }
     output=sp.check_output([cc,"-E","-P",str(src)],text=True)
     if "extern int x ;" not in output:
         raise AssertionError(("empty macro whitespace",output))
+    # Exercise the inline conditional stack's heap spill and unwind, while
+    # a saved definition survives many later macro arena allocations.
+    src.write_text('#define ARENA_SAVED 7\n#pragma push_macro("ARENA_SAVED")\n'
+                   '#undef ARENA_SAVED\n#define ARENA_SAVED 8\n' +
+                   ''.join(f'#define ARENA_M{i}(x) ((x)+{i})\n' for i in range(900)) +
+                   '#if 1\n'*80 + 'int first=ARENA_SAVED;\n' + '#endif\n'*80 +
+                   '#pragma pop_macro("ARENA_SAVED")\nint second=ARENA_SAVED;\n')
+    output=sp.check_output([cc,"-E","-P",str(src)],text=True)
+    if "int first=8;" not in output or "int second=7;" not in output:
+        raise AssertionError(("conditional spill / saved macro",output))
+    dump=sp.check_output([cc,"-E","-dM",str(src)],text=True)
+    if "#define ARENA_SAVED 7" not in dump or "#define ARENA_M899(x)" not in dump:
+        raise AssertionError(("macro dump after arena spill",dump))
     src.write_text("int foo(unknown_type *);\n")
     if sp.run([cc,"-std=c23","-fsyntax-only",str(src)],capture_output=True).returncode==0:
         raise AssertionError("an undeclared parameter type was accepted")

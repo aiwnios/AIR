@@ -79,6 +79,13 @@ static inline void span_end(PToken *end, PToken *resume) {
   end->t.kind = PP_SPAN_END;
   end->resume = resume;
 }
+/* Macro definitions and their immutable replacement arrays live for the
+ * entire PP context, including redefinitions and push_macro snapshots. */
+typedef struct MacroBlock {
+  struct MacroBlock *next;
+  size_t used, capacity;
+  max_align_t data[];
+} MacroBlock;
 typedef struct { const char *name, *spelling; } MacroParam;
 struct Macro {
   const char *name;
@@ -169,6 +176,7 @@ typedef struct {
    * in one L1 load without touching the larger macro table. */
   Macro **macros;
   size_t macro_cap, macro_len;
+  MacroBlock *macro_blocks;
   uint32_t macro_filter[MACRO_FILTER_WORDS];
   Tokens predefined_line; /* scratch, never retained by define() */
   Guard *guards[GUARD_BUCKETS];
@@ -200,6 +208,31 @@ typedef struct {
   int include_dir;
   const char *base;
 } PP;
+/* Bump allocate the aligned, escaping macro records. All their payload
+ * bytes are initialized by their callers; avoid zeroing cold capacity.
+ * Keep old blocks stable until dumping or preprocessing finishes. */
+static void *macro_alloc(PP *p,size_t bytes) {
+  const size_t align=_Alignof(max_align_t);
+  if(bytes>SIZE_MAX-(align-1))fe_error((SrcLoc){0},"macro allocation overflow");
+  const size_t need=(bytes+align-1)&~(align-1);
+  MacroBlock *b=p->macro_blocks;
+  if(!b||need>b->capacity-b->used){
+    size_t cap=need<65536?65536:need;
+    if(cap>SIZE_MAX-sizeof *b)fe_error((SrcLoc){0},"macro allocation overflow");
+    b=malloc(sizeof *b+cap);
+    if(!b)fe_error((SrcLoc){0},"out of memory");
+    b->used=0;b->capacity=cap;b->next=p->macro_blocks;p->macro_blocks=b;
+  }
+  void *result=(char *)b->data+b->used;
+  b->used+=need;
+  return result;
+}
+static void free_macro_blocks(PP *p) {
+  while(p->macro_blocks){
+    MacroBlock *b=p->macro_blocks;
+    p->macro_blocks=b->next;free(b);
+  }
+}
 /* Operation-local scratch, never part of a token or IR node. Its owner must
  * release it after synchronous use, or take ownership of an escaping value.
  * The short arm needs no initialization; only used bytes are written. */
@@ -1122,7 +1155,7 @@ static void pragma(PP *p, Tok *v, size_t n, SrcLoc loc) {
         *s = old->next;
         remove_macro(p, name);
         if (old->definition) {
-          Macro *restore = fe_alloc(sizeof *restore);
+          Macro *restore = macro_alloc(p,sizeof *restore);
           *restore = *old->definition;
           install(p, restore);
         }
@@ -2181,8 +2214,7 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
   size_t prefix = sizeof *m + m->nargs * sizeof *m->params;
   if (nbody > (SIZE_MAX - prefix) / (sizeof *ts + sizeof *m->ops))
     fe_error(loc, "macro replacement list too large");
-  m = malloc(prefix + nbody * (sizeof *ts + sizeof *m->ops));
-  if (!m) fe_error(loc, "out of memory");
+  m = macro_alloc(p,prefix + nbody * (sizeof *ts + sizeof *m->ops));
   *m = header;
   Tok *body = (Tok *)(m + 1);
   m->params = (MacroParam *)(body + nbody);
@@ -3610,7 +3642,10 @@ static void process(PP *p, const char *path, const char *input, int idir,
   bool track_guard = (!g && !primary);
   GuardScan gs = {0};
   Tokens line_buf = {0};
-  IfLevel *condstack = NULL;
+  /* Most headers nest only a few conditionals. Reuse an inline stack
+   * rather than allocating and abandoning an object at each #if. */
+  IfLevel inline_levels[16],*levels=inline_levels,*condstack=NULL;
+  size_t levels_len=0,levels_cap=sizeof inline_levels/sizeof inline_levels[0];
   Seq pending = {0};
   unsigned parens = 0;
   const char *logical = path;
@@ -3755,18 +3790,26 @@ static void process(PP *p, const char *path, const char *input, int idir,
     }
     if (conditional_directive) {
       if (initial) {
-        IfLevel *l = fe_alloc(sizeof *l);
-        l->prev = condstack;
-        l->outer = active;
-        l->l = op.loc;
-        condstack = l;
+        if(levels_len==levels_cap){
+          if(levels_cap>SIZE_MAX/2/sizeof *levels)
+            fe_error(op.loc,"conditional nesting overflow");
+          size_t cap=levels_cap*2;
+          IfLevel *grown=malloc(cap*sizeof *grown);
+          if(!grown)fe_error(op.loc,"out of memory");
+          memcpy(grown,levels,levels_len*sizeof *grown);
+          if(levels!=inline_levels)free(levels);
+          levels=grown;levels_cap=cap;
+        }
+        condstack=&levels[levels_len++];
+        *condstack=(IfLevel){.outer=active,.l=op.loc};
       } else if (!condstack) {
         fe_semantic_error(op.loc, "'#%s' without '#if'", op.text);
         continue;
       } else if (fe_eq(op, "endif")) {
         if (condstack->outer && n)
           fe_semantic_error(d[0].loc, "extra tokens at end of '#endif' directive");
-        condstack = condstack->prev;
+        --levels_len;
+        condstack=levels_len?&levels[levels_len-1]:NULL;
         continue;
       } else if (condstack->seen_else) {
         fe_semantic_error(op.loc, "'#%s' after '#else'", op.text);
@@ -3983,6 +4026,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
   flush(p, &pending, out);
   if (condstack)
     fe_error(condstack->l, "unterminated conditional directive");
+  if(levels!=inline_levels)free(levels);
   /* Two expansions of the same single-line header have equal file/line
      coordinates. Preserve the inclusion boundary for textual -E output. */
   if(out->len>first_output)out->data[first_output].source_start=true;
@@ -4668,7 +4712,10 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   }
   if (p->bad_quote) exit(1);
   dump_state = options->dump_macros ? p : NULL;
-  if (!options->dump_macros) { free(p->macros); p->macros = NULL; p->macro_cap = 0; }
+  if (!options->dump_macros) {
+    free(p->macros);p->macros=NULL;p->macro_cap=0;
+    free_macro_blocks(p);
+  }
   SrcLoc eof = out.len ? out.data[out.len - 1].loc : (SrcLoc){path, 1, 1};
   fe_push(&out, (Tok){.kind=T_EOF,.text="",.loc=eof});
   free(p->predefined_line.data);
