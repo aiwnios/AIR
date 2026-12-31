@@ -95,7 +95,7 @@ typedef struct {
 } MacroParam;
 struct Macro {
   const char *name;
-  bool fn, var, literal_body, simple_program;
+  bool fn:1, var:1, literal_body:1, simple_program:1, prepared:1;
   uint32_t name_hash; /* immutable spelling hash; normally occupies padding */
   size_t nargs, literals, first_use;
   MacroParam *params;
@@ -497,7 +497,9 @@ static Macro *lookup(PP *p, const char *s) {
     return NULL;
   return find_macro_hash(p, s, hash);
 }
-static void install(PP *p, Macro *m) {
+/* Return the replaced immutable definition for redefinition diagnostics.
+   Installation and detection share a single probe sequence. */
+static Macro *install(PP *p, Macro *m) {
   uint32_t hash = m->name_hash;
   /* Never clear bits on #undef: a different name can share this bit.
      Redefinition and push_macro/pop_macro all use this installation path. */
@@ -511,12 +513,12 @@ static void install(PP *p, Macro *m) {
     if (!cur) {
       p->macros[idx] = m;
       p->macro_len++;
-      return;
+      return NULL;
     }
     if (cur->name == m->name ||
         (cur->name_hash == hash && strcmp(cur->name, m->name) == 0)) {
       p->macros[idx] = m;
-      return;
+      return cur;
     }
     idx = (idx + 1) & mask;
   }
@@ -693,11 +695,11 @@ static Seq seq(PP *p, const Tok *ts, size_t n) {
   return r;
 }
 enum { PP_LITERAL = -1, PP_PASTE = -2, PP_STRINGIFY = -3, PP_VA_OPT = -4, PP_COMMA = -5 };
-static int param(Macro *m, Tok t) {
-  if (t.kind != T_IDENT)
+static int param(Macro *m, const Tok *t) {
+  if (t->kind != T_IDENT)
     return PP_LITERAL;
   for (size_t j = 0; j < m->nargs; ++j)
-    if (fe_eq(t, m->params[j].name))
+    if (t->text == m->params[j].name || fe_token_eq(t, m->params[j].name))
       return (int)j;
   return PP_LITERAL;
 }
@@ -850,24 +852,51 @@ typedef struct {
 } Arg;
 /* Classify the immutable body once. A parameter inside __VA_OPT__ has
  * the same ordinal as it does in the outer replacement list. */
-static int replacement_op(Macro *m, Tok t) {
-  if (t.kind == T_PUNCT) {
-    char c = t.text[0];
+static inline int replacement_op(Macro *m, const Tok *t) {
+  if (t->kind == T_PUNCT) {
+    char c = t->text[0];
     /* '%' is the digraph prefix: retain %: and %:%: exactly. */
     if (c == '#' || c == '%') {
-      if (fe_eq(t, "##"))
+      if (fe_token_eq(t, "##"))
         return PP_PASTE;
-      if (m->fn && fe_eq(t, "#"))
+      if (m->fn && fe_token_eq(t, "#"))
         return PP_STRINGIFY;
     } else if (c == ',' && m->var)
       return PP_COMMA;
     return PP_LITERAL;
   }
-  if (!m->fn || t.kind != T_IDENT)
+  if (!m->fn || t->kind != T_IDENT)
     return PP_LITERAL;
-  if (m->var && fe_eq(t, "__VA_OPT__"))
+  if (m->var && fe_token_eq(t, "__VA_OPT__"))
     return PP_VA_OPT;
   return param(m, t);
+}
+/* Prepare substitution multiplicities only when invoked or when eager
+   diagnostic validation is needed. #pragma pop_macro can restore a header
+   saved before its definition was prepared, so reset the shared parameter
+   counters before reconstructing this deterministic recipe. Its operation
+   array is allocated once per prepared header and remains live in the TU. */
+static void prepare_macro(PP *p, Macro *m) {
+  m->ops=m->body_len ? macro_alloc(p,m->body_len*sizeof *m->ops) : NULL;
+  m->literal_body=m->simple_program=true;
+  m->literals=0;
+  m->first_use=m->nargs;
+  for (size_t j=0;j<m->nargs;++j) m->params[j].uses=0;
+  size_t *next_use=&m->first_use;
+  for(size_t j=0;j<m->body_len;++j){
+    int op=m->ops[j]=replacement_op(m,m->body+j);
+    if(op<0) ++m->literals;
+    else if(!m->params[op].uses++){
+      *next_use=op;
+      next_use=&m->params[op].next;
+      *next_use=m->nargs;
+    }
+    if(op!=PP_LITERAL&&op!=PP_COMMA){
+      m->literal_body=false;
+      if(op<0)m->simple_program=false;
+    }
+  }
+  m->prepared=true;
 }
 /* In GNU mode we accept an explicit parameter named __VA_ARGS__ before "...".
  * Comma elision checks the spelling even if substitution uses an earlier slot. */
@@ -1734,6 +1763,7 @@ static inline void expansion_token(PToken *dst, const Tok *src, Hidden *hide,
    common token-consumer loop. The enclosing scan owns its continuation;
    the invoker returns the next unread token (in the replacement or caller). */
 static PToken *substitute_macro(PP *p, Macro *m, PToken *n,PToken *rest,Tok t,unsigned depth) {
+  if (!m->prepared) prepare_macro(p,m);
   /* Each invocation owns these spans across nested argument prescans.
      Four or fewer parameters need no temporary heap allocation. */
   Arg inline_args[4], *a = NULL;
@@ -1756,7 +1786,7 @@ static PToken *substitute_macro(PP *p, Macro *m, PToken *n,PToken *rest,Tok t,un
       check_source_token(p, rest);
       /* None of these three delimiters has a digraph spelling. */
       const char *s = rest->t.text;
-      char delimiter = *s && !s[1] ? *s : 0;
+      char delimiter = rest->t.kind==T_PUNCT && !s[1] ? *s : 0;
       if (!nest && delimiter == ')')
         break;
       if (!nest && delimiter == ',' && (!m->var || idx + 1 < slots)) {
@@ -2210,6 +2240,10 @@ static bool check_macro_name(PP *p, Tok t) {
     fe_error(t.loc, "%s requires a variadic macro replacement list", t.text);
   return true;
 }
+/* These delimiters have no digraph spelling, unlike # and ##. */
+static inline bool pp_punct1(const Tok *t,char c) {
+  return t->kind == T_PUNCT && t->text[0]==c && !t->text[1];
+}
 static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
   if (!count || ts[0].kind != T_IDENT)
     fe_error(loc, "#define expects an identifier");
@@ -2221,10 +2255,10 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
   if(!m->name_hash)m->name_hash=fe_name_hash(m->name);
   m->definition = ts[0].loc;
   size_t i = 1;
-  if (i < count && !ts[i].spaced && fe_eq(ts[i], "(")) {
+  if (i < count && !ts[i].spaced && pp_punct1(&ts[i], '(')) {
     m->fn = true;
     ++i;
-    while (i < count && !fe_eq(ts[i], ")")) {
+    while (i < count && !pp_punct1(&ts[i], ')')) {
       if (fe_eq(ts[i], "...")) {
         m->var = true;
         ++i;
@@ -2240,7 +2274,7 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
       /* Each preceding parameter occupies one identifier and one comma.
          Check the original tokens while the whole directive is available. */
       for (size_t j = 2; j < i; j += 2)
-        if (fe_eq(ts[i], ts[j].text))
+        if (ts[i].text == ts[j].text || fe_eq(ts[i], ts[j].text))
           fe_error(loc, "invalid macro parameter");
       ++m->nargs;
       ++i;
@@ -2253,75 +2287,61 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
         ++i;
         break;
       }
-      if (i < count && fe_eq(ts[i], ")"))
+      if (i < count && pp_punct1(&ts[i], ')'))
         break;
-      if (i == count || !fe_eq(ts[i++], ","))
+      if (i == count || !pp_punct1(&ts[i++], ','))
         fe_error(loc, "expected ',' in macro parameter list");
-      if (i == count || fe_eq(ts[i], ")"))
+      if (i == count || pp_punct1(&ts[i], ')'))
         fe_error(loc, "missing macro parameter");
     }
-    if (i == count || !fe_eq(ts[i++], ")"))
+    if (i == count || !pp_punct1(&ts[i++], ')'))
       fe_error(loc, "unterminated macro parameter list");
   }
   if (!m->fn && i < count && !ts[i].spaced && !p->opt->gnu)
     fe_warn(ts[i].loc, "whitespace required after object-like macro name");
-  /* Keep the parameters, replacement tokens and operations in the same
-     immutable allocation. Only the spelling pointers survive the directive. */
+  /* Keep definition parameters and immutable replacement tokens together.
+     Operations are allocated only if used or needed for validation. */
   size_t nbody = count - i;
   _Static_assert(_Alignof(Macro) >= _Alignof(Tok) &&
-                 _Alignof(Tok) >= _Alignof(MacroParam) && _Alignof(MacroParam) >= _Alignof(int),
+                 _Alignof(Tok) >= _Alignof(MacroParam),
                  "macro-tail arrays require natural alignment");
   if (m->nargs > (SIZE_MAX - sizeof *m) / sizeof *m->params)
     fe_error(loc, "too many macro parameters");
   size_t prefix = sizeof *m + m->nargs * sizeof *m->params;
-  if (nbody > (SIZE_MAX - prefix) / (sizeof *ts + sizeof *m->ops))
+  if (nbody > (SIZE_MAX - prefix) / sizeof *ts || nbody > SIZE_MAX / sizeof *m->ops)
     fe_error(loc, "macro replacement list too large");
-  m = macro_alloc(p,prefix + nbody * (sizeof *ts + sizeof *m->ops));
+  m = macro_alloc(p,prefix + nbody * sizeof *ts);
   *m = header;
   Tok *body = (Tok *)(m + 1);
   m->params = (MacroParam *)(body + nbody);
   for (size_t j = 0; j < m->nargs; ++j) {
-    Tok t = ts[2 + 2*j];
-    m->params[j] = t.kind == T_IDENT ? (MacroParam){t.text, fe_spelling(t)}
-                                     : (MacroParam){"__VA_ARGS__", "__VA_ARGS__"};
+    const Tok *t=ts+2+2*j;
+    MacroParam *param=m->params+j;
+    param->name = t->kind == T_IDENT ? t->text : "__VA_ARGS__";
+    param->spelling=t->kind == T_IDENT ? fe_spelling(*t) : "__VA_ARGS__";
   }
-  m->literal_body = m->simple_program = true;
+  m->body_len = nbody;
+  m->body = nbody ? body : NULL;
+  if (nbody) memcpy(body, ts + i, nbody * sizeof *ts);
+  /* Keep diagnostic operators eager. Most definitions are never invoked;
+     ordinary parameter recipes need only be decoded when used. */
   bool needs_validation = false;
-  /* Construct the simple replacement's sizing recipe once, following
-     source order so prescans and their diagnostics keep that same order. */
-  size_t *next_use = &m->first_use;
-  m->first_use = m->nargs;
-  if (nbody) {
-    m->body_len = nbody;
-    m->body = body;
-    memcpy(body, ts + i, nbody * sizeof *ts);
-    m->ops = (int *)(m->params + m->nargs);
-    for (size_t j = 0; j < nbody; ++j) {
-      Tok *v = body + j;
-      int op = m->ops[j] = replacement_op(m, *v);
-      if (op < 0) ++m->literals;
-      else if (!m->params[op].uses++) {
-        *next_use=op;
-        next_use=&m->params[op].next;
-        *next_use=m->nargs;
-      }
-      if (op != PP_LITERAL && op != PP_COMMA) {
-        m->literal_body = false;
-        if (op < 0)
-          m->simple_program = false;
-      }
-      if (op == PP_PASTE || op == PP_STRINGIFY || op == PP_VA_OPT ||
-          (!m->var && v->kind == T_IDENT && v->text[0] == '_' && v->text[1] == '_' &&
-           v->text[2] == 'V'))
-        needs_validation = true;
+  for (size_t j=0; j<nbody; ++j) {
+    const Tok *v=body+j;
+    if ((v->kind==T_PUNCT && (v->text[0]=='#' || (v->text[0]=='%' && v->text[1]==':'))) ||
+        (v->kind==T_IDENT && v->text[0]=='_' && v->text[1]=='_' && v->text[2]=='V')) {
+      needs_validation=true;
+      break;
     }
   }
-  /* Most macros have no operators requiring a definition-time diagnostic.
-     Validate complex bodies in their original order (not during expansion),
-     including common %: spellings and nonvariadic __VA_* diagnostics. */
-  if (needs_validation)
-    check_replacement(p, m, body, m->ops, nbody, false);
-  Macro *old = find_macro_hash(p, m->name, m->name_hash);
+  if (needs_validation) {
+    prepare_macro(p,m);
+    check_replacement(p,m,body,m->ops,nbody,false);
+  } else if (!m->fn) {
+    m->prepared=m->literal_body=m->simple_program=true;
+    m->literals=nbody;
+  }
+  Macro *old = install(p,m);
   if (old && !internal && !same_definition(old, m)) {
     if (p->opt->pedantic_errors)
       fe_semantic_error(m->definition, "%s redefined", m->name);
@@ -2330,7 +2350,6 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
     if (!p->opt->quiet || p->opt->pedantic_errors)
       fe_note(old->definition, "this is the location of the previous definition");
   }
-  install(p, m);
 }
 static bool file_exists(const char *s) {
   struct stat st;

@@ -132,6 +132,23 @@ int main(void) { return 0; }
     out = sp.check_output([cc, "-std=c23", "-E", "-P", str(src)], text=True)
     assert out.split() == ["0","1","0","1","2","3","4","3","5","6"], out
 
+    # Push snapshots of both undecoded and decoded definitions. The
+    # replacement's first-use plan must remain correct when pop restores
+    # the header, even after the original plan was prepared in between.
+    src.write_text(
+        '#define ORDER(a,b,c) c a c\n#pragma push_macro("ORDER")\n'
+        'ORDER(__COUNTER__,__COUNTER__,__COUNTER__)\n'
+        '#undef ORDER\n#define ORDER(a,b,c) b b\n'
+        'ORDER(__COUNTER__,__COUNTER__,__COUNTER__)\n'
+        '#pragma pop_macro("ORDER")\n'
+        'ORDER(__COUNTER__,__COUNTER__,__COUNTER__)\n'
+        '#pragma push_macro("ORDER")\n#undef ORDER\n'
+        '#pragma pop_macro("ORDER")\n'
+        'ORDER(__COUNTER__,__COUNTER__,__COUNTER__) __COUNTER__\n'
+    )
+    out = sp.check_output([cc, "-std=c23", "-E", "-P", str(src)], text=True)
+    assert out.split() == ["0","1","0","2","2","3","4","3","5","6","5","7"], out
+
     # These are definition-time errors even when the macro is never used.
     # Digraph spellings must take the same validator as '#' and '##'.
     for body, diagnostic in [

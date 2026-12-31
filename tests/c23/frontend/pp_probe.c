@@ -86,9 +86,80 @@ static int token_layout_probe(void) {
   fe_lex_cursor_free(&cur);
   return 0;
 }
+/* The fast lexer must distinguish ordinary quoted replacement tokens from
+ * opaque header names, including comments and canonical/digraph directives. */
+static int literal_context_probe(void) {
+  static const char *input =
+    "#define S \"a\" \"b\\\"c\" \"this is a long string \\\\ with a quoted \\\" word\" < x >\n"
+    "%:define T \"xyz\"\n"
+    "#include \"not a C string\\name.h\"\n"
+    "# include /*comment*/ <a b).h>\n"
+    "#if __has_include(\"a (b).h\")\n"
+    "%:elif __has_include_next(<y.h>)\n"
+    "#line 42 \"ordinary logical name\"\n"
+    "#define BAD \"unterminated\n";
+  for(unsigned comments=0;comments<2;comments++){
+    FeLexCursor cur;
+    fe_lex_cursor_init(&cur,"literal_context.c",input,false,comments!=0);
+    Tokens line={0};
+    unsigned lineno=0;
+    while(fe_lex_next_line(&cur,&line,NULL,0,NULL,&lineno)){
+      unsigned strings=0,headers=0,angles=0,quotes=0;
+      for(size_t i=0;i<line.len;i++){
+        Tok *t=&line.data[i];
+        strings+=t->kind==T_STRING;
+        headers+=t->kind==T_HEADER;
+        angles+=t->kind==T_PUNCT&&(!strcmp(t->text,"<")||!strcmp(t->text,">"));
+        quotes+=t->kind==T_PUNCT&&!strcmp(t->text,"\"");
+        if(t->loc.line!=lineno||strcmp(t->loc.path,"literal_context.c"))return 21;
+      }
+      switch(lineno){
+      case 1: if(strings!=3||headers||angles!=2)return 22;break;
+      case 2: case 7: if(strings!=1||headers)return 23;break;
+      case 3: case 4: case 5: case 6: if(headers!=1||strings||angles)return 24;break;
+      case 8: if(strings||headers||quotes!=1)return 25;break;
+      default:return 26;
+      }
+      line.len=0;
+    }
+    free(line.data);
+    fe_lex_cursor_free(&cur);
+    if(lineno!=8)return 27;
+  }
+  return 0;
+}
+/* Exhaust the serializer's punctuation-prefix combinations, including
+ * overlapping prefixes (%:%:, ... and shift assignment) and dot runs. */
+static int separator_probe(void) {
+  const char *punct[]={"%:%:","...","<<=",">>=","->","++","--","<<",">>",
+    "<=",">=","==","!=","&&","||","*=","/=","%=","+=","-=","&=","^=","|=",
+    "##","<:",":>","<%","%>","%:","::"};
+  const char *single="!#%&()*+,-./:;<=>?[]^{|}~";
+  char one[2]={0},two[2]={0};
+  size_t multi=sizeof punct/sizeof punct[0],sc=strlen(single);
+  for(unsigned i=0;i<multi+sc;i++){
+    const char *x=i<multi?punct[i]:(one[0]=single[i-multi],one);
+    Tok a={.kind=T_PUNCT,.text=x};
+    for(unsigned j=0;j<multi+sc;j++){
+      const char *y=j<multi?punct[j]:(two[0]=single[j-multi],two);
+      Tok b={.kind=T_PUNCT,.text=y};
+      for(unsigned dots=0;dots<4;dots++){
+        bool expected=(!strcmp(x,"/")&&(y[0]=='/'||y[0]=='*')) ||
+                      (!strcmp(x,".")&&dots>=2&&y[0]=='.');
+        for(unsigned k=0;k<multi;k++){
+          size_t n=strlen(x),m=strlen(punct[k]);
+          if(n<m&&!memcmp(punct[k],x,n)&&!strncmp(y,punct[k]+n,m-n))
+            expected=true;
+        }
+        if(fe_tokens_need_separator(&a,&b,dots)!=expected)return 28;
+      }
+    }
+  }
+  return 0;
+}
 int main(int argc, char **argv) {
   if(argc==2 && !strcmp(argv[1],"--arena-check"))return arena_probe();
-  if(argc==2 && !strcmp(argv[1],"--token-layout-check"))return token_layout_probe();
+  if(argc==2 && !strcmp(argv[1],"--token-layout-check")){int r=token_layout_probe();if(r)return r;r=literal_context_probe();return r?r:separator_probe();}
   FeOptions o = {.c23 = true, .hosted = true, .gnu = true};
   const char *in = NULL;
   bool tokens = false, raw = false, deps = false;

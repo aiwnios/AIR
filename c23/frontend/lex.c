@@ -165,6 +165,16 @@ static bool contextual_header(const Tokens *v, size_t bol) {
          fe_eq(query,"__has_include_next");
 }
 
+/* The shared header-name rule can only recognize a directive whose
+ * first non-comment token starts 'i' or 'e'. In particular #define
+ * replacement lists can use the normal string and operator paths. */
+static inline bool lex_maybe_header(const Tok *line, size_t count) {
+  if (!count || !fe_eq(line[0],"#")) return false;
+  if (count < 2 || line[1].kind == T_COMMENT) return true;
+  char c = line[1].text[0];
+  return c=='i'||c=='e';
+}
+
 /* Tok records can be moved or discarded while token spellings are still
  * referenced by macros, diagnostic paths and the AST. Keep stable, packed
  * NUL-terminated bytes; reserve on demand, not proportional to huge comments.
@@ -455,6 +465,9 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
   size_t bol = dst->len;
   bool spaced = false;
   bool clean = true;
+  /* Header-name contexts cannot appear after an ordinary macro directive
+   * has been identified. Remember that across all tokens on this line. */
+  bool maybe_header = true;
   /* Keep dst write cursor and identifier table pointers in locals so the
    * ASCII fast path avoids reloading struct/global memory on every token. */
   Tok *out_cur = dst->data + dst->len;
@@ -634,9 +647,10 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
       break;
     }
     case LD_REL: {
-      if (c == '<' && (size_t)(out_cur - dst->data) > bol &&
-          fe_eq(dst->data[bol], "#"))
-        break;
+      if (c == '<' && maybe_header) {
+        if (lex_maybe_header(dst->data+bol,(size_t)(out_cur-dst->data)-bol)) break;
+        maybe_header = false;
+      }
       unsigned char c1 = (unsigned char)p[1];
       unsigned ln = (unsigned)line + 1, col = (unsigned)(p - line_start) + 1;
       if (c1 == '=') {
@@ -665,9 +679,10 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
       }
       break;
     case LD_QUOTE: {
-      if (c == '"' && (size_t)(out_cur - dst->data) > bol &&
-          fe_eq(dst->data[bol], "#"))
-        break;
+      if (c == '"' && maybe_header) {
+        if (lex_maybe_header(dst->data+bol,(size_t)(out_cur-dst->data)-bol)) break;
+        maybe_header = false;
+      }
       const char *q = p + 1;
       while (*q && *q != '\n' && (unsigned char)*q != c) {
         if (*q == '\\') {
@@ -675,6 +690,19 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
           if (!*q || *q == '\n') break;
         }
         ++q;
+        /* Most literals are short; let libc find the next special byte
+         * only once the scalar scan has reached a longer segment. */
+        if ((size_t)(q-p)>=8) {
+          const char *reject = c=='"' ? "\n\\\"" : "\n\\'";
+          for (;;) {
+            q += strcspn(q,reject);
+            if (*q!='\\') break;
+            ++q;
+            if (!*q || *q=='\n') break;
+            ++q;
+          }
+          break;
+        }
       }
       if ((unsigned char)*q == c) {
         ++q;
@@ -947,6 +975,23 @@ bool fe_tokens_need_separator(const Tok *a,const Tok *b,unsigned dots) {
     /* Two single dots do not form a punctuation token. They must stay
        adjacent in e.g. .data..percpu, unless a third would form "...". */
     if(!strcmp(x,".") && ((dots>=2 && *y=='.') || digit((unsigned char)*y)))return true;
+    if (x[0] && !x[1]) {
+      unsigned char c=(unsigned char)*y;
+      /* The first-byte-only prefix cases; retain the complete punctuator
+       * list for longer tokens. '.' + '.' requires a third dot. */
+      switch(x[0]){
+      case '%': return c=='=' || c=='>' || c==':';
+      case '<': return c=='=' || c=='<' || c==':' || c=='%';
+      case '>': return c=='=' || c=='>';
+      case '-': return c=='=' || c=='-' || c=='>';
+      case '+': case '&': case '|': return c=='=' || c==(unsigned char)x[0];
+      case '=': case '!': case '*': case '/': case '^': return c=='=';
+      case '#': return c=='#';
+      case ':': return c==':' || c=='>';
+      case '.': return c=='.' && y[1]=='.';
+      default:return false;
+      }
+    }
     /* Common delimiters like ; ( ) , { } [ ] cannot start any multi-byte punctuator. */
     switch(x[0]) {
       case '%': case '.': case '<': case '>': case '-': case '+': case '=':
@@ -975,15 +1020,10 @@ static void asm_source_marker(FILE *out,SrcLoc at){
 static void print_tokens(FILE *out,const Tokens *tokens,bool asm_debug) {
   const Tok *prev=NULL; bool explicit_nl=false; unsigned dots=0;
   const char *path=NULL;unsigned line=0;
-  AirTokenVectorState state;
-  AirTokenStream stream=air_token_stream_vector(&state,tokens->data,tokens->len);
-  const Tok *t;
-  while((t=air_token_stream_peek(&stream))!=NULL) {
-    if(t->kind==T_NL) { explicit_nl=true; break; }
-    air_token_stream_next(&stream);
-  }
-  stream=air_token_stream_vector(&state,tokens->data,tokens->len);
-  while((t=air_token_stream_next(&stream))!=NULL) {
+  for(size_t i=0;i<tokens->len;i++)
+    if(tokens->data[i].kind==T_NL) {explicit_nl=true;break;}
+  for(size_t i=0;i<tokens->len;i++) {
+    const Tok *t=&tokens->data[i];
     if(t->kind==T_EOF)break;
     if(t->kind==T_PRAGMA) {
       if(prev)fputc('\n',out);
