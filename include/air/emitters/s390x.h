@@ -383,3 +383,92 @@ static inline void s390x_nnpa(AirS390xCode *s) {
   s390x_rre(s, 0xb93bu, 0, 0);               /* nnpa (0xB93B0000) */
   s390x_ri(s, 0xa7u, 1u, 0x4u, (int16_t)-2); /* brc 1, .-4 (retry while CC=3) */
 }
+
+/* Problem-state 4KB Move Page (MVPG, 0xB254): r0=0, r1=dst4k, r2=src4k. */
+static inline void s390x_mvpg(AirS390xCode *s, unsigned r1, unsigned r2) {
+  s390x_rre(s, 0xb254u, r1, r2);
+}
+
+/* RRD format (e.g. MADBR 0xB31E / MAEBR 0xB30E: r1 = r3 * r2 + r1). */
+static inline void s390x_rrd(AirS390xCode *s, uint16_t op, unsigned r1,
+                             unsigned r3, unsigned r2) {
+  uint32_t w = ((uint32_t)op << 16) | ((r1 & 15u) << 12) |
+               ((r3 & 15u) << 4) | (r2 & 15u);
+  s390x_emit32(s, w);
+}
+
+/* RXF format (e.g. MADB 0xED1E / MAEB 0xED0E: r1 = r3 * mem[b2+x2+d2] + r1). */
+static inline void s390x_rxf(AirS390xCode *s, uint8_t op1, uint8_t op2,
+                             unsigned r1, unsigned r3, unsigned x2,
+                             unsigned b2, unsigned d2) {
+  uint64_t w = ((uint64_t)op1 << 40) | ((uint64_t)(r3 & 15u) << 36) |
+               ((uint64_t)(x2 & 15u) << 32) | ((uint64_t)(b2 & 15u) << 28) |
+               ((uint64_t)(d2 & 0xfffu) << 16) | ((uint64_t)(r1 & 15u) << 12) |
+               op2;
+  s390x_emit48(s, w);
+}
+
+/* Vector string-search & z15/z17 helpers (VX / VXE2 / VEF3):
+ * VLBB, LCBB, VFEE/VFENE, VLGV, VLVG, VREP, VSTRS, VEVAL. */
+static inline void s390x_vrr_b(AirS390xCode *s, uint8_t op2, unsigned v1, unsigned v2,
+                               unsigned v3, unsigned m4, unsigned m5) {
+  unsigned rxb = s390x_vrxb(v1, v2, v3, 0);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(v1 & 15u) << 36) |
+               ((uint64_t)(v2 & 15u) << 32) | ((uint64_t)(v3 & 15u) << 28) |
+               ((uint64_t)(m5 & 15u) << 20) | ((uint64_t)(m4 & 15u) << 12) |
+               ((uint64_t)rxb << 8) | op2;
+  s390x_emit48(s, w);
+}
+static inline void s390x_lcbb(AirS390xCode *s, unsigned r1, unsigned b2, unsigned d2,
+                              unsigned m3) {
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(r1 & 15u) << 36) |
+               ((uint64_t)(b2 & 15u) << 28) | ((uint64_t)(d2 & 0xfffu) << 16) |
+               ((uint64_t)(m3 & 15u) << 12) | 0x27u;
+  s390x_emit48(s, w);
+}
+static inline void s390x_vlgv(AirS390xCode *s, unsigned r1, unsigned v3, unsigned b2,
+                              unsigned d2, unsigned m4) {
+  unsigned rxb = s390x_vrxb(0, v3, 0, 0);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(r1 & 15u) << 36) |
+               ((uint64_t)(v3 & 15u) << 32) | ((uint64_t)(b2 & 15u) << 28) |
+               ((uint64_t)(d2 & 0xfffu) << 16) | ((uint64_t)(m4 & 15u) << 12) |
+               ((uint64_t)rxb << 8) | 0x21u;
+  s390x_emit48(s, w);
+}
+static inline void s390x_vlvg(AirS390xCode *s, unsigned v1, unsigned r3, unsigned b2,
+                              unsigned d2, unsigned m4) {
+  unsigned rxb = s390x_vrxb(v1, 0, 0, 0);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(v1 & 15u) << 36) |
+               ((uint64_t)(r3 & 15u) << 32) | ((uint64_t)(b2 & 15u) << 28) |
+               ((uint64_t)(d2 & 0xfffu) << 16) | ((uint64_t)(m4 & 15u) << 12) |
+               ((uint64_t)rxb << 8) | 0x22u;
+  s390x_emit48(s, w);
+}
+static inline void s390x_vrep(AirS390xCode *s, unsigned v1, unsigned v3,
+                              uint16_t i2, unsigned m4) {
+  unsigned rxb = s390x_vrxb(v1, v3, 0, 0);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(v1 & 15u) << 36) |
+               ((uint64_t)(v3 & 15u) << 32) | ((uint64_t)i2 << 16) |
+               ((uint64_t)(m4 & 15u) << 12) | ((uint64_t)rxb << 8) | 0x4du;
+  s390x_emit48(s, w);
+}
+/* z15 VXE2 Vector String Search (VSTRS, 0xE78B, VRR-d). */
+static inline void s390x_vstrs(AirS390xCode *s, unsigned v1, unsigned v2,
+                               unsigned v3, unsigned v4, unsigned m5, unsigned m6) {
+  unsigned rxb = s390x_vrxb(v1, v2, v3, v4);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(v1 & 15u) << 36) |
+               ((uint64_t)(v2 & 15u) << 32) | ((uint64_t)(v3 & 15u) << 28) |
+               ((uint64_t)(m5 & 15u) << 24) | ((uint64_t)(m6 & 15u) << 20) |
+               ((uint64_t)(v4 & 15u) << 12) | ((uint64_t)rxb << 8) | 0x8bu;
+  s390x_emit48(s, w);
+}
+/* z17 arch15 VEF3 Vector Evaluate (VEVAL, 0xE788, VRI-k): 3-input boolean LUT. */
+static inline void s390x_veval(AirS390xCode *s, unsigned v1, unsigned v2,
+                               unsigned v3, unsigned v4, uint8_t i5) {
+  unsigned rxb = s390x_vrxb(v1, v2, v3, v4);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(v1 & 15u) << 36) |
+               ((uint64_t)(v2 & 15u) << 32) | ((uint64_t)(v3 & 15u) << 28) |
+               ((uint64_t)i5 << 16) | ((uint64_t)(v4 & 15u) << 12) |
+               ((uint64_t)rxb << 8) | 0x88u;
+  s390x_emit48(s, w);
+}

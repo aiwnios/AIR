@@ -106,9 +106,9 @@ static unsigned air_cpu_detect(void) {
 #elif defined(__s390x__) && defined(__linux__)
   unsigned long hwcap = getauxval(AT_HWCAP);
   /* HWCAP_S390_STFLE (4 = bit 2): userspace STFLE reads facility bits. */
+  uint64_t fac[4] = {0, 0, 0, 0};
   if (hwcap & (1ul << 2)) {
-    uint64_t fac[2] = {0, 0};
-    register uint64_t r0 __asm__("0") = 1; /* 2 doublewords (n-1 = 1) */
+    register uint64_t r0 __asm__("0") = 3; /* 4 doublewords (bits 0..255) */
     __asm__ __volatile__(".insn s,0xb2b00000,%0" /* stfle 0(%0) */
                          : "=Q"(fac), "+d"(r0)
                          :
@@ -125,6 +125,8 @@ static unsigned air_cpu_detect(void) {
     features |= AIR_CPU_S390_VX;
     if (hwcap & (1ul << 13)) features |= AIR_CPU_S390_VXE;
     if (hwcap & (1ul << 15)) features |= AIR_CPU_S390_VXE2;
+    if (fac[3] & (UINT64_C(1) << (63u - (198u - 192u))))
+      features |= AIR_CPU_S390_VEF3; /* bit 198: z17 (arch15) Vector Enhancements 3 */
   }
 #endif
   return features;

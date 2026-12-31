@@ -542,10 +542,11 @@ enum {
   AIR_FEATURE_S390_VX       = 1u << 17,
   AIR_FEATURE_S390_VXE      = 1u << 18,
   AIR_FEATURE_S390_VXE2     = 1u << 19,
+  AIR_FEATURE_S390_VEF3     = 1u << 20,
 };
 /* Every AIR_FEATURE_* bit is a distinct bit at or below the last one. */
 #define AIR_FEATURE_KNOWN_MASK \
-  ((uint32_t)AIR_FEATURE_S390_VXE2 | ((uint32_t)AIR_FEATURE_S390_VXE2 - 1u))
+  ((uint32_t)AIR_FEATURE_S390_VEF3 | ((uint32_t)AIR_FEATURE_S390_VEF3 - 1u))
 #if AIR_EXPERIMENTAL_E2K_SSA
 enum { AIR_E2K_SSA_FRAME = 1u };
 #endif

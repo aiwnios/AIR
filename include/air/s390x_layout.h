@@ -192,6 +192,7 @@ static int s390x_clobbers(AirOp op) {
   return op == AIR_CALL || op == AIR_RAW_ASM || op == AIR_BOUNDS_CHECK ||
          op == AIR_ATOMIC_RMW || op == AIR_ATOMIC_CAS || op == AIR_BITOP ||
          op == AIR_MEMSET_SMALL || op == AIR_MEMCMP_SMALL ||
+         op == AIR_STRLEN || op == AIR_MEMCHR ||
          op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM ||
          op == AIR_V128_FMA_ACCUM_MEM || op == AIR_U2F || op == AIR_F2U;
 }
@@ -1410,6 +1411,39 @@ static int s390x_float_value(S390xLayout *l, unsigned id) {
     s390x_fp_arith(s, v->op, dst, fa, fb, single, ftmp);
     break;
   }
+  case AIR_FMA: {
+    /* Native z/Architecture single-rounding IEEE-754 FMA: MADBR (f64) / MAEBR (f32).
+     * Computes dst = v->a * v->b + v->c without clobbering aliased operands. */
+    unsigned fa = s390x_float_operand(l, v->a, l->ftmp0);
+    unsigned fb = s390x_float_operand(l, v->b, l->ftmp1);
+    unsigned acc = dst;
+    if (acc == fa || acc == fb) {
+      if (l->ftmp0 != fa && l->ftmp0 != fb) acc = l->ftmp0;
+      else if (l->ftmp1 != fa && l->ftmp1 != fb) acc = l->ftmp1;
+      else {
+        /* Both ftmp0 & ftmp1 hold fa/fb: spill fb to the 16B scratch slot and use MADB/MAEB! */
+        s390x_stack(l, 0, fb, l->saved, 1);
+        acc = fb;
+        unsigned fc = s390x_float_operand(l, v->c, acc);
+        if (fc != acc) s390x_rr(s, 0x28u, acc, fc); /* ldr acc, fc */
+        unsigned off = l->saved;
+        if (off < 4096u) {
+          s390x_rxf(s, 0xedu, single ? 0x0eu : 0x1eu, acc, fa, 0u, l->sp, off);
+        } else {
+          s390x_imm(s, l->tmp, (int64_t)off);
+          s390x_rre(s, 0xb908u, l->tmp, l->sp);
+          s390x_rxf(s, 0xedu, single ? 0x0eu : 0x1eu, acc, fa, 0u, l->tmp, 0u);
+        }
+        if (acc != dst) s390x_rr(s, 0x28u, dst, acc);
+        break;
+      }
+    }
+    unsigned fc = s390x_float_operand(l, v->c, acc);
+    if (fc != acc) s390x_rr(s, 0x28u, acc, fc); /* ldr acc, fc */
+    s390x_rrd(s, single ? 0xb30eu : 0xb31eu, acc, fa, fb); /* maebr / madbr */
+    if (acc != dst) s390x_rr(s, 0x28u, dst, acc);
+    break;
+  }
   case AIR_FCONVERT: {
     unsigned fa = s390x_float_operand(l, v->a, l->ftmp0);
     s390x_rre(s, single ? 0xb344u : 0xb304u, dst, fa); /* ledbr / ldebr */
@@ -1797,11 +1831,19 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     break;
   }
   case AIR_SEG_LOAD: {
-    /* Linux s390x stores the 64-bit thread pointer in access regs a0:a1. */
-    s390x_rre(s, 0xb24fu, x, 0);            /* ear x, %a0 */
-    s390x_rsy(s, 0xebu, 0x0du, x, x, 0, 32); /* sllg x, x, 32 */
-    s390x_rre(s, 0xb24fu, x, 1);            /* ear x, %a1 */
-    s390x_mem(s, 1, x, x, (int64_t)v->imm, 8, 0, 0, l->tmp);
+    if (v->imm == 0) {
+      /* Direct user Access Register Fs (a2:a3) / Gs (a4:a5): zero memory loads. */
+      unsigned ar = v->aux ? 4u : 2u;
+      s390x_rre(s, 0xb24fu, x, ar);            /* ear x, %a2 / %a4 */
+      s390x_rsy(s, 0xebu, 0x0du, x, x, 0, 32); /* sllg x, x, 32 */
+      s390x_rre(s, 0xb24fu, x, ar + 1u);       /* ear x, %a3 / %a5 */
+    } else {
+      /* Standard Linux s390x ELF thread pointer in access regs a0:a1 + offset. */
+      s390x_rre(s, 0xb24fu, x, 0);            /* ear x, %a0 */
+      s390x_rsy(s, 0xebu, 0x0du, x, x, 0, 32); /* sllg x, x, 32 */
+      s390x_rre(s, 0xb24fu, x, 1);            /* ear x, %a1 */
+      s390x_mem(s, 1, x, x, (int64_t)v->imm, 8, 0, 0, l->tmp);
+    }
     break;
   }
   case AIR_ATOMIC_RMW: {
@@ -1898,8 +1940,8 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     case AIR_LANE_ADD:   s390x_vrr_c(s, 0xf3u, 16u, 16u, 17u, es); break;
     case AIR_LANE_SUB:   s390x_vrr_c(s, 0xf7u, 16u, 16u, 17u, es); break;
     case AIR_LANE_MUL:
-      if (es > 2u) return 0;
-      s390x_vrr_c(s, 0xa2u, 16u, 16u, 17u, es); /* vml */
+      if (es > 2u && !(es == 3u && (tf & AIR_FEATURE_S390_VEF3))) return 0;
+      s390x_vrr_c(s, 0xa2u, 16u, 16u, 17u, es); /* vml (es=3 VMLG on z17 VEF3) */
       break;
     case AIR_LANE_MIN_S: s390x_vrr_c(s, 0xfeu, 16u, 16u, 17u, es); break;
     case AIR_LANE_MAX_S: s390x_vrr_c(s, 0xffu, 16u, 16u, 17u, es); break;
@@ -1930,6 +1972,11 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     case AIR_LANE_CMPSGT:
       s390x_vrr_c(s, 0xfbu, 16u, 16u, 17u, es); /* vch */
       break;
+    case AIR_LANE_CMPSGE:
+      s390x_vrr_c(s, 0xfbu, 18u, 16u, 17u, es); /* vch v18, v16, v17 */
+      s390x_vrr_c(s, 0xf8u, 16u, 16u, 17u, es); /* vceq v16, v16, v17 */
+      s390x_vrr_c(s, 0x6au, 16u, 16u, 18u, 0);  /* vo v16, v16, v18 */
+      break;
     default: return 0;
     }
     s390x_vrx(s, 0x0eu, 16u, x, 0, 0); /* vst v16, 0(x) */
@@ -1958,6 +2005,102 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
      * CC 0 = equal; CC 1/2 (mask 6) = unequal -> returns 0 if equal, 1 if diff. */
     s390x_clc(s, sz, x, 0u, y, 0u);
     s390x_setcc_tf(s, x, 6u, l->f->target_features);
+    break;
+  }
+  case AIR_STRLEN: {
+    /* Hardware strlen:
+     * - z13+ VX: page-safe 16B SIMD loop (VLBB+LCBB+VFEEZBS+VLGVB).
+     * - z10 baseline: native SRST (0xB25E) hardware string search. */
+    unsigned cur = 3u, src = 2u;
+    s390x_mov(s, src, x);
+    s390x_mov(s, cur, src);
+    if (l->f->target_features & AIR_FEATURE_S390_VX) {
+      unsigned loop_at = s->len;
+      s390x_vrx(s, 0x07u, 16u, cur, 0u, 6u);      /* vlbb v16, 0(cur), 6 (4KB boundary) */
+      s390x_lcbb(s, 1u, cur, 0u, 6u);             /* lcbb r1, 0(cur), 6 (1..16 valid bytes) */
+      s390x_vrr_b(s, 0x81u, 16u, 16u, 16u, 0u, 2u); /* vfenezb v16, v16, v16 */
+      s390x_vlgv(s, x, 16u, 0u, 7u, 0u);          /* vlgvb x, v16, 7 */
+      s390x_rre(s, 0xb921u, x, 1u);               /* clgr x, r1 */
+      unsigned br_found = s->len;
+      s390x_ri(s, 0xa7u, 4u, 0x4u, 0);            /* brc 4 (jl), found */
+      s390x_rre(s, 0xb908u, cur, 1u);             /* agr cur, r1 */
+      int16_t back = (int16_t)(((int)loop_at - (int)s->len) / 2);
+      s390x_ri(s, 0xa7u, 15u, 0x4u, back);        /* brc 15 (j), loop */
+      unsigned found_at = s->len;
+      int16_t fwd = (int16_t)(((int)found_at - (int)br_found) / 2);
+      s->bytes[br_found + 2] = (uint8_t)((fwd >> 8) & 0xffu);
+      s->bytes[br_found + 3] = (uint8_t)(fwd & 0xffu);
+      s390x_rre(s, 0xb909u, cur, src);            /* sgr cur, src */
+      s390x_rre(s, 0xb908u, cur, x);              /* agr cur, x */
+      s390x_mov(s, x, cur);
+    } else {
+      s390x_imm(s, 0u, 0);                        /* r0 = 0 (NUL) */
+      s390x_imm(s, x, 0);                         /* x = 0 (unbounded scan end) */
+      s390x_rre(s, 0xb25eu, x, cur);              /* srst x, cur */
+      s390x_ri(s, 0xa7u, 1u, 0x4u, (int16_t)-2);  /* brc 1 (jo), .-4 */
+      s390x_rre(s, 0xb909u, x, src);              /* sgr x, src */
+    }
+    break;
+  }
+  case AIR_MEMCHR: {
+    /* Hardware memchr(ptr=x, byte=y, len=v->c):
+     * - z13+ VX: page-safe 16B SIMD loop (VLBB+LCBB+VREPB+VFEEB+VLGVB).
+     * - z10 baseline: native SRST (0xB25E) hardware string search. */
+    unsigned cur = 2u, end = 3u;
+    s390x_read(l, v->c, end);                     /* end = len (read before cur clobber) */
+    s390x_mov(s, cur, x);
+    if (l->f->target_features & AIR_FEATURE_S390_VX) {
+      s390x_rre(s, 0xb902u, end, end);            /* ltgr rem, rem */
+      unsigned br_empty = s->len;
+      s390x_ri(s, 0xa7u, 8u, 0x4u, 0);            /* brc 8 (je), notfound */
+      s390x_vlvg(s, 17u, y, 0u, 0u, 0u);          /* vlvgb v17, y, 0 */
+      s390x_vrep(s, 17u, 17u, 0u, 0u);            /* vrepb v17, v17, 0 */
+      unsigned loop_at = s->len;
+      s390x_vrx(s, 0x07u, 16u, cur, 0u, 6u);      /* vlbb v16, 0(cur), 6 (4KB boundary) */
+      s390x_lcbb(s, 1u, cur, 0u, 6u);             /* lcbb r1, 0(cur), 6 (1..16 valid) */
+      s390x_rre(s, 0xb921u, 1u, end);             /* clgr r1, rem */
+      s390x_ri(s, 0xa7u, 4u, 0x4u, 4);            /* brc 4 (jl), +8 (skip lgr) */
+      s390x_mov(s, 1u, end);                      /* r1 = rem (4B lgr) */
+      s390x_vrr_b(s, 0x80u, 16u, 16u, 17u, 0u, 0u); /* vfeeb v16, v16, v17 */
+      s390x_vlgv(s, x, 16u, 0u, 7u, 0u);          /* vlgvb x, v16, 7 */
+      s390x_rre(s, 0xb921u, x, 1u);               /* clgr x, r1 */
+      unsigned br_found = s->len;
+      s390x_ri(s, 0xa7u, 4u, 0x4u, 0);            /* brc 4 (jl), found */
+      s390x_rre(s, 0xb908u, cur, 1u);             /* agr cur, r1 */
+      s390x_rre(s, 0xb909u, end, 1u);             /* sgr rem, r1 (sets CC=0 if 0) */
+      int16_t back = (int16_t)(((int)loop_at - (int)s->len) / 2);
+      s390x_ri(s, 0xa7u, 7u, 0x4u, back);         /* brc 7 (jne), loop */
+      unsigned nf_at = s->len;
+      int16_t empty_fwd = (int16_t)(((int)nf_at - (int)br_empty) / 2);
+      s->bytes[br_empty + 2] = (uint8_t)((empty_fwd >> 8) & 0xffu);
+      s->bytes[br_empty + 3] = (uint8_t)(empty_fwd & 0xffu);
+      s390x_imm(s, x, 0);                         /* not found -> NULL */
+      unsigned br_done = s->len;
+      s390x_ri(s, 0xa7u, 15u, 0x4u, 0);           /* brc 15 (j), done */
+      unsigned found_at = s->len;
+      int16_t fwd = (int16_t)(((int)found_at - (int)br_found) / 2);
+      s->bytes[br_found + 2] = (uint8_t)((fwd >> 8) & 0xffu);
+      s->bytes[br_found + 3] = (uint8_t)(fwd & 0xffu);
+      s390x_rre(s, 0xb908u, x, cur);              /* agr x, cur */
+      unsigned done_at = s->len;
+      int16_t dfwd = (int16_t)(((int)done_at - (int)br_done) / 2);
+      s->bytes[br_done + 2] = (uint8_t)((dfwd >> 8) & 0xffu);
+      s->bytes[br_done + 3] = (uint8_t)(dfwd & 0xffu);
+    } else {
+      s390x_ri(s, 0xa5u, y, 0x7u, 0x00ff);        /* nill y, 0xff */
+      s390x_mov(s, 0u, y);                        /* r0 = needle byte */
+      s390x_rre(s, 0xb908u, end, cur);            /* agr end, cur */
+      s390x_rre(s, 0xb25eu, end, cur);            /* srst end, cur */
+      s390x_ri(s, 0xa7u, 1u, 0x4u, (int16_t)-2);  /* brc 1 (jo), .-4 */
+      unsigned br_found = s->len;
+      s390x_ri(s, 0xa7u, 4u, 0x4u, 0);            /* brc 4 (CC=1 found), found */
+      s390x_imm(s, end, 0);                       /* not found -> NULL */
+      unsigned found_at = s->len;
+      int16_t fwd = (int16_t)(((int)found_at - (int)br_found) / 2);
+      s->bytes[br_found + 2] = (uint8_t)((fwd >> 8) & 0xffu);
+      s->bytes[br_found + 3] = (uint8_t)(fwd & 0xffu);
+      s390x_mov(s, x, end);
+    }
     break;
   }
   case AIR_CALL:

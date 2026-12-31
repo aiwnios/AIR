@@ -1186,10 +1186,115 @@ static void test_abi_profile_consumption(void) {
   air_machine_code_dispose(&native);
 }
 
+static void test_string_ops(void) {
+  uint8_t pf1[1] = {0}, pf3[3] = {0, 0, 0};
+  AirCompileError err = {0};
+
+  /* AIR_STRLEN z10 baseline -> SRST (0xB25E) */
+  AirValue vs[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_STRLEN, .type = AIR_U64, .a = 0},
+  };
+  AirBlock bs[] = {{.start = 0, .end = 2, .result = 1, .exit = AIR_RET}};
+  AirFunction f_srst = {AIR_LITERAL(vs, bs), .param_f64 = pf1, .argc = 1};
+  AirMachineCode mc_srst = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f_srst, &mc_srst, NULL, &err));
+  const uint8_t srst_op[] = {0xb2, 0x5e};
+  assert(find_bytes(mc_srst.bytes, mc_srst.size, srst_op, sizeof srst_op));
+
+  /* AIR_STRLEN z13+ VX -> VLBB (0xE7..0x07) + LCBB (0xE7..0x27) + VFENEZB (0xE7..0x81) */
+  AirFunction f_vx = {AIR_LITERAL(vs, bs), .param_f64 = pf1, .argc = 1,
+                      .target_features = AIR_FEATURE_S390_VX};
+  AirMachineCode mc_vx = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f_vx, &mc_vx, NULL, &err));
+  assert(mc_vx.size > mc_srst.size &&
+         !find_bytes(mc_vx.bytes, mc_vx.size, srst_op, sizeof srst_op));
+
+  /* AIR_MEMCHR -> SRST (0xB25E) on z10, VLBB+VFEEB on z13+ VX */
+  AirValue vm[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 2},
+    {.op = AIR_MEMCHR, .type = AIR_U64, .a = 0, .b = 1, .c = 2},
+  };
+  AirBlock bm[] = {{.start = 0, .end = 4, .result = 3, .exit = AIR_RET}};
+  AirFunction f_mc = {AIR_LITERAL(vm, bm), .param_f64 = pf3, .argc = 3};
+  AirMachineCode mc_memchr = {0}, mc_memchr_vx = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f_mc, &mc_memchr, NULL, &err));
+  assert(find_bytes(mc_memchr.bytes, mc_memchr.size, srst_op, sizeof srst_op));
+  f_mc.target_features = AIR_FEATURE_S390_VX;
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f_mc, &mc_memchr_vx, NULL, &err));
+  assert(!find_bytes(mc_memchr_vx.bytes, mc_memchr_vx.size, srst_op, sizeof srst_op));
+
+  /* Scalar AIR_FMA -> MADBR (0xB31E) */
+  uint8_t pf3f[3] = {1, 1, 1};
+  AirValue vf[] = {
+    {.op = AIR_ARG, .type = AIR_F64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_F64, .imm = 1},
+    {.op = AIR_ARG, .type = AIR_F64, .imm = 2},
+    {.op = AIR_FMA, .type = AIR_F64, .a = 0, .b = 1, .c = 2},
+  };
+  AirFunction f_fma = {AIR_LITERAL(vf, bm), .param_f64 = pf3f, .argc = 3};
+  AirMachineCode mc_fma = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f_fma, &mc_fma, NULL, &err));
+  const uint8_t madbr_op[] = {0xb3, 0x1e};
+  assert(find_bytes(mc_fma.bytes, mc_fma.size, madbr_op, sizeof madbr_op));
+
+  /* z17 arch15 VEF3 2x64b integer vector multiply (VMLG: E7..A2 with M4=3) */
+  AirValue vmul[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 2},
+    {.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = 0, .b = 1, .c = 2,
+     .aux = AIR_LANE_MUL, .imm = 8},
+  };
+  AirFunction f_vmlg = {AIR_LITERAL(vmul, bm), .param_f64 = pf3, .argc = 3,
+                        .target_features = AIR_FEATURE_S390_VX | AIR_FEATURE_S390_VEF3};
+  AirMachineCode mc_vmlg = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f_vmlg, &mc_vmlg, NULL, &err));
+  /* Without VEF3, 64-bit VML is rejected cleanly. */
+  f_vmlg.target_features = AIR_FEATURE_S390_VX;
+  AirMachineCode mc_vmlg_fail = {0};
+  assert(!air_compile_detailed(AIR_TARGET_S390X, &f_vmlg, &mc_vmlg_fail, NULL, &err));
+
+  /* Zero-memory-load Access Register Fs (a2:a3) via AIR_SEG_LOAD(imm=0) */
+  AirValue vseg[] = {{.op = AIR_SEG_LOAD, .type = AIR_U64, .aux = 0, .imm = 0}};
+  AirBlock bseg[] = {{.start = 0, .end = 1, .result = 0, .exit = AIR_RET}};
+  AirFunction f_seg = {AIR_LITERAL(vseg, bseg)};
+  AirMachineCode mc_seg = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f_seg, &mc_seg, NULL, &err));
+  const uint8_t ear_op[] = {0xb2, 0x4f};
+  assert(find_bytes(mc_seg.bytes, mc_seg.size, ear_op, sizeof ear_op));
+
+  /* z17 arch15 emitter sanity: VEVAL, VSTRS, MVPG */
+  AirS390xCode z17 = {0};
+  s390x_veval(&z17, 16, 17, 18, 19, 0x17);
+  s390x_vstrs(&z17, 19, 16, 17, 18, 0, 2);
+  s390x_mvpg(&z17, 2, 3);
+  assert(!z17.failed && z17.len == 16);
+  const uint8_t want_veval[6] = {0xe7, 0x01, 0x20, 0x17, 0x3f, 0x88};
+  const uint8_t want_vstrs[6] = {0xe7, 0x30, 0x10, 0x20, 0x2f, 0x8b};
+  const uint8_t want_mvpg[4]  = {0xb2, 0x54, 0x00, 0x23};
+  assert(memcmp(z17.bytes, want_veval, 6) == 0);
+  assert(memcmp(z17.bytes + 6, want_vstrs, 6) == 0);
+  assert(memcmp(z17.bytes + 12, want_mvpg, 4) == 0);
+  free(z17.bytes);
+
+  air_machine_code_dispose(&mc_srst);
+  air_machine_code_dispose(&mc_vx);
+  air_machine_code_dispose(&mc_memchr);
+  air_machine_code_dispose(&mc_memchr_vx);
+  air_machine_code_dispose(&mc_fma);
+  air_machine_code_dispose(&mc_vmlg);
+  air_machine_code_dispose(&mc_vmlg_fail);
+  air_machine_code_dispose(&mc_seg);
+}
+
 int main(void) {
   test_codegen_and_encoding();
   test_scalar_encoding_and_qemu();
   test_abi_profile_consumption();
+  test_string_ops();
 #if defined(__linux__)
   test_live_qemu_execution();
   test_raw_asm_and_pins();

@@ -93,9 +93,9 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
       return air_compile_fail(error,"semantic C variadic traversal requires typed ABI lowering",
                               (unsigned)f->v[i].line);
     if (f->v[i].op==AIR_FMA &&
-        target!=AIR_TARGET_AARCH64 && target!=AIR_TARGET_RV64 &&
+        target!=AIR_TARGET_AARCH64 && target!=AIR_TARGET_RV64 && target!=AIR_TARGET_S390X &&
         !(target==AIR_TARGET_X64_SYSV && relocs && (f->target_features & AIR_FEATURE_X64_FMA3_AOT) && !f->x64_no_sse))
-      return air_compile_fail(error,"explicit IEEE FMA requires AArch64, RV64GC or x64 SysV FMA3 AOT target",
+      return air_compile_fail(error,"explicit IEEE FMA requires AArch64, RV64GC, s390x or x64 SysV FMA3 AOT target",
                               (unsigned)f->v[i].line);
   }
   for(unsigned i=0;i<f->nv;++i)
