@@ -404,12 +404,12 @@ static int s390x_allocate(S390xLayout *l) {
   l->fp_ret = l->abi.fp_ret;
   memset(l->var_reg, -1, sizeof l->var_reg);
   l->var_reg_mask = 0;
-  /* GPR SSA pool {r7..r10} is strictly disjoint from ABI arg/ret regs {r2..r6}
-   * and scratch regs {r0, r1, r12, r13}, and callee-saved across calls.
-   * FPR SSA pool {f1, f3} is disjoint from ABI FP regs {f0, f2, f4, f6} and
-   * FP scratch {f5, f7}, while staying caller-saved (never touching f8..f15). */
-  static const unsigned gpr_pool[] = {7, 8, 9, 10};
-  static const unsigned fpr_pool[] = {1, 3};
+  /* GPR SSA pool: {r7..r10} callee-saved across calls + {r6, r4, r5, r3, r2}
+   * for pre-barrier intervals not overlapping live incoming args (9 GPRs total!).
+   * FPR SSA pool: {f1, f3} call-local + {f2, f4, f6, f0} pre-barrier not
+   * overlapping live incoming FP args (6 caller-saved FPRs total, zero save/restore). */
+  static const unsigned gpr_pool[] = {7, 8, 9, 10, 6, 4, 5, 3, 2};
+  static const unsigned fpr_pool[] = {1, 3, 2, 4, 6, 0};
   unsigned out = 0;
   a->slots = 0;
   for (unsigned c = 0; c < f->ncalls; c++) {
@@ -426,6 +426,17 @@ static int s390x_allocate(S390xLayout *l) {
   s390x_fuse_cmp_jnz(f, a);
   s390x_plan_addr_folding(f, a);
   s390x_plan_args(l);
+  uint32_t live_gpr_arg_mask = 0, live_fpr_arg_mask = 0;
+  for (unsigned ai = 0; ai < 32u; ai++) {
+    if (!(l->arg_live_mask & (1u << ai))) continue;
+    if (l->arg_live_fp[ai]) live_fpr_arg_mask |= 1u << l->arg_live_reg[ai];
+    else live_gpr_arg_mask |= 1u << l->arg_live_reg[ai];
+  }
+  uint32_t gpr_ban_mask = live_gpr_arg_mask;
+  if (l->abi.explicit_profile)
+    gpr_ban_mask |= (1u << 6) | (1u << 4) | (1u << 5) | (1u << 3) | (1u << 2);
+  uint32_t fpr_ban_mask = live_fpr_arg_mask;
+  if (l->abi.explicit_profile) fpr_ban_mask |= (1u << 0) | (1u << 2) | (1u << 4) | (1u << 6);
 
   /* Use shared AirLoopInfo loop-depth analysis (scales beyond 64 blocks) to
    * drive AirVar register promotion and SSA spill-cost weighting. */
@@ -489,7 +500,8 @@ static int s390x_allocate(S390xLayout *l) {
 
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    unsigned busy[4] = {0}, owner[4] = {0}, fp_busy[2] = {0}, slots = 0, barrier = 0;
+    unsigned busy[9] = {0}, owner[9] = {0}, fp_busy[6] = {0}, fp_owner[6] = {0};
+    unsigned slots = 0, barrier = 0;
     unsigned loop_mult = depths ? (1u << (depths[k] > 4u ? 4u : depths[k])) : 1u;
     for (unsigned i = b->start; i < b->end; i++) {
       if (barrier <= i) {
@@ -502,19 +514,43 @@ static int s390x_allocate(S390xLayout *l) {
           a->last[i] <= i + 1 || f->v[i].op == AIR_IMM)
         continue;
       int call_local = a->last[i] <= barrier + 1;
+      int pre_barrier = (barrier >= b->end) || (a->last[i] <= barrier);
       if (f->v[i].type == AIR_F64) {
         if (call_local) {
           for (unsigned r = 0; r < sizeof fpr_pool / sizeof *fpr_pool; r++) {
+            unsigned freg = fpr_pool[r];
+            if ((r >= 2u && !pre_barrier) || (fpr_ban_mask & (1u << freg))) continue;
             if (fp_busy[r] > i + 1) continue;
-            a->reg[i] = (int)fpr_pool[r];
+            a->reg[i] = (int)freg;
             fp_busy[r] = a->last[i];
+            fp_owner[r] = i;
             break;
+          }
+          if (a->reg[i] < 0 && use_cnt) {
+            unsigned my_cost = (use_cnt[i] ? use_cnt[i] : 1u) * loop_mult;
+            unsigned best_r = 6, worst_cost = my_cost;
+            for (unsigned r = 0; r < sizeof fpr_pool / sizeof *fpr_pool; r++) {
+              unsigned freg = fpr_pool[r];
+              if ((r >= 2u && !pre_barrier) || (fpr_ban_mask & (1u << freg))) continue;
+              unsigned old_v = fp_owner[r];
+              unsigned old_cost = (use_cnt[old_v] ? use_cnt[old_v] : 1u) * loop_mult;
+              if (old_cost < worst_cost) { worst_cost = old_cost; best_r = r; }
+            }
+            if (best_r < 6) {
+              unsigned evicted = fp_owner[best_r];
+              a->reg[evicted] = -1;
+              a->spill[evicted] = (int)slots++;
+              a->reg[i] = (int)fpr_pool[best_r];
+              fp_busy[best_r] = a->last[i];
+              fp_owner[best_r] = i;
+            }
           }
         }
       } else {
         for (unsigned r = 0; r < sizeof gpr_pool / sizeof *gpr_pool; r++) {
           unsigned reg = gpr_pool[r];
-          if (s390x_pinned(f, reg) || (l->var_reg_mask & (1u << reg))) continue;
+          if ((r >= 4u && !pre_barrier) || s390x_pinned(f, reg) ||
+              (l->var_reg_mask & (1u << reg)) || (gpr_ban_mask & (1u << reg))) continue;
           if (busy[r] > i + 1) continue;
           a->reg[i] = (int)reg;
           busy[r] = a->last[i];
@@ -524,10 +560,11 @@ static int s390x_allocate(S390xLayout *l) {
         /* Loop-depth & use-count weighted eviction when GPR pool is full. */
         if (a->reg[i] < 0 && use_cnt) {
           unsigned my_cost = (use_cnt[i] ? use_cnt[i] : 1u) * loop_mult;
-          unsigned best_r = 4, worst_cost = my_cost;
+          unsigned best_r = 9, worst_cost = my_cost;
           for (unsigned r = 0; r < sizeof gpr_pool / sizeof *gpr_pool; r++) {
             unsigned reg = gpr_pool[r];
-            if (s390x_pinned(f, reg) || (l->var_reg_mask & (1u << reg))) continue;
+            if ((r >= 4u && !pre_barrier) || s390x_pinned(f, reg) ||
+                (l->var_reg_mask & (1u << reg)) || (gpr_ban_mask & (1u << reg))) continue;
             unsigned old_v = owner[r];
             unsigned old_cost = (use_cnt[old_v] ? use_cnt[old_v] : 1u) * loop_mult;
             if (old_cost < worst_cost) {
@@ -535,7 +572,7 @@ static int s390x_allocate(S390xLayout *l) {
               best_r = r;
             }
           }
-          if (best_r < 4) {
+          if (best_r < 9) {
             unsigned old_v = owner[best_r];
             a->reg[old_v] = -1;
             a->spill[old_v] = (int)slots++;
