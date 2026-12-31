@@ -6,11 +6,30 @@
 /* Native producers resolve policies once per TU, never modify the process
  * environment. Unmarked library/tier callers retain the old exact-1 knobs.
  * A NULL legacy name denotes a typed-only option. */
+static inline int air_native_cross_legacy_mask(void) {
+  static int mask = -1;
+  int m = __atomic_load_n(&mask, __ATOMIC_ACQUIRE);
+  if (__builtin_expect(m >= 0, 1)) return m;
+  const char *s0 = getenv("AIR_CROSS_SSA");
+  const char *s1 = getenv("AIR_CROSS_SSA_ALLOC");
+  const char *s2 = getenv("AIR_CROSS_SSA_SIMD");
+  m = ((s0 && !strcmp(s0, "1")) ? 1 : 0) |
+      ((s1 && !strcmp(s1, "1")) ? 2 : 0) |
+      ((s2 && !strcmp(s2, "1")) ? 4 : 0);
+  __atomic_store_n(&mask, m, __ATOMIC_RELEASE);
+  return m;
+}
+
 static inline int air_native_cross_enabled(const AirFunction *f,AirOptFeatureId id,const char *legacy) {
   if (f->x64_opt_flags & AIR_OPT_FEATURES)
     return air_function_feature_enabled(f,id);
-  const char *value=legacy?getenv(legacy):NULL;
-  return value && !strcmp(value,"1");
+  if (!legacy) return 0;
+  int m = air_native_cross_legacy_mask();
+  if (!strcmp(legacy, "AIR_CROSS_SSA")) return (m & 1) != 0;
+  if (!strcmp(legacy, "AIR_CROSS_SSA_ALLOC")) return (m & 2) != 0;
+  if (!strcmp(legacy, "AIR_CROSS_SSA_SIMD")) return (m & 4) != 0;
+  const char *value = getenv(legacy);
+  return value && !strcmp(value, "1");
 }
 
 /* Stable identities across AIR scheduling. Apter indices refer to the

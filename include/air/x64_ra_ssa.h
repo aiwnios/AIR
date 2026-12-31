@@ -132,7 +132,10 @@ static int x64ra_prepare(X64Ra *p,AirCross *x,AirCrossLower *l) {
   for(unsigned j=0;j<f->nasms;j++)if(air_x64_elf_label(f->asms+j))has_elf_label=1;
   if(has_elf_label&&!air_closed_elf_labels_after_valid(f,NULL))return 0;
   if(!x64_cross_collapse(x)||(!p->freq.consistent&&!x64_region_freq_build_mode(f,&x->graph,&p->freq,1)))return 0;
-  p->x=x;p->l=l;const char *trace=getenv("AIR_RA_TRACE");p->trace=trace?(trace[0]=='3'?3:trace[0]=='2'?2:1):0;
+  static int ra_trace_cached=-1;
+  int rt=__atomic_load_n(&ra_trace_cached,__ATOMIC_ACQUIRE);
+  if(__builtin_expect(rt<0,0)){const char *tr=getenv("AIR_RA_TRACE");rt=tr?(tr[0]=='3'?3:tr[0]=='2'?2:1):0;__atomic_store_n(&ra_trace_cached,rt,__ATOMIC_RELEASE);}
+  p->x=x;p->l=l;p->trace=rt;
   p->opaque=x->max_id+1u;p->frames=p->opaque+f->nvars;p->extra=p->frames+X64_FRAME_WORDS;
   /* Allocate true objects before making the block-local selector view. */
   /* Until now only an estimate was available. Charge actual expanded SSA

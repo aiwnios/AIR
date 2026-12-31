@@ -2166,7 +2166,10 @@ static inline int air_ssa_optimize_borrowed_impl(AirSsa *ssa,
    * can skip initial dead pruning, retaining unused comparisons that look
    * like extra users of a guard. Restore that proof prerequisite only for
    * this explicit trial, before building or borrowing AA facts. */
-  bool interval_trial = c.enable_sccp && getenv("AIR_SSA_INTERVAL_GUARD_TRIAL");
+  static int ig_trial_cached = -1;
+  int igt = __atomic_load_n(&ig_trial_cached, __ATOMIC_ACQUIRE);
+  if (__builtin_expect(igt < 0, 0)) { igt = getenv("AIR_SSA_INTERVAL_GUARD_TRIAL") != NULL; __atomic_store_n(&ig_trial_cached, igt, __ATOMIC_RELEASE); }
+  bool interval_trial = c.enable_sccp && (igt != 0);
   if (interval_trial && !ssa->pruned_clean && !air_ssa_prune_dead(ssa)) {
     if (stats_out) *stats_out = st;
     return 0;
@@ -2389,10 +2392,17 @@ static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,
       return 0;
     }
   }
-  if(st.frame_loop_cells&&getenv("AIR_SSA_FRAME_LOOP_CELLS_TRACE"))
+  static int ssa_opt_trace_cached = -1;
+  int sot = __atomic_load_n(&ssa_opt_trace_cached, __ATOMIC_ACQUIRE);
+  if (__builtin_expect(sot < 0, 0)) {
+    sot = (getenv("AIR_SSA_FRAME_LOOP_CELLS_TRACE") != NULL ? 1 : 0) |
+          (getenv("AIR_SSA_INTERVAL_GUARD_TRACE") != NULL ? 2 : 0);
+    __atomic_store_n(&ssa_opt_trace_cached, sot, __ATOMIC_RELEASE);
+  }
+  if(st.frame_loop_cells&&(sot&1))
     fprintf(stderr,"SSA_FRAME_LOOP_CELLS cells=%u blocks=%u->%u values=%u->%u homes=%u->%u\n",
       st.frame_loop_cells,f->nb,out->nb,f->nv,out->nv,f->nvars,out->nvars);
-  if(st.interval_guards&&getenv("AIR_SSA_INTERVAL_GUARD_TRACE"))
+  if(st.interval_guards&&(sot&2))
     fprintf(stderr,"SSA_INTERVAL_GUARDS hits=%u blocks=%u->%u values=%u->%u\n",
             st.interval_guards,f->nb,out->nb,f->nv,out->nv);
   if (stats_out) *stats_out = st;

@@ -28,8 +28,13 @@ static inline void air_flow_free(AirFlow *w) {
 }
 
 static inline int air_flow_enabled(void) {
+  static int cached = -1;
+  int c = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+  if (__builtin_expect(c >= 0, 1)) return c;
   const char *v = getenv("AIR_WIDE_FLOW");
-  return v && !strcmp(v, "1");
+  c = (v && !strcmp(v, "1")) ? 1 : 0;
+  __atomic_store_n(&cached, c, __ATOMIC_RELEASE);
+  return c;
 }
 /* Typed, per-function request for SSA's compressed indirect-target hub.
  * Unmarked callers keep their legacy environment opt-in. */
