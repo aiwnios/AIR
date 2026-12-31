@@ -62,7 +62,7 @@ jobs:
       - name: Strict native self-host
         run: |
           python3 tests/c23/realbuild/self_host_gate.py \
-            --repo "$PWD" --rev HEAD --out "$PWD/aircc-ci-receipts/bootstrap" -j2
+            --repo "$PWD" --rev HEAD --out "$PWD/aircc-ci-receipts/bootstrap" -j2 --timeout 600
       - name: Build and verify pinned upstream projects
         run: |
           python3 tests/c23/realbuild/project_smoke.py \
