@@ -1292,6 +1292,9 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_label_mask.py" "$<TARGET_FILE:aircc>")
       add_test(NAME air_c23_x64_selector_tiers COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_selector_tiers.py" "$<TARGET_FILE:aircc>")
+      add_test(NAME air_c23_range_phi_native COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/range_phi_native.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_x64_wave4_ceval_insns COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_wave4_ceval_insns.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")

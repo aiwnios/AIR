@@ -772,6 +772,223 @@ static void test_range_check_combine(void) {
   }
 }
 
+enum { PHI_ENTRY, PHI_G1, PHI_G2, PHI_GS, PHI_R1, PHI_R2, PHI_RS, PHI_JOIN, PHI_DEF, PHI_N };
+typedef struct {
+  AirFunction f;
+  AirValue v[64];
+  AirBlock b[PHI_N];
+  AirVar var[3];
+  AirSwitch sw;
+  AirSwitchCase cases[4];
+  uint8_t pf[3];
+  unsigned nv;
+} PhiRemapFixture;
+static unsigned phi_put(PhiRemapFixture *t, AirOp op, AirType ty, unsigned a, unsigned b, int aux,
+                        uint64_t imm) {
+  unsigned i = t->nv++;
+  t->v[i] = (AirValue){.op = op, .type = ty, .a = a, .b = b, .aux = aux, .imm = imm};
+  return i;
+}
+#define I(n) phi_put(t, AIR_IMM, AIR_I64, 0, 0, 0, (uint64_t)(n))
+#define ARG(n) phi_put(t, AIR_ARG, AIR_I64, 0, 0, 0, (n))
+#define GET(n) phi_put(t, AIR_VGET, AIR_I64, 0, 0, 0, (n))
+#define SET(n, v) phi_put(t, AIR_VSET, AIR_I64, (v), 0, 0, (n))
+#define CMP(a, b, cc) phi_put(t, AIR_ICMP, AIR_BOOL, (a), (b), (cc), 0)
+static void phi_make(PhiRemapFixture *t, const unsigned *order, int duplicate) {
+  memset(t, 0, sizeof *t);
+  unsigned map[PHI_N];
+  for (unsigned k = 0; k < PHI_N; k++)
+    map[order[k]] = k;
+  for (unsigned k = 0; k < PHI_N; k++) {
+    AirBlock *b = &t->b[k];
+    b->start = t->nv;
+    unsigned x, y, c;
+    switch (order[k]) {
+    case PHI_ENTRY:
+      c = ARG(0);
+      x = ARG(1);
+      y = ARG(2);
+      SET(0, x);
+      SET(1, y);
+      x = I(0);
+      SET(2, x);
+      b->exit = AIR_SWITCH;
+      b->result = c;
+      b->target = 0;
+      break;
+    case PHI_G1:
+      x = GET(0);
+      y = I(-4);
+      c = CMP(x, y, AIR_CC_SLE);
+      air_block_set_jnz(b, c, map[PHI_GS], map[PHI_G2]);
+      break;
+    case PHI_G2:
+      x = GET(0);
+      y = GET(1);
+      c = CMP(x, y, AIR_CC_SGT);
+      air_block_set_jnz(b, c, map[PHI_GS], map[PHI_JOIN]);
+      break;
+    case PHI_R1:
+      x = GET(0);
+      y = I(-4);
+      c = CMP(x, y, AIR_CC_SLE);
+      air_block_set_jnz(b, c, map[PHI_RS], map[PHI_R2]);
+      break;
+    case PHI_R2:
+      x = GET(0);
+      y = I(16);
+      c = CMP(x, y, AIR_CC_SGT);
+      air_block_set_jnz(b, c, map[PHI_RS], map[PHI_JOIN]);
+      break;
+    case PHI_GS:
+    case PHI_RS:
+      x = I(1);
+      SET(2, x);
+      b->exit = AIR_JMP;
+      b->target = map[PHI_JOIN];
+      break;
+    case PHI_JOIN:
+      x = GET(2);
+      b->exit = AIR_RET;
+      b->result = x;
+      break;
+    case PHI_DEF:
+      x = I(-1);
+      b->exit = AIR_RET;
+      b->result = x;
+      break;
+    }
+    b->end = t->nv;
+  }
+  t->sw = (AirSwitch){.start = 0, .count = duplicate ? 4 : 2, .default_block = map[PHI_DEF]};
+  t->cases[0] = (AirSwitchCase){.key = 'g', .block = map[PHI_G1]};
+  t->cases[1] = (AirSwitchCase){.key = 'r', .block = map[PHI_R1]};
+  if (duplicate) {
+    t->cases[2] = (AirSwitchCase){.key = 'x', .block = map[PHI_JOIN]};
+    t->cases[3] = (AirSwitchCase){.key = 'y', .block = map[PHI_JOIN]};
+  }
+  for (unsigned i = 0; i < 3; i++)
+    t->var[i] = (AirVar){.type = AIR_I64, .uses = 4};
+  t->f = (AirFunction){.v = t->v,
+                       .nv = t->nv,
+                       .vcap = t->nv,
+                       .block = t->b,
+                       .nb = PHI_N,
+                       .bcap = PHI_N,
+                       .vars = t->var,
+                       .nvars = 3,
+                       .varcap = 3,
+                       .switches = &t->sw,
+                       .nswitches = 1,
+                       .switchcap = 1,
+                       .switch_cases = t->cases,
+                       .nswitch_cases = duplicate ? 4 : 2,
+                       .switch_casecap = 4,
+                       .argc = 3,
+                       .param_f64 = t->pf,
+                       .param_cap = 3,
+                       .is_aot = 1,
+                       .heavy_opt = 1,
+                       .use_cfg_analysis = 1};
+}
+
+#undef I
+#undef ARG
+#undef GET
+#undef SET
+#undef CMP
+
+/* Range combining can redirect a predecessor across other incoming phi
+ * arguments. Permute every non-entry block and include duplicate switch
+ * edges. Verify both incoming edge identity and the exact slot value. */
+static void test_range_phi_remap(void) {
+  uint64_t rng = UINT64_C(0x9fe0c1679471342b);
+  for (int duplicate = 0; duplicate <= 1; duplicate++) {
+    unsigned order[PHI_N];
+    for (unsigned i = 0; i < PHI_N; i++)
+      order[i] = i;
+    for (unsigned trial = 0; trial < 500; trial++) {
+      if (trial)
+        for (unsigned i = PHI_N - 1; i > 1; i--) {
+          rng ^= rng << 13;
+          rng ^= rng >> 7;
+          rng ^= rng << 17;
+          unsigned j = 1 + rng % i, tmp = order[i];
+          order[i] = order[j];
+          order[j] = tmp;
+        }
+      PhiRemapFixture t;
+      phi_make(&t, order, duplicate);
+      assert(air_valid(&t.f));
+      AirSsa ssa;
+      assert(air_ssa_build(&t.f, &ssa));
+      assert(air_ssa_verify(&ssa));
+      AirSsaOptStats stats = {0};
+      assert(air_ssa_range_combine_pass(&ssa, &stats) == 1);
+      assert(air_ssa_verify(&ssa));
+      const AirFlow *g = &ssa.flow;
+      unsigned seen_phi = 0;
+      for (unsigned b = 0; b < ssa.nb; b++) {
+        if (!g->reachable[b] || order[b] != PHI_JOIN)
+          continue;
+        for (AirValueId p = ssa.blocks[b].first_phi; p; p = ssa.vals[p].next) {
+          const AirSsaVal *v = &ssa.vals[p];
+          if (v->dead)
+            continue;
+          seen_phi++;
+          unsigned n = 0;
+          for (unsigned pred = 0; pred < ssa.nb; pred++) {
+            if (!g->reachable[pred])
+              continue;
+            for (unsigned e = g->off[pred]; e < g->off[pred + 1]; e++) {
+              if (g->to[e] != b)
+                continue;
+              assert(n < v->arg_count);
+              const AirSsaPhiArg *arg = &ssa.phi_args[v->arg_first + n++];
+              assert(arg->edge == e && arg->pred == pred);
+              const AirSsaVal *root = &ssa.vals[air_ssa_root(&ssa, arg->val)];
+              assert(root->op == AIR_IMM);
+              assert(root->imm == (unsigned)(order[pred] == PHI_GS || order[pred] == PHI_RS));
+            }
+          }
+          assert(n == v->arg_count);
+        }
+      }
+      assert(seen_phi == 1);
+      air_ssa_free(&ssa);
+    }
+  }
+}
+
+/* A missing live incoming value or conflicting parallel values must not
+ * produce a partially valid phi that could be collapsed by later passes. */
+static void test_phi_remap_declines(void) {
+  unsigned order[PHI_N];
+  for (unsigned i = 0; i < PHI_N; ++i) order[i] = i;
+  for (unsigned ambiguous = 0; ambiguous < 2; ++ambiguous) {
+    PhiRemapFixture t;
+    phi_make(&t, order, 1);
+    AirSsa ssa;
+    assert(air_ssa_build(&t.f, &ssa));
+    AirValueId p = ssa.blocks[PHI_JOIN].first_phi;
+    assert(p && !ssa.vals[p].dead);
+    AirSsaVal *phi = &ssa.vals[p];
+    AirSsaPhiArg *args = ssa.phi_args + phi->arg_first;
+    assert(phi->arg_count >= 4 && args[0].pred == PHI_ENTRY &&
+           args[1].pred == PHI_ENTRY);
+    if (ambiguous) {
+      unsigned i = 2;
+      while (i < phi->arg_count && args[i].pred != PHI_GS) ++i;
+      assert(i < phi->arg_count);
+      args[1].val = args[i].val;
+    } else {
+      args[0].pred = args[1].pred = PHI_DEF;
+    }
+    assert(air_ssa_remap_phi_inputs(&ssa, phi, PHI_JOIN) < 0);
+    air_ssa_free(&ssa);
+  }
+}
+
 /* Summary growth must not change block boundaries, record order, or the
  * conservative result for the 33rd retained store. Dead and unreachable
  * stores do not consume the cap; a volatile store is a barrier, not a key. */
@@ -952,6 +1169,8 @@ int main(void) {
   test_root_and_path_cache();
   test_lattice_merge_equivalence();
   test_range_check_combine();
+  test_range_phi_remap();
+  test_phi_remap_declines();
   printf("test_air_ssa_opt: all tests passed\n");
   return 0;
 }

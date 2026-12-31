@@ -205,6 +205,46 @@ static inline AirBlockId air_ssa_switch_eval(const AirSsa *ssa,
   return sw->default_block;
 }
 
+/* Rebuild a live phi after CFG edges have been removed or redirected.
+ * Reverse CSR visits predecessors in forward-edge order. A redirect can
+ * permute that order relative to the old phi slice, so consuming old inputs
+ * in place must preserve the displaced, not-yet-consumed input. Parallel
+ * edges from one predecessor carry the same SSA slot value, but each must
+ * retain its distinct forward edge number for phi lowering.
+ * On an incomplete or ambiguous remap, the caller must discard this SSA. */
+static inline int air_ssa_remap_phi_inputs(AirSsa *ssa, AirSsaVal *pv,
+                                           AirBlockId block) {
+  const AirFlow *g = &ssa->flow;
+  AirSsaPhiArg *args = ssa->phi_args + pv->arg_first;
+  uint32_t w = 0, prev_pred = AIR_FLOW_NONE, next_edge = 0;
+  for (unsigned j = g->roff[block]; j < g->roff[block + 1u]; j++) {
+    AirBlockId pred = g->from[j];
+    if (!g->reachable[pred]) continue;
+    if (w >= pv->arg_count) return -1;
+    uint32_t k = w;
+    AirValueId value = 0;
+    /* Even when SCCP removes a parallel edge, all old inputs from
+     * that predecessor must agree. Do not select an arbitrary value. */
+    for (uint32_t t = w; t < pv->arg_count; t++) {
+      if (args[t].pred != pred) continue;
+      AirValueId v = air_ssa_root(ssa, args[t].val);
+      if (!v || (value && v != value)) return -1;
+      if (!value) { value = v; k = t; }
+    }
+    if (!value) return -1;
+    if (pred != prev_pred) next_edge = g->off[pred];
+    while (next_edge < g->off[pred + 1u] && g->to[next_edge] != block)
+      next_edge++;
+    if (next_edge == g->off[pred + 1u]) return -1;
+    args[k] = args[w];
+    args[w++] = (AirSsaPhiArg){.pred = pred, .edge = next_edge++, .val = value};
+    prev_pred = pred;
+  }
+  if (!w) return -1;
+  pv->arg_count = w;
+  return (int)w;
+}
+
 static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
   if (!ssa || !ssa->flow.idom || !air_ssa_rebuild_uses(ssa)) return 0;
   const AirFlow *g = &ssa->flow;
@@ -517,7 +557,7 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
 
   if (cfg_changed) {
     /* Rebuild flow CSR and compact surviving phi arguments to match new edges! */
-    if (!air_ssa_rebuild_flow(ssa)) return 0;
+    if (!air_ssa_rebuild_flow(ssa)) return -1;
     const AirFlow *ng = &ssa->flow;
     for (unsigned b = 0; b < ssa->nb; b++) {
       if (!ng->reachable[b]) continue;
@@ -527,29 +567,9 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
         AirSsaVal *pv = &ssa->vals[p];
         if (pv->dead) { p = nxt; continue; }
         /* Compact phi_args to keep one entry per reachable incoming edge in ng. */
-        uint32_t w = 0;
-        for (unsigned j = ng->roff[b]; j < ng->roff[b + 1u]; j++) {
-          AirBlockId pred = ng->from[j];
-          if (!ng->reachable[pred]) continue;
-          AirValueId matched_val = 0;
-          for (uint32_t k = 0; k < pv->arg_count; k++) {
-            if (ssa->phi_args[pv->arg_first + k].pred == pred) {
-              matched_val = air_ssa_root(ssa, ssa->phi_args[pv->arg_first + k].val);
-              break;
-            }
-          }
-          if (!matched_val) continue;
-          /* Find matching forward CSR edge index in ng. */
-          uint32_t fwd_e = AIR_FLOW_NONE;
-          for (unsigned e = ng->off[pred]; e < ng->off[pred + 1u]; e++) {
-            if (ng->to[e] == b) { fwd_e = e; break; }
-          }
-          if (w < pv->arg_count) {
-            ssa->phi_args[pv->arg_first + w++] = (AirSsaPhiArg){
-                .pred = pred, .edge = fwd_e, .val = matched_val};
-          }
-        }
-        pv->arg_count = w;
+        int count = air_ssa_remap_phi_inputs(ssa, pv, b);
+        if (count < 0) return -1;
+        uint32_t w = (uint32_t)count;
         /* If phi now has 1 unique non-self arg, collapse immediately! */
         AirValueId uniq = 0;
         int triv = 1;
@@ -1459,7 +1479,7 @@ static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats)
   if (!changed) return 0;
 
   /* Rebuild flow CSR and compact surviving phi arguments to match new edges. */
-  if (!air_ssa_rebuild_flow(ssa)) return 0;
+  if (!air_ssa_rebuild_flow(ssa)) return -1;
   const AirFlow *ng = &ssa->flow;
   for (unsigned b = 0; b < ssa->nb; b++) {
     if (!ng->reachable[b]) continue;
@@ -1467,28 +1487,9 @@ static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats)
       AirValueId nxt = ssa->vals[p].next;
       AirSsaVal *pv = &ssa->vals[p];
       if (pv->dead) { p = nxt; continue; }
-      uint32_t w = 0;
-      for (unsigned j = ng->roff[b]; j < ng->roff[b + 1u]; j++) {
-        AirBlockId pred = ng->from[j];
-        if (!ng->reachable[pred]) continue;
-        AirValueId matched_val = 0;
-        for (uint32_t k = 0; k < pv->arg_count; k++) {
-          if (ssa->phi_args[pv->arg_first + k].pred == pred) {
-            matched_val = air_ssa_root(ssa, ssa->phi_args[pv->arg_first + k].val);
-            break;
-          }
-        }
-        if (!matched_val) continue;
-        uint32_t fwd_e = AIR_FLOW_NONE;
-        for (unsigned e = ng->off[pred]; e < ng->off[pred + 1u]; e++) {
-          if (ng->to[e] == b) { fwd_e = e; break; }
-        }
-        if (w < pv->arg_count) {
-          ssa->phi_args[pv->arg_first + w++] = (AirSsaPhiArg){
-              .pred = pred, .edge = fwd_e, .val = matched_val};
-        }
-      }
-      pv->arg_count = w;
+      int count = air_ssa_remap_phi_inputs(ssa, pv, b);
+      if (count < 0) return -1;
+      uint32_t w = (uint32_t)count;
       if (w == 1u) {
         AirValueId only = air_ssa_root(ssa, ssa->phi_args[pv->arg_first].val);
         if (only && only != p && ssa->vals[only].type == pv->type &&
@@ -2208,7 +2209,13 @@ static inline int air_ssa_optimize_borrowed_impl(AirSsa *ssa,
         st.interval_guards += (unsigned)n;
         c_sccp = n != 0;
       }
-      c_sccp |= air_ssa_sccp_pass(ssa, &st);
+      int cfg_result = air_ssa_sccp_pass(ssa, &st);
+      if (cfg_result < 0) {
+        if (own_fa) air_aa_facts_dispose(&fa_local);
+        if (stats_out) *stats_out = st;
+        return 0;
+      }
+      c_sccp |= cfg_result;
       round_changed |= c_sccp;
     }
 
@@ -2246,6 +2253,11 @@ static inline int air_ssa_optimize_borrowed_impl(AirSsa *ssa,
     int c_range = 0;
     if (c.enable_sccp && (r == 0u || run_sccp || c_sccp || c_gvn || c_mem)) {
       c_range = air_ssa_range_combine_pass(ssa, &st);
+      if (c_range < 0) {
+        if (own_fa) air_aa_facts_dispose(&fa_local);
+        if (stats_out) *stats_out = st;
+        return 0;
+      }
       if (c_range) ssa->pruned_clean = 0;
       round_changed |= c_range;
     }
