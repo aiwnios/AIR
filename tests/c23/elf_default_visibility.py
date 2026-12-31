@@ -35,6 +35,19 @@ def syms(obj, dynamic=False):
 
 with TemporaryDirectory(prefix='air-vis-default-') as tmp:
     d = Path(tmp)
+    # Cross multiple index growth boundaries. Names sharing initial hash slots
+    # must keep their independent ELF choices in both the driver and assembler.
+    bulk = d/'many.c'
+    modes = ('default', 'hidden', 'protected', 'internal')
+    names = [f'vis_symbol_{i}' for i in range(129)]
+    bulk.write_text(''.join(f'int {n} __attribute__((visibility("{modes[i%4]}"))) = {i};\n'
+                            for i, n in enumerate(names)))
+    objs = [d/'many-gcc.o', d/'many-air.o']
+    for compiler, obj in zip((gcc, cc), objs):
+        run(compiler, '-fPIC', '-O2', '-c', bulk, '-o', obj)
+    ga, aa = map(syms, objs)
+    for i, name in enumerate(names):
+        assert aa[name] == ga[name] == ('GLOBAL', modes[i%4].upper(), False)
     src = d/'provider.c'
     src.write_text(r'''
 #define PUB __attribute__((visibility("default")))

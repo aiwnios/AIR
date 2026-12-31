@@ -308,6 +308,8 @@ typedef struct {
   size_t nlinks, linkcap;
   CirVisibility *visibility;
   size_t nvisibility, visibilitycap;
+  /* Optional derived lookup table; source order and full-CIR wire format stay unchanged. */
+  size_t *visibility_slots, visibility_slots_cap;
   Strs file_asm; /* source-authored GNU assembler blocks in lexical order */
   const char *llvm_source_name; /* original translation unit name, LLVM output only */
   Strs llvm_external_objects; /* named external non-TLS object declarations, LLVM output only */

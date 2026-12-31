@@ -1,4 +1,5 @@
 #include "cir.h"
+#include "cir_name_index.h"
 #include "air/scalar_storage.h"
 #include "air/llvm_emit.h"
 #include "air/small_copy.h"
@@ -610,19 +611,52 @@ void cir_add_link(CirModule *m, CirLink link) {
   m->links=grow(m->links,&m->linkcap,m->nlinks,sizeof *m->links);
   m->links[m->nlinks++]=link;
 }
+/* Keep the authoring-order vector as the single source of truth. Unindexed
+ * modules (including directly decoded full-CIR units) remain valid. Slots
+ * carry one-based indices, not addresses invalidated on vector growth. */
+static size_t visibility_slot(const CirModule *m,const char *name) {
+  size_t mask=m->visibility_slots_cap-1u, h=(size_t)cir_name_hash(name)&mask;
+  while(m->visibility_slots[h]&&strcmp(m->visibility[m->visibility_slots[h]-1u].name,name))
+    h=(h+1u)&mask;
+  return h;
+}
+static size_t visibility_find(const CirModule *m,const char *name) {
+  if(m->visibility_slots_cap)return m->visibility_slots[visibility_slot(m,name)];
+  for(size_t i=0;i<m->nvisibility;i++)if(!strcmp(m->visibility[i].name,name))return i+1u;
+  return 0;
+}
 const CirVisibility *cir_symbol_visibility(const CirModule *m,const char *name) {
-  for(size_t i=0;i<m->nvisibility;i++)if(!strcmp(m->visibility[i].name,name))return &m->visibility[i];
-  return NULL;
+  size_t hit=visibility_find(m,name);
+  return hit?&m->visibility[hit-1u]:NULL;
 }
 void cir_add_visibility(CirModule *m,CirVisibility attr,SrcLoc loc) {
-  for(size_t i=0;i<m->nvisibility;i++)if(!strcmp(m->visibility[i].name,attr.name)){
-    if(m->visibility[i].visibility!=attr.visibility)
+  size_t found=visibility_find(m,attr.name);
+  if(found){
+    CirVisibility *v=&m->visibility[found-1u];
+    if(v->visibility!=attr.visibility)
       fe_error(loc,"conflicting visibility for ELF symbol '%s'",attr.name);
-    m->visibility[i].weak_undefined|=attr.weak_undefined;
+    v->weak_undefined|=attr.weak_undefined;
     return;
   }
   m->visibility=grow(m->visibility,&m->visibilitycap,m->nvisibility,sizeof *m->visibility);
   m->visibility[m->nvisibility++]=attr;
+  if(m->nvisibility<16)return;
+  if(m->nvisibility>m->visibility_slots_cap/2u){
+    size_t cap=32u;
+    while(m->nvisibility>cap/2u){
+      if(cap>SIZE_MAX/2u/sizeof(size_t))fe_error(loc,"CIR: visibility index too large");
+      cap*=2u;
+    }
+    free(m->visibility_slots);
+    m->visibility_slots=fe_alloc(cap*sizeof *m->visibility_slots);
+    m->visibility_slots_cap=cap;
+    for(size_t i=0;i<m->nvisibility;i++){
+      size_t h=visibility_slot(m,m->visibility[i].name);
+      if(!m->visibility_slots[h])m->visibility_slots[h]=i+1u;
+    }
+  }else{
+    m->visibility_slots[visibility_slot(m,attr.name)]=m->nvisibility;
+  }
 }
 static const char *const cir_op_names[]={
     "param","const","fconst","local","symbol","load","store","copy","cast",

@@ -355,7 +355,8 @@ const char *cir_full_merge(CirModule *out,CirModule *const *units,size_t count,
   CirModule m=*units[0];
   m.fns=array(nf,sizeof *m.fns);m.len=0;m.cap=nf;
   m.data=NULL;m.ndata=m.datacap=0;m.links=NULL;m.nlinks=m.linkcap=0;
-  m.visibility=NULL;m.nvisibility=m.visibilitycap=0;m.file_asm=(Strs){0};
+  m.visibility=NULL;m.nvisibility=m.visibilitycap=0;
+  m.visibility_slots=NULL;m.visibility_slots_cap=0;m.file_asm=(Strs){0};
   size_t *owners=array(nf,sizeof *owners);
   for(size_t u=0;u<count;u++){
     const CirModule *src=units[u];
