@@ -290,11 +290,13 @@ static int air_x64_extended_u32_magic(AirTarget target, const AirFunction *f,
                                       const AirLiteralArith *lit,
                                       uint64_t *multiplier, unsigned *shift) {
   if ((target!=AIR_TARGET_X64_SYSV && target!=AIR_TARGET_X64_WIN64) ||
-      lit->is_signed || lit->width!=64 || lit->magnitude<3 ||
+      lit->is_signed || (lit->width!=64 && lit->width!=32) || lit->magnitude<3 ||
       lit->magnitude>UINT32_MAX) return 0;
-  const AirValue *x=&f->v[lit->operand];
-  if (x->op!=AIR_ZEXT || x->aux!=4 || air_int_width(x->type)!=64 ||
-      air_int_width(f->v[x->a].type)!=64) return 0;
+  if (lit->width == 64) {
+    const AirValue *x=&f->v[lit->operand];
+    if (x->op!=AIR_ZEXT || x->aux!=4 || air_int_width(x->type)!=64 ||
+        air_int_width(f->v[x->a].type)!=64) return 0;
+  }
   uint64_t d=lit->magnitude, bound=1;
   unsigned k=32;
   while ((bound<<1)<=d) { bound<<=1; k++; }
