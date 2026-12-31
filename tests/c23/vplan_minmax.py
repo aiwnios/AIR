@@ -24,6 +24,8 @@ int effectmin(int a,int b){return side(a)<side(b)?side(a):side(b);}
 void mixed(unsigned *restrict z,const int *restrict a,const unsigned *restrict b,int n){for(int i=0;i<n;i++)z[i]=a[i]<b[i]?a[i]:b[i];}
 void volmap(int *restrict z,volatile int *restrict a,const int *restrict b,int n){for(int i=0;i<n;i++)z[i]=a[i]<b[i]?a[i]:b[i];}
 void minbound(int *restrict z,const int *restrict a,int n){for(int i=0;i<n;i++)z[i]=a[i]<255?a[i]:255;}
+int explicit_loaded(const int *a,const int *b,int select){return __branchless_choice(select,*a,*b);}
+int explicit_min(int a,int b){return __branchless_choice(a<b,a,b);}
 """
 
 ORACLE = r"""
@@ -37,6 +39,7 @@ void umin(unsigned*,const unsigned*,const unsigned*,int);void umax(unsigned*,con
 void clamp(int*,const int*,int);void clamp_byte(unsigned char*,const int*,int);void aliasmax(unsigned*,const unsigned*,const unsigned*,int);
 void mixed(unsigned*,const int*,const unsigned*,int);void volmap(int*,volatile int*,const int*,int);void minbound(int*,const int*,int);
 int volmin(volatile int*,volatile int*);int effectmin(int,int);
+int explicit_loaded(const int*,const int*,int);int explicit_min(int,int);
 int calls;int side(int a){++calls;return a;}
 static uint32_t next(uint32_t *s){*s^=*s<<13;*s^=*s>>17;*s^=*s<<5;return *s;}
 int main(void){
@@ -55,6 +58,7 @@ int main(void){
   mixed(uz,sa,ub,N);for(int i=0;i<N;i++)if(uz[i]!=((unsigned)sa[i]<ub[i]?(unsigned)sa[i]:ub[i]))return 72;
   volmap(z,sa,sb,N);for(int i=0;i<N;i++)if(z[i]!=(sa[i]<sb[i]?sa[i]:sb[i]))return 73;
   minbound(z,sa,N);for(int i=0;i<N;i++)if(z[i]!=(sa[i]<255?sa[i]:255))return 74;
+  int p=INT_MIN,q=INT_MAX;if(explicit_loaded(&p,&q,1)!=p||explicit_loaded(&p,&q,0)!=q||explicit_min(q,p)!=p)return 75;
   puts("min/max oracle PASS");return 0;
 }
 """
@@ -76,6 +80,7 @@ def main():
         for trial, extra, packed in (
             (False, [], False),
             (True, [], True),
+            (True, ["--air-cmov"], True),
             (True, ["-mno-avx2", "-msse4.1"], True),
             (True, ["-mno-avx2", "-mno-sse4.1"], False),
             (True, ["--no-air-loop-vectorize"], False),
@@ -92,6 +97,11 @@ def main():
                 assert bool(re.search(r"\bv?" + mn + r"\b", bodies[fn])) == packed, (fn, extra, bodies[fn])
             for fn in ("mixed", "volmap", "volmin", "effectmin"):
                 assert not re.search(r"\bv?p(?:min|max)[us]d\b", bodies[fn]), (fn, extra, bodies[fn])
+            for fn in ("explicit_loaded", "explicit_min"):
+                # Explicit intrinsic remains branchless even under the costed
+                # ordinary-select policy; both input loads were requested.
+                assert not re.search(r"\bj(?!mp\b)[a-z]+\b", bodies[fn]), (fn, extra, bodies[fn])
+                assert "cmov" in bodies[fn], (fn, extra, bodies[fn])
             sp.run([hostcc, root / "oracle.o", obj, "-o", exe], check=True)
             rc = sp.run([exe], timeout=30).returncode
             if rc == 77:

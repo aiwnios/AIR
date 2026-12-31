@@ -2744,8 +2744,10 @@ static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
   if (v->op == AIR_SELECT) {
     /* Integer min/max is exact when the selected values are the same two
      * ordered comparison inputs, and their extension proves dword order.
-     * Keep all other select expressions on the existing mask/blend path. */
-    if(target_w==4 && v->aux==1 && !air_is_float_type(v->type) &&
+     * Neither a costed source select (aux=0) nor an explicit branchless
+     * select (aux=1) changes integer lane semantics.  Keep other select
+     * expressions on the existing mask/blend path. */
+    if(target_w==4 && (unsigned)v->aux<=1 && !air_is_float_type(v->type) &&
        (f->target_features&AIR_FEATURE_SSE4_1)) {
       unsigned rel; int inv;
       if(air_cv_relation(f,v->a,&rel,&inv)) {

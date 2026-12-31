@@ -760,7 +760,8 @@ void cir_verify_function(const CirFn *f) {
         break;
       }
       case CIR_SELECT: {
-        if(!i->id||!i->a||!i->b||!i->yes||
+        if(!i->id||!i->a||!i->b||!i->yes||i->subop>CIR_SELECT_COSTED||
+           (i->subop==CIR_SELECT_COSTED&&i->type.kind!=CIR_INT)||
            (i->type.kind!=CIR_INT&&i->type.kind!=CIR_FLOAT&&i->type.kind!=CIR_PTR))
           fe_error(i->loc,"CIR: malformed select operation");
         check_value(f,i->yes,i);

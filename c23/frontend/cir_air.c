@@ -1358,9 +1358,10 @@ static unsigned lower(Fn *s,const CirInst *i) {
     return lower_asm(s,i);
   case CIR_SELECT: {
     unsigned cond = get(s, i->yes);
-    /* aux=1 marks an explicit branchless choice: backends must never
-     * convert this AIR_SELECT back into a conditional branch. */
-    unsigned sel = put(s, AIR_SELECT, at, cond, a, 1, 0);
+    /* The explicit intrinsic stays guaranteed branchless.  A source-proved
+     * ordinary select owns already evaluated values, not a branch policy. */
+    unsigned sel = put(s, AIR_SELECT, at, cond, a,
+                       i->subop==CIR_SELECT_BRANCHLESS, 0);
     s->f.v[sel].c = b;
     return sel;
   }

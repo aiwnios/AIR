@@ -724,7 +724,7 @@ static CV cminmax_select(CL *c,const Expr *e){
   if(!forward&&!(cminmax_same(cond->b,e->b,5)&&cminmax_same(cond->a,e->c,5)))return 0;
   CV a=cexpr(c,cond->a),b=cexpr(c,cond->b);
   CV compare=cbinary(c,cond->kind,t,a,b,e->loc);
-  return ci(c,(CirInst){.op=CIR_SELECT,.type=cir_type(t),.a=forward?a:b,.b=forward?b:a,.yes=compare,.loc=e->loc});
+  return ci(c,(CirInst){.op=CIR_SELECT,.subop=CIR_SELECT_COSTED,.type=cir_type(t),.a=forward?a:b,.b=forward?b:a,.yes=compare,.loc=e->loc});
 }
 /* Joining the selected record bytes, rather than a private address, keeps
    the inliner escape test intact. Limit this to small fixed ordinary local

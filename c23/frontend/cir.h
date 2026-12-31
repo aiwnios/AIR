@@ -54,7 +54,7 @@ typedef enum {
   CIR_VECTOR_SPLAT, /* id: CIR_AGG(16|32B); a=scalar; imm=elem_bytes */
   CIR_VECTOR_MEM,   /* load: id!=0,a=ptr,b=0; store: id=0,a=ptr,b=vec,hi=bytes; imm=aligned */
   CIR_VECTOR_BLENDV, /* id: CIR_AGG(32B); a,b=vec, call->args[0]=mask, subop=elem_bytes */
-  CIR_SELECT         /* id: scalar/ptr; a=true, b=false, yes=cond (guaranteed branchless) */
+  CIR_SELECT         /* id: scalar/ptr; a=true, b=false, yes=cond; subop controls branch policy */
 } CirOp;
 
 
@@ -115,6 +115,11 @@ typedef struct {
   bool contracted_expression; /* ordinary expression; requires native FMA, never libm */
   uint32_t llvm_shape_index; /* LLVM-only side table, 1-based; uses LP64 padding */
 } CirCall;
+
+/* CIR_SELECT's historic subop zero is the explicit branchless intrinsic.
+ * Ordinary selects may leave profitability to the target cost model,
+ * reusing already-evaluated operands. */
+enum { CIR_SELECT_BRANCHLESS = 0, CIR_SELECT_COSTED = 1 };
 
 /* Keep CirInst within one 64-byte cacheline (align 8, no long double padding):
    CIR_FCONST stores raw IEEE/10B x87 bits in imm/hi, and op-specific payloads
