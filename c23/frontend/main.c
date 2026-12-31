@@ -1166,7 +1166,7 @@ int main(int argc,char **argv) {
     !cir_options.async_unwind&&cir_options.schedule!=CIR_SCHEDULE_FAST&&
     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path);
   module.record_select_inline=air_features_test(&cir_options.features,AIR_OPT_FEATURE_C_RECORD_SELECT_INLINE);
-  module.minmax_select=getenv("AIR_EXPERIMENTAL_C_MINMAX_SELECT")&&opt_tier==3&&native_cross_c&&native_cross_x64&&
+  bool minmax_trial_ok=opt_tier==3&&native_cross_c&&native_cross_x64&&
     !debug&&!module.lto&&!emit_llvm_ir&&!emit_air_bc&&!dump_cir&&!cir_options.async_unwind&&
     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
   air_features_set(&cir_options.features,AIR_OPT_FEATURE_C_PRIVATE_RECORD_COPY,
@@ -1184,6 +1184,8 @@ int main(int argc,char **argv) {
     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
   module.dead_entry_homes=dead_entry_homes&&short_home_policy;
   module.sroa_small_partitions=sroa_small_partitions&&short_home_policy;
+  module.minmax_select=minmax_trial_ok&&getenv("AIR_EXPERIMENTAL_C_MINMAX_SELECT");
+  module.minmax_local_select=minmax_trial_ok&&getenv("AIR_EXPERIMENTAL_C_LOCAL_MINMAX_SELECT");
   bool tune_dispatch=opt_tier>=3||(opt_tier==2&&native_cross_x64&&cir_options.frame_pointer);
   cir_options.large_dispatch_leaves=large_dispatch_leaves&&module.inline_small&&tune_dispatch&&
     native_cross_c&&o.target==FE_TARGET_X86_64&&active_abi.preset==AIR_ABI_SYSV&&

@@ -331,6 +331,7 @@ typedef struct {
   bool sroa_small_partitions; /* Fully covered ordinary private 12-byte record copies. */
   bool record_select_inline; /* O3 native small by-value record joins. */
   bool minmax_select; /* trial: reuse already evaluated ordinary operands in typed min/max */
+  bool minmax_local_select; /* separate opt-in for already evaluated local scalar min/max */
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */
   bool scalar_tbaa; /* source-only, opt-in scalar alias provenance; never serialized */

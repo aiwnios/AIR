@@ -2985,6 +2985,42 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     a->var_slot[v] = -1;
   }
   air_plan_native_operands(f, a, 1);
+  /* Experimental shared local min/max comparator: exact same two already
+   * evaluated i32 values feed one costed select and the terminal branch.
+   * Keep the original operands live through the edge, never reload a
+   * source-level object or remove a compare with another consumer. */
+  if (!AIR_X64_WIN64 && f->is_aot && f->heavy_opt && !f->nasms && !f->x64_debug &&
+      !f->has_setjmp && a->uses && getenv("AIR_EXPERIMENTAL_C_LOCAL_MINMAX_SELECT"))
+    for (unsigned bi=0; bi<f->nb; bi++) {
+      const AirBlock *bb=&f->block[bi];
+      unsigned cid=bb->result;
+      if (bb->exit!=AIR_JNZ || cid<bb->start || cid>=bb->end ||
+          a->uses[cid]!=2 || a->last[cid]!=bb->end+1 || bb->end-cid>64) continue;
+      const AirValue *cv=&f->v[cid];
+      if (cv->op!=AIR_ICMP || a->spill[cid]!=-1 ||
+          (cv->aux!=AIR_CC_SLT&&cv->aux!=AIR_CC_SLE&&cv->aux!=AIR_CC_SGT&&cv->aux!=AIR_CC_SGE&&
+           cv->aux!=AIR_CC_ULT&&cv->aux!=AIR_CC_ULE&&cv->aux!=AIR_CC_UGT&&cv->aux!=AIR_CC_UGE) ||
+          cv->a<bb->start || cv->a>=cid || cv->b<bb->start || cv->b>=cid ||
+          (f->v[cv->a].type!=AIR_I32 && f->v[cv->a].type!=AIR_U32) ||
+          (f->v[cv->b].type!=AIR_I32 && f->v[cv->b].type!=AIR_U32)) continue;
+      unsigned select=UINT_MAX, gap=0; int valid=1;
+      for (unsigned j=cid+1;j<bb->end;j++) {
+        const AirValue *u=&f->v[j];
+        if (u->op==AIR_CALL||u->op==AIR_RAW_ASM||u->op==AIR_X64_PAUSE||u->op==AIR_BOUNDS_CHECK) {valid=0;break;}
+        int n=air_arity(u->op);
+        if ((n>=1&&u->a==cid)||(n>=2&&u->b==cid)||(n==3&&u->c==cid)) {
+          if (select!=UINT_MAX||u->op!=AIR_SELECT||u->aux||u->a!=cid||
+              (u->type!=AIR_I32&&u->type!=AIR_U32)||
+              !((u->b==cv->a&&u->c==cv->b)||(u->b==cv->b&&u->c==cv->a))) {valid=0;break;}
+          select=j;
+        }
+        if (a->last[j]&&u->op!=AIR_NOP&&u->op!=AIR_IMM&&++gap>12) {valid=0;break;}
+      }
+      if (!valid||select==UINT_MAX||!a->last[select]) continue;
+      a->last[cid]=0; a->uses[cid]=0; a->spill[cid]=AIR_CMP_SELECT_FUSED;
+      air_mark_use(a,cv->a,bb->end+1); air_mark_use(a,cv->b,bb->end+1);
+      if (getenv("AIR_MINMAX_SHARED_TRACE")) fprintf(stderr,"shared minmax select=%u compare=%u block=%u\n",select,cid,bi);
+    }
   unsigned frame_weights[X64_FRAME_WORDS] = {0};
   unsigned n_frame_slots = 0;
   uint64_t frame_candidates = 0;
@@ -7888,7 +7924,10 @@ static inline int x64_edge_emit(X64Stream *s,const X64Layout *l,unsigned b){retu
  * branch. Selection, register interference and emission must agree. */
 static inline int x64_terminal_cmp(const AirFunction *f,const AirAllocation *a,const AirBlock *b){
   if(b->exit!=AIR_JNZ||b->result<b->start||b->result>=b->end||
-     (f->v[b->result].op!=AIR_ICMP&&f->v[b->result].op!=AIR_ZERO)||a->last[b->result]!=b->end+1u)return -1;
+     (f->v[b->result].op!=AIR_ICMP&&f->v[b->result].op!=AIR_ZERO))return -1;
+  if(f->v[b->result].op==AIR_ICMP && a->spill[b->result]==AIR_CMP_SELECT_FUSED && !a->last[b->result])
+    return (int)b->result;
+  if(a->last[b->result]!=b->end+1u)return -1;
   for(unsigned u=b->result+1;u<b->end;u++)
     if(a->last[u]&&f->v[u].op!=AIR_NOP&&f->v[u].op!=AIR_IMM)return -1;
   return (int)b->result;
@@ -8941,7 +8980,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
       unsigned cid = b->result;
       if (cid >= b->start && cid < b->end &&
           (f->v[cid].op == AIR_ICMP || f->v[cid].op == AIR_ZERO) &&
-          a->last[cid] == b->end + 1) {
+          (a->last[cid] == b->end + 1 || a->spill[cid]==AIR_CMP_SELECT_FUSED)) {
         fused_cmp=x64_terminal_cmp(f,a,b);
         if(fused_cmp<0 && f->v[cid].op == AIR_ICMP)flags_copy = x64_cmp_var_copy(f, a, b, cid, &cmp_copy_pins_ok);
       }
@@ -10087,6 +10126,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         } else {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
           unsigned cc = 0x5u; /* ne for a materialized boolean */
+          int shared_flags=0;
           if (fused) {
             const AirValue *cmp = &f->v[v->a];
             AirCc eff_cc = (AirCc)cmp->aux;
@@ -10094,6 +10134,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                   f->v[prev_cmp].a == cmp->a && f->v[prev_cmp].b == cmp->b)) {
               int narrowed = 0;
               eff_cc = x64_cmp_value_ex(s, f, a, L, sc->var_zext, cmp, &narrowed);
+              shared_flags=!narrowed && eff_cc==(AirCc)cmp->aux && fused_cmp==(int)v->a;
             }
             cc = x64_cc_from_air(eff_cc);
           }
@@ -10123,6 +10164,10 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
               if (dst != fv) x64_mov(s, dst, fv);
               x64_cmovcc_width(s, cc, dst, tv, rwide);
             }
+            /* i32 CMOV and its register/spill moves preserve EFLAGS.
+             * The next live operation or emitted edge move invalidates the
+             * cached compare; the terminal emitter otherwise reuses it. */
+            if(shared_flags) cmp_val=(int)v->a;
           }
           x64_store_result_gpr(s, a, L, i, dst);
         }
@@ -13272,8 +13317,10 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
     L->redir_val = UINT32_MAX;
     /* Native-private unconditional edge assignments precede the terminator
      * boundary, so all physical branch/switch fixups see their bytes. */
+    unsigned edge_begin=s->len;
     if (!x64_edge_emit(s, L, k)) return 0;
     if (!x64_edge_preserves_flags(L, k)) zf_val = -1;
+    if (s->len != edge_begin || !x64_edge_preserves_flags(L, k)) cmp_val = -1;
     off->end[k] = s->len;
     prev_fell_through = 0;
     if (b->exit == AIR_RET) {
@@ -13444,9 +13491,9 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         AirCc eff_cc = (AirCc)cv->aux;
         unsigned x86_cc = 0;
         int has_x86_cc = 0;
-        if (flags_copy < 0) {
+        if (flags_copy < 0 && !(a->spill[b->result] == AIR_CMP_SELECT_FUSED && cmp_val == (int)b->result)) {
           X64MemOpnd mo;
-          if (fused_cmp >= 0 &&
+          if (fused_cmp >= 0 && a->spill[b->result]!=AIR_CMP_SELECT_FUSED &&
               x64_try_fold_mem_alu_ex(f, a, L, b, k, (unsigned)fused_cmp, fused_cmp,
                                       sc->var_zext, sc->var_sext, &mo)) {
             if (mo.is_imm) {

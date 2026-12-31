@@ -707,10 +707,42 @@ static bool cminmax_same(const Expr *a,const Expr *b,unsigned depth){
   default:return false;
   }
 }
+/* Only reconsider local scalars when a small inlined helper exposes a
+   complementary min/max pair. This is a profitability witness, not a
+   cross-statement equivalence proof; each ternary independently proves its
+   own values and effects. Do not normalize unrelated scalar conditionals. */
+static const Var *cminmax_local_var(const Expr *e){
+  /* The pairing test is only profitability. Identity casts on arms need
+     not have identical AST shape (the actual ternary's safety test below
+     is independent and stricter). */
+  for(unsigned budget=4;e&&budget--;){
+    if(e->kind==X_VAR)return e->var;
+    if(e->kind!=X_CAST||!fe_types_compatible(e->type,e->a->type,true))break;
+    e=e->a;
+  }
+  return NULL;
+}
+static bool cminmax_local_pair(const CL *c,const Expr *e){
+  if(!c->inline_active)return false;
+  const Expr *cond=e->a;
+  const Var *t=cminmax_local_var(e->b),*f=cminmax_local_var(e->c);
+  if(!t||!f||t==f)return false;
+  unsigned budget=16;
+  for(const Var *v=c->inline_active->fn->locals;v&&budget--;v=v->next){
+    if(v->kind!=V_OBJECT||!v->initializer)continue;
+    const Expr *other=v->initializer;
+    while(other->kind==X_CAST&&!other->of_type&&
+          fe_types_compatible(other->type,other->a->type,true))other=other->a;
+    if(other->kind!=X_COND||other==e||other->a->kind!=cond->kind||
+       !cminmax_same(other->a->a,cond->a,5)||!cminmax_same(other->a->b,cond->b,5))continue;
+    if(cminmax_local_var(other->b)==f&&cminmax_local_var(other->c)==t)return true;
+  }
+  return false;
+}
 static CV cminmax_select(CL *c,const Expr *e){
   const Expr *cond=e->a;
   Type *t=e->type;
-  if(c->cont==CNO||c->inline_active||t->kind!=TY_INT||t->bits!=32||t->size!=4||cond->source_truth||
+  if(t->kind!=TY_INT||t->bits!=32||t->size!=4||cond->source_truth||
      (cond->kind!=X_LT&&cond->kind!=X_LE&&cond->kind!=X_GT&&cond->kind!=X_GE)||
      !fe_types_compatible(t,cond->a->type,true)||!fe_types_compatible(t,cond->b->type,true))return 0;
   /* The measured benefit is an indexed map.  Do not force scalar local
@@ -718,8 +750,15 @@ static CV cminmax_select(CL *c,const Expr *e){
   const Expr *lhs=cond->a,*rhs=cond->b;
   while(lhs->kind==X_CAST&&!lhs->of_type&&fe_types_compatible(lhs->type,lhs->a->type,true))lhs=lhs->a;
   while(rhs->kind==X_CAST&&!rhs->of_type&&fe_types_compatible(rhs->type,rhs->a->type,true))rhs=rhs->a;
-  if(lhs->kind!=X_INDEX&&rhs->kind!=X_INDEX)return 0;
-  if((lhs->kind!=X_INDEX&&lhs->kind!=X_INT)||(rhs->kind!=X_INDEX&&rhs->kind!=X_INT))return 0;
+  if(lhs->kind==X_INDEX||rhs->kind==X_INDEX) {
+    if(!c->m->minmax_select||c->cont==CNO||c->inline_active||
+       (lhs->kind!=X_INDEX&&lhs->kind!=X_INT)||(rhs->kind!=X_INDEX&&rhs->kind!=X_INT))return 0;
+  } else {
+    /* Separately measured: local scalar min/max, never an arbitrary eager
+       arm. Keep this off unless explicitly requested. */
+    if(!c->m->minmax_local_select||lhs->kind!=X_VAR||rhs->kind!=X_VAR||
+       !cminmax_local_pair(c,e))return 0;
+  }
   bool forward=cminmax_same(cond->a,e->b,5)&&cminmax_same(cond->b,e->c,5);
   if(!forward&&!(cminmax_same(cond->b,e->b,5)&&cminmax_same(cond->a,e->c,5)))return 0;
   CV a=cexpr(c,cond->a),b=cexpr(c,cond->b);
@@ -1288,7 +1327,7 @@ static CV cexpr(CL *c,const Expr *e){
   }
   case X_LAND:case X_LOR:case X_COND:{
     bool logical=e->kind!=X_COND;
-    if(!logical&&!e->integer&&c->m->minmax_select&&!c->f->ms_abi){
+    if(!logical&&!e->integer&&(c->m->minmax_select||c->m->minmax_local_select)&&!c->f->ms_abi){
       CV minmax=cminmax_select(c,e);if(minmax)return minmax;
     }
     if(!logical&&!e->integer&&c->m->inline_small&&e->a->kind==X_INT&&

@@ -26,12 +26,24 @@ void volmap(int *restrict z,volatile int *restrict a,const int *restrict b,int n
 void minbound(int *restrict z,const int *restrict a,int n){for(int i=0;i<n;i++)z[i]=a[i]<255?a[i]:255;}
 int explicit_loaded(const int *a,const int *b,int select){return __branchless_choice(select,*a,*b);}
 int explicit_min(int a,int b){return __branchless_choice(a<b,a,b);}
+static inline __attribute__((always_inline)) int paeth_helper(int a,int b,int c){
+  int thresh=c*3-(a+b),lo=a<b?a:b,hi=a<b?b:a;
+  int t0=(hi<=thresh)?lo:c; return (thresh<=lo)?hi:t0;
+}
+void paeth_rows(unsigned char *dst,const unsigned char *y,int n){
+  for(int i=3;i<n;i++)dst[i]+=paeth_helper(dst[i-3],y[i],y[i-3]);
+}
+/* Three consumers of the predicate: do not suppress a live boolean. */
+int minmax_observed(int a,int b,int *lo,int *hi){
+  int less=a<b; *lo=less?a:b; *hi=less?b:a; return less;
+}
 """
 
 ORACLE = r"""
 #include <stdint.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define N 1029
 void smin(int*,const int*,const int*,int);void smax(int*,const int*,const int*,int);
@@ -40,6 +52,12 @@ void clamp(int*,const int*,int);void clamp_byte(unsigned char*,const int*,int);v
 void mixed(unsigned*,const int*,const unsigned*,int);void volmap(int*,volatile int*,const int*,int);void minbound(int*,const int*,int);
 int volmin(volatile int*,volatile int*);int effectmin(int,int);
 int explicit_loaded(const int*,const int*,int);int explicit_min(int,int);
+void paeth_rows(unsigned char*,const unsigned char*,int);
+int minmax_observed(int,int,int*,int*);
+static int paeth_ref(int a,int b,int c){
+  int p=a+b-c,pa=abs(p-a),pb=abs(p-b),pc=abs(p-c);
+  return pa<=pb&&pa<=pc?a:pb<=pc?b:c;
+}
 int calls;int side(int a){++calls;return a;}
 static uint32_t next(uint32_t *s){*s^=*s<<13;*s^=*s>>17;*s^=*s<<5;return *s;}
 int main(void){
@@ -59,6 +77,17 @@ int main(void){
   volmap(z,sa,sb,N);for(int i=0;i<N;i++)if(z[i]!=(sa[i]<sb[i]?sa[i]:sb[i]))return 73;
   minbound(z,sa,N);for(int i=0;i<N;i++)if(z[i]!=(sa[i]<255?sa[i]:255))return 74;
   int p=INT_MIN,q=INT_MAX;if(explicit_loaded(&p,&q,1)!=p||explicit_loaded(&p,&q,0)!=q||explicit_min(q,p)!=p)return 75;
+  int lo,hi;if(minmax_observed(q,p,&lo,&hi)||lo!=p||hi!=q)return 76;
+  /* Independent absolute-distance predictor, recurrence, tails, alignments
+     and a may-alias argument (both loads must retain original order). */
+  for(int n=0;n<514;n++)for(int off=0;off<4;off++)for(int alias=0;alias<2;alias++){
+    unsigned char src[520],got[520],want[520];
+    for(int k=0;k<520;k++){src[k]=next(&seed);got[k]=want[k]=next(&seed);}
+    unsigned char *y=alias?want:src;
+    for(int i=3;i<n;i++){int j=i+off;want[j]+=paeth_ref(want[j-3],y[j],y[j-3]);}
+    paeth_rows(got+off,(alias?got:src)+off,n);
+    if(memcmp(got,want,sizeof got))return 78;
+  }
   puts("min/max oracle PASS");return 0;
 }
 """
@@ -75,6 +104,7 @@ def main():
         oracle.write_text(ORACLE)
         env = dict(os.environ)
         env.pop("AIR_EXPERIMENTAL_C_MINMAX_SELECT", None)
+        env.pop("AIR_EXPERIMENTAL_C_LOCAL_MINMAX_SELECT", None)
         # Probe CPU before executing AVX2 output, independent of AIRcc.
         sp.run([hostcc, "-O2", "-c", oracle, "-o", root / "oracle.o"], check=True)
         for trial, extra, packed in (
@@ -107,6 +137,18 @@ def main():
             if rc == 77:
                 return 77
             assert rc == 0, (trial, extra, rc)
+        local_env=dict(env, AIR_EXPERIMENTAL_C_MINMAX_SELECT="1",
+                       AIR_EXPERIMENTAL_C_LOCAL_MINMAX_SELECT="1")
+        for extra in ([], ["--air-cmov"], ["--no-air-loop-vectorize"],
+                      ["-mno-avx2","-mno-sse4.1"]):
+            sp.run([aircc,"-O3","-mavx2",*extra,"-c",source,"-o",obj],env=local_env,check=True)
+            dump=sp.check_output(["objdump","-d","--disassemble=paeth_rows",obj],text=True)
+            if not extra:
+                # The CMOV and directly following Jcc consume the same
+                # preceding comparison. No SETcc/TEST boolean trampoline.
+                assert re.search(r"cmp[^\n]*\n[^\n]*mov[^\n]*\n[^\n]*cmovl[^\n]*\n[^\n]*jl\b",dump),dump
+            sp.run([hostcc,root/"oracle.o",obj,"-o",exe],check=True)
+            assert sp.run([exe],timeout=30).returncode==0,extra
         return 0
 
 
