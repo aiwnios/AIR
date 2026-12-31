@@ -49,6 +49,11 @@ W changed(Range *r, Range *other) {
     if (r->pos & 1) r=other;
     return r ? r->end : 5;
 }
+W narrowed_truth(W x) {
+    if (!x) return 7;
+    if ((unsigned)x) return 11;
+    return 13;
+}
 W unequal(W x, W y) {
     if (!x || !y) return 3;
     if (x==17) return 8;
@@ -82,6 +87,7 @@ W partial(Range *);
 W external(Range *,void (*)(Range *));
 W changed(Range *,Range *);
 W unequal(W,W);
+W narrowed_truth(W);
 W observe(volatile Range *);
 W atomic_word(Range *);
 static W state=0xefd2351aUL, sum;
@@ -91,6 +97,8 @@ static void check(W result, Range *r) {
     sum=(sum*131+result)*67+r->pos*31+r->end;
 }
 int main(void) {
+    if (narrowed_truth(0)!=7 || narrowed_truth(1)!=11 ||
+        narrowed_truth(1UL<<32)!=13 || narrowed_truth((1UL<<32)+1)!=11) return 5;
     long page=sysconf(_SC_PAGESIZE);
     unsigned char *p=mmap(0,page*2,3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if (p==MAP_FAILED || mprotect(p+page,page,PROT_NONE)) return 2;

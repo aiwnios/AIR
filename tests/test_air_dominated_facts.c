@@ -19,6 +19,11 @@ static void guards(void){
                  .param_f64=abi,.argc=1};
   AirDominatedFacts d;
   assert(air_df_analyze(&f,&d)&&d.fold==air_cfg_bit(3)&&!d.taken);
+  /* x=1<<32 takes the first edge, but the narrowed condition is false. */
+  v[4]=(AirValue){.op=AIR_COPY,.type=AIR_U32,.a=3};
+  assert(air_valid(&f)&&!air_df_analyze(&f,&d));
+  v[4]=(AirValue)V(COPY,3,0,0,0);
+  assert(air_df_analyze(&f,&d)&&d.taken==air_cfg_bit(3));
   b[3].result=3;
   assert(air_df_analyze(&f,&d)&&d.taken==air_cfg_bit(3));
   b[0].target=1; /* Same-destination arms cannot name a fact. */

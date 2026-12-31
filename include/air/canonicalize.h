@@ -423,6 +423,13 @@ static inline AirConstLat air_clat_meet(AirConstLat x, AirConstLat y) {
   return (AirConstLat){.kind = AIR_CLAT_OVER};
 }
 
+/* A value's truth survives identity and integer-widening copies. A narrow
+ * result can be zero even when high bits of the source are nonzero. */
+static inline int air_copy_preserves_truth(AirType src, AirType dst) {
+  unsigned w=air_int_width(src);
+  return src==dst || (w && air_int_width(dst)>=w);
+}
+
 /* Unwrap COPY / ZERO / ICMP(EQ|NE, x, 0) wrappers around a branch condition
  * within [lo, hi), returning the underlying value ID and flipping *invert_out
  * for each logical negation peeled. Shared by dominated_facts & loop_forward. */
@@ -433,6 +440,7 @@ static inline unsigned air_unwrap_bool_cond(const AirFunction *f, unsigned id,
   for (unsigned step = 0; step < 16u && id >= lo && id < hi; step++) {
     const AirValue *v = &f->v[id];
     if (v->op == AIR_COPY) {
+      if (v->aux || v->a >= id || !air_copy_preserves_truth(f->v[v->a].type,v->type)) break;
       id = v->a;
     } else if (v->op == AIR_ZERO) {
       inv ^= 1;

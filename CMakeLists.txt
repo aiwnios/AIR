@@ -895,6 +895,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_x64_common_mask_union COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/common_mask_union.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_arithmetic_liveness COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/arithmetic_liveness.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_native_x64_all_bits_unary COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/all_bits_unary.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")

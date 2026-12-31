@@ -71,7 +71,9 @@ static int air_local_imm_users_are(const AirFunction *f, unsigned imm,
     for (unsigned j=b->start;j<b->end;j++) {
       const AirValue *v=&f->v[j];
       int n=air_arity(v->op);
-      if (n>=1 && v->a==imm && !(v->op==op && v->type==type && n==2 && v->b==imm)) return 0;
+      /* A repeated operand counts as both a divisor and a dividend.
+       * Rewriting the divisor's payload must never change a dividend. */
+      if (n>=1 && v->a==imm) return 0;
       if (n>=2 && v->b==imm && !(v->op==op && v->type==type && v->b==imm)) return 0;
       if (n==3 && v->c==imm) return 0;
       if (v->op==AIR_CALL) {
@@ -1473,7 +1475,9 @@ static inline int air_local_fold_truth_shift_mask(AirFunction *f, const AirBlock
     if (cur<=i) return 0;
     const AirValue *t=&f->v[cur];
     if (t->op==AIR_COPY && !t->aux) {
-      /* A copy is transparent to a zero/nonzero observation. */
+      /* Moving the mask changes its bit positions. A narrowing copy can
+       * discard a previously observed bit even though direct JNZ cannot. */
+      if (!air_copy_preserves_truth(f->v[t->a].type,t->type)) return 0;
     } else if (t->op==AIR_ZERO && !t->aux && !inverted) {
       inverted=1;
       zero_node=cur;
@@ -2199,7 +2203,7 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
      * literal is rewritten once for every use when they are all the same
      * operation (see air_local_imm_users_are). */
     unsigned width=air_int_width(v->type);
-    if (!air_int_signed(v->type) && width && rhs->op==AIR_IMM) {
+    if (v->a!=v->b && !air_int_signed(v->type) && width && rhs->op==AIR_IMM) {
       unsigned count=0;
       if (air_local_udiv_pow2(width,rhs->imm,&count)) {
         if (air_local_only_user(uses,f,blk,v->b,i)) {
@@ -2292,7 +2296,7 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
     /* Unsigned remainder by a power of two is a mask; remainder by one is
      * zero and stays with the generic zero-RHS check below. */
     unsigned width=air_int_width(v->type);
-    if (!air_int_signed(v->type) && width && b->op==AIR_IMM) {
+    if (v->a!=v->b && !air_int_signed(v->type) && width && b->op==AIR_IMM) {
       uint64_t mask=0;
       if (air_local_umod_pow2(width,b->imm,&mask)) {
         if (air_local_only_user(uses,f,blk,v->b,i)) {
@@ -2542,7 +2546,7 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
     uint64_t folded;
     if (air_local_complement_value(f,i,&folded)) { air_local_imm(v,folded); return i; }
     /* De Morgan: (~x) & (~y) = ~(x | y), (~x) | (~y) = ~(x & y). Recycle
-     * the first complement as the inner operation when both are private. */
+     * one private complement as the inner operation, after both inputs. */
     if ((op==AIR_AND || op==AIR_OR) && a->op==AIR_BNOT && b->op==AIR_BNOT &&
         a->type==v->type && b->type==v->type &&
         f->v[a->a].type==v->type && f->v[b->a].type==v->type &&
@@ -2552,13 +2556,21 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
       int proved = op==AIR_AND ? air_local_demorgan_and(width)
                                : air_local_demorgan_or(width);
       if (proved) {
-        a->op = op==AIR_AND ? AIR_OR : AIR_AND;
-        a->b = b->a;
-        a->aux = 0;
+        /* The RHS expression can be defined between the two complements.
+         * Reusing the LHS complement in that case would create a forward
+         * reference. Preserve the old placement whenever it is legal. */
+        unsigned lhs=a->a, rhs=b->a;
+        unsigned inner=rhs<v->a ? v->a : v->b;
+        AirValue *bin=&f->v[inner];
+        bin->op = op==AIR_AND ? AIR_OR : AIR_AND;
+        bin->a = lhs;
+        bin->b = rhs;
+        bin->aux = 0;
         v->op = AIR_BNOT;
+        v->a = inner;
         v->b = 0;
-        air_local_new_use(uses,a->a);
-        air_local_new_use(uses,a->b);
+        air_local_new_use(uses,lhs);
+        air_local_new_use(uses,rhs);
         return i;
       }
     }

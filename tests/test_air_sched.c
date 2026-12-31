@@ -2220,6 +2220,30 @@ static void test_native_sched_policy(void) {
   }
 }
 
+/* Even a 3-value block returns after the copy peel without scheduling a
+ * window. The caller must see the rewritten source's new lifetime and the
+ * now-dead copy, not the pre-schedule snapshot. */
+static void test_extension_copy_liveness(void) {
+  for (unsigned sign = 0; sign < 2; ++sign) {
+    AirValue v[] = {
+      {.op=AIR_ARG, .type=AIR_U64},
+      {.op=AIR_COPY, .type=AIR_U32, .a=0},
+      {.op=sign ? AIR_SEXT : AIR_ZEXT, .type=AIR_U64, .a=1, .aux=2},
+    };
+    AirBlock b = {.end=3, .exit=AIR_RET, .result=2};
+    uint8_t pf64[] = {0};
+    AirFunction f = {.v=v, .nv=3, .vcap=3, .block=&b, .nb=1, .bcap=1,
+                     .argc=1, .param_f64=pf64, .is_aot=1};
+    unsigned last[3]; uint16_t uses[3];
+    AirAllocation a = {.last=last, .uses=uses, .cap=3};
+    air_liveness_block(&f, &a, &b);
+    assert(last[0] == 2 && last[1] == 3);
+    assert(air_schedule(&f, &a, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH, NULL));
+    assert(v[2].a == 0 && last[0] == 3 && last[1] == 0 &&
+           uses[0] == 1 && uses[1] == 0);
+  }
+}
+
 /* The per-opcode x64 model shares its execution class with the scalar class
  * model, and opcodes it does not list fall back to that class. */
 static void test_opcode_cost_model(void) {
@@ -2271,6 +2295,7 @@ int main(void) {
   test_aux_guard_and_cyclic_acyclic_extraction();
   test_egraph_semantic_noop_check();
   test_arg_pin_and_i32_width_guard();
+  test_extension_copy_liveness();
   test_opcode_cost_model();
   puts("test_air_sched: ALL PASSED");
   return 0;

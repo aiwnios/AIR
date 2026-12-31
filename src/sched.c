@@ -1219,6 +1219,12 @@ static AirKnownBits ae_known_bits(const AeGraph *ae, uint16_t id, unsigned depth
   AirOp op = ae_op(n);
   if (op == AIR_ICMP || op == AIR_FCMP || op == AIR_ZERO || ae_type(n) == AIR_BOOL)
     return air_kb_bool();
+  /* The shared shift transfers below model a 64-bit lane (including a
+   * six-bit count). Do not manufacture high-bit facts for a 32-bit shift
+   * by looking at bit 63 instead of the true sign bit. */
+  if ((op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) &&
+      ae_type_width(ae_type(n)) != 64u)
+    return air_kb_unknown();
   if (!depth) {
     if (op == AIR_ZEXT && (ae_aux(n) == 1 || ae_aux(n) == 2 || ae_aux(n) == 4))
       return air_kb_zext(air_kb_unknown(), (unsigned)ae_aux(n));
@@ -1232,6 +1238,10 @@ static AirKnownBits ae_known_bits(const AeGraph *ae, uint16_t id, unsigned depth
   }
   switch (op) {
   case AIR_COPY:
+    /* A truncation or sign-changing widening is not a bitwise identity. */
+    if (n->a == AE_NONE || ae_type_width(ae_type(n)) !=
+                           ae_type_width(ae_type(ae_node(ae, n->a))))
+      return air_kb_unknown();
     return ae_known_bits(ae, n->a, depth - 1u);
   case AIR_ZEXT:
     if (n->a != AE_NONE && (ae_aux(n) == 1 || ae_aux(n) == 2 || ae_aux(n) == 4))
@@ -1311,7 +1321,9 @@ static uint16_t ae_shift_count(const AeGraph *ae, uint16_t id, AirOp op) {
 }
 
 static int ae_known_nonnegative(const AeGraph *ae, uint16_t id, unsigned depth) {
-  return air_kb_is_nonnegative(ae_known_bits(ae, id, depth));
+  if (id == AE_NONE) return 0;
+  unsigned w = ae_type_width(ae_type(ae_node(ae, id)));
+  return (w == 32u || w == 64u) && ae_known_bit_zero(ae, id, w - 1u, depth);
 }
 
 /* Structural comparison fragment (e-graph context). The fragment fills both
@@ -2214,6 +2226,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     AirType narrow;
     AirCc adjusted;
     if (lm != AE_NONE && lm == rm &&
+        ae_type(ae_node(ae, ca)) == ae_type(ae_node(ae, cb)) &&
         ae_masked_compare_type(ae_type_width(ae_type(ae_node(ae, ca))),
                                ae_imm(ae, lm), (AirCc)aux, &narrow, &adjusted)) {
       (void)narrow; /* typed-result fact; the ICMP keeps its result type */
@@ -4448,18 +4461,34 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
   }
   if (!f->nb || !f->nv) return 1;
 
-  /* An extension only observes the low `aux` bytes, so a preceding copy is
-     transparent. Folding it here (not just inside a window) lets the copy
-     become dead and be compacted instead of emitting mov+movsx pairs. */
+  /* A copy is transparent only for bits present in both its source and
+   * result. Retargeting extends the source's lifetime and can kill the
+   * copy; refresh the caller's snapshot even if no scheduling window runs. */
+  AirPassState *ps = tgt->pass_state && tgt->pass_state->f == f ? tgt->pass_state : NULL;
+  int peeled = 0;
   for (unsigned k = 0; k < f->nb; ++k) {
     const AirBlock *b = &f->block[k];
+    int changed = 0;
     for (unsigned i = b->start; i < b->end; ++i) {
       AirValue *v = &f->v[i];
-      if ((v->op == AIR_SEXT || v->op == AIR_ZEXT) && v->a < i &&
-          f->v[v->a].op == AIR_COPY && f->v[v->a].a < i)
-        v->a = f->v[v->a].a;
+      if ((v->op != AIR_SEXT && v->op != AIR_ZEXT) || v->a < b->start || v->a >= i)
+        continue;
+      const AirValue *copy = &f->v[v->a];
+      if (copy->op != AIR_COPY || copy->a < b->start || copy->a >= v->a ||
+          (v->aux != 1 && v->aux != 2 && v->aux != 4))
+        continue;
+      unsigned bits = (unsigned)v->aux * 8u;
+      if (air_int_width(copy->type) < bits || air_int_width(f->v[copy->a].type) < bits)
+        continue;
+      v->a = copy->a;
+      changed = 1;
+    }
+    if (changed) {
+      peeled = 1;
+      if (alloc && alloc->last) air_liveness_block(f, alloc, b);
     }
   }
+  if (peeled) air_pass_invalidate(ps, AIR_MUT_VALUES);
 
   uint8_t in_loop_buf[256];
   uint8_t *in_loop = loop_hint ? NULL : f->nb <= sizeof in_loop_buf ? in_loop_buf : (uint8_t *)malloc(f->nb);
@@ -4491,7 +4520,6 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
    * yields an empty set (all roots unknown) when there is no restrict info. */
   AirAaFacts aa_facts = {0};
   const AirAaFacts *aa = NULL;
-  AirPassState *ps = (tgt && tgt->pass_state && tgt->pass_state->f == f) ? tgt->pass_state : NULL;
   int strict_alias = !label_sched && (f->x64_opt_flags & AIR_X64_OPT_STRICT_ALIAS) != 0;
   if (strict_alias) {
     if (ps) aa = air_ps_aa(ps);

@@ -1678,6 +1678,99 @@ static void check_truth_shift_copy(int zero, int copy) {
   assert(v[4].op==AIR_AND && v[4].a==0 && v[4].b==2);
 }
 
+/* Truncating to 32 bits observes different bit positions before and after
+ * moving the shift: x=1<<32 gives 1 originally and 0 after the bad edit. */
+static void check_truth_shift_narrow(int invert, int widen_again) {
+  AirValue v[11]={
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=32},
+    {.op=AIR_SHR,.type=AIR_U64,.a=0,.b=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=3},
+    {.op=AIR_AND,.type=AIR_U64,.a=2,.b=3},
+    {.op=AIR_COPY,.type=AIR_U32,.a=4}
+  };
+  unsigned n=6, cond=5;
+  if (widen_again) { v[n]=(AirValue){.op=AIR_COPY,.type=AIR_U64,.a=cond}; cond=n++; }
+  if (invert) { v[n]=(AirValue){.op=AIR_ZERO,.type=AIR_U64,.a=cond}; cond=n++; }
+  v[n]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=0};
+  v[n+1]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=1};
+  AirBlock blocks[3]={
+    {.end=n,.exit=AIR_JNZ,.result=cond,.target=2},
+    {.start=n,.end=n+1,.exit=AIR_RET,.result=n},
+    {.start=n+1,.end=n+2,.exit=AIR_RET,.result=n+1}
+  };
+  uint8_t params[]={0}; AirFunction f={.v=v,.nv=n+2,.vcap=11,.block=blocks,
+      .nb=3,.bcap=3,.argc=1,.param_f64=params};
+  int owners[12]; AirLocalUses local={.user=owners,.end=n};
+  assert(air_valid(&f) && air_local_combine(&f,blocks,&local,4)==4 && air_valid(&f));
+  assert(v[2].op==AIR_SHR && v[4].a==2 && v[4].b==3);
+}
+
+/* A value's sole user is not necessarily its sole operand occurrence.
+ * Mutating K into a mask/count changes K/K and K%K even when all other
+ * occurrences are divisors. Test actual optimized values, not just shape. */
+static void check_divisor_occurrences(AirOp op, int form) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U64}, {.op=AIR_IMM,.type=AIR_U64,.imm=8},
+    {.op=op,.type=AIR_U64,.a=0,.b=1}, {.op=op,.type=AIR_U64,.a=1,.b=1},
+    {.op=AIR_ADD,.type=AIR_U64,.a=2,.b=3}
+  };
+  if (form==0) v[2].a=1;                       /* K op K, sole user */
+  if (form==2) {v[2].a=1; v[3].a=0;}           /* aliased user first */
+  if (form==3) v[3].a=0;                       /* ordinary shared divisor */
+  unsigned n=form==0?3:5;
+  AirBlock b={.end=n,.exit=AIR_RET,.result=n-1}; uint8_t params[]={0};
+  AirFunction f={.v=v,.nv=n,.vcap=n,.block=&b,.nb=1,.bcap=1,.argc=1,.param_f64=params};
+  AirAllocation alloc={0};
+  assert(air_valid(&f) && air_optimize(&f,&alloc) && air_valid(&f));
+  for (uint64_t x=0;x<32;++x) {
+    uint64_t k=op==AIR_UDIV?1:0, part=op==AIR_UDIV?x/8:x%8;
+    uint64_t want=form==0?k:form==3?part+part:k+part, got;
+    assert(air_interpret_scalar(&f,&x,1,1000,&got)==AIR_INTERPRET_OK && got==want);
+  }
+  if (form==3) assert(v[2].op==(op==AIR_UDIV?AIR_SHR:AIR_AND));
+  free(alloc.last); free(alloc.reg); free(alloc.spill); free(alloc.var_reg); free(alloc.var_slot);
+}
+
+/* A same-width mask or ZEXT cannot prove the sign bit clear. Give AND a
+ * different (signed) result tag so the all-bits mask is not eliminated
+ * as a same-carrier identity before its comparison is reached. */
+static void check_compare_sign_bit(AirOp producer, AirCc cc, unsigned bytes) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U32}, {.op=AIR_ARG,.type=AIR_U32,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U32,.imm=bytes==4?UINT32_MAX:UINT16_MAX},
+    {.op=producer,.type=AIR_I32,.a=0,.b=2}, {.op=producer,.type=AIR_I32,.a=1,.b=2},
+    {.op=AIR_ICMP,.type=AIR_U64,.a=3,.b=4,.aux=cc},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=7}, {.op=AIR_XOR,.type=AIR_U64,.a=5,.b=6}
+  };
+  if (producer==AIR_ZEXT) {v[3].b=v[4].b=0; v[3].aux=v[4].aux=bytes;}
+  AirBlock b={.end=8,.exit=AIR_RET,.result=7}; uint8_t params[]={0,0}; uint32_t count=100;
+  AirFunction f={.v=v,.nv=8,.vcap=8,.block=&b,.nb=1,.bcap=1,.argc=2,
+                 .param_f64=params,.is_aot=1,.block_counts=&count};
+  AirSchedStats stats={0};
+  assert(air_valid(&f) && air_schedule(&f,NULL,AIR_TARGET_X64_SYSV,AIR_SCHED_MODE_EGRAPH,&stats));
+  int predicates=0;
+  for (unsigned j=0;j<f.nv;j++) if (f.v[j].op==AIR_ICMP) {
+    assert(f.v[j].aux==(bytes==4?(int)cc:(int)cc+4)); predicates++;
+  }
+  assert(predicates==1 && air_valid(&f));
+#if defined(__linux__) && defined(__x86_64__)
+  AirMachineCode mc={0}; assert(air_compile_copy(AIR_TARGET_X64_SYSV,&f,&mc) && mc.size);
+  void *page=mmap(NULL,mc.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page!=MAP_FAILED); memcpy(page,mc.bytes,mc.size);
+  assert(!mprotect(page,mc.size,PROT_READ|PROT_EXEC));
+  uint64_t (*fn)(uint64_t,uint64_t); memcpy(&fn,&page,sizeof fn);
+  const uint32_t words[]={0,1,UINT16_MAX,INT32_MAX,UINT32_C(1)<<31,UINT32_MAX};
+  for (unsigned l=0;l<AIR_ARRAY_COUNT(words);l++) for (unsigned r=0;r<AIR_ARRAY_COUNT(words);r++) {
+    int32_t x=(int32_t)(words[l] & (bytes==4?UINT32_MAX:UINT16_MAX));
+    int32_t y=(int32_t)(words[r] & (bytes==4?UINT32_MAX:UINT16_MAX));
+    int expected=cc==AIR_CC_SLT?x<y:cc==AIR_CC_SLE?x<=y:cc==AIR_CC_SGT?x>y:x>=y;
+    assert(fn(words[l],words[r])==(uint64_t)(expected^7));
+  }
+  assert(!munmap(page,mc.size)); air_machine_code_dispose(&mc);
+#endif
+}
+
 /* Structural identities added on top of the documented scalar queue. Each
  * case also records a control where the same shape must not be rewritten. */
 static void check_structural_identities(void) {
@@ -3655,8 +3748,13 @@ int main(void) {
   check_truth_shift_mask(AIR_U64,2,7,1,0,0); /* integer consumer */
   check_truth_shift_mask(AIR_U64,2,7,0,1,0); /* shift still live */
   check_truth_shift_mask(AIR_U64,0,7,0,0,0); /* zero count */
+  for (int form=0; form<4; ++form) {
+    check_divisor_occurrences(AIR_UDIV,form); check_divisor_occurrences(AIR_UMOD,form);
+  }
   check_truth_shift_copy(0,1);
   check_truth_shift_copy(1,1);
+  for (int inv=0; inv<2; ++inv) for (int wide=0; wide<2; ++wide)
+    check_truth_shift_narrow(inv,wide);
   uint64_t truth_mask=11;
   assert(air_local_compact_truth_shifted_mask(64,1,4,&truth_mask) && truth_mask==8);
   truth_mask=11;
@@ -3790,6 +3888,9 @@ int main(void) {
   check_extension_pair(AIR_XOR, AIR_SEXT, AIR_ZEXT, 2, 2, AIR_U64, 0);
   check_extension_pair(AIR_AND, AIR_ZEXT, AIR_ZEXT, 4, 4, AIR_I64, 0);
   check_extension_pair_proofs();
+  for (int c=AIR_CC_SLT; c<=AIR_CC_SGE; ++c) for (unsigned w=2; w<=4; w+=2) {
+    check_compare_sign_bit(AIR_AND,(AirCc)c,w); check_compare_sign_bit(AIR_ZEXT,(AirCc)c,w);
+  }
   check_masked_compare(AIR_CC_SLT, 1, 1);
   check_masked_compare(AIR_CC_SGE, 4, 1);
   check_masked_compare(AIR_CC_ULT, 2, 0); /* already unsigned */

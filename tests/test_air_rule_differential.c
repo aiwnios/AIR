@@ -554,11 +554,13 @@ static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
     o->args[1] = draw(in);
     break;
   }
-  case FAM_DEMORGAN: { /* (~x) op (~y) */
+  case FAM_DEMORGAN: { /* (~x) op (~y), potentially separated by y's definition */
     begin(o, 2);
     unsigned x = val(o, AIR_BNOT, ty, 0, 0, 0, 0);
-    unsigned y = val(o, AIR_BNOT, ty, 1, 0, 0, 0);
-    unsigned r = val(o, (AirOp)p, ty, x, y, 0, 0);
+    unsigned rhs = (draw(in) & 1) ? val(o, AIR_ADD, ty, 1, 1, 0, 0) : 1;
+    unsigned y = val(o, AIR_BNOT, ty, rhs, 0, 0, 0);
+    unsigned rev = draw(in) & 1;
+    unsigned r = val(o, (AirOp)p, ty, rev ? y : x, rev ? x : y, 0, 0);
     val(o, AIR_ADD, ty, r, 1, 0, 0);
     end(o);
     o->args[0] = draw(in);

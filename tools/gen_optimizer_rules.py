@@ -2853,7 +2853,7 @@ STRUCTURAL_EXPR = {
       ae_type(ae_node(ae, left->a)) == ae_type(ae_node(ae, right->a))) {
     unsigned bytes = (unsigned)ae_aux(left);
     int sign = ae_op(left) == AIR_SEXT;
-    if (bytes && bytes <= 4 &&
+    if (bytes && bytes <= 4 && bytes * 8 < ae_type_width(ae_type(left)) &&
         ae_extension_canonical(ae, left->a, bytes, sign, 4) &&
         ae_extension_canonical(ae, right->a, bytes, sign, 4)) {
       AirCc cc = (AirCc)aux;
@@ -2885,9 +2885,10 @@ STRUCTURAL_EXPR = {
   const AeNode *left = ae_node(ae, ca), *right = ae_node(ae, cb);
   if (!ae_is_opaque(left) && !ae_is_opaque(right) && ae_op(left) == AIR_ZEXT &&
       ae_op(right) == AIR_ZEXT && left->a != AE_NONE && right->a != AE_NONE &&
-      ae_aux(left) == ae_aux(right)) {
+      ae_type(left) == ae_type(right) && ae_aux(left) == ae_aux(right)) {
     unsigned bytes = (unsigned)ae_aux(left);
-    if (bytes && bytes <= 4 && bytes * 8 <= ae_type_width(ae_type(left))) {
+    /* Equal-width ZEXT may leave the compare sign bit set. */
+    if (bytes && bytes <= 4 && bytes * 8 < ae_type_width(ae_type(left))) {
       int canonical = ae_extension_canonical(ae, left->a, bytes, 0, 4) &&
                       ae_extension_canonical(ae, right->a, bytes, 0, 4);
       AirCc cc = (AirCc)aux;
@@ -4402,7 +4403,8 @@ def compile_rules(rules: list[Rule]) -> dict[str, str]:
    * narrow values; a signed ordered predicate is the unsigned one. */
   if (!width || !mask || cc < AIR_CC_SLT || cc > AIR_CC_SGE) return 0;
   uint64_t all = width == 64 ? UINT64_MAX : (UINT64_C(1) << width) - 1;
-  if (mask & ~all) return 0;
+  /* A full-carrier mask retains the signed comparison's sign bit. */
+  if ((mask & ~all) || (mask & (UINT64_C(1) << (width - 1)))) return 0;
   AirType narrow_type = mask == 0xff ? AIR_U8
                       : mask == 0xffff ? AIR_U16
                       : mask == 0xffffffff ? AIR_U32 : AIR_I64;
