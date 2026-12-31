@@ -4,6 +4,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+#if FE_HOST_ASAN
+# include <sanitizer/asan_interface.h>
+#endif
 
 enum { SMALL_BINDINGS=4, BUCKETS=64, SCOPE_BLOOM_WORDS=2 };
 typedef struct Binding Binding;
@@ -60,11 +64,25 @@ struct UnusedConst { Var *var; SrcLoc loc; UnusedConst *next; };
 enum { UNUSED_CONST_RECORDED = 1u<<8 };
 enum { BINDING_BLOCK_N=256 };
 typedef struct BindingBlock { struct BindingBlock *next; Binding nodes[BINDING_BLOCK_N]; } BindingBlock;
-enum { TYPEDEF_FILTER_WORDS = 32 };
+enum { TYPEDEF_FILTER_WORDS = 32, INDEX_CLASSES=sizeof(size_t)*CHAR_BIT };
+typedef struct ParseBlock {
+  struct ParseBlock *next;
+  size_t used,capacity;
+  max_align_t data[];
+} ParseBlock;
+/* Bucket vectors are recycled by size class when a lexical scope is left,
+ * rather than retaining every previous scope's capacity until TU exit. */
+typedef struct IndexBlock {
+  struct IndexBlock *next;
+  size_t capacity;
+  Binding *slots[];
+} IndexBlock;
 typedef struct {
   Bindings linkage;
   BindingBlock *binding_blocks;
   unsigned binding_used;
+  ParseBlock *parse_blocks;
+  IndexBlock *index_free[INDEX_CLASSES];
   Scope *free_scopes;
   InlineStorage *inline_storage;
   UnusedConst *unused_consts;
@@ -85,6 +103,72 @@ struct Scope {
   Scope *parent; Bindings names,tags; Context *ctx; VM *vm;
   Label *labels; Var *pending_auto; bool function_entry;
 };
+
+/* Parser-only state does not escape p_parse: the AST refers to declarations
+ * and types independently of lexical binding, VM and label bookkeeping.
+ * Stable chunks release as a unit once all diagnostics have consumed it. */
+static void *parse_alloc(Context *ctx,size_t bytes) {
+  const size_t align=_Alignof(max_align_t);
+  if(!bytes)bytes=1;
+  if(bytes>SIZE_MAX-(align-1))fe_error((SrcLoc){0},"parser arena overflow");
+  size_t need=(bytes+align-1)&~(align-1);
+#if FE_HOST_ASAN
+  if(need>SIZE_MAX-align)fe_error((SrcLoc){0},"parser arena overflow");
+  need+=align;
+#endif
+  ParseBlock *b=ctx->parse_blocks;
+  if(!b||need>b->capacity-b->used){
+    size_t cap=need<65536?65536:need;
+    if(cap>SIZE_MAX-sizeof *b)fe_error((SrcLoc){0},"parser arena overflow");
+    b=calloc(1,sizeof *b+cap);
+    if(!b)fe_error((SrcLoc){0},"out of memory");
+    b->capacity=cap;b->next=ctx->parse_blocks;ctx->parse_blocks=b;
+#if FE_HOST_ASAN
+    __asan_poison_memory_region(b->data,cap);
+#endif
+  }
+  void *out=(char *)b->data+b->used;b->used+=need;
+#if FE_HOST_ASAN
+  __asan_unpoison_memory_region(out,bytes);
+#endif
+  return out;
+}
+static void parse_dispose(Context *ctx) {
+  while(ctx->parse_blocks){
+    ParseBlock *b=ctx->parse_blocks;ctx->parse_blocks=b->next;free(b);
+  }
+}
+static unsigned index_class(size_t n) {
+  unsigned k=0;
+  while(n>1){n>>=1;++k;}
+  return k;
+}
+static Binding **index_alloc(Context *ctx,size_t capacity) {
+  unsigned k=index_class(capacity);
+  IndexBlock *b=ctx->index_free[k];
+  if(b){
+    ctx->index_free[k]=b->next;
+#if FE_HOST_ASAN
+    __asan_unpoison_memory_region(b->slots,capacity*sizeof *b->slots);
+#endif
+    memset(b->slots,0,capacity*sizeof *b->slots);
+  }else{
+    if(capacity>(SIZE_MAX-sizeof *b)/sizeof *b->slots)
+      fe_error((SrcLoc){0},"too many declarations in one namespace");
+    b=parse_alloc(ctx,sizeof *b+capacity*sizeof *b->slots);
+    b->capacity=capacity;
+  }
+  return b->slots;
+}
+static void index_release(Context *ctx,Binding **slots) {
+  if(!slots)return;
+  IndexBlock *b=(IndexBlock *)((char *)slots - offsetof(IndexBlock,slots));
+  unsigned k=index_class(b->capacity);
+#if FE_HOST_ASAN
+  __asan_poison_memory_region(slots,b->capacity*sizeof *slots);
+#endif
+  b->next=ctx->index_free[k];ctx->index_free[k]=b;
+}
 
 Tok p_next(Parser *p) {
   Tok t=p_peek(p); if (p->pos<p->len) ++p->pos;
@@ -132,11 +216,11 @@ static Binding *find_hashed(const Bindings *table,const char *s,uint32_t h) {
 static Binding *find(const Bindings *table,const char *s) {
   return table->count?find_hashed(table,s,fe_name_hash(s)):NULL;
 }
-static void grow_bindings(Bindings *table) {
+static void grow_bindings(Context *ctx,Bindings *table) {
   if(table->capacity>SIZE_MAX/2/sizeof(Binding *))
     fe_error((SrcLoc){0},"too many declarations in one namespace");
   size_t capacity=table->capacity?table->capacity*2:BUCKETS*8;
-  Binding **expanded=fe_alloc(capacity*sizeof(*expanded));
+  Binding **expanded=index_alloc(ctx,capacity);
   size_t mask=capacity-1;
   /* Keep the original bucket chains for identical warning iteration order,
      while lookups use a flat linear-probed open-addressed array. */
@@ -145,10 +229,10 @@ static void grow_bindings(Bindings *table) {
     while(expanded[idx])idx=(idx+1)&mask;
     expanded[idx]=b;
   }
-  free(table->expanded);table->expanded=expanded;table->capacity=capacity;
+  index_release(ctx,table->expanded);table->expanded=expanded;table->capacity=capacity;
 }
-static void promote_bindings(Bindings *table) {
-  table->ordered=fe_alloc(BUCKETS*sizeof(*table->ordered));
+static void promote_bindings(Context *ctx,Bindings *table) {
+  table->ordered=index_alloc(ctx,BUCKETS);
   /* Visit in reverse so a bucket head is the newest binding in that bucket.
      The within-bucket links and individual binding addresses are unchanged. */
   for(size_t i=table->count;i>0;i--){
@@ -156,21 +240,21 @@ static void promote_bindings(Bindings *table) {
     table->ordered[binding_bucket(b)]=b;
   }
 }
-static void free_binding_indexes(Bindings *table) {
-  free(table->ordered);
-  free(table->expanded);
+static void free_binding_indexes(Context *ctx,Bindings *table) {
+  index_release(ctx,table->ordered);
+  index_release(ctx,table->expanded);
 }
 static Binding *new_binding(Context *ctx) {
   if(!ctx->binding_blocks||ctx->binding_used==BINDING_BLOCK_N){
-    BindingBlock *block=fe_alloc(sizeof *block);
+    BindingBlock *block=parse_alloc(ctx,sizeof *block);
     block->next=ctx->binding_blocks;ctx->binding_blocks=block;ctx->binding_used=0;
   }
   return &ctx->binding_blocks->nodes[ctx->binding_used++];
 }
 /* The caller already checked this namespace with the same spelling hash. */
 static Binding *insert_binding(Context *ctx,Bindings *table,const char *name,uint32_t h) {
-  if(!table->ordered&&table->count==SMALL_BINDINGS)promote_bindings(table);
-  if(table->expanded ? (table->count*10>=table->capacity*6) : (table->count>=BUCKETS*2))grow_bindings(table);
+  if(!table->ordered&&table->count==SMALL_BINDINGS)promote_bindings(ctx,table);
+  if(table->expanded ? (table->count*10>=table->capacity*6) : (table->count>=BUCKETS*2))grow_bindings(ctx,table);
   unsigned i=h&(BUCKETS-1);
   Binding *b=new_binding(ctx);b->name=name;b->hash=h;
   if(table->ordered){
@@ -206,7 +290,7 @@ void p_enter(Parser *p) {
   Context *ctx=p->scope?p->scope->ctx:fe_alloc(sizeof(Context));
   Scope *s=ctx->free_scopes;
   if(s){ctx->free_scopes=s->parent;memset(s,0,sizeof *s);}
-  else s=fe_alloc(sizeof(*s));
+  else s=parse_alloc(ctx,sizeof(*s));
   s->parent=p->scope;s->ctx=ctx;
   if (!s->parent) ctx->global_tail=&p->globals; else s->vm=s->parent->vm;
   p->scope=s;
@@ -235,7 +319,7 @@ static void record_unused_const(Parser *p,Var *v,Type *t,Tok site){
       a->loc=warn?site.loc:(SrcLoc){0};break;
     }
   }else if(warn){
-    UnusedConst *a=fe_alloc(sizeof(*a));
+    UnusedConst *a=parse_alloc(p->scope->ctx,sizeof(*a));
     *a=(UnusedConst){v,site.loc,p->scope->ctx->unused_consts};
     p->scope->ctx->unused_consts=a;
     v->unused_check=UNUSED_CONST_RECORDED;
@@ -258,7 +342,7 @@ void p_leave(Parser *p) {
   }
   /* The AST references declarations and types independently of the scope. */
   p->scope=leaving->parent;
-  free_binding_indexes(names);free_binding_indexes(&leaving->tags);
+  free_binding_indexes(leaving->ctx,names);free_binding_indexes(leaving->ctx,&leaving->tags);
   if(!p->scope){
     for(UnusedConst *a=leaving->ctx->unused_consts;a;){
       UnusedConst *next=a->next;
@@ -267,19 +351,12 @@ void p_leave(Parser *p) {
       if(a->loc.path&&!v->referenced&&
          !(va&&(va->maybe_unused||va->used||va->retain)))
         fe_warn(a->loc,"'%s' defined but not used [-Wunused-const-variable=]",v->name);
-      free(a);a=next;
+      a=next;
     }
     Context *ctx=leaving->ctx;
-    free_binding_indexes(&ctx->linkage);
-    while(ctx->binding_blocks){
-      BindingBlock *next=ctx->binding_blocks->next;
-      free(ctx->binding_blocks);ctx->binding_blocks=next;
-    }
-    while(ctx->free_scopes){
-      Scope *next=ctx->free_scopes->parent;
-      free(ctx->free_scopes);ctx->free_scopes=next;
-    }
-    free(ctx);free(leaving);
+    free_binding_indexes(ctx,&ctx->linkage);
+    parse_dispose(ctx);
+    free(ctx);
   }else{
     /* Namespace indexes and AST-independent warnings have been consumed.
        Recycle the inactive Scope at the next sibling block. */
@@ -468,12 +545,12 @@ static Tok ident(Parser *p) {
 static Label *new_label(Parser *p,Tok t,bool local) {
   p_check_c23_identifier(p,t);
   Context *c=p->scope->ctx;
-  Label *l=fe_alloc(sizeof(*l));
+  Label *l=parse_alloc(c,sizeof(*l));
   *l=(Label){.name=t.text,.key=t.text,.loc=t.loc,.local=local,.next=c->labels};
   if(local){
     /* C identifiers cannot collide with this generated name. Retain the
        source spelling separately for diagnostics and asm-goto operands. */
-    size_t n=strlen(t.text)+50;char *key=fe_alloc(n);
+    size_t n=strlen(t.text)+50;char *key=fe_ast_alloc(n);
     snprintf(key,n,".c23.local_label.%u.%s",c->unique++,t.text);l->key=key;
     l->scope_next=p->scope->labels;p->scope->labels=l;
   }
@@ -497,7 +574,7 @@ const char *p_use_label(Parser *p,Tok name) {
   Label *l=label(p,name);l->addressed=true;return l->key;
 }
 static const char *jump_label(Parser *p,Tok name,SrcLoc at){
-  Label *l=label(p,name);Jump *j=fe_alloc(sizeof(*j));
+  Label *l=label(p,name);Jump *j=parse_alloc(p->scope->ctx,sizeof(*j));
   *j=(Jump){.origin=p->scope->vm,.expr=p->scope->ctx->stmt_expr,.loc=at,.next=l->uses};l->uses=j;
   return l->key;
 }
@@ -528,7 +605,7 @@ void p_record_inline_storage(Parser *p,Type *type,SrcLoc loc,const char *name){
   if(!fn||fn->internal||!fn->inline_definition||fn->inline_def_gnu||fn->inline_file_external)return;
   for(;type->kind==TY_ARRAY&&!type->is_const;type=type->base){}
   if(type->is_const)return;
-  InlineStorage *item=fe_alloc(sizeof(*item));
+  InlineStorage *item=parse_alloc(p->scope->ctx,sizeof(*item));
   Context *ctx=p->scope->ctx;
   *item=(InlineStorage){fn,loc,name,ctx->inline_storage};ctx->inline_storage=item;
 }
@@ -704,7 +781,7 @@ static Expr *infer_object(Parser *p,Type *placeholder,Type **result,const char *
     p->scope->pending_auto=old;
   }
   if (t->kind==TY_VOID || t->incomplete) fe_error(e->loc,"inferred object has incomplete type");
-  Type *u=fe_alloc(sizeof(*u)); *u=*t;
+  Type *u=fe_ast_alloc(sizeof(*u)); *u=*t;
   u->is_const=placeholder->is_const; u->is_volatile=placeholder->is_volatile;
   u->is_atomic=placeholder->is_atomic; u->is_restrict=false;
   u->address_space=placeholder->address_space;
@@ -734,7 +811,7 @@ static void bind_cleanup(Parser *p,Var *v,unsigned sc){
   if((src->is_const&&!dst->is_const)||(src->is_volatile&&!dst->is_volatile)||(src->is_atomic&&!dst->is_atomic))
     fe_warn(a.loc,"cleanup function '%s' discards qualifiers from '%s'",fn->name,v->name);
   fn->referenced=true;v->referenced=true;fe_var_rare_ensure(v)->cleanup_fn=fn;
-  VM *entry=fe_alloc(sizeof(*entry));entry->previous=p->scope->vm;p->scope->vm=entry;
+  VM *entry=parse_alloc(p->scope->ctx,sizeof(*entry));entry->previous=p->scope->vm;p->scope->vm=entry;
 }
 static void init_object(Parser *p,Var *v) {
   if (v->initializer) fe_error(v->loc,"duplicate initializer for '%s'",v->name);
@@ -971,7 +1048,7 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
     if (p_is_vm(t)) {
       if (file || (sc&SC_EXTERN) || (!(sc&SC_TYPEDEF) && t->kind==TY_ARRAY && (sc&(SC_STATIC|SC_TLS))))
         fe_error(loc,"variably modified declaration '%s' has invalid scope or storage",name);
-      VM *vm=fe_alloc(sizeof(*vm)); vm->previous=p->scope->vm; p->scope->vm=vm;
+      VM *vm=parse_alloc(p->scope->ctx,sizeof(*vm)); vm->previous=p->scope->vm; p->scope->vm=vm;
     }
     if(t->kind==TY_POSIT&&!(sc&SC_TYPEDEF)&&
        (file||(sc&(SC_STATIC|SC_EXTERN|SC_TLS|SC_CONSTEXPR))||t->is_atomic||(attrs&&attrs->has_cleanup)))
@@ -1017,7 +1094,7 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
         Var *v=variable(V_FUNCTION,name,t,loc);
         v->internal=true;v->x64_isa=p->function->x64_isa;
         size_t len=strlen(name)+64;
-        char *symbol=fe_alloc(len);
+        char *symbol=fe_ast_alloc(len);
         snprintf(symbol,len,".c23.nested.%u.%s",p->scope->ctx->unique++,name);
         FeVarRare *vr=fe_var_rare_ensure(v);
         vr->nested_owner=p->function;vr->asm_name=symbol;vr->attrs=attrs;
@@ -1034,7 +1111,7 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
         old_style_definition_diagnostic(p,loc);
         old_parameters(p,t);
       }else if(!t->prototype&&fe_eq(p_peek(p),"{")){
-        Type *definition=fe_alloc(sizeof(*definition));
+        Type *definition=fe_ast_alloc(sizeof(*definition));
         *definition=*t;definition->old_style=true;t=definition;
         old_style_definition_diagnostic(p,loc);
       }
@@ -1198,7 +1275,7 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
         if(attrs)fe_attr_merge(&fe_var_rare_ensure(v)->attrs,attrs);
         v->unused_check=FE_UNUSED_VARIABLE;
         if (sc&SC_STATIC) {
-          size_t n=strlen(name)+64; char *symbol=fe_alloc(n);
+          size_t n=strlen(name)+64; char *symbol=fe_ast_alloc(n);
           snprintf(symbol,n,".c23.static.%u.%s",p->scope->ctx->unique++,name);
           const FeAttrs *va=fe_var_attrs(v);
           if(va&&va->weak)fe_error(loc,"weak declaration '%s' must have external linkage",name);
@@ -1304,7 +1381,7 @@ static Stmt *block(Parser *p,bool new_scope) {
   return b;
 }
 Stmt *p_stmt_expr_block(Parser *p){
-  Context *c=p->scope->ctx;ExprScope *scope=fe_alloc(sizeof(*scope));
+  Context *c=p->scope->ctx;ExprScope *scope=parse_alloc(c,sizeof(*scope));
   scope->previous=c->stmt_expr;c->stmt_expr=scope;
   Stmt *s=block(p,true);c->stmt_expr=scope->previous;return s;
 }
@@ -1333,7 +1410,7 @@ static Expr *selection_test(Parser *p,bool *scoped,Stmt **ini){
       e=p_expr(p);
     }else{
       Var *v=declaration.object;
-      e=fe_alloc(sizeof *e);
+      e=fe_ast_alloc(sizeof *e);
       if(declaration.separator){
         fe_semantic_error(p_peek(p).loc,"expected expression after selection declaration");
         v=NULL;
@@ -1601,7 +1678,7 @@ static bool asm_lv(Expr *e) {
 static FeAsmArg *asm_args(Parser *p,Strs *names,bool output,SrcLoc statement_loc) {
   FeAsmArg *head=NULL,**tail=&head;
   do {
-    Tok t=p_peek(p); FeAsmArg *arg=fe_alloc(sizeof(*arg)); *tail=arg;tail=&arg->next;
+    Tok t=p_peek(p); FeAsmArg *arg=fe_ast_alloc(sizeof(*arg)); *tail=arg;tail=&arg->next;
     if (p_accept(p,"[")) {
       Tok name=ident(p);p_expect(p,"]");
       for (size_t i=0;i<names->len;i++) if (!strcmp(names->data[i],name.text)) fe_error(name.loc,"duplicate asm operand name '%s'",name.text);
@@ -1629,7 +1706,7 @@ static FeAsmArg *asm_args(Parser *p,Strs *names,bool output,SrcLoc statement_loc
   return head;
 }
 static Stmt *asm_statement(Parser *p) {
-  Tok start=p_next(p);Stmt *s=statement(S_ASM,start.loc);FeAsm *a=fe_alloc(sizeof(*a));s->assembly=a;
+  Tok start=p_next(p);Stmt *s=statement(S_ASM,start.loc);FeAsm *a=fe_ast_alloc(sizeof(*a));s->assembly=a;
   bool is_goto=false;
   while (true) {
     if (p_accept(p,"volatile") || p_accept(p,"__volatile__") || p_accept(p,"__volatile")) a->is_volatile=true;
@@ -1879,7 +1956,7 @@ static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
         else {
           if(sw->ncases==sw->casecap){
             unsigned cap=sw->casecap?sw->casecap*2:16;
-            Case *grown=fe_alloc(cap*sizeof(*grown));
+            Case *grown=parse_alloc(c,cap*sizeof(*grown));
             if(sw->ncases)memcpy(grown,sw->cases,sw->ncases*sizeof(*grown));
             sw->cases=grown;sw->casecap=cap;
           }
@@ -1908,7 +1985,7 @@ static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
       p_pedantic(p,t.loc,"ISO C forbids 'goto *expr;'");
       s->kind=S_GOTO; s->expr=p_value(p_expr(p));
       if (s->expr->type->kind!=TY_PTR) fe_error(t.loc,"computed goto requires a pointer");
-      Jump *j=fe_alloc(sizeof(*j));
+      Jump *j=parse_alloc(c,sizeof(*j));
       *j=(Jump){.origin=p->scope->vm,.expr=c->stmt_expr,.loc=t.loc,.next=c->indirect};c->indirect=j;
       p_expect(p,";"); return s;
     }
@@ -2079,7 +2156,7 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
        do not silently complete a C23 TLS array as a tentative definition. */
     if(v->tls&&options&&options->c23)continue;
     if (v->type->kind!=TY_ARRAY || v->type->base->incomplete) fe_error(v->loc,"incomplete definition of '%s'",v->name);
-    Type *t=fe_alloc(sizeof(*t)); *t=*v->type; t->count=1; t->size=t->base->size; t->incomplete=false; v->type=t;
+    Type *t=fe_ast_alloc(sizeof(*t)); *t=*v->type; t->count=1; t->size=t->base->size; t->incomplete=false; v->type=t;
   }
   check_inline_storage(&p);
   link_aliases(&p);

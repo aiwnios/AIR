@@ -111,7 +111,7 @@ static const char *reason(Parser *p,Tok name,bool legacy) {
   size_t end=p->pos,n=p->len;
   p->pos=first;p->len=end; (void)p_assignment(p); p->len=n;
   p_expect(p,")");
-  char *out=fe_alloc(size),*w=out;
+  char *out=fe_ast_alloc(size),*w=out;
   for(size_t i=first;i<end;++i){
     if(i>first)*w++=' ';
     size_t m=strlen(p->toks[i].text);memcpy(w,p->toks[i].text,m);w+=m;
@@ -119,7 +119,7 @@ static const char *reason(Parser *p,Tok name,bool legacy) {
   *w=0; return out;
 }
 static FeAttrs *attrs_at(FeAttrs **p,SrcLoc loc) {
-  if(!*p){*p=fe_alloc(sizeof **p);(*p)->loc=loc;}
+  if(!*p){*p=fe_ast_alloc(sizeof **p);(*p)->loc=loc;}
   return *p;
 }
 /* A function target changes legality inside its definition; unlike a pragma it
@@ -449,7 +449,7 @@ void fe_attr_call(Parser *p,Expr *call,const Expr *callee) {
   }
   if(reason){
     if(p)++p->nodiscard_calls;
-    FeNoDiscard *record=fe_alloc(sizeof *record);
+    FeNoDiscard *record=fe_ast_alloc(sizeof *record);
     *record=(FeNoDiscard){reason,direct?direct->loc:(SrcLoc){0},from_type};
     call->nodiscard=record;
   }

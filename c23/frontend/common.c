@@ -37,6 +37,66 @@ void *fe_alloc(size_t bytes) {
   return p;
 }
 
+/* Stable chunked arena for the escaping AST graph. Existing static type,
+ * expression and statement slab cursors are retained for the frontend
+ * process lifetime; this preserves those identities across embedded
+ * frontend calls instead of invalidating them at each translation unit.
+ * Every unallocated byte is zero from the chunk's one calloc. */
+#if FE_HOST_ASAN
+# include <sanitizer/asan_interface.h>
+#endif
+typedef struct FeAstBlock {
+  struct FeAstBlock *next;
+  max_align_t data[];
+} FeAstBlock;
+static FeAstBlock *fe_ast_blocks;
+static size_t fe_ast_next_cap=32768;
+unsigned char *fe_ast_cur,*fe_ast_end;
+static size_t ast_aligned_need(size_t bytes) {
+  const size_t align=_Alignof(max_align_t);
+  if(!bytes)bytes=1;
+  if(bytes>SIZE_MAX-(align-1))fe_error((SrcLoc){0},"AST arena allocation overflow");
+  return (bytes+align-1)&~(align-1);
+}
+static unsigned char *ast_take_block(size_t need) {
+  const size_t limit=131072;
+  size_t cap=need<=limit?(need>fe_ast_next_cap?need:fe_ast_next_cap):need;
+  if(cap>SIZE_MAX-sizeof(FeAstBlock))fe_error((SrcLoc){0},"AST arena allocation overflow");
+  FeAstBlock *b=calloc(1,sizeof *b+cap);
+  if(!b)fe_error((SrcLoc){0},"out of memory");
+  b->next=fe_ast_blocks;fe_ast_blocks=b;
+  unsigned char *data=(unsigned char *)b->data;
+#if FE_HOST_ASAN
+  __asan_poison_memory_region(data,cap);
+#endif
+  /* A large allocation gets a dedicated block without abandoning the
+   * current normal block's remaining capacity. */
+  if(need<=limit){
+    fe_ast_cur=data+need;fe_ast_end=data+cap;
+    if(fe_ast_next_cap<limit)fe_ast_next_cap*=2;
+  }
+  return data;
+}
+void *fe_ast_alloc_slow(size_t bytes) {
+  size_t need=ast_aligned_need(bytes);
+  return ast_take_block(need);
+}
+#if FE_HOST_ASAN
+void *fe_ast_alloc(size_t bytes) {
+  if(!bytes)bytes=1;
+  size_t need=ast_aligned_need(bytes);
+  const size_t redzone=_Alignof(max_align_t);
+  if(need>SIZE_MAX-redzone)fe_error((SrcLoc){0},"AST arena allocation overflow");
+  need+=redzone;
+  unsigned char *out;
+  if(fe_ast_cur && need<=(size_t)(fe_ast_end-fe_ast_cur)){
+    out=fe_ast_cur;fe_ast_cur+=need;
+  }else out=ast_take_block(need);
+  __asan_unpoison_memory_region(out,bytes);
+  return out;
+}
+#endif
+
 char *fe_copy(const char *text,size_t bytes) {
   if (bytes == SIZE_MAX) fe_error((SrcLoc){0},"string too large");
   /* Every byte up to bytes+1 is initialized below, so avoid calloc zeroing. */

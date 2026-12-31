@@ -3,7 +3,35 @@
 #include "fe.h"
 #include <stdlib.h>
 #include <string.h>
+#if FE_HOST_ASAN
+# include <sanitizer/asan_interface.h>
+#endif
+static int arena_probe(void) {
+  /* Grow many chunks, force dedicated allocations and verify stable pointers,
+   * max alignment, and fresh zeroed bytes after every growth. */
+  enum { N=4096 };
+  unsigned char *ptr[N];
+  size_t len[N];
+  for(size_t i=0;i<N;i++){
+    len[i]=i%257+1;
+    if(i==32)len[i]=(size_t)2<<20;
+    if(i==64)len[i]=65537;
+    ptr[i]=fe_ast_alloc(len[i]);
+    if((uintptr_t)ptr[i]%_Alignof(max_align_t))return 1;
+#if FE_HOST_ASAN
+    if(__asan_address_is_poisoned(ptr[i]) ||
+       __asan_address_is_poisoned(ptr[i]+len[i]-1) ||
+       !__asan_address_is_poisoned(ptr[i]+len[i]))return 4;
+#endif
+    for(size_t j=0;j<len[i];j++)if(ptr[i][j])return 2;
+    memset(ptr[i],(int)(i%251+1),len[i]);
+  }
+  for(size_t i=0;i<N;i++)for(size_t j=0;j<len[i];j++)
+    if(ptr[i][j]!=(unsigned char)(i%251+1))return 3;
+  return 0;
+}
 int main(int argc, char **argv) {
+  if(argc==2 && !strcmp(argv[1],"--arena-check"))return arena_probe();
   FeOptions o = {.c23 = true, .hosted = true, .gnu = true};
   const char *in = NULL;
   bool tokens = false, raw = false, deps = false;

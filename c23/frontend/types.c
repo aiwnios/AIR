@@ -85,7 +85,7 @@ Type *fe_builtin_va_list(void) {
                                  "__gr_offs", "__vr_offs"};
     Field **next = &rec->fields;
     for (unsigned j = 0; j < 5; j++) {
-      Field *f = fe_alloc(sizeof *f);
+      Field *f = fe_ast_alloc(sizeof *f);
       *f = (Field){.name = names[j], .type = j < 3 ? ptr : i32,
                    .offset = j < 3 ? j * 8u : 24u + (j - 3u) * 4u};
       *next = f; next = &f->next;
@@ -103,7 +103,7 @@ Type *fe_builtin_va_list(void) {
   const char *const names[]={"gp_offset","fp_offset","overflow_arg_area","reg_save_area"};
   Field **next=&cursor->fields;
   for(unsigned j=0;j<4;j++){
-    Field *f=fe_alloc(sizeof *f);
+    Field *f=fe_ast_alloc(sizeof *f);
     *f=(Field){.name=names[j],.type=j<2?u32:ptr,.offset=j<2?j*4:8+(j-2)*8};
     *next=f;next=&f->next;
   }
@@ -281,7 +281,7 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
           a->gnu_effect_at=w;
         } else {
           a->standard_effects|=unsequenced?FE_FN_UNSEQUENCED:FE_FN_REPRODUCIBLE;
-          FunctionEffectAttr *at=fe_alloc(sizeof *at);
+          FunctionEffectAttr *at=fe_ast_alloc(sizeof *at);
           /* Retain every spelling site for required diagnostics, even
              when duplicate valid attributes denote a single type effect. */
           w.text=unsequenced?"unsequenced":"reproducible";w.has_spelling=false;
@@ -374,8 +374,8 @@ unsigned fe_aggregate_preferred_alignment(const Type *t) {
 static Type *record_attrs(Type *t,Attrs a) {
   if(!a.alignment && !a.packed && !a.standard_align.text && !a.mode.text && !a.transparent.text && !a.call_abi.text && !a.type_alias && !a.vector_at.text &&
      !a.gnu_effects && !a.leading_effect_at)return t;
-  Type *anchor=fe_alloc(sizeof *anchor);*anchor=*t;
-  unsigned h=attr_bucket(anchor);SpecAttr *r=fe_alloc(sizeof *r);*r=(SpecAttr){anchor,t,a,decl_attrs[h]};decl_attrs[h]=r;
+  Type *anchor=fe_ast_alloc(sizeof *anchor);*anchor=*t;
+  unsigned h=attr_bucket(anchor);SpecAttr *r=fe_ast_alloc(sizeof *r);*r=(SpecAttr){anchor,t,a,decl_attrs[h]};decl_attrs[h]=r;
   return anchor;
 }
 /* The native SysV path uses a scalar parameter home. Restrict transparent
@@ -417,14 +417,14 @@ static Type *apply_call_abi(Type *t,Tok at) {
       fe_error(at.loc,"conflicting ms_abi and sysv_abi attributes");
     return t;
   }
-  Type *r=fe_alloc(sizeof(*r));*r=*t;
+  Type *r=fe_ast_alloc(sizeof(*r));*r=*t;
   if(r->kind==TY_FN){r->ms_abi=ms;r->preserve_none=pn;r->explicit_x64_abi=true;}
   else r->base=apply_call_abi(r->base,at);
   return r;
 }
 static Type *apply_vector(Type *t,Tok at,unsigned bytes,unsigned align) {
   if(t->kind==TY_VECTOR)return t;
-  Type *r=fe_alloc(sizeof(*r));*r=*t;
+  Type *r=fe_ast_alloc(sizeof(*r));*r=*t;
   if(t->kind==TY_PTR||t->kind==TY_FN||t->kind==TY_ARRAY){
     r->base=apply_vector(t->base,at,bytes,align);
     if(t->kind==TY_ARRAY){
@@ -444,7 +444,7 @@ static Type *apply_vector(Type *t,Tok at,unsigned bytes,unsigned align) {
      (t->bits==16&&(t->float_family==16||t->float_family==FE_FLOAT_BF16)));
   if(!(integer||floating)||t->is_atomic)
     fe_error(at.loc,"native vector_size requires plain 8/16/32/64-bit integer, _Float16, __bf16, float or double lanes");
-  Type *lane=fe_alloc(sizeof(*lane));*lane=*t;
+  Type *lane=fe_ast_alloc(sizeof(*lane));*lane=*t;
   lane->is_const=lane->is_volatile=lane->is_restrict=false;
   r->kind=TY_VECTOR;r->base=lane;
   r->align=align;r->size=bytes;r->bits=8*bytes;r->vector_preferred_align=bytes;r->count=r->bits/t->bits;
@@ -502,35 +502,35 @@ static Type *apply_attrs(Type *t,const Attrs *a) {
     if(a->standard_alignment && a->standard_alignment<t->align && t->kind!=TY_VOID)
       fe_semantic_error(a->standard_align.loc,"'%s' specifier cannot reduce alignment from %u to %u",
                         a->standard_align.text,t->align,a->standard_alignment);
-    Type *r=fe_alloc(sizeof *r);*r=*t;r->align=a->alignment?a->alignment:1;
+    Type *r=fe_ast_alloc(sizeof *r);*r=*t;r->align=a->alignment?a->alignment:1;
     if(!a->packed && !a->type_alias && r->align<t->align)r->align=t->align;
     if(r->kind==TY_VECTOR){
       if(a->type_alias||a->packed)r->vector_preferred_align=r->align;
       else if(r->align>r->vector_preferred_align)r->vector_preferred_align=r->align;
     }
-    unsigned h=attr_bucket(r);SpecAttr *m=fe_alloc(sizeof *m);*m=(SpecAttr){r,NULL,*a,decl_attrs[h]};
+    unsigned h=attr_bucket(r);SpecAttr *m=fe_ast_alloc(sizeof *m);*m=(SpecAttr){r,NULL,*a,decl_attrs[h]};
     m->attrs.unaltered_alignment=old_align;decl_attrs[h]=m;
     t=r;
   }
   if(a->transparent.text) {
-    Type *r=fe_alloc(sizeof *r);*r=*t;mark_transparent(r,a->transparent);t=r;
+    Type *r=fe_ast_alloc(sizeof *r);*r=*t;mark_transparent(r,a->transparent);t=r;
   }
   return t;
 }
 
 static Type *clone_final_type(Type *t) {
-  Type *r=fe_alloc(sizeof *r);*r=*t;
+  Type *r=fe_ast_alloc(sizeof *r);*r=*t;
   Attrs a=final_attrs(t);
   if(a.alignment||a.packed||a.standard_align.text) {
     unsigned h=attr_bucket(r);
-    SpecAttr *m=fe_alloc(sizeof *m);*m=(SpecAttr){r,NULL,a,decl_attrs[h]};decl_attrs[h]=m;
+    SpecAttr *m=fe_ast_alloc(sizeof *m);*m=(SpecAttr){r,NULL,a,decl_attrs[h]};decl_attrs[h]=m;
   }
   return r;
 }
 /* Restore the type's own alignment when typeof/typeof_unqual inspects an
    object or member whose declaration carries alignas/aligned/packed. */
 static Type *type_without_decl_align(Type *t, Attrs a) {
-  Type *r=fe_alloc(sizeof *r);*r=*t;
+  Type *r=fe_ast_alloc(sizeof *r);*r=*t;
   r->align=a.unaltered_alignment;
   return r;
 }
@@ -685,14 +685,14 @@ static Type *qualify(Type *t,unsigned q) {
   if(t->incomplete && (t->kind==TY_STRUCT||t->kind==TY_UNION||t->kind==TY_ENUM)) {
     Type *root=t;
     for(QualRef *a=waiting;a;a=a->next)if(a->view==t){root=a->root;break;}
-    QualRef *a=fe_alloc(sizeof *a);*a=(QualRef){root,r,waiting};waiting=a;
+    QualRef *a=fe_ast_alloc(sizeof *a);*a=(QualRef){root,r,waiting};waiting=a;
   }
   return r;
 }
 /* Concise structural spelling for qualifier diagnostics. Typedef tokens are
    kept at the use site, so one alias cannot rename a shared type node. */
 static const char *type_join(const char *a,const char *b){
-  size_t na=strlen(a),nb=strlen(b);char *s=fe_alloc(na+nb+1);
+  size_t na=strlen(a),nb=strlen(b);char *s=fe_ast_alloc(na+nb+1);
   memcpy(s,a,na);memcpy(s+na,b,nb+1);return s;
 }
 static const char *qualifier_spelling(Type *t,unsigned depth);
@@ -842,7 +842,7 @@ Type *fe_constexpr_object_type(Type *t) {
   if(t->kind!=TY_ARRAY)return t->is_const?t:qualify(t,Q_CONST);
   Type *element=fe_constexpr_object_type(t->base);
   if(element==t->base)return t;
-  Type *r=fe_alloc(sizeof(*r));*r=*t;r->base=element;return r;
+  Type *r=fe_ast_alloc(sizeof(*r));*r=*t;r->base=element;return r;
 }
 /* The restriction covers actual subobjects, including all union fields,
    not the types reached by dereferencing embedded pointers. */
@@ -1352,7 +1352,7 @@ static void parameters(Parser *p,Shape *d) {
       p_next(p);
       for(Var *v=d->params;v;v=v->next)
         if(!strcmp(v->name,id.text))fe_error(id.loc,"duplicate parameter name '%s'",id.text);
-      Var *v=fe_alloc(sizeof(*v));
+      Var *v=fe_ast_alloc(sizeof(*v));
       *v=(Var){.kind=V_OBJECT,.name=id.text,.loc=id.loc,.local=true};
       *next=v;next=&v->next;
     }while(p_accept(p,","));
@@ -1406,7 +1406,7 @@ static void parameters(Parser *p,Shape *d) {
     if(pt->kind==TY_FN&&pt->old_style)fe_error(start.loc,"parameter function type cannot have an identifier list");
     pt=fe_adjust_parameter(pt);
     if(pt->kind==TY_POSIT)d->posit_params=true;
-    Var *v=fe_alloc(sizeof *v);
+    Var *v=fe_ast_alloc(sizeof *v);
     *v=(Var){.kind=V_OBJECT,.name=name,.type=pt,.loc=start.loc,.local=true,.parameter_register=(sc&SC_REGISTER)!=0};
     if(declared&&declared!=pt)fe_var_rare_ensure(v)->declared_param_type=declared;
     if(a)fe_var_rare_ensure(v)->attrs=a;
@@ -1716,7 +1716,7 @@ bool p_is_vm(Type *t) {
 }
 Expr *p_size_expr(Type *t,SrcLoc at) {
   if(t->incomplete || t->kind==TY_FN)fe_error(at,"sizeof requires a complete object type");
-  Expr *e=fe_alloc(sizeof *e);
+  Expr *e=fe_ast_alloc(sizeof *e);
   bool dynamic=false;for(Type *b=t;b->kind==TY_ARRAY;b=b->base)if(fe_vla_dimension(b))dynamic=true;
   *e=(Expr){.kind=dynamic?X_VLA_SIZE:X_INT,.type=fe_integer(64,true,4),.loc=at};
   if(dynamic)e->of_type=t;
@@ -2035,7 +2035,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
       if(p_is_vm(ft))fe_error(first.loc,"record member cannot have variably modified type");
       bool flex=ft->kind==TY_ARRAY && ft->incomplete;
       if(ft->kind==TY_FN || (ft->incomplete&&!flex))fe_error(first.loc,"member has incomplete or function type");
-      Field *f=fe_alloc(sizeof *f); *f=(Field){.name=fn,.type=ft,.bit_width=(unsigned)width,.attrs=member_attrs};
+      Field *f=fe_ast_alloc(sizeof *f); *f=(Field){.name=fn,.type=ft,.bit_width=(unsigned)width,.attrs=member_attrs};
       f->pending.bit=bit;f->pending.pack=first.pack;f->pending.packed=post.packed;
       /* expect_alignment accepts only zero or powers of two in unsigned range.
          Encoding zero separately retains the distinction between absent and 1. */
@@ -2151,7 +2151,7 @@ static bool enum_fits(EnumNumber n,unsigned width,bool uns){
 }
 static Type *enum_unqual(Type *t){
   if(!t->is_const&&!t->is_volatile&&!t->is_atomic)return t;
-  Type *u=fe_alloc(sizeof(*u));*u=*t;u->is_const=u->is_volatile=u->is_atomic=false;return u;
+  Type *u=fe_ast_alloc(sizeof(*u));*u=*t;u->is_const=u->is_volatile=u->is_atomic=false;return u;
 }
 static void enum_layout(Type *t,Type *base){
   t->base=base;t->size=base->size;t->align=base->align;t->rank=base->rank;t->uns=base->uns;t->bits=base->bits;
@@ -2288,7 +2288,7 @@ static Type *enum_type(Parser *p,Attrs *outer) {
     t->enum_fixed=true;t->incomplete=false;complete_qualifiers(t);
   }
   if(defining) {
-    EnumDef *ed=fe_alloc(sizeof *ed);*ed=(EnumDef){.tag=t,.fixed=fixed,.next=enum_defs};
+    EnumDef *ed=fe_ast_alloc(sizeof *ed);*ed=(EnumDef){.tag=t,.fixed=fixed,.next=enum_defs};
     if(!old)enum_defs=ed;
     SrcLoc conflict_at={0};
     bool recovering_range=false;
@@ -2385,7 +2385,7 @@ static Type *enum_type(Parser *p,Attrs *outer) {
         if(old&&!conflict_at.path)conflict_at=n.loc;
         continue;
       }
-      Var *v=prev?prev->var:fe_alloc(sizeof *v);
+      Var *v=prev?prev->var:fe_ast_alloc(sizeof *v);
       if(!prev){
         *v=(Var){.kind=V_ENUM,.name=n.text,.loc=n.loc,.type=et,.enum_value=lo,.enum_value_hi=hi,
                  .defined=true};
@@ -2393,7 +2393,7 @@ static Type *enum_type(Parser *p,Attrs *outer) {
         else p_bind(p,v);
       }
       if(ea.diagnostics)fe_attr_merge(&fe_var_rare_ensure(v)->attrs,ea.diagnostics);
-      Enumerator *entry=fe_alloc(sizeof *entry);*entry=(Enumerator){v,ed->values};ed->values=entry;
+      Enumerator *entry=fe_ast_alloc(sizeof *entry);*entry=(Enumerator){v,ed->values};ed->values=entry;
       if(slot)*slot=entry;
       ++seen.count;
       EnumNumber *extreme=value.negative?&down:&up;

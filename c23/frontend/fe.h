@@ -160,7 +160,38 @@ static inline uint32_t fe_name_hash(const char *s) {
   while (*s) h = (h ^ (unsigned char)*s++)*16777619u;
   return h;
 }
+/* Heap-owned allocations may be individually free()d/realloc()d. Use the
+ * AST arena only for stable frontend-owned objects whose pointers escape
+ * local parser frames and are retained for the frontend lifetime. */
 void *fe_alloc(size_t bytes);
+#if defined(__SANITIZE_ADDRESS__)
+# define FE_HOST_ASAN 1
+#elif defined(__has_feature)
+# if __has_feature(address_sanitizer)
+#  define FE_HOST_ASAN 1
+# endif
+#endif
+#ifndef FE_HOST_ASAN
+# define FE_HOST_ASAN 0
+#endif
+extern unsigned char *fe_ast_cur, *fe_ast_end;
+void *fe_ast_alloc_slow(size_t bytes);
+#if FE_HOST_ASAN
+/* Host ASan builds keep per-allocation redzones in the arena. */
+void *fe_ast_alloc(size_t bytes);
+#else
+static inline void *fe_ast_alloc(size_t bytes) {
+  const size_t align=_Alignof(max_align_t);
+  if(!bytes)bytes=1;
+  if(bytes<=SIZE_MAX-(align-1)){
+    size_t need=(bytes+align-1)&~(align-1);
+    if(fe_ast_cur && need<=(size_t)(fe_ast_end-fe_ast_cur)){
+      void *out=fe_ast_cur;fe_ast_cur+=need;return out;
+    }
+  }
+  return fe_ast_alloc_slow(bytes);
+}
+#endif
 char *fe_copy(const char *text,size_t bytes);
 extern char *fe_spell_cur, *fe_spell_end;
 char *fe_spell_alloc_slow(size_t bytes);
@@ -388,7 +419,7 @@ struct FeAttrs {
   has_cleanup : 1; /* mirrors diag->cleanup.text != NULL */
 };
 static inline FeAttrDiag *fe_attr_diag_ensure(FeAttrs *a) {
-  if (!a->diag) a->diag = (FeAttrDiag *)fe_alloc(sizeof *a->diag);
+  if (!a->diag) a->diag = (FeAttrDiag *)fe_ast_alloc(sizeof *a->diag);
   return a->diag;
 }
 static inline uint8_t fe_align_encode(unsigned a) {
@@ -513,7 +544,7 @@ static inline bool fe_type_is_tag(const Type *t) {
                || t->kind == TY_ENUM);
 }
 static inline FeTypeTag *fe_type_tag_ensure(Type *t) {
-  if (!t->tag) t->tag = (FeTypeTag *)fe_alloc(sizeof *t->tag);
+  if (!t->tag) t->tag = (FeTypeTag *)fe_ast_alloc(sizeof *t->tag);
   return t->tag;
 }
 static inline Type *fe_type_tag_identity(const Type *t) {
@@ -536,14 +567,14 @@ static inline Expr *fe_type_typeof_operand(const Type *t) {
 }
 static inline void fe_type_set_vla_count(Type *t, Expr *bound) {
   if (!bound) return;
-  FeTypeVm *vm = (FeTypeVm *)fe_alloc(sizeof *vm);
+  FeTypeVm *vm = (FeTypeVm *)fe_ast_alloc(sizeof *vm);
   if (t->vm) *vm = *t->vm;
   vm->vla_count = bound;
   t->vm = vm;
 }
 static inline void fe_type_set_typeof_operand(Type *t, Expr *op) {
   if (!op) return;
-  FeTypeVm *vm = (FeTypeVm *)fe_alloc(sizeof *vm);
+  FeTypeVm *vm = (FeTypeVm *)fe_ast_alloc(sizeof *vm);
   if (t->vm) *vm = *t->vm;
   vm->typeof_operand = op;
   t->vm = vm;
@@ -655,7 +686,7 @@ struct Var {
   };
 };
 static inline FeVarRare *fe_var_rare_ensure(Var *v) {
-  if (!v->rare) v->rare = (FeVarRare *)fe_alloc(sizeof *v->rare);
+  if (!v->rare) v->rare = (FeVarRare *)fe_ast_alloc(sizeof *v->rare);
   return v->rare;
 }
 static inline FeAttrs *fe_var_attrs(const Var *v) {

@@ -2,6 +2,9 @@
  * a replacement can form a function invocation with the rest of the input.
  * A per-token hide set prevents re-expansion without hiding unrelated uses. */
 #include "fe.h"
+#if FE_HOST_ASAN
+# include <sanitizer/asan_interface.h>
+#endif
 #include "small_string.h"
 #include "air/sort.h"
 #include "bit_intrinsics.h"
@@ -214,7 +217,11 @@ typedef struct {
 static void *macro_alloc(PP *p,size_t bytes) {
   const size_t align=_Alignof(max_align_t);
   if(bytes>SIZE_MAX-(align-1))fe_error((SrcLoc){0},"macro allocation overflow");
-  const size_t need=(bytes+align-1)&~(align-1);
+  size_t need=(bytes+align-1)&~(align-1);
+#if FE_HOST_ASAN
+  if(need>SIZE_MAX-align)fe_error((SrcLoc){0},"macro allocation overflow");
+  need+=align;
+#endif
   MacroBlock *b=p->macro_blocks;
   if(!b||need>b->capacity-b->used){
     size_t cap=need<65536?65536:need;
@@ -222,10 +229,21 @@ static void *macro_alloc(PP *p,size_t bytes) {
     b=malloc(sizeof *b+cap);
     if(!b)fe_error((SrcLoc){0},"out of memory");
     b->used=0;b->capacity=cap;b->next=p->macro_blocks;p->macro_blocks=b;
+#if FE_HOST_ASAN
+    __asan_poison_memory_region(b->data,cap);
+#endif
   }
   void *result=(char *)b->data+b->used;
   b->used+=need;
+#if FE_HOST_ASAN
+  __asan_unpoison_memory_region(result,bytes);
+#endif
   return result;
+}
+static void *pp_lifetime_alloc(PP *p,size_t bytes) {
+  void *out=macro_alloc(p,bytes);
+  memset(out,0,bytes);
+  return out;
 }
 static void free_macro_blocks(PP *p) {
   while(p->macro_blocks){
@@ -1089,7 +1107,7 @@ static bool x64_pragma(PP *p,Tok *v,size_t n,SrcLoc loc) {
   if(push||pop||reset){
     if(n!=2)fe_error(loc,"unexpected arguments to #pragma GCC %s",v[1].text);
     if(push){
-      X64OptionEntry *save=fe_alloc(sizeof(*save));
+      X64OptionEntry *save=pp_lifetime_alloc(p,sizeof(*save));
       *save=(X64OptionEntry){.isa=p->x64_isa,.xf=p->x64_xf,.next=p->x64_options};p->x64_options=save;
     }else if(pop){
       if(!p->x64_options)fe_warn(loc,"#pragma GCC pop_options has no matching push_options");
@@ -1141,7 +1159,7 @@ static void pragma(PP *p, Tok *v, size_t n, SrcLoc loc) {
     char *name = destring(&scratch, v[2]);
     Macro *existing = find_macro(p, name);
     if (push) {
-      SavedMacro *m = fe_alloc(sizeof *m);
+      SavedMacro *m = pp_lifetime_alloc(p,sizeof *m);
       m->name = scratch_take(&scratch, name);
       m->definition = existing;
       m->next = p->saved;
@@ -1201,7 +1219,7 @@ static void pragma(PP *p, Tok *v, size_t n, SrcLoc loc) {
     }
   }
   if (push) {
-    PackEntry *save = fe_alloc(sizeof *save);
+    PackEntry *save = pp_lifetime_alloc(p,sizeof *save);
     save->next = p->packs;
     save->value = p->pack;
     save->name = name;
@@ -4032,7 +4050,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
   if(out->len>first_output)out->data[first_output].source_start=true;
   if (track_guard) {
     unsigned k = file_key_hash(key) & (GUARD_BUCKETS - 1);
-    g = fe_alloc(sizeof *g);
+    g = pp_lifetime_alloc(p,sizeof *g);
     g->key = key;
     g->name = (!gs.bad && gs.closed) ? gs.name : NULL;
     g->next = p->guards[k];
@@ -4720,5 +4738,6 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   fe_push(&out, (Tok){.kind=T_EOF,.text="",.loc=eof});
   free(p->predefined_line.data);
   p->predefined_line = (Tokens){0};
+  if(!options->dump_macros)free(p);
   return out;
 }

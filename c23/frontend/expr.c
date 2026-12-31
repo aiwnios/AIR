@@ -102,7 +102,7 @@ static Expr *integer_wide(SrcLoc at,Type *t,FoldWord v){
     return e;
 }
 static Type *array(Type *base,size_t len) {
-    Type *r=fe_alloc(sizeof(*r)); *r=(Type){.kind=TY_ARRAY,.base=base,.count=len,.align=base->align,.size=(unsigned)(len*base->size)}; return r;
+    Type *r=fe_ast_alloc(sizeof(*r)); *r=(Type){.kind=TY_ARRAY,.base=base,.count=len,.align=base->align,.size=(unsigned)(len*base->size)}; return r;
 }
 static bool ptr(Type *t){return t->kind==TY_PTR;}
 static bool arith(Type *t){return fe_is_integer(t)||t->kind==TY_FLOAT;}
@@ -116,7 +116,7 @@ static FieldPath *find_member(Type *t,const char *name,SrcLoc at){
     if(t->field_index){
         const FieldSlot *slot=p_indexed_member(t->field_index,name);
         if(!slot)return NULL;
-        result=fe_alloc(sizeof(*result));*result=(FieldPath){slot->field,slot->ordinal,NULL};
+        result=fe_ast_alloc(sizeof(*result));*result=(FieldPath){slot->field,slot->ordinal,NULL};
         return result;
     }
     for(Field *f=t->fields;f;f=f->next,i++){
@@ -124,7 +124,7 @@ static FieldPath *find_member(Type *t,const char *name,SrcLoc at){
         if(!f->name&&aggregate(f->type)){suffix=find_member(f->type,name,at);if(!suffix)continue;}
         else if(!f->name||strcmp(f->name,name))continue;
         if(result)fe_error(at,"ambiguous promoted member '%s'",name);
-        result=fe_alloc(sizeof(*result));*result=(FieldPath){f,i,suffix};
+        result=fe_ast_alloc(sizeof(*result));*result=(FieldPath){f,i,suffix};
     }return result;
 }
 static FieldPath *require_member(Parser *p,Type *t,Tok name){
@@ -137,7 +137,7 @@ static FieldPath *require_member(Parser *p,Type *t,Tok name){
 }
 static Type *member_qualified(Type *record,Type *field){
     if(!record->is_const&&!record->is_volatile)return field;
-    Type *q=fe_alloc(sizeof(*q));*q=*field;q->is_const|=record->is_const;q->is_volatile|=record->is_volatile;return q;
+    Type *q=fe_ast_alloc(sizeof(*q));*q=*field;q->is_const|=record->is_const;q->is_volatile|=record->is_volatile;return q;
 }
 static bool vector_lane(const Expr *e){return e->kind==X_INDEX&&e->a->type->kind==TY_VECTOR;}
 static bool lv(const Expr *e){return e->kind==X_INVALID_LITERAL || e->kind==X_VAR || e->kind==X_DEREF || (e->kind==X_INDEX&&(!vector_lane(e)||lv(e->a))) || e->kind==X_STRING || (e->kind==X_INIT_LIST&&!e->non_lvalue_initializer) || (e->kind==X_FIELD && lv(e->a));}
@@ -193,7 +193,7 @@ Expr *p_value(Expr *e){
     if(e->type->address_space){
         /* The child is still the qualified storage access. Its value has
            ordinary representation (including a pointer's own target type). */
-        Type *value=fe_alloc(sizeof(*value));*value=*e->type;value->address_space=FE_ADDR_FLAT;
+        Type *value=fe_ast_alloc(sizeof(*value));*value=*e->type;value->address_space=FE_ADDR_FLAT;
         return p_convert(e,value);
     }
     return e;
@@ -409,7 +409,7 @@ static Expr *number(Parser *p,Tok t){
         if(*after)fe_error(t.loc,"invalid floating suffix in '%s'",t.text);
         if(imaginary)floating_imaginary_extension(p,t.loc);
         if(family&&!p->extension_expression)fe_floatn_compat(p->options,t.loc,NULL);
-        char *clean=fe_alloc((size_t)(end_number-s)+1);size_t n=0;
+        char *clean=fe_ast_alloc((size_t)(end_number-s)+1);size_t n=0;
         for(;s<end_number;++s)if(*s!='\'')clean[n++]=*s;
         clean[n]=0;
         if(family==65&&p->options&&p->options->long_double_64)
@@ -605,7 +605,7 @@ static Expr *literal(Parser *p,Tok t){
     /* GCC's -Wwrite-strings in C makes the literal's element type const.
        Keep the canonical character type and character constants unmodified. */
     if(str&&p->options&&p->options->write_strings){
-        Type *qualified=fe_alloc(sizeof(*qualified));*qualified=*elem;
+        Type *qualified=fe_ast_alloc(sizeof(*qualified));*qualified=*elem;
         qualified->is_const=true;elem=qualified;
     }
     if(invalid_concat){
@@ -886,7 +886,7 @@ static Expr *gnu_atomic_lock_free(Parser *p,Tok op){
     /* An undecidable runtime query follows the libatomic size/address ABI.
        Unlike the compile-time query, this evaluates both arguments. */
     Type *pt=fe_ptr(fe_basic(TY_VOID,0)),*fn=fe_basic(TY_FN,0);
-    Var *a=fe_alloc(sizeof(*a)),*b=fe_alloc(sizeof(*b)),*callee=fe_alloc(sizeof(*callee));
+    Var *a=fe_ast_alloc(sizeof(*a)),*b=fe_ast_alloc(sizeof(*b)),*callee=fe_ast_alloc(sizeof(*callee));
     *a=(Var){.kind=V_OBJECT,.type=count,.next=b,.loc=op.loc};
     *b=(Var){.kind=V_OBJECT,.type=pt,.loc=op.loc};
     fn->base=r;fn->prototype=true;fn->params=a;
@@ -942,7 +942,7 @@ static Expr *gnu_atomic_wide_call(Tok op,const char *name,bool sized,Type *resul
     const char *symbol=op.text;
     if(!sized){
         size_t len=strlen(name);
-        char *buf=fe_alloc(len+13);
+        char *buf=fe_ast_alloc(len+13);
         memcpy(buf,"__atomic_",9);memcpy(buf+9,name,len);
         memcpy(buf+9+len,"_16",4);symbol=buf;
     }
@@ -1041,7 +1041,7 @@ static Expr *atomic_builtin(Parser *p,Tok op,const char *name,AtomicBuiltinFlavo
             fe_error(op.loc,"GNU atomic fetch requires naturally aligned integer or pointer storage");
         if(gnu_n&&(obj->incomplete||obj->align<obj->size||atomic_underaligned_address(args[0],obj->size)))
             fe_error(op.loc,"GNU atomic operation requires naturally aligned scalar storage");
-        Type *base=fe_alloc(sizeof(*base));*base=*obj;
+        Type *base=fe_ast_alloc(sizeof(*base));*base=*obj;
         base->is_atomic=base->is_volatile=base->is_const=base->is_restrict=false;
         bool address_fetch=fetch&&ptr(base)&&(gnu_fetch||!strcmp(name,"fetch_add")||!strcmp(name,"fetch_sub"));
         if(fetch&&!address_fetch&&(!fe_is_integer(base)||fe_is_bool(base)))
@@ -1099,7 +1099,7 @@ static Expr *gnu_sync_builtin(Parser *p,Tok op,const FeSyncBuiltin *builtin,unsi
            (object->kind==TY_INT&&object->bits!=object->size*8)||
            object->align<object->size||atomic_underaligned_address(args[0],object->size))
             fe_error(args[0]->loc,"GNU sync requires naturally aligned writable integer or pointer storage");
-        Type *value=fe_alloc(sizeof(*value));*value=*object;
+        Type *value=fe_ast_alloc(sizeof(*value));*value=*object;
         value->is_atomic=value->is_const=value->is_volatile=value->is_restrict=false;
         bool fetch=kind==FE_SYNC_FETCH||kind==FE_SYNC_FETCH_NEW;
         for(unsigned i=1;i<builtin->operands;++i){
@@ -1241,7 +1241,7 @@ static Expr *va_builtin(Parser *p,Tok t,ExprKind k) {
     p_expect(p,")");return mk(k,result,t.loc,a,b);
 }
 static Expr *complex_projection(Expr *z,bool imaginary,SrcLoc at){
-    Field *f=fe_alloc(sizeof(*f));f->type=z->type->base;
+    Field *f=fe_ast_alloc(sizeof(*f));f->type=z->type->base;
     f->offset=imaginary?f->type->size:0;
     Expr *e=mk(X_FIELD,member_qualified(z->type,f->type),at,z,NULL);
     e->field=f;return e;
@@ -1275,7 +1275,7 @@ static unsigned constant_fpclass(Expr *e,FeFloatShape shape){
     return frac?FE_FPSUBNORMAL:FE_FPZERO;
 }
 static Expr *fpclassify_builtin(Parser *p,Tok t){
-    p_expect(p,"(");int32_t *table=fe_alloc(FE_FPCOUNT*sizeof *table);
+    p_expect(p,"(");int32_t *table=fe_ast_alloc(FE_FPCOUNT*sizeof *table);
     for(unsigned j=0;j<FE_FPCOUNT;j++){
         Expr *v=p_value(p_assignment(p));
         if(!fe_is_integer(v->type)||!p_is_ice(v))
@@ -1375,11 +1375,11 @@ static Expr *library_designator(Tok t,const char *symbol,Type *result,
     fn->base=result;fn->prototype=true;fn->vararg=vararg;
     Var **link=&fn->params;
     for(size_t i=0;i<count;++i){
-        Var *param=fe_alloc(sizeof(*param));
+        Var *param=fe_ast_alloc(sizeof(*param));
         *param=(Var){.kind=V_OBJECT,.type=args[i],.loc=t.loc};
         *link=param;link=&param->next;
     }
-    Var *callee=fe_alloc(sizeof(*callee));
+    Var *callee=fe_ast_alloc(sizeof(*callee));
     *callee=(Var){.kind=V_FUNCTION,.name=t.text,
                   .type=fn,.loc=t.loc,.external=true};
     if(symbol)fe_var_rare_ensure(callee)->asm_name=symbol;
@@ -1461,10 +1461,10 @@ static Expr *expect_builtin(Parser *p,Tok t,bool with_probability){
 }
 
 static Type *air_vector_type(const Type *lane_src,unsigned bytes){
-    Type *lane=fe_alloc(sizeof(*lane));
+    Type *lane=fe_ast_alloc(sizeof(*lane));
     *lane=*lane_src;
     lane->is_const=lane->is_volatile=lane->is_restrict=lane->is_atomic=false;
-    Type *r=fe_alloc(sizeof(*r));
+    Type *r=fe_ast_alloc(sizeof(*r));
     r->kind=TY_VECTOR;r->base=lane;
     r->align=r->size=bytes;r->bits=8*bytes;
     r->count=r->bits/lane->bits;
@@ -1513,7 +1513,7 @@ static Expr *air_vec_builtin(Parser *p,Tok t,const char *s){
            (mask?(v->size!=32||!air_vec_matches(v,mask->type)):
                  !air_simd_lane_rr_valid(lane,v->size,v->base->size|(imm<<8),v->size)))
             fe_error(t.loc,"invalid vector operands for __builtin_air_vec_%s",s);
-        Type *rt=fe_alloc(sizeof(*rt));*rt=*v;
+        Type *rt=fe_ast_alloc(sizeof(*rt));*rt=*v;
         rt->is_const=rt->is_volatile=rt->is_atomic=false;
         Expr *e=mk(mask?X_VECTOR_BLENDV:X_VECTOR_LANE,rt,t.loc,a,b);
         e->integer=lane|(imm<<8);e->c=mask;return e;
@@ -1551,7 +1551,7 @@ static Expr *air_vec_builtin(Parser *p,Tok t,const char *s){
         Type *base=ptr_e->type->base;
         Type *rt=NULL;
         if(base->kind==TY_VECTOR&&base->size==bytes){
-            rt=fe_alloc(sizeof(*rt));*rt=*base;
+            rt=fe_ast_alloc(sizeof(*rt));*rt=*base;
             rt->is_const=rt->is_volatile=rt->is_atomic=false;
         }else if((base->kind==TY_FLOAT&&(base->bits==32||base->bits==64))||
                  (base->kind==TY_INT&&(base->bits==8||base->bits==16||base->bits==32||base->bits==64))){
@@ -1585,7 +1585,7 @@ static bool integer_vector128(const Type *t){
 }
 static Type *vector_mask_type(Type *vector){
     unsigned n=vector->base->bits;
-    Type *r=fe_alloc(sizeof(*r));*r=*vector;
+    Type *r=fe_ast_alloc(sizeof(*r));*r=*vector;
     r->base=fe_integer(n,false,n==8?1:n==16?2:n==32?3:4);
     r->align=16;r->uns=r->is_const=r->is_volatile=r->is_atomic=false;
     return r;
@@ -1636,7 +1636,7 @@ static Expr *x64_carry_expr(Parser *p,Tok t,unsigned carry){
         if(!base||base->is_const||base->is_atomic||base->address_space||
            (base->kind!=TY_VOID&&!compatible(base,word)))
             fe_error(dst->loc,"%s output requires a pointer to a writable compatible unsigned integer",t.text);
-        if(base->is_volatile){output=fe_alloc(sizeof(*output));*output=*word;output->is_volatile=true;}
+        if(base->is_volatile){output=fe_ast_alloc(sizeof(*output));*output=*word;output->is_volatile=true;}
     }
     dst=assign_in(p,dst,fe_ptr(output));
     cf->next=lhs;lhs->next=rhs;rhs->next=dst;
@@ -1990,7 +1990,7 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
                 /* Bound compile-time storage and bytewise masks for large objects. */
                 if(object->size>65536)fe_error(t.loc,"clear_padding aggregate exceeds 65536 bytes");
                 bool vol=false;
-                unsigned char *mask=fe_alloc(object->size);
+                unsigned char *mask=fe_ast_alloc(object->size);
                 padding_mask(object,mask,0,&vol,t.loc);
                 e->pad_mask=(const char *)mask;e->real_raw=vol;
             }else if(!fe_is_integer(object)&&object->kind!=TY_PTR&&object->kind!=TY_FLOAT)
@@ -2160,7 +2160,7 @@ static Expr *gnu_builtin(Parser *p,Tok t,const char *s){
             /* This explicit hosted library builtin is an ordinary external
                SysV call; the user need not have included a declaration. */
             Type *size=usize(),*result=fe_ptr(fe_basic(TY_VOID,0)),*fn=fe_basic(TY_FN,0);
-            Var *param=fe_alloc(sizeof(*param)),*callee=fe_alloc(sizeof(*callee));
+            Var *param=fe_ast_alloc(sizeof(*param)),*callee=fe_ast_alloc(sizeof(*callee));
             *param=(Var){.kind=V_OBJECT,.type=size,.loc=t.loc};
             fn->base=result;fn->prototype=true;fn->params=param;
             *callee=(Var){.kind=V_FUNCTION,.name="malloc",.type=fn,.loc=t.loc,.external=true};
@@ -2537,7 +2537,7 @@ static Expr *posit_printf_args(Parser *p, Expr *raw) {
     }
     if (!any) return NULL;
 
-    char *rewritten = fe_alloc(len);
+    char *rewritten = fe_ast_alloc(len);
     memcpy(rewritten, text, len);
     for (size_t i = 0; rewritten[i];) {
         if (rewritten[i] != '%') { ++i; continue; }
@@ -2783,7 +2783,7 @@ static Expr *compound_literal(Parser *p,Type *t,unsigned sc,bool unevaluated){
     if(!unevaluated&&static_duration){
         static unsigned serial;
         char tmp[64];snprintf(tmp,sizeof(tmp),".c23.compound.%u",serial++);
-        Var *v=fe_alloc(sizeof(*v));*v=(Var){.kind=V_OBJECT,.name=fe_copy(tmp,strlen(tmp)),
+        Var *v=fe_ast_alloc(sizeof(*v));*v=(Var){.kind=V_OBJECT,.name=fe_copy(tmp,strlen(tmp)),
             .type=t,.loc=at,.defined=true,.internal=true,.tls=!!(sc&SC_TLS),
             .is_constexpr=exact,.initializer=init,.next=p->globals};
         /* A nested literal can be referenced by an unevaluated static
@@ -2953,7 +2953,7 @@ static Expr *unary_inner(Parser *p){
                value does not change; it never preserves an lvalue. */
             Type *type=a->type;
             if(qual(type)){
-                type=fe_alloc(sizeof(*type));*type=*a->type;
+                type=fe_ast_alloc(sizeof(*type));*type=*a->type;
                 type->is_const=type->is_volatile=type->is_atomic=type->is_restrict=false;
             }
             return mk(X_CAST,type,t.loc,a,NULL);
@@ -3081,7 +3081,7 @@ static Expr *binary(Parser *p,ExprKind k,SrcLoc at,Expr *a,Expr *b){
            (k==X_AND||k==X_OR||k==X_XOR)){
             /* Bitwise operations are lane-independent but keep the original
                GNU integer vector type, unlike compare results. */
-            Type *type=fe_alloc(sizeof(*type));*type=*l;
+            Type *type=fe_ast_alloc(sizeof(*type));*type=*l;
             type->is_const=type->is_volatile=type->is_atomic=type->is_restrict=false;
             Expr *e=mk(X_VECTOR_BITWISE,type,at,a,b);
             e->integer=k==X_AND?0:k==X_OR?1:2;return e;
@@ -3237,12 +3237,12 @@ static Type *conditional_composite(Type *a,Type *b,const ConditionalPair *seen){
            pointer member needs to keep the completed composite as well. */
         for(const ConditionalPair *p=seen;p;p=p->outer)
             if(p->left==a&&p->right==b)return p->result;
-        Type *r=fe_alloc(sizeof(*r));*r=*a;
+        Type *r=fe_ast_alloc(sizeof(*r));*r=*a;
         ConditionalPair pair={a,b,r,seen};
         r->field_index=NULL; /* The cloned fields below have new identities. */
         Field **tail=&r->fields;
         for(Field *x=a->fields,*y=b->fields;x&&y;x=x->next,y=y->next){
-            Field *f=fe_alloc(sizeof(*f));*f=*x;f->next=NULL;
+            Field *f=fe_ast_alloc(sizeof(*f));*f=*x;f->next=NULL;
             /* GCC treats direct flexible and zero-length members as
                compatible, but preserves the left record's member bound. */
             if(x->type->kind!=TY_ARRAY||y->type->kind!=TY_ARRAY||
@@ -3265,14 +3265,14 @@ static Type *conditional_composite(Type *a,Type *b,const ConditionalPair *seen){
                 if(t==x->type&&tail==&params)continue;
                 if(tail==&params){
                     for(Var *old=a->params;old!=x;old=old->next){
-                        Var *v=fe_alloc(sizeof(*v));*v=*old;*tail=v;tail=&v->next;
+                        Var *v=fe_ast_alloc(sizeof(*v));*v=*old;*tail=v;tail=&v->next;
                     }
                 }
-                Var *v=fe_alloc(sizeof(*v));*v=*x;v->type=t;*tail=v;tail=&v->next;
+                Var *v=fe_ast_alloc(sizeof(*v));*v=*x;v->type=t;*tail=v;tail=&v->next;
             }
         }
         if(base!=pick->base||params!=pick->params){
-            Type *r=fe_alloc(sizeof(*r));*r=*pick;r->base=base;r->params=params;pick=r;
+            Type *r=fe_ast_alloc(sizeof(*r));*r=*pick;r->base=base;r->params=params;pick=r;
         }
         return a->kind==TY_FN?fe_function_effects(pick,a->fn_effects|b->fn_effects):pick;
     }
@@ -3309,7 +3309,7 @@ static Type *conditional_pointee(Type *a,Type *b,bool array_quals){
     bool is_restrict=(q&8)!=0&&pick->kind==TY_PTR;
     if((!element||element==pick->base)&&is_const==pick->is_const&&
        is_atomic==pick->is_atomic&&is_volatile==pick->is_volatile&&is_restrict==pick->is_restrict)return pick;
-    Type *base=fe_alloc(sizeof(*base));*base=*pick;
+    Type *base=fe_ast_alloc(sizeof(*base));*base=*pick;
     if(element)base->base=element;
     base->is_const=is_const;base->is_atomic=is_atomic;base->is_volatile=is_volatile;base->is_restrict=is_restrict;
     return base;
@@ -3962,7 +3962,7 @@ typedef struct {
     Expr **next_slot;size_t next_index; /* root array only; invalidated on every other write */
 } Cursor;
 static Type *copy_type(Type *t){
-    Type *copy=fe_alloc(sizeof(*copy));*copy=*t;return copy;
+    Type *copy=fe_ast_alloc(sizeof(*copy));*copy=*t;return copy;
 }
 static Field *next_init_field(Field *f,size_t *i){
     while(f&&fe_field_is_padding(f)){f=f->next;++*i;}
@@ -4086,7 +4086,7 @@ static bool range_constant(Expr *e){
     return object&&object!=e&&range_constant((Expr*)object);
 }
 static Expr *range_clone(const Expr *e){
-    Expr *r=fe_alloc(sizeof(*r));*r=*e;r->next=NULL;
+    Expr *r=fe_ast_alloc(sizeof(*r));*r=*e;r->next=NULL;
     fe_expr_clone_meta(r,e);
     if(e->kind==X_INIT_LIST&&!e->has_range_init){
         /* Descendant overrides must not modify another member of the range
@@ -4103,7 +4103,7 @@ static void range_write(Expr *root,Cursor *c,size_t level,const Expr *value,
     if(level==c->n){
         Expr *item;
         if(saved){
-            item=fe_alloc(sizeof(*item));*item=*value;
+            item=fe_ast_alloc(sizeof(*item));*item=*value;
             item->next=NULL;item->has_range_init=0;item->large_index=0;
             fe_expr_set_range_init(item,saved);
         }else item=range_clone(value);
