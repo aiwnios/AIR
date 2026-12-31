@@ -49,9 +49,13 @@ def main():
             for f in sorted(p.glob('*.c')):
                 r=run(probe,'--tokens',f.name,cwd=p)
                 exp=f.with_suffix('.expect').read_bytes()
-                if f.name=='16.c':  # TinyCC prints only the line; AIR includes a column.
-                    err=re.sub(rb'^(16\.c:\d+):\d+:',rb'\1:',r.stderr).strip()
-                    record('TinyCC',f.name,not r.returncode and err==exp.strip() and not r.stdout,'diagnostic line/message')
+                if f.name=='16.c':
+                    # TinyCC gives the warning line. AIR also reports the
+                    # column of A and points back to its first definition.
+                    warning=exp.strip().replace(b'16.c:3:',b'16.c:3:9:',1)
+                    note=b'16.c:2:9: note: this is the location of the previous definition'
+                    ok=not r.returncode and not r.stdout and r.stderr.splitlines()==[warning,note]
+                    record('TinyCC',f.name,ok,'redefinition warning and previous definition note',digest(r.stderr))
                 else:
                     ref=tokens(exp)
                     record('TinyCC',f.name,not r.returncode and r.stdout==ref,
