@@ -389,6 +389,33 @@ static inline void s390x_mvpg(AirS390xCode *s, unsigned r1, unsigned r2) {
   s390x_rre(s, 0xb254u, r1, r2);
 }
 
+/* Store Clock Fast (STCKF, 0xB27C): non-serializing 244ps hardware TOD clock. */
+static inline void s390x_stckf(AirS390xCode *s, unsigned b2, unsigned d2) {
+  uint32_t w = (0xb27cu << 16) | ((b2 & 15u) << 12) | (d2 & 0xfffu);
+  s390x_emit32(s, w);
+}
+
+/* Load Pair Disjoint 64-bit (LPDG, SSF 0xC8..5): hardware interlocked snapshot
+ * of two disjoint 8-byte memory locations into even-odd pair (r3, r3+1). */
+static inline void s390x_lpdg(AirS390xCode *s, unsigned r3, unsigned b1,
+                              unsigned d1, unsigned b2, unsigned d2) {
+  uint64_t w = ((uint64_t)0xc8u << 40) | ((uint64_t)(r3 & 14u) << 36) |
+               ((uint64_t)0x5u << 32) | ((uint64_t)(b1 & 15u) << 28) |
+               ((uint64_t)(d1 & 0xfffu) << 16) | ((uint64_t)(b2 & 15u) << 12) |
+               (uint64_t)(d2 & 0xfffu);
+  s390x_emit48(s, w);
+}
+
+/* Branch Prediction Preload (BPP, SMI 0xC7): preload indirect target D3(B3)
+ * for upcoming branch at PC + 2*ri2 (m1=5 for 2B call, m1=0 for 4B switch). */
+static inline void s390x_bpp(AirS390xCode *s, unsigned m1, unsigned b3,
+                             unsigned d3, int16_t ri2) {
+  uint64_t w = ((uint64_t)0xc7u << 40) | ((uint64_t)(m1 & 15u) << 36) |
+               ((uint64_t)(b3 & 15u) << 28) | ((uint64_t)(d3 & 0xfffu) << 16) |
+               (uint64_t)(uint16_t)ri2;
+  s390x_emit48(s, w);
+}
+
 /* RRD format (e.g. MADBR 0xB31E / MAEBR 0xB30E: r1 = r3 * r2 + r1). */
 static inline void s390x_rrd(AirS390xCode *s, uint16_t op, unsigned r1,
                              unsigned r3, unsigned r2) {

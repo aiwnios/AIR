@@ -1266,18 +1266,27 @@ static void test_string_ops(void) {
   const uint8_t ear_op[] = {0xb2, 0x4f};
   assert(find_bytes(mc_seg.bytes, mc_seg.size, ear_op, sizeof ear_op));
 
-  /* z17 arch15 emitter sanity: VEVAL, VSTRS, MVPG */
+  /* z17 arch15 emitter sanity: VEVAL, VSTRS, MVPG, STCKF, LPDG, BPP */
   AirS390xCode z17 = {0};
   s390x_veval(&z17, 16, 17, 18, 19, 0x17);
   s390x_vstrs(&z17, 19, 16, 17, 18, 0, 2);
   s390x_mvpg(&z17, 2, 3);
-  assert(!z17.failed && z17.len == 16);
+  s390x_stckf(&z17, 2, 0);
+  s390x_lpdg(&z17, 2, 4, 0, 5, 8);
+  s390x_bpp(&z17, 5, 1, 0, 4);
+  assert(!z17.failed && z17.len == 32);
   const uint8_t want_veval[6] = {0xe7, 0x01, 0x20, 0x17, 0x3f, 0x88};
   const uint8_t want_vstrs[6] = {0xe7, 0x30, 0x10, 0x20, 0x2f, 0x8b};
   const uint8_t want_mvpg[4]  = {0xb2, 0x54, 0x00, 0x23};
+  const uint8_t want_stckf[4] = {0xb2, 0x7c, 0x20, 0x00};
+  const uint8_t want_lpdg[6]  = {0xc8, 0x25, 0x40, 0x00, 0x50, 0x08};
+  const uint8_t want_bpp[6]   = {0xc7, 0x50, 0x10, 0x00, 0x00, 0x04};
   assert(memcmp(z17.bytes, want_veval, 6) == 0);
   assert(memcmp(z17.bytes + 6, want_vstrs, 6) == 0);
   assert(memcmp(z17.bytes + 12, want_mvpg, 4) == 0);
+  assert(memcmp(z17.bytes + 16, want_stckf, 4) == 0);
+  assert(memcmp(z17.bytes + 20, want_lpdg, 6) == 0);
+  assert(memcmp(z17.bytes + 26, want_bpp, 6) == 0);
   free(z17.bytes);
 
   air_machine_code_dispose(&mc_srst);
