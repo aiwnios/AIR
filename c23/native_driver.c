@@ -1295,8 +1295,8 @@ static void compile(const Options *o) {
         o->target!=TARGET_E2K)
         error("C23 code generation is not implemented for this target "
               "(supported: x86_64, aarch64, riscv64, s390x, e2k, wasm64)",o->target_triple);
-    if(o->sanitize&&(o->target!=TARGET_X86_64||o->freestanding||o->holyc||o->jit||o->emit_llvm||o->lto||o->mode16||o->memory_profile))
-        error("native sanitizers currently require hosted x86-64 C AOT",NULL);
+    if(o->sanitize&&(o->target!=TARGET_X86_64||o->abi_profile.preset!=AIR_ABI_SYSV||o->freestanding||o->holyc||o->jit||o->emit_llvm||o->lto||o->mode16||o->memory_profile))
+        error("native sanitizers currently require hosted x86-64 SysV C AOT",NULL);
     if(o->sanitize&&linking)for(size_t j=0;j<o->count;++j)if(o->inputs[j].kind==LINK_OPTION){
         const char *p=o->inputs[j].path;
         if(no_default_runtime(p)||eq(p,"-nostartfiles")||((o->sanitize&AIR_SAN_ADDRESS)&&eq(p,"-static")))
@@ -1564,7 +1564,7 @@ static void help(void) {
 #endif
          "  -fsyntax-only       check syntax and types\n"
          "  --emit-cir          dump typed C IR\n"
-         "  -fsanitize=address,undefined  native hosted x86-64 sanitizer instrumentation\n"
+         "  -fsanitize=address,undefined  native hosted x86-64 SysV sanitizer instrumentation\n"
          "  -fno-sanitize-recover=LIST     abort on the selected sanitizer report\n"
          "  --airbc-entry=NAME  select C symbol as entry 0 of an AIRBC bundle\n"
          "  -emit-llvm -S       write LLVM IR via the common CIR->AIR scalar backend\n"

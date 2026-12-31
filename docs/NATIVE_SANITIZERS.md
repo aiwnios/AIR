@@ -1,6 +1,6 @@
 # Native C sanitizer instrumentation (initial x86-64 ELF implementation)
 
-AIRcc can instrument its own generated hosted x86-64 C binaries rather than
+AIRcc can instrument its own generated hosted x86-64 SysV C binaries rather than
 only building the compiler with a host sanitizer. This is separate from the
 CMake `AIR_SANITIZE` developer build option.
 
@@ -17,7 +17,9 @@ checks; neither the compiler nor the user source is handed to GCC/Clang for
 sanitizer code generation. AIR's `libaircc-sanitize.a` contains a small
 un-instrumented runtime companion. It is pulled only for explicitly sanitized
 links. Object-only builds must be linked with the corresponding sanitizer flags.
-`-fno-sanitize=all` cancels instrumentation. UBSan recovery is default-on;
+`-fno-sanitize=all` cancels instrumentation. ASan defines
+`__SANITIZE_ADDRESS__=1` during preprocessing (subject to normal CLI -U/-D).
+UBSan recovery is default-on;
 `-fno-sanitize-recover=undefined` or `UBSAN_OPTIONS=halt_on_error=1` aborts after
 reporting. ASan defaults to fatal access reports; `-fsanitize-recover=address`
 selects libasan's recovery hooks (the ASan runtime also needs
@@ -64,7 +66,8 @@ operation may still trap or fault when its execution is undefined.
 ## Current limits
 
 This is an initial implementation, not a claim of full GCC/Clang sanitizer
-coverage. No TSan/MSan, cross-target, HolyC/JIT, WASM/LLVM/LTO, freestanding or
+coverage. No TSan/MSan, non-SysV default ABI, cross-target, HolyC/JIT,
+WASM/LLVM/LTO, freestanding or
 static ASan support. Compiler-generated x86 segment loads/stores and arbitrary
 inline assembly aren't instrumented. TLS, weak and custom-section globals are
 not registered; nonlocal-jump/musttail functions conservatively omit stack
@@ -82,5 +85,5 @@ these checks with full memory safety or full standards conformance.
 `ctest -R '^air_c23_native_sanitizers$' --output-on-failure` exercises positive
 programs and isolated diagnostic probes at O0/O2/O3, fixed/global/dynamic stack
 and heap diagnostics, typed UB, recovery, packed/aligned access, strict-flex
-behavior, object linking and disabling sanitizer flags. Requires system libasan;
+behavior, object linking, feature predefines, ABI rejection and disabling sanitizer flags. Requires system libasan;
 reports an explicit skip if unavailable.

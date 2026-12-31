@@ -837,6 +837,10 @@ int main(int argc,char **argv) {
       active_abi.preset != AIR_ABI_SYSV && active_abi.preset != AIR_ABI_MS)
     fe_error((SrcLoc){0},"-mabi= expects sysv or ms for x86-64 C");
   o.x64_default_ms_abi=active_abi.preset==AIR_ABI_MS;
+  if(sanitize&&active_abi.preset!=AIR_ABI_SYSV)
+    fe_error((SrcLoc){0},"native sanitizers currently require hosted x86-64 SysV C AOT");
+  if(sanitize&AIR_SAN_ADDRESS)
+    fe_strpush(&o.defines,"__SANITIZE_ADDRESS__=1");
   o.native_musttail=is_native_air&&!emit_wasm&&o.target==FE_TARGET_X86_64&&
     active_abi.preset==AIR_ABI_SYSV&&!explicit_mabi&&!o.assembler_i386&&
     !o.holyc&&!o.jit&&!kernel&&!cir_options.async_unwind&&
@@ -1437,7 +1441,7 @@ int main(int argc,char **argv) {
     !cir_options.async_unwind&&!module.lto&&
     air_features_test(&cir_options.features,AIR_OPT_FEATURE_C_SROA_SNAPSHOT);
   if(sanitize&&(!o.hosted||o.target!=FE_TARGET_X86_64||!is_native_air||o.jit||o.holyc||module.lto||kernel))
-    fe_error((SrcLoc){0},"native sanitizers currently require hosted x86-64 C AOT");
+    fe_error((SrcLoc){0},"native sanitizers currently require hosted x86-64 SysV C AOT");
   module.sanitizer=sanitize;module.sanitizer_recover=sanitize_recover;module.sanitizer_wrapv=cir_options.wrapv;
   module.sanitizer_strict_flex=o.strict_flex_arrays;module.sanitizer_scope=sanitize_scope;
   if(sanitize){

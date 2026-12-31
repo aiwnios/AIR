@@ -84,4 +84,22 @@ with tempfile.TemporaryDirectory(prefix='air-native-san-') as name:
  sp.run([cc,'-fsanitize=address,undefined','-fno-sanitize=all','-c',one,'-o',obj],check=True)
  assert '__asan_' not in sp.check_output(['readelf','-Ws',obj],text=True)
  assert '__air_ubsan_check' not in sp.check_output(['readelf','-Ws',obj],text=True)
- print(f'{total} native sanitizer checks, ELF size, separate-link and flag-veto checks passed')
+ # GCC-compatible feature macro follows final flags; CLI -U/-D still overrides.
+ for flags,expected in [
+    ([],None),(['-fsanitize=undefined'],None),
+    (['-fsanitize=address'],'1'),(['-fsanitize=address,undefined'],'1'),
+    (['-fsanitize=address','-fno-sanitize=address'],None),
+    (['-fsanitize=address','-fno-sanitize=all'],None),
+    (['-fsanitize=address','-U__SANITIZE_ADDRESS__'],None),
+    (['-D__SANITIZE_ADDRESS__=42','-fsanitize=address'],'42')]:
+  macros=sp.check_output([cc,*flags,'-dM','-E','-x','c','/dev/null'],text=True)
+  found=[line.split()[-1] for line in macros.splitlines() if line.startswith('#define __SANITIZE_ADDRESS__ ')]
+  assert found==([] if expected is None else [expected]),(flags,found)
+ # Hosted hooks require a SysV translation unit, including syntax/preprocessing.
+ for san in ('address','undefined','address,undefined'):
+  for stage in ('-E','-fsyntax-only','-c'):
+   r=sp.run([cc,'-mabi=ms','-fsanitize='+san,stage,one,'-o',obj],capture_output=True,text=True)
+   assert r.returncode!=0 and 'native sanitizers currently require hosted x86-64 SysV C AOT' in r.stderr,(san,stage,r)
+ sp.run([cc,'-mabi=ms','-fsanitize=address','-fno-sanitize=all','-c',one,'-o',obj],check=True)
+ sp.run([cc,'-mabi=sysv','-fsanitize=address','-c',one,'-o',obj],check=True)
+ print(f'{total} native sanitizer checks, ELF size, separate-link, feature macro, ABI and flag-veto checks passed')
