@@ -42,7 +42,7 @@ typedef enum AirTokenKind {
 } AirTokenKind;
 
 /* Compact token record shared by C preprocessing, parsing, and formatting.
- * Keeping this struct at 40 bytes (down from 64) cuts working-set memory and
+ * Keeping this struct at 32 bytes (down from 40) cuts working-set memory and
  * page faults across large translation units where millions of tokens live in
  * flat vectors. `hash` carries the precomputed FNV-1a hash of `text` for
  * identifier tokens (0 if uncomputed) so PP macro filters and parser scope
@@ -57,12 +57,13 @@ typedef struct AirToken {
   /* Only UCN identifiers need a second string. If set, text is the
      semantic UTF-8 name followed by NUL, the original spelling, and NUL. */
   uint8_t has_spelling : 1;
-  uint8_t unused_flags : 4;
-  uint32_t hash; /* precomputed FNV-1a spelling hash for identifiers, else 0 */
+  /* C frontend expansion metadata is usually absent or identical to loc.
+     Only a genuinely different expansion range uses the indirect payload. */
+  uint8_t expansion_kind : 2;
+  uint8_t unused_flags : 2;
+  uint32_t hash; /* spelling hash/payload, or C frontend auxiliary index */
   const char *text;
   AirSourceLoc loc;
-  /* Source-location builtins use the outermost macro invocation's end. */
-  unsigned expansion_line, expansion_column;
 } AirToken;
 
 /* A stream is a vtable plus producer state. `peek` returns the current token

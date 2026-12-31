@@ -56,6 +56,50 @@ enum {
   T_OTHER = AIR_TOKEN_OTHER
 };
 typedef AirToken Tok;
+/* Preserve full-width source ranges without burdening every token with
+ * two extra words. Aux records contain the displaced hash/pragma payload
+ * and the exact expansion coordinates. Indices survive table growth. */
+enum { FE_EXP_NONE, FE_EXP_SAME, FE_EXP_AUX };
+typedef struct { uint32_t payload; unsigned line,column; } FeTokenExpansion;
+extern FeTokenExpansion *fe_token_expansions;
+uint32_t fe_token_expansion_intern(uint32_t payload,unsigned line,unsigned column);
+size_t fe_token_expansion_count(void);
+static inline uint32_t fe_token_hash(const Tok *t) {
+  return t->expansion_kind==FE_EXP_AUX ? fe_token_expansions[t->hash].payload : t->hash;
+}
+static inline unsigned fe_token_expansion_line(const Tok *t) {
+  return t->expansion_kind==FE_EXP_AUX ? fe_token_expansions[t->hash].line :
+         t->expansion_kind==FE_EXP_SAME ? t->loc.line : 0;
+}
+static inline unsigned fe_token_expansion_column(const Tok *t) {
+  return t->expansion_kind==FE_EXP_AUX ? fe_token_expansions[t->hash].column :
+         t->expansion_kind==FE_EXP_SAME ? t->loc.column : 0;
+}
+static inline void fe_token_set_expansion(Tok *t,unsigned line,unsigned column) {
+  uint32_t payload=fe_token_hash(t);
+  if (!line&&!column) { t->hash=payload;t->expansion_kind=FE_EXP_NONE;return; }
+  if (line==t->loc.line&&column==t->loc.column) {
+    t->hash=payload;t->expansion_kind=FE_EXP_SAME;return;
+  }
+  if (t->expansion_kind==FE_EXP_AUX &&
+      fe_token_expansions[t->hash].line==line &&
+      fe_token_expansions[t->hash].column==column) return;
+  t->hash=fe_token_expansion_intern(payload,line,column);
+  t->expansion_kind=FE_EXP_AUX;
+}
+static inline void fe_token_set_hash(Tok *t,uint32_t payload) {
+  if (t->expansion_kind==FE_EXP_AUX) {
+    FeTokenExpansion e=fe_token_expansions[t->hash];
+    if(e.payload!=payload)t->hash=fe_token_expansion_intern(payload,e.line,e.column);
+  } else t->hash=payload;
+}
+static inline void fe_token_relocate(Tok *t,SrcLoc loc) {
+  if(t->expansion_kind==FE_EXP_SAME &&
+     (loc.line!=t->loc.line||loc.column!=t->loc.column)){
+    unsigned line=t->loc.line,column=t->loc.column;
+    t->loc=loc;fe_token_set_expansion(t,line,column);
+  } else t->loc=loc;
+}
 typedef struct {
   Tok *data;
   size_t len, cap;

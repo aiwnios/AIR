@@ -1357,6 +1357,7 @@ if(AIR_BUILD_TESTS)
     target_link_libraries(air_c23_pp_probe PRIVATE AIR::headers)
     target_compile_features(air_c23_pp_probe PRIVATE c_std_11)
     add_test(NAME air_c23_frontend_arena COMMAND "$<TARGET_FILE:air_c23_pp_probe>" --arena-check)
+    add_test(NAME air_c23_token_layout COMMAND "$<TARGET_FILE:air_c23_pp_probe>" --token-layout-check)
     add_test(NAME air_c23_pp_conformance COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/frontend/pp_conformance.py"
       --probe "$<TARGET_FILE:air_c23_pp_probe>")

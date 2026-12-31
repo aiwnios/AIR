@@ -293,7 +293,7 @@ static Tok synth(Tok source, TokenKind k, const char *s) {
   source.text = s;
   /* Recompute hash when synthesizing/pasting an identifier so macro_filter
    * and parser lookups never probe with the source token's stale hash. */
-  source.hash = (k == T_IDENT) ? fe_name_hash(s) : 0;
+  fe_token_set_hash(&source, (k == T_IDENT) ? fe_name_hash(s) : 0);
   source.has_spelling = false;
   return source;
 }
@@ -479,7 +479,8 @@ static inline bool macro_filter_hit(const PP *p, uint32_t hash) {
   return (p->macro_filter[macro_word(hash)] & mask) == mask;
 }
 static Macro *lookup_tok(PP *p, const Tok *t) {
-  uint32_t hash = t->hash ? t->hash : fe_name_hash(t->text);
+  uint32_t hash = fe_token_hash(t);
+  if(!hash)hash=fe_name_hash(t->text);
   if (!macro_filter_hit(p, hash))
     return NULL;
   return find_macro_hash(p, t->text, hash);
@@ -775,10 +776,14 @@ static Seq prescan_arg(PP *p, Seq raw, unsigned depth, bool *borrowed) {
       if ((!borrowed && v->hide) || v->source_token || v->t.pack != p->pack ||
           v->t.x64_isa != p->x64_isa)
         break;
-      if (v->t.kind == T_IDENT &&
-          (maybe_builtin_spelling(v->t.text) || !v->t.hash || macro_filter_hit(p, v->t.hash) ||
-           (v->hide && has(v->hide, v->t.text))))
-        break;
+      if (v->t.kind == T_IDENT) {
+        /* An expanded compact token may carry an auxiliary record index
+           in hash; use the actual identifier hash for the macro filter. */
+        uint32_t hash = fe_token_hash(&v->t);
+        if (maybe_builtin_spelling(v->t.text) || !hash || macro_filter_hit(p, hash) ||
+            (v->hide && has(v->hide, v->t.text)))
+          break;
+      }
     }
     if (!v) {
       if (borrowed) *borrowed = true;
@@ -869,7 +874,7 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
   bool paste = false;
   for (size_t i = 0; i < count; ++i) {
     Tok t = ts[i];
-    t.loc = site.loc;
+    fe_token_relocate(&t,site.loc);
     int j = ops[i];
     if (j == PP_LITERAL && !paste) {
       put(p, &out, &t, NULL);
@@ -898,7 +903,7 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
     bool stringopt = j == PP_STRINGIFY && i + 1 < count && ops[i + 1] == PP_VA_OPT;
     if (stringopt) {
       t = ts[++i];
-      t.loc = site.loc;
+      fe_token_relocate(&t,site.loc);
     }
     if (!stringopt && j == PP_STRINGIFY) {
       if (++i == count || (j = ops[i]) < 0)
@@ -1069,7 +1074,7 @@ static void set_x64_isa(PP *p,unsigned isa) {
   }
 }
 /* File-scope changes are emitted as sparse pragma markers. Normal tokens
- * stay at 40 bytes; predefines change only at real preprocessing events. */
+ * stay compact; predefines change only at real preprocessing events. */
 static void set_x64_xf(PP *p,uint32_t m){
   static const char *const names[]={"__SSE2__",
 #define FE_X86_FEATURE(key,name,parent) "__" #key "__",
@@ -1648,7 +1653,7 @@ static Tok handle_pragma(PP *p,Tok at,Tok *v,size_t n,unsigned depth) {
     return printable_pragma(p,at,v,n,depth);
   }
   bool target=x64_pragma(p,v,n,at.loc);
-  if(target&&p->opt->parse_target_pragmas){Tok t=synth(at,T_X64_TARGET_PRAGMA,"GCC target option");t.hash=p->x64_xf;return t;}
+  if(target&&p->opt->parse_target_pragmas){Tok t=synth(at,T_X64_TARGET_PRAGMA,"GCC target option");fe_token_set_hash(&t,p->x64_xf);return t;}
   if(!target)pragma(p,v,n,at.loc);
   return printable_pragma(p,at,v,n,depth);
 }
@@ -1656,7 +1661,7 @@ static void warn_expansion_to_defined(PP *p, Tok t) {
   const FeOptions *o = p->opt;
   /* Replacement tokens are marked even when a paste formed the operator.
    * Source 'defined' inside a normal directive is not a macro expansion. */
-  if (!t.expansion_column || p->system_header || o->quiet || o->warn_expansion_to_defined < 0 ||
+  if (!fe_token_expansion_column(&t) || p->system_header || o->quiet || o->warn_expansion_to_defined < 0 ||
       !(o->warn_expansion_to_defined || o->wextra || o->warn_pedantic ||
         o->pedantic_errors))
     return;
@@ -1705,8 +1710,7 @@ static inline void expansion_token(PToken *dst, const Tok *src, Hidden *hide,
                                    bool spaced, bool literal) {
   dst->t = *src;
   if (literal) dst->t.loc = site->loc;
-  dst->t.expansion_line = line;
-  dst->t.expansion_column = column;
+  fe_token_set_expansion(&dst->t,line,column);
   dst->t.system_header |= site->system_header;
   dst->t.spaced = spaced;
   dst->hide = hide;
@@ -1949,7 +1953,7 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
             for(const char *q=u.text+2;*q;++q){
               *w++=*q;if(*q=='*'&&q[1]=='/')*w++=' ';
             }
-            *w++='*';*w++='/';*w=0;u.text=text;u.hash=0;
+            *w++='*';*w++='/';*w=0;u.text=text;fe_token_set_hash(&u,0);
           }
           put(p, &a[idx].raw, &u, rest->hide);
           continue;
@@ -1985,8 +1989,8 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
         n = rest;
         continue;
       }
-      unsigned el=expansion_end.expansion_column ? expansion_end.expansion_line : expansion_end.loc.line;
-      unsigned ec=expansion_end.expansion_column ? expansion_end.expansion_column : expansion_end.loc.column;
+      unsigned el=fe_token_expansion_column(&expansion_end) ? fe_token_expansion_line(&expansion_end) : expansion_end.loc.line;
+      unsigned ec=fe_token_expansion_column(&expansion_end) ? fe_token_expansion_column(&expansion_end) : expansion_end.loc.column;
       /* Reusing the consumed identifier slot is valid only for object-like
        * macros: the continuation of a function-like macro is after ')',
        * not after its name. Re-entry preserves cross-buffer invocations. */
@@ -2023,8 +2027,8 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
       Seq raw = {0};
       PToken *begin = size ? span_add(p, &raw, size) : NULL, *w = begin;
       unsigned el =
-          expansion_end.expansion_column ? expansion_end.expansion_line : expansion_end.loc.line;
-      unsigned ec = expansion_end.expansion_column ? expansion_end.expansion_column
+          fe_token_expansion_column(&expansion_end) ? fe_token_expansion_line(&expansion_end) : expansion_end.loc.line;
+      unsigned ec = fe_token_expansion_column(&expansion_end) ? fe_token_expansion_column(&expansion_end)
                                                    : expansion_end.loc.column;
       bool space = false;
       for (size_t j = 0; j < count; ++j) {
@@ -2066,12 +2070,12 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
     free(a);
     PToken *write = replacement.first;
     bool space = false;
-    unsigned el=expansion_end.expansion_column?expansion_end.expansion_line:expansion_end.loc.line;
-    unsigned ec=expansion_end.expansion_column?expansion_end.expansion_column:expansion_end.loc.column;
+    unsigned el=fe_token_expansion_column(&expansion_end)?fe_token_expansion_line(&expansion_end):expansion_end.loc.line;
+    unsigned ec=fe_token_expansion_column(&expansion_end)?fe_token_expansion_column(&expansion_end):expansion_end.loc.column;
     for (PToken *v = replacement.first; v;) {
       PToken *next = next_token(v);
       if (v->t.kind != T_EOF) {
-        v->t.expansion_line=el;v->t.expansion_column=ec;
+        fe_token_set_expansion(&v->t,el,ec);
         /* A token keeps its system-header diagnosis status when it comes
          * from a macro body defined in one, even if the macro is expanded
          * in ordinary source (as GCC does). */
@@ -2190,7 +2194,8 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
     return;
   Macro header = {0}, *m = &header;
   m->name = ts[0].text;
-  m->name_hash = ts[0].hash ? ts[0].hash : fe_name_hash(m->name);
+  m->name_hash = fe_token_hash(&ts[0]);
+  if(!m->name_hash)m->name_hash=fe_name_hash(m->name);
   m->definition = ts[0].loc;
   size_t i = 1;
   if (i < count && !ts[i].spaced && fe_eq(ts[i], "(")) {
@@ -3616,7 +3621,8 @@ static bool expand_line_flat(PP *p, const Tok *d, size_t n, Tokens *out) {
           (fe_token_eq(bt, "##") || bt->text[0] == '\'' || bt->text[0] == '"'))
         return false;
       if (bt->kind == T_IDENT) {
-        uint32_t bh = bt->hash ? bt->hash : fe_name_hash(bt->text);
+        uint32_t bh = fe_token_hash(bt);
+        if(!bh)bh=fe_name_hash(bt->text);
         if ((bt->text[0] == '_' &&
              (bt->text[1] == '_' || strcmp(bt->text, "_Pragma") == 0)) ||
             macro_filter_hit(p, bh))
@@ -3636,8 +3642,7 @@ static bool expand_line_flat(PP *p, const Tok *d, size_t n, Tokens *out) {
       for (size_t b = 0; b < m->body.len; ++b) {
         Tok t = m->body.data[b];
         t.loc = d[j].loc;
-        t.expansion_line = d[j].loc.line;
-        t.expansion_column = d[j].loc.column;
+        fe_token_set_expansion(&t,d[j].loc.line,d[j].loc.column);
         t.system_header = d[j].system_header;
         if (b == 0) t.spaced = d[j].spaced;
         *w++ = t;
@@ -3787,7 +3792,8 @@ static void process(PP *p, const char *path, const char *input, int idir,
         if (pending.first && !parens && !fe_eq(d[0], "(")) {
           bool d0_may_expand = false;
           if (d[0].kind == T_IDENT) {
-            uint32_t h0 = d[0].hash ? d[0].hash : fe_name_hash(d[0].text);
+            uint32_t h0 = fe_token_hash(&d[0]);
+            if(!h0)h0=fe_name_hash(d[0].text);
             d0_may_expand =
                 (d[0].text[0] == '_' &&
                  (d[0].text[1] == '_' || strcmp(d[0].text, "_Pragma") == 0)) ||

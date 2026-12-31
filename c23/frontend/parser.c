@@ -2113,7 +2113,7 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
     type_alias(&p,"__uint128_t",fe_integer(128,true,6),(SrcLoc){0});
   }
   while (p_peek(&p).kind!=T_EOF) {
-    if(p_peek(&p).kind==T_X64_TARGET_PRAGMA){p.pragma_xfeatures=p.toks[p.pos++].hash;continue;}
+    if(p_peek(&p).kind==T_X64_TARGET_PRAGMA){p.pragma_xfeatures=fe_token_hash(&p.toks[p.pos++]);continue;}
     if (p_accept(&p,";")) continue;
     size_t before=p.pos;
     if (bracket_attributes(&p)) {

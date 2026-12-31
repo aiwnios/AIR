@@ -740,7 +740,7 @@ static void semantics(Source *s, FeOptions *options, bool dump, bool allow_wrap,
   for (size_t i = 0; i < s->n; i++)
     direct[i] = SIZE_MAX;
   for (size_t i = 0; i < pp.len; i++) {
-    if (!pp.data[i].expansion_line) {
+    if (!fe_token_expansion_line(&pp.data[i])) {
       size_t j = raw_id(s, pp.data[i]);
       if (j != SIZE_MAX)
         direct[j] = i;
@@ -768,7 +768,7 @@ static void semantics(Source *s, FeOptions *options, bool dump, bool allow_wrap,
     if (r->begin >= r->end || r->end > pp.len)
       continue;
     size_t first = raw_id(s, pp.data[r->begin]);
-    if (first == SIZE_MAX || pp.data[r->begin].expansion_line)
+    if (first == SIZE_MAX || fe_token_expansion_line(&pp.data[r->begin]))
       continue;
     Raw *a = &s->raw[first];
     if (r->kind == FE_PARSE_DECL_POINTER && is(a, "*"))
@@ -786,7 +786,7 @@ static void semantics(Source *s, FeOptions *options, bool dump, bool allow_wrap,
         s->raw[a->match].brace_kind = a->brace_kind;
     }
     size_t last = raw_id(s, pp.data[r->end - 1]);
-    if (last == SIZE_MAX || last < first || pp.data[r->end - 1].expansion_line)
+    if (last == SIZE_MAX || last < first || fe_token_expansion_line(&pp.data[r->end - 1]))
       continue;
     if (r->kind == FE_PARSE_FILE_DECL) {
       bool function = is(&s->raw[last],
@@ -923,7 +923,7 @@ static void semantics(Source *s, FeOptions *options, bool dump, bool allow_wrap,
       json_string(stdout, fe_spelling(t));
       location(stdout, t.loc);
       fprintf(stdout, ",\"expansion_line\":%u,\"expansion_column\":%u}\n",
-              t.expansion_line, t.expansion_column);
+              fe_token_expansion_line(&t), fe_token_expansion_column(&t));
     }
     for (size_t i = 0; i < trace.len; i++) {
       Region *r = &trace.data[i];
@@ -1201,7 +1201,7 @@ static void clone_collect(Clones *c, size_t unit, const FeOptions *options) {
                          (!comment(&s->raw[i]) || s->raw[i].directive);
   for (size_t i = 0; i < n; i++) {
     Tok t = u->pp.data[i];
-    size_t id = t.expansion_line ? SIZE_MAX : raw_id(s, t);
+    size_t id = fe_token_expansion_line(&t) ? SIZE_MAX : raw_id(s, t);
     if (id != SIZE_MAX && s->raw[id].directive)
       id = SIZE_MAX;
     u->raw_ids[i] = id;

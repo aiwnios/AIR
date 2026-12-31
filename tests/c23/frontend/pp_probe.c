@@ -30,8 +30,43 @@ static int arena_probe(void) {
     if(ptr[i][j]!=(unsigned char)(i%251+1))return 3;
   return 0;
 }
+static int token_layout_probe(void) {
+  /* Normal and same-site expansion tokens retain the original cached hash;
+   * divergent locations retain every coordinate and payload bit. */
+  if(sizeof(void*)==8 && sizeof(Tok)!=32)return 10;
+  Tok t={.kind=T_IDENT,.hash=UINT32_MAX,.text="a",.loc={"source",4,9}};
+  if(fe_token_hash(&t)!=UINT32_MAX||fe_token_expansion_line(&t)||
+     fe_token_expansion_column(&t))return 11;
+  fe_token_set_expansion(&t,4,9);
+  if(fe_token_hash(&t)!=UINT32_MAX||t.expansion_kind!=FE_EXP_SAME)return 12;
+  fe_token_relocate(&t,(SrcLoc){"other",3,6});
+  if(fe_token_hash(&t)!=UINT32_MAX||fe_token_expansion_line(&t)!=4||
+     fe_token_expansion_column(&t)!=9)return 13;
+  fe_token_set_expansion(&t,UINT32_MAX,UINT32_MAX-1u);
+  Tok old=t;
+  fe_token_set_hash(&t,17);
+  if(fe_token_hash(&old)!=UINT32_MAX||fe_token_hash(&t)!=17||
+     fe_token_expansion_line(&t)!=UINT32_MAX||
+     fe_token_expansion_column(&t)!=UINT32_MAX-1u)return 14;
+  size_t before=fe_token_expansion_count();
+  Tok again=t;
+  fe_token_set_expansion(&again,UINT32_MAX,UINT32_MAX-1u);
+  if(fe_token_expansion_count()!=before)return 15;
+  for(unsigned i=0;i<8192;i++){
+    Tok v={.hash=i,.loc={"source",1,1}};
+    fe_token_set_expansion(&v,UINT32_MAX-i,i+2);
+    if(fe_token_hash(&v)!=i||fe_token_expansion_line(&v)!=UINT32_MAX-i||
+       fe_token_expansion_column(&v)!=i+2)return 16;
+  }
+  if(fe_token_hash(&old)!=UINT32_MAX||fe_token_expansion_line(&old)!=UINT32_MAX||
+     fe_token_expansion_column(&old)!=UINT32_MAX-1u)return 17;
+  fe_token_set_expansion(&old,0,0);
+  if(fe_token_hash(&old)!=UINT32_MAX||old.expansion_kind!=FE_EXP_NONE)return 18;
+  return 0;
+}
 int main(int argc, char **argv) {
   if(argc==2 && !strcmp(argv[1],"--arena-check"))return arena_probe();
+  if(argc==2 && !strcmp(argv[1],"--token-layout-check"))return token_layout_probe();
   FeOptions o = {.c23 = true, .hosted = true, .gnu = true};
   const char *in = NULL;
   bool tokens = false, raw = false, deps = false;

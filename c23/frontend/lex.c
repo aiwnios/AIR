@@ -228,7 +228,7 @@ static const unsigned char lex_dispatch[256] = {
 };
 
 /* Write a plain non-expanded token directly into destination storage without
- * constructing and copying a 40-byte stack temporary or doing a bitfield RMW. */
+ * constructing and copying a token stack temporary or doing a bitfield RMW. */
 static inline void lex_write_tok(Tok *t, uint8_t kind, uint32_t hash,
                                  const char *text, const char *path,
                                  unsigned line, unsigned col, bool spaced) {
@@ -239,14 +239,13 @@ static inline void lex_write_tok(Tok *t, uint8_t kind, uint32_t hash,
   t->source_start = 0;
   t->system_header = 0;
   t->has_spelling = 0;
+  t->expansion_kind = FE_EXP_NONE;
   t->unused_flags = 0;
   t->hash = hash;
   t->text = text;
   t->loc.path = path;
   t->loc.line = line;
   t->loc.column = col;
-  t->expansion_line = 0;
-  t->expansion_column = 0;
 }
 
 static void init_cursor(FeLexCursor *c, const char *path, Source s,

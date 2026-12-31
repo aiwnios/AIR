@@ -604,7 +604,7 @@ static TypeWord type_keyword(Parser *p,const Tok *t) {
   /* Macro-generated identifiers may lack a cached hash. A zero value is
      a miss in the cache, never a reason to bypass spelling equality. */
   const char *name=t->text;
-  unsigned slot=(t->hash?t->hash:fe_name_hash(name))%FE_DECL_KEYWORD_SLOTS;
+  unsigned slot=(fe_token_hash(t)?fe_token_hash(t):fe_name_hash(name))%FE_DECL_KEYWORD_SLOTS;
   while(p->decl_keyword_slots[slot]){
     unsigned i=p->decl_keyword_slots[slot]-1;
     if(!strcmp(type_words[i].name,name))return type_words[i].word;
@@ -635,7 +635,7 @@ bool p_is_type(Parser *p) {
   p->pos=saved;
   if(starts)return true;
   if (t.kind!=T_IDENT) return false;
-  return p_is_typedef_name(p,t.text,t.hash);
+  return p_is_typedef_name(p,t.text,fe_token_hash(&t));
 }
 enum { Q_CONST=1,Q_VOLATILE=2,Q_ATOMIC=4,Q_RESTRICT=8,Q_FS=16,Q_GS=32,Q_SEG=Q_FS|Q_GS };
 static void check_segment_qualifiers(Type *t,unsigned q,SrcLoc at){
@@ -985,7 +985,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
     if (word==W_ATOMIC && p->pos+1<p->len && eq(p->toks[p->pos+1],"(")) {
       if(seen) break;
       p_next(p);p_next(p);
-      Tok operand=p_peek(p);Var *alias=operand.kind==T_IDENT?p_lookup_hashed(p,operand.text,operand.hash):NULL;
+      Tok operand=p_peek(p);Var *alias=operand.kind==T_IDENT?p_lookup_hashed(p,operand.text,fe_token_hash(&operand)):NULL;
       special=p_typename(p);
       if(atomic_type_ok(special,true,t,alias&&alias->kind==V_TYPEDEF?operand.text:NULL))
         special=qualify(special,Q_ATOMIC);
@@ -1057,7 +1057,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
     }
     else if(!word && ext_float(t,NULL)) {
       if(seen)break;
-      unsigned id;unsigned width=ext_float(t,&id);Var *existing=p_lookup_hashed(p,t.text,t.hash);
+      unsigned id;unsigned width=ext_float(t,&id);Var *existing=p_lookup_hashed(p,t.text,fe_token_hash(&t));
       /* On GCC x86 the next wider _Float64x format is IEEE binary128
          when long double is binary64. */
       if(id==65&&p->options&&p->options->long_double_64)width=128;
@@ -1118,7 +1118,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
       continue;
     } else {
       if(seen)break;
-      Var *v=p_lookup_hashed(p,t.text,t.hash);
+      Var *v=p_lookup_hashed(p,t.text,fe_token_hash(&t));
       if(!v || v->kind!=V_TYPEDEF) break;
       fe_attr_deprecated(p,fe_var_attrs(v),t);
       special=v->type; type_alias=t; seen=true;

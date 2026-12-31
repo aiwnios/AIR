@@ -1342,8 +1342,8 @@ static Expr *source_builtin(Parser *p,Tok t,const char *s){
     const char *text=NULL;
     if((s[0]=='L'&&!strcmp(s,"LINE"))||(s[0]=='C'&&!strcmp(s,"COLUMN"))){
         p_expect(p,"(");p_expect(p,")");
-        unsigned line=t.expansion_column?t.expansion_line:t.loc.line;
-        unsigned column=t.expansion_column?t.expansion_column:t.loc.column;
+        unsigned line=fe_token_expansion_column(&t)?fe_token_expansion_line(&t):t.loc.line;
+        unsigned column=fe_token_expansion_column(&t)?fe_token_expansion_column(&t):t.loc.column;
         return integer(t.loc,fe_integer(32,true,3),s[0]=='L'?line:column);
     }
     const char *path=t.loc.path?t.loc.path:"";
@@ -2374,7 +2374,7 @@ static Expr *primary(Parser *p){
                 return integer(t.loc,fe_basic(TY_NULLPTR,64),0);
             }
         }
-        Type *view=NULL;Var *v=p_lookup_view_hashed(p,t.text,t.hash,&view);
+        Type *view=NULL;Var *v=p_lookup_view_hashed(p,t.text,fe_token_hash(&t),&view);
         if(v&&v->kind==V_AUTO_PENDING){
             fe_semantic_error(t.loc,"underspecified '%s' referenced in its initializer",t.text);
             return integer(t.loc,sint(),0);

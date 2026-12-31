@@ -38,3 +38,7 @@ hiding mistakes by placing all objects in one addressable allocation.
 The frontend arena probe checks zero initialization, max alignment, pointer
 stability across many chunk growths, and dedicated large blocks. Macro shape
 tests exercise deep nested conditionals, many macro blocks, restore and dump.
+
+## Compact preprocessing token locations
+
+The shared C token record is 32 bytes on LP64, down from 40. Raw tokens and macro tokens whose expansion coordinates match their diagnostic location keep their inline cached spelling hash or pragma payload. Tokens with distinct expansion coordinates carry an index into a process-lifetime table of immutable (payload, line, column) records. A small exact cache shares repeated records; indices remain valid across table growth. The formatter and parser read metadata through accessors rather than assuming an inline range. No line/column truncation, including large #line values. This retains the existing frontend spelling lifetime; it does not change diagnostic paths, builtins, or macro expansion rules.
