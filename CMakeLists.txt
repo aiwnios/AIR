@@ -375,6 +375,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_s390x_qemu COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/s390x_qemu.py" --aircc "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_s390x_qemu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_aapcs64_va_cursor COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/aapcs64_va_cursor.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_aapcs64_va_cursor PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     add_test(NAME air_c23_multiarch_native_i32 COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/multiarch_native_i32.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
@@ -2104,6 +2107,10 @@ if(AIR_BUILD_TESTS)
     target_link_libraries(test_x64_varargs_register PRIVATE ${AIR_TEST_LIBRARY})
     add_test(NAME air_x64_varargs_register COMMAND test_x64_varargs_register)
     set_tests_properties(air_x64_varargs_register PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(test_x64_ms_vararg_transport tests/test_x64_ms_vararg_transport.c)
+    target_link_libraries(test_x64_ms_vararg_transport PRIVATE ${AIR_TEST_LIBRARY})
+    add_test(NAME air_x64_ms_vararg_transport COMMAND test_x64_ms_vararg_transport)
+    set_tests_properties(air_x64_ms_vararg_transport PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(test_x64_icall_pinned tests/test_x64_icall_pinned.c)
     target_link_libraries(test_x64_icall_pinned PRIVATE ${AIR_TEST_LIBRARY})
     add_test(NAME air_x64_icall_pinned COMMAND test_x64_icall_pinned)

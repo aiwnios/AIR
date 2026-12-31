@@ -265,6 +265,9 @@ static inline int x64_clobber_blocks_reg(const X64ClobberRecord *rec,
  * deliberately absent. */
 typedef struct {
   unsigned char explicit_profile; /* 1 when a client AirAbiProfile is active */
+#if AIR_X64_WIN64
+  unsigned char mirror_variadic_fp;
+#endif
   unsigned n_int_args;
   int int_args[8];
   unsigned n_fp_args;
@@ -293,6 +296,7 @@ static void x64_abi_view_native(X64AbiView *v) {
   v->ret_xmms[0] = 0;
   v->stack_align = 16;
 #if AIR_X64_WIN64
+  v->mirror_variadic_fp = 1;
   v->n_fp_args = (unsigned)x64_abi.n_arg_xmms;
   for (unsigned i = 0; i < (unsigned)x64_abi.n_saved_xmms; i++)
     v->callee_xmms[v->n_callee_xmms++] = x64_abi.saved_xmms[i];
@@ -312,6 +316,9 @@ static int x64_abi_view_from_profile(const AirAbiProfile *p, X64AbiView *v) {
   if (!p || p->arch != AIR_ARCH_X86_64 || !air_abi_profile_shape_valid(p)) return 0;
   memset(v, 0, sizeof *v);
   v->explicit_profile = 1;
+#if AIR_X64_WIN64
+  v->mirror_variadic_fp = p->variadic_fp_in_gpr;
+#endif
   v->n_int_args = p->n_int_arg_regs;
   for (unsigned i = 0; i < p->n_int_arg_regs; i++)
     v->int_args[i] = p->int_arg_regs[i];
@@ -337,6 +344,9 @@ static int x64_abi_view_from_profile(const AirAbiProfile *p, X64AbiView *v) {
 }
 
 static int x64_abi_view_same(const X64AbiView *a, const X64AbiView *b) {
+#if AIR_X64_WIN64
+  if (a->mirror_variadic_fp != b->mirror_variadic_fp) return 0;
+#endif
   if (a->n_int_args != b->n_int_args || a->n_fp_args != b->n_fp_args ||
       a->n_callee_gprs != b->n_callee_gprs ||
       a->n_callee_xmms != b->n_callee_xmms ||
@@ -5619,6 +5629,56 @@ static int x64_pn_entry(X64Stream *s, const AirFunction *f,
   x64_parallel_gprs(s, l, src, dst, n, pending);
   return 1;
 }
+
+#if AIR_X64_WIN64
+/* Microsoft varargs duplicate every floating register argument in the
+ * integer register for the same position.  Stage all register arguments
+ * before populating either bank: the old contents may be arguments or the
+ * indirect callee.  Stack args have already been placed by the caller. */
+static int x64_win64_fp_vararg(X64Stream *s, const AirFunction *f,
+                               const AirAllocation *a, const X64Layout *l,
+                               const AirValue *v, const AirCall *c,
+                               unsigned nreg, AirOffsets *off) {
+  unsigned busy = 0;
+  unsigned tmp_space = l->abi.shadow_space < nreg * 8 ? (nreg * 8 + 15) & ~15u : 0;
+  if (tmp_space) x64_alu_imm32(s, 5, 4, (int)tmp_space);
+  for (unsigned j = 0; j < nreg; ++j) {
+    const AirCallArg *arg = f->call_args + c->arg_start + j;
+    busy |= 1u << (unsigned)l->abi.int_args[j];
+    if (arg->is_f64) {
+      unsigned src = x64_read_xmm(s, f, a, l, arg->val, x64_xmm_tmp0);
+      x64_movsd_store(s, 4, (int)j * 8, src);
+    } else {
+      unsigned src = x64_read_gpr(s, f, a, l, arg->val, l->tmp0);
+      x64_store_mem(s, 4, (int)j * 8, src, 8);
+    }
+  }
+  int target = -1;
+  if (!c->is_short) {
+    unsigned temps[] = {l->tmp0, l->tmp1, l->tmp2};
+    for (unsigned k = 0; k < 3; ++k)
+      if (!(busy & (1u << temps[k]))) { target = (int)temps[k]; break; }
+    unsigned src = x64_read_gpr(s, f, a, l, v->a, target < 0 ? l->tmp0 : (unsigned)target);
+    if (target >= 0) x64_mov(s, (unsigned)target, src);
+    else if (l->call_tmp_disp) x64_store_mem(s, 5, l->call_tmp_disp, src, 8);
+    else return 0;
+  }
+  for (unsigned j = 0; j < nreg; ++j) {
+    unsigned gpr = (unsigned)l->abi.int_args[j];
+    x64_load_mem(s, gpr, 4, (int)j * 8, 8, 0);
+    if (f->call_args[c->arg_start + j].is_f64)
+      x64_movq_i2f(s, j, gpr, f->use_avx);
+  }
+  if (tmp_space) x64_alu_imm32(s, 0, 4, (int)tmp_space);
+  if (c->is_short) {
+    unsigned site = x64_call_rel32(s);
+    return x64_record_blob_ref(off, site, c->short_data_idx, 0, 2);
+  }
+  if (target >= 0) x64_call_reg(s, (unsigned)target);
+  else x64_call_mem(s, 5, l->call_tmp_disp);
+  return 1;
+}
+#endif
 
 /* Protect the indirect callee and the count before changing argument regs. */
 static int x64_parallel_call(X64Stream *s, const AirFunction *f,
@@ -12998,6 +13058,14 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
            Wait: a value whose last use is THIS call might be in a caller-saved reg!
            If we push or stage? Even cleaner: check if any reg arg is in a later target reg! */
         unsigned nreg = c->nargs < L->abi.n_int_args ? c->nargs : L->abi.n_int_args;
+        if (c->is_vararg && L->abi.mirror_variadic_fp) {
+          unsigned j = 0;
+          while (j < nreg && !f->call_args[c->arg_start + j].is_f64) ++j;
+          if (j < nreg) {
+            if (!x64_win64_fp_vararg(s, f, a, L, v, c, nreg, off)) return 0;
+            goto deliver_abi_result;
+          }
+        }
         /* Push GPR reg args that live in caller-saved regs, then pop into target regs! */
         int gpr_pushed[X64_INLINE_GPR_ARGS] = {0};
         for (unsigned j = 0; j < nreg; j++) {

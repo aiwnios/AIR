@@ -25,13 +25,15 @@ typedef struct {
 } __air_va_state;
 static inline void *__air_va_take(__air_va_state *c,unsigned long size,unsigned long align,int cls) {
   if (cls == 0 || cls >= 4) {
-    /* Integer/pointer, or a 128-bit integer in an aligned register pair. */
-    unsigned need = cls >= 4 ? 16u : 8u;
-    if (need == 16u && ((-c->__gr_offs / 8) & 1)) c->__gr_offs -= 8;
-    if (c->__gr_offs + (int)need <= 0) {
-      void *p = (char *)c->__gr_top + c->__gr_offs;
-      c->__gr_offs += (int)need;
-      return p;
+    /* AAPCS64 va_arg, general-register save area.  __gr_offs counts up
+       from a negative byte offset to zero.  Once a value cannot fit, that
+       bank is exhausted for *subsequent* arguments as well. */
+    int off = c->__gr_offs;
+    if (off < 0) {
+      if (align > 8) off = (off + 15) & -16;
+      int next = off + (int)((size + 7) & ~7ul);
+      c->__gr_offs = next;
+      if (next <= 0) return (char *)c->__gr_top + off;
     }
   } else if (cls == 1) {
     /* float/double in a q register, 16-byte slots. */
