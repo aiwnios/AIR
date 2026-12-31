@@ -3,7 +3,7 @@
 set -eu
 cc=$1
 fe=$(dirname "$cc")/airc23-fe
-inc=$(dirname "$cc")/air-c23-include
+inc=${AIRC23_INCLUDE:-$(dirname "$cc")/air-c23-include}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
@@ -96,8 +96,8 @@ SRC
 
 "$cc" -dM -E -x c /dev/null >"$tmp/def.macros"
 grep -q '^#define __GNUC__ 4$' "$tmp/def.macros"
-grep -q '^#define __GNUC_MINOR__ 0$' "$tmp/def.macros"
-grep -q '^#define __GNUC_PATCHLEVEL__ 0$' "$tmp/def.macros"
+grep -q '^#define __GNUC_MINOR__ 2$' "$tmp/def.macros"
+grep -q '^#define __GNUC_PATCHLEVEL__ 1$' "$tmp/def.macros"
 grep -q '^#define __VERSION__ "AIRcc 0.2"$' "$tmp/def.macros"
 cat >"$tmp/vector-mode.c" <<'SRC'
 typedef float X __attribute__((__mode__(__V4SF__)));
@@ -213,3 +213,25 @@ done
 
 "$cc" -fgnuc-version=3 -dM -E -x c /dev/null >"$tmp/gnuc3.macros"
 grep -q '^#define __GNUC__ 3$' "$tmp/gnuc3.macros"
+
+"$cc" -fgnuc-version=4.0.0 -dM -E -x c /dev/null >"$tmp/gnuc40.macros"
+grep -q '^#define __GNUC__ 4$' "$tmp/gnuc40.macros"
+grep -q '^#define __GNUC_MINOR__ 0$' "$tmp/gnuc40.macros"
+grep -q '^#define __GNUC_PATCHLEVEL__ 0$' "$tmp/gnuc40.macros"
+# GCC 4.1 turns on glibc's returns_twice declaration spelling. Ensure
+# the newly visible attribute is accepted, not erased by the preprocessor.
+cat >"$tmp/gnu421.c" <<'SRC'
+#if __has_include(<sys/cdefs.h>)
+#include <sys/cdefs.h>
+#endif
+#if __GNUC__ != 4 || __GNUC_MINOR__ != 2 || __GNUC_PATCHLEVEL__ != 1
+#error expected default GNUC 4.2.1
+#endif
+#if defined(__GLIBC__)
+extern int checkpoint(void) __attribute_returns_twice__;
+#else
+extern int checkpoint(void) __attribute__((returns_twice));
+#endif
+int f(int x) { return x + checkpoint(); }
+SRC
+"$cc" -O3 -c "$tmp/gnu421.c" -o "$tmp/gnu421.o"
