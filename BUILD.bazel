@@ -46,7 +46,7 @@ cc_library(
         "include/air/bootstrap/rewrite_expr.inc",
         "include/air/cuda_coproc.ptx",
         "include/air/generated/rv64_storage_opcodes.inc",
-    ],
+    ] + glob(["include/air/x64_layout/*.inc"]),
     # One catalog, one generator, two embeddings: the build-tree C by default
     # or the checked-in snapshot for the Python-free C bootstrap.
     defines = select({
@@ -73,7 +73,13 @@ cc_library(
     deps = [":headers"],
 )
 
-AIR_INTERNAL_HDRS = glob(["src/*.h", "src/*.inc", "src/arch/*/sched_model.inc"])
+AIR_INTERNAL_HDRS = glob([
+    "src/*.h",
+    "src/*.inc",
+    "src/arch/*/sched_model.inc",
+    "src/sched/window_*.inc",
+    "src/arch/x86_64/driver/*.inc",
+])
 
 # Shared core sources for every codegen slice.
 AIR_CORE_SRCS = [

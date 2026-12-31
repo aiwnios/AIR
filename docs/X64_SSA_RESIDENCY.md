@@ -13,7 +13,7 @@ Native SysV x86-64 C AOT producers request scalar SSA residency by default at O2
 
 ## Source and observability
 
-- `src/x64.inc`: native entry, ownership of the cached flow and transactional code generation.
+- `src/x64.inc`: native entry. In `src/arch/x86_64/driver/`, `cross_trial.inc` manages the borrowed flow and lowered SSA trial; `schedule_trial.inc` journals speculative scheduler mutations and rolls them back on failure.
 - `include/air/x64_ra_ssa.h`: identity projection, shape/role construction, source and frame proofs, splitting, binding and independent edge contracts.
 - `include/air/x64_ra_place.h`: physical occupancy, bidding, relocation and budget.
 - `include/air/x64_ra_islands.h`: bounded cross-block region construction and independent incoming-state proof.

@@ -82,6 +82,8 @@ A target-aware cost model then extracts the lowest-latency, lowest-pressure equi
 
 ### Apter-64 Columnar Bitmask Storage
 
+The scheduler entry point and shared policy remain in `src/sched.c`. Its two private window engines are [Apter-64](../src/sched/window_apter64.inc) and [CSR](../src/sched/window_csr.inc); both are compiled into the same translation unit.
+
 Once the DAG is extracted, AIR builds its dependency graph covering SSA RAW edges, `AirVar` RAW/WAR/WAW hazards, frame-disambiguated memory aliasing, and call/atomic/trap barriers.
 
 For regions up to 64 instructions (which covers the overwhelming majority of real basic blocks), AIR uses **Apter-64 columnar bitmask storage**: three fixed arrays `uint64_t preds[64]`, `succs[64]`, and `operands[64]` on the stack. Each operand mask records the unique SSA inputs before memory and ordering edges are added. Candidate scoring and register pressure updates reuse these masks. Adding an edge uses bitwise OR to deduplicate it. Checking whether a node is ready is a single bitmask compare. Empirical microbenchmarking shows this Apter-64 representation is **1.08x to 1.79x faster** than heap-allocated CSR edge lists. Regions with `64 < N <= 256` fall back seamlessly to CSR.
@@ -132,7 +134,7 @@ If x86-64 is an out-of-order engine that forgives messy instruction streams in s
 
 | Target | Source | Signature Engineering Highlights |
 |---|---|---|
-| **x86-64** (SysV & Win64) | `x64_layout.h`, `x64_frame_promotion.h` | ABI-specific register pools, fused SIB addressing and mask tests, stable register homes across calls, SSE2 (and gated AVX2) 128-bit frame-loop vectorization. |
+| **x86-64** (SysV & Win64) | `x64_layout.h`, `x64_frame_promotion.h` | ABI-specific register pools, fused SIB addressing and mask tests, stable register homes across calls, SSE2 (and gated AVX2) 128-bit frame-loop vectorization. The shared driver is [src/x64.inc](../src/x64.inc); its [private implementation files](../src/arch/x86_64/driver/) handle allocated code generation, cross-block trials, speculative scheduling, and the optimization pipeline. The [layout facade](../include/air/x64_layout.h) keeps shared state and include order; [private layout modules](../include/air/x64_layout/) separate homes, address planning, allocation, value transport, frame emission, operand selection and machine emission. SysV and Win64 each instantiate the same driver in one translation unit. |
 | **AArch64** | `risc64_layout.h`, `src/risc.c` | Single-use scaled register offsets (`LSL`, `UXTW`, `SXTW`), `TST`/`TBZ`/`TBNZ` fused mask branches, `TBZ` bitset-switch membership, NEON fixed-size bit ops, link-register leaf lowering. |
 | **RV64GC** (`LP64D`) | `risc64_layout.h`, `src/risc.c` | Call-aware SSA allocator (`t0`/`t1`, `s10`/`s11`, borrowing unused `a6`/`a7` for pre-call live ranges), `AMO`/`LR-SC` atomics, large-TLS addressing, latency-preferring scheduler profile. |
 | **IBM Z (`s390x`)** | `s390x_layout.h`, `src/s390x.c` | Big-endian z10+ ELF ABI (`r2..r6` args, 160-byte save area, `a0:a1` TLS), 6-byte `larl`/`brcl`/`brasl` PC-relative relocations with `lay` odd-byte fixups, `iihf`/`iilf` 64-bit immediates, `csy` big-endian lane-shifted subword atomics. |

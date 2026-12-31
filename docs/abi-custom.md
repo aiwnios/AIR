@@ -488,7 +488,7 @@ grouped by value.
 | Treat volatile/unknown memory as a scheduler barrier | `src/sched.c` | The scheduler could move loads/stores across a volatile access |
 | Reject volatile/unknown frame-promotion candidates | `x64_frame_promotion.h` | Promoting a volatile access into a register would drop the mandatory load/store |
 | Require a full-width, non-degenerate ADD for addressing modes | `x64_layout.h` | A 32-bit or degenerate add folded into one 64-bit address loses the upper half or the offset hint |
-| Validate memory modes even with `skip_verify` | `src/x64.inc` | `skip_verify` bypassed the only rejection, then lowered at the wrong width |
+| Validate memory modes even with `skip_verify` | `src/arch/x86_64/driver/allocated_codegen.inc` | `skip_verify` bypassed the only rejection, then lowered at the wrong width |
 | Reject volatile/unknown memory on unsupported targets | `src/air.c` | Otherwise silently lowered as an ordinary access |
 | Consume dynamic vargc in RAX before parallel argument moves | `x64_layout.h`, `src/x64.inc` | An argument move reading RAX can clobber the variadic count |
 | Validate memory modes at layout entry | `risc64_layout.h`, `s390x_layout.h` | Unknown aux bits were masked to a width and emitted as ordinary memory |
@@ -521,7 +521,7 @@ individual guards are only correct once the model and every emitter agree.
 | RV64 short call pair (`auipc ra,0; jalr ra,0(ra)`) | `risc64_layout.h` | Removes blob load plus indirect jump; AArch64 already has the equivalent |
 | AArch64 switch bit test via TBZ | `risc64_layout.h` | One-word peephole, same branch target |
 | E2K volatile ordering token | `src/e2k.c`, `src/e2k_sched.c` | Correct volatile semantics on E2K; depends on the marker model |
-| Loop-idiom and slot-branch rewrites | `src/risc.c`, `src/s390x.c`, `src/x64.inc` | Optimization; the slot-branch pass lives in `src/cfg_slot_branches.inc` |
+| Loop-idiom and slot-branch rewrites | `src/risc.c`, `src/s390x.c`, `src/x64.inc`, `src/arch/x86_64/driver/opt_pipeline.inc` | Optimization; the slot-branch pass lives in `src/cfg_slot_branches.inc` |
 | Text format 3.1, `.volatile.` syntax, memory-record formatter | `text.h`, `src/text.c`, `full_text.inc` | Round-trips the newer IR records |
 | Scheduler: SEXT/ZEXT through COPY, contracted-asm transparency | `src/sched.c` | Lets the copy die and treats declared no-memory asm as transparent |
 | `AirAbiProfile` descriptor, full parser, scope stack | `abi_profile.h`, `src/abi_profile.c` | Ported by this change |

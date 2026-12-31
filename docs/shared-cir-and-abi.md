@@ -29,7 +29,7 @@ These are the current boundaries:
 | AIRcc C23 | `c23/frontend/cir.h`: typed instructions, explicit CFG, and typed operands, calls, and globals. Native lowering is in `c23/frontend/cir_air.c`. |
 | Aiwnios bootstrap C-written HolyC parser | `compiler/holyc/frontend/parser.c` emits the HolyC CIR in `compiler/holyc/frontend/cir.c` and `c/cir.h`: 256-node immovable slabs, stable IDs, and a dense execution-order view. It is not a C23 parser. |
 | Self-hosted HolyC | `Src/KernelA.HH` mirrors the CIR and array prefix. `Src/AIWNIOS_CodeGen.HC` lends data through `compiler/holyc/frontend/direct_handoff.c` into `compiler/holyc/backend/block_lower.inc`; the lifetime belongs to the HolyC caller. |
-| AIR scheduler | `src/sched.c` has Apter-64 scheduling storage. That layout is private to the optimizer, not a frontend interchange or wire format. |
+| AIR scheduler | `src/sched/window_apter64.inc` contains the Apter-64 scheduling storage. That layout is private to the optimizer, not a frontend interchange or wire format. |
 
 Share the storage and builder behind a deliberately small typed contract.
 Retain stable node IDs across pass rewrites, and produce a dense iterator for
