@@ -461,7 +461,7 @@ static inline unsigned air_mem_dse_block_overwrites(AirSsa *ssa,
           }
           nkilled = keep;
         }
-      } else if (air_mem_inst_is_barrier(ssa, v) || v->op == AIR_CALL ||
+      } else if (air_mem_inst_is_barrier(ssa, v) || air_op_may_read_memory(v->op) ||
                  v->op == AIR_SDIV || v->op == AIR_UDIV ||
                  v->op == AIR_SMOD || v->op == AIR_UMOD) {
         /* Calls/traps/barriers may observe prior stores before overwriting. */
@@ -503,17 +503,8 @@ static inline unsigned air_mem_dse_private_frame(AirSsa *ssa,
         }
         continue;
       }
-      if (v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMCMP_SMALL ||
-          v->op == AIR_MEMCHR || v->op == AIR_STRLEN ||
-          v->op == AIR_BYTE_XLAT || v->op == AIR_BYTE_SCAN_LUT || v->op == AIR_CUSE || v->op == AIR_STRCPY ||
-          v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
-          v->op == AIR_V128_LOAD || v->op == AIR_V128_BIN_MEM ||
-          v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM ||
-          v->op == AIR_V128_FMA_ACCUM_MEM || v->op == AIR_X64_V256_CMP ||
-          (v->op >= AIR_X64_V128_CMP && v->op <= AIR_X64_V128_MOVNTDQ) ||
-          v->op == AIR_SVEC_LOAD) {
-        return 0; /* conservative bailout on wide/special reads */
-      }
+      if (air_op_may_read_memory(v->op))
+        return 0; /* Unmodeled wide/dynamic/opaque read can observe the frame. */
     }
   }
   unsigned removed = 0;

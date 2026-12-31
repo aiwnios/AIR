@@ -4,10 +4,10 @@
  * AirAnalysis, and AirKnownBits rebuilds across optimization and codegen
  * passes while preserving surgical invalidation contracts:
  *   - AIR_MUT_NONE   : invalidates nothing.
- *   - AIR_MUT_VALUES : invalidates ANALYSIS | KNOWN; preserves FLOW | LOOPS | FREQ | AA.
- *   - AIR_MUT_SLOTS  : invalidates ANALYSIS | KNOWN; preserves FLOW | LOOPS | FREQ | AA.
+ *   - AIR_MUT_VALUES : invalidates ANALYSIS | KNOWN; preserves FLOW | LOOPS | FREQ and position-independent AA.
+ *   - AIR_MUT_SLOTS  : invalidates ANALYSIS | KNOWN; preserves FLOW | LOOPS | FREQ and position-independent AA.
  *   - AIR_MUT_CFG    : invalidates FLOW | LOOPS | FREQ | ANALYSIS | KNOWN;
- *                      preserves object-level AA provenance.
+ *                      preserves position-independent AA provenance.
  *   - AIR_MUT_MEM    : invalidates AA | ANALYSIS | KNOWN; preserves FLOW | LOOPS | FREQ.
  *
  * Header-only with static inline helpers so all targets and header-hygiene
@@ -512,6 +512,14 @@ static inline void air_pass_state_dispose(AirPassState *ps) {
 /* Surgical cache invalidation according to pass mutation mask. */
 static inline void air_pass_invalidate(AirPassState *ps, unsigned mut_mask) {
   if (!ps || mut_mask == AIR_MUT_NONE) return;
+  /* AA is not purely object-level: restrict roots and offsets are keyed
+   * by value ID, and frame-base facts by AirVar slot. Count checks in the
+   * getter do not detect a same-size permutation or slot reassignment.
+   * Keep object-level facts across order-only edits, but never reuse these
+   * positional tables. Edits to memory/escape semantics still need MUT_MEM. */
+  if ((mut_mask & (AIR_MUT_VALUES | AIR_MUT_SLOTS | AIR_MUT_CFG)) &&
+      (ps->aa.value_root || ps->aa.var_frame_known))
+    ps->valid &= ~(uint32_t)AIR_CACHE_AA;
   if (mut_mask & AIR_MUT_VALUES) {
     ps->valid &= ~(uint32_t)(AIR_CACHE_ANALYSIS | AIR_CACHE_KNOWN);
     if (ps->valid & AIR_CACHE_FLOW) ps->flow_values_dirty = 1;

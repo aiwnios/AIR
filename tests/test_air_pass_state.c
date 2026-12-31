@@ -178,9 +178,29 @@ static void test_lazy_init_and_reuse(void) {
 }
 
 /* 2. Surgical invalidation matrix: NONE, VALUES, SLOTS, CFG, MEM. */
+static void test_positional_aa_invalidation(void) {
+  TestLoopFn t; make_loop_fn(&t);
+  AirPassState ps; air_pass_state_init(&ps, &t.f);
+  const AirAaFacts *aa = air_ps_aa(&ps);
+  assert(aa && air_aa_facts_root(aa, 0) == 1 && air_aa_facts_root(aa, 1) == 2);
+  /* Swap two immutable arguments, remapping their uses. Same number of
+   * blocks, values and variables, but the root vectors must also switch. */
+  AirValue tmp = t.v[0]; t.v[0] = t.v[1]; t.v[1] = tmp; t.v[3].a = 1;
+  air_pass_invalidate(&ps, AIR_MUT_VALUES);
+  aa = air_ps_aa(&ps);
+  assert(aa && air_aa_facts_root(aa, 0) == 2 && air_aa_facts_root(aa, 1) == 1);
+  air_pass_invalidate(&ps, AIR_MUT_CFG);
+  assert(!(ps.valid & AIR_CACHE_AA)); assert(air_ps_aa(&ps));
+  air_pass_invalidate(&ps, AIR_MUT_SLOTS);
+  assert(!(ps.valid & AIR_CACHE_AA)); air_pass_state_dispose(&ps);
+}
+
 static void test_surgical_invalidation(void) {
   TestLoopFn t;
   make_loop_fn(&t);
+  /* This arm checks retention of non-positional AA proofs. The separate
+   * mutation test below covers value- and slot-indexed facts. */
+  t.f.param_restrict = NULL;
   AirPassState ps;
   air_pass_state_init(&ps, &t.f);
 
@@ -543,6 +563,7 @@ int main(void) {
   test_indirect_derived_cache();
   test_lazy_init_and_reuse();
   test_surgical_invalidation();
+  test_positional_aa_invalidation();
   test_known_bits_propagation();
   test_value_growth_and_rebind();
   test_cir_provenance_carry_through();

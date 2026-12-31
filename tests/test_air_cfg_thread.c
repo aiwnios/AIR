@@ -237,6 +237,45 @@ static uint64_t run_switch(uint8_t flags, uint64_t selector, unsigned *len_out) 
   return r;
 }
 
+/* A constant slot predecessor can be threaded across a typed COPY, but
+ * only after evaluating the conversion. The dynamic twin cannot thread. */
+static void execute_threaded_copy(void) {
+  const uint64_t xs[] = {0, 1, UINT64_C(1)<<32, (UINT64_C(1)<<32)+1,
+                         UINT64_C(0x80000000), UINT64_MAX};
+  for(unsigned dynamic=0;dynamic<=1;dynamic++) for(unsigned mode=0;mode<5;mode++)
+    for(unsigned i=0;i<sizeof(xs)/sizeof(xs[0]);i++) {
+      uint64_t x=xs[i];
+      AirType ty=mode<2 ? AIR_U32 : mode<4 ? AIR_I32 : AIR_U64;
+      AirValue v[]={
+        {.op=dynamic?AIR_ARG:AIR_IMM,.type=AIR_U64,.imm=dynamic?0:x},
+        {.op=AIR_VSET,.type=AIR_U64,.a=0},
+        {.op=AIR_VGET,.type=AIR_U64},
+        {.op=AIR_COPY,.type=ty,.a=2},
+        {.op=AIR_COPY,.type=AIR_U64,.a=3},
+        {.op=AIR_IMM,.type=AIR_U64,.imm=UINT64_MAX},
+        {.op=AIR_ICMP,.type=AIR_BOOL,.a=4,.b=5,.aux=AIR_CC_EQ},
+        {.op=AIR_IMM,.type=AIR_U64,.imm=31},
+        {.op=AIR_IMM,.type=AIR_U64,.imm=42}};
+      AirBlock b[]={{.end=2,.exit=AIR_JMP,.target=1},
+                    {.start=2,.end=7,.exit=AIR_JNZ,.result=mode%2==1?6u:3u,.target=3},
+                    {.start=7,.end=8,.exit=AIR_RET,.result=7},
+                    {.start=8,.end=9,.exit=AIR_RET,.result=8}};
+      AirVar slot={.type=AIR_U64};uint8_t abi[]={0};
+      AirFunction f={AIR_LITERAL(v,b),.vars=&slot,.nvars=1,.varcap=1,
+                     .argc=1,.param_f64=abi,.param_cap=1};
+      assert(air_valid(&f));
+      unsigned truth = mode%2==0 ? (mode==4 ? x!=0 : (uint32_t)x!=0)
+                                 : (mode==3 && (uint32_t)x==UINT32_MAX);
+      AirMachineCode mc={0}; AirCompileError err={0};
+      assert(air_compile_detailed(AIR_TARGET_X64_SYSV,&f,&mc,NULL,&err));
+      void *m=mmap(NULL,mc.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+      assert(m!=MAP_FAILED);memcpy(m,mc.bytes,mc.size);
+      assert(!mprotect(m,mc.size,PROT_READ|PROT_EXEC));
+      uint64_t (*fn)(uint64_t)=m;
+      assert(fn(x)==(truth?42u:31u));
+      assert(!munmap(m,mc.size));air_machine_code_dispose(&mc);
+    }
+}
 static void execute_identical(void) {
   unsigned plain_len = 0, thread_len = 0;
   for (uint64_t sel = 0; sel < 4; sel++) {
@@ -453,6 +492,7 @@ int main(void) {
   check_return_comparator();
 #if defined(__linux__) && defined(__x86_64__)
   execute_identical();
+  execute_threaded_copy();
   execute_return_load_cse();
   execute_return_comparator();
 #endif

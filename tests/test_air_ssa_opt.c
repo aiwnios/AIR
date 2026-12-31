@@ -195,6 +195,133 @@ static void test_sccp_branch_fold(void) {
   air_ssa_free(&ssa);
 }
 
+/* Constant-phi and successor terminator folding must preserve one
+ * consistent snapshot of the SSA analysis. Exercise branch and switch,
+ * with either matching or non-matching constant, under both inputs. */
+static void test_sccp_phi_successor(void) {
+  uint8_t pf[] = {0};
+  AirVar vars[] = {{.type = AIR_U64}};
+  for (unsigned mode = 0; mode < 2; mode++)
+    for (unsigned c = 0; c < 2; c++) {
+      AirValue v[] = {
+        {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+        {.op = AIR_IMM, .type = AIR_U64, .imm = c},
+        {.op = AIR_VSET, .type = AIR_U64, .a = 1, .imm = 0},
+        {.op = AIR_IMM, .type = AIR_U64, .imm = c},
+        {.op = AIR_VSET, .type = AIR_U64, .a = 3, .imm = 0},
+        {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+        {.op = AIR_IMM, .type = AIR_U64, .imm = 10},
+        {.op = AIR_IMM, .type = AIR_U64, .imm = 20},
+      };
+      AirBlock b[] = {
+        {.start=0, .end=1, .exit=AIR_JNZ, .result=0, .target=1,
+         .target_false=2, .flags=AIR_BLOCK_EXPLICIT_FALSE},
+        {.start=1, .end=3, .exit=AIR_JMP, .target=3},
+        {.start=3, .end=5, .exit=AIR_JMP, .target=3},
+        {.start=5, .end=5, .exit=AIR_JMP, .target=4},
+        {.start=5, .end=6, .exit=AIR_JNZ, .result=5, .target=6,
+         .target_false=5, .flags=AIR_BLOCK_EXPLICIT_FALSE},
+        {.start=6, .end=7, .exit=AIR_RET, .result=6},
+        {.start=7, .end=8, .exit=AIR_RET, .result=7},
+      };
+      AirSwitch sw = {.start=0, .count=1, .default_block=5};
+      AirSwitchCase sc = {.key=1, .block=6};
+      AirFunction f = {
+        AIR_LITERAL(v,b), .vars=vars, .nvars=1,
+        .argc=1, .param_f64=pf,
+      };
+      if (mode) {
+        b[4].exit=AIR_SWITCH; b[4].target=0;
+        b[4].target_false=0; b[4].flags=0;
+        f.switches=&sw; f.nswitches=1; f.switchcap=1;
+        f.switch_cases=&sc; f.nswitch_cases=1; f.switch_casecap=1;
+      }
+      assert(air_valid(&f));
+      AirSsa ssa;
+      assert(air_ssa_build(&f, &ssa));
+      AirSsaOptStats st={0};
+      assert(air_ssa_sccp_pass(&ssa, &st) > 0);
+      assert(st.sccp_branches >= 1);
+      assert(ssa.blocks[4].exit == AIR_JMP);
+      assert(ssa.blocks[4].target == (c ? 6u : 5u));
+      assert(air_ssa_verify(&ssa));
+      AirFunction out;
+      assert(air_ssa_destroy(&ssa, &out));
+      for (uint64_t arg=0; arg<2; arg++) {
+        /* The scalar interpreter intentionally excludes AIR_SWITCH. */
+        if (!mode) assert(interp_mem(&f, &arg, 1) == (c ? 20u : 10u));
+        assert(interp_mem(&out, &arg, 1) == (c ? 20u : 10u));
+#if defined(__linux__) && defined(__x86_64__)
+        assert(jit_run2(&f, arg, 0) == (c ? 20u : 10u));
+        assert(jit_run2(&out, arg, 0) == (c ? 20u : 10u));
+#endif
+      }
+      air_ssa_destroy_free(&out);
+      air_ssa_free(&ssa);
+    }
+}
+
+/* A switch reached on one side of a dynamic diamond must contribute its
+ * own live input to the exit phi. Exercise an immediate and a later-resolved
+ * bool phi, both case and default, plus a nonconstant selector control. */
+static void test_sccp_bool_switch_edges(void) {
+  uint8_t pf[] = {0, 0};
+  for (unsigned mode=0; mode<3u; mode++)
+    for (unsigned key=0; key<=1u; key++) {
+      AirVar vars[] = {{.type=AIR_U64}, {.type=AIR_BOOL}};
+      AirValue v[] = {
+        {.op=AIR_ARG,.type=AIR_U64,.imm=0},                         /* b0 */
+        {.op=AIR_IMM,.type=AIR_U64,.imm=11},                        /* b1 */
+        {.op=AIR_VSET,.type=AIR_U64,.imm=0,.a=1},
+        {.op=AIR_ARG,.type=AIR_U64,.imm=1},                         /* b2 */
+        {.op=AIR_IMM,.type=AIR_BOOL,.imm=key},                      /* b3 */
+        {.op=AIR_VSET,.type=AIR_BOOL,.imm=1,.a=4},
+        {.op=AIR_IMM,.type=AIR_BOOL,.imm=mode==2u ? !key : key},    /* b4 */
+        {.op=AIR_VSET,.type=AIR_BOOL,.imm=1,.a=6},
+        {.op=AIR_IMM,.type=AIR_U64,.imm=23},                        /* b5 */
+        {.op=AIR_VSET,.type=AIR_U64,.imm=0,.a=8},
+        {.op=mode ? AIR_VGET : AIR_IMM,.type=AIR_BOOL,.imm=mode ? 1u : key},
+        {.op=AIR_VGET,.type=AIR_U64,.imm=0},                        /* b6 */
+        {.op=AIR_IMM,.type=AIR_U64,.imm=42},                        /* b7 */
+      };
+      AirBlock b[] = {
+        {.start=0,.end=1,.exit=AIR_JNZ,.result=0,.target=2},
+        {.start=1,.end=3,.exit=AIR_JMP,.target=6},
+        {.start=3,.end=4,.exit=AIR_JNZ,.result=3,.target=4},
+        {.start=4,.end=6,.exit=AIR_JMP,.target=5},
+        {.start=6,.end=8,.exit=AIR_JMP,.target=5},
+        {.start=8,.end=11,.exit=AIR_SWITCH,.result=10,.target=0},
+        {.start=11,.end=12,.exit=AIR_RET,.result=11},
+        {.start=12,.end=13,.exit=AIR_RET,.result=12},
+      };
+      AirSwitch sw={.count=1,.default_block=key ? 7u : 6u};
+      AirSwitchCase sc={.key=1,.block=key ? 6u : 7u};
+      AirFunction f={AIR_LITERAL(v,b),.argc=2,.param_f64=pf,.param_cap=2,
+                     .vars=vars,.nvars=2,.varcap=2,.switches=&sw,.nswitches=1,
+                     .switchcap=1,.switch_cases=&sc,.nswitch_cases=1,.switch_casecap=1};
+      assert(air_valid(&f));
+      AirSsa ssa;
+      assert(air_ssa_build(&f,&ssa));
+      if(mode) assert(ssa.blocks[5].first_phi);
+      AirSsaOptStats st={0};
+      (void)air_ssa_sccp_pass(&ssa,&st);
+      assert(air_ssa_verify(&ssa));
+      if(mode<2u) assert(ssa.blocks[5].exit==AIR_JMP && ssa.blocks[5].target==6);
+      else assert(ssa.blocks[5].exit==AIR_SWITCH);
+      AirFunction out;
+      assert(air_ssa_destroy(&ssa,&out));
+#if defined(__linux__) && defined(__x86_64__)
+      for(unsigned x=0;x<2u;x++) for(unsigned y=0;y<2u;y++){
+        unsigned expected=!x ? 11u : mode==2u && y ? 42u : 23u;
+        assert(jit_run2(&f,x,y)==expected);
+        assert(jit_run2(&out,x,y)==expected);
+      }
+#endif
+      air_ssa_destroy_free(&out);
+      air_ssa_free(&ssa);
+    }
+}
+
 /* 3. Unified SSA LICM: zero-trip guarded loop computing invariant `a1 * 7`
  *    inside body -> hoisted to lazy split preheader! */
 static void test_ssa_licm_split_preheader(void) {
@@ -1156,13 +1283,40 @@ static void test_frame_loop_cells(void) {
   }
 }
 
+/* A canonical overwrite cannot kill the earlier store if an implicit
+ * read observes it, even when both stores use exactly the same address. */
+static void test_strlen_overwrite(void) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=UINT64_C(0x636261)},
+    {.op=AIR_STORE,.type=AIR_U64,.a=0,.b=1,.aux=8},
+    {.op=AIR_STRLEN,.type=AIR_U64,.a=0},
+    {.op=AIR_IMM,.type=AIR_U64},
+    {.op=AIR_STORE,.type=AIR_U64,.a=0,.b=4,.aux=8},
+  };
+  AirBlock b[]={{.exit=AIR_NEXT},{.end=6,.exit=AIR_RET,.result=3}};
+  uint8_t pf[1]={0};
+  AirFunction f={AIR_LITERAL(v,b),.argc=1,.param_f64=pf,.is_aot=1};
+  AirSsa s={0};
+  assert(air_valid(&f) && air_ssa_build(&f,&s));
+  assert(air_mem_dse_block_overwrites(&s,NULL)==0);
+  air_ssa_free(&s);
+#if defined(__linux__) && defined(__x86_64__)
+  uint64_t cell=0;
+  assert(jit_run2(&f,(uintptr_t)&cell,0)==3 && cell==0);
+#endif
+}
+
 int main(void) {
+  test_strlen_overwrite();
   test_frame_loop_cells();
   test_memory_summary_store_bounds();
   test_sccp_result_fields();
   test_debug_line_ownership();
   test_cross_guard_gvn();
   test_sccp_branch_fold();
+  test_sccp_phi_successor();
+  test_sccp_bool_switch_edges();
   test_ssa_licm_split_preheader();
   test_dominated_load_forwarding();
   test_alias_safety();

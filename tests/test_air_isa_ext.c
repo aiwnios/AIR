@@ -814,6 +814,25 @@ static void test_hw_intrinsics(uint32_t tf) {
     air_machine_code_dispose(&mc);
   }
 
+  /* A register-independent read of dst still has to precede the strcpy
+   * that overwrites it. FULL list scheduling used to return the new byte. */
+  {
+    AirValue v[] = {
+      {.op=AIR_ARG, .type=AIR_U64, .imm=0}, {.op=AIR_ARG, .type=AIR_U64, .imm=1},
+      {.op=AIR_LOAD, .type=AIR_U64, .a=0, .aux=1},
+      {.op=AIR_STRCPY, .type=AIR_U64, .a=0, .b=1},
+    };
+    AirBlock b = {.end=4, .exit=AIR_RET, .result=2};
+    AirFunction f = {.v=v,.block=&b,.argc=2,.nv=4,.nb=1,.is_aot=1,
+                     .native_schedule_full=1,.target_features=tf,.march_explicit=1};
+    AirMachineCode mc; char dst[8]="old";
+    typedef uint64_t (*Fn)(char *,const char *);
+    Fn fn=(Fn)compile_fn(&f,&mc);
+    assert(fn(dst,"new")=='o' && !strcmp(dst,"new"));
+    jit_free((void *)fn,mc.size);
+    air_machine_code_dispose(&mc);
+  }
+
   /* 11. AIR_STRCPY: NUL-terminated copy returning NUL ptr (s390x MVST 0xB255). */
   {
     AirValue v[3] = {

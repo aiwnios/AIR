@@ -195,14 +195,22 @@ static inline int air_ssa_sccp_update_inst(const AirSsaVal *v,
   return 1;
 }
 
-static inline AirBlockId air_ssa_switch_eval(const AirSsa *ssa,
-                                             const AirSwitch *sw,
-                                             uint64_t key) {
+/* Use precisely the same switch key domain and edge ordinal during initial
+ * visitation, phi/user notification and final branch folding. BOOL is a
+ * valid switch selector even though air_int_width(BOOL) is zero. */
+static inline int air_ssa_switch_const_key(const AirConstLat *lat) {
+  return lat->kind == AIR_CLAT_CONST &&
+         (air_int_width(lat->type) == 64u || lat->type == AIR_BOOL);
+}
+
+static inline unsigned air_ssa_switch_ordinal(const AirSsa *ssa,
+                                               const AirSwitch *sw,
+                                               uint64_t key) {
   for (unsigned j = 0; j < sw->count; j++) {
     const AirSwitchCase *c = &ssa->switch_cases[sw->start + j];
-    if ((uint64_t)(key - c->key) <= c->span) return c->block;
+    if ((uint64_t)(key - c->key) <= c->span) return 1u + j;
   }
-  return sw->default_block;
+  return 0u; /* default is first in forward CSR */
 }
 
 /* Rebuild a live phi after CFG edges have been removed or redirected.
@@ -338,19 +346,10 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
       } else if (bb->exit == AIR_SWITCH) {
         AirValueId key = bb->result;
         AirConstLat kl = key ? lat[key] : (AirConstLat){.kind = AIR_CLAT_OVER};
-        if (kl.kind == AIR_CLAT_CONST && air_int_width(kl.type) == 64u) {
+        if (air_ssa_switch_const_key(&kl)) {
           const AirSwitch *sw = &ssa->switches[bb->target];
-          int matched = 0;
-          for (unsigned j = 0; j < sw->count; j++) {
-            const AirSwitchCase *c = &ssa->switch_cases[sw->start + j];
-            if ((uint64_t)(kl.imm - c->key) <= c->span) {
-              SCCP_MARK_EDGE(first + 1u + j);
-              matched = 1;
-              break;
-            }
-          }
-          if (!matched) SCCP_MARK_EDGE(first);
-        } else if (kl.kind == AIR_CLAT_OVER) {
+          SCCP_MARK_EDGE(first + air_ssa_switch_ordinal(ssa, sw, kl.imm));
+        } else if (kl.kind != AIR_CLAT_UNSEEN) {
           for (unsigned e = first; e < end; e++) SCCP_MARK_EDGE(e);
         }
       }
@@ -408,19 +407,10 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
                 SCCP_MARK_EDGE(first + 1u);
               }
             } else if (ubb->exit == AIR_SWITCH) {
-              if (merged->kind == AIR_CLAT_CONST && air_int_width(merged->type) == 64u) {
+              if (air_ssa_switch_const_key(merged)) {
                 const AirSwitch *sw = &ssa->switches[ubb->target];
-                int matched = 0;
-                for (unsigned j = 0; j < sw->count; j++) {
-                  const AirSwitchCase *c = &ssa->switch_cases[sw->start + j];
-                  if ((uint64_t)(merged->imm - c->key) <= c->span) {
-                    SCCP_MARK_EDGE(first + 1u + j);
-                    matched = 1;
-                    break;
-                  }
-                }
-                if (!matched) SCCP_MARK_EDGE(first);
-              } else if (merged->kind == AIR_CLAT_OVER) {
+                SCCP_MARK_EDGE(first + air_ssa_switch_ordinal(ssa, sw, merged->imm));
+              } else if (merged->kind != AIR_CLAT_UNSEEN) {
                 for (unsigned e = first; e < end; e++) SCCP_MARK_EDGE(e);
               }
             }
@@ -435,11 +425,11 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
   int changed = 0, cfg_changed = 0;
   /* Commit constant values and branches only if SCCP reached fixpoint. */
   if (cfg_h == cfg_t && ssa_h == ssa_t) {
+    /* Fold terminators using the immutable analysis snapshot, before any
+     * phi replacement can redirect operands to newly allocated values. */
     for (unsigned b = 0; b < nb; b++) {
       if (!blk_exec[b]) continue;
       AirSsaBlock *bb = &ssa->blocks[b];
-
-      /* 1. Fold constant or identical-target JNZ / SWITCH terminators. */
       if (bb->exit == AIR_JNZ) {
         AirValueId cond = air_ssa_root(ssa, bb->result);
         if (bb->target == bb->target_false) {
@@ -464,10 +454,11 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
         }
       } else if (bb->exit == AIR_SWITCH) {
         AirValueId key = air_ssa_root(ssa, bb->result);
-        if (key && lat[key].kind == AIR_CLAT_CONST &&
-            air_int_width(lat[key].type) == 64u) {
-          AirBlockId taken = air_ssa_switch_eval(ssa, &ssa->switches[bb->target],
-                                                 lat[key].imm);
+        if (key && air_ssa_switch_const_key(&lat[key])) {
+          const AirSwitch *sw = &ssa->switches[bb->target];
+          unsigned ord = air_ssa_switch_ordinal(ssa, sw, lat[key].imm);
+          AirBlockId taken = ord ? ssa->switch_cases[sw->start + ord - 1u].block
+                                 : sw->default_block;
           bb->exit = AIR_JMP;
           bb->target = taken;
           bb->target_false = 0;
@@ -477,7 +468,12 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
         }
       }
 
-      /* 2. Materialize constant phis and prune non-executable phi args. */
+    }
+
+    /* Materialize constant phis only after every terminator was folded. */
+    for (unsigned b = 0; b < nb; b++) {
+      if (!blk_exec[b]) continue;
+      AirSsaBlock *bb = &ssa->blocks[b];
       for (AirValueId p = bb->first_phi; p;) {
         AirValueId nxt = ssa->vals[p].next;
         AirSsaVal *pv = &ssa->vals[p];

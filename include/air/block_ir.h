@@ -1603,20 +1603,37 @@ static unsigned air_follow_empty(const unsigned *empty_next, unsigned target) {
 #include "bootstrap/rewrite_cfg.h"
 #endif
 
+/* A relocation names a linker-resolved value, not its numeric placeholder. */
+static inline int air_cfg_plain_imm(const AirValue *v) {
+  return v->op == AIR_IMM && v->symbol_kind == AIR_SYMBOL_NONE;
+}
+
 static int air_eval_vget_expr(const AirFunction *f, unsigned id,
                               unsigned var_id, uint64_t imm_val,
                               unsigned depth, uint64_t *out) {
   if (depth > 4) return 0;
   const AirValue *v = &f->v[id];
   if (air_is_float_type(v->type)) return 0;
-  if (v->op == AIR_IMM) { *out = v->imm; return 1; }
+  if (air_cfg_plain_imm(v)) { *out = v->imm; return 1; }
   if (v->op == AIR_VGET) {
     if ((unsigned)v->imm != var_id) return 0;
     *out = imm_val;
     return 1;
   }
-  if (v->op == AIR_COPY)
-    return air_eval_vget_expr(f, v->a, var_id, imm_val, depth + 1, out);
+  if (v->op == AIR_COPY) {
+    AirType st = f->v[v->a].type, dt = v->type;
+    unsigned sw = air_int_width(st), dw = air_int_width(dt);
+    if (v->aux || !air_eval_vget_expr(f, v->a, var_id, imm_val, depth + 1, out))
+      return 0;
+    /* This is a numeric-value proof, not just a truth-identity proof: an
+     * enclosing comparison can observe both the truncation and the sign
+     * of a previously truncated value widened back to a word. */
+    if (dw == 32u && (sw == 32u || sw == 64u))
+      return air_eval_un(air_int_signed(dt) ? AIR_SEXT : AIR_ZEXT, 4, *out, out);
+    if (dw == 64u && sw == 32u)
+      return air_eval_un(air_int_signed(st) ? AIR_SEXT : AIR_ZEXT, 4, *out, out);
+    return (dw == 64u && sw == 64u) || dt == st;
+  }
   if (v->op == AIR_ZERO) {
     uint64_t x = 0;
     unsigned w = air_int_width(f->v[v->a].type);
@@ -2986,7 +3003,7 @@ static inline int air_edge_test(const AirFunction *f, const AirBlock *b,
   }
   const AirValue *v = &f->v[id], *c = &f->v[lit];
   unsigned vw = air_int_width(v->type);
-  if (v->op != AIR_VGET || c->op != AIR_IMM ||
+  if (v->op != AIR_VGET || !air_cfg_plain_imm(c) ||
       (vw != 32 && vw != 64) || air_int_width(c->type) != vw)
     return 0;
   int fam = air_local_cc_family(cmp->aux);
@@ -4186,7 +4203,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     if (f->nb > 1 && block_last_vset != UINT32_MAX) {
       const AirValue *sv = &f->v[block_last_vset];
       const AirValue *rv = &f->v[sv->a];
-      if (rv->op == AIR_IMM && !air_is_float_type(rv->type)) {
+      if (air_cfg_plain_imm(rv) && !air_is_float_type(rv->type)) {
         exit_var[k] = (unsigned)sv->imm;
         exit_imm[k] = rv->imm;
       }
@@ -4195,11 +4212,11 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     if (air_exit_has_value(b->exit)) {
       b->result = source[b->result];
       const AirValue *r = &f->v[b->result];
-      if (b->exit == AIR_SWITCH && r->op == AIR_IMM) {
+      if (b->exit == AIR_SWITCH && air_cfg_plain_imm(r)) {
         b->target = air_switch_find(f, &f->switches[b->target], r->imm);
         b->exit = AIR_JMP;
         b->result = 0;
-      } else if (b->exit == AIR_JNZ && r->op == AIR_IMM && !air_is_float_type(r->type)) {
+      } else if (b->exit == AIR_JNZ && air_cfg_plain_imm(r) && !air_is_float_type(r->type)) {
         unsigned dst = r->imm ? b->target : air_jnz_false(b, k);
         b->exit = dst != k + 1 ? AIR_JMP : AIR_NEXT;
         b->target = b->exit == AIR_NEXT ? 0 : dst;

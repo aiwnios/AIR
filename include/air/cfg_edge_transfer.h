@@ -41,7 +41,7 @@ static inline bool air_cfg_slot_graph_supported_mode(const AirFunction *f,bool r
      * still admit no memory, and neither mode admits pointer creation. */
     if ((!air_edge_pure(v->op) && v->op!=AIR_VSET &&
          !(retain_volatile && air_mem_is_volatile(v))) ||
-        !air_cfg_transfer_type(v->type) || v->debug_location)
+        !air_cfg_transfer_type(v->type) || v->symbol_kind || v->debug_location)
       return false;
     if (v->op==AIR_ARG && f->param_f64 && f->param_f64[v->imm]) return false;
     if (v->op==AIR_IMM && v->type==AIR_BOOL && v->imm>1) return false;

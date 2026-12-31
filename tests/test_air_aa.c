@@ -3,6 +3,7 @@
 #include "air/air_aa.h"
 #include "air/block_aa.h"
 #include "air/block_sched.h"
+#include "air/pass_state.h"
 #include <assert.h>
 #include <limits.h>
 #include <stdio.h>
@@ -462,6 +463,102 @@ static void test_sched_uses_facts(void) {
   AirSchedStats st2 = {0};
   assert(air_schedule(&f2, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_FULL, &st2));
   assert(st2.aa_edges_skipped == 0);
+}
+
+/* The signed byte offset attached to a restrict root is proof metadata;
+ * the AIR expression itself is unsigned and need not dereference anything. */
+static void test_restrict_subtract_limits(void) {
+  static const struct { int64_t base, delta; int exact; int64_t value; } edges[] = {
+    {0,INT64_MIN,0,0}, {-1,INT64_MIN,1,INT64_MAX}, {INT64_MIN,INT64_MIN,1,0},
+    {INT64_MIN,1,0,0}, {INT64_MAX,-1,0,0}, {INT64_MAX,INT64_MAX,1,0},
+    {0,INT64_MAX,1,-INT64_MAX}, {INT64_MIN,0,1,INT64_MIN}, {2,3,1,-1}
+  };
+  for (unsigned j=0;j<AIR_ARRAY_COUNT(edges);++j) {
+    AirValue v[]={
+      {.op=AIR_ARG,.type=AIR_U64},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=(uint64_t)edges[j].base},
+      {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=1},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=(uint64_t)edges[j].delta},
+      {.op=AIR_SUB,.type=AIR_U64,.a=2,.b=3},
+    };
+    AirBlock b={.end=5,.exit=AIR_RET,.result=4};uint8_t pf[1]={0},rr[1]={1};
+    AirFunction f={.v=v,.nv=5,.vcap=5,.block=&b,.nb=1,.bcap=1,.argc=1,
+                   .param_f64=pf,.param_restrict=rr};
+    AirAaFacts aa={0};
+    assert(air_valid(&f) && air_aa_facts_build(&f,&aa));
+    assert(air_aa_facts_root(&aa,4)==1 && air_aa_facts_exact(&aa,4)==edges[j].exact);
+    if (edges[j].exact) assert(air_aa_facts_offset(&aa,4)==edges[j].value);
+    air_aa_facts_dispose(&aa);
+  }
+}
+
+/* Both sides of the bitset DSE cutoff must keep a store feeding an
+ * implicit read. With no intervening read, eliminating it remains legal. */
+static void test_private_dse_read_boundary(void) {
+  for (unsigned nb=64;nb<=65;nb++) for (unsigned observes=0;observes<=1;observes++) {
+    AirValue v[]={
+      {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+      {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-8},
+      {.op=AIR_STORE,.type=AIR_U64,.a=1,.b=0,.aux=8},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=0x636261},
+      {.op=AIR_STORE,.type=AIR_U64,.a=1,.b=3,.aux=8},
+      {.op=observes ? AIR_STRLEN : AIR_IMM,.type=AIR_U64,.a=1},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=0},
+      {.op=AIR_STORE,.type=AIR_U64,.a=1,.b=6,.aux=8},
+    };
+    AirBlock b[65]={0};
+    for (unsigned k=0;k<nb-1;k++) b[k].exit=AIR_NEXT;
+    b[nb-1]=(AirBlock){.end=8,.exit=AIR_RET,.result=5};
+    uint8_t pf[1]={0};
+    AirFunction f={.argc=1,.param_f64=pf,.v=v,.nv=8,.vcap=8,.nb=nb,
+                   .bcap=65,.block=b,.frame_size=8,.cir_frame_private=1};
+    AirAaFacts aa={0}; unsigned removed=0;
+    assert(air_valid(&f) && air_aa_facts_build(&f,&aa) && aa.frame_no_escape);
+    assert(air_aa_eliminate_redundant_loads(&f,&aa,&removed));
+    assert(air_valid(&f) && (v[4].op==AIR_STORE)==(int)observes);
+    air_aa_facts_dispose(&aa);
+  }
+  assert(air_op_may_read_memory(AIR_MEMCHR) && air_op_may_read_memory(AIR_CUSE));
+  assert(air_op_may_read_memory(AIR_X64_V256_MOVEMASK) && air_op_may_read_memory(AIR_SVEC_LOAD));
+  assert(air_op_may_read_memory(AIR_BYTE_XLAT) && air_op_may_read_memory(AIR_OP_COUNT));
+  assert(!air_op_may_read_memory(AIR_MUL) && !air_op_may_read_memory(AIR_PREFETCH));
+}
+/* The e-graph folds p + 0, placing a later p argument at the ID which
+ * formerly named restrict q. Using q's old root would let an 8-byte load
+ * of *p issue before an overlapping 4-byte store to *p. */
+static void test_sched_renumbered_alias_facts(void) {
+  for (int cached = 0; cached < 2; ++cached) {
+    AirValue v[] = {
+      {.op=AIR_ARG, .type=AIR_U64, .imm=0},
+      {.op=AIR_IMM, .type=AIR_U64, .imm=0},
+      {.op=AIR_ARG, .type=AIR_U64, .imm=1},
+      {.op=AIR_ADD, .type=AIR_U64, .a=0, .b=1},
+      {.op=AIR_ARG, .type=AIR_U64, .imm=0},
+      {.op=AIR_ARG, .type=AIR_U64, .imm=2},
+      {.op=AIR_ARG, .type=AIR_U64, .imm=3},
+      {.op=AIR_MUL, .type=AIR_U64, .a=5, .b=6},
+      {.op=AIR_STORE, .type=AIR_U64, .a=3, .b=7, .aux=4},
+      {.op=AIR_LOAD, .type=AIR_U64, .a=4, .aux=8},
+    };
+    AirBlock b = {.end=10, .exit=AIR_RET, .result=9};
+    uint8_t pf[4] = {0}, restricts[4] = {1,1,0,0};
+    AirFunction f = {.v=v,.nv=10,.vcap=10,.block=&b,.nb=1,.bcap=1,
+                     .argc=4,.param_f64=pf,.param_restrict=restricts,.is_aot=1,
+                     .x64_opt_flags=AIR_X64_OPT_STRICT_ALIAS};
+    AirPassState ps; air_pass_state_init(&ps, &f);
+    AirSchedTarget t=air_sched_target_default(AIR_TARGET_RV64);
+    if (cached) t.pass_state=&ps;
+    AirSchedStats st={0};
+    assert(air_valid(&f) && air_schedule_with_target(&f,NULL,&t,AIR_SCHED_MODE_EGRAPH,&st));
+    assert(air_valid(&f) && st.egraph_nodes_saved && b.result < b.end);
+    unsigned store=b.end, load=b.end;
+    for (unsigned j=0;j<b.end;j++) {
+      if (v[j].op==AIR_STORE) store=j;
+      if (v[j].op==AIR_LOAD) load=j;
+    }
+    assert(store < load && load == b.result);
+    air_pass_state_dispose(&ps);
+  }
 }
 
 /* Non-escaping constant-offset frame accesses are proven disjoint from
@@ -964,6 +1061,9 @@ int main(void) {
   test_home_overlap_revokes();
   test_load_elimination();
   test_sched_uses_facts();
+  test_sched_renumbered_alias_facts();
+  test_private_dse_read_boundary();
+  test_restrict_subtract_limits();
   test_frame_no_escape();
   puts("air_aa: ok");
   return 0;

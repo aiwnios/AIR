@@ -142,82 +142,13 @@ AirSchedTarget air_sched_target_default(AirTarget target) {
   return t;
 }
 
-typedef enum {
-  MEM_NONE = 0,
-  MEM_LOAD,
-  MEM_STORE,
-  MEM_RMW,
-  MEM_TRAP,
-  MEM_BARRIER
-} MemKind;
-
-static MemKind classify_mem(const AirFunction *f, const AirValue *v) {
-  if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) return MEM_BARRIER;
+static AirOpMemClass classify_mem(const AirFunction *f, const AirValue *v) {
+  if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) return AIR_OP_MEM_BARRIER;
   /* Contracted raw asm that declares no memory effects is transparent to
    * memory motion. Its remaining register opacity is why air_can_schedule
    * still bypasses scheduling for any function with asm. */
-  if (v->op == AIR_RAW_ASM && !air_value_memory_barrier(f, v)) return MEM_NONE;
-  switch (v->op) {
-  case AIR_LOAD:
-  case AIR_V128_LOAD:
-  case AIR_MEMCMP_SMALL:
-  case AIR_MEMCHR:
-  case AIR_STRLEN:
-    return MEM_LOAD;
-  case AIR_STORE:
-  case AIR_V128_STORE:
-  case AIR_MEMSET_SMALL:
-    return MEM_STORE;
-  case AIR_MEMCPY_SMALL:
-  case AIR_V128_BIN_MEM:
-  case AIR_V128_BIN_RR:
-  case AIR_V128_LANE_MEM:
-  case AIR_V256_LANE_MEM:
-  case AIR_X64_V256_CMP:
-#if AIR_EXPERIMENTAL_E2K_PACKED
-  case AIR_V128_ARITH_MEM:
-#endif
-    return MEM_RMW;
-  case AIR_SDIV:
-  case AIR_UDIV:
-  case AIR_SMOD:
-  case AIR_UMOD:
-    return MEM_TRAP;
-  case AIR_V128_FMA_ACCUM_MEM: /* Read/write memory and update FP status. */
-  case AIR_FMA: /* Do not move round/status changes across calls or effects. */
-  case AIR_CALL:
-  case AIR_ATOMIC_RMW:
-  case AIR_ATOMIC_CAS:
-  case AIR_BITOP:
-  case AIR_BOUNDS_CHECK:
-  case AIR_SEG_LOAD:
-  case AIR_X64_SEG_LOAD:
-  case AIR_X64_SEG_STORE:
-  case AIR_X64_ATOMIC_EXCHANGE:
-  case AIR_X64_ATOMIC_LOAD:
-  case AIR_X64_V128_CMP:
-  case AIR_X64_V128_MOVEMASK:
-  case AIR_X64_V128_SHR_BYTES:
-  case AIR_X64_V128_MOVNTDQ:
-  case AIR_RAW_ASM:
-  case AIR_X64_PAUSE:
-  case AIR_SYSV_VA_START:
-  case AIR_C_REG_GUARD:
-  case AIR_I128_BIN:case AIR_I128_SHIFT:case AIR_I128_FROM:case AIR_I128_TO:case AIR_I128_CMP:
-  case AIR_F80_LITERAL:case AIR_F80_BIN:case AIR_F80_FROM:case AIR_F80_TO:case AIR_F80_CMP:
-  case AIR_VA_ARG: case AIR_VA_COPY: case AIR_VA_END:
-  case AIR_STACK_ALLOC:
-  case AIR_STACK_SAVE:
-  case AIR_STACK_RESTORE:
-  case AIR_PIN_GET:
-  case AIR_PIN_SET:
-  case AIR_WASM_TRY:
-  case AIR_WASM_LONGJMP:
-  case AIR_WASM_AOT_YIELD:
-    return MEM_BARRIER;
-  default:
-    return MEM_NONE;
-  }
+  if (v->op == AIR_RAW_ASM && !air_value_memory_barrier(f, v)) return AIR_OP_MEM_NONE;
+  return air_op_mem_class(v->op);
 }
 
 /* ---- Agner-derived x64 machine model ---- */
@@ -666,10 +597,10 @@ static uint8_t value_reg_class(const AirValue *v, int is_live) {
  *   - Direct AIR_FRAME_ADDR loads/stores with valid byte widths (1, 2, 4, 8)
  *     target guaranteed-valid private stack slots; non-overlapping [off, off+w)
  *     ranges cannot alias, and direct frame loads cannot fault so they may
- *     speculate across MEM_TRAP (div/mod) unless store-aliased.
+ *     speculate across AIR_OP_MEM_TRAP (div/mod) unless store-aliased.
  *   - Any non-frame load (arbitrary pointer or AIR_MEMCMP_SMALL) may fault and
  *     conservatively aliases all memory accesses; it MUST stay ordered relative
- *     to MEM_TRAP in both directions so signal/try fault identity is preserved. */
+ *     to AIR_OP_MEM_TRAP in both directions so signal/try fault identity is preserved. */
 typedef struct {
   unsigned node;
   uint32_t tbaa_tag; /* scalar source class separate from legacy frame/root facts */
@@ -3497,8 +3428,8 @@ static int schedule_window_apter64(const AirFunction *f,
       var_last[vid] = i;
     }
 
-    MemKind mk = classify_mem(f, v);
-    if (mk == MEM_LOAD) {
+    AirOpMemClass mk = classify_mem(f, v);
+    if (mk == AIR_OP_MEM_LOAD) {
       MemAccess ma = make_mem_access(f, aa, gid, i);
       /* Arbitrary pointer loads may fault and must stay ordered after prior
        * traps; direct frame-slot loads are guaranteed non-faulting. */
@@ -3509,7 +3440,7 @@ static int schedule_window_apter64(const AirFunction *f,
           APTER_ADD_EDGE(stores[s].node, i,
                          (t->prefer_latency || mem_must_alias(aa, &ma, &stores[s])) ? 1 : 0, 0);
       if (nloads < SCHED_APTER_MAX) loads[nloads++] = ma;
-    } else if (mk == MEM_STORE) {
+    } else if (mk == AIR_OP_MEM_STORE) {
       MemAccess ma = make_mem_access(f, aa, gid, i);
       APTER_ADD_EDGE(last_trap, i, 1, 0);
       for (unsigned s = 0; s < nstores; s++)
@@ -3552,7 +3483,7 @@ static int schedule_window_apter64(const AirFunction *f,
         }
         if (!replaced && nstores < SCHED_APTER_MAX) stores[nstores++] = ma;
       }
-    } else if (mk == MEM_RMW) {
+    } else if (mk == AIR_OP_MEM_RMW) {
       AirAaAccess wrds[3], wwr = {0};
       unsigned wnrd = 0;
       int whw = 0;
@@ -3596,7 +3527,7 @@ static int schedule_window_apter64(const AirFunction *f,
         nloads = 0; nstores = 0;
         stores[nstores++] = ma;
       }
-    } else if (mk == MEM_TRAP) {
+    } else if (mk == AIR_OP_MEM_TRAP) {
       APTER_ADD_EDGE(last_trap, i, 1, 0);
       for (unsigned s = 0; s < nstores; s++) APTER_ADD_EDGE(stores[s].node, i, 1, 0);
       for (unsigned l = 0; l < nloads; l++)
@@ -4128,8 +4059,8 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       var_reader_head[vid] = SCHED_NONE;
       var_last_set[vid] = i;
     }
-    MemKind mk = classify_mem(f, v);
-    if (mk == MEM_LOAD) {
+    AirOpMemClass mk = classify_mem(f, v);
+    if (mk == AIR_OP_MEM_LOAD) {
       MemAccess ma = make_mem_access(f, aa, gid, i);
       if (!ma.is_frame && last_trap != SCHED_NONE)
         ok = dag_add_edge(&d, last_trap, i, 1);
@@ -4139,7 +4070,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
           ok = dag_add_edge(&d, stores[s].node, i,
                             (t->prefer_latency || mem_must_alias(aa, &ma, &stores[s])) ? 1 : 0);
       if (nloads < SCHED_MEM_TRACK_MAX) loads[nloads++] = ma;
-    } else if (mk == MEM_STORE) {
+    } else if (mk == AIR_OP_MEM_STORE) {
       MemAccess ma = make_mem_access(f, aa, gid, i);
       if (last_trap != SCHED_NONE) ok = dag_add_edge(&d, last_trap, i, 1);
       for (unsigned s = 0; s < nstores && ok; s++)
@@ -4174,7 +4105,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
         }
         if (!replaced && nstores < SCHED_MEM_TRACK_MAX) stores[nstores++] = ma;
       }
-    } else if (mk == MEM_RMW) {
+    } else if (mk == AIR_OP_MEM_RMW) {
       AirAaAccess wrds[3], wwr = {0};
       unsigned wnrd = 0;
       int whw = 0;
@@ -4217,7 +4148,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
         for (unsigned l = 0; l < nloads && ok; l++) ok = dag_add_edge(&d, loads[l].node, i, 0);
         nloads = 0; nstores = 0; stores[nstores++] = ma;
       }
-    } else if (mk == MEM_TRAP) {
+    } else if (mk == AIR_OP_MEM_TRAP) {
       if (last_trap != SCHED_NONE) ok = dag_add_edge(&d, last_trap, i, 1);
       for (unsigned s = 0; s < nstores && ok; s++) ok = dag_add_edge(&d, stores[s].node, i, 1);
       for (unsigned l = 0; l < nloads && ok; l++)
@@ -4432,6 +4363,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
   if (stats) memset(stats, 0, sizeof *stats);
   if (!f || !tgt || mode == AIR_SCHED_MODE_OFF) return 1;
   if (!air_sched_target_valid(tgt)) return 0;
+  AirPassState *ps = tgt->pass_state && tgt->pass_state->f == f ? tgt->pass_state : NULL;
   int label_sched=0;
   if (!air_can_schedule(f)) {
     if(!(f->x64_opt_flags&AIR_X64_OPT_LABEL_SCHED)||f->npins||f->has_setjmp||
@@ -4452,6 +4384,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
         air_aa_facts_dispose(&aa_facts);
         if (!ok_rle) return 0;
         if (stats) stats->aa_loads_forwarded = forwarded;
+        if (forwarded) air_pass_invalidate(ps, AIR_MUT_VALUES | AIR_MUT_MEM);
         if (forwarded && alloc && alloc->last)
           for (unsigned k = 0; k < f->nb; k++) air_liveness_block(f, alloc, &f->block[k]);
       }
@@ -4464,7 +4397,6 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
   /* A copy is transparent only for bits present in both its source and
    * result. Retargeting extends the source's lifetime and can kill the
    * copy; refresh the caller's snapshot even if no scheduling window runs. */
-  AirPassState *ps = tgt->pass_state && tgt->pass_state->f == f ? tgt->pass_state : NULL;
   int peeled = 0;
   for (unsigned k = 0; k < f->nb; ++k) {
     const AirBlock *b = &f->block[k];
@@ -4617,7 +4549,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
     compute_block_last_use(f, b, last_use);
 
     int egraph_changed = 0;
-    /* Partition at MEM_BARRIER instructions (calls, atomics, volatile
+    /* Partition at AIR_OP_MEM_BARRIER instructions (calls, atomics, volatile
      * accesses, bounds checks). E-graph and scheduling still optimize the
      * surrounding regions independently. Never move an access or trap across. */
     if (use_egraph) {
@@ -4629,13 +4561,13 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
       const unsigned snapshot_len = len;
       unsigned pos_in_blk = 0;
       while (pos_in_blk < len && ok) {
-        if (classify_mem(f, &f->v[b->start + pos_in_blk]) == MEM_BARRIER) {
+        if (classify_mem(f, &f->v[b->start + pos_in_blk]) == AIR_OP_MEM_BARRIER) {
           pos_in_blk++;
           continue;
         }
         unsigned reg_end = pos_in_blk + 1;
         while (reg_end < len &&
-               classify_mem(f, &f->v[b->start + reg_end]) != MEM_BARRIER)
+               classify_mem(f, &f->v[b->start + reg_end]) != AIR_OP_MEM_BARRIER)
           reg_end++;
         for (unsigned ws = pos_in_blk; ws < reg_end && ok; ) {
           unsigned we = ws + eg_win_max < reg_end ? ws + eg_win_max : reg_end;
@@ -4670,6 +4602,33 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
 
     if (!ok || len < 4) continue;
 
+    /* The snapshot's restrict roots/offsets are indexed by *original* value
+     * ID, unlike its frame/slot facts. A different expression can now occupy
+     * the same ID. Retain the unchanged block's proofs after a pure bulk slide;
+     * after local extraction, use only ID-independent proofs for this block.
+     * This view borrows the arrays; never dispose it or mutate cached facts. */
+    AirAaFacts aa_view;
+    const AirAaFacts *window_aa = aa;
+    if (aa && aa->value_root && (compacted || egraph_changed)) {
+      aa_view = *aa;
+      if (egraph_changed || compacted >= aa_view.nvalues) {
+        aa_view.nvalues = 0;
+      } else {
+        aa_view.nvalues -= compacted;
+        aa_view.value_root += compacted;
+        aa_view.value_exact += compacted;
+        aa_view.value_offset += compacted;
+      }
+      window_aa = &aa_view;
+    }
+    /* A certificate names specific pre-extraction AIR IDs too. Shallow
+     * opcode fingerprints alone cannot establish that their inputs survived
+     * a renumbering. Don't consult it for a moved/rewritten block. */
+    if (compacted || egraph_changed) {
+      effective.hazard_certs = NULL;
+      effective.nhazard_certs = 0;
+    }
+
     /* The identity copies are only needed once some window actually
      * reorders; most blocks keep their order and would pay a full
      * AirValue copy for nothing. */
@@ -4678,13 +4637,13 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
     unsigned order[SCHED_WINDOW_FULL];
     unsigned pos_in_blk = 0;
     while (pos_in_blk < len && ok) {
-      if (classify_mem(f, &f->v[b->start + pos_in_blk]) == MEM_BARRIER) {
+      if (classify_mem(f, &f->v[b->start + pos_in_blk]) == AIR_OP_MEM_BARRIER) {
         pos_in_blk++;
         continue;
       }
       unsigned reg_end = pos_in_blk + 1;
       while (reg_end < len &&
-             classify_mem(f, &f->v[b->start + reg_end]) != MEM_BARRIER)
+             classify_mem(f, &f->v[b->start + reg_end]) != AIR_OP_MEM_BARRIER)
         reg_end++;
       for (unsigned ws = pos_in_blk; ws < reg_end && ok; ws += win_max) {
         unsigned we = ws + win_max < reg_end ? ws + win_max : reg_end;
@@ -4759,11 +4718,11 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
         unsigned cyc = 0;
         unsigned *cyc_ptr = (window_target->hazard_certs && k < window_target->nhazard_certs) ? &cyc : NULL;
         if (wlen <= SCHED_APTER_MAX) {
-          ok = schedule_window_apter64(f, alloc, aa, k, b->start + ws, b->start + we,
+          ok = schedule_window_apter64(f, alloc, window_aa, k, b->start + ws, b->start + we,
                                        window_target, last_use, bidir, boost_exit,
                                        &var_scratch, order, stats, cyc_ptr);
         } else {
-          ok = schedule_window_csr(f, alloc, aa, k, b->start + ws, b->start + we,
+          ok = schedule_window_csr(f, alloc, window_aa, k, b->start + ws, b->start + we,
                                    window_target, last_use, bidir, boost_exit,
                                    &var_scratch, order, stats, cyc_ptr);
         }
@@ -4776,11 +4735,11 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
           base.hazard_certs = NULL;
           base.nhazard_certs = 0;
           if (wlen <= SCHED_APTER_MAX)
-            ok = schedule_window_apter64(f, alloc, aa, k, b->start + ws, b->start + we,
+            ok = schedule_window_apter64(f, alloc, window_aa, k, b->start + ws, b->start + we,
                                          &base, last_use, bidir, boost_exit,
                                          &var_scratch, order_alt, NULL, &cyc_alt);
           else
-            ok = schedule_window_csr(f, alloc, aa, k, b->start + ws, b->start + we,
+            ok = schedule_window_csr(f, alloc, window_aa, k, b->start + ws, b->start + we,
                                      &base, last_use, bidir, boost_exit,
                                      &var_scratch, order_alt, NULL, &cyc_alt);
           if (ok && cyc_alt <= cyc)
@@ -4841,7 +4800,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
     if (any_reordered || any_egraph || compacted)
       air_pass_invalidate(ps, AIR_MUT_VALUES | AIR_MUT_MEM);
     else if (rle_forwarded)
-      air_pass_invalidate(ps, AIR_MUT_VALUES);
+      air_pass_invalidate(ps, AIR_MUT_VALUES | AIR_MUT_MEM);
   }
   if(ok&&label_sched)ok=air_valid(f)&&air_closed_elf_labels_after_valid(f,NULL);
   return ok;

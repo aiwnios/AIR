@@ -9,6 +9,7 @@
 #pragma once
 #include "air_aa.h"
 #include "block_ir.h"
+#include "block_mem_effects.h"
 #include "block_flow.h"
 #include <limits.h>
 #include <stdlib.h>
@@ -536,9 +537,15 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
           exact = aa_value_exact(&fa, base);
           if (exact && other < nv && aa_numeric_imm(&f->v[other])) {
             int64_t imm = (int64_t)f->v[other].imm;
-            if (is_sub && ra) imm = -imm;
-            if ((imm > 0 && off > INT64_MAX - imm) ||
-                (imm < 0 && off < INT64_MIN - imm)) exact = 0;
+            if (is_sub && ra) {
+              /* Checking the subtraction itself handles INT64_MIN without
+               * negating it, including representable differences such as
+               * -1 - INT64_MIN. An unrepresentable signed offset is unknown. */
+              if ((imm < 0 && off > INT64_MAX + imm) ||
+                  (imm > 0 && off < INT64_MIN + imm)) exact = 0;
+              else off -= imm;
+            } else if ((imm > 0 && off > INT64_MAX - imm) ||
+                       (imm < 0 && off < INT64_MIN - imm)) exact = 0;
             else off += imm;
           } else {
             exact = 0;
@@ -1086,6 +1093,12 @@ static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
   return folded;
 }
 
+/* Value-specific refinement of the opcode-level conservative fallback. */
+static inline int aa_dse_unmodeled_read(const AirFunction *f, const AirValue *v) {
+  return air_op_may_read_memory(v->op) &&
+         (v->op != AIR_RAW_ASM || air_value_memory_barrier(f, v));
+}
+
 /* #2 Whole-function private-slot bitset DSE: backward liveness over disjoint
  * non-escaping private frame-slot IDs (<= 64 slots, nb <= 64, zero heap allocs)
  * with conservative call/barrier kills and zero generic alias searches. */
@@ -1206,7 +1219,7 @@ static unsigned air_aa_bitset_private_dse(AirFunction *f,
           }
         }
       } else if (v->op == AIR_CALL ||
-                 air_value_memory_barrier(f, v) || v->op == AIR_X64_PAUSE) {
+                 air_value_memory_barrier(f, v) || aa_dse_unmodeled_read(f, v)) {
         /* Conservative call/barrier kill: mark all not-yet-overwritten slots live. */
         use[k] |= valid_mask & ~def[k];
       } else {
@@ -1287,7 +1300,7 @@ static unsigned air_aa_bitset_private_dse(AirFunction *f,
           }
         }
       } else if (v->op == AIR_CALL ||
-                 air_value_memory_barrier(f, v) || v->op == AIR_X64_PAUSE) {
+                 air_value_memory_barrier(f, v) || aa_dse_unmodeled_read(f, v)) {
         live = valid_mask;
       } else {
         unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
@@ -2079,7 +2092,7 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
               nkilled = kept;
             }
           } else if (v->op == AIR_CALL || air_value_memory_barrier(f, v) ||
-                     v->op == AIR_X64_PAUSE) {
+                     aa_dse_unmodeled_read(f, v)) {
             nkilled = 0;
           }
         }
@@ -2118,21 +2131,12 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
         }
         continue;
       }
-      if (v->op == AIR_MEMCHR || v->op == AIR_STRLEN ||
-          v->op == AIR_BYTE_XLAT || v->op == AIR_BYTE_SCAN_LUT || v->op == AIR_CUSE || v->op == AIR_STRCPY ||
-          v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
-          v->op == AIR_BITOP || v->op == AIR_X64_ATOMIC_LOAD ||
-          v->op == AIR_X64_ATOMIC_EXCHANGE ||
-          v->op == AIR_X64_V128_CMP || v->op == AIR_X64_V128_MOVEMASK ||
-          v->op == AIR_X64_V128_SHR_BYTES || v->op == AIR_X64_V128_MOVNTDQ ||
-          v->op == AIR_X64_V256_MOVEMASK ||
-          v->op == AIR_V128_LOAD || v->op == AIR_V128_BIN_MEM ||
-          v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM ||
-          v->op == AIR_V128_FMA_ACCUM_MEM || v->op == AIR_X64_V256_CMP ||
-          v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMCMP_SMALL) {
-        /* Any wide op that air_aa_wide_op_raw() declined must abort DSE. */
+      /* Fixed-width footprints above are precise. An implicit read such as
+       * strlen or movemask that was not described must conservatively keep
+       * stores. The established no-escape proof already rules out passing
+       * this frame to a call. Transparent raw asm cannot observe it. */
+      if (v->op != AIR_CALL && aa_dse_unmodeled_read(f, v))
         overflow = 1;
-      }
     }
     if (!overflow) {
       for (unsigned i = 0; i < f->nv; i++) {
