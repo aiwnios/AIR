@@ -1,6 +1,7 @@
 # x64 machine model for the AIR scheduler
 
-`src/sched.c` keeps one compact table, `agner_x64`, with a row per AIR opcode
+`src/arch/x86_64/sched_model.inc` defines `agner_x64`, the scheduler table
+with a row per AIR opcode
 (one four-byte row per AirOp). It replaces the hand-written x64 latency classes
 with measured values from Agner Fog's *Instruction tables* (2025-09-20), AMD
 Zen 4 section, the core AIRcc is tuned on. Rows are indexed by `AirOp` and left

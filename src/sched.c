@@ -42,17 +42,9 @@
 #include <string.h>
 
 enum {
-  SCHED_NONE = UINT32_MAX,
-  SCHED_APTER_MAX = 64,
-  SCHED_WINDOW_FULL = 256,
-  SCHED_WINDOW_FAST = 128,
-  SCHED_MEM_TRACK_MAX = 256,
-  RC_NONE = 0,
-  RC_GPR = 1,
-  RC_FPR = 2,
-  UNIT_ALU = 0,
-  UNIT_FP = 1,
-  UNIT_MEM = 2
+  SCHED_NONE = UINT32_MAX, SCHED_APTER_MAX = 64, SCHED_WINDOW_FULL = 256,
+  SCHED_WINDOW_FAST = 128, SCHED_MEM_TRACK_MAX = 256, RC_NONE = 0, RC_GPR = 1,
+  RC_FPR = 2, UNIT_ALU = 0, UNIT_FP = 1, UNIT_MEM = 2
 };
 
 /* Per-architecture pipeline latency/throughput tables, defined above op_latency(). */
@@ -66,78 +58,146 @@ AirSchedTarget air_sched_target_default(AirTarget target) {
   AirSchedTarget t;
   air_sched_target_init(&t);
   switch (target) {
-  case AIR_TARGET_X64_SYSV:
+    case AIR_TARGET_X64_SYSV :
     /* AIR's x86-64 SysV linear-scan allocator keeps callee-saved GPRs for
      * cross-block AirVars and reserves 3 scratch GPRs, leaving 5 volatile GPRs
      * and 12 volatile XMMs for block-local SSA values before spilling begins. */
-    t.gpr_limit = 5; t.fpr_limit = 12;
-    t.issue_width = 4; t.alu_units = 3; t.fp_units = 2; t.mem_units = 2;
-    t.lat_alu = 1; t.lat_mul = 3; t.lat_div = 14; t.lat_load = 4;
-    t.lat_fadd = 3; t.lat_fmul = 4; t.lat_fdiv = 12;
+    t.gpr_limit = 5;
+    t.fpr_limit = 12;
+    t.issue_width = 4;
+    t.alu_units = 3;
+    t.fp_units = 2;
+    t.mem_units = 2;
+    t.lat_alu = 1;
+    t.lat_mul = 3;
+    t.lat_div = 14;
+    t.lat_load = 4;
+    t.lat_fadd = 3;
+    t.lat_fmul = 4;
+    t.lat_fdiv = 12;
     t.prefer_latency = 0;
     break;
-  case AIR_TARGET_X64_WIN64:
+    case AIR_TARGET_X64_WIN64 :
     /* Win64 has only 4 volatile GPRs and 4 volatile XMMs in the local pool. */
-    t.gpr_limit = 4; t.fpr_limit = 4;
-    t.issue_width = 4; t.alu_units = 3; t.fp_units = 2; t.mem_units = 2;
-    t.lat_alu = 1; t.lat_mul = 3; t.lat_div = 14; t.lat_load = 4;
-    t.lat_fadd = 3; t.lat_fmul = 4; t.lat_fdiv = 12;
+    t.gpr_limit = 4;
+    t.fpr_limit = 4;
+    t.issue_width = 4;
+    t.alu_units = 3;
+    t.fp_units = 2;
+    t.mem_units = 2;
+    t.lat_alu = 1;
+    t.lat_mul = 3;
+    t.lat_div = 14;
+    t.lat_load = 4;
+    t.lat_fadd = 3;
+    t.lat_fmul = 4;
+    t.lat_fdiv = 12;
     t.prefer_latency = 0;
     break;
-  case AIR_TARGET_AARCH64:
+    case AIR_TARGET_AARCH64 :
     /* AIR's RISC local allocator uses up to 10 GPRs and 8 FPRs per block. */
-    t.gpr_limit = 10; t.fpr_limit = 8;
-    t.issue_width = 4; t.alu_units = 3; t.fp_units = 2; t.mem_units = 2;
-    t.lat_alu = 1; t.lat_mul = 3; t.lat_div = 12; t.lat_load = 4;
-    t.lat_fadd = 3; t.lat_fmul = 4; t.lat_fdiv = 11;
+    t.gpr_limit = 10;
+    t.fpr_limit = 8;
+    t.issue_width = 4;
+    t.alu_units = 3;
+    t.fp_units = 2;
+    t.mem_units = 2;
+    t.lat_alu = 1;
+    t.lat_mul = 3;
+    t.lat_div = 12;
+    t.lat_load = 4;
+    t.lat_fadd = 3;
+    t.lat_fmul = 4;
+    t.lat_fdiv = 11;
     t.prefer_latency = 0;
     break;
-  case AIR_TARGET_RV64:
+    case AIR_TARGET_RV64 :
     /* RV64 implementations are frequently in-order or narrow dual-issue:
      * weight latency stall hiding higher while respecting the 10 GPR / 8 FPR
      * local allocator pool. */
-    t.gpr_limit = 10; t.fpr_limit = 8;
-    t.issue_width = 2; t.alu_units = 2; t.fp_units = 1; t.mem_units = 1;
-    t.lat_alu = 1; t.lat_mul = 4; t.lat_div = 18; t.lat_load = 4;
-    t.lat_fadd = 4; t.lat_fmul = 5; t.lat_fdiv = 14;
+    t.gpr_limit = 10;
+    t.fpr_limit = 8;
+    t.issue_width = 2;
+    t.alu_units = 2;
+    t.fp_units = 1;
+    t.mem_units = 1;
+    t.lat_alu = 1;
+    t.lat_mul = 4;
+    t.lat_div = 18;
+    t.lat_load = 4;
+    t.lat_fadd = 4;
+    t.lat_fmul = 5;
+    t.lat_fdiv = 14;
     t.prefer_latency = 1;
     break;
-  case AIR_TARGET_E2K:
+    case AIR_TARGET_E2K :
     /* E2K is a 6-wide VLIW architecture with large rotating register files;
      * pre-RA e-graph + scheduling exposes ILP and breaks long dependency chains
      * ahead of the post-RA VLIW bundler (e2k_sched.c). */
-    t.gpr_limit = 32; t.fpr_limit = 32;
-    t.issue_width = 6; t.alu_units = 4; t.fp_units = 2; t.mem_units = 2;
-    t.lat_alu = 1; t.lat_mul = 4; t.lat_div = 16; t.lat_load = 5;
-    t.lat_fadd = 4; t.lat_fmul = 5; t.lat_fdiv = 14;
+    t.gpr_limit = 32;
+    t.fpr_limit = 32;
+    t.issue_width = 6;
+    t.alu_units = 4;
+    t.fp_units = 2;
+    t.mem_units = 2;
+    t.lat_alu = 1;
+    t.lat_mul = 4;
+    t.lat_div = 16;
+    t.lat_load = 5;
+    t.lat_fadd = 4;
+    t.lat_fmul = 5;
+    t.lat_fdiv = 14;
     t.prefer_latency = 1;
     break;
-  case AIR_TARGET_S390X:
+    case AIR_TARGET_S390X :
     /* AIR's s390x local allocator pool has 9 GPRs (r7-r10 + call-local r6,r4,r5,r3,r2)
      * and 6 FPRs (f1,f3 + call-local f2,f4,f6,f0); IBM z15/z16/z17 Telum II is
      * 6-wide superscalar with 4 FXU/ALU pipes, 2 VFU/FP pipes, 2 LSU pipes. */
-    t.gpr_limit = 9; t.fpr_limit = 6;
-    t.issue_width = 6; t.alu_units = 4; t.fp_units = 2; t.mem_units = 2;
-    t.lat_alu = 1; t.lat_mul = 5; t.lat_div = 28; t.lat_load = 4;
-    t.lat_fadd = 6; t.lat_fmul = 6; t.lat_fdiv = 24;
+    t.gpr_limit = 9;
+    t.fpr_limit = 6;
+    t.issue_width = 6;
+    t.alu_units = 4;
+    t.fp_units = 2;
+    t.mem_units = 2;
+    t.lat_alu = 1;
+    t.lat_mul = 5;
+    t.lat_div = 28;
+    t.lat_load = 4;
+    t.lat_fadd = 6;
+    t.lat_fmul = 6;
+    t.lat_fdiv = 24;
     t.prefer_latency = 0;
     break;
-  default:
-    t.gpr_limit = 10; t.fpr_limit = 8;
-    t.issue_width = 2; t.alu_units = 2; t.fp_units = 1; t.mem_units = 1;
-    t.lat_alu = 1; t.lat_mul = 3; t.lat_div = 12; t.lat_load = 4;
-    t.lat_fadd = 3; t.lat_fmul = 4; t.lat_fdiv = 12;
+    default :
+    t.gpr_limit = 10;
+    t.fpr_limit = 8;
+    t.issue_width = 2;
+    t.alu_units = 2;
+    t.fp_units = 1;
+    t.mem_units = 1;
+    t.lat_alu = 1;
+    t.lat_mul = 3;
+    t.lat_div = 12;
+    t.lat_load = 4;
+    t.lat_fadd = 3;
+    t.lat_fmul = 4;
+    t.lat_fdiv = 12;
     t.prefer_latency = 0;
     break;
   }
   switch (target) {
-  case AIR_TARGET_X64_SYSV:
-  case AIR_TARGET_X64_WIN64: t.op_costs = agner_x64; break;
-  case AIR_TARGET_AARCH64:   t.op_costs = sched_costs_aarch64; break;
-  case AIR_TARGET_RV64:      t.op_costs = sched_costs_rv64; break;
-  case AIR_TARGET_S390X:     t.op_costs = sched_costs_s390x; break;
-  case AIR_TARGET_E2K:       t.op_costs = sched_costs_e2k; break;
-  default: break;
+    case AIR_TARGET_X64_SYSV :
+    case AIR_TARGET_X64_WIN64 : t.op_costs = agner_x64;
+    break;
+    case AIR_TARGET_AARCH64 : t.op_costs = sched_costs_aarch64;
+    break;
+    case AIR_TARGET_RV64 : t.op_costs = sched_costs_rv64;
+    break;
+    case AIR_TARGET_S390X : t.op_costs = sched_costs_s390x;
+    break;
+    case AIR_TARGET_E2K : t.op_costs = sched_costs_e2k;
+    break;
+    default : break;
   }
   return t;
 }
@@ -151,369 +211,69 @@ static AirOpMemClass classify_mem(const AirFunction *f, const AirValue *v) {
   return air_op_mem_class(v->op);
 }
 
-/* ---- Agner-derived x64 machine model ---- */
-/* Source: Agner Fog, "Instruction tables" (2025-09-20), AMD Zen 4 section
- * (the host this compiler is tuned on). Each row is the dominating x64
- * instruction(s) the AIR opcode lowers to; lat = dependency latency in
- * cycles, rtq = reciprocal throughput in quarter cycles (4 = one per
- * cycle), uops = macro-ops, unit = execution class. Unlisted opcodes keep
- * the scalar class model above. Intel Skylake rows agree for the scalar
- * ALU/load/FP-add cases; they differ mainly on DIV r64 (26 vs 10-18) and
- * SQRTSD (18 vs 21), which is why the table names one core explicitly. */
-static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
-  /* Moves, immediates, address materialisation (MOV r,r / r,i / LEA). */
-  [AIR_ARG] = {1, 1, 1, UNIT_ALU},
-  [AIR_IMM] = {1, 1, 1, UNIT_ALU},
-  [AIR_COPY] = {1, 1, 1, UNIT_ALU},
-  [AIR_PIN_GET] = {1, 1, 1, UNIT_ALU},
-  [AIR_PIN_SET] = {1, 1, 1, UNIT_ALU},
-  [AIR_FRAME_ADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_PIN_ADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_DATA_ADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_SHORT_ADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_LADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_X64_ABS_ADDR32] = {1, 1, 1, UNIT_ALU},
-  /* Integer ALU (ADD/SUB/AND/OR/XOR/NEG/NOT, MOVSX/MOVZX). */
-  [AIR_ADD] = {1, 1, 1, UNIT_ALU},
-  [AIR_SUB] = {1, 1, 1, UNIT_ALU},
-  [AIR_AND] = {1, 1, 1, UNIT_ALU},
-  [AIR_OR] = {1, 1, 1, UNIT_ALU},
-  [AIR_XOR] = {1, 1, 1, UNIT_ALU},
-  [AIR_NEG] = {1, 1, 1, UNIT_ALU},
-  [AIR_BNOT] = {1, 1, 1, UNIT_ALU},
-  [AIR_SEXT] = {1, 1, 1, UNIT_ALU},
-  [AIR_ZEXT] = {1, 1, 1, UNIT_ALU},
-  /* TEST+SETcc, CMP+SETcc, CMOVcc. */
-  [AIR_ZERO] = {2, 2, 2, UNIT_ALU},
-  [AIR_ICMP] = {2, 2, 2, UNIT_ALU},
-  [AIR_SELECT] = {1, 2, 1, UNIT_ALU},
-  /* SHL/SHR/SAR r,i or r,CL. */
-  [AIR_SHL] = {1, 2, 1, UNIT_ALU},
-  [AIR_SHR] = {1, 2, 1, UNIT_ALU},
-  [AIR_SAR] = {1, 2, 1, UNIT_ALU},
-  /* IMUL r64; MUL r64 for the high half. */
-  [AIR_MUL] = {3, 4, 1, UNIT_ALU},
-  [AIR_UMULHI] = {3, 4, 2, UNIT_ALU},
-  /* DIV/IDIV/MOD r64: latency 10-18, throughput 7-12; 64-bit worst case. */
-  [AIR_SDIV] = {18, 32, 2, UNIT_ALU},
-  [AIR_UDIV] = {18, 32, 2, UNIT_ALU},
-  [AIR_SMOD] = {18, 32, 2, UNIT_ALU},
-  [AIR_UMOD] = {18, 32, 2, UNIT_ALU},
-  /* MOV r,[m] / MOV [m],r; VGET/VSET are the same slot traffic. */
-  [AIR_LOAD] = {4, 2, 1, UNIT_MEM},
-  [AIR_STORE] = {1, 2, 1, UNIT_MEM},
-  [AIR_VGET] = {4, 2, 1, UNIT_MEM},
-  [AIR_VSET] = {1, 2, 1, UNIT_MEM},
-  [AIR_SEG_LOAD] = {4, 2, 1, UNIT_MEM},
-  [AIR_X64_SEG_LOAD] = {4, 2, 1, UNIT_MEM},
-  [AIR_X64_SEG_STORE] = {1, 2, 1, UNIT_MEM},
-  [AIR_X64_ATOMIC_LOAD] = {4, 2, 1, UNIT_MEM},
-  /* LOCK XADD / LOCK CMPXCHG / XCHG m / BT m. */
-  [AIR_ATOMIC_RMW] = {8, 32, 4, UNIT_MEM},
-  [AIR_ATOMIC_CAS] = {10, 36, 6, UNIT_MEM},
-  [AIR_X64_ATOMIC_EXCHANGE] = {8, 32, 2, UNIT_MEM},
-  [AIR_BITOP] = {7, 12, 2, UNIT_MEM},
-  /* CMP+Jcc. */
-  [AIR_BOUNDS_CHECK] = {1, 2, 1, UNIT_ALU},
-  /* CALL near: 2 macro-ops, 2/cycle; long result latency. */
-  [AIR_CALL] = {10, 8, 2, UNIT_ALU},
-  /* BSF plus zero repair; BSR/TZCNT/BMI; CRC32 r,r. */
-  [AIR_X64_ROR_IMM] = {1, 1, 1, UNIT_ALU},
-  [AIR_X64_CTZ] = {2, 2, 2, UNIT_ALU},
-  [AIR_X64_BSR32] = {1, 1, 1, UNIT_ALU},
-  [AIR_X64_BSR64] = {1, 1, 1, UNIT_ALU},
-  [AIR_X64_TZCNT] = {1, 1, 1, UNIT_ALU},
-  [AIR_X64_BMI] = {1, 1, 1, UNIT_ALU},
-  [AIR_X64_CRC32] = {3, 4, 1, UNIT_ALU},
-  [AIR_PREFETCH] = {1, 4, 1, UNIT_MEM}, /* optional non-faulting hint */
-  [AIR_X64_PAUSE] = {8, 255, 8, UNIT_ALU}, /* ~65 cycles, capped at 255/4 */
-  /* Scalar FP: ADDSD/SUBSD/MULSD, DIVSD, SQRTSD, UCOMISD+SETcc, CVT. */
-  [AIR_FADD] = {3, 2, 1, UNIT_FP},
-  [AIR_FSUB] = {3, 2, 1, UNIT_FP},
-  [AIR_FMUL] = {3, 2, 1, UNIT_FP},
-  [AIR_FDIV] = {13, 20, 1, UNIT_FP},
-  [AIR_FSQRT] = {21, 32, 1, UNIT_FP},
-  [AIR_FNEG] = {1, 1, 1, UNIT_FP},
-  [AIR_FABS] = {1, 1, 1, UNIT_FP},
-  [AIR_FCMP] = {5, 4, 2, UNIT_FP},
-  [AIR_I2F] = {6, 4, 2, UNIT_FP},
-  [AIR_U2F] = {6, 4, 2, UNIT_FP},
-  [AIR_F2I] = {6, 4, 2, UNIT_FP},
-  [AIR_F2U] = {6, 4, 2, UNIT_FP},
-  [AIR_FCONVERT] = {3, 2, 1, UNIT_FP},
-  [AIR_BITCAST_I2F] = {3, 4, 1, UNIT_FP},
-  [AIR_BITCAST_F2I] = {3, 4, 1, UNIT_FP},
-  [AIR_FMA] = {4, 2, 1, UNIT_FP},
-  /* Vector memory forms (MOVDQA/MOVUPS/PADD/PCMPEQ/PMOVMSKB/PSRLDQ). */
-  [AIR_V128_LOAD] = {5, 2, 1, UNIT_MEM},
-  [AIR_V128_STORE] = {4, 4, 1, UNIT_MEM},
-  [AIR_V128_BIN_RR] = {1, 1, 1, UNIT_FP},
-  [AIR_V128_LANE_RR] = {3, 1, 1, UNIT_FP},
-  [AIR_V128_SPLAT_RR] = {1, 1, 1, UNIT_FP},
-  [AIR_V256_FMADD_RR] = {4, 1, 1, UNIT_FP},
-  [AIR_VEC_CMP_MASK] = {4, 2, 1, UNIT_FP},
-  [AIR_V128_BIN_MEM] = {5, 2, 1, UNIT_MEM},
-  [AIR_X64_V128_CMP] = {1, 1, 1, UNIT_FP},
-  [AIR_X64_V128_MOVEMASK] = {3, 4, 1, UNIT_FP},
-  [AIR_X64_V128_SHR_BYTES] = {1, 2, 2, UNIT_FP},
-  [AIR_X64_V128_MOVNTDQ] = {4, 4, 1, UNIT_MEM},
-  [AIR_V128_LANE_MEM] = {5, 2, 1, UNIT_MEM},
-  [AIR_V256_LANE_MEM] = {5, 2, 1, UNIT_MEM},
-  [AIR_X64_V256_CMP] = {1, 1, 1, UNIT_MEM},
-  [AIR_X64_V256_MOVEMASK] = {3, 4, 1, UNIT_FP},
-  [AIR_V128_FMA_ACCUM_MEM] = {5, 2, 1, UNIT_MEM},
-  /* Block moves/copies (rep movs/stos or unrolled; size in imm). */
-  [AIR_MEMCPY_SMALL] = {5, 12, 5, UNIT_MEM},   /* MOVS: 5 ops, 3/cycle */
-  [AIR_MEMSET_SMALL] = {3, 12, 3, UNIT_MEM},   /* STOS: 3 ops, 3/cycle */
-  [AIR_MEMCMP_SMALL] = {6, 12, 6, UNIT_MEM},   /* CMPS: 6 ops, 3/cycle */
-  [AIR_MEMCHR] = {10, 12, 4, UNIT_MEM},       /* SCAS + loop */
-  [AIR_STRLEN] = {10, 12, 4, UNIT_MEM},       /* SCAS + loop */
-  [AIR_POPCNT] = {3, 4, 1, UNIT_ALU},         /* POPCNT r64, r64 */
-  [AIR_GF2P8AFFINE] = {4, 4, 1, UNIT_FP},     /* GFNI GF2P8AFFINEQB */
-  [AIR_CLMUL] = {6, 4, 1, UNIT_FP},           /* PCLMULQDQ */
-  [AIR_BYTE_XLAT] = {8, 12, 4, UNIT_MEM},
-  [AIR_BYTE_SCAN_LUT] = {8, 12, 4, UNIT_MEM},
-  [AIR_CUSE] = {10, 12, 4, UNIT_MEM},
-  [AIR_STRCPY] = {8, 12, 4, UNIT_MEM},
-  /* Stack scopes and va_start bookkeeping. */
-  [AIR_STACK_SAVE] = {1, 1, 1, UNIT_ALU},
-  [AIR_STACK_RESTORE] = {1, 1, 1, UNIT_ALU},
-  [AIR_STACK_ALLOC] = {1, 1, 1, UNIT_ALU},
-  [AIR_SYSV_VA_START] = {4, 4, 4, UNIT_ALU},
-};
-
-/* ---- AArch64 machine model (ARM Neoverse N2 / V2 & Apple M-series SOG) ---- */
-static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT] = {
-  [AIR_ARG] = {1, 1, 1, UNIT_ALU}, [AIR_IMM] = {1, 1, 1, UNIT_ALU},
-  [AIR_COPY] = {1, 1, 1, UNIT_ALU}, [AIR_FRAME_ADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_DATA_ADDR] = {1, 1, 1, UNIT_ALU}, [AIR_SHORT_ADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_LADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_ADD] = {1, 1, 1, UNIT_ALU}, [AIR_SUB] = {1, 1, 1, UNIT_ALU},
-  [AIR_AND] = {1, 1, 1, UNIT_ALU}, [AIR_OR] = {1, 1, 1, UNIT_ALU},
-  [AIR_XOR] = {1, 1, 1, UNIT_ALU}, [AIR_NEG] = {1, 1, 1, UNIT_ALU},
-  [AIR_BNOT] = {1, 1, 1, UNIT_ALU}, [AIR_SEXT] = {1, 1, 1, UNIT_ALU},
-  [AIR_ZEXT] = {1, 1, 1, UNIT_ALU}, [AIR_SHL] = {1, 1, 1, UNIT_ALU},
-  [AIR_SHR] = {1, 1, 1, UNIT_ALU}, [AIR_SAR] = {1, 1, 1, UNIT_ALU},
-  [AIR_ZERO] = {2, 2, 2, UNIT_ALU}, [AIR_ICMP] = {2, 2, 2, UNIT_ALU},
-  [AIR_SELECT] = {1, 1, 1, UNIT_ALU},
-  [AIR_MUL] = {3, 4, 1, UNIT_ALU}, [AIR_UMULHI] = {4, 4, 1, UNIT_ALU},
-  [AIR_SDIV] = {12, 24, 1, UNIT_ALU}, [AIR_UDIV] = {12, 24, 1, UNIT_ALU},
-  [AIR_SMOD] = {14, 28, 2, UNIT_ALU}, [AIR_UMOD] = {14, 28, 2, UNIT_ALU},
-  [AIR_LOAD] = {4, 2, 1, UNIT_MEM}, [AIR_STORE] = {1, 2, 1, UNIT_MEM},
-  [AIR_VGET] = {1, 1, 1, UNIT_ALU}, [AIR_VSET] = {1, 1, 1, UNIT_ALU},
-  [AIR_SEG_LOAD] = {3, 2, 1, UNIT_MEM}, [AIR_PREFETCH] = {1, 2, 1, UNIT_MEM},
-  [AIR_ATOMIC_RMW] = {6, 16, 2, UNIT_MEM}, [AIR_ATOMIC_CAS] = {8, 20, 2, UNIT_MEM},
-  [AIR_BITOP] = {5, 8, 2, UNIT_MEM}, [AIR_BOUNDS_CHECK] = {1, 2, 1, UNIT_ALU},
-  [AIR_CALL] = {8, 4, 1, UNIT_ALU},
-  [AIR_FADD] = {2, 2, 1, UNIT_FP}, [AIR_FSUB] = {2, 2, 1, UNIT_FP},
-  [AIR_FMUL] = {3, 2, 1, UNIT_FP}, [AIR_FMA] = {4, 2, 1, UNIT_FP},
-  [AIR_FDIV] = {10, 16, 1, UNIT_FP}, [AIR_FSQRT] = {12, 20, 1, UNIT_FP},
-  [AIR_FNEG] = {2, 2, 1, UNIT_FP}, [AIR_FABS] = {2, 2, 1, UNIT_FP},
-  [AIR_FCMP] = {3, 2, 2, UNIT_FP}, [AIR_I2F] = {3, 2, 1, UNIT_FP},
-  [AIR_U2F] = {3, 2, 1, UNIT_FP}, [AIR_F2I] = {3, 2, 1, UNIT_FP},
-  [AIR_F2U] = {3, 2, 1, UNIT_FP}, [AIR_FCONVERT] = {3, 2, 1, UNIT_FP},
-  [AIR_BITCAST_I2F] = {2, 2, 1, UNIT_FP}, [AIR_BITCAST_F2I] = {2, 2, 1, UNIT_FP},
-  [AIR_V128_LOAD] = {4, 2, 1, UNIT_MEM}, [AIR_V128_STORE] = {2, 2, 1, UNIT_MEM},
-  [AIR_V128_BIN_RR] = {2, 2, 1, UNIT_FP}, [AIR_V128_LANE_RR] = {2, 2, 1, UNIT_FP},
-  [AIR_V128_SPLAT_RR] = {2, 2, 1, UNIT_FP}, [AIR_V256_FMADD_RR] = {4, 2, 1, UNIT_FP},
-  [AIR_VEC_CMP_MASK] = {4, 4, 2, UNIT_FP}, [AIR_V128_BIN_MEM] = {6, 4, 2, UNIT_MEM},
-  [AIR_V128_LANE_MEM] = {6, 4, 2, UNIT_MEM}, [AIR_V128_FMA_ACCUM_MEM] = {8, 4, 3, UNIT_MEM},
-  [AIR_MEMCPY_SMALL] = {5, 8, 4, UNIT_MEM}, [AIR_MEMSET_SMALL] = {3, 8, 3, UNIT_MEM},
-  [AIR_MEMCMP_SMALL] = {6, 8, 4, UNIT_MEM}, [AIR_MEMCHR] = {8, 8, 4, UNIT_MEM},
-  [AIR_STRLEN] = {8, 8, 4, UNIT_MEM}, [AIR_POPCNT] = {4, 4, 4, UNIT_FP},
-  [AIR_GF2P8AFFINE] = {12, 16, 4, UNIT_ALU}, [AIR_CLMUL] = {8, 8, 2, UNIT_ALU},
-  [AIR_BYTE_XLAT] = {8, 8, 4, UNIT_MEM}, [AIR_BYTE_SCAN_LUT] = {8, 8, 4, UNIT_MEM},
-  [AIR_CUSE] = {10, 12, 4, UNIT_MEM}, [AIR_STRCPY] = {8, 8, 4, UNIT_MEM},
-};
-
-/* ---- RV64 machine model (RVA23 / SiFive P670 / XuanTie C910 class) ---- */
-static const AirSchedOpCost sched_costs_rv64[AIR_OP_COUNT] = {
-  [AIR_ARG] = {1, 2, 1, UNIT_ALU}, [AIR_IMM] = {1, 2, 1, UNIT_ALU},
-  [AIR_COPY] = {1, 2, 1, UNIT_ALU}, [AIR_FRAME_ADDR] = {1, 2, 1, UNIT_ALU},
-  [AIR_DATA_ADDR] = {2, 2, 2, UNIT_ALU}, [AIR_SHORT_ADDR] = {2, 2, 2, UNIT_ALU},
-  [AIR_LADDR] = {2, 2, 2, UNIT_ALU},
-  [AIR_ADD] = {1, 2, 1, UNIT_ALU}, [AIR_SUB] = {1, 2, 1, UNIT_ALU},
-  [AIR_AND] = {1, 2, 1, UNIT_ALU}, [AIR_OR] = {1, 2, 1, UNIT_ALU},
-  [AIR_XOR] = {1, 2, 1, UNIT_ALU}, [AIR_NEG] = {1, 2, 1, UNIT_ALU},
-  [AIR_BNOT] = {1, 2, 1, UNIT_ALU}, [AIR_SEXT] = {1, 2, 1, UNIT_ALU},
-  [AIR_ZEXT] = {1, 2, 1, UNIT_ALU}, [AIR_SHL] = {1, 2, 1, UNIT_ALU},
-  [AIR_SHR] = {1, 2, 1, UNIT_ALU}, [AIR_SAR] = {1, 2, 1, UNIT_ALU},
-  [AIR_ZERO] = {1, 2, 1, UNIT_ALU}, [AIR_ICMP] = {1, 2, 1, UNIT_ALU},
-  [AIR_SELECT] = {2, 4, 2, UNIT_ALU},
-  [AIR_MUL] = {3, 4, 1, UNIT_ALU}, [AIR_UMULHI] = {4, 4, 1, UNIT_ALU},
-  [AIR_SDIV] = {18, 36, 1, UNIT_ALU}, [AIR_UDIV] = {18, 36, 1, UNIT_ALU},
-  [AIR_SMOD] = {18, 36, 1, UNIT_ALU}, [AIR_UMOD] = {18, 36, 1, UNIT_ALU},
-  [AIR_LOAD] = {4, 4, 1, UNIT_MEM}, [AIR_STORE] = {1, 4, 1, UNIT_MEM},
-  [AIR_VGET] = {4, 4, 1, UNIT_MEM}, [AIR_VSET] = {1, 4, 1, UNIT_MEM},
-  [AIR_SEG_LOAD] = {4, 4, 1, UNIT_MEM}, [AIR_PREFETCH] = {1, 4, 1, UNIT_MEM},
-  [AIR_ATOMIC_RMW] = {10, 24, 2, UNIT_MEM}, [AIR_ATOMIC_CAS] = {12, 28, 3, UNIT_MEM},
-  [AIR_BITOP] = {6, 8, 2, UNIT_MEM}, [AIR_BOUNDS_CHECK] = {2, 4, 2, UNIT_ALU},
-  [AIR_CALL] = {8, 8, 1, UNIT_ALU},
-  [AIR_FADD] = {4, 4, 1, UNIT_FP}, [AIR_FSUB] = {4, 4, 1, UNIT_FP},
-  [AIR_FMUL] = {5, 4, 1, UNIT_FP}, [AIR_FMA] = {5, 4, 1, UNIT_FP},
-  [AIR_FDIV] = {14, 28, 1, UNIT_FP}, [AIR_FSQRT] = {20, 40, 1, UNIT_FP},
-  [AIR_FNEG] = {2, 4, 1, UNIT_FP}, [AIR_FABS] = {2, 4, 1, UNIT_FP},
-  [AIR_FCMP] = {3, 4, 1, UNIT_FP}, [AIR_I2F] = {4, 4, 1, UNIT_FP},
-  [AIR_U2F] = {4, 4, 1, UNIT_FP}, [AIR_F2I] = {4, 4, 1, UNIT_FP},
-  [AIR_F2U] = {4, 4, 1, UNIT_FP}, [AIR_FCONVERT] = {4, 4, 1, UNIT_FP},
-  [AIR_BITCAST_I2F] = {2, 4, 1, UNIT_FP}, [AIR_BITCAST_F2I] = {2, 4, 1, UNIT_FP},
-  [AIR_V128_LOAD] = {5, 4, 1, UNIT_MEM}, [AIR_V128_STORE] = {2, 4, 1, UNIT_MEM},
-  [AIR_V128_BIN_RR] = {4, 4, 1, UNIT_FP}, [AIR_V128_LANE_RR] = {4, 4, 1, UNIT_FP},
-  [AIR_V128_SPLAT_RR] = {3, 4, 1, UNIT_FP}, [AIR_V128_BIN_MEM] = {6, 4, 2, UNIT_MEM},
-  [AIR_V128_LANE_MEM] = {6, 4, 2, UNIT_MEM}, [AIR_V128_FMA_ACCUM_MEM] = {8, 4, 3, UNIT_MEM},
-  [AIR_MEMCPY_SMALL] = {6, 12, 4, UNIT_MEM}, [AIR_MEMSET_SMALL] = {4, 12, 3, UNIT_MEM},
-  [AIR_MEMCMP_SMALL] = {6, 12, 4, UNIT_MEM}, [AIR_MEMCHR] = {8, 12, 4, UNIT_MEM},
-  [AIR_STRLEN] = {8, 12, 4, UNIT_MEM}, [AIR_POPCNT] = {2, 4, 1, UNIT_ALU},
-  [AIR_GF2P8AFFINE] = {14, 16, 4, UNIT_ALU}, [AIR_CLMUL] = {10, 12, 2, UNIT_ALU},
-  [AIR_BYTE_XLAT] = {8, 12, 4, UNIT_MEM}, [AIR_BYTE_SCAN_LUT] = {8, 12, 4, UNIT_MEM},
-  [AIR_CUSE] = {10, 12, 4, UNIT_MEM}, [AIR_STRCPY] = {8, 12, 4, UNIT_MEM},
-};
-
-/* ---- IBM Z / s390x machine model (z15 / z16 Telum / z17 Telum II) ---- */
-static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT] = {
-  [AIR_ARG] = {1, 1, 1, UNIT_ALU}, [AIR_IMM] = {1, 1, 1, UNIT_ALU},
-  [AIR_COPY] = {1, 1, 1, UNIT_ALU}, [AIR_FRAME_ADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_DATA_ADDR] = {1, 1, 1, UNIT_ALU}, [AIR_SHORT_ADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_LADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_ADD] = {1, 1, 1, UNIT_ALU}, [AIR_SUB] = {1, 1, 1, UNIT_ALU},
-  [AIR_AND] = {1, 1, 1, UNIT_ALU}, [AIR_OR] = {1, 1, 1, UNIT_ALU},
-  [AIR_XOR] = {1, 1, 1, UNIT_ALU}, [AIR_NEG] = {1, 1, 1, UNIT_ALU},
-  [AIR_BNOT] = {2, 2, 2, UNIT_ALU}, [AIR_SEXT] = {1, 1, 1, UNIT_ALU},
-  [AIR_ZEXT] = {1, 1, 1, UNIT_ALU}, [AIR_SHL] = {1, 1, 1, UNIT_ALU},
-  [AIR_SHR] = {1, 1, 1, UNIT_ALU}, [AIR_SAR] = {1, 1, 1, UNIT_ALU},
-  [AIR_ZERO] = {2, 2, 2, UNIT_ALU}, [AIR_ICMP] = {2, 2, 2, UNIT_ALU},
-  [AIR_SELECT] = {1, 2, 1, UNIT_ALU}, /* z196+ LOCGR / z13+ LOCGHI */
-  [AIR_MUL] = {5, 4, 1, UNIT_ALU},    /* MSGR / MSGRK */
-  [AIR_UMULHI] = {7, 8, 2, UNIT_ALU}, /* MLGR (even-odd pair) */
-  [AIR_SDIV] = {28, 48, 2, UNIT_ALU}, [AIR_UDIV] = {28, 48, 2, UNIT_ALU},
-  [AIR_SMOD] = {28, 48, 2, UNIT_ALU}, [AIR_UMOD] = {28, 48, 2, UNIT_ALU},
-  [AIR_LOAD] = {4, 2, 1, UNIT_MEM},   /* LG / L / LMG */
-  [AIR_STORE] = {1, 2, 1, UNIT_MEM},  /* STG / ST / STMG */
-  [AIR_VGET] = {4, 2, 1, UNIT_MEM}, [AIR_VSET] = {1, 2, 1, UNIT_MEM},
-  [AIR_SEG_LOAD] = {2, 2, 2, UNIT_ALU}, /* EAR a2:a3 / a4:a5 zero-memory Fs/Gs */
-  [AIR_PREFETCH] = {1, 2, 1, UNIT_MEM}, /* PFD 0xE336 */
-  [AIR_ATOMIC_RMW] = {10, 24, 2, UNIT_MEM}, /* LAAG / LAN / LAO / LAX */
-  [AIR_ATOMIC_CAS] = {12, 28, 2, UNIT_MEM}, /* CSG */
-  [AIR_BITOP] = {6, 8, 2, UNIT_MEM}, [AIR_BOUNDS_CHECK] = {1, 2, 1, UNIT_ALU},
-  [AIR_CALL] = {8, 4, 2, UNIT_ALU},   /* BRASL / BASR (+ BPP) */
-  [AIR_FADD] = {6, 2, 1, UNIT_FP}, [AIR_FSUB] = {6, 2, 1, UNIT_FP},
-  [AIR_FMUL] = {6, 2, 1, UNIT_FP}, [AIR_FMA] = {6, 2, 1, UNIT_FP}, /* MADBR */
-  [AIR_FDIV] = {24, 36, 1, UNIT_FP}, [AIR_FSQRT] = {30, 44, 1, UNIT_FP},
-  [AIR_FNEG] = {2, 2, 1, UNIT_FP}, [AIR_FABS] = {2, 2, 1, UNIT_FP},
-  [AIR_FCMP] = {4, 2, 2, UNIT_FP}, [AIR_I2F] = {6, 4, 1, UNIT_FP},
-  [AIR_U2F] = {6, 4, 1, UNIT_FP}, [AIR_F2I] = {6, 4, 1, UNIT_FP},
-  [AIR_F2U] = {6, 4, 1, UNIT_FP}, [AIR_FCONVERT] = {6, 2, 1, UNIT_FP},
-  [AIR_BITCAST_I2F] = {4, 2, 1, UNIT_FP}, [AIR_BITCAST_F2I] = {4, 2, 1, UNIT_FP},
-  [AIR_V128_LOAD] = {4, 2, 1, UNIT_MEM}, [AIR_V128_STORE] = {2, 2, 1, UNIT_MEM},
-  [AIR_V128_BIN_RR] = {2, 2, 1, UNIT_FP}, [AIR_V128_LANE_RR] = {4, 2, 1, UNIT_FP},
-  [AIR_V128_SPLAT_RR] = {2, 2, 1, UNIT_FP}, [AIR_V128_BIN_MEM] = {6, 4, 2, UNIT_MEM},
-  [AIR_V128_LANE_MEM] = {6, 4, 2, UNIT_MEM}, [AIR_V128_FMA_ACCUM_MEM] = {8, 4, 3, UNIT_MEM},
-  [AIR_MEMCPY_SMALL] = {4, 4, 2, UNIT_MEM},  /* VLM+VSTM on VX / MVC */
-  [AIR_MEMSET_SMALL] = {4, 4, 1, UNIT_MEM},  /* XC / MVI+MVC */
-  [AIR_MEMCMP_SMALL] = {4, 4, 1, UNIT_MEM},  /* CLC */
-  [AIR_MEMCHR] = {6, 8, 4, UNIT_MEM},        /* VLBB+LCBB+VFEEB / SRST */
-  [AIR_STRLEN] = {6, 8, 4, UNIT_MEM},        /* VLBB+LCBB+VFENEZB / SRST */
-  [AIR_POPCNT] = {2, 2, 1, UNIT_ALU},        /* z15+ POPCNT 0xB9E1 M3=8 */
-  [AIR_GF2P8AFFINE] = {12, 16, 4, UNIT_ALU},
-  [AIR_CLMUL] = {5, 4, 1, UNIT_FP},          /* hardware VGFMG 0xE7B4 */
-  [AIR_BYTE_XLAT] = {4, 4, 2, UNIT_MEM},     /* hardware TR 0xDC (256B/insn) */
-  [AIR_BYTE_SCAN_LUT] = {4, 4, 2, UNIT_MEM}, /* hardware EXRL+TRT 0xDD (256B/insn) */
-  [AIR_CUSE] = {6, 6, 2, UNIT_MEM},          /* hardware CUSE 0xB257 */
-  [AIR_STRCPY] = {4, 4, 2, UNIT_MEM},        /* hardware MVST 0xB255 */
-};
-
-/* ---- MCST Elbrus E2K machine model (E8C2 e2k-v5 / 2S3 e2k-v6 VLIW) ---- */
-static const AirSchedOpCost sched_costs_e2k[AIR_OP_COUNT] = {
-  [AIR_ARG] = {1, 1, 1, UNIT_ALU}, [AIR_IMM] = {1, 1, 1, UNIT_ALU},
-  [AIR_COPY] = {1, 1, 1, UNIT_ALU}, [AIR_FRAME_ADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_DATA_ADDR] = {1, 1, 1, UNIT_ALU}, [AIR_SHORT_ADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_LADDR] = {1, 1, 1, UNIT_ALU},
-  [AIR_ADD] = {1, 1, 1, UNIT_ALU}, [AIR_SUB] = {1, 1, 1, UNIT_ALU},
-  [AIR_AND] = {1, 1, 1, UNIT_ALU}, [AIR_OR] = {1, 1, 1, UNIT_ALU},
-  [AIR_XOR] = {1, 1, 1, UNIT_ALU}, [AIR_NEG] = {1, 1, 1, UNIT_ALU},
-  [AIR_BNOT] = {1, 1, 1, UNIT_ALU}, [AIR_SEXT] = {1, 1, 1, UNIT_ALU},
-  [AIR_ZEXT] = {1, 1, 1, UNIT_ALU}, [AIR_SHL] = {1, 1, 1, UNIT_ALU},
-  [AIR_SHR] = {1, 1, 1, UNIT_ALU}, [AIR_SAR] = {1, 1, 1, UNIT_ALU},
-  [AIR_ZERO] = {1, 1, 1, UNIT_ALU}, [AIR_ICMP] = {1, 1, 1, UNIT_ALU},
-  [AIR_SELECT] = {1, 1, 1, UNIT_ALU}, /* merged / cmoved */
-  [AIR_MUL] = {3, 2, 1, UNIT_ALU}, [AIR_UMULHI] = {4, 2, 1, UNIT_ALU},
-  [AIR_SDIV] = {18, 24, 2, UNIT_ALU}, [AIR_UDIV] = {18, 24, 2, UNIT_ALU},
-  [AIR_SMOD] = {20, 28, 3, UNIT_ALU}, [AIR_UMOD] = {20, 28, 3, UNIT_ALU},
-  [AIR_LOAD] = {3, 2, 1, UNIT_MEM}, [AIR_STORE] = {1, 2, 1, UNIT_MEM},
-  [AIR_VGET] = {3, 2, 1, UNIT_MEM}, [AIR_VSET] = {1, 2, 1, UNIT_MEM},
-  [AIR_SEG_LOAD] = {3, 2, 1, UNIT_MEM}, [AIR_PREFETCH] = {1, 2, 1, UNIT_MEM},
-  [AIR_ATOMIC_RMW] = {8, 16, 2, UNIT_MEM}, [AIR_ATOMIC_CAS] = {10, 20, 2, UNIT_MEM},
-  [AIR_BITOP] = {5, 6, 2, UNIT_MEM}, [AIR_BOUNDS_CHECK] = {1, 1, 1, UNIT_ALU},
-  [AIR_CALL] = {6, 4, 1, UNIT_ALU},
-  [AIR_FADD] = {4, 2, 1, UNIT_FP}, [AIR_FSUB] = {4, 2, 1, UNIT_FP},
-  [AIR_FMUL] = {4, 2, 1, UNIT_FP}, [AIR_FMA] = {4, 2, 1, UNIT_FP},
-  [AIR_FDIV] = {16, 24, 1, UNIT_FP}, [AIR_FSQRT] = {18, 28, 1, UNIT_FP},
-  [AIR_FNEG] = {1, 1, 1, UNIT_FP}, [AIR_FABS] = {1, 1, 1, UNIT_FP},
-  [AIR_FCMP] = {3, 2, 1, UNIT_FP}, [AIR_I2F] = {4, 2, 1, UNIT_FP},
-  [AIR_U2F] = {4, 2, 1, UNIT_FP}, [AIR_F2I] = {4, 2, 1, UNIT_FP},
-  [AIR_F2U] = {4, 2, 1, UNIT_FP}, [AIR_FCONVERT] = {4, 2, 1, UNIT_FP},
-  [AIR_BITCAST_I2F] = {1, 1, 1, UNIT_FP}, [AIR_BITCAST_F2I] = {1, 1, 1, UNIT_FP},
-  [AIR_MEMCPY_SMALL] = {5, 8, 3, UNIT_MEM}, [AIR_MEMSET_SMALL] = {4, 8, 2, UNIT_MEM},
-  [AIR_MEMCMP_SMALL] = {6, 8, 3, UNIT_MEM},
-};
+#include "arch/x86_64/sched_model.inc"
+#include "arch/aarch64/sched_model.inc"
+#include "arch/riscv64/sched_model.inc"
+#include "arch/s390x/sched_model.inc"
+#include "arch/e2k/sched_model.inc"
 
 /* Class-based fallback for opcodes the target's cost table does not cover. */
 static unsigned op_latency_class(const AirValue *v, const AirSchedTarget *t) {
   switch (v->op) {
-  case AIR_IMM:
-  case AIR_NOP:
-  case AIR_ARG:
-  case AIR_FRAME_ADDR:
-  case AIR_X64_ABS_ADDR32:
-  case AIR_DATA_ADDR:
-  case AIR_SHORT_ADDR:
-  case AIR_LADDR:
+    case AIR_IMM :
+    case AIR_NOP :
+    case AIR_ARG :
+    case AIR_FRAME_ADDR :
+    case AIR_X64_ABS_ADDR32 :
+    case AIR_DATA_ADDR :
+    case AIR_SHORT_ADDR :
+    case AIR_LADDR :
     return 1;
-  case AIR_MUL:
-  case AIR_UMULHI:
+    case AIR_MUL :
+    case AIR_UMULHI :
     return t->lat_mul;
-  case AIR_SDIV:
-  case AIR_UDIV:
-  case AIR_SMOD:
-  case AIR_UMOD:
+    case AIR_SDIV :
+    case AIR_UDIV :
+    case AIR_SMOD :
+    case AIR_UMOD :
     return t->lat_div;
-  case AIR_X64_CRC32:case AIR_X64_TZCNT:case AIR_X64_BMI:
-  case AIR_X64_BSR32:case AIR_X64_BSR64:
+    case AIR_X64_CRC32 : case AIR_X64_TZCNT : case AIR_X64_BMI :
+    case AIR_X64_BSR32 : case AIR_X64_BSR64 :
     return t->lat_alu + 2;
-  case AIR_X64_CTZ:
+    case AIR_X64_CTZ :
     /* BSF plus conditional zero repair in the baseline x86-64 lowering. */
     return t->lat_alu + 3;
-  case AIR_LOAD:
-  case AIR_SEG_LOAD:
-  case AIR_X64_SEG_LOAD:
-  case AIR_X64_ATOMIC_LOAD:
-  case AIR_MEMCMP_SMALL:
+    case AIR_LOAD :
+    case AIR_SEG_LOAD :
+    case AIR_X64_SEG_LOAD :
+    case AIR_X64_ATOMIC_LOAD :
+    case AIR_MEMCMP_SMALL :
     return t->lat_load;
-  case AIR_FADD:
-  case AIR_FSUB:
-  case AIR_FCMP:
-  case AIR_FNEG:
-  case AIR_FABS:
-  case AIR_FCONVERT:
-  case AIR_I2F:
-  case AIR_U2F:
-  case AIR_F2I:
-  case AIR_F2U:
-  case AIR_BITCAST_I2F:
-  case AIR_BITCAST_F2I:
+    case AIR_FADD :
+    case AIR_FSUB :
+    case AIR_FCMP :
+    case AIR_FNEG :
+    case AIR_FABS :
+    case AIR_FCONVERT :
+    case AIR_I2F :
+    case AIR_U2F :
+    case AIR_F2I :
+    case AIR_F2U :
+    case AIR_BITCAST_I2F :
+    case AIR_BITCAST_F2I :
     return t->lat_fadd;
-  case AIR_FMUL:
+    case AIR_FMUL :
     return t->lat_fmul;
-  case AIR_FDIV:
-  case AIR_FSQRT:
+    case AIR_FDIV :
+    case AIR_FSQRT :
     return t->lat_fdiv;
-  case AIR_CALL:
-  case AIR_ATOMIC_RMW:
-  case AIR_ATOMIC_CAS:
-  case AIR_X64_ATOMIC_EXCHANGE:
-  case AIR_BITOP:
+    case AIR_CALL :
+    case AIR_ATOMIC_RMW :
+    case AIR_ATOMIC_CAS :
+    case AIR_X64_ATOMIC_EXCHANGE :
+    case AIR_BITOP :
     return t->lat_load + 2;
-  default:
+    default :
     return t->lat_alu;
   }
 }
@@ -528,45 +288,45 @@ static inline unsigned op_latency(const AirValue *v, const AirSchedTarget *t) {
 
 static unsigned op_unit_class(const AirValue *v) {
   switch (v->op) {
-  case AIR_LOAD:
-  case AIR_STORE:
-  case AIR_SEG_LOAD:
-  case AIR_X64_SEG_LOAD:
-  case AIR_X64_SEG_STORE:
-  case AIR_X64_ATOMIC_LOAD:
-  case AIR_MEMCPY_SMALL:
-  case AIR_MEMSET_SMALL:
-  case AIR_MEMCMP_SMALL:
-  case AIR_ATOMIC_RMW:
-  case AIR_ATOMIC_CAS:
-  case AIR_X64_ATOMIC_EXCHANGE:
-  case AIR_BITOP:
-  case AIR_V128_BIN_MEM:
-  case AIR_V128_LANE_MEM:
-  case AIR_V256_LANE_MEM:
-  case AIR_X64_V256_CMP:
+    case AIR_LOAD :
+    case AIR_STORE :
+    case AIR_SEG_LOAD :
+    case AIR_X64_SEG_LOAD :
+    case AIR_X64_SEG_STORE :
+    case AIR_X64_ATOMIC_LOAD :
+    case AIR_MEMCPY_SMALL :
+    case AIR_MEMSET_SMALL :
+    case AIR_MEMCMP_SMALL :
+    case AIR_ATOMIC_RMW :
+    case AIR_ATOMIC_CAS :
+    case AIR_X64_ATOMIC_EXCHANGE :
+    case AIR_BITOP :
+    case AIR_V128_BIN_MEM :
+    case AIR_V128_LANE_MEM :
+    case AIR_V256_LANE_MEM :
+    case AIR_X64_V256_CMP :
 #if AIR_EXPERIMENTAL_E2K_PACKED
-  case AIR_V128_ARITH_MEM:
+  case AIR_V128_ARITH_MEM :
 #endif
     return UNIT_MEM;
-  case AIR_V128_FMA_ACCUM_MEM: return UNIT_MEM;
-  case AIR_FADD:
-  case AIR_FSUB:
-  case AIR_FMUL:
-  case AIR_FDIV:
-  case AIR_FNEG:
-  case AIR_FABS:
-  case AIR_FSQRT:
-  case AIR_FCMP:
-  case AIR_I2F:
-  case AIR_U2F:
-  case AIR_F2I:
-  case AIR_F2U:
-  case AIR_BITCAST_I2F:
-  case AIR_BITCAST_F2I:
-  case AIR_FCONVERT:
+    case AIR_V128_FMA_ACCUM_MEM : return UNIT_MEM;
+    case AIR_FADD :
+    case AIR_FSUB :
+    case AIR_FMUL :
+    case AIR_FDIV :
+    case AIR_FNEG :
+    case AIR_FABS :
+    case AIR_FSQRT :
+    case AIR_FCMP :
+    case AIR_I2F :
+    case AIR_U2F :
+    case AIR_F2I :
+    case AIR_F2U :
+    case AIR_BITCAST_I2F :
+    case AIR_BITCAST_F2I :
+    case AIR_FCONVERT :
     return UNIT_FP;
-  default:
+    default :
     return UNIT_ALU;
   }
 }
@@ -578,17 +338,17 @@ static unsigned op_unit(const AirValue *v, const AirSchedTarget *t) {
 static uint8_t value_reg_class(const AirValue *v, int is_live) {
   if (!is_live) return RC_NONE;
   switch (v->op) {
-  case AIR_NOP:
-  case AIR_IMM:
-  case AIR_STORE:
-  case AIR_VSET:
-  case AIR_MEMCPY_SMALL:
-  case AIR_MEMSET_SMALL:
-  case AIR_BOUNDS_CHECK:
-  case AIR_WASM_LONGJMP:
-  case AIR_WASM_AOT_YIELD:
+    case AIR_NOP :
+    case AIR_IMM :
+    case AIR_STORE :
+    case AIR_VSET :
+    case AIR_MEMCPY_SMALL :
+    case AIR_MEMSET_SMALL :
+    case AIR_BOUNDS_CHECK :
+    case AIR_WASM_LONGJMP :
+    case AIR_WASM_AOT_YIELD :
     return RC_NONE;
-  default:
+    default :
     return air_is_float_type(v->type) ? RC_FPR : RC_GPR;
   }
 }
@@ -612,16 +372,16 @@ typedef struct {
 
 static MemAccess make_mem_access(const AirFunction *f, const AirAaFacts *aa,
                                  unsigned global_idx, unsigned local_idx) {
-  MemAccess m = {.node=local_idx};
-  const AirValue *v=&f->v[global_idx];
-  if(aa&&(v->op==AIR_LOAD||v->op==AIR_STORE)){
-    unsigned width=(unsigned)v->aux&15u;
-    if((v->imm&AIR_AA_C_SCALAR_TAG)&&
-       (width==1||width==2||width==4||width==8))m.tbaa_tag=(uint32_t)v->imm;
+  MemAccess m = {.node = local_idx};
+  const AirValue *v = &f->v[global_idx];
+  if (aa&&(v->op==AIR_LOAD||v->op==AIR_STORE)) {
+    unsigned width = (unsigned)v->aux&15u;
+    if ((v->imm&AIR_AA_C_SCALAR_TAG)&&
+       (width==1||width==2||width==4||width==8))m.tbaa_tag = (uint32_t)v->imm;
   }
   AirFrameRange range;
   int is_frame = air_aa_mem_range(f, global_idx, &range) ||
-                 air_aa_v128_frame_access_ex(aa, f, global_idx, &range);
+  air_aa_v128_frame_access_ex(aa, f, global_idx, &range);
   if (is_frame) {
     m.is_frame = 1;
     m.width = (uint8_t)range.width;
@@ -656,7 +416,7 @@ static int mem_may_alias(const AirAaFacts *aa, const MemAccess *a,
 static int mem_must_alias(const AirAaFacts *aa, const MemAccess *a,
                           const MemAccess *b) {
   if (a->is_frame && b->is_frame)
-    return air_aa_ranges_overlap((AirFrameRange){a->off, a->width, 1},
+  return air_aa_ranges_overlap((AirFrameRange){a->off, a->width, 1},
                                  (AirFrameRange){b->off, b->width, 1});
   if (aa) return air_aa_access_same_location(aa, &a->acc, &b->acc);
   return 0;
@@ -700,28 +460,28 @@ static void compute_block_last_use(const AirFunction *f, const AirBlock *b,
       const AirCall *c = &f->calls[v->aux];
       if (!c->is_short && v->a >= b->start && v->a < b->end &&
           last_use[v->a - b->start] < at)
-        last_use[v->a - b->start] = at;
+      last_use[v->a - b->start] = at;
       if (c->arg_start <= f->ncall_args && c->nargs <= f->ncall_args - c->arg_start) {
         for (unsigned j = 0; j < c->nargs; j++) {
           unsigned op = f->call_args[c->arg_start + j].val;
           if (op >= b->start && op < b->end && last_use[op - b->start] < at)
-            last_use[op - b->start] = at;
+          last_use[op - b->start] = at;
         }
       }
       if (c->has_vargc_val && c->vargc_val >= b->start && c->vargc_val < b->end &&
           last_use[c->vargc_val - b->start] < at)
-        last_use[c->vargc_val - b->start] = at;
+      last_use[c->vargc_val - b->start] = at;
     } else {
       int ar = air_arity(v->op);
       if (ar >= 1 && v->a >= b->start && v->a < b->end &&
           last_use[v->a - b->start] < at)
-        last_use[v->a - b->start] = at;
+      last_use[v->a - b->start] = at;
       if (ar >= 2 && v->b >= b->start && v->b < b->end &&
           last_use[v->b - b->start] < at)
-        last_use[v->b - b->start] = at;
+      last_use[v->b - b->start] = at;
       if (ar == 3 && v->c >= b->start && v->c < b->end &&
           last_use[v->c - b->start] < at)
-        last_use[v->c - b->start] = at;
+      last_use[v->c - b->start] = at;
     }
   }
 }
@@ -737,31 +497,34 @@ static void compute_block_last_use(const AirFunction *f, const AirBlock *b,
  *   - Intra-region GVN without AIR_IMM live-range lengthening
  *   - Strict width preservation (never collapses wider ops onto narrower kids) */
 enum {
-  AE_MAX_NODES = 256,
-  AE_HT_SIZE = 512,
-  AE_NONE = 0xffffu
+  AE_MAX_NODES = 256, AE_HT_SIZE = 512, AE_NONE = 0xffffu
 };
 
 /* Interning and rewrite probes gather children by node ID. Keep those
  * fields in an eight-byte row; source locations and large constants are
  * separate, as source is only read at extraction and immediates are conditional. */
-enum { AE_OP_MASK = 0x7fffu, AE_OPAQUE = 0x8000u, AE_EXT = AIR_MAX_VALUES };
-_Static_assert(AIR_OP_COUNT <= AE_OP_MASK + 1, "AEGraph opcode tag overflow");
-_Static_assert(AIR_TYPE_COUNT <= 16, "AEGraph node type overflow");
-_Static_assert(AIR_CC_UGE < 16, "AEGraph comparison aux overflow");
+enum {
+  AE_OP_MASK = 0x7fffu, AE_OPAQUE = 0x8000u, AE_EXT = AIR_MAX_VALUES
+};
+_Static_assert (AIR_OP_COUNT <= AE_OP_MASK + 1, "AEGraph opcode tag overflow");
+_Static_assert (AIR_TYPE_COUNT <= 16, "AEGraph node type overflow");
+_Static_assert (AIR_CC_UGE < 16, "AEGraph comparison aux overflow");
 
 typedef struct {
   uint16_t a, b, c;
-  uint16_t op_tag;        /* opcode (15 bits) and opaque flag (bit 15) */
-  uint8_t type_aux;       /* low: type; high: pure aux (or 0 if opaque) */
+  uint16_t op_tag; /* opcode (15 bits) and opaque flag (bit 15) */
+  uint8_t type_aux; /* low: type; high: pure aux (or 0 if opaque) */
 } AeNode;
-_Static_assert(sizeof(AeNode) <= 12, "AEGraph node rows must remain dense");
+_Static_assert (sizeof(AeNode) <= 12, "AEGraph node rows must remain dense");
 
 typedef struct {
   uint64_t imm;
   union {
-    struct { int line; unsigned debug_location; } code;
-    unsigned ref;        /* opaque local ID, or AE_EXT | external value ID */
+    struct {
+      int line;
+      unsigned debug_location;
+    } code;
+    unsigned ref; /* opaque local ID, or AE_EXT | external value ID */
   } loc;
 } AePayload;
 
@@ -788,33 +551,47 @@ static inline uint64_t ae_imm(const AeGraph *ae, uint16_t id) {
   return ae_payload(ae, id)->imm;
 }
 
-static inline AirOp ae_op(const AeNode *n) { return (AirOp)(n->op_tag & AE_OP_MASK); }
-static inline AirType ae_type(const AeNode *n) { return (AirType)(n->type_aux & 15u); }
-static inline int ae_aux(const AeNode *n) { return n->type_aux >> 4; }
-static inline int ae_is_opaque(const AeNode *n) { return n->op_tag & AE_OPAQUE; }
-static inline int ae_is_const(const AeNode *n) { return n->op_tag == AIR_IMM; }
+static inline AirOp ae_op(const AeNode *n) {
+  return (AirOp)(n->op_tag & AE_OP_MASK);
+}
+static inline AirType ae_type(const AeNode *n) {
+  return (AirType)(n->type_aux & 15u);
+}
+static inline int ae_aux(const AeNode *n) {
+  return n->type_aux >> 4;
+}
+static inline int ae_is_opaque(const AeNode *n) {
+  return n->op_tag & AE_OPAQUE;
+}
+static inline int ae_is_const(const AeNode *n) {
+  return n->op_tag == AIR_IMM;
+}
 
 static inline void ae_store_pure(AeGraph *ae, uint16_t id, AirOp op, AirType ty,
                                   uint16_t a, uint16_t b, uint16_t c, int aux,
                                   uint64_t imm, int line, unsigned debug_location) {
   /* Pure aux is 0 for arithmetic, 1/2/4 for extends, or an AIR_ICMP code. */
-  ae->nodes[id] = (AeNode){a, b, c, (uint16_t)op, (uint8_t)(ty | (unsigned)aux << 4)};
+  ae->nodes[id] = (AeNode){
+    a, b, c, (uint16_t)op, (uint8_t)(ty | (unsigned)aux << 4)
+  };
   ae->payload[id] = (AePayload){.imm = imm, .loc.code = {line, debug_location}};
 }
 
 static inline void ae_store_opaque(AeGraph *ae, uint16_t id,
                                     const AirValue *v, unsigned ref) {
-  ae->nodes[id] = (AeNode){AE_NONE, AE_NONE, AE_NONE,
-                           (uint16_t)((unsigned)v->op | AE_OPAQUE), (uint8_t)v->type};
+  ae->nodes[id] = (AeNode){
+    AE_NONE, AE_NONE, AE_NONE, (uint16_t)((unsigned)v->op | AE_OPAQUE),
+    (uint8_t)v->type
+  };
   ae->payload[id].loc.ref = ref;
 }
 
 static inline unsigned ae_type_width(AirType t) {
   switch (t) {
-  case AIR_I32: case AIR_U32: return 32u;
-  case AIR_I64: case AIR_U64: return 64u;
-  case AIR_BOOL: return 1u;
-  default: return 0u;
+    case AIR_I32 : case AIR_U32 : return 32u;
+    case AIR_I64 : case AIR_U64 : return 64u;
+    case AIR_BOOL : return 1u;
+    default : return 0u;
   }
 }
 
@@ -833,28 +610,28 @@ static inline uint64_t ae_width_mask(unsigned w) {
 static inline int ae_is_comm(AirOp op, int aux) {
   if (op == AIR_ADD || op == AIR_MUL || op == AIR_AND ||
       op == AIR_OR || op == AIR_XOR)
-    return 1;
+  return 1;
   if (op == AIR_ICMP && (aux == AIR_CC_EQ || aux == AIR_CC_NE))
-    return 1;
+  return 1;
   return 0;
 }
 
 static inline int ae_is_assoc(AirOp op) {
   return op == AIR_ADD || op == AIR_MUL || op == AIR_AND ||
-         op == AIR_OR || op == AIR_XOR;
+  op == AIR_OR || op == AIR_XOR;
 }
 
 static inline AirCc ae_swap_icmp(AirCc cc) {
   switch (cc) {
-  case AIR_CC_SLT: return AIR_CC_SGT;
-  case AIR_CC_SLE: return AIR_CC_SGE;
-  case AIR_CC_SGT: return AIR_CC_SLT;
-  case AIR_CC_SGE: return AIR_CC_SLE;
-  case AIR_CC_ULT: return AIR_CC_UGT;
-  case AIR_CC_ULE: return AIR_CC_UGE;
-  case AIR_CC_UGT: return AIR_CC_ULT;
-  case AIR_CC_UGE: return AIR_CC_ULE;
-  default: return cc;
+    case AIR_CC_SLT : return AIR_CC_SGT;
+    case AIR_CC_SLE : return AIR_CC_SGE;
+    case AIR_CC_SGT : return AIR_CC_SLT;
+    case AIR_CC_SGE : return AIR_CC_SLE;
+    case AIR_CC_ULT : return AIR_CC_UGT;
+    case AIR_CC_ULE : return AIR_CC_UGE;
+    case AIR_CC_UGT : return AIR_CC_ULT;
+    case AIR_CC_UGE : return AIR_CC_ULE;
+    default : return cc;
   }
 }
 
@@ -862,37 +639,37 @@ static int ae_is_pure_rewritable(const AirValue *v) {
   if (air_is_float_type(v->type)) return 0;
   if (ae_narrow_width(v->type)) {
     switch (v->op) {
-    case AIR_IMM: case AIR_COPY:
-    case AIR_ADD: case AIR_SUB: case AIR_MUL:
-    case AIR_AND: case AIR_OR: case AIR_XOR:
+      case AIR_IMM : case AIR_COPY :
+      case AIR_ADD : case AIR_SUB : case AIR_MUL :
+      case AIR_AND : case AIR_OR : case AIR_XOR :
       return v->aux == 0;
-    default: return 0;
+      default : return 0;
     }
   }
   if (!ae_type_width(v->type)) return 0;
   switch (v->op) {
-  case AIR_IMM:
-  case AIR_COPY:
-  case AIR_NEG:
-  case AIR_BNOT:
-  case AIR_ZERO:
-  case AIR_ADD:
-  case AIR_SUB:
-  case AIR_MUL:
-  case AIR_AND:
-  case AIR_OR:
-  case AIR_XOR:
-  case AIR_SHL:
-  case AIR_SHR:
-  case AIR_SAR:
-  case AIR_SELECT:
+    case AIR_IMM :
+    case AIR_COPY :
+    case AIR_NEG :
+    case AIR_BNOT :
+    case AIR_ZERO :
+    case AIR_ADD :
+    case AIR_SUB :
+    case AIR_MUL :
+    case AIR_AND :
+    case AIR_OR :
+    case AIR_XOR :
+    case AIR_SHL :
+    case AIR_SHR :
+    case AIR_SAR :
+    case AIR_SELECT :
     return v->aux == 0;
-  case AIR_SEXT:
-  case AIR_ZEXT:
+    case AIR_SEXT :
+    case AIR_ZEXT :
     return v->aux == 1 || v->aux == 2 || v->aux == 4;
-  case AIR_ICMP:
+    case AIR_ICMP :
     return (unsigned)v->aux <= AIR_CC_UGE;
-  default:
+    default :
     return 0;
   }
 }
@@ -912,7 +689,7 @@ static inline int ae_child_eq(const AeGraph *ae, uint16_t x, uint16_t y) {
   if (x == AE_NONE || y == AE_NONE) return 0;
   const AeNode *nx = ae_node(ae, x), *ny = ae_node(ae, y);
   return ae_is_const(nx) && ae_is_const(ny) &&
-         ae_type(nx) == ae_type(ny) && ae_imm(ae, x) == ae_imm(ae, y);
+  ae_type(nx) == ae_type(ny) && ae_imm(ae, x) == ae_imm(ae, y);
 }
 
 static uint32_t ae_hash(const AeGraph *ae, AirOp op, AirType type,
@@ -920,7 +697,8 @@ static uint32_t ae_hash(const AeGraph *ae, AirOp op, AirType type,
   uint64_t h = (uint64_t)op * 0x9e3779b97f4a7c15ULL;
   h ^= (uint64_t)type * 0xbf58476d1ce4e5b9ULL;
   h ^= ((uint64_t)ae_child_key(ae, a) << 32) | ae_child_key(ae, b);
-  h ^= ((uint64_t)ae_child_key(ae, c) * 0x94d049bb133111ebULL) ^ (uint64_t)(uint32_t)aux;
+  h ^= ((uint64_t)ae_child_key(ae, c) * 0x94d049bb133111ebULL)
+      ^ (uint64_t)(uint32_t)aux;
   h ^= h >> 30;
   h *= 0xbf58476d1ce4e5b9ULL;
   h ^= h >> 27;
@@ -949,10 +727,12 @@ static uint16_t ae_intern(AeGraph *ae, AirOp op, AirType type,
   if (ae_is_comm(op, aux) && a != AE_NONE && b != AE_NONE) {
     int ac = ae_is_const(ae_node(ae, a)), bc = ae_is_const(ae_node(ae, b));
     if ((ac && !bc) || (ac == bc && a > b)) {
-      uint16_t t = a; a = b; b = t;
+      uint16_t t = a;
+      a = b;
+      b = t;
     }
   }
-  uint32_t slot = ae_hash(ae, op, type, a, b, c, aux) & (AE_HT_SIZE - 1u);
+  uint32_t slot = ae_hash(ae, op, type, a, b, c, aux) &(AE_HT_SIZE - 1u);
   for (unsigned probe = 0; probe < AE_HT_SIZE; probe++) {
     uint16_t idx = ae->ht[slot];
     if (idx == AE_NONE) break;
@@ -964,7 +744,7 @@ static uint16_t ae_intern(AeGraph *ae, AirOp op, AirType type,
       if (gvn_hit) *gvn_hit = 1;
       return idx;
     }
-    slot = (slot + 1u) & (AE_HT_SIZE - 1u);
+    slot = (slot + 1u) &(AE_HT_SIZE - 1u);
   }
   if (ae->nnodes >= AE_MAX_NODES) return AE_NONE;
   uint16_t id = ae->nnodes++;
@@ -978,7 +758,7 @@ static int ae_fits_i32_u32(AirType ty, uint64_t val) {
   if (ty == AIR_U32) return (val & ~0xffffffffULL) == 0ULL;
   if (ty == AIR_I32) {
     uint64_t se = (uint64_t)(int64_t)(int32_t)(uint32_t)val;
-    return val == se || (val & ~0xffffffffULL) == 0ULL;
+    return val == se || (val &~0xffffffffULL) == 0ULL;
   }
   return 1;
 }
@@ -987,7 +767,7 @@ static int ae_fold_bin_typed(AirOp op, AirType ty, uint64_t av, uint64_t bv,
                              uint64_t *out) {
   unsigned w = ae_type_width(ty);
   if (w == 64u)
-    return air_eval_bin_width(op, 64u, av, bv, 1, out);
+  return air_eval_bin_width(op, 64u, av, bv, 1, out);
   if (w == 32u) {
     if (!ae_fits_i32_u32(ty, av) || !ae_fits_i32_u32(ty, bv)) return 0;
     uint64_t r = 0;
@@ -1004,12 +784,15 @@ static int ae_fold_bin_typed(AirOp op, AirType ty, uint64_t av, uint64_t bv,
  * keep their existing dispatch. */
 static inline int ae_fold_nested_add(AirType ty, uint64_t first, uint64_t second,
                                      uint64_t *result) {
-  (void)ty; (void)first; (void)second; (void)result;
+  (void)ty;
+  (void)first;
+  (void)second;
+  (void)result;
 #define AIR_INTEGER_ADD_CONST_REASSOC
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_ADD_CONST_REASSOC
   return 0;
@@ -1021,12 +804,15 @@ static inline int ae_fold_nested_add(AirType ty, uint64_t first, uint64_t second
  * op on their sources. */
 static inline int ae_zext_and_pair(unsigned width, unsigned lhs_bytes,
                                    unsigned rhs_bytes, unsigned *bytes) {
-  (void)width; (void)lhs_bytes; (void)rhs_bytes; (void)bytes;
+  (void)width;
+  (void)lhs_bytes;
+  (void)rhs_bytes;
+  (void)bytes;
 #define AIR_INTEGER_ZEXT_AND_PAIR
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_ZEXT_AND_PAIR
   return 0;
@@ -1034,12 +820,15 @@ static inline int ae_zext_and_pair(unsigned width, unsigned lhs_bytes,
 
 static inline int ae_zext_or_pair(unsigned width, unsigned lhs_bytes,
                                   unsigned rhs_bytes, unsigned *bytes) {
-  (void)width; (void)lhs_bytes; (void)rhs_bytes; (void)bytes;
+  (void)width;
+  (void)lhs_bytes;
+  (void)rhs_bytes;
+  (void)bytes;
 #define AIR_INTEGER_ZEXT_OR_PAIR
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_ZEXT_OR_PAIR
   return 0;
@@ -1047,12 +836,15 @@ static inline int ae_zext_or_pair(unsigned width, unsigned lhs_bytes,
 
 static inline int ae_zext_xor_pair(unsigned width, unsigned lhs_bytes,
                                    unsigned rhs_bytes, unsigned *bytes) {
-  (void)width; (void)lhs_bytes; (void)rhs_bytes; (void)bytes;
+  (void)width;
+  (void)lhs_bytes;
+  (void)rhs_bytes;
+  (void)bytes;
 #define AIR_INTEGER_ZEXT_XOR_PAIR
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_ZEXT_XOR_PAIR
   return 0;
@@ -1060,12 +852,15 @@ static inline int ae_zext_xor_pair(unsigned width, unsigned lhs_bytes,
 
 static inline int ae_sext_and_pair(unsigned width, unsigned lhs_bytes,
                                    unsigned rhs_bytes, unsigned *bytes) {
-  (void)width; (void)lhs_bytes; (void)rhs_bytes; (void)bytes;
+  (void)width;
+  (void)lhs_bytes;
+  (void)rhs_bytes;
+  (void)bytes;
 #define AIR_INTEGER_SEXT_AND_PAIR
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_SEXT_AND_PAIR
   return 0;
@@ -1073,12 +868,15 @@ static inline int ae_sext_and_pair(unsigned width, unsigned lhs_bytes,
 
 static inline int ae_sext_or_pair(unsigned width, unsigned lhs_bytes,
                                   unsigned rhs_bytes, unsigned *bytes) {
-  (void)width; (void)lhs_bytes; (void)rhs_bytes; (void)bytes;
+  (void)width;
+  (void)lhs_bytes;
+  (void)rhs_bytes;
+  (void)bytes;
 #define AIR_INTEGER_SEXT_OR_PAIR
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_SEXT_OR_PAIR
   return 0;
@@ -1086,12 +884,15 @@ static inline int ae_sext_or_pair(unsigned width, unsigned lhs_bytes,
 
 static inline int ae_sext_xor_pair(unsigned width, unsigned lhs_bytes,
                                    unsigned rhs_bytes, unsigned *bytes) {
-  (void)width; (void)lhs_bytes; (void)rhs_bytes; (void)bytes;
+  (void)width;
+  (void)lhs_bytes;
+  (void)rhs_bytes;
+  (void)bytes;
 #define AIR_INTEGER_SEXT_XOR_PAIR
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_SEXT_XOR_PAIR
   return 0;
@@ -1099,12 +900,14 @@ static inline int ae_sext_xor_pair(unsigned width, unsigned lhs_bytes,
 
 static inline int ae_truncating_zext_sext(unsigned width, unsigned inner_bytes,
                                           unsigned outer_bytes) {
-  (void)width; (void)inner_bytes; (void)outer_bytes;
+  (void)width;
+  (void)inner_bytes;
+  (void)outer_bytes;
 #define AIR_INTEGER_TRUNCATING_ZEXT_SEXT
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_TRUNCATING_ZEXT_SEXT
   return 0;
@@ -1112,24 +915,27 @@ static inline int ae_truncating_zext_sext(unsigned width, unsigned inner_bytes,
 
 static inline int ae_truncating_sext_zext(unsigned width, unsigned inner_bytes,
                                           unsigned outer_bytes) {
-  (void)width; (void)inner_bytes; (void)outer_bytes;
+  (void)width;
+  (void)inner_bytes;
+  (void)outer_bytes;
 #define AIR_INTEGER_TRUNCATING_SEXT_ZEXT
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_TRUNCATING_SEXT_ZEXT
   return 0;
 }
 
 static inline int ae_boolean_extension(unsigned width, unsigned ext_bytes) {
-  (void)width; (void)ext_bytes;
+  (void)width;
+  (void)ext_bytes;
 #define AIR_INTEGER_BOOLEAN_EXT
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_BOOLEAN_EXT
   return 0;
@@ -1149,73 +955,73 @@ static AirKnownBits ae_known_bits(const AeGraph *ae, uint16_t id, unsigned depth
   if (ae_is_opaque(n)) return air_kb_unknown();
   AirOp op = ae_op(n);
   if (op == AIR_ICMP || op == AIR_FCMP || op == AIR_ZERO || ae_type(n) == AIR_BOOL)
-    return air_kb_bool();
+  return air_kb_bool();
   /* The shared shift transfers below model a 64-bit lane (including a
    * six-bit count). Do not manufacture high-bit facts for a 32-bit shift
    * by looking at bit 63 instead of the true sign bit. */
   if ((op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) &&
       ae_type_width(ae_type(n)) != 64u)
-    return air_kb_unknown();
+  return air_kb_unknown();
   if (!depth) {
     if (op == AIR_ZEXT && (ae_aux(n) == 1 || ae_aux(n) == 2 || ae_aux(n) == 4))
-      return air_kb_zext(air_kb_unknown(), (unsigned)ae_aux(n));
+    return air_kb_zext(air_kb_unknown(), (unsigned)ae_aux(n));
     if (op == AIR_SEXT && (ae_aux(n) == 1 || ae_aux(n) == 2 || ae_aux(n) == 4))
-      return air_kb_sext(air_kb_unknown(), (unsigned)ae_aux(n));
+    return air_kb_sext(air_kb_unknown(), (unsigned)ae_aux(n));
     if (op == AIR_SHR && n->b != AE_NONE && ae_is_const(ae_node(ae, n->b)))
-      return air_kb_shr_imm(air_kb_unknown(), (unsigned)ae_imm(ae, n->b));
+    return air_kb_shr_imm(air_kb_unknown(), (unsigned)ae_imm(ae, n->b));
     if (op == AIR_SAR && n->b != AE_NONE && ae_is_const(ae_node(ae, n->b)))
-      return air_kb_sar_imm(air_kb_unknown(), (unsigned)ae_imm(ae, n->b));
+    return air_kb_sar_imm(air_kb_unknown(), (unsigned)ae_imm(ae, n->b));
     return air_kb_unknown();
   }
   switch (op) {
-  case AIR_COPY:
+    case AIR_COPY :
     /* A truncation or sign-changing widening is not a bitwise identity. */
     if (n->a == AE_NONE || ae_type_width(ae_type(n)) !=
                            ae_type_width(ae_type(ae_node(ae, n->a))))
-      return air_kb_unknown();
+    return air_kb_unknown();
     return ae_known_bits(ae, n->a, depth - 1u);
-  case AIR_ZEXT:
+    case AIR_ZEXT :
     if (n->a != AE_NONE && (ae_aux(n) == 1 || ae_aux(n) == 2 || ae_aux(n) == 4))
-      return air_kb_zext(ae_known_bits(ae, n->a, depth - 1u), (unsigned)ae_aux(n));
+    return air_kb_zext(ae_known_bits(ae, n->a, depth - 1u), (unsigned)ae_aux(n));
     return air_kb_unknown();
-  case AIR_SEXT:
+    case AIR_SEXT :
     if (n->a != AE_NONE && (ae_aux(n) == 1 || ae_aux(n) == 2 || ae_aux(n) == 4))
-      return air_kb_sext(ae_known_bits(ae, n->a, depth - 1u), (unsigned)ae_aux(n));
+    return air_kb_sext(ae_known_bits(ae, n->a, depth - 1u), (unsigned)ae_aux(n));
     return air_kb_unknown();
-  case AIR_BNOT:
+    case AIR_BNOT :
     return n->a != AE_NONE ? air_kb_bnot(ae_known_bits(ae, n->a, depth - 1u))
-                           : air_kb_unknown();
-  case AIR_AND:
+    : air_kb_unknown();
+    case AIR_AND :
     return (n->a != AE_NONE && n->b != AE_NONE)
-               ? air_kb_and(ae_known_bits(ae, n->a, depth - 1u),
+        ? air_kb_and(ae_known_bits(ae, n->a, depth - 1u),
                             ae_known_bits(ae, n->b, depth - 1u))
-               : air_kb_unknown();
-  case AIR_OR:
+    : air_kb_unknown();
+    case AIR_OR :
     return (n->a != AE_NONE && n->b != AE_NONE)
-               ? air_kb_or(ae_known_bits(ae, n->a, depth - 1u),
+        ? air_kb_or(ae_known_bits(ae, n->a, depth - 1u),
                            ae_known_bits(ae, n->b, depth - 1u))
-               : air_kb_unknown();
-  case AIR_XOR:
+    : air_kb_unknown();
+    case AIR_XOR :
     return (n->a != AE_NONE && n->b != AE_NONE)
-               ? air_kb_xor(ae_known_bits(ae, n->a, depth - 1u),
+        ? air_kb_xor(ae_known_bits(ae, n->a, depth - 1u),
                             ae_known_bits(ae, n->b, depth - 1u))
-               : air_kb_unknown();
-  case AIR_SHL:
+    : air_kb_unknown();
+    case AIR_SHL :
     if (n->a != AE_NONE && n->b != AE_NONE && ae_is_const(ae_node(ae, n->b)))
-      return air_kb_shl_imm(ae_known_bits(ae, n->a, depth - 1u),
+    return air_kb_shl_imm(ae_known_bits(ae, n->a, depth - 1u),
                             (unsigned)ae_imm(ae, n->b));
     return air_kb_unknown();
-  case AIR_SHR:
+    case AIR_SHR :
     if (n->a != AE_NONE && n->b != AE_NONE && ae_is_const(ae_node(ae, n->b)))
-      return air_kb_shr_imm(ae_known_bits(ae, n->a, depth - 1u),
+    return air_kb_shr_imm(ae_known_bits(ae, n->a, depth - 1u),
                             (unsigned)ae_imm(ae, n->b));
     return air_kb_unknown();
-  case AIR_SAR:
+    case AIR_SAR :
     if (n->a != AE_NONE && n->b != AE_NONE && ae_is_const(ae_node(ae, n->b)))
-      return air_kb_sar_imm(ae_known_bits(ae, n->a, depth - 1u),
+    return air_kb_sar_imm(ae_known_bits(ae, n->a, depth - 1u),
                             (unsigned)ae_imm(ae, n->b));
     return air_kb_unknown();
-  default:
+    default :
     return air_kb_unknown();
   }
 }
@@ -1267,12 +1073,15 @@ static inline int ae_icmp_extension_sources(AeGraph *ae, uint16_t ca, uint16_t c
   uint16_t lhs_source = AE_NONE, rhs_source = AE_NONE;
   AirCc predicate = AIR_CC_EQ;
   unsigned matched = 0;
-  (void)lhs_source; (void)rhs_source; (void)predicate; (void)matched;
+  (void)lhs_source;
+  (void)rhs_source;
+  (void)predicate;
+  (void)matched;
 #define AIR_INTEGER_ICMP_EXTENSION_PAIR
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_ICMP_EXTENSION_PAIR
   if (!matched) return 0;
@@ -1294,12 +1103,16 @@ static inline int ae_zext_compare_sources(AeGraph *ae, uint16_t ca, uint16_t cb,
   AirCc predicate = AIR_CC_EQ;
   AirType narrow = AIR_I64;
   unsigned matched = 0;
-  (void)lhs_source; (void)rhs_source; (void)predicate; (void)narrow; (void)matched;
+  (void)lhs_source;
+  (void)rhs_source;
+  (void)predicate;
+  (void)narrow;
+  (void)matched;
 #define AIR_INTEGER_ZEXT_COMPARE_SOURCES
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_ZEXT_COMPARE_SOURCES
   if (!matched) return 0;
@@ -1319,12 +1132,16 @@ static inline int ae_sext_compare_sources(AeGraph *ae, uint16_t ca, uint16_t cb,
   AirCc predicate = AIR_CC_EQ;
   AirType narrow = AIR_I64;
   unsigned matched = 0;
-  (void)lhs_source; (void)rhs_source; (void)predicate; (void)narrow; (void)matched;
+  (void)lhs_source;
+  (void)rhs_source;
+  (void)predicate;
+  (void)narrow;
+  (void)matched;
 #define AIR_INTEGER_SEXT_COMPARE_SOURCES
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_SEXT_COMPARE_SOURCES
   if (!matched) return 0;
@@ -1337,12 +1154,13 @@ static inline int ae_sext_compare_sources(AeGraph *ae, uint16_t ca, uint16_t cb,
 
 static inline int ae_masked_compare_type(unsigned width, uint64_t mask, AirCc cc,
                                          AirType *narrow, AirCc *adjusted) {
-  (void)narrow; (void)adjusted;
+  (void)narrow;
+  (void)adjusted;
 #define AIR_INTEGER_MASKED_COMPARE_TYPE
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_MASKED_COMPARE_TYPE
   return 0;
@@ -1355,12 +1173,15 @@ static inline int ae_mixed_extension_sources(AeGraph *ae, uint16_t ca, uint16_t 
   uint16_t lhs_source = AE_NONE, rhs_source = AE_NONE;
   AirType narrow = AIR_I64;
   unsigned matched = 0;
-  (void)lhs_source; (void)rhs_source; (void)narrow; (void)matched;
+  (void)lhs_source;
+  (void)rhs_source;
+  (void)narrow;
+  (void)matched;
 #define AIR_INTEGER_MIXED_EXTENSION_SOURCES
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_MIXED_EXTENSION_SOURCES
   if (!matched) return 0;
@@ -1372,12 +1193,13 @@ static inline int ae_mixed_extension_sources(AeGraph *ae, uint16_t ca, uint16_t 
 
 static inline int ae_shr_compare_type(unsigned width, uint64_t shift, AirCc cc,
                                       AirType *narrow, AirCc *adjusted) {
-  (void)narrow; (void)adjusted;
+  (void)narrow;
+  (void)adjusted;
 #define AIR_INTEGER_SHR_COMPARE_TYPE
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_SHR_COMPARE_TYPE
   return 0;
@@ -1392,12 +1214,16 @@ static inline int ae_sext_zext_chain_sources(AeGraph *ae, uint16_t ca, uint16_t 
   AirCc predicate = AIR_CC_EQ;
   AirType narrow = AIR_I64;
   unsigned matched = 0;
-  (void)lhs_source; (void)rhs_source; (void)predicate; (void)narrow; (void)matched;
+  (void)lhs_source;
+  (void)rhs_source;
+  (void)predicate;
+  (void)narrow;
+  (void)matched;
 #define AIR_INTEGER_SEXT_ZEXT_CHAIN_SOURCES
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_SEXT_ZEXT_CHAIN_SOURCES
   if (!matched) return 0;
@@ -1411,12 +1237,15 @@ static inline int ae_sext_zext_chain_sources(AeGraph *ae, uint16_t ca, uint16_t 
 static inline int ae_mask_compare_or(AirType word, AirCc cc, uint64_t mask,
                                      uint64_t literal, uint64_t *or_mask,
                                      uint64_t *or_literal, AirType *narrow) {
-  (void)word; (void)or_mask; (void)or_literal; (void)narrow;
+  (void)word;
+  (void)or_mask;
+  (void)or_literal;
+  (void)narrow;
 #define AIR_INTEGER_MASK_COMPARE_OR
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_MASK_COMPARE_OR
   return 0;
@@ -1425,12 +1254,15 @@ static inline int ae_mask_compare_or(AirType word, AirCc cc, uint64_t mask,
 static inline int ae_mask_compare_and(AirType word, AirCc cc, uint64_t mask,
                                       uint64_t literal, uint64_t *and_mask,
                                       uint64_t *and_literal, AirType *narrow) {
-  (void)word; (void)and_mask; (void)and_literal; (void)narrow;
+  (void)word;
+  (void)and_mask;
+  (void)and_literal;
+  (void)narrow;
 #define AIR_INTEGER_MASK_COMPARE_AND
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_MASK_COMPARE_AND
   return 0;
@@ -1439,12 +1271,15 @@ static inline int ae_mask_compare_and(AirType word, AirCc cc, uint64_t mask,
 static inline int ae_shl_and_commutes(AirType word, unsigned shift, uint64_t mask,
                                        uint64_t literal, uint64_t *folded_mask,
                                        uint64_t *folded_literal, AirType *narrow) {
-  (void)word; (void)folded_mask; (void)folded_literal; (void)narrow;
+  (void)word;
+  (void)folded_mask;
+  (void)folded_literal;
+  (void)narrow;
 #define AIR_INTEGER_SHL_AND_MASK_COMPARE
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_SHL_AND_MASK_COMPARE
   return 0;
@@ -1452,12 +1287,14 @@ static inline int ae_shl_and_commutes(AirType word, unsigned shift, uint64_t mas
 
 static inline int ae_shr_mask_narrow(AirType word, unsigned shift, uint64_t mask,
                                      AirType *narrow, uint64_t *folded_mask) {
-  (void)word; (void)narrow; (void)folded_mask;
+  (void)word;
+  (void)narrow;
+  (void)folded_mask;
 #define AIR_INTEGER_SHR_MASK_NARROW
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_SHR_MASK_NARROW
   return 0;
@@ -1465,12 +1302,13 @@ static inline int ae_shr_mask_narrow(AirType word, unsigned shift, uint64_t mask
 
 static inline int ae_shr_shl_roundtrip(unsigned width, unsigned shift,
                                       AirType *narrow, uint64_t *mask) {
-  (void)narrow; (void)mask;
+  (void)narrow;
+  (void)mask;
 #define AIR_INTEGER_SHR_SHL_ROUNDTRIP
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_SHR_SHL_ROUNDTRIP
   return 0;
@@ -1478,12 +1316,13 @@ static inline int ae_shr_shl_roundtrip(unsigned width, unsigned shift,
 
 static inline int ae_shl_shr_roundtrip(unsigned width, unsigned shift,
                                       AirType *narrow, uint64_t *mask) {
-  (void)narrow; (void)mask;
+  (void)narrow;
+  (void)mask;
 #define AIR_INTEGER_SHL_SHR_ROUNDTRIP
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_SHL_SHR_ROUNDTRIP
   return 0;
@@ -1492,12 +1331,13 @@ static inline int ae_shl_shr_roundtrip(unsigned width, unsigned shift,
 static inline int ae_mask_shift_chain(unsigned width, unsigned shift,
                                      uint64_t mask, AirType *narrow,
                                      uint64_t *folded) {
-  (void)narrow; (void)folded;
+  (void)narrow;
+  (void)folded;
 #define AIR_INTEGER_MASK_SHIFT_CHAIN
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_MASK_SHIFT_CHAIN
   return 0;
@@ -1508,9 +1348,9 @@ static inline int ae_add_compare_commutes(unsigned width, AirCc cc, uint64_t amo
   (void)adjusted;
 #define AIR_INTEGER_ADD_COMPARE_COMMUTE
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_ADD_COMPARE_COMMUTE
   return 0;
@@ -1521,9 +1361,9 @@ static inline int ae_sub_compare_commutes(unsigned width, AirCc cc, uint64_t amo
   (void)adjusted;
 #define AIR_INTEGER_SUB_COMPARE_COMMUTE
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_SUB_COMPARE_COMMUTE
   return 0;
@@ -1541,7 +1381,7 @@ static int ae_fold_icmp_typed(AirCc cc, AirType src_ty, uint64_t av, uint64_t bv
 
 static inline int ae_is_boolean_node(const AeNode *n) {
   return ae_op(n) == AIR_ICMP || ae_op(n) == AIR_FCMP || ae_op(n) == AIR_ZERO ||
-         ae_type(n) == AIR_BOOL;
+  ae_type(n) == AIR_BOOL;
 }
 
 static inline int ae_same_carrier(AirType src, AirType dst) {
@@ -1569,7 +1409,9 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
         ae_type(ae_node(ae, ca)) == ty && ae_type(ae_node(ae, cb)) == ty) {
       if (ae_is_comm(op, aux) && ae_is_const(ae_node(ae, ca)) &&
           !ae_is_const(ae_node(ae, cb))) {
-        uint16_t tmp = ca; ca = cb; cb = tmp;
+        uint16_t tmp = ca;
+        ca = cb;
+        cb = tmp;
       }
       if (ae_child_eq(ae, ca, cb)) {
         AirIntegerEqualRewrite rule = air_integer_equal_rewrite(op, narrow, narrow);
@@ -1610,14 +1452,14 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     int hit = 0;
     uint16_t id = ae_intern(ae, op, ty, ca, cb, cc, aux, imm, line,
                             debug_location, &hit);
-    if (hit) (*rewrites)++;
+    if (hit)(*rewrites)++;
     return id;
   }
   unsigned w = ae_type_width(ty);
   uint64_t mask = ae_width_mask(w);
 
   if (op == AIR_IMM)
-    return ae_intern(ae, AIR_IMM, ty, AE_NONE, AE_NONE, AE_NONE, 0, imm, line,
+  return ae_intern(ae, AIR_IMM, ty, AE_NONE, AE_NONE, AE_NONE, 0, imm, line,
                      debug_location, NULL);
 
   if (op == AIR_COPY) {
@@ -1628,7 +1470,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     int hit = 0;
     uint16_t id = ae_intern(ae, op, ty, ca, AE_NONE, AE_NONE, 0, 0, line,
                             debug_location, &hit);
-    if (hit) (*rewrites)++;
+    if (hit)(*rewrites)++;
     return id;
   }
 
@@ -1702,7 +1544,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
            (op == AIR_SEXT && ae_op(na) == AIR_ZEXT)) && na->a != AE_NONE) {
         unsigned inner = (unsigned)ae_aux(na), outer = (unsigned)aux;
         int truncating = op == AIR_ZEXT ? ae_truncating_zext_sext(w, inner, outer)
-                                        : ae_truncating_sext_zext(w, inner, outer);
+        : ae_truncating_sext_zext(w, inner, outer);
         if (truncating) {
           (*rewrites)++;
           return ae_simplify_and_intern(ae, op, ty, na->a, AE_NONE, AE_NONE,
@@ -1721,7 +1563,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     int hit = 0;
     uint16_t id = ae_intern(ae, op, ty, ca, AE_NONE, AE_NONE, aux, 0, line,
                             debug_location, &hit);
-    if (hit) (*rewrites)++;
+    if (hit)(*rewrites)++;
     return id;
   }
 
@@ -1755,7 +1597,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     int hit = 0;
     uint16_t id = ae_intern(ae, op, ty, ca, cb, cc, aux, 0, line,
                             debug_location, &hit);
-    if (hit) (*rewrites)++;
+    if (hit)(*rewrites)++;
     return id;
   }
 
@@ -1783,16 +1625,16 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
   /* Same-operand identities */
   if (ae_child_eq(ae, ca, cb)) {
     switch (air_integer_equal_rewrite(op, aw, w)) {
-    case AIR_EQUAL_LHS:
+      case AIR_EQUAL_LHS :
       if (ae_same_carrier(ae_type(na), ty)) {
         (*rewrites)++;
         return ca;
       }
       break;
-    case AIR_EQUAL_ZERO:
+      case AIR_EQUAL_ZERO :
       (*rewrites)++;
       return ae_make_const(ae, ty, 0, line);
-    case AIR_EQUAL_NO_RULE: break;
+      case AIR_EQUAL_NO_RULE : break;
     }
     if (op == AIR_ICMP) {
       AirCc acc = (AirCc)aux;
@@ -1817,17 +1659,17 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     unsigned bytes = 0;
     int admitted;
     if (ae_op(na) == AIR_ZEXT)
-      admitted = op == AIR_AND
-                     ? ae_zext_and_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes)
-                 : op == AIR_OR
-                     ? ae_zext_or_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes)
-                     : ae_zext_xor_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes);
+    admitted = op == AIR_AND
+        ? ae_zext_and_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes)
+    : op == AIR_OR
+        ? ae_zext_or_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes)
+    : ae_zext_xor_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes);
     else
-      admitted = op == AIR_AND
-                     ? ae_sext_and_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes)
-                 : op == AIR_OR
-                     ? ae_sext_or_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes)
-                     : ae_sext_xor_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes);
+    admitted = op == AIR_AND
+        ? ae_sext_and_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes)
+    : op == AIR_OR
+        ? ae_sext_or_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes)
+    : ae_sext_xor_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes);
     if (admitted) {
       AirType source_ty = ae_type(ae_node(ae, na->a));
       uint16_t inner = ae_simplify_and_intern(ae, op, source_ty, na->a, nb->a,
@@ -1850,8 +1692,8 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     const AeNode *an = ae_node(ae, ca);
     uint16_t a0 = an->a, a1 = an->b;
     uint16_t shr_id = (a0 != AE_NONE && ae_op(ae_node(ae, a0)) == AIR_SHR) ? a0
-                    : (a1 != AE_NONE && ae_op(ae_node(ae, a1)) == AIR_SHR) ? a1
-                    : AE_NONE;
+    : (a1 != AE_NONE && ae_op(ae_node(ae, a1)) == AIR_SHR) ? a1
+    : AE_NONE;
     uint16_t mask_id = shr_id == a0 ? a1 : a0;
     if (shr_id != AE_NONE && mask_id != AE_NONE &&
         ae_is_const(ae_node(ae, mask_id))) {
@@ -1902,7 +1744,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
       uint64_t mask;
       int proved = op == AIR_SHL
           ? ae_shr_shl_roundtrip(w, (unsigned)ae_imm(ae, count_in), &narrow, &mask)
-          : ae_shl_shr_roundtrip(w, (unsigned)ae_imm(ae, count_in), &narrow, &mask);
+      : ae_shl_shr_roundtrip(w, (unsigned)ae_imm(ae, count_in), &narrow, &mask);
       if (proved) {
         uint16_t mc = ae_make_const(ae, ty, mask, line);
         if (mc != AE_NONE) {
@@ -1918,8 +1760,8 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     const AeNode *an = ae_node(ae, ca);
     uint16_t p0 = an->a, p1 = an->b;
     uint16_t shl_id = (p0 != AE_NONE && ae_op(ae_node(ae, p0)) == AIR_SHL) ? p0
-                    : (p1 != AE_NONE && ae_op(ae_node(ae, p1)) == AIR_SHL) ? p1
-                    : AE_NONE;
+    : (p1 != AE_NONE && ae_op(ae_node(ae, p1)) == AIR_SHL) ? p1
+    : AE_NONE;
     uint16_t mask_id = shl_id == p0 ? p1 : p0;
     if (shl_id != AE_NONE && mask_id != AE_NONE &&
         ae_is_const(ae_node(ae, mask_id))) {
@@ -1951,8 +1793,8 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     const AeNode *an = ae_node(ae, ca);
     uint16_t a0 = an->a, a1 = an->b;
     uint16_t shl_id = (a0 != AE_NONE && ae_op(ae_node(ae, a0)) == AIR_SHL) ? a0
-                    : (a1 != AE_NONE && ae_op(ae_node(ae, a1)) == AIR_SHL) ? a1
-                    : AE_NONE;
+    : (a1 != AE_NONE && ae_op(ae_node(ae, a1)) == AIR_SHL) ? a1
+    : AE_NONE;
     uint16_t mask_id = shl_id == a0 ? a1 : a0;
     if (shl_id != AE_NONE && mask_id != AE_NONE &&
         ae_is_const(ae_node(ae, mask_id))) {
@@ -1964,7 +1806,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
         AirType narrow;
         AirType word = ae_type(an);
         int proved = ae_op(an) == AIR_AND &&
-                     ae_shl_and_commutes(word, (unsigned)ae_imm(ae, count_id),
+        ae_shl_and_commutes(word, (unsigned)ae_imm(ae, count_id),
                                          ae_imm(ae, mask_id), ae_imm(ae, cb),
                                          &folded_mask, &folded_literal, &narrow);
         if (proved) {
@@ -2020,7 +1862,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
       int proved = ae_op(an) == AIR_ADD
           ? ae_add_compare_commutes(64u, (AirCc)aux, ae_imm(ae, const_id),
                                     ae_imm(ae, cb), &adjusted)
-          : ae_sub_compare_commutes(64u, (AirCc)aux, ae_imm(ae, const_id),
+      : ae_sub_compare_commutes(64u, (AirCc)aux, ae_imm(ae, const_id),
                                     ae_imm(ae, cb), &adjusted);
       if (proved) {
         uint16_t ac = ae_make_const(ae, ae_type(nb), adjusted, line);
@@ -2039,14 +1881,16 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
   if (op == AIR_ICMP && (aux == AIR_CC_EQ || aux == AIR_CC_NE)) {
     uint16_t and_id = AE_NONE, literal_id = AE_NONE;
     if (!ae_is_opaque(na) && ae_op(na) == AIR_AND && ae_is_const(nb)) {
-      and_id = ca; literal_id = cb;
+      and_id = ca;
+      literal_id = cb;
     } else if (!ae_is_opaque(nb) && ae_op(nb) == AIR_AND && ae_is_const(na)) {
-      and_id = cb; literal_id = ca;
+      and_id = cb;
+      literal_id = ca;
     }
     if (and_id != AE_NONE) {
       const AeNode *an = ae_node(ae, and_id);
       uint16_t mask_id = ae_is_const(ae_node(ae, an->a)) ? an->a
-                       : ae_is_const(ae_node(ae, an->b)) ? an->b : AE_NONE;
+      : ae_is_const(ae_node(ae, an->b)) ? an->b : AE_NONE;
       uint16_t source_id = mask_id == an->a ? an->b : an->a;
       uint64_t or_mask, or_literal;
       AirType narrow;
@@ -2080,14 +1924,16 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
   if (op == AIR_ICMP && (aux == AIR_CC_EQ || aux == AIR_CC_NE)) {
     uint16_t or_id = AE_NONE, literal_id = AE_NONE;
     if (!ae_is_opaque(na) && ae_op(na) == AIR_OR && ae_is_const(nb)) {
-      or_id = ca; literal_id = cb;
+      or_id = ca;
+      literal_id = cb;
     } else if (!ae_is_opaque(nb) && ae_op(nb) == AIR_OR && ae_is_const(na)) {
-      or_id = cb; literal_id = ca;
+      or_id = cb;
+      literal_id = ca;
     }
     if (or_id != AE_NONE) {
       const AeNode *on = ae_node(ae, or_id);
       uint16_t mask_id = ae_is_const(ae_node(ae, on->a)) ? on->a
-                       : ae_is_const(ae_node(ae, on->b)) ? on->b : AE_NONE;
+      : ae_is_const(ae_node(ae, on->b)) ? on->b : AE_NONE;
       uint16_t source_id = mask_id == on->a ? on->b : on->a;
       uint64_t and_mask, and_literal;
       AirType narrow;
@@ -2215,14 +2061,22 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
 
   /* Canonicalize commutative constant to RHS (and ICMP constant LHS -> swap). */
   if (op == AIR_ICMP && ae_is_const(na) && !ae_is_const(nb)) {
-    uint16_t tmp = ca; ca = cb; cb = tmp;
-    na = ae_node(ae, ca); nb = ae_node(ae, cb);
-    aw = ae_type_width(ae_type(na)); bw = ae_type_width(ae_type(nb));
+    uint16_t tmp = ca;
+    ca = cb;
+    cb = tmp;
+    na = ae_node(ae, ca);
+    nb = ae_node(ae, cb);
+    aw = ae_type_width(ae_type(na));
+    bw = ae_type_width(ae_type(nb));
     aux = (int)ae_swap_icmp((AirCc)aux);
   } else if (ae_is_comm(op, aux) && ae_is_const(na) && !ae_is_const(nb)) {
-    uint16_t tmp = ca; ca = cb; cb = tmp;
-    na = ae_node(ae, ca); nb = ae_node(ae, cb);
-    aw = ae_type_width(ae_type(na)); bw = ae_type_width(ae_type(nb));
+    uint16_t tmp = ca;
+    ca = cb;
+    cb = tmp;
+    na = ae_node(ae, ca);
+    nb = ae_node(ae, cb);
+    aw = ae_type_width(ae_type(na));
+    bw = ae_type_width(ae_type(nb));
   }
 
   /* Sealed arithmetic reassociation/cancellation/factoring. Each generated
@@ -2230,9 +2084,9 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
    * exactly one replacement through this same simplifier. */
 #define AIR_INTEGER_ARITH_FOLD
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#include <air/rules/rewrite_expr.inc>
+#  include <air/rules/rewrite_expr.inc>
 #else
-#include "air/bootstrap/rewrite_expr.inc"
+#  include "air/bootstrap/rewrite_expr.inc"
 #endif
 #undef AIR_INTEGER_ARITH_FOLD
 
@@ -2241,14 +2095,14 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     uint64_t cv = ae_imm(ae, ca) & mask;
     if (cv == 0) {
       switch (air_integer_zero_lhs_rewrite(op, bw, w)) {
-      case AIR_ZERO_LHS_ZERO:
+        case AIR_ZERO_LHS_ZERO :
         (*rewrites)++;
         return ae_make_const(ae, ty, 0, line);
-      case AIR_ZERO_LHS_NEG_RHS:
+        case AIR_ZERO_LHS_NEG_RHS :
         (*rewrites)++;
         return ae_simplify_and_intern(ae, AIR_NEG, ty, cb, AE_NONE, AE_NONE,
                                       0, 0, line, debug_location, t, rewrites);
-      case AIR_ZERO_LHS_NO_RULE: break;
+        case AIR_ZERO_LHS_NO_RULE : break;
       }
     }
   }
@@ -2274,21 +2128,21 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     } else {
       AirIntegerRhsRewrite rhs_rule = air_integer_rhs_rewrite(op, cv, mask);
       switch (rhs_rule) {
-      case AIR_RHS_LHS:
+        case AIR_RHS_LHS :
         if (ae_same_carrier(ae_type(na), ty)) {
           (*rewrites)++;
           return ca;
         }
         break;
-      case AIR_RHS_ZERO:
+        case AIR_RHS_ZERO :
         (*rewrites)++;
         return ae_make_const(ae, ty, 0, line);
-      case AIR_RHS_ALL_BITS: {
-        uint64_t ones = (ty == AIR_I32) ? UINT64_MAX : mask;
-        (*rewrites)++;
-        return ae_make_const(ae, ty, ones, line);
-      }
-      case AIR_RHS_NOT_LHS: case AIR_RHS_NEG_LHS:
+        case AIR_RHS_ALL_BITS : {
+          uint64_t ones = (ty == AIR_I32) ? UINT64_MAX : mask;
+          (*rewrites)++;
+          return ae_make_const(ae, ty, ones, line);
+        }
+        case AIR_RHS_NOT_LHS : case AIR_RHS_NEG_LHS :
         /* Retain the evaluated value and result type. Signed/unsigned
          * 64-bit operands carry identical bits, but a narrower immediate
          * must not be interpreted as a full word. */
@@ -2299,7 +2153,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
               ca, AE_NONE, AE_NONE, 0, 0, line, debug_location, t, rewrites);
         }
         break;
-      case AIR_RHS_NO_RULE: break;
+        case AIR_RHS_NO_RULE : break;
       }
       if (op == AIR_MUL) {
         unsigned sh = air_integer_mul_pow2_shift(cv, w);
@@ -2338,7 +2192,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
           uint64_t folded = 0;
           uint64_t c2 = ae_imm(ae, cb);
           int combined = op == AIR_ADD ? ae_fold_nested_add(ty, c1, c2, &folded)
-                                      : ae_fold_bin_typed(op, ty, c1, c2, &folded);
+          : ae_fold_bin_typed(op, ty, c1, c2, &folded);
           if (combined) {
             uint16_t kc = ae_make_const(ae, ty, folded, line);
             if (kc != AE_NONE) {
@@ -2354,7 +2208,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
            * Do both operations modulo 2^64 before truncating to the AIR width. */
           uint64_t delta = ae_op(na) == AIR_SUB ? UINT64_C(0) - c1 : c1;
           uint64_t sum = (op == AIR_SUB ? delta - ae_imm(ae, cb)
-                                        : delta + ae_imm(ae, cb)) & mask;
+                          : delta + ae_imm(ae, cb)) & mask;
           if (ty == AIR_I32 && (sum & 0x80000000ULL)) sum |= ~0xffffffffULL;
           uint16_t kc = ae_make_const(ae, ty, sum, line);
           if (kc != AE_NONE) {
@@ -2365,7 +2219,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
           }
         } else if ((op == AIR_SHL || op == AIR_SHR) && ae_op(na) == op &&
                    c1 < w && (ae_imm(ae, cb) & mask) < w) {
-          uint64_t tot = c1 + (ae_imm(ae, cb) & mask);
+          uint64_t tot = c1 +(ae_imm(ae, cb) & mask);
           if (tot >= w) {
             (*rewrites)++;
             return ae_make_const(ae, ty, 0, line);
@@ -2385,7 +2239,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
   int hit = 0;
   uint16_t id = ae_intern(ae, op, ty, ca, cb, AE_NONE, aux, 0, line,
                           debug_location, &hit);
-  if (hit) (*rewrites)++;
+  if (hit)(*rewrites)++;
   return id;
 }
 
@@ -2439,7 +2293,7 @@ static unsigned ae_emit_node(const AeGraph *ae, uint16_t id, unsigned win_lo,
   const AeNode *n = ae_node(ae, id);
   if (ae_is_opaque(n)) {
     unsigned ref = ae_payload(ae, id)->loc.ref;
-    if (ref & AE_EXT) return ref & ~AE_EXT;
+    if (ref & AE_EXT) return ref &~AE_EXT;
     if (orig_to_out[ref] != SCHED_NONE) return win_lo + orig_to_out[ref];
     ctx->failed = 1;
     return 0;
@@ -2449,7 +2303,7 @@ static unsigned ae_emit_node(const AeGraph *ae, uint16_t id, unsigned win_lo,
   if (ae_is_const(n) && ctx->node_to_out[id] != AE_NONE) {
     unsigned prev_pos = ctx->node_to_out[id];
     if (ctx->nout - prev_pos <= ctx->imm_reuse_win || ctx->nout + 2u >= ctx->cap)
-      return win_lo + prev_pos;
+    return win_lo + prev_pos;
   } else if (!ae_is_const(n) && ctx->node_to_out[id] != AE_NONE) {
     return win_lo + ctx->node_to_out[id];
   }
@@ -2507,17 +2361,18 @@ static void ae_window_peak_pressure(const AirValue *vals, unsigned len,
                                     int *peak_g_out, int *peak_f_out) {
   unsigned lu[SCHED_WINDOW_FULL];
   uint8_t die_g[SCHED_WINDOW_FULL] = {0}, die_f[SCHED_WINDOW_FULL] = {0};
-  for (unsigned i = 0; i < len; i++) lu[i] = live_out && live_out[i] ? len + 1u : 0u;
+  for (unsigned i = 0; i < len; i++) lu[i] = live_out
+      && live_out[i] ? len + 1u : 0u;
   for (unsigned i = 0; i < len; i++) {
     const AirValue *v = &vals[i];
     if (v->op == AIR_CALL || v->op == AIR_NOP) continue;
     int ar = air_arity(v->op);
     if (ar >= 1 && v->a >= win_lo && v->a < win_lo + len && lu[v->a - win_lo] < i + 1u)
-      lu[v->a - win_lo] = i + 1u;
+    lu[v->a - win_lo] = i + 1u;
     if (ar >= 2 && v->b >= win_lo && v->b < win_lo + len && lu[v->b - win_lo] < i + 1u)
-      lu[v->b - win_lo] = i + 1u;
+    lu[v->b - win_lo] = i + 1u;
     if (ar == 3 && v->c >= win_lo && v->c < win_lo + len && lu[v->c - win_lo] < i + 1u)
-      lu[v->c - win_lo] = i + 1u;
+    lu[v->c - win_lo] = i + 1u;
   }
   int lg = 0, lf = 0, pg = 0, pf = 0;
   for (unsigned i = 0; i < len; i++) {
@@ -2541,7 +2396,7 @@ static int air_value_sem_equal(const AirFunction *f, const AirValue *x,
   if (x->op != y->op || x->type != y->type || x->aux != y->aux ||
       x->imm != y->imm || x->line != y->line ||
       x->debug_location != y->debug_location)
-    return 0;
+  return 0;
   if (x->op == AIR_CALL) {
     if ((unsigned)x->aux >= f->ncalls) return 1;
     const AirCall *c = &f->calls[x->aux];
@@ -2566,12 +2421,12 @@ static inline unsigned sched_remap_id(unsigned id, unsigned lo, unsigned hi,
 /* AIR_CALL descriptors and argument ranges may be shared. Mark side-table
  * IDs while processing all their uses, then unmark them before returning.
  * Valid value IDs are strictly below AIR_MAX_VALUES (a power of two). */
-_Static_assert((AIR_MAX_VALUES & (AIR_MAX_VALUES - 1)) == 0,
+_Static_assert ((AIR_MAX_VALUES & (AIR_MAX_VALUES - 1)) == 0,
                "AIR_MAX_VALUES must leave a free operand mark bit");
 static inline void sched_remap_shared(unsigned *id, unsigned lo, unsigned hi,
                                       unsigned delta, const unsigned *map) {
   if (*id < AIR_MAX_VALUES)
-    *id = sched_remap_id(*id, lo, hi, delta, map) | AIR_MAX_VALUES;
+  *id = sched_remap_id(*id, lo, hi, delta, map) | AIR_MAX_VALUES;
 }
 
 static void sched_remap_operands(AirFunction *f, unsigned begin, unsigned end,
@@ -2585,10 +2440,10 @@ static void sched_remap_operands(AirFunction *f, unsigned begin, unsigned end,
       AirCall *c = &f->calls[v->aux];
       if (!c->is_short) v->a = sched_remap_id(v->a, lo, hi, delta, map);
       if (c->arg_start <= f->ncall_args && c->nargs <= f->ncall_args - c->arg_start)
-        for (unsigned j = 0; j < c->nargs; j++)
-          sched_remap_shared(&f->call_args[c->arg_start + j].val, lo, hi, delta, map);
+      for (unsigned j = 0; j < c->nargs; j++)
+      sched_remap_shared(&f->call_args[c->arg_start + j].val, lo, hi, delta, map);
       if (c->has_vargc_val)
-        sched_remap_shared(&c->vargc_val, lo, hi, delta, map);
+      sched_remap_shared(&c->vargc_val, lo, hi, delta, map);
       marked |= c->has_vargc_val || c->nargs;
       continue;
     }
@@ -2603,8 +2458,8 @@ static void sched_remap_operands(AirFunction *f, unsigned begin, unsigned end,
     if (v->op != AIR_CALL || (unsigned)v->aux >= f->ncalls) continue;
     AirCall *c = &f->calls[v->aux];
     if (c->arg_start <= f->ncall_args && c->nargs <= f->ncall_args - c->arg_start)
-      for (unsigned j = 0; j < c->nargs; j++)
-        f->call_args[c->arg_start + j].val &= ~AIR_MAX_VALUES;
+    for (unsigned j = 0; j < c->nargs; j++)
+    f->call_args[c->arg_start + j].val &= ~AIR_MAX_VALUES;
     if (c->has_vargc_val) c->vargc_val &= ~AIR_MAX_VALUES;
   }
 }
@@ -2637,7 +2492,7 @@ static uint16_t ae_resolve_operand(AeGraph *ae, const AirFunction *f,
                                    uint32_t *ext_gids, uint16_t *ext_nodes,
                                    unsigned *next) {
   if (op_gid >= win_lo && op_gid < win_hi)
-    return local_to_node[op_gid - win_lo];
+  return local_to_node[op_gid - win_lo];
   for (unsigned j = 0; j < *next; j++) {
     if (ext_gids[j] == op_gid) return ext_nodes[j];
   }
@@ -2674,7 +2529,10 @@ static int aegraph_optimize_region(AirFunction *f,
   if (pure_non_imm < 2 && !(pure_non_imm == 1 && f->v[win_lo].op == AIR_COPY)) {
     int has_copy = 0;
     for (unsigned i = 0; i < n; i++) {
-      if (f->v[win_lo + i].op == AIR_COPY) { has_copy = 1; break; }
+      if (f->v[win_lo + i].op == AIR_COPY) {
+        has_copy = 1;
+        break;
+      }
     }
     if (!has_copy && pure_non_imm < 2) return 0;
   }
@@ -2710,11 +2568,11 @@ static int aegraph_optimize_region(AirFunction *f,
       if (ar >= 3 && f->v[v->c].type != v->type) pure = 0;
     } else {
       if (pure && ar >= 1 && (air_is_float_type(f->v[v->a].type) || !ae_type_width(f->v[v->a].type)))
-        pure = 0;
+      pure = 0;
       if (pure && ar >= 2 && (air_is_float_type(f->v[v->b].type) || !ae_type_width(f->v[v->b].type)))
-        pure = 0;
+      pure = 0;
       if (pure && ar >= 3 && (air_is_float_type(f->v[v->c].type) || !ae_type_width(f->v[v->c].type)))
-        pure = 0;
+      pure = 0;
     }
 
     if (pure) {
@@ -2754,7 +2612,7 @@ static int aegraph_optimize_region(AirFunction *f,
   AirBlock *b = &f->block[block_idx];
   uint8_t needed_out[SCHED_WINDOW_FULL];
   for (unsigned i = 0; i < n; i++)
-    needed_out[i] = window_last_use[i] > snapshot_hi;
+  needed_out[i] = window_last_use[i] > snapshot_hi;
 
   AirValue out_v[SCHED_WINDOW_FULL];
   unsigned orig_to_out[SCHED_WINDOW_FULL];
@@ -2772,7 +2630,7 @@ static int aegraph_optimize_region(AirFunction *f,
     ctx.ershov[i] = 0xffu;
   }
   for (unsigned i = 0; i < ae->nnodes; i++)
-    (void)ae_compute_ershov(ae, (uint16_t)i, &ctx);
+  (void)ae_compute_ershov(ae, (uint16_t)i, &ctx);
 
   for (unsigned i = 0; i < n && !ctx.failed; i++) {
     if (!is_opaque[i]) continue;
@@ -2780,13 +2638,16 @@ static int aegraph_optimize_region(AirFunction *f,
     if (v.op != AIR_CALL) {
       int ar = air_arity(v.op);
       if (ar >= 1 && v.a >= win_lo && v.a < win_hi)
-        v.a = ae_emit_node(ae, local_to_node[v.a - win_lo], win_lo, orig_to_out, &ctx);
+      v.a = ae_emit_node(ae, local_to_node[v.a - win_lo], win_lo, orig_to_out, &ctx);
       if (ar >= 2 && v.b >= win_lo && v.b < win_hi)
-        v.b = ae_emit_node(ae, local_to_node[v.b - win_lo], win_lo, orig_to_out, &ctx);
+      v.b = ae_emit_node(ae, local_to_node[v.b - win_lo], win_lo, orig_to_out, &ctx);
       if (ar == 3 && v.c >= win_lo && v.c < win_hi)
-        v.c = ae_emit_node(ae, local_to_node[v.c - win_lo], win_lo, orig_to_out, &ctx);
+      v.c = ae_emit_node(ae, local_to_node[v.c - win_lo], win_lo, orig_to_out, &ctx);
     }
-    if (ctx.failed || ctx.nout >= ctx.cap) { ctx.failed = 1; break; }
+    if (ctx.failed || ctx.nout >= ctx.cap) {
+      ctx.failed = 1;
+      break;
+    }
     unsigned out_idx = ctx.nout++;
     ctx.out_v[out_idx] = v;
     orig_to_out[i] = out_idx;
@@ -2826,17 +2687,17 @@ static int aegraph_optimize_region(AirFunction *f,
   {
     uint8_t out_live[SCHED_WINDOW_FULL] = {0};
     for (unsigned i = 0; i < n; i++)
-      if (needed_out[i] && orig_to_out[i] < ctx.nout)
-        out_live[orig_to_out[i]] = 1;
+    if (needed_out[i] && orig_to_out[i] < ctx.nout)
+    out_live[orig_to_out[i]] = 1;
     int pg0 = 0, pf0 = 0, pg1 = 0, pf1 = 0;
     ae_window_peak_pressure(&f->v[win_lo], n, win_lo, needed_out, &pg0, &pf0);
     ae_window_peak_pressure(ctx.out_v, ctx.nout, win_lo, out_live, &pg1, &pf1);
-    int ex0 = (pg0 > (int)t->gpr_limit ? pg0 - (int)t->gpr_limit : 0) +
-              (pf0 > (int)t->fpr_limit ? pf0 - (int)t->fpr_limit : 0);
-    int ex1 = (pg1 > (int)t->gpr_limit ? pg1 - (int)t->gpr_limit : 0) +
-              (pf1 > (int)t->fpr_limit ? pf1 - (int)t->fpr_limit : 0);
+    int ex0 = (pg0 > (int)t->gpr_limit ? pg0 -(int)t->gpr_limit : 0) +
+    (pf0 > (int)t->fpr_limit ? pf0 -(int)t->fpr_limit : 0);
+    int ex1 = (pg1 > (int)t->gpr_limit ? pg1 -(int)t->gpr_limit : 0) +
+    (pf1 > (int)t->fpr_limit ? pf1 -(int)t->fpr_limit : 0);
     if (ex1 > ex0 && (saved == 0 || (!t->prefer_latency && ex1 - ex0 >= 2 && saved <= 1)))
-      return 0;
+    return 0;
   }
 
   memcpy(&f->v[win_lo], ctx.out_v, ctx.nout * sizeof(AirValue));
@@ -2846,10 +2707,10 @@ static int aegraph_optimize_region(AirFunction *f,
     b->end -= saved;
   }
   for (unsigned i = 0; i < n; i++)
-    if (orig_to_out[i] != SCHED_NONE) orig_to_out[i] += win_lo;
+  if (orig_to_out[i] != SCHED_NONE) orig_to_out[i] += win_lo;
   sched_remap_operands(f, win_hi - saved, b->end, win_lo, win_hi, saved, orig_to_out);
   if (air_exit_has_value(b->exit))
-    b->result = sched_remap_id(b->result, win_lo, win_hi, saved, orig_to_out);
+  b->result = sched_remap_id(b->result, win_lo, win_hi, saved, orig_to_out);
 
   *saved_out = saved;
   if (stats) {
@@ -2977,8 +2838,10 @@ typedef struct {
 } SchedIssueModel;
 
 static inline SchedIssueModel sched_issue_model(const AirSchedTarget *t) {
-  return (SchedIssueModel){t->issue_width,
-                           {t->alu_units, t->fp_units, t->mem_units}};
+  return (SchedIssueModel){
+    t->issue_width,
+    {t->alu_units, t->fp_units, t->mem_units}
+  };
 }
 
 static inline void sched_issue_advance_uops(SchedIssueState *st, unsigned ready_cyc,
@@ -3007,7 +2870,7 @@ static inline void sched_issue_advance(SchedIssueState *st, unsigned ready_cyc,
 
 static inline unsigned op_uops(const AirValue *v, const AirSchedTarget *t) {
   if (t && t->op_costs && t->op_costs[v->op].lat)
-    return t->op_costs[v->op].uops ? (unsigned)t->op_costs[v->op].uops : 1u;
+  return t->op_costs[v->op].uops ? (unsigned)t->op_costs[v->op].uops : 1u;
   return 1u;
 }
 
@@ -3017,21 +2880,21 @@ static inline unsigned op_uops(const AirValue *v, const AirSchedTarget *t) {
 static inline int x64_foldable_mem_pair(const AirValue *load_v, const AirValue *use_v) {
   if (load_v->op == AIR_LOAD || load_v->op == AIR_VGET) {
     switch (use_v->op) {
-    case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
-    case AIR_ADD: case AIR_SUB: case AIR_AND: case AIR_OR: case AIR_XOR:
-    case AIR_ICMP:
+      case AIR_FADD : case AIR_FSUB : case AIR_FMUL : case AIR_FDIV :
+      case AIR_ADD : case AIR_SUB : case AIR_AND : case AIR_OR : case AIR_XOR :
+      case AIR_ICMP :
       return 1;
-    default: return 0;
+      default : return 0;
     }
   }
   if (load_v->op == AIR_ADD && (use_v->op == AIR_LOAD || use_v->op == AIR_STORE))
-    return 1;
+  return 1;
   return 0;
 }
 
 static int rp_excess(int gpr, int fpr, const AirSchedTarget *t) {
-  int eg = gpr > (int)t->gpr_limit ? gpr - (int)t->gpr_limit : 0;
-  int ef = fpr > (int)t->fpr_limit ? fpr - (int)t->fpr_limit : 0;
+  int eg = gpr > (int)t->gpr_limit ? gpr -(int)t->gpr_limit : 0;
+  int ef = fpr > (int)t->fpr_limit ? fpr -(int)t->fpr_limit : 0;
   return eg + ef;
 }
 
@@ -3076,7 +2939,8 @@ static inline SchedCand make_sched_cand(unsigned u, int at_top,
                                         unsigned unit_used, unsigned unit_cap,
                                         unsigned crit_path, unsigned slack,
                                         const AirSchedTarget *t) {
-  int pressure = cur->pressure || new_gpr > cur->crit_g || new_fpr > cur->crit_f;
+  int pressure = cur->pressure || new_gpr > cur->crit_g
+      || new_fpr > cur->crit_f;
   int excess = pressure ? rp_excess(new_gpr, new_fpr, t) - cur->excess : 0;
   int critical = pressure ? rp_critical(new_gpr, new_fpr, t) - cur->critical : 0;
   return (SchedCand){
@@ -3084,7 +2948,7 @@ static inline SchedCand make_sched_cand(unsigned u, int at_top,
     .excess_delta = excess,
     .critical_delta = critical,
     .max_delta = (new_gpr > max_gpr ? new_gpr - max_gpr : 0) +
-                 (new_fpr > max_fpr ? new_fpr - max_fpr : 0),
+    (new_fpr > max_fpr ? new_fpr - max_fpr : 0),
     .stall = ready_cyc > cur_cyc ? ready_cyc - cur_cyc : 0,
     .unit_free = unit_cap == 0 || unit_used < unit_cap,
     .crit_path = crit_path,
@@ -3095,25 +2959,25 @@ static inline SchedCand make_sched_cand(unsigned u, int at_top,
 static int cand_better_tail(const SchedCand *try_c, const SchedCand *best) {
   int same_boundary = (try_c->at_top == best->at_top);
   if (same_boundary && try_c->stall != best->stall)
-    return try_c->stall < best->stall;
+  return try_c->stall < best->stall;
   if (try_c->max_delta != best->max_delta)
-    return try_c->max_delta < best->max_delta;
+  return try_c->max_delta < best->max_delta;
   if (same_boundary) {
     if (try_c->fold_defer != best->fold_defer)
-      return try_c->fold_defer < best->fold_defer;
+    return try_c->fold_defer < best->fold_defer;
     if (try_c->unit_free != best->unit_free)
-      return try_c->unit_free > best->unit_free;
+    return try_c->unit_free > best->unit_free;
     if (try_c->crit_path != best->crit_path)
-      return try_c->crit_path > best->crit_path;
+    return try_c->crit_path > best->crit_path;
     if (try_c->slack != best->slack)
-      return try_c->slack < best->slack;
+    return try_c->slack < best->slack;
     return try_c->at_top ? (try_c->node < best->node)
-                         : (try_c->node > best->node);
+    : (try_c->node > best->node);
   }
   if (try_c->stall != best->stall)
-    return try_c->stall < best->stall;
+  return try_c->stall < best->stall;
   if (try_c->crit_path != best->crit_path)
-    return try_c->crit_path > best->crit_path;
+  return try_c->crit_path > best->crit_path;
   return try_c->at_top && !best->at_top;
 }
 /* The two leading keys reject most candidates without a call. */
@@ -3123,9 +2987,9 @@ static inline int cand_better(const SchedCand *try_c, const SchedCand *best) {
    * shifted key made the ordering depend on implementation-defined casts
    * (and was undefined while shifting a negative excess). */
   if (try_c->excess_delta != best->excess_delta)
-    return try_c->excess_delta < best->excess_delta;
+  return try_c->excess_delta < best->excess_delta;
   if (try_c->critical_delta != best->critical_delta)
-    return try_c->critical_delta < best->critical_delta;
+  return try_c->critical_delta < best->critical_delta;
   return cand_better_tail(try_c, best);
 }
 
@@ -3146,12 +3010,12 @@ static unsigned sched_accept_or_revert(unsigned *order_out, unsigned n,
    * unless latency or pressure strictly improves; on in-order targets keep the
    * latency-ordered tie-break so FULL vs FAST modes remain distinct. */
   int revert = ex_after > ex_before ||
-               (ex_after == ex_before && after_cyc > before_cyc &&
-                (after_gpr + after_fpr) >= (before_gpr + before_fpr));
+  (ex_after == ex_before && after_cyc > before_cyc &&
+      (after_gpr + after_fpr) >= (before_gpr + before_fpr));
   if (!revert && !t->prefer_latency && ex_after == ex_before &&
       after_cyc == before_cyc &&
       (after_gpr + after_fpr) >= (before_gpr + before_fpr))
-    revert = 1;
+  revert = 1;
   if (revert) {
     for (unsigned i = 0; i < n; i++) order_out[i] = i;
     after_gpr = before_gpr;
@@ -3161,9 +3025,11 @@ static unsigned sched_accept_or_revert(unsigned *order_out, unsigned n,
   if (stats) {
     if (is_apter64) stats->apter64_regions++;
     else stats->csr_regions++;
-    if (before_gpr > stats->peak_gpr_before) stats->peak_gpr_before = before_gpr;
+    if (before_gpr > stats->peak_gpr_before) stats->peak_gpr_before =
+        before_gpr;
     if (after_gpr > stats->peak_gpr_after) stats->peak_gpr_after = after_gpr;
-    if (before_fpr > stats->peak_fpr_before) stats->peak_fpr_before = before_fpr;
+    if (before_fpr > stats->peak_fpr_before) stats->peak_fpr_before =
+        before_fpr;
     if (after_fpr > stats->peak_fpr_after) stats->peak_fpr_after = after_fpr;
     stats->crit_cycles_before += before_cyc;
     stats->crit_cycles_after += after_cyc;
@@ -3179,7 +3045,7 @@ static inline int sched_keep_alias_edge(const AirCirHazardCertificate *cert,
                                         AirSchedStats *stats) {
   if (!cert || from >= f->nv || to >= f->nv ||
       !air_cir_certificate_proves_independent(cert, from, to))
-    return 1;
+  return 1;
   /* Revalidate: the values must still be the ones the certificate proved
    * about after any AIR optimization between production and scheduling. */
   int sf = -1, st = -1;
@@ -3190,7 +3056,7 @@ static inline int sched_keep_alias_edge(const AirCirHazardCertificate *cert,
   if (sf < 0 || st < 0 ||
       cert->air_fps[sf] != air_value_fingerprint(&f->v[from]) ||
       cert->air_fps[st] != air_value_fingerprint(&f->v[to]))
-    return 1;
+  return 1;
   if (stats) stats->cert_edges_skipped++;
   return 0;
 }
@@ -3202,7 +3068,7 @@ static inline unsigned edge_lat_apter64(unsigned u, unsigned v,
                                         const uint64_t *operands,
                                         const uint64_t *lat1_succs,
                                         const uint8_t *lat) {
-  unsigned l = (operands[v] & (UINT64_C(1) << u)) ? lat[u] : 0;
+  unsigned l = (operands[v] &(UINT64_C(1) << u)) ? lat[u] : 0;
   if ((lat1_succs[u] & (UINT64_C(1) << v)) && l < 1) l = 1;
   return l;
 }
@@ -3280,7 +3146,9 @@ static int sched_var_scratch_ensure(SchedVarScratch *s, unsigned nvars) {
   uint64_t *nr = (uint64_t *)malloc(nvars * sizeof *nr);
   unsigned *nh = (unsigned *)malloc(nvars * sizeof *nh);
   if (!nl || !nr || !nh) {
-    free(nl); free(nr); free(nh);
+    free(nl);
+    free(nr);
+    free(nh);
     return 0;
   }
   if (s->var_last != s->var_last_buf) free(s->var_last);
@@ -3333,7 +3201,7 @@ static int schedule_window_apter64(const AirFunction *f,
    * independent skip the conservative alias edge below. */
   const AirCirHazardCertificate *cert =
       (t->hazard_certs && block_idx < t->nhazard_certs)
-          ? &t->hazard_certs[block_idx] : NULL;
+      ? &t->hazard_certs[block_idx] : NULL;
 
   unsigned min_v = f->nvars, max_v = 0;
   for (unsigned i = 0; i < n; i++) {
@@ -3394,7 +3262,10 @@ static int schedule_window_apter64(const AirFunction *f,
 
     if (!collect_window_ops(f, gid, win_lo, win_hi, &op_buf)) {
       op_buf_free(&op_buf);
-      if (f->nvars > 64) { free(var_last); free(var_readers); }
+      if (f->nvars > 64) {
+        free(var_last);
+        free(var_readers);
+      }
       return 0;
     }
     for (unsigned j = 0; j < op_buf.n; j++) {
@@ -3435,23 +3306,23 @@ static int schedule_window_apter64(const AirFunction *f,
        * traps; direct frame-slot loads are guaranteed non-faulting. */
       if (!ma.is_frame) APTER_ADD_EDGE(last_trap, i, 1, 0);
       for (unsigned s = 0; s < nstores; s++)
-        if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
+      if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
-          APTER_ADD_EDGE(stores[s].node, i,
+      APTER_ADD_EDGE(stores[s].node, i,
                          (t->prefer_latency || mem_must_alias(aa, &ma, &stores[s])) ? 1 : 0, 0);
       if (nloads < SCHED_APTER_MAX) loads[nloads++] = ma;
     } else if (mk == AIR_OP_MEM_STORE) {
       MemAccess ma = make_mem_access(f, aa, gid, i);
       APTER_ADD_EDGE(last_trap, i, 1, 0);
       for (unsigned s = 0; s < nstores; s++)
-        if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
+      if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
-          APTER_ADD_EDGE(stores[s].node, i,
+      APTER_ADD_EDGE(stores[s].node, i,
                          (t->prefer_latency || mem_must_alias(aa, &ma, &stores[s])) ? 1 : 0, 0);
       for (unsigned l = 0; l < nloads; l++)
-        if (mem_may_alias_counted(aa, &ma, &loads[l], stats) &&
+      if (mem_may_alias_counted(aa, &ma, &loads[l], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + loads[l].node, win_lo + i, stats))
-          APTER_ADD_EDGE(loads[l].node, i, 0, 1);
+      APTER_ADD_EDGE(loads[l].node, i, 0, 1);
       /* Transitive collapse is only sound when this store cannot be proven
        * disjoint from ANY prior or future access:
        *  - !cert && !ma.is_frame
@@ -3488,34 +3359,38 @@ static int schedule_window_apter64(const AirFunction *f,
       unsigned wnrd = 0;
       int whw = 0;
       int wide_ok = aa &&
-          air_aa_wide_op_accesses(aa, f, win_lo + i, wrds, &wnrd, &wwr, &whw) &&
-          nstores + (unsigned)whw <= SCHED_APTER_MAX &&
-          nloads + wnrd <= SCHED_APTER_MAX;
+      air_aa_wide_op_accesses(aa, f, win_lo + i, wrds, &wnrd, &wwr, &whw) &&
+      nstores +(unsigned)whw <= SCHED_APTER_MAX &&
+      nloads + wnrd <= SCHED_APTER_MAX;
       if (wide_ok) {
         APTER_ADD_EDGE(last_trap, i, 1, 0);
         for (unsigned s = 0; s < nstores; s++) {
           int may = (whw && !air_aa_access_disjoint(&stores[s].acc, &wwr));
           for (unsigned r = 0; !may && r < wnrd; r++)
-            if (!air_aa_access_disjoint(&stores[s].acc, &wrds[r])) may = 1;
+          if (!air_aa_access_disjoint(&stores[s].acc, &wrds[r])) may = 1;
           if (may) APTER_ADD_EDGE(stores[s].node, i, 1, 0);
           else if (stats) stats->aa_edges_skipped++;
         }
         if (whw) {
           for (unsigned l = 0; l < nloads; l++) {
             if (!air_aa_access_disjoint(&loads[l].acc, &wwr))
-              APTER_ADD_EDGE(loads[l].node, i, 0, 1);
+            APTER_ADD_EDGE(loads[l].node, i, 0, 1);
             else if (stats)
-              stats->aa_edges_skipped++;
+            stats->aa_edges_skipped++;
           }
-          MemAccess wma = {.node = i, .is_frame = (uint8_t)wwr.frame.known,
-                           .width = (uint8_t)wwr.width,
-                           .off = wwr.frame.offset, .acc = wwr};
+          MemAccess wma = {
+            .node = i, .is_frame = (uint8_t)wwr.frame.known,
+            .width = (uint8_t)wwr.width,
+            .off = wwr.frame.offset, .acc = wwr
+          };
           stores[nstores++] = wma;
         }
         for (unsigned r = 0; r < wnrd; r++) {
-          MemAccess rma = {.node = i, .is_frame = (uint8_t)wrds[r].frame.known,
-                           .width = (uint8_t)wrds[r].width,
-                           .off = wrds[r].frame.offset, .acc = wrds[r]};
+          MemAccess rma = {
+            .node = i, .is_frame = (uint8_t)wrds[r].frame.known,
+            .width = (uint8_t)wrds[r].width,
+            .off = wrds[r].frame.offset, .acc = wrds[r]
+          };
           loads[nloads++] = rma;
         }
       } else {
@@ -3524,14 +3399,15 @@ static int schedule_window_apter64(const AirFunction *f,
         APTER_ADD_EDGE(last_trap, i, 1, 0);
         for (unsigned s = 0; s < nstores; s++) APTER_ADD_EDGE(stores[s].node, i, 1, 0);
         for (unsigned l = 0; l < nloads; l++) APTER_ADD_EDGE(loads[l].node, i, 0, 1);
-        nloads = 0; nstores = 0;
+        nloads = 0;
+        nstores = 0;
         stores[nstores++] = ma;
       }
     } else if (mk == AIR_OP_MEM_TRAP) {
       APTER_ADD_EDGE(last_trap, i, 1, 0);
       for (unsigned s = 0; s < nstores; s++) APTER_ADD_EDGE(stores[s].node, i, 1, 0);
       for (unsigned l = 0; l < nloads; l++)
-        if (!loads[l].is_frame) APTER_ADD_EDGE(loads[l].node, i, 1, 0);
+      if (!loads[l].is_frame) APTER_ADD_EDGE(loads[l].node, i, 1, 0);
       last_trap = i;
     }
   }
@@ -3555,7 +3431,7 @@ static int schedule_window_apter64(const AirFunction *f,
     unsigned i = idx - 1;
     uint16_t h = lat[i];
     if (boost_exit && air_exit_has_value(b->exit) && b->result == win_lo + i)
-      h = (uint16_t)(h + 4);
+    h = (uint16_t)(h + 4);
     uint64_t sm = succs[i];
     while (sm) {
       unsigned v = (unsigned)__builtin_ctzll(sm);
@@ -3577,7 +3453,7 @@ static int schedule_window_apter64(const AirFunction *f,
    * transitions: top inputs consumed for the last time and bottom inputs
    * not already live. Constants/effect-only defs are never registers.
    * Keep the original iteration order, candidate comparator and DAG. */
-  uint64_t single_use=0, bot_live_mask=0, gpr_mask=0, fpr_mask=0;
+  uint64_t single_use = 0, bot_live_mask = 0, gpr_mask = 0, fpr_mask = 0;
   unsigned rem_top[SCHED_APTER_MAX];
   uint8_t live_bot[SCHED_APTER_MAX];
   int top_gpr = 0, top_fpr = 0, top_max_g = 0, top_max_f = 0;
@@ -3585,16 +3461,16 @@ static int schedule_window_apter64(const AirFunction *f,
 
   for (unsigned i = 0; i < n; i++) {
     rem_top[i] = init_rem[i];
-    uint64_t bit=UINT64_C(1)<<i;
-    if(rc[i]==RC_GPR)gpr_mask|=bit;
-    else if(rc[i]==RC_FPR)fpr_mask|=bit;
-    if(rem_top[i]==1)single_use|=bit;
+    uint64_t bit = UINT64_C(1) << i;
+    if (rc[i]==RC_GPR)gpr_mask |= bit;
+    else if (rc[i]==RC_FPR)fpr_mask |= bit;
+    if (rem_top[i]==1)single_use |= bit;
     if (preds[i] == 0) top_ready |= (UINT64_C(1) << i);
     /* The bottom frontier is only read by the bidirectional fold. */
     if (!bidirectional) continue;
     live_bot[i] = live_out[i];
     if (live_bot[i]) {
-      bot_live_mask|=bit;
+      bot_live_mask |= bit;
       if (rc[i] == RC_GPR) bot_gpr++;
       else if (rc[i] == RC_FPR) bot_fpr++;
     }
@@ -3617,9 +3493,11 @@ static int schedule_window_apter64(const AirFunction *f,
   int bot_dirty = 1;
 
   while (top_pos < bot_pos) {
-    uint64_t tr0 = top_ready & ~sched_mask;
+    uint64_t tr0 = top_ready &~sched_mask;
     if (!bidirectional && tr0 && !(tr0 & (tr0 - 1))) {
-      top_best = (SchedCand){.valid = 1, .at_top = 1, .node = (unsigned)__builtin_ctzll(tr0)};
+      top_best = (SchedCand){
+        .valid = 1, .at_top = 1, .node = (unsigned)__builtin_ctzll(tr0)
+      };
     } else if (!top_best.valid || (sched_mask & (UINT64_C(1) << top_best.node))) {
       top_best.valid = 0;
       SchedStepPressure top_step = sched_step_pressure(top_gpr, top_fpr, t);
@@ -3650,7 +3528,7 @@ static int schedule_window_apter64(const AirFunction *f,
             if ((operands[sv] & (UINT64_C(1) << u)) &&
                 ((operands[sv] & ~sched_mask) != (UINT64_C(1) << u)) &&
                 x64_foldable_mem_pair(&f->v[win_lo + u], &f->v[win_lo + sv]))
-              c.fold_defer = 1;
+            c.fold_defer = 1;
           }
         }
         if (cand_better(&c, &top_best)) top_best = c;
@@ -3660,7 +3538,7 @@ static int schedule_window_apter64(const AirFunction *f,
 
     if (bidirectional) {
       SchedStepPressure bot_step = sched_step_pressure(bot_gpr, bot_fpr, t);
-      uint64_t br = bot_ready & ~sched_mask;
+      uint64_t br = bot_ready &~sched_mask;
       while (br) {
         unsigned u = (unsigned)__builtin_ctzll(br);
         br &= br - 1;
@@ -3671,7 +3549,7 @@ static int schedule_window_apter64(const AirFunction *f,
             if (rc[u] == RC_GPR) dg--;
             else if (rc[u] == RC_FPR) df--;
           }
-          uint64_t born = operands[u] & ~bot_live_mask;
+          uint64_t born = operands[u] &~bot_live_mask;
           if (born) {
             dg += __builtin_popcountll(born & gpr_mask);
             df += __builtin_popcountll(born & fpr_mask);
@@ -3713,15 +3591,15 @@ static int schedule_window_apter64(const AirFunction *f,
         unsigned op = (unsigned)__builtin_ctzll(inputs);
         inputs &= inputs - 1;
         if (rem_top[op] > 0) {
-          uint64_t bit=UINT64_C(1)<<op;
-          if(--rem_top[op] == 0) {
+          uint64_t bit = UINT64_C(1) << op;
+          if (--rem_top[op] == 0) {
             single_use &= ~bit;
             if (rc[op] == RC_GPR && top_gpr > 0) top_gpr--;
             else if (rc[op] == RC_FPR && top_fpr > 0) top_fpr--;
-          } else if(rem_top[op]==1)single_use|=bit;
+          } else if (rem_top[op]==1)single_use |= bit;
         }
       }
-      uint64_t sm = succs[u] & ~sched_mask;
+      uint64_t sm = succs[u] &~sched_mask;
       while (sm) {
         unsigned v = (unsigned)__builtin_ctzll(sm);
         sm &= sm - 1;
@@ -3746,14 +3624,14 @@ static int schedule_window_apter64(const AirFunction *f,
         inputs &= inputs - 1;
         if (!live_bot[op]) {
           live_bot[op] = 1;
-          bot_live_mask |= UINT64_C(1)<<op;
+          bot_live_mask |= UINT64_C(1) << op;
           if (rc[op] == RC_GPR) bot_gpr++;
           else if (rc[op] == RC_FPR) bot_fpr++;
         }
       }
       if (bot_gpr > bot_max_g) bot_max_g = bot_gpr;
       if (bot_fpr > bot_max_f) bot_max_f = bot_fpr;
-      uint64_t pm = preds[u] & ~sched_mask;
+      uint64_t pm = preds[u] &~sched_mask;
       while (pm) {
         unsigned p = (unsigned)__builtin_ctzll(pm);
         pm &= pm - 1;
@@ -3766,7 +3644,10 @@ static int schedule_window_apter64(const AirFunction *f,
 
   int identity = 1;
   for (unsigned i = 0; i < n; i++)
-    if (order_out[i] != i) { identity = 0; break; }
+  if (order_out[i] != i) {
+    identity = 0;
+    break;
+  }
   /* Skip both eval_order_apter64 replays when nothing moved and caller
    * neither requests stats nor needs a cycle count for cert comparison. */
   if (identity && !stats && !cycles_out) return 1;
@@ -3775,9 +3656,10 @@ static int schedule_window_apter64(const AirFunction *f,
   unsigned before_gpr = 0, before_fpr = 0, before_cyc = 0;
   eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, uops, init_rem,
                      orig_order, n, t, &before_gpr, &before_fpr, &before_cyc);
-  unsigned after_gpr = before_gpr, after_fpr = before_fpr, after_cyc = before_cyc;
+  unsigned after_gpr = before_gpr, after_fpr = before_fpr,
+      after_cyc = before_cyc;
   if (!identity)
-    eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, uops, init_rem,
+  eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, uops, init_rem,
                        order_out, n, t, &after_gpr, &after_fpr, &after_cyc);
   unsigned final_cyc = sched_accept_or_revert(
       order_out, n, before_gpr, before_fpr, before_cyc,
@@ -3787,7 +3669,10 @@ static int schedule_window_apter64(const AirFunction *f,
 }
 
 /* ---- CSR Fallback for Large Regions (64 < N <= 256) ---- */
-typedef struct { unsigned to, next; uint8_t lat; } SchedEdge;
+typedef struct {
+  unsigned to, next;
+  uint8_t lat;
+} SchedEdge;
 typedef struct {
   unsigned out_head, in_head, preds_left, succs_left;
   unsigned depth, height, slack, top_ready_cyc, bot_ready_cyc, rem_uses;
@@ -3807,7 +3692,10 @@ static int dag_add_edge(SchedDag *d, unsigned from, unsigned to, unsigned lat) {
       if (lat > d->out_edges[e].lat) {
         d->out_edges[e].lat = (uint8_t)lat;
         for (unsigned r = d->nodes[to].in_head; r != SCHED_NONE; r = d->in_edges[r].next) {
-          if (d->in_edges[r].to == from) { d->in_edges[r].lat = (uint8_t)lat; break; }
+          if (d->in_edges[r].to == from) {
+            d->in_edges[r].lat = (uint8_t)lat;
+            break;
+          }
         }
       }
       return 1;
@@ -3839,7 +3727,7 @@ static int dag_add_edge(SchedDag *d, unsigned from, unsigned to, unsigned lat) {
    stand in for the SSA operand list when tracking register pressure. Keep
    each instruction's unique in-window operand list once per window without
    capping per-instruction operand counts. */
-_Static_assert(SCHED_WINDOW_FULL <= UINT8_MAX + 1,
+_Static_assert (SCHED_WINDOW_FULL <= UINT8_MAX + 1,
                "CSR window operands must fit in a byte");
 
 /* Keep insertion order, but walk only live entries.  Candidate tie-breaking
@@ -3865,8 +3753,6 @@ static inline void ready_remove(SchedReady *q, unsigned node) {
   q->active[group] &= ~(UINT64_C(1) << (i % 64));
   if (!q->active[group]) q->groups &= ~(1u << group);
 }
-
-
 
 typedef struct {
   uint8_t stack[512];
@@ -3991,7 +3877,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
    * independent skip the conservative alias edge below. */
   const AirCirHazardCertificate *cert =
       (t->hazard_certs && block_idx < t->nhazard_certs)
-          ? &t->hazard_certs[block_idx] : NULL;
+      ? &t->hazard_certs[block_idx] : NULL;
 
   unsigned min_v = f->nvars, max_v = 0;
   for (unsigned i = 0; i < n; i++) {
@@ -4015,7 +3901,10 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
   unsigned *var_reader_next = ws->var_reader_next;
   unsigned *var_last_set = NULL, *var_reader_head = NULL;
   if (min_v < max_v) {
-    if (!sched_var_scratch_ensure(vs, f->nvars)) { free(ws); return 0; }
+    if (!sched_var_scratch_ensure(vs, f->nvars)) {
+      free(ws);
+      return 0;
+    }
     var_last_set = vs->var_last;
     var_reader_head = vs->var_reader_head;
     for (unsigned v = min_v; v < max_v; v++) {
@@ -4031,14 +3920,18 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
   win_ops_init(&win_ops);
 
   MemAccess *loads = ws->loads, *stores = ws->stores;
-  unsigned nloads = 0, nstores = 0, last_trap = SCHED_NONE, last_arg = SCHED_NONE;
+  unsigned nloads = 0, nstores = 0, last_trap = SCHED_NONE,
+      last_arg = SCHED_NONE;
   int ok = 1;
 
   for (unsigned i = 0; i < n && ok; i++) {
     unsigned gid = win_lo + i;
     const AirValue *v = &f->v[gid];
     if (!collect_window_ops(f, gid, win_lo, win_hi, &op_buf) ||
-        !win_ops_record(&win_ops, i, &op_buf)) { ok = 0; break; }
+        !win_ops_record(&win_ops, i, &op_buf)) {
+      ok = 0;
+      break;
+    }
     for (unsigned j = 0; j < op_buf.n && ok; j++) {
       unsigned op = op_buf.data[j];
       nodes[op].rem_uses++;
@@ -4055,7 +3948,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       unsigned vid = (unsigned)v->imm;
       if (var_last_set[vid] != SCHED_NONE) ok = dag_add_edge(&d, var_last_set[vid], i, 1);
       for (unsigned r = var_reader_head[vid]; r != SCHED_NONE && ok; r = var_reader_next[r])
-        ok = dag_add_edge(&d, r, i, 0);
+      ok = dag_add_edge(&d, r, i, 0);
       var_reader_head[vid] = SCHED_NONE;
       var_last_set[vid] = i;
     }
@@ -4063,25 +3956,25 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     if (mk == AIR_OP_MEM_LOAD) {
       MemAccess ma = make_mem_access(f, aa, gid, i);
       if (!ma.is_frame && last_trap != SCHED_NONE)
-        ok = dag_add_edge(&d, last_trap, i, 1);
+      ok = dag_add_edge(&d, last_trap, i, 1);
       for (unsigned s = 0; s < nstores && ok; s++)
-        if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
+      if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
-          ok = dag_add_edge(&d, stores[s].node, i,
+      ok = dag_add_edge(&d, stores[s].node, i,
                             (t->prefer_latency || mem_must_alias(aa, &ma, &stores[s])) ? 1 : 0);
       if (nloads < SCHED_MEM_TRACK_MAX) loads[nloads++] = ma;
     } else if (mk == AIR_OP_MEM_STORE) {
       MemAccess ma = make_mem_access(f, aa, gid, i);
       if (last_trap != SCHED_NONE) ok = dag_add_edge(&d, last_trap, i, 1);
       for (unsigned s = 0; s < nstores && ok; s++)
-        if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
+      if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
-          ok = dag_add_edge(&d, stores[s].node, i,
+      ok = dag_add_edge(&d, stores[s].node, i,
                             (t->prefer_latency || mem_must_alias(aa, &ma, &stores[s])) ? 1 : 0);
       for (unsigned l = 0; l < nloads && ok; l++)
-        if (mem_may_alias_counted(aa, &ma, &loads[l], stats) &&
+      if (mem_may_alias_counted(aa, &ma, &loads[l], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + loads[l].node, win_lo + i, stats))
-          ok = dag_add_edge(&d, loads[l].node, i, 0);
+      ok = dag_add_edge(&d, loads[l].node, i, 0);
       /* Transitive collapse is only sound when this store cannot be proven
        * disjoint from ANY prior or future access (see Apter-64 comment). */
       if (!cert && !ma.is_frame &&
@@ -4110,34 +4003,38 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       unsigned wnrd = 0;
       int whw = 0;
       int wide_ok = aa &&
-          air_aa_wide_op_accesses(aa, f, win_lo + i, wrds, &wnrd, &wwr, &whw) &&
-          nstores + (unsigned)whw <= SCHED_MEM_TRACK_MAX &&
-          nloads + wnrd <= SCHED_MEM_TRACK_MAX;
+      air_aa_wide_op_accesses(aa, f, win_lo + i, wrds, &wnrd, &wwr, &whw) &&
+      nstores +(unsigned)whw <= SCHED_MEM_TRACK_MAX &&
+      nloads + wnrd <= SCHED_MEM_TRACK_MAX;
       if (wide_ok) {
         if (last_trap != SCHED_NONE) ok = dag_add_edge(&d, last_trap, i, 1);
         for (unsigned s = 0; s < nstores && ok; s++) {
           int may = (whw && !air_aa_access_disjoint(&stores[s].acc, &wwr));
           for (unsigned r = 0; !may && r < wnrd; r++)
-            if (!air_aa_access_disjoint(&stores[s].acc, &wrds[r])) may = 1;
+          if (!air_aa_access_disjoint(&stores[s].acc, &wrds[r])) may = 1;
           if (may) ok = dag_add_edge(&d, stores[s].node, i, 1);
           else if (stats) stats->aa_edges_skipped++;
         }
         if (whw) {
           for (unsigned l = 0; l < nloads && ok; l++) {
             if (!air_aa_access_disjoint(&loads[l].acc, &wwr))
-              ok = dag_add_edge(&d, loads[l].node, i, 0);
+            ok = dag_add_edge(&d, loads[l].node, i, 0);
             else if (stats)
-              stats->aa_edges_skipped++;
+            stats->aa_edges_skipped++;
           }
-          MemAccess wma = {.node = i, .is_frame = (uint8_t)wwr.frame.known,
-                           .width = (uint8_t)wwr.width,
-                           .off = wwr.frame.offset, .acc = wwr};
+          MemAccess wma = {
+            .node = i, .is_frame = (uint8_t)wwr.frame.known,
+            .width = (uint8_t)wwr.width,
+            .off = wwr.frame.offset, .acc = wwr
+          };
           stores[nstores++] = wma;
         }
         for (unsigned r = 0; r < wnrd; r++) {
-          MemAccess rma = {.node = i, .is_frame = (uint8_t)wrds[r].frame.known,
-                           .width = (uint8_t)wrds[r].width,
-                           .off = wrds[r].frame.offset, .acc = wrds[r]};
+          MemAccess rma = {
+            .node = i, .is_frame = (uint8_t)wrds[r].frame.known,
+            .width = (uint8_t)wrds[r].width,
+            .off = wrds[r].frame.offset, .acc = wrds[r]
+          };
           loads[nloads++] = rma;
         }
       } else {
@@ -4146,20 +4043,23 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
         if (last_trap != SCHED_NONE) ok = dag_add_edge(&d, last_trap, i, 1);
         for (unsigned s = 0; s < nstores && ok; s++) ok = dag_add_edge(&d, stores[s].node, i, 1);
         for (unsigned l = 0; l < nloads && ok; l++) ok = dag_add_edge(&d, loads[l].node, i, 0);
-        nloads = 0; nstores = 0; stores[nstores++] = ma;
+        nloads = 0;
+        nstores = 0;
+        stores[nstores++] = ma;
       }
     } else if (mk == AIR_OP_MEM_TRAP) {
       if (last_trap != SCHED_NONE) ok = dag_add_edge(&d, last_trap, i, 1);
       for (unsigned s = 0; s < nstores && ok; s++) ok = dag_add_edge(&d, stores[s].node, i, 1);
       for (unsigned l = 0; l < nloads && ok; l++)
-        if (!loads[l].is_frame) ok = dag_add_edge(&d, loads[l].node, i, 1);
+      if (!loads[l].is_frame) ok = dag_add_edge(&d, loads[l].node, i, 1);
       last_trap = i;
     }
   }
   op_buf_free(&op_buf);
   if (!ok) {
     win_ops_free(&win_ops);
-    free(d.out_edges); free(d.in_edges);
+    free(d.out_edges);
+    free(d.in_edges);
     free(ws);
     return 0;
   }
@@ -4212,7 +4112,8 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     if (nodes[i].preds_left == 0) ready_push(top_ready, i);
     if (nodes[i].succs_left == 0) ready_push(bot_ready, i);
   }
-  bot_max_g = bot_gpr; bot_max_f = bot_fpr;
+  bot_max_g = bot_gpr;
+  bot_max_f = bot_fpr;
   unsigned top_pos = 0, bot_pos = n;
   SchedIssueState top_iss = {0, 0, {0, 0, 0}};
   SchedIssueState bot_iss = {0, 0, {0, 0, 0}};
@@ -4224,7 +4125,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     for (unsigned groups = top_ready->groups; groups; groups &= groups - 1) {
       unsigned group = (unsigned)__builtin_ctz(groups);
       for (uint64_t active = top_ready->active[group]; active; active &= active - 1) {
-        unsigned r = group * 64 + (unsigned)__builtin_ctzll(active);
+        unsigned r = group * 64 +(unsigned)__builtin_ctzll(active);
         unsigned u = top_ready->node[r];
         int dg = 0, df = 0;
         if (nodes[u].rc == RC_GPR && rem_top[u] > 0) dg++;
@@ -4251,7 +4152,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       for (unsigned groups = bot_ready->groups; groups; groups &= groups - 1) {
         unsigned group = (unsigned)__builtin_ctz(groups);
         for (uint64_t active = bot_ready->active[group]; active; active &= active - 1) {
-          unsigned r = group * 64 + (unsigned)__builtin_ctzll(active);
+          unsigned r = group * 64 +(unsigned)__builtin_ctzll(active);
           unsigned u = bot_ready->node[r];
           int dg = 0, df = 0;
           if (live_bot[u]) {
@@ -4279,7 +4180,8 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     if (!best.valid) {
       for (unsigned i = 0; i < n; i++) order_out[i] = i;
       win_ops_free(&win_ops);
-      free(d.out_edges); free(d.in_edges);
+      free(d.out_edges);
+      free(d.in_edges);
       free(ws);
       return 1;
     }
@@ -4308,7 +4210,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
         unsigned arr = top_iss.cyc + d.out_edges[e].lat;
         if (arr > nodes[v].top_ready_cyc) nodes[v].top_ready_cyc = arr;
         if (nodes[v].preds_left > 0 && --nodes[v].preds_left == 0 && !nodes[v].scheduled)
-          ready_push(top_ready, v);
+        ready_push(top_ready, v);
       }
     } else {
       order_out[--bot_pos] = u;
@@ -4335,24 +4237,29 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
         unsigned arr = bot_iss.cyc + d.in_edges[e].lat;
         if (arr > nodes[p].bot_ready_cyc) nodes[p].bot_ready_cyc = arr;
         if (nodes[p].succs_left > 0 && --nodes[p].succs_left == 0 && !nodes[p].scheduled)
-          ready_push(bot_ready, p);
+        ready_push(bot_ready, p);
       }
     }
   }
 
-  unsigned after_gpr = before_gpr, after_fpr = before_fpr, after_cyc = before_cyc;
+  unsigned after_gpr = before_gpr, after_fpr = before_fpr,
+      after_cyc = before_cyc;
   int identity = 1;
   for (unsigned i = 0; i < n; i++)
-    if (order_out[i] != i) { identity = 0; break; }
+  if (order_out[i] != i) {
+    identity = 0;
+    break;
+  }
   if (!identity)
-    eval_order_csr(&d, &win_ops, order_out, n, t,
+  eval_order_csr(&d, &win_ops, order_out, n, t,
                    &after_gpr, &after_fpr, &after_cyc);
   unsigned final_cyc = sched_accept_or_revert(
       order_out, n, before_gpr, before_fpr, before_cyc,
       after_gpr, after_fpr, after_cyc, t, 0, stats);
   if (cycles_out) *cycles_out = final_cyc;
   win_ops_free(&win_ops);
-  free(d.out_edges); free(d.in_edges);
+  free(d.out_edges);
+  free(d.in_edges);
   free(ws);
   return 1;
 }
@@ -4363,10 +4270,11 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
   if (stats) memset(stats, 0, sizeof *stats);
   if (!f || !tgt || mode == AIR_SCHED_MODE_OFF) return 1;
   if (!air_sched_target_valid(tgt)) return 0;
-  AirPassState *ps = tgt->pass_state && tgt->pass_state->f == f ? tgt->pass_state : NULL;
-  int label_sched=0;
+  AirPassState *ps = tgt->pass_state
+      && tgt->pass_state->f == f ? tgt->pass_state : NULL;
+  int label_sched = 0;
   if (!air_can_schedule(f)) {
-    if(!(f->x64_opt_flags&AIR_X64_OPT_LABEL_SCHED)||f->npins||f->has_setjmp||
+    if (!(f->x64_opt_flags&AIR_X64_OPT_LABEL_SCHED)||f->npins||f->has_setjmp||
        f->x64_gnu_setjmp||f->x64_debug||f->x64_cfi||f->bc_fail_fn||
        f->ncir_hazard_certs||tgt->nhazard_certs||!air_valid(f)||
        !air_closed_elf_labels_after_valid(f,NULL)) {
@@ -4378,7 +4286,8 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
           (f->skip_verify || air_valid(f)) &&
           air_closed_elf_labels_after_valid(f, NULL)) {
         AirAaFacts aa_facts = {0};
-        const AirAaFacts *aa = air_aa_facts_build(f, &aa_facts) ? &aa_facts : NULL;
+        const AirAaFacts *aa = air_aa_facts_build(f, &aa_facts)
+            ? &aa_facts : NULL;
         unsigned forwarded = 0;
         int ok_rle = air_aa_eliminate_redundant_loads(f, aa, &forwarded);
         air_aa_facts_dispose(&aa_facts);
@@ -4386,11 +4295,11 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
         if (stats) stats->aa_loads_forwarded = forwarded;
         if (forwarded) air_pass_invalidate(ps, AIR_MUT_VALUES | AIR_MUT_MEM);
         if (forwarded && alloc && alloc->last)
-          for (unsigned k = 0; k < f->nb; k++) air_liveness_block(f, alloc, &f->block[k]);
+        for (unsigned k = 0; k < f->nb; k++) air_liveness_block(f, alloc, &f->block[k]);
       }
       return 1;
     }
-    label_sched=1;
+    label_sched = 1;
   }
   if (!f->nb || !f->nv) return 1;
 
@@ -4404,14 +4313,14 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
     for (unsigned i = b->start; i < b->end; ++i) {
       AirValue *v = &f->v[i];
       if ((v->op != AIR_SEXT && v->op != AIR_ZEXT) || v->a < b->start || v->a >= i)
-        continue;
+      continue;
       const AirValue *copy = &f->v[v->a];
       if (copy->op != AIR_COPY || copy->a < b->start || copy->a >= v->a ||
           (v->aux != 1 && v->aux != 2 && v->aux != 4))
-        continue;
+      continue;
       unsigned bits = (unsigned)v->aux * 8u;
       if (air_int_width(copy->type) < bits || air_int_width(f->v[copy->a].type) < bits)
-        continue;
+      continue;
       v->a = copy->a;
       changed = 1;
     }
@@ -4423,9 +4332,10 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
   if (peeled) air_pass_invalidate(ps, AIR_MUT_VALUES);
 
   uint8_t in_loop_buf[256];
-  uint8_t *in_loop = loop_hint ? NULL : f->nb <= sizeof in_loop_buf ? in_loop_buf : (uint8_t *)malloc(f->nb);
+  uint8_t *in_loop = loop_hint ? NULL : f->nb <= sizeof in_loop_buf
+      ? in_loop_buf : (uint8_t *)malloc(f->nb);
   if (!loop_hint&&!in_loop) return 0;
-  const uint8_t *loops=loop_hint?loop_hint:in_loop;
+  const uint8_t *loops = loop_hint ? loop_hint : in_loop;
   /* Reverse suffix-min computes the exact backward-edge loop span mask
    * (exists k >= i with backward JMP/JNZ target[k] <= i) plus max_blk_len
    * in Theta(B) time and O(1) extra space instead of O(B^2). */
@@ -4434,7 +4344,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
     const AirBlock *b = &f->block[k];
     unsigned len = b->end - b->start;
     if (len > max_blk_len) max_blk_len = len;
-    if(!loop_hint) {
+    if (!loop_hint) {
       if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) &&
           b->target <= k && b->target < min_tgt) min_tgt = b->target;
       if (b->exit == AIR_JNZ) {
@@ -4444,7 +4354,10 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
       in_loop[k] = min_tgt <= k;
     }
   }
-  if (max_blk_len < 4) { if (in_loop&&in_loop!=in_loop_buf) free(in_loop); return 1; }
+  if (max_blk_len < 4) {
+    if (in_loop&&in_loop!=in_loop_buf) free(in_loop);
+    return 1;
+  }
 
   /* Opt-in pointer-root facts: restrict-root disambiguation in the memory
    * dependence edges and redundant-load elimination. Without the knob the
@@ -4452,7 +4365,8 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
    * yields an empty set (all roots unknown) when there is no restrict info. */
   AirAaFacts aa_facts = {0};
   const AirAaFacts *aa = NULL;
-  int strict_alias = !label_sched && (f->x64_opt_flags & AIR_X64_OPT_STRICT_ALIAS) != 0;
+  int strict_alias = !label_sched
+      && (f->x64_opt_flags & AIR_X64_OPT_STRICT_ALIAS) != 0;
   if (strict_alias) {
     if (ps) aa = air_ps_aa(ps);
     else if (air_aa_facts_build(f, &aa_facts)) aa = &aa_facts;
@@ -4472,12 +4386,13 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
      * missing snapshot stays missing (the scheduler only uses it for
      * pressure estimates). */
     if (forwarded && alloc && alloc->last)
-      for (unsigned k = 0; k < f->nb; k++) air_liveness_block(f, alloc, &f->block[k]);
+    for (unsigned k = 0; k < f->nb; k++) air_liveness_block(f, alloc, &f->block[k]);
   }
 
   unsigned old_to_new_buf[128], last_use_buf[128];
   AirValue tmp_v_buf[128];
-  unsigned *old_to_new = max_blk_len <= 128 ? old_to_new_buf : (unsigned *)malloc(max_blk_len * sizeof *old_to_new);
+  unsigned *old_to_new = max_blk_len <= 128
+      ? old_to_new_buf : (unsigned *)malloc(max_blk_len * sizeof *old_to_new);
   AirValue *tmp_v = max_blk_len <= 128 ? tmp_v_buf : (AirValue *)malloc(max_blk_len * sizeof *tmp_v);
   unsigned *last_use = max_blk_len <= 128 ? last_use_buf : (unsigned *)malloc(max_blk_len * sizeof *last_use);
   if (!old_to_new || !tmp_v || !last_use) {
@@ -4507,13 +4422,13 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
     if (len < 4) continue;
     if (stats) stats->blocks_considered++;
 
-    AirSchedTarget effective=*tgt;
-    if(pressure){
-      unsigned g=pressure[k].gpr,h=pressure[k].fpr;
-      effective.gpr_limit=g<effective.gpr_limit?effective.gpr_limit-g:1;
-      effective.fpr_limit=h<effective.fpr_limit?effective.fpr_limit-h:1;
+    AirSchedTarget effective = *tgt;
+    if (pressure) {
+      unsigned g = pressure[k].gpr, h = pressure[k].fpr;
+      effective.gpr_limit = g < effective.gpr_limit ? effective.gpr_limit-g : 1;
+      effective.fpr_limit = h < effective.fpr_limit ? effective.fpr_limit-h : 1;
     }
-    const AirSchedTarget *window_target=&effective;
+    const AirSchedTarget *window_target = &effective;
     int is_hot = 0;
     if (f->block_counts) {
       uint32_t entry_cnt = f->block_counts[0];
@@ -4527,7 +4442,8 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
       /* Decouple loop hotness from f->is_aot in EGRAPH mode so cold AOT
        * setup/error blocks still get AEGraph peepholes but skip O(n^2) list
        * scheduling on OoO targets; AIR_SCHED_MODE_FULL keeps explicit full AOT. */
-      is_hot = pressure ? pressure[k].hot : (loops[k] || (f->is_aot && mode == AIR_SCHED_MODE_FULL));
+      is_hot = pressure ? pressure[k].hot : (loops[k]
+          || (f->is_aot && mode == AIR_SCHED_MODE_FULL));
     }
 
     if (mode == AIR_SCHED_MODE_FAST && !is_hot && len > 64) {
@@ -4568,7 +4484,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
         unsigned reg_end = pos_in_blk + 1;
         while (reg_end < len &&
                classify_mem(f, &f->v[b->start + reg_end]) != AIR_OP_MEM_BARRIER)
-          reg_end++;
+        reg_end++;
         for (unsigned ws = pos_in_blk; ws < reg_end && ok; ) {
           unsigned we = ws + eg_win_max < reg_end ? ws + eg_win_max : reg_end;
           unsigned saved = 0;
@@ -4579,7 +4495,10 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
                                                window_target, last_use + ws + shift,
                                                b->start + we + shift, &eg_scratch,
                                                &saved, stats);
-            if (eg_rc < 0) { ok = 0; break; }
+            if (eg_rc < 0) {
+              ok = 0;
+              break;
+            }
             if (eg_rc > 0) {
               egraph_changed = 1;
               if (saved > 0) {
@@ -4644,7 +4563,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
       unsigned reg_end = pos_in_blk + 1;
       while (reg_end < len &&
              classify_mem(f, &f->v[b->start + reg_end]) != AIR_OP_MEM_BARRIER)
-        reg_end++;
+      reg_end++;
       for (unsigned ws = pos_in_blk; ws < reg_end && ok; ws += win_max) {
         unsigned we = ws + win_max < reg_end ? ws + win_max : reg_end;
         unsigned wlen = we - ws;
@@ -4653,7 +4572,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
          * AA/RLE and AEGraph peepholes above; skip the O(n^2) list scheduler
          * on cold setup/error blocks (keeps hot loops + in-order + FULL). */
         if (!window_target->prefer_latency && mode == AIR_SCHED_MODE_EGRAPH && !is_hot)
-          continue;
+        continue;
         if ((mode == AIR_SCHED_MODE_FAST ||
              (!window_target->prefer_latency && mode == AIR_SCHED_MODE_EGRAPH)) &&
             wlen <= SCHED_WINDOW_FULL && !window_target->hazard_certs) {
@@ -4667,7 +4586,8 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
            * In-order / VLIW targets (prefer_latency: RV64, E2K) still schedule
            * whenever multi-cycle ops are present. */
           int has_multi_cycle = 0;
-          uint8_t die_g[SCHED_WINDOW_FULL] = {0}, die_f[SCHED_WINDOW_FULL] = {0};
+          uint8_t die_g[SCHED_WINDOW_FULL] = {0},
+              die_f[SCHED_WINDOW_FULL] = {0};
           int live_g = 0, live_f = 0, peak_g = 0, peak_f = 0;
           unsigned wlo = b->start + ws, whi = b->start + we;
           for (unsigned idx = 0; idx < wlen; idx++) {
@@ -4695,28 +4615,29 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
             live_f -= die_f[idx];
           }
           int ooo_under_budget = !window_target->prefer_latency &&
-                                 peak_g <= (int)window_target->gpr_limit &&
-                                 peak_f <= (int)window_target->fpr_limit;
+          peak_g <= (int)window_target->gpr_limit &&
+          peak_f <= (int)window_target->fpr_limit;
           int ino_trivial = window_target->prefer_latency && !has_multi_cycle &&
-                            peak_g + 3 < (int)window_target->gpr_limit &&
-                            peak_f + 3 < (int)window_target->fpr_limit;
+          peak_g + 3 < (int)window_target->gpr_limit &&
+          peak_f + 3 < (int)window_target->fpr_limit;
           if (ooo_under_budget || ino_trivial) {
             if (stats) {
               if ((unsigned)peak_g > stats->peak_gpr_before)
-                stats->peak_gpr_before = (unsigned)peak_g;
+              stats->peak_gpr_before = (unsigned)peak_g;
               if ((unsigned)peak_g > stats->peak_gpr_after)
-                stats->peak_gpr_after = (unsigned)peak_g;
+              stats->peak_gpr_after = (unsigned)peak_g;
               if ((unsigned)peak_f > stats->peak_fpr_before)
-                stats->peak_fpr_before = (unsigned)peak_f;
+              stats->peak_fpr_before = (unsigned)peak_f;
               if ((unsigned)peak_f > stats->peak_fpr_after)
-                stats->peak_fpr_after = (unsigned)peak_f;
+              stats->peak_fpr_after = (unsigned)peak_f;
             }
             continue;
           }
         }
         unsigned skipped_before = stats ? stats->cert_edges_skipped : 0;
         unsigned cyc = 0;
-        unsigned *cyc_ptr = (window_target->hazard_certs && k < window_target->nhazard_certs) ? &cyc : NULL;
+        unsigned *cyc_ptr = (window_target->hazard_certs
+            && k < window_target->nhazard_certs) ? &cyc : NULL;
         if (wlen <= SCHED_APTER_MAX) {
           ok = schedule_window_apter64(f, alloc, window_aa, k, b->start + ws, b->start + we,
                                        window_target, last_use, bidir, boost_exit,
@@ -4735,20 +4656,23 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
           base.hazard_certs = NULL;
           base.nhazard_certs = 0;
           if (wlen <= SCHED_APTER_MAX)
-            ok = schedule_window_apter64(f, alloc, window_aa, k, b->start + ws, b->start + we,
+          ok = schedule_window_apter64(f, alloc, window_aa, k, b->start + ws, b->start + we,
                                          &base, last_use, bidir, boost_exit,
                                          &var_scratch, order_alt, NULL, &cyc_alt);
           else
-            ok = schedule_window_csr(f, alloc, window_aa, k, b->start + ws, b->start + we,
+          ok = schedule_window_csr(f, alloc, window_aa, k, b->start + ws, b->start + we,
                                      &base, last_use, bidir, boost_exit,
                                      &var_scratch, order_alt, NULL, &cyc_alt);
           if (ok && cyc_alt <= cyc)
-            memcpy(order, order_alt, wlen * sizeof *order);
+          memcpy(order, order_alt, wlen * sizeof *order);
         }
         if (!ok) break;
         int ident = 1;
         for (unsigned pos = 0; pos < wlen; pos++)
-          if (order[pos] != pos) { ident = 0; break; }
+        if (order[pos] != pos) {
+          ident = 0;
+          break;
+        }
         if (!ident) {
           if (!tmp_ready) {
             for (unsigned i = 0; i < len; i++) {
@@ -4775,9 +4699,9 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
       memcpy(f->v + b->start, tmp_v, len * sizeof *tmp_v);
       sched_remap_operands(f, b->start, b->end, b->start, b->end, 0, old_to_new);
       if (air_exit_has_value(b->exit))
-        b->result = sched_remap_id(b->result, b->start, b->end, 0, old_to_new);
+      b->result = sched_remap_id(b->result, b->start, b->end, 0, old_to_new);
       if (alloc && alloc->last)
-        air_liveness_block(f, alloc, b);
+      air_liveness_block(f, alloc, b);
     }
   }
 
@@ -4786,7 +4710,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
     if (alloc && alloc->last) {
       memset(alloc->last + f->nv, 0, (size_t)compacted * sizeof *alloc->last);
       if (alloc->uses)
-        memset(alloc->uses + f->nv, 0, (size_t)compacted * sizeof *alloc->uses);
+      memset(alloc->uses + f->nv, 0, (size_t)compacted * sizeof *alloc->uses);
     }
   }
   sched_var_scratch_free(&var_scratch);
@@ -4798,11 +4722,11 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
   air_aa_facts_dispose(&aa_facts);
   if (ps) {
     if (any_reordered || any_egraph || compacted)
-      air_pass_invalidate(ps, AIR_MUT_VALUES | AIR_MUT_MEM);
+    air_pass_invalidate(ps, AIR_MUT_VALUES | AIR_MUT_MEM);
     else if (rle_forwarded)
-      air_pass_invalidate(ps, AIR_MUT_VALUES | AIR_MUT_MEM);
+    air_pass_invalidate(ps, AIR_MUT_VALUES | AIR_MUT_MEM);
   }
-  if(ok&&label_sched)ok=air_valid(f)&&air_closed_elf_labels_after_valid(f,NULL);
+  if (ok&&label_sched)ok = air_valid(f) && air_closed_elf_labels_after_valid(f,NULL);
   return ok;
 }
 

@@ -72,7 +72,7 @@ cc_library(
     deps = [":headers"],
 )
 
-AIR_INTERNAL_HDRS = glob(["src/*.h", "src/*.inc"])
+AIR_INTERNAL_HDRS = glob(["src/*.h", "src/*.inc", "src/arch/*/sched_model.inc"])
 
 # Shared core sources for every codegen slice.
 AIR_CORE_SRCS = [
@@ -104,7 +104,7 @@ AIR_CODEGEN_SRCS = AIR_NATIVE_COMMON_SRCS + [
     "src/x64_win64.c",
 ]
 
-AIR_SRCS = glob(["src/*.c", "src/*.h", "src/*.inc"], exclude = ["src/reflect.c"])
+AIR_SRCS = glob(["src/*.c"], exclude = ["src/reflect.c"]) + AIR_INTERNAL_HDRS
 
 cc_library(
     name = "air_codegen",
