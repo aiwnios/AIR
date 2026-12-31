@@ -432,6 +432,12 @@ static void parse(Options *o, const Args *a) {
             if (eq(s,"-std=holyc")) o->holyc=true;
         }
         else if (prefix(s,"-fgnuc-version=")) gnu_profile(o,s);
+        else if (prefix(s,"-fvisibility=")) {
+            const char *mode=s+strlen("-fvisibility=");
+            if(!eq(mode,"default")&&!eq(mode,"hidden")&&!eq(mode,"internal")&&!eq(mode,"protected"))
+                error("invalid -fvisibility= mode (expected default, hidden, internal or protected)",s);
+            push(&o->frontend,s);
+        }
         else if (prefix(s,"-mabi=")) {
             o->x64_abi=s;
         }
@@ -1577,6 +1583,7 @@ static void help(void) {
          "  --[no-]air-regional-split        Cost-based regional live-range splitting (aggressive default)\n"
          "  --[no-]air-c-direct-risc-frame-offsets   Direct typed frame offsets, native AArch64/RV64 C (aggressive default)\n"
          "  --[no-]air-cross-edge-transfers  Native resident scalar phi-edge transfers (aggressive default)\n"
+         "  -fvisibility={default,hidden,internal,protected}   ELF definition visibility\n"
          "  --air-global-ssa / --no-air-global-ssa   Opt-in small leaves at -O1; default at -O2/-O3\n"
          "  --air-licm / --no-air-licm               Guarded pure loop hoisting at -O2/-O3\n"
          "  --air-remat / --no-air-remat             Rematerialize cheap spills (default at -O1+)\n"

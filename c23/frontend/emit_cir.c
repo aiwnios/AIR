@@ -1565,7 +1565,7 @@ static bool cclassify_direct_scalars(const CirModule *m,const Var *fn,const Type
   return fn_barrier;
 }
 
-void fe_lower_cir(CirModule *m,Var *globals){
+void fe_lower_cir(CirModule *m,Var *globals,FeVisibility default_visibility){
   const char *zero_mask=getenv("AIR_C23_EXPERIMENT_BITFIELD_ZERO_MASK");
   bool omit_zero_bitfield_bytes=zero_mask&&!strcmp(zero_mask,"1")&&
       !m->kernel_image&&!m->llvm_source_name;
@@ -1586,9 +1586,22 @@ void fe_lower_cir(CirModule *m,Var *globals){
     /* The later native CIR byte rules decline modules with file assembly. */
     if(v->kind==V_MODULE_ASM)m->native_byte_loops=false;
     const FeAttrs *va=fe_var_attrs(v);
-    if((v->kind==V_FUNCTION||v->kind==V_OBJECT)&&!v->internal&&va&&va->visibility)
-      cir_add_visibility(m,(CirVisibility){linkname(v),va->visibility,
-        va->weak&&!v->defined},v->loc);
+    if((v->kind==V_FUNCTION||v->kind==V_OBJECT)&&!v->internal){
+      FeVisibility visibility=va?va->visibility:FE_VIS_NONE;
+      /* GCC's TU default applies to emitted definitions, including tentative
+         object definitions and aliases. It does NOT turn unrelated external
+         declarations into local-binding references. A C inline-only body is
+         likewise not an ELF definition. Explicit declaration attributes win
+         even when the default is hidden. Keep them distinct from the option
+         for source attribute queries. */
+      if(visibility==FE_VIS_NONE&&default_visibility!=FE_VIS_DEFAULT&&
+         default_visibility!=FE_VIS_NONE&&
+         (fe_var_link_alias(v)||(v->defined&&!v->external&&!v->inline_only)))
+        visibility=default_visibility;
+      if(visibility!=FE_VIS_NONE)
+        cir_add_visibility(m,(CirVisibility){linkname(v),visibility,
+          va&&va->weak&&!v->defined},v->loc);
+    }
   }
   for(const Var *v=globals;v;v=v->next){
     fe_reflect_declaration(v);

@@ -1247,6 +1247,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_x64_gotpcrelx COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_gotpcrelx.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       set_tests_properties(air_c23_x64_gotpcrelx PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+      add_test(NAME air_c23_elf_default_visibility COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/elf_default_visibility.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      set_tests_properties(air_c23_elf_default_visibility PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
       add_test(NAME air_c23_x64_tls_symbol_alias COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_tls_symbol_alias.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       set_tests_properties(air_c23_x64_tls_symbol_alias PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)

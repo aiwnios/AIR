@@ -474,7 +474,7 @@ void cir_optimize_unreachable_branches(CirModule *m);
 void cir_optimize_source_unreachable_branches(CirModule *m);
 void cir_dump(FILE *out, const CirModule *m);
 /* Distinct production passes. */
-void fe_lower_cir(CirModule *m, Var *globals);
+void fe_lower_cir(CirModule *m, Var *globals, FeVisibility default_visibility);
 unsigned cir_lto_signature(const Type *ft);
 int cir_lto_export(FILE *out,const CirModule *m);
 int cir_thin_export(FILE *out,const CirModule *m);

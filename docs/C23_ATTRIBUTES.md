@@ -110,3 +110,28 @@ by native C to force an RBP chain need not block private entry-local promotion.
 The reservation and the physical frame remain. The compiler does not grant
 ordinary-SysV aggregate or incoming-register permissions to the handler.
 Use `--no-air-tail-framed-locals` to veto just this case.
+
+### ELF translation-unit visibility defaults
+
+`aircc -fvisibility={default,hidden,internal,protected}` selects the
+visibility of externally linked function and object **definitions** in
+this translation unit, including tentative object definitions and aliases.
+The last option wins. Explicit visibility attributes on any redeclaration
+override the flag; `static` symbols retain local binding and ordinary
+`extern`-only declarations (including inline-only definitions) are not
+implicitly hidden. This matches the relevant GCC C behavior: external
+library imports keep their interposition and weak-undefined semantics,
+while explicit hidden cross-TU declarations can bind within the linked
+image. Headers that export a shared-library API should mark the API with
+`__attribute__((visibility("default")))` even in a hidden-default build.
+
+The frontend stores effective visibility in the existing CIR symbol records,
+not the source attribute set, so declaration attribute queries still describe
+only the source declaration. ELF assembly and the integrated assembler reuse
+those records for symbol visibility and for the pre-existing local address
+and TLS proofs; PIC shared libraries use the ordinary dynamic TLS model.
+Non-default visibility is rejected for non-ELF code generation. This does
+not implement `#pragma GCC visibility` or change the advertised GNU version.
+
+See `tests/c23/elf_default_visibility.py` for GCC symbol-table comparison,
+PIE/shared-library linking, dynamic export/interposition and TLS checks.

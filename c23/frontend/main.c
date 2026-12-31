@@ -154,6 +154,7 @@ int airc23_fe_main(int argc,char **argv) {
 int main(int argc,char **argv) {
 #endif
   FeOptions o={.c23=true,.gnu=true,.hosted=true};
+  FeVisibility default_visibility=FE_VIS_DEFAULT;
   const char *in=NULL,*out="-",*depout=NULL,*target=NULL,*ignored_debug=NULL;
   const char *airbc_entry=NULL;
   bool emit_llvm_ir=false,emit_air_bc=false;
@@ -274,6 +275,14 @@ int main(int argc,char **argv) {
       o.c2y=standard && !strcmp(standard,"202500L");
       o.c23=o.c2y || (standard && !strcmp(standard,"202311L"));
     } else if (pref(a,"-fgnuc-version=")) parse_gnuc_version(&o,a+15);
+    else if (pref(a,"-fvisibility=")) {
+      const char *mode=a+strlen("-fvisibility=");
+      if(!strcmp(mode,"default"))default_visibility=FE_VIS_DEFAULT;
+      else if(!strcmp(mode,"hidden"))default_visibility=FE_VIS_HIDDEN;
+      else if(!strcmp(mode,"internal"))default_visibility=FE_VIS_INTERNAL;
+      else if(!strcmp(mode,"protected"))default_visibility=FE_VIS_PROTECTED;
+      else fe_error((SrcLoc){0},"invalid -fvisibility= mode '%s'",mode);
+    }
     else if (!strcmp(a,"-o")) out=argument(argc,argv,&i);
     else if(!strcmp(a,"-g"))debug=true;
     else if(!strcmp(a,"-g0"))debug=false;
@@ -787,6 +796,9 @@ int main(int argc,char **argv) {
   if(airbc_entry&&!emit_air_bc)fe_error((SrcLoc){0},"--airbc-entry requires AIRBC compilation");
   if(o.target==FE_TARGET_AIRBC&&!emit_air_bc&&!preprocess&&!syntax&&!dep_only&&!dump_cir)
     fe_error((SrcLoc){0},"AIRBC C code generation requires --emit-air-bc");
+  if(default_visibility!=FE_VIS_DEFAULT&&!preprocess&&!syntax&&!dep_only&&
+     (o.holyc||o.jit||o.target==FE_TARGET_AIRBC||o.target==FE_TARGET_WASM32||o.target==FE_TARGET_WASM64))
+    fe_error((SrcLoc){0},"non-default -fvisibility= requires ELF C output");
   if (o.keep_comments && !preprocess) fe_error((SrcLoc){0},"-C requires -E");
   if (o.dump_macros && !preprocess) fe_error((SrcLoc){0},"-dM requires -E");
   fe_diagnostics(o.quiet,o.werror);
@@ -1417,7 +1429,7 @@ int main(int argc,char **argv) {
   module.sroa_record_snapshot=opt_tier==3&&cir_options.scoped_mem2reg&&
     !cir_options.async_unwind&&!module.lto&&
     air_features_test(&cir_options.features,AIR_OPT_FEATURE_C_SROA_SNAPSHOT);
-  fe_lower_cir(&module,program);
+  fe_lower_cir(&module,program,default_visibility);
   /* Reuse upstream branch/empty-forwarder discovery, but admit only
      explicit source UB terminators in the source-owned proof path. */
   if((cir_options.vplan_early_canonicalize&&o.distinct_unreachable&&cir_options.loop_vectorize)||
