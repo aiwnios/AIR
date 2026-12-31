@@ -30,6 +30,22 @@ class ExpressionDepthTests(unittest.TestCase):
         p = self.front("int f(void) { return ((((1 + 2)))); }\n")
         self.assertEqual(p.returncode, 0, p.stderr)
 
+    def test_prefix_and_postfix_first_bytes(self):
+        r = self.front("""
+struct S { int field; };
+int id(int n) { return n; }
+int f(int *v, struct S *p, int a) {
+    struct S s = *p;
+    int x = +v<:0:> - -v[1] + id(a) + p->field + s.field;
+    int *q = &x;
+    x += *q + ~a + !a + sizeof(*q) + alignof(int) + _Alignof(int);
+    x += ++a + __alignof__(int);
+    x += a++; x += --a; x += a--;
+    return (x < a) + x;
+}
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_deep_parentheses(self):
         self.assert_bounded("int x = " + "(" * 10000 + "1" + ")" * 10000 + ";\n")
 

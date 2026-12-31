@@ -16,10 +16,10 @@ int main(void){ return (x == 18446744073709551615ULL) && (y == 92233720368547758
 
 @unittest.skipUnless(CC, "set AIR_C23_FRONTEND to the standalone frontend or aircc")
 class DecimalLiteralRangeTests(unittest.TestCase):
-    def compile(self, *options):
+    def compile(self, *options, source=SOURCE):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "lit.c"
-            path.write_text(SOURCE)
+            path.write_text(source)
             return sp.run([CC, "-fsyntax-only", *options, path],
                           capture_output=True, text=True, timeout=60)
 
@@ -27,6 +27,22 @@ class DecimalLiteralRangeTests(unittest.TestCase):
         run = self.compile()
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("so large that it is unsigned", run.stderr)
+
+    def test_decimal_fast_path_keeps_base_type_and_suffix_boundaries(self):
+        src = """
+_Static_assert(_Generic(0, int: 1, default: 0) && 0 == 00, "");
+_Static_assert(_Generic(2147483647, int: 1, default: 0), "");
+_Static_assert(_Generic(2147483648, long: 1, default: 0), "");
+_Static_assert(2147483647 == 0x7fffffff && 010 == 8, "");
+_Static_assert(123U == 123 && 123ULL == 123, "");
+_Static_assert(1e2 == 100 && 2.5 * 2 == 5, "");
+"""
+        result = self.compile("-std=c23", source=src)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for token in ("09", "1w", "2147483648foo", "18446744073709551616"):
+            with self.subTest(token=token):
+                result = self.compile(source=f"int x = {token};")
+                self.assertNotEqual(result.returncode, 0)
 
     def test_pedantic_errors_rejects_large_decimal(self):
         run = self.compile("-pedantic-errors")

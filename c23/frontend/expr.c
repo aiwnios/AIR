@@ -357,7 +357,17 @@ static void floating_imaginary_extension(Parser *p,SrcLoc at){
     if((pedantic&&o->pedantic_errors)||o->werror)fe_semantic_error(at,"%s",m);
     else fe_warn(at,"%s",m);
 }
+/* Unsuffixed decimal literals representable as int need no suffix or
+   floating-point parser. A leading zero with more digits is not decimal. */
 static Expr *number(Parser *p,Tok t){
+    const char *d=t.text;
+    if (*d>='0' && *d<='9' && (*d!='0' || !d[1])){
+        uint32_t v=0;
+        do {
+            v=v*10u+(unsigned)(*d++-'0');
+            if(!*d && v<=INT32_MAX)return integer(t.loc,sint(),v);
+        } while(v<=(uint32_t)INT32_MAX/10u && *d>='0' && *d<='9');
+    }
     const char *s=t.text;
     bool c23=!p->options||p->options->c23,gnu=p->options&&p->options->gnu;
     bool hex=s[0]=='0'&&(s[1]=='x'||s[1]=='X');
@@ -2587,6 +2597,11 @@ static Expr *posit_printf_args(Parser *p, Expr *raw) {
 
 static Expr *postfix(Parser *p,Expr *a){
     for(;;){Tok t=p_peek(p);
+        /* Includes <: as an alternate spelling for [. */
+        switch(t.text?t.text[0]:0){
+        case '(': case '[': case '<': case '.': case '-': case '+': break;
+        default: return a;
+        }
         if(p_accept(p,"(")){
             bool nested=p_nested_designator(a);
             bool posit_direct=a->kind==X_VAR&&a->var->kind==V_FUNCTION&&fe_posit_signature(a->type);
@@ -2802,6 +2817,13 @@ static Expr *compound_literal(Parser *p,Type *t,unsigned sc,bool unevaluated){
 }
 static Expr *unary_inner(Parser *p){
     Tok t=p_peek(p);
+    /* Most operands are primaries. Only these first bytes can introduce
+       unary operators (including named GNU extensions). */
+    switch(t.text?t.text[0]:0){
+    case '_': case 'a': case 's': case '+': case '-': case '~':
+    case '!': case '&': case '*': break;
+    default: return postfix(p,primary(p));
+    }
     if(fe_eq(t,"__real")||fe_eq(t,"__real__")||fe_eq(t,"__imag")||fe_eq(t,"__imag__")){
         p_next(p);Expr *z=cast(p);
         if(z->type->kind!=TY_COMPLEX)fe_error(t.loc,"complex component selection requires a complex operand");
