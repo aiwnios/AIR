@@ -62,6 +62,28 @@ static int token_layout_probe(void) {
      fe_token_expansion_column(&old)!=UINT32_MAX-1u)return 17;
   fe_token_set_expansion(&old,0,0);
   if(fe_token_hash(&old)!=UINT32_MAX||old.expansion_kind!=FE_EXP_NONE)return 18;
+
+  /* A reused line buffer need not contain zeroes. Plain lexing must initialize
+   * all logical token metadata, for spaced and unspaced tokens alike. */
+  const char *spelling[]={"alpha","+","12",";"};
+  const unsigned kind[]={T_IDENT,T_PUNCT,T_NUMBER,T_PUNCT};
+  const unsigned col[]={1,6,8,10};
+  Tok slots[8];
+  memset(slots,0xff,sizeof slots);
+  Tokens line={.data=slots,.cap=8};
+  FeLexCursor cur;
+  fe_lex_cursor_init(&cur,"reuse.c","alpha+ 12;\n",false,false);
+  unsigned end=0;
+  if(!fe_lex_next_line(&cur,&line,NULL,0,NULL,&end)||line.len!=4)return 19;
+  for(unsigned i=0;i<4;i++){
+    const Tok *v=&line.data[i];
+    if(v->kind!=kind[i]||v->spaced!=(i==2)||v->pack||v->x64_isa||
+       v->source_start||v->system_header||v->has_spelling||v->unused_flags||
+       v->expansion_kind!=FE_EXP_NONE||strcmp(v->text,spelling[i])||
+       v->hash!=(i==0?fe_name_hash("alpha"):0)||
+       strcmp(v->loc.path,"reuse.c")||v->loc.line!=1||v->loc.column!=col[i])return 20;
+  }
+  fe_lex_cursor_free(&cur);
   return 0;
 }
 int main(int argc, char **argv) {

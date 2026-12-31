@@ -227,20 +227,15 @@ static const unsigned char lex_dispatch[256] = {
   ['z'] = LD_IDENT,
 };
 
-/* Write a plain non-expanded token directly into destination storage without
- * constructing and copying a token stack temporary or doing a bitfield RMW. */
+/* Every byte before hash is the token kind, pragma state, or packed flags.
+ * Copy a compiler-initialized prefix: this respects the target's bitfield
+ * layout and avoids loading stale flags just to clear them one by one. */
 static inline void lex_write_tok(Tok *t, uint8_t kind, uint32_t hash,
                                  const char *text, const char *path,
                                  unsigned line, unsigned col, bool spaced) {
+  static const Tok fresh[2] = {{0}, {.spaced = 1}};
+  memcpy(t, &fresh[spaced], offsetof(Tok, hash));
   t->kind = kind;
-  t->pack = 0;
-  t->x64_isa = 0;
-  t->spaced = spaced;
-  t->source_start = 0;
-  t->system_header = 0;
-  t->has_spelling = 0;
-  t->expansion_kind = FE_EXP_NONE;
-  t->unused_flags = 0;
   t->hash = hash;
   t->text = text;
   t->loc.path = path;
@@ -504,8 +499,8 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
     unsigned dispatch = lex_dispatch[c];
     if (dispatch == LD_IDENT) {
       const char *q = p + 1;
-      while (lex_char_tab[(unsigned char)*q]) ++q;
-      unsigned char stop = (unsigned char)*q;
+      unsigned char stop;
+      while (lex_char_tab[stop = *(const unsigned char *)q]) ++q;
       size_t len = (size_t)(q - p);
       if (stop < 128 && stop != '\\' && stop != '$' &&
           !(len <= 2 && (stop == '\'' || stop == '"'))) {
@@ -592,8 +587,8 @@ bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
     }
     case LD_DIGIT: {
       const char *q = p + 1;
-      while (lex_char_tab[(unsigned char)*q]) ++q;
-      unsigned char stop = (unsigned char)*q;
+      unsigned char stop;
+      while (lex_char_tab[stop = *(const unsigned char *)q]) ++q;
       if (stop != '.' && stop != '\'' && stop != '+' && stop != '-' && stop < 128) {
         size_t len = (size_t)(q - p);
         Tok *t; LEX_NEXT_SLOT(t);
