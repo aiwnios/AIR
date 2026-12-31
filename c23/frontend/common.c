@@ -149,6 +149,18 @@ FeTokenExpansion *fe_token_expansions;
 static size_t token_exp_len,token_exp_cap;
 static uint32_t token_exp_cache[4096];
 size_t fe_token_expansion_count(void){return token_exp_len;}
+/* Keep capacity changes and their diagnostics out of the cache-hit path.
+ * This TU-global cache owns immutable records, never pointers into the
+ * relocating table. Expanding one invocation typically hits many times. */
+static void grow_expansion_records(void) {
+  size_t cap=token_exp_cap?token_exp_cap*2:1024;
+  if(cap>UINT32_MAX)cap=UINT32_MAX;
+  if(cap>SIZE_MAX/sizeof(FeTokenExpansion)||cap<=token_exp_cap)
+    fe_error((SrcLoc){0},"too many macro expansion locations");
+  FeTokenExpansion *q=realloc(fe_token_expansions,cap*sizeof *q);
+  if(!q)fe_error((SrcLoc){0},"out of memory");
+  fe_token_expansions=q;token_exp_cap=cap;
+}
 uint32_t fe_token_expansion_intern(uint32_t payload,unsigned line,unsigned column){
   uint32_t key=payload*UINT32_C(0x9e3779b1)^line*UINT32_C(0x85ebca77)^column;
   key^=key>>16;
@@ -158,19 +170,14 @@ uint32_t fe_token_expansion_intern(uint32_t payload,unsigned line,unsigned colum
     const FeTokenExpansion *e=fe_token_expansions+cached-1;
     if(e->payload==payload&&e->line==line&&e->column==column)return cached-1;
   }
-  if(token_exp_len>=UINT32_MAX)
-    fe_error((SrcLoc){0},"too many macro expansion locations");
   if(token_exp_len==token_exp_cap){
-    size_t cap=token_exp_cap?token_exp_cap*2:1024;
-    if(cap>UINT32_MAX)cap=UINT32_MAX;
-    if(cap>SIZE_MAX/sizeof(FeTokenExpansion)||cap<=token_exp_cap)
+    if (token_exp_len>=UINT32_MAX)
       fe_error((SrcLoc){0},"too many macro expansion locations");
-    FeTokenExpansion *q=realloc(fe_token_expansions,cap*sizeof *q);
-    if(!q)fe_error((SrcLoc){0},"out of memory");
-    fe_token_expansions=q;token_exp_cap=cap;
+    grow_expansion_records();
   }
   uint32_t id=(uint32_t)token_exp_len++;
-  fe_token_expansions[id]=(FeTokenExpansion){payload,line,column};
+  FeTokenExpansion *e=fe_token_expansions+id;
+  e->payload=payload;e->line=line;e->column=column;
   token_exp_cache[slot]=id+1;
   return id;
 }

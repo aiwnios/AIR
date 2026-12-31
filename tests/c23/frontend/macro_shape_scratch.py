@@ -121,6 +121,17 @@ int main(void) { return 0; }
     out = sp.check_output([cc, "-std=c23", "-E", "-P", str(src)], text=True)
     assert out.split() == ["0","1","0","2","42","7","left","right",'"a','b"',"final"], out
 
+    # Crossing the inline-argument limit must not change first-use order,
+    # even with repeated/empty/unused arguments and nested function calls.
+    src.write_text(
+        "#define FOUR(a,b,c,d) d b d b a c\n"
+        "#define FIVE(a,b,c,d,e) e b e c d\n#define PASS(x) x\n"
+        "FOUR(__COUNTER__,__COUNTER__,,__COUNTER__)\n"
+        "FIVE(__COUNTER__,PASS(__COUNTER__),,__COUNTER__,PASS(__COUNTER__)) __COUNTER__\n"
+    )
+    out = sp.check_output([cc, "-std=c23", "-E", "-P", str(src)], text=True)
+    assert out.split() == ["0","1","0","1","2","3","4","3","5","6"], out
+
     # These are definition-time errors even when the macro is never used.
     # Digraph spellings must take the same validator as '#' and '##'.
     for body, diagnostic in [

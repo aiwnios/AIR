@@ -89,14 +89,20 @@ typedef struct MacroBlock {
   size_t used, capacity;
   max_align_t data[];
 } MacroBlock;
-typedef struct { const char *name, *spelling; } MacroParam;
+typedef struct {
+  const char *name, *spelling;
+  size_t uses, next; /* Number of substitutions; next parameter in first-use order. */
+} MacroParam;
 struct Macro {
   const char *name;
   bool fn, var, literal_body, simple_program;
   uint32_t name_hash; /* immutable spelling hash; normally occupies padding */
-  size_t nargs;
+  size_t nargs, literals, first_use;
   MacroParam *params;
-  Tokens body;
+  /* The body is immutable, including when a pragma restores a copied
+     header. Keep the pointer, not a resizable token vector. */
+  const Tok *body;
+  size_t body_len;
   int *ops; /* Parallel to body, with nonnegative parameter ordinals. */
   SrcLoc definition;
 };
@@ -517,7 +523,7 @@ static void install(PP *p, Macro *m) {
 }
 static bool has(Hidden *h, const char *s) {
   for (; h; h = h->next)
-    if (!strcmp(h->name, s))
+    if (h->name == s || !strcmp(h->name, s))
       return true;
   return false;
 }
@@ -1707,14 +1713,210 @@ static inline void sink_synth(PP *p,ExpandSink *s,Seq *out,Tok t,TokenKind k,con
    A substituted argument keeps its own location, a literal takes the site's. */
 static inline void expansion_token(PToken *dst, const Tok *src, Hidden *hide,
                                    const Tok *site, unsigned line, unsigned column,
-                                   bool spaced, bool literal) {
+                                   bool spaced, bool literal, uint32_t *zero_record) {
   dst->t = *src;
   if (literal) dst->t.loc = site->loc;
-  fe_token_set_expansion(&dst->t,line,column);
+  /* A simple replacement often has several punctuation tokens. All with
+     zero payload and this end position use the same immutable aux record.
+     Store its index plus one, never a pointer across table growth. */
+  if (fe_token_hash(src)==0 && (line||column) &&
+      (line!=dst->t.loc.line || column!=dst->t.loc.column)) {
+    if (!*zero_record) *zero_record=fe_token_expansion_intern(0,line,column)+1;
+    dst->t.hash=*zero_record-1;
+    dst->t.expansion_kind=FE_EXP_AUX;
+  } else fe_token_set_expansion(&dst->t,line,column);
   dst->t.system_header |= site->system_header;
   dst->t.spaced = spaced;
   dst->hide = hide;
   dst->source_token = false;
+}
+/* Keep production of a macro's replacement span separate from the
+   common token-consumer loop. The enclosing scan owns its continuation;
+   the invoker returns the next unread token (in the replacement or caller). */
+static PToken *substitute_macro(PP *p, Macro *m, PToken *n,PToken *rest,Tok t,unsigned depth) {
+  /* Each invocation owns these spans across nested argument prescans.
+     Four or fewer parameters need no temporary heap allocation. */
+  Arg inline_args[4], *a = NULL;
+  Hidden *h = n->hide;
+  bool omitted = false;
+  Tok expansion_end=t;
+  if (m->fn) {
+    size_t slots = m->nargs;
+    if (slots <= sizeof inline_args / sizeof *inline_args) {
+      a = inline_args;
+      memset(a, 0, slots * sizeof *a);
+    } else {
+      if (slots > SIZE_MAX / sizeof *a) fe_error(t.loc, "too many macro parameters");
+      a = fe_alloc(slots * sizeof *a);
+    }
+    unsigned nest = 0;
+    size_t idx = 0;
+    bool any = false;
+    for (rest = next_token(rest); rest; rest = next_token(rest)) {
+      check_source_token(p, rest);
+      /* None of these three delimiters has a digraph spelling. */
+      const char *s = rest->t.text;
+      char delimiter = *s && !s[1] ? *s : 0;
+      if (!nest && delimiter == ')')
+        break;
+      if (!nest && delimiter == ',' && (!m->var || idx + 1 < slots)) {
+        idx++;
+        any = true;
+        if (idx >= slots)
+          fe_error(t.loc, "too many arguments to %s", t.text);
+        continue;
+      }
+      if (rest->t.kind == T_COMMENT) {
+        if (!slots) continue;
+        Tok u = rest->t;
+        /* A line comment substituted into a replacement list must
+           not swallow the remaining tokens on the expansion line. */
+        if(u.text[1]=='/'){
+          size_t len=strlen(u.text);
+          char *text=fe_spell_alloc(2*len+3),*w=text;
+          *w++='/';*w++='*';
+          for(const char *q=u.text+2;*q;++q){
+            *w++=*q;if(*q=='*'&&q[1]=='/')*w++=' ';
+          }
+          *w++='*';*w++='/';*w=0;u.text=text;fe_token_set_hash(&u,0);
+        }
+        put(p, &a[idx].raw, &u, rest->hide);
+        continue;
+      }
+      if (!slots)
+        fe_error(t.loc, "unexpected argument to %s", t.text);
+      if (delimiter == '(')
+        nest++;
+      else if (delimiter == ')')
+        nest--;
+      raw_arg_token(p, &a[idx].raw, rest);
+      any = true;
+    }
+    if (!rest)
+      fe_error(t.loc, "unterminated invocation of %s", t.text);
+    size_t given = any || slots ? idx + 1 : 0;
+    if (m->var && (given + 1 == slots || (slots == 1 && !any)))
+      omitted = true;
+    if (given != slots && !(m->var && given + 1 == slots))
+      fe_error(t.loc, "too few arguments to %s", t.text);
+    h = common(p, h, rest->hide);
+    expansion_end=rest->t;
+    rest = next_token(rest);
+  }
+  /* The lookup above already excluded m from n->hide. Taking the
+   * intersection with the closing parenthesis cannot add it back. */
+  h = hide(p, h, m->name);
+  if (m->literal_body) {
+    size_t count = m->body_len;
+    if (a && a != inline_args) free(a);
+    if (!count) {
+      if (rest) rest->t.spaced |= t.spaced;
+      return rest;
+    }
+    unsigned ec=fe_token_expansion_column(&expansion_end);
+    unsigned el=ec ? fe_token_expansion_line(&expansion_end) : expansion_end.loc.line;
+    if (!ec) ec=expansion_end.loc.column;
+    /* Reusing the consumed identifier slot is valid only for object-like
+     * macros: the continuation of a function-like macro is after ')',
+     * not after its name. Re-entry preserves cross-buffer invocations. */
+    bool reuse = count == 1 && !m->fn;
+    Seq raw = {0};
+    PToken *dst = reuse ? n : span_add(p, &raw, count);
+    uint32_t zero_record=0;
+    for (size_t i = 0; i < count; ++i) {
+      const Tok *b = &m->body[i];
+      expansion_token(&dst[i], b, h, &t, el, ec, i ? b->spaced : t.spaced, true, &zero_record);
+    }
+    if (!reuse) span_end(raw.last + 1, rest);
+    return dst;
+  }
+  if (m->simple_program) {
+    /* Only parameter substitutions and literal tokens. Determine the
+       exact destination extent (before dropping empty placemarkers) while
+       visiting argument prescans in their original first-use order.
+       Repeated uses reuse their one result and unused arguments stay raw. */
+    size_t count = m->body_len, size = m->literals;
+    for (size_t op=m->first_use; op < m->nargs; op=m->params[op].next) {
+      Arg *arg=&a[op];
+      arg->expanded=prescan_arg(p,arg->raw,depth+1,&arg->borrowed);
+      size_t an=seq_len(arg->expanded), uses=m->params[op].uses;
+      if (uses!=1 && an>SIZE_MAX/uses)
+        fe_error(t.loc,"preprocessor token span too large");
+      size=string_sum(size,an*uses);
+    }
+    Seq raw = {0};
+    PToken *begin = size ? span_add(p, &raw, size) : NULL, *w = begin;
+    unsigned ec=fe_token_expansion_column(&expansion_end);
+    unsigned el=ec ? fe_token_expansion_line(&expansion_end) : expansion_end.loc.line;
+    if (!ec) ec=expansion_end.loc.column;
+    uint32_t zero_record=0;
+    bool space = false;
+    for (size_t j = 0; j < count; ++j) {
+      const Tok *body = &m->body[j];
+      int op = m->ops[j];
+      if (op < 0) {
+        expansion_token(w++, body, h, &t, el, ec, body->spaced || space, true, &zero_record);
+        space = false;
+      } else {
+        Seq a0 = a[op].expanded;
+        if (!a0.first) {
+          space |= body->spaced;
+          continue;
+        }
+        for (PToken *u = a0.first; u; u = span_next(a0, u)) {
+          bool spaced = u == a0.first ? body->spaced : u->t.spaced;
+          if (u->t.kind == T_EOF) {
+            space |= spaced;
+            continue;
+          }
+          Hidden *disabled = a[op].borrowed ? h : combine(p, u->hide, h);
+          expansion_token(w++, &u->t, disabled, &t, el, ec, spaced || space, false, &zero_record);
+          space = false;
+        }
+      }
+    }
+    if (a && a != inline_args) free(a);
+    if (rest)
+      rest->t.spaced |= space || (w == begin && t.spaced);
+    if (w != begin) {
+      begin->t.spaced = t.spaced;
+      span_end(w, rest);
+      return begin;
+    }
+    return rest;
+  }
+  Seq replacement = repl(p, m, a, t, m->body, m->ops, m->body_len, depth, omitted);
+  if (a && a != inline_args) free(a);
+  PToken *write = replacement.first;
+  bool space = false;
+  unsigned el=fe_token_expansion_column(&expansion_end)?fe_token_expansion_line(&expansion_end):expansion_end.loc.line;
+  unsigned ec=fe_token_expansion_column(&expansion_end)?fe_token_expansion_column(&expansion_end):expansion_end.loc.column;
+  for (PToken *v = replacement.first; v;) {
+    PToken *next = next_token(v);
+    if (v->t.kind != T_EOF) {
+      fe_token_set_expansion(&v->t,el,ec);
+      /* A token keeps its system-header diagnosis status when it comes
+       * from a macro body defined in one, even if the macro is expanded
+       * in ordinary source (as GCC does). */
+      v->t.system_header|=t.system_header;
+      v->t.spaced |= space;
+      space = false;
+      v->hide = combine(p, v->hide, h);
+      if (write != v) *write = *v;
+      ++write;
+    } else
+      space |= v->t.spaced;
+    v = next;
+  }
+  bool nonempty = write != replacement.first;
+  if (rest)
+    rest->t.spaced |= space || (!nonempty && t.spaced);
+  if (nonempty) {
+    replacement.first->t.spaced = t.spaced;
+    span_end(write,rest);
+    return replacement.first;
+  }
+  return rest;
 }
 static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
   if (depth > 512)
@@ -1917,186 +2119,7 @@ static Seq expand_core(PP *p, Seq input, unsigned depth, ExpandSink *sink) {
       n = rest;
       continue;
     }
-    Arg *a = NULL;
-    Hidden *h = n->hide;
-    bool omitted = false;
-    Tok expansion_end=t;
-    if (m->fn) {
-      size_t slots = m->nargs;
-      a = fe_alloc((slots + 1) * sizeof *a);
-      unsigned nest = 0;
-      size_t idx = 0;
-      bool any = false;
-      for (rest = next_token(rest); rest; rest = next_token(rest)) {
-        check_source_token(p, rest);
-        /* None of these three delimiters has a digraph spelling. */
-        const char *s = rest->t.text;
-        char delimiter = *s && !s[1] ? *s : 0;
-        if (!nest && delimiter == ')')
-          break;
-        if (!nest && delimiter == ',' && (!m->var || idx + 1 < slots)) {
-          idx++;
-          any = true;
-          if (idx >= slots)
-            fe_error(t.loc, "too many arguments to %s", t.text);
-          continue;
-        }
-        if (rest->t.kind == T_COMMENT) {
-          if (!slots) continue;
-          Tok u = rest->t;
-          /* A line comment substituted into a replacement list must
-             not swallow the remaining tokens on the expansion line. */
-          if(u.text[1]=='/'){
-            size_t len=strlen(u.text);
-            char *text=fe_spell_alloc(2*len+3),*w=text;
-            *w++='/';*w++='*';
-            for(const char *q=u.text+2;*q;++q){
-              *w++=*q;if(*q=='*'&&q[1]=='/')*w++=' ';
-            }
-            *w++='*';*w++='/';*w=0;u.text=text;fe_token_set_hash(&u,0);
-          }
-          put(p, &a[idx].raw, &u, rest->hide);
-          continue;
-        }
-        if (!slots)
-          fe_error(t.loc, "unexpected argument to %s", t.text);
-        if (delimiter == '(')
-          nest++;
-        else if (delimiter == ')')
-          nest--;
-        raw_arg_token(p, &a[idx].raw, rest);
-        any = true;
-      }
-      if (!rest)
-        fe_error(t.loc, "unterminated invocation of %s", t.text);
-      size_t given = any || slots ? idx + 1 : 0;
-      if (m->var && (given + 1 == slots || (slots == 1 && !any)))
-        omitted = true;
-      if (given != slots && !(m->var && given + 1 == slots))
-        fe_error(t.loc, "too few arguments to %s", t.text);
-      h = common(p, h, rest->hide);
-      expansion_end=rest->t;
-      rest = next_token(rest);
-    }
-    /* The lookup above already excluded m from n->hide. Taking the
-     * intersection with the closing parenthesis cannot add it back. */
-    h = hide(p, h, m->name);
-    if (m->literal_body) {
-      size_t count = m->body.len;
-      free(a);
-      if (!count) {
-        if (rest) rest->t.spaced |= t.spaced;
-        n = rest;
-        continue;
-      }
-      unsigned el=fe_token_expansion_column(&expansion_end) ? fe_token_expansion_line(&expansion_end) : expansion_end.loc.line;
-      unsigned ec=fe_token_expansion_column(&expansion_end) ? fe_token_expansion_column(&expansion_end) : expansion_end.loc.column;
-      /* Reusing the consumed identifier slot is valid only for object-like
-       * macros: the continuation of a function-like macro is after ')',
-       * not after its name. Re-entry preserves cross-buffer invocations. */
-      bool reuse = count == 1 && !m->fn;
-      Seq raw = {0};
-      PToken *dst = reuse ? n : span_add(p, &raw, count);
-      for (size_t i = 0; i < count; ++i) {
-        const Tok *b = &m->body.data[i];
-        expansion_token(&dst[i], b, h, &t, el, ec, i ? b->spaced : t.spaced, true);
-      }
-      if (!reuse) span_end(raw.last + 1, rest);
-      n = dst;
-      continue;
-    }
-    if (m->simple_program) {
-      /* Only parameter substitutions and literal tokens. Determine the
-         exact destination extent (before dropping empty placemarkers) while
-         visiting argument prescans in their original first-use order.
-         Repeated uses reuse their one result and unused arguments stay raw. */
-      size_t count = m->body.len, size = 0;
-      for (size_t j = 0; j < count; ++j) {
-        int op = m->ops[j];
-        size_t add = 1;
-        if (op >= 0) {
-          Arg *arg = &a[op];
-          if (!arg->ready) {
-            arg->expanded = prescan_arg(p, arg->raw, depth + 1, &arg->borrowed);
-            arg->ready = true;
-          }
-          add = seq_len(arg->expanded);
-        }
-        size = string_sum(size, add);
-      }
-      Seq raw = {0};
-      PToken *begin = size ? span_add(p, &raw, size) : NULL, *w = begin;
-      unsigned el =
-          fe_token_expansion_column(&expansion_end) ? fe_token_expansion_line(&expansion_end) : expansion_end.loc.line;
-      unsigned ec = fe_token_expansion_column(&expansion_end) ? fe_token_expansion_column(&expansion_end)
-                                                   : expansion_end.loc.column;
-      bool space = false;
-      for (size_t j = 0; j < count; ++j) {
-        const Tok *body = &m->body.data[j];
-        int op = m->ops[j];
-        if (op < 0) {
-          expansion_token(w++, body, h, &t, el, ec, body->spaced || space, true);
-          space = false;
-        } else {
-          Seq a0 = a[op].expanded;
-          if (!a0.first) {
-            space |= body->spaced;
-            continue;
-          }
-          for (PToken *u = a0.first; u; u = span_next(a0, u)) {
-            bool spaced = u == a0.first ? body->spaced : u->t.spaced;
-            if (u->t.kind == T_EOF) {
-              space |= spaced;
-              continue;
-            }
-            Hidden *disabled = a[op].borrowed ? h : combine(p, u->hide, h);
-            expansion_token(w++, &u->t, disabled, &t, el, ec, spaced || space, false);
-            space = false;
-          }
-        }
-      }
-      free(a);
-      if (rest)
-        rest->t.spaced |= space || (w == begin && t.spaced);
-      if (w != begin) {
-        begin->t.spaced = t.spaced;
-        span_end(w, rest);
-        n = begin;
-      } else
-        n = rest;
-      continue;
-    }
-    Seq replacement = repl(p, m, a, t, m->body.data, m->ops, m->body.len, depth, omitted);
-    free(a);
-    PToken *write = replacement.first;
-    bool space = false;
-    unsigned el=fe_token_expansion_column(&expansion_end)?fe_token_expansion_line(&expansion_end):expansion_end.loc.line;
-    unsigned ec=fe_token_expansion_column(&expansion_end)?fe_token_expansion_column(&expansion_end):expansion_end.loc.column;
-    for (PToken *v = replacement.first; v;) {
-      PToken *next = next_token(v);
-      if (v->t.kind != T_EOF) {
-        fe_token_set_expansion(&v->t,el,ec);
-        /* A token keeps its system-header diagnosis status when it comes
-         * from a macro body defined in one, even if the macro is expanded
-         * in ordinary source (as GCC does). */
-        v->t.system_header|=t.system_header;
-        v->t.spaced |= space;
-        space = false;
-        v->hide = combine(p, v->hide, h);
-        if (write != v) *write = *v;
-        ++write;
-      } else
-        space |= v->t.spaced;
-      v = next;
-    }
-    bool nonempty = write != replacement.first;
-    if (rest)
-      rest->t.spaced |= space || (!nonempty && t.spaced);
-    if (nonempty) {
-      replacement.first->t.spaced = t.spaced;
-      span_end(write,rest);
-      n = replacement.first;
-    } else n = rest;
+    n = substitute_macro(p,m,n,rest,t,depth);
   }
   return out;
 }
@@ -2140,13 +2163,13 @@ static void check_replacement(PP *p, Macro *m, Tok *v, const int *ops, size_t n,
 }
 static bool same_definition(Macro *a, Macro *b) {
   if (a->fn != b->fn || a->var != b->var || a->nargs != b->nargs ||
-      a->body.len != b->body.len)
+      a->body_len != b->body_len)
     return false;
   for (size_t i = 0; i < a->nargs; i++)
     if (strcmp(a->params[i].spelling, b->params[i].spelling))
       return false;
-  for (size_t i = 0; i < a->body.len; i++) {
-    Tok x = a->body.data[i], y = b->body.data[i];
+  for (size_t i = 0; i < a->body_len; i++) {
+    Tok x = a->body[i], y = b->body[i];
     if (strcmp(fe_spelling(x), fe_spelling(y)) || (i && x.spaced != y.spaced))
       return false;
   }
@@ -2264,14 +2287,24 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
   }
   m->literal_body = m->simple_program = true;
   bool needs_validation = false;
+  /* Construct the simple replacement's sizing recipe once, following
+     source order so prescans and their diagnostics keep that same order. */
+  size_t *next_use = &m->first_use;
+  m->first_use = m->nargs;
   if (nbody) {
-    m->body.len = m->body.cap = nbody;
-    m->body.data = body;
-    memcpy(m->body.data, ts + i, nbody * sizeof *ts);
+    m->body_len = nbody;
+    m->body = body;
+    memcpy(body, ts + i, nbody * sizeof *ts);
     m->ops = (int *)(m->params + m->nargs);
     for (size_t j = 0; j < nbody; ++j) {
-      Tok *v = m->body.data + j;
+      Tok *v = body + j;
       int op = m->ops[j] = replacement_op(m, *v);
+      if (op < 0) ++m->literals;
+      else if (!m->params[op].uses++) {
+        *next_use=op;
+        next_use=&m->params[op].next;
+        *next_use=m->nargs;
+      }
       if (op != PP_LITERAL && op != PP_COMMA) {
         m->literal_body = false;
         if (op < 0)
@@ -2287,7 +2320,7 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
      Validate complex bodies in their original order (not during expansion),
      including common %: spellings and nonvariadic __VA_* diagnostics. */
   if (needs_validation)
-    check_replacement(p, m, m->body.data, m->ops, nbody, false);
+    check_replacement(p, m, body, m->ops, nbody, false);
   Macro *old = find_macro_hash(p, m->name, m->name_hash);
   if (old && !internal && !same_definition(old, m)) {
     if (p->opt->pedantic_errors)
@@ -3612,11 +3645,11 @@ static bool expand_line_flat(PP *p, const Tok *d, size_t n, Tokens *out) {
       out_n++;
       continue;
     }
-    if (m->fn || m->var || m->body.len > 8 ||
+    if (m->fn || m->var || m->body_len > 8 ||
         m == p->date_macro || m == p->time_macro || m == p->timestamp_macro)
       return false;
-    for (size_t b = 0; b < m->body.len; ++b) {
-      const Tok *bt = &m->body.data[b];
+    for (size_t b = 0; b < m->body_len; ++b) {
+      const Tok *bt = &m->body[b];
       if (bt->kind == T_PUNCT &&
           (fe_token_eq(bt, "##") || bt->text[0] == '\'' || bt->text[0] == '"'))
         return false;
@@ -3630,7 +3663,7 @@ static bool expand_line_flat(PP *p, const Tok *d, size_t n, Tokens *out) {
       }
     }
     if (hits) hits[j] = m;
-    out_n += m->body.len;
+    out_n += m->body_len;
   }
   if (!out_n)
     return true;
@@ -3639,8 +3672,8 @@ static bool expand_line_flat(PP *p, const Tok *d, size_t n, Tokens *out) {
   for (size_t j = 0; j < n; ++j) {
     Macro *m = hits ? hits[j] : (d[j].kind == T_IDENT ? lookup_tok(p, &d[j]) : NULL);
     if (m) {
-      for (size_t b = 0; b < m->body.len; ++b) {
-        Tok t = m->body.data[b];
+      for (size_t b = 0; b < m->body_len; ++b) {
+        Tok t = m->body[b];
         t.loc = d[j].loc;
         fe_token_set_expansion(&t,d[j].loc.line,d[j].loc.column);
         t.system_header = d[j].system_header;
@@ -4194,8 +4227,8 @@ void fe_dump_macros(FILE *out) {
       }
       fputc(')', out);
     }
-    for (size_t j = 0; j < m->body.len; ++j) {
-      Tok t = m->body.data[j];
+    for (size_t j = 0; j < m->body_len; ++j) {
+      Tok t = m->body[j];
       if (!j || t.spaced)
         fputc(' ', out);
       fputs(fe_spelling(t), out);
