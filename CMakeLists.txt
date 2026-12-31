@@ -1247,6 +1247,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_x64_gotpcrelx COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_gotpcrelx.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       set_tests_properties(air_c23_x64_gotpcrelx PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+      add_test(NAME air_c23_full_visibility_index COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/full_visibility_index.py" "${CMAKE_C_COMPILER}")
+      set_tests_properties(air_c23_full_visibility_index PROPERTIES TIMEOUT 120)
       add_test(NAME air_c23_elf_default_visibility COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/elf_default_visibility.py" "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       set_tests_properties(air_c23_elf_default_visibility PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
