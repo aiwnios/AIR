@@ -3,7 +3,7 @@
 #pragma once
 #include "block_cfg.h"
 #define AIR_FLOW_EDGE_LIMIT (1u << 20)
-#define AIR_FLOW_NONE UINT32_MAX
+#define AIR_FLOW_NONE       UINT32_MAX
 
 typedef uint32_t AirBlockId;
 typedef uint32_t AirValueId;
@@ -39,34 +39,43 @@ static inline int air_flow_sparse_dispatch(const AirFunction *f) {
 /* One description of the ordered successors, including duplicate switch
  * destinations. The topology builder and scheduler epoch check share it. */
 static inline int air_flow_edge_count(const AirFunction *f,unsigned k,unsigned nt,int hub,unsigned *out) {
-  const AirBlock *b=f->block+k;unsigned n=0;
-  switch(b->exit) {
-  case AIR_RET: case AIR_TRAP: break;
-  case AIR_JNZ: n=2;break;
-  case AIR_NEXT: case AIR_JMP: n=1;break;
-  case AIR_JMPI: if(!nt)return 0;n=hub?1:nt;break;
-  case AIR_SWITCH: {
-    if(!f->switches||b->target>=f->nswitches)return 0;
-    const AirSwitch *sw=f->switches+b->target;
-    if(sw->count>=AIR_FLOW_EDGE_LIMIT||(sw->count&&!f->switch_cases)||
+  const AirBlock *b = f->block+k;
+  unsigned n = 0;
+  switch (b->exit) {
+    case AIR_RET : case AIR_TRAP : break;
+    case AIR_JNZ : n = 2;
+    break;
+    case AIR_NEXT : case AIR_JMP : n = 1;
+    break;
+    case AIR_JMPI : if (!nt)return 0;
+    n = hub ? 1 : nt;
+    break;
+    case AIR_SWITCH : {
+      if (!f->switches||b->target>=f->nswitches)return 0;
+      const AirSwitch *sw = f->switches+b->target;
+      if (sw->count>=AIR_FLOW_EDGE_LIMIT||(sw->count&&!f->switch_cases)||
        sw->start>f->nswitch_cases||sw->count>f->nswitch_cases-sw->start)return 0;
-    n=sw->count+1;break;
+      n = sw->count+1;
+      break;
+    }
+    default : return 0;
   }
-  default:return 0;
-  }
-  *out=n;return 1;
+  *out = n;
+  return 1;
 }
 static inline unsigned air_flow_edge_at(const AirFunction *f,unsigned k,unsigned j,
                                          const unsigned *targets,int hub) {
-  const AirBlock *b=f->block+k;
-  switch(b->exit) {
-  case AIR_JNZ:return j?b->target:air_jnz_false(b,k);
-  case AIR_NEXT:return k+1;
-  case AIR_JMP:return b->target;
-  case AIR_JMPI:return hub?f->nb:targets[j];
-  case AIR_SWITCH:{const AirSwitch *sw=f->switches+b->target;
-    return j?f->switch_cases[sw->start+j-1].block:sw->default_block;}
-  default:return AIR_FLOW_NONE;
+  const AirBlock *b = f->block+k;
+  switch (b->exit) {
+    case AIR_JNZ : return j ? b->target : air_jnz_false(b,k);
+    case AIR_NEXT : return k+1;
+    case AIR_JMP : return b->target;
+    case AIR_JMPI : return hub ? f->nb : targets[j];
+    case AIR_SWITCH : {
+      const AirSwitch *sw = f->switches+b->target;
+      return j ? f->switch_cases[sw->start+j-1].block : sw->default_block;
+    }
+    default : return AIR_FLOW_NONE;
   }
 }
 
@@ -75,37 +84,38 @@ static inline unsigned air_flow_edge_at(const AirFunction *f,unsigned k,unsigned
  * dominance and SCC data remain valid. Caller discards on any rejection. */
 static inline int air_flow_refresh_values(AirFlow *g,const AirFunction *f,unsigned cap,
                                             const unsigned *targets,unsigned nt) {
-  if(!g->off||!g->to||g->n!=f->nb||f->nv>cap||!f->block||(nt&&!targets))return 0;
-  unsigned end=0;
-  for(unsigned k=0;k<f->nb;++k) {
-    const AirBlock *b=f->block+k;unsigned n;
-    if(b->start!=end||b->end<b->start||b->end>f->nv||
+  if (!g->off||!g->to||g->n!=f->nb||f->nv>cap||!f->block||(nt&&!targets))return 0;
+  unsigned end = 0;
+  for (unsigned k=0;k<f->nb;++k) {
+    const AirBlock *b = f->block+k;
+    unsigned n;
+    if (b->start!=end||b->end<b->start||b->end>f->nv||
        !air_flow_edge_count(f,k,nt,0,&n)||n!=g->off[k+1]-g->off[k])return 0;
-    for(unsigned j=0;j<n;++j)if(air_flow_edge_at(f,k,j,targets,0)!=g->to[g->off[k]+j])return 0;
-    for(unsigned i=b->start;i<b->end;++i)g->block[i]=k;
-    end=b->end;
+    for (unsigned j=0;j<n;++j)if (air_flow_edge_at(f,k,j,targets,0)!=g->to[g->off[k]+j])return 0;
+    for (unsigned i=b->start;i<b->end;++i)g->block[i] = k;
+    end = b->end;
   }
-  return end==f->nv;
+  return end == f->nv;
 }
 
 static inline int air_flow_build_mode(const AirFunction *f, AirFlow *w, const unsigned *targets,
                                       unsigned nt,int compressed) {
   if (!f)
-    return 0;
+  return 0;
   unsigned n = f->nb, edges = 0;
   if (!n || n > AIR_MAX_BLOCKS || f->nv > AIR_MAX_VALUES || f->nvars > AIR_MAX_VALUES ||
       !f->block || (nt && !targets))
-    return 0;
+  return 0;
   /* The closed JMPI union is identical at every source. Share a
    * synthetic empty block (id f->nb) to avoid a Cartesian product.
    * Keep the original SSA edge order and budget when disabled. */
   int hub = nt > 1 && compressed;
   if (hub)
-    n++;
+  n++;
   w->n = n;
   w->off = calloc(4 * n + 2 + f->nv + ((2 * n + 3) / 4), sizeof *w->off);
   if (!w->off)
-    return 0;
+  return 0;
   w->roff = w->off + n + 1;
   w->block = w->roff + n + 1;
   w->queue = w->block + f->nv;
@@ -116,55 +126,55 @@ static inline int air_flow_build_mode(const AirFunction *f, AirFlow *w, const un
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     if (b->start != end || b->end < b->start || b->end > f->nv)
-      return 0;
+    return 0;
     end = b->end;
     unsigned add;
-    if(!air_flow_edge_count(f,k,nt,hub,&add))return 0;
+    if (!air_flow_edge_count(f,k,nt,hub,&add))return 0;
     if (add > AIR_FLOW_EDGE_LIMIT - edges)
-      return 0;
+    return 0;
     w->off[k] = edges;
     edges += add;
     for (unsigned i = b->start; i < b->end; i++)
-      w->block[i] = k;
+    w->block[i] = k;
   }
   if (end != f->nv)
-    return 0;
+  return 0;
   if (hub) {
     if (nt > AIR_FLOW_EDGE_LIMIT - edges)
-      return 0;
+    return 0;
     w->off[f->nb] = edges;
     edges += nt;
   }
   w->off[n] = edges;
   w->to = calloc(edges ? 2 * edges : 1, sizeof *w->to);
   if (!w->to)
-    return 0;
+  return 0;
   w->from = w->to + edges;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     unsigned j;
-    for(j=w->off[k];j<w->off[k+1];++j)
-      w->to[j]=air_flow_edge_at(f,k,j-w->off[k],targets,hub);
+    for (j=w->off[k];j<w->off[k+1];++j)
+    w->to[j] = air_flow_edge_at(f,k,j-w->off[k],targets,hub);
     for (j = w->off[k]; j < w->off[k + 1]; j++) {
       if (w->to[j] >= f->nb && !(hub && b->exit == AIR_JMPI))
-        return 0;
+      return 0;
       w->roff[w->to[j] + 1]++;
     }
   }
   if (hub) {
     for (unsigned j = 0; j < nt; j++) {
       if (targets[j] >= f->nb)
-        return 0;
+      return 0;
       w->to[w->off[f->nb] + j] = targets[j];
       w->roff[targets[j] + 1]++;
     }
   }
   for (unsigned k = 1; k <= n; k++)
-    w->roff[k] += w->roff[k - 1];
+  w->roff[k] += w->roff[k - 1];
   memcpy(w->tail, w->roff, n * sizeof *w->tail);
   for (unsigned k = 0; k < n; k++)
-    for (unsigned j = w->off[k]; j < w->off[k + 1]; j++)
-      w->from[w->tail[w->to[j]]++] = k;
+  for (unsigned j = w->off[k]; j < w->off[k + 1]; j++)
+  w->from[w->tail[w->to[j]]++] = k;
   unsigned top = 0;
   w->queue[top++] = 0;
   w->reachable[0] = 1;
@@ -185,7 +195,7 @@ static inline int air_flow_build(const AirFunction *f, AirFlow *w,const unsigned
 }
 static inline int air_flow_charge(unsigned *budget, unsigned cost) {
   if (cost > *budget)
-    return 0;
+  return 0;
   *budget -= cost;
   return 1;
 }
@@ -196,20 +206,92 @@ static inline void air_flow_push(AirFlow *w, unsigned *top, unsigned k) {
   }
 }
 
+/* Exact reachable predecessor sets, not edge counts: duplicates from a
+ * single predecessor are allowed and unreachable predecessors are ignored.
+ * The two-predecessor query requires both distinct IDs to occur. */
+static inline int air_flow_only_reachable_pred(const AirFlow *flow, unsigned b,
+                                               unsigned p0) {
+  int saw = 0;
+  for (unsigned e = flow->roff[b]; e < flow->roff[b + 1]; e++) {
+    unsigned pr = flow->from[e];
+    if (!flow->reachable[pr]) continue;
+    if (pr != p0) return 0;
+    saw = 1;
+  }
+  return saw;
+}
+
+static inline int air_flow_only_reachable_preds2(const AirFlow *flow, unsigned b,
+                                                unsigned p0, unsigned p1) {
+  int saw0 = 0, saw1 = 0;
+  for (unsigned e = flow->roff[b]; e < flow->roff[b + 1]; e++) {
+    unsigned pr = flow->from[e];
+    if (!flow->reachable[pr]) continue;
+    if (pr == p0) saw0 = 1;
+    else if (pr == p1) saw1 = 1;
+    else return 0;
+  }
+  return saw0 && saw1;
+}
+
+/* Is slot defined on every path from entry through the end of block pre?
+ * Used on direct loop CFGs (no synthetic dispatch hub). Borrow queue/queued
+ * as scratch, initially clear; release every mark even on a failed proof.
+ * Loop invariance/no intervening writes are separate caller obligations. */
+static inline int air_flow_slot_defined_at(const AirFunction *f,
+                                           const AirFlow *g,
+                                           AirBlockId pre,
+                                           unsigned slot) {
+  if (slot >= f->nvars || pre >= f->nb || pre >= g->n) return 0;
+  int ok = 1;
+  unsigned qh = 0, qt = 0;
+  g->queued[pre] = 1;
+  g->queue[qt++] = pre;
+  while (qh < qt && ok) {
+    unsigned b = g->queue[qh++];
+    const AirBlock *bb = &f->block[b];
+    int def = 0;
+    for (unsigned i = bb->start; i < bb->end; ++i) {
+      if (f->v[i].op == AIR_VSET && (unsigned)f->v[i].imm == slot) {
+        def = 1;
+        break;
+      }
+    }
+    if (def) continue;
+    if (b == 0) {
+      ok = 0;
+      break;
+    }
+    int any_pred = 0;
+    for (unsigned e = g->roff[b]; e < g->roff[b + 1]; ++e) {
+      unsigned pr = g->from[e];
+      if (!g->reachable[pr]) continue;
+      any_pred = 1;
+      if (!g->queued[pr]) {
+        g->queued[pr] = 1;
+        g->queue[qt++] = pr;
+      }
+    }
+    if (!any_pred) ok = 0;
+  }
+  for (unsigned i = 0; i < qt; ++i) g->queued[g->queue[i]] = 0;
+  return ok;
+}
+
 /* The scheduler's existing conservative backward-edge span, derived
  * from the shared ordered CFG. The caller lends queued[] as scratch and
  * clears it again before any dataflow worklist. */
 static inline const uint8_t *air_flow_schedule_mask(const AirFunction *f,AirFlow *g) {
-  unsigned min=f->nb;
-  for(unsigned k=f->nb;k-->0;) {
-    const AirBlock *b=f->block+k;
-    if(b->exit==AIR_JMP||b->exit==AIR_JNZ) {
-      for(unsigned e=g->off[k];e<g->off[k+1];e++) {
-        unsigned target=g->to[e];
-        if(target<=k&&target<min)min=target;
+  unsigned min = f->nb;
+  for (unsigned k=f->nb;k-->0;) {
+    const AirBlock *b = f->block+k;
+    if (b->exit==AIR_JMP||b->exit==AIR_JNZ) {
+      for (unsigned e=g->off[k];e<g->off[k+1];e++) {
+        unsigned target = g->to[e];
+        if (target<=k&&target<min)min = target;
       }
     }
-    g->queued[k]=min<=k;
+    g->queued[k] = min <= k;
   }
   return g->queued;
 }
@@ -222,14 +304,15 @@ static inline const uint8_t *air_flow_schedule_mask(const AirFunction *f,AirFlow
 static inline int air_flow_slot_livein(AirFlow *g,unsigned *live,const unsigned *def,
                                        unsigned stamp,unsigned def_stamp,unsigned top,
                                        unsigned *budget,const uint8_t *veto,unsigned max_fanin) {
-  while(top) {
-    unsigned b=g->queue[--top],first=g->roff[b],end=g->roff[b+1];
-    if((veto&&veto[b])||(max_fanin&&end-first>=max_fanin))return -1;
-    if(!air_flow_charge(budget,1u+end-first))return 0;
-    for(unsigned j=first;j<end;++j) {
-      unsigned p=g->from[j];
-      if(g->reachable[p]&&live[p]!=stamp&&(def_stamp?def[p]!=def_stamp:!def[p])) {
-        live[p]=stamp;g->queue[top++]=p;
+  while (top) {
+    unsigned b = g->queue[--top], first = g->roff[b], end = g->roff[b+1];
+    if ((veto&&veto[b])||(max_fanin&&end-first>=max_fanin))return -1;
+    if (!air_flow_charge(budget,1u+end-first))return 0;
+    for (unsigned j=first;j<end;++j) {
+      unsigned p = g->from[j];
+      if (g->reachable[p]&&live[p]!=stamp&&(def_stamp?def[p]!=def_stamp:!def[p])) {
+        live[p] = stamp;
+        g->queue[top++] = p;
       }
     }
   }
@@ -243,11 +326,11 @@ static inline AirBlockId air_flow_eval(AirBlockId v, AirBlockId *parent, AirBloc
   unsigned top = 0;
   for (unsigned x = v; parent[x] != AIR_FLOW_NONE && parent[parent[x]] != AIR_FLOW_NONE;
        x = parent[x])
-    stack[top++] = x;
+  stack[top++] = x;
   while (top) {
     unsigned x = stack[--top], p = parent[x];
     if (semi[label[p]] < semi[label[x]])
-      label[x] = label[p];
+    label[x] = label[p];
     parent[x] = parent[p];
   }
   return label[v];
@@ -256,12 +339,12 @@ static inline AirBlockId air_flow_eval(AirBlockId v, AirBlockId *parent, AirBloc
 static inline int air_flow_index(AirFlow *g) {
   unsigned n = g->n, top = 0, count = 0, finished = 0;
   if (!n || !g->to)
-    return 0;
+  return 0;
   if (g->idom)
-    return 1;
+  return 1;
   g->idom = calloc(7 * n + (n + 3) / 4, sizeof *g->idom);
   if (!g->idom)
-    return 0;
+  return 0;
   g->child = g->idom + n;
   g->next = g->child + n;
   g->component = g->next + n;
@@ -293,7 +376,7 @@ static inline int air_flow_index(AirFlow *g) {
     }
     unsigned v = g->to[g->tail[k]++];
     if (semi[v] != AIR_FLOW_NONE)
-      continue;
+    continue;
     tree[v] = k;
     label[v] = v;
     semi[v] = count;
@@ -306,10 +389,10 @@ static inline int air_flow_index(AirFlow *g) {
     for (unsigned j = g->roff[k]; j < g->roff[k + 1]; j++) {
       unsigned v = g->from[j];
       if (!g->reachable[v])
-        continue;
+      continue;
       unsigned u = air_flow_eval(v, ancestor, label, semi, stack);
       if (semi[u] < semi[k])
-        semi[k] = semi[u];
+      semi[k] = semi[u];
     }
     unsigned s = vertex[semi[k]];
     g->next[k] = g->child[s];
@@ -325,7 +408,7 @@ static inline int air_flow_index(AirFlow *g) {
   for (unsigned i = 1; i < count; i++) {
     unsigned k = vertex[i], p = g->idom[k];
     if (p != vertex[semi[k]])
-      p = g->idom[k] = g->idom[p];
+    p = g->idom[k] = g->idom[p];
     g->next[k] = g->child[p];
     g->child[p] = k;
   }
@@ -348,7 +431,7 @@ static inline int air_flow_index(AirFlow *g) {
   while (finished) {
     unsigned h = post[--finished];
     if (g->component[h] != AIR_FLOW_NONE)
-      continue;
+    continue;
     g->component[h] = h;
     stack[top++] = h;
     unsigned pre = AIR_FLOW_NONE;
@@ -358,32 +441,33 @@ static inline int air_flow_index(AirFlow *g) {
       for (unsigned j = g->roff[k]; j < g->roff[k + 1]; j++) {
         unsigned v = g->from[j];
         if (!g->reachable[v])
-          continue;
+        continue;
         if (g->component[v] == AIR_FLOW_NONE) {
           g->component[v] = h;
           stack[top++] = v;
         }
         if (g->component[v] == h)
-          g->cyclic[h] = 1;
+        g->cyclic[h] = 1;
         else {
           if (k != h || (pre != AIR_FLOW_NONE && pre != v))
-            unique = 0;
+          unique = 0;
           pre = v;
         }
       }
     }
     if (unique && g->cyclic[h])
-      g->pre[h] = pre;
+    g->pre[h] = pre;
   }
   for (unsigned i = 0; i < count; i++)
-    g->cyclic[vertex[i]] = g->cyclic[g->component[vertex[i]]];
+  g->cyclic[vertex[i]] = g->cyclic[g->component[vertex[i]]];
   free(vertex);
   return 1;
 }
 
 static inline int air_flow_dominates(const AirFlow *g, AirBlockId a, AirBlockId b) {
-  return a < g->n && b < g->n && g->reachable[b] && g->enter[a] <= g->enter[b] &&
-         g->enter[b] < g->leave[a];
+  return a < g->n && b < g->n && g->reachable[b] && g->enter[a] <= g->enter[b]
+      &&
+  g->enter[b] < g->leave[a];
 }
 
 /* Natural loop for a single header, including all dominated latches.
@@ -395,7 +479,7 @@ static inline int air_flow_loop(AirFlow *g, AirBlockId h, unsigned *budget, unsi
   *count = 0;
   *entry = AIR_FLOW_NONE;
   if (!g->idom || h >= g->n || !g->cyclic[h])
-    return 0;
+  return 0;
   unsigned n = 0;
   int back = 0, unique = h != 0;
   AirBlockId pre = AIR_FLOW_NONE;
@@ -403,14 +487,14 @@ static inline int air_flow_loop(AirFlow *g, AirBlockId h, unsigned *budget, unsi
   for (unsigned i = 0; i < n; i++) {
     unsigned k = g->queue[i];
     if (!air_flow_charge(budget, 1 + g->roff[k + 1] - g->roff[k]))
-      goto clear;
+    goto clear;
     for (unsigned j = g->roff[k]; j < g->roff[k + 1]; j++) {
       AirBlockId p = g->from[j];
       if (!g->reachable[p])
-        continue;
+      continue;
       if (k == h && !air_flow_dominates(g, h, p)) {
         if (pre != AIR_FLOW_NONE && pre != p)
-          unique = 0;
+        unique = 0;
         pre = p;
       } else {
         back = 1;
@@ -421,11 +505,11 @@ static inline int air_flow_loop(AirFlow *g, AirBlockId h, unsigned *budget, unsi
   if (back) {
     *count = n;
     if (unique)
-      *entry = pre;
+    *entry = pre;
   }
-clear:
+  clear :
   for (unsigned i = 0; i < n; i++)
-    g->queued[g->queue[i]] = 0;
+  g->queued[g->queue[i]] = 0;
   return *count != 0;
 }
 
@@ -440,29 +524,29 @@ static inline int air_flow_safe_ex(const AirFunction *f,int line_preserving,int 
                        f->block_counts || f->branch_prob || f->x64_cfi ||
                        (f->x64_debug&&!line_preserving))) ||
       !air_function_descriptor_valid(f))
-    return 0;
+  return 0;
   /* Shared descriptor slices must not multiply verifier work. */
   unsigned budget = AIR_MAX_VALUES;
   for (unsigned j = 0; j < f->ncalls; j++)
-    if (!air_flow_charge(&budget, f->calls[j].nargs))
-      return 0;
+  if (!air_flow_charge(&budget, f->calls[j].nargs))
+  return 0;
   for (unsigned i = 0; i < f->nv; i++)
-    if (f->v[i].op == AIR_CALL) {
-      unsigned j = f->v[i].aux;
-      if (j >= f->ncalls || !air_flow_charge(&budget, f->calls[j].nargs))
-        return 0;
-    }
-  if (!f->skip_verify && !air_valid(f))
+  if (f->v[i].op == AIR_CALL) {
+    unsigned j = f->v[i].aux;
+    if (j >= f->ncalls || !air_flow_charge(&budget, f->calls[j].nargs))
     return 0;
+  }
+  if (!f->skip_verify && !air_valid(f))
+  return 0;
   for (unsigned i = 0; i < f->nv; i++)
-    switch (f->v[i].op) {
-    case AIR_WASM_TRY:
-    case AIR_WASM_LONGJMP:
-    case AIR_WASM_AOT_YIELD:
-      return 0;
-    default:
-      break;
-    }
+  switch (f->v[i].op) {
+    case AIR_WASM_TRY :
+    case AIR_WASM_LONGJMP :
+    case AIR_WASM_AOT_YIELD :
+    return 0;
+    default :
+    break;
+  }
   return 1;
 }
 
@@ -470,14 +554,16 @@ static inline int air_flow_safe_mode(const AirFunction *f,int line_preserving) {
   return air_flow_safe_ex(f,line_preserving,0);
 }
 
-static inline int air_flow_safe(const AirFunction *f) {return air_flow_safe_ex(f,0,0);}
+static inline int air_flow_safe(const AirFunction *f) {
+  return air_flow_safe_ex(f,0,0);
+}
 
 static inline int air_flow_direct_ex(const AirFunction *f, AirFlow *g, int allow_meta) {
   if (!air_flow_safe_ex(f, allow_meta, allow_meta) || (!allow_meta && f->nasms))
-    return 0;
+  return 0;
   for (unsigned i = 0; i < f->nv; i++)
-    if (f->v[i].op == AIR_LADDR || (!allow_meta && f->v[i].op == AIR_RAW_ASM))
-      return 0;
+  if (f->v[i].op == AIR_LADDR || (!allow_meta && f->v[i].op == AIR_RAW_ASM))
+  return 0;
   return air_flow_build(f, g, NULL, 0);
 }
 
@@ -489,9 +575,9 @@ static inline int air_flow_direct(const AirFunction *f, AirFlow *g) {
  * construction leaves no partially initialized cache for the next pass. */
 static inline int air_flow_prepare_ex(const AirFunction *f, AirFlow *g, int allow_meta) {
   if (g->idom)
-    return 1;
+  return 1;
   if (air_flow_direct_ex(f, g, allow_meta) && air_flow_index(g))
-    return 1;
+  return 1;
   air_flow_free(g);
   return 0;
 }
@@ -503,11 +589,11 @@ static inline int air_flow_prepare(const AirFunction *f, AirFlow *g) {
 /* One-based definition, or zero when absent, repeated or cyclic. */
 static inline void air_flow_writers(const AirFunction *f, const AirFlow *g, AirValueId *writer) {
   for (unsigned i = 0; i < f->nv; i++)
-    if (f->v[i].op == AIR_VSET && g->reachable[g->block[i]]) {
-      AirSlotId s = f->v[i].imm;
-      writer[s] = (writer[s] || g->cyclic[g->block[i]]) ? AIR_FLOW_NONE : i + 1;
-    }
+  if (f->v[i].op == AIR_VSET && g->reachable[g->block[i]]) {
+    AirSlotId s = f->v[i].imm;
+    writer[s] = (writer[s] || g->cyclic[g->block[i]]) ? AIR_FLOW_NONE : i + 1;
+  }
   for (unsigned s = 0; s < f->nvars; s++)
-    if (writer[s] == AIR_FLOW_NONE)
-      writer[s] = 0;
+  if (writer[s] == AIR_FLOW_NONE)
+  writer[s] = 0;
 }

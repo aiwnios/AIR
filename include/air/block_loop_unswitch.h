@@ -31,14 +31,10 @@
 #include <string.h>
 
 enum {
-  AIR_UNSWITCH_MAX_BLOCKS = 2048,
-  AIR_UNSWITCH_MAX_VALUES = 32768,
-  AIR_UNSWITCH_MAX_LOOP_BLOCKS = 24,
-  AIR_UNSWITCH_MAX_LOOP_OPS = 128,
-  AIR_UNSWITCH_MAX_RAW_OPS = 256,
-  AIR_UNSWITCH_MAX_SWITCH_CASES = 32,
-  AIR_UNSWITCH_MAX_COND_OPS = 12,
-  AIR_UNSWITCH_MAX_PER_FN = 4
+  AIR_UNSWITCH_MAX_BLOCKS = 2048, AIR_UNSWITCH_MAX_VALUES = 32768,
+  AIR_UNSWITCH_MAX_LOOP_BLOCKS = 24, AIR_UNSWITCH_MAX_LOOP_OPS = 128,
+  AIR_UNSWITCH_MAX_RAW_OPS = 256, AIR_UNSWITCH_MAX_SWITCH_CASES = 32,
+  AIR_UNSWITCH_MAX_COND_OPS = 12, AIR_UNSWITCH_MAX_PER_FN = 4
 };
 
 typedef struct {
@@ -46,45 +42,6 @@ typedef struct {
   unsigned blocks_cloned;
   unsigned ops_cloned;
 } AirLoopUnswitchStats;
-
-/* Verify `slot` is defined on all paths reaching `pre` so evaluating VGET(slot)
- * at the end of `pre` (or in a 1-block preheader split) is always initialized. */
-static inline int air_unsw_slot_defined_at(const AirFunction *f,
-                                           const AirFlow *g,
-                                           AirBlockId pre,
-                                           unsigned slot) {
-  if (slot >= f->nvars || pre >= f->nb || pre >= g->n) return 0;
-  int ok = 1;
-  unsigned qh = 0, qt = 0;
-  g->queued[pre] = 1;
-  g->queue[qt++] = pre;
-  while (qh < qt && ok) {
-    unsigned b = g->queue[qh++];
-    const AirBlock *bb = &f->block[b];
-    int def = 0;
-    for (unsigned i = bb->start; i < bb->end; ++i) {
-      if (f->v[i].op == AIR_VSET && (unsigned)f->v[i].imm == slot) {
-        def = 1;
-        break;
-      }
-    }
-    if (def) continue;
-    if (b == 0) { ok = 0; break; }
-    int any_pred = 0;
-    for (unsigned e = g->roff[b]; e < g->roff[b + 1]; ++e) {
-      unsigned pr = g->from[e];
-      if (!g->reachable[pr]) continue;
-      any_pred = 1;
-      if (!g->queued[pr]) {
-        g->queued[pr] = 1;
-        g->queue[qt++] = pr;
-      }
-    }
-    if (!any_pred) ok = 0;
-  }
-  for (unsigned i = 0; i < qt; ++i) g->queued[g->queue[i]] = 0;
-  return ok;
-}
 
 typedef struct {
   unsigned ids[AIR_UNSWITCH_MAX_COND_OPS];
@@ -103,65 +60,65 @@ static inline int air_unsw_collect_cond(const AirFunction *f,
                                         AirUnswCondDag *dag,
                                         unsigned depth) {
   if (depth > AIR_UNSWITCH_MAX_COND_OPS || id < ub->start || id >= ub->end)
-    return 0;
+  return 0;
   for (unsigned k = 0; k < dag->count; ++k)
-    if (dag->ids[k] == id) return 1;
+  if (dag->ids[k] == id) return 1;
 
   const AirValue *v = &f->v[id];
   if (v->symbol_kind) return 0;
   if (air_int_width(v->type) == 0 && v->type != AIR_BOOL) return 0;
 
   switch (v->op) {
-  case AIR_IMM:
+    case AIR_IMM :
     if (v->aux) return 0;
     break;
-  case AIR_ARG:
+    case AIR_ARG :
     if (v->aux || v->imm >= f->argc || f->param_stack ||
         (f->param_f64 && f->param_f64[v->imm]) ||
         air_int_width(v->type) != 64u)
-      return 0;
+    return 0;
     dag->has_runtime_leaf = 1;
     break;
-  case AIR_VGET:
+    case AIR_VGET :
     if (v->aux || v->imm >= f->nvars || slot_written[v->imm]) return 0;
-    if (!air_unsw_slot_defined_at(f, g, pre, (unsigned)v->imm)) return 0;
+    if (!air_flow_slot_defined_at(f, g, pre, (unsigned)v->imm)) return 0;
     dag->has_runtime_leaf = 1;
     break;
-  case AIR_COPY:
-  case AIR_NEG:
-  case AIR_BNOT:
-  case AIR_ZERO:
+    case AIR_COPY :
+    case AIR_NEG :
+    case AIR_BNOT :
+    case AIR_ZERO :
     if (v->aux) return 0;
     if (!air_unsw_collect_cond(f, g, ub, pre, slot_written, v->a, dag, depth + 1u))
-      return 0;
+    return 0;
     break;
-  case AIR_SEXT:
-  case AIR_ZEXT:
+    case AIR_SEXT :
+    case AIR_ZEXT :
     if (v->aux != 1 && v->aux != 2 && v->aux != 4) return 0;
     if (!air_unsw_collect_cond(f, g, ub, pre, slot_written, v->a, dag, depth + 1u))
-      return 0;
+    return 0;
     break;
-  case AIR_ADD:
-  case AIR_SUB:
-  case AIR_MUL:
-  case AIR_SHL:
-  case AIR_SHR:
-  case AIR_SAR:
-  case AIR_AND:
-  case AIR_OR:
-  case AIR_XOR:
+    case AIR_ADD :
+    case AIR_SUB :
+    case AIR_MUL :
+    case AIR_SHL :
+    case AIR_SHR :
+    case AIR_SAR :
+    case AIR_AND :
+    case AIR_OR :
+    case AIR_XOR :
     if (v->aux) return 0;
     if (!air_unsw_collect_cond(f, g, ub, pre, slot_written, v->a, dag, depth + 1u) ||
         !air_unsw_collect_cond(f, g, ub, pre, slot_written, v->b, dag, depth + 1u))
-      return 0;
+    return 0;
     break;
-  case AIR_ICMP:
+    case AIR_ICMP :
     if ((unsigned)v->aux > AIR_CC_UGE) return 0;
     if (!air_unsw_collect_cond(f, g, ub, pre, slot_written, v->a, dag, depth + 1u) ||
         !air_unsw_collect_cond(f, g, ub, pre, slot_written, v->b, dag, depth + 1u))
-      return 0;
+    return 0;
     break;
-  default:
+    default :
     return 0;
   }
 
@@ -184,13 +141,19 @@ static inline unsigned air_unsw_emit_cond(const AirFunction *f,
     if (ar >= 1) {
       unsigned mapped = 0;
       for (unsigned j = 0; j < ci; ++j)
-        if (dag->ids[j] == cv.a) { mapped = local_map[j]; break; }
+      if (dag->ids[j] == cv.a) {
+        mapped = local_map[j];
+        break;
+      }
       cv.a = mapped;
     }
     if (ar >= 2) {
       unsigned mapped = 0;
       for (unsigned j = 0; j < ci; ++j)
-        if (dag->ids[j] == cv.b) { mapped = local_map[j]; break; }
+      if (dag->ids[j] == cv.b) {
+        mapped = local_map[j];
+        break;
+      }
       cv.b = mapped;
     }
     if (cv.op == AIR_VGET && nvars) nvars[cv.imm].uses++;
@@ -214,13 +177,13 @@ static inline int air_unsw_apply_loop(AirFunction *f,
   AirBlockId hdr = lp->header;
   unsigned B = lp->block_cnt;
   int need_split = !lp->preheader_dedicated;
-  unsigned extra_b = B + (need_split ? 1u : 0u);
+  unsigned extra_b = B +(need_split ? 1u : 0u);
   unsigned extra_v = loop_ops + dag->count;
   if (f->nb > AIR_UNSWITCH_MAX_BLOCKS - extra_b ||
       f->nv > AIR_UNSWITCH_MAX_VALUES - extra_v ||
       f->nb + extra_b > AIR_MAX_BLOCKS ||
       f->nv + extra_v > AIR_MAX_VALUES)
-    return 0;
+  return 0;
 
   AirBlockId split_id = need_split ? f->nb : AIR_FLOW_NONE;
   AirBlockId clone_base = need_split ? (f->nb + 1u) : f->nb;
@@ -241,7 +204,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
       (!f->switchcap || !f->switch_casecap ||
        f->nswitches > AIR_MAX_BLOCKS - extra_sw ||
        f->nswitch_cases > AIR_MAX_VALUES - extra_sw_cases))
-    return 0;
+  return 0;
 
   AirBlockId *clone_of = (AirBlockId *)malloc((size_t)f->nb * sizeof *clone_of);
   AirValue *nv = (AirValue *)malloc((size_t)new_vcap * sizeof *nv);
@@ -254,8 +217,13 @@ static inline int air_unsw_apply_loop(AirFunction *f,
       ? (AirSwitchCase *)malloc((size_t)(f->nswitch_cases + extra_sw_cases + 1u) * sizeof *nswitch_cases) : NULL;
   if (!clone_of || !nv || !map || !nb || (f->nvars && !nvars) ||
       (extra_sw && (!nswitches || !nswitch_cases))) {
-    free(clone_of); free(nv); free(map); free(nb); free(nvars);
-    free(nswitches); free(nswitch_cases);
+    free(clone_of);
+    free(nv);
+    free(map);
+    free(nb);
+    free(nvars);
+    free(nswitches);
+    free(nswitch_cases);
     return 0;
   }
   unsigned sw_pos = f->nswitches, swc_pos = f->nswitch_cases;
@@ -265,7 +233,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
   }
   for (unsigned k = 0; k < f->nb; ++k) clone_of[k] = AIR_FLOW_NONE;
   for (unsigned bi = 0; bi < B; ++bi)
-    clone_of[li->blocks[lp->block_off + bi]] = clone_base + bi;
+  clone_of[li->blocks[lp->block_off + bi]] = clone_base + bi;
   if (f->nvars) memcpy(nvars, f->vars, (size_t)f->nvars * sizeof *nvars);
 
   AirBlockId clone_hdr = clone_of[hdr];
@@ -282,7 +250,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
       AirValue v = f->v[i];
       int ar = air_arity(v.op);
       if (ar >= 1 || (v.op == AIR_CALL && !f->calls[v.aux].is_short))
-        v.a = map[v.a];
+      v.a = map[v.a];
       if (ar >= 2) v.b = map[v.b];
       if (ar == 3) v.c = map[v.c];
       map[i] = pos;
@@ -340,7 +308,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
       if (ar >= 2) v.b = cmap[v.b - ob.start];
       if (ar == 3) v.c = cmap[v.c - ob.start];
       if ((v.op == AIR_VGET || v.op == AIR_VSET) && nvars && v.imm < f->nvars)
-        nvars[v.imm].uses++;
+      nvars[v.imm].uses++;
       cmap[j] = pos;
       nv[pos++] = v;
     }
@@ -353,7 +321,8 @@ static inline int air_unsw_apply_loop(AirFunction *f,
       air_block_clear_jnz_false(&cb);
     } else if (ob.exit == AIR_JMP) {
       cb.exit = AIR_JMP;
-      cb.target = (clone_of[ob.target] != AIR_FLOW_NONE) ? clone_of[ob.target] : ob.target;
+      cb.target = (clone_of[ob.target] != AIR_FLOW_NONE)
+          ? clone_of[ob.target] : ob.target;
     } else if (ob.exit == AIR_NEXT) {
       unsigned ft = orig + 1u;
       cb.exit = AIR_JMP;
@@ -368,16 +337,17 @@ static inline int air_unsw_apply_loop(AirFunction *f,
       const AirSwitch *osw = &f->switches[ob.target];
       unsigned nsi = sw_pos++;
       AirBlockId def_b = osw->default_block;
-      if (def_b < f->nb && clone_of[def_b] != AIR_FLOW_NONE) def_b = clone_of[def_b];
+      if (def_b < f->nb && clone_of[def_b] != AIR_FLOW_NONE) def_b =
+          clone_of[def_b];
       nswitches[nsi] = (AirSwitch){
-          .start = swc_pos,
-          .count = osw->count,
-          .default_block = def_b,
+        .start = swc_pos,
+        .count = osw->count,
+        .default_block = def_b,
       };
       for (unsigned ci = 0; ci < osw->count; ++ci) {
         AirSwitchCase sc = f->switch_cases[osw->start + ci];
         if (sc.block < f->nb && clone_of[sc.block] != AIR_FLOW_NONE)
-          sc.block = clone_of[sc.block];
+        sc.block = clone_of[sc.block];
         nswitch_cases[swc_pos++] = sc;
       }
       cb.exit = AIR_SWITCH;
@@ -386,7 +356,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
     } else {
       cb.exit = ob.exit;
       if (air_exit_has_value(cb.exit))
-        cb.result = cmap[ob.result - ob.start];
+      cb.result = cmap[ob.result - ob.start];
     }
     nb[clone_base + bi] = cb;
   }
@@ -415,7 +385,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
     if (!ncalls) goto fail;
     memcpy(ncalls, f->calls, (size_t)f->ncalls * sizeof *ncalls);
     for (unsigned j = 0; j < f->ncalls; ++j)
-      if (ncalls[j].has_vargc_val) ncalls[j].vargc_val = map[ncalls[j].vargc_val];
+    if (ncalls[j].has_vargc_val) ncalls[j].vargc_val = map[ncalls[j].vargc_val];
     trial.calls = ncalls;
   }
   if (f->ncall_args) {
@@ -423,7 +393,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
     if (!ncall_args) goto fail;
     memcpy(ncall_args, f->call_args, (size_t)f->ncall_args * sizeof *ncall_args);
     for (unsigned j = 0; j < f->ncall_args; ++j)
-      if (ncall_args[j].val < f->nv) ncall_args[j].val = map[ncall_args[j].val];
+    if (ncall_args[j].val < f->nv) ncall_args[j].val = map[ncall_args[j].val];
     trial.call_args = ncall_args;
   }
 
@@ -466,7 +436,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
   if (out_clone_header) *out_clone_header = clone_hdr;
   return 1;
 
-fail:
+  fail :
   free(nswitches);
   free(nswitch_cases);
   free(ncalls);
@@ -494,7 +464,7 @@ static inline int air_loop_unswitch_borrowed(AirFunction *f,
       f->cir_hazard_certs || f->nasms || f->npins || f->has_setjmp ||
       f->x64_gnu_setjmp || f->is_vararg || f->x64_place_raw || f->bc_fail_fn ||
       f->e2k_blocks)
-    return 0;
+  return 0;
 
   static int disabled = -1;
   if (disabled < 0) {
@@ -513,10 +483,10 @@ static inline int air_loop_unswitch_borrowed(AirFunction *f,
   } else {
     if (!borrowed_li->nloops) return 0;
     for (unsigned k = 0; k < f->nb; ++k)
-      if (f->block[k].exit == AIR_JMPI) return 0;
+    if (f->block[k].exit == AIR_JMPI) return 0;
   }
   for (unsigned i = 0; i < f->nv; ++i)
-    if (f->v[i].op == AIR_LADDR) return 0;
+  if (f->v[i].op == AIR_LADDR) return 0;
 
   AirLoopUnswitchStats total = {0};
   AirBlockId done_hdrs[AIR_UNSWITCH_MAX_PER_FN * 2];
@@ -556,11 +526,14 @@ static inline int air_loop_unswitch_borrowed(AirFunction *f,
       if (lp->first_child != AIR_FLOW_NONE || lp->irreducible ||
           lp->preheader == AIR_FLOW_NONE || lp->pre_edge == AIR_FLOW_NONE ||
           lp->block_cnt < 2u || lp->block_cnt > AIR_UNSWITCH_MAX_LOOP_BLOCKS)
-        continue;
+      continue;
 
       int already = 0;
       for (unsigned d = 0; d < ndone_hdrs; ++d)
-        if (done_hdrs[d] == lp->header) { already = 1; break; }
+      if (done_hdrs[d] == lp->header) {
+        already = 1;
+        break;
+      }
       if (already) continue;
 
       AirBlockId pre = lp->preheader;
@@ -620,7 +593,7 @@ static inline int air_loop_unswitch_borrowed(AirFunction *f,
             break;
           }
           if (v->op == AIR_VSET && slot_written && v->imm < f->nvars)
-            slot_written[v->imm] = 1;
+          slot_written[v->imm] = 1;
         }
       }
       if (bad_loop || !raw_ops) continue;
@@ -636,7 +609,7 @@ static inline int air_loop_unswitch_borrowed(AirFunction *f,
         AirBlockId no = air_jnz_false(bb, b);
         if (yes == no) continue;
         if (!air_loop_contains(lip, lid, yes) || !air_loop_contains(lip, lid, no))
-          continue;
+        continue;
         dag = (AirUnswCondDag){0};
         if (air_unsw_collect_cond(f, gp, bb, pre, slot_written, bb->result, &dag, 0) &&
             dag.count > 0 && dag.has_runtime_leaf) {
@@ -649,7 +622,8 @@ static inline int air_loop_unswitch_borrowed(AirFunction *f,
       AirBlockId clone_hdr = AIR_FLOW_NONE;
       if (air_unsw_apply_loop(f, lip, lid, cand_u, &dag, raw_ops, &clone_hdr)) {
         total.loops_unswitched++;
-        total.blocks_cloned += lp->block_cnt + (!lp->preheader_dedicated ? 1u : 0u);
+        total.blocks_cloned += lp->block_cnt +(!lp->preheader_dedicated
+            ? 1u : 0u);
         total.ops_cloned += raw_ops + dag.count;
         if (ndone_hdrs + 2u <= AIR_UNSWITCH_MAX_PER_FN * 2u) {
           done_hdrs[ndone_hdrs++] = lp->header;
@@ -669,7 +643,7 @@ static inline int air_loop_unswitch_borrowed(AirFunction *f,
 
   if (stats) *stats = total;
   if (total.loops_unswitched && getenv("AIR_LOOP_UNSWITCH_TRACE"))
-    fprintf(stderr, "loop-unswitch loops=%u blocks_cloned=%u ops_cloned=%u nv=%u nb=%u\n",
+  fprintf(stderr, "loop-unswitch loops=%u blocks_cloned=%u ops_cloned=%u nv=%u nb=%u\n",
             total.loops_unswitched, total.blocks_cloned, total.ops_cloned,
             f->nv, f->nb);
   return total.loops_unswitched != 0;
@@ -691,25 +665,39 @@ static inline void air_loop_opt_copy_end(AirFunction *dst) {
   free(dst->call_args);
   free(dst->switches);
   free(dst->switch_cases);
-  dst->v = NULL; dst->vcap = 0;
-  dst->block = NULL; dst->bcap = 0;
-  dst->vars = NULL; dst->varcap = 0;
-  dst->calls = NULL; dst->callcap = 0;
-  dst->call_args = NULL; dst->call_argcap = 0;
-  dst->switches = NULL; dst->switchcap = 0;
-  dst->switch_cases = NULL; dst->switch_casecap = 0;
+  dst->v = NULL;
+  dst->vcap = 0;
+  dst->block = NULL;
+  dst->bcap = 0;
+  dst->vars = NULL;
+  dst->varcap = 0;
+  dst->calls = NULL;
+  dst->callcap = 0;
+  dst->call_args = NULL;
+  dst->call_argcap = 0;
+  dst->switches = NULL;
+  dst->switchcap = 0;
+  dst->switch_cases = NULL;
+  dst->switch_casecap = 0;
 }
 
 static inline int air_loop_opt_copy_begin(const AirFunction *src, AirFunction *dst) {
   if (!src || !dst) return 0;
   *dst = *src;
-  dst->v = NULL; dst->vcap = 0;
-  dst->block = NULL; dst->bcap = 0;
-  dst->vars = NULL; dst->varcap = 0;
-  dst->calls = NULL; dst->callcap = 0;
-  dst->call_args = NULL; dst->call_argcap = 0;
-  dst->switches = NULL; dst->switchcap = 0;
-  dst->switch_cases = NULL; dst->switch_casecap = 0;
+  dst->v = NULL;
+  dst->vcap = 0;
+  dst->block = NULL;
+  dst->bcap = 0;
+  dst->vars = NULL;
+  dst->varcap = 0;
+  dst->calls = NULL;
+  dst->callcap = 0;
+  dst->call_args = NULL;
+  dst->call_argcap = 0;
+  dst->switches = NULL;
+  dst->switchcap = 0;
+  dst->switch_cases = NULL;
+  dst->switch_casecap = 0;
   if (src->nv) {
     dst->v = (AirValue *)malloc((size_t)src->nv * sizeof *dst->v);
     if (!dst->v) goto fail;
@@ -753,7 +741,7 @@ static inline int air_loop_opt_copy_begin(const AirFunction *src, AirFunction *d
     dst->switch_casecap = src->nswitch_cases;
   }
   return 1;
-fail:
+  fail :
   air_loop_opt_copy_end(dst);
   return 0;
 }

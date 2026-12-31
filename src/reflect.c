@@ -37,18 +37,9 @@ static void wr32(uint8_t *p, uint32_t v) {
   p[3] = (uint8_t)((v >> 24) & 0xffu);
 }
 
-static void wr64(uint8_t *p, uint64_t v) {
-  wr32(p, (uint32_t)(v & 0xffffffffu));
-  wr32(p + 4, (uint32_t)(v >> 32));
-}
-
 static uint32_t rd32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static uint64_t rd64(const uint8_t *p) {
-  return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
+  ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
 /* Unsigned LEB128 and zigzag signed values. The decoder never reads past
@@ -108,7 +99,7 @@ static uint8_t *put_svar(uint8_t *p, int64_t v) {
 static inline int get_svar(const uint8_t **pp, const uint8_t *end, int64_t *out) {
   uint64_t u = 0;
   if (!get_uvar(pp, end, &u)) return 0;
-  *out = (int64_t)((u >> 1) ^ (0u - (u & 1u)));
+  *out = (int64_t)((u >> 1) ^ (0u -(u & 1u)));
   return 1;
 }
 
@@ -124,31 +115,31 @@ uint64_t air_reflect_hash_name(const char *name) {
 
 const char *air_reflect_kind_name(AirReflectKind kind) {
   switch (kind) {
-    case AIR_REFLECT_VOID: return "void";
-    case AIR_REFLECT_BOOL: return "bool";
-    case AIR_REFLECT_INTEGER: return "int";
-    case AIR_REFLECT_FLOAT: return "float";
-    case AIR_REFLECT_POINTER: return "ptr";
-    case AIR_REFLECT_ARRAY: return "array";
-    case AIR_REFLECT_STRUCT: return "struct";
-    case AIR_REFLECT_UNION: return "union";
-    case AIR_REFLECT_ENUM: return "enum";
-    case AIR_REFLECT_COMPLEX: return "complex";
-    case AIR_REFLECT_VECTOR: return "vector";
-    case AIR_REFLECT_FUNCTION: return "function";
+    case AIR_REFLECT_VOID : return "void";
+    case AIR_REFLECT_BOOL : return "bool";
+    case AIR_REFLECT_INTEGER : return "int";
+    case AIR_REFLECT_FLOAT : return "float";
+    case AIR_REFLECT_POINTER : return "ptr";
+    case AIR_REFLECT_ARRAY : return "array";
+    case AIR_REFLECT_STRUCT : return "struct";
+    case AIR_REFLECT_UNION : return "union";
+    case AIR_REFLECT_ENUM : return "enum";
+    case AIR_REFLECT_COMPLEX : return "complex";
+    case AIR_REFLECT_VECTOR : return "vector";
+    case AIR_REFLECT_FUNCTION : return "function";
   }
   return "unknown";
 }
 
 const char *air_reflect_abi_kind_name(uint32_t abi_kind) {
   switch (abi_kind) {
-    case AIR_REFLECT_ABI_KIND_SYSV_AMD64: return "sysv-amd64";
-    case AIR_REFLECT_ABI_KIND_HOLYC_REG: return "holyc-reg";
-    case AIR_REFLECT_ABI_KIND_AAPCS64: return "aapcs64";
-    case AIR_REFLECT_ABI_KIND_RISCV_LP64D: return "riscv-lp64d";
-    case AIR_REFLECT_ABI_KIND_S390X_ELF: return "s390x-elf";
-    case AIR_REFLECT_ABI_KIND_WIN64: return "win64";
-    default: return "unknown";
+    case AIR_REFLECT_ABI_KIND_SYSV_AMD64 : return "sysv-amd64";
+    case AIR_REFLECT_ABI_KIND_HOLYC_REG : return "holyc-reg";
+    case AIR_REFLECT_ABI_KIND_AAPCS64 : return "aapcs64";
+    case AIR_REFLECT_ABI_KIND_RISCV_LP64D : return "riscv-lp64d";
+    case AIR_REFLECT_ABI_KIND_S390X_ELF : return "s390x-elf";
+    case AIR_REFLECT_ABI_KIND_WIN64 : return "win64";
+    default : return "unknown";
   }
 }
 
@@ -235,7 +226,7 @@ static const char *intern_str(AirReflectRegistry *reg, const char *s) {
   if (!len) return reg->str_pool;
   if (!reg->str_hash_cap || (reg->str_hash_count + 1) * 2 > reg->str_hash_cap) {
     if (!str_index_rehash(reg, reg->str_hash_cap ? reg->str_hash_cap * 2 : 128))
-      return NULL;
+    return NULL;
   }
   uint64_t hash = air_reflect_hash_name(s);
   size_t mask = reg->str_hash_cap - 1;
@@ -244,7 +235,7 @@ static const char *intern_str(AirReflectRegistry *reg, const char *s) {
     uint32_t off = reg->str_hash[pos].index_plus_one - 1u;
     if (reg->str_hash[pos].hash == hash && off < reg->str_len &&
         !strcmp(reg->str_pool + off, s))
-      return reg->str_pool + off;
+    return reg->str_pool + off;
     pos = (pos + 1) & mask;
   }
   if (len > SIZE_MAX - 1 - reg->str_len) return NULL;
@@ -287,7 +278,8 @@ static int hash_insert_slot(AirReflectHashSlot *tbl, size_t cap, uint64_t hash, 
 }
 
 static int rehash_table(AirReflectHashSlot **tbl_ptr, size_t *cap_ptr, size_t need_entries,
-                        int is_func, const AirReflectRegistry *reg) {  size_t cap = *cap_ptr;
+                        int is_func, const AirReflectRegistry *reg) {
+  size_t cap = *cap_ptr;
   if (cap && need_entries * 2 <= cap) return 1;
   size_t next = cap ? cap * 2 : 64;
   while (next < need_entries * 2) {
@@ -299,12 +291,12 @@ static int rehash_table(AirReflectHashSlot **tbl_ptr, size_t *cap_ptr, size_t ne
   if (is_func) {
     for (size_t i = 0; i < reg->func_count; ++i) {
       if (reg->funcs[i].name && *reg->funcs[i].name)
-        hash_insert_slot(nt, next, reg->funcs[i].name_hash, (uint32_t)(i + 1));
+      hash_insert_slot(nt, next, reg->funcs[i].name_hash, (uint32_t)(i + 1));
     }
   } else {
     for (size_t i = 0; i < reg->type_count; ++i) {
       if (reg->types[i].name && *reg->types[i].name)
-        hash_insert_slot(nt, next, reg->types[i].name_hash, (uint32_t)(i + 1));
+      hash_insert_slot(nt, next, reg->types[i].name_hash, (uint32_t)(i + 1));
     }
   }
   free(*tbl_ptr);
@@ -396,7 +388,7 @@ AirReflectTypeId air_reflect_add_type(AirReflectRegistry *reg,
                                       uint32_t flags) {
   if (!reg || reg->type_count >= UINT32_MAX - 1) return AIR_REFLECT_TYPE_NONE;
   if (!grow_array((void **)&reg->types, &reg->type_cap, reg->type_count + 1, sizeof *reg->types))
-    return AIR_REFLECT_TYPE_NONE;
+  return AIR_REFLECT_TYPE_NONE;
   const char *interned = intern_str(reg, name);
   if (!interned) return AIR_REFLECT_TYPE_NONE;
   AirReflectTypeId id = (AirReflectTypeId)(reg->type_count + 1);
@@ -414,7 +406,7 @@ AirReflectTypeId air_reflect_add_type(AirReflectRegistry *reg,
   e->flags = flags;
   if (name && *name) {
     if (rehash_table(&reg->type_hash, &reg->type_hash_cap, reg->type_count, 0, reg))
-      hash_insert_slot(reg->type_hash, reg->type_hash_cap, hash, id);
+    hash_insert_slot(reg->type_hash, reg->type_hash_cap, hash, id);
   }
   return id;
 }
@@ -427,7 +419,7 @@ int air_reflect_add_members(AirReflectRegistry *reg,
   if (!members) return 0;
   if (reg->member_count > UINT32_MAX - count) return 0;
   if (!grow_array((void **)&reg->members, &reg->member_cap, reg->member_count + count, sizeof *reg->members))
-    return 0;
+  return 0;
   uint32_t first = (uint32_t)reg->member_count;
   for (uint32_t i = 0; i < count; ++i) {
     const char *iname = intern_str(reg, members[i].name);
@@ -457,7 +449,7 @@ int air_reflect_add_enum_values(AirReflectRegistry *reg,
   if (reg->enum_val_count > UINT32_MAX - count) return 0;
   if (!grow_array((void **)&reg->enum_vals, &reg->enum_val_cap,
                   reg->enum_val_count + count, sizeof *reg->enum_vals))
-    return 0;
+  return 0;
   uint32_t first = (uint32_t)reg->enum_val_count;
   for (uint32_t i = 0; i < count; ++i) {
     const char *iname = intern_str(reg, vals[i].name);
@@ -491,12 +483,12 @@ uint32_t air_reflect_add_func(AirReflectRegistry *reg,
   if (param_count && !params) return 0;
   if (param_count && reg->param_type_count > UINT32_MAX - param_count) return 0;
   if (!grow_array((void **)&reg->funcs, &reg->func_cap, reg->func_count + 1, sizeof *reg->funcs))
-    return 0;
+  return 0;
   uint32_t first_param = (uint32_t)reg->param_type_count;
   if (param_count) {
     if (!grow_array((void **)&reg->param_types, &reg->param_type_cap,
                     reg->param_type_count + param_count, sizeof *reg->param_types))
-      return 0;
+    return 0;
     memcpy(reg->param_types + first_param, params, (size_t)param_count * sizeof *params);
     reg->param_type_count += param_count;
   }
@@ -515,10 +507,10 @@ uint32_t air_reflect_add_func(AirReflectRegistry *reg,
   f->abi_kind = abi_kind;
   f->flags = flags;
   if (rehash_table(&reg->func_hash, &reg->func_hash_cap, reg->func_count, 1, reg))
-    hash_insert_slot(reg->func_hash, reg->func_hash_cap, hash, idx_plus_one);
+  hash_insert_slot(reg->func_hash, reg->func_hash_cap, hash, idx_plus_one);
   if (addr) {
     if (addr_index_rehash(reg, reg->func_count))
-      addr_index_insert(reg, addr, idx_plus_one);
+    addr_index_insert(reg, addr, idx_plus_one);
   }
   return idx_plus_one;
 }
@@ -548,9 +540,11 @@ static size_t desc_hash(const AirReflectType *desc) {
  * entry when it still matches. */
 static uint64_t desc_fingerprint(const AirReflectType *d) {
   uint64_t h = UINT64_C(1469598103934665603);
-  uint64_t w[] = {(uint64_t)d->kind, (uint64_t)d->storage, d->size, d->align,
-                  d->bits, d->flags, d->count, d->stride, d->nfields,
-                  (uint64_t)(uintptr_t)d->element, (uint64_t)(uintptr_t)d->fields};
+  uint64_t w[] = {
+    (uint64_t)d->kind, (uint64_t)d->storage, d->size, d->align, d->bits,
+    d->flags, d->count, d->stride, d->nfields, (uint64_t)(uintptr_t)d->element,
+    (uint64_t)(uintptr_t)d->fields
+  };
   for (size_t i = 0; i < sizeof w / sizeof w[0]; ++i) {
     h ^= w[i];
     h *= UINT64_C(1099511628211);
@@ -574,25 +568,25 @@ static AirReflectTypeId desc_intern(AirReflectRegistry *reg, DescWalk *w,
     size_t *slots = calloc(cap, sizeof *slots);
     if (!slots) return AIR_REFLECT_TYPE_NONE;
     for (size_t i = 0; i < w->len; ++i) {
-      size_t pos = desc_hash(w->nodes[i].desc) & (cap - 1);
-      while (slots[pos]) pos = (pos + 1) & (cap - 1);
+      size_t pos = desc_hash(w->nodes[i].desc) &(cap - 1);
+      while (slots[pos]) pos = (pos + 1) &(cap - 1);
       slots[pos] = i + 1;
     }
     free(w->slots);
     w->slots = slots;
     w->slot_cap = cap;
   }
-  size_t pos = desc_hash(desc) & (w->slot_cap - 1);
+  size_t pos = desc_hash(desc) &(w->slot_cap - 1);
   while (w->slots[pos]) {
     const DescBinding *n = &w->nodes[w->slots[pos] - 1];
     if (n->desc == desc) {
       if (!root && n->fingerprint == fingerprint) return n->id;
       break;
     }
-    pos = (pos + 1) & (w->slot_cap - 1);
+    pos = (pos + 1) &(w->slot_cap - 1);
   }
   if (!grow_array((void **)&w->nodes, &w->cap, w->len + 1, sizeof *w->nodes))
-    return AIR_REFLECT_TYPE_NONE;
+  return AIR_REFLECT_TYPE_NONE;
   AirReflectTypeId id = air_reflect_add_type(reg, name, desc->kind, desc->storage,
                                              desc->size, desc->align, desc->bits, desc->flags);
   if (!id) return AIR_REFLECT_TYPE_NONE;
@@ -629,7 +623,10 @@ static int desc_edges(AirReflectRegistry *reg, DescWalk *w, DescBinding node) {
     for (unsigned i = 0; i < desc->nfields; ++i) {
       const AirReflectField *f = &desc->fields[i];
       AirReflectTypeId ft_id = desc_intern(reg, w, "", &f->type, 0);
-      if (!ft_id) { free(buf); return 0; }
+      if (!ft_id) {
+        free(buf);
+        return 0;
+      }
       buf[i].name = f->name ? f->name : "";
       buf[i].offset = f->offset;
       buf[i].byte_size = f->type.size;
@@ -639,13 +636,13 @@ static int desc_edges(AirReflectRegistry *reg, DescWalk *w, DescBinding node) {
       buf[i].type_id = ft_id;
       buf[i].flags = 0;
       if (f->bit_width || (f->flags & AIR_REFLECT_FIELD_BITFIELD))
-        buf[i].flags |= AIR_REFLECT_MEMBER_BITFIELD;
+      buf[i].flags |= AIR_REFLECT_MEMBER_BITFIELD;
       if (!f->name || !*f->name)
-        buf[i].flags |= AIR_REFLECT_MEMBER_ANONYMOUS;
+      buf[i].flags |= AIR_REFLECT_MEMBER_ANONYMOUS;
       if (f->type.flags & AIR_REFLECT_FLEXIBLE)
-        buf[i].flags |= AIR_REFLECT_MEMBER_FLEXIBLE;
+      buf[i].flags |= AIR_REFLECT_MEMBER_FLEXIBLE;
       if (f->type.flags & AIR_REFLECT_UNSIGNED)
-        buf[i].flags |= AIR_REFLECT_MEMBER_UNSIGNED;
+      buf[i].flags |= AIR_REFLECT_MEMBER_UNSIGNED;
     }
     int ok = air_reflect_add_members(reg, node.id, buf, desc->nfields);
     free(buf);
@@ -661,7 +658,7 @@ static AirReflectTypeId register_desc_graph(AirReflectRegistry *reg, DescWalk *w
   /* desc_edges may grow w->nodes. Pass a copy, never a pointer into it.
    * Nodes from earlier calls already had their edges published. */
   for (size_t i = first; id && i < w->len; ++i)
-    if (!desc_edges(reg, w, w->nodes[i])) id = AIR_REFLECT_TYPE_NONE;
+  if (!desc_edges(reg, w, w->nodes[i])) id = AIR_REFLECT_TYPE_NONE;
   return id;
 }
 
@@ -672,7 +669,7 @@ AirReflectTypeId air_reflect_register_type_desc(AirReflectRegistry *reg,
   /* The memo lives in the registry: the same cached descriptor reached by a
    * later top-level type is registered once, not once per registration. */
   if (!reg->desc_walk && !(reg->desc_walk = calloc(1, sizeof *reg->desc_walk)))
-    return AIR_REFLECT_TYPE_NONE;
+  return AIR_REFLECT_TYPE_NONE;
   DescWalk *w = reg->desc_walk;
   return register_desc_graph(reg, w, name, desc);
 }
@@ -709,7 +706,7 @@ const AirReflectTypeEntry *air_reflect_find_type_by_hash(const AirReflectRegistr
     const AirReflectHashSlot *s = &reg->type_hash[(pos + probe) & mask];
     if (!s->index_plus_one) return NULL;
     if (s->hash == hash && s->index_plus_one <= reg->type_count)
-      return &reg->types[s->index_plus_one - 1];
+    return &reg->types[s->index_plus_one - 1];
   }
   return NULL;
 }
@@ -756,7 +753,7 @@ const AirReflectFunc *air_reflect_find_func_by_hash(const AirReflectRegistry *re
     const AirReflectHashSlot *s = &reg->func_hash[(pos + probe) & mask];
     if (!s->index_plus_one) return NULL;
     if (s->hash == hash && s->index_plus_one <= reg->func_count)
-      return &reg->funcs[s->index_plus_one - 1];
+    return &reg->funcs[s->index_plus_one - 1];
   }
   return NULL;
 }
@@ -790,36 +787,28 @@ const AirReflectFunc *air_reflect_find_func_by_addr(const AirReflectRegistry *re
     if (!s->index_plus_one) return NULL;
     if (s->index_plus_one <= reg->func_count &&
         reg->funcs[s->index_plus_one - 1].addr == addr)
-      return &reg->funcs[s->index_plus_one - 1];
+    return &reg->funcs[s->index_plus_one - 1];
   }
   return NULL;
 }
 
 /* v2 presence masks. Every optional field is absent when zero/derivable. */
 enum {
-  REFLECT_TYPE_NAME = 1u << 0,
-  REFLECT_TYPE_BITS = 1u << 1,
-  REFLECT_TYPE_ELEMENT = 1u << 2,
-  REFLECT_TYPE_ENUM_COUNT = 1u << 3,
-  REFLECT_TYPE_ABI_WORDS = 1u << 4,
-  REFLECT_TYPE_ABI_MEMORY = 1u << 5,
-  REFLECT_TYPE_FLAGS = 1u << 6,
-  REFLECT_TYPE_NATURAL_ALIGN = 1u << 7,
-  REFLECT_TYPE_COUNT = 1u << 8,
-  REFLECT_TYPE_STRIDE = 1u << 9,
-  REFLECT_TYPE_NAME_HASH = 1u << 10,
-  REFLECT_TYPE_ID = 1u << 11,
+  REFLECT_TYPE_NAME = 1u << 0, REFLECT_TYPE_BITS = 1u << 1,
+  REFLECT_TYPE_ELEMENT = 1u << 2, REFLECT_TYPE_ENUM_COUNT = 1u << 3,
+  REFLECT_TYPE_ABI_WORDS = 1u << 4, REFLECT_TYPE_ABI_MEMORY = 1u << 5,
+  REFLECT_TYPE_FLAGS = 1u << 6, REFLECT_TYPE_NATURAL_ALIGN = 1u << 7,
+  REFLECT_TYPE_COUNT = 1u << 8, REFLECT_TYPE_STRIDE = 1u << 9,
+  REFLECT_TYPE_NAME_HASH = 1u << 10, REFLECT_TYPE_ID = 1u << 11,
 };
 
 enum {
-  REFLECT_MEMBER_BITFIELD = 1u << 0,
-  REFLECT_MEMBER_FLAGS = 1u << 1,
+  REFLECT_MEMBER_BITFIELD = 1u << 0, REFLECT_MEMBER_FLAGS = 1u << 1,
   REFLECT_MEMBER_SIZE = 1u << 2,
 };
 
 enum {
-  REFLECT_FUNC_FLAGS = 1u << 0,
-  REFLECT_FUNC_ADDR = 1u << 1,
+  REFLECT_FUNC_FLAGS = 1u << 0, REFLECT_FUNC_ADDR = 1u << 1,
   REFLECT_FUNC_NAME_HASH = 1u << 2,
 };
 
@@ -832,9 +821,9 @@ int air_reflect_encode_section(const AirReflectRegistry *reg,
   size_t str_len = reg->str_len ? reg->str_len : 1u;
   /* Upper bound: every optional field can be a 10-byte varint. */
   size_t cap = REFLECT_HDR_SIZE + str_len + 16u
-             + reg->type_count * 140u + reg->member_count * 60u
-             + reg->enum_val_count * 20u + reg->func_count * 60u
-             + reg->param_type_count * 10u;
+  + reg->type_count * 140u + reg->member_count * 60u
+  + reg->enum_val_count * 20u + reg->func_count * 60u
+  + reg->param_type_count * 10u;
   uint8_t *buf = malloc(cap);
   if (!buf) return 0;
   uint8_t *p = buf;
@@ -857,8 +846,8 @@ int air_reflect_encode_section(const AirReflectRegistry *reg,
      * name and names are immutable); only fall back to recomputing for
      * hand-built entries that left it zero. */
     uint64_t expected_hash = (t->name && *t->name)
-                           ? (t->name_hash ? t->name_hash : air_reflect_hash_name(t->name))
-                           : 0;
+        ? (t->name_hash ? t->name_hash : air_reflect_hash_name(t->name))
+    : 0;
     uint64_t pres = 0;
     if (name_off) pres |= REFLECT_TYPE_NAME;
     if (t->bits) pres |= REFLECT_TYPE_BITS;
@@ -883,9 +872,12 @@ int air_reflect_encode_section(const AirReflectRegistry *reg,
     if (pres & REFLECT_TYPE_NAME) p = put_uvar(p, name_off);
     if (pres & REFLECT_TYPE_BITS) p = put_uvar(p, t->bits);
     if (pres & REFLECT_TYPE_ELEMENT)
-      p = put_svar(p, (int64_t)t->element_type - (int64_t)t->id);
+    p = put_svar(p, (int64_t)t->element_type - (int64_t)t->id);
     if (pres & REFLECT_TYPE_ENUM_COUNT) p = put_uvar(p, t->enum_val_count);
-    if (pres & REFLECT_TYPE_ABI_WORDS) { *p++ = t->abi_words[0]; *p++ = t->abi_words[1]; }
+    if (pres & REFLECT_TYPE_ABI_WORDS) {
+      *p++ = t->abi_words[0];
+      *p++ = t->abi_words[1];
+    }
     if (pres & REFLECT_TYPE_ABI_MEMORY) *p++ = t->abi_memory;
     if (pres & REFLECT_TYPE_FLAGS) p = put_uvar(p, t->flags);
     if (pres & REFLECT_TYPE_NATURAL_ALIGN) p = put_uvar(p, t->natural_align);
@@ -898,10 +890,13 @@ int air_reflect_encode_section(const AirReflectRegistry *reg,
   uint32_t prev_type = 0;
   for (size_t i = 0; i < reg->member_count; ++i) {
     const AirReflectMember *m = &reg->members[i];
-    const AirReflectTypeEntry *mt = (m->type_id && m->type_id <= reg->type_count)
-                                     ? &reg->types[m->type_id - 1u] : NULL;
-    int size_derived = mt && m->byte_size == mt->byte_size && m->align == mt->align;
-    uint32_t bitfield = (m->bit_offset & 0xffffu) | ((m->bit_width & 0xffffu) << 16);
+    const AirReflectTypeEntry *mt = (m->type_id
+        && m->type_id <= reg->type_count)
+        ? &reg->types[m->type_id - 1u] : NULL;
+    int size_derived = mt && m->byte_size == mt->byte_size
+        && m->align == mt->align;
+    uint32_t bitfield = (m->bit_offset & 0xffffu)
+        | ((m->bit_width & 0xffffu) << 16);
     uint64_t pres = 0;
     if (bitfield) pres |= REFLECT_MEMBER_BITFIELD;
     if (m->flags) pres |= REFLECT_MEMBER_FLAGS;
@@ -929,8 +924,8 @@ int air_reflect_encode_section(const AirReflectRegistry *reg,
   for (size_t i = 0; i < reg->func_count; ++i) {
     const AirReflectFunc *f = &reg->funcs[i];
     uint64_t expected_hash = (f->name && *f->name)
-                           ? (f->name_hash ? f->name_hash : air_reflect_hash_name(f->name))
-                           : 0;
+        ? (f->name_hash ? f->name_hash : air_reflect_hash_name(f->name))
+    : 0;
     uint64_t pres = 0;
     if (f->flags) pres |= REFLECT_FUNC_FLAGS;
     if (f->addr) pres |= REFLECT_FUNC_ADDR;
@@ -954,9 +949,9 @@ int air_reflect_encode_section(const AirReflectRegistry *reg,
   }
 
   if (reg->str_pool && reg->str_len)
-    memcpy(p, reg->str_pool, reg->str_len);
+  memcpy(p, reg->str_pool, reg->str_len);
   else
-    *p = '\0';
+  *p = '\0';
   p += str_len;
 
   *out_len = (size_t)(p - buf);
@@ -972,7 +967,7 @@ int air_reflect_decode_section(AirReflectRegistry *reg,
 
   if (rd32(buf + 0) != AIR_REFLECT_MAGIC ||
       rd32(buf + 4) != AIR_REFLECT_FORMAT_VERSION)
-    return 0;
+  return 0;
   uint32_t n_types = rd32(buf + 8);
   uint32_t n_members = rd32(buf + 12);
   uint32_t n_enums = rd32(buf + 16);
@@ -985,13 +980,13 @@ int air_reflect_decode_section(AirReflectRegistry *reg,
       n_enums > SIZE_MAX / sizeof(AirReflectEnumValue) ||
       n_funcs > SIZE_MAX / sizeof(AirReflectFunc) ||
       n_params > SIZE_MAX / sizeof(AirReflectTypeId))
-    return 0;
+  return 0;
   /* Entries live between the header and the string arena and every one of
    * them consumes at least one byte.  Bound the counts by the actual input
    * before allocating so a hostile header cannot request an unbounded heap. */
   size_t records = len - REFLECT_HDR_SIZE - str_len;
   if ((uint64_t)n_types + n_members + n_enums + n_funcs + n_params > records)
-    return 0;
+  return 0;
 
   /* The string arena is the tail of the section; records occupy the middle. */
   const uint8_t *end = buf + len - str_len;
@@ -1023,7 +1018,8 @@ int air_reflect_decode_section(AirReflectRegistry *reg,
         t->byte_size = p[2];
         t->align = p[3];
         t->member_count = p[4];
-        t->first_member = prev_first + (uint32_t)((p[5] >> 1) ^ (0u - (p[5] & 1u)));
+        t->first_member = prev_first +(uint32_t)((p[5] >> 1)
+            ^ (0u -(p[5] & 1u)));
         pres = p[6];
         p += 7;
       } else {
@@ -1104,9 +1100,9 @@ int air_reflect_decode_section(AirReflectRegistry *reg,
         enum_cursor += t->enum_val_count;
       }
       if (t->first_member > n_members || t->member_count > n_members - t->first_member)
-        t->member_count = 0;
+      t->member_count = 0;
       if (t->first_enum_val > n_enums || t->enum_val_count > n_enums - t->first_enum_val)
-        t->enum_val_count = 0;
+      t->enum_val_count = 0;
     }
   }
 
@@ -1200,7 +1196,7 @@ int air_reflect_decode_section(AirReflectRegistry *reg,
         f->name_hash = x;
       }
       if (f->first_param > n_params || f->param_count > n_params - f->first_param)
-        f->param_count = 0;
+      f->param_count = 0;
     }
     if (!addr_index_rehash(reg, reg->func_count)) goto fail;
   }
@@ -1221,12 +1217,12 @@ int air_reflect_decode_section(AirReflectRegistry *reg,
 
   if (p != end) goto fail; /* every record byte must be consumed exactly once */
   if (n_types && !rehash_table(&reg->type_hash, &reg->type_hash_cap, n_types, 0, reg))
-    goto fail;
+  goto fail;
   if (n_funcs && !rehash_table(&reg->func_hash, &reg->func_hash_cap, n_funcs, 1, reg))
-    goto fail;
+  goto fail;
   return 1;
 
-fail:
+  fail :
   air_reflect_free(reg);
   return 0;
 }

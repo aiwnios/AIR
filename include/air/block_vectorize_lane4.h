@@ -21,43 +21,35 @@
 #include <string.h>
 
 enum {
-  AIR_L4_MAX_NODES = 32,
-  AIR_L4_MAX_CONSTS = 8,
-  AIR_L4_MAX_INVS = 4
+  AIR_L4_MAX_NODES = 32, AIR_L4_MAX_CONSTS = 8, AIR_L4_MAX_INVS = 4
 };
 
 typedef enum {
-  AIR_L4_ACC = 0,
-  AIR_L4_LOAD,
-  AIR_L4_CONST,
-  AIR_L4_INV,
-  AIR_L4_BIN,
-  AIR_L4_SHL,
-  AIR_L4_SHR,
-  AIR_L4_ROTL
+  AIR_L4_ACC = 0, AIR_L4_LOAD, AIR_L4_CONST, AIR_L4_INV, AIR_L4_BIN, AIR_L4_SHL,
+  AIR_L4_SHR, AIR_L4_ROTL
 } AirL4Kind;
 
 typedef struct {
   AirL4Kind kind;
-  int lane_op;      /* AirVecLaneOp for BIN */
-  unsigned a, b;    /* child node indices (or const/inv index, or load group) */
-  unsigned imm;     /* shift/rotate count for SHL/SHR/ROTL */
+  int lane_op; /* AirVecLaneOp for BIN */
+  unsigned a, b; /* child node indices (or const/inv index, or load group) */
+  unsigned imm; /* shift/rotate count for SHL/SHR/ROTL */
 } AirL4Node;
 
 typedef struct {
   int has_base;
-  unsigned base_root;  /* normalized root SSA id or (0x80000000 | vget_slot) */
-  unsigned iv_slot;    /* UINT_MAX if none */
-  int64_t iv_scale;    /* byte stride per unit of iv_slot */
-  int64_t byte_off;    /* constant byte offset */
+  unsigned base_root; /* normalized root SSA id or (0x80000000 | vget_slot) */
+  unsigned iv_slot; /* UINT_MAX if none */
+  int64_t iv_scale; /* byte stride per unit of iv_slot */
+  int64_t byte_off; /* constant byte offset */
 } AirL4Addr;
 
 typedef struct {
   uint32_t lid;
   unsigned head, body, pre, exit_src, exit_dst;
-  unsigned width;       /* 4 (u32) or 8 (u64) */
-  unsigned vec_bytes;   /* 16 or 32 */
-  unsigned nvecs;       /* 1 or 2 */
+  unsigned width; /* 4 (u32) or 8 (u64) */
+  unsigned vec_bytes; /* 16 or 32 */
+  unsigned nvecs; /* 1 or 2 */
   unsigned acc_slot[4];
   unsigned acc_vset[4];
   unsigned last_vset;
@@ -133,8 +125,9 @@ static inline int air_l4_imm_rec(const AirFunction *f, const AirBlock *bb,
     uint64_t a = 0, b = 0;
     if (!air_l4_imm_rec(f, bb, v->a, &a, depth + 1u) ||
         !air_l4_imm_rec(f, bb, v->b, &b, depth + 1u))
-      return 0;
-    *out = (v->op == AIR_ADD) ? (a + b) : (v->op == AIR_SUB) ? (a - b) : (a * b);
+    return 0;
+    *out = (v->op == AIR_ADD) ? (a + b) : (v->op == AIR_SUB)
+        ? (a - b) : (a * b);
     return 1;
   }
   return 0;
@@ -153,7 +146,7 @@ static inline int air_l4_norm_addr(const AirFunction *f, const AirBlock *bb,
   const AirValue *v = &f->v[id];
   if (v->op == AIR_COPY ||
       ((v->op == AIR_SEXT || v->op == AIR_ZEXT) && v->aux == 4))
-    return air_l4_norm_addr(f, bb, v->a, iv_slot, out, depth + 1u);
+  return air_l4_norm_addr(f, bb, v->a, iv_slot, out, depth + 1u);
   if (v->op == AIR_IMM && !v->symbol_kind && !v->aux) {
     *out = (AirL4Addr){0, 0, UINT_MAX, 0, (int64_t)v->imm};
     return 1;
@@ -163,7 +156,9 @@ static inline int air_l4_norm_addr(const AirFunction *f, const AirBlock *bb,
       *out = (AirL4Addr){0, 0, iv_slot, 1, 0};
       return 1;
     }
-    *out = (AirL4Addr){1, 0x80000000u | (unsigned)v->imm, UINT_MAX, 0, 0};
+    *out = (AirL4Addr){
+      1, 0x80000000u | (unsigned)v->imm, UINT_MAX, 0, 0
+    };
     return 1;
   }
   if (v->op == AIR_ARG || v->op == AIR_FRAME_ADDR || v->op == AIR_DATA_ADDR) {
@@ -174,7 +169,7 @@ static inline int air_l4_norm_addr(const AirFunction *f, const AirBlock *bb,
     AirL4Addr la, lb;
     if (!air_l4_norm_addr(f, bb, v->a, iv_slot, &la, depth + 1u) ||
         !air_l4_norm_addr(f, bb, v->b, iv_slot, &lb, depth + 1u))
-      return 0;
+    return 0;
     if (v->op == AIR_SUB) {
       if (lb.has_base) return 0;
       lb.iv_scale = -lb.iv_scale;
@@ -182,7 +177,7 @@ static inline int air_l4_norm_addr(const AirFunction *f, const AirBlock *bb,
     }
     if (la.has_base && lb.has_base) return 0;
     if (la.iv_slot != UINT_MAX && lb.iv_slot != UINT_MAX && la.iv_slot != lb.iv_slot)
-      return 0;
+    return 0;
     out->has_base = la.has_base || lb.has_base;
     out->base_root = la.has_base ? la.base_root : lb.base_root;
     out->iv_slot = (la.iv_slot != UINT_MAX) ? la.iv_slot : lb.iv_slot;
@@ -206,41 +201,13 @@ static inline int air_l4_norm_addr(const AirFunction *f, const AirBlock *bb,
     }
     AirL4Addr la;
     if (!air_l4_norm_addr(f, bb, inner, iv_slot, &la, depth + 1u) || la.has_base)
-      return 0;
+    return 0;
     la.iv_scale *= (int64_t)k;
     la.byte_off *= (int64_t)k;
     *out = la;
     return 1;
   }
   return 0;
-}
-
-static inline int air_l4_slot_defined_at(const AirFunction *f, const AirFlow *g,
-                                         AirBlockId pre, unsigned slot) {
-  if (slot >= f->nvars || pre >= f->nb || pre >= g->n) return 0;
-  int ok = 1;
-  unsigned qh = 0, qt = 0;
-  g->queued[pre] = 1;
-  g->queue[qt++] = pre;
-  while (qh < qt && ok) {
-    unsigned b = g->queue[qh++];
-    const AirBlock *bb = &f->block[b];
-    int def = 0;
-    for (unsigned i = bb->start; i < bb->end; ++i)
-      if (f->v[i].op == AIR_VSET && (unsigned)f->v[i].imm == slot) { def = 1; break; }
-    if (def) continue;
-    if (b == 0) { ok = 0; break; }
-    int any = 0;
-    for (unsigned e = g->roff[b]; e < g->roff[b + 1]; ++e) {
-      unsigned pr = g->from[e];
-      if (!g->reachable[pr]) continue;
-      any = 1;
-      if (!g->queued[pr]) { g->queued[pr] = 1; g->queue[qt++] = pr; }
-    }
-    if (!any) ok = 0;
-  }
-  for (unsigned i = 0; i < qt; ++i) g->queued[g->queue[i]] = 0;
-  return ok;
 }
 
 /* Match (x << r) | (x >> (W - r)) or AIR_X64_ROR_IMM on a single lane. */
@@ -265,15 +232,21 @@ static inline int air_l4_match_rotl_one(const AirFunction *f, const AirBlock *bb
     unsigned la = air_l4_peel(f, bb, v->a, width);
     unsigned lb = air_l4_peel(f, bb, v->b, width);
     if (la < bb->start || la >= bb->end || lb < bb->start || lb >= bb->end)
-      return 0;
+    return 0;
     const AirValue *va = &f->v[la], *vb = &f->v[lb];
     const AirValue *shl = NULL, *shr = NULL;
-    if (va->op == AIR_SHL && vb->op == AIR_SHR) { shl = va; shr = vb; }
-    else if (vb->op == AIR_SHL && va->op == AIR_SHR) { shl = vb; shr = va; }
+    if (va->op == AIR_SHL && vb->op == AIR_SHR) {
+      shl = va;
+      shr = vb;
+    }
+    else if (vb->op == AIR_SHL && va->op == AIR_SHR) {
+      shl = vb;
+      shr = va;
+    }
     else return 0;
     uint64_t r1 = 0, r2 = 0;
     if (!air_l4_imm(f, bb, shl->b, &r1) || !air_l4_imm(f, bb, shr->b, &r2))
-      return 0;
+    return 0;
     if (r1 < 1u || r1 >= W || r1 + r2 != W) return 0;
     unsigned xa = air_l4_peel(f, bb, shl->a, width);
     unsigned xb = air_l4_peel(f, bb, shr->a, width);
@@ -284,8 +257,11 @@ static inline int air_l4_match_rotl_one(const AirFunction *f, const AirBlock *bb
         unsigned lo = xa < xb ? xa : xb, hi = xa < xb ? xb : xa;
         int clob = 0;
         for (unsigned j = lo + 1u; j < hi; ++j)
-          if (f->v[j].op == AIR_VSET && f->v[j].imm == f->v[xa].imm)
-            { clob = 1; break; }
+        if (f->v[j].op == AIR_VSET && f->v[j].imm == f->v[xa].imm)
+        {
+          clob = 1;
+          break;
+        }
         if (clob) return 0;
       } else {
         return 0;
@@ -321,10 +297,13 @@ static inline int air_l4_match_tree(const AirFunction *f, const AirFlow *g,
   /* 1. Accumulator leaf: VGET(acc[0..3]). */
   int is_acc = 1;
   for (unsigned k = 0; k < 4u; ++k)
-    if (f->v[ids[k]].op != AIR_VGET || f->v[ids[k]].imm != p->acc_slot[k])
-      { is_acc = 0; break; }
+  if (f->v[ids[k]].op != AIR_VGET || f->v[ids[k]].imm != p->acc_slot[k])
+  {
+    is_acc = 0;
+    break;
+  }
   if (is_acc)
-    return air_l4_emit_node(p, (AirL4Node){.kind = AIR_L4_ACC}, node_out);
+  return air_l4_emit_node(p, (AirL4Node){.kind = AIR_L4_ACC}, node_out);
 
   /* 2. Constant leaf: identical AIR_IMM across all 4 lanes. */
   uint64_t imm0 = 0;
@@ -337,7 +316,10 @@ static inline int air_l4_match_tree(const AirFunction *f, const AirFlow *g,
     }
     unsigned ci = p->nconsts;
     for (unsigned j = 0; j < p->nconsts; ++j)
-      if (p->consts[j] == cval) { ci = j; break; }
+    if (p->consts[j] == cval) {
+      ci = j;
+      break;
+    }
     if (ci == p->nconsts) {
       if (p->nconsts >= AIR_L4_MAX_CONSTS) return 0;
       p->consts[p->nconsts++] = cval;
@@ -350,14 +332,17 @@ static inline int air_l4_match_tree(const AirFunction *f, const AirFlow *g,
       !slot_written[v0->imm]) {
     unsigned s = (unsigned)v0->imm;
     for (unsigned k = 1u; k < 4u; ++k)
-      if (f->v[ids[k]].op != AIR_VGET || (unsigned)f->v[ids[k]].imm != s)
-        return 0;
+    if (f->v[ids[k]].op != AIR_VGET || (unsigned)f->v[ids[k]].imm != s)
+    return 0;
     if (air_int_width(f->vars[s].type) != 64u ||
-        !air_l4_slot_defined_at(f, g, p->pre, s))
-      return 0;
+        !air_flow_slot_defined_at(f, g, p->pre, s))
+    return 0;
     unsigned ii = p->ninvs;
     for (unsigned j = 0; j < p->ninvs; ++j)
-      if (p->inv_slots[j] == s) { ii = j; break; }
+    if (p->inv_slots[j] == s) {
+      ii = j;
+      break;
+    }
     if (ii == p->ninvs) {
       if (p->ninvs >= AIR_L4_MAX_INVS) return 0;
       p->inv_slots[p->ninvs++] = s;
@@ -374,23 +359,26 @@ static inline int air_l4_match_tree(const AirFunction *f, const AirFlow *g,
       const AirValue *vk = &f->v[ids[k]];
       if (vk->op != AIR_LOAD || (unsigned)vk->aux != p->width ||
           air_mem_is_volatile(vk) || air_mem_has_unknown_mode(vk))
-        return 0;
+      return 0;
       AirL4Addr ak;
       if (!air_l4_norm_addr(f, bb, vk->a, iv_slot, &ak, 0)) return 0;
       if (ak.has_base != a0.has_base || ak.base_root != a0.base_root ||
           ak.iv_slot != a0.iv_slot || ak.iv_scale != a0.iv_scale ||
           ak.byte_off != a0.byte_off + (int64_t)k * (int64_t)p->width)
-        return 0;
+      return 0;
     }
     unsigned li_idx = p->nloads;
     for (unsigned j = 0; j < p->nloads; ++j)
-      if (p->load_addr0[j] == v0->a) { li_idx = j; break; }
+    if (p->load_addr0[j] == v0->a) {
+      li_idx = j;
+      break;
+    }
     if (li_idx == p->nloads) {
       if (p->nloads >= 4u) return 0;
       p->load_addr0[p->nloads] = v0->a;
       p->load_addr2[p->nloads] = f->v[ids[2]].a;
       for (unsigned k = 0; k < 4u && p->ndead_loads < 16u; ++k)
-        p->dead_loads[p->ndead_loads++] = ids[k];
+      p->dead_loads[p->ndead_loads++] = ids[k];
       p->nloads++;
     }
     return air_l4_emit_node(p, (AirL4Node){.kind = AIR_L4_LOAD, .a = li_idx}, node_out);
@@ -449,16 +437,27 @@ static inline int air_l4_match_tree(const AirFunction *f, const AirFlow *g,
   int lane_op = -1;
   int commutes = 0;
   switch (v0->op) {
-  case AIR_ADD: lane_op = AIR_LANE_ADD; commutes = 1; break;
-  case AIR_SUB: lane_op = AIR_LANE_SUB; break;
-  case AIR_MUL: lane_op = AIR_LANE_MUL; commutes = 1; break;
-  case AIR_AND: lane_op = AIR_LANE_AND; commutes = 1; break;
-  case AIR_OR:  lane_op = AIR_LANE_OR;  commutes = 1; break;
-  case AIR_XOR: lane_op = AIR_LANE_XOR; commutes = 1; break;
-  default: return 0;
+    case AIR_ADD : lane_op = AIR_LANE_ADD;
+    commutes = 1;
+    break;
+    case AIR_SUB : lane_op = AIR_LANE_SUB;
+    break;
+    case AIR_MUL : lane_op = AIR_LANE_MUL;
+    commutes = 1;
+    break;
+    case AIR_AND : lane_op = AIR_LANE_AND;
+    commutes = 1;
+    break;
+    case AIR_OR : lane_op = AIR_LANE_OR;
+    commutes = 1;
+    break;
+    case AIR_XOR : lane_op = AIR_LANE_XOR;
+    commutes = 1;
+    break;
+    default : return 0;
   }
   for (unsigned k = 1u; k < 4u; ++k)
-    if (f->v[ids[k]].op != v0->op) return 0;
+  if (f->v[ids[k]].op != v0->op) return 0;
 
   unsigned lhs[4], rhs[4];
   for (unsigned k = 0; k < 4u; ++k) {
@@ -477,8 +476,12 @@ static inline int air_l4_match_tree(const AirFunction *f, const AirFlow *g,
   /* Retry with per-lane operand swap for commutative ops (e.g. a+b vs b+a). */
   if (commutes) {
     for (unsigned mask = 1u; mask < 16u; ++mask) {
-      p->nnodes = saved_nn; p->nconsts = saved_nc; p->ninvs = saved_ni;
-      p->nloads = saved_nl; p->ndead_loads = saved_ndl; p->nops = saved_no;
+      p->nnodes = saved_nn;
+      p->nconsts = saved_nc;
+      p->ninvs = saved_ni;
+      p->nloads = saved_nl;
+      p->ndead_loads = saved_ndl;
+      p->nops = saved_no;
       for (unsigned k = 0; k < 4u; ++k) {
         int sw = (mask >> k) & 1u;
         lhs[k] = sw ? f->v[ids[k]].b : f->v[ids[k]].a;
@@ -492,8 +495,12 @@ static inline int air_l4_match_tree(const AirFunction *f, const AirFlow *g,
       }
     }
   }
-  p->nnodes = saved_nn; p->nconsts = saved_nc; p->ninvs = saved_ni;
-  p->nloads = saved_nl; p->ndead_loads = saved_ndl; p->nops = saved_no;
+  p->nnodes = saved_nn;
+  p->nconsts = saved_nc;
+  p->ninvs = saved_ni;
+  p->nloads = saved_nl;
+  p->ndead_loads = saved_ndl;
+  p->nops = saved_no;
   return 0;
 }
 
@@ -527,14 +534,14 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
                                    const AirVpTargetModel *tm,
                                    AirVpTrial *trial) {
   if (!f || !w || !cfg || !tm || !f->nvars || f->nb < 3 || f->nb > AIR_VP_MAX_BLOCKS)
-    return 0;
+  return 0;
   int is_x64 = tm->is_x64 && !f->x64_no_sse;
   int is_a64 = (tm->target == AIR_TARGET_AARCH64);
   if (!is_x64 && !is_a64) return 0;
   if (f->x64_debug || f->x64_cfi || f->block_counts || f->branch_prob ||
       f->nasms || f->npins || f->has_setjmp ||
       f->x64_gnu_setjmp || f->is_vararg || f->e2k_blocks)
-    return 0;
+  return 0;
 
   const AirLoopInfo *li = &cfg->li;
   const AirFlow *g = &cfg->flow;
@@ -543,7 +550,8 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
   uint8_t *slot_written = (uint8_t *)calloc(f->nvars, 1);
   uint8_t *temp_slot = (uint8_t *)calloc(f->nvars, 1);
   if (!slot_written || !temp_slot) {
-    free(slot_written); free(temp_slot);
+    free(slot_written);
+    free(temp_slot);
     return 0;
   }
 
@@ -556,7 +564,7 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
         !lp->single_latch || !lp->single_exit || lp->exit_cnt != 1u ||
         lp->preheader == AIR_FLOW_NONE || lp->pre_edge == AIR_FLOW_NONE ||
         lp->block_cnt < 2u || lp->block_cnt > 3u)
-      continue;
+    continue;
     AirBlockId pre = lp->preheader;
     AirLoopExit ex = li->exits[lp->exit_off];
     AirBlockId exit_src = ex.exiting;
@@ -564,7 +572,7 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
     if (pre >= f->nb || exit_src >= f->nb || exit_dst >= f->nb) continue;
     const AirBlock *pb = &f->block[pre];
     if (pb->exit != AIR_JMP && pb->exit != AIR_NEXT && pb->exit != AIR_JNZ)
-      continue;
+    continue;
     const AirBlock *eb = &f->block[exit_src];
     if (eb->exit != AIR_JNZ) continue;
 
@@ -577,7 +585,10 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
     for (uint32_t bi = 0; bi < lp->block_cnt && !bad; ++bi) {
       AirBlockId b = li->blocks[lp->block_off + bi];
       const AirBlock *bb = &f->block[b];
-      if (bb->exit == AIR_SWITCH || bb->exit == AIR_JMPI) { bad = 1; break; }
+      if (bb->exit == AIR_SWITCH || bb->exit == AIR_JMPI) {
+        bad = 1;
+        break;
+      }
       unsigned b_vsets = 0;
       for (unsigned i = bb->start; i < bb->end; ++i) {
         const AirValue *v = &f->v[i];
@@ -597,7 +608,10 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
         }
       }
       if (b_vsets >= 4u) {
-        if (body != AIR_FLOW_NONE) { bad = 1; break; }
+        if (body != AIR_FLOW_NONE) {
+          bad = 1;
+          break;
+        }
         body = b;
         vset_count_body = b_vsets;
       }
@@ -638,11 +652,14 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
     /* Collect non-temp VSETs in `body`, separating the 4 accumulators from any IV. */
     unsigned vsets[8], nvsets = 0;
     for (unsigned i = bb->start; i < bb->end; ++i)
-      if (f->v[i].op == AIR_VSET && f->v[i].imm < f->nvars &&
+    if (f->v[i].op == AIR_VSET && f->v[i].imm < f->nvars &&
           !temp_slot[f->v[i].imm]) {
-        if (nvsets >= 8u) { bad = 1; break; }
-        vsets[nvsets++] = i;
+      if (nvsets >= 8u) {
+        bad = 1;
+        break;
       }
+      vsets[nvsets++] = i;
+    }
     if (bad || nvsets < 4u || nvsets > 6u) continue;
 
     /* Identify IV slot (updated in latch/header or in body as i+1 / p+16 / p+32). */
@@ -654,7 +671,10 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
       for (unsigned i = ob->start; i < ob->end; ++i) {
         if (f->v[i].op == AIR_VSET && f->v[i].imm < f->nvars) {
           if (iv_slot == UINT_MAX) iv_slot = (unsigned)f->v[i].imm;
-          else if (iv_slot != (unsigned)f->v[i].imm) { bad = 1; break; }
+          else if (iv_slot != (unsigned)f->v[i].imm) {
+            bad = 1;
+            break;
+          }
         }
       }
     }
@@ -674,7 +694,10 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
         iv_slot = s;
         continue;
       }
-      if (nacc >= 4u) { bad = 1; break; }
+      if (nacc >= 4u) {
+        bad = 1;
+        break;
+      }
       acc_vset[nacc] = vsets[j];
       acc_slot[nacc] = s;
       nacc++;
@@ -687,21 +710,24 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
     for (unsigned a = 0; a < 4u && !bad; ++a) {
       if (air_int_width(f->vars[acc_slot[a]].type) != 64u) bad = 1;
       for (unsigned b2 = a + 1u; b2 < 4u; ++b2)
-        if (acc_slot[a] == acc_slot[b2]) bad = 1;
-      if (!air_l4_slot_defined_at(f, g, pre, acc_slot[a])) bad = 1;
+      if (acc_slot[a] == acc_slot[b2]) bad = 1;
+      if (!air_flow_slot_defined_at(f, g, pre, acc_slot[a])) bad = 1;
       for (unsigned i = acc_vset[a] + 1u; i < bb->end; ++i)
-        if ((f->v[i].op == AIR_VGET || f->v[i].op == AIR_VSET) &&
+      if ((f->v[i].op == AIR_VGET || f->v[i].op == AIR_VSET) &&
             f->v[i].imm == acc_slot[a])
-          bad = 1;
+      bad = 1;
     }
     for (uint32_t bi = 0; bi < lp->block_cnt && !bad; ++bi) {
       AirBlockId b = li->blocks[lp->block_off + bi];
       if (b == body) continue;
       const AirBlock *ob = &f->block[b];
       for (unsigned i = ob->start; i < ob->end; ++i)
-        if (f->v[i].op == AIR_VGET || f->v[i].op == AIR_VSET)
-          for (unsigned a = 0; a < 4u; ++a)
-            if (f->v[i].imm == acc_slot[a]) { bad = 1; break; }
+      if (f->v[i].op == AIR_VGET || f->v[i].op == AIR_VSET)
+      for (unsigned a = 0; a < 4u; ++a)
+      if (f->v[i].imm == acc_slot[a]) {
+        bad = 1;
+        break;
+      }
     }
     if (bad) continue;
 
@@ -738,7 +764,7 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
     if (!air_l4_match_tree(f, g, bb, iv_slot, slot_written, &plan, rhs_ids,
                            &plan.root_node, 0)) {
       if (air_cv_reject_trace_on())
-        fprintf(stderr, "AIR_CV_REJECT reason=lane4_tree head=%u width=%u body=%u\n",
+      fprintf(stderr, "AIR_CV_REJECT reason=lane4_tree head=%u width=%u body=%u\n",
                 lp->header, width, body);
       continue;
     }
@@ -756,12 +782,21 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
 
   /* Allocate new AIR_SVEC AirVars: nvecs accumulators + nconsts + ninvs. */
   unsigned n_new_vars = best.nvecs + best.nconsts + best.ninvs;
-  if (f->nvars > AIR_MAX_VALUES - n_new_vars) { free(temp_slot); return 0; }
+  if (f->nvars > AIR_MAX_VALUES - n_new_vars) {
+    free(temp_slot);
+    return 0;
+  }
   unsigned new_nb = f->nb + 2u;
-  if (new_nb > AIR_MAX_BLOCKS) { free(temp_slot); return 0; }
-  unsigned est_extra_v = 48u + best.nvecs * (best.nnodes + 8u) +
-                         (best.nconsts + best.ninvs) * 4u;
-  if (f->nv > AIR_MAX_VALUES - est_extra_v) { free(temp_slot); return 0; }
+  if (new_nb > AIR_MAX_BLOCKS) {
+    free(temp_slot);
+    return 0;
+  }
+  unsigned est_extra_v = 48u + best.nvecs *(best.nnodes + 8u) +
+  (best.nconsts + best.ninvs) * 4u;
+  if (f->nv > AIR_MAX_VALUES - est_extra_v) {
+    free(temp_slot);
+    return 0;
+  }
 
   AirVar *nvars = NULL;
   int vars_owned = 0;
@@ -769,7 +804,10 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
     nvars = f->vars;
   } else {
     nvars = (AirVar *)malloc((size_t)(f->nvars + n_new_vars) * sizeof *nvars);
-    if (!nvars) { free(temp_slot); return 0; }
+    if (!nvars) {
+      free(temp_slot);
+      return 0;
+    }
     memcpy(nvars, f->vars, (size_t)f->nvars * sizeof *nvars);
     vars_owned = 1;
   }
@@ -777,8 +815,10 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
   unsigned v_const_base = v_acc_base + best.nvecs;
   unsigned v_inv_base = v_const_base + best.nconsts;
   for (unsigned k = 0; k < n_new_vars; ++k)
-    nvars[f->nvars + k] = (AirVar){.type = AIR_SVEC, .uses = 2,
-                                   .vec_bytes = (uint8_t)best.vec_bytes};
+  nvars[f->nvars + k] = (AirVar){
+    .type = AIR_SVEC, .uses = 2,
+    .vec_bytes = (uint8_t)best.vec_bytes
+  };
 
   unsigned new_vcap = f->nv + est_extra_v + 32u;
   AirValue *nv = (AirValue *)malloc((size_t)new_vcap * sizeof *nv);
@@ -786,7 +826,9 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
   unsigned *map = (unsigned *)malloc((size_t)(f->nv ? f->nv : 1u) * sizeof *map);
   if (!nv || !nb || !map) {
     free(temp_slot);
-    free(nv); free(nb); free(map);
+    free(nv);
+    free(nb);
+    free(map);
     if (vars_owned) free(nvars);
     return 0;
   }
@@ -799,40 +841,51 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
   uint32_t *body_uses = (uint32_t *)calloc(body_len ? body_len : 1u, sizeof *body_uses);
   uint8_t *temp_live = (uint8_t *)calloc(f->nvars ? f->nvars : 1u, 1);
   if (!body_dead || !body_uses || !temp_live) {
-    free(temp_slot); free(body_dead); free(body_uses); free(temp_live);
-    free(nv); free(nb); free(map);
+    free(temp_slot);
+    free(body_dead);
+    free(body_uses);
+    free(temp_live);
+    free(nv);
+    free(nb);
+    free(map);
     if (vars_owned) free(nvars);
     return 0;
   }
   for (unsigned i = body_blk->start; i < body_blk->end; ++i) {
     int skip = 0;
     for (unsigned a = 0; a < 4u; ++a)
-      if (i == best.acc_vset[a]) { skip = 1; break; }
+    if (i == best.acc_vset[a]) {
+      skip = 1;
+      break;
+    }
     if (skip) continue;
     const AirValue *v = &f->v[i];
     int ar = air_arity(v->op);
     if (ar >= 1 && v->a >= body_blk->start && v->a < body_blk->end)
-      body_uses[v->a - body_blk->start]++;
+    body_uses[v->a - body_blk->start]++;
     if (ar >= 2 && v->b >= body_blk->start && v->b < body_blk->end)
-      body_uses[v->b - body_blk->start]++;
+    body_uses[v->b - body_blk->start]++;
     if (ar == 3 && v->c >= body_blk->start && v->c < body_blk->end)
-      body_uses[v->c - body_blk->start]++;
+    body_uses[v->c - body_blk->start]++;
   }
   if (air_exit_has_value(body_blk->exit) &&
       body_blk->result >= body_blk->start && body_blk->result < body_blk->end)
-    body_uses[body_blk->result - body_blk->start]++;
+  body_uses[body_blk->result - body_blk->start]++;
   for (unsigned j = 0; j < best.nloads; ++j) {
     if (best.load_addr0[j] >= body_blk->start && best.load_addr0[j] < body_blk->end)
-      body_uses[best.load_addr0[j] - body_blk->start]++;
+    body_uses[best.load_addr0[j] - body_blk->start]++;
     if (best.nvecs == 2u &&
         best.load_addr2[j] >= body_blk->start && best.load_addr2[j] < body_blk->end)
-      body_uses[best.load_addr2[j] - body_blk->start]++;
+    body_uses[best.load_addr2[j] - body_blk->start]++;
   }
   for (unsigned off = body_len; off-- > 0;) {
     unsigned i = body_blk->start + off;
     int is_acc_vs = 0, is_dead_ld = 0;
     for (unsigned a = 0; a < 4u; ++a)
-      if (i == best.acc_vset[a]) { is_acc_vs = 1; break; }
+    if (i == best.acc_vset[a]) {
+      is_acc_vs = 1;
+      break;
+    }
     if (is_acc_vs) continue;
     const AirValue *v = &f->v[i];
     if (v->op == AIR_VSET && v->imm < f->nvars && temp_slot[v->imm]) {
@@ -844,37 +897,40 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
       body_dead[off] = 1;
       if (v->a >= body_blk->start && v->a < body_blk->end &&
           body_uses[v->a - body_blk->start])
-        body_uses[v->a - body_blk->start]--;
+      body_uses[v->a - body_blk->start]--;
       continue;
     }
     if (body_uses[off]) {
       if (v->op == AIR_VGET && v->imm < f->nvars && temp_slot[v->imm])
-        temp_live[v->imm] = 1;
+      temp_live[v->imm] = 1;
       continue;
     }
     for (unsigned d = 0; d < best.ndead_loads; ++d)
-      if (i == best.dead_loads[d]) { is_dead_ld = 1; break; }
+    if (i == best.dead_loads[d]) {
+      is_dead_ld = 1;
+      break;
+    }
     if (!is_dead_ld &&
         (v->op == AIR_VSET || v->op == AIR_STORE || v->op == AIR_LOAD ||
          v->op == AIR_CALL || v->op == AIR_NOP))
-      continue;
+    continue;
     body_dead[off] = 1;
     int ar = air_arity(v->op);
     if (ar >= 1 && v->a >= body_blk->start && v->a < body_blk->end &&
         body_uses[v->a - body_blk->start])
-      body_uses[v->a - body_blk->start]--;
+    body_uses[v->a - body_blk->start]--;
     if (ar >= 2 && v->b >= body_blk->start && v->b < body_blk->end &&
         body_uses[v->b - body_blk->start])
-      body_uses[v->b - body_blk->start]--;
+    body_uses[v->b - body_blk->start]--;
     if (ar == 3 && v->c >= body_blk->start && v->c < body_blk->end &&
         body_uses[v->c - body_blk->start])
-      body_uses[v->c - body_blk->start]--;
+    body_uses[v->c - body_blk->start]--;
   }
   free(body_uses);
   free(temp_live);
   free(temp_slot);
 
-  int64_t fsz = ((int64_t)f->frame_size + 31) & ~(int64_t)31;
+  int64_t fsz = ((int64_t)f->frame_size + 31) &~(int64_t)31;
   int64_t scratch = -(fsz + 32);
   unsigned pack_bk = f->nb;
   unsigned unpack_bk = f->nb + 1u;
@@ -890,17 +946,24 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
     for (unsigned i = old_start; i < old_end; ++i) {
       if (k == best.body && body_dead[i - old_start]) {
         map[i] = pos;
-        nv[pos++] = (AirValue){.op = AIR_NOP, .type = AIR_U64, .line = f->v[i].line};
+        nv[pos++] = (AirValue){
+          .op = AIR_NOP, .type = AIR_U64, .line = f->v[i].line
+        };
         continue;
       }
       int is_acc_vset = 0;
       if (k == best.body) {
         for (unsigned a = 0; a < 4u; ++a)
-          if (i == best.acc_vset[a]) { is_acc_vset = 1; break; }
+        if (i == best.acc_vset[a]) {
+          is_acc_vset = 1;
+          break;
+        }
       }
       if (is_acc_vset) {
         map[i] = pos;
-        nv[pos++] = (AirValue){.op = AIR_NOP, .type = AIR_U64, .line = f->v[i].line};
+        nv[pos++] = (AirValue){
+          .op = AIR_NOP, .type = AIR_U64, .line = f->v[i].line
+        };
         if (i == best.last_vset) {
           int line = f->v[i].line;
           for (unsigned vi = 0; vi < best.nvecs; ++vi) {
@@ -908,52 +971,67 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
             for (unsigned ni = 0; ni < best.nnodes; ++ni) {
               const AirL4Node *nd = &best.nodes[ni];
               switch (nd->kind) {
-              case AIR_L4_ACC:
+                case AIR_L4_ACC :
                 nval[ni] = pos;
-                nv[pos++] = (AirValue){.op = AIR_VGET, .type = AIR_SVEC,
-                    .vec_bytes = vb, .imm = v_acc_base + vi, .line = line};
+                nv[pos++] = (AirValue){
+                  .op = AIR_VGET, .type = AIR_SVEC,
+                  .vec_bytes = vb, .imm = v_acc_base + vi, .line = line
+                };
                 break;
-              case AIR_L4_CONST:
+                case AIR_L4_CONST :
                 nval[ni] = pos;
-                nv[pos++] = (AirValue){.op = AIR_VGET, .type = AIR_SVEC,
-                    .vec_bytes = vb, .imm = v_const_base + nd->a, .line = line};
+                nv[pos++] = (AirValue){
+                  .op = AIR_VGET, .type = AIR_SVEC,
+                  .vec_bytes = vb, .imm = v_const_base + nd->a, .line = line
+                };
                 break;
-              case AIR_L4_INV:
+                case AIR_L4_INV :
                 nval[ni] = pos;
-                nv[pos++] = (AirValue){.op = AIR_VGET, .type = AIR_SVEC,
-                    .vec_bytes = vb, .imm = v_inv_base + nd->a, .line = line};
+                nv[pos++] = (AirValue){
+                  .op = AIR_VGET, .type = AIR_SVEC,
+                  .vec_bytes = vb, .imm = v_inv_base + nd->a, .line = line
+                };
                 break;
-              case AIR_L4_LOAD: {
-                unsigned orig_addr = (vi == 0u) ? best.load_addr0[nd->a]
-                                                : best.load_addr2[nd->a];
+                case AIR_L4_LOAD : {
+                  unsigned orig_addr = (vi == 0u) ? best.load_addr0[nd->a]
+                  : best.load_addr2[nd->a];
+                  nval[ni] = pos;
+                  nv[pos++] = (AirValue){
+                    .op = AIR_V128_LOAD, .type = AIR_SVEC,
+                    .vec_bytes = vb, .a = map[orig_addr], .line = line
+                  };
+                  break;
+                }
+                case AIR_L4_BIN :
                 nval[ni] = pos;
-                nv[pos++] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_SVEC,
-                    .vec_bytes = vb, .a = map[orig_addr], .line = line};
+                nv[pos++] = (AirValue){
+                  .op = AIR_V128_LANE_RR, .type = AIR_SVEC,
+                  .vec_bytes = vb, .a = nval[nd->a], .b = nval[nd->b],
+                  .aux = nd->lane_op, .imm = best.width, .line = line
+                };
                 break;
-              }
-              case AIR_L4_BIN:
-                nval[ni] = pos;
-                nv[pos++] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC,
-                    .vec_bytes = vb, .a = nval[nd->a], .b = nval[nd->b],
-                    .aux = nd->lane_op, .imm = best.width, .line = line};
-                break;
-              case AIR_L4_SHL:
-              case AIR_L4_SHR:
-              case AIR_L4_ROTL: {
-                int lop = (nd->kind == AIR_L4_SHL) ? AIR_LANE_SHL
-                        : (nd->kind == AIR_L4_SHR) ? AIR_LANE_SHR : AIR_LANE_ROTL;
-                uint64_t enc = (uint64_t)best.width | ((uint64_t)nd->imm << 8);
-                nval[ni] = pos;
-                nv[pos++] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC,
+                case AIR_L4_SHL :
+                case AIR_L4_SHR :
+                case AIR_L4_ROTL : {
+                  int lop = (nd->kind == AIR_L4_SHL) ? AIR_LANE_SHL
+                  : (nd->kind == AIR_L4_SHR) ? AIR_LANE_SHR : AIR_LANE_ROTL;
+                  uint64_t enc = (uint64_t)best.width
+                      | ((uint64_t)nd->imm << 8);
+                  nval[ni] = pos;
+                  nv[pos++] = (AirValue){
+                    .op = AIR_V128_LANE_RR, .type = AIR_SVEC,
                     .vec_bytes = vb, .a = nval[nd->a], .b = nval[nd->a],
-                    .aux = lop, .imm = enc, .line = line};
-                break;
-              }
+                    .aux = lop, .imm = enc, .line = line
+                  };
+                  break;
+                }
               }
             }
-            nv[pos++] = (AirValue){.op = AIR_VSET, .type = AIR_SVEC,
-                .vec_bytes = vb, .a = nval[best.root_node],
-                .imm = v_acc_base + vi, .line = line};
+            nv[pos++] = (AirValue){
+              .op = AIR_VSET, .type = AIR_SVEC,
+              .vec_bytes = vb, .a = nval[best.root_node],
+              .imm = v_acc_base + vi, .line = line
+            };
           }
         }
         continue;
@@ -961,7 +1039,7 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
       AirValue v = f->v[i];
       int ar = air_arity(v.op);
       if (ar >= 1 || (v.op == AIR_CALL && !f->calls[v.aux].is_short))
-        v.a = map[v.a];
+      v.a = map[v.a];
       if (ar >= 2) v.b = map[v.b];
       if (ar == 3) v.c = map[v.c];
       map[i] = pos;
@@ -997,44 +1075,70 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
     AirBlock pk = {.start = pos, .line = line};
     for (unsigned a = 0; a < 4u; ++a) {
       unsigned fa = pos++;
-      nv[fa] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
-          .imm = (uint64_t)(scratch + (int64_t)a * (int64_t)best.width), .line = line};
+      nv[fa] = (AirValue){
+        .op = AIR_FRAME_ADDR, .type = AIR_U64,
+        .imm = (uint64_t)(scratch +(int64_t)a *(int64_t)best.width),
+        .line = line
+      };
       unsigned vg = pos++;
-      nv[vg] = (AirValue){.op = AIR_VGET, .type = f->vars[best.acc_slot[a]].type,
-          .imm = best.acc_slot[a], .line = line};
-      nv[pos++] = (AirValue){.op = AIR_STORE, .type = AIR_U64,
-          .a = fa, .b = vg, .aux = (int)best.width, .line = line};
+      nv[vg] = (AirValue){
+        .op = AIR_VGET, .type = f->vars[best.acc_slot[a]].type,
+        .imm = best.acc_slot[a], .line = line
+      };
+      nv[pos++] = (AirValue){
+        .op = AIR_STORE, .type = AIR_U64,
+        .a = fa, .b = vg, .aux = (int)best.width, .line = line
+      };
     }
     for (unsigned vi = 0; vi < best.nvecs; ++vi) {
       unsigned fa = pos++;
-      nv[fa] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
-          .imm = (uint64_t)(scratch + (int64_t)vi * (int64_t)best.vec_bytes), .line = line};
+      nv[fa] = (AirValue){
+        .op = AIR_FRAME_ADDR, .type = AIR_U64,
+        .imm = (uint64_t)(scratch +(int64_t)vi *(int64_t)best.vec_bytes),
+        .line = line
+      };
       unsigned lv = pos++;
-      nv[lv] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_SVEC,
-          .vec_bytes = vb, .a = fa, .line = line};
-      nv[pos++] = (AirValue){.op = AIR_VSET, .type = AIR_SVEC,
-          .vec_bytes = vb, .a = lv, .imm = v_acc_base + vi, .line = line};
+      nv[lv] = (AirValue){
+        .op = AIR_V128_LOAD, .type = AIR_SVEC,
+        .vec_bytes = vb, .a = fa, .line = line
+      };
+      nv[pos++] = (AirValue){
+        .op = AIR_VSET, .type = AIR_SVEC,
+        .vec_bytes = vb, .a = lv, .imm = v_acc_base + vi, .line = line
+      };
     }
     for (unsigned ci = 0; ci < best.nconsts; ++ci) {
       unsigned im = pos++;
-      nv[im] = (AirValue){.op = AIR_IMM, .type = AIR_U64,
-          .imm = best.consts[ci], .line = line};
+      nv[im] = (AirValue){
+        .op = AIR_IMM, .type = AIR_U64,
+        .imm = best.consts[ci], .line = line
+      };
       unsigned sp = pos++;
-      nv[sp] = (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_SVEC,
-          .vec_bytes = vb, .a = im, .imm = best.width, .line = line};
-      nv[pos++] = (AirValue){.op = AIR_VSET, .type = AIR_SVEC,
-          .vec_bytes = vb, .a = sp, .imm = v_const_base + ci, .line = line};
+      nv[sp] = (AirValue){
+        .op = AIR_V128_SPLAT_RR, .type = AIR_SVEC,
+        .vec_bytes = vb, .a = im, .imm = best.width, .line = line
+      };
+      nv[pos++] = (AirValue){
+        .op = AIR_VSET, .type = AIR_SVEC,
+        .vec_bytes = vb, .a = sp, .imm = v_const_base + ci, .line = line
+      };
     }
     for (unsigned ii = 0; ii < best.ninvs; ++ii) {
       unsigned s = best.inv_slots[ii];
       unsigned vg = pos++;
-      nv[vg] = (AirValue){.op = AIR_VGET, .type = f->vars[s].type,
-          .imm = s, .line = line};
+      nv[vg] = (AirValue){
+        .op = AIR_VGET, .type = f->vars[s].type,
+        .imm = s, .line = line
+      };
       unsigned sp = pos++;
-      nv[sp] = (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_SVEC,
-          .vec_bytes = vb, .a = vg, .imm = best.width, .line = line};
-      nv[pos++] = (AirValue){.op = AIR_VSET, .type = AIR_SVEC,
-          .vec_bytes = vb, .a = sp, .imm = v_inv_base + ii, .line = line};
+      nv[sp] = (AirValue){
+        .op = AIR_V128_SPLAT_RR, .type = AIR_SVEC,
+        .vec_bytes = vb, .a = vg, .imm = best.width, .line = line
+      };
+      nv[pos++] = (AirValue){
+        .op = AIR_VSET, .type = AIR_SVEC,
+        .vec_bytes = vb, .a = sp, .imm = v_inv_base + ii, .line = line
+      };
     }
     pk.end = pos;
     pk.exit = AIR_JMP;
@@ -1048,24 +1152,38 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
     AirBlock up = {.start = pos, .line = line};
     for (unsigned vi = 0; vi < best.nvecs; ++vi) {
       unsigned fa = pos++;
-      nv[fa] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
-          .imm = (uint64_t)(scratch + (int64_t)vi * (int64_t)best.vec_bytes), .line = line};
+      nv[fa] = (AirValue){
+        .op = AIR_FRAME_ADDR, .type = AIR_U64,
+        .imm = (uint64_t)(scratch +(int64_t)vi *(int64_t)best.vec_bytes),
+        .line = line
+      };
       unsigned vg = pos++;
-      nv[vg] = (AirValue){.op = AIR_VGET, .type = AIR_SVEC,
-          .vec_bytes = vb, .imm = v_acc_base + vi, .line = line};
-      nv[pos++] = (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC,
-          .vec_bytes = vb, .a = fa, .b = vg, .line = line};
+      nv[vg] = (AirValue){
+        .op = AIR_VGET, .type = AIR_SVEC,
+        .vec_bytes = vb, .imm = v_acc_base + vi, .line = line
+      };
+      nv[pos++] = (AirValue){
+        .op = AIR_V128_STORE, .type = AIR_SVEC,
+        .vec_bytes = vb, .a = fa, .b = vg, .line = line
+      };
     }
     for (unsigned a = 0; a < 4u; ++a) {
       unsigned fa = pos++;
-      nv[fa] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
-          .imm = (uint64_t)(scratch + (int64_t)a * (int64_t)best.width), .line = line};
+      nv[fa] = (AirValue){
+        .op = AIR_FRAME_ADDR, .type = AIR_U64,
+        .imm = (uint64_t)(scratch +(int64_t)a *(int64_t)best.width),
+        .line = line
+      };
       AirType at = f->vars[best.acc_slot[a]].type;
       unsigned ld = pos++;
-      nv[ld] = (AirValue){.op = AIR_LOAD, .type = at,
-          .a = fa, .aux = (int)best.width, .line = line};
-      nv[pos++] = (AirValue){.op = AIR_VSET, .type = at,
-          .a = ld, .imm = best.acc_slot[a], .line = line};
+      nv[ld] = (AirValue){
+        .op = AIR_LOAD, .type = at,
+        .a = fa, .aux = (int)best.width, .line = line
+      };
+      nv[pos++] = (AirValue){
+        .op = AIR_VSET, .type = at,
+        .a = ld, .imm = best.acc_slot[a], .line = line
+      };
     }
     up.end = pos;
     up.exit = AIR_JMP;
@@ -1095,7 +1213,7 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
     if (!ncalls) goto fail;
     memcpy(ncalls, f->calls, (size_t)f->ncalls * sizeof *ncalls);
     for (unsigned j = 0; j < f->ncalls; ++j)
-      if (ncalls[j].has_vargc_val) ncalls[j].vargc_val = map[ncalls[j].vargc_val];
+    if (ncalls[j].has_vargc_val) ncalls[j].vargc_val = map[ncalls[j].vargc_val];
     out.calls = ncalls;
     out.callcap = f->ncalls;
   }
@@ -1104,14 +1222,14 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
     if (!ncall_args) goto fail;
     memcpy(ncall_args, f->call_args, (size_t)f->ncall_args * sizeof *ncall_args);
     for (unsigned j = 0; j < f->ncall_args; ++j)
-      if (ncall_args[j].val < f->nv) ncall_args[j].val = map[ncall_args[j].val];
+    if (ncall_args[j].val < f->nv) ncall_args[j].val = map[ncall_args[j].val];
     out.call_args = ncall_args;
     out.call_argcap = f->ncall_args;
   }
 
   if (!air_valid(&out)) {
     if (air_cv_reject_trace_on())
-      fprintf(stderr, "AIR_CV_REJECT reason=lane4_invalid head=%u\n", best.head);
+    fprintf(stderr, "AIR_CV_REJECT reason=lane4_invalid head=%u\n", best.head);
     goto fail;
   }
 
@@ -1121,16 +1239,16 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
              "AIR_CV_VEC shape=lane4-accum width=%u vb=%u nvecs=%u ops=%u grow=%u\n",
              best.width, best.vec_bytes, best.nvecs, best.nops, pos - f->nv);
     if (trial && trial->count < AIR_VP_TRIAL_LOOPS)
-      strcpy(trial->lines[trial->count++], line);
+    strcpy(trial->lines[trial->count++], line);
     else
-      fputs(line, stderr);
+    fputs(line, stderr);
   }
   free(body_dead);
   free(map);
   *w = out;
   return 1;
 
-fail:
+  fail :
   free(body_dead);
   free(ncalls);
   free(ncall_args);
