@@ -36,7 +36,9 @@ enum {
   AIR_CPU_S390_VX = 1u << 26,    /* HWCAP_S390_VX: z13 128-bit Vector Facility */
   AIR_CPU_S390_VXE = 1u << 27,   /* HWCAP_S390_VXE: z14 Vector Enhancements 1 */
   AIR_CPU_S390_VXE2 = 1u << 28,  /* HWCAP_S390_VXE2: z15 Vector Enhancements 2 */
-  AIR_CPU_S390_VEF3 = 1u << 29   /* STFLE bit 198: z17 (arch15) Vector Enhancements 3 */
+  AIR_CPU_S390_VEF3 = 1u << 29,  /* STFLE bit 198: z17 (arch15) Vector Enhancements 3 */
+  AIR_CPU_S390_MI3 = 1u << 30,   /* STFLE bit 61: z15 Misc-Insn-Ext 3 (SELGR, NCGRK, POPCNT M3=8) */
+  AIR_CPU_S390_MI4 = 1u << 31    /* STFLE bit 84: z17 (arch15) Misc-Insn-Ext 4 (CLZG/CTZG/LXA/BDEP) */
 };
 
 /* The mask is detected once and cached. AVX-family bits are only set when

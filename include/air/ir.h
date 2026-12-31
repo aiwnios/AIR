@@ -545,10 +545,12 @@ enum {
   AIR_FEATURE_S390_VEF3     = 1u << 20,
   AIR_FEATURE_X64_POPCNT    = 1u << 21,
   AIR_FEATURE_X64_GFNI      = 1u << 22,
+  AIR_FEATURE_S390_MI3      = 1u << 23,
+  AIR_FEATURE_S390_MI4      = 1u << 24,
 };
 /* Every AIR_FEATURE_* bit is a distinct bit at or below the last one. */
 #define AIR_FEATURE_KNOWN_MASK \
-  ((uint32_t)AIR_FEATURE_X64_GFNI | ((uint32_t)AIR_FEATURE_X64_GFNI - 1u))
+  ((uint32_t)AIR_FEATURE_S390_MI4 | ((uint32_t)AIR_FEATURE_S390_MI4 - 1u))
 #if AIR_EXPERIMENTAL_E2K_SSA
 enum { AIR_E2K_SSA_FRAME = 1u };
 #endif

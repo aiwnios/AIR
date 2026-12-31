@@ -1042,10 +1042,12 @@ static int risc_promote_vars(RiscLayout *l) {
         }
         int changed = !air_cfg_wide_slot_live(f, nw, f->nb + 8u,
                                                gen, kill, live_in, live_out);
-        if (l->cross && changed) {
+        if (changed) {
           free(gen); free(kill); free(live_in); free(live_out); free(interf);
-          goto graph_failed;
-        }
+          interf = NULL;
+          if (l->cross) goto graph_failed;
+          use_graph = 0;
+        } else {
         /* Build pairwise interference and call-crossing bitsets. */
         for (unsigned k = 0; k < f->nb; k++) {
           const AirBlock *b = &f->block[k];
@@ -1090,6 +1092,7 @@ static int risc_promote_vars(RiscLayout *l) {
         for (unsigned u = 0; u < f->nvars; u++)
           interf[(size_t)u * nw + (u >> 6)] &= ~(1ULL << (u & 63));
         free(gen); free(kill); free(live_in); free(live_out);
+        }
       }
     }
 

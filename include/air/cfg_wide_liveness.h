@@ -5,21 +5,21 @@
 #pragma once
 #include "block_ir.h"
 
-/* in/out are initialized by the caller, with at most four words per block.
- * Uses reverse block order and returns true only after a stable pass within
- * max_passes. Partial results remain available on exhaustion, as before. */
+/* in/out are initialized by the caller, with at most 16 words (1024 vars) per
+ * block. Uses reverse block order and returns true only after a stable pass
+ * within max_passes. Partial results remain available on exhaustion. */
 static inline int air_cfg_wide_slot_live(const AirFunction *f, unsigned nw,
                                          unsigned max_passes,
                                          const uint64_t *use, const uint64_t *def,
                                          uint64_t *in, uint64_t *out) {
-  if (!nw || nw > 4) return 0;
+  if (!nw || nw > 16) return 0;
   int changed = 1;
   for (unsigned pass = 0; changed && pass < max_passes; pass++) {
     changed = 0;
     for (unsigned kr = f->nb; kr > 0; kr--) {
       unsigned k = kr - 1u;
       const AirBlock *b = &f->block[k];
-      uint64_t ot[4] = {0, 0, 0, 0};
+      uint64_t ot[16] = {0};
       if (b->exit == AIR_NEXT) {
         if (k + 1u < f->nb) {
           const uint64_t *si = in + (size_t)(k + 1u) * nw;

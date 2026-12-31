@@ -119,6 +119,10 @@ static unsigned air_cpu_detect(void) {
       features |= AIR_CPU_S390_Z196; /* bit 45: distinct-operands + LOCGR */
     if (fac[0] & (UINT64_C(1) << (63u - 53u)))
       features |= AIR_CPU_S390_LOC2; /* bit 53: LOCGHI (z13+) */
+    if (fac[0] & (UINT64_C(1) << (63u - 61u)))
+      features |= AIR_CPU_S390_MI3;  /* bit 61: z15 MI3 (SELGR, NCGRK, POPCNT M3=8) */
+    if (fac[1] & (UINT64_C(1) << (63u - (84u - 64u))))
+      features |= AIR_CPU_S390_MI4;  /* bit 84: z17 MI4 (CLZG/CTZG/LXA/BDEPG/BEXTG) */
   }
   /* HWCAP_S390_VX (2048 = bit 11), VXE (8192 = bit 13), VXRS_EXT2 (32768 = bit 15).
    * Kernel sets VX iff BOTH CPU and OS save/restore v0..v31 across switches. */

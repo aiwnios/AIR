@@ -56,10 +56,11 @@ static inline int air_isa_features(const char *name, unsigned cpu,
           AIR_CPU_S390_VXE;
   } else if (!strcmp(name, "z15") || !strcmp(name, "z16")) {
     cpu = AIR_CPU_S390_Z196 | AIR_CPU_S390_LOC2 | AIR_CPU_S390_VX |
-          AIR_CPU_S390_VXE | AIR_CPU_S390_VXE2;
+          AIR_CPU_S390_VXE | AIR_CPU_S390_VXE2 | AIR_CPU_S390_MI3;
   } else if (!strcmp(name, "z17") || !strcmp(name, "arch15")) {
     cpu = AIR_CPU_S390_Z196 | AIR_CPU_S390_LOC2 | AIR_CPU_S390_VX |
-          AIR_CPU_S390_VXE | AIR_CPU_S390_VXE2 | AIR_CPU_S390_VEF3;
+          AIR_CPU_S390_VXE | AIR_CPU_S390_VXE2 | AIR_CPU_S390_VEF3 |
+          AIR_CPU_S390_MI3 | AIR_CPU_S390_MI4;
   } else {
     return 0;
   }
@@ -81,6 +82,8 @@ static inline int air_isa_features(const char *name, unsigned cpu,
   if (cpu & AIR_CPU_S390_VXE) r.target_features |= AIR_FEATURE_S390_VXE;
   if (cpu & AIR_CPU_S390_VXE2) r.target_features |= AIR_FEATURE_S390_VXE2;
   if (cpu & AIR_CPU_S390_VEF3) r.target_features |= AIR_FEATURE_S390_VEF3;
+  if (cpu & AIR_CPU_S390_MI3) r.target_features |= AIR_FEATURE_S390_MI3;
+  if (cpu & AIR_CPU_S390_MI4) r.target_features |= AIR_FEATURE_S390_MI4;
   if (cpu & AIR_CPU_POPCNT) r.target_features |= AIR_FEATURE_X64_POPCNT;
   if (cpu & AIR_CPU_GFNI) r.target_features |= AIR_FEATURE_X64_GFNI;
   r.use_avx = (cpu & (AIR_CPU_AVX | AIR_CPU_AVX2)) != 0;

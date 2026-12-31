@@ -369,6 +369,12 @@ static void wide_live_slot_solver(void) {
   assert(air_cfg_wide_slot_live(&f,1,4,u,d,i,o));
   assert(i[0]==1 && i[1]==1 && i[2]==1 && i[3]==1);
   assert(!o[0] && o[1]==1 && o[2]==1 && o[3]==1);
+  /* Regression: > 256 vars (nw = 5..16, up to 1024 vars for RISC64 RA). */
+  uint64_t wu[4*6]={0}, wd[4*6]={0}, wi[4*6]={0}, wo[4*6]={0};
+  wu[0*6 + 5] = UINT64_C(1) << 17; /* var 337 used in block 0 */
+  assert(air_cfg_wide_slot_live(&f,6,8,wu,wd,wi,wo));
+  assert(wi[3*6 + 5] == (UINT64_C(1) << 17));
+  assert(wo[3*6 + 5] == (UINT64_C(1) << 17));
 }
 
 static void relocate_block_operands(void) {

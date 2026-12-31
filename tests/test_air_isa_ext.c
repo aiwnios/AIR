@@ -648,6 +648,89 @@ static void test_hw_intrinsics(uint32_t tf) {
     jit_free((void *)fn, mc.size);
     air_machine_code_dispose(&mc);
   }
+
+  /* 7. z15 MI3 (SELGR, NOGRK, NCGRK, OCGRK), RISBG(N) bitmask, z17 MI4 LXAG. */
+  {
+    /* (a & ~b) ^ ((a < b) ? (a | ~b) : (~a & 0x00ffff00ULL)) */
+    AirValue v[12] = {
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+      {.op = AIR_BNOT, .type = AIR_U64, .a = 1},
+      {.op = AIR_AND, .type = AIR_U64, .a = 0, .b = 2},       /* a & ~b -> NCGRK */
+      {.op = AIR_BNOT, .type = AIR_U64, .a = 1},
+      {.op = AIR_OR, .type = AIR_U64, .a = 0, .b = 4},        /* a | ~b -> OCGRK */
+      {.op = AIR_BNOT, .type = AIR_U64, .a = 0},              /* ~a -> NOGRK */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0x00ffff00ULL},
+      {.op = AIR_AND, .type = AIR_U64, .a = 6, .b = 7},       /* RISBG/RISBGN */
+      {.op = AIR_ICMP, .type = AIR_U64, .a = 0, .b = 1, .aux = AIR_CC_ULT},
+      {.op = AIR_SELECT, .type = AIR_U64, .a = 9, .b = 5, .c = 8}, /* SELGR */
+      {.op = AIR_XOR, .type = AIR_U64, .a = 3, .b = 10},
+    };
+    AirBlock b = {.start = 0, .end = 12, .exit = AIR_RET, .result = 11};
+    AirFunction f = {.v = v, .nv = 12, .block = &b, .nb = 1, .argc = 2,
+                     .target_features = tf, .march_explicit = 1};
+    AirMachineCode mc;
+    typedef uint64_t (*Fn)(uint64_t, uint64_t);
+    Fn fn = (Fn)compile_fn(&f, &mc);
+    const uint64_t pairs[][2] = {
+      {0, 0}, {1, 2}, {2, 1}, {UINT64_C(0xdeadbeefcafebabe), UINT64_C(0x0123456789abcdef)},
+      {UINT64_MAX, UINT64_C(0x5555555555555555)},
+    };
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+      uint64_t a = pairs[i][0], bb = pairs[i][1];
+      uint64_t want = (a & ~bb) ^ ((a < bb) ? (a | ~bb) : ((~a) & UINT64_C(0x00ffff00)));
+      assert(fn(a, bb) == want);
+    }
+#if defined(__s390x__)
+    if (tf & AIR_FEATURE_S390_MI3) {
+      int has_selgr = 0, has_ncgrk = 0, has_ocgrk = 0, has_nogrk = 0;
+      for (size_t k = 0; k + 2 <= mc.size; k += 2) {
+        uint16_t op = ((uint16_t)mc.bytes[k] << 8) | mc.bytes[k + 1];
+        if (op == 0xb9e3u) has_selgr = 1;
+        if (op == 0xb9e5u) has_ncgrk = 1;
+        if (op == 0xb965u) has_ocgrk = 1;
+        if (op == 0xb966u) has_nogrk = 1;
+      }
+      assert(has_selgr && has_ncgrk && has_ocgrk && has_nogrk);
+    }
+#endif
+    jit_free((void *)fn, mc.size);
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 8. z17 (arch15) MI4 scaled-index LEA: (base + (sext32(idx) << 3)) ^ idx -> LXAG. */
+  {
+    AirValue v[7] = {
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ARG, .type = AIR_I64, .imm = 1},
+      {.op = AIR_SEXT, .type = AIR_I64, .a = 1, .aux = 4},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 3},
+      {.op = AIR_SHL, .type = AIR_U64, .a = 2, .b = 3},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 0, .b = 4},
+      {.op = AIR_XOR, .type = AIR_U64, .a = 5, .b = 1}, /* keeps idx live, like loop IV */
+    };
+    AirBlock b = {.start = 0, .end = 7, .exit = AIR_RET, .result = 6};
+    AirFunction f = {.v = v, .nv = 7, .block = &b, .nb = 1, .argc = 2,
+                     .target_features = tf, .march_explicit = 1};
+    AirMachineCode mc;
+    typedef uint64_t (*Fn)(uint64_t, int64_t);
+    Fn fn = (Fn)compile_fn(&f, &mc);
+    assert(fn(0x10000ULL, 0) == (0x10000ULL ^ 0ULL));
+    assert(fn(0x10000ULL, 5) == (0x10028ULL ^ 5ULL));
+    assert(fn(0x10000ULL, -3) == (0x0ffe8ULL ^ (uint64_t)(int64_t)-3));
+    assert(fn(0x10000ULL, (int64_t)0xdeadbeef00000007ULL) ==
+           (0x10038ULL ^ UINT64_C(0xdeadbeef00000007)));
+#if defined(__s390x__)
+    if (tf & AIR_FEATURE_S390_MI4) {
+      int has_lxag = 0;
+      for (size_t k = 0; k + 6 <= mc.size; k += 2)
+        if (mc.bytes[k] == 0xe3u && mc.bytes[k + 5] == 0x66u) has_lxag = 1;
+      assert(has_lxag);
+    }
+#endif
+    jit_free((void *)fn, mc.size);
+    air_machine_code_dispose(&mc);
+  }
 }
 
 int main(void) {
@@ -672,6 +755,7 @@ int main(void) {
     uint32_t z196_tf = isa.target_features & (AIR_FEATURE_S390_Z196 | AIR_FEATURE_S390_LOC2);
     test_scalar_ext(z196_tf);
     test_vplan_autovec(z196_tf);
+    test_hw_intrinsics(z196_tf);
   }
   if (isa.target_features & AIR_FEATURE_S390_VX)
     test_vec128(isa.target_features, (isa.target_features & AIR_FEATURE_S390_VXE) != 0);

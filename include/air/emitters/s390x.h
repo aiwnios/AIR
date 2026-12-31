@@ -271,6 +271,90 @@ static inline void s390x_locr(AirS390xCode *s, unsigned dst, unsigned src, unsig
   s390x_rrf_m(s, 0xb9f2u, dst, src, mask);
 }
 
+/* RRF-a 4-operand encoder: [op:16][r3:4][m4:4][r1:4][r2:4]. */
+static inline void s390x_rrf_a(AirS390xCode *s, uint16_t op, unsigned r1,
+                               unsigned r2, unsigned r3, unsigned m4) {
+  s390x_emit32(s, ((uint32_t)op << 16) | ((r3 & 15u) << 12) |
+                      ((m4 & 15u) << 8) | ((r1 & 15u) << 4) | (r2 & 15u));
+}
+
+/* z15+ MI3 3-operand branchless SELECT: R1 = CC(M4) ? R2 : R3. */
+static inline void s390x_selgr(AirS390xCode *s, unsigned dst, unsigned r_true,
+                               unsigned r_false, unsigned mask) {
+  s390x_rrf_a(s, 0xb9e3u, dst, r_true, r_false, mask);
+}
+static inline void s390x_selr(AirS390xCode *s, unsigned dst, unsigned r_true,
+                              unsigned r_false, unsigned mask) {
+  s390x_rrf_a(s, 0xb9f0u, dst, r_true, r_false, mask);
+}
+
+/* z15+ MI3 3-operand bitwise-NOT ops (R1 = op(R2, R3)). */
+static inline void s390x_ncgrk(AirS390xCode *s, unsigned r1, unsigned r2, unsigned r3) {
+  s390x_rrf_m(s, 0xb9e5u, r1, r2, r3); /* r2 & ~r3 */
+}
+static inline void s390x_ocgrk(AirS390xCode *s, unsigned r1, unsigned r2, unsigned r3) {
+  s390x_rrf_m(s, 0xb965u, r1, r2, r3); /* r2 | ~r3 */
+}
+static inline void s390x_nngrk(AirS390xCode *s, unsigned r1, unsigned r2, unsigned r3) {
+  s390x_rrf_m(s, 0xb964u, r1, r2, r3); /* ~(r2 & r3) */
+}
+static inline void s390x_nogrk(AirS390xCode *s, unsigned r1, unsigned r2, unsigned r3) {
+  s390x_rrf_m(s, 0xb966u, r1, r2, r3); /* ~(r2 | r3) */
+}
+static inline void s390x_nxgrk(AirS390xCode *s, unsigned r1, unsigned r2, unsigned r3) {
+  s390x_rrf_m(s, 0xb9e6u, r1, r2, r3); /* ~(r2 ^ r3) */
+}
+static inline void s390x_ncrk(AirS390xCode *s, unsigned r1, unsigned r2, unsigned r3) {
+  s390x_rrf_m(s, 0xb9f5u, r1, r2, r3);
+}
+static inline void s390x_ocrk(AirS390xCode *s, unsigned r1, unsigned r2, unsigned r3) {
+  s390x_rrf_m(s, 0xb975u, r1, r2, r3);
+}
+static inline void s390x_nork(AirS390xCode *s, unsigned r1, unsigned r2, unsigned r3) {
+  s390x_rrf_m(s, 0xb976u, r1, r2, r3);
+}
+
+/* z10+ RISBG (0xEC55) / zEC12+ RISBGN (0xEC59, no CC clobber): Rotate Then
+ * Insert Selected Bits (RIE-f). i4 bit 7 (0x80) zeroes unselected bits. */
+static inline void s390x_risbg(AirS390xCode *s, unsigned r1, unsigned r2,
+                               uint8_t i3, uint8_t i4, uint8_t i5, int no_cc) {
+  uint64_t w = ((uint64_t)0xecu << 40) | ((uint64_t)(r1 & 15u) << 36) |
+               ((uint64_t)(r2 & 15u) << 32) | ((uint64_t)i3 << 24) |
+               ((uint64_t)i4 << 16) | ((uint64_t)i5 << 8) |
+               (no_cc ? 0x59u : 0x55u);
+  s390x_emit48(s, w);
+}
+
+/* z17 (arch15) MI4 instructions (STFLE bit 84):
+ * CLZG (0xB968), CTZG (0xB969), BDEPG (0xB96D), BEXTG (0xB96C),
+ * LXAB/H/F/G/Q (0xE3 60/62/64/66/68: r1 = b2 + (sext32(x2 + dx2) << scale)). */
+static inline void s390x_clzg(AirS390xCode *s, unsigned r1, unsigned r2) {
+  s390x_rre(s, 0xb968u, r1, r2);
+}
+static inline void s390x_ctzg(AirS390xCode *s, unsigned r1, unsigned r2) {
+  s390x_rre(s, 0xb969u, r1, r2);
+}
+static inline void s390x_bdepg(AirS390xCode *s, unsigned r1, unsigned r2, unsigned r3) {
+  s390x_rrf_m(s, 0xb96du, r1, r2, r3);
+}
+static inline void s390x_bextg(AirS390xCode *s, unsigned r1, unsigned r2, unsigned r3) {
+  s390x_rrf_m(s, 0xb96cu, r1, r2, r3);
+}
+static inline void s390x_lxa(AirS390xCode *s, unsigned scale_log2, unsigned r1,
+                             unsigned x2, unsigned b2, int32_t disp20) {
+  static const uint8_t op2s[5] = {0x60u, 0x62u, 0x64u, 0x66u, 0x68u};
+  s390x_rxy(s, 0xe3u, op2s[scale_log2], r1, x2, b2, disp20);
+}
+static inline void s390x_lrvgr(AirS390xCode *s, unsigned r1, unsigned r2) {
+  s390x_rre(s, 0xb90fu, r1, r2); /* 64-bit byte-swap */
+}
+static inline void s390x_lrvr(AirS390xCode *s, unsigned r1, unsigned r2) {
+  s390x_rre(s, 0xb91fu, r1, r2); /* 32-bit byte-swap */
+}
+static inline void s390x_flogr(AirS390xCode *s, unsigned r1_even, unsigned r2) {
+  s390x_rre(s, 0xb983u, r1_even, r2);
+}
+
 /* z13+ Vector Facility (VX) 6-byte instruction encoders (v16..v31 caller-saved). */
 static inline unsigned s390x_vrxb(unsigned v1, unsigned v2, unsigned v3, unsigned v4) {
   return (((v1 >> 4) & 1u) << 3) | (((v2 >> 4) & 1u) << 2) |
@@ -579,4 +663,35 @@ static inline void s390x_veval(AirS390xCode *s, unsigned v1, unsigned v2,
                ((uint64_t)i5 << 16) | ((uint64_t)(v4 & 15u) << 12) |
                ((uint64_t)rxb << 8) | 0x88u;
   s390x_emit48(s, w);
+}
+/* z17 arch15 VEF3 Vector Blend (VBLEND, 0xE789, VRR-d). */
+static inline void s390x_vblend(AirS390xCode *s, unsigned v1, unsigned v2,
+                                unsigned v3, unsigned v4, unsigned m5) {
+  unsigned rxb = s390x_vrxb(v1, v2, v3, v4);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(v1 & 15u) << 36) |
+               ((uint64_t)(v2 & 15u) << 32) | ((uint64_t)(v3 & 15u) << 28) |
+               ((uint64_t)(m5 & 15u) << 24) | ((uint64_t)(v4 & 15u) << 12) |
+               ((uint64_t)rxb << 8) | 0x89u;
+  s390x_emit48(s, w);
+}
+/* z13+ VX Vector Galois Field Multiply Sum (VGFM, 0xE7B4) & Accumulate (VGFMA, 0xE7BC). */
+static inline void s390x_vgfm(AirS390xCode *s, unsigned v1, unsigned v2,
+                              unsigned v3, unsigned es) {
+  s390x_vrr_c(s, 0xb4u, v1, v2, v3, es);
+}
+static inline void s390x_vgfma(AirS390xCode *s, unsigned v1, unsigned v2,
+                               unsigned v3, unsigned v4, unsigned es) {
+  unsigned rxb = s390x_vrxb(v1, v2, v3, v4);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(v1 & 15u) << 36) |
+               ((uint64_t)(v2 & 15u) << 32) | ((uint64_t)(v3 & 15u) << 28) |
+               ((uint64_t)(es & 15u) << 24) | ((uint64_t)(v4 & 15u) << 12) |
+               ((uint64_t)rxb << 8) | 0xbcu;
+  s390x_emit48(s, w);
+}
+/* Compare Until Substring Equal (CUSE, 0xB257) & Compression Call (CMPSC, 0xB263). */
+static inline void s390x_cuse(AirS390xCode *s, unsigned r1, unsigned r2) {
+  s390x_rre(s, 0xb257u, r1, r2);
+}
+static inline void s390x_cmpsc(AirS390xCode *s, unsigned r1, unsigned r2) {
+  s390x_rre(s, 0xb263u, r1, r2);
 }
