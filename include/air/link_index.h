@@ -63,7 +63,8 @@ typedef struct {
  * indexed recipe never owns AIR, backend pointers, or a reference graph. */
 typedef struct {
   uint64_t imm;
-  uint8_t op, type, a, b, c, aux;
+  uint16_t op;
+  uint8_t type, a, b, c, aux;
 } AirLinkStep;
 typedef struct {
   uint8_t n, argc, result;

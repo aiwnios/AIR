@@ -1826,6 +1826,124 @@ static inline void x64_popcnt64_swar(X64Stream *s, unsigned dst, unsigned src,
   x64_shift_imm(s, 5, dst, 56);
 }
 
+/* Hardware Intel PCLMULQDQ 64x64 carryless multiply: hi=0 -> lo64, hi!=0 -> hi64.
+ * Clobbers xmm0 and xmm1. */
+static inline void x64_clmul_hw(X64Stream *s, unsigned dst, unsigned src_a,
+                                unsigned src_b, int hi) {
+  if (dst >= 16 || src_a >= 16 || src_b >= 16) { s->failed = 1; return; }
+  x64_put(s, 0x66, 1);
+  x64_put(s, x64_rex(0, src_a), 1);
+  x64_put(s, 0x6e0f, 2);
+  x64_put(s, x64_modrm(0, src_a), 1);
+  x64_put(s, 0x66, 1);
+  x64_put(s, x64_rex(1, src_b), 1);
+  x64_put(s, 0x6e0f, 2);
+  x64_put(s, x64_modrm(1, src_b), 1);
+  /* pclmulqdq xmm0, xmm1, 0x00 */
+  x64_put(s, 0x66, 1);
+  x64_put(s, 0x3a0f, 2);
+  x64_put(s, 0x44, 1);
+  x64_put(s, 0xc1, 1);
+  x64_put(s, 0x00, 1);
+  if (hi) {
+    /* psrldq xmm0, 8 */
+    x64_put(s, 0x66, 1);
+    x64_put(s, 0x730f, 2);
+    x64_put(s, 0xd8, 1);
+    x64_put(s, 0x08, 1);
+  }
+  x64_put(s, 0x66, 1);
+  x64_put(s, x64_rex(0, dst), 1);
+  x64_put(s, 0x7e0f, 2);
+  x64_put(s, x64_modrm(0, dst), 1);
+}
+
+/* Portable inline 64x64 carryless multiply fallback (4 distinct GPRs). */
+static inline void x64_clmul_sw(X64Stream *s, unsigned out, unsigned A,
+                                unsigned B, unsigned K, int hi) {
+  x64_zero(s, out);
+  if (!hi) {
+    x64_imm(s, K, 64);
+    unsigned loop = s->len;
+    x64_shift_imm(s, 5, B, 1); /* shr B, 1 -> CF = old bit 0 */
+    unsigned skip = x64_jcc_rel32(s, 0x3); /* jnc skip */
+    x64_rr(s, 0x33, out, A);   /* xor out, A */
+    x64_patch_jump(s, skip, s->len);
+    x64_shift_imm(s, 4, A, 1); /* shl A, 1 */
+    x64_alu_imm32(s, 5, K, 1);
+    unsigned back = x64_jcc_rel32(s, 0x5);
+    x64_patch_jump(s, back, loop);
+  } else {
+    x64_shift_imm(s, 5, B, 1); /* bit 0 does not contribute to hi64 */
+    x64_imm(s, K, 63);
+    unsigned loop = s->len;
+    x64_shift_imm(s, 5, B, 1); /* shr B, 1 -> CF = bit (1..63) */
+    unsigned skip = x64_jcc_rel32(s, 0x3); /* jnc skip */
+    x64_rr(s, 0x33, out, A);   /* xor out, A */
+    x64_patch_jump(s, skip, s->len);
+    x64_shift_imm(s, 5, out, 1); /* shr out, 1 */
+    x64_alu_imm32(s, 5, K, 1);
+    unsigned back = x64_jcc_rel32(s, 0x5);
+    x64_patch_jump(s, back, loop);
+  }
+}
+
+/* Inline Compare Until Substring Equal (portable x64 version of IBM Z CUSE).
+ * All 8 registers (out, S1, S2, Len, Idx, Run, T1, T2) must be distinct. */
+static inline void x64_cuse(X64Stream *s, unsigned out, unsigned S1, unsigned S2,
+                            unsigned Len, unsigned Idx, unsigned Run,
+                            unsigned T1, unsigned T2, uint8_t need) {
+  if (need == 0) { x64_zero(s, out); return; }
+  x64_mov(s, out, Len);
+  x64_zero(s, Idx);
+  x64_zero(s, Run);
+  unsigned loop = s->len;
+  x64_cmp_rr(s, Idx, Len);
+  unsigned to_done = x64_jcc_rel32(s, 0x3); /* jae done */
+  x64_mov(s, T1, S1);
+  x64_rr(s, 0x03, T1, Idx);
+  x64_load_mem(s, T1, T1, 0, 1, 0);
+  x64_mov(s, T2, S2);
+  x64_rr(s, 0x03, T2, Idx);
+  x64_load_mem(s, T2, T2, 0, 1, 0);
+  x64_cmp_rr(s, T1, T2);
+  unsigned to_neq = x64_jcc_rel32(s, 0x5); /* jne neq */
+  x64_alu_imm32(s, 0, Run, 1);
+  x64_alu_imm32(s, 7, Run, (int32_t)need);
+  unsigned to_next_eq = x64_jcc_rel32(s, 0x2); /* jb next */
+  x64_mov(s, out, Idx);
+  x64_alu_imm32(s, 0, out, 1);
+  x64_alu_imm32(s, 5, out, (int32_t)need);
+  unsigned to_found = x64_jmp_rel32(s);
+  x64_patch_jump(s, to_neq, s->len);
+  x64_zero(s, Run);
+  unsigned next = s->len;
+  x64_patch_jump(s, to_next_eq, next);
+  x64_alu_imm32(s, 0, Idx, 1);
+  unsigned back = x64_jmp_rel32(s);
+  x64_patch_jump(s, back, loop);
+  unsigned done = s->len;
+  x64_patch_jump(s, to_done, done);
+  x64_patch_jump(s, to_found, done);
+}
+
+/* Inline NUL-terminated string copy returning pointer to terminating NUL in dst.
+ * All 4 registers (out, D, S, T) must be distinct. */
+static inline void x64_strcpy(X64Stream *s, unsigned out, unsigned D,
+                              unsigned S, unsigned T) {
+  unsigned loop = s->len;
+  x64_load_mem(s, T, S, 0, 1, 0);
+  x64_store_mem(s, D, 0, T, 1);
+  x64_test_rr(s, T, T);
+  unsigned to_done = x64_jcc_rel32(s, 0x4); /* jz done */
+  x64_alu_imm32(s, 0, D, 1);
+  x64_alu_imm32(s, 0, S, 1);
+  unsigned back = x64_jmp_rel32(s);
+  x64_patch_jump(s, back, loop);
+  x64_patch_jump(s, to_done, s->len);
+  x64_mov(s, out, D);
+}
+
 /* Hardware Intel GFNI 8x8 GF(2) affine byte-matrix transform:
  * movq xmm0, src_x; movq xmm1, src_m; gf2p8affineqb xmm0, xmm1, imm8; movq dst, xmm0. */
 static inline void x64_gf2p8affine_hw(X64Stream *s, unsigned dst, unsigned src_x,

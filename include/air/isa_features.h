@@ -83,9 +83,10 @@ static inline int air_isa_features(const char *name, unsigned cpu,
   if (cpu & AIR_CPU_S390_VXE2) r.target_features |= AIR_FEATURE_S390_VXE2;
   if (cpu & AIR_CPU_S390_VEF3) r.target_features |= AIR_FEATURE_S390_VEF3;
   if (cpu & AIR_CPU_S390_MI3) r.target_features |= AIR_FEATURE_S390_MI3;
-  if (cpu & AIR_CPU_S390_MI4) r.target_features |= AIR_FEATURE_S390_MI4;
+  if (cpu & AIR_CPU_S390_MI4) r.target_features |= AIR_FEATURE_S390_MI4 | AIR_FEATURE_S390_CUSE;
   if (cpu & AIR_CPU_POPCNT) r.target_features |= AIR_FEATURE_X64_POPCNT;
   if (cpu & AIR_CPU_GFNI) r.target_features |= AIR_FEATURE_X64_GFNI;
+  if (cpu & AIR_CPU_PCLMUL) r.target_features |= AIR_FEATURE_X64_PCLMUL;
   r.use_avx = (cpu & (AIR_CPU_AVX | AIR_CPU_AVX2)) != 0;
   *out = r;
   return 1;

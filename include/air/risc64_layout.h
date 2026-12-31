@@ -3317,6 +3317,138 @@ static void risc_emit_gf2p8affine(RiscLayout *l, uint8_t imm8) {
   risc_addr(s, l->sp, l->sp, 32, T);
 }
 
+static void risc_emit_clmul(RiscLayout *l, int hi) {
+  AirRiscCode *s = l->s;
+  unsigned A = l->t0, B = l->t1, Out = l->t2, K = l->t3, T = l->tmp;
+  unsigned rel = s->rv ? 2u : 1u;
+  risc_imm(s, Out, 0);
+  if (!hi) {
+    risc_imm(s, K, 64);
+    unsigned loop = s->len;
+    risc_bin_imm(s, AIR_AND, T, B, 1, T);
+    risc_skip(s, T, 1, rel);
+    unsigned j_skip = s->len;
+    risc_relative(s, T, 1);
+    risc_bin(s, AIR_XOR, Out, Out, A);
+    unsigned skip = s->len;
+    if (!risc_patch_relative(s->bytes + j_skip, s->rv, (int64_t)skip - (int64_t)j_skip))
+      s->failed = 1;
+    risc_bin_imm(s, AIR_SHL, A, A, 1, T);
+    risc_bin_imm(s, AIR_SHR, B, B, 1, T);
+    risc_bin_imm(s, AIR_SUB, K, K, 1, T);
+    risc_skip(s, K, 0, rel);
+    unsigned j_loop = s->len;
+    risc_relative(s, T, 1);
+    if (!risc_patch_relative(s->bytes + j_loop, s->rv, (int64_t)loop - (int64_t)j_loop))
+      s->failed = 1;
+  } else {
+    risc_bin_imm(s, AIR_SHR, B, B, 1, T);
+    risc_imm(s, K, 63);
+    unsigned loop = s->len;
+    risc_bin_imm(s, AIR_AND, T, B, 1, T);
+    risc_skip(s, T, 1, rel);
+    unsigned j_skip = s->len;
+    risc_relative(s, T, 1);
+    risc_bin(s, AIR_XOR, Out, Out, A);
+    unsigned skip = s->len;
+    if (!risc_patch_relative(s->bytes + j_skip, s->rv, (int64_t)skip - (int64_t)j_skip))
+      s->failed = 1;
+    risc_bin_imm(s, AIR_SHR, Out, Out, 1, T);
+    risc_bin_imm(s, AIR_SHR, B, B, 1, T);
+    risc_bin_imm(s, AIR_SUB, K, K, 1, T);
+    risc_skip(s, K, 0, rel);
+    unsigned j_loop = s->len;
+    risc_relative(s, T, 1);
+    if (!risc_patch_relative(s->bytes + j_loop, s->rv, (int64_t)loop - (int64_t)j_loop))
+      s->failed = 1;
+  }
+  risc_mov(s, A, Out);
+}
+
+static void risc_emit_cuse(RiscLayout *l, const AirValue *v) {
+  AirRiscCode *s = l->s;
+  unsigned S1 = l->t0, S2 = l->t1, Len = l->t2, Run = l->t3, T = l->tmp;
+  unsigned rel = s->rv ? 2u : 1u;
+  uint8_t need = (uint8_t)(v->imm & 0xffu);
+  if (need == 0) { risc_imm(s, S1, 0); return; }
+  risc_read(l, v->c, Len);
+  /* Stack scratch: [sp+0]=S1, [sp+8]=S2, [sp+16]=Len, [sp+24]=Idx. */
+  risc_addr(s, l->sp, l->sp, -32, T);
+  risc_mem(s, 0, S1, l->sp, 0, 8, 0, 0, T);
+  risc_mem(s, 0, S2, l->sp, 8, 8, 0, 0, T);
+  risc_mem(s, 0, Len, l->sp, 16, 8, 0, 0, T);
+  risc_imm(s, Run, 0);
+  risc_mem(s, 0, Run, l->sp, 24, 8, 0, 0, T);
+  unsigned loop = s->len;
+  risc_mem(s, 1, S1, l->sp, 24, 8, 0, 0, T); /* Idx */
+  risc_mem(s, 1, Len, l->sp, 16, 8, 0, 0, T);
+  risc_icmp(s, T, S1, Len, AIR_CC_ULT);
+  risc_skip(s, T, 1, rel);
+  unsigned j_notfound = s->len;
+  risc_relative(s, T, 1);
+  risc_mem(s, 1, S2, l->sp, 0, 8, 0, 0, T);
+  risc_bin(s, AIR_ADD, S2, S2, S1);
+  risc_mem(s, 1, S2, S2, 0, 1, 0, 0, T);     /* b1 */
+  risc_mem(s, 1, Len, l->sp, 8, 8, 0, 0, T);
+  risc_bin(s, AIR_ADD, Len, Len, S1);
+  risc_mem(s, 1, Len, Len, 0, 1, 0, 0, T);   /* b2 */
+  risc_icmp(s, T, S2, Len, AIR_CC_EQ);
+  risc_skip(s, T, 1, rel);
+  unsigned j_neq = s->len;
+  risc_relative(s, T, 1);
+  risc_bin_imm(s, AIR_ADD, Run, Run, 1, T);
+  risc_imm(s, T, need);
+  risc_icmp(s, T, Run, T, AIR_CC_UGE);
+  risc_skip(s, T, 0, rel);
+  unsigned j_found = s->len;
+  risc_relative(s, T, 1);
+  unsigned j_next_eq = s->len;
+  risc_relative(s, T, 1);
+  unsigned neq = s->len;
+  risc_imm(s, Run, 0);
+  unsigned next = s->len;
+  risc_bin_imm(s, AIR_ADD, S1, S1, 1, T);
+  risc_mem(s, 0, S1, l->sp, 24, 8, 0, 0, T);
+  unsigned j_loop = s->len;
+  risc_relative(s, T, 1);
+  unsigned found = s->len;
+  risc_bin_imm(s, AIR_ADD, S1, S1, 1, T);
+  risc_bin_imm(s, AIR_SUB, S1, S1, (int64_t)need, T);
+  unsigned j_done_f = s->len;
+  risc_relative(s, T, 1);
+  unsigned notfound = s->len;
+  risc_mem(s, 1, S1, l->sp, 16, 8, 0, 0, T);
+  unsigned done = s->len;
+  if (!risc_patch_relative(s->bytes + j_notfound, s->rv, (int64_t)notfound - (int64_t)j_notfound) ||
+      !risc_patch_relative(s->bytes + j_neq, s->rv, (int64_t)neq - (int64_t)j_neq) ||
+      !risc_patch_relative(s->bytes + j_found, s->rv, (int64_t)found - (int64_t)j_found) ||
+      !risc_patch_relative(s->bytes + j_next_eq, s->rv, (int64_t)next - (int64_t)j_next_eq) ||
+      !risc_patch_relative(s->bytes + j_loop, s->rv, (int64_t)loop - (int64_t)j_loop) ||
+      !risc_patch_relative(s->bytes + j_done_f, s->rv, (int64_t)done - (int64_t)j_done_f))
+    s->failed = 1;
+  risc_addr(s, l->sp, l->sp, 32, T);
+}
+
+static void risc_emit_strcpy(RiscLayout *l) {
+  AirRiscCode *s = l->s;
+  unsigned D = l->t0, S = l->t1, T = l->t2, X = l->tmp;
+  unsigned rel = s->rv ? 2u : 1u;
+  unsigned loop = s->len;
+  risc_mem(s, 1, T, S, 0, 1, 0, 0, X);
+  risc_mem(s, 0, T, D, 0, 1, 0, 0, X);
+  risc_skip(s, T, 1, rel);
+  unsigned j_done = s->len;
+  risc_relative(s, X, 1);
+  risc_bin_imm(s, AIR_ADD, D, D, 1, X);
+  risc_bin_imm(s, AIR_ADD, S, S, 1, X);
+  unsigned j_loop = s->len;
+  risc_relative(s, X, 1);
+  unsigned done = s->len;
+  if (!risc_patch_relative(s->bytes + j_done, s->rv, (int64_t)done - (int64_t)j_done) ||
+      !risc_patch_relative(s->bytes + j_loop, s->rv, (int64_t)loop - (int64_t)j_loop))
+    s->failed = 1;
+}
+
 static void risc_scan_strlen(RiscLayout *l) {
   AirRiscCode *s = l->s;
   unsigned A = l->t0, W = l->t1, T = l->t2, X = l->t3, Y = l->tmp;
@@ -4018,6 +4150,15 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     break;
   case AIR_GF2P8AFFINE:
     risc_emit_gf2p8affine(l, (uint8_t)(v->imm & 0xffu));
+    break;
+  case AIR_CLMUL:
+    risc_emit_clmul(l, v->aux != 0);
+    break;
+  case AIR_CUSE:
+    risc_emit_cuse(l, v);
+    break;
+  case AIR_STRCPY:
+    risc_emit_strcpy(l);
     break;
   case AIR_CALL:
     if (!risc_call(l, v)) return 0;

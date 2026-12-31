@@ -731,6 +731,182 @@ static void test_hw_intrinsics(uint32_t tf) {
     jit_free((void *)fn, mc.size);
     air_machine_code_dispose(&mc);
   }
+
+  /* 9. AIR_CLMUL: 64x64 carryless multiply (lo & hi; x64 PCLMULQDQ, s390x VX VGFMG). */
+  {
+    for (int hi = 0; hi <= 1; hi++) {
+      AirValue v[3] = {
+        {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+        {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+        {.op = AIR_CLMUL, .type = AIR_U64, .a = 0, .b = 1, .aux = (uint16_t)hi},
+      };
+      AirBlock b = {.start = 0, .end = 3, .exit = AIR_RET, .result = 2};
+      AirFunction f = {.v = v, .nv = 3, .block = &b, .nb = 1, .argc = 2,
+                       .target_features = tf, .march_explicit = 1};
+      AirMachineCode mc;
+      typedef uint64_t (*Fn)(uint64_t, uint64_t);
+      Fn fn = (Fn)compile_fn(&f, &mc);
+      const uint64_t pairs[][2] = {
+        {0, 0}, {0x57u, 0x83u}, {UINT64_C(0x8000000000000000), 2u},
+        {UINT64_C(0x8000000000000000), UINT64_C(0x8000000000000000)},
+        {UINT64_C(0x0123456789abcdef), UINT64_C(0xfedcba9876543210)},
+        {UINT64_MAX, UINT64_MAX},
+      };
+      for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+        uint64_t a = pairs[i][0], bb = pairs[i][1], lo = 0, h = 0;
+        for (unsigned bi = 0; bi < 64u; bi++) {
+          if ((bb >> bi) & 1u) {
+            lo ^= (a << bi);
+            if (bi) h ^= (a >> (64u - bi));
+          }
+        }
+        assert(fn(a, bb) == (hi ? h : lo));
+      }
+#if defined(__s390x__)
+      if (tf & AIR_FEATURE_S390_VX) {
+        int has_vgfm = 0;
+        for (size_t k = 0; k + 6 <= mc.size; k += 2)
+          if (mc.bytes[k] == 0xe7u && mc.bytes[k + 5] == 0xb4u) has_vgfm = 1;
+        assert(has_vgfm);
+      }
+#elif defined(__x86_64__)
+      if (tf & AIR_FEATURE_X64_PCLMUL) {
+        int has_pclmul = 0;
+        for (size_t k = 0; k + 5 <= mc.size; k++)
+          if (mc.bytes[k] == 0x66u && mc.bytes[k + 1] == 0x0fu &&
+              mc.bytes[k + 2] == 0x3au && mc.bytes[k + 3] == 0x44u)
+            has_pclmul = 1;
+        assert(has_pclmul);
+      }
+#endif
+      jit_free((void *)fn, mc.size);
+      air_machine_code_dispose(&mc);
+    }
+  }
+
+  /* 10. AIR_CUSE: Compare Until Substring Equal (s390x CUSE 0xB257 / inline). */
+  {
+    AirValue v[4] = {
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 2},
+      {.op = AIR_CUSE, .type = AIR_U64, .a = 0, .b = 1, .c = 2, .imm = 3},
+    };
+    AirBlock b = {.start = 0, .end = 4, .exit = AIR_RET, .result = 3};
+    AirFunction f = {.v = v, .nv = 4, .block = &b, .nb = 1, .argc = 3,
+                     .target_features = tf, .march_explicit = 1};
+    AirMachineCode mc;
+    typedef uint64_t (*Fn)(const void *, const void *, uint64_t);
+    Fn fn = (Fn)compile_fn(&f, &mc);
+    assert(fn("abcdefXYZ12345", "xxxxxxXYZ99999", 14) == 6);
+    assert(fn("abcdefXYz12345", "xxxxxxXYZ99999", 14) == 14);
+    assert(fn("XYZ", "XYZ", 3) == 0);
+    assert(fn("ab", "ab", 2) == 2);
+#if defined(__s390x__)
+    if (tf & AIR_FEATURE_S390_CUSE) {
+      int has_cuse = 0;
+      for (size_t k = 0; k + 4 <= mc.size; k += 2)
+        if (mc.bytes[k] == 0xb2u && mc.bytes[k + 1] == 0x57u) has_cuse = 1;
+      assert(has_cuse);
+    }
+#endif
+    jit_free((void *)fn, mc.size);
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 11. AIR_STRCPY: NUL-terminated copy returning NUL ptr (s390x MVST 0xB255). */
+  {
+    AirValue v[3] = {
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+      {.op = AIR_STRCPY, .type = AIR_U64, .a = 0, .b = 1},
+    };
+    AirBlock b = {.start = 0, .end = 3, .exit = AIR_RET, .result = 2};
+    AirFunction f = {.v = v, .nv = 3, .block = &b, .nb = 1, .argc = 2,
+                     .target_features = tf, .march_explicit = 1};
+    AirMachineCode mc;
+    typedef char *(*Fn)(char *, const char *);
+    Fn fn = (Fn)compile_fn(&f, &mc);
+    char dst[64];
+    memset(dst, 0x55, sizeof dst);
+    char *end = fn(dst, "IBM z17 MVST!");
+    assert(end == dst + 13);
+    assert(strcmp(dst, "IBM z17 MVST!") == 0);
+    assert(dst[14] == 0x55);
+    assert(fn(dst, "") == dst && dst[0] == 0);
+#if defined(__s390x__)
+    {
+      int has_mvst = 0;
+      for (size_t k = 0; k + 4 <= mc.size; k += 2)
+        if (mc.bytes[k] == 0xb2u && mc.bytes[k + 1] == 0x55u) has_mvst = 1;
+      assert(has_mvst);
+    }
+#endif
+    jit_free((void *)fn, mc.size);
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 12. Leaf high-pressure spill test: exercises s390x VR %v24..%v31 (VLVGG/VLGVG)
+   * and non-VX AR %a6..%a15 (SAR/EAR) zero-memory register banks with 16 live loads
+   * held across a volatile store so the scheduler cannot fold or reorder them. */
+  {
+    AirValue v[96];
+    unsigned n = 0;
+    v[n++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0}; /* 0: uint64_t *arr */
+    unsigned live[16];
+    for (unsigned k = 0; k < 16; k++) {
+      unsigned c = n;
+      v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = (uint64_t)(k * 8)};
+      unsigned addr = n;
+      v[n++] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = 0, .b = c};
+      live[k] = n;
+      v[n++] = (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = addr, .aux = 8};
+    }
+    /* Volatile store forces all 16 loads to stay live simultaneously across it! */
+    unsigned z = n;
+    v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 0};
+    v[n++] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = z,
+                        .aux = 8 | AIR_MEM_VOLATILE};
+    unsigned acc = live[0];
+    for (unsigned k = 1; k < 16; k++) {
+      unsigned nxt = n;
+      v[n++] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = acc, .b = live[k]};
+      acc = nxt;
+      unsigned nxt2 = n;
+      v[n++] = (AirValue){.op = AIR_XOR, .type = AIR_U64, .a = acc, .b = live[15 - k]};
+      acc = nxt2;
+    }
+    AirBlock b = {.start = 0, .end = n, .exit = AIR_RET, .result = acc};
+    AirFunction f = {.v = v, .nv = n, .block = &b, .nb = 1, .argc = 1,
+                     .target_features = tf, .march_explicit = 1};
+    AirMachineCode mc;
+    typedef uint64_t (*Fn)(uint64_t *);
+    Fn fn = (Fn)compile_fn(&f, &mc);
+    uint64_t arr[16], want;
+    for (unsigned k = 0; k < 16; k++) arr[k] = UINT64_C(0x1000000000000007) * (k + 1) ^ (k * 31);
+    want = arr[0];
+    for (unsigned k = 1; k < 16; k++) want = (want + arr[k]) ^ arr[15 - k];
+    assert(fn(arr) == want && arr[0] == 0);
+#if defined(__s390x__)
+    if (tf & AIR_FEATURE_S390_VX) {
+      int has_vlvgg = 0, has_vlgvg = 0;
+      for (size_t k = 0; k + 6 <= mc.size; k += 2) {
+        if (mc.bytes[k] == 0xe7u && mc.bytes[k + 5] == 0x22u) has_vlvgg = 1;
+        if (mc.bytes[k] == 0xe7u && mc.bytes[k + 5] == 0x21u) has_vlgvg = 1;
+      }
+      assert(has_vlvgg && has_vlgvg);
+    } else {
+      int has_sar = 0, has_ear = 0;
+      for (size_t k = 0; k + 4 <= mc.size; k += 2) {
+        if (mc.bytes[k] == 0xb2u && mc.bytes[k + 1] == 0x4eu) has_sar = 1;
+        if (mc.bytes[k] == 0xb2u && mc.bytes[k + 1] == 0x4fu) has_ear = 1;
+      }
+      assert(has_sar && has_ear);
+    }
+#endif
+    jit_free((void *)fn, mc.size);
+    air_machine_code_dispose(&mc);
+  }
 }
 
 int main(void) {

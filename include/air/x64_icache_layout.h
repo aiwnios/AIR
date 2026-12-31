@@ -283,9 +283,10 @@ static inline unsigned air_x64_icache_value_bytes(const AirFunction *f,
   case AIR_ATOMIC_RMW: case AIR_ATOMIC_CAS: return 8;
   case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
     return 6 + (v->imm > 16 ? 4 : 0);
-  case AIR_MEMCHR: case AIR_STRLEN: case AIR_BYTE_XLAT: case AIR_BYTE_SCAN_LUT: return 6;
+  case AIR_MEMCHR: case AIR_STRLEN: case AIR_BYTE_XLAT: case AIR_BYTE_SCAN_LUT:
+  case AIR_CUSE: case AIR_STRCPY: return 6;
   case AIR_POPCNT: return 4;
-  case AIR_GF2P8AFFINE: return 16;
+  case AIR_GF2P8AFFINE: case AIR_CLMUL: return 16;
   case AIR_BOUNDS_CHECK: return 4;
   case AIR_FRAME_ADDR: case AIR_PIN_ADDR: return 7;
   case AIR_DATA_ADDR: case AIR_SHORT_ADDR: return 5;

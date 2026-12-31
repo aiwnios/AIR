@@ -339,8 +339,11 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
   [AIR_STRLEN] = {10, 12, 4, UNIT_MEM},       /* SCAS + loop */
   [AIR_POPCNT] = {3, 4, 1, UNIT_ALU},         /* POPCNT r64, r64 */
   [AIR_GF2P8AFFINE] = {4, 4, 1, UNIT_FP},     /* GFNI GF2P8AFFINEQB */
+  [AIR_CLMUL] = {6, 4, 1, UNIT_FP},           /* PCLMULQDQ */
   [AIR_BYTE_XLAT] = {8, 12, 4, UNIT_MEM},
   [AIR_BYTE_SCAN_LUT] = {8, 12, 4, UNIT_MEM},
+  [AIR_CUSE] = {10, 12, 4, UNIT_MEM},
+  [AIR_STRCPY] = {8, 12, 4, UNIT_MEM},
   /* Stack scopes and va_start bookkeeping. */
   [AIR_STACK_SAVE] = {1, 1, 1, UNIT_ALU},
   [AIR_STACK_RESTORE] = {1, 1, 1, UNIT_ALU},
@@ -387,8 +390,9 @@ static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT] = {
   [AIR_MEMCPY_SMALL] = {5, 8, 4, UNIT_MEM}, [AIR_MEMSET_SMALL] = {3, 8, 3, UNIT_MEM},
   [AIR_MEMCMP_SMALL] = {6, 8, 4, UNIT_MEM}, [AIR_MEMCHR] = {8, 8, 4, UNIT_MEM},
   [AIR_STRLEN] = {8, 8, 4, UNIT_MEM}, [AIR_POPCNT] = {4, 4, 4, UNIT_FP},
-  [AIR_GF2P8AFFINE] = {12, 16, 4, UNIT_ALU}, [AIR_BYTE_XLAT] = {8, 8, 4, UNIT_MEM},
-  [AIR_BYTE_SCAN_LUT] = {8, 8, 4, UNIT_MEM},
+  [AIR_GF2P8AFFINE] = {12, 16, 4, UNIT_ALU}, [AIR_CLMUL] = {8, 8, 2, UNIT_ALU},
+  [AIR_BYTE_XLAT] = {8, 8, 4, UNIT_MEM}, [AIR_BYTE_SCAN_LUT] = {8, 8, 4, UNIT_MEM},
+  [AIR_CUSE] = {10, 12, 4, UNIT_MEM}, [AIR_STRCPY] = {8, 8, 4, UNIT_MEM},
 };
 
 /* ---- RV64 machine model (RVA23 / SiFive P670 / XuanTie C910 class) ---- */
@@ -429,8 +433,9 @@ static const AirSchedOpCost sched_costs_rv64[AIR_OP_COUNT] = {
   [AIR_MEMCPY_SMALL] = {6, 12, 4, UNIT_MEM}, [AIR_MEMSET_SMALL] = {4, 12, 3, UNIT_MEM},
   [AIR_MEMCMP_SMALL] = {6, 12, 4, UNIT_MEM}, [AIR_MEMCHR] = {8, 12, 4, UNIT_MEM},
   [AIR_STRLEN] = {8, 12, 4, UNIT_MEM}, [AIR_POPCNT] = {2, 4, 1, UNIT_ALU},
-  [AIR_GF2P8AFFINE] = {14, 16, 4, UNIT_ALU}, [AIR_BYTE_XLAT] = {8, 12, 4, UNIT_MEM},
-  [AIR_BYTE_SCAN_LUT] = {8, 12, 4, UNIT_MEM},
+  [AIR_GF2P8AFFINE] = {14, 16, 4, UNIT_ALU}, [AIR_CLMUL] = {10, 12, 2, UNIT_ALU},
+  [AIR_BYTE_XLAT] = {8, 12, 4, UNIT_MEM}, [AIR_BYTE_SCAN_LUT] = {8, 12, 4, UNIT_MEM},
+  [AIR_CUSE] = {10, 12, 4, UNIT_MEM}, [AIR_STRCPY] = {8, 12, 4, UNIT_MEM},
 };
 
 /* ---- IBM Z / s390x machine model (z15 / z16 Telum / z17 Telum II) ---- */
@@ -479,8 +484,11 @@ static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT] = {
   [AIR_STRLEN] = {6, 8, 4, UNIT_MEM},        /* VLBB+LCBB+VFENEZB / SRST */
   [AIR_POPCNT] = {2, 2, 1, UNIT_ALU},        /* z15+ POPCNT 0xB9E1 M3=8 */
   [AIR_GF2P8AFFINE] = {12, 16, 4, UNIT_ALU},
+  [AIR_CLMUL] = {5, 4, 1, UNIT_FP},          /* hardware VGFMG 0xE7B4 */
   [AIR_BYTE_XLAT] = {4, 4, 2, UNIT_MEM},     /* hardware TR 0xDC (256B/insn) */
   [AIR_BYTE_SCAN_LUT] = {4, 4, 2, UNIT_MEM}, /* hardware EXRL+TRT 0xDD (256B/insn) */
+  [AIR_CUSE] = {6, 6, 2, UNIT_MEM},          /* hardware CUSE 0xB257 */
+  [AIR_STRCPY] = {4, 4, 2, UNIT_MEM},        /* hardware MVST 0xB255 */
 };
 
 /* ---- MCST Elbrus E2K machine model (E8C2 e2k-v5 / 2S3 e2k-v6 VLIW) ---- */

@@ -217,3 +217,13 @@ AIR_OPCODE(AIR_POPCNT, popcnt)
 AIR_OPCODE(AIR_GF2P8AFFINE, gf2p8affine)
 AIR_OPCODE(AIR_BYTE_XLAT, byte_xlat)
 AIR_OPCODE(AIR_BYTE_SCAN_LUT, byte_scan_lut)
+/* Carryless (GF(2)) 64x64 multiply: aux=0 low 64 bits, aux=1 high 64 bits.
+ * x64 PCLMULQDQ (66 0F 3A 44), s390x VX VGFMG (0xE7B4 M4=3), portable fallback. */
+AIR_OPCODE(AIR_CLMUL, clmul)
+/* Compare Until Substring Equal: a=s1, b=s2, c=len, imm=min_match_len (1..255).
+ * Returns byte offset of first matching substring of length imm, or len if none.
+ * Emits hardware IBM Z CUSE (0xB257) directly on s390x, inline loop elsewhere. */
+AIR_OPCODE(AIR_CUSE, cuse)
+/* NUL-terminated string copy: a=dst, b=src -> pointer to terminating NUL in dst.
+ * Emits hardware IBM Z MOVE STRING (MVST 0xB255) on s390x, inline loop elsewhere. */
+AIR_OPCODE(AIR_STRCPY, strcpy)

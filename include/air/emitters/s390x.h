@@ -695,3 +695,101 @@ static inline void s390x_cuse(AirS390xCode *s, unsigned r1, unsigned r2) {
 static inline void s390x_cmpsc(AirS390xCode *s, unsigned r1, unsigned r2) {
   s390x_rre(s, 0xb263u, r1, r2);
 }
+/* Access register load/store (SAR 0xB24E / EAR 0xB24F, RRE): zero-memory 32-bit
+ * register bank (%a6..%a15) for non-VX leaf spill slots. */
+static inline void s390x_sar(AirS390xCode *s, unsigned a1, unsigned r2) {
+  s390x_rre(s, 0xb24eu, a1, r2);
+}
+static inline void s390x_ear(AirS390xCode *s, unsigned r1, unsigned a2) {
+  s390x_rre(s, 0xb24fu, r1, a2);
+}
+/* Move String (MVST 0xB255), Move Long (MVCL 0x0E), z15 Move Right to Left (MVCRL 0xE50A). */
+static inline void s390x_mvst(AirS390xCode *s, unsigned r1, unsigned r2) {
+  s390x_rre(s, 0xb255u, r1, r2);
+}
+static inline void s390x_mvcl(AirS390xCode *s, unsigned r1, unsigned r2) {
+  s390x_rr(s, 0x0eu, r1 & 14u, r2 & 14u);
+}
+static inline void s390x_mvcrl(AirS390xCode *s, unsigned b1, unsigned d1,
+                               unsigned b2, unsigned d2) {
+  uint64_t w = ((uint64_t)0xe50au << 32) | ((uint64_t)(b1 & 15u) << 28) |
+               ((uint64_t)(d1 & 0xfffu) << 16) | ((uint64_t)(b2 & 15u) << 12) |
+               (uint64_t)(d2 & 0xfffu);
+  s390x_emit48(s, w);
+}
+/* Guarded Storage Facility (z14+): LGG (0xE3..4C), LGSC (0xE3..4D), STGSC (0xE3..49). */
+static inline void s390x_lgg(AirS390xCode *s, unsigned r1, unsigned idx,
+                             unsigned base, int32_t disp) {
+  s390x_rxy(s, 0xe3u, 0x4cu, r1, idx, base, disp);
+}
+static inline void s390x_lgsc(AirS390xCode *s, unsigned r1, unsigned idx,
+                              unsigned base, int32_t disp) {
+  s390x_rxy(s, 0xe3u, 0x4du, r1, idx, base, disp);
+}
+static inline void s390x_stgsc(AirS390xCode *s, unsigned r1, unsigned idx,
+                               unsigned base, int32_t disp) {
+  s390x_rxy(s, 0xe3u, 0x49u, r1, idx, base, disp);
+}
+/* Fast 1-cycle serialization (BCR 14,0; Primer v5 p. 62) & Compare-and-Trap (CGIT 0xEC..70). */
+static inline void s390x_bcr14(AirS390xCode *s) {
+  s390x_rr(s, 0x07u, 14u, 0u);
+}
+static inline void s390x_cgit(AirS390xCode *s, unsigned r1, int16_t imm, unsigned m3) {
+  uint64_t w = ((uint64_t)0xecu << 40) | ((uint64_t)(r1 & 15u) << 36) |
+               ((uint64_t)(uint16_t)imm << 16) | ((uint64_t)(m3 & 15u) << 12) | 0x70u;
+  s390x_emit48(s, w);
+}
+/* z196+ Interlocked-Access Facility (Primer v5 p. 46, 63, FAQ #3): 1-insn atomic RMW. */
+static inline void s390x_laag(AirS390xCode *s, unsigned r1, unsigned r3, unsigned b2, int32_t d2) {
+  s390x_rsy(s, 0xebu, 0xe8u, r1, r3, b2, d2);
+}
+static inline void s390x_lang(AirS390xCode *s, unsigned r1, unsigned r3, unsigned b2, int32_t d2) {
+  s390x_rsy(s, 0xebu, 0xe4u, r1, r3, b2, d2);
+}
+static inline void s390x_laog(AirS390xCode *s, unsigned r1, unsigned r3, unsigned b2, int32_t d2) {
+  s390x_rsy(s, 0xebu, 0xe6u, r1, r3, b2, d2);
+}
+static inline void s390x_laxg(AirS390xCode *s, unsigned r1, unsigned r3, unsigned b2, int32_t d2) {
+  s390x_rsy(s, 0xebu, 0xe7u, r1, r3, b2, d2);
+}
+static inline void s390x_laa(AirS390xCode *s, unsigned r1, unsigned r3, unsigned b2, int32_t d2) {
+  s390x_rsy(s, 0xebu, 0xf8u, r1, r3, b2, d2);
+}
+static inline void s390x_lan(AirS390xCode *s, unsigned r1, unsigned r3, unsigned b2, int32_t d2) {
+  s390x_rsy(s, 0xebu, 0xf4u, r1, r3, b2, d2);
+}
+static inline void s390x_lao(AirS390xCode *s, unsigned r1, unsigned r3, unsigned b2, int32_t d2) {
+  s390x_rsy(s, 0xebu, 0xf6u, r1, r3, b2, d2);
+}
+static inline void s390x_lax(AirS390xCode *s, unsigned r1, unsigned r3, unsigned b2, int32_t d2) {
+  s390x_rsy(s, 0xebu, 0xf7u, r1, r3, b2, d2);
+}
+/* Vector Zero (VGBM v, 0; Primer v5 p. 62 zero-rename fast path). */
+static inline void s390x_vzero(AirS390xCode *s, unsigned v1) {
+  unsigned rxb = s390x_vrxb(v1, 0, 0, 0);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(v1 & 15u) << 36) |
+               ((uint64_t)rxb << 8) | 0x44u;
+  s390x_emit48(s, w);
+}
+/* z196+/z15+ High-Word Facility (independently renamed upper 32 bits of GRs). */
+static inline void s390x_lfh(AirS390xCode *s, unsigned r1, unsigned x2,
+                             unsigned b2, int32_t d2) {
+  s390x_rxy(s, 0xe3u, 0xcau, r1, x2, b2, d2);
+}
+static inline void s390x_stfh(AirS390xCode *s, unsigned r1, unsigned x2,
+                              unsigned b2, int32_t d2) {
+  s390x_rxy(s, 0xe3u, 0xcbu, r1, x2, b2, d2);
+}
+static inline void s390x_selfhr(AirS390xCode *s, unsigned r1, unsigned r2,
+                                unsigned r3, unsigned m4) {
+  uint32_t w = ((uint32_t)0xb9c0u << 16) | ((r3 & 15u) << 12) |
+               ((m4 & 15u) << 8) | ((r1 & 15u) << 4) | (r2 & 15u);
+  s390x_emit32(s, w);
+}
+static inline void s390x_ahhhr(AirS390xCode *s, unsigned r1, unsigned r2, unsigned r3) {
+  s390x_rrf_m(s, 0xb9c8u, r1, r2, r3);
+}
+static inline void s390x_shhhr(AirS390xCode *s, unsigned r1, unsigned r2, unsigned r3) {
+  s390x_rrf_m(s, 0xb9c9u, r1, r2, r3);
+}
+

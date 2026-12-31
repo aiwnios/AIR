@@ -1187,7 +1187,8 @@ static int emit_value_stack(WasmEmitCtx *ctx, unsigned i, unsigned try_target) {
     if (v->op==AIR_POPCNT) {
       GET_AS(v->a, W_I64);
       put(w, 0x7b); /* i64.popcnt */
-      return 1;
+      if (t==W_I32) put(w, 0xa7);
+      return 2;
     }
     if (v->op==AIR_NEG) {
       if (t==W_I32) { iconst(w,0x41,0); GET_AS(v->a,W_I32); put(w,0x6b); }
@@ -4046,7 +4047,7 @@ static int wasm_linked_signature(const AirFunction *f,WasmLinkedType *type) {
     case AIR_DATA_ADDR: case AIR_WASM_TRY: case AIR_WASM_LONGJMP:
     case AIR_ATOMIC_CAS: case AIR_ATOMIC_RMW: case AIR_BITOP:
     case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
-    case AIR_MEMCHR: case AIR_STRLEN: case AIR_BYTE_XLAT: case AIR_BYTE_SCAN_LUT:
+    case AIR_MEMCHR: case AIR_STRLEN: case AIR_BYTE_XLAT: case AIR_BYTE_SCAN_LUT: case AIR_CUSE: case AIR_STRCPY:
     case AIR_V128_BIN_MEM: case AIR_V128_LANE_MEM:
     case AIR_STACK_ALLOC: case AIR_STACK_SAVE: case AIR_STACK_RESTORE:
       return 0;

@@ -1627,6 +1627,101 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
         lb_printf(&buf, "  %%v%u = call i64 @llvm.ctpop.i64(i64 %%ci%u)\n", i, ta);
         break;
       }
+      case AIR_CLMUL: {
+        unsigned ta = ++tmp_seq, tb = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
+        lb_printf(&buf,
+                  "  br label %%cm_l%u\n"
+                  "cm_l%u:\n"
+                  "  %%cmi%u = phi i64 [ 0, %%%s ], [ %%cmn%u, %%cm_l%u ]\n"
+                  "  %%cma%u = phi i64 [ 0, %%%s ], [ %%cma2_%u, %%cm_l%u ]\n"
+                  "  %%cmb%u = lshr i64 %%ci%u, %%cmi%u\n"
+                  "  %%cmc%u = and i64 %%cmb%u, 1\n"
+                  "  %%cm1_%u = icmp ne i64 %%cmc%u, 0\n",
+                  i, i, i, cur_bb, i, i, i, cur_bb, i, i, i, tb, i, i, i, i, i);
+        if (v->aux) {
+          lb_printf(&buf,
+                    "  %%cmsb%u = sub i64 64, %%cmi%u\n"
+                    "  %%cmnz%u = icmp ne i64 %%cmi%u, 0\n"
+                    "  %%cmsr%u = lshr i64 %%ci%u, %%cmsb%u\n"
+                    "  %%cmsh%u = select i1 %%cmnz%u, i64 %%cmsr%u, i64 0\n",
+                    i, i, i, i, i, ta, i, i, i, i);
+        } else {
+          lb_printf(&buf, "  %%cmsh%u = shl i64 %%ci%u, %%cmi%u\n", i, ta, i);
+        }
+        lb_printf(&buf,
+                  "  %%cmt%u = select i1 %%cm1_%u, i64 %%cmsh%u, i64 0\n"
+                  "  %%cma2_%u = xor i64 %%cma%u, %%cmt%u\n"
+                  "  %%cmn%u = add i64 %%cmi%u, 1\n"
+                  "  %%cmm%u = icmp ult i64 %%cmn%u, 64\n"
+                  "  br i1 %%cmm%u, label %%cm_l%u, label %%cm_d%u\n"
+                  "cm_d%u:\n"
+                  "  %%v%u = add i64 %%cma2_%u, 0\n",
+                  i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i);
+        snprintf(cur_bb, sizeof cur_bb, "cm_d%u", i);
+        break;
+      }
+      case AIR_CUSE: {
+        unsigned ta = ++tmp_seq, tb = ++tmp_seq, tc = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
+        lb_coerce_to_i64(&buf, tc, v->c, f->v[v->c].type);
+        unsigned long long need = (unsigned long long)v->imm;
+        lb_printf(&buf,
+                  "  %%cup1_%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  %%cup2_%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  br label %%cu_l%u\n"
+                  "cu_l%u:\n"
+                  "  %%cui%u = phi i64 [ 0, %%%s ], [ %%cui2_%u, %%cu_b%u ]\n"
+                  "  %%cur%u = phi i64 [ 0, %%%s ], [ %%cur2_%u, %%cu_b%u ]\n"
+                  "  %%cuok%u = icmp ult i64 %%cui%u, %%ci%u\n"
+                  "  br i1 %%cuok%u, label %%cu_b%u, label %%cu_d%u\n"
+                  "cu_b%u:\n"
+                  "  %%cuq1_%u = getelementptr inbounds i8, ptr %%cup1_%u, i64 %%cui%u\n"
+                  "  %%cuq2_%u = getelementptr inbounds i8, ptr %%cup2_%u, i64 %%cui%u\n"
+                  "  %%cuc1_%u = load i8, ptr %%cuq1_%u, align 1\n"
+                  "  %%cuc2_%u = load i8, ptr %%cuq2_%u, align 1\n"
+                  "  %%cueq%u = icmp eq i8 %%cuc1_%u, %%cuc2_%u\n"
+                  "  %%cur1_%u = add i64 %%cur%u, 1\n"
+                  "  %%cur2_%u = select i1 %%cueq%u, i64 %%cur1_%u, i64 0\n"
+                  "  %%cui2_%u = add i64 %%cui%u, 1\n"
+                  "  %%cuh%u = icmp uge i64 %%cur2_%u, %llu\n"
+                  "  %%cuhit%u = sub i64 %%cui2_%u, %llu\n"
+                  "  br i1 %%cuh%u, label %%cu_d%u, label %%cu_l%u\n"
+                  "cu_d%u:\n"
+                  "  %%v%u = phi i64 [ %%ci%u, %%cu_l%u ], [ %%cuhit%u, %%cu_b%u ]\n",
+                  i, ta, i, tb, i, i, i, cur_bb, i, i, i, cur_bb, i, i,
+                  i, i, tc, i, i, i, i, i, i, i, i, i, i, i, i, i, i,
+                  i, i, i, i, i, i, i, i, i, i, i, i, need, i, i, need,
+                  i, i, i, i, i, tc, i, i, i);
+        snprintf(cur_bb, sizeof cur_bb, "cu_d%u", i);
+        break;
+      }
+      case AIR_STRCPY: {
+        unsigned ta = ++tmp_seq, tb = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
+        lb_printf(&buf,
+                  "  %%scp_d%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  %%scp_s%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  br label %%scp_l%u\n"
+                  "scp_l%u:\n"
+                  "  %%scpi%u = phi i64 [ 0, %%%s ], [ %%scpn%u, %%scp_l%u ]\n"
+                  "  %%scpq%u = getelementptr inbounds i8, ptr %%scp_s%u, i64 %%scpi%u\n"
+                  "  %%scpp%u = getelementptr inbounds i8, ptr %%scp_d%u, i64 %%scpi%u\n"
+                  "  %%scpc%u = load i8, ptr %%scpq%u, align 1\n"
+                  "  store i8 %%scpc%u, ptr %%scpp%u, align 1\n"
+                  "  %%scpz%u = icmp eq i8 %%scpc%u, 0\n"
+                  "  %%scpn%u = add i64 %%scpi%u, 1\n"
+                  "  br i1 %%scpz%u, label %%scp_d_%u, label %%scp_l%u\n"
+                  "scp_d_%u:\n"
+                  "  %%v%u = ptrtoint ptr %%scpp%u to i64\n",
+                  i, ta, i, tb, i, i, i, cur_bb, i, i, i, i, i, i, i, i,
+                  i, i, i, i, i, i, i, i, i, i, i, i, i, i);
+        snprintf(cur_bb, sizeof cur_bb, "scp_d_%u", i);
+        break;
+      }
       case AIR_BYTE_SCAN_LUT: {
         unsigned ta = ++tmp_seq, tb = ++tmp_seq;
         lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);

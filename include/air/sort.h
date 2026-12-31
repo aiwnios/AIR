@@ -761,4 +761,79 @@ static inline unsigned air_sort_node_power(size_t n, size_t s1, size_t n1,
   }                                                                            \
   AIR_DEFINE_SORT(NAME, T, NAME##_cmp3_less)
 
+
+/* IBM Z (s390x z15–z17) Hardware Enhanced-Sort Facility (SORTL 0xB938, STFLE bit 150)
+ * 8-byte integer key accelerators. */
+#if defined(__s390x__)
+static inline int air_s390x_has_sortl(void) {
+  static int cached = -1;
+  if (cached >= 0) return cached;
+  uint64_t fac[4] = {0, 0, 0, 0};
+  register unsigned long r0 __asm__("r0") = 3;
+  __asm__ volatile(".insn s,0xb2b00000,%0" : "=Q"(fac), "+d"(r0) : : "cc", "memory");
+  cached = ((fac[2] >> (63 - (150 - 128))) & 1ULL) != 0;
+  return cached;
+}
+
+static inline int air_s390x_sortl_u64(uint64_t *arr, size_t n) {
+  if (n < 256u || !air_s390x_has_sortl()) return 0;
+  uint64_t *tmp = (uint64_t *)malloc(n * sizeof(uint64_t));
+  if (!tmp) return 0;
+  struct __attribute__((aligned(16))) {
+    uint64_t pad0[2];
+    uint64_t key_off;
+    uint64_t key_len;
+    uint64_t rec_len;
+    uint64_t pad1[27];
+  } pb;
+  memset(&pb, 0, sizeof pb);
+  pb.key_off = 0;
+  pb.key_len = 8;
+  pb.rec_len = 8;
+  register unsigned long r0 __asm__("r0") = 0x21UL; /* FLR ascending */
+  register void *r1 __asm__("r1") = &pb;
+  register unsigned long r2 __asm__("r2") = (unsigned long)(uintptr_t)tmp;
+  register unsigned long r3 __asm__("r3") = (unsigned long)(n * 8u);
+  register unsigned long r4 __asm__("r4") = (unsigned long)(uintptr_t)arr;
+  register unsigned long r5 __asm__("r5") = (unsigned long)(n * 8u);
+  unsigned cc = 0;
+  __asm__ volatile(
+      "0: .insn rre,0xb9380000,%[dst],%[src]\n"
+      "   jo 0b\n"
+      "   ipm %[cc]\n"
+      "   srl %[cc],28\n"
+      : [dst] "+d"(r2), "+d"(r3), [src] "+d"(r4), "+d"(r5), [cc] "=d"(cc)
+      : "d"(r0), "d"(r1)
+      : "cc", "memory");
+  if (cc == 0u) memcpy(arr, tmp, n * sizeof(uint64_t));
+  free(tmp);
+  return cc == 0u;
+}
+#endif
+
+static inline int air_sort_u64_less(uint64_t a, uint64_t b) { return a < b; }
+static inline int air_sort_i64_less(int64_t a, int64_t b) { return a < b; }
+AIR_DEFINE_SORT(air_sort_u64_sw, uint64_t, air_sort_u64_less)
+AIR_DEFINE_SORT(air_sort_i64_sw, int64_t, air_sort_i64_less)
+
+static inline void air_sort_u64(uint64_t *arr, size_t n) {
+#if defined(__s390x__)
+  if (air_s390x_sortl_u64(arr, n)) return;
+#endif
+  air_sort_u64_sw(arr, n);
+}
+
+static inline void air_sort_i64(int64_t *arr, size_t n) {
+#if defined(__s390x__)
+  if (n >= 256u && air_s390x_has_sortl()) {
+    uint64_t *u = (uint64_t *)arr;
+    for (size_t i = 0; i < n; i++) u[i] ^= UINT64_C(0x8000000000000000);
+    int ok = air_s390x_sortl_u64(u, n);
+    for (size_t i = 0; i < n; i++) u[i] ^= UINT64_C(0x8000000000000000);
+    if (ok) return;
+  }
+#endif
+  air_sort_i64_sw(arr, n);
+}
+
 #endif /* AIR_SORT_H */
