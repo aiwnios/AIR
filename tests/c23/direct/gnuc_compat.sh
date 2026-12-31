@@ -180,8 +180,10 @@ done
 
 # Declaring wide storage does not grant AVX permission. GCC has two alignment
 # notions for these types: ABI required and GNU preferred placement.
-gcc "$srcdir/gnuc4_vector_layout.c" -o "$tmp/gnu4-layout-gcc"
-"$cc" -fgnuc-version=4 "$srcdir/gnuc4_vector_layout.c" -o "$tmp/gnu4-layout-air"
+# Pin the same baseline ISA on both sides: some GCC distributions default to
+# x86-64-v3, where the required alignment of wide vectors is different.
+gcc -march=x86-64 -mno-avx "$srcdir/gnuc4_vector_layout.c" -o "$tmp/gnu4-layout-gcc"
+"$cc" -march=x86-64 -mno-avx -fgnuc-version=4 "$srcdir/gnuc4_vector_layout.c" -o "$tmp/gnu4-layout-air"
 "$tmp/gnu4-layout-gcc" >"$tmp/gnu4-layout-gcc.out"
 "$tmp/gnu4-layout-air" >"$tmp/gnu4-layout-air.out"
 cmp "$tmp/gnu4-layout-gcc.out" "$tmp/gnu4-layout-air.out"
@@ -190,7 +192,7 @@ typedef float wide __attribute__((vector_size(32)));
 wide x,y;
 int main(void) { x=x+y; return 0; }
 SRC
-if "$cc" -fgnuc-version=4 "$tmp/gnu4-vector-noisa.c" -o "$tmp/gnu4-vector-noisa" >"$tmp/gnu4-vector-noisa.log" 2>&1; then
+if "$cc" -march=x86-64 -mno-avx -fgnuc-version=4 "$tmp/gnu4-vector-noisa.c" -o "$tmp/gnu4-vector-noisa" >"$tmp/gnu4-vector-noisa.log" 2>&1; then
     echo "wide vector declaration incorrectly granted AVX permission" >&2
     exit 1
 fi
