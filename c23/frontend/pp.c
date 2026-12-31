@@ -4547,11 +4547,11 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   /* Provide a baseline __GNUC__ identity unless explicitly disabled with
      -fgnuc-version=0. Without __GNUC__, glibc's <sys/cdefs.h> defines
      __attribute__(xyz) away to nothing, breaking packed/aligned/cleanup
-     declarations after standard headers. Using 3.0.0 also enables
-     __REDIRECT, __extension__, __restrict, and __builtin_expect while
-     keeping <math.h> on pure-C fallbacks instead of unimplemented GCC 3.1+
-     comparison builtins or GCC 4+ type-generic math builtins. */
-  unsigned gnuc_major = options->gnuc_custom ? options->gnuc_version[0] : 3;
+     declarations after standard headers. GNU 4.0 exposes visibility
+     attributes, quiet floating comparison builtins and the fixed-width
+     signbit spellings, and permits glibc's wide vector storage declarations.
+     Keep 4.0 rather than claiming later GCC's additional builtins. */
+  unsigned gnuc_major = options->gnuc_custom ? options->gnuc_version[0] : 4;
   unsigned gnuc_minor = options->gnuc_custom ? options->gnuc_version[1] : 0;
   unsigned gnuc_patch = options->gnuc_custom ? options->gnuc_version[2] : 0;
   /* GNU-compatible headers and CPython concatenate this compiler identity. */

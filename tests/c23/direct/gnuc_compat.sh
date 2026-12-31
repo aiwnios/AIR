@@ -95,7 +95,7 @@ SRC
 "$tmp/gnuc5_last"
 
 "$cc" -dM -E -x c /dev/null >"$tmp/def.macros"
-grep -q '^#define __GNUC__ 3$' "$tmp/def.macros"
+grep -q '^#define __GNUC__ 4$' "$tmp/def.macros"
 grep -q '^#define __GNUC_MINOR__ 0$' "$tmp/def.macros"
 grep -q '^#define __GNUC_PATCHLEVEL__ 0$' "$tmp/def.macros"
 grep -q '^#define __VERSION__ "AIRcc 0.2"$' "$tmp/def.macros"
@@ -131,7 +131,7 @@ cmp "$tmp/cpuid-air.txt" "$tmp/cpuid-gcc.txt"
 "$tmp/vector-mode"
 
 "$cc" -std=c23 -dM -E -x c /dev/null >"$tmp/c23.macros"
-grep -q '^#define __GNUC__ 3$' "$tmp/c23.macros"
+grep -q '^#define __GNUC__ 4$' "$tmp/c23.macros"
 grep -q '^#define __STRICT_ANSI__ 1$' "$tmp/c23.macros"
 
 "$cc" -D__GNUC__=7 -fgnuc-version=0 -dM -E -x c /dev/null >"$tmp/d_then_0.macros"
@@ -210,3 +210,6 @@ for arch in aarch64 riscv64; do
         cmp "$tmp/cross-gcc.out" "$tmp/cross-air.out"
     fi
 done
+
+"$cc" -fgnuc-version=3 -dM -E -x c /dev/null >"$tmp/gnuc3.macros"
+grep -q '^#define __GNUC__ 3$' "$tmp/gnuc3.macros"
