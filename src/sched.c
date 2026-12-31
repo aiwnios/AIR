@@ -55,8 +55,12 @@ enum {
   UNIT_MEM = 2
 };
 
-/* Agner-derived per-opcode model, defined above op_latency(). */
+/* Per-architecture pipeline latency/throughput tables, defined above op_latency(). */
 static const AirSchedOpCost agner_x64[AIR_OP_COUNT];
+static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT];
+static const AirSchedOpCost sched_costs_rv64[AIR_OP_COUNT];
+static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT];
+static const AirSchedOpCost sched_costs_e2k[AIR_OP_COUNT];
 
 AirSchedTarget air_sched_target_default(AirTarget target) {
   AirSchedTarget t;
@@ -109,11 +113,13 @@ AirSchedTarget air_sched_target_default(AirTarget target) {
     t.prefer_latency = 1;
     break;
   case AIR_TARGET_S390X:
-    /* AIR's s390x local allocator pool has 4 GPRs (r7-r10) and 2 FPRs (f1, f3). */
-    t.gpr_limit = 4; t.fpr_limit = 2;
-    t.issue_width = 3; t.alu_units = 2; t.fp_units = 2; t.mem_units = 2;
-    t.lat_alu = 1; t.lat_mul = 4; t.lat_div = 16; t.lat_load = 4;
-    t.lat_fadd = 4; t.lat_fmul = 5; t.lat_fdiv = 14;
+    /* AIR's s390x local allocator pool has 9 GPRs (r7-r10 + call-local r6,r4,r5,r3,r2)
+     * and 6 FPRs (f1,f3 + call-local f2,f4,f6,f0); IBM z15/z16/z17 Telum II is
+     * 6-wide superscalar with 4 FXU/ALU pipes, 2 VFU/FP pipes, 2 LSU pipes. */
+    t.gpr_limit = 9; t.fpr_limit = 6;
+    t.issue_width = 6; t.alu_units = 4; t.fp_units = 2; t.mem_units = 2;
+    t.lat_alu = 1; t.lat_mul = 5; t.lat_div = 28; t.lat_load = 4;
+    t.lat_fadd = 6; t.lat_fmul = 6; t.lat_fdiv = 24;
     t.prefer_latency = 0;
     break;
   default:
@@ -124,8 +130,15 @@ AirSchedTarget air_sched_target_default(AirTarget target) {
     t.prefer_latency = 0;
     break;
   }
-  if (target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64)
-    t.op_costs = agner_x64;
+  switch (target) {
+  case AIR_TARGET_X64_SYSV:
+  case AIR_TARGET_X64_WIN64: t.op_costs = agner_x64; break;
+  case AIR_TARGET_AARCH64:   t.op_costs = sched_costs_aarch64; break;
+  case AIR_TARGET_RV64:      t.op_costs = sched_costs_rv64; break;
+  case AIR_TARGET_S390X:     t.op_costs = sched_costs_s390x; break;
+  case AIR_TARGET_E2K:       t.op_costs = sched_costs_e2k; break;
+  default: break;
+  }
   return t;
 }
 
@@ -329,6 +342,168 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
   [AIR_STACK_RESTORE] = {1, 1, 1, UNIT_ALU},
   [AIR_STACK_ALLOC] = {1, 1, 1, UNIT_ALU},
   [AIR_SYSV_VA_START] = {4, 4, 4, UNIT_ALU},
+};
+
+/* ---- AArch64 machine model (ARM Neoverse N2 / V2 & Apple M-series SOG) ---- */
+static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT] = {
+  [AIR_ARG] = {1, 1, 1, UNIT_ALU}, [AIR_IMM] = {1, 1, 1, UNIT_ALU},
+  [AIR_COPY] = {1, 1, 1, UNIT_ALU}, [AIR_FRAME_ADDR] = {1, 1, 1, UNIT_ALU},
+  [AIR_DATA_ADDR] = {1, 1, 1, UNIT_ALU}, [AIR_SHORT_ADDR] = {1, 1, 1, UNIT_ALU},
+  [AIR_LADDR] = {1, 1, 1, UNIT_ALU},
+  [AIR_ADD] = {1, 1, 1, UNIT_ALU}, [AIR_SUB] = {1, 1, 1, UNIT_ALU},
+  [AIR_AND] = {1, 1, 1, UNIT_ALU}, [AIR_OR] = {1, 1, 1, UNIT_ALU},
+  [AIR_XOR] = {1, 1, 1, UNIT_ALU}, [AIR_NEG] = {1, 1, 1, UNIT_ALU},
+  [AIR_BNOT] = {1, 1, 1, UNIT_ALU}, [AIR_SEXT] = {1, 1, 1, UNIT_ALU},
+  [AIR_ZEXT] = {1, 1, 1, UNIT_ALU}, [AIR_SHL] = {1, 1, 1, UNIT_ALU},
+  [AIR_SHR] = {1, 1, 1, UNIT_ALU}, [AIR_SAR] = {1, 1, 1, UNIT_ALU},
+  [AIR_ZERO] = {2, 2, 2, UNIT_ALU}, [AIR_ICMP] = {2, 2, 2, UNIT_ALU},
+  [AIR_SELECT] = {1, 1, 1, UNIT_ALU},
+  [AIR_MUL] = {2, 4, 1, UNIT_ALU}, [AIR_UMULHI] = {3, 4, 1, UNIT_ALU},
+  [AIR_SDIV] = {12, 24, 1, UNIT_ALU}, [AIR_UDIV] = {12, 24, 1, UNIT_ALU},
+  [AIR_SMOD] = {14, 28, 2, UNIT_ALU}, [AIR_UMOD] = {14, 28, 2, UNIT_ALU},
+  [AIR_LOAD] = {4, 2, 1, UNIT_MEM}, [AIR_STORE] = {1, 2, 1, UNIT_MEM},
+  [AIR_VGET] = {4, 2, 1, UNIT_MEM}, [AIR_VSET] = {1, 2, 1, UNIT_MEM},
+  [AIR_SEG_LOAD] = {3, 2, 1, UNIT_MEM}, [AIR_PREFETCH] = {1, 2, 1, UNIT_MEM},
+  [AIR_ATOMIC_RMW] = {6, 16, 2, UNIT_MEM}, [AIR_ATOMIC_CAS] = {8, 20, 2, UNIT_MEM},
+  [AIR_BITOP] = {5, 8, 2, UNIT_MEM}, [AIR_BOUNDS_CHECK] = {1, 2, 1, UNIT_ALU},
+  [AIR_CALL] = {8, 4, 1, UNIT_ALU},
+  [AIR_FADD] = {2, 2, 1, UNIT_FP}, [AIR_FSUB] = {2, 2, 1, UNIT_FP},
+  [AIR_FMUL] = {3, 2, 1, UNIT_FP}, [AIR_FMA] = {4, 2, 1, UNIT_FP},
+  [AIR_FDIV] = {10, 16, 1, UNIT_FP}, [AIR_FSQRT] = {12, 20, 1, UNIT_FP},
+  [AIR_FNEG] = {2, 2, 1, UNIT_FP}, [AIR_FABS] = {2, 2, 1, UNIT_FP},
+  [AIR_FCMP] = {3, 2, 2, UNIT_FP}, [AIR_I2F] = {3, 2, 1, UNIT_FP},
+  [AIR_U2F] = {3, 2, 1, UNIT_FP}, [AIR_F2I] = {3, 2, 1, UNIT_FP},
+  [AIR_F2U] = {3, 2, 1, UNIT_FP}, [AIR_FCONVERT] = {3, 2, 1, UNIT_FP},
+  [AIR_BITCAST_I2F] = {2, 2, 1, UNIT_FP}, [AIR_BITCAST_F2I] = {2, 2, 1, UNIT_FP},
+  [AIR_V128_LOAD] = {4, 2, 1, UNIT_MEM}, [AIR_V128_STORE] = {2, 2, 1, UNIT_MEM},
+  [AIR_V128_BIN_RR] = {2, 2, 1, UNIT_FP}, [AIR_V128_LANE_RR] = {2, 2, 1, UNIT_FP},
+  [AIR_V128_SPLAT_RR] = {2, 2, 1, UNIT_FP}, [AIR_V256_FMADD_RR] = {4, 2, 1, UNIT_FP},
+  [AIR_VEC_CMP_MASK] = {4, 4, 2, UNIT_FP}, [AIR_V128_BIN_MEM] = {6, 4, 2, UNIT_MEM},
+  [AIR_V128_LANE_MEM] = {6, 4, 2, UNIT_MEM}, [AIR_V128_FMA_ACCUM_MEM] = {8, 4, 3, UNIT_MEM},
+  [AIR_MEMCPY_SMALL] = {5, 8, 4, UNIT_MEM}, [AIR_MEMSET_SMALL] = {3, 8, 3, UNIT_MEM},
+  [AIR_MEMCMP_SMALL] = {6, 8, 4, UNIT_MEM}, [AIR_MEMCHR] = {8, 8, 4, UNIT_MEM},
+  [AIR_STRLEN] = {8, 8, 4, UNIT_MEM},
+};
+
+/* ---- RV64 machine model (RVA23 / SiFive P670 / XuanTie C910 class) ---- */
+static const AirSchedOpCost sched_costs_rv64[AIR_OP_COUNT] = {
+  [AIR_ARG] = {1, 2, 1, UNIT_ALU}, [AIR_IMM] = {1, 2, 1, UNIT_ALU},
+  [AIR_COPY] = {1, 2, 1, UNIT_ALU}, [AIR_FRAME_ADDR] = {1, 2, 1, UNIT_ALU},
+  [AIR_DATA_ADDR] = {2, 2, 2, UNIT_ALU}, [AIR_SHORT_ADDR] = {2, 2, 2, UNIT_ALU},
+  [AIR_LADDR] = {2, 2, 2, UNIT_ALU},
+  [AIR_ADD] = {1, 2, 1, UNIT_ALU}, [AIR_SUB] = {1, 2, 1, UNIT_ALU},
+  [AIR_AND] = {1, 2, 1, UNIT_ALU}, [AIR_OR] = {1, 2, 1, UNIT_ALU},
+  [AIR_XOR] = {1, 2, 1, UNIT_ALU}, [AIR_NEG] = {1, 2, 1, UNIT_ALU},
+  [AIR_BNOT] = {1, 2, 1, UNIT_ALU}, [AIR_SEXT] = {1, 2, 1, UNIT_ALU},
+  [AIR_ZEXT] = {1, 2, 1, UNIT_ALU}, [AIR_SHL] = {1, 2, 1, UNIT_ALU},
+  [AIR_SHR] = {1, 2, 1, UNIT_ALU}, [AIR_SAR] = {1, 2, 1, UNIT_ALU},
+  [AIR_ZERO] = {1, 2, 1, UNIT_ALU}, [AIR_ICMP] = {1, 2, 1, UNIT_ALU},
+  [AIR_SELECT] = {2, 4, 2, UNIT_ALU},
+  [AIR_MUL] = {3, 4, 1, UNIT_ALU}, [AIR_UMULHI] = {4, 4, 1, UNIT_ALU},
+  [AIR_SDIV] = {18, 36, 1, UNIT_ALU}, [AIR_UDIV] = {18, 36, 1, UNIT_ALU},
+  [AIR_SMOD] = {18, 36, 1, UNIT_ALU}, [AIR_UMOD] = {18, 36, 1, UNIT_ALU},
+  [AIR_LOAD] = {4, 4, 1, UNIT_MEM}, [AIR_STORE] = {1, 4, 1, UNIT_MEM},
+  [AIR_VGET] = {4, 4, 1, UNIT_MEM}, [AIR_VSET] = {1, 4, 1, UNIT_MEM},
+  [AIR_SEG_LOAD] = {4, 4, 1, UNIT_MEM}, [AIR_PREFETCH] = {1, 4, 1, UNIT_MEM},
+  [AIR_ATOMIC_RMW] = {10, 24, 2, UNIT_MEM}, [AIR_ATOMIC_CAS] = {12, 28, 3, UNIT_MEM},
+  [AIR_BITOP] = {6, 8, 2, UNIT_MEM}, [AIR_BOUNDS_CHECK] = {2, 4, 2, UNIT_ALU},
+  [AIR_CALL] = {8, 8, 1, UNIT_ALU},
+  [AIR_FADD] = {4, 4, 1, UNIT_FP}, [AIR_FSUB] = {4, 4, 1, UNIT_FP},
+  [AIR_FMUL] = {5, 4, 1, UNIT_FP}, [AIR_FMA] = {5, 4, 1, UNIT_FP},
+  [AIR_FDIV] = {14, 28, 1, UNIT_FP}, [AIR_FSQRT] = {20, 40, 1, UNIT_FP},
+  [AIR_FNEG] = {2, 4, 1, UNIT_FP}, [AIR_FABS] = {2, 4, 1, UNIT_FP},
+  [AIR_FCMP] = {3, 4, 1, UNIT_FP}, [AIR_I2F] = {4, 4, 1, UNIT_FP},
+  [AIR_U2F] = {4, 4, 1, UNIT_FP}, [AIR_F2I] = {4, 4, 1, UNIT_FP},
+  [AIR_F2U] = {4, 4, 1, UNIT_FP}, [AIR_FCONVERT] = {4, 4, 1, UNIT_FP},
+  [AIR_BITCAST_I2F] = {2, 4, 1, UNIT_FP}, [AIR_BITCAST_F2I] = {2, 4, 1, UNIT_FP},
+  [AIR_V128_LOAD] = {5, 4, 1, UNIT_MEM}, [AIR_V128_STORE] = {2, 4, 1, UNIT_MEM},
+  [AIR_V128_BIN_RR] = {4, 4, 1, UNIT_FP}, [AIR_V128_LANE_RR] = {4, 4, 1, UNIT_FP},
+  [AIR_V128_SPLAT_RR] = {3, 4, 1, UNIT_FP}, [AIR_V128_BIN_MEM] = {6, 4, 2, UNIT_MEM},
+  [AIR_V128_LANE_MEM] = {6, 4, 2, UNIT_MEM}, [AIR_V128_FMA_ACCUM_MEM] = {8, 4, 3, UNIT_MEM},
+  [AIR_MEMCPY_SMALL] = {6, 12, 4, UNIT_MEM}, [AIR_MEMSET_SMALL] = {4, 12, 3, UNIT_MEM},
+  [AIR_MEMCMP_SMALL] = {6, 12, 4, UNIT_MEM}, [AIR_MEMCHR] = {8, 12, 4, UNIT_MEM},
+  [AIR_STRLEN] = {8, 12, 4, UNIT_MEM},
+};
+
+/* ---- IBM Z / s390x machine model (z15 / z16 Telum / z17 Telum II) ---- */
+static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT] = {
+  [AIR_ARG] = {1, 1, 1, UNIT_ALU}, [AIR_IMM] = {1, 1, 1, UNIT_ALU},
+  [AIR_COPY] = {1, 1, 1, UNIT_ALU}, [AIR_FRAME_ADDR] = {1, 1, 1, UNIT_ALU},
+  [AIR_DATA_ADDR] = {1, 1, 1, UNIT_ALU}, [AIR_SHORT_ADDR] = {1, 1, 1, UNIT_ALU},
+  [AIR_LADDR] = {1, 1, 1, UNIT_ALU},
+  [AIR_ADD] = {1, 1, 1, UNIT_ALU}, [AIR_SUB] = {1, 1, 1, UNIT_ALU},
+  [AIR_AND] = {1, 1, 1, UNIT_ALU}, [AIR_OR] = {1, 1, 1, UNIT_ALU},
+  [AIR_XOR] = {1, 1, 1, UNIT_ALU}, [AIR_NEG] = {1, 1, 1, UNIT_ALU},
+  [AIR_BNOT] = {2, 2, 2, UNIT_ALU}, [AIR_SEXT] = {1, 1, 1, UNIT_ALU},
+  [AIR_ZEXT] = {1, 1, 1, UNIT_ALU}, [AIR_SHL] = {1, 1, 1, UNIT_ALU},
+  [AIR_SHR] = {1, 1, 1, UNIT_ALU}, [AIR_SAR] = {1, 1, 1, UNIT_ALU},
+  [AIR_ZERO] = {2, 2, 2, UNIT_ALU}, [AIR_ICMP] = {2, 2, 2, UNIT_ALU},
+  [AIR_SELECT] = {1, 2, 1, UNIT_ALU}, /* z196+ LOCGR / z13+ LOCGHI */
+  [AIR_MUL] = {5, 4, 1, UNIT_ALU},    /* MSGR / MSGRK */
+  [AIR_UMULHI] = {7, 8, 2, UNIT_ALU}, /* MLGR (even-odd pair) */
+  [AIR_SDIV] = {28, 48, 2, UNIT_ALU}, [AIR_UDIV] = {28, 48, 2, UNIT_ALU},
+  [AIR_SMOD] = {28, 48, 2, UNIT_ALU}, [AIR_UMOD] = {28, 48, 2, UNIT_ALU},
+  [AIR_LOAD] = {4, 2, 1, UNIT_MEM},   /* LG / L / LMG */
+  [AIR_STORE] = {1, 2, 1, UNIT_MEM},  /* STG / ST / STMG */
+  [AIR_VGET] = {4, 2, 1, UNIT_MEM}, [AIR_VSET] = {1, 2, 1, UNIT_MEM},
+  [AIR_SEG_LOAD] = {2, 2, 2, UNIT_ALU}, /* EAR a2:a3 / a4:a5 zero-memory Fs/Gs */
+  [AIR_PREFETCH] = {1, 2, 1, UNIT_MEM}, /* PFD 0xE336 */
+  [AIR_ATOMIC_RMW] = {10, 24, 2, UNIT_MEM}, /* LAAG / LAN / LAO / LAX */
+  [AIR_ATOMIC_CAS] = {12, 28, 2, UNIT_MEM}, /* CSG */
+  [AIR_BITOP] = {6, 8, 2, UNIT_MEM}, [AIR_BOUNDS_CHECK] = {1, 2, 1, UNIT_ALU},
+  [AIR_CALL] = {8, 4, 2, UNIT_ALU},   /* BRASL / BASR (+ BPP) */
+  [AIR_FADD] = {6, 2, 1, UNIT_FP}, [AIR_FSUB] = {6, 2, 1, UNIT_FP},
+  [AIR_FMUL] = {6, 2, 1, UNIT_FP}, [AIR_FMA] = {6, 2, 1, UNIT_FP}, /* MADBR */
+  [AIR_FDIV] = {24, 36, 1, UNIT_FP}, [AIR_FSQRT] = {30, 44, 1, UNIT_FP},
+  [AIR_FNEG] = {2, 2, 1, UNIT_FP}, [AIR_FABS] = {2, 2, 1, UNIT_FP},
+  [AIR_FCMP] = {4, 2, 2, UNIT_FP}, [AIR_I2F] = {6, 4, 1, UNIT_FP},
+  [AIR_U2F] = {6, 4, 1, UNIT_FP}, [AIR_F2I] = {6, 4, 1, UNIT_FP},
+  [AIR_F2U] = {6, 4, 1, UNIT_FP}, [AIR_FCONVERT] = {6, 2, 1, UNIT_FP},
+  [AIR_BITCAST_I2F] = {4, 2, 1, UNIT_FP}, [AIR_BITCAST_F2I] = {4, 2, 1, UNIT_FP},
+  [AIR_V128_LOAD] = {4, 2, 1, UNIT_MEM}, [AIR_V128_STORE] = {2, 2, 1, UNIT_MEM},
+  [AIR_V128_BIN_RR] = {2, 2, 1, UNIT_FP}, [AIR_V128_LANE_RR] = {4, 2, 1, UNIT_FP},
+  [AIR_V128_SPLAT_RR] = {2, 2, 1, UNIT_FP}, [AIR_V128_BIN_MEM] = {6, 4, 2, UNIT_MEM},
+  [AIR_V128_LANE_MEM] = {6, 4, 2, UNIT_MEM}, [AIR_V128_FMA_ACCUM_MEM] = {8, 4, 3, UNIT_MEM},
+  [AIR_MEMCPY_SMALL] = {4, 4, 2, UNIT_MEM},  /* VLM+VSTM on VX / MVC */
+  [AIR_MEMSET_SMALL] = {4, 4, 1, UNIT_MEM},  /* XC / MVI+MVC */
+  [AIR_MEMCMP_SMALL] = {4, 4, 1, UNIT_MEM},  /* CLC */
+  [AIR_MEMCHR] = {6, 8, 4, UNIT_MEM},        /* VLBB+LCBB+VFEEB / SRST */
+  [AIR_STRLEN] = {6, 8, 4, UNIT_MEM},        /* VLBB+LCBB+VFENEZB / SRST */
+};
+
+/* ---- MCST Elbrus E2K machine model (E8C2 e2k-v5 / 2S3 e2k-v6 VLIW) ---- */
+static const AirSchedOpCost sched_costs_e2k[AIR_OP_COUNT] = {
+  [AIR_ARG] = {1, 1, 1, UNIT_ALU}, [AIR_IMM] = {1, 1, 1, UNIT_ALU},
+  [AIR_COPY] = {1, 1, 1, UNIT_ALU}, [AIR_FRAME_ADDR] = {1, 1, 1, UNIT_ALU},
+  [AIR_DATA_ADDR] = {1, 1, 1, UNIT_ALU}, [AIR_SHORT_ADDR] = {1, 1, 1, UNIT_ALU},
+  [AIR_LADDR] = {1, 1, 1, UNIT_ALU},
+  [AIR_ADD] = {1, 1, 1, UNIT_ALU}, [AIR_SUB] = {1, 1, 1, UNIT_ALU},
+  [AIR_AND] = {1, 1, 1, UNIT_ALU}, [AIR_OR] = {1, 1, 1, UNIT_ALU},
+  [AIR_XOR] = {1, 1, 1, UNIT_ALU}, [AIR_NEG] = {1, 1, 1, UNIT_ALU},
+  [AIR_BNOT] = {1, 1, 1, UNIT_ALU}, [AIR_SEXT] = {1, 1, 1, UNIT_ALU},
+  [AIR_ZEXT] = {1, 1, 1, UNIT_ALU}, [AIR_SHL] = {1, 1, 1, UNIT_ALU},
+  [AIR_SHR] = {1, 1, 1, UNIT_ALU}, [AIR_SAR] = {1, 1, 1, UNIT_ALU},
+  [AIR_ZERO] = {1, 1, 1, UNIT_ALU}, [AIR_ICMP] = {1, 1, 1, UNIT_ALU},
+  [AIR_SELECT] = {1, 1, 1, UNIT_ALU}, /* merged / cmoved */
+  [AIR_MUL] = {3, 2, 1, UNIT_ALU}, [AIR_UMULHI] = {4, 2, 1, UNIT_ALU},
+  [AIR_SDIV] = {18, 24, 2, UNIT_ALU}, [AIR_UDIV] = {18, 24, 2, UNIT_ALU},
+  [AIR_SMOD] = {20, 28, 3, UNIT_ALU}, [AIR_UMOD] = {20, 28, 3, UNIT_ALU},
+  [AIR_LOAD] = {3, 2, 1, UNIT_MEM}, [AIR_STORE] = {1, 2, 1, UNIT_MEM},
+  [AIR_VGET] = {3, 2, 1, UNIT_MEM}, [AIR_VSET] = {1, 2, 1, UNIT_MEM},
+  [AIR_SEG_LOAD] = {3, 2, 1, UNIT_MEM}, [AIR_PREFETCH] = {1, 2, 1, UNIT_MEM},
+  [AIR_ATOMIC_RMW] = {8, 16, 2, UNIT_MEM}, [AIR_ATOMIC_CAS] = {10, 20, 2, UNIT_MEM},
+  [AIR_BITOP] = {5, 6, 2, UNIT_MEM}, [AIR_BOUNDS_CHECK] = {1, 1, 1, UNIT_ALU},
+  [AIR_CALL] = {6, 4, 1, UNIT_ALU},
+  [AIR_FADD] = {4, 2, 1, UNIT_FP}, [AIR_FSUB] = {4, 2, 1, UNIT_FP},
+  [AIR_FMUL] = {4, 2, 1, UNIT_FP}, [AIR_FMA] = {4, 2, 1, UNIT_FP},
+  [AIR_FDIV] = {16, 24, 1, UNIT_FP}, [AIR_FSQRT] = {18, 28, 1, UNIT_FP},
+  [AIR_FNEG] = {1, 1, 1, UNIT_FP}, [AIR_FABS] = {1, 1, 1, UNIT_FP},
+  [AIR_FCMP] = {3, 2, 1, UNIT_FP}, [AIR_I2F] = {4, 2, 1, UNIT_FP},
+  [AIR_U2F] = {4, 2, 1, UNIT_FP}, [AIR_F2I] = {4, 2, 1, UNIT_FP},
+  [AIR_F2U] = {4, 2, 1, UNIT_FP}, [AIR_FCONVERT] = {4, 2, 1, UNIT_FP},
+  [AIR_BITCAST_I2F] = {1, 1, 1, UNIT_FP}, [AIR_BITCAST_F2I] = {1, 1, 1, UNIT_FP},
+  [AIR_MEMCPY_SMALL] = {5, 8, 3, UNIT_MEM}, [AIR_MEMSET_SMALL] = {4, 8, 2, UNIT_MEM},
+  [AIR_MEMCMP_SMALL] = {6, 8, 3, UNIT_MEM},
 };
 
 /* Class-based fallback for opcodes the target's cost table does not cover. */

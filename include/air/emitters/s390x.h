@@ -395,6 +395,52 @@ static inline void s390x_stckf(AirS390xCode *s, unsigned b2, unsigned d2) {
   s390x_emit32(s, w);
 }
 
+/* Next Instruction Access Intent (NIAI, IE 0xB2FA): cache intent hint for
+ * operand 1 (i1) and operand 2 (i2) of the immediately following instruction. */
+static inline void s390x_niai(AirS390xCode *s, unsigned i1, unsigned i2) {
+  uint32_t w = (0xb2fau << 16) | ((i1 & 15u) << 4) | (i2 & 15u);
+  s390x_emit32(s, w);
+}
+
+/* Prefetch Data (PFD, RXY-b 0xE336) & Prefetch Data Relative Long (PFDRL, RIL-c 0xC6..2):
+ * m1=1 prefetch for read (fetch), m1=2 prefetch for write (store). */
+static inline void s390x_pfd(AirS390xCode *s, unsigned m1, unsigned idx,
+                             unsigned base, int32_t disp) {
+  s390x_rxy(s, 0xe3u, 0x36u, m1 & 15u, idx, base, disp);
+}
+static inline void s390x_pfdrl(AirS390xCode *s, unsigned m1, int32_t ri2) {
+  s390x_ril(s, 0xc6u, m1 & 15u, 0x2u, (uint32_t)ri2);
+}
+
+/* Multi-register & quadword load/store (LMG/STMG, LPQ/STPQ, VLM/VSTM):
+ * LMG/STMG transfer 2..16 consecutive 64-bit GPRs; LPQ/STPQ perform 128-bit
+ * atomic quadword pair load/store on even-odd (r1, r1+1); VLM/VSTM transfer
+ * 1..16 consecutive 128-bit vector registers (up to 256B in one instruction). */
+static inline void s390x_lmg(AirS390xCode *s, unsigned r1, unsigned r3,
+                             unsigned base, int32_t disp) {
+  s390x_rsy(s, 0xebu, 0x04u, r1, r3, base, disp);
+}
+static inline void s390x_stmg(AirS390xCode *s, unsigned r1, unsigned r3,
+                              unsigned base, int32_t disp) {
+  s390x_rsy(s, 0xebu, 0x24u, r1, r3, base, disp);
+}
+static inline void s390x_lpq(AirS390xCode *s, unsigned r1, unsigned idx,
+                             unsigned base, int32_t disp) {
+  s390x_rxy(s, 0xe3u, 0x8fu, r1 & 14u, idx, base, disp);
+}
+static inline void s390x_stpq(AirS390xCode *s, unsigned r1, unsigned idx,
+                              unsigned base, int32_t disp) {
+  s390x_rxy(s, 0xe3u, 0x8eu, r1 & 14u, idx, base, disp);
+}
+static inline void s390x_vlm(AirS390xCode *s, unsigned v1, unsigned v3,
+                             unsigned base, unsigned disp12) {
+  s390x_vrs_a(s, 0x36u, v1, v3, base, disp12, 0u);
+}
+static inline void s390x_vstm(AirS390xCode *s, unsigned v1, unsigned v3,
+                              unsigned base, unsigned disp12) {
+  s390x_vrs_a(s, 0x3eu, v1, v3, base, disp12, 0u);
+}
+
 /* Load Pair Disjoint 64-bit (LPDG, SSF 0xC8..5): hardware interlocked snapshot
  * of two disjoint 8-byte memory locations into even-odd pair (r3, r3+1). */
 static inline void s390x_lpdg(AirS390xCode *s, unsigned r3, unsigned b1,

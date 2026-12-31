@@ -6240,15 +6240,15 @@ static int air_vp_emit_vec_blocks(AirFunction *w, const AirFunction *f,
   unsigned start = w->nv;
   unsigned fail;
   air_vp_emit_guard(w, f, p, &fail);
-  w->block[w->nb++] = (AirBlock){start, w->nv, fail, scalar_header, AIR_JNZ, 0};
+  w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=fail, .target=scalar_header, .exit=AIR_JNZ, .line=0};
 
   if (p->needs_scratch) {
     start = w->nv;
     unsigned mismatch = UINT_MAX;
     if (!air_vp_emit_init(w, f, p, &mismatch, resident)) return 0;
     w->block[w->nb++] = mismatch == UINT_MAX
-        ? (AirBlock){start, w->nv, 0, vec, AIR_JMP, 0}
-        : (AirBlock){start, w->nv, mismatch, scalar_header, AIR_JNZ, 0};
+        ? (AirBlock){.start=start, .end=w->nv, .result=0, .target=vec, .exit=AIR_JMP, .line=0}
+        : (AirBlock){.start=start, .end=w->nv, .result=mismatch, .target=scalar_header, .exit=AIR_JNZ, .line=0};
   }
 
   start = w->nv;
@@ -6259,23 +6259,23 @@ static int air_vp_emit_vec_blocks(AirFunction *w, const AirFunction *f,
         .a = n_next,
         .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->step}),
         .aux = AIR_CC_UGE});
-    w->block[w->nb++] = (AirBlock){start, w->nv, cond, vec, AIR_JNZ, 0};
+    w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=cond, .target=vec, .exit=AIR_JNZ, .line=0};
     /* If remaining count > 0, finish in scalar_header; else skip to loop_exit! */
     start = w->nv;
     unsigned rem = air_vp_vget_u64(w, p->index);
     unsigned has_rem = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
         .a = rem, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}),
         .aux = AIR_CC_NE});
-    w->block[w->nb++] = (AirBlock){start, w->nv, has_rem, scalar_header, AIR_JNZ, 0};
+    w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=has_rem, .target=scalar_header, .exit=AIR_JNZ, .line=0};
     start = w->nv;
-    w->block[w->nb++] = (AirBlock){start, w->nv, 0, target_loop_exit, AIR_JMP, 0};
+    w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=0, .target=target_loop_exit, .exit=AIR_JMP, .line=0};
     return 1;
   }
   if (p->is_search) {
     unsigned has;
     unsigned next = air_vp_emit_search_chunk(w, f, p, &has);
     if (next == UINT_MAX) return 0;
-    w->block[w->nb++] = (AirBlock){start, w->nv, has, scalar_header, AIR_JNZ, 0};
+    w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=has, .target=scalar_header, .exit=AIR_JNZ, .line=0};
     start = w->nv;
     unsigned j = air_vp_vget_u64(w, p->index);
     unsigned n = p->limit_is_const
@@ -6290,11 +6290,11 @@ static int air_vp_emit_vec_blocks(AirFunction *w, const AirFunction *f,
     unsigned bulk = air_vec_emit(w, (AirValue){.op = AIR_AND, .type = AIR_U64, .a = n, .b = mask});
     unsigned cond = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
                                                .a = j, .b = bulk, .aux = AIR_CC_ULT});
-    w->block[w->nb++] = (AirBlock){start, w->nv, cond, vec, AIR_JNZ, 0};
+    w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=cond, .target=vec, .exit=AIR_JNZ, .line=0};
     if (p->append_mode) {
       /* Fallthrough after cont must reach scalar_header. */
       start = w->nv;
-      w->block[w->nb++] = (AirBlock){start, w->nv, 0, scalar_header, AIR_JMP, 0};
+      w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=0, .target=scalar_header, .exit=AIR_JMP, .line=0};
     }
   } else {
     unsigned next = air_vp_emit_chunk(w, f, p, resident);
@@ -6303,10 +6303,10 @@ static int air_vp_emit_vec_blocks(AirFunction *w, const AirFunction *f,
       unsigned more = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
           .a = next, .aux = AIR_CC_UGE,
           .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->step})});
-      w->block[w->nb++] = (AirBlock){start, w->nv, more, vec, AIR_JNZ, 0};
+      w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=more, .target=vec, .exit=AIR_JNZ, .line=0};
       start = w->nv;
       air_vp_emit_fold(w, p, resident);
-      w->block[w->nb++] = (AirBlock){start, w->nv, 0, scalar_header, AIR_JMP, 0};
+      w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=0, .target=scalar_header, .exit=AIR_JMP, .line=0};
     } else if (p->has_const_trip && p->const_trip == p->step) {
       /* Exact single vector execution: no backedge loop needed! */
       unsigned after = p->nreds ? (w->nb + 1) : scalar_header;
@@ -6315,14 +6315,14 @@ static int air_vp_emit_vec_blocks(AirFunction *w, const AirFunction *f,
         const AirBlock *hb = &f->block[p->head];
         after = (hb->target == p->body) ? (p->head + 1) : hb->target;
       }
-      w->block[w->nb++] = (AirBlock){start, w->nv, 0, after, AIR_JMP, 0};
+      w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=0, .target=after, .exit=AIR_JMP, .line=0};
       if (p->nreds) {
         start = w->nv;
         air_vp_emit_fold(w, p, resident);
-        w->block[w->nb++] = (AirBlock){start, w->nv, 0, scalar_header, AIR_JMP, 0};
+        w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=0, .target=scalar_header, .exit=AIR_JMP, .line=0};
       } else if (p->append_mode) {
         /* Preserve expected block count (unreachable empty block). */
-        w->block[w->nb++] = (AirBlock){w->nv, w->nv, 0, scalar_header, AIR_JMP, 0};
+        w->block[w->nb++] = (AirBlock){.start=w->nv, .end=w->nv, .result=0, .target=scalar_header, .exit=AIR_JMP, .line=0};
       }
     } else {
       unsigned n = p->limit_is_const
@@ -6350,15 +6350,15 @@ static int air_vp_emit_vec_blocks(AirFunction *w, const AirFunction *f,
       }
       unsigned cond = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
           .a = next, .b = bulk, .aux = bound_cc});
-      w->block[w->nb++] = (AirBlock){start, w->nv, cond, vec, AIR_JNZ, 0};
+      w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=cond, .target=vec, .exit=AIR_JNZ, .line=0};
       if (p->nreds) {
         start = w->nv;
         air_vp_emit_fold(w, p, resident);
-        w->block[w->nb++] = (AirBlock){start, w->nv, 0, scalar_header, AIR_JMP, 0};
+        w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=0, .target=scalar_header, .exit=AIR_JMP, .line=0};
       } else if (p->append_mode) {
         /* In append mode, the block after `vec` is not `scalar_header`; jump explicitly. */
         start = w->nv;
-        w->block[w->nb++] = (AirBlock){start, w->nv, 0, scalar_header, AIR_JMP, 0};
+        w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=0, .target=scalar_header, .exit=AIR_JMP, .line=0};
       }
     }
   }
@@ -6424,7 +6424,7 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
         unsigned st = w->nv;
         for (unsigned i = b->start; i < b->end; ++i)
           w->v[w->nv++] = (AirValue){.op = AIR_NOP, .type = AIR_I64};
-        w->block[w->nb++] = (AirBlock){st, w->nv, 0, guard, AIR_JMP, b->line};
+        w->block[w->nb++] = (AirBlock){.start=st, .end=w->nv, .result=0, .target=guard, .exit=AIR_JMP, .line=b->line};
         continue;
       }
       for (unsigned i = b->start; i < b->end; ++i)
@@ -6472,7 +6472,7 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
       if (air_exit_has_value(out.exit)) out.result = st + (out.result - hb->start);
       w->block[w->nb++] = out;
       /* Fallthrough forwarder from cloned scalar_header to original false target. */
-      w->block[w->nb++] = (AirBlock){w->nv, w->nv, 0, air_jnz_false(hb, p->head), AIR_JMP, 0};
+      w->block[w->nb++] = (AirBlock){.start=w->nv, .end=w->nv, .result=0, .target=air_jnz_false(hb, p->head), .exit=AIR_JMP, .line=0};
     }
   } else {
     /* Insert-before-header mode: guard sits at block[p->head]. */

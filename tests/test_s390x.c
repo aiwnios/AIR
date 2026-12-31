@@ -1266,7 +1266,7 @@ static void test_string_ops(void) {
   const uint8_t ear_op[] = {0xb2, 0x4f};
   assert(find_bytes(mc_seg.bytes, mc_seg.size, ear_op, sizeof ear_op));
 
-  /* z17 arch15 emitter sanity: VEVAL, VSTRS, MVPG, STCKF, LPDG, BPP */
+  /* z17 arch15 + prefetch + multi-reg/quadword/vector-multi emitter sanity */
   AirS390xCode z17 = {0};
   s390x_veval(&z17, 16, 17, 18, 19, 0x17);
   s390x_vstrs(&z17, 19, 16, 17, 18, 0, 2);
@@ -1274,20 +1274,102 @@ static void test_string_ops(void) {
   s390x_stckf(&z17, 2, 0);
   s390x_lpdg(&z17, 2, 4, 0, 5, 8);
   s390x_bpp(&z17, 5, 1, 0, 4);
-  assert(!z17.failed && z17.len == 32);
+  s390x_niai(&z17, 1, 2);
+  s390x_pfd(&z17, 1, 0, 2, 64);
+  s390x_pfdrl(&z17, 2, 8);
+  s390x_lpq(&z17, 2, 0, 4, 0);
+  s390x_stpq(&z17, 2, 0, 4, 16);
+  s390x_vlm(&z17, 16, 19, 2, 0);
+  s390x_vstm(&z17, 16, 19, 3, 0);
+  assert(!z17.failed && z17.len == 72);
   const uint8_t want_veval[6] = {0xe7, 0x01, 0x20, 0x17, 0x3f, 0x88};
   const uint8_t want_vstrs[6] = {0xe7, 0x30, 0x10, 0x20, 0x2f, 0x8b};
   const uint8_t want_mvpg[4]  = {0xb2, 0x54, 0x00, 0x23};
   const uint8_t want_stckf[4] = {0xb2, 0x7c, 0x20, 0x00};
   const uint8_t want_lpdg[6]  = {0xc8, 0x25, 0x40, 0x00, 0x50, 0x08};
   const uint8_t want_bpp[6]   = {0xc7, 0x50, 0x10, 0x00, 0x00, 0x04};
+  const uint8_t want_niai[4]  = {0xb2, 0xfa, 0x00, 0x12};
+  const uint8_t want_pfd[6]   = {0xe3, 0x10, 0x20, 0x40, 0x00, 0x36};
+  const uint8_t want_pfdrl[6] = {0xc6, 0x22, 0x00, 0x00, 0x00, 0x08};
+  const uint8_t want_lpq[6]   = {0xe3, 0x20, 0x40, 0x00, 0x00, 0x8f};
+  const uint8_t want_stpq[6]  = {0xe3, 0x20, 0x40, 0x10, 0x00, 0x8e};
+  const uint8_t want_vlm[6]   = {0xe7, 0x03, 0x20, 0x00, 0x0c, 0x36};
+  const uint8_t want_vstm[6]  = {0xe7, 0x03, 0x30, 0x00, 0x0c, 0x3e};
   assert(memcmp(z17.bytes, want_veval, 6) == 0);
   assert(memcmp(z17.bytes + 6, want_vstrs, 6) == 0);
   assert(memcmp(z17.bytes + 12, want_mvpg, 4) == 0);
   assert(memcmp(z17.bytes + 16, want_stckf, 4) == 0);
   assert(memcmp(z17.bytes + 20, want_lpdg, 6) == 0);
   assert(memcmp(z17.bytes + 26, want_bpp, 6) == 0);
+  assert(memcmp(z17.bytes + 32, want_niai, 4) == 0);
+  assert(memcmp(z17.bytes + 36, want_pfd, 6) == 0);
+  assert(memcmp(z17.bytes + 42, want_pfdrl, 6) == 0);
+  assert(memcmp(z17.bytes + 48, want_lpq, 6) == 0);
+  assert(memcmp(z17.bytes + 54, want_stpq, 6) == 0);
+  assert(memcmp(z17.bytes + 60, want_vlm, 6) == 0);
+  assert(memcmp(z17.bytes + 66, want_vstm, 6) == 0);
   free(z17.bytes);
+
+  /* AIR_PREFETCH lowers to PFD (0xE3..0x36) with address-mode folding. */
+  AirValue vpf[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 64},
+    {.op = AIR_ADD, .type = AIR_U64, .a = 0, .b = 1},
+    {.op = AIR_PREFETCH, .type = AIR_U64, .a = 2, .aux = 3},
+    {.op = AIR_PREFETCH, .type = AIR_U64, .a = 0, .aux = 4},
+  };
+  AirBlock bpf[] = {{.start = 0, .end = 5, .result = 0, .exit = AIR_RET}};
+  AirFunction f_pf = {AIR_LITERAL(vpf, bpf), .param_f64 = pf3, .argc = 1};
+  AirMachineCode mc_pf = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f_pf, &mc_pf, NULL, &err));
+  const uint8_t pfd_rd[] = {0xe3, 0x10};
+  const uint8_t pfd_wr[] = {0xe3, 0x20};
+  assert(find_bytes(mc_pf.bytes, mc_pf.size, pfd_rd, sizeof pfd_rd));
+  assert(find_bytes(mc_pf.bytes, mc_pf.size, pfd_wr, sizeof pfd_wr));
+  air_machine_code_dispose(&mc_pf);
+
+  /* VX AIR_MEMCPY_SMALL (64B) emits branchless overlap-safe VLM/VSTM. */
+  AirValue vcp[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 0, .b = 1, .imm = 64},
+  };
+  AirBlock bcp[] = {{.start = 0, .end = 3, .result = 0, .exit = AIR_RET}};
+  AirFunction f_cp = {AIR_LITERAL(vcp, bcp), .param_f64 = pf3, .argc = 2,
+                      .target_features = AIR_FEATURE_S390_VX};
+  AirMachineCode mc_cp = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f_cp, &mc_cp, NULL, &err));
+  const uint8_t vlm_tag[] = {0xe7, 0x03};
+  assert(find_bytes(mc_cp.bytes, mc_cp.size, vlm_tag, sizeof vlm_tag));
+  air_machine_code_dispose(&mc_cp);
+
+  /* Consecutive 64-bit loads into consecutive GPRs coalesce into LMG (0xEB..0x04). */
+  AirValue vml[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 8},
+    {.op = AIR_ADD, .type = AIR_U64, .a = 0, .b = 2},
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 3, .aux = 8},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 16},
+    {.op = AIR_ADD, .type = AIR_U64, .a = 0, .b = 5},
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 6, .aux = 8},
+    {.op = AIR_ADD, .type = AIR_U64, .a = 1, .b = 4},
+    {.op = AIR_ADD, .type = AIR_U64, .a = 8, .b = 7},
+  };
+  AirBlock bml[] = {{.start = 0, .end = 10, .result = 9, .exit = AIR_RET}};
+  AirFunction f_ml = {AIR_LITERAL(vml, bml), .param_f64 = pf3, .argc = 1};
+  AirMachineCode mc_ml = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f_ml, &mc_ml, NULL, &err));
+  int found_lmg = 0;
+  for (size_t k = 0; k + 6 <= mc_ml.size; k += 2) {
+    if (mc_ml.bytes[k] == 0xeb && mc_ml.bytes[k + 5] == 0x04) {
+      unsigned r1 = (mc_ml.bytes[k + 1] >> 4) & 15u;
+      unsigned r3 = mc_ml.bytes[k + 1] & 15u;
+      if (r1 >= 2u && r3 >= r1 + 1u && r3 <= 10u) found_lmg = 1;
+    }
+  }
+  assert(found_lmg);
+  air_machine_code_dispose(&mc_ml);
 
   air_machine_code_dispose(&mc_srst);
   air_machine_code_dispose(&mc_vx);

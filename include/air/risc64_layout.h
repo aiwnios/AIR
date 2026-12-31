@@ -460,7 +460,8 @@ static __attribute__((noinline)) void arm_plan_index(const AirFunction *f, AirAl
       return;
     }
   }
-  if (air_int_width(add->type) != 64 ||
+  if (air_int_width(add->type) != 64 || a->spill[mem->a] != -1 ||
+      a->spill[add->a] < -1 || a->spill[add->b] < -1 ||
       ((mem->op == AIR_STORE || mem->op == AIR_V128_STORE) && mem->a == mem->b) ||
       !arm_index_single_use(f, a, mem->a, id)) return;
   if (air_int_width(f->v[add->a].type) != 64 || air_int_width(f->v[add->b].type) != 64 ||
@@ -471,11 +472,13 @@ static __attribute__((noinline)) void arm_plan_index(const AirFunction *f, AirAl
     unsigned src = ix, consumer = mem->a;
     const AirValue *v = &f->v[src];
     int scale = base != ix && v->op == AIR_SHL && logw &&
+                a->spill[v->a] >= -1 &&
                 f->v[v->b].op == AIR_IMM && f->v[v->b].imm == logw &&
                 air_int_width(f->v[v->a].type) == 64 &&
                 arm_index_single_use(f, a, ix, consumer);
     if (scale) { consumer = ix; src = v->a; v = &f->v[src]; }
     int ext = base != ix && (v->op == AIR_SEXT || v->op == AIR_ZEXT) &&
+              a->spill[v->a] >= -1 &&
               v->aux == 4 && air_int_width(f->v[v->a].type) &&
               arm_index_single_use(f, a, src, consumer);
     if (!side && !ext && !scale) continue; /* try the commuted form */
@@ -513,14 +516,14 @@ static void risc_plan_disp_addrs(const AirFunction *f, AirAllocation *a, int rv)
       unsigned add_id = mem->a;
       if (add_id < b->start || add_id >= i) continue;
       const AirValue *add = &f->v[add_id];
-      if (add->op != AIR_ADD || air_int_width(add->type) != 64) continue;
+      if (add->op != AIR_ADD || air_int_width(add->type) != 64 || a->spill[add_id] != -1) continue;
       if (!arm_index_single_use(f, a, add_id, i)) continue;
       int rhs_imm = f->v[add->b].op == AIR_IMM && f->v[add->a].op != AIR_IMM;
       int lhs_imm = !rhs_imm && f->v[add->a].op == AIR_IMM && f->v[add->b].op != AIR_IMM;
       if (!rhs_imm && !lhs_imm) continue;
       unsigned base = rhs_imm ? add->a : add->b;
       unsigned imm_id = rhs_imm ? add->b : add->a;
-      if (air_int_width(f->v[base].type) != 64 || f->v[base].op == AIR_FRAME_ADDR)
+      if (a->spill[base] < -1 || air_int_width(f->v[base].type) != 64 || f->v[base].op == AIR_FRAME_ADDR)
         continue;
       int64_t off = (int64_t)f->v[imm_id].imm;
       int ok = is_vec ? (off >= 0 && (off & 15) == 0 && (off >> 4) < 4096)
@@ -551,14 +554,12 @@ static void risc_plan_arm_values(const AirFunction *f, AirAllocation *a) {
       if (v->op == AIR_V128_SPLAT_RR && air_val_vec_bytes(v) == 16u &&
           (unsigned)v->imm == 8u) {
         unsigned lid = v->a;
-        if (lid >= b->start && lid < i && a->last[lid] == i + 1) {
+        if (lid >= b->start && lid < i && a->last[lid] == i + 1 &&
+            a->spill[lid] == -1) {
           const AirValue *ld = &f->v[lid];
           if (ld->op == AIR_LOAD && ld->type == AIR_F64 &&
               (ld->aux & 15) == 8 && (ld->aux & 32) && !air_mem_is_volatile(ld) &&
-              f->v[ld->a].op != AIR_FRAME_ADDR &&
-              a->spill[ld->a] != AIR_RISC_DISP_ADDR &&
-              a->spill[ld->a] != AIR_ARM_INDEX_LHS &&
-              a->spill[ld->a] != AIR_ARM_INDEX_RHS) {
+              f->v[ld->a].op != AIR_FRAME_ADDR && a->spill[ld->a] >= -1) {
             int ok = 1;
             for (unsigned j = lid + 1; j < i; j++) {
               if (!a->last[j]) continue;
@@ -629,7 +630,8 @@ static void risc_plan_rv_zba(const AirFunction *f, AirAllocation *a) {
     for (unsigned i = b->end; i-- > b->start;) {
       if (!a->last[i]) continue;
       const AirValue *v = &f->v[i];
-      if (v->op == AIR_ADD && air_int_width(v->type) == 64 && v->a != v->b) {
+      if (v->op == AIR_ADD && air_int_width(v->type) == 64 && v->a != v->b &&
+          a->spill[i] == -1 && a->spill[v->a] >= -1 && a->spill[v->b] >= -1) {
         for (int side = 0; side < 2; side++) {
           unsigned sid = side ? v->b : v->a;
           if (sid < b->start || sid >= i || a->last[sid] != i + 1 || a->spill[sid] != -1)
@@ -698,7 +700,8 @@ static void risc_plan_rotate(const AirFunction *f, AirAllocation *a, int rv) {
       const AirValue *sa = &f->v[va], *sb = &f->v[vb];
       if (!((sa->op == AIR_SHR && sb->op == AIR_SHL) ||
             (sa->op == AIR_SHL && sb->op == AIR_SHR))) continue;
-      if (sa->a != sb->a || air_int_width(sa->type) != w || air_int_width(sb->type) != w)
+      if (sa->a != sb->a || a->spill[sa->a] < -1 ||
+          air_int_width(sa->type) != w || air_int_width(sb->type) != w)
         continue;
       if (f->v[sa->b].op != AIR_IMM || f->v[sb->b].op != AIR_IMM) continue;
       uint64_t c1 = f->v[sa->b].imm, c2 = f->v[sb->b].imm;
@@ -800,9 +803,11 @@ static void risc_fuse_cmp_jnz(const AirFunction *f, AirAllocation *a) {
     const AirBlock *b = &f->block[k];
     if (b->exit != AIR_JNZ) continue;
     unsigned cid = b->result;
-    if (cid < b->start || cid >= b->end || a->last[cid] != b->end + 1) continue;
+    if (cid < b->start || cid >= b->end || a->last[cid] != b->end + 1 ||
+        a->spill[cid] != -1) continue;
     const AirValue *cv = &f->v[cid];
-    if (cv->op != AIR_ICMP) continue;
+    if (cv->op != AIR_ICMP || a->spill[cv->a] < -1 || a->spill[cv->b] < -1)
+      continue;
     int ok = 1;
     for (unsigned j = cid + 1; j < b->end; j++) {
       if (!a->last[j]) continue;

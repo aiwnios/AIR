@@ -34,7 +34,6 @@ static inline int air_target_native_i32(AirTarget target) {
   case AIR_TARGET_WASM32:
   case AIR_TARGET_WASM64_AUX:
   case AIR_TARGET_S390X:
-  case AIR_TARGET_E2K:
     return 1;
   default:
     return 0;

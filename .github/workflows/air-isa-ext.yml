@@ -55,6 +55,9 @@ jobs:
             $SRCS -lm -lpthread -o /tmp/t_isa_rv64
           qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=false,zbb=false,v=false /tmp/t_isa_rv64
           qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=true,zbb=true,v=true,vlen=128 /tmp/t_isa_rv64
+          if qemu-riscv64 -cpu help 2>&1 | grep -q 'rva23u64'; then
+            qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rva23u64 /tmp/t_isa_rv64
+          fi
 
       - name: Cross s390x ISA probing & z196/z13/z14 VX/VXE/VPlan execution (qemu-s390x)
         run: |

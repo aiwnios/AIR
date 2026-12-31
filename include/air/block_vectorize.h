@@ -501,15 +501,15 @@ static inline int air_vectorize_frame_copy(const AirFunction *f, AirFunction *w)
 #endif
       unsigned bulk=air_vec_emit(w,(AirValue){.op=AIR_AND,.type=AIR_U64,.a=n,.b=mask,.line=b->line});
       unsigned c=air_vec_emit(w,(AirValue){.op=AIR_ICMP,.type=AIR_BOOL,.a=i,.b=bulk,.aux=AIR_CC_UGE,.line=b->line});
-      w->block[w->nb++]=(AirBlock){start,w->nv,c,p.head+2,AIR_JNZ,b->line};
+      w->block[w->nb++]=(AirBlock){.start=start, .end=w->nv, .result=c, .target=p.head+2, .exit=AIR_JNZ, .line=b->line};
       start=w->nv;
       air_vec_emit_chunk(w,&p,&f->block[p.body]);
-      w->block[w->nb++]=(AirBlock){start,w->nv,0,p.head,AIR_JMP,b->line};
+      w->block[w->nb++]=(AirBlock){.start=start, .end=w->nv, .result=0, .target=p.head, .exit=AIR_JMP, .line=b->line};
     }
     unsigned start=w->nv;
     if (!p.needs_tail && k==p.body) {
       air_vec_emit_chunk(w,&p,b);
-      w->block[w->nb++]=(AirBlock){start,w->nv,0,p.head,AIR_JMP,b->line};
+      w->block[w->nb++]=(AirBlock){.start=start, .end=w->nv, .result=0, .target=p.head, .exit=AIR_JMP, .line=b->line};
       continue; /* With exact divisibility, no guard or scalar code is needed. */
     }
     for (unsigned i=b->start;i<b->end;i++) {
