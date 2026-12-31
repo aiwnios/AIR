@@ -203,3 +203,17 @@ AIR_OPCODE(AIR_SVEC_EXTRACT, svec_extract)   /* (a=vec, b=lane_idx) -> scalar */
 /* Non-faulting native memory hint. Operand a is an address; aux encodes
  * (write << 2) | locality. No result or architectural memory clobber. */
 AIR_OPCODE(AIR_PREFETCH, prefetch)
+
+/* First-class cross-architecture hardware intrinsics:
+ * - AIR_POPCNT(a): 64-bit population count (x64 POPCNT, AArch64 CNT+ADDV,
+ *   RV64 Zbb CPOP, s390x POPCNT 0xB9E1, WASM i64.popcnt, E2K bitcntd).
+ * - AIR_GF2P8AFFINE(a, b, imm=imm8): 8x8 GF(2) affine bit-matrix transform on
+ *   8 packed bytes (x64 GFNI GF2P8AFFINEQB 66 0F 3A CE, portable fallback).
+ * - AIR_BYTE_XLAT(a=dst, b=len, c=lut256): in-place 256-byte LUT byte
+ *   translation (s390x hardware TR 0xDC 256B/insn, inline loop elsewhere).
+ * - AIR_BYTE_SCAN_LUT(a=src, b=lut256): scan until first byte with
+ *   lut256[b] != 0, returning its address (s390x page-safe EXRL+TRT 0xDD). */
+AIR_OPCODE(AIR_POPCNT, popcnt)
+AIR_OPCODE(AIR_GF2P8AFFINE, gf2p8affine)
+AIR_OPCODE(AIR_BYTE_XLAT, byte_xlat)
+AIR_OPCODE(AIR_BYTE_SCAN_LUT, byte_scan_lut)

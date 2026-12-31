@@ -193,6 +193,7 @@ static int s390x_clobbers(AirOp op) {
          op == AIR_ATOMIC_RMW || op == AIR_ATOMIC_CAS || op == AIR_BITOP ||
          op == AIR_MEMSET_SMALL || op == AIR_MEMCMP_SMALL ||
          op == AIR_STRLEN || op == AIR_MEMCHR ||
+         op == AIR_BYTE_XLAT || op == AIR_BYTE_SCAN_LUT || op == AIR_GF2P8AFFINE ||
          op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM ||
          op == AIR_V128_FMA_ACCUM_MEM || op == AIR_U2F || op == AIR_F2U;
 }
@@ -2146,6 +2147,153 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
       s390x_ri(s, 0xa7u, 1u, 0x4u, (int16_t)-2);  /* brc 1 (jo), .-4 */
       s390x_rre(s, 0xb909u, x, src);              /* sgr x, src */
     }
+    break;
+  }
+  case AIR_POPCNT: {
+    uint32_t tf = l->f->target_features;
+    if (tf & AIR_FEATURE_S390_VXE2) {
+      /* z15+ MI3: single-instruction 64-bit population count (POPCNT M3=8). */
+      s390x_popcnt(s, x, x, 8u);
+    } else if (tf & AIR_FEATURE_S390_Z196) {
+      /* z196+: per-byte POPCNT (M3=0) + 3-step horizontal byte reduction. */
+      s390x_popcnt(s, x, x, 0u);
+      s390x_rsy(s, 0xebu, 0x0cu, l->tmp, x, 0, 32); /* srlg tmp, x, 32 */
+      s390x_rre(s, 0xb908u, x, l->tmp);             /* agr x, tmp */
+      s390x_rsy(s, 0xebu, 0x0cu, l->tmp, x, 0, 16); /* srlg tmp, x, 16 */
+      s390x_rre(s, 0xb908u, x, l->tmp);             /* agr x, tmp */
+      s390x_rsy(s, 0xebu, 0x0cu, l->tmp, x, 0, 8);  /* srlg tmp, x, 8 */
+      s390x_rre(s, 0xb908u, x, l->tmp);             /* agr x, tmp */
+      s390x_ri(s, 0xa5u, x, 0x7u, 0xff);            /* nill x, 0xff */
+    } else {
+      /* z10 baseline: branchless 64-bit SWAR popcount. */
+      s390x_rsy(s, 0xebu, 0x0cu, l->tmp, x, 0, 1);
+      s390x_imm(s, l->r0, UINT64_C(0x5555555555555555));
+      s390x_rre(s, 0xb980u, l->tmp, l->r0);
+      s390x_rre(s, 0xb909u, x, l->tmp);
+      s390x_rsy(s, 0xebu, 0x0cu, l->tmp, x, 0, 2);
+      s390x_imm(s, l->r0, UINT64_C(0x3333333333333333));
+      s390x_rre(s, 0xb980u, x, l->r0);
+      s390x_rre(s, 0xb980u, l->tmp, l->r0);
+      s390x_rre(s, 0xb908u, x, l->tmp);
+      s390x_rsy(s, 0xebu, 0x0cu, l->tmp, x, 0, 4);
+      s390x_rre(s, 0xb908u, x, l->tmp);
+      s390x_imm(s, l->r0, UINT64_C(0x0f0f0f0f0f0f0f0f));
+      s390x_rre(s, 0xb980u, x, l->r0);
+      s390x_imm(s, l->r0, UINT64_C(0x0101010101010101));
+      s390x_rre(s, 0xb90cu, x, l->r0);             /* msgr x, r0 */
+      s390x_rsy(s, 0xebu, 0x0cu, x, x, 0, 56);
+    }
+    break;
+  }
+  case AIR_BYTE_XLAT: {
+    /* Hardware IBM Z TRANSLATE (TR, 0xDC): 256 bytes/insn in-place 256B LUT. */
+    unsigned cur = 2u, len = 3u, lut = 4u, orig = 5u;
+    s390x_read(l, v->c, lut);
+    s390x_mov(s, orig, x);
+    s390x_mov(s, cur, x);
+    s390x_mov(s, len, y);
+    unsigned loop256 = s->len;
+    s390x_cmp_imm(s, len, 256u, AIR_CC_ULT);
+    unsigned br_tail = s->len;
+    s390x_brc(s, 4u, 0);                          /* jl .Ltail */
+    s390x_tr(s, 256u, cur, 0u, lut, 0u);          /* tr 0(256,cur), 0(lut) */
+    s390x_ri(s, 0xa7u, cur, 0xbu, 256);           /* aghi cur, 256 */
+    s390x_ri(s, 0xa7u, len, 0xbu, -256);          /* aghi len, -256 */
+    s390x_brc(s, 15u, (int16_t)(((int)loop256 - (int)s->len) / 2));
+    unsigned tail_at = s->len;
+    int16_t t_off = (int16_t)(((int)tail_at - (int)br_tail) / 2);
+    s->bytes[br_tail + 2] = (uint8_t)((t_off >> 8) & 0xffu);
+    s->bytes[br_tail + 3] = (uint8_t)(t_off & 0xffu);
+    s390x_rre(s, 0xb902u, len, len);              /* ltgr len, len */
+    unsigned br_done = s->len;
+    s390x_brc(s, 8u, 0);                          /* je .Ldone */
+    s390x_ri(s, 0xa7u, len, 0xbu, -1);            /* aghi len, -1 */
+    s390x_exrl(s, len, 5);                        /* exrl len, .+10 (tr below) */
+    s390x_brc(s, 15u, 5);                         /* j .+10 (skip tr template) */
+    s390x_tr(s, 1u, cur, 0u, lut, 0u);            /* tr 0(1,cur), 0(lut) */
+    unsigned done_at = s->len;
+    int16_t d_off = (int16_t)(((int)done_at - (int)br_done) / 2);
+    s->bytes[br_done + 2] = (uint8_t)((d_off >> 8) & 0xffu);
+    s->bytes[br_done + 3] = (uint8_t)(d_off & 0xffu);
+    s390x_mov(s, x, orig);
+    break;
+  }
+  case AIR_BYTE_SCAN_LUT: {
+    /* Hardware IBM Z page-safe EXRL+TRT (0xDD): 256 bytes/insn 256B LUT scan. */
+    unsigned cur = 3u, lut = 4u, chunk = 5u;
+    s390x_mov(s, cur, x);
+    s390x_mov(s, lut, y);
+    unsigned loop = s->len;
+    s390x_mov(s, chunk, cur);
+    s390x_ri(s, 0xa5u, chunk, 0x7u, 0x0fff);      /* nill chunk, 4095 */
+    s390x_imm(s, l->r0, 4096);
+    s390x_rre(s, 0xb909u, l->r0, chunk);          /* sgr r0, chunk (rem_page) */
+    s390x_mov(s, chunk, l->r0);
+    s390x_cmp_imm(s, chunk, 256u, AIR_CC_ULE);
+    unsigned br_ok = s->len;
+    s390x_brc(s, 12u, 0);                         /* jle .Lok */
+    s390x_imm(s, chunk, 256);
+    unsigned ok_at = s->len;
+    int16_t ok_off = (int16_t)(((int)ok_at - (int)br_ok) / 2);
+    s->bytes[br_ok + 2] = (uint8_t)((ok_off >> 8) & 0xffu);
+    s->bytes[br_ok + 3] = (uint8_t)(ok_off & 0xffu);
+    s390x_ri(s, 0xa7u, chunk, 0xbu, -1);          /* chunk = chunk - 1 (r5 != 0!) */
+    s390x_imm(s, 1u, 0);                          /* r1 = 0 */
+    s390x_imm(s, 2u, 0);                          /* r2 = 0 */
+    unsigned ex_at = s->len;
+    s390x_exrl(s, chunk, 0);                      /* exrl r5, .Ltrt */
+    unsigned br_hit = s->len;
+    s390x_brc(s, 6u, 0);                          /* jnz .Ldone (CC=1 or CC=2) */
+    s390x_ri(s, 0xa7u, chunk, 0xbu, 1);           /* restore chunk */
+    s390x_rre(s, 0xb908u, cur, chunk);            /* agr cur, chunk */
+    s390x_brc(s, 15u, (int16_t)(((int)loop - (int)s->len) / 2));
+    unsigned trt_at = s->len;
+    s390x_trt(s, 1u, cur, 0u, lut, 0u);           /* trt 0(1,cur), 0(lut) */
+    unsigned done_at = s->len;
+    int32_t ex_ri = (int32_t)(((int)trt_at - (int)ex_at) / 2);
+    s->bytes[ex_at + 2] = (uint8_t)((ex_ri >> 24) & 0xffu);
+    s->bytes[ex_at + 3] = (uint8_t)((ex_ri >> 16) & 0xffu);
+    s->bytes[ex_at + 4] = (uint8_t)((ex_ri >> 8) & 0xffu);
+    s->bytes[ex_at + 5] = (uint8_t)(ex_ri & 0xffu);
+    int16_t hit_off = (int16_t)(((int)done_at - (int)br_hit) / 2);
+    s->bytes[br_hit + 2] = (uint8_t)((hit_off >> 8) & 0xffu);
+    s->bytes[br_hit + 3] = (uint8_t)(hit_off & 0xffu);
+    s390x_mov(s, x, 1u);                          /* x = r1 (match ptr) */
+    break;
+  }
+  case AIR_GF2P8AFFINE: {
+    /* Inline GF(2) 8x8 affine bit-matrix transform on 8 packed bytes. */
+    unsigned rx = 2u, rm = 3u, rk = 4u, rj = 5u, rb = 0u, rout = 1u;
+    s390x_mov(s, rx, x);
+    s390x_mov(s, rm, y);
+    s390x_imm(s, rout, 0);
+    s390x_imm(s, rk, 8);
+    unsigned outer = s->len;
+    s390x_imm(s, rb, 0);
+    s390x_imm(s, rj, 8);
+    unsigned inner = s->len;
+    s390x_mov(s, x, rx);
+    s390x_rre(s, 0xb980u, x, rm);                 /* ngr x, rm */
+    s390x_ri(s, 0xa5u, x, 0x7u, 0xff);            /* nill x, 0xff */
+    /* Byte parity via 3 shift-xors: x ^= x>>4; x ^= x>>2; x ^= x>>1; x &= 1 */
+    s390x_rsy(s, 0xebu, 0x0cu, y, x, 0, 4); s390x_rre(s, 0xb982u, x, y);
+    s390x_rsy(s, 0xebu, 0x0cu, y, x, 0, 2); s390x_rre(s, 0xb982u, x, y);
+    s390x_rsy(s, 0xebu, 0x0cu, y, x, 0, 1); s390x_rre(s, 0xb982u, x, y);
+    s390x_ri(s, 0xa5u, x, 0x7u, 1);
+    s390x_rsy(s, 0xebu, 0x0du, rb, rb, 0, 1);     /* sllg rb, rb, 1 */
+    s390x_rre(s, 0xb981u, rb, x);                 /* ogr rb, x */
+    s390x_rsy(s, 0xebu, 0x1cu, rm, rm, 0, 56);    /* rllg rm, rm, 56 (ror 8) */
+    s390x_brctg(s, rj, (int16_t)(((int)inner - (int)s->len) / 2));
+    if (v->imm & 0xffu) {
+      s390x_imm(s, x, v->imm & 0xffu);
+      s390x_rre(s, 0xb982u, rb, x);               /* xgr rb, imm8 */
+    }
+    s390x_rsy(s, 0xebu, 0x0cu, rout, rout, 0, 8);
+    s390x_rsy(s, 0xebu, 0x0du, rb, rb, 0, 56);
+    s390x_rre(s, 0xb981u, rout, rb);
+    s390x_rsy(s, 0xebu, 0x0cu, rx, rx, 0, 8);
+    s390x_brctg(s, rk, (int16_t)(((int)outer - (int)s->len) / 2));
+    s390x_mov(s, x, rout);
     break;
   }
   case AIR_MEMCHR: {

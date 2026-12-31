@@ -15,6 +15,10 @@ static int scalar_op(AirOp op) {
   case AIR_VGET: case AIR_VSET: case AIR_ZERO: case AIR_NEG: case AIR_BNOT:
   case AIR_MEMCHR:
   case AIR_STRLEN:
+  case AIR_POPCNT:
+  case AIR_GF2P8AFFINE:
+  case AIR_BYTE_XLAT:
+  case AIR_BYTE_SCAN_LUT:
   case AIR_SEXT: case AIR_ZEXT:
   case AIR_ADD: case AIR_SUB: case AIR_MUL:
   case AIR_SDIV: case AIR_SMOD: case AIR_UDIV: case AIR_UMOD:
@@ -51,6 +55,14 @@ static int scalar_operands(const AirFunction *f, const AirValue *v) {
            word_type(c->type);
   case AIR_STRLEN:
     return v->type == AIR_U64 && word_type(a->type);
+  case AIR_POPCNT:
+    return word_type(v->type) && word_type(a->type);
+  case AIR_GF2P8AFFINE:
+    return word_type(v->type) && word_type(a->type) && word_type(b->type) && v->imm <= 255u;
+  case AIR_BYTE_XLAT:
+    return word_type(v->type) && word_type(a->type) && word_type(b->type) && word_type(c->type);
+  case AIR_BYTE_SCAN_LUT:
+    return word_type(v->type) && word_type(a->type) && word_type(b->type);
   case AIR_ARG: return word_type(v->type);
   case AIR_IMM: return v->type != AIR_BOOL || v->imm <= 1;
   case AIR_NOP: return 1;
@@ -105,7 +117,8 @@ AirInterpretStatus air_scalar_validate_memory(const AirFunction *f, size_t guest
     if (air_mem_is_volatile(v)) return AIR_INTERPRET_UNSUPPORTED;
     if (!scalar_type(v->type) || (!scalar_op(v->op) &&
         !(guest_bytes && (v->op == AIR_LOAD || v->op == AIR_STORE ||
-                          v->op == AIR_MEMCHR || v->op == AIR_STRLEN))))
+                          v->op == AIR_MEMCHR || v->op == AIR_STRLEN ||
+                          v->op == AIR_BYTE_XLAT || v->op == AIR_BYTE_SCAN_LUT))))
       return AIR_INTERPRET_UNSUPPORTED;
   }
 
@@ -222,6 +235,51 @@ static AirInterpretStatus air_interpret_memory_impl(const AirFunction *f,
           if (!guest[at]) break;
           at++; x++;
         }
+        break;
+      }
+      case AIR_POPCNT: {
+        uint64_t t = a;
+        x = 0;
+        while (t) { t &= t - 1u; x++; }
+        break;
+      }
+      case AIR_GF2P8AFFINE: {
+        x = 0;
+        for (unsigned k = 0; k < 8u; k++) {
+          uint8_t xk = (uint8_t)(a >> (8u * k));
+          uint8_t res = (uint8_t)(v->imm & 0xffu);
+          for (unsigned j = 0; j < 8u; j++) {
+            uint8_t row = (uint8_t)(rhs >> (8u * j));
+            uint8_t p = (uint8_t)(xk & row);
+            p ^= p >> 4; p ^= p >> 2; p ^= p >> 1;
+            res ^= (uint8_t)((p & 1u) << (7u - j));
+          }
+          x |= (uint64_t)res << (8u * k);
+        }
+        break;
+      }
+      case AIR_BYTE_XLAT: {
+        size_t dp = (size_t)a, len = (size_t)rhs, lp = (size_t)scratch[v->c - b->start];
+        if (lp > guest_bytes || guest_bytes - lp < 256u ||
+            dp > guest_bytes || guest_bytes - dp < len) {
+          status = AIR_INTERPRET_MEMORY_BOUNDS; goto done;
+        }
+        for (size_t k = 0; k < len; k++)
+          guest[dp + k] = guest[lp + guest[dp + k]];
+        x = a;
+        break;
+      }
+      case AIR_BYTE_SCAN_LUT: {
+        size_t sp = (size_t)a, lp = (size_t)rhs;
+        if (lp > guest_bytes || guest_bytes - lp < 256u) {
+          status = AIR_INTERPRET_MEMORY_BOUNDS; goto done;
+        }
+        for (;;) {
+          if (sp >= guest_bytes) { status = AIR_INTERPRET_MEMORY_BOUNDS; goto done; }
+          if (guest[lp + guest[sp]]) break;
+          sp++;
+        }
+        x = (uint64_t)sp;
         break;
       }
       case AIR_SDIV: case AIR_SMOD:

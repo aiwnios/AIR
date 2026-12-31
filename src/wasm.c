@@ -1182,8 +1182,13 @@ static int emit_value_stack(WasmEmitCtx *ctx, unsigned i, unsigned try_target) {
     local(w,0x21,(aux?calls->prof.fixed_word_argc:f->argc)+(unsigned)v->imm);
     return 1;
   }
-  case AIR_NEG: case AIR_BNOT: case AIR_ZERO:
+  case AIR_NEG: case AIR_BNOT: case AIR_ZERO: case AIR_POPCNT:
     if (!is_int_wt(a) || !is_int_wt(t)) return 0;
+    if (v->op==AIR_POPCNT) {
+      GET_AS(v->a, W_I64);
+      put(w, 0x7b); /* i64.popcnt */
+      return 1;
+    }
     if (v->op==AIR_NEG) {
       if (t==W_I32) { iconst(w,0x41,0); GET_AS(v->a,W_I32); put(w,0x6b); }
       else { iconst(w,0x42,0); GET_AS(v->a,W_I64); put(w,0x7d); }
@@ -2619,7 +2624,7 @@ static int wasm_op_sink_class(const AirValue *v, int is_promoted_load) {
   case AIR_ADD: case AIR_SUB: case AIR_MUL:
   case AIR_AND: case AIR_OR: case AIR_XOR:
   case AIR_SHL: case AIR_SHR: case AIR_SAR:
-  case AIR_NEG: case AIR_BNOT: case AIR_ZERO:
+  case AIR_NEG: case AIR_BNOT: case AIR_ZERO: case AIR_POPCNT:
   case AIR_SEXT: case AIR_ZEXT: case AIR_ICMP: case AIR_FCMP:
   case AIR_SELECT: case AIR_COPY: case AIR_ARG:
   case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
@@ -4041,7 +4046,8 @@ static int wasm_linked_signature(const AirFunction *f,WasmLinkedType *type) {
     case AIR_DATA_ADDR: case AIR_WASM_TRY: case AIR_WASM_LONGJMP:
     case AIR_ATOMIC_CAS: case AIR_ATOMIC_RMW: case AIR_BITOP:
     case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
-    case AIR_MEMCHR: case AIR_STRLEN: case AIR_V128_BIN_MEM: case AIR_V128_LANE_MEM:
+    case AIR_MEMCHR: case AIR_STRLEN: case AIR_BYTE_XLAT: case AIR_BYTE_SCAN_LUT:
+    case AIR_V128_BIN_MEM: case AIR_V128_LANE_MEM:
     case AIR_STACK_ALLOC: case AIR_STACK_SAVE: case AIR_STACK_RESTORE:
       return 0;
     case AIR_LOAD: case AIR_STORE:

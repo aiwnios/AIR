@@ -1281,7 +1281,10 @@ static void test_string_ops(void) {
   s390x_stpq(&z17, 2, 0, 4, 16);
   s390x_vlm(&z17, 16, 19, 2, 0);
   s390x_vstm(&z17, 16, 19, 3, 0);
-  assert(!z17.failed && z17.len == 72);
+  s390x_tr(&z17, 16, 2, 0, 3, 0);
+  s390x_trt(&z17, 256, 2, 0, 3, 0);
+  s390x_trte(&z17, 2, 4, 0);
+  assert(!z17.failed && z17.len == 88);
   const uint8_t want_veval[6] = {0xe7, 0x01, 0x20, 0x17, 0x3f, 0x88};
   const uint8_t want_vstrs[6] = {0xe7, 0x30, 0x10, 0x20, 0x2f, 0x8b};
   const uint8_t want_mvpg[4]  = {0xb2, 0x54, 0x00, 0x23};
@@ -1295,6 +1298,9 @@ static void test_string_ops(void) {
   const uint8_t want_stpq[6]  = {0xe3, 0x20, 0x40, 0x10, 0x00, 0x8e};
   const uint8_t want_vlm[6]   = {0xe7, 0x03, 0x20, 0x00, 0x0c, 0x36};
   const uint8_t want_vstm[6]  = {0xe7, 0x03, 0x30, 0x00, 0x0c, 0x3e};
+  const uint8_t want_tr[6]    = {0xdc, 0x0f, 0x20, 0x00, 0x30, 0x00};
+  const uint8_t want_trt[6]   = {0xdd, 0xff, 0x20, 0x00, 0x30, 0x00};
+  const uint8_t want_trte[4]  = {0xb9, 0xbf, 0x00, 0x24};
   assert(memcmp(z17.bytes, want_veval, 6) == 0);
   assert(memcmp(z17.bytes + 6, want_vstrs, 6) == 0);
   assert(memcmp(z17.bytes + 12, want_mvpg, 4) == 0);
@@ -1308,6 +1314,9 @@ static void test_string_ops(void) {
   assert(memcmp(z17.bytes + 54, want_stpq, 6) == 0);
   assert(memcmp(z17.bytes + 60, want_vlm, 6) == 0);
   assert(memcmp(z17.bytes + 66, want_vstm, 6) == 0);
+  assert(memcmp(z17.bytes + 72, want_tr, 6) == 0);
+  assert(memcmp(z17.bytes + 78, want_trt, 6) == 0);
+  assert(memcmp(z17.bytes + 84, want_trte, 4) == 0);
   free(z17.bytes);
 
   /* AIR_PREFETCH lowers to PFD (0xE3..0x36) with address-mode folding. */

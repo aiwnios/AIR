@@ -648,6 +648,8 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
     case AIR_BOUNDS_CHECK:
     case AIR_MEMSET_SMALL:
     case AIR_STRLEN:
+    case AIR_BYTE_XLAT:
+    case AIR_BYTE_SCAN_LUT:
     case AIR_MEMCPY_SMALL:
     case AIR_MEMCMP_SMALL:
     case AIR_MEMCHR:
@@ -1098,6 +1100,7 @@ static unsigned air_aa_bitset_private_dse(AirFunction *f,
     if (v->op == AIR_LADDR || v->op == AIR_STACK_ALLOC ||
         v->op == AIR_WASM_TRY || v->op == AIR_WASM_LONGJMP ||
         v->op == AIR_MEMCHR || v->op == AIR_STRLEN ||
+        v->op == AIR_BYTE_XLAT || v->op == AIR_BYTE_SCAN_LUT ||
         v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
         v->op == AIR_BITOP || v->op == AIR_X64_ATOMIC_LOAD ||
         v->op == AIR_X64_ATOMIC_EXCHANGE)
@@ -2114,6 +2117,7 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
         continue;
       }
       if (v->op == AIR_MEMCHR || v->op == AIR_STRLEN ||
+          v->op == AIR_BYTE_XLAT || v->op == AIR_BYTE_SCAN_LUT ||
           v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
           v->op == AIR_BITOP || v->op == AIR_X64_ATOMIC_LOAD ||
           v->op == AIR_X64_ATOMIC_EXCHANGE ||

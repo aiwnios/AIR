@@ -171,6 +171,7 @@ static inline int air_arity(AirOp op) {
   case AIR_X64_V128_MOVEMASK:
   case AIR_MEMSET_SMALL:
   case AIR_STRLEN:
+  case AIR_POPCNT:
   case AIR_X64_V256_MOVEMASK:
   case AIR_V128_LOAD:
   case AIR_V128_SPLAT_RR:
@@ -214,6 +215,8 @@ static inline int air_arity(AirOp op) {
   case AIR_F80_FROM:case AIR_F80_CMP:case AIR_I128_FROM:case AIR_I128_CMP:
   case AIR_MEMCPY_SMALL:
   case AIR_MEMCMP_SMALL:
+  case AIR_GF2P8AFFINE:
+  case AIR_BYTE_SCAN_LUT:
   case AIR_V128_STORE:
   case AIR_V128_LANE_RR:
   case AIR_VEC_CMP_MASK:
@@ -227,6 +230,7 @@ static inline int air_arity(AirOp op) {
   case AIR_FMA:
   case AIR_F80_BIN:case AIR_I128_BIN:case AIR_I128_SHIFT:
   case AIR_MEMCHR:
+  case AIR_BYTE_XLAT:
   case AIR_V128_BIN_MEM:
   case AIR_V128_LANE_MEM:
   case AIR_V128_FMA_ACCUM_MEM:
@@ -283,6 +287,7 @@ static inline int air_has_side_effect(AirOp op) {
   case AIR_BITOP:
   case AIR_MEMCPY_SMALL:
   case AIR_MEMSET_SMALL:
+  case AIR_BYTE_XLAT:
   case AIR_V128_BIN_MEM:
   case AIR_V128_LANE_MEM:
   case AIR_V128_FMA_ACCUM_MEM:
@@ -829,6 +834,29 @@ static int air_valid(const AirFunction *f) {
       case AIR_STRLEN:
         if (v->op == AIR_STRLEN &&
             (v->type != AIR_U64 || air_int_width(f->v[v->a].type) != 64)) return 0;
+        break;
+      case AIR_POPCNT:
+        if (v->op == AIR_POPCNT &&
+            (air_int_width(v->type) != 64 || air_int_width(f->v[v->a].type) != 64))
+          return 0;
+        break;
+      case AIR_GF2P8AFFINE:
+        if (v->op == AIR_GF2P8AFFINE &&
+            (air_int_width(v->type) != 64 || air_int_width(f->v[v->a].type) != 64 ||
+             air_int_width(f->v[v->b].type) != 64 || v->imm > 255u))
+          return 0;
+        break;
+      case AIR_BYTE_XLAT:
+        if (v->op == AIR_BYTE_XLAT &&
+            (air_int_width(v->type) != 64 || air_int_width(f->v[v->a].type) != 64 ||
+             air_int_width(f->v[v->b].type) != 64 || air_int_width(f->v[v->c].type) != 64))
+          return 0;
+        break;
+      case AIR_BYTE_SCAN_LUT:
+        if (v->op == AIR_BYTE_SCAN_LUT &&
+            (air_int_width(v->type) != 64 || air_int_width(f->v[v->a].type) != 64 ||
+             air_int_width(f->v[v->b].type) != 64))
+          return 0;
         break;
       case AIR_V128_BIN_MEM:
         if (v->op == AIR_V128_BIN_MEM &&
@@ -3059,7 +3087,8 @@ static void air_prune_unread_slot_writes(AirFunction *f, AirAllocation *a) {
     const AirValue *v=&f->v[i];
     /* Liveness treats memcmp as pure; do not make a possibly trapping
      * read newly dead just because it fed an otherwise unread slot. */
-    if (v->op==AIR_MEMCMP_SMALL || v->op==AIR_MEMCHR || v->op==AIR_STRLEN) return;
+    if (v->op==AIR_MEMCMP_SMALL || v->op==AIR_MEMCHR || v->op==AIR_STRLEN ||
+        v->op==AIR_BYTE_SCAN_LUT) return;
     if (v->op==AIR_VGET) reads[v->imm / 64] |= UINT64_C(1) << (v->imm % 64);
   }
   if (f->nvars <= 64 && reads[0] == (UINT64_MAX >> (64-f->nvars))) return;

@@ -2042,6 +2042,151 @@ static inline int air_local_fold_zero32_bit(AirFunction *f, const AirBlock *blk,
   return 1;
 }
 
+static inline uint8_t air_gf2_mat_vec(uint64_t mat, uint8_t v) {
+  uint8_t out = 0;
+  for (unsigned j = 0; j < 8u; j++) {
+    uint8_t p = (uint8_t)(v & (uint8_t)(mat >> (8u * j)));
+    p ^= p >> 4; p ^= p >> 2; p ^= p >> 1;
+    out |= (uint8_t)((p & 1u) << (7u - j));
+  }
+  return out;
+}
+
+static inline uint64_t air_gf2_mat_mul(uint64_t m2, uint64_t m1) {
+  /* Compose (m2 * m1) in Intel GF2P8AFFINEQB row order (byte j -> out bit 7-j). */
+  uint64_t res = 0;
+  for (unsigned j = 0; j < 8u; j++) {
+    uint8_t r2 = (uint8_t)(m2 >> (8u * j));
+    uint8_t row = 0;
+    for (unsigned k = 0; k < 8u; k++) {
+      if (r2 & (1u << (7u - k)))
+        row ^= (uint8_t)(m1 >> (8u * k));
+    }
+    res |= (uint64_t)row << (8u * j);
+  }
+  return res;
+}
+
+static inline int air_local_match_byte_swap_arm(const AirFunction *f, unsigned id,
+                                                int is_shl, unsigned *x_out,
+                                                unsigned *sh_out, uint64_t *mask_out) {
+  const AirValue *v = &f->v[id];
+  AirOp sop = is_shl ? AIR_SHL : AIR_SHR;
+  if (v->op == sop && f->v[v->b].op == AIR_IMM) {
+    uint64_t sh = f->v[v->b].imm;
+    if (sh == 1u || sh == 2u || sh == 4u) {
+      const AirValue *av = &f->v[v->a];
+      if (av->op == AIR_AND) {
+        if (f->v[av->b].op == AIR_IMM) {
+          *x_out = av->a; *sh_out = (unsigned)sh; *mask_out = f->v[av->b].imm;
+          return 1;
+        }
+        if (f->v[av->a].op == AIR_IMM) {
+          *x_out = av->b; *sh_out = (unsigned)sh; *mask_out = f->v[av->a].imm;
+          return 1;
+        }
+      }
+    }
+  }
+  if (v->op == AIR_AND) {
+    unsigned s_id = v->a, m_id = v->b;
+    if (f->v[s_id].op == AIR_IMM) { unsigned t = s_id; s_id = m_id; m_id = t; }
+    if (f->v[m_id].op == AIR_IMM && f->v[s_id].op == sop &&
+        f->v[f->v[s_id].b].op == AIR_IMM) {
+      uint64_t sh = f->v[f->v[s_id].b].imm;
+      if (sh == 1u || sh == 2u || sh == 4u) {
+        uint64_t pm = f->v[m_id].imm;
+        *x_out = f->v[s_id].a; *sh_out = (unsigned)sh;
+        *mask_out = is_shl ? (pm >> sh) : (pm << sh);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static inline int air_local_try_gf2_affine(AirFunction *f, const AirBlock *blk,
+                                           AirLocalUses *uses, unsigned i) {
+  if (!(f->target_features & AIR_FEATURE_X64_GFNI)) return 0;
+  AirValue *v = &f->v[i];
+  if (air_int_width(v->type) != 64) return 0;
+  if (v->op == AIR_BNOT && f->v[v->a].op == AIR_GF2P8AFFINE) {
+    const AirValue *g = &f->v[v->a];
+    v->op = AIR_GF2P8AFFINE;
+    v->a = g->a;
+    v->b = g->b;
+    v->imm = (g->imm ^ 0xffu) & 0xffu;
+    air_local_new_use(uses, v->a);
+    air_local_new_use(uses, v->b);
+    return 1;
+  }
+  if (v->op == AIR_XOR) {
+    unsigned gid = v->a, kid = v->b;
+    if (f->v[gid].op != AIR_GF2P8AFFINE) { unsigned t = gid; gid = kid; kid = t; }
+    if (f->v[gid].op == AIR_GF2P8AFFINE && f->v[kid].op == AIR_IMM) {
+      uint64_t k = f->v[kid].imm;
+      uint8_t b = (uint8_t)(k & 0xffu);
+      if (k == (uint64_t)b * UINT64_C(0x0101010101010101)) {
+        const AirValue *g = &f->v[gid];
+        v->op = AIR_GF2P8AFFINE;
+        v->a = g->a;
+        v->b = g->b;
+        v->imm = (g->imm ^ b) & 0xffu;
+        air_local_new_use(uses, v->a);
+        air_local_new_use(uses, v->b);
+        return 1;
+      }
+    }
+  }
+  if (v->op == AIR_GF2P8AFFINE && f->v[v->a].op == AIR_GF2P8AFFINE &&
+      f->v[v->b].op == AIR_IMM && f->v[f->v[v->a].b].op == AIR_IMM &&
+      air_local_only_user(uses, f, blk, v->b, i)) {
+    const AirValue *g1 = &f->v[v->a];
+    uint64_t m1 = f->v[g1->b].imm, m2 = f->v[v->b].imm;
+    f->v[v->b].imm = air_gf2_mat_mul(m2, m1);
+    v->a = g1->a;
+    v->imm = (air_gf2_mat_vec(m2, (uint8_t)(g1->imm & 0xffu)) ^ (uint8_t)(v->imm & 0xffu)) & 0xffu;
+    air_local_new_use(uses, v->a);
+    return 1;
+  }
+  if (v->op == AIR_OR && air_local_only_user(uses, f, blk, v->a, i)) {
+    unsigned xl = 0, xr = 0, shl = 0, shr = 0;
+    uint64_t ml = 0, mr = 0;
+    int ok = (air_local_match_byte_swap_arm(f, v->a, 1, &xl, &shl, &ml) &&
+              air_local_match_byte_swap_arm(f, v->b, 0, &xr, &shr, &mr)) ||
+             (air_local_match_byte_swap_arm(f, v->b, 1, &xl, &shl, &ml) &&
+              air_local_match_byte_swap_arm(f, v->a, 0, &xr, &shr, &mr));
+    if (ok && xl == xr && shl == shr) {
+      uint64_t mat = 0;
+      if (shl == 1u && ml == UINT64_C(0x5555555555555555) && mr == UINT64_C(0xaaaaaaaaaaaaaaaa))
+        mat = UINT64_C(0x0201080420108040);
+      else if (shl == 2u && ml == UINT64_C(0x3333333333333333) && mr == UINT64_C(0xcccccccccccccccc))
+        mat = UINT64_C(0x0408010240801020);
+      else if (shl == 4u && ml == UINT64_C(0x0f0f0f0f0f0f0f0f) && mr == UINT64_C(0xf0f0f0f0f0f0f0f0))
+        mat = UINT64_C(0x1020408001020408);
+      if (mat) {
+        uint8_t c = 0;
+        if (f->v[xl].op == AIR_GF2P8AFFINE && f->v[f->v[xl].b].op == AIR_IMM) {
+          const AirValue *g1 = &f->v[xl];
+          c = air_gf2_mat_vec(mat, (uint8_t)(g1->imm & 0xffu));
+          mat = air_gf2_mat_mul(mat, f->v[g1->b].imm);
+          xl = g1->a;
+        }
+        unsigned mat_slot = v->a;
+        f->v[mat_slot] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = mat};
+        v->op = AIR_GF2P8AFFINE;
+        v->a = xl;
+        v->b = mat_slot;
+        v->aux = 0;
+        v->imm = c;
+        air_local_new_use(uses, v->a);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
                                          AirLocalUses *uses, unsigned i) {
   AirValue *v=&f->v[i];
@@ -2475,11 +2620,13 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
     }
     if (op==AIR_AND && air_local_fold_truth_shift_mask(f,blk,uses,i)) return i;
     if (op==AIR_XOR) {
+      if (air_local_try_gf2_affine(f,blk,uses,i)) return i;
       unsigned keep=air_local_nested_xor(f,i);
       if (keep!=UINT32_MAX) return keep;
       if (air_local_union_intersection(f,blk,uses,i)) return i;
     }
     if (op==AIR_OR) {
+      if (air_local_try_gf2_affine(f,blk,uses,i)) return i;
       unsigned keep=air_local_absorbed(f,i);
       if (keep!=UINT32_MAX) return keep;
     }

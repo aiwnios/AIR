@@ -56,6 +56,7 @@ static unsigned air_cpu_detect(void) {
     if (r[1] & (1u << 3)) features |= AIR_CPU_BMI1;  /* EBX.BMI1 */
     if (r[1] & (1u << 8)) features |= AIR_CPU_BMI2;  /* EBX.BMI2 */
     if (r[1] & (1u << 29)) features |= AIR_CPU_SHA;  /* EBX.SHA */
+    if (r[2] & (1u << 8)) features |= AIR_CPU_GFNI;  /* ECX.GFNI */
     if ((features & AIR_CPU_AVX) && (r[1] & (1u << 5)))
       features |= AIR_CPU_AVX2;                      /* EBX.AVX2 */
     /* ZMM state additionally needs opmask, ZMM_Hi256 and Hi16_ZMM. */

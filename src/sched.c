@@ -337,6 +337,10 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
   [AIR_MEMCMP_SMALL] = {6, 12, 6, UNIT_MEM},   /* CMPS: 6 ops, 3/cycle */
   [AIR_MEMCHR] = {10, 12, 4, UNIT_MEM},       /* SCAS + loop */
   [AIR_STRLEN] = {10, 12, 4, UNIT_MEM},       /* SCAS + loop */
+  [AIR_POPCNT] = {3, 4, 1, UNIT_ALU},         /* POPCNT r64, r64 */
+  [AIR_GF2P8AFFINE] = {4, 4, 1, UNIT_FP},     /* GFNI GF2P8AFFINEQB */
+  [AIR_BYTE_XLAT] = {8, 12, 4, UNIT_MEM},
+  [AIR_BYTE_SCAN_LUT] = {8, 12, 4, UNIT_MEM},
   /* Stack scopes and va_start bookkeeping. */
   [AIR_STACK_SAVE] = {1, 1, 1, UNIT_ALU},
   [AIR_STACK_RESTORE] = {1, 1, 1, UNIT_ALU},
@@ -358,11 +362,11 @@ static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT] = {
   [AIR_SHR] = {1, 1, 1, UNIT_ALU}, [AIR_SAR] = {1, 1, 1, UNIT_ALU},
   [AIR_ZERO] = {2, 2, 2, UNIT_ALU}, [AIR_ICMP] = {2, 2, 2, UNIT_ALU},
   [AIR_SELECT] = {1, 1, 1, UNIT_ALU},
-  [AIR_MUL] = {2, 4, 1, UNIT_ALU}, [AIR_UMULHI] = {3, 4, 1, UNIT_ALU},
+  [AIR_MUL] = {3, 4, 1, UNIT_ALU}, [AIR_UMULHI] = {4, 4, 1, UNIT_ALU},
   [AIR_SDIV] = {12, 24, 1, UNIT_ALU}, [AIR_UDIV] = {12, 24, 1, UNIT_ALU},
   [AIR_SMOD] = {14, 28, 2, UNIT_ALU}, [AIR_UMOD] = {14, 28, 2, UNIT_ALU},
   [AIR_LOAD] = {4, 2, 1, UNIT_MEM}, [AIR_STORE] = {1, 2, 1, UNIT_MEM},
-  [AIR_VGET] = {4, 2, 1, UNIT_MEM}, [AIR_VSET] = {1, 2, 1, UNIT_MEM},
+  [AIR_VGET] = {1, 1, 1, UNIT_ALU}, [AIR_VSET] = {1, 1, 1, UNIT_ALU},
   [AIR_SEG_LOAD] = {3, 2, 1, UNIT_MEM}, [AIR_PREFETCH] = {1, 2, 1, UNIT_MEM},
   [AIR_ATOMIC_RMW] = {6, 16, 2, UNIT_MEM}, [AIR_ATOMIC_CAS] = {8, 20, 2, UNIT_MEM},
   [AIR_BITOP] = {5, 8, 2, UNIT_MEM}, [AIR_BOUNDS_CHECK] = {1, 2, 1, UNIT_ALU},
@@ -382,7 +386,9 @@ static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT] = {
   [AIR_V128_LANE_MEM] = {6, 4, 2, UNIT_MEM}, [AIR_V128_FMA_ACCUM_MEM] = {8, 4, 3, UNIT_MEM},
   [AIR_MEMCPY_SMALL] = {5, 8, 4, UNIT_MEM}, [AIR_MEMSET_SMALL] = {3, 8, 3, UNIT_MEM},
   [AIR_MEMCMP_SMALL] = {6, 8, 4, UNIT_MEM}, [AIR_MEMCHR] = {8, 8, 4, UNIT_MEM},
-  [AIR_STRLEN] = {8, 8, 4, UNIT_MEM},
+  [AIR_STRLEN] = {8, 8, 4, UNIT_MEM}, [AIR_POPCNT] = {4, 4, 4, UNIT_FP},
+  [AIR_GF2P8AFFINE] = {12, 16, 4, UNIT_ALU}, [AIR_BYTE_XLAT] = {8, 8, 4, UNIT_MEM},
+  [AIR_BYTE_SCAN_LUT] = {8, 8, 4, UNIT_MEM},
 };
 
 /* ---- RV64 machine model (RVA23 / SiFive P670 / XuanTie C910 class) ---- */
@@ -422,7 +428,9 @@ static const AirSchedOpCost sched_costs_rv64[AIR_OP_COUNT] = {
   [AIR_V128_LANE_MEM] = {6, 4, 2, UNIT_MEM}, [AIR_V128_FMA_ACCUM_MEM] = {8, 4, 3, UNIT_MEM},
   [AIR_MEMCPY_SMALL] = {6, 12, 4, UNIT_MEM}, [AIR_MEMSET_SMALL] = {4, 12, 3, UNIT_MEM},
   [AIR_MEMCMP_SMALL] = {6, 12, 4, UNIT_MEM}, [AIR_MEMCHR] = {8, 12, 4, UNIT_MEM},
-  [AIR_STRLEN] = {8, 12, 4, UNIT_MEM},
+  [AIR_STRLEN] = {8, 12, 4, UNIT_MEM}, [AIR_POPCNT] = {2, 4, 1, UNIT_ALU},
+  [AIR_GF2P8AFFINE] = {14, 16, 4, UNIT_ALU}, [AIR_BYTE_XLAT] = {8, 12, 4, UNIT_MEM},
+  [AIR_BYTE_SCAN_LUT] = {8, 12, 4, UNIT_MEM},
 };
 
 /* ---- IBM Z / s390x machine model (z15 / z16 Telum / z17 Telum II) ---- */
@@ -469,6 +477,10 @@ static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT] = {
   [AIR_MEMCMP_SMALL] = {4, 4, 1, UNIT_MEM},  /* CLC */
   [AIR_MEMCHR] = {6, 8, 4, UNIT_MEM},        /* VLBB+LCBB+VFEEB / SRST */
   [AIR_STRLEN] = {6, 8, 4, UNIT_MEM},        /* VLBB+LCBB+VFENEZB / SRST */
+  [AIR_POPCNT] = {2, 2, 1, UNIT_ALU},        /* z15+ POPCNT 0xB9E1 M3=8 */
+  [AIR_GF2P8AFFINE] = {12, 16, 4, UNIT_ALU},
+  [AIR_BYTE_XLAT] = {4, 4, 2, UNIT_MEM},     /* hardware TR 0xDC (256B/insn) */
+  [AIR_BYTE_SCAN_LUT] = {4, 4, 2, UNIT_MEM}, /* hardware EXRL+TRT 0xDD (256B/insn) */
 };
 
 /* ---- MCST Elbrus E2K machine model (E8C2 e2k-v5 / 2S3 e2k-v6 VLIW) ---- */
@@ -794,17 +806,17 @@ enum {
 /* Interning and rewrite probes gather children by node ID. Keep those
  * fields in an eight-byte row; source locations and large constants are
  * separate, as source is only read at extraction and immediates are conditional. */
-enum { AE_OP_MASK = 0x7f, AE_OPAQUE = 0x80, AE_EXT = AIR_MAX_VALUES };
+enum { AE_OP_MASK = 0x7fffu, AE_OPAQUE = 0x8000u, AE_EXT = AIR_MAX_VALUES };
 _Static_assert(AIR_OP_COUNT <= AE_OP_MASK + 1, "AEGraph opcode tag overflow");
 _Static_assert(AIR_TYPE_COUNT <= 16, "AEGraph node type overflow");
 _Static_assert(AIR_CC_UGE < 16, "AEGraph comparison aux overflow");
 
 typedef struct {
   uint16_t a, b, c;
-  uint8_t op_tag;         /* opcode and opaque flag */
+  uint16_t op_tag;        /* opcode (15 bits) and opaque flag (bit 15) */
   uint8_t type_aux;       /* low: type; high: pure aux (or 0 if opaque) */
 } AeNode;
-_Static_assert(sizeof(AeNode) == 8, "AEGraph node rows must remain dense");
+_Static_assert(sizeof(AeNode) <= 12, "AEGraph node rows must remain dense");
 
 typedef struct {
   uint64_t imm;
@@ -847,14 +859,14 @@ static inline void ae_store_pure(AeGraph *ae, uint16_t id, AirOp op, AirType ty,
                                   uint16_t a, uint16_t b, uint16_t c, int aux,
                                   uint64_t imm, int line, unsigned debug_location) {
   /* Pure aux is 0 for arithmetic, 1/2/4 for extends, or an AIR_ICMP code. */
-  ae->nodes[id] = (AeNode){a, b, c, (uint8_t)op, (uint8_t)(ty | (unsigned)aux << 4)};
+  ae->nodes[id] = (AeNode){a, b, c, (uint16_t)op, (uint8_t)(ty | (unsigned)aux << 4)};
   ae->payload[id] = (AePayload){.imm = imm, .loc.code = {line, debug_location}};
 }
 
 static inline void ae_store_opaque(AeGraph *ae, uint16_t id,
                                     const AirValue *v, unsigned ref) {
   ae->nodes[id] = (AeNode){AE_NONE, AE_NONE, AE_NONE,
-                           (uint8_t)(v->op | AE_OPAQUE), (uint8_t)v->type};
+                           (uint16_t)((unsigned)v->op | AE_OPAQUE), (uint8_t)v->type};
   ae->payload[id].loc.ref = ref;
 }
 

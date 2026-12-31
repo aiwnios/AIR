@@ -402,6 +402,41 @@ static inline void s390x_niai(AirS390xCode *s, unsigned i1, unsigned i2) {
   s390x_emit32(s, w);
 }
 
+/* Translate (TR, SS-a 0xDC), Translate and Test (TRT, SS-a 0xDD), and
+ * Translate and Test Extended (TRTE, RRF-c 0xB9BF): 256-byte LUT string ops. */
+static inline void s390x_tr(AirS390xCode *s, unsigned len, unsigned b1,
+                            unsigned d1, unsigned b2, unsigned d2) {
+  uint64_t w = ((uint64_t)0xdcu << 40) | ((uint64_t)((len - 1u) & 0xffu) << 32) |
+               ((uint64_t)(b1 & 15u) << 28) | ((uint64_t)(d1 & 0xfffu) << 16) |
+               ((uint64_t)(b2 & 15u) << 12) | (uint64_t)(d2 & 0xfffu);
+  s390x_emit48(s, w);
+}
+static inline void s390x_trt(AirS390xCode *s, unsigned len, unsigned b1,
+                             unsigned d1, unsigned b2, unsigned d2) {
+  uint64_t w = ((uint64_t)0xddu << 40) | ((uint64_t)((len - 1u) & 0xffu) << 32) |
+               ((uint64_t)(b1 & 15u) << 28) | ((uint64_t)(d1 & 0xfffu) << 16) |
+               ((uint64_t)(b2 & 15u) << 12) | (uint64_t)(d2 & 0xfffu);
+  s390x_emit48(s, w);
+}
+static inline void s390x_trte(AirS390xCode *s, unsigned r1, unsigned r2,
+                              unsigned m3) {
+  uint32_t w = (0xb9bfu << 16) | ((m3 & 15u) << 12) |
+               ((r1 & 15u) << 4) | (r2 & 15u);
+  s390x_emit32(s, w);
+}
+
+/* Execute Relative Long (EXRL, RIL-b 0xC6..0) & Population Count (POPCNT, RRF-c 0xB9E1).
+ * POPCNT m3=0: per-byte popcount (z196+); m3=8: 64-bit total popcount (z15+ MI3). */
+static inline void s390x_exrl(AirS390xCode *s, unsigned r1, int32_t ri2) {
+  s390x_ril(s, 0xc6u, r1 & 15u, 0x0u, (uint32_t)ri2);
+}
+static inline void s390x_popcnt(AirS390xCode *s, unsigned r1, unsigned r2,
+                                unsigned m3) {
+  uint32_t w = (0xb9e1u << 16) | ((m3 & 15u) << 12) |
+               ((r1 & 15u) << 4) | (r2 & 15u);
+  s390x_emit32(s, w);
+}
+
 /* Prefetch Data (PFD, RXY-b 0xE336) & Prefetch Data Relative Long (PFDRL, RIL-c 0xC6..2):
  * m1=1 prefetch for read (fetch), m1=2 prefetch for write (store). */
 static inline void s390x_pfd(AirS390xCode *s, unsigned m1, unsigned idx,

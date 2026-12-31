@@ -1789,6 +1789,139 @@ static inline void x64_tzcnt64(X64Stream *s, unsigned dst, unsigned src) {
   x64_put(s, x64_modrm(dst, src), 1);
 }
 
+/* Hardware 64-bit POPCNT (F3 REX.W 0F B8 /r). */
+static inline void x64_popcnt64(X64Stream *s, unsigned dst, unsigned src) {
+  if (dst >= 16 || src >= 16) { s->failed = 1; return; }
+  x64_put(s, 0xf3, 1);
+  x64_put(s, x64_rex(dst, src), 1);
+  x64_put(s, 0xb80f, 2);
+  x64_put(s, x64_modrm(dst, src), 1);
+}
+
+/* Branchless 64-bit SWAR popcount fallback for pre-Nehalem x86-64.
+ * dst, t1, t2 must be distinct; src may alias dst. */
+static inline void x64_popcnt64_swar(X64Stream *s, unsigned dst, unsigned src,
+                                     unsigned t1, unsigned t2) {
+  x64_mov(s, dst, src);
+  x64_mov(s, t1, dst);
+  x64_shift_imm(s, 5, t1, 1);
+  x64_imm(s, t2, UINT64_C(0x5555555555555555));
+  x64_rr(s, 0x23, t1, t2);
+  x64_rr(s, 0x2b, dst, t1);
+  x64_mov(s, t1, dst);
+  x64_shift_imm(s, 5, t1, 2);
+  x64_imm(s, t2, UINT64_C(0x3333333333333333));
+  x64_rr(s, 0x23, dst, t2);
+  x64_rr(s, 0x23, t1, t2);
+  x64_rr(s, 0x03, dst, t1);
+  x64_mov(s, t1, dst);
+  x64_shift_imm(s, 5, t1, 4);
+  x64_rr(s, 0x03, dst, t1);
+  x64_imm(s, t2, UINT64_C(0x0f0f0f0f0f0f0f0f));
+  x64_rr(s, 0x23, dst, t2);
+  x64_imm(s, t1, UINT64_C(0x0101010101010101));
+  x64_put(s, x64_rex(dst, t1), 1);
+  x64_put(s, 0xaf0f, 2);
+  x64_put(s, x64_modrm(dst, t1), 1);
+  x64_shift_imm(s, 5, dst, 56);
+}
+
+/* Hardware Intel GFNI 8x8 GF(2) affine byte-matrix transform:
+ * movq xmm0, src_x; movq xmm1, src_m; gf2p8affineqb xmm0, xmm1, imm8; movq dst, xmm0. */
+static inline void x64_gf2p8affine_hw(X64Stream *s, unsigned dst, unsigned src_x,
+                                      unsigned src_m, uint8_t imm8) {
+  if (dst >= 16 || src_x >= 16 || src_m >= 16) { s->failed = 1; return; }
+  x64_put(s, 0x66, 1);
+  x64_put(s, x64_rex(0, src_x), 1);
+  x64_put(s, 0x6e0f, 2);
+  x64_put(s, x64_modrm(0, src_x), 1);
+  x64_put(s, 0x66, 1);
+  x64_put(s, x64_rex(1, src_m), 1);
+  x64_put(s, 0x6e0f, 2);
+  x64_put(s, x64_modrm(1, src_m), 1);
+  x64_put(s, 0x66, 1);
+  x64_put(s, 0x3a0f, 2);
+  x64_put(s, 0xce, 1);
+  x64_put(s, 0xc1, 1);
+  x64_put(s, imm8, 1);
+  x64_put(s, 0x66, 1);
+  x64_put(s, x64_rex(0, dst), 1);
+  x64_put(s, 0x7e0f, 2);
+  x64_put(s, x64_modrm(0, dst), 1);
+}
+
+/* Portable inline GF(2) 8x8 affine transform fallback when GFNI is absent.
+ * Uses x86-64's hardware PF parity flag on low 8 bits + ror M,8.
+ * All 7 registers (out, X, M, K, J, B, T) must be distinct. */
+static inline void x64_gf2p8affine_sw(X64Stream *s, unsigned out, unsigned X,
+                                      unsigned M, unsigned K, unsigned J,
+                                      unsigned B, unsigned T, uint8_t imm8) {
+  x64_imm(s, out, 0);
+  x64_imm(s, K, 8);
+  unsigned outer = s->len;
+  x64_imm(s, B, 0);
+  x64_imm(s, J, 8);
+  unsigned inner = s->len;
+  x64_mov(s, T, X);
+  x64_rr(s, 0x23, T, M);
+  x64_shift_imm(s, 4, B, 1); /* shl B, 1 */
+  /* TEST t_lo, t_lo: sets PF=1 for even parity of low 8 bits, PF=0 for odd. */
+  x64_put(s, 0x40u | ((T >= 8u) ? 5u : 0u), 1);
+  x64_put(s, 0x84, 1);
+  x64_put(s, x64_modrm(T, T), 1);
+  unsigned even_j = x64_jcc_rel32(s, 0xa); /* jp (PF==1 -> even) */
+  x64_alu_imm32(s, 1, B, 1);               /* or B, 1 */
+  x64_patch_jump(s, even_j, s->len);
+  x64_shift_imm(s, 1, M, 8);               /* ror M, 8 (restores M after 8 steps) */
+  x64_alu_imm32(s, 5, J, 1);
+  unsigned back_in = x64_jcc_rel32(s, 0x5);
+  x64_patch_jump(s, back_in, inner);
+  if (imm8) x64_alu_imm32(s, 6, B, (int32_t)imm8); /* xor B, imm8 */
+  x64_shift_imm(s, 5, out, 8);             /* shr out, 8 */
+  x64_shift_imm(s, 4, B, 56);              /* shl B, 56 */
+  x64_rr(s, 0x0b, out, B);                 /* or out, B */
+  x64_shift_imm(s, 5, X, 8);               /* shr X, 8 */
+  x64_alu_imm32(s, 5, K, 1);
+  unsigned back_out = x64_jcc_rel32(s, 0x5);
+  x64_patch_jump(s, back_out, outer);
+}
+
+/* Inline 256-byte LUT in-place byte translate: dst[0..len-1] = lut[dst[i]].
+ * All 5 registers (out, D, L, Tbl, Tmp) must be distinct. */
+static inline void x64_byte_xlat(X64Stream *s, unsigned out, unsigned D,
+                                 unsigned L, unsigned Tbl, unsigned Tmp) {
+  x64_mov(s, out, D);
+  x64_test_rr(s, L, L);
+  unsigned to_done = x64_jcc_rel32(s, 0x4);
+  unsigned loop = s->len;
+  x64_load_mem(s, Tmp, D, 0, 1, 0);
+  x64_rr(s, 0x03, Tmp, Tbl);
+  x64_load_mem(s, Tmp, Tmp, 0, 1, 0);
+  x64_store_mem(s, D, 0, Tmp, 1);
+  x64_alu_imm32(s, 0, D, 1);
+  x64_alu_imm32(s, 5, L, 1);
+  unsigned back = x64_jcc_rel32(s, 0x5); /* jnz loop */
+  x64_patch_jump(s, back, loop);
+  x64_patch_jump(s, to_done, s->len);
+}
+
+/* Inline 256-byte LUT scan: advance S until lut[*S] != 0; return S in out.
+ * All 4 registers (out, S, Tbl, Tmp) must be distinct. */
+static inline void x64_byte_scan_lut(X64Stream *s, unsigned out, unsigned S,
+                                     unsigned Tbl, unsigned Tmp) {
+  unsigned loop = s->len;
+  x64_load_mem(s, Tmp, S, 0, 1, 0);
+  x64_rr(s, 0x03, Tmp, Tbl);
+  x64_load_mem(s, Tmp, Tmp, 0, 1, 0);
+  x64_test_rr(s, Tmp, Tmp);
+  unsigned to_done = x64_jcc_rel32(s, 0x5); /* jnz done */
+  x64_alu_imm32(s, 0, S, 1);
+  unsigned back = x64_jmp_rel32(s);
+  x64_patch_jump(s, back, loop);
+  x64_patch_jump(s, to_done, s->len);
+  x64_mov(s, out, S);
+}
+
 /* Bytes before the first NUL, page-safe and word-at-a-time after aligning.
  * A=address (advances), S=start, W=word, T=temp, R1=0x0101.., R2=0x8080...
  * All eight registers (including out) are distinct. The final length is in

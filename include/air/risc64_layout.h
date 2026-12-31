@@ -3176,6 +3176,144 @@ static void risc_select_cmp(RiscLayout *l, unsigned id) {
  * and RV64. Constants and the start address live in a small stack scratch,
  * so only the five layout scratch registers are needed. A word is read only
  * when it stays inside one page; MEMCHR also requires eight bytes left. */
+static void risc_emit_popcnt(RiscLayout *l, unsigned x, unsigned y, unsigned t) {
+  AirRiscCode *s = l->s;
+  if (!s->rv) {
+    /* AArch64 NEON: fmov d0, x; cnt v0.8b, v0.8b; addv b0, v0.8b; umov w_x, v0.b[0]. */
+    risc_word(s, 0x9e670000u | (x << 5));
+    risc_word(s, 0x0e205800u);
+    risc_word(s, 0x0e31b800u);
+    risc_word(s, 0x0e013c00u | x);
+    return;
+  }
+  if (l->f->target_features & AIR_FEATURE_RV_ZBB) {
+    /* RV64 Zbb: single-instruction cpop rd, rs1. */
+    risc_word(s, 0x60201013u | (x << 7) | (x << 15));
+    return;
+  }
+  /* RV64 baseline SWAR popcount. */
+  risc_bin_imm(s, AIR_SHR, y, x, 1, t);
+  risc_imm(s, t, UINT64_C(0x5555555555555555));
+  risc_bin(s, AIR_AND, y, y, t);
+  risc_bin(s, AIR_SUB, x, x, y);
+  risc_bin_imm(s, AIR_SHR, y, x, 2, t);
+  risc_imm(s, t, UINT64_C(0x3333333333333333));
+  risc_bin(s, AIR_AND, x, x, t);
+  risc_bin(s, AIR_AND, y, y, t);
+  risc_bin(s, AIR_ADD, x, x, y);
+  risc_bin_imm(s, AIR_SHR, y, x, 4, t);
+  risc_bin(s, AIR_ADD, x, x, y);
+  risc_imm(s, t, UINT64_C(0x0f0f0f0f0f0f0f0f));
+  risc_bin(s, AIR_AND, x, x, t);
+  risc_imm(s, t, UINT64_C(0x0101010101010101));
+  risc_bin(s, AIR_MUL, x, x, t);
+  risc_bin_imm(s, AIR_SHR, x, x, 56, t);
+}
+
+static void risc_emit_byte_xlat(RiscLayout *l, const AirValue *v) {
+  AirRiscCode *s = l->s;
+  unsigned D = l->t0, L = l->t1, Tbl = l->t2, T = l->t3, X = l->tmp;
+  unsigned rel = s->rv ? 2u : 1u;
+  risc_read(l, v->c, Tbl);
+  risc_addr(s, l->sp, l->sp, -16, X);
+  risc_mem(s, 0, D, l->sp, 0, 8, 0, 0, X);
+  risc_skip(s, L, 1, rel);
+  unsigned j_done = s->len;
+  risc_relative(s, X, 1);
+  unsigned loop = s->len;
+  risc_mem(s, 1, T, D, 0, 1, 0, 0, X);
+  risc_bin(s, AIR_ADD, T, Tbl, T);
+  risc_mem(s, 1, T, T, 0, 1, 0, 0, X);
+  risc_mem(s, 0, T, D, 0, 1, 0, 0, X);
+  risc_bin_imm(s, AIR_ADD, D, D, 1, X);
+  risc_bin_imm(s, AIR_SUB, L, L, 1, X);
+  risc_skip(s, L, 0, rel);
+  unsigned j_loop = s->len;
+  risc_relative(s, X, 1);
+  unsigned done = s->len;
+  if (!risc_patch_relative(s->bytes + j_done, s->rv, (int64_t)done - (int64_t)j_done) ||
+      !risc_patch_relative(s->bytes + j_loop, s->rv, (int64_t)loop - (int64_t)j_loop))
+    s->failed = 1;
+  risc_mem(s, 1, D, l->sp, 0, 8, 0, 0, X);
+  risc_addr(s, l->sp, l->sp, 16, X);
+}
+
+static void risc_emit_byte_scan_lut(RiscLayout *l) {
+  AirRiscCode *s = l->s;
+  unsigned S = l->t0, Tbl = l->t1, T = l->t2, X = l->tmp;
+  unsigned rel = s->rv ? 2u : 1u;
+  unsigned loop = s->len;
+  risc_mem(s, 1, T, S, 0, 1, 0, 0, X);
+  risc_bin(s, AIR_ADD, T, Tbl, T);
+  risc_mem(s, 1, T, T, 0, 1, 0, 0, X);
+  risc_skip(s, T, 0, rel);
+  unsigned j_done = s->len;
+  risc_relative(s, X, 1);
+  risc_bin_imm(s, AIR_ADD, S, S, 1, X);
+  unsigned j_loop = s->len;
+  risc_relative(s, X, 1);
+  unsigned done = s->len;
+  if (!risc_patch_relative(s->bytes + j_done, s->rv, (int64_t)done - (int64_t)j_done) ||
+      !risc_patch_relative(s->bytes + j_loop, s->rv, (int64_t)loop - (int64_t)j_loop))
+    s->failed = 1;
+}
+
+static void risc_emit_gf2p8affine(RiscLayout *l, uint8_t imm8) {
+  AirRiscCode *s = l->s;
+  unsigned A = l->t0, M = l->t1, P = l->t2, B = l->t3, T = l->tmp;
+  unsigned rel = s->rv ? 2u : 1u;
+  /* Stack scratch: [sp+0]=Out, [sp+8]=K, [sp+16]=J, [sp+24]=orig_M. */
+  risc_addr(s, l->sp, l->sp, -32, T);
+  risc_imm(s, P, 0);
+  risc_mem(s, 0, P, l->sp, 0, 8, 0, 0, T);
+  risc_imm(s, P, 8);
+  risc_mem(s, 0, P, l->sp, 8, 8, 0, 0, T);
+  risc_mem(s, 0, M, l->sp, 24, 8, 0, 0, T);
+  unsigned outer = s->len;
+  risc_imm(s, B, 0);
+  risc_imm(s, P, 8);
+  risc_mem(s, 0, P, l->sp, 16, 8, 0, 0, T);
+  risc_mem(s, 1, M, l->sp, 24, 8, 0, 0, T);
+  unsigned inner = s->len;
+  risc_bin(s, AIR_AND, P, A, M);
+  risc_bin_imm(s, AIR_AND, P, P, 0xff, T);
+  risc_bin_imm(s, AIR_SHR, T, P, 4, T); risc_bin(s, AIR_XOR, P, P, T);
+  risc_bin_imm(s, AIR_SHR, T, P, 2, T); risc_bin(s, AIR_XOR, P, P, T);
+  risc_bin_imm(s, AIR_SHR, T, P, 1, T); risc_bin(s, AIR_XOR, P, P, T);
+  risc_bin_imm(s, AIR_AND, P, P, 1, T);
+  risc_bin_imm(s, AIR_SHL, B, B, 1, T);
+  risc_bin(s, AIR_OR, B, B, P);
+  risc_bin_imm(s, AIR_SHR, M, M, 8, T);
+  risc_mem(s, 1, P, l->sp, 16, 8, 0, 0, T);
+  risc_bin_imm(s, AIR_SUB, P, P, 1, T);
+  risc_mem(s, 0, P, l->sp, 16, 8, 0, 0, T);
+  risc_skip(s, P, 0, rel);
+  unsigned j_in = s->len;
+  risc_relative(s, T, 1);
+  if (!risc_patch_relative(s->bytes + j_in, s->rv, (int64_t)inner - (int64_t)j_in))
+    s->failed = 1;
+  if (imm8) {
+    risc_imm(s, T, imm8);
+    risc_bin(s, AIR_XOR, B, B, T);
+  }
+  risc_mem(s, 1, P, l->sp, 0, 8, 0, 0, T);
+  risc_bin_imm(s, AIR_SHR, P, P, 8, T);
+  risc_bin_imm(s, AIR_SHL, B, B, 56, T);
+  risc_bin(s, AIR_OR, P, P, B);
+  risc_mem(s, 0, P, l->sp, 0, 8, 0, 0, T);
+  risc_bin_imm(s, AIR_SHR, A, A, 8, T);
+  risc_mem(s, 1, P, l->sp, 8, 8, 0, 0, T);
+  risc_bin_imm(s, AIR_SUB, P, P, 1, T);
+  risc_mem(s, 0, P, l->sp, 8, 8, 0, 0, T);
+  risc_skip(s, P, 0, rel);
+  unsigned j_out = s->len;
+  risc_relative(s, T, 1);
+  if (!risc_patch_relative(s->bytes + j_out, s->rv, (int64_t)outer - (int64_t)j_out))
+    s->failed = 1;
+  risc_mem(s, 1, A, l->sp, 0, 8, 0, 0, T);
+  risc_addr(s, l->sp, l->sp, 32, T);
+}
+
 static void risc_scan_strlen(RiscLayout *l) {
   AirRiscCode *s = l->s;
   unsigned A = l->t0, W = l->t1, T = l->t2, X = l->t3, Y = l->tmp;
@@ -3865,6 +4003,18 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     break;
   case AIR_MEMCHR:
     risc_scan_memchr(l);
+    break;
+  case AIR_POPCNT:
+    risc_emit_popcnt(l, x, y, l->tmp);
+    break;
+  case AIR_BYTE_XLAT:
+    risc_emit_byte_xlat(l, v);
+    break;
+  case AIR_BYTE_SCAN_LUT:
+    risc_emit_byte_scan_lut(l);
+    break;
+  case AIR_GF2P8AFFINE:
+    risc_emit_gf2p8affine(l, (uint8_t)(v->imm & 0xffu));
     break;
   case AIR_CALL:
     if (!risc_call(l, v)) return 0;

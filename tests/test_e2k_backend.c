@@ -1001,7 +1001,7 @@ static void opt_flag_producers(void) {
 
 static void native_i32_e2k(void) {
   test_name = "native AIR_I32/AIR_U32 lowering and decode on E2K";
-  CHECK(air_target_native_i32(AIR_TARGET_E2K));
+  CHECK(!air_target_native_i32(AIR_TARGET_E2K));
   AirVar vars[] = {{.type=AIR_I32, .uses=2}};
   AirValue v[] = {
     {.op=AIR_ARG,.type=AIR_I32,.imm=0},

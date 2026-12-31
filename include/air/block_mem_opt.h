@@ -505,6 +505,7 @@ static inline unsigned air_mem_dse_private_frame(AirSsa *ssa,
       }
       if (v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMCMP_SMALL ||
           v->op == AIR_MEMCHR || v->op == AIR_STRLEN ||
+          v->op == AIR_BYTE_XLAT || v->op == AIR_BYTE_SCAN_LUT ||
           v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
           v->op == AIR_V128_LOAD || v->op == AIR_V128_BIN_MEM ||
           v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM ||

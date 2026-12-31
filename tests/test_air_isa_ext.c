@@ -425,6 +425,231 @@ static void test_vplan_autovec(uint32_t tf) {
   air_machine_code_dispose(&mc);
 }
 
+static void test_hw_intrinsics(uint32_t tf) {
+  /* 1. AIR_POPCNT: 64-bit population count */
+  {
+    AirValue v[2] = {
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_POPCNT, .type = AIR_U64, .a = 0},
+    };
+    AirBlock b = {.start = 0, .end = 2, .exit = AIR_RET, .result = 1};
+    AirFunction f = {.v = v, .nv = 2, .block = &b, .nb = 1, .argc = 1,
+                     .target_features = tf, .march_explicit = 1};
+    AirMachineCode mc;
+    typedef uint64_t (*Fn)(uint64_t);
+    Fn fn = (Fn)compile_fn(&f, &mc);
+    const uint64_t cases[] = {
+      0u, 1u, UINT64_C(0x8000000000000000), UINT64_C(0x8000000000000001),
+      UINT64_C(0x5555555555555555), UINT64_C(0x0123456789abcdef), UINT64_MAX
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      uint64_t want = (uint64_t)__builtin_popcountll(cases[i]);
+      assert(fn(cases[i]) == want);
+    }
+    jit_free((void *)fn, mc.size);
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 2. AIR_GF2P8AFFINE: 8x8 GF(2) affine bit-matrix transform (GFNI / SW) */
+  {
+    const uint8_t imms[] = {0x00u, 0x5au, 0xa5u};
+    for (size_t ii = 0; ii < sizeof(imms); ii++) {
+      AirValue v[3] = {
+        {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+        {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+        {.op = AIR_GF2P8AFFINE, .type = AIR_U64, .a = 0, .b = 1, .imm = imms[ii]},
+      };
+      AirBlock b = {.start = 0, .end = 3, .exit = AIR_RET, .result = 2};
+      AirFunction f = {.v = v, .nv = 3, .block = &b, .nb = 1, .argc = 2,
+                       .target_features = tf, .march_explicit = 1};
+      AirMachineCode mc;
+      typedef uint64_t (*Fn)(uint64_t, uint64_t);
+      Fn fn = (Fn)compile_fn(&f, &mc);
+      uint64_t x = UINT64_C(0x0123456789abcdef);
+      uint64_t m_id  = UINT64_C(0x0102040810204080); /* identity */
+      uint64_t m_rev = UINT64_C(0x8040201008040201); /* bit-reverse every byte */
+      uint64_t xorm = (uint64_t)imms[ii] * UINT64_C(0x0101010101010101);
+      assert(fn(x, m_id) == (x ^ xorm));
+      uint64_t rev_want = 0;
+      for (unsigned k = 0; k < 8u; k++) {
+        uint8_t byte = (uint8_t)(x >> (8u * k)), rb = 0;
+        for (unsigned j = 0; j < 8u; j++)
+          if (byte & (1u << j)) rb |= (uint8_t)(1u << (7u - j));
+        rev_want |= (uint64_t)(rb ^ imms[ii]) << (8u * k);
+      }
+      assert(fn(x, m_rev) == rev_want);
+      jit_free((void *)fn, mc.size);
+      air_machine_code_dispose(&mc);
+    }
+  }
+
+  /* 3. AIR_BYTE_XLAT: in-place 256-byte LUT translate (s390x TR / inline loop) */
+  {
+    AirValue v[4] = {
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 2},
+      {.op = AIR_BYTE_XLAT, .type = AIR_U64, .a = 0, .b = 1, .c = 2},
+    };
+    AirBlock b = {.start = 0, .end = 4, .exit = AIR_RET, .result = 3};
+    AirFunction f = {.v = v, .nv = 4, .block = &b, .nb = 1, .argc = 3,
+                     .target_features = tf, .march_explicit = 1};
+    AirMachineCode mc;
+    typedef uint8_t *(*Fn)(uint8_t *, uint64_t, const uint8_t *);
+    Fn fn = (Fn)compile_fn(&f, &mc);
+    uint8_t lut[256];
+    for (unsigned i = 0; i < 256u; i++)
+      lut[i] = (i >= 'a' && i <= 'z') ? (uint8_t)(i - 32u) : (uint8_t)i;
+    uint8_t buf[320];
+    memset(buf, 0xee, sizeof buf);
+    for (int i = 0; i < 300; i++) buf[1 + i] = (uint8_t)('a' + (i % 26));
+    assert(fn(buf + 1, 0, lut) == buf + 1);
+    assert(buf[1] == 'a');
+    assert(fn(buf + 1, 300, lut) == buf + 1);
+    assert(buf[0] == 0xee && buf[301] == 0xee);
+    for (int i = 0; i < 300; i++) assert(buf[1 + i] == (uint8_t)('A' + (i % 26)));
+    jit_free((void *)fn, mc.size);
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 4. AIR_BYTE_SCAN_LUT: 256-byte LUT scan (s390x page-safe EXRL+TRT / inline) */
+  {
+    AirValue v[3] = {
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+      {.op = AIR_BYTE_SCAN_LUT, .type = AIR_U64, .a = 0, .b = 1},
+    };
+    AirBlock b = {.start = 0, .end = 3, .exit = AIR_RET, .result = 2};
+    AirFunction f = {.v = v, .nv = 3, .block = &b, .nb = 1, .argc = 2,
+                     .target_features = tf, .march_explicit = 1};
+    AirMachineCode mc;
+    typedef const uint8_t *(*Fn)(const uint8_t *, const uint8_t *);
+    Fn fn = (Fn)compile_fn(&f, &mc);
+    uint8_t lut[256] = {0};
+    lut[0] = 1u;
+    lut[':'] = 2u;
+    lut[';'] = 2u;
+    uint8_t buf[320];
+    memset(buf, 'x', sizeof buf);
+    buf[280] = ':';
+    buf[319] = 0;
+    assert(fn(buf, lut) == buf + 280);
+    buf[280] = 'x';
+    assert(fn(buf, lut) == buf + 319);
+    jit_free((void *)fn, mc.size);
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 5. Automatic lowering: 3-stage SWAR byte bit-reverse -> single GF2P8AFFINEQB on GFNI! */
+  {
+    AirValue v[23] = {
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = UINT64_C(0x5555555555555555)},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 1},
+      {.op = AIR_AND, .type = AIR_U64, .a = 0, .b = 1},
+      {.op = AIR_SHL, .type = AIR_U64, .a = 3, .b = 2},
+      {.op = AIR_SHR, .type = AIR_U64, .a = 0, .b = 2},
+      {.op = AIR_AND, .type = AIR_U64, .a = 5, .b = 1},
+      {.op = AIR_OR,  .type = AIR_U64, .a = 4, .b = 6}, /* stage 1 */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = UINT64_C(0x3333333333333333)},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 2},
+      {.op = AIR_AND, .type = AIR_U64, .a = 7, .b = 8},
+      {.op = AIR_SHL, .type = AIR_U64, .a = 10, .b = 9},
+      {.op = AIR_SHR, .type = AIR_U64, .a = 7, .b = 9},
+      {.op = AIR_AND, .type = AIR_U64, .a = 12, .b = 8},
+      {.op = AIR_OR,  .type = AIR_U64, .a = 11, .b = 13}, /* stage 2 */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = UINT64_C(0x0f0f0f0f0f0f0f0f)},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 4},
+      {.op = AIR_AND, .type = AIR_U64, .a = 14, .b = 15},
+      {.op = AIR_SHL, .type = AIR_U64, .a = 17, .b = 16},
+      {.op = AIR_SHR, .type = AIR_U64, .a = 14, .b = 16},
+      {.op = AIR_AND, .type = AIR_U64, .a = 19, .b = 15},
+      {.op = AIR_OR,  .type = AIR_U64, .a = 18, .b = 20}, /* stage 3 -> composed GF2P8AFFINE! */
+      {.op = AIR_COPY, .type = AIR_U64, .a = 21},
+    };
+    AirBlock b = {.start = 0, .end = 23, .exit = AIR_RET, .result = 22};
+    AirFunction f = {.v = v, .nv = 23, .block = &b, .nb = 1, .argc = 1,
+                     .target_features = tf, .march_explicit = 1};
+    AirMachineCode mc;
+    typedef uint64_t (*Fn)(uint64_t);
+    Fn fn = (Fn)compile_fn(&f, &mc);
+    uint64_t x = UINT64_C(0x0123456789abcdef);
+    uint64_t want = 0;
+    for (unsigned k = 0; k < 8u; k++) {
+      uint8_t byte = (uint8_t)(x >> (8u * k)), rb = 0;
+      for (unsigned j = 0; j < 8u; j++)
+        if (byte & (1u << j)) rb |= (uint8_t)(1u << (7u - j));
+      want |= (uint64_t)rb << (8u * k);
+    }
+    assert(fn(x) == want);
+#if defined(__x86_64__)
+    if (tf & AIR_FEATURE_X64_GFNI) {
+      /* Verify the 3-stage SWAR bit-reverse collapsed to hardware GF2P8AFFINEQB (66 0F 3A CE)! */
+      int has_gfni = 0;
+      for (size_t k = 0; k + 4 <= mc.size; k++)
+        if (mc.bytes[k] == 0x66 && mc.bytes[k+1] == 0x0f &&
+            mc.bytes[k+2] == 0x3a && mc.bytes[k+3] == 0xce) has_gfni = 1;
+      assert(has_gfni);
+    }
+#endif
+    jit_free((void *)fn, mc.size);
+    air_machine_code_dispose(&mc);
+  }
+
+  /* 6. Automatic loop-idiom lowering: Kernighan popcount loop -> AIR_POPCNT! */
+  {
+    AirVar vars[2] = {{.type = AIR_U64, .uses = 4}, {.type = AIR_U64, .uses = 4}};
+    AirValue v[16] = {
+      /* b0: x=arg0, cnt=0, jmp b1 */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 0, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 2, .imm = 1},
+      /* b1 (header/test): if (x != 0) goto b2 else goto b3 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+      {.op = AIR_ICMP, .type = AIR_U64, .a = 4, .b = 5, .aux = AIR_CC_NE},
+      /* b2 (body): x = x & (x - 1); cnt = cnt + 1; jmp b1 */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 1},
+      {.op = AIR_SUB, .type = AIR_U64, .a = 7, .b = 8},
+      {.op = AIR_AND, .type = AIR_U64, .a = 7, .b = 9},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 10, .imm = 0},
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+      {.op = AIR_ADD, .type = AIR_U64, .a = 12, .b = 8},
+      {.op = AIR_VSET, .type = AIR_U64, .a = 13, .imm = 1},
+      /* b3 (exit): ret cnt */
+      {.op = AIR_VGET, .type = AIR_U64, .imm = 1},
+    };
+    AirBlock blks[4] = {
+      {.start = 0, .end = 4, .exit = AIR_JMP, .target = 1},
+      {.start = 4, .end = 7, .exit = AIR_JNZ, .result = 6, .target = 2,
+       .target_false = 3, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+      {.start = 7, .end = 15, .exit = AIR_JMP, .target = 1},
+      {.start = 15, .end = 16, .exit = AIR_RET, .result = 15},
+    };
+    AirFunction f = {.v = v, .nv = 16, .block = blks, .nb = 4, .vars = vars, .nvars = 2,
+                     .argc = 1, .loop_idioms = 1, .target_features = tf, .march_explicit = 1};
+    AirMachineCode mc;
+    typedef uint64_t (*Fn)(uint64_t);
+    Fn fn = (Fn)compile_fn(&f, &mc);
+    assert(fn(0) == 0);
+    assert(fn(UINT64_C(0x0123456789abcdef)) == 32);
+    assert(fn(UINT64_MAX) == 64);
+#if defined(__x86_64__)
+    if (tf & AIR_FEATURE_X64_POPCNT) {
+      int has_pop = 0;
+      for (size_t k = 0; k + 4 <= mc.size; k++)
+        if (mc.bytes[k] == 0xf3 && (mc.bytes[k+1] & 0xf0) == 0x40 &&
+            mc.bytes[k+2] == 0x0f && mc.bytes[k+3] == 0xb8) has_pop = 1;
+      assert(has_pop);
+    }
+#endif
+    jit_free((void *)fn, mc.size);
+    air_machine_code_dispose(&mc);
+  }
+}
+
 int main(void) {
   unsigned cpu = air_cpu_features();
   AirIsaFeatures isa = {0};
@@ -435,10 +660,12 @@ int main(void) {
   test_atomics(0u);
   test_scalar_ext(0u);
   test_vplan_autovec(0u);
+  test_hw_intrinsics(0u);
   if (isa.target_features) {
     test_atomics(isa.target_features);
     test_scalar_ext(isa.target_features);
     test_vplan_autovec(isa.target_features);
+    test_hw_intrinsics(isa.target_features);
   }
 #if defined(__s390x__)
   if (isa.target_features & AIR_FEATURE_S390_Z196) {

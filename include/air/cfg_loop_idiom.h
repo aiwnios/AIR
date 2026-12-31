@@ -2584,6 +2584,201 @@ static inline int air_loop_idiom_commit(AirFunction *f, const AirLoopIdiom *want
 #endif
 #undef AIR_REWRITE_CFG_MEMORY_LOOP
 
+/* Automatic hardware-intrinsic loop recognizers:
+ * 1. Kernighan popcount loop: while (x != 0) { x &= x - 1; cnt++; } -> AIR_POPCNT.
+ * 2. 256-byte LUT scan loop:  while (!lut[*p]) p++;                -> AIR_BYTE_SCAN_LUT. */
+static inline int air_lid_try_popcnt_loop(AirFunction *f, unsigned header,
+                                          const AirLidCfgProof *proof) {
+  AirLidBottomShape shape;
+  if (!air_lid_bottom_shape(f, header, proof, &shape)) return 0;
+  unsigned body = shape.body, exit = shape.exit, test = shape.test;
+  if (f->block[body].exit != AIR_JMP || f->block[body].target != test) return 0;
+  const AirBlock *tb = &f->block[test];
+  const AirBlock *bb = &f->block[body];
+
+  /* Header tests x != 0 (either directly JNZ(VGET(x)) or ICMP_NE(VGET(x), 0)). */
+  unsigned x_slot = UINT_MAX;
+  {
+    AirLoopIdiomUsed u = {{0}};
+    unsigned cond = tb->result;
+    if (cond >= f->nv) return 0;
+    air_lid_use(&u, cond);
+    const AirValue *cv = &f->v[cond];
+    if (cv->op == AIR_ICMP && cv->aux == AIR_CC_NE) {
+      unsigned ra, rb;
+      if (!air_lid_root(f, cv->a, &u, &ra) || !air_lid_root(f, cv->b, &u, &rb))
+        return 0;
+      uint64_t z = 1;
+      if (f->v[ra].op == AIR_VGET && air_lid_mark_const(f, rb, &u, &z) && z == 0)
+        x_slot = (unsigned)f->v[ra].imm;
+      else if (f->v[rb].op == AIR_VGET && air_lid_mark_const(f, ra, &u, &z) && z == 0)
+        x_slot = (unsigned)f->v[rb].imm;
+      else return 0;
+    } else if (cv->op == AIR_VGET) {
+      x_slot = (unsigned)cv->imm;
+    } else return 0;
+    if (x_slot >= f->nvars || air_int_width(f->vars[x_slot].type) != 64) return 0;
+    if (!air_lid_block_marked(f, tb, &u)) return 0;
+  }
+
+  /* Body writes exactly two AirVars: x = x & (x - 1) and cnt = cnt + 1. */
+  unsigned x_set = UINT_MAX, c_set = UINT_MAX, c_slot = UINT_MAX;
+  for (unsigned i = bb->start; i < bb->end; i++) {
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_VSET) {
+      if ((unsigned)v->imm == x_slot) {
+        if (x_set != UINT_MAX) return 0;
+        x_set = i;
+      } else {
+        if (c_set != UINT_MAX) return 0;
+        c_set = i;
+        c_slot = (unsigned)v->imm;
+      }
+    } else if (air_has_side_effect(v->op)) {
+      return 0;
+    }
+  }
+  if (x_set == UINT_MAX || c_set == UINT_MAX || c_slot >= f->nvars ||
+      air_int_width(f->vars[c_slot].type) != 64) return 0;
+
+  /* Verify x_set computes x & (x - 1). */
+  const AirValue *xv = &f->v[f->v[x_set].a];
+  if (xv->op != AIR_AND) return 0;
+  unsigned xa = xv->a, xb = xv->b;
+  if (f->v[xb].op == AIR_VGET && (unsigned)f->v[xb].imm == x_slot) {
+    unsigned t = xa; xa = xb; xb = t;
+  }
+  if (f->v[xa].op != AIR_VGET || (unsigned)f->v[xa].imm != x_slot) return 0;
+  const AirValue *dm = &f->v[xb];
+  int ok_dec = 0;
+  if (dm->op == AIR_SUB && f->v[dm->a].op == AIR_VGET &&
+      (unsigned)f->v[dm->a].imm == x_slot && f->v[dm->b].op == AIR_IMM &&
+      f->v[dm->b].imm == 1u)
+    ok_dec = 1;
+  else if (dm->op == AIR_ADD) {
+    unsigned da = dm->a, db = dm->b;
+    if (f->v[da].op == AIR_IMM) { unsigned t = da; da = db; db = t; }
+    if (f->v[da].op == AIR_VGET && (unsigned)f->v[da].imm == x_slot &&
+        f->v[db].op == AIR_IMM && f->v[db].imm == UINT64_MAX)
+      ok_dec = 1;
+  }
+  if (!ok_dec) return 0;
+
+  /* Verify c_set computes cnt + 1. */
+  const AirValue *cv = &f->v[f->v[c_set].a];
+  if (cv->op != AIR_ADD) return 0;
+  unsigned ca = cv->a, cb = cv->b;
+  if (f->v[ca].op == AIR_IMM) { unsigned t = ca; ca = cb; cb = t; }
+  if (f->v[ca].op != AIR_VGET || (unsigned)f->v[ca].imm != c_slot ||
+      f->v[cb].op != AIR_IMM || f->v[cb].imm != 1u)
+    return 0;
+
+  /* Ensure body has space for 6 ops: VGET(x), POPCNT, VGET(c), ADD, VSET(c), IMM(0), VSET(x). */
+  if (bb->end - bb->start < 7u) return 0;
+  unsigned at = bb->start;
+  AirType xt = f->vars[x_slot].type, ct = f->vars[c_slot].type;
+  f->v[at + 0] = (AirValue){.op = AIR_VGET, .type = xt, .imm = x_slot};
+  f->v[at + 1] = (AirValue){.op = AIR_POPCNT, .type = AIR_U64, .a = at + 0};
+  f->v[at + 2] = (AirValue){.op = AIR_VGET, .type = ct, .imm = c_slot};
+  f->v[at + 3] = (AirValue){.op = AIR_ADD, .type = ct, .a = at + 2, .b = at + 1};
+  f->v[at + 4] = (AirValue){.op = AIR_VSET, .type = ct, .a = at + 3, .imm = c_slot};
+  f->v[at + 5] = (AirValue){.op = AIR_IMM, .type = xt, .imm = 0};
+  f->v[at + 6] = (AirValue){.op = AIR_VSET, .type = xt, .a = at + 5, .imm = x_slot};
+  for (unsigned i = at + 7u; i < bb->end; i++) air_make_nop(&f->v[i]);
+  f->block[body].exit = AIR_JMP;
+  f->block[body].target = exit;
+  air_block_clear_jnz_false(&f->block[body]);
+  return 1;
+}
+
+static inline int air_lid_try_byte_scan_lut_loop(AirFunction *f, unsigned header,
+                                                 const AirLidCfgProof *proof) {
+  AirLidBottomShape shape;
+  if (!air_lid_bottom_shape(f, header, proof, &shape)) return 0;
+  unsigned body = shape.body, exit = shape.exit, test = shape.test;
+  if (f->block[body].exit != AIR_JMP || f->block[body].target != test) return 0;
+  const AirBlock *tb = &f->block[test];
+  const AirBlock *bb = &f->block[body];
+
+  /* Body only increments pointer slot p = p + 1. */
+  unsigned p_slot = UINT_MAX, p_set = UINT_MAX;
+  for (unsigned i = bb->start; i < bb->end; i++) {
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_VSET) {
+      if (p_slot != UINT_MAX) return 0;
+      p_slot = (unsigned)v->imm;
+      p_set = i;
+    } else if (air_has_side_effect(v->op)) {
+      return 0;
+    }
+  }
+  if (p_slot == UINT_MAX || p_slot >= f->nvars ||
+      air_int_width(f->vars[p_slot].type) != 64) return 0;
+  const AirValue *pv = &f->v[f->v[p_set].a];
+  if (pv->op != AIR_ADD) return 0;
+  unsigned pa = pv->a, pb = pv->b;
+  if (f->v[pa].op == AIR_IMM) { unsigned t = pa; pa = pb; pb = t; }
+  if (f->v[pa].op != AIR_VGET || (unsigned)f->v[pa].imm != p_slot ||
+      f->v[pb].op != AIR_IMM || f->v[pb].imm != 1u)
+    return 0;
+
+  /* Test block tests LOAD1(lut + LOAD1(p)) == 0 (via AIR_ZERO or ICMP_EQ(...,0)). */
+  AirLoopIdiomUsed u = {{0}};
+  unsigned cond = tb->result;
+  if (cond >= f->nv) return 0;
+  air_lid_use(&u, cond);
+  const AirValue *cv = &f->v[cond];
+  unsigned l2_id = UINT_MAX;
+  if (cv->op == AIR_ZERO) {
+    if (!air_lid_root(f, cv->a, &u, &l2_id)) return 0;
+  } else if (cv->op == AIR_ICMP && cv->aux == AIR_CC_EQ) {
+    unsigned ra, rb;
+    if (!air_lid_root(f, cv->a, &u, &ra) || !air_lid_root(f, cv->b, &u, &rb))
+      return 0;
+    uint64_t z = 1;
+    if (f->v[ra].op == AIR_LOAD && air_lid_mark_const(f, rb, &u, &z) && z == 0) l2_id = ra;
+    else if (f->v[rb].op == AIR_LOAD && air_lid_mark_const(f, ra, &u, &z) && z == 0) l2_id = rb;
+    else return 0;
+  } else return 0;
+  const AirValue *l2 = &f->v[l2_id];
+  if (l2->op != AIR_LOAD || air_mem_is_volatile(l2) || (l2->aux & 15) != 1)
+    return 0;
+  /* l2->a must be ADD(VGET(lut_slot), LOAD1(VGET(p_slot))). */
+  unsigned add_id;
+  if (!air_lid_root(f, l2->a, &u, &add_id) || f->v[add_id].op != AIR_ADD) return 0;
+  unsigned aa = f->v[add_id].a, ab = f->v[add_id].b;
+  unsigned ra, rb;
+  if (!air_lid_root(f, aa, &u, &ra) || !air_lid_root(f, ab, &u, &rb)) return 0;
+  unsigned lut_slot = UINT_MAX, l1_id = UINT_MAX;
+  if (f->v[ra].op == AIR_VGET && f->v[rb].op == AIR_LOAD) {
+    lut_slot = (unsigned)f->v[ra].imm; l1_id = rb;
+  } else if (f->v[rb].op == AIR_VGET && f->v[ra].op == AIR_LOAD) {
+    lut_slot = (unsigned)f->v[rb].imm; l1_id = ra;
+  } else return 0;
+  if (lut_slot >= f->nvars || lut_slot == p_slot ||
+      air_int_width(f->vars[lut_slot].type) != 64) return 0;
+  const AirValue *l1 = &f->v[l1_id];
+  if (air_mem_is_volatile(l1) || l1->aux != 1) return 0; /* unsigned 1B load */
+  unsigned p_get;
+  if (!air_lid_root(f, l1->a, &u, &p_get) || f->v[p_get].op != AIR_VGET ||
+      (unsigned)f->v[p_get].imm != p_slot) return 0;
+  if (!air_lid_block_marked(f, tb, &u)) return 0;
+
+  /* Rewrite test block directly to: p = AIR_BYTE_SCAN_LUT(p, lut); jmp exit! */
+  if (tb->end - tb->start < 4u) return 0;
+  unsigned at = tb->start;
+  AirType pt = f->vars[p_slot].type, lt = f->vars[lut_slot].type;
+  f->v[at + 0] = (AirValue){.op = AIR_VGET, .type = pt, .imm = p_slot};
+  f->v[at + 1] = (AirValue){.op = AIR_VGET, .type = lt, .imm = lut_slot};
+  f->v[at + 2] = (AirValue){.op = AIR_BYTE_SCAN_LUT, .type = AIR_U64, .a = at + 0, .b = at + 1};
+  f->v[at + 3] = (AirValue){.op = AIR_VSET, .type = pt, .a = at + 2, .imm = p_slot};
+  for (unsigned i = at + 4u; i < tb->end; i++) air_make_nop(&f->v[i]);
+  f->block[test].exit = AIR_JMP;
+  f->block[test].target = exit;
+  air_block_clear_jnz_false(&f->block[test]);
+  return 1;
+}
+
 /* Bounded scan: at most four idioms per function, sharing one CFG+predecessor
    proof across all headers and matchers until a rewrite actually mutates f.
    The AIRRules adapter re-proves every fact before editing. */
@@ -2597,6 +2792,12 @@ static inline unsigned air_rewrite_loop_idioms(AirFunction *f) {
     for (uint32_t lid = 0; lid < proof.li.nloops; lid++) {
       unsigned h = proof.li.loops[lid].header;
       if (h == 0) continue;
+      if (air_lid_try_popcnt_loop(f, h, &proof) ||
+          air_lid_try_byte_scan_lut_loop(f, h, &proof)) {
+        rewritten++;
+        changed = 1;
+        break;
+      }
       AirLoopIdiom match;
       if (!air_loop_idiom_match_cfg(f, h, &proof, &match)) continue;
       if (!air_rewrite_memory_idiom(f, h)) continue;
