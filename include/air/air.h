@@ -109,6 +109,13 @@ int air_compile_relocatable(AirTarget target, AirFunction *f,
  * Unsupported lowering returns zero and never publishes partial code. */
 int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *code,
                          AirRelocs *relocs, AirCompileError *error);
+/* Mega-batch compilation across `count` independent functions (e.g. 64..4096+):
+ * packs whole-batch CFG dataflow + interference graphs into ONE single dynamic-
+ * `__shared__` CUDA kernel launch (or E4=32 waves on IBM z17 NNPA 0xB93B) before
+ * emitting machine code for each function. `relocs` and `errors` are optional. */
+int air_compile_batch(AirTarget target, AirFunction *const *fns,
+                      AirMachineCode *codes, AirRelocs *relocs,
+                      AirCompileError *errors, unsigned count);
 /* Resolve the client ABI profile for one function without a target-specific
  * register view: per-function attachment, then the embedder resolver, then the
  * top of the thread-local scope. Returns 1 and fills `out` when a client

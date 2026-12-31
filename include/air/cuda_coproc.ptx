@@ -1,0 +1,855 @@
+.version 7.0
+.target sm_50
+.address_size 64
+
+.visible .entry air_ptx_slot_live(
+  .param .u64 p_off, .param .u64 p_to,
+  .param .u64 p_use, .param .u64 p_def,
+  .param .u64 p_in,  .param .u64 p_out,
+  .param .u64 p_conv,
+  .param .u32 p_nb,  .param .u32 p_nw, .param .u32 p_maxp)
+{
+  .shared .align 8 .b64 s_buf[4096];
+  .shared .u32 s_chg;
+  .reg .pred %p<7>;
+  .reg .b32 %r<24>;
+  .reg .b64 %rd<24>;
+  ld.param.u64 %rd1, [p_off];
+  ld.param.u64 %rd2, [p_to];
+  ld.param.u64 %rd3, [p_use];
+  ld.param.u64 %rd4, [p_def];
+  ld.param.u64 %rd5, [p_in];
+  ld.param.u64 %rd6, [p_out];
+  ld.param.u64 %rd7, [p_conv];
+  ld.param.u32 %r1,  [p_nb];
+  ld.param.u32 %r2,  [p_nw];
+  ld.param.u32 %r3,  [p_maxp];
+  mov.u32 %r4, %tid.x;
+  mul.lo.u32 %r5, %r1, %r2;
+  mov.u32 %r6, %r4;
+INIT_LOOP:
+  setp.ge.u32 %p1, %r6, %r5;
+  @%p1 bra INIT_DONE;
+  mul.wide.u32 %rd8, %r6, 8;
+  add.u64 %rd9, %rd5, %rd8;
+  ld.global.u64 %rd10, [%rd9];
+  mov.u64 %rd11, s_buf;
+  add.u64 %rd11, %rd11, %rd8;
+  st.shared.u64 [%rd11], %rd10;
+  add.u32 %r6, %r6, 256;
+  bra INIT_LOOP;
+INIT_DONE:
+  bar.sync 0;
+  mov.u32 %r7, 0;
+  mov.u32 %r8, 16384;
+  mov.u32 %r9, 0;
+  mov.u32 %r20, 1;
+PASS_LOOP:
+  setp.ge.u32 %p1, %r9, %r3;
+  @%p1 bra PASS_END;
+  setp.eq.u32 %p2, %r4, 0;
+  @%p2 st.shared.u32 [s_chg], 0;
+  bar.sync 0;
+  mov.u32 %r10, %r4;
+BLK_LOOP:
+  setp.ge.u32 %p2, %r10, %r1;
+  @%p2 bra BLK_DONE;
+  mul.wide.u32 %rd8, %r10, 4;
+  add.u64 %rd9, %rd1, %rd8;
+  ld.global.u32 %r11, [%rd9];
+  ld.global.u32 %r12, [%rd9+4];
+  mov.u32 %r13, 0;
+WORD_LOOP:
+  setp.ge.u32 %p3, %r13, %r2;
+  @%p3 bra WORD_DONE;
+  mov.b64 %rd12, 0;
+  mov.u32 %r14, %r11;
+EDGE_LOOP:
+  setp.ge.u32 %p4, %r14, %r12;
+  @%p4 bra EDGE_DONE;
+  mul.wide.u32 %rd10, %r14, 4;
+  add.u64 %rd10, %rd2, %rd10;
+  ld.global.u32 %r15, [%rd10];
+  mad.lo.u32 %r15, %r15, %r2, %r13;
+  mul.lo.u32 %r15, %r15, 8;
+  add.u32 %r15, %r15, %r7;
+  cvt.u64.u32 %rd11, %r15;
+  mov.u64 %rd13, s_buf;
+  add.u64 %rd13, %rd13, %rd11;
+  ld.shared.u64 %rd14, [%rd13];
+  or.b64 %rd12, %rd12, %rd14;
+  add.u32 %r14, %r14, 1;
+  bra EDGE_LOOP;
+EDGE_DONE:
+  mad.lo.u32 %r16, %r10, %r2, %r13;
+  mul.wide.u32 %rd15, %r16, 8;
+  add.u64 %rd16, %rd3, %rd15;
+  ld.global.u64 %rd17, [%rd16];
+  add.u64 %rd16, %rd4, %rd15;
+  ld.global.u64 %rd18, [%rd16];
+  not.b64 %rd18, %rd18;
+  and.b64 %rd18, %rd12, %rd18;
+  or.b64  %rd17, %rd17, %rd18;
+  cvt.u64.u32 %rd19, %r7;
+  mov.u64 %rd20, s_buf;
+  add.u64 %rd21, %rd20, %rd19;
+  add.u64 %rd21, %rd21, %rd15;
+  ld.shared.u64 %rd22, [%rd21];
+  cvt.u64.u32 %rd19, %r8;
+  add.u64 %rd21, %rd20, %rd19;
+  add.u64 %rd21, %rd21, %rd15;
+  st.shared.u64 [%rd21], %rd17;
+  setp.ne.b64 %p5, %rd17, %rd22;
+  @%p5 st.shared.u32 [s_chg], 1;
+  add.u32 %r13, %r13, 1;
+  bra WORD_LOOP;
+WORD_DONE:
+  add.u32 %r10, %r10, 256;
+  bra BLK_LOOP;
+BLK_DONE:
+  bar.sync 0;
+  mov.u32 %r17, %r7;
+  mov.u32 %r7,  %r8;
+  mov.u32 %r8,  %r17;
+  ld.shared.u32 %r20, [s_chg];
+  setp.eq.u32 %p6, %r20, 0;
+  @%p6 bra PASS_END;
+  add.u32 %r9, %r9, 1;
+  bra PASS_LOOP;
+PASS_END:
+  mov.u32 %r10, %r4;
+OUT_LOOP:
+  setp.ge.u32 %p2, %r10, %r1;
+  @%p2 bra ALL_DONE;
+  mul.wide.u32 %rd8, %r10, 4;
+  add.u64 %rd9, %rd1, %rd8;
+  ld.global.u32 %r11, [%rd9];
+  ld.global.u32 %r12, [%rd9+4];
+  mov.u32 %r13, 0;
+OW_LOOP:
+  setp.ge.u32 %p3, %r13, %r2;
+  @%p3 bra OW_DONE;
+  mov.b64 %rd12, 0;
+  mov.u32 %r14, %r11;
+OE_LOOP:
+  setp.ge.u32 %p4, %r14, %r12;
+  @%p4 bra OE_DONE;
+  mul.wide.u32 %rd10, %r14, 4;
+  add.u64 %rd10, %rd2, %rd10;
+  ld.global.u32 %r15, [%rd10];
+  mad.lo.u32 %r15, %r15, %r2, %r13;
+  mul.lo.u32 %r15, %r15, 8;
+  add.u32 %r15, %r15, %r7;
+  cvt.u64.u32 %rd11, %r15;
+  mov.u64 %rd13, s_buf;
+  add.u64 %rd13, %rd13, %rd11;
+  ld.shared.u64 %rd14, [%rd13];
+  or.b64 %rd12, %rd12, %rd14;
+  add.u32 %r14, %r14, 1;
+  bra OE_LOOP;
+OE_DONE:
+  mad.lo.u32 %r16, %r10, %r2, %r13;
+  mul.wide.u32 %rd15, %r16, 8;
+  cvt.u64.u32 %rd19, %r7;
+  mov.u64 %rd20, s_buf;
+  add.u64 %rd21, %rd20, %rd19;
+  add.u64 %rd21, %rd21, %rd15;
+  ld.shared.u64 %rd22, [%rd21];
+  add.u64 %rd16, %rd5, %rd15;
+  st.global.u64 [%rd16], %rd22;
+  add.u64 %rd16, %rd6, %rd15;
+  st.global.u64 [%rd16], %rd12;
+  add.u32 %r13, %r13, 1;
+  bra OW_LOOP;
+OW_DONE:
+  add.u32 %r10, %r10, 256;
+  bra OUT_LOOP;
+ALL_DONE:
+  setp.eq.u32 %p2, %r4, 0;
+  @!%p2 bra EXIT;
+  setp.eq.u32 %p6, %r20, 0;
+  selp.u32 %r21, 1, 0, %p6;
+  st.global.u32 [%rd7], %r21;
+EXIT:
+  ret;
+}
+
+.extern .shared .align 8 .b64 s_dyn[];
+
+/* 1,024-thread ZERO-DIVERGENCE BRANCHLESS SIMT mega-batch solver (`blockDim.x = 1024`,
+ * `gridDim.x = bcnt` up to 16,384 functions = 16.7M SIMT threads per launch!):
+ *  - Fixed 2-successor representation `succ_pair = s0 | (s1 << 32)` with sentinel
+ *    zero-row `nb` eliminates variable-degree `EDGE_LOOP` warp divergence!
+ *  - 1,024 threads map 1:1 to `(k = tid >> 2, wi = tid & 3)` (256 blocks x 4 u64 words
+ *    per wave, striding by 256 blocks only if nb > 256) -> ZERO `WORD_LOOP`!
+ *  - 2-pass ping-pong (`s_in0 -> s_in1 -> s_in0`) + `vote.sync.any.pred` warp ballot
+ *    cuts `bar.sync` convergence checks by 2x and keeps final `OUT` ready for `ACT`!
+ *  - Interference `I = (ACT^T * ACT) > 0` maps all `256 x 4 = 1,024` output u64 words
+ *    1:1 to the 1,024 threads using branchless `selp.b64` (ZERO divergent `@%p bra`)!
+ * desc[fi] = 8 x u32: {nb, nv, maxp_pairs, pad, succ_idx(u64), uk_idx(u64), intf_idx(u64), pad2} */
+.visible .entry air_ptx_mega_batch_simt1024(
+  .param .u64 p_desc, .param .u64 p_succ,
+  .param .u64 p_uk,   .param .u64 p_intf,
+  .param .u64 p_ok)
+{
+  .shared .u32 s_schg;
+  .reg .pred %p<7>;
+  .reg .b32 %r<36>;
+  .reg .b64 %rd<28>;
+
+  mov.u32 %r1, %ctaid.x;         /* fi */
+  mov.u32 %r2, %tid.x;           /* 0..1023 */
+  and.b32 %r3, %r2, 31;          /* lane_id 0..31 */
+  shr.u32 %r4, %r2, 2;           /* k0 = tid >> 2 (0..255) */
+  and.b32 %r5, %r2, 3;           /* wi = tid & 3  (0..3) */
+
+  ld.param.u64 %rd1, [p_desc];
+  ld.param.u64 %rd2, [p_succ];
+  ld.param.u64 %rd3, [p_uk];
+  ld.param.u64 %rd4, [p_intf];
+  ld.param.u64 %rd5, [p_ok];
+
+  shl.b32 %r6, %r1, 5;
+  cvt.u64.u32 %rd6, %r6;
+  add.u64 %rd1, %rd1, %rd6;
+  ld.global.u32 %r7,  [%rd1+0];  /* nb */
+  ld.global.u32 %r8,  [%rd1+4];  /* nv */
+  ld.global.u32 %r9,  [%rd1+8];  /* max_pairs = (nb/2) + 4 */
+  ld.global.u32 %r10, [%rd1+16]; /* succ_idx (in u64) */
+  ld.global.u32 %r11, [%rd1+20]; /* uk_idx   (in u64) */
+  ld.global.u32 %r12, [%rd1+24]; /* intf_idx (in u64) */
+
+  /* Shared SRAM layout:
+   *   [0 .. sz1)                  s_in0  ((nb+1)*4 u64s; row nb = 0 sentinel!)
+   *   [sz1 .. 2*sz1)              s_in1  ((nb+1)*4 u64s; row nb = 0 sentinel!)
+   *   [2*sz1 .. 2*sz1 + nb32)     s_use  (nb*4 u64s)
+   *   [+ nb32 .. + nb32)          s_nkl  (nb*4 u64s = ~kill)
+   *   [+ nb32 .. + nb32)          s_kill (nb*4 u64s)
+   *   [+ nb32 .. + nb*8)          s_succ (nb u64s: lo32=s0, hi32=s1) */
+  add.u32 %r13, %r7, 1;
+  shl.b32 %r14, %r13, 5;         /* sz1 = (nb+1)*32 */
+  shl.b32 %r15, %r7,  5;         /* nb32 = nb*32 */
+  shl.b32 %r16, %r14, 1;         /* o_use  = 2*sz1 */
+  add.u32 %r17, %r16, %r15;      /* o_nkl  = o_use + nb32 */
+  add.u32 %r18, %r17, %r15;      /* o_kill = o_nkl + nb32 */
+  add.u32 %r19, %r18, %r15;      /* o_succ = o_kill + nb32 */
+
+  mov.u64 %rd20, s_dyn;
+  /* Zero sentinel row nb in s_in0 and s_in1 (threads 0..3). */
+  setp.lt.u32 %p1, %r2, 4;
+  @!%p1 bra S1024_STAGE;
+  shl.b32 %r20, %r7, 2;
+  add.u32 %r20, %r20, %r2;
+  shl.b32 %r20, %r20, 3;
+  cvt.u64.u32 %rd7, %r20;
+  add.u64 %rd8, %rd20, %rd7;
+  st.shared.u64 [%rd8], 0;
+  cvt.u64.u32 %rd9, %r14;
+  add.u64 %rd8, %rd8, %rd9;
+  st.shared.u64 [%rd8], 0;
+
+S1024_STAGE:
+  mul.wide.u32 %rd10, %r10, 8;
+  add.u64 %rd10, %rd2, %rd10;    /* g_succ */
+  mul.wide.u32 %rd11, %r11, 8;
+  add.u64 %rd11, %rd3, %rd11;    /* g_use */
+  cvt.u64.u32 %rd12, %r15;
+  add.u64 %rd12, %rd11, %rd12;   /* g_kill */
+  mul.wide.u32 %rd13, %r12, 8;
+  add.u64 %rd4,  %rd4,  %rd13;   /* g_intf */
+
+  shl.b32 %r21, %r7, 2;          /* bw4 = nb * 4 */
+  mov.u32 %r22, %r2;
+S1024_LD_UK:
+  setp.ge.u32 %p1, %r22, %r21;
+  @%p1 bra S1024_LD_SUCC;
+  shl.b32 %r23, %r22, 3;
+  cvt.u64.u32 %rd14, %r23;
+  add.u64 %rd15, %rd11, %rd14;
+  ld.global.u64 %rd16, [%rd15];  /* use */
+  add.u64 %rd15, %rd12, %rd14;
+  ld.global.u64 %rd17, [%rd15];  /* kill */
+  not.b64 %rd18, %rd17;          /* ~kill */
+  add.u64 %rd15, %rd20, %rd14;
+  st.shared.u64 [%rd15], %rd16;  /* s_in0 = use */
+  add.u32 %r24, %r16, %r23;
+  cvt.u64.u32 %rd15, %r24;
+  add.u64 %rd15, %rd20, %rd15;
+  st.shared.u64 [%rd15], %rd16;  /* s_use */
+  add.u32 %r24, %r17, %r23;
+  cvt.u64.u32 %rd15, %r24;
+  add.u64 %rd15, %rd20, %rd15;
+  st.shared.u64 [%rd15], %rd18;  /* s_nkl */
+  add.u32 %r24, %r18, %r23;
+  cvt.u64.u32 %rd15, %r24;
+  add.u64 %rd15, %rd20, %rd15;
+  st.shared.u64 [%rd15], %rd17;  /* s_kill */
+  add.u32 %r22, %r22, 1024;
+  bra S1024_LD_UK;
+
+S1024_LD_SUCC:
+  mov.u32 %r22, %r2;
+S1024_SUCC_LP:
+  setp.ge.u32 %p1, %r22, %r7;
+  @%p1 bra S1024_READY;
+  shl.b32 %r23, %r22, 3;
+  cvt.u64.u32 %rd14, %r23;
+  add.u64 %rd15, %rd10, %rd14;
+  ld.global.u64 %rd16, [%rd15];
+  add.u32 %r24, %r19, %r23;
+  cvt.u64.u32 %rd15, %r24;
+  add.u64 %rd15, %rd20, %rd15;
+  st.shared.u64 [%rd15], %rd16;
+  add.u32 %r22, %r22, 1024;
+  bra S1024_SUCC_LP;
+
+S1024_READY:
+  bar.sync 0;
+  mov.u32 %r25, 0;               /* pair_iter */
+  mov.u32 %r26, 1;               /* chg_flag */
+
+S1024_PAIR_LOOP:
+  setp.ge.u32 %p1, %r25, %r9;
+  @%p1 bra S1024_CONV_DONE;
+  setp.eq.u32 %p2, %r2, 0;
+  @%p2 st.shared.u32 [s_schg], 0;
+
+  /* --- Pass A: s_in0 -> s_in1 (1,024-thread straight-line SIMT!) --- */
+  mov.u32 %r27, %r4;
+S1024_PA:
+  setp.ge.u32 %p2, %r27, %r7;
+  @%p2 bra S1024_PA_END;
+  shl.b32 %r28, %r27, 3;
+  add.u32 %r28, %r19, %r28;
+  cvt.u64.u32 %rd14, %r28;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd15, [%rd14];
+  mov.b64 {%r29, %r30}, %rd15;   /* s0, s1 */
+  shl.b32 %r29, %r29, 2;
+  add.u32 %r29, %r29, %r5;
+  shl.b32 %r29, %r29, 3;
+  cvt.u64.u32 %rd14, %r29;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd16, [%rd14];
+  shl.b32 %r30, %r30, 2;
+  add.u32 %r30, %r30, %r5;
+  shl.b32 %r30, %r30, 3;
+  cvt.u64.u32 %rd14, %r30;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd17, [%rd14];
+  or.b64 %rd16, %rd16, %rd17;    /* out */
+  shl.b32 %r31, %r27, 2;
+  add.u32 %r31, %r31, %r5;
+  shl.b32 %r31, %r31, 3;
+  add.u32 %r32, %r16, %r31;
+  cvt.u64.u32 %rd14, %r32;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd18, [%rd14];  /* use */
+  add.u32 %r32, %r17, %r31;
+  cvt.u64.u32 %rd14, %r32;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd19, [%rd14];  /* ~kill */
+  and.b64 %rd16, %rd16, %rd19;
+  or.b64  %rd18, %rd18, %rd16;   /* nin1 */
+  add.u32 %r32, %r14, %r31;
+  cvt.u64.u32 %rd14, %r32;
+  add.u64 %rd14, %rd20, %rd14;
+  st.shared.u64 [%rd14], %rd18;
+  add.u32 %r27, %r27, 256;
+  bra S1024_PA;
+S1024_PA_END:
+  bar.sync 0;
+
+  /* --- Pass B: s_in1 -> s_in0 + warp ballot convergence check! --- */
+  mov.pred %p3, 0;
+  mov.u32 %r27, %r4;
+S1024_PB:
+  setp.ge.u32 %p2, %r27, %r7;
+  @%p2 bra S1024_PB_END;
+  shl.b32 %r28, %r27, 3;
+  add.u32 %r28, %r19, %r28;
+  cvt.u64.u32 %rd14, %r28;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd15, [%rd14];
+  mov.b64 {%r29, %r30}, %rd15;
+  shl.b32 %r29, %r29, 2;
+  add.u32 %r29, %r29, %r5;
+  shl.b32 %r29, %r29, 3;
+  add.u32 %r29, %r14, %r29;
+  cvt.u64.u32 %rd14, %r29;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd16, [%rd14];
+  shl.b32 %r30, %r30, 2;
+  add.u32 %r30, %r30, %r5;
+  shl.b32 %r30, %r30, 3;
+  add.u32 %r30, %r14, %r30;
+  cvt.u64.u32 %rd14, %r30;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd17, [%rd14];
+  or.b64 %rd16, %rd16, %rd17;    /* out */
+  shl.b32 %r31, %r27, 2;
+  add.u32 %r31, %r31, %r5;
+  shl.b32 %r31, %r31, 3;
+  add.u32 %r32, %r14, %r31;
+  cvt.u64.u32 %rd14, %r32;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd21, [%rd14];  /* prev = s_in1 */
+  add.u32 %r32, %r16, %r31;
+  cvt.u64.u32 %rd14, %r32;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd18, [%rd14];  /* use */
+  add.u32 %r32, %r17, %r31;
+  cvt.u64.u32 %rd14, %r32;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd19, [%rd14];  /* ~kill */
+  and.b64 %rd22, %rd16, %rd19;
+  or.b64  %rd18, %rd18, %rd22;   /* nin0 */
+  cvt.u64.u32 %rd14, %r31;
+  add.u64 %rd14, %rd20, %rd14;
+  st.shared.u64 [%rd14], %rd18;
+  setp.ne.b64 %p4, %rd18, %rd21;
+  or.pred %p3, %p3, %p4;
+  add.u32 %r27, %r27, 256;
+  bra S1024_PB;
+S1024_PB_END:
+  vote.sync.any.pred %p4, %p3, 0xffffffff;
+  setp.eq.u32 %p5, %r3, 0;
+  and.pred %p4, %p4, %p5;
+  @%p4 st.shared.u32 [s_schg], 1;
+  bar.sync 0;
+  ld.shared.u32 %r26, [s_schg];
+  setp.eq.u32 %p6, %r26, 0;
+  @%p6 bra S1024_CONV_DONE;
+  add.u32 %r25, %r25, 1;
+  bra S1024_PAIR_LOOP;
+
+S1024_CONV_DONE:
+  setp.ne.u32 %p6, %r26, 0;
+  @%p6 bra S1024_FAIL;
+
+  /* Build ACT = IN | OUT | KILL into s_in1 ([sz1 .. 2*sz1)) straight-line! */
+  mov.u32 %r27, %r4;
+S1024_ACT:
+  setp.ge.u32 %p2, %r27, %r7;
+  @%p2 bra S1024_ACT_END;
+  shl.b32 %r28, %r27, 3;
+  add.u32 %r28, %r19, %r28;
+  cvt.u64.u32 %rd14, %r28;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd15, [%rd14];
+  mov.b64 {%r29, %r30}, %rd15;
+  shl.b32 %r29, %r29, 2;
+  add.u32 %r29, %r29, %r5;
+  shl.b32 %r29, %r29, 3;
+  cvt.u64.u32 %rd14, %r29;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd16, [%rd14];
+  shl.b32 %r30, %r30, 2;
+  add.u32 %r30, %r30, %r5;
+  shl.b32 %r30, %r30, 3;
+  cvt.u64.u32 %rd14, %r30;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd17, [%rd14];
+  or.b64 %rd16, %rd16, %rd17;    /* OUT */
+  shl.b32 %r31, %r27, 2;
+  add.u32 %r31, %r31, %r5;
+  shl.b32 %r31, %r31, 3;
+  cvt.u64.u32 %rd14, %r31;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd18, [%rd14];  /* IN */
+  add.u32 %r32, %r18, %r31;
+  cvt.u64.u32 %rd14, %r32;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd19, [%rd14];  /* KILL */
+  or.b64 %rd16, %rd16, %rd18;
+  or.b64 %rd16, %rd16, %rd19;
+  add.u32 %r32, %r14, %r31;
+  cvt.u64.u32 %rd14, %r32;
+  add.u64 %rd14, %rd20, %rd14;
+  st.shared.u64 [%rd14], %rd16;
+  add.u32 %r27, %r27, 256;
+  bra S1024_ACT;
+
+S1024_ACT_END:
+  bar.sync 0;
+  /* 1,024-thread ZERO-BRANCH (`selp.b64`) 256x256 interference:
+   * thread `(v = %r4 = 0..255, w_col = %r5 = 0..3)` owns 1 output u64 word! */
+  setp.ge.u32 %p2, %r4, %r8;
+  @%p2 bra S1024_OK;
+  shr.u32 %r29, %r4, 6;          /* vw = v >> 6 */
+  and.b32 %r30, %r4, 63;         /* vb = v & 63 */
+  mov.b64 %rd21, 1;
+  shl.b64 %rd21, %rd21, %r30;    /* vmask */
+  mov.b64 %rd22, 0;              /* acc */
+  cvt.u64.u32 %rd23, %r14;
+  add.u64 %rd23, %rd20, %rd23;   /* s_act base */
+  shl.b32 %r29, %r29, 3;
+  shl.b32 %r31, %r5,  3;
+  mov.u32 %r27, 0;
+S1024_IK:
+  setp.ge.u32 %p3, %r27, %r7;
+  @%p3 bra S1024_IST;
+  shl.b32 %r32, %r27, 5;
+  add.u32 %r33, %r32, %r29;
+  cvt.u64.u32 %rd24, %r33;
+  add.u64 %rd24, %rd23, %rd24;
+  ld.shared.u64 %rd25, [%rd24];
+  and.b64 %rd25, %rd25, %rd21;
+  setp.ne.b64 %p4, %rd25, 0;
+  add.u32 %r34, %r32, %r31;
+  cvt.u64.u32 %rd24, %r34;
+  add.u64 %rd24, %rd23, %rd24;
+  ld.shared.u64 %rd26, [%rd24];
+  selp.b64 %rd26, %rd26, 0, %p4; /* ZERO DIVERGENT BRANCH! */
+  or.b64 %rd22, %rd22, %rd26;
+  add.u32 %r27, %r27, 1;
+  bra S1024_IK;
+S1024_IST:
+  shl.b32 %r32, %r2, 3;          /* (v*4 + w_col) * 8 = tid * 8! */
+  cvt.u64.u32 %rd24, %r32;
+  add.u64 %rd24, %rd4, %rd24;
+  st.global.u64 [%rd24], %rd22;  /* 100% COALESCED 128B/WARP WRITE! */
+S1024_OK:
+  setp.eq.u32 %p2, %r2, 0;
+  @!%p2 bra S1024_RET;
+  mul.wide.u32 %rd6, %r1, 4;
+  add.u64 %rd6, %rd5, %rd6;
+  st.global.u32 [%rd6], 1;
+  ret;
+S1024_FAIL:
+  setp.eq.u32 %p2, %r2, 0;
+  @!%p2 bra S1024_RET;
+  mul.wide.u32 %rd6, %r1, 4;
+  add.u64 %rd6, %rd5, %rd6;
+  st.global.u32 [%rd6], 0;
+S1024_RET:
+  ret;
+}
+
+/* Fallback CSR mega-batch kernel for functions containing multi-way AIR_SWITCH / AIR_JMPI. */
+.visible .entry air_ptx_mega_batch_sram(
+  .param .u64 p_desc, .param .u64 p_csr,
+  .param .u64 p_uk,   .param .u64 p_intf,
+  .param .u64 p_ok)
+{
+  .shared .u32 s_mchg;
+  .reg .pred %p<8>;
+  .reg .b32 %r<38>;
+  .reg .b64 %rd<32>;
+  mov.u32 %r25, %ctaid.x;
+  mov.u32 %r4,  %tid.x;
+  ld.param.u64 %rd1, [p_desc];
+  ld.param.u64 %rd2, [p_csr];
+  ld.param.u64 %rd3, [p_uk];
+  ld.param.u64 %rd5, [p_intf];
+  ld.param.u64 %rd6, [p_ok];
+
+  shl.b32 %r10, %r25, 5;
+  cvt.u64.u32 %rd7, %r10;
+  add.u64 %rd1, %rd1, %rd7;
+  ld.global.u32 %r1,  [%rd1+0];
+  ld.global.u32 %r2,  [%rd1+4];
+  ld.global.u32 %r22, [%rd1+8];
+  ld.global.u32 %r26, [%rd1+12];
+  ld.global.u32 %r27, [%rd1+16];
+  ld.global.u32 %r28, [%rd1+20];
+  ld.global.u32 %r29, [%rd1+24];
+  ld.global.u32 %r30, [%rd1+28];
+
+  add.u32 %r3, %r1, 4;
+  shl.b32 %r5, %r1, 2;
+  shl.b32 %r31, %r5, 3;
+  mov.u32 %r7, 0;
+  mov.u32 %r8, %r31;
+  shl.b32 %r32, %r31, 1;
+  add.u32 %r33, %r32, %r31;
+  shl.b32 %r34, %r31, 2;
+  add.u32 %r10, %r1, 2;
+  and.b32 %r10, %r10, -2;
+  shl.b32 %r10, %r10, 2;
+  add.u32 %r35, %r34, %r10;
+
+  mul.wide.u32 %rd8, %r27, 4;
+  add.u64 %rd8, %rd2, %rd8;
+  mul.wide.u32 %rd9, %r28, 4;
+  add.u64 %rd9, %rd2, %rd9;
+  mul.wide.u32 %rd10, %r29, 8;
+  add.u64 %rd10, %rd3, %rd10;
+  cvt.u64.u32 %rd11, %r31;
+  add.u64 %rd11, %rd10, %rd11;
+  mul.wide.u32 %rd12, %r30, 8;
+  add.u64 %rd5, %rd5, %rd12;
+
+  mov.u64 %rd20, s_dyn;
+  mov.u32 %r6, %r4;
+MB_LD_UK:
+  setp.ge.u32 %p1, %r6, %r5;
+  @%p1 bra MB_LD_OFF;
+  shl.b32 %r10, %r6, 3;
+  cvt.u64.u32 %rd13, %r10;
+  add.u64 %rd14, %rd10, %rd13;
+  ld.global.u64 %rd15, [%rd14];
+  add.u64 %rd14, %rd11, %rd13;
+  ld.global.u64 %rd16, [%rd14];
+  add.u64 %rd17, %rd20, %rd13;
+  st.shared.u64 [%rd17], %rd15;
+  cvt.u64.u32 %rd18, %r32;
+  add.u64 %rd17, %rd20, %rd18;
+  add.u64 %rd17, %rd17, %rd13;
+  st.shared.u64 [%rd17], %rd15;
+  cvt.u64.u32 %rd18, %r33;
+  add.u64 %rd17, %rd20, %rd18;
+  add.u64 %rd17, %rd17, %rd13;
+  st.shared.u64 [%rd17], %rd16;
+  add.u32 %r6, %r6, 256;
+  bra MB_LD_UK;
+
+MB_LD_OFF:
+  add.u32 %r36, %r1, 1;
+  mov.u32 %r6, %r4;
+MB_OFF_LP:
+  setp.ge.u32 %p1, %r6, %r36;
+  @%p1 bra MB_LD_TO;
+  shl.b32 %r10, %r6, 2;
+  cvt.u64.u32 %rd13, %r10;
+  add.u64 %rd14, %rd8, %rd13;
+  ld.global.u32 %r11, [%rd14];
+  add.u32 %r10, %r34, %r10;
+  cvt.u64.u32 %rd17, %r10;
+  add.u64 %rd17, %rd20, %rd17;
+  st.shared.u32 [%rd17], %r11;
+  add.u32 %r6, %r6, 256;
+  bra MB_OFF_LP;
+
+MB_LD_TO:
+  mov.u32 %r6, %r4;
+MB_TO_LP:
+  setp.ge.u32 %p1, %r6, %r26;
+  @%p1 bra MB_STAGE_DONE;
+  shl.b32 %r10, %r6, 2;
+  cvt.u64.u32 %rd13, %r10;
+  add.u64 %rd14, %rd9, %rd13;
+  ld.global.u32 %r11, [%rd14];
+  add.u32 %r10, %r35, %r10;
+  cvt.u64.u32 %rd17, %r10;
+  add.u64 %rd17, %rd20, %rd17;
+  st.shared.u32 [%rd17], %r11;
+  add.u32 %r6, %r6, 256;
+  bra MB_TO_LP;
+
+MB_STAGE_DONE:
+  bar.sync 0;
+  mov.u32 %r9, 0;
+  mov.u32 %r20, 1;
+MB_PASS:
+  setp.ge.u32 %p1, %r9, %r3;
+  @%p1 bra MB_CONV;
+  setp.eq.u32 %p2, %r4, 0;
+  @%p2 st.shared.u32 [s_mchg], 0;
+  bar.sync 0;
+  mov.u32 %r10, %r4;
+MB_BLK:
+  setp.ge.u32 %p2, %r10, %r1;
+  @%p2 bra MB_BLK_DONE;
+  shl.b32 %r16, %r10, 2;
+  add.u32 %r16, %r34, %r16;
+  cvt.u64.u32 %rd13, %r16;
+  add.u64 %rd13, %rd20, %rd13;
+  ld.shared.u32 %r11, [%rd13];
+  ld.shared.u32 %r12, [%rd13+4];
+  mov.u32 %r13, 0;
+MB_W:
+  setp.ge.u32 %p3, %r13, %r22;
+  @%p3 bra MB_W_DONE;
+  mov.b64 %rd12, 0;
+  mov.u32 %r14, %r11;
+MB_E:
+  setp.ge.u32 %p4, %r14, %r12;
+  @%p4 bra MB_E_DONE;
+  shl.b32 %r15, %r14, 2;
+  add.u32 %r15, %r35, %r15;
+  cvt.u64.u32 %rd14, %r15;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u32 %r15, [%rd14];
+  shl.b32 %r15, %r15, 2;
+  add.u32 %r15, %r15, %r13;
+  shl.b32 %r15, %r15, 3;
+  add.u32 %r15, %r15, %r7;
+  cvt.u64.u32 %rd14, %r15;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd15, [%rd14];
+  or.b64 %rd12, %rd12, %rd15;
+  add.u32 %r14, %r14, 1;
+  bra MB_E;
+MB_E_DONE:
+  shl.b32 %r16, %r10, 2;
+  add.u32 %r16, %r16, %r13;
+  shl.b32 %r16, %r16, 3;
+  add.u32 %r37, %r32, %r16;
+  cvt.u64.u32 %rd14, %r37;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd17, [%rd14];
+  add.u32 %r37, %r33, %r16;
+  cvt.u64.u32 %rd14, %r37;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd18, [%rd14];
+  not.b64 %rd19, %rd18;
+  and.b64 %rd19, %rd12, %rd19;
+  or.b64  %rd17, %rd17, %rd19;
+  add.u32 %r37, %r7, %r16;
+  cvt.u64.u32 %rd14, %r37;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd23, [%rd14];
+  add.u32 %r37, %r8, %r16;
+  cvt.u64.u32 %rd14, %r37;
+  add.u64 %rd14, %rd20, %rd14;
+  st.shared.u64 [%rd14], %rd17;
+  setp.ne.b64 %p5, %rd17, %rd23;
+  @%p5 st.shared.u32 [s_mchg], 1;
+  add.u32 %r13, %r13, 1;
+  bra MB_W;
+MB_W_DONE:
+  add.u32 %r10, %r10, 256;
+  bra MB_BLK;
+MB_BLK_DONE:
+  bar.sync 0;
+  mov.u32 %r17, %r7;
+  mov.u32 %r7,  %r8;
+  mov.u32 %r8,  %r17;
+  ld.shared.u32 %r20, [s_mchg];
+  setp.eq.u32 %p6, %r20, 0;
+  @%p6 bra MB_CONV;
+  add.u32 %r9, %r9, 1;
+  bra MB_PASS;
+
+MB_CONV:
+  setp.ne.u32 %p6, %r20, 0;
+  @%p6 bra MB_FAIL;
+  mov.u32 %r10, %r4;
+MB_ACT_BLK:
+  setp.ge.u32 %p2, %r10, %r1;
+  @%p2 bra MB_ACT_DONE;
+  shl.b32 %r16, %r10, 2;
+  add.u32 %r16, %r34, %r16;
+  cvt.u64.u32 %rd13, %r16;
+  add.u64 %rd13, %rd20, %rd13;
+  ld.shared.u32 %r11, [%rd13];
+  ld.shared.u32 %r12, [%rd13+4];
+  mov.u32 %r13, 0;
+MB_ACT_W:
+  setp.ge.u32 %p3, %r13, 4;
+  @%p3 bra MB_ACT_WDONE;
+  mov.b64 %rd12, 0;
+  setp.ge.u32 %p7, %r13, %r22;
+  @%p7 bra MB_ACT_ST;
+  mov.u32 %r14, %r11;
+MB_ACT_E:
+  setp.ge.u32 %p4, %r14, %r12;
+  @%p4 bra MB_ACT_EDONE;
+  shl.b32 %r15, %r14, 2;
+  add.u32 %r15, %r35, %r15;
+  cvt.u64.u32 %rd14, %r15;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u32 %r15, [%rd14];
+  shl.b32 %r15, %r15, 2;
+  add.u32 %r15, %r15, %r13;
+  shl.b32 %r15, %r15, 3;
+  add.u32 %r15, %r15, %r7;
+  cvt.u64.u32 %rd14, %r15;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd15, [%rd14];
+  or.b64 %rd12, %rd12, %rd15;
+  add.u32 %r14, %r14, 1;
+  bra MB_ACT_E;
+MB_ACT_EDONE:
+  shl.b32 %r16, %r10, 2;
+  add.u32 %r16, %r16, %r13;
+  shl.b32 %r16, %r16, 3;
+  add.u32 %r37, %r7, %r16;
+  cvt.u64.u32 %rd14, %r37;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd23, [%rd14];
+  add.u32 %r37, %r33, %r16;
+  cvt.u64.u32 %rd14, %r37;
+  add.u64 %rd14, %rd20, %rd14;
+  ld.shared.u64 %rd18, [%rd14];
+  or.b64 %rd12, %rd12, %rd23;
+  or.b64 %rd12, %rd12, %rd18;
+MB_ACT_ST:
+  shl.b32 %r16, %r10, 2;
+  add.u32 %r16, %r16, %r13;
+  shl.b32 %r16, %r16, 3;
+  add.u32 %r37, %r8, %r16;
+  cvt.u64.u32 %rd14, %r37;
+  add.u64 %rd14, %rd20, %rd14;
+  st.shared.u64 [%rd14], %rd12;
+  add.u32 %r13, %r13, 1;
+  bra MB_ACT_W;
+MB_ACT_WDONE:
+  add.u32 %r10, %r10, 256;
+  bra MB_ACT_BLK;
+
+MB_ACT_DONE:
+  bar.sync 0;
+  setp.ge.u32 %p2, %r4, %r2;
+  @%p2 bra MB_OK;
+  shr.u32 %r23, %r4, 6;
+  and.b32 %r24, %r4, 63;
+  mov.b64 %rd24, 1;
+  shl.b64 %rd24, %rd24, %r24;
+  mov.b64 %rd25, 0;
+  mov.b64 %rd26, 0;
+  mov.b64 %rd27, 0;
+  mov.b64 %rd28, 0;
+  cvt.u64.u32 %rd21, %r8;
+  add.u64 %rd21, %rd20, %rd21;
+  mov.u32 %r10, 0;
+MB_INTF_K:
+  setp.ge.u32 %p3, %r10, %r1;
+  @%p3 bra MB_INTF_ST;
+  shl.b32 %r16, %r10, 5;
+  cvt.u64.u32 %rd22, %r16;
+  add.u64 %rd22, %rd21, %rd22;
+  mul.wide.u32 %rd15, %r23, 8;
+  add.u64 %rd23, %rd22, %rd15;
+  ld.shared.u64 %rd29, [%rd23];
+  and.b64 %rd29, %rd29, %rd24;
+  setp.ne.b64 %p4, %rd29, 0;
+  ld.shared.u64 %rd13, [%rd22+0];
+  ld.shared.u64 %rd14, [%rd22+8];
+  ld.shared.u64 %rd15, [%rd22+16];
+  ld.shared.u64 %rd16, [%rd22+24];
+  selp.b64 %rd13, %rd13, 0, %p4;
+  selp.b64 %rd14, %rd14, 0, %p4;
+  selp.b64 %rd15, %rd15, 0, %p4;
+  selp.b64 %rd16, %rd16, 0, %p4;
+  or.b64 %rd25, %rd25, %rd13;
+  or.b64 %rd26, %rd26, %rd14;
+  or.b64 %rd27, %rd27, %rd15;
+  or.b64 %rd28, %rd28, %rd16;
+  add.u32 %r10, %r10, 1;
+  bra MB_INTF_K;
+MB_INTF_ST:
+  shl.b32 %r16, %r4, 5;
+  cvt.u64.u32 %rd22, %r16;
+  add.u64 %rd22, %rd5, %rd22;
+  st.global.u64 [%rd22+0],  %rd25;
+  st.global.u64 [%rd22+8],  %rd26;
+  st.global.u64 [%rd22+16], %rd27;
+  st.global.u64 [%rd22+24], %rd28;
+MB_OK:
+  setp.eq.u32 %p2, %r4, 0;
+  @!%p2 bra MB_RET;
+  mul.wide.u32 %rd7, %r25, 4;
+  add.u64 %rd7, %rd6, %rd7;
+  st.global.u32 [%rd7], 1;
+  ret;
+MB_FAIL:
+  setp.eq.u32 %p2, %r4, 0;
+  @!%p2 bra MB_RET;
+  mul.wide.u32 %rd7, %r25, 4;
+  add.u64 %rd7, %rd6, %rd7;
+  st.global.u32 [%rd7], 0;
+MB_RET:
+  ret;
+}

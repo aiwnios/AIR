@@ -909,6 +909,10 @@ typedef struct AirFunction {
   unsigned nobj_facts, obj_fact_cap;
   AirCallEffect *call_effects; /* parallel to calls[0..ncall_effects) */
   unsigned ncall_effects, call_effect_cap;
+  /* Optional borrowed precomputed 256-var interference matrix (uint64_t (*)[4])
+   * populated by mega-batch coprocessor compilation (`air_compile_batch`). */
+  const void *precomputed_interf;
+  unsigned precomputed_interf_nv;
 } AirFunction;
 
 /* Typed consumers do not infer features from ISA. A zero feature record

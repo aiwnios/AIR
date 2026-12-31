@@ -44,6 +44,7 @@ cc_library(
     textual_hdrs = [
         ":air_generate_rewrite_rules",
         "include/air/bootstrap/rewrite_expr.inc",
+        "include/air/cuda_coproc.ptx",
         "include/air/generated/rv64_storage_opcodes.inc",
     ],
     # One catalog, one generator, two embeddings: the build-tree C by default
