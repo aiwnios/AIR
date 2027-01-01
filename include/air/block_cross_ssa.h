@@ -56,6 +56,7 @@ typedef struct {
   unsigned fp_phi_n;
   AirCrossRequest *request;
   const AirCrossSourceView *source_view;
+  uint8_t native_mask_gvn; /* selective, native bitwise mask identity only */
   AirCrossValue *value;
   AirCrossPhi *phi;
   AirCrossInput *input;
@@ -483,14 +484,31 @@ static inline int air_cross_literal(AirCross *x, unsigned id) {
   const AirValue *v = &x->f->v[id - 1];
   return v->op == AIR_IMM && !v->symbol_kind && !v->aux;
 }
+/* Numeric immediates with a folded integer-width tag have the same exact
+ * value bits for a typed 64-bit bitwise operation. The native selector also
+ * accepts these bits. Do not extend the general literal/rematerialization
+ * predicate: aux and symbol tags continue to veto that unrelated path. */
+static inline int air_cross_mask_literal(const AirValue *v) {
+  return v->op == AIR_IMM && !v->symbol_kind && !v->flags &&
+      air_int_width(v->type)==64 &&
+      (!v->aux || v->aux==1 || v->aux==2 || v->aux==4 || v->aux==8);
+}
+static inline int air_cross_mask_expr(const AirFunction *f,const AirValue *v) {
+  return v->op==AIR_AND && !v->aux && !v->flags && !v->symbol_kind &&
+      air_int_width(v->type)==64 && f->v[v->a].type==v->type &&
+      f->v[v->b].type==v->type && air_cross_mask_literal(&f->v[v->b]);
+}
 static inline void air_cross_number(AirCross *x, AirGvn *vn, uint32_t *last, uint32_t *prev,
                                     unsigned id) {
   AirCrossValue *d = x->value + id;
   const AirValue *v = x->f->v + id - 1;
   AirGvnKey key = {.op = v->op, .type = v->type};
-  if (air_cross_literal(x, id))
+  int full = x->request->gvn || x->request->pre;
+  int mask = x->native_mask_gvn && air_cross_mask_expr(x->f,v);
+  if ((full && air_cross_literal(x,id)) ||
+      (x->native_mask_gvn && air_cross_mask_literal(v)))
     key.imm = v->imm;
-  else if (air_cross_binary(v)) {
+  else if (mask || (full && air_cross_binary(v))) {
     key.lhs = x->value[v->a + 1].name;
     key.rhs = x->value[v->b + 1].name;
     if (air_op_commutes(v->op, v->aux) && key.lhs > key.rhs) {
@@ -504,7 +522,7 @@ static inline void air_cross_number(AirCross *x, AirGvn *vn, uint32_t *last, uin
   if (v->op == AIR_IMM)
     return;
   unsigned leader = air_cross_find(x, prev, last[d->name], d->block);
-  if (leader && x->request->gvn) {
+  if (leader && (x->request->gvn || mask)) {
     d->root = leader;
 
   } else {
@@ -566,7 +584,7 @@ static inline int air_cross_rename(AirCross *x) {
   /* With value numbering and PRE disabled, this walk only versions slots,
    * aliases and copies. No hash key, previous occurrence or leader is ever
    * read or written on that path. Do not reserve scratch for those tables. */
-  if (!x->request->gvn && !x->request->pre) h = ids = 0;
+  if (!x->request->gvn && !x->request->pre && !x->native_mask_gvn) h = ids = 0;
   AirGvn vn = {.mask = h ? h - 1 : 0};
   unsigned *buf = calloc(h + 2 * ids + m + 1 + x->np + f->nvars + g->off[n], sizeof *buf);
   if (!buf)
@@ -621,7 +639,7 @@ static inline int air_cross_rename(AirCross *x) {
       } else if (v->op == AIR_COPY && !v->aux && !v->symbol_kind && v->type == f->v[v->a].type) {
         d->root = x->value[v->a + 1].root;
         d->name = x->value[d->root].name;
-      } else if (x->request->gvn || x->request->pre)
+      } else if (x->request->gvn || x->request->pre || x->native_mask_gvn)
         air_cross_number(x, &vn, last, prev, id);
     }
     for (unsigned e = g->off[b]; e < g->off[b + 1]; e++)

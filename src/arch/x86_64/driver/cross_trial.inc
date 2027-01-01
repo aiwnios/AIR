@@ -119,6 +119,17 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
                               const AirCrossSourceView *view) {
   AirCrossRequest trial = *request;
   AirCross x = {.fp_mutable = !simd && f->is_aot ? f->v : NULL, .source_view = view};
+#if !AIR_X64_WIN64
+  const char *mask_gvn=getenv("AIR_X64_DISPATCH_MASK_GVN");
+  x.native_mask_gvn=mask_gvn&&!strcmp(mask_gvn,"1")&&!simd&&f->is_aot&&
+      trial.native_scalar_residency&&!trial.gvn&&!trial.pre&&air_flow_sparse_dispatch(f)&&
+      !f->npins&&!f->has_setjmp&&!f->x64_gnu_setjmp&&!f->x64_cfi&&
+      !f->abi_profile&&!f->x64_place_raw;
+  if(x.native_mask_gvn){
+    unsigned b=0;while(b<f->nb&&f->block[b].exit!=AIR_JMPI)++b;
+    x.native_mask_gvn=b<f->nb;
+  }
+#endif
   AirCrossLower l = {
     .project_hints = 1, .reuse_snapshots = air_cross_snapshot_enabled(f)
   };
