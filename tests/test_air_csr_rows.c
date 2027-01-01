@@ -1,0 +1,146 @@
+/* Shared finalized CSR row placement: independent fixedpoint and typed caller oracles. */
+#undef NDEBUG
+#include "air/ssa_csr_rows.h"
+#include <assert.h>
+#include <stdio.h>
+static uint64_t rng=0x5ca1ab1eULL;
+static uint32_t next(void){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;return (uint32_t)rng;}
+enum{MAXN=80,MAXE=MAXN*MAXN,MAXW=4};
+static void one(unsigned n,unsigned s,int reject){
+  unsigned nw=(s+63u)/64,words=n*nw;
+  uint8_t adj[MAXN][MAXN]={0},dfm[MAXN][MAXN]={0};
+  uint32_t off[MAXN+1]={0},roff[MAXN+1]={0},to[MAXE],from[MAXE],front[MAXN]={0},queue[MAXN];
+  uint8_t reachable[MAXN],queued[MAXN]={0};
+  AirPlacementDfLink df[MAXE+1];unsigned used=0,nt=0,nr=0;
+  for(unsigned b=0;b<n;b++)reachable[b]=b==0||next()%7!=0;
+  for(unsigned b=0;b<n;b++)for(unsigned t=0;t<n;t++){
+    if(reachable[b]&&!reachable[t])continue;
+    adj[b][t]=next()%11==0;
+    dfm[b][t]=reachable[b]&&reachable[t]&&next()%13==0;
+    if(dfm[b][t]){df[++used]=(AirPlacementDfLink){t,front[b]};front[b]=used;}
+  }
+  for(unsigned b=0;b<n;b++){off[b]=nt;roff[b]=nr;for(unsigned t=0;t<n;t++){
+    if(adj[b][t])to[nt++]=t;
+    if(adj[t][b])from[nr++]=t;
+  }}off[n]=nt;roff[n]=nr;
+  AirFlow g={.n=n,.off=off,.roff=roff,.to=to,.from=from,.queue=queue,.queued=queued,.reachable=reachable};
+  AirFunction f={.nb=n,.nvars=s,.is_aot=1};
+  AirCsrPlacementRows r={0};assert(air_csr_rows_open(&r,&f,&g,front,df,UINT32_MAX));
+  uint64_t def[MAXN*MAXW]={0},gen[MAXN*MAXW]={0},live[MAXN*MAXW]={0},phi[MAXN*MAXW]={0};
+  for(unsigned b=0;b<n;b++)if(reachable[b])for(unsigned a=0;a<s;a++){
+    unsigned i=b*nw+(a>>6);uint64_t bit=UINT64_C(1)<<(a&63);
+    if(next()%21==0)def[i]|=bit;
+    if(next()%17==0)gen[i]|=bit;
+  }
+  memcpy(r.def,def,words*8);memcpy(r.live,gen,words*8);memcpy(live,gen,words*8);
+  int change;do{change=0;for(unsigned b=0;b<n;b++)if(reachable[b])for(unsigned t=0;t<n;t++)
+    if(adj[b][t])for(unsigned w=0;w<nw;w++){unsigned i=b*nw+w,j=t*nw+w;
+      uint64_t v=live[i]|(live[j]&~def[i]);change|=v!=live[i];live[i]=v;
+    }}while(change);
+  uint64_t rejected[MAXW]={0};
+  if(reject){memcpy(rejected,live,nw*8);for(unsigned i=0;i<words;i++){live[i]&=~rejected[i%nw];def[i]&=~rejected[i%nw];}}
+  do{change=0;for(unsigned b=0;b<n;b++)for(unsigned t=0;t<n;t++)if(dfm[b][t])for(unsigned w=0;w<nw;w++){
+    unsigned i=b*nw+w,j=t*nw+w;uint64_t v=phi[j]|((def[i]|phi[i])&live[j]);change|=v!=phi[j];phi[j]=v;
+  }}while(change);
+  assert(air_csr_rows_solve(&r,reject));
+  assert(!memcmp(r.live,live,words*8));assert(!memcmp(r.phi,phi,words*8));assert(!memcmp(r.rejected,rejected,nw*8));
+  for(unsigned b=0;b<n;b++)assert(!queued[b]);
+  air_csr_rows_close(&r);
+  assert(air_csr_rows_open(&r,&f,&g,front,df,0));memcpy(r.live,gen,words*8);r.live[0]|=1;
+  assert(!air_csr_rows_solve(&r,reject));for(unsigned b=0;b<n;b++)assert(!queued[b]);air_csr_rows_close(&r);
+}
+
+#include "air/block_ssa_ir.h"
+#include "air/block_cross_ssa.h"
+#include <assert.h>
+#include <stdio.h>
+enum { MAXS=128, MAXB=64, MAXV=30000 };
+static unsigned add(AirFunction*f,AirOp op,AirType type,unsigned a,unsigned b,uint64_t imm){
+ unsigned i=f->nv++;assert(i<MAXV);f->v[i]=(AirValue){.op=op,.type=type,.a=a,.b=b,.imm=imm};return i;
+}
+static void build(AirFunction*f,unsigned s,unsigned diamonds,int entry,int direct){
+ static uint8_t pf[1];
+ *f=(AirFunction){.v=calloc(MAXV,sizeof(AirValue)),.vcap=MAXV,.block=calloc(MAXB,sizeof(AirBlock)),.bcap=MAXB,.vars=calloc(MAXS,sizeof(AirVar)),.varcap=MAXS,.nvars=s,.argc=1,.param_f64=pf,.is_aot=1};
+ assert(f->v&&f->block&&f->vars);
+ for(unsigned a=0;a<s;++a)f->vars[a]=(AirVar){.type=AIR_U64,.uses=64};
+ unsigned arg=add(f,AIR_ARG,AIR_U64,0,0,0);
+ if(entry)add(f,AIR_VGET,AIR_U64,0,0,s-1);
+ for(unsigned a=0;a<s;++a){
+  unsigned c=add(f,AIR_IMM,AIR_U64,0,0,a+1),v=add(f,AIR_ADD,AIR_U64,arg,c,0);
+  add(f,AIR_VSET,AIR_U64,v,0,a);
+ }
+ f->block[0]=(AirBlock){.start=0,.end=f->nv,.exit=AIR_NEXT};f->nb=1;
+ for(unsigned d=0;d<diamonds;d++){
+  unsigned b=f->nb,st=f->nv;
+  unsigned v=add(f,AIR_VGET,AIR_U64,0,0,d%s);
+  unsigned c=add(f,AIR_IMM,AIR_U64,0,0,1ULL<<(d%32));
+  unsigned r=add(f,AIR_AND,AIR_U64,v,c,0);
+  f->block[b]=(AirBlock){.start=st,.end=f->nv,.exit=AIR_JNZ,.result=r,.target=b+2};
+  for(unsigned side=0;side<2;side++){
+   unsigned t=b+1+side;st=f->nv;
+   for(unsigned a=0;a<s-(direct?4u:0u);a++){
+    unsigned q=add(f,AIR_VGET,AIR_U64,0,0,a);
+    unsigned k=add(f,AIR_IMM,AIR_U64,0,0,(a+1)*3u+side+d);
+    unsigned p=add(f,side?AIR_XOR:AIR_ADD,AIR_U64,q,k,0);
+    add(f,AIR_VSET,AIR_U64,p,0,a);
+   }
+   f->block[t]=(AirBlock){.start=st,.end=f->nv,.exit=AIR_JMP,.target=b+3};
+  }
+  f->nb+=3;
+ }
+ unsigned st=f->nv,v=add(f,AIR_VGET,AIR_U64,0,0,0);
+ for(unsigned a=1;a<s;a++)v=add(f,AIR_XOR,AIR_U64,v,add(f,AIR_VGET,AIR_U64,0,0,a),0);
+ f->block[f->nb++]=(AirBlock){.start=st,.end=f->nv,.exit=AIR_RET,.result=v};
+ assert(air_valid(f));
+}
+static void closef(AirFunction*f){free(f->v);free(f->block);free(f->vars);}
+static void compare(unsigned s,unsigned d,int entry,int direct){
+ AirFunction f;build(&f,s,d,entry,direct);
+ uint8_t cm[2][MAXB][MAXS]={0},xm[2][MAXB][MAXS]={0};
+ unsigned cp[2],xp[2];uint8_t ce[2][MAXS]={0},xe[2][MAXS]={0};
+ for(int mode=0;mode<2;mode++){
+  setenv("AIR_NATIVE_CSR_ROWS",mode?"1":"0",1);
+  AirSsa a={0};assert(air_ssa_build(&f,&a));assert(air_ssa_verify(&a));
+  cp[mode]=a.promoted_slots;for(unsigned i=0;i<s;i++)ce[mode][i]=a.eligible[i];
+  for(unsigned b=0;b<f.nb;b++)for(unsigned id=a.blocks[b].first_phi;id;id=a.vals[id].next)
+   if(!a.vals[id].dead)cm[mode][b][a.vals[id].orig_slot]=1;
+  air_ssa_free(&a);
+  AirCrossSource source[MAXS]={0};for(unsigned k=0;k<s;k++)source[k]=(AirCrossSource){.cir=k+1,.apter=k+1,.type=AIR_U64,.local=!(direct&&k>=s-4),.bits=64,.is_unsigned=1};
+  AirCrossRequest req={.source=source,.count=s,.native_scalar_residency=1,.use_direct_exports=direct};
+  AirCross x={0};assert(air_cross_build(&x,&f,&req));xp[mode]=req.promoted;
+  for(unsigned i=0;i<s;i++)xe[mode][i]=x.eligible[i];
+  for(unsigned i=1;i<=x.np;i++)if(x.live[x.phi[i].id])xm[mode][x.phi[i].block][x.phi[i].slot]=1;
+  air_cross_free(&x);
+ }
+ assert(cp[0]==cp[1]&&xp[0]==xp[1]);assert(!memcmp(cm[0],cm[1],sizeof cm[0]));assert(!memcmp(xm[0],xm[1],sizeof xm[0]));
+ assert(!memcmp(ce[0],ce[1],MAXS));assert(!memcmp(xe[0],xe[1],MAXS));closef(&f);
+}
+
+static void seed_order(void){
+  AirFunction f={.nb=16,.nvars=80,.is_aot=1};
+  AirValue val[5]={
+    {.op=AIR_VGET},{.op=AIR_VSET},{.op=AIR_VGET},{.op=AIR_VSET},{.op=AIR_VGET}
+  };
+  uint32_t blocks[]={0,0,0,1,1},link[]={2,3,4,5,0};
+  uint8_t reachable[16]={1,1};
+  AirFlow g={.n=16,.block=blocks,.reachable=reachable};
+  f.v=val;f.nv=5;
+  AirCsrPlacementRows rows={0};
+  assert(air_csr_rows_open(&rows,&f,&g,0,0,100));
+  air_csr_rows_add_slot(&rows,67,1,link);
+  assert(air_csr_rows_has(rows.live,rows.nw,0,67));
+  assert(air_csr_rows_has(rows.def,rows.nw,0,67));
+  assert(!air_csr_rows_has(rows.live,rows.nw,1,67));
+  assert(air_csr_rows_has(rows.def,rows.nw,1,67));
+  air_csr_rows_close(&rows);
+  f.nb=17;assert(!air_csr_rows_open(&rows,&f,&g,0,0,1));f.nb=16;
+  f.nvars=257;assert(!air_csr_rows_open(&rows,&f,&g,0,0,1));f.nvars=16;
+  f.is_aot=0;assert(!air_csr_rows_open(&rows,&f,&g,0,0,1));
+}
+int main(void){
+  seed_order();
+  for(unsigned i=0;i<1200;i++)one(16+next()%64,16+next()%241,i&1);
+  for(unsigned s=16;s<=100;s+=7)for(unsigned d=5;d<=12;d+=3)
+    for(unsigned e=0;e<2;e++)for(unsigned dr=0;dr<2;dr++)compare(s,d,e,dr);
+  puts("CSR placement: independent mathematical + actual typed SSA oracles passed");
+}

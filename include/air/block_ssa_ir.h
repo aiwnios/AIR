@@ -11,6 +11,7 @@
 #pragma once
 
 #include "block_flow.h"
+#include "ssa_csr_rows.h"
 #include "air_aa.h"
 #include "block_loop_info.h"
 #include "canonicalize.h"
@@ -86,10 +87,7 @@ typedef struct {
   uint32_t next;         /* 1-based next link in ssa->uses[] */
 } AirSsaUse;
 
-typedef struct {
-  AirBlockId to;
-  uint32_t next;
-} AirSsaDfLink;
+typedef AirPlacementDfLink AirSsaDfLink;
 
 typedef struct {
   const AirFunction *src;
@@ -1256,6 +1254,38 @@ static inline int air_ssa_build_borrowed(const AirFunction *f,
     }
   }
 #endif
+  if (!nnpa_ssa_done && any_eligible && df_used && n>=16u && n<=1024u && s>=16u && s<=256u &&
+      f->is_aot && air_csr_rows_requested()) {
+    unsigned active=0;
+    for(unsigned a=0;a<s;++a)active+=ssa->eligible[a]&&access[a];
+    if(active>=16u){
+      AirCsrPlacementRows rows={0};
+      if(air_csr_rows_open(&rows,f,g,front,df,ssa->budget)){
+        for(unsigned a=0;a<s;++a)if(ssa->eligible[a]&&access[a])
+          air_csr_rows_add_slot(&rows,a,access[a],link);
+        if(air_csr_rows_solve(&rows,1)){
+          if(getenv("AIR_NATIVE_CSR_ROWS_TRACE"))
+            fprintf(stderr,"CSR_ROWS canonical blocks=%u slots=%u active=%u words=%zu charge=%u\n",
+                    n,s,active,rows.words,(ssa->budget-rows.budget));
+          nnpa_ssa_done=1;ssa->budget=rows.budget;
+          for(unsigned a=0;a<s;++a)if(ssa->eligible[a]&&access[a]){
+            if(rows.rejected[a>>6]&(UINT64_C(1)<<(a&63u)))ssa->eligible[a]=0;
+            else ++ssa->promoted_slots;
+          }
+          for(unsigned t=0;t<n;++t)for(unsigned w=0;w<rows.nw;++w){
+            uint64_t mask=rows.phi[(size_t)t*rows.nw+w];
+            while(mask){
+              unsigned bit=(unsigned)__builtin_ctzll(mask),a=w*64u+bit;mask&=mask-1u;
+              if(!air_ssa_create_phi(ssa,t,a,f->vars[a].type,f->vars[a].vec_bytes,edge_of_rev)){
+                air_csr_rows_close(&rows);free(df);free(edge_of_rev);free(buf);air_ssa_free(ssa);return 0;
+              }
+            }
+          }
+        }
+        air_csr_rows_close(&rows);
+      }
+    }
+  }
   if (!nnpa_ssa_done && any_eligible && s >= 2u && s <= 1024u && n >= 2u && n <= 1024u) {
     const AirCoprocOps *cop = air_get_coproc_ops();
     if (cop && cop->csr_fixpoint) {
