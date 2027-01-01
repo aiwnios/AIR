@@ -95,6 +95,48 @@ air_add_optimizer_rule_adapter("${CMAKE_CURRENT_SOURCE_DIR}")
 # Installed headers use the checked bootstrap snapshots instead.
 target_link_libraries(air_headers INTERFACE "$<BUILD_INTERFACE:air_optimizer_rule_adapter>")
 
+# Optional build-time `ptxas` SASS `.cubin` ahead-of-time assembly for zero-JIT
+# `cuModuleLoadData` on Ampere sm_86+ (gracefully skipped when ptxas is absent).
+if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|aarch64|arm64)$")
+  find_program(AIR_PTXAS_BIN ptxas PATHS /opt/cuda/bin /usr/local/cuda/bin)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(AIR_PTXAS_BIN AND Python3_Interpreter_FOUND)
+    set(_air_sass_dir   "${CMAKE_CURRENT_BINARY_DIR}/generated_sass/air")
+    set(_air_sass_cubin "${_air_sass_dir}/cuda_coproc_sass.cubin")
+    set(_air_sass_out   "${_air_sass_dir}/cuda_coproc_sass.inc")
+    add_custom_command(
+      OUTPUT "${_air_sass_out}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${_air_sass_dir}"
+      COMMAND "${AIR_PTXAS_BIN}"
+              --gpu-name sm_86
+              --opt-level 3
+              --register-usage-level 10
+              --allow-expensive-optimizations true
+              --fmad true
+              --device-stack-protector false
+              --warn-on-spills
+              --warn-on-local-memory-usage
+              "${CMAKE_CURRENT_SOURCE_DIR}/include/air/cuda_coproc.ptx"
+              -o "${_air_sass_cubin}"
+      COMMAND "${Python3_EXECUTABLE}" -c
+              "import sys; d=open(sys.argv[1],'rb').read(); q=chr(34); bs=chr(92); lines=[q+''.join(f'{bs}{b:03o}' for b in d[i:i+64])+q for i in range(0,len(d),64)] or [q+q]; open(sys.argv[2],'w').write(chr(10).join(lines)+chr(10))"
+              "${_air_sass_cubin}" "${_air_sass_out}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/air/cuda_coproc.ptx"
+      COMMENT "Compiling air/cuda_coproc.ptx -> native sm_86 SASS cubin (ptxas -O3 --register-usage-level=10)"
+      VERBATIM)
+    add_custom_target(air_cuda_coproc_sass DEPENDS "${_air_sass_out}")
+    add_library(air_cuda_sass_adapter INTERFACE)
+    add_dependencies(air_cuda_sass_adapter air_cuda_coproc_sass)
+    target_include_directories(air_cuda_sass_adapter INTERFACE
+      "${CMAKE_CURRENT_BINARY_DIR}/generated_sass")
+    target_compile_definitions(air_cuda_sass_adapter INTERFACE
+      AIR_CUDA_HAS_SASS_CUBIN=1)
+    target_link_libraries(air_headers INTERFACE
+      "$<BUILD_INTERFACE:air_cuda_sass_adapter>")
+  endif()
+endif()
+
 # The extracted standalone tree has no Aiwnios HCRT runtime adapters.
 # Production libair remains static. A separate PIC copy is only built when
 # ordinary native test executables share it; no PIC/PLT change to host tools.

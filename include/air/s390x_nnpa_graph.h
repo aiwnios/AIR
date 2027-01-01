@@ -421,7 +421,7 @@ static inline int air_s390x_nnpa_slot_live(const AirFunction *f, unsigned nw,
   int mode = air_s390x_nnpa_dataflow_mode();
   if (!mode) return 0;
   unsigned nb = f->nb, nv = nw * 64u;
-  unsigned min_nb = (mode >= 2) ? 2u : 16u;
+  unsigned min_nb = (mode >= 2) ? 2u : 32u;
   if (nb < min_nb || nb > 1024u || nv == 0u || nv > 1024u) return 0;
   /* Check no unsupported exits (AIR_JMPI). */
   for (unsigned k = 0; k < nb; k++)
@@ -484,8 +484,8 @@ static inline int air_s390x_nnpa_liveness_and_interference(
   unsigned caps = air_s390x_nnpa_caps();
   if ((caps & 7u) != 7u) return 0; /* needs MATMUL-OP + MUL/MAX + PBVN=1 TC1 */
   unsigned nb = f->nb;
-  unsigned min_nb = (mode >= 2) ? 2u : 16u;
-  unsigned min_nv = (mode >= 2) ? 2u : 16u;
+  unsigned min_nb = (mode >= 2) ? 2u : 32u;
+  unsigned min_nv = (mode >= 2) ? 2u : 32u;
   if (nb < min_nb || nb > 1024u || ncheck < min_nv || ncheck > 256u) return 0;
 
   static _Thread_local uint8_t pb[4096] __attribute__((aligned(4096)));
@@ -637,8 +637,8 @@ typedef struct {
 static inline int air_s390x_nnpa_ssa_begin(AirNnpaSsaCtx *ctx, unsigned n, unsigned s) {
   int mode = air_s390x_nnpa_dataflow_mode();
   if (!mode || (air_s390x_nnpa_caps() & 7u) != 7u) return 0;
-  unsigned min_n = (mode >= 2) ? 2u : 16u;
-  unsigned min_s = (mode >= 2) ? 2u : 16u;
+  unsigned min_n = (mode >= 2) ? 2u : 48u;
+  unsigned min_s = (mode >= 2) ? 2u : 48u;
   if (n < min_n || n > 1024u || s < min_s || s > 1024u) return 0;
   static _Thread_local AirNnpaScratch ssa_sc;
   size_t sz_nn = air_nnpa_stick_sz(n, n);
@@ -793,7 +793,7 @@ static inline int air_s390x_nnpa_batch_liveness_and_interference(
   unsigned max_nb = 0, max_nv = 0;
   for (unsigned bi = 0; bi < bcnt; bi++) {
     unsigned nb = fns[bi]->nb, nv = nchecks[bi];
-    if (nb < 2u || nb > 512u || nv < 2u || nv > 256u) return 0;
+    if (nb < 2u || nb > 512u || nv < 1u || nv > 256u) return 0;
     if (nb > max_nb) max_nb = nb;
     if (nv > max_nv) max_nv = nv;
   }
@@ -824,10 +824,6 @@ static inline int air_s390x_nnpa_batch_liveness_and_interference(
   uint16_t *sIN1  = (uint16_t *)bsc.buf[5];
   uint16_t *sOUT  = (uint16_t *)bsc.buf[6];
   uint16_t *sPASS = (uint16_t *)bsc.buf[7];
-  memset(sA, 0, sz_aa);
-  memset(sG, 0, sz_bv);
-  memset(sT, 0, sz_bv);
-
   size_t sl_aa = air_nnpa_stick_sz(max_nb, max_nb) >> 1;
   size_t sl_bv = air_nnpa_stick_sz(max_nb, max_nv) >> 1;
   size_t sl_vv = air_nnpa_stick_sz(max_nv, max_nv) >> 1;
@@ -842,6 +838,9 @@ static inline int air_s390x_nnpa_batch_liveness_and_interference(
     uint16_t *fA = sA + (size_t)bi * sl_aa;
     uint16_t *fG = sG + (size_t)bi * sl_bv;
     uint16_t *fT = sT + (size_t)bi * sl_bv;
+    air_nnpa_zero_active(fA, max_nb, max_nb);
+    air_nnpa_zero_active(fG, max_nb, max_nv);
+    air_nnpa_zero_active(fT, max_nb, max_nv);
     /* Fill CFG edges using max_nb page stride! */
     for (unsigned k = 0; k < nb; k++) {
       const AirBlock *b = &f->block[k];
@@ -950,8 +949,10 @@ static inline int air_s390x_nnpa_interference(uint64_t (*interf)[4],
                                               const uint64_t (*act)[4],
                                               unsigned nb, unsigned nv) {
   int opt_in = air_s390x_nnpa_env().ra_mode;
+  int dm = air_s390x_nnpa_dataflow_mode();
   unsigned caps = air_s390x_nnpa_caps();
-  if (!opt_in || nb < 2u || nv < 2u || nv > 256u || nb > 2048u || !(caps & 1u))
+  unsigned min_dim = (dm >= 2) ? 2u : 48u;
+  if (!opt_in || nb < min_dim || nv < min_dim || nv > 256u || nb > 2048u || !(caps & 1u))
     return 0;
 
   static _Thread_local uint8_t pb[4096] __attribute__((aligned(4096)));

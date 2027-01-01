@@ -38,11 +38,33 @@ genrule(
           "$(location src/rules/drafts/private-frame-load-reuse.airrule)",
 )
 
+genrule(
+    name = "air_cuda_coproc_sass_inc",
+    srcs = ["include/air/cuda_coproc.ptx"],
+    outs = ["generated/air/cuda_coproc_sass.inc"],
+    cmd = """
+    set -euo pipefail
+    mkdir -p "$$(dirname "$@")"
+    if PTXAS="$$(PATH=/opt/cuda/bin:/usr/local/cuda/bin:$$PATH command -v ptxas 2>/dev/null)"; then
+      TMP="$$(mktemp)"
+      trap 'rm -f -- "$$TMP"' EXIT
+      "$$PTXAS" --gpu-name sm_86 --opt-level 3 --register-usage-level 10 \
+          --allow-expensive-optimizations true --fmad true \
+          --device-stack-protector false --warn-on-spills \
+          --warn-on-local-memory-usage "$<" -o "$$TMP"
+      python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); q=chr(34); bs=chr(92); lines=[q + "".join(f"{bs}{b:03o}" for b in d[i:i+64]) + q for i in range(0,len(d),64)] or [q+q]; open(sys.argv[2],"w").write(chr(10).join(lines)+chr(10))' "$$TMP" "$@"
+    else
+      printf '""\\n' > "$@"
+    fi
+    """,
+)
+
 cc_library(
     name = "headers",
     hdrs = glob(["include/air/**/*.h", "include/air/**/*.def"]),
     textual_hdrs = [
         ":air_generate_rewrite_rules",
+        ":air_cuda_coproc_sass_inc",
         "include/air/bootstrap/rewrite_expr.inc",
         "include/air/cuda_coproc.ptx",
         "include/air/generated/rv64_storage_opcodes.inc",
@@ -50,8 +72,11 @@ cc_library(
     # One catalog, one generator, two embeddings: the build-tree C by default
     # or the checked-in snapshot for the Python-free C bootstrap.
     defines = select({
-        "//bazel:air_bootstrap_rules_enabled": [],
-        "//conditions:default": ["AIR_USE_GENERATED_REWRITE_RULES=1"],
+        "//bazel:air_bootstrap_rules_enabled": ["AIR_CUDA_HAS_SASS_CUBIN=1"],
+        "//conditions:default": [
+            "AIR_USE_GENERATED_REWRITE_RULES=1",
+            "AIR_CUDA_HAS_SASS_CUBIN=1",
+        ],
     }),
     includes = ["include", "generated"],
 )
