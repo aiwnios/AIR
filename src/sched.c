@@ -2422,21 +2422,18 @@ static int aegraph_optimize_region(AirFunction *f,
   unsigned n = win_hi - win_lo;
   if (n < 4 || n > SCHED_WINDOW_FULL) return 0;
 
+  /* Only the two-pure threshold matters. Preserve the existing COPY
+   * exception, including an opaque COPY, if the threshold is not met.
+   * Neither the count above two nor a second value scan is needed. */
   unsigned pure_non_imm = 0;
+  int has_copy = 0;
   for (unsigned i = 0; i < n; i++) {
     const AirValue *v = &f->v[win_lo + i];
-    if (ae_is_pure_rewritable(v) && v->op != AIR_IMM) pure_non_imm++;
+    has_copy |= v->op == AIR_COPY;
+    if (v->op != AIR_IMM && ae_is_pure_rewritable(v) && ++pure_non_imm == 2u)
+      break;
   }
-  if (pure_non_imm < 2 && !(pure_non_imm == 1 && f->v[win_lo].op == AIR_COPY)) {
-    int has_copy = 0;
-    for (unsigned i = 0; i < n; i++) {
-      if (f->v[win_lo + i].op == AIR_COPY) {
-        has_copy = 1;
-        break;
-      }
-    }
-    if (!has_copy && pure_non_imm < 2) return 0;
-  }
+  if (pure_non_imm < 2 && !has_copy) return 0;
 
   AeGraph *ae = *ae_scratch;
   if (!ae) {
