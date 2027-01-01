@@ -32,6 +32,71 @@ static int x64ra_branch_add(const X64Stream *s,X64RaBranch *v,unsigned n,unsigne
   if((n&&v[n-1].end>start)||(int64_t)end+x64ra_disp(s->bytes+site)!=target)return 0;
   v[n]=(X64RaBranch){start,end,target,0,op,0,0};return 1;
 }
+/* The pair-collapse pass has already fixed targets/anchors. Every surviving
+ * machine branch contributes at least two bytes; a next-target edge can
+ * disappear iff its forward interval contains only contiguous dead sites.
+ * Resolve that width-independent, forward-only deletion closure backwards.
+ * Once the live set is fixed, growth from all-short is monotone. */
+static inline unsigned x64ra_width_prefix(X64RaBranch *v,unsigned n){
+  unsigned removed=0;
+  for(unsigned j=0;j<n;j++){
+    unsigned width=v[j].end-v[j].start;
+    removed+=v[j].dead?width:v[j].small?width-2u:0u;
+    v[j].removed=removed;
+  }
+  return removed;
+}
+static inline int x64ra_width_g1(X64RaBranch *v,unsigned n,const unsigned *tidx,
+    unsigned *q,unsigned *shorts,unsigned *deads,unsigned *dropped,unsigned *it){
+  unsigned old_dead=*deads,run=0,new_dead=old_dead;
+  for(unsigned j=n;j--;){
+    unsigned end=(j+1u<n&&v[j].end==v[j+1u].start)?run:v[j].end;
+    if(v[j].dead){v[j].dead=2;run=end;} /* mark original pair deletions for rollback */
+    else if(v[j].target>=v[j].end&&v[j].target<=end){
+      v[j].dead=1;run=end;++new_dead;
+    }else{v[j].small=1;run=v[j].start;}
+  }
+  unsigned removed=x64ra_width_prefix(v,n),forced=0,m=0,rounds=0;
+  /* All distances in this first scan use the same all-short prefix. */
+  for(unsigned j=0;j<n;j++){
+    if(v[j].dead)continue;
+    unsigned k=tidx[j];
+    int64_t d=(int64_t)v[j].target-(k?v[k-1].removed:0u)
+             -(int64_t)v[j].start+(j?v[j-1].removed:0u)-2;
+    if(d<INT8_MIN||d>INT8_MAX){v[j].small=0;++forced;}
+    else if(n<8u||(k>j?d+4*(int64_t)(k-j-1u)>INT8_MAX:
+                         d-4*(int64_t)(j-k)<INT8_MIN))q[m++]=j;
+  }
+  /* Sparse queue for normal layouts, bounded work for pathological chains.
+   * Tiny layouts use caller's stack queue; no allocation in this helper.
+   * On budget exhaustion restore exactly the existing post-pair state. */
+  uint64_t work=0,budget=(uint64_t)n*12u;
+  unsigned promoted=forced;
+  while(promoted){
+    if(work+n+m>budget)goto rollback;
+    work+=n+m;
+    removed=x64ra_width_prefix(v,n);++rounds;
+    if(!m)break;
+    promoted=0;
+    unsigned rem=0;
+    for(unsigned i=0;i<m;i++){
+      unsigned j=q[i],k=tidx[j];
+      int64_t d=(int64_t)v[j].target-(k?v[k-1].removed:0u)
+               -(int64_t)v[j].start+(j?v[j-1].removed:0u)-2;
+      if(d<INT8_MIN||d>INT8_MAX){v[j].small=0;++promoted;}
+      else q[rem++]=j;
+    }
+    m=rem;
+  }
+  unsigned count=0;
+  for(unsigned j=0;j<n;j++)if(v[j].small&&!v[j].dead)++count;
+  *shorts=count+new_dead-old_dead;*deads=new_dead;*dropped=removed;*it=rounds;
+  return 1;
+rollback:
+  for(unsigned j=0;j<n;j++){v[j].dead=v[j].dead==2;v[j].small=0;}
+  (void)x64ra_width_prefix(v,n);
+  return 0;
+}
 /* Returns 0 only for a failed postcondition AFTER editing the private trial;
  * the caller then discards its complete machine image. Every admission
  * veto is before edits and retains the original full-width branches. */
@@ -61,7 +126,9 @@ static inline int x64ra_finalize_branches_full(AirFunction *f,AirOffsets *off,X6
        v[n].start<off->end[k])goto done;
     ++n;
   }
-  unsigned *tidx=malloc((n+1u)*sizeof *tidx);
+  const char *trial=getenv("AIR_BRANCH_G1_TRIAL");
+  int use_g1=trial&&!strcmp(trial,"1");
+  unsigned *tidx=malloc((size_t)(n+1u)*(use_g1&&n>=16u?2u:1u)*sizeof *tidx);
   if(!tidx)goto done;
   for(unsigned j=0;j<n;j++){
     if(v[j].target>size){free(tidx);goto done;}
@@ -124,6 +191,9 @@ static inline int x64ra_finalize_branches_full(AirFunction *f,AirOffsets *off,X6
     dropped=0;
     for(unsigned j=0;j<n;j++){if(v[j].dead)dropped+=v[j].end-v[j].start;v[j].removed=dropped;}
   }
+  unsigned small_q[16];
+  unsigned *queue=n<16u?small_q:tidx+n+1u;
+  if(!(use_g1&&x64ra_width_g1(v,n,tidx,queue,&shorts,&deads,&dropped,&it)))
   for(;it<16;it++){
     unsigned newcount=0;
     for(unsigned j=0;j<n;j++){
