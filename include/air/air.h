@@ -119,6 +119,9 @@ typedef struct AirCrossRequest AirCrossRequest;
 typedef struct {
   AirCrossRequest *cross;
   unsigned simd; /* 1: the optional SysV SIMD trial, including scalar rollback */
+  /* Producer certifies independent, stable per-function observer/ABI state
+   * and mutable array ownership until ordered emission. Zero stays serial. */
+  unsigned ready_cohort;
 } AirBatchNativeRequest;
 /* For native requests no raw-source precomputation is installed: legalization
  * and SIMD trials can change the CFG and slot generation even at equal

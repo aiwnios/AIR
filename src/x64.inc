@@ -35,100 +35,185 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out,
 #include "arch/x86_64/driver/schedule_trial.inc"
 #include "arch/x86_64/driver/opt_pipeline.inc"
 
-static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
-                          AirCompileError *error, AirCrossRequest *cross, int simd) {
-  int skip_legacy_ssa = 0;
-  if (!simd && f->is_aot && x64_validate_fn(f, error)) {
-    (void)air_rewrite_loop_idioms(f);
-    AirPassState pre_ps;
-    air_pass_state_init(&pre_ps, f);
-    AirSsaOptConfig cfg = air_ssa_opt_config_default();
-    const char *spl_trial = getenv("AIR_SSA_SPL_MEM_PRE_TRIAL");
-    cfg.enable_spl_mem_pre = spl_trial && !strcmp(spl_trial, "1") &&
-        !(f->x64_opt_flags & AIR_X64_OPT_NO_CFG_CLEANUP);
+typedef struct {
+  AirPassState ps;
+  AirSsaOptConfig cfg;
+  AirFlow *bg;
+  const AirAaFacts *bfa;
+  int active;
+} X64CanonicalPrep;
+
+static int x64_canonical_prepare(AirFunction *f,AirCompileError *error,
+                                 AirCrossRequest *cross,int simd,X64CanonicalPrep *p) {
+  *p=(X64CanonicalPrep){0};
+  if(simd||!f->is_aot||!x64_validate_fn(f,error))return 0;
+  p->active=1;
+  (void)air_rewrite_loop_idioms(f);
+  air_pass_state_init(&p->ps,f);
+  p->cfg=air_ssa_opt_config_default();
+  const char *spl_trial=getenv("AIR_SSA_SPL_MEM_PRE_TRIAL");
+  p->cfg.enable_spl_mem_pre=spl_trial&&!strcmp(spl_trial,"1")&&
+      !(f->x64_opt_flags&AIR_X64_OPT_NO_CFG_CLEANUP);
 #if !AIR_X64_WIN64
-    const char *lc_trial = getenv("AIR_SSA_FRAME_LOOP_CELLS_TRIAL");
-    /* Only the marked native C O3/aggressive route defaults on.
-       A literal 0 vetoes it; the original explicit trial remains available. */
-    int lc_enabled = lc_trial ? !strcmp(lc_trial,"1") :
-    f->heavy_opt && (f->x64_opt_flags&AIR_OPT_FEATURES);
-    cfg.enable_frame_loop_cells = lc_enabled && cross
-        && cross->native_scalar_residency &&
-    !f->x64_cfi && !f->x64_place_raw;
+  const char *lc_trial=getenv("AIR_SSA_FRAME_LOOP_CELLS_TRIAL");
+  int lc_enabled=lc_trial?!strcmp(lc_trial,"1"):f->heavy_opt&&(f->x64_opt_flags&AIR_OPT_FEATURES);
+  p->cfg.enable_frame_loop_cells=lc_enabled&&cross&&cross->native_scalar_residency&&
+      !f->x64_cfi&&!f->x64_place_raw;
 #endif
-    if (f->x64_opt_flags & AIR_X64_OPT_NO_CFG_CLEANUP) {
-      cfg.enable_sccp = 0;
-      cfg.enable_licm = 0;
-    } else if (cross) {
-      cfg.enable_licm = cross->use_loop_invariants ? 1 : 0;
-      cfg.enable_licm_loads = cross->use_loop_invariants ? 1 : 0;
-    } else if (!(f->x64_opt_flags & (AIR_X64_OPT_VIRTUAL_LICM | AIR_X64_OPT_PRIVATE_SCALE_LICM))) {
-      cfg.enable_licm = 0;
+  if(f->x64_opt_flags&AIR_X64_OPT_NO_CFG_CLEANUP){
+    p->cfg.enable_sccp=0;p->cfg.enable_licm=0;
+  }else if(cross){
+    p->cfg.enable_licm=cross->use_loop_invariants?1:0;
+    p->cfg.enable_licm_loads=cross->use_loop_invariants?1:0;
+  }else if(!(f->x64_opt_flags&(AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))){
+    p->cfg.enable_licm=0;
+  }
+  if(f->nb>=2u&&f->nb<=4096u&&f->nv<=32768u&&air_ssa_can_build(f)){
+    int worth=f->nvars>0;
+    if(!worth)for(unsigned i=0;i<f->nv;++i){
+      AirOp op=f->v[i].op;
+      if(op==AIR_LOAD||op==AIR_STORE){worth=1;break;}
     }
-    AirFunction canon_fn = {0};
-    AirSsaOptStats cst = {0};
-    int all_promoted = 0;
-    AirFlow *bg = NULL;
-    const AirAaFacts *bfa = NULL;
-    if (f->nb >= 2u && f->nb <= 4096u && f->nv <= 32768u && air_ssa_can_build(f)) {
-      int worth = (f->nvars > 0);
-      if (!worth) {
-        for (unsigned i = 0; i < f->nv; ++i) {
-          AirOp op = f->v[i].op;
-          if (op == AIR_LOAD || op == AIR_STORE) {
-            worth = 1;
-            break;
-          }
-        }
-      }
-      if (worth) {
-        bg = air_ps_flow_mode(&pre_ps, 0);
-        if (bg && (cfg.enable_mem_opt || cfg.enable_licm_loads))
-        bfa = air_ps_aa(&pre_ps);
+    if(worth){
+      p->bg=air_ps_flow_mode(&p->ps,0);
+      if(p->bg&&(p->cfg.enable_mem_opt||p->cfg.enable_licm_loads))p->bfa=air_ps_aa(&p->ps);
+    }
+  }
+  return 1;
+}
+
+static int x64_entry_after_canonical(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
+                                      AirCompileError *error,AirCrossRequest *cross,int simd,
+                                      X64CanonicalPrep *p,int changed,AirFunction *canon_fn,
+                                      AirSsaOptStats *cst,AirSsaLowering *lower) {
+  if(changed){
+    AirFlowPending pending={&lower->owned,&lower->cfg};
+    air_ps_defer_lowering(&p->ps,canon_fn,&pending);
+    AirCrossRequest canon_req={0};
+    AirCrossRequest *use_cross=cross;
+    AirCrossSourceView view={canon_fn->nvars,lower->nopaque,lower->opaque_orig};
+    if(cross){
+      canon_req=*cross;
+      canon_req.source=lower->nopaque?cross->source:NULL;
+      canon_req.count=canon_req.source?cross->count:0;
+      use_cross=&canon_req;
+    }
+    int ok=x64_entry_core(canon_fn,out,relocs,error,use_cross,simd,cst,
+                         canon_fn->nvars==0,&p->ps,cross?&view:NULL);
+    air_pass_state_dispose(&p->ps);
+    if(ok){
+      f->x64_frame_base_disp=canon_fn->x64_frame_base_disp;
+      f->x64_clob_valid=canon_fn->x64_clob_valid;
+      f->x64_clob_gpr=canon_fn->x64_clob_gpr;
+      f->x64_clob_xmm=canon_fn->x64_clob_xmm;
+      if(cross&&use_cross==&canon_req){
+        const AirCrossSource *orig_src=cross->source;
+        unsigned orig_cnt=cross->count;
+        *cross=canon_req;cross->source=orig_src;cross->count=orig_cnt;
+        cross->reused+=cst->gvn_reused;
+        cross->licm_hoists+=cst->licm_hoists;cross->licm_loads+=cst->licm_loads;
       }
     }
-    AirSsaLowering lower = {0};
-    if (bg && air_ssa_run_canonical_mapped(f, &cfg, bg, bfa, &canon_fn, &cst, &all_promoted, &lower)) {
-      AirFlowPending pending = {&lower.owned, &lower.cfg};
-      air_ps_defer_lowering(&pre_ps, &canon_fn, &pending);
-      AirCrossRequest canon_req = {0};
-      AirCrossRequest *use_cross = cross;
-      AirCrossSourceView view = {canon_fn.nvars, lower.nopaque, lower.opaque_orig};
-      if (cross) {
-        canon_req = *cross;
-        canon_req.source = lower.nopaque ? cross->source : NULL;
-        canon_req.count = canon_req.source ? cross->count : 0;
-        use_cross = &canon_req;
-      }
-      int ok = x64_entry_core(&canon_fn, out, relocs, error, use_cross, simd, &cst,
-                              canon_fn.nvars == 0, &pre_ps, cross ? &view : NULL);
-      air_pass_state_dispose(&pre_ps);
-      if (ok) {
-        f->x64_frame_base_disp = canon_fn.x64_frame_base_disp;
-        f->x64_clob_valid = canon_fn.x64_clob_valid;
-        f->x64_clob_gpr = canon_fn.x64_clob_gpr;
-        f->x64_clob_xmm = canon_fn.x64_clob_xmm;
-        if (cross && use_cross == &canon_req) {
-          const AirCrossSource *orig_src = cross->source;
-          unsigned orig_cnt = cross->count;
-          *cross = canon_req;
-          cross->source = orig_src;
-          cross->count = orig_cnt;
-          cross->reused += cst.gvn_reused;
-          cross->licm_hoists += cst.licm_hoists;
-          cross->licm_loads += cst.licm_loads;
-        }
-      }
-      air_ssa_lowering_free(&lower);
-      air_ssa_destroy_free(&canon_fn);
-      return ok;
-    }
-    int ok = x64_entry_core(f, out, relocs, error, cross, simd, NULL, 0, &pre_ps, NULL);
-    air_pass_state_dispose(&pre_ps);
+    air_ssa_lowering_free(lower);air_ssa_destroy_free(canon_fn);
     return ok;
   }
-  return x64_entry_core(f, out, relocs, error, cross, simd, NULL, skip_legacy_ssa, NULL, NULL);
+  int ok=x64_entry_core(f,out,relocs,error,cross,simd,NULL,0,p->active?&p->ps:NULL,NULL);
+  if(p->active)air_pass_state_dispose(&p->ps);
+  return ok;
 }
+
+static int x64_entry_impl(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
+                          AirCompileError *error,AirCrossRequest *cross,int simd) {
+  X64CanonicalPrep p;
+  if(!x64_canonical_prepare(f,error,cross,simd,&p))
+    return x64_entry_core(f,out,relocs,error,cross,simd,NULL,0,NULL,NULL);
+  AirFunction canon_fn={0};AirSsaOptStats cst={0};AirSsaLowering lower={0};
+  int all_promoted=0;
+  int changed=p.bg&&air_ssa_run_canonical_mapped(f,&p.cfg,p.bg,p.bfa,
+                                               &canon_fn,&cst,&all_promoted,&lower);
+  return x64_entry_after_canonical(f,out,relocs,error,cross,simd,&p,changed,&canon_fn,&cst,&lower);
+}
+
+#if !AIR_X64_WIN64
+typedef struct {
+  X64CanonicalPrep prep;
+  AirSsa ssa;
+  AirSsaBuildPending pending;
+  AirCsrPlacementRows rows;
+  unsigned active_slots,group_key;
+  int begun,bound;
+} X64ReadyEntry;
+
+int air_compile_x64_sysv_ready_cohort(AirNativeReady *items,unsigned count) {
+  if(!items||!count||count>AIR_NATIVE_READY_MAX)return 0;
+  if(count==1)return x64_entry_impl(items[0].f,items[0].out,items[0].relocs,
+                                   items[0].error,items[0].cross,0);
+  X64ReadyEntry entry[AIR_NATIVE_READY_MAX]={0};
+  void *slabs[AIR_NATIVE_READY_MAX]={0};
+  unsigned nslabs=0;
+  /* Pointers in each build remain at these stable addresses until ordered
+   * consumption. No function is transformed after row generation. */
+  for(unsigned i=0;i<count;++i){
+    AirNativeReady *it=&items[i];X64ReadyEntry *x=&entry[i];
+    if(!x64_canonical_prepare(it->f,it->error,it->cross,0,&x->prep)||!x->prep.bg)continue;
+    x->begun=air_ssa_build_prepare(it->f,x->prep.bg,&x->ssa,&x->pending);
+    if(!x->begun)continue;
+    x->active_slots=air_ssa_pending_active(&x->pending);
+    if(x->active_slots){
+      unsigned n=it->f->nb,nw=(it->f->nvars+63u)>>6;
+      x->group_key=nw*4u+(n<=64u?1u:n<=256u?2u:3u);
+    }
+  }
+  unsigned handled=0;unsigned cohort_count=0,cohort_functions=0;
+  for(unsigned i=0;i<count;++i){
+    if(!entry[i].group_key||(handled&(1u<<i)))continue;
+    unsigned ids[AIR_NATIVE_READY_MAX],ng=0,blocks=0;size_t words=0;
+    for(unsigned j=i;j<count;++j)if(entry[j].group_key==entry[i].group_key){
+      handled|=1u<<j;ids[ng++]=j;
+      words+=air_csr_rows_words(items[j].f,&entry[j].ssa.flow);blocks+=items[j].f->nb;
+    }
+    if(ng<2u)continue; /* tiny/divergent groups retain the same serial path */
+    size_t row_words=3u*words;
+    uint64_t *slab=calloc(1,row_words*sizeof *slab+(size_t)blocks*sizeof(uint32_t));
+    if(!slab)continue;
+    slabs[nslabs++]=slab;
+    AirCsrPlacementRows *tasks[AIR_NATIVE_READY_MAX];
+    size_t off=0;
+    for(unsigned k=0;k<ng;++k){
+      unsigned j=ids[k];X64ReadyEntry *x=&entry[j];const AirFunction *f=items[j].f;
+      uint32_t *front=x->pending.buf+f->nb,*link=x->pending.buf+6u*f->nb,*access=link+f->nv;
+      x->bound=air_csr_rows_bind(&x->rows,f,&x->ssa.flow,front,x->pending.df,x->ssa.budget,
+                                 slab+off,&x->pending,0);
+      if(!x->bound)break;
+      off+=3u*x->rows.words;tasks[k]=&x->rows;
+      for(unsigned a=0;a<f->nvars;++a)if(x->ssa.eligible[a]&&access[a])
+        air_csr_rows_add_slot(&x->rows,a,access[a],link);
+    }
+    if(off!=row_words){for(unsigned k=0;k<ng;++k)entry[ids[k]].bound=0;continue;}
+    AirCsrRowQueue q={.ids=(uint32_t*)(slab+row_words),.cap=blocks,.fifo=1};
+    air_csr_rows_solve_tasks(tasks,ng,&q,1);
+    ++cohort_count;cohort_functions+=ng;
+    if(getenv("AIR_NATIVE_TRUE_COHORT_TRACE")){
+      unsigned ok=0;for(unsigned k=0;k<ng;++k)ok+=!tasks[k]->failed;
+      fprintf(stderr,"NATIVE_CSR_COHORT width=%u solved=%u blocks=%u row_words=%zu\n",ng,ok,blocks,words);
+    }
+  }
+  int all_ok=1;
+  for(unsigned i=0;i<count;++i){
+    AirNativeReady *it=&items[i];X64ReadyEntry *x=&entry[i];
+    AirFunction canon_fn={0};AirSsaOptStats cst={0};AirSsaLowering lower={0};int all_promoted=0;
+    int changed=x->begun&&air_ssa_build_finish(&x->pending,x->bound?&x->rows:NULL)&&
+      air_ssa_finish_canonical_mapped(it->f,&x->prep.cfg,&x->ssa,x->prep.bfa,
+                                      &canon_fn,&cst,&all_promoted,&lower);
+    if(!x64_entry_after_canonical(it->f,it->out,it->relocs,it->error,it->cross,0,
+                                   &x->prep,changed,&canon_fn,&cst,&lower))all_ok=0;
+  }
+  for(unsigned i=0;i<nslabs;++i)free(slabs[i]);
+  if(getenv("AIR_NATIVE_TRUE_COHORT_TRACE"))
+    fprintf(stderr,"NATIVE_CSR_READY width=%u cohorts=%u staged=%u\n",count,cohort_count,cohort_functions);
+  return all_ok;
+}
+#endif
 
 int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
   return x64_entry_impl(f, out, relocs, error, NULL, 0);

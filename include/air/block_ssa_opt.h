@@ -2322,35 +2322,33 @@ static inline int air_ssa_optimize(AirSsa *ssa, const AirSsaOptConfig *cfg,
  * Returns 1 when `out` holds newly allocated valid IR (release with
  * `air_ssa_destroy_free(out)`), or 0 when declined / unchanged (no output
  * allocated, caller keeps `f` intact). */
-static inline int air_ssa_run_canonical_mapped(const AirFunction *f,
+/* Finish the existing canonical optimizer on an exactly prepared/renamed
+ * SSA. Consumes the same owned SSA and lowers it using the ordinary proof. */
+static inline int air_ssa_finish_canonical_mapped(const AirFunction *f,
                                                  const AirSsaOptConfig *cfg,
-                                                 AirFlow *borrowed_flow,
+                                                 AirSsa *ssa,
                                                  const AirAaFacts *borrowed_fa,
                                                  AirFunction *out,
                                                  AirSsaOptStats *stats_out,
-                                                 int *all_promoted_out, AirSsaLowering *lower) {
-  if (lower) *lower = (AirSsaLowering){0};
-  if (stats_out) *stats_out = (AirSsaOptStats){0};
-  if (all_promoted_out) *all_promoted_out = 0;
-  if (!f || !out || !f->is_aot || f->nb < 2u || f->nb > 4096u || f->nv > 32768u)
-    return 0;
-  AirSsa ssa;
-  if (!air_ssa_build_borrowed(f, borrowed_flow, &ssa)) return 0;
-  int all_prom = (ssa.promoted_slots == f->nvars);
+                                                 int *all_promoted_out,AirSsaLowering *lower) {
+  if(lower)*lower=(AirSsaLowering){0};
+  if(stats_out)*stats_out=(AirSsaOptStats){0};
+  if(all_promoted_out)*all_promoted_out=0;
+  int all_prom = (ssa->promoted_slots == f->nvars);
   AirSsaOptStats st = {0};
   int freshly_pruned;
-  int changed = air_ssa_optimize_borrowed_impl(&ssa, cfg, borrowed_fa, &st, &freshly_pruned);
+  int changed = air_ssa_optimize_borrowed_impl(ssa, cfg, borrowed_fa, &st, &freshly_pruned);
   if (all_promoted_out) *all_promoted_out = all_prom;
   int cross_win = (st.sccp_consts || st.sccp_branches || st.sccp_phis ||
                    st.gvn_reused || st.mem_loads_fwd || st.mem_store_to_load ||
                    st.mem_stores_dead || st.licm_hoists || st.interval_guards);
-  if (!changed || !cross_win || ((!f->skip_verify || st.interval_guards || st.frame_loop_cells || st.spl_mem_pre) && !air_ssa_verify(&ssa))) {
-    air_ssa_free(&ssa);
+  if (!changed || !cross_win || ((!f->skip_verify || st.interval_guards || st.frame_loop_cells || st.spl_mem_pre) && !air_ssa_verify(ssa))) {
+    air_ssa_free(ssa);
     return 0;
   }
   /* Only the read-only verifier separates the sealed witness from destruction. */
-  if (!air_ssa_destroy_mapped(&ssa, out, freshly_pruned, lower)) {
-    air_ssa_free(&ssa);
+  if (!air_ssa_destroy_mapped(ssa, out, freshly_pruned, lower)) {
+    air_ssa_free(ssa);
     return 0;
   }
   /* When lowering back to block-local AirVars for non-SSA allocators, avoid
@@ -2363,18 +2361,18 @@ static inline int air_ssa_run_canonical_mapped(const AirFunction *f,
       (out->nvars > 4u || st.gvn_reused == 0u)) {
     air_ssa_lowering_free(lower);
     air_ssa_destroy_free(out);
-    air_ssa_free(&ssa);
+    air_ssa_free(ssa);
     return 0;
   }
   /* Preserve source branch-probability hints when block indices are unchanged;
    * decline if CFG edits would invalidate __builtin_expect metadata. */
   if (f->source_hints) {
-    if (out->nb == f->nb && ssa.nsplits == 0) {
+    if (out->nb == f->nb && ssa->nsplits == 0) {
       out->source_hints = f->source_hints;
     } else {
       air_ssa_lowering_free(lower);
       air_ssa_destroy_free(out);
-      air_ssa_free(&ssa);
+      air_ssa_free(ssa);
       return 0;
     }
   }
@@ -2395,12 +2393,29 @@ static inline int air_ssa_run_canonical_mapped(const AirFunction *f,
     fprintf(stderr, "SSA_SPL_MEM_PRE loads=%u loop=%u blocks=%u->%u homes=%u->%u\n",
             st.spl_mem_pre, st.spl_mem_loop, f->nb, out->nb, f->nvars, out->nvars);
   if (stats_out) *stats_out = st;
-  if (lower && !ssa.borrowed_flow) {
-    lower->owned = ssa.flow;
-    ssa.flow = (AirFlow){0};
+  if (lower && !ssa->borrowed_flow) {
+    lower->owned = ssa->flow;
+    ssa->flow = (AirFlow){0};
   }
-  air_ssa_free(&ssa);
+  air_ssa_free(ssa);
   return 1;
+}
+
+static inline int air_ssa_run_canonical_mapped(const AirFunction *f,
+                                                 const AirSsaOptConfig *cfg,
+                                                 AirFlow *borrowed_flow,
+                                                 const AirAaFacts *borrowed_fa,
+                                                 AirFunction *out,
+                                                 AirSsaOptStats *stats_out,
+                                                 int *all_promoted_out, AirSsaLowering *lower) {
+  if (lower) *lower = (AirSsaLowering){0};
+  if (stats_out) *stats_out = (AirSsaOptStats){0};
+  if (all_promoted_out) *all_promoted_out = 0;
+  if (!f || !out || !f->is_aot || f->nb < 2u || f->nb > 4096u || f->nv > 32768u)
+    return 0;
+  AirSsa ssa;
+  if (!air_ssa_build_borrowed(f, borrowed_flow, &ssa)) return 0;
+  return air_ssa_finish_canonical_mapped(f,cfg,&ssa,borrowed_fa,out,stats_out,all_promoted_out,lower);
 }
 
 static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,

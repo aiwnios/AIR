@@ -143,9 +143,117 @@ static void seed_order(void){
   f.nvars=257;assert(!air_csr_rows_open(&rows,&f,&g,0,0,1));f.nvars=16;
   f.is_aot=0;assert(!air_csr_rows_open(&rows,&f,&g,0,0,1));
 }
+/* Four real finalized independent graphs use one row slab and one task/block
+ * FIFO; one declines on budget, one receives a deliberate wrong lease. */
+static void cohort_oracle(void){
+  enum { COUNT=4 };
+  AirFunction f[COUNT];AirSsa built[COUNT],reference[COUNT];AirSsaBuildPending pending[COUNT];
+  AirCsrPlacementRows rows[COUNT],*tasks[COUNT];
+  AirFlow borrowed[COUNT]={0};
+  size_t words=0;unsigned blocks=0;
+  setenv("AIR_NATIVE_CSR_ROWS","1",1);
+  for(unsigned i=0;i<COUNT;++i){
+    build(&f[i],20+i*4,5+i,0,0);
+    assert(air_ssa_build(&f[i],&reference[i]));
+    assert(air_flow_build(&f[i],&borrowed[i],NULL,0)&&air_flow_index(&borrowed[i]));
+    assert(air_ssa_build_prepare(&f[i],&borrowed[i],&built[i],&pending[i]));
+    assert(air_ssa_pending_active(&pending[i])>=16);
+    words+=air_csr_rows_words(&f[i],&built[i].flow);blocks+=f[i].nb;
+  }
+  uint64_t *slab=calloc(1,3u*words*sizeof *slab+(size_t)blocks*sizeof(uint32_t));
+  assert(slab);
+  size_t off=0;
+  for(unsigned i=0;i<COUNT;++i){
+    uint32_t *front=pending[i].buf+f[i].nb,*link=pending[i].buf+6u*f[i].nb,*access=link+f[i].nv;
+    assert(air_csr_rows_bind(&rows[i],&f[i],&built[i].flow,front,pending[i].df,
+                              built[i].budget,slab+off,&pending[i],0));
+    off+=3u*rows[i].words;tasks[i]=&rows[i];
+    for(unsigned a=0;a<f[i].nvars;++a)if(built[i].eligible[a]&&access[a])
+      air_csr_rows_add_slot(&rows[i],a,access[a],link);
+  }
+  assert(off==3u*words);
+  rows[1].budget=0;
+  AirCsrRowQueue q={.ids=(uint32_t*)(slab+off),.cap=blocks,.fifo=1};
+  air_csr_rows_solve_tasks(tasks,COUNT,&q,1);
+  assert(!rows[0].failed&&rows[1].failed&&!rows[2].failed&&!rows[3].failed);
+  rows[2].lease=&pending[3]; /* equal shape is not the owner identity */
+  for(unsigned i=0;i<COUNT;++i){
+    assert(air_ssa_build_finish(&pending[i],&rows[i]));
+    assert(air_ssa_verify(&built[i]));
+    assert(built[i].promoted_slots==reference[i].promoted_slots);
+    assert(!memcmp(built[i].eligible,reference[i].eligible,f[i].nvars));
+    for(unsigned b=0;b<f[i].nb;++b){
+      uint8_t x[MAXS]={0},y[MAXS]={0};
+      for(unsigned id=built[i].blocks[b].first_phi;id;id=built[i].vals[id].next)
+        if(!built[i].vals[id].dead)x[built[i].vals[id].orig_slot]=1;
+      for(unsigned id=reference[i].blocks[b].first_phi;id;id=reference[i].vals[id].next)
+        if(!reference[i].vals[id].dead)y[reference[i].vals[id].orig_slot]=1;
+      assert(!memcmp(x,y,MAXS));
+    }
+    assert(!pending[i].ssa);
+    air_ssa_free(&built[i]);air_ssa_free(&reference[i]);air_flow_free(&borrowed[i]);closef(&f[i]);
+  }
+  free(slab);
+}
+
+#if defined(__x86_64__) && defined(__linux__)
+#include <sys/mman.h>
+static uint64_t cohort_reference(uint64_t in,unsigned n,unsigned d){
+  uint64_t x[MAXS];
+  for(unsigned i=0;i<n;++i)x[i]=in+i+1u;
+  for(unsigned j=0;j<d;++j){
+    int side=!!(x[j%n]&(UINT64_C(1)<<(j%32)));
+    for(unsigned a=0;a<n;++a){
+      uint64_t k=(a+1u)*3u+side+j;
+      x[a]=side?x[a]^k:x[a]+k;
+    }
+  }
+  uint64_t r=0;for(unsigned i=0;i<n;++i)r^=x[i];return r;
+}
+static void actual_cohort(void){
+  enum{COUNT=4};AirMachineCode serial[COUNT]={0},actual[COUNT]={0};
+  AirRelocs sr[COUNT]={0},ar[COUNT]={0};
+  for(unsigned mode=0;mode<2;++mode){
+    AirFunction f[COUNT],*ptrs[COUNT];
+    AirBatchNativeRequest native[COUNT]={0};
+    AirCrossSource source[COUNT][MAXS]={0};AirCrossRequest req[COUNT]={0};
+    AirCompileError errors[COUNT]={0};
+    for(unsigned i=0;i<COUNT;++i){
+      build(&f[i],20+i*4,5+i,0,0);ptrs[i]=&f[i];
+      for(unsigned a=0;a<f[i].nvars;++a)source[i][a]=(AirCrossSource){
+        .cir=a+1,.apter=a+1,.type=AIR_U64,.local=1,.bits=64,.is_unsigned=1};
+      req[i]=(AirCrossRequest){.source=source[i],.count=f[i].nvars,.native_scalar_residency=1,.allocate=1};
+      native[i]=(AirBatchNativeRequest){.cross=i&1?&req[i]:NULL,.ready_cohort=1};
+    }
+    setenv("AIR_NATIVE_CSR_ROWS","1",1);setenv("AIR_NATIVE_TRUE_COHORT",mode?"1":"0",1);
+    AirMachineCode *codes=mode?actual:serial;AirRelocs *rels=mode?ar:sr;
+    assert(air_compile_batch(AIR_TARGET_X64_SYSV,ptrs,native,codes,rels,errors,COUNT));
+    for(unsigned i=0;i<COUNT;++i){
+      assert(!errors[i].message&&codes[i].bytes&&codes[i].size&&rels[i].count==0);
+      if(mode)assert(serial[i].size==actual[i].size&&!memcmp(serial[i].bytes,actual[i].bytes,actual[i].size));
+      size_t size=(codes[i].size+4095u)&~(size_t)4095u;
+      void *mem=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+      assert(mem!=MAP_FAILED);memcpy(mem,codes[i].bytes,codes[i].size);
+      assert(!mprotect(mem,size,PROT_READ|PROT_EXEC));
+      uint64_t(*fn)(uint64_t)=mem;
+      for(unsigned r=0;r<1024;++r){uint64_t in=((uint64_t)r+1)*UINT64_C(1640531527);assert(fn(in)==cohort_reference(in,20+i*4,5+i));}
+      munmap(mem,size);closef(&f[i]);
+    }
+  }
+  for(unsigned i=0;i<COUNT;++i){
+    air_machine_code_dispose(&serial[i]);air_machine_code_dispose(&actual[i]);
+    air_relocs_dispose(&sr[i]);air_relocs_dispose(&ar[i]);
+  }
+  unsetenv("AIR_NATIVE_TRUE_COHORT");
+}
+#endif
 int main(void){
   setenv("AIR_CUDA_COPROC","0",1);
   seed_order();
+  cohort_oracle();
+#if defined(__x86_64__) && defined(__linux__)
+  actual_cohort();
+#endif
   for(unsigned i=0;i<1200;i++)one(16+next()%64,16+next()%241,i&1);
   for(unsigned s=16;s<=100;s+=7)for(unsigned d=5;d<=12;d+=3)
     for(unsigned e=0;e<2;e++)for(unsigned dr=0;dr<2;dr++)compare(s,d,e,dr);

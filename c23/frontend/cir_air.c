@@ -3423,7 +3423,7 @@ static void cir_flush_ready(CirReadyFunction *ready,unsigned *count,bool trace,c
   AirCompileError errs[CIR_READY_WIDTH]={0};
   for(unsigned i=0;i<n;++i){
     fns[i]=&ready[i].fn.f;
-    modes[i]=(AirBatchNativeRequest){ready[i].sources?&ready[i].cross:NULL,ready[i].simd};
+    modes[i]=(AirBatchNativeRequest){.cross=ready[i].sources?&ready[i].cross:NULL,.simd=ready[i].simd,.ready_cohort=1};
   }
   int ok=air_compile_batch(AIR_TARGET_X64_SYSV,fns,modes,codes,rels,errs,n);
   if(!ok){

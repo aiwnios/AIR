@@ -911,9 +911,29 @@ static inline int air_ssa_create_phi(AirSsa *ssa, AirBlockId b, AirSlotId slot,
   return 1;
 }
 
-static inline int air_ssa_build_borrowed(const AirFunction *f,
-                                         AirFlow *borrowed_flow,
-                                         AirSsa *ssa) {
+/* A native canonical placement suspension owns the existing build scratch,
+ * not another graph or IR. The caller keeps f and borrowed_flow immutable
+ * until finish/abort. This address is the exact cohort result lease. */
+typedef struct {
+  const AirFunction *f;
+  AirFlow *borrowed_flow;
+  AirSsa *ssa;
+  uint32_t *edge_of_rev,*buf;
+  AirSsaDfLink *df;
+  unsigned df_used;
+  int any_eligible,placed_by_provider;
+} AirSsaBuildPending;
+
+static inline void air_ssa_build_abort(AirSsaBuildPending *p) {
+  free(p->df);free(p->edge_of_rev);free(p->buf);
+  if(p->ssa)air_ssa_free(p->ssa);
+  *p=(AirSsaBuildPending){0};
+}
+
+static inline int air_ssa_build_prepare(const AirFunction *f,
+                                        AirFlow *borrowed_flow,
+                                        AirSsa *ssa,AirSsaBuildPending *pending) {
+  *pending=(AirSsaBuildPending){0};
   if (!ssa) return 0;
   *ssa = (AirSsa){0};
   if (!air_ssa_can_build(f)) return 0;
@@ -1254,8 +1274,69 @@ static inline int air_ssa_build_borrowed(const AirFunction *f,
     }
   }
 #endif
+  *pending=(AirSsaBuildPending){f,borrowed_flow,ssa,edge_of_rev,buf,df,df_used,
+                               any_eligible,nnpa_ssa_done};
+  return 1;
+}
+
+static inline unsigned air_ssa_pending_active(const AirSsaBuildPending *p) {
+  const AirFunction *f=p->f;
+  if(!f||p->placed_by_provider||!p->any_eligible||!p->df_used||
+     f->nb<16u||f->nb>1024u||f->nvars<16u||f->nvars>256u||!f->is_aot)
+    return 0;
+  const uint32_t *access=p->buf+6u*f->nb+f->nv;
+  unsigned active=0;
+  for(unsigned a=0;a<f->nvars;++a)active+=p->ssa->eligible[a]&&access[a];
+  return active>=16u?active:0;
+}
+
+/* Materialize the exact current-generation result in the existing ordering,
+ * regardless of single- or multi-function row solution. */
+static inline int air_ssa_materialize_csr(AirSsa *ssa,const AirCsrPlacementRows *rows,
+                                          const uint32_t *access,const uint32_t *edge_of_rev) {
+  const AirFunction *f=ssa->src;unsigned s=f->nvars,n=f->nb;
+  ssa->budget=rows->budget;
+  for(unsigned a=0;a<s;++a)if(ssa->eligible[a]&&access[a]){
+    if(rows->rejected[a>>6]&(UINT64_C(1)<<(a&63u)))ssa->eligible[a]=0;
+    else ++ssa->promoted_slots;
+  }
+  for(unsigned t=0;t<n;++t)for(unsigned w=0;w<rows->nw;++w){
+    uint64_t mask=rows->phi[(size_t)t*rows->nw+w];
+    while(mask){
+      unsigned bit=(unsigned)__builtin_ctzll(mask),a=w*64u+bit;mask&=mask-1u;
+      if(!air_ssa_create_phi(ssa,t,a,f->vars[a].type,f->vars[a].vec_bytes,edge_of_rev))
+        return 0;
+    }
+  }
+  return 1;
+}
+
+static inline int air_ssa_build_finish(AirSsaBuildPending *pending,
+                                      const AirCsrPlacementRows *cohort) {
+  const AirFunction *f=pending->f;
+  AirFlow *borrowed_flow=pending->borrowed_flow;
+  AirSsa *ssa=pending->ssa;
+  AirFlow *g=&ssa->flow;
+  unsigned n=f->nb,m=f->nv,s=f->nvars,e=g->off[n];
+  uint32_t *edge_of_rev=pending->edge_of_rev,*buf=pending->buf;
+  AirSsaDfLink *df=pending->df;
+  unsigned df_used=pending->df_used;
+  int any_eligible=pending->any_eligible,nnpa_ssa_done=pending->placed_by_provider;
+  uint32_t *seen=buf,*front=seen+n,*def=front+n,*live=def+n,*placed=live+n,
+           *work=placed+n,*link=work+n,*access=link+m;
+  /* A lease is exact owner identity, not merely equal graph dimensions.
+   * Invalidate the handle on consumption; only the cohort owns its slab. */
+  int valid_cohort=cohort&&cohort->lease==pending&&cohort->f==f&&cohort->g==g&&
+                   cohort->front==front&&cohort->df==df;
+  *pending=(AirSsaBuildPending){0};
+  if(valid_cohort&&!nnpa_ssa_done&&!cohort->failed){
+    if(!air_ssa_materialize_csr(ssa,cohort,access,edge_of_rev)){
+      free(df);free(edge_of_rev);free(buf);air_ssa_free(ssa);return 0;
+    }
+    nnpa_ssa_done=1;
+  }
   AIR_CSR_PHASE_BEGIN(csr_phase,n,s,ssa->budget);
-  if (!nnpa_ssa_done && any_eligible && df_used && n>=16u && n<=1024u && s>=16u && s<=256u &&
+  if (!valid_cohort && !nnpa_ssa_done && any_eligible && df_used && n>=16u && n<=1024u && s>=16u && s<=256u &&
       f->is_aot && air_csr_rows_policy()!=0u) {
     unsigned active=0;
     for(unsigned a=0;a<s;++a)active+=ssa->eligible[a]&&access[a];
@@ -1270,19 +1351,9 @@ static inline int air_ssa_build_borrowed(const AirFunction *f,
             fprintf(stderr,"CSR_ROWS canonical blocks=%u slots=%u active=%u words=%zu charge=%u\n",
                     n,s,active,rows.words,(ssa->budget-rows.budget));
           AIR_CSR_PHASE_PACKED(csr_phase);
-          nnpa_ssa_done=1;ssa->budget=rows.budget;
-          for(unsigned a=0;a<s;++a)if(ssa->eligible[a]&&access[a]){
-            if(rows.rejected[a>>6]&(UINT64_C(1)<<(a&63u)))ssa->eligible[a]=0;
-            else ++ssa->promoted_slots;
-          }
-          for(unsigned t=0;t<n;++t)for(unsigned w=0;w<rows.nw;++w){
-            uint64_t mask=rows.phi[(size_t)t*rows.nw+w];
-            while(mask){
-              unsigned bit=(unsigned)__builtin_ctzll(mask),a=w*64u+bit;mask&=mask-1u;
-              if(!air_ssa_create_phi(ssa,t,a,f->vars[a].type,f->vars[a].vec_bytes,edge_of_rev)){
-                air_csr_rows_close(&rows);free(df);free(edge_of_rev);free(buf);air_ssa_free(ssa);return 0;
-              }
-            }
+          nnpa_ssa_done=1;
+          if(!air_ssa_materialize_csr(ssa,&rows,access,edge_of_rev)){
+            air_csr_rows_close(&rows);free(df);free(edge_of_rev);free(buf);air_ssa_free(ssa);return 0;
           }
         }
         air_csr_rows_close(&rows);
@@ -1590,6 +1661,13 @@ static inline int air_ssa_build_borrowed(const AirFunction *f,
     return 0;
   }
   return 1;
+}
+
+static inline int air_ssa_build_borrowed(const AirFunction *f,AirFlow *borrowed_flow,
+                                         AirSsa *ssa) {
+  AirSsaBuildPending pending;
+  return air_ssa_build_prepare(f,borrowed_flow,ssa,&pending)&&
+         air_ssa_build_finish(&pending,NULL);
 }
 
 static inline int air_ssa_build(const AirFunction *f, AirSsa *ssa) {
