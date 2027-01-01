@@ -477,6 +477,8 @@ static unsigned normalize_abi(Fn *s,unsigned a,CirType t) {
 static unsigned put_vec(Fn *s,AirOp op,unsigned vb,unsigned a,unsigned b,int aux,uint64_t imm){
   if(vb==32u&&!(s->f.target_features&AIR_FEATURE_AVX2))
     fe_error(s->at,"256-bit register SIMD requires AVX2");
+  if(vb==64u&&!(s->f.target_features&AIR_FEATURE_AVX512F))
+    fe_error(s->at,"512-bit register SIMD requires AVX512F");
   unsigned id=put(s,op,AIR_SVEC,a,b,aux,imm);
   s->f.v[id].vec_bytes=(uint8_t)vb;
   return id;

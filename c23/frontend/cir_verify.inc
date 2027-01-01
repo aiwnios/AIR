@@ -125,16 +125,17 @@ void cir_verify_function(const CirFn *f) {
         }
         case CIR_VECTOR_SPLAT : {
           if (!i->id||!i->a||i->b||i->hi||i->type.kind!=CIR_AGG||
-           (i->type.size!=16&&i->type.size!=32)||
-           (i->imm!=1&&i->imm!=2&&i->imm!=4&&i->imm!=8))
+           (i->type.size!=16&&i->type.size!=32&&i->type.size!=64)||
+           (i->imm!=1&&i->imm!=2&&i->imm!=4&&i->imm!=8)||
+           (i->type.size==64&&i->imm!=4&&i->imm!=8))
           fe_error(i->loc,"CIR: malformed native vector splat op");
           break;
         }
         case CIR_VECTOR_MEM : {
           bool load = i->id != 0;
           if (!i->a||i->imm>1||
-           (load?(i->b||i->hi||i->type.kind!=CIR_AGG||(i->type.size!=16&&i->type.size!=32)):
-                 (!i->b||i->type.kind!=CIR_VOID||(i->hi!=16&&i->hi!=32))))
+           (load?(i->b||i->hi||i->type.kind!=CIR_AGG||(i->type.size!=16&&i->type.size!=32&&i->type.size!=64)):
+                 (!i->b||i->type.kind!=CIR_VOID||(i->hi!=16&&i->hi!=32&&i->hi!=64))))
           fe_error(i->loc,"CIR: malformed native vector memory op");
           break;
         }
