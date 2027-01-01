@@ -1915,7 +1915,7 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
                   "  %%cmd%u = icmp ult i64 %%cmx%u, %llu\n"
                   "  br i1 %%cmd%u, label %%cm_loop%u, label %%cm_done%u\n"
                   "cm_done%u:\n"
-                  "  %%v%u = phi i64 [ 0, %%cm_loop%u ], [ 1, %%cm_next%u ]\n",
+                  "  %%v%u = phi i64 [ 1, %%cm_loop%u ], [ 0, %%cm_next%u ]\n",
                   i, ta, i, tb, i,
                   i, i, cur_bb, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i,
                   i, i, i, i, i, (unsigned long long)n, i, i, i,
