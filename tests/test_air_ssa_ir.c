@@ -527,6 +527,74 @@ static void test_packed_coalesce_exact(void) {
 }
 
 #if defined(__linux__) && defined(__x86_64__)
+/* Two disjoint live groups plus an accumulator spanning both, including
+ * slots on both sides of the 64-bit boundary. The taken bypasses preserve
+ * simultaneous liveness of every member of each group. */
+static void test_certified_row_stride(void) {
+  enum { N=67, ACC=N-1, CUT=34, CAP=6*N+32 };
+  AirVar slots[N]; AirValue v[CAP]; AirBlock b[5]; uint8_t param[]={0};
+  uint64_t (*rows)[4]=mmap(NULL,sizeof *rows*N,PROT_READ|PROT_WRITE,
+                           MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
+  assert(rows!=MAP_FAILED);
+  for(unsigned i=0;i<N;i++) {
+    slots[i]=(AirVar){.type=AIR_U64,.uses=3};
+    rows[i][0]=rows[i][1]=0;
+    for(unsigned j=0;j<N;j++)
+      if(i==ACC || j==ACC || (i<CUT)==(j<CUT))
+        rows[i][j>>6]|=UINT64_C(1)<<(j&63u);
+    rows[i][1]|=~UINT64_C(7);  /* logical tail is also poison */
+    rows[i][2]=UINT64_C(0xa32a5522c0f1b347)^i;
+    rows[i][3]=~rows[i][2];
+  }
+  assert(!mprotect(rows,sizeof *rows*N,PROT_READ));
+  unsigned n=0;
+  for(unsigned g=0;g<2;g++) {
+    unsigned bi=2*g,start=n,lo=g?CUT:0,hi=g?ACC:CUT;
+    unsigned arg=n;v[n++]=(AirValue){.op=AIR_ARG,.type=AIR_U64};
+    unsigned root=arg;
+    if(g==0) v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.imm=ACC,.a=arg};
+    else {
+      unsigned sum=n;v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=ACC};
+      for(unsigned j=0;j<CUT;j++) {
+        unsigned x=n;v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=j};
+        v[n++]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=sum,.b=x};sum=x+1;
+      }
+      v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.imm=ACC,.a=sum};
+      root=sum; /* No second-group definition can precede the last first-group read. */
+    }
+    for(unsigned j=lo;j<hi;j++) {
+      unsigned k=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=3+5*j};
+      v[n++]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=k,.b=root};
+      v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.imm=j,.a=k+1};
+    }
+    b[bi]=(AirBlock){.start=start,.end=n,.exit=AIR_JNZ,.result=arg,
+      .target=bi+2,.target_false=bi+1,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    start=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=9+g};
+    v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.imm=lo,.a=start};
+    b[bi+1]=(AirBlock){.start=start,.end=n,.exit=AIR_NEXT};
+  }
+  unsigned start=n,sum=n;
+  v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=ACC};
+  for(unsigned j=CUT;j<ACC;j++) {
+    unsigned x=n;v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=j};
+    v[n++]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=sum,.b=x};sum=x+1;
+  }
+  b[4]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=sum};
+  AirFunction f={.v=v,.nv=n,.vcap=CAP,.block=b,.nb=5,.bcap=5,.vars=slots,
+                 .nvars=N,.varcap=N,.argc=1,.param_f64=param,.is_aot=1};
+  const AirTarget targets[]={AIR_TARGET_AARCH64,AIR_TARGET_RV64};
+  for(unsigned i=0;i<2;i++) {
+    AirMachineCode ref={0}, borrowed={0};
+    f.precomputed_interf=NULL;f.precomputed_interf_nv=0;
+    assert(air_compile_copy(targets[i],&f,&ref));
+    f.precomputed_interf=rows;f.precomputed_interf_nv=N|0x80000000u;
+    assert(air_compile_copy(targets[i],&f,&borrowed));
+    assert(ref.size==borrowed.size && !memcmp(ref.bytes,borrowed.bytes,ref.size));
+    air_machine_code_dispose(&ref);air_machine_code_dispose(&borrowed);
+  }
+  assert(!munmap(rows,sizeof *rows*N));
+}
+
 /* A fixed-four-word external row must not be modified, copied with the
  * wrong stride, or consulted after its dimension proof fails. A complete
  * graph (including self/tail bits) is deliberately conservative. */
@@ -578,6 +646,7 @@ static void test_certified_packed_rows(void) {
 int main(void) {
 #if defined(__linux__) && defined(__x86_64__)
   test_certified_packed_rows();
+  test_certified_row_stride();
 #endif
   test_packed_coalesce_exact();
   test_initial_range_links();
