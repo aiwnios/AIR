@@ -9,6 +9,14 @@ static unsigned bit_word(Fn *s,FeBitOp op,unsigned x,CirType input) {
   if(input.kind!=CIR_INT||!uns(input)||(n!=16&&n!=32&&n!=64)||(n==16&&op!=FE_BIT_BSWAP))
     fe_error(s->at,"CIR backend: unsupported bit intrinsic input");
   if(air_int_width(s->f.v[x].type)==32)x=put(s,AIR_ZEXT,AIR_U64,x,0,4,0);
+#if AIR_CIR_ARITH_IDIOM_TRIAL
+  /* The authoritative native popcount opcode has a feature-gated x64
+   * emitter. Input is already word-width (u32 zero-extended above).
+   * Other target/feature combinations retain the shared portable recipe. */
+  if(op==FE_BIT_POPCOUNT && s->target==CIR_TARGET_X86_64 &&
+     (s->f.target_features&AIR_FEATURE_X64_POPCNT))
+    return put(s,AIR_POPCNT,AIR_U64,x,0,0,0);
+#endif
   if(op==FE_BIT_BSR32||op==FE_BIT_BSR64){
     if(s->target!=CIR_TARGET_X86_64)fe_error(s->at,"x86 BSR intrinsic is only supported on x86-64");
     bool wide=op==FE_BIT_BSR64;

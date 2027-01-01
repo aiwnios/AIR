@@ -52,11 +52,30 @@ static int copy_operands(const CirInst *i){
   }
 }
 
-static bool copy_facts(const CirFn *f,CirCopyFacts *g){
+#ifndef AIR_CIR_ARITH_IDIOM_TRIAL
+#define AIR_CIR_ARITH_IDIOM_TRIAL 0
+#endif
+/* Arithmetic regions share the graph builder, not the byte-copy proof.
+ * Ordinary direct calls are outside the matched slice; their exact argument
+ * vector is separately checked by the selected-local use proof. */
+static int arith_operands(const CirInst *i) {
+  int n=copy_operands(i);
+  if(n>=0)return n;
+  switch(i->op) {
+  case CIR_SHR:case CIR_SHL:case CIR_DIV:case CIR_MOD:return 2;
+  case CIR_SYMBOL:return 0;
+  case CIR_CALL:
+    return i->sym&&!i->a&&!i->b&&!cir_returns_twice(i)&&
+           !(i->call_flags&CIR_CALL_MUSTTAIL)?0:-1;
+  default:return -1;
+  }
+}
+static bool copy_facts_mode(const CirFn *f,CirCopyFacts *g,bool arithmetic){
   if(f->len<4||f->len>COPY_MAX_BLOCKS||f->next_id>COPY_MAX_IDS||
      f->nparams>COPY_MAX_IDS||f->variadic||f->has_alloca||f->gnu_setjmp)return false;
   for(size_t p=0;p<f->nparams;p++)
-    if(f->params[p].kind!=CIR_INT)return false; /* No caller-provided addresses. */
+    if(f->params[p].kind!=CIR_INT &&
+       !(arithmetic&&f->params[p].kind==CIR_PTR))return false;
   size_t total=0;
   for(unsigned b=1;b<=f->len;b++){
     const CirBlock *bb=&f->blocks[b-1];
@@ -64,7 +83,7 @@ static bool copy_facts(const CirFn *f,CirCopyFacts *g){
     total+=bb->len;
     for(size_t k=0;k<bb->len;k++){
       const CirInst *i=&bb->inst[k];
-      if(copy_operands(i)<0||i->type.kind==CIR_FLOAT||
+      if((arithmetic?arith_operands(i):copy_operands(i))<0||i->type.kind==CIR_FLOAT||
          (i->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK)))return false;
       if(i->id){
         if(i->id>=f->next_id||g->defs[i->id])return false;
@@ -92,6 +111,10 @@ static bool copy_facts(const CirFn *f,CirCopyFacts *g){
     g->reachable|=g->succ[b-1];
   }
   return true;
+}
+
+static bool copy_facts(const CirFn *f,CirCopyFacts *g) {
+  return copy_facts_mode(f,g,false);
 }
 
 /* Exact source lowering of base[(unsigned) i]: two casts, a multiply by

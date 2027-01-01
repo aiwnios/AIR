@@ -1485,7 +1485,7 @@ int main(int argc,char **argv) {
   if(opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir&&!emit_air_bc&&
      o.target!=FE_TARGET_WASM32&&o.target!=FE_TARGET_WASM64&&!module.file_asm.len){
     bool changed=false;
-    for(size_t j=0;j<module.len;j++)changed|=cir_popcount_loop(module.fns[j]);
+    for(size_t j=0;j<module.len;j++)changed|=cir_popcount_loop(module.fns[j],o.target==FE_TARGET_X86_64);
     if(changed)cir_verify(&module);
   }
   if(opt_tier>=2&&!debug&&!kernel){

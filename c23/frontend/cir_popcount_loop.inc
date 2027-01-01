@@ -2,9 +2,11 @@
  * two private local cells, an unsigned word, and a zero-initialized i32
  * counter. Keep the original entry test and both final cell values. */
 typedef struct {
-  CirId head, body, done, pre, word, count, input, promoted_id;
+  CirId head, body, latch, done, pre, word, count, input, promoted_id;
+  CirId shift_load, shift_amount;
+  enum { PC_KERNIGHAN, PC_SHIFT_POPCOUNT, PC_BIT_LENGTH } kind;
   const CirInst *clear, *increment;
-  bool clear_first;
+  bool clear_first,native_bsr;
   unsigned bits;
 } CirPopcountLoop;
 
@@ -120,6 +122,61 @@ static bool pc_clear(CirPopcountSlice *s,const CirInst *store,unsigned bits,
          copy_int(load1,bits,true)&&copy_int(load2,bits,true);
 }
 
+/* Match a single logical right shift of the unsigned private word.
+ * Integer-promoted narrow words are nonnegative, so signed right shift
+ * after that exact promotion has the same mathematical meaning. */
+static bool pc_shift(CirPopcountSlice *s,const CirInst *store,CirPopcountLoop *p) {
+  unsigned bits=p->bits,width=bits<32?32:bits;
+  bool uns=bits>=32;
+  if(!copy_int(store,bits,true))return false;
+  const CirInst *v=pc_value(s,store->b);
+  if(bits<32) {
+    if(!v||v->op!=CIR_CAST||!copy_int(v,bits,true))return false;
+    v=pc_value(s,v->a);
+    if(v)p->promoted_id=v->id;
+  }
+  if(!v||v->op!=CIR_SHR||!copy_int(v,width,uns))return false;
+  const CirInst *lhs=pc_value(s,v->a),*rhs=pc_value(s,v->b);
+  if(!lhs||!rhs||!copy_int(lhs,width,uns)||!pc_literal(s,rhs->id,1))return false;
+  const CirInst *load=pc_load(s,lhs->id);
+  if(!load||load->a!=store->a||!copy_int(load,bits,true))return false;
+  p->shift_load=load->id;p->shift_amount=rhs->id;
+  return true;
+}
+
+/* ret += (word & 1), including usual unsigned arithmetic conversion
+ * followed by the exact i32 store. Since ret starts at zero and the word
+ * loses a bit each iteration it never exceeds its source word width. */
+static bool pc_bit_increment(CirPopcountSlice *s,const CirInst *store,unsigned bits,CirId word) {
+  const CirInst *v=pc_value(s,store->b);
+  if(!copy_int(store,32,false)||!v)return false;
+  unsigned width=bits<32?32:bits;
+  bool uns=bits>=32;
+  if(uns) {
+    if(v->op!=CIR_CAST||!copy_int(v,32,false))return false;
+    v=pc_value(s,v->a);
+  }
+  if(!v||v->op!=CIR_ADD||!copy_int(v,width,uns))return false;
+  const CirInst *a=pc_value(s,v->a),*b=pc_value(s,v->b);
+  if(!a||!b)return false;
+  if(a->op==CIR_AND){const CirInst*t=a;a=b;b=t;}
+  if(b->op!=CIR_AND||!copy_int(b,width,uns)||!copy_int(a,width,uns))return false;
+  if(uns) {
+    if(a->op!=CIR_CAST)return false;
+    a=pc_value(s,a->a);
+  }
+  if(!a||a->op!=CIR_LOAD||a->a!=store->a||!copy_int(a,32,false))return false;
+  const CirInst *x=pc_value(s,b->a),*k=pc_value(s,b->b);
+  if(!x||!k)return false;
+  CirPopcountSlice trial=*s;
+  if(!pc_literal(&trial,k->id,1)) {
+    trial=*s; if(!pc_literal(&trial,x->id,1))return false;
+    x=k;
+  }
+  *s=trial;
+  const CirInst *load=pc_load(s,x->id);
+  return load&&load->a==word&&copy_int(load,bits,true);
+}
 static bool pc_increment(CirPopcountSlice *s,const CirInst *store){
   const CirInst *add=pc_value(s,store->b);
   if(!copy_int(store,32,false)||!add||
@@ -140,34 +197,69 @@ static bool cir_match_popcount_loop(const CirFn *f,const CirCopyFacts *g,
   CirId body=test->yes,done=test->no;
   if(body==head||body==done||done==head||g->pred[body-1]!=copy_bit(head))
     return false;
-  uint64_t back=copy_bit(body),ext=g->pred[head-1]&~back;
+  const CirBlock *b=&f->blocks[body-1];
+  if(b->len<2||b->len>32)return false;
+  const CirInst *bt=&b->inst[b->len-1];
+  if(bt->op!=CIR_JUMP)return false;
+  CirId latch=body;
+  if(bt->yes!=head) {
+    if(!AIR_CIR_ARITH_IDIOM_TRIAL)return false;
+    latch=bt->yes;
+    if(latch==head||latch==body||latch==done||!latch||
+       latch>f->len||g->pred[latch-1]!=copy_bit(body))return false;
+    const CirBlock *l=&f->blocks[latch-1];
+    if(l->len<2||l->len>32||l->inst[l->len-1].op!=CIR_JUMP||
+       l->inst[l->len-1].yes!=head)return false;
+  }
+  uint64_t back=copy_bit(latch),ext=g->pred[head-1]&~back;
   if(!(g->pred[head-1]&back)||!ext||(ext&(ext-1))||!(ext&g->reachable))
     return false;
   CirId pre=copy_first(ext);
-  if(pre==done||pre==head)return false;
-  const CirBlock *b=&f->blocks[body-1],*e=&f->blocks[pre-1];
-  if(b->len<6||b->len>32||e->len<2)return false;
-  const CirInst *latch=&b->inst[b->len-1],*entry=&e->inst[e->len-1];
-  if(latch->op!=CIR_JUMP||latch->yes!=head||
-     entry->op!=CIR_JUMP||entry->yes!=head)return false;
-  CirPopcountLoop p={.head=head,.body=body,.done=done,.pre=pre};
+  if(pre==done||pre==head||pre==body||pre==latch)return false;
+  const CirBlock *e=&f->blocks[pre-1];
+  if(e->len<2)return false;
+  const CirInst *entry=&e->inst[e->len-1];
+  if(entry->op!=CIR_JUMP||entry->yes!=head)return false;
+  CirPopcountLoop p={.head=head,.body=body,.latch=latch,.done=done,.pre=pre};
   CirPopcountSlice hs={g,h,head,UINT32_C(1)<<(h->len-1)};
   if(!pc_head(&hs,test,&p))return false;
-  CirPopcountSlice bs={g,b,body,UINT32_C(1)<<(b->len-1)};
-  for(size_t k=0;k<b->len-1;k++){
-    const CirInst *i=&b->inst[k];
-    if(i->op!=CIR_STORE)continue;
-    bs.used|=UINT32_C(1)<<k;
-    if(i->a==p.word){
-      if(p.clear||!pc_clear(&bs,i,p.bits,&p.promoted_id))return false;
-      p.clear=i;p.clear_first=p.increment==NULL;
-    }else{
-      if(p.increment||!pc_increment(&bs,i))return false;
-      p.increment=i;p.count=i->a;
+  bool shift=false,accum=false;
+  unsigned nb=latch==body?1:2;
+  for(unsigned j=0;j<nb;j++){
+    CirId id=j?latch:body;
+    const CirBlock *bb=&f->blocks[id-1];
+    CirPopcountSlice bs={g,bb,id,UINT32_C(1)<<(bb->len-1)};
+    for(size_t k=0;k<bb->len-1;k++){
+      const CirInst *i=&bb->inst[k];
+      if(i->op!=CIR_STORE)continue;
+      bs.used|=UINT32_C(1)<<k;
+      if(i->a==p.word){
+        if(p.clear)return false;
+        CirPopcountSlice trial=bs;
+        if(!pc_clear(&trial,i,p.bits,&p.promoted_id)){
+          if(!AIR_CIR_ARITH_IDIOM_TRIAL||!pc_shift(&bs,i,&p))return false;
+          shift=true;
+        }else bs=trial;
+        p.clear=i;p.clear_first=p.increment==NULL;
+      }else{
+        if(p.increment)return false;
+        CirPopcountSlice trial=bs;
+        if(!pc_increment(&trial,i)){
+          if(!AIR_CIR_ARITH_IDIOM_TRIAL||!pc_bit_increment(&bs,i,p.bits,p.word))
+            return false;
+          accum=true;
+        }else bs=trial;
+        p.increment=i;p.count=i->a;
+      }
     }
+    if(!pc_full(&bs))return false;
   }
-  if(!p.clear||!p.increment||!pc_full(&bs)||!copy_local(g,p.count,4,true))
-    return false;
+  if(!p.clear||!p.increment||!copy_local(g,p.count,4,true))return false;
+  if(accum&&(!shift||p.clear_first))return false;
+  if(latch!=body&&!shift)return false;
+  p.kind=shift?(accum?PC_SHIFT_POPCOUNT:PC_BIT_LENGTH):PC_KERNIGHAN;
+  unsigned need=(p.bits<32?1u:0u)+(p.kind==PC_BIT_LENGTH?7u:5u);
+  if(b->cap<need)return false;
   *out=p;
   return true;
 }
@@ -183,16 +275,23 @@ static bool cir_prove_popcount_loop(const CirFn *f,const CirCopyFacts *g,
    * must be private direct loads/stores; no removed value may escape. */
   for(unsigned b=1;b<=f->len;b++)for(size_t k=0;k<f->blocks[b-1].len;k++){
     const CirInst *i=&f->blocks[b-1].inst[k];
-    int n=copy_operands(i);
+    int n=AIR_CIR_ARITH_IDIOM_TRIAL?arith_operands(i):copy_operands(i);
+    if(n<0)return false;
     const CirId a[]={i->a,i->b};
     for(int q=0;q<n;q++){
       CirId id=a[q];
       if(!id&&i->op==CIR_RETURN)continue;
       if(!id||id>=f->next_id||!g->defs[id]||
-         (b!=p->body&&g->owner[id]==p->body))return false;
+         ((g->owner[id]==p->body||g->owner[id]==p->latch)&&
+          b!=p->body&&b!=p->latch))return false;
       if((id==p->word||id==p->count)&&
          (q||(i->op!=CIR_LOAD&&i->op!=CIR_STORE)||
           !copy_int(i,id==p->word?p->bits:32,id==p->word)))return false;
+    }
+    if(i->op==CIR_CALL)for(size_t q=0;q<cir_nargs(i);q++){
+      CirId id=cir_arg(i,q);
+      if(!id||id>=f->next_id||!g->defs[id]||id==p->word||id==p->count||
+         g->owner[id]==p->body||g->owner[id]==p->latch)return false;
     }
   }
   return true;
@@ -212,17 +311,34 @@ static void cir_commit_popcount_loop(CirFn *f,const CirPopcountLoop *p){
       .loc=clear.loc,.a=p->input};
   }
   body->inst[used++]=(CirInst){.id=z,.op=CIR_CONST,.type=clear.type,.loc=clear.loc};
-  body->inst[used++]=(CirInst){.id=n,.op=CIR_BIT_INTRINSIC,.type=inc.type,
+  if(p->kind==PC_BIT_LENGTH){
+    CirId clz=p->shift_load,width=p->shift_amount;
+    /* Entry test is still retained and guarantees a nonzero word in
+     * this sole-entry body. Use the existing baseline x86 BSR operation
+     * directly in that domain, avoiding generic CLZ's redundant zero fix.
+     * Other targets keep the zero-defined shared CLZ lowering. */
+    body->inst[used++]=(CirInst){.id=clz,.op=CIR_BIT_INTRINSIC,.type=inc.type,
+      .loc=inc.loc,.a=v,.imm=p->native_bsr?(p->bits==64?FE_BIT_BSR64:FE_BIT_BSR32):FE_BIT_CLZ};
+    body->inst[used++]=(CirInst){.id=width,.op=CIR_CONST,.type=inc.type,
+      .loc=inc.loc,.imm=p->native_bsr?1u:(p->bits<32?32:p->bits)};
+    body->inst[used++]=(CirInst){.id=n,.op=p->native_bsr?CIR_ADD:CIR_SUB,.type=inc.type,
+      .loc=inc.loc,.a=width,.b=clz};
+  }else body->inst[used++]=(CirInst){.id=n,.op=CIR_BIT_INTRINSIC,.type=inc.type,
                                .loc=inc.loc,.a=v,.imm=FE_BIT_POPCOUNT};
   body->inst[used++]=p->clear_first?clear:inc;
   body->inst[used++]=p->clear_first?inc:clear;
   body->inst[used++]=(CirInst){.op=CIR_JUMP,.yes=p->done,.loc=clear.loc};
   body->len=used;
+  if(p->latch!=p->body){
+    CirBlock *l=&f->blocks[p->latch-1];
+    l->inst[0]=(CirInst){.op=CIR_JUMP,.yes=p->done,.loc=clear.loc};
+    l->len=1;
+  }
 }
 
 #include <air/rules/rewrite_cir_popcount.h>
 
-static bool cir_popcount_loop(CirFn *f){
+static bool cir_popcount_loop(CirFn *f,bool native_bsr){
   /* Do not inventory typical acyclic functions. This is just a cheap
    * candidate filter; the sealed proof checks actual predecessor edges. */
   bool candidate=false;
@@ -234,8 +350,9 @@ static bool cir_popcount_loop(CirFn *f){
   }
   if(!candidate)return false;
   CirCopyFacts facts={0};
-  if(!copy_facts(f,&facts))return false;
+  if(!(AIR_CIR_ARITH_IDIOM_TRIAL?copy_facts_mode(f,&facts,true):
+       copy_facts(f,&facts)))return false;
   for(unsigned head=2;head<=f->len;head++)
-    if(cir_rewrite_popcount_loop(f,&facts,head))return true;
+    if(cir_rewrite_popcount_loop(f,&facts,head,native_bsr))return true;
   return false; /* Immutable proof only: no reuse after a commit. */
 }
