@@ -1313,5 +1313,5 @@ py_test(
     srcs = ["tests/test_optimizer_inventory.py"],
     main = "tests/test_optimizer_inventory.py",
     args = ["$(rootpath docs/optimizer-rules.tsv)"],
-    data = ["docs/optimizer-rules.tsv", "docs/optimizer-proofs.tsv", "docs/optimizer-drafts.tsv"] + glob(["include/air/rules/*", "include/air/*.h", "include/air/**/*.inc", "src/rules/*.h", "src/*.c", "src/*.inc", "c23/frontend/*.inc", "tests/*.c", "tests/*.py", "tests/c23/**/*.py"]),
+    data = ["c23/frontend/main.c", "docs/optimizer-rules.tsv", "docs/optimizer-proofs.tsv", "docs/optimizer-drafts.tsv"] + glob(["include/air/rules/*", "include/air/*.h", "include/air/**/*.inc", "src/rules/*.h", "src/*.c", "src/*.inc", "c23/frontend/*.inc", "tests/*.c", "tests/*.py", "tests/c23/**/*.py"]),
 )
