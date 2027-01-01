@@ -86,10 +86,11 @@ jobs:
           chmod 600 ~/.ssh/id_z17
           SSH_OPTS=(-i ~/.ssh/id_z17 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=15)
           RDIR="/tmp/ci-air-z17-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$$"
-          trap 'ssh "${SSH_OPTS[@]}" "${S390X_SSH_USER}@${S390X_SSH_HOST}" "rm -rf $RDIR" >/dev/null 2>&1 || true; rm -f ~/.ssh/id_z17' EXIT
+          trap 'ssh "${SSH_OPTS[@]}" "${S390X_SSH_USER}@${S390X_SSH_HOST}" rm -rf "$RDIR" >/dev/null 2>&1 || true; rm -f ~/.ssh/id_z17' EXIT
+          ssh "${SSH_OPTS[@]}" "${S390X_SSH_USER}@${S390X_SSH_HOST}" mkdir -p "$RDIR/src"
           tar --exclude='./.git' --exclude='./build-*' -czf - . | \
-            ssh "${SSH_OPTS[@]}" "${S390X_SSH_USER}@${S390X_SSH_HOST}" "mkdir -p '$RDIR/src' && tar -xzf - -C '$RDIR/src'"
-          ssh "${SSH_OPTS[@]}" "${S390X_SSH_USER}@${S390X_SSH_HOST}" "RDIR='$RDIR' bash -euo pipefail -s" <<'Z17'
+            ssh "${SSH_OPTS[@]}" "${S390X_SSH_USER}@${S390X_SSH_HOST}" tar -xzf - -C "$RDIR/src"
+          { printf 'set -euo pipefail\nRDIR=%s\n' "$RDIR"; cat <<'Z17'; } | ssh "${SSH_OPTS[@]}" "${S390X_SSH_USER}@${S390X_SSH_HOST}" bash -s
           uname -a
           cmake -S "$RDIR/src" -B "$RDIR/build" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DAIR_BUILD_TESTS=ON
@@ -115,10 +116,11 @@ jobs:
           chmod 600 ~/.ssh/id_e2k
           SSH_OPTS=(-i ~/.ssh/id_e2k -p "${E2K_SSH_PORT:-22}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=15)
           RDIR="/tmp/ci-air-e2k-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$$"
-          trap 'ssh "${SSH_OPTS[@]}" "${E2K_SSH_USER}@${E2K_SSH_HOST}" "bash -c \"rm -rf $RDIR\"" >/dev/null 2>&1 || true; rm -f ~/.ssh/id_e2k' EXIT
+          trap 'ssh "${SSH_OPTS[@]}" "${E2K_SSH_USER}@${E2K_SSH_HOST}" rm -rf "$RDIR" >/dev/null 2>&1 || true; rm -f ~/.ssh/id_e2k' EXIT
+          ssh "${SSH_OPTS[@]}" "${E2K_SSH_USER}@${E2K_SSH_HOST}" mkdir -p "$RDIR/src"
           tar --exclude='./.git' --exclude='./build-*' -czf - . | \
-            ssh "${SSH_OPTS[@]}" "${E2K_SSH_USER}@${E2K_SSH_HOST}" "bash -c 'mkdir -p \"$RDIR/src\" && tar -xzf - -C \"$RDIR/src\"'"
-          ssh "${SSH_OPTS[@]}" "${E2K_SSH_USER}@${E2K_SSH_HOST}" "RDIR='$RDIR' bash -euo pipefail -s" <<'E2K'
+            ssh "${SSH_OPTS[@]}" "${E2K_SSH_USER}@${E2K_SSH_HOST}" tar -xzf - -C "$RDIR/src"
+          { printf 'set -euo pipefail\nRDIR=%s\n' "$RDIR"; cat <<'E2K'; } | ssh "${SSH_OPTS[@]}" "${E2K_SSH_USER}@${E2K_SSH_HOST}" bash -s
           uname -a
           cmake -S "$RDIR/src" -B "$RDIR/build" \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=lcc \
