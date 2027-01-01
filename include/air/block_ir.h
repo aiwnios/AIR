@@ -1,6 +1,7 @@
 /* Shared optimizer and storage used by the target encoders. */
 #pragma once
 #include "ir.h"
+#include "memory_ops.h"
 #include "simd.h"
 #include "canonicalize.h"
 #include "x64_bmi.h"
@@ -117,8 +118,14 @@ static inline int air_home_at(const AirAllocation *a, unsigned id, unsigned pos,
 /*@ assigns \nothing;
     ensures -1 <= \result <= 3;
 */
-static inline int air_arity(AirOp op) {
+static inline int air_mode_arity(AirOp op, int aux) {
   switch (op) {
+  case AIR_MEMCPY_SMALL:
+  case AIR_MEMSET_SMALL:
+  case AIR_MEMCMP_SMALL:
+  case AIR_MEMCHR:
+  case AIR_STRLEN:
+    return air_memory_contract(op, aux)->arity;
   case AIR_NOP:
   case AIR_ARG:
   case AIR_IMM:
@@ -167,8 +174,6 @@ static inline int air_arity(AirOp op) {
   case AIR_X64_SEG_LOAD:
   case AIR_X64_ATOMIC_LOAD:
   case AIR_X64_V128_MOVEMASK:
-  case AIR_MEMSET_SMALL:
-  case AIR_STRLEN:
   case AIR_X64_V256_MOVEMASK:
   case AIR_V128_LOAD:
   case AIR_V128_SPLAT_RR:
@@ -210,8 +215,6 @@ static inline int air_arity(AirOp op) {
   case AIR_BITOP:
   case AIR_VA_COPY:
   case AIR_F80_FROM:case AIR_F80_CMP:case AIR_I128_FROM:case AIR_I128_CMP:
-  case AIR_MEMCPY_SMALL:
-  case AIR_MEMCMP_SMALL:
   case AIR_GF2P8AFFINE:
   case AIR_CLMUL:
   case AIR_STRCPY:
@@ -228,7 +231,6 @@ static inline int air_arity(AirOp op) {
   case AIR_SELECT:
   case AIR_FMA:
   case AIR_F80_BIN:case AIR_I128_BIN:case AIR_I128_SHIFT:
-  case AIR_MEMCHR:
   case AIR_BYTE_XLAT:
   case AIR_CUSE:
   case AIR_BLIT_KEY8:
@@ -258,8 +260,14 @@ static inline int air_arity(AirOp op) {
 /*@ assigns \nothing;
     ensures \result == 0 || \result == 1;
 */
-static inline int air_has_side_effect(AirOp op) {
+static inline int air_mode_has_side_effect(AirOp op, int aux) {
   switch (op) {
+  case AIR_MEMCPY_SMALL:
+  case AIR_MEMSET_SMALL:
+  case AIR_MEMCMP_SMALL:
+  case AIR_MEMCHR:
+  case AIR_STRLEN:
+    return air_memory_writes(op, aux);
   case AIR_I128_BIN:case AIR_I128_SHIFT:case AIR_I128_FROM:case AIR_I128_TO:case AIR_I128_CMP:
   case AIR_F80_LITERAL:case AIR_F80_BIN:case AIR_F80_FROM:case AIR_F80_TO:case AIR_F80_CMP:
   case AIR_FMA: /* May update the floating-point environment. */
@@ -286,8 +294,6 @@ static inline int air_has_side_effect(AirOp op) {
   case AIR_ATOMIC_RMW:
   case AIR_ATOMIC_CAS:
   case AIR_BITOP:
-  case AIR_MEMCPY_SMALL:
-  case AIR_MEMSET_SMALL:
   case AIR_BYTE_XLAT:
   case AIR_STRCPY:
   case AIR_BLIT_KEY8:
@@ -336,7 +342,7 @@ static inline int air_value_memory_barrier(const AirFunction *f, const AirValue 
     return !ra->contract || ra->memory != 0;
   }
   if (v->op == AIR_PREFETCH) return 0;
-  return air_has_side_effect(v->op);
+  return air_mode_has_side_effect(v->op, v->aux);
 }
 
 /* Frame reasoning is only valid across asm blocks whose contracts promise
@@ -656,7 +662,7 @@ static int air_valid(const AirFunction *f) {
       return 0;
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
-      int arity = air_arity(v->op);
+      int arity = air_mode_arity(v->op, v->aux);
       if (arity < 0 || (unsigned)v->type >= AIR_TYPE_COUNT)
         return 0;
       if (v->op == AIR_X64_ABS_ADDR32 && v->type!=AIR_I64 && v->type!=AIR_U64) return 0;
@@ -1504,7 +1510,7 @@ static void air_liveness_block(const AirFunction *f, AirAllocation *alloc,
   uint16_t bf = 0;
   for (unsigned i = b->end; i-- > b->start;) {
     const AirValue *v = &f->v[i];
-    if (!alloc->last[i] && air_has_side_effect(v->op) &&
+    if (!alloc->last[i] && air_mode_has_side_effect(v->op, v->aux) &&
         !air_rem_is_nontrapping(f, v))
       alloc->last[i] = i + 1;
     if (!alloc->last[i]) continue;
@@ -1556,7 +1562,7 @@ static void air_liveness_block(const AirFunction *f, AirAllocation *alloc,
       bf |= AIR_BLK_HAS_LOAD_STORE; break;
     default: break;
     }
-    int n = air_arity(v->op);
+    int n = air_mode_arity(v->op, v->aux);
     if (n >= 1) air_liveness_use(alloc, v->a, i + 1);
     if (n >= 2) air_liveness_use(alloc, v->b, i + 1);
     if (n == 3) air_liveness_use(alloc, v->c, i + 1);
@@ -1648,7 +1654,7 @@ static int air_eval_pure_vget_branch(const AirFunction *f,
   const AirBlock *t = &f->block[blk_idx];
   if (t->exit != AIR_JNZ) return 0;
   for (unsigned i = t->start; i < t->end; i++) {
-    if (alloc->last[i] && air_has_side_effect(f->v[i].op))
+    if (alloc->last[i] && air_mode_has_side_effect(f->v[i].op, f->v[i].aux))
       return 0;
   }
   uint64_t res = 0;
@@ -2365,7 +2371,7 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
       unsigned y_lo = yes->start, y_hi = yes->end - 1;
       for (unsigned j = y_lo; j < y_hi; j++) {
         AirValue mv = f->v[j];
-        int ar = air_arity(mv.op);
+        int ar = air_mode_arity(mv.op, mv.aux);
         if (ar >= 1 && mv.a >= y_lo) mv.a--;
         if (ar >= 2 && mv.b >= y_lo) mv.b--;
         if (ar == 3 && mv.c >= y_lo) mv.c--;
@@ -2512,7 +2518,7 @@ static inline AirValue air_relocate_block_value(AirFunction *f, AirValue mv,
       if (*av >= old_lo && *av < old_hi) *av = new_lo + (*av - old_lo);
     }
   } else {
-    int ar = air_arity(mv.op);
+    int ar = air_mode_arity(mv.op, mv.aux);
     if (ar >= 1 && mv.a >= old_lo && mv.a < old_hi) mv.a = new_lo + (mv.a - old_lo);
     if (ar >= 2 && mv.b >= old_lo && mv.b < old_hi) mv.b = new_lo + (mv.b - old_lo);
     if (ar == 3 && mv.c >= old_lo && mv.c < old_hi) mv.c = new_lo + (mv.c - old_lo);
@@ -3294,7 +3300,7 @@ static int air_promote_block_local_slots(AirFunction *f, AirAllocation *a) {
           if (f->v[f->call_args[c->arg_start + j].val].op == AIR_FRAME_ADDR)
             return 0;
       }
-      int n = air_arity(v->op);
+      int n = air_mode_arity(v->op, v->aux);
       unsigned src[3] = {v->a, v->b, v->c};
       for (int j = 0; j < n; j++) {
         if (f->v[src[j]].op != AIR_FRAME_ADDR) continue;
@@ -3385,7 +3391,7 @@ static int air_promote_block_local_slots(AirFunction *f, AirAllocation *a) {
             for (unsigned j = 0; j < c->nargs; j++)
               if (f->call_args[c->arg_start + j].val == i) return 0;
           }
-          int n = air_arity(uv->op);
+          int n = air_mode_arity(uv->op, uv->aux);
           unsigned usrc[3] = {uv->a, uv->b, uv->c};
           for (int j = 0; j < n; j++) {
             if (usrc[j] != i) continue;
@@ -3480,7 +3486,7 @@ static int air_promote_block_local_slots(AirFunction *f, AirAllocation *a) {
     unsigned current = UINT32_MAX, vset_seen = UINT32_MAX;
     for (unsigned i = b->start; i < b->end; i++) {
       AirValue *v = &f->v[i];
-      int n = air_arity(v->op);
+      int n = air_mode_arity(v->op, v->aux);
       if (n >= 1 && v->a >= b->start && v->a < b->end) v->a = alias[v->a - b->start];
       if (n >= 2 && v->b >= b->start && v->b < b->end) v->b = alias[v->b - b->start];
       if (n == 3 && v->c >= b->start && v->c < b->end) v->c = alias[v->c - b->start];
@@ -3738,9 +3744,9 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
         }
         continue;
       }
-      int arity = air_arity(v->op);
+      int arity = air_mode_arity(v->op, v->aux);
       if (arity <= 0) {
-        if (reload && air_has_side_effect(v->op) && v->op!=AIR_VSET &&
+        if (reload && air_mode_has_side_effect(v->op, v->aux) && v->op!=AIR_VSET &&
             air_value_memory_barrier(f, v))
           cache.count=0;
         continue;
@@ -3908,7 +3914,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
           unsigned kept = air_local_extend(f, b, &local, &cache, i);
           if (kept != i) { source[i] = kept; continue; }
           if (v->op != AIR_ZEXT && v->op != AIR_SEXT) {
-            arity = air_arity(v->op);
+            arity = air_mode_arity(v->op, v->aux);
             a = &f->v[v->a];
             rhs = arity >= 2 ? &f->v[v->b] : a;
           }
@@ -3978,7 +3984,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
             int all_fdiv = 1;
             for (unsigned j = v->b + 1; j < b->end; j++) {
               const AirValue *u = &f->v[j];
-              int uar = air_arity(u->op);
+              int uar = air_mode_arity(u->op, u->aux);
               if (u->op == AIR_CALL) {
                 const AirCall *uc = &f->calls[u->aux];
                 if ((!uc->is_short && u->a == v->b) ||
@@ -4306,7 +4312,7 @@ static inline void air_try_fuse_integer_select(const AirFunction *f,
       const AirValue *u = &f->v[j];
       if (u->op == AIR_CALL || u->op == AIR_RAW_ASM || u->op == AIR_X64_PAUSE || u->op == AIR_BOUNDS_CHECK)
         return;
-      int n = air_arity(u->op);
+      int n = air_mode_arity(u->op, u->aux);
       if ((n >= 1 && u->a == v->a) || (n >= 2 && u->b == v->a) ||
           (n == 3 && u->c == v->a)) return;
       if (a->last[j] && u->op != AIR_NOP && u->op != AIR_IMM) {
@@ -4330,7 +4336,7 @@ static void air_plan_native_operands(const AirFunction *f, AirAllocation *a,
   for (unsigned i = 0; i < f->nv; i++) {
     if (!a->last[i]) continue;
     const AirValue *v = &f->v[i];
-    int n = air_arity(v->op);
+    int n = air_mode_arity(v->op, v->aux);
     if (n >= 1 && v->op != AIR_LOAD && v->op != AIR_STORE) a->spill[v->a] = -1;
     if (n >= 2) a->spill[v->b] = -1;
     if (n == 3) a->spill[v->c] = -1;
@@ -4448,7 +4454,7 @@ static inline unsigned air_collect_partial_scalar_frame_slots(
         spans[nspans++] = (FrameSpan){off, hi, (uint8_t)ok8, (uint8_t)is_f64};
       }
     } else if (v->op != AIR_FRAME_ADDR) {
-      unsigned ar = air_arity(v->op);
+      unsigned ar = air_mode_arity(v->op, v->aux);
       for (unsigned k = 0; k < ar; k++) {
         unsigned opnd = k == 0 ? v->a : k == 1 ? v->b : v->c;
         if (f->v[opnd].op == AIR_FRAME_ADDR) {
@@ -4623,7 +4629,7 @@ static inline unsigned air_promote_scalar_frame_slots(AirFunction *f) {
         frame_live = 1;
         break;
       }
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       if (ar >= 1 && f->v[v->a].op == AIR_FRAME_ADDR) frame_live = 1;
       if (ar >= 2 && f->v[v->b].op == AIR_FRAME_ADDR) frame_live = 1;
       if (ar == 3 && f->v[v->c].op == AIR_FRAME_ADDR) frame_live = 1;

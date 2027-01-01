@@ -34,7 +34,8 @@ typedef struct {
   uint8_t extent, result;
 } AirMemoryContract;
 
-static inline AirMemoryKind air_memory_kind(AirOp op) {
+static inline AirMemoryKind air_memory_kind(AirOp op, int aux) {
+  (void)aux;
   switch (op) {
   case AIR_MEMCPY_SMALL: return AIR_MEM_COPY_SNAPSHOT;
   case AIR_MEMSET_SMALL: return AIR_MEM_FILL_BYTE;
@@ -45,7 +46,7 @@ static inline AirMemoryKind air_memory_kind(AirOp op) {
   }
 }
 
-static inline const AirMemoryContract *air_memory_contract(AirOp op) {
+static inline const AirMemoryContract *air_memory_contract(AirOp op, int aux) {
   static const AirMemoryContract specs[AIR_MEM_KIND_COUNT] = {
     [AIR_MEM_COPY_SNAPSHOT] = {2,2,1,AIR_MEM_EXTENT_FIXED,AIR_MEM_RESULT_DST},
     [AIR_MEM_FILL_BYTE] = {1,0,1,AIR_MEM_EXTENT_FIXED,AIR_MEM_RESULT_DST},
@@ -53,12 +54,12 @@ static inline const AirMemoryContract *air_memory_contract(AirOp op) {
     [AIR_MEM_FIND_BYTE] = {3,1,0,AIR_MEM_EXTENT_BOUNDED,AIR_MEM_RESULT_MATCH},
     [AIR_MEM_LENGTH_NUL] = {1,1,0,AIR_MEM_EXTENT_NUL,AIR_MEM_RESULT_LENGTH}
   };
-  AirMemoryKind kind=air_memory_kind(op);
+  AirMemoryKind kind=air_memory_kind(op, aux);
   return kind==AIR_MEM_KIND_NONE ? NULL : &specs[kind];
 }
 
-static inline int air_memory_writes(AirOp op) {
-  const AirMemoryContract *spec = air_memory_contract(op);
+static inline int air_memory_writes(AirOp op, int aux) {
+  const AirMemoryContract *spec = air_memory_contract(op, aux);
   return spec && spec->write_mask;
 }
 

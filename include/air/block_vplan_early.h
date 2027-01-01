@@ -34,7 +34,7 @@ static unsigned air_vpe_constants(AirFunction *f) {
           count++;
         }
       }
-    unsigned ar=air_arity(v->op);
+    unsigned ar=air_mode_arity(v->op, v->aux);
     if(!ar || ar>2 || (air_int_width(v->type)!=64 &&
        !(v->type==AIR_BOOL&&(v->op==AIR_ICMP||v->op==AIR_ZERO)))) continue;
     uint64_t a,b=0,r=0;

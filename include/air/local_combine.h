@@ -31,7 +31,7 @@ static void air_local_init_uses(AirLocalUses *u, const AirFunction *f,
   for (unsigned j=u->start;j<u->end;j++) u->user[j]=-1;
   for (unsigned j=u->start;j<u->end;j++) {
     const AirValue *v=&f->v[j];
-    int n=air_arity(v->op);
+    int n=air_mode_arity(v->op, v->aux);
     if (n>=1) air_local_note_use(u,v->a,j);
     if (n>=2) air_local_note_use(u,v->b,j);
     if (n==3) air_local_note_use(u,v->c,j);
@@ -70,7 +70,7 @@ static int air_local_imm_users_are(const AirFunction *f, unsigned imm,
     const AirBlock *b=&f->block[k];
     for (unsigned j=b->start;j<b->end;j++) {
       const AirValue *v=&f->v[j];
-      int n=air_arity(v->op);
+      int n=air_mode_arity(v->op, v->aux);
       /* A repeated operand counts as both a divisor and a dividend.
        * Rewriting the divisor's payload must never change a dividend. */
       if (n>=1 && v->a==imm) return 0;

@@ -1257,7 +1257,7 @@ static inline uint32_t air_scev_eval_air(AirScev *sc, uint32_t loop_id,
     if (v->op == AIR_COPY || v->op == AIR_ADD || v->op == AIR_SUB ||
         v->op == AIR_MUL || v->op == AIR_SHL || v->op == AIR_SEXT ||
         v->op == AIR_ZEXT || v->op == AIR_NEG) {
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       uint32_t a_sc = ar >= 1 ? air_scev_eval_air(sc, loop_id, v->a, depth + 1u) : 0;
       uint32_t b_sc = ar >= 2 ? air_scev_eval_air(sc, loop_id, v->b, depth + 1u) : 0;
       res = air_scev_eval_op(sc, loop_id, v, a_sc, b_sc, depth + 1u);
@@ -1266,7 +1266,7 @@ static inline uint32_t air_scev_eval_air(AirScev *sc, uint32_t loop_id,
       res = air_scev_invariant(sc, val_id, (uint8_t)air_int_width(v->type),
                                AIR_SCEV_WRAP_NONE);
   } else {
-    int ar = air_arity(v->op);
+    int ar = air_mode_arity(v->op, v->aux);
     if (ar >= 1 && ar <= 2 &&
         (v->op == AIR_COPY || v->op == AIR_ADD || v->op == AIR_SUB ||
          v->op == AIR_MUL || v->op == AIR_SHL || v->op == AIR_SEXT ||
@@ -1390,7 +1390,7 @@ static inline uint32_t air_scev_eval_ssa(AirScev *sc, uint32_t loop_id,
     } else if (v->op == AIR_COPY || v->op == AIR_ADD || v->op == AIR_SUB ||
                v->op == AIR_MUL || v->op == AIR_SHL || v->op == AIR_SEXT ||
                v->op == AIR_ZEXT || v->op == AIR_NEG) {
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       uint32_t a_sc = ar >= 1 ? air_scev_eval_ssa(sc, loop_id, v->a + 1u, depth + 1u) : 0;
       uint32_t b_sc = ar >= 2 ? air_scev_eval_ssa(sc, loop_id, v->b + 1u, depth + 1u) : 0;
       res = air_scev_eval_op(sc, loop_id, v, a_sc, b_sc, depth + 1u);

@@ -161,7 +161,7 @@ static AirBytecodeStatus encode(const AirFunction *f, size_t guest_bytes, AirByt
     if (has_target(b->exit)) put_le(br + 9, 4, b->target);
     for (unsigned i = b->start; i < b->end; ++i, record += VALUE_SIZE) {
       const AirValue *v = &f->v[i];
-      int arity = air_arity(v->op);
+      int arity = air_mode_arity(v->op, v->aux);
       put_le(record, 2, encode_op(v->op));
       record[2] = (uint8_t)encode_type(v->type);
       if (arity > 0) put_le(record + 3, 4, v->a - b->start);
@@ -314,15 +314,6 @@ AirBytecodeProgram *air_bytecode_decode(const void *input, size_t size,
       seen_features |= required;
       int type = decode_type(record[2]);
       if (type < 0) REJECT(INVALID, off + 2, "unknown result type");
-      unsigned arity = (unsigned)air_arity((AirOp)op);
-      unsigned args[3] = {0};
-      for (unsigned j = 0; j < 3; ++j) {
-        size_t field = 3 + j * 4;
-        uint32_t arg = (uint32_t)get_le(record + field, 4);
-        if (j < arity ? arg >= i : arg != 0)
-          REJECT(INVALID, off + field, "invalid or unused block-local operand");
-        if (j < arity) args[j] = start + arg;
-      }
       uint32_t wire_aux = (uint32_t)get_le(record + 15, 4);
       int aux = 0;
       if (op == AIR_ICMP) {
@@ -338,6 +329,15 @@ AirBytecodeProgram *air_bytecode_decode(const void *input, size_t size,
         aux = (int)wire_aux;
       } else if (wire_aux) {
         REJECT(INVALID, off + 15, "nonzero unused auxiliary field");
+      }
+      unsigned arity = (unsigned)air_mode_arity((AirOp)op, aux);
+      unsigned args[3] = {0};
+      for (unsigned j = 0; j < 3; ++j) {
+        size_t field = 3 + j * 4;
+        uint32_t arg = (uint32_t)get_le(record + field, 4);
+        if (j < arity ? arg >= i : arg != 0)
+          REJECT(INVALID, off + field, "invalid or unused block-local operand");
+        if (j < arity) args[j] = start + arg;
       }
       uint64_t imm = get_le(record + 19, 8);
       if ((!has_imm((AirOp)op) && imm) || (op == AIR_ARG && imm >= argc) ||

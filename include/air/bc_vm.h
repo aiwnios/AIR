@@ -88,7 +88,7 @@ typedef struct {
   int import_idx;
   unsigned argc;               /* Declared arity when fn is NULL */
   unsigned max_local;          /* Max values in one block; sizes the scratch area */
-  int8_t *arity;               /* Per-value air_arity(), cached for dispatch */
+  int8_t *arity;               /* Per-value air_mode_arity(), cached for dispatch */
   uint8_t uses_va_start;       /* Contains AIR_SYSV_VA_START; reserve va area */
   unsigned frame_total;        /* Host stack bytes reserved per activation */
   unsigned pin_bytes;          /* Pin home bytes inside frame_total */

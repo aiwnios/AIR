@@ -87,7 +87,7 @@ static AirDemandBitsStats air_demand_bits(AirFunction *f,AirAllocation *alloc,in
         if(c->has_vargc_val)AIR_DB_MARK(c->vargc_val,AIR_DB_FULL);
         continue;
       }
-      int arity=air_arity(v->op);if(arity<=0)continue;
+      int arity=air_mode_arity(v->op, v->aux);if(arity<=0)continue;
       AirDbReads reads=air_db_reads(f,v,arity,dem[i-b->start]);
       if(arity>=1)AIR_DB_MARK(v->a,reads.a);
       if(arity>=2)AIR_DB_MARK(v->b,reads.b);
@@ -122,7 +122,7 @@ static AirDemandBitsStats air_demand_bits(AirFunction *f,AirAllocation *alloc,in
       if(v->op==AIR_CALL){AirCall *c=f->calls+v->aux;if(!c->is_short)AIR_DB_REMAP(v->a);
         for(unsigned j=0;j<c->nargs;j++)AIR_DB_REMAP(f->call_args[c->arg_start+j].val);
         if(c->has_vargc_val)AIR_DB_REMAP(c->vargc_val);continue;}
-      int arity=air_arity(v->op);
+      int arity=air_mode_arity(v->op, v->aux);
       if(arity>=1)AIR_DB_REMAP(v->a);
       if(arity>=2)AIR_DB_REMAP(v->b);
       if(arity==3)AIR_DB_REMAP(v->c);

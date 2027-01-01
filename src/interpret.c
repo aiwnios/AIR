@@ -44,7 +44,7 @@ static int has_result(const AirValue *v) {
 }
 
 static int scalar_operands(const AirFunction *f, const AirValue *v) {
-  int n = air_arity(v->op);
+  int n = air_mode_arity(v->op, v->aux);
   const AirValue *a = n > 0 ? &f->v[v->a] : NULL;
   const AirValue *b = n > 1 ? &f->v[v->b] : NULL;
   const AirValue *c = n > 2 ? &f->v[v->c] : NULL;
@@ -195,7 +195,7 @@ static AirInterpretStatus air_interpret_memory_impl(const AirFunction *f,
       if (!fuel) { status = AIR_INTERPRET_FUEL_EXHAUSTED; goto done; }
       --fuel;
       const AirValue *v = &f->v[i];
-      int n = air_arity(v->op);
+      int n = air_mode_arity(v->op, v->aux);
       uint64_t a = n > 0 ? scratch[v->a - b->start] : 0;
       uint64_t rhs = n > 1 ? scratch[v->b - b->start] : 0;
       uint64_t third = n > 2 ? scratch[v->c - b->start] : 0;

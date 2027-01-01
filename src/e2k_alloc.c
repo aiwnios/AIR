@@ -42,7 +42,7 @@ static unsigned collect_uses(const AirFunction *f, const AirAllocation *a,
           ++uses[f->call_args[c->arg_start + j].val];
         if (c->has_vargc_val) ++uses[c->vargc_val];
       } else {
-        int arity = air_arity(v->op);
+        int arity = air_mode_arity(v->op, v->aux);
         if (arity >= 1) ++uses[v->a];
         if (arity >= 2) ++uses[v->b];
         if (arity >= 3) ++uses[v->c];

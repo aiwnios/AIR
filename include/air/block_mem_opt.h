@@ -186,7 +186,7 @@ static inline int air_mem_inst_is_barrier(const AirSsa *ssa, const AirSsaVal *v)
     return !c->desc.mem_read_only;
   }
   default:
-    return air_has_side_effect(v->op) || air_simd_op_is_vec_store(v->op) ||
+    return air_mode_has_side_effect(v->op, v->aux) || air_simd_op_is_vec_store(v->op) ||
            v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
            v->op == AIR_X64_PAUSE;
   }
@@ -461,7 +461,7 @@ static inline unsigned air_mem_dse_block_overwrites(AirSsa *ssa,
           }
           nkilled = keep;
         }
-      } else if (air_mem_inst_is_barrier(ssa, v) || air_op_may_read_memory(v->op) ||
+      } else if (air_mem_inst_is_barrier(ssa, v) || air_mode_may_read_memory(v->op, v->aux) ||
                  v->op == AIR_SDIV || v->op == AIR_UDIV ||
                  v->op == AIR_SMOD || v->op == AIR_UMOD) {
         /* Calls/traps/barriers may observe prior stores before overwriting. */
@@ -503,7 +503,7 @@ static inline unsigned air_mem_dse_private_frame(AirSsa *ssa,
         }
         continue;
       }
-      if (air_op_may_read_memory(v->op))
+      if (air_mode_may_read_memory(v->op, v->aux))
         return 0; /* Unmodeled wide/dynamic/opaque read can observe the frame. */
     }
   }

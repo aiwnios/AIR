@@ -477,7 +477,7 @@ static void test_slot_result_and_ret_rax(void) {
       vo[11].a = 9; vo[11].b = 10;
       memcpy(vo + 12, v + 9, 11 * sizeof *vo);
       for (unsigned j = 12; j < 23; j++) {
-        int ar = air_arity(vo[j].op);
+        int ar = air_mode_arity(vo[j].op, vo[j].aux);
         if (ar >= 1) vo[j].a += 3;
         if (ar >= 2) vo[j].b += 3;
       }

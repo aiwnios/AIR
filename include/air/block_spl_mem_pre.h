@@ -956,14 +956,14 @@ static inline void air_spl_mem_advance_old_uses(AirSsa *ssa, AirValueId load, Ai
   if (ssa->src->x64_debug || !next || !air_spl_mem_advance_pure(&ssa->vals[next])) return;
   const AirSsaVal *producer=&ssa->vals[next];
   if (air_ssa_root_const(ssa,producer->a)!=load &&
-      (air_arity(producer->op)<2 || air_ssa_root_const(ssa,producer->b)!=load)) return;
+      (air_mode_arity(producer->op, producer->aux)<2 || air_ssa_root_const(ssa,producer->b)!=load)) return;
   AirBlockId b=producer->block;
   AirValueId moves[8];unsigned nm=0,budget=128u;
   for (AirValueId id=producer->next;id;id=ssa->vals[id].next) {
     if (!budget--) return;
     const AirSsaVal *v=&ssa->vals[id];if(v->dead)continue;
     if(v->op==AIR_CALL) return; /* opaque argument uses */
-    int ar=air_arity(v->op),uses=0;
+    int ar=air_mode_arity(v->op, v->aux),uses=0;
     AirValueId ops[3]={v->a,v->b,v->c};
     for (int k=0;k<ar;k++) uses|=air_ssa_root_const(ssa,ops[k])==load;
     if (!uses) continue;
@@ -1031,7 +1031,7 @@ static inline int air_spl_mem_guard_plan(const AirSsa *ssa,AirBlockId h,
     if (v->dead) continue;
     if (p->n==AIR_SPL_GUARD_CAP || !air_spl_mem_prefix_pure(ssa,v)) return 0;
     AirValueId ops[3]={v->a,v->b,v->c};
-    int ar=air_arity(v->op);
+    int ar=air_mode_arity(v->op, v->aux);
     for (int k=0;k<ar;k++) {
       AirValueId in=air_spl_mem_guard_operand(ssa,p,h,pre,ops[k]);
       if (!in) return 0;
@@ -1071,7 +1071,7 @@ static inline int air_spl_mem_guard_blocks(AirSsa *ssa,AirBlockId h,
 static inline AirValueId air_spl_mem_guard_emit(AirSsa *ssa,AirSplMemGuard *p,
     AirSsaVal load,AirSplMemRemat *remat) {
   for (unsigned k=0;k<p->n;k++) {
-    AirSsaVal v=ssa->vals[p->id[k]];int ar=air_arity(v.op);
+    AirSsaVal v=ssa->vals[p->id[k]];int ar=air_mode_arity(v.op, v.aux);
     if (ar>=1) v.a=air_spl_mem_guard_value(p,p->operand[k][0]);
     if (ar>=2) v.b=air_spl_mem_guard_value(p,p->operand[k][1]);
     if (ar>=3) v.c=air_spl_mem_guard_value(p,p->operand[k][2]);

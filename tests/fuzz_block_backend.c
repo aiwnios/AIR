@@ -90,7 +90,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       unsigned avail = id - b->start;
       AirOp op = (AirOp)(rd_u8(&p, end) % (AIR_RAW_ASM + 1));
       /* Ensure operand availability for chosen op */
-      if (avail == 0 && (air_arity(op) > 0 || op == AIR_CALL))
+      if (avail == 0 && (air_mode_arity(op, 0) > 0 || op == AIR_CALL))
         op = AIR_IMM;
       if (op == AIR_ARG && f.argc == 0)
         op = AIR_IMM;
@@ -232,7 +232,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         v->type = AIR_I64;
         break;
       }
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       if (ar >= 1) v->a = b->start + (rd_u8(&p, end) % avail);
       if (ar >= 2) v->b = b->start + (rd_u8(&p, end) % avail);
       if (ar == 3) v->c = b->start + (rd_u8(&p, end) % avail);

@@ -54,7 +54,7 @@ static int air_tco_frame_escapes(const AirFunction *f) {
         derived[rel] = 1;
         continue;
       }
-      int arity = air_arity(v->op);
+      int arity = air_mode_arity(v->op, v->aux);
       /* A variable read can name a value defined in another block (short
        * circuit merges, conditional expressions).  The per-block `derived`
        * map cannot prove anything about those, so fail closed: keeping the
@@ -169,7 +169,7 @@ static int air_tco_find_tail_call(const AirFunction *f, unsigned k,
     if (f->v[r].op == AIR_CALL) {
       for (unsigned i = r + 1; i < b->end; i++) {
         AirOp op = f->v[i].op;
-        if (op == AIR_CALL || op == AIR_RAW_ASM || air_has_side_effect(op))
+        if (op == AIR_CALL || op == AIR_RAW_ASM || air_mode_has_side_effect(op, f->v[i].aux))
           return 0;
       }
       *out_call_id = r;
@@ -183,7 +183,7 @@ static int air_tco_find_tail_call(const AirFunction *f, unsigned k,
           *out_call_id = idx;
           return 1;
         }
-        if (op == AIR_RAW_ASM || air_has_side_effect(op))
+        if (op == AIR_RAW_ASM || air_mode_has_side_effect(op, f->v[idx].aux))
           return 0;
       }
     }
@@ -200,7 +200,7 @@ static int air_tco_find_tail_call(const AirFunction *f, unsigned k,
         *out_call_id = idx;
         return 1;
       }
-      if (op == AIR_RAW_ASM || air_has_side_effect(op))
+      if (op == AIR_RAW_ASM || air_mode_has_side_effect(op, f->v[idx].aux))
         return 0;
     }
   }
@@ -401,7 +401,7 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
 
     for (unsigned i = old_start; i < copy_end; i++) {
       AirValue v = f->v[i];
-      int arity = air_arity(v.op);
+      int arity = air_mode_arity(v.op, v.aux);
       if (arity >= 1) v.a = v.a - old_start + new_start;
       if (arity >= 2) v.b = v.b - old_start + new_start;
       if (arity == 3) v.c = v.c - old_start + new_start;

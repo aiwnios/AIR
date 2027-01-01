@@ -26,7 +26,7 @@ static int x64_alu_feeds_zext32(const AirFunction *f, const AirAllocation *a,
   for (unsigned j = op_id + 1; j < ext; ++j) {
     if (!a->last[j]) continue;
     const AirValue *u = &f->v[j];
-    int n = air_arity(u->op);
+    int n = air_mode_arity(u->op, u->aux);
     if (n < 0 || u->op == AIR_CALL || u->op == AIR_RAW_ASM ||
         (n >= 1 && u->a == op_id) || (n >= 2 && u->b == op_id) || (n == 3 && u->c == op_id))
     return 0;
@@ -74,7 +74,7 @@ static void x64_plan_masked_branches(const AirFunction *f, AirAllocation *a,
       f->frame_size <= 0x100000 && f->extra_frame <= 0x100000;
       for (unsigned j=p.a+1; memory && j<p.and_id; j++)
       if ((a->last[j] && f->v[j].op != AIR_IMM && f->v[j].op != AIR_NOP) ||
-            air_has_side_effect(f->v[j].op))
+            air_mode_has_side_effect(f->v[j].op, f->v[j].aux))
       memory = 0;
     }
     air_select_masked_branch(a, b, p);
@@ -700,7 +700,7 @@ static int x64g_label_shape(const AirFunction *f, const X64Layout *L,
  * Count the base and index where the machine consumes them. */
 static inline unsigned x64_machine_inputs(const AirValue *v, const X64Layout *L,
                                           unsigned i, unsigned ids[5]) {
-  int n = air_arity(v->op);
+  int n = air_mode_arity(v->op, v->aux);
   unsigned count = 0;
   const X64AddrPlan *p = L && L->n_addr_plans ? x64_addr_plan_at(L, i, 0) : NULL;
   if (p) {

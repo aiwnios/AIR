@@ -712,7 +712,7 @@ static void negative_cases(void) {
       unsigned addr=x.v[k].a;
       x.v[k].op=AIR_STORE; x.v[k].b=addr;
       for (unsigned j=k+1;j<x.f.nv;j++) {
-        int n=air_arity(x.v[j].op);
+        int n=air_mode_arity(x.v[j].op, x.v[j].aux);
         if (n>=1 && x.v[j].a==k) x.v[j].a=addr;
         if (n>=2 && x.v[j].b==k) x.v[j].b=addr;
         if (n==3 && x.v[j].c==k) x.v[j].c=addr;

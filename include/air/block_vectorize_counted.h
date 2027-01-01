@@ -581,7 +581,7 @@ static int air_vp_frame_slot_invariant(const AirFunction *f, const AirVpPlan *p,
             return 0;
         continue;
       }
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       int64_t fo;
       if ((ar >= 1 && air_aa_frame_offset(f, v->a, &fo) &&
            air_aa_ranges_overlap(r, (AirFrameRange){fo, 1, 1})) ||
@@ -895,7 +895,7 @@ static int air_vp_base_frame_off(const AirFunction *f, unsigned base_id,
           escaped = 1;
       continue;
     }
-    int ar = air_arity(v->op);
+    int ar = air_mode_arity(v->op, v->aux);
     int da = ar >= 1 && v->a < f->nv && der[v->a];
     int db = ar >= 2 && v->b < f->nv && der[v->b];
     int dc = ar == 3 && v->c < f->nv && der[v->c];
@@ -1147,7 +1147,7 @@ static int air_vp_block_ops_ok(const AirFunction *f, unsigned k,
     for(unsigned i=b->start;i<b->end;i++) {
       const AirValue *v=&f->v[i];
       if(v->op==AIR_STORE){++stores;fma_store+=v->b==fma;}
-      if(i>fma){int ar=air_arity(v->op);
+      if(i>fma){int ar=air_mode_arity(v->op, v->aux);
         uses+=(ar>=1&&v->a==fma)+(ar>=2&&v->b==fma)+(ar==3&&v->c==fma);}
     }
     if(stores!=1||fma_store!=1||uses!=1||
@@ -1906,7 +1906,7 @@ static int air_vp_frame_private_to_block(const AirFunction *f, unsigned blk,
             return 0;
         continue;
       }
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       int64_t fo;
       if ((ar >= 1 && air_aa_frame_offset(f, v->a, &fo) && fo == off) ||
           (ar >= 2 && air_aa_frame_offset(f, v->b, &fo) && fo == off) ||
@@ -2546,7 +2546,7 @@ static int air_vp_isomorphic_lane(const AirVpLowerCtx *ctx, unsigned a_id,
     return sa == stride_k && sb == stride_k && la == 0 && lb == lane_l &&
            air_vp_same_root(f, ba, bb);
   }
-  int ar = air_arity(va->op);
+  int ar = air_mode_arity(va->op, va->aux);
   if (ar == 1)
     return air_vp_isomorphic_lane(ctx, va->a, vb->a, stride_k, lane_l, depth + 1);
   if (ar == 2) {
@@ -4371,7 +4371,7 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
     unsigned val_uses = 0;
     for (unsigned u = i + 1; u < b->end; ++u) {
       const AirValue *uv = &f->v[u];
-      int ar = air_arity(uv->op);
+      int ar = air_mode_arity(uv->op, uv->aux);
       if ((ar >= 1 && uv->a == val_id) || (ar >= 2 && uv->b == val_id) ||
           (ar == 3 && uv->c == val_id))
         val_uses++;
@@ -6527,7 +6527,7 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
       unsigned st = w->nv;
       for (unsigned i = hb->start; i < hb->end; ++i) {
         AirValue v = f->v[i];
-        int arity = air_arity(v.op);
+        int arity = air_mode_arity(v.op, v.aux);
         if (arity >= 1) v.a = st + (v.a - hb->start);
         if (arity >= 2) v.b = st + (v.b - hb->start);
         if (arity >= 3) v.c = st + (v.c - hb->start);
@@ -6554,7 +6554,7 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
       unsigned start = w->nv;
       for (unsigned i = b->start; i < b->end; ++i) {
         AirValue v = f->v[i];
-        int arity = air_arity(v.op);
+        int arity = air_mode_arity(v.op, v.aux);
         if (arity >= 1) v.a = start + (v.a - b->start);
         if (arity >= 2) v.b = start + (v.b - b->start);
         if (arity >= 3) v.c = start + (v.c - b->start);

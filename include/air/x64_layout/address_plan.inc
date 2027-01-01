@@ -433,8 +433,8 @@ static int x64_addr_finalize(const AirFunction *f, const AirAllocation *a,
   return 1;
 }
 
-static inline int x64_addr_hard_barrier(AirOp op) {
-  return air_arity(op) < 0 || op == AIR_RAW_ASM ||
+static inline int x64_addr_hard_barrier(AirOp op, int aux) {
+  return air_mode_arity(op, aux) < 0 || op == AIR_RAW_ASM ||
   op == AIR_BOUNDS_CHECK || op == AIR_X64_PAUSE;
 }
 
@@ -466,7 +466,7 @@ static inline void x64_addr_uc_drop(uint16_t *count) {
 static void x64_addr_uc_kill(const AirFunction *f, const AirBlock *b,
                              uint16_t *uc, unsigned k) {
   const AirValue *v = &f->v[k];
-  int ar = air_arity(v->op);
+  int ar = air_mode_arity(v->op, v->aux);
   if (ar >= 1 && v->a >= b->start && v->a < b->end && uc[v->a - b->start])
   x64_addr_uc_drop(&uc[v->a - b->start]);
   if (ar >= 2 && v->b >= b->start && v->b < b->end && uc[v->b - b->start])
@@ -737,7 +737,7 @@ static void x64_plan_address_modes(const AirFunction *f, AirAllocation *a, X64La
         unsigned id = b->start + j;
         const AirValue *v = &f->v[id];
         if (need_ps) {
-          bar_ps[j + 1] = bar_ps[j] +(uint16_t)x64_addr_hard_barrier(v->op);
+          bar_ps[j + 1] = bar_ps[j] +(uint16_t)x64_addr_hard_barrier(v->op, v->aux);
           call_ps[j + 1] = call_ps[j] +(uint16_t)(v->op == AIR_CALL);
         }
         /* Cached liveness counted the comparison before fusion; the fallback
@@ -754,7 +754,7 @@ static void x64_plan_address_modes(const AirFunction *f, AirAllocation *a, X64La
           if (c->has_vargc_val && c->vargc_val >= b->start && c->vargc_val < b->end)
           x64_addr_uc_add(&uc[c->vargc_val - b->start]);
         } else {
-          int ar = air_arity(v->op);
+          int ar = air_mode_arity(v->op, v->aux);
           if (ar >= 1 && v->a >= b->start && v->a < b->end) x64_addr_uc_add(&uc[v->a - b->start]);
           if (ar >= 2 && v->b >= b->start && v->b < b->end) x64_addr_uc_add(&uc[v->b - b->start]);
           if (ar == 3 && v->c >= b->start && v->c < b->end) x64_addr_uc_add(&uc[v->c - b->start]);
@@ -798,7 +798,7 @@ static void x64_plan_address_modes(const AirFunction *f, AirAllocation *a, X64La
             }
             continue;
           }
-          int ar = air_arity(u->op);
+          int ar = air_mode_arity(u->op, u->aux);
           if (ar < 0) {
             scan_ok = 0;
             break;

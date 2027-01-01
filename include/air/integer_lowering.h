@@ -485,7 +485,7 @@ static void air_plan_remainder_uses(const AirFunction *f, unsigned *uses) {
         air_note_rem_value(f, uses, f->call_args[call->arg_start + j].val);
       continue;
     }
-    int arity = air_arity(v->op);
+    int arity = air_mode_arity(v->op, v->aux);
     if (arity >= 1) air_note_rem_value(f, uses, v->a);
     if (arity >= 2) air_note_rem_value(f, uses, v->b);
     if (arity == 3) air_note_rem_value(f, uses, v->c);
@@ -531,7 +531,7 @@ static unsigned air_narrow_store_values(AirFunction *f) {
   if (!demand) return 0;
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
-    int arity=air_arity(v->op);
+    int arity=air_mode_arity(v->op, v->aux);
     if (arity>=1) demand[v->a]=UINT8_MAX;
     if (arity>=2) {
       if (!demand[v->b] && air_narrow_store_candidate(f,v))
@@ -581,7 +581,7 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
       extra += 14;
     } else if (v->op == AIR_ICMP || v->op == AIR_SAR ||
                v->op == AIR_I2F || v->op == AIR_COPY || v->op == AIR_VSET) {
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       if (ar >= 1 && narrow_int_for(target, f->v[v->a].type)) extra += 1;
       if (ar >= 2 && narrow_int_for(target, f->v[v->b].type)) extra += 1;
     }
@@ -633,7 +633,7 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
         continue;
       }
       AirType type=v.type;
-      int arity=air_arity(v.op);
+      int arity=air_mode_arity(v.op, v.aux);
       AirType a=arity>=1 ? f->v[v.a].type : AIR_U64;
       AirType btype=arity>=2 ? f->v[v.b].type : AIR_U64;
       /* Cancel before widening injects masks between a narrow compare and

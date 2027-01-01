@@ -264,7 +264,7 @@ static void s390x_fuse_cmp_jnz(const AirFunction *f, AirAllocation *a) {
       if (!a->last[j]) continue;
       const AirValue *u = &f->v[j];
       if (s390x_clobbers(u->op)) { ok = 0; break; }
-      int n = air_arity(u->op);
+      int n = air_mode_arity(u->op, u->aux);
       if ((n >= 1 && u->a == cid) || (n >= 2 && u->b == cid) ||
           (n == 3 && u->c == cid)) {
         ok = 0;
@@ -285,7 +285,7 @@ static int s390x_value_single_use_by(const AirFunction *f, const AirAllocation *
   for (unsigned j = id + 1; j < user; j++) {
     if (!a->last[j]) continue;
     const AirValue *u = &f->v[j];
-    int n = air_arity(u->op);
+    int n = air_mode_arity(u->op, u->aux);
     if ((n >= 1 && u->a == id) || (n >= 2 && u->b == id) || (n == 3 && u->c == id))
       return 0;
     if (u->op == AIR_CALL) {
@@ -658,7 +658,7 @@ static int s390x_allocate(S390xLayout *l) {
       for (unsigned i = b->start; i < b->end; i++) {
         if (!a->last[i]) continue;
         const AirValue *v = &f->v[i];
-        int n = air_arity(v->op);
+        int n = air_mode_arity(v->op, v->aux);
         if (n >= 1 && v->a < f->nv) use_cnt[v->a]++;
         if (n >= 2 && v->b < f->nv) use_cnt[v->b]++;
         if (n == 3 && v->c < f->nv) use_cnt[v->c]++;
@@ -1868,7 +1868,7 @@ static int s390x_float_value(S390xLayout *l, unsigned id) {
   case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
   case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: {
     unsigned fa = s390x_float_operand(l, v->a, l->ftmp0);
-    unsigned fb = air_arity(v->op) == 2 ? s390x_float_operand(l, v->b, l->ftmp1) : 0;
+    unsigned fb = air_mode_arity(v->op, v->aux) == 2 ? s390x_float_operand(l, v->b, l->ftmp1) : 0;
     unsigned ftmp = fa == l->ftmp0 ? l->ftmp1 : l->ftmp0;
     s390x_fp_arith(s, v->op, dst, fa, fb, single, ftmp);
     break;
@@ -2295,7 +2295,7 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
   const AirValue *v = &l->f->v[id];
   AirS390xCode *s = l->s;
   unsigned x = l->t0, y = l->t1;
-  int n = air_arity(v->op);
+  int n = air_mode_arity(v->op, v->aux);
   if (v->op == AIR_NOP || v->op == AIR_IMM ||
       s390x_float_value(l, id) || s390x_direct_value(l, id))
     return 1;

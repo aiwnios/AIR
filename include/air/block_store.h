@@ -690,7 +690,7 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
   /* Pass 2: remap all instruction operands and LADDR targets once. */
   for (uint32_t i = 0; i < new_nv; i++) {
     AirValue *v = &new_v[i];
-    int ar = air_arity(v->op);
+    int ar = air_mode_arity(v->op, v->aux);
     if (ar >= 1) {
       if (v->a >= bs->nv || vmap[v->a] == AIR_BSTORE_NONE) {
         free(vmap); free(new_v); free(new_blk);

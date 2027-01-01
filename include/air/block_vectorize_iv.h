@@ -28,7 +28,7 @@ static int air_vp_iv_ops(const AirFunction *f, const AirBlock *b, int header) {
     const AirValue *v=f->v+i;
     if (v->symbol_kind || (!air_int_width(v->type) && v->type!=AIR_BOOL))
       return 0;
-    int arity=air_arity(v->op);
+    int arity=air_mode_arity(v->op, v->aux);
     if ((arity>=1 && (v->a<b->start || v->a>=i)) ||
         (arity>=2 && (v->b<b->start || v->b>=i))) return 0;
     switch (v->op) {

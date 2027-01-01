@@ -284,7 +284,7 @@ static inline int air_df_apply_field(AirFunction *f,const AirDfField *p){
     AirBlock *b=&f->block[k];unsigned start=b->start,end=b->end;b->start=n;
     for(unsigned i=start;i<end;i++){
       AirValue v=f->v[i];map[i]=n;
-      int ar=air_arity(v.op);
+      int ar=air_mode_arity(v.op, v.aux);
       if(ar>=1)v.a=map[v.a];
       if(ar>=2)v.b=map[v.b];
       if(ar==3)v.c=map[v.c];

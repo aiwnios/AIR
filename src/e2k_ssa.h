@@ -39,7 +39,7 @@ static int e2k_ssa_width(unsigned width) {
  * addressed incoming homes. Any other possible use of its address is
  * treated as escape, even in a currently unreachable block. */
 static int e2k_ssa_operands(const AirFunction *f, const AirValue *v) {
-  int arity = air_arity(v->op);
+  int arity = air_mode_arity(v->op, v->aux);
   if (arity < 0) return 0;
   if (arity >= 1) {
     AirOp base = f->v[v->a].op;

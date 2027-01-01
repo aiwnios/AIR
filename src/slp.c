@@ -95,7 +95,7 @@ static int private_uses(const AirFunction *f, uint8_t *uses) {
   uint8_t ptr[MAX_VALUES] = {0};
   for (unsigned i = 0; i < f->nv; i++) {
     const AirValue *v = &f->v[i];
-    int n = air_arity(v->op);
+    int n = air_mode_arity(v->op, v->aux);
     if (n < 0 || v->op == AIR_CALL || v->op == AIR_RAW_ASM ||
         v->op == AIR_STACK_ALLOC || v->op == AIR_STACK_RESTORE ||
         v->op == AIR_STACK_SAVE || v->op == AIR_BOUNDS_CHECK ||

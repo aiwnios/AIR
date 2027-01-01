@@ -154,7 +154,7 @@ static void insert_values(AirFunction *f,unsigned block,unsigned cut,const AirVa
   memcpy(v+cut,added,n*sizeof *v);
   f->nv=f->vcap=f->nv+n;
   for(unsigned i=cut+n;i<f->nv;i++) {
-    unsigned arity=air_arity(v[i].op);
+    unsigned arity=air_mode_arity(v[i].op, v[i].aux);
     if(arity>=1 && v[i].a>=cut) v[i].a+=n;
     if(arity>=2 && v[i].b>=cut) v[i].b+=n;
     if(arity>=3 && v[i].c>=cut) v[i].c+=n;

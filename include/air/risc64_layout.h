@@ -425,7 +425,7 @@ static int arm_index_single_use(const AirFunction *f, const AirAllocation *a,
   for (unsigned j = producer + 1; j < user; j++) {
     const AirValue *v = &f->v[j];
     if (risc_clobbers(v->op)) return 0;
-    int n = air_arity(v->op);
+    int n = air_mode_arity(v->op, v->aux);
     if ((n >= 1 && v->a == producer) || (n >= 2 && v->b == producer) ||
         (n == 3 && v->c == producer)) return 0;
   }
@@ -568,7 +568,7 @@ static void risc_plan_arm_values(const AirFunction *f, AirAllocation *a) {
                   u->op == AIR_ATOMIC_CAS) {
                 ok = 0; break;
               }
-              int n = air_arity(u->op);
+              int n = air_mode_arity(u->op, u->aux);
               if ((n >= 1 && u->a == lid) || (n >= 2 && u->b == lid) ||
                   (n == 3 && u->c == lid)) {
                 ok = 0; break;
@@ -599,7 +599,7 @@ static void risc_plan_arm_values(const AirFunction *f, AirAllocation *a) {
           if (!a->last[j]) continue;
           const AirValue *u = &f->v[j];
           if (risc_clobbers(u->op)) { ok = 0; break; }
-          int n = air_arity(u->op);
+          int n = air_mode_arity(u->op, u->aux);
           if ((n >= 1 && u->a == mid) || (n >= 2 && u->b == mid) ||
               (n == 3 && u->c == mid)) {
             ok = 0;
@@ -643,7 +643,7 @@ static void risc_plan_rv_zba(const AirFunction *f, AirAllocation *a) {
             if (!a->last[j]) continue;
             const AirValue *u = &f->v[j];
             if (risc_clobbers(u->op)) { ok = 0; break; }
-            int n = air_arity(u->op);
+            int n = air_mode_arity(u->op, u->aux);
             if ((n >= 1 && u->a == sid) || (n >= 2 && u->b == sid) ||
                 (n == 3 && u->c == sid)) { ok = 0; break; }
           }
@@ -774,14 +774,14 @@ static void risc_plan_ext32_ops(const AirFunction *f, AirAllocation *a, int rv) 
         continue;
       const AirValue *src = &f->v[sid];
       if (!risc_ext32_op_fusable(f, src, rv)) continue;
-      int arity = air_arity(src->op);
+      int arity = air_mode_arity(src->op, src->aux);
       if (a->spill[src->a] < -1 || (arity == 2 && a->spill[src->b] < -1)) continue;
       int ok = 1;
       for (unsigned j = sid + 1; j < i; j++) {
         if (!a->last[j]) continue;
         const AirValue *u = &f->v[j];
         if (risc_clobbers(u->op)) { ok = 0; break; }
-        int n = air_arity(u->op);
+        int n = air_mode_arity(u->op, u->aux);
         if ((n >= 1 && u->a == sid) || (n >= 2 && u->b == sid) ||
             (n == 3 && u->c == sid)) { ok = 0; break; }
       }
@@ -811,7 +811,7 @@ static void risc_fuse_cmp_jnz(const AirFunction *f, AirAllocation *a) {
       if (!a->last[j]) continue;
       const AirValue *u = &f->v[j];
       if (risc_clobbers(u->op)) { ok = 0; break; }
-      int n = air_arity(u->op);
+      int n = air_mode_arity(u->op, u->aux);
       if ((n >= 1 && u->a == cid) || (n >= 2 && u->b == cid) ||
           (n == 3 && u->c == cid)) {
         ok = 0;
@@ -2737,7 +2737,7 @@ static int risc_float_value(RiscLayout *l, unsigned id) {
   case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
   case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: {
     unsigned a = risc_float_operand(l, v->a, 28);
-    unsigned b = air_arity(v->op) == 2 ? risc_float_operand(l, v->b, 29) : 0;
+    unsigned b = air_mode_arity(v->op, v->aux) == 2 ? risc_float_operand(l, v->b, 29) : 0;
     risc_fp_width(s, v->op, dst, a, b, single);
     break;
   }
@@ -3704,7 +3704,7 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
   AirRiscCode *s = l->s;
   unsigned x = l->t0, y = l->t1, z = l->t2, w = l->t3;
   unsigned fp0 = 28;
-  int n = air_arity(v->op);
+  int n = air_mode_arity(v->op, v->aux);
   if (v->op == AIR_SELECT && l->a->spill[v->a] == AIR_CMP_SELECT_FUSED) {
     risc_select_cmp(l, id);
     return 1;

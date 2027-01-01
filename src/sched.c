@@ -217,7 +217,7 @@ static AirOpMemClass classify_mem(const AirFunction *f, const AirValue *v) {
    * memory motion. Its remaining register opacity is why air_can_schedule
    * still bypasses scheduling for any function with asm. */
   if (v->op == AIR_RAW_ASM && !air_value_memory_barrier(f, v)) return AIR_OP_MEM_NONE;
-  return air_op_mem_class(v->op);
+  return air_value_mem_class(v);
 }
 
 #include "arch/x86_64/sched_model.inc"
@@ -451,7 +451,7 @@ static int mem_may_alias_counted(const AirAaFacts *aa, const MemAccess *a,
 /* Precompute block-local last_use[gid - b->start] once in O(len) so windows
  * never rescan [win_hi, b->end). Stores max(consumer_gid + 1), or b->end + 1
  * if consumed by b->result, or 0 if unused.
- * Note: air_arity(AIR_CALL) == 0 because AirCall holds callee/args/vargc_val,
+ * Note: air_mode_arity(AIR_CALL, 0) == 0 because AirCall holds callee/args/vargc_val,
  * so AIR_CALL is handled in an exclusive branch; AirSwitch/AirSwitchCase and
  * AirRawAsm carry no AirValue indices. */
 static void compute_block_last_use(const AirFunction *f, const AirBlock *b,
@@ -482,7 +482,7 @@ static void compute_block_last_use(const AirFunction *f, const AirBlock *b,
           last_use[c->vargc_val - b->start] < at)
       last_use[c->vargc_val - b->start] = at;
     } else {
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       if (ar >= 1 && v->a >= b->start && v->a < b->end &&
           last_use[v->a - b->start] < at)
       last_use[v->a - b->start] = at;
@@ -2248,7 +2248,7 @@ static unsigned ae_emit_node(const AeGraph *ae, uint16_t id, unsigned win_lo,
   }
 
   unsigned idx = ctx->nout++;
-  int ar = air_arity(ae_op(n));
+  int ar = air_mode_arity(ae_op(n), ae_aux(n));
   const AePayload *p = ae_payload(ae, id);
   ctx->out_v[idx] = (AirValue){
     .op = ae_op(n), .type = ae_type(n),
@@ -2276,7 +2276,7 @@ static void ae_window_peak_pressure(const AirValue *vals, unsigned len,
   for (unsigned i = 0; i < len; i++) {
     const AirValue *v = &vals[i];
     if (v->op == AIR_CALL || v->op == AIR_NOP) continue;
-    int ar = air_arity(v->op);
+    int ar = air_mode_arity(v->op, v->aux);
     if (ar >= 1 && v->a >= win_lo && v->a < win_lo + len && lu[v->a - win_lo] < i + 1u)
     lu[v->a - win_lo] = i + 1u;
     if (ar >= 2 && v->b >= win_lo && v->b < win_lo + len && lu[v->b - win_lo] < i + 1u)
@@ -2312,7 +2312,7 @@ static int air_value_sem_equal(const AirFunction *f, const AirValue *x,
     const AirCall *c = &f->calls[x->aux];
     return c->is_short || x->a == y->a;
   }
-  int ar = air_arity(x->op);
+  int ar = air_mode_arity(x->op, x->aux);
   if (ar >= 1 && x->a != y->a) return 0;
   if (ar >= 2 && x->b != y->b) return 0;
   if (ar == 3 && x->c != y->c) return 0;
@@ -2357,7 +2357,7 @@ static void sched_remap_operands(AirFunction *f, unsigned begin, unsigned end,
       marked |= c->has_vargc_val || c->nargs;
       continue;
     }
-    int ar = air_arity(v->op);
+    int ar = air_mode_arity(v->op, v->aux);
     if (ar >= 1) v->a = sched_remap_id(v->a, lo, hi, delta, map);
     if (ar >= 2) v->b = sched_remap_id(v->b, lo, hi, delta, map);
     if (ar == 3) v->c = sched_remap_id(v->c, lo, hi, delta, map);
@@ -2465,7 +2465,7 @@ static int aegraph_optimize_region(AirFunction *f,
 
   for (unsigned i = 0; i < n; i++) {
     const AirValue *v = &f->v[win_lo + i];
-    int ar = (v->op == AIR_CALL) ? 0 : air_arity(v->op);
+    int ar = (v->op == AIR_CALL) ? 0 : air_mode_arity(v->op, v->aux);
     int pure = ae_is_pure_rewritable(v) && ar <= 3;
     if (pure && ae_narrow_width(v->type)) {
       /* Mixed-type operations remain opaque, as do narrow operands of the
@@ -2543,7 +2543,7 @@ static int aegraph_optimize_region(AirFunction *f,
     if (!is_opaque[i]) continue;
     AirValue v = f->v[win_lo + i];
     if (v.op != AIR_CALL) {
-      int ar = air_arity(v.op);
+      int ar = air_mode_arity(v.op, v.aux);
       if (ar >= 1 && v.a >= win_lo && v.a < win_hi)
       v.a = ae_emit_node(ae, local_to_node[v.a - win_lo], win_lo, orig_to_out, &ctx);
       if (ar >= 2 && v.b >= win_lo && v.b < win_hi)
@@ -2675,7 +2675,7 @@ static int op_buf_push_unique(SchedOpBuf *b, unsigned loc) {
 }
 
 /* Collect unique SSA operands of global instruction `gid` in [win_lo, win_hi).
- * Handles AIR_CALL separately because air_arity(AIR_CALL) == 0. Never silently
+ * Handles AIR_CALL separately because air_mode_arity(AIR_CALL, 0) == 0. Never silently
  * truncates past 32 operands; grows dynamically and returns 0 only on OOM. */
 static int collect_window_ops(const AirFunction *f, unsigned gid,
                               unsigned win_lo, unsigned win_hi,
@@ -2703,7 +2703,7 @@ static int collect_window_ops(const AirFunction *f, unsigned gid,
   }
 
   unsigned raw[3];
-  int arity = air_arity(v->op);
+  int arity = air_mode_arity(v->op, v->aux);
   if (arity >= 1) raw[0] = v->a;
   if (arity >= 2) raw[1] = v->b;
   if (arity == 3) raw[2] = v->c;

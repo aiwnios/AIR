@@ -27,7 +27,7 @@ static Cost profile(const AirFunction *f, AirAllocation *a, unsigned limit, unsi
     const AirValue *v = f->v + i;
     if (a->spill[i] >= 0) c.stores++;
     if (v->op == AIR_CALL) continue; /* zero-argument short calls only */
-    int arity = air_arity(v->op);
+    int arity = air_mode_arity(v->op, v->aux);
     if (arity >= 1 && a->spill[v->a] >= 0) c.reloads++;
     if (arity >= 2 && a->spill[v->b] >= 0) c.reloads++;
   }

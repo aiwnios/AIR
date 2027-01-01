@@ -24,7 +24,7 @@ static void forward_abi_home(Fn *s,unsigned raw,unsigned root,int limit){
     if(i==raw)continue;
     if(i>raw&&i<=root)continue; /* exact frame_at alignment recipe */
     if(v->op==AIR_FRAME_ADDR&&(int64_t)v->imm>=lo&&(int64_t)v->imm<limit)return;
-    const unsigned ar=(unsigned)air_arity(v->op);
+    const unsigned ar=(unsigned)air_mode_arity(v->op, v->aux);
     unsigned ids[3]={v->a,v->b,v->c};
     for(unsigned n=0;n<ar;n++){
       unsigned id=ids[n];

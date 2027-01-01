@@ -466,7 +466,7 @@ static inline int x64_rip_data_is_direct(const AirFunction *f, const AirAllocati
     return 0;
     for (unsigned j = da + 1u; j < u_idx; j++) {
       if (x64_has_seg_move_at(f, a, j)) return 0;
-      if ((a->last[j] || air_has_side_effect(f->v[j].op)) &&
+      if ((a->last[j] || air_mode_has_side_effect(f->v[j].op, f->v[j].aux)) &&
           x64_val_or_plan_refs_id(f, L, j, da))
       return 0;
     }
@@ -672,7 +672,7 @@ static inline int x64_mem_fold_verify_span(const AirFunction *f,
     if (j == ext_id) continue;
     if (stop_pos < use_pos && j == stop_pos) continue;
     const AirValue *u = &f->v[j];
-    if (a->last[j] || air_has_side_effect(u->op)) {
+    if (a->last[j] || air_mode_has_side_effect(u->op, u->aux)) {
       if (x64_val_or_plan_refs_id(f, L, j, ld)) return 0;
       if (ext_id != UINT32_MAX && j > ext_id && x64_val_or_plan_refs_id(f, L, j, ext_id)) return 0;
       if (stop_pos < use_pos && j > stop_pos && x64_val_or_plan_refs_id(f, L, j, stop_pos)) return 0;
@@ -1098,7 +1098,7 @@ static inline int x64_try_fold_mem_rmw(const AirFunction *f, const AirAllocation
   for (unsigned j = op_id + 1u; j < st_id; j++) {
     if (x64_has_seg_move_at(f, a, j)) return 0;
     const AirValue *u = &f->v[j];
-    if ((a->last[j] || air_has_side_effect(u->op)) &&
+    if ((a->last[j] || air_mode_has_side_effect(u->op, u->aux)) &&
         (x64_val_or_plan_refs_id(f, L, j, ld_id) || x64_val_or_plan_refs_id(f, L, j, op_id)))
     return 0;
     if ((ra && ra->skip[j]) || x64_is_zero_emit_node(f, a, j)) continue;

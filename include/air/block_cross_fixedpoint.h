@@ -299,7 +299,7 @@ static __attribute__((noinline)) void air_cross_fixedpoint(AirCross *x) {
     if(!air_cross_fp_candidate_mode(x,i,constants))continue;
     ++candidates;
     const AirCrossValue *d=x->value+i;
-    capacity+=d->phi?x->phi[d->phi].count:(unsigned)air_arity(f->v[i-1].op);
+    capacity+=d->phi?x->phi[d->phi].count:(unsigned)air_mode_arity(f->v[i-1].op, f->v[i-1].aux);
     if(seeds<min_seeds&&air_cross_fp_actionable(air_cross_fp_match(x,i,min_seeds==1,constants))) {
       if(!seeds)first=i;
       ++seeds;
@@ -330,7 +330,7 @@ static __attribute__((noinline)) void air_cross_fixedpoint(AirCross *x) {
       for(unsigned j=0;j<p->count;j++)air_cross_fp_link(x,head,links,&used,x->input[p->first+j].value,i);
     }else{
       const AirValue *v=f->v+i-1;
-      int ar=air_arity(v->op);
+      int ar=air_mode_arity(v->op, v->aux);
       air_cross_fp_link(x,head,links,&used,v->a+1,i);
       if(ar>=2)air_cross_fp_link(x,head,links,&used,v->b+1,i);
       if(ar>=3)air_cross_fp_link(x,head,links,&used,v->c+1,i);

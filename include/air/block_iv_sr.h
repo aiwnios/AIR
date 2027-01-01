@@ -504,7 +504,7 @@ static inline int air_ivsr_is_simple_sib(const AirFunction *f,
     int any_use = 0, all_sib = 1;
     for (unsigned j = id + 1u; j < bb->end; ++j) {
       const AirValue *u = &f->v[j];
-      int ar = air_arity(u->op);
+      int ar = air_mode_arity(u->op, u->aux);
       if ((ar >= 1 && u->a == id) || (ar >= 2 && u->b == id) || (ar >= 3 && u->c == id)) {
         any_use = 1;
         if (!air_ivsr_is_simple_sib_addr(f, bb, j)) {
@@ -528,7 +528,7 @@ static inline void air_ivsr_mark_block_live(const AirFunction *f,
   live[bb->result] = 1;
   for (unsigned i = bb->end; i-- > bb->start;) {
     const AirValue *v = &f->v[i];
-    int root = (air_has_side_effect(v->op) || v->op == AIR_LOAD ||
+    int root = (air_mode_has_side_effect(v->op, v->aux) || v->op == AIR_LOAD ||
                 v->op == AIR_V128_LOAD || v->op == AIR_SVEC_LOAD ||
                 v->op == AIR_SDIV || v->op == AIR_UDIV ||
                 v->op == AIR_SMOD || v->op == AIR_UMOD);
@@ -544,7 +544,7 @@ static inline void air_ivsr_mark_block_live(const AirFunction *f,
         if (av >= bb->start && av < i) live[av] = 1;
       }
     } else {
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       if (ar >= 1 && v->a >= bb->start && v->a < i) live[v->a] = 1;
       if (ar >= 2 && v->b >= bb->start && v->b < i) live[v->b] = 1;
       if (ar == 3 && v->c >= bb->start && v->c < i) live[v->c] = 1;
@@ -573,7 +573,7 @@ static inline int air_ivsr_subsumed_in_block(const AirFunction *f,
       for (unsigned j = 0; j < c->nargs; ++j)
       if (f->call_args[c->arg_start + j].val == id) used = 1;
     } else {
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       if ((ar >= 1 && v->a == id) || (ar >= 2 && v->b == id) ||
           (ar == 3 && v->c == id))
       used = 1;
@@ -654,7 +654,7 @@ static inline int air_ivsr_apply_loop(AirFunction *f, const AirScev *sc,
         continue;
       }
       AirValue v = f->v[i];
-      int ar = air_arity(v.op);
+      int ar = air_mode_arity(v.op, v.aux);
       if (ar >= 1 || (v.op == AIR_CALL && !f->calls[v.aux].is_short))
       v.a = map[v.a];
       if (ar >= 2) v.b = map[v.b];

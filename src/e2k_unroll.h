@@ -351,7 +351,7 @@ static int e2k_loop_lean(const AirFunction *f, const E2kLoop *l) {
     case AIR_COPY: case AIR_ZERO: case AIR_NEG: case AIR_BNOT: case AIR_SEXT: case AIR_ZEXT:
     case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_AND: case AIR_OR: case AIR_XOR:
     case AIR_SHL: case AIR_SHR: case AIR_SAR: case AIR_ICMP: {
-      int arity=air_arity(v->op);
+      int arity=air_mode_arity(v->op, v->aux);
       int local = v->a>=body->start && v->a<j &&
                   (arity<2 || (v->b>=body->start && v->b<j));
       uint32_t inputs = local ? UINT32_C(1) << (v->a-body->start) : 0;
@@ -412,7 +412,7 @@ static int e2k_loop_copy_storage(const AirFunction *f, AirFunction *w, unsigned 
 }
 
 static AirValue e2k_loop_rename(AirValue v, unsigned delta) {
-  int arity = air_arity(v.op);
+  int arity = air_mode_arity(v.op, v.aux);
   if (arity >= 1) v.a += delta;
   if (arity >= 2) v.b += delta;
   if (arity == 3) v.c += delta;

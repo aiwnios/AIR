@@ -372,7 +372,7 @@ static unsigned fuzz_combiner_64(unsigned rounds) {
     for (unsigned i=0;i<NV;i++) {
       AirValue *value=&f.v[i];
       if (value->op==AIR_SELECT ||
-          (air_arity(value->op)==2 &&
+          (air_mode_arity(value->op, value->aux)==2 &&
            air_local_candidate(value->op,f.v[value->a].op,f.v[value->b].op)))
         source[i]=air_local_combine(&f,&b,&local,i);
       edits+=source[i]!=i;

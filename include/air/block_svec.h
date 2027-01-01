@@ -401,7 +401,7 @@ static int air_lower_svec_copy_mode(AirTarget target, const AirFunction *f, AirF
     for (unsigned i = sb->start; i < sb->end; i++) {
       const AirValue *v = &f->v[i];
       int ln = v->line;
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       unsigned ma = (ar >= 1 && v->a < f->nv) ? map[v->a] : v->a;
       unsigned mb = (ar >= 2 && v->b < f->nv) ? map[v->b] : v->b;
       unsigned mc = (ar >= 3 && v->c < f->nv) ? map[v->c] : v->c;

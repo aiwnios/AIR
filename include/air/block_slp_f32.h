@@ -300,7 +300,7 @@ static void air_slp_f32_block_uses(const AirFunction *f, const AirBlock *b,
   memset(uses + b->start, 0, b->end - b->start);
   for (unsigned i = b->start; i < b->end; i++) {
     const AirValue *v = &f->v[i];
-    int ar = air_arity(v->op);
+    int ar = air_mode_arity(v->op, v->aux);
     if (ar >= 1 && v->a >= b->start && v->a < b->end && uses[v->a] < 255) uses[v->a]++;
     if (ar >= 2 && v->b >= b->start && v->b < b->end && uses[v->b] < 255) uses[v->b]++;
     if (ar >= 3 && v->c >= b->start && v->c < b->end && uses[v->c] < 255) uses[v->c]++;
@@ -622,7 +622,7 @@ static void air_slp_prune_dead_span(const AirFunction *f, const AirBlock *b,
     if (f->v[p].op != AIR_STORE && rem[rel] != 0) continue;
     dead[rel] = 1;
     const AirValue *v = &f->v[p];
-    int ar = air_arity(v->op);
+    int ar = air_mode_arity(v->op, v->aux);
     if (ar >= 1 && v->a >= lo && v->a <= hi && rem[v->a - lo]) rem[v->a - lo]--;
     if (ar >= 2 && v->b >= lo && v->b <= hi && rem[v->b - lo]) rem[v->b - lo]--;
     if (ar >= 3 && v->c >= lo && v->c <= hi && rem[v->c - lo]) rem[v->c - lo]--;
@@ -676,7 +676,7 @@ static unsigned air_slp_f32_clone_val(AirFunction *w, const AirValue *orig_v,
     return UINT_MAX;
   }
   AirValue out = *v;
-  int ar = air_arity(v->op);
+  int ar = air_mode_arity(v->op, v->aux);
   if (ar >= 1) {
     out.a = air_slp_f32_clone_val(w, orig_v, b, v->a, map, depth + 1);
     if (out.a == UINT_MAX) return UINT_MAX;
@@ -1418,7 +1418,7 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
               const AirValue *tv = &w->v[p];
               if (tv->op == AIR_CALL || tv->op == AIR_RAW_ASM || tv->op == AIR_LADDR)
                 { clean = 0; break; }
-              int ar = air_arity(tv->op);
+              int ar = air_mode_arity(tv->op, tv->aux);
               if ((ar >= 1 && tv->a <= hi) || (ar >= 2 && tv->b <= hi) ||
                   (ar >= 3 && tv->c <= hi))
                 clean = 0;
@@ -1458,7 +1458,7 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
                 unsigned g_start = w->nv;
                 for (unsigned m = 0; m < pre_len; m++) {
                   AirValue pv = saved_v[m];
-                  int ar = air_arity(pv.op);
+                  int ar = air_mode_arity(pv.op, pv.aux);
                   if (ar >= 1 && pv.a >= orig_b.start && pv.a < lo)
                     pv.a = g_start + (pv.a - orig_b.start);
                   if (ar >= 2 && pv.b >= orig_b.start && pv.b < lo)
@@ -1496,7 +1496,7 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
                   unsigned sc_start = w->nv;
                   for (unsigned m = 0; m < blen; m++) {
                     AirValue sv = saved_v[m];
-                    int ar = air_arity(sv.op);
+                    int ar = air_mode_arity(sv.op, sv.aux);
                     if (ar >= 1 && sv.a >= orig_b.start && sv.a < orig_b.end)
                       sv.a = sc_start + (sv.a - orig_b.start);
                     if (ar >= 2 && sv.b >= orig_b.start && sv.b < orig_b.end)
@@ -1545,7 +1545,7 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
                   unsigned tail_base = w->nv;
                   for (unsigned m = 0; m < tail_len; m++) {
                     AirValue tv = saved_v[(hi + 1 - orig_b.start) + m];
-                    int ar = air_arity(tv.op);
+                    int ar = air_mode_arity(tv.op, tv.aux);
                     if (ar >= 1 && tv.a > hi && tv.a < orig_b.end)
                       tv.a = tail_base + (tv.a - (hi + 1));
                     if (ar >= 2 && tv.b > hi && tv.b < orig_b.end)

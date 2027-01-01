@@ -253,7 +253,7 @@ static void test_prefetch_effect(void) {
   AirFunction f={.v=v,.nv=AIR_ARRAY_COUNT(v),.block=&b,.nb=1,.argc=1,.param_f64=abi,.param_restrict=restrict_arg,
                  .frame_size=8,.is_aot=1,.cir_frame_private=1};
   assert(air_valid(&f));
-  assert(air_arity(AIR_PREFETCH)==1 && air_has_side_effect(AIR_PREFETCH));
+  assert(air_mode_arity(AIR_PREFETCH, 0)==1 && air_mode_has_side_effect(AIR_PREFETCH, 0));
   assert(!air_value_memory_barrier(&f,&v[2]));
   AirAaFacts facts={0};
   assert(air_aa_facts_build(&f,&facts));

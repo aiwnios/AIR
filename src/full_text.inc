@@ -220,7 +220,7 @@ static const char *full_validate_volatile_results(Program *p) {
     }
     for (unsigned i=b->start;i<b->end;++i) {
       const AirValue *v=&f->v[i];
-      int n=air_arity(v->op);
+      int n=air_mode_arity(v->op, v->aux);
       int bad=(n>=1 && text_is_volatile_store(f,v->a)) ||
               (n>=2 && text_is_volatile_store(f,v->b)) ||
               (n>=3 && text_is_volatile_store(f,v->c));

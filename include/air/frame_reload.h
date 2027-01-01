@@ -51,7 +51,7 @@ static int air_reload_private_frame(const AirFunction *f) {
   unsigned loads=0;
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
-    int arity=air_arity(v->op);
+    int arity=air_mode_arity(v->op, v->aux);
     if (arity>=1 && f->v[v->a].op==AIR_FRAME_ADDR) {
       if (v->op!=AIR_LOAD && v->op!=AIR_STORE) return 0;
       loads+=v->op==AIR_LOAD;
@@ -200,7 +200,7 @@ static unsigned air_reload_step(AirReloadCache *cache, const AirFunction *f,
           i-v->b<=AIR_RELOAD_DISTANCE)
         air_reload_remember(cache,(AirReloadEntry){off,v->b,width,UINT32_MAX,value->type,i});
     }
-  } else if (cache->count && v->op!=AIR_VSET && air_has_side_effect(v->op) &&
+  } else if (cache->count && v->op!=AIR_VSET && air_mode_has_side_effect(v->op, v->aux) &&
              air_value_memory_barrier(f, v)) {
     if (!air_rule_frame_effect_preserves_entry(0, 0, 0, 0, 0, 0, 1))
       cache->count=0;

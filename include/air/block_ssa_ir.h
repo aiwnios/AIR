@@ -589,7 +589,7 @@ static inline int air_ssa_walk_uses(AirSsa *ssa, int fill) {
           if (!air_ssa_row_use(ssa, &(c->vargc_ssa), id, b, fill)) return 0;
         }
       } else {
-        int ar = air_arity(v->op);
+        int ar = air_mode_arity(v->op, v->aux);
         if (ar >= 1) {
           if (!air_ssa_row_use(ssa, &(v->a), id, b, fill)) return 0;
         }
@@ -654,7 +654,7 @@ static inline int air_ssa_is_volatile(const AirSsaVal *v) {
 static inline int air_ssa_inst_is_root(const AirSsa *ssa, const AirSsaVal *v) {
   if (v->op == AIR_VSET) return 1; /* only opaque VSETs remain linked */
   if (air_ssa_is_volatile(v)) return 1;
-  if (air_has_side_effect(v->op)) {
+  if (air_mode_has_side_effect(v->op, v->aux)) {
     /* Pure div/rem by non-zero non-overflowing constant is non-trapping. */
     if (v->op == AIR_SDIV || v->op == AIR_UDIV ||
         v->op == AIR_SMOD || v->op == AIR_UMOD) {
@@ -734,7 +734,7 @@ static inline int air_ssa_prune_dead(AirSsa *ssa) {
         SSA_MARK_ROOT_LIVE(c->vargc_ssa);
       }
     } else {
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       if (ar >= 1) { v->a = air_ssa_root(ssa, v->a); SSA_MARK_ROOT_LIVE(v->a); }
       if (ar >= 2) { v->b = air_ssa_root(ssa, v->b); SSA_MARK_ROOT_LIVE(v->b); }
       if (ar == 3) { v->c = air_ssa_root(ssa, v->c); SSA_MARK_ROOT_LIVE(v->c); }
@@ -1030,7 +1030,7 @@ static inline int air_ssa_build_prepare(const AirFunction *f,
       const AirValue *fv = &f->v[i];
       AirValueId id = i + 1u;
       AirSsaVal *sv = &ssa->vals[id];
-      int ar = air_arity(fv->op);
+      int ar = air_mode_arity(fv->op, fv->aux);
       sv->kind = AIR_SSA_KIND_INST;
       sv->vec_bytes = fv->vec_bytes;
       sv->flags = fv->flags;
@@ -1622,7 +1622,7 @@ static inline int air_ssa_build_finish(AirSsaBuildPending *pending,
         if (c->desc.has_vargc_val)
           c->vargc_ssa = air_ssa_root(ssa, c->vargc_ssa);
       } else {
-        int ar = air_arity(v->op);
+        int ar = air_mode_arity(v->op, v->aux);
         if (ar >= 1) v->a = air_ssa_root(ssa, v->a);
         if (ar >= 2) v->b = air_ssa_root(ssa, v->b);
         if (ar == 3) v->c = air_ssa_root(ssa, v->c);
@@ -1799,7 +1799,7 @@ static inline int air_ssa_verify(const AirSsa *ssa) {
             !air_ssa_operand_dominates(ssa, pos, b, upos, c->vargc_ssa))
           goto fail;
       } else {
-        int ar = air_arity(v->op);
+        int ar = air_mode_arity(v->op, v->aux);
         if (ar < 0) goto fail;
         if (ar >= 1 && !air_ssa_operand_dominates(ssa, pos, b, upos, v->a))
           goto fail;
@@ -2331,7 +2331,7 @@ static inline int air_ssa_destroy_mapped(AirSsa *ssa, AirFunction *out,
             if (!air_ssa_alloc_home(&d, r)) goto fail;
         }
       } else {
-        int ar = air_arity(v->op);
+        int ar = air_mode_arity(v->op, v->aux);
         AirValueId ops[3] = {v->a, v->b, v->c};
         for (int k = 0; k < ar; k++) {
           AirValueId r = air_ssa_root(ssa, ops[k]);
@@ -2439,7 +2439,7 @@ static inline int air_ssa_destroy_mapped(AirSsa *ssa, AirFunction *out,
           out->call_effects[ci] = ssa->src->call_effects[sv->call_idx];
         ov.aux = (int)ci;
       } else {
-        int ar = air_arity(sv->op);
+        int ar = air_mode_arity(sv->op, sv->aux);
         if (ar >= 1) ov.a = air_ssa_emit_read(&d, sv->a, epoch, 1, sv->line);
         if (ar >= 2) ov.b = air_ssa_emit_read(&d, sv->b, epoch, 1, sv->line);
         if (ar == 3) ov.c = air_ssa_emit_read(&d, sv->c, epoch, 1, sv->line);
