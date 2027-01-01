@@ -15,13 +15,13 @@ static unsigned bit_word(Fn *s,FeBitOp op,unsigned x,CirType input) {
    * Other target/feature combinations retain the shared portable recipe. */
   if(op==FE_BIT_POPCOUNT && s->target==CIR_TARGET_X86_64 &&
      (s->f.target_features&AIR_FEATURE_X64_POPCNT))
-    return put(s,AIR_POPCNT,AIR_U64,x,0,0,0);
+    return put(s,AIR_WORD_BUILTIN,AIR_U64,x,0,air_word_builtin_mode(AIR_WORD_OP_POPCNT,8,0),0);
 #endif
   if(op==FE_BIT_BSR32||op==FE_BIT_BSR64){
     if(s->target!=CIR_TARGET_X86_64)fe_error(s->at,"x86 BSR intrinsic is only supported on x86-64");
     bool wide=op==FE_BIT_BSR64;
     if(n!=(wide?64:32))fe_error(s->at,"CIR backend: mismatched x86 reverse-scan width");
-    return put(s,wide?AIR_X64_BSR64:AIR_X64_BSR32,AIR_U64,x,0,0,0);
+    return put(s,AIR_WORD_BUILTIN,AIR_U64,x,0,air_word_builtin_mode(AIR_WORD_OP_BSR,n/8,0),0);
   }
   if(op==FE_BIT_BSWAP){
     unsigned result;

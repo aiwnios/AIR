@@ -806,7 +806,7 @@ uint64_t air_pgo_fn_fingerprint(const AirFunction *f, const char *name,
                                uint64_t build_id) {
   uint64_t h = UINT64_C(14695981039346656037);
   h = fnv1a_bytes("AIRPGO-FN", 9, h);
-  h = fp_u32(h, 1u); /* fingerprint revision */
+  h = fp_u32(h, 2u); /* fingerprint revision: native AirOp ordinal migration */
   h = fp_u64(h, build_id);
   h = fp_str(h, name ? name : "");
   if (!f) return h;

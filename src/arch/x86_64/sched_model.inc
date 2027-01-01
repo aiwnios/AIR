@@ -65,11 +65,6 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
   /* CALL near: 2 macro-ops, 2/cycle; long result latency. */
   [AIR_CALL] = {10, 8, 2, UNIT_ALU},
   /* BSF plus zero repair; BSR/TZCNT/BMI; CRC32 r,r. */
-  [AIR_X64_ROR_IMM] = {1, 1, 1, UNIT_ALU},
-  [AIR_X64_CTZ] = {2, 2, 2, UNIT_ALU},
-  [AIR_X64_BSR32] = {1, 1, 1, UNIT_ALU},
-  [AIR_X64_BSR64] = {1, 1, 1, UNIT_ALU},
-  [AIR_X64_TZCNT] = {1, 1, 1, UNIT_ALU},
   [AIR_X64_BMI] = {1, 1, 1, UNIT_ALU},
   [AIR_X64_CRC32] = {3, 4, 1, UNIT_ALU},
   [AIR_PREFETCH] = {1, 4, 1, UNIT_MEM}, /* optional non-faulting hint */
@@ -115,7 +110,7 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
   [AIR_MEMCMP_SMALL] = {6, 12, 6, UNIT_MEM}, /* CMPS: 6 ops, 3/cycle */
   [AIR_MEMCHR] = {10, 12, 4, UNIT_MEM}, /* SCAS + loop */
   [AIR_STRLEN] = {10, 12, 4, UNIT_MEM}, /* SCAS + loop */
-  [AIR_POPCNT] = {3, 4, 1, UNIT_ALU}, /* POPCNT r64, r64 */
+
   [AIR_GF2P8AFFINE] = {4, 4, 1, UNIT_FP}, /* GFNI GF2P8AFFINEQB */
   [AIR_CLMUL] = {6, 4, 1, UNIT_FP}, /* PCLMULQDQ */
   [AIR_BYTE_XLAT] = {8, 12, 4, UNIT_MEM},
@@ -128,4 +123,11 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
   [AIR_STACK_RESTORE] = {1, 1, 1, UNIT_ALU},
   [AIR_STACK_ALLOC] = {1, 1, 1, UNIT_ALU},
   [AIR_SYSV_VA_START] = {4, 4, 4, UNIT_ALU},
+};
+
+/* Word-family operation cost model (explicit BMI CTZ has separate encoding). */
+static const AirSchedOpCost agner_word_x64[AIR_WORD_COST_COUNT] = {
+  [AIR_WORD_OP_POPCNT]={3,4,1,UNIT_ALU},[AIR_WORD_OP_CTZ]={2,2,2,UNIT_ALU},
+  [AIR_WORD_OP_BSR]={1,1,1,UNIT_ALU},[AIR_WORD_OP_ROR]={1,1,1,UNIT_ALU},
+  [AIR_WORD_COST_BMI_CTZ]={1,1,1,UNIT_ALU}
 };

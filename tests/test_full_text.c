@@ -23,6 +23,7 @@ static void all_opcodes(void) {
     case AIR_X64_ATOMIC_EXCHANGE: case AIR_X64_ATOMIC_LOAD: case AIR_X64_CRC32: aux=4; break;
     case AIR_PIN_GET: case AIR_PIN_SET: aux=12; break;
     case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL: imm=8; break;
+    case AIR_CUSE: imm=1; break;
     default: break;
     }
     const char *name=air_opcode_name((AirOp)op);
@@ -41,22 +42,18 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nflags 1 0 0 0\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 0\n"
         "2 = sysv_va_start u64 0 0 0 0 0\nret 1\n");
-    if (op==AIR_X64_TZCNT||op==AIR_X64_BMI)
+    if (op==AIR_X64_BMI)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
-        "2 = %s u64 0 %d 0 %d 0\nret 2\n",name,op==AIR_X64_BMI?1:0,op==AIR_X64_BMI?36:4);
+        "2 = %s u64 0 %d 0 %d 0\nret 2\n",name,1,36);
     if (op == AIR_X64_CRC32)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
         "2 = x64_crc32 u64 0 1 0 4 0\nret 2\n");
-    if (op == AIR_X64_ROR_IMM)
+    if (op == AIR_WORD_BUILTIN)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
-        "2 = %s u64 0 0 0 %d 0\nret 2\n",name,(32<<8)|5);
-    if (op == AIR_X64_CTZ || op == AIR_X64_BSR32 || op == AIR_X64_BSR64)
-      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
-        "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
-        "2 = %s u64 0 0 0 %d 0\nret 2\n",name,op==AIR_X64_CTZ?8:0);
+        "2 = %s u64 0 0 0 %d 0\nret 2\n",name,air_word_builtin_mode(AIR_WORD_OP_ROR,4,5));
     if (op == AIR_FCONVERT)
       n = snprintf(text,sizeof text,"air 3\nfn f f64 f32\nblock 0\n"
         "0 = arg f32 0 0 0 0 0\n1 = imm i64 0 0 0 0 7\n"
@@ -240,6 +237,16 @@ static void all_opcodes(void) {
     AirTextProgram *p = air_text_parse(legacy, strlen(legacy), &error);
     assert(p && air_text_function(p)->v[2].op == AIR_V128_STORE);
     air_text_free(p);
+  }
+  const struct { const char *name; int aux; } retired[]={
+    {"x64_bsr32",0},{"x64_bsr64",0},{"x64_ctz",4},{"x64_tzcnt",2},
+    {"x64_ror_imm",(32<<8)|5},{"popcnt",0}};
+  for(unsigned j=0;j<AIR_ARRAY_COUNT(retired);j++){
+    char text[256];
+    int n=snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+      "0 = arg u64 0 0 0 0 0\n"
+      "1 = %s u64 0 0 0 %d 0\nret 1\n",retired[j].name,retired[j].aux);
+    assert(n>0&&n<(int)sizeof text&&!air_text_parse(text,n,NULL));
   }
   for (int k=0;k<AIR_EXIT_COUNT;k++) {
     const char *name=air_exit_name((AirExit)k);
@@ -572,7 +579,10 @@ static void explicit_prefetch(void) {
   char *out=NULL; size_t len=0;
   AirLlvmOptions opts={.fn_name="pf"};
   const char *why=air_emit_llvm_fn_str(&out,&len,f,&opts,NULL);
-  assert(why && strstr(why,"prefetch") && !out && !len);
+  /* Existing LLVM emitter supports the native prefetch as a nonfaulting hint. */
+  assert(!why && out && len && strstr(out,"call void @llvm.prefetch.p0") &&
+         strstr(out,"i32 1, i32 3, i32 1"));
+  free(out);
   air_text_free(p);
 }
 

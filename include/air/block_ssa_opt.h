@@ -177,7 +177,7 @@ static inline int air_ssa_sccp_update_inst(const AirSsaVal *v,
     goto constant;
   } else if (ar == 1 && (vw == 64u || v->type == AIR_BOOL) &&
              (xw == 64u || lx->type == AIR_BOOL) &&
-             v->op != AIR_X64_ROR_IMM && v->op != AIR_X64_CTZ &&
+             v->op != AIR_WORD_BUILTIN &&
              air_eval_un(v->op, v->aux, lx->imm, &folded)) {
     goto constant;
   }
@@ -584,8 +584,9 @@ static inline int air_ssa_gvn_is_pure(const AirSsaVal *v) {
   case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: case AIR_FCMP:
   case AIR_FCONVERT: case AIR_I2F: case AIR_U2F: case AIR_F2I: case AIR_F2U:
   case AIR_BITCAST_I2F: case AIR_BITCAST_F2I:
-  case AIR_X64_ROR_IMM: case AIR_X64_CTZ: case AIR_X64_TZCNT:
-  case AIR_X64_BSR32: case AIR_X64_BSR64: case AIR_X64_BMI: case AIR_X64_CRC32:
+  case AIR_WORD_BUILTIN:
+    return v->op!=AIR_WORD_BUILTIN || air_word_builtin_kind(v->aux)!=AIR_WORD_OP_POPCNT;
+  case AIR_X64_BMI: case AIR_X64_CRC32:
     return 1;
   default:
     return 0;

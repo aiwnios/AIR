@@ -292,9 +292,11 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
       case AIR_DATA_ADDR : case AIR_SHORT_ADDR : case AIR_PREFETCH :
       case AIR_NOP : case AIR_IMM : case AIR_COPY :
       case AIR_ADD : case AIR_SUB : case AIR_MUL : case AIR_AND : case AIR_OR : case AIR_XOR :
-      case AIR_NEG : case AIR_BNOT : case AIR_X64_ROR_IMM : case AIR_X64_CTZ :
-      case AIR_X64_TZCNT : case AIR_X64_BMI : case AIR_X64_CRC32 :
-      case AIR_X64_BSR32 : case AIR_X64_BSR64 : case AIR_SEXT : case AIR_ZEXT :
+      case AIR_WORD_BUILTIN :
+      if(air_word_builtin_is(v,AIR_WORD_OP_POPCNT))return 0;
+      break;
+      case AIR_NEG : case AIR_BNOT : case AIR_X64_BMI : case AIR_X64_CRC32 :
+      case AIR_SEXT : case AIR_ZEXT :
       case AIR_ICMP : case AIR_SELECT : case AIR_ZERO :
       break;
       default : return 0;

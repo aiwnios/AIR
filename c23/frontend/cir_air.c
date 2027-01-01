@@ -1068,7 +1068,7 @@ static bool lower_rotate(Fn *s,const CirBlock *b,size_t k,unsigned *out){
   s->stored_local=0;
   unsigned rsrc=get(s,r->a);
   if(air_int_width(s->f.v[rsrc].type)==32)rsrc=put(s,AIR_ZEXT,AIR_U64,rsrc,0,4,0);
-  unsigned ror=put(s,AIR_X64_ROR_IMM,AIR_U64,rsrc,0,(int)((w<<8)|rc),0);
+  unsigned ror=put(s,AIR_WORD_BUILTIN,AIR_U64,rsrc,0,air_word_builtin_mode(AIR_WORD_OP_ROR,w/8,rc),0);
   *out=normalize(s,ror,i->type);
   return true;
 }
@@ -1477,7 +1477,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
     if(air_int_width(s->f.v[a].type)==32)a=put(s,AIR_ZEXT,AIR_U64,a,0,4,0);
     if(i->b&&air_int_width(s->f.v[b].type)==32)b=put(s,AIR_ZEXT,AIR_U64,b,0,4,0);
     unsigned res=air_x64_bmi_operation((unsigned)i->imm)==AIR_BMI_TZCNT
-        ? put(s,AIR_X64_TZCNT,AIR_U64,a,0,(int)air_x64_bmi_width((unsigned)i->imm),0)
+        ? put(s,AIR_WORD_BUILTIN,AIR_U64,a,0,air_word_builtin_mode(AIR_WORD_OP_CTZ,air_x64_bmi_width((unsigned)i->imm),0)|AIR_WORD_BUILTIN_REQUIRE_BMI,0)
         : put(s,AIR_X64_BMI,AIR_U64,a,b,(int)i->imm,0);
     return normalize(s,res,t);
   }

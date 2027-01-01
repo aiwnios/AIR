@@ -64,17 +64,18 @@ static inline int air_eval_un(AirOp op, int aux, uint64_t val, uint64_t *out) {
   case AIR_ZERO: *out = !val; return 1;
   case AIR_NEG:  *out = 0ULL - val; return 1;
   case AIR_BNOT: *out = ~val; return 1;
-  case AIR_X64_ROR_IMM:
-    if (!air_x64_ror_mode_valid(aux)) return 0;
-    *out = air_x64_ror_eval(val, aux);
-    return 1;
-  case AIR_X64_CTZ: {
-    if (aux == 4) val &= UINT32_MAX;
-    unsigned n = 0;
-    if (!val) n = (unsigned)aux * 8u;
-    else for (; !(val & 1u); val >>= 1) ++n;
-    *out = n;
-    return 1;
+  case AIR_WORD_BUILTIN: {
+    if(!air_word_builtin_mode_valid(aux))return 0;
+    AirWordBuiltinKind kind=air_word_builtin_kind(aux);
+    if(kind==AIR_WORD_OP_ROR){*out=air_word_builtin_ror(val,aux);return 1;}
+    /* Keep the established fold admission: only baseline CTZ and ROR. */
+    if(kind!=AIR_WORD_OP_CTZ||air_word_builtin_requires_bmi(aux))return 0;
+    unsigned w=air_word_builtin_bytes(aux);
+    if(w==4)val &= UINT32_MAX;
+    unsigned n=0;
+    if(!val)n=air_word_builtin_desc(kind)->zero==AIR_WORD_ZERO_WIDTH?w*8u:0;
+    else for(;!(val&1u);val>>=1)++n;
+    *out=n;return 1;
   }
   case AIR_SEXT:
     if (aux == 1) {

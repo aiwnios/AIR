@@ -250,16 +250,62 @@ static inline void air_make_nop(AirValue *v) {
   *v = (AirValue){.op = AIR_NOP, .type = AIR_U64};
 }
 
-/* Pure unsigned 32/64-bit rotate on a word carrier. Narrow output is
- * zero-extended, matching a dword destination on x86-64. */
-static inline bool air_x64_ror_mode_valid(int aux) {
-  unsigned u=(unsigned)aux,w=u>>8,n=u&255;
-  return (w==32||w==64)&&n&&n<w;
+/* The shared unary integer builtin descriptor. Mode widths are byte counts;
+ * CTZ's BMI request records the existing explicit x86 ISA producer contract
+ * (not a different mathematical operation). ROR is the sole immediate count.
+ * These rows generate enum and immutable validation properties at build time.
+ * Every mode has one GPR use, one GPR result and no memory/flag effect. */
+#define AIR_WORD_BUILTIN_MODES(X) \
+  X(POPCNT, 8,   0, 0, AIR_WORD_ZERO_VALUE) \
+  X(CTZ, 4|8,   1, 0, AIR_WORD_ZERO_WIDTH) \
+  X(BSR, 4|8,   0, 0, AIR_WORD_ZERO_UNDEF) \
+  X(ROR, 4|8,   0, 1, AIR_WORD_ZERO_VALUE)
+typedef enum {
+#define AIR_WORD_KIND(name, widths, bmi, count, zero) AIR_WORD_OP_##name,
+  AIR_WORD_BUILTIN_MODES(AIR_WORD_KIND)
+#undef AIR_WORD_KIND
+  AIR_WORD_OP_COUNT
+} AirWordBuiltinKind;
+enum { AIR_WORD_BUILTIN_REQUIRE_BMI = 1u<<24 };
+typedef enum {AIR_WORD_ZERO_VALUE,AIR_WORD_ZERO_WIDTH,AIR_WORD_ZERO_UNDEF} AirWordZero;
+typedef struct { unsigned char widths,bmi,count,zero; } AirWordBuiltinDesc;
+static inline const AirWordBuiltinDesc *air_word_builtin_desc(AirWordBuiltinKind kind) {
+  static const AirWordBuiltinDesc modes[AIR_WORD_OP_COUNT]={
+#define AIR_WORD_DESC(name, widths, bmi, count, zero) [AIR_WORD_OP_##name]={widths,bmi,count,zero},
+    AIR_WORD_BUILTIN_MODES(AIR_WORD_DESC)
+#undef AIR_WORD_DESC
+  };
+  return (unsigned)kind<AIR_WORD_OP_COUNT?&modes[kind]:NULL;
 }
-static inline uint64_t air_x64_ror_eval(uint64_t a,int aux) {
-  unsigned w=(unsigned)aux>>8,n=(unsigned)aux&255;
-  if(!air_x64_ror_mode_valid(aux))return 0;
-  if(w==32){uint32_t x=(uint32_t)a;return (uint32_t)((x>>n)|(x<<(32-n)));}
+static inline int air_word_builtin_mode(AirWordBuiltinKind kind,unsigned bytes,unsigned count) {
+  return (int)(((unsigned)kind<<16)|(count<<8)|bytes);
+}
+static inline AirWordBuiltinKind air_word_builtin_kind(int aux) {
+  return (AirWordBuiltinKind)(((unsigned)aux>>16)&255u);
+}
+static inline unsigned air_word_builtin_bytes(int aux) { return (unsigned)aux&255u; }
+static inline unsigned air_word_builtin_count(int aux) { return ((unsigned)aux>>8)&255u; }
+static inline bool air_word_builtin_requires_bmi(int aux) {
+  return ((unsigned)aux&AIR_WORD_BUILTIN_REQUIRE_BMI)!=0;
+}
+static inline bool air_word_builtin_mode_valid(int aux) {
+  unsigned kind=(unsigned)air_word_builtin_kind(aux), w=air_word_builtin_bytes(aux);
+  unsigned count=air_word_builtin_count(aux);
+  if(kind>=AIR_WORD_OP_COUNT || ((unsigned)aux&~UINT32_C(0x01ffffff)) ||
+     (w!=2u&&w!=4u&&w!=8u))return false;
+  const AirWordBuiltinDesc *mode=air_word_builtin_desc((AirWordBuiltinKind)kind);
+  bool bmi=air_word_builtin_requires_bmi(aux);
+  if(bmi&&!mode->bmi)return false;
+  if(!((mode->widths|(bmi?2u:0u))&w))return false;
+  return mode->count ? count && count < w*8u : count==0;
+}
+static inline bool air_word_builtin_is(const AirValue *v,AirWordBuiltinKind kind) {
+  return v->op==AIR_WORD_BUILTIN && air_word_builtin_kind(v->aux)==kind;
+}
+static inline uint64_t air_word_builtin_ror(uint64_t a,int aux) {
+  unsigned w=air_word_builtin_bytes(aux),n=air_word_builtin_count(aux);
+  if(!air_word_builtin_mode_valid(aux)||air_word_builtin_kind(aux)!=AIR_WORD_OP_ROR)return 0;
+  if(w==4){uint32_t x=(uint32_t)a;return (uint32_t)((x>>n)|(x<<(32-n)));}
   return (a>>n)|(a<<(64-n));
 }
 

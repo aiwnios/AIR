@@ -374,10 +374,8 @@ static inline int x64_val_refs_id(const AirValue *v, unsigned id) {
     case AIR_I2F : case AIR_U2F : case AIR_F2I : case AIR_F2U :
     case AIR_FCONVERT : case AIR_FSQRT : case AIR_FNEG : case AIR_FABS :
     case AIR_STRLEN : case AIR_STACK_ALLOC : case AIR_STACK_RESTORE :
-    case AIR_POPCNT :
-    case AIR_PREFETCH :
-    case AIR_X64_ROR_IMM : case AIR_X64_CTZ : case AIR_X64_TZCNT :
-    case AIR_X64_BSR32 : case AIR_X64_BSR64 : case AIR_X64_BMI :
+    case AIR_WORD_BUILTIN :
+    case AIR_PREFETCH : case AIR_X64_BMI :
     return v->a == id;
     case AIR_SELECT : case AIR_MEMCPY_SMALL : case AIR_MEMSET_SMALL :
     case AIR_MEMCMP_SMALL : case AIR_MEMCHR : case AIR_ATOMIC_CAS :

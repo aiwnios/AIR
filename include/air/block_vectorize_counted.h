@@ -6062,8 +6062,8 @@ static unsigned air_vp_emit_search_chunk(AirFunction *w, const AirFunction *f,
   *has = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL, .a = bits,
       .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}),
       .aux = AIR_CC_NE});
-  unsigned tz = air_vec_emit(w, (AirValue){.op = AIR_X64_CTZ, .type = AIR_U64,
-                                           .a = bits, .aux = 8});
+  unsigned tz = air_vec_emit(w, (AirValue){.op = AIR_WORD_BUILTIN, .type = AIR_U64,
+                                           .a = bits, .aux = air_word_builtin_mode(AIR_WORD_OP_CTZ,8,0)});
   unsigned laneoff = tz;
   if (r->width > 1)
     laneoff = air_vec_emit(w, (AirValue){.op = AIR_SHR, .type = AIR_U64, .a = tz,

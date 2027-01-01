@@ -70,8 +70,8 @@ static inline bool air_lower_word_count(void *ctx, AirWordIntrinsicEmit emit,
       (unsigned)caps > AIR_WORD_BASELINE_X64)
     return false;
   if (count == AIR_WORD_TRAILING_ZEROS && caps == AIR_WORD_BASELINE_X64) {
-    *result = emit(ctx, (AirValue){.op=AIR_X64_CTZ, .type=AIR_U64, .a=x,
-                                    .aux=(int)width/8});
+    *result = emit(ctx, (AirValue){.op=AIR_WORD_BUILTIN, .type=AIR_U64, .a=x,
+                                    .aux=air_word_builtin_mode(AIR_WORD_OP_CTZ,width/8,0)});
     return true;
   }
   if (count == AIR_WORD_LEADING_ZEROS && caps == AIR_WORD_BASELINE_X64) {
@@ -80,8 +80,8 @@ static inline bool air_lower_word_count(void *ctx, AirWordIntrinsicEmit emit,
      * zero predicate repairs that one count to width. A 32-bit caller
      * supplies its already zero-extended word, as in the portable recipe. */
     unsigned nonzero=air_word_intrinsic_const_op(ctx, emit, AIR_OR, x, 1);
-    AirOp query=width==32?AIR_X64_BSR32:AIR_X64_BSR64;
-    unsigned high=emit(ctx, (AirValue){.op=query, .type=AIR_U64, .a=nonzero});
+    unsigned high=emit(ctx, (AirValue){.op=AIR_WORD_BUILTIN, .type=AIR_U64, .a=nonzero,
+      .aux=air_word_builtin_mode(AIR_WORD_OP_BSR,width/8,0)});
     unsigned leading=air_word_intrinsic_const_op(ctx, emit, AIR_XOR, high, width-1);
     unsigned zero=emit(ctx, (AirValue){.op=AIR_IMM, .type=AIR_U64});
     unsigned was_zero=emit(ctx, (AirValue){.op=AIR_ICMP, .type=AIR_U64,

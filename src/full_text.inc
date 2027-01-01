@@ -281,17 +281,11 @@ static const char *full_validate(Program *p) {
       case AIR_SEXT: case AIR_ZEXT:
         if (v->aux != 1 && v->aux != 2 && v->aux != 4) return "invalid extension width";
         break;
-      case AIR_X64_BSR32:case AIR_X64_BSR64:
-        if (v->aux) return "invalid x64 bsr operand mode";
-        break;
-      case AIR_X64_BMI:case AIR_X64_TZCNT:
+      case AIR_X64_BMI:
         if(!air_x64_bmi_mode_valid(v))return "invalid x64 bmi operand mode";
         break;
-      case AIR_X64_ROR_IMM:
-        if(!air_x64_ror_mode_valid(v->aux))return "invalid x64 rotate immediate";
-        break;
-      case AIR_X64_CTZ:
-        if (v->aux != 4 && v->aux != 8) return "invalid x64 ctz width";
+      case AIR_WORD_BUILTIN:
+        if(!air_word_builtin_mode_valid(v->aux)||v->imm)return "invalid word builtin operand mode";
         break;
       case AIR_LOAD: case AIR_STORE:
         if (air_mem_has_unknown_mode(v)) return "unknown AIR memory mode bits";

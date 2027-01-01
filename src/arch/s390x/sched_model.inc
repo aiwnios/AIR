@@ -46,7 +46,7 @@ static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT] = {
   [AIR_MEMCMP_SMALL] = {4, 4, 1, UNIT_MEM}, /* CLC */
   [AIR_MEMCHR] = {6, 8, 4, UNIT_MEM}, /* VLBB+LCBB+VFEEB / SRST */
   [AIR_STRLEN] = {6, 8, 4, UNIT_MEM}, /* VLBB+LCBB+VFENEZB / SRST */
-  [AIR_POPCNT] = {2, 2, 1, UNIT_ALU}, /* z15+ POPCNT 0xB9E1 M3=8 */
+
   [AIR_GF2P8AFFINE] = {12, 16, 4, UNIT_ALU},
   [AIR_CLMUL] = {5, 4, 1, UNIT_FP}, /* hardware VGFMG 0xE7B4 */
   [AIR_BYTE_XLAT] = {4, 4, 2, UNIT_MEM}, /* hardware TR 0xDC (256B/insn) */
@@ -54,4 +54,8 @@ static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT] = {
   [AIR_CUSE] = {6, 6, 2, UNIT_MEM}, /* hardware CUSE 0xB257 */
   [AIR_STRCPY] = {4, 4, 2, UNIT_MEM}, /* hardware MVST 0xB255 */
   [AIR_BLIT_KEY8] = {4, 4, 2, UNIT_MEM}, /* 32B/iter VX VLM+VCEQB+VSEL+VSTM */
+};
+
+static const AirSchedOpCost sched_word_s390x[AIR_WORD_COST_COUNT] = {
+  [AIR_WORD_OP_POPCNT]={2,2,1,UNIT_ALU}
 };

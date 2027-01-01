@@ -3140,19 +3140,15 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         if (!rhs) { status = AIR_INTERPRET_DIV_BY_ZERO; goto cleanup; }
         x = a % rhs;
         break;
-      case AIR_X64_ROR_IMM:
-        x=air_x64_ror_eval(a,v->aux);
+      case AIR_WORD_BUILTIN: {
+        AirWordBuiltinKind kind=air_word_builtin_kind(v->aux);
+        unsigned w=air_word_builtin_bytes(v->aux);
+        if(kind==AIR_WORD_OP_ROR)x=air_word_builtin_ror(a,v->aux);
+        else if(kind==AIR_WORD_OP_CTZ)x=vm_ctz64(a,w);
+        else if(kind==AIR_WORD_OP_BSR)x=vm_bsr(a,w*8u);
+        else {status=AIR_INTERPRET_UNSUPPORTED;goto cleanup;}
         break;
-      case AIR_X64_CTZ:
-      case AIR_X64_TZCNT:
-        x = vm_ctz64(a, (unsigned)(v->aux > 0 ? v->aux : 8));
-        break;
-      case AIR_X64_BSR32:
-        x = vm_bsr(a, 32u);
-        break;
-      case AIR_X64_BSR64:
-        x = vm_bsr(a, 64u);
-        break;
+      }
       case AIR_X64_CRC32:
         x = vm_crc32c(a, rhs, (unsigned)(v->aux > 0 ? v->aux : 8));
         break;

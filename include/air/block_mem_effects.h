@@ -95,12 +95,11 @@ static inline AirOpMemClass air_op_mem_class(AirOp op) {
   case AIR_FDIV: case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: case AIR_FCMP:
   case AIR_I2F: case AIR_U2F: case AIR_F2I: case AIR_F2U: case AIR_FCONVERT:
   case AIR_BITCAST_I2F: case AIR_BITCAST_F2I:
-  case AIR_X64_CTZ: case AIR_X64_BSR32: case AIR_X64_CRC32:
-  case AIR_X64_BSR64: case AIR_X64_TZCNT: case AIR_X64_BMI: case AIR_X64_ROR_IMM:
+  case AIR_WORD_BUILTIN: case AIR_X64_CRC32: case AIR_X64_BMI:
   case AIR_V128_LANE_RR: case AIR_V128_SPLAT_RR: case AIR_VEC_CMP_MASK:
   case AIR_SVEC_VL: case AIR_SVEC_SETVL: case AIR_SVEC_SPLAT: case AIR_SVEC_LANE:
   case AIR_SVEC_CMP_MASK: case AIR_SVEC_REDUCE: case AIR_SVEC_EXTRACT:
-  case AIR_PREFETCH: case AIR_POPCNT: case AIR_GF2P8AFFINE: case AIR_CLMUL:
+  case AIR_PREFETCH: case AIR_GF2P8AFFINE: case AIR_CLMUL:
     return AIR_OP_MEM_NONE;
   default:
     return AIR_OP_MEM_BARRIER;

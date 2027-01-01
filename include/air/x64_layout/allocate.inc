@@ -1121,8 +1121,10 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         case AIR_ICMP : case AIR_SELECT :
         case AIR_VGET : case AIR_FRAME_ADDR : case AIR_DATA_ADDR :
         case AIR_SHORT_ADDR : case AIR_LADDR :
-        case AIR_X64_ROR_IMM : case AIR_X64_CTZ : case AIR_X64_TZCNT :
-        case AIR_X64_BSR32 : case AIR_X64_BSR64 : case AIR_X64_BMI : case AIR_X64_CRC32 :
+        case AIR_WORD_BUILTIN :
+        op_ok = !air_word_builtin_is(v,AIR_WORD_OP_POPCNT);
+        break;
+        case AIR_X64_BMI : case AIR_X64_CRC32 :
         case AIR_F2I : case AIR_F2U : case AIR_BITCAST_F2I :
         op_ok = 1;
         break;

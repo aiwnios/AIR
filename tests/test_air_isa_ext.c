@@ -428,11 +428,11 @@ static void test_vplan_autovec(uint32_t tf) {
 }
 
 static void test_hw_intrinsics(uint32_t tf) {
-  /* 1. AIR_POPCNT: 64-bit population count */
+  /* 1. WORD_BUILTIN(POPCNT): 64-bit population count */
   {
     AirValue v[2] = {
       {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
-      {.op = AIR_POPCNT, .type = AIR_U64, .a = 0},
+      {.op = AIR_WORD_BUILTIN, .type = AIR_U64, .a = 0, .aux=air_word_builtin_mode(AIR_WORD_OP_POPCNT,8,0)},
     };
     AirBlock b = {.start = 0, .end = 2, .exit = AIR_RET, .result = 1};
     AirFunction f = {.v = v, .nv = 2, .block = &b, .nb = 1, .argc = 1,
@@ -598,7 +598,7 @@ static void test_hw_intrinsics(uint32_t tf) {
     air_machine_code_dispose(&mc);
   }
 
-  /* 6. Automatic loop-idiom lowering: Kernighan popcount loop -> AIR_POPCNT! */
+  /* 6. Automatic loop-idiom lowering: Kernighan popcount loop -> WORD_BUILTIN(POPCNT)! */
   {
     AirVar vars[2] = {{.type = AIR_U64, .uses = 4}, {.type = AIR_U64, .uses = 4}};
     AirValue v[16] = {

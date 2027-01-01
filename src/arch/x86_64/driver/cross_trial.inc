@@ -66,8 +66,9 @@ static void x64_drop_write_only_frame(AirFunction *f) {
        * dynamic stack operations and implicit memory effects veto the trial. */
       if (v->op == AIR_PIN_GET || v->op == AIR_PIN_SET || v->op == AIR_PIN_ADDR ||
           v->op == AIR_LADDR) return;
-      if (v->op > AIR_BITCAST_F2I && v->op != AIR_X64_ROR_IMM &&
-          v->op != AIR_X64_CTZ && v->op != AIR_POPCNT) return;
+      if (v->op > AIR_BITCAST_F2I &&
+          !(v->op==AIR_WORD_BUILTIN && !air_word_builtin_requires_bmi(v->aux) &&
+            !air_word_builtin_is(v,AIR_WORD_OP_BSR))) return;
     }
   }
   if (first == f->nv) return;

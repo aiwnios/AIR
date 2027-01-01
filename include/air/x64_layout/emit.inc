@@ -1092,13 +1092,6 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           else x64_store_result_gpr(s, a, L, i, dst);
           break;
         }
-        case AIR_X64_TZCNT : {
-          unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-          unsigned src = x64_read_gpr(s,f,a,L,v->a,dst);
-          x64_tzcnt(s,dst,src,(unsigned)v->aux);
-          x64_store_result_gpr(s,a,L,i,dst);
-          break;
-        }
         case AIR_X64_BMI : {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
           unsigned data = x64_read_gpr(s,f,a,L,v->a,dst);
@@ -1120,36 +1113,49 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           x64_store_result_gpr(s,a,L,i,dst);
           break;
         }
-        case AIR_X64_BSR32 : case AIR_X64_BSR64 : {
-          unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-          unsigned src = x64_read_gpr(s, f, a, L, v->a, dst);
-          x64_bsr(s, dst, src,v->op==AIR_X64_BSR64);
-          x64_store_result_gpr(s, a, L, i, dst);
-          break;
-        }
-        case AIR_X64_ROR_IMM : {
-          unsigned vset_r = 0;
-          unsigned retarget_vs = x64_vset_retarget_home(s, f, a, L, b, i, flags_copy, sc->var_zext, sc->var_sext, &vset_r);
-          unsigned dst = retarget_vs != UINT32_MAX ? vset_r
-          : (a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0);
-          unsigned lhs = x64_read_gpr(s,f,a,L,v->a,dst);
-          unsigned rbits = (unsigned)v->aux >> 8,
-              rcnt = (unsigned)v->aux & 255u;
-          if ((f->target_features & AIR_FEATURE_BMI2) && dst != lhs) {
-            x64_rorx_imm(s, dst, lhs, rbits, rcnt);
-          } else {
-            x64_mov(s,dst,lhs);
-            x64_ror_imm(s,dst,rbits,rcnt);
+        case AIR_WORD_BUILTIN : {
+          AirWordBuiltinKind kind=air_word_builtin_kind(v->aux);
+          if(kind==AIR_WORD_OP_ROR) {
+            unsigned vset_r = 0;
+            unsigned retarget_vs = x64_vset_retarget_home(s, f, a, L, b, i, flags_copy, sc->var_zext, sc->var_sext, &vset_r);
+            unsigned dst = retarget_vs != UINT32_MAX ? vset_r
+            : (a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0);
+            unsigned lhs = x64_read_gpr(s,f,a,L,v->a,dst);
+            unsigned rbits=air_word_builtin_bytes(v->aux)*8u,
+                rcnt=air_word_builtin_count(v->aux);
+            if ((f->target_features & AIR_FEATURE_BMI2) && dst != lhs) {
+              x64_rorx_imm(s, dst, lhs, rbits, rcnt);
+            } else {
+              x64_mov(s,dst,lhs);
+              x64_ror_imm(s,dst,rbits,rcnt);
+            }
+            if (retarget_vs != UINT32_MAX) skip_vset_id = retarget_vs;
+            else x64_store_result_gpr(s,a,L,i,dst);
+            break;
           }
-          if (retarget_vs != UINT32_MAX) skip_vset_id = retarget_vs;
-          else x64_store_result_gpr(s,a,L,i,dst);
-          break;
-        }
-        case AIR_X64_CTZ : {
+          if(kind==AIR_WORD_OP_POPCNT) {
+            unsigned out = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
+            unsigned sa = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
+            if (f->target_features & AIR_FEATURE_X64_POPCNT) {
+              x64_popcnt64(s, out, sa);
+            } else {
+              unsigned t1 = L->tmp1, t2 = L->tmp2;
+              if (out == t1) t1 = L->tmp0;
+              if (out == t2) t2 = L->tmp0;
+              x64_popcnt64_swar(s, out, sa, t1, t2);
+            }
+            x64_store_result_gpr(s, a, L, i, out);
+            break;
+          }
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-          unsigned src = x64_read_gpr(s, f, a, L, v->a, dst);
-          x64_ctz(s, dst, src, (unsigned)v->aux, L->tmp1);
-          x64_store_result_gpr(s, a, L, i, dst);
+          unsigned src = x64_read_gpr(s,f,a,L,v->a,dst);
+          unsigned w=air_word_builtin_bytes(v->aux);
+          if(kind==AIR_WORD_OP_BSR)x64_bsr(s,dst,src,w==8);
+          else if(kind==AIR_WORD_OP_CTZ){
+            if(air_word_builtin_requires_bmi(v->aux))x64_tzcnt(s,dst,src,w);
+            else x64_ctz(s,dst,src,w,L->tmp1);
+          }else return 0;
+          x64_store_result_gpr(s,a,L,i,dst);
           break;
         }
         case AIR_SEXT : {
@@ -4411,20 +4417,6 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           x64_pop(s, t[0]);
           x64_strlen(s, out, t[0], t[1], t[2], t[3], t[4], t[5]);
           for (unsigned j = np; j-- > 0;) x64_pop(s, pushed[j]);
-          x64_store_result_gpr(s, a, L, i, out);
-          break;
-        }
-        case AIR_POPCNT : {
-          unsigned out = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-          unsigned sa = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
-          if (f->target_features & AIR_FEATURE_X64_POPCNT) {
-            x64_popcnt64(s, out, sa);
-          } else {
-            unsigned t1 = L->tmp1, t2 = L->tmp2;
-            if (out == t1) t1 = L->tmp0;
-            if (out == t2) t2 = L->tmp0;
-            x64_popcnt64_swar(s, out, sa, t1, t2);
-          }
           x64_store_result_gpr(s, a, L, i, out);
           break;
         }

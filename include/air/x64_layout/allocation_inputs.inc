@@ -408,8 +408,10 @@ static int x64_remat_load_plan(const AirFunction *f, const AirAllocation *a,
       case AIR_FNEG : case AIR_FABS : case AIR_FSQRT : case AIR_FCMP :
       case AIR_I2F : case AIR_U2F : case AIR_F2I : case AIR_F2U :
       case AIR_BITCAST_I2F : case AIR_BITCAST_F2I : case AIR_FCONVERT : case AIR_FMA :
-      case AIR_X64_CTZ : case AIR_X64_BSR32 : case AIR_X64_BSR64 : case AIR_X64_TZCNT :
-      case AIR_X64_BMI : case AIR_X64_CRC32 : case AIR_X64_ROR_IMM :
+      case AIR_WORD_BUILTIN :
+      if(air_word_builtin_is(u,AIR_WORD_OP_POPCNT))return 0;
+      break;
+      case AIR_X64_BMI : case AIR_X64_CRC32 :
       case AIR_V128_LOAD : case AIR_V128_BIN_RR : case AIR_V128_LANE_RR :
       case AIR_V128_SPLAT_RR : case AIR_V256_FMADD_RR : case AIR_VEC_CMP_MASK :
       case AIR_PREFETCH : case AIR_VSET :

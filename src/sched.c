@@ -54,6 +54,10 @@ static const AirSchedOpCost sched_costs_rv64[AIR_OP_COUNT];
 static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT];
 static const AirSchedOpCost sched_costs_e2k[AIR_OP_COUNT];
 
+static const AirSchedOpCost agner_word_x64[AIR_WORD_COST_COUNT];
+static const AirSchedOpCost sched_word_aarch64[AIR_WORD_COST_COUNT];
+static const AirSchedOpCost sched_word_rv64[AIR_WORD_COST_COUNT];
+static const AirSchedOpCost sched_word_s390x[AIR_WORD_COST_COUNT];
 AirSchedTarget air_sched_target_default(AirTarget target) {
   AirSchedTarget t;
   air_sched_target_init(&t);
@@ -188,12 +192,16 @@ AirSchedTarget air_sched_target_default(AirTarget target) {
   switch (target) {
     case AIR_TARGET_X64_SYSV :
     case AIR_TARGET_X64_WIN64 : t.op_costs = agner_x64;
+    t.word_costs = agner_word_x64;
     break;
     case AIR_TARGET_AARCH64 : t.op_costs = sched_costs_aarch64;
+    t.word_costs = sched_word_aarch64;
     break;
     case AIR_TARGET_RV64 : t.op_costs = sched_costs_rv64;
+    t.word_costs = sched_word_rv64;
     break;
     case AIR_TARGET_S390X : t.op_costs = sched_costs_s390x;
+    t.word_costs = sched_word_s390x;
     break;
     case AIR_TARGET_E2K : t.op_costs = sched_costs_e2k;
     break;
@@ -237,12 +245,12 @@ static unsigned op_latency_class(const AirValue *v, const AirSchedTarget *t) {
     case AIR_SMOD :
     case AIR_UMOD :
     return t->lat_div;
-    case AIR_X64_CRC32 : case AIR_X64_TZCNT : case AIR_X64_BMI :
-    case AIR_X64_BSR32 : case AIR_X64_BSR64 :
-    return t->lat_alu + 2;
-    case AIR_X64_CTZ :
-    /* BSF plus conditional zero repair in the baseline x86-64 lowering. */
-    return t->lat_alu + 3;
+    case AIR_X64_CRC32 : case AIR_X64_BMI : return t->lat_alu + 2;
+    case AIR_WORD_BUILTIN:
+      if(air_word_builtin_is(v,AIR_WORD_OP_BSR)||air_word_builtin_requires_bmi(v->aux))
+        return t->lat_alu+2;
+      if(air_word_builtin_is(v,AIR_WORD_OP_CTZ))return t->lat_alu+3;
+      return t->lat_alu;
     case AIR_LOAD :
     case AIR_SEG_LOAD :
     case AIR_X64_SEG_LOAD :
@@ -282,7 +290,7 @@ static unsigned op_latency_class(const AirValue *v, const AirSchedTarget *t) {
  * scalar class model. The table hit stays inline so the common case avoids
  * the large class switch entirely. */
 static inline unsigned op_latency(const AirValue *v, const AirSchedTarget *t) {
-  unsigned agner = t->op_costs ? t->op_costs[v->op].lat : 0;
+  unsigned agner = air_sched_value_cost(t,v).lat;
   return agner ? agner : op_latency_class(v, t);
 }
 
@@ -332,7 +340,8 @@ static unsigned op_unit_class(const AirValue *v) {
 }
 
 static unsigned op_unit(const AirValue *v, const AirSchedTarget *t) {
-  return air_sched_op_unit(t, v->op, op_unit_class(v));
+  AirSchedOpCost c=air_sched_value_cost(t,v);
+  return c.lat?c.unit:op_unit_class(v);
 }
 
 static uint8_t value_reg_class(const AirValue *v, int is_live) {
@@ -2761,8 +2770,8 @@ static inline void sched_issue_advance(SchedIssueState *st, unsigned ready_cyc,
 }
 
 static inline unsigned op_uops(const AirValue *v, const AirSchedTarget *t) {
-  if (t && t->op_costs && t->op_costs[v->op].lat)
-  return t->op_costs[v->op].uops ? (unsigned)t->op_costs[v->op].uops : 1u;
+  AirSchedOpCost c=air_sched_value_cost(t,v);
+  if(c.lat)return c.uops?(unsigned)c.uops:1u;
   return 1u;
 }
 

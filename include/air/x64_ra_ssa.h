@@ -352,6 +352,7 @@ static int x64ra_ranges(X64Ra *p,const AirFunction *f) {
 static int x64ra_roles(const AirFunction *f,unsigned i,X64Layout *l,unsigned *gm,unsigned *xm) {
   const AirValue *v=f->v+i;*gm=*xm=0;
   switch(v->op) {
+  case AIR_WORD_BUILTIN:return !air_word_builtin_is(v,AIR_WORD_OP_POPCNT);
   case AIR_CALL: {
     const AirCall *c=f->calls+v->aux;
     if(f->has_setjmp||c->x64_preserve_none){*gm=0xffffu;*xm=0xffffu;}
@@ -387,8 +388,7 @@ static int x64ra_roles(const AirFunction *f,unsigned i,X64Layout *l,unsigned *gm
   case AIR_FDIV:case AIR_FMA:case AIR_FCMP:case AIR_I2F:case AIR_U2F:case AIR_F2I:
   case AIR_F2U:case AIR_BITCAST_I2F:case AIR_BITCAST_F2I:
   case AIR_FNEG:case AIR_FABS:case AIR_FSQRT:case AIR_FCONVERT:
-  case AIR_X64_ROR_IMM:case AIR_X64_CTZ:case AIR_X64_TZCNT:case AIR_X64_BSR32:
-  case AIR_X64_BSR64:case AIR_X64_BMI:case AIR_X64_CRC32:
+  case AIR_X64_BMI:case AIR_X64_CRC32:
   case AIR_V128_LOAD:case AIR_V128_STORE:case AIR_V128_BIN_RR:case AIR_V128_LANE_RR:
   case AIR_V128_SPLAT_RR:case AIR_V256_FMADD_RR:case AIR_VEC_CMP_MASK:
   case AIR_SVEC_REDUCE:case AIR_V128_BIN_MEM:case AIR_V128_LANE_MEM:

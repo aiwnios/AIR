@@ -6,6 +6,8 @@
 #include "air/bytecode.h"
 #include "air/interpret.h"
 #include "air/text.h"
+#include "air/cpu.h"
+#include "air/isa_features.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -438,7 +440,7 @@ static void udiv_umod_ops(void) {
 static void rotate_immediate_ops(void) {
   AirValue val[]={
     {.op=AIR_ARG,.type=AIR_U64,.imm=0},
-    {.op=AIR_X64_ROR_IMM,.type=AIR_U64,.a=0},
+    {.op=AIR_WORD_BUILTIN,.type=AIR_U64,.a=0,.aux=air_word_builtin_mode(AIR_WORD_OP_ROR,8,5)},
   };
   AirBlock blk[]={{.end=2,.exit=AIR_RET,.result=1}};
   uint8_t abi[]={0};
@@ -446,7 +448,7 @@ static void rotate_immediate_ops(void) {
   const uint64_t xs[]={0,1,UINT64_MAX,UINT64_C(0x8000000000000000),
                        UINT64_C(0x1234567887654321),UINT64_C(0x80000000)};
   for(unsigned w=32;w<=64;w+=32)for(unsigned n=1;n<w;n++){
-    val[1].aux=(int)((w<<8)|n);
+    val[1].aux=air_word_builtin_mode(AIR_WORD_OP_ROR,w/8,n);
     assert(air_valid(&f));
     AirBytecodeBuffer bc={0};AirBytecodeError be={0};
     assert(air_bytecode_encode(&f,&bc,&be)!=AIR_BYTECODE_OK);
@@ -478,7 +480,9 @@ static void rotate_immediate_ops(void) {
 #endif
     air_vm_free(vm);
   }
-  int bad[]={0,32<<8,(32<<8)|32,(64<<8)|64,(16<<8)|1,-1};
+  int bad[]={0,air_word_builtin_mode(AIR_WORD_OP_ROR,4,0),
+    air_word_builtin_mode(AIR_WORD_OP_ROR,4,32),air_word_builtin_mode(AIR_WORD_OP_ROR,8,64),
+    air_word_builtin_mode(AIR_WORD_OP_ROR,2,1),-1};
   for(unsigned k=0;k<AIR_ARRAY_COUNT(bad);k++){
     uint64_t a=1,out=99;val[1].aux=bad[k];
     assert(!air_valid(&f));
@@ -486,10 +490,128 @@ static void rotate_immediate_ops(void) {
   }
 }
 
+/* Exercise every admitted scan width/mode and the former POPCNT contract.
+ * Full VM, direct scalar profile, AIRBC and native code keep distinct gates. */
+static void grouped_word_ops(void) {
+  AirValue val[]={{.op=AIR_ARG,.type=AIR_U64},
+                  {.op=AIR_WORD_BUILTIN,.type=AIR_U64,.a=0}};
+  AirBlock blk[]={{.end=2,.exit=AIR_RET,.result=1}};
+  uint8_t abi[]={0};
+  AirFunction f={AIR_LITERAL(val,blk),.param_f64=abi,.argc=1,.march_explicit=1};
+  const uint64_t xs[]={0,1,UINT64_MAX,0x10000,0x100000000ULL,
+                       0x8000000000000000ULL,0x8765432187654321ULL};
+  unsigned valid_modes=0;
+  for(unsigned kind=0;kind<AIR_WORD_OP_COUNT;kind++)
+    for(unsigned w=1;w<=8;w++)
+      for(unsigned count=0;count<=65;count++)
+        for(unsigned bmi=0;bmi<2;bmi++){
+          val[1].aux=air_word_builtin_mode((AirWordBuiltinKind)kind,w,count)|
+            (bmi?AIR_WORD_BUILTIN_REQUIRE_BMI:0);
+          bool expect=(!bmi&&kind==AIR_WORD_OP_POPCNT&&w==8&&!count) ||
+            (kind==AIR_WORD_OP_CTZ&&!count&&(w==4||w==8||(bmi&&w==2))) ||
+            (!bmi&&kind==AIR_WORD_OP_BSR&&!count&&(w==4||w==8)) ||
+            (!bmi&&kind==AIR_WORD_OP_ROR&&(w==4||w==8)&&count&&count<w*8);
+          assert(air_word_builtin_mode_valid(val[1].aux)==expect);
+          assert(air_valid(&f)==expect);valid_modes+=expect;
+        }
+  assert(valid_modes==102); /* 94 rotates + 5 CTZ + 2 BSR + 1 POPCNT */
+  for(unsigned kind=0;kind<AIR_WORD_OP_ROR;kind++)
+    for(unsigned w=2;w<=8;w*=2)
+      for(unsigned bmi=0;bmi<2;bmi++){
+        val[1].aux=air_word_builtin_mode((AirWordBuiltinKind)kind,w,0)|
+          (bmi?AIR_WORD_BUILTIN_REQUIRE_BMI:0);
+        if(!air_word_builtin_mode_valid(val[1].aux))continue;
+        AirBytecodeBuffer bc={0};AirBytecodeError be={0};
+        assert(air_bytecode_encode(&f,&bc,&be)==AIR_BYTECODE_UNSUPPORTED);
+        air_bytecode_buffer_dispose(&bc);
+        AirInterpretStatus err=AIR_INTERPRET_INVALID;
+        AirVmConfig cfg={.mode=AIR_VM_MODE_INTERPRET};
+        AirBcVm *vm=air_vm_create(&cfg,&err);
+        unsigned idx=0;
+        assert(vm&&err==AIR_INTERPRET_OK);
+        if(kind!=AIR_WORD_OP_POPCNT)
+          assert(air_vm_add_function(vm,&f,"scan",NULL,AIR_U64,&idx)==AIR_INTERPRET_OK);
+#if defined(__linux__) && defined(__x86_64__) && !defined(AIR_INTERPRET_TEST_NO_JIT)
+        size_t code_size=0;
+        void *mem=NULL;
+        if(!bmi||(air_cpu_features()&AIR_CPU_BMI1)){
+          f.target_features=bmi?AIR_FEATURE_BMI1:0;
+          mem=jit(&f,&code_size);
+        }
+        uint64_t (*fn)(uint64_t)=mem;
+#endif
+        for(unsigned k=0;k<AIR_ARRAY_COUNT(xs);k++){
+          uint64_t x=xs[k],word=w==8?x:x&((UINT64_C(1)<<(w*8))-1),want=0,out=0;
+          if(kind==AIR_WORD_OP_BSR&&!word)continue; /* undefined by contract */
+          if(kind==AIR_WORD_OP_POPCNT){
+            for(unsigned bit=0;bit<w*8;bit++)want+=(word>>bit)&1u;
+          }else if(kind==AIR_WORD_OP_CTZ){
+            while(want<w*8&&!((word>>want)&1u))want++;
+          }else for(unsigned bit=0;bit<w*8;bit++)if((word>>bit)&1u)want=bit;
+          if(kind==AIR_WORD_OP_POPCNT)
+            assert(air_interpret_scalar(&f,&x,1,8,&out)==AIR_INTERPRET_OK&&out==want);
+          else {
+            assert(air_interpret_scalar(&f,&x,1,8,&out)==AIR_INTERPRET_UNSUPPORTED);
+            assert(air_vm_exec(vm,idx,&x,1,8,&out,NULL)==AIR_INTERPRET_OK&&out==want);
+          }
+#if defined(__linux__) && defined(__x86_64__) && !defined(AIR_INTERPRET_TEST_NO_JIT)
+          if(fn)assert(fn(x)==want);
+#endif
+        }
+#if defined(__linux__) && defined(__x86_64__) && !defined(AIR_INTERPRET_TEST_NO_JIT)
+        if(mem)munmap(mem,code_size);
+#endif
+        air_vm_free(vm);
+      }
+}
+
+/* One memory-profile record for every published single-function opcode tag.
+ * This intentionally follows the old wire order, NOT enum order. */
+static void historical_wire_tags(void) {
+#define WB(symbol) {.op=AIR_##symbol,.type=AIR_U64,.a=1,.b=2}
+  AirValue v[]={
+    {.op=AIR_NOP,.type=AIR_U64}, {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=1}, {.op=AIR_COPY,.type=AIR_U64,.a=1},
+    {.op=AIR_VGET,.type=AIR_U64}, {.op=AIR_VSET,.type=AIR_U64,.a=2},
+    {.op=AIR_ZERO,.type=AIR_BOOL,.a=1}, {.op=AIR_NEG,.type=AIR_U64,.a=1},
+    {.op=AIR_BNOT,.type=AIR_U64,.a=1},
+    {.op=AIR_SEXT,.type=AIR_U64,.a=1,.aux=1},
+    {.op=AIR_ZEXT,.type=AIR_U64,.a=1,.aux=1},
+    WB(ADD),WB(SUB),WB(MUL),WB(AND),WB(OR),WB(XOR),WB(SHL),WB(SHR),WB(SAR),
+    {.op=AIR_ICMP,.type=AIR_BOOL,.a=1,.b=2,.aux=AIR_CC_EQ},
+    {.op=AIR_SELECT,.type=AIR_U64,.a=20,.b=1,.c=2},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=2,.aux=1},
+    {.op=AIR_STORE,.type=AIR_U64,.a=2,.b=1,.aux=1},
+    WB(UDIV),WB(UMOD),WB(SDIV),WB(SMOD),
+    {.op=AIR_MEMCHR,.type=AIR_U64,.a=2,.b=1,.c=2},
+    {.op=AIR_STRLEN,.type=AIR_U64,.a=2}
+  };
+#undef WB
+  AirBlock blk[]={{.end=AIR_ARRAY_COUNT(v),.exit=AIR_RET,.result=29}};
+  AirVar vars[]={{.type=AIR_U64}};
+  uint8_t abi[]={0};
+  AirFunction f={AIR_LITERAL(v,blk),.vars=vars,.nvars=1,.argc=1,.param_f64=abi};
+  AirBytecodeBuffer b={0};AirBytecodeError e={0};
+  assert(AIR_ARRAY_COUNT(v)==30);
+  assert(air_bytecode_encode_memory(&f,8,&b,&e)==AIR_BYTECODE_OK);
+  size_t records=36+1+13;
+  assert(b.size==records+30*27);
+  for(unsigned i=0;i<30;i++)
+    assert(b.bytes[records+i*27]==i+1&&b.bytes[records+i*27+1]==0);
+  AirBytecodeProgram *p=air_bytecode_decode(b.bytes,b.size,&e);
+  assert(p&&e.status==AIR_BYTECODE_OK);
+  const AirFunction *decoded=air_bytecode_guest_function(p);
+  assert(decoded&&decoded->nv==30);
+  for(unsigned i=0;i<30;i++)assert(decoded->v[i].op==v[i].op);
+  air_bytecode_program_free(p);air_bytecode_buffer_dispose(&b);
+}
+
 int main(void) {
   loop_text();
   word_ops();
   rotate_immediate_ops();
+  grouped_word_ops();
+  historical_wire_tags();
   udiv_umod_ops();
   rejects();
   bytecode_golden();
