@@ -1307,7 +1307,857 @@ static void test_strlen_overwrite(void) {
 #endif
 }
 
+/* Structured memory PRE: two distinct reaching stores, one missing arm,
+ * join-local address rematerialization, and conservative effect vetoes. */
+static void test_spl_memory_pre(void) {
+  for (unsigned mode = 0; mode < 11; mode++) {
+    AirValue v[32]; AirBlock b[4]; unsigned n = 0;
+    AirVar vars[] = {{.type=AIR_U64}};
+    uint8_t pf[2] = {0};
+#define EMIT(...) (v[n] = (AirValue){__VA_ARGS__}, n++)
+    EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=0);
+    unsigned cond = EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=1);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.imm=0,.a=0);
+    unsigned join = mode >= 7 ? 2 : 3;
+    if (mode == 9) {
+      unsigned val=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=77);
+      EMIT(.op=AIR_STORE,.type=AIR_U64,.a=0,.b=val,.aux=8);
+    }
+    b[0] = (AirBlock){.start=0,.end=n,.exit=AIR_JNZ,.result=cond,
+      .target=mode==8 ? 2 : 1,.target_false=mode==8 ? 1 : 2,
+      .flags=AIR_BLOCK_EXPLICIT_FALSE};
+    for (unsigned arm = 1; arm < join; arm++) {
+      unsigned start=n;
+      if (arm == 1 || mode == 0) {
+        unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+        if (mode == 2) {
+          unsigned off=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=8);
+          addr=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=addr,.b=off);
+        }
+        unsigned val=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=11*arm);
+        EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=val,
+             .aux=8|(mode==3 ? AIR_MEM_VOLATILE : 0));
+        if (mode == 4) {
+          /* Partial overlapping store invalidates the available full word. */
+          EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=val,.aux=4);
+        }
+      }
+      b[arm] = (AirBlock){.start=start,.end=n,.exit=AIR_JMP,.target=join};
+    }
+    unsigned start=n;
+    unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+    if (mode == 2) {
+      unsigned off=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=8);
+      addr=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=addr,.b=off);
+    }
+    if (mode == 5) {
+      unsigned val=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=99);
+      EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=val,.aux=8);
+    }
+    unsigned ld=EMIT(.op=AIR_LOAD,.type=AIR_U64,.a=addr,
+                    .aux=8|(mode==6 ? AIR_MEM_VOLATILE : 0));
+    unsigned result=ld;
+    if (mode==10) {
+      unsigned one=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=1);
+      result=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=ld,.b=one);
+    }
+    b[join]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=result};
+    AirFunction f={.v=v,.nv=n,.block=b,.nb=join+1,.vars=vars,.nvars=1,
+      .argc=2,.param_f64=pf,.is_aot=1};
+    assert(air_valid(&f));
+    AirSsa ssa; AirAaFacts fa={0};
+    assert(air_ssa_build(&f,&ssa) && air_aa_facts_build(&f,&fa));
+    int hits=air_spl_mem_pre(&ssa,&fa);
+    assert(hits==(mode<3 || mode>=7));
+    if (mode==7 || mode==8) assert(ssa.nb==4);
+    if (hits && mode!=10) assert(!ssa.flow.reachable[join]);
+    if (mode==10) assert(ssa.flow.reachable[join] && ssa.blocks[join].first_phi);
+    assert(air_ssa_verify(&ssa));
+    AirFunction out;
+    assert(air_ssa_destroy(&ssa,&out) && air_valid(&out));
+    assert(count_op(&out,AIR_LOAD)==(mode==0 || mode==9 ? 0u : 1u));
+#if defined(__linux__) && defined(__x86_64__)
+    for (unsigned c=0;c<2;c++) {
+      uint64_t a[2]={100,200}, z[2]={100,200};
+      uint64_t expected=jit_run2(&f,(uintptr_t)a,c);
+      assert(jit_run2(&out,(uintptr_t)z,c)==expected);
+      assert(!memcmp(a,z,sizeof a));
+    }
+#endif
+    air_ssa_destroy_free(&out); air_aa_facts_dispose(&fa); air_ssa_free(&ssa);
+    AirSsaOptConfig cfg={.max_rounds=1,.enable_spl_mem_pre=1};
+    AirSsaOptStats st={0};
+    int admitted=air_ssa_run_canonical(&f,&cfg,&out,&st);
+    assert(admitted==(mode<3 || mode>=7));
+    if (admitted) {
+      assert(st.spl_mem_pre==1 && air_valid(&out));
+      air_ssa_destroy_free(&out);
+    }
+#undef EMIT
+  }
+}
+
+/* Fully available later reads can be eliminated, but never move a
+ * partial load above an earlier ordinary read or across a volatile read or
+ * write. Test a nontrapping integer prefix separately from address remat. */
+static void test_spl_multiple_reads(void) {
+  for (unsigned mode=0;mode<7;mode++) {
+    AirValue v[80];AirBlock b[4];unsigned n=0;
+    AirVar vars[]={{.type=AIR_U64},{.type=AIR_U64}};
+    uint8_t pf[2]={0};
+#define EMIT(...) (v[n]=(AirValue){__VA_ARGS__},n++)
+    EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=0);
+    unsigned c=EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=1);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.imm=0,.a=0);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.imm=1,.a=c);
+    b[0]=(AirBlock){.start=0,.end=n,.exit=AIR_JNZ,.result=c,.target=1,.target_false=2,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    for (unsigned arm=1;arm<=2;arm++) {
+      unsigned start=n;
+      for (unsigned cell=0;cell<3;cell++) {
+        if ((!cell&&(mode==1||mode==3)) || (!cell&&mode==4&&arm==2) ||
+            (cell==1&&mode==3&&arm==2)) continue;
+        unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+        if (cell) {
+          unsigned off=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=8*cell);
+          addr=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=addr,.b=off);
+        }
+        unsigned k=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=10*arm+cell);
+        EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=k,.aux=8);
+      }
+      b[arm]=(AirBlock){.start=start,.end=n,.exit=AIR_JMP,.target=3};
+    }
+    unsigned start=n,prod=0,ld[3];
+    if (mode==6) {
+      unsigned k=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=3);
+      unsigned x=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+      prod=EMIT(.op=AIR_MUL,.type=AIR_U64,.a=x,.b=k);
+    }
+    for (unsigned cell=0;cell<3;cell++) {
+      unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+      if (cell) {
+        unsigned off=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=8*cell);
+        addr=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=addr,.b=off);
+      }
+      if (mode==5&&cell==1) {
+        unsigned k=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=71);
+        EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=k,.aux=8);
+      }
+      ld[cell]=EMIT(.op=AIR_LOAD,.type=AIR_U64,.a=addr,.aux=8|((mode==2&&!cell)?AIR_MEM_VOLATILE:0));
+    }
+    unsigned result=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=ld[0],.b=ld[1]);
+    result=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=result,.b=ld[2]);
+    if (mode==6) result=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=result,.b=prod);
+    b[3]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=result};
+    AirFunction f={.v=v,.nv=n,.block=b,.nb=4,.vars=vars,.nvars=2,.argc=2,.param_f64=pf,.is_aot=1};
+    AirSsa ssa;AirAaFacts fa={0};
+    assert(air_valid(&f)&&air_ssa_build(&f,&ssa)&&air_aa_facts_build(&f,&fa));
+    const int expected[]={3,2,0,1,1,1,3};
+    int hits=air_spl_mem_pre(&ssa,&fa);
+    assert(hits==expected[mode]&&air_ssa_verify(&ssa));
+    if (mode==0) {
+      assert(!ssa.flow.reachable[3] && ssa.blocks[1].exit==AIR_RET &&
+             ssa.blocks[2].exit==AIR_RET);
+    } else assert(ssa.flow.reachable[3]);
+    AirFunction out;assert(air_ssa_destroy(&ssa,&out)&&air_valid(&out));
+    assert(count_op(&out,AIR_LOAD)==(mode==4?3u:(unsigned)(3-hits)));
+#if defined(__linux__) && defined(__x86_64__)
+    for (unsigned q=0;q<2;q++) {
+      uint64_t a[3]={100,200,300},z[3]={100,200,300};
+      uint64_t result=jit_run2(&f,(uintptr_t)a,q);
+      assert(jit_run2(&out,(uintptr_t)z,q)==result&&!memcmp(a,z,sizeof a));
+    }
+#endif
+    air_ssa_destroy_free(&out);air_aa_facts_dispose(&fa);air_ssa_free(&ssa);
+#undef EMIT
+  }
+}
+
+/* Partial triangle with a terminal scalar suffix. The missing edge should
+ * return directly instead of loading then jumping to the merge. Unrelated
+ * effects, join-local operands, unsupported operations and >2-op suffixes
+ * retain the existing phi path. */
+static void test_spl_partial_return_suffix(void) {
+  for (unsigned mode=0; mode<8; mode++) {
+    AirValue v[32]; AirBlock b[3]; unsigned n=0;
+    AirVar vars[]={{.type=AIR_U64},{.type=AIR_U64}};
+    uint8_t pf[2]={0};
+#define EMIT(...) (v[n]=(AirValue){__VA_ARGS__},n++)
+    unsigned ptr=EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=0);
+    unsigned c=EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=1);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=ptr,.imm=0);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=c,.imm=1);
+    b[0]=(AirBlock){.start=0,.end=n,.exit=AIR_JNZ,.result=c,
+      .target=mode==7?2:1,.target_false=mode==7?1:2,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    unsigned start=n;
+    unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+    unsigned val=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=17);
+    EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=val,.aux=8);
+    b[1]=(AirBlock){.start=start,.end=n,.exit=AIR_JMP,.target=2};
+    start=n;
+    addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+    unsigned x=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+    unsigned load=EMIT(.op=AIR_LOAD,.type=AIR_U64,.a=addr,
+      .aux=8|(mode==6?AIR_MEM_VOLATILE:0));
+    if (mode==4) x=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=99);
+    unsigned ret=EMIT(.op=mode==3?AIR_MUL:AIR_ADD,.type=AIR_U64,.a=load,.b=x);
+    if (mode==1 || mode==2) {
+      ret=EMIT(.op=AIR_XOR,.type=AIR_U64,.a=ret,.b=x);
+      if (mode==2) ret=EMIT(.op=AIR_SUB,.type=AIR_U64,.a=ret,.b=x);
+    }
+    if (mode==5) EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=ret,.aux=8);
+    b[2]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=ret};
+    AirFunction f={.v=v,.nv=n,.block=b,.nb=3,.vars=vars,.nvars=2,
+      .argc=2,.param_f64=pf,.is_aot=1};
+    AirSsa ssa; AirAaFacts fa={0};
+    assert(air_valid(&f) && air_ssa_build(&f,&ssa) && air_aa_facts_build(&f,&fa));
+    int hit=air_spl_mem_pre(&ssa,&fa);
+    int copied=mode<2 || mode==7;
+    assert(hit==(mode!=6));
+    if (copied) {
+      assert(!ssa.flow.reachable[2] && ssa.nb==4);
+      assert(ssa.blocks[1].exit==AIR_RET && ssa.blocks[3].exit==AIR_RET);
+    } else {
+      assert(ssa.flow.reachable[2]);
+      if (hit) assert(ssa.blocks[2].first_phi);
+    }
+    assert(air_ssa_verify(&ssa));
+    AirFunction out;
+    assert(air_ssa_destroy(&ssa,&out) && air_valid(&out));
+    assert(count_op(&out,AIR_LOAD)==1u);
+    assert(count_op(&out,AIR_STORE)==count_op(&f,AIR_STORE));
+#if defined(__linux__) && defined(__x86_64__)
+    for (unsigned k=0;k<8;k++) {
+      uint64_t a=100+k, z=a;
+      uint64_t expected=jit_run2(&f,(uintptr_t)&a,k);
+      assert(jit_run2(&out,(uintptr_t)&z,k)==expected && a==z);
+    }
+#endif
+    air_ssa_destroy_free(&out);
+    air_aa_facts_dispose(&fa);
+    air_ssa_free(&ssa);
+#undef EMIT
+  }
+}
+
+/* Full terminal DAG: two/three fully redundant cells with two arithmetic
+ * nodes. A fourth load, third arithmetic node, unknown arm, volatile
+ * read, join-local computed operand or join store keeps the existing
+ * per-load production rather than duplicating a return DAG. */
+static void test_spl_full_return_dag(void) {
+  for (unsigned mode=0;mode<9;mode++) {
+    AirValue v[96]; AirBlock b[4]; unsigned n=0;
+    AirVar vars[]={{.type=AIR_U64},{.type=AIR_U64}};
+    uint8_t pf[2]={0};
+#define EMIT(...) (v[n]=(AirValue){__VA_ARGS__},n++)
+    unsigned ptr=EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=0);
+    unsigned c=EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=1);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=ptr,.imm=0);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=c,.imm=1);
+    b[0]=(AirBlock){.start=0,.end=n,.exit=AIR_JNZ,.result=c,
+      .target=1,.target_false=2,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    unsigned nc=(mode==0||mode==6)?2u:mode==7?4u:3u;
+    for (unsigned arm=1;arm<=2;arm++) {
+      unsigned start=n;
+      for (unsigned k=0;k<nc;k++) {
+        if (mode==3 && k==1 && arm==2) continue;
+        unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+        if (k) {
+          unsigned off=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=8u*k);
+          addr=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=addr,.b=off);
+        }
+        unsigned val=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=17u*arm+k);
+        EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=val,.aux=8);
+      }
+      b[arm]=(AirBlock){.start=start,.end=n,.exit=AIR_JMP,.target=3};
+    }
+    unsigned start=n,ld[4]={0};
+    for (unsigned k=0;k<nc;k++) {
+      unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+      if (k) {
+        unsigned off=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=8u*k);
+        addr=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=addr,.b=off);
+      }
+      ld[k]=EMIT(.op=AIR_LOAD,.type=AIR_U64,.a=addr,
+        .aux=8|(mode==4 && !k?AIR_MEM_VOLATILE:0));
+    }
+    unsigned x=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+    unsigned ret=EMIT(.op=AIR_MUL,.type=AIR_U64,.a=ld[0],.b=ld[1]);
+    if (mode!=8 && mode!=6) ret=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=ret,.b=nc==2?x:ld[2]);
+    if (mode==2) ret=EMIT(.op=AIR_XOR,.type=AIR_U64,.a=ret,.b=x);
+    if (mode==5) {
+      unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+      EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=ret,.aux=8);
+    }
+    if (mode==6) {
+      unsigned k=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=13);
+      ret=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=ret,.b=k);
+    }
+    if (mode==7) ret=EMIT(.op=AIR_XOR,.type=AIR_U64,.a=ret,.b=ld[3]);
+    b[3]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=ret};
+    AirFunction f={.v=v,.nv=n,.block=b,.nb=4,.vars=vars,.nvars=2,
+      .argc=2,.param_f64=pf,.is_aot=1};
+    AirSsa ssa; AirAaFacts fa={0};
+    assert(air_valid(&f) && air_ssa_build(&f,&ssa) && air_aa_facts_build(&f,&fa));
+    int hit=air_spl_mem_pre(&ssa,&fa);
+    if (mode<2) {
+      assert(hit==(int)nc && !ssa.flow.reachable[3]);
+      assert(ssa.blocks[1].exit==AIR_RET && ssa.blocks[2].exit==AIR_RET);
+    } else {
+      assert(ssa.flow.reachable[3]);
+      if (mode==4) assert(!hit);
+    }
+    assert(air_ssa_verify(&ssa));
+    AirFunction out;
+    assert(air_ssa_destroy(&ssa,&out) && air_valid(&out));
+    if (mode<2) assert(count_op(&out,AIR_LOAD)==0u);
+    assert(count_op(&out,AIR_STORE)==count_op(&f,AIR_STORE));
+#if defined(__linux__) && defined(__x86_64__)
+    for (unsigned k=0;k<8;k++) {
+      uint64_t a[4]={100+k,200+k,300+k,400+k},z[4];
+      memcpy(z,a,sizeof a);
+      uint64_t expected=jit_run2(&f,(uintptr_t)a,k);
+      assert(jit_run2(&out,(uintptr_t)z,k)==expected && !memcmp(a,z,sizeof a));
+    }
+#endif
+    air_ssa_destroy_free(&out);
+    air_aa_facts_dispose(&fa);
+    air_ssa_free(&ssa);
+#undef EMIT
+  }
+}
+
+/* Nested parallel node inside an outer series arm. The intermediate join
+ * has no load: a planned inner phi must nevertheless supply the outer
+ * anticipated load. A missing inner value cannot be assumed available. */
+static void test_spl_nested_memory_pre(void) {
+  for (unsigned mode=0; mode<10; mode++) {
+    AirValue v[64]; AirBlock b[7]; unsigned n=0;
+    AirVar vars[]={{.type=AIR_U64},{.type=AIR_U64}};
+    uint8_t pf[2]={0};
+#define EMIT(...) (v[n]=(AirValue){__VA_ARGS__},n++)
+    EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=0);
+    unsigned c=EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=1);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=c,.imm=1);
+    unsigned one=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=1);
+    unsigned c0=EMIT(.op=AIR_AND,.type=AIR_U64,.a=c,.b=one);
+    b[0]=(AirBlock){.start=0,.end=n,.exit=AIR_JNZ,.result=c0,.target=1,.target_false=5,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    unsigned start=n;
+    unsigned x=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+    unsigned two=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=2);
+    unsigned c1=EMIT(.op=AIR_AND,.type=AIR_U64,.a=x,.b=two);
+    b[1]=(AirBlock){.start=start,.end=n,.exit=AIR_JNZ,.result=c1,.target=2,.target_false=mode==7?4:3,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    for (unsigned arm=2;arm<=3;arm++) {
+      start=n;
+      if (arm==2 || mode<2 || mode==4 || mode==5) {
+        unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+        unsigned val=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=11*arm);
+        EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=val,.aux=8|(mode==3 ? AIR_MEM_VOLATILE:0));
+        if (mode==4 && arm==3) EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=val,.aux=4);
+      }
+      if (mode==7&&arm==3) {
+        unsigned z=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=0);
+        b[arm]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=z};
+      } else b[arm]=(AirBlock){.start=start,.end=n,.exit=AIR_JMP,.target=4};
+    }
+    start=n;
+    if (mode==6) {
+      /* An observable store in the continuation prevents moving the
+       * missing inner read before it, even though its cell is disjoint. */
+      unsigned a=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+      unsigned off=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=8);
+      unsigned q=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=a,.b=off);
+      unsigned k=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=66);
+      EMIT(.op=AIR_STORE,.type=AIR_U64,.a=q,.b=k,.aux=8);
+    }
+    if (mode==9) {
+      unsigned q=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+      unsigned z=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=9);
+      EMIT(.op=AIR_ICMP,.type=AIR_BOOL,.a=q,.b=z,.aux=AIR_CC_ULT);
+    }
+    b[4]=(AirBlock){.start=start,.end=n,.exit=AIR_JMP,.target=6};
+    start=n;
+    if (mode!=1 && mode!=3 && mode!=8) {
+      unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+      unsigned val=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=55);
+      EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=val,.aux=8);
+    }
+    b[5]=(AirBlock){.start=start,.end=n,.exit=AIR_JMP,.target=mode==5 ? 3 : 6};
+    start=n;
+    unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+    unsigned ld=EMIT(.op=AIR_LOAD,.type=AIR_U64,.a=addr,.aux=8);
+    b[6]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=ld};
+    AirFunction f={.v=v,.nv=n,.block=b,.nb=7,.vars=vars,.nvars=2,
+      .argc=2,.param_f64=pf,.is_aot=1};
+    AirSsa ssa; AirAaFacts fa={0};
+    assert(air_valid(&f) && air_ssa_build(&f,&ssa) && air_aa_facts_build(&f,&fa));
+    AirSplMemTree tree;
+    assert(air_spl_mem_region(&ssa,6,&tree)==(mode!=5));
+    if (mode!=5) assert(tree.n==2);
+    int hits=air_spl_mem_pre(&ssa,&fa);
+    assert(hits==(mode!=3 && mode!=5));
+    if (mode<3 || mode==4 || mode>=7) assert(ssa.blocks[4].first_phi);
+    if (mode==6) assert(!ssa.blocks[4].first_phi);
+    if (mode==7) assert(ssa.nb==8);
+    assert(air_ssa_verify(&ssa));
+    AirFunction out;
+    assert(air_ssa_destroy(&ssa,&out) && air_valid(&out));
+    assert(count_op(&out,AIR_LOAD)==(mode==0 ? 0u : mode==8 ? 2u : 1u));
+#if defined(__linux__) && defined(__x86_64__)
+    for (unsigned c=0;c<4;c++) {
+      uint64_t a[2]={100,200},z[2]={100,200};
+      assert(jit_run2(&out,(uintptr_t)z,c)==jit_run2(&f,(uintptr_t)a,c));
+      assert(!memcmp(a,z,sizeof a));
+    }
+#endif
+    air_ssa_destroy_free(&out);air_aa_facts_dispose(&fa);air_ssa_free(&ssa);
+#undef EMIT
+  }
+}
+
+/* LOOP production: reuse the exact memory value from the previous
+ * iteration, while an entry guard protects a potentially trapping load. */
+static void test_spl_loop_memory_pre(void) {
+  for (unsigned mode=0;mode<8;mode++) {
+    AirValue v[48]; AirBlock b[5]; unsigned n=0;
+    AirVar vars[]={{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64}};
+    uint8_t pf[2]={0};
+#define EMIT(...) (v[n]=(AirValue){__VA_ARGS__},n++)
+    EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=0);
+    unsigned c=EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=1);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=c,.imm=1);
+    if (mode==1) {
+      unsigned ten=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=10);
+      EMIT(.op=AIR_STORE,.type=AIR_U64,.a=0,.b=ten,.aux=8);
+    }
+    unsigned exit=mode==5?3:2, zero=exit+1;
+    b[0]=(AirBlock){.start=0,.end=n,.exit=AIR_JNZ,.result=c,.target=1,.target_false=zero,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    unsigned start=n;
+    unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+    unsigned ld=EMIT(.op=AIR_LOAD,.type=AIR_U64,.a=addr,.aux=8);
+    unsigned one=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=1);
+    unsigned two=mode>=6 ? EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=2) : one;
+    unsigned next=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=ld,.b=one);
+    unsigned orig_next=next, old_use=UINT_MAX;
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=next,.imm=2);
+    if (mode==5) {
+      b[1]=(AirBlock){.start=start,.end=n,.exit=AIR_JMP,.target=2};
+      start=n;
+      addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+      next=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=2);
+      one=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=1);
+    }
+    EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=next,.aux=8);
+    if (mode>=6) {
+      old_use=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=ld,.b=mode==6?two:next);
+      EMIT(.op=AIR_VSET,.type=AIR_U64,.a=old_use,.imm=2);
+    }
+    if (mode==2) EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=next,.aux=4);
+    if (mode==3) EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=next,.aux=8|AIR_MEM_VOLATILE);
+    if (mode==4) {
+      unsigned eight=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=8);
+      unsigned p=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=addr,.b=eight);
+      EMIT(.op=AIR_VSET,.type=AIR_U64,.a=p,.imm=0);
+    }
+    unsigned count=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+    unsigned dec=EMIT(.op=AIR_SUB,.type=AIR_U64,.a=count,.b=one);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=dec,.imm=1);
+    b[mode==5?2:1]=(AirBlock){.start=start,.end=n,.exit=AIR_JNZ,.result=dec,.target=1,.target_false=exit,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    start=n;
+    unsigned result=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=2);
+    b[exit]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=result};
+    start=n;
+    unsigned z=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=0);
+    b[zero]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=z};
+    AirFunction f={.v=v,.nv=n,.block=b,.nb=zero+1,.vars=vars,.nvars=3,
+      .argc=2,.param_f64=pf,.is_aot=1};
+    AirSsa ssa;AirAaFacts fa={0};
+    assert(air_valid(&f) && air_ssa_build(&f,&ssa) && air_aa_facts_build(&f,&fa));
+    int hits=air_spl_mem_loop_pre(&ssa,&fa);
+    assert(hits==(mode==0 || mode==1 || mode==5 || mode>=6));
+    if(mode>=6){
+      unsigned pos=0, newpos=0, usepos=0;
+      for(AirValueId id=ssa.blocks[1].first_inst;id;id=ssa.vals[id].next){
+        pos++;
+        if(ssa.vals[id].orig_id==orig_next+1u)newpos=pos;
+        if(ssa.vals[id].orig_id==old_use+1u)usepos=pos;
+      }
+      assert(newpos && usepos && ((usepos<newpos)==(mode==6)));
+    }
+    assert(air_ssa_verify(&ssa));
+    AirFunction out;
+    assert(air_ssa_destroy(&ssa,&out) && air_valid(&out));
+    assert(count_op(&out,AIR_LOAD)==(mode==1?0u:1u));
+    if (mode==0 || mode==5) assert(ssa.nb==f.nb+1u);
+#if defined(__linux__) && defined(__x86_64__)
+    if (mode!=1) assert(jit_run2(&out,0,0)==0);
+    for (unsigned nc=0;nc<8;nc++) {
+      uint64_t a[8],cbuf[8];for(unsigned j=0;j<8;j++)a[j]=cbuf[j]=100+j;
+      uint64_t expected=jit_run2(&f,(uintptr_t)a,nc);
+      assert(jit_run2(&out,(uintptr_t)cbuf,nc)==expected);
+      assert(!memcmp(a,cbuf,sizeof a));
+    }
+#endif
+    air_ssa_destroy_free(&out);air_aa_facts_dispose(&fa);air_ssa_free(&ssa);
+#undef EMIT
+  }
+}
+
+/* Nested returning parallel region: the two reaching cells may carry
+ * different stores or one transparent arm. Statically unknown writes must
+ * still reject the loop PRE. The zero-trip path never loads the pointer. */
+static void test_spl_nested_loop_memory_pre(void) {
+  for (unsigned mode=0;mode<4;mode++) {
+    AirValue v[64];AirBlock b[7];unsigned n=0;
+    AirVar vars[]={{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64}};
+    uint8_t pf[2]={0};
+#define EMIT(...) (v[n]=(AirValue){__VA_ARGS__},n++)
+    EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=0);
+    unsigned c=EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=1);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=c,.imm=1);
+    b[0]=(AirBlock){.start=0,.end=n,.exit=AIR_JNZ,.result=c,.target=1,.target_false=6,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    unsigned start=n;
+    unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+    unsigned ld=EMIT(.op=AIR_LOAD,.type=AIR_U64,.a=addr,.aux=8);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=ld,.imm=2);
+    unsigned count=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+    unsigned one=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=1);
+    unsigned cond=EMIT(.op=AIR_AND,.type=AIR_U64,.a=count,.b=one);
+    b[1]=(AirBlock){.start=start,.end=n,.exit=AIR_JNZ,.result=cond,.target=2,.target_false=3,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    for (unsigned arm=2;arm<=3;arm++) {
+      start=n;
+      if (arm==2||mode!=1) {
+        addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+        unsigned old=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=2);
+        unsigned k=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=arm);
+        unsigned next=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=old,.b=k);
+        EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=next,.aux=(mode==3&&arm==3?4:8)|(mode==2&&arm==3?AIR_MEM_VOLATILE:0));
+      }
+      b[arm]=(AirBlock){.start=start,.end=n,.exit=AIR_JMP,.target=4};
+    }
+    start=n;
+    count=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+    one=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=1);
+    unsigned dec=EMIT(.op=AIR_SUB,.type=AIR_U64,.a=count,.b=one);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=dec,.imm=1);
+    b[4]=(AirBlock){.start=start,.end=n,.exit=AIR_JNZ,.result=dec,.target=1,.target_false=5,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    start=n;
+    unsigned result=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=2);
+    b[5]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=result};
+    start=n;
+    unsigned zero=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=0);
+    b[6]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=zero};
+    AirFunction f={.v=v,.nv=n,.block=b,.nb=7,.vars=vars,.nvars=3,.argc=2,.param_f64=pf,.is_aot=1};
+    AirSsa ssa;AirAaFacts fa={0};
+    assert(air_valid(&f)&&air_ssa_build(&f,&ssa)&&air_aa_facts_build(&f,&fa));
+    AirSplMemLoop region;
+    assert(air_spl_mem_loop_region(&ssa,1,&region)&&region.tree.n==1);
+    int hits=air_spl_mem_loop_pre(&ssa,&fa);
+    assert(hits==(mode<2)&&air_ssa_verify(&ssa));
+    if (hits) assert(ssa.blocks[4].first_phi&&ssa.nb==8);
+    AirFunction out;assert(air_ssa_destroy(&ssa,&out)&&air_valid(&out));
+    assert(count_op(&out,AIR_LOAD)==1u);
+#if defined(__linux__) && defined(__x86_64__)
+    assert(jit_run2(&out,0,0)==0);
+    for (unsigned q=0;q<12;q++) {
+      uint64_t a=100,z=100;
+      uint64_t expected=jit_run2(&f,(uintptr_t)&a,q);
+      assert(jit_run2(&out,(uintptr_t)&z,q)==expected&&a==z);
+    }
+#endif
+    air_ssa_destroy_free(&out);air_aa_facts_dispose(&fa);air_ssa_free(&ssa);
+#undef EMIT
+  }
+}
+
+/* The next header read may be placed on a missing inner edge only when
+ * the returning suffix is pure and must reach that header. If the latch
+ * can exit or the continuation performs a write, leave it in place. */
+static void test_spl_partial_nested_loop(void) {
+  for (unsigned mode=0;mode<3;mode++) {
+    AirValue v[80];AirBlock b[8];unsigned n=0;
+    AirVar vars[]={{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64}};
+    uint8_t pf[2]={0};
+#define EMIT(...) (v[n]=(AirValue){__VA_ARGS__},n++)
+    EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=0);
+    unsigned c=EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=1);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=c,.imm=1);
+    b[0]=(AirBlock){.start=0,.end=n,.exit=AIR_JNZ,.result=c,.target=1,.target_false=7,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    unsigned start=n,addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+    unsigned ld=EMIT(.op=AIR_LOAD,.type=AIR_U64,.a=addr,.aux=8);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=ld,.imm=2);
+    unsigned cnt=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+    b[1]=(AirBlock){.start=start,.end=n,.exit=AIR_JNZ,.result=cnt,.target=2,.target_false=6,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    start=n;
+    cnt=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+    unsigned one=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=1);
+    unsigned cond=EMIT(.op=AIR_AND,.type=AIR_U64,.a=cnt,.b=one);
+    b[2]=(AirBlock){.start=start,.end=n,.exit=AIR_JNZ,.result=cond,.target=3,.target_false=4,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    for (unsigned arm=3;arm<=4;arm++) {
+      start=n;
+      addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+      unsigned old=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=2);
+      unsigned k=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=arm);
+      unsigned val=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=old,.b=k);
+      /* The partial write is an unknown full-cell definition; the missing
+       * input can be loaded after it, not before it. */
+      EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=val,.aux=arm==4?4:8);
+      b[arm]=(AirBlock){.start=start,.end=n,.exit=AIR_JMP,.target=5};
+    }
+    start=n;
+    if (mode==1) {
+      addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+      unsigned off=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=8);
+      unsigned a2=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=addr,.b=off);
+      unsigned val=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=42);
+      EMIT(.op=AIR_STORE,.type=AIR_U64,.a=a2,.b=val,.aux=8);
+    }
+    cnt=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+    one=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=1);
+    unsigned dec=EMIT(.op=AIR_SUB,.type=AIR_U64,.a=cnt,.b=one);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=dec,.imm=1);
+    b[5]=(AirBlock){.start=start,.end=n,.exit=mode==2?AIR_JNZ:AIR_JMP,
+      .result=dec,.target=1,.target_false=6,.flags=mode==2?AIR_BLOCK_EXPLICIT_FALSE:0};
+    start=n;
+    unsigned result=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=2);
+    b[6]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=result};
+    start=n;
+    unsigned zero=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=0);
+    b[7]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=zero};
+    AirFunction f={.v=v,.nv=n,.block=b,.nb=8,.vars=vars,.nvars=3,.argc=2,.param_f64=pf,.is_aot=1};
+    AirSsa ssa;AirAaFacts fa={0};
+    assert(air_valid(&f)&&air_ssa_build(&f,&ssa)&&air_aa_facts_build(&f,&fa));
+    AirSplMemLoop region;
+    assert(air_spl_mem_loop_region(&ssa,1,&region)&&region.tree.n==1);
+    int hits=air_spl_mem_loop_pre(&ssa,&fa);
+    assert(hits==(mode==0)&&air_ssa_verify(&ssa));
+    AirFunction out;assert(air_ssa_destroy(&ssa,&out)&&air_valid(&out));
+    assert(count_op(&out,AIR_LOAD)==(mode==0?2u:1u));
+#if defined(__linux__) && defined(__x86_64__)
+    assert(jit_run2(&out,0,0)==0);
+    for (unsigned q=0;q<12;q++) {
+      uint64_t a[2]={UINT64_C(0x1234567800000000)+100,200},z[2]={a[0],a[1]};
+      uint64_t expected=jit_run2(&f,(uintptr_t)a,q);
+      assert(jit_run2(&out,(uintptr_t)z,q)==expected&&!memcmp(a,z,sizeof a));
+    }
+#endif
+    air_ssa_destroy_free(&out);air_aa_facts_dispose(&fa);air_ssa_free(&ssa);
+#undef EMIT
+  }
+}
+
+/* Multiple loop-header reads: only the first may materialize a new
+ * initial/backedge load. Later fully available invariant cells can still
+ * be carried past an ordinary retained read. */
+static void test_spl_multiple_loop_reads(void) {
+  for (unsigned mode=0;mode<5;mode++) {
+    AirValue v[96]; AirBlock b[4]; unsigned n=0;
+    AirVar vars[]={{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64}};
+    uint8_t pf[2]={0};
+#define EMIT(...) (v[n]=(AirValue){__VA_ARGS__},n++)
+    EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=0);
+    unsigned c=EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=1);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=c,.imm=1);
+    for (unsigned k=0;k<3;k++) {
+      if ((!k&&(mode==1||mode==2||mode==4)) || (k==1&&mode==4)) continue;
+      unsigned addr=0;
+      if (k) {
+        unsigned off=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=8*k);
+        addr=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=0,.b=off);
+      }
+      unsigned k0=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=10+k);
+      EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=k0,.aux=8);
+    }
+    /* The fixture calls with at least one iteration; preheader stores are
+     * part of the original program, so it deliberately has no NULL case. */
+    b[0]=(AirBlock){.start=0,.end=n,.exit=AIR_JMP,.target=1};
+    unsigned start=n,addr[3],ld[3];
+    for (unsigned k=0;k<3;k++) {
+      addr[k]=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+      if (k) {
+        unsigned off=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=8*k);
+        addr[k]=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=addr[k],.b=off);
+      }
+      ld[k]=EMIT(.op=AIR_LOAD,.type=AIR_U64,.a=addr[k],.aux=8|((mode==3&&!k)?AIR_MEM_VOLATILE:0));
+    }
+    unsigned a=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=ld[0],.b=ld[1]);
+    unsigned sum=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=a,.b=ld[2]);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=sum,.imm=2);
+    unsigned one=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=1);
+    for (unsigned k=0;k<3;k++) {
+      unsigned next=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=ld[k],.b=one);
+      EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr[k],.b=next,.aux=((mode==2||mode==4)&&!k)?4:8);
+    }
+    unsigned count=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+    unsigned dec=EMIT(.op=AIR_SUB,.type=AIR_U64,.a=count,.b=one);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=dec,.imm=1);
+    b[1]=(AirBlock){.start=start,.end=n,.exit=AIR_JNZ,.result=dec,.target=1,.target_false=2,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    start=n;
+    unsigned result=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=2);
+    b[2]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=result};
+    AirFunction f={.v=v,.nv=n,.block=b,.nb=3,.vars=vars,.nvars=3,.argc=2,.param_f64=pf,.is_aot=1};
+    AirSsa ssa;AirAaFacts fa={0};
+    assert(air_valid(&f)&&air_ssa_build(&f,&ssa)&&air_aa_facts_build(&f,&fa));
+    const int expected[]={3,1,2,0,1};
+    int hits=air_spl_mem_loop_pre(&ssa,&fa);
+    assert(hits==expected[mode]&&air_ssa_verify(&ssa));
+    AirFunction out;assert(air_ssa_destroy(&ssa,&out)&&air_valid(&out));
+    assert(count_op(&out,AIR_LOAD)==(mode==1?3u:(unsigned)(3-hits)));
+#if defined(__linux__) && defined(__x86_64__)
+    for (unsigned q=1;q<=12;q++) {
+      uint64_t a[3]={UINT64_C(0x1234567800000000)+100,200,300},z[3]={a[0],a[1],a[2]};
+      uint64_t expect=jit_run2(&f,(uintptr_t)a,q);
+      assert(jit_run2(&out,(uintptr_t)z,q)==expect&&!memcmp(a,z,sizeof a));
+    }
+#endif
+    air_ssa_destroy_free(&out);air_aa_facts_dispose(&fa);air_ssa_free(&ssa);
+#undef EMIT
+  }
+}
+
+/* Top-tested C-style loop with a read in the entered body, not the
+ * header. Initial seed is guarded when missing, and zero trips with NULL
+ * never load. Known initial writes need no cloned guard. Both test
+ * polarities and a nested update diamond share the same header phi. */
+static void test_spl_top_tested_loop(void) {
+  for (unsigned mode=0;mode<6;mode++) {
+    AirValue v[96];AirBlock b[7];unsigned n=0;
+    AirVar vars[]={{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64}};
+    uint8_t pf[2]={0};
+#define EMIT(...) (v[n]=(AirValue){__VA_ARGS__},n++)
+    EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=0);
+    unsigned c=EMIT(.op=AIR_ARG,.type=AIR_U64,.imm=1);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=c,.imm=1);
+    unsigned z=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=0);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=z,.imm=2);
+    if (mode==1) {
+      unsigned init=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=10);
+      EMIT(.op=AIR_STORE,.type=AIR_U64,.a=0,.b=init,.aux=8);
+    }
+    b[0]=(AirBlock){.start=0,.end=n,.exit=mode==3?AIR_NEXT:AIR_JMP,.target=1};
+    unsigned start=n,exit=mode==4?6:3;
+    unsigned cnt=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+    unsigned cond=cnt;
+    if (mode==2) {
+      unsigned a=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+      unsigned off=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=8);
+      unsigned p=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=a,.b=off);
+      EMIT(.op=AIR_LOAD,.type=AIR_U64,.a=p,.aux=8|AIR_MEM_VOLATILE);
+    }
+    if (mode==5) cond=EMIT(.op=AIR_ZERO,.type=AIR_BOOL,.a=cnt);
+    b[1]=(AirBlock){.start=start,.end=n,.exit=AIR_JNZ,.result=cond,
+      .target=mode==5?exit:2,.target_false=mode==5?2:exit,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    start=n;
+    unsigned addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+    unsigned ld=EMIT(.op=AIR_LOAD,.type=AIR_U64,.a=addr,.aux=8);
+    unsigned sum=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=2);
+    unsigned s=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=sum,.b=ld);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=s,.imm=2);
+    unsigned one=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=1);
+    if (mode==4) {
+      EMIT(.op=AIR_VSET,.type=AIR_U64,.a=ld,.imm=3);
+      cnt=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+      unsigned choice=EMIT(.op=AIR_AND,.type=AIR_U64,.a=cnt,.b=one);
+      b[2]=(AirBlock){.start=start,.end=n,.exit=AIR_JNZ,.result=choice,.target=3,.target_false=4,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+      for (unsigned arm=3;arm<=4;arm++) {
+        start=n;
+        addr=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=0);
+        unsigned old=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=3);
+        unsigned k=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=arm);
+        unsigned update=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=old,.b=k);
+        EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=update,.aux=8);
+        b[arm]=(AirBlock){.start=start,.end=n,.exit=AIR_JMP,.target=5};
+      }
+      start=n;one=EMIT(.op=AIR_IMM,.type=AIR_U64,.imm=1);
+    } else {
+      unsigned update=EMIT(.op=AIR_ADD,.type=AIR_U64,.a=ld,.b=one);
+      EMIT(.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=update,.aux=8);
+    }
+    cnt=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=1);
+    unsigned dec=EMIT(.op=AIR_SUB,.type=AIR_U64,.a=cnt,.b=one);
+    EMIT(.op=AIR_VSET,.type=AIR_U64,.a=dec,.imm=1);
+    b[mode==4?5:2]=(AirBlock){.start=start,.end=n,.exit=AIR_JMP,.target=1};
+    start=n;
+    unsigned ret=EMIT(.op=AIR_VGET,.type=AIR_U64,.imm=2);
+    b[exit]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=ret};
+    AirFunction f={.v=v,.nv=n,.block=b,.nb=exit+1u,.vars=vars,.nvars=4,.argc=2,.param_f64=pf,.is_aot=1};
+    AirSsa ssa;AirAaFacts fa={0};
+    assert(air_valid(&f)&&air_ssa_build(&f,&ssa)&&air_aa_facts_build(&f,&fa));
+    int hits=air_spl_mem_loop_pre(&ssa,&fa);
+    assert(hits==(mode!=2)&&air_ssa_verify(&ssa));
+    if (hits) assert(ssa.nb==f.nb+(mode==1?0u:3u));
+    AirFunction out;assert(air_ssa_destroy(&ssa,&out)&&air_valid(&out));
+    assert(count_op(&out,AIR_LOAD)==(mode==1?0u:mode==2?2u:1u));
+#if defined(__linux__) && defined(__x86_64__)
+    if (mode!=1&&mode!=2) assert(jit_run2(&out,0,0)==0);
+    for (unsigned q=0;q<12;q++) {
+      uint64_t a[2]={100,200},z[2]={100,200};
+      uint64_t expect=jit_run2(&f,(uintptr_t)a,q);
+      assert(jit_run2(&out,(uintptr_t)z,q)==expect&&!memcmp(a,z,sizeof a));
+    }
+#endif
+    air_ssa_destroy_free(&out);air_aa_facts_dispose(&fa);air_ssa_free(&ssa);
+#undef EMIT
+  }
+}
+
+/* The native return may reuse only the exact 64-bit literal materialized
+ * by the last store, never a different value or a clobbered temporary. */
+static void test_spl_terminal_store_literal(void) {
+#if defined(__linux__) && defined(__x86_64__)
+  const uint64_t magic=UINT64_C(0x1122334455667788), other=UINT64_C(0x8877665544332211);
+  uint8_t pf[1]={0};
+  for (unsigned mode=0;mode<3;mode++) {
+    AirValue v[]={
+      {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=magic},
+      {.op=AIR_STORE,.type=AIR_U64,.a=0,.b=1,.aux=8},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=other},
+      {.op=AIR_STORE,.type=AIR_U64,.a=0,.b=3,.aux=8},
+    };
+    unsigned n=mode==0?3:mode==1?4:5;
+    AirBlock b[]={{.start=0,.end=n,.exit=AIR_RET,.result=mode==1?3:1}};
+    AirFunction f={.v=v,.nv=n,.block=b,.nb=1,.argc=1,.param_f64=pf,.is_aot=1};
+    assert(air_valid(&f));
+    const char *old=getenv("AIR_SSA_SPL_MEM_PRE_TRIAL"); char *saved=old?strdup(old):NULL;
+    assert(!setenv("AIR_SSA_SPL_MEM_PRE_TRIAL","1",1));
+    uint64_t x=0;
+    assert(jit_run2(&f,(uintptr_t)&x,0)==(mode==1?other:magic));
+    assert(x==(mode==2?other:magic));
+    if (mode==0) {
+      AirMachineCode mc={0};assert(air_compile_copy(AIR_TARGET_X64_SYSV,&f,&mc));
+      unsigned literal_copies=0;
+      for (unsigned i=0;i+10u<=mc.size;i++) {
+        uint64_t bits=0;memcpy(&bits,mc.bytes+i+2u,8u);
+        if ((mc.bytes[i]&0xf8u)==0x48u && (mc.bytes[i+1u]&0xf8u)==0xb8u && bits==magic)
+          literal_copies++;
+      }
+      assert(literal_copies==1u);
+      air_machine_code_dispose(&mc);
+    }
+    if(saved){assert(!setenv("AIR_SSA_SPL_MEM_PRE_TRIAL",saved,1));free(saved);}
+    else assert(!unsetenv("AIR_SSA_SPL_MEM_PRE_TRIAL"));
+  }
+#endif
+}
+
 int main(void) {
+  test_spl_terminal_store_literal();
+  test_spl_loop_memory_pre();
+  test_spl_nested_loop_memory_pre();
+  test_spl_partial_nested_loop();
+  test_spl_multiple_loop_reads();
+  test_spl_top_tested_loop();
+  test_spl_nested_memory_pre();
+  test_spl_memory_pre();
+  test_spl_partial_return_suffix();
+  test_spl_full_return_dag();
+  test_spl_multiple_reads();
   test_strlen_overwrite();
   test_frame_loop_cells();
   test_memory_summary_store_bounds();

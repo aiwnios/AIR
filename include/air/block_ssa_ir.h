@@ -478,6 +478,46 @@ static inline int air_ssa_rebuild_flow(AirSsa *ssa) {
   return 1;
 }
 
+/* Rebuild a live phi after CFG edges have been removed or redirected.
+ * Reverse CSR visits predecessors in forward-edge order. A redirect can
+ * permute that order relative to the old phi slice, so consuming old inputs
+ * in place must preserve the displaced, not-yet-consumed input. Parallel
+ * edges from one predecessor carry the same SSA slot value, but each must
+ * retain its distinct forward edge number for phi lowering.
+ * On an incomplete or ambiguous remap, the caller must discard this SSA. */
+static inline int air_ssa_remap_phi_inputs(AirSsa *ssa, AirSsaVal *pv,
+                                           AirBlockId block) {
+  const AirFlow *g = &ssa->flow;
+  AirSsaPhiArg *args = ssa->phi_args + pv->arg_first;
+  uint32_t w = 0, prev_pred = AIR_FLOW_NONE, next_edge = 0;
+  for (unsigned j = g->roff[block]; j < g->roff[block + 1u]; j++) {
+    AirBlockId pred = g->from[j];
+    if (!g->reachable[pred]) continue;
+    if (w >= pv->arg_count) return -1;
+    uint32_t k = w;
+    AirValueId value = 0;
+    /* Even when SCCP removes a parallel edge, all old inputs from
+     * that predecessor must agree. Do not select an arbitrary value. */
+    for (uint32_t t = w; t < pv->arg_count; t++) {
+      if (args[t].pred != pred) continue;
+      AirValueId v = air_ssa_root(ssa, args[t].val);
+      if (!v || (value && v != value)) return -1;
+      if (!value) { value = v; k = t; }
+    }
+    if (!value) return -1;
+    if (pred != prev_pred) next_edge = g->off[pred];
+    while (next_edge < g->off[pred + 1u] && g->to[next_edge] != block)
+      next_edge++;
+    if (next_edge == g->off[pred + 1u]) return -1;
+    args[k] = args[w];
+    args[w++] = (AirSsaPhiArg){.pred = pred, .edge = next_edge++, .val = value};
+    prev_pred = pred;
+  }
+  if (!w) return -1;
+  pv->arg_count = w;
+  return (int)w;
+}
+
 /* ---------------------------------------------------------------------------
  * On-Demand Def-Use Chains
  * ------------------------------------------------------------------------- */

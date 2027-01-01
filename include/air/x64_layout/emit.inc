@@ -5425,8 +5425,21 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         } else if (!(L->void_return && f->v[b->result].op==AIR_IMM &&
                      f->v[b->result].type==AIR_U64 && !f->v[b->result].imm &&
                      f->v[b->result].symbol_kind==AIR_SYMBOL_NONE)) {
-          unsigned gr = x64_read_gpr(s, f, a, L, b->result, ret_g);
-          AirType rt = f->v[b->result].type;
+          const AirValue *rv = &f->v[b->result];
+          /* Terminal PRE can return the exact literal just materialized for
+           * a preceding store. The existing per-block scratch witness proves
+           * that no machine byte has intervened and the store did not clobber
+           * its source. A native residency home other than tmp0, 32-bit
+           * normalization, symbolic values and raw labels are not admitted. */
+          int reuse_store = store_literal.return_proven && store_literal.end == s->len &&
+              rv->op == AIR_IMM && air_int_width(rv->type) == 64u &&
+              rv->symbol_kind == AIR_SYMBOL_NONE && rv->imm == store_literal.bits;
+          if (reuse_store) {
+            const char *trial = getenv("AIR_SSA_SPL_MEM_PRE_TRIAL");
+            reuse_store = trial && !strcmp(trial, "1");
+          }
+          unsigned gr = reuse_store ? L->tmp0 : x64_read_gpr(s, f, a, L, b->result, ret_g);
+          AirType rt = rv->type;
           if (rt == AIR_I32 && !x64_val_already_sext(f, b->result, 4))
           x64_sext(s, ret_g, gr, 4);
           else if (rt == AIR_U32 && !x64_val_already_zext(f, b->result, 4))

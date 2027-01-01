@@ -43,6 +43,9 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     AirPassState pre_ps;
     air_pass_state_init(&pre_ps, f);
     AirSsaOptConfig cfg = air_ssa_opt_config_default();
+    const char *spl_trial = getenv("AIR_SSA_SPL_MEM_PRE_TRIAL");
+    cfg.enable_spl_mem_pre = spl_trial && !strcmp(spl_trial, "1") &&
+        !(f->x64_opt_flags & AIR_X64_OPT_NO_CFG_CLEANUP);
 #if !AIR_X64_WIN64
     const char *lc_trial = getenv("AIR_SSA_FRAME_LOOP_CELLS_TRIAL");
     /* Only the marked native C O3/aggressive route defaults on.

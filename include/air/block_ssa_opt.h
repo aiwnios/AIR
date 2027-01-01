@@ -14,6 +14,7 @@
 #pragma once
 
 #include "block_mem_opt.h"
+#include "block_spl_mem_pre.h"
 
 typedef struct {
   unsigned max_rounds;     /* 0 defaults to 2 */
@@ -22,6 +23,7 @@ typedef struct {
   int enable_mem_opt;      /* 1 = enabled */
   int enable_licm;         /* 1 = enabled */
   int enable_licm_loads;   /* 1 = hoist proven-safe loop-invariant loads */
+  int enable_spl_mem_pre; /* explicit structured region trial */
   int enable_frame_loop_cells; /* explicit native frame cell forwarding trial */
 } AirSsaOptConfig;
 
@@ -40,6 +42,8 @@ typedef struct {
   unsigned licm_splits;
   unsigned interval_guards;
   unsigned frame_loop_cells;
+  unsigned spl_mem_pre;
+  unsigned spl_mem_loop;
 } AirSsaOptStats;
 
 static inline AirSsaOptConfig air_ssa_opt_config_default(void) {
@@ -211,46 +215,6 @@ static inline unsigned air_ssa_switch_ordinal(const AirSsa *ssa,
     if ((uint64_t)(key - c->key) <= c->span) return 1u + j;
   }
   return 0u; /* default is first in forward CSR */
-}
-
-/* Rebuild a live phi after CFG edges have been removed or redirected.
- * Reverse CSR visits predecessors in forward-edge order. A redirect can
- * permute that order relative to the old phi slice, so consuming old inputs
- * in place must preserve the displaced, not-yet-consumed input. Parallel
- * edges from one predecessor carry the same SSA slot value, but each must
- * retain its distinct forward edge number for phi lowering.
- * On an incomplete or ambiguous remap, the caller must discard this SSA. */
-static inline int air_ssa_remap_phi_inputs(AirSsa *ssa, AirSsaVal *pv,
-                                           AirBlockId block) {
-  const AirFlow *g = &ssa->flow;
-  AirSsaPhiArg *args = ssa->phi_args + pv->arg_first;
-  uint32_t w = 0, prev_pred = AIR_FLOW_NONE, next_edge = 0;
-  for (unsigned j = g->roff[block]; j < g->roff[block + 1u]; j++) {
-    AirBlockId pred = g->from[j];
-    if (!g->reachable[pred]) continue;
-    if (w >= pv->arg_count) return -1;
-    uint32_t k = w;
-    AirValueId value = 0;
-    /* Even when SCCP removes a parallel edge, all old inputs from
-     * that predecessor must agree. Do not select an arbitrary value. */
-    for (uint32_t t = w; t < pv->arg_count; t++) {
-      if (args[t].pred != pred) continue;
-      AirValueId v = air_ssa_root(ssa, args[t].val);
-      if (!v || (value && v != value)) return -1;
-      if (!value) { value = v; k = t; }
-    }
-    if (!value) return -1;
-    if (pred != prev_pred) next_edge = g->off[pred];
-    while (next_edge < g->off[pred + 1u] && g->to[next_edge] != block)
-      next_edge++;
-    if (next_edge == g->off[pred + 1u]) return -1;
-    args[k] = args[w];
-    args[w++] = (AirSsaPhiArg){.pred = pred, .edge = next_edge++, .val = value};
-    prev_pred = pred;
-  }
-  if (!w) return -1;
-  pv->arg_count = w;
-  return (int)w;
 }
 
 static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
@@ -2179,7 +2143,7 @@ static inline int air_ssa_optimize_borrowed_impl(AirSsa *ssa,
   AirAaFacts fa_local = {0};
   const AirAaFacts *fa_ptr = NULL;
   int own_fa = 0;
-  if (c.enable_mem_opt || c.enable_licm_loads) {
+  if (c.enable_mem_opt || c.enable_licm_loads || c.enable_spl_mem_pre) {
     if (borrowed_fa) {
       fa_ptr = borrowed_fa;
     } else if (ssa->src && air_aa_facts_build(ssa->src, &fa_local)) {
@@ -2308,6 +2272,24 @@ static inline int air_ssa_optimize_borrowed_impl(AirSsa *ssa,
       if(freshly_pruned)*freshly_pruned=1;
     }
   }
+  /* PRE can split a critical edge of a triangular region. Run it last so
+   * loop and other analyses never consume a stale original block map. */
+  if (c.enable_spl_mem_pre) {
+    int n = air_spl_mem_pre(ssa, fa_ptr);
+    int loops = n < 0 ? -1 : air_spl_mem_loop_pre(ssa, fa_ptr);
+    if (n < 0 || loops < 0 || ((n || loops) && !air_ssa_prune_dead(ssa))) {
+      if (own_fa) air_aa_facts_dispose(&fa_local);
+      if (stats_out) *stats_out = st;
+      return 0;
+    }
+    if (n || loops) {
+      st.spl_mem_loop += (unsigned)loops;
+      st.spl_mem_pre += (unsigned)(n + loops);
+      st.mem_loads_fwd += (unsigned)(n + loops);
+      any_changed = 1;
+      if (freshly_pruned) *freshly_pruned = 1;
+    }
+  }
   if (own_fa) air_aa_facts_dispose(&fa_local);
   if (stats_out) *stats_out = st;
   return any_changed;
@@ -2361,7 +2343,7 @@ static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,
   int cross_win = (st.sccp_consts || st.sccp_branches || st.sccp_phis ||
                    st.gvn_reused || st.mem_loads_fwd || st.mem_store_to_load ||
                    st.mem_stores_dead || st.licm_hoists || st.interval_guards);
-  if (!changed || !cross_win || ((!f->skip_verify || st.interval_guards || st.frame_loop_cells) && !air_ssa_verify(&ssa))) {
+  if (!changed || !cross_win || ((!f->skip_verify || st.interval_guards || st.frame_loop_cells || st.spl_mem_pre) && !air_ssa_verify(&ssa))) {
     air_ssa_free(&ssa);
     return 0;
   }
@@ -2376,6 +2358,7 @@ static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,
    * or low-pressure cross-block GVN outweigh the extra live range. */
   if (out->nvars > f->nvars &&
       !st.licm_hoists && !st.sccp_branches && !st.mem_stores_dead &&
+      !(st.spl_mem_pre && out->nvars - f->nvars <= 2u) &&
       (out->nvars > 4u || st.gvn_reused == 0u)) {
     air_ssa_destroy_free(out);
     air_ssa_free(&ssa);
@@ -2405,6 +2388,9 @@ static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,
   if(st.interval_guards&&(sot&2))
     fprintf(stderr,"SSA_INTERVAL_GUARDS hits=%u blocks=%u->%u values=%u->%u\n",
             st.interval_guards,f->nb,out->nb,f->nv,out->nv);
+  if (st.spl_mem_pre && getenv("AIR_SSA_SPL_MEM_PRE_TRACE"))
+    fprintf(stderr, "SSA_SPL_MEM_PRE loads=%u loop=%u blocks=%u->%u homes=%u->%u\n",
+            st.spl_mem_pre, st.spl_mem_loop, f->nb, out->nb, f->nvars, out->nvars);
   if (stats_out) *stats_out = st;
   air_ssa_free(&ssa);
   return 1;

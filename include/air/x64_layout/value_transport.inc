@@ -350,6 +350,7 @@ static inline int x64_spill_at(const AirAllocation *a,unsigned id,unsigned pos) 
 typedef struct {
   unsigned end;
   uint64_t bits;
+  uint8_t return_proven; /* exact 64-bit non-symbol value remains in tmp0 */
 } X64StoreLiteral;
 
 /* The store consumes only its declared width. Do not truncate a wide
@@ -372,8 +373,11 @@ static void x64_store_integer_value(X64Stream *s, const AirFunction *f, const Ai
     /* The previous store does not write its source register. Reuse its
        reserved scratch only if no code, including address formation, has
        been emitted since. The cache is reset for every block. */
-    unsigned src = literal && prior->end == s->len && prior->bits == v->imm
-        ? L->tmp0 : x64_read_gpr(s, f, a, L, id, L->tmp0);
+    int reuse = literal && prior->end == s->len && prior->bits == v->imm;
+    unsigned src = reuse ? L->tmp0 : x64_read_gpr(s, f, a, L, id, L->tmp0);
+    int return_proven = literal && src == L->tmp0 &&
+        air_int_width(v->type) == 64u && v->symbol_kind == AIR_SYMBOL_NONE &&
+        (!reuse || prior->return_proven);
     if (idx < 0) x64_store_mem(s, base, disp, src, width);
     else x64_store_scaled_disp(s, base, (unsigned)idx, scale, src, width, disp);
     if (base == 5 && !L->leaf_noframe && idx < 0 && width == 8 && L->rbp_cache) {
@@ -381,7 +385,8 @@ static void x64_store_integer_value(X64Stream *s, const AirFunction *f, const Ai
       L->rbp_cache->disp = disp;
       L->rbp_cache->reg = (uint8_t)src;
     }
-    if (literal) *prior = (X64StoreLiteral){.end = s->len, .bits = v->imm};
+    if (literal) *prior = (X64StoreLiteral){.end = s->len, .bits = v->imm,
+        .return_proven = (uint8_t)return_proven};
   }
 }
 
