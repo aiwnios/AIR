@@ -2,10 +2,6 @@
    own native bytes, then compare the actual span offsets in ELF. */
 #include "../../tools/assemblair/ias.h"
 #include <elf.h>
-#include <errno.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 typedef struct {
   const PlacementMark *mark;
@@ -21,12 +17,6 @@ static Elf64_Shdr proof_section(const unsigned char *data,const Elf64_Ehdr *h,un
 static void verify_placement_stream(const char *text,size_t n,const PlacementMark *marks){
   SrcLoc at=marks->loc;
   size_t total;unsigned char *data;
-#if !defined(__wasi__) && !defined(__EMSCRIPTEN__)
-  const char *internal=getenv("AIRCC_INTERNAL_AS");
-  if(!internal||strcmp(internal,"0")){
-#else
-  {
-#endif
   FILE *input=fmemopen((void *)text,n,"rb");
   if(!input)fe_error(at,"cannot stage final inline asm verification");
   char *obj_text=NULL;size_t obj_len=0;
@@ -44,48 +34,6 @@ static void verify_placement_stream(const char *text,size_t n,const PlacementMar
   total=obj_len;data=fe_alloc(total);
   memcpy(data,obj_text,total);
   free(obj_text);
-  }
-#if !defined(__wasi__) && !defined(__EMSCRIPTEN__)
-  else {
-  const char *tdir=getenv("TMPDIR");if(!tdir||!*tdir)tdir="/tmp";
-  size_t plen=strlen(tdir)+32;char *path=fe_alloc(plen);
-  snprintf(path,plen,"%s/air-c23-placement-XXXXXX",tdir);
-  int fd=mkstemp(path);
-  if(fd<0)fe_error(at,"cannot create inline asm placement verification object in %s",tdir);
-  size_t ilen=strlen(tdir)+40;char *ipath=fe_alloc(ilen);
-  snprintf(ipath,ilen,"%s/air-c23-placement-input-XXXXXX",tdir);
-  int ifd=mkstemp(ipath);
-  if(ifd<0){close(fd);unlink(path);fe_error(at,"cannot create temporary file in %s",tdir);}
-  unlink(ipath);
-  FILE *input=fdopen(ifd,"w+b");
-  if(!input){close(ifd);close(fd);unlink(path);fe_error(at,"cannot stage final inline asm verification");}
-  if(fwrite(text,1,n,input)!=n||fflush(input)||fseek(input,0,SEEK_SET)){
-    fclose(input);close(fd);unlink(path);fe_error(at,"cannot stage final inline asm verification");
-  }
-    pid_t pid=fork();
-    if(!pid){
-      if(dup2(fileno(input),STDIN_FILENO)<0)_exit(126);
-      close(fd);
-      const char *as=getenv("AIRCC_AS");if(!as||!*as)as="as";
-      execlp(as,as,"--64","-L","-o",path,"-",(char*)NULL);_exit(127);
-    }
-    int status=0;pid_t done;
-    do{done=pid<0?-1:waitpid(pid,&status,0);}while(pid>=0&&done<0&&errno==EINTR);
-    fclose(input);unlink(path);
-    if(done<0||!WIFEXITED(status)||WEXITSTATUS(status)){
-      close(fd);fe_error(at,"GNU assembler rejected finalized inline asm placement");
-    }
-  FILE *object=fdopen(fd,"rb");
-  if(!object||fseek(object,0,SEEK_END))fe_error(at,"cannot read inline asm placement object");
-  long len=ftell(object);
-  if(len<(long)sizeof(Elf64_Ehdr)||len>128*1024*1024)
-    fe_error(at,"invalid inline asm verification object size");
-  rewind(object);
-  total=(size_t)len;data=fe_alloc(total);
-  if(fread(data,1,total,object)!=total)fe_error(at,"truncated inline asm verification object");
-  fclose(object);
-  }
-#endif
   Elf64_Ehdr h;memcpy(&h,data,sizeof(h));
   if(memcmp(h.e_ident,ELFMAG,SELFMAG)||h.e_ident[EI_CLASS]!=ELFCLASS64||
      h.e_ident[EI_DATA]!=ELFDATA2LSB||h.e_type!=ET_REL||h.e_machine!=EM_X86_64||

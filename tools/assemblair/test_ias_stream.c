@@ -16,6 +16,15 @@ static void fail(const char *meta,AirIasStream *s,unsigned flags){
   assert(why[0] && ftell(out)==0);
   fclose(in);fclose(out);
 }
+static void span(const char *text,AirIasSpanProof proof,const char *error){
+  char why[256]={0};
+  FILE *in=metadata(text),*out=tmpfile();
+  assert(out);
+  int rc=air_ias_assemble_checked(in,out,"fixture",0,&proof,1,why,sizeof why);
+  if(error)assert(rc && strstr(why,error) && ftell(out)==0);
+  else assert(!rc && ftell(out)>0);
+  fclose(in);fclose(out);
+}
 int main(void){
   const char *head=".text\n.globl f\nf:\n",*tail=".size f,.-f\n";
   const char *types[]={"R_X86_64_PC32","R_X86_64_PLT32","R_X86_64_32","R_X86_64_32S","R_X86_64_TLSGD"};
@@ -47,6 +56,14 @@ int main(void){
   assert(air_ias_stream_reloc32(&s,0,AIR_IAS_PC32,"outside",0));
   fail(".text\n",&s,AIR_IAS_TARGET_AARCH64);
   air_ias_stream_dispose(&s);
+  const char *proof_text=".text\n.p2align 4\n"
+      ".Lair_c23_asm_span_7_b:\nnop\n.Lair_c23_asm_span_7_e:\n";
+  span(proof_text,(AirIasSpanProof){7,1,16,0},NULL);
+  span(proof_text,(AirIasSpanProof){7,2,16,0},"changed its measured instruction span");
+  span(proof_text,(AirIasSpanProof){8,1,16,0},"changed its measured instruction span");
+  span(proof_text,(AirIasSpanProof){7,1,16,1},"different alignment phase");
+  span(".text\n.Lair_c23_asm_span_7_b:\nnop\n",
+       (AirIasSpanProof){7,1,1,0},"changed its measured instruction span");
   puts("IAS binary stream: constants, 5 fixups, owned inputs, join and negative boundaries OK");
   return 0;
 }
