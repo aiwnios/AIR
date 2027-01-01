@@ -16,6 +16,16 @@ with tempfile.TemporaryDirectory(prefix='air-abi-transfer-') as td:
   return obj.read_bytes()
  eligible=run('default',['-O3']);disabled=run('veto',['-O3','--no-air-abi-transfer'])
  assert eligible!=disabled,'entire mixed-ABI corpus missed the optimization'
+ # A scalar/call transfer can change other wrappers even if the private
+ # two-lane forwarding proof is completely disabled. Isolate that proof
+ # with the existing wide sum witness, whose default body must shrink.
+ def size(name, obj):
+  for line in sp.check_output(['nm','-S','--defined-only',obj],text=True).splitlines():
+   fields=line.split()
+   if len(fields)==4 and fields[3]==name:return int(fields[1],16)
+  raise AssertionError(('missing symbol',name,obj))
+ assert size('sumw',d/'default.o')<size('sumw',d/'veto.o'),'private ABI home forwarding missed sumw'
+
  for label,flags in [('o2',['-O2']),('fast',['-O3','--air-schedule=fast']),('debug',['-O3','-g','-fasynchronous-unwind-tables'])]:
   a=run(label,flags);b=run(label+'-off',[*flags,'--no-air-abi-transfer'])
   assert a==b,(label,'changed an unsupported policy')
