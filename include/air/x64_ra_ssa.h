@@ -15,6 +15,7 @@ typedef struct {unsigned producer,consumer;uint8_t units,phase,edge,lane;} X64Ra
 typedef struct {
   AirCross *x; AirCrossLower *l;
   X64RaBinding bind; X64RaBank bank; X64RegionFreq freq;
+  void *shape_slab; /* one owner for fixed selected-shape arrays; otherwise individual allocations */
   unsigned cap,shape_cap,regions,materialized,dead_phis,paired_moves,paired_edges,opaque,frames,extra; /* one-based object spaces */
   unsigned *read_count,*read_units,*read_end,*until,*canonical,*view_end;uint8_t *edge_read;
   X64RaOperand *operand;unsigned noperand,coperand;
@@ -39,15 +40,30 @@ static inline unsigned x64ra_w(const X64Ra *p,unsigned b){return p->freq_at[b];}
 static inline unsigned x64ra_var_obj(const X64Ra *p,unsigned vi,unsigned vid){
   return p->web&&p->web[vi]?p->web[vi]:p->var[vid];
 }
+/* Shape arrays are fixed after allocation; no member is reallocated or
+ * escapes the per-function plan. Keep the existing heterogeneous typed
+ * SoA views, with exactly one ownership declaration for sizing/freeing. */
+#define X64RA_SHAPE_FIELDS(X) \
+  X(read_count,f->nv) X(read_units,f->nv) X(read_end,f->nv) X(edge_read,f->nv) X(until,f->nv) \
+  X(write_seg,f->nv) X(transfer_src,f->nv) X(transfer_seg,f->nv) X(web,f->nv) \
+  X(map,f->nv) X(var,f->nvars) X(which,N) X(def,N) X(uses,N) X(start,N) \
+  X(first,N) X(count,N) X(end,f->nb) X(stamp,f->nb) X(queue,f->nb) \
+  X(pb,f->nv) X(edge_of,f->nv) X(bind.skip,f->nv) X(bind.bridge_head,f->nv) \
+  X(parallel_call,f->nv) X(bar_pos,f->nv) X(bar_id,f->nv) X(bar_g,f->nv) X(bar_x,f->nv) \
+  X(bind.index,f->nb) X(bind.length,f->nb) X(bind.in_index,f->nb) X(bind.in_length,f->nb) \
+  X(use,p->ucap)
 static inline void x64ra_free(X64Ra *p) {
-  free(p->fixed_head);free(p->lane_use);free(p->write_seg);free(p->transfer_src);free(p->transfer_seg);free(p->web);free(p->read_count);free(p->read_units);free(p->read_end);free(p->edge_read);free(p->until);free(p->canonical);free(p->view_end);free(p->operand);
-  free(p->home);free(p->map);free(p->var);free(p->which);free(p->def);free(p->uses);
-  free(p->start);free(p->end);free(p->stamp);free(p->queue);free(p->edge_of);free(p->pb);
-  free(p->roff);free(p->from);free(p->freq_at);free(p->scaled_freq);free(p->first);free(p->count);free(p->use);
+  if(p->shape_slab)free(p->shape_slab);
+  else {
+#define RA_FREE(field,n) free(p->field);
+    X64RA_SHAPE_FIELDS(RA_FREE)
+#undef RA_FREE
+  }
+  free(p->fixed_head);free(p->lane_use);free(p->canonical);free(p->view_end);free(p->operand);
+  free(p->home);free(p->roff);free(p->from);free(p->freq_at);free(p->scaled_freq);
   free(p->phi_region);free(p->only_region);free(p->entry_head);free(p->entry_next);free(p->entry_mark);
   free(p->original_edge);free(p->ordinal);free(p->site);free(p->cut);free(p->proof);free(p->loop_required);
-  free(p->selected_demand);free(p->parallel_call);free(p->edge);free(p->bar_pos);free(p->bar_g);free(p->bar_x);free(p->bar_id);
-  free(p->bind.bridge_head);free(p->bind.bridge);free(p->bank.prices);free(p->bind.skip);free(p->bind.index);free(p->bind.length);free(p->bind.in_index);free(p->bind.in_length);free(p->bind.steps);
+  free(p->selected_demand);free(p->edge);free(p->bind.bridge);free(p->bank.prices);free(p->bind.steps);
   free(p->bank.obj);free(p->bank.seg);free(p->bank.link);free(p->bank.fixed);x64_region_freq_free(&p->freq);*p=(X64Ra){0};
 }
 static int x64ra_home(X64Ra *p,unsigned id) {
@@ -467,16 +483,41 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
   unsigned N=p->extra+2u*f->nv+16u;
   if(N>p->cap)N=p->cap;
   p->shape_cap=N;
-#define RA_BUF(field,n) do{p->field=calloc((size_t)(n)+1,sizeof *p->field);if(!p->field)return 0;}while(0)
-  RA_BUF(read_count,f->nv);RA_BUF(read_units,f->nv);RA_BUF(read_end,f->nv);RA_BUF(edge_read,f->nv);RA_BUF(until,f->nv);
-  RA_BUF(write_seg,f->nv);RA_BUF(transfer_src,f->nv);RA_BUF(transfer_seg,f->nv);RA_BUF(web,f->nv);
-  RA_BUF(map,f->nv);RA_BUF(var,f->nvars);RA_BUF(which,N);RA_BUF(def,N);RA_BUF(uses,N);RA_BUF(start,N);
-  RA_BUF(first,N);RA_BUF(count,N);RA_BUF(end,f->nb);RA_BUF(stamp,f->nb);RA_BUF(queue,f->nb);
-  RA_BUF(pb,f->nv);RA_BUF(edge_of,f->nv);RA_BUF(bind.skip,f->nv);RA_BUF(bind.bridge_head,f->nv);
-  RA_BUF(parallel_call,f->nv);RA_BUF(bar_pos,f->nv);RA_BUF(bar_id,f->nv);RA_BUF(bar_g,f->nv);RA_BUF(bar_x,f->nv);
-  RA_BUF(bind.index,f->nb);RA_BUF(bind.length,f->nb);RA_BUF(bind.in_index,f->nb);RA_BUF(bind.in_length,f->nb);
-  p->ucap=3u*f->nv+x->ni+8u;RA_BUF(use,p->ucap);
+  p->ucap=3u*f->nv+x->ni+8u;
+  if(!AIR_X64_WIN64&&air_x64_leaf_policy(x->f)==AIR_X64_RA_LEAF_CHEAP){
+    /* Align every typed slice (including X64RaUse) from one calloc.
+     * Allocation failure or overflow retains the original separate path. */
+    const size_t align=_Alignof(max_align_t);
+    size_t off=0,total=0;int fits=1;
+#define RA_LAYOUT(field,n) do{ \
+      size_t count=(size_t)(n)+1u,sz=sizeof *p->field; \
+      if(!fits||off>SIZE_MAX-(align-1u)){fits=0;break;} \
+      off=(off+align-1u)/align*align; \
+      if(count>(SIZE_MAX-off)/sz){fits=0;break;} \
+      off+=count*sz; \
+    }while(0);
+    X64RA_SHAPE_FIELDS(RA_LAYOUT)
+#undef RA_LAYOUT
+    total=off;
+    if(fits&&total)p->shape_slab=calloc(1,total);
+    if(p->shape_slab){
+      off=0;
+#define RA_SLICE(field,n) do{ \
+        off=(off+align-1u)/align*align; \
+        p->field=(void *)((uint8_t*)p->shape_slab+off); \
+        off+=((size_t)(n)+1u)*sizeof *p->field; \
+      }while(0);
+      X64RA_SHAPE_FIELDS(RA_SLICE)
+#undef RA_SLICE
+      if(off!=total)return 0;
+      if(p->trace)fprintf(stderr,"ssa-leaf-shape-slab bytes=%zu\n",total);
+    }
+  }
+  if(!p->shape_slab){
+#define RA_BUF(field,n) do{p->field=calloc((size_t)(n)+1,sizeof *p->field);if(!p->field)return 0;}while(0);
+    X64RA_SHAPE_FIELDS(RA_BUF)
 #undef RA_BUF
+  }
   if(!x64ra_cfg(p,f))return 0;
   for(unsigned h=0;h<l->nlocations;h++)p->var[h]=p->home[h];
   for(unsigned i=0;i<x->f->nv;i++){
@@ -1542,6 +1583,10 @@ static unsigned x64ra_congruence(unsigned *forest,unsigned id){
   while(forest[id]!=id){forest[id]=forest[forest[id]];id=forest[id];}
   return id;
 }
+/* In the cheap scalar mode, every original phi has its canonical backing.
+ * Absence of optional island tables is an exact representation of no island. */
+static unsigned x64ra_phi_region(const X64Ra *p,unsigned id){return p->phi_region?p->phi_region[id]:0;}
+static int x64ra_only_region(const X64Ra *p,unsigned id){return p->only_region&&p->only_region[id];}
 static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
   AirCross *x=p->x;AirCrossLower *l=p->l;
   /* The region-construction endpoint vector is dead after assignment. */
@@ -1572,7 +1617,7 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
          !(bloom&(UINT64_C(1)<<((s.start>>2)&63u)))||
          p->bank.obj[id].kind==2||p->bank.obj[id].kind==5||
          (p->bank.obj[id].color<0&&p->bank.obj[id].slot<0&&!p->bank.obj[id].fp_gpr)||
-         (id<=x->max_id&&p->only_region[id]))continue;
+         (id<=x->max_id&&x64ra_only_region(p,id)))continue;
       unsigned lo=0,hi=f->nb;
       while(lo<hi){unsigned mid=lo+(hi-lo)/2;
         if(x64ra_at(mid,f->block[mid].start)<s.start)lo=mid+1;else hi=mid;}
@@ -1608,12 +1653,12 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
                   d->a,src->op,src->type,src->aux,(unsigned long long)src->imm,p->map[d->a],dst);}
         EDGE_REJECT();
       }
-      unsigned region=p->phi_region[dst];
-      if(region&&!p->only_region[dst]){
+      unsigned region=x64ra_phi_region(p,dst);
+      if(region&&!x64ra_only_region(p,dst)){
         if(n+1==X64_RA_EDGE_MAX||!x64ra_place_of(p,region,&copies[n].dst))EDGE_REJECT();
         copies[n+1].src=copies[n].src;++n;
       }
-      if(!x64ra_place_of(p,p->only_region[dst]?region:dst,&copies[n].dst))EDGE_REJECT();
+      if(!x64ra_place_of(p,x64ra_only_region(p,dst)?region:dst,&copies[n].dst))EDGE_REJECT();
       /* air_cross_input_read emits one fresh VGET for nonlocal inputs.
        * Count only real suppressed read/write pairs, not local/literal
        * inputs or a PRE expression; these do not replace two records. */
@@ -1635,9 +1680,9 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
       if(!p->selected_demand[phi->id]||!air_cross_move(x,phi,in))continue;
       /* Derive region destinations from the original phi, never from
        * the list produced by adapter VSETs or by the copy solver. */
-      unsigned id=phi->id,child=p->phi_region[id];
+      unsigned id=phi->id,child=x64ra_phi_region(p,id);
       if(m>=X64_RA_EDGE_MAX||in->edge!=v->edge||v->target!=l->block_map[succ]||
-         !x64ra_place_of(p,p->only_region[id]?child:id,&contract[m].dst))EDGE_REJECT();
+         !x64ra_place_of(p,x64ra_only_region(p,id)?child:id,&contract[m].dst))EDGE_REJECT();
       if(in->lhs){
         /* The pure expression is evaluated before the bundle; the adapter
          * preserves phi order when recording its local PRE definition. */
@@ -1659,7 +1704,7 @@ static int x64ra_resolve(X64Ra *p,const AirFunction *f,X64Layout *L) {
         if(p->def[child]!=v->target+1||p->bank.obj[child].parent!=id||
            p->bank.obj[child].color<0)EDGE_REJECT();
         p->entry_mark[child]=e+1;
-        if(!p->only_region[id]){
+        if(!x64ra_only_region(p,id)){
           if(m+1>=X64_RA_EDGE_MAX||!x64ra_place_of(p,child,&contract[m+1].dst))EDGE_REJECT();
           contract[m+1].src=contract[m].src;++m;
         }
@@ -1876,12 +1921,22 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
   }
   x64ra_constraints(p,f,a,L,1);
   int vstage=0;
-  if(!x64ra_place_all(&p->bank))vstage=1;
+  AirX64RaPolicy policy=AIR_X64_WIN64?AIR_X64_RA_DEFAULT:air_x64_leaf_policy(x->f);
+  int leaf_linear=policy>=AIR_X64_RA_LEAF_LINEAR&&air_x64_leaf_linear_eligible(f);
+  /* A JIT explicit leaf request that acquires a helper after lowering
+   * falls back to ordinary codegen. AOT retains the established auction. */
+  if(policy>=AIR_X64_RA_LEAF_LINEAR&&!leaf_linear&&!x->f->is_aot)return 0;
+  /* Scalar cheap tier retains canonical backing on pressure instead of
+   * constructing speculative register copies. Concrete vector objects use
+   * the established bounded leaf policy, never scalar-only transport. */
+  int cheap=leaf_linear&&policy==AIR_X64_RA_LEAF_CHEAP;
+  for(unsigned id=1;cheap&&id<=p->bank.n;id++)if(p->bank.obj[id].vec_bytes)cheap=0;
+  if(!(leaf_linear?x64ra_place_all_leaf_linear_mode(&p->bank,cheap):x64ra_place_all(&p->bank)))vstage=1;
   else if(!x64ra_unbind_spilled_defs(p,f,a,L))vstage=2;
   else {x64ra_promote_fp_to_gpr(p,f);
-  if(!x64ra_carriers(p,f,a,L))vstage=3;
-  else if(!x64ra_islands(p,f,a,L))vstage=4;
-  else if(!x64ra_region_children(p,f,a,L))vstage=5;
+  if(!cheap&&!x64ra_carriers(p,f,a,L))vstage=3;
+  else if(!cheap&&!x64ra_islands(p,f,a,L))vstage=4;
+  else if(!cheap&&!x64ra_region_children(p,f,a,L))vstage=5;
   else if(!x64ra_assign_slots(p,&slots))vstage=6;
   else if(!x64ra_verify_bank(p))vstage=7;
   else if(!x64ra_verify_webs(p,f,a))vstage=8;
@@ -1889,6 +1944,7 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
   else if(!x64ra_verify_carriers(p,f,a))vstage=10;
   else if(!x64ra_machine_places(p,f,a))vstage=11;
   else if(!x64ra_verify_definitions(p,f,a,L))vstage=12;}
+  if(cheap&&p->trace)fprintf(stderr,"ssa-leaf-cheap canonical-home stage=%d\n",vstage);
   if(vstage){
     if(p->trace)fprintf(stderr,"ssa-residency decline interference verification stage=%d\n",vstage);return 0;
   }

@@ -1,3 +1,28 @@
+/* Generic native callers already own the AIR homes; no frontend identity
+ * reconstruction or extra IR is needed for either residency policy. */
+static int x64ra_synth_request(const AirFunction *f, AirCrossRequest *req,
+                              AirCrossSource **owned, int leaf_only) {
+  AirCrossSource *srcs=NULL;
+  if(f->nvars){
+    srcs=(AirCrossSource*)calloc(f->nvars,sizeof *srcs);
+    if(!srcs)return 0;
+    for(unsigned vi=0;vi<f->nvars;vi++){
+      AirType vt=f->vars[vi].type;
+      if(vt==AIR_I64||vt==AIR_U64||vt==AIR_I32||vt==AIR_U32||vt==AIR_F64||
+         vt==AIR_F32||vt==AIR_BOOL||vt==AIR_SVEC)
+        srcs[vi]=(AirCrossSource){.cir=vi+1u,.type=vt,.local=1,
+          .bits=vt==AIR_BOOL?1u:(vt==AIR_I32||vt==AIR_U32||vt==AIR_F32)?32u:64u,
+          .is_unsigned=vt==AIR_U64||vt==AIR_U32||vt==AIR_BOOL};
+    }
+  }
+  *owned=srcs;
+  *req=(AirCrossRequest){.source=srcs,.count=f->nvars,.allocate=1,
+    .native_scalar_residency=1,
+    .use_loop_invariants=!leaf_only&&(f->x64_opt_flags&
+        (AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))!=0};
+  return 1;
+}
+
 static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                           AirCompileError *error, AirCrossRequest *cross, int simd,
                           const AirSsaOptStats *canon_stats, int skip_legacy_ssa,
@@ -196,9 +221,13 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       (air_function_feature_enabled(f, AIR_OPT_FEATURE_CROSS_SSA) &&
        air_function_feature_enabled(f, AIR_OPT_FEATURE_CROSS_ALLOC))) &&
   x64ra_can_run_ex(f, 1);
+  int leaf_synth=!AIR_X64_WIN64&&!cross&&!simd&&f->nvars&&
+    air_x64_leaf_linear_requested(f)&&x64ra_can_run_ex(f,1);
+  /* A cheap-tier explicit leaf trial doesn't repeat the scheduler or build
+   * a residency pressure plan. Existing hot/AOT trials retain theirs. */
+  int cheap_leaf=leaf_synth&&!synth_residency&&!f->is_aot;
   int want_residency = (cross && cross->allocate && !simd && x64ra_requested(f, cross))
-      ||
-  synth_residency;
+      || synth_residency || (leaf_synth&&!cheap_leaf);
   if (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) {
     unsigned n_gpr_vars = 0, n_xmm_vars = 0;
     for (unsigned vi = 0; vi < f->nvars; vi++) {
@@ -261,32 +290,9 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     AirCrossSource *srcs = NULL;
     AirCrossRequest *use_req = cross;
     int ready = 1;
-    if (!use_req) {
-      if (f->nvars) {
-        srcs = (AirCrossSource *)calloc(f->nvars, sizeof *srcs);
-        if (!srcs) ready = 0;
-        else {
-          for (unsigned vi = 0; vi < f->nvars; vi++) {
-            AirType vt = f->vars[vi].type;
-            if (vt == AIR_I64 || vt == AIR_U64 || vt == AIR_I32 || vt == AIR_U32 ||
-                vt == AIR_F64 || vt == AIR_F32 || vt == AIR_BOOL || vt == AIR_SVEC)
-            srcs[vi] = (AirCrossSource){
-              .cir = vi + 1u, .type = vt, .local = 1,
-              .bits = (vt == AIR_BOOL) ? 1u :
-              (vt == AIR_I32 || vt == AIR_U32 || vt == AIR_F32) ? 32u : 64u,
-              .is_unsigned = (vt == AIR_U64 || vt == AIR_U32
-                  || vt == AIR_BOOL) ? 1u : 0u
-            };
-          }
-        }
-      }
-      synth = (AirCrossRequest){
-        .source = srcs, .count = f->nvars, .allocate = 1,
-        .native_scalar_residency = 1,
-        .use_loop_invariants = (f->x64_opt_flags &(AIR_X64_OPT_VIRTUAL_LICM
-            | AIR_X64_OPT_PRIVATE_SCALE_LICM)) != 0
-      };
-      use_req = &synth;
+    if(!use_req){
+      ready=x64ra_synth_request(f,&synth,&srcs,leaf_synth&&!synth_residency);
+      use_req=&synth;
     }
     int done = ready && x64_trial_schedule(f, &a, &tgt, sched_mode, use_req, out, relocs, tbaa_trace, &ps, view);
     free(srcs);
@@ -310,6 +316,27 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
   }
   ok = ok && air_schedule_with_residency(f,&a,&tgt,sched_mode,tbaa_trace?&tbaa_stats:NULL,NULL,NULL);
   if (tbaa_trace)x64_trace_sched(f,tbaa_stats,&ps);
+  if(ok&&cheap_leaf&&air_x64_leaf_linear_requested(f)){
+    AirCrossRequest req={0};AirCrossSource *srcs=NULL;
+    int done=x64ra_synth_request(f,&req,&srcs,1)&&x64_cross_try(f,&req,out,relocs,0,&ps,view);
+    free(srcs);
+    if(done){
+      air_ps_trace_summary(&ps,"x64");
+      air_pass_state_dispose(&ps);
+      air_release_allocation(&a);
+      if(f!=orig_f){
+        orig_f->x64_frame_base_disp=f->x64_frame_base_disp;
+        orig_f->x64_clob_valid=f->x64_clob_valid;
+        orig_f->x64_clob_gpr=f->x64_clob_gpr;
+        orig_f->x64_clob_xmm=f->x64_clob_xmm;
+      }
+#if !AIR_X64_WIN64
+      free(guarded.v);free(guarded.block);
+#endif
+      if(loop_copied)air_loop_opt_copy_end(&loop_copy);
+      return 1;
+    }
+  }
   /* No renumbering between constructing SSA and destroying it for RA.
    * Keep the scheduled function intact on any unsupported input or OOM. */
   AirCrossLower lowered = {0};

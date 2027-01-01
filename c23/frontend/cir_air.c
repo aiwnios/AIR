@@ -4716,8 +4716,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
           (res.size==9||res.size==10||res.size==12||res.size==16);
         if(s.src->ms_abi||s.src->preserve_none||s.src->gnu_setjmp||s.src->variadic||
            s.src->has_alloca||s.src->has_musttail||s.placement||m->lto||verify_placement||
-           s.target!=CIR_TARGET_X86_64||!no_source_file_asm)
+           s.target!=CIR_TARGET_X86_64||!no_source_file_asm){
           air_features_set(&features,AIR_OPT_FEATURE_X64_ABI_TRANSFER,0);
+          air_features_set(&features,AIR_OPT_FEATURE_X64_LEAF_LINEAR,0);
+        }
         s.allow_closed_dispatch=air_features_test(&features,AIR_OPT_FEATURE_WIDE_FLOW);
         air_features_set(&features,AIR_OPT_FEATURE_WIDE_FLOW,0);
         if(s.src->ms_abi||m->lto||verify_placement){

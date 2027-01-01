@@ -378,6 +378,55 @@ int main(void) {
             if out != s4_ref:
                 raise RuntimeError(f"s4-{tag}: oracle mismatch {out} != {s4_ref}")
 
+        # Typed AOT allocation selector: one spelling, last switch wins,
+        # parent vetoes override both explicit native policies. The cheap
+        # scalar tier is native JIT API only, not a C-driver experiment.
+        policy_src = work / "ra_policy.c"
+        policy_driver = work / "ra_policy_driver.c"
+        policy_src.write_text("""
+unsigned long native_leaf(unsigned long x, unsigned long n) {
+  unsigned long a=x+1,b=x*7,c=x^17,d=x-3;
+  while(n--) {if(x&1) {a+=b;d+=a;} else {b^=c;c+=d;} x=x*3+1;}
+  return (a^b)+(c^d);
+}
+""")
+        policy_driver.write_text("""
+#include <stdio.h>
+unsigned long native_leaf(unsigned long,unsigned long);
+int main(void){unsigned long r=0;for(unsigned i=0;i<64;i++)r=r*17+native_leaf(i,i%19);printf("%lu\\n",r);}
+""")
+        run("gcc", "-O0", str(policy_src), str(policy_driver), "-o", "ra_policy_oracle", cwd=work)
+        policy_ref=run("./ra_policy_oracle", cwd=work).stdout
+        for opt in ("-O2", "-O3"):
+            flags=(
+                ("default", []),
+                ("off", ["--air-x64-ra-policy=leaf-linear", "--air-x64-ra-policy=default"]),
+                ("linear", ["--air-x64-ra-policy=leaf-linear"]),
+                ("alias", ["--air-x64-leaf-linear"]),
+                ("auction", ["--air-x64-ra-policy=auction"]),
+                ("veto", ["--no-air-cross-alloc"]),
+                ("veto_linear", ["--no-air-cross-alloc", "--air-x64-ra-policy=leaf-linear"]),
+                ("veto_auction", ["--no-air-cross-alloc", "--air-x64-ra-policy=auction"]),
+            )
+            data={}
+            for tag,extra in flags:
+                obj=work / "ra_policy.o"
+                res=run(cc,opt,*extra,"-c",str(policy_src),"-o",str(obj),cwd=work,env=trace_env)
+                data[tag]=obj.read_bytes()
+                if tag=="linear" and b"ssa-leaf-linear result=1" not in res.stderr:
+                    raise RuntimeError("explicit leaf-linear did not exercise a native allocation")
+                if tag.startswith("veto") and b"ssa-leaf-linear" in res.stderr:
+                    raise RuntimeError("parent allocator veto did not win")
+                run("gcc","-O0",str(obj),str(policy_driver),"-o","ra_policy_run",cwd=work)
+                if run("./ra_policy_run",cwd=work).stdout!=policy_ref:
+                    raise RuntimeError("native policy output differs from GCC")
+            assert data["default"]==data["off"]
+            assert data["linear"]==data["alias"]
+            assert data["veto"]==data["veto_linear"]==data["veto_auction"]
+        for bad in ("leaf-cheap","invalid"):
+            res=sp.run([cc,"-O2","--air-x64-ra-policy="+bad,"-c",str(policy_src),"-o",str(work/"ra_policy.o")],cwd=work,stdout=sp.PIPE,stderr=sp.PIPE)
+            if not res.returncode:raise RuntimeError("unexpected acceptance of native C policy "+bad)
+
     print("air_c23_x64ra_gates: ok")
     return 0
 

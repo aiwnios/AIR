@@ -60,9 +60,18 @@ typedef enum {
   AIR_OPT_FEATURE_X64_ABI_TRANSFER, /* C AOT: honor proven private SysV ABI transfers. */
   AIR_OPT_FEATURE_C_RECORD_SELECT_INLINE, /* Native C: join plain private records by value. */
   AIR_OPT_FEATURE_C_PRIVATE_RECORD_COPY, /* exact two-word snapshots in private C helpers */
+  AIR_OPT_FEATURE_X64_LEAF_LINEAR, /* explicit bounded native leaf allocation policy */
+  AIR_OPT_FEATURE_X64_LEAF_CHEAP, /* scalar native JIT canonical-home policy */
   AIR_OPT_FEATURE_COUNT
 } AirOptFeatureId;
 enum { AIR_OPT_FEATURE_WORDS = (AIR_OPT_FEATURE_COUNT + 63) / 64 };
+/* Explicit native x64 register allocation policy. DEFAULT preserves the
+ * existing optimizer tier/feature policy. AUCTION requests the existing
+ * CrossSSA auction; the two leaf policies share the strict leaf proof. */
+typedef enum {
+  AIR_X64_RA_DEFAULT=0, AIR_X64_RA_AUCTION=1,
+  AIR_X64_RA_LEAF_LINEAR=2, AIR_X64_RA_LEAF_CHEAP=3
+} AirX64RaPolicy;
 typedef struct { uint64_t words[AIR_OPT_FEATURE_WORDS]; } AirFeatures;
 
 /* Payload for ICACHE_TUNING, not a layout enable or ELF placement proof.

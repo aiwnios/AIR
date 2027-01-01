@@ -13,6 +13,26 @@ static inline int air_native_cross_enabled(const AirFunction *f,AirOptFeatureId 
   return value && !strcmp(value, "1");
 }
 
+/* Shared strict leaf gate. Check both the source and selected/lowered
+ * function: a source leaf may acquire a helper/ABI call during lowering.
+ * Opaque/custom ABI/debug/stack policy keeps the prior native path. */
+static inline int air_x64_leaf_linear_eligible(const AirFunction *f) {
+  return f && f->nb>=2 && !f->ncalls && !f->nasms && !f->npins &&
+    !f->has_setjmp && !f->x64_gnu_setjmp && !f->is_vararg && !f->sysv_ret_abi &&
+    !f->c_preserve_none && !f->x64_realign_rsp && !f->abi_profile && !f->bc_fail_fn &&
+    !f->x64_cfi && !f->x64_debug && !f->x64_place_raw;
+}
+static inline AirX64RaPolicy air_x64_leaf_policy(const AirFunction *f) {
+  if(!air_x64_leaf_linear_eligible(f))return AIR_X64_RA_DEFAULT;
+  if(!f->is_aot&&air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_LEAF_CHEAP))
+    return AIR_X64_RA_LEAF_CHEAP;
+  return air_function_feature_enabled(f,AIR_OPT_FEATURE_X64_LEAF_LINEAR)
+      ? AIR_X64_RA_LEAF_LINEAR : AIR_X64_RA_DEFAULT;
+}
+static inline int air_x64_leaf_linear_requested(const AirFunction *f) {
+  return air_x64_leaf_policy(f)>=AIR_X64_RA_LEAF_LINEAR;
+}
+
 /* Stable identities across AIR scheduling. Apter indices refer to the
  * producer's existing arena, never to pointers into a growable array. */
 typedef struct {

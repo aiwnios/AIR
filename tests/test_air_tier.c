@@ -533,6 +533,27 @@ static void test_live_loop_and_pgo(void) {
   assert(st.promote_stats[1].sched.blocks_hot > 0);
   air_tier_entry_free(te);
   assert(st.alloc_count == st.free_count);
+
+  /* Same real loop, explicit per-tier policy including all parent vetoes.
+   * Native code is exercised, not just configuration import. */
+  if(host_air_target()==AIR_TARGET_X64_SYSV){
+    for(unsigned policy=AIR_X64_RA_DEFAULT;policy<=AIR_X64_RA_LEAF_CHEAP;policy++)
+      for(unsigned veto=0;veto<=1;veto++){
+        st=(TestHostState){.target=host_air_target(),.live_exec=1};
+        air_tier_config_init(&cfg);cfg.skip_t0=1;cfg.t1_threshold=INT32_MAX;
+        cfg.x64_ra_policy_tiers=AIR_TIER_X64_RA_AT(1,policy);
+        if(veto)cfg.cross_ssa=-1;
+        te=air_tier_compile_ex(host_air_target(),&f,NULL,0,&cfg,sizeof cfg,&host,sizeof host,NULL);
+        assert(te&&air_tier_promote(te,1)&&air_tier_entry_level(te)==1);
+        TEST_CAST_FN(fn,air_tier_entry_code(te));
+        for(int64_t n=0;n<40;n++){
+          int64_t k=n-7,exp=0;
+          for(int64_t q=0;q<n;q++)exp+=(q&1)?q*3:q+k;
+          assert(fn(n,k)==exp);
+        }
+        air_tier_entry_free(te);assert(st.alloc_count==st.free_count);
+      }
+  }
 }
 
 static int64_t external_callee_helper(int64_t a, int64_t b) {

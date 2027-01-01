@@ -288,8 +288,43 @@ static void test_missing_required_host_callback(void) {
   assert(err.message != NULL);
 }
 
+static void test_x64_ra_tail_policy(void) {
+  AirValue values[1]; AirBlock blocks[1];
+  AirFunction f=tiny_function(values,blocks);
+  AbiHostState st={0}; AirTierHost host=test_host(&st);
+  AirTierConfig cfg;memset(&cfg,0xA5,sizeof cfg);
+  void (*init_fn)(AirTierConfig*)=&air_tier_config_init;
+  init_fn(&cfg);
+  assert(cfg.abi.size==sizeof cfg&&!cfg.x64_ra_policy_tiers);
+  memset(&cfg,0xA5,sizeof cfg);
+  air_tier_config_init_ex(&cfg,sizeof cfg);
+  assert(cfg.abi.size==sizeof cfg&&!cfg.x64_ra_policy_tiers);
+  air_tier_config_set_x64_ra_policy_tiers(&cfg,AIR_TIER_X64_RA_AT(1,AIR_X64_RA_LEAF_LINEAR));
+  assert(cfg.x64_ra_policy_tiers==AIR_TIER_X64_RA_AT(1,AIR_X64_RA_LEAF_LINEAR));
+  air_tier_config_set_x64_ra_policy_tiers(&cfg,AIR_TIER_X64_RA_AT(1,AIR_X64_RA_LEAF_CHEAP)|AIR_TIER_X64_RA_AT(2,AIR_X64_RA_AUCTION));
+  assert(cfg.x64_ra_policy_tiers==(AIR_TIER_X64_RA_AT(1,AIR_X64_RA_LEAF_CHEAP)|AIR_TIER_X64_RA_AT(2,AIR_X64_RA_AUCTION)));
+  /* The new aligned tail starts past any old caller's record. */
+  cfg.abi.size=(uint32_t)offsetof(AirTierConfig,x64_ra_policy_tiers);
+  cfg.x64_ra_policy_tiers=UINT64_MAX; /* must not be read with declared old extent */
+  AirTierEntry *te=air_tier_compile_ex(AIR_TARGET_X64_SYSV,&f,NULL,0,&cfg,
+      offsetof(AirTierConfig,x64_ra_policy_tiers),&host,sizeof host,NULL);
+  assert(te);air_tier_entry_free(te);
+  /* A dynamic old caller can allocate the newer byte count but still use
+   * the legacy initializer/descriptor; its uninitialized tail is ignored. */
+  te=air_tier_compile_ex(AIR_TARGET_X64_SYSV,&f,NULL,0,&cfg,sizeof cfg,&host,sizeof host,NULL);
+  assert(te);air_tier_entry_free(te);
+  air_tier_config_init(&cfg);cfg.x64_ra_policy_tiers=1u; /* tier 0 invalid */
+  assert(!air_tier_compile_ex(AIR_TARGET_X64_SYSV,&f,NULL,0,&cfg,sizeof cfg,&host,sizeof host,NULL));
+  air_tier_config_init(&cfg);cfg.x64_ra_policy_tiers=UINT64_C(1)<<8;
+  assert(!air_tier_compile_ex(AIR_TARGET_X64_SYSV,&f,NULL,0,&cfg,sizeof cfg,&host,sizeof host,NULL));
+  air_tier_config_init(&cfg);cfg.x64_ra_policy_tiers=AIR_TIER_X64_RA_AT(1,AIR_X64_RA_LEAF_CHEAP);
+  assert(!air_tier_compile_ex(AIR_TARGET_AARCH64,&f,NULL,0,&cfg,sizeof cfg,&host,sizeof host,NULL));
+  assert(st.allocs==st.frees);
+}
+
 int main(void) {
   test_init_matches_zero_defaults();
+  test_x64_ra_tail_policy();
   test_accessors_roundtrip();
   test_zero_config_compiles_with_defaults();
   test_init_config_compiles();

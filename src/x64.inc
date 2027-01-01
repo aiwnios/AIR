@@ -152,6 +152,8 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
     tier_res = tr ? atoi(tr) : 2;
     __atomic_store_n(&tier_res_init, tier_res, __ATOMIC_RELEASE);
   }
+  AirX64RaPolicy leaf_policy=air_x64_leaf_policy(f);
+  if(leaf_policy>=AIR_X64_RA_LEAF_LINEAR)tier_res=1; /* typed cheap-tier selector, not process-env policy */
   if (f && f->nvars && f->nb >= 2 && f->nb <= 512 && f->nvars <= 256 &&
       !f->nasms &&
       air_flow_safe_ex(f, tier_res > 0, tier_res > 0)) {

@@ -323,6 +323,7 @@ static const char *const frontend_flags[]={
     C23_X64_SELECTORS(SELECT)
 #undef SELECT
     "--air-icache-switch","--no-air-icache-switch","-fstrict-aliasing",
+    "--air-x64-leaf-linear","--no-air-x64-leaf-linear",
     "-funsigned-bitfields","-fsigned-bitfields","-fno-unsigned-bitfields","-fno-signed-bitfields",
     "-fPIC","-fpic","-fPIE","-fpie","-fno-PIC","-fno-pic","-fno-PIE","-fno-pie",
     "-mcmodel=small","-mcmodel=kernel","-mgeneral-regs-only","-mno-sse","-msse","-mno-sse2","-msse2",
@@ -437,6 +438,11 @@ static void parse(Options *o, const Args *a) {
         else if (eq(s,"--air-c-mem2reg") || eq(s,"--no-air-c-mem2reg"))
             o->scalar_mem2reg=eq(s,"--air-c-mem2reg");
         else if (eq(s,"--air-dom-gvn") || eq(s,"--air-simple-pre")) push(&o->frontend,s);
+        else if(prefix(s,"--air-x64-ra-policy=")){
+            if(c23_x64_ra_policy(s+sizeof("--air-x64-ra-policy=")-1)<0)
+                error("--air-x64-ra-policy expects default, auction, leaf-linear or leaf-cheap",s);
+            push(&o->frontend,s);
+        }
         else if (eq(s,"-c") || eq(s,"-S") || eq(s,"-fsyntax-only") || eq(s,"-E")) {
             Stage next=eq(s,"-c")?OBJECT:eq(s,"-S")?ASSEMBLY:eq(s,"-E")?PREPROCESS:SYNTAX;
             if (next>o->stage) o->stage=next;
@@ -1681,6 +1687,8 @@ static void help(void) {
          "  --no-air-retain-values / --no-air-retain-exports   Disable private or exported word reuse under -O3-aggressive\n"
          "  --[no-]air-cross-ssa             Native cross-block SSA admission\n"
          "  --[no-]air-cross-alloc           Cross-SSA allocation\n"
+         "  --air-x64-ra-policy=MODE          default, auction, leaf-linear (native SysV)\n"
+         "  --[no-]air-x64-leaf-linear       Alias for leaf-linear/default\n"
          "  --[no-]air-cross-simd            Cross-block typed SIMD residency\n"
          "  --[no-]air-cross-loop-loans      SysV cross-SSA spill reload loan\n"
          "  --[no-]air-regional-split        Cost-based regional live-range splitting (aggressive default)\n"

@@ -1,3 +1,4 @@
+#define AIR_TIER_CONFIG_LEGACY_SYMBOL 1
 #include "private.h"
 #include <stdio.h>
 #include <time.h>
@@ -72,6 +73,7 @@ struct AirTierEntry {
   uint8_t vectorize_unroll;
   uint16_t vectorize_max_values;
   int cross_ssa;                /* 0=default(T2+), 1=T1+, 2=T2+, 3=T3, <0=off */
+  uint8_t x64_ra_policy_tiers;
   uint64_t *pgo_counters;       /* Live Tier-1 counters (freed at entry_free only). */
   unsigned pgo_nblocks;         /* Number of blocks matching te->pgo_counters. */
   unsigned *pgo_orig_map;       /* Optional T1->pre-unroll block index map. */
@@ -717,6 +719,19 @@ static int tier_want_cross_ssa(int cfg_val, unsigned tier) {
   return mode > 0 && (int)tier >= mode;
 }
 
+/* Bit 0 retains the ordinary CrossSSA decision; bits 1..2 carry the
+ * explicit native policy. All non-SysV and vetoed paths retain old behavior. */
+static int tier_ra_policy(int cfg_cross,unsigned ra_tiers,unsigned tier,
+                         AirTarget target,const AirFunction *f) {
+  int mode=tier_want_cross_ssa(cfg_cross,tier);
+  if(tier<1||tier>3||cfg_cross<0||target!=AIR_TARGET_X64_SYSV)return mode;
+  AirX64RaPolicy policy=(AirX64RaPolicy)((ra_tiers>>(2u*tier))&3u);
+  if(policy==AIR_X64_RA_AUCTION)return 1|((int)policy<<1);
+  if(policy>=AIR_X64_RA_LEAF_LINEAR&&air_x64_leaf_linear_eligible(f))
+    return mode|((int)policy<<1);
+  return mode;
+}
+
 static int tier_codegen(AirTarget target, AirFunction *f, AirAllocation *alloc,
                         AirMachineCode *code, AirRelocs *relocs,
                         AirCompileError *error, int use_cross) {
@@ -725,8 +740,22 @@ static int tier_codegen(AirTarget target, AirFunction *f, AirAllocation *alloc,
 #ifndef AIR_E2K_ONLY
 #if !defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV
   case AIR_TARGET_X64_SYSV:
-    return use_cross ? air_codegen_x64_sysv_cross(f, alloc, code, relocs, error)
-                     : air_codegen_x64_sysv(f, alloc, code, relocs, error);
+    if(use_cross>>1){
+      AirX64RaPolicy policy=(AirX64RaPolicy)(use_cross>>1);
+      AirFeatures saved=f->features,features=saved;
+      unsigned marked=f->x64_opt_flags&AIR_OPT_FEATURES;
+      air_features_set(&features,AIR_OPT_FEATURE_X64_LEAF_LINEAR,policy==AIR_X64_RA_LEAF_LINEAR);
+      air_features_set(&features,AIR_OPT_FEATURE_X64_LEAF_CHEAP,policy==AIR_X64_RA_LEAF_CHEAP);
+      /* Explicit auction on an unmarked producer must not suppress its
+       * legacy non-allocation knobs merely by adding the typed marker. */
+      if(marked||policy!=AIR_X64_RA_AUCTION)air_function_set_features(f,features);
+      int ok=air_codegen_x64_sysv_cross(f,alloc,code,relocs,error);
+      f->features=saved;
+      f->x64_opt_flags=(f->x64_opt_flags&~(uint32_t)AIR_OPT_FEATURES)|marked;
+      return ok;
+    }
+    return (use_cross&1) ? air_codegen_x64_sysv_cross(f, alloc, code, relocs, error)
+                         : air_codegen_x64_sysv(f, alloc, code, relocs, error);
 #endif
 #if !defined(AIR_NO_X64_WIN64) || !AIR_NO_X64_WIN64
   case AIR_TARGET_X64_WIN64:
@@ -1571,7 +1600,8 @@ static void *tier_promote_hot_impl(AirTierEntry *te, int tier, int from_t0,
   }
   if (ok && opt_f->ncalls) (void)air_mark_sibling_tail_calls(opt_f);
   if (ok) ok = tier_emit(&te->observer, tier, te->target_arch, opt_f, &alloc, &code, &relocs, NULL,
-                         tier_want_cross_ssa(te->cross_ssa, tier));
+                         tier_ra_policy(te->cross_ssa,te->x64_ra_policy_tiers,tier,
+                                        te->target_arch,opt_f));
 
   void *published = NULL;
   void *raw_t2 = NULL;
@@ -1779,7 +1809,7 @@ static __attribute__((noinline)) unsigned tier_forward_constants(AirFunction *f,
 }
 
 static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int sched_mode,
-                           int cross_ssa, int known_loop, AirFunction *snapshot, AirTier1Body *out) {
+                           int cross_ssa,unsigned ra_tiers,int known_loop,AirFunction *snapshot, AirTier1Body *out) {
   AirFunction legalized = {0};
   int used_legalized = 0;
   AirAllocation alloc = {0};
@@ -1838,7 +1868,7 @@ static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int s
   }
   if (ok && opt_f->ncalls) (void)air_mark_sibling_tail_calls(opt_f);
   if (ok) ok = tier_emit(obs,1,target, opt_f, &alloc, &body.code, &body.relocs, NULL,
-                         tier_want_cross_ssa(cross_ssa, 1));
+                         tier_ra_policy(cross_ssa,ra_tiers,1,target,opt_f));
 
   air_release_allocation(&alloc);
   if (used_legalized) air_free_integer_copy(&legalized);
@@ -1853,7 +1883,7 @@ static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int s
 
 int air_tier1_prepare_body(AirTarget target, int sched_mode,
                            AirFunction *snapshot, AirTier1Body *out) {
-  return tier_prepare_body(NULL,target,sched_mode,0,-1,snapshot,out);
+  return tier_prepare_body(NULL,target,sched_mode,0,0,-1,snapshot,out);
 }
 
 /* Keep host-owned code publication, telemetry and failure recovery here.
@@ -1929,7 +1959,7 @@ static int tier_owner_profile(const AirTierEntry *te) {
   const AirFunction *f = &te->f;
   /* Detached generation preparation carries no synchronous host observer.
    * Keep the experimental owner queue off for explicitly observed entries. */
-  return !te->observer.begin && !te->observer.accept && !te->observer.retire &&
+  return !te->x64_ra_policy_tiers&&!te->observer.begin && !te->observer.accept && !te->observer.retire &&
          te->target_arch == AIR_TARGET_X64_SYSV && !te->skip_t1 &&
          te->enable_live_pgo < 0 && !te->pgo_profile && !te->pgo_counters &&
          !te->host.inline_fn && !te->direct_patch && !te->dispatch_slot &&
@@ -2075,7 +2105,8 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
     inlined_calls = te->host.inline_fn(te->host.ctx, &f);
 
   if (ok) tier_slp_function(te, &f, &pre_stats, NULL, NULL);
-  if (ok) (void)tier_prepare_body(&te->observer, te->target_arch, te->t1_sched_mode, te->cross_ssa, te->has_loop, &f, &body);
+  if (ok) (void)tier_prepare_body(&te->observer, te->target_arch, te->t1_sched_mode, te->cross_ssa,
+                                      te->x64_ra_policy_tiers,te->has_loop,&f, &body);
   body.stats.inlined_calls = inlined_calls;
   body.stats.slp_widenings += pre_stats.slp_widenings;
   body.stats.unrolled_loops += pre_stats.unrolled_loops;
@@ -2103,11 +2134,19 @@ _Static_assert(AIR_TIER_HOST_ABI_OFFSET + sizeof(AirTierAbi) <= sizeof(AirTierHo
 size_t air_tier_config_size(void) { return sizeof(AirTierConfig); }
 size_t air_tier_host_size(void) { return sizeof(AirTierHost); }
 
+void air_tier_config_init_ex(AirTierConfig *cfg,size_t cfg_size) {
+  if(!cfg)return;
+  size_t extent=cfg_size<sizeof *cfg?cfg_size:sizeof *cfg;
+  memset(cfg,0,extent);
+  if(extent>=AIR_TIER_CONFIG_ABI_OFFSET+sizeof cfg->abi){
+    cfg->abi.size=(uint32_t)extent;
+    cfg->abi.version=AIR_TIER_ABI_VERSION;
+  }
+}
+/* Preserve the exported legacy ABI for callers built against the immediately
+ * previous header (including its tail padding). New source passes sizeof. */
 void air_tier_config_init(AirTierConfig *cfg) {
-  if (!cfg) return;
-  memset(cfg, 0, sizeof *cfg);
-  cfg->abi.size = (uint32_t)sizeof *cfg;
-  cfg->abi.version = AIR_TIER_ABI_VERSION;
+  air_tier_config_init_ex(cfg,offsetof(AirTierConfig,x64_ra_policy_tiers));
 }
 
 void air_tier_host_init(AirTierHost *host) {
@@ -2178,6 +2217,8 @@ static int tier_config_validate(const AirTierConfig *cfg, AirCompileError *error
       cfg->skip_t1 > 1 || cfg->disable_unroll > 1 || cfg->disable_slp > 1 ||
       cfg->disable_jump_thread > 1 || cfg->disable_remat > 1)
     return air_compile_fail(error, "tier config flag field is not 0 or 1", 0);
+  if(cfg->x64_ra_policy_tiers&~(uint64_t)AIR_TIER_X64_RA_MASK)
+    return air_compile_fail(error,"tier x64 allocation policy bits are out of range",0);
   if (cfg->t1_sched_mode < -1 || cfg->t1_sched_mode > AIR_SCHED_MODE_EGRAPH ||
       cfg->t2_sched_mode < -1 || cfg->t2_sched_mode > AIR_SCHED_MODE_EGRAPH ||
       cfg->t3_sched_mode < -1 || cfg->t3_sched_mode > AIR_SCHED_MODE_EGRAPH)
@@ -2239,6 +2280,9 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
   if (cfg && !tier_config_validate(&cfg_local, error)) return NULL;
   host = &host_local;
   cfg = cfg ? &cfg_local : NULL;
+  if(cfg&&cfg->x64_ra_policy_tiers&&target!=AIR_TARGET_X64_SYSV){
+    air_compile_fail(error,"explicit x64 allocation policy requires the SysV x64 JIT target",0);return NULL;
+  }
   if (!air_tier_supported(target)) {
     air_compile_fail(error, "target does not support multi-arch tiered JIT", 0);
     return NULL;
@@ -2302,6 +2346,7 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
     te->vectorize_unroll = cfg->vectorize_unroll;
     te->vectorize_max_values = cfg->vectorize_max_values;
     te->cross_ssa = cfg->cross_ssa;
+    te->x64_ra_policy_tiers=(uint8_t)cfg->x64_ra_policy_tiers;
     if (cfg->name) {
       size_t nlen = strlen(cfg->name) + 1u;
       te->name = (char *)tier_dup_mem(cfg->name, nlen);

@@ -3,6 +3,7 @@
 
 #include <string.h>
 #include "../include/air/abi_profile.h"
+#include "../include/air/features.h"
 
 /* ABI architecture, diagnostic name, canonical triple, accepted aliases. */
 #define C23_TARGETS(X) \
@@ -34,6 +35,15 @@ static inline const C23Target *c23_target(const char *spelling) {
       if (!strcmp(spelling, t->aliases[j])) return t;
   }
   return NULL;
+}
+
+/* One policy spelling shared by the native driver and embedded frontend. */
+static inline int c23_x64_ra_policy(const char *s) {
+  if(!strcmp(s,"default"))return AIR_X64_RA_DEFAULT;
+  if(!strcmp(s,"auction"))return AIR_X64_RA_AUCTION;
+  if(!strcmp(s,"leaf-linear"))return AIR_X64_RA_LEAF_LINEAR;
+  if(!strcmp(s,"leaf-cheap"))return AIR_X64_RA_LEAF_CHEAP;
+  return -1;
 }
 
 #define C23_X64_SELECTORS(X) \

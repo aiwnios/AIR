@@ -28,6 +28,58 @@ static int64_t transport_score(const X64RaBank *b){
   }
   return s-(int64_t)__builtin_popcount(opened)*b->open_cost;
 }
+static int leaf_linear_oracle(int cheap){
+  /* Start-order really differs from density order even when both fit. */
+  X64RaObj ao[4]={0},bo[4]={0};
+  X64RaBank a={.obj=ao,.n=2,.budget=50000},b={.obj=bo,.n=2,.budget=50000};
+  ao[1]=bo[1]=(X64RaObj){.mask=6,.benefit=100};
+  ao[2]=bo[2]=(X64RaObj){.mask=6,.benefit=1000};
+  CHECK(x64ra_seg(&a,1,1,20)&&x64ra_seg(&b,1,1,20)&&
+        x64ra_seg(&a,2,2,5)&&x64ra_seg(&b,2,2,5));
+  CHECK(x64ra_place_range(&a,1,0)&&x64ra_place_all_leaf_linear_mode(&b,cheap));
+  CHECK(ao[1].color==2&&ao[2].color==1&&bo[1].color==1&&bo[2].color==2&&b.linear_sweeps==1);
+  free(a.seg);free(b.seg);memset(bo,0,sizeof bo);
+  b=(X64RaBank){.obj=bo,.n=2,.budget=50000};
+  bo[1]=(X64RaObj){.mask=2,.benefit=100};bo[2]=(X64RaObj){.mask=2,.benefit=1000};
+  CHECK(x64ra_seg(&b,1,1,20)&&x64ra_seg(&b,2,2,5));
+  CHECK(x64ra_place_all_leaf_linear_mode(&b,cheap));
+  CHECK(cheap?(bo[1].color==1&&bo[2].color<0):(bo[1].color<0&&bo[2].color==1));
+  CHECK(b.linear_sweeps>=(cheap?1u:2u)&&b.linear_sweeps<=(cheap?2u:4u)&&x64ra_check_colors(&b));
+  free(b.seg);memset(bo,0,sizeof bo);b=(X64RaBank){.obj=bo,.n=2,.budget=50000};
+  /* True holes, including oversized exact-bitmap fallback, never flatten. */
+  bo[1]=(X64RaObj){.mask=2,.benefit=100};bo[2]=(X64RaObj){.mask=2,.benefit=1000};
+  CHECK(x64ra_seg(&b,1,1,5)&&x64ra_seg(&b,1,8193,8194)&&x64ra_seg(&b,2,5,8193));
+  CHECK(x64ra_place_all_leaf_linear_mode(&b,cheap)&&bo[1].color==1&&bo[2].color==1&&b.linear_sweeps==1);
+  bo[2].color=16;CHECK(!x64ra_check_colors(&b));bo[2].color=1;
+  free(b.seg);
+  if(cheap){
+    /* Neither actor individually covers the saved-register opening cost;
+     * two disjoint actors pay for exactly one save in the second sweep. */
+    memset(bo,0,sizeof bo);b=(X64RaBank){.obj=bo,.n=2,.budget=50000,.saved=2,.open_cost=11};
+    bo[1]=bo[2]=(X64RaObj){.mask=2,.benefit=8};
+    CHECK(x64ra_seg(&b,1,1,5)&&x64ra_seg(&b,2,5,9));
+    CHECK(x64ra_place_all_leaf_linear_mode(&b,1)&&b.linear_sweeps==2&&bo[1].color==1&&bo[2].color==1&&x64ra_check_colors(&b));
+    free(b.seg);
+  }
+  unsigned sweeps[5]={0};
+  for(unsigned run=0;run<2048;run++){
+    X64RaObj o[13]={0};b=(X64RaBank){.obj=o,.n=12,.saved=12,.open_cost=11,.budget=50000};
+    for(unsigned i=1;i<=b.n;i++){
+      unsigned lo=sample()%96,hi=lo+1u+sample()%8;
+      o[i]=(X64RaObj){.mask=(uint16_t)(1u+(sample()%15)),.benefit=40u+sample()%101u,
+                      .split_allowed=13,.cls=sample()&1u};
+      o[i].bridge_mask=15&~o[i].mask;
+      CHECK(x64ra_seg(&b,i,lo,hi)&&x64ra_fixed(&b,i,sample()%4,1u+sample()%24));
+      if(i&1u)CHECK(x64ra_seg(&b,i,hi+1u,hi+1u+sample()%9+1u));
+    }
+    for(unsigned i=0;i<24;i++)CHECK(x64ra_affinity(&b,1u+sample()%12,1u+sample()%12,1u+sample()%28));
+    CHECK(x64ra_place_all_leaf_linear_mode(&b,cheap)&&x64ra_check_colors(&b));
+    CHECK(b.linear_sweeps>=1&&b.linear_sweeps<=(cheap?2u:4u));sweeps[b.linear_sweeps]++;
+    free(b.seg);free(b.link);free(b.fixed);
+  }
+  printf("2048 segmented leaf banks legal, cheap=%d sweeps 1=%u 2=%u 3=%u 4=%u\n",
+         cheap,sweeps[1],sweeps[2],sweeps[3],sweeps[4]);return 0;
+}
 static int transfer_oracle(void){
   unsigned better=0;
   for(unsigned run=0;run<2048;run++){
@@ -122,6 +174,8 @@ static int rehome_cost(void){
   return 0;
 }
 int main(void){
+  CHECK(!leaf_linear_oracle(0));
+  CHECK(!leaf_linear_oracle(1));
   CHECK(!deep_occupancy());
   CHECK(!rehome_cost());
   CHECK(!transfer_oracle());

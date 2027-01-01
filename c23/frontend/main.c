@@ -210,6 +210,7 @@ int main(int argc,char **argv) {
   bool inner_mem2reg=false;
   bool graph_labels=false;
   int cross_ssa=-1,cross_alloc=-1,cross_simd=-1,cross_loop_loans=-1,cross_edge_transfers=-1,regional_split=-1;
+  int x64_ra_policy=AIR_X64_RA_DEFAULT;
   bool inline_constant_dispatch=true;
   bool dominated_facts=false,sched_hazard_cert=true;
   int loop_forward=-1;
@@ -422,6 +423,12 @@ int main(int argc,char **argv) {
 #undef TOGGLE
 #undef PAIR
 #undef ON
+    else if(pref(a,"--air-x64-ra-policy=")){
+      x64_ra_policy=c23_x64_ra_policy(a+sizeof("--air-x64-ra-policy=")-1);
+      if(x64_ra_policy<0)fe_error((SrcLoc){0},"--air-x64-ra-policy expects default, auction, leaf-linear or leaf-cheap");
+    }
+    else if(!strcmp(a,"--air-x64-leaf-linear"))x64_ra_policy=AIR_X64_RA_LEAF_LINEAR;
+    else if(!strcmp(a,"--no-air-x64-leaf-linear"))x64_ra_policy=AIR_X64_RA_DEFAULT;
     else if(!strcmp(a,"--air-c-mem2reg"))cir_options.scalar_mem2reg=true;
     else if(!strcmp(a,"--no-air-c-mem2reg"))cir_options.scalar_mem2reg=false;
     else if(!strcmp(a,"--air-dom-gvn"))cir_options.dom_gvn=true;
@@ -1244,6 +1251,10 @@ int main(int argc,char **argv) {
   cir_options.tail_word_forward=tail_word_forward&&native_tail_tuning;
   cir_options.cross_snapshots&=native_cross_c&&(native_cross_x64||native_cross_a64);
   cir_options.cross_direct_exports&=native_cross_c&&native_cross_x64;
+  if(x64_ra_policy==AIR_X64_RA_LEAF_CHEAP)
+    fe_error((SrcLoc){0},"leaf-cheap is a native scalar JIT policy: use AirTierConfig.x64_ra_policy_tiers; C AOT supports leaf-linear or auction");
+  if(x64_ra_policy!=AIR_X64_RA_DEFAULT&&(!native_cross_c||!native_cross_x64))
+    fe_error((SrcLoc){0},"--air-x64-ra-policy requires native x64 C AOT; use AirTierConfig.x64_ra_policy_tiers for native JIT");
   if((o.holyc||o.jit)&&(cross_ssa>=0||cross_alloc>=0||cross_simd>=0||cross_loop_loans>=0||cross_edge_transfers>=0||regional_split>=0))
     fe_error((SrcLoc){0},"native cross feature switches require native C AOT, not JIT/HolyC");
   if((native_cross_x64||native_cross_a64)&&native_cross_c){
@@ -1251,8 +1262,9 @@ int main(int argc,char **argv) {
                     !cir_options.pgo_gen_path&&!cir_options.pgo_use_path;
     bool fast_veto=cir_options.schedule==CIR_SCHEDULE_FAST&&graph_regalloc<=0&&global_regalloc<=0;
     bool cross_default=!fast_veto&&(aggressive||(native_cross_x64&&(opt_tier>=2||cir_options.graph_regalloc||cir_options.global_regalloc)));
-    bool cross_requested=native_cross_option(cross_ssa,cross_default);
-    bool alloc_requested=native_cross_option(cross_alloc,cross_default);
+    bool request_auction=native_cross_x64&&x64_ra_policy==AIR_X64_RA_AUCTION&&opt_tier>=2&&cross_ssa!=0&&cross_alloc!=0;
+    bool cross_requested=native_cross_option(cross_ssa,cross_default||request_auction);
+    bool alloc_requested=native_cross_option(cross_alloc,cross_default||request_auction);
     /* SSA-specific native transforms share the producer's parent policy.
      * This is a TU request, not a per-function allocation proof: small
      * loops can still use their certified local fallback. */
@@ -1339,6 +1351,11 @@ int main(int argc,char **argv) {
         aggressive&&native_cross_x64&&!explicit_mabi&&x64_narrow_store_load);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SSA,cross_requested);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_ALLOC,alloc_requested);
+    /* Explicit bounded AOT leaf policy; parent SSA/allocation vetoes win. */
+    air_features_set(&cir_options.features,AIR_OPT_FEATURE_X64_LEAF_LINEAR,
+      x64_ra_policy==AIR_X64_RA_LEAF_LINEAR&&native_cross_x64&&opt_tier>=1&&cross_ssa!=0&&cross_alloc!=0&&
+      !debug&&!cir_options.async_unwind&&!explicit_mabi&&!module.lto&&
+      !cir_options.pgo_gen_path&&!cir_options.pgo_use_path);
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_SIMD,
       native_cross_option(cross_simd,aggressive));
     air_features_set(&cir_options.features,AIR_OPT_FEATURE_CROSS_LOOP_LOANS,

@@ -260,7 +260,15 @@ typedef struct {
   /* Start directly at Tier 1 (warm optimizing + live PGO), skipping the
    * unoptimized Tier-0 baseline compile and T0->T1 promotion entirely. */
   uint8_t skip_t0;
+  /* Two bits per optimizing tier: AirX64RaPolicy, tier 1 at bits 2..3,
+   * tier 2 at 4..5, tier 3 at 6..7. DEFAULT leaves the existing tier policy
+   * unchanged; cross_ssa < 0 vetoes every explicit native policy.
+   * LEAF_CHEAP is scalar JIT only; unsupported functions keep the normal
+   * fallback. Use a uint64_t tail so older caller padding is untouched. */
+  uint64_t x64_ra_policy_tiers;
 } AirTierConfig;
+#define AIR_TIER_X64_RA_AT(tier,policy) ((uint64_t)(policy) << (2u*(tier)))
+enum { AIR_TIER_X64_RA_MASK=0xfcu };
 
 /* Frozen offsets of the ABI descriptors. Never move these: a caller built
  * against an older header still has its descriptor (or its record end) here. */
@@ -274,9 +282,18 @@ enum {
 size_t air_tier_config_size(void);
 size_t air_tier_host_size(void);
 
-/* Fill a record with today's defaults and a current ABI descriptor. Call this
- * before setting fields through the accessors below. */
+/* Initialize exactly the caller's known extent and publish its ABI size.
+ * The legacy exported symbol keeps the pre-x64-policy extent for already
+ * compiled callers. New source, including a function pointer to init(),
+ * calls the size-carrying initializer; dynamic callers use _ex explicitly. */
+void air_tier_config_init_ex(AirTierConfig *cfg, size_t cfg_size);
+#ifdef AIR_TIER_CONFIG_LEGACY_SYMBOL
 void air_tier_config_init(AirTierConfig *cfg);
+#else
+static inline void air_tier_config_init(AirTierConfig *cfg) {
+  air_tier_config_init_ex(cfg,sizeof *cfg);
+}
+#endif
 void air_tier_host_init(AirTierHost *host);
 
 /* Setter accessors for every field of the two growing records. They keep the
@@ -314,7 +331,8 @@ void air_tier_host_init(AirTierHost *host);
   X(vectorize_unroll, uint8_t) \
   X(vectorize_max_values, uint16_t) \
   X(cross_ssa, int) \
-  X(skip_t0, uint8_t)
+  X(skip_t0, uint8_t) \
+  X(x64_ra_policy_tiers, uint64_t)
 
 #define AIR_TIER_HOST_FIELDS(X) \
   X(ctx, void *) \

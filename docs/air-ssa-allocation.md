@@ -467,3 +467,23 @@ V128/V256/V512 as interchangeable would be incorrect. Such functions still use
 ordinary code generation by default. The separate
 [SIMD trial](air-cross-simd.md) validates concrete widths and keys each
 physical register or spill handle by both type and width.
+
+### Explicit x64 SysV allocation policy
+
+AOT `--air-x64-ra-policy=default|auction|leaf-linear` selects the existing tier policy, the existing CrossSSA auction, or the capped segmented leaf allocator. `--air-x64-leaf-linear` and `--no-air-x64-leaf-linear` are aliases for `leaf-linear` and `default`. The parent `--no-air-cross-ssa` or `--no-air-cross-alloc` veto wins. Unsupported functions retain the established native path. No default changes. Scalar cheap canonical-home allocation is native tiered JIT only, not a C AOT option.
+
+For native SysV x64 JIT, `AirTierConfig.x64_ra_policy_tiers` is a single two-bit-per-tier field, initialized to zero. Set independent optimizing-tier policies using `AIR_TIER_X64_RA_AT(tier, policy)` (tiers 1 through 3):
+
+```c
+AirTierConfig cfg;
+air_tier_config_init(&cfg);
+cfg.x64_ra_policy_tiers = AIR_TIER_X64_RA_AT(1, AIR_X64_RA_LEAF_CHEAP)
+                       | AIR_TIER_X64_RA_AT(2, AIR_X64_RA_AUCTION);
+/* The size-aware API reads the new tail; the legacy entry point does not. */
+AirTierEntry *entry = air_tier_compile_ex(AIR_TARGET_X64_SYSV, f, NULL, 0,
+                                          &cfg, sizeof cfg, &host, sizeof host, error);
+```
+
+`AIR_X64_RA_DEFAULT` preserves the old `cross_ssa` policy; `AIR_X64_RA_AUCTION` explicitly requests CrossSSA for that tier; `AIR_X64_RA_LEAF_LINEAR` requests the existing exact segmented start-order placement with at most four placement/refinement sweeps. `AIR_X64_RA_LEAF_CHEAP` requests one exact segmented start-order sweep (a second saved-register group opening only if justified), canonical stack backing instead of speculative carriers/islands/reload regions, and one owned aligned selected-shape allocation. Vector-valued or unsupported leaf cases keep the bounded leaf or established fallback; mandatory ABI, fixed endpoints, slot, register, web and original parallel-edge contracts still verify. `cross_ssa < 0` vetoes every explicit mode. The cheap native path remains optional: it reduces cost relative to the full CrossSSA auction, not necessarily relative to the classic nonresident T1 path.
+
+The config field is appended at the previous record end; new source uses the size-aware `air_tier_config_init_ex` through the inline initializer, while old compiled callers keep the original unsized symbol and extent. Native library consumers that compile their own functions can set the typed `AIR_OPT_FEATURE_X64_LEAF_LINEAR` or `AIR_OPT_FEATURE_X64_LEAF_CHEAP` feature on the function; cheap mode is accepted only for non-AOT native functions.

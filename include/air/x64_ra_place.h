@@ -33,7 +33,7 @@ typedef struct {
   uint64_t occ[2][16];
   uint32_t bcnt[2][16][64];
   uint64_t *occ_fine; /* [2][16][fine_words], monotonic conservative bitmap */
-  uint8_t occ_shift,occ_ready,fine_shift,fine_words;
+  uint8_t occ_shift,occ_ready,fine_shift,fine_words,fine_exact,linear_sweeps;
   uint16_t saved,opened;
   uint64_t budget,open_cost,exchanges,relocations;int trace;
 } X64RaBank;
@@ -44,7 +44,7 @@ static inline uint64_t x64ra_seg_bits(unsigned start,unsigned end,unsigned shift
   uint64_t hi=(b1==63u)?~UINT64_C(0):((UINT64_C(1)<<(b1+1u))-1u);
   return hi&(~UINT64_C(0)<<b0);
 }
-enum { X64RA_FINE_MAX_WORDS = 32u };
+enum { X64RA_FINE_MAX_WORDS = 32u, X64RA_EXACT_MAX_WORDS = 128u };
 static inline uint64_t *x64ra_fine_row(X64RaBank *p,unsigned cls,unsigned r) {
   return p->occ_fine+(((size_t)cls*16u+r)*(size_t)p->fine_words);
 }
@@ -65,6 +65,19 @@ static inline void x64ra_fine_mark_seg(uint64_t *row,unsigned start,unsigned end
     row[w0]|=lo_m;
     for(unsigned w=w0+1u;w<w1;w++)row[w]=~UINT64_C(0);
     row[w1]|=hi_m;
+  }
+}
+/* Exact rows are disjoint physical occupancy. Removing an interval may
+ * clear its bits only in the uncompressed, exact-coordinate mode. */
+static inline void x64ra_exact_unmark_seg(uint64_t *row,unsigned start,unsigned end) {
+  unsigned b0=start>>6,b1=(end-1u)>>6;
+  uint64_t lo=~UINT64_C(0)<<(start&63u);
+  uint64_t hi=((end&63u)==0)?~UINT64_C(0):((UINT64_C(1)<<(end&63u))-1u);
+  if(b0==b1)row[b0]&=~(lo&hi);
+  else{
+    row[b0]&=~lo;
+    for(unsigned w=b0+1u;w<b1;w++)row[w]=0;
+    row[b1]&=~hi;
   }
 }
 static inline int x64ra_fine_seg_free(const uint64_t *row,unsigned start,unsigned end,
@@ -295,6 +308,11 @@ static inline void x64ra_color(X64RaBank *p,unsigned id,int r) {
       p->occ[c][r]=mask;
     }
   }
+  if(r<0&&p->fine_exact&&p->occ_fine&&p->fine_words){
+    uint64_t *frow=x64ra_fine_row(p,o->cls,(unsigned)o->color);
+    for(unsigned k=o->first;k;k=seg[k].next)
+      x64ra_exact_unmark_seg(frow,seg[k].start,seg[k].end);
+  }
   if(r>=0&&p->occ_fine&&p->fine_words){
     uint64_t *frow=x64ra_fine_row(p,o->cls,(unsigned)r);
     unsigned fsh=p->fine_shift,fmax=(unsigned)p->fine_words*64u-1u;
@@ -347,13 +365,19 @@ static inline int x64ra_clear(X64RaBank *p,unsigned id,unsigned r){
   unsigned fsh=p->fine_shift,fmax=frow?((unsigned)p->fine_words*64u-1u):0u;
   if(o->nseg==1u){
     const X64RaSeg *sg=p->seg+o->first;
-    if(frow&&x64ra_fine_seg_free(frow,sg->start,sg->end,fsh,fmax))return 1;
+    if(frow){
+      if(x64ra_fine_seg_free(frow,sg->start,sg->end,fsh,fmax))return 1;
+      if(p->fine_exact)return 0;
+    }
     return x64ra_clear_seg(p,root,sg->start,sg->end);
   }
   for(unsigned k=o->first;k;k=p->seg[k].next){
     const X64RaSeg *sg=p->seg+k;
     if(p->occ_ready&&!(x64ra_seg_bits(sg->start,sg->end,sh)&rocc))continue;
-    if(frow&&x64ra_fine_seg_free(frow,sg->start,sg->end,fsh,fmax))continue;
+    if(frow){
+      if(x64ra_fine_seg_free(frow,sg->start,sg->end,fsh,fmax))continue;
+      if(p->fine_exact)return 0;
+    }
     if(!x64ra_clear_seg(p,root,sg->start,sg->end))return 0;
   }
   return 1;
@@ -485,7 +509,7 @@ static inline uint64_t x64ra_density(const X64RaBank *p,unsigned id) {
   uint64_t prio=(o->benefit<=(UINT64_MAX>>10))?((o->benefit<<10)/denom):(o->benefit/denom);
   return prio?prio:1ull;
 }
-static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
+static inline int x64ra_place_range_mode(X64RaBank *p,unsigned first,int exchange,int linear) {
   unsigned max_end=1u;
   if(first==1||!p->occ_ready){
     for(unsigned k=1;k<=p->ns;k++)if(p->seg[k].end>max_end)max_end=p->seg[k].end;
@@ -506,7 +530,12 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
       }
     }
     /* Set up L1-resident monotonic fine occupancy bitmap once on first==1. */
-    if(first==1 && p->occ_shift>0 && p->occ_fine){
+    if(first==1 && p->fine_exact && p->occ_fine){
+      /* Exact mode owns a zeroed row for every physical register and class.
+       * No shift, and end-exclusive coordinates fit the allocated words. */
+      memset(p->occ_fine,0,(size_t)2u*16u*p->fine_words*sizeof(uint64_t));
+      p->fine_shift=0;
+    }else if(first==1 && p->occ_shift>0 && p->occ_fine){
       unsigned fw=4u;
       while(fw<X64RA_FINE_MAX_WORDS && max_end>fw*64u)fw<<=1;
       unsigned fsh=0,fbits=fw*64u;
@@ -522,9 +551,9 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
   unsigned *vids=NULL,*best_ids=NULL,*vseen=NULL,*unrehome=NULL,vstamp=0;
   int use_vseen=(exchange && span_n>4u);
   size_t need_u=(size_t)(p->n+1u)*(use_vseen?2u:0u);
-  unsigned *vbuf_m=exchange?malloc(2ull*(p->n+1u)*sizeof *vbuf_m):NULL;
-  unsigned *vbuf_z=need_u?calloc(need_u,sizeof *vbuf_z):NULL;
-  if(!q||(exchange&&!vbuf_m)||(need_u&&!vbuf_z)){
+  unsigned *vbuf_m=exchange&&!linear?malloc(2ull*(p->n+1u)*sizeof *vbuf_m):NULL;
+  unsigned *vbuf_z=need_u&&!linear?calloc(need_u,sizeof *vbuf_z):NULL;
+  if(!q||(!linear&&exchange&&!vbuf_m)||(!linear&&need_u&&!vbuf_z)){
     if(q!=q_stk)free(q);free(vbuf_m);free(vbuf_z);return 0;
   }
   if(vbuf_m){vids=vbuf_m;best_ids=vbuf_m+(p->n+1u);}
@@ -534,15 +563,40 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
   unsigned fsh=p->fine_shift,fmax=use_fine?((unsigned)p->fine_words*64u-1u):0u;
   for(unsigned id=first;id<=p->n;id++){
     X64RaObj *o=p->obj+id;o->color=o->slot=-1;
-    uint64_t sp=0;
-    for(unsigned k=o->first;k;k=p->seg[k].next)
+    uint64_t sp=0;unsigned start=UINT_MAX;
+    for(unsigned k=o->first;k;k=p->seg[k].next){
       sp|=x64ra_seg_bits(p->seg[k].start,p->seg[k].end,sh);
+      if(linear&&p->seg[k].start<start)start=p->seg[k].start;
+    }
     o->span=sp;
-    if(o->first&&o->benefit)q[n++]=(X64RaPriority){x64ra_density(p,id),id};
+    if(o->first&&o->benefit){
+      uint64_t density=x64ra_density(p,id);
+      uint64_t key=linear?(((uint64_t)(UINT_MAX-start)<<32)|
+          (density>UINT_MAX?UINT_MAX:density)):density;
+      q[n++]=(X64RaPriority){key,id};
+    }
   }
   x64ra_sort_prio(q,n);
   unsigned max_pass=exchange?2u:1u;
   for(unsigned pass=0;pass<max_pass && p->budget;pass++){
+    int no_evict=(!exchange||(linear?pass==0u:pass!=0u));
+    if(linear){
+      ++p->linear_sweeps;
+      if(!no_evict){
+        vbuf_m=malloc(2ull*(p->n+1u)*sizeof *vbuf_m);
+        if(need_u)vbuf_z=calloc(need_u,sizeof *vbuf_z);
+        if(!vbuf_m||(need_u&&!vbuf_z)){
+          free(vbuf_m);free(vbuf_z);if(q!=q_stk)free(q);
+          return 0;
+        }
+        vids=vbuf_m;best_ids=vbuf_m+(p->n+1u);
+        if(vbuf_z){vseen=vbuf_z;unrehome=vbuf_z+(p->n+1u);}
+        /* Subsequent bounded weighted repair uses the existing priority and
+         * exact eviction/rehome pricing, but only unplaced actors bid. */
+        for(unsigned j=0;j<n;j++)q[j].benefit=x64ra_density(p,q[j].id);
+        x64ra_sort_prio(q,n);
+      }
+    }
     unsigned placed=0,unplaced=0;
     for(unsigned i=0;i<n&&p->budget;i++){
     unsigned id=q[i].id;X64RaObj *o=p->obj+id;
@@ -553,7 +607,7 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
      * non-call-crossing values leave preserved registers free. */
     unsigned all_m=o->mask|o->bridge_mask;
     unsigned tiers[2]={o->cls?all_m:(all_m&~p->saved),o->cls?0u:(all_m&p->saved)};
-    int no_evict=(pass||!exchange),single_seg=(o->nseg==1u);
+    int single_seg=(o->nseg==1u);
     int no_hits=(!o->fixed&&!o->aff);
     unsigned fw0=0,fw1=0;uint64_t flm=0,fhm=0;
     if(use_fine && single_seg){
@@ -587,7 +641,7 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
             is_free=!(frow[fw0]&flm)&&!(frow[fw1]&fhm);
             for(unsigned w=fw0+1u;is_free&&w<fw1;w++)if(frow[w])is_free=0;
           }
-        }else if(o->nseg<=8u){
+        }else if(o->nseg<=8u||p->fine_exact){
           is_free=1;
           for(unsigned k=o->first;k;k=p->seg[k].next){
             const X64RaSeg *sg=p->seg+k;
@@ -601,6 +655,7 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
         continue;
       }
       if(no_evict){
+        if(p->fine_exact&&frow)continue; /* exact occupied row */
         int ok=1;
         if(single_seg){
           const X64RaSeg *sg=p->seg+o->first;
@@ -667,7 +722,7 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
     if(p->trace>1)fprintf(stderr,"ssa-bid id=%u class=%u weight=%llu legal=%x bridges=%x pick=%d gain=%llu opportunity=%llu conflicts=%u alt=%d remaining=%llu\n",
        id,o->cls,(unsigned long long)o->benefit,o->mask,o->bridge_mask,best,
        (unsigned long long)best_gain,(unsigned long long)best_cost,best_nv,alt,(unsigned long long)p->budget);
-    if(best<0){++unplaced;continue;}
+    if(best<0){if(!linear||all_m)++unplaced;continue;}
     for(unsigned k=0;k<best_nv;k++){
       unsigned u=best_ids[k];x64ra_color(p,u,-1);++p->obj[u].evicted;p->exchanges++;
       if(alt>=0){x64ra_color(p,u,alt);p->obj[u].bridge=(uint8_t)alt_bridge;p->relocations++;}
@@ -675,10 +730,17 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
     }
     x64ra_color(p,id,best);o->bridge=(uint8_t)bridge;++placed;
   }
+    if(linear&&p->trace>1)
+      fprintf(stderr,"ssa-leaf-linear sweep=%u placed=%u unplaced=%u budget=%llu\n",
+              p->linear_sweeps,placed,unplaced,(unsigned long long)p->budget);
     if(!placed||!unplaced)break;
   }
   free(vbuf_z);free(vbuf_m);if(q!=q_stk)free(q);
   return 1;
+}
+
+static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
+  return x64ra_place_range_mode(p,first,exchange,0);
 }
 
 /* A strictly positive two-endpoint recolor can satisfy a copy where neither
@@ -1061,8 +1123,107 @@ static inline int x64ra_group_open(X64RaBank *p){
 static inline int x64ra_place_all(X64RaBank *p){
   uint64_t fine_buf[2u*16u*X64RA_FINE_MAX_WORDS];
   int owns_fine=(p->occ_fine==NULL);
-  if(owns_fine){p->occ_fine=fine_buf;p->fine_words=0;}
+  if(owns_fine){p->occ_fine=fine_buf;p->fine_words=0;p->fine_exact=0;}
   int ok=x64ra_place_range(p,1,1)&&x64ra_refine(p)&&x64ra_transport_refine(p)&&x64ra_group_open(p)&&x64ra_fill_free(p);
   if(owns_fine){p->occ_fine=NULL;p->fine_words=0;}
   return ok;
 }
+
+/* Independent post-color legality, no query of the placement index. */
+typedef struct {unsigned bank,start,end;} X64RaColorCheck;
+#define X64RA_COLOR_CHECK_LESS(a,b) ((a).bank!=(b).bank?(a).bank<(b).bank:(a).start<(b).start)
+AIR_DEFINE_SORT(x64ra_sort_color_check,X64RaColorCheck,X64RA_COLOR_CHECK_LESS)
+static inline int x64ra_check_colors(const X64RaBank *p) {
+  X64RaColorCheck *q=malloc((size_t)(p->ns?p->ns:1u)*sizeof *q);
+  if(!q)return 0;
+  unsigned n=0;
+  for(unsigned k=1;k<=p->ns;k++){
+    const X64RaSeg *s=p->seg+k;
+    if(!s->obj||s->obj>p->n){free(q);return 0;}
+    const X64RaObj *o=p->obj+s->obj;
+    if(o->color<0)continue;
+    if(o->cls>1||o->color>=16||s->start>=s->end||
+       !((o->bridge?o->bridge_mask:o->mask)&(1u<<o->color))){free(q);return 0;}
+    q[n++]=(X64RaColorCheck){16u*o->cls+(unsigned)o->color,s->start,s->end};
+  }
+  x64ra_sort_color_check(q,n);
+  for(unsigned i=1;i<n;i++)if(q[i-1].bank==q[i].bank&&q[i-1].end>q[i].start){
+    free(q);return 0;
+  }
+  free(q);return 1;
+}
+
+/* A cheap quality gate counts candidate spills and whether they could use an
+ * unopened save. These are profitability hints, never legal-color proofs. */
+static inline unsigned x64ra_linear_spills(const X64RaBank *p,int *want_save){
+  unsigned n=0;*want_save=0;
+  for(unsigned i=1;i<=p->n;i++){
+    const X64RaObj *o=p->obj+i;
+    if(!o->first||!o->benefit||o->color>=0||!(o->mask|o->bridge_mask))continue;
+    ++n;if(!o->cls&&(o->mask&p->saved&~p->opened))*want_save=1;
+  }
+  return n;
+}
+static inline int x64ra_linear_misses(const X64RaBank *p){
+  for(unsigned j=1;j<=p->nlink;j+=2){
+    const X64RaObj *a=p->obj+p->link[j].peer,*b=p->obj+p->link[j+1].peer;
+    if(a->first&&b->first&&((a->mask|a->bridge_mask)&(b->mask|b->bridge_mask))&&
+       (a->color<0||a->color!=b->color))return 1;
+  }
+  for(unsigned i=1;i<=p->n;i++){
+    const X64RaObj *o=p->obj+i;
+    for(unsigned k=o->fixed;k;k=p->fixed[k].next)
+      if(o->first&&(o->mask|o->bridge_mask)&(1u<<p->fixed[k].peer))
+        if(o->color!=(int)p->fixed[k].peer)return 1;
+  }
+  return 0;
+}
+
+/* At most four existing-data placement/refinement stages. Initial true
+ * start-order segmented scan, weighted repair only under spill pressure,
+ * optional save-opening/fill and bounded affinity repair. No second SSA or
+ * virtual interference graph. Large banks use existing sparse trees when
+ * exact-coordinate occupancy does not fit the bounded bitmap. */
+static inline int x64ra_place_all_leaf_linear_mode(X64RaBank *p,int cheap){
+  uint64_t fine_buf[2u*16u*X64RA_FINE_MAX_WORDS];
+  uint64_t *heap=NULL;
+  if(p->occ_fine||p->occ_ready)return 0; /* must start with the actual fresh bank */
+  p->occ_fine=fine_buf;p->fine_words=0;p->fine_exact=0;p->linear_sweeps=0;
+  unsigned max_end=1u;
+  for(unsigned k=1;k<=p->ns;k++)if(p->seg[k].end>max_end)max_end=p->seg[k].end;
+  if(max_end<=X64RA_EXACT_MAX_WORDS*64u){
+    unsigned words=(max_end+63u)/64u;
+    if(words>X64RA_FINE_MAX_WORDS)heap=malloc((size_t)2u*16u*words*sizeof *heap);
+    if(words<=X64RA_FINE_MAX_WORDS||heap){
+      if(heap)p->occ_fine=heap;
+      p->fine_exact=1;p->fine_words=(uint8_t)words;
+    }
+  }
+  /* Bound placement work even on expensive leaves. Later native verification,
+   * bridge/home/phi proofs and region allocation are unmodified. */
+  uint64_t cap=(cheap?24ull:128ull)*((uint64_t)p->ns+p->n+32u);
+  if(p->budget>cap)p->budget=cap;
+  int ok=x64ra_place_range_mode(p,1,!cheap,1),save=0;
+  unsigned spills=ok?x64ra_linear_spills(p,&save):0;
+  if(ok&&spills&&(!cheap||save)&&p->linear_sweeps<3u&&p->budget){
+    ++p->linear_sweeps;
+    ok=save?x64ra_group_open(p):x64ra_fill_free(p);
+    spills=ok?x64ra_linear_spills(p,&save):0;
+  }
+  /* In the no-pressure case a feasible affinity miss can profit from the
+   * pair pass before transport. Under pressure keep the fourth pass for
+   * exact weighted transport, not another whole auction. */
+  if(ok&&!cheap&&!spills&&p->nlink&&p->linear_sweeps<3u&&p->budget&&x64ra_linear_misses(p)){
+    ++p->linear_sweeps;ok=x64ra_refine(p);
+  }
+  if(ok&&!cheap&&p->linear_sweeps<4u&&p->budget&&x64ra_linear_misses(p)){
+    ++p->linear_sweeps;ok=x64ra_transport_refine(p);
+  }
+  if(ok)ok=x64ra_check_colors(p);
+  if(p->trace)fprintf(stderr,"ssa-leaf-linear result=%d sweeps=%u spills=%u exact=%u objects=%u segments=%u\n",
+      ok,p->linear_sweeps,x64ra_linear_spills(p,&save),p->fine_exact,p->n,p->ns);
+  p->occ_fine=NULL;p->fine_words=0;p->fine_exact=0;free(heap);
+  return ok;
+}
+
+static inline int x64ra_place_all_leaf_linear(X64RaBank *p){return x64ra_place_all_leaf_linear_mode(p,0);}
