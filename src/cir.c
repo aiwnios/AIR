@@ -1,5 +1,6 @@
 /* Shared typed, effect-aware Apter CIR implementation.
  * See include/air/cir.h for data-layout and contract details. */
+#include "air/memory_ops.h"
 #include "air/cir.h"
 #include "air/abi_profile.h"
 #include <inttypes.h>
@@ -2047,11 +2048,11 @@ bool air_cir_lower_node(void *ctx, AirScalarEmit emit,
 
   case AIR_CIR_OP_COPY: {
     /* Aggregate byte copy of 1..128 bytes; wider copies stay on the legacy
-     * memmove path. Matches copy_object()'s AIR_MEMCPY_SMALL (dst, src, size). */
+     * memmove path. Matches copy_object()'s AIR_MEMORY copy mode (dst, src, size). */
     if (st.size == 0u || st.size > 128u)
       return false;
     emit(ctx, (AirValue){
-        .op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = a, .b = b, .imm = st.size});
+        .op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0), .type = AIR_U64, .a = a, .b = b, .imm = st.size});
     *result_out = a;
     return true;
   }

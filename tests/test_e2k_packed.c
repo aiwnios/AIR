@@ -3,6 +3,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "air/memory_ops.h"
 #include "air/air.h"
 #include "air/e2k.h"
 #include "../src/e2k_decode.h"
@@ -137,7 +138,7 @@ static unsigned frame(Builder *b,int off) {
   return ad(b,(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)(int64_t)off});
 }
 static void copy(Builder *b,unsigned dst,unsigned src) {
-  ad(b,(AirValue){.op=AIR_MEMCPY_SMALL,.type=AIR_U64,.a=dst,.b=src,.imm=128});
+  ad(b,(AirValue){.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0),.type=AIR_U64,.a=dst,.b=src,.imm=128});
 }
 static unsigned cmp(Builder *b,AirCc cc,unsigned a,unsigned c) {
   return ad(b,(AirValue){.op=AIR_ICMP,.type=AIR_BOOL,.a=a,.b=c,.aux=cc});
@@ -337,7 +338,7 @@ static void build_bulk(Image *im,unsigned lane,int sub,unsigned factor,unsigned 
   unsigned arg0=arg(&b,0);
   for(unsigned j=0;j<BULK_FRAME;j+=128) {
     unsigned src=op(&b,AIR_ADD,arg0,lit(&b,j));
-    ad(&b,(AirValue){.op=AIR_MEMCPY_SMALL,.type=AIR_U64,.a=frame(&b,off0+(int)j),.b=src,
+    ad(&b,(AirValue){.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0),.type=AIR_U64,.a=frame(&b,off0+(int)j),.b=src,
                     .imm=BULK_FRAME-j<128?BULK_FRAME-j:128});
   }
   bulk_set(&b,local,lit(&b,0));
@@ -351,7 +352,7 @@ static void build_bulk(Image *im,unsigned lane,int sub,unsigned factor,unsigned 
   unsigned arg1=arg(&b,1);
   for(unsigned j=0;j<BULK_FRAME;j+=128) {
     unsigned dest=op(&b,AIR_ADD,arg1,lit(&b,j));
-    ad(&b,(AirValue){.op=AIR_MEMCPY_SMALL,.type=AIR_U64,.a=dest,.b=frame(&b,off0+(int)j),
+    ad(&b,(AirValue){.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0),.type=AIR_U64,.a=dest,.b=frame(&b,off0+(int)j),
                     .imm=BULK_FRAME-j<128?BULK_FRAME-j:128});
   }
   close_block(&b,AIR_RET,0,bulk_index(&b,local));

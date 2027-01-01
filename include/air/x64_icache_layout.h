@@ -281,7 +281,7 @@ static inline unsigned air_x64_icache_value_bytes(const AirFunction *f,
   case AIR_RAW_ASM: return (unsigned)f->asms[v->aux].len;
   case AIR_LOAD: case AIR_STORE: case AIR_SEG_LOAD: return 7;
   case AIR_ATOMIC_RMW: case AIR_ATOMIC_CAS: return 8;
-  case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
+  case AIR_MEMORY:
     return 6 + (v->imm > 16 ? 4 : 0);
   case AIR_MEMCHR: case AIR_STRLEN: case AIR_BYTE_XLAT: case AIR_BYTE_SCAN_LUT:
   case AIR_CUSE: case AIR_STRCPY: case AIR_BLIT_KEY8: return 6;

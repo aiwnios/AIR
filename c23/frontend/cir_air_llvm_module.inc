@@ -296,7 +296,7 @@ static const char *cl_validate_call(CLModule *x,const CirInst *i,
 }
 /* A fixed byte copy is an effect on two addresses, not a C aggregate
  * value crossing the SysV ABI. CIR already has explicit pointer IDs and the
- * shared native lowering emits overlap-safe AIR_MEMCPY_SMALL. Keep the
+ * shared native lowering emits overlap-safe AIR_MEMORY copy mode. Keep the
  * ordinary bounded copy class here; larger fixed copies are represented by
  * a source-proven synthetic memmove-shaped call and lowered to the LLVM
  * intrinsic. Qualified copies still need separate semantics. */

@@ -563,8 +563,7 @@ static void risc_plan_arm_values(const AirFunction *f, AirAllocation *a) {
               if (!a->last[j]) continue;
               const AirValue *u = &f->v[j];
               if (risc_clobbers(u->op) || u->op == AIR_STORE ||
-                  u->op == AIR_V128_STORE || u->op == AIR_MEMCPY_SMALL ||
-                  u->op == AIR_MEMSET_SMALL || u->op == AIR_ATOMIC_RMW ||
+                  u->op == AIR_V128_STORE || air_memory_writes(u->op, u->aux) || u->op == AIR_ATOMIC_RMW ||
                   u->op == AIR_ATOMIC_CAS) {
                 ok = 0; break;
               }
@@ -4143,9 +4142,10 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     risc_word(s, 0x4e31bb9cu);                  /* addv b28, v28.16b */
     risc_word(s, 0x0e013f80u | x);              /* umov wX, v28.b[0] */
     break;
-  case AIR_MEMCPY_SMALL: return risc_copy_small(l, (unsigned)v->imm);
-  case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
-    if (!s->rv && v->op == AIR_MEMCMP_SMALL && v->imm >= 16 && v->imm <= 128) {
+  case AIR_MEMORY: {
+    AirMemoryKind kind=air_memory_kind(v->op, v->aux);
+    if ((kind == AIR_MEM_COPY_SNAPSHOT)) return risc_copy_small(l, (unsigned)v->imm);
+    if (!s->rv && (kind == AIR_MEM_COMPARE_DIFFERENT) && v->imm >= 16 && v->imm <= 128) {
       /* v28-v30 are caller-saved, outside the scalar FP pool (v16-v23). */
       unsigned size = (unsigned)v->imm;
       for (unsigned j=0; j*16<size; j++) {
@@ -4160,12 +4160,12 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
       risc_icmp(s,x,x,risc_zero(s),AIR_CC_NE);
       break;
     }
-    if (v->op == AIR_MEMSET_SMALL) risc_imm(s, z, (unsigned)v->aux);
-    if (v->op == AIR_MEMCMP_SMALL) risc_imm(s, w, 0);
+    if ((kind == AIR_MEM_FILL_BYTE)) risc_imm(s, z, air_memory_fill_byte(v->aux));
+    if ((kind == AIR_MEM_COMPARE_DIFFERENT)) risc_imm(s, w, 0);
     for (unsigned i = 0; i < v->imm; i++) {
-      if (v->op != AIR_MEMSET_SMALL)
+      if (!(kind == AIR_MEM_FILL_BYTE))
         risc_mem(s, 1, z, y, i, 1, 0, 0, l->tmp);
-      if (v->op != AIR_MEMCMP_SMALL) {
+      if (!(kind == AIR_MEM_COMPARE_DIFFERENT)) {
         risc_mem(s, 0, z, x, i, 1, 0, 0, l->tmp);
       } else {
         risc_mem(s, 1, l->tmp, x, i, 1, 0, 0, l->tmp);
@@ -4173,9 +4173,10 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
         risc_bin(s, AIR_OR, w, w, z);
       }
     }
-    if (v->op != AIR_MEMCMP_SMALL) return 1;
+    if (!(kind == AIR_MEM_COMPARE_DIFFERENT)) return 1;
     risc_icmp(s, x, w, risc_zero(s), AIR_CC_NE);
     break;
+  }
   case AIR_STRLEN:
     risc_scan_strlen(l);
     break;

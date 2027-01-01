@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #undef NDEBUG
+#include "air/memory_ops.h"
 #include "air/air.h"
 #include "air/emitters/s390x.h"
 #include "air/text.h"
@@ -748,11 +749,11 @@ static void test_scalar_encoding_and_qemu(void) {
   uint8_t pf2[2] = {0, 0};
   uint8_t pf1[1] = {0};
 
-  /* 1. AIR_MEMCPY_SMALL (128B): emits MVC (0xd2 0x7f ...) and compact reverse loop. */
+  /* 1. AIR_MEMORY copy mode (128B): emits MVC (0xd2 0x7f ...) and compact reverse loop. */
   AirValue vc128[] = {
     {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
     {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
-    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 0, .b = 1, .imm = 128},
+    {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0), .type = AIR_U64, .a = 0, .b = 1, .imm = 128},
     {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
   };
   AirBlock bc128[] = {{.start = 0, .end = 4, .result = 3, .exit = AIR_RET}};
@@ -767,7 +768,7 @@ static void test_scalar_encoding_and_qemu(void) {
   AirValue vc1[] = {
     {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
     {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
-    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 0, .b = 1, .imm = 1},
+    {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0), .type = AIR_U64, .a = 0, .b = 1, .imm = 1},
     {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
   };
   AirFunction fc1 = {AIR_LITERAL(vc1, bc128), .param_f64 = pf2, .argc = 2};
@@ -779,7 +780,7 @@ static void test_scalar_encoding_and_qemu(void) {
   AirValue vc32[] = {
     {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
     {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
-    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 0, .b = 1, .imm = 32},
+    {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0), .type = AIR_U64, .a = 0, .b = 1, .imm = 32},
     {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
   };
   AirFunction fc32 = {AIR_LITERAL(vc32, bc128), .param_f64 = pf2, .argc = 2};
@@ -788,10 +789,10 @@ static void test_scalar_encoding_and_qemu(void) {
   const uint8_t mvc32_hdr[] = {0xd2, 0x1f};
   assert(find_bytes(mc_cpy32.bytes, mc_cpy32.size, mvc32_hdr, 2));
 
-  /* 2. AIR_MEMSET_SMALL byte=0 (37B, 128B): emits XC (0xd7). */
+  /* 2. AIR_MEMORY fill mode byte=0 (37B, 128B): emits XC (0xd7). */
   AirValue vz37[] = {
     {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
-    {.op = AIR_MEMSET_SMALL, .type = AIR_U64, .a = 0, .aux = 0, .imm = 37},
+    {.op = AIR_MEMORY, .type = AIR_U64, .a = 0, .aux = air_memory_aux(AIR_MEM_FILL_BYTE, 0), .imm = 37},
     {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
   };
   AirBlock bz37[] = {{.start = 0, .end = 3, .result = 2, .exit = AIR_RET}};
@@ -802,10 +803,10 @@ static void test_scalar_encoding_and_qemu(void) {
   assert(find_bytes(mc_zero37.bytes, mc_zero37.size, xc37_hdr, 2));
   assert(mc_zero37.size < 120);
 
-  /* 3. AIR_MEMSET_SMALL byte=0xa5 (37B and 1B): emits MVI (0x92 0xa5) + overlapping MVC (0xd2 0x23). */
+  /* 3. AIR_MEMORY fill mode byte=0xa5 (37B and 1B): emits MVI (0x92 0xa5) + overlapping MVC (0xd2 0x23). */
   AirValue vf37[] = {
     {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
-    {.op = AIR_MEMSET_SMALL, .type = AIR_U64, .a = 0, .aux = 0xa5, .imm = 37},
+    {.op = AIR_MEMORY, .type = AIR_U64, .a = 0, .aux = air_memory_aux(AIR_MEM_FILL_BYTE, 0xa5), .imm = 37},
     {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
   };
   AirFunction ff37 = {AIR_LITERAL(vf37, bz37), .param_f64 = pf1, .argc = 1};
@@ -819,7 +820,7 @@ static void test_scalar_encoding_and_qemu(void) {
 
   AirValue vf1[] = {
     {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
-    {.op = AIR_MEMSET_SMALL, .type = AIR_U64, .a = 0, .aux = 0x5a, .imm = 1},
+    {.op = AIR_MEMORY, .type = AIR_U64, .a = 0, .aux = air_memory_aux(AIR_MEM_FILL_BYTE, 0x5a), .imm = 1},
     {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
   };
   AirFunction ff1 = {AIR_LITERAL(vf1, bz37), .param_f64 = pf1, .argc = 1};
@@ -828,11 +829,11 @@ static void test_scalar_encoding_and_qemu(void) {
   const uint8_t mvi_5a[] = {0x92, 0x5a};
   assert(find_bytes(mc_fill1.bytes, mc_fill1.size, mvi_5a, 2));
 
-  /* 4. AIR_MEMCMP_SMALL (37B, 128B): emits CLC (0xd5). */
+  /* 4. AIR_MEMORY compare mode (37B, 128B): emits CLC (0xd5). */
   AirValue vm37[] = {
     {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
     {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
-    {.op = AIR_MEMCMP_SMALL, .type = AIR_I64, .a = 0, .b = 1, .imm = 37},
+    {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COMPARE_DIFFERENT, 0), .type = AIR_I64, .a = 0, .b = 1, .imm = 37},
   };
   AirBlock bm37[] = {{.start = 0, .end = 3, .result = 2, .exit = AIR_RET}};
   AirFunction fm37 = {AIR_LITERAL(vm37, bm37), .param_f64 = pf2, .argc = 2};
@@ -845,7 +846,7 @@ static void test_scalar_encoding_and_qemu(void) {
   AirValue vm128[] = {
     {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
     {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
-    {.op = AIR_MEMCMP_SMALL, .type = AIR_I64, .a = 0, .b = 1, .imm = 128},
+    {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COMPARE_DIFFERENT, 0), .type = AIR_I64, .a = 0, .b = 1, .imm = 128},
   };
   AirFunction fm128 = {AIR_LITERAL(vm128, bm37), .param_f64 = pf2, .argc = 2};
   AirMachineCode mc_cmp128 = {0};
@@ -1337,11 +1338,11 @@ static void test_string_ops(void) {
   assert(find_bytes(mc_pf.bytes, mc_pf.size, pfd_wr, sizeof pfd_wr));
   air_machine_code_dispose(&mc_pf);
 
-  /* VX AIR_MEMCPY_SMALL (64B) emits branchless overlap-safe VLM/VSTM. */
+  /* VX AIR_MEMORY copy mode (64B) emits branchless overlap-safe VLM/VSTM. */
   AirValue vcp[] = {
     {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
     {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
-    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 0, .b = 1, .imm = 64},
+    {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0), .type = AIR_U64, .a = 0, .b = 1, .imm = 64},
   };
   AirBlock bcp[] = {{.start = 0, .end = 3, .result = 0, .exit = AIR_RET}};
   AirFunction f_cp = {AIR_LITERAL(vcp, bcp), .param_f64 = pf3, .argc = 2,

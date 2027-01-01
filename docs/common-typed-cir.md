@@ -179,7 +179,7 @@ lowers the migrated scalar slice unconditionally through `air_cir_lower_node()`
   `GT`, `GE` (`AIR_ICMP` / `AIR_FCMP`)
 - Scalar memory: `LOAD` and `STORE` (1/2/4/8-byte signed/unsigned int, pointer,
   float, double, `volatile`, `_Atomic`, `__seg_fs`, `__seg_gs`)
-- Aggregate byte copies: `COPY` of 1..128 bytes as `AIR_MEMCPY_SMALL`; wider
+- Aggregate byte copies: `COPY` of 1..128 bytes as `AIR_MEMORY` copy mode; wider
   copies stay on the legacy `memmove` path
 - Scalar casts: `_Bool` truth, `float`/`double` conversions (`AIR_FCONVERT`,
   `AIR_I2F`/`U2F`, `AIR_F2I`/`F2U`) followed by narrow normalization; x87

@@ -46,7 +46,7 @@ static void fixture(Fixture *x, unsigned width, AirOp op, int dst, int lhs, int 
    * The matched loop uses only the bounded local data. */
   unsigned in=ARG(0), out=ARG(1), len=ARG(2), p=FRAME_ADDR(-FRAME);
   SET(2,out);
-  W(MEMCPY_SMALL,p,in,0,FRAME);
+  W(MEMORY,p,in,air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0),FRAME);
   SET(0,IMM(0));
   unsigned n=IMM(upper);
   if (dynamic) n=BIN(AND,len,n);
@@ -59,7 +59,7 @@ static void fixture(Fixture *x, unsigned width, AirOp op, int dst, int lhs, int 
   for (unsigned j=0;j<2;j++) {
     if (j==!!reverse) {
       unsigned out=GET(2), from=FRAME_ADDR(-FRAME);
-      W(MEMCPY_SMALL,out,from,0,FRAME);
+      W(MEMORY,out,from,air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0),FRAME);
       seal(x,AIR_RET,GET(0),0);
       continue;
     }

@@ -38,7 +38,7 @@ static void fixture(Fixture *x, unsigned w, AirOp op, int d, int a, int b,
   unsigned in = emit(x, AIR_ARG, 0, 0, 0, 0),
            out = emit(x, AIR_ARG, 0, 0, 0, 1);
   unsigned frame = emit(x, AIR_FRAME_ADDR, 0, 0, 0, (uint64_t)(int64_t)-FRAME);
-  emit(x, AIR_MEMCPY_SMALL, frame, in, 0, FRAME);
+  emit(x, AIR_MEMORY, frame, in, air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0), FRAME);
   for (unsigned j = 0; j < n; j++) {
     int off = (int)(j * w);
     unsigned ap =
@@ -54,7 +54,7 @@ static void fixture(Fixture *x, unsigned w, AirOp op, int d, int a, int b,
     x->bin[j] = emit(x, op, swap ? r : l, swap ? l : r, 0, 0);
     x->st[j] = emit(x, AIR_STORE, dp, x->bin[j], w, 0);
   }
-  emit(x, AIR_MEMCPY_SMALL, out, frame, 0, FRAME);
+  emit(x, AIR_MEMORY, out, frame, air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0), FRAME);
   unsigned z = emit(x, AIR_IMM, 0, 0, 0, 73);
   x->b = (AirBlock){.start = 0, .end = x->f.nv, .result = z, .exit = AIR_RET};
   assert(air_valid(&x->f));

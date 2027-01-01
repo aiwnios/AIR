@@ -279,7 +279,7 @@ static int air_slp_f32_span_safe(const AirFunction *f, const AirAaFacts *fa,
     if (op == AIR_CALL || op == AIR_RAW_ASM || op == AIR_ATOMIC_RMW ||
         op == AIR_ATOMIC_CAS || op == AIR_BITOP || op == AIR_STACK_ALLOC ||
         op == AIR_STACK_RESTORE || op == AIR_BOUNDS_CHECK ||
-        op == AIR_MEMCPY_SMALL || op == AIR_MEMSET_SMALL ||
+        air_memory_writes(op, f->v[i].aux) ||
         op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM ||
         op == AIR_V128_FMA_ACCUM_MEM || op == AIR_V128_STORE ||
         op == AIR_VSET)
@@ -1408,7 +1408,7 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
               }
               if (op == AIR_CALL ||
                   op == AIR_RAW_ASM || op == AIR_ATOMIC_RMW || op == AIR_ATOMIC_CAS ||
-                  op == AIR_MEMCPY_SMALL || op == AIR_MEMSET_SMALL ||
+                  air_memory_writes(op, w->v[p].aux) ||
                   op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM ||
                   op == AIR_STACK_ALLOC || op == AIR_STACK_RESTORE ||
                   op == AIR_BOUNDS_CHECK)

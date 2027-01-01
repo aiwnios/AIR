@@ -487,7 +487,7 @@ static void check_random_cfgs(void) {
 
 static void check_licm_memory_guards(void) {
   AirValue v[]={{.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8},{.op=AIR_IMM},
-                {.op=AIR_MEMCPY_SMALL,.a=1,.b=0,.imm=8},{.op=AIR_IMM}};
+                {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0),.a=1,.b=0,.imm=8},{.op=AIR_IMM}};
   unsigned last[]={3,3,3,5};
   AirBlock b={.end=4,.exit=AIR_RET,.result=3};
   AirCall c={.is_short=1,.nargs=1};
@@ -499,7 +499,7 @@ static void check_licm_memory_guards(void) {
   assert(air_licm_frame_is_private(&f,&a)); /* Writes are tracked separately. */
   last[2]=4;
   assert(!air_licm_frame_is_private(&f,&a)); /* No assumption on returned pointer. */
-  v[2].op=AIR_MEMCMP_SMALL;
+  v[2].op = AIR_MEMORY; v[2].aux = air_memory_aux(AIR_MEM_COMPARE_DIFFERENT, 0);
   assert(air_licm_frame_is_private(&f,&a)); /* Integer compare result may escape. */
   v[2].imm=129;
   assert(!air_licm_frame_is_private(&f,&a));

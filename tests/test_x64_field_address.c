@@ -202,7 +202,7 @@ static uint64_t __attribute__((ms_abi)) call_helper_ms(uint64_t x) { return call
  * - Single-base disp folded across AIR_CALL (p->field = fn(x))
  * - Multi-use float64 load/store and chained field offsets (p+d1, p+d2)
  * - Folding inside blocks preceded by AIR_RAW_ASM label markers (and NOT across them)
- * - SIB+disp folded into mem-ALU/CMP and AIR_MEMCPY_SMALL (4B/8B/16B) */
+ * - SIB+disp folded into mem-ALU/CMP and AIR_MEMORY copy mode (4B/8B/16B) */
 static void test_extended_addrmodes(AirTarget abi) {
   /* 1. Materialized 3-component scaled LEA: (base + (idx << 3)) + 24 */
   {

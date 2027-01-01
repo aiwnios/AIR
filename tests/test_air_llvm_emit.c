@@ -1,3 +1,4 @@
+#include "air/memory_ops.h"
 #include "air/llvm_emit.h"
 #include "air/block_ir.h"
 #include "air/text.h"
@@ -318,13 +319,13 @@ static void check_typed_large_copy(void){
   assert(air_emit_llvm_fn_str(&ir,&len,&f,&opt,&cb)&&!ir);
 }
 
-/* AIR_MEMCMP_SMALL returns difference (0 equal, 1 different). In
+/* AIR_MEMORY compare mode returns difference (0 equal, 1 different). In
  * the emitted loop a mismatch exits cm_loop, equality of all bytes exits
  * cm_next; record both outgoing values and reject invalid extents. */
 static void check_fixed_difference(void) {
   AirValue v[] = {{.op=AIR_ARG,.type=AIR_U64},
                   {.op=AIR_ARG,.type=AIR_U64,.imm=1},
-                  {.op=AIR_MEMCMP_SMALL,.type=AIR_U64,.a=0,.b=1}};
+                  {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COMPARE_DIFFERENT, 0),.type=AIR_U64,.a=0,.b=1}};
   AirBlock b={.end=3,.exit=AIR_RET,.result=2};
   AirFunction f={.v=v,.nv=3,.block=&b,.nb=1,.argc=2};
   AirLlvmOptions opt={.fn_name="fixed_difference"};

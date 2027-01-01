@@ -133,11 +133,8 @@ static int private_uses(const AirFunction *f, uint8_t *uses) {
         return 0;
       ptr[i] = 1;
       break; /* conservatively taint unused result */
-    case AIR_MEMCPY_SMALL:
-    case AIR_MEMSET_SMALL:
-      ptr[i] = (mask & 1u) != 0;
-      break;
-    case AIR_MEMCMP_SMALL:
+    case AIR_MEMORY:
+      if (air_memory_writes(v->op, v->aux)) ptr[i] = (mask & 1u) != 0;
       break;
     default:
       return 0;

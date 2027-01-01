@@ -13,21 +13,21 @@ optimizer in the x86-64, AArch64/RV64 and s390x entry points.
 
 | Idiom | Rewritten to | Exact form |
 | --- | --- | --- |
-| Constant fill | `AIR_MEMSET_SMALL` | One `W`-byte store per trip of a constant whose bytes are all equal, `W` in 1/2/4/8 |
-| Element copy | `AIR_MEMCPY_SMALL` | One `W`-byte load and one `W`-byte store per trip at the same index, `W` in 1/2/4/8 |
-| Equality compare | `AIR_MEMCMP_SMALL` | Two `W`-byte loads per trip, mismatch branch to a return of 0, success return of 1 |
+| Constant fill | `AIR_MEMORY` fill mode | One `W`-byte store per trip of a constant whose bytes are all equal, `W` in 1/2/4/8 |
+| Element copy | `AIR_MEMORY` copy mode | One `W`-byte load and one `W`-byte store per trip at the same index, `W` in 1/2/4/8 |
+| Equality compare | `AIR_MEMORY` compare mode | Two `W`-byte loads per trip, mismatch branch to a return of 0, success return of 1 |
 | First-match search | `AIR_MEMCHR` | One byte load per trip at `src + i`, compare to a needle slot, found exit returns `src + i`, not-found exit returns 0; the count stays dynamic |
 | String length | `AIR_STRLEN` | Byte load at `src + i` until NUL, exit returns the index; one byte at a time, never past the NUL |
-| Difference reduction | `AIR_MEMCMP_SMALL` | Two loads per trip, XOR, OR into an accumulator; the accumulator's only later use is a zero test, which the 0/1 memcmp result preserves |
+| Difference reduction | `AIR_MEMORY` compare mode | Two loads per trip, XOR, OR into an accumulator; the accumulator's only later use is a zero test, which the 0/1 memcmp result preserves |
 
-`AIR_MEMCPY_SMALL`, `AIR_MEMSET_SMALL` and `AIR_MEMCMP_SMALL` already existed
+The fixed `AIR_MEMORY` copy, fill and comparison modes already existed as separate opcodes
 and every target lowers them. `AIR_MEMCHR` and `AIR_STRLEN` are new in this
 lane: text, bytecode, the scalar interpreter, the bytecode VM and the
 x86-64 lowering are implemented, and both opcodes also lower on AArch64 and
 RV64 with page-safe word scans. `AIR_MEMCHR` is `a` = source address, `b` = needle word,
 `c` = byte count, returning the first matching address or 0. `AIR_STRLEN` is
 `a` = source address, returning the bytes before the first NUL. The pass adds
-no runtime call. `AIR_MEMCMP_SMALL` returns 0 for equal spans and 1 for
+no runtime call. `AIR_MEMORY` compare mode returns 0 for equal spans and 1 for
 different ones.
 
 ## Matched shapes
@@ -63,7 +63,7 @@ different ones.
 9. **Difference-reduction loop** (`diff |= a[i] ^ b[i]; return diff == 0;`).
    The accumulator is initialized to zero, ORs the XOR of the two loaded
    elements each trip, and is read afterwards only by an `eq`/`ne` zero test.
-   The rewrite stores the 0/1 `AIR_MEMCMP_SMALL` result in the accumulator, so
+   The rewrite stores the 0/1 `AIR_MEMORY` compare mode result in the accumulator, so
    that same test keeps its truth value; a raw escaping accumulator is
    refused.
 10. **Two-way unrolled loop** (`i += 2` with elements at `i` and `i + 1`). The
@@ -101,7 +101,7 @@ into a member. Bridge blocks must be empty one-successor forwards.
 Bounds may be non-literal *syntax* when they fold to a literal through the
 constant-expression evaluator (including a preheader slot holding such a
 value). A genuinely runtime trip count is refused for the bulk copy/set/compare:
-`AIR_MEMCPY_SMALL`, `AIR_MEMSET_SMALL` and `AIR_MEMCMP_SMALL` take their byte
+The three fixed `AIR_MEMORY` modes take their byte
 count as an immediate, so a dominating clamp `n <= 128` bounds the loop but
 does not give one exact size. For the same reason `while (n--)` is admitted
 only when `n` holds a literal at loop entry. The search idiom is the
@@ -110,7 +110,7 @@ be genuinely dynamic.
 
 ## Copy direction
 
-`AIR_MEMCPY_SMALL` has overlap-safe (memmove) semantics on every target, but
+`AIR_MEMORY` copy mode has overlap-safe (memmove) semantics on every target, but
 a forward byte loop is *not* memmove when `dst > src` and the ranges overlap:
 the loop re-reads bytes it has already overwritten. The pass therefore
 requires a static direction proof, not just the intrinsic's contract:

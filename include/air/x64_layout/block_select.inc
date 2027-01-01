@@ -225,7 +225,7 @@ static inline int x64_op_uses_ymm(const AirFunction *f, const AirValue *v) {
   return 1;
   if (v->op == AIR_V128_FMA_ACCUM_MEM && (v->imm & 32u))
   return 1;
-  if ((v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL) &&
+  if ((air_memory_writes(v->op, v->aux)) &&
       !f->x64_no_sse && (f->target_features & AIR_FEATURE_AVX2) &&
       v->imm >= 32 && v->imm <= 128)
   return 1;
@@ -245,7 +245,7 @@ static inline int x64_op_uses_legacy_sse(const AirFunction *f, const AirValue *v
     case AIR_V128_BIN_MEM : case AIR_V128_LANE_MEM : case AIR_V128_FMA_ACCUM_MEM :
     case AIR_X64_V128_MOVEMASK :
     case AIR_X64_V128_SHR_BYTES : case AIR_X64_V128_MOVNTDQ :
-    case AIR_MEMCPY_SMALL : case AIR_MEMSET_SMALL : case AIR_MEMCMP_SMALL :
+    case AIR_MEMORY:
     case AIR_CALL : case AIR_RAW_ASM :
     return 1;
     case AIR_LOAD : case AIR_STORE :

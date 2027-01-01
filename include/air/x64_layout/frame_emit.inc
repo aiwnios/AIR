@@ -229,8 +229,8 @@ static int x64_block_frameless_ok(const AirFunction *f, const AirAllocation *a,
       case AIR_CALL : case AIR_BOUNDS_CHECK : case AIR_RAW_ASM :
       case AIR_FRAME_ADDR : case AIR_LADDR : case AIR_PIN_GET : case AIR_PIN_SET :
       case AIR_PIN_ADDR : case AIR_STACK_SAVE : case AIR_STACK_RESTORE :
-      case AIR_STACK_ALLOC : case AIR_SYSV_VA_START : case AIR_MEMCPY_SMALL :
-      case AIR_MEMSET_SMALL : case AIR_MEMCMP_SMALL : case AIR_MEMCHR : case AIR_STRLEN :
+      case AIR_STACK_ALLOC : case AIR_SYSV_VA_START : case AIR_MEMORY:
+        case AIR_MEMCHR : case AIR_STRLEN :
       case AIR_BYTE_XLAT : case AIR_BYTE_SCAN_LUT : case AIR_GF2P8AFFINE :
       case AIR_CLMUL : case AIR_CUSE : case AIR_STRCPY : case AIR_BLIT_KEY8 :
       case AIR_ATOMIC_RMW : case AIR_ATOMIC_CAS : case AIR_X64_ATOMIC_EXCHANGE :

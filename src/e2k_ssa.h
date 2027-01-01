@@ -54,8 +54,8 @@ static int e2k_ssa_operands(const AirFunction *f, const AirValue *v) {
   switch (v->op) {
   case AIR_CALL: case AIR_RAW_ASM: case AIR_LADDR: case AIR_SHORT_ADDR:
   case AIR_ATOMIC_RMW: case AIR_ATOMIC_CAS: case AIR_BITOP:
-  case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_V128_BIN_MEM:
-  case AIR_MEMCMP_SMALL: case AIR_BOUNDS_CHECK: case AIR_SEG_LOAD:
+  case AIR_MEMORY:  case AIR_V128_BIN_MEM:
+   case AIR_BOUNDS_CHECK: case AIR_SEG_LOAD:
   case AIR_WASM_TRY: case AIR_WASM_LONGJMP: case AIR_WASM_AOT_YIELD:
     return 0;
   default: return 1;

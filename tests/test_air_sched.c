@@ -2278,7 +2278,7 @@ static void test_opcode_cost_model(void) {
   assert(air_sched_value_cost(&c,&w).lat==7);
   /* E2K has its own existing base model, but no word-family lowering/cost. */
   AirSchedTarget e = air_sched_target_default(AIR_TARGET_E2K);
-  assert(e.op_costs && !e.mode_costs);
+  assert(e.op_costs && e.mode_costs && !e.mode_costs[AIR_WORD_OP_ROR].lat);
   assert(air_sched_op_unit(&e, AIR_ADD, 1) ==
          (e.op_costs[AIR_ADD].lat ? e.op_costs[AIR_ADD].unit : 1));
 }

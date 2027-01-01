@@ -92,7 +92,7 @@ static void small_copy(unsigned size, int avx2) {
   char src[256];
   snprintf(src,sizeof src,"air 3\nfn f u64 u64 u64 u64\nblock 0\n"
     "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n2 = arg u64 0 0 0 0 2\n"
-    "3 = memcpy_small u64 0 1 0 0 %u\nret 2\n",size);
+    "3 = memory u64 0 1 0 256 %u\nret 2\n",size);
   AirTextProgram *p=air_text_parse(src,strlen(src),NULL);assert(p);
   AirFunction *f=air_text_function(p);f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
   AirAllocation a={0};X64Layout l={0};

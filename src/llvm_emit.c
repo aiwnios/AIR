@@ -1416,26 +1416,67 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
         }
         break;
       }
-      case AIR_MEMCPY_SMALL: {
-        unsigned ta = ++tmp_seq, tb = ++tmp_seq;
-        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
-        lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
-        lb_printf(&buf, "  %%md%u = inttoptr i64 %%ci%u to ptr\n"
-                        "  %%ms%u = inttoptr i64 %%ci%u to ptr\n"
-                        "  call void @llvm.memmove.p0.p0.i64(ptr %%md%u, ptr %%ms%u, i64 %llu, i1 false)\n"
-                        "  %%v%u = add i64 %%ci%u, 0\n",
-                  i, ta, i, tb, i, i, (unsigned long long)v->imm, i, ta);
+      case AIR_MEMORY: {
+        if (!air_memory_fixed_size(v, air_memory_contract(v->op, v->aux))) {
+          err = "invalid fixed memory kind or size"; break;
+        }
+        switch (air_memory_kind(v->op, v->aux)) {
+        case AIR_MEM_COPY_SNAPSHOT: {
+          unsigned ta = ++tmp_seq, tb = ++tmp_seq;
+          lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+          lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
+          lb_printf(&buf, "  %%md%u = inttoptr i64 %%ci%u to ptr\n"
+                          "  %%ms%u = inttoptr i64 %%ci%u to ptr\n"
+                          "  call void @llvm.memmove.p0.p0.i64(ptr %%md%u, ptr %%ms%u, i64 %llu, i1 false)\n"
+                          "  %%v%u = add i64 %%ci%u, 0\n",
+                    i, ta, i, tb, i, i, (unsigned long long)v->imm, i, ta);
+          break;
+        }
+        case AIR_MEM_FILL_BYTE: {
+          unsigned ta = ++tmp_seq;
+          lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+          lb_printf(&buf, "  %%md%u = inttoptr i64 %%ci%u to ptr\n"
+                          "  call void @llvm.memset.p0.i64(ptr %%md%u, i8 %u, i64 %llu, i1 false)\n"
+                          "  %%v%u = add i64 %%ci%u, 0\n",
+                    i, ta, i, (unsigned)(v->aux & 0xff), (unsigned long long)v->imm, i, ta);
+          break;
+        }
+        case AIR_MEM_COMPARE_DIFFERENT: {
+          unsigned ta = ++tmp_seq, tb = ++tmp_seq;
+          lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+          lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
+          uint64_t n = v->imm;
+          if (n == 0 || n > 128) { err = "invalid memcmp_small size"; break; }
+          lb_printf(&buf,
+                    "  %%cml%u = inttoptr i64 %%ci%u to ptr\n"
+                    "  %%cmr%u = inttoptr i64 %%ci%u to ptr\n"
+                    "  br label %%cm_loop%u\n"
+                    "cm_loop%u:\n"
+                    "  %%cmi%u = phi i64 [ 0, %%%s ], [ %%cmx%u, %%cm_next%u ]\n"
+                    "  %%cma%u = getelementptr inbounds i8, ptr %%cml%u, i64 %%cmi%u\n"
+                    "  %%cmb%u = getelementptr inbounds i8, ptr %%cmr%u, i64 %%cmi%u\n"
+                    "  %%cmva%u = load i8, ptr %%cma%u, align 1\n"
+                    "  %%cmvb%u = load i8, ptr %%cmb%u, align 1\n"
+                    "  %%cmeq%u = icmp eq i8 %%cmva%u, %%cmvb%u\n"
+                    "  br i1 %%cmeq%u, label %%cm_next%u, label %%cm_done%u\n"
+                    "cm_next%u:\n"
+                    "  %%cmx%u = add i64 %%cmi%u, 1\n"
+                    "  %%cmd%u = icmp ult i64 %%cmx%u, %llu\n"
+                    "  br i1 %%cmd%u, label %%cm_loop%u, label %%cm_done%u\n"
+                    "cm_done%u:\n"
+                    "  %%v%u = phi i64 [ 1, %%cm_loop%u ], [ 0, %%cm_next%u ]\n",
+                    i, ta, i, tb, i,
+                    i, i, cur_bb, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i,
+                    i, i, i, i, i, (unsigned long long)n, i, i, i,
+                    i, i, i, i);
+          snprintf(cur_bb, sizeof cur_bb, "cm_done%u", i);
+          break;
+        }
+        default: err = "invalid memory mode"; break;
+        }
         break;
       }
-      case AIR_MEMSET_SMALL: {
-        unsigned ta = ++tmp_seq;
-        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
-        lb_printf(&buf, "  %%md%u = inttoptr i64 %%ci%u to ptr\n"
-                        "  call void @llvm.memset.p0.i64(ptr %%md%u, i8 %u, i64 %llu, i1 false)\n"
-                        "  %%v%u = add i64 %%ci%u, 0\n",
-                  i, ta, i, (unsigned)(v->aux & 0xff), (unsigned long long)v->imm, i, ta);
-        break;
-      }
+
       case AIR_ATOMIC_RMW: {
         AirRmw rmw = air_rmw_decode(v->aux);
         if (!air_rmw_op_valid(rmw.op) || !air_rmw_width_valid(rmw.bytes)) {
@@ -1892,37 +1933,7 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
         snprintf(cur_bb, sizeof cur_bb, "mc_done%u", i);
         break;
       }
-      case AIR_MEMCMP_SMALL: {
-        unsigned ta = ++tmp_seq, tb = ++tmp_seq;
-        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
-        lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
-        uint64_t n = v->imm;
-        if (n == 0 || n > 128) { err = "invalid memcmp_small size"; break; }
-        lb_printf(&buf,
-                  "  %%cml%u = inttoptr i64 %%ci%u to ptr\n"
-                  "  %%cmr%u = inttoptr i64 %%ci%u to ptr\n"
-                  "  br label %%cm_loop%u\n"
-                  "cm_loop%u:\n"
-                  "  %%cmi%u = phi i64 [ 0, %%%s ], [ %%cmx%u, %%cm_next%u ]\n"
-                  "  %%cma%u = getelementptr inbounds i8, ptr %%cml%u, i64 %%cmi%u\n"
-                  "  %%cmb%u = getelementptr inbounds i8, ptr %%cmr%u, i64 %%cmi%u\n"
-                  "  %%cmva%u = load i8, ptr %%cma%u, align 1\n"
-                  "  %%cmvb%u = load i8, ptr %%cmb%u, align 1\n"
-                  "  %%cmeq%u = icmp eq i8 %%cmva%u, %%cmvb%u\n"
-                  "  br i1 %%cmeq%u, label %%cm_next%u, label %%cm_done%u\n"
-                  "cm_next%u:\n"
-                  "  %%cmx%u = add i64 %%cmi%u, 1\n"
-                  "  %%cmd%u = icmp ult i64 %%cmx%u, %llu\n"
-                  "  br i1 %%cmd%u, label %%cm_loop%u, label %%cm_done%u\n"
-                  "cm_done%u:\n"
-                  "  %%v%u = phi i64 [ 1, %%cm_loop%u ], [ 0, %%cm_next%u ]\n",
-                  i, ta, i, tb, i,
-                  i, i, cur_bb, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i,
-                  i, i, i, i, i, (unsigned long long)n, i, i, i,
-                  i, i, i, i);
-        snprintf(cur_bb, sizeof cur_bb, "cm_done%u", i);
-        break;
-      }
+
       case AIR_V128_BIN_MEM: {
         const char *vop = v->aux == 0 ? "and" : v->aux == 1 ? "or" : v->aux == 2 ? "xor" : NULL;
         if (!vop) { err = "invalid v128_bin_mem op"; break; }

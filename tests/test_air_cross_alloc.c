@@ -662,7 +662,7 @@ static void selected_transfer_contract(void){
 }
 static void selected_choice_contracts(void){
   AirValue val[]={V(ARG,0,0,0),V(ARG,0,0,1),V(ADD,0,1,0),V(ADD,0,1,0),
-    V(NOP,0,0,0),V(NOP,0,0,0),V(MEMCPY_SMALL,2,3,8)};
+    V(NOP,0,0,0),V(NOP,0,0,0),((AirValue){.op=AIR_MEMORY,.type=AIR_U64,.a=2,.b=3,.imm=8,.aux=air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0)})};
   AirBlock bb={.end=7};AirFunction f={.block=&bb,.nb=1,.v=val,.nv=7};
   for(unsigned test=0;test<3;test++){
     unsigned last[]={4,4,7,7,0,0,7};int spill[]={-1,-1,-1,-1,-1,-1,-1};
@@ -1461,7 +1461,7 @@ static void residency_s4_abi_asm_win64(void) {
     air_machine_code_dispose(&mc);
   }
 
-  /* 5. x64_no_sse + AIR_STACK_SAVE/ALLOC/RESTORE + AIR_STRLEN + AIR_MEMCMP_SMALL
+  /* 5. x64_no_sse + AIR_STACK_SAVE/ALLOC/RESTORE + AIR_STRLEN + AIR_MEMORY compare mode
    *    + AIR_ATOMIC_RMW + AIR_ATOMIC_CAS in multi-block x64ra loop. */
   {
     AirVar vars[3] = {{.type = AIR_U64}, {.type = AIR_U64}, {.type = AIR_U64}};
@@ -1483,7 +1483,7 @@ static void residency_s4_abi_asm_win64(void) {
       {.op = AIR_LOAD, .type = AIR_U64, .a = 2, .aux = 8},
       {.op = AIR_STORE, .type = AIR_U64, .a = 7, .b = 8, .aux = 8},
       {.op = AIR_STRLEN, .type = AIR_U64, .a = 7},
-      {.op = AIR_MEMCMP_SMALL, .type = AIR_U64, .a = 7, .b = 2, .imm = 8},
+      {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COMPARE_DIFFERENT, 0), .type = AIR_U64, .a = 7, .b = 2, .imm = 8},
       {.op = AIR_ADD, .type = AIR_U64, .a = 10, .b = 11},
       {.op = AIR_STACK_RESTORE, .type = AIR_U64, .a = 5},
       {.op = AIR_VSET, .type = AIR_U64, .a = 12, .imm = 2},

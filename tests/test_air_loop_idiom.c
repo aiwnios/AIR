@@ -134,22 +134,22 @@ static int matches(Fixture *x, unsigned header, AirLoopIdiom *out) {
   return 1;
 }
 
-static unsigned find_op(const Fixture *x, AirOp op) {
+static unsigned find_memory(const Fixture *x, AirMemoryKind kind) {
   for (unsigned i = 0; i < x->f.nv; i++)
-    if (x->v[i].op == op) return i;
+    if (air_memory_is(x->v[i].op,x->v[i].aux,kind)) return i;
   return UINT_MAX;
 }
 
-static void commit_and_check(Fixture *x, unsigned header, AirOp op,
+static void commit_and_check(Fixture *x, unsigned header, AirMemoryKind kind,
                              unsigned imm, int aux) {
   AirLoopIdiom p;
   assert(matches(x, header, &p));
   assert(air_loop_idiom_commit(&x->f, &p));
   assert(air_valid(&x->f));
-  unsigned at = find_op(x, op);
+  unsigned at = find_memory(x, kind);
   assert(at != UINT_MAX);
   assert(x->v[at].imm == imm);
-  if (aux >= 0) assert(x->v[at].aux == aux);
+  if (aux >= 0) assert(air_memory_fill_byte(x->v[at].aux) == (unsigned)aux);
 }
 
 static void rejects(Fixture *x, unsigned header) {
@@ -164,19 +164,19 @@ static void rejects(Fixture *x, unsigned header) {
 static void test_positive(void) {
   Fixture x;
   LoopIds l = build_loop(&x, LOOP_FILL, 17, 1, BASE_ARGS);
-  commit_and_check(&x, l.head, AIR_MEMSET_SMALL, 17, 0x5a);
+  commit_and_check(&x, l.head, AIR_MEM_FILL_BYTE, 17, 0x5a);
 
   l = build_loop(&x, LOOP_FILL, 3, 4, BASE_ARGS);
-  commit_and_check(&x, l.head, AIR_MEMSET_SMALL, 12, 0x5a);
+  commit_and_check(&x, l.head, AIR_MEM_FILL_BYTE, 12, 0x5a);
 
   l = build_loop(&x, LOOP_COPY, 17, 1, BASE_FRAME);
-  commit_and_check(&x, l.head, AIR_MEMCPY_SMALL, 17, -1);
+  commit_and_check(&x, l.head, AIR_MEM_COPY_SNAPSHOT, 17, -1);
 
   l = build_loop(&x, LOOP_COPY, 4, 4, BASE_FRAME);
-  commit_and_check(&x, l.head, AIR_MEMCPY_SMALL, 16, -1);
+  commit_and_check(&x, l.head, AIR_MEM_COPY_SNAPSHOT, 16, -1);
 
   l = build_loop(&x, LOOP_COPY, 17, 1, BASE_SAME_ARG);
-  commit_and_check(&x, l.head, AIR_MEMCPY_SMALL, 17, -1);
+  commit_and_check(&x, l.head, AIR_MEM_COPY_SNAPSHOT, 17, -1);
 }
 
 static unsigned first_in_block(const Fixture *x, unsigned block, AirOp op) {
@@ -282,11 +282,11 @@ static void test_scan_gate(void) {
   LoopIds l = build_loop(&x, LOOP_FILL, 17, 1, BASE_ARGS);
   x.f.loop_idioms = 0;
   assert(air_rewrite_loop_idioms(&x.f) == 0);
-  assert(find_op(&x, AIR_MEMSET_SMALL) == UINT_MAX);
+  assert(find_memory(&x, AIR_MEM_FILL_BYTE) == UINT_MAX);
   x.f.loop_idioms = 1;
   assert(air_rewrite_loop_idioms(&x.f) == 1);
   assert(air_valid(&x.f));
-  assert(find_op(&x, AIR_MEMSET_SMALL) != UINT_MAX);
+  assert(find_memory(&x, AIR_MEM_FILL_BYTE) != UINT_MAX);
   assert(air_rewrite_loop_idioms(&x.f) == 0);
   (void)l;
 }
@@ -375,7 +375,7 @@ static void test_compare(void) {
          p.success == l.exit && p.fail == 6);
   assert(air_loop_idiom_commit(&x.f, &p));
   assert(air_valid(&x.f));
-  unsigned at = find_op(&x, AIR_MEMCMP_SMALL);
+  unsigned at = find_memory(&x, AIR_MEM_COMPARE_DIFFERENT);
   assert(at != UINT_MAX && x.v[at].imm == 8);
 
   l = build_compare(&x, 64, 1);

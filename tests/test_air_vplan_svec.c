@@ -439,7 +439,7 @@ static void build_kissfft_bfly_frame(FnBuf *x, int shared_tw) {
   unsigned out_p = emit_v(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 1});
   unsigned fr = emit_v(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
                                      .imm = (uint64_t)(int64_t)-64});
-  emit_v(x, (AirValue){.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = fr, .b = in_p, .imm = 48});
+  emit_v(x, (AirValue){.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0), .type = AIR_U64, .a = fr, .b = in_p, .imm = 48});
   for (int k = 0; k < 2; ++k) {
     int64_t ao = -64 + k * 8, bo = -48 + k * 8, wo = shared_tw ? -32 : (-32 + k * 8);
     unsigned ar_p = emit_v(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)ao});
@@ -469,7 +469,7 @@ static void build_kissfft_bfly_frame(FnBuf *x, int shared_tw) {
     emit_v(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = ar_p, .b = adr, .aux = 32 | 4});
     emit_v(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = ai_p, .b = adi, .aux = 32 | 4});
   }
-  emit_v(x, (AirValue){.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = out_p, .b = fr, .imm = 32});
+  emit_v(x, (AirValue){.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0), .type = AIR_U64, .a = out_p, .b = fr, .imm = 32});
   unsigned rv = emit_v(x, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 0});
   x->b[0] = (AirBlock){.start = 0, .end = x->f.nv, .exit = AIR_RET, .result = rv};
   x->f.nb = 1;

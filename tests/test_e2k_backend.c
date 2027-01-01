@@ -4,6 +4,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "air/memory_ops.h"
 #include "air/air.h"
 #include "air/e2k.h"
 #include "../src/e2k_encode.h"
@@ -482,7 +483,7 @@ static void small_memory(void) {
   uint8_t bytes[280], expected[280];
   for (unsigned j = 0; j < sizeof(bytes); ++j) expected[j] = bytes[j] = (uint8_t)(j*31);
   test_name = "overlapping 127-byte copy";
-  AirValue copy[] = {ARG(0), ARG(1), {.op=AIR_MEMCPY_SMALL,.a=0,.b=1,.imm=127}, IMM(1)};
+  AirValue copy[] = {ARG(0), ARG(1), {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0),.a=0,.b=1,.imm=127}, IMM(1)};
   AirBlock b[] = {RET(0,4,3)};
   AirFunction f = FN(copy,b,2);
   Image image = build(&f, NULL, 0);
@@ -492,8 +493,8 @@ static void small_memory(void) {
   release(image);
 
   test_name = "masked tail fill and compare";
-  AirValue fill[] = {ARG(0), ARG(1), {.op=AIR_MEMSET_SMALL,.a=0,.aux=202,.imm=23},
-                     {.op=AIR_MEMCMP_SMALL,.a=0,.b=1,.imm=23}};
+  AirValue fill[] = {ARG(0), ARG(1), {.op = AIR_MEMORY,.a=0,.aux = air_memory_aux(AIR_MEM_FILL_BYTE, 202),.imm=23},
+                     {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COMPARE_DIFFERENT, 0),.a=0,.b=1,.imm=23}};
   f = (AirFunction)FN(fill,b,2);
   image = build(&f, NULL, 0);
   memset(bytes+200, 202, 23);

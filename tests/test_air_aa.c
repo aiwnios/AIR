@@ -17,25 +17,32 @@ static AirFrameRange known(int64_t offset, uint32_t width) {
 static void test_memory_contract(void) {
   static const struct {
     AirOp op;
+    int aux;
     unsigned arity, reads, writes, extent, result;
   } cases[] = {
-    {AIR_MEMCPY_SMALL,2,2,1,AIR_MEM_EXTENT_FIXED,AIR_MEM_RESULT_DST},
-    {AIR_MEMSET_SMALL,1,0,1,AIR_MEM_EXTENT_FIXED,AIR_MEM_RESULT_DST},
-    {AIR_MEMCMP_SMALL,2,3,0,AIR_MEM_EXTENT_FIXED,AIR_MEM_RESULT_DIFFERENT},
-    {AIR_MEMCHR,3,1,0,AIR_MEM_EXTENT_BOUNDED,AIR_MEM_RESULT_MATCH},
-    {AIR_STRLEN,1,1,0,AIR_MEM_EXTENT_NUL,AIR_MEM_RESULT_LENGTH}
+    {AIR_MEMORY,AIR_MEM_COPY_SNAPSHOT<<8,2,2,1,AIR_MEM_EXTENT_FIXED,AIR_MEM_RESULT_DST},
+    {AIR_MEMORY,AIR_MEM_FILL_BYTE<<8,1,0,1,AIR_MEM_EXTENT_FIXED,AIR_MEM_RESULT_DST},
+    {AIR_MEMORY,AIR_MEM_COMPARE_DIFFERENT<<8,2,3,0,AIR_MEM_EXTENT_FIXED,AIR_MEM_RESULT_DIFFERENT},
+    {AIR_MEMCHR,0,3,1,0,AIR_MEM_EXTENT_BOUNDED,AIR_MEM_RESULT_MATCH},
+    {AIR_STRLEN,0,1,1,0,AIR_MEM_EXTENT_NUL,AIR_MEM_RESULT_LENGTH}
   };
   assert(!air_memory_contract(AIR_ADD, 0));
+  for(int mode=-1;mode<=1024;mode++){
+    int valid=mode==256 || (mode>=512 && mode<=767) || mode==768;
+    assert(air_memory_mode_valid(mode)==valid);
+    assert(!!air_memory_contract(AIR_MEMORY,mode)==valid);
+    assert((air_mode_arity(AIR_MEMORY,mode)>=0)==valid);
+  }
   for (unsigned k=0;k<sizeof cases/sizeof *cases;k++) {
-    const AirMemoryContract *spec=air_memory_contract(cases[k].op, 0);
+    const AirMemoryContract *spec=air_memory_contract(cases[k].op, cases[k].aux);
     assert(spec && spec->arity==cases[k].arity &&
            spec->read_mask==cases[k].reads && spec->write_mask==cases[k].writes &&
            spec->extent==cases[k].extent && spec->result==cases[k].result);
-    assert(air_memory_writes(cases[k].op, 0)==(int)cases[k].writes);
-    assert(air_mode_arity(cases[k].op, 0)==(int)spec->arity);
-    assert(air_mode_has_side_effect(cases[k].op, 0)==(int)spec->write_mask);
+    assert(air_memory_writes(cases[k].op, cases[k].aux)==(int)cases[k].writes);
+    assert(air_mode_arity(cases[k].op, cases[k].aux)==(int)spec->arity);
+    assert(air_mode_has_side_effect(cases[k].op, cases[k].aux)==(int)spec->write_mask);
     for (unsigned size=0;size<=129;size++) {
-      AirValue v={.op=cases[k].op,.type=AIR_U64,.a=11,.b=29,.c=33,.imm=size};
+      AirValue v={.op=cases[k].op,.aux=cases[k].aux,.type=AIR_U64,.a=11,.b=29,.c=33,.imm=size};
       unsigned ra[3], rw[3], nr=0, wa=0, ww=0;
       int hw=0, ok=cases[k].extent==AIR_MEM_EXTENT_FIXED && size && size<=128;
       assert(air_memory_fixed_size(&v,spec)==(ok?size:0));
@@ -48,7 +55,7 @@ static void test_memory_contract(void) {
       if (cases[k].reads&2) {assert(ra[i]==29 && rw[i]==size); i++;}
       assert(nr==i);
     }
-    AirValue malformed={.op=cases[k].op,.imm=UINT64_C(0x100000001)};
+    AirValue malformed={.op=cases[k].op,.aux=cases[k].aux,.imm=UINT64_C(0x100000001)};
     assert(!air_memory_fixed_size(&malformed,spec));
     unsigned ra[3], rw[3];
     assert(!air_aa_wide_op_raw(NULL,&malformed,ra,rw,NULL,NULL,NULL,NULL));
@@ -153,7 +160,7 @@ static void test_derive_use(void) {
   assert(air_aa_derive_use(&v, 1, 0, 0) == AIR_AA_USE_NONE);
   v.op = AIR_BOUNDS_CHECK;
   assert(air_aa_derive_use(&v, 1, 0, 0) == AIR_AA_USE_NONE);
-  v.op = AIR_MEMCPY_SMALL;
+  v.op = AIR_MEMORY; v.aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0);
   assert(air_aa_derive_use(&v, 1, 1, 0) == AIR_AA_USE_NONE);
 
   /* Storing a derived pointer as data escapes; using it as the address does not. */
@@ -771,7 +778,7 @@ static void test_wide_op_aa_and_dse(void) {
     {.op = AIR_IMM, .type = AIR_U64, .imm = 42},                   /* 3 */
     {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 3, .aux = 8},  /* 4: init [-32,-24) */
     {.op = AIR_LOAD, .type = AIR_U64, .a = 2, .aux = 8},           /* 5: load scalar */
-    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 1, .b = 0, .imm = 16}, /* 6: reads [-32,-16), writes [-16,0) */
+    {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0), .type = AIR_U64, .a = 1, .b = 0, .imm = 16}, /* 6: reads [-32,-16), writes [-16,0) */
     {.op = AIR_LOAD, .type = AIR_U64, .a = 2, .aux = 8},           /* 7: redundant scalar load across disjoint memcpy */
     {.op = AIR_ADD, .type = AIR_U64, .a = 5, .b = 7},              /* 8 */
   };
@@ -791,7 +798,7 @@ static void test_wide_op_aa_and_dse(void) {
   air_aa_facts_dispose(&f2);
 }
 
-/* CompCert-style copy equation transport across non-overlapping AIR_MEMCPY_SMALL
+/* CompCert-style copy equation transport across non-overlapping AIR_MEMORY copy
  * on compiler-proven frame intervals, plus overlapping negative control. */
 static void test_memcpy_equation_transport(void) {
   AirValue v[] = {
@@ -799,7 +806,7 @@ static void test_memcpy_equation_transport(void) {
     {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-16}, /* 1: dst [-16,0) */
     {.op = AIR_IMM, .type = AIR_U64, .imm = 77},                   /* 2 */
     {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 2, .aux = 8},  /* 3: src[0] = 77 */
-    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 1, .b = 0, .imm = 16}, /* 4: dst = src */
+    {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0), .type = AIR_U64, .a = 1, .b = 0, .imm = 16}, /* 4: dst = src */
     {.op = AIR_LOAD, .type = AIR_U64, .a = 1, .aux = 8},           /* 5: load dst[0] -> fwd 77 */
   };
   AirBlock bb = {.start = 0, .end = 6, .exit = AIR_RET, .result = 5};
@@ -819,7 +826,7 @@ static void test_memcpy_equation_transport(void) {
     {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-24}, /* 1 */
     {.op = AIR_IMM, .type = AIR_U64, .imm = 77},                   /* 2 */
     {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 2, .aux = 8},  /* 3 */
-    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 1, .b = 0, .imm = 16}, /* 4: overlaps */
+    {.op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COPY_SNAPSHOT, 0), .type = AIR_U64, .a = 1, .b = 0, .imm = 16}, /* 4: overlaps */
     {.op = AIR_LOAD, .type = AIR_U64, .a = 1, .aux = 8},           /* 5 */
   };
   AirBlock bb2 = {.start = 0, .end = 6, .exit = AIR_RET, .result = 5};

@@ -103,9 +103,9 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
   [AIR_X64_V256_MOVEMASK] = {3, 4, 1, UNIT_FP},
   [AIR_V128_FMA_ACCUM_MEM] = {5, 2, 1, UNIT_MEM},
   /* Block moves/copies (rep movs/stos or unrolled; size in imm). */
-  [AIR_MEMCPY_SMALL] = {5, 12, 5, UNIT_MEM}, /* MOVS: 5 ops, 3/cycle */
-  [AIR_MEMSET_SMALL] = {3, 12, 3, UNIT_MEM}, /* STOS: 3 ops, 3/cycle */
-  [AIR_MEMCMP_SMALL] = {6, 12, 6, UNIT_MEM}, /* CMPS: 6 ops, 3/cycle */
+
+
+
   [AIR_MEMCHR] = {10, 12, 4, UNIT_MEM}, /* SCAS + loop */
   [AIR_STRLEN] = {10, 12, 4, UNIT_MEM}, /* SCAS + loop */
 
@@ -125,6 +125,10 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
 
 /* Word-family operation cost model (explicit BMI CTZ has separate encoding). */
 static const AirSchedOpCost agner_mode_x64[AIR_MODE_COST_COUNT] = {
+  [AIR_MODE_COST_MEMORY_COPY] = {5, 12, 5, UNIT_MEM},
+  [AIR_MODE_COST_MEMORY_FILL] = {3, 12, 3, UNIT_MEM},
+  [AIR_MODE_COST_MEMORY_COMPARE] = {6, 12, 6, UNIT_MEM},
+
   [AIR_WORD_OP_POPCNT]={3,4,1,UNIT_ALU},[AIR_WORD_OP_CTZ]={2,2,2,UNIT_ALU},
   [AIR_WORD_OP_BSR]={1,1,1,UNIT_ALU},[AIR_WORD_OP_ROR]={1,1,1,UNIT_ALU},
   [AIR_WORD_COST_BMI_CTZ]={1,1,1,UNIT_ALU},

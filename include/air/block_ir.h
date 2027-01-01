@@ -120,12 +120,12 @@ static inline int air_home_at(const AirAllocation *a, unsigned id, unsigned pos,
 */
 static inline int air_mode_arity(AirOp op, int aux) {
   switch (op) {
-  case AIR_MEMCPY_SMALL:
-  case AIR_MEMSET_SMALL:
-  case AIR_MEMCMP_SMALL:
+  case AIR_MEMORY:
   case AIR_MEMCHR:
-  case AIR_STRLEN:
-    return air_memory_contract(op, aux)->arity;
+  case AIR_STRLEN: {
+    const AirMemoryContract *m = air_memory_contract(op, aux);
+    return m ? m->arity : -1;
+  }
   case AIR_NOP:
   case AIR_ARG:
   case AIR_IMM:
@@ -260,12 +260,12 @@ static inline int air_mode_arity(AirOp op, int aux) {
 */
 static inline int air_mode_has_side_effect(AirOp op, int aux) {
   switch (op) {
-  case AIR_MEMCPY_SMALL:
-  case AIR_MEMSET_SMALL:
-  case AIR_MEMCMP_SMALL:
+  case AIR_MEMORY:
   case AIR_MEMCHR:
-  case AIR_STRLEN:
-    return air_memory_writes(op, aux);
+  case AIR_STRLEN: {
+    const AirMemoryContract *m = air_memory_contract(op, aux);
+    return !m || m->write_mask;
+  }
   case AIR_I128_BIN:case AIR_I128_SHIFT:case AIR_I128_FROM:case AIR_I128_TO:case AIR_I128_CMP:
   case AIR_F80_LITERAL:case AIR_F80_BIN:case AIR_F80_FROM:case AIR_F80_TO:case AIR_F80_CMP:
   case AIR_FMA: /* May update the floating-point environment. */
@@ -817,6 +817,9 @@ static int air_valid(const AirFunction *f) {
       case AIR_X64_BMI:
         if (!air_x64_bmi_mode_valid(v)||v->type!=AIR_U64||air_int_width(f->v[v->a].type)!=64||
             air_int_width(f->v[v->b].type)!=64) return 0;
+        break;
+      case AIR_MEMORY:
+        if (!air_memory_fixed_size(v, air_memory_contract(v->op, v->aux))) return 0;
         break;
       case AIR_MEMCHR:
         if (v->op == AIR_MEMCHR &&
@@ -3108,7 +3111,7 @@ static void air_prune_unread_slot_writes(AirFunction *f, AirAllocation *a) {
     const AirValue *v=&f->v[i];
     /* Liveness treats memcmp as pure; do not make a possibly trapping
      * read newly dead just because it fed an otherwise unread slot. */
-    if (v->op==AIR_MEMCMP_SMALL || v->op==AIR_MEMCHR || v->op==AIR_STRLEN ||
+    if (air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT) || v->op==AIR_MEMCHR || v->op==AIR_STRLEN ||
         v->op==AIR_BYTE_SCAN_LUT || v->op==AIR_CUSE || v->op==AIR_STRCPY || v->op==AIR_BLIT_KEY8) return;
     if (v->op==AIR_VGET) reads[v->imm / 64] |= UINT64_C(1) << (v->imm % 64);
   }
@@ -4450,8 +4453,7 @@ static inline unsigned air_collect_partial_scalar_frame_slots(
         if (f->v[opnd].op == AIR_FRAME_ADDR) {
           int64_t off = (int64_t)f->v[opnd].imm;
           int64_t span = 16;
-          if (v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
-              v->op == AIR_MEMCMP_SMALL)
+          if ((v->op == AIR_MEMORY))
             span = (int64_t)(v->imm ? v->imm : 16);
           all_cov = 0;
           int64_t hi = off + span;

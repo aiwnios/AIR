@@ -812,7 +812,7 @@ static unsigned wasm_collect_frame_slots(const AirFunction *f,const AirAllocatio
         if (f->v[opnd].op==AIR_FRAME_ADDR) {
           int64_t off=(int64_t)f->v[opnd].imm;
           int64_t span=16;
-          if (v->op==AIR_MEMCPY_SMALL||v->op==AIR_MEMSET_SMALL||v->op==AIR_MEMCMP_SMALL)
+          if (air_memory_writes(v->op, v->aux)||air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT))
             span=(int64_t)(v->imm?v->imm:16);
           all_cov=0;
           if (nspans>=256u) return 0;
@@ -1386,7 +1386,9 @@ static int emit_value_stack(WasmEmitCtx *ctx, unsigned i, unsigned try_target) {
   case AIR_UMULHI:
     if (a!=W_I64 || b!=W_I64 || t!=W_I64) return 0;
     mulhi(w,f,ssa_loc,v->a,v->b,scratch); return 2;
-  case AIR_MEMCMP_SMALL: {
+  case AIR_MEMORY:
+    switch (air_memory_kind(v->op, v->aux)) {
+    case AIR_MEM_COMPARE_DIFFERENT: {
     if (a!=W_I64 || b!=W_I64 || t!=W_I64 || !v->imm || v->imm>128) return 0;
     if ((f->target_features & AIR_FEATURE_SIMD128) && v->imm >= 16) {
       unsigned size=(unsigned)v->imm;
@@ -1413,6 +1415,22 @@ static int emit_value_stack(WasmEmitCtx *ctx, unsigned i, unsigned try_target) {
     put(w,0x50); put(w,0x45); put(w,0xad);
     return 2;
   }
+    case AIR_MEM_COPY_SNAPSHOT: case AIR_MEM_FILL_BYTE:
+    if (!is_int_wt(a) || !v->imm || v->imm>128) return 0;
+    address_ctx(ctx,v->a);
+    if (air_memory_is(v->op, v->aux, AIR_MEM_COPY_SNAPSHOT)) {
+      if (!is_int_wt(b)) return 0;
+      address_ctx(ctx,v->b);
+    } else {
+      iconst(w,0x41,air_memory_fill_byte(v->aux));
+    }
+    iconst(w,memory64?0x42:0x41,v->imm);
+    put(w,0xfc); put(w,air_memory_is(v->op, v->aux, AIR_MEM_COPY_SNAPSHOT)?10:11);
+    put(w,0); /* memory index */
+    if (air_memory_is(v->op, v->aux, AIR_MEM_COPY_SNAPSHOT)) put(w,0);
+    return 1;
+    default: return 0;
+    }
   case AIR_ATOMIC_RMW: {
     const AirRmw rmw=air_rmw_decode(v->aux);
     const unsigned width=rmw.bytes;
@@ -2066,21 +2084,6 @@ static int emit_value_stack(WasmEmitCtx *ctx, unsigned i, unsigned try_target) {
     }
     break;
   }
-  case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL:
-    if (!is_int_wt(a) || !v->imm || v->imm>128) return 0;
-    address_ctx(ctx,v->a);
-    if (v->op==AIR_MEMCPY_SMALL) {
-      if (!is_int_wt(b)) return 0;
-      address_ctx(ctx,v->b);
-    } else {
-      if ((unsigned)v->aux>255) return 0;
-      iconst(w,0x41,(unsigned)v->aux);
-    }
-    iconst(w,memory64?0x42:0x41,v->imm);
-    put(w,0xfc); put(w,v->op==AIR_MEMCPY_SMALL?10:11);
-    put(w,0); /* memory index */
-    if (v->op==AIR_MEMCPY_SMALL) put(w,0);
-    return 1;
   case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
     if (a!=t || b!=t || is_int_wt(t) || t==W_V128) return 0;
     arity=2;
@@ -2606,8 +2609,9 @@ static int wasm_v128_folds_offsets(const AirValue *v, unsigned *nops_out);
  * redundant local.set + local.get pairs across expression trees. */
 static int wasm_op_multi_emit(const AirValue *v, int has_direct) {
   switch (v->op) {
+  case AIR_MEMORY: return air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT);
   case AIR_UMULHI: case AIR_WASM_TRY: case AIR_WASM_LONGJMP:
-  case AIR_BITOP: case AIR_MEMCMP_SMALL:
+  case AIR_BITOP:
   case AIR_V128_BIN_MEM: case AIR_V128_FMA_ACCUM_MEM: case AIR_V128_LANE_MEM:
   case AIR_SVEC_SETVL: case AIR_SVEC_EXTRACT:
     return 1;
@@ -2657,7 +2661,7 @@ static int wasm_op_may_trap_or_write_mem(const AirValue *v) {
   switch (v->op) {
   case AIR_LOAD: case AIR_V128_LOAD: case AIR_SVEC_LOAD:
   case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD:
-  case AIR_MEMCMP_SMALL: case AIR_VEC_CMP_MASK:
+  case AIR_MEMORY: case AIR_VEC_CMP_MASK:
     return 1;
   default:
     return 0;
@@ -3509,7 +3513,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
         AirOp op=f->v[i].op;
         if (op==AIR_NOP || op==AIR_STORE || op==AIR_VSET ||
             op==AIR_SVEC_STORE || op==AIR_V128_STORE ||
-            op==AIR_MEMCPY_SMALL || op==AIR_MEMSET_SMALL) continue;
+            air_memory_writes(op, f->v[i].aux)) continue;
         if (op==AIR_IMM && !(b->exit==AIR_SWITCH && b->result==i)) continue;
         if (nfslots && op==AIR_FRAME_ADDR &&
             find_frame_slot_sub(fslots,fwidths,nfslots,(int64_t)f->v[i].imm,1u,NULL)>=0) continue;
@@ -4049,7 +4053,7 @@ static int wasm_linked_signature(const AirFunction *f,WasmLinkedType *type) {
     switch (v->op) {
     case AIR_DATA_ADDR: case AIR_WASM_TRY: case AIR_WASM_LONGJMP:
     case AIR_ATOMIC_CAS: case AIR_ATOMIC_RMW: case AIR_BITOP:
-    case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
+    case AIR_MEMORY:
     case AIR_MEMCHR: case AIR_STRLEN: case AIR_BYTE_XLAT: case AIR_BYTE_SCAN_LUT: case AIR_CUSE: case AIR_STRCPY: case AIR_BLIT_KEY8:
     case AIR_V128_BIN_MEM: case AIR_V128_LANE_MEM:
     case AIR_STACK_ALLOC: case AIR_STACK_SAVE: case AIR_STACK_RESTORE:

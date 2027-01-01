@@ -187,7 +187,7 @@ static inline int air_mem_inst_is_barrier(const AirSsa *ssa, const AirSsaVal *v)
   }
   default:
     return air_mode_has_side_effect(v->op, v->aux) || air_simd_op_is_vec_store(v->op) ||
-           v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
+           air_memory_writes(v->op, v->aux) ||
            v->op == AIR_X64_PAUSE;
   }
 }

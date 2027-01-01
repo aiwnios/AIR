@@ -13,7 +13,7 @@
  *  - strlen loop.
  *
  * Only exact, local facts are used. No alias assumption is made and no
- * source provenance is reconstructed from a frame offset. AIR_MEMCPY_SMALL
+ * source provenance is reconstructed from a frame offset. AIR_MEMORY copy mode
  * is overlap-safe (memmove), but a forward byte loop is not memmove when
  * dst > src and the ranges overlap, so a copy needs a static direction
  * proof: equal/common-value bases, or frame offsets that are ordered or
@@ -2147,7 +2147,7 @@ static inline int air_lid_match_search_copy_cfg(const AirFunction *f, unsigned h
 }
 
 /* Difference reduction: `diff |= a[i] ^ b[i]` over a counted range, then the
-   exit returns `diff == 0` (or `diff != 0`). One AIR_MEMCMP_SMALL replaces the
+   exit returns `diff == 0` (or `diff != 0`). One AIR_MEMORY compare mode replaces the
    loop and the accumulator holds its 0/1 result, so the same zero test keeps
    its truth value. */
 static inline int air_lid_match_diff_cfg(const AirFunction *f, unsigned header,
@@ -2416,7 +2416,7 @@ static inline int air_lid_commit_compare(AirFunction *f, const AirLoopIdiom *p) 
   };
   f->v[at + 2] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->bytes};
   f->v[at + 3] = (AirValue){
-    .op = AIR_MEMCMP_SMALL, .type = AIR_U64,
+    .op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COMPARE_DIFFERENT, 0), .type = AIR_U64,
     .a = at, .b = at + 1, .imm = p->bytes
   };
   f->v[at + 4] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 0};
@@ -2665,7 +2665,7 @@ static inline int air_lid_commit_diff(AirFunction *f, const AirLoopIdiom *p) {
   };
   f->v[at + 2] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->bytes};
   f->v[at + 3] = (AirValue){
-    .op = AIR_MEMCMP_SMALL, .type = AIR_U64,
+    .op = AIR_MEMORY, .aux = air_memory_aux(AIR_MEM_COMPARE_DIFFERENT, 0), .type = AIR_U64,
     .a = at, .b = at + 1, .imm = p->bytes
   };
   f->v[at + 4] = (AirValue){
@@ -2741,10 +2741,10 @@ static inline int air_loop_idiom_commit(AirFunction *f, const AirLoopIdiom *want
   f->v[lit] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = now.bytes};
   unsigned op = lit + 1;
   f->v[op] = (AirValue){
-    .op = now.kind == AIR_LOOP_IDIOM_COPY ? AIR_MEMCPY_SMALL
-    : AIR_MEMSET_SMALL,
+    .op = AIR_MEMORY,
     .type = AIR_U64, .a = at, .b = src, .imm = now.bytes,
-    .aux = (int)now.fill
+    .aux = air_memory_aux(now.kind == AIR_LOOP_IDIOM_COPY ?
+                         AIR_MEM_COPY_SNAPSHOT : AIR_MEM_FILL_BYTE, now.fill)
   };
   for (unsigned i = op + 1; i < body->end; i++)
   air_make_nop(&f->v[i]);

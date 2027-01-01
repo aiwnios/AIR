@@ -653,15 +653,13 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
     case AIR_LOAD:
     case AIR_PREFETCH: /* address hint does not publish the pointer */
     case AIR_BOUNDS_CHECK:
-    case AIR_MEMSET_SMALL:
+    case AIR_MEMORY:
     case AIR_STRLEN:
     case AIR_BYTE_XLAT:
     case AIR_BYTE_SCAN_LUT:
     case AIR_CUSE:
     case AIR_STRCPY:
     case AIR_BLIT_KEY8:
-    case AIR_MEMCPY_SMALL:
-    case AIR_MEMCMP_SMALL:
     case AIR_MEMCHR:
     case AIR_V128_BIN_MEM:
       continue;
@@ -1902,14 +1900,14 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
           avail[navail++] = (AaLoad){i, v->a, width, 0, AIR_SVEC, acc, 0};
         }
       } else if ((f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA) &&
-                 (v->op == AIR_V128_LOAD || v->op == AIR_MEMCMP_SMALL)) {
+                 (v->op == AIR_V128_LOAD || air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT))) {
         /* Aligned loads may trap. Leave them at their original positions. */
       } else if ((f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA) &&
                  (v->op == AIR_V128_STORE || v->op == AIR_V128_BIN_RR ||
                   v->op == AIR_V128_BIN_MEM || v->op == AIR_V128_LANE_MEM ||
                   v->op == AIR_V256_LANE_MEM ||
                   v->op == AIR_V128_FMA_ACCUM_MEM ||
-                  v->op == AIR_MEMSET_SMALL || v->op == AIR_MEMCPY_SMALL)) {
+                  air_memory_writes(v->op, v->aux))) {
         AirAaAccess wrds[3], wwr;
         unsigned wnrd = 0;
         int whw = 0;
@@ -1921,7 +1919,7 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
            * the source addr ID (UINT_MAX disables the addr-ID shortcut). */
           AaLoad shifted[16];
           unsigned nshifted = 0;
-          if (v->op == AIR_MEMCPY_SMALL && wnrd == 1 && whw &&
+          if (air_memory_is(v->op, v->aux, AIR_MEM_COPY_SNAPSHOT) && wnrd == 1 && whw &&
               wrds[0].frame.known && wwr.frame.known &&
               wrds[0].frame.width && wwr.frame.width == wrds[0].frame.width &&
               air_aa_access_disjoint(&wrds[0], &wwr)) {

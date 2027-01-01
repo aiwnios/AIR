@@ -89,8 +89,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       AirValue *v = &f.v[id];
       unsigned avail = id - b->start;
       AirOp op = (AirOp)(rd_u8(&p, end) % (AIR_RAW_ASM + 1));
+      int mem_aux=op==AIR_MEMORY?air_memory_aux((AirMemoryKind)(1+rd_u8(&p,end)%3),rd_u8(&p,end)):0;
       /* Ensure operand availability for chosen op */
-      if (avail == 0 && (air_mode_arity(op, 0) > 0 || op == AIR_CALL))
+      if (avail == 0 && (air_mode_arity(op, mem_aux) > 0 || op == AIR_CALL))
         op = AIR_IMM;
       if (op == AIR_ARG && f.argc == 0)
         op = AIR_IMM;
@@ -182,9 +183,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         v->aux = (int)(rd_u8(&p, end) & 7u);
         v->type = AIR_I64;
         break;
-      case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
+      case AIR_MEMORY:
         v->imm = 1u + (rd_u8(&p, end) % 64u);
-        v->aux = rd_u8(&p, end);
+        v->aux = mem_aux;
         v->type = AIR_I64;
         break;
       case AIR_BOUNDS_CHECK:

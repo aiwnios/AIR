@@ -381,7 +381,7 @@ static int x64_remat_load_plan(const AirFunction *f, const AirAllocation *a,
         return 0;
         break;
         case AIR_CALL : case AIR_BOUNDS_CHECK : case AIR_RAW_ASM :
-        case AIR_MEMCPY_SMALL : case AIR_MEMSET_SMALL : case AIR_MEMCMP_SMALL :
+        case AIR_MEMORY :
         case AIR_MEMCHR : case AIR_STRLEN :
         case AIR_BYTE_XLAT : case AIR_BYTE_SCAN_LUT : case AIR_CUSE : case AIR_STRCPY : case AIR_BLIT_KEY8 :
         return 0;
@@ -536,7 +536,7 @@ static inline void x64_compute_clobbers(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_BOUNDS_CHECK : case AIR_RAW_ASM :
-      case AIR_MEMCPY_SMALL : case AIR_MEMSET_SMALL : case AIR_MEMCMP_SMALL :
+      case AIR_MEMORY :
       case AIR_MEMCHR : case AIR_STRLEN : case AIR_SYSV_VA_START :
       case AIR_BYTE_XLAT : case AIR_BYTE_SCAN_LUT : case AIR_GF2P8AFFINE :
       case AIR_CLMUL : case AIR_CUSE : case AIR_STRCPY : case AIR_BLIT_KEY8 :
@@ -654,9 +654,10 @@ static inline int x64g_skip_value(const AirFunction *f, const AirAllocation *a, 
   const AirValue *v = &f->v[i];
   if (a->spill[i] < -1) return 1; /* folded frame address or fused comparison */
   if (!a->last[i]) return 1;
+  if (air_memory_writes(v->op, v->aux)) return 1;
   switch (v->op) {
     case AIR_IMM : case AIR_NOP : case AIR_VSET : case AIR_PIN_SET : case AIR_STORE :
-    case AIR_V128_STORE : case AIR_MEMCPY_SMALL : case AIR_MEMSET_SMALL : case AIR_BOUNDS_CHECK :
+    case AIR_V128_STORE :  case AIR_BOUNDS_CHECK :
     case AIR_RAW_ASM : case AIR_PREFETCH : case AIR_X64_PAUSE : case AIR_X64_V128_MOVNTDQ :
     return 1;
     case AIR_ATOMIC_RMW :
@@ -709,7 +710,7 @@ static inline unsigned x64_machine_inputs(const AirValue *v, const X64Layout *L,
     if (p->is_lea) return count;
   } else if (n >= 1) ids[count++] = v->a;
   if (n >= 2) {
-    p = v->op == AIR_MEMCPY_SMALL && L && L->n_addr_plans ? x64_addr_plan_at(L, i, 1) : NULL;
+    p = air_memory_is(v->op, v->aux, AIR_MEM_COPY_SNAPSHOT) && L && L->n_addr_plans ? x64_addr_plan_at(L, i, 1) : NULL;
     if (p) {
       ids[count++] = p->base;
       ids[count++] = p->index;

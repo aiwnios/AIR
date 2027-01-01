@@ -71,7 +71,10 @@ typedef struct {
 enum { AIR_WORD_COST_BMI_CTZ = AIR_WORD_OP_COUNT,
        AIR_MODE_COST_CMP_LE128 = AIR_WORD_OP_COUNT+1,
        AIR_MODE_COST_CMP_LE256 = AIR_WORD_OP_COUNT+2,
-       AIR_MODE_COST_COUNT = AIR_WORD_OP_COUNT+3 };
+       AIR_MODE_COST_MEMORY_COPY = AIR_WORD_OP_COUNT+3,
+       AIR_MODE_COST_MEMORY_FILL = AIR_WORD_OP_COUNT+4,
+       AIR_MODE_COST_MEMORY_COMPARE = AIR_WORD_OP_COUNT+5,
+       AIR_MODE_COST_COUNT = AIR_WORD_OP_COUNT+6 };
 static inline AirSchedOpCost air_sched_value_cost(const AirSchedTarget *t,const AirValue *v) {
   if(!t)return (AirSchedOpCost){0};
   if(t->mode_costs){
@@ -82,6 +85,8 @@ static inline AirSchedOpCost air_sched_value_cost(const AirSchedTarget *t,const 
     else if(((v->op==AIR_V128_LANE_MEM)|(v->op==AIR_V256_LANE_MEM)) &
             air_lane_mem_le((unsigned)v->aux))
       k=v->op==AIR_V128_LANE_MEM?AIR_MODE_COST_CMP_LE128:AIR_MODE_COST_CMP_LE256;
+    else if((v->op==AIR_MEMORY) & air_memory_mode_valid(v->aux))
+      k=AIR_MODE_COST_MEMORY_COPY + ((unsigned)v->aux >> 8) - AIR_MEM_COPY_SNAPSHOT;
     if(k<AIR_MODE_COST_COUNT&&t->mode_costs[k].lat)return t->mode_costs[k];
   }
   return t->op_costs?t->op_costs[v->op]:(AirSchedOpCost){0};
