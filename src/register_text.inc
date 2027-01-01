@@ -184,7 +184,7 @@ static const char *literal_register_op(Program *p, RegisterText *r, int n, char 
     return "volatile store has no result";
   if ((v.op==AIR_VSET || v.op==AIR_VGET) && v.imm<MAX_SLOTS && (r->named&(UINT64_C(1)<<v.imm)))
     return "numeric slot access requires an anonymous slot";
-  int arity=air_arity(v.op);
+  int arity=air_mode_arity(v.op, v.aux);
   if (v.op==AIR_CALL) {
     if ((unsigned)v.aux>=p->f.ncalls) return "invalid call metadata index";
     arity=!p->f.calls[v.aux].is_short;

@@ -398,7 +398,7 @@ static int air_unroll_invariant_test(const AirFunction *f, const AirBlock *b,
   if (v->op==AIR_VGET) return v->imm<64 && !(writes & (UINT64_C(1)<<v->imm));
   if (v->op==AIR_ARG || v->op==AIR_IMM) return 1;
   if (!air_unroll_header_pure(v->op)) return 0;
-  int n=air_arity(v->op);
+  int n=air_mode_arity(v->op, v->aux);
   if(n<0||n>3)return 0;
   return (n<1||air_unroll_invariant_test(f,b,v->a,writes,budget)) &&
          (n<2||air_unroll_invariant_test(f,b,v->b,writes,budget)) &&
@@ -699,7 +699,7 @@ static inline int air_unroll_loop_impl(const AirFunction *f, AirFunction *w,
           if(!written && v.op==AIR_VGET && v.imm==p.slot)
             v=(AirValue){.op=AIR_IMM,.type=v.type,.imm=p.start+(uint64_t)copy*(uint64_t)p.step,.line=v.line,.debug_location=v.debug_location};
         }
-        int arity = air_arity(v.op);
+        int arity = air_mode_arity(v.op, v.aux);
         if (arity >= 1) v.a = start + (v.a - src->start);
         if (arity >= 2) v.b = start + (v.b - src->start);
         if (arity >= 3) v.c = start + (v.c - src->start);

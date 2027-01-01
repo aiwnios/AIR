@@ -185,7 +185,7 @@ static inline int air_lid_mark(const AirFunction *f, unsigned id,
 static inline int air_lid_block_marked(const AirFunction *f, const AirBlock *b,
                                        const AirLoopIdiomUsed *used) {
   for (unsigned i = b->start; i < b->end; i++)
-  if (!air_lid_used(used, i) && air_has_side_effect(f->v[i].op)) return 0;
+  if (!air_lid_used(used, i) && air_mode_has_side_effect(f->v[i].op, f->v[i].aux)) return 0;
   return 1;
 }
 
@@ -2267,7 +2267,7 @@ static inline int air_lid_match_diff_cfg(const AirFunction *f, unsigned header,
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
-      int n = air_arity(v->op);
+      int n = air_mode_arity(v->op, v->aux);
       unsigned ops[3] = {v->a, v->b, v->c};
       if (v->op == AIR_VSET && v->imm == acc && i != acc_init) return 0;
       for (int j = 0; j < n && j < 3; j++)
@@ -2838,7 +2838,7 @@ static inline int air_lid_try_popcnt_loop(AirFunction *f, unsigned header,
         c_set = i;
         c_slot = (unsigned)v->imm;
       }
-    } else if (air_has_side_effect(v->op)) {
+    } else if (air_mode_has_side_effect(v->op, v->aux)) {
       return 0;
     }
   }
@@ -2928,7 +2928,7 @@ static inline int air_lid_try_byte_scan_lut_loop(AirFunction *f, unsigned header
       if (p_slot != UINT_MAX) return 0;
       p_slot = (unsigned)v->imm;
       p_set = i;
-    } else if (air_has_side_effect(v->op)) {
+    } else if (air_mode_has_side_effect(v->op, v->aux)) {
       return 0;
     }
   }

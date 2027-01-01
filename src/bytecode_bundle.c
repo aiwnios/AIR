@@ -125,7 +125,7 @@ AirBytecodeStatus air_bytecode_bundle_encode(const AirScalarBundle *bundle,
       const AirBlock *b = &f->block[k];
       for (unsigned j = b->start; j < b->end; ++j, p += VALUE) {
         const AirValue *v = &f->v[j];
-        int n = air_arity(v->op);
+        int n = air_mode_arity(v->op, v->aux);
         put(p, tag_op(v->op), 2); p[2] = (uint8_t)tag_type(v->type);
         if (n > 0) put(p + 3, v->a - b->start, 4);
         if (n > 1) put(p + 7, v->b - b->start, 4);
@@ -213,14 +213,6 @@ static AirBytecodeStatus decode_records(DecodedFn *d, unsigned count,
       if (required & ~features) REJECT_AT(p, air_bytecode_feature_error(required));
       *seen_features |= required;
       if (t < 0) REJECT_AT(p + 2, "unknown value type tag");
-      unsigned arity = (unsigned)air_arity((AirOp)op), a[3] = {0};
-      for (unsigned z = 0; z < 3; ++z) {
-        const uint8_t *at = p + 3 + 4 * z;
-        uint32_t v = (uint32_t)get(at,4);
-        if (z < arity ? v >= j - b->start : v != 0)
-          REJECT_AT(at, "invalid block-local operand");
-        if (z < arity) a[z] = b->start + v;
-      }
       uint32_t raw = (uint32_t)get(p + 15,4);
       int aux = 0;
       if (op == AIR_ICMP) {
@@ -233,6 +225,14 @@ static AirBytecodeStatus decode_records(DecodedFn *d, unsigned count,
         if (raw >= f->ncalls) REJECT_AT(p + 15, "invalid call record index");
         aux = (int)raw;
       } else if (raw) REJECT_AT(p + 15, "nonzero unused auxiliary field");
+      unsigned arity = (unsigned)air_mode_arity((AirOp)op, aux), a[3] = {0};
+      for (unsigned z = 0; z < 3; ++z) {
+        const uint8_t *at = p + 3 + 4 * z;
+        uint32_t v = (uint32_t)get(at,4);
+        if (z < arity ? v >= j - b->start : v != 0)
+          REJECT_AT(at, "invalid block-local operand");
+        if (z < arity) a[z] = b->start + v;
+      }
       uint64_t imm = get(p + 19,8);
       if (!has_imm((AirOp)op) && imm) REJECT_AT(p + 19, "nonzero unused immediate");
       f->v[j] = (AirValue){.op=(AirOp)op,.type=(AirType)t,.a=a[0],.b=a[1],.c=a[2],

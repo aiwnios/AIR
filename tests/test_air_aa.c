@@ -25,15 +25,15 @@ static void test_memory_contract(void) {
     {AIR_MEMCHR,3,1,0,AIR_MEM_EXTENT_BOUNDED,AIR_MEM_RESULT_MATCH},
     {AIR_STRLEN,1,1,0,AIR_MEM_EXTENT_NUL,AIR_MEM_RESULT_LENGTH}
   };
-  assert(!air_memory_contract(AIR_ADD));
+  assert(!air_memory_contract(AIR_ADD, 0));
   for (unsigned k=0;k<sizeof cases/sizeof *cases;k++) {
-    const AirMemoryContract *spec=air_memory_contract(cases[k].op);
+    const AirMemoryContract *spec=air_memory_contract(cases[k].op, 0);
     assert(spec && spec->arity==cases[k].arity &&
            spec->read_mask==cases[k].reads && spec->write_mask==cases[k].writes &&
            spec->extent==cases[k].extent && spec->result==cases[k].result);
-    assert(air_memory_writes(cases[k].op)==(int)cases[k].writes);
-    assert(air_arity(cases[k].op)==(int)spec->arity);
-    assert(air_has_side_effect(cases[k].op)==(int)spec->write_mask);
+    assert(air_memory_writes(cases[k].op, 0)==(int)cases[k].writes);
+    assert(air_mode_arity(cases[k].op, 0)==(int)spec->arity);
+    assert(air_mode_has_side_effect(cases[k].op, 0)==(int)spec->write_mask);
     for (unsigned size=0;size<=129;size++) {
       AirValue v={.op=cases[k].op,.type=AIR_U64,.a=11,.b=29,.c=33,.imm=size};
       unsigned ra[3], rw[3], nr=0, wa=0, ww=0;
@@ -561,10 +561,10 @@ static void test_private_dse_read_boundary(void) {
     assert(air_valid(&f) && (v[4].op==AIR_STORE)==(int)observes);
     air_aa_facts_dispose(&aa);
   }
-  assert(air_op_may_read_memory(AIR_MEMCHR) && air_op_may_read_memory(AIR_CUSE));
-  assert(air_op_may_read_memory(AIR_X64_V256_MOVEMASK) && air_op_may_read_memory(AIR_SVEC_LOAD));
-  assert(air_op_may_read_memory(AIR_BYTE_XLAT) && air_op_may_read_memory(AIR_OP_COUNT));
-  assert(!air_op_may_read_memory(AIR_MUL) && !air_op_may_read_memory(AIR_PREFETCH));
+  assert(air_mode_may_read_memory(AIR_MEMCHR, 0) && air_mode_may_read_memory(AIR_CUSE, 0));
+  assert(air_mode_may_read_memory(AIR_X64_V256_MOVEMASK, 0) && air_mode_may_read_memory(AIR_SVEC_LOAD, 0));
+  assert(air_mode_may_read_memory(AIR_BYTE_XLAT, 0) && air_mode_may_read_memory(AIR_OP_COUNT, 0));
+  assert(!air_mode_may_read_memory(AIR_MUL, 0) && !air_mode_may_read_memory(AIR_PREFETCH, 0));
 }
 /* The e-graph folds p + 0, placing a later p argument at the ID which
  * formerly named restrict q. Using q's old root would let an 8-byte load

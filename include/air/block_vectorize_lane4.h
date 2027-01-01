@@ -517,7 +517,7 @@ static inline unsigned air_l4_infer_width(const AirFunction *f, const AirBlock *
     unsigned lw = (unsigned)v->aux;
     return (lw == 4u || lw == 8u) ? lw : 0u;
   }
-  int ar = air_arity(v->op);
+  int ar = air_mode_arity(v->op, v->aux);
   if (ar >= 1) {
     unsigned w = air_l4_infer_width(f, bb, v->a, depth + 1u);
     if (w) return w;
@@ -862,7 +862,7 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
     }
     if (skip) continue;
     const AirValue *v = &f->v[i];
-    int ar = air_arity(v->op);
+    int ar = air_mode_arity(v->op, v->aux);
     if (ar >= 1 && v->a >= body_blk->start && v->a < body_blk->end)
     body_uses[v->a - body_blk->start]++;
     if (ar >= 2 && v->b >= body_blk->start && v->b < body_blk->end)
@@ -917,7 +917,7 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
          v->op == AIR_CALL || v->op == AIR_NOP))
     continue;
     body_dead[off] = 1;
-    int ar = air_arity(v->op);
+    int ar = air_mode_arity(v->op, v->aux);
     if (ar >= 1 && v->a >= body_blk->start && v->a < body_blk->end &&
         body_uses[v->a - body_blk->start])
     body_uses[v->a - body_blk->start]--;
@@ -1039,7 +1039,7 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
         continue;
       }
       AirValue v = f->v[i];
-      int ar = air_arity(v.op);
+      int ar = air_mode_arity(v.op, v.aux);
       if (ar >= 1 || (v.op == AIR_CALL && !f->calls[v.aux].is_short))
       v.a = map[v.a];
       if (ar >= 2) v.b = map[v.b];

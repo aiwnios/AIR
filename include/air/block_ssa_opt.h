@@ -106,10 +106,10 @@ static inline int air_ssa_sccp_update_inst(const AirSsaVal *v,
   if (v->op == AIR_ARG || v->op == AIR_VGET || v->op == AIR_LOAD ||
       v->op == AIR_CALL || v->op == AIR_FRAME_ADDR || v->op == AIR_DATA_ADDR ||
       v->op == AIR_SHORT_ADDR || v->op == AIR_STACK_ALLOC ||
-      air_has_side_effect(v->op)) {
+      air_mode_has_side_effect(v->op, v->aux)) {
     goto set_over;
   }
-  int ar = air_arity(v->op);
+  int ar = air_mode_arity(v->op, v->aux);
   if (ar <= 0) {
     goto set_over;
   }
@@ -811,7 +811,7 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
         AirSsaVal *v = &ssa->vals[id];
         if (v->dead) { id = nxt; continue; }
 
-        int ar = air_arity(v->op);
+        int ar = air_mode_arity(v->op, v->aux);
         if (ar >= 1) v->a = air_ssa_root(ssa, v->a);
         if (ar >= 2) v->b = air_ssa_root(ssa, v->b);
         if (ar == 3) v->c = air_ssa_root(ssa, v->c);
@@ -1598,7 +1598,7 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
         for (AirValueId id = ssa->blocks[cur].first_inst; id; id = ssa->vals[id].next) {
           const AirSsaVal *v = &ssa->vals[id];
           if (v->dead) continue;
-          if (air_ssa_is_volatile(v) || air_has_side_effect(v->op)) {
+          if (air_ssa_is_volatile(v) || air_mode_has_side_effect(v->op, v->aux)) {
             stop = 1;
             break;
           }
@@ -1656,7 +1656,7 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
         if (v->dead) { id = nxt; continue; }
 
         int guar_before = guar_here;
-        if (guar_here && (air_ssa_is_volatile(v) || air_has_side_effect(v->op)))
+        if (guar_here && (air_ssa_is_volatile(v) || air_mode_has_side_effect(v->op, v->aux)))
           guar_here = 0;
 
         int is_load = (v->op == AIR_LOAD);
@@ -1673,7 +1673,7 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
         }
 
         /* Every operand must be defined outside the loop (and dominate preheader). */
-        int ar = air_arity(v->op);
+        int ar = air_mode_arity(v->op, v->aux);
         AirValueId ops[3] = {v->a, v->b, v->c};
         int all_inv = 1;
         for (int o = 0; o < ar; o++) {

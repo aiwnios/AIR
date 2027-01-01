@@ -670,6 +670,11 @@ static void test_wire_envelope(void) {
     assert(!air_bytecode_bundle_decode(bytes,sizeof golden,&e));
     assert(e.status == rejections[j].status && e.message);
   }
+  memcpy(bytes,golden,sizeof golden);
+  bytes[60]=1; /* unused direct-call operand */
+  bytes[72]=1; /* invalid call record takes precedence */
+  assert(!air_bytecode_bundle_decode(bytes,sizeof golden,&e));
+  assert(e.status == AIR_BYTECODE_INVALID && e.offset == 72);
   for (size_t j = 0; j < sizeof golden; ++j) {
     for (unsigned bit = 0; bit < 8; ++bit) {
       memcpy(bytes,golden,sizeof golden);

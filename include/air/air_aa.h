@@ -536,7 +536,7 @@ static inline int air_aa_wide_op_raw(const AirFunction *f, const AirValue *v,
   case AIR_MEMSET_SMALL:
   case AIR_MEMCPY_SMALL:
   case AIR_MEMCMP_SMALL: {
-    const AirMemoryContract *spec = air_memory_contract(v->op);
+    const AirMemoryContract *spec = air_memory_contract(v->op, v->aux);
     unsigned n = air_memory_fixed_size(v, spec);
     if (!n) return 0;
     if (spec->write_mask) { wa = v->a; ww = n; hw = 1; }
@@ -598,7 +598,7 @@ static inline int air_aa_access(const AirAaFacts *fa, const AirFunction *f,
       return air_aa_wide_addr_access(fa, f, v->a,
                                      v->op == AIR_V128_BIN_RR ? 16u : air_aa_vec_op_width(f, v),
                                      v->op != AIR_V128_LOAD, out);
-    const AirMemoryContract *spec = air_memory_contract(v->op);
+    const AirMemoryContract *spec = air_memory_contract(v->op, v->aux);
     unsigned n = air_memory_fixed_size(v, spec);
     if (n && !spec->read_mask && spec->write_mask)
       return air_aa_wide_addr_access(fa, f, v->a, n, 1, out);

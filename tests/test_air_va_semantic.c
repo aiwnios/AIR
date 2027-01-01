@@ -17,9 +17,9 @@ int main(void) {
   };
   AirBlock blk[]={{.start=0,.end=4,.result=2,.exit=AIR_RET}};
   AirFunction f={AIR_LITERAL(val,blk),.frame_size=24,.is_vararg=1};
-  assert(air_valid(&f) && air_has_side_effect(AIR_VA_ARG));
-  assert(air_has_side_effect(AIR_VA_COPY) && air_has_side_effect(AIR_VA_END));
-  assert(air_arity(AIR_VA_ARG)==1 && air_arity(AIR_VA_COPY)==2 && air_arity(AIR_VA_END)==1);
+  assert(air_valid(&f) && air_mode_has_side_effect(AIR_VA_ARG, 0));
+  assert(air_mode_has_side_effect(AIR_VA_COPY, 0) && air_mode_has_side_effect(AIR_VA_END, 0));
+  assert(air_mode_arity(AIR_VA_ARG, 0)==1 && air_mode_arity(AIR_VA_COPY, 0)==2 && air_mode_arity(AIR_VA_END, 0)==1);
   AirLlvmOptions opt={.fn_name="variadic"};
   AirLlvmCSignature sig={.result=AIR_LLVM_C_I32,.variadic=1};
   char *out=NULL;size_t len=0;

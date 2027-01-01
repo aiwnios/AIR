@@ -99,6 +99,11 @@ static void endian_and_reset(const char *artifact, int read_artifact) {
     assert(e.status == invalid[i].status && e.offset == invalid[i].diag);
     bytes.bytes[off] = saved;
   }
+  /* Mode/auxiliary field is validated before mode-dependent operands. */
+  bytes.bytes[106] = 2;  /* self reference */
+  bytes.bytes[118] = 3;  /* invalid width takes precedence */
+  assert(!air_bytecode_decode(bytes.bytes, bytes.size, &e));
+  assert(e.status == AIR_BYTECODE_INVALID && e.offset == 118);
   air_bytecode_buffer_dispose(&bytes);
   assert(air_bytecode_encode_memory(&f, 0, &bytes, &e) == AIR_BYTECODE_LIMIT && !bytes.bytes);
   assert(air_bytecode_encode_memory(&f, SIZE_MAX, &bytes, &e) == AIR_BYTECODE_LIMIT && !bytes.bytes);

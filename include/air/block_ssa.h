@@ -682,7 +682,7 @@ static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *
   /* Every use of a home address must be a full-width vector memory operand. */
   for (unsigned i = 0; i < f->nv; ++i) {
     AirValue *v = &f->v[i];
-    int arity = air_arity(v->op);
+    int arity = air_mode_arity(v->op, v->aux);
     unsigned operands[3] = {v->a, v->b, v->c};
     for (int j = 0; j < arity; ++j) {
       int h = air_vssa_home(f, operands[j], homes, nh);

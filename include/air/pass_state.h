@@ -182,7 +182,7 @@ static inline int air_analysis_build(const AirFunction *f, AirAnalysis *an) {
         bf |= AIR_BLK_HAS_LOAD_STORE; break;
       default: break;
       }
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       if (ar >= 1) air_analysis_note_use(an, v->a);
       if (ar >= 2) air_analysis_note_use(an, v->b);
       if (ar == 3) air_analysis_note_use(an, v->c);

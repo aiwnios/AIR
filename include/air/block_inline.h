@@ -124,7 +124,7 @@ static inline uint64_t air_inline_block_live(const AirFunction *f, const AirBloc
   for (unsigned i = b->end; i-- > b->start;) {
     const AirValue *v = &f->v[i];
     if (!(live & (UINT64_C(1) << i)) && v->op != AIR_STORE && v->op != AIR_VSET) continue;
-    int arity = air_arity(v->op);
+    int arity = air_mode_arity(v->op, v->aux);
     if (arity >= 1) live |= UINT64_C(1) << v->a;
     if (arity >= 2) live |= UINT64_C(1) << v->b;
     if (arity == 3) live |= UINT64_C(1) << v->c;
@@ -226,7 +226,7 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
       if (ids[i] != UINT32_MAX) continue;
     }
     if (leaf->n == AIR_INLINE_VALUES) return UINT32_MAX;
-    int n = air_arity(v.op);
+    int n = air_mode_arity(v.op, v.aux);
     if (n >= 1 && (v.a = ids[v.a]) == UINT32_MAX) return UINT32_MAX;
     if (n >= 2 && (v.b = ids[v.b]) == UINT32_MAX) return UINT32_MAX;
     if (n == 3 && (v.c = ids[v.c]) == UINT32_MAX) return UINT32_MAX;
@@ -313,7 +313,7 @@ static inline int air_inline_same_template(const AirInlineLeaf *a, const AirInli
   for (unsigned i = 0; i < a->n; i++) {
     const AirValue *x = &a->value[i], *y = &b->value[i];
     if (x->op != y->op || x->type != y->type) return 0;
-    int n = air_arity(x->op);
+    int n = air_mode_arity(x->op, x->aux);
     if ((n >= 1 && x->a != y->a) || (n >= 2 && x->b != y->b) ||
         (n == 3 && x->c != y->c)) return 0;
     switch (x->op) {
@@ -376,7 +376,7 @@ static inline int air_inline_insert_values(AirFunction *f, unsigned block,
   int ok = new_ids != NULL;
   for (unsigned i = 0; ok && i < count; i++) {
     AirValue v = add[i];
-    int n = air_arity(v.op);
+    int n = air_mode_arity(v.op, v.aux);
     if (n >= 1)
       v.a = (v.a >= at && v.a < at + count) ? (orig_nv + (v.a - at))
           : (v.a >= at + count)             ? (v.a - count) : v.a;
@@ -446,7 +446,7 @@ static inline int air_inline_splice_bs(AirBlockStore *bs, const AirFunction *f,
     }
     if (!air_inline_pure(v) && !air_inline_reference_load(v, leaf->value, i))
       return 0;
-    int n = air_arity(v->op);
+    int n = air_mode_arity(v->op, v->aux);
     if ((n >= 1 && v->a >= i) || (n >= 2 && v->b >= i) || (n == 3 && v->c >= i))
       return 0;
     count++;
@@ -463,7 +463,7 @@ static inline int air_inline_splice_bs(AirBlockStore *bs, const AirFunction *f,
       ids[i] = args[v.imm];
       continue;
     }
-    int n = air_arity(v.op);
+    int n = air_mode_arity(v.op, v.aux);
     if (n >= 1) v.a = ids[v.a];
     if (n >= 2) v.b = ids[v.b];
     if (n == 3) v.c = ids[v.c];

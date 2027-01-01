@@ -70,7 +70,7 @@ static inline AirSccpLat air_sccp_eval(const AirFunction *f, const AirValue *v,
                                        const AirSccpLat *vl,
                                        const AirSccpLat *state) {
   AirSccpLat x = {0}, y = {0}, z = {0};
-  int arity = air_arity(v->op);
+  int arity = air_mode_arity(v->op, v->aux);
   if (v->symbol_kind) return air_sccp_over();
   if (v->op == AIR_IMM)
     return air_sccp_const(v->type, v->imm);
@@ -250,7 +250,7 @@ static inline AirSccpLat air_sccp_indirect_eval(const AirFunction *f,
     AirSccpLat l=state[v->imm];
     return l.kind==AIR_SCCP_CONST&&l.type!=v->type?air_sccp_over():l;
   }
-  int arity=air_arity(v->op);
+  int arity=air_mode_arity(v->op, v->aux);
   if(arity>=1&&air_int_width(f->v[v->a].type)!=64)return air_sccp_over();
   if(arity>=2&&air_int_width(f->v[v->b].type)!=64)return air_sccp_over();
   if(arity>=3&&air_int_width(f->v[v->c].type)!=64)return air_sccp_over();

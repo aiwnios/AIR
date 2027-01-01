@@ -733,7 +733,7 @@ static inline int air_cross_prune(AirCross *x) {
       const AirValue *v = f->v + i;
       if (v->op == AIR_VSET && x->eligible[v->imm])
         continue;
-      if (air_has_side_effect(v->op) && !air_rem_is_nontrapping(f, v))
+      if (air_mode_has_side_effect(v->op, v->aux) && !air_rem_is_nontrapping(f, v))
         CROSS_USE(i);
     }
   }
@@ -786,7 +786,7 @@ static inline int air_cross_prune(AirCross *x) {
       if (c->has_vargc_val)
         CROSS_USE(c->vargc_val);
     } else {
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       if (ar >= 1)
         CROSS_USE(v->a);
       if (ar >= 2)
@@ -1321,7 +1321,7 @@ static inline void air_cross_emit_hoists(AirCrossLower *l, unsigned e, unsigned 
     AirValue hv = f->v[hid - 1];
     hv.line = line;
     hv.debug_location = 0;
-    int har = air_arity(hv.op);
+    int har = air_mode_arity(hv.op, hv.aux);
     unsigned hops[3] = {hv.a, hv.b, hv.c};
     unsigned mapped[3] = {0, 0, 0};
     for (int k = 0; k < har; k++) {
@@ -1593,7 +1593,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
         }
         continue;
       }
-      int ar = air_arity(v.op);
+      int ar = air_mode_arity(v.op, v.aux);
       if (ar >= 1 || (v.op == AIR_CALL && !f->calls[v.aux].is_short))
         v.a = map[v.a];
       if (ar >= 2)

@@ -232,7 +232,7 @@ static inline AirLinkRecipe *air_link_make_recipe(const AirFunction *f,int compo
   AirLinkRecipe packed={.n=(uint8_t)leaf.n,.argc=(uint8_t)leaf.argc,.result=(uint8_t)leaf.result};
   for (unsigned i=0; i<leaf.n; ++i) {
     const AirValue *v=&leaf.value[i];
-    int n=air_arity(v->op);
+    int n=air_mode_arity(v->op, v->aux);
     if ((!air_link_word_type(v->type) && v->type!=AIR_BOOL) ||
         (v->op!=AIR_ARG && !air_inline_pure(v)) || (unsigned)v->op>UINT8_MAX ||
         n<0 || n>3 || (n>0 && v->a>=i) || (n>1 && v->b>=i) || (n>2 && v->c>=i) ||
@@ -361,7 +361,7 @@ static inline void air_link_shrink_body(AirFunction *f) {
     AirBlock *b=&f->block[k];
     for (unsigned i=b->start; i<b->end; ++i) {
       AirValue *v=&f->v[i];
-      int n=air_arity(v->op);
+      int n=air_mode_arity(v->op, v->aux);
       if (n>0) v->a=representative[v->a];
       if (n>1) v->b=representative[v->b];
       if (n>2) v->c=representative[v->c];

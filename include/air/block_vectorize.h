@@ -188,7 +188,7 @@ static int air_vec_match(const AirFunction *f, unsigned head, const uint64_t *pr
       if (v->op==AIR_STORE && air_vec_frame_word(f,v)==frame_iv) {init=v->b;break;}
       /* Don't accept an initialization hidden behind a potential partial
        * or unknown write. This guard need not inspect earlier effects. */
-      if (air_has_side_effect(v->op)) return 0;
+      if (air_mode_has_side_effect(v->op, v->aux)) return 0;
     }
   } else init=air_vec_find_set(f,pre,slot);
 #else
@@ -412,7 +412,7 @@ static int air_vec_private_frame(const AirFunction *f) {
     const AirBlock *b=f->block+k;
     for (unsigned i=b->start;i<b->end;++i) {
       const AirValue *v=f->v+i;
-      int n=air_arity(v->op);
+      int n=air_mode_arity(v->op, v->aux);
       int a=n>=1 && address[v->a], d=n>=2 && address[v->b], c=n==3 && address[v->c];
       if (v->op==AIR_FRAME_ADDR) address[i]=1;
       else if ((v->op==AIR_ADD || v->op==AIR_SUB) && (a || d)) {
@@ -514,7 +514,7 @@ static inline int air_vectorize_frame_copy(const AirFunction *f, AirFunction *w)
     }
     for (unsigned i=b->start;i<b->end;i++) {
       AirValue v=f->v[i];
-      int arity=air_arity(v.op);
+      int arity=air_mode_arity(v.op, v.aux);
       if (arity>=1) v.a=start+(v.a-b->start);
       if (arity>=2) v.b=start+(v.b-b->start);
       if (arity>=3) v.c=start+(v.c-b->start);

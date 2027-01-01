@@ -144,7 +144,7 @@ static bool cir_air_simple_pre(AirFunction *f,CirAirPre *p,AirFlow *g){
     const AirBlock *b=f->block+k; AirBlock *nb=next.block+k;
     *nb=*b;nb->start=next.nv;
     for(unsigned i=b->start;i<b->end;i++){
-      AirValue v=f->v[i];int ar=air_arity(v.op);
+      AirValue v=f->v[i];int ar=air_mode_arity(v.op, v.aux);
       if(ar>0||(v.op==AIR_CALL&&!f->calls[v.aux].is_short))v.a=map[v.a];
       if(ar>1)v.b=map[v.b];
       if(ar>2)v.c=map[v.c];

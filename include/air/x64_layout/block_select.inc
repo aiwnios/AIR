@@ -166,7 +166,7 @@ static X64LowStoreSinks x64_store_only_loads(const AirFunction *f,const X64Layou
     } else if (v->op==AIR_ICMP)c8 |= bit;
     if (v->op==AIR_CALL||v->op==AIR_RAW_ASM||v->op==AIR_PIN_GET||v->op==AIR_PIN_SET||
        v->op==AIR_PIN_ADDR) return out;
-    int n = air_arity(v->op);
+    int n = air_mode_arity(v->op, v->aux);
     if (n<0 || (n>=1&&(v->a<b->start||v->a>=i)) || (n>=2&&(v->b<b->start||v->b>=i)) ||
        (n==3&&(v->c<b->start||v->c>=i))) return out;
     if (n>=1) {

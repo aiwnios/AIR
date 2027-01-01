@@ -105,7 +105,7 @@ static int jam_body(const AirFunction *f, const AirUnrollPlan *inner,
     default: return 0;
     }
     if (i > load) {
-      int n = air_arity(v[i].op);
+      int n = air_mode_arity(v[i].op, v[i].aux);
       if ((n >= 1 && v[i].a < load) || (n >= 2 && v[i].b < load)) return 0;
     }
   }
@@ -211,7 +211,7 @@ static int jam_copy(const AirFunction *f, AirFunction *w) {
     AirValue v = f->v[i];
     if (i == p.load) v.a = at + 2;
     else {
-      int n = air_arity(v.op);
+      int n = air_mode_arity(v.op, v.aux);
       if (n >= 1) v.a += offset;
       if (n >= 2) v.b += offset;
     }

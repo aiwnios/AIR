@@ -88,7 +88,7 @@ static inline int x64licm_prefix_barrier(const AirValue *v) {
   case AIR_F2I: case AIR_F2U: case AIR_TRAP:
     return 1;
   default:
-    return v->op != AIR_VSET && air_has_side_effect(v->op);
+    return v->op != AIR_VSET && air_mode_has_side_effect(v->op, v->aux);
   }
 }
 
@@ -116,7 +116,7 @@ static inline int x64licm_is_load_write_barrier(const AirValue *v) {
     /* Unknown effects, including special segment, vector and atomic
      * plumbing, cannot preserve a cached load. Ordinary stores and calls
      * are handled with access/call records by the caller. */
-    return air_has_side_effect(v->op) || air_simd_op_is_vec_store(v->op);
+    return air_mode_has_side_effect(v->op, v->aux) || air_simd_op_is_vec_store(v->op);
   }
 }
 
@@ -128,7 +128,7 @@ static inline int x64licm_same_pure_expr(const AirCross *x, unsigned a_id, unsig
     return 0;
   if (a->op == AIR_LOAD) return 0;
   if (a->op == AIR_IMM || a->op == AIR_FRAME_ADDR) return a->imm == b->imm;
-  int ar = air_arity(a->op);
+  int ar = air_mode_arity(a->op, a->aux);
   if (ar == 1) return x->value[a->a + 1].root == x->value[b->a + 1].root;
   if (ar == 2) {
     unsigned ra0 = x->value[a->a + 1].root, rb0 = x->value[a->b + 1].root;
@@ -199,7 +199,7 @@ static inline void x64licm_scan_uses(AirCross *x, X64LicmUseIndex *index,
         }
         continue;
       }
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       unsigned ops[3] = {v->a, v->b, v->c};
       for (int k = 0; k < ar; k++) {
         unsigned bits = (k == 0 && (v->op == AIR_LOAD || v->op == AIR_STORE)) ? 6u : 7u;
@@ -374,7 +374,7 @@ static inline int air_cross_licm_ps(AirCross *x, const X64RegionFreq *rf, AirPas
             if (v->op == AIR_RAW_ASM) loop_has_call = 1;
           }
         }
-        int ar = air_arity(v->op);
+        int ar = air_mode_arity(v->op, v->aux);
         unsigned ops[3] = {v->a, v->b, v->c};
         for (int k = 0; k < ar; k++) {
           unsigned r = x->value[ops[k] + 1].root;
@@ -427,7 +427,7 @@ static inline int air_cross_licm_ps(AirCross *x, const X64RegionFreq *rf, AirPas
              * effect-order prefix; do not move it across another loop. */
             int cost = x64licm_pure_cost(f, v);
             if (cost < 0) continue;
-            int ar = air_arity(v->op);
+            int ar = air_mode_arity(v->op, v->aux);
             unsigned ops[3] = {v->a, v->b, v->c};
             int ok = 1;
             for (int k = 0; k < ar; k++) {
@@ -461,7 +461,7 @@ static inline int air_cross_licm_ps(AirCross *x, const X64RegionFreq *rf, AirPas
         int is_load = (v->op == AIR_LOAD);
         int cost = is_load ? 4 : x64licm_pure_cost(f, v);
         if (cost < 0) continue;
-        int ar = air_arity(v->op);
+        int ar = air_mode_arity(v->op, v->aux);
         unsigned ops[3] = {v->a, v->b, v->c};
         int ok = 1;
         for (int k = 0; k < ar; k++) {
@@ -548,7 +548,7 @@ static inline int air_cross_licm_ps(AirCross *x, const X64RegionFreq *rf, AirPas
     for (unsigned k = 0; k < ncands; k++) {
       unsigned id = cands[k];
       const AirValue *v = f->v + id - 1;
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       unsigned ops[3] = {v->a, v->b, v->c};
       unsigned extra = 0;
       for (int o = 0; o < ar; o++) {
@@ -592,7 +592,7 @@ static inline int air_cross_licm_ps(AirCross *x, const X64RegionFreq *rf, AirPas
       if (keep_mark[id] != epoch) continue;
       nkept++;
       const AirValue *v = f->v + id - 1;
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       unsigned ops[3] = {v->a, v->b, v->c};
       for (int o = 0; o < ar; o++) {
         unsigned r = x->value[ops[o] + 1].root;
@@ -711,7 +711,7 @@ static inline int air_cross_licm_ps(AirCross *x, const X64RegionFreq *rf, AirPas
           }
           continue;
         }
-        int ar = air_arity(v->op);
+        int ar = air_mode_arity(v->op, v->aux);
         unsigned ops[3] = {v->a, v->b, v->c};
         for (int k = 0; k < ar; k++) {
           unsigned r = x->value[ops[k] + 1].root;

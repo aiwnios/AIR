@@ -842,7 +842,7 @@ static inline int air_loop_forward_apply(AirFunction *f, const AirLoopForward *p
     for (unsigned i = start; i < end; i++) {
       AirValue v = f->v[i];
       map[i] = n;
-      int ar = air_arity(v.op);
+      int ar = air_mode_arity(v.op, v.aux);
       if (ar >= 1 || (v.op == AIR_CALL && !f->calls[v.aux].is_short)) v.a =
           map[v.a];
       if (ar >= 2) v.b = map[v.b];
@@ -891,7 +891,7 @@ static inline int air_loop_forward_apply(AirFunction *f, const AirLoopForward *p
     for (unsigned i = orig_h.start; i < orig_h.end; i++) {
       AirValue v = f->v[i];
       hmap[i] = n;
-      int ar = air_arity(v.op);
+      int ar = air_mode_arity(v.op, v.aux);
       if (ar >= 1) v.a = (v.a >= orig_h.start
                           && v.a < orig_h.end) ? hmap[v.a] : map[v.a];
       if (ar >= 2) v.b = (v.b >= orig_h.start

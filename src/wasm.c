@@ -743,7 +743,7 @@ static int wasm_value_only_used_by(const AirFunction *f,const AirAllocation *all
   for (unsigned j=id+1;j<user;j++) {
     if (!alloc->last[j]) continue;
     const AirValue *v=&f->v[j];
-    int n=air_arity(v->op);
+    int n=air_mode_arity(v->op, v->aux);
     if ((n>=1 && v->a==id) || (n>=2 && v->b==id) || (n>=3 && v->c==id)) return 0;
     if (v->op==AIR_CALL) {
       const AirCall *c=&f->calls[v->aux];
@@ -806,7 +806,7 @@ static unsigned wasm_collect_frame_slots(const AirFunction *f,const AirAllocatio
       if (nspans>=256u) return 0;
       spans[nspans++]=(WSpan){off,off+(int64_t)w,(uint8_t)w,(uint8_t)(v->op==AIR_LOAD),(uint8_t)ok,(uint8_t)is_f64};
     } else if (v->op!=AIR_FRAME_ADDR) {
-      unsigned ar=air_arity(v->op);
+      unsigned ar=air_mode_arity(v->op, v->aux);
       for (unsigned k=0;k<ar;k++) {
         unsigned opnd=k==0?v->a:k==1?v->b:v->c;
         if (f->v[opnd].op==AIR_FRAME_ADDR) {
@@ -1128,8 +1128,8 @@ static int emit_value_stack(WasmEmitCtx *ctx, unsigned i, unsigned try_target) {
 
   const AirValue *v=&f->v[i];
   unsigned t=wt(v->type), op=0, arity=0;
-  unsigned a=air_arity(v->op)>0 ? wt(f->v[v->a].type) : W_I64;
-  unsigned b=air_arity(v->op)>1 ? wt(f->v[v->b].type) : W_I64;
+  unsigned a=air_mode_arity(v->op, v->aux)>0 ? wt(f->v[v->a].type) : W_I64;
+  unsigned b=air_mode_arity(v->op, v->aux)>1 ? wt(f->v[v->b].type) : W_I64;
   static const uint8_t integers64[AIR_OP_COUNT]={
     [AIR_ADD]=0x7c,[AIR_SUB]=0x7d,[AIR_MUL]=0x7e,
     [AIR_SDIV]=0x7f,[AIR_UDIV]=0x80,[AIR_SMOD]=0x81,[AIR_UMOD]=0x82,
@@ -2438,7 +2438,7 @@ static int wasm_match_cmp_branch(const AirFunction *f, const AirAllocation *allo
     if (!alloc->last[j]) continue;
     const AirValue *u = &f->v[j];
     if (u->op == AIR_WASM_TRY) return 0;
-    int n = air_arity(u->op);
+    int n = air_mode_arity(u->op, u->aux);
     if ((n >= 1 && u->a == cid) || (n >= 2 && u->b == cid) || (n >= 3 && u->c == cid))
       return 0;
     if (u->op == AIR_CALL) {
@@ -2652,7 +2652,7 @@ static int wasm_op_sink_class(const AirValue *v, int is_promoted_load) {
 }
 
 static int wasm_op_may_trap_or_write_mem(const AirValue *v) {
-  if (air_has_side_effect(v->op)) return 1;
+  if (air_mode_has_side_effect(v->op, v->aux)) return 1;
   switch (v->op) {
   case AIR_LOAD: case AIR_V128_LOAD: case AIR_SVEC_LOAD:
   case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD:
@@ -2703,7 +2703,7 @@ static void wasm_plan_sinking(const AirFunction *f, const AirAllocation *alloc,
         }
         continue;
       }
-      int n = air_arity(v->op);
+      int n = air_mode_arity(v->op, v->aux);
       unsigned ops[3] = {v->a, v->b, v->c};
       if ((v->op == AIR_LOAD || v->op == AIR_STORE) &&
           !(nfslots && f->v[v->a].op == AIR_FRAME_ADDR &&
@@ -2772,7 +2772,7 @@ static void wasm_plan_sinking(const AirFunction *f, const AirAllocation *alloc,
       /* Inherit depth & hazard flags from any already-sunk operands of i. */
       uint8_t flags = (cls == 2) ? 1u : (cls == 3) ? 2u : (cls == 4) ? 4u : 0u;
       uint8_t depth = 1u;
-      int n = air_arity(v->op);
+      int n = air_mode_arity(v->op, v->aux);
       unsigned ops[3] = {v->a, v->b, v->c};
       for (int oi = 0; oi < n; oi++) {
         unsigned opnd = ops[oi];
@@ -2825,7 +2825,7 @@ static void wasm_plan_sinking(const AirFunction *f, const AirAllocation *alloc,
                     : (sunk[user] ? eff_use[user] : (user + 1u));
       eff_use[i] = eu;
       const AirValue *v = &f->v[i];
-      int n = air_arity(v->op);
+      int n = air_mode_arity(v->op, v->aux);
       unsigned ops[3] = {v->a, v->b, v->c};
       if ((v->op == AIR_LOAD || v->op == AIR_V128_LOAD || v->op == AIR_SVEC_LOAD)) {
         unsigned mem_base = v->a; uint32_t mem_off = 0;
@@ -3103,7 +3103,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     }
     for (unsigned i=0;i<f->nv;i++) {
       const AirValue *v=&f->v[i];
-      int n=air_arity(v->op);
+      int n=air_mode_arity(v->op, v->aux);
       if (v->op==AIR_V128_LOAD || v->op==AIR_V128_STORE ||
           v->op==AIR_SVEC_LOAD || v->op==AIR_SVEC_STORE) {
         if (f->v[v->a].op==AIR_FRAME_ADDR && !frame_access(f,v->a,16u)) {
@@ -3244,7 +3244,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
         for (unsigned u = i + 1; u < f->nv && load_only; u++) {
           if (!alloc.last[u]) continue;
           const AirValue *uv = &f->v[u];
-          int ua = air_arity(uv->op);
+          int ua = air_mode_arity(uv->op, uv->aux);
           if ((ua >= 1 && uv->a == i && uv->op != AIR_LOAD) ||
               (ua >= 2 && uv->b == i) || (ua >= 3 && uv->c == i))
             load_only = 0;

@@ -138,7 +138,7 @@ static inline unsigned air_unsw_emit_cond(const AirFunction *f,
   for (unsigned ci = 0; ci < dag->count; ++ci) {
     AirValue cv = f->v[dag->ids[ci]];
     cv.line = line;
-    int ar = air_arity(cv.op);
+    int ar = air_mode_arity(cv.op, cv.aux);
     if (ar >= 1) {
       unsigned mapped = 0;
       for (unsigned j = 0; j < ci; ++j)
@@ -249,7 +249,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
     b.start = pos;
     for (unsigned i = old_start; i < old_end; ++i) {
       AirValue v = f->v[i];
-      int ar = air_arity(v.op);
+      int ar = air_mode_arity(v.op, v.aux);
       if (ar >= 1 || (v.op == AIR_CALL && !f->calls[v.aux].is_short))
       v.a = map[v.a];
       if (ar >= 2) v.b = map[v.b];
@@ -304,7 +304,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
     cb.line = ob.line;
     for (unsigned j = 0; j < len; ++j) {
       AirValue v = f->v[ob.start + j];
-      int ar = air_arity(v.op);
+      int ar = air_mode_arity(v.op, v.aux);
       if (ar >= 1) v.a = cmap[v.a - ob.start];
       if (ar >= 2) v.b = cmap[v.b - ob.start];
       if (ar == 3) v.c = cmap[v.c - ob.start];

@@ -38,7 +38,7 @@ static inline int air_rule_frame_private_load_pair(
     return 0;
   for (unsigned i = 0; i < f->nv; i++) {
     const AirValue *v = &f->v[i];
-    int arity = air_arity(v->op);
+    int arity = air_mode_arity(v->op, v->aux);
     if (arity >= 1 && f->v[v->a].op == AIR_FRAME_ADDR &&
         v->op != AIR_LOAD && v->op != AIR_STORE)
       return 0;
@@ -89,7 +89,7 @@ static inline int air_rule_frame_private_store_load(
       (off & (int64_t)(width - 1))) return 0;
   for (unsigned i = earlier + 1; i < later; i++) {
     const AirValue *v = &f->v[i];
-    int arity = air_arity(v->op);
+    int arity = air_mode_arity(v->op, v->aux);
     if (arity >= 1 && f->v[v->a].op == AIR_FRAME_ADDR &&
         v->op != AIR_LOAD && v->op != AIR_STORE)
       return 0;

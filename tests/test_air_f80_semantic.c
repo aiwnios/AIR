@@ -16,7 +16,7 @@ int main(void){
  AirBlock blocks[]={{.start=0,.end=3,.exit=AIR_RET,.result=2}};
  AirFunction f={AIR_LITERAL(vals,blocks),.frame_size=16};
  assert(air_valid(&f));
- for(AirOp op=AIR_F80_LITERAL;op<=AIR_F80_CMP;op++)assert(air_has_side_effect(op));
+ for(AirOp op=AIR_F80_LITERAL;op<=AIR_F80_CMP;op++)assert(air_mode_has_side_effect(op, 0));
  AirLlvmOptions opt={.fn_name="extended"};
  AirLlvmCSignature sig={.result=AIR_LLVM_C_U64};
  char *ir=NULL;size_t len=0;

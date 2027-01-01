@@ -33,7 +33,7 @@ static inline int air_match_masked_branch_data(const AirFunction *f, const AirAl
     if (j == cond) continue;
     const AirValue *u = &f->v[j];
     if (u->op == AIR_NOP || u->op == AIR_IMM) continue;
-    if (a->last[j] || air_has_side_effect(u->op)) return 0;
+    if (a->last[j] || air_mode_has_side_effect(u->op, u->aux)) return 0;
   }
   const AirValue *op = &f->v[id];
   unsigned w = air_int_width(op->type), x = op->a, y = op->b;

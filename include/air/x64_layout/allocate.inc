@@ -252,7 +252,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         valid = 0;
         break;
       }
-      int n = air_arity(u->op);
+      int n = air_mode_arity(u->op, u->aux);
       if ((n>=1&&u->a==cid)||(n>=2&&u->b==cid)||(n==3&&u->c==cid)) {
         if (select!=UINT_MAX||u->op!=AIR_SELECT||u->aux||u->a!=cid||
               (u->type!=AIR_I32&&u->type!=AIR_U32)||

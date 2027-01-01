@@ -215,7 +215,7 @@ static inline uint8_t aa_frame_no_escape(const AirFunction *f, const AirAaFacts 
       }
       continue;
     }
-    int ar = air_arity(v->op);
+    int ar = air_mode_arity(v->op, v->aux);
     if ((ar >= 1 && v->a < f->nv && taint[v->a]) ||
         (ar >= 2 && v->b < f->nv && taint[v->b]) ||
         (ar == 3 && v->c < f->nv && taint[v->c]))
@@ -361,7 +361,7 @@ static inline void aa_verify_frame_obj_facts(const AirFunction *f, AirAaFacts *o
       }
       continue;
     }
-    int ar = air_arity(v->op);
+    int ar = air_mode_arity(v->op, v->aux);
     if (ar >= 1 && v->a < f->nv && tag[v->a]) aa_obj_poison(ok, f->nobj_facts, tag[v->a]);
     if (ar >= 2 && v->b < f->nv && tag[v->b]) aa_obj_poison(ok, f->nobj_facts, tag[v->b]);
     if (ar == 3 && v->c < f->nv && tag[v->c]) aa_obj_poison(ok, f->nobj_facts, tag[v->c]);
@@ -474,7 +474,7 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
             bad = 1;
         continue;
       }
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       if (ar >= 1 && v->op != AIR_LOAD && v->op != AIR_STORE && v->op != AIR_PREFETCH &&
           aa_home_overlaps(f, v->a, 8, homes[h].off))
         bad = 1;
@@ -682,7 +682,7 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
       aa_mark_escaped(&fa, v->c);
       continue;
     default: {
-      int ar = air_arity(v->op);
+      int ar = air_mode_arity(v->op, v->aux);
       if (ar >= 1) aa_mark_escaped(&fa, v->a);
       if (ar >= 2) aa_mark_escaped(&fa, v->b);
       if (ar == 3) aa_mark_escaped(&fa, v->c);
@@ -1096,7 +1096,7 @@ static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
 
 /* Value-specific refinement of the opcode-level conservative fallback. */
 static inline int aa_dse_unmodeled_read(const AirFunction *f, const AirValue *v) {
-  return air_op_may_read_memory(v->op) &&
+  return air_mode_may_read_memory(v->op, v->aux) &&
          (v->op != AIR_RAW_ASM || air_value_memory_barrier(f, v));
 }
 
@@ -2012,7 +2012,7 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
       }
       continue;
     }
-    int ar = air_arity(v->op);
+    int ar = air_mode_arity(v->op, v->aux);
     if (ar >= 1 && v->a < f->nv && replacement[v->a]) v->a = replacement[v->a] - 1u;
     if (ar >= 2 && v->b < f->nv && replacement[v->b]) v->b = replacement[v->b] - 1u;
     if (ar == 3 && v->c < f->nv && replacement[v->c]) v->c = replacement[v->c] - 1u;

@@ -77,7 +77,7 @@ static AirInterpretStatus validate_operands(const AirScalarBundleFn *fn_desc,
     return AIR_INTERPRET_OK;
   }
 
-  int n = air_arity(v->op);
+  int n = air_mode_arity(v->op, v->aux);
   const AirValue *a = n > 0 ? &f->v[v->a] : NULL;
   const AirValue *b = n > 1 ? &f->v[v->b] : NULL;
   const AirValue *c = n > 2 ? &f->v[v->c] : NULL;
@@ -466,7 +466,7 @@ AirInterpretStatus air_scalar_bundle_run(const AirScalarBundle *bundle,
         break;
       }
 
-      int n = air_arity(v->op);
+      int n = air_mode_arity(v->op, v->aux);
       uint64_t a = n > 0 ? fr->scratch[v->a - b->start] : 0;
       uint64_t rhs = n > 1 ? fr->scratch[v->b - b->start] : 0;
       uint64_t x = 0;

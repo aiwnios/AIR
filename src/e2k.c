@@ -630,7 +630,7 @@ static int plan_frame(Emitter *e) {
     for (unsigned i = 0; i < f->nv; ++i) {
       if (!e->a.last[i]) continue;
       const AirValue *v = &f->v[i];
-      int n = air_arity(v->op);
+      int n = air_mode_arity(v->op, v->aux);
       if (v->op == AIR_LOAD || v->op == AIR_STORE) {
         unsigned base_id = 0, idx_id = 0; uint64_t off = 0;
         int fk = e2k_fold_addr(f, v->a, &base_id, &idx_id, &off);
@@ -914,7 +914,7 @@ static int plan_frame(Emitter *e) {
           for (unsigned j = i + 1; j < ulim; ++j) {
             if (!e->a.last[j]) continue;
             const AirValue *uv = &f->v[j];
-            int n = air_arity(uv->op);
+            int n = air_mode_arity(uv->op, uv->aux);
             if ((n >= 1 && uv->a == i) || (n >= 2 && uv->b == i) || (n >= 3 && uv->c == i)) ++uses;
             if (uv->op == AIR_CALL) {
               const AirCall *c = &f->calls[uv->aux];

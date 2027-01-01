@@ -22,7 +22,7 @@ int main(void){
  AirBlock blocks[]={{.start=0,.end=9,.exit=AIR_RET,.result=8}};
  AirFunction f={AIR_LITERAL(vals,blocks),.frame_size=48};
  assert(air_valid(&f));
- for(AirOp op=AIR_I128_BIN;op<=AIR_I128_CMP;op++)assert(air_has_side_effect(op));
+ for(AirOp op=AIR_I128_BIN;op<=AIR_I128_CMP;op++)assert(air_mode_has_side_effect(op, 0));
  AirLlvmOptions opt={.fn_name="wide"};
  AirLlvmCSignature sig={.result=AIR_LLVM_C_U64};
  char *ir=NULL;size_t len=0;

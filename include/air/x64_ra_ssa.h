@@ -179,7 +179,7 @@ static int x64ra_prepare(X64Ra *p,AirCross *x,AirCrossLower *l) {
       int is_split=(x->graph.off[pre+1]-x->graph.off[pre]>1u);
       if(x->hoist_ext[hid]&&!x64ra_home(p,hid))return 0;
       const AirValue *v=f->v+i;
-      int ar=air_arity(v->op);
+      int ar=air_mode_arity(v->op, v->aux);
       unsigned ops[3]={v->a,v->b,v->c};
       for(int k=0;k<ar;k++){
         unsigned r=x->value[ops[k]+1].root;
@@ -441,7 +441,7 @@ static int x64ra_selected_demands(X64Ra *p,const AirFunction *f,const AirAllocat
     }else{
       unsigned i=q-base;const AirValue *v=f->v+i;
       if(v->op==AIR_VGET&&v->imm<p->l->nlocations){RA_WANT(p->var[v->imm]);continue;}
-      int ar=air_arity(v->op);
+      int ar=air_mode_arity(v->op, v->aux);
       if(ar>0)RA_WANT(base+v->a);
       if(ar>1)RA_WANT(base+v->b);
       if(ar>2)RA_WANT(base+v->c);
@@ -575,7 +575,7 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
         if (x64_rotate_pair(f, a, f->block + b, i, &src, &bits, &count) &&
             !x64ra_affinity(&p->bank, p->map[src], p->map[i], w)) return 0;
       }
-      int ar=air_arity(v->op);
+      int ar=air_mode_arity(v->op, v->aux);
       for(int k=0;k<ar;k++){
         unsigned j=k==0?v->a:k==1?v->b:v->c,id=p->map[j];if(!id)continue;
         if(p->map[i]&&k<2&&x64ra_dying(f,j,i,L)==1&&a->last[j]==i+1)

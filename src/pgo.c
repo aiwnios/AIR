@@ -1186,7 +1186,7 @@ static int pgo_instrument_cb(AirFunction *f,
 
     for (; i < old_end; i++) {
       AirValue v = f->v[i];
-      int ar = air_arity(v.op);
+      int ar = air_mode_arity(v.op, v.aux);
       if (ar >= 1) v.a = remap[v.a];
       if (ar >= 2) v.b = remap[v.b];
       if (ar == 3) v.c = remap[v.c];

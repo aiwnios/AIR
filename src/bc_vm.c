@@ -1304,7 +1304,7 @@ AirInterpretStatus air_vm_add_function(AirBcVm *vm,
     if (span > e->max_local) e->max_local = span;
   }
   /* Precompute the per-value arity once: the dispatch loop otherwise runs the
-   * air_arity() switch for every executed AIR value. */
+   * air_mode_arity() switch for every executed AIR value. */
   if (fn->nv) {
     e->arity = malloc(fn->nv * sizeof *e->arity);
     if (!e->arity) return AIR_INTERPRET_NO_MEMORY;
@@ -1316,7 +1316,7 @@ AirInterpretStatus air_vm_add_function(AirBcVm *vm,
         free(e->arity); e->arity = NULL;
         return AIR_INTERPRET_UNSUPPORTED;
       }
-      e->arity[k] = (int8_t)air_arity(op);
+      e->arity[k] = (int8_t)air_mode_arity(op, fn->v[k].aux);
     }
   }
   for (unsigned k = 0; k < fn->nv; ++k)
@@ -2678,7 +2678,7 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
       if (v->op == AIR_CALL) {
         if (!f->calls || v->aux >= f->ncalls) { status = AIR_INTERPRET_INVALID; goto cleanup; }
         if (!f->calls[v->aux].is_short) {
-          /* Indirect callee operand is tracked in AirCall, not air_arity(). */
+          /* Indirect callee operand is tracked in AirCall, not air_mode_arity(). */
           if (v->a < bstart || v->a >= bend) {
             status = AIR_INTERPRET_INVALID;
             goto cleanup;

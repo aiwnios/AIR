@@ -43,7 +43,7 @@ static int air_licm_frame_is_private(const AirFunction *f, const AirAllocation *
     if (!a->last[i]) continue;
     const AirValue *v = &f->v[i];
     if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) return 0;
-    int n = air_arity(v->op);
+    int n = air_mode_arity(v->op, v->aux);
     if (v->op == AIR_CALL) {
       const AirCall *c = &f->calls[v->aux];
       if ((!c->is_short && f->v[v->a].op == AIR_FRAME_ADDR) ||
@@ -51,7 +51,7 @@ static int air_licm_frame_is_private(const AirFunction *f, const AirAllocation *
       for (unsigned j = 0; j < c->nargs; j++)
         if (f->v[f->call_args[c->arg_start + j].val].op == AIR_FRAME_ADDR) return 0;
     }
-    const AirMemoryContract *spec = air_memory_contract(v->op);
+    const AirMemoryContract *spec = air_memory_contract(v->op, v->aux);
     int bounded = air_memory_fixed_size(v, spec) &&
                   (!spec->write_mask || a->last[i] == i + 1);
     if (n >= 1 && f->v[v->a].op == AIR_FRAME_ADDR &&
@@ -152,7 +152,7 @@ static int air_licm_collect(AirLicmExpr *e, unsigned id) {
     e->reads++;
     e->frame_reads++;
   }
-  int n = air_arity(v->op);
+  int n = air_mode_arity(v->op, v->aux);
   if (n >= 1 && !air_licm_collect(e, v->a)) return 0;
   if (n >= 2 && !air_licm_collect(e, v->b)) return 0;
   if (n == 3 && !air_licm_collect(e, v->c)) return 0;
@@ -180,7 +180,7 @@ static void air_licm_remove_unused_inputs_bs(AirBlockStore *bs, const AirFunctio
     uint32_t id = ids[--idx];
     AirValue *v = &bs->v[id];
     if (!live[id]) {
-      if (!air_has_side_effect(v->op)) continue;
+      if (!air_mode_has_side_effect(v->op, v->aux)) continue;
       if (v->op == AIR_LOAD || v->op == AIR_SDIV || v->op == AIR_UDIV ||
           v->op == AIR_SMOD || v->op == AIR_UMOD) {
         unsigned j = 0;
@@ -200,7 +200,7 @@ static void air_licm_remove_unused_inputs_bs(AirBlockStore *bs, const AirFunctio
       }
       if (c->has_vargc_val && c->vargc_val < bs->nv) live[c->vargc_val] = 1;
     }
-    int n = air_arity(v->op);
+    int n = air_mode_arity(v->op, v->aux);
     if (n >= 1 && v->a < bs->nv) live[v->a] = 1;
     if (n >= 2 && v->b < bs->nv) live[v->b] = 1;
     if (n == 3 && v->c < bs->nv) live[v->c] = 1;
@@ -229,7 +229,7 @@ static int air_licm_rewrite_bs(AirBlockStore *bs, AirFunction *f, unsigned pre,
   int pre_line = bs->blocks[pre].line;
   for (unsigned j = 0; j < e->count; j++) {
     AirValue v = bs->v[e->ids[j]];
-    int n = air_arity(v.op);
+    int n = air_mode_arity(v.op, v.aux);
     if (n >= 1) {
       unsigned k = 0;
       while (k < j && e->ids[k] != v.a) k++;
@@ -511,7 +511,7 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
             if (hw && !air_aa_frame_offset(f, wa, &off)) hw = 0;
           } else if (inside &&
                      (air_simd_op_is_vec_store(v->op) ||
-                      air_memory_writes(v->op))) {
+                      air_memory_writes(v->op, v->aux))) {
             modified = UINT32_MAX;
           }
           if (hw) {
