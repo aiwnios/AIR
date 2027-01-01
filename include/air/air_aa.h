@@ -14,6 +14,7 @@
  */
 #pragma once
 #include "ir.h"
+#include "memory_ops.h"
 #include <stdlib.h>
 
 /* A provable frame byte range, or an unknown location when known == 0.
@@ -532,24 +533,15 @@ static inline int air_aa_wide_op_raw(const AirFunction *f, const AirValue *v,
     }
     break;
   }
-  case AIR_MEMSET_SMALL: {
-    unsigned n = (unsigned)v->imm;
-    if (!n || n > 128u) return 0;
-    wa = v->a; ww = n; hw = 1;
-    break;
-  }
-  case AIR_MEMCPY_SMALL: {
-    unsigned n = (unsigned)v->imm;
-    if (!n || n > 128u) return 0;
-    wa = v->a; ww = n; hw = 1;
-    read_addrs[nr] = v->b; read_widths[nr++] = n;
-    break;
-  }
+  case AIR_MEMSET_SMALL:
+  case AIR_MEMCPY_SMALL:
   case AIR_MEMCMP_SMALL: {
-    unsigned n = (unsigned)v->imm;
-    if (!n || n > 128u) return 0;
-    read_addrs[nr] = v->a; read_widths[nr++] = n;
-    read_addrs[nr] = v->b; read_widths[nr++] = n;
+    const AirMemoryContract *spec = air_memory_contract(v->op);
+    unsigned n = air_memory_fixed_size(v, spec);
+    if (!n) return 0;
+    if (spec->write_mask) { wa = v->a; ww = n; hw = 1; }
+    if (spec->read_mask & 1u) { read_addrs[nr] = v->a; read_widths[nr++] = n; }
+    if (spec->read_mask & 2u) { read_addrs[nr] = v->b; read_widths[nr++] = n; }
     break;
   }
   default:
@@ -606,11 +598,10 @@ static inline int air_aa_access(const AirAaFacts *fa, const AirFunction *f,
       return air_aa_wide_addr_access(fa, f, v->a,
                                      v->op == AIR_V128_BIN_RR ? 16u : air_aa_vec_op_width(f, v),
                                      v->op != AIR_V128_LOAD, out);
-    if (v->op == AIR_MEMSET_SMALL) {
-      unsigned n = (unsigned)v->imm;
-      if (!n || n > 128u) return 0;
+    const AirMemoryContract *spec = air_memory_contract(v->op);
+    unsigned n = air_memory_fixed_size(v, spec);
+    if (n && !spec->read_mask && spec->write_mask)
       return air_aa_wide_addr_access(fa, f, v->a, n, 1, out);
-    }
     return 0;
   }
   unsigned width = (unsigned)v->aux & 15u;
