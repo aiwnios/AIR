@@ -22,9 +22,16 @@ size_t air_strlen_sse2(const char *s) {
 
 void *air_memchr_sse2(const void *src, int c, size_t n) {
   const unsigned char *s = (const unsigned char *)src;
+  /* A match ends the permitted scan even when n extends beyond the
+   * readable object. Consume the unaligned prefix in order; an aligned
+   * vector load cannot span a page boundary. */
+  while (n && ((uintptr_t)s & 15)) {
+    if (*s == (unsigned char)c) return (void *)s;
+    s++; n--;
+  }
   __m128i needle = _mm_set1_epi8((char)c);
-  while (n >= 16) { /* all 16 bytes are inside the object */
-    __m128i x = _mm_loadu_si128((const __m128i *)s);
+  while (n >= 16) {
+    __m128i x = _mm_load_si128((const __m128i *)s);
     unsigned m = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(x, needle));
     if (m) return (void *)(s + __builtin_ctz(m));
     s += 16; n -= 16;

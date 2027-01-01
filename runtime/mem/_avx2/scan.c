@@ -28,9 +28,15 @@ AIR_AVX2 size_t air_strlen_avx2(const char *s) {
 
 AIR_AVX2 void *air_memchr_avx2(const void *src, int c, size_t n) {
   const unsigned char *s = (const unsigned char *)src;
+  /* Match the SSE2 path: the unaligned prefix is read in order,
+   * and the remaining aligned loads cannot cross a page boundary. */
+  while (n && ((uintptr_t)s & 31)) {
+    if (*s == (unsigned char)c) { AIR_VZERO(); return (void *)s; }
+    s++; n--;
+  }
   __m256i needle = _mm256_set1_epi8((char)c);
   while (n >= 32) {
-    __m256i x = _mm256_loadu_si256((const __m256i *)s);
+    __m256i x = _mm256_load_si256((const __m256i *)s);
     unsigned m = (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, needle));
     if (m) {
       void *r = (void *)(s + __builtin_ctz(m));
