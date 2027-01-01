@@ -506,6 +506,8 @@ typedef struct {
   uint64_t (**ptrs)[4];
   uint64_t (*host_slab)[4];
   size_t host_slab_rows;
+  uint64_t (*ssa_host_slab)[4];
+  size_t ssa_host_slab_rows;
 } AirBatchCoprocScratch;
 
 static int air_batch_scratch_ensure(AirBatchCoprocScratch *sc, unsigned need) {
@@ -548,6 +550,17 @@ static uint64_t (*air_batch_host_slab_ensure(AirBatchCoprocScratch *sc, size_t r
   if (!ns) return NULL;
   sc->host_slab = ns;
   sc->host_slab_rows = nr;
+  return ns;
+}
+
+static uint64_t (*air_batch_ssa_slab_ensure(AirBatchCoprocScratch *sc, size_t rows))[4] {
+  if (sc->ssa_host_slab_rows >= rows) return sc->ssa_host_slab;
+  size_t nr = sc->ssa_host_slab_rows ? sc->ssa_host_slab_rows * 2u : 4096u;
+  while (nr < rows) nr *= 2u;
+  uint64_t (*ns)[4] = (uint64_t (*)[4])realloc(sc->ssa_host_slab, nr * sizeof *ns);
+  if (!ns) return NULL;
+  sc->ssa_host_slab = ns;
+  sc->ssa_host_slab_rows = nr;
   return ns;
 }
 
@@ -708,32 +721,39 @@ static void air_batch_solve_ssa_coproc(const AirCoprocOps *cop, unsigned count,
   AirBatchCoprocScratch *sc = &g_air_batch_sc;
   if (!air_batch_scratch_ensure(sc, count)) return;
   unsigned ne = 0;
-  for (unsigned i = 0; i < count; i++) {
-    AirFunction *f = fns[i];
-    if (!f || !air_ssa_can_build(f)) continue;
-    if (f->nb < 2u || f->nb > 256u || f->nvars < 1u || f->nvars > 256u)
-      continue;
-    unsigned est_aux = 0;
-    for (unsigned k = 0; k < f->nb; k++) {
-      if (f->block[k].exit == AIR_SWITCH && f->switches &&
-          f->block[k].target < f->nswitches) {
-        unsigned deg = 1u + f->switches[f->block[k].target].count;
-        if (deg > 4u) est_aux += (deg - 2u) / 3u;
+  size_t tot_rows = 0;
+  /* Two-bucket 1x1-stick (`nb <= 32 && nv <= 64`) grouping so IBM z17 `E4=32`
+   * 4D NNPA SSA waves stay dense 4KB/fn tiles instead of inflating to outliers! */
+  for (unsigned bucket = 0; bucket < 2u; bucket++) {
+    for (unsigned i = 0; i < count; i++) {
+      AirFunction *f = fns[i];
+      if (!f || !air_ssa_can_build(f)) continue;
+      if (f->nb < 2u || f->nb > 256u || f->nvars < 1u || f->nvars > 256u)
+        continue;
+      unsigned is_large = (f->nb > 32u || f->nvars > 64u) ? 1u : 0u;
+      if (is_large != bucket) continue;
+      unsigned est_aux = 0;
+      for (unsigned k = 0; k < f->nb; k++) {
+        if (f->block[k].exit == AIR_SWITCH && f->switches &&
+            f->block[k].target < f->nswitches) {
+          unsigned deg = 1u + f->switches[f->block[k].target].count;
+          if (deg > 4u) est_aux += (deg - 2u) / 3u;
+        }
       }
+      if (f->nb + est_aux > 256u) continue;
+      uint16_t *dst_id = sc->idom_pool + (size_t)ne * 256u;
+      if (!air_fast_idom_256(f, dst_id)) continue;
+      sc->efns[ne]   = f;
+      sc->eidoms[ne] = dst_id;
+      sc->envs[ne]   = f->nvars;
+      sc->eidx[ne]   = i;
+      tot_rows      += (size_t)(f->nb + 1u);
+      ne++;
     }
-    if (f->nb + est_aux > 256u) continue;
-    uint16_t *dst_id = sc->idom_pool + (size_t)ne * 256u;
-    if (!air_fast_idom_256(f, dst_id)) continue;
-    sc->efns[ne]   = f;
-    sc->eidoms[ne] = dst_id;
-    sc->envs[ne]   = f->nvars;
-    sc->eidx[ne]   = i;
-    ne++;
   }
-  if (ne >= 2u) {
-    /* Pass `ptrs[0] = NULL` so zero-copy pinned coprocessors (CUDA `ssa_ar`)
-     * point `precomputed_ssa` directly at the pinned output buffer with
-     * ZERO `malloc` and ZERO `memcpy`! */
+  if (ne >= 2u && tot_rows > 0) {
+#if !defined(__s390x__)
+    /* Zero-copy pinned output path (CUDA `ssa_ar` arena: 0 `malloc`, 0 `memcpy`!). */
     sc->ptrs[0] = NULL;
     if (cop->batch_ssa_phi_solve(ne, sc->ptrs, sc->efns, sc->eidoms, sc->envs)) {
       for (unsigned j = 0; j < ne; j++) {
@@ -741,6 +761,38 @@ static void air_batch_solve_ssa_coproc(const AirCoprocOps *cop, unsigned count,
         tf->precomputed_ssa    = sc->ptrs[j];
         tf->precomputed_ssa_nb = tf->nb;
         tf->precomputed_ssa_nv = sc->envs[j];
+      }
+      return;
+    }
+#endif
+    /* Persistent thread-local SSA slab for IBM z17 `E4<=32` 4D NNPA waves! */
+    uint64_t (*slab)[4] = air_batch_ssa_slab_ensure(sc, tot_rows);
+    if (!slab) return;
+    size_t off = 0;
+    for (unsigned j = 0; j < ne; j++) {
+      sc->ptrs[j] = slab + off;
+      off += (size_t)(sc->efns[j]->nb + 1u);
+    }
+    if (cop->batch_ssa_phi_solve(ne, sc->ptrs, sc->efns, sc->eidoms, sc->envs)) {
+      for (unsigned j = 0; j < ne; j++) {
+        AirFunction *tf = fns[sc->eidx[j]];
+        tf->precomputed_ssa    = sc->ptrs[j];
+        tf->precomputed_ssa_nb = tf->nb;
+        tf->precomputed_ssa_nv = sc->envs[j];
+      }
+    } else if (ne > 32u) {
+      for (unsigned j0 = 0; j0 < ne; j0 += 32u) {
+        unsigned chunk = (ne - j0 < 32u) ? (ne - j0) : 32u;
+        if (cop->batch_ssa_phi_solve(chunk, sc->ptrs + j0,
+                                     sc->efns + j0, sc->eidoms + j0,
+                                     sc->envs + j0)) {
+          for (unsigned k = 0; k < chunk; k++) {
+            AirFunction *tf = fns[sc->eidx[j0 + k]];
+            tf->precomputed_ssa    = sc->ptrs[j0 + k];
+            tf->precomputed_ssa_nb = tf->nb;
+            tf->precomputed_ssa_nv = sc->envs[j0 + k];
+          }
+        }
       }
     }
   }

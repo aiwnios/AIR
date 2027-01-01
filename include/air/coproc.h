@@ -68,8 +68,8 @@ static inline const AirCoprocOps *air_get_coproc_ops(void) {
       air_s390x_nnpa_slot_live,
       air_s390x_nnpa_liveness_and_interference,
       air_s390x_nnpa_batch_liveness_and_interference,
-      NULL, /* s390x uses direct zero-roundtrip stickified air_s390x_nnpa_ssa_* */
       NULL,
+      air_s390x_nnpa_batch_ssa_phi_solve,
   };
   if (air_s390x_nnpa_caps() != 0) return &z17_nnpa_ops;
 #elif (defined(__x86_64__) || defined(__aarch64__)) && defined(__linux__) && !defined(__ANDROID__)

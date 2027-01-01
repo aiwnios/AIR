@@ -1025,6 +1025,326 @@ static inline int air_s390x_nnpa_interference(uint64_t (*interf)[4],
   }
   return 1;
 }
+
+/* ---------------------------------------------------------------------------
+ * Native 4D E4-Batched Multi-Function Control-Flow Global SSA Solver on AIU
+ * Solves Pruned Liveness (`LiveIn` + `EntryLive`) AND Hardware-Transposed
+ * (`PBVN=1, TC1=1`) Pruned Iterated Dominance Frontier (`IDF+`) across `bcnt`
+ * (`1..32`) functions simultaneously on the IBM z17 AIU with 0 transforms!
+ * Output layout per function `bi`:
+ *   `ssa_outs[bi][0]`      = `LiveIn[0]` (entry-live variable disqualification)
+ *   `ssa_outs[bi][1 + b]`  = `PHI[b]`    (pruned SSA phi mask for block `b`)
+ * ------------------------------------------------------------------------- */
+static inline int air_s390x_nnpa_batch_ssa_phi_solve(
+    unsigned bcnt, uint64_t (**ssa_outs)[4], const AirFunction *const *fns,
+    const uint16_t *const *idoms, const unsigned *nvars_arr) {
+  int dm = air_s390x_nnpa_dataflow_mode();
+  if (!dm || (air_s390x_nnpa_caps() & 7u) != 7u) return 0;
+  if (bcnt < 1u || bcnt > 32u) return 0;
+  unsigned max_nb = 0, max_nv = 0;
+  size_t tot_out_rows = 0;
+  for (unsigned bi = 0; bi < bcnt; bi++) {
+    const AirFunction *f = fns[bi];
+    unsigned nb = f->nb, nv = nvars_arr[bi];
+    if (!idoms[bi] || nb < 2u || nb > 256u || nv < 1u || nv > 256u) return 0;
+    if (bcnt == 1u && dm == 1 && (nb < 32u || nv < 16u)) return 0;
+    for (unsigned k = 0; k < nb; k++)
+      if (f->block[k].exit == AIR_JMPI) return 0;
+    if (nb > max_nb) max_nb = nb;
+    if (nv > max_nv) max_nv = nv;
+    tot_out_rows += (size_t)(nb + 1u);
+  }
+
+  static _Thread_local AirNnpaScratch bssa_sc;
+  static _Thread_local uint8_t pb[4096] __attribute__((aligned(4096)));
+  static _Thread_local uint64_t (*tls_out)[4];
+  static _Thread_local size_t tls_out_cap;
+  if (!ssa_outs[0]) {
+    if (tls_out_cap < tot_out_rows) {
+      size_t nc = tls_out_cap ? tls_out_cap * 2u : 1024u;
+      while (nc < tot_out_rows) nc *= 2u;
+      uint64_t (*np)[4] = (uint64_t (*)[4])realloc(tls_out, nc * sizeof *np);
+      if (!np) return 0;
+      tls_out = np;
+      tls_out_cap = nc;
+    }
+    size_t roff = 0;
+    for (unsigned bi = 0; bi < bcnt; bi++) {
+      ssa_outs[bi] = tls_out + roff;
+      roff += (size_t)(fns[bi]->nb + 1u);
+    }
+  }
+
+  size_t sz_aa = air_nnpa_stick_sz_e4(bcnt, max_nb, max_nb);
+  size_t sz_bv = air_nnpa_stick_sz_e4(bcnt, max_nb, max_nv);
+  size_t sz_z  = air_nnpa_stick_sz_e4(bcnt, 1u,     max_nv);
+  if (!air_nnpa_ensure_scratch(&bssa_sc, 0, sz_aa) ||
+      !air_nnpa_ensure_scratch(&bssa_sc, 1, sz_bv) ||
+      !air_nnpa_ensure_scratch(&bssa_sc, 2, sz_bv) ||
+      !air_nnpa_ensure_scratch(&bssa_sc, 4, sz_bv) ||
+      !air_nnpa_ensure_scratch(&bssa_sc, 5, sz_bv) ||
+      !air_nnpa_ensure_scratch(&bssa_sc, 6, sz_bv) ||
+      !air_nnpa_ensure_scratch(&bssa_sc, 7, sz_bv) ||
+      !air_nnpa_ensure_scratch(&bssa_sc, 8, sz_bv))
+    return 0;
+  if (bssa_sc.cap[3] < sz_z) {
+    if (!air_nnpa_ensure_scratch(&bssa_sc, 3, sz_z)) return 0;
+    memset(bssa_sc.buf[3], 0, bssa_sc.cap[3]);
+  }
+
+  uint16_t *sA    = (uint16_t *)bssa_sc.buf[0];
+  uint16_t *sG    = (uint16_t *)bssa_sc.buf[1];
+  uint16_t *sT    = (uint16_t *)bssa_sc.buf[2];
+  void     *sZ    = bssa_sc.buf[3];
+  uint16_t *sIN0  = (uint16_t *)bssa_sc.buf[4];
+  uint16_t *sIN1  = (uint16_t *)bssa_sc.buf[5];
+  uint16_t *sOUT  = (uint16_t *)bssa_sc.buf[6];
+  uint16_t *sPASS = (uint16_t *)bssa_sc.buf[7];
+  uint16_t *sDEF  = (uint16_t *)bssa_sc.buf[8];
+
+  size_t sl_aa = air_nnpa_stick_sz(max_nb, max_nb) >> 1;
+  size_t sl_bv = air_nnpa_stick_sz(max_nb, max_nv) >> 1;
+  unsigned pages_nb = (max_nb + 31u) >> 5;
+  const uint64_t *lut = air_nnpa_dlf16_lut4();
+  static _Thread_local uint64_t blk_def[32][256][4];
+  static _Thread_local uint16_t in_deg[32][256];
+
+  /* Stage 1 setup: pack reachable CFG adjacency + GEN / ~DEF sticks. */
+  for (unsigned bi = 0; bi < bcnt; bi++) {
+    const AirFunction *f = fns[bi];
+    const uint16_t *fidom = idoms[bi];
+    unsigned nb = f->nb, nv = nvars_arr[bi], nw = (nv + 63u) >> 6;
+    uint16_t *fA = sA + (size_t)bi * sl_aa;
+    uint16_t *fG = sG + (size_t)bi * sl_bv;
+    uint16_t *fT = sT + (size_t)bi * sl_bv;
+    air_nnpa_zero_active(fA, max_nb, max_nb);
+    air_nnpa_zero_active(fG, max_nb, max_nv);
+    air_nnpa_zero_active(fT, max_nb, max_nv);
+    memset(in_deg[bi], 0, nb * sizeof(uint16_t));
+
+    for (unsigned k = 0; k < nb; k++) {
+      blk_def[bi][k][0] = blk_def[bi][k][1] = blk_def[bi][k][2] = blk_def[bi][k][3] = 0;
+      if (k > 0u && fidom[k] >= nb) continue;
+      const AirBlock *b = &f->block[k];
+      if (b->exit == AIR_NEXT) {
+        unsigned t = k + 1u;
+        if (t < nb && (t == 0u || fidom[t] < nb)) {
+          air_nnpa_set_stick_elem(fA, pages_nb, k, t);
+          in_deg[bi][t]++;
+        }
+      } else if (b->exit == AIR_JMP) {
+        unsigned t = b->target;
+        if (t < nb && (t == 0u || fidom[t] < nb)) {
+          air_nnpa_set_stick_elem(fA, pages_nb, k, t);
+          in_deg[bi][t]++;
+        }
+      } else if (b->exit == AIR_JNZ) {
+        unsigned t0 = b->target, t1 = air_jnz_false(b, k);
+        if (t0 < nb && (t0 == 0u || fidom[t0] < nb)) {
+          air_nnpa_set_stick_elem(fA, pages_nb, k, t0);
+          in_deg[bi][t0]++;
+        }
+        if (t1 < nb && (t1 == 0u || fidom[t1] < nb)) {
+          air_nnpa_set_stick_elem(fA, pages_nb, k, t1);
+          in_deg[bi][t1]++;
+        }
+      } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
+        const AirSwitch *sw = &f->switches[b->target];
+        if (sw->default_block < nb && (sw->default_block == 0u || fidom[sw->default_block] < nb)) {
+          air_nnpa_set_stick_elem(fA, pages_nb, k, sw->default_block);
+          in_deg[bi][sw->default_block]++;
+        }
+        for (unsigned ci = 0; ci < sw->count; ci++) {
+          unsigned t = f->switch_cases[sw->start + ci].block;
+          if (t < nb && (t == 0u || fidom[t] < nb)) {
+            air_nnpa_set_stick_elem(fA, pages_nb, k, t);
+            in_deg[bi][t]++;
+          }
+        }
+      }
+
+      uint64_t gw[4] = {0, 0, 0, 0}, dw[4] = {0, 0, 0, 0};
+      for (unsigned i = b->start; i < b->end; i++) {
+        const AirValue *v = &f->v[i];
+        if ((v->op == AIR_VGET || v->op == AIR_VSET) && v->imm < nv) {
+          unsigned w = (unsigned)v->imm >> 6, bit = (unsigned)v->imm & 63u;
+          uint64_t m = UINT64_C(1) << bit;
+          if (v->op == AIR_VGET) { if (!(dw[w] & m)) gw[w] |= m; }
+          else dw[w] |= m;
+        }
+      }
+      memcpy(blk_def[bi][k], dw, 32u);
+      for (unsigned cw = 0; cw < nw; cw++) {
+        uint64_t rem = (cw * 64u + 64u <= nv) ? UINT64_MAX : ((UINT64_C(1) << (nv - cw * 64u)) - 1u);
+        uint64_t tw = (~dw[cw]) & rem;
+        size_t off = (cw * pages_nb + (k >> 5)) * 2048u + (k & 31u) * 64u;
+        if (gw[cw]) {
+          uint64_t *dg = (uint64_t *)(fG + off);
+          for (unsigned nib = 0; nib < 16u; nib++) dg[nib] = lut[(gw[cw] >> (nib * 4u)) & 15u];
+        }
+        if (tw) {
+          uint64_t *dt = (uint64_t *)(fT + off);
+          for (unsigned nib = 0; nib < 16u; nib++) dt[nib] = lut[(tw >> (nib * 4u)) & 15u];
+        }
+      }
+    }
+  }
+
+  /* Stage 1 AIU execution: 4D E4=bcnt Pruned Liveness fixpoint! */
+  uint16_t *final_in = sIN0;
+  if (!air_nnpa_fixpoint_e4(sA, sG, sT, sZ, sIN0, sIN1, sOUT, sPASS,
+                            bcnt, max_nb, max_nv, max_nb + 4u, &final_in))
+    return 0;
+
+  /* Stage 2 setup: extract `EntryLive = LiveIn[0]`, pack `sDF` & pruned `sDEF`. */
+  uint64_t entry_live[32][4];
+  for (unsigned bi = 0; bi < bcnt; bi++) {
+    const AirFunction *f = fns[bi];
+    const uint16_t *fidom = idoms[bi];
+    unsigned nb = f->nb, nv = nvars_arr[bi], nw = (nv + 63u) >> 6;
+    const uint16_t *fIN = final_in + (size_t)bi * sl_bv;
+    uint16_t *fDF  = sA   + (size_t)bi * sl_aa;
+    uint16_t *fPHI = sG   + (size_t)bi * sl_bv;
+    uint16_t *fDEF = sDEF + (size_t)bi * sl_bv;
+
+    entry_live[bi][0] = entry_live[bi][1] = entry_live[bi][2] = entry_live[bi][3] = 0;
+    for (unsigned cw = 0; cw < nw; cw++) {
+      const uint16_t *src0 = fIN + cw * pages_nb * 2048u;
+      unsigned lim = cw * 64u + 64u <= nv ? 64u : (nv > cw * 64u ? nv - cw * 64u : 0u);
+      entry_live[bi][cw] = air_nnpa_unpack_64_row(src0, lim);
+    }
+    memcpy(ssa_outs[bi][0], entry_live[bi], 32u);
+
+    air_nnpa_zero_active(fDF,  max_nb, max_nb);
+    air_nnpa_zero_active(fPHI, max_nb, max_nv);
+    air_nnpa_zero_active(fDEF, max_nb, max_nv);
+
+    for (unsigned p = 0; p < nb; p++) {
+      if (p > 0u && fidom[p] >= nb) continue;
+      for (unsigned cw = 0; cw < nw; cw++) {
+        uint64_t rem = (cw * 64u + 64u <= nv) ? UINT64_MAX : ((UINT64_C(1) << (nv - cw * 64u)) - 1u);
+        uint64_t dw = blk_def[bi][p][cw] & (~entry_live[bi][cw]) & rem;
+        if (dw) {
+          uint64_t *dd = (uint64_t *)(fDEF + (cw * pages_nb + (p >> 5)) * 2048u + (p & 31u) * 64u);
+          for (unsigned nib = 0; nib < 16u; nib++) dd[nib] = lut[(dw >> (nib * 4u)) & 15u];
+        }
+      }
+
+      const AirBlock *b = &f->block[p];
+      unsigned st_buf[4], nst = 0;
+      if (b->exit == AIR_NEXT) {
+        if (p + 1u < nb) st_buf[nst++] = p + 1u;
+      } else if (b->exit == AIR_JMP) {
+        if (b->target < nb) st_buf[nst++] = b->target;
+      } else if (b->exit == AIR_JNZ) {
+        if (b->target < nb) st_buf[nst++] = b->target;
+        unsigned ft = air_jnz_false(b, p);
+        if (ft < nb) st_buf[nst++] = ft;
+      }
+      for (unsigned si = 0; si < nst; si++) {
+        unsigned t = st_buf[si];
+        if ((t == 0u || fidom[t] < nb) && in_deg[bi][t] >= 2u) {
+          for (unsigned r = p, g = 0; r != fidom[t] && r < nb && g < nb; g++) {
+            air_nnpa_set_stick_elem(fDF, pages_nb, r, t);
+            if (r == 0u) break;
+            r = fidom[r];
+          }
+        }
+      }
+      if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
+        const AirSwitch *sw = &f->switches[b->target];
+        unsigned t = sw->default_block;
+        if (t < nb && (t == 0u || fidom[t] < nb) && in_deg[bi][t] >= 2u) {
+          for (unsigned r = p, g = 0; r != fidom[t] && r < nb && g < nb; g++) {
+            air_nnpa_set_stick_elem(fDF, pages_nb, r, t);
+            if (r == 0u) break;
+            r = fidom[r];
+          }
+        }
+        for (unsigned ci = 0; ci < sw->count; ci++) {
+          t = f->switch_cases[sw->start + ci].block;
+          if (t < nb && (t == 0u || fidom[t] < nb) && in_deg[bi][t] >= 2u) {
+            for (unsigned r = p, g = 0; r != fidom[t] && r < nb && g < nb; g++) {
+              air_nnpa_set_stick_elem(fDF, pages_nb, r, t);
+              if (r == 0u) break;
+              r = fidom[r];
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* Stage 2 AIU execution: 4D E4=bcnt TC1=1 Pruned Iterated Dominance Frontier! */
+  uint16_t *curW = sDEF;
+  uint16_t *nxtW = sT;
+  int conv = 0;
+  for (unsigned pass = 0; pass < max_nb + 2u; pass++) {
+    /* sPASS = (sDF^T * curW) > 0 across all bcnt functions in ONE 0x71 op! */
+    memset(pb, 0, 0x190);
+    pb[1] = 1u;
+    air_nnpa_set_td_ex(pb, 0x40,  0u, 0u, bcnt, 1u, max_nb, max_nv, sPASS);
+    air_nnpa_set_td_ex(pb, 0xC0,  0u, 0u, bcnt, 1u, max_nb, max_nb, sA);
+    air_nnpa_set_td_ex(pb, 0xE0,  0u, 0u, bcnt, 1u, max_nb, max_nv, curW);
+    air_nnpa_set_td_ex(pb, 0x100, 0u, 0u, bcnt, 1u, 1u,     max_nv, sZ);
+    *(uint32_t *)(pb + 0x180) = 1u; /* OP=1: dot > 0 ? 1.0 : 0.0 */
+    *(uint32_t *)(pb + 0x184) = 1u; /* TC1=1: hardware sDF^T! */
+    if ((air_nnpa_exec_raw(0x71u, pb) >> 32) != 0) return 0;
+
+    /* sPASS = sPASS * final_in (CAND & LiveIn)! */
+    memset(pb, 0, 0x190);
+    air_nnpa_set_td_ex(pb, 0x40, 0u, 0u, bcnt, 1u, max_nb, max_nv, sPASS);
+    air_nnpa_set_td_ex(pb, 0xC0, 0u, 0u, bcnt, 1u, max_nb, max_nv, sPASS);
+    air_nnpa_set_td_ex(pb, 0xE0, 0u, 0u, bcnt, 1u, max_nb, max_nv, final_in);
+    if ((air_nnpa_exec_raw(0x12u, pb) >> 32) != 0) return 0;
+
+    /* sPHI (sG) = MAX(sPHI, sPASS)! */
+    memset(pb, 0, 0x190);
+    air_nnpa_set_td_ex(pb, 0x40, 0u, 0u, bcnt, 1u, max_nb, max_nv, sG);
+    air_nnpa_set_td_ex(pb, 0xC0, 0u, 0u, bcnt, 1u, max_nb, max_nv, sG);
+    air_nnpa_set_td_ex(pb, 0xE0, 0u, 0u, bcnt, 1u, max_nb, max_nv, sPASS);
+    if ((air_nnpa_exec_raw(0x15u, pb) >> 32) != 0) return 0;
+
+    /* nxtW = MAX(sDEF, sPHI)! */
+    memset(pb, 0, 0x190);
+    air_nnpa_set_td_ex(pb, 0x40, 0u, 0u, bcnt, 1u, max_nb, max_nv, nxtW);
+    air_nnpa_set_td_ex(pb, 0xC0, 0u, 0u, bcnt, 1u, max_nb, max_nv, sDEF);
+    air_nnpa_set_td_ex(pb, 0xE0, 0u, 0u, bcnt, 1u, max_nb, max_nv, sG);
+    if ((air_nnpa_exec_raw(0x15u, pb) >> 32) != 0) return 0;
+
+    int all_eq = 1;
+    for (unsigned bi = 0; bi < bcnt; bi++) {
+      if (!air_nnpa_active_equal(nxtW + (size_t)bi * sl_bv,
+                                 curW + (size_t)bi * sl_bv,
+                                 fns[bi]->nb, nvars_arr[bi])) {
+        all_eq = 0;
+        break;
+      }
+    }
+    if (all_eq) {
+      conv = 1;
+      break;
+    }
+    curW = nxtW;
+    nxtW = (curW == sT) ? sOUT : sT;
+  }
+  if (!conv) return 0;
+
+  for (unsigned bi = 0; bi < bcnt; bi++) {
+    unsigned nb = fns[bi]->nb, nv = nvars_arr[bi], nw = (nv + 63u) >> 6;
+    const uint16_t *fPHI = sG + (size_t)bi * sl_bv;
+    uint64_t (*out_bi)[4] = ssa_outs[bi];
+    for (unsigned b = 0; b < nb; b++) {
+      out_bi[1u + b][0] = out_bi[1u + b][1] = out_bi[1u + b][2] = out_bi[1u + b][3] = 0;
+      for (unsigned cw = 0; cw < nw; cw++) {
+        const uint16_t *src = fPHI + (cw * pages_nb + (b >> 5)) * 2048u + (b & 31u) * 64u;
+        unsigned lim = cw * 64u + 64u <= nv ? 64u : (nv > cw * 64u ? nv - cw * 64u : 0u);
+        out_bi[1u + b][cw] = air_nnpa_unpack_64_row(src, lim) & (~entry_live[bi][cw]);
+      }
+    }
+  }
+  return 1;
+}
 #else
 static inline int air_s390x_nnpa_slot_live(const AirFunction *f, unsigned nw,
                                            unsigned max_passes,
@@ -1051,6 +1371,12 @@ static inline int air_s390x_nnpa_batch_liveness_and_interference(
     unsigned bcnt, uint64_t (**interfs)[4], const AirFunction *const *fns,
     const AirAllocation *const *allocs, const unsigned *nchecks) {
   (void)bcnt; (void)interfs; (void)fns; (void)allocs; (void)nchecks;
+  return 0;
+}
+static inline int air_s390x_nnpa_batch_ssa_phi_solve(
+    unsigned bcnt, uint64_t (**ssa_outs)[4], const AirFunction *const *fns,
+    const uint16_t *const *idoms, const unsigned *nvars_arr) {
+  (void)bcnt; (void)ssa_outs; (void)fns; (void)idoms; (void)nvars_arr;
   return 0;
 }
 #endif
