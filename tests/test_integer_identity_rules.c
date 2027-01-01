@@ -358,7 +358,7 @@ static void check_boolean_sext(unsigned bytes, int expect_gone) {
 static int trace_extension_pair(unsigned width, unsigned lhs_bytes,
                                 unsigned rhs_bytes, unsigned *bytes) {
 #define AIR_INTEGER_ZEXT_AND_PAIR
-#include "air/bootstrap/rewrite_expr.inc"
+#include <air/rules/rewrite_expr.inc>
 #undef AIR_INTEGER_ZEXT_AND_PAIR
   return 0;
 }
@@ -507,7 +507,7 @@ static void check_mixed_extension(AirCc cc, unsigned bytes, int canonical,
 static int trace_shift_compare(unsigned width, unsigned shift, AirCc cc,
                                AirType *narrow, AirCc *adjusted) {
 #define AIR_INTEGER_SHR_COMPARE_TYPE
-#include "air/bootstrap/rewrite_expr.inc"
+#include <air/rules/rewrite_expr.inc>
 #undef AIR_INTEGER_SHR_COMPARE_TYPE
   return 0;
 }
@@ -532,7 +532,7 @@ static int trace_mask_compare(AirType word, AirCc cc, uint64_t mask,
                               uint64_t literal, uint64_t *or_mask,
                               uint64_t *or_literal, AirType *narrow) {
 #define AIR_INTEGER_MASK_COMPARE_OR
-#include "air/bootstrap/rewrite_expr.inc"
+#include <air/rules/rewrite_expr.inc>
 #undef AIR_INTEGER_MASK_COMPARE_OR
   return 0;
 }
@@ -564,7 +564,7 @@ static int trace_mask_compare_and(AirType word, AirCc cc, uint64_t mask,
                                   uint64_t literal, uint64_t *and_mask,
                                   uint64_t *and_literal, AirType *narrow) {
 #define AIR_INTEGER_MASK_COMPARE_AND
-#include "air/bootstrap/rewrite_expr.inc"
+#include <air/rules/rewrite_expr.inc>
 #undef AIR_INTEGER_MASK_COMPARE_AND
   return 0;
 }
@@ -660,7 +660,7 @@ static int trace_shl_and(AirType word, unsigned shift, uint64_t mask,
                          uint64_t literal, uint64_t *folded_mask,
                          uint64_t *folded_literal, AirType *narrow) {
 #define AIR_INTEGER_SHL_AND_MASK_COMPARE
-#include "air/bootstrap/rewrite_expr.inc"
+#include <air/rules/rewrite_expr.inc>
 #undef AIR_INTEGER_SHL_AND_MASK_COMPARE
   return 0;
 }
@@ -781,7 +781,7 @@ static void check_shl_mask_codegen(void) {
 static int trace_shr_mask(AirType word, unsigned shift, uint64_t mask,
                           uint64_t *folded_mask, AirType *narrow) {
 #define AIR_INTEGER_SHR_MASK_NARROW
-#include "air/bootstrap/rewrite_expr.inc"
+#include <air/rules/rewrite_expr.inc>
 #undef AIR_INTEGER_SHR_MASK_NARROW
   return 0;
 }
@@ -840,7 +840,7 @@ static void check_mask_result_width(AirOp outer, uint64_t mask, uint64_t literal
 static int trace_shr_shl(unsigned width, unsigned shift, uint64_t *mask,
                          AirType *narrow) {
 #define AIR_INTEGER_SHR_SHL_ROUNDTRIP
-#include "air/bootstrap/rewrite_expr.inc"
+#include <air/rules/rewrite_expr.inc>
 #undef AIR_INTEGER_SHR_SHL_ROUNDTRIP
   return 0;
 }
@@ -848,7 +848,7 @@ static int trace_shr_shl(unsigned width, unsigned shift, uint64_t *mask,
 static int trace_shl_shr(unsigned width, unsigned shift, uint64_t *mask,
                          AirType *narrow) {
 #define AIR_INTEGER_SHL_SHR_ROUNDTRIP
-#include "air/bootstrap/rewrite_expr.inc"
+#include <air/rules/rewrite_expr.inc>
 #undef AIR_INTEGER_SHL_SHR_ROUNDTRIP
   return 0;
 }
@@ -856,7 +856,7 @@ static int trace_shl_shr(unsigned width, unsigned shift, uint64_t *mask,
 static int trace_mask_shift(unsigned width, unsigned shift, uint64_t mask,
                             uint64_t *folded, AirType *narrow) {
 #define AIR_INTEGER_MASK_SHIFT_CHAIN
-#include "air/bootstrap/rewrite_expr.inc"
+#include <air/rules/rewrite_expr.inc>
 #undef AIR_INTEGER_MASK_SHIFT_CHAIN
   return 0;
 }
@@ -911,7 +911,7 @@ static void check_mask_shift_schedule(AirType ty, uint64_t count, int folded) {
 static int trace_add_compare(unsigned width, AirCc cc, uint64_t amount,
                              uint64_t literal, uint64_t *adjusted) {
 #define AIR_INTEGER_ADD_COMPARE_COMMUTE
-#include "air/bootstrap/rewrite_expr.inc"
+#include <air/rules/rewrite_expr.inc>
 #undef AIR_INTEGER_ADD_COMPARE_COMMUTE
   return 0;
 }
@@ -919,7 +919,7 @@ static int trace_add_compare(unsigned width, AirCc cc, uint64_t amount,
 static int trace_sub_compare(unsigned width, AirCc cc, uint64_t amount,
                              uint64_t literal, uint64_t *adjusted) {
 #define AIR_INTEGER_SUB_COMPARE_COMMUTE
-#include "air/bootstrap/rewrite_expr.inc"
+#include <air/rules/rewrite_expr.inc>
 #undef AIR_INTEGER_SUB_COMPARE_COMMUTE
   return 0;
 }
