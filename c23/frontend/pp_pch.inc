@@ -183,14 +183,45 @@ static void ph_read_atoms(PhRead *r,PhStrings *d){
     else if(line||col)ph_bad();
   }
 }
+static inline void ph_decode_token(Tok *dst,const Tok *atoms,const unsigned char *v,uint32_t id){
+  *dst=atoms[id];
+  dst->loc.line=ph_word(v+4);dst->loc.column=ph_word(v+8);
+}
 static void ph_read_tokens(PhRead *r,const PhStrings *d,Tok *dst,size_t n){
   if(n>(size_t)(r->end-r->p)/12)ph_bad();
   const unsigned char *v=ph_take(r,n*12);
   for(size_t i=0;i<n;i++,v+=12){
     uint32_t id=ph_word(v);if(!id||id>d->atom_n)ph_bad();
-    dst[i]=d->atoms[id];
-    dst[i].loc.line=ph_word(v+4);dst[i].loc.column=ph_word(v+8);
+    ph_decode_token(dst+i,d->atoms,v,id);
   }
+}
+/* Replay retains the existing compact token triples for dormant macros.
+ * The atom indices and definition-time diagnostic operators have all been
+ * checked before installation; decode exactly once on native use. */
+static void materialize_macro_body(PP *p,Macro *m){
+  if(!m->packed_body)return;
+  Tok *body=macro_alloc(p,m->body_len*sizeof *body);
+  const unsigned char *v=m->packed;
+  for(size_t i=0;i<m->body_len;i++,v+=12){
+    ph_decode_token(body+i,p->pch_atoms,v,ph_word(v));
+  }
+  m->body=body;m->packed_body=false;
+}
+/* Returns a complete function-like parameter prefix, only if every body
+ * token has a valid atom and no eager diagnostic operator. All other
+ * directives go through the ordinary full-token definition path. */
+static size_t ph_packed_prefix(const PhRead *r,const PhStrings *d,size_t n){
+  if(n<4||n>(size_t)(r->end-r->p)/12)return 0;
+  const unsigned char *v=r->p;size_t prefix=0;bool eager=false;
+  for(size_t i=0;i<n;i++,v+=12){
+    uint32_t id=ph_word(v);if(!id||id>d->atom_n)ph_bad();
+    const Tok *t=&d->atoms[id];
+    if(i==0){if(t->kind!=T_IDENT)return 0;}
+    else if(i==1){if(t->spaced||!pp_punct1(t,'('))return 0;}
+    else if(!prefix){if(pp_punct1(t,')'))prefix=i+1;}
+    else if(macro_eager_token(t))eager=true;
+  }
+  return prefix&&prefix<n&&!eager?prefix:0;
 }
 static void pch_pragma_mode(PP *p){p->pch->printable_pragma=true;}
 static void pch_macro(PP *p,const Tok *t,size_t n,bool undef){
@@ -444,10 +475,18 @@ static void pch_load(PP *p,Tokens *out){
   uint32_t na=ph_count(&body,PCH_MAX_NAMES,0);PhRead acts=ph_section(&body);
   if(na>(size_t)(acts.end-acts.p)/20)ph_bad();
   Tokens line={0};
+  p->pch_file=file;p->pch_atoms=strings.atoms;bool leased=false;
   for(size_t i=0;i<na;i++){
     uint32_t action=ph_get(&acts),len=ph_count(&acts,PCH_LIMIT/sizeof(Tok),12);
     if(!len||action>2||(action==1&&len!=1)||(action==2&&len<3))ph_bad();
-    line.len=0;fe_reserve_tokens(&line,len);
+    size_t prefix=action==0?ph_packed_prefix(&acts,&strings,len):0;
+    line.len=0;fe_reserve_tokens(&line,prefix?prefix:len);
+    if(prefix){
+      ph_read_tokens(&acts,&strings,line.data,prefix);line.len=prefix;
+      const unsigned char *packed=ph_take(&acts,(len-prefix)*12);
+      define_impl(p,line.data,prefix,line.data[0].loc,false,packed,len-prefix);
+      leased=true;continue;
+    }
     ph_read_tokens(&acts,&strings,line.data,len);line.len=len;
     if(line.data[0].kind!=T_IDENT)ph_bad();
     if(action==2){
@@ -462,9 +501,12 @@ static void pch_load(PP *p,Tokens *out){
   if(nt)ph_read_tokens(&body,&strings,out->data+out->len,nt);
   out->len+=nt;
   if(body.p!=body.end)ph_bad();
-  free(strings.atoms);free(strings.v);free(file);
+  free(strings.v);
+  /* No dormant body borrows these buffers on the ordinary replay path. */
+  if(!leased){free(p->pch_atoms);p->pch_atoms=NULL;free(p->pch_file);p->pch_file=NULL;}
 }
 #else
+static void materialize_macro_body(PP *p,Macro *m){(void)p;(void)m;abort();}
 static void ph_unavailable(void);
 static void pch_pragma_mode(PP *p){(void)p;}
 static void pch_target(PP *p,Tok a,const Tok *t,size_t n){(void)p;(void)a;(void)t;(void)n;ph_unavailable();}

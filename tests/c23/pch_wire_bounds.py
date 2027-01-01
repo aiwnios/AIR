@@ -17,7 +17,7 @@ def checksum(v):
     return a
 with tempfile.TemporaryDirectory(prefix='air-pch-wire-') as w:
     os.chdir(w)
-    h=Path('h.h');h.write_text('#define F(x) ((x)+2)\nconst char *v="hello";\n')
+    h=Path('h.h');h.write_text('#define F(x) ((x)+2)\n#define UNUSED(x) ((x)+9)\nconst char *v="hello";\n')
     Path('u.c').write_text('int z=F(5);\n')
     sp.run([cc,'-x','c-header','h.h','-o','good.pch'],check=True,capture_output=True)
     b=Path('good.pch').read_bytes();assert b[:8]==b'AIRPCH\x03\x00' and checksum(b[:-4])==u(b,len(b)-4)
@@ -34,6 +34,29 @@ with tempfile.TemporaryDirectory(prefix='air-pch-wire-') as w:
         Path('bad.pch').write_bytes(damaged)
         q=sp.run([cc,'-include-pch','bad.pch','-c','u.c','-o','u.o'],capture_output=True,timeout=10)
         assert q.returncode==1 and b'AIR PCH' in q.stderr,(i,word,q.returncode,q.stderr)
+    # Even a body that is never expanded must validate every compact token ID.
+    # Walk the bounded sections of this real, fixed test artifact to the last
+    # replacement token of its second definition, then refresh the checksum.
+    pos=src_count+4
+    for _ in range(u(b,src_count)):
+        pos+=20;pos+=4+u(b,pos)+8
+    qcount=u(b,pos);pos+=4
+    for _ in range(qcount):
+        result=u(b,pos+16);pos+=20+(20 if result else 0)
+    deps=u(b,pos);pos+=4+4*deps
+    pos+=4 # counter
+    assert u(b,pos)==2
+    pos+=8 # count and action section length
+    assert u(b,pos)==0
+    pos+=8+12*u(b,pos+4)
+    assert u(b,pos)==0
+    target=pos+8+12*(u(b,pos+4)-1)
+    for word in (0,u(b,natom)+1):
+        damaged=bytearray(b);struct.pack_into('<I',damaged,target,word)
+        struct.pack_into('<I',damaged,len(damaged)-4,checksum(damaged[:-4]))
+        Path('bad.pch').write_bytes(damaged)
+        q=sp.run([cc,'-include-pch','bad.pch','-c','u.c','-o','u.o'],capture_output=True,timeout=10)
+        assert q.returncode==1 and b'AIR PCH' in q.stderr,(word,q.returncode,q.stderr)
     # Named nonregular inputs are rejected without waiting for a writer.
     os.mkfifo('pipe.h')
     q=sp.run([cc,'-x','c-header','pipe.h','-o','pipe.pch'],capture_output=True,timeout=5)
@@ -46,4 +69,4 @@ with tempfile.TemporaryDirectory(prefix='air-pch-wire-') as w:
         h.write_text(header);Path('u.c').write_text(unit)
         for args in (['-x','c-header','h.h','-o','good.pch'],['-include-pch','good.pch','-c','u.c','-o','u.o']):
             sp.run([cc,*args],check=True,capture_output=True)
-print('AIR PCH: 13 structurally invalid wire cases refused; empty and macro-only prefixes accepted')
+print('AIR PCH: 15 structurally invalid wire cases refused; empty and macro-only prefixes accepted')
