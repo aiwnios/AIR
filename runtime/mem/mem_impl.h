@@ -36,6 +36,10 @@ int air_memcmp_avx2(const void *a, const void *b, size_t n);
 void *air_cosmo_memmove(void *dst, const void *src, size_t n);
 void *air_cosmo_memcpy(void *dst, const void *src, size_t n);
 int air_cosmo_available(void);
+/* Return 1 after an eligible streaming copy. Zero means no memory touched;
+ * callers must then use their normal temporal/overlap-safe path. */
+int air_cosmo_try_nt_move(void *dst, const void *src, size_t n,
+                          size_t threshold);
 
 /* Public dispatcher API. */
 void *air_memcpy(void *dst, const void *src, size_t n);

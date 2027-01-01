@@ -53,6 +53,12 @@ void *air_memmove(void *d, const void *s, size_t n) {
   return d;
 }
 
+void *air_memmove_with_policy(void *d, const void *s, size_t n,
+                              AirMemTransferPolicy policy) {
+  if (air_cosmo_try_nt_move(d, s, n, policy.non_temporal_min)) return d;
+  return air_memmove(d, s, n);
+}
+
 void *air_memset(void *d, int c, size_t n) {
   if (!n) return d;
   if (n >= AIR_MEM_BULK_RUNTIME_MIN) {

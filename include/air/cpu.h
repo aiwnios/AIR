@@ -1,6 +1,7 @@
 /* Cached host CPU feature detection for standalone AIR. */
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 
 enum {
   AIR_CPU_SSE2 = 1u << 0,
@@ -46,6 +47,10 @@ enum {
  * may use them as a bit operations without an illegal-instruction risk on
  * pre-AVX hardware. */
 unsigned air_cpu_features(void);
+
+/* Current-core deterministic unified L3 capacity in bytes, or zero when
+ * unavailable. Not cached process-wide (heterogeneous cores/cache domains). */
+size_t air_cpu_l3_bytes(void);
 
 /* Test hooks: override the cached mask (the vectorizer's differential tests
  * simulate AVX2 this way) and drop the override so the next query probes. */
