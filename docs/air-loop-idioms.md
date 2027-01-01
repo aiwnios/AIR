@@ -242,10 +242,12 @@ source and sums the result, and call overhead dominates the 8-byte case.
 
 ## Remaining idioms and why they are not admitted
 
-- **Popcount, count-trailing/leading zeros, byte swap**: AIR has no generic
-  popcount/clz/ctz/bswap opcode. `x64_ctz`, `x64_tzcnt` and `x64_bsr32/64`
-  are target-specific and do not define a portable idiom. (The separate C23
-  source-native popcount pilot is a CIR rule, not this AIR pass.)
+- **Popcount, count-trailing/leading zeros, byte swap**: at the time of this
+  study the relevant native operations were individually target-named. AIR
+  now has the typed `word_builtin` family (CTZ, BSR, ROR and POPCNT modes).
+  The separate C23 source-native popcount pilot remains a CIR rule, not this
+  AIR pass; the available target lowerings and proof admissions still govern
+  whether a loop idiom can use the family.
 - **Min/max and sum reductions**: the existing `icmp`/`select`/`add` are
   already the minimal AIR form; no builtin or vector reduction exists at this
   level. The difference reduction above is admitted only because its result

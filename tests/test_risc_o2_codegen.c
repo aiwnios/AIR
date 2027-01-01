@@ -332,8 +332,8 @@ static void test_a64_addressing_and_idioms(void) {
       {.op=AIR_OR, .type=AIR_U64, .a=7, .b=8},  /* ror #13 */
       {.op=AIR_BNOT, .type=AIR_U64, .a=2},
       {.op=AIR_AND, .type=AIR_U64, .a=9, .b=10}, /* bic */
-      {.op=AIR_X64_CTZ, .type=AIR_U64, .a=11, .aux=8},
-      {.op=AIR_X64_BSR64, .type=AIR_U64, .a=11},
+      {.op=AIR_WORD_BUILTIN, .type=AIR_U64, .a=11, .aux=air_word_builtin_mode(AIR_WORD_OP_CTZ,8,0)},
+      {.op=AIR_WORD_BUILTIN, .type=AIR_U64, .a=11, .aux=air_word_builtin_mode(AIR_WORD_OP_BSR,8,0)},
       {.op=AIR_ADD, .type=AIR_U64, .a=12, .b=13},
       {.op=AIR_ADD, .type=AIR_U64, .a=11, .b=14},
     };
@@ -406,8 +406,8 @@ static void test_rv64_zba_zbb(void) {
     {.op=AIR_OR, .type=AIR_U64, .a=13, .b=14}, /* rori 7 */
     {.op=AIR_BNOT, .type=AIR_U64, .a=2},
     {.op=AIR_AND, .type=AIR_U64, .a=15, .b=16}, /* andn */
-    {.op=AIR_X64_CTZ, .type=AIR_U64, .a=17, .aux=8}, /* ctz */
-    {.op=AIR_X64_BSR64, .type=AIR_U64, .a=17},        /* clz + xori 63 */
+    {.op=AIR_WORD_BUILTIN, .type=AIR_U64, .a=17, .aux=air_word_builtin_mode(AIR_WORD_OP_CTZ,8,0)}, /* ctz */
+    {.op=AIR_WORD_BUILTIN, .type=AIR_U64, .a=17, .aux=air_word_builtin_mode(AIR_WORD_OP_BSR,8,0)},        /* clz + xori 63 */
     {.op=AIR_SEXT, .type=AIR_U64, .a=17, .aux=1},     /* sext.b */
     {.op=AIR_ZEXT, .type=AIR_U64, .a=17, .aux=2},     /* zext.h */
     {.op=AIR_ADD, .type=AIR_U64, .a=18, .b=19},

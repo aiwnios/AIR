@@ -149,9 +149,7 @@ static inline int air_arity(AirOp op) {
   case AIR_ZERO:
   case AIR_NEG:
   case AIR_BNOT:
-  case AIR_X64_ROR_IMM:
-  case AIR_X64_CTZ:case AIR_X64_TZCNT:
-  case AIR_X64_BSR32:case AIR_X64_BSR64:
+  case AIR_WORD_BUILTIN:
   case AIR_SEXT:
   case AIR_ZEXT:
   case AIR_FNEG:
@@ -171,7 +169,6 @@ static inline int air_arity(AirOp op) {
   case AIR_X64_V128_MOVEMASK:
   case AIR_MEMSET_SMALL:
   case AIR_STRLEN:
-  case AIR_POPCNT:
   case AIR_X64_V256_MOVEMASK:
   case AIR_V128_LOAD:
   case AIR_V128_SPLAT_RR:
@@ -581,7 +578,6 @@ static inline int air_x64_atomic_mode_valid(const AirValue *v) {
 static inline int air_x64_bmi_mode_valid(const AirValue *v) {
   unsigned mode=(unsigned)v->aux,width=air_x64_bmi_width(mode),op=air_x64_bmi_operation(mode);
   if(v->imm)return 0;
-  if(v->op==AIR_X64_TZCNT)return mode==width&&(width==2||width==4||width==8);
   return (width==4||width==8)&&op>=AIR_BMI_BEXTR&&op<=AIR_BMI_PEXT;
 }
 static inline int air_volatile_mode_valid(const AirFunction *f, const AirValue *v) {
@@ -797,16 +793,11 @@ static int air_valid(const AirFunction *f) {
              air_int_width(f->v[v->a].type)!=64 ||
              (v->op==AIR_X64_ATOMIC_EXCHANGE && air_int_width(f->v[v->b].type)!=64))) return 0;
         break;
-      case AIR_X64_ROR_IMM:
-        if (v->op == AIR_X64_ROR_IMM &&
-            (!air_x64_ror_mode_valid(v->aux)||v->type!=AIR_U64||
-             air_int_width(f->v[v->a].type)!=64)) return 0;
-        break;
-      case AIR_X64_CTZ:
-        if (v->op == AIR_X64_CTZ &&
-            ((v->aux != 4 && v->aux != 8) || v->type != AIR_U64 ||
-             air_int_width(f->v[v->a].type) != 64))
-          return 0;
+      case AIR_WORD_BUILTIN:
+        if (!air_word_builtin_mode_valid(v->aux) || v->imm ||
+            air_int_width(f->v[v->a].type)!=64 ||
+            (air_word_builtin_kind(v->aux)==AIR_WORD_OP_POPCNT ?
+             air_int_width(v->type)!=64 : v->type!=AIR_U64)) return 0;
         break;
       case AIR_ZEXT:
       case AIR_SEXT:
@@ -817,20 +808,13 @@ static int air_valid(const AirFunction *f) {
             (v->aux != 1 && v->aux != 2 && v->aux != 4))
           return 0;
         break;
-      case AIR_X64_BSR32:
-      case AIR_X64_BSR64:
-        if ((v->op == AIR_X64_BSR32 || v->op == AIR_X64_BSR64) && (v->aux || v->type != AIR_U64 ||
-            air_int_width(f->v[v->a].type) != 64)) return 0;
-        break;
       case AIR_X64_CRC32:
         if (v->op == AIR_X64_CRC32 && (!air_x64_atomic_mode_valid(v) || v->type!=AIR_U64 ||
             air_int_width(f->v[v->a].type)!=64 || air_int_width(f->v[v->b].type)!=64)) return 0;
         break;
       case AIR_X64_BMI:
-      case AIR_X64_TZCNT:
-        if ((v->op==AIR_X64_BMI||v->op==AIR_X64_TZCNT) &&
-            (!air_x64_bmi_mode_valid(v)||v->type!=AIR_U64||air_int_width(f->v[v->a].type)!=64||
-             (v->op==AIR_X64_BMI&&air_int_width(f->v[v->b].type)!=64))) return 0;
+        if (!air_x64_bmi_mode_valid(v)||v->type!=AIR_U64||air_int_width(f->v[v->a].type)!=64||
+            air_int_width(f->v[v->b].type)!=64) return 0;
         break;
       case AIR_MEMCHR:
         if (v->op == AIR_MEMCHR &&
@@ -841,11 +825,6 @@ static int air_valid(const AirFunction *f) {
       case AIR_STRLEN:
         if (v->op == AIR_STRLEN &&
             (v->type != AIR_U64 || air_int_width(f->v[v->a].type) != 64)) return 0;
-        break;
-      case AIR_POPCNT:
-        if (v->op == AIR_POPCNT &&
-            (air_int_width(v->type) != 64 || air_int_width(f->v[v->a].type) != 64))
-          return 0;
         break;
       case AIR_GF2P8AFFINE:
         if (v->op == AIR_GF2P8AFFINE &&

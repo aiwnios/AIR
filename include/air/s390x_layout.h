@@ -2652,7 +2652,8 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     }
     break;
   }
-  case AIR_POPCNT: {
+  case AIR_WORD_BUILTIN: {
+    if(!air_word_builtin_is(v,AIR_WORD_OP_POPCNT)){*reason="unsupported s390x Air word builtin mode";return 0;}
     uint32_t tf = l->f->target_features;
     if (tf & (AIR_FEATURE_S390_MI3 | AIR_FEATURE_S390_VXE2)) {
       /* z15+ MI3: single-instruction 64-bit population count (POPCNT M3=8). */

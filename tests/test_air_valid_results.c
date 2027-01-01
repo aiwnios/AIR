@@ -51,7 +51,7 @@ static void test_dispatched_value_constraints(void) {
   assert(air_valid(&f)); v[2].aux = 8; assert(!air_valid(&f));
   v[2] = (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8};
   assert(air_valid(&f)); v[2].aux = 128 | 8; assert(!air_valid(&f));
-  v[2] = (AirValue){.op = AIR_X64_ROR_IMM, .type = AIR_U64, .a = 0, .aux = 999};
+  v[2] = (AirValue){.op = AIR_WORD_BUILTIN, .type = AIR_U64, .a = 0, .aux = air_word_builtin_mode(AIR_WORD_OP_ROR,4,99)};
   assert(!air_valid(&f));
   v[2] = (AirValue){.op = AIR_RAW_ASM, .type = AIR_U64, .aux = 0};
   assert(!air_valid(&f));

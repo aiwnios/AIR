@@ -1333,9 +1333,9 @@ static int risc_op_direct_dst_ok(const AirValue *v, int fp_bank, int is_vec) {
   case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
   case AIR_NEG: case AIR_BNOT: case AIR_SEXT: case AIR_ZEXT:
   case AIR_ICMP: case AIR_ZERO: case AIR_COPY: case AIR_BITCAST_F2I:
-  case AIR_LOAD: case AIR_X64_CTZ: case AIR_X64_BSR32: case AIR_X64_BSR64:
-  case AIR_X64_ROR_IMM:
-    return 1;
+  case AIR_LOAD: return 1;
+  case AIR_WORD_BUILTIN:
+    return !air_word_builtin_requires_bmi(v->aux)&&!air_word_builtin_is(v,AIR_WORD_OP_POPCNT);
   default:
     return 0;
   }
@@ -1724,8 +1724,9 @@ static int risc_can_omit_frame(const RiscLayout *l) {
       case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: case AIR_FCONVERT:
       case AIR_I2F: case AIR_U2F: case AIR_F2I: case AIR_F2U:
       case AIR_BITCAST_I2F: case AIR_BITCAST_F2I: case AIR_FCMP:
-      case AIR_COPY: case AIR_FMA:
-      case AIR_X64_CTZ: case AIR_X64_BSR32: case AIR_X64_BSR64: case AIR_X64_ROR_IMM:
+      case AIR_COPY: case AIR_FMA: break;
+      case AIR_WORD_BUILTIN:
+        if(air_word_builtin_requires_bmi(f->v[i].aux)||air_word_builtin_is(&f->v[i],AIR_WORD_OP_POPCNT))return 0;
         break;
       case AIR_V128_LOAD: case AIR_V128_STORE: case AIR_V128_SPLAT_RR:
       case AIR_V128_LANE_RR: case AIR_V256_FMADD_RR: case AIR_VEC_CMP_MASK:
@@ -2566,52 +2567,43 @@ static int risc_direct_value(RiscLayout *l, unsigned id) {
       risc_bin_width(s, v->op, dst, a, risc_operand(l, v->b, l->t1), is32);
     break;
   }
-  case AIR_X64_CTZ: {
-    if (v->aux != 4 && v->aux != 8) return 0;
-    if (s->rv && !(l->f->target_features & AIR_FEATURE_RV_ZBB)) return 0;
-    int is32 = (v->aux == 4);
-    a = risc_operand(l, v->a, l->t0);
-    if (s->rv) {
-      risc_word(s, (is32 ? 0x6010101bu : 0x60101013u) | (a << 15) | (dst << 7)); /* ctzw/ctz */
-    } else {
-      risc_word(s, (is32 ? 0x5ac00000u : 0xdac00000u) | (a << 5) | dst);   /* rbit */
-      risc_word(s, (is32 ? 0x5ac01000u : 0xdac01000u) | (dst << 5) | dst); /* clz */
-    }
-    break;
-  }
-  case AIR_X64_BSR32:
-  case AIR_X64_BSR64: {
-    if (s->rv && !(l->f->target_features & AIR_FEATURE_RV_ZBB)) return 0;
-    int is32 = (v->op == AIR_X64_BSR32);
-    a = risc_operand(l, v->a, l->t0);
-    if (s->rv) {
-      risc_word(s, (is32 ? 0x6000101bu : 0x60001013u) | (a << 15) | (dst << 7)); /* clzw/clz */
-      risc_word(s, rv_i(0x4013, dst, dst, is32 ? 31 : 63));                      /* xori */
-    } else {
-      uint32_t enc = 0;
-      (void)arm_encode_bitmask_width(is32 ? 31u : 63u, is32 ? 32u : 64u, &enc);
-      risc_word(s, (is32 ? 0x5ac01000u : 0xdac01000u) | (a << 5) | dst); /* clz */
-      risc_word(s, (is32 ? 0x52000000u : 0xd2000000u) | enc | (dst << 5) | dst); /* eor */
-    }
-    break;
-  }
-  case AIR_X64_ROR_IMM: {
-    unsigned w = ((unsigned)v->aux >> 8) & 0xffu;
-    unsigned cnt = (unsigned)v->aux & 0xffu;
-    if (w != 32u && w != 64u) return 0;
-    if (s->rv && !(l->f->target_features & AIR_FEATURE_RV_ZBB)) return 0;
-    int is32 = (w == 32u);
-    cnt &= is32 ? 31u : 63u;
-    a = risc_operand(l, v->a, l->t0);
-    if (!cnt) {
-      if (is32) risc_mov_w(s, dst, a);
-      else risc_mov(s, dst, a);
-    } else if (s->rv) {
-      risc_word(s, (is32 ? 0x6000501bu : 0x60005013u) | (cnt << 20) | (a << 15) | (dst << 7));
-    } else {
-      risc_word(s, (is32 ? 0x13800000u : 0x93c00000u) |
-                   (a << 16) | (cnt << 10) | (a << 5) | dst);
-    }
+  case AIR_WORD_BUILTIN: {
+    AirWordBuiltinKind kind=air_word_builtin_kind(v->aux);
+    if(kind==AIR_WORD_OP_POPCNT||air_word_builtin_requires_bmi(v->aux))return 0;
+    if(s->rv && !(l->f->target_features & AIR_FEATURE_RV_ZBB))return 0;
+    unsigned w=air_word_builtin_bytes(v->aux);
+    if(w!=4&&w!=8)return 0;
+    int is32=w==4;
+    a=risc_operand(l,v->a,l->t0);
+    if(kind==AIR_WORD_OP_CTZ){
+      if (s->rv) {
+        risc_word(s, (is32 ? 0x6010101bu : 0x60101013u) | (a << 15) | (dst << 7)); /* ctzw/ctz */
+      } else {
+        risc_word(s, (is32 ? 0x5ac00000u : 0xdac00000u) | (a << 5) | dst);   /* rbit */
+        risc_word(s, (is32 ? 0x5ac01000u : 0xdac01000u) | (dst << 5) | dst); /* clz */
+      }
+    }else if(kind==AIR_WORD_OP_BSR){
+      if (s->rv) {
+        risc_word(s, (is32 ? 0x6000101bu : 0x60001013u) | (a << 15) | (dst << 7)); /* clzw/clz */
+        risc_word(s, rv_i(0x4013, dst, dst, is32 ? 31 : 63));                      /* xori */
+      } else {
+        uint32_t enc = 0;
+        (void)arm_encode_bitmask_width(is32 ? 31u : 63u, is32 ? 32u : 64u, &enc);
+        risc_word(s, (is32 ? 0x5ac01000u : 0xdac01000u) | (a << 5) | dst); /* clz */
+        risc_word(s, (is32 ? 0x52000000u : 0xd2000000u) | enc | (dst << 5) | dst); /* eor */
+      }
+    }else if(kind==AIR_WORD_OP_ROR){
+      unsigned cnt=air_word_builtin_count(v->aux);
+      if (!cnt) {
+        if (is32) risc_mov_w(s, dst, a);
+        else risc_mov(s, dst, a);
+      } else if (s->rv) {
+        risc_word(s, (is32 ? 0x6000501bu : 0x60005013u) | (cnt << 20) | (a << 15) | (dst << 7));
+      } else {
+        risc_word(s, (is32 ? 0x13800000u : 0x93c00000u) |
+                     (a << 16) | (cnt << 10) | (a << 5) | dst);
+      }
+    }else return 0;
     break;
   }
   case AIR_SMOD:
@@ -4189,7 +4181,8 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
   case AIR_MEMCHR:
     risc_scan_memchr(l);
     break;
-  case AIR_POPCNT:
+  case AIR_WORD_BUILTIN:
+    if(!air_word_builtin_is(v,AIR_WORD_OP_POPCNT)){*reason="unsupported target Air word builtin mode";return 0;}
     risc_emit_popcnt(l, x, y, l->tmp);
     break;
   case AIR_BYTE_XLAT:

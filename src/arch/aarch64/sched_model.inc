@@ -43,10 +43,14 @@ static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT] = {
   [AIR_MEMCPY_SMALL] = {5, 8, 4, UNIT_MEM}, [AIR_MEMSET_SMALL] = {3, 8, 3,
     UNIT_MEM},
   [AIR_MEMCMP_SMALL] = {6, 8, 4, UNIT_MEM}, [AIR_MEMCHR] = {8, 8, 4, UNIT_MEM},
-  [AIR_STRLEN] = {8, 8, 4, UNIT_MEM}, [AIR_POPCNT] = {4, 4, 4, UNIT_FP},
+  [AIR_STRLEN] = {8, 8, 4, UNIT_MEM},
   [AIR_GF2P8AFFINE] = {12, 16, 4, UNIT_ALU}, [AIR_CLMUL] = {8, 8, 2, UNIT_ALU},
   [AIR_BYTE_XLAT] = {8, 8, 4, UNIT_MEM}, [AIR_BYTE_SCAN_LUT] = {8, 8, 4,
     UNIT_MEM},
   [AIR_CUSE] = {10, 12, 4, UNIT_MEM}, [AIR_STRCPY] = {8, 8, 4, UNIT_MEM},
   [AIR_BLIT_KEY8] = {6, 8, 4, UNIT_MEM},
+};
+
+static const AirSchedOpCost sched_word_aarch64[AIR_WORD_COST_COUNT] = {
+  [AIR_WORD_OP_POPCNT]={4,4,4,UNIT_FP}
 };

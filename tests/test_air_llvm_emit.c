@@ -348,16 +348,17 @@ int main(int argc, char **argv) {
   fputs("target triple = \"x86_64-unknown-linux-gnu\"\n\n", f);
   air_emit_llvm_intrinsics(f);
 
-  emit_text_fn(f,
-      "air 3\nfn r32 u64 u64\nblock 0\n"
+  char word[256];
+  snprintf(word,sizeof word,"air 3\nfn r32 u64 u64\nblock 0\n"
       "0 = arg u64 0 0 0 0 0\n"
-      "1 = x64_ror_imm u64 0 0 0 8197 0\nret 1\n",
-      "air_r32", 0);
-  emit_text_fn(f,
-      "air 3\nfn r64 u64 u64\nblock 0\n"
+      "1 = word_builtin u64 0 0 0 %d 0\nret 1\n",
+      air_word_builtin_mode(AIR_WORD_OP_ROR,4,5));
+  emit_text_fn(f,word,"air_r32",0);
+  snprintf(word,sizeof word,"air 3\nfn r64 u64 u64\nblock 0\n"
       "0 = arg u64 0 0 0 0 0\n"
-      "1 = x64_ror_imm u64 0 0 0 16385 0\nret 1\n",
-      "air_r64", 0);
+      "1 = word_builtin u64 0 0 0 %d 0\nret 1\n",
+      air_word_builtin_mode(AIR_WORD_OP_ROR,8,1));
+  emit_text_fn(f,word,"air_r64",0);
 
   emit_text_fn(f,
       "fn sum i64 i64 %n\n"

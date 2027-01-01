@@ -118,6 +118,13 @@ static AirBytecodeStatus encode(const AirFunction *f, size_t guest_bytes, AirByt
   for (unsigned i = 0; i < f->nv; ++i)
     features |= air_bytecode_op_feature(f->v[i].op);
 
+  /* Native/in-memory scalar operations may have no published wire tag.
+   * Do not write tag zero: the owning decoder cannot admit such a record. */
+  for (unsigned i=0;i<f->nv;++i)
+    if(!encode_op(f->v[i].op))
+      return fail(error,AIR_BYTECODE_UNSUPPORTED,SIZE_MAX,
+                  "operation has no AIRBC wire tag");
+
   /* The AIRBC record has no provenance field. Refuse a symbolic immediate
    * rather than silently round-tripping it as an ordinary integer. */
   for (unsigned i = 0; i < f->nv; ++i)

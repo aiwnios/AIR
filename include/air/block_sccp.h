@@ -52,7 +52,7 @@ static inline int air_sccp_fold(AirOp op, int aux, uint64_t a, uint64_t b,
     return 1;
   }
   if (air_eval_bin_width(op, 64u, a, b, 1, out)) return 1;
-  if (op == AIR_X64_ROR_IMM || op == AIR_X64_CTZ) return 0;
+  if (op == AIR_WORD_BUILTIN) return 0;
   return air_eval_un(op, aux, a, out);
 }
 

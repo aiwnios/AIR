@@ -2789,7 +2789,7 @@ static inline int air_loop_idiom_commit(AirFunction *f, const AirLoopIdiom *want
 #undef AIR_REWRITE_CFG_MEMORY_LOOP
 
 /* Automatic hardware-intrinsic loop recognizers:
- * 1. Kernighan popcount loop: while (x != 0) { x &= x - 1; cnt++; } -> AIR_POPCNT.
+ * 1. Kernighan popcount loop: while (x != 0) { x &= x - 1; cnt++; } -> WORD_BUILTIN(POPCNT).
  * 2. 256-byte LUT scan loop:  while (!lut[*p]) p++;                -> AIR_BYTE_SCAN_LUT. */
 static inline int air_lid_try_popcnt_loop(AirFunction *f, unsigned header,
                                           const AirLidCfgProof *proof) {
@@ -2892,7 +2892,7 @@ static inline int air_lid_try_popcnt_loop(AirFunction *f, unsigned header,
   unsigned at = bb->start;
   AirType xt = f->vars[x_slot].type, ct = f->vars[c_slot].type;
   f->v[at + 0] = (AirValue){.op = AIR_VGET, .type = xt, .imm = x_slot};
-  f->v[at + 1] = (AirValue){.op = AIR_POPCNT, .type = AIR_U64, .a = at + 0};
+  f->v[at + 1] = (AirValue){.op = AIR_WORD_BUILTIN, .type = AIR_U64, .a = at + 0, .aux=air_word_builtin_mode(AIR_WORD_OP_POPCNT,8,0)};
   f->v[at + 2] = (AirValue){.op = AIR_VGET, .type = ct, .imm = c_slot};
   f->v[at + 3] = (AirValue){
     .op = AIR_ADD, .type = ct, .a = at + 2, .b = at + 1

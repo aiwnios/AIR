@@ -9,13 +9,13 @@ static int scalar_type(AirType t) { return word_type(t) || t == AIR_BOOL; }
 
 /* These subset checks run before air_valid, so unreachable or target-specific
  * instructions cannot cause it to follow any of the unadmitted side tables. */
-static int scalar_op(AirOp op) {
-  switch (op) {
+static int scalar_op(const AirValue *v) {
+  if(v->op==AIR_WORD_BUILTIN)return air_word_builtin_is(v,AIR_WORD_OP_POPCNT);
+  switch (v->op) {
   case AIR_NOP: case AIR_ARG: case AIR_IMM: case AIR_COPY:
   case AIR_VGET: case AIR_VSET: case AIR_ZERO: case AIR_NEG: case AIR_BNOT:
   case AIR_MEMCHR:
   case AIR_STRLEN:
-  case AIR_POPCNT:
   case AIR_GF2P8AFFINE:
   case AIR_CLMUL:
   case AIR_BYTE_XLAT:
@@ -59,8 +59,8 @@ static int scalar_operands(const AirFunction *f, const AirValue *v) {
            word_type(c->type);
   case AIR_STRLEN:
     return v->type == AIR_U64 && word_type(a->type);
-  case AIR_POPCNT:
-    return word_type(v->type) && word_type(a->type);
+  case AIR_WORD_BUILTIN:
+    return air_word_builtin_is(v,AIR_WORD_OP_POPCNT)&&word_type(v->type)&&word_type(a->type);
   case AIR_GF2P8AFFINE:
     return word_type(v->type) && word_type(a->type) && word_type(b->type) && v->imm <= 255u;
   case AIR_CLMUL:
@@ -127,7 +127,7 @@ AirInterpretStatus air_scalar_validate_memory(const AirFunction *f, size_t guest
     if ((unsigned)v->op >= AIR_OP_COUNT || (unsigned)v->type >= AIR_TYPE_COUNT)
       return AIR_INTERPRET_INVALID;
     if (air_mem_is_volatile(v)) return AIR_INTERPRET_UNSUPPORTED;
-    if (!scalar_type(v->type) || (!scalar_op(v->op) &&
+    if (!scalar_type(v->type) || (!scalar_op(v) &&
         !(guest_bytes && (v->op == AIR_LOAD || v->op == AIR_STORE ||
                           v->op == AIR_MEMCHR || v->op == AIR_STRLEN ||
                           v->op == AIR_BYTE_XLAT || v->op == AIR_BYTE_SCAN_LUT || v->op == AIR_CUSE || v->op == AIR_STRCPY || v->op == AIR_BLIT_KEY8))))
@@ -249,7 +249,7 @@ static AirInterpretStatus air_interpret_memory_impl(const AirFunction *f,
         }
         break;
       }
-      case AIR_POPCNT: {
+      case AIR_WORD_BUILTIN: {
         uint64_t t = a;
         x = 0;
         while (t) { t &= t - 1u; x++; }

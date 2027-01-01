@@ -1628,12 +1628,6 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
                   i, ta, i, rw, loc);
         break;
       }
-      case AIR_POPCNT: {
-        unsigned ta = ++tmp_seq;
-        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
-        lb_printf(&buf, "  %%v%u = call i64 @llvm.ctpop.i64(i64 %%ci%u)\n", i, ta);
-        break;
-      }
       case AIR_CLMUL: {
         unsigned ta = ++tmp_seq, tb = ++tmp_seq;
         lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
@@ -1948,63 +1942,54 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
                   i, ta, i, tb, i, tc, i, i, i, i, i, vop, i, i, i, i, i, ta);
         break;
       }
-      case AIR_X64_ROR_IMM: {
-        unsigned width=(unsigned)v->aux>>8,count=(unsigned)v->aux&255;
-        unsigned ta=++tmp_seq;
+      case AIR_WORD_BUILTIN: {
+        AirWordBuiltinKind kind=air_word_builtin_kind(v->aux);
+        unsigned bytes=air_word_builtin_bytes(v->aux),ta=++tmp_seq;
         lb_coerce_to_i64(&buf,ta,v->a,f->v[v->a].type);
-        if(width==32){
-          lb_printf(&buf,"  %%rotin%u = trunc i64 %%ci%u to i32\n"
-                        "  %%rotr%u = lshr i32 %%rotin%u, %u\n"
-                        "  %%rotl%u = shl i32 %%rotin%u, %u\n"
-                        "  %%rotout%u = or i32 %%rotr%u, %%rotl%u\n"
-                        "  %%v%u = zext i32 %%rotout%u to i64\n",
-                       i,ta,i,i,count,i,i,32-count,i,i,i,i,i);
-        }else{
-          lb_printf(&buf,"  %%rotr%u = lshr i64 %%ci%u, %u\n"
-                        "  %%rotl%u = shl i64 %%ci%u, %u\n"
-                        "  %%v%u = or i64 %%rotr%u, %%rotl%u\n",
-                       i,ta,count,i,ta,64-count,i,i,i);
-        }
-        break;
-      }
-      case AIR_X64_CTZ:
-      case AIR_X64_TZCNT: {
-        unsigned bytes = (unsigned)v->aux;
-        unsigned ta = ++tmp_seq;
-        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
-        if (bytes == 8) {
-          lb_printf(&buf, "  %%v%u = call i64 @llvm.cttz.i64(i64 %%ci%u, i1 false)\n", i, ta);
-        } else if (bytes == 4) {
-          lb_printf(&buf, "  %%ct%u = trunc i64 %%ci%u to i32\n"
-                          "  %%cr%u = call i32 @llvm.cttz.i32(i32 %%ct%u, i1 false)\n"
-                          "  %%v%u = zext i32 %%cr%u to i64\n",
-                    i, ta, i, i, i, i);
-        } else if (bytes == 2) {
-          lb_printf(&buf, "  %%ct%u = trunc i64 %%ci%u to i16\n"
-                          "  %%cr%u = call i16 @llvm.cttz.i16(i16 %%ct%u, i1 false)\n"
-                          "  %%v%u = zext i16 %%cr%u to i64\n",
-                    i, ta, i, i, i, i);
-        } else {
-          err = "invalid ctz width";
-        }
-        break;
-      }
-      case AIR_X64_BSR32: {
-        unsigned ta = ++tmp_seq;
-        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
-        lb_printf(&buf, "  %%bs%u = trunc i64 %%ci%u to i32\n"
-                        "  %%bl%u = call i32 @llvm.ctlz.i32(i32 %%bs%u, i1 true)\n"
-                        "  %%br%u = sub i32 31, %%bl%u\n"
-                        "  %%v%u = zext i32 %%br%u to i64\n",
-                  i, ta, i, i, i, i, i, i);
-        break;
-      }
-      case AIR_X64_BSR64: {
-        unsigned ta = ++tmp_seq;
-        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
-        lb_printf(&buf, "  %%bl%u = call i64 @llvm.ctlz.i64(i64 %%ci%u, i1 true)\n"
-                        "  %%v%u = sub i64 63, %%bl%u\n",
-                  i, ta, i, i);
+        if(kind==AIR_WORD_OP_ROR){
+          unsigned width=bytes*8u,count=air_word_builtin_count(v->aux);
+          if(width==32){
+            lb_printf(&buf,"  %%rotin%u = trunc i64 %%ci%u to i32\n"
+                          "  %%rotr%u = lshr i32 %%rotin%u, %u\n"
+                          "  %%rotl%u = shl i32 %%rotin%u, %u\n"
+                          "  %%rotout%u = or i32 %%rotr%u, %%rotl%u\n"
+                          "  %%v%u = zext i32 %%rotout%u to i64\n",
+                         i,ta,i,i,count,i,i,32-count,i,i,i,i,i);
+          }else{
+            lb_printf(&buf,"  %%rotr%u = lshr i64 %%ci%u, %u\n"
+                          "  %%rotl%u = shl i64 %%ci%u, %u\n"
+                          "  %%v%u = or i64 %%rotr%u, %%rotl%u\n",
+                         i,ta,count,i,ta,64-count,i,i,i);
+          }
+        }else if(kind==AIR_WORD_OP_CTZ){
+          if (bytes == 8) {
+            lb_printf(&buf, "  %%v%u = call i64 @llvm.cttz.i64(i64 %%ci%u, i1 false)\n", i, ta);
+          } else if (bytes == 4) {
+            lb_printf(&buf, "  %%ct%u = trunc i64 %%ci%u to i32\n"
+                            "  %%cr%u = call i32 @llvm.cttz.i32(i32 %%ct%u, i1 false)\n"
+                            "  %%v%u = zext i32 %%cr%u to i64\n",
+                      i, ta, i, i, i, i);
+          } else if (bytes == 2) {
+            lb_printf(&buf, "  %%ct%u = trunc i64 %%ci%u to i16\n"
+                            "  %%cr%u = call i16 @llvm.cttz.i16(i16 %%ct%u, i1 false)\n"
+                            "  %%v%u = zext i16 %%cr%u to i64\n",
+                      i, ta, i, i, i, i);
+          } else {
+            err = "invalid ctz width";
+          }
+        }else if(kind==AIR_WORD_OP_BSR&&bytes==4){
+          lb_printf(&buf, "  %%bs%u = trunc i64 %%ci%u to i32\n"
+                          "  %%bl%u = call i32 @llvm.ctlz.i32(i32 %%bs%u, i1 true)\n"
+                          "  %%br%u = sub i32 31, %%bl%u\n"
+                          "  %%v%u = zext i32 %%br%u to i64\n",
+                    i, ta, i, i, i, i, i, i);
+        }else if(kind==AIR_WORD_OP_BSR&&bytes==8){
+          lb_printf(&buf, "  %%bl%u = call i64 @llvm.ctlz.i64(i64 %%ci%u, i1 true)\n"
+                          "  %%v%u = sub i64 63, %%bl%u\n",
+                    i, ta, i, i);
+        }else if(kind==AIR_WORD_OP_POPCNT){
+          lb_printf(&buf, "  %%v%u = call i64 @llvm.ctpop.i64(i64 %%ci%u)\n", i, ta);
+        }else err="invalid word builtin mode";
         break;
       }
       case AIR_RAW_ASM: {

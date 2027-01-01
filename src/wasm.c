@@ -1182,9 +1182,10 @@ static int emit_value_stack(WasmEmitCtx *ctx, unsigned i, unsigned try_target) {
     local(w,0x21,(aux?calls->prof.fixed_word_argc:f->argc)+(unsigned)v->imm);
     return 1;
   }
-  case AIR_NEG: case AIR_BNOT: case AIR_ZERO: case AIR_POPCNT:
+  case AIR_NEG: case AIR_BNOT: case AIR_ZERO: case AIR_WORD_BUILTIN:
     if (!is_int_wt(a) || !is_int_wt(t)) return 0;
-    if (v->op==AIR_POPCNT) {
+    if (v->op==AIR_WORD_BUILTIN) {
+      if(!air_word_builtin_is(v,AIR_WORD_OP_POPCNT))return 0;
       GET_AS(v->a, W_I64);
       put(w, 0x7b); /* i64.popcnt */
       if (t==W_I32) put(w, 0xa7);
@@ -2625,7 +2626,7 @@ static int wasm_op_sink_class(const AirValue *v, int is_promoted_load) {
   case AIR_ADD: case AIR_SUB: case AIR_MUL:
   case AIR_AND: case AIR_OR: case AIR_XOR:
   case AIR_SHL: case AIR_SHR: case AIR_SAR:
-  case AIR_NEG: case AIR_BNOT: case AIR_ZERO: case AIR_POPCNT:
+  case AIR_NEG: case AIR_BNOT: case AIR_ZERO:
   case AIR_SEXT: case AIR_ZEXT: case AIR_ICMP: case AIR_FCMP:
   case AIR_SELECT: case AIR_COPY: case AIR_ARG:
   case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
@@ -2636,6 +2637,7 @@ static int wasm_op_sink_class(const AirValue *v, int is_promoted_load) {
   case AIR_SVEC_FMADD: case AIR_SVEC_CMP_MASK: case AIR_SVEC_REDUCE:
   case AIR_V128_SPLAT_RR: case AIR_V128_LANE_RR: case AIR_V256_FMADD_RR:
     return 1;
+  case AIR_WORD_BUILTIN:return air_word_builtin_is(v,AIR_WORD_OP_POPCNT);
   case AIR_VGET:
     return 2;
   case AIR_LOAD:

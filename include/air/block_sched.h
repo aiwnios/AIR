@@ -65,7 +65,21 @@ typedef struct {
   /* Optional borrowed per-function analysis cache (air/pass_state.h).
    * NULL keeps standalone rebuild behavior. */
   struct AirPassState *pass_state;
+  /* Optional static word-family costs, indexed by AirWordBuiltinKind plus
+   * the explicit BMI CTZ encoding slot. Rebuild public model consumers. */
+  const AirSchedOpCost *word_costs;
 } AirSchedTarget;
+enum { AIR_WORD_COST_BMI_CTZ = AIR_WORD_OP_COUNT,
+       AIR_WORD_COST_COUNT = AIR_WORD_OP_COUNT+1 };
+static inline AirSchedOpCost air_sched_value_cost(const AirSchedTarget *t,const AirValue *v) {
+  if(!t)return (AirSchedOpCost){0};
+  if(v->op==AIR_WORD_BUILTIN&&t->word_costs){
+    unsigned k=air_word_builtin_requires_bmi(v->aux)?AIR_WORD_COST_BMI_CTZ:
+      (unsigned)air_word_builtin_kind(v->aux);
+    if(k<AIR_WORD_COST_COUNT&&t->word_costs[k].lat)return t->word_costs[k];
+  }
+  return t->op_costs?t->op_costs[v->op]:(AirSchedOpCost){0};
+}
 
 /* Zero a scheduling model before filling it in. All-zero fields mean the
  * target supplies no limits or latencies; air_sched_target_default() is the

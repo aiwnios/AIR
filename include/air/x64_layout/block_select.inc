@@ -283,9 +283,9 @@ static inline int x64_val_already_zext(const AirFunction *f, unsigned id, int w)
     p->a < f->nv && f->v[p->a].type == AIR_U32;
     case AIR_ZEXT :
     return p->aux > 0 && p->aux <= w;
-    case AIR_ICMP : case AIR_FCMP : case AIR_ZERO :
-    case AIR_X64_CTZ : case AIR_X64_TZCNT : case AIR_X64_BSR32 : case AIR_X64_BSR64 :
-    return 1;
+    case AIR_ICMP : case AIR_FCMP : case AIR_ZERO : return 1;
+    case AIR_WORD_BUILTIN :
+    return air_word_builtin_is(p,AIR_WORD_OP_CTZ)||air_word_builtin_is(p,AIR_WORD_OP_BSR);
     case AIR_IMM :
     return !p->symbol_kind &&
     (air_int_width(p->type) == 32 ? (w == 4 || (p->imm & UINT32_MAX) <= mask)
@@ -334,9 +334,9 @@ static inline int x64_val_already_sext(const AirFunction *f, unsigned id, int w)
     return p->aux > 0 && p->aux <= w;
     case AIR_ZEXT :
     return p->aux > 0 && p->aux < w;
-    case AIR_ICMP : case AIR_FCMP : case AIR_ZERO :
-    case AIR_X64_CTZ : case AIR_X64_TZCNT : case AIR_X64_BSR32 : case AIR_X64_BSR64 :
-    return 1;
+    case AIR_ICMP : case AIR_FCMP : case AIR_ZERO : return 1;
+    case AIR_WORD_BUILTIN :
+    return air_word_builtin_is(p,AIR_WORD_OP_CTZ)||air_word_builtin_is(p,AIR_WORD_OP_BSR);
     case AIR_IMM :
     if (p->symbol_kind) return 0;
     if (air_int_width(p->type) == 32) return (uint32_t)p->imm <= smax;

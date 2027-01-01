@@ -83,9 +83,8 @@ AIR_OPCODE(AIR_SYSV_VA_START, sysv_va_start)
 /* Direct x86-64 ELF symbol address; type U64 zero-extends the relocated
  * immediate, I64 sign-extends. aux is the symbol id, imm is its addend. */
 AIR_OPCODE(AIR_X64_ABS_ADDR32, x64_abs_addr32)
-/* x86-64 trailing zero count of the low aux bytes (4 or 8), U64 result.
- * Zero input returns aux * 8; flags are not part of the AIR result. */
-AIR_OPCODE(AIR_X64_CTZ, x64_ctz)
+/* Unary pure integer builtins: width and operation encoded in aux. */
+AIR_OPCODE(AIR_WORD_BUILTIN, word_builtin)
 
 /* Explicit x86 segment overrides, distinct from platform TLS seg_load.
  * a = full-width offset, b = stored word, imm = 0 FS / 1 GS. */
@@ -93,8 +92,6 @@ AIR_OPCODE(AIR_X64_SEG_LOAD, x64_seg_load)  /* aux = width | (is_signed << 4) */
 AIR_OPCODE(AIR_X64_SEG_STORE, x64_seg_store) /* aux = width */
 AIR_OPCODE(AIR_X64_ATOMIC_EXCHANGE, x64_atomic_exchange) /* a = addr, b = val, aux = width; returns old raw bits */
 AIR_OPCODE(AIR_X64_ATOMIC_LOAD, x64_atomic_load) /* a = addr, aux = width; returns raw bits */
-/* x86 BSR on the low 32 bits of a, U64 result. Zero has no defined result. */
-AIR_OPCODE(AIR_X64_BSR32, x64_bsr32)
 /* SSE2 128-bit memory forms; operands are unaligned-capable addresses. */
 AIR_OPCODE(AIR_X64_V128_CMP, x64_v128_cmp) /* a=dst, b=lhs, c=rhs, aux=eq8/16/32 or signed-ge8/16/32 (0..5) */
 AIR_OPCODE(AIR_X64_V128_MOVEMASK, x64_v128_movemask) /* a=src, result has one bit per byte */
@@ -104,10 +101,6 @@ AIR_OPCODE(AIR_X64_V128_MOVNTDQ, x64_v128_movntdq) /* a=dst, b=src; no result/fe
 /* Explicit x86 CRC32C, a=accumulator, b=input, aux=input bytes (1/2/4/8).
  * Unlike the C frontend, a raw AIR producer itself selects the ISA. */
 AIR_OPCODE(AIR_X64_CRC32, x64_crc32)
-/* x86 BSR on all 64 bits of a, U64 result. Zero has no defined result. */
-AIR_OPCODE(AIR_X64_BSR64, x64_bsr64)
-/* x86 BMI1 TZCNT, a=input, aux=input bytes (2/4/8). */
-AIR_OPCODE(AIR_X64_TZCNT, x64_tzcnt)
 /* x86 BMI1/BMI2, a=data, b=control/mask, aux=operation:width. */
 AIR_OPCODE(AIR_X64_BMI, x64_bmi)
 /* x86 spin-loop hint with compiler memory ordering, no hardware fence,
@@ -142,8 +135,6 @@ AIR_OPCODE(AIR_V128_LOAD, v128_load)
 AIR_OPCODE(AIR_V128_STORE, v128_store)
 AIR_OPCODE(AIR_V128_BIN_RR, v128_bin_rr)
 
-/* Native x64 rotate-right immediate, aux = width in bits << 8 | count. */
-AIR_OPCODE(AIR_X64_ROR_IMM, x64_ror_imm)
 
 /* Semantic C variadic traversal. These appended operations preserve the
  * source type and cursor effects for a typed ABI consumer; currently the
@@ -205,7 +196,7 @@ AIR_OPCODE(AIR_SVEC_EXTRACT, svec_extract)   /* (a=vec, b=lane_idx) -> scalar */
 AIR_OPCODE(AIR_PREFETCH, prefetch)
 
 /* First-class cross-architecture hardware intrinsics:
- * - AIR_POPCNT(a): 64-bit population count (x64 POPCNT, AArch64 CNT+ADDV,
+ * - AIR_WORD_BUILTIN(POPCNT, a): 64-bit population count (x64 POPCNT, AArch64 CNT+ADDV,
  *   RV64 Zbb CPOP, s390x POPCNT 0xB9E1, WASM i64.popcnt, E2K bitcntd).
  * - AIR_GF2P8AFFINE(a, b, imm=imm8): 8x8 GF(2) affine bit-matrix transform on
  *   8 packed bytes (x64 GFNI GF2P8AFFINEQB 66 0F 3A CE, portable fallback).
@@ -213,7 +204,6 @@ AIR_OPCODE(AIR_PREFETCH, prefetch)
  *   translation (s390x hardware TR 0xDC 256B/insn, inline loop elsewhere).
  * - AIR_BYTE_SCAN_LUT(a=src, b=lut256): scan until first byte with
  *   lut256[b] != 0, returning its address (s390x page-safe EXRL+TRT 0xDD). */
-AIR_OPCODE(AIR_POPCNT, popcnt)
 AIR_OPCODE(AIR_GF2P8AFFINE, gf2p8affine)
 AIR_OPCODE(AIR_BYTE_XLAT, byte_xlat)
 AIR_OPCODE(AIR_BYTE_SCAN_LUT, byte_scan_lut)

@@ -81,7 +81,7 @@ static inline unsigned air_posit_inline_sel(AirPositInlineBuilder *b, unsigned c
                                     .a=cond, .b=yes, .c=no});
 }
 static inline unsigned air_posit_inline_bsr(AirPositInlineBuilder *b, unsigned x) {
-  return air_posit_inline_put(b, AIR_X64_BSR64, x, 0, 0, 0);
+  return air_posit_inline_put(b, AIR_WORD_BUILTIN, x, 0, air_word_builtin_mode(AIR_WORD_OP_BSR,8,0), 0);
 }
 
 /* Decode one nonzero-magnitude posit word into a normalized 64-bit

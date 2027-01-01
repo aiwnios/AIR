@@ -212,7 +212,7 @@ static inline int air_l4_norm_addr(const AirFunction *f, const AirBlock *bb,
   return 0;
 }
 
-/* Match (x << r) | (x >> (W - r)) or AIR_X64_ROR_IMM on a single lane. */
+/* Match (x << r) | (x >> (W - r)) or WORD_BUILTIN(ROR) on a single lane. */
 static inline int air_l4_match_rotl_one(const AirFunction *f, const AirBlock *bb,
                                         unsigned id, unsigned width,
                                         unsigned *inner_out, unsigned *rot_out) {
@@ -220,9 +220,9 @@ static inline int air_l4_match_rotl_one(const AirFunction *f, const AirBlock *bb
   if (id < bb->start || id >= bb->end) return 0;
   const AirValue *v = &f->v[id];
   unsigned W = width * 8u;
-  if (v->op == AIR_X64_ROR_IMM) {
-    unsigned rw = (unsigned)v->aux >> 8;
-    unsigned rc = (unsigned)v->aux & 0xffu;
+  if (air_word_builtin_is(v,AIR_WORD_OP_ROR)) {
+    unsigned rw = air_word_builtin_bytes(v->aux)*8u;
+    unsigned rc = air_word_builtin_count(v->aux);
     if (rw == W && rc >= 1u && rc < W) {
       *inner_out = v->a;
       *rot_out = W - rc;
@@ -386,7 +386,7 @@ static inline int air_l4_match_tree(const AirFunction *f, const AirFlow *g,
     return air_l4_emit_node(p, (AirL4Node){.kind = AIR_L4_LOAD, .a = li_idx}, node_out);
   }
 
-  /* 5. Rotate-left idiom: AIR_X64_ROR_IMM or (x << r) | (x >> (W - r)). */
+  /* 5. Rotate-left idiom: WORD_BUILTIN(ROR) or (x << r) | (x >> (W - r)). */
   unsigned rot_in[4], rot0 = 0;
   if (air_l4_match_rotl_one(f, bb, ids[0], p->width, &rot_in[0], &rot0)) {
     int all_rot = 1;
