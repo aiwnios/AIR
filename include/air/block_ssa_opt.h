@@ -1928,11 +1928,41 @@ typedef struct {
 } AirSsaFrameLoopCell;
 typedef struct { AirMemKey key; AirValueId id; uint8_t store; } AirSsaCellAccess;
 
+/* Use the common opcode-level read classification and precise existing
+ * wide-op footprint extraction. Only the two read-only forms whose raw
+ * footprint helper never indexes the original value table can use the
+ * current canonical operand IDs. All unknown/implicit readers veto delayed
+ * writeback (not ordinary forwarding), even for a nonescaping frame.
+ * Restrict precise read ranges to direct, full-width current frame addresses;
+ * a phi, truncated/derived pointer or stale orig_id is not a disjoint proof. */
+static inline int air_ssa_cell_observer_ranges(const AirSsa *ssa,const AirSsaVal *v,
+    AirFrameRange *reads,unsigned *nr,unsigned cap) {
+  if((v->op!=AIR_MEMCMP_SMALL && v->op!=AIR_V128_LOAD) ||
+     v->symbol_kind || (v->op==AIR_MEMCMP_SMALL && v->imm>UINT32_MAX))return 0;
+  AirValue raw={.op=v->op,.type=v->type,.a=v->a,.b=v->b,.c=v->c,.aux=v->aux,
+                .imm=v->imm,.vec_bytes=v->vec_bytes};
+  unsigned addr[3],width[3],n=0,wa=0,ww=0;int hw=0;
+  if(!air_aa_wide_op_raw(ssa->src,&raw,addr,width,&n,&wa,&ww,&hw) || hw ||
+     !n || *nr>cap || n>cap-*nr)return 0;
+  for(unsigned i=0;i<n;i++){
+    AirValueId id=air_ssa_root_const(ssa,addr[i]);
+    if(!id || id>ssa->nvals || !width[i])return 0;
+    const AirSsaVal *p=&ssa->vals[id];
+    int64_t off=(int64_t)p->imm;
+    if(p->dead || p->op!=AIR_FRAME_ADDR || p->symbol_kind || p->aux ||
+       air_int_width(p->type)!=64u || off<-(int64_t)ssa->src->frame_size ||
+       off>-(int64_t)width[i])return 0;
+    reads[(*nr)++]=(AirFrameRange){off,width[i],1};
+  }
+  return 1;
+}
+
 /* Forwarding a load only excludes intervening writers. Delaying a store
  * additionally excludes ALL overlapping readers, using the store's actual
  * AA origin. Whole-frame or verified per-object ownership is mandatory. */
 static inline int air_ssa_cell_can_writeback(const AirSsa *ssa,const AirAaFacts *fa,
-    const AirSsaFrameLoopCell *p,const AirSsaCellAccess *a,unsigned na) {
+    const AirSsaFrameLoopCell *p,const AirSsaCellAccess *a,unsigned na,
+    const AirFrameRange *reads,unsigned nr) {
   const AirSsaVal *sv=&ssa->vals[p->store];AirMemKey sk;
   AirFrameRange cell={p->key.offset,p->key.width,1};
   if(sv->debug_location || (!fa->frame_no_escape &&
@@ -1944,6 +1974,7 @@ static inline int air_ssa_cell_can_writeback(const AirSsa *ssa,const AirAaFacts 
       (int64_t)base->imm!=sk.offset)return 0;
   for(unsigned i=0;i<na;i++)if(a[i].id!=p->load && a[i].id!=p->store &&
       air_mem_may_alias(ssa,fa,&sk,sv->orig_id,&a[i].key,ssa->vals[a[i].id].orig_id))return 0;
+  for(unsigned i=0;i<nr;i++)if(air_aa_ranges_overlap(cell,reads[i]))return 0;
   return 1;
 }
 
@@ -2106,17 +2137,21 @@ static inline unsigned air_ssa_frame_loop_cells_mode(AirSsa *ssa,
         writeback=opt ? !strcmp(opt,"1") : default_wb;
       }
       int safe=writeback;
+      AirFrameRange reads[64];unsigned nr=0;
       for(AirValueId id=ssa->blocks[h].first_inst;safe && id;id=ssa->vals[id].next){
         const AirSsaVal *v=&ssa->vals[id];if(v->dead)continue;
         if(v->op==AIR_SDIV || v->op==AIR_UDIV || v->op==AIR_SMOD ||
-           v->op==AIR_UMOD || v->op==AIR_PREFETCH)safe=0;
+           v->op==AIR_UMOD || v->op==AIR_PREFETCH){safe=0;break;}
+        if(v->op==AIR_LOAD || v->op==AIR_STORE)continue; /* exact scalar census above */
+        if(air_op_may_read_memory(v->op) &&
+           !air_ssa_cell_observer_ranges(ssa,v,reads,&nr,64u))safe=0;
       }
       if(safe){
-        for(unsigned j=0;j<np;j++)if(air_ssa_cell_can_writeback(ssa,fa,&plan[j],a,na))wbmask|=1u<<j;
+        for(unsigned j=0;j<np;j++)if(air_ssa_cell_can_writeback(ssa,fa,&plan[j],a,na,reads,nr))wbmask|=1u<<j;
         /* Never displace an existing exact-typed cell. Only add an opposite-
          * signed complete word when its writeback is also independently safe. */
         if(np<4u && extra.load && ssa->budget>=3u*(np+1u)+2u &&
-           air_ssa_cell_can_writeback(ssa,fa,&extra,a,na)){
+           air_ssa_cell_can_writeback(ssa,fa,&extra,a,na,reads,nr)){
           wbmask|=1u<<np;plan[np++]=extra;ncast=1u;
         }
       }

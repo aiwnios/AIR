@@ -1330,6 +1330,95 @@ static void test_frame_loop_cells(void) {
 
 }
 
+/* A private frame can still be observed inside the loop. The old writeback
+ * gate only looked at scalar LOAD/STORE, losing a real MEMCMP read. Test
+ * overlap, disjoint ranges, a 16-byte spanning read, and unknown derived
+ * addresses; ordinary load forwarding remains independently legal. */
+static void test_frame_cell_implicit_observers(void) {
+  for(unsigned arm=0;arm<6;arm++){
+    AirValue v[96]={0};AirBlock b[5];AirVar vars[2]={{.type=AIR_U64},{.type=AIR_U64}};
+    uint8_t pf[]={0,0};unsigned n=0;
+    v[n++]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=0};
+    v[n++]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=1};
+    for(unsigned j=0;j<4;j++){
+      unsigned addr=n;v[n++]=(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)(-32+8*(int)j)};
+      v[n++]=(AirValue){.op=AIR_STORE,.type=AIR_U64,.a=addr,.b=1,.aux=8};
+    }
+    v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=0};
+    b[0]=(AirBlock){.start=0,.end=n,.exit=AIR_JNZ,.result=0,.target=1,.target_false=4,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    unsigned lo=n;v[n++]=(AirValue){.op=AIR_NOP,.type=AIR_U64};
+    b[1]=(AirBlock){.start=lo,.end=n,.exit=AIR_NEXT};lo=n;
+    unsigned addr[4];
+    for(unsigned j=0;j<4;j++){
+      addr[j]=n;v[n++]=(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)(-32+8*(int)j)};
+      if(j>=2)continue;
+      unsigned old=n;v[n++]=(AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=addr[j],.aux=8};
+      unsigned k=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=j+1};
+      unsigned next=n;v[n++]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=old,.b=k};
+      v[n++]=(AirValue){.op=AIR_STORE,.type=AIR_U64,.a=addr[j],.b=next,.aux=8};
+    }
+    unsigned count=n;v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=0};
+    unsigned obs;
+    if(arm==3||arm==4){
+      unsigned load=n;v[n++]=(AirValue){.op=AIR_V128_LOAD,.type=AIR_SVEC,.a=addr[arm==3?0:2],.vec_bytes=16};
+      obs=n;v[n++]=(AirValue){.op=AIR_SVEC_REDUCE,.type=AIR_U64,.a=load,.aux=AIR_LANE_ADD,.imm=AIR_U64};
+    }else{
+      unsigned a=addr[arm==1?2:0],rhs=addr[arm==1?3:2],width=arm==2?16u:8u;
+      if(arm==5){
+        unsigned mask=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=7};
+        unsigned off=n;v[n++]=(AirValue){.op=AIR_AND,.type=AIR_U64,.a=count,.b=mask};
+        a=n;v[n++]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=addr[0],.b=off};width=1;
+      }
+      obs=n;v[n++]=(AirValue){.op=AIR_MEMCMP_SMALL,.type=AIR_U64,.a=a,.b=rhs,.imm=width};
+    }
+    v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=obs,.imm=1};
+    unsigned one=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=1};
+    unsigned next=n;v[n++]=(AirValue){.op=AIR_SUB,.type=AIR_U64,.a=count,.b=one};
+    v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=next,.imm=0};
+    b[2]=(AirBlock){.start=lo,.end=n,.exit=AIR_JNZ,.result=next,.target=2,.target_false=3,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    lo=n;v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=1};
+    b[3]=(AirBlock){.start=lo,.end=n,.exit=AIR_RET,.result=lo};
+    lo=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64};
+    b[4]=(AirBlock){.start=lo,.end=n,.exit=AIR_RET,.result=lo};
+    AirFunction f={.v=v,.nv=n,.vcap=96,.block=b,.nb=5,.bcap=5,.vars=vars,.nvars=2,.varcap=2,
+      .argc=2,.param_f64=pf,.frame_size=32,.is_aot=1,.x64_opt_flags=AIR_X64_OPT_VECTOR_AA};
+    AirAaFacts fa={0};assert(air_valid(&f)&&air_aa_facts_build(&f,&fa));
+    if(arm!=5)assert(fa.frame_no_escape);
+    for(unsigned mode=0;mode<2;mode++){
+      AirSsa s;assert(air_ssa_build(&f,&s));
+      assert(air_ssa_frame_loop_cells_mode(&s,&fa,mode,0)==2u);
+      unsigned stores=0;
+      for(AirValueId id=s.blocks[3].first_inst;id;id=s.vals[id].next)
+        stores+=!s.vals[id].dead&&s.vals[id].op==AIR_STORE;
+      assert(stores==(mode?(arm==0?1u:(arm==1||arm==4?2u:0u)):0u));
+      assert(air_ssa_prune_dead(&s)&&air_ssa_verify(&s));
+      AirFunction out;assert(air_ssa_destroy(&s,&out));
+#if defined(__linux__) && defined(__x86_64__)
+      f.is_aot=out.is_aot=0;
+      const uint64_t seeds[]={0,UINT64_MAX,UINT64_C(0x8000000000000000),UINT64_C(0xfedcba9876543210)};
+      for(unsigned k=0;k<sizeof seeds/sizeof *seeds;k++)for(unsigned trips=0;trips<8;trips++){
+        uint64_t ref=jit_run2(&f,trips,seeds[k]);
+        if(arm==0&&k==0&&trips==1)assert(ref!=0);
+        if(arm==3&&trips)assert(ref==2*seeds[k]+3*trips);
+        if(arm==4&&trips)assert(ref==2*seeds[k]);
+        assert(jit_run2(&out,trips,seeds[k])==ref);
+      }
+      f.is_aot=1;
+#endif
+      air_ssa_destroy_free(&out);air_ssa_free(&s);
+    }
+    air_aa_facts_dispose(&fa);
+  }
+  /* These implicit read classes lack a usable bounded direct footprint in
+   * the common helper. Never infer disjointness merely from frame privacy. */
+  const AirOp unknown[]={AIR_SVEC_LOAD,AIR_STRLEN,AIR_MEMCHR,AIR_CUSE,AIR_BYTE_SCAN_LUT,AIR_X64_V256_MOVEMASK};
+  AirSsa s={0};AirFrameRange read[3];unsigned nr=0;
+  for(unsigned i=0;i<sizeof unknown/sizeof *unknown;i++){
+    AirSsaVal v={.op=unknown[i]};
+    assert(air_op_may_read_memory(v.op)&&!air_ssa_cell_observer_ranges(&s,&v,read,&nr,3u)&&!nr);
+  }
+}
+
 /* Only a full I64/U64 word can cross signedness without changing bits. An
  * intervening narrower initialization is not interchangeable, even if a
  * prior complete store exists. Both entry paths are exercised at high bits. */
@@ -2274,6 +2363,7 @@ int main(void) {
   test_spl_multiple_reads();
   test_strlen_overwrite();
   test_frame_loop_cells();
+  test_frame_cell_implicit_observers();
   test_frame_cell_full_word();
   test_memory_summary_store_bounds();
   test_sccp_result_fields();
