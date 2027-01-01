@@ -1188,7 +1188,9 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           if (i == zext32_at ||
             (v->aux == 4 && air_int_width(v->type) == 32) ||
             (v->aux == 4 && (combine_zext32 || f->v[v->a].op == AIR_MUL) &&
-             x64_alu_feeds_zext32(f, a, L, b, v->a, i)) ||
+             x64_alu_feeds_zext32(f, a, L, b, v->a, i) &&
+             /* A folded 64-bit rotate bypasses the dword ALU emission. */
+             !x64_try_fold_rotate(f, a, L, b, v->a, NULL, NULL, NULL, NULL, NULL)) ||
             x64_val_phys_zext(f, sc->var_zext, v->a, v->aux)) {
             if (retarget_vs == UINT32_MAX && !alu_redir && a->reg[i] < 0) {
               x64_store_result_gpr(s, a, L, i, src);

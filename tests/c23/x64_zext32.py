@@ -14,6 +14,10 @@ expressions = {
     "plus": "x+y", "minus": "x-y", "bit_and": "x&y", "bit_or": "x|y", "bit_xor": "x^y",
     "inc": "x+127", "dec": "x-129", "high": "x+0x80000000ULL",
     "shift": "x<<13", "last": "x<<31", "too_far": "x<<32", "right": "x>>13",
+    # The folded rotate still needs all 64 input bits. Its result must
+    # be truncated before the caller observes the upper half.
+    "rot_or": "(x<<40)|(x>>24)", "rot_xor": "(x<<40)^(x>>24)",
+    "rot_add": "(x<<40)+(x>>24)",
     "variable": "x<<(y&63)", "negative": "x-0x80000000ULL",
 }
 source = "typedef unsigned long long U;\n" + "".join(
