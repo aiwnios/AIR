@@ -190,7 +190,119 @@ static void check(int use_blob, int sched_mode, int deny_owner_publication) {
   air_tier1_body_dispose(&w.body);
 }
 
+/* Forward slot facts must agree at the first diamond. The second diamond
+ * computes another slot from the incoming constant; reverse slot numbering
+ * prevents the legacy per-slot SSA walk from seeing the complete chain in
+ * one pass. Volatile stores keep both actual branch paths observable. */
+static void check_forward_slots(int mode_case) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=1},
+    {.op=AIR_AND,.type=AIR_U64,.a=0,.b=1},
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=13},
+    {.op=AIR_VSET,.type=AIR_U64,.a=5,.imm=2},
+    {.op=AIR_STORE,.type=AIR_U64,.a=4,.b=3,.aux=8|AIR_MEM_VOLATILE},
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=13},
+    {.op=AIR_VSET,.type=AIR_U64,.a=10,.imm=2},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=2},
+    {.op=AIR_XOR,.type=AIR_U64,.a=8,.b=12},
+    {.op=AIR_STORE,.type=AIR_U64,.a=9,.b=13,.aux=8|AIR_MEM_VOLATILE},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=2},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=3},
+    {.op=AIR_MUL,.type=AIR_U64,.a=15,.b=16},
+    {.op=AIR_VSET,.type=AIR_U64,.a=17,.imm=1},
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=2},
+    {.op=AIR_AND,.type=AIR_U64,.a=19,.b=20},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=9},
+    {.op=AIR_ADD,.type=AIR_U64,.a=23,.b=24},
+    {.op=AIR_VSET,.type=AIR_U64,.a=25},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=22,.aux=8|AIR_MEM_VOLATILE},
+    {.op=AIR_XOR,.type=AIR_U64,.a=27,.b=24},
+    {.op=AIR_STORE,.type=AIR_U64,.a=22,.b=28,.aux=8|AIR_MEM_VOLATILE},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=9},
+    {.op=AIR_ADD,.type=AIR_U64,.a=31,.b=32},
+    {.op=AIR_VSET,.type=AIR_U64,.a=33},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=30,.aux=8|AIR_MEM_VOLATILE},
+    {.op=AIR_ADD,.type=AIR_U64,.a=35,.b=32},
+    {.op=AIR_STORE,.type=AIR_U64,.a=30,.b=36,.aux=8|AIR_MEM_VOLATILE},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_VGET,.type=AIR_U64},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=38,.aux=8|AIR_MEM_VOLATILE},
+    {.op=AIR_ADD,.type=AIR_U64,.a=39,.b=40}
+  };
+  if(mode_case==1)v[10].imm=24;
+  if(mode_case==2){
+    /* The inherited constant makes the second branch always true.
+       Its dead arm must not keep an otherwise unread slot home. */
+    v[19]=(AirValue){.op=AIR_IMM,.type=AIR_U64};
+    v[20].imm=39;
+    v[21]=(AirValue){.op=AIR_ICMP,.type=AIR_U64,.a=17,.b=20,.aux=AIR_CC_EQ};
+  }
+  AirBlock b[]={
+    {.start=0,.end=3,.exit=AIR_JNZ,.result=2,.target=2},
+    {.start=3,.end=8,.exit=AIR_JMP,.target=3},
+    {.start=8,.end=15,.exit=AIR_JMP,.target=3},
+    {.start=15,.end=22,.exit=AIR_JNZ,.result=21,.target=5},
+    {.start=22,.end=30,.exit=AIR_JMP,.target=6},
+    {.start=30,.end=38,.exit=AIR_JMP,.target=6},
+    {.start=38,.end=42,.exit=AIR_RET,.result=41}
+  };
+  AirVar vars[]={{.type=AIR_U64,.uses=16},{.type=AIR_U64,.uses=16},
+                 {.type=AIR_U64,.uses=16}};
+  uint8_t pf[2]={0};
+  AirFunction f={AIR_LITERAL(v,b),.vars=vars,.nvars=3,.varcap=3,
+                 .param_f64=pf,.param_cap=2,.argc=2};
+  AirTier1Body body[2]={{0}};
+  const char *old=getenv("AIR_T1_ACYCLIC_CONST_TRIAL");
+  char *saved=old?strdup(old):NULL;
+  for(unsigned mode=0;mode<2;++mode){
+    assert(!setenv("AIR_T1_ACYCLIC_CONST_TRIAL",mode?"1":"0",1));
+    AirFunction copy={0};
+    assert(air_function_clone(&f,&copy));
+    assert(air_tier1_prepare_body(AIR_TARGET_X64_SYSV,0,&copy,&body[mode]));
+    assert(!body[mode].relocs.count);
+    if(mode_case==2&&mode)assert(copy.nvars==0);
+    void *p=mmap(NULL,body[mode].code.size,PROT_READ|PROT_WRITE,
+                 MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(p!=MAP_FAILED);
+    memcpy(p,body[mode].code.bytes,body[mode].code.size);
+    assert(!mprotect(p,body[mode].code.size,PROT_READ|PROT_EXEC));
+    uint64_t (*fn)(uint64_t,uint64_t*);
+    memcpy(&fn,&p,sizeof fn);
+    for(uint64_t j=0;j<256;++j){
+      uint64_t x=j*UINT64_C(0x9e3779b97f4a7c15),mem=0;
+      uint64_t want=(x&1)?x^2:x;
+      want=(mode_case==2||(x&2))?want+9:want^9;
+      assert(fn(x,&mem)==(13+(mode_case==1&&(x&1)?11:0))*3+9+want);
+      assert(mem==want);
+    }
+    assert(!munmap(p,body[mode].code.size));
+    air_function_free(&copy);
+  }
+  if(mode_case==1){
+    assert(body[0].code.size==body[1].code.size);
+    assert(!memcmp(body[0].code.bytes,body[1].code.bytes,body[0].code.size));
+  }else{
+    assert(body[1].code.size<=body[0].code.size);
+  }
+  for(unsigned i=0;i<2;++i)air_tier1_body_dispose(&body[i]);
+  if(saved){assert(!setenv("AIR_T1_ACYCLIC_CONST_TRIAL",saved,1));free(saved);}
+  else assert(!unsetenv("AIR_T1_ACYCLIC_CONST_TRIAL"));
+}
+
 int main(void) {
+  check_forward_slots(0);
+  check_forward_slots(1);
+  check_forward_slots(2);
   for (int use_blob = 0; use_blob <= 1; ++use_blob) {
     check(use_blob, -1, 0);
     check(use_blob, 0, 0);

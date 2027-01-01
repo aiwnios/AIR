@@ -1668,15 +1668,144 @@ void air_tier1_body_dispose(AirTier1Body *body) {
   *body = (AirTier1Body){0};
 }
 
+/* Warm-tier constant handoff on a tiny forward-only graph. Do not solve a
+ * second general SSA problem: the existing SCCP lattice supplies exact
+ * integer facts, and the normal local optimizer folds users/liveness/edges.
+ * Only reads of incoming compiler slots (before a local write) are edited. */
+enum { AIR_T1_CONST_BLOCKS=16, AIR_T1_CONST_VALUES=256, AIR_T1_CONST_SLOTS=8 };
+
+static inline AirSccpLat tier_const_eval(const AirFunction *f,const AirValue *v,
+                                         const AirSccpLat *vl,
+                                         const AirSccpLat *state) {
+  if(v->symbol_kind||air_int_width(v->type)!=64)return air_sccp_over();
+  switch(v->op) {
+  case AIR_IMM:
+    return v->aux?air_sccp_over():air_sccp_const(v->type,v->imm);
+  case AIR_VGET:{
+    if(v->aux)return air_sccp_over();
+    AirSccpLat r=v->imm<f->nvars?state[v->imm]:air_sccp_over();
+    return r.kind==AIR_SCCP_CONST&&r.type==v->type?r:air_sccp_over();
+  }
+  case AIR_COPY: case AIR_NEG: case AIR_BNOT: case AIR_ZERO:
+  case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_AND: case AIR_OR:
+  case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
+    if(v->aux)return air_sccp_over();
+    break;
+  case AIR_ICMP: case AIR_SEXT: case AIR_ZEXT:
+    break;
+  case AIR_SELECT:
+    if(v->aux||air_int_width(f->v[v->a].type)!=64||
+       f->v[v->b].type!=v->type||f->v[v->c].type!=v->type)
+      return air_sccp_over();
+    break;
+  default:return air_sccp_over();
+  }
+  return air_sccp_eval(f,v,vl,state);
+}
+
+static __attribute__((noinline)) unsigned tier_forward_constants(AirFunction *f,
+                                                                 int trace){
+  if(f->nb<5||f->nb>AIR_T1_CONST_BLOCKS||f->nv>AIR_T1_CONST_VALUES||
+     f->nvars<2||f->nvars>AIR_T1_CONST_SLOTS||f->is_aot||f->ncalls||
+     f->nasms||f->npins||f->has_setjmp||f->x64_gnu_setjmp||
+     f->bc_fail_fn||f->is_vararg||f->x64_debug||f->x64_cfi||f->ncir_hazard_certs)
+    return 0;
+  /* A single layout-order walk is valid only if every possible edge is
+     strictly forward. No dominance graph, worklist, or heap allocation. */
+  for(unsigned k=0;k<f->nb;++k){
+    const AirBlock *b=&f->block[k];
+    switch(b->exit){
+      case AIR_RET:case AIR_TRAP:break;
+      case AIR_NEXT:if(k+1>=f->nb)return 0;break;
+      case AIR_JNZ:{
+        unsigned ft=air_jnz_false(b,k);
+        if(ft<=k||ft>=f->nb)return 0;
+        /* fall through to check the true edge */
+      }
+      /* fallthrough */
+      case AIR_JMP:if(b->target<=k||b->target>=f->nb)return 0;break;
+      default:return 0;
+    }
+  }
+  /* Opaque labels and nonlocal continuations invalidate layout-order facts
+     even if the visible terminators look purely forward. */
+  for(unsigned i=0;i<f->nv;++i){
+    AirOp op=f->v[i].op;
+    if(op==AIR_LADDR||op==AIR_RAW_ASM||op==AIR_WASM_TRY||
+       op==AIR_WASM_LONGJMP||op==AIR_WASM_AOT_YIELD)return 0;
+  }
+  AirSccpLat vl[AIR_T1_CONST_VALUES];
+  AirSccpLat in[AIR_T1_CONST_BLOCKS][AIR_T1_CONST_SLOTS]={0};
+  uint64_t active=1;
+  for(unsigned j=0;j<f->nvars;++j)in[0][j]=air_sccp_over();
+  unsigned folds=0;
+  for(unsigned k=0;k<f->nb;++k){
+    if(!(active&air_cfg_bit(k)))continue;
+    AirBlock *b=&f->block[k];
+    AirSccpLat state[AIR_T1_CONST_SLOTS];
+    memcpy(state,in[k],f->nvars*sizeof *state);
+    unsigned written=0;
+    for(unsigned i=b->start;i<b->end;++i){
+      AirValue *v=&f->v[i];
+      vl[i]=tier_const_eval(f,v,vl,state);
+      if(v->op==AIR_VSET&&v->imm<f->nvars){
+        unsigned slot=(unsigned)v->imm;
+        AirSccpLat rhs=vl[v->a];
+        state[slot]=rhs.kind==AIR_SCCP_CONST&&rhs.type==f->vars[slot].type
+                     ?rhs:air_sccp_over();
+        written|=1u<<slot;
+      }else if(v->op==AIR_VGET&&v->imm<f->nvars&&
+               !(written&(1u<<(unsigned)v->imm))&&
+               vl[i].kind==AIR_SCCP_CONST){
+        /* Exact slot type and value are already proved; leave other ops
+           untouched for the shared local optimizer. */
+        v->op=AIR_IMM;v->imm=vl[i].imm;v->a=v->b=v->c=0;
+        v->aux=0;v->flags=0;
+        ++folds;
+      }
+    }
+    uint64_t to=0;
+    if(!air_sccp_edge(f,b,k,vl,&to))return folds;
+    while(to){
+      unsigned q=air_cfg_take(&to);
+      active|=air_cfg_bit(q);
+      for(unsigned j=0;j<f->nvars;++j)
+        (void)air_sccp_join(&in[q][j],state[j]);
+    }
+  }
+  if(trace)fprintf(stderr,"AIR_T1_CONST blocks=%u values=%u slots=%u folds=%u\n",
+                   f->nb,f->nv,f->nvars,folds);
+  return folds;
+}
+
 static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int sched_mode,
-                           int cross_ssa, AirFunction *snapshot, AirTier1Body *out) {
+                           int cross_ssa, int known_loop, AirFunction *snapshot, AirTier1Body *out) {
   AirFunction legalized = {0};
   int used_legalized = 0;
   AirAllocation alloc = {0};
   AirTier1Body body = {0};
+  /* This recipe targets multi-slot transfer chains through multiple joins.
+     Shallow one-merge functions already fold through local/slot SSA; don't
+     pay again or retain dead homes. Public promotion owns loop classification. */
+  const char *ct=snapshot->nb>=5&&snapshot->nb<=AIR_T1_CONST_BLOCKS&&
+      snapshot->nv<=AIR_T1_CONST_VALUES&&snapshot->nvars>=2&&
+      snapshot->nvars<=AIR_T1_CONST_SLOTS&&known_loop!=1
+      ?getenv("AIR_T1_ACYCLIC_CONST_TRIAL"):NULL;
+  int want_const=ct&&ct[0]=='1'&&!ct[1];
   int ok = tier_legalize_if_needed(target, snapshot, &legalized, &used_legalized);
   AirFunction *opt_f = used_legalized ? &legalized : snapshot;
+  unsigned forward_folds=0, forward_nb=opt_f->nb;
+  if(ok&&want_const&&(known_loop>=0||!tier_has_backedge(opt_f))) {
+    int trace=getenv("AIR_T1_ACYCLIC_CONST_TRACE")!=NULL;
+    forward_folds=tier_forward_constants(opt_f,trace);
+  }
   if (ok) ok = air_optimize_target(opt_f, &alloc, 1);
+  if(ok&&forward_folds&&opt_f->nb<forward_nb&&opt_f->nvars){
+    /* Local unread-slot pruning preceded block compaction. When inherited
+       constants removed an edge, an unread slot can only now be exposed.
+       Reuse the existing sweep/liveness, not another whole optimizer run. */
+    air_prune_unread_slot_writes(opt_f,&alloc);
+  }
   if (ok) {
     /* Tier 1 (warm JIT): stay strictly on the zero-alloc stack-bitset SSA path
      * (nb <= 64, nv <= 512, max 32 slots); defer heap wide-SSA to Tier 2/3. */
@@ -1685,6 +1814,13 @@ static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int s
     body.stats.ssa = air_global_ssa_caps(opt_f, &alloc, &ssa_caps);
     if (body.stats.ssa.folds || body.stats.ssa.dead)
       ok = air_optimize_target(opt_f, &alloc, 1);
+    else if(forward_folds) {
+      /* The local pass pruned writes to slots whose incoming reads became
+         constants. Legacy SSA compacts only on its own folds/dead writes,
+         so invoke its existing remapper here if it did not run. */
+      air_ssa_compact_vars(opt_f);
+    }
+    body.stats.ssa.folds+=forward_folds;
   }
   /* Opt-in SCCP after SSA construction; AIWN_SCCP unset keeps this path
    * byte-identical. */
@@ -1717,7 +1853,7 @@ static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int s
 
 int air_tier1_prepare_body(AirTarget target, int sched_mode,
                            AirFunction *snapshot, AirTier1Body *out) {
-  return tier_prepare_body(NULL,target,sched_mode,0,snapshot,out);
+  return tier_prepare_body(NULL,target,sched_mode,0,-1,snapshot,out);
 }
 
 /* Keep host-owned code publication, telemetry and failure recovery here.
@@ -1939,7 +2075,7 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
     inlined_calls = te->host.inline_fn(te->host.ctx, &f);
 
   if (ok) tier_slp_function(te, &f, &pre_stats, NULL, NULL);
-  if (ok) (void)tier_prepare_body(&te->observer, te->target_arch, te->t1_sched_mode, te->cross_ssa, &f, &body);
+  if (ok) (void)tier_prepare_body(&te->observer, te->target_arch, te->t1_sched_mode, te->cross_ssa, te->has_loop, &f, &body);
   body.stats.inlined_calls = inlined_calls;
   body.stats.slp_widenings += pre_stats.slp_widenings;
   body.stats.unrolled_loops += pre_stats.unrolled_loops;
