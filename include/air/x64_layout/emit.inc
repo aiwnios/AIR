@@ -432,6 +432,12 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
     X64MemRmw active_rmw = {0};
     int active_rmw_valid = 0;
     X64MemOpnd scalar_mem = {0};
+    /* Selected at LOAD suppression in this immutable block/layout epoch.
+     * If another successful fold overwrites the pending row, the old
+     * consumer recomputes the original proof. No negative-result cache. */
+    unsigned int_mem_at = UINT32_MAX;
+    X64MemOpnd int_mem;
+
     uint64_t base_literal = 0;
     X64StoreLiteral store_literal = {.end = UINT_MAX};
     sc->rbp_cache.end = UINT_MAX;
@@ -541,6 +547,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                                              sc->var_zext, sc->var_sext, &fold_chk) &&
                      fold_chk.load_id == i) {
             folded = 1;
+            int_mem_at = (unsigned)fused_cmp; int_mem = fold_chk;
           } else if (b->exit == AIR_JNZ && fused_cmp < 0 && flags_copy < 0 && !fp_branch_cc &&
                      a->spill[b->result] != AIR_MASKED_BRANCH_FUSED &&
                      x64_try_fold_mem_zero(f, a, L, b, k, b->result, b->end, &fold_chk) &&
@@ -553,6 +560,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                                       sc->var_zext, sc->var_sext, &fold_chk) &&
               fold_chk.load_id == i) {
             folded = 1;
+            int_mem_at = c; int_mem = fold_chk;
           } else if ((int)c == fused_cmp && f->v[c].op == AIR_ZERO &&
                      x64_try_fold_mem_zero(f, a, L, b, k, f->v[c].a, c, &fold_chk) &&
                      fold_chk.load_id == i) {
@@ -573,6 +581,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                                                  sc->var_zext, sc->var_sext, &fold_chk) &&
                          fold_chk.load_id == i && fold_chk.ext_id == c) {
                 folded = 1;
+                int_mem_at = (unsigned)fused_cmp; int_mem = fold_chk;
               } else if (b->exit == AIR_JNZ && fused_cmp < 0 && flags_copy < 0 && !fp_branch_cc &&
                          a->spill[b->result] != AIR_MASKED_BRANCH_FUSED &&
                          x64_try_fold_mem_zero(f, a, L, b, k, b->result, b->end, &fold_chk) &&
@@ -585,6 +594,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                                           sc->var_zext, sc->var_sext, &fold_chk) &&
                   fold_chk.load_id == i && fold_chk.ext_id == c) {
                 folded = 1;
+                int_mem_at = c2; int_mem = fold_chk;
               } else if ((int)c2 == fused_cmp && f->v[c2].op == AIR_ZERO &&
                          x64_try_fold_mem_zero(f, a, L, b, k, f->v[c2].a, c2, &fold_chk) &&
                          fold_chk.load_id == i && fold_chk.ext_id == c) {
@@ -1275,8 +1285,9 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           {
             X64MemOpnd mo;
             if (v->op != AIR_MUL &&
-              x64_try_fold_mem_alu_ex(f, a, L, b, k, i, fused_cmp,
-                                      sc->var_zext, sc->var_sext, &mo)) {
+              (int_mem_at == i ? (mo = int_mem, 1) :
+                  x64_try_fold_mem_alu_ex(f, a, L, b, k, i, fused_cmp,
+                                      sc->var_zext, sc->var_sext, &mo))) {
               if (!mo.is_rip && x64_reg_at(a, mo.other_id, s->value_pos) != (int)dst) {
                 if (mo.base_reg == dst) {
                   x64_mov(s, L->tmp1, mo.base_reg);
@@ -1561,8 +1572,9 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           AirCc eff_cc = (AirCc)v->aux;
           unsigned x86_cc = 0;
           int has_x86_cc = 0;
-          if (x64_try_fold_mem_alu_ex(f, a, L, b, k, i, fused_cmp,
-                                    sc->var_zext, sc->var_sext, &mo)) {
+          if ((int_mem_at == i ? (mo = int_mem, 1) :
+                  x64_try_fold_mem_alu_ex(f, a, L, b, k, i, fused_cmp,
+                                    sc->var_zext, sc->var_sext, &mo))) {
             if (mo.is_imm) {
               x64_cmp_mem_imm(s, mo.base_reg, mo.index_reg, mo.scale, mo.disp,
                             mo.width, mo.imm);
@@ -5548,8 +5560,9 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         if (flags_copy < 0 && !(a->spill[b->result] == AIR_CMP_SELECT_FUSED && cmp_val == (int)b->result)) {
           X64MemOpnd mo;
           if (fused_cmp >= 0 && a->spill[b->result]!=AIR_CMP_SELECT_FUSED &&
-              x64_try_fold_mem_alu_ex(f, a, L, b, k, (unsigned)fused_cmp, fused_cmp,
-                                      sc->var_zext, sc->var_sext, &mo)) {
+              (int_mem_at == (unsigned)fused_cmp ? (mo = int_mem, 1) :
+                  x64_try_fold_mem_alu_ex(f, a, L, b, k, (unsigned)fused_cmp, fused_cmp,
+                                      sc->var_zext, sc->var_sext, &mo))) {
             if (mo.is_imm) {
               x64_cmp_mem_imm(s, mo.base_reg, mo.index_reg, mo.scale, mo.disp,
                               mo.width, mo.imm);

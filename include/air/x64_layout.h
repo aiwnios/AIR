@@ -514,6 +514,9 @@ struct X64Layout {
   uint16_t pinned_mask;
   uint16_t temp_saved_mask; /* fallback temps in the callee-saved set */
   int opaque_asm; /* non-label raw assembly still vetoes parallel call setup */
+  /* Exact per-call-record mover eligibility for this immutable selected layout.
+   * 0 unknown, 1 ineligible, 2 eligible. Small functions need no allocation. */
+  uint8_t call_mover_inline[32], *call_mover;
   unsigned tmp0, tmp1, tmp2; /* 3 non-pinned scratch GPRs */
   int saved_gpr_list[AIR_X64_MAX_SAVED_GPRS+4]; /* classic saves four more than native SysV */
   uint16_t classic_pop;
@@ -563,6 +566,8 @@ struct X64Layout {
 
 static inline void x64_layout_free_plans(X64Layout *L) {
   if (!L) return;
+  if (L->call_mover && L->call_mover != L->call_mover_inline) free(L->call_mover);
+  L->call_mover = NULL;
   free(L->reload_from);
   L->reload_from = NULL;
   if (L->addr_plans_heap) {

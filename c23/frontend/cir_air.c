@@ -38,6 +38,7 @@ typedef struct {
   uint8_t vplan_early_trace, tbaa_trace, loop_fwd_trace, cross_ssa_trace;
   uint8_t ipra_trace, sroa_trace, scrub_mode /* 0=unset, 1=off, 2=on */, post_cleanup_trace;
   uint8_t direct_obj_off, direct_obj_trace;
+  uint8_t cross_source_handoff, cross_source_verify, cross_source_fail;
   const char *opt_report_path;
 } CirAirEnv;
 
@@ -64,6 +65,12 @@ static inline const CirAirEnv *cir_air_env(void) {
   t.tbaa_trace = getenv("AIR_TBAA_TRACE") != NULL;
   t.loop_fwd_trace = getenv("AIR_LOOP_FORWARD_TRACE") != NULL;
   t.cross_ssa_trace = getenv("AIR_CROSS_SSA_TRACE") != NULL;
+  const char *handoff = getenv("AIR_C23_CROSS_SOURCE_HANDOFF_TRIAL");
+  t.cross_source_handoff = handoff && !strcmp(handoff, "1");
+  t.cross_source_verify = getenv("AIR_C23_CROSS_SOURCE_HANDOFF_VERIFY") != NULL;
+  const char *fault = getenv("AIR_C23_CROSS_SOURCE_HANDOFF_FAIL");
+  t.cross_source_fail = fault && !strcmp(fault,"alloc") ? 1 :
+                        fault && !strcmp(fault,"grow") ? 2 : 0;
   t.ipra_trace = getenv("AIR_IPRA_TRACE") != NULL;
   t.sroa_trace = getenv("AIR_SROA_TRACE") != NULL;
   const char *sc = getenv("AIR_C23_EXPERIMENT_SCRUB_UNREACHABLE");
@@ -208,6 +215,7 @@ typedef struct {unsigned value;CirId root,slot,stamp;uint8_t width,byte_off,init
 typedef struct FrameAsmRef {struct FrameAsmRef *next;unsigned raw_index;const char *symbol;int64_t offset;} FrameAsmRef;
 typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
+  AirCrossSource *cross_sources; unsigned cross_source_count;
   unsigned fresh_abi_home,fresh_abi_call_plus1,nabi_homes;
   struct {unsigned raw,root;int limit;} abi_homes[16];
   const char *wide_div_helper; /* TU-local scalar helper, native SysV only. */
@@ -2485,11 +2493,23 @@ static void prepare(Fn *s) {
   if(s->pair){s->pair->first_var=f->nvars;f->nvars+=2*c->nparams;}
   f->vars=calloc(f->nvars?f->nvars:1,sizeof *f->vars); f->varcap=f->nvars;
   if(!f->vars||!f->block)fe_error(s->at,"out of memory");
+  /* Record the producer identity in the same visit that assigns the final
+     source slot type. Synthetic slots added by translation have no source. */
+  if(s->cross&&cir_air_env()->cross_source_handoff&&cir_air_env()->cross_source_fail!=1){
+    s->cross_sources=calloc(f->nvars?f->nvars:1,sizeof *s->cross_sources);
+    if(s->cross_sources)s->cross_source_count=f->nvars;
+  }
   for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local){
     if(s->values[n].vec_local||s->values[n].is_vec_val){
       f->vars[s->values[n].var].type=AIR_SVEC;
       f->vars[s->values[n].var].vec_bytes=s->values[n].vec_bytes;
     }else f->vars[s->values[n].var].type=word(s,s->values[n].type);
+    if(s->cross_sources){
+      Value *v=&s->values[n];
+      s->cross_sources[v->var]=(AirCrossSource){n,0,
+        (v->vec_local||v->is_vec_val)?word(s,v->type):f->vars[v->var].type,v->virtual_local,
+                                                v->type.bits,!!(v->type.flags&CIR_UNSIGNED)};
+    }
   }
   if(c->nparams>UINT_MAX/2-1)fe_error(s->at,"too many parameters");
   s->memret=bymemory(c->result)&&!air_x87_result_slots(c->result.abi);f->sysv_ret_abi=s->scalar_record_result?0:(uint8_t)reg_abi(c->result);
@@ -5369,15 +5389,54 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     AirCrossRequest request={0};
     AirCrossSource *sources=NULL;
     if(s.cross){
-      sources=calloc(s.f.nvars?s.f.nvars:1,sizeof *sources);
-      if(sources){
-        for(unsigned id=1;id<s.src->next_id;id++){
-          Value *v=&s.values[id];
-          if((v->virtual_local||v->exported)&&v->var<s.f.nvars)
-            sources[v->var]=(AirCrossSource){id,(uint32_t)v->shared_node,
-                                              word(&s,v->type),v->virtual_local,
-                                              v->type.bits,!!(v->type.flags&CIR_UNSIGNED)};
+      /* Original source slots were fixed by prepare(). The shared Apter
+         node is assigned during translation, so finalize only mapped slots.
+         A late admission or storage failure uses the original walk. */
+      unsigned entered=0;
+      if(s.cross_sources&&s.cross_source_count<=s.f.nvars){
+        unsigned old=s.cross_source_count;
+        sources=s.cross_sources;
+        s.cross_sources=NULL;
+        if(old<s.f.nvars){
+          AirCrossSource *p=cenv->cross_source_fail==2?NULL:
+            realloc(sources,(size_t)s.f.nvars*sizeof *sources);
+          if(p){
+            sources=p;
+            memset(sources+old,0,(s.f.nvars-old)*sizeof *sources);
+          }else{free(sources);sources=NULL;}
         }
+        if(sources){
+          entered=1;
+          for(unsigned slot=0;slot<old;slot++)if(sources[slot].cir)
+            sources[slot].apter=(uint32_t)s.values[sources[slot].cir].shared_node;
+        }
+      }
+      if(!sources||cenv->cross_source_verify){
+        AirCrossSource *ref=calloc(s.f.nvars?s.f.nvars:1,sizeof *ref);
+        if(ref){
+          for(unsigned id=1;id<s.src->next_id;id++){
+            Value *v=&s.values[id];
+            if((v->virtual_local||v->exported)&&v->var<s.f.nvars)
+              ref[v->var]=(AirCrossSource){id,(uint32_t)v->shared_node,
+                                            word(&s,v->type),v->virtual_local,
+                                            v->type.bits,!!(v->type.flags&CIR_UNSIGNED)};
+          }
+          if(sources){
+            for(unsigned slot=0;slot<s.f.nvars;slot++){
+              const AirCrossSource *a=&sources[slot],*b=&ref[slot];
+              if(a->cir!=b->cir||a->apter!=b->apter||a->type!=b->type||
+                 a->local!=b->local||a->bits!=b->bits||a->is_unsigned!=b->is_unsigned)
+                fe_error(s.at,"cross source descriptor differs from final source walk");
+            }
+            free(ref);
+          }else sources=ref;
+        }else if(cenv->cross_source_verify&&sources)
+          fe_error(s.at,"out of memory verifying cross source handoff");
+      }
+      if(cenv->cross_source_verify)
+        fprintf(stderr,"cross-source-handoff %s entered=%u values=%u slots=%u original=%u\n",
+                s.src->name,entered,s.src->next_id,s.f.nvars,s.cross_source_count);
+      if(sources){
 
         int allocate=air_native_cross_enabled(&s.f,AIR_OPT_FEATURE_CROSS_ALLOC,"AIR_CROSS_SSA_ALLOC");
         /* O3 augments the existing certified scalar path. Retain the old
@@ -5481,7 +5540,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
               s.src->name,request.allocated,request.trivial,request.ranges,request.residents,
               request.merged,request.stack,request.copies,request.hole_local,
               request.hole_segments,request.hole_frames,request.hole_vars);
-    free(sources);
+    if(cenv->cross_source_verify&&s.cross_sources)
+      fprintf(stderr,"cross-source-discard %s slots=%u cross=%u\n",
+              s.src->name,s.cross_source_count,(unsigned)s.cross);
+    free(sources);free(s.cross_sources);
     if(!compiled){
       air_pgo_hints_free(&pgo_hints);
       SrcLoc l=s.at;if(err.line)l.line=err.line;
@@ -6086,7 +6148,7 @@ static AirFunction lower_airbc_function(const CirModule *m,const CirFn *f,Names 
     if(s.f.vars[i].type==AIR_I64)s.f.vars[i].type=AIR_U64;
   for(unsigned i=0;i<s.f.nv;i++)
     if(s.f.v[i].type==AIR_I64)s.f.v[i].type=AIR_U64;
-  free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.regword_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);
+  free(s.cross_sources);free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.regword_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);
   return s.f;
 }
 static void free_airbc_function(AirFunction *f){

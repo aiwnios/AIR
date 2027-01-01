@@ -88,7 +88,7 @@ static void x64_plan_masked_branches(const AirFunction *f, AirAllocation *a,
 /* The safe parallel move path uses dedicated scratch registers. Only
  * register-only integer calls qualify; Win64 variadics stay on their
  * existing path, and SysV variadics keep their register count protocol. */
-static inline int x64_parallel_call_ok(const AirFunction *f, const X64Layout *L,
+static inline int x64_parallel_call_prove(const AirFunction *f, const X64Layout *L,
                                        const AirCall *c) {
   if (f->npins || L->opaque_asm || (c->is_vararg && (AIR_X64_WIN64 || c->x64_ms_abi || c->x64_tls_gd)) ||
       c->nargs > x64_abi.n_arg_gprs)
@@ -104,6 +104,21 @@ static inline int x64_parallel_call_ok(const AirFunction *f, const X64Layout *L,
   for (unsigned j = 0; j < c->nargs; j++)
   if (f->call_args[c->arg_start + j].is_f64 || f->call_args[c->arg_start+j].on_stack.size) return 0;
   return 1;
+}
+
+/* All call sites pass a record from f->calls. The selected function and ABI
+ * remain immutable from allocation admission through emission. A missing
+ * optional plan (including allocation failure) uses the identical proof. */
+static inline int x64_parallel_call_ok(const AirFunction *f, const X64Layout *L,
+                                       const AirCall *c) {
+  if (!L->call_mover) return x64_parallel_call_prove(f, L, c);
+  unsigned id = (unsigned)(c - f->calls);
+  uint8_t state = L->call_mover[id];
+  if (!state) {
+    state = (uint8_t)(1 + !!x64_parallel_call_prove(f, L, c));
+    L->call_mover[id] = state;
+  }
+  return state == 2;
 }
 
 /* This is the ordinary call mover, after special ABI/TLS dispatch. A

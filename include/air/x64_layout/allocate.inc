@@ -49,6 +49,15 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     break;
   }
 
+  /* Only the selected native residency trial requests this experimental
+   * shared descriptor. ABI and opaque assembly classification are now final;
+   * neither call records nor their argument rows change in this layout. */
+  const char *call_mover = res && f->ncalls ? getenv("AIR_X64_CALL_MOVER_PLAN") : NULL;
+  if (call_mover && call_mover[0] == '1') {
+    if (f->ncalls <= sizeof L->call_mover_inline) L->call_mover = L->call_mover_inline;
+    else L->call_mover = calloc(f->ncalls, sizeof *L->call_mover);
+  }
+
   if (f->nvars > a->var_cap) {
     unsigned nc = f->nvars < 64 ? 64 : f->nvars * 2;
     free(a->var_reg);

@@ -28,7 +28,7 @@ typedef struct {
   X64RaEdge *edge;unsigned ne,ecap;
   unsigned *original_edge,*ordinal;X64RaSite *site;X64RaCut *cut,*proof;unsigned ncut,ccut,nproof,cproof;
   uint8_t *loop_required;unsigned loop_pieces,loop_reads,loop_entries;
-  uint8_t *selected_demand,*parallel_call;
+  uint8_t *selected_demand;
   unsigned *bar_pos,*bar_g,*bar_x,*bar_id,nbars,lastarg[2][16];
   uint64_t frame_bits; unsigned frame_weight[X64_FRAME_WORDS],nf;
   int32_t frame_off[X64_FRAME_WORDS];
@@ -46,7 +46,7 @@ static inline void x64ra_free(X64Ra *p) {
   free(p->roff);free(p->from);free(p->freq_at);free(p->scaled_freq);free(p->first);free(p->count);free(p->use);
   free(p->phi_region);free(p->only_region);free(p->entry_head);free(p->entry_next);free(p->entry_mark);
   free(p->original_edge);free(p->ordinal);free(p->site);free(p->cut);free(p->proof);free(p->loop_required);
-  free(p->selected_demand);free(p->parallel_call);free(p->edge);free(p->bar_pos);free(p->bar_g);free(p->bar_x);free(p->bar_id);
+  free(p->selected_demand);free(p->edge);free(p->bar_pos);free(p->bar_g);free(p->bar_x);free(p->bar_id);
   free(p->bind.bridge_head);free(p->bind.bridge);free(p->bank.prices);free(p->bind.skip);free(p->bind.index);free(p->bind.length);free(p->bind.in_index);free(p->bind.in_length);free(p->bind.steps);
   free(p->bank.obj);free(p->bank.seg);free(p->bank.link);free(p->bank.fixed);x64_region_freq_free(&p->freq);*p=(X64Ra){0};
 }
@@ -473,7 +473,7 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
   RA_BUF(map,f->nv);RA_BUF(var,f->nvars);RA_BUF(which,N);RA_BUF(def,N);RA_BUF(uses,N);RA_BUF(start,N);
   RA_BUF(first,N);RA_BUF(count,N);RA_BUF(end,f->nb);RA_BUF(stamp,f->nb);RA_BUF(queue,f->nb);
   RA_BUF(pb,f->nv);RA_BUF(edge_of,f->nv);RA_BUF(bind.skip,f->nv);RA_BUF(bind.bridge_head,f->nv);
-  RA_BUF(parallel_call,f->nv);RA_BUF(bar_pos,f->nv);RA_BUF(bar_id,f->nv);RA_BUF(bar_g,f->nv);RA_BUF(bar_x,f->nv);
+  RA_BUF(bar_pos,f->nv);RA_BUF(bar_id,f->nv);RA_BUF(bar_g,f->nv);RA_BUF(bar_x,f->nv);
   RA_BUF(bind.index,f->nb);RA_BUF(bind.length,f->nb);RA_BUF(bind.in_index,f->nb);RA_BUF(bind.in_length,f->nb);
   p->ucap=3u*f->nv+x->ni+8u;RA_BUF(use,p->ucap);
 #undef RA_BUF
@@ -509,7 +509,7 @@ static int x64ra_shape(X64Ra *p,const AirFunction *f,AirAllocation *a,X64Layout 
       if(v->op==AIR_CALL){
         /* The selected adapter runs liveness, not generic optimization.
          * Even a zero-spill caller must not get a leaf/no-frame prologue. */
-        a->has_calls=1;p->parallel_call[i]=x64_parallel_call_ok(f,L,f->calls+v->aux);
+        a->has_calls=1;
       }
       if(gm||xm){
         unsigned z=p->nbars++;p->bar_pos[z]=at+(v->op==AIR_CALL?2u:0u);
@@ -997,7 +997,7 @@ static int x64ra_call_bridgeable(X64Ra *p,const AirFunction *f,X64Layout *L,
   if(f->has_setjmp||s.start>=mark||s.end<=mark+1u||c->is_sibling_tail||c->x64_preserve_none||
      c->x64_tls_gd||c->x64_ms_abi||c->sysv_ret_abi||p->bank.obj[id].kind==2||
      p->bank.obj[id].kind>=5)return 0;
-  (void)L;if(p->parallel_call[vi])return 1;
+  if(x64_parallel_call_ok(f,L,c))return 1;
   if((!c->is_short&&p->map[v->a]==id)||(c->has_vargc_val&&p->map[c->vargc_val]==id))return 0;
   for(unsigned j=0;j<c->nargs;j++)if(p->map[f->call_args[c->arg_start+j].val]==id)return 0;
   return 1;

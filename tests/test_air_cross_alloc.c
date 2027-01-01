@@ -613,25 +613,79 @@ static void selected_interval_contract(void){
   obj[2].color=-1;assert(x64ra_location_at(&p,0,2,0,&r,&slot)<0);
   free(p.view_end);free(p.bank.seg);
 }
+/* Force actual layout admission with a fresh selected call-record epoch.
+ * The callback stops before physical placement, after checking eligibility
+ * parity and whether optional plan allocation succeeded. */
+typedef struct { int expect, entered; } CallMoverCheck;
+static int check_call_mover(void *ctx,const AirFunction *f,AirAllocation *a,X64Layout *L){
+  CallMoverCheck *check=ctx;(void)a;
+  assert((L->call_mover!=NULL)==check->expect);
+  if(check->expect)assert(!L->call_mover[0]);
+  for(unsigned pass=0;pass<3;pass++)for(unsigned j=0;j<f->ncalls;j++){
+    const AirCall *c=f->calls+j;int ref=x64_parallel_call_prove(f,L,c);
+    assert(x64_parallel_call_ok(f,L,c)==ref);
+    if(check->expect)assert(L->call_mover[j]==1+ref);
+  }
+  check->entered++;return 0;
+}
+static void optional_call_mover_layout(unsigned n,int fail,int enabled,int pinned){
+  AirCall calls[64]={0};AirCallArg args[64]={0};
+  AirValue v[]={V(IMM,0,0,7)};AirBlock b={.end=1,.exit=AIR_RET};
+  AirFunction f={.v=v,.nv=1,.block=&b,.nb=1,.calls=calls,.ncalls=n,.call_args=args,.ncall_args=n};
+  for(unsigned i=0;i<n;i++){
+    calls[i].nargs=1;calls[i].arg_start=i;
+    switch(i%8){
+      case 1:args[i].is_f64=1;break;
+      case 2:args[i].on_stack.size=8;break;
+      case 3:calls[i].sysv_ret_abi=AIR_ABI_X87;break;
+      case 4:calls[i].is_vararg=1;calls[i].x64_ms_abi=1;break;
+      case 5:calls[i].is_vararg=1;calls[i].x64_tls_gd=1;break;
+      case 6:calls[i].musttail=1;break;
+      case 7:calls[i].is_sibling_tail=1;break;
+    }
+  }
+  if(pinned){f.npins=1;f.pin_regs[0]=14;}
+  X64Layout L={0};AirAllocation a={0};CallMoverCheck check={.expect=enabled&&!fail};
+  X64RaBinding res={.ctx=&check,.assign=check_call_mover};X64Holes holes={.residency=&res};
+  assert(air_reserve_values(&f,&a));air_liveness_block(&f,&a,&b);
+  assert(!setenv("AIR_X64_CALL_MOVER_PLAN",enabled?"1":"0",1));
+  if(fail)fail_bytes=33;
+  assert(!x64_allocate_mode(&f,&a,&L,NULL,0,NULL,0,&holes));
+  assert(check.entered==1&&!fail_bytes);
+  free(L.arg_is_reg);free(L.arg_loc);x64_layout_free_plans(&L);assert(!L.call_mover);
+  free(a.last);free(a.reg);free(a.spill);free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);
+}
+static void optional_call_mover_plan(void){
+  const char *old=getenv("AIR_X64_CALL_MOVER_PLAN");char *saved=old?strdup(old):NULL;
+  for(unsigned mode=0;mode<2;mode++)for(unsigned pin=0;pin<2;pin++){
+    optional_call_mover_layout(1,0,mode,pin);optional_call_mover_layout(32,0,mode,pin);
+    optional_call_mover_layout(33,0,mode,pin);optional_call_mover_layout(64,0,mode,pin);
+  }
+  optional_call_mover_layout(33,1,1,0);
+  if(saved){assert(!setenv("AIR_X64_CALL_MOVER_PLAN",saved,1));free(saved);}
+  else assert(!unsetenv("AIR_X64_CALL_MOVER_PLAN"));
+}
 static void selected_call_lanes(void){
   AirValue val[]={V(ARG,0,0,0),V(ARG,0,0,1),V(CALL,0,0,0)};
   AirBlock bb={.end=3,.exit=AIR_TRAP};AirCallArg args[]={{.val=0},{.val=0}};
   unsigned pb[3]={0},last[]={3,3,3},map[]={1,2,0},edge[3]={0},freq[]={1};int sp[]={-1,-1,-1};
   AirAllocation a={.last=last,.spill=sp};X64Layout L={0};L.abi.n_int_args=2;L.abi.int_args[0]=7;L.abi.int_args[1]=6;
-  for(unsigned test=0;test<6;test++){
+  for(unsigned mode=0;mode<2;mode++)for(unsigned test=0;test<6;test++){
+    L.call_mover=mode?L.call_mover_inline:NULL;L.call_mover_inline[0]=0;
     AirCall c={.is_short=1,.nargs=2,.has_vargc_val=1,.vargc_val=1,.is_vararg=!test};
     if(test==1)c.x64_ms_abi=1;if(test==2)c.x64_tls_gd=1;if(test==3)c.x64_preserve_none=1;
     if(test==4)c.is_sibling_tail=1;if(test==5)c.musttail=1;
     AirFunction f={.block=&bb,.nb=1,.v=val,.nv=3,.calls=&c,.ncalls=1,.call_args=args};
-    uint8_t parallel[]={0,0,!!x64_parallel_call_ok(&f,&L,&c)},skip[3]={0},er[3]={0};
+    uint8_t skip[3]={0},er[3]={0};
     unsigned rd[3]={0},re[3]={0},ru[3]={0};X64RaObj obj[3]={0};
-    X64Ra p={.pb=pb,.freq_at=freq,.map=map,.parallel_call=parallel,.bind={.skip=skip},.edge_of=edge,
+    X64Ra p={.pb=pb,.freq_at=freq,.map=map,.bind={.skip=skip},.edge_of=edge,
        .read_count=rd,.read_end=re,.read_units=ru,.edge_read=er,.bank={.n=2,.obj=obj}};
     assert(x64ra_record_reads(&p,&f,&a,&L)&&p.noperand==3);
     /* Hidden count captured before positional shuffle, not an ordinary
      * argument. Equal repeated positional sources still have two lanes. */
     assert(p.operand[0].producer==1&&!p.operand[0].lane&&p.operand[1].producer==0&&p.operand[2].producer==0);
     assert(p.operand[1].lane==(test?0:8)&&p.operand[2].lane==(test?0:7));free(p.operand);
+    if(mode)assert(L.call_mover[0]==1+!!x64_parallel_call_prove(&f,&L,&c));
   }
 }
 static void selected_transfer_contract(void){
@@ -1696,6 +1750,7 @@ static void optional_slot_index_oom(void){
 }
 
 int main(void) {
+  optional_call_mover_plan();
   packed_slot_oracle();
   optional_slot_index_oom();
   readonly_recolor_overlap();
