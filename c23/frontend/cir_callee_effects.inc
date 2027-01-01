@@ -42,7 +42,148 @@ static uint8_t cir_effect_store(uint8_t flags, const uint8_t *origin,
   }
 }
 
-static void cir_callee_effects_build(const CirModule *m, CirCalleeEffects *out) {
+/* Stronger facts are independent of legacy write permissions. A small,
+ * forward CIR DAG may use private exact-size integer homes, but never read
+ * an external object or expose a local address. At joins intersect definite
+ * initialization, not syntactic store presence. Integer-only whitelist
+ * rejects FP environment, division hazards, shifts with unknown counts,
+ * nonreturning paths and all opaque effects. Reverse call graph below
+ * supplies the transitive proof for ordinary private direct calls. */
+static bool cir_eff_scalar(CirType t) {
+  return t.kind==CIR_INT && t.bits && t.bits<=64 &&
+    !(t.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK|CIR_BY_MEMORY));
+}
+static bool cir_eff_abi_scalar(CirType t) {
+  return cir_eff_scalar(t)&&(t.bits==32||t.bits==64)&&!(t.flags&CIR_BOOL);
+}
+static bool cir_eff_same_scalar(CirType a,CirType b) {
+  return cir_eff_abi_scalar(a)&&cir_eff_abi_scalar(b)&&a.bits==b.bits&&
+    ((a.flags^b.flags)&(CIR_UNSIGNED|CIR_BOOL))==0;
+}
+static bool cir_eff_call_signature(const CirCalleeEffects *e,const CirInst *i) {
+  if(!i->sym||i->a||i->b||
+     (i->call_flags&~(CIR_CALL_PRIVATE_DIRECT|CIR_CALL_LTO_CANDIDATE))||
+     !cir_private_direct_call(i))return false;
+  int t=cir_eff_lookup(e,i->sym);
+  if(t<0)return false;
+  const CirFn *fn=e->m->fns[t];
+  size_t n=cir_nargs(i);
+  if(n>3||n!=fn->nparams||!cir_eff_same_scalar(i->type,fn->result))return false;
+  const CirType *types=cir_arg_types(i);
+  if(n&&!types)return false;
+  for(size_t j=0;j<n;j++)if(!cir_eff_same_scalar(types[j],fn->params[j]))return false;
+  return true;
+}
+static bool cir_eff_total_dag(const CirCalleeEffects *e,const CirFn *fn) {
+  if(!cir_eff_abi_scalar(fn->result)||fn->nparams>3||fn->len>16||
+     fn->next_id>256||fn->preserve_none||fn->has_musttail)return false;
+  for(size_t j=0;j<fn->nparams;j++)if(!cir_eff_abi_scalar(fn->params[j]))return false;
+  enum { NO_VALUE, INT_VALUE, LOCAL_VALUE };
+  uint8_t kind[256]={0},width[256]={0},loc[256]={0},known[256]={0};
+  uint64_t bits[256]={0},init[16]={0};
+  unsigned reachable=1,nlocals=0;
+#define EFF_INT(id) ((id)>0&&(id)<fn->next_id&&kind[(id)]==INT_VALUE)
+  for(unsigned b=0;b<fn->len;b++){
+    if(!(reachable&(1u<<b)))return false; /* strict forward reachable order */
+    const CirBlock *bb=&fn->blocks[b];
+    uint64_t state=init[b];
+    if(!bb->len)return false;
+    for(size_t k=0;k<bb->len;k++){
+      const CirInst *i=&bb->inst[k];
+      unsigned id=i->id;
+      if(id>=fn->next_id||(id&&kind[id]))return false;
+      if(i->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK))return false;
+      if(i->op==CIR_RETURN){
+        if(k+1!=bb->len||!EFF_INT(i->a))return false;
+        continue;
+      }
+      if(i->op==CIR_JUMP||i->op==CIR_BRANCH){
+        if(k+1!=bb->len||(i->op==CIR_BRANCH&&!EFF_INT(i->a)))return false;
+        unsigned to[2]={i->yes,i->no};
+        unsigned n=i->op==CIR_BRANCH?2:1;
+        for(unsigned j=0;j<n;j++){
+          if(to[j]<=b+1u||to[j]>fn->len)return false;
+          unsigned dst=to[j]-1u,mark=1u<<dst;
+          if(reachable&mark)init[dst]&=state;else init[dst]=state;
+          reachable|=mark;
+        }
+        continue;
+      }
+      if(k+1==bb->len)return false;
+      if(i->op==CIR_LOCAL){
+        if(!id||!i->imm||i->imm>8||nlocals>=64||b!=0)return false;
+        kind[id]=LOCAL_VALUE;width[id]=(uint8_t)i->imm;loc[id]=(uint8_t)nlocals++;
+        continue;
+      }
+      if(i->op==CIR_LOAD||i->op==CIR_STORE){
+        CirId a=i->a;
+        if(!a||a>=fn->next_id||kind[a]!=LOCAL_VALUE||
+           !cir_eff_scalar(i->type)||i->type.size!=width[a])return false;
+        uint64_t bit=UINT64_C(1)<<loc[a];
+        if(i->op==CIR_STORE){
+          if(id||!EFF_INT(i->b)||width[i->b]!=i->type.bits)return false;
+          state|=bit;continue;
+        }
+        if(!(state&bit))return false;
+      }else{
+        if(!id||!cir_eff_scalar(i->type))return false;
+        switch(i->op){
+        case CIR_PARAM: if(i->imm>=fn->nparams||
+           !cir_eff_same_scalar(i->type,fn->params[i->imm]))return false;break;
+        case CIR_CONST:
+          if((i->type.flags&CIR_UNSIGNED)||i->imm<(UINT64_C(1)<<(i->type.bits-1))){
+            known[id]=1;bits[id]=i->imm;
+          }
+          break;
+        case CIR_CAST:
+          if(!EFF_INT(i->a))return false;
+          /* Retain exact nonnegative constant facts across integer casts,
+             sufficient for bounded shifts/division without a new evaluator. */
+          if(known[i->a]&&bits[i->a]<=INT64_MAX&&
+             (i->type.bits==64||bits[i->a]<(UINT64_C(1)<<(i->type.bits-
+                   ((i->type.flags&CIR_UNSIGNED)?0:1))))&&!(i->type.flags&CIR_BOOL)){
+            known[id]=1;bits[id]=bits[i->a];
+          }
+          break;
+        case CIR_ADD: case CIR_SUB: case CIR_MUL:
+          if(!(i->type.flags&CIR_UNSIGNED)||!EFF_INT(i->a)||!EFF_INT(i->b))return false;
+          break;
+        case CIR_AND: case CIR_OR: case CIR_XOR:
+        case CIR_EQ: case CIR_NE: case CIR_LT: case CIR_LE: case CIR_GT: case CIR_GE:
+          if(!EFF_INT(i->a)||!EFF_INT(i->b))return false;break;
+        case CIR_NEG:
+          if(!(i->type.flags&CIR_UNSIGNED)||!EFF_INT(i->a))return false;break;
+        case CIR_BNOT:
+          if(!EFF_INT(i->a))return false;break;
+        case CIR_DIV: case CIR_MOD:
+          if(!EFF_INT(i->a)||!EFF_INT(i->b)||!known[i->b]||
+             !bits[i->b]||bits[i->b]>INT64_MAX||
+             (!(i->type.flags&CIR_UNSIGNED)&&bits[i->b]>=(UINT64_C(1)<<(i->type.bits-1))))return false;
+          /* Positive representable divisor, never signed MIN/-1. */
+          break;
+        case CIR_SHL: case CIR_SHR:
+          if(!EFF_INT(i->a)||!EFF_INT(i->b)||!known[i->b]||
+             bits[i->b]>=i->type.bits||bits[i->b]>=width[i->a]||
+             (i->op==CIR_SHL&&!(i->type.flags&CIR_UNSIGNED)))return false;
+          break;
+        case CIR_SELECT:
+          if(!EFF_INT(i->a)||!EFF_INT(i->b)||!EFF_INT(i->yes))return false;break;
+        case CIR_CALL:
+          if(!cir_eff_call_signature(e,i))return false;
+          for(size_t j=0;j<cir_nargs(i);j++)if(!EFF_INT(cir_arg(i,j)))return false;
+          break;
+        default:return false;
+        }
+      }
+      if(!id)return false;
+      kind[id]=INT_VALUE;width[id]=(uint8_t)i->type.bits;
+    }
+  }
+#undef EFF_INT
+  return true;
+}
+
+static void cir_callee_effects_build(const CirModule *m, CirCalleeEffects *out, bool want_total) {
   *out = (CirCalleeEffects){0};
   if (!m || m->len < 2 || m->len >= INT_MAX) return;
   size_t hcap = 16;
@@ -71,6 +212,7 @@ static void cir_callee_effects_build(const CirModule *m, CirCalleeEffects *out) 
   out->htab = htab;
   out->flags = flags;
 
+  want_total=want_total&&!m->sanitizer&&!m->lto&&!m->file_asm.len;
   uint8_t *origin = NULL;
   size_t origin_cap = 0;
   for (uint32_t fi = 0; fi < m->len; fi++) {
@@ -163,6 +305,8 @@ static void cir_callee_effects_build(const CirModule *m, CirCalleeEffects *out) 
         }
       }
     }
+    if(want_total&&(f&AIR_CALL_EFF_READONLY)&&cir_eff_total_dag(out,fn))
+      f|=AIR_CALL_EFF_READNONE|AIR_CALL_EFF_TOTAL;
     nodes[fi].flags = f;
     if (f && !nodes[fi].pending) {
       if (qtail) nodes[qtail - 1u].queue_next = fi + 1u;
@@ -172,7 +316,7 @@ static void cir_callee_effects_build(const CirModule *m, CirCalleeEffects *out) 
   }
   free(origin);
 
-  unsigned nro = 0, nframe = 0;
+  unsigned nro = 0, nframe = 0, ntotal=0;
   while (qhead) {
     uint32_t fi = qhead - 1u;
     CirEffectNode *n = &nodes[fi];
@@ -186,6 +330,7 @@ static void cir_callee_effects_build(const CirModule *m, CirCalleeEffects *out) 
       if (m->fns[fi]->result.kind == CIR_VOID) f |= AIR_CALL_EFF_NOCAPTURE;
     }
     if (f & AIR_CALL_EFF_NO_FRAME_WRITE) nframe++;
+    if (f & AIR_CALL_EFF_TOTAL) ntotal++;
     flags[fi] = f;
     for (uint32_t ei = n->head; ei; ei = edges[ei - 1u].next) {
       uint32_t caller = edges[ei - 1u].caller;
@@ -201,6 +346,8 @@ static void cir_callee_effects_build(const CirModule *m, CirCalleeEffects *out) 
   free(edges);
   free(nodes);
 
+  if(want_total&&getenv("AIR_SSA_PURE_CALL_TRACE"))
+    fprintf(stderr,"AIR_PURE_CALL_TOTAL callees=%u/%zu\n",ntotal,m->len);
   static int eff_trace = -1;
   if (eff_trace < 0) eff_trace = getenv("AIR_EFFECT_TRACE") != NULL;
   if (eff_trace && nframe)

@@ -48,7 +48,49 @@ static void store(unsigned i, CirOp origin, uint8_t flags) {
   emit(i,(CirInst){.op=origin,.id=1,.sym="global",.type={.kind=CIR_PTR}});
   emit(i,(CirInst){.op=CIR_STORE,.a=1,.b=2,.type={.kind=CIR_INT,.flags=flags}});
 }
+static void check_total(void) {
+  CirType u={.kind=CIR_INT,.flags=CIR_UNSIGNED,.bits=32,.size=4,.align=4};
+  CirType ptr={.kind=CIR_PTR,.bits=64,.size=8,.align=8};
+  CirInst body[]={
+    {.op=CIR_PARAM,.id=1,.type=u},
+    {.op=CIR_LOCAL,.id=2,.type=ptr,.imm=4},
+    {.op=CIR_STORE,.a=2,.b=1,.type=u},
+    {.op=CIR_LOAD,.id=3,.a=2,.type=u},
+    {.op=CIR_CONST,.id=4,.imm=3,.type=u},
+    {.op=CIR_MUL,.id=5,.a=3,.b=4,.type=u},
+    {.op=CIR_RETURN,.a=5}
+  };
+  CirBlock b={.inst=body,.len=sizeof body/sizeof body[0]};
+  CirFn leaf={.name="leaf",.internal=true,.result=u,.params=&u,.nparams=1,.len=1,.blocks=&b,.next_id=6};
+  CirId av=1;
+  CirCall call={.args=&av,.arg_types=&u,.nargs=1};
+  CirInst inv[]={
+    {.op=CIR_PARAM,.id=1,.type=u},
+    {.op=CIR_CALL,.id=2,.type=u,.sym="leaf",.call=&call,.call_flags=CIR_CALL_PRIVATE_DIRECT},
+    {.op=CIR_RETURN,.a=2}
+  };
+  CirBlock ib={.inst=inv,.len=3};
+  CirFn wrapper={.name="wrapper",.internal=true,.result=u,.params=&u,.nparams=1,.len=1,.blocks=&ib,.next_id=3};
+  CirFn *funcs[]={&wrapper,&leaf};
+  CirModule m={.fns=funcs,.len=2};
+  const unsigned strong=AIR_CALL_EFF_READNONE|AIR_CALL_EFF_TOTAL;
+  CirCalleeEffects e;
+  cir_callee_effects_build(&m,&e,true);
+  assert((cir_callee_effect_flags(&e,"leaf")&strong)==strong);
+  assert((cir_callee_effect_flags(&e,"wrapper")&strong)==strong);
+  cir_callee_effects_dispose(&e);
+  /* A readonly but externally loaded result, an uninitialized local, a
+     variable divisor, an opaque call, or a backedge must lose the proof. */
+  CirInst save=body[2];body[2]=(CirInst){.op=CIR_CONST,.id=6,.imm=0,.type=u};leaf.next_id=7;
+  cir_callee_effects_build(&m,&e,true);assert(!(cir_callee_effect_flags(&e,"wrapper")&strong));cir_callee_effects_dispose(&e);body[2]=save;leaf.next_id=6;
+  save=body[5];body[5]=(CirInst){.op=CIR_DIV,.id=5,.a=3,.b=1,.type=u};
+  cir_callee_effects_build(&m,&e,true);assert(!(cir_callee_effect_flags(&e,"leaf")&strong));cir_callee_effects_dispose(&e);body[5]=save;
+  save=body[6];body[6]=(CirInst){.op=CIR_JUMP,.yes=1};
+  cir_callee_effects_build(&m,&e,true);assert(!(cir_callee_effect_flags(&e,"leaf")&strong));cir_callee_effects_dispose(&e);body[6]=save;
+  leaf.noipa=true;cir_callee_effects_build(&m,&e,true);assert(!(cir_callee_effect_flags(&e,"wrapper")&strong));cir_callee_effects_dispose(&e);
+}
 int main(void) {
+  check_total();
   const unsigned ro = AIR_CALL_EFF_PURE|AIR_CALL_EFF_READONLY|AIR_CALL_EFF_NO_FRAME_WRITE;
   const unsigned fw = AIR_CALL_EFF_NO_FRAME_WRITE;
   /* Reverse definition order: the previous four round sweep misses this
@@ -88,7 +130,7 @@ int main(void) {
 
   CirModule m={.fns=fns,.len=n};
   CirCalleeEffects e;
-  cir_callee_effects_build(&m,&e);
+  cir_callee_effects_build(&m,&e,false);
   for(unsigned i=0;i<12;i++) assert(cir_callee_effect_flags(&e,name[i])==ro);
   assert(cir_callee_effect_flags(&e,name[fan])==(ro|AIR_CALL_EFF_NOCAPTURE));
   assert(cir_callee_effect_flags(&e,name[glob])==fw);
@@ -108,7 +150,7 @@ int main(void) {
    * links must not incorrectly publish a caller whose callee is unknown. */
   for(fail_at=1;fail_at<=count;fail_at++) {
     allocations=0;
-    cir_callee_effects_build(&m,&e);
+    cir_callee_effects_build(&m,&e,false);
     for(unsigned i=0;i<n;i++)
       assert(!(cir_callee_effect_flags(&e,name[i])&~expected[i]));
     cir_callee_effects_dispose(&e);

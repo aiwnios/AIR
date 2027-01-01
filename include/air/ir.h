@@ -760,7 +760,9 @@ enum {
   AIR_CALL_EFF_PURE           = 1u << 0, /* pure: no writes, no side effects */
   AIR_CALL_EFF_READONLY       = 1u << 1, /* writes zero observable memory */
   AIR_CALL_EFF_NO_FRAME_WRITE = 1u << 2, /* cannot write caller private frame */
-  AIR_CALL_EFF_NOCAPTURE      = 1u << 3  /* does not capture pointer arguments */
+  AIR_CALL_EFF_NOCAPTURE      = 1u << 3, /* does not capture pointer arguments */
+  AIR_CALL_EFF_READNONE       = 1u << 4, /* result depends only on explicit scalar arguments */
+  AIR_CALL_EFF_TOTAL          = 1u << 5  /* returns normally, no language/ABI trap or observable effect */
 };
 
 typedef struct {

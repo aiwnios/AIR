@@ -201,6 +201,29 @@ static inline const AirCallEffect *air_aa_call_effect(const AirFunction *f,
   return &f->call_effects[call_idx];
 }
 
+/* Value-numberable native direct scalar calls. Strong bits are a
+ * producer proof, never inferred from PURE/READONLY or no-frame-write. */
+static inline int air_aa_call_is_scalar_total(const AirFunction *f,unsigned ci) {
+  const AirCallEffect *ef=air_aa_call_effect(f,ci);
+  const uint32_t mask=AIR_CALL_EFF_READNONE|AIR_CALL_EFF_TOTAL;
+  if(!ef||(ef->flags&mask)!=mask||!f->calls||ci>=f->ncalls)return 0;
+  const AirCall *c=&f->calls[ci];
+  return c->is_short&&c->short_data_idx>=0&&c->nargs<=3&&
+    !c->ret_f64&&!c->is_vararg&&!c->has_vargc_val&&!c->sysv_ret_abi&&
+    !c->is_self_tail&&!c->is_sibling_tail&&!c->musttail&&!c->x64_private_return&&
+    !c->x64_ms_abi&&!c->x64_tls_gd&&!c->x64_preserve_none;
+}
+/* Cheap bounded admission for call-only canonical SSA. The ordinary
+ * dominator pass still proves exact operands and scope. */
+static inline int air_aa_repeated_total_call(const AirFunction *f) {
+  if(!f||!f->call_effects||f->ncalls<2||f->ncalls>64)return 0;
+  for(unsigned i=0;i<f->ncalls;i++)if(air_aa_call_is_scalar_total(f,i))
+    for(unsigned j=0;j<i;j++)
+      if(f->calls[j].short_data_idx==f->calls[i].short_data_idx&&
+         f->calls[j].nargs==f->calls[i].nargs&&air_aa_call_is_scalar_total(f,j))return 1;
+  return 0;
+}
+
 static inline int air_aa_call_is_readonly(const AirFunction *f, unsigned call_idx) {
   if (!f || !f->calls || call_idx >= f->ncalls) return 0;
   if (f->calls[call_idx].mem_read_only) return 1;

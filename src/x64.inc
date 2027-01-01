@@ -70,8 +70,9 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     int all_promoted = 0;
     AirFlow *bg = NULL;
     const AirAaFacts *bfa = NULL;
-    if (f->nb >= 2u && f->nb <= 4096u && f->nv <= 32768u && air_ssa_can_build(f)) {
-      int worth = (f->nvars > 0);
+    int repeat_total=!AIR_X64_WIN64&&air_aa_repeated_total_call(f);
+    if ((f->nb >= 2u||repeat_total) && f->nb <= 4096u && f->nv <= 32768u && air_ssa_can_build(f)) {
+      int worth = (f->nvars > 0)||repeat_total;
       if (!worth) {
         for (unsigned i = 0; i < f->nv; ++i) {
           AirOp op = f->v[i].op;

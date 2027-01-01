@@ -741,6 +741,25 @@ static inline AirValueId air_ssa_gvn_canon_root_op(AirSsa *ssa, AirValueId id,
   return id;
 }
 
+static inline int air_ssa_total_call_args(AirSsa *ssa,const AirSsaVal *v,
+                                          AirValueId args[3],unsigned *n) {
+  if(v->op!=AIR_CALL||v->call_idx>=ssa->ncalls||
+     !air_aa_call_is_scalar_total(ssa->src,v->call_idx)||
+     !air_int_width(v->type)||v->vec_bytes)return 0;
+  const AirCall *c=&ssa->calls[v->call_idx].desc;
+  if(!c->is_short||c->nargs>3||c->arg_start>ssa->ncall_args||
+     c->nargs>ssa->ncall_args-c->arg_start)return 0;
+  *n=c->nargs;
+  for(unsigned j=0;j<*n;j++){
+    AirSsaCallArg *a=&ssa->call_args[c->arg_start+j];
+    AirValueId r=air_ssa_root(ssa,a->val);
+    if(!r||ssa->vals[r].dead||a->is_f64||a->on_stack.size||
+       !air_int_width(ssa->vals[r].type)||ssa->vals[r].vec_bytes)return 0;
+    args[j]=r;
+  }
+  return 1;
+}
+
 static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
   if (!ssa || !ssa->flow.idom || !ssa->nb) return 0;
   const AirFlow *g = &ssa->flow;
@@ -833,8 +852,11 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
         }
 
         /* 2. Dominator-scoped value numbering for pure ops. */
-        if (!air_ssa_gvn_is_pure(v)) { id = nxt; continue; }
-        if (leaf_cross_only) {
+        AirValueId call_args[3]={0};
+        unsigned ncall=0;
+        int total_call=v->op==AIR_CALL&&air_ssa_total_call_args(ssa,v,call_args,&ncall);
+        if (!total_call&&!air_ssa_gvn_is_pure(v)) { id = nxt; continue; }
+        if (leaf_cross_only&&!total_call) {
           /* In a dom-tree leaf after local air_optimize, only expressions whose
            * operands strictly dominate `b` can match a dominating ancestor, and
            * nothing in `b` can ever be reused by a descendant. */
@@ -857,6 +879,13 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
             .c = ar == 3 ? air_ssa_gvn_canon_root_op(ssa, v->c, imm_tbl, hmask) : 0,
             .vec_bytes = v->vec_bytes,
         };
+        if(total_call){
+          key.imm=(uint64_t)(unsigned)ssa->calls[v->call_idx].desc.short_data_idx;
+          key.aux=ncall;
+          key.a=ncall>=1?air_ssa_gvn_canon_root_op(ssa,call_args[0],imm_tbl,hmask):0;
+          key.b=ncall>=2?air_ssa_gvn_canon_root_op(ssa,call_args[1],imm_tbl,hmask):0;
+          key.c=ncall>=3?air_ssa_gvn_canon_root_op(ssa,call_args[2],imm_tbl,hmask):0;
+        }
         if (ar == 2 && air_op_commutes(v->op, v->aux) && key.a > key.b) {
           AirValueId t = key.a; key.a = key.b; key.b = t;
         } else if (v->op == AIR_ICMP && key.a > key.b) {
@@ -884,10 +913,13 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
             ssa->vals[leader].vec_bytes == v->vec_bytes &&
             (ssa->vals[leader].block == b ||
              air_ssa_gvn_allow_cross_block(ssa, v))) {
+          if(total_call&&getenv("AIR_SSA_PURE_CALL_TRACE"))
+            fprintf(stderr,"AIR_PURE_CALL_CSE callee=%u args=%u block=%u leader=%u\n",
+              (unsigned)key.imm,ncall,b,ssa->vals[leader].block);
           air_ssa_replace_with(ssa, id, leader);
           stats->gvn_reused++;
           changed = 1;
-        } else if (!leaf_cross_only && empty_slot != UINT32_MAX && undo_top < nv + 16u) {
+        } else if ((!leaf_cross_only||total_call) && empty_slot != UINT32_MAX && undo_top < nv + 16u) {
           ht_keys[empty_slot] = key;
           ht_vals[empty_slot] = id;
           undo[undo_top++] = (AirSsaGvnUndo){.slot = empty_slot, .prev_val = 0};
@@ -2155,7 +2187,7 @@ static inline int air_ssa_optimize_borrowed_impl(AirSsa *ssa,
   int any_changed = 0;
   int skip_local_only = (ssa->borrowed_flow && ssa->promoted_slots == 0);
   int run_sccp = c.enable_sccp && (!skip_local_only || interval_trial);
-  int run_gvn = c.enable_gvn && !skip_local_only;
+  int run_gvn = c.enable_gvn && (!skip_local_only||air_aa_repeated_total_call(ssa->src));
   int run_mem = c.enable_mem_opt;
   int run_licm = c.enable_licm;
   for (unsigned r = 0; r < c.max_rounds; r++) {
@@ -2332,7 +2364,8 @@ static inline int air_ssa_run_canonical_mapped(const AirFunction *f,
   if (lower) *lower = (AirSsaLowering){0};
   if (stats_out) *stats_out = (AirSsaOptStats){0};
   if (all_promoted_out) *all_promoted_out = 0;
-  if (!f || !out || !f->is_aot || f->nb < 2u || f->nb > 4096u || f->nv > 32768u)
+  if (!f || !out || !f->is_aot || !f->nb ||
+      (f->nb<2u&&!air_aa_repeated_total_call(f)) || f->nb > 4096u || f->nv > 32768u)
     return 0;
   AirSsa ssa;
   if (!air_ssa_build_borrowed(f, borrowed_flow, &ssa)) return 0;

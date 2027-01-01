@@ -1867,8 +1867,14 @@ static unsigned lower(Fn *s,const CirInst *i) {
           /* Memory permissions already reside on the call descriptor.
            * Allocate the optional argument-effect table only for a
            * noncapture fact, not a second copy of both memory flags. */
+          uint32_t strong=0;
           if((eff_flags&AIR_CALL_EFF_NOCAPTURE)&&s->f.calls[ci].nargs)
-            cir_air_set_call_effect(&s->f,ci,(AirCallEffect){.flags=AIR_CALL_EFF_NOCAPTURE});
+            strong|=AIR_CALL_EFF_NOCAPTURE;
+          if((eff_flags&(AIR_CALL_EFF_READNONE|AIR_CALL_EFF_TOTAL))==
+                        (AIR_CALL_EFF_READNONE|AIR_CALL_EFF_TOTAL)&&
+             cir_eff_call_signature(s->callee_effects,i))
+            strong|=AIR_CALL_EFF_READNONE|AIR_CALL_EFF_TOTAL;
+          if(strong)cir_air_set_call_effect(&s->f,ci,(AirCallEffect){.flags=strong});
         }
       }
       if(s->values[i->id].align_call_result){
@@ -4493,8 +4499,12 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   AirCirArena shared_cir;
   air_cir_init(&shared_cir,AIR_CIR_DIALECT_C23);
   CirCalleeEffects callee_eff={0};
-  if(options&&options->scoped_mem2reg&&!options->async_unwind&&!wasm_target)
-    cir_callee_effects_build(m,&callee_eff);
+  if(options&&options->scoped_mem2reg&&!options->async_unwind&&!wasm_target){
+    const char *trial=getenv("AIR_SSA_PURE_CALL_TRIAL");
+    bool want_total=trial&&trial[0]=='1'&&!trial[1]&&options->target==CIR_TARGET_X86_64&&
+        !options->pgo_gen_path&&!options->pgo_use_path;
+    cir_callee_effects_build(m,&callee_eff,want_total);
+  }
   AirPgoProfile pgo_prof;
   air_pgo_profile_init(&pgo_prof);
   bool pgo_use_loaded=false;
