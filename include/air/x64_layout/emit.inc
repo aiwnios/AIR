@@ -2493,7 +2493,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           break;
         }
         case AIR_V128_LANE_MEM : {
-          unsigned lane = (unsigned)v->aux&~(unsigned)AIR_LANE_ACCUMULATE;
+          unsigned lane = air_lane_mem_kind((unsigned)v->aux);
           if (lane==AIR_LANE_PAIR_ADD64||lane==AIR_LANE_PAIR_MUL32) {
             unsigned dst = x64_read_gpr(s,f,a,L,v->a,L->tmp0);
             unsigned src = x64_read_gpr(s,f,a,L,v->b,L->tmp1);
@@ -2680,6 +2680,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           unsigned rhs = x64_read_gpr(s,f,a,L,accumulate?v->b:v->c,L->tmp2);
           x64_movdqu_ldst(s,x64_xmm_tmp0,lhs,0,0);
           x64_movdqu_ldst(s,x64_xmm_tmp1,rhs,0,0);
+          unsigned result = x64_xmm_tmp0;
           switch (lane) {
             case AIR_LANE_AND : x64_pd_op(s,0xdb,x64_xmm_tmp0,x64_xmm_tmp1);
             break;
@@ -2731,7 +2732,10 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
             if (v->imm<=4) {
               x64_pd_op(s,0x64u+(unsigned)__builtin_ctz((unsigned)v->imm),x64_xmm_tmp1,x64_xmm_tmp0);
               x64_pd_op(s,0x76,x64_xmm_tmp0,x64_xmm_tmp0);
-              x64_pd_op(s,0xef,x64_xmm_tmp0,x64_xmm_tmp1);
+              if (air_lane_mem_le((unsigned)v->aux)) {
+                result = x64_xmm_tmp1;
+                x64_pd_op(s,0xef,result,x64_xmm_tmp0);
+              } else x64_pd_op(s,0xef,result,x64_xmm_tmp1);
             } else s->failed = 1;
             break;
             case AIR_LANE_MUL :
@@ -2797,12 +2801,12 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
             break;
           }
           if (s->failed) break;
-          x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
+          x64_movdqu_ldst(s,result,dst,0,1);
           x64_store_result_gpr(s,a,L,i,dst);
           break;
         }
         case AIR_V256_LANE_MEM : {
-          unsigned lane = (unsigned)v->aux&~(unsigned)AIR_LANE_ACCUMULATE;
+          unsigned lane = air_lane_mem_kind((unsigned)v->aux);
           if (lane==AIR_LANE_SPLAT) {
             unsigned dst = x64_read_gpr(s,f,a,L,v->a,L->tmp0);
             unsigned src = x64_read_gpr(s,f,a,L,v->b,L->tmp1);
@@ -3007,33 +3011,6 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           }
           if (s->failed) break;
           x64_ymm_store(s,x64_xmm_tmp0,dst,0);
-          x64_store_result_gpr(s,a,L,i,dst);
-          break;
-        }
-        case AIR_X64_V256_CMP : {
-          unsigned dst = x64_read_gpr(s,f,a,L,v->a,L->tmp0);
-          unsigned lhs = x64_read_gpr(s,f,a,L,v->b,L->tmp1);
-          unsigned rhs = x64_read_gpr(s,f,a,L,v->c,L->tmp2);
-          unsigned x = x64_xmm_tmp0, y = x64_xmm_tmp1;
-          x64_ymm_load(s,x,lhs,0);
-          x64_ymm_load(s,y,rhs,0);
-          if (v->aux<3) {
-            x64_ymm_op(s,x,x,y,1,0x74u+(unsigned)v->aux); /* vpcmpeq{b,w,d} */
-          } else if (v->aux<6) {
-            x64_ymm_op(s,y,y,x,1,0x64u+(unsigned)(v->aux-3)); /* b > a */
-            x64_ymm_op(s,x,x,x,1,0x76); /* all ones */
-            x64_ymm_op(s,x,y,x,1,0xef); /* !(b > a) */
-          } else if (v->aux<9) {
-            x64_ymm_op(s,x,x,y,1,0x64u+(unsigned)(v->aux-6)); /* vpcmpgt{b,w,d} */
-          } else if (v->aux==9) {
-            x64_vex256_map(s,x,x,y,1,2);
-            x64_put(s,0x29,1); /* vpcmpeqq */
-            x64_put(s,(uint8_t)(0xc0u|((x&7u)<<3)|(y&7u)),1);
-          } else {
-            s->failed = 1;
-            break;
-          }
-          x64_ymm_store(s,x,dst,0);
           x64_store_result_gpr(s,a,L,i,dst);
           break;
         }
@@ -4032,34 +4009,6 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
               }
             }
           }
-          x64_store_result_gpr(s,a,L,i,dst);
-          break;
-        }
-        case AIR_X64_V128_CMP : {
-          unsigned dst = x64_read_gpr(s,f,a,L,v->a,L->tmp0);
-          unsigned lhs = x64_read_gpr(s,f,a,L,v->b,L->tmp1);
-          unsigned rhs = x64_read_gpr(s,f,a,L,v->c,L->tmp2);
-          unsigned x = x64_xmm_tmp0, y = x64_xmm_tmp1;
-          x64_movdqu_ldst(s,x,lhs,0,0);
-          x64_movdqu_ldst(s,y,rhs,0,0);
-          if (v->aux<3)x64_pd_op(s,0x74+v->aux,x,y); /* PCMPEQ{B,W,D} */
-          else if (v->aux<6) {
-            /* Signed a >= b is the bitwise complement of b > a. */
-            x64_pd_op(s,0x64+v->aux-3,y,x);
-            x64_pd_op(s,0x76,x,x);
-            x64_pd_op(s,0xef,y,x);
-            x = y;
-          } else if (v->aux<9) {
-            x64_pd_op(s,0x64+v->aux-6,x,y); /* PCMPGT{B,W,D} */
-          } else if (v->aux==9) {
-            x64_pd_op(s,0x76,x,y); /* pcmpeqd */
-            x64_pd_op_imm(s,0x70,y,x,0xb1); /* pshufd swap 32b halves */
-            x64_pd_op(s,0xdb,x,y); /* pand */
-          } else {
-            s->failed = 1;
-            break;
-          }
-          x64_movdqu_ldst(s,x,dst,0,1);
           x64_store_result_gpr(s,a,L,i,dst);
           break;
         }

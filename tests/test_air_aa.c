@@ -561,10 +561,10 @@ static void test_private_dse_read_boundary(void) {
     assert(air_valid(&f) && (v[4].op==AIR_STORE)==(int)observes);
     air_aa_facts_dispose(&aa);
   }
-  assert(air_op_may_read_memory(AIR_MEMCHR) && air_op_may_read_memory(AIR_CUSE));
-  assert(air_op_may_read_memory(AIR_X64_V256_MOVEMASK) && air_op_may_read_memory(AIR_SVEC_LOAD));
-  assert(air_op_may_read_memory(AIR_BYTE_XLAT) && air_op_may_read_memory(AIR_OP_COUNT));
-  assert(!air_op_may_read_memory(AIR_MUL) && !air_op_may_read_memory(AIR_PREFETCH));
+  assert(air_mode_may_read_memory(AIR_MEMCHR,0) && air_mode_may_read_memory(AIR_CUSE,0));
+  assert(air_mode_may_read_memory(AIR_X64_V256_MOVEMASK,0) && air_mode_may_read_memory(AIR_SVEC_LOAD,0));
+  assert(air_mode_may_read_memory(AIR_BYTE_XLAT,0) && air_mode_may_read_memory(AIR_OP_COUNT,0));
+  assert(!air_mode_may_read_memory(AIR_MUL,0) && !air_mode_may_read_memory(AIR_PREFETCH,0));
 }
 /* The e-graph folds p + 0, placing a later p argument at the ID which
  * formerly named restrict q. Using q's old root would let an 8-byte load

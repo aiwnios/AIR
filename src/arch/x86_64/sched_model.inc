@@ -95,13 +95,11 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
   [AIR_V256_FMADD_RR] = {4, 1, 1, UNIT_FP},
   [AIR_VEC_CMP_MASK] = {4, 2, 1, UNIT_FP},
   [AIR_V128_BIN_MEM] = {5, 2, 1, UNIT_MEM},
-  [AIR_X64_V128_CMP] = {1, 1, 1, UNIT_FP},
   [AIR_X64_V128_MOVEMASK] = {3, 4, 1, UNIT_FP},
   [AIR_X64_V128_SHR_BYTES] = {1, 2, 2, UNIT_FP},
   [AIR_X64_V128_MOVNTDQ] = {4, 4, 1, UNIT_MEM},
   [AIR_V128_LANE_MEM] = {5, 2, 1, UNIT_MEM},
   [AIR_V256_LANE_MEM] = {5, 2, 1, UNIT_MEM},
-  [AIR_X64_V256_CMP] = {1, 1, 1, UNIT_MEM},
   [AIR_X64_V256_MOVEMASK] = {3, 4, 1, UNIT_FP},
   [AIR_V128_FMA_ACCUM_MEM] = {5, 2, 1, UNIT_MEM},
   /* Block moves/copies (rep movs/stos or unrolled; size in imm). */
@@ -126,8 +124,10 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
 };
 
 /* Word-family operation cost model (explicit BMI CTZ has separate encoding). */
-static const AirSchedOpCost agner_word_x64[AIR_WORD_COST_COUNT] = {
+static const AirSchedOpCost agner_mode_x64[AIR_MODE_COST_COUNT] = {
   [AIR_WORD_OP_POPCNT]={3,4,1,UNIT_ALU},[AIR_WORD_OP_CTZ]={2,2,2,UNIT_ALU},
   [AIR_WORD_OP_BSR]={1,1,1,UNIT_ALU},[AIR_WORD_OP_ROR]={1,1,1,UNIT_ALU},
-  [AIR_WORD_COST_BMI_CTZ]={1,1,1,UNIT_ALU}
+  [AIR_WORD_COST_BMI_CTZ]={1,1,1,UNIT_ALU},
+  [AIR_MODE_COST_CMP_LE128]={1,1,1,UNIT_FP},
+  [AIR_MODE_COST_CMP_LE256]={1,1,1,UNIT_MEM}
 };

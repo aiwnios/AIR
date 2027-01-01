@@ -15,7 +15,9 @@ typedef enum {
   AIR_OP_MEM_BARRIER
 } AirOpMemClass;
 
-static inline AirOpMemClass air_op_mem_class(AirOp op) {
+static inline AirOpMemClass air_mode_mem_class(AirOp op, int aux) {
+  if ((op == AIR_V128_LANE_MEM) & air_lane_mem_le((unsigned)aux))
+    return AIR_OP_MEM_BARRIER;
   switch (op) {
   case AIR_LOAD:
   case AIR_SVEC_LOAD:
@@ -37,7 +39,6 @@ static inline AirOpMemClass air_op_mem_class(AirOp op) {
   case AIR_V128_BIN_RR:
   case AIR_V128_LANE_MEM:
   case AIR_V256_LANE_MEM:
-  case AIR_X64_V256_CMP:
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM:
 #endif
@@ -61,7 +62,6 @@ static inline AirOpMemClass air_op_mem_class(AirOp op) {
   case AIR_X64_SEG_STORE:
   case AIR_X64_ATOMIC_EXCHANGE:
   case AIR_X64_ATOMIC_LOAD:
-  case AIR_X64_V128_CMP:
   case AIR_X64_V128_MOVEMASK:
   case AIR_X64_V128_SHR_BYTES:
   case AIR_X64_V128_MOVNTDQ:
@@ -106,18 +106,22 @@ static inline AirOpMemClass air_op_mem_class(AirOp op) {
   }
 }
 
+static inline AirOpMemClass air_value_mem_class(const AirValue *v) {
+  return air_mode_mem_class(v->op,v->aux);
+}
+
 /* No store can be shown dead across an unmodeled read. The register-only
  * FP and scheduling fences below order instructions without observing the
  * private frame. Ordinary GPR/FP ops and nonfaulting prefetch stay cheap;
  * an unknown opcode inherits the conservative barrier default. */
-static inline int air_op_may_read_memory(AirOp op) {
+static inline int air_mode_may_read_memory(AirOp op, int aux) {
   switch (op) {
   case AIR_FMA: case AIR_V256_FMADD_RR: case AIR_SVEC_FMADD:
   case AIR_X64_PAUSE: case AIR_C_REG_GUARD: case AIR_PIN_GET: case AIR_PIN_SET:
   case AIR_STACK_SAVE: case AIR_STACK_RESTORE:
     return 0;
   default: {
-    AirOpMemClass k = air_op_mem_class(op);
+    AirOpMemClass k = air_mode_mem_class(op,aux);
     return k == AIR_OP_MEM_LOAD || k == AIR_OP_MEM_RMW || k == AIR_OP_MEM_BARRIER;
   }
   }

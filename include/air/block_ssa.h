@@ -577,8 +577,9 @@ typedef struct {
   unsigned homes, forwards, copies_dead, phi_copies, split_blocks, reg_phis;
 } AirVSsaStats;
 
-static int air_vssa_is_vector(AirOp op) {
-  return op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM;
+static int air_vssa_is_vector(const AirValue *v) {
+  return (v->op == AIR_V128_BIN_MEM) |
+         ((v->op == AIR_V128_LANE_MEM) & !air_lane_mem_le((unsigned)v->aux));
 }
 
 static int air_vssa_home(const AirFunction *f, unsigned id,
@@ -597,7 +598,7 @@ static int air_vssa_copy(const AirFunction *f, const AirValue *v,
     if (v->aux != AIR_VEC_OR) return 0;
   } else if (v->op == AIR_V128_LANE_MEM) {
     if ((v->aux & AIR_LANE_ACCUMULATE) ||
-        ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE) != AIR_LANE_OR) return 0;
+        (air_lane_mem_kind((unsigned)v->aux)) != AIR_LANE_OR) return 0;
   } else return 0;
   int lhs = air_vssa_home(f, v->b, homes, nh);
   int rhs = air_vssa_home(f, v->c, homes, nh);
@@ -630,7 +631,7 @@ static void air_vssa_transfer(AirFunction *f, unsigned block, uint8_t *state,
   const AirBlock *b = &f->block[block];
   for (unsigned i = b->start; i < b->end; ++i) {
     AirValue *v = &f->v[i];
-    if (!air_vssa_is_vector(v->op)) continue;
+    if (!air_vssa_is_vector(v)) continue;
     unsigned *reads[2] = {&v->b, &v->c};
     for (unsigned j = 0; j < 2; ++j) {
       int r = air_vssa_home(f, *reads[j], homes, nh);
@@ -662,11 +663,12 @@ static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *
   unsigned nh = 0;
   for (unsigned i = 0; i < f->nv; ++i) {
     AirValue *v = &f->v[i];
-    if (v->op == AIR_V256_LANE_MEM) return stats; /* 16-byte home model */
+    if ((v->op == AIR_V256_LANE_MEM) & !air_lane_mem_le((unsigned)v->aux))
+      return stats; /* 16-byte home model; explicit LE compare stays opaque */
     if (v->op == AIR_V128_LANE_MEM &&
-        (((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_ADD64 || ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_MUL32))
+        ((air_lane_mem_kind((unsigned)v->aux))==AIR_LANE_PAIR_ADD64 || (air_lane_mem_kind((unsigned)v->aux))==AIR_LANE_PAIR_MUL32))
       return stats; /* implicit destination + both sources, not ordinary binary RMW */
-    if (!air_vssa_is_vector(v->op)) continue;
+    if (!air_vssa_is_vector(v)) continue;
     unsigned operands[3] = {v->a, v->b, v->c};
     for (unsigned j = 0; j < 3; ++j) {
       const AirValue *o = &f->v[operands[j]];
@@ -687,7 +689,7 @@ static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *
     for (int j = 0; j < arity; ++j) {
       int h = air_vssa_home(f, operands[j], homes, nh);
       if (h < 0) continue;
-      if (!air_vssa_is_vector(v->op)) return stats;
+      if (!air_vssa_is_vector(v)) return stats;
     }
   }
   for (unsigned k = 0; k < f->nb; ++k)
@@ -771,7 +773,7 @@ static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *
       unsigned read = UINT_MAX;
       for (unsigned i = f->block[merge].start; i < f->block[merge].end && valid; ++i) {
         const AirValue *v = &f->v[i];
-        if (!air_vssa_is_vector(v->op)) continue;
+        if (!air_vssa_is_vector(v)) continue;
         int r;
         if ((r = air_vssa_home(f, v->b, homes, nh)) == (int)phi_home ||
             (r = air_vssa_home(f, v->c, homes, nh)) == (int)phi_home ||
@@ -862,7 +864,7 @@ static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *
       const AirBlock *b = &f->block[k];
       for (unsigned i = b->end; i-- > b->start;) {
         AirValue *v = &f->v[i];
-        if (!air_vssa_is_vector(v->op)) continue;
+        if (!air_vssa_is_vector(v)) continue;
         int d = air_vssa_home(f, v->a, homes, nh);
         unsigned src;
         int copy = air_vssa_copy(f, v, homes, nh, &src);

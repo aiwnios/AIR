@@ -10,7 +10,6 @@ static int x64_op_requires_sse(AirOp op) {
     case AIR_V128_LANE_MEM :
     case AIR_V128_FMA_ACCUM_MEM :
     case AIR_V256_LANE_MEM :
-    case AIR_X64_V256_CMP :
     case AIR_X64_V256_MOVEMASK :
     case AIR_V128_LOAD :
     case AIR_V128_STORE :
@@ -21,7 +20,7 @@ static int x64_op_requires_sse(AirOp op) {
     case AIR_VEC_CMP_MASK :
     return 1;
     default :
-    return op >= AIR_X64_V128_CMP && op <= AIR_X64_V128_MOVNTDQ;
+    return op >= AIR_X64_V128_MOVEMASK && op <= AIR_X64_V128_MOVNTDQ;
   }
 }
 

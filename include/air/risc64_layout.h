@@ -3927,9 +3927,10 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     risc_word(s, 0x3d800000u | (x << 5) | 28u); /* str q28, [x] */
     break;
   case AIR_V128_LANE_MEM: {
+    if (air_lane_mem_le((unsigned)v->aux)) return 0;
     if (s->rv) {
       if (!(l->f->target_features & AIR_FEATURE_RV_V)) return 0;
-      unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+      unsigned lane = air_lane_mem_kind((unsigned)v->aux);
       int acc = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
       unsigned width = (unsigned)v->imm;
       if (width != 1u && width != 2u && width != 4u && width != 8u) return 0;
@@ -3986,7 +3987,7 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
       break;
     }
     /* v28-v30 are caller-saved NEON scratch registers (outside scalar v16-v23). */
-    unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+    unsigned lane = air_lane_mem_kind((unsigned)v->aux);
     int acc = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
     unsigned width = (unsigned)v->imm;
     if (lane == AIR_LANE_SPLAT) {

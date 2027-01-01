@@ -93,7 +93,6 @@ AIR_OPCODE(AIR_X64_SEG_STORE, x64_seg_store) /* aux = width */
 AIR_OPCODE(AIR_X64_ATOMIC_EXCHANGE, x64_atomic_exchange) /* a = addr, b = val, aux = width; returns old raw bits */
 AIR_OPCODE(AIR_X64_ATOMIC_LOAD, x64_atomic_load) /* a = addr, aux = width; returns raw bits */
 /* SSE2 128-bit memory forms; operands are unaligned-capable addresses. */
-AIR_OPCODE(AIR_X64_V128_CMP, x64_v128_cmp) /* a=dst, b=lhs, c=rhs, aux=eq8/16/32 or signed-ge8/16/32 (0..5) */
 AIR_OPCODE(AIR_X64_V128_MOVEMASK, x64_v128_movemask) /* a=src, result has one bit per byte */
 AIR_OPCODE(AIR_X64_V128_SHR_BYTES, x64_v128_shr_bytes) /* a=dst, b=src, aux=byte count */
 /* Aligned 16-byte non-temporal store from the unaligned-capable source. */
@@ -126,7 +125,6 @@ AIR_OPCODE(AIR_V256_LANE_MEM, v256_lane_mem)
 /* 256-bit AVX2 compare/movemask pair for mask-producing loops. cmp writes a
  * 32-byte lane mask (a=dst, b=lhs, c=rhs, aux=eq8/16/32); movemask reads 32
  * bytes (a=src) and returns one bit per byte. */
-AIR_OPCODE(AIR_X64_V256_CMP, x64_v256_cmp)
 AIR_OPCODE(AIR_X64_V256_MOVEMASK, x64_v256_movemask)
 /* Register-carried 128-bit values for vector SSA: load a 16-byte home into an
  * XMM value, store it back, or combine two XMM values into a memory home

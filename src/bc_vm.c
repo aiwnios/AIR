@@ -386,12 +386,17 @@ static void vm_v128_bin(unsigned aux, const uint8_t *lhs, const uint8_t *rhs,
 
 static void vm_vec_lane(unsigned aux, unsigned width, unsigned bytes,
                         const uint8_t *base, const uint8_t *rhs, uint8_t *dst) {
-  unsigned lane = aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+  unsigned lane = air_lane_mem_kind(aux);
   uint64_t mask = width == 8 ? ~UINT64_C(0) : (UINT64_C(1) << (width * 8)) - 1;
   for (unsigned off = 0; off < bytes; off += width) {
     uint64_t x = 0, y = 0, r;
-    memcpy(&x, base + off, width);
-    memcpy(&y, rhs + off, width);
+    if (air_lane_mem_le(aux)) {
+      x = read_le(base + off, width);
+      y = read_le(rhs + off, width);
+    } else {
+      memcpy(&x, base + off, width);
+      memcpy(&y, rhs + off, width);
+    }
     switch (lane) {
     case AIR_LANE_AND: r = x & y; break;
     case AIR_LANE_ANDN: r = (~x) & y; break;
@@ -442,7 +447,8 @@ static void vm_vec_lane(unsigned aux, unsigned width, unsigned bytes,
       r = lane == AIR_LANE_MIN_U ? (x < y ? x : y) : (x > y ? x : y);
       break;
     }
-    memcpy(dst + off, &r, width);
+    if (air_lane_mem_le(aux)) memset(dst + off, r ? 0xff : 0, width);
+    else memcpy(dst + off, &r, width);
   }
 }
 
@@ -454,26 +460,6 @@ static void vm_v128_lane(unsigned aux, unsigned width, const uint8_t *base,
 static void vm_v256_lane(unsigned aux, unsigned width, const uint8_t *base,
                          const uint8_t *rhs, uint8_t *dst) {
   vm_vec_lane(aux, width, 32, base, rhs, dst);
-}
-
-static void vm_v128_cmp(unsigned aux, const uint8_t *lhs, const uint8_t *rhs,
-                        uint8_t *dst) {
-  unsigned lane = aux == 9 ? 8u : (1u << (aux % 3u)); /* 1, 2, 4 or 8 bytes */
-  for (unsigned off = 0; off < 16; off += lane) {
-    int take;
-    if (aux < 3 || aux == 9) {
-      take = memcmp(lhs + off, rhs + off, lane) == 0;
-    } else if (aux < 6) {
-      int64_t a = (int64_t)sign_extend(read_le(lhs + off, lane), lane);
-      int64_t b = (int64_t)sign_extend(read_le(rhs + off, lane), lane);
-      take = a >= b;
-    } else {
-      int64_t a = (int64_t)sign_extend(read_le(lhs + off, lane), lane);
-      int64_t b = (int64_t)sign_extend(read_le(rhs + off, lane), lane);
-      take = a > b;
-    }
-    memset(dst + off, take ? 0xff : 0, lane);
-  }
 }
 
 static uint64_t vm_v128_movemask(const uint8_t *src) {
@@ -2910,7 +2896,7 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         break;
       }
       case AIR_V128_LANE_MEM: {
-        unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+        unsigned lane = air_lane_mem_kind((unsigned)v->aux);
         if (lane == AIR_LANE_PAIR_ADD64 || lane == AIR_LANE_PAIR_MUL32) {
           /* Native-only experimental modes; do not silently interpret as min/max. */
           status = AIR_INTERPRET_UNSUPPORTED;
@@ -2957,7 +2943,7 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         break;
       }
       case AIR_V256_LANE_MEM: {
-        unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+        unsigned lane = air_lane_mem_kind((unsigned)v->aux);
         if (lane == AIR_LANE_SPLAT) {
           unsigned w = (unsigned)v->imm;
           uint8_t sbuf[8] = {0}, dbuf[32] = {0};
@@ -2998,36 +2984,11 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         x = a;
         break;
       }
-      case AIR_X64_V256_CMP: {
-        uint8_t lhs[32], rvec[32], out[32];
-        status = air_vm_read(vm, rhs, lhs, sizeof lhs);
-        if (status != AIR_INTERPRET_OK) goto cleanup;
-        status = air_vm_read(vm, c, rvec, sizeof rvec);
-        if (status != AIR_INTERPRET_OK) goto cleanup;
-        vm_v128_cmp((unsigned)v->aux, lhs, rvec, out);
-        vm_v128_cmp((unsigned)v->aux, lhs + 16, rvec + 16, out + 16);
-        status = air_vm_write(vm, a, out, sizeof out);
-        if (status != AIR_INTERPRET_OK) goto cleanup;
-        x = a;
-        break;
-      }
       case AIR_X64_V256_MOVEMASK: {
         uint8_t src[32];
         status = air_vm_read(vm, a, src, sizeof src);
         if (status != AIR_INTERPRET_OK) goto cleanup;
         x = vm_v128_movemask(src) | (vm_v128_movemask(src + 16) << 16);
-        break;
-      }
-      case AIR_X64_V128_CMP: {
-        uint8_t lhs[16], rvec[16], out[16];
-        status = air_vm_read(vm, rhs, lhs, sizeof lhs);
-        if (status != AIR_INTERPRET_OK) goto cleanup;
-        status = air_vm_read(vm, c, rvec, sizeof rvec);
-        if (status != AIR_INTERPRET_OK) goto cleanup;
-        vm_v128_cmp((unsigned)v->aux, lhs, rvec, out);
-        status = air_vm_write(vm, a, out, sizeof out);
-        if (status != AIR_INTERPRET_OK) goto cleanup;
-        x = a;
         break;
       }
       case AIR_X64_V128_MOVEMASK: {

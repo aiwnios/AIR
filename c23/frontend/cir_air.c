@@ -1504,8 +1504,10 @@ static unsigned lower(Fn *s,const CirInst *i) {
   case CIR_VECTOR_CMP:case CIR_VECTOR_SHR_BYTES:{
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"x86-64 SIMD intrinsic is not supported for this target");
     unsigned dst=frame(s,16,16);
-    unsigned out=put(s,i->op==CIR_VECTOR_CMP?AIR_X64_V128_CMP:AIR_X64_V128_SHR_BYTES,
-                     AIR_U64,dst,a,(int)i->imm,0);
+    unsigned out=put(s,i->op==CIR_VECTOR_CMP?AIR_V128_LANE_MEM:AIR_X64_V128_SHR_BYTES,
+                     AIR_U64,dst,a,i->op==CIR_VECTOR_CMP?
+                       (int)(air_lane_compare_kind((unsigned)i->imm)|AIR_LANE_MEM_LE):(int)i->imm,
+                     i->op==CIR_VECTOR_CMP?air_lane_compare_width((unsigned)i->imm):0);
     if(i->op==CIR_VECTOR_CMP)s->f.v[out].c=b;
     return out;
   }

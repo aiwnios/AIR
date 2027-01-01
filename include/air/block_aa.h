@@ -664,10 +664,14 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
     case AIR_MEMCMP_SMALL:
     case AIR_MEMCHR:
     case AIR_V128_BIN_MEM:
+      continue;
     case AIR_V128_LANE_MEM:
+      if (air_lane_mem_le((unsigned)v->aux)) {
+        aa_mark_escaped(&fa,v->a); aa_mark_escaped(&fa,v->b); aa_mark_escaped(&fa,v->c);
+      }
+      continue;
     case AIR_V128_FMA_ACCUM_MEM:
     case AIR_V256_LANE_MEM:
-    case AIR_X64_V256_CMP:
 #if AIR_EXPERIMENTAL_E2K_PACKED
     case AIR_V128_ARITH_MEM:
 #endif
@@ -1096,7 +1100,7 @@ static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
 
 /* Value-specific refinement of the opcode-level conservative fallback. */
 static inline int aa_dse_unmodeled_read(const AirFunction *f, const AirValue *v) {
-  return air_op_may_read_memory(v->op) &&
+  return air_mode_may_read_memory(v->op,v->aux) &&
          (v->op != AIR_RAW_ASM || air_value_memory_barrier(f, v));
 }
 
@@ -1903,7 +1907,7 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
       } else if ((f->x64_opt_flags & AIR_X64_OPT_VECTOR_AA) &&
                  (v->op == AIR_V128_STORE || v->op == AIR_V128_BIN_RR ||
                   v->op == AIR_V128_BIN_MEM || v->op == AIR_V128_LANE_MEM ||
-                  v->op == AIR_V256_LANE_MEM || v->op == AIR_X64_V256_CMP ||
+                  v->op == AIR_V256_LANE_MEM ||
                   v->op == AIR_V128_FMA_ACCUM_MEM ||
                   v->op == AIR_MEMSET_SMALL || v->op == AIR_MEMCPY_SMALL)) {
         AirAaAccess wrds[3], wwr;

@@ -218,8 +218,7 @@ static inline int x64_op_uses_ymm(const AirFunction *f, const AirValue *v) {
       (v->op == AIR_V128_STORE && v->b < f->nv && air_val_vec_bytes(&f->v[v->b]) >= 32u) ||
       ((v->op == AIR_VEC_CMP_MASK || v->op == AIR_SVEC_REDUCE) &&
        v->a < f->nv && air_val_vec_bytes(&f->v[v->a]) >= 32u) ||
-      v->op == AIR_V256_LANE_MEM || v->op == AIR_X64_V256_CMP ||
-      v->op == AIR_X64_V256_MOVEMASK)
+      v->op == AIR_V256_LANE_MEM || v->op == AIR_X64_V256_MOVEMASK)
   return 1;
   if (v->op == AIR_VSET && v->imm < f->nvars &&
       air_var_vec_bytes(&f->vars[v->imm]) >= 32u)
@@ -244,7 +243,7 @@ static inline int x64_op_uses_legacy_sse(const AirFunction *f, const AirValue *v
     case AIR_V128_LOAD : case AIR_V128_STORE : case AIR_V128_BIN_RR :
     case AIR_V128_LANE_RR : case AIR_V128_SPLAT_RR : case AIR_VEC_CMP_MASK :
     case AIR_V128_BIN_MEM : case AIR_V128_LANE_MEM : case AIR_V128_FMA_ACCUM_MEM :
-    case AIR_X64_V128_CMP : case AIR_X64_V128_MOVEMASK :
+    case AIR_X64_V128_MOVEMASK :
     case AIR_X64_V128_SHR_BYTES : case AIR_X64_V128_MOVNTDQ :
     case AIR_MEMCPY_SMALL : case AIR_MEMSET_SMALL : case AIR_MEMCMP_SMALL :
     case AIR_CALL : case AIR_RAW_ASM :

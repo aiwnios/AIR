@@ -65,18 +65,24 @@ typedef struct {
   /* Optional borrowed per-function analysis cache (air/pass_state.h).
    * NULL keeps standalone rebuild behavior. */
   struct AirPassState *pass_state;
-  /* Optional static word-family costs, indexed by AirWordBuiltinKind plus
-   * the explicit BMI CTZ encoding slot. Rebuild public model consumers. */
-  const AirSchedOpCost *word_costs;
+  /* Optional static semantic-mode costs, indexed by the shared mode IDs below. Rebuild public model consumers. */
+  const AirSchedOpCost *mode_costs;
 } AirSchedTarget;
 enum { AIR_WORD_COST_BMI_CTZ = AIR_WORD_OP_COUNT,
-       AIR_WORD_COST_COUNT = AIR_WORD_OP_COUNT+1 };
+       AIR_MODE_COST_CMP_LE128 = AIR_WORD_OP_COUNT+1,
+       AIR_MODE_COST_CMP_LE256 = AIR_WORD_OP_COUNT+2,
+       AIR_MODE_COST_COUNT = AIR_WORD_OP_COUNT+3 };
 static inline AirSchedOpCost air_sched_value_cost(const AirSchedTarget *t,const AirValue *v) {
   if(!t)return (AirSchedOpCost){0};
-  if(v->op==AIR_WORD_BUILTIN&&t->word_costs){
-    unsigned k=air_word_builtin_requires_bmi(v->aux)?AIR_WORD_COST_BMI_CTZ:
-      (unsigned)air_word_builtin_kind(v->aux);
-    if(k<AIR_WORD_COST_COUNT&&t->word_costs[k].lat)return t->word_costs[k];
+  if(t->mode_costs){
+    unsigned k=AIR_MODE_COST_COUNT;
+    if(v->op==AIR_WORD_BUILTIN && air_word_builtin_mode_valid(v->aux))
+      k=air_word_builtin_requires_bmi(v->aux)?AIR_WORD_COST_BMI_CTZ:
+        (unsigned)air_word_builtin_kind(v->aux);
+    else if(((v->op==AIR_V128_LANE_MEM)|(v->op==AIR_V256_LANE_MEM)) &
+            air_lane_mem_le((unsigned)v->aux))
+      k=v->op==AIR_V128_LANE_MEM?AIR_MODE_COST_CMP_LE128:AIR_MODE_COST_CMP_LE256;
+    if(k<AIR_MODE_COST_COUNT&&t->mode_costs[k].lat)return t->mode_costs[k];
   }
   return t->op_costs?t->op_costs[v->op]:(AirSchedOpCost){0};
 }
