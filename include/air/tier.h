@@ -342,9 +342,10 @@ typedef struct AirTierEntry AirTierEntry;
 /* Return 1 if `target` supports multi-arch tiered JIT emission, 0 otherwise. */
 int air_tier_supported(AirTarget target);
 
-/* Deep-clone all owned arrays of `src` into `dst`. Non-owning callbacks and PGO
- * pointers are cleared so the snapshot can safely outlive the frontend context.
- * Returns 1 on success, 0 on OOM. */
+/* Deep-clone owned arrays into a fresh snapshot (src and dst must differ).
+ * Scoped callbacks, PGO, hazard certificates and provider result leases are
+ * cleared. Any explicit abi_profile remains borrowed; its owner must keep it
+ * alive for the snapshot's lifetime. Returns 1 on success, 0 on failure. */
 int air_function_clone(const AirFunction *src, AirFunction *dst);
 
 /* Free all arrays owned by `f` and zero the struct. */

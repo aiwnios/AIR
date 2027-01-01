@@ -1122,6 +1122,28 @@ void air_relocs_dispose(AirRelocs *relocs) {
   *relocs = (AirRelocs){0};
 }
 
+void air_function_free(AirFunction *f) {
+  if (!f) return;
+  free(f->v);
+  free(f->block);
+  free(f->switches);
+  free(f->switch_cases);
+  free(f->vars);
+  free(f->calls);
+  free(f->call_args);
+  if (f->asms) {
+    for (unsigned i = 0; i < f->nasms; i++)
+      free((void *)f->asms[i].bytes);
+    free(f->asms);
+  }
+  free(f->param_f64);
+  free(f->param_restrict);
+  free((void *)f->param_stack);
+  free(f->obj_facts);
+  free(f->call_effects);
+  memset(f, 0, sizeof *f);
+}
+
 static void *copy_array(const void *src, size_t count, size_t stride) {
   if (!count || !src || count > SIZE_MAX / stride) return NULL;
   size_t bytes = count * stride;
@@ -1130,9 +1152,19 @@ static void *copy_array(const void *src, size_t count, size_t stride) {
   return p;
 }
 
-int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out) {
-  if (!compile_inputs_valid(f, out, 0) || (!f->skip_verify && !air_valid(f))) return 0;
-  AirFunction w = *f;
+typedef enum {
+  AIR_CLONE_SYNC,      /* Synchronous compile: caller observer context remains live. */
+  AIR_CLONE_DEFERRED   /* Snapshot: outlives the original compilation frame. */
+} AirCloneLifetime;
+
+/* One owner for every cloned array and its failure cleanup.  Deferred clones
+ * drop scoped callbacks/analysis; same-call clones retain live observers.
+ * A new function owner cannot inherit a provider's generation-scoped rows,
+ * even when its value and block counts happen to match. */
+static int air_function_clone_owned(const AirFunction *src, AirFunction *dst,
+                                    AirCloneLifetime lifetime) {
+  if (!src || !dst || src == dst) return 0;
+  AirFunction w = *src;
   w.v = NULL; w.vcap = 0;
   w.block = NULL; w.bcap = 0;
   w.switches = NULL; w.switchcap = 0;
@@ -1146,88 +1178,98 @@ int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out
   w.param_stack = NULL;
   w.obj_facts = NULL; w.obj_fact_cap = 0;
   w.call_effects = NULL; w.call_effect_cap = 0;
+  w.precomputed_interf = NULL; w.precomputed_interf_nv = 0;
+  w.precomputed_ssa = NULL; w.precomputed_ssa_nb = 0; w.precomputed_ssa_nv = 0;
+  if (lifetime == AIR_CLONE_DEFERRED) {
+    /* Non-owning frontend callbacks, stats, and PGO pointers must not outlive
+     * the initial compilation frame across deferred Tier 1 / Tier 2 compiles. */
+    w.x64_opt_stats = NULL;
+    /* A deferred compilation has a new code address, not the C ELF entry. */
+    w.x64_opt_flags &= ~(uint32_t)(AIR_OPT_FEATURES | AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH | AIR_X64_OPT_LABEL_SCHED | AIR_X64_OPT_LABEL_COMBINE | AIR_OPT_CROSS_SNAPSHOTS);
+    w.x64_icache_entry_align = 0;
+    w.features=(AirFeatures){0};
+    w.source_hints=NULL; /* borrowed only during synchronous native compilation */
+    w.x64_icache_tuning=(AirX64IcacheTuning){0};
+    w.c_void_result=0;
+    w.c_fp_literals=0;
+    w.x64_cfi = NULL;
+    w.x64_cfi_context = NULL;
+    w.x64_debug = NULL;
+    w.x64_debug_context = NULL;
+    w.x64_place_raw = NULL;
+    w.x64_place_raw_context = NULL;
+    w.e2k_stats = NULL;
+    w.e2k_blocks = NULL;
+    w.block_counts = NULL;
+    w.branch_prob = NULL;
+    /* Certificate storage is caller-owned host memory that RISC scheduling
+     * dereferences; a deferred Tier-1/Tier-2 compile must not reach it after
+     * the frontend context is gone.  (bc_base/bc_span/bc_shadow/bc_fail_fn are
+     * guest addresses embedded in generated code, not host pointers, so they
+     * are copied and remain the caller's responsibility.) */
+    w.cir_hazard_certs = NULL;
+    w.ncir_hazard_certs = 0;
+    /* abi_profile is intentionally retained, unlike the borrowed pointers
+     * above: it is explicit calling-convention state (argument registers and
+     * stack slots) that tier installs/snapshots and link-index clones rely on,
+     * and it takes precedence over the TLS and target-native ABI defaults. */
+  }
 
-  int ok = 1;
-  if (f->nv) {
-    w.v = copy_array(f->v, f->nv, sizeof *f->v);
-    w.vcap = f->nv;
-    ok &= w.v != NULL;
-  }
-  if (ok && f->nb) {
-    w.block = copy_array(f->block, f->nb, sizeof *f->block);
-    w.bcap = f->nb;
-    ok &= w.block != NULL;
-  }
-  if (ok && f->nswitches) {
-    w.switches = copy_array(f->switches, f->nswitches, sizeof *f->switches);
-    w.switchcap = f->nswitches;
-    ok &= w.switches != NULL;
-  }
-  if (ok && f->nswitch_cases) {
-    w.switch_cases = copy_array(f->switch_cases, f->nswitch_cases, sizeof *f->switch_cases);
-    w.switch_casecap = f->nswitch_cases;
-    ok &= w.switch_cases != NULL;
-  }
-  if (ok && f->nvars) {
-    w.vars = copy_array(f->vars, f->nvars, sizeof *f->vars);
-    w.varcap = f->nvars;
-    ok &= w.vars != NULL;
-  }
-  if (ok && f->ncalls) {
-    w.calls = copy_array(f->calls, f->ncalls, sizeof *f->calls);
-    w.callcap = f->ncalls;
-    ok &= w.calls != NULL;
-  }
-  if (ok && f->ncall_args) {
-    w.call_args = copy_array(f->call_args, f->ncall_args, sizeof *f->call_args);
-    w.call_argcap = f->ncall_args;
-    ok &= w.call_args != NULL;
-  }
-  if (ok && f->argc) {
-    if (f->param_f64) {
-      w.param_f64 = copy_array(f->param_f64, f->argc, sizeof *f->param_f64);
-      w.param_cap = f->argc;
-      ok &= w.param_f64 != NULL;
-    }
-    if (ok && f->param_restrict) {
-      w.param_restrict = copy_array(f->param_restrict, f->argc,
-                                   sizeof *f->param_restrict);
-      ok &= w.param_restrict != NULL;
-    }
-    if (ok && f->param_stack) {
-      w.param_stack = copy_array(f->param_stack, f->argc, sizeof *f->param_stack);
-      ok &= w.param_stack != NULL;
+#define AIR_CLONE_ARRAY(field, count, cap) do { \
+  if (w.count) { \
+    w.field = copy_array(src->field, w.count, sizeof *w.field); \
+    if (!w.field) goto fail; \
+    w.cap = w.count; \
+  } \
+} while (0)
+  AIR_CLONE_ARRAY(v, nv, vcap);
+  AIR_CLONE_ARRAY(block, nb, bcap);
+  AIR_CLONE_ARRAY(switches, nswitches, switchcap);
+  AIR_CLONE_ARRAY(switch_cases, nswitch_cases, switch_casecap);
+  AIR_CLONE_ARRAY(vars, nvars, varcap);
+  AIR_CLONE_ARRAY(calls, ncalls, callcap);
+  AIR_CLONE_ARRAY(call_args, ncall_args, call_argcap);
+  AIR_CLONE_ARRAY(asms, nasms, asmcap);
+  if (w.asms) {
+    /* Clear each descriptor before any byte copy can fail. */
+    for (unsigned i = 0; i < w.nasms; i++) w.asms[i].bytes = NULL;
+    for (unsigned i = 0; i < w.nasms; i++) {
+      if (!src->asms[i].len) continue;
+      w.asms[i].bytes = copy_array(src->asms[i].bytes, src->asms[i].len, 1);
+      if (!w.asms[i].bytes) goto fail;
     }
   }
-  if (ok && f->nobj_facts && f->obj_facts) {
-    w.obj_facts = copy_array(f->obj_facts, f->nobj_facts, sizeof *f->obj_facts);
-    w.obj_fact_cap = f->nobj_facts;
-    ok &= w.obj_facts != NULL;
-  } else {
-    w.nobj_facts = 0;
+  if (src->param_f64) AIR_CLONE_ARRAY(param_f64, argc, param_cap);
+  if (w.argc && src->param_restrict) {
+    w.param_restrict = copy_array(src->param_restrict, w.argc, sizeof *w.param_restrict);
+    if (!w.param_restrict) goto fail;
   }
-  if (ok && f->ncall_effects && f->call_effects) {
-    w.call_effects = copy_array(f->call_effects, f->ncall_effects, sizeof *f->call_effects);
-    w.call_effect_cap = f->ncall_effects;
-    ok &= w.call_effects != NULL;
-  } else {
-    w.ncall_effects = 0;
+  if (w.argc && src->param_stack) {
+    w.param_stack = copy_array(src->param_stack, w.argc, sizeof *w.param_stack);
+    if (!w.param_stack) goto fail;
   }
-  if (ok && f->nasms) {
-    w.asms = copy_array(f->asms, f->nasms, sizeof *f->asms);
-    ok &= w.asms != NULL;
-    if (w.asms) {
-      w.nasms = f->nasms;
-      for (unsigned i = 0; i < f->nasms; i++) w.asms[i].bytes = NULL;
-      for (unsigned i = 0; ok && i < f->nasms; i++) {
-        if (!f->asms[i].len) continue;
-        if (!f->asms[i].bytes) { ok = 0; break; }
-        w.asms[i].bytes = copy_array(f->asms[i].bytes, f->asms[i].len, 1);
-        ok &= w.asms[i].bytes != NULL;
-      }
-    }
-  }
-  if (ok) ok = air_compile(target, &w, out);
+  if (!src->obj_facts) w.nobj_facts = 0;
+  if (!src->call_effects) w.ncall_effects = 0;
+  AIR_CLONE_ARRAY(obj_facts, nobj_facts, obj_fact_cap);
+  AIR_CLONE_ARRAY(call_effects, ncall_effects, call_effect_cap);
+#undef AIR_CLONE_ARRAY
+  *dst = w;
+  return 1;
+fail:
+  air_function_free(&w);
+  *dst = (AirFunction){0};
+  return 0;
+}
+
+int air_function_clone(const AirFunction *src, AirFunction *dst) {
+  return air_function_clone_owned(src, dst, AIR_CLONE_DEFERRED);
+}
+
+int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out) {
+  if (!compile_inputs_valid(f, out, 0) || (!f->skip_verify && !air_valid(f))) return 0;
+  AirFunction w;
+  if (!air_function_clone_owned(f, &w, AIR_CLONE_SYNC)) return 0;
+  int ok = air_compile(target, &w, out);
   air_function_free(&w);
   return ok;
 }

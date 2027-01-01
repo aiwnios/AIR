@@ -170,6 +170,15 @@ static void test_tier_supported_targets(void) {
   assert(st.alloc_count == 0);
 }
 
+static void clone_cfi_unused(void *ctx,size_t off,int reg,int delta) {
+  (void)ctx;(void)off;(void)reg;(void)delta;assert(!"deferred clone ran CFI");
+}
+static void clone_debug_unused(void *ctx,size_t off,unsigned id) {
+  (void)ctx;(void)off;(void)id;assert(!"deferred clone ran debug callback");
+}
+static void clone_raw_unused(void *ctx,unsigned index,size_t off,AirRawAsm *a) {
+  (void)ctx;(void)index;(void)off;(void)a;assert(!"deferred clone ran raw callback");
+}
 static void test_function_clone_and_free(void) {
   AirValue v[2] = {
     {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
@@ -191,6 +200,13 @@ static void test_function_clone_and_free(void) {
   uint32_t bcounts[2] = {10, 20};
   uint16_t bprob[2] = {32768, 0};
   AirX64OptStats opt_st = {0};
+  uint8_t restrict_args[1]={1};
+  AirObjFact facts[1]={{.offset=-16,.size=8}};
+  AirCallEffect effects[1]={{.flags=AIR_CALL_EFF_READONLY}};
+  AirAbiProfile abi;air_abi_profile_init_preset(AIR_ABI_SYSV,&abi);
+  AirSourceHints hints={0};
+  AirCirHazardCertificate cert={0};
+  uint64_t interf[1][4]={{0}},ssa[3][4]={{0}};
 
   AirFunction src = {
     .v = v, .nv = 2, .vcap = 2,
@@ -204,9 +220,21 @@ static void test_function_clone_and_free(void) {
     .param_f64 = pf64, .param_stack = pstack, .argc = 1, .param_cap = 1,
     .block_counts = bcounts, .branch_prob = bprob,
     .x64_opt_stats = &opt_st,
+    .param_restrict=restrict_args,
+    .obj_facts=facts,.nobj_facts=1,
+    .call_effects=effects,.ncall_effects=1,
+    .abi_profile=&abi,.source_hints=&hints,
+    .cir_hazard_certs=&cert,.ncir_hazard_certs=1,
+    .x64_cfi=clone_cfi_unused,.x64_cfi_context=&opt_st,
+    .x64_debug=clone_debug_unused,.x64_debug_context=&opt_st,
+    .x64_place_raw=clone_raw_unused,.x64_place_raw_context=&opt_st,
+    .precomputed_interf=interf,.precomputed_interf_nv=1,
+    .precomputed_ssa=ssa,.precomputed_ssa_nb=2,.precomputed_ssa_nv=1,
   };
 
   AirFunction dst = {0};
+  assert(!air_function_clone(&src,&src));
+  assert(src.v==v && src.asms==asms && src.precomputed_ssa==ssa);
   assert(air_function_clone(&src, &dst) == 1);
   assert(dst.v != src.v && dst.block != src.block);
   assert(dst.switches != src.switches && dst.switch_cases != src.switch_cases);
@@ -215,6 +243,14 @@ static void test_function_clone_and_free(void) {
   assert(dst.asms[0].bytes != src.asms[0].bytes);
   assert(dst.param_stack != src.param_stack);
   assert(dst.block_counts == NULL && dst.branch_prob == NULL && dst.x64_opt_stats == NULL);
+  assert(dst.param_restrict!=restrict_args && *dst.param_restrict==1);
+  assert(dst.obj_facts!=facts && dst.obj_facts[0].size==8 && dst.obj_fact_cap==1);
+  assert(dst.call_effects!=effects && dst.call_effects[0].flags==AIR_CALL_EFF_READONLY && dst.call_effect_cap==1);
+  assert(dst.abi_profile==&abi && !dst.source_hints && !dst.cir_hazard_certs && !dst.ncir_hazard_certs);
+  assert(!dst.x64_cfi&&!dst.x64_cfi_context&&!dst.x64_debug&&!dst.x64_debug_context);
+  assert(!dst.x64_place_raw&&!dst.x64_place_raw_context);
+  assert(!dst.precomputed_interf&&!dst.precomputed_interf_nv&&!dst.precomputed_ssa&&!dst.precomputed_ssa_nb&&!dst.precomputed_ssa_nv);
+  assert(src.precomputed_interf==interf && src.precomputed_ssa==ssa);
 
   v[1].imm = 777;
   sc[0].key = 999;
