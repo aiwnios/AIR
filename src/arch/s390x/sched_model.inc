@@ -1,5 +1,6 @@
 /* ---- IBM Z / s390x machine model (z15 / z16 Telum / z17 Telum II) ---- */
-static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT] = {
+[AIR_SCHED_COST_MODEL_S390X] = {
+.op = {
   [AIR_ARG] = {1, 1, 1, UNIT_ALU}, [AIR_IMM] = {1, 1, 1, UNIT_ALU},
   [AIR_COPY] = {1, 1, 1, UNIT_ALU}, [AIR_FRAME_ADDR] = {1, 1, 1, UNIT_ALU},
   [AIR_DATA_ADDR] = {1, 1, 1, UNIT_ALU}, [AIR_SHORT_ADDR] = {1, 1, 1, UNIT_ALU},
@@ -54,8 +55,9 @@ static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT] = {
   [AIR_CUSE] = {6, 6, 2, UNIT_MEM}, /* hardware CUSE 0xB257 */
   [AIR_STRCPY] = {4, 4, 2, UNIT_MEM}, /* hardware MVST 0xB255 */
   [AIR_BLIT_KEY8] = {4, 4, 2, UNIT_MEM}, /* 32B/iter VX VLM+VCEQB+VSEL+VSTM */
-};
+},
 
-static const AirSchedOpCost sched_mode_s390x[AIR_MODE_COST_COUNT] = {
+.mode = {
   [AIR_WORD_OP_POPCNT]={2,2,1,UNIT_ALU}
-};
+},
+},

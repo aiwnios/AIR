@@ -191,6 +191,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
                                const AirAaFacts *aa,
                                unsigned block_idx, unsigned win_lo,
                                unsigned win_hi, const AirSchedTarget *t,
+                               const AirSchedCostModel *costs,
                                const unsigned *block_last_use,
                                int bidirectional, int boost_exit,
                                SchedVarScratch *vs,
@@ -220,11 +221,12 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     }
     int live = !alloc || !alloc->last || alloc->last[gid] != 0;
     uint8_t lo = block_last_use[win_blk_off + i] > win_hi;
+    AirSchedOpCost cost=air_sched_value_cost(costs,v);
     nodes[i] = (SchedNode){
       .out_head = SCHED_NONE, .in_head = SCHED_NONE,
       .rem_uses = lo ? 1u : 0u,
-      .rc = value_reg_class(v, live), .unit = (uint8_t)op_unit(v, t),
-      .lat = (uint8_t)op_latency(v, t), .live_out = lo
+      .rc = value_reg_class(v, live), .unit = (uint8_t)op_unit(v, cost),
+      .lat = (uint8_t)op_latency(v, t, cost), .live_out = lo
     };
   }
 

@@ -48,44 +48,17 @@ enum {
   RC_FPR = 2, UNIT_ALU = 0, UNIT_FP = 1, UNIT_MEM = 2
 };
 
-/* Per-architecture pipeline latency/throughput tables, defined above op_latency(). */
-static const AirSchedOpCost agner_x64[AIR_OP_COUNT];
-static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT];
-static const AirSchedOpCost sched_costs_rv64[AIR_OP_COUNT];
-static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT];
-static const AirSchedOpCost sched_costs_e2k[AIR_OP_COUNT];
-
-static const AirSchedOpCost agner_mode_x64[AIR_MODE_COST_COUNT];
-static const AirSchedOpCost sched_mode_aarch64[AIR_MODE_COST_COUNT];
-static const AirSchedOpCost sched_mode_rv64[AIR_MODE_COST_COUNT];
-static const AirSchedOpCost sched_mode_s390x[AIR_MODE_COST_COUNT];
 AirSchedTarget air_sched_target_default(AirTarget target) {
   AirSchedTarget t;
   air_sched_target_init(&t);
   switch (target) {
     case AIR_TARGET_X64_SYSV :
-    /* AIR's x86-64 SysV linear-scan allocator keeps callee-saved GPRs for
-     * cross-block AirVars and reserves 3 scratch GPRs, leaving 5 volatile GPRs
-     * and 12 volatile XMMs for block-local SSA values before spilling begins. */
-    t.gpr_limit = 5;
-    t.fpr_limit = 12;
-    t.issue_width = 4;
-    t.alu_units = 3;
-    t.fp_units = 2;
-    t.mem_units = 2;
-    t.lat_alu = 1;
-    t.lat_mul = 3;
-    t.lat_div = 14;
-    t.lat_load = 4;
-    t.lat_fadd = 3;
-    t.lat_fmul = 4;
-    t.lat_fdiv = 12;
-    t.prefer_latency = 0;
-    break;
     case AIR_TARGET_X64_WIN64 :
-    /* Win64 has only 4 volatile GPRs and 4 volatile XMMs in the local pool. */
-    t.gpr_limit = 4;
-    t.fpr_limit = 4;
+    t.cost_model = AIR_SCHED_COST_MODEL_X64;
+    /* SysV reserves callee-saved GPRs for AirVars and 3 scratch GPRs;
+     * Win64 has only 4 volatile GPRs and 4 volatile XMMs in the pool. */
+    t.gpr_limit = target==AIR_TARGET_X64_SYSV ? 5 : 4;
+    t.fpr_limit = target==AIR_TARGET_X64_SYSV ? 12 : 4;
     t.issue_width = 4;
     t.alu_units = 3;
     t.fp_units = 2;
@@ -100,6 +73,7 @@ AirSchedTarget air_sched_target_default(AirTarget target) {
     t.prefer_latency = 0;
     break;
     case AIR_TARGET_AARCH64 :
+    t.cost_model = AIR_SCHED_COST_MODEL_AARCH64;
     /* AIR's RISC local allocator uses up to 10 GPRs and 8 FPRs per block. */
     t.gpr_limit = 10;
     t.fpr_limit = 8;
@@ -117,6 +91,7 @@ AirSchedTarget air_sched_target_default(AirTarget target) {
     t.prefer_latency = 0;
     break;
     case AIR_TARGET_RV64 :
+    t.cost_model = AIR_SCHED_COST_MODEL_RV64;
     /* RV64 implementations are frequently in-order or narrow dual-issue:
      * weight latency stall hiding higher while respecting the 10 GPR / 8 FPR
      * local allocator pool. */
@@ -136,6 +111,7 @@ AirSchedTarget air_sched_target_default(AirTarget target) {
     t.prefer_latency = 1;
     break;
     case AIR_TARGET_E2K :
+    t.cost_model = AIR_SCHED_COST_MODEL_E2K;
     /* E2K is a 6-wide VLIW architecture with large rotating register files;
      * pre-RA e-graph + scheduling exposes ILP and breaks long dependency chains
      * ahead of the post-RA VLIW bundler (e2k_sched.c). */
@@ -155,6 +131,7 @@ AirSchedTarget air_sched_target_default(AirTarget target) {
     t.prefer_latency = 1;
     break;
     case AIR_TARGET_S390X :
+    t.cost_model = AIR_SCHED_COST_MODEL_S390X;
     /* AIR's s390x local allocator pool has 9 GPRs (r7-r10 + call-local r6,r4,r5,r3,r2)
      * and 6 FPRs (f1,f3 + call-local f2,f4,f6,f0); IBM z15/z16/z17 Telum II is
      * 6-wide superscalar with 4 FXU/ALU pipes, 2 VFU/FP pipes, 2 LSU pipes. */
@@ -190,24 +167,6 @@ AirSchedTarget air_sched_target_default(AirTarget target) {
     t.prefer_latency = 0;
     break;
   }
-  switch (target) {
-    case AIR_TARGET_X64_SYSV :
-    case AIR_TARGET_X64_WIN64 : t.op_costs = agner_x64;
-    t.mode_costs = agner_mode_x64;
-    break;
-    case AIR_TARGET_AARCH64 : t.op_costs = sched_costs_aarch64;
-    t.mode_costs = sched_mode_aarch64;
-    break;
-    case AIR_TARGET_RV64 : t.op_costs = sched_costs_rv64;
-    t.mode_costs = sched_mode_rv64;
-    break;
-    case AIR_TARGET_S390X : t.op_costs = sched_costs_s390x;
-    t.mode_costs = sched_mode_s390x;
-    break;
-    case AIR_TARGET_E2K : t.op_costs = sched_costs_e2k;
-    break;
-    default : break;
-  }
   return t;
 }
 
@@ -220,11 +179,32 @@ static AirOpMemClass classify_mem(const AirFunction *f, const AirValue *v) {
   return air_value_mem_class(v);
 }
 
+/* Static model catalog: one contiguous row set per built-in ID. */
+static const AirSchedCostModel air_sched_models[AIR_SCHED_COST_MODEL_COUNT] = {
 #include "arch/x86_64/sched_model.inc"
 #include "arch/aarch64/sched_model.inc"
 #include "arch/riscv64/sched_model.inc"
 #include "arch/s390x/sched_model.inc"
 #include "arch/e2k/sched_model.inc"
+};
+_Static_assert(AIR_SCHED_COST_MODEL_COUNT <= UINT8_MAX + 1u,
+               "cost-model IDs fit their 8-bit target field");
+
+const AirSchedCostModel *air_sched_cost_model(uint8_t id) {
+  return id < AIR_SCHED_COST_MODEL_COUNT ? &air_sched_models[id] : NULL;
+}
+
+static int air_sched_cost_rows_valid(const AirSchedOpCost *rows,unsigned n) {
+  for (unsigned i=0;i<n;i++)
+    if (rows[i].lat && rows[i].unit > UNIT_MEM) return 0;
+  return 1;
+}
+
+static int air_sched_custom_costs_valid(const AirSchedCostModel *model) {
+  return model->x64_fold_pairs <= 1 &&
+         air_sched_cost_rows_valid(model->op,AIR_OP_COUNT) &&
+         air_sched_cost_rows_valid(model->mode,AIR_MODE_COST_COUNT);
+}
 
 /* Class-based fallback for opcodes the target's cost table does not cover. */
 static unsigned op_latency_class(const AirValue *v, const AirSchedTarget *t) {
@@ -290,9 +270,9 @@ static unsigned op_latency_class(const AirValue *v, const AirSchedTarget *t) {
 /* Per-opcode latency from the target's cost table when present, else the
  * scalar class model. The table hit stays inline so the common case avoids
  * the large class switch entirely. */
-static inline unsigned op_latency(const AirValue *v, const AirSchedTarget *t) {
-  unsigned agner = air_sched_value_cost(t,v).lat;
-  return agner ? agner : op_latency_class(v, t);
+static inline unsigned op_latency(const AirValue *v, const AirSchedTarget *t,
+                                  AirSchedOpCost cost) {
+  return cost.lat ? cost.lat : op_latency_class(v, t);
 }
 
 static unsigned op_unit_class(const AirValue *v) {
@@ -340,9 +320,8 @@ static unsigned op_unit_class(const AirValue *v) {
   }
 }
 
-static unsigned op_unit(const AirValue *v, const AirSchedTarget *t) {
-  AirSchedOpCost c=air_sched_value_cost(t,v);
-  return c.lat?c.unit:op_unit_class(v);
+static inline unsigned op_unit(const AirValue *v, AirSchedOpCost cost) {
+  return cost.lat ? cost.unit : op_unit_class(v);
 }
 
 static uint8_t value_reg_class(const AirValue *v, int is_live) {
@@ -2775,10 +2754,8 @@ static inline void sched_issue_advance(SchedIssueState *st, unsigned ready_cyc,
   sched_issue_advance_uops(st, ready_cyc, u_kind, 1u, m);
 }
 
-static inline unsigned op_uops(const AirValue *v, const AirSchedTarget *t) {
-  AirSchedOpCost c=air_sched_value_cost(t,v);
-  if(c.lat)return c.uops?(unsigned)c.uops:1u;
-  return 1u;
+static inline unsigned op_uops(AirSchedOpCost cost) {
+  return (cost.lat && cost.uops) ? (unsigned)cost.uops : 1u;
 }
 
 /* True when x86-64 can fold `load_v` (single-use load/vget or addressing add)
@@ -2972,12 +2949,17 @@ static inline int sched_keep_alias_edge(const AirCirHazardCertificate *cert,
 
 #include "sched/window_csr.inc"
 
-int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
+static int air_schedule_resolved(AirFunction *f, AirAllocation *alloc,
                                  const AirSchedTarget *tgt, AirSchedMode mode,
-                                 AirSchedStats *stats,const uint8_t *loop_hint,const AirSchedResidency *pressure) {
+                                 AirSchedStats *stats,const uint8_t *loop_hint,const AirSchedResidency *pressure,
+                                 const AirSchedCostModel *custom) {
   if (stats) memset(stats, 0, sizeof *stats);
-  if (!f || !tgt || mode == AIR_SCHED_MODE_OFF) return 1;
+  if (!f || !tgt) return 1;
+  if (tgt->cost_model >= AIR_SCHED_COST_MODEL_COUNT ||
+      (custom && !air_sched_custom_costs_valid(custom))) return 0;
+  if (mode == AIR_SCHED_MODE_OFF) return 1;
   if (!air_sched_target_valid(tgt)) return 0;
+  const AirSchedCostModel *costs=custom ? custom : air_sched_cost_model(tgt->cost_model);
   AirPassState *ps = tgt->pass_state
       && tgt->pass_state->f == f ? tgt->pass_state : NULL;
   int label_sched = 0;
@@ -3301,7 +3283,7 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
           for (unsigned idx = 0; idx < wlen; idx++) {
             unsigned gid = wlo + idx;
             const AirValue *wv = &f->v[gid];
-            if (window_target->prefer_latency && op_latency(wv, window_target) > window_target->lat_alu) {
+            if (window_target->prefer_latency && op_latency(wv, window_target, air_sched_value_cost(costs,wv)) > window_target->lat_alu) {
               has_multi_cycle = 1;
               break;
             }
@@ -3348,11 +3330,11 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
             && k < window_target->nhazard_certs) ? &cyc : NULL;
         if (wlen <= SCHED_APTER_MAX) {
           ok = schedule_window_apter64(f, alloc, window_aa, k, b->start + ws, b->start + we,
-                                       window_target, last_use, bidir, boost_exit,
+                                       window_target, costs, last_use, bidir, boost_exit,
                                        &var_scratch, order, stats, cyc_ptr);
         } else {
           ok = schedule_window_csr(f, alloc, window_aa, k, b->start + ws, b->start + we,
-                                   window_target, last_use, bidir, boost_exit,
+                                   window_target, costs, last_use, bidir, boost_exit,
                                    &var_scratch, order, stats, cyc_ptr);
         }
         /* A released edge is only kept when the final evaluated schedule is
@@ -3365,11 +3347,11 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
           base.nhazard_certs = 0;
           if (wlen <= SCHED_APTER_MAX)
           ok = schedule_window_apter64(f, alloc, window_aa, k, b->start + ws, b->start + we,
-                                         &base, last_use, bidir, boost_exit,
+                                         &base, costs, last_use, bidir, boost_exit,
                                          &var_scratch, order_alt, NULL, &cyc_alt);
           else
           ok = schedule_window_csr(f, alloc, window_aa, k, b->start + ws, b->start + we,
-                                     &base, last_use, bidir, boost_exit,
+                                     &base, costs, last_use, bidir, boost_exit,
                                      &var_scratch, order_alt, NULL, &cyc_alt);
           if (ok && cyc_alt <= cyc)
           memcpy(order, order_alt, wlen * sizeof *order);
@@ -3436,6 +3418,23 @@ int air_schedule_with_residency(AirFunction *f, AirAllocation *alloc,
   }
   if (ok&&label_sched)ok = air_valid(f) && air_closed_elf_labels_after_valid(f,NULL);
   return ok;
+}
+
+int air_schedule_with_residency(AirFunction *f, AirAllocation *a,
+                                 const AirSchedTarget *t, AirSchedMode m,
+                                 AirSchedStats *s,const uint8_t *h,const AirSchedResidency *p) {
+  return air_schedule_resolved(f,a,t,m,s,h,p,NULL);
+}
+
+int air_schedule_with_custom_costs(AirFunction *f, AirAllocation *a,
+                                   const AirSchedTarget *t, AirSchedMode m,
+                                   AirSchedStats *s,const uint8_t *h,
+                                   const AirSchedResidency *p,const AirSchedCostModel *costs) {
+  if (!costs) {
+    if (s) memset(s,0,sizeof *s);
+    return 0;
+  }
+  return air_schedule_resolved(f,a,t,m,s,h,p,costs);
 }
 
 int air_schedule_with_loop_hints(AirFunction *f, AirAllocation *a,const AirSchedTarget *t,

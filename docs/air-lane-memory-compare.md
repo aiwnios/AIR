@@ -18,11 +18,12 @@ required for the 32-byte x64 form. The accumulator flag is invalid with LE.
 
 The former 128-bit operation's conservative memory/escape barrier and the
 256-bit operation's precise two-read/one-write footprint are preserved by
-the shared mode memory classifier and AA. The optional borrowed scheduler
-table is now named AirSchedTarget.mode_costs; the existing word slots remain
-0..4, and the explicit LE 128/256 comparison slots are 5/6. AIR_MODE_COST_COUNT
-sizes the static tables. The struct does not grow again (72 bytes on
-the LP64 host). Recompile all callers that use native opcode ordinals or
+the shared mode memory classifier and AA. The static scheduler model
+catalog uses AirSchedTarget.cost_model;
+the existing word slots remain 0..4 and the explicit LE 128/256 comparison
+slots are 5/6. AIR_MODE_COST_COUNT sizes the inline mode rows.
+See air-sched-model.md for custom models and the compact target layout.
+Recompile all callers that use native opcode ordinals or
 custom model tables; there are no compatibility opcode aliases.
 
 The native AIR opcode ordinal count falls from 130 to 128 (plus seven

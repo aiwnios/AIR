@@ -1,5 +1,6 @@
 /* ---- MCST Elbrus E2K machine model (E8C2 e2k-v5 / 2S3 e2k-v6 VLIW) ---- */
-static const AirSchedOpCost sched_costs_e2k[AIR_OP_COUNT] = {
+[AIR_SCHED_COST_MODEL_E2K] = {
+.op = {
   [AIR_ARG] = {1, 1, 1, UNIT_ALU}, [AIR_IMM] = {1, 1, 1, UNIT_ALU},
   [AIR_COPY] = {1, 1, 1, UNIT_ALU}, [AIR_FRAME_ADDR] = {1, 1, 1, UNIT_ALU},
   [AIR_DATA_ADDR] = {1, 1, 1, UNIT_ALU}, [AIR_SHORT_ADDR] = {1, 1, 1, UNIT_ALU},
@@ -34,4 +35,5 @@ static const AirSchedOpCost sched_costs_e2k[AIR_OP_COUNT] = {
   [AIR_MEMCPY_SMALL] = {5, 8, 3, UNIT_MEM}, [AIR_MEMSET_SMALL] = {4, 8, 2,
     UNIT_MEM},
   [AIR_MEMCMP_SMALL] = {6, 8, 3, UNIT_MEM},
-};
+},
+},

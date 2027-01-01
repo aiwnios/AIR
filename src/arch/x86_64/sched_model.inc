@@ -7,7 +7,8 @@
  * the scalar class model above. Intel Skylake rows agree for the scalar
  * ALU/load/FP-add cases; they differ mainly on DIV r64 (26 vs 10-18) and
  * SQRTSD (18 vs 21), which is why the table names one core explicitly. */
-static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
+[AIR_SCHED_COST_MODEL_X64] = {
+.op = {
   /* Moves, immediates, address materialisation (MOV r,r / r,i / LEA). */
   [AIR_ARG] = {1, 1, 1, UNIT_ALU},
   [AIR_IMM] = {1, 1, 1, UNIT_ALU},
@@ -121,13 +122,15 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
   [AIR_STACK_RESTORE] = {1, 1, 1, UNIT_ALU},
   [AIR_STACK_ALLOC] = {1, 1, 1, UNIT_ALU},
   [AIR_SYSV_VA_START] = {4, 4, 4, UNIT_ALU},
-};
+},
 
 /* Word-family operation cost model (explicit BMI CTZ has separate encoding). */
-static const AirSchedOpCost agner_mode_x64[AIR_MODE_COST_COUNT] = {
+.mode = {
   [AIR_WORD_OP_POPCNT]={3,4,1,UNIT_ALU},[AIR_WORD_OP_CTZ]={2,2,2,UNIT_ALU},
   [AIR_WORD_OP_BSR]={1,1,1,UNIT_ALU},[AIR_WORD_OP_ROR]={1,1,1,UNIT_ALU},
   [AIR_WORD_COST_BMI_CTZ]={1,1,1,UNIT_ALU},
   [AIR_MODE_COST_CMP_LE128]={1,1,1,UNIT_FP},
   [AIR_MODE_COST_CMP_LE256]={1,1,1,UNIT_MEM}
-};
+},
+.x64_fold_pairs = 1,
+},

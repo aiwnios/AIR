@@ -1,5 +1,6 @@
 /* ---- AArch64 machine model (ARM Neoverse N2 / V2 & Apple M-series SOG) ---- */
-static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT] = {
+[AIR_SCHED_COST_MODEL_AARCH64] = {
+.op = {
   [AIR_ARG] = {1, 1, 1, UNIT_ALU}, [AIR_IMM] = {1, 1, 1, UNIT_ALU},
   [AIR_COPY] = {1, 1, 1, UNIT_ALU}, [AIR_FRAME_ADDR] = {1, 1, 1, UNIT_ALU},
   [AIR_DATA_ADDR] = {1, 1, 1, UNIT_ALU}, [AIR_SHORT_ADDR] = {1, 1, 1, UNIT_ALU},
@@ -49,8 +50,9 @@ static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT] = {
     UNIT_MEM},
   [AIR_CUSE] = {10, 12, 4, UNIT_MEM}, [AIR_STRCPY] = {8, 8, 4, UNIT_MEM},
   [AIR_BLIT_KEY8] = {6, 8, 4, UNIT_MEM},
-};
+},
 
-static const AirSchedOpCost sched_mode_aarch64[AIR_MODE_COST_COUNT] = {
+.mode = {
   [AIR_WORD_OP_POPCNT]={4,4,4,UNIT_FP}
-};
+},
+},

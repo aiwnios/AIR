@@ -109,6 +109,7 @@ static int schedule_window_apter64(const AirFunction *f,
                                    const AirAaFacts *aa,
                                    unsigned block_idx, unsigned win_lo,
                                    unsigned win_hi, const AirSchedTarget *t,
+                                   const AirSchedCostModel *costs,
                                    const unsigned *block_last_use,
                                    int bidirectional, int boost_exit,
                                    SchedVarScratch *vs,
@@ -156,9 +157,10 @@ static int schedule_window_apter64(const AirFunction *f,
     }
     int live = !alloc || !alloc->last || alloc->last[gid] != 0;
     rc[i] = value_reg_class(v, live);
-    unit[i] = (uint8_t)op_unit(v, t);
-    lat[i] = (uint8_t)op_latency(v, t);
-    uops[i] = (uint8_t)op_uops(v, t);
+    AirSchedOpCost cost=air_sched_value_cost(costs,v);
+    unit[i] = (uint8_t)op_unit(v, cost);
+    lat[i] = (uint8_t)op_latency(v, t, cost);
+    uops[i] = (uint8_t)op_uops(cost);
     if (block_last_use[win_blk_off + i] > win_hi) {
       live_out[i] = 1;
       init_rem[i] = 1;
@@ -458,7 +460,7 @@ static int schedule_window_apter64(const AirFunction *f,
         /* Target-specific x86-64 addressing/mem-operand folding preservation:
          * defer hoisting a single-use foldable load/addr while its sole
          * consumer still has other unscheduled operands, keeping it adjacent. */
-        if (t->op_costs == agner_x64 && (single_use & (UINT64_C(1) << u))) {
+        if (costs->x64_fold_pairs && (single_use & (UINT64_C(1) << u))) {
           uint64_t sm = succs[u];
           if (sm && !(sm & (sm - 1))) {
             unsigned sv = (unsigned)__builtin_ctzll(sm);

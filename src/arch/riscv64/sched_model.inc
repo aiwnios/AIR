@@ -1,5 +1,6 @@
 /* ---- RV64 machine model (RVA23 / SiFive P670 / XuanTie C910 class) ---- */
-static const AirSchedOpCost sched_costs_rv64[AIR_OP_COUNT] = {
+[AIR_SCHED_COST_MODEL_RV64] = {
+.op = {
   [AIR_ARG] = {1, 2, 1, UNIT_ALU}, [AIR_IMM] = {1, 2, 1, UNIT_ALU},
   [AIR_COPY] = {1, 2, 1, UNIT_ALU}, [AIR_FRAME_ADDR] = {1, 2, 1, UNIT_ALU},
   [AIR_DATA_ADDR] = {2, 2, 2, UNIT_ALU}, [AIR_SHORT_ADDR] = {2, 2, 2, UNIT_ALU},
@@ -49,8 +50,9 @@ static const AirSchedOpCost sched_costs_rv64[AIR_OP_COUNT] = {
     UNIT_MEM},
   [AIR_CUSE] = {10, 12, 4, UNIT_MEM}, [AIR_STRCPY] = {8, 12, 4, UNIT_MEM},
   [AIR_BLIT_KEY8] = {6, 8, 4, UNIT_MEM},
-};
+},
 
-static const AirSchedOpCost sched_mode_rv64[AIR_MODE_COST_COUNT] = {
+.mode = {
   [AIR_WORD_OP_POPCNT]={2,4,1,UNIT_ALU}
-};
+},
+},
