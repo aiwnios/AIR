@@ -81,3 +81,35 @@ with tempfile.TemporaryDirectory(prefix="air-pch-recipe-") as tmp:
  q=sp.run([cc,"-x","c-header","invalid.h","-o","invalid.pch"],env=env,capture_output=True)
  assert q.returncode and b"replacement list" in q.stderr and not P("invalid.pch").exists()
  print("PCH lazy macro recipe: deferred/first use, repeated/unused arguments, push/pop and eager rejection passed")
+
+# Packed bodies are not decoded by an untouched macro, but a redefinition,
+# first expansion, saved header, or dump must see the same immutable tokens.
+with tempfile.TemporaryDirectory(prefix="air-pch-packed-body-") as tmp:
+ os.chdir(tmp); P=pathlib.Path
+ P("packed.h").write_text(r"""#define DORMANT(a) ((a)+13)
+#define SAME(x) ((x)+2)
+#define DIFFERENT(x) ((x)+3)
+#define UCN_BODY(\u03b1) (\u03b1)
+#define LOC_BODY(x) x __LINE__ __FILE__
+#define STR_BODY(x) #x
+#define PASTE_BODY(x) x##tail
+#define CHECK_VA(a,...) a __VA_OPT__(+__VA_ARGS__)
+""")
+ P("use.c").write_text(r"""#define SAME(x) ((x)+2)
+#define DIFFERENT(x) ((x)+4)
+#pragma push_macro("UCN_BODY")
+#undef UCN_BODY
+#define UCN_BODY(x) x x
+#pragma pop_macro("UCN_BODY")
+SAME(5) DIFFERENT(6) UCN_BODY(ready)
+LOC_BODY(at) STR_BODY(a b) PASTE_BODY(pre) CHECK_VA(1,2)
+""")
+ for mode in [["-E","-P"],["-E","-dM"]]:
+  # Prefix output mode must match when the source has mode-dependent pragmas.
+  sp.run([cc,"-x","c-header","packed.h","-o","packed.pch"],env=env,capture_output=True,check=True)
+  result=[]
+  for prefix in [["-include","packed.h"],["-include-pch","packed.pch"]]:
+   q=sp.run([cc,*mode,*prefix,"use.c"],env=env,capture_output=True,check=True)
+   result.append((q.stdout,q.stderr))
+  assert result[0]==result[1],mode
+ print("PCH packed dormant-body first use, exact redefinition warnings, UCN/loc, dump and eager operators passed")

@@ -98,13 +98,16 @@ typedef struct {
 } MacroParam;
 struct Macro {
   const char *name;
-  bool fn : 1, var : 1, literal_body : 1, simple_program : 1, prepared : 1;
+  bool fn : 1, var : 1, literal_body : 1, simple_program : 1, prepared : 1, packed_body : 1;
   uint32_t name_hash; /* immutable spelling hash; normally occupies padding */
   size_t nargs, literals, first_use;
   MacroParam *params;
   /* The body is immutable, including when a pragma restores a copied
      header. Keep the pointer, not a resizable token vector. */
-  const Tok *body;
+  union {
+    const Tok *body;
+    const unsigned char *packed; /* immutable validated PCH atom/line/column triples */
+  };
   size_t body_len;
   int *ops; /* Parallel to body, with nonnegative parameter ordinals. */
   SrcLoc definition;
@@ -180,6 +183,8 @@ typedef struct X64OptionEntry {
 enum { GUARD_BUCKETS = 512, MACRO_FILTER_WORDS = 1024 };
 typedef struct {
   struct FePchBuild *pch; /* NULL outside explicit prefix generation */
+  unsigned char *pch_file; /* single replay lease, owns every packed body */
+  Tok *pch_atoms;
   TokenPool *pool;
   TokenBlock *free_blocks;
   HiddenBlock *hidden_blocks;
@@ -222,6 +227,7 @@ typedef struct {
   const char *base;
 } PP;
 static void pch_macro(PP *,const Tok *,size_t,bool);
+static void materialize_macro_body(PP *,Macro *);
 static void pch_pragma_mode(PP *);
 static void pch_target(PP *,Tok,const Tok *,size_t);
 static char *pch_input(PP *,const char *,FileKey,int);
@@ -903,6 +909,7 @@ static inline int replacement_op(Macro *m, const Tok *t) {
    counters before reconstructing this deterministic recipe. Its operation
    array is allocated once per prepared header and remains live in the TU. */
 static void prepare_macro(PP *p, Macro *m) {
+  if (m->packed_body)materialize_macro_body(p,m);
   m->ops = m->body_len ? macro_alloc(p,m->body_len*sizeof *m->ops) : NULL;
   m->literal_body = m->simple_program = true;
   m->literals = 0;
@@ -1277,6 +1284,8 @@ static void pragma(PP *p, Tok *v, size_t n, SrcLoc loc) {
         *s = old->next;
         remove_macro(p, name);
         if (old->definition) {
+          /* Header copies must share, not independently decode, a saved body. */
+          if(old->definition->packed_body)materialize_macro_body(p,old->definition);
           Macro *restore = macro_alloc(p,sizeof *restore);
           *restore = *old->definition;
           install(p, restore);
@@ -2298,13 +2307,15 @@ static void check_replacement(PP *p, Macro *m, Tok *v, const int *ops, size_t n,
     }
   }
 }
-static bool same_definition(Macro *a, Macro *b) {
+static bool same_definition(PP *p, Macro *a, Macro *b) {
   if (a->fn != b->fn || a->var != b->var || a->nargs != b->nargs ||
       a->body_len != b->body_len)
   return false;
   for (size_t i = 0; i < a->nargs; i++)
   if (strcmp(a->params[i].spelling, b->params[i].spelling))
   return false;
+  if(a->packed_body)materialize_macro_body(p,a);
+  if(b->packed_body)materialize_macro_body(p,b);
   for (size_t i = 0; i < a->body_len; i++) {
     Tok x = a->body[i], y = b->body[i];
     if (strcmp(fe_spelling(x), fe_spelling(y)) || (i && x.spaced != y.spaced))
@@ -2351,7 +2362,17 @@ static bool check_macro_name(PP *p, Tok t) {
 static inline bool pp_punct1(const Tok *t,char c) {
   return t->kind == T_PUNCT && t->text[0] == c && !t->text[1];
 }
-static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
+/* Diagnostic operators must still be examined at definition time, even
+ * for a packed replay body that is never expanded. */
+static bool macro_eager_token(const Tok *v) {
+  return (v->kind==T_PUNCT && (v->text[0]=='#' || (v->text[0]=='%' && v->text[1]==':'))) ||
+         (v->kind==T_IDENT && v->text[0]=='_' && v->text[1]=='_' && v->text[2]=='V');
+}
+/* For ordinary definitions count is the complete directive. The packed replay
+ * path supplies only a complete function-like parameter prefix, with its
+ * validated, diagnostic-free body held by the PP-owned replay lease. */
+static void define_impl(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal,
+                        const unsigned char *packed, size_t packed_len) {
   if (!count || ts[0].kind != T_IDENT)
   fe_error(loc, "#define expects an identifier");
   if (p->pch && !internal)pch_macro(p,ts,count,false);
@@ -2409,7 +2430,10 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
   fe_warn(ts[i].loc, "whitespace required after object-like macro name");
   /* Keep definition parameters and immutable replacement tokens together.
      Operations are allocated only if used or needed for validation. */
-  size_t nbody = count - i;
+  if (packed && (!m->fn || i!=count))
+    fe_error(loc,"invalid AIR PCH macro parameter prefix");
+  size_t nbody = packed ? packed_len : count - i;
+  size_t materialized = packed ? 0 : nbody;
   _Static_assert (_Alignof(Macro) >= _Alignof(Tok) &&
                  _Alignof(Tok) >= _Alignof(MacroParam),
                  "macro-tail arrays require natural alignment");
@@ -2418,10 +2442,10 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
   size_t prefix = sizeof *m + m->nargs * sizeof *m->params;
   if (nbody > (SIZE_MAX - prefix) / sizeof *ts || nbody > SIZE_MAX / sizeof *m->ops)
   fe_error(loc, "macro replacement list too large");
-  m = macro_alloc(p,prefix + nbody * sizeof *ts);
+  m = macro_alloc(p,prefix + materialized * sizeof *ts);
   *m = header;
   Tok *body = (Tok *)(m + 1);
-  m->params = (MacroParam *)(body + nbody);
+  m->params = (MacroParam *)(body + materialized);
   for (size_t j = 0; j < m->nargs; ++j) {
     const Tok *t = ts+2+2*j;
     MacroParam *param = m->params+j;
@@ -2429,15 +2453,16 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
     param->spelling = t->kind == T_IDENT ? fe_spelling(*t) : "__VA_ARGS__";
   }
   m->body_len = nbody;
-  m->body = nbody ? body : NULL;
-  if (nbody) memcpy(body, ts + i, nbody * sizeof *ts);
+  if (packed) {m->packed_body=true;m->packed=packed;}
+  else {
+    m->body = nbody ? body : NULL;
+    if (nbody) memcpy(body, ts + i, nbody * sizeof *ts);
+  }
   /* Keep diagnostic operators eager. Most definitions are never invoked;
      ordinary parameter recipes need only be decoded when used. */
   bool needs_validation = false;
-  for (size_t j=0; j<nbody; ++j) {
-    const Tok *v = body+j;
-    if ((v->kind==T_PUNCT && (v->text[0]=='#' || (v->text[0]=='%' && v->text[1]==':'))) ||
-        (v->kind==T_IDENT && v->text[0]=='_' && v->text[1]=='_' && v->text[2]=='V')) {
+  for (size_t j=0; j<materialized; ++j) {
+    if (macro_eager_token(body+j)) {
       needs_validation = true;
       break;
     }
@@ -2450,7 +2475,7 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
     m->literals = nbody;
   }
   Macro *old = install(p,m);
-  if (old && !internal && !same_definition(old, m)) {
+  if (old && !internal && !same_definition(p,old, m)) {
     if (p->opt->pedantic_errors)
     fe_semantic_error(m->definition, "%s redefined", m->name);
     else
@@ -2458,6 +2483,9 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
     if (!p->opt->quiet || p->opt->pedantic_errors)
     fe_note(old->definition, "this is the location of the previous definition");
   }
+}
+static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
+  define_impl(p,ts,count,loc,internal,NULL,0);
 }
 #include "pp_headers.inc"
 #include "pp_condition.inc"
@@ -2524,6 +2552,7 @@ void fe_dump_macros(FILE *out) {
       }
       fputc(')', out);
     }
+    if(m->packed_body)materialize_macro_body(p,m);
     for (size_t j = 0; j < m->body_len; ++j) {
       Tok t = m->body[j];
       if (!j || t.spaced)
@@ -2534,6 +2563,9 @@ void fe_dump_macros(FILE *out) {
   }
   if (ferror(out))
   fe_error((SrcLoc){0}, "cannot write macro definitions");
+  /* Expansion is over and all dump-visible macros have been materialized. */
+  free(p->pch_atoms);p->pch_atoms=NULL;
+  free(p->pch_file);p->pch_file=NULL;
 }
 #include "pp_pch.inc"
 
@@ -2596,6 +2628,7 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
     p->macros = NULL;
     p->macro_cap = 0;
     free_macro_blocks(p);
+    free(p->pch_atoms);free(p->pch_file);
   }
   SrcLoc eof = out.len ? out.data[out.len - 1].loc : (SrcLoc){path, 1, 1};
   fe_push(&out, (Tok){.kind=T_EOF,.text="",.loc=eof});
