@@ -41,6 +41,13 @@ typedef struct {
                       const uint32_t *csr_off, const uint32_t *csr_to,
                       const uint64_t *gen, const uint64_t *kill,
                       uint64_t *in, uint64_t *out, int *converged_out);
+  /* Fused 4-stage Control-Flow Global SSA solver (`idom -> Dom -> DF_T ->
+   * LiveIn -> EntryPrune -> Sparse IDF+ Pruned Phi`): solves `bcnt` functions
+   * in 1 persistent launch without building dominance frontiers on the CPU! */
+  int (*batch_ssa_phi_solve)(unsigned bcnt, uint64_t (**ssa_outs)[4],
+                             const AirFunction *const *fns,
+                             const uint16_t *const *idoms,
+                             const unsigned *nvars_arr);
 } AirCoprocOps;
 
 static inline const AirCoprocOps **air_coproc_ops_slot(void) {
@@ -62,15 +69,17 @@ static inline const AirCoprocOps *air_get_coproc_ops(void) {
       air_s390x_nnpa_liveness_and_interference,
       air_s390x_nnpa_batch_liveness_and_interference,
       NULL, /* s390x uses direct zero-roundtrip stickified air_s390x_nnpa_ssa_* */
+      NULL,
   };
   if (air_s390x_nnpa_caps() != 0) return &z17_nnpa_ops;
 #elif (defined(__x86_64__) || defined(__aarch64__)) && defined(__linux__) && !defined(__ANDROID__)
   static const AirCoprocOps cuda_ptx_ops = {
-      "nvidia-cuda-ptx",
+      "nvidia-cuda-ptx91-sm86",
       air_cuda_coproc_slot_live,
       air_cuda_coproc_liveness_and_interference,
       air_cuda_coproc_batch_liveness_and_interference,
       air_cuda_coproc_csr_fixpoint,
+      air_cuda_coproc_batch_ssa_phi_solve,
   };
   if (air_cuda_coproc_available()) return &cuda_ptx_ops;
 #endif

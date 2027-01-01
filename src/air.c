@@ -3,6 +3,7 @@
 #include "air/block_svec.h"
 #include "air/block_vectorize.h"
 #include "air/block_unroll.h"
+#include "air/block_ssa_ir.h"
 #include "air/block_vectorize_counted.h"
 #include "air/block_slp_f32.h"
 #include "air/tier.h"
@@ -494,76 +495,385 @@ int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *out,
   return compile(target,f,out,relocs,error);
 }
 
+typedef struct {
+  unsigned cap;
+  const AirFunction **efns;
+  const AirAllocation **eals;
+  const uint16_t **eidoms;
+  uint16_t *idom_pool;
+  unsigned *envs;
+  unsigned *eidx;
+  uint64_t (**ptrs)[4];
+  uint64_t (*host_slab)[4];
+  size_t host_slab_rows;
+} AirBatchCoprocScratch;
+
+static int air_batch_scratch_ensure(AirBatchCoprocScratch *sc, unsigned need) {
+  if (sc->cap >= need) return 1;
+  unsigned nc = sc->cap ? sc->cap * 2u : 256u;
+  while (nc < need) nc *= 2u;
+  const AirFunction **nfns = (const AirFunction **)realloc((void *)sc->efns, (size_t)nc * sizeof *nfns);
+  const AirAllocation **nals = (const AirAllocation **)realloc((void *)sc->eals, (size_t)nc * sizeof *nals);
+  const uint16_t **nidoms = (const uint16_t **)realloc((void *)sc->eidoms, (size_t)nc * sizeof *nidoms);
+  uint16_t *npool = (uint16_t *)realloc(sc->idom_pool, (size_t)nc * 256u * sizeof *npool);
+  unsigned *nenvs = (unsigned *)realloc(sc->envs, (size_t)nc * sizeof *nenvs);
+  unsigned *neidx = (unsigned *)realloc(sc->eidx, (size_t)nc * sizeof *neidx);
+  uint64_t (**nptrs)[4] = (uint64_t (**)[4])realloc(sc->ptrs, (size_t)nc * sizeof *nptrs);
+  if (!nfns || !nals || !nidoms || !npool || !nenvs || !neidx || !nptrs) {
+    if (nfns) sc->efns = nfns;
+    if (nals) sc->eals = nals;
+    if (nidoms) sc->eidoms = nidoms;
+    if (npool) sc->idom_pool = npool;
+    if (nenvs) sc->envs = nenvs;
+    if (neidx) sc->eidx = neidx;
+    if (nptrs) sc->ptrs = nptrs;
+    return 0;
+  }
+  sc->efns = nfns;
+  sc->eals = nals;
+  sc->eidoms = nidoms;
+  sc->idom_pool = npool;
+  sc->envs = nenvs;
+  sc->eidx = neidx;
+  sc->ptrs = nptrs;
+  sc->cap = nc;
+  return 1;
+}
+
+static uint64_t (*air_batch_host_slab_ensure(AirBatchCoprocScratch *sc, size_t rows))[4] {
+  if (sc->host_slab_rows >= rows) return sc->host_slab;
+  size_t nr = sc->host_slab_rows ? sc->host_slab_rows * 2u : 4096u;
+  while (nr < rows) nr *= 2u;
+  uint64_t (*ns)[4] = (uint64_t (*)[4])realloc(sc->host_slab, nr * sizeof *ns);
+  if (!ns) return NULL;
+  sc->host_slab = ns;
+  sc->host_slab_rows = nr;
+  return ns;
+}
+
+/* Zero-malloc, stack-resident Cooper-Harvey-Kennedy RPO immediate dominator
+ * solver for `2 <= nb <= 256` (replaces ~10x/fn `AirFlow` `calloc`/`free`s!). */
+static int air_fast_idom_256(const AirFunction *f, uint16_t *out_idom) {
+  unsigned nb = f->nb;
+  if (nb < 2u || nb > 256u) return 0;
+  uint16_t s_off[257], s_to[2048];
+  uint16_t p_deg[256], p_off[257], p_to[2048];
+  memset(p_deg, 0, nb * sizeof(uint16_t));
+  unsigned ned = 0;
+  for (unsigned k = 0; k < nb; k++) {
+    s_off[k] = (uint16_t)ned;
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_JMPI) return 0;
+    if (b->exit == AIR_NEXT) {
+      if (k + 1u < nb) {
+        if (ned >= 2048u) return 0;
+        s_to[ned++] = (uint16_t)(k + 1u);
+        p_deg[k + 1u]++;
+      }
+    } else if (b->exit == AIR_JMP) {
+      if (b->target < nb) {
+        if (ned >= 2048u) return 0;
+        s_to[ned++] = (uint16_t)b->target;
+        p_deg[b->target]++;
+      }
+    } else if (b->exit == AIR_JNZ) {
+      unsigned t0 = b->target, t1 = air_jnz_false(b, k);
+      if (t0 < nb) {
+        if (ned >= 2048u) return 0;
+        s_to[ned++] = (uint16_t)t0;
+        p_deg[t0]++;
+      }
+      if (t1 < nb && t1 != t0) {
+        if (ned >= 2048u) return 0;
+        s_to[ned++] = (uint16_t)t1;
+        p_deg[t1]++;
+      }
+    } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
+      const AirSwitch *sw = &f->switches[b->target];
+      unsigned e_base = ned;
+      if (sw->default_block < nb) {
+        if (ned >= 2048u) return 0;
+        s_to[ned++] = (uint16_t)sw->default_block;
+        p_deg[sw->default_block]++;
+      }
+      for (unsigned ci = 0; ci < sw->count; ci++) {
+        unsigned t = f->switch_cases[sw->start + ci].block;
+        if (t >= nb) continue;
+        int dup = 0;
+        for (unsigned j = e_base; j < ned; j++)
+          if (s_to[j] == (uint16_t)t) { dup = 1; break; }
+        if (!dup) {
+          if (ned >= 2048u) return 0;
+          s_to[ned++] = (uint16_t)t;
+          p_deg[t]++;
+        }
+      }
+    }
+  }
+  s_off[nb] = (uint16_t)ned;
+
+  unsigned acc = 0;
+  for (unsigned k = 0; k < nb; k++) {
+    p_off[k] = (uint16_t)acc;
+    acc += p_deg[k];
+    p_deg[k] = 0;
+  }
+  p_off[nb] = (uint16_t)acc;
+  for (unsigned k = 0; k < nb; k++) {
+    for (unsigned ei = s_off[k]; ei < s_off[k + 1u]; ei++) {
+      unsigned t = s_to[ei];
+      p_to[p_off[t] + p_deg[t]++] = (uint16_t)k;
+    }
+  }
+
+  /* Iterative postorder DFS from entry block 0 -> reverse postorder (RPO). */
+  uint8_t vis[256];
+  memset(vis, 0, nb);
+  uint16_t dfs_b[256], dfs_e[256], post[256], rpo[256], rpo_pos[256];
+  for (unsigned k = 0; k < nb; k++) rpo_pos[k] = 0xFFFFu;
+  unsigned sp = 1u, npost = 0u;
+  dfs_b[0] = 0u;
+  dfs_e[0] = s_off[0];
+  vis[0] = 1u;
+  while (sp > 0u) {
+    unsigned top = sp - 1u;
+    unsigned b = dfs_b[top];
+    unsigned ei = dfs_e[top];
+    if (ei < s_off[b + 1u]) {
+      dfs_e[top] = (uint16_t)(ei + 1u);
+      unsigned nxt = s_to[ei];
+      if (!vis[nxt]) {
+        vis[nxt] = 1u;
+        dfs_b[sp] = (uint16_t)nxt;
+        dfs_e[sp] = s_off[nxt];
+        sp++;
+      }
+    } else {
+      post[npost++] = (uint16_t)b;
+      sp--;
+    }
+  }
+  for (unsigned i = 0; i < npost; i++) {
+    unsigned b = post[npost - 1u - i];
+    rpo[i] = (uint16_t)b;
+    rpo_pos[b] = (uint16_t)i;
+  }
+  /* Entry block 0 must not have reachable backedges for pruned SSA entry rule. */
+  for (unsigned ei = p_off[0]; ei < p_off[1]; ei++)
+    if (rpo_pos[p_to[ei]] < npost) return 0;
+
+  uint16_t idom_rpo[256];
+  for (unsigned i = 0; i < npost; i++) idom_rpo[i] = 0xFFFFu;
+  idom_rpo[0] = 0u;
+  int chg = 1;
+  while (chg) {
+    chg = 0;
+    for (unsigned ri = 1u; ri < npost; ri++) {
+      unsigned b = rpo[ri];
+      unsigned new_id = 0xFFFFu;
+      for (unsigned ei = p_off[b]; ei < p_off[b + 1u]; ei++) {
+        unsigned pr = rpo_pos[p_to[ei]];
+        if (pr >= npost || idom_rpo[pr] == 0xFFFFu) continue;
+        if (new_id == 0xFFFFu) {
+          new_id = pr;
+        } else {
+          unsigned f1 = pr, f2 = new_id;
+          while (f1 != f2) {
+            while (f1 > f2) f1 = idom_rpo[f1];
+            while (f2 > f1) f2 = idom_rpo[f2];
+          }
+          new_id = f1;
+        }
+      }
+      if (idom_rpo[ri] != (uint16_t)new_id) {
+        idom_rpo[ri] = (uint16_t)new_id;
+        chg = 1;
+      }
+    }
+  }
+  for (unsigned k = 0; k < nb; k++) {
+    unsigned ri = rpo_pos[k];
+    out_idom[k] = (k == 0u) ? 0u : (ri < npost ? rpo[idom_rpo[ri]] : 0xFFFFu);
+  }
+  return 1;
+}
+
+static _Thread_local AirBatchCoprocScratch g_air_batch_sc;
+
+static void air_batch_solve_ssa_coproc(const AirCoprocOps *cop, unsigned count,
+                                       AirFunction *const *fns,
+                                       void **ssa_slab_out) {
+  if (ssa_slab_out) *ssa_slab_out = NULL;
+  if (!cop || !cop->batch_ssa_phi_solve || count < 2u || !ssa_slab_out) return;
+  AirBatchCoprocScratch *sc = &g_air_batch_sc;
+  if (!air_batch_scratch_ensure(sc, count)) return;
+  unsigned ne = 0;
+  for (unsigned i = 0; i < count; i++) {
+    AirFunction *f = fns[i];
+    if (!f || !air_ssa_can_build(f)) continue;
+    if (f->nb < 2u || f->nb > 256u || f->nvars < 1u || f->nvars > 256u)
+      continue;
+    unsigned est_aux = 0;
+    for (unsigned k = 0; k < f->nb; k++) {
+      if (f->block[k].exit == AIR_SWITCH && f->switches &&
+          f->block[k].target < f->nswitches) {
+        unsigned deg = 1u + f->switches[f->block[k].target].count;
+        if (deg > 4u) est_aux += (deg - 2u) / 3u;
+      }
+    }
+    if (f->nb + est_aux > 256u) continue;
+    uint16_t *dst_id = sc->idom_pool + (size_t)ne * 256u;
+    if (!air_fast_idom_256(f, dst_id)) continue;
+    sc->efns[ne]   = f;
+    sc->eidoms[ne] = dst_id;
+    sc->envs[ne]   = f->nvars;
+    sc->eidx[ne]   = i;
+    ne++;
+  }
+  if (ne >= 2u) {
+    /* Pass `ptrs[0] = NULL` so zero-copy pinned coprocessors (CUDA `ssa_ar`)
+     * point `precomputed_ssa` directly at the pinned output buffer with
+     * ZERO `malloc` and ZERO `memcpy`! */
+    sc->ptrs[0] = NULL;
+    if (cop->batch_ssa_phi_solve(ne, sc->ptrs, sc->efns, sc->eidoms, sc->envs)) {
+      for (unsigned j = 0; j < ne; j++) {
+        AirFunction *tf = fns[sc->eidx[j]];
+        tf->precomputed_ssa    = sc->ptrs[j];
+        tf->precomputed_ssa_nb = tf->nb;
+        tf->precomputed_ssa_nv = sc->envs[j];
+      }
+    }
+  }
+}
+
 static void air_batch_solve_coproc(const AirCoprocOps *cop, unsigned count,
                                    AirFunction *const *fns,
                                    const AirAllocation *alloc_arr,
+                                   const AirAllocation *const *alloc_ptrs,
                                    int exact_post_sched,
                                    uint64_t (**slab_out)[4]) {
   *slab_out = NULL;
   if (!cop || !cop->batch_liveness_and_interference || count < 2u) return;
-  const AirFunction **efns = (const AirFunction **)malloc((size_t)count * sizeof *efns);
-  const AirAllocation **eals = (const AirAllocation **)calloc(count, sizeof *eals);
-  unsigned *envs = (unsigned *)malloc((size_t)count * sizeof *envs);
-  unsigned *eidx = (unsigned *)malloc((size_t)count * sizeof *eidx);
-  uint64_t (**ptrs)[4] = (uint64_t (**)[4])malloc((size_t)count * sizeof *ptrs);
+  AirBatchCoprocScratch *sc = &g_air_batch_sc;
+  if (!air_batch_scratch_ensure(sc, count)) return;
   unsigned ne = 0;
   size_t tot_rows = 0;
-  if (efns && eals && envs && eidx && ptrs) {
+  /* Partition eligible functions into two tile buckets:
+   *  Bucket 0: `nb <= 32 && nv <= 64` (1x1 AIU 4KB stick tile = 92%+ of functions!)
+   *  Bucket 1: `32 < nb <= 256 || 64 < nv <= 256`
+   * Grouping 1x1-stick functions together prevents a single 200-block outlier
+   * from inflating all 32 functions in an IBM z17 `E4=32` NNPA wave (or CUDA
+   * warp group) to 36x larger stick pages! */
+  for (unsigned bucket = 0; bucket < 2u; bucket++) {
     for (unsigned i = 0; i < count; i++) {
       AirFunction *f = fns[i];
       if (!f) continue;
       if (!exact_post_sched && (f->use_cfg_analysis || f->loop_vectorize || f->enable_unroll))
         continue;
       unsigned nv = f->nvars < 256u ? f->nvars : 256u;
-      if (f->nb >= 2u && f->nb <= 512u && nv >= 2u && !f->nasms && !f->has_setjmp) {
-        efns[ne] = f;
-        eals[ne] = alloc_arr ? &alloc_arr[i] : NULL;
-        envs[ne] = nv;
-        eidx[ne] = i;
-        tot_rows += nv;
-        ne++;
+      if (f->nb < 2u || f->nb > 256u || nv < 1u || f->nasms || f->has_setjmp)
+        continue;
+      unsigned is_large = (f->nb > 32u || nv > 64u) ? 1u : 0u;
+      if (is_large != bucket) continue;
+      unsigned est_aux = 0;
+      int bad_cfg = 0;
+      for (unsigned k = 0; k < f->nb; k++) {
+        AirExit ex = f->block[k].exit;
+        if (ex == AIR_JMPI) { bad_cfg = 1; break; }
+        if (ex == AIR_SWITCH && f->switches && f->block[k].target < f->nswitches) {
+          unsigned deg = 1u + f->switches[f->block[k].target].count;
+          if (deg > 4u) est_aux += (deg - 2u) / 3u;
+        }
       }
+      if (bad_cfg || f->nb + est_aux > 256u) continue;
+      sc->efns[ne] = f;
+      sc->eals[ne] = alloc_ptrs ? alloc_ptrs[i] : (alloc_arr ? &alloc_arr[i] : NULL);
+      sc->envs[ne] = nv;
+      sc->eidx[ne] = i;
+      tot_rows += nv;
+      ne++;
     }
-    if (ne >= 2u && tot_rows > 0) {
-      uint64_t (*slab)[4] = (uint64_t (*)[4])malloc(tot_rows * sizeof *slab);
-      if (slab) {
-        size_t off = 0;
-        for (unsigned j = 0; j < ne; j++) {
-          ptrs[j] = slab + off;
-          off += envs[j];
-        }
-        if (cop->batch_liveness_and_interference(ne, ptrs, efns, eals, envs)) {
-          for (unsigned j = 0; j < ne; j++) {
-            fns[eidx[j]]->precomputed_interf = ptrs[j];
-            fns[eidx[j]]->precomputed_interf_nv =
-                envs[j] | (exact_post_sched ? 0x80000000u : 0u);
+  }
+  if (ne >= 2u && tot_rows > 0) {
+#if !defined(__s390x__)
+    /* Zero-copy pinned output path (CUDA `bar` arena: 0 `malloc`, 0 `memcpy`!). */
+    sc->ptrs[0] = NULL;
+    if (cop->batch_liveness_and_interference(ne, sc->ptrs, sc->efns, sc->eals, sc->envs)) {
+      for (unsigned j = 0; j < ne; j++) {
+        fns[sc->eidx[j]]->precomputed_interf = sc->ptrs[j];
+        fns[sc->eidx[j]]->precomputed_interf_nv =
+            sc->envs[j] | (exact_post_sched ? 0x80000000u : 0u);
+      }
+      return;
+    }
+#endif
+    /* Persistent thread-local slab for coprocessors that unpack into caller
+     * memory (e.g. IBM z17 `E4<=32` NNPA waves) — 0 per-batch `malloc`/`free`! */
+    uint64_t (*slab)[4] = air_batch_host_slab_ensure(sc, tot_rows);
+    if (!slab) return;
+    size_t off = 0;
+    for (unsigned j = 0; j < ne; j++) {
+      sc->ptrs[j] = slab + off;
+      off += sc->envs[j];
+    }
+    if (cop->batch_liveness_and_interference(ne, sc->ptrs, sc->efns, sc->eals, sc->envs)) {
+      for (unsigned j = 0; j < ne; j++) {
+        fns[sc->eidx[j]]->precomputed_interf = sc->ptrs[j];
+        fns[sc->eidx[j]]->precomputed_interf_nv =
+            sc->envs[j] | (exact_post_sched ? 0x80000000u : 0u);
+      }
+    } else if (ne > 32u) {
+      for (unsigned j0 = 0; j0 + 2u <= ne; j0 += 32u) {
+        unsigned chunk = (ne - j0 < 32u) ? (ne - j0) : 32u;
+        if (cop->batch_liveness_and_interference(chunk, sc->ptrs + j0,
+                                                 sc->efns + j0, sc->eals + j0,
+                                                 sc->envs + j0)) {
+          for (unsigned k = 0; k < chunk; k++) {
+            fns[sc->eidx[j0 + k]]->precomputed_interf = sc->ptrs[j0 + k];
+            fns[sc->eidx[j0 + k]]->precomputed_interf_nv =
+                sc->envs[j0 + k] | (exact_post_sched ? 0x80000000u : 0u);
           }
-        } else if (ne > 32u) {
-          /* Wave-32 fallback for IBM z17 E4<=32 NNPA hardware batching:
-           * apply per-wave results so a tail chunk of 1 still lets earlier
-           * 32-function waves use batched E4 hardware! */
-          for (unsigned j0 = 0; j0 + 2u <= ne; j0 += 32u) {
-            unsigned chunk = (ne - j0 < 32u) ? (ne - j0) : 32u;
-            if (cop->batch_liveness_and_interference(chunk, ptrs + j0,
-                                                     efns + j0, eals + j0,
-                                                     envs + j0)) {
-              for (unsigned k = 0; k < chunk; k++) {
-                fns[eidx[j0 + k]]->precomputed_interf = ptrs[j0 + k];
-                fns[eidx[j0 + k]]->precomputed_interf_nv =
-                    envs[j0 + k] | (exact_post_sched ? 0x80000000u : 0u);
-              }
-            }
-          }
         }
-        *slab_out = slab;
       }
     }
   }
-  free(ptrs);
-  free(eidx);
-  free(envs);
-  free((void *)eals);
-  free((void *)efns);
+}
+
+void air_compile_batch_ssa_precompute(AirFunction *const *fns, unsigned count,
+                                      void **ssa_slab_out) {
+  if (ssa_slab_out) *ssa_slab_out = NULL;
+  if (!fns || count < 2u || !ssa_slab_out) return;
+  air_batch_solve_ssa_coproc(air_get_coproc_ops(), count, fns, ssa_slab_out);
+}
+
+void air_compile_batch_precompute(AirTarget target, AirFunction *const *fns,
+                                  const void *const *allocs,
+                                  unsigned count, int exact_post_sched,
+                                  void **slab_out) {
+  (void)target;
+  if (slab_out) *slab_out = NULL;
+  if (!fns || count < 2u || !slab_out) return;
+  uint64_t (*slab)[4] = NULL;
+  air_batch_solve_coproc(air_get_coproc_ops(), count, fns, NULL,
+                         (const AirAllocation *const *)allocs,
+                         exact_post_sched, &slab);
+  *slab_out = slab;
+}
+
+void air_compile_batch_clear(AirFunction *const *fns, unsigned count,
+                             void *slab) {
+  if (fns) {
+    for (unsigned i = 0; i < count; i++) {
+      if (fns[i]) {
+        fns[i]->precomputed_interf = NULL;
+        fns[i]->precomputed_interf_nv = 0;
+        fns[i]->precomputed_ssa = NULL;
+        fns[i]->precomputed_ssa_nb = 0;
+        fns[i]->precomputed_ssa_nv = 0;
+      }
+    }
+  }
+  free(slab);
 }
 
 int air_compile_batch(AirTarget target, AirFunction *const *fns,
@@ -572,6 +882,8 @@ int air_compile_batch(AirTarget target, AirFunction *const *fns,
   if (!fns || !codes || !count) return 0;
   const AirCoprocOps *cop = (count >= 2u) ? air_get_coproc_ops() : NULL;
   uint64_t (*slab)[4] = NULL;
+  void *ssa_slab = NULL;
+  air_batch_solve_ssa_coproc(cop, count, fns, &ssa_slab);
 
 #if !defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY
 #if !defined(AIR_NO_S390X) || !AIR_NO_S390X
@@ -605,7 +917,7 @@ int air_compile_batch(AirTarget target, AirFunction *const *fns,
             all_ok = 0;
           }
         }
-        air_batch_solve_coproc(cop, count, pfns, als, 1, &slab);
+        air_batch_solve_coproc(cop, count, pfns, als, NULL, 1, &slab);
         for (unsigned i = 0; i < count; i++) {
           if (prep_ok[i]) {
             if (!air_codegen_s390x(fns[i], &als[i], &codes[i],
@@ -615,9 +927,13 @@ int air_compile_batch(AirTarget target, AirFunction *const *fns,
           }
           fns[i]->precomputed_interf = NULL;
           fns[i]->precomputed_interf_nv = 0;
+          fns[i]->precomputed_ssa = NULL;
+          fns[i]->precomputed_ssa_nb = 0;
+          fns[i]->precomputed_ssa_nv = 0;
           air_release_allocation(&als[i]);
         }
         free(slab);
+        free(ssa_slab);
         free(pfns);
         free(prep_ok);
         free(als);
@@ -631,7 +947,7 @@ int air_compile_batch(AirTarget target, AirFunction *const *fns,
 #endif
 #endif
 
-  air_batch_solve_coproc(cop, count, fns, NULL, 0, &slab);
+  air_batch_solve_coproc(cop, count, fns, NULL, NULL, 0, &slab);
   int all_ok = 1;
   for (unsigned i = 0; i < count; i++) {
     int ok = air_compile_detailed(target, fns[i], &codes[i],
@@ -640,10 +956,14 @@ int air_compile_batch(AirTarget target, AirFunction *const *fns,
     if (fns[i]) {
       fns[i]->precomputed_interf = NULL;
       fns[i]->precomputed_interf_nv = 0;
+      fns[i]->precomputed_ssa = NULL;
+      fns[i]->precomputed_ssa_nb = 0;
+      fns[i]->precomputed_ssa_nv = 0;
     }
     if (!ok) all_ok = 0;
   }
   free(slab);
+  free(ssa_slab);
   return all_ok;
 }
 

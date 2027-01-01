@@ -910,9 +910,13 @@ typedef struct AirFunction {
   AirCallEffect *call_effects; /* parallel to calls[0..ncall_effects) */
   unsigned ncall_effects, call_effect_cap;
   /* Optional borrowed precomputed 256-var interference matrix (uint64_t (*)[4])
+   * and Control-Flow Global SSA phi solution (`entry_live[4]` + `phi[nb][4]`)
    * populated by mega-batch coprocessor compilation (`air_compile_batch`). */
   const void *precomputed_interf;
   unsigned precomputed_interf_nv;
+  const void *precomputed_ssa;
+  unsigned precomputed_ssa_nb;
+  unsigned precomputed_ssa_nv;
 } AirFunction;
 
 /* Typed consumers do not infer features from ISA. A zero feature record

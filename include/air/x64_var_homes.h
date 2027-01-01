@@ -157,8 +157,10 @@ static void x64vh_color(const AirFunction *f, AirAllocation *a, const X64Layout 
       const uint64_t (*src_intf)[4] = NULL;
       uint64_t local_intf[256][4];
       const AirCoprocOps *cop = air_get_coproc_ops();
-      if (f->precomputed_interf && f->precomputed_interf_nv == n &&
-          !f->use_cfg_analysis && !f->loop_vectorize && !f->enable_unroll) {
+      if (f->precomputed_interf &&
+          (f->precomputed_interf_nv == (n | 0x80000000u) ||
+           (f->precomputed_interf_nv == n && !f->use_cfg_analysis &&
+            !f->loop_vectorize && !f->enable_unroll))) {
         src_intf = (const uint64_t (*)[4])f->precomputed_interf;
       } else if (cop && cop->liveness_and_interference &&
                  cop->liveness_and_interference(local_intf, f, a, n)) {

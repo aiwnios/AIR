@@ -1019,20 +1019,79 @@ static inline int air_ssa_build_borrowed(const AirFunction *f,
     access[a] = i + 1u;
   }
 
-  /* 2. Build dominance frontiers and insert minimal pruned phis. */
+  /* 2. Fused 4-stage Coprocessor Global SSA (`precomputed_ssa` from mega-batch
+   *    compilation OR single-launch `cop->batch_ssa_phi_solve`): solves
+   *    `idom -> Dom -> DF_T -> LiveIn -> EntryPrune -> IDF+ Pruned Phi` on the
+   *    coprocessor BEFORE running `air_ssa_build_frontiers` on the CPU! */
   int any_eligible = 0;
   for (unsigned a = 0; a < s; a++)
     if (ssa->eligible[a] && access[a]) { any_eligible = 1; break; }
 
-  if (any_eligible && !air_ssa_build_frontiers(ssa, seen, front, &df, &df_used, &df_cap)) {
+  int nnpa_ssa_done = 0;
+  if (any_eligible && n >= 2u && n <= 256u && s >= 2u && s <= 256u) {
+    const uint64_t (*ssa_sol)[4] = NULL;
+    if (f->precomputed_ssa && f->precomputed_ssa_nb == n &&
+        f->precomputed_ssa_nv == s) {
+      ssa_sol = (const uint64_t (*)[4])f->precomputed_ssa;
+    } else {
+      const AirCoprocOps *cop = air_get_coproc_ops();
+      if (cop && cop->batch_ssa_phi_solve) {
+        uint16_t idom_u16[256];
+        for (unsigned b = 0; b < n; b++)
+          idom_u16[b] = (b == 0u) ? 0u : (g->reachable[b] ? (uint16_t)g->idom[b] : 0xffffu);
+        const uint16_t *idom_ptr = idom_u16;
+        uint64_t (*out_ptr)[4] = NULL;
+        if (cop->batch_ssa_phi_solve(1u, &out_ptr, &f, &idom_ptr, &s))
+          ssa_sol = (const uint64_t (*)[4])out_ptr;
+      }
+    }
+    if (ssa_sol) {
+      uint64_t elig_mask[4] = {0, 0, 0, 0};
+      for (unsigned a = 0; a < s; a++) {
+        if (!ssa->eligible[a] || !access[a]) continue;
+        unsigned aw = a >> 6;
+        uint64_t abit = UINT64_C(1) << (a & 63u);
+        if (ssa_sol[0][aw] & abit) {
+          ssa->eligible[a] = 0;
+        } else {
+          elig_mask[aw] |= abit;
+          ssa->promoted_slots++;
+        }
+      }
+      if (ssa->promoted_slots > 0) {
+        unsigned nw = (s + 63u) >> 6;
+        for (unsigned t = 0; t < n; t++) {
+          if (!g->reachable[t]) continue;
+          for (unsigned cw = 0; cw < nw; cw++) {
+            uint64_t mask = ssa_sol[1u + t][cw] & elig_mask[cw];
+            while (mask) {
+              unsigned bit = (unsigned)__builtin_ctzll(mask);
+              mask &= mask - 1u;
+              unsigned a = cw * 64u + bit;
+              if (!air_ssa_create_phi(ssa, t, a, f->vars[a].type,
+                                      f->vars[a].vec_bytes, edge_of_rev)) {
+                free(df);
+                free(edge_of_rev);
+                free(buf);
+                air_ssa_free(ssa);
+                return 0;
+              }
+            }
+          }
+        }
+      }
+      nnpa_ssa_done = 1;
+    }
+  }
+
+  if (!nnpa_ssa_done && any_eligible &&
+      !air_ssa_build_frontiers(ssa, seen, front, &df, &df_used, &df_cap)) {
     free(df);
     free(edge_of_rev);
     free(buf);
     air_ssa_free(ssa);
     return 0;
   }
-
-  int nnpa_ssa_done = 0;
 #if defined(__s390x__) && defined(__linux__)
   if (any_eligible) {
     AirNnpaSsaCtx nctx;

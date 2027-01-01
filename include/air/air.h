@@ -116,6 +116,14 @@ int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *code,
 int air_compile_batch(AirTarget target, AirFunction *const *fns,
                       AirMachineCode *codes, AirRelocs *relocs,
                       AirCompileError *errors, unsigned count);
+void air_compile_batch_ssa_precompute(AirFunction *const *fns, unsigned count,
+                                      void **ssa_slab_out);
+void air_compile_batch_precompute(AirTarget target, AirFunction *const *fns,
+                                  const void *const *allocs,
+                                  unsigned count, int exact_post_sched,
+                                  void **slab_out);
+void air_compile_batch_clear(AirFunction *const *fns, unsigned count,
+                             void *slab);
 /* Resolve the client ABI profile for one function without a target-specific
  * register view: per-function attachment, then the embedder resolver, then the
  * top of the thread-local scope. Returns 1 and fills `out` when a client
