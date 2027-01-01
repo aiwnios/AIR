@@ -5,10 +5,14 @@
 
 #define AIR_HAVE_INLINE_CALL_FREE 1
 
-#if defined(__e2k__) || defined(__s390x__)
-/* E2K-v5 and IBM z15-z17 both have 128 KiB L1I (256-byte lines), 6-wide issue, and ~20-cycle
- * call/return overhead, so aggressive leaf inlining pays off far more than
- * on OoO x86/ARM. */
+#if defined(__e2k__)
+/* Elbrus-8SV (E2K-v5): 128 KiB L1I (256-byte lines), 192 window GPRs + 14 local
+ * globals, 6-wide VLIW issue, and ~20-cycle guest call/save/reseed overhead.
+ * Keep AIR_INLINE_SOURCE_VALUES <= 64 to fit air_inline_block_live's uint64_t mask. */
+enum { AIR_INLINE_VALUES = 36, AIR_INLINE_SOURCE_VALUES = 64,
+       AIR_INLINE_ARGS = 8, AIR_INLINE_CALLER_VALUES = 2048 };
+#elif defined(__s390x__)
+/* IBM z15-z17: 128 KiB L1I (256-byte lines), 6-wide issue, and high call overhead. */
 enum { AIR_INLINE_VALUES = 24, AIR_INLINE_SOURCE_VALUES = 64,
        AIR_INLINE_ARGS = 8, AIR_INLINE_CALLER_VALUES = 2048 };
 #else
@@ -72,7 +76,11 @@ static inline int air_inline_reference_load(const AirValue *v,
 /* Keep the existing value budget. Match bounded, forward-only return trees
  * rather than cloning general control flow. Every speculated arm must pass
  * the same nontrapping integer allowlist as the straight-line case. */
+#if defined(__e2k__)
+enum { AIR_INLINE_BLOCKS = 12, AIR_INLINE_BRANCHES = 4 };
+#else
 enum { AIR_INLINE_BLOCKS = 8, AIR_INLINE_BRANCHES = 2 };
+#endif
 typedef struct {
   AirInlineLeaf leaf;
   unsigned ids[AIR_INLINE_SOURCE_VALUES];

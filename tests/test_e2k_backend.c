@@ -46,11 +46,19 @@ static void inspect(const uint8_t *bytes, size_t n, unsigned rx, const AirE2kSta
   CHECK(n && n <= AIR_MAX_BYTES && !(n % 8));
   AirE2kStats trace = {0};
   for (size_t i = 0; i < n;) {
+    uint64_t d[AIR_E2K_DEC_WORDS];
+    size_t dec_n = air_e2k_decode(bytes + i, n - i, d);
+    CHECK(dec_n && i + dec_n <= n);
+    if (d[AIR_E2K_DEC_FLAGS] & AIR_E2K_D_APB) {
+      CHECK(dec_n == 16 && i > 0);
+      ++trace.packet_count;
+      ++trace.occupancy[0];
+      i += 16;
+      continue;
+    }
     uint32_t hs = word(bytes + i);
     unsigned len = (((hs >> 4) & 7) + 1) * 8;
-    CHECK(i + len <= n && (hs & 15) * 4 < len);
-    uint64_t d[AIR_E2K_DEC_WORDS];
-    CHECK(air_e2k_decode(bytes + i, n - i, d) == len);
+    CHECK(dec_n == len && (hs & 15) * 4 < len);
     CHECK(!(d[AIR_E2K_DEC_FLAGS] & (AIR_E2K_D_UNKNOWN | AIR_E2K_D_SDISP |
                                    AIR_E2K_D_RETURN | AIR_E2K_D_CALL)));
     unsigned slot = 1 + ((hs >> 12) & 1);
@@ -61,10 +69,13 @@ static void inspect(const uint8_t *bytes, size_t n, unsigned rx, const AirE2kSta
       const uint64_t *decoded = d + AIR_E2K_DEC_HEADER + ch * AIR_E2K_DEC_STRIDE;
       CHECK(decoded[AIR_E2K_DEC_NAME] && decoded[AIR_E2K_DEC_ALS] == word(bytes + i + 4*slot));
       unsigned opcode = bytes[i + slot*4 + 3] & 127;
+      unsigned mas = (unsigned)((decoded[AIR_E2K_DEC_ATTR] >> AIR_E2K_D_MAS_SHIFT) & 127u);
       /* Some non-memory operations reuse these opcode numbers, but
        * never on the channels reserved for the corresponding access. */
       if (opcode >= 0x64 && opcode <= 0x67 && (0x2d & (1u<<ch))) ++trace.memory.loads;
       if (opcode >= 0x24 && opcode <= 0x27 && (0x24 & (1u<<ch))) ++trace.memory.stores;
+      if ((opcode == 0x1e || opcode == 0x1f) && (0x24 & (1u<<ch)) && mas == AIR_E2K_MAS_AAURW)
+        ++trace.memory.stores;
       ++trace.channels[ch];
       ++active;
       ++slot;
@@ -81,7 +92,8 @@ static void inspect(const uint8_t *bytes, size_t n, unsigned rx, const AirE2kSta
     if (hs & 0x4000) {
       CHECK(slot*4 < len);
       uint32_t cs = word(bytes + i + 4*slot++);
-      CHECK(!(cs & 0x30000000u)); /* no native return or system transfer */
+      /* Allow DISP/IBRANCH (op=0) and LDISP %ctpr2 (0x90000000); reject native RETURN/SDISP. */
+      CHECK(!(cs & 0x30000000u) || (cs & 0xf0000000u) == 0x90000000u);
       int64_t delta = (int64_t)(cs & 0x0fffffffu);
       if (delta & 0x08000000) delta -= 0x10000000;
       CHECK((int64_t)d[AIR_E2K_DEC_DELTA] == 8*delta);
@@ -973,7 +985,7 @@ static void opt_flag_producers(void) {
     AIR_E2K_OPT_SCHED_L1, AIR_E2K_OPT_SCHED_L2, AIR_E2K_OPT_IFCONV,
     AIR_E2K_OPT_IPD_POLICY, AIR_E2K_OPT_ADDR_FOLD, AIR_E2K_OPT_FP_OPT,
     AIR_E2K_OPT_CALLEE_SAVED, AIR_E2K_OPT_TCO, AIR_E2K_OPT_PLS_PRED,
-    AIR_E2K_OPT_HW_LOOP,
+    AIR_E2K_OPT_HW_LOOP, AIR_E2K_OPT_DAM, AIR_E2K_OPT_AAU,
   };
   AirValue v[] = {ARG(0), ARG(1), BIN(ADD,0,1), IMM(3), BIN(MUL,2,3)};
   AirBlock b[] = {RET(0,5,4)};
@@ -997,6 +1009,156 @@ static void opt_flag_producers(void) {
   release(combined);
   release(base);
   CHECK(changed > 0);
+}
+
+static void dam_and_aau_backend(void) {
+  const uint32_t v5_all =
+    AIR_E2K_OPT_ALLOC_RR | AIR_E2K_OPT_GREG_SPILL | AIR_E2K_OPT_V5_PIPES |
+    AIR_E2K_OPT_SCHED_L1 | AIR_E2K_OPT_SCHED_L2 | AIR_E2K_OPT_IFCONV |
+    AIR_E2K_OPT_IPD_POLICY | AIR_E2K_OPT_ADDR_FOLD | AIR_E2K_OPT_FP_OPT |
+    AIR_E2K_OPT_CALLEE_SAVED | AIR_E2K_OPT_TCO | AIR_E2K_OPT_PLS_PRED |
+    AIR_E2K_OPT_HW_LOOP | AIR_E2K_OPT_DAM | AIR_E2K_OPT_AAU;
+
+  test_name = "E2K-v5 DAM speculative load hoisting across may-alias store";
+  {
+    AirValue v[] = {
+      ARG(0), ARG(1), ARG(2),
+      {.op=AIR_STORE, .a=0, .b=2, .aux=8},
+      {.op=AIR_LOAD,  .a=1, .aux=8},
+      IMM(1),
+      BIN(ADD, 4, 5),
+    };
+    AirBlock b[] = {RET(0, COUNT(v), 6)};
+    AirFunction f = FN(v, b, 3);
+    f.e2k_opt_flags = v5_all;
+    Image img = build(&f, NULL, 0);
+    CHECK(img.stats.dam_spec_loads == 1);
+    int64_t a = 10, q = 41, same = 10;
+    expect(img, 3, (int64_t[]){(intptr_t)&a, (intptr_t)&q, 99}, 42);
+    expect(img, 3, (int64_t[]){(intptr_t)&same, (intptr_t)&same, 99}, 100);
+    release(img);
+  }
+
+  test_name = "E2K-v5 DAM partial 4-byte store overlap recovery";
+  {
+    AirValue v[] = {
+      ARG(0), ARG(1), ARG(2),
+      {.op=AIR_STORE, .a=0, .b=2, .aux=4},
+      {.op=AIR_LOAD,  .a=1, .aux=8},
+      IMM(1),
+      BIN(ADD, 4, 5),
+    };
+    AirBlock b[] = {RET(0, COUNT(v), 6)};
+    AirFunction f = FN(v, b, 3);
+    f.e2k_opt_flags = v5_all;
+    Image img = build(&f, NULL, 0);
+    CHECK(img.stats.dam_spec_loads == 1);
+    uint64_t word64 = UINT64_C(0x0102030405060708);
+    int32_t *hi32 = (int32_t *)((char *)&word64 + 4);
+    expect(img, 3, (int64_t[]){(intptr_t)hi32, (intptr_t)&word64, 0x11223344},
+           UINT64_C(0x1122334405060709));
+    release(img);
+  }
+
+  test_name = "E2K-v5 AAU/APB 2-stream counted %lsr1 dot product";
+  {
+    AirVar vars[] = {
+      {.type=AIR_I64}, {.type=AIR_I64}, {.type=AIR_I64},
+      {.type=AIR_I64}, {.type=AIR_I64}
+    };
+    AirValue v[] = {
+      IMM(0), {.op=AIR_VSET, .a=0, .imm=0},
+      IMM(0), {.op=AIR_VSET, .a=2, .imm=1},
+      ARG(0), {.op=AIR_VSET, .a=4, .imm=2},
+      ARG(1), {.op=AIR_VSET, .a=6, .imm=3},
+      ARG(2), {.op=AIR_VSET, .a=8, .imm=4},
+      /* block 1: test */
+      {.op=AIR_VGET, .imm=1},
+      {.op=AIR_VGET, .imm=4},
+      {.op=AIR_ICMP, .a=10, .b=11, .aux=AIR_CC_SGE},
+      /* block 2: body */
+      {.op=AIR_VGET, .imm=1},
+      IMM(3), BIN(SHL, 13, 14),
+      {.op=AIR_VGET, .imm=2}, BIN(ADD, 16, 15), {.op=AIR_LOAD, .a=17, .aux=8},
+      {.op=AIR_VGET, .imm=3}, BIN(ADD, 19, 15), {.op=AIR_LOAD, .a=20, .aux=8},
+      BIN(MUL, 18, 21),
+      {.op=AIR_VGET, .imm=0}, BIN(ADD, 23, 22), {.op=AIR_VSET, .a=24, .imm=0},
+      IMM(1), BIN(ADD, 13, 26), {.op=AIR_VSET, .a=27, .imm=1},
+      /* block 3: ret */
+      {.op=AIR_VGET, .imm=0},
+    };
+    AirBlock b[] = {
+      {.start=0,  .end=10, .exit=AIR_NEXT},
+      {.start=10, .end=13, .exit=AIR_JNZ, .result=12, .target=3},
+      {.start=13, .end=29, .exit=AIR_JMP, .target=1},
+      RET(29, 30, 29),
+    };
+    AirFunction f = FN(v, b, 3);
+    f.vars = vars;
+    f.nvars = COUNT(vars);
+    f.e2k_opt_flags = v5_all;
+    Image img = build(&f, NULL, 0);
+    CHECK(img.stats.aau_streams == 2);
+    int64_t arr_a[64], arr_b[64], ref64 = 0;
+    for (int i = 0; i < 64; ++i) {
+      arr_a[i] = i + 3;
+      arr_b[i] = 2 * i + 1;
+      ref64 += arr_a[i] * arr_b[i];
+    }
+    expect(img, 3, (int64_t[]){(intptr_t)arr_a, (intptr_t)arr_b, 64}, (uint64_t)ref64);
+    expect(img, 3, (int64_t[]){(intptr_t)arr_a, (intptr_t)arr_b, 1},  3);
+    expect(img, 3, (int64_t[]){(intptr_t)arr_a, (intptr_t)arr_b, 0},  0);
+    release(img);
+  }
+
+  /* 3. Inverted-polarity 2-target AIR_JNZ if-conversion over chained AIR_SELECT
+   *    with speculative NULL dereference on the untaken arm (merged,sm safety). */
+  {
+    AirVar vars[] = {{.type = AIR_I64}};
+    AirValue v[] = {
+      ARG(0),
+      IMM(999), {.op = AIR_VSET, .a = 1, .imm = 0},
+      IMM(0), {.op = AIR_ICMP, .a = 0, .b = 3, .aux = AIR_CC_NE},
+      /* block 1: taken when ptr != NULL (b->target = 1, false_target = 2) */
+      ARG(0), {.op = AIR_LOAD, .a = 5, .aux = 8},
+      ARG(1), BIN(ADD, 6, 7),
+      ARG(2), ARG(3),
+      {.op = AIR_ICMP, .a = 8, .b = 9,  .aux = AIR_CC_SLT},
+      {.op = AIR_ICMP, .a = 8, .b = 10, .aux = AIR_CC_SGT},
+      {.op = AIR_SELECT, .type = AIR_I64, .a = 12, .b = 10, .c = 8},
+      {.op = AIR_SELECT, .type = AIR_I64, .a = 11, .b = 9,  .c = 13},
+      {.op = AIR_VSET, .a = 14, .imm = 0},
+      /* block 2: join */
+      {.op = AIR_VGET, .imm = 0},
+    };
+    AirBlock b[] = {
+      {.start = 0,  .end = 5,  .exit = AIR_JNZ, .result = 4, .target = 1,
+       .target_false = 2, .flags = AIR_BLOCK_EXPLICIT_FALSE},
+      {.start = 5,  .end = 16, .exit = AIR_NEXT},
+      RET(16, 17, 16),
+    };
+    AirFunction f = FN(v, b, 4);
+    f.vars = vars;
+    f.nvars = COUNT(vars);
+    f.e2k_opt_flags = v5_all;
+    Image img = build(&f, NULL, 0);
+    size_t off = 0;
+    unsigned ibranches = 0;
+    while (off < img.stats.code_bytes) {
+      uint64_t dec[AIR_E2K_DEC_WORDS];
+      size_t sz = air_e2k_decode(img.entry + off, img.stats.code_bytes - off, dec);
+      CHECK(sz > 0 && !(dec[AIR_E2K_DEC_FLAGS] & AIR_E2K_D_UNKNOWN));
+      if (dec[AIR_E2K_DEC_FLAGS] & AIR_E2K_D_IBRANCH) ++ibranches;
+      off += sz;
+    }
+    CHECK(off == img.stats.code_bytes && ibranches == 0);
+    int64_t cell = 50;
+    expect(img, 4, (int64_t[]){0, -100, 10, 80}, 999);
+    expect(img, 4, (int64_t[]){(intptr_t)&cell, -100, 10, 80}, 10);
+    expect(img, 4, (int64_t[]){(intptr_t)&cell, 50, 10, 80}, 80);
+    expect(img, 4, (int64_t[]){(intptr_t)&cell, 5, 10, 80}, 55);
+    release(img);
+  }
 }
 
 static void native_i32_e2k(void) {
@@ -1079,6 +1241,7 @@ int main(void) {
   coalesce_live_alias_conflict();
   ifconv_promoted_frame_reg();
   opt_flag_producers();
+  dam_and_aau_backend();
   printf("e2k: %u compiled images, %u guest executions, rejection paths passed\n",
          builds, executions);
   return 0;

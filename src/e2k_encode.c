@@ -134,7 +134,8 @@ static int layout(const AirE2kBundle *b, Layout *l) {
                 + !!(b->flags & WITH_CS0) + !!(b->flags & HAS_CS1);
   if (b->ales_02c0 & 0x24u) ++l->middle; /* Explicit ALES2/5 before CS1. */
   /* ALES2 and ALES5 are implicit at the default extension value. */
-  unsigned nhalf = pop6(b->ales & 0x1bu);
+  unsigned naa = !!(b->aa_mask & 3u) + !!(b->aa_mask & 12u) + pop6(b->aa_mask);
+  unsigned nhalf = pop6(b->ales & 0x1bu) + naa;
   unsigned raw = l->middle + (nhalf + 1)/2 + l->nlit + l->ncds + b->npls;
   l->words = (raw + 1) & ~1u;
   return l->words <= 16;
@@ -146,10 +147,10 @@ static int accept(AirE2kBundle *b, const AirE2kBundle *trial) {
    * scheduler trial placements while guaranteeing identical acceptance:
    * if at most 2 wide literals (including setwd) are present, LTS cannot
    * exceed 4 words; if the worst-case word count fits in 16, accept directly. */
-  if (trial->wide || trial->npls || (trial->ales_02c0 & 0x24u)) {
+  if (trial->wide || trial->npls || trial->aa_mask || (trial->ales_02c0 & 0x24u)) {
     unsigned nw = pop6(trial->wide);
     unsigned has_wd = !!(trial->flags & WITH_WD);
-    if (nw + has_wd > 2) {
+    if (trial->aa_mask || nw + has_wd > 2) {
       if (!layout(trial, &l)) return 0;
     } else {
       unsigned mid = 1u + !!(trial->flags & WITH_SS) + pop6(trial->channels) +
@@ -352,6 +353,11 @@ int air_e2k_disp(AirE2kBundle *b, unsigned ctpr, int64_t delta) {
                                                   ((uint32_t)(delta / 8) & 0x0fffffffu));
 }
 
+int air_e2k_ldisp(AirE2kBundle *b, int64_t delta) {
+  return valid_delta(delta) && prepare(b, 2, (2u << 30) | (1u << 28) |
+                                               ((uint32_t)(delta / 8) & 0x0fffffffu));
+}
+
 int air_e2k_return(AirE2kBundle *b) {
   return prepare(b, 3, 0xf0000000u);
 }
@@ -386,14 +392,143 @@ int air_e2k_ct(AirE2kBundle *b, unsigned ctpr, unsigned cond) {
   return ctpr && transfer(b, ctpr, cond, 0, 0, 0);
 }
 
-int air_e2k_ct_loop(AirE2kBundle *b, unsigned ctpr) {
-  if (!ctpr || ctpr > 3 || ctpr == b->prepare || (b->ss & 0x1ffu)) return 0;
+int air_e2k_ct_loop_ex(AirE2kBundle *b, unsigned ctpr, unsigned alcf) {
+  if (!ctpr || ctpr > 3 || ctpr == b->prepare || (b->ss & 0x1ffu) || alcf > 1) return 0;
   AirE2kBundle t = *b;
   t.flags |= WITH_SS;
   if (!(t.flags & WITH_IPD)) t.ss |= 0xc0000000u;
-  /* SS bit 16 = alct=1 (advance loop counter on taken backedge), alcf=0. */
-  t.ss |= (1u << 16) | (ctpr << 10) | AIR_E2K_NOT_LOOP_END;
+  /* SS bit 16 = alct=1, bit 17 = alcf. */
+  t.ss |= (alcf << 17) | (1u << 16) | (ctpr << 10) | AIR_E2K_NOT_LOOP_END;
   return accept(b, &t);
+}
+
+int air_e2k_ct_loop(AirE2kBundle *b, unsigned ctpr) {
+  return air_e2k_ct_loop_ex(b, ctpr, 0);
+}
+
+int air_e2k_loop_mode(AirE2kBundle *b) {
+  b->loop_mode = 1;
+  return 1;
+}
+
+int air_e2k_bap(AirE2kBundle *b) {
+  if (b->ss & (3u << 28)) return 0;
+  AirE2kBundle t = *b;
+  t.flags |= WITH_SS;
+  if (!(t.flags & WITH_IPD)) t.ss |= 0xc0000000u;
+  t.ss |= 1u << 28;
+  return accept(b, &t);
+}
+
+static int mas_shift_for_channel(unsigned ch, unsigned *shift_out) {
+  switch (ch) {
+  case 0: *shift_out = 21; return 1;
+  case 2: *shift_out = 14; return 1;
+  case 3: *shift_out = 7;  return 1;
+  case 5: *shift_out = 0;  return 1;
+  default: return 0;
+  }
+}
+
+int air_e2k_mas(AirE2kBundle *b, unsigned ch, unsigned mas) {
+  unsigned shift = 0, bit = 1u << ch;
+  if (!mas) return 1;
+  if (ch >= 6 || mas > 0x7fu || !mas_shift_for_channel(ch, &shift)) return 0;
+  if (!(b->channels & bit) || !((b->loads | b->stores) & bit)) return 0;
+  if (b->flags & (WITH_WD | WITH_BN | WITH_CALL)) return 0;
+  /* Enforce hardware DAM channel legality (relcc2 spec/isa/speculation.md):
+   *  - lock load (mas=0x4 with ,sm): ALC0 or ALC3 only;
+   *  - check load (mas=0x3 without ,sm): ALC2 or ALC5 only. */
+  int is_load = !!(b->loads & bit);
+  int is_sm = !!(b->als[ch] & 0x80000000u);
+  if (is_load && is_sm && mas == AIR_E2K_MAS_DAM_LOCK && ch != 0 && ch != 3)
+    return 0;
+  if (is_load && !is_sm && mas == AIR_E2K_MAS_DAM_CHECK && ch != 2 && ch != 5)
+    return 0;
+  AirE2kBundle t = *b;
+  if (!(t.flags & WITH_MAS)) {
+    t.flags |= WITH_MAS;
+    t.cs1 = 0x60000000u;
+  }
+  if ((t.cs1 >> shift) & 0x7fu) return 0;
+  t.cs1 |= (uint32_t)mas << shift;
+  return accept(b, &t);
+}
+
+int air_e2k_dam_inv(AirE2kBundle *b, unsigned ch, unsigned zero_reg) {
+  if ((ch != 2 && ch != 5) || !isreg(zero_reg)) return 0;
+  AirE2kBundle t = *b;
+  if (!air_e2k_add(&t, ch, AIR_E2K_STD, zero_reg, air_e2k_u5(0), air_e2k_imm(0)) ||
+      !air_e2k_mas(&t, ch, AIR_E2K_MAS_DAM_INV))
+    return 0;
+  *b = t;
+  return 1;
+}
+
+int air_e2k_aaurw(AirE2kBundle *b, unsigned ch, int is64, unsigned src_reg,
+                  unsigned aa_sel) {
+  unsigned bit = 1u << ch;
+  if ((ch != 2 && ch != 5) || (b->channels & bit) || !isreg(src_reg) ||
+      aa_sel > 0xffffu || (b->flags & (WITH_WD | WITH_BN | WITH_CALL)))
+    return 0;
+  /* Like stores, ALC2 aaurw conflicts with ALC3 load; ALC5 with ALC0 load. */
+  if (b->loads & (ch == 2 ? 8u : 1u)) return 0;
+  if (src_reg < 0x80 && (b->flags & WITH_BN)) return 0;
+  AirE2kBundle t = *b;
+  if (src_reg < 0x80) t.based |= (uint8_t)bit;
+  t.channels |= (uint8_t)bit;
+  t.stores |= (uint8_t)bit;
+  t.ales |= (uint8_t)bit;
+  t.als[ch] = ((uint32_t)(is64 ? 0x1fu : 0x1eu) << 24) |
+              ((uint32_t)aa_sel << 8) | src_reg;
+  if (!(t.flags & WITH_MAS)) {
+    t.flags |= WITH_MAS;
+    t.cs1 = 0x60000000u;
+  }
+  unsigned shift = ch == 2 ? 14u : 0u;
+  if ((t.cs1 >> shift) & 0x7fu) return 0;
+  t.cs1 |= (uint32_t)AIR_E2K_MAS_AAURW << shift;
+  return accept(b, &t);
+}
+
+int air_e2k_mova(AirE2kBundle *b, unsigned aa_ch, unsigned fmt, unsigned area,
+                 unsigned ind_bytes, unsigned am, unsigned dst) {
+  if (aa_ch >= 4 || (b->aa_mask & (1u << aa_ch)) || !isreg(dst) ||
+      (fmt != AIR_E2K_MOVA_B && fmt != AIR_E2K_MOVA_H &&
+       fmt != AIR_E2K_MOVA_W && fmt != AIR_E2K_MOVA_D &&
+       fmt != AIR_E2K_MOVA_QP) ||
+      area > 31u || ind_bytes > 31u || am > 1u)
+    return 0;
+  if (dst < 0x80 && (b->flags & WITH_BN)) return 0;
+  AirE2kBundle t = *b;
+  if (dst < 0x80) t.based |= 0x40u;
+  t.aa_mask |= (uint8_t)(1u << aa_ch);
+  t.aa_dst[aa_ch] = (uint8_t)dst;
+  t.aa_op[aa_ch] = (uint16_t)((fmt << 12) | (area << 6) | (ind_bytes << 1) | am);
+  t.flags |= WITH_SS;
+  if (!(t.flags & WITH_IPD)) t.ss |= 0xc0000000u;
+  t.ss |= 1u << (12u + aa_ch);
+  return accept(b, &t);
+}
+
+uint32_t air_e2k_fapb(unsigned ct_or_dpl, unsigned fmt, unsigned mrng,
+                      unsigned aad, unsigned incr, unsigned ind,
+                      unsigned asz, unsigned abs) {
+  return ((ct_or_dpl & 1u) << 31) | ((fmt & 7u) << 25) | ((mrng & 31u) << 20) |
+         ((aad & 31u) << 15) | ((incr & 7u) << 12) | ((ind & 15u) << 8) |
+         ((asz & 7u) << 5) | (abs & 31u);
+}
+
+void air_e2k_pack_apb(uint8_t out[16], uint32_t aps0, uint32_t disp0,
+                      uint32_t aps1, uint32_t disp1) {
+  out[0]  = (uint8_t)aps0;        out[1]  = (uint8_t)(aps0 >> 8);
+  out[2]  = (uint8_t)(aps0 >> 16); out[3] = (uint8_t)(aps0 >> 24);
+  out[4]  = (uint8_t)disp0;       out[5]  = (uint8_t)(disp0 >> 8);
+  out[6]  = (uint8_t)(disp0 >> 16); out[7] = (uint8_t)(disp0 >> 24);
+  out[8]  = (uint8_t)aps1;        out[9]  = (uint8_t)(aps1 >> 8);
+  out[10] = (uint8_t)(aps1 >> 16); out[11] = (uint8_t)(aps1 >> 24);
+  out[12] = (uint8_t)disp1;       out[13] = (uint8_t)(disp1 >> 8);
+  out[14] = (uint8_t)(disp1 >> 16); out[15] = (uint8_t)(disp1 >> 24);
 }
 
 int air_e2k_call(AirE2kBundle *b, unsigned ctpr, unsigned wbs, unsigned cond) {
@@ -447,7 +582,8 @@ size_t air_e2k_pack(const AirE2kBundle *b, uint8_t *out, size_t capacity) {
   if (size > capacity) return 0;
   memset(out, 0, size);
   uint32_t hs = l.middle - 1;
-  hs |= (l.words/2 - 1) << 4 | (uint32_t)b->nops << 7;
+  hs |= (l.words/2 - 1) << 4 | (uint32_t)b->nops << 7 |
+        ((uint32_t)(b->loop_mode & 1u) << 10);
   hs |= !!(b->flags & WITH_SS) << 12 | !!(b->flags & WITH_CS0) << 14 |
         !!(b->flags & HAS_CS1) << 15;
   hs |= l.ncds << 16 | (uint32_t)b->npls << 18 | (uint32_t)b->ales << 20 | (uint32_t)b->channels << 26;
@@ -464,19 +600,21 @@ size_t air_e2k_pack(const AirE2kBundle *b, uint8_t *out, size_t capacity) {
     put32(out + 4*pos++, hi << 16 | lo);
   }
   if (b->flags & HAS_CS1) put32(out + 4*pos++, b->cs1);
-  if (b->ales_02c0 & 0x1bu) {
-    unsigned n = 0, pair = 0;
+  if ((b->ales & 0x1bu) || b->aa_mask) {
+    uint16_t halves[10];
+    unsigned nh = 0;
     for (unsigned ch = 0; ch < 6; ++ch) {
       if (!(b->ales & 0x1bu & (1u << ch))) continue;
-      unsigned v = (b->ales_02c0 & (1u << ch)) ? QP_ALES : DEFAULT_ALES;
-      if (n++ & 1u) { put32(out + 4*pos++, pair | v); pair = 0; }
-      else pair = v << 16;
+      halves[nh++] = (uint16_t)((b->ales_02c0 & (1u << ch)) ? QP_ALES : DEFAULT_ALES);
     }
-    if (n & 1u) put32(out + 4*pos++, pair);
-  } else {
-    unsigned halves = pop6(b->ales & 0x1bu);
-    for (unsigned i = 0; i < halves; i += 2)
-      put32(out + 4*pos++, DEFAULT_ALES << 16 | (i+1 < halves ? DEFAULT_ALES : 0));
+    if (b->aa_mask & 3u)
+      halves[nh++] = (uint16_t)(((uint16_t)b->aa_dst[0] << 8) | b->aa_dst[1]);
+    if (b->aa_mask & 12u)
+      halves[nh++] = (uint16_t)(((uint16_t)b->aa_dst[2] << 8) | b->aa_dst[3]);
+    for (unsigned k = 0; k < 4; ++k)
+      if (b->aa_mask & (1u << k)) halves[nh++] = b->aa_op[k];
+    for (unsigned i = 0; i < nh; i += 2)
+      put32(out + 4*pos++, ((uint32_t)halves[i] << 16) | (i + 1 < nh ? halves[i + 1] : 0u));
   }
   /* CDS, PLS, and LTS are addressed backwards from the end of the packet.
    * Order from the end: CDS0..2, then PLS0..2, then LTS0..3. */
@@ -506,7 +644,8 @@ int air_e2k_patch_disp(uint8_t *packet, size_t available, int64_t delta) {
   if (!(hs & (1u << 14)) || len > available || i > (hs & 15u) || i*4 >= len) return 0;
   uint8_t *site = packet + 4*i;
   uint32_t old = get32(site);
-  if (old & 0x30000000u) return 0; /* neither DISP nor IBRANCH */
+  /* Allow DISP (op=0), IBRANCH (cp=0,op=0), and LDISP %ctpr2 (0x90000000). */
+  if ((old & 0x30000000u) && (old & 0xf0000000u) != 0x90000000u) return 0;
   put32(site, (old & 0xf0000000u) | ((uint32_t)(delta / 8) & 0x0fffffffu));
   return 1;
 }

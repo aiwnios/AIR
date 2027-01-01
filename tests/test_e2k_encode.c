@@ -453,6 +453,72 @@ static void invalid(void) {
   CHECK(air_e2k_ct_loop(&packet, 2));
   GOLD("addd,0 %dr2, 1, %dr2; ct %ctpr2 ? %NOT_LOOP_END; alc alcf=0, alct=1",
        0x04001012, 0xc00108a0, 0x1182c182, 0x00000000);
+
+  /* MCST gas -march=elbrus-v5 DAM (mas=0x4 lock, mas=0x3 check, mas=0x1f dam_inv)
+   * and AAU/APB (ldisp, aaurw*, bap, loop_mode + AAS mova*, fapb) golden checks. */
+  ADD(0, LDD, R(2), R(0), I(0));
+  CHECK(air_e2k_speculative(&packet, 0));
+  CHECK(air_e2k_mas(&packet, 0, AIR_E2K_MAS_DAM_LOCK));
+  ADD(3, LDD, R(3), R(1), I(8));
+  CHECK(air_e2k_speculative(&packet, 3));
+  CHECK(air_e2k_mas(&packet, 3, AIR_E2K_MAS_DAM_LOCK));
+  REJECT(air_e2k_mas(&packet, 0, AIR_E2K_MAS_DAM_LOCK)); /* duplicate MAS */
+  REJECT(air_e2k_setwd(&packet, 8, 1, 0));               /* CS1 busy with MAS */
+  GOLD("ldd,0,sm %dr0, 0, %dr2, mas=0x4; ldd,3,sm %dr1, 8, %dr3, mas=0x4",
+       0x24008013, 0xe780c082, 0xe781c883, 0x60800200);
+
+  {
+    AirE2kBundle bad_lk = {0};
+    CHECK(air_e2k_add(&bad_lk, 2, AIR_E2K_LDD, R(2), R(0), I(0)));
+    CHECK(air_e2k_speculative(&bad_lk, 2));
+    CHECK(!air_e2k_mas(&bad_lk, 2, AIR_E2K_MAS_DAM_LOCK)); /* lock (,sm + mas=0x4) illegal on ALC2 */
+  }
+  ADD(2, LDD, R(2), R(0), I(0));
+  CHECK(air_e2k_mas(&packet, 2, AIR_E2K_MAS_DAM_CHECK));
+  ADD(5, LDD, R(3), R(1), I(8));
+  CHECK(air_e2k_mas(&packet, 5, AIR_E2K_MAS_DAM_CHECK));
+  GOLD("ldd,2 %dr0, 0, %dr2, mas=0x3; ldd,5 %dr1, 8, %dr3, mas=0x3",
+       0x90008013, 0x6780c082, 0x6781c883, 0x6000c003);
+
+  ADD(0, LDD, R(2), R(0), I(0));
+  REJECT(air_e2k_mas(&packet, 0, AIR_E2K_MAS_DAM_CHECK)); /* check illegal on ALC0 */
+  packet = (AirE2kBundle){0};
+  CHECK(air_e2k_dam_inv(&packet, 2, air_e2k_g(16)));
+  GOLD("std,2 0, 0, %dg16, mas=0x1f",
+       0x10008012, 0x27c0c0f0, 0x6007c000, 0x00000000);
+
+  CHECK(air_e2k_ldisp(&packet, 0xc0));
+  GOLD("ldisp %ctpr2, 0xc0", 0x00004001, 0x90000018);
+
+  CHECK(air_e2k_aaurw(&packet, 2, 1, air_e2k_g(16), air_e2k_aaincr(0)));
+  CHECK(air_e2k_aaurw(&packet, 5, 1, air_e2k_g(17), air_e2k_aaind(0)));
+  GOLD("aaurwd,2 %dg16, %aaincr0; aaurwd,5 %dg17, %aaind0",
+       0x92408013, 0x1f000cf0, 0x1f0008f1, 0x600fc03f);
+
+  CHECK(air_e2k_bap(&packet));
+  GOLD("bap", 0x00001001, 0xd0000000);
+
+  CHECK(air_e2k_loop_mode(&packet));
+  ADD(0, ADDD, R(1), R(0), I(0x12345));
+  ADD(1, MULD, R(4), R(2), S(3));
+  CHECK(air_e2k_mova(&packet, 0, AIR_E2K_MOVA_D, 0, 0, 1, air_e2k_g(18)));
+  CHECK(air_e2k_mova(&packet, 2, AIR_E2K_MOVA_D, 0, 0, 1, air_e2k_g(19)));
+  GOLD("loop_mode; addd,0 %dr0, _f32s 0x12345, %dr1; muld,1 %dr2, %dr3, %dr4; "
+       "movad,0 area=0, ind=0, am=1, be=0, %dg18; movad,2 area=0, ind=0, am=1, be=0, %dg19",
+       0x0c201433, 0xc0005000, 0x1180d881, 0x21828384,
+       0x01c0f200, 0xf3004001, 0x40010000, 0x00012345);
+
+  {
+    uint8_t apb[16];
+    uint64_t dec[AIR_E2K_DEC_WORDS];
+    uint32_t aps0 = air_e2k_fapb(1, 4, 16, 0, 1, 2, 5, 0);
+    uint32_t aps1 = air_e2k_fapb(0, 3, 16, 0, 1, 1, 5, 0);
+    CHECK(aps0 == 0x890012a0u && aps1 == 0x070011a0u);
+    air_e2k_pack_apb(apb, aps0, 0, aps1, 0);
+    CHECK(air_e2k_decode(apb, sizeof(apb), dec) == 16);
+    CHECK(dec[AIR_E2K_DEC_FLAGS] == AIR_E2K_D_APB);
+    CHECK(dec[AIR_E2K_DEC_HS] == aps0 && dec[AIR_E2K_DEC_CS1] == aps1);
+  }
 #undef REJECT
 }
 

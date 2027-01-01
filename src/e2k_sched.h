@@ -16,10 +16,15 @@ typedef enum {
   AIR_E2K_PREP_MOVTD,       /* dst = CTPR, src2 = target; ALC0 only */
   AIR_E2K_PREP_RETURN,      /* CTPR3 */
   AIR_E2K_PLS_LANDP,        /* dst = pred, src1 = pred(p0,neg0), src2.value = pred(p1,neg1) */
+  AIR_E2K_MOVA,             /* dst = reg, src1 = (fmt<<12)|(area<<6)|(ind<<1)|am, src2.value = half(0/1) */
   AIR_E2K_CT,               /* dst = CTPR, must be the final input */
-  AIR_E2K_CT_LOOP,          /* dst = CTPR, ? %NOT_LOOP_END; alc alcf=0, alct=1 */
+  AIR_E2K_CT_LOOP,          /* dst = CTPR, src1 = alcf(0/1), ? %NOT_LOOP_END; alc alct=1 */
   AIR_E2K_IBRANCH           /* src2.value = byte delta, must be final */
 } AirE2kControl;
+
+enum {
+  AIR_E2K_SCHED_LOOP_MODE = 1u << 31 /* Stamp HS.loop_mode=1 on every emitted packet. */
+};
 
 typedef struct {
   AirE2kOpcode op;
@@ -30,6 +35,7 @@ typedef struct {
   AirE2kControl control;
   unsigned channels;        /* zero: all legal; otherwise narrow ALC mask */
   uint8_t speculative;      /* non-zero: emit ALS speculative mode (,sm) */
+  uint8_t mas;              /* optional 7-bit CS1 MAS (e.g. DAM lock 0x4, check 0x3) */
   uint8_t ipd;              /* PREP_DISP/MOVTD: 0=default(no SS), 1..4=explicit ipd (ipd-1) */
   uint8_t volatile_memory;  /* Source observable, never predicate/speculate. */
 #if AIR_EXPERIMENTAL_E2K_UNROLL

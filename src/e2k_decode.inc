@@ -134,6 +134,19 @@ static int decode_als(uint64_t *out, unsigned ch, unsigned ales,
     if (name && !(attr & UNARY)) attr |= AIR_E2K_D_SRC1_D | AIR_E2K_D_SRC2_D;
   }
 #endif
+  if (!name && ext && ales == DEFAULT_ALES && (ch == 2 || ch == 5) &&
+      ((attr >> AIR_E2K_D_MAS_SHIFT) & 127u) == AIR_E2K_MAS_AAURW &&
+      (code == 0x1eu || code == 0x1fu)) {
+    name = (code == 0x1fu) ? "aaurwd" : "aaurws";
+    attr |= STORE | UNARY | (code == 0x1fu ? AIR_E2K_D_DST_D : 0u);
+    d[AIR_E2K_DEC_NAME] = (uintptr_t)name;
+    d[AIR_E2K_DEC_ATTR] = attr;
+    d[AIR_E2K_DEC_DST] = dst;
+    d[AIR_E2K_DEC_SRC1] = a;
+    d[AIR_E2K_DEC_SRC2] = 0xc0u;
+    d[AIR_E2K_DEC_VALUE] = ((uint64_t)a << 8) | x;
+    return 1;
+  }
   if (name && !decode_literal(x, end, words, &d[AIR_E2K_DEC_VALUE])) return 0;
   d[AIR_E2K_DEC_NAME] = (uintptr_t)name;
   d[AIR_E2K_DEC_ATTR] = attr;
@@ -170,9 +183,15 @@ static int decode_control(uint64_t *d, const uint8_t *end, unsigned words) {
     d[AIR_E2K_DEC_CT] = ct;
     d[AIR_E2K_DEC_COND] = cond;
     if (ct && cond) flags |= AIR_E2K_D_CT;
-    /* Allow SS bit 16 (alc alct=1) paired with ct ? %NOT_LOOP_END. */
+    /* Allow SS bit 16..17 (alc alct/alcf) paired with ct ? %NOT_LOOP_END,
+     * SS bit 28 (bap), and SS bits 12..15 (type-0 AAS mova* channels). */
     uint32_t ss_unk = ss & 0x3ffff200u;
-    if (ct && cond == AIR_E2K_NOT_LOOP_END) ss_unk &= ~(1u << 16);
+    if (ct && cond == AIR_E2K_NOT_LOOP_END) ss_unk &= ~(3u << 16);
+    if (ss & (1u << 28)) { flags |= AIR_E2K_D_BAP; ss_unk &= ~(1u << 28); }
+    if (!(ss & (1u << 20)) && (ss & 0xf000u)) {
+      flags |= AIR_E2K_D_MOVA;
+      ss_unk &= ~0xf000u;
+    }
     if (ss_unk) flags |= AIR_E2K_D_UNKNOWN;
   }
   if (hs & (1u << 14)) {
@@ -250,7 +269,28 @@ size_t air_e2k_decode(const uint8_t *pc, size_t available, uint64_t *out) {
   unsigned ss = (hs >> 12) & 1, cs0 = (hs >> 14) & 1, cs1 = (hs >> 15) & 1;
   unsigned front = 1 + ss + pop6(channels) + cs0 + cs1;
   if (4 * words > available || mid + cds + pls > words || (hs & 0x800) ||
-      (ext & ~channels) || (mid != front && !(mid == front + 1 && (ext & 0x24)))) return 0;
+      (ext & ~channels) || (mid != front && !(mid == front + 1 && (ext & 0x24)))) {
+    /* 16-byte APB program entry (fapb ct=1, abs=0): mid==1 with bit 31 set
+     * cannot be a valid wide instruction (front >= 2). Recognize it cleanly
+     * like MCST objdump's print_apb_instr so AOT text audits walk past .Lapb. */
+    if (available >= 16 && mid == 1 && (hs & 0x80000000u) && !(hs & 0x40000000u)) {
+      unsigned fmt0 = (hs >> 25) & 7u, asz0 = (hs >> 5) & 7u, abs0 = hs & 31u;
+      uint32_t aps1 = get32(pc + 8);
+      unsigned fmt1 = (aps1 >> 25) & 7u;
+      int ok0 = fmt0 >= 1u && fmt0 <= 5u && asz0 >= 1u && asz0 <= 5u && abs0 == 0u;
+      int ok1 = aps1 == 0u || (!(aps1 & 0x40000000u) && fmt1 >= 1u && fmt1 <= 5u);
+      if (ok0 && ok1) {
+        memset(out, 0, AIR_E2K_DEC_WORDS * sizeof(uint64_t));
+        out[AIR_E2K_DEC_HS] = hs;
+        out[AIR_E2K_DEC_CS0] = get32(pc + 4);
+        out[AIR_E2K_DEC_CS1] = aps1;
+        out[AIR_E2K_DEC_WD] = get32(pc + 12);
+        out[AIR_E2K_DEC_FLAGS] = AIR_E2K_D_APB;
+        return 16;
+      }
+    }
+    return 0;
+  }
 
   /* Validate both boundaries before consulting literals. ALES2/5, unlike
    * the other extensions, share an optional full word *before* CS1 on v4+.

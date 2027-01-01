@@ -17,8 +17,23 @@ enum {
   AIR_E2K_ALWAYS = 1u << 5,
   AIR_E2K_NOT_LOOP_END = 5u << 5,
   AIR_E2K_SR_LSR = 0x83,
-  AIR_E2K_SR_LSR1 = 0xc3
+  AIR_E2K_SR_LSR1 = 0xc3,
+  AIR_E2K_MAS_DAM_CHECK = 0x03,
+  AIR_E2K_MAS_DAM_LOCK = 0x04,
+  AIR_E2K_MAS_DAM_INV = 0x1f,
+  AIR_E2K_MAS_AAURW = 0x3f,
+  AIR_E2K_MOVA_B = 1,
+  AIR_E2K_MOVA_H = 2,
+  AIR_E2K_MOVA_W = 3,
+  AIR_E2K_MOVA_D = 4,
+  AIR_E2K_MOVA_QP = 7
 };
+
+static inline unsigned air_e2k_aad(unsigned d) { return (d & 31u) << 11; }
+static inline unsigned air_e2k_aaind(unsigned m) { return ((m & 15u) << 7) | 0x08u; }
+static inline unsigned air_e2k_aaincr(unsigned m) { return ((m & 7u) << 7) | 0x0cu; }
+static inline unsigned air_e2k_aasti(unsigned m) { return ((m & 15u) << 7) | 0x04u; }
+static inline unsigned air_e2k_aabf(unsigned m) { return ((m & 15u) << 7) | 0x30u; }
 
 static inline unsigned air_e2k_r(unsigned n) { return n < 64 ? 0x80 + n : AIR_E2K_INVALID; }
 static inline unsigned air_e2k_b(unsigned n) { return n < 128 ? n : AIR_E2K_INVALID; }
@@ -95,6 +110,9 @@ typedef struct {
   uint8_t channels, ales, loads, stores, wide, reloc;
   uint8_t merges, based, prepare, flags, nops, npls;
   uint8_t ales_02c0; /* Channels needing 0x02c0 ALES (v4+ ALC2/5 FP, v5 QP). */
+  uint8_t loop_mode, aa_mask;
+  uint8_t aa_dst[4];
+  uint16_t aa_op[4];
 } AirE2kBundle;
 
 unsigned air_e2k_channels(AirE2kOpcode op);
@@ -128,13 +146,31 @@ int air_e2k_ipd(AirE2kBundle *b, unsigned depth);
  * AIR_E2K_ALWAYS or air_e2k_pred(n, invert). Prepare in an earlier packet
  * than the transfer using it. CALL is for the native ABI, not guest jumps. */
 int air_e2k_disp(AirE2kBundle *b, unsigned ctpr, int64_t delta);
+int air_e2k_ldisp(AirE2kBundle *b, int64_t delta);
 int air_e2k_movtd(AirE2kBundle *b, unsigned ctpr, AirE2kOperand target);
 int air_e2k_return(AirE2kBundle *b);
 int air_e2k_ct(AirE2kBundle *b, unsigned ctpr, unsigned condition);
 /* Hardware-counted loop backedge: ct %ctpr ? %NOT_LOOP_END; alc alcf=0, alct=1. */
 int air_e2k_ct_loop(AirE2kBundle *b, unsigned ctpr);
+int air_e2k_ct_loop_ex(AirE2kBundle *b, unsigned ctpr, unsigned alcf);
+int air_e2k_loop_mode(AirE2kBundle *b);
+int air_e2k_bap(AirE2kBundle *b);
+int air_e2k_aaurw(AirE2kBundle *b, unsigned channel, int is64, unsigned src_reg,
+                  unsigned aa_sel);
+int air_e2k_mova(AirE2kBundle *b, unsigned aa_ch, unsigned fmt, unsigned area,
+                 unsigned ind_bytes, unsigned am, unsigned dst);
+uint32_t air_e2k_fapb(unsigned ct_or_dpl, unsigned fmt, unsigned mrng,
+                      unsigned aad, unsigned incr, unsigned ind,
+                      unsigned asz, unsigned abs);
+void air_e2k_pack_apb(uint8_t out[16], uint32_t aps0, uint32_t disp0,
+                      uint32_t aps1, uint32_t disp1);
 int air_e2k_call(AirE2kBundle *b, unsigned ctpr, unsigned wbs, unsigned condition);
 int air_e2k_ibranch(AirE2kBundle *b, int64_t delta, unsigned condition);
+
+/* Per-channel 7-bit MAS modifier in CS1 (ALC0/2/3/5), plus DAM table clear
+ * (mmurw,{2,5} %zero_reg, %dam_inv -> std,{2,5} 0, 0, %zero_reg, mas=0x1f). */
+int air_e2k_mas(AirE2kBundle *b, unsigned channel, unsigned mas);
+int air_e2k_dam_inv(AirE2kBundle *b, unsigned channel, unsigned zero_reg);
 
 /* Standalone MAS packets for the atomic retry loop. Start with a zeroed
  * packet and do not schedule other memory operations between them.
