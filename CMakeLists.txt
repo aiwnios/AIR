@@ -2349,7 +2349,12 @@ if(AIR_BUILD_TESTS)
   if(Python3_Interpreter_FOUND)
     set_tests_properties(air_rule_inventory air_rule_decision_oracle PROPERTIES LABELS optimizer_rules)
   endif()
-  set_tests_properties(air_rule_differential PROPERTIES LABELS optimizer_rules)
+  set_tests_properties(
+    air_rule_differential air_local air_cfg_optin air_cfg_effects
+    air_cfg_repeated_join air_cfg_deep_oracle air_cfg_transfer air_cfg_slot_join
+    air_cfg_bridge_branch air_integer_rhs_rules air_integer_identity_rules air_x64_target_rules
+    air_risc_target_rules air_s390x_target_rules
+    PROPERTIES LABELS optimizer_rules)
   # Keep assert() active in test executables even in Release (-DNDEBUG).
   # Many tests express every check as an assertion, and a producer whose only
   # write is inside assert() otherwise exits successfully with an empty
