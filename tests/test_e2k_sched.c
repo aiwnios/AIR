@@ -473,6 +473,68 @@ static void wide_dag(void) {
   free(code);
 }
 
+static void dam_and_aau_schedule(void) {
+  /* DAM lock load (mas=0x4, ,sm) hoists ahead of may-alias store to cycle 0;
+   * DAM check load (mas=0x3) stays >=2c after store and >=3c after lock in its
+   * own non-store packet, and feeds consumer in 1c (cycle 4 vs 6 unspeculated). */
+  AirE2kInsn plain[] = {
+    OP(STD, R(2), R(0), IMM(0)),
+    OP(LDD, R(3), R(1), IMM(0)),
+    OP(ADDD, R(4), R(3), IMM(1)),
+  };
+  AirE2kSchedule sp = run(plain, LEN(plain), 5);
+  assert(cycleof(&sp, 2) >= 5);
+  air_e2k_schedule_dispose(&sp);
+
+  AirE2kInsn dam[] = {
+    {.op=AIR_E2K_LDD, .dst=R(3), .src1=R(1), .src2=IMM(0),
+     .speculative=1, .mas=AIR_E2K_MAS_DAM_LOCK},
+    OP(STD, R(2), R(0), IMM(0)),
+    {.op=AIR_E2K_LDD, .dst=R(3), .src1=R(1), .src2=IMM(0),
+     .mas=AIR_E2K_MAS_DAM_CHECK},
+    OP(ADDD, R(4), R(3), IMM(1)),
+  };
+  AirE2kSchedule sd = run(dam, LEN(dam), 5);
+  assert(cycleof(&sd, 0) == 0 && cycleof(&sd, 1) == 0);
+  assert(cycleof(&sd, 2) >= 3 && cycleof(&sd, 3) == cycleof(&sd, 2) + 1);
+  for (unsigned j = 0; j < sd.count; ++j)
+    if (sd.packets[j].cycle == cycleof(&sd, 2))
+      assert(!sd.packets[j].bundle.stores);
+  air_e2k_schedule_dispose(&sd);
+
+  /* AAU mova occupies AAS virtual channels (zero ALC slots): 6 ALS ops + 2 mova
+   * ops pack into ONE single wide instruction, with 5c mova->consumer latency. */
+  AirE2kInsn aau[10];
+  for (unsigned j = 0; j < 6; ++j)
+    aau[j] = OP(ADDD, R(j), R(16), IMM(j));
+  aau[6] = (AirE2kInsn){.control=AIR_E2K_MOVA, .dst=G(18),
+                        .src1=(AIR_E2K_MOVA_D << 12) | 1u, .src2=IMM(0)};
+  aau[7] = (AirE2kInsn){.control=AIR_E2K_MOVA, .dst=G(19),
+                        .src1=(AIR_E2K_MOVA_D << 12) | 1u, .src2=IMM(1)};
+  aau[8] = OP(ADDD, R(20), G(18), REG(G(19)));
+  aau[9] = (AirE2kInsn){.control=AIR_E2K_CT_LOOP, .dst=1, .src1=1};
+  AirE2kSchedule sa = {0};
+  assert(air_e2k_schedule_ex(aau, LEN(aau), 5,
+                             AIR_E2K_OPT_SCHED_L1 | AIR_E2K_SCHED_LOOP_MODE, &sa));
+  assert(sa.packets[0].bundle.channels == 63 && sa.packets[0].bundle.aa_mask != 0);
+  assert(sa.packets[0].bundle.loop_mode == 1);
+  assert(cycleof(&sa, 8) >= 5);
+  air_e2k_schedule_dispose(&sa);
+
+  /* relcc2 YAML divider reservation masks: FSQRTS conflicts at gaps [1, 2, 5] -> gap 3;
+   * SDIVD conflicts at [1, 2] on v3 (gap 3) vs [1] on v5 (gap 2). */
+  AirE2kInsn sq[] = {OP(FSQRTS, R(2), 0, REG(R(0))), OP(FSQRTS, R(3), 0, REG(R(1)))};
+  AirE2kSchedule ssq = run(sq, 2, 5);
+  assert(cycleof(&ssq, 1) == 3);
+  air_e2k_schedule_dispose(&ssq);
+
+  AirE2kInsn dv[] = {OP(SDIVD, R(2), R(0), REG(R(1))), OP(SDIVD, R(3), R(4), REG(R(5)))};
+  AirE2kSchedule sdv3 = run(dv, 2, 3), sdv5 = run(dv, 2, 5);
+  assert(cycleof(&sdv3, 1) == 3 && cycleof(&sdv5, 1) == 2);
+  air_e2k_schedule_dispose(&sdv3);
+  air_e2k_schedule_dispose(&sdv5);
+}
+
 int main(void) {
   width_and_literals();
   inputs_and_timing();
@@ -482,6 +544,7 @@ int main(void) {
   reject();
   differential();
   wide_dag();
-  puts("e2k schedule: packet, latency, control, memory and 512 differential cases passed");
+  dam_and_aau_schedule();
+  puts("e2k schedule: packet, latency, control, memory, DAM/AAU and 512 differential cases passed");
   return 0;
 }
