@@ -35,6 +35,63 @@ static bool cplain_dead_arm(const Expr *e,unsigned depth) {
     default : return false;
   }
 }
+
+/* Folding a vector conditional must not remove an entry label, emit an
+ * assembler fragment at another address, or skip evaluation of a VM type.
+ * Bound the walk: an opaque or large ignored expression follows normal CFG
+ * emission. Children are visited by kind rather than reading union members. */
+static bool cvec_int_literal(const Expr *e) {
+  for (unsigned depth=0; e && depth<8; ++depth, e=e->a) {
+    if (!fe_is_integer(e->type) || e->type->bits>64 || e->type->is_volatile ||
+        e->type->is_atomic) return false;
+    if (e->kind==X_INT) return true;
+    if (e->kind!=X_CAST || fe_expr_of_type(e)) return false;
+  }
+  return false;
+}
+static int cvec_literal_truth(const Expr *e) {
+  if (!e || !fe_is_integer(e->type) || e->type->bits>64) return -1;
+  if (!cvec_int_literal(e) &&
+      !(e->kind>=X_LT && e->kind<=X_NE && cvec_int_literal(e->a) && cvec_int_literal(e->b)))
+    return -1;
+  return p_const(NULL,(Expr *)e)!=0;
+}
+
+static bool cvec_ordinary_arm_walk(const Expr *e,unsigned *budget,CInlinePlan *plan) {
+  if (!e || !*budget || !e->type || p_is_vm(e->type) ||
+      fe_expr_of_type(e) || e->has_range_init) return false;
+  --*budget;
+  switch(e->kind) {
+  case X_INT: case X_FLOAT: case X_VAR: case X_STRING: return true;
+  case X_CAST: case X_ADDR: case X_DEREF: case X_FIELD:
+  case X_NOT: case X_BNOT: case X_NEG: case X_VECTOR_SPLAT: case X_VECTOR_LOAD:
+    return cvec_ordinary_arm_walk(e->a,budget,plan);
+  case X_ADD: case X_SUB: case X_MUL: case X_DIV: case X_MOD: case X_INDEX:
+  case X_SHL: case X_SHR: case X_AND: case X_XOR: case X_OR: case X_LT:
+  case X_LE: case X_GT: case X_GE: case X_EQ: case X_NE: case X_LAND: case X_LOR:
+    return cvec_ordinary_arm_walk(e->a,budget,plan) && cvec_ordinary_arm_walk(e->b,budget,plan);
+  case X_VECTOR_LANE:
+    return cvec_ordinary_arm_walk(e->a,budget,plan) && (!e->b || cvec_ordinary_arm_walk(e->b,budget,plan));
+  case X_COND:
+    return cvec_ordinary_arm_walk(e->a,budget,plan) && cvec_ordinary_arm_walk(e->b,budget,plan)
+        && cvec_ordinary_arm_walk(e->c,budget,plan);
+  case X_CALL: case X_INIT_LIST:
+    if (e->kind==X_CALL) {
+      if (cinline_plan(e,plan) || !cvec_ordinary_arm_walk(e->a,budget,plan))return false;
+    }
+    for (const Expr *a=e->kind==X_CALL?e->b:e->a; a; a=a->next)
+      if (!cvec_ordinary_arm_walk(a,budget,plan))return false;
+    return true;
+  default: return false;
+  }
+}
+
+/* The plan must not enlarge either recursive cexpr or the recursive walk. */
+static __attribute__((noinline)) bool cvec_ordinary_arm(const Expr *e) {
+  unsigned budget=256;
+  CInlinePlan plan;
+  return cvec_ordinary_arm_walk(e,&budget,&plan);
+}
 /* The same predicate drives AST liveness and emission. When it succeeds
    no part of the call expression is placed in the enclosing function. */
 static bool cshort_plain(const Expr *e) {

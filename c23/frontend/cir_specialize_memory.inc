@@ -331,7 +331,8 @@ static bool cir_spec_forward_dom_loads(CirFn *f) {
 /* Sub-pass A: Fold non-volatile/non-atomic scalar integer CIR_LOADs from
  * TU-internal readonly CirData with no relocations (little-endian x86-64). */
 static bool cir_spec_fold_readonly_data(CirModule *m, bool *touched, unsigned *nfolded_out) {
-  if (!m || !m->ndata || !m->len) return false;
+  if (!m || !m->ndata || !m->len || m->ndata >= INT_MAX ||
+      m->ndata > SIZE_MAX / (4u * sizeof(int))) return false;
   size_t hcap = 16;
   while (hcap < m->ndata * 2u) hcap *= 2u;
   int *htab = malloc(hcap * sizeof *htab);
@@ -339,12 +340,19 @@ static bool cir_spec_fold_readonly_data(CirModule *m, bool *touched, unsigned *n
   for (size_t i = 0; i < hcap; i++) htab[i] = -1;
 
   unsigned nelig = 0;
+  size_t large_alias_budget = 4096;
   for (size_t d = 0; d < m->ndata; d++) {
     const CirData *cd = &m->data[d];
     if (!cd->name || !cd->internal || !cd->readonly || cd->tls || cd->weak ||
         cd->retain || cd->section || cd->nrelocs || !cd->size ||
-        cd->size > CIR_SPEC_MAX_DATA_BYTES)
+        (cd->size > CIR_SPEC_SMALL_DATA_BYTES && (!cd->array_object || cd->size > INT64_MAX)))
     continue;
+    /* The old small-object policy is unchanged. Bound newly admitted
+     * object/link comparisons even in alias-heavy generated modules. */
+    if (cd->size > CIR_SPEC_SMALL_DATA_BYTES) {
+      if (m->nlinks > large_alias_budget) continue;
+      large_alias_budget -= m->nlinks;
+    }
     bool aliased = false;
     for (size_t l = 0; l < m->nlinks; l++) {
       if ((m->links[l].name && !strcmp(m->links[l].name, cd->name)) ||
@@ -366,6 +374,7 @@ static bool cir_spec_fold_readonly_data(CirModule *m, bool *touched, unsigned *n
 
   bool any = false;
   unsigned nfolded = 0;
+  size_t retry_budget = 262144; /* cumulative values+instructions admitted per TU */
   for (size_t fi = 0; fi < m->len; fi++) {
     CirFn *f = m->fns[fi];
     if (!f || !f->len || f->noipa || !f->next_id || f->next_id > 65536) continue;
@@ -381,9 +390,12 @@ static bool cir_spec_fold_readonly_data(CirModule *m, bool *touched, unsigned *n
       free(cval);
       continue;
     }
+    /* sym_d=-2 marks an unproved large-table address only for admission to
+     * the bounded retry; it is never sufficient to fold a load. */
+    bool fn_changed = false, retried = false;
+again:
     for (size_t i = 0; i < n; i++) sym_d[i] = -1;
-
-    bool fn_changed = false;
+    bool unresolved_large = false;
     for (size_t b = 0; b < f->len; b++) {
       CirBlock *bb = &f->blocks[b];
       for (size_t k = 0; k < bb->len; k++) {
@@ -392,15 +404,20 @@ static bool cir_spec_fold_readonly_data(CirModule *m, bool *touched, unsigned *n
         if (i->op == CIR_CONST && cir_spec_int_type(i->type)) {
           is_c[i->id] = 1;
           cval[i->id] = cir_spec_norm(i->imm, i->type);
+        } else if ((i->op == CIR_PTRADD || i->op == CIR_CAST) && i->a < n &&
+                   sym_d[i->a] == -2 && i->type.kind == CIR_PTR) {
+          sym_d[i->id] = -2;
         } else if (i->op == CIR_CAST) {
           if (i->a < n && is_c[i->a] && cir_spec_int_type(i->type)) {
             is_c[i->id] = 1;
             cval[i->id] = cir_spec_norm(cval[i->a], i->type);
-          } else if (i->a < n && sym_d[i->a] >= 0 && i->type.kind == CIR_PTR) {
+          } else if (i->a < n && sym_d[i->a] >= 0 && i->type.kind == CIR_PTR &&
+                     !(i->type.flags & CIR_SEG_MASK)) {
             sym_d[i->id] = sym_d[i->a];
             sym_off[i->id] = sym_off[i->a];
           }
-        } else if (i->op == CIR_SYMBOL && i->sym) {
+        } else if (i->op == CIR_SYMBOL && i->sym && !(i->subop & CIR_SYM_FUNC) &&
+                   i->type.kind == CIR_PTR && !(i->type.flags & CIR_SEG_MASK)) {
           size_t h = (size_t)cir_name_hash(i->sym) &(hcap - 1u);
           while (htab[h] >= 0) {
             if (!strcmp(m->data[htab[h]].name, i->sym)) {
@@ -413,17 +430,22 @@ static bool cir_spec_fold_readonly_data(CirModule *m, bool *touched, unsigned *n
             }
             h = (h + 1u) &(hcap - 1u);
           }
-        } else if (i->op == CIR_PTRADD && i->a < n && sym_d[i->a] >= 0 &&
-                   i->b < n && is_c[i->b]) {
+        } else if (i->op == CIR_PTRADD && i->a < n && sym_d[i->a] >= 0 && i->b < n &&
+                   i->type.kind == CIR_PTR && !(i->type.flags & CIR_SEG_MASK)) {
           const CirData *cd = &m->data[sym_d[i->a]];
-          int64_t delta = (int64_t)cval[i->b];
-          if (delta >= -(int64_t)cd->size && delta <= (int64_t)cd->size) {
-            int64_t next_off = (int64_t)sym_off[i->a] + delta;
-            if (next_off >= 0 && (uint64_t)next_off <= cd->size) {
-              sym_d[i->id] = sym_d[i->a];
-              sym_off[i->id] = (uint64_t)next_off;
-            }
+          if (!is_c[i->b]) {
+            if (cd->size > CIR_SPEC_SMALL_DATA_BYTES) sym_d[i->id] = -2;
+            continue;
           }
+          uint64_t delta = cval[i->b], off = sym_off[i->a];
+          /* Signed byte displacement, checked before unsigned addition. This
+           * also handles INT64_MIN without negating a signed integer. */
+          if ((delta >> 63) ? (UINT64_C(0) - delta <= off) : (delta <= cd->size - off)) {
+            sym_d[i->id] = sym_d[i->a];
+            sym_off[i->id] = off + delta;
+          }
+        } else if (i->op == CIR_LOAD && i->a < n && sym_d[i->a] == -2 && cir_spec_int_type(i->type)) {
+          unresolved_large = true;
         } else if (i->op == CIR_LOAD && i->a < n && sym_d[i->a] >= 0 &&
                    cir_spec_int_type(i->type)) {
           const CirData *cd = &m->data[sym_d[i->a]];
@@ -432,12 +454,15 @@ static bool cir_spec_fold_readonly_data(CirModule *m, bool *touched, unsigned *n
           bool ok_w = (sz == 1 || sz == 2 || sz == 4 || sz == 8) &&
           (i->type.bits == sz * 8u ||
               ((i->type.flags & CIR_BOOL) && sz == 1 && i->type.bits == 1));
+          if (cd->size > CIR_SPEC_SMALL_DATA_BYTES &&
+              (!i->type.align || cd->align < i->type.align || cd->align % i->type.align || off % i->type.align)) ok_w = false;
           if (ok_w && off <= cd->size && sz <= cd->size - off) {
             uint64_t v = 0;
             if (cd->bytes) {
               for (unsigned j = 0; j < sz; j++)
               v |= ((uint64_t)cd->bytes[off + j]) << (8u * j);
             }
+            if (cd->size > CIR_SPEC_SMALL_DATA_BYTES && (i->type.flags & CIR_BOOL) && v > 1) continue;
             v = cir_spec_norm(v, i->type);
             CirInst rep = {
               .loc = i->loc, .type = i->type, .id = i->id,
@@ -450,6 +475,21 @@ static bool cir_spec_fold_readonly_data(CirModule *m, bool *touched, unsigned *n
             nfolded++;
           }
         }
+      }
+    }
+    /* Retry this function only if a real large readonly base had an
+     * unresolved subscript. The existing constant evaluator owns the
+     * arithmetic/local proof. Never build an image of the table. */
+    if (unresolved_large && !retried && f->len <= 1024 && n <= retry_budget) {
+      size_t charge = n;
+      for (size_t b = 0; b < f->len; b++) {
+        if (f->blocks[b].len > retry_budget - charge) { charge = retry_budget + 1; break; }
+        charge += f->blocks[b].len;
+      }
+      if (charge <= retry_budget) {
+        retry_budget -= charge;
+        retried = true;
+        if (cir_spec_fold_fn_mode(f, is_c, cval)) goto again;
       }
     }
     free(sym_d);

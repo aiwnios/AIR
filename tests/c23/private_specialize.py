@@ -251,6 +251,14 @@ def main() -> int:
             got = sp.check_output([str(binp)], text=True).strip()
             assert got == expected, f"mismatch under {opt}: got={got!r} expected={expected!r}"
         check_tuples(aircc, host_cc, tmp, env)
+        # Negative direct-CIR operations are tested structurally, never executed.
+        unit = pathlib.Path(__file__).with_name("readonly_index_facts.c")
+        probe = tmp / "readonly-index-facts"
+        sp.run([host_cc, "-std=gnu11", "-O2", "-I", str(unit.parents[2] / "include"),
+                str(unit), "-o", str(probe)], check=True)
+        sp.run([str(probe)], check=True)
+        sp.run([sys.executable, "-B", str(unit.with_name("readonly_scalar_table.py")),
+                aircc, host_cc], check=True, env=env)
     return 0
 
 

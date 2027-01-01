@@ -925,6 +925,10 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_x64_signbit_zero COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/signbit_zero_combine.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_x64_avx2_shuffle COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_avx2_shuffle.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      set_tests_properties(air_c23_native_x64_avx2_shuffle PROPERTIES SKIP_RETURN_CODE 77)
       add_test(NAME air_c23_native_x64_rotate COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_rotate.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")

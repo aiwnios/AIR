@@ -123,25 +123,65 @@ static bool cir_spec_prune_cfg(CirFn *f) {
   return changed;
 }
 
-static bool cir_spec_fold_fn(CirFn *f) {
+/* A chain id can cross only a forward unconditional jump to a block with
+ * exactly one predecessor. Block order alone is never dominance. Unknown
+ * control gives each block its own id. This is not a loop-carried solver. */
+static void cir_spec_table_chains(const CirFn *f, uint32_t *chain) {
+  bool ok = true;
+  for (size_t b = 0; b < f->len && ok; b++) {
+    const CirBlock *bb = &f->blocks[b];
+    if (!bb->len) { ok = false; break; }
+    const CirInst *t = &bb->inst[bb->len - 1u];
+    if (t->op == CIR_RETURN || t->op == CIR_UNREACHABLE) continue;
+    if (t->op != CIR_JUMP && t->op != CIR_BRANCH) { ok = false; break; }
+    for (unsigned j = 0; j < (t->op == CIR_JUMP ? 1u : 2u); j++) {
+      CirId dst = j ? t->no : t->yes;
+      if (!dst || dst > f->len) { ok = false; break; }
+      uint32_t *p = &chain[dst-1u];
+      *p = *p ? UINT32_MAX : (uint32_t)b + 1u;
+    }
+  }
+  for (size_t b = 0; b < f->len; b++) {
+    uint32_t pred = chain[b];
+    if (ok && pred && pred <= b &&
+        f->blocks[pred-1u].inst[f->blocks[pred-1u].len-1u].op == CIR_JUMP)
+      chain[b] = chain[pred-1u];
+    else chain[b] = (uint32_t)b + 1u;
+  }
+}
+
+/* With an output fact table, analyze only: the caller may replace proven
+ * immutable loads, but a failed index proof never rewrites scalar IR or CFG. */
+static bool cir_spec_fold_fn_mode(CirFn *f, uint8_t *index_c, uint64_t *index_val) {
+  bool table_indices = index_c != NULL;
   if (!f || !f->len || !f->next_id || f->next_id > 65536) return false;
+  if (table_indices && (!index_val || f->len > 1024)) return false;
   size_t n = (size_t)f->next_id + 1u;
-  uint8_t *is_c = calloc(n, 1);
-  uint64_t *val = calloc(n, sizeof *val);
+  uint8_t *is_c = table_indices ? index_c : calloc(n, 1);
+  uint64_t *val = table_indices ? index_val : calloc(n, sizeof *val);
   CirType *ty = calloc(n, sizeof *ty);
   /* Track entry-block scalar locals with a single constant store (common for
    * specialized parameter homes): 0=ineligible, 1=eligible-unwritten, 2=const, 3=invalid. */
   uint8_t *loc_st = calloc(n, 1);
   uint64_t *loc_val = calloc(n, sizeof *loc_val);
   CirType *loc_ty = calloc(n, sizeof *loc_ty);
-  if (!is_c || !val || !ty || !loc_st || !loc_val || !loc_ty) {
-    free(is_c);
-    free(val);
+  /* Large-table retry admits local loads only after their latest ordinary
+   * store in a single-entry straight-line chain. A distinct path is unknown. */
+  uint32_t *stored = table_indices ? calloc(n, sizeof *stored) : NULL;
+  uint32_t *chain = table_indices ? calloc(f->len, sizeof *chain) : NULL;
+  if (!is_c || !val || !ty || !loc_st || !loc_val || !loc_ty || (table_indices && (!stored || !chain))) {
+    free(chain);
+    free(stored);
+    if (!table_indices) { free(is_c); free(val); }
     free(ty);
     free(loc_st);
     free(loc_val);
     free(loc_ty);
     return false;
+  }
+  if (chain) {
+    memset(is_c, 0, n);
+    cir_spec_table_chains(f, chain);
   }
   {
     for (size_t b = 0; b < f->len; b++) {
@@ -158,14 +198,17 @@ static bool cir_spec_fold_fn(CirFn *f) {
       const CirBlock *bb = &f->blocks[b];
       for (size_t k = 0; k < bb->len; k++) {
         const CirInst *i = &bb->inst[k];
-        if (i->op == CIR_FRAME_ADDRESS) {
+        if (i->op == CIR_FRAME_ADDRESS || (table_indices && (i->op == CIR_ASM ||
+            i->op == CIR_LABEL_MARK || i->op == CIR_LABEL_ADDR || i->op == CIR_INDIRECT_JUMP ||
+            cir_returns_twice(i)))) {
           memset(loc_st, 0, n);
           b = f->len;
           break;
         }
         if (i->a && i->a < n && loc_st[i->a]) {
           if (i->op == CIR_STORE) {
-            if (loc_st[i->a] != 1 || !cir_spec_int_type(i->type)) loc_st[i->a] =
+            if ((loc_st[i->a] != 1 && !(table_indices && loc_st[i->a] == 2)) ||
+                !cir_spec_int_type(i->type)) loc_st[i->a] =
                 3;
             else {
               loc_st[i->a] = 2;
@@ -197,10 +240,16 @@ static bool cir_spec_fold_fn(CirFn *f) {
   bool changed = false, cfg_changed = false;
   for (unsigned pass = 0; pass < 2; pass++) {
     bool pass_changed = false;
+    if (stored) memset(stored, 0, n * sizeof *stored);
     for (size_t b = 0; b < f->len; b++) {
       CirBlock *bb = &f->blocks[b];
       for (size_t k = 0; k < bb->len; k++) {
         CirInst *i = &bb->inst[k];
+        if (stored && i->op == CIR_STORE && i->a < n && loc_st[i->a] == 2) {
+          stored[i->a] = chain[b];
+          loc_val[i->a] = i->b;
+          loc_ty[i->a] = i->type;
+        }
         if (i->op == CIR_CONST && i->id && i->id < n && cir_spec_int_type(i->type)) {
           is_c[i->id] = 1;
           val[i->id] = cir_spec_norm(i->imm, i->type);
@@ -208,7 +257,7 @@ static bool cir_spec_fold_fn(CirFn *f) {
           continue;
         }
         if (i->op == CIR_LOAD && i->id && i->id < n && i->a < n &&
-          loc_st[i->a] == 2 && cir_spec_same_int_type(i->type, loc_ty[i->a])) {
+          loc_st[i->a] == 2 && (!stored || stored[i->a] == chain[b]) && cir_spec_same_int_type(i->type, loc_ty[i->a])) {
           CirId src = (CirId)loc_val[i->a];
           if (src < n && is_c[src]) {
             uint64_t res = cir_spec_norm(val[src], i->type);
@@ -216,7 +265,7 @@ static bool cir_spec_fold_fn(CirFn *f) {
               .loc = i->loc, .type = i->type, .id = i->id,
               .op = CIR_CONST, .imm = res, .hi = 0
             };
-            *i = rep;
+            if (!table_indices) *i = rep;
             is_c[i->id] = 1;
             val[i->id] = res;
             ty[i->id] = i->type;
@@ -250,6 +299,14 @@ static bool cir_spec_fold_fn(CirFn *f) {
               case CIR_MUL : res = cir_spec_norm(av * bv, i->type);
               folded = true;
               break;
+              case CIR_MOD:
+                if (table_indices && u && bv != 0 &&
+                    cir_spec_same_int_type(at, i->type) &&
+                    cir_spec_same_int_type(ty[i->b], i->type)) {
+                  res = cir_spec_norm(av % bv, i->type);
+                  folded = true;
+                }
+                break;
               case CIR_AND : res = cir_spec_norm(av & bv, i->type);
               folded = true;
               break;
@@ -313,7 +370,7 @@ static bool cir_spec_fold_fn(CirFn *f) {
               .loc = i->loc, .type = i->type, .id = i->id,
               .op = CIR_CONST, .imm = res, .hi = 0
             };
-            *i = rep;
+            if (!table_indices) *i = rep;
             is_c[i->id] = 1;
             val[i->id] = res;
             ty[i->id] = i->type;
@@ -321,6 +378,7 @@ static bool cir_spec_fold_fn(CirFn *f) {
           }
           continue;
         }
+        if (table_indices) continue;
         if (i->op == CIR_BRANCH && i->a < n && is_c[i->a]) {
           CirId target = val[i->a] ? i->yes : i->no;
           CirInst rep = {
@@ -350,12 +408,15 @@ static bool cir_spec_fold_fn(CirFn *f) {
     if (!pass_changed) break;
   }
 
-  free(is_c);
-  free(val);
+  if (!table_indices) { free(is_c); free(val); }
   free(ty);
   free(loc_st);
   free(loc_val);
   free(loc_ty);
+  free(stored);
+  free(chain);
   if (cfg_changed) cir_spec_prune_cfg(f);
   return changed;
 }
+
+static bool cir_spec_fold_fn(CirFn *f) { return cir_spec_fold_fn_mode(f, NULL, NULL); }

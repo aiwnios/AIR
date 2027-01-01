@@ -115,7 +115,8 @@ void cir_verify_function(const CirFn *f) {
         fe_error(i->loc,"CIR: malformed native non-temporal vector store");
         break;
         case CIR_VECTOR_LANE : {
-          bool unary = i->imm == AIR_LANE_FSQRT;
+          bool unary = i->imm == AIR_LANE_FSQRT || i->imm == AIR_LANE_PERMUTE_QWORDS ||
+                       (!i->b && (i->imm == AIR_LANE_SHL || i->imm == AIR_LANE_SHR));
           if (!i->id||!i->a||!!i->b==unary||i->type.kind!=CIR_AGG||
            (i->type.size!=16&&i->type.size!=32)||
            !air_simd_lane_rr_valid((unsigned)i->imm,i->type.size,i->hi,i->type.size))

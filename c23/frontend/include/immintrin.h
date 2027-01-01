@@ -6,6 +6,9 @@
 /* Use the register-SSA path when AVX2 is enabled on the translation unit.
    Keep the target-attributed legacy wrappers for non-AVX2 consumers. */
 #define __AIR_NATIVE_AVX2_INT_INTRINSICS 1
+#ifndef __AIR_LEGACY_AVX2_SHUFFLES
+#define __AIR_NATIVE_AVX2_SHUFFLES 1
+#endif
 #endif
 #if !defined(__AVX512FP16__) || !defined(__AVX512BF16__)
 #define __AIR_SAVED_TYPES 1
@@ -375,6 +378,26 @@ __AIR_X86_I __m256i _mm256_set1_epi64x(long long a) { return (__m256i)__builtin_
 #else
 __AIR_X86_I __m256i _mm256_set1_epi64x(long long a) { return (__m256i)(__air_v4i64){a,a,a,a}; }
 #endif
+#ifdef __AIR_NATIVE_AVX2_SHUFFLES
+/* Function-like macros keep the original functions addressable. Each
+   input occurs once, with the same lane conversion as the inline wrapper. */
+#define _mm256_set_epi8(v31,v30,v29,v28,v27,v26,v25,v24,v23,v22,v21,v20,v19,v18,v17,v16,v15,v14,v13,v12,v11,v10,v9,v8,v7,v6,v5,v4,v3,v2,v1,v0) \
+  ((__m256i)__builtin_air_vec_pack_lanes((__air_v32i8){(v0),(v1),(v2),(v3),(v4),(v5),(v6),(v7),(v8),(v9),(v10),(v11),(v12),(v13),(v14),(v15),(v16),(v17),(v18),(v19),(v20),(v21),(v22),(v23),(v24),(v25),(v26),(v27),(v28),(v29),(v30),(v31)}))
+#define _mm256_setr_epi8(v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15,v16,v17,v18,v19,v20,v21,v22,v23,v24,v25,v26,v27,v28,v29,v30,v31) \
+  ((__m256i)__builtin_air_vec_pack_lanes((__air_v32i8){(v0),(v1),(v2),(v3),(v4),(v5),(v6),(v7),(v8),(v9),(v10),(v11),(v12),(v13),(v14),(v15),(v16),(v17),(v18),(v19),(v20),(v21),(v22),(v23),(v24),(v25),(v26),(v27),(v28),(v29),(v30),(v31)}))
+#define _mm256_set_epi16(v15,v14,v13,v12,v11,v10,v9,v8,v7,v6,v5,v4,v3,v2,v1,v0) \
+  ((__m256i)__builtin_air_vec_pack_lanes((__air_v16i16){(v0),(v1),(v2),(v3),(v4),(v5),(v6),(v7),(v8),(v9),(v10),(v11),(v12),(v13),(v14),(v15)}))
+#define _mm256_setr_epi16(v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15) \
+  ((__m256i)__builtin_air_vec_pack_lanes((__air_v16i16){(v0),(v1),(v2),(v3),(v4),(v5),(v6),(v7),(v8),(v9),(v10),(v11),(v12),(v13),(v14),(v15)}))
+#define _mm256_set_epi32(v7,v6,v5,v4,v3,v2,v1,v0) \
+  ((__m256i)__builtin_air_vec_pack_lanes((__air_v8i32){(v0),(v1),(v2),(v3),(v4),(v5),(v6),(v7)}))
+#define _mm256_setr_epi32(v0,v1,v2,v3,v4,v5,v6,v7) \
+  ((__m256i)__builtin_air_vec_pack_lanes((__air_v8i32){(v0),(v1),(v2),(v3),(v4),(v5),(v6),(v7)}))
+#define _mm256_set_epi64x(v3,v2,v1,v0) \
+  ((__m256i)__builtin_air_vec_pack_lanes((__air_v4i64){(v0),(v1),(v2),(v3)}))
+#define _mm256_setr_epi64x(v0,v1,v2,v3) \
+  ((__m256i)__builtin_air_vec_pack_lanes((__air_v4i64){(v0),(v1),(v2),(v3)}))
+#endif
 __AIR_X86_I __m128 _mm_broadcast_ss(float const* p) { __m128 r; __asm__("vbroadcastss (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
 __AIR_X86_I __m128d _mm_loaddup_pd(double const* p) { return _mm_load1_pd(p); }
 __AIR_X86_I __m128i _mm_lddqu_si128(__m128i const* p) { __m128i r; __asm__("vlddqu (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
@@ -642,7 +665,11 @@ __AIR_X86_I __m256i _mm256_mulhrs_epi16(__m256i a, __m256i b) { __asm__("vpmulhr
 __AIR_X86_I __m256i _mm256_mullo_epi32(__m256i a, __m256i b) { __asm__("vpmulld %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256i _mm256_mul_epi32(__m256i a, __m256i b) { __asm__("vpmuldq %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256i _mm256_packus_epi32(__m256i a, __m256i b) { __asm__("vpackusdw %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#ifdef __AIR_NATIVE_AVX2_SHUFFLES
+__AIR_X86_I __m256i _mm256_shuffle_epi8(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_shuffle_bytes((__air_v32i8)a,(__air_v32i8)b); }
+#else
 __AIR_X86_I __m256i _mm256_shuffle_epi8(__m256i a, __m256i b) { __asm__("vpshufb %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
 __AIR_X86_I __m256i _mm256_srav_epi32(__m256i a, __m256i b) { __asm__("vpsravd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256i _mm256_madd_epi16(__m256i a, __m256i b) { __asm__("vpmaddwd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256i _mm256_mul_epu32(__m256i a, __m256i b) { __asm__("vpmuludq %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
@@ -739,6 +766,32 @@ __AIR_X86_I __m256d _mm256_fmsubadd_pd(__m256d a, __m256d b, __m256d c) { __asm_
 #pragma GCC target("avx2")
 #include <airx86lastupper.h>
 #pragma GCC pop_options
+/* Prefer typed SSA operands over the generated memory-operand asm forms.
+   Preserve call-site ISA/immediate validation and single evaluation. */
+#if defined(__AIR_NATIVE_AVX2_INT_INTRINSICS) && !defined(__AIR_LEGACY_AVX2_SHIFT_TRANSPORT)
+#undef _mm256_slli_epi16
+#define _mm256_slli_epi16(A,N) \
+  ((void)__builtin_air_x86_require(64),(__m256i)__builtin_air_vec_shift_left((__air_v16i16)(A),(int)(N)))
+#undef _mm256_srli_epi16
+#define _mm256_srli_epi16(A,N) \
+  ((void)__builtin_air_x86_require(64),(__m256i)__builtin_air_vec_shift_right((__air_v16i16)(A),(int)(N)))
+#undef _mm256_slli_epi32
+#define _mm256_slli_epi32(A,N) \
+  ((void)__builtin_air_x86_require(64),(__m256i)__builtin_air_vec_shift_left((__air_v8i32)(A),(int)(N)))
+#undef _mm256_srli_epi32
+#define _mm256_srli_epi32(A,N) \
+  ((void)__builtin_air_x86_require(64),(__m256i)__builtin_air_vec_shift_right((__air_v8i32)(A),(int)(N)))
+#undef _mm256_slli_epi64
+#define _mm256_slli_epi64(A,N) \
+  ((void)__builtin_air_x86_require(64),(__m256i)__builtin_air_vec_shift_left((__air_v4i64)(A),(int)(N)))
+#undef _mm256_srli_epi64
+#define _mm256_srli_epi64(A,N) \
+  ((void)__builtin_air_x86_require(64),(__m256i)__builtin_air_vec_shift_right((__air_v4i64)(A),(int)(N)))
+#undef _mm256_permute4x64_epi64
+#define _mm256_permute4x64_epi64(A,I) \
+  ((void)__builtin_air_x86_require(64),(void)__builtin_air_x86_imm((I),255), \
+   (__m256i)__builtin_air_vec_permute_qwords((__air_v4i64)(A),(I)))
+#endif
 /* Scalar CRC32 is independent of AVX2. The native builtins check the
  * actual calling function, even if a predefine was spoofed. */
 #define _mm_crc32_u8(C,A) __builtin_ia32_crc32qi((C),(A))

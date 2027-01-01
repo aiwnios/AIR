@@ -173,6 +173,11 @@ static inline int air_simd_lane_rr_valid(unsigned lane, unsigned vb, uint64_t im
     return imm == 4u || imm == 8u;
   if (lane == AIR_LANE_I32_TO_F32)
     return imm == 4u && (vb == 16u || vb == 32u || vb == 64u);
+  if (lane == AIR_LANE_SHUFFLE_BYTES) return vb == 32u && imm == 1u;
+  if (lane == AIR_LANE_SHL_COUNT || lane == AIR_LANE_SHR_COUNT)
+    return vb == 32u && (imm == 2u || imm == 4u || imm == 8u);
+  if (lane == AIR_LANE_PERMUTE_QWORDS)
+    return vb == 32u && (imm & 255u) == 8u && imm >> 16 == 0u;
   if (lane == AIR_LANE_ROTL) {
     unsigned eb = (unsigned)(imm & 0xffu);
     unsigned cnt = (unsigned)((imm >> 8) & 0xffu);
