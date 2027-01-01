@@ -334,7 +334,8 @@ typedef struct {
 } CirLLVMCallShape;
 typedef enum { CIR_BYTES_UNKNOWN, CIR_BYTES_LITTLE,
   CIR_BYTES_BIG } CirByteOrder;
-enum { CIR_MEMORY_FIXED_BUILTINS = 1u, CIR_MEMORY_NATIVE_BULK = 2u };
+enum { CIR_MEMORY_FIXED_BUILTINS = 1u, CIR_MEMORY_NATIVE_BULK = 2u,
+       CIR_MEMORY_NATIVE_RUNTIME = 4u };
 typedef struct {
   CirFn **fns;
   size_t len, cap;

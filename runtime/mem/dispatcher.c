@@ -4,8 +4,7 @@
 #include <stdint.h>
 
 #include "air/cpu.h"
-
-#define AIR_REP_MIN (1u << 17) /* 128 KiB: ERMSB/FSRM is competitive above this */
+#include "air/mem_policy.h"
 
 static void air_copy_backward(unsigned char *dst, const unsigned char *src,
                               size_t n) {
@@ -24,7 +23,7 @@ static void air_copy_backward(unsigned char *dst, const unsigned char *src,
 
 void *air_memcpy(void *d, const void *s, size_t n) {
   if (!n) return d;
-  if (n >= AIR_REP_MIN) {
+  if (n >= AIR_MEM_BULK_RUNTIME_MIN) {
     unsigned char *dst = (unsigned char *)d;
     const unsigned char *src = (const unsigned char *)s;
     void *out = d;
@@ -56,7 +55,7 @@ void *air_memmove(void *d, const void *s, size_t n) {
 
 void *air_memset(void *d, int c, size_t n) {
   if (!n) return d;
-  if (n >= AIR_REP_MIN) {
+  if (n >= AIR_MEM_BULK_RUNTIME_MIN) {
     unsigned char *dst = (unsigned char *)d;
     size_t count = n;
     void *out = d;

@@ -102,6 +102,7 @@ static inline const C23Target *c23_target(const char *spelling) {
   X("graph-labels", graph_labels, false) \
   X("fixed-memory-builtins", fixed_memory_builtins, false) \
   X("native-bulk-memory", native_bulk_memory, false) \
+  X("native-bulk-memory-runtime", native_bulk_memory_runtime, false) \
   X("freestanding-memory", freestanding_memory, false) \
   X("graph-regalloc", graph_regalloc, 0) \
   X("call-affinity", call_affinity, false) \

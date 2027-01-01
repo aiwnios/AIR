@@ -16,21 +16,10 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
-/* Adapted from Cosmopolitan libc/intrin/memcmp.c (see README).
-   The amd64 ABI supplies SSE2. Only load a whole lane if it is in range. */
+/* Shared baseline kernel, without dynamic CPU state. */
 #include <stddef.h>
-#include <emmintrin.h>
-int memcmp(const void *pa,const void *pb,size_t n){
-  const unsigned char *a=pa,*b=pb;
+extern int air_memcmp_sse2(const void *,const void *,size_t);
+int memcmp(const void *a,const void *b,size_t n){
   if(a==b||!n)return 0;
-  if(*a!=*b)return (int)*a-(int)*b;
-  while(n>=16){
-    __m128i x=_mm_loadu_si128((const __m128i_u*)a);
-    __m128i y=_mm_loadu_si128((const __m128i_u*)b);
-    unsigned mismatches=0xffffu^(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(x,y));
-    if(mismatches){unsigned i=(unsigned)__builtin_ctz(mismatches);return (int)a[i]-(int)b[i];}
-    a+=16;b+=16;n-=16;
-  }
-  while(n--){if(*a!=*b)return (int)*a-(int)*b;++a;++b;}
-  return 0;
+  return air_memcmp_sse2(a,b,n);
 }

@@ -50,7 +50,7 @@ typedef struct {
     Args frontend, assembler_flags, dep_targets;
     Input *inputs;
     size_t count, capacity;
-    const char *fe, *assembler, *linker, *runtime, *posit_runtime, *memory_archive, *pgo_archive, *sanitize_archive, *llvm_clang, *llvm_opt;
+    const char *fe, *assembler, *linker, *runtime, *posit_runtime, *memory_archive, *native_memory_archive, *pgo_archive, *sanitize_archive, *llvm_clang, *llvm_opt;
     const char *output, *standard, *gnuc_version, *schedule, *dep, *depfile, *x64_abi, *tls_model;
     const char *target_triple, *sysroot, *airbc_entry, *pch_load, *self;
 #if defined(AIR_ENABLE_REFLECTION) && !defined(AIR_C23_WASI_HOST)
@@ -65,7 +65,7 @@ typedef struct {
     bool scalar_mem2reg, emit_llvm, integrated_as, explicit_integrated_as;
     int unroll_loops, slp; /* -1 unset, 0 off, 1 on */
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
-    bool memory_profile, pgo_gen, freestanding, nostdinc, explicit_fe, explicit_as, explicit_linker, holyc, jit, wasm_object;
+    bool memory_profile, native_memory_profile, pgo_gen, freestanding, nostdinc, explicit_fe, explicit_as, explicit_linker, holyc, jit, wasm_object;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg, global_regalloc;
     bool air_cmov, air_local_slots, air_shared_epilogue, opt_stats;
     int air_cfg_cleanup;
@@ -516,6 +516,8 @@ static void parse(Options *o, const Args *a) {
             else if (eq(s,"-fhosted")) o->freestanding=false;
             else if (eq(s,"--air-freestanding-memory")) o->memory_profile=true;
             else if (eq(s,"--no-air-freestanding-memory")) o->memory_profile=false;
+            else if (eq(s,"--air-native-bulk-memory-runtime")) o->native_memory_profile=true;
+            else if (eq(s,"--no-air-native-bulk-memory-runtime")) o->native_memory_profile=false;
             else if (eq(s,"-nostdinc")) o->nostdinc=true;
             push(&o->frontend,s);
         }
@@ -665,9 +667,10 @@ static void parse(Options *o, const Args *a) {
     } else if (o->x64_abi && o->abi_profile.arch != (AirAbiArch)o->target) {
         error("unsupported -mabi= option for this target",o->x64_abi);
     }
-    if(o->memory_profile){
+    if(o->memory_profile||o->native_memory_profile){
 #ifdef AIR_C23_WASI_HOST
-        error("--air-freestanding-memory is not packaged with WASI-hosted aircc",NULL);
+        error(o->native_memory_profile?"private native bulk runtime is not packaged with WASI-hosted aircc":
+              "--air-freestanding-memory is not packaged with WASI-hosted aircc",NULL);
 #endif
         bool no_sse=false,no_sse2=false,kernel=false;
         for(size_t j=0;j<o->frontend.n;j++){
@@ -679,10 +682,13 @@ static void parse(Options *o, const Args *a) {
             if(eq(v,"-mcmodel=kernel"))kernel=true;
             else if(eq(v,"-mcmodel=small"))kernel=false;
         }
-        if(!o->freestanding||o->target!=TARGET_X86_64||o->mode16||
+        if((o->memory_profile&&!o->freestanding)||o->target!=TARGET_X86_64||o->mode16||
            (o->x64_abi&&!eq(o->x64_abi,"-mabi=sysv"))||o->holyc||o->jit||
            o->emit_llvm||o->lto!=LTO_OFF||kernel||no_sse||no_sse2)
-            error("--air-freestanding-memory requires -ffreestanding native Linux x86-64 SysV userspace with SSE2",NULL);
+            error(o->native_memory_profile?"--air-native-bulk-memory-runtime requires native Linux x86-64 SysV userspace with SSE2":
+                "--air-freestanding-memory requires -ffreestanding native Linux x86-64 SysV userspace with SSE2",NULL);
+        if(o->memory_profile&&o->native_memory_profile)
+            error("choose either the strict freestanding memory profile or the private bulk runtime",NULL);
     }
     if(o->mode16 && o->x64_abi) error("-mabi= requires the x86-64 C target",NULL);
     if (o->mode16) {
@@ -1550,6 +1556,12 @@ static void compile(const Options *o) {
             push(&link,o->memory_archive);
             push(&link,"-Wl,--pop-state");
         }
+        if(o->native_memory_profile){
+            if(!o->native_memory_archive)error("cannot locate the requested libaircc-native-memory.a",NULL);
+            push(&link,"-Wl,--push-state,--no-whole-archive");
+            push(&link,o->native_memory_archive);
+            push(&link,"-Wl,--pop-state");
+        }
         if(o->sanitize){
             if(!o->sanitize_archive)error("cannot locate libaircc-sanitize.a",NULL);
             push(&link,o->sanitize_archive);
@@ -1660,6 +1672,7 @@ static void help(void) {
          "  --[no-]air-graph-labels                  Admit verified computed-goto labels when graph allocation is on (opt-in)\n"
          "  --air-freestanding-memory               Use bundled memory/string ABI (-ffreestanding, x64 SysV user mode)\n"
          "  --[no-]air-native-bulk-memory             Native target-wide bulk memory loops (off by default)\n"
+         "  --[no-]air-native-bulk-memory-runtime     Private AIR large-copy/fill runtime (also pass when linking)\n"
          "  --[no-]air-fixed-memory-builtins        Native x86-64 fixed-size explicit memory builtins (off by default)\n"
          "  --[no-]air-unroll-jam            Pair independent rows in small nested loops (x64 SysV aggressive, opt-in)\n"
          "  --[no-]air-cross-snapshots       Reuse scalar cross-SSA block snapshots (opt-in)\n"
@@ -1734,6 +1747,9 @@ static void default_tools(Options *o) {
     const char *mem_archive=joinpath(dir,"libaircc-memory.a");
     if(access(mem_archive,R_OK))mem_archive=joinpath(installed,"libaircc-memory.a");
     if(!access(mem_archive,R_OK))o->memory_archive=mem_archive;
+    const char *native_mem_archive=joinpath(dir,"libaircc-native-memory.a");
+    if(access(native_mem_archive,R_OK))native_mem_archive=joinpath(installed,"libaircc-native-memory.a");
+    if(!access(native_mem_archive,R_OK))o->native_memory_archive=native_mem_archive;
     const char *san_archive=joinpath(dir,"libaircc-sanitize.a");
     if(access(san_archive,R_OK))san_archive=joinpath(installed,"libaircc-sanitize.a");
     if(!access(san_archive,R_OK))o->sanitize_archive=san_archive;

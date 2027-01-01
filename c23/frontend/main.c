@@ -191,7 +191,7 @@ int main(int argc,char **argv) {
   int inline_branchy=-1,inline_proven_callbacks=-1;
   int inline_residency=-1;
   int vplan_early_canonicalize=-1,vplan_paired_reduce=-1,distinct_unreachable=-1;
-  bool fixed_memory_builtins=false,freestanding_memory=false,native_bulk_memory=false;
+  bool fixed_memory_builtins=false,freestanding_memory=false,native_bulk_memory=false,native_bulk_memory_runtime=false;
   bool executable_bindings=false;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
   int unroll_loops=-1; /* -1 default: bounded unroll from -O1. */
@@ -1401,12 +1401,14 @@ int main(int argc,char **argv) {
   if(fixed_memory_builtins && o.target==FE_TARGET_X86_64 &&
     !o.assembler_i386 && !emit_air_bc && !emit_wasm)
     module.memory_builtin_policy |= CIR_MEMORY_FIXED_BUILTINS;
-  if(native_bulk_memory&&opt_tier>=2&&o.target==FE_TARGET_X86_64&&
+  bool native_bulk_eligible=opt_tier>=2&&o.target==FE_TARGET_X86_64&&
      active_abi.preset==AIR_ABI_SYSV&&!o.assembler_i386&&!o.x64_default_ms_abi&&
      !o.holyc&&!o.jit&&!kernel&&!debug&&!sanitize&&!cir_options.no_sse&&!o.no_sse2&&
-     !emit_llvm_ir&&!emit_air_bc&&!emit_wasm&&!module.lto&&!freestanding_memory) {
+     !emit_llvm_ir&&!emit_air_bc&&!emit_wasm&&!module.lto&&!freestanding_memory;
+  if(native_bulk_memory&&native_bulk_eligible)
     module.memory_builtin_policy |= CIR_MEMORY_NATIVE_BULK;
-  }
+  if(native_bulk_memory_runtime&&native_bulk_eligible)
+    module.memory_builtin_policy |= CIR_MEMORY_NATIVE_RUNTIME;
   /* Native C emission is x86-64. Assembler preprocessing profiles have
      already returned. Do not infer this from overridable source macros. */
   if(opt_tier>=2&&!kernel&&!debug)
