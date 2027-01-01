@@ -26,6 +26,7 @@
  *      loop).
  */
 #pragma once
+#include "small_fill.h"
 #include "block_vectorize.h"
 #include "air.h"
 #include "block_aa.h"
@@ -247,6 +248,7 @@ typedef struct {
   int limit_is_const;  /* 1 when exclusive limit is const_trip (e.g., i <= C -> C+1). */
   int limit_inclusive; /* 1 when runtime limit is inclusive (trip = limit + 1). */
   int has_start;       /* 1 when IV starts at runtime `start_id` (not constant 0). */
+  int direct_fill;     /* Constant single-range fill uses one local SIMD splat, no frame. */
   unsigned start_id;   /* Cloneable initial IV value when has_start == 1. */
   int has_const_trip;
   uint64_t const_trip;
@@ -4396,6 +4398,29 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
     }
   }
 
+  /* The existing start-relative vector guard and scalar tail already
+     serve started hand-unrolled loops. Admit the strict single-range,
+     constant-byte fill subset without another CFG or alias recognizer. */
+  if (p->has_start && unit_ok && nreal_stores == 1 && nloads == 0 &&
+      nsets == 0 && p->nrecipes == 1 && p->naccesses == 1 && p->nbcasts == 1 &&
+      p->recipes[0].kind == AIR_VPR_FILL && p->recipes[0].lhs.kind == AIR_VPO_BCAST &&
+      p->recipes[0].lhs.idx == 0 && p->bcasts[0].val_id == UINT_MAX &&
+      !p->bcasts[0].is_float && !p->bcasts[0].xor_signbit &&
+      !p->bcasts[0].is_shift_count && !p->bcasts[0].clamp_max &&
+      p->bcasts[0].width == p->accesses[0].width &&
+      p->accesses[0].is_store && !p->accesses[0].cond_only &&
+      f->is_aot && (f->target_features & (AIR_FEATURE_AVX2 | AIR_FEATURE_AVX512F))) {
+    unsigned byte;
+    const char *trial = getenv("AIR_CV_STARTED_FILL_TRIAL");
+    if (trial && trial[0] == '1' && !trial[1] &&
+        air_small_fill_byte(p->bcasts[0].imm_val, p->bcasts[0].width, &byte) &&
+        air_vp_check_legality(f, p)) {
+      p->direct_fill=1;
+      p->needs_scratch=0;
+      return 1;
+    }
+  }
+
   if (!p->has_start && unit_ok && nreal_stores > 0 && p->nrecipes > 0)
     return air_vp_check_legality(f, p);
 
@@ -4828,7 +4853,7 @@ static int air_vp_select_vf_uf(AirVpPlan *p, const AirVpTargetModel *tm,
 
   /* Lay out private frame scratch (all 16/32-byte aligned offsets from scratch). */
   unsigned off = 0;
-  for (unsigned i = 0; i < p->nbcasts; ++i) {
+  for (unsigned i = 0; i < p->nbcasts && !p->direct_fill; ++i) {
     p->bcasts[i].scratch_off = (int64_t)off;
     off += p->vector_bytes;
   }
@@ -5546,6 +5571,15 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
     }
   }
 
+  unsigned direct_splat=UINT_MAX;
+  if(p->direct_fill){
+    if(!use_rr||resident||p->nbcasts!=1||p->nrecipes!=1)return UINT_MAX;
+    unsigned byte;
+    if(!air_small_fill_byte(p->bcasts[0].imm_val,p->bcasts[0].width,&byte))return UINT_MAX;
+    unsigned word=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=air_small_fill_word(byte)});
+    direct_splat=air_vec_emit(w,(AirValue){.op=AIR_V128_SPLAT_RR,.type=AIR_SVEC,
+       .vec_bytes=rr_vb,.a=word,.imm=8});
+  }
   for (unsigned u = 0; u < p->uf; ++u) {
     unsigned temp_reg[AIR_VP_MAX_TEMPS];
     for (unsigned t = 0; t < AIR_VP_MAX_TEMPS; ++t) temp_reg[t] = UINT_MAX;
@@ -5614,6 +5648,12 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
       case AIR_VPR_FILL:
       case AIR_VPR_COPY: {
         unsigned dst = air_vp_opnd_addr_ex(w, f, p, r->dst, u, idx_off, acc_ptr);
+        if(direct_splat!=UINT_MAX){
+          if(dst==UINT_MAX||r->kind!=AIR_VPR_FILL)return UINT_MAX;
+          air_vec_emit(w,(AirValue){.op=AIR_V128_STORE,.type=AIR_SVEC,
+            .vec_bytes=rr_vb,.a=dst,.b=direct_splat});
+          break;
+        }
         if (resident) {
           if (dst == UINT_MAX) return UINT_MAX;
           unsigned sv = air_vp_slot(w, AIR_VGET, f->nvars + r->lhs.idx, 0);
