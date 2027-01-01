@@ -47,16 +47,44 @@ typedef struct {
   AirFlow graph;
   unsigned *head, *link, *order, *writes;
   uint8_t *read, *write, *live, *exposed;
-  AirSsaFact *in, *out;
+  /* One payload per known last writer; edge transport needs only a
+   * representative. A fixed writer's payload is frozen before rewrites. */
+  AirSsaFact *payload;
+  unsigned *rep; uint8_t *out_kind;
+  unsigned local_queries; /* whole-function completion bound permits a reverse demand solve */
   unsigned varying_work; /* exact forward queue charge, shared by every all-varying slot */
 } AirSsaWide;
 
 static void air_ssa_wide_free(AirSsaWide *w) {
   air_flow_free(&w->graph); free(w->slab);
 }
+/* Value at entry to a single exposed read block. Walk backward only until
+ * last writes (including a loop-carried write in the read block itself).
+ * A reachable path without a write is VARYING, never an initialized value. */
+static AirSsaFact air_ssa_wide_incoming(const AirFunction *f, AirSsaWide *w,
+                                        unsigned read_block) {
+  const AirSsaFact uncertain={.kind=AIR_SSA_VARYING};
+  if(!read_block)return uncertain;
+  AirFlow *g=&w->graph; unsigned top=0; AirSsaFact meet={0};
+  g->queue[top++]=read_block;g->queued[read_block]=1;
+  while(top){
+    unsigned b=g->queue[--top];
+    for(unsigned e=g->roff[b];e<g->roff[b+1];e++){
+      unsigned pred=g->from[e];
+      if(!g->reachable[pred])continue;
+      if(g->tail[pred]){
+        AirSsaFact v=air_ssa_fact_indexed(f,AIR_SSA_DEF_BASE+g->tail[pred]-1,NULL,0,w->writes);
+        meet=air_ssa_meet(meet,v);
+        if(meet.kind==AIR_SSA_VARYING)return meet;
+      }else if(!pred)return uncertain;
+      else if(!g->queued[pred]) {g->queued[pred]=1;g->queue[top++]=pred;}
+    }
+  }
+  return meet;
+}
 static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
                              unsigned slot, unsigned *budget, AirSsaStats *stats) {
-  unsigned n=w->graph.n, count=0, top=0;
+  unsigned n=w->graph.n, count=0, top=0, exposed=UINT_MAX;
   int sparse=air_flow_sparse_dispatch(f),has_fact=0;
   /* A single write of an opaque result (e.g. a call or load) cannot
      rematerialize, and with an observed read its one store has no
@@ -82,6 +110,8 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
     if(f->v[i].op==AIR_VSET){
       w->graph.tail[k]=p;
       if(!has_fact)has_fact=air_ssa_fact_indexed(f,AIR_SSA_DEF_BASE+i,NULL,0,w->writes).kind==AIR_SSA_KNOWN;
+    } else if (w->local_queries && !w->graph.tail[k] && exposed!=k) {
+      exposed=exposed==UINT_MAX?k:UINT_MAX-1u;
     }
   }
   if (!count) return 1;
@@ -99,20 +129,45 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
         w->varying_work+=1u+w->graph.off[k+1]-w->graph.off[k];
     all_varying=air_flow_charge(budget,w->varying_work);
   }
-  if(!all_varying){
-    memset(w->in,0,n*sizeof *w->in); memset(w->out,0,n*sizeof *w->out);
-    w->in[0].kind=AIR_SSA_VARYING;
+  enum { PENDING=0, VARYING=1, DEFINED=2 };
+  AirSsaFact direct={.kind=AIR_SSA_VARYING};
+  int one=has_fact && exposed<n;
+  if(one){
+    /* Both the old forward worklist and the reversed read query fit this
+     * precharged allowance; the admission proof covers ALL other slots. */
+    if(!air_flow_charge(budget,2u*(n+w->graph.off[n])))return 0;
+    direct=air_ssa_wide_incoming(f,w,exposed);
+  }
+  if(!all_varying&&!one){
+    memset(w->rep,0,n*sizeof *w->rep); memset(w->out_kind,0,n);
+    w->rep[0]=VARYING;
     if(has_fact||!sparse)air_flow_push(&w->graph,&top,0);
   }
   while(top) {
     unsigned k=w->graph.queue[--top]; w->graph.queued[k]=0;
     if(!air_flow_charge(budget,1+w->graph.off[k+1]-w->graph.off[k])) return 0;
-    AirSsaFact fact=w->graph.tail[k]?air_ssa_fact_indexed(f,AIR_SSA_DEF_BASE+w->graph.tail[k]-1,NULL,0,w->writes):w->in[k];
-    if(fact.kind==w->out[k].kind) continue;
-    w->out[k]=fact;
-    for(unsigned p=w->graph.off[k];p<w->graph.off[k+1];p++) {
-      unsigned t=w->graph.to[p]; AirSsaFact next=air_ssa_meet(w->in[t],fact);
-      if(next.kind!=w->in[t].kind) {w->in[t]=next; air_flow_push(&w->graph,&top,t);}
+    unsigned token=w->rep[k];
+    if(w->graph.tail[k]){
+      if(w->out_kind[k]) continue; /* invariant transfer; already propagated */
+      AirSsaFact fct=air_ssa_fact_indexed(f,AIR_SSA_DEF_BASE+w->graph.tail[k]-1,NULL,0,w->writes);
+      token=VARYING;
+      if(fct.kind==AIR_SSA_KNOWN){w->payload[k]=fct;token=DEFINED+k;}
+    }
+    unsigned kind=token>=DEFINED?AIR_SSA_KNOWN:token==VARYING?AIR_SSA_VARYING:AIR_SSA_PENDING;
+    if(kind==w->out_kind[k])continue;
+    w->out_kind[k]=(uint8_t)kind;
+    for(unsigned p=w->graph.off[k];p<w->graph.off[k+1];p++){
+      unsigned t=w->graph.to[p],old=w->rep[t];
+      if(old==VARYING||old==token||token==PENDING)continue;
+      unsigned next=token;
+      if(old!=PENDING){
+        /* Distinct defining blocks may carry the same typed payload. A
+         * token is a fast identity proof, never a proof of inequality. */
+        if(token>=DEFINED && air_ssa_meet(w->payload[old-DEFINED],
+             w->payload[token-DEFINED]).kind==AIR_SSA_KNOWN)continue;
+        next=VARYING;
+      }
+      w->rep[t]=next; air_flow_push(&w->graph,&top,t);
     }
   }
   /* Reserve the remaining linear passes before mutating this slot. */
@@ -128,7 +183,12 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
   stats->slots++;
   for(unsigned p=0;p<count;p++) {
     unsigned i=w->order[p],k=w->graph.block[i]; AirValue *v=&f->v[i];
-    if(k!=prev) {cur=all_varying?(AirSsaFact){.kind=AIR_SSA_VARYING}:w->in[k];prev=k;seen_store=0;}
+    if(k!=prev) {
+      unsigned tok=all_varying||one?VARYING:w->rep[k];
+      cur=tok>=DEFINED?w->payload[tok-DEFINED]:(AirSsaFact){.kind=tok?AIR_SSA_VARYING:AIR_SSA_PENDING};
+      if(one && k==exposed)cur=direct;
+      prev=k;seen_store=0;
+    }
     if(v->op==AIR_VSET) {
       cur=air_ssa_fact_indexed(f,AIR_SSA_DEF_BASE+i,NULL,0,w->writes);seen_store=1;
     } else if(v->op==AIR_VGET) {
@@ -255,18 +315,26 @@ static AirSsaStats air_global_ssa_wide_ps(AirFunction *f, AirAllocation *a,
     if(!air_flow_build(f,&w.graph,targets,nt))goto done;
   }
   n=w.graph.n;
+  /* Each reachable block is popped at most twice in the forward lattice
+   * and once in backward liveness. All slot access lists together contain
+   * <= m values; include the sparse preliminary single-write test. This
+   * sufficient bound means a different work order cannot change which
+   * slots finish under the caller's budget. Omit demand queries otherwise. */
+  w.local_queries=f->is_aot && n>=16u &&
+      (uint64_t)s*(5ull*n+4ull*w.graph.off[n])+4ull*m<=budget;
+
   /* Pack slot scratch arrays into one zeroed slab ordered by
    * alignment (AirSsaFact -> unsigned -> uint8_t). */
-  size_t c_fact = (size_t)n * 2u;
-  size_t c_u32  = (size_t)m * 2u + 2u*s;
-  size_t c_u8   = (size_t)n * 2u + (size_t)s * 2u;
+  size_t c_fact = n;
+  size_t c_u32  = (size_t)m * 2u + 2u*s + n;
+  size_t c_u8   = (size_t)n * 3u + (size_t)s * 2u;
   size_t bytes  = c_fact * sizeof(AirSsaFact) + c_u32 * sizeof(unsigned) + c_u8;
   w.slab = calloc(1, bytes ? bytes : 1u);
   if (!w.slab) goto done;
   {
     unsigned char *cur = (unsigned char *)w.slab;
-    w.in  = (AirSsaFact *)cur; cur += (size_t)n * sizeof(AirSsaFact);
-    w.out = (AirSsaFact *)cur; cur += (size_t)n * sizeof(AirSsaFact);
+    w.payload = (AirSsaFact *)cur; cur += (size_t)n * sizeof *w.payload;
+    w.rep = (unsigned *)cur; cur += (size_t)n * sizeof *w.rep;
     w.writes = (unsigned *)cur; cur += (size_t)s * sizeof(unsigned);
     w.head  = (unsigned *)cur; cur += (size_t)s * sizeof(unsigned);
     w.link  = (unsigned *)cur; cur += (size_t)m * sizeof(unsigned);
@@ -274,6 +342,7 @@ static AirSsaStats air_global_ssa_wide_ps(AirFunction *f, AirAllocation *a,
     w.read      = cur; cur += s;
     w.write     = cur; cur += s;
     w.live      = cur; cur += n;
+    w.out_kind  = cur; cur += n;
     w.exposed   = cur;
   }
   for(unsigned i=m;i--;) {

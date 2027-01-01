@@ -425,7 +425,39 @@ static void check_dispatch_extension_after_entry(int bad){
   assert(r.folds==(bad?0u:2u)&&v[10].debug_location==123&&v[12].debug_location==124);
 }
 
+/* One non-local read block, two distinct defining blocks and a self edge.
+ * If the read block also writes, its own last definition reaches its next
+ * iteration, but must never become the first-iteration seed. */
+static void check_wide_read_frontier(unsigned variant,unsigned cap){
+  enum{N=19};AirBlock b[N]={{0}};AirValue v[N+12]={{0}};AirVar var={.type=AIR_U64};
+  unsigned n=0,st=0;
+  v[n++]=(AirValue){.op=AIR_ARG,.type=AIR_U64};
+  b[0]=(AirBlock){.start=0,.end=n,.exit=AIR_JNZ,.result=0,.target=2};
+  for(unsigned k=1;k<=2;k++){
+    st=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=21+(k==2&&variant==1)};
+    v[n++]=(AirValue){.op=k==2&&variant==2?AIR_NOP:AIR_VSET,.type=AIR_U64,.a=st};
+    b[k]=(AirBlock){.start=st,.end=n,.exit=AIR_JMP,.target=3};
+  }
+  st=n;unsigned read=n;v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64};
+  v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=variant==3?22:21};
+  v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=read+1};
+  b[3]=(AirBlock){.start=st,.end=n,.exit=AIR_JNZ,.result=read,.target=3};
+  for(unsigned k=4;k<N;k++){
+    st=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=k};
+    b[k]=(AirBlock){.start=st,.end=n,.exit=k+1==N?AIR_RET:AIR_NEXT,.result=st};
+  }
+  unsigned last[N+12]={0};int spill[N+12]={0};
+  AirAllocation a={.last=last,.spill=spill,.cap=n};
+  AirFunction f={.v=v,.nv=n,.block=b,.nb=N,.vars=&var,.nvars=1,.argc=1,.is_aot=1};
+  assert(air_valid(&f));for(unsigned k=0;k<N;k++)air_liveness_block(&f,&a,&b[k]);
+  AirSsaStats result=air_global_ssa_wide_caps(&f,&a,0,cap);
+  assert(air_valid(&f));
+  if(!variant&&!cap)assert(v[read].op==AIR_IMM&&v[read].imm==21&&result.folds);
+  else assert(v[read].op==AIR_VGET && !result.folds);
+}
+
 int main(void) {
+  for(unsigned v=0;v<4;v++){ check_wide_read_frontier(v,0);check_wide_read_frontier(v,10); }
   for(int bad=0;bad<5;bad++)check_dispatch_extension_after_entry(bad);
   for (int i = 0; i < 3; i++) check_diamond(i);
   check_diamond_slot(0);
