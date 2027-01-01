@@ -4,8 +4,9 @@ An entered one-block loop can contain several scalar frame cells updated every
 iteration. Canonical SSA already forwards dominating stores and hoists
 invariant loads, but its memory facts do not represent the previous
 iteration's store RHS as an incoming value. This pass replaces these header
-loads with ordinary SSA phis. Stores remain exactly where they were; there is
-no delayed writeback or speculative memory access.
+loads with ordinary SSA phis. In load-only mode stores remain exactly where
+they were. The separately proved, dedicated-exit writeback is described below;
+neither mode introduces a speculative memory read.
 
 The admission uses the existing indexed CFG and AA facts, after other
 canonical SSA passes. A unique dedicated entry, a unique self-edge, complete
@@ -56,3 +57,36 @@ unchanged. A formatter-heavy Lua C API workload retained exact output with
 a small +0.019% instruction increase; its cycle measurements are within
 the small control variation. The Lua scan/sort workload was mixed within
 controls. No actual stores were removed by the new forwarding proof.
+
+## Dedicated-exit writeback for proven private words
+
+The load-forwarding behavior above stays available without assuming privacy.
+On the existing marked native x64 SysV C O3/aggressive route, an additional
+step may replace repeated stores with a write at the beginning of the
+**dedicated taken exit**. It requires a verified nonescaping complete frame
+cell, a direct constant frame address, no possibly aliasing read *or* write in
+the loop beyond the promoted pair, and no call, opaque/barrier, volatile,
+atomic or explicit division/remainder/prefetch. It rejects a shared or bypass
+exit, unusual ABI/exception modes, debug output, and a store with a source
+location. The in-bounds scalar write itself cannot introduce a new fault,
+and no memory read is moved or added. Stores remain ordered on the exit and
+the cheap frame address is rematerialized there, not carried on backedges.
+
+Only after two ordinary exact-typed cells already qualify may one additional
+private I64/U64 cell use a typed copy of the exact 64-bit initializing value
+on the entered preheader. No sign extension, numeric conversion, partial-width
+guess or floating-point/pointer reconstruction is involved. Unknown or
+insufficiently initialized bytes keep the old path. Writeback is independently
+checked for that cell, and it never displaces a previously admitted cell.
+
+`AIR_SSA_FRAME_EXIT_WRITEBACK_TRIAL=0` vetoes the additional step; `1`
+requests it where the initialized-load pass already runs. It is not a request
+to enable that pass on O2/FAST, direct JIT or other targets. The existing
+`AIR_SSA_FRAME_LOOP_CELLS_TRIAL=0` still vetoes the whole optimization.
+
+In the actual Lua `luaO_pushvfstring` UTF-8 byte loop on x64, the previous
+object had 19 loop instructions with three scalar frame stores, one frame
+reload and the required byte output. The new object has 15 loop instructions;
+only the required byte output remains in the loop. The other previously known
+XXH32/XXH64 examples already had no machine stores in their hot loops; no
+additional target-runtime benefit is attributed to them.

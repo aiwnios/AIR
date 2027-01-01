@@ -1281,6 +1281,116 @@ static void test_frame_loop_cells(void) {
     air_ssa_free(&ssa);
     air_aa_facts_dispose(&fa);
   }
+  /* The old initialized load test deliberately escapes a cell and shares
+   * its exit. Exercise the stronger proof separately, including a partial
+   * read (not a write) which the old forwarding pass correctly permits. */
+  for(unsigned arm=0;arm<9;arm++){
+    AirValue v[37]={0};memcpy(v,base,sizeof base);
+    v[9].b=1; /* seed, not the address of A, in the third frame word */
+    v[34]=(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-24};
+    v[35]=(AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=34,.aux=8};
+    v[36]=(AirValue){.op=AIR_XOR,.type=AIR_U64,.a=33,.b=35};
+    AirBlock z[5];memcpy(z,b,sizeof b);z[0].target_false=4;
+    z[3]=(AirBlock){.start=29,.end=29,.exit=AIR_NEXT};
+    z[4]=(AirBlock){.start=29,.end=37,.exit=AIR_RET,.result=36};
+    if(arm==1)z[0].target_false=3;                     /* bypass joins the proposed writeback */
+    if(arm==2)v[9].b=2;                               /* old proof: pointer stored into P */
+    if(arm==3){
+      v[23]=(AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=12,.aux=4};
+      v[24]=(AirValue){.op=AIR_STORE,.type=AIR_U64,.a=22,.b=23,.aux=8};
+    }
+    if(arm==4)v[20].op=AIR_UDIV;                     /* observable live divide, not a dead unused node */
+    if(arm==5)v[23].aux|=AIR_MEM_VOLATILE;
+    if(arm==6)v[16].debug_location=42;                  /* source-owned store remains in loop */
+    AirCall call={0};
+    if(arm==7)v[23]=(AirValue){.op=AIR_X64_ATOMIC_LOAD,.type=AIR_U64,.a=22,.aux=8};
+    if(arm==8){
+      v[22]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=4096}; /* not executed */
+      v[23]=(AirValue){.op=AIR_CALL,.type=AIR_U64,.a=22,.aux=0};
+    }
+    AirFunction f={AIR_LITERAL(v,z),.vars=vars,.nvars=1,.argc=2,.param_f64=pf,.frame_size=24,.is_aot=1};
+    if(arm==8){f.calls=&call;f.ncalls=f.callcap=1;}
+    assert(air_valid(&f));AirAaFacts fa={0};assert(air_aa_facts_build(&f,&fa));
+    assert(arm>=7 || (arm==2?!fa.frame_no_escape:fa.frame_no_escape));
+    AirSsa s;assert(air_ssa_build(&f,&s));unsigned n=air_ssa_frame_loop_cells_mode(&s,&fa,1,0);
+    assert(n==((arm==5||arm>=7)?0u:2u));
+    unsigned stores=0;
+    for(AirValueId id=s.blocks[3].first_inst;id;id=s.vals[id].next)
+      stores+=!s.vals[id].dead&&s.vals[id].op==AIR_STORE;
+    assert(stores==(arm==0?2u:arm==3||arm==6?1u:0u));
+    assert(air_ssa_prune_dead(&s)&&air_ssa_verify(&s));
+    AirFunction out;assert(air_ssa_destroy(&s,&out));
+#if defined(__linux__) && defined(__x86_64__)
+    f.is_aot=out.is_aot=0; /* execute reference and lowered AIR without another AOT pass */
+    if(arm!=2&&arm<7)for(uint64_t trips=0;trips<17;trips++)
+      assert(jit_run2(&out,trips,0x76543210u+trips)==jit_run2(&f,trips,0x76543210u+trips));
+#endif
+    air_ssa_destroy_free(&out);air_ssa_free(&s);air_aa_facts_dispose(&fa);
+  }
+
+}
+
+/* Only a full I64/U64 word can cross signedness without changing bits. An
+ * intervening narrower initialization is not interchangeable, even if a
+ * prior complete store exists. Both entry paths are exercised at high bits. */
+static void test_frame_cell_full_word(void) {
+  for(unsigned arm=0;arm<4;arm++){
+    AirValue v[100]={0};AirBlock b[5];AirVar ctr={.type=AIR_U64};uint8_t args[]={0,0};
+    unsigned n=0;
+    v[n++]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=0}; /* trip count */
+    v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=0};
+    for(unsigned j=0;j<3;j++){
+      int64_t off=-8-(int64_t)8*j;
+      AirType t=j==2&&arm<2?AIR_I64:AIR_U64;
+      unsigned a=n;v[n++]=(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)off};
+      unsigned rhs=n;v[n++]=(AirValue){.op=AIR_ARG,.type=t,.imm=1};
+      if(j==2&&arm==3){
+        v[n++]=(AirValue){.op=AIR_BITCAST_I2F,.type=AIR_F64,.a=rhs};rhs=n-1;
+      }
+      v[n++]=(AirValue){.op=AIR_STORE,.type=AIR_U64,.a=a,.b=rhs,.aux=j==2&&arm==3?40:8};
+      if(j==2&&arm==1)v[n++]=(AirValue){.op=AIR_STORE,.type=AIR_U64,.a=a,.b=rhs,.aux=4};
+    }
+    b[0]=(AirBlock){.start=0,.end=n,.exit=AIR_JNZ,.result=0,.target=1,.target_false=4,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    unsigned lo=n;v[n++]=(AirValue){.op=AIR_NOP,.type=AIR_U64};
+    b[1]=(AirBlock){.start=lo,.end=n,.exit=AIR_NEXT};lo=n;
+    for(unsigned j=0;j<3;j++){
+      AirType t=j==2&&arm==2?AIR_I64:AIR_U64;
+      unsigned a=n;v[n++]=(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)(-8-(int64_t)8*j)};
+      unsigned old=n;v[n++]=(AirValue){.op=AIR_LOAD,.type=t,.a=a,.aux=8};
+      unsigned k=n;v[n++]=(AirValue){.op=AIR_IMM,.type=t,.imm=j+1};
+      v[n++]=(AirValue){.op=AIR_SHR,.type=t,.a=old,.b=k};
+      v[n++]=(AirValue){.op=AIR_STORE,.type=AIR_U64,.a=a,.b=k+1,.aux=8};
+    }
+    unsigned count=n;v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64};
+    v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=1};
+    v[n++]=(AirValue){.op=AIR_SUB,.type=AIR_U64,.a=count,.b=count+1};
+    v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=count+2};
+    b[2]=(AirBlock){.start=lo,.end=n,.exit=AIR_JNZ,.result=count+2,.target=2,.target_false=3,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    b[3]=(AirBlock){.start=n,.end=n,.exit=AIR_NEXT};lo=n;
+    unsigned sum=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=19};
+    for(unsigned j=0;j<3;j++){
+      unsigned a=n;v[n++]=(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)(-8-(int64_t)8*j)};
+      unsigned x=n;v[n++]=(AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=a,.aux=8};
+      v[n++]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=sum,.b=x};sum=x+1;
+    }
+    b[4]=(AirBlock){.start=lo,.end=n,.exit=AIR_RET,.result=sum};
+    AirFunction f={.v=v,.nv=n,.vcap=100,.block=b,.nb=5,.bcap=5,.vars=&ctr,.nvars=1,.varcap=1,
+      .argc=2,.param_f64=args,.frame_size=24,.is_aot=1};
+    AirAaFacts fa={0};assert(air_valid(&f)&&air_aa_facts_build(&f,&fa)&&fa.frame_no_escape);
+    AirSsa s;assert(air_ssa_build(&f,&s));
+    assert(air_ssa_frame_loop_cells_mode(&s,&fa,1,0)==((arm==1||arm==3)?2u:3u));
+    assert(air_ssa_prune_dead(&s)&&air_ssa_verify(&s));
+    AirFunction out;assert(air_ssa_destroy(&s,&out));
+#if defined(__linux__) && defined(__x86_64__)
+    f.is_aot=out.is_aot=0;
+    const uint64_t seeds[]={0,1,UINT64_MAX,UINT64_C(0x8000000000000000),UINT64_C(0xfedcba9876543210)};
+    for(unsigned k=0;k<sizeof seeds/sizeof *seeds;k++)for(unsigned trips=0;trips<5;trips++){
+      uint64_t expect=19;for(unsigned j=0;j<3;j++)expect+=seeds[k]>>(trips*(j+1));
+      assert(jit_run2(&out,trips,seeds[k])==expect && jit_run2(&f,trips,seeds[k])==expect);
+    }
+#endif
+    air_ssa_destroy_free(&out);air_ssa_free(&s);air_aa_facts_dispose(&fa);
+  }
 }
 
 /* A canonical overwrite cannot kill the earlier store if an implicit
@@ -2164,6 +2274,7 @@ int main(void) {
   test_spl_multiple_reads();
   test_strlen_overwrite();
   test_frame_loop_cells();
+  test_frame_cell_full_word();
   test_memory_summary_store_bounds();
   test_sccp_result_fields();
   test_debug_line_ownership();

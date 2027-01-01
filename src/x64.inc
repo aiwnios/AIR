@@ -55,6 +55,8 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     cfg.enable_frame_loop_cells = lc_enabled && cross
         && cross->native_scalar_residency &&
     !f->x64_cfi && !f->x64_place_raw;
+    cfg.enable_frame_cell_writeback = cfg.enable_frame_loop_cells && f->heavy_opt &&
+      (f->x64_opt_flags & AIR_OPT_FEATURES);
 #endif
     if (f->x64_opt_flags & AIR_X64_OPT_NO_CFG_CLEANUP) {
       cfg.enable_sccp = 0;
