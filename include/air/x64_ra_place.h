@@ -9,6 +9,13 @@
 #include <limits.h>
 #include <stdio.h>
 #include "sort.h"
+/* The selected AX policy uses a forward repair for small functions and
+ * an ABI-affinity bid plus reverse repair for global functions. Standalone
+ * banks retain stock placement (zero). */
+typedef enum { X64RA_REPAIR_NONE, X64RA_REPAIR_FORWARD, X64RA_REPAIR_GLOBAL } X64RaRepairMode;
+static inline X64RaRepairMode x64ra_repair_mode(unsigned blocks,int has_calls){
+  return blocks<=4u||(!has_calls&&blocks<=16u)?X64RA_REPAIR_FORWARD:X64RA_REPAIR_GLOBAL;
+}
 typedef struct {
   /* Store an index, not a pointer. Adding later ranges can realloc seg.
    * Keep hot traversal fields packed at the front of the struct. */
@@ -36,6 +43,7 @@ typedef struct {
   uint8_t occ_shift,occ_ready,fine_shift,fine_words;
   uint16_t saved,opened;
   uint64_t budget,open_cost,exchanges,relocations;int trace;
+  uint8_t repair_mode;
 } X64RaBank;
 static inline uint64_t x64ra_seg_bits(unsigned start,unsigned end,unsigned shift) {
   unsigned b0=start>>shift,b1=(end-1u)>>shift;
@@ -549,6 +557,18 @@ static inline int x64ra_place_range(X64RaBank *p,unsigned first,int exchange) {
     if(o->color>=0)continue;
     int best=-1,alt=-1;unsigned bridge=0,alt_bridge=0,best_nv=0;uint64_t best_gain=0,best_cost=0;
     uint64_t hits[16]={0};if(o->fixed||o->aff)x64ra_scores(p,id,hits);
+    /* One hop of unplaced copy/phi neighbor ABI preference, bidding only.
+     * Realized gains and subsequent rehomes use the actual matches. */
+    if(p->repair_mode==X64RA_REPAIR_GLOBAL&&o->aff){
+      for(unsigned k=o->aff;k;k=p->link[k].next){
+        const X64RaObj *peer=p->obj+p->link[k].peer;
+        if(peer->color>=0||!peer->first||!peer->benefit)continue;
+        for(unsigned j=peer->fixed;j;j=p->fixed[j].next){
+          unsigned r=p->fixed[j].peer,w=p->fixed[j].weight;
+          if(peer->mask&(1u<<r))hits[r]+=(w<p->link[k].weight?w:p->link[k].weight)>>1;
+        }
+      }
+    }
     /* Try caller-saved registers before callee-saved registers so
      * non-call-crossing values leave preserved registers free. */
     unsigned all_m=o->mask|o->bridge_mask;
@@ -1058,11 +1078,13 @@ static inline int x64ra_group_open(X64RaBank *p){
   }
   free(peers);free(picked);free(q);return 1;
 }
+#include "x64_ra_repair.h"
 static inline int x64ra_place_all(X64RaBank *p){
   uint64_t fine_buf[2u*16u*X64RA_FINE_MAX_WORDS];
   int owns_fine=(p->occ_fine==NULL);
   if(owns_fine){p->occ_fine=fine_buf;p->fine_words=0;}
   int ok=x64ra_place_range(p,1,1)&&x64ra_refine(p)&&x64ra_transport_refine(p)&&x64ra_group_open(p)&&x64ra_fill_free(p);
+  if(ok&&p->repair_mode!=X64RA_REPAIR_NONE)x64ra_repair(p);
   if(owns_fine){p->occ_fine=NULL;p->fine_words=0;}
   return ok;
 }

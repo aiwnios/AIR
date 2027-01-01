@@ -1875,6 +1875,7 @@ static int x64ra_assign(void *ctx,const AirFunction *f,AirAllocation *a,X64Layou
     }
   }
   x64ra_constraints(p,f,a,L,1);
+  p->bank.repair_mode=x64ra_repair_mode(f->nb,a->has_calls);
   int vstage=0;
   if(!x64ra_place_all(&p->bank))vstage=1;
   else if(!x64ra_unbind_spilled_defs(p,f,a,L))vstage=2;
