@@ -57,7 +57,6 @@ typedef struct {
   uint32_t nb, bcap;
   uint32_t *owner; /* stable value ID -> owning block ID, or AIR_BSTORE_NONE */
   uint32_t owner_cap;
-  uint8_t compact_nops;   /* 1 = drop unreferenced AIR_NOPs on commit */
   uint8_t compact_blocks; /* 1 = drop dead blocks & renumber targets on commit */
 } AirBlockStore;
 
@@ -564,42 +563,8 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
     }
   }
 
-  /* Count kept values and check literal-array capacity bounds up front. */
-  uint8_t *nop_keep = NULL;
-  if (bs->compact_nops && bs->nv) {
-    nop_keep = (uint8_t *)calloc(bs->nv, 1);
-    if (!nop_keep) {
-      free(order);
-      free(bmap_alloc);
-      return 0;
-    }
-    for (uint32_t nk = 0; nk < new_nb; nk++) {
-      const AirBlockSlot *sb = &bs->blocks[order[nk]];
-      if (air_exit_has_value(sb->exit) && sb->result < bs->nv)
-        nop_keep[sb->result] = 1;
-      const uint32_t *ids = air_bslot_ids_const(sb);
-      for (uint32_t j = 0; j < sb->len; j++) {
-        uint32_t id = ids[j];
-        if (id >= bs->nv) continue;
-        const AirValue *v = &bs->v[id];
-        if (v->op == AIR_NOP) continue;
-        int ar = air_arity(v->op);
-        if (ar >= 1 && v->a < bs->nv) nop_keep[v->a] = 1;
-        if (ar >= 2 && v->b < bs->nv) nop_keep[v->b] = 1;
-        if (ar == 3 && v->c < bs->nv) nop_keep[v->c] = 1;
-        if (v->op == AIR_CALL && f->calls && (unsigned)v->aux < f->ncalls) {
-          const AirCall *c = &f->calls[v->aux];
-          if (!c->is_short && v->a < bs->nv) nop_keep[v->a] = 1;
-          if (c->has_vargc_val && c->vargc_val < bs->nv) nop_keep[c->vargc_val] = 1;
-          for (unsigned a = 0; a < c->nargs; a++) {
-            unsigned av = f->call_args[c->arg_start + a].val;
-            if (av < bs->nv) nop_keep[av] = 1;
-          }
-        }
-      }
-    }
-  }
-
+  /* Preserve stable tombstones on commit, as for all other surviving
+   * block-owned values. Count and check literal-array bounds up front. */
   uint32_t new_nv = 0;
   for (uint32_t nk = 0; nk < new_nb; nk++) {
     const AirBlockSlot *sb = &bs->blocks[order[nk]];
@@ -607,14 +572,11 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
     for (uint32_t j = 0; j < sb->len; j++) {
       uint32_t id = ids[j];
       if (id >= bs->nv) {
-        free(nop_keep);
         free(order);
         free(bmap_alloc);
         return 0;
       }
-      if (nop_keep && bs->v[id].op == AIR_NOP && !nop_keep[id]) continue;
       if (new_nv >= AIR_MAX_VALUES) {
-        free(nop_keep);
         free(order);
         free(bmap_alloc);
         return 0;
@@ -625,14 +587,12 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
 
   /* Even unused call descriptors must point at a valid value ID (< new_nv). */
   if (!new_nv && (f->ncall_args || f->ncalls)) {
-    free(nop_keep);
     free(order);
     free(bmap_alloc);
     return 0;
   }
   /* Borrowed literal arrays (cap == 0) cannot be grown or freed. */
   if ((!f->vcap && new_nv > f->nv) || (!f->bcap && new_nb > f->nb)) {
-    free(nop_keep);
     free(order);
     free(bmap_alloc);
     return 0;
@@ -645,7 +605,6 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
     free(vmap);
     free(new_v);
     free(new_blk);
-    free(nop_keep);
     free(order);
     free(bmap_alloc);
     return 0;
@@ -661,7 +620,6 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
     uint32_t bstart = cur;
     for (uint32_t j = 0; j < sb->len; j++) {
       uint32_t id = ids[j];
-      if (nop_keep && bs->v[id].op == AIR_NOP && !nop_keep[id]) continue;
       vmap[id] = cur;
       new_v[cur++] = bs->v[id];
     }
@@ -678,7 +636,7 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
     if (air_exit_has_value(nbk.exit)) {
       if (nbk.result >= bs->nv || vmap[nbk.result] == AIR_BSTORE_NONE) {
         free(vmap); free(new_v); free(new_blk);
-        free(nop_keep); free(order); free(bmap_alloc);
+        free(order); free(bmap_alloc);
         return 0;
       }
       nbk.result = vmap[nbk.result];
@@ -688,7 +646,7 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
     if (nbk.exit == AIR_JMP) {
       if (nbk.target >= old_nb || bmap[nbk.target] == AIR_BSTORE_NONE) {
         free(vmap); free(new_v); free(new_blk);
-        free(nop_keep); free(order); free(bmap_alloc);
+        free(order); free(bmap_alloc);
         return 0;
       }
       nbk.target = bmap[nbk.target];
@@ -698,7 +656,7 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
       if (nbk.target >= old_nb || bmap[nbk.target] == AIR_BSTORE_NONE ||
           orig_ft >= old_nb || bmap[orig_ft] == AIR_BSTORE_NONE) {
         free(vmap); free(new_v); free(new_blk);
-        free(nop_keep); free(order); free(bmap_alloc);
+        free(order); free(bmap_alloc);
         return 0;
       }
       uint32_t nt = bmap[nbk.target];
@@ -712,7 +670,7 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
       uint32_t orig_next = ok_idx + 1u;
       if (orig_next >= old_nb || bmap[orig_next] == AIR_BSTORE_NONE) {
         free(vmap); free(new_v); free(new_blk);
-        free(nop_keep); free(order); free(bmap_alloc);
+        free(order); free(bmap_alloc);
         return 0;
       }
       uint32_t nn = bmap[orig_next];
@@ -736,7 +694,7 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
     if (ar >= 1) {
       if (v->a >= bs->nv || vmap[v->a] == AIR_BSTORE_NONE) {
         free(vmap); free(new_v); free(new_blk);
-        free(nop_keep); free(order); free(bmap_alloc);
+        free(order); free(bmap_alloc);
         return 0;
       }
       v->a = vmap[v->a];
@@ -744,7 +702,7 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
     if (ar >= 2) {
       if (v->b >= bs->nv || vmap[v->b] == AIR_BSTORE_NONE) {
         free(vmap); free(new_v); free(new_blk);
-        free(nop_keep); free(order); free(bmap_alloc);
+        free(order); free(bmap_alloc);
         return 0;
       }
       v->b = vmap[v->b];
@@ -752,7 +710,7 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
     if (ar == 3) {
       if (v->c >= bs->nv || vmap[v->c] == AIR_BSTORE_NONE) {
         free(vmap); free(new_v); free(new_blk);
-        free(nop_keep); free(order); free(bmap_alloc);
+        free(order); free(bmap_alloc);
         return 0;
       }
       v->c = vmap[v->c];
@@ -761,7 +719,7 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
         !f->calls[v->aux].is_short) {
       if (v->a >= bs->nv || vmap[v->a] == AIR_BSTORE_NONE) {
         free(vmap); free(new_v); free(new_blk);
-        free(nop_keep); free(order); free(bmap_alloc);
+        free(order); free(bmap_alloc);
         return 0;
       }
       v->a = vmap[v->a];
@@ -770,7 +728,7 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
       unsigned tb = (unsigned)v->aux;
       if (tb >= old_nb || bmap[tb] == AIR_BSTORE_NONE) {
         free(vmap); free(new_v); free(new_blk);
-        free(nop_keep); free(order); free(bmap_alloc);
+        free(order); free(bmap_alloc);
         return 0;
       }
       v->aux = (int)bmap[tb];
@@ -826,7 +784,6 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
     memcpy(out_vmap, vmap, (size_t)bs->nv * sizeof *vmap);
 
   free(vmap);
-  free(nop_keep);
   free(order);
   free(bmap_alloc);
   return 1;

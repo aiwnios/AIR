@@ -2,7 +2,7 @@
  *
  * Represents an AirFunction in pruned SSA form with explicit block parameters
  * (phis), intrusive per-block doubly-linked instruction lists, explicit
- * 2-target AIR_JNZ terminators, on-demand def-use chains, structural verifier
+ * 2-target AIR_JNZ terminators, on-demand CSR def-use rows, structural verifier
  * (`air_ssa_verify`), and parallel-move SSA destructor (`air_ssa_destroy`)
  * lowering back to valid block-local AirVar AIR for any backend.
  *
@@ -85,7 +85,6 @@ typedef struct {
 typedef struct {
   AirValueId user;       /* 1-based SSA ID, or 0 when block terminator uses def */
   AirBlockId block;      /* owning block of terminator when user == 0 */
-  uint32_t next;         /* 1-based next link in ssa->uses[] */
 } AirSsaUse;
 
 typedef AirPlacementDfLink AirSsaDfLink;
@@ -109,10 +108,10 @@ typedef struct {
   uint32_t nswitch_cases, switch_case_cap;
   uint8_t *eligible;          /* orig_nvars entries: 1 if promoted, 0 if opaque */
   uint32_t orig_nvars;
-  /* On-demand def-use chains. */
-  uint32_t *use_head;         /* nvals + 1 entries */
+  /* On-demand CSR def-use rows. */
+  uint32_t *use_off;          /* nvals + 2 entries: uses[off[id]..off[id+1]) */
   AirSsaUse *uses;
-  uint32_t nuses, use_cap;
+  uint32_t nuses, use_cap, use_off_cap;
   uint8_t uses_valid;
   uint8_t pruned_clean;
   uint8_t borrowed_flow;
@@ -163,7 +162,7 @@ static inline void air_ssa_free(AirSsa *ssa) {
   free(ssa->switches);
   free(ssa->switch_cases);
   free(ssa->eligible);
-  free(ssa->use_head);
+  free(ssa->use_off);
   free(ssa->uses);
   *ssa = (AirSsa){0};
 }
@@ -538,40 +537,30 @@ static inline int air_ssa_remap_phi_inputs(AirSsa *ssa, AirSsaVal *pv,
 }
 
 /* ---------------------------------------------------------------------------
- * On-Demand Def-Use Chains
+ * On-Demand CSR Def-Use Rows
  * ------------------------------------------------------------------------- */
 
-static inline int air_ssa_record_root_use(AirSsa *ssa, AirValueId def,
-                                     AirValueId user, AirBlockId block) {
-  /* All callers resolve and store the root before recording the use. */
+/* Walk root references once to count rows and canonicalize operands, then
+ * once to fill the rows.  Prefix ends double as reverse-write cursors:
+ * decrementing each cursor leaves its final row start.  Reverse filling
+ * preserves the old prepend-chain iteration order, without a second graph. */
+static inline int air_ssa_row_use(AirSsa *ssa, AirValueId *ref,
+                                  AirValueId user, AirBlockId block, int fill) {
+  if (!fill) *ref = air_ssa_root(ssa, *ref);
+  AirValueId def = *ref;
   if (!def) return 1;
-  uint32_t need = ssa->nuses + 2u;
-  if (need > ssa->use_cap) {
-    void *p = air_ssa_grow(ssa->uses, &ssa->use_cap, need, sizeof *ssa->uses,
-                           8u * AIR_MAX_VALUES);
-    if (!p) return 0;
-    ssa->uses = (AirSsaUse *)p;
+  if (fill) {
+    uint32_t pos = --ssa->use_off[def];
+    ssa->uses[pos] = (AirSsaUse){.user = user, .block = block};
+  } else {
+    if (ssa->nuses >= 8u * AIR_MAX_VALUES - 1u) return 0;
+    ssa->use_off[def]++;
+    ssa->nuses++;
   }
-  uint32_t idx = ++ssa->nuses;
-  ssa->uses[idx] = (AirSsaUse){.user = user, .block = block, .next = ssa->use_head[def]};
-  ssa->use_head[def] = idx;
   return 1;
 }
 
-static inline int air_ssa_rebuild_uses(AirSsa *ssa) {
-  if (!ssa || !ssa->flow.idom) return 0;
-  if (ssa->uses_valid && ssa->use_head) return 1;
-  free(ssa->use_head);
-  ssa->use_head = (uint32_t *)calloc((size_t)ssa->nvals + 1u, sizeof *ssa->use_head);
-  if (!ssa->use_head) return 0;
-  if (!ssa->uses && ssa->nvals) {
-    uint32_t est = ssa->nvals * 2u + 32u;
-    void *p = air_ssa_grow(ssa->uses, &ssa->use_cap, est, sizeof *ssa->uses,
-                           8u * AIR_MAX_VALUES);
-    if (p) ssa->uses = (AirSsaUse *)p;
-  }
-  ssa->nuses = 0;
-
+static inline int air_ssa_walk_uses(AirSsa *ssa, int fill) {
   for (unsigned b = 0; b < ssa->nb; b++) {
     if (!ssa->flow.reachable[b]) continue;
     AirSsaBlock *bb = &ssa->blocks[b];
@@ -581,8 +570,7 @@ static inline int air_ssa_rebuild_uses(AirSsa *ssa) {
       for (uint32_t j = 0; j < pv->arg_count; j++) {
         AirSsaPhiArg *arg = &ssa->phi_args[pv->arg_first + j];
         if (!ssa->flow.reachable[arg->pred]) continue;
-        arg->val = air_ssa_root(ssa, arg->val);
-        if (!air_ssa_record_root_use(ssa, arg->val, p, b)) return 0;
+        if (!air_ssa_row_use(ssa, &(arg->val), p, b, fill)) return 0;
       }
     }
     for (AirValueId id = bb->first_inst; id; id = ssa->vals[id].next) {
@@ -591,41 +579,68 @@ static inline int air_ssa_rebuild_uses(AirSsa *ssa) {
       if (v->op == AIR_CALL) {
         AirSsaCall *c = &ssa->calls[v->call_idx];
         if (!c->desc.is_short) {
-          v->a = air_ssa_root(ssa, v->a);
-          if (!air_ssa_record_root_use(ssa, v->a, id, b)) return 0;
+          if (!air_ssa_row_use(ssa, &(v->a), id, b, fill)) return 0;
         }
         for (unsigned j = 0; j < c->desc.nargs; j++) {
           AirValueId *av = &ssa->call_args[c->desc.arg_start + j].val;
-          *av = air_ssa_root(ssa, *av);
-          if (!air_ssa_record_root_use(ssa, *av, id, b)) return 0;
+          if (!air_ssa_row_use(ssa, &(*av), id, b, fill)) return 0;
         }
         if (c->desc.has_vargc_val) {
-          c->vargc_ssa = air_ssa_root(ssa, c->vargc_ssa);
-          if (!air_ssa_record_root_use(ssa, c->vargc_ssa, id, b)) return 0;
+          if (!air_ssa_row_use(ssa, &(c->vargc_ssa), id, b, fill)) return 0;
         }
       } else {
         int ar = air_arity(v->op);
         if (ar >= 1) {
-          v->a = air_ssa_root(ssa, v->a);
-          if (!air_ssa_record_root_use(ssa, v->a, id, b)) return 0;
+          if (!air_ssa_row_use(ssa, &(v->a), id, b, fill)) return 0;
         }
         if (ar >= 2) {
-          v->b = air_ssa_root(ssa, v->b);
-          if (!air_ssa_record_root_use(ssa, v->b, id, b)) return 0;
+          if (!air_ssa_row_use(ssa, &(v->b), id, b, fill)) return 0;
         }
         if (ar == 3) {
-          v->c = air_ssa_root(ssa, v->c);
-          if (!air_ssa_record_root_use(ssa, v->c, id, b)) return 0;
+          if (!air_ssa_row_use(ssa, &(v->c), id, b, fill)) return 0;
         }
       }
     }
     if (air_exit_has_value(bb->exit)) {
-      bb->result = air_ssa_root(ssa, bb->result);
-      if (!air_ssa_record_root_use(ssa, bb->result, 0, b)) return 0;
+      if (!air_ssa_row_use(ssa, &(bb->result), 0, b, fill)) return 0;
     }
   }
+  return 1;
+}
+
+static inline int air_ssa_rebuild_uses(AirSsa *ssa) {
+  if (!ssa || !ssa->flow.idom) return 0;
+  if (ssa->uses_valid && ssa->use_off) return 1;
+  ssa->uses_valid = 0;
+  unsigned count = ssa->nvals + 2u;
+  if (count > ssa->use_off_cap) {
+    uint32_t *off = (uint32_t *)realloc(ssa->use_off, (size_t)count * sizeof *off);
+    if (!off) return 0;
+    ssa->use_off = off;
+    ssa->use_off_cap = count;
+  }
+  memset(ssa->use_off, 0, (size_t)count * sizeof *ssa->use_off);
+  ssa->nuses = 0;
+  if (!air_ssa_walk_uses(ssa, 0)) return 0;
+  if (ssa->nuses > ssa->use_cap) {
+    void *p = air_ssa_grow(ssa->uses, &ssa->use_cap, ssa->nuses, sizeof *ssa->uses,
+                           8u * AIR_MAX_VALUES);
+    if (!p) return 0;
+    ssa->uses = (AirSsaUse *)p;
+  }
+  uint32_t sum = 0;
+  for (AirValueId id = 1; id <= ssa->nvals; id++) {
+    sum += ssa->use_off[id];
+    ssa->use_off[id] = sum;
+  }
+  ssa->use_off[ssa->nvals + 1u] = sum;
+  if (!air_ssa_walk_uses(ssa, 1)) return 0;
   ssa->uses_valid = 1;
   return 1;
+}
+
+static inline uint32_t air_ssa_use_count(const AirSsa *ssa, AirValueId id) {
+  return ssa->use_off[id + 1u] - ssa->use_off[id];
 }
 
 /* ---------------------------------------------------------------------------

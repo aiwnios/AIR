@@ -643,7 +643,61 @@ static void test_certified_packed_rows(void) {
 }
 #endif
 
+/* CSR use order is the old prepend order, including repeated operands,
+ * indirect callee, explicit varargs count, phi edges and exit observers. */
+static void test_use_rows(void) {
+  _Static_assert(sizeof(AirSsaUse) == 8, "naturally aligned use record");
+  AirSsaVal vals[9] = {
+    [1]={.kind=AIR_SSA_KIND_INST,.op=AIR_ARG,.root=1,.next=2},
+    [2]={.kind=AIR_SSA_KIND_INST,.op=AIR_ARG,.root=2,.next=3},
+    [3]={.kind=AIR_SSA_KIND_INST,.op=AIR_COPY,.root=1,.dead=1,.next=5},
+    [4]={.kind=AIR_SSA_KIND_PHI,.root=4,.arg_count=2},
+    [5]={.kind=AIR_SSA_KIND_INST,.op=AIR_ADD,.root=5,.a=1,.b=1,.next=6},
+    [6]={.kind=AIR_SSA_KIND_INST,.op=AIR_CALL,.root=6,.a=3,.call_idx=0,.next=8},
+    [7]={.kind=AIR_SSA_KIND_INST,.op=AIR_CALL,.root=7,.a=2,.call_idx=1},
+    [8]={.kind=AIR_SSA_KIND_INST,.op=AIR_ADD,.root=8,.a=2,.b=2,.dead=1},
+  };
+  AirSsaBlock blocks[3]={
+    {.exit=AIR_JMP,.target=1,.first_inst=1,.last_inst=8},
+    {.exit=AIR_RET,.result=4,.first_phi=4,.last_phi=4,.first_inst=7,.last_inst=7},
+  };
+  AirSsaPhiArg phi[]={{.pred=0,.val=3},{.pred=2,.val=2}};
+  AirSsaCall calls[]={
+    {.desc={.nargs=2,.has_vargc_val=1},.vargc_ssa=2},
+    {.desc={.is_short=1,.arg_start=2,.nargs=1}},
+  };
+  AirSsaCallArg args[]={{.val=2},{.val=3},{.val=4}};
+  AirBlockId idom[]={0,0,AIR_FLOW_NONE};
+  uint8_t reachable[]={1,1,0};
+  AirSsa s={.vals=vals,.nvals=8,.vcap=9,.blocks=blocks,.nb=3,
+    .phi_args=phi,.nphi_args=2,.calls=calls,.ncalls=2,.call_args=args,
+    .ncall_args=3,.flow={.idom=idom,.reachable=reachable}};
+  assert(air_ssa_rebuild_uses(&s) && s.uses_valid && s.nuses==9);
+  assert(phi[0].val==1 && phi[1].val==2 && vals[6].a==1 && args[1].val==1);
+  assert(air_ssa_use_count(&s,1)==5 && air_ssa_use_count(&s,2)==2);
+  assert(air_ssa_use_count(&s,3)==0 && air_ssa_use_count(&s,4)==2);
+  assert(air_ssa_use_count(&s,5)==0 && air_ssa_use_count(&s,8)==0);
+  unsigned users[]={4,6,6,5,5,6,6,0,7};
+  unsigned owner[]={1,0,0,0,0,0,0,1,1};
+  for(unsigned i=0;i<9;i++){
+    assert(s.uses[i].user==users[i] && s.uses[i].block==owner[i]);
+  }
+  assert(s.use_off[0]==0 && s.use_off[1]==0 && s.use_off[9]==9);
+  uint32_t *offsets=s.use_off;
+  AirSsaUse *uses=s.uses;
+  assert(air_ssa_rebuild_uses(&s) && s.use_off==offsets && s.uses==uses);
+  args[1].val=2;
+  s.uses_valid=0;
+  assert(air_ssa_rebuild_uses(&s) && s.use_off==offsets && s.uses==uses);
+  assert(air_ssa_use_count(&s,1)==4 && air_ssa_use_count(&s,2)==3);
+  assert(s.uses[s.use_off[1]].user==4);
+  assert(s.uses[s.use_off[2]].user==6);
+  assert(s.nuses==9);
+  free(s.use_off);free(s.uses);
+}
+
 int main(void) {
+  test_use_rows();
 #if defined(__linux__) && defined(__x86_64__)
   test_certified_packed_rows();
   test_certified_row_stride();

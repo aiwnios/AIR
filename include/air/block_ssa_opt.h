@@ -279,7 +279,7 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
         SCCP_PUSH_VAL(p);
       for (AirValueId id = bb->first_inst; id; id = ssa->vals[id].next) {
         if (air_ssa_sccp_update_inst(&ssa->vals[id], lat, id)) {
-          for (uint32_t u = ssa->use_head[id]; u; u = ssa->uses[u].next) {
+          for (uint32_t u = ssa->use_off[id]; u < ssa->use_off[id + 1u]; u++) {
             AirValueId user = ssa->uses[u].user;
             if (user) {
               AirBlockId ub = ssa->vals[user].block;
@@ -349,7 +349,7 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
       }
       if (changed) {
         const AirConstLat *merged = &lat[id];
-        for (uint32_t u = ssa->use_head[id]; u; u = ssa->uses[u].next) {
+        for (uint32_t u = ssa->use_off[id]; u < ssa->use_off[id + 1u]; u++) {
           AirValueId user = ssa->uses[u].user;
           if (user) {
             if (blk_exec[ssa->vals[user].block]) SCCP_PUSH_VAL(user);
@@ -441,7 +441,7 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
       for (AirValueId p = bb->first_phi; p;) {
         AirValueId nxt = ssa->vals[p].next;
         AirSsaVal *pv = &ssa->vals[p];
-        if (!ssa->use_head[p]) {
+        if (!air_ssa_use_count(ssa, p)) {
           air_ssa_unlink_phi(ssa, p);
           pv->dead = 1;
           if (ssa->nphis) ssa->nphis--;
@@ -494,7 +494,7 @@ static inline int air_ssa_sccp_pass(AirSsa *ssa, AirSsaOptStats *stats) {
       /* 3. Replace pure instructions proven constant with AIR_IMM in place. */
       for (AirValueId id = bb->first_inst; id; id = ssa->vals[id].next) {
         AirSsaVal *v = &ssa->vals[id];
-        if (id > nv || v->dead || v->op == AIR_IMM || !ssa->use_head[id] || v->op == AIR_VSET ||
+        if (id > nv || v->dead || v->op == AIR_IMM || !air_ssa_use_count(ssa, id) || v->op == AIR_VSET ||
             v->op == AIR_ARG || air_ssa_inst_is_root(ssa, v))
           continue;
         if (lat[id].kind == AIR_CLAT_CONST && lat[id].type == v->type) {
@@ -1263,7 +1263,7 @@ static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats)
 
   /* Bit 1: dead/eliminated middle block B.
    * Bit 2: block whose instructions or incoming CFG edges changed this pass
-   *        (cannot be safely analyzed as a middle block B against stale g/use_head). */
+   *        (cannot be safely analyzed as a middle block B against stale g/use_off). */
   uint8_t *blk_flags = (uint8_t *)calloc(nb, 1);
   if (!blk_flags) return 0;
   int changed = 0;
@@ -1330,7 +1330,7 @@ static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats)
           b_pure = 0;
           break;
         }
-        for (uint32_t u = ssa->use_head[id]; u; u = ssa->uses[u].next) {
+        for (uint32_t u = ssa->use_off[id]; u < ssa->use_off[id + 1u]; u++) {
           const AirSsaUse *use = &ssa->uses[u];
           if (use->user == 0u) {
             if (use->block != b) { b_pure = 0; break; }
@@ -1422,7 +1422,7 @@ static inline int air_ssa_range_combine_pass(AirSsa *ssa, AirSsaOptStats *stats)
             ssa->phi_args[pv->arg_first + j].pred = a;
         }
       }
-      /* Mark B dead/unreachable and mark A & T modified so stale g/use_head
+      /* Mark B dead/unreachable and mark A & T modified so stale g/use_off
        * cannot treat them as a middle block B later in this sweep. */
       for (AirValueId id = ssa->blocks[b].first_inst; id; id = ssa->vals[id].next)
         ssa->vals[id].dead = 1;
@@ -1801,8 +1801,8 @@ static inline bool air_ssa_interval_guard(const AirSsa *ssa,AirBlockId block,
     const AirSsaVal *v=&ssa->vals[id];
     if(v->kind!=AIR_SSA_KIND_INST||v->dead||v->block!=block||
        v->symbol_kind!=AIR_SYMBOL_NONE)return false;
-    unsigned use=ssa->use_head[id];
-    if(!use||ssa->uses[use].next||ssa->uses[use].user!=user||ssa->uses[use].block!=block)return false;
+    unsigned use=ssa->use_off[id];
+    if(air_ssa_use_count(ssa, id)!=1||ssa->uses[use].user!=user||ssa->uses[use].block!=block)return false;
     g->chain[g->nchain++]=id;
     if(v->op==AIR_ZERO)accept_true=!accept_true;
     else if(v->op==AIR_ICMP&&(v->aux==AIR_CC_EQ||v->aux==AIR_CC_NE)){
