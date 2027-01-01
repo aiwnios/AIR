@@ -51,6 +51,6 @@ static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT] = {
   [AIR_BLIT_KEY8] = {6, 8, 4, UNIT_MEM},
 };
 
-static const AirSchedOpCost sched_word_aarch64[AIR_WORD_COST_COUNT] = {
+static const AirSchedOpCost sched_mode_aarch64[AIR_MODE_COST_COUNT] = {
   [AIR_WORD_OP_POPCNT]={4,4,4,UNIT_FP}
 };

@@ -732,7 +732,7 @@ static void test_v128(void) {
     {.op=AIR_ARG, .type=AIR_U64},
     {.op=AIR_ARG, .type=AIR_U64, .imm=1},
     {.op=AIR_ARG, .type=AIR_U64, .imm=2},
-    {.op=AIR_X64_V128_CMP, .type=AIR_U64, .a=0, .b=1, .c=2, .aux=0},
+    {.op=AIR_V128_LANE_MEM, .type=AIR_U64, .a=0, .b=1, .c=2, .aux=AIR_LANE_CMPEQ|AIR_LANE_MEM_LE, .imm=1},
   };
   AirBlock cmp_b[] = {{.start=0, .end=4, .exit=AIR_RET, .result=3}};
   AirFunction cmp = LIT(cmp_v, cmp_b);
@@ -743,6 +743,97 @@ static void test_v128(void) {
   assert(air_vm_read(vm, base + 48, got, 16) == AIR_INTERPRET_OK);
   for (unsigned i = 0; i < 16; ++i) assert(got[i] == (lhs[i] == rhs[i] ? 0xff : 0x00));
   air_vm_free(vm);
+}
+
+/* Independent byte-significance oracle: never reinterpret bytes as a
+ * host integer. Reversing significance yields a distinct big-endian model. */
+static int cmp_bytes(const uint8_t *x, const uint8_t *y, unsigned w,
+                     unsigned code, int le) {
+  if (code<3 || code==9) return memcmp(x,y,w)==0;
+  for (unsigned j=0;j<w;j++) {
+    unsigned k=le?w-j-1:j;
+    unsigned a=x[k], b=y[k];
+    if (!j) { a^=0x80; b^=0x80; }
+    if (a!=b) return a>b;
+  }
+  return code<6;
+}
+
+static void test_explicit_le_lane_compare(void) {
+  unsigned different_order=0;
+  for (unsigned bytes=16;bytes<=32;bytes*=2) {
+    for (unsigned code=0;code<10;code++) {
+      unsigned width=code==9?8:1u<<(code%3);
+      unsigned kind=code<3||code==9?AIR_LANE_CMPEQ:code<6?AIR_LANE_CMPSGE:AIR_LANE_CMPSGT;
+      assert(air_lane_compare_kind(code)==kind && air_lane_compare_width(code)==width);
+      AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},
+        {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+        {.op=AIR_ARG,.type=AIR_U64,.imm=2},
+        {.op=bytes==16?AIR_V128_LANE_MEM:AIR_V256_LANE_MEM,.type=AIR_U64,
+         .a=0,.b=1,.c=2,.aux=kind|AIR_LANE_MEM_LE,.imm=width}};
+      AirBlock b[]={{.end=4,.exit=AIR_RET,.result=3}};
+      AirFunction f=LIT(v,b);
+      f.argc=3; f.vcap=4; f.bcap=1; f.is_aot=1; f.march_explicit=1;
+      uint8_t pf64[3]={0}; f.param_f64=pf64;
+      if (bytes==32) { f.target_features=AIR_FEATURE_AVX2; f.use_avx=1; }
+      char name[32]; snprintf(name,sizeof name,"cmp_%u_%u",bytes,code);
+      AirBcVm *vm=new_vm(NULL);
+      uint64_t base=0,out=0;
+      assert(air_vm_alloc(vm,96,16,&base)==AIR_INTERPRET_OK);
+      unsigned idx=add_fn(vm,&f,name);
+      for (unsigned k=0;k<4;k++) {
+        AirTarget targets[]={AIR_TARGET_AARCH64,AIR_TARGET_RV64,AIR_TARGET_S390X,AIR_TARGET_WASM64};
+        AirMachineCode mc={0}; AirCompileError error={0};
+        assert(!air_compile_detailed(targets[k],&f,&mc,NULL,&error));
+        assert(mc.bytes==NULL && mc.size==0 && error.message &&
+               strstr(error.message,"explicit little-endian vector comparison"));
+      }
+#if defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__)
+      AirMachineCode mc={0};
+      assert(air_compile_copy(AIR_TARGET_X64_SYSV,&f,&mc));
+      void *mem=mmap(NULL,mc.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+      assert(mem!=MAP_FAILED);
+      memcpy(mem,mc.bytes,mc.size);
+      assert(mprotect(mem,mc.size,PROT_READ|PROT_EXEC)==0);
+      uint64_t (*native)(void*,void*,void*)=(uint64_t (*)(void*,void*,void*))mem;
+#endif
+      for (unsigned trial=0;trial<128;trial++) {
+        uint8_t in[96],want[96],got[96];
+        for (unsigned j=0;j<96;j++)
+          in[j]=(uint8_t)(trial*71+j*53+(j^trial)*11);
+        if (!(trial%4)) memcpy(in+40,in,bytes); /* equal */
+        if (trial%4==1 && width>1) {
+          in[0]=0x80; in[width-1]=0;
+          in[40]=0; in[40+width-1]=0x80;
+        }
+        memcpy(want,in,96);
+        /* Writes overlap lhs or rhs on alternating trials. */
+        unsigned dst=trial%2?7:43;
+        for (unsigned j=0;j<bytes;j+=width) {
+          int le=cmp_bytes(in+j,in+40+j,width,code,1);
+          int be=cmp_bytes(in+j,in+40+j,width,code,0);
+          different_order+=(le!=be);
+          memset(want+dst+j,le?0xff:0,width);
+        }
+        assert(air_vm_write(vm,base,in,96)==AIR_INTERPRET_OK);
+        uint64_t args[]={base+dst,base,base+40};
+        assert(air_vm_exec(vm,idx,args,3,0,&out,NULL)==AIR_INTERPRET_OK);
+        assert(out==base+dst && air_vm_read(vm,base,got,96)==AIR_INTERPRET_OK);
+        assert(!memcmp(got,want,96));
+#if defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__)
+        if (bytes==16 || __builtin_cpu_supports("avx2")) {
+          assert(native(in+dst,in,in+40)==(uint64_t)(uintptr_t)(in+dst));
+          assert(!memcmp(in,want,96));
+        }
+#endif
+      }
+#if defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__)
+      munmap(mem,mc.size); free(mc.bytes);
+#endif
+      air_vm_free(vm);
+    }
+  }
+  assert(different_order>0);
 }
 
 /* ---- segment (TLS) windows ------------------------------------------- */
@@ -2776,6 +2867,7 @@ int main(int argc, char **argv) {
   test_general_program();
   test_jmpi();
   test_v128();
+  test_explicit_le_lane_compare();
   test_segments();
   test_va_start();
   test_overaligned_memory_abi();

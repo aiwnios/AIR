@@ -56,6 +56,6 @@ static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT] = {
   [AIR_BLIT_KEY8] = {4, 4, 2, UNIT_MEM}, /* 32B/iter VX VLM+VCEQB+VSEL+VSTM */
 };
 
-static const AirSchedOpCost sched_word_s390x[AIR_WORD_COST_COUNT] = {
+static const AirSchedOpCost sched_mode_s390x[AIR_MODE_COST_COUNT] = {
   [AIR_WORD_OP_POPCNT]={2,2,1,UNIT_ALU}
 };

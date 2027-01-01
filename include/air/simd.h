@@ -77,7 +77,6 @@ static inline int air_simd_op_is_vec_store(AirOp op) {
 #if AIR_EXPERIMENTAL_E2K_PACKED
          op == AIR_V128_ARITH_MEM ||
 #endif
-         op == AIR_X64_V128_CMP || op == AIR_X64_V256_CMP ||
          op == AIR_X64_V128_SHR_BYTES || op == AIR_X64_V128_MOVNTDQ;
 }
 

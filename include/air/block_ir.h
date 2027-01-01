@@ -238,11 +238,9 @@ static inline int air_mode_arity(AirOp op, int aux) {
   case AIR_V128_LANE_MEM:
   case AIR_V128_FMA_ACCUM_MEM:
   case AIR_V256_LANE_MEM:
-  case AIR_X64_V256_CMP:
   case AIR_V128_BIN_RR:
   case AIR_V256_FMADD_RR:
   case AIR_SVEC_FMADD:
-  case AIR_X64_V128_CMP:
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM:
 #endif
@@ -301,11 +299,9 @@ static inline int air_mode_has_side_effect(AirOp op, int aux) {
   case AIR_V128_LANE_MEM:
   case AIR_V128_FMA_ACCUM_MEM:
   case AIR_V256_LANE_MEM:
-  case AIR_X64_V256_CMP:
   case AIR_V128_BIN_RR:
   case AIR_V256_FMADD_RR:
   case AIR_SVEC_FMADD:
-  case AIR_X64_V128_CMP:
   case AIR_X64_V128_MOVEMASK:
   case AIR_X64_V128_SHR_BYTES:
   case AIR_X64_V128_MOVNTDQ:
@@ -895,7 +891,11 @@ static int air_valid(const AirFunction *f) {
       case AIR_V128_LANE_MEM:
       case AIR_V256_LANE_MEM:
         if (v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM) {
-          unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+          unsigned lane = air_lane_mem_kind((unsigned)v->aux);
+          if (air_lane_mem_le((unsigned)v->aux) &
+              (((v->aux & AIR_LANE_ACCUMULATE) != 0) |
+               ((lane != AIR_LANE_CMPEQ) & (lane != AIR_LANE_CMPSGE) & (lane != AIR_LANE_CMPSGT)) |
+               ((lane != AIR_LANE_CMPEQ) & (v->imm == 8)))) return 0;
           int is_conv = lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S ||
                         lane == AIR_LANE_NARROW;
           int is_fp_ext = (lane == AIR_LANE_FMIN || lane == AIR_LANE_FMAX ||
@@ -948,14 +948,6 @@ static int air_valid(const AirFunction *f) {
               return 0;
           }
         }
-        break;
-      case AIR_X64_V256_CMP:
-        if (v->op == AIR_X64_V256_CMP &&
-            (v->type != AIR_U64 || (unsigned)v->aux > 9 ||
-             air_int_width(f->v[v->a].type) != 64 ||
-             air_int_width(f->v[v->b].type) != 64 ||
-             air_int_width(f->v[v->c].type) != 64))
-          return 0;
         break;
       case AIR_V128_LOAD:
         if (v->op == AIR_V128_LOAD &&
@@ -1120,15 +1112,13 @@ static int air_valid(const AirFunction *f) {
              air_int_width(f->v[v->a].type) != 64))
           return 0;
         break;
-      case AIR_X64_V128_CMP:
       case AIR_X64_V128_MOVEMASK:
       case AIR_X64_V128_SHR_BYTES:
       case AIR_X64_V128_MOVNTDQ:
-        if (v->op>=AIR_X64_V128_CMP && v->op<=AIR_X64_V128_MOVNTDQ &&
+        if (v->op>=AIR_X64_V128_MOVEMASK && v->op<=AIR_X64_V128_MOVNTDQ &&
             (v->type!=AIR_U64 || air_int_width(f->v[v->a].type)!=64 ||
              (arity>=2 && air_int_width(f->v[v->b].type)!=64) ||
              (arity==3 && air_int_width(f->v[v->c].type)!=64) ||
-             (v->op==AIR_X64_V128_CMP && (unsigned)v->aux>9) ||
              (v->op==AIR_X64_V128_MOVEMASK && (unsigned)v->aux>1) ||
              (v->op==AIR_X64_V128_MOVNTDQ && v->aux) ||
              (v->op==AIR_X64_V128_SHR_BYTES && (unsigned)v->aux>255))) return 0;

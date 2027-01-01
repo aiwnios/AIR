@@ -2249,14 +2249,20 @@ static void test_extension_copy_liveness(void) {
 static void test_opcode_cost_model(void) {
   AirSchedTarget t = air_sched_target_default(AIR_TARGET_X64_SYSV);
   assert(t.op_costs);
-  /* AIR_X64_V256_CMP lowers through YMM loads/stores: memory class. */
-  assert(t.op_costs[AIR_X64_V256_CMP].unit == 2 /* UNIT_MEM */);
+  /* The shared lane operations retain the old dedicated compare costs. */
+  AirValue cmp={.op=AIR_V256_LANE_MEM,.aux=AIR_LANE_CMPEQ|AIR_LANE_MEM_LE,.imm=4};
+  assert(air_sched_value_cost(&t,&cmp).unit == 2 /* UNIT_MEM */);
+  cmp.op=AIR_V128_LANE_MEM;
+  assert(air_sched_value_cost(&t,&cmp).unit == 1 /* UNIT_FP */);
+  assert(air_value_mem_class(&cmp)==AIR_OP_MEM_BARRIER);
+  cmp.op=AIR_V256_LANE_MEM;
+  assert(air_value_mem_class(&cmp)==AIR_OP_MEM_RMW);
   /* A listed integer op reports the table's class. */
   assert(air_sched_op_unit(&t, AIR_ADD, 2) == t.op_costs[AIR_ADD].unit);
   /* An unlisted opcode keeps the scalar class instead of the zero row. */
   assert(air_sched_op_unit(&t, AIR_NOP, 2) == 2);
   AirValue w={.op=AIR_WORD_BUILTIN,.type=AIR_U64,.aux=air_word_builtin_mode(AIR_WORD_OP_CTZ,8,0)};
-  assert(t.word_costs&&air_sched_value_cost(&t,&w).lat==2);
+  assert(t.mode_costs&&air_sched_value_cost(&t,&w).lat==2);
   w.aux|=AIR_WORD_BUILTIN_REQUIRE_BMI;
   assert(air_sched_value_cost(&t,&w).lat==1);
   w.aux=air_word_builtin_mode(AIR_WORD_OP_POPCNT,8,0);
@@ -2272,7 +2278,7 @@ static void test_opcode_cost_model(void) {
   assert(air_sched_value_cost(&c,&w).lat==7);
   /* E2K has its own existing base model, but no word-family lowering/cost. */
   AirSchedTarget e = air_sched_target_default(AIR_TARGET_E2K);
-  assert(e.op_costs && !e.word_costs);
+  assert(e.op_costs && !e.mode_costs);
   assert(air_sched_op_unit(&e, AIR_ADD, 1) ==
          (e.op_costs[AIR_ADD].lat ? e.op_costs[AIR_ADD].unit : 1));
 }

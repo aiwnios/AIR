@@ -55,10 +55,10 @@ static const AirSchedOpCost sched_costs_rv64[AIR_OP_COUNT];
 static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT];
 static const AirSchedOpCost sched_costs_e2k[AIR_OP_COUNT];
 
-static const AirSchedOpCost agner_word_x64[AIR_WORD_COST_COUNT];
-static const AirSchedOpCost sched_word_aarch64[AIR_WORD_COST_COUNT];
-static const AirSchedOpCost sched_word_rv64[AIR_WORD_COST_COUNT];
-static const AirSchedOpCost sched_word_s390x[AIR_WORD_COST_COUNT];
+static const AirSchedOpCost agner_mode_x64[AIR_MODE_COST_COUNT];
+static const AirSchedOpCost sched_mode_aarch64[AIR_MODE_COST_COUNT];
+static const AirSchedOpCost sched_mode_rv64[AIR_MODE_COST_COUNT];
+static const AirSchedOpCost sched_mode_s390x[AIR_MODE_COST_COUNT];
 AirSchedTarget air_sched_target_default(AirTarget target) {
   AirSchedTarget t;
   air_sched_target_init(&t);
@@ -193,16 +193,16 @@ AirSchedTarget air_sched_target_default(AirTarget target) {
   switch (target) {
     case AIR_TARGET_X64_SYSV :
     case AIR_TARGET_X64_WIN64 : t.op_costs = agner_x64;
-    t.word_costs = agner_word_x64;
+    t.mode_costs = agner_mode_x64;
     break;
     case AIR_TARGET_AARCH64 : t.op_costs = sched_costs_aarch64;
-    t.word_costs = sched_word_aarch64;
+    t.mode_costs = sched_mode_aarch64;
     break;
     case AIR_TARGET_RV64 : t.op_costs = sched_costs_rv64;
-    t.word_costs = sched_word_rv64;
+    t.mode_costs = sched_mode_rv64;
     break;
     case AIR_TARGET_S390X : t.op_costs = sched_costs_s390x;
-    t.word_costs = sched_word_s390x;
+    t.mode_costs = sched_mode_s390x;
     break;
     case AIR_TARGET_E2K : t.op_costs = sched_costs_e2k;
     break;
@@ -296,6 +296,7 @@ static inline unsigned op_latency(const AirValue *v, const AirSchedTarget *t) {
 }
 
 static unsigned op_unit_class(const AirValue *v) {
+  if ((v->op==AIR_V128_LANE_MEM) & air_lane_mem_le((unsigned)v->aux)) return UNIT_ALU;
   switch (v->op) {
     case AIR_LOAD :
     case AIR_STORE :
@@ -313,7 +314,6 @@ static unsigned op_unit_class(const AirValue *v) {
     case AIR_V128_BIN_MEM :
     case AIR_V128_LANE_MEM :
     case AIR_V256_LANE_MEM :
-    case AIR_X64_V256_CMP :
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM :
 #endif

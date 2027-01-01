@@ -17,6 +17,8 @@ typedef enum {
 } AirOpMemClass;
 
 static inline AirOpMemClass air_mode_mem_class(AirOp op, int aux) {
+  if ((op == AIR_V128_LANE_MEM) & air_lane_mem_le((unsigned)aux))
+    return AIR_OP_MEM_BARRIER;
   switch (op) {
   case AIR_MEMCPY_SMALL:
   case AIR_MEMSET_SMALL:
@@ -43,7 +45,6 @@ static inline AirOpMemClass air_mode_mem_class(AirOp op, int aux) {
   case AIR_V128_BIN_RR:
   case AIR_V128_LANE_MEM:
   case AIR_V256_LANE_MEM:
-  case AIR_X64_V256_CMP:
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM:
 #endif
@@ -67,7 +68,6 @@ static inline AirOpMemClass air_mode_mem_class(AirOp op, int aux) {
   case AIR_X64_SEG_STORE:
   case AIR_X64_ATOMIC_EXCHANGE:
   case AIR_X64_ATOMIC_LOAD:
-  case AIR_X64_V128_CMP:
   case AIR_X64_V128_MOVEMASK:
   case AIR_X64_V128_SHR_BYTES:
   case AIR_X64_V128_MOVNTDQ:

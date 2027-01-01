@@ -192,7 +192,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
       return air_compile_fail(error, "paired register contribution requires x86-64 SSE2 and 2 x u64",
                               (unsigned)f->v[i].line);
     if(f->v[i].op==AIR_V128_LANE_MEM &&
-       (((unsigned)f->v[i].aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_ADD64 || ((unsigned)f->v[i].aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_MUL32) &&
+       ((air_lane_mem_kind((unsigned)f->v[i].aux))==AIR_LANE_PAIR_ADD64 || (air_lane_mem_kind((unsigned)f->v[i].aux))==AIR_LANE_PAIR_MUL32) &&
        ((target!=AIR_TARGET_X64_SYSV && target!=AIR_TARGET_X64_WIN64)||f->x64_no_sse))
       return air_compile_fail(error,"paired qword reduction requires x86-64 SSE2",(unsigned)f->v[i].line);
   }
@@ -220,7 +220,10 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
         return air_compile_fail(error,"x64 atomic exchange requires x86-64",(unsigned)f->v[i].line);
       if (f->v[i].op==AIR_X64_ATOMIC_LOAD)
         return air_compile_fail(error,"x64 atomic load requires x86-64",(unsigned)f->v[i].line);
-      if (f->v[i].op>=AIR_X64_V128_CMP && f->v[i].op<=AIR_X64_V128_MOVNTDQ &&
+      if (((f->v[i].op==AIR_V128_LANE_MEM) | (f->v[i].op==AIR_V256_LANE_MEM)) &
+          air_lane_mem_le((unsigned)f->v[i].aux))
+        return air_compile_fail(error,"explicit little-endian vector comparison requires x86-64",(unsigned)f->v[i].line);
+      if (f->v[i].op>=AIR_X64_V128_MOVEMASK && f->v[i].op<=AIR_X64_V128_MOVNTDQ &&
           !(target==AIR_TARGET_AARCH64 && f->v[i].op==AIR_X64_V128_MOVEMASK && f->v[i].aux==1))
         return air_compile_fail(error,"x64 SSE2 vector operation requires x86-64",(unsigned)f->v[i].line);
     }

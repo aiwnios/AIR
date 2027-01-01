@@ -156,9 +156,8 @@ static void all_opcodes(void) {
         "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
         "2 = x64_v128_movntdq u64 0 1 0 0 0\nret 0\n");
     if (op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM ||
-        op == AIR_V256_LANE_MEM || op==AIR_X64_V128_CMP ||
-        op==AIR_X64_V128_MOVEMASK || op==AIR_X64_V128_SHR_BYTES ||
-        op==AIR_X64_V256_CMP || op==AIR_X64_V256_MOVEMASK)
+        op == AIR_V256_LANE_MEM || op==AIR_X64_V128_MOVEMASK || op==AIR_X64_V128_SHR_BYTES ||
+        op==AIR_X64_V256_MOVEMASK)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
         "2 = %s u64 0 1 1 %d %d\nret 0\n",name,
@@ -240,13 +239,36 @@ static void all_opcodes(void) {
   }
   const struct { const char *name; int aux; } retired[]={
     {"x64_bsr32",0},{"x64_bsr64",0},{"x64_ctz",4},{"x64_tzcnt",2},
-    {"x64_ror_imm",(32<<8)|5},{"popcnt",0}};
+    {"x64_ror_imm",(32<<8)|5},{"popcnt",0},
+    {"x64_v128_cmp",3},{"x64_v256_cmp",9}};
   for(unsigned j=0;j<AIR_ARRAY_COUNT(retired);j++){
     char text[256];
     int n=snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
       "0 = arg u64 0 0 0 0 0\n"
       "1 = %s u64 0 0 0 %d 0\nret 1\n",retired[j].name,retired[j].aux);
     assert(n>0&&n<(int)sizeof text&&!air_text_parse(text,n,NULL));
+  }
+  for (unsigned bytes=16;bytes<=32;bytes*=2) {
+    const struct { int aux; unsigned width; int valid; } modes[]={
+      {AIR_LANE_CMPEQ|AIR_LANE_MEM_LE,8,1},
+      {AIR_LANE_CMPSGE|AIR_LANE_MEM_LE,4,1},
+      {AIR_LANE_CMPSGT|AIR_LANE_MEM_LE,2,1},
+      {AIR_LANE_CMPSGE|AIR_LANE_MEM_LE,8,0},
+      {AIR_LANE_CMPEQ|AIR_LANE_MEM_LE|AIR_LANE_ACCUMULATE,1,0},
+      {AIR_LANE_ADD|AIR_LANE_MEM_LE,1,0},
+      {AIR_LANE_CMPEQ|AIR_LANE_MEM_LE|256,1,0},
+      {AIR_LANE_CMPEQ|AIR_LANE_MEM_LE,3,0}};
+    for (unsigned j=0;j<AIR_ARRAY_COUNT(modes);j++) {
+      char text[256];
+      int n=snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n"
+        "1 = %s u64 0 0 0 %d %u\nret 1\n",
+        bytes==16?"v128_lane_mem":"v256_lane_mem",modes[j].aux,modes[j].width);
+      assert(n>0&&n<(int)sizeof text);
+      AirTextProgram *p=air_text_parse(text,n,NULL);
+      assert(!!p==modes[j].valid);
+      if (p) air_text_free(p);
+    }
   }
   for (int k=0;k<AIR_EXIT_COUNT;k++) {
     const char *name=air_exit_name((AirExit)k);

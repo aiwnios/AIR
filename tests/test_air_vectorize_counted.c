@@ -241,9 +241,7 @@ static int widened_on(const Fx *x, AirTarget t, AirFunction *w) {
   for (unsigned i=0;i<w->nv;i++)
     vec += w->v[i].op==AIR_V128_BIN_MEM || w->v[i].op==AIR_V128_LANE_MEM ||
            w->v[i].op==AIR_V256_LANE_MEM || w->v[i].op==AIR_V128_LANE_RR ||
-           w->v[i].op==AIR_V128_STORE || w->v[i].op==AIR_X64_V128_CMP ||
-           w->v[i].op==AIR_X64_V128_MOVEMASK || w->v[i].op==AIR_X64_V256_CMP ||
-           w->v[i].op==AIR_X64_V256_MOVEMASK;
+           w->v[i].op==AIR_V128_STORE || w->v[i].op==AIR_X64_V128_MOVEMASK || w->v[i].op==AIR_X64_V256_MOVEMASK;
   assert(vec && air_valid(w) && w->vars==x->f.vars);
   free(w->v); free(w->block);
   *w=(AirFunction){0};
@@ -277,9 +275,7 @@ static unsigned count_vec_ops(const AirFunction *w) {
   for (unsigned i = 0; i < w->nv; ++i)
     n += w->v[i].op == AIR_V128_BIN_MEM || w->v[i].op == AIR_V128_LANE_MEM ||
          w->v[i].op == AIR_V256_LANE_MEM || w->v[i].op == AIR_V128_LANE_RR ||
-         w->v[i].op == AIR_V128_STORE || w->v[i].op == AIR_X64_V128_CMP ||
-         w->v[i].op == AIR_X64_V128_MOVEMASK || w->v[i].op == AIR_X64_V256_CMP ||
-         w->v[i].op == AIR_X64_V256_MOVEMASK;
+         w->v[i].op == AIR_V128_STORE || w->v[i].op == AIR_X64_V128_MOVEMASK || w->v[i].op == AIR_X64_V256_MOVEMASK;
   return n;
 }
 
@@ -1066,7 +1062,7 @@ static void test_vplan_lite(unsigned real) {
       build_if_else_renorm(&x, 4, 0);
       assert(air_vectorize_counted_loop(&x.f, &w, t));
       for (unsigned i = 0; i < w.nv; ++i)
-        assert(!(w.v[i].op >= AIR_X64_V128_CMP && w.v[i].op <= AIR_X64_V128_MOVNTDQ));
+        assert(!(w.v[i].op >= AIR_X64_V128_MOVEMASK && w.v[i].op <= AIR_X64_V128_MOVNTDQ));
       free(w.v); free(w.block); w = (AirFunction){0};
       assert(air_compile_copy(t, &x.f, &mc));
       air_machine_code_dispose(&mc);
@@ -1709,7 +1705,7 @@ int main(void) {
       build_fill(&x, 4, 0, 0x5a);
       assert(air_vectorize_counted_loop(&x.f, &ww, tgt));
       for (unsigned i = 0; i < ww.nv; ++i)
-        assert(!(ww.v[i].op >= AIR_X64_V128_CMP && ww.v[i].op <= AIR_X64_V128_MOVNTDQ));
+        assert(!(ww.v[i].op >= AIR_X64_V128_MOVEMASK && ww.v[i].op <= AIR_X64_V128_MOVNTDQ));
       free(ww.v); free(ww.block); ww = (AirFunction){0};
       assert(air_compile_copy(tgt, &x.f, &code));
       air_machine_code_dispose(&code);
@@ -1720,7 +1716,7 @@ int main(void) {
         else build_map(&x, 4, mops[oi], 0, mops[oi] == AIR_SHL || mops[oi] == AIR_SHR);
         assert(air_vectorize_counted_loop(&x.f, &ww, tgt));
         for (unsigned i = 0; i < ww.nv; ++i)
-          assert(!(ww.v[i].op >= AIR_X64_V128_CMP && ww.v[i].op <= AIR_X64_V128_MOVNTDQ));
+          assert(!(ww.v[i].op >= AIR_X64_V128_MOVEMASK && ww.v[i].op <= AIR_X64_V128_MOVNTDQ));
         free(ww.v); free(ww.block); ww = (AirFunction){0};
         assert(air_compile_copy(tgt, &x.f, &code));
         air_machine_code_dispose(&code);

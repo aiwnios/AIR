@@ -141,10 +141,12 @@ static inline AirAaUse air_aa_derive_use(const AirValue *v,
   case AIR_MEMCMP_SMALL:
   case AIR_MEMCHR:
   case AIR_V128_BIN_MEM:
+    return AIR_AA_USE_NONE;
   case AIR_V128_LANE_MEM:
+    if (air_lane_mem_le((unsigned)v->aux)) return AIR_AA_USE_ESCAPE;
+    return AIR_AA_USE_NONE;
   case AIR_V128_FMA_ACCUM_MEM:
   case AIR_V256_LANE_MEM:
-  case AIR_X64_V256_CMP:
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM:
 #endif
@@ -488,15 +490,11 @@ static inline int air_aa_wide_op_raw(const AirFunction *f, const AirValue *v,
     read_addrs[nr] = v->b; read_widths[nr++] = 16u;
     read_addrs[nr] = v->c; read_widths[nr++] = 16u;
     break;
-  case AIR_X64_V256_CMP:
-    wa = v->a; ww = 32u; hw = 1;
-    read_addrs[nr] = v->b; read_widths[nr++] = 32u;
-    read_addrs[nr] = v->c; read_widths[nr++] = 32u;
-    break;
   case AIR_V128_LANE_MEM:
   case AIR_V256_LANE_MEM: {
+    if ((v->op == AIR_V128_LANE_MEM) & air_lane_mem_le((unsigned)v->aux)) return 0;
     unsigned vb = (v->op == AIR_V256_LANE_MEM) ? 32u : 16u;
-    unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+    unsigned lane = air_lane_mem_kind((unsigned)v->aux);
     int acc = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
     if (lane == AIR_LANE_SPLAT) {
       unsigned sw = (unsigned)v->imm;

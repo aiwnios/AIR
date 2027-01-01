@@ -2515,9 +2515,10 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     return 1;
   }
   case AIR_V128_LANE_MEM: {
+    if (air_lane_mem_le((unsigned)v->aux)) return 0;
     uint32_t tf = l->f->target_features;
     if (!(tf & AIR_FEATURE_S390_VX)) return 0;
-    unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+    unsigned lane = air_lane_mem_kind((unsigned)v->aux);
     int acc = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
     unsigned width = (unsigned)v->imm;
     if (width != 1u && width != 2u && width != 4u && width != 8u) return 0;

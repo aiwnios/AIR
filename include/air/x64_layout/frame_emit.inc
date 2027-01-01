@@ -236,8 +236,8 @@ static int x64_block_frameless_ok(const AirFunction *f, const AirAllocation *a,
       case AIR_ATOMIC_RMW : case AIR_ATOMIC_CAS : case AIR_X64_ATOMIC_EXCHANGE :
       case AIR_BITOP : case AIR_V128_BIN_MEM : case AIR_V128_LANE_MEM :
       case AIR_V256_LANE_MEM : case AIR_V128_FMA_ACCUM_MEM :
-      case AIR_X64_V128_CMP : case AIR_X64_V128_MOVEMASK : case AIR_X64_V128_SHR_BYTES :
-      case AIR_X64_V128_MOVNTDQ : case AIR_X64_V256_CMP : case AIR_X64_V256_MOVEMASK :
+      case AIR_X64_V128_MOVEMASK : case AIR_X64_V128_SHR_BYTES :
+      case AIR_X64_V128_MOVNTDQ : case AIR_X64_V256_MOVEMASK :
       return 0;
       default :
       if (air_is_f80_semantic(v->op) || air_is_i128_semantic(v->op)) return 0;

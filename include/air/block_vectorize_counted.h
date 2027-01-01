@@ -565,7 +565,7 @@ static int air_vp_frame_slot_invariant(const AirFunction *f, const AirVpPlan *p,
         continue;
       }
       if ((v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM) &&
-          ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE) == AIR_LANE_SPLAT)
+          (air_lane_mem_kind((unsigned)v->aux)) == AIR_LANE_SPLAT)
         continue;
       if (v->op == AIR_CALL) {
         const AirCall *c = &f->calls[v->aux];
@@ -1893,7 +1893,7 @@ static int air_vp_frame_private_to_block(const AirFunction *f, unsigned blk,
         continue;
       }
       if ((v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM) &&
-          ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE) == AIR_LANE_SPLAT)
+          (air_lane_mem_kind((unsigned)v->aux)) == AIR_LANE_SPLAT)
         continue;
       if (v->op == AIR_CALL) {
         const AirCall *c = &f->calls[v->aux];
@@ -5825,18 +5825,10 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
         unsigned lhs = air_vp_opnd_addr_ex(w, f, p, r->lhs, u, idx_off, acc_ptr);
         unsigned rhs = air_vp_opnd_addr_ex(w, f, p, r->rhs, u, idx_off, acc_ptr);
         if (dst == UINT_MAX || lhs == UINT_MAX || rhs == UINT_MAX) return UINT_MAX;
-        if (p->is_x64) {
-          air_vec_emit(w, (AirValue){.op = p->wide ? AIR_X64_V256_CMP : AIR_X64_V128_CMP,
-              .type = AIR_U64, .a = dst, .b = lhs, .c = rhs, .aux = (int)r->cmp_aux});
-        } else {
-          /* Map cmp_aux (0..2 EQ8/16/32, 3..5 SGE, 6..8 SGT, 9 EQ64) to target-independent lane op. */
-          int cmp_lane = r->cmp_aux == 9u ? AIR_LANE_CMPEQ :
-                         r->cmp_aux < 3u  ? AIR_LANE_CMPEQ :
-                         r->cmp_aux < 6u  ? AIR_LANE_CMPSGE : AIR_LANE_CMPSGT;
-          unsigned cmp_w = r->cmp_aux == 9u ? 8u : (1u << (r->cmp_aux % 3u));
-          air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64,
-              .a = dst, .b = lhs, .c = rhs, .aux = cmp_lane, .imm = cmp_w});
-        }
+        air_vec_emit(w, (AirValue){.op = p->wide ? AIR_V256_LANE_MEM : AIR_V128_LANE_MEM,
+            .type = AIR_U64, .a = dst, .b = lhs, .c = rhs,
+            .aux = (int)(air_lane_compare_kind(r->cmp_aux) | (p->is_x64 ? AIR_LANE_MEM_LE : 0)),
+            .imm = air_lane_compare_width(r->cmp_aux)});
         break;
       }
       case AIR_VPR_MASK: {
@@ -5889,8 +5881,9 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
           break;
         }
         unsigned aux = (unsigned)__builtin_ctz(r->width);
-        air_vec_emit(w, (AirValue){.op = p->wide ? AIR_X64_V256_CMP : AIR_X64_V128_CMP,
-            .type = AIR_U64, .a = maskaddr, .b = src, .c = bcast, .aux = (int)aux});
+        air_vec_emit(w, (AirValue){.op = p->wide ? AIR_V256_LANE_MEM : AIR_V128_LANE_MEM,
+            .type = AIR_U64, .a = maskaddr, .b = src, .c = bcast,
+            .aux = (int)(air_lane_compare_kind(aux)|AIR_LANE_MEM_LE), .imm = air_lane_compare_width(aux)});
         unsigned mm = air_vec_emit(w, (AirValue){
             .op = p->wide ? AIR_X64_V256_MOVEMASK : AIR_X64_V128_MOVEMASK,
             .type = AIR_U64, .a = maskaddr});
@@ -6048,9 +6041,9 @@ static unsigned air_vp_emit_search_chunk(AirFunction *w, const AirFunction *f,
   if (src == UINT_MAX || bcast == UINT_MAX) return UINT_MAX;
   unsigned maskaddr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
       .imm = (uint64_t)(p->scratch + p->mask_tmp_off)});
-  air_vec_emit(w, (AirValue){.op = p->wide ? AIR_X64_V256_CMP : AIR_X64_V128_CMP,
+  air_vec_emit(w, (AirValue){.op = p->wide ? AIR_V256_LANE_MEM : AIR_V128_LANE_MEM,
       .type = AIR_U64, .a = maskaddr, .b = src, .c = bcast,
-      .aux = (int)__builtin_ctz(r->width)});
+      .aux = (int)(air_lane_compare_kind(slot)|AIR_LANE_MEM_LE), .imm = air_lane_compare_width(slot)});
   unsigned mm = air_vec_emit(w, (AirValue){
       .op = p->wide ? AIR_X64_V256_MOVEMASK : AIR_X64_V128_MOVEMASK,
       .type = AIR_U64, .a = maskaddr});

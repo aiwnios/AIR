@@ -183,7 +183,22 @@ typedef enum {
   AIR_LANE_PERMUTE_QWORDS=81 /* four independent 2-bit selectors over a 256-bit source */
 } AirVecLaneOp;
 enum { AIR_FMA_ALLOW_PACK = 1 }; /* AIR_FMA imm: producer promises nonobservable per-op FP traps */
-enum { AIR_LANE_ACCUMULATE = 32, AIR_CMP_MASK_FP = 16, AIR_VEC_MEM_ALIGNED = 16 };
+enum { AIR_LANE_ACCUMULATE = 32, AIR_LANE_MEM_LE = 128, AIR_CMP_MASK_FP = 16, AIR_VEC_MEM_ALIGNED = 16 };
+/* The explicit LE comparison contract retains the former x64 memory compare
+ * byte order and target admission. Only EQ/SGE/SGT are valid with this flag. */
+static inline unsigned air_lane_mem_kind(unsigned aux) {
+  return aux & ~(unsigned)(AIR_LANE_ACCUMULATE | AIR_LANE_MEM_LE);
+}
+static inline int air_lane_mem_le(unsigned aux) {
+  return (aux & AIR_LANE_MEM_LE) != 0;
+}
+static inline unsigned air_lane_compare_kind(unsigned code) {
+  return ((code < 3u) | (code == 9u)) ? AIR_LANE_CMPEQ :
+         code < 6u ? AIR_LANE_CMPSGE : AIR_LANE_CMPSGT;
+}
+static inline unsigned air_lane_compare_width(unsigned code) {
+  return code == 9u ? 8u : (1u << (code % 3u));
+}
 #if AIR_EXPERIMENTAL_E2K_PACKED
 /* Modulo arithmetic within each lane, never carries across lanes. The
  * memory op snapshots both 16-byte inputs before writing any destination

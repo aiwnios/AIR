@@ -356,7 +356,7 @@ static int frame_access(const AirFunction *f,unsigned address,unsigned width) {
 static unsigned wasm_vec_opnd_bytes(const AirValue *v, unsigned op_idx) {
   if (v->op == AIR_V128_BIN_MEM) return 16u;
   if (v->op != AIR_V128_LANE_MEM) return 0u;
-  unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+  unsigned lane = air_lane_mem_kind((unsigned)v->aux);
   if (lane == AIR_LANE_SPLAT)
     return op_idx == 0 ? 16u : (unsigned)v->imm;
   if (lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S) {
@@ -1530,7 +1530,8 @@ static int emit_value_stack(WasmEmitCtx *ctx, unsigned i, unsigned try_target) {
     break;
   }
   case AIR_V128_LANE_MEM: {
-    unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+    if (air_lane_mem_le((unsigned)v->aux)) return 0;
+    unsigned lane = air_lane_mem_kind((unsigned)v->aux);
     int acc = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
     unsigned width = (unsigned)v->imm;
     if (lane == AIR_LANE_SPLAT) {
@@ -2877,7 +2878,7 @@ static int wasm_v128_folds_offsets(const AirValue *v, unsigned *nops_out) {
     return 1;
   }
   if (v->op != AIR_V128_LANE_MEM) return 0;
-  unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+  unsigned lane = air_lane_mem_kind((unsigned)v->aux);
   int acc = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
   switch (lane) {
   case AIR_LANE_SPLAT:
@@ -2964,7 +2965,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     const AirValue *v=&f->v[i];
     if (v->op==AIR_UMULHI && !scratch_count) scratch_count=1;
     if (v->op==AIR_V128_LANE_MEM && !scratch_count) {
-      unsigned ln=(unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+      unsigned ln=air_lane_mem_kind((unsigned)v->aux);
       if (ln==AIR_LANE_SHL || ln==AIR_LANE_SHR || ln==AIR_LANE_SAR) scratch_count=1;
     }
     if (v->op==AIR_BITOP) scratch_count=2;
@@ -3189,7 +3190,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     const AirValue *v=&f->v[i];
     if (v->op==AIR_UMULHI && !live_scratch) live_scratch=1;
     if (v->op==AIR_V128_LANE_MEM && !live_scratch) {
-      unsigned ln=(unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+      unsigned ln=air_lane_mem_kind((unsigned)v->aux);
       if (ln==AIR_LANE_SHL || ln==AIR_LANE_SHR || ln==AIR_LANE_SAR) live_scratch=1;
     }
     if (v->op==AIR_BITOP) live_scratch=2;

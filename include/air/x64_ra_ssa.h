@@ -393,9 +393,9 @@ static int x64ra_roles(const AirFunction *f,unsigned i,X64Layout *l,unsigned *gm
   case AIR_V128_SPLAT_RR:case AIR_V256_FMADD_RR:case AIR_VEC_CMP_MASK:
   case AIR_SVEC_REDUCE:case AIR_V128_BIN_MEM:case AIR_V128_LANE_MEM:
   case AIR_V256_LANE_MEM:case AIR_V128_FMA_ACCUM_MEM:
-  case AIR_X64_V128_CMP:case AIR_X64_V128_MOVEMASK:
+  case AIR_X64_V128_MOVEMASK:
   case AIR_X64_V128_SHR_BYTES:case AIR_X64_V128_MOVNTDQ:
-  case AIR_X64_V256_CMP:case AIR_X64_V256_MOVEMASK:return 1;
+  case AIR_X64_V256_MOVEMASK:return 1;
   default:(void)l;return 0;
   }
 }
