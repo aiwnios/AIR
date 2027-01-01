@@ -1,4 +1,5 @@
 #include "private.h"
+#include "air/ready_admission.h"
 #include "air/integer_lowering.h"
 #include "air/block_svec.h"
 #include "air/block_vectorize.h"
@@ -61,8 +62,7 @@ typedef struct {
  * row functions; small independent terminal items in an admitted batch need
  * not force an artificial boundary between its larger candidates. */
 static inline int air_native_ready_bound(const AirFunction *f) {
-  return f&&f->is_aot&&!f->nasms&&!f->abi_profile&&!f->x64_debug&&
-         f->nb&&f->nb<=1024u&&f->nvars<=256u&&f->nv<=8192u;
+  return air_ready_native_rejections(f)==0;
 }
 
 static inline void air_native_ready_flush(AirNativeReadyQueue *q) {

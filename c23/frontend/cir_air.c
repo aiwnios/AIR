@@ -12,6 +12,7 @@
 #include "air/block_sccp.h"
 #include "air/block_vplan_early.h"
 #include "cir.h"
+#include "cir_ready_admission.h"
 #include "cir_llvm.h"
 #include "air/llvm_emit.h"
 #include "cir_object_stream.h"
@@ -4781,14 +4782,12 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   AirIasStream *parts=ipra_active&&object?fe_alloc(m->len*sizeof *parts):NULL;
   FILE *saved_out=out;
   const char *ready_switch=getenv("AIR_C23_AOT_READY_BATCH");
-  bool ready_enabled=ready_switch&&!strcmp(ready_switch,"1")&&
-    mod_target==CIR_TARGET_X86_64&&options&&!fn_layout&&
-    !verify_placement&&no_source_file_asm&&!m->lto&&!options->verbose_asm&&
-    !options->opt_stats&&!opt_report_fp&&!options->debug_input&&
-    !options->pgo_gen_path&&!options->pgo_use_path&&!cenv->cross_ssa_trace;
-  CirReadyFunction *ready=ready_enabled?calloc(CIR_READY_WIDTH,sizeof *ready):NULL;
-  ready_enabled=ready!=NULL; /* optional; ordinary path on allocation failure */
-  bool ready_trace=ready_enabled&&getenv("AIR_C23_AOT_READY_BATCH_TRACE");
+  uint32_t ready_module_reject=cir_ready_module_rejections(
+    ready_switch?strcmp(ready_switch,"1")==0:false,mod_target,options,
+    fn_layout,verify_placement,no_source_file_asm,m->lto,opt_report_fp!=NULL,cenv->cross_ssa_trace);
+  CirReadyFunction *ready=ready_module_reject?NULL:calloc(CIR_READY_WIDTH,sizeof *ready);
+  bool ready_enabled=ready!=NULL; /* optional; ordinary path on allocation failure */
+  bool ready_trace=ready_enabled?getenv("AIR_C23_AOT_READY_BATCH_TRACE")!=NULL:false;
   CirReadyIpra ready_ipra={ipra_active?ipra_elig:NULL,ipra_valid,ipra_gpr,ipra_xmm,&ipra_recorded};
   unsigned nready=0;
 
@@ -5631,13 +5630,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         air_function_free(&trial);
       }
     }
-    if(ready_enabled&&!compiled&&s.f.is_aot&&!s.f.nasms&&!s.src->has_musttail&&
-       !s.src->ms_abi&&!s.placement&&!s.f.x64_debug&&!s.f.x64_opt_stats&&
-       !regleaf.inst&&!hazard_certs&&!s.f.abi_profile&&!s.f.block_counts&&!s.f.branch_prob&&
-       s.f.nb<=256u&&s.f.nvars<=256u&&s.f.nv<=8192u&&s.src->next_id<=8192u&&
-       s.f.ncall_args<=8192u&&s.f.nswitch_cases<=8192u&&
-       (!s.f.source_hints||s.f.source_hints==&s.source_hints)&&
-       (!s.f.x64_cfi||s.f.x64_cfi_context==&s)){
+    uint32_t ready_reject=ready_enabled?cir_ready_function_rejections(
+      ready_enabled,compiled,&s.f,s.src,s.placement!=NULL,regleaf.inst!=NULL,
+      hazard_certs!=NULL,&s.source_hints,&s):CIR_READY_QUEUE_DISABLED;
+    if(!ready_reject){
       CirReadyFunction *q=&ready[nready++];
       *q=(CirReadyFunction){.fn=s,.cross=request,.sources=sources,.serial=j,.stream=out,.simd=simd};
       if(s.f.source_hints)q->fn.f.source_hints=&q->fn.source_hints;
