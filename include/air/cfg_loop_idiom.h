@@ -25,6 +25,7 @@
 #include <limits.h>
 #include <stdbool.h>
 #include "block_loop_info.h"
+#include "small_fill.h"
 
 enum {
   AIR_LOOP_IDIOM_MAX_VALUES = 1024, AIR_LOOP_IDIOM_MAX_BLOCKS = 1024,
@@ -655,28 +656,34 @@ static inline int air_lid_bottom_shape(const AirFunction *f, unsigned header,
   return 1;
 }
 
-/* Prove the same fill-byte or load/store identity without conflating the
-   caller's distinct induction, latch and overlap obligations. */
-static inline int air_lid_prove_fill_copy(const AirFunction *f, AirLoopIdiom *p,
-                                         AirLoopIdiomUsed *used, unsigned store,
-                                         unsigned nloads, const unsigned *loads,
-                                         const unsigned *lwidth, const unsigned *lstride,
-                                         const unsigned *lbase_slot, const unsigned *lbase) {
-  const AirValue *st = &f->v[store];
-  if (nloads == 0) {
-    uint64_t fill;
-    if (!air_lid_mark(f, st->b, used) || !air_lid_const(f, st->b, &fill))
-    return 0;
-    unsigned byte = (unsigned)fill & 0xffu;
-    for (unsigned j = 0; j < p->width; j++)
-    if (((fill >> (8 * j)) & 0xffu) != byte) return 0;
-    p->kind = AIR_LOOP_IDIOM_FILL;
-    p->fill = byte;
-  } else {
-    if (lwidth[0] != p->width || lstride[0] != p->width ||
-        air_int_width(f->v[loads[0]].type) < p->width * 8)
-    return 0;
-    unsigned root = st->b;
+/* The CFG recognizers own range, direction, index and base proofs. They
+   provide exactly matched load/store pairs (or fill stores) to this single
+   payload proof. Nothing here assumes independent bases or non-overlap. */
+typedef struct {
+  unsigned store, load; /* load == UINT_MAX for a fill. */
+} AirLidPayloadPair;
+
+static inline int air_lid_prove_payload(const AirFunction *f, AirLoopIdiom *p,
+                                      AirLoopIdiomUsed *used,
+                                      const AirLidPayloadPair *pairs,
+                                      unsigned npairs) {
+  if (!npairs || !p->width || p->width > 8) return 0;
+  int copy = pairs[0].load != UINT_MAX;
+  unsigned fill = UINT_MAX;
+  for (unsigned j = 0; j < npairs; j++) {
+    unsigned store = pairs[j].store, load = pairs[j].load;
+    if (store >= f->nv || (load != UINT_MAX) != copy) return 0;
+    unsigned root = f->v[store].b;
+    if (!copy) {
+      uint64_t value;
+      unsigned byte;
+      if (!air_lid_mark(f, root, used) || !air_lid_const(f, root, &value) ||
+          !air_small_fill_byte(value, p->width, &byte) ||
+          (fill != UINT_MAX && fill != byte)) return 0;
+      fill = byte;
+      continue;
+    }
+    if (load >= f->nv || air_int_width(f->v[load].type) < p->width * 8) return 0;
     for (unsigned steps = 0; steps < 16; steps++) {
       if (root >= f->nv || !air_lid_mark(f, root, used)) return 0;
       const AirValue *v = &f->v[root];
@@ -686,11 +693,10 @@ static inline int air_lid_prove_fill_copy(const AirFunction *f, AirLoopIdiom *p,
       }
       break;
     }
-    if (root != loads[0]) return 0;
-    p->kind = AIR_LOOP_IDIOM_COPY;
-    p->src_slot = lbase_slot[0];
-    p->src_base = lbase[0];
+    if (root != load) return 0;
   }
+  p->kind = copy ? AIR_LOOP_IDIOM_COPY : AIR_LOOP_IDIOM_FILL;
+  if (!copy) p->fill = fill;
   return 1;
 }
 
@@ -848,45 +854,19 @@ static inline int air_lid_match_memory_cfg(const AirFunction *f, unsigned header
   : 2 *((p.count + 1) / 2) * p.width;
   if (p.bytes > 128) return 0;
 
-  if (nloads == 0) {
-    unsigned byte = UINT_MAX;
-    for (unsigned j = 0; j < nstores; j++) {
-      uint64_t fill;
-      if (!air_lid_mark(f, f->v[stores[j]].b, &bused) ||
-          !air_lid_const(f, f->v[stores[j]].b, &fill))
-      return 0;
-      unsigned b = (unsigned)fill & 0xffu;
-      for (unsigned q = 0; q < p.width; q++)
-      if (((fill >> (8 * q)) & 0xffu) != b) return 0;
-      if (byte != UINT_MAX && byte != b) return 0;
-      byte = b;
-    }
-    p.kind = AIR_LOOP_IDIOM_FILL;
-    p.fill = byte;
-  } else {
+  AirLidPayloadPair pairs[2];
+  for (unsigned j = 0; j < nstores; j++) {
+    unsigned want = UINT_MAX;
+    for (unsigned q = 0; q < nloads; q++)
+      if (loff[q] == soff[j]) want = loads[q];
+    if (nloads && want == UINT_MAX) return 0;
+    pairs[j] = (AirLidPayloadPair){stores[j], want};
+  }
+  if (nloads) {
     p.src_slot = lbase_slot[0];
     p.src_base = lbase[0];
-    for (unsigned j = 0; j < nloads; j++)
-    if (air_int_width(f->v[loads[j]].type) < p.width * 8) return 0;
-    for (unsigned j = 0; j < nstores; j++) {
-      unsigned want = UINT_MAX;
-      for (unsigned q = 0; q < nloads; q++)
-      if (loff[q] == soff[j]) want = loads[q];
-      if (want == UINT_MAX) return 0;
-      unsigned root = f->v[stores[j]].b;
-      for (unsigned steps = 0; steps < 16; steps++) {
-        if (root >= f->nv || !air_lid_mark(f, root, &bused)) return 0;
-        const AirValue *v = &f->v[root];
-        if (v->op == AIR_COPY || v->op == AIR_ZEXT || v->op == AIR_SEXT) {
-          root = v->a;
-          continue;
-        }
-        break;
-      }
-      if (root != want) return 0;
-    }
-    p.kind = AIR_LOOP_IDIOM_COPY;
   }
+  if (!air_lid_prove_payload(f, &p, &bused, pairs, nstores)) return 0;
   if (!air_lid_block_marked(f, &f->block[body], &bused)) return 0;
   /* Base slots must be loop invariants. */
   for (unsigned mi = 0; mi < members.count; mi++) {
@@ -1292,8 +1272,13 @@ static inline int air_lid_match_do_while_cfg(const AirFunction *f, unsigned head
   p.bytes = p.count * p.width;
   if (!p.width || p.bytes > 128) return 0;
 
-  if (!air_lid_prove_fill_copy(f, &p, &bused, stores[0], nloads, loads,
-                               lwidth, lstride, lbase_slot, lbase)) return 0;
+  if (nloads) {
+    if (lwidth[0] != p.width || lstride[0] != p.width) return 0;
+    p.src_slot = lbase_slot[0];
+    p.src_base = lbase[0];
+  }
+  AirLidPayloadPair pair = {stores[0], nloads ? loads[0] : UINT_MAX};
+  if (!air_lid_prove_payload(f, &p, &bused, &pair, 1)) return 0;
   if (!air_lid_block_marked(f, &f->block[body], &bused)) return 0;
   for (unsigned mi = 0; mi < members.count; mi++) {
     unsigned k = members.ids[mi];
@@ -1476,30 +1461,9 @@ static inline int air_lid_match_pointer_cfg(const AirFunction *f, unsigned heade
   p.dst_base = base_val[1];
   p.src_base = nloads ? base_val[0] : UINT_MAX;
   p.members = members;
-  p.kind = nloads ? AIR_LOOP_IDIOM_COPY : AIR_LOOP_IDIOM_FILL;
-  if (!p.width || p.bytes > 128 || store_id == UINT_MAX) return 0;
-  const AirValue *st = &f->v[store_id];
-  if (p.kind == AIR_LOOP_IDIOM_FILL) {
-    uint64_t fill;
-    if (!air_lid_mark(f, st->b, &bused) || !air_lid_const(f, st->b, &fill))
-    return 0;
-    unsigned byte = (unsigned)fill & 0xffu;
-    for (unsigned j = 0; j < p.width; j++)
-    if (((fill >> (8 * j)) & 0xffu) != byte) return 0;
-    p.fill = byte;
-  } else {
-    unsigned root = st->b;
-    for (unsigned steps = 0; steps < 16; steps++) {
-      if (root >= f->nv || !air_lid_mark(f, root, &bused)) return 0;
-      const AirValue *v = &f->v[root];
-      if (v->op == AIR_COPY || v->op == AIR_ZEXT || v->op == AIR_SEXT) {
-        root = v->a;
-        continue;
-      }
-      break;
-    }
-    if (root != load_id) return 0;
-  }
+  if (!p.width || p.bytes > AIR_SMALL_FILL_MAX || store_id == UINT_MAX) return 0;
+  AirLidPayloadPair pair = {store_id, nloads ? load_id : UINT_MAX};
+  if (!air_lid_prove_payload(f, &p, &bused, &pair, 1)) return 0;
   if (!air_lid_block_marked(f, &f->block[body], &bused)) return 0;
   if (air_lid_slot_live_in(f, &proof->flow, exit, base_slot[0]) ||
       (nloads && air_lid_slot_live_in(f, &proof->flow, exit, base_slot[1])))
@@ -1648,8 +1612,13 @@ static inline int air_lid_match_reverse_cfg(const AirFunction *f, unsigned heade
   p.bytes = p.count * p.width;
   if (!p.width || p.bytes > 128) return 0;
 
-  if (!air_lid_prove_fill_copy(f, &p, &bused, stores[0], nloads, loads,
-                               lwidth, lstride, lbase_slot, lbase)) return 0;
+  if (nloads) {
+    if (lwidth[0] != p.width || lstride[0] != p.width) return 0;
+    p.src_slot = lbase_slot[0];
+    p.src_base = lbase[0];
+  }
+  AirLidPayloadPair pair = {stores[0], nloads ? loads[0] : UINT_MAX};
+  if (!air_lid_prove_payload(f, &p, &bused, &pair, 1)) return 0;
   if (!air_lid_block_marked(f, &f->block[body], &bused)) return 0;
   AirLoopIdiomUsed lused = {{0}};
   if (!air_lid_block_marked(f, &f->block[latch], &lused)) return 0;
