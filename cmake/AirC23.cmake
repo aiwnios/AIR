@@ -29,6 +29,7 @@ endif()
 set(AIRC23_SRC "${CMAKE_CURRENT_SOURCE_DIR}/c23/frontend")
 set(AIRC23_IAS tools/assemblair/ias.c tools/assemblair/ias_elf.c
   tools/assemblair/ias_x64.c tools/assemblair/x64_encode.c
+  tools/assemblair/assemblair.c tools/assemblair/effects.c tools/assemblair/contract.c
   tools/assemblair/target_aarch64.c tools/assemblair/target_rv64.c
   tools/assemblair/ias_cfi.c tools/assemblair/ias_dwarf.c)
 set(AIRC23_FE_CORE

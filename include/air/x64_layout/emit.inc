@@ -605,14 +605,17 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
       int prev_cmp = cmp_val;
       zf_val = -1;
       cmp_val = -1;
+      const int gpr_only_asm = v->op == AIR_RAW_ASM &&
+          air_raw_asm_gpr_only(&f->asms[v->aux]);
       if (fn_has_ymm && (ymm_dirty || fn_has_v256_var || s->use_vex_sse) &&
-          (v->op == AIR_CALL || v->op == AIR_RAW_ASM)) {
-        /* Always clean upper YMM/ZMM state at ABI/inline-asm boundaries so
-         * legacy SSE callers/callees never suffer AVX-SSE transition stalls. */
+          (v->op == AIR_CALL || (v->op == AIR_RAW_ASM && !gpr_only_asm))) {
+        /* Clean upper YMM/ZMM state at ABI/unknown asm boundaries. A checked
+         * GPR-only fragment has no vector state effects or transition; leave
+         * live wide register values and the dirty-state tracking intact. */
         x64_vzeroupper(s);
         ymm_dirty = 0;
       } else if (fn_has_ymm && !s->use_vex_sse && ymm_dirty &&
-                 x64_op_uses_legacy_sse(f, v)) {
+                 !gpr_only_asm && x64_op_uses_legacy_sse(f, v)) {
         int v256_live = fn_has_v256_var;
         if (!v256_live) {
           for (unsigned u = b->start; u < i; u++) {

@@ -1960,8 +1960,19 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
         }
       } else if (v->op == AIR_CALL) {
         const AirCall *cr = aa_call_record(f, v);
-        if (!cr || !air_aa_call_is_readonly(f, (unsigned)v->aux)) navail = 0;
-        else if (cr->sysv_ret_abi) {
+        if (!cr) navail = 0;
+        else if (!air_aa_call_is_readonly(f, (unsigned)v->aux)) {
+          /* Same frame-only call effect as canonical memory availability.
+           * Neither escaped frames nor hidden structure returns qualify. */
+          if (!cr->sysv_ret_abi && facts && facts->frame_no_escape &&
+              air_aa_call_is_frame_readonly(f, (unsigned)v->aux)) {
+            unsigned kept = 0;
+            for (unsigned j = 0; j < navail; j++)
+              if (avail[j].acc.frame.known && avail[j].acc.frame.offset < 0)
+                avail[kept++] = avail[j];
+            navail = kept;
+          } else navail = 0;
+        } else if (cr->sysv_ret_abi) {
           unsigned kept = 0;
           for (unsigned j = 0; j < navail; j++)
             if (!aa_call_writes_home(cr, avail[j].acc.frame))

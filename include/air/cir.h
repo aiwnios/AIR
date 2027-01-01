@@ -412,6 +412,10 @@ typedef struct {
   uint8_t count;
 } AirCirHazardMasks64;
 
+/* Op-specific AirCirNode.node_flags, valid on typed integer arithmetic.
+ * No global wrap mode: a producer proved the particular operation cannot wrap. */
+enum { AIR_CIR_ARITH_NUW = 1u << 0 };
+
 /* ---- Side-table descriptors (calls, switches, inline asm, blocks) ---- */
 enum {
   AIR_CIR_CALL_NONE           = 0u,

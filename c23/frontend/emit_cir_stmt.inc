@@ -261,29 +261,38 @@ static bool cconstant_switch(CL *c,const Stmt *s){
 static bool cunroll_var(const Expr *e,const Var *v){
   return e&&e->kind==X_VAR&&e->var==v;
 }
-static bool cunroll_expr(const Expr *e,const Var *v,unsigned *budget){
+static bool cunroll_expr(const Expr *e,const Var *v,unsigned *budget,bool strict){
   for(;e;e=e->next){
     if(!*budget)return false;
     --*budget;
+    /* The no-wrap witness has semantic force beyond the small unroller's
+       profitability proof. Exclude hidden initializer/type effects, calls,
+       and unusual lvalues rather than infer their mutation behavior. */
+    if(strict&&(e->kind>X_POSTDEC||e->has_range_init||e->kind==X_CALL||
+               e->kind==X_COMPLEX_VALUE||e->kind==X_ADDR))return false;
+    bool write=e->kind==X_ASSIGN||e->kind==X_PREINC||
+        e->kind==X_POSTINC||e->kind==X_PREDEC||e->kind==X_POSTDEC;
+    if(strict&&write&&(!e->a||(e->a->kind!=X_VAR&&e->a->kind!=X_DEREF&&
+        e->a->kind!=X_INDEX&&e->a->kind!=X_FIELD)))return false;
     if(e->kind==X_STMT_EXPR||e->kind==X_LABEL_ADDR||e->kind==X_FRAME_ADDRESS||
        e->kind==X_ALLOCA||e->kind==X_UNREACHABLE||e->kind==X_SOURCE_UNREACHABLE||e->kind==X_GNU_SETJMP||
        e->kind==X_GNU_LONGJMP||p_is_vm(fe_expr_of_type(e)))return false;
     if((e->kind==X_ADDR||e->kind==X_ASSIGN||e->kind==X_PREINC||
         e->kind==X_POSTINC||e->kind==X_PREDEC||e->kind==X_POSTDEC)&&cunroll_var(e->a,v))
       return false;
-    if(!cunroll_expr(e->a,v,budget)||!cunroll_expr(e->b,v,budget)||
-       !cunroll_expr(fe_expr_c(e),v,budget))return false;
+    if(!cunroll_expr(e->a,v,budget,strict)||!cunroll_expr(e->b,v,budget,strict)||
+       !cunroll_expr(fe_expr_c(e),v,budget,strict))return false;
   }
   return true;
 }
-static bool cunroll_body(const Stmt *s,const Var *v,unsigned *budget){
+static bool cunroll_body(const Stmt *s,const Var *v,unsigned *budget,bool strict){
   for(;s;s=s->next){
     if(!*budget)return false;
     --*budget;
     switch(s->kind){
     case S_EMPTY:break;
-    case S_BLOCK:if(!cunroll_body(s->body,v,budget))return false;break;
-    case S_EXPR:if(!cunroll_expr(s->expr,v,budget))return false;break;
+    case S_BLOCK:if(!cunroll_body(s->body,v,budget,strict))return false;break;
+    case S_EXPR:if(!cunroll_expr(s->expr,v,budget,strict))return false;break;
     default:return false;
     }
   }
@@ -292,6 +301,45 @@ static bool cunroll_body(const Stmt *s,const Var *v,unsigned *budget){
 static bool cunroll_int(Type *t){
   return t&&t->kind==TY_INT&&(t->bits==32||t->bits==64)&&
          !t->is_const&&!t->is_volatile&&!t->is_atomic;
+}
+static bool cguarded_u32_type(Type *t){
+  return cunroll_int(t)&&t->bits==32&&t->uns;
+}
+/* Integer promotions may insert an identity cast even for an unsigned int
+ * parameter spelling. Peel only equal-width unsigned casts with no VLA
+ * type evaluation; never reinterpret signed/narrow/wide operands. */
+static const Expr *cguarded_u32_identity(const Expr *e){
+  while(e&&e->kind==X_CAST&&cguarded_u32_type(e->type)&&e->a&&
+        cguarded_u32_type(e->a->type)&&!p_is_vm(fe_expr_of_type(e)))e=e->a;
+  return e;
+}
+/* A same-width unsigned strict entered edge proves i < UINT_MAX.
+ * Reuse the exact-loop body proof for no writes, escapes or side entries.
+ * No global claim about i: only the subsequently executed unit increment. */
+static bool cguarded_u32_nuw(CL *c,const Stmt *s){
+  if(!c->guarded_nuw||c->inline_active||s->kind!=S_FOR||s->has_named_control)
+    return false;
+  const Stmt *d=s->initial;
+  if(d&&d->kind==S_BLOCK&&!d->next)d=d->body;
+  if(!d||d->next||d->kind!=S_DECL||!d->var||!d->var->initializer)return false;
+  const Var *v=d->var;
+  const Expr *test=s->expr,*step=s->step;
+  if(v->kind!=V_OBJECT||!v->local||v->tls||fe_var_register_name(v)||
+     v->cir_addr_taken||!cunroll_int(v->type)||v->type->bits!=32||!v->type->uns||
+     !test||test->kind!=X_LT||!test->a||!test->b||
+     !cunroll_var(cguarded_u32_identity(test->a),v)||
+     !step||!cunroll_var(step->a,v)||
+     (step->kind!=X_PREINC&&step->kind!=X_POSTINC))return false;
+  Type *t=test->a->type,*b=test->b->type;
+  if(!cguarded_u32_type(t)||!cguarded_u32_type(b))
+    return false;
+  const Expr *bound=cguarded_u32_identity(test->b);
+  if(bound->kind==X_VAR){
+    const Var *vbound=bound->var;
+    if(vbound==v||!vbound->local||vbound->cir_mutated_or_addr)return false;
+  }else if(!p_is_ice((Expr*)bound))return false;
+  unsigned nodes=64;
+  return cunroll_body(s->body,v,&nodes,true);
 }
 static const Expr *cunroll_literal(const Expr *e){
   while(e&&cunroll_int(e->type)&&e->kind==X_CAST)e=e->a;
@@ -392,7 +440,7 @@ static int64_t cexact_loop(const Stmt *s,unsigned *cost,CExactIndex *index){
   }else return 0;
   if(n<2)return 0;
   unsigned nodes=64;
-  if(!cunroll_body(s->body,v,&nodes))return 0;
+  if(!cunroll_body(s->body,v,&nodes,false))return 0;
   *cost=68-nodes;
   if(index)*index=(CExactIndex){v,lo,up?1:-1,outer_var};
   return n;
@@ -569,8 +617,8 @@ static bool ctrace_return(CL *c,const Stmt *s){
   if(!c->trace_budget||!s->next||s->next->kind!=S_RETURN||p_is_ice(s->expr))
     return false;
   const Stmt *tail=s->next;unsigned cost=5,arm_budget=32;
-  if(!ctrace_leaf(tail->expr,&cost)||!cunroll_body(s->body,NULL,&arm_budget)||
-     !cunroll_body(s->other,NULL,&arm_budget))return false;
+  if(!ctrace_leaf(tail->expr,&cost)||!cunroll_body(s->body,NULL,&arm_budget,false)||
+     !cunroll_body(s->other,NULL,&arm_budget,false))return false;
   cost=9-cost; /* duplicated scalar ops + estimated native return machinery */
   if(cost>c->trace_budget)return false;
   c->trace_budget-=cost;
@@ -833,7 +881,16 @@ static void cstmt(CL *c,const Stmt *s){
       if(s->has_named_control)c->named=&named;
       cstmt(c,s->body);c->named=named.outer;
       cjump(c,step,s->loc);
-      if(s->kind==S_FOR){cplace(c,step,s->loc);if(s->step)cexpr(c,s->step);cjump(c,test,s->loc);}
+      if(s->kind==S_FOR){
+        cplace(c,step,s->loc);
+        if(s->step){
+          const Expr *saved=c->guarded_nuw_step;
+          if(cguarded_u32_nuw(c,s))c->guarded_nuw_step=s->step;
+          cexpr(c,s->step);
+          c->guarded_nuw_step=saved;
+        }
+        cjump(c,test,s->loc);
+      }
       if(!c->san_scope)c->cur_scope=prev_loop_scope;
       cplace(c,end,s->loc);cclose(c,outer,s->loc);
       csan_scope_leave(c,prev_loop_scope,s->loc);

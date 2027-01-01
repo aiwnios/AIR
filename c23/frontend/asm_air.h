@@ -1,6 +1,7 @@
 #ifndef AIR_C23_ASM_AIR_H
 #define AIR_C23_ASM_AIR_H
 #include "fe.h"
+#include "air/ir.h"
 /* The typed CIR provides values/addresses. This is native x86-64 lowering:
  * no AST, LLVM representation, third-party frontend or host C codegen. */
 enum { AIR_ASM_MAX_OPS=30 };
@@ -42,6 +43,10 @@ void fe_asm_write_native_text(FILE *out,const char *text);
 AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,
   const AirCAsmOperand *ops,unsigned nops,const Strs *clobbers,const Strs *labels,unsigned site_id,const char *active_section,
   bool fixed_address,bool spelling_only);
+/* Publish only complete, byte-verified physical integer-only contracts.
+ * The raw descriptor already carries authored memory/flags metadata and
+ * encoded bytes. Failure leaves it untouched for the opaque path. */
+bool fe_asm_publish_contract(const AirCAsmPlan *,const AirCAsmOperand *,const Strs *,AirRawAsm *);
 void fe_asm_measure_at(const AirCAsmPlan *,size_t function_offset,
   const unsigned char **bytes,unsigned *length);
 #endif

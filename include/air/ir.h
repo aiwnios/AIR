@@ -499,6 +499,11 @@ typedef struct {
   uint16_t gpr_pinned;
   uint16_t fpr_pinned;
 } AirRawAsm;
+/* Contract 0 remains opaque and 1 remains an ordinary checked effect
+ * contract. A GPR-only positive proof is a distinct contract, never a
+ * formerly unused byte in the public descriptor. */
+enum { AIR_ASM_CONTRACT_OPAQUE = 0, AIR_ASM_CONTRACT_CHECKED = 1,
+       AIR_ASM_CONTRACT_GPR_ONLY = 2 };
 enum { AIR_ASM_MEMORY_READ = 1, AIR_ASM_MEMORY_WRITE = 2 };
 #define AIR_ASM_MEMORY_MASK (AIR_ASM_MEMORY_READ | AIR_ASM_MEMORY_WRITE)
 
@@ -506,6 +511,11 @@ enum { AIR_ASM_MEMORY_READ = 1, AIR_ASM_MEMORY_WRITE = 2 };
  * documented legacy treatment (opaque, no declared contract). */
 static inline void air_raw_asm_init(AirRawAsm *a) {
   if (a) *a = (AirRawAsm){0};
+}
+
+static inline int air_raw_asm_gpr_only(const AirRawAsm *a) {
+  return a->contract == AIR_ASM_CONTRACT_GPR_ONLY && !a->x64_fragment &&
+         !a->fpr_clobbers && !a->fpr_pinned;
 }
 
 static inline int air_x64_elf_label(const AirRawAsm *a) {

@@ -11,6 +11,7 @@
 #pragma once
 
 #include "block_flow.h"
+#include "air_aa.h"
 #include "block_loop_info.h"
 #include "canonicalize.h"
 #include "coproc.h"
@@ -1003,6 +1004,10 @@ static inline int air_ssa_build_borrowed(const AirFunction *f,
   }
   for (unsigned j = 0; j < f->ncalls; j++) {
     ssa->calls[j].desc = f->calls[j];
+    /* Use the same effect authority as block AA. Legacy producer bits are
+     * accepted by the queries, as are explicit per-call effect records. */
+    ssa->calls[j].desc.mem_read_only = air_aa_call_is_readonly(f, j);
+    ssa->calls[j].desc.frame_read_only = air_aa_call_is_frame_readonly(f, j);
     ssa->calls[j].vargc_ssa = f->calls[j].has_vargc_val ? (f->calls[j].vargc_val + 1u) : 0;
   }
   for (unsigned j = 0; j < f->ncall_args; j++) {

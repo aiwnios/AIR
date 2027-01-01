@@ -3,6 +3,7 @@
 #include "../../tools/assemblair/ias.h"
 #include "../../tools/assemblair/x64_encode.h"
 #include "../../tools/assemblair/assemblair_ir.h"
+#include "../../tools/assemblair/contract.h"
 #include <ctype.h>
 #include <elf.h>
 #include <errno.h>
@@ -41,10 +42,9 @@ static int register_id(const char *s) {
   for(int r=0;r<16;r++) for(int j=0;j<4;j++) if(!strcmp(names[r][j],s))return r;
   return -1;
 }
-/* Non-GPR clobber names. A C23 raw asm publishes no AirRawAsm contract, so
-   AIR already treats every XMM register as destroyed and the x87 stack is
-   outside its register model; refusing these names only rejects valid GCC
-   source. They are therefore accepted and carry no GPR pin. */
+/* Non-GPR clobber names remain on the opaque path. The current checked
+   integer-only contract deliberately declines them rather than guessing
+   their vector, mask, x87, or status state. */
 static bool asm_non_gpr_clobber(const char *s) {
   const char *p;
   if (!strncmp(s,"xmm",3)||!strncmp(s,"ymm",3)||!strncmp(s,"zmm",3)) p=s+3;
@@ -1409,4 +1409,63 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
     }
   }
   return plan;
+}
+
+/* The operand binding is the native allocator's declaration of physical
+ * values; it alone cannot establish the effects of hidden instructions.
+ * Reuse the canonical Assemblair checker on the entire measured fragment,
+ * including generated operand setup/restoration text. A rejected fragment
+ * is still legal legacy GNU asm; never upgrade it from a partial proof. */
+bool fe_asm_publish_contract(const AirCAsmPlan *p,const AirCAsmOperand *ops,
+                             const Strs *clobbers,AirRawAsm *raw){
+  if(!p||!raw||!clobbers||p->nops>AIR_ASM_MAX_OPS||(p->nops&&!ops)||
+     p->length>512||!p->text||strlen(p->text)>4096||
+     p->has_side_section||p->has_symbol_directive||p->measurement||
+     p->successor_pin>=0||p->code_alignment>1||raw->contract||raw->x64_fragment||
+     p->bytes!=raw->bytes||p->length!=raw->len) return false;
+  AssemblairContract c={.flags_writes=ASSEMBLAIR_STATUS_FLAGS,.flow=ASSEMBLAIR_FLOW_NEXT};
+  if(raw->memory&AIR_ASM_MEMORY_READ)c.memory|=ASSEMBLAIR_MEMORY_READ;
+  if(raw->memory&AIR_ASM_MEMORY_WRITE)c.memory|=ASSEMBLAIR_MEMORY_WRITE;
+  for(size_t j=0;j<clobbers->len;j++){
+    const char *name=clobbers->data[j];
+    if(!strcmp(name,"memory")||!strcmp(name,"cc")||!strcmp(name,"flags"))continue;
+    int r=register_id(name);
+    /* Mask/x87/SIMD/status/red-zone clobbers do not qualify for the
+       positive GPR-only proof, even if the spelling does not use them. */
+    if(r<0||r==4||r==5)return false;
+    c.gpr_clobbers|=(uint16_t)(1u<<r);
+  }
+  for(unsigned j=0;j<p->nops;j++){
+    const AirCAsmBinding *b=&p->operands[j];
+    const AirCAsmOperand *o=ops+j;
+    if(b->loc==ASM_IMMEDIATE)continue;
+    if(b->loc!=ASM_REGISTER&&b->loc!=ASM_ADDRESS&&b->loc!=ASM_MEMORY)return false;
+    if(b->pin<0||b->pin>=16||b->pin==4||b->pin==5||
+       !(p->pin_mask&(1u<<b->pin))||o->stack_pointer)return false;
+    if(b->loc==ASM_REGISTER&&(o->bits!=32&&o->bits!=64))return false;
+    uint16_t bit=(uint16_t)(1u<<b->pin);
+    if(b->load_input)c.gpr_inputs|=bit;
+    if(b->read_output)c.gpr_outputs|=bit;
+    /* Empty GNU compiler guards preserve the actual incoming value in a
+       read/write pin. Keep both PIN_SET and PIN_GET and the raw node: no
+       source identity propagation or compiler barrier is removed. */
+    if(!p->length&&b->loc==ASM_REGISTER&&b->load_input&&b->read_output&&
+       o->constraint&&o->constraint[0]=='+') c.gpr_passthrough|=bit;
+  }
+  AssemblairContractSummary summary;
+  if(assemblair_check_encoded_contract(ASSEMBLAIR_ATT,p->text,p->bytes,p->length,&c,&summary,NULL)
+       !=ASSEMBLAIR_CONTRACT_OK||!summary.gpr_only)return false;
+  /* Explicit declarations remain conservative even when the actual bytes
+     use less. All bindings stay pinned exactly as in the original path.
+     The positive GPR-only proof also licenses skipping the native emitter's
+     AVX-to-legacy-SSE transition at this raw block, so upper YMM/ZMM values
+     can stay live in the unaffected vector registers. */
+  raw->gpr_inputs=c.gpr_inputs;
+  raw->gpr_outputs=c.gpr_outputs;
+  raw->gpr_clobbers=c.gpr_clobbers;
+  raw->gpr_pinned=(uint16_t)p->pin_mask;
+  raw->flags_read=summary.flags_read_before_write;
+  raw->flags_written|=summary.flags_written;
+  raw->contract=AIR_ASM_CONTRACT_GPR_ONLY;
+  return true;
 }

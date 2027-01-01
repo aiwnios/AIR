@@ -687,6 +687,13 @@ static CV cexpr(CL *c,const Expr *e) {
       return catomic_update(c,e->a->type,calc,rhs,p,b,k,post,l);
       a = cfield_read(c,e->a,p);
       b = cbinary_values(c,k,t,rhs,a,b,t,l);
+      if(e==c->guarded_nuw_step&&c->block){
+        CirBlock *bb=&c->f->blocks[c->block-1];
+        CirInst *i=bb->len?&bb->inst[bb->len-1]:NULL;
+        if(i&&i->id==b&&i->op==CIR_ADD&&i->type.kind==CIR_INT&&
+           i->type.bits==32&&i->type.flags==CIR_UNSIGNED)
+          i->subop=CIR_ADD_GUARDED_U32_NUW;
+      }
       b = cwrite(c,e->a,p,b);
       return post ? a : b;
     }

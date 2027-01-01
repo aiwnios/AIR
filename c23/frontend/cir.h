@@ -127,6 +127,10 @@ typedef struct {
  * reusing already-evaluated operands. */
 enum { CIR_SELECT_BRANCHLESS = 0, CIR_SELECT_COSTED = 1 };
 
+/* Native source-only fact on the exact CIR_ADD of a guarded u32 unit step.
+ * Not a serialized CIR flag; AIR receives its existing typed NUW flag. */
+enum { CIR_ADD_GUARDED_U32_NUW = 1 };
+
 /* Keep CirInst within one 64-byte cacheline (align 8, no long double padding):
    CIR_FCONST stores raw IEEE/10B x87 bits in imm/hi, and op-specific payloads
    share the trailing 16-byte union. */

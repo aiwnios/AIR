@@ -454,8 +454,31 @@ static void test_initial_range_links(void) {
   air_ssa_free(&s);
 }
 
+static void test_call_effect_handoff(void) {
+  AirValue v[]={{.op=AIR_IMM,.type=AIR_U64,.imm=0x1000},
+                {.op=AIR_CALL,.type=AIR_U64,.a=0,.aux=0}};
+  AirBlock b[]={{.start=0,.end=2,.exit=AIR_RET,.result=1}};
+  for(unsigned ro=0;ro<2;ro++){
+    AirCall call={0};
+    AirCallEffect effect={.flags=ro ? AIR_CALL_EFF_READONLY : AIR_CALL_EFF_NO_FRAME_WRITE};
+    AirFunction f={AIR_LITERAL(v,b),.calls=&call,.ncalls=1,.callcap=1,
+      .call_effects=&effect,.ncall_effects=1};
+    AirSsa s;
+    assert(air_valid(&f) && air_ssa_build(&f,&s) && air_ssa_verify(&s));
+    assert(s.calls[0].desc.mem_read_only==ro && s.calls[0].desc.frame_read_only);
+    /* Both the descriptor and argument-effect record survive coalescing. */
+    AirFunction out;
+    assert(air_ssa_destroy(&s,&out) && out.ncalls==1);
+    assert(out.ncall_effects==1 && out.call_effects[0].flags==effect.flags);
+    assert(out.calls[0].mem_read_only==ro && out.calls[0].frame_read_only);
+    air_ssa_destroy_free(&out);
+    air_ssa_free(&s);
+  }
+}
+
 int main(void) {
   test_initial_range_links();
+  test_call_effect_handoff();
   test_diamond();
   test_nested_loops();
   test_swap_phis();

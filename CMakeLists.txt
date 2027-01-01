@@ -264,6 +264,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_pass_state_provenance COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/pass_state_provenance.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_pass_state_provenance PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_callee_effects_runtime COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/callee_effects.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_callee_effects_runtime PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_cross_simd COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/cross_simd.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_cross_sums COMMAND "${Python3_EXECUTABLE}" -B
@@ -1184,6 +1187,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_gnu_asm_liveness COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-asm-live/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_asm_checked_contract COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/asm-checked-contract/check.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_native_gnu_asm_cross_edge COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-asm-cross-edge/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
@@ -1636,6 +1642,9 @@ if(AIR_BUILD_TESTS)
     target_compile_definitions(test_air_guarded_unroll PRIVATE AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST=1)
     add_test(NAME air_guarded_unroll COMMAND test_air_guarded_unroll)
   endif()
+  add_executable(test_c23_callee_effects tests/c23/test_callee_effects.c)
+  target_include_directories(test_c23_callee_effects PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  add_test(NAME air_c23_callee_effects COMMAND test_c23_callee_effects)
   add_executable(test_air_aa tests/test_air_aa.c)
   target_link_libraries(test_air_aa PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_aa COMMAND test_air_aa)

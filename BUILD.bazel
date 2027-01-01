@@ -1031,6 +1031,9 @@ AIRCC_HOST_ALLOCATOR = select({
     "//conditions:default": ["//vendor/mimalloc:host_override"],
 })
 AIRCC_ASM = [
+    "tools/assemblair/assemblair.c",
+    "tools/assemblair/contract.c",
+    "tools/assemblair/effects.c",
     "tools/assemblair/ias.c",
     "tools/assemblair/ias_cfi.c",
     "tools/assemblair/ias_dwarf.c",

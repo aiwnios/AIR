@@ -60,14 +60,17 @@ bool assemblair_effects(const AssemblairInsn *i,AssemblairEffects *out){
     const AssemblairOperand *d=i->arg,*s=d+1;
     switch(i->opcode){
     case ASSEMBLAIR_MOV:case ASSEMBLAIR_MOVABS:
+        e.gpr_only=true;
         read_value(&e,s);
         write_value(&e,d);
         break;
     case ASSEMBLAIR_LEA:
+        e.gpr_only=true;
         read_address(&e,&s->memory);
         write_value(&e,d);
         break;
     case ASSEMBLAIR_CMP:case ASSEMBLAIR_TEST:
+        e.gpr_only=true;
         read_value(&e,d);
         read_value(&e,s);
         e.flags_write=e.flags_defined=ASSEMBLAIR_STATUS_FLAGS;
@@ -75,6 +78,7 @@ bool assemblair_effects(const AssemblairInsn *i,AssemblairEffects *out){
         break;
     case ASSEMBLAIR_ADD:case ASSEMBLAIR_OR:case ASSEMBLAIR_ADC:
     case ASSEMBLAIR_SBB:case ASSEMBLAIR_AND:case ASSEMBLAIR_SUB:case ASSEMBLAIR_XOR:
+        e.gpr_only=true;
         read_value(&e,d);
         read_value(&e,s);
         write_value(&e,d);
@@ -98,6 +102,7 @@ bool assemblair_effects(const AssemblairInsn *i,AssemblairEffects *out){
         e.address_gpr_read=gpr_bit(4); /* RSP */
         break;
     case ASSEMBLAIR_NOP:
+        e.gpr_only=true;
         break;
     default:
         return false;
@@ -123,6 +128,7 @@ void assemblair_effects_merge(AssemblairEffects *dst, const AssemblairEffects *s
     dst->opaque=dst->opaque||src->opaque;
     dst->asm_volatile=dst->asm_volatile||src->asm_volatile;
     dst->has_memory_barrier=dst->has_memory_barrier||src->has_memory_barrier;
+    dst->gpr_only=dst->gpr_only&&src->gpr_only;
     if(src->flow!=ASSEMBLAIR_FLOW_NEXT){
         dst->flow=dst->flow==ASSEMBLAIR_FLOW_NEXT?src->flow:ASSEMBLAIR_FLOW_UNKNOWN;
     }

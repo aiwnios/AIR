@@ -398,6 +398,35 @@ static void test_shared_lowering(void) {
   assert(log.v[0].op == AIR_ADD && log.v[0].type == AIR_I64);
   assert(res == 0);
 
+  /* A source-local guarded step is a typed fact, not an unsigned wrap mode.
+   * The shared lowerer forwards it only on a native unsigned 32-bit ADD. */
+  AirCirType u32 = air_cir_type_int(32, true);
+  AirCirNode step = {.op=AIR_CIR_OP_ADD,.value_type=u32,.storage_type=u32,
+                     .node_flags=AIR_CIR_ARITH_NUW};
+  AirCirLowerPolicy native32 = c23;
+  native32.native_i32 = 1;
+  memset(&log, 0, sizeof(log));
+  assert(air_cir_lower_node(&log,test_emit,&native32,&step,u32,10,11,0,&res));
+  assert(log.n == 1 && log.v[0].op == AIR_ADD && log.v[0].type == AIR_U32);
+  assert(log.v[0].flags == AIR_FLAG_NUW);
+  step.node_flags = 0;
+  memset(&log, 0, sizeof(log));
+  assert(air_cir_lower_node(&log,test_emit,&native32,&step,u32,10,11,0,&res));
+  assert(log.n == 1 && log.v[0].flags == 0);
+  step.node_flags = AIR_CIR_ARITH_NUW;
+  memset(&log, 0, sizeof(log));
+  assert(air_cir_lower_node(&log,test_emit,&c23,&step,u32,10,11,0,&res));
+  assert(log.n == 2 && !(log.v[0].flags & AIR_FLAG_NUW));
+  step.op = AIR_CIR_OP_SUB;
+  memset(&log, 0, sizeof(log));
+  assert(air_cir_lower_node(&log,test_emit,&native32,&step,u32,10,11,0,&res));
+  assert(log.n == 1 && !(log.v[0].flags & AIR_FLAG_NUW));
+  step.op = AIR_CIR_OP_ADD;
+  step.value_type = step.storage_type = air_cir_type_int(32, false);
+  memset(&log, 0, sizeof(log));
+  assert(air_cir_lower_node(&log,test_emit,&native32,&step,step.value_type,10,11,0,&res));
+  assert(log.n == 1 && !(log.v[0].flags & AIR_FLAG_NUW));
+
   /* 2. Volatile unsigned 16-bit load: sets AIR_MEM_VOLATILE, width=2, no sext. */
   AirCirType vu16 = air_cir_type_int(16, true);
   vu16.flags |= AIR_CIR_TF_VOLATILE;

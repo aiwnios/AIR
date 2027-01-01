@@ -2005,6 +2005,10 @@ bool air_cir_lower_node(void *ctx, AirScalarEmit emit,
       if (vt.bits == 32u) vflags = (uint8_t)(AIR_FLAG_NSW | AIR_FLAG_NSW32);
       else if (vt.bits == 64u) vflags = AIR_FLAG_NSW;
     }
+    if (n->op == AIR_CIR_OP_ADD && n->node_flags == AIR_CIR_ARITH_NUW &&
+        vt.kind == AIR_CIR_TY_INT && vt.bits == 32u &&
+        vt.flags == AIR_CIR_TF_UNSIGNED && at == AIR_U32)
+      vflags |= AIR_FLAG_NUW;
     unsigned raw = emit(ctx, (AirValue){
         .op = aop, .type = at, .a = a, .b = unary ? 0u : b, .flags = vflags});
     *result_out = cir_normalize_value(ctx, emit, policy, raw, vt);

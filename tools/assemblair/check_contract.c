@@ -49,7 +49,7 @@ static int straight_line(void){
         CHECK(s.address_read_before_full_write==(G(7)|G(1)|G(2)));
         CHECK(s.gpr_written==(G(0)|G(10)|G(11))&&s.gpr_full_written==s.gpr_written);
         CHECK(!s.flags_read_before_write&&s.flags_written==ALL&&s.flags_defined_at_exit==ALL);
-        CHECK(s.memory==(R|W));
+        CHECK(s.memory==(R|W)&&s.gpr_only);
     }
     AssemblairContract bad=c;
     bad.gpr_inputs&=~G(1);
@@ -184,12 +184,53 @@ static int rejects_and_legacy(void){
     return 0;
 }
 
+static int encoded_contract(void){
+    static const char *text="movq %rdi,%rax;\n addq %rsi,%rax";
+    /* mov %rdi,%rax; add %rsi,%rax, in the canonical typed encoding. */
+    unsigned char bytes[32];
+    size_t n=0;
+    AssemblairInsn insn;
+    AssemblairCode code;
+    const char *lines[]={"movq %rdi,%rax","addq %rsi,%rax"};
+    for(unsigned j=0;j<2;j++){
+        CHECK(assemblair_parse(ASSEMBLAIR_ATT,lines[j],&insn)==ASSEMBLAIR_OK);
+        CHECK(assemblair_encode(&insn,&code)==ASSEMBLAIR_OK);
+        memcpy(bytes+n,code.bytes,code.size);n+=code.size;
+    }
+    AssemblairContract c={.gpr_inputs=G(7)|G(6),.gpr_outputs=G(0),.flags_writes=ALL};
+    AssemblairContractSummary sum;
+    CHECK(assemblair_check_encoded_contract(ASSEMBLAIR_ATT,text,bytes,n,&c,&sum,NULL)==ASSEMBLAIR_CONTRACT_OK);
+    CHECK(sum.gpr_only&&sum.gpr_written==G(0)&&sum.flags_written==ALL&&!sum.memory);
+    CHECK(assemblair_check_encoded_contract(ASSEMBLAIR_ATT,text,bytes,n-1,&c,NULL,NULL)==ASSEMBLAIR_CONTRACT_ENCODING_MISMATCH);
+    bytes[n]=0x90;
+    CHECK(assemblair_check_encoded_contract(ASSEMBLAIR_ATT,text,bytes,n+1,&c,NULL,NULL)==ASSEMBLAIR_CONTRACT_ENCODING_MISMATCH);
+    CHECK(assemblair_check_encoded_contract(ASSEMBLAIR_ATT,".byte 0x90;movq %rdi,%rax",bytes,n,&c,NULL,NULL)!=ASSEMBLAIR_CONTRACT_OK);
+    CHECK(assemblair_check_encoded_contract(ASSEMBLAIR_ATT,"local:movq %rdi,%rax",bytes,n,&c,NULL,NULL)!=ASSEMBLAIR_CONTRACT_OK);
+    c.gpr_inputs=G(7);
+    CHECK(assemblair_check_encoded_contract(ASSEMBLAIR_ATT,text,bytes,n,&c,NULL,NULL)==ASSEMBLAIR_CONTRACT_GPR_READ);
+    CHECK(assemblair_parse(ASSEMBLAIR_ATT,"movq (%rdi),%rax",&insn)==ASSEMBLAIR_OK);
+    CHECK(assemblair_encode(&insn,&code)==ASSEMBLAIR_OK);
+    CHECK(assemblair_check_encoded_contract(ASSEMBLAIR_ATT,"movq (%rdi),%rax",code.bytes,code.size,&c,NULL,NULL)==ASSEMBLAIR_CONTRACT_MEMORY);
+    c.memory=R;
+    CHECK(assemblair_check_encoded_contract(ASSEMBLAIR_ATT,"movq (%rdi),%rax",code.bytes,code.size,&c,&sum,NULL)==ASSEMBLAIR_CONTRACT_OK);
+    CHECK(sum.gpr_only&&sum.memory==R);
+    c=(AssemblairContract){.gpr_inputs=G(7),.gpr_outputs=G(7)};
+    CHECK(assemblair_check_encoded_contract(ASSEMBLAIR_ATT,"",NULL,0,&c,NULL,NULL)==ASSEMBLAIR_CONTRACT_OUTPUT_NOT_WRITTEN);
+    c.gpr_passthrough=G(7);
+    CHECK(assemblair_check_encoded_contract(ASSEMBLAIR_ATT,"",NULL,0,&c,&sum,NULL)==ASSEMBLAIR_CONTRACT_OK);
+    CHECK(sum.gpr_only&&!sum.gpr_written&&!sum.memory);
+    c.gpr_inputs=0;
+    CHECK(assemblair_check_encoded_contract(ASSEMBLAIR_ATT,"",NULL,0,&c,NULL,NULL)==ASSEMBLAIR_CONTRACT_INVALID);
+    return 0;
+}
+
 int main(void){
     CHECK(straight_line()==0);
     CHECK(fixed_aliases()==0);
     CHECK(flags()==0);
     CHECK(vector_contract()==0);
     CHECK(rejects_and_legacy()==0);
+    CHECK(encoded_contract()==0);
     puts("Assemblair typed contract: fixed GPR/FPR/flags/memory, ordered definitions, and opaque/control rejects passed");
     return 0;
 }

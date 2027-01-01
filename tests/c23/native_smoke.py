@@ -2395,6 +2395,22 @@ int main(void) { return legacy() != 7; }
         for driver in (cc, "gcc"):
             run(driver, "-std=c23", "-O2", "noipa-query.c", "-o", "noipa-query")
             run(str(root / "noipa-query"))
+        # Exact guarded u32 unit step carries its typed NUW witness through
+        # shared Apter lowering into the existing IV-SR consumer. The wrapping
+        # and mutation controls, including NULL on zero-trip paths, are legal.
+        nuw_fixture = str(Path(__file__).with_name("frontend") / "guarded_u32_nuw.c")
+        for nuw_mode in ("0", "1"):
+            nuw_env = dict(env, AIR_CIR_GUARDED_NUW_TRIAL=nuw_mode)
+            for opt in ("-O2", "-O3"):
+                obj = f"guarded-u32-{nuw_mode}.o"
+                sp.run([cc, "-std=c23", opt, "-fwrapv", "-c", nuw_fixture,
+                        "-o", obj], cwd=root, env=nuw_env, check=True)
+                if nuw_mode == "1":
+                    body = run("objdump", "-d", "--disassemble=guarded_stride",
+                               obj, stdout=sp.PIPE).stdout
+                    assert "imul" not in body, body
+                run(cc, obj, "-o", "guarded-u32")
+                run(str(root / "guarded-u32"))
         fixture = str(Path(__file__).with_name("frontend") / "post_cir_inline_live.c")
         for opt in ("-O0", "-O2"):
             run(cc, "-std=gnu23", opt, "-c", fixture, "-o", "post-cir-live.o")

@@ -480,7 +480,8 @@ static int air_raw_asm_descriptor_valid(const AirRawAsm *a, unsigned index) {
   (void)index;
   if (!a) return 0;
   if (a->x64_fragment > AIR_X64_FRAGMENT_ELF_LABEL) return 0;
-  if (a->contract > 1) return 0;
+  if (a->contract > AIR_ASM_CONTRACT_GPR_ONLY ||
+      (a->contract == AIR_ASM_CONTRACT_GPR_ONLY && !air_raw_asm_gpr_only(a))) return 0;
   if (a->memory & ~AIR_ASM_MEMORY_MASK) return 0;
   return 1;
 }

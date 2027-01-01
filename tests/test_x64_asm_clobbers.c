@@ -17,6 +17,9 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(__x86_64__) && !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 #if defined(__x86_64__)
 
@@ -117,6 +120,54 @@ static void mixed_priorities(void) {
   free(a.last); free(a.reg); free(a.spill); free(a.var_reg); free(a.var_slot);
 }
 
+#if !defined(_WIN32)
+/* Force a real wide SSA value across the raw bytes, independently of C23's
+ * vector-home lowering. A checked integer-only fragment must not destroy
+ * upper lanes; the opaque twin must still spill and clear at the boundary. */
+static void wide_raw_asm(int checked) {
+  enum { N = 32 };
+  AirValue v[N] = {0};
+  uint8_t nop=0x90, abi[]={0,0};
+  v[0]=(AirValue){.op=AIR_ARG,.type=AIR_U64};
+  v[1]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=1};
+  v[2]=(AirValue){.op=AIR_V128_LOAD,.type=AIR_SVEC,.vec_bytes=32,.a=0};
+  v[3]=(AirValue){.op=AIR_RAW_ASM,.type=AIR_U64,.aux=0};
+  v[4]=(AirValue){.op=AIR_V128_STORE,.type=AIR_U64,.a=1,.b=2};
+  for(unsigned j=5;j+1<N;j++)v[j]=(AirValue){.op=AIR_NOP,.type=AIR_U64};
+  v[N-1]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=0};
+  AirBlock b={.end=N,.exit=AIR_RET,.result=N-1};
+  AirRawAsm ra={.bytes=&nop,.len=1,.contract=checked?AIR_ASM_CONTRACT_GPR_ONLY:AIR_ASM_CONTRACT_OPAQUE};
+  AirFunction f={.v=v,.nv=N,.block=&b,.nb=1,.argc=2,.param_f64=abi,.asms=&ra,.nasms=1,
+      .use_avx=1,.target_features=AIR_FEATURE_AVX2};
+  AirAllocation a={0};X64Layout l={0};
+  assert(air_valid(&f)&&air_optimize(&f,&a)&&x64_allocate(&f,&a,&l));
+  assert(a.last[2]>3);
+  assert(checked ? a.reg[2]>=0 && a.spill[2]<0 : a.spill[2]>=0);
+  assert(x64_verify_allocation(&f,&a,&l));
+  x64_layout_free_plans(&l);
+  free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
+  free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);
+  AirMachineCode mc={0};AirRelocs rel={0};AirCompileError err={0};
+  if(!air_compile_detailed(AIR_TARGET_X64_SYSV,&f,&mc,&rel,&err)){
+    fprintf(stderr,"wide raw compile: %s\n",err.message?err.message:"unknown");assert(0);
+  }
+  assert(!rel.count);air_relocs_dispose(&rel);
+  unsigned nzero=0;
+  for(size_t j=0;j+2<mc.size;j++)nzero+=mc.bytes[j]==0xc5&&mc.bytes[j+1]==0xf8&&mc.bytes[j+2]==0x77;
+  assert(nzero==(checked?1u:2u));
+  void *page=mmap(NULL,mc.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page!=MAP_FAILED);memcpy(page,mc.bytes,mc.size);assert(!mprotect(page,mc.size,PROT_READ|PROT_EXEC));
+  uint64_t (*fn)(void*,void*)=page;
+  for(unsigned seed=0;seed<256;seed++){
+    unsigned char src[33],dst[33];
+    for(unsigned j=0;j<sizeof src;j++)src[j]=(unsigned char)(j*131u+seed*3u);
+    memset(dst,0,sizeof dst);
+    assert(fn(src+1,dst+1)==0 && !memcmp(src+1,dst+1,32) && dst[0]==0);
+  }
+  assert(!munmap(page,mc.size));air_machine_code_dispose(&mc);
+}
+#endif
+
 int main(void) {
   /* 1. Clobber precision: all destroyed -> spill, none -> keep. */
   Alloc all = allocate_asm(0, 0xffff, 0, 0, 0, 1);
@@ -172,6 +223,9 @@ int main(void) {
   dispose(&xfull);
 
   mixed_priorities();
+#if !defined(_WIN32)
+  if(__builtin_cpu_supports("avx2")){wide_raw_asm(1);wide_raw_asm(0);}
+#endif
   puts("X64_ASM_CLOBBERS_PASS");
   return 0;
 }

@@ -194,6 +194,8 @@ static void shared_node_fill(Fn *s, AirCirNode *n, const CirInst *i, uint32_t bi
     n->imm_hi = i->hi;
     if (i->id)
       s->values[i->id].shared_home = hid;
+  } else if (i->op == CIR_ADD && i->subop == CIR_ADD_GUARDED_U32_NUW) {
+    n->node_flags = AIR_CIR_ARITH_NUW;
   } else if (i->op == CIR_LOAD || i->op == CIR_STORE) {
     if (i->type.flags & CIR_ATOMIC)
       n->mem_order = AIR_CIR_ORD_SEQ_CST;

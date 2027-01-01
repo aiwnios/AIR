@@ -18,17 +18,16 @@ static void sink_ptr(int *p) {
     escaped_val += *p;
 }
 
-/* Static read-only + nocapture helper: writes zero observable memory and
- * returns an int (never captures its pointer parameter). */
+/* Static read-only helper: writes zero observable memory. A scalar
+ * return alone no longer proves blanket noncapture. */
 __attribute__((noinline))
 static int pure_bias(const int *p, int k) {
     return (p[0] ^ k) + (p[1] & 7);
 }
 
-/* Restrict pointers passed into a pure/readonly/nocapture helper inside a loop
- * writing to dst[i] while reading loop-invariant *src:
- * CIR populates AirObjFact (NOALIAS) + AirCallEffect (PURE|READONLY|NOCAPTURE)
- * so AIR AA/LICM preserves restrict cleanliness across the call. */
+/* Restrict pointers passed into a readonly helper inside a loop:
+ * the shared effect query preserves read availability across the call,
+ * independently of the restrict-root escape analysis. */
 __attribute__((noinline))
 int restrict_pure_loop(int *restrict dst, const int *restrict src, int n) {
     int sum = 0;

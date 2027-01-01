@@ -29,6 +29,10 @@ typedef struct {
     bool opaque;       /* dependency masks cannot describe all behavior */
     bool asm_volatile; /* compiler retention marker; not a CPU memory fence */
     bool has_memory_barrier;
+    /* Positive proof: ordinary integer GPR/address/memory operation only.
+     * No vector state, call/control, or non-memory trap effects. Unknown
+     * future typed operations must leave this false unless proven. */
+    bool gpr_only;
     AssemblairFlow flow;
 } AssemblairEffects;
 

@@ -121,6 +121,8 @@ typedef struct {
   unsigned unroll_budget, unroll_max_trip, peel_budget, trace_budget;
   CV frame, parent_frame;
   const Expr *allowed_setjmp;
+  const Expr *guarded_nuw_step;
+  bool guarded_nuw;
   const Var *unroll_index;
   int64_t unroll_value;
   unsigned *asmserial;
@@ -787,6 +789,9 @@ typedef struct {
 
 #include "emit_cir_source_facts.inc"
 void fe_lower_cir(CirModule *m,Var *globals,FeVisibility default_visibility) {
+  const char *nuw_trial = getenv("AIR_CIR_GUARDED_NUW_TRIAL");
+  bool guarded_nuw = nuw_trial && !strcmp(nuw_trial,"1") &&
+      !m->lto && !m->llvm_source_name && !m->kernel_image && !m->sanitizer;
   const char *zero_mask = getenv("AIR_C23_EXPERIMENT_BITFIELD_ZERO_MASK");
   bool omit_zero_bitfield_bytes = zero_mask && !strcmp(zero_mask,"1") &&
   !m->kernel_image && !m->llvm_source_name;
@@ -940,6 +945,8 @@ void fe_lower_cir(CirModule *m,Var *globals,FeVisibility default_visibility) {
         && !v->has_nested && !cstmt_has_label(v->body);
     c.fn_escape_barrier = cclassify_direct_scalars(m,v,ft,direct_scalar_opt!=0,census_ptr);
     c.f->has_escape_facts = !c.fn_escape_barrier;
+    c.guarded_nuw = guarded_nuw && !c.fn_escape_barrier &&
+        !ft->ms_abi && !cstmt_has_label(v->body);
     j = 0;
     if (vowner) {
       c.parent_frame = ci(&c,(CirInst){.op=CIR_PARAM,.type=params[j],.imm=j,.loc=v->loc});

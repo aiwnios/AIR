@@ -219,7 +219,23 @@ static void test_raw_asm_domains(void) {
     with_asm(&x, &a); \
     check(&x, 0, what); \
   } while (0)
-  ASM_CASE("contract=2", a.contract = 2);
+  ASM_CASE("unknown contract", a.contract = AIR_ASM_CONTRACT_GPR_ONLY+1);
+  ASM_CASE("GPR-only with FPR clobber", a.contract = AIR_ASM_CONTRACT_GPR_ONLY; a.fpr_clobbers = 1);
+  ASM_CASE("GPR-only with FPR pin", a.contract = AIR_ASM_CONTRACT_GPR_ONLY; a.fpr_pinned = 1);
+  ASM_CASE("GPR-only fragment", a.contract = AIR_ASM_CONTRACT_GPR_ONLY; a.x64_fragment = AIR_X64_FRAGMENT_ELF_LABEL);
+  { AirRawAsm a = {.bytes = &nop, .len = 1, .contract = AIR_ASM_CONTRACT_GPR_ONLY};
+    Fx x; with_asm(&x, &a); check(&x, 1, "verified GPR-only raw asm"); }
+  /* An old binary may leave any value in the historic padding. Neither
+   * legacy contract may reject or acquire the new positive proof. */
+  for (unsigned contract = 0; contract <= AIR_ASM_CONTRACT_CHECKED; contract++) {
+    AirRawAsm a = {.bytes = &nop, .len = 1, .contract = contract};
+    size_t start = offsetof(AirRawAsm, flags_written) + sizeof a.flags_written;
+    size_t end = offsetof(AirRawAsm, gpr_inputs);
+    assert(start <= end);
+    memset((unsigned char *)&a + start, 0xa5, end - start);
+    assert(!air_raw_asm_gpr_only(&a));
+    Fx x; with_asm(&x, &a); check(&x, 1, "legacy raw asm padding is ignored");
+  }
   ASM_CASE("memory=4", a.memory = 4);
   ASM_CASE("x64_fragment=99", a.x64_fragment = 99);
 #undef ASM_CASE

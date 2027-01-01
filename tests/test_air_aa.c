@@ -816,6 +816,44 @@ static void test_readonly_callee_rle(void) {
   }
 }
 
+/* A frame-only effect is distinct from readonly. A call may mutate
+ * ordinary memory, but it does not kill a nonescaping private-frame load. */
+static void test_frame_readonly_callee_rle(void) {
+  for (int mode = 0; mode < 4; mode++) {
+    unsigned ro = mode == 1;
+    AirValue v[] = {
+      {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-8},
+      {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+      {.op=AIR_LOAD,.type=AIR_U64,.a=0,.aux=8},
+      {.op=AIR_LOAD,.type=AIR_U64,.a=1,.aux=8},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=0x1000},
+      {.op=AIR_CALL,.type=AIR_U64,.a=4,.aux=0},
+      {.op=AIR_LOAD,.type=AIR_U64,.a=0,.aux=8},
+      {.op=AIR_LOAD,.type=AIR_U64,.a=1,.aux=8},
+      {.op=AIR_ADD,.type=AIR_U64,.a=2,.b=6},
+      {.op=AIR_ADD,.type=AIR_U64,.a=3,.b=7},
+      {.op=AIR_ADD,.type=AIR_U64,.a=8,.b=9},
+    };
+    AirCallArg arg={.val=0};
+    AirCall call={.nargs=mode==2, .sysv_ret_abi=mode==3 ? AIR_ABI_INTEGER : 0,
+                  .sysv_ret_offset=mode==3 ? -8 : 0};
+    AirCallEffect effect={.flags=mode ? AIR_CALL_EFF_NO_FRAME_WRITE : 0};
+    AirBlock bb={.start=0,.end=11,.exit=AIR_RET,.result=10};
+    AirFunction f={.v=v,.nv=11,.vcap=11,.block=&bb,.nb=1,.bcap=1,
+      .calls=&call,.ncalls=1,.callcap=1,.argc=1,.frame_size=16,
+      .call_args=&arg,.ncall_args=mode==2,
+      .call_effects=&effect,.ncall_effects=1};
+    AirAaFacts facts={0};
+    assert(air_aa_facts_build(&f,&facts));
+    assert(facts.frame_no_escape==(mode!=2));
+    unsigned fwd=0;
+    assert(air_aa_eliminate_redundant_loads(&f,&facts,&fwd));
+    assert(fwd==(unsigned)ro && v[6].op==(ro ? AIR_NOP : AIR_LOAD));
+    assert(v[7].op==AIR_LOAD);
+    air_aa_facts_dispose(&facts);
+  }
+}
+
 /* d.txt P1/P2: same-value RSE, backwards local full-overwrite DSE, and sparse
  * cross-block constant private-frame RLE (positive + negative controls). */
 static void test_rse_dse_and_cross_block_const_rle(void) {
@@ -1045,6 +1083,7 @@ int main(void) {
   test_wide_op_aa_and_dse();
   test_memcpy_equation_transport();
   test_readonly_callee_rle();
+  test_frame_readonly_callee_rle();
   test_rse_dse_and_cross_block_const_rle();
   test_overlap();
   test_equal();

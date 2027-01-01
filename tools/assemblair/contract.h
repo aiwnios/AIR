@@ -4,6 +4,7 @@
 #include <stddef.h>
 
 #include "effects.h"
+#include "assemblair.h"
 
 enum { ASSEMBLAIR_CONTRACT_MAX_INSNS=1024 };
 enum {
@@ -18,6 +19,10 @@ enum {
  * results, not promises of a defined source-language output. */
 typedef struct {
     uint16_t gpr_inputs,gpr_outputs,gpr_clobbers;
+    /* Explicitly bound incoming physical values which may remain unchanged
+     * at the exit (e.g. C GNU read/write compiler guards). Subset of both
+     * inputs and outputs, never a claim of an actual instruction write. */
+    uint16_t gpr_passthrough;
     uint16_t fpr_inputs,fpr_outputs,fpr_clobbers;
     uint8_t flags_inputs,flags_writes;
     uint8_t memory; /* permitted whole-memory effects, no alias/bounds proof */
@@ -32,6 +37,7 @@ typedef struct {
     uint16_t fpr_written,fpr_full_written;
     uint8_t flags_read_before_write,flags_written,flags_defined_at_exit;
     uint8_t memory;
+    bool gpr_only; /* every instruction has the positive integer-only proof */
 } AssemblairContractSummary;
 
 typedef enum {
@@ -50,6 +56,7 @@ typedef enum {
     ASSEMBLAIR_CONTRACT_OUTPUT_NOT_WRITTEN,
     ASSEMBLAIR_CONTRACT_FPR_READ,
     ASSEMBLAIR_CONTRACT_FPR_WRITE,
+    ASSEMBLAIR_CONTRACT_ENCODING_MISMATCH,
 } AssemblairContractStatus;
 
 typedef struct {
@@ -67,6 +74,16 @@ AssemblairContractStatus assemblair_check_contract(const AssemblairInsn *insns,s
                                                    const AssemblairContract *contract,
                                                    AssemblairContractSummary *out,
                                                    AssemblairContractIssue *issue);
+
+/* Strict check of a fully substituted statement stream against measured
+ * bytes. Every nonblank newline/semicolon-delimited statement must parse,
+ * encode without a fixup, and match the complete byte span exactly; never
+ * discard labels, directives, long lines, or an unmodeled prefix. No effect
+ * inference from the declaration itself. */
+AssemblairContractStatus assemblair_check_encoded_contract(
+    AssemblairDialect dialect,const char *text,const unsigned char *bytes,size_t size,
+    const AssemblairContract *contract,AssemblairContractSummary *out,
+    AssemblairContractIssue *issue);
 
 struct AssemblairInlineBlock;
 /* Infer a contract from an already parsed inline block's effects and check

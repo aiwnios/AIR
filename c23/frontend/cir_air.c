@@ -1827,7 +1827,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
         out=normalize(s,result,t);
       }
     }else{
-      unsigned x;
+      unsigned x, ncalls_before=s->f.ncalls;
       AirCirLowerPolicy pol=s->target==CIR_TARGET_X86_64
           ?air_cir_policy_c23_x64():air_cir_policy_c23_generic();
       pol.emit_call=cir_emit_shared_call;
@@ -1849,15 +1849,19 @@ static unsigned lower(Fn *s,const CirInst *i) {
                b->inst[b->len-1].a==i->id))x=widen_abi(s,x,t);
         }
       }
-      if(!dest&&s->f.ncalls&&cir_private_direct_call(i)&&i->sym&&s->callee_effects&&
-         cir_callee_is_readonly(s->callee_effects,i->sym)){
-        unsigned ci=s->f.ncalls-1;
-        s->f.calls[ci].mem_read_only=1;
-        s->f.calls[ci].frame_read_only=1;
-        uint32_t eff_flags=AIR_CALL_EFF_PURE|AIR_CALL_EFF_READONLY|AIR_CALL_EFF_NO_FRAME_WRITE;
-        if(cir_callee_is_nocapture(s->callee_effects,i->sym))
-          eff_flags|=AIR_CALL_EFF_NOCAPTURE;
-        cir_air_set_call_effect(&s->f,ci,(AirCallEffect){.flags=eff_flags});
+      if(!dest&&s->f.ncalls==ncalls_before+1&&cir_private_direct_call(i)&&i->sym&&
+         !(bymemory(call_ret)&&!air_x87_result_slots(call_ret.abi))){
+        uint32_t eff_flags=cir_callee_effect_flags(s->callee_effects,i->sym);
+        if(eff_flags){
+          unsigned ci=s->f.ncalls-1;
+          s->f.calls[ci].mem_read_only=(eff_flags&AIR_CALL_EFF_READONLY)!=0;
+          s->f.calls[ci].frame_read_only=(eff_flags&AIR_CALL_EFF_NO_FRAME_WRITE)!=0;
+          /* Memory permissions already reside on the call descriptor.
+           * Allocate the optional argument-effect table only for a
+           * noncapture fact, not a second copy of both memory flags. */
+          if((eff_flags&AIR_CALL_EFF_NOCAPTURE)&&s->f.calls[ci].nargs)
+            cir_air_set_call_effect(&s->f,ci,(AirCallEffect){.flags=AIR_CALL_EFF_NOCAPTURE});
+        }
       }
       if(s->values[i->id].align_call_result){
         unsigned aligned=frame(s,t.size,t.align);
@@ -1888,6 +1892,9 @@ static unsigned lower(Fn *s,const CirInst *i) {
     if(t.bits==32)s->f.v[id].flags|=(uint8_t)(AIR_FLAG_NSW|AIR_FLAG_NSW32);
     else if(t.bits==64)s->f.v[id].flags|=AIR_FLAG_NSW;
   }
+  if(i->op==CIR_ADD&&i->subop==CIR_ADD_GUARDED_U32_NUW&&
+     t.kind==CIR_INT&&t.bits==32&&t.flags==CIR_UNSIGNED&&at==AIR_U32)
+    s->f.v[id].flags|=AIR_FLAG_NUW;
   return normalize(s,id,t);
 }
 /* A value returned through an inlined int helper is often converted
