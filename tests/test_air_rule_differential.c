@@ -1,6 +1,6 @@
 /* Differential safety harness for the generated AIRRules adapters.
  *
- * Expr rules: for every rule in optimizer.airrule, synthesize a bounded random
+ * Expr rules: for each represented expression rule, synthesize a bounded random
  * AIR function containing that rule's matched shape, run the stock e-graph
  * scheduler with the rule enabled (AIR_SCHED_MODE_EGRAPH) and disabled
  * (AIR_SCHED_MODE_FULL), and compare both against the unscheduled AIR
@@ -16,11 +16,6 @@
  * shapes only feed the production scheduler/adapters.
  */
 #undef NDEBUG
-/* The bootstrap variant replays this exact deterministic harness against the
- * checked-in AIRRules snapshot instead of the build-tree generated C. */
-#if defined(AIR_FORCE_BOOTSTRAP_RULES) && AIR_FORCE_BOOTSTRAP_RULES
-#undef AIR_USE_GENERATED_REWRITE_RULES
-#endif
 #include <assert.h>
 #include <inttypes.h>
 #include <stdint.h>

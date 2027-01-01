@@ -14,11 +14,7 @@ typedef struct {
   unsigned origin; /* defining value for a store-forward entry */
 } AirReloadEntry;
 
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_frame_reload.h>
-#else
-#  include "bootstrap/rewrite_frame_reload.h"
-#endif
 
 typedef struct {
   AirReloadEntry entries[AIR_RELOAD_SLOTS];

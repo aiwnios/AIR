@@ -9,11 +9,7 @@
 #include "coproc.h"
 #include "atomic_rmw.h"
 #include "emitters/risc64.h"
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_target.h>
-#else
-#  include "bootstrap/rewrite_target.h"
-#endif
 
 /* Cost and availability hooks stay in the backends. The generated target
  * rules decide the semantic form; these helpers decide whether the actual

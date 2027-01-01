@@ -314,11 +314,7 @@ static void cir_commit_restrict_byte_copy(CirFn *f,const CirByteCopyRange *q){
 
 #include "cir_byte_fill.inc"
 
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_cir_copy.h>
-#else
-#include "air/bootstrap/rewrite_cir_copy.h"
-#endif
 
 static bool cir_private_copy_loop(CirFn *f){
   CirCopyFacts g={0};

@@ -5,13 +5,9 @@
 #include "emitters/x86_64.h"
 #include "x64_abi_profile.h"
 #include "x64_reduce.h"
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_x64_div_roles.h>
 #  include <air/rules/rewrite_target.h>
-#else
-#  include "bootstrap/rewrite_x64_div_roles.h"
-#  include "bootstrap/rewrite_target.h"
-#endif
+
 #include <assert.h>
 #include <stdio.h>
 #include "abi_profile.h"

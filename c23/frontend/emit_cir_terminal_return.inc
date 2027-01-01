@@ -98,11 +98,7 @@ static bool cir_commit_return_truth(CirFn *f,const CirCheckedReturn *plan,bool i
   return true;
 }
 
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_cir_return.h>
-#else
-#include "air/bootstrap/rewrite_cir_return.h"
-#endif
 
 void cir_optimize_terminal_returns(CirModule *m){
   if(m->file_asm.len)return;

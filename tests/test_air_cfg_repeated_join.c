@@ -6,9 +6,6 @@
 #undef NDEBUG
 /* The bootstrap variant runs this same oracle against the checked-in
  * AIRRules snapshot instead of the build-tree generated C. */
-#if defined(AIR_FORCE_BOOTSTRAP_RULES) && AIR_FORCE_BOOTSTRAP_RULES
-#undef AIR_USE_GENERATED_REWRITE_RULES
-#endif
 #include <assert.h>
 #include <inttypes.h>
 #include <stdio.h>

@@ -2816,11 +2816,7 @@ static inline int air_loop_idiom_commit(AirFunction *f, const AirLoopIdiom *want
 }
 
 #define AIR_REWRITE_CFG_MEMORY_LOOP 1
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_cfg_optin.h>
-#else
-#  include "bootstrap/rewrite_cfg_optin.h"
-#endif
 #undef AIR_REWRITE_CFG_MEMORY_LOOP
 
 /* Automatic hardware-intrinsic loop recognizers:

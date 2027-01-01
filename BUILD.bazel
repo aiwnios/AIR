@@ -1,42 +1,8 @@
 load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_python//python:defs.bzl", "py_test")
 
 package(default_visibility = ["//visibility:public"])
-
-py_binary(
-    name = "air_rule_generator",
-    srcs = ["tools/gen_optimizer_rules.py"],
-    main = "tools/gen_optimizer_rules.py",
-)
-
-genrule(
-    name = "air_generate_rewrite_rules",
-    srcs = [
-        "src/rules/drafts/private-frame-load-reuse.airrule",
-        "src/rules/drafts/x64-register-cohort.airrule",
-        "src/rules/drafts/x64-registers.airrule",
-        "src/rules/optimizer.airrule",
-    ],
-    outs = [
-        "generated/air/rules/rewrite_expr.inc",
-        "generated/air/rules/rewrite_cfg.h",
-        "generated/air/rules/rewrite_cfg_optin.h",
-        "generated/air/rules/rewrite_cir_copy.h",
-        "generated/air/rules/rewrite_cir_return.h",
-        "generated/air/rules/rewrite_cir_popcount.h",
-        "generated/air/rules/rewrite_target.h",
-        "generated/air/rules/rewrite_stats.h",
-        "generated/air/rules/rewrite_x64_div_roles.h",
-        "generated/air/rules/rewrite_frame_reload.h",
-    ],
-    tools = [":air_rule_generator"],
-    cmd = "$(execpath :air_rule_generator) $(location src/rules/optimizer.airrule) " +
-          "$(@D)/generated/air/rules --x64-div-packets " +
-          "$(location src/rules/drafts/x64-registers.airrule) " +
-          "$(location src/rules/drafts/x64-register-cohort.airrule) --frame-reload-draft " +
-          "$(location src/rules/drafts/private-frame-load-reuse.airrule)",
-)
 
 genrule(
     name = "air_cuda_coproc_sass_inc",
@@ -63,21 +29,12 @@ cc_library(
     name = "headers",
     hdrs = glob(["include/air/**/*.h", "include/air/**/*.def"]),
     textual_hdrs = [
-        ":air_generate_rewrite_rules",
         ":air_cuda_coproc_sass_inc",
-        "include/air/bootstrap/rewrite_expr.inc",
+        "include/air/rules/rewrite_expr.inc",
         "include/air/cuda_coproc.ptx",
         "include/air/generated/rv64_storage_opcodes.inc",
     ] + glob(["include/air/x64_layout/*.inc"]),
-    # One catalog, one generator, two embeddings: the build-tree C by default
-    # or the checked-in snapshot for the Python-free C bootstrap.
-    defines = select({
-        "//bazel:air_bootstrap_rules_enabled": ["AIR_CUDA_HAS_SASS_CUBIN=1"],
-        "//conditions:default": [
-            "AIR_USE_GENERATED_REWRITE_RULES=1",
-            "AIR_CUDA_HAS_SASS_CUBIN=1",
-        ],
-    }),
+    defines = ["AIR_CUDA_HAS_SASS_CUBIN=1"],
     includes = ["include", "generated"],
 )
 
@@ -322,14 +279,6 @@ cc_test(
 )
 
 cc_test(
-    name = "air_cfg_bootstrap_test",
-    size = "small",
-    srcs = ["tests/test_air_cfg.c"],
-    local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"],
-    deps = [":headers"],
-)
-
-cc_test(
     name = "air_inline_test",
     size = "small",
     srcs = ["tests/test_air_inline.c"],
@@ -357,15 +306,6 @@ cc_test(
     deps = [":air"],
 )
 
-# The same oracle over the checked-in snapshot the C bootstrap consumes.
-cc_test(
-    name = "air_local_bootstrap_test",
-    size = "small",
-    srcs = ["tests/test_air_local.c"],
-    local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"],
-    deps = [":air"],
-)
-
 cc_test(
     name = "air_rule_differential_test",
     size = "small",
@@ -374,26 +314,17 @@ cc_test(
     deps = [":air"],
 )
 
-cc_test(
-    name = "air_rule_differential_bootstrap_test",
-    size = "small",
-    srcs = ["tests/test_air_rule_differential.c"],
-    defines = ["AIR_RULES_STATS=1"],
-    local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"],
-    deps = [":air"],
-)
-
 py_test(
-    name = "air_rule_embedding_differential_test",
+    name = "air_rule_decision_oracle_test",
     size = "small",
     srcs = ["tests/compare_rule_decisions.py"],
     main = "tests/compare_rule_decisions.py",
     args = [
         "$(rootpath :air_rule_differential_test)",
-        "$(rootpath :air_rule_differential_bootstrap_test)",
+        "$(rootpath tests/optimizer_rule_decisions.txt)",
     ],
     data = [
-        ":air_rule_differential_bootstrap_test",
+        "tests/optimizer_rule_decisions.txt",
         ":air_rule_differential_test",
     ],
 )
@@ -862,86 +793,11 @@ cc_test(
     deps = [":integer_rewrite_rules"],
 )
 
-cc_test(
-    name = "air_integer_rhs_rules_bootstrap_test",
-    size = "small",
-    srcs = ["tests/test_integer_rhs_rules.c"],
-    defines = ["AIR_RULES_STATS=1"],
-    local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"],
-    deps = [":integer_rewrite_rules"],
-)
-
-
-py_test(
-    name = "air_rewrite_generator_test",
-    size = "small",
-    srcs = ["tests/test_optimizer_rule_generator.py", "tools/gen_optimizer_rules.py"],
-    main = "tests/test_optimizer_rule_generator.py",
-    args = [
-        "$(rootpath tools/gen_optimizer_rules.py)",
-        "$(rootpath src/rules/optimizer.airrule)",
-        "$(rootpath include/air/bootstrap/rewrite_cfg.h)",
-        "$(rootpath generated/air/rules/rewrite_cfg.h)",
-    ],
-    data = [
-        "generated/air/rules/rewrite_expr.inc",
-        "generated/air/rules/rewrite_cfg.h",
-        "generated/air/rules/rewrite_cfg_optin.h",
-        "generated/air/rules/rewrite_cir_copy.h",
-        "generated/air/rules/rewrite_cir_return.h",
-        "generated/air/rules/rewrite_cir_popcount.h",
-        "generated/air/rules/rewrite_target.h",
-        "generated/air/rules/rewrite_stats.h",
-        "generated/air/rules/rewrite_x64_div_roles.h",
-        "generated/air/rules/rewrite_frame_reload.h",
-        "src/rules/drafts/private-frame-load-reuse.airrule",
-        "src/rules/drafts/private-frame-overwrite.airrule",
-        "src/rules/drafts/x64-register-cohort.airrule",
-        "src/rules/drafts/x64-registers.airrule",
-        "src/rules/optimizer.airrule",
-        "include/air/bootstrap/rewrite_expr.inc",
-        "include/air/bootstrap/rewrite_cfg.h",
-        "include/air/bootstrap/rewrite_cfg_optin.h",
-        "include/air/bootstrap/rewrite_cir_copy.h",
-        "include/air/bootstrap/rewrite_cir_return.h",
-        "include/air/bootstrap/rewrite_cir_popcount.h",
-        "include/air/bootstrap/rewrite_target.h",
-        "include/air/bootstrap/rewrite_stats.h",
-        "include/air/bootstrap/rewrite_x64_div_roles.h",
-        "include/air/bootstrap/rewrite_frame_reload.h",
-    ],
-)
-
-py_test(
-    name = "air_rewrite_inspector_test",
-    size = "medium",
-    srcs = ["tests/test_optimizer_rule_inspector.py", "tools/gen_optimizer_rules.py"],
-    main = "tests/test_optimizer_rule_inspector.py",
-    args = [
-        "$(rootpath tools/gen_optimizer_rules.py)",
-        "$(rootpath src/rules/optimizer.airrule)",
-    ],
-    data = [
-        "src/rules/drafts/private-frame-load-reuse.airrule",
-        "src/rules/drafts/private-frame-overwrite.airrule",
-        "src/rules/drafts/x64-register-cohort.airrule",
-        "src/rules/drafts/x64-registers.airrule",
-        "src/rules/optimizer.airrule",
-    ],
-)
 
 cc_test(
     name = "air_cfg_optin_test",
     size = "small",
     srcs = ["tests/test_air_cfg_optin.c"],
-    deps = [":air"],
-)
-
-cc_test(
-    name = "air_cfg_optin_bootstrap_test",
-    size = "small",
-    srcs = ["tests/test_air_cfg_optin.c"],
-    local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"],
     deps = [":air"],
 )
 
@@ -982,13 +838,12 @@ cc_test(
     deps = [":air"],
 )
 
-# Remaining CFG adapters, each in both embeddings like the CMake suite.
+# Remaining CFG adapters, using the canonical C implementations.
 [
     cc_test(
-        name = "air_cfg_" + name + suffix + "_test",
+        name = "air_cfg_" + name + "_test",
         size = "small",
         srcs = ["tests/test_air_cfg_" + name + ".c"],
-        local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"] if suffix else [],
         deps = [":air"],
     )
     for name in [
@@ -999,21 +854,12 @@ cc_test(
         "slot_join",
         "bridge_branch",
     ]
-    for suffix in ["", "_bootstrap"]
 ]
 
 cc_test(
     name = "air_integer_identity_rules_test",
     size = "small",
     srcs = ["tests/test_integer_identity_rules.c"],
-    deps = [":air", ":integer_rewrite_rules"],
-)
-
-cc_test(
-    name = "air_integer_identity_rules_bootstrap_test",
-    size = "small",
-    srcs = ["tests/test_integer_identity_rules.c"],
-    local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"],
     deps = [":air", ":integer_rewrite_rules"],
 )
 
@@ -1460,4 +1306,11 @@ py_test(
     args = ["$(rootpath :aircc)", "gcc"],
     data = [":aircc"],
     target_compatible_with = AIRCC_NATIVE,
+)
+
+py_test(
+    name = "optimizer_inventory_test",
+    srcs = ["tests/test_optimizer_inventory.py"],
+    args = ["$(rootpath docs/optimizer-rules.tsv)"],
+    data = ["docs/optimizer-rules.tsv", "docs/optimizer-proofs.tsv", "docs/optimizer-drafts.tsv"] + glob(["include/air/rules/*", "include/air/*.h", "src/rules/*.h", "src/*.c", "c23/frontend/*.inc", "tests/*.c", "tests/*.py", "tests/c23/**/*.py"]),
 )

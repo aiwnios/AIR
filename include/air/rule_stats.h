@@ -3,8 +3,4 @@
  * because the generated matchers are inline in headers. */
 #pragma once
 
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_stats.h>
-#else
-#  include "bootstrap/rewrite_stats.h"
-#endif

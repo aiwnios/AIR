@@ -1,3 +1,5 @@
+> Historical snapshot of AIRRules at cfa05f3f. The links, commands and generation steps below describe that revision. See the [current C optimizer index](../../optimizer-rules.md).
+
 # AIRRules: one semantic catalog
 
 AIRRules describes what a rewrite means, what proves it legal, and where

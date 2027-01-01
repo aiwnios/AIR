@@ -789,11 +789,7 @@ static inline int ae_fold_nested_add(AirType ty, uint64_t first, uint64_t second
   (void)second;
   (void)result;
 #define AIR_INTEGER_ADD_CONST_REASSOC
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ADD_CONST_REASSOC
   return 0;
 }
@@ -809,11 +805,7 @@ static inline int ae_zext_and_pair(unsigned width, unsigned lhs_bytes,
   (void)rhs_bytes;
   (void)bytes;
 #define AIR_INTEGER_ZEXT_AND_PAIR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ZEXT_AND_PAIR
   return 0;
 }
@@ -825,11 +817,7 @@ static inline int ae_zext_or_pair(unsigned width, unsigned lhs_bytes,
   (void)rhs_bytes;
   (void)bytes;
 #define AIR_INTEGER_ZEXT_OR_PAIR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ZEXT_OR_PAIR
   return 0;
 }
@@ -841,11 +829,7 @@ static inline int ae_zext_xor_pair(unsigned width, unsigned lhs_bytes,
   (void)rhs_bytes;
   (void)bytes;
 #define AIR_INTEGER_ZEXT_XOR_PAIR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ZEXT_XOR_PAIR
   return 0;
 }
@@ -857,11 +841,7 @@ static inline int ae_sext_and_pair(unsigned width, unsigned lhs_bytes,
   (void)rhs_bytes;
   (void)bytes;
 #define AIR_INTEGER_SEXT_AND_PAIR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SEXT_AND_PAIR
   return 0;
 }
@@ -873,11 +853,7 @@ static inline int ae_sext_or_pair(unsigned width, unsigned lhs_bytes,
   (void)rhs_bytes;
   (void)bytes;
 #define AIR_INTEGER_SEXT_OR_PAIR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SEXT_OR_PAIR
   return 0;
 }
@@ -889,11 +865,7 @@ static inline int ae_sext_xor_pair(unsigned width, unsigned lhs_bytes,
   (void)rhs_bytes;
   (void)bytes;
 #define AIR_INTEGER_SEXT_XOR_PAIR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SEXT_XOR_PAIR
   return 0;
 }
@@ -904,11 +876,7 @@ static inline int ae_truncating_zext_sext(unsigned width, unsigned inner_bytes,
   (void)inner_bytes;
   (void)outer_bytes;
 #define AIR_INTEGER_TRUNCATING_ZEXT_SEXT
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_TRUNCATING_ZEXT_SEXT
   return 0;
 }
@@ -919,11 +887,7 @@ static inline int ae_truncating_sext_zext(unsigned width, unsigned inner_bytes,
   (void)inner_bytes;
   (void)outer_bytes;
 #define AIR_INTEGER_TRUNCATING_SEXT_ZEXT
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_TRUNCATING_SEXT_ZEXT
   return 0;
 }
@@ -932,11 +896,7 @@ static inline int ae_boolean_extension(unsigned width, unsigned ext_bytes) {
   (void)width;
   (void)ext_bytes;
 #define AIR_INTEGER_BOOLEAN_EXT
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_BOOLEAN_EXT
   return 0;
 }
@@ -1078,11 +1038,7 @@ static inline int ae_icmp_extension_sources(AeGraph *ae, uint16_t ca, uint16_t c
   (void)predicate;
   (void)matched;
 #define AIR_INTEGER_ICMP_EXTENSION_PAIR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ICMP_EXTENSION_PAIR
   if (!matched) return 0;
   *lhs_source_out = lhs_source;
@@ -1109,11 +1065,7 @@ static inline int ae_zext_compare_sources(AeGraph *ae, uint16_t ca, uint16_t cb,
   (void)narrow;
   (void)matched;
 #define AIR_INTEGER_ZEXT_COMPARE_SOURCES
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ZEXT_COMPARE_SOURCES
   if (!matched) return 0;
   *lhs_source_out = lhs_source;
@@ -1138,11 +1090,7 @@ static inline int ae_sext_compare_sources(AeGraph *ae, uint16_t ca, uint16_t cb,
   (void)narrow;
   (void)matched;
 #define AIR_INTEGER_SEXT_COMPARE_SOURCES
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SEXT_COMPARE_SOURCES
   if (!matched) return 0;
   *lhs_source_out = lhs_source;
@@ -1157,11 +1105,7 @@ static inline int ae_masked_compare_type(unsigned width, uint64_t mask, AirCc cc
   (void)narrow;
   (void)adjusted;
 #define AIR_INTEGER_MASKED_COMPARE_TYPE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MASKED_COMPARE_TYPE
   return 0;
 }
@@ -1178,11 +1122,7 @@ static inline int ae_mixed_extension_sources(AeGraph *ae, uint16_t ca, uint16_t 
   (void)narrow;
   (void)matched;
 #define AIR_INTEGER_MIXED_EXTENSION_SOURCES
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MIXED_EXTENSION_SOURCES
   if (!matched) return 0;
   *lhs_source_out = lhs_source;
@@ -1196,11 +1136,7 @@ static inline int ae_shr_compare_type(unsigned width, uint64_t shift, AirCc cc,
   (void)narrow;
   (void)adjusted;
 #define AIR_INTEGER_SHR_COMPARE_TYPE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SHR_COMPARE_TYPE
   return 0;
 }
@@ -1220,11 +1156,7 @@ static inline int ae_sext_zext_chain_sources(AeGraph *ae, uint16_t ca, uint16_t 
   (void)narrow;
   (void)matched;
 #define AIR_INTEGER_SEXT_ZEXT_CHAIN_SOURCES
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SEXT_ZEXT_CHAIN_SOURCES
   if (!matched) return 0;
   *lhs_source_out = lhs_source;
@@ -1242,11 +1174,7 @@ static inline int ae_mask_compare_or(AirType word, AirCc cc, uint64_t mask,
   (void)or_literal;
   (void)narrow;
 #define AIR_INTEGER_MASK_COMPARE_OR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MASK_COMPARE_OR
   return 0;
 }
@@ -1259,11 +1187,7 @@ static inline int ae_mask_compare_and(AirType word, AirCc cc, uint64_t mask,
   (void)and_literal;
   (void)narrow;
 #define AIR_INTEGER_MASK_COMPARE_AND
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MASK_COMPARE_AND
   return 0;
 }
@@ -1276,11 +1200,7 @@ static inline int ae_shl_and_commutes(AirType word, unsigned shift, uint64_t mas
   (void)folded_literal;
   (void)narrow;
 #define AIR_INTEGER_SHL_AND_MASK_COMPARE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SHL_AND_MASK_COMPARE
   return 0;
 }
@@ -1291,11 +1211,7 @@ static inline int ae_shr_mask_narrow(AirType word, unsigned shift, uint64_t mask
   (void)narrow;
   (void)folded_mask;
 #define AIR_INTEGER_SHR_MASK_NARROW
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SHR_MASK_NARROW
   return 0;
 }
@@ -1305,11 +1221,7 @@ static inline int ae_shr_shl_roundtrip(unsigned width, unsigned shift,
   (void)narrow;
   (void)mask;
 #define AIR_INTEGER_SHR_SHL_ROUNDTRIP
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SHR_SHL_ROUNDTRIP
   return 0;
 }
@@ -1319,11 +1231,7 @@ static inline int ae_shl_shr_roundtrip(unsigned width, unsigned shift,
   (void)narrow;
   (void)mask;
 #define AIR_INTEGER_SHL_SHR_ROUNDTRIP
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SHL_SHR_ROUNDTRIP
   return 0;
 }
@@ -1334,11 +1242,7 @@ static inline int ae_mask_shift_chain(unsigned width, unsigned shift,
   (void)narrow;
   (void)folded;
 #define AIR_INTEGER_MASK_SHIFT_CHAIN
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MASK_SHIFT_CHAIN
   return 0;
 }
@@ -1347,11 +1251,7 @@ static inline int ae_add_compare_commutes(unsigned width, AirCc cc, uint64_t amo
                                           uint64_t literal, uint64_t *adjusted) {
   (void)adjusted;
 #define AIR_INTEGER_ADD_COMPARE_COMMUTE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ADD_COMPARE_COMMUTE
   return 0;
 }
@@ -1360,11 +1260,7 @@ static inline int ae_sub_compare_commutes(unsigned width, AirCc cc, uint64_t amo
                                           uint64_t literal, uint64_t *adjusted) {
   (void)adjusted;
 #define AIR_INTEGER_SUB_COMPARE_COMMUTE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SUB_COMPARE_COMMUTE
   return 0;
 }
@@ -2083,11 +1979,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
    * block proves one identity on the canonicalized operands above and builds
    * exactly one replacement through this same simplifier. */
 #define AIR_INTEGER_ARITH_FOLD
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_expr.inc>
-#else
-#  include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ARITH_FOLD
 
   /* LHS constant for non-commutative ops */

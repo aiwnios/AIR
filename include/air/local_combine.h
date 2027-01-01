@@ -605,70 +605,42 @@ static inline int air_local_minmax_pair(AirFunction *f, AirLocalUses *uses,
   switch (f->v[i].op) {
   case AIR_ADD: {
 #define AIR_INTEGER_MINMAX_PAIR_ADD
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MINMAX_PAIR_ADD
     break;
   }
   case AIR_AND: {
 #define AIR_INTEGER_MINMAX_PAIR_AND
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MINMAX_PAIR_AND
     break;
   }
   case AIR_OR: {
 #define AIR_INTEGER_MINMAX_PAIR_OR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MINMAX_PAIR_OR
     break;
   }
   case AIR_XOR: {
 #define AIR_INTEGER_MINMAX_PAIR_XOR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MINMAX_PAIR_XOR
     break;
   }
   case AIR_MUL: {
 #define AIR_INTEGER_MINMAX_PAIR_MUL
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MINMAX_PAIR_MUL
     break;
   }
   case AIR_ICMP: {
     if (f->v[i].aux == AIR_CC_EQ) {
 #define AIR_INTEGER_MINMAX_PAIR_EQ
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MINMAX_PAIR_EQ
     } else if (f->v[i].aux == AIR_CC_NE) {
 #define AIR_INTEGER_MINMAX_PAIR_NE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MINMAX_PAIR_NE
     }
     break;
@@ -693,11 +665,7 @@ static inline int air_local_select_neg_zero(AirFunction *f, AirLocalUses *uses,
   unsigned value = UINT32_MAX;
   (void)value;
 #define AIR_INTEGER_SELECT_NEG_ZERO
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SELECT_NEG_ZERO
   if (value == UINT32_MAX) return 0;
   AirValue *v = &f->v[i];
@@ -715,11 +683,7 @@ static inline unsigned air_local_minmax_absorb(const AirFunction *f, unsigned i)
   (void)outer;
   (void)kept;
 #define AIR_INTEGER_MINMAX_ABSORB
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MINMAX_ABSORB
   return kept;
 }
@@ -731,11 +695,7 @@ static inline unsigned air_local_minmax_bound(const AirFunction *f, unsigned i) 
   (void)outer;
   (void)survivor;
 #define AIR_INTEGER_MINMAX_BOUND_DOMINANCE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MINMAX_BOUND_DOMINANCE
   return survivor;
 }
@@ -748,11 +708,7 @@ static inline int air_local_minmax_order(AirFunction *f, AirLocalUses *uses,
   unsigned first = UINT32_MAX, second = UINT32_MAX;
   (void)outer; (void)normalized; (void)first; (void)second;
 #define AIR_INTEGER_MINMAX_ORDER_COMPARE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MINMAX_ORDER_COMPARE
   if (first == UINT32_MAX || second == UINT32_MAX) return 0;
   AirValue *v = &f->v[i];
@@ -771,11 +727,7 @@ static inline int air_local_minmax_neg_sum(AirFunction *f, unsigned i) {
   (void)outer;
   (void)cancelled;
 #define AIR_INTEGER_MINMAX_NEG_SUM
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MINMAX_NEG_SUM
   if (!cancelled) return 0;
   air_local_imm(&f->v[i], 0);
@@ -838,11 +790,7 @@ static inline int air_local_xor_literal_compare(unsigned width, AirCc cc,
                                                 uint64_t *adjusted) {
   (void)width; (void)cc; (void)key; (void)literal; (void)adjusted;
 #define AIR_INTEGER_XOR_LITERAL_COMPARE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_XOR_LITERAL_COMPARE
   return 0;
 }
@@ -853,11 +801,7 @@ static inline int air_local_negate_literal_compare(unsigned width, AirCc cc,
                                                     uint64_t *adjusted) {
   (void)width; (void)cc; (void)literal; (void)adjusted;
 #define AIR_INTEGER_NEGATE_LITERAL_COMPARE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_NEGATE_LITERAL_COMPARE
   return 0;
 }
@@ -867,11 +811,7 @@ static inline int air_local_not_zero_compare(unsigned width, AirCc cc,
                                              uint64_t zero, uint64_t *all_bits) {
   (void)width; (void)cc; (void)zero; (void)all_bits;
 #define AIR_INTEGER_NOT_ZERO_COMPARE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_NOT_ZERO_COMPARE
   return 0;
 }
@@ -881,11 +821,7 @@ static inline int air_local_boolean_one_predicate(unsigned width, AirCc cc,
                                                    uint64_t literal) {
   (void)width; (void)cc; (void)literal;
 #define AIR_INTEGER_BOOLEAN_ONE_EQUALITY
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_BOOLEAN_ONE_EQUALITY
   return 0;
 }
@@ -895,11 +831,7 @@ static inline int air_local_select_zero_one(unsigned width, uint64_t yes,
                                              uint64_t no) {
   (void)width; (void)yes; (void)no;
 #define AIR_INTEGER_SELECT_ZERO_ONE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SELECT_ZERO_ONE
   return 0;
 }
@@ -909,11 +841,7 @@ static inline int air_local_select_one_zero(unsigned width, uint64_t yes,
                                              uint64_t no, AirCc *normalized) {
   (void)width; (void)yes; (void)no; (void)normalized;
 #define AIR_INTEGER_SELECT_ONE_ZERO
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SELECT_ONE_ZERO
   return 0;
 }
@@ -922,11 +850,7 @@ static inline int air_local_select_one_zero(unsigned width, uint64_t yes,
 static inline int air_local_boolean_xor_mask(unsigned width, uint64_t mask) {
   (void)width; (void)mask;
 #define AIR_INTEGER_BOOLEAN_XOR_ONE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_BOOLEAN_XOR_ONE
   return 0;
 }
@@ -936,11 +860,7 @@ static inline int air_local_mask_one_nonzero_predicate(unsigned width, AirCc cc,
                                                         uint64_t mask) {
   (void)width; (void)cc; (void)mask;
 #define AIR_INTEGER_MASK_ONE_NONZERO_COMPARE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MASK_ONE_NONZERO_COMPARE
   return 0;
 }
@@ -950,11 +870,7 @@ static inline unsigned air_local_truth_valued(const AirFunction *f, unsigned val
   unsigned truth=UINT32_MAX;
   (void)truth;
 #define AIR_INTEGER_TRUTH_VALUED
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_TRUTH_VALUED
   return truth;
 }
@@ -964,11 +880,7 @@ static inline int air_local_logical_inverse_pair(const AirFunction *f, unsigned 
                                                  unsigned inverse) {
   (void)truth; (void)inverse;
 #define AIR_INTEGER_LOGICAL_INVERSE_PAIR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_LOGICAL_INVERSE_PAIR
   return 0;
 }
@@ -997,11 +909,7 @@ static inline unsigned air_local_zero_one_valued(const AirFunction *f, unsigned 
   unsigned zero_one=UINT32_MAX;
   (void)zero_one;
 #define AIR_INTEGER_ZERO_ONE_VALUED
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ZERO_ONE_VALUED
   return zero_one;
 }
@@ -1010,11 +918,7 @@ static inline unsigned air_local_zero_one_valued(const AirFunction *f, unsigned 
 static inline int air_local_zero_one_is_one(AirCc cc, uint64_t literal) {
   (void)cc; (void)literal;
 #define AIR_INTEGER_ZERO_ONE_IS_ONE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ZERO_ONE_IS_ONE
   return 0;
 }
@@ -1023,11 +927,7 @@ static inline int air_local_zero_one_is_one(AirCc cc, uint64_t literal) {
 static inline int air_local_zero_one_is_not_one(AirCc cc, uint64_t literal) {
   (void)cc; (void)literal;
 #define AIR_INTEGER_ZERO_ONE_IS_NOT_ONE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ZERO_ONE_IS_NOT_ONE
   return 0;
 }
@@ -1048,11 +948,7 @@ static inline int air_local_select_zero_one_class(unsigned width, uint64_t yes,
                                                    uint64_t no) {
   (void)width; (void)yes; (void)no;
 #define AIR_INTEGER_SELECT_ZERO_ONE_CLASS
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SELECT_ZERO_ONE_CLASS
   return 0;
 }
@@ -1062,11 +958,7 @@ static inline int air_local_add_one_compare_keep(unsigned width, AirCc cc,
                                                  uint64_t literal) {
   (void)width; (void)cc; (void)literal;
 #define AIR_INTEGER_ADD_ONE_COMPARE_KEEP
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ADD_ONE_COMPARE_KEEP
   return 0;
 }
@@ -1075,11 +967,7 @@ static inline int air_local_add_one_compare_negate(unsigned width, AirCc cc,
                                                    uint64_t literal) {
   (void)width; (void)cc; (void)literal;
 #define AIR_INTEGER_ADD_ONE_COMPARE_NEGATE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ADD_ONE_COMPARE_NEGATE
   return 0;
 }
@@ -1088,11 +976,7 @@ static inline int air_local_add_one_compare_negate(unsigned width, AirCc cc,
 static inline int air_local_one_minus_zero_one(unsigned width, uint64_t one) {
   (void)width; (void)one;
 #define AIR_INTEGER_ONE_MINUS_ZERO_ONE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ONE_MINUS_ZERO_ONE
   return 0;
 }
@@ -1101,11 +985,7 @@ static inline int air_local_one_minus_zero_one(unsigned width, uint64_t one) {
 static inline int air_local_zero_one_or_one_mask(unsigned width, uint64_t mask) {
   (void)width; (void)mask;
 #define AIR_INTEGER_ZERO_ONE_OR_ONE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ZERO_ONE_OR_ONE
   return 0;
 }
@@ -1175,11 +1055,7 @@ static inline int air_local_merge_mask_equalities(unsigned width, uint64_t lm,
                                                   uint64_t *expected) {
   (void)width; (void)lm; (void)lv; (void)rm; (void)rv; (void)mask; (void)expected;
 #define AIR_INTEGER_MERGE_MASK_EQUALITIES
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_MERGE_MASK_EQUALITIES
   return 0;
 }
@@ -1230,11 +1106,7 @@ static inline int air_local_or_covers_word(unsigned width, uint64_t keep,
                                            uint64_t forced) {
   (void)width; (void)keep; (void)forced;
 #define AIR_INTEGER_OR_COVERED_MASK
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_OR_COVERED_MASK
   return 0;
 }
@@ -1266,11 +1138,7 @@ static inline int air_local_compact_mask_union(unsigned width, uint64_t lhs_mask
                                                 uint64_t rhs_mask, uint64_t *combined) {
   (void)width; (void)lhs_mask; (void)rhs_mask; (void)combined;
 #define AIR_INTEGER_COMMON_MASK_UNION
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_COMMON_MASK_UNION
   return 0;
 }
@@ -1279,11 +1147,7 @@ static inline int air_local_compact_mask_xor(unsigned width, uint64_t lhs_mask,
                                              uint64_t rhs_mask, uint64_t *combined) {
   (void)width; (void)lhs_mask; (void)rhs_mask; (void)combined;
 #define AIR_INTEGER_COMMON_MASK_XOR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_COMMON_MASK_XOR
   return 0;
 }
@@ -1323,11 +1187,7 @@ static inline int air_local_selected_power_shifts(unsigned width, uint64_t yes,
                                                    unsigned *no_count) {
   (void)width; (void)yes; (void)no; (void)yes_count; (void)no_count;
 #define AIR_INTEGER_SELECTED_POWER_SHIFTS
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SELECTED_POWER_SHIFTS
   return 0;
 }
@@ -1356,11 +1216,7 @@ static inline int air_local_one_hot_predicate(unsigned width, AirCc cc, uint64_t
                                               uint64_t literal, AirCc *normalized) {
   (void)width; (void)cc; (void)mask; (void)literal; (void)normalized;
 #define AIR_INTEGER_ONE_HOT_COMPARE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ONE_HOT_COMPARE
   return 0;
 }
@@ -1398,11 +1254,7 @@ static inline int air_local_compact_shifted_mask(unsigned width, AirCc cc,
   (void)width; (void)cc; (void)count; (void)mask; (void)literal;
   (void)shifted_mask; (void)shifted_literal;
 #define AIR_INTEGER_LOGICAL_SHIFT_MASK_COMPARE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_LOGICAL_SHIFT_MASK_COMPARE
   return 0;
 }
@@ -1452,11 +1304,7 @@ static inline int air_local_compact_truth_shifted_mask(unsigned width, uint64_t 
                                                         uint64_t *shifted_mask) {
   (void)width; (void)count; (void)mask; (void)shifted_mask;
 #define AIR_INTEGER_TRUTH_SHIFT_MASK
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_TRUTH_SHIFT_MASK
   return 0;
 }
@@ -1530,11 +1378,7 @@ static inline int air_local_complement_value(const AirFunction *f, unsigned oute
   unsigned edit=0;
   (void)edit;
 #define AIR_INTEGER_COMPLEMENT_PAIR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_COMPLEMENT_PAIR
   if (!edit) return 0;
   unsigned word_width=air_int_width(f->v[outer].type);
@@ -1551,11 +1395,7 @@ static inline int air_local_union_intersection(AirFunction *f, const AirBlock *b
   unsigned pair_a=UINT32_MAX, pair_b=UINT32_MAX;
   (void)pair_a; (void)pair_b;
 #define AIR_INTEGER_UNION_INTERSECTION_PAIR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_UNION_INTERSECTION_PAIR
   if (pair_a == UINT32_MAX) return 0;
   if (!air_local_only_user(uses,f,blk,v->a,outer) ||
@@ -1573,11 +1413,7 @@ static inline unsigned air_local_nested_xor(const AirFunction *f, unsigned outer
   unsigned source=UINT32_MAX;
   (void)source;
 #define AIR_INTEGER_XOR_RHS_PAIR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_XOR_RHS_PAIR
   return source;
 }
@@ -1589,11 +1425,7 @@ static inline unsigned air_local_absorbed(const AirFunction *f, unsigned outer) 
   unsigned survivor=UINT32_MAX;
   (void)survivor;
 #define AIR_INTEGER_CONTAINS_OPERAND
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_CONTAINS_OPERAND
   return survivor;
 }
@@ -1634,11 +1466,7 @@ static inline unsigned air_local_or_xor(AirFunction *f, AirLocalUses *uses,
   if (f->v[shared].op==AIR_XOR) shared=f->v[outer].b;
   (void)other;
 #define AIR_INTEGER_OR_XOR_PAIR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_OR_XOR_PAIR
   if (other==UINT32_MAX) return UINT32_MAX;
   AirValue *v=&f->v[outer];
@@ -1653,11 +1481,7 @@ static inline unsigned air_local_and_not_xor(AirFunction *f, AirLocalUses *uses,
   unsigned first=UINT32_MAX, second=UINT32_MAX;
   (void)first; (void)second;
 #define AIR_INTEGER_AND_NOT_XOR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_AND_NOT_XOR
   if (first==UINT32_MAX) return UINT32_MAX;
   AirValue *v=&f->v[outer];
@@ -1672,11 +1496,7 @@ static inline unsigned air_local_or_decomposed(AirFunction *f, AirLocalUses *use
   unsigned kept=UINT32_MAX;
   (void)kept;
 #define AIR_INTEGER_OR_DECOMPOSED
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_OR_DECOMPOSED
   (void)f; (void)uses; (void)outer;
   return kept;
@@ -1688,11 +1508,7 @@ static inline unsigned air_local_xor_xor_or(AirFunction *f, AirLocalUses *uses,
   unsigned first=UINT32_MAX, second=UINT32_MAX;
   (void)first; (void)second;
 #define AIR_INTEGER_XOR_XOR_OR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_XOR_XOR_OR
   if (first==UINT32_MAX) return UINT32_MAX;
   AirValue *v=&f->v[outer];
@@ -1707,11 +1523,7 @@ static inline unsigned air_local_or_and_xor(AirFunction *f, AirLocalUses *uses,
   unsigned first=UINT32_MAX, second=UINT32_MAX;
   (void)first; (void)second;
 #define AIR_INTEGER_OR_AND_XOR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_OR_AND_XOR
   if (first==UINT32_MAX) return UINT32_MAX;
   AirValue *v=&f->v[outer];
@@ -1726,11 +1538,7 @@ static inline unsigned air_local_xor_and_xor(AirFunction *f, AirLocalUses *uses,
   unsigned first=UINT32_MAX, second=UINT32_MAX;
   (void)first; (void)second;
 #define AIR_INTEGER_XOR_AND_XOR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_XOR_AND_XOR
   if (first==UINT32_MAX) return UINT32_MAX;
   AirValue *v=&f->v[outer];
@@ -1744,11 +1552,7 @@ static inline unsigned air_local_or_and_not_xor(const AirFunction *f, unsigned o
   unsigned kept=UINT32_MAX;
   (void)kept;
 #define AIR_INTEGER_OR_AND_NOT_XOR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_OR_AND_NOT_XOR
   return kept;
 }
@@ -1761,11 +1565,7 @@ static inline unsigned air_local_bitfield_extract(AirFunction *f, const AirBlock
   uint64_t new_mask=0;
   (void)source; (void)slot; (void)new_mask;
 #define AIR_INTEGER_BITFIELD_EXTRACT
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_BITFIELD_EXTRACT
   if (source==UINT32_MAX) return UINT32_MAX;
   unsigned masked=f->v[outer].a;
@@ -1786,11 +1586,7 @@ static inline unsigned air_local_bitfield_extract(AirFunction *f, const AirBlock
 static inline int air_local_double_neg(unsigned width) {
   (void)width;
 #define AIR_INTEGER_DOUBLE_NEG
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_DOUBLE_NEG
   return 0;
 }
@@ -1798,11 +1594,7 @@ static inline int air_local_double_neg(unsigned width) {
 static inline int air_local_double_not(unsigned width) {
   (void)width;
 #define AIR_INTEGER_DOUBLE_NOT
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_DOUBLE_NOT
   return 0;
 }
@@ -1811,11 +1603,7 @@ static inline int air_local_redundant_zext(unsigned width, unsigned inner_bytes,
                                            unsigned outer_bytes) {
   (void)width; (void)inner_bytes; (void)outer_bytes;
 #define AIR_INTEGER_REDUNDANT_ZEXT
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_REDUNDANT_ZEXT
   return 0;
 }
@@ -1824,11 +1612,7 @@ static inline int air_local_redundant_sext(unsigned width, unsigned inner_bytes,
                                            unsigned outer_bytes) {
   (void)width; (void)inner_bytes; (void)outer_bytes;
 #define AIR_INTEGER_REDUNDANT_SEXT
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_REDUNDANT_SEXT
   return 0;
 }
@@ -1837,11 +1621,7 @@ static inline int air_local_combine_shl(unsigned width, unsigned first,
                                         unsigned second, unsigned *total) {
   (void)width; (void)first; (void)second; (void)total;
 #define AIR_INTEGER_COMBINE_SHL
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_COMBINE_SHL
   return 0;
 }
@@ -1850,11 +1630,7 @@ static inline int air_local_combine_shr(unsigned width, unsigned first,
                                         unsigned second, unsigned *total) {
   (void)width; (void)first; (void)second; (void)total;
 #define AIR_INTEGER_COMBINE_SHR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_COMBINE_SHR
   return 0;
 }
@@ -1863,11 +1639,7 @@ static inline int air_local_combine_sar(unsigned width, unsigned first,
                                         unsigned second, unsigned *total) {
   (void)width; (void)first; (void)second; (void)total;
 #define AIR_INTEGER_COMBINE_SAR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_COMBINE_SAR
   return 0;
 }
@@ -1876,11 +1648,7 @@ static inline int air_local_udiv_pow2(unsigned width, uint64_t divisor,
                                       unsigned *count) {
   (void)width; (void)divisor; (void)count;
 #define AIR_INTEGER_UDIV_POW2
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_UDIV_POW2
   return 0;
 }
@@ -1889,11 +1657,7 @@ static inline int air_local_umod_pow2(unsigned width, uint64_t divisor,
                                       uint64_t *mask) {
   (void)width; (void)divisor; (void)mask;
 #define AIR_INTEGER_UMOD_POW2
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_UMOD_POW2
   return 0;
 }
@@ -1902,11 +1666,7 @@ static inline int air_local_self_compare(unsigned width, AirCc cc, unsigned lhs,
                                          unsigned rhs, uint64_t *result) {
   (void)width; (void)cc; (void)lhs; (void)rhs; (void)result;
 #define AIR_INTEGER_SELF_COMPARE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SELF_COMPARE
   return 0;
 }
@@ -1914,11 +1674,7 @@ static inline int air_local_self_compare(unsigned width, AirCc cc, unsigned lhs,
 static inline int air_local_bit_select(unsigned width, uint64_t mask) {
   (void)width; (void)mask;
 #define AIR_INTEGER_BIT_SELECT_MASK
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_BIT_SELECT_MASK
   return 0;
 }
@@ -1926,11 +1682,7 @@ static inline int air_local_bit_select(unsigned width, uint64_t mask) {
 static inline int air_local_demorgan_and(unsigned width) {
   (void)width;
 #define AIR_INTEGER_DEMORGAN_AND
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_DEMORGAN_AND
   return 0;
 }
@@ -1938,11 +1690,7 @@ static inline int air_local_demorgan_and(unsigned width) {
 static inline int air_local_demorgan_or(unsigned width) {
   (void)width;
 #define AIR_INTEGER_DEMORGAN_OR
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_DEMORGAN_OR
   return 0;
 }
@@ -1952,11 +1700,7 @@ static inline int air_local_sign_bit_zero_predicate(unsigned width, AirCc cc,
                                                     AirCc *normalized) {
   (void)width; (void)cc; (void)mask; (void)literal; (void)normalized;
 #define AIR_INTEGER_SIGN_BIT_ZERO_COMPARE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_SIGN_BIT_ZERO_COMPARE
   return 0;
 }
@@ -1991,11 +1735,7 @@ static inline int air_local_zero32_bit_shift(unsigned width, AirCc cc,
                                              uint64_t literal, unsigned *count) {
   (void)width; (void)cc; (void)extent; (void)mask; (void)literal; (void)count;
 #define AIR_INTEGER_ZERO32_BIT_SHIFT
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_ZERO32_BIT_SHIFT
   return 0;
 }
@@ -2006,11 +1746,7 @@ static inline int air_local_nar_compare(unsigned width, AirCc cc, uint64_t liter
                                         uint64_t *result) {
   (void)width; (void)cc; (void)literal; (void)result;
 #define AIR_POSIT_NAR_COMPARE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_POSIT_NAR_COMPARE
   return 0;
 }

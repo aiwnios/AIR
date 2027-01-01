@@ -2,9 +2,6 @@
 #undef NDEBUG
 /* The bootstrap variant runs this same oracle against the checked-in
  * AIRRules snapshot instead of the build-tree generated C. */
-#if defined(AIR_FORCE_BOOTSTRAP_RULES) && AIR_FORCE_BOOTSTRAP_RULES
-#undef AIR_USE_GENERATED_REWRITE_RULES
-#endif
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -36,11 +33,7 @@ static int trace_xor_proofs(unsigned width, AirCc cc,
 #define key (++reads->keys, key_bits)
 #define literal (++reads->literals, literal_bits)
 #define AIR_INTEGER_XOR_LITERAL_COMPARE
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_expr.inc>
-#else
-#include "air/bootstrap/rewrite_expr.inc"
-#endif
 #undef AIR_INTEGER_XOR_LITERAL_COMPARE
 #undef key
 #undef literal

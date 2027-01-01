@@ -4,11 +4,7 @@
 #include "air/ir.h"
 #include "air/rule_stats.h"
 
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#define AIR_INTEGER_RHS_GENERATED <air/rules/rewrite_expr.inc>
-#else
-#define AIR_INTEGER_RHS_GENERATED "air/bootstrap/rewrite_expr.inc"
-#endif
+#define AIR_INTEGER_RHS_RULES_FILE <air/rules/rewrite_expr.inc>
 
 typedef enum {
   AIR_RHS_NO_RULE, AIR_RHS_LHS, AIR_RHS_ZERO, AIR_RHS_ALL_BITS,
@@ -22,7 +18,7 @@ air_integer_rhs_rewrite(AirOp op, uint64_t rhs, uint64_t mask) {
   if (!rhs) {
     switch (op) {
 #define AIR_INTEGER_RHS_ZERO_CASES
-#include AIR_INTEGER_RHS_GENERATED
+#include AIR_INTEGER_RHS_RULES_FILE
 #undef AIR_INTEGER_RHS_ZERO_CASES
     default: break;
     }
@@ -30,7 +26,7 @@ air_integer_rhs_rewrite(AirOp op, uint64_t rhs, uint64_t mask) {
   if (rhs == 1) {
     switch (op) {
 #define AIR_INTEGER_RHS_ONE_CASES
-#include AIR_INTEGER_RHS_GENERATED
+#include AIR_INTEGER_RHS_RULES_FILE
 #undef AIR_INTEGER_RHS_ONE_CASES
     default: break;
     }
@@ -40,7 +36,7 @@ air_integer_rhs_rewrite(AirOp op, uint64_t rhs, uint64_t mask) {
   if (rhs == mask) {
     switch (op) {
 #define AIR_INTEGER_RHS_ALL_BITS_CASES
-#include AIR_INTEGER_RHS_GENERATED
+#include AIR_INTEGER_RHS_RULES_FILE
 #undef AIR_INTEGER_RHS_ALL_BITS_CASES
     default: break;
     }
@@ -48,6 +44,6 @@ air_integer_rhs_rewrite(AirOp op, uint64_t rhs, uint64_t mask) {
   return AIR_RHS_NO_RULE;
 }
 
-#undef AIR_INTEGER_RHS_GENERATED
+#undef AIR_INTEGER_RHS_RULES_FILE
 
 #endif

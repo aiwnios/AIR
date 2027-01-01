@@ -188,9 +188,5 @@ static inline bool air_cfg_phi_operands_current(const AirFunction *f,
 }
 
 #define AIR_REWRITE_CFG_PHI_OPERANDS 1
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_cfg_optin.h>
-#else
-#include "bootstrap/rewrite_cfg_optin.h"
-#endif
 #undef AIR_REWRITE_CFG_PHI_OPERANDS

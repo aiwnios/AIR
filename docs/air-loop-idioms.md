@@ -152,24 +152,9 @@ truncated, so the loop's blocks and jumps disappear rather than staying as
 unreachable code. The ordinary optimizer then removes the dead values and
 recomputes liveness.
 
-## AIRRules
+## C optimizer rule ownership
 
-The pass is driven by the same rule source as the other CFG adapters:
-
-```
-rule lower_memory_loop
-  match cfg| memory_loop(head:block)
-  require counted_memory_idiom(head) as idiom
-  rewrite cfg| lower_memory_idiom(head, idiom)
-end
-```
-
-`tools/gen_optimizer_rules.py` emits `air_rewrite_memory_idiom(f, head)` into
-`rewrite_cfg_optin.h`. `air_rewrite_loop_idioms` scans natural-loop headers
-and calls that adapter; the adapter re-proves the idiom immediately before
-the C commit. The DSL expresses the rule shape; the CFG, address, trip-count,
-liveness, direction and compare facts are C proofs because the DSL has no
-loop-membership or alias predicates.
+The checked-in C adapter in `include/air/rules/rewrite_cfg_optin.h` delegates to the existing loop matcher and checked commit. The [searchable C rule index](optimizer-rules.md) records `lower_memory_loop` and its `counted_memory_idiom` contract. CFG topology, trip counts, alias/liveness and direction proofs remain in `cfg_loop_idiom.h`; the adapter cannot bypass them.
 
 ## Tests and evidence
 

@@ -1,0 +1,179 @@
+AIR_RULE_DIFFERENTIAL_FIRED cancel_self_difference egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED cancel_self_xor egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED keep_same_and egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED keep_same_or egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED zero_left_shl_identity egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED zero_left_shr_identity egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED zero_left_sar_identity egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED zero_left_sub_identity egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED add_with_zero_rhs egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED sub_with_zero_rhs egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED or_with_zero_rhs egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED xor_with_zero_rhs egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED shl_with_zero_rhs egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED shr_with_zero_rhs egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED sar_with_zero_rhs egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED mul_with_zero_rhs egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED and_with_zero_rhs egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED divide_by_one egraph=0 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED multiply_by_one egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED and_with_all_bits_rhs egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED or_with_all_bits_rhs egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED complement_with_all_bits_rhs egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED negate_with_all_bits_rhs egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED scale_by_bit egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED fold_nested_offset egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED adjust_xor_literal_equality egraph=0 local=6/8
+AIR_RULE_DIFFERENTIAL_FIRED compatible_mask_equalities egraph=1 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED combine_common_word_masks egraph=0 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED xor_common_word_masks egraph=0 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED absorb_covered_mask egraph=0 local=3/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_pair_add egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_pair_and egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_pair_or egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_pair_xor egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_pair_mul egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_pair_eq egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_pair_ne egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_neg_zero_compare egraph=0 local=4/8
+AIR_RULE_DIFFERENTIAL_FIRED hoist_zext_and egraph=7 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED hoist_zext_or egraph=5 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED hoist_zext_xor egraph=7 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED hoist_sext_and egraph=7 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED hoist_sext_or egraph=5 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED hoist_sext_xor egraph=7 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_absorb egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_absorb egraph=0 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_bound_dominance egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_bound_dominance egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_ordered_compare egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_ordered_compare egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED minmax_neg_sum egraph=8 local=4/8
+AIR_RULE_DIFFERENTIAL_FIRED add_self_shift egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED cancel_sub_self_add egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS cancel_sub_self_add
+AIR_RULE_DIFFERENTIAL_FIRED cancel_sub_self_sub egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS cancel_sub_self_sub
+AIR_RULE_DIFFERENTIAL_FIRED cancel_shared_addend egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED cancel_shared_addend egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED cancel_shared_addend egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED cancel_shared_addend egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS cancel_shared_addend
+AIR_RULE_DIFFERENTIAL_FIRED cancel_shared_minuend egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS cancel_shared_minuend
+AIR_RULE_DIFFERENTIAL_NEAR_MISS cancel_shared_minuend
+AIR_RULE_DIFFERENTIAL_FIRED add_neg_to_sub egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED add_neg_to_sub egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED sub_double_neg egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS sub_double_neg
+AIR_RULE_DIFFERENTIAL_FIRED sub_neg_to_add egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED factor_mul_add egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS factor_mul_add
+AIR_RULE_DIFFERENTIAL_FIRED factor_mul_sub egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS factor_mul_sub
+AIR_RULE_DIFFERENTIAL_FIRED mul_plus_self egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS mul_plus_self
+AIR_RULE_DIFFERENTIAL_FIRED mul_minus_self egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS mul_minus_self
+AIR_RULE_DIFFERENTIAL_FIRED multiply_double_negation egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS multiply_double_negation
+AIR_RULE_DIFFERENTIAL_FIRED factor_shifted_difference egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS factor_shifted_difference
+AIR_RULE_DIFFERENTIAL_FIRED factor_shifted_sum egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS factor_shifted_sum
+AIR_RULE_DIFFERENTIAL_FIRED cancel_add_in_sub egraph=8 local=3/8
+AIR_RULE_DIFFERENTIAL_FIRED cancel_add_in_sub egraph=8 local=6/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS cancel_add_in_sub
+AIR_RULE_DIFFERENTIAL_FIRED cancel_sub_in_add egraph=8 local=6/8
+AIR_RULE_DIFFERENTIAL_FIRED cancel_sub_in_add egraph=8 local=5/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS cancel_sub_in_add
+AIR_RULE_DIFFERENTIAL_FIRED cancel_sub_in_sub egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED cancel_sub_in_sub egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS cancel_sub_in_sub
+AIR_RULE_DIFFERENTIAL_FIRED neg_minus_one egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS neg_minus_one
+AIR_RULE_DIFFERENTIAL_FIRED add_complement egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED add_complement egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED add_complement egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS add_complement
+AIR_RULE_DIFFERENTIAL_FIRED complement_plus_one egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED complement_plus_one egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS complement_plus_one
+AIR_RULE_DIFFERENTIAL_FIRED add_and_or egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED add_and_or egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS add_and_or
+AIR_RULE_DIFFERENTIAL_FIRED sub_or_and egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS sub_or_and
+AIR_RULE_DIFFERENTIAL_FIRED add_and_xor egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED add_and_xor egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS add_and_xor
+AIR_RULE_DIFFERENTIAL_FIRED sub_or_xor egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS sub_or_xor
+AIR_RULE_DIFFERENTIAL_FIRED xor_double_complement egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS xor_double_complement
+AIR_RULE_DIFFERENTIAL_FIRED xor_all_bits_to_not egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS xor_all_bits_to_not
+AIR_RULE_DIFFERENTIAL_FIRED and_low_mask_to_zext egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS and_low_mask_to_zext
+AIR_RULE_DIFFERENTIAL_FIRED signed_compare_nonnegative egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS signed_compare_nonnegative
+AIR_RULE_DIFFERENTIAL_FIRED signed_compare_nonnegative egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS signed_compare_nonnegative
+AIR_RULE_DIFFERENTIAL_FIRED narrow_compare_extensions egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED narrow_compare_extensions egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS narrow_compare_extensions
+AIR_RULE_DIFFERENTIAL_FIRED narrow_zext_compare egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED narrow_sext_compare egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED narrow_masked_compare egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED narrow_masked_compare egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED narrow_mixed_extension_compare egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED narrow_mixed_extension_compare egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_NEAR_MISS narrow_mixed_extension_compare
+AIR_RULE_DIFFERENTIAL_FIRED narrow_shift_compare egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED narrow_shift_compare egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED narrow_cast_chain_compare egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED narrow_cast_chain_compare egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED mask_compare_to_or egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED mask_compare_to_or egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED or_mask_compare_to_and egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED or_mask_compare_to_and egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED shl_and_mask_compare egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED shl_and_mask_compare egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED shr_mask_narrow egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED roundtrip_shr_shl egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED roundtrip_shl_shr egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED mask_shift_chain egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED add_literal_compare_commute egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED add_literal_compare_commute egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED sub_literal_compare_commute egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED sub_literal_compare_commute egraph=8 local=0/8
+AIR_RULE_DIFFERENTIAL_FIRED cancel_double_neg egraph=8 local=4/8
+AIR_RULE_DIFFERENTIAL_FIRED cancel_double_not egraph=8 local=7/8
+AIR_RULE_DIFFERENTIAL_FIRED fold_self_compare egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED combine_shl_shl egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED combine_shr_shr egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED combine_sar_sar egraph=0 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED udiv_pow2_shift egraph=0 local=2/8
+AIR_RULE_DIFFERENTIAL_FIRED umod_pow2_mask egraph=0 local=4/8
+AIR_RULE_DIFFERENTIAL_FIRED drop_redundant_zext egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED drop_redundant_sext egraph=8 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED demorgan_and_to_nor egraph=0 local=4/8
+AIR_RULE_DIFFERENTIAL_FIRED demorgan_or_to_nand egraph=0 local=4/8
+AIR_RULE_DIFFERENTIAL_FIRED select_bits_by_mask egraph=0 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED divide_by_one egraph=0 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED signed_divide_by_one egraph=0 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED modulo_by_one egraph=0 local=8/8
+AIR_RULE_DIFFERENTIAL_FIRED signed_modulo_by_one egraph=0 local=8/8
+AIR_RULE_DIFFERENTIAL_CFG_PASS jump_forwarding
+AIR_RULE_DIFFERENTIAL_CFG_PASS taken_natural_bypass
+AIR_RULE_DIFFERENTIAL_CFG_PASS repeated_test_join
+AIR_RULE_DIFFERENTIAL_CFG_PASS bridge_slot_branch
+AIR_RULE_DIFFERENTIAL_CFG_PASS phi_slot_operands
+AIR_RULE_DIFFERENTIAL_CFG_PASS phi_literal_branch
+AIR_RULE_DIFFERENTIAL_CFG_PASS loop_test_header
+AIR_RULE_DIFFERENTIAL_CFG_PASS edge_split_bridge
+AIR_RULE_DIFFERENTIAL_CFG_PASS phi_merge_bridge
+AIR_RULE_DIFFERENTIAL_TARGET_PASS functions=21 decisions=936 digest=2aaaba9e91dc7a26
+AIR_RULE_DIFFERENTIAL_REGISTER_PASS fields=5 digest=e68e39931e6d60ec
+AIR_RULE_DIFFERENTIAL_FRAME_PASS decisions=5426 digest=ebcca497ac379e8d
+AIR_RULE_DIFFERENTIAL_PASS expr_rules=166 cases=1328 rules_with_egraph_rewrite=119 rules_with_local_rewrite=68

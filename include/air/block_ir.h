@@ -1607,11 +1607,7 @@ static unsigned air_follow_empty(const unsigned *empty_next, unsigned target) {
 
 /* The CFG rule specializes the ordinary direct-jump path below. The
  * fallback serves raw-header/bootstrapping users with no build generator. */
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_cfg.h>
-#else
-#include "bootstrap/rewrite_cfg.h"
-#endif
 
 /* A relocation names a linker-resolved value, not its numeric placeholder. */
 static inline int air_cfg_plain_imm(const AirValue *v) {

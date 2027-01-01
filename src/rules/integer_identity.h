@@ -4,11 +4,7 @@
 #include "air/ir.h"
 #include "air/rule_stats.h"
 
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
-#define AIR_INTEGER_GENERATED_RULES <air/rules/rewrite_expr.inc>
-#else
-#define AIR_INTEGER_GENERATED_RULES "air/bootstrap/rewrite_expr.inc"
-#endif
+#define AIR_INTEGER_RULES_FILE <air/rules/rewrite_expr.inc>
 
 typedef enum {
   AIR_EQUAL_NO_RULE, AIR_EQUAL_LHS, AIR_EQUAL_ZERO
@@ -26,7 +22,7 @@ static inline AirIntegerEqualRewrite
 air_integer_equal_rewrite(AirOp op, unsigned lhs_width, unsigned result_width) {
   switch (op) {
 #define AIR_INTEGER_EQUAL_CASES
-#include AIR_INTEGER_GENERATED_RULES
+#include AIR_INTEGER_RULES_FILE
 #undef AIR_INTEGER_EQUAL_CASES
   default: return AIR_EQUAL_NO_RULE;
   }
@@ -37,7 +33,7 @@ air_integer_zero_lhs_rewrite(AirOp op, unsigned rhs_width, unsigned result_width
   if (rhs_width != result_width) return AIR_ZERO_LHS_NO_RULE;
   switch (op) {
 #define AIR_INTEGER_ZERO_LHS_CASES
-#include AIR_INTEGER_GENERATED_RULES
+#include AIR_INTEGER_RULES_FILE
 #undef AIR_INTEGER_ZERO_LHS_CASES
   default: return AIR_ZERO_LHS_NO_RULE;
   }
@@ -49,11 +45,11 @@ static inline unsigned air_integer_mul_pow2_shift(uint64_t rhs, unsigned width) 
   (void)rhs;
   (void)width;
 #define AIR_INTEGER_MUL_POW2
-#include AIR_INTEGER_GENERATED_RULES
+#include AIR_INTEGER_RULES_FILE
 #undef AIR_INTEGER_MUL_POW2
   return 0;
 }
 
-#undef AIR_INTEGER_GENERATED_RULES
+#undef AIR_INTEGER_RULES_FILE
 
 #endif

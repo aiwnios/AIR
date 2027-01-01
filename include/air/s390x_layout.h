@@ -9,11 +9,7 @@
 #include "emitters/s390x.h"
 #include "masked_branch.h"
 #include "coproc.h"
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #  include <air/rules/rewrite_target.h>
-#else
-#  include "bootstrap/rewrite_target.h"
-#endif
 
 /* Cost/availability hooks stay here; the target rules hold the decision. */
 static inline int risc_s390x_shift_immediate(uint64_t imm) {

@@ -1,3 +1,5 @@
+> Historical snapshot of AIRRules at cfa05f3f. The links, commands and generation steps below describe that revision. See the [current C optimizer index](../../optimizer-rules.md).
+
 # Verifying AIRRules work
 
 This guide is for a developer or a verifier checking one AIRRules lane before

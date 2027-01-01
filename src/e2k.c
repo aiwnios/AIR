@@ -6,11 +6,7 @@
 #include "air/block_loop_info.h"
 #include "air/block_sched.h"
 #include "air/e2k.h"
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_target.h>
-#else
-#include "air/bootstrap/rewrite_target.h"
-#endif
 #include "e2k_alloc.h"
 #include "e2k_bridge.h"
 #include "e2k_sched.h"

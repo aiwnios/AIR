@@ -220,11 +220,7 @@ static void cir_commit_popcount_loop(CirFn *f,const CirPopcountLoop *p){
   body->len=used;
 }
 
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_cir_popcount.h>
-#else
-#include "air/bootstrap/rewrite_cir_popcount.h"
-#endif
 
 static bool cir_popcount_loop(CirFn *f){
   /* Do not inventory typical acyclic functions. This is just a cheap

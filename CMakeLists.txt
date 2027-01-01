@@ -90,11 +90,6 @@ add_library(air_freestanding_bit STATIC
   runtime/bit/_x86/bit.c)
 target_link_libraries(air_freestanding_bit PUBLIC AIR::headers)
 
-include(cmake/AirRewriteRules.cmake)
-air_add_optimizer_rule_adapter("${CMAKE_CURRENT_SOURCE_DIR}")
-# Installed headers use the checked bootstrap snapshots instead.
-target_link_libraries(air_headers INTERFACE "$<BUILD_INTERFACE:air_optimizer_rule_adapter>")
-
 # Optional build-time `ptxas` SASS `.cubin` ahead-of-time assembly for zero-JIT
 # `cuModuleLoadData` on Ampere sm_86+ (gracefully skipped when ptxas is absent).
 if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
@@ -226,15 +221,9 @@ if(AIR_BUILD_TESTS)
   enable_testing()
   include(cmake/AirSharedCirTests.cmake)
   air_add_shared_cir_unit_test("${CMAKE_CURRENT_SOURCE_DIR}")
-  # Bounded robustness fuzz of the AIRRules generator against malformed
-  # .airrule sources; it must always end in a clean diagnostic.
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
-    add_test(NAME air_rule_source_fuzz
-      COMMAND "${Python3_EXECUTABLE}" -B
-              "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_optimizer_rule_fuzz.py"
-              --iterations 3000 --seed 1221)
-    set_tests_properties(air_rule_source_fuzz PROPERTIES LABELS "fuzz" TIMEOUT 300)
+    add_test(NAME air_rule_inventory COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_optimizer_inventory.py" "${CMAKE_CURRENT_SOURCE_DIR}/docs/optimizer-rules.tsv")
     # The checked-in RV64 storage table must match its generator and pinned inputs.
     add_test(NAME air_generated_rv64_storage_opcodes
       COMMAND "${Python3_EXECUTABLE}" -B
@@ -1754,19 +1743,9 @@ if(AIR_BUILD_TESTS)
   # The same oracle over the checked-in snapshot: this is the embedding the
   # Python-free C bootstrap consumes, so it must stay executable, not just
   # textually current.
-  add_executable(test_air_integer_rhs_rules_bootstrap tests/test_integer_rhs_rules.c)
-  target_link_libraries(test_air_integer_rhs_rules_bootstrap PRIVATE AIR::headers)
-  target_compile_definitions(test_air_integer_rhs_rules_bootstrap PRIVATE
-    AIR_RULES_STATS=1 AIR_FORCE_BOOTSTRAP_RULES=1)
-  add_test(NAME air_integer_rhs_rules_bootstrap COMMAND test_air_integer_rhs_rules_bootstrap)
   add_executable(test_air_integer_identity_rules tests/test_integer_identity_rules.c)
   target_link_libraries(test_air_integer_identity_rules PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_integer_identity_rules COMMAND test_air_integer_identity_rules)
-  add_executable(test_air_integer_identity_rules_bootstrap tests/test_integer_identity_rules.c)
-  target_link_libraries(test_air_integer_identity_rules_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
-  target_compile_definitions(test_air_integer_identity_rules_bootstrap PRIVATE
-    AIR_FORCE_BOOTSTRAP_RULES=1)
-  add_test(NAME air_integer_identity_rules_bootstrap COMMAND test_air_integer_identity_rules_bootstrap)
   add_executable(test_air_scalar_rule_fuzz tests/test_scalar_rule_fuzz.c)
   target_link_libraries(test_air_scalar_rule_fuzz PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_scalar_rule_fuzz COMMAND test_air_scalar_rule_fuzz)
@@ -1782,44 +1761,18 @@ if(AIR_BUILD_TESTS)
   target_link_libraries(test_air_rule_differential PRIVATE ${AIR_TEST_LIBRARY})
   target_compile_definitions(test_air_rule_differential PRIVATE AIR_RULES_STATS=1)
   add_test(NAME air_rule_differential COMMAND test_air_rule_differential)
-  add_executable(test_air_rule_differential_bootstrap tests/test_air_rule_differential.c)
-  target_link_libraries(test_air_rule_differential_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
-  target_compile_definitions(test_air_rule_differential_bootstrap PRIVATE
-    AIR_FORCE_BOOTSTRAP_RULES=1 AIR_RULES_STATS=1)
-  add_test(NAME air_rule_differential_bootstrap COMMAND test_air_rule_differential_bootstrap)
-  if(TARGET air_generate_rewrite_rules)
-    # The harness is deterministic. Both embeddings must print the same
-    # decisions (rule count, case count, firing count and every PASS line).
-    add_test(NAME air_rule_embedding_differential
-      COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_rule_decisions.py"
-        "$<TARGET_FILE:test_air_rule_differential>"
-        "$<TARGET_FILE:test_air_rule_differential_bootstrap>")
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME air_rule_decision_oracle COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_rule_decisions.py" "$<TARGET_FILE:test_air_rule_differential>" "${CMAKE_CURRENT_SOURCE_DIR}/tests/optimizer_rule_decisions.txt")
   endif()
   add_executable(test_air_x64_target_rules tests/test_x64_target_rules.c)
   target_link_libraries(test_air_x64_target_rules PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_x64_target_rules COMMAND test_air_x64_target_rules)
-  add_executable(test_air_x64_target_rules_bootstrap tests/test_x64_target_rules.c)
-  target_link_libraries(test_air_x64_target_rules_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
-  target_compile_definitions(test_air_x64_target_rules_bootstrap PRIVATE
-    AIR_FORCE_BOOTSTRAP_RULES=1)
-  add_test(NAME air_x64_target_rules_bootstrap COMMAND test_air_x64_target_rules_bootstrap)
   add_executable(test_air_risc_target_rules tests/test_risc_target_rules.c)
   target_link_libraries(test_air_risc_target_rules PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_risc_target_rules COMMAND test_air_risc_target_rules)
-  add_executable(test_air_risc_target_rules_bootstrap tests/test_risc_target_rules.c)
-  target_link_libraries(test_air_risc_target_rules_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
-  target_compile_definitions(test_air_risc_target_rules_bootstrap PRIVATE
-    AIR_FORCE_BOOTSTRAP_RULES=1)
-  add_test(NAME air_risc_target_rules_bootstrap COMMAND test_air_risc_target_rules_bootstrap)
   add_executable(test_air_s390x_target_rules tests/test_s390x_target_rules.c)
   target_link_libraries(test_air_s390x_target_rules PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_s390x_target_rules COMMAND test_air_s390x_target_rules)
-  add_executable(test_air_s390x_target_rules_bootstrap tests/test_s390x_target_rules.c)
-  target_link_libraries(test_air_s390x_target_rules_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
-  target_compile_definitions(test_air_s390x_target_rules_bootstrap PRIVATE
-    AIR_FORCE_BOOTSTRAP_RULES=1)
-  add_test(NAME air_s390x_target_rules_bootstrap COMMAND test_air_s390x_target_rules_bootstrap)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
      CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     add_executable(air_target_rule_qemu_gen tests/target_rule_qemu_gen.c)
@@ -1863,10 +1816,6 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_cfg_optin tests/test_air_cfg_optin.c)
   target_link_libraries(test_air_cfg_optin PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_cfg_optin COMMAND test_air_cfg_optin)
-  add_executable(test_air_cfg_optin_bootstrap tests/test_air_cfg_optin.c)
-  target_link_libraries(test_air_cfg_optin_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
-  target_compile_definitions(test_air_cfg_optin_bootstrap PRIVATE AIR_FORCE_BOOTSTRAP_RULES=1)
-  add_test(NAME air_cfg_optin_bootstrap COMMAND test_air_cfg_optin_bootstrap)
   add_executable(test_air_cfg_thread tests/test_air_cfg_thread.c)
   target_link_libraries(test_air_cfg_thread PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_cfg_thread COMMAND test_air_cfg_thread)
@@ -1900,77 +1849,24 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_cfg_effects tests/test_air_cfg_effects.c)
   target_link_libraries(test_air_cfg_effects PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_cfg_effects COMMAND test_air_cfg_effects)
-  add_executable(test_air_cfg_effects_bootstrap tests/test_air_cfg_effects.c)
-  target_link_libraries(test_air_cfg_effects_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
-  target_compile_definitions(test_air_cfg_effects_bootstrap PRIVATE AIR_FORCE_BOOTSTRAP_RULES=1)
-  add_test(NAME air_cfg_effects_bootstrap COMMAND test_air_cfg_effects_bootstrap)
   add_executable(test_air_cfg_repeated_join tests/test_air_cfg_repeated_join.c)
   target_link_libraries(test_air_cfg_repeated_join PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_cfg_repeated_join COMMAND test_air_cfg_repeated_join)
-  add_executable(test_air_cfg_repeated_join_bootstrap tests/test_air_cfg_repeated_join.c)
-  target_link_libraries(test_air_cfg_repeated_join_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
-  target_compile_definitions(test_air_cfg_repeated_join_bootstrap PRIVATE AIR_FORCE_BOOTSTRAP_RULES=1)
-  add_test(NAME air_cfg_repeated_join_bootstrap COMMAND test_air_cfg_repeated_join_bootstrap)
   add_executable(test_air_cfg_deep_oracle tests/test_air_cfg_deep_oracle.c)
   target_link_libraries(test_air_cfg_deep_oracle PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_cfg_deep_oracle COMMAND test_air_cfg_deep_oracle)
-  add_executable(test_air_cfg_deep_oracle_bootstrap tests/test_air_cfg_deep_oracle.c)
-  target_link_libraries(test_air_cfg_deep_oracle_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
-  target_compile_definitions(test_air_cfg_deep_oracle_bootstrap PRIVATE AIR_FORCE_BOOTSTRAP_RULES=1)
-  add_test(NAME air_cfg_deep_oracle_bootstrap COMMAND test_air_cfg_deep_oracle_bootstrap)
   add_executable(test_air_cfg_transfer tests/test_air_cfg_transfer.c)
   target_link_libraries(test_air_cfg_transfer PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_cfg_transfer COMMAND test_air_cfg_transfer)
-  add_executable(test_air_cfg_transfer_bootstrap tests/test_air_cfg_transfer.c)
-  target_link_libraries(test_air_cfg_transfer_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
-  target_compile_definitions(test_air_cfg_transfer_bootstrap PRIVATE AIR_FORCE_BOOTSTRAP_RULES=1)
-  add_test(NAME air_cfg_transfer_bootstrap COMMAND test_air_cfg_transfer_bootstrap)
   add_executable(test_air_dom_gvn tests/test_air_dom_gvn.c)
   target_link_libraries(test_air_dom_gvn PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_dom_gvn COMMAND test_air_dom_gvn)
   add_executable(test_air_cfg_slot_join tests/test_air_cfg_slot_join.c)
   target_link_libraries(test_air_cfg_slot_join PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_cfg_slot_join COMMAND test_air_cfg_slot_join)
-  add_executable(test_air_cfg_slot_join_bootstrap tests/test_air_cfg_slot_join.c)
-  target_link_libraries(test_air_cfg_slot_join_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
-  target_compile_definitions(test_air_cfg_slot_join_bootstrap PRIVATE AIR_FORCE_BOOTSTRAP_RULES=1)
-  add_test(NAME air_cfg_slot_join_bootstrap COMMAND test_air_cfg_slot_join_bootstrap)
   add_executable(test_air_cfg_bridge_branch tests/test_air_cfg_bridge_branch.c)
   target_link_libraries(test_air_cfg_bridge_branch PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_cfg_bridge_branch COMMAND test_air_cfg_bridge_branch)
-  add_executable(test_air_cfg_bridge_branch_bootstrap tests/test_air_cfg_bridge_branch.c)
-  target_link_libraries(test_air_cfg_bridge_branch_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
-  target_compile_definitions(test_air_cfg_bridge_branch_bootstrap PRIVATE AIR_FORCE_BOOTSTRAP_RULES=1)
-  add_test(NAME air_cfg_bridge_branch_bootstrap COMMAND test_air_cfg_bridge_branch_bootstrap)
-  if(TARGET air_generate_rewrite_rules)
-    get_target_property(AIR_RULE_PYTHON air_optimizer_rule_adapter AIR_RULE_PYTHON)
-    get_target_property(AIR_RULE_OUTPUT air_optimizer_rule_adapter AIR_RULE_OUTPUT)
-    add_test(NAME air_rewrite_generator COMMAND "${AIR_RULE_PYTHON}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_optimizer_rule_generator.py"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_optimizer_rules.py"
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/rules/optimizer.airrule"
-      "${CMAKE_CURRENT_SOURCE_DIR}/include/air/bootstrap/rewrite_cfg.h"
-      "${AIR_RULE_OUTPUT}/rewrite_cfg.h")
-    add_test(NAME air_rewrite_inspector COMMAND "${AIR_RULE_PYTHON}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_optimizer_rule_inspector.py"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_optimizer_rules.py"
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/rules/optimizer.airrule")
-    # The repeated malformed-source checks share a Python process. Bound the
-    # whole test in case a parser regression stalls one in-process call.
-    set_tests_properties(air_rewrite_inspector PROPERTIES TIMEOUT 600)
-    # The checked snapshots are the Python-free fallback: fail immediately
-    # when they drift from the source instead of at a later consumer build.
-    add_test(NAME air_rewrite_bootstrap_current COMMAND "${AIR_RULE_PYTHON}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_optimizer_rules.py"
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/rules/optimizer.airrule"
-      "${CMAKE_CURRENT_SOURCE_DIR}/include/air/bootstrap"
-      --check
-      --x64-div-packets
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/rules/drafts/x64-registers.airrule"
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/rules/drafts/x64-register-cohort.airrule"
-      --frame-reload-draft
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/rules/drafts/private-frame-load-reuse.airrule")
-  endif()
   add_executable(test_air_sched tests/test_air_sched.c)
   target_link_libraries(test_air_sched PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_sched COMMAND test_air_sched)
@@ -2353,10 +2249,6 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_demand_bits_experiment tests/test_air_demand_bits_experiment.c)
   target_link_libraries(test_air_demand_bits_experiment PRIVATE ${AIR_TEST_LIBRARY})
   add_test(NAME air_demand_bits_experiment COMMAND test_air_demand_bits_experiment)
-  add_executable(test_air_local_bootstrap tests/test_air_local.c)
-  target_link_libraries(test_air_local_bootstrap PRIVATE ${AIR_TEST_LIBRARY})
-  target_compile_definitions(test_air_local_bootstrap PRIVATE AIR_FORCE_BOOTSTRAP_RULES=1)
-  add_test(NAME air_local_bootstrap COMMAND test_air_local_bootstrap)
 
   # Original Dyalog-referenced dense APL prototype frontend (`apl/`) targeting AIR.
   add_library(airpl_core STATIC
@@ -2454,22 +2346,15 @@ if(AIR_BUILD_TESTS)
       COMMAND "${Python3_EXECUTABLE}" "${AIR_MONOREPO_TOOLS}/gen_aarch64_guest_rows.py" --check)
   endif()
 
-  # One label for the bootstrap-embedding gate CI runs: every executed snapshot
-  # variant, the cross-embedding decision comparison, and the snapshot drift
-  # check. New *_bootstrap tests join it automatically.
-  get_property(air_registered_tests DIRECTORY PROPERTY TESTS)
-  foreach(air_test IN LISTS air_registered_tests)
-    if(air_test MATCHES "_bootstrap$" OR
-       air_test STREQUAL "air_rule_embedding_differential" OR
-       air_test STREQUAL "air_rewrite_bootstrap_current")
-      set_property(TEST "${air_test}" APPEND PROPERTY LABELS airrules_embedding)
-    endif()
-  endforeach()
+  if(Python3_Interpreter_FOUND)
+    set_tests_properties(air_rule_inventory air_rule_decision_oracle PROPERTIES LABELS optimizer_rules)
+  endif()
+  set_tests_properties(air_rule_differential PROPERTIES LABELS optimizer_rules)
   # Keep assert() active in test executables even in Release (-DNDEBUG).
   # Many tests express every check as an assertion, and a producer whose only
   # write is inside assert() otherwise exits successfully with an empty
   # artifact. Product targets keep the build type's flags.
-  set(AIR_PRODUCT_TARGETS air air_test_shared air_headers air_optimizer_rule_adapter
+  set(AIR_PRODUCT_TARGETS air air_test_shared air_headers
     aircc_posit aircc_host_allocator airc aircc airc23-fe airc23_wasi_core airc23_native_core airc23_fe_embedded airfmt airpl_core airpl)
   get_property(air_directory_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
   foreach(air_target IN LISTS air_directory_targets)

@@ -307,9 +307,5 @@ static inline bool air_cfg_commit_loop_test(AirFunction *f, AirAllocation *a,
 }
 
 #define AIR_REWRITE_CFG_LOOP_TEST 1
-#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
 #include <air/rules/rewrite_cfg_optin.h>
-#else
-#include "bootstrap/rewrite_cfg_optin.h"
-#endif
 #undef AIR_REWRITE_CFG_LOOP_TEST
