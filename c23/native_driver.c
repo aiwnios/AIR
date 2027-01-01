@@ -1669,6 +1669,7 @@ static void help(void) {
          "  --[no-]air-call-affinity                 Prefer outgoing SysV integer argument registers (opt-in)\n"
          "  --[no-]air-graph-labels                  Admit verified computed-goto labels when graph allocation is on (opt-in)\n"
          "  --air-freestanding-memory               Use bundled memory/string ABI (-ffreestanding, x64 SysV user mode)\n"
+         "  --[no-]air-native-bulk-memory             Native target-wide bulk memory loops (off by default)\n"
          "  --[no-]air-fixed-memory-builtins        Native x86-64 fixed-size explicit memory builtins (off by default)\n"
          "  --[no-]air-unroll-jam            Pair independent rows in small nested loops (x64 SysV aggressive, opt-in)\n"
          "  --[no-]air-cross-snapshots       Reuse scalar cross-SSA block snapshots (opt-in)\n"

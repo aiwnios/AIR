@@ -9,6 +9,19 @@ static CV cmemload(CL *c,Type *t,CV base,CV offset,SrcLoc at){
 static void cmemstore(CL *c,Type *t,CV base,CV offset,CV value,SrcLoc at){
   CV p=cptroff(c,base,offset,at);cstore(c,t,p,value,at);
 }
+/* Select width from the actual function's ISA contract, not host CPUID.
+   The ordinary scalar loop is also the exact tail and unsuitable-ISA fallback.
+   All wide copies/fills use the existing typed register-SIMD path, including
+   the 64-byte AIR_SVEC representation used by the counted-loop vectorizer. */
+static unsigned cmem_vector_width(CL *c,bool vol) {
+  if(vol||!(c->m->memory_builtin_policy&CIR_MEMORY_NATIVE_BULK)||!c->fn||
+     c->fn->type->ms_abi||c->fn->type->preserve_none) return 0;
+  unsigned feat=fn_vector_features(c->m->x64_vector_base,fe_var_attrs(c->fn));
+  if(feat&(1u<<FE_XF_AVX512F))return 64;
+  if(feat&(1u<<FE_XF_AVX2))return 32;
+  return 0;
+}
+
 static void cmemloop(CL *c,CV dst,CV other,CV n,bool set,bool backward,bool vol,SrcLoc at,CB done){
   CV left=ctmp(c,c->u64,at);
   cstore(c,c->u64,left,n,at);
@@ -19,20 +32,40 @@ static void cmemloop(CL *c,CV dst,CV other,CV n,bool set,bool backward,bool vol,
     CV replicate=cint(c,c->u64,UINT64_C(0x0101010101010101),at);
     repeated=cbinary(c,X_MUL,c->u64,b,replicate,at);
   }
-  CB tests[]={cblock(c),cblock(c)},bodies[]={cblock(c),cblock(c)};
+  unsigned wide=cmem_vector_width(c,vol);
+  CB tests[3],bodies[3];
+  unsigned widths[3],passes=0;
+  if(wide)widths[passes++]=wide;
+  widths[passes++]=8;widths[passes++]=1;
+  for(unsigned j=0;j<passes;j++)tests[j]=cblock(c);
+  for(unsigned j=0;j<passes;j++)bodies[j]=cblock(c);
   cjump(c,tests[0],at);
-  for(unsigned pass=0;pass<2;pass++){
-    Type *t=pass?c->u8:word;
+  for(unsigned pass=0;pass<passes;pass++){
+    unsigned width=widths[pass];
+    Type *t=width==1?c->u8:word;
     if(vol){Type *q=fe_alloc(sizeof(*q));*q=*t;q->is_volatile=true;t=q;}
     cplace(c,tests[pass],at);
-    CV left_now=cload(c,c->u64,left,at),stride=cint(c,c->u64,t->size,at);
+    CV left_now=cload(c,c->u64,left,at),stride=cint(c,c->u64,width,at);
     CV remains=cbinary(c,X_GE,c->u64,left_now,stride,at);
-    cbranch(c,remains,bodies[pass],pass?done:tests[1],at);
+    cbranch(c,remains,bodies[pass],pass+1==passes?done:tests[pass+1],at);
     cplace(c,bodies[pass],at);
     CV after=cbinary(c,X_SUB,c->u64,left_now,stride,at);
     CV offset=backward?after:cbinary(c,X_SUB,c->u64,n,left_now,at);
-    CV value=set?(pass?other:repeated):cmemload(c,t,other,offset,at);
-    cmemstore(c,t,dst,offset,value,at);
+    if(width>8){
+      CV d=cptroff(c,dst,offset,at);
+      CirType vec={.kind=CIR_AGG,.size=width,.align=1};
+      CV value;
+      if(set)
+        value=ci(c,(CirInst){.op=CIR_VECTOR_SPLAT,.type=vec,.a=repeated,.imm=8,.loc=at});
+      else {
+        CV src=cptroff(c,other,offset,at);
+        value=ci(c,(CirInst){.op=CIR_VECTOR_MEM,.type=vec,.a=src,.loc=at});
+      }
+      ci(c,(CirInst){.op=CIR_VECTOR_MEM,.a=d,.b=value,.hi=width,.loc=at});
+    }else{
+      CV value=set?(width==1?other:repeated):cmemload(c,t,other,offset,at);
+      cmemstore(c,t,dst,offset,value,at);
+    }
     cstore(c,c->u64,left,after,at);cjump(c,tests[pass],at);
   }
 }
@@ -201,7 +234,7 @@ static CV cmemory_builtin(CL *c,const Expr *e){
   }
   if(known&&!size)return op==BM_CMP?cint(c,c->sint,0,at):is_void?0:a;
   if(op==BM_CMP)return c->m->freestanding_memory?cmemory_runtime(c,BM_CMP,a,b,n,at):cmemcompare(c,a,b,n,at);
-  if(c->m->fixed_memory_builtins&&known){
+  if((c->m->memory_builtin_policy&CIR_MEMORY_FIXED_BUILTINS)&&known){
     if(op==BM_MOVE && size<=CMEM_SNAPSHOT_MAX){
       cmemmove_snapshot(c,a,b,(unsigned)size,at);return a;
     }

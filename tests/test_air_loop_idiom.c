@@ -414,7 +414,25 @@ static void test_compare(void) {
   rejects(&x, l.head);
 }
 
+static void test_repeated_payload(void) {
+  unsigned b = 0;
+  for (unsigned byte = 0; byte < 256; byte++)
+    for (unsigned width = 1; width <= 8; width++) {
+      uint64_t pattern = air_small_fill_word(byte);
+      assert(air_small_fill_byte(pattern, width, &b) && b == byte);
+      for (unsigned j = 0; j < 8; j++) {
+        uint64_t changed = pattern ^ (UINT64_C(1) << (j*8));
+        if (width == 1) assert(air_small_fill_byte(changed, width, &b));
+        else if (j < width) assert(!air_small_fill_byte(changed, width, &b));
+        else assert(air_small_fill_byte(changed, width, &b) && b == byte);
+      }
+    }
+  assert(!air_small_fill_byte(0, 0, &b));
+  assert(!air_small_fill_byte(0, 9, &b));
+}
+
 int main(void) {
+  test_repeated_payload();
   test_positive();
   test_reject();
   test_compare();

@@ -832,6 +832,12 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_fixed_memory_freestanding COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/fixed_memory_builtins.py"
         "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+      add_test(NAME air_c23_native_bulk_memory COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_bulk_memory.py"
+        "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+      add_test(NAME air_c23_started_fill COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/started_fill.py"
+        "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     endif()
     add_test(NAME air_c23_native_memory_builtins COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/memory-native/check.sh"

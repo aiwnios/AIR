@@ -334,6 +334,7 @@ typedef struct {
 } CirLLVMCallShape;
 typedef enum { CIR_BYTES_UNKNOWN, CIR_BYTES_LITTLE,
   CIR_BYTES_BIG } CirByteOrder;
+enum { CIR_MEMORY_FIXED_BUILTINS = 1u, CIR_MEMORY_NATIVE_BULK = 2u };
 typedef struct {
   CirFn **fns;
   size_t len, cap;
@@ -365,7 +366,7 @@ typedef struct {
   bool fp_contract_private_array; /* bounded native x64 scalar contraction */
   bool fp_contract_vector; /* source permits nontrapping contraction of indexed expressions */
   bool freestanding_memory; /* explicit out-of-line memory ABI; native ELF only */
-  bool fixed_memory_builtins; /* native x86-64 opt-in; compiler option, not serialized */
+  uint8_t memory_builtin_policy; /* CIR_MEMORY_*; compiler option, not serialized */
   bool optimize_switches, merge_switch_returns;
   bool inline_constant_dispatch; /* native source-only opt-in */
   bool inline_branchy; /* experimental direct branch-only leaves */
