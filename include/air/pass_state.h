@@ -14,7 +14,7 @@
  * checks (-Wall -Wextra -Werror=unused-function) compile cleanly. */
 #pragma once
 
-#include "block_flow.h"
+#include "flow_projection.h"
 #include "block_loop_info.h"
 #include "block_aa.h"
 #include "x64_region_freq.h"
@@ -471,16 +471,31 @@ static inline uint8_t air_ps_known_flags(const AirKnownState *ks, unsigned id) {
  * Shared Lazy Analysis Cache (AirPassState)
  * ------------------------------------------------------------------------- */
 
+/* Both pointees live in the caller's lowering result until the synchronous
+ * pipeline returns. The source index may move exactly once on identity
+ * handoff. No heap object or larger public pass state is needed. */
+typedef struct {
+  AirFlow *source;
+  const AirFlowRemap *remap;
+} AirFlowPending;
+
+/* Nonzero normally means a stale value map. The pending state cannot
+ * coexist with a valid graph; legacy getters already clear this byte when
+ * a graph is built. No new bit escapes in the public validity mask. */
+enum { AIR_FLOW_PENDING = 2 };
 typedef struct AirPassState {
   const AirFunction *f;
   uint32_t valid;            /* bitmask of AIR_CACHE_* */
   uint32_t flow_vcap;        /* nv capacity allocated inside flow.block[] */
   uint8_t  flow_compressed;  /* 1 if flow uses synthetic compressed JMPI hub */
   uint8_t  flow_has_indirect;/* 1 if flow includes indirect JMPI targets */
-  uint8_t  flow_values_dirty;/* 1 if AIR_MUT_VALUES may have shifted value->block map */
+  uint8_t  flow_values_dirty;/* 1: stale value map; 2: borrowing pending lowering */
   uint8_t  freq_consistent;  /* 1 if freq was built with consistent flow solver */
   AirAnalysis   analysis;
-  AirFlow       flow;
+  union {
+    AirFlow flow;                   /* default active member */
+    const AirFlowPending *pending;  /* only while flow_values_dirty == AIR_FLOW_PENDING */
+  };
   AirLoopInfo   loops;
   AirAaFacts    aa;
   AirKnownState known;
@@ -498,8 +513,18 @@ static inline void air_pass_state_init(AirPassState *ps, const AirFunction *f) {
   ps->f = f;
 }
 
+/* Leave a real empty AirFlow before any ordinary free/rebind operation.
+ * Dropping a recipe never owns/frees the producer's graph or arrays. */
+static inline void air_ps_drop_pending_flow(AirPassState *ps) {
+  if (ps->flow_values_dirty == AIR_FLOW_PENDING) {
+    ps->flow_values_dirty = 0;
+    ps->flow = (AirFlow){0};
+  }
+}
+
 static inline void air_pass_state_dispose(AirPassState *ps) {
   if (!ps) return;
+  air_ps_drop_pending_flow(ps);
   air_analysis_free(&ps->analysis);
   air_loop_info_free(&ps->loops);
   air_flow_free(&ps->flow);
@@ -528,6 +553,7 @@ static inline void air_pass_invalidate(AirPassState *ps, unsigned mut_mask) {
     ps->valid &= ~(uint32_t)(AIR_CACHE_ANALYSIS | AIR_CACHE_KNOWN);
   }
   if (mut_mask & AIR_MUT_CFG) {
+    air_ps_drop_pending_flow(ps);
     /* Preserve object-level AA provenance across CFG-only edits. */
     ps->valid &= ~(uint32_t)(AIR_CACHE_FLOW | AIR_CACHE_LOOPS |
                              AIR_CACHE_FREQ | AIR_CACHE_ANALYSIS |
@@ -544,9 +570,30 @@ static inline void air_pass_invalidate(AirPassState *ps, unsigned mut_mask) {
 static inline void air_pass_state_rebind(AirPassState *ps, const AirFunction *f) {
   if (!ps) return;
   if (ps->f == f) return;
+  air_ps_drop_pending_flow(ps);
   ps->f = f;
   ps->valid = 0;
   ps->flow_values_dirty = 0;
+}
+
+/* Install only after successful canonical destruction. Transfer the final
+ * borrowed input graph to the lowering owner if SSA did not replace it;
+ * otherwise drop the now-obsolete pre-SSA graph. Value-dependent analyses
+ * must not cross this boundary. */
+static inline void air_ps_defer_lowering(AirPassState *ps, const AirFunction *out,
+                                         const AirFlowPending *p) {
+  air_ps_drop_pending_flow(ps);
+  air_pass_state_rebind(ps, out);
+  if (p->source->off) {
+    air_flow_free(&ps->flow);
+    ps->flow_vcap = 0;
+  } else {
+    *p->source = ps->flow;
+    ps->flow = (AirFlow){0};
+  }
+  ps->valid = 0;
+  ps->pending = p;
+  ps->flow_values_dirty = AIR_FLOW_PENDING;
 }
 
 /* Validate exact edge ordinals against the old CSR. An enlarged value map
@@ -581,6 +628,39 @@ static inline int air_ps_flow_check_edges(AirFlow *g, const AirFunction *f,
   return 1;
 }
 
+/* Once the exact ordered topology was checked, grow only the value-map
+ * slab. CSR destinations/predecessors, dominators, SCCs and dominance
+ * intervals are separately allocated and use block IDs, not slab pointers.
+ * The worklist is idle and scratch marks are reset. Failure changes nothing. */
+static inline int air_ps_flow_grow_value_map(AirPassState *ps, const AirFunction *f) {
+  if (!ps || !f || !(ps->valid & AIR_CACHE_FLOW)) return 0;
+  AirFlow *g = &ps->flow;
+  unsigned n = g->n, nv = f->nv;
+  if (nv > AIR_MAX_VALUES) return 0;
+  size_t words = (size_t)4u*n + 2u + nv + ((2u*n+3u)/4u);
+  uint32_t *slab = calloc(words, sizeof *slab);
+  if (!slab) return 0;
+  AirFlow next = *g;
+  next.off = slab;
+  next.roff = next.off + n + 1u;
+  next.block = next.roff + n + 1u;
+  next.queue = next.block + nv;
+  next.tail = next.queue + n;
+  next.queued = (uint8_t *)(next.tail + n);
+  next.reachable = next.queued + n;
+  memcpy(next.off, g->off, ((size_t)n+1u)*sizeof *g->off);
+  memcpy(next.roff, g->roff, ((size_t)n+1u)*sizeof *g->roff);
+  memcpy(next.reachable, g->reachable, n);
+  for(unsigned b=0;b<f->nb;b++)
+    for(unsigned i=f->block[b].start;i<f->block[b].end;i++)
+      next.block[i]=b;
+  free(g->off);
+  *g=next;
+  ps->flow_vcap=nv;
+  ps->flow_values_dirty=0;
+  return 1;
+}
+
 /* Lazy getter: AirAnalysis */
 static inline const AirAnalysis *air_ps_analysis(AirPassState *ps) {
   if (!ps || !ps->f) return NULL;
@@ -602,6 +682,8 @@ static inline const AirAnalysis *air_ps_analysis(AirPassState *ps) {
   return &ps->analysis;
 }
 
+static inline void air_ps_trace_summary(const AirPassState *ps, const char *tag);
+
 /* Lazy getter: indexed AirFlow (CSR + dominators + SCC).
  * When physical == 1, requires physical edges (no synthetic JMPI hub). */
 static inline AirFlow *air_ps_flow_targets(AirPassState *ps,
@@ -611,6 +693,22 @@ static inline AirFlow *air_ps_flow_targets(AirPassState *ps,
   const AirFunction *f = ps->f;
   int want_compressed = !physical && nt > 1;
   int want_indirect = nt > 0;
+  const AirFlowPending *pending = NULL;
+  if (ps->flow_values_dirty == AIR_FLOW_PENDING && ps->pending) {
+    pending = ps->pending;
+    air_ps_drop_pending_flow(ps);
+    const AirFlowRemap *m = pending->remap;
+    if (want_indirect || !pending->source->idom || f->nb != m->live+m->splits) {
+      pending = NULL;
+    } else if (!m->splits && m->live == pending->source->n) {
+      /* Existing dirty-map path verifies the actual final successor ordinals
+       * before reuse, growing only the value map when necessary. */
+      ps->flow = *pending->source;
+      *pending->source = (AirFlow){0};
+      ps->valid |= AIR_CACHE_FLOW;
+      ps->flow_values_dirty = 1;
+    }
+  }
   uint32_t keep = 0;
   if ((ps->valid & AIR_CACHE_FLOW) && ps->flow.idom &&
       ps->flow_has_indirect == (uint8_t)want_indirect &&
@@ -621,28 +719,40 @@ static inline AirFlow *air_ps_flow_targets(AirPassState *ps,
       ps->hit_by[AIR_CACHE_IDX_FLOW]++;
       return &ps->flow;
     }
-    if (f->nv <= ps->flow_vcap &&
+    if (ps->flow.block && f->nv <= ps->flow_vcap &&
         air_ps_flow_check_edges(&ps->flow, f, ps->flow_vcap, targets, nt,
                                 ps->flow_compressed, 1)) {
       ps->flow_values_dirty = 0;
+      if (pending) air_ps_trace_summary(ps, "canon-identity");
       ps->hits++;
       ps->hit_by[AIR_CACHE_IDX_FLOW]++;
       return &ps->flow;
     }
-    /* The structure still lives at &ps->flow after a rebuild. A larger
-     * contiguous value map needs a new slab, but ordinal-indexed loop/freq
-     * facts remain valid if every ordered successor is unchanged. */
-    if (f->nv > ps->flow_vcap && want_compressed == ps->flow_compressed &&
-        (ps->valid & (AIR_CACHE_LOOPS | AIR_CACHE_FREQ)) &&
-        air_ps_flow_check_edges(&ps->flow, f, 0, targets, nt, want_compressed, 0))
+    /* An enlarged map does not invalidate topology. Reuse the exact CSR
+     * and indexed graph after the same ordered successor check. Loop/freq
+     * cache eligibility is unchanged; on allocation failure use the old
+     * full rebuild fallback without corrupting any owned pointer. */
+    if ((!ps->flow.block || f->nv > ps->flow_vcap) && want_compressed == ps->flow_compressed &&
+        air_ps_flow_check_edges(&ps->flow, f, 0, targets, nt, want_compressed, 0)) {
+      if (air_ps_flow_grow_value_map(ps, f)) {
+        if (pending) air_ps_trace_summary(ps, "canon-identity");
+        ps->hits++;
+        ps->hit_by[AIR_CACHE_IDX_FLOW]++;
+        return &ps->flow;
+      }
       keep = ps->valid & (AIR_CACHE_LOOPS | AIR_CACHE_FREQ);
+    }
   }
   /* Equal counts alone never establish equality: restore only facts whose
    * exact ordered graph was checked above, and only after a successful build. */
   air_flow_free(&ps->flow);
   ps->valid &= ~(uint32_t)(AIR_CACHE_FLOW | AIR_CACHE_LOOPS | AIR_CACHE_FREQ);
-  if (!air_flow_build_mode(f, &ps->flow, targets, nt, want_compressed) ||
-      !air_flow_index(&ps->flow)) {
+  int built = air_flow_build_mode(f, &ps->flow, targets, nt, want_compressed);
+  int projected = built && pending && pending->source->idom &&
+      air_flow_project_index(pending->source, pending->remap, &ps->flow);
+  /* Even a rejected projection uses the same actual CSR for full indexing.
+   * No scratch value/slot or graph from the producer enters the fallback. */
+  if (!built || (!projected && !air_flow_index(&ps->flow))) {
     air_flow_free(&ps->flow);
     ps->valid &= ~(uint32_t)(AIR_CACHE_LOOPS | AIR_CACHE_FREQ);
     return NULL;
@@ -652,8 +762,15 @@ static inline AirFlow *air_ps_flow_targets(AirPassState *ps,
   ps->flow_has_indirect = (uint8_t)(want_indirect != 0);
   ps->flow_values_dirty = 0;
   ps->valid |= AIR_CACHE_FLOW | keep;
-  ps->rebuilds++;
-  ps->rebuild_by[AIR_CACHE_IDX_FLOW]++;
+  if (projected) {
+    ps->hits++;
+    ps->hit_by[AIR_CACHE_IDX_FLOW]++;
+    air_ps_trace_summary(ps, pending->remap->splits ? "canon-split" : "canon-compact");
+  } else {
+    ps->rebuilds++;
+    ps->rebuild_by[AIR_CACHE_IDX_FLOW]++;
+    if (pending) air_ps_trace_summary(ps, "canon-fallback");
+  }
   return &ps->flow;
 }
 

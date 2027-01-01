@@ -325,7 +325,7 @@ static void test_known_bits_propagation(void) {
   air_pass_state_dispose(&ps);
 }
 
-/* 4. Value growth beyond flow_vcap safely rebuilds flow without OOB access. */
+/* 4. Value growth beyond flow_vcap preserves the exact indexed topology. */
 static void test_value_growth_and_rebind(void) {
   TestLoopFn t;
   make_loop_fn(&t);
@@ -345,11 +345,13 @@ static void test_value_growth_and_rebind(void) {
 
   /* Flow safely reallocates for nv=22 while preserving loop nest validity! */
   uint32_t r0 = ps.rebuilds;
+  const uint32_t *to = g->to, *idom = g->idom, *component = g->component;
   AirFlow *g2 = air_ps_flow(&ps);
   assert(g2 != NULL && ps.flow_vcap == 22 && g2->block[21] == 4);
-  assert(ps.rebuilds == r0 + 1);
+  assert(ps.rebuilds == r0);
+  assert(g2->to == to && g2->idom == idom && g2->component == component);
   assert((ps.valid & AIR_CACHE_LOOPS) != 0);
-  assert(air_ps_loops(&ps) != NULL && ps.rebuilds == r0 + 1);
+  assert(air_ps_loops(&ps) != NULL && ps.rebuilds == r0);
 
   /* Same edge count is not enough: a request that grows the slab and
    * redirects the latch to the exit has no backedge. Do not retain the old
@@ -553,13 +555,78 @@ static void test_indirect_derived_cache(void) {
   g = air_ps_flow_targets(&ps, targets, 2, 0);
   assert(g && ps.flow_compressed && g->n == t.f.nb + 1);
   to = g->to;
+  const unsigned *idom = g->idom;
+  t.v[21]=(AirValue){.op=AIR_NOP,.type=AIR_U64};
+  t.b[4].end=t.f.nv=22;
+  air_pass_invalidate(&ps,AIR_MUT_VALUES);
+  g=air_ps_flow_targets(&ps,targets,2,0);
+  assert(g&&g->to==to&&g->idom==idom&&ps.flow_compressed&&g->block[21]==4);
   assert(!air_ps_freq_mode(&ps, 1) && g->to == to);
   g = air_ps_flow_targets(&ps, targets, 2, 1);
   assert(g && !ps.flow_compressed && air_ps_freq_mode(&ps, 1));
+  const unsigned changed_targets[] = {2,4};
+  t.v[22]=(AirValue){.op=AIR_NOP,.type=AIR_U64};
+  t.b[4].end=t.f.nv=23;
+  air_pass_invalidate(&ps,AIR_MUT_VALUES);
+  g=air_ps_flow_targets(&ps,changed_targets,2,1);
+  assert(g&&g->to[0]==2&&g->to[1]==4&&g->block[22]==4);
+  assert(!(ps.valid&(AIR_CACHE_LOOPS|AIR_CACHE_FREQ)));
   air_pass_state_dispose(&ps);
 }
 
+/* No positional facts survive canonical destruction. Only a requested,
+ * exact post-lowering CFG may consume its borrowed graph projection. */
+static void test_deferred_lowering(void) {
+  for (unsigned mode = 0; mode < 6; mode++) {
+    AirBlock before[3] = {0}, after[4] = {0};
+    for (unsigned b = 0; b < 3; b++) {
+      before[b].start = b; before[b].end = b + 1u;
+    }
+    air_block_set_jnz(&before[0], 0, 1, 2);
+    before[1].exit = AIR_JMP; before[1].target = 2;
+    before[2].exit = AIR_RET;
+    memcpy(after, before, sizeof before);
+    air_block_set_jnz(&after[0], 0, 1, 3);
+    after[3] = (AirBlock){.start=3, .end=4, .exit=AIR_JMP, .target=2};
+    AirFunction a = {.block=before, .nb=3, .nv=3};
+    AirFunction b = {.block=after, .nb=4, .nv=4};
+    unsigned map[] = {0, 1, 2}, split[] = {4, 0, 0};
+    AirFlowRemap m = {map, split, 3, 1};
+    AirFlow source = {0};
+    AirFlowPending p = {&source, &m};
+    AirPassState ps;
+    air_pass_state_init(&ps, &a);
+    assert(air_ps_flow(&ps));
+    air_ps_defer_lowering(&ps, &b, &p);
+    assert(!ps.valid && ps.flow_values_dirty == AIR_FLOW_PENDING && source.idom);
+    air_pass_invalidate(&ps, AIR_MUT_VALUES | AIR_MUT_MEM);
+    if (mode == 0) {
+      air_pass_state_dispose(&ps); /* no demand */
+    } else if (mode == 1) {
+      air_pass_state_rebind(&ps, &a);
+      assert(!ps.flow.off && ps.flow_values_dirty == 0);
+    } else if (mode == 2) {
+      air_pass_invalidate(&ps, AIR_MUT_CFG);
+      assert(!ps.flow.off && ps.flow_values_dirty == 0);
+    } else if (mode == 3) {
+      assert(air_ps_flow(&ps) && ps.flow.idom[3] == 0);
+      assert(ps.rebuild_by[AIR_CACHE_IDX_FLOW] == 1); /* projected */
+    } else if (mode == 4) {
+      after[0].target = 2; /* equal count, different ordered successor */
+      assert(air_ps_flow(&ps) && ps.flow.to[1] == 2);
+      assert(ps.rebuild_by[AIR_CACHE_IDX_FLOW] == 2); /* ordinary index */
+    } else {
+      after[0] = before[0]; b.nb = b.nv = 3; m.splits = 0; split[0] = 0;
+      unsigned *original = source.idom;
+      assert(air_ps_flow(&ps) && !source.off && ps.flow.idom == original);
+    }
+    air_pass_state_dispose(&ps);
+    air_flow_free(&source);
+  }
+}
+
 int main(void) {
+  test_deferred_lowering();
   test_indirect_derived_cache();
   test_lazy_init_and_reuse();
   test_surgical_invalidation();

@@ -20,6 +20,20 @@ typedef struct {
   uint8_t *cyclic;
 } AirFlow;
 
+/* Produced by canonical destruction. block[] maps old reachable blocks in
+ * order (unreachable = AIR_FLOW_NONE); split[] maps a physical edge ordinal
+ * to its 1-based appended copy block (zero = direct). */
+typedef struct {
+  uint32_t *block, *split;
+  unsigned live, splits;
+} AirFlowRemap;
+
+static inline void air_flow_remap_free(AirFlowRemap *m) {
+  free(m->block);
+  free(m->split);
+  *m = (AirFlowRemap){0};
+}
+
 static inline void air_flow_free(AirFlow *w) {
   free(w->off);
   free(w->to);
@@ -350,12 +364,8 @@ static inline AirBlockId air_flow_eval(AirBlockId v, AirBlockId *parent, AirBloc
   return label[v];
 }
 
-static inline int air_flow_index(AirFlow *g) {
-  unsigned n = g->n, top = 0, count = 0, finished = 0;
-  if (!n || !g->to)
-  return 0;
-  if (g->idom)
-  return 1;
+static inline int air_flow_alloc_index(AirFlow *g) {
+  unsigned n = g->n;
   g->idom = calloc(7 * n + (n + 3) / 4, sizeof *g->idom);
   if (!g->idom)
   return 0;
@@ -367,6 +377,34 @@ static inline int air_flow_index(AirFlow *g) {
   g->leave = g->enter + n;
   g->cyclic = (uint8_t *)(g->leave + n);
   memset(g->idom, 255, 5 * n * sizeof *g->idom);
+  return 1;
+}
+
+static inline void air_flow_number_dom_tree(AirFlow *g) {
+  unsigned top = 0, n = g->n, *stack = g->queue;
+  memcpy(g->tail, g->child, n * sizeof *g->tail);
+  unsigned time = 1;
+  stack[top++] = 0;
+  while (top) {
+    unsigned k = stack[top - 1], v = g->tail[k];
+    if (v == AIR_FLOW_NONE) {
+      g->leave[k] = time;
+      top--;
+      continue;
+    }
+    g->tail[k] = g->next[v];
+    g->enter[v] = time++;
+    stack[top++] = v;
+  }
+}
+
+static inline int air_flow_index(AirFlow *g) {
+  unsigned n = g->n, top = 0, count = 0, finished = 0;
+  if (!n || !g->to)
+  return 0;
+  if (g->idom)
+  return 1;
+  if (!air_flow_alloc_index(g)) return 0;
   unsigned *vertex = malloc(6 * n * sizeof *vertex);
   if (!vertex) {
     free(g->idom);
@@ -426,20 +464,7 @@ static inline int air_flow_index(AirFlow *g) {
     g->next[k] = g->child[p];
     g->child[p] = k;
   }
-  memcpy(g->tail, g->child, n * sizeof *g->tail);
-  unsigned time = 1;
-  stack[top++] = 0;
-  while (top) {
-    unsigned k = stack[top - 1], v = g->tail[k];
-    if (v == AIR_FLOW_NONE) {
-      g->leave[k] = time;
-      top--;
-      continue;
-    }
-    g->tail[k] = g->next[v];
-    g->enter[v] = time++;
-    stack[top++] = v;
-  }
+  air_flow_number_dom_tree(g);
   /* Kosaraju reverse pass. Only single-entry cyclic components with one
    * outside predecessor get a hoist point. Irreducible regions stay cyclic. */
   while (finished) {

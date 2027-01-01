@@ -30,7 +30,8 @@ typedef struct {
 } X64RaSlice;
 static int x64_trial_schedule(AirFunction *f,AirAllocation *a,const AirSchedTarget *base,
                               AirSchedMode mode,AirCrossRequest *req,AirMachineCode *out,
-                              AirRelocs *relocs,int trace,AirPassState *ps) {
+                              AirRelocs *relocs,int trace,AirPassState *ps,
+                              const AirCrossSourceView *view) {
   AirSchedStats stats = {0};
   uint8_t *save = NULL;
   AirSchedResidency *pressure = NULL;
@@ -79,7 +80,7 @@ static int x64_trial_schedule(AirFunction *f,AirAllocation *a,const AirSchedTarg
     ps->flow_values_dirty = 0;
     else
     air_pass_invalidate(ps, AIR_MUT_CFG);
-    if (x64_cross_try_mode(f, req, out, relocs, 0, ps)) {
+    if (x64_cross_try_mode(f, req, out, relocs, 0, ps, view)) {
       if (trace) x64_trace_sched(f, stats, ps);
       ok = 1;
     }

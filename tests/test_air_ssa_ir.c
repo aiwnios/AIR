@@ -295,6 +295,8 @@ static void test_swap_phis(void) {
   air_ssa_free(&ssa);
 }
 
+#include "flow_projection_cases.h"
+
 /* 4. Critical edges: JNZ directly to phi join + SWITCH with duplicate target to phi join. */
 static void test_critical_edges(void) {
   uint8_t pf[] = {0, 0};
@@ -345,7 +347,10 @@ static void test_critical_edges(void) {
   assert(air_ssa_verify(&ssa));
 
   AirFunction out;
-  assert(air_ssa_destroy(&ssa, &out));
+  AirSsaLowering lower = {0};
+  assert(air_ssa_destroy_mapped(&ssa, &out, 0, &lower));
+  check_projection(&ssa.flow, &lower.cfg, &out);
+  air_ssa_lowering_free(&lower);
   assert(ssa.nsplits >= 2); /* b0->b3 (deduped) and b1->b3 critical edges split */
   check_roundtrip_all_targets(&f, &out);
 
@@ -482,6 +487,7 @@ int main(void) {
   test_diamond();
   test_nested_loops();
   test_swap_phis();
+  test_flow_projection_graphs();
   test_critical_edges();
   test_dead_phi_and_verify_negative();
   printf("test_air_ssa_ir: all tests passed\n");

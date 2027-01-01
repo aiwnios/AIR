@@ -115,9 +115,10 @@ static void x64_drop_write_only_frame(AirFunction *f) {
 /* Unified x64ra cross-block SSA allocator trial (scalar + 16/32/64B SIMD,
  * SysV + Win64, AOT + tiered JIT). */
 static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
-                              AirRelocs *relocs, int simd, AirPassState *ps) {
+                              AirRelocs *relocs, int simd, AirPassState *ps,
+                              const AirCrossSourceView *view) {
   AirCrossRequest trial = *request;
-  AirCross x = {.fp_mutable = !simd && f->is_aot ? f->v : NULL};
+  AirCross x = {.fp_mutable = !simd && f->is_aot ? f->v : NULL, .source_view = view};
   AirCrossLower l = {
     .project_hints = 1, .reuse_snapshots = air_cross_snapshot_enabled(f)
   };
@@ -247,7 +248,8 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
 }
 
 static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
-                         AirRelocs *relocs, int simd, AirPassState *ps) {
+                         AirRelocs *relocs, int simd, AirPassState *ps,
+                         const AirCrossSourceView *view) {
   if (simd ? !x64ra_requested_simd(f, request) : !x64ra_can_run_ex(f, 1)) return 0;
-  return x64_cross_try_mode(f, request, out, relocs, simd, ps);
+  return x64_cross_try_mode(f, request, out, relocs, simd, ps, view);
 }

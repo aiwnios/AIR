@@ -48,6 +48,7 @@ typedef struct {
   unsigned *head, *link, *order, *writes;
   uint8_t *read, *write, *live, *exposed;
   AirSsaFact *in, *out;
+  unsigned varying_work; /* exact forward queue charge, shared by every all-varying slot */
 } AirSsaWide;
 
 static void air_ssa_wide_free(AirSsaWide *w) {
@@ -56,7 +57,7 @@ static void air_ssa_wide_free(AirSsaWide *w) {
 static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
                              unsigned slot, unsigned *budget, AirSsaStats *stats) {
   unsigned n=w->graph.n, count=0, top=0;
-  int sparse=air_flow_sparse_dispatch(f),has_fact=!sparse;
+  int sparse=air_flow_sparse_dispatch(f),has_fact=0;
   /* A single write of an opaque result (e.g. a call or load) cannot
      rematerialize, and with an observed read its one store has no
      profitable predecessor-shadow to delete. Leaving it unchanged is safe
@@ -72,8 +73,7 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
     }
   }
   if(!air_flow_charge(budget,n)) return 0;
-  memset(w->graph.tail,0,n*sizeof *w->graph.tail); memset(w->in,0,n*sizeof *w->in);
-  memset(w->out,0,n*sizeof *w->out); memset(w->graph.queued,0,n);
+  memset(w->graph.tail,0,n*sizeof *w->graph.tail); memset(w->graph.queued,0,n);
   for(unsigned p=w->head[slot];p;p=w->link[p-1]) {
     unsigned i=p-1,k=w->graph.block[i];
     if (!air_flow_charge(budget,1)) return 0;
@@ -85,8 +85,25 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
     }
   }
   if (!count) return 1;
-  w->in[0].kind=AIR_SSA_VARYING;
-  if(has_fact)air_flow_push(&w->graph,&top,0);
+  /* With no known reaching definition, every reachable block has VARYING
+   * input/output in the ordinary forward solver. Each is popped once:
+   * PENDING changes to VARYING exactly once, including on loop backedges.
+   * Reuse the graph's exact work charge across slots rather than rebuilding
+   * identical in/out vectors. On budget shortage run the original traversal
+   * to preserve its intermediate charge and failure behavior. Sparse dispatch
+   * already has a distinct no-fact fast path; keep that policy unchanged. */
+  int all_varying=0;
+  if(!sparse&&!has_fact){
+    if(!w->varying_work)
+      for(unsigned k=0;k<n;k++)if(w->graph.reachable[k])
+        w->varying_work+=1u+w->graph.off[k+1]-w->graph.off[k];
+    all_varying=air_flow_charge(budget,w->varying_work);
+  }
+  if(!all_varying){
+    memset(w->in,0,n*sizeof *w->in); memset(w->out,0,n*sizeof *w->out);
+    w->in[0].kind=AIR_SSA_VARYING;
+    if(has_fact||!sparse)air_flow_push(&w->graph,&top,0);
+  }
   while(top) {
     unsigned k=w->graph.queue[--top]; w->graph.queued[k]=0;
     if(!air_flow_charge(budget,1+w->graph.off[k+1]-w->graph.off[k])) return 0;
@@ -100,14 +117,20 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
   }
   /* Reserve the remaining linear passes before mutating this slot. */
   if (!air_flow_charge(budget, n+count*2+w->graph.off[n])) return 0;
-  unsigned prev=UINT_MAX; AirSsaFact cur={0};
-  memset(w->live,0,n); memset(w->exposed,0,n); memset(w->graph.tail,0,n*sizeof *w->graph.tail);
+  unsigned prev=UINT_MAX; int seen_store=0; AirSsaFact cur={0};
+  /* The first scan already collected the exact last reachable store in
+   * each block. This rewrite changes only reads, not stores. Track whether
+   * the current block has seen its first store locally and keep the original
+   * tail map for backwards liveness. The sorted access list visits blocks
+   * in physical order, so enqueue each exposed block on its first read in
+   * exactly the old ascending-block order without a second full graph scan. */
+  memset(w->live,0,n);
   stats->slots++;
   for(unsigned p=0;p<count;p++) {
     unsigned i=w->order[p],k=w->graph.block[i]; AirValue *v=&f->v[i];
-    if(k!=prev) {cur=w->in[k]; prev=k;}
+    if(k!=prev) {cur=all_varying?(AirSsaFact){.kind=AIR_SSA_VARYING}:w->in[k];prev=k;seen_store=0;}
     if(v->op==AIR_VSET) {
-      cur=air_ssa_fact_indexed(f,AIR_SSA_DEF_BASE+i,NULL,0,w->writes); w->graph.tail[k]=i+1;
+      cur=air_ssa_fact_indexed(f,AIR_SSA_DEF_BASE+i,NULL,0,w->writes);seen_store=1;
     } else if(v->op==AIR_VGET) {
       if(cur.kind==AIR_SSA_KNOWN && cur.type==v->type &&
          (cur.root!=AIR_VGET ||
@@ -115,11 +138,10 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
         *v=(AirValue){.op=cur.root,.aux=cur.aux,.type=v->type,.imm=cur.imm,
                       .line=v->line,.debug_location=v->debug_location,.vec_bytes=v->vec_bytes};
         stats->folds++;
-      } else if(!w->graph.tail[k]) {w->exposed[k]=1;}
+      } else if(!seen_store&&!w->live[k]) {w->live[k]=1;w->graph.queue[top++]=k;}
     }
   }
   /* Pruned live-in propagation. If budget runs out, retain every store. */
-  for(unsigned k=0;k<n;k++) if(w->exposed[k]) {w->live[k]=1; w->graph.queue[top++]=k;}
   while(top) {
     unsigned k=w->graph.queue[--top];
     if(!air_flow_charge(budget,1+w->graph.roff[k+1]-w->graph.roff[k])) return 0;

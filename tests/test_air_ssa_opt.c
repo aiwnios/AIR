@@ -2147,6 +2147,10 @@ static void test_spl_terminal_store_literal(void) {
 }
 
 int main(void) {
+  /* The pre-PRE positional config must not inadvertently enable the new
+   * opt-in option when a consumer rebuilds with the installed header. */
+  AirSsaOptConfig legacy = {2, 1, 1, 1, 1, 1, 1};
+  assert(legacy.enable_frame_loop_cells == 1 && !legacy.enable_spl_mem_pre);
   test_spl_terminal_store_literal();
   test_spl_loop_memory_pre();
   test_spl_nested_loop_memory_pre();

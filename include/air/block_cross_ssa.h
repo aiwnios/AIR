@@ -31,6 +31,14 @@ typedef struct {
   uint32_t to, next;
 } AirCrossLink;
 typedef struct { unsigned id; AirValue old; } AirCrossFpUndo;
+/* Private analysis view: canonical destruction produces typed machine
+ * homes, not CIR identities. Keep the externally passed AirCrossRequest
+ * layout unchanged. The retained opaque prefix maps back to original
+ * producer slots; new SSA homes have no single source identity. */
+typedef struct {
+  unsigned canonical_slots, nopaque;
+  const uint32_t *opaque_orig;
+} AirCrossSourceView;
 typedef struct {
   AirFlow graph;
   /* Reachable-predecessor CSR, owned only when compaction removes edges.
@@ -47,6 +55,7 @@ typedef struct {
   uint64_t *fp_phi_bits;
   unsigned fp_phi_n;
   AirCrossRequest *request;
+  const AirCrossSourceView *source_view;
   AirCrossValue *value;
   AirCrossPhi *phi;
   AirCrossInput *input;
@@ -63,6 +72,30 @@ typedef struct {
   uint8_t *hoist_ext;
   unsigned nhoisted;
 } AirCross;
+
+/* Machine homes are eligible by their IR type; source identities are a
+ * separate fact. In particular, a coalesced SSA home has no CIR identity. */
+static inline const AirCrossSource *air_cross_source_at(const AirCross *x,
+                                                         unsigned slot) {
+  const AirCrossRequest *r = x->request;
+  const AirCrossSourceView *view = x->source_view;
+  if (view) {
+    if (!view->opaque_orig || slot >= view->nopaque || !view->opaque_orig[slot]) return NULL;
+    slot = view->opaque_orig[slot] - 1u;
+  }
+  return r->source && slot < r->count && r->source[slot].cir ? r->source + slot : NULL;
+}
+
+static inline int air_cross_slot_local(const AirCross *x, unsigned slot) {
+  const AirCrossRequest *r = x->request;
+  if (x->source_view) return slot < x->source_view->canonical_slots;
+  return r->source && slot < r->count && r->source[slot].local;
+}
+
+static inline int air_cross_canonical_type(AirType t) {
+  return t == AIR_I64 || t == AIR_U64 || t == AIR_I32 || t == AIR_U32 ||
+         t == AIR_F64 || t == AIR_F32 || t == AIR_BOOL;
+}
 
 /* A value may be assigned to several locals. Ask for the origin of
  * the particular definition/use, before following its canonical root. */
@@ -83,7 +116,11 @@ static inline const AirCrossSource *air_cross_origin(const AirCross *x, AirValue
       return NULL;
     slot = v->imm;
   }
-  return slot < x->request->count && x->eligible[slot] ? x->request->source + slot : NULL;
+  if (slot >= x->f->nvars || !x->eligible[slot]) return NULL;
+  if (!x->source_view)
+    return slot < x->request->count ? x->request->source + slot : NULL;
+  const AirCrossSource *source = air_cross_source_at(x, slot);
+  return source && source->type == x->f->vars[slot].type ? source : NULL;
 }
 
 static inline void air_cross_free(AirCross *x) {
@@ -186,8 +223,9 @@ static inline unsigned air_cross_export_writer(AirCross *x, unsigned a,
                                                 unsigned *reads) {
   const AirFunction *f = x->f;
   const AirFlow *g = &x->graph;
-  if (a >= x->request->count || !x->request->source[a].cir ||
-      x->request->source[a].local || f->vars[a].type == AIR_SVEC)
+  const AirCrossSource *source = air_cross_source_at(x, a);
+  if (x->source_view || !source || source->local ||
+      f->vars[a].type == AIR_SVEC)
     return 0;
   unsigned writer = 0, nr = 0;
   for (unsigned k = first; k; k = link[k - 1]) {
@@ -254,7 +292,8 @@ static inline int air_cross_place(AirCross *x) {
         x->request->direct_reads += reads;
       } else {
         mutable = 1;
-        if (a < x->request->count && x->request->source[a].cir && !x->request->source[a].local)
+        const AirCrossSource *source = air_cross_source_at(x, a);
+        if (source && !source->local && !x->source_view)
           ++x->request->direct_rejected;
       }
     }
@@ -324,7 +363,7 @@ static inline int air_cross_place(AirCross *x) {
               cross_cop_done = 1;
               for (unsigned a = 0; a < s; a++) {
                 if (!x->eligible[a] || !access[a] || (x->direct && x->direct[a])) continue;
-                if (a < x->request->count && x->request->source[a].local)
+                if (air_cross_slot_local(x, a))
                   x->request->promoted++;
                 uint64_t bit = UINT64_C(1) << (a & 63u);
                 unsigned wi = a >> 6;
@@ -387,7 +426,7 @@ static inline int air_cross_place(AirCross *x) {
       x->eligible[a] = 0;
       continue;
     }
-    if(a<x->request->count&&x->request->source[a].local)x->request->promoted++;
+    if (air_cross_slot_local(x, a)) x->request->promoted++;
     while (nd) {
       unsigned b = work[--nd];
       for (unsigned j = front[b]; j; j = df[j].next) {
@@ -883,11 +922,16 @@ static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCr
   x->edge = x->head + n;
   x->eligible = x->edge + e;
   r->direct_exports = r->direct_reads = r->direct_rejected = r->placement_steps = 0;
-  for (unsigned a = 0; a < r->count && a < f->nvars; a++)
-    x->eligible[a] = r->source[a].cir && r->source[a].type == f->vars[a].type;
+  if (x->source_view) {
+    for (unsigned a = 0; a < x->source_view->canonical_slots && a < f->nvars; a++)
+      x->eligible[a] = air_cross_canonical_type(f->vars[a].type);
+  } else {
+    for (unsigned a = 0; a < r->count && a < f->nvars; a++)
+      x->eligible[a] = r->source[a].cir && r->source[a].type == f->vars[a].type;
+  }
   /* Don't allocate a proof map or rescan access lists in functions with
    * only mutable or unsupported source slots. OOM keeps the old path. */
-  if (r->use_direct_exports && f->is_aot)
+  if (r->use_direct_exports && f->is_aot && !x->source_view)
     for (unsigned a = 0; a < r->count && a < f->nvars; a++)
       if (x->eligible[a] && !r->source[a].local && f->vars[a].type != AIR_SVEC) {
         x->direct = calloc(f->nvars, sizeof *x->direct);

@@ -23,8 +23,8 @@ typedef struct {
   int enable_mem_opt;      /* 1 = enabled */
   int enable_licm;         /* 1 = enabled */
   int enable_licm_loads;   /* 1 = hoist proven-safe loop-invariant loads */
-  int enable_spl_mem_pre; /* explicit structured region trial */
   int enable_frame_loop_cells; /* explicit native frame cell forwarding trial */
+  int enable_spl_mem_pre; /* explicit structured region trial; append for legacy initializers */
 } AirSsaOptConfig;
 
 typedef struct {
@@ -2322,13 +2322,14 @@ static inline int air_ssa_optimize(AirSsa *ssa, const AirSsaOptConfig *cfg,
  * Returns 1 when `out` holds newly allocated valid IR (release with
  * `air_ssa_destroy_free(out)`), or 0 when declined / unchanged (no output
  * allocated, caller keeps `f` intact). */
-static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,
+static inline int air_ssa_run_canonical_mapped(const AirFunction *f,
                                                  const AirSsaOptConfig *cfg,
                                                  AirFlow *borrowed_flow,
                                                  const AirAaFacts *borrowed_fa,
                                                  AirFunction *out,
                                                  AirSsaOptStats *stats_out,
-                                                 int *all_promoted_out) {
+                                                 int *all_promoted_out, AirSsaLowering *lower) {
+  if (lower) *lower = (AirSsaLowering){0};
   if (stats_out) *stats_out = (AirSsaOptStats){0};
   if (all_promoted_out) *all_promoted_out = 0;
   if (!f || !out || !f->is_aot || f->nb < 2u || f->nb > 4096u || f->nv > 32768u)
@@ -2348,7 +2349,7 @@ static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,
     return 0;
   }
   /* Only the read-only verifier separates the sealed witness from destruction. */
-  if (!air_ssa_destroy_impl(&ssa, out, freshly_pruned)) {
+  if (!air_ssa_destroy_mapped(&ssa, out, freshly_pruned, lower)) {
     air_ssa_free(&ssa);
     return 0;
   }
@@ -2360,6 +2361,7 @@ static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,
       !st.licm_hoists && !st.sccp_branches && !st.mem_stores_dead &&
       !(st.spl_mem_pre && out->nvars - f->nvars <= 2u) &&
       (out->nvars > 4u || st.gvn_reused == 0u)) {
+    air_ssa_lowering_free(lower);
     air_ssa_destroy_free(out);
     air_ssa_free(&ssa);
     return 0;
@@ -2370,6 +2372,7 @@ static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,
     if (out->nb == f->nb && ssa.nsplits == 0) {
       out->source_hints = f->source_hints;
     } else {
+      air_ssa_lowering_free(lower);
       air_ssa_destroy_free(out);
       air_ssa_free(&ssa);
       return 0;
@@ -2392,8 +2395,23 @@ static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,
     fprintf(stderr, "SSA_SPL_MEM_PRE loads=%u loop=%u blocks=%u->%u homes=%u->%u\n",
             st.spl_mem_pre, st.spl_mem_loop, f->nb, out->nb, f->nvars, out->nvars);
   if (stats_out) *stats_out = st;
+  if (lower && !ssa.borrowed_flow) {
+    lower->owned = ssa.flow;
+    ssa.flow = (AirFlow){0};
+  }
   air_ssa_free(&ssa);
   return 1;
+}
+
+static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,
+                                                 const AirSsaOptConfig *cfg,
+                                                 AirFlow *borrowed_flow,
+                                                 const AirAaFacts *borrowed_fa,
+                                                 AirFunction *out,
+                                                 AirSsaOptStats *stats_out,
+                                                 int *all_promoted_out) {
+  return air_ssa_run_canonical_mapped(f, cfg, borrowed_flow, borrowed_fa, out, stats_out,
+                                      all_promoted_out, NULL);
 }
 
 static inline int air_ssa_run_canonical(const AirFunction *f,

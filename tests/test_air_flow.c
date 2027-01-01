@@ -695,6 +695,39 @@ static void cross_loop(void) {
     assert(interpret(&l.out, i) == (i % 2 ? 73 : 31));
   air_cross_dispose(&l);
   air_cross_free(&x);
+  /* Canonical lowering carries a typed slot prefix independently from
+   * source identity. The surviving opaque slot maps to the original CIR
+   * identity, while two synthesized homes are deliberately anonymous. */
+  AirCrossSource producer[] = {{31,100,AIR_U64,1,64,1},
+                               {67,400,AIR_U64,0,64,1}};
+  uint32_t remap[] = {2};
+  AirCrossSourceView source_view = {3, 1, remap};
+  x.source_view = &source_view;
+  r = (AirCrossRequest){.source = producer, .count = 2,
+      .gvn = 1, .pre = 1, .use_direct_exports = 1};
+  assert(air_cross_build(&x, &f, &r) && r.phis == 3 && r.inputs == 9);
+  assert(r.promoted == 3 && !x.direct && !r.direct_exports);
+  for (unsigned p = 1; p <= x.np; p++) {
+    AirCrossPhi *phi = x.phi + p;
+    assert(air_cross_origin(&x, phi->id) == (phi->slot == 0 ? producer + 1 : NULL));
+  }
+  assert(air_cross_lower(&x, &l) && r.splits == 2);
+  for (unsigned i = 0; i < 32; i++)
+    assert(interpret(&l.out, i) == (i % 2 ? 73 : 31));
+  air_cross_dispose(&l);
+  air_cross_free(&x);
+  /* A source may be unavailable, or a later pass may append slots. Neither
+   * case can mint additional frontend IDs or change the admitted prefix. */
+  source_view = (AirCrossSourceView){.canonical_slots = 2};
+  x.source_view = &source_view;
+  r = (AirCrossRequest){.gvn = 1, .pre = 1};
+  assert(air_cross_build(&x, &f, &r) && x.eligible[0] && x.eligible[1] && !x.eligible[2]);
+  for (unsigned p = 1; p <= x.np; p++) assert(!air_cross_origin(&x, x.phi[p].id));
+  assert(air_cross_lower(&x, &l));
+  for (unsigned i = 0; i < 32; i++)
+    assert(interpret(&l.out, i) == (i % 2 ? 73 : 31));
+  air_cross_dispose(&l);
+  air_cross_free(&x);
   /* Borrow the very same full CSR for two trials. Its unreachable incoming
    * edge must not shorten/mutate the parent cache's reverse arrays. */
   AirFlow retained = {0};

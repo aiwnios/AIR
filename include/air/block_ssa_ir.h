@@ -124,6 +124,25 @@ typedef struct {
   unsigned budget;
 } AirSsa;
 
+/* Optional companion to the lowered AirFunction, never a second IR.
+ * owned is empty when the final index still belongs to the original caller.
+ * opaque_orig[output slot] = 1-based original slot; synthetic homes follow
+ * this prefix and do not have single-source provenance. */
+typedef struct {
+  AirFlow owned;
+  AirFlowRemap cfg;
+  uint32_t *opaque_orig;
+  unsigned nopaque;
+} AirSsaLowering;
+
+static inline void air_ssa_lowering_free(AirSsaLowering *l) {
+  if (!l) return;
+  air_flow_free(&l->owned);
+  air_flow_remap_free(&l->cfg);
+  free(l->opaque_orig);
+  *l = (AirSsaLowering){0};
+}
+
 /* ---------------------------------------------------------------------------
  * Memory Management & Core Helpers
  * ------------------------------------------------------------------------- */
@@ -2007,8 +2026,8 @@ static inline void air_ssa_coalesce_vars(AirFunction *out, unsigned first_ssa) {
 /* Destroy canonical AirSsa back into a newly allocated valid AirFunction `out`.
  * `out` owns v/block/vars/calls/call_args/switches/switch_cases (release with
  * `air_ssa_destroy_free(out)`), and borrows immutable metadata from `ssa->src`. */
-static inline int air_ssa_destroy_impl(AirSsa *ssa, AirFunction *out,
-                                       int freshly_pruned) {
+static inline int air_ssa_destroy_mapped(AirSsa *ssa, AirFunction *out,
+                                          int freshly_pruned, AirSsaLowering *lower) {
   if (!ssa || !out || !ssa->src || !ssa->flow.idom) return 0;
   /* Debug line IDs name producer-owned source locations, never SSA values or
    * block/slot indices. Do not invent a source location for an inserted
@@ -2392,12 +2411,9 @@ static inline int air_ssa_destroy_impl(AirSsa *ssa, AirFunction *out,
     if (d.overflow) goto fail;
   }
 
-  free(block_map);
-  free(edge_split);
   free(split_pred);
   free(split_succ);
   free(d.home);
-  free(d.opaque_map);
   free(d.local_val);
   free(d.local_epoch);
   free(d.snap_val);
@@ -2405,8 +2421,24 @@ static inline int air_ssa_destroy_impl(AirSsa *ssa, AirFunction *out,
   free(d.phi_tmp);
   air_ssa_coalesce_vars(out, first_ssa_var);
   if (!out->skip_verify && !air_valid(out)) {
+    free(block_map);
+    free(edge_split);
+    free(d.opaque_map);
     air_ssa_destroy_free(out);
     return 0;
+  }
+  if (lower) {
+    lower->cfg = (AirFlowRemap){block_map, edge_split, nb_live, nsplits};
+    /* Densification is monotone: written indices never exceed the current
+     * source index. Coalescing touches synthetic homes only. */
+    for (unsigned i = 0; i < ssa->orig_nvars; i++)
+      if (d.opaque_map[i]) d.opaque_map[d.opaque_map[i]-1u] = i+1u;
+    lower->opaque_orig = d.opaque_map;
+    lower->nopaque = first_ssa_var;
+  } else {
+    free(block_map);
+    free(edge_split);
+    free(d.opaque_map);
   }
   return 1;
 
@@ -2424,6 +2456,10 @@ fail:
   free(d.phi_tmp);
   air_ssa_destroy_free(out);
   return 0;
+}
+
+static inline int air_ssa_destroy_impl(AirSsa *ssa, AirFunction *out, int freshly_pruned) {
+  return air_ssa_destroy_mapped(ssa, out, freshly_pruned, NULL);
 }
 
 static inline int air_ssa_destroy(AirSsa *ssa, AirFunction *out) {

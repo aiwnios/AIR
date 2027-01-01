@@ -87,43 +87,22 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
         bfa = air_ps_aa(&pre_ps);
       }
     }
-    if (bg && air_ssa_run_canonical_borrowed(f, &cfg, bg, bfa, &canon_fn, &cst, &all_promoted)) {
-      air_pass_state_dispose(&pre_ps);
+    AirSsaLowering lower = {0};
+    if (bg && air_ssa_run_canonical_mapped(f, &cfg, bg, bfa, &canon_fn, &cst, &all_promoted, &lower)) {
+      AirFlowPending pending = {&lower.owned, &lower.cfg};
+      air_ps_defer_lowering(&pre_ps, &canon_fn, &pending);
       AirCrossRequest canon_req = {0};
-      AirCrossSource *canon_srcs = NULL;
       AirCrossRequest *use_cross = cross;
+      AirCrossSourceView view = {canon_fn.nvars, lower.nopaque, lower.opaque_orig};
       if (cross) {
         canon_req = *cross;
-        if (canon_fn.nvars) {
-          canon_srcs = (AirCrossSource *)calloc(canon_fn.nvars, sizeof *canon_srcs);
-          if (canon_srcs) {
-            for (unsigned v = 0; v < canon_fn.nvars; ++v) {
-              AirType vt = canon_fn.vars[v].type;
-              if (vt == AIR_I64 || vt == AIR_U64 || vt == AIR_I32 ||
-                  vt == AIR_U32 || vt == AIR_F64 || vt == AIR_F32 ||
-                  vt == AIR_BOOL) {
-                canon_srcs[v] = (AirCrossSource){
-                  .cir = v + 1u, .type = vt, .local = 1,
-                  .bits = (vt == AIR_BOOL) ? 1u : (vt == AIR_I32
-                      || vt == AIR_U32) ? 32u : 64u,
-                  .is_unsigned = (vt == AIR_U64 || vt == AIR_U32
-                      || vt == AIR_BOOL) ? 1u : 0u
-                };
-              }
-            }
-            canon_req.source = canon_srcs;
-            canon_req.count = canon_fn.nvars;
-            use_cross = &canon_req;
-          } else {
-            use_cross = NULL;
-          }
-        } else {
-          canon_req.source = NULL;
-          canon_req.count = 0;
-          use_cross = &canon_req;
-        }
+        canon_req.source = lower.nopaque ? cross->source : NULL;
+        canon_req.count = canon_req.source ? cross->count : 0;
+        use_cross = &canon_req;
       }
-      int ok = x64_entry_core(&canon_fn, out, relocs, error, use_cross, simd, &cst, canon_fn.nvars == 0, NULL);
+      int ok = x64_entry_core(&canon_fn, out, relocs, error, use_cross, simd, &cst,
+                              canon_fn.nvars == 0, &pre_ps, cross ? &view : NULL);
+      air_pass_state_dispose(&pre_ps);
       if (ok) {
         f->x64_frame_base_disp = canon_fn.x64_frame_base_disp;
         f->x64_clob_valid = canon_fn.x64_clob_valid;
@@ -140,15 +119,15 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
           cross->licm_loads += cst.licm_loads;
         }
       }
-      free(canon_srcs);
+      air_ssa_lowering_free(&lower);
       air_ssa_destroy_free(&canon_fn);
       return ok;
     }
-    int ok = x64_entry_core(f, out, relocs, error, cross, simd, NULL, 0, &pre_ps);
+    int ok = x64_entry_core(f, out, relocs, error, cross, simd, NULL, 0, &pre_ps, NULL);
     air_pass_state_dispose(&pre_ps);
     return ok;
   }
-  return x64_entry_core(f, out, relocs, error, cross, simd, NULL, skip_legacy_ssa, NULL);
+  return x64_entry_core(f, out, relocs, error, cross, simd, NULL, skip_legacy_ssa, NULL, NULL);
 }
 
 int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
@@ -220,7 +199,7 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
           if (x64_cross_prepare_ps(&ps, f, simd, 1, &pg)) {
             const X64RegionFreq *prf = air_ps_freq_mode(&ps, 1);
             if (prf && prf->consistent)
-            ok = x64_cross_try_mode(f, &req, out, relocs, simd, &ps);
+            ok = x64_cross_try_mode(f, &req, out, relocs, simd, &ps, NULL);
           }
         }
         air_ps_trace_summary(&ps, "x64-jit-cross");
