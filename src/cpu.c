@@ -25,6 +25,36 @@ static uint64_t air_xgetbv0(void) {
 #endif
 #endif
 
+/* Deterministic cache descriptors: Intel SDM leaf 4 and AMD extended
+ * leaf 0x8000001d. Do not guess L3 from LLC size or aggregate domains. */
+size_t air_cpu_l3_bytes(void) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  unsigned r[4], leaf;
+  air_cpuid(0, 0, r);
+  unsigned max_basic = r[0];
+  air_cpuid(0x80000000u, 0, r);
+  if (r[0] >= 0x8000001du) leaf = 0x8000001du;
+  else if (max_basic >= 4) leaf = 4;
+  else return 0;
+  size_t l3 = 0;
+  for (unsigned sub = 0; sub < 32; ++sub) {
+    air_cpuid(leaf, sub, r);
+    unsigned type = r[0] & 31u;
+    if (!type) return l3;
+    if (type != 3 || ((r[0] >> 5) & 7u) != 3) continue;
+    size_t line = (r[1] & 4095u) + 1u;
+    size_t partitions = ((r[1] >> 12) & 1023u) + 1u;
+    size_t ways = (r[1] >> 22) + 1u;
+    uint64_t sets = (uint64_t)r[2] + 1u;
+    size_t bytes = line * partitions * ways;
+    if (sets > SIZE_MAX / bytes) return 0;
+    bytes *= (size_t)sets;
+    if (!l3 || bytes < l3) l3 = bytes;
+  }
+#endif
+  return 0;
+}
+
 static unsigned air_cpu_detect(void) {
   unsigned features = 0;
 #if (defined(__x86_64__) || defined(__i386__)) && \

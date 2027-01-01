@@ -1,4 +1,4 @@
-static void *__memmove(void *dst, const void *src, size_t n) {
+static void *__memmove(void *dst, const void *src, size_t n, int streaming) {
   char *d;
   size_t i;
   const char *s;
@@ -83,8 +83,8 @@ static void *__memmove(void *dst, const void *src, size_t n) {
       if (d == s)
         return d;
 #if defined(__x86_64__)
-      if (n < kHalfCache3 || !kHalfCache3) {
-        if (d > s) {
+      if (!streaming) {
+        if ((uintptr_t)d > (uintptr_t)s) {
           do {
             n -= 32;
             v = *(const xmm_t *)(s + n);
@@ -105,7 +105,7 @@ static void *__memmove(void *dst, const void *src, size_t n) {
           n -= i;
         }
       } else {
-        if (d > s) {
+        if ((uintptr_t)d > (uintptr_t)s) {
           while ((uintptr_t)(d + n) & 15) {
             --n;
             d[n] = s[n];
@@ -133,10 +133,10 @@ static void *__memmove(void *dst, const void *src, size_t n) {
           s += i;
           n -= i;
         }
-        asm("sfence");
+        __asm__ __volatile__("sfence" ::: "memory");
       }
 #else
-      if (d > s) {
+      if ((uintptr_t)d > (uintptr_t)s) {
         do {
           n -= 32;
           v = *(const xmm_t *)(s + n);

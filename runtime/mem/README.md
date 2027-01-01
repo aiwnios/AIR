@@ -10,10 +10,11 @@ The scalar files are unmodified musl logic apart from the include/naming
 shims needed to build them freestanding. `_sse2/` is musl's hand-written
 x86-64 `memcpy.s`/`memset.s` (same MIT notice, symbols renamed).
 `_avx2/` is an original AIR implementation: the owner asked for
-Cosmopolitan's ISC routines as the final base, but the Cosmopolitan source
-is not present in this offline workspace and could not be fetched, so no
-ISC code was copied. glibc and musl were read as behavioural references
-only; no glibc source was copied.
+Cosmopolitan's ISC routines as the final base; the shared move core in
+`scalar/cosmo/` derives from that project's `memmove.inc` (see
+freestanding/README.md for the source pin and adaptation). glibc and musl
+were read as behavioural references for the AVX2 routines only; no glibc
+source was copied.
 
 `dispatcher.c` selects a path with `air_cpu_features()`: AVX2 when the CPU
 and OS-enabled YMM state are present, then SSE2, then the scalar baseline.
@@ -43,3 +44,25 @@ explicitly request this private runtime and supply its own entry point.
 The strict `--air-freestanding-memory` standard-symbol archive remains a
 separate, independently overridable no-CPU-state baseline; compatible
 common kernel objects are shared but strict scalar scan semantics remain.
+
+
+## Explicit streaming-transfer policy
+
+`air_memmove_with_policy` accepts an `AirMemTransferPolicy` (defined in
+`air/mem_policy.h`). A nonzero `non_temporal_min` enables the existing
+Cosmopolitan streaming-store path only at or above that size, on a legal
+SSE2 target and for nonoverlapping ranges. The shared kernel aligns the
+streaming stores and fences them before return; rejected transfers use
+the existing dispatcher. In particular, overlap retains ordinary
+memmove semantics regardless of the threshold.
+
+For a workload that will not immediately reread the destination,
+`air_cpu_l3_bytes()/2` is a possible empirical threshold. The query
+reads the current core's deterministic unified L3 descriptor (or zero
+when unavailable); aggregate cache size or a process-global cached
+value is not used. Pass zero when cache geometry or reuse is unknown.
+The caller owns policy selection. Regular `air_memcpy`/`air_memmove`,
+AIRcc's existing private v1 ABI, and the strict standard-symbol archive
+retain their original policy. No changes to ordinary compiler options,
+CPU-feature state, default transfer thresholds, or standard symbols are
+needed.
