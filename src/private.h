@@ -19,6 +19,17 @@ typedef struct {
 int air_compile_wasm_linked(const AirWasmLinkedFunction *funcs, unsigned count,
                             AirMachineCode *out);
 
+/* Private terminal-native request. Input arrays and observer context are
+ * owned by the caller until ordered backend completion. */
+enum { AIR_NATIVE_READY_MAX = 4 };
+typedef struct {
+  AirFunction *f;
+  AirMachineCode *out;
+  AirRelocs *relocs;
+  AirCompileError *error;
+  AirCrossRequest *cross;
+} AirNativeReady;
+int air_compile_x64_sysv_ready_cohort(AirNativeReady *items,unsigned count);
 int air_compile_x64_sysv_cross(AirFunction *, AirMachineCode *, AirRelocs *, AirCompileError *, AirCrossRequest *, int);
 int air_compile_x64_win64_cross(AirFunction *, AirMachineCode *, AirRelocs *, AirCompileError *, AirCrossRequest *, int);
 int air_compile_x64_sysv(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);

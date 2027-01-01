@@ -1,6 +1,7 @@
 #pragma once
 #include "block_gvn.h"
 #include "coproc.h"
+#include "ssa_csr_rows.h"
 #include "cross_source.h"
 #include "x64_reduce.h"
 
@@ -27,9 +28,7 @@ typedef struct {
   uint32_t phi;
   uint8_t bytes; /* concrete SIMD width, zero for scalars */
 } AirCrossValue;
-typedef struct {
-  uint32_t to, next;
-} AirCrossLink;
+typedef AirPlacementDfLink AirCrossLink;
 typedef struct { unsigned id; AirValue old; } AirCrossFpUndo;
 /* Private analysis view: canonical destruction produces typed machine
  * homes, not CIR identities. Keep the externally passed AirCrossRequest
@@ -301,7 +300,36 @@ static inline int air_cross_place(AirCross *x) {
       goto fail;
   }
   int cross_cop_done = 0;
-  if (!x->indirect_entry && !air_flow_sparse_dispatch(f) &&
+  AIR_CSR_PHASE_BEGIN(csr_phase,n,s,x->budget);
+  if (!x->indirect_entry && !air_flow_sparse_dispatch(f) && used &&
+      n >= 16u && n <= 1024u && s >= 16u && s <= 256u && f->is_aot && air_csr_rows_policy()==2u) {
+    unsigned active=0;
+    for(unsigned a=0;a<s;++a)active+=x->eligible[a]&&access[a]&&(!x->direct||!x->direct[a]);
+    AIR_CSR_PHASE_ACTIVE(csr_phase,active);
+    if(active>=16u){
+      AirCsrPlacementRows rows={0};
+      if(air_csr_rows_open(&rows,f,g,front,df,x->budget)){
+        for(unsigned a=0;a<s;++a)if(x->eligible[a]&&access[a]&&(!x->direct||!x->direct[a]))
+          air_csr_rows_add_slot(&rows,a,access[a],link);
+        if(air_csr_rows_solve(&rows,x->request->native_scalar_residency)){
+          if(getenv("AIR_NATIVE_CSR_ROWS_TRACE"))
+            fprintf(stderr,"CSR_ROWS cross blocks=%u slots=%u active=%u words=%zu charge=%u\n",
+                    n,s,active,rows.words,(x->budget-rows.budget));
+          AIR_CSR_PHASE_PACKED(csr_phase);
+          cross_cop_done=1;x->budget=rows.budget;
+          for(unsigned a=0;a<s;++a){
+            if(!x->eligible[a]||!access[a]||(x->direct&&x->direct[a]))continue;
+            if(rows.rejected[a>>6]&(UINT64_C(1)<<(a&63u))){x->eligible[a]=0;continue;}
+            if(air_cross_slot_local(x,a))++x->request->promoted;
+            for(unsigned t=0;t<n;++t)if(air_csr_rows_has(rows.phi,rows.nw,t,a))
+              if(!air_cross_phi(x,t,a,0)){air_csr_rows_close(&rows);goto fail;}
+          }
+        }
+        air_csr_rows_close(&rows);
+      }
+    }
+  }
+  if (!cross_cop_done && !x->indirect_entry && !air_flow_sparse_dispatch(f) &&
       n >= 16u && n <= 1024u && s >= 16u && s <= 256u) {
     const AirCoprocOps *cop = air_get_coproc_ops();
     if (cop && cop->csr_fixpoint) {
@@ -443,6 +471,7 @@ static inline int air_cross_place(AirCross *x) {
       }
     }
   }
+  AIR_CSR_PHASE_END(csr_phase,"cross",n,s,x->budget);
   free(df);
   free(buf);
   return 1;

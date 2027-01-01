@@ -3457,6 +3457,72 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
   }
   if(s->target==CIR_TARGET_RV64)fputs("\t.option pop\n",out);
 }
+/* A ready cohort owns the original lowered arrays, never a cloned IR.
+ * The only self-referential native pointers admitted here are rebound when
+ * transferring the small owning descriptor. */
+enum { CIR_READY_WIDTH = 4 };
+typedef struct {
+  Fn fn;
+  AirCrossRequest cross;
+  AirCrossSource *sources;
+  size_t serial;
+  FILE *stream;
+  bool simd;
+} CirReadyFunction;
+typedef struct {
+  const uint8_t *eligible;
+  uint8_t *valid;
+  uint16_t *gpr,*xmm;
+  unsigned *recorded;
+} CirReadyIpra;
+static void cir_dispose_lowered_fn(Fn *s) {
+  cir_air_free_lowered_core(&s->f);
+  free(s->pair);free(s->debug_locs);free(s->debug_rows);
+  free(s->tail_source);free(s->tail_shift);free(s->tail_no_store);
+  free(s->cold_blocks);free(s->source_edges);free(s->cfi);free(s->inline_local);
+  free(s->dispatch_word);free(s->dispatch_raw_call);free(s->regword_local);
+  free(s->vmem);free(s->values);free(s->blockmap);free(s->args);free(s->param_slot);
+  free(s->param_abi);free(s->raw_text);free(s->f.asms);
+  free(s->shared_air_ids);free(s->shared_map);
+}
+static void cir_flush_ready(CirReadyFunction *ready,unsigned *count,bool trace,const CirReadyIpra *ipra) {
+  unsigned n=*count;
+  if(!n)return;
+  AirFunction *fns[CIR_READY_WIDTH];
+  AirBatchNativeRequest modes[CIR_READY_WIDTH];
+  AirMachineCode codes[CIR_READY_WIDTH]={0};
+  AirRelocs rels[CIR_READY_WIDTH]={0};
+  AirCompileError errs[CIR_READY_WIDTH]={0};
+  for(unsigned i=0;i<n;++i){
+    fns[i]=&ready[i].fn.f;
+    modes[i]=(AirBatchNativeRequest){.cross=ready[i].sources?&ready[i].cross:NULL,.simd=ready[i].simd,.ready_cohort=1};
+  }
+  int ok=air_compile_batch(AIR_TARGET_X64_SYSV,fns,modes,codes,rels,errs,n);
+  if(!ok){
+    for(unsigned i=0;i<n;++i)if(!codes[i].bytes){
+      Fn *s=&ready[i].fn;SrcLoc l=s->at;if(errs[i].line)l.line=errs[i].line;
+      fe_error(l,"CIR to AIR: %s: %s",s->src->name,errs[i].message?errs[i].message:"backend failure");
+    }
+    fe_error((SrcLoc){0},"CIR to AIR: ready cohort backend failure");
+  }
+  if(trace)fprintf(stderr,"AIR_READY_BATCH width=%u\n",n);
+  for(unsigned i=0;i<n;++i){
+    size_t j=ready[i].serial;
+    Fn *s=&ready[i].fn;
+    if(ipra->eligible&&ipra->eligible[j]&&s->f.x64_clob_valid){
+      ipra->valid[j]=1;
+      ipra->gpr[j]=s->f.x64_clob_gpr;
+      ipra->xmm[j]=s->f.x64_clob_xmm;
+      ++*ipra->recorded;
+    }
+    function_output(ready[i].stream,s,&codes[i],&rels[i],j);
+    if(ipra->eligible&&fclose(ready[i].stream))
+      fe_error((SrcLoc){0},"cannot finish IPRA function assembly stream");
+    air_machine_code_dispose(&codes[i]);air_relocs_dispose(&rels[i]);
+    free(ready[i].sources);cir_dispose_lowered_fn(&ready[i].fn);
+  }
+  *count=0;
+}
 /* Start with unambiguous direct integer/pointer SysV edges. Do not select
  * jumps from users of alternate calling conventions, floating return homes,
  * frame introspection, or manual/dynamic stack state. The AIR pass also
@@ -4714,6 +4780,18 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   }
   AirIasStream *parts=ipra_active&&object?fe_alloc(m->len*sizeof *parts):NULL;
   FILE *saved_out=out;
+  const char *ready_switch=getenv("AIR_C23_AOT_READY_BATCH");
+  bool ready_enabled=ready_switch&&!strcmp(ready_switch,"1")&&
+    mod_target==CIR_TARGET_X86_64&&options&&!fn_layout&&
+    !verify_placement&&no_source_file_asm&&!m->lto&&!options->verbose_asm&&
+    !options->opt_stats&&!opt_report_fp&&!options->debug_input&&
+    !options->pgo_gen_path&&!options->pgo_use_path&&!cenv->cross_ssa_trace;
+  CirReadyFunction *ready=ready_enabled?calloc(CIR_READY_WIDTH,sizeof *ready):NULL;
+  ready_enabled=ready!=NULL; /* optional; ordinary path on allocation failure */
+  bool ready_trace=ready_enabled&&getenv("AIR_C23_AOT_READY_BATCH_TRACE");
+  CirReadyIpra ready_ipra={ipra_active?ipra_elig:NULL,ipra_valid,ipra_gpr,ipra_xmm,&ipra_recorded};
+  unsigned nready=0;
+
   for(size_t oi=0;oi<m->len;oi++) {
     size_t j=ipra_active?ipra_order[oi]:(fn_layout?fnplan.order[oi]:oi);
     if(ipra_active){
@@ -5489,6 +5567,15 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         const char *cname=s.symbols->data[c->short_data_idx].name;
         if(!cname)continue;
         int callee=cir_name_index_lookup(m,ipra_htab,ipra_hcap,cname);
+        /* Exact lowered direct-call dependency, not source-name similarity.
+         * The original DFS order is unchanged. Publish any earlier queued
+         * callee's clobbers before the original attachment reads them. */
+        if(callee>=0&&nready)
+          for(unsigned qi=0;qi<nready;++qi)if(ready[qi].serial==(size_t)callee){
+            if(ready_trace)fprintf(stderr,"AIR_READY_BATCH dependency=1\n");
+            cir_flush_ready(ready,&nready,ready_trace,&ready_ipra);
+            break;
+          }
         if(callee>=0&&ipra_valid[callee]){
           c->ipra_valid=1;
           c->ipra_clob_gpr=ipra_gpr[callee];
@@ -5501,6 +5588,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if((loop_forward||(dominated_facts&&!s.f.ncalls&&s.f.nb>=3&&s.f.nb<=AIR_CFG_MAX_BLOCKS&&s.f.nv<=AIR_DF_VALUES))&&!s.src->ms_abi&&s.f.is_aot&&
        s.f.nb<=AIR_LF_MAX_BLOCKS-2&&s.f.nv<=AIR_LF_VALUES&&
        c23_passes_safe(s.src,options,false,false)){
+      if(nready)cir_flush_ready(ready,&nready,ready_trace,&ready_ipra);
       AirLoopForward lfplan; AirFunction trial;
       AirDominatedFacts facts;
       unsigned fields=0,reads=0,threads=0;
@@ -5543,6 +5631,24 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         air_function_free(&trial);
       }
     }
+    if(ready_enabled&&!compiled&&s.f.is_aot&&!s.f.nasms&&!s.src->has_musttail&&
+       !s.src->ms_abi&&!s.placement&&!s.f.x64_debug&&!s.f.x64_opt_stats&&
+       !regleaf.inst&&!hazard_certs&&!s.f.abi_profile&&!s.f.block_counts&&!s.f.branch_prob&&
+       s.f.nb<=256u&&s.f.nvars<=256u&&s.f.nv<=8192u&&s.src->next_id<=8192u&&
+       s.f.ncall_args<=8192u&&s.f.nswitch_cases<=8192u&&
+       (!s.f.source_hints||s.f.source_hints==&s.source_hints)&&
+       (!s.f.x64_cfi||s.f.x64_cfi_context==&s)){
+      CirReadyFunction *q=&ready[nready++];
+      *q=(CirReadyFunction){.fn=s,.cross=request,.sources=sources,.serial=j,.stream=out,.simd=simd};
+      if(s.f.source_hints)q->fn.f.source_hints=&q->fn.source_hints;
+      if(s.f.x64_cfi)q->fn.f.x64_cfi_context=&q->fn;
+      q->fn.shared_cir=NULL; /* lowering has completed; arena may be reset */
+      q->fn.cur_shared_node=NULL;
+      if(nready==CIR_READY_WIDTH)cir_flush_ready(ready,&nready,ready_trace,&ready_ipra);
+      if(ipra_active)out=saved_out;
+      continue; /* sole ownership of every lowered array moved into q */
+    }
+    if(nready)cir_flush_ready(ready,&nready,ready_trace,&ready_ipra);
     if(!compiled)compiled=simd?air_compile_cross_simd(&s.f,&code,&rel,&err,sources?&request:NULL):
                  sources?air_compile_cross(&s.f,&code,&rel,&err,&request):
                          air_compile_detailed(air_target,&s.f,&code,&rel,&err);
@@ -5656,15 +5762,15 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(fclose(out))fe_error((SrcLoc){0},"cannot finish IPRA function assembly stream");
       out=saved_out;
     }
-    cir_air_free_lowered_core(&s.f);
-    free(s.pair);free(regleaf.inst);
-    free(s.debug_locs);free(s.debug_rows);
-    free(s.tail_source);free(s.tail_shift);free(s.tail_no_store);free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.regword_local);free(s.vmem);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
+    cir_dispose_lowered_fn(&s);
+    free(regleaf.inst);
     if(hazard_certs){
       for(unsigned bi=0;bi<s.f.nb;bi++)air_cir_hazard_certificate_dispose(&hazard_certs[bi]);
       free(hazard_certs);
     }
   }
+  if(nready)cir_flush_ready(ready,&nready,ready_trace,&ready_ipra);
+  free(ready);
   if(ipra_active){
     for(size_t oi=0;oi<m->len;oi++){
       size_t j=fn_layout?fnplan.order[oi]:oi;
