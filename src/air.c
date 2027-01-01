@@ -56,6 +56,15 @@ typedef struct {
   int all_ok;
 } AirNativeReadyQueue;
 
+/* Only homogeneous finalized groups will solve together. A cheap raw bound
+ * can skip staging an entire producer batch with fewer than two potential
+ * row functions; small independent terminal items in an admitted batch need
+ * not force an artificial boundary between its larger candidates. */
+static inline int air_native_ready_bound(const AirFunction *f) {
+  return f&&f->is_aot&&!f->nasms&&!f->abi_profile&&!f->x64_debug&&
+         f->nb&&f->nb<=1024u&&f->nvars<=256u&&f->nv<=8192u;
+}
+
 static inline void air_native_ready_flush(AirNativeReadyQueue *q) {
   if(!q||!q->count)return;
 #if (!defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY) && (!defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV)
@@ -421,8 +430,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
 #if !defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY
 #if !defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV
   case AIR_TARGET_X64_SYSV:
-    if(ready&&!simd&&f->is_aot&&relocs&&!f->nasms&&!f->abi_profile&&!f->x64_debug&&
-       f->nb>=16u&&f->nb<=1024u&&f->nvars>=16u&&f->nvars<=256u&&f->nv<=8192u){
+    if(ready&&!simd&&relocs&&air_native_ready_bound(f)){
       /* Exact terminal input: all top-level legalization/trial decisions
        * above have completed without retaining an owned temporary. */
       ready->items[ready->count++]=(AirNativeReady){f,out,relocs,error,cross};
@@ -984,6 +992,13 @@ int air_compile_batch(AirTarget target, AirFunction *const *fns,
     const char *stage=getenv("AIR_NATIVE_TRUE_COHORT");
     int staged=target==AIR_TARGET_X64_SYSV&&count>=2u&&stage&&!strcmp(stage,"1")&&
         air_csr_rows_policy()!=0u&&!air_get_coproc_ops();
+    if(staged){
+      unsigned potential=0;
+      if(relocs)for(unsigned i=0;i<count;++i)
+        if(native[i].ready_cohort==1u&&!native[i].simd&&air_native_ready_bound(fns[i])&&
+           fns[i]->nb>=16u&&fns[i]->nvars>=16u)++potential;
+      staged=potential>=2u;
+    }
     AirNativeReadyQueue ready={.all_ok=1};
     int all_ok = 1;
     for (unsigned i = 0; i < count; i++) {

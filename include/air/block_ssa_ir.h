@@ -1329,13 +1329,14 @@ static inline int air_ssa_build_finish(AirSsaBuildPending *pending,
   int valid_cohort=cohort&&cohort->lease==pending&&cohort->f==f&&cohort->g==g&&
                    cohort->front==front&&cohort->df==df;
   *pending=(AirSsaBuildPending){0};
+  AIR_CSR_PHASE_BEGIN(csr_phase,n,s,ssa->budget);
   if(valid_cohort&&!nnpa_ssa_done&&!cohort->failed){
+    AIR_CSR_PHASE_PACKED(csr_phase);
     if(!air_ssa_materialize_csr(ssa,cohort,access,edge_of_rev)){
       free(df);free(edge_of_rev);free(buf);air_ssa_free(ssa);return 0;
     }
     nnpa_ssa_done=1;
   }
-  AIR_CSR_PHASE_BEGIN(csr_phase,n,s,ssa->budget);
   if (!valid_cohort && !nnpa_ssa_done && any_eligible && df_used && n>=16u && n<=1024u && s>=16u && s<=256u &&
       f->is_aot && air_csr_rows_policy()!=0u) {
     unsigned active=0;

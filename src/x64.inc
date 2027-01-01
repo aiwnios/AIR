@@ -45,7 +45,7 @@ typedef struct {
 
 static int x64_canonical_prepare(AirFunction *f,AirCompileError *error,
                                  AirCrossRequest *cross,int simd,X64CanonicalPrep *p) {
-  *p=(X64CanonicalPrep){0};
+  p->active=0;p->bg=NULL;p->bfa=NULL;
   if(simd||!f->is_aot||!x64_validate_fn(f,error))return 0;
   p->active=1;
   (void)air_rewrite_loop_idioms(f);
@@ -174,6 +174,11 @@ int air_compile_x64_sysv_ready_cohort(AirNativeReady *items,unsigned count) {
     }
     if(ng<2u)continue; /* tiny/divergent groups retain the same serial path */
     size_t row_words=3u*words;
+#ifdef AIR_CSR_PHASE_TRACE
+    int measure=getenv("AIR_NATIVE_CSR_ROWS_PHASE")!=NULL;
+    uint64_t wall=0,cpu=0;
+    if(measure){wall=air_csr_phase_ns(CLOCK_MONOTONIC);cpu=air_csr_phase_ns(CLOCK_THREAD_CPUTIME_ID);}
+#endif
     uint64_t *slab=calloc(1,row_words*sizeof *slab+(size_t)blocks*sizeof(uint32_t));
     if(!slab)continue;
     slabs[nslabs++]=slab;
@@ -192,6 +197,14 @@ int air_compile_x64_sysv_ready_cohort(AirNativeReady *items,unsigned count) {
     if(off!=row_words){for(unsigned k=0;k<ng;++k)entry[ids[k]].bound=0;continue;}
     AirCsrRowQueue q={.ids=(uint32_t*)(slab+row_words),.cap=blocks,.fifo=1};
     air_csr_rows_solve_tasks(tasks,ng,&q,1);
+#ifdef AIR_CSR_PHASE_TRACE
+    if(measure){
+      cpu=air_csr_phase_ns(CLOCK_THREAD_CPUTIME_ID)-cpu;
+      wall=air_csr_phase_ns(CLOCK_MONOTONIC)-wall;
+      fprintf(stderr,"NATIVE_CSR_PHASE width=%u blocks=%u row_words=%zu cpu_ns=%llu wall_ns=%llu\n",
+              ng,blocks,words,(unsigned long long)cpu,(unsigned long long)wall);
+    }
+#endif
     ++cohort_count;cohort_functions+=ng;
     if(getenv("AIR_NATIVE_TRUE_COHORT_TRACE")){
       unsigned ok=0;for(unsigned k=0;k<ng;++k)ok+=!tasks[k]->failed;

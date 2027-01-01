@@ -153,7 +153,8 @@ static void cohort_oracle(void){
   size_t words=0;unsigned blocks=0;
   setenv("AIR_NATIVE_CSR_ROWS","1",1);
   for(unsigned i=0;i<COUNT;++i){
-    build(&f[i],20+i*4,5+i,0,0);
+    unsigned shape=i==3?2:i;
+    build(&f[i],20+shape*4,5+shape,0,0);
     assert(air_ssa_build(&f[i],&reference[i]));
     assert(air_flow_build(&f[i],&borrowed[i],NULL,0)&&air_flow_index(&borrowed[i]));
     assert(air_ssa_build_prepare(&f[i],&borrowed[i],&built[i],&pending[i]));
@@ -246,6 +247,39 @@ static void actual_cohort(void){
   }
   unsetenv("AIR_NATIVE_TRUE_COHORT");
 }
+/* A recursive integer legalization trial is a hard barrier: two later
+ * independent finalized functions can still form a genuine cohort. */
+static void actual_trial_barrier(void){
+  AirMachineCode ref[4]={0},cohort[4]={0};AirRelocs rr[4]={0},cr[4]={0};
+  for(unsigned arm=0;arm<2;++arm){
+    AirFunction f[4],*ptrs[4];AirBatchNativeRequest native[4]={0};
+    static uint8_t pf[1];
+    AirValue narrow_values[]={{.op=AIR_ARG,.type=AIR_U8},
+      {.op=AIR_IMM,.type=AIR_U8,.imm=7},
+      {.op=AIR_ADD,.type=AIR_U8,.a=0,.b=1}};
+    AirBlock narrow_block={.start=0,.end=3,.exit=AIR_RET,.result=2};
+    for(unsigned i=0;i<4;++i){
+      if(i==1)f[i]=(AirFunction){.v=narrow_values,.nv=3,.vcap=3,.block=&narrow_block,.nb=1,.bcap=1,
+                        .argc=1,.param_f64=pf,.is_aot=1};
+      else build(&f[i],24,6,0,0);
+      ptrs[i]=&f[i];native[i].ready_cohort=1;
+    }
+    setenv("AIR_NATIVE_CSR_ROWS","1",1);setenv("AIR_NATIVE_TRUE_COHORT",arm?"1":"0",1);
+    AirCompileError errors[4]={0};
+    AirMachineCode *codes=arm?cohort:ref;AirRelocs *relocs=arm?cr:rr;
+    assert(air_compile_batch(AIR_TARGET_X64_SYSV,ptrs,native,codes,relocs,errors,4));
+    for(unsigned i=0;i<4;++i){
+      assert(!errors[i].message&&codes[i].size&&relocs[i].count==0);
+      if(arm)assert(ref[i].size==cohort[i].size&&!memcmp(ref[i].bytes,cohort[i].bytes,cohort[i].size));
+      if(i!=1)closef(&f[i]);
+    }
+  }
+  for(unsigned i=0;i<4;++i){
+    air_machine_code_dispose(&ref[i]);air_machine_code_dispose(&cohort[i]);
+    air_relocs_dispose(&rr[i]);air_relocs_dispose(&cr[i]);
+  }
+  unsetenv("AIR_NATIVE_TRUE_COHORT");
+}
 #endif
 int main(void){
   setenv("AIR_CUDA_COPROC","0",1);
@@ -253,6 +287,7 @@ int main(void){
   cohort_oracle();
 #if defined(__x86_64__) && defined(__linux__)
   actual_cohort();
+  actual_trial_barrier();
 #endif
   for(unsigned i=0;i<1200;i++)one(16+next()%64,16+next()%241,i&1);
   for(unsigned s=16;s<=100;s+=7)for(unsigned d=5;d<=12;d+=3)
