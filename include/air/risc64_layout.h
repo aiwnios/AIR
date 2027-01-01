@@ -6,6 +6,7 @@
 #include "block_cfg.h"
 #include "block_loop_info.h"
 #include "cfg_wide_liveness.h"
+#include "packed_relation.h"
 #include "coproc.h"
 #include "atomic_rmw.h"
 #include "emitters/risc64.h"
@@ -839,8 +840,8 @@ static inline int risc_is_fp_bank(int rv, AirType t) {
 
 /* Check SSA assignments before releasing the edge-lowered graph. X and W
  * share a color. D and Q share a color, but no full Q survives a call. */
-static int arm_cross_colors_ok(const RiscLayout *l, const uint64_t *interf,
-                               const uint64_t *crosses_call, unsigned nw) {
+static int arm_cross_colors_ok(const RiscLayout *l, AirRelationView graph,
+                               const uint64_t *crosses_call) {
   const AirFunction *f = l->f;
   int rv = l->s->rv;
   for (unsigned i = 0; i < f->nvars; ++i) {
@@ -853,7 +854,7 @@ static int arm_cross_colors_ok(const RiscLayout *l, const uint64_t *interf,
       return 0;
     for (unsigned j = 0; j < i; ++j)
       if (reg == l->a->var_reg[j] && fp == risc_is_fp_bank(rv, f->vars[j].type) &&
-          (interf[i * nw + (j >> 6)] & (UINT64_C(1) << (j & 63)))) return 0;
+          (air_relation_row(graph,i)[j >> 6] & (UINT64_C(1) << (j & 63)))) return 0;
   }
   return 1;
 }
@@ -1012,38 +1013,29 @@ static int risc_promote_vars(RiscLayout *l) {
     unsigned nw = (f->nvars + 63u) / 64u;
     uint64_t *interf = NULL;
     uint64_t crosses_call[16] = {0};
-    int risc_cop_done = 0;
+    /* Coprocessor rows stay immutable and alive through both allocation and
+     * the independent color verifier. CPU rows use their compact stride. */
+    uint64_t local_intf[256][4];
+    const uint64_t (*cop_rows)[4] = NULL;
     if (use_graph && f->nvars >= 2u && f->nvars <= 256u) {
       int has_clob = 0;
       for (unsigned i = 0; i < f->nv && !has_clob; i++)
         if (a->last[i] && risc_clobbers(f->v[i].op)) has_clob = 1;
       if (!has_clob) {
-        const uint64_t (*src_intf)[4] = NULL;
-        uint64_t local_intf[256][4];
-        const AirCoprocOps *cop = air_get_coproc_ops();
         if (f->precomputed_interf &&
             (f->precomputed_interf_nv == (f->nvars | 0x80000000u) ||
              (f->precomputed_interf_nv == f->nvars && !f->use_cfg_analysis &&
               !f->loop_vectorize && !f->enable_unroll))) {
-          src_intf = (const uint64_t (*)[4])f->precomputed_interf;
-        } else if (cop && cop->liveness_and_interference &&
-                   cop->liveness_and_interference(local_intf, f, a, f->nvars)) {
-          src_intf = (const uint64_t (*)[4])local_intf;
-        }
-        if (src_intf) {
-          interf = (uint64_t *)calloc((size_t)f->nvars * nw, sizeof *interf);
-          if (interf) {
-            for (unsigned u = 0; u < f->nvars; u++) {
-              for (unsigned wi = 0; wi < nw; wi++)
-                interf[(size_t)u * nw + wi] = src_intf[u][wi];
-              interf[(size_t)u * nw + (u >> 6)] &= ~(1ULL << (u & 63));
-            }
-            risc_cop_done = 1;
-          }
+          cop_rows = (const uint64_t (*)[4])f->precomputed_interf;
+        } else {
+          const AirCoprocOps *cop = air_get_coproc_ops();
+          if (cop && cop->liveness_and_interference &&
+              cop->liveness_and_interference(local_intf, f, a, f->nvars))
+            cop_rows = (const uint64_t (*)[4])local_intf;
         }
       }
     }
-    if (use_graph && !risc_cop_done) {
+    if (use_graph && !cop_rows) {
       size_t blk_words = (size_t)f->nb * nw;
       uint64_t *gen = (uint64_t *)calloc(blk_words, sizeof *gen);
       uint64_t *kill = (uint64_t *)calloc(blk_words, sizeof *kill);
@@ -1081,6 +1073,7 @@ static int risc_promote_vars(RiscLayout *l) {
           use_graph = 0;
         } else {
         /* Build pairwise interference and call-crossing bitsets. */
+        const int deferred = f->is_aot && air_relation_defer(f->nvars,f->nv);
         for (unsigned k = 0; k < f->nb; k++) {
           const AirBlock *b = &f->block[k];
           uint64_t live[16] = {0};
@@ -1092,16 +1085,7 @@ static int risc_promote_vars(RiscLayout *l) {
             const AirValue *v = &f->v[idx];
             if (v->op == AIR_VSET && v->imm < f->nvars) {
               unsigned d = (unsigned)v->imm;
-              uint64_t *id_row = interf + (size_t)d * nw;
-              for (unsigned wi = 0; wi < nw; wi++) {
-                uint64_t m = live[wi];
-                id_row[wi] |= m;
-                while (m) {
-                  unsigned u = (wi << 6) + (unsigned)__builtin_ctzll(m);
-                  m &= m - 1ULL;
-                  if (u != d) interf[(size_t)u * nw + (d >> 6)] |= 1ULL << (d & 63);
-                }
-              }
+              air_relation_join_live(interf, nw, nw, d, live, deferred);
               live[d >> 6] &= ~(1ULL << (d & 63));
             } else if (v->op == AIR_VGET && v->imm < f->nvars) {
               unsigned u = (unsigned)v->imm;
@@ -1121,6 +1105,7 @@ static int risc_promote_vars(RiscLayout *l) {
             }
           }
         }
+        if (deferred) air_relation_close_symmetric(interf, f->nvars, nw);
         for (unsigned u = 0; u < f->nvars; u++)
           interf[(size_t)u * nw + (u >> 6)] &= ~(1ULL << (u & 63));
         free(gen); free(kill); free(live_in); free(live_out);
@@ -1131,6 +1116,7 @@ static int risc_promote_vars(RiscLayout *l) {
     /* Never silently downgrade an SSA allocation on graph OOM. */
     if (l->cross && !use_graph) goto graph_failed;
     unsigned ig = 0, ifp = 0, icg = 0, icf = 0;
+    const AirRelationView graph = {interf, cop_rows, nw};
     /* Greedy descending-weight assignment (graph-colored when use_graph=1). */
     for (unsigned step = 0; step < f->nvars; step++) {
       if (!use_graph) {
@@ -1158,9 +1144,11 @@ static int risc_promote_vars(RiscLayout *l) {
       int is_vec = risc_is_vec_type(l->s->rv, f->vars[best].type);
       if (use_graph) {
         uint32_t forbidden = 0;
-        const uint64_t *ib = interf + (size_t)best * nw;
+        const uint64_t *ib = air_relation_row(graph,best);
         for (unsigned wi = 0; wi < nw; wi++) {
           uint64_t m = ib[wi];
+          /* Borrowed graphs need not clear their diagonal. The chosen value
+           * is unassigned, so a self edge cannot forbid a physical color. */
           while (m) {
             unsigned nb = (wi << 6) + (unsigned)__builtin_ctzll(m);
             m &= m - 1ULL;
@@ -1264,7 +1252,7 @@ static int risc_promote_vars(RiscLayout *l) {
         }
       }
     }
-    int valid = !l->cross || arm_cross_colors_ok(l, interf, crosses_call, nw);
+    int valid = !l->cross || arm_cross_colors_ok(l, graph, crosses_call);
     free(interf);
     if (!valid) goto graph_failed;
   }
