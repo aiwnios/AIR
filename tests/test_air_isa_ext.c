@@ -22,6 +22,8 @@
 #endif
 
 #include "air/air.h"
+#include "air/cross_source.h"
+#include "air/tier.h"
 #include "air/atomic_rmw.h"
 #include "air/cpu.h"
 #include "air/isa_features.h"
@@ -971,7 +973,7 @@ static void test_hw_intrinsics(uint32_t tf) {
   }
 }
 
-static void test_compile_batch(uint32_t tf) {
+static void test_compile_batch(uint32_t tf, int native_mode) {
   /* Compile 40 multi-block, 8-AirVar loop+diamond functions in one
    * air_compile_batch() call (exercises E4=32 wave batching + UPT on IBM z17
    * NNPA, SIMT-1024 on CUDA when AIR_CUDA_COPROC>=1, and precomputed_interf
@@ -1034,7 +1036,64 @@ static void test_compile_batch(uint32_t tf) {
     };
     ptrs[fi] = &fns[fi];
   }
-  assert(air_compile_batch(host_target(), ptrs, codes, rels, errs, BCNT));
+  if (!native_mode) {
+    assert(air_compile_batch(host_target(), ptrs, NULL, codes, rels, errs, BCNT));
+  } else {
+    assert(host_target() == AIR_TARGET_X64_SYSV);
+    AirBatchNativeRequest modes[BCNT];
+    AirCrossSource source[BCNT][8];
+    AirCrossRequest req[BCNT], expected_req[BCNT];
+    AirMachineCode expected[BCNT] = {0};
+    AirRelocs expected_rels[BCNT] = {0};
+    for (unsigned i = 0; i < BCNT; ++i) {
+      for (unsigned a = 0; a < 8; ++a)
+        source[i][a] = (AirCrossSource){.cir=a,.apter=a,.type=AIR_I64,.local=1,.bits=64};
+      req[i] = (AirCrossRequest){.source=source[i],.count=8,.gvn=1,.allocate=1};
+      expected_req[i] = req[i];
+      modes[i] = (AirBatchNativeRequest){.cross=(i%3 != 0 ? &req[i] : NULL),.simd=(i%3 == 2)};
+      AirFunction serial;
+      assert(air_function_clone(&fns[i], &serial));
+      AirCompileError err = {0};
+      assert(modes[i].simd ?
+             air_compile_cross_simd(&serial,&expected[i],&expected_rels[i],&err,&expected_req[i]) :
+             modes[i].cross ?
+             air_compile_cross(&serial,&expected[i],&expected_rels[i],&err,&expected_req[i]) :
+             air_compile_detailed(host_target(),&serial,&expected[i],&expected_rels[i],&err));
+      air_function_free(&serial);
+      /* An obsolete borrow can have the same dimensions. The native batch
+       * must discard it before any trial or canonical consumer sees it. */
+      fns[i].precomputed_ssa = (const void *)(uintptr_t)1;
+      fns[i].precomputed_ssa_nb = fns[i].nb;
+      fns[i].precomputed_ssa_nv = fns[i].nvars;
+      fns[i].precomputed_interf = (const void *)(uintptr_t)1;
+      fns[i].precomputed_interf_nv = fns[i].nvars;
+    }
+    assert(air_compile_batch(host_target(), ptrs, modes, codes, rels, errs, BCNT));
+    for (unsigned i = 0; i < BCNT; ++i) {
+      assert(codes[i].size == expected[i].size);
+      assert(!memcmp(codes[i].bytes,expected[i].bytes,codes[i].size));
+      assert(rels[i].count == expected_rels[i].count);
+      assert(!rels[i].count); /* This fixture has no external bindings. */
+      assert(!fns[i].precomputed_ssa && !fns[i].precomputed_interf);
+      assert(!errs[i].message);
+      if (modes[i].cross) {
+        assert(req[i].applied == expected_req[i].applied);
+        assert(req[i].promoted == expected_req[i].promoted);
+        assert(req[i].allocated == expected_req[i].allocated);
+      }
+      air_machine_code_dispose(&expected[i]);
+      air_relocs_dispose(&expected_rels[i]);
+    }
+    /* Failure in one item must not suppress a later ready item. */
+    AirFunction *bad_ptrs[] = {NULL, &fns[1]};
+    AirBatchNativeRequest bad_modes[] = {{.simd=2}, {0}};
+    AirMachineCode bad_codes[2] = {0};
+    AirCompileError bad_errs[2] = {0};
+    assert(!air_compile_batch(host_target(),bad_ptrs,bad_modes,bad_codes,NULL,bad_errs,2));
+    assert(!bad_codes[0].bytes && bad_errs[0].message);
+    assert(bad_codes[1].bytes && !bad_errs[1].message);
+    air_machine_code_dispose(&bad_codes[1]);
+  }
   typedef int64_t (*BatchFn)(int64_t, int64_t);
   for (unsigned fi = 0; fi < BCNT; fi++) {
     assert(codes[fi].bytes && codes[fi].size > 0);
@@ -1043,6 +1102,15 @@ static void test_compile_batch(uint32_t tf) {
     int64_t acc = 42, k0 = (int64_t)(3u + fi), k1 = (int64_t)(17u + 2u * fi);
     for (int it = 0; it < 19; it++) acc = (acc + k0) ^ k1;
     assert(fn(42, 19) == acc);
+    if (native_mode) {
+      for (unsigned r = 0; r < 64; ++r) {
+        uint64_t seed = (uint64_t)(fi+1) * UINT64_C(2654435761) + r * UINT64_C(2246822519);
+        int64_t start = (int64_t)(seed & 0x7fffu)-16384, trips = (int64_t)((seed >> 17) & 63u);
+        int64_t want = start;
+        for(int64_t it=0;it<trips;it++) want=(want+k0)^k1;
+        assert(fn(start,trips)==want);
+      }
+    }
     jit_free(mem, codes[fi].size);
     air_machine_code_dispose(&codes[fi]);
     air_relocs_dispose(&rels[fi]);
@@ -1063,13 +1131,15 @@ int main(void) {
   test_scalar_ext(0u);
   test_vplan_autovec(0u);
   test_hw_intrinsics(0u);
-  test_compile_batch(0u);
+  test_compile_batch(0u, 0);
+  if (host_target() == AIR_TARGET_X64_SYSV) test_compile_batch(0u, 1);
   if (isa.target_features) {
     test_atomics(isa.target_features);
     test_scalar_ext(isa.target_features);
     test_vplan_autovec(isa.target_features);
     test_hw_intrinsics(isa.target_features);
-    test_compile_batch(isa.target_features);
+    test_compile_batch(isa.target_features, 0);
+    if (host_target() == AIR_TARGET_X64_SYSV) test_compile_batch(isa.target_features, 1);
   }
 #if defined(__s390x__)
   if (isa.target_features & AIR_FEATURE_S390_Z196) {

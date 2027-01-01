@@ -929,9 +929,35 @@ void air_compile_batch_clear(AirFunction *const *fns, unsigned count,
 }
 
 int air_compile_batch(AirTarget target, AirFunction *const *fns,
+                      const AirBatchNativeRequest *native,
                       AirMachineCode *codes, AirRelocs *relocs,
                       AirCompileError *errors, unsigned count) {
   if (!fns || !codes || !count) return 0;
+  if (native) {
+    /* Reject stale/borrowed rows by construction rather than inferring an
+     * epoch from dimensions. No cohort borrow is live while a canonical
+     * consumer or optional trial performs a single-function solve. */
+    air_compile_batch_clear(fns, count, NULL);
+    int all_ok = 1;
+    for (unsigned i = 0; i < count; i++) {
+      AirCompileError *err = errors ? &errors[i] : NULL;
+      AirRelocs *rel = relocs ? &relocs[i] : NULL;
+      int ok;
+      if (native[i].simd > 1u ||
+          (native[i].simd && target != AIR_TARGET_X64_SYSV) ||
+          (native[i].cross && target != AIR_TARGET_X64_SYSV &&
+           target != AIR_TARGET_X64_WIN64))
+        ok = air_compile_fail(err, "invalid native batch mode for target", 0);
+      else if (native[i].simd)
+        ok = air_compile_cross_simd(fns[i], &codes[i], rel, err, native[i].cross);
+      else if (native[i].cross)
+        ok = air_compile_cross_target(target, fns[i], &codes[i], rel, err, native[i].cross);
+      else
+        ok = air_compile_detailed(target, fns[i], &codes[i], rel, err);
+      if (!ok) all_ok = 0;
+    }
+    return all_ok;
+  }
   const AirCoprocOps *cop = (count >= 2u) ? air_get_coproc_ops() : NULL;
   uint64_t (*slab)[4] = NULL;
   void *ssa_slab = NULL;

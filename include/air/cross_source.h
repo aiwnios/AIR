@@ -20,7 +20,7 @@ typedef struct {
   AirType type;
   uint8_t local, bits, is_unsigned;
 } AirCrossSource;
-typedef struct {
+struct AirCrossRequest {
   const AirCrossSource *source;
   unsigned count;
   int gvn, pre, use_loop_invariants;
@@ -33,7 +33,7 @@ typedef struct {
   unsigned direct_exports, direct_reads, direct_rejected, placement_steps;
   int native_scalar_residency; /* producer requests the new scalar engine when enabled */
   const char *trace_name; /* borrowed diagnostic identity; no semantic decisions */
-} AirCrossRequest;
+};
 
 /* Private SysV experiment. A NULL request retains the normal small-function
  * pipeline on rollback, otherwise retry the original scalar request. */

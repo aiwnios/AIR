@@ -109,11 +109,23 @@ int air_compile_relocatable(AirTarget target, AirFunction *f,
  * Unsupported lowering returns zero and never publishes partial code. */
 int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *code,
                          AirRelocs *relocs, AirCompileError *error);
-/* Mega-batch compilation across `count` independent functions (e.g. 64..4096+):
- * packs whole-batch CFG dataflow + interference graphs into ONE single dynamic-
- * `__shared__` CUDA kernel launch (or E4=32 waves on IBM z17 NNPA 0xB93B) before
- * emitting machine code for each function. `relocs` and `errors` are optional. */
+/* A native request retains the existing frontend's typed source identity and
+ * requested pipeline. All arrays and request contents are borrowed until the
+ * synchronous batch returns. Every function must be ready independently (in
+ * particular IPRA clobbers must already be published); compile order is input
+ * order. A function, its mutable arrays and its request must not be shared
+ * between simultaneous entries. */
+typedef struct AirCrossRequest AirCrossRequest;
+typedef struct {
+  AirCrossRequest *cross;
+  unsigned simd; /* 1: the optional SysV SIMD trial, including scalar rollback */
+} AirBatchNativeRequest;
+/* For native requests no raw-source precomputation is installed: legalization
+ * and SIMD trials can change the CFG and slot generation even at equal
+ * dimensions. The canonical per-function consumer solves the current graph.
+ * NULL native selects the existing plain backend batch policy. */
 int air_compile_batch(AirTarget target, AirFunction *const *fns,
+                      const AirBatchNativeRequest *native,
                       AirMachineCode *codes, AirRelocs *relocs,
                       AirCompileError *errors, unsigned count);
 void air_compile_batch_ssa_precompute(AirFunction *const *fns, unsigned count,
