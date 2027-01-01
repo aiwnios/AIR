@@ -8,7 +8,7 @@ static bool abi_transfer_body(const AirFunction *f){
   case AIR_ADD:case AIR_SUB:case AIR_MUL:case AIR_AND:case AIR_OR:case AIR_XOR:
   case AIR_SHL:case AIR_SHR:case AIR_SAR:case AIR_ICMP:case AIR_SELECT:
   case AIR_SEXT:case AIR_ZEXT:case AIR_BITCAST_F2I:case AIR_BITCAST_I2F:
-  case AIR_LOAD:case AIR_STORE:case AIR_V128_LOAD:case AIR_V128_STORE:
+  case AIR_LOAD:case AIR_STORE:case AIR_V128_LOAD:case AIR_V128_STORE:break;
   case AIR_MEMORY:
     if(!air_memory_is(f->v[i].op,f->v[i].aux,AIR_MEM_COPY_SNAPSHOT))return false;
     break;
