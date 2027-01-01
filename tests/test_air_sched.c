@@ -2248,39 +2248,102 @@ static void test_extension_copy_liveness(void) {
  * model, and opcodes it does not list fall back to that class. */
 static void test_opcode_cost_model(void) {
   AirSchedTarget t = air_sched_target_default(AIR_TARGET_X64_SYSV);
-  assert(t.op_costs);
+  const AirSchedCostModel *x64=air_sched_cost_model(t.cost_model);
+  assert(t.cost_model==AIR_SCHED_COST_MODEL_X64 && x64 && x64->x64_fold_pairs);
   /* The shared lane operations retain the old dedicated compare costs. */
   AirValue cmp={.op=AIR_V256_LANE_MEM,.aux=AIR_LANE_CMPEQ|AIR_LANE_MEM_LE,.imm=4};
-  assert(air_sched_value_cost(&t,&cmp).unit == 2 /* UNIT_MEM */);
+  assert(air_sched_value_cost(x64,&cmp).unit == 2 /* UNIT_MEM */);
   cmp.op=AIR_V128_LANE_MEM;
-  assert(air_sched_value_cost(&t,&cmp).unit == 1 /* UNIT_FP */);
+  assert(air_sched_value_cost(x64,&cmp).unit == 1 /* UNIT_FP */);
   assert(air_value_mem_class(&cmp)==AIR_OP_MEM_BARRIER);
   cmp.op=AIR_V256_LANE_MEM;
   assert(air_value_mem_class(&cmp)==AIR_OP_MEM_RMW);
   /* A listed integer op reports the table's class. */
-  assert(air_sched_op_unit(&t, AIR_ADD, 2) == t.op_costs[AIR_ADD].unit);
+  assert(air_sched_op_unit(x64, AIR_ADD, 2) == x64->op[AIR_ADD].unit);
   /* An unlisted opcode keeps the scalar class instead of the zero row. */
-  assert(air_sched_op_unit(&t, AIR_NOP, 2) == 2);
+  assert(air_sched_op_unit(x64, AIR_NOP, 2) == 2);
   AirValue w={.op=AIR_WORD_BUILTIN,.type=AIR_U64,.aux=air_word_builtin_mode(AIR_WORD_OP_CTZ,8,0)};
-  assert(t.mode_costs&&air_sched_value_cost(&t,&w).lat==2);
+  assert(air_sched_value_cost(x64,&w).lat==2);
   w.aux|=AIR_WORD_BUILTIN_REQUIRE_BMI;
-  assert(air_sched_value_cost(&t,&w).lat==1);
+  assert(air_sched_value_cost(x64,&w).lat==1);
   w.aux=air_word_builtin_mode(AIR_WORD_OP_POPCNT,8,0);
-  assert(air_sched_value_cost(&t,&w).lat==3);
+  assert(air_sched_value_cost(x64,&w).lat==3);
   AirSchedTarget a64=air_sched_target_default(AIR_TARGET_AARCH64);
-  assert(air_sched_value_cost(&a64,&w).unit==1 /* UNIT_FP */);
+  const AirSchedCostModel *arm=air_sched_cost_model(a64.cost_model);
+  assert(arm && air_sched_value_cost(arm,&w).unit==1 /* UNIT_FP */);
   w.aux=air_word_builtin_mode(AIR_WORD_OP_BSR,4,0);
-  assert(!air_sched_value_cost(&a64,&w).lat);
+  assert(!air_sched_value_cost(arm,&w).lat);
   /* Embedder family-wide table remains the fallback with no word rows. */
-  AirSchedOpCost custom[AIR_OP_COUNT]={0};
-  custom[AIR_WORD_BUILTIN]=(AirSchedOpCost){7,3,2,0};
-  AirSchedTarget c={.op_costs=custom};
-  assert(air_sched_value_cost(&c,&w).lat==7);
+  AirSchedCostModel custom={0};
+  custom.op[AIR_WORD_BUILTIN]=(AirSchedOpCost){7,3,2,0};
+  AirSchedOpCost cost=air_sched_value_cost(&custom,&w);
+  assert(cost.lat==7 && cost.rtq==3 && cost.uops==2 && !cost.unit);
+  custom.mode[AIR_WORD_OP_BSR]=(AirSchedOpCost){9,5,4,1};
+  cost=air_sched_value_cost(&custom,&w);
+  assert(cost.lat==9 && cost.rtq==5 && cost.uops==4 && cost.unit==1);
   /* E2K has its own existing base model, but no word-family lowering/cost. */
   AirSchedTarget e = air_sched_target_default(AIR_TARGET_E2K);
-  assert(e.op_costs && e.mode_costs && !e.mode_costs[AIR_WORD_OP_ROR].lat);
-  assert(air_sched_op_unit(&e, AIR_ADD, 1) ==
-         (e.op_costs[AIR_ADD].lat ? e.op_costs[AIR_ADD].unit : 1));
+  const AirSchedCostModel *e2k=air_sched_cost_model(e.cost_model);
+  assert(e2k && !e2k->mode[AIR_WORD_OP_BSR].lat);
+  assert(e2k->mode[AIR_MODE_COST_MEMORY_COPY].lat==5);
+  assert(e2k->mode[AIR_MODE_COST_MEMORY_FILL].lat==4);
+  assert(e2k->mode[AIR_MODE_COST_MEMORY_COMPARE].lat==6);
+  assert(air_sched_op_unit(e2k, AIR_ADD, 1) ==
+         (e2k->op[AIR_ADD].lat ? e2k->op[AIR_ADD].unit : 1));
+  assert(air_sched_target_default(AIR_TARGET_X64_WIN64).cost_model==t.cost_model);
+  assert(air_sched_target_default(AIR_TARGET_RV64).cost_model==AIR_SCHED_COST_MODEL_RV64);
+  assert(air_sched_target_default(AIR_TARGET_S390X).cost_model==AIR_SCHED_COST_MODEL_S390X);
+  assert(air_sched_target_default(AIR_TARGET_WASM64).cost_model==AIR_SCHED_COST_MODEL_NONE);
+  const AirSchedCostModel *scalar=air_sched_cost_model(AIR_SCHED_COST_MODEL_NONE);
+  assert(scalar && !air_sched_value_cost(scalar,&w).lat && !scalar->x64_fold_pairs);
+  assert(!air_sched_cost_model(AIR_SCHED_COST_MODEL_COUNT));
+  assert(!air_sched_cost_model(UINT8_MAX));
+}
+
+/* Exercise both scheduler windows with a copied descriptor: identical
+ * builtin and explicit custom rows must yield identical schedules/stats.
+ * A custom row that changes word latency must change the evaluated cycles. */
+static void test_explicit_cost_model_schedule(void) {
+  for (unsigned n=32;n<=128;n*=4) {
+    AirValue v[128]={0},w[128],z[128];
+    v[0]=(AirValue){.op=AIR_ARG,.type=AIR_U64};
+    v[1]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=1};
+    for (unsigned i=2;i<n;i++)
+      v[i]=(i%4==0)?(AirValue){.op=AIR_WORD_BUILTIN,.type=AIR_U64,
+          .a=i-2,.aux=air_word_builtin_mode(AIR_WORD_OP_POPCNT,8,0)}:
+        (AirValue){.op=AIR_ADD,.type=AIR_U64,.a=i-1,.b=i-2};
+    memcpy(w,v,n*sizeof *v); memcpy(z,v,n*sizeof *v);
+    AirBlock a={.end=n,.exit=AIR_RET,.result=n-1},b=a,c=a;
+    uint8_t pf64[2]={0};
+    AirFunction f={.v=v,.nv=n,.vcap=n,.block=&a,.nb=1,.bcap=1,
+      .argc=2,.param_f64=pf64,.is_aot=1};
+    AirFunction g=f,h=f; g.v=w; g.block=&b; h.v=z; h.block=&c;
+    AirSchedTarget t=air_sched_target_default(AIR_TARGET_RV64);
+    AirSchedCostModel custom=*air_sched_cost_model(t.cost_model);
+    AirSchedStats sa={0},sb={0},sc={0};
+    t.gpr_limit=2;
+    assert(air_valid(&f));
+    assert(air_schedule_with_target(&f,NULL,&t,AIR_SCHED_MODE_FULL,&sa));
+    assert(air_schedule_with_custom_costs(&g,NULL,&t,AIR_SCHED_MODE_FULL,&sb,NULL,NULL,&custom));
+    assert(!memcmp(v,w,n*sizeof *v) && a.result==b.result);
+    assert(!memcmp(&sa,&sb,sizeof sa));
+    assert(sa.blocks_scheduled>0);
+    assert(n==32 ? sa.apter64_regions>0 : sa.csr_regions>0);
+    custom.mode[AIR_WORD_OP_POPCNT]=(AirSchedOpCost){29,5,4,1};
+    assert(air_schedule_with_custom_costs(&h,NULL,&t,AIR_SCHED_MODE_FULL,&sc,NULL,NULL,&custom));
+    assert(sc.crit_cycles_before>sa.crit_cycles_before ||
+           sc.crit_cycles_after>sa.crit_cycles_after);
+    assert(air_valid(&h));
+    assert(!air_schedule_with_custom_costs(&h,NULL,&t,AIR_SCHED_MODE_FULL,NULL,NULL,NULL,NULL));
+    custom.mode[AIR_WORD_OP_POPCNT].unit=3;
+    assert(!air_schedule_with_custom_costs(&h,NULL,&t,AIR_SCHED_MODE_FULL,NULL,NULL,NULL,&custom));
+    custom.mode[AIR_WORD_OP_POPCNT].unit=1; custom.x64_fold_pairs=2;
+    assert(!air_schedule_with_custom_costs(&h,NULL,&t,AIR_SCHED_MODE_FULL,NULL,NULL,NULL,&custom));
+    t.cost_model=UINT8_MAX;
+    assert(!air_sched_target_valid(&t));
+    assert(!air_schedule_with_target(&h,NULL,&t,AIR_SCHED_MODE_FULL,NULL));
+    assert(!air_schedule_with_target(&h,NULL,&t,AIR_SCHED_MODE_OFF,NULL));
+  }
 }
 
 int main(void) {
@@ -2319,6 +2382,7 @@ int main(void) {
   test_arg_pin_and_i32_width_guard();
   test_extension_copy_liveness();
   test_opcode_cost_model();
+  test_explicit_cost_model_schedule();
   puts("test_air_sched: ALL PASSED");
   return 0;
 }

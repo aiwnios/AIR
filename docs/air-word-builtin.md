@@ -1,8 +1,8 @@
 # Word builtin family
 AIR's native opcode enumeration now contains one unary pure word family
 `AIR_WORD_BUILTIN`, replacing six individually named native opcodes. Build
-AIR and all callers together: enum values change; `AirSchedTarget` adds an
-optional borrowed static mode-cost table. `AirValue` itself does not grow.
+AIR and all callers together: enum values change; `AirSchedTarget` now selects a static model
+catalog by its one-byte ID (see air-sched-model.md). `AirValue` itself does not grow.
 
 Use `air_word_builtin_mode(kind, width_in_bytes, rotate_count)` as the
 `aux` field. `imm` is zero, `a` supplies the word, `type` is U64 except

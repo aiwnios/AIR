@@ -1,5 +1,6 @@
 /* ---- AArch64 machine model (ARM Neoverse N2 / V2 & Apple M-series SOG) ---- */
-static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT] = {
+[AIR_SCHED_COST_MODEL_AARCH64] = {
+.op = {
   [AIR_ARG] = {1, 1, 1, UNIT_ALU}, [AIR_IMM] = {1, 1, 1, UNIT_ALU},
   [AIR_COPY] = {1, 1, 1, UNIT_ALU}, [AIR_FRAME_ADDR] = {1, 1, 1, UNIT_ALU},
   [AIR_DATA_ADDR] = {1, 1, 1, UNIT_ALU}, [AIR_SHORT_ADDR] = {1, 1, 1, UNIT_ALU},
@@ -40,21 +41,20 @@ static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT] = {
     UNIT_MEM},
   [AIR_V128_LANE_MEM] = {6, 4, 2, UNIT_MEM}, [AIR_V128_FMA_ACCUM_MEM] = {8, 4,
     3, UNIT_MEM},
-
-   [AIR_MEMCHR] = {8, 8, 4, UNIT_MEM},
+  [AIR_MEMCHR] = {8, 8, 4, UNIT_MEM},
   [AIR_STRLEN] = {8, 8, 4, UNIT_MEM},
   [AIR_GF2P8AFFINE] = {12, 16, 4, UNIT_ALU}, [AIR_CLMUL] = {8, 8, 2, UNIT_ALU},
   [AIR_BYTE_XLAT] = {8, 8, 4, UNIT_MEM}, [AIR_BYTE_SCAN_LUT] = {8, 8, 4,
     UNIT_MEM},
   [AIR_CUSE] = {10, 12, 4, UNIT_MEM}, [AIR_STRCPY] = {8, 8, 4, UNIT_MEM},
   [AIR_BLIT_KEY8] = {6, 8, 4, UNIT_MEM},
-};
+},
 
-static const AirSchedOpCost sched_mode_aarch64[AIR_MODE_COST_COUNT] = {
+.mode = {
   [AIR_MODE_COST_MEMORY_COPY] = {5, 8, 4, UNIT_MEM},
-  [AIR_MODE_COST_MEMORY_FILL] = {3, 8, 3,
-    UNIT_MEM},
+  [AIR_MODE_COST_MEMORY_FILL] = {3, 8, 3, UNIT_MEM},
   [AIR_MODE_COST_MEMORY_COMPARE] = {6, 8, 4, UNIT_MEM},
 
   [AIR_WORD_OP_POPCNT]={4,4,4,UNIT_FP}
-};
+},
+},

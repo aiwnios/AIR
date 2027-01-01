@@ -58,15 +58,11 @@ typedef struct {
    * keeps the existing behavior. */
   const AirCirHazardCertificate *hazard_certs;
   unsigned nhazard_certs;
-  /* Optional per-opcode cost table (AIR_OP_COUNT rows). NULL keeps the
-   * scalar class latencies above; air_sched_target_default() installs the
-   * Agner-derived x64 table for the x86-64 targets. */
-  const AirSchedOpCost *op_costs;
+  /* Built-in cost-model ID; zero is the scalar class fallback. */
+  uint8_t cost_model;
   /* Optional borrowed per-function analysis cache (air/pass_state.h).
    * NULL keeps standalone rebuild behavior. */
   struct AirPassState *pass_state;
-  /* Optional static semantic-mode costs, indexed by the shared mode IDs below. Rebuild public model consumers. */
-  const AirSchedOpCost *mode_costs;
 } AirSchedTarget;
 enum { AIR_WORD_COST_BMI_CTZ = AIR_WORD_OP_COUNT,
        AIR_MODE_COST_CMP_LE128 = AIR_WORD_OP_COUNT+1,
@@ -75,21 +71,41 @@ enum { AIR_WORD_COST_BMI_CTZ = AIR_WORD_OP_COUNT,
        AIR_MODE_COST_MEMORY_FILL = AIR_WORD_OP_COUNT+4,
        AIR_MODE_COST_MEMORY_COMPARE = AIR_WORD_OP_COUNT+5,
        AIR_MODE_COST_COUNT = AIR_WORD_OP_COUNT+6 };
-static inline AirSchedOpCost air_sched_value_cost(const AirSchedTarget *t,const AirValue *v) {
-  if(!t)return (AirSchedOpCost){0};
-  if(t->mode_costs){
-    unsigned k=AIR_MODE_COST_COUNT;
-    if(v->op==AIR_WORD_BUILTIN && air_word_builtin_mode_valid(v->aux))
-      k=air_word_builtin_requires_bmi(v->aux)?AIR_WORD_COST_BMI_CTZ:
-        (unsigned)air_word_builtin_kind(v->aux);
-    else if(((v->op==AIR_V128_LANE_MEM)|(v->op==AIR_V256_LANE_MEM)) &
-            air_lane_mem_le((unsigned)v->aux))
-      k=v->op==AIR_V128_LANE_MEM?AIR_MODE_COST_CMP_LE128:AIR_MODE_COST_CMP_LE256;
-    else if((v->op==AIR_MEMORY) & air_memory_mode_valid(v->aux))
-      k=AIR_MODE_COST_MEMORY_COPY + ((unsigned)v->aux >> 8) - AIR_MEM_COPY_SNAPSHOT;
-    if(k<AIR_MODE_COST_COUNT&&t->mode_costs[k].lat)return t->mode_costs[k];
-  }
-  return t->op_costs?t->op_costs[v->op]:(AirSchedOpCost){0};
+/* Built-in cost-model indices, not target ISA enum ordinals. The two x64
+ * ABIs share one cost model; target-specific register budgets stay separate. */
+enum {
+  AIR_SCHED_COST_MODEL_NONE = 0,
+  AIR_SCHED_COST_MODEL_X64,
+  AIR_SCHED_COST_MODEL_AARCH64,
+  AIR_SCHED_COST_MODEL_RV64,
+  AIR_SCHED_COST_MODEL_S390X,
+  AIR_SCHED_COST_MODEL_E2K,
+  AIR_SCHED_COST_MODEL_COUNT
+};
+typedef struct {
+  AirSchedOpCost op[AIR_OP_COUNT];
+  AirSchedOpCost mode[AIR_MODE_COST_COUNT];
+  uint32_t x64_fold_pairs; /* Explicit policy; aligns each static model to 4 bytes. */
+} AirSchedCostModel;
+
+/* Resolve one immutable catalog entry. NONE refers to all-zero costs;
+ * unknown IDs return NULL. Public callers must check before using a view. */
+const AirSchedCostModel *air_sched_cost_model(uint8_t id);
+
+/* Borrow a resolved non-NULL model. Input AIR nodes have valid opcode IDs. */
+static inline AirSchedOpCost air_sched_value_cost(const AirSchedCostModel *model,
+                                                   const AirValue *v) {
+  unsigned k=AIR_MODE_COST_COUNT;
+  if (v->op==AIR_WORD_BUILTIN && air_word_builtin_mode_valid(v->aux))
+    k=air_word_builtin_requires_bmi(v->aux)?AIR_WORD_COST_BMI_CTZ:
+      (unsigned)air_word_builtin_kind(v->aux);
+  else if (((v->op==AIR_V128_LANE_MEM)|(v->op==AIR_V256_LANE_MEM)) &
+           air_lane_mem_le((unsigned)v->aux))
+    k=v->op==AIR_V128_LANE_MEM?AIR_MODE_COST_CMP_LE128:AIR_MODE_COST_CMP_LE256;
+  else if ((v->op==AIR_MEMORY) & air_memory_mode_valid(v->aux))
+    k=AIR_MODE_COST_MEMORY_COPY + ((unsigned)v->aux >> 8) - AIR_MEM_COPY_SNAPSHOT;
+  if (k<AIR_MODE_COST_COUNT && model->mode[k].lat) return model->mode[k];
+  return model->op[v->op];
 }
 
 /* Zero a scheduling model before filling it in. All-zero fields mean the
@@ -105,7 +121,8 @@ static inline void air_sched_target_init(AirSchedTarget *t) {
 static inline int air_sched_target_valid(const AirSchedTarget *t) {
   if (!t) return 0;
   if (!t->gpr_limit || !t->fpr_limit || !t->issue_width || !t->alu_units ||
-      !t->fp_units || !t->mem_units || t->prefer_latency > 1)
+      !t->fp_units || !t->mem_units || t->prefer_latency > 1 ||
+      t->cost_model >= AIR_SCHED_COST_MODEL_COUNT)
     return 0;
   if (t->nhazard_certs && !t->hazard_certs) return 0;
   return 1;
@@ -115,9 +132,9 @@ static inline int air_sched_target_valid(const AirSchedTarget *t) {
  * this opcode, else the caller's scalar class. A row is 'listed' when its
  * latency is nonzero - unit 0 is a valid UNIT_ALU value, so the unit alone
  * cannot distinguish an unlisted opcode from an integer one. */
-static inline unsigned air_sched_op_unit(const AirSchedTarget *t, AirOp op,
+static inline unsigned air_sched_op_unit(const AirSchedCostModel *model, AirOp op,
                                          unsigned class_unit) {
-  if (t && t->op_costs && t->op_costs[op].lat) return t->op_costs[op].unit;
+  if (model && (unsigned)op<AIR_OP_COUNT && model->op[op].lat) return model->op[op].unit;
   return class_unit;
 }
 
@@ -164,7 +181,7 @@ typedef struct {
 AirSchedTarget air_sched_target_default(AirTarget target);
 
 /* Schedule basic blocks of f in place and refresh alloc->last if alloc != NULL.
- * Returns 1 on success (including clean bypass), 0 only on allocation failure. */
+ * Returns 1 on success (including clean bypass), 0 on invalid model or failure. */
 int air_schedule(AirFunction *f, AirAllocation *alloc, AirTarget target,
                  AirSchedMode mode, AirSchedStats *stats);
 
@@ -178,6 +195,12 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
 typedef struct { uint8_t gpr,fpr,hot; } AirSchedResidency;
 int air_schedule_with_residency(AirFunction *,AirAllocation *,const AirSchedTarget *,
                                 AirSchedMode,AirSchedStats *,const uint8_t *,const AirSchedResidency *);
+/* Explicit rare custom-model path. The borrowed descriptor overrides the
+ * built-in ID for this call, including an explicit x64 folding policy.
+ * No global registration, allocation, or per-target table pointer. */
+int air_schedule_with_custom_costs(AirFunction *,AirAllocation *,const AirSchedTarget *,
+                                   AirSchedMode,AirSchedStats *,const uint8_t *,
+                                   const AirSchedResidency *,const AirSchedCostModel *);
 int air_schedule_with_loop_hints(AirFunction *f, AirAllocation *alloc,
                                  const AirSchedTarget *tgt, AirSchedMode mode,
                                  AirSchedStats *stats,const uint8_t *loop_hint);

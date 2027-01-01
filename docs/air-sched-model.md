@@ -1,12 +1,59 @@
-# x64 machine model for the AIR scheduler
+# Scheduler cost catalog
 
-`src/arch/x86_64/sched_model.inc` defines `agner_x64`, the scheduler table
-with a row per AIR opcode
-(one four-byte row per AirOp). It replaces the hand-written x64 latency classes
-with measured values from Agner Fog's *Instruction tables* (2025-09-20), AMD
-Zen 4 section, the core AIRcc is tuned on. Rows are indexed by `AirOp` and left
-zero when an opcode has no useful x64 equivalent; those keep the scalar class
-model in `AirSchedTarget`.
+The normal scheduling target carries only a one-byte cost-model ID, not
+an opcode-table pointer and a separate mode-table pointer. Built-in IDs
+are stable within this native source ABI:
+
+| ID | Model |
+| --: | --- |
+| 0 | NONE, scalar-class fallback |
+| 1 | X64, common to SysV and Win64 |
+| 2 | AArch64 |
+| 3 | RV64 |
+| 4 | s390x |
+| 5 | E2K |
+
+The register/issue budgets and scalar fallback latencies stay in
+AirSchedTarget, which is 56 bytes on the LP64 host (formerly 72). The
+static catalog holds one contiguous AirSchedCostModel per ID with
+opcode rows and semantic-mode rows. Each row remains the same four-byte
+latency, reciprocal throughput, uop count, unit tuple. The scheduler
+resolves the model once at entry and selects one row per window node;
+there is no table allocation or per-operation target dispatch. A zero
+mode-row latency falls back to the opcode row; a zero opcode-row latency
+falls back to the existing scalar classes.
+
+air_sched_cost_model(id) returns the borrowed static descriptor (NULL
+for an invalid ID). air_sched_value_cost and air_sched_op_unit now
+accept this descriptor, not a pointer to the target. Normal callers
+using air_sched_target_default and air_schedule* need no source
+changes, but must rebuild together with AIR because the target layout
+changed. The known Aiwnios public f85ccdb caller constructs a default
+target and adjusts only its register limits; its source is unchanged.
+
+A caller with its own costs uses the explicit borrowed custom-model
+entry point. For example:
+
+    AirSchedTarget t = air_sched_target_default(AIR_TARGET_X64_SYSV);
+    AirSchedCostModel custom = *air_sched_cost_model(t.cost_model);
+    custom.op[AIR_ADD] = (AirSchedOpCost){2, 4, 1, 0};
+    int ok = air_schedule_with_custom_costs(f, alloc, &t, mode, stats,
+                                            loop_hint, residency, &custom);
+
+The descriptor overrides the built-in ID for that call only. A
+zero-initialized descriptor with selected rows supplies a family-wide
+custom model with scalar fallback, as the former optional custom
+pointer did. The explicit x64_fold_pairs flag controls the existing
+x86-64 addressing-fold preservation policy; a zero-initialized custom
+model does not infer a target from pointer identity. Null custom
+descriptors, invalid IDs and out-of-range execution classes are
+rejected at the scheduling entry point. No compatibility aliases or
+registration table for private pointers are kept.
+
+The x64 cost rows in src/arch/x86_64/sched_model.inc are derived from Agner
+Fog's Instruction tables (2025-09-20), AMD Zen 4 section, the core AIRcc is
+tuned on. Each architecture contributes one designated element of the
+static model catalog.
 
 ## Row layout
 
@@ -18,11 +65,9 @@ model in `AirSchedTarget`.
 - `uops` - macro-ops issued,
 - `unit` - execution class: 0 integer ALU, 1 floating point/SIMD, 2 memory.
 
-The scheduler consumes `lat` (through `op_latency()`) and `unit` (through
-`op_unit()`) in both the Apter-64 and CSR window paths. `rtq` and `uops` are
-recorded for a future per-port issue model; the current three-unit issue model
-cannot represent per-port restrictions, and a variant that consumed them was
-not measurably better.
+Both Apter-64 and CSR consume latency and execution class; Apter-64 also
+uses the uop count. Reciprocal throughput remains recorded in the catalog;
+the three-unit issue model does not represent per-port restrictions.
 
 ## Source mapping
 
