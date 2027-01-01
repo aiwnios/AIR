@@ -467,14 +467,14 @@ static const char *register_statement(Program *p, RegisterText *a, int n, char *
   if (!strncmp(w[0],"atom.cas.",9)) return named_cas(p,a,n,w);
   if (word(w[0],"trap"))
     return n==2 && seal_block(p,a,AIR_TRAP,0,0) ? NULL : "expected trap;";
-  if (word(w[0],"memcpy.u64")) {
+  if (word(w[0],"memory.copy.u64")) {
     unsigned bytes;
     if (n!=7 || !word(w[2],",") || !word(w[4],",") ||
         !number(w[5],129,&bytes) || !bytes)
-      return "expected memcpy.u64 DST, SRC, SIZE (1..128);";
+      return "expected memory.copy.u64 DST, SRC, SIZE (1..128);";
     unsigned dst=reg_read(p,a,w[1],AIR_U64), src=reg_read(p,a,w[3],AIR_U64);
     if (dst==NO_VALUE || src==NO_VALUE) return "memcpy needs .u64 addresses";
-    return write_register(p,a,NO_VALUE,(AirValue){.op=AIR_MEMCPY_SMALL,.type=AIR_I64,
+    return write_register(p,a,NO_VALUE,(AirValue){.op=AIR_MEMORY,.aux=air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0),.type=AIR_I64,
                                                 .a=dst,.b=src,.imm=bytes});
   }
   if (word(w[0],"memchr.u64")) {

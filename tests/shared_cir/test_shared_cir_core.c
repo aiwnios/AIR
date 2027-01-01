@@ -12,6 +12,7 @@
  *      bitmask projection.
  *   5. Verifier acceptance & rejection cases.
  *   6. Shared lowering consumer (air_cir_lower_node) under C23 and HolyC policies. */
+#include "air/memory_ops.h"
 #include "air/cir.h"
 #include "air/cir_frame_address.h"
 #ifdef NDEBUG
@@ -526,14 +527,14 @@ static void test_shared_lowering(void) {
   assert(!air_cir_lower_node(&log, test_emit, &c23, &n_x87, air_cir_type_void(), 1, 2, 0, &res));
   assert(log.n == 0);
 
-  /* 7. Aggregate byte copy: AIR_MEMCPY_SMALL(dst, src, size), result = dst. */
+  /* 7. Aggregate byte copy: AIR_MEMORY copy mode(dst, src, size), result = dst. */
   AirCirType agg16 = {.kind = AIR_CIR_TY_AGG, .size = 16, .align = 8};
   AirCirNode n_cpy = {
     .op = AIR_CIR_OP_COPY, .value_type = agg16, .storage_type = agg16,
   };
   memset(&log, 0, sizeof(log));
   assert(air_cir_lower_node(&log, test_emit, &c23, &n_cpy, air_cir_type_void(), 12, 13, 0, &res));
-  assert(log.n == 1 && log.v[0].op == AIR_MEMCPY_SMALL && log.v[0].a == 12 &&
+  assert(log.n == 1 && air_memory_is(log.v[0].op, log.v[0].aux, AIR_MEM_COPY_SNAPSHOT) && log.v[0].a == 12 &&
          log.v[0].b == 13 && log.v[0].imm == 16 && res == 12);
 
   /* Wider than the small-copy contract falls back to the legacy memmove. */

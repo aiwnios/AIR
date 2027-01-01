@@ -83,7 +83,7 @@ fn compare i64 u64 %memcmp u64 %lhs u64 %rhs u64 %len
 | `st.TYPE` | `.u64` address, source |
 | `ld.volatile.TYPE` | destination or `_`, `.u64` address (AIR 3.1 only) |
 | `st.volatile.TYPE` | `.u64` address, source (AIR 3.1 only) |
-| `memcpy.u64` | destination address, source address, byte count (1–128); overlaps are safe |
+| `memory.copy.u64` | destination address, source address, byte count (1–128); overlaps are safe |
 | `atom.cas.UWIDTH` | `.u64` destination, address, expected, replacement |
 | `switch.TYPE` | selector, default label, comma-separated `key: label` or `low..high: label` |
 | `trap` | no operands |

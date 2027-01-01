@@ -20,13 +20,12 @@ static inline AirOpMemClass air_mode_mem_class(AirOp op, int aux) {
   if ((op == AIR_V128_LANE_MEM) & air_lane_mem_le((unsigned)aux))
     return AIR_OP_MEM_BARRIER;
   switch (op) {
-  case AIR_MEMCPY_SMALL:
-  case AIR_MEMSET_SMALL:
-  case AIR_MEMCMP_SMALL:
+  case AIR_MEMORY:
   case AIR_MEMCHR:
   case AIR_STRLEN:
   {
     const AirMemoryContract *m = air_memory_contract(op, aux);
+    if (!m) return AIR_OP_MEM_BARRIER;
     return m->write_mask ? (m->read_mask ? AIR_OP_MEM_RMW : AIR_OP_MEM_STORE)
                          : AIR_OP_MEM_LOAD;
   }

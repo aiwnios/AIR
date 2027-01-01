@@ -213,8 +213,8 @@ fn f u64 u64 u64
 block 0
 0 = arg u64 0 0 0 0 0
 1 = arg u64 0 0 0 0 1
-2 = memset_small u64 0 0 0 166 32
-3 = memcpy_small u64 1 0 0 0 31
+2 = memory u64 0 0 0 678 32
+3 = memory u64 1 0 0 256 31
 ret 1
 `);
   assert.equal(bulk.run(5n,13n),13n);
@@ -269,7 +269,7 @@ ${feature}
 block 0
 0 = arg u64 0 0 0 0 0
 1 = arg u64 0 0 0 0 1
-2 = memcmp_small u64 0 1 0 0 ${count}
+2 = memory u64 0 1 0 768 ${count}
 ret 2
 `);
     const m = new Uint8Array(cmp.memory.buffer);

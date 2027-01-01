@@ -54,6 +54,7 @@ static const AirSchedOpCost sched_costs_aarch64[AIR_OP_COUNT];
 static const AirSchedOpCost sched_costs_rv64[AIR_OP_COUNT];
 static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT];
 static const AirSchedOpCost sched_costs_e2k[AIR_OP_COUNT];
+static const AirSchedOpCost sched_mode_e2k[AIR_MODE_COST_COUNT];
 
 static const AirSchedOpCost agner_mode_x64[AIR_MODE_COST_COUNT];
 static const AirSchedOpCost sched_mode_aarch64[AIR_MODE_COST_COUNT];
@@ -205,6 +206,7 @@ AirSchedTarget air_sched_target_default(AirTarget target) {
     t.mode_costs = sched_mode_s390x;
     break;
     case AIR_TARGET_E2K : t.op_costs = sched_costs_e2k;
+    t.mode_costs = sched_mode_e2k;
     break;
     default : break;
   }
@@ -256,8 +258,8 @@ static unsigned op_latency_class(const AirValue *v, const AirSchedTarget *t) {
     case AIR_SEG_LOAD :
     case AIR_X64_SEG_LOAD :
     case AIR_X64_ATOMIC_LOAD :
-    case AIR_MEMCMP_SMALL :
     return t->lat_load;
+    case AIR_MEMORY: return air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT) ? t->lat_load : t->lat_alu;
     case AIR_FADD :
     case AIR_FSUB :
     case AIR_FCMP :
@@ -304,9 +306,7 @@ static unsigned op_unit_class(const AirValue *v) {
     case AIR_X64_SEG_LOAD :
     case AIR_X64_SEG_STORE :
     case AIR_X64_ATOMIC_LOAD :
-    case AIR_MEMCPY_SMALL :
-    case AIR_MEMSET_SMALL :
-    case AIR_MEMCMP_SMALL :
+    case AIR_MEMORY:
     case AIR_ATOMIC_RMW :
     case AIR_ATOMIC_CAS :
     case AIR_X64_ATOMIC_EXCHANGE :
@@ -346,14 +346,12 @@ static unsigned op_unit(const AirValue *v, const AirSchedTarget *t) {
 }
 
 static uint8_t value_reg_class(const AirValue *v, int is_live) {
-  if (!is_live) return RC_NONE;
+  if (!is_live || air_memory_writes(v->op, v->aux)) return RC_NONE;
   switch (v->op) {
     case AIR_NOP :
     case AIR_IMM :
     case AIR_STORE :
     case AIR_VSET :
-    case AIR_MEMCPY_SMALL :
-    case AIR_MEMSET_SMALL :
     case AIR_BOUNDS_CHECK :
     case AIR_WASM_LONGJMP :
     case AIR_WASM_AOT_YIELD :
@@ -368,7 +366,7 @@ static uint8_t value_reg_class(const AirValue *v, int is_live) {
  *     target guaranteed-valid private stack slots; non-overlapping [off, off+w)
  *     ranges cannot alias, and direct frame loads cannot fault so they may
  *     speculate across AIR_OP_MEM_TRAP (div/mod) unless store-aliased.
- *   - Any non-frame load (arbitrary pointer or AIR_MEMCMP_SMALL) may fault and
+ *   - Any non-frame load (arbitrary pointer or AIR_MEMORY compare mode) may fault and
  *     conservatively aliases all memory accesses; it MUST stay ordered relative
  *     to AIR_OP_MEM_TRAP in both directions so signal/try fault identity is preserved. */
 typedef struct {
@@ -405,7 +403,7 @@ static MemAccess make_mem_access(const AirFunction *f, const AirAaFacts *aa,
     if (air_aa_access(aa, f, global_idx, &m.acc) && !m.is_frame &&
         m.acc.frame.known &&
         (v->op == AIR_V128_LOAD || v->op == AIR_V128_STORE ||
-         v->op == AIR_V128_BIN_RR || v->op == AIR_MEMSET_SMALL)) {
+         v->op == AIR_V128_BIN_RR || air_memory_is(v->op, v->aux, AIR_MEM_FILL_BYTE))) {
       m.is_frame = 1;
       m.width = (uint8_t)m.acc.frame.width;
       m.off = m.acc.frame.offset;

@@ -1302,6 +1302,11 @@ AirInterpretStatus air_vm_add_function(AirBcVm *vm,
         free(e->arity); e->arity = NULL;
         return AIR_INTERPRET_UNSUPPORTED;
       }
+      if (op == AIR_MEMORY &&
+          !air_memory_fixed_size(&fn->v[k], air_memory_contract(op, fn->v[k].aux))) {
+        free(e->arity); e->arity = NULL;
+        return AIR_INTERPRET_INVALID;
+      }
       e->arity[k] = (int8_t)air_mode_arity(op, fn->v[k].aux);
     }
   }
@@ -2852,21 +2857,30 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         if (status != AIR_INTERPRET_OK) goto cleanup;
         break;
       }
-      case AIR_MEMCPY_SMALL:
-        status = air_vm_memcpy(vm, a, rhs, (size_t)v->imm);
+      case AIR_MEMORY: {
+        /* All admitted modes have a bounded byte extent. Copy/fill return
+         * dst in the VM, comparison returns a difference bit. */
+        const AirMemoryContract *m = air_memory_contract(v->op, v->aux);
+        unsigned size = air_memory_fixed_size(v, m);
+        if (!size) { status = AIR_INTERPRET_INVALID; goto cleanup; }
+        switch (air_memory_kind(v->op, v->aux)) {
+        case AIR_MEM_COPY_SNAPSHOT:
+          status = air_vm_memcpy(vm, a, rhs, size);
+          x = a;
+          break;
+        case AIR_MEM_FILL_BYTE:
+          status = air_vm_memset(vm, a, air_memory_fill_byte(v->aux), size);
+          x = a;
+          break;
+        case AIR_MEM_COMPARE_DIFFERENT: {
+          int cmp = 0;
+          status = air_vm_memcmp(vm, a, rhs, size, &cmp);
+          x = cmp != 0;
+          break;
+        }
+        default: status = AIR_INTERPRET_INVALID; break;
+        }
         if (status != AIR_INTERPRET_OK) goto cleanup;
-        x = a;
-        break;
-      case AIR_MEMSET_SMALL:
-        status = air_vm_memset(vm, a, (uint8_t)v->aux, (size_t)v->imm);
-        if (status != AIR_INTERPRET_OK) goto cleanup;
-        x = a;
-        break;
-      case AIR_MEMCMP_SMALL: {
-        int cmp = 0;
-        status = air_vm_memcmp(vm, a, rhs, (size_t)v->imm, &cmp);
-        if (status != AIR_INTERPRET_OK) goto cleanup;
-        x = cmp == 0 ? 0u : 1u;
         break;
       }
       case AIR_MEMCHR: {

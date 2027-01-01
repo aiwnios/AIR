@@ -122,7 +122,7 @@ values and the exported scalar ABI stay i64. An address above 0xffffffff
 traps rather than wrapping. Both Wasm targets lower existing small copy and
 fill intrinsics to `memory.copy` and `memory.fill`.
 The Wasm targets also implement unsigned high multiply with integer limbs and
-`memcmp_small` with bounded loads. Like the native opcode, the latter returns
+`memory` compare mode with bounded loads. Like the native opcode, the latter returns
 0 for equal bytes and 1 for unequal bytes, not a C `memcmp` ordering result. Standalone modules
 that contain atomic operations export shared memory. Integer RMW and CAS
 require naturally aligned addresses and use Wasm's atomic ordering.

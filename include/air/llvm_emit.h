@@ -21,7 +21,7 @@ typedef enum {
 } AirLlvmSymKind;
 
 /* Bound explicit synthetic fixed copies at the LLVM module boundary.
- * AIR_MEMCPY_SMALL remains 1..128 on every backend. */
+ * AIR_MEMORY copy mode remains 1..128 on every backend. */
 enum { AIR_LLVM_C_MEMMOVE_MAX = 1u << 20 };
 
 typedef struct AirLlvmCallbacks {

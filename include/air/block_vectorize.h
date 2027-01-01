@@ -421,10 +421,10 @@ static int air_vec_private_frame(const AirFunction *f) {
       } else if (v->op==AIR_COPY && a) {
         if (air_int_width(v->type)!=64) return 0;
         address[i]=1;
-      } else if (v->op==AIR_MEMCPY_SMALL || v->op==AIR_MEMSET_SMALL) {
+      } else if (air_memory_writes(v->op, v->aux)) {
         address[i]=(uint8_t)a; /* Its result is the destination pointer. */
-      } else if ((a && v->op!=AIR_LOAD && v->op!=AIR_STORE && v->op!=AIR_MEMCMP_SMALL) ||
-                 (d && v->op!=AIR_MEMCMP_SMALL) || c) return 0;
+      } else if ((a && v->op!=AIR_LOAD && v->op!=AIR_STORE && !air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT)) ||
+                 (d && !air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT)) || c) return 0;
     }
     if (air_exit_has_value(b->exit) && address[b->result]) return 0;
   }

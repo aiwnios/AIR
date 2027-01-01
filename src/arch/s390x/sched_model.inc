@@ -41,9 +41,9 @@ static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT] = {
     UNIT_MEM},
   [AIR_V128_LANE_MEM] = {6, 4, 2, UNIT_MEM}, [AIR_V128_FMA_ACCUM_MEM] = {8, 4,
     3, UNIT_MEM},
-  [AIR_MEMCPY_SMALL] = {4, 4, 2, UNIT_MEM}, /* VLM+VSTM on VX / MVC */
-  [AIR_MEMSET_SMALL] = {4, 4, 1, UNIT_MEM}, /* XC / MVI+MVC */
-  [AIR_MEMCMP_SMALL] = {4, 4, 1, UNIT_MEM}, /* CLC */
+
+
+
   [AIR_MEMCHR] = {6, 8, 4, UNIT_MEM}, /* VLBB+LCBB+VFEEB / SRST */
   [AIR_STRLEN] = {6, 8, 4, UNIT_MEM}, /* VLBB+LCBB+VFENEZB / SRST */
 
@@ -57,5 +57,9 @@ static const AirSchedOpCost sched_costs_s390x[AIR_OP_COUNT] = {
 };
 
 static const AirSchedOpCost sched_mode_s390x[AIR_MODE_COST_COUNT] = {
+  [AIR_MODE_COST_MEMORY_COPY] = {4, 4, 2, UNIT_MEM},
+  [AIR_MODE_COST_MEMORY_FILL] = {4, 4, 1, UNIT_MEM},
+  [AIR_MODE_COST_MEMORY_COMPARE] = {4, 4, 1, UNIT_MEM},
+
   [AIR_WORD_OP_POPCNT]={2,2,1,UNIT_ALU}
 };

@@ -44,7 +44,7 @@ $feature
 block 0
 0 = arg u64 0 0 0 0 0
 1 = arg u64 0 0 0 0 1
-2 = memcmp_small u64 0 1 0 0 $n
+2 = memory u64 0 1 0 768 $n
 ret 2
 AIR
   "$airc" emit "$target" cmp.air "cmp$n.bin"

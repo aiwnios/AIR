@@ -59,13 +59,17 @@ by declaration order, starting at zero.
 
 Comparison conditions are `eq ne slt sle sgt sge ult ule ugt uge`
 in that numeric order (0–9) in `AUX`; floating comparisons only use 0–5.
-`memcpy_small` uses AIR's overlap-safe small-copy path, `memset_small`
-takes a literal byte, `memcmp_small` returns 0 for equal and 1 for
-different, and `memchr` takes a source address, needle word and byte count
-and returns the first matching address or 0; `strlen` takes a source address
-and returns the bytes before the first NUL. For runtime lengths or signed libc ordering, use `call` with
-a caller-supplied function pointer; [compare.air](../examples/compare.air)
-shows the call and sign-extension for libc's 32-bit result.
+The `memory` opcode carries a fixed byte-range kind in auxiliary bits 15:8.
+Kind 1 (aux 256) snapshots the source before writing the destination (overlaps
+are valid); kind 2 (aux 512 + byte) fills the destination with that byte; kind 3
+(aux 768) compares for equality, returning 0 equal / 1 different. The immediate
+byte count must be 1..128. Fill's only SSA operand is the destination. Copy
+and compare have two address operands; reserved kind/payload bits are refused.
+The former three opcode spellings are not aliases. Dynamic `memchr` takes an address, needle word and count, returning first
+match address or 0; `strlen` returns the bytes before the first NUL. For runtime
+lengths or signed libc ordering, use `call` with a caller-supplied pointer;
+[compare.air](../examples/compare.air) shows sign-extension of libc's result.
+This does not extend AIRBC guest/bundle wire profiles.
 
 For bounded equality, AArch64 compares chunks of 16 bytes with NEON.
 WebAssembly can do the same with `feature simd128`; x64 uses 32-byte

@@ -306,11 +306,12 @@ static const char *full_validate(Program *p) {
       case AIR_BOUNDS_CHECK: case AIR_ATOMIC_CAS:
         if (width!=1 && width!=2 && width!=4 && width!=8) return "invalid memory width";
         break;
-      case AIR_MEMSET_SMALL:
-        if ((unsigned)v->aux > 255) return "invalid fill byte";
-        /* fall through */
-      case AIR_MEMCPY_SMALL: case AIR_MEMCMP_SMALL:
-        if (!v->imm || v->imm > 128) return "small memory op needs a size from 1 to 128";
+      case AIR_MEMORY:
+        if (!air_memory_mode_valid(v->aux)) return "invalid fixed memory kind or byte";
+        if (!air_memory_fixed_size(v, air_memory_contract(v->op, v->aux)))
+          return "small memory size must be 1..128";
+        if (v->c || (air_memory_is(v->op, v->aux, AIR_MEM_FILL_BYTE) && v->b))
+          return "unused fixed memory operand";
         break;
       case AIR_X64_ATOMIC_EXCHANGE: case AIR_X64_ATOMIC_LOAD: case AIR_X64_CRC32:
         if (!air_x64_atomic_mode_valid(v)) return "invalid x64 atomic memory width";

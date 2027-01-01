@@ -30,7 +30,7 @@ legacy native trap-folding pass in LLVM emission.
 Current explicit scope: hosted Linux x86-64 SysV scalar signatures up
 to 64-bit integer/floating/pointer carriers, fixed indirect calls,
 direct promoted-scalar variadic calls and scalar va_arg definitions,
-ordinary fixed memory copies up to 1 MiB (without widening AIR_MEMCPY_SMALL),
+ordinary fixed memory copies up to 1 MiB (without widening AIR_MEMORY copy mode),
 local frame alignment up to 16,
 bounded CFG functions up to 4096 source blocks (with branch expansion capacity),
 ordinary symbol linkage, hidden/protected visibility and semantic
@@ -42,7 +42,7 @@ copy marker and checks its fixed pointer/pointer/size ABI, then emits the
 overlap-safe LLVM memmove intrinsic. An ordinary C call to a function named
 memmove remains an ordinary call; it does not obtain the marker. Volatile or
 atomic whole-object copies, underproven alignment/layout and unbounded size
-remain rejected. The existing AIR_MEMCPY_SMALL contract stays 1..128 bytes.
+remain rejected. The existing AIR_MEMORY copy mode contract stays 1..128 bytes.
 
 Fixed aggregate signatures and calls use source-proven SysV eightbyte
 classes and exact field coercions. Register-class records support admitted

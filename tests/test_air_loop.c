@@ -274,7 +274,7 @@ static void licm_switch_mem(int overlap, int unsafe_div) {
   AirValue v[]={
     ARG(0),SET(0,0),IMM(0),SET(1,2),V(FRAME_ADDR,0,0,(uint64_t)-8,0),
     ARG(1),V(STORE,4,5,0,8),ALU(ZERO,0,0),
-    V(FRAME_ADDR,0,0,(uint64_t)-16,0),V(MEMSET_SMALL,8,0,4,37),
+    V(FRAME_ADDR,0,0,(uint64_t)-16,0),V(MEMORY,8,0,4,air_memory_aux(AIR_MEM_FILL_BYTE,37)),
     V(FRAME_ADDR,0,0,(uint64_t)-8,0),V(LOAD,10,0,0,8),IMM(7),ALU(ADD,11,12),
     GET(1),ALU(ADD,14,13),SET(1,15),GET(0),IMM(1),ALU(SUB,17,18),SET(0,19),
     GET(1)

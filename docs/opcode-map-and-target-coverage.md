@@ -52,14 +52,14 @@ every target accepts it in every mode.
 | Integer/bitwise | `zero neg bnot sext zext add sub mul umulhi sdiv udiv smod umod and or xor shl shr sar icmp select` |
 | Floating point and casts | `fadd fsub fmul fdiv fneg fabs fsqrt fcmp i2f u2f f2i f2u bitcast_i2f bitcast_f2i fconvert` |
 | Memory and atomics | `load store seg_load bounds_check atomic_rmw atomic_cas bitop` |
-| Fixed-size memory intrinsics | `memcpy_small memset_small memcmp_small v128_bin_mem v128_lane_mem` |
+| Fixed-size memory intrinsics | `memory v128_bin_mem v128_lane_mem` |
 | Calls and raw code | `call raw_asm` |
 | Wasm host integration | `wasm_try wasm_longjmp wasm_aot_yield` |
 
 Terminators: `next ret jmp jnz jmpi trap switch`.
 
 A few semantics frontend authors should not infer from names:
-`memcmp_small` compares for equality (0 equal, 1 different), not
+`memory` compare mode compares for equality (0 equal, 1 different), not
 lexicographic order. `atomic_cas` is strong and sequentially consistent,
 returns the old value, and requires natural alignment. `v128_bin_mem` does
 two complete 16-byte reads before a bitwise AND/OR/XOR and one write; it

@@ -31,7 +31,13 @@ static const AirSchedOpCost sched_costs_e2k[AIR_OP_COUNT] = {
   [AIR_F2U] = {4, 2, 1, UNIT_FP}, [AIR_FCONVERT] = {4, 2, 1, UNIT_FP},
   [AIR_BITCAST_I2F] = {1, 1, 1, UNIT_FP}, [AIR_BITCAST_F2I] = {1, 1, 1,
     UNIT_FP},
-  [AIR_MEMCPY_SMALL] = {5, 8, 3, UNIT_MEM}, [AIR_MEMSET_SMALL] = {4, 8, 2,
+
+
+};
+
+static const AirSchedOpCost sched_mode_e2k[AIR_MODE_COST_COUNT] = {
+  [AIR_MODE_COST_MEMORY_COPY] = {5, 8, 3, UNIT_MEM},
+  [AIR_MODE_COST_MEMORY_FILL] = {4, 8, 2,
     UNIT_MEM},
-  [AIR_MEMCMP_SMALL] = {6, 8, 3, UNIT_MEM},
+  [AIR_MODE_COST_MEMORY_COMPARE] = {6, 8, 3, UNIT_MEM},
 };

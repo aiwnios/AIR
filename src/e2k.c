@@ -933,9 +933,9 @@ static int plan_frame(Emitter *e) {
       if (v->op == AIR_ARG && (e->blk_prior_call[k] || i > e->blk_first_call[k]))
         saved |= 1u << (v->imm < 8 ? (unsigned)v->imm : AIR_E2K_TAIL);
       if (v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS || v->op == AIR_BITOP ||
-          v->op == AIR_V128_BIN_MEM || v->op == AIR_MEMCMP_SMALL)
+          v->op == AIR_V128_BIN_MEM || air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT))
         if (e->first < 20) e->first = 20;
-      if (v->op == AIR_MEMCPY_SMALL) e->first = 34;
+      if (air_memory_is(v->op, v->aux, AIR_MEM_COPY_SNAPSHOT)) e->first = 34;
 #if AIR_EXPERIMENTAL_E2K_PACKED
       if (v->op == AIR_V128_ARITH_MEM) {
         if (e->iset < 5
@@ -2023,7 +2023,8 @@ static int small_memory(Emitter *e, const AirValue *v, unsigned d) {
   unsigned n = vector ? 16 : (unsigned)v->imm;
   unsigned a = force(e, read_value(e, v->a, X), X);
   unsigned b = NO_REG;
-  if (v->op != AIR_MEMSET_SMALL) b = force(e, read_value(e, v->b, Y), Y);
+  AirMemoryKind memkind=air_memory_kind(v->op, v->aux);
+  if (!(memkind == AIR_MEM_FILL_BYTE)) b = force(e, read_value(e, v->b, Y), Y);
   if (vector) {
     static const AirE2kOpcode ops[] = {AIR_E2K_ANDD, AIR_E2K_ORD, AIR_E2K_XORD};
     unsigned c = force(e, read_value(e, v->c, Z), Z);
@@ -2032,22 +2033,22 @@ static int small_memory(Emitter *e, const AirValue *v, unsigned d) {
       alu(e, AIR_E2K_LDD, gpr(18+i), c, IMM(i*8));
       alu(e, ops[v->aux], gpr(16+i), gpr(16+i), REG(gpr(18+i)));
     }
-  } else if (v->op == AIR_MEMSET_SMALL) {
-    if ((unsigned)v->aux > 255) return reject(e, "invalid e2k fill byte");
-    move(e, Y, IMM((unsigned)v->aux * UINT64_C(0x0101010101010101)));
+  } else if ((memkind == AIR_MEM_FILL_BYTE)) {
+    if (!air_memory_mode_valid(v->aux)) return reject(e, "invalid e2k fill byte");
+    move(e, Y, IMM(air_memory_fill_byte(v->aux) * UINT64_C(0x0101010101010101)));
   } else {
     unsigned src = 16;
     for (unsigned i = 0; i < n;) {
       unsigned width = chunk(n - i);
       alu(e, memory_op(width, 0), gpr(src), b, IMM(i));
-      if (v->op == AIR_MEMCMP_SMALL) {
+      if ((memkind == AIR_MEM_COMPARE_DIFFERENT)) {
         alu(e, memory_op(width, 0), gpr(17), a, IMM(i));
         alu(e, AIR_E2K_XORD, gpr(18), gpr(16), REG(gpr(17)));
         alu(e, AIR_E2K_ORD, gpr(19), i ? gpr(19) : U(0), REG(gpr(18)));
       } else ++src;
       i += width;
     }
-    if (v->op == AIR_MEMCMP_SMALL) {
+    if ((memkind == AIR_MEM_COMPARE_DIFFERENT)) {
       alu(e, AIR_E2K_CMPEDB, 0, gpr(19), IMM(0));
       merge(e, d, U(0), IMM(1), P(0, 1));
       return !e->reason;
@@ -2056,7 +2057,7 @@ static int small_memory(Emitter *e, const AirValue *v, unsigned d) {
   unsigned src = 16;
   for (unsigned i = 0; i < n;) {
     unsigned width = chunk(n - i);
-    alu(e, memory_op(width, 1), v->op == AIR_MEMSET_SMALL ? Y : gpr(src++), a, IMM(i));
+    alu(e, memory_op(width, 1), (memkind == AIR_MEM_FILL_BYTE) ? Y : gpr(src++), a, IMM(i));
     i += width;
   }
   move(e, d, REG(a));
@@ -2354,7 +2355,7 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
   case AIR_BITOP:
     if (!bitop(e, v, d)) return 0;
     break;
-  case AIR_MEMSET_SMALL: case AIR_MEMCPY_SMALL: case AIR_MEMCMP_SMALL: case AIR_V128_BIN_MEM:
+   case AIR_MEMORY:  case AIR_V128_BIN_MEM:
     if (!small_memory(e, v, d)) return 0;
     break;
 #if AIR_EXPERIMENTAL_E2K_PACKED
@@ -2912,8 +2913,8 @@ static int match_hw_loop(const Emitter *e, unsigned k, HwLoopInfo *out) {
     if (air_mem_is_volatile(v) || air_e2k_call_site(f, v) ||
         v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
         v->op == AIR_BITOP || v->op == AIR_UDIV || v->op == AIR_SDIV ||
-        v->op == AIR_UMOD || v->op == AIR_SMOD || v->op == AIR_MEMCPY_SMALL ||
-        v->op == AIR_MEMCMP_SMALL || v->op == AIR_V128_BIN_MEM)
+        v->op == AIR_UMOD || v->op == AIR_SMOD || air_memory_is(v->op, v->aux, AIR_MEM_COPY_SNAPSHOT) ||
+        air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT) || v->op == AIR_V128_BIN_MEM)
       return 0;
     if (i > cid && (v->a == cid || v->b == cid || v->c == cid)) return 0;
     if (v->op == AIR_VSET) {
@@ -3108,8 +3109,8 @@ static int match_hw_loop_2blk(const Emitter *e, const uint8_t *in_deg,
       if (air_mem_is_volatile(v) || air_e2k_call_site(f, v) ||
           v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
           v->op == AIR_BITOP || v->op == AIR_UDIV || v->op == AIR_SDIV ||
-          v->op == AIR_UMOD || v->op == AIR_SMOD || v->op == AIR_MEMCPY_SMALL ||
-          v->op == AIR_MEMCMP_SMALL || v->op == AIR_V128_BIN_MEM)
+          v->op == AIR_UMOD || v->op == AIR_SMOD || air_memory_is(v->op, v->aux, AIR_MEM_COPY_SNAPSHOT) ||
+          air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT) || v->op == AIR_V128_BIN_MEM)
         return 0;
       if (v->op == AIR_VSET) {
         if (v->imm == iv_var) {
@@ -3234,7 +3235,7 @@ static void match_aau_loop(Emitter *e, unsigned body_blk, const HwLoopInfo *hw) 
     const AirValue *v = &f->v[i];
     if (air_mem_is_volatile(v) || air_e2k_call_site(f, v) ||
         v->op == AIR_BOUNDS_CHECK || v->op == AIR_LADDR ||
-        v->op == AIR_MEMSET_SMALL || v->op == AIR_MEMCPY_SMALL ||
+        air_memory_writes(v->op, v->aux) ||
         v->op == AIR_V128_ARITH_MEM || v->op == AIR_V128_BIN_MEM)
       return;
     /* Disallow non-frame guest stores so APB buffers never alias loop writes. */

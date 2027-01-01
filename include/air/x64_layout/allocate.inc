@@ -755,7 +755,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         if (a->spill[i] == AIR_FRAME_FOLDED) continue;
         if (!a->last[i] || v->op == AIR_IMM || v->op == AIR_NOP ||
           v->op == AIR_VSET || v->op == AIR_PIN_SET || v->op == AIR_STORE ||
-          v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
+          air_memory_writes(v->op, v->aux) ||
           v->op == AIR_BOUNDS_CHECK || v->op == AIR_RAW_ASM || v->op == AIR_X64_PAUSE ||
           v->op == AIR_PREFETCH || v->op == AIR_X64_V128_MOVNTDQ)
         continue;
@@ -1474,7 +1474,7 @@ static inline int x64_verify_allocation(const AirFunction *f,
       if (v->op == AIR_NOP || v->op == AIR_IMM ||
           v->op == AIR_STORE || v->op == AIR_VSET || v->op == AIR_PIN_SET ||
           v->op == AIR_RAW_ASM || v->op == AIR_X64_PAUSE || v->op == AIR_PREFETCH ||
-          v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
+          air_memory_writes(v->op, v->aux) ||
           v->op == AIR_V128_STORE || v->op == AIR_V128_BIN_MEM ||
           v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM ||
           v->op == AIR_V128_FMA_ACCUM_MEM || v->op == AIR_X64_V128_MOVNTDQ)

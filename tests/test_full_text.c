@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #undef NDEBUG
+#include "air/memory_ops.h"
 #include "air/air.h"
 #include "air/text.h"
 #include "air/x64_abi_profile.h"
@@ -22,7 +23,7 @@ static void all_opcodes(void) {
     case AIR_BOUNDS_CHECK: case AIR_X64_SEG_LOAD: case AIR_X64_SEG_STORE:
     case AIR_X64_ATOMIC_EXCHANGE: case AIR_X64_ATOMIC_LOAD: case AIR_X64_CRC32: aux=4; break;
     case AIR_PIN_GET: case AIR_PIN_SET: aux=12; break;
-    case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL: imm=8; break;
+    case AIR_MEMORY: aux=air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0); imm=8; break;
     case AIR_CUSE: imm=1; break;
     default: break;
     }
@@ -34,6 +35,10 @@ static void all_opcodes(void) {
       "call 0 1 0 0 0 0 0 -1 0 0\nraw 90 0 0\nblock 0\n"
       "0 = arg i64 0 0 0 0 0\n1 = imm i64 0 0 0 0 7\n"
       "2 = %s i64 0 1 1 %d %d\nret 0\n",name,aux,imm);
+    if (op == AIR_MEMORY)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
+        "2 = memory u64 0 1 0 %d 8\nret 0\n",aux);
     if (op == AIR_STACK_ALLOC)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 16\n"
@@ -838,12 +843,42 @@ static void x64_native_fragments(void) {
   assert(!code.bytes&&!rel.count);
 }
 
+static void fixed_memory_text_modes(void) {
+  static const struct {int aux; uint64_t n; unsigned b,c; int ok;} cases[]={
+    {256,1,1,0,1},{256,128,1,0,1},{512,7,0,0,1},{767,128,0,0,1},
+    {768,32,1,0,1},{0,8,1,0,0},{257,8,1,0,0},{769,8,1,0,0},
+    {1024,8,1,0,0},{-1,8,1,0,0},{65792,8,1,0,0},
+    {256,0,1,0,0},{256,129,1,0,0},{768,UINT64_MAX,1,0,0},
+    {512,8,1,0,0},{256,8,1,1,0}
+  };
+  for (unsigned i=0;i<sizeof cases/sizeof *cases;i++) {
+    char text[256];
+    int n=snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
+      "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
+      "2 = memory u64 0 %u %u %d %llu\nret 0\n",cases[i].b,cases[i].c,
+      cases[i].aux,(unsigned long long)cases[i].n);
+    AirTextProgram *p=air_text_parse(text,n,NULL);
+    assert(!!p==cases[i].ok);
+    if(p){const AirValue *v=&air_text_function(p)->v[2];
+      assert(v->op==AIR_MEMORY && v->aux==cases[i].aux && v->imm==cases[i].n);
+      air_text_free(p);}
+  }
+  static const char *old_names[]={"memcpy_small","memset_small","memcmp_small"};
+  for(unsigned i=0;i<3;i++){
+    char text[256];int n=snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
+      "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
+      "2 = %s u64 0 1 0 0 8\nret 0\n",old_names[i]);
+    assert(!air_text_parse(text,n,NULL));
+  }
+}
+
 int main(void) {
   x64_native_fragments();
   x64_abi_register_roles();
   x64_abi_stack_contract();
   x64_abi_register_homes();
   all_opcodes();
+  fixed_memory_text_modes();
   semantic_text();
   explicit_segments();
   explicit_atomic_exchange();

@@ -188,12 +188,12 @@ static bool wllvm(Fn *s,const CirInst *i,unsigned *result){
   unsigned a=i->a?get(s,i->a):0,b=i->b?get(s,i->b):0,d,v;
   switch(i->op){
   case CIR_CONST:{unsigned lo=rawimm(s,i->imm),hi=rawimm(s,i->hi);*result=whome(s,(WPair){lo,hi},t);return true;}
-  case CIR_LOAD:d=frame(s,16,16);*result=put(s,AIR_MEMCPY_SMALL,AIR_U64,d,a,0,16);return true;
-  case CIR_STORE:put(s,AIR_MEMCPY_SMALL,AIR_U64,a,b,0,16);*result=0;return true;
+  case CIR_LOAD:d=frame(s,16,16);*result=put(s,AIR_MEMORY,AIR_U64,d,a,air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0),16);return true;
+  case CIR_STORE:put(s,AIR_MEMORY,AIR_U64,a,b,air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0),16);*result=0;return true;
   case CIR_CAST:
     if(tw){
       d=frame(s,16,16);
-      *result=lw?put(s,AIR_MEMCPY_SMALL,AIR_U64,d,a,0,16):
+      *result=lw?put(s,AIR_MEMORY,AIR_U64,d,a,air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0),16):
         put(s,AIR_I128_FROM,AIR_U64,d,a,fp(l)?(uns(t)?AIR_I128_FP_UNSIGNED:AIR_I128_FP_SIGNED):
             uns(l)?AIR_I128_UNSIGNED:AIR_I128_SIGNED,0);
     }else{

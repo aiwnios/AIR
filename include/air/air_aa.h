@@ -123,7 +123,7 @@ static inline AirAaUse air_aa_derive_use(const AirValue *v,
   case AIR_LOAD:
   case AIR_V128_LOAD:
   case AIR_BOUNDS_CHECK:
-  case AIR_MEMSET_SMALL:
+  case AIR_MEMORY:
   case AIR_STRLEN:
     /* Only operand a exists and is used purely as a memory address. */
     return AIR_AA_USE_NONE;
@@ -137,8 +137,6 @@ static inline AirAaUse air_aa_derive_use(const AirValue *v,
   case AIR_V128_BIN_RR:
     /* Address a is safe; comparing/storing a frame pointer (b/c) escapes. */
     return (db || dc) ? AIR_AA_USE_ESCAPE : AIR_AA_USE_NONE;
-  case AIR_MEMCPY_SMALL:
-  case AIR_MEMCMP_SMALL:
   case AIR_MEMCHR:
   case AIR_V128_BIN_MEM:
     return AIR_AA_USE_NONE;
@@ -531,9 +529,7 @@ static inline int air_aa_wide_op_raw(const AirFunction *f, const AirValue *v,
     }
     break;
   }
-  case AIR_MEMSET_SMALL:
-  case AIR_MEMCPY_SMALL:
-  case AIR_MEMCMP_SMALL: {
+  case AIR_MEMORY: {
     const AirMemoryContract *spec = air_memory_contract(v->op, v->aux);
     unsigned n = air_memory_fixed_size(v, spec);
     if (!n) return 0;

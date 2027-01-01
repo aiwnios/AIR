@@ -377,8 +377,8 @@ static inline int x64_val_refs_id(const AirValue *v, unsigned id) {
     case AIR_WORD_BUILTIN :
     case AIR_PREFETCH : case AIR_X64_BMI :
     return v->a == id;
-    case AIR_SELECT : case AIR_MEMCPY_SMALL : case AIR_MEMSET_SMALL :
-    case AIR_MEMCMP_SMALL : case AIR_MEMCHR : case AIR_ATOMIC_CAS :
+    case AIR_SELECT : case AIR_MEMORY:
+     case AIR_MEMCHR : case AIR_ATOMIC_CAS :
     case AIR_BYTE_XLAT : case AIR_CUSE : case AIR_BLIT_KEY8 :
     case AIR_V256_FMADD_RR :
     return v->a == id || v->b == id || v->c == id;
@@ -400,7 +400,7 @@ static inline int x64_val_or_plan_refs_id(const AirFunction *f, const X64Layout 
   }
   const X64AddrPlan *ap0 = x64_addr_plan_at(L, j, 0);
   if (ap0 && (ap0->base == id || ap0->index == id)) return 1;
-  if (u->op == AIR_MEMCPY_SMALL) {
+  if (air_memory_is(u->op, u->aux, AIR_MEM_COPY_SNAPSHOT)) {
     const X64AddrPlan *ap1 = x64_addr_plan_at(L, j, 1);
     if (ap1 && (ap1->base == id || ap1->index == id)) return 1;
   }
@@ -419,7 +419,7 @@ static inline int x64_rip_data_is_direct(const AirFunction *f, const AirAllocati
   const AirValue *u = &f->v[u_idx];
   unsigned da = UINT32_MAX;
   int32_t disp = 0;
-  if (u->op == AIR_MEMCPY_SMALL) {
+  if (air_memory_is(u->op, u->aux, AIR_MEM_COPY_SNAPSHOT)) {
     if (u->imm != 1 && u->imm != 2 && u->imm != 4 && u->imm != 8) return 0;
     const X64AddrPlan *ap1 = x64_addr_plan_at(L, u_idx, 1);
     if (ap1) {
@@ -678,7 +678,7 @@ static inline int x64_mem_fold_verify_span(const AirFunction *f,
       if (stop_pos < use_pos && j > stop_pos && x64_val_or_plan_refs_id(f, L, j, stop_pos)) return 0;
     }
     if (u->op == AIR_STORE || u->op == AIR_V128_STORE || u->op == AIR_CALL ||
-        u->op == AIR_RAW_ASM || u->op == AIR_MEMCPY_SMALL || u->op == AIR_MEMSET_SMALL ||
+        u->op == AIR_RAW_ASM || air_memory_writes(u->op, u->aux) ||
         u->op == AIR_ATOMIC_RMW || u->op == AIR_ATOMIC_CAS || u->op == AIR_X64_V128_MOVNTDQ)
     return 0;
     if (f->v[ld].op == AIR_VGET && u->op == AIR_VSET && u->imm == f->v[ld].imm)
@@ -1358,7 +1358,7 @@ static inline int x64_rip_data_can_skip(const AirFunction *f, const AirAllocatio
   if (!x64_rip_data_is_direct(f, a, L, b, u_idx, &chk_da, NULL, NULL) || chk_da != da)
   return 0;
   const AirValue *u = &f->v[u_idx];
-  if (u->op == AIR_STORE || u->op == AIR_MEMCPY_SMALL) return 1;
+  if (u->op == AIR_STORE || air_memory_is(u->op, u->aux, AIR_MEM_COPY_SNAPSHOT)) return 1;
   /* For AIR_LOAD, reject only if the load will instead fold into an op that
    * cannot use RIP-relative (RMW, zero-cmp, masked-branch, or cmp-imm). */
   if (!air_mem_is_volatile(u) && !((unsigned)u->aux & 32u) &&

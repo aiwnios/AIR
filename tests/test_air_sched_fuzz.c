@@ -79,7 +79,7 @@ static int is_barrier_op(AirOp op) {
 }
 
 static int is_nonframe_load(const AirFunction *f, const AirValue *v) {
-  if (v->op == AIR_MEMCMP_SMALL) return 1;
+  if (air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT)) return 1;
   if (v->op != AIR_LOAD) return 0;
   unsigned w = (unsigned)(v->aux & 15);
   if (w != 1 && w != 2 && w != 4 && w != 8) return 1;

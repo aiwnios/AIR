@@ -718,8 +718,9 @@ static void test_pgo_stale_profile_rejected(void) {
 
   /* Independent FNV-1a golden for null function, empty name, build 0:
    * revision 1 used native AirOp ordinal ordering before word unification. */
-  assert(air_pgo_fn_fingerprint(NULL,NULL,0)==UINT64_C(0x992e29255577aaf5));
+  assert(air_pgo_fn_fingerprint(NULL,NULL,0)==UINT64_C(0xac33e7cd1c386232));
   assert(air_pgo_fn_fingerprint(NULL,NULL,0)!=UINT64_C(0x372a54b57ba1db77));
+  assert(air_pgo_fn_fingerprint(NULL,NULL,0)!=UINT64_C(0x992e29255577aaf5));
 
   const uint64_t build_id = air_pgo_build_id(0x1234u);
   const uint64_t fp = air_pgo_fn_fingerprint(&f, "train_me", build_id);

@@ -190,10 +190,10 @@ static int s390x_pinned(const AirFunction *f, unsigned reg) {
   return 0;
 }
 
-static int s390x_clobbers(AirOp op) {
+static int s390x_clobbers(AirOp op, int aux) {
   return op == AIR_CALL || op == AIR_RAW_ASM || op == AIR_BOUNDS_CHECK ||
          op == AIR_ATOMIC_RMW || op == AIR_ATOMIC_CAS || op == AIR_BITOP ||
-         op == AIR_MEMSET_SMALL || op == AIR_MEMCMP_SMALL ||
+         air_memory_is(op, aux, AIR_MEM_FILL_BYTE) || air_memory_is(op, aux, AIR_MEM_COMPARE_DIFFERENT) ||
          op == AIR_STRLEN || op == AIR_MEMCHR ||
          op == AIR_BYTE_XLAT || op == AIR_BYTE_SCAN_LUT || op == AIR_GF2P8AFFINE ||
          op == AIR_CLMUL || op == AIR_CUSE || op == AIR_STRCPY || op == AIR_BLIT_KEY8 ||
@@ -213,7 +213,7 @@ static void s390x_plan_args(S390xLayout *l) {
 
   int has_clobber = 0;
   for (unsigned i = 0; i < f->nv; i++) {
-    if (a->last[i] && s390x_clobbers(f->v[i].op)) {
+    if (a->last[i] && s390x_clobbers(f->v[i].op, f->v[i].aux)) {
       has_clobber = 1;
       break;
     }
@@ -223,7 +223,7 @@ static void s390x_plan_args(S390xLayout *l) {
     const AirBlock *b0 = &f->block[0];
     unsigned first_clobber = b0->end;
     for (unsigned i = b0->start; i < b0->end; i++) {
-      if (a->last[i] && s390x_clobbers(f->v[i].op)) {
+      if (a->last[i] && s390x_clobbers(f->v[i].op, f->v[i].aux)) {
         first_clobber = i;
         break;
       }
@@ -263,7 +263,7 @@ static void s390x_fuse_cmp_jnz(const AirFunction *f, AirAllocation *a) {
     for (unsigned j = cid + 1; j < b->end; j++) {
       if (!a->last[j]) continue;
       const AirValue *u = &f->v[j];
-      if (s390x_clobbers(u->op)) { ok = 0; break; }
+      if (s390x_clobbers(u->op, u->aux)) { ok = 0; break; }
       int n = air_mode_arity(u->op, u->aux);
       if ((n >= 1 && u->a == cid) || (n >= 2 && u->b == cid) ||
           (n == 3 && u->c == cid)) {
@@ -706,7 +706,7 @@ static int s390x_allocate(S390xLayout *l) {
         unsigned chk_end = a->last[i] <= b->end ? a->last[i] : b->end;
         int ok = 1;
         for (unsigned j = i + 1u; j < chk_end; j++) {
-          if (a->last[j] && s390x_clobbers(f->v[j].op)) { ok = 0; break; }
+          if (a->last[j] && s390x_clobbers(f->v[j].op, f->v[j].aux)) { ok = 0; break; }
         }
         if (ok) a->spill[i] = S390X_ARG_FOLDED;
       }
@@ -771,7 +771,7 @@ static int s390x_allocate(S390xLayout *l) {
     for (unsigned i = b->start; i < b->end; i++) {
       if (barrier <= i) {
         barrier = i + 1;
-        while (barrier < b->end && !s390x_clobbers(f->v[barrier].op)) barrier++;
+        while (barrier < b->end && !s390x_clobbers(f->v[barrier].op, f->v[barrier].aux)) barrier++;
       }
       if (a->reg[i] >= 0) continue; /* pre-assigned (e.g. in-place VSET target) */
       if (a->spill[i] == AIR_FRAME_FOLDED || a->spill[i] == S390X_CMP_JNZ_FUSED ||
@@ -872,7 +872,7 @@ static int s390x_allocate(S390xLayout *l) {
     int has_wide_copy = 0, has_float_spill = 0;
     for (unsigned i = 0; i < f->nv; i++) {
       if (!a->last[i]) continue;
-      if (f->v[i].op == AIR_MEMCPY_SMALL && f->v[i].imm > 112u) has_wide_copy = 1;
+      if (air_memory_is(f->v[i].op, f->v[i].aux, AIR_MEM_COPY_SNAPSHOT) && f->v[i].imm > 112u) has_wide_copy = 1;
       if (a->reg[i] < 0 && a->spill[i] >= 0 && air_is_float_type(f->v[i].type))
         has_float_spill = 1;
     }
@@ -1963,7 +1963,7 @@ static int s390x_val_live_at(const S390xLayout *l, unsigned val_id, unsigned cur
   if (l->a->spill[val_id] == S390X_ARG_FOLDED) {
     if (val_id < l->blk_start) return 0;
     for (unsigned j = val_id + 1u; j < cur_id; j++)
-      if (l->a->last[j] && s390x_clobbers(l->f->v[j].op)) return 0;
+      if (l->a->last[j] && s390x_clobbers(l->f->v[j].op, l->f->v[j].aux)) return 0;
     return 1;
   }
   if (l->a->spill[val_id] == S390X_VGET_FOLDED) {
@@ -2593,9 +2593,10 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     s390x_vrx(s, 0x0eu, 16u, x, 0, 0); /* vst v16, 0(x) */
     return 1;
   }
-  case AIR_MEMCPY_SMALL:
-    return s390x_copy_small(l, (unsigned)v->imm);
-  case AIR_MEMSET_SMALL: {
+  case AIR_MEMORY:
+    switch (air_memory_kind(v->op, v->aux)) {
+    case AIR_MEM_COPY_SNAPSHOT: return s390x_copy_small(l, (unsigned)v->imm);
+    case AIR_MEM_FILL_BYTE: {
     unsigned sz = (unsigned)v->imm;
     uint8_t byte = (uint8_t)((unsigned)v->aux & 0xffu);
     if (!sz || sz > 256u) return 0;
@@ -2609,7 +2610,7 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     }
     return !s->failed;
   }
-  case AIR_MEMCMP_SMALL: {
+    case AIR_MEM_COMPARE_DIFFERENT: {
     unsigned sz = (unsigned)v->imm;
     if (!sz || sz > 256u) return 0;
     /* Native IBM Z byte comparison: CLC 0(sz, lhs), 0(rhs).
@@ -2618,6 +2619,9 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     s390x_setcc_tf(s, x, 6u, l->f->target_features);
     break;
   }
+    default: return 0;
+    }
+    break;
   case AIR_STRLEN: {
     /* Hardware strlen:
      * - z13+ VX: page-safe 16B SIMD loop (VLBB+LCBB+VFEEZBS+VLGVB).

@@ -40,7 +40,7 @@ block 1
 12 = add u64 10 11 0 0 0
 13 = vget u64 0 0 0 0 3
 14 = add u64 10 13 0 0 0
-15 = memcmp_small u64 12 14 0 0 {n}
+15 = memory u64 12 14 0 768 {n}
 16 = vget u64 0 0 0 0 1
 17 = add u64 15 16 0 0 0
 18 = vset u64 17 0 0 0 1

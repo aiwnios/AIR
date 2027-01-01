@@ -34,12 +34,33 @@ typedef struct {
   uint8_t extent, result;
 } AirMemoryContract;
 
+/* Fixed byte-memory kind occupies aux[15:8]; only fill has an
+ * immediate byte in aux[7:0]. Dynamic scans retain their own opcodes. */
+static inline int air_memory_aux(AirMemoryKind kind, unsigned byte) {
+  return ((unsigned)kind << 8) | (kind == AIR_MEM_FILL_BYTE ? byte & 255u : 0);
+}
+
+/* Exact packed predicate on valid nodes; no short-circuit chain or
+ * load from an unrelated descriptor. */
+static inline int air_memory_is(AirOp op, int aux, AirMemoryKind kind) {
+  return ((unsigned)op == AIR_MEMORY) &
+         (((unsigned)aux >> 8) == (unsigned)kind);
+}
+
+/* Verify before admitting untrusted text/IR. Never infer a kind from
+ * a truncated or reserved aux value. */
+static inline int air_memory_mode_valid(int aux) {
+  unsigned mode = (unsigned)aux >> 8;
+  return (mode >= AIR_MEM_COPY_SNAPSHOT) & (mode <= AIR_MEM_COMPARE_DIFFERENT) &
+         ((mode == AIR_MEM_FILL_BYTE) | (((unsigned)aux & 255u) == 0));
+}
+
+static inline unsigned air_memory_fill_byte(int aux) { return (unsigned)aux & 255u; }
+
 static inline AirMemoryKind air_memory_kind(AirOp op, int aux) {
-  (void)aux;
   switch (op) {
-  case AIR_MEMCPY_SMALL: return AIR_MEM_COPY_SNAPSHOT;
-  case AIR_MEMSET_SMALL: return AIR_MEM_FILL_BYTE;
-  case AIR_MEMCMP_SMALL: return AIR_MEM_COMPARE_DIFFERENT;
+  case AIR_MEMORY: return air_memory_mode_valid(aux) ?
+      (AirMemoryKind)((unsigned)aux >> 8) : AIR_MEM_KIND_NONE;
   case AIR_MEMCHR: return AIR_MEM_FIND_BYTE;
   case AIR_STRLEN: return AIR_MEM_LENGTH_NUL;
   default: return AIR_MEM_KIND_NONE;
@@ -58,9 +79,11 @@ static inline const AirMemoryContract *air_memory_contract(AirOp op, int aux) {
   return kind==AIR_MEM_KIND_NONE ? NULL : &specs[kind];
 }
 
+/* Valid-node write predicate; admission checks mode/payload first. */
 static inline int air_memory_writes(AirOp op, int aux) {
-  const AirMemoryContract *spec = air_memory_contract(op, aux);
-  return spec && spec->write_mask;
+  unsigned kind = (unsigned)aux >> 8;
+  return ((unsigned)op == AIR_MEMORY) &
+         ((kind == AIR_MEM_COPY_SNAPSHOT) | (kind == AIR_MEM_FILL_BYTE));
 }
 
 /* Dynamic searches have only an upper bound or a sentinel. Neither grants

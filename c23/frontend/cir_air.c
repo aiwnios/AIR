@@ -1385,12 +1385,12 @@ static unsigned lower(Fn *s,const CirInst *i) {
   unsigned a=i->a?get(s,i->a):0,b=i->b?get(s,i->b):0;
   if(s->llvm_module&&(llvm_ext_type(t)||llvm_ext_type(l))){
     const bool dst_ext=llvm_ext_type(t),src_ext=llvm_ext_type(l);
-    if(dst_ext&&i->op==CIR_STORE){put(s,AIR_MEMCPY_SMALL,AIR_U64,a,b,0,10);return 0;}
-    if(dst_ext&&i->op==CIR_LOAD){unsigned d=frame(s,16,16);return put(s,AIR_MEMCPY_SMALL,AIR_U64,d,a,0,10);}
+    if(dst_ext&&i->op==CIR_STORE){put(s,AIR_MEMORY,AIR_U64,a,b,air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0),10);return 0;}
+    if(dst_ext&&i->op==CIR_LOAD){unsigned d=frame(s,16,16);return put(s,AIR_MEMORY,AIR_U64,d,a,air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0),10);}
     if(dst_ext&&i->op==CIR_FCONST){unsigned d=frame(s,16,16);return put(s,AIR_F80_LITERAL,AIR_U64,d,0,(int)i->hi,i->imm);}
     if(i->op==CIR_CAST){
       if(dst_ext){unsigned d=frame(s,16,16);
-        if(src_ext)return put(s,AIR_MEMCPY_SMALL,AIR_U64,d,a,0,10);
+        if(src_ext)return put(s,AIR_MEMORY,AIR_U64,d,a,air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0),10);
         return put(s,AIR_F80_FROM,AIR_U64,d,a,fp(l)?AIR_F80_FLOAT:uns(l)?AIR_F80_UNSIGNED:AIR_F80_SIGNED,0);
       }
       return normalize(s,put(s,AIR_F80_TO,(t.flags&CIR_BOOL)?AIR_U64:word(s,t),a,0,
@@ -1537,7 +1537,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
   case CIR_VA_COPY:
     if(s->llvm_module){put(s,AIR_VA_COPY,AIR_U64,a,b,0,0);return 0;}
     if(s->target!=CIR_TARGET_X86_64&&s->target!=CIR_TARGET_AARCH64&&s->target!=CIR_TARGET_RV64)fe_error(i->loc,"va_copy/stdarg is not supported for this target");
-    put(s,AIR_MEMCPY_SMALL,AIR_U64,a,b,0,
+    put(s,AIR_MEMORY,AIR_U64,a,b,air_memory_aux(AIR_MEM_COPY_SNAPSHOT,0),
         s->target==CIR_TARGET_AARCH64?32:s->target==CIR_TARGET_RV64?8:24);return 0;
   case CIR_VA_END:
     if(s->llvm_module){put(s,AIR_VA_END,AIR_U64,a,0,0,0);return 0;}
@@ -2847,7 +2847,7 @@ static size_t lower_zero_run(Fn *s, const CirBlock *b, size_t k) {
   }
   if (bytes < 32) return 0;
   s->stored_local = 0;
-  put(s,AIR_MEMSET_SMALL,AIR_U64,get(s,head->a),0,0,bytes);
+  put(s,AIR_MEMORY,AIR_U64,get(s,head->a),0,air_memory_aux(AIR_MEM_FILL_BYTE,0),bytes);
   return end;
 }
 

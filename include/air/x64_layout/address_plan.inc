@@ -977,7 +977,7 @@ static void x64_plan_address_modes(const AirFunction *f, AirAllocation *a, X64La
           allow_idx[0] = 1;
           allow_frame_root[0] = 1;
         }
-      } else if (m->op == AIR_MEMCPY_SMALL &&
+      } else if (air_memory_is(m->op, m->aux, AIR_MEM_COPY_SNAPSHOT) &&
                  (m->imm == 1 || m->imm == 2 || m->imm == 4 || m->imm == 8 ||
                   (!f->x64_no_sse && m->imm >= 16 && m->imm <= 32))) {
         int single_chunk = (m->imm == 1 || m->imm == 2 || m->imm == 4
@@ -992,7 +992,7 @@ static void x64_plan_address_modes(const AirFunction *f, AirAllocation *a, X64La
         allow_idx[1] = single_chunk;
         allow_frame_root[1] = 1;
         max_tail[1] = (int64_t)m->imm;
-      } else if (m->op == AIR_MEMSET_SMALL && m->imm <= 128) {
+      } else if (air_memory_is(m->op, m->aux, AIR_MEM_FILL_BYTE) && m->imm <= 128) {
         nslots = 1;
         addrs[0] = m->a;
         allow_idx[0] = 0;
