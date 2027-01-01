@@ -85,7 +85,7 @@ static int x64_canonical_prepare(AirFunction *f,AirCompileError *error,
 static int x64_entry_after_canonical(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
                                       AirCompileError *error,AirCrossRequest *cross,int simd,
                                       X64CanonicalPrep *p,int changed,AirFunction *canon_fn,
-                                      AirSsaOptStats *cst,AirSsaLowering *lower) {
+                                      AirSsaOptStats *cst,AirSsaLowering *lower,AirCsrRequestFlags csr_flags) {
   if(changed){
     AirFlowPending pending={&lower->owned,&lower->cfg};
     air_ps_defer_lowering(&p->ps,canon_fn,&pending);
@@ -99,7 +99,7 @@ static int x64_entry_after_canonical(AirFunction *f,AirMachineCode *out,AirReloc
       use_cross=&canon_req;
     }
     int ok=x64_entry_core(canon_fn,out,relocs,error,use_cross,simd,cst,
-                         canon_fn->nvars==0,&p->ps,cross?&view:NULL);
+                         canon_fn->nvars==0,&p->ps,cross?&view:NULL,csr_flags);
     air_pass_state_dispose(&p->ps);
     if(ok){
       f->x64_frame_base_disp=canon_fn->x64_frame_base_disp;
@@ -117,21 +117,21 @@ static int x64_entry_after_canonical(AirFunction *f,AirMachineCode *out,AirReloc
     air_ssa_lowering_free(lower);air_ssa_destroy_free(canon_fn);
     return ok;
   }
-  int ok=x64_entry_core(f,out,relocs,error,cross,simd,NULL,0,p->active?&p->ps:NULL,NULL);
+  int ok=x64_entry_core(f,out,relocs,error,cross,simd,NULL,0,p->active?&p->ps:NULL,NULL,csr_flags);
   if(p->active)air_pass_state_dispose(&p->ps);
   return ok;
 }
 
 static int x64_entry_impl(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
-                          AirCompileError *error,AirCrossRequest *cross,int simd) {
+                          AirCompileError *error,AirCrossRequest *cross,int simd,AirCsrRequestFlags csr_flags) {
   X64CanonicalPrep p;
   if(!x64_canonical_prepare(f,error,cross,simd,&p))
-    return x64_entry_core(f,out,relocs,error,cross,simd,NULL,0,NULL,NULL);
+    return x64_entry_core(f,out,relocs,error,cross,simd,NULL,0,NULL,NULL,csr_flags);
   AirFunction canon_fn={0};AirSsaOptStats cst={0};AirSsaLowering lower={0};
   int all_promoted=0;
-  int changed=p.bg&&air_ssa_run_canonical_mapped(f,&p.cfg,p.bg,p.bfa,
-                                               &canon_fn,&cst,&all_promoted,&lower);
-  return x64_entry_after_canonical(f,out,relocs,error,cross,simd,&p,changed,&canon_fn,&cst,&lower);
+  int changed=p.bg&&air_ssa_run_canonical_mapped_flags(f,&p.cfg,p.bg,p.bfa,
+                                               &canon_fn,&cst,&all_promoted,&lower,csr_flags);
+  return x64_entry_after_canonical(f,out,relocs,error,cross,simd,&p,changed,&canon_fn,&cst,&lower,csr_flags);
 }
 
 #if !AIR_X64_WIN64
@@ -144,10 +144,10 @@ typedef struct {
   int begun,bound;
 } X64ReadyEntry;
 
-int air_compile_x64_sysv_ready_cohort(AirNativeReady *items,unsigned count) {
+int air_compile_x64_sysv_ready_cohort(AirNativeReady *items,unsigned count,AirCsrRequestFlags csr_flags) {
   if(!items||!count||count>AIR_NATIVE_READY_MAX)return 0;
   if(count==1)return x64_entry_impl(items[0].f,items[0].out,items[0].relocs,
-                                   items[0].error,items[0].cross,0);
+                                   items[0].error,items[0].cross,0,csr_flags);
   X64ReadyEntry entry[AIR_NATIVE_READY_MAX]={0};
   void *slabs[AIR_NATIVE_READY_MAX]={0};
   unsigned nslabs=0;
@@ -156,7 +156,7 @@ int air_compile_x64_sysv_ready_cohort(AirNativeReady *items,unsigned count) {
   for(unsigned i=0;i<count;++i){
     AirNativeReady *it=&items[i];X64ReadyEntry *x=&entry[i];
     if(!x64_canonical_prepare(it->f,it->error,it->cross,0,&x->prep)||!x->prep.bg)continue;
-    x->begun=air_ssa_build_prepare(it->f,x->prep.bg,&x->ssa,&x->pending);
+    x->begun=air_ssa_build_prepare_flags(it->f,x->prep.bg,&x->ssa,&x->pending,csr_flags);
     if(!x->begun)continue;
     x->active_slots=air_ssa_pending_active(&x->pending);
     if(x->active_slots){
@@ -175,7 +175,7 @@ int air_compile_x64_sysv_ready_cohort(AirNativeReady *items,unsigned count) {
     if(ng<2u)continue; /* tiny/divergent groups retain the same serial path */
     size_t row_words=3u*words;
 #ifdef AIR_CSR_PHASE_TRACE
-    int measure=getenv("AIR_NATIVE_CSR_ROWS_PHASE")!=NULL;
+    int measure=(csr_flags&AIR_CSR_PHASE)!=0;
     uint64_t wall=0,cpu=0;
     if(measure){wall=air_csr_phase_ns(CLOCK_MONOTONIC);cpu=air_csr_phase_ns(CLOCK_THREAD_CPUTIME_ID);}
 #endif
@@ -206,7 +206,7 @@ int air_compile_x64_sysv_ready_cohort(AirNativeReady *items,unsigned count) {
     }
 #endif
     ++cohort_count;cohort_functions+=ng;
-    if(getenv("AIR_NATIVE_TRUE_COHORT_TRACE")){
+    if((csr_flags&AIR_CSR_COHORT_TRACE)){
       unsigned ok=0;for(unsigned k=0;k<ng;++k)ok+=!tasks[k]->failed;
       fprintf(stderr,"NATIVE_CSR_COHORT width=%u solved=%u blocks=%u row_words=%zu\n",ng,ok,blocks,words);
     }
@@ -219,21 +219,21 @@ int air_compile_x64_sysv_ready_cohort(AirNativeReady *items,unsigned count) {
       air_ssa_finish_canonical_mapped(it->f,&x->prep.cfg,&x->ssa,x->prep.bfa,
                                       &canon_fn,&cst,&all_promoted,&lower);
     if(!x64_entry_after_canonical(it->f,it->out,it->relocs,it->error,it->cross,0,
-                                   &x->prep,changed,&canon_fn,&cst,&lower))all_ok=0;
+                                   &x->prep,changed,&canon_fn,&cst,&lower,csr_flags))all_ok=0;
   }
   for(unsigned i=0;i<nslabs;++i)free(slabs[i]);
-  if(getenv("AIR_NATIVE_TRUE_COHORT_TRACE"))
+  if((csr_flags&AIR_CSR_COHORT_TRACE))
     fprintf(stderr,"NATIVE_CSR_READY width=%u cohorts=%u staged=%u\n",count,cohort_count,cohort_functions);
   return all_ok;
 }
 #endif
 
-int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
-  return x64_entry_impl(f, out, relocs, error, NULL, 0);
+int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error,AirCsrRequestFlags csr_flags) {
+  return x64_entry_impl(f, out, relocs, error, NULL, 0,csr_flags);
 }
 int AIR_X64_CROSS_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
-                        AirCompileError *error, AirCrossRequest *cross, int simd) {
-  return x64_entry_impl(f, out, relocs, error, cross, simd);
+                        AirCompileError *error, AirCrossRequest *cross, int simd,AirCsrRequestFlags csr_flags) {
+  return x64_entry_impl(f, out, relocs, error, cross, simd,csr_flags);
 }
 #if !AIR_X64_WIN64
 
@@ -297,7 +297,7 @@ int air_codegen_x64_sysv_cross(AirFunction *f, AirAllocation *a, AirMachineCode 
           if (x64_cross_prepare_ps(&ps, f, simd, 1, &pg)) {
             const X64RegionFreq *prf = air_ps_freq_mode(&ps, 1);
             if (prf && prf->consistent)
-            ok = x64_cross_try_mode(f, &req, out, relocs, simd, &ps, NULL);
+            ok = x64_cross_try_mode(f, &req, out, relocs, simd, &ps, NULL,air_csr_request_flags());
           }
         }
         air_ps_trace_summary(&ps, "x64-jit-cross");

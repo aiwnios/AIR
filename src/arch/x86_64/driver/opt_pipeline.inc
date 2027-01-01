@@ -1,7 +1,7 @@
 static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                           AirCompileError *error, AirCrossRequest *cross, int simd,
                           const AirSsaOptStats *canon_stats, int skip_legacy_ssa,
-                          AirPassState *pre_ps, const AirCrossSourceView *view) {
+                          AirPassState *pre_ps, const AirCrossSourceView *view,AirCsrRequestFlags csr_flags) {
   if (!x64_validate_fn(f, error)) return 0;
 #if AIR_EXPERIMENTAL_DEMAND_BITS
   /* Resolve once; no getenv on every function. Off liveness dispatches to
@@ -288,7 +288,7 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       };
       use_req = &synth;
     }
-    int done = ready && x64_trial_schedule(f, &a, &tgt, sched_mode, use_req, out, relocs, tbaa_trace, &ps, view);
+    int done = ready && x64_trial_schedule(f, &a, &tgt, sched_mode, use_req, out, relocs, tbaa_trace, &ps, view,csr_flags);
     free(srcs);
     if (done) {
       air_ps_trace_summary(&ps, "x64");
@@ -323,7 +323,7 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     for (unsigned i = 0; i < f->nv; ++i)
     if (f->v[i].op == AIR_NOP)
     air_make_nop(&f->v[i]);
-    if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, &ps, view)) {
+    if (cross->allocate && x64_cross_try(f, cross, out, relocs, simd, &ps, view,csr_flags)) {
       air_ps_trace_summary(&ps, "x64");
       air_pass_state_dispose(&ps);
       air_release_allocation(&a);
@@ -352,7 +352,7 @@ static int x64_entry_core(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
       return 0; /* The caller owns a pristine pre-vectorization retry. */
     }
     AirCross x = {.source_view = view};
-    if (air_cross_build(&x, f, cross) && air_cross_lower(&x, &lowered) &&
+    if (air_cross_build_slots_flags(&x,f,cross,0,0,csr_flags) && air_cross_lower(&x, &lowered) &&
         air_reserve_values(&lowered.out, &a)) {
       f = &lowered.out;
       for (unsigned b = 0; b < f->nb; b++) air_liveness_block(f, &a, f->block+b);

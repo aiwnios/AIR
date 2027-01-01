@@ -117,7 +117,7 @@ static void x64_drop_write_only_frame(AirFunction *f) {
  * SysV + Win64, AOT + tiered JIT). */
 static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
                               AirRelocs *relocs, int simd, AirPassState *ps,
-                              const AirCrossSourceView *view) {
+                              const AirCrossSourceView *view,AirCsrRequestFlags csr_flags) {
   AirCrossRequest trial = *request;
   AirCross x = {.fp_mutable = !simd && f->is_aot ? f->v : NULL, .source_view = view};
   AirCrossLower l = {
@@ -144,7 +144,7 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
       }
     }
   }
-  if (!air_cross_build_mode(&x, f, &trial, simd))
+  if (!air_cross_build_slots_flags(&x,f,&trial,simd,0,csr_flags))
   goto done;
   if (!simd && trial.use_loop_invariants && !f->has_setjmp && !f->npins) {
     if (!plan.freq.consistent) {
@@ -250,7 +250,7 @@ static int x64_cross_try_mode(AirFunction *f, AirCrossRequest *request, AirMachi
 
 static int x64_cross_try(AirFunction *f, AirCrossRequest *request, AirMachineCode *out,
                          AirRelocs *relocs, int simd, AirPassState *ps,
-                         const AirCrossSourceView *view) {
+                         const AirCrossSourceView *view,AirCsrRequestFlags csr_flags) {
   if (simd ? !x64ra_requested_simd(f, request) : !x64ra_can_run_ex(f, 1)) return 0;
-  return x64_cross_try_mode(f, request, out, relocs, simd, ps, view);
+  return x64_cross_try_mode(f, request, out, relocs, simd, ps, view,csr_flags);
 }
