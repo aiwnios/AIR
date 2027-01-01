@@ -38,6 +38,7 @@
 #include "air/closed_elf_labels.h"
 
 #include <limits.h>
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -504,18 +505,21 @@ enum {
  * fields in an eight-byte row; source locations and large constants are
  * separate, as source is only read at extraction and immediates are conditional. */
 enum {
-  AE_OP_MASK = 0x7fffu, AE_OPAQUE = 0x8000u, AE_EXT = AIR_MAX_VALUES
+  AE_OP_MASK = 0xffu, AE_TYPE_SHIFT = 8, AE_AUX_SHIFT = 12,
+  AE_AUX_OPAQUE = 15u, AE_EXT = AIR_MAX_VALUES
 };
-_Static_assert (AIR_OP_COUNT <= AE_OP_MASK + 1, "AEGraph opcode tag overflow");
+_Static_assert (AIR_OP_COUNT <= AE_OP_MASK + 1u, "AEGraph opcode tag overflow");
 _Static_assert (AIR_TYPE_COUNT <= 16, "AEGraph node type overflow");
-_Static_assert (AIR_CC_UGE < 16, "AEGraph comparison aux overflow");
-
+_Static_assert (AIR_CC_UGE < AE_AUX_OPAQUE, "AEGraph comparison aux overflow");
+/* Pure aux is 0 for arithmetic, 1/2/4 for extends, or an AIR_ICMP code;
+ * admission below and recursive rewrites use only these values. Reserve
+ * the otherwise unused aux nibble 15 for opaque, retaining typed opcode
+ * and all three existing stable 16-bit child IDs in one 8-byte hot row. */
 typedef struct {
   uint16_t a, b, c;
-  uint16_t op_tag; /* opcode (15 bits) and opaque flag (bit 15) */
-  uint8_t type_aux; /* low: type; high: pure aux (or 0 if opaque) */
+  uint16_t tag; /* opcode:8, type:4, aux:4; aux 15 means opaque */
 } AeNode;
-_Static_assert (sizeof(AeNode) <= 12, "AEGraph node rows must remain dense");
+_Static_assert (sizeof(AeNode) == 8, "AEGraph node row must be eight bytes");
 
 typedef struct {
   uint64_t imm;
@@ -552,27 +556,31 @@ static inline uint64_t ae_imm(const AeGraph *ae, uint16_t id) {
 }
 
 static inline AirOp ae_op(const AeNode *n) {
-  return (AirOp)(n->op_tag & AE_OP_MASK);
+  return (AirOp)(n->tag & AE_OP_MASK);
 }
 static inline AirType ae_type(const AeNode *n) {
-  return (AirType)(n->type_aux & 15u);
+  return (AirType)((n->tag >> AE_TYPE_SHIFT) & 15u);
 }
 static inline int ae_aux(const AeNode *n) {
-  return n->type_aux >> 4;
+  unsigned aux = n->tag >> AE_AUX_SHIFT;
+  return aux == AE_AUX_OPAQUE ? 0 : (int)aux;
 }
 static inline int ae_is_opaque(const AeNode *n) {
-  return n->op_tag & AE_OPAQUE;
+  return (n->tag >> AE_AUX_SHIFT) == AE_AUX_OPAQUE;
 }
 static inline int ae_is_const(const AeNode *n) {
-  return n->op_tag == AIR_IMM;
+  return ae_op(n) == AIR_IMM && !ae_is_opaque(n);
 }
 
 static inline void ae_store_pure(AeGraph *ae, uint16_t id, AirOp op, AirType ty,
                                   uint16_t a, uint16_t b, uint16_t c, int aux,
                                   uint64_t imm, int line, unsigned debug_location) {
   /* Pure aux is 0 for arithmetic, 1/2/4 for extends, or an AIR_ICMP code. */
+  assert((unsigned)op <= AE_OP_MASK && (unsigned)ty < 16u &&
+         (unsigned)aux < AE_AUX_OPAQUE);
   ae->nodes[id] = (AeNode){
-    a, b, c, (uint16_t)op, (uint8_t)(ty | (unsigned)aux << 4)
+    a, b, c, (uint16_t)((unsigned)op | (unsigned)ty << AE_TYPE_SHIFT |
+                       (unsigned)aux << AE_AUX_SHIFT)
   };
   ae->payload[id] = (AePayload){.imm = imm, .loc.code = {line, debug_location}};
 }
@@ -580,8 +588,9 @@ static inline void ae_store_pure(AeGraph *ae, uint16_t id, AirOp op, AirType ty,
 static inline void ae_store_opaque(AeGraph *ae, uint16_t id,
                                     const AirValue *v, unsigned ref) {
   ae->nodes[id] = (AeNode){
-    AE_NONE, AE_NONE, AE_NONE, (uint16_t)((unsigned)v->op | AE_OPAQUE),
-    (uint8_t)v->type
+    AE_NONE, AE_NONE, AE_NONE,
+    (uint16_t)((unsigned)v->op | (unsigned)v->type << AE_TYPE_SHIFT |
+               AE_AUX_OPAQUE << AE_AUX_SHIFT)
   };
   ae->payload[id].loc.ref = ref;
 }
