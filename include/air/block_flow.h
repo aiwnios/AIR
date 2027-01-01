@@ -27,13 +27,22 @@ static inline void air_flow_free(AirFlow *w) {
   *w = (AirFlow){0};
 }
 
-static inline int air_flow_enabled(void) {
+static inline int *air_flow_enabled_slot(void) {
   static int cached = -1;
-  int c = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+  return &cached;
+}
+
+static inline void air_flow_invalidate_env_cache(void) {
+  __atomic_store_n(air_flow_enabled_slot(), -1, __ATOMIC_RELEASE);
+}
+
+static inline int air_flow_enabled(void) {
+  int *slot = air_flow_enabled_slot();
+  int c = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
   if (__builtin_expect(c >= 0, 1)) return c;
   const char *v = getenv("AIR_WIDE_FLOW");
   c = (v && !strcmp(v, "1")) ? 1 : 0;
-  __atomic_store_n(&cached, c, __ATOMIC_RELEASE);
+  __atomic_store_n(slot, c, __ATOMIC_RELEASE);
   return c;
 }
 /* Typed, per-function request for SSA's compressed indirect-target hub.

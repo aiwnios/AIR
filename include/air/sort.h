@@ -767,12 +767,20 @@ static inline unsigned air_sort_node_power(size_t n, size_t s1, size_t n1,
 #if defined(__s390x__)
 static inline int air_s390x_has_sortl(void) {
   static int cached = -1;
-  if (cached >= 0) return cached;
+  int c = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+  if (__builtin_expect(c >= 0, 1)) return c;
+  c = 0;
   uint64_t fac[4] = {0, 0, 0, 0};
   register unsigned long r0 __asm__("r0") = 3;
   __asm__ volatile(".insn s,0xb2b00000,%0" : "=Q"(fac), "+d"(r0) : : "cc", "memory");
-  cached = ((fac[2] >> (63 - (150 - 128))) & 1ULL) != 0;
-  return cached;
+  /* Require both STFLE bit 150 (SORTL) and z15+/z17 real silicon (MI4 bit 84
+   * or NNPA bit 165) so QEMU TCG -cpu max never faults on unimplemented 0xB938. */
+  if (((fac[2] >> (63 - (150 - 128))) & 1ULL) != 0 &&
+      (((fac[1] >> (63 - (84 - 64))) & 1ULL) != 0 ||
+       ((fac[2] >> (63 - (165 - 128))) & 1ULL) != 0))
+    c = 1;
+  __atomic_store_n(&cached, c, __ATOMIC_RELEASE);
+  return c;
 }
 
 static inline int air_s390x_sortl_u64(uint64_t *arr, size_t n) {

@@ -578,7 +578,8 @@ static int s390x_allocate(S390xLayout *l) {
     uint8_t var_order[256];
     unsigned nelig = 0;
 #if defined(__s390x__)
-    if (ncheck >= 8u) {
+    if (ncheck >= 8u && (l->f->target_features & AIR_FEATURE_S390_MI4) &&
+        (air_cpu_features() & AIR_CPU_S390_MI4)) {
       unsigned P = 16u;
       while (P < ncheck) P <<= 1;
       uint64_t tree[512] __attribute__((aligned(16)));

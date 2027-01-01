@@ -645,6 +645,7 @@ static void select_wide(int enable) {
 #else
   assert(!setenv("AIR_WIDE_FLOW", enable ? "1" : "0", 1));
 #endif
+  air_flow_invalidate_env_cache();
 }
 
 static void memory_regressions(unsigned n) {
