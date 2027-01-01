@@ -481,7 +481,174 @@ static void test_call_effect_handoff(void) {
   }
 }
 
+/* Compare deferred AOT closure and the ordinary eager path on the
+ * same slot event streams. Preserve color IDs/typed homes, not just counts. */
+static void test_packed_coalesce_exact(void) {
+  static const unsigned nvals[] = {7, 16, 31, 63, 64, 65, 77, 127, 128};
+  uint32_t state = 0x9b7101u;
+  for (unsigned ni = 0; ni < sizeof nvals / sizeof *nvals; ni++) {
+    unsigned n = nvals[ni];
+    for (unsigned base = 0; base+1 < n; base += 7) {
+      enum { NB = 11, EVENTS = 83, PER = EVENTS + 2 };
+      AirBlock blocks[NB];
+      AirVar vars[2][128] = {0}; AirValue vals[2][NB*PER];
+      memset(vals,0,sizeof vals);
+      for (unsigned s=0; s<n; s++)
+        vars[0][s].type = (s%3==0) ? AIR_U32 : AIR_U64;
+      for (unsigned b=0;b<NB;b++) {
+        unsigned lo=b*PER,hi=lo+PER;
+        vals[0][lo]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=b+1};
+        vals[0][lo+1]=(AirValue){.op=AIR_IMM,.type=AIR_U32,.imm=b+2};
+        for(unsigned j=lo+2;j<hi;j++) {
+          state=state*1664525u+1013904223u;
+          unsigned s=(state>>9)%n;
+          vals[0][j]=(AirValue){.op=(state&8)?AIR_VGET:AIR_VSET,
+                .type=vars[0][s].type,.a=lo+(vars[0][s].type==AIR_U32),.imm=s};
+        }
+        blocks[b]=(AirBlock){.start=lo,.end=hi,.result=lo,.exit=AIR_RET};
+        if(b+1<NB) {
+          blocks[b].exit=AIR_JNZ; blocks[b].target=(b*5+3)%NB;
+          blocks[b].target_false=b+1; blocks[b].flags=AIR_BLOCK_EXPLICIT_FALSE;
+        }
+      }
+      memcpy(vars[1],vars[0],sizeof vars[0]); memcpy(vals[1],vals[0],sizeof vals[0]);
+      AirFunction f[2]={{0}};
+      for(unsigned j=0;j<2;j++) {
+        f[j].v=vals[j];f[j].nv=NB*PER;f[j].vars=vars[j];f[j].nvars=n;
+        f[j].block=blocks;f[j].nb=NB; f[j].is_aot=j;
+        air_ssa_coalesce_vars(&f[j],base);
+      }
+      assert(f[0].nvars==f[1].nvars);
+      for(unsigned j=0;j<f[0].nvars;j++)
+        assert(vars[0][j].type==vars[1][j].type && vars[0][j].uses==vars[1][j].uses);
+      for(unsigned j=0;j<NB*PER;j++) assert(vals[0][j].imm==vals[1][j].imm);
+    }
+  }
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+/* Two disjoint live groups plus an accumulator spanning both, including
+ * slots on both sides of the 64-bit boundary. The taken bypasses preserve
+ * simultaneous liveness of every member of each group. */
+static void test_certified_row_stride(void) {
+  enum { N=67, ACC=N-1, CUT=34, CAP=6*N+32 };
+  AirVar slots[N]; AirValue v[CAP]; AirBlock b[5]; uint8_t param[]={0};
+  uint64_t (*rows)[4]=mmap(NULL,sizeof *rows*N,PROT_READ|PROT_WRITE,
+                           MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
+  assert(rows!=MAP_FAILED);
+  for(unsigned i=0;i<N;i++) {
+    slots[i]=(AirVar){.type=AIR_U64,.uses=3};
+    rows[i][0]=rows[i][1]=0;
+    for(unsigned j=0;j<N;j++)
+      if(i==ACC || j==ACC || (i<CUT)==(j<CUT))
+        rows[i][j>>6]|=UINT64_C(1)<<(j&63u);
+    rows[i][1]|=~UINT64_C(7);  /* logical tail is also poison */
+    rows[i][2]=UINT64_C(0xa32a5522c0f1b347)^i;
+    rows[i][3]=~rows[i][2];
+  }
+  assert(!mprotect(rows,sizeof *rows*N,PROT_READ));
+  unsigned n=0;
+  for(unsigned g=0;g<2;g++) {
+    unsigned bi=2*g,start=n,lo=g?CUT:0,hi=g?ACC:CUT;
+    unsigned arg=n;v[n++]=(AirValue){.op=AIR_ARG,.type=AIR_U64};
+    unsigned root=arg;
+    if(g==0) v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.imm=ACC,.a=arg};
+    else {
+      unsigned sum=n;v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=ACC};
+      for(unsigned j=0;j<CUT;j++) {
+        unsigned x=n;v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=j};
+        v[n++]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=sum,.b=x};sum=x+1;
+      }
+      v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.imm=ACC,.a=sum};
+      root=sum; /* No second-group definition can precede the last first-group read. */
+    }
+    for(unsigned j=lo;j<hi;j++) {
+      unsigned k=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=3+5*j};
+      v[n++]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=k,.b=root};
+      v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.imm=j,.a=k+1};
+    }
+    b[bi]=(AirBlock){.start=start,.end=n,.exit=AIR_JNZ,.result=arg,
+      .target=bi+2,.target_false=bi+1,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+    start=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=9+g};
+    v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.imm=lo,.a=start};
+    b[bi+1]=(AirBlock){.start=start,.end=n,.exit=AIR_NEXT};
+  }
+  unsigned start=n,sum=n;
+  v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=ACC};
+  for(unsigned j=CUT;j<ACC;j++) {
+    unsigned x=n;v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=j};
+    v[n++]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=sum,.b=x};sum=x+1;
+  }
+  b[4]=(AirBlock){.start=start,.end=n,.exit=AIR_RET,.result=sum};
+  AirFunction f={.v=v,.nv=n,.vcap=CAP,.block=b,.nb=5,.bcap=5,.vars=slots,
+                 .nvars=N,.varcap=N,.argc=1,.param_f64=param,.is_aot=1};
+  const AirTarget targets[]={AIR_TARGET_AARCH64,AIR_TARGET_RV64};
+  for(unsigned i=0;i<2;i++) {
+    AirMachineCode ref={0}, borrowed={0};
+    f.precomputed_interf=NULL;f.precomputed_interf_nv=0;
+    assert(air_compile_copy(targets[i],&f,&ref));
+    f.precomputed_interf=rows;f.precomputed_interf_nv=N|0x80000000u;
+    assert(air_compile_copy(targets[i],&f,&borrowed));
+    assert(ref.size==borrowed.size && !memcmp(ref.bytes,borrowed.bytes,ref.size));
+    air_machine_code_dispose(&ref);air_machine_code_dispose(&borrowed);
+  }
+  assert(!munmap(rows,sizeof *rows*N));
+}
+
+/* A fixed-four-word external row must not be modified, copied with the
+ * wrong stride, or consulted after its dimension proof fails. A complete
+ * graph (including self/tail bits) is deliberately conservative. */
+static void test_certified_packed_rows(void) {
+  enum { N = 66, CAP = 6*N+16 };
+  AirVar slots[N]; AirValue v[CAP]; AirBlock b[3]; uint8_t param[] = {0};
+  uint64_t (*rows)[4] = mmap(NULL, sizeof(uint64_t)*4*N, PROT_READ|PROT_WRITE,
+                            MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
+  assert(rows != MAP_FAILED);
+  memset(rows, 0xff, sizeof(uint64_t)*4*N);
+  unsigned n = 0;
+  v[n++] = (AirValue){.op=AIR_ARG,.type=AIR_U64};
+  for(unsigned i=0;i<N;i++) {
+    slots[i]=(AirVar){.type=AIR_U64,.uses=3};
+    unsigned k=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=5u*i+3u};
+    v[n++]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=0,.b=k};
+    v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=k+1,.imm=i};
+  }
+  b[0]=(AirBlock){.start=0,.end=n,.exit=AIR_JNZ,.result=0,.target=2,.target_false=1,.flags=AIR_BLOCK_EXPLICIT_FALSE};
+  unsigned s=n;v[n++]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=9};
+  v[n++]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=s,.imm=0};
+  b[1]=(AirBlock){.start=s,.end=n,.exit=AIR_NEXT};
+  s=n;unsigned sum=n;v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=0};
+  for(unsigned i=1;i<N;i++){
+    unsigned x=n;v[n++]=(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=i};
+    v[n++]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=sum,.b=x};sum=x+1;
+  }
+  b[2]=(AirBlock){.start=s,.end=n,.exit=AIR_RET,.result=sum};
+  AirFunction f={.v=v,.nv=n,.vcap=CAP,.block=b,.nb=3,.bcap=3,.vars=slots,
+                 .nvars=N,.varcap=N,.argc=1,.param_f64=param,.is_aot=1};
+  const AirTarget targets[]={AIR_TARGET_AARCH64,AIR_TARGET_RV64};
+  for(unsigned i=0;i<2;i++){
+    AirMachineCode ref={0}, stale={0}, certified={0};
+    f.precomputed_interf=NULL;f.precomputed_interf_nv=0;
+    assert(air_compile_copy(targets[i],&f,&ref));
+    f.precomputed_interf=rows; f.precomputed_interf_nv=N+1u;
+    assert(!mprotect(rows,sizeof(uint64_t)*4*N,PROT_NONE));
+    assert(air_compile_copy(targets[i],&f,&stale));
+    assert(stale.size==ref.size && !memcmp(stale.bytes,ref.bytes,ref.size));
+    assert(!mprotect(rows,sizeof(uint64_t)*4*N,PROT_READ));
+    f.precomputed_interf_nv=N|0x80000000u;
+    assert(air_compile_copy(targets[i],&f,&certified) && certified.size);
+    air_machine_code_dispose(&certified);air_machine_code_dispose(&stale);air_machine_code_dispose(&ref);
+  }
+  assert(!munmap(rows,sizeof(uint64_t)*4*N));
+}
+#endif
+
 int main(void) {
+#if defined(__linux__) && defined(__x86_64__)
+  test_certified_packed_rows();
+  test_certified_row_stride();
+#endif
+  test_packed_coalesce_exact();
   test_initial_range_links();
   test_call_effect_handoff();
   test_diamond();

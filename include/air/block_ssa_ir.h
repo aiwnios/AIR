@@ -11,6 +11,7 @@
 #pragma once
 
 #include "block_flow.h"
+#include "packed_relation.h"
 #include "air_aa.h"
 #include "block_loop_info.h"
 #include "canonicalize.h"
@@ -1878,8 +1879,9 @@ static inline void air_ssa_coalesce_vars(AirFunction *out, unsigned first_ssa) {
   if (!bits) return;
   uint64_t *use = bits, *def = bits + bwords, *in = bits + 2u * bwords,
            *out_b = bits + 3u * bwords;
-  uint64_t bad[128][2];
-  memset(bad, 0, sizeof bad);
+  uint64_t bad[128 * 2];
+  const int deferred = out->is_aot && air_relation_defer(nv,out->nv);
+  memset(bad, 0, (size_t)nv*nw*sizeof *bad);
 
   for (unsigned k = 0; k < nb; k++) {
     const AirBlock *b = &out->block[k];
@@ -1967,16 +1969,11 @@ static inline void air_ssa_coalesce_vars(AirFunction *out, unsigned first_ssa) {
         continue;
       }
       live[d >> 6] &= ~dbit;
-      for (unsigned w = 0; w < nw; w++) {
-        bad[d][w] |= live[w];
-        for (uint64_t m = live[w]; m; m &= m - 1u) {
-          unsigned other = w * 64u + (unsigned)__builtin_ctzll(m);
-          bad[other][d >> 6] |= dbit;
-        }
-      }
+      air_relation_join_live(bad, nw, nw, d, live, deferred);
     }
   }
   free(bits);
+  if (deferred) air_relation_close_symmetric(bad, nv, nw);
 
   /* Greedy coloring of SSA-created vars (`first_ssa..nv-1`) into minimal slots. */
   unsigned color[128];
@@ -1984,7 +1981,7 @@ static inline void air_ssa_coalesce_vars(AirFunction *out, unsigned first_ssa) {
   unsigned ncolors = first_ssa;
   for (unsigned s = 0; s < first_ssa; s++) { color[s] = s; rep_of[s] = s; }
   uint64_t grp_bad[128][2];
-  memset(grp_bad, 0, sizeof grp_bad);
+  /* A color row is initialized when the first member is installed. */
   for (unsigned s = first_ssa; s < nv; s++) {
     unsigned chosen = UINT_MAX;
     uint64_t sbit = UINT64_C(1) << (s & 63u);
@@ -2000,9 +1997,11 @@ static inline void air_ssa_coalesce_vars(AirFunction *out, unsigned first_ssa) {
     if (chosen == UINT_MAX) {
       chosen = ncolors++;
       rep_of[chosen] = s;
+      for (unsigned w = 0; w < nw; w++) grp_bad[chosen][w] = bad[(size_t)s * nw + w];
+    } else {
+      for (unsigned w = 0; w < nw; w++) grp_bad[chosen][w] |= bad[(size_t)s * nw + w];
     }
     color[s] = chosen;
-    for (unsigned w = 0; w < nw; w++) grp_bad[chosen][w] |= bad[s][w];
   }
   if (ncolors >= nv) return;
 
