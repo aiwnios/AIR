@@ -300,10 +300,12 @@ static inline int air_cross_place(AirCross *x) {
       goto fail;
   }
   int cross_cop_done = 0;
+  AIR_CSR_PHASE_BEGIN(csr_phase,n,s,x->budget);
   if (!x->indirect_entry && !air_flow_sparse_dispatch(f) && used &&
-      n >= 16u && n <= 1024u && s >= 16u && s <= 256u && f->is_aot && air_csr_rows_requested()) {
+      n >= 16u && n <= 1024u && s >= 16u && s <= 256u && f->is_aot && air_csr_rows_policy()==2u) {
     unsigned active=0;
     for(unsigned a=0;a<s;++a)active+=x->eligible[a]&&access[a]&&(!x->direct||!x->direct[a]);
+    AIR_CSR_PHASE_ACTIVE(csr_phase,active);
     if(active>=16u){
       AirCsrPlacementRows rows={0};
       if(air_csr_rows_open(&rows,f,g,front,df,x->budget)){
@@ -313,6 +315,7 @@ static inline int air_cross_place(AirCross *x) {
           if(getenv("AIR_NATIVE_CSR_ROWS_TRACE"))
             fprintf(stderr,"CSR_ROWS cross blocks=%u slots=%u active=%u words=%zu charge=%u\n",
                     n,s,active,rows.words,(x->budget-rows.budget));
+          AIR_CSR_PHASE_PACKED(csr_phase);
           cross_cop_done=1;x->budget=rows.budget;
           for(unsigned a=0;a<s;++a){
             if(!x->eligible[a]||!access[a]||(x->direct&&x->direct[a]))continue;
@@ -468,6 +471,7 @@ static inline int air_cross_place(AirCross *x) {
       }
     }
   }
+  AIR_CSR_PHASE_END(csr_phase,"cross",n,s,x->budget);
   free(df);
   free(buf);
   return 1;

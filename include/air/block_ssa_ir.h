@@ -1254,10 +1254,12 @@ static inline int air_ssa_build_borrowed(const AirFunction *f,
     }
   }
 #endif
+  AIR_CSR_PHASE_BEGIN(csr_phase,n,s,ssa->budget);
   if (!nnpa_ssa_done && any_eligible && df_used && n>=16u && n<=1024u && s>=16u && s<=256u &&
-      f->is_aot && air_csr_rows_requested()) {
+      f->is_aot && air_csr_rows_policy()!=0u) {
     unsigned active=0;
     for(unsigned a=0;a<s;++a)active+=ssa->eligible[a]&&access[a];
+    AIR_CSR_PHASE_ACTIVE(csr_phase,active);
     if(active>=16u){
       AirCsrPlacementRows rows={0};
       if(air_csr_rows_open(&rows,f,g,front,df,ssa->budget)){
@@ -1267,6 +1269,7 @@ static inline int air_ssa_build_borrowed(const AirFunction *f,
           if(getenv("AIR_NATIVE_CSR_ROWS_TRACE"))
             fprintf(stderr,"CSR_ROWS canonical blocks=%u slots=%u active=%u words=%zu charge=%u\n",
                     n,s,active,rows.words,(ssa->budget-rows.budget));
+          AIR_CSR_PHASE_PACKED(csr_phase);
           nnpa_ssa_done=1;ssa->budget=rows.budget;
           for(unsigned a=0;a<s;++a)if(ssa->eligible[a]&&access[a]){
             if(rows.rejected[a>>6]&(UINT64_C(1)<<(a&63u)))ssa->eligible[a]=0;
@@ -1459,6 +1462,7 @@ static inline int air_ssa_build_borrowed(const AirFunction *f,
     }
   }
   }
+  AIR_CSR_PHASE_END(csr_phase,"canonical",n,s,ssa->budget);
   free(df);
   free(buf);
 

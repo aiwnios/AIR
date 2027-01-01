@@ -96,10 +96,10 @@ static void build(AirFunction*f,unsigned s,unsigned diamonds,int entry,int direc
 static void closef(AirFunction*f){free(f->v);free(f->block);free(f->vars);}
 static void compare(unsigned s,unsigned d,int entry,int direct){
  AirFunction f;build(&f,s,d,entry,direct);
- uint8_t cm[2][MAXB][MAXS]={0},xm[2][MAXB][MAXS]={0};
- unsigned cp[2],xp[2];uint8_t ce[2][MAXS]={0},xe[2][MAXS]={0};
- for(int mode=0;mode<2;mode++){
-  setenv("AIR_NATIVE_CSR_ROWS",mode?"1":"0",1);
+ uint8_t cm[3][MAXB][MAXS]={0},xm[3][MAXB][MAXS]={0};
+ unsigned cp[3],xp[3];uint8_t ce[3][MAXS]={0},xe[3][MAXS]={0};
+ for(int mode=0;mode<3;mode++){
+  setenv("AIR_NATIVE_CSR_ROWS",mode==2?"2":mode==1?"1":"0",1);
   AirSsa a={0};assert(air_ssa_build(&f,&a));assert(air_ssa_verify(&a));
   cp[mode]=a.promoted_slots;for(unsigned i=0;i<s;i++)ce[mode][i]=a.eligible[i];
   for(unsigned b=0;b<f.nb;b++)for(unsigned id=a.blocks[b].first_phi;id;id=a.vals[id].next)
@@ -112,8 +112,14 @@ static void compare(unsigned s,unsigned d,int entry,int direct){
   for(unsigned i=1;i<=x.np;i++)if(x.live[x.phi[i].id])xm[mode][x.phi[i].block][x.phi[i].slot]=1;
   air_cross_free(&x);
  }
- assert(cp[0]==cp[1]&&xp[0]==xp[1]);assert(!memcmp(cm[0],cm[1],sizeof cm[0]));assert(!memcmp(xm[0],xm[1],sizeof xm[0]));
- assert(!memcmp(ce[0],ce[1],MAXS));assert(!memcmp(xe[0],xe[1],MAXS));closef(&f);
+ for(unsigned mode=1;mode<3;++mode){
+  assert(cp[0]==cp[mode]&&xp[0]==xp[mode]);
+  assert(!memcmp(cm[0],cm[mode],sizeof cm[0]));
+  assert(!memcmp(xm[0],xm[mode],sizeof xm[0]));
+  assert(!memcmp(ce[0],ce[mode],MAXS));
+  assert(!memcmp(xe[0],xe[mode],MAXS));
+ }
+ closef(&f);
 }
 
 static void seed_order(void){
@@ -138,6 +144,7 @@ static void seed_order(void){
   f.is_aot=0;assert(!air_csr_rows_open(&rows,&f,&g,0,0,1));
 }
 int main(void){
+  setenv("AIR_CUDA_COPROC","0",1);
   seed_order();
   for(unsigned i=0;i<1200;i++)one(16+next()%64,16+next()%241,i&1);
   for(unsigned s=16;s<=100;s+=7)for(unsigned d=5;d<=12;d+=3)

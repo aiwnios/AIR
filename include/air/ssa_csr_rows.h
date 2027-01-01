@@ -24,10 +24,44 @@ typedef struct {
   uint64_t rejected[4];
 } AirCsrPlacementRows;
 
-static inline int air_csr_rows_requested(void) {
+/* Mode 1 is the train-selected canonical-only trial. Mode 2 retains the
+ * broader shared-kernel experiment for explicit comparison, not policy. */
+static inline unsigned air_csr_rows_policy(void) {
   const char *s = getenv("AIR_NATIVE_CSR_ROWS");
-  return s && s[0] == '1' && s[1] == 0;
+  return s&&s[0]&&s[1]==0?(s[0]=='1'?1u:s[0]=='2'?2u:0u):0u;
 }
+#ifdef AIR_CSR_PHASE_TRACE
+#include <stdio.h>
+#include <time.h>
+typedef struct { uint64_t wall,cpu; unsigned budget,enabled,packed,active; } AirCsrPhase;
+static inline uint64_t air_csr_phase_ns(clockid_t id) {
+  struct timespec t={0};clock_gettime(id,&t);
+  return (uint64_t)t.tv_sec*UINT64_C(1000000000)+(uint64_t)t.tv_nsec;
+}
+static inline AirCsrPhase air_csr_phase_begin(unsigned n,unsigned s,unsigned budget) {
+  AirCsrPhase p={.budget=budget};
+  if(n>=16u&&n<=1024u&&s>=16u&&s<=256u&&getenv("AIR_NATIVE_CSR_ROWS_PHASE")){
+    p.enabled=1;p.wall=air_csr_phase_ns(CLOCK_MONOTONIC);p.cpu=air_csr_phase_ns(CLOCK_THREAD_CPUTIME_ID);
+  }
+  return p;
+}
+static inline void air_csr_phase_end(AirCsrPhase *p,const char *kind,unsigned n,unsigned s,unsigned budget) {
+  if(!p->enabled)return;
+  uint64_t cpu=air_csr_phase_ns(CLOCK_THREAD_CPUTIME_ID)-p->cpu;
+  uint64_t wall=air_csr_phase_ns(CLOCK_MONOTONIC)-p->wall;
+  fprintf(stderr,"CSR_PHASE %s blocks=%u slots=%u active=%u packed=%u cpu_ns=%llu wall_ns=%llu charge=%u\n",
+          kind,n,s,p->active,p->packed,(unsigned long long)cpu,(unsigned long long)wall,p->budget-budget);
+}
+#define AIR_CSR_PHASE_BEGIN(p,n,s,b) AirCsrPhase p=air_csr_phase_begin(n,s,b)
+#define AIR_CSR_PHASE_ACTIVE(p,a) ((p).active=(a))
+#define AIR_CSR_PHASE_PACKED(p) ((p).packed=1)
+#define AIR_CSR_PHASE_END(p,k,n,s,b) air_csr_phase_end(&(p),k,n,s,b)
+#else
+#define AIR_CSR_PHASE_BEGIN(p,n,s,b) ((void)0)
+#define AIR_CSR_PHASE_ACTIVE(p,a) ((void)0)
+#define AIR_CSR_PHASE_PACKED(p) ((void)0)
+#define AIR_CSR_PHASE_END(p,k,n,s,b) ((void)0)
+#endif
 static inline int air_csr_rows_open(AirCsrPlacementRows *r,const AirFunction *f,
                                   AirFlow *g,const uint32_t *front,
                                   const AirPlacementDfLink *df,unsigned budget) {
