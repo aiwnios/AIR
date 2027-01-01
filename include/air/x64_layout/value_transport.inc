@@ -317,7 +317,8 @@ static unsigned x64_read_gpr(X64Stream *s, const AirFunction *f,
   }
   int32_t disp = x64_spill_disp(L, spill);
   if (!L->leaf_noframe && L->rbp_cache && s->len == L->rbp_cache->end &&
-      disp == L->rbp_cache->disp) {
+      disp == L->rbp_cache->disp&&
+      (!L->rbp_cache->extended||scratch==L->rbp_cache->reg)) {
     unsigned cached = L->rbp_cache->reg;
     if (cached != L->tmp0 && cached != L->tmp1 && cached != L->tmp2) return cached;
     x64_mov(s, scratch, cached);
@@ -384,6 +385,7 @@ static void x64_store_integer_value(X64Stream *s, const AirFunction *f, const Ai
       L->rbp_cache->end = s->len;
       L->rbp_cache->disp = disp;
       L->rbp_cache->reg = (uint8_t)src;
+      L->rbp_cache->private_home=0;L->rbp_cache->extended=0;
     }
     if (literal) *prior = (X64StoreLiteral){.end = s->len, .bits = v->imm,
         .return_proven = (uint8_t)return_proven};
@@ -479,6 +481,7 @@ static inline void x64_store_result_gpr(X64Stream *s, const AirAllocation *a,
       L->rbp_cache->end = s->len;
       L->rbp_cache->disp = disp;
       L->rbp_cache->reg = (uint8_t)reg;
+      L->rbp_cache->private_home=1;L->rbp_cache->extended=0;
     }
   } else if (spill == X64_RET_RAX) {
     x64_mov(s,L->tmp0,reg); /* no-op when the producer wrote RAX directly */

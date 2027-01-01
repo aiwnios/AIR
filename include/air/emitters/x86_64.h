@@ -15,6 +15,16 @@
 #include "../block_ir.h"
 #include "../atomic_rmw.h"
 
+/* One physical GPR/private frame-home equality, current only at end.
+ * Unknown byte emission does not advance this witness. The typed encoder
+ * may extend it across explicitly non-memory register effects, never by
+ * decoding generated code. Existing adjacent-only cache shares this record. */
+typedef struct {
+  unsigned end;
+  int32_t disp;
+  uint8_t reg,private_home,extended;
+} X64RbpCache;
+
 typedef struct {
   uint8_t *bytes;
   unsigned len;
@@ -24,7 +34,17 @@ typedef struct {
   int unsupported;
   unsigned value_pos; /* value index being emitted; segments resolve by it */
   uint8_t use_vex_sse; /* emit VEX.128 for scalar/128b FP so AVX2/AVX-512 never hits AVX-SSE penalty */
+  X64RbpCache *private_home_cache; /* scoped to opt-in final native emitter */
 } X64Stream;
+
+/* Precisely known register-only operation. dst=16 means no GPR write;
+ * otherwise a write to either width destroys that physical identity.
+ * RSP/RBP writes terminate frame provenance even for another cached GPR. */
+static inline void x64_private_home_advance(X64Stream *s,unsigned before,unsigned dst){
+  X64RbpCache *c=s->private_home_cache;
+  if(c&&c->private_home&&c->end==before&&!s->failed&&s->len>before&&
+     dst!=c->reg&&dst!=4u&&dst!=5u){c->end=s->len;c->extended=1;}
+}
 
 /*@ predicate x64_stream_storage(X64Stream *s) =
       \valid(s) && s->cap <= AIR_MAX_BYTES &&
@@ -198,20 +218,24 @@ static inline void x64_alu_imm32(X64Stream *s, unsigned ext, unsigned dst, int32
   x64_alu_imm_width(s, ext, dst, imm, 1);
 }
 static inline void x64_cmp_rr_width(X64Stream *s, unsigned lhs, unsigned rhs, int wide) {
+  unsigned before=s->len;
   /* cmp lhs, rhs (0x39: r/m - r -> rm=lhs, reg=rhs) */
   if (lhs >= 16 || rhs >= 16) { s->failed = 1; return; }
   x64_put_rex_opt(s, wide, rhs, 0, lhs);
   x64_put(s, 0x39, 1);
   x64_put(s, x64_modrm(rhs, lhs), 1);
+  x64_private_home_advance(s,before,16u);
 }
 static inline void x64_cmp_rr(X64Stream *s, unsigned lhs, unsigned rhs) {
   x64_cmp_rr_width(s, lhs, rhs, 1);
 }
 static inline void x64_test_rr_width(X64Stream *s, unsigned a, unsigned b, int wide) {
+  unsigned before=s->len;
   if (a >= 16 || b >= 16) { s->failed = 1; return; }
   x64_put_rex_opt(s, wide, b, 0, a);
   x64_put(s, 0x85, 1);
   x64_put(s, x64_modrm(b, a), 1);
+  x64_private_home_advance(s,before,16u);
 }
 static inline void x64_test_rr(X64Stream *s, unsigned a, unsigned b) {
   x64_test_rr_width(s, a, b, 1);
@@ -409,16 +433,19 @@ static inline void x64_zext(X64Stream *s, unsigned dst, unsigned src, int width)
 
 /* ---- Memory, LEA, Push/Pop, Branches, Calls ---- */
 static inline void x64_lea_disp_width(X64Stream *s, unsigned dst, unsigned base, int32_t disp, int wide) {
+  unsigned before=s->len;
   if (dst >= 16 || base >= 16) { s->failed = 1; return; }
   x64_put_rex_opt(s, wide, dst, 0, base);
   x64_put(s, 0x8d, 1);
   x64_mem_disp(s, dst, base, disp);
+  x64_private_home_advance(s,before,dst);
 }
 static inline void x64_lea_disp(X64Stream *s, unsigned dst, unsigned base, int32_t disp) {
   x64_lea_disp_width(s, dst, base, disp, 1);
 }
 /* LEA dst, [base + index]. The caller excludes index rsp (SIB no-index). */
 static inline void x64_lea_sum_width(X64Stream *s, unsigned dst, unsigned base, unsigned index, int wide) {
+  unsigned before=s->len;
   if (dst >= 16 || base >= 16 || index >= 16 || index == 4u) {
     s->failed = 1;
     return;
@@ -426,12 +453,14 @@ static inline void x64_lea_sum_width(X64Stream *s, unsigned dst, unsigned base, 
   x64_put_rex_opt(s, wide, dst, index, base);
   x64_put(s, 0x8d, 1);
   x64_mem_idx(s, dst, base, index);
+  x64_private_home_advance(s,before,dst);
 }
 static inline void x64_lea_sum(X64Stream *s, unsigned dst, unsigned base, unsigned index) {
   x64_lea_sum_width(s, dst, base, index, 1);
 }
 static inline void x64_lea_scaled_disp_width(X64Stream *s, unsigned dst, unsigned base,
                                              unsigned idx, unsigned scale, int32_t disp, int wide) {
+  unsigned before=s->len;
   if (dst >= 16 || base >= 16 || idx >= 16 || idx == 4u || scale > 3u) {
     s->failed = 1;
     return;
@@ -439,6 +468,7 @@ static inline void x64_lea_scaled_disp_width(X64Stream *s, unsigned dst, unsigne
   x64_put_rex_opt(s, wide, dst, idx, base);
   x64_put(s, 0x8d, 1);
   x64_mem_scaled_disp(s, dst, base, idx, scale, disp);
+  x64_private_home_advance(s,before,dst);
 }
 static inline void x64_lea_scaled_disp(X64Stream *s, unsigned dst, unsigned base,
                                        unsigned idx, unsigned scale, int32_t disp) {
@@ -447,6 +477,7 @@ static inline void x64_lea_scaled_disp(X64Stream *s, unsigned dst, unsigned base
 /* LEA dst, [idx*(1<<scale) + disp32] (SIB no-base form: mod=00, SIB.base=5). */
 static inline void x64_lea_index_disp_width(X64Stream *s, unsigned dst, unsigned idx,
                                             unsigned scale, int32_t disp, int wide) {
+  unsigned before=s->len;
   if (dst >= 16 || idx >= 16 || idx == 4u || scale > 3u) {
     s->failed = 1;
     return;
@@ -456,6 +487,7 @@ static inline void x64_lea_index_disp_width(X64Stream *s, unsigned dst, unsigned
   x64_put(s, ((dst & 7u) << 3) | 4u, 1);
   x64_put(s, (scale << 6) | ((idx & 7u) << 3) | 5u, 1);
   x64_put(s, (uint32_t)disp, 4);
+  x64_private_home_advance(s,before,dst);
 }
 static inline void x64_lea_index_disp(X64Stream *s, unsigned dst, unsigned idx,
                                       unsigned scale, int32_t disp) {

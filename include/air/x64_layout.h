@@ -496,12 +496,6 @@ typedef struct {
 
 struct AirPassState;
 
-typedef struct {
-  unsigned end;
-  int32_t disp;
-  uint8_t reg;
-} X64RbpCache;
-
 struct X64Layout {
   X64Holes *holes;
   X64MetaBuf *meta;
@@ -623,6 +617,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   int buffered = (f->x64_cfi != NULL || f->x64_debug != NULL);
   L->meta = buffered ? &meta : NULL;
   int ok = x64_generate_mode_impl(f, a, L, off, s, keep_value_offsets, &sc);
+  s->private_home_cache = NULL;
   x64_gen_scratch_dispose(&sc);
   L->rbp_cache = NULL;
   L->redir_val = UINT32_MAX;

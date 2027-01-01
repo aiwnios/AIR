@@ -23,6 +23,13 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
   L->remat_off = off;
   sc->rbp_cache.end = UINT_MAX;
   L->rbp_cache = L->opaque_asm ? NULL : &sc->rbp_cache;
+  /* Research gate: compiler spill/var homes only. Opaque frame/ABI/debug
+   * forms keep their established adjacent-only behavior. Resolve once. */
+  const char *home_forward=getenv("AIR_X64_PRIVATE_HOME_FORWARD");
+  s->private_home_cache=(!AIR_X64_WIN64&&home_forward&&!strcmp(home_forward,"1")&&
+      L->rbp_cache&&!L->leaf_noframe&&!L->abi.explicit_profile&&!f->nasms&&!f->npins&&
+      !f->has_setjmp&&!f->x64_gnu_setjmp&&!f->x64_cfi&&!f->x64_debug&&!f->x64_place_raw&&
+      !f->is_vararg)?L->rbp_cache:NULL;
   L->redir_val = UINT32_MAX;
   L->redir_reg = 0;
   if (keep_value_offsets && f->nv > off->vcap) {
@@ -775,7 +782,8 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
             } else {
               int32_t vdisp = x64_var_disp(L, vslot);
               if (!L->leaf_noframe && L->rbp_cache && s->len == L->rbp_cache->end &&
-                vdisp == L->rbp_cache->disp) {
+                vdisp == L->rbp_cache->disp&&
+                (!L->rbp_cache->extended||dst==L->rbp_cache->reg)) {
                 unsigned cached = L->rbp_cache->reg;
                 x64_mov(s, dst, cached);
                 if (dst != cached) L->rbp_cache->end = UINT_MAX;
@@ -870,6 +878,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                 L->rbp_cache->end = s->len;
                 L->rbp_cache->disp = vdisp;
                 L->rbp_cache->reg = (uint8_t)src;
+                L->rbp_cache->private_home=1;L->rbp_cache->extended=0;
               }
             }
             if (f->v[v->a].op != AIR_IMM) {
@@ -1982,7 +1991,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                 x64_store_result_xmm(s, a, L, i, xdst);
               } else {
                 if (base == 5 && !L->leaf_noframe && width == 8 && !byte_low && !air_mem_is_volatile(v) &&
-                  L->rbp_cache && s->len == L->rbp_cache->end && disp == L->rbp_cache->disp) {
+                  L->rbp_cache && !L->rbp_cache->extended && s->len == L->rbp_cache->end && disp == L->rbp_cache->disp) {
                   unsigned cached = L->rbp_cache->reg;
                   x64_mov(s, ld_dst, cached);
                   if (ld_dst != cached) L->rbp_cache->end = UINT_MAX;
@@ -1991,7 +2000,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                   if (byte_low) x64_load_byte_low(s,ld_dst,base,disp);
                   else x64_load_mem(s, ld_dst, base, disp, width, is_signed);
                   if (base == 5 && !L->leaf_noframe && width == 8 && !byte_low && L->rbp_cache &&
-                    pre_len == L->rbp_cache->end &&
+                    !L->rbp_cache->extended && pre_len == L->rbp_cache->end &&
                     ld_dst != L->rbp_cache->reg && disp != L->rbp_cache->disp)
                   L->rbp_cache->end = s->len;
                 }
@@ -2039,7 +2048,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
             } else {
               int32_t fd32 = (int32_t)fdisp;
               if (!L->leaf_noframe && width == 8 && !byte_low && !air_mem_is_volatile(v) &&
-                L->rbp_cache && s->len == L->rbp_cache->end && fd32 == L->rbp_cache->disp) {
+                L->rbp_cache && !L->rbp_cache->extended && s->len == L->rbp_cache->end && fd32 == L->rbp_cache->disp) {
                 unsigned cached = L->rbp_cache->reg;
                 x64_mov(s, ld_dst, cached);
                 if (ld_dst != cached) L->rbp_cache->end = UINT_MAX;
@@ -2048,7 +2057,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                 if (byte_low) x64_load_byte_low(s,ld_dst,5,fd32);
                 else x64_load_mem(s, ld_dst, 5 /* rbp */, fd32, width, is_signed);
                 if (!L->leaf_noframe && width == 8 && !byte_low && L->rbp_cache &&
-                  pre_len == L->rbp_cache->end &&
+                  !L->rbp_cache->extended && pre_len == L->rbp_cache->end &&
                   ld_dst != L->rbp_cache->reg && fd32 != L->rbp_cache->disp)
                 L->rbp_cache->end = s->len;
               }
@@ -4118,7 +4127,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           }
           /* 8-byte copy whose src hits L->rbp_cache: skip the redundant load! */
           if (v->imm == 8 && !L->leaf_noframe && L->rbp_cache &&
-            s->len == L->rbp_cache->end) {
+            !L->rbp_cache->extended && s->len == L->rbp_cache->end) {
             int src_is_rbp = 0;
             int32_t sdisp_c = 0;
             if (ap1 && !ap1->is_lea && ap1->index == X64_ADDR_NONE &&
@@ -4175,6 +4184,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                   L->rbp_cache->end = s->len;
                   L->rbp_cache->disp = ddisp;
                   L->rbp_cache->reg = (uint8_t)cval;
+                  L->rbp_cache->private_home=0;L->rbp_cache->extended=0;
                 }
               } else {
                 x64_store_scaled_disp(s, dst_b, (unsigned)dst_i, dst_sc, cval, 8, ddisp);
@@ -5695,6 +5705,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
           break;
         }
       }
+      if(s->private_home_cache){sc->rbp_cache.end=UINT_MAX;sc->rbp_cache.extended=0;}
       s->len = off->end[k];
       s->value_pos = b->end;
       unsigned sw_next = sw_end_arr ? UINT32_MAX : next_k;
