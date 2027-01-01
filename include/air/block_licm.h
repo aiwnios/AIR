@@ -51,13 +51,13 @@ static int air_licm_frame_is_private(const AirFunction *f, const AirAllocation *
       for (unsigned j = 0; j < c->nargs; j++)
         if (f->v[f->call_args[c->arg_start + j].val].op == AIR_FRAME_ADDR) return 0;
     }
-    int bounded = (v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
-                   v->op == AIR_MEMCMP_SMALL) && v->imm && v->imm <= 128 &&
-                  (v->op == AIR_MEMCMP_SMALL || a->last[i] == i + 1);
+    const AirMemoryContract *spec = air_memory_contract(v->op);
+    int bounded = air_memory_fixed_size(v, spec) &&
+                  (!spec->write_mask || a->last[i] == i + 1);
     if (n >= 1 && f->v[v->a].op == AIR_FRAME_ADDR &&
         v->op != AIR_LOAD && v->op != AIR_STORE && !bounded) return 0;
     if (n >= 2 && f->v[v->b].op == AIR_FRAME_ADDR &&
-        !(bounded && (v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMCMP_SMALL))) return 0;
+        !(bounded && (spec->read_mask & 2u))) return 0;
     if (n == 3 && f->v[v->c].op == AIR_FRAME_ADDR) return 0;
   }
   for (unsigned k = 0; k < f->nb; k++)
@@ -511,7 +511,7 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
             if (hw && !air_aa_frame_offset(f, wa, &off)) hw = 0;
           } else if (inside &&
                      (air_simd_op_is_vec_store(v->op) ||
-                      v->op == AIR_MEMSET_SMALL || v->op == AIR_MEMCPY_SMALL)) {
+                      air_memory_writes(v->op))) {
             modified = UINT32_MAX;
           }
           if (hw) {

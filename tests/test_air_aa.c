@@ -12,6 +12,49 @@ static AirFrameRange known(int64_t offset, uint32_t width) {
   return (AirFrameRange){offset, width, 1};
 }
 
+/* A native memory contract is not a frontend spelling or a selector.
+ * Only fixed byte spans are available to wide frame/alias proofs. */
+static void test_memory_contract(void) {
+  static const struct {
+    AirOp op;
+    unsigned arity, reads, writes, extent, result;
+  } cases[] = {
+    {AIR_MEMCPY_SMALL,2,2,1,AIR_MEM_EXTENT_FIXED,AIR_MEM_RESULT_DST},
+    {AIR_MEMSET_SMALL,1,0,1,AIR_MEM_EXTENT_FIXED,AIR_MEM_RESULT_DST},
+    {AIR_MEMCMP_SMALL,2,3,0,AIR_MEM_EXTENT_FIXED,AIR_MEM_RESULT_DIFFERENT},
+    {AIR_MEMCHR,3,1,0,AIR_MEM_EXTENT_BOUNDED,AIR_MEM_RESULT_MATCH},
+    {AIR_STRLEN,1,1,0,AIR_MEM_EXTENT_NUL,AIR_MEM_RESULT_LENGTH}
+  };
+  assert(!air_memory_contract(AIR_ADD));
+  for (unsigned k=0;k<sizeof cases/sizeof *cases;k++) {
+    const AirMemoryContract *spec=air_memory_contract(cases[k].op);
+    assert(spec && spec->arity==cases[k].arity &&
+           spec->read_mask==cases[k].reads && spec->write_mask==cases[k].writes &&
+           spec->extent==cases[k].extent && spec->result==cases[k].result);
+    assert(air_memory_writes(cases[k].op)==(int)cases[k].writes);
+    assert(air_arity(cases[k].op)==(int)spec->arity);
+    assert(air_has_side_effect(cases[k].op)==(int)spec->write_mask);
+    for (unsigned size=0;size<=129;size++) {
+      AirValue v={.op=cases[k].op,.type=AIR_U64,.a=11,.b=29,.c=33,.imm=size};
+      unsigned ra[3], rw[3], nr=0, wa=0, ww=0;
+      int hw=0, ok=cases[k].extent==AIR_MEM_EXTENT_FIXED && size && size<=128;
+      assert(air_memory_fixed_size(&v,spec)==(ok?size:0));
+      assert(air_aa_wide_op_raw(NULL,&v,ra,rw,&nr,&wa,&ww,&hw)==ok);
+      if (!ok) continue;
+      assert(hw==(int)cases[k].writes);
+      if (hw) assert(wa==11 && ww==size);
+      unsigned i=0;
+      if (cases[k].reads&1) {assert(ra[i]==11 && rw[i]==size); i++;}
+      if (cases[k].reads&2) {assert(ra[i]==29 && rw[i]==size); i++;}
+      assert(nr==i);
+    }
+    AirValue malformed={.op=cases[k].op,.imm=UINT64_C(0x100000001)};
+    assert(!air_memory_fixed_size(&malformed,spec));
+    unsigned ra[3], rw[3];
+    assert(!air_aa_wide_op_raw(NULL,&malformed,ra,rw,NULL,NULL,NULL,NULL));
+  }
+}
+
 static void test_overlap(void) {
   /* Adjacent ranges are disjoint: [0,8) and [8,8). */
   assert(!air_aa_ranges_overlap(known(0, 8), known(8, 8)));
@@ -1085,6 +1128,7 @@ int main(void) {
   test_readonly_callee_rle();
   test_frame_readonly_callee_rle();
   test_rse_dse_and_cross_block_const_rle();
+  test_memory_contract();
   test_overlap();
   test_equal();
   test_contains();
