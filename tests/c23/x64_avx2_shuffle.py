@@ -52,6 +52,18 @@ void lifetime(unsigned char *out,unsigned char *a,unsigned char *b,
 }
 
 """]
+    rows.append("extern unsigned home_rhs(unsigned*,unsigned),home_read(unsigned*,unsigned);")
+    for name, setup, result in [
+        ("unread","(void)home_rhs(count,x);unsigned v=0x61937c4aU;","*count"),
+        ("mixed","unsigned v=home_rhs(count,x);v=0x61937c4aU;","*count"),
+        ("escaped","unsigned v=home_rhs(count,x);v=0x61937c4aU;unsigned before=home_read(&v,x);","before^v"),
+        ("partial","unsigned v=home_rhs(count,x);v=0x61937c4aU;((unsigned char*)&v)[x%4]^=(unsigned char)x;","v"),
+        ("volatile","volatile unsigned v=home_rhs(count,x);v=0x61937c4aU;","v"),
+        ("select","unsigned a=0x61937c4aU,b=home_rhs(count,x);unsigned before=home_read((x&1)?&a:&b,x);","before+a+b"),
+    ]:
+        rows.append(f"unsigned home_{name}(unsigned char*d,const unsigned char*in,unsigned*count,unsigned x){{"
+                    f"__m256i z=GET(in),y=GET(in+32); z=mix(z,y);z=mix(z,y);z=mix(z,y);z=mix(z,y);"
+                    f"{setup} PUT(d,z);return {result};}}")
     # A compound literal in the loop's controlling expression is one
     # object for this execution of the loop statement, not a new object
     # per iteration. saved may therefore alias the later zero initializer.
@@ -81,6 +93,17 @@ void zero_run_{words}(unsigned char*out,unsigned long long *p,
 def typed_checks(lib,ref):
     seed = random.Random(0xf18a3029)
     out = ct.create_string_buffer(32)
+    for name in ("unread","mixed","escaped","partial","volatile","select"):
+        for _ in range(24):
+            data=seed.randbytes(64);x=seed.getrandbits(32);initial=seed.getrandbits(32);obs=[]
+            for impl in (ref,lib):
+                count=ct.c_uint(initial)
+                fn=getattr(impl,"home_"+name);fn.restype=ct.c_uint
+                value=fn(out,data,ct.byref(count),ct.c_uint(x))
+                # Even a write never subsequently read must evaluate its RHS.
+                assert count.value==((initial*17)^(x+3))%(1<<32)
+                obs.append((value,count.value,out.raw))
+            assert obs[0]==obs[1],name
     for words in (4,8,16):
         for shift in range(words-3):
             for repeat in (0,1,3):
@@ -119,6 +142,32 @@ def typed_checks(lib,ref):
             fn.history(ct.byref(buf,a),ct.byref(buf,b),ct.byref(buf,c),off,mode)
             fn.lifetime(ct.byref(buf,c),ct.byref(buf,a),ct.byref(buf,b),off%18,mode)
         assert expected.raw==actual.raw,(i,a,b,c,off,mode)
+
+def check_observable_rhs(air,host,d):
+    # A scalar result can be unused but its floating-point evaluation still
+    # observable. Actuals come from another TU to preclude constant folding.
+    (d/"fenv.c").write_text("""#pragma STDC FENV_ACCESS ON
+#include <immintrin.h>
+#define LD(p) _mm256_loadu_si256((const __m256i_u*)(p))
+#define PAIR(z,b) z=_mm256_xor_si256(z,b);z=_mm256_add_epi64(z,b)
+#define HEAD __m256i z=LD(in),b=LD(in+32);PAIR(z,b);PAIR(z,b);PAIR(z,b);PAIR(z,b)
+void fp_one(unsigned char*d,const unsigned char*in,double a,double b_){
+ HEAD;unsigned unused=(a*b_)>0.;_mm256_storeu_si256((__m256i_u*)d,z);}
+void fp_mixed(unsigned char*d,const unsigned char*in,double a,double b_){
+ HEAD;unsigned unused=(a*b_)>0.;unused=0x61937c4aU;_mm256_storeu_si256((__m256i_u*)d,z);}
+""")
+    (d/"fenv-check.c").write_text("""#include <fenv.h>
+#include <float.h>
+typedef void F(unsigned char*,const unsigned char*,double,double);
+extern F fp_one,fp_mixed;
+int main(void){unsigned char dst[32]={0},in[64]={0};volatile double a=DBL_MAX,b=2.;
+ F*fn[2]={fp_one,fp_mixed};for(unsigned i=0;i<2;i++){feclearexcept(FE_ALL_EXCEPT);
+ fn[i](dst,in,a,b);if(!fetestexcept(FE_OVERFLOW))return (int)i+1;}return 0;}
+""")
+    sp.run([air,"-O3","-g","-mavx2","-ftrapping-math","-ffp-contract=off",
+            "-c",d/"fenv.c","-o",d/"fenv.o"],check=True)
+    sp.run([host,"-O0","-frounding-math",d/"fenv-check.c",d/"fenv.o","-lm","-o",d/"fenv-check"],check=True)
+    sp.run([d/"fenv-check"],check=True)
 
 def main():
     if platform.machine() not in ("x86_64", "AMD64") or not Path("/proc/cpuinfo").exists():
@@ -159,8 +208,11 @@ void select_vec(unsigned char *out, unsigned char *left, const unsigned char *ri
                             f"{{_mm256_storeu_si256((__m256i*)d,_mm256_{op}_epi{suffix}({args}));}}")
     with tempfile.TemporaryDirectory(prefix="air-avx2-pack-") as temp:
         d = Path(temp)
+        check_observable_rhs(air,host,d)
         (d / "case.c").write_text("\n".join(case+[typed_case()]))
-        (d / "change.c").write_text("void change(unsigned char*p,unsigned n){for(unsigned i=0;i<13;i++)p[n+i]^=(unsigned char)(i*17+n);}")
+        (d / "change.c").write_text("void change(unsigned char*p,unsigned n){for(unsigned i=0;i<13;i++)p[n+i]^=(unsigned char)(i*17+n);}"
+                                   "unsigned home_rhs(unsigned*p,unsigned x){*p=(*p*17u)^(x+3u);return *p+919u;}"
+                                   "unsigned home_read(unsigned*p,unsigned x){unsigned old=*p;*p=old+37u*x+41u;return old;}")
         mut = d / "change.o"
         sp.run([host,"-O2","-fPIC","-c",d/"change.c","-o",mut],check=True)
         sp.run([host,"-O2","-mavx2","-fPIC","-shared",d/"case.c",mut,"-o",d/"ref.so"],check=True)
@@ -203,6 +255,9 @@ void select_vec(unsigned char *out, unsigned char *left, const unsigned char *ri
             if opts == ["-O2"]:
                 dis = sp.check_output(["objdump", "-d", "--disassemble=shuffle", obj], text=True)
                 assert "vpshufb" in dis and "call" not in dis
+                unread = sp.check_output(["objdump","-d","--disassemble=home_unread",obj],text=True)
+                assert "0x61937c4a" not in unread, "unobserved scalar store remains"
+
     return 0
 
 if __name__ == "__main__":

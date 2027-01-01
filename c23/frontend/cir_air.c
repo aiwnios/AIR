@@ -210,7 +210,7 @@ typedef struct {CirId root;int32_t off;} VAddr;
 typedef struct {
   VAddr address,held;unsigned writer,stores;
   int32_t imm;uint8_t local_size,closed,ptr_only,scalar_only,imm_known;
-  uint8_t cast,snapshot,read,used;unsigned write_block;
+  uint8_t cast,snapshot,read,used,literal_word;unsigned write_block;
 } VKey;
 typedef struct {VAddr key;unsigned value;} VEntry;
 typedef struct {unsigned count,block;VEntry entries[12];VKey key[];} VecMem;
@@ -2121,7 +2121,15 @@ static void plan_block_provenance(Fn *s){
     }
   }
   for(unsigned id=1;id<c->next_id;id++){
-    if(homes[id].block==UINT_MAX||!homes[id].read)continue;
+    if(!homes[id].block||homes[id].block==UINT_MAX)continue;
+    if(!homes[id].read){
+      /* A never-read, never-addressed word with one literal write has no
+         effectful RHS to keep live. Other apparently unused definitions may
+         still raise FP exceptions; do not expose them to ordinary DCE. */
+      VKey *k=s->vmem?s->vmem->key+id:NULL;
+      if(!k||!k->closed||!k->scalar_only||k->stores!=1||
+         !s->vmem->key[homes[id].first_value].literal_word)continue;
+    }
     Value *v=&s->values[id];
     if(v->virtual_local)--s->promoted_locals;
     v->fixed_frame=v->exported=v->virtual_local=false;

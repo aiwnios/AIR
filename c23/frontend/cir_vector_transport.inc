@@ -150,8 +150,8 @@ static void vt_finish(Fn *s){
   for(size_t b=0;b<f->len;++b)for(size_t j=0;j<f->blocks[b].len;++j){
     const CirInst *i=&f->blocks[b].inst[j];VKey *a=v->key+i->a,*k=v->key+i->id;
     if(i->id&&i->type.kind==CIR_PTR&&vt_word(i->type))k->address=(VAddr){i->id,0};
-    if(i->op==CIR_CONST&&vt_word(i->type)&&i->type.kind==CIR_INT&&
-       i->type.bits==64&&(int64_t)i->imm>=INT32_MIN&&(int64_t)i->imm<=INT32_MAX)
+    k->literal_word=i->op==CIR_CONST&&vt_word(i->type)&&i->type.kind==CIR_INT;
+    if(k->literal_word&&i->type.bits==64&&(int64_t)i->imm>=INT32_MIN&&(int64_t)i->imm<=INT32_MAX)
       k->imm_known=true,k->imm=(int32_t)i->imm;
     if(i->op==CIR_CAST&&i->type.kind==CIR_PTR&&vt_word(i->type)&&
        s->values[i->a].type.kind==CIR_PTR&&a->address.root)k->address=a->address;
