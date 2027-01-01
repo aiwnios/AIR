@@ -36,7 +36,7 @@ jobs:
             -DAIR_BUILD_C23=ON -DAIR_BUILD_TESTS=ON
           cmake --build build-aircc --parallel 2 --target \
             aircc airc airc23-fe airdb air_c23_asm_register_effects_test air_c23_pp_probe air_c23_sroa_scratch air_c23_small_string air_c23_scoped_scratch air_c23_scrub_unreachable_ir test_a64_cross test_x64_tls_symbol_provenance \
-            test_air_svec test_air_ssa_opt test_air_cross_alloc test_air_local test_c23_callee_effects
+            test_air_svec test_air_ssa_opt test_air_cross_alloc test_air_local test_c23_callee_effects test_c23_abi_transfer
       - name: Verify LLVM Thin and Full LTO across translation units
         env:
           AIR_REQUIRE_LLVM_LTO: '1'
