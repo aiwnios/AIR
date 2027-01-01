@@ -362,6 +362,7 @@ static Expr *air_vec_builtin(Parser *p,Tok t,const char *s) {
        all-bits masks and isgt uses signed machine comparisons. */
     {"iadd", AIR_LANE_ADD}, {"isub", AIR_LANE_SUB},
     {"ieq", AIR_LANE_CMPEQ}, {"isgt", AIR_LANE_CMPSGT},
+    {"shuffle_bytes", AIR_LANE_SHUFFLE_BYTES},
     {"add", AIR_LANE_FADD}, {"sub", AIR_LANE_FSUB}, {"mul", AIR_LANE_FMUL},
     {"div", AIR_LANE_FDIV}, {"min", AIR_LANE_FMIN}, {"max", AIR_LANE_FMAX},
     {"sqrt", AIR_LANE_FSQRT}, {"and", AIR_LANE_AND}, {"andnot", AIR_LANE_ANDN},
@@ -392,7 +393,8 @@ static Expr *air_vec_builtin(Parser *p,Tok t,const char *s) {
     p_expect(p,")");
     Type *v = a->type;
     bool bitwise = lane==AIR_LANE_AND||lane==AIR_LANE_ANDN||lane==AIR_LANE_OR||lane==AIR_LANE_XOR;
-    bool integer = lane==AIR_LANE_ADD||lane==AIR_LANE_SUB||lane==AIR_LANE_CMPEQ||lane==AIR_LANE_CMPSGT;
+    bool integer = lane==AIR_LANE_ADD||lane==AIR_LANE_SUB||lane==AIR_LANE_CMPEQ||
+                   lane==AIR_LANE_CMPSGT||lane==AIR_LANE_SHUFFLE_BYTES;
     bool fp_ok = v->kind==TY_VECTOR&&v->base->kind==TY_FLOAT&&
                  (v->base->size==4||v->base->size==8)&&!integer;
     bool int_ok = v->kind==TY_VECTOR&&v->base->kind==TY_INT&&
@@ -408,6 +410,66 @@ static Expr *air_vec_builtin(Parser *p,Tok t,const char *s) {
     Expr *e = mk(mask?X_VECTOR_BLENDV:X_VECTOR_LANE,rt,t.loc,a,b);
     e->integer = lane | (imm << 8);
     e->c = mask;
+    return e;
+  }
+  /* By-value integer lane constructor. Fold only a literal list of plain
+     integer constants; a dynamic list evaluates its original typed
+     initializers. This is not a substitution for the address of a mutable
+     compound literal. The byte image is private to the x86 LE value path. */
+  if (!strcmp(s,"pack_lanes")) {
+    p_expect(p,"(");
+    Expr *v = p_assignment(p);
+    p_expect(p,")");
+    Type *vt = v->type;
+    if (vt->kind != TY_VECTOR || vt->base->kind != TY_INT || vt->size != 32 ||
+        !air_vec_width(p,vt->size))
+      fe_error(t.loc,"invalid vector constructor for __builtin_air_vec_pack_lanes");
+    unsigned eb = (unsigned)vt->base->size;
+    if (eb != 1 && eb != 2 && eb != 4 && eb != 8)
+      fe_error(t.loc,"invalid vector constructor element width");
+    if (v->kind != X_INIT_LIST || v->of_type || v->has_range_init ||
+        vt->is_volatile || vt->is_atomic || vt->base->is_volatile || vt->base->is_atomic)
+      return p_value(v);
+    unsigned char image[32] = {0};
+    for (Expr *e=v->a; e; e=e->next) {
+      size_t n=fe_expr_index(e);
+      if (n >= 32/eb) return p_value(v);
+      if (!p_is_ice(e)) {
+        if (eb==8) return mk(X_VECTOR_PACK4,vt,t.loc,v,NULL);
+        return p_value(v);
+      }
+      uint64_t bits=const_value(p,e);
+      for (unsigned j=0;j<eb;++j) image[n*eb+j]=(unsigned char)(bits>>(j*8));
+    }
+    char *bytes=fe_ast_alloc(sizeof image);
+    memcpy(bytes,image,sizeof image);
+    Expr *lit=mk(X_STRING,array(fe_char(true),sizeof image),t.loc,NULL,NULL);
+    lit->str_bytes=bytes;
+    lit->len=sizeof image;
+    return mk(X_VECTOR_LOAD,vt,t.loc,p_value(lit),NULL);
+  }
+  if (!strcmp(s,"shift_left") || !strcmp(s,"shift_right") || !strcmp(s,"permute_qwords")) {
+    bool perm=!strcmp(s,"permute_qwords"), left=!strcmp(s,"shift_left");
+    p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,",");
+    Expr *count=p_value(p_assignment(p));p_expect(p,")");
+    Type *vt=a->type;
+    if(vt->kind!=TY_VECTOR || vt->size!=32 || !air_vec_width(p,32) ||
+       vt->base->kind!=TY_INT || (vt->base->size!=2&&vt->base->size!=4&&vt->base->size!=8) ||
+       !fe_is_integer(count->type))fe_error(t.loc,"invalid operands to packed integer operation");
+    bool known=p_is_ice(count); uint64_t c=known?const_value(p,count):0;
+    if(perm && (vt->base->size!=8||!known||c>255))fe_error(t.loc,"expected byte immediate for qword permutation");
+    if(perm || (known && c < vt->base->bits)){
+      Expr *e=mk(X_VECTOR_LANE,vt,t.loc,a,NULL);
+      e->integer=(perm?AIR_LANE_PERMUTE_QWORDS:left?AIR_LANE_SHL:AIR_LANE_SHR)|(c<<8);
+      return e;
+    }
+    /* PSLL/PSRL use the entire unsigned low qword, NOT a modulo-width
+       count. Match the intrinsic's int conversion before zero-extending:
+       every negative or excessive count produces a zero vector. */
+    Type *u64=fe_integer(64,true,5);
+    Expr *wide=p_convert(p_convert(count,fe_integer(32,true,3)),u64);
+    Expr *b=mk(X_VECTOR_SPLAT,air_vector_type(u64,32),t.loc,wide,NULL);b->integer=8;
+    Expr *e=mk(X_VECTOR_LANE,vt,t.loc,a,b);e->integer=left?AIR_LANE_SHL_COUNT:AIR_LANE_SHR_COUNT;
     return e;
   }
   if (!strcmp(s,"movemask8")) {

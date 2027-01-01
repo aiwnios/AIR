@@ -3288,7 +3288,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                             v->aux == AIR_LANE_SPLAT_LAST
                             || v->aux == AIR_LANE_I32_TO_F32 ||
                             v->aux == AIR_LANE_SHL || v->aux == AIR_LANE_SHR ||
-                            v->aux == AIR_LANE_ROTL)
+                            v->aux == AIR_LANE_ROTL || v->aux == AIR_LANE_PERMUTE_QWORDS)
                 ? lhs : x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp1);
             unsigned pp = ((v->imm&0xffu) == 4u) ? 0u : 1u;
             switch ((unsigned)v->aux) {
@@ -3414,6 +3414,22 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                 }
               }
               break;
+              case AIR_LANE_SHL_COUNT: case AIR_LANE_SHR_COUNT: {
+                unsigned width=(unsigned)v->imm;
+                unsigned opcode=(v->aux==AIR_LANE_SHL_COUNT ? 0xf1u : 0xd1u) +
+                                (width==2?0:width==4?1:2);
+                x64_ymm_op(s,dst,lhs,rhs,1,opcode);
+                break;
+              }
+              case AIR_LANE_PERMUTE_QWORDS:
+                x64_vex256_map_w(s,dst,0,lhs,1,3,1);
+                x64_put(s,0x00,1);
+                x64_put(s,(uint8_t)(0xc0u|((dst&7u)<<3)|(lhs&7u)),1);
+                x64_put(s,(uint8_t)(v->imm>>8),1);
+                break;
+              case AIR_LANE_SHUFFLE_BYTES:
+                x64_ymm_op38(s,dst,lhs,rhs,1,0x00); /* VPSHUFB */
+                break;
               case AIR_LANE_CMPEQ:
               case AIR_LANE_CMPSGT:
                 if (v->imm==8) x64_ymm_op38(s,dst,lhs,rhs,1,v->aux==AIR_LANE_CMPEQ?0x29:0x37);
@@ -4271,6 +4287,16 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
             }
           } else {
             src = x64_read_gpr(s, f, a, L, v->b, L->tmp2);
+          }
+          /* One unaligned 32-byte load sees the complete source before the
+           * store (including overlaps). The reserved vector scratch is
+           * already in this opcode's clobber contract; x64_op_uses_ymm
+           * accounts for the transition at subsequent ABI boundaries. */
+          if (!AIR_X64_WIN64 && f->is_aot && f->heavy_opt && f->use_avx && !f->x64_no_sse &&
+              (f->target_features & AIR_FEATURE_AVX2) && v->imm == 32) {
+            x64_ymm_load(s,x64_xmm_tmp0,src,sdisp);
+            x64_ymm_store(s,x64_xmm_tmp0,dst,ddisp);
+            break;
           }
           x64_memcpy_small_disp(s, dst, ddisp, src, sdisp, L->tmp0, x64_xmm_tmp0, x64_xmm_tmp1,
                               (size_t)v->imm, !f->x64_no_sse);

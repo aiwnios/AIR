@@ -88,10 +88,11 @@ static void scalar_extensions(void) {
 }
 /* Both operands of the emitter's forward/backward byte copy must remain
  * available. Exercise ordinary overlapping, disjoint, and self copies. */
-static void small_copy(void) {
-  const char *src="air 3\nfn f u64 u64 u64 u64\nblock 0\n"
+static void small_copy(unsigned size, int avx2) {
+  char src[256];
+  snprintf(src,sizeof src,"air 3\nfn f u64 u64 u64 u64\nblock 0\n"
     "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n2 = arg u64 0 0 0 0 2\n"
-    "3 = memcpy_small u64 0 1 0 0 31\nret 2\n";
+    "3 = memcpy_small u64 0 1 0 0 %u\nret 2\n",size);
   AirTextProgram *p=air_text_parse(src,strlen(src),NULL);assert(p);
   AirFunction *f=air_text_function(p);f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
   AirAllocation a={0};X64Layout l={0};
@@ -100,6 +101,7 @@ static void small_copy(void) {
   free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);air_text_free(p);
   p=air_text_parse(src,strlen(src),NULL);assert(p);f=air_text_function(p);
   f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
+  if (avx2) { f->is_aot=1; f->heavy_opt=1; f->use_avx=1; f->target_features|=AIR_FEATURE_AVX2; }
   AirMachineCode m={0};assert(air_compile(AIR_TARGET_X64_SYSV,f,&m));
   void *mem=mmap(NULL,m.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
   assert(mem!=MAP_FAILED);memcpy(mem,m.bytes,m.size);assert(!mprotect(mem,m.size,PROT_READ|PROT_EXEC));
@@ -107,7 +109,7 @@ static void small_copy(void) {
   for(unsigned dst=0;dst<48;dst++)for(unsigned from=0;from<48;from++) {
     unsigned char have[80],want[80];
     for(unsigned j=0;j<sizeof have;j++)have[j]=want[j]=(unsigned char)(13*j+dst);
-    memmove(want+dst,want+from,31);uint64_t q=dst+51u*from;
+    memmove(want+dst,want+from,size);uint64_t q=dst+51u*from;
     assert(fn(have+dst,have+from,q)==q && !memcmp(have,want,sizeof have));
   }
   assert(!munmap(mem,m.size));air_machine_code_dispose(&m);air_text_free(p);
@@ -597,7 +599,11 @@ int main(void) {
   }
   large_slot_snapshot(0);
   large_slot_snapshot(1);
-  small_copy();
+  small_copy(31,0);
+  small_copy(32,0);
+#if defined(__GNUC__) || defined(__clang__)
+  if (__builtin_cpu_supports("avx2")) small_copy(32,1);
+#endif
   mixed_dispatch_regions();
   scalar_extensions();
   join_move(0);

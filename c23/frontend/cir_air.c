@@ -37,7 +37,7 @@ typedef struct {
   uint8_t internal_as_off, pgo_trace, got_request;
   uint8_t vplan_early_trace, tbaa_trace, loop_fwd_trace, cross_ssa_trace;
   uint8_t ipra_trace, sroa_trace, scrub_mode /* 0=unset, 1=off, 2=on */, post_cleanup_trace;
-  uint8_t direct_obj_off, direct_obj_trace;
+  uint8_t direct_obj_off, direct_obj_trace, vector_transport_off;
   const char *opt_report_path;
 } CirAirEnv;
 
@@ -72,6 +72,8 @@ static inline const CirAirEnv *cir_air_env(void) {
   const char *do_env = getenv("AIRCC_DIRECT_OBJECT");
   t.direct_obj_off = (do_env && !strcmp(do_env, "0")) ? 1 : 0;
   t.direct_obj_trace = getenv("AIRCC_DIRECT_OBJECT_TRACE") != NULL;
+  const char *vt = getenv("AIR_C23_VECTOR_TRANSPORT");
+  t.vector_transport_off = vt && !strcmp(vt, "0");
   e = t;
   __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
   return &e;
@@ -188,7 +190,7 @@ typedef struct {
   bool fixed_frame;
   bool exported,entry_candidate,entry_read,virtual_local;
   uint8_t private_bytes,vec_bytes;
-  bool vec_local:1,is_vec_val:1,vec_local_cand:1,vec_touched:1;
+  bool vec_local:1,is_vec_val:1,vec_local_cand:1,vec_touched:1,vec_capture:1;
   bool reg_ret_candidate:1,align_call_result:1,sroa_copy_out:1,dead_local:1,shared_frame_slot:1;
   bool tls_direct_only:1,tls_le:1,wide_param_home:1;
   unsigned tls_sym_idx;
@@ -204,10 +206,19 @@ typedef struct PlacementMark {
 } PlacementMark;
 struct RawPhase;
 typedef struct {CirId value;uint8_t shift;} DispatchWord;
+typedef struct {CirId root;int32_t off;} VAddr;
+typedef struct {
+  VAddr address,held;unsigned writer,stores;
+  int32_t imm;uint8_t local_size,closed,ptr_only,scalar_only,imm_known;
+  uint8_t cast,snapshot,read,used,literal_word;unsigned write_block;
+} VKey;
+typedef struct {VAddr key;unsigned value;} VEntry;
+typedef struct {unsigned count,block;VEntry entries[12];VKey key[];} VecMem;
 typedef struct {unsigned value;CirId root,slot,stamp;uint8_t width,byte_off,init_zero;} RegwordLocal;
 typedef struct FrameAsmRef {struct FrameAsmRef *next;unsigned raw_index;const char *symbol;int64_t offset;} FrameAsmRef;
 typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
+  VecMem *vmem;bool vector_transport;
   unsigned fresh_abi_home,fresh_abi_call_plus1,nabi_homes;
   struct {unsigned raw,root;int limit;} abi_homes[16];
   const char *wide_div_helper; /* TU-local scalar helper, native SysV only. */
@@ -480,15 +491,25 @@ static unsigned get_svec(Fn *s,CirId id){
   v->av=av;v->materialized_block=s->cur;
   return av;
 }
+#include "cir_vector_transport.inc"
 static unsigned get_vec(Fn *s,CirId id,unsigned vb){
   if(!id||id>=s->src->next_id||!s->values[id].block)
     fe_error(s->at,"CIR backend: undefined vector value %u",id);
   Value *v=&s->values[id];
+  if(v->vec_capture&&v->vec_bytes==vb) {
+    if(v->materialized_block!=s->cur)fe_error(s->at,"CIR backend: uninitialized vector snapshot");
+    return v->av;
+  }
   if(v->vec_local&&v->vec_bytes==vb){
     s->f.vars[v->var].uses++;
     return put_vec(s,AIR_VGET,vb,0,0,0,v->var);
   }
   if(v->is_vec_val&&v->vec_bytes==vb)return get_svec(s,id);
+  if(vb==32&&s->vmem) {
+    unsigned hit=vt_lookup(s,id);if(hit!=UINT_MAX)return hit;
+    unsigned val=put_vec(s,AIR_V128_LOAD,vb,get(s,id),0,0,0);
+    vt_record(s,id,val);return val;
+  }
   return put_vec(s,AIR_V128_LOAD,vb,get(s,id),0,0,0);
 }
 static void plan_wide_divmod_params(Fn *s);
@@ -1144,10 +1165,22 @@ static unsigned lower_vector(Fn *s,const CirInst *i){
   if(i->op==CIR_VECTOR_MEM){
     unsigned ptr=get(s,i->a);
     int aux=i->imm?AIR_VEC_MEM_ALIGNED:0;
-    if(i->id)return put_vec(s,AIR_V128_LOAD,i->type.size,ptr,0,aux,0);
+    if(i->id){
+      if(s->vmem&&i->type.size==32&&!i->imm){
+        unsigned hit=vt_lookup(s,i->a);if(hit!=UINT_MAX)return hit;
+      }
+      unsigned val=put_vec(s,AIR_V128_LOAD,i->type.size,ptr,0,aux,0);
+      if(s->vmem&&i->type.size==32)vt_record(s,i->a,val);
+      return val;
+    }
     unsigned sv=get_vec(s,i->b,(unsigned)i->hi);
     put_vec(s,AIR_V128_STORE,(unsigned)i->hi,ptr,sv,aux,0);
+    if(s->vmem)vt_after_store(s,i->a,(unsigned)i->hi,sv);
     return 0;
+  }
+  if(i->op==CIR_COPY&&i->a&&s->values[i->a].vec_capture) {
+    Value *dst=&s->values[i->a];unsigned snapshot=get_vec(s,i->b,dst->vec_bytes);
+    dst->av=snapshot;dst->materialized_block=s->cur;return 0;
   }
   if(i->op==CIR_COPY&&i->a&&s->values[i->a].vec_local&&
      i->type.size==s->values[i->a].vec_bytes){
@@ -1157,13 +1190,15 @@ static unsigned lower_vector(Fn *s,const CirInst *i){
     put_vec(s,AIR_VSET,dv->vec_bytes,sv,0,0,dv->var);
     return 0;
   }
-  if(i->op==CIR_COPY&&i->b&&!(i->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK))&&
-     (s->values[i->b].vec_local||s->values[i->b].is_vec_val)&&
-     i->type.size==s->values[i->b].vec_bytes){
-    unsigned dp=get(s,i->a);
-    unsigned sv=get_vec(s,i->b,s->values[i->b].vec_bytes);
-    put_vec(s,AIR_V128_STORE,s->values[i->b].vec_bytes,dp,sv,0,0);
-    return dp;
+  if(i->op==CIR_COPY&&i->b&&!(i->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK))){
+    Value *src=&s->values[i->b];
+    if ((s->vmem&&vt_vec32(i->type))||((src->vec_local||src->is_vec_val||src->vec_capture)&&
+         src->vec_bytes==i->type.size)){
+      unsigned dst=get(s,i->a), sv=get_vec(s,i->b,(unsigned)i->type.size);
+      put_vec(s,AIR_V128_STORE,(unsigned)i->type.size,dst,sv,0,0);
+      if (s->vmem)vt_after_store(s,i->a,(unsigned)i->type.size,sv);
+      return dst;
+    }
   }
   if(i->op==CIR_CAST&&i->id&&s->values[i->id].is_vec_val){
     return get_vec(s,i->a,s->values[i->id].vec_bytes);
@@ -1196,6 +1231,7 @@ static void regword_write(Fn *s,RegwordLocal *p,unsigned v){
   p->value=v;
 }
 static unsigned lower(Fn *s,const CirInst *i) {
+
   if(s->tail_source){
     if(i->op==CIR_STORE&&s->tail_no_store[i->a])return 0;
     if(i->op==CIR_LOAD&&s->tail_source[i->id]){
@@ -1291,7 +1327,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
       return 0;
     }
   }
-  if(i->op==CIR_LOCAL&&s->values[i->id].virtual_local)return 0;
+  if(i->op==CIR_LOCAL&&(s->values[i->id].virtual_local||s->values[i->id].vec_capture))return 0;
   if((i->op==CIR_LOAD||i->op==CIR_STORE)&&s->values[i->a].virtual_local){
     Value *v=&s->values[i->a];
     AirType type=word(s,v->type);
@@ -2031,9 +2067,12 @@ static void plan_block_provenance(Fn *s){
   /* These independent compile-time experiments may bypass lower(). */
   return;
 #endif
-  if((!s->block_provenance&&!s->inline_local&&!s->scoped_mem2reg)||
-     !s->forward_local_stores||!s->rematerialize_frame||
-     c->next_id>262144)return;
+  /* The source-line sink never receives mutable slot IDs. For closed, exact
+     scalar words in a vector region use this existing definition proof
+     without relaxing frame rematerialization, unwind or CFG admission. */
+  bool classic=(s->block_provenance||s->inline_local||s->scoped_mem2reg)&&
+               s->forward_local_stores&&s->rematerialize_frame;
+  if((!s->vmem&&!classic)||c->next_id>262144)return;
   Home *homes=calloc(c->next_id,sizeof *homes);
   if(!homes)return;
   for(unsigned b=0;b<c->len;b++){
@@ -2048,8 +2087,9 @@ static void plan_block_provenance(Fn *s){
       if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
       Value *v=&s->values[i->a];
       bool epoch=s->inline_local&&s->inline_local[i->a];
-      if(!v->private_bytes||v->scalar_writer)continue;
-      if(!s->block_provenance&&!epoch){
+      bool closed_word=s->vmem&&s->vmem->key[i->a].closed&&s->vmem->key[i->a].scalar_only;
+      if((!closed_word&&(!classic||!v->private_bytes))||v->scalar_writer)continue;
+      if(!closed_word&&!s->block_provenance&&!epoch){
         /* A private pointer temporary in a return block cannot be
            loop-carried. Keep its value even if this join is laid out
            before the branches that reach it. Pointee accesses stay real. */
@@ -2081,7 +2121,15 @@ static void plan_block_provenance(Fn *s){
     }
   }
   for(unsigned id=1;id<c->next_id;id++){
-    if(homes[id].block==UINT_MAX||!homes[id].read)continue;
+    if(!homes[id].block||homes[id].block==UINT_MAX)continue;
+    if(!homes[id].read){
+      /* A never-read, never-addressed word with one literal write has no
+         effectful RHS to keep live. Other apparently unused definitions may
+         still raise FP exceptions; do not expose them to ordinary DCE. */
+      VKey *k=s->vmem?s->vmem->key+id:NULL;
+      if(!k||!k->closed||!k->scalar_only||k->stores!=1||
+         !s->vmem->key[homes[id].first_value].literal_word)continue;
+    }
     Value *v=&s->values[id];
     if(v->virtual_local)--s->promoted_locals;
     v->fixed_frame=v->exported=v->virtual_local=false;
@@ -2152,6 +2200,14 @@ static void prepare(Fn *s) {
   tail_word_plan(s);
   const CirFn *c=s->src;AirFunction *f=&s->f;
   bool private_frame_only=false,large_switch=false;
+  unsigned vector_lanes=0;
+  s->vector_transport=s->vector_transport && s->target==CIR_TARGET_X86_64 &&
+    s->f.is_aot && s->f.use_avx && !s->f.x64_no_sse && (s->f.target_features&AIR_FEATURE_AVX2) &&
+    !s->llvm_module && !s->module->sanitizer && !s->placement && !s->f.x64_cfi &&
+    !s->f.abi_profile && !s->f.npins && !s->f.has_setjmp && s->code_model!=CIR_ABSOLUTE_KERNEL &&
+    !c->noipa && !c->ms_abi && !c->preserve_none && !c->gnu_setjmp && !c->variadic &&
+    !c->has_alloca && !c->has_musttail && c->next_id<=131072 &&
+    !AIR_EXPERIMENTAL_SHARED_CIR_LOOP && !AIR_EXPERIMENTAL_SHARED_CIR_PHI;
   /* Beyond the small CFG limit, exporting each entry address can cost
      a stack slot and a pointer reload per block. Even with debug lines,
      the offset of a fixed object is independent of its contents. */
@@ -2215,6 +2271,13 @@ static void prepare(Fn *s) {
        explicit 2-target AIR_JNZ directly without a synthetic jump block. */
     if(s->target==CIR_TARGET_AIRBC&&term->op==CIR_BRANCH&&term->no!=j+2&&!invert_for_fallthrough(s,term,j+2))f->nb++;
     for(size_t k=0;k<b->len;k++){const CirInst *i=&b->inst[k];
+      if (s->vector_transport) {
+        if (i->op==CIR_VECTOR_LANE && i->type.size==32) ++vector_lanes;
+        if (cir_opaque_memory_barrier(i)||cir_returns_twice(i)||i->op==CIR_FRAME_ADDRESS||
+            i->op==CIR_RETURN_ADDRESS||i->op==CIR_ALLOCA||i->op==CIR_STACK_SAVE||
+            i->op==CIR_STACK_RESTORE||i->op==CIR_VLA_ALLOC||i->op==CIR_LABEL_ADDR||
+            i->op==CIR_LABEL_MARK||i->op==CIR_INDIRECT_JUMP) s->vector_transport=false;
+      }
       if(awide(i->type))s->has_wide_int=true;
       if(!s->has_result_home_candidate&&i->op==CIR_CALL&&
          (bymemory(i->type)||pair_result_call(s,i)))
@@ -2334,6 +2397,8 @@ static void prepare(Fn *s) {
   if(s->has_vector_ops&&!private_frame_only&&!s->llvm_module&&!s->debug&&
      s->target==CIR_TARGET_X86_64&&!f->x64_no_sse)
     vec_cast_src=calloc(c->next_id,sizeof *vec_cast_src);
+  if (s->vector_transport && vector_lanes>=8 && !private_frame_only && !s->has_frame_address)
+    s->vmem=calloc(1,sizeof(VecMem)+(size_t)c->next_id*sizeof(VKey));
   for(size_t j=0;j<c->len;j++)for(size_t k=0;k<c->blocks[j].len;k++){
     const CirInst *i=&c->blocks[j].inst[k];export_if(s,j+1,i->a);export_if(s,j+1,i->b);
     if(s->has_overaligned_register_return)
@@ -2342,6 +2407,7 @@ static void prepare(Fn *s) {
     if(large_switch&&s->scoped_mem2reg)dispatch_pointer_use(s,j==0,i);
     if(s->promote_entry_locals)entry_local_use(s,j+1,i);
     if(vec_cast_src)vector_local_use(s,i,vec_cast_src);
+    if(s->vmem)vt_note_use(s,i,(unsigned)j+1,!vec_cast_src);
     for(size_t n=0;n<cir_nargs(i);n++)export_if(s,j+1,cir_arg(i,n));
     const CirAsm *ca=cir_assembly(i);
     if(ca)for(size_t n=0;n<ca->nops;n++){
@@ -2350,6 +2416,7 @@ static void prepare(Fn *s) {
   }
   if(s->has_result_home_candidate)
     plan_sret(s);
+  if(s->vmem)vt_finish(s);
   if(vec_cast_src){
     for(unsigned n=1;n<c->next_id;n++){
       Value *v=&s->values[n];
@@ -2903,6 +2970,11 @@ static void translate(Fn *s) {
     size_t zero_end=0;
     for(size_t k=0;k+1<b->len;k++){
       const CirInst *i=&b->inst[k];s->at=i->loc;
+      /* Observe source memory effects before *any* lowering fast path. A
+         fused zero run skips lower() for its stores, but each original
+         write still invalidates overlapping vector snapshots. Its only
+         intervening instructions are integer constants and pointer adds. */
+      if(s->vmem)vt_visit(s,i);
       if(i->op==CIR_STORE){
         if(k<zero_end)continue;
         zero_end=lower_zero_run(s,b,k);
@@ -4656,6 +4728,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     Fn s={.object=parts?&parts[j]:object,.src=m->fns[j],.symbols=&names,.module=m,
       .wide_div_helper=wide_divmod_eligible(m->fns[j])?wide_helper:NULL,
       .target=fn_target,.fn_align=fn_target!=CIR_TARGET_X86_64?2:4,
+      .vector_transport=options && m->inline_small && !m->lto && !cenv->vector_transport_off &&
+        !options->pgo_gen_path && !options->pgo_use_path && !options->async_unwind,
       .placement=placement[j],.asm_proof=&proof,.shared_cir=&shared_cir,
       .callee_effects=callee_eff.htab?&callee_eff:NULL,
       .direct_risc_frame_offsets=options&&
@@ -5579,7 +5653,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     cir_air_free_lowered_core(&s.f);
     free(s.pair);free(regleaf.inst);
     free(s.debug_locs);free(s.debug_rows);
-    free(s.tail_source);free(s.tail_shift);free(s.tail_no_store);free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.regword_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
+    free(s.tail_source);free(s.tail_shift);free(s.tail_no_store);free(s.cold_blocks);free(s.source_edges);free(s.cfi);free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.regword_local);free(s.vmem);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
     if(hazard_certs){
       for(unsigned bi=0;bi<s.f.nb;bi++)air_cir_hazard_certificate_dispose(&hazard_certs[bi]);
       free(hazard_certs);
@@ -6086,7 +6160,7 @@ static AirFunction lower_airbc_function(const CirModule *m,const CirFn *f,Names 
     if(s.f.vars[i].type==AIR_I64)s.f.vars[i].type=AIR_U64;
   for(unsigned i=0;i<s.f.nv;i++)
     if(s.f.v[i].type==AIR_I64)s.f.v[i].type=AIR_U64;
-  free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.regword_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);
+  free(s.inline_local);free(s.dispatch_word);free(s.dispatch_raw_call);free(s.regword_local);free(s.vmem);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);
   return s.f;
 }
 static void free_airbc_function(AirFunction *f){

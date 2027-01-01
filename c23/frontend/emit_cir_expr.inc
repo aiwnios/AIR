@@ -248,6 +248,29 @@ static CV cexpr(CL *c,const Expr *e) {
       return ci(c,(CirInst){.op=CIR_VECTOR_BLENDV,.type=cir_type(t),
                           .subop=(uint8_t)t->base->size,.a=a,.b=b,.call=bc,.loc=l});
     }
+    case X_VECTOR_PACK4 : {
+      /* Build a by-value qword vector from four scalar SSA inputs, without
+       * ever taking its address. Each initializer executes once. These are
+       * bitwise shuffles of 64-bit lanes, never floating-point arithmetic. */
+      if (!c->m->inline_small)
+        return cexpr(c,e->a);
+      const Expr *lanes[4]={0};unsigned n=0;
+      for (const Expr *v=e->a->a;v;v=v->next) {
+        if(n>=4||fe_expr_index(v)!=n) return cexpr(c,e->a);
+        lanes[n++]=v;
+      }
+      CirType vec=cir_type(t); CV packed[4];
+      for(unsigned j=0;j<4;++j) {
+        CV x=lanes[j]?cexpr(c,lanes[j]):cint(c,t->base,0,l);
+        packed[j]=ci(c,(CirInst){.op=CIR_VECTOR_SPLAT,.id=0,.a=x,.type=vec,.imm=8,.loc=l});
+      }
+      CV lo=ci(c,(CirInst){.op=CIR_VECTOR_LANE,.type=vec,.a=packed[0],.b=packed[1],
+                           .imm=AIR_LANE_UNPACKLO,.hi=8,.loc=l});
+      CV hi=ci(c,(CirInst){.op=CIR_VECTOR_LANE,.type=vec,.a=packed[2],.b=packed[3],
+                           .imm=AIR_LANE_UNPACKLO,.hi=8,.loc=l});
+      return ci(c,(CirInst){.op=CIR_VECTOR_LANE,.type=vec,.a=lo,.b=hi,
+                            .imm=AIR_LANE_PERMUTE2F128,.hi=8|(0x20u<<8),.loc=l});
+    }
     case X_VECTOR_SPLAT :
     a = cexpr(c,e->a);
     return ci(c,(CirInst){.op=CIR_VECTOR_SPLAT,.type=cir_type(t),.a=a,
@@ -708,6 +731,20 @@ static CV cexpr(CL *c,const Expr *e) {
         int truth = cstatic_truth(e->a);
         if (truth>=0&&cplain_dead_arm(truth?e->c:e->b,12))
         return cexpr(c,truth?e->b:e->c);
+      }
+      if (!logical && !e->integer && c->m->inline_small && t->kind==TY_VECTOR &&
+          (t->size==16 || t->size==32) && !t->is_volatile && !t->is_atomic &&
+          !t->address_space && e->a->type->bits <= 64) {
+        int take=cvec_literal_truth(e->a);
+        if (take>=0) {
+          if (cvec_ordinary_arm(take?e->c:e->b)) {
+            /* Keep the full-value snapshot: a later use must not observe a
+             * subsequent store to the chosen operand's original storage. */
+            CV dst=ctmp(c,t,l), chosen=cexpr(c,take?e->b:e->c);
+            cstore(c,t,dst,chosen,l);
+            return dst;
+          }
+        }
       }
       if (cshort_plain(e)) {
         (void)cexpr(c,e->a); /* left-side effects always execute */
