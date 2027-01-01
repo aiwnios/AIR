@@ -126,6 +126,7 @@ static CirFn *cir_spec_clone_fn(CirModule *m, const CirFn *src, unsigned serial,
   dst->x64_vector_on = src->x64_vector_on;
   dst->x64_vector_off = src->x64_vector_off;
   dst->x64_isa = src->x64_isa;
+  dst->x64_isa_valid = src->x64_isa_valid;
   dst->source_restrict_byte_pair = src->source_restrict_byte_pair;
   dst->source_heat = src->source_heat;
   dst->inline_hint = src->inline_hint;

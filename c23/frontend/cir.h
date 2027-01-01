@@ -256,6 +256,7 @@ typedef struct {
       inline_hint, always_inline, has_musttail;
   uint32_t x64_vector_on, x64_vector_off; /* source-only per-function ISA delta */
   unsigned char x64_isa;
+  bool x64_isa_valid; /* source-effective scalar ISA permissions (including explicit off). */
   /* Set only on this source definition. No type/ABI or CIR wire meaning. */
   bool source_restrict_byte_pair;
   uint8_t source_heat; /* FeHeat, native source only; not serialized */
@@ -440,7 +441,7 @@ typedef struct {
   bool vplan_paired_reduce; /* optional complete-pair integer reductions */
   bool vplan_early_canonicalize; /* target-independent, source-owned AIR before planning */
   bool vector_ssa; /* legacy unmarked producer request */
-  uint16_t target_features; /* AIR_FEATURE_* from -march. */
+  uint32_t target_features; /* Full AIR_FEATURE_* mask from -march. */
   bool use_avx; /* -march selected an AVX-capable target. */
   bool march_explicit; /* -march was given (generic included). */
   bool wasm_object; /* emit a relocatable Wasm object instead of a module */

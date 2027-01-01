@@ -987,15 +987,15 @@ int main(int argc,char **argv) {
        admission and machine selection. In particular -mfma -mno-avx
        must not re-enable hardware FMA in a later, separate pass. */
     isa.use_avx=!!(xf&(1u<<FE_XF_AVX));
-    isa.target_features&=(uint16_t)~(AIR_FEATURE_AVX2|AIR_FEATURE_AVX512F|AIR_FEATURE_SSE4_1|AIR_FEATURE_FMA3);
+    isa.target_features&=~(uint32_t)(AIR_FEATURE_AVX2|AIR_FEATURE_AVX512F|AIR_FEATURE_SSE4_1|AIR_FEATURE_FMA3);
     if(xf&(1u<<FE_XF_AVX2))isa.target_features|=AIR_FEATURE_AVX2;
     if(xf&(1u<<FE_XF_AVX512F))isa.target_features|=AIR_FEATURE_AVX512F;
     if(xf&(1u<<FE_XF_SSE4_1))isa.target_features|=AIR_FEATURE_SSE4_1;
     if(xf&(1u<<FE_XF_FMA))isa.target_features|=AIR_FEATURE_FMA3;
     if(bmi_explicit>0)isa.target_features|=AIR_FEATURE_BMI1;
     if(bmi2_explicit>0)isa.target_features|=AIR_FEATURE_BMI2;
-    if(bmi_explicit<0)isa.target_features&=(uint16_t)~AIR_FEATURE_BMI1;
-    if(bmi2_explicit<0)isa.target_features&=(uint16_t)~AIR_FEATURE_BMI2;
+    if(bmi_explicit<0)isa.target_features&=~(uint32_t)AIR_FEATURE_BMI1;
+    if(bmi2_explicit<0)isa.target_features&=~(uint32_t)AIR_FEATURE_BMI2;
     if(!emit_llvm_ir){
       if(isa.target_features&AIR_FEATURE_FMA3)o.x64_isa|=FE_X64_FMA;
       if(isa.target_features&AIR_FEATURE_BMI1)o.x64_isa|=FE_X64_BMI;
@@ -1007,6 +1007,12 @@ int main(int argc,char **argv) {
     if(aes_explicit>0 || (!aes_explicit && (isa.cpu&AIR_CPU_AES)))o.x64_isa|=FE_X64_AES;
     if(pclmul_explicit>0 || (!pclmul_explicit && (isa.cpu&AIR_CPU_PCLMUL)))o.x64_isa|=FE_X64_PCLMUL;
     if(cir_options.no_sse||o.no_sse2)o.x64_isa&=~(unsigned)(FE_X64_AES|FE_X64_PCLMUL);
+    /* Existing explicit PCLMUL permissions must also control the high
+       native backend bit, especially -march=native -mno-pclmul. */
+    isa.target_features&=~(uint32_t)AIR_FEATURE_X64_PCLMUL;
+    if(o.x64_isa&FE_X64_PCLMUL)isa.target_features|=AIR_FEATURE_X64_PCLMUL;
+    if(cir_options.no_sse||o.no_sse2)
+      isa.target_features&=~(uint32_t)AIR_FEATURE_X64_GFNI;
     cir_options.target_features=isa.target_features;
     cir_options.use_avx=isa.use_avx!=0;
     cir_options.march_explicit=true;

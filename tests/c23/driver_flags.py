@@ -92,6 +92,37 @@ def test_march_grants_isa_permissions():
             assert got == want, (flags, got)
 
 
+def test_high_native_target_features():
+    """The native CIR descriptor preserves bits above the old uint16 mask."""
+    import re
+    popcnt, pclmul, gfni = 1 << 21, 1 << 25, 1 << 22
+    with tempfile.TemporaryDirectory(prefix="air-flags-high-") as d:
+        d=Path(d)
+        (d/"t.c").write_text(
+            'unsigned f(unsigned x){return x+1;}\n'
+            '__attribute__((target("pclmul"))) unsigned on(unsigned x){return x+2;}\n'
+            '__attribute__((target("no-pclmul"))) unsigned off(unsigned x){return x+3;}\n')
+        def masks(flags):
+            aircc([*flags,"-O3","--air-opt-stats","-S","t.c","-o","t.s"],d)
+            return {k:int(v,16) for k,v in re.findall(
+                r"AIR x64 target (\w+): features=0x([0-9a-f]+)",(d/"t.s").read_text())}
+        base=masks(["-march=x86-64"])
+        assert not base["f"] & (popcnt|pclmul|gfni)
+        assert base["on"]&pclmul and not base["off"]&pclmul
+        for level in ("x86-64-v2","x86-64-v3","x86-64-v4"):
+            m=masks(["-march="+level])
+            assert m["f"]&popcnt and not m["f"]&(pclmul|gfni),m
+            assert m["on"]&pclmul and not m["off"]&pclmul,m
+        m=masks(["-march=x86-64-v3","-mno-bmi","-mno-bmi2"])
+        assert m["f"]&popcnt and not m["f"]&((1<<6)|(1<<7)),m
+        m=masks(["-march=x86-64","-mpclmul"])
+        assert m["f"]&pclmul and not m["off"]&pclmul,m
+        m=masks(["-march=haswell","-mno-pclmul"])
+        assert m["f"]&popcnt and not m["f"]&pclmul and m["on"]&pclmul,m
+        m=masks(["-march=native","-mno-sse"])
+        assert not m["f"]&(gfni|pclmul),m
+
+
 def test_mno_avx2_and_mno_fma_are_narrow():
     """-mno-avx2 clears AVX2 only; -mno-fma clears __FMA__."""
     with tempfile.TemporaryDirectory(prefix="air-flags-") as d:

@@ -896,6 +896,7 @@ void fe_lower_cir(CirModule *m,Var *globals,FeVisibility default_visibility) {
     }
 
     c.f->x64_isa = v->x64_isa;
+    c.f->x64_isa_valid = true;
     {
       const FeAttrs *xf = fe_var_attrs(v);
       if (xf) {

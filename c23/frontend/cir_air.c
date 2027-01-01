@@ -4762,6 +4762,14 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(options&&!options->features_valid&&s.target==CIR_TARGET_X86_64&&options->vector_ssa)
       s.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_SSA;
     if(options){s.f.target_features|=options->target_features;if(options->use_avx)s.f.use_avx=1;if(options->march_explicit)s.f.march_explicit=1;}
+    if(fn_target==CIR_TARGET_X86_64&&s.src->x64_isa_valid){
+      /* Source metadata contains the effective pragma/attribute state,
+         including target("no-pclmul") overriding the TU architecture.
+         Non-source CIR still owns its explicit native options. */
+      s.f.target_features&=~(uint32_t)AIR_FEATURE_X64_PCLMUL;
+      if((s.src->x64_isa&FE_X64_PCLMUL)&&(!options||!options->no_sse))
+        s.f.target_features|=AIR_FEATURE_X64_PCLMUL;
+    }
     if(fn_target==CIR_TARGET_X86_64&&(s.src->x64_vector_on||s.src->x64_vector_off)){
       static const struct { unsigned fi,air; } flags[]={{FE_XF_SSE4_1,AIR_FEATURE_SSE4_1},
         {FE_XF_AVX2,AIR_FEATURE_AVX2},{FE_XF_AVX512F,AIR_FEATURE_AVX512F},{FE_XF_FMA,AIR_FEATURE_FMA3}};
@@ -5565,6 +5573,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     }
     air_pgo_hints_free(&pgo_hints);
     if(options && options->opt_stats && s.target==CIR_TARGET_X86_64){
+      fprintf(out,"\t# AIR x64 target %s: features=0x%08x\n",
+              s.src->name,(unsigned)s.f.target_features);
       if(s.src->constant_dispatches||s.src->constant_tests)
         fprintf(out,"\t# AIR constant dispatch %s: sites=%u tests=%u\n",
                 s.src->name,s.src->constant_dispatches,s.src->constant_tests);
