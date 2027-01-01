@@ -34,7 +34,7 @@
 typedef struct {
   uint8_t shared_phi_trace, shared_cfg_trace, shared_loop_trace, shared_cir_trace;
   uint8_t priv_dbg_trace, priv_dbg_mode; /* 0=unset, 1=0, 2=profit, 3=broad */
-  uint8_t internal_as_off, pgo_trace, got_request;
+  uint8_t pgo_trace, got_request;
   uint8_t vplan_early_trace, tbaa_trace, loop_fwd_trace, cross_ssa_trace;
   uint8_t ipra_trace, sroa_trace, scrub_mode /* 0=unset, 1=off, 2=on */, post_cleanup_trace;
   uint8_t direct_obj_off, direct_obj_trace, vector_transport_off;
@@ -53,8 +53,6 @@ static inline const CirAirEnv *cir_air_env(void) {
   t.priv_dbg_trace = getenv("AIR_PRIVATE_DEBUG_HOMES_TRACE") != NULL;
   const char *pd = getenv("AIR_PRIVATE_DEBUG_HOMES_TRIAL");
   t.priv_dbg_mode = !pd ? 0 : (!strcmp(pd, "0") ? 1 : (!strcmp(pd, "profit") ? 2 : 3));
-  const char *am = getenv("AIRCC_INTERNAL_AS");
-  t.internal_as_off = (am && !strcmp(am, "0")) ? 1 : 0;
   t.pgo_trace = getenv("AIR_PGO_TRACE") != NULL;
   const char *rp = getenv("AIR_OPT_REPORT");
   t.opt_report_path = (rp && *rp) ? rp : NULL;
@@ -4472,7 +4470,6 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   const CirAirEnv *cenv=cir_air_env();
   /* CUDA coprocessor is default DISABLED in aircc unless --air-cuda-coproc is passed. */
   air_cuda_coproc_set_mode((options && options->cuda_coproc > 0) ? 1 : 0);
-  bool native_asm=!cenv->internal_as_off;
   if(!no_source_file_asm)object=NULL;
   bool local_pic=no_source_file_asm&&options&&options->code_model==CIR_PIC;
   for(size_t j=0;j<m->len;j++){
@@ -4491,10 +4488,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
            cannot. Fail closed even for a dot in a comment. */
         if(object&&!object_neutral_template(p))object=NULL;
         if(local_pic&&strchr(p,'.'))local_pic=false;
-        if(verify_placement)continue;
-        verify_placement=native_asm||strstr(p,".align")||strstr(p,".balign")||strstr(p,".p2align");
-        for(size_t j=0;!verify_placement&&j<in->asm_data->nops;j++)
-          verify_placement=fe_asm_flag_constraint(in->asm_data->ops[j].constraint);
+        verify_placement=true;
       }
   }
   if(need_wide)wide_helper=wide_divmod_symbol(m);

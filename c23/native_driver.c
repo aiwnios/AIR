@@ -1350,12 +1350,6 @@ static void compile(const Options *o) {
             error("native sanitizer requires the hosted runtime and supported link mode",p);
     }
     validate_cross_contract(o,linking);
-    /* Inline assembly is GNU-syntax text; only the x86-64 IAS understands it.
-       RISC C code still goes through the integrated assembler directly. */
-    if (setenv("AIRCC_AS",o->assembler,1)||
-        (o->integrated_as&&o->target==TARGET_X86_64
-             ?setenv("AIRCC_INTERNAL_AS","1",1):setenv("AIRCC_INTERNAL_AS","0",1)))
-        error("cannot configure assembler",strerror(errno));
     if (o->dry) tempdir="<temporary>";
     if(o->emit_llvm){emit_llvm_units(o);return;}
     Args link={0};
@@ -1494,16 +1488,12 @@ static void compile(const Options *o) {
                 }
                 if (!object_ready) {
                     if (direct_object) {
-                        /* The retry must measure inline asm with the same
-                           external assembler that will assemble the text. */
+                        /* Unsupported final object assembly on an eligible
+                           cross target may retry through the external driver.
+                           Frontend inline measurement always stays in-process. */
                         if (!as) as=scratch_path(stem,".s");
-                        bool internal=o->integrated_as;
-                        if (internal && unsetenv("AIRCC_INTERNAL_AS"))
-                            error("cannot configure assembler",strerror(errno));
                         frontend(o,&deps,"--emit-air-asm",as,path);
                         assemble_external(o,kind,as,obj);
-                        if (internal && setenv("AIRCC_INTERNAL_AS","1",1))
-                            error("cannot configure assembler",strerror(errno));
                     } else {
                         assemble_native(o,kind,as,obj,path);
                     }

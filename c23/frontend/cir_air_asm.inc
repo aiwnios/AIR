@@ -112,15 +112,10 @@ static unsigned lower_asm(Fn *s,const CirInst *i) {
     p.text=final.text;
     p.cfi_text=final.cfi_text;
   }
-  /* Native IAS measures every authored code span with fixed-width
-     branches, not just alignment-sensitive spans. Mark and independently
-     prove each emitted raw span so final IAS cannot shorten one and silently
-     invalidate AIR's already encoded control-flow displacements. The explicit
-     legacy external assembler keeps its original proof subset. */
-  const char *asm_mode=getenv("AIRCC_INTERNAL_AS");
-  bool native_asm=!asm_mode||strcmp(asm_mode,"0");
+  /* Measure every authored span with fixed-width branches and independently
+     verify its final placement against AIR's encoded branch offsets. */
   if(p.measurement||nflags||(placed&&placed->measurement)||
-     (native_asm&&(p.length||p.has_side_section||p.has_symbol_directive||placed))){
+     p.length||p.has_side_section||p.has_symbol_directive||placed){
     PlacementMark *mark=fe_alloc(sizeof(*mark));
     *mark=(PlacementMark){.next=s->placement_marks,.raw=f->nasms,.serial=a->serial,
       .len=(unsigned)p.length,.loc=s->at,.alignment=p.code_alignment};
@@ -213,7 +208,7 @@ static unsigned lower_asm(Fn *s,const CirInst *i) {
     .nrelocs=(p.length||p.has_side_section||p.has_symbol_directive||placed||p.measurement)?1u:0u,
     .memory=(uint8_t)asm_memory,.flags_written=(uint8_t)(p.flags_clobber?0xff:0)};
   const char *contract_mode=getenv("AIR_C23_ASM_CONTRACT");
-  if(native_asm&&a->extended&&!a->is_volatile&&!a->labels.len&&
+  if(a->extended&&!a->is_volatile&&!a->labels.len&&
      !a->label_spellings.len&&!placed&&contract_mode&&!strcmp(contract_mode,"1"))
     (void)fe_asm_publish_contract(&p,ops,&a->clobbers,&f->asms[idx]);
   if(getenv("AIR_C23_ASM_CONTRACT_TRACE")){
@@ -243,9 +238,7 @@ static size_t emit_raw_text(FILE *out,Fn *s,const AirReloc *rel,const uint8_t *b
   while(mark&&mark->raw!=r.id)mark=mark->next;
   if(mark)fprintf(out,".Lair_c23_asm_span_%u_b:\n",mark->serial);
   fputs("\t#APP\n",out);
-  const char *asm_mode=getenv("AIRCC_INTERNAL_AS");
-  if(!asm_mode||strcmp(asm_mode,"0"))fe_asm_write_native_text(out,s->raw_text[r.id]);
-  else fputs(s->raw_text[r.id],out);
+  fe_asm_write_native_text(out,s->raw_text[r.id]);
   fputs("\n\t#NO_APP\n",out);
   if(mark){
     fprintf(out,".Lair_c23_asm_span_%u_e:\n",mark->serial);

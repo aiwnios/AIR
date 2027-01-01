@@ -2293,38 +2293,21 @@ void run_alternative(void) {
         bad = sp.run([cc, "-std=gnu23", "-c", "bad-snapshot.c"],
                      cwd=root, env=env, capture_output=True, text=True)
         assert bad.returncode and "cannot rebind a local inline asm snapshot" in bad.stderr, bad
-        # Change only the independent whole-TU measurement, not the source
-        # or first-pass bytes. The backend must fail on the changed span.
-        real_assembler = shutil.which("as")
-        wrapper = root / "alter-placement"
-        wrapper.write_text(
-            f"#!{sys.executable}\nimport os, re, subprocess, sys\n"
-            f"args = [{real_assembler!r}, *sys.argv[1:]]\n"
-            "if args[-1] != '-': os.execv(args[0], args)\n"
-            "data = sys.stdin.buffer.read()\n"
-            "if os.getenv('AIR_TEST_REMOVE_ANCHOR'):\n"
-            "    labels = list(re.finditer(rb'\\.Lair_c23_asm_scope_[0-9]+_[0-9]+:', data))\n"
-            "    if labels: data = data[:labels[-1].start()] + data[labels[-1].end():]\n"
-            "elif os.getenv('AIR_TEST_SHIFT_PHASE'):\n"
-            "    data = re.sub(rb'(\\.Lair_c23_asm_span_[0-9]+_b:)', rb'nop\\n\\1', data, count=1)\n"
-            "else: data = re.sub(rb'(\\.Lair_c23_asm_span_[0-9]+_e:)', rb'nop\\n\\1', data, count=1)\n"
-            "sys.exit(subprocess.run(args, input=data).returncode)\n"
-        )
+        # The frontend must never execute an external assembler, even if
+        # the caller selects it for a later driver object-assembly stage.
+        # Direct checked IAS span negatives live in test_ias_stream.c.
+        marker = root / "frontend-as-called"
+        wrapper = root / "forbidden-frontend-as"
+        wrapper.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 97\n")
         wrapper.chmod(0o755)
-        bad = sp.run([cc, "-fno-integrated-as", "-std=gnu23", "-S", fixture, "-o", "bad-layout.s"],
-                     cwd=root, env=dict(env, AIRCC_AS=str(wrapper)), capture_output=True, text=True)
-        assert bad.returncode and "changed its measured instruction span" in bad.stderr, bad
-        bad = sp.run([cc, "-fno-integrated-as", "-std=gnu23", "-S", fixture, "-o", "bad-layout.s"],
-                     cwd=root, env=dict(env, AIRCC_AS=str(wrapper), AIR_TEST_REMOVE_ANCHOR="1"),
-                     capture_output=True, text=True)
-        assert bad.returncode and "unresolved inline asm placement anchor" in bad.stderr, bad
-        # Suppressed alignment keeps the instruction span invariant when the
-        # wrapper changes only its starting phase. The phase proof must fail.
-        (root/"phase.c").write_text('void f(void) { asm("nop; .p2align 8,,1; nop"); }')
-        bad = sp.run([cc,"-fno-integrated-as","-std=gnu23","-S","phase.c","-o","bad-phase.s"],cwd=root,
-                     env=dict(env,AIRCC_AS=str(wrapper),AIR_TEST_SHIFT_PHASE="1"),
-                     capture_output=True,text=True)
-        assert bad.returncode and "different alignment phase" in bad.stderr,bad
+        for select in ("-fintegrated-as", "-fno-integrated-as"):
+            out = root / ("inline-placement" + select + ".s")
+            result = sp.run([cc, select, "-std=gnu23", "-S", fixture, "-o", str(out)],
+                            cwd=root, env=dict(env, AIRCC_AS=str(wrapper), AIRCC_INTERNAL_AS="0"),
+                            capture_output=True, text=True)
+            assert result.returncode == 0 and not marker.exists(), result
+        assert (root / "inline-placement-fintegrated-as.s").read_bytes() == (
+            root / "inline-placement-fno-integrated-as.s").read_bytes()
         (root / "c23-tls-valid.c").write_text(
             "extern thread_local int a[2]; thread_local int a[] = {7, 9};\n"
             "static thread_local int b; extern thread_local int b;\n"

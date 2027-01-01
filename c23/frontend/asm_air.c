@@ -13,9 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 /* Pins exclude all instruction input/output homes from AIR's allocation pool.
  * We keep rax unpinned: AIR returns C results in it, and its pin epilogue may
@@ -207,28 +204,6 @@ static unsigned operand_index(SrcLoc at,const char **pp,const AirCAsmOperand *op
 static int fresh(SrcLoc l,unsigned *used,unsigned avoid) {
   for(unsigned j=0;j<MAX_SCRATCH;j++){int r=homes[j];if(!((*used|avoid)&(1u<<r))){*used|=1u<<r;return r;}}
   fe_error(l,"asm needs more simultaneously independent register homes than supported");
-}
-/* Hosted staging files follow the driver's TMPDIR contract. A sandbox or a
-   read-only/full /tmp must not break inline assembly. */
-static const char *staging_dir(void) {
-  const char *dir = getenv("TMPDIR");
-  return dir && *dir ? dir : "/tmp";
-}
-static char *staging_path(const char *stem) {
-  const char *dir = staging_dir();
-  size_t n = strlen(dir) + strlen(stem) + 16;
-  char *path = fe_alloc(n);
-  snprintf(path, n, "%s/%s-XXXXXX", dir, stem);
-  return path;
-}
-static FILE *staging_file(SrcLoc loc) {
-  char *path = staging_path("air-c23-input");
-  int fd = mkstemp(path);
-  if (fd < 0) fe_error(loc, "cannot create temporary file in %s", staging_dir());
-  unlink(path);
-  FILE *f = fdopen(fd, "w+b");
-  if (!f) { close(fd); fe_error(loc, "cannot open temporary file"); }
-  return f;
 }
 static unsigned width_index(SrcLoc l,unsigned n) {
   if(n<=8)return 0;
@@ -912,12 +887,6 @@ static bool permitted_address_reloc(SrcLoc l,const Text *t,const MeasuredSymbols
 
 static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
   size_t size;unsigned char *buf;
-#if !defined(__wasi__) && !defined(__EMSCRIPTEN__)
-  const char *internal=getenv("AIRCC_INTERNAL_AS");
-  if(!internal||strcmp(internal,"0")){
-#else
-  {
-#endif
   char *asm_text=NULL;size_t asm_len=0;
   FILE *in=open_memstream(&asm_text,&asm_len);
   if(!in)fe_error(loc,"cannot stage inline assembler");
@@ -941,39 +910,6 @@ static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
   size=obj_len;buf=fe_alloc(size);
   if(size)memcpy(buf,obj_text,size);
   free(obj_text);
-  }
-#if !defined(__wasi__) && !defined(__EMSCRIPTEN__)
-  else {
-  char *path=staging_path("air-c23-inline");int fd=mkstemp(path);
-  if(fd<0)fe_error(loc,"cannot create assembler object in %s",staging_dir());
-  FILE *in=staging_file(loc);if(!in){close(fd);unlink(path);fe_error(loc,"cannot stage inline assembler");}
-  write_measurement(in,t,phase);
-  /* Match the final forward .set so GAS reserves a stable disp32. */
-  for(unsigned j=0;j<t->nframe;j++)fprintf(in,".set %s,-4096\n",t->frame_symbols[j]);
-  fflush(in);rewind(in);
-    pid_t pid=fork();
-    if(pid==0){
-      if(dup2(fileno(in),STDIN_FILENO)<0)_exit(126);
-      close(fd);const char *as=getenv("AIRCC_AS");if(!as||!*as)as="as";
-      /* Capture the generated successor stubs as local ELF symbols only
-         for a candidate auxiliary excursion. Marker bytes are never emitted. */
-      if(t->aux.present&&!t->aux.ambiguous&&t->njumps)
-        execlp(as,as,"--64","-L","-o",path,"-",(char*)NULL);
-      else execlp(as,as,"--64","-o",path,"-",(char*)NULL);
-      _exit(127);
-    }
-    int st=0;pid_t done;
-    do{done=pid<0?-1:waitpid(pid,&st,0);}while(pid>=0 && done<0 && errno==EINTR);
-    fclose(in);unlink(path);
-    if(done<0||!WIFEXITED(st)||WEXITSTATUS(st)){close(fd);fe_error(loc,"GNU assembler rejected inline statement");}
-  FILE *f=fdopen(fd,"rb");if(!f)fe_error(loc,"cannot read assembler object");
-  if(fseek(f,0,SEEK_END))fe_error(loc,"cannot seek assembler object");
-  long end=ftell(f);if(end<0||end>16*1024*1024)fe_error(loc,"invalid inline asm object size");
-  size=(size_t)end;rewind(f);buf=fe_alloc(size);
-  if(fread(buf,1,size,f)!=size)fe_error(loc,"cannot read assembler object");
-  fclose(f);
-  }
-#endif
   Elf64_Ehdr h;if(size<sizeof h)fe_error(loc,"truncated assembler ELF");memcpy(&h,buf,sizeof h);
   if(memcmp(h.e_ident,ELFMAG,SELFMAG) || h.e_ident[EI_CLASS]!=ELFCLASS64 ||
      h.e_ident[EI_DATA]!=ELFDATA2LSB || h.e_machine!=EM_X86_64 || h.e_type!=ET_REL ||
