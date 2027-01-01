@@ -812,6 +812,88 @@ static int tier_patch_internal_reloc(AirTarget target, uint8_t *base_rw,
   }
 }
 
+/* Small warm-tier placement trial. The final-emission observer lends
+ * exact machine offsets; no disassembly, input/IR mutation or second emit.
+ * Four possible 16-byte arena residues, three forward positions per residue.
+ * Scores are static fetch proxies, not a microarchitecture model. */
+typedef struct { uint8_t shift[4]; } TierFetchPlan;
+static void tier_fetch_layout(void *ctx, const AirFunction *f,
+    const AirAllocation *a, int32_t var_base, const unsigned *block,
+    const unsigned *term, const uint8_t *code, size_t size) {
+  (void)a; (void)var_base;
+  TierFetchPlan *plan = ctx;
+  if (f->nb < 2 || f->nb > 16 || size < 48 || size > 512 ||
+      f->nasms || f->nswitches || f->block_counts || f->branch_prob ||
+      f->x64_cfi || f->x64_debug || f->x64_place_raw ||
+      (f->x64_opt_flags & (AIR_X64_OPT_ICACHE_LAYOUT | AIR_X64_OPT_SHARED_EPILOGUE)))
+    return;
+  uint8_t score[8][16] = {{0}};
+  for (unsigned k=0;k<f->nb;k++) {
+    unsigned lo=k?block[k]:0, hi=k+1<f->nb?block[k+1]:(unsigned)size;
+    const AirBlock *b=f->block+k;
+    if (lo>hi || hi>size || term[k]<lo || term[k]>hi ||
+        (b->exit!=AIR_JMP && b->exit!=AIR_JNZ &&
+         b->exit!=AIR_NEXT && b->exit!=AIR_RET)) return;
+    /* Count additional 32B fetch windows and 64B I-cache lines touched by
+     * each ordinary block, with extra weight for a branch instruction
+     * straddling a boundary. Only inspect the documented final-rel32 Jcc
+     * when one of the successors physically follows the block. */
+    unsigned ft=b->exit==AIR_JNZ?air_jnz_false(b,k):UINT32_MAX;
+    unsigned jcc=UINT32_MAX;
+    if (b->exit==AIR_JNZ && k+1<f->nb && (b->target==k+1 || ft==k+1)
+        && hi>=term[k]+6 && code[hi-6]==0x0f && (code[hi-5]&0xf0)==0x80)
+      jcc=hi-6;
+    /* Backedges make unprofiled path frequencies and the single-pass
+       worst-path bound invalid. Keep that case on the ordinary path. */
+    if ((b->exit==AIR_JMP||b->exit==AIR_JNZ) &&
+        (b->target<=k||b->target>=f->nb)) return;
+    if (b->exit==AIR_JNZ && (ft<=k||ft>=f->nb)) return;
+    if (b->exit==AIR_NEXT && k+1==f->nb) return;
+    if (lo==hi) continue;
+    for (unsigned r=0;r<8;r++) {
+      unsigned d=8*r;
+      score[r][k]=(uint8_t)(((hi-1+d)>>5)-((lo+d)>>5)
+              +2*(((hi-1+d)>>6)-((lo+d)>>6))
+              +(jcc!=UINT32_MAX?3*(((jcc+5+d)>>5)-((jcc+d)>>5)):0));
+    }
+  }
+  /* Prefix is 32B; account for it in the raw-body residue. Require a
+     strict material score improvement; prefer short/no shift on ties. */
+  for(unsigned r=0;r<4;r++) {
+    unsigned base=(r*2+4)&7, shift=0;
+    int best=0;
+    for(unsigned d=1;d<=2;d++) {
+      unsigned phase=(base+d)&7;
+      int worst[16], total=1; /* reserve/padding cost */
+      /* A placement must not increase the modeled cost of any executable
+         source path, independent of branch probabilities. Reverse layout
+         DAG propagation is one bounded scan, no CFG allocation. This is
+         only a fetch-window proxy, not a proof of runtime improvement. */
+      for(unsigned k=f->nb;k--;) {
+        const AirBlock *b=f->block+k;
+        int local=(int)score[phase][k]-(int)score[base][k], tail=0;
+        if(b->exit==AIR_NEXT) tail=worst[k+1];
+        else if(b->exit==AIR_JMP) tail=worst[b->target];
+        else if(b->exit==AIR_JNZ) {
+          int x=worst[b->target], y=worst[air_jnz_false(b,k)];
+          tail=x>y?x:y;
+        }
+        worst[k]=local+tail;
+        total+=local;
+      }
+      if(worst[0]<=0 && total<best) { best=total; shift=8*d; }
+    }
+    plan->shift[r]=(uint8_t)shift;
+  }
+}
+static int tier_fetch_requested(const AirFunction *f) {
+  if(f->nb<2||f->nb>16||f->nv>256||f->is_aot||f->ncalls||
+     f->nasms||f->nswitches||f->npins||f->has_setjmp||f->x64_gnu_setjmp||
+     f->block_counts||f->branch_prob||f->x64_place_raw) return 0;
+  const char *opt=getenv("AIR_T1_FETCH_LAYOUT_TRIAL");
+  return opt&&opt[0]=='1'&&!opt[1]&&!tier_has_backedge(f);
+}
+
 /* Lay out stub/prefix/body/slowpath/veneers/data, allocate W^X code memory via
  * host->alloc_code, patch internal + external relocations (with veneer retry),
  * and flush before publication. */
@@ -819,7 +901,7 @@ static void *tier_publish(AirTierEntry *te, const AirMachineCode *code,
                           const AirRelocs *relocs, int with_stub,
                           int32_t *counter_ptr, AirTierHelperFn helper,
                           int slot_idx, void **raw_body_out, size_t *total_out,
-                          AirCompileError *error) {
+                          AirCompileError *error, const TierFetchPlan *fetch) {
   AirTierArchSizes sz = tier_arch_sizes(te->target_arch);
   size_t stub_bytes = with_stub ? sz.stub_bytes : 0;
   size_t prefix_bytes = counter_ptr ? sz.prefix_bytes : 0;
@@ -871,13 +953,22 @@ static void *tier_publish(AirTierEntry *te, const AirMachineCode *code,
                                   : tier_align_up(code_off + code->size, 16);
   size_t data_off = tier_align_up(veneer_off, max_align);
 
+  /* Only the reloc-free unobserved, one-prefix T1 trial is admitted.
+     Reserve at most 16 bytes, choose phase after the actual RX base is known.
+     Allocation handle remains the host's original base. The unused bytes
+     precede the published countdown prefix, never execute. */
+  unsigned fetch_reserve = 0;
+  if(fetch && !with_stub && counter_ptr && !te->nblobs && !relocs->count &&
+     te->target_arch==AIR_TARGET_X64_SYSV && !te->observer.begin &&
+     !te->observer.accept && !te->observer.retire && !te->direct_patch && !te->host.patch_relocs && !te->host.on_promote)
+    for(unsigned i=0;i<4;i++) if(fetch->shift[i]) fetch_reserve=16;
   void *handle = NULL;
   uint8_t *base_rw = NULL;
   void *exec = NULL;
   size_t total = 0;
 
   for (int attempt = 0; attempt < 2; attempt++) {
-    total = data_off + data_total;
+    total = data_off + data_total + fetch_reserve;
     if (!total) total = 16;
     handle = te->host.alloc_code(te->host.ctx, total, max_align, &base_rw, &exec);
     if (!handle || !base_rw || !exec) {
@@ -887,6 +978,20 @@ static void *tier_publish(AirTierEntry *te, const AirMachineCode *code,
       return NULL;
     }
 
+    if(fetch_reserve && !((uintptr_t)exec&15u)) {
+      unsigned shift=fetch->shift[((uintptr_t)exec>>4)&3u];
+      prefix_off += shift;
+      code_off += shift;
+      slow_off = tier_align_up(code_off + code->size,16);
+      veneer_off = tier_align_up(slow_off + slow_len,16);
+      data_off = tier_align_up(veneer_off,max_align);
+      if(data_off>total) {
+        te->host.free_code(te->host.ctx,handle);
+        free(work_blobs);
+        air_compile_fail(error,"tier fetch placement exceeded reserved size",0);
+        return NULL;
+      }
+    }
     memset(base_rw, 0, total);
     if (with_stub) {
       int ok_stub = 0;
@@ -983,7 +1088,7 @@ static void *tier_publish(AirTierEntry *te, const AirMachineCode *code,
   te->handles[slot_idx] = handle;
   if (raw_body_out) *raw_body_out = (uint8_t *)exec + code_off;
   if (total_out) *total_out = total;
-  return with_stub ? (uint8_t *)exec + prefix_off : exec;
+  return (uint8_t *)exec + prefix_off;
 }
 
 static void tier_release_snapshot(AirTierEntry *te) {
@@ -1277,7 +1382,7 @@ static void *tier_compile_t0_fallback(AirTierEntry *te) {
   void *pub = NULL;
   if (ok && code.bytes && code.size) {
     unsigned slot = te->handles[1] ? 2u : 1u;
-    pub = tier_publish(te, &code, &relocs, 0, NULL, NULL, slot, NULL, NULL, NULL);
+    pub = tier_publish(te, &code, &relocs, 0, NULL, NULL, slot, NULL, NULL, NULL, NULL);
   }
   air_relocs_dispose(&relocs);
   air_machine_code_dispose(&code);
@@ -1582,7 +1687,7 @@ static void *tier_promote_hot_impl(AirTierEntry *te, int tier, int from_t0,
                              (!is_t3 && te->enable_t3) ? tier_promote_t3 : NULL,
                              tier,
                              (!is_t3 && te->enable_t3) ? &raw_t2 : NULL,
-                             &stats.total_bytes, NULL);
+                             &stats.total_bytes, NULL, NULL);
   }
 
   opt_f->block_counts = NULL;
@@ -1779,7 +1884,7 @@ static __attribute__((noinline)) unsigned tier_forward_constants(AirFunction *f,
 }
 
 static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int sched_mode,
-                           int cross_ssa, int known_loop, AirFunction *snapshot, AirTier1Body *out) {
+                           int cross_ssa, int known_loop, AirFunction *snapshot, AirTier1Body *out, TierFetchPlan *fetch) {
   AirFunction legalized = {0};
   int used_legalized = 0;
   AirAllocation alloc = {0};
@@ -1837,8 +1942,15 @@ static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int s
       ok = air_schedule(opt_f, &alloc, target, sm, &body.stats.sched);
   }
   if (ok && opt_f->ncalls) (void)air_mark_sibling_tail_calls(opt_f);
-  if (ok) ok = tier_emit(obs,1,target, opt_f, &alloc, &body.code, &body.relocs, NULL,
-                         tier_want_cross_ssa(cross_ssa, 1));
+  int emit_cross = ok && tier_want_cross_ssa(cross_ssa,1);
+  if(ok && fetch && target==AIR_TARGET_X64_SYSV && !emit_cross && known_loop!=1
+      && tier_fetch_requested(opt_f)) {
+    extern int air_x64_emit_observed(AirTarget,AirFunction *,AirAllocation *,
+      AirMachineCode *,AirRelocs *,AirCompileError *,AirX64LayoutObserver,void *);
+    ok=air_x64_emit_observed(target,opt_f,&alloc,&body.code,&body.relocs,NULL,
+                             tier_fetch_layout,fetch);
+  } else if (ok) ok = tier_emit(obs,1,target, opt_f, &alloc, &body.code, &body.relocs, NULL,
+                         emit_cross);
 
   air_release_allocation(&alloc);
   if (used_legalized) air_free_integer_copy(&legalized);
@@ -1853,7 +1965,7 @@ static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int s
 
 int air_tier1_prepare_body(AirTarget target, int sched_mode,
                            AirFunction *snapshot, AirTier1Body *out) {
-  return tier_prepare_body(NULL,target,sched_mode,0,-1,snapshot,out);
+  return tier_prepare_body(NULL,target,sched_mode,0,-1,snapshot,out,NULL);
 }
 
 /* Keep host-owned code publication, telemetry and failure recovery here.
@@ -1861,13 +1973,13 @@ int air_tier1_prepare_body(AirTarget target, int sched_mode,
 static void *tier_finish_t1(AirTierEntry *te, AirFunction *snapshot, AirTier1Body *body,
                             uint64_t *ctrs, unsigned ctrs_nb,
                             unsigned *pgo_orig_map, unsigned pgo_orig_nb,
-                            int retryable, AirTierPromoteReason reason) {
+                            int retryable, AirTierPromoteReason reason, const TierFetchPlan *fetch) {
   void *raw_t1 = NULL;
   void *published = NULL;
   AirTierPromoteStats stats = body->stats;
   if (body->code.bytes) {
     published = tier_publish(te, &body->code, &body->relocs, 0, &te->t1_counter,
-                             tier_promote_t2, 1, &raw_t1, &stats.total_bytes, NULL);
+                             tier_promote_t2, 1, &raw_t1, &stats.total_bytes, NULL, fetch);
   }
 
   air_tier1_body_dispose(body);
@@ -1967,7 +2079,7 @@ AirTier1OwnerPublish air_tier1_owner_publish(AirTierEntry *te, AirTier1Body *bod
   /* COMPILING only covers synchronous owner-side installation, never a
    * parked worker or queued result. The ordinary T1 finish path owns W^X. */
   void *baseline = te->tier0_code;
-  return tier_finish_t1(te, NULL, body, NULL, 0, NULL, 0, 1, AIR_TIER_REASON_COUNTDOWN) != baseline
+  return tier_finish_t1(te, NULL, body, NULL, 0, NULL, 0, 1, AIR_TIER_REASON_COUNTDOWN,NULL) != baseline
          ? AIR_TIER1_OWNER_PUBLISHED : AIR_TIER1_OWNER_FAILED;
 }
 #endif
@@ -2075,7 +2187,10 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
     inlined_calls = te->host.inline_fn(te->host.ctx, &f);
 
   if (ok) tier_slp_function(te, &f, &pre_stats, NULL, NULL);
-  if (ok) (void)tier_prepare_body(&te->observer, te->target_arch, te->t1_sched_mode, te->cross_ssa, te->has_loop, &f, &body);
+  TierFetchPlan fetch={0};
+  TierFetchPlan *use_fetch = !te->nblobs && !te->observer.begin && !te->observer.accept &&
+      !te->observer.retire && !te->direct_patch && !te->host.patch_relocs && !te->host.on_promote ? &fetch : NULL;
+  if (ok) (void)tier_prepare_body(&te->observer, te->target_arch, te->t1_sched_mode, te->cross_ssa, te->has_loop, &f, &body,use_fetch);
   body.stats.inlined_calls = inlined_calls;
   body.stats.slp_widenings += pre_stats.slp_widenings;
   body.stats.unrolled_loops += pre_stats.unrolled_loops;
@@ -2086,7 +2201,7 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
     if (promo_start_ns && promo_end_ns > promo_start_ns)
       body.stats.compile_ns = promo_end_ns - promo_start_ns;
   }
-  return tier_finish_t1(te, &f, &body, ctrs, ctrs_nb, pgo_orig_map, orig_nb, 0, reason);
+  return tier_finish_t1(te, &f, &body, ctrs, ctrs_nb, pgo_orig_map, orig_nb, 0, reason,use_fetch);
 }
 
 _Static_assert(sizeof(AirTierAbi) == 8, "AirTierAbi is two uint32_t fields");
@@ -2466,7 +2581,7 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
   void *t0_prefix = NULL;
   if (ok && code.bytes && code.size) {
     t0_prefix = tier_publish(te, &code, &relocs, 1, &te->counter,
-                             tier_promote_t1, 0, &raw_t0, NULL, error);
+                             tier_promote_t1, 0, &raw_t0, NULL, error, NULL);
   } else if (ok) {
     air_compile_fail(error, "tier 0 codegen produced empty output", 0);
   }

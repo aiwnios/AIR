@@ -299,7 +299,108 @@ static void check_forward_slots(int mode_case) {
   else assert(!unsetenv("AIR_T1_ACYCLIC_CONST_TRIAL"));
 }
 
+/* Placement uses an opaque allocation handle, not the shifted executable
+ * prefix. Check all four ordinary arena residues, a deliberately unaligned
+ * T1 allocation fallback, guard bytes, and the actual countdown slowpath. */
+typedef struct {
+  uint8_t *base[4];
+  size_t size[4];
+  unsigned allocs, frees, residue, misalign;
+} FetchHost;
+typedef struct { FetchHost *host; unsigned i; } FetchHandle;
+static void *fetch_alloc(void *ctx,size_t n,size_t align,uint8_t **rw,void **exec) {
+  FetchHost *h=ctx;
+  unsigned i=h->allocs++;
+  assert(i<4 && align<=16 && n+64<=4096);
+  uint8_t *p=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(p!=MAP_FAILED);
+  memset(p,0xcc,4096);
+  h->base[i]=p;h->size[i]=n;
+  FetchHandle *handle=malloc(sizeof *handle);
+  assert(handle);*handle=(FetchHandle){h,i};
+  *rw=*exec=p+h->residue+(i==1?h->misalign:0);
+  return handle;
+}
+static void fetch_free(void *ctx,void *opaque) {
+  FetchHost *h=ctx;FetchHandle *handle=opaque;
+  assert(handle->host==h&&h->base[handle->i]);
+  assert(!munmap(h->base[handle->i],4096));
+  h->base[handle->i]=NULL;h->frees++;free(handle);
+}
+static void fetch_flush(void *ctx,uint8_t *rw,void *exec,size_t n) {
+  FetchHost *h=ctx;assert(rw==exec);
+  unsigned i=h->allocs-1,off=h->residue+(i==1?h->misalign:0);
+  uint8_t *p=h->base[i];
+  assert(rw==p+off&&n==h->size[i]);
+  for(unsigned j=0;j<off;j++)assert(p[j]==0xcc);
+  for(size_t j=off+n;j<4096;j++)assert(p[j]==0xcc);
+  assert(!mprotect(p,4096,PROT_READ|PROT_EXEC));
+}
+static uint64_t fetch_call(void *entry,uint64_t x) {
+  uint64_t(*fn)(uint64_t,uint64_t);
+  memcpy(&fn,&entry,sizeof fn);return fn(x,0);
+}
+static void check_fetch_placement(void) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=7},
+    {.op=AIR_AND,.type=AIR_U64,.a=0,.b=1},
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=20},
+    {.op=AIR_ADD,.type=AIR_U64,.a=3,.b=4},
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=33},
+    {.op=AIR_MUL,.type=AIR_U64,.a=6,.b=7}
+  };
+  AirBlock b[]={
+    {.start=0,.end=3,.exit=AIR_JNZ,.result=2,.target=2},
+    {.start=3,.end=6,.exit=AIR_RET,.result=5},
+    {.start=6,.end=9,.exit=AIR_RET,.result=8}
+  };
+  uint8_t pf[2]={0};
+  AirFunction f={AIR_LITERAL(v,b),.argc=2,.param_cap=2,.param_f64=pf};
+  AirTierConfig cfg={.t0_threshold=100,.t1_threshold=3,.enable_live_pgo=-1,
+                     .vectorize_loops=-1,.cross_ssa=-1};
+  AirFunction copy={0};AirTier1Body body={0};
+  assert(air_function_clone(&f,&copy));
+  assert(air_tier1_prepare_body(AIR_TARGET_X64_SYSV,0,&copy,&body));
+  assert(!body.relocs.count);
+  const char *old=getenv("AIR_T1_FETCH_LAYOUT_TRIAL");
+  char *saved=old?strdup(old):NULL;
+  unsigned shifts=0;
+  for(unsigned mode=0;mode<2;mode++) {
+    assert(!setenv("AIR_T1_FETCH_LAYOUT_TRIAL",mode?"1":"0",1));
+    for(unsigned mis=0;mis<=8;mis+=8)for(unsigned residue=0;residue<64;residue+=16) {
+      FetchHost h={.residue=residue,.misalign=mis};
+      AirTierHost host={.ctx=&h,.alloc_code=fetch_alloc,
+                        .free_code=fetch_free,.flush_code=fetch_flush};
+      AirTierEntry *te=air_tier_compile(AIR_TARGET_X64_SYSV,&f,NULL,0,&cfg,&host,NULL);
+      assert(te&&air_tier_promote(te,1)&&h.allocs==2);
+      uint8_t *prefix=air_tier_entry_target(te),*base=h.base[1]+residue+mis;
+      assert(prefix>=base&&prefix<=base+16&&h.size[1]>=(size_t)(prefix-base)+32+body.code.size);
+      if(!mode||mis)assert(prefix==base);
+      if(prefix!=base)++shifts;
+      assert(!memcmp(prefix+32,body.code.bytes,body.code.size));
+      for(uint64_t j=0;j<64;j++){
+        uint64_t x=j*UINT64_C(0x9e3779b97f4a7c15),want=(x&7)?x*33:x+20;
+        assert(fetch_call(prefix+32,x)==want);
+      }
+      for(uint64_t j=0;j<64;j++){
+        uint64_t x=j*UINT64_C(0x9e3779b97f4a7c15),want=(x&7)?x*33:x+20;
+        assert(fetch_call(air_tier_entry_code(te),x)==want);
+      }
+      assert(air_tier_entry_level(te)==2);
+      air_tier_entry_free(te);assert(h.allocs==h.frees);
+    }
+  }
+  assert(shifts>0);
+  if(saved){assert(!setenv("AIR_T1_FETCH_LAYOUT_TRIAL",saved,1));free(saved);}
+  else assert(!unsetenv("AIR_T1_FETCH_LAYOUT_TRIAL"));
+  air_tier1_body_dispose(&body);air_function_free(&copy);
+}
+
 int main(void) {
+  check_fetch_placement();
   check_forward_slots(0);
   check_forward_slots(1);
   check_forward_slots(2);
