@@ -105,7 +105,7 @@ void cir_verify_function(const CirFn *f) {
               cmp = i->op == CIR_VECTOR_CMP;
           bool bit = i->op == CIR_VECTOR_BITWISE;
           if (!i->a||!!i->b!=(cmp||bit)||
-           (mask?(i->type.kind!=CIR_INT||i->type.bits!=32||i->imm):
+           (mask?(i->type.kind!=CIR_INT||i->type.bits!=32||(i->imm!=0&&i->imm!=32)):
                  (i->type.kind!=CIR_AGG||i->type.size!=16||i->imm>(bit?2:cmp?5:255))))
           fe_error(i->loc,"CIR: malformed native vector operation");
           break;

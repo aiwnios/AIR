@@ -202,6 +202,8 @@ static inline int air_simd_lane_rr_valid(unsigned lane, unsigned vb, uint64_t im
     if (vb == 64u) return imm == 4u;
     return 0;
   }
+  if (lane == AIR_LANE_CMPEQ || lane == AIR_LANE_CMPSGT)
+    return vb == 32u && (imm == 1u || imm == 2u || imm == 4u || imm == 8u);
   if (lane == AIR_LANE_ADD || lane == AIR_LANE_SUB ||
       lane == AIR_LANE_AND || lane == AIR_LANE_OR ||
       lane == AIR_LANE_XOR || lane == AIR_LANE_ANDN) {

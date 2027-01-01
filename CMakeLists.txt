@@ -1102,6 +1102,10 @@ if(AIR_BUILD_TESTS)
       set_tests_properties(air_c23_private_dispatch_byte PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
       if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
          AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+        add_test(NAME air_c23_x64_avx2_typed_int COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_avx2_typed_int.py"
+          "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+        set_tests_properties(air_c23_x64_avx2_typed_int PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
         add_test(NAME air_c23_x64_narrow_eq_memory COMMAND "${Python3_EXECUTABLE}"
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_narrow_eq_memory.py"
           "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")

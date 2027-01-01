@@ -358,6 +358,10 @@ static Expr *air_vec_builtin(Parser *p,Tok t,const char *s) {
     const char *name;
     AirVecLaneOp lane;
   } ops[] = {
+    /* Packed integer addition/subtraction wrap per lane; ieq/isgt return
+       all-bits masks and isgt uses signed machine comparisons. */
+    {"iadd", AIR_LANE_ADD}, {"isub", AIR_LANE_SUB},
+    {"ieq", AIR_LANE_CMPEQ}, {"isgt", AIR_LANE_CMPSGT},
     {"add", AIR_LANE_FADD}, {"sub", AIR_LANE_FSUB}, {"mul", AIR_LANE_FMUL},
     {"div", AIR_LANE_FDIV}, {"min", AIR_LANE_FMIN}, {"max", AIR_LANE_FMAX},
     {"sqrt", AIR_LANE_FSQRT}, {"and", AIR_LANE_AND}, {"andnot", AIR_LANE_ANDN},
@@ -387,8 +391,14 @@ static Expr *air_vec_builtin(Parser *p,Tok t,const char *s) {
     }
     p_expect(p,")");
     Type *v = a->type;
-    if (v->kind!=TY_VECTOR||!air_vec_width(p,v->size)||v->base->kind!=TY_FLOAT||
-           (v->base->size!=4&&v->base->size!=8)||(b&&!air_vec_matches(v,b->type))||
+    bool bitwise = lane==AIR_LANE_AND||lane==AIR_LANE_ANDN||lane==AIR_LANE_OR||lane==AIR_LANE_XOR;
+    bool integer = lane==AIR_LANE_ADD||lane==AIR_LANE_SUB||lane==AIR_LANE_CMPEQ||lane==AIR_LANE_CMPSGT;
+    bool fp_ok = v->kind==TY_VECTOR&&v->base->kind==TY_FLOAT&&
+                 (v->base->size==4||v->base->size==8)&&!integer;
+    bool int_ok = v->kind==TY_VECTOR&&v->base->kind==TY_INT&&
+                  (bitwise||integer)&&v->size==32;
+    if (v->kind!=TY_VECTOR||!air_vec_width(p,v->size)||!(fp_ok||int_ok)||
+           (b&&!air_vec_matches(v,b->type))||
            (mask?(v->size!=32||!air_vec_matches(v,mask->type)):
                  !air_simd_lane_rr_valid(lane,v->size,v->base->size|(imm<<8),v->size)))
     fe_error(t.loc,"invalid vector operands for __builtin_air_vec_%s",s);
@@ -398,6 +408,16 @@ static Expr *air_vec_builtin(Parser *p,Tok t,const char *s) {
     Expr *e = mk(mask?X_VECTOR_BLENDV:X_VECTOR_LANE,rt,t.loc,a,b);
     e->integer = lane | (imm << 8);
     e->c = mask;
+    return e;
+  }
+  if (!strcmp(s,"movemask8")) {
+    p_expect(p,"(");
+    Expr *v = p_value(p_assignment(p));
+    p_expect(p,")");
+    if(v->type->kind!=TY_VECTOR||v->type->size!=32||v->type->base->kind!=TY_INT||
+       !air_vec_width(p,32))fe_error(t.loc,"invalid operands for __builtin_air_vec_movemask8");
+    Expr *e=mk(X_VECTOR_MOVEMASK,sint(),t.loc,v,NULL);
+    e->integer=32;
     return e;
   }
   if (!strcmp(s,"splat")) {

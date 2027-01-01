@@ -231,7 +231,7 @@ static void shared_node_fill(Fn *s, AirCirNode *n, const CirInst *i, uint32_t bi
   } else if (i->op == CIR_CONST || i->op == CIR_FCONST || i->op == CIR_PARAM ||
              i->op == CIR_VLA_ALLOC || i->op == CIR_BIT_INTRINSIC ||
              i->op == CIR_FRAME_ADDRESS || i->op == CIR_RETURN_ADDRESS ||
-             i->op == CIR_VECTOR_CMP || i->op == CIR_VECTOR_SHR_BYTES ||
+             i->op == CIR_VECTOR_CMP || i->op == CIR_VECTOR_MOVEMASK || i->op == CIR_VECTOR_SHR_BYTES ||
              i->op == CIR_VECTOR_BITWISE || i->op == CIR_X64_CRC32 ||
              i->op == CIR_X64_BMI || i->op == CIR_PREFETCH ||
              i->op == CIR_VECTOR_LANE || i->op == CIR_VECTOR_SPLAT ||

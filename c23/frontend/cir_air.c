@@ -1113,6 +1113,14 @@ static unsigned lower_llvm_reg_guard(Fn *s,const CirInst *i){
 static unsigned lower_vector(Fn *s,const CirInst *i){
   if(s->target!=CIR_TARGET_X86_64||s->f.x64_no_sse)
     fe_error(i->loc,"native vector intrinsic requires x86-64 SSE2");
+  /* imm=0 is the legacy memory-form 128-bit builtin. The typed wide
+     variant uses the existing vector-to-scalar comparison-mask operation:
+     a signed byte is negative exactly when its high bit is set. */
+  if(i->op==CIR_VECTOR_MOVEMASK&&i->imm==32){
+    unsigned a=get_vec(s,i->a,32u);
+    unsigned z=put_vec(s,AIR_V128_SPLAT_RR,32u,rawimm(s,0),0,0,1);
+    return normalize(s,put(s,AIR_VEC_CMP_MASK,AIR_U64,a,z,AIR_CC_SLT,1),i->type);
+  }
   if(i->op==CIR_VECTOR_LANE){
     unsigned vb=i->type.size;
     unsigned va=get_vec(s,i->a,vb);
@@ -2245,7 +2253,7 @@ static void prepare(Fn *s) {
           s->has_overaligned_register_return=true;
         }
       }
-      if(i->op==CIR_VECTOR_MEM)s->has_vector_ops=true;
+      if(i->op==CIR_VECTOR_MEM||(i->op==CIR_VECTOR_MOVEMASK&&i->imm==32))s->has_vector_ops=true;
       if(i->op==CIR_CALL&&s->source_heat_hints&&i->sym&&i->call&&i->call->source_cold){
         if(!s->cold_blocks)s->cold_blocks=fe_alloc(c->len+1);
         s->cold_blocks[j+1]=1;

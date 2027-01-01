@@ -3414,6 +3414,11 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                 }
               }
               break;
+              case AIR_LANE_CMPEQ:
+              case AIR_LANE_CMPSGT:
+                if (v->imm==8) x64_ymm_op38(s,dst,lhs,rhs,1,v->aux==AIR_LANE_CMPEQ?0x29:0x37);
+                else x64_ymm_op(s,dst,lhs,rhs,1,(v->aux==AIR_LANE_CMPEQ?0x74u:0x64u)+__builtin_ctz((unsigned)v->imm));
+                break;
               case AIR_LANE_AND : x64_ymm_op(s,dst,lhs,rhs,1,0xdb);
               break;
               case AIR_LANE_ANDN : x64_ymm_op(s,dst,lhs,rhs,1,0xdf);

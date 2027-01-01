@@ -2,6 +2,11 @@
 #define __AIR_IMMINTRIN_H
 #include <wmmintrin.h>
 #include <airx86publicctl.h>
+#if defined(__AVX2__) && !defined(__AIR_LEGACY_AVX2_INT_INTRINSICS)
+/* Use the register-SSA path when AVX2 is enabled on the translation unit.
+   Keep the target-attributed legacy wrappers for non-AVX2 consumers. */
+#define __AIR_NATIVE_AVX2_INT_INTRINSICS 1
+#endif
 #if !defined(__AVX512FP16__) || !defined(__AVX512BF16__)
 #define __AIR_SAVED_TYPES 1
 #pragma GCC push_options
@@ -341,19 +346,35 @@ __AIR_X86_I __m256d _mm256_cvtps_pd(__m128 x) { __m256d r; __asm__("vcvtps2pd %1
 typedef char __air_v32i8 __attribute__((__vector_size__(32)));
 __AIR_X86_I __m256i _mm256_set_epi8(char e31, char e30, char e29, char e28, char e27, char e26, char e25, char e24, char e23, char e22, char e21, char e20, char e19, char e18, char e17, char e16, char e15, char e14, char e13, char e12, char e11, char e10, char e9, char e8, char e7, char e6, char e5, char e4, char e3, char e2, char e1, char e0) { return (__m256i)(__air_v32i8){e0,e1,e2,e3,e4,e5,e6,e7,e8,e9,e10,e11,e12,e13,e14,e15,e16,e17,e18,e19,e20,e21,e22,e23,e24,e25,e26,e27,e28,e29,e30,e31}; }
 __AIR_X86_I __m256i _mm256_setr_epi8(char e0, char e1, char e2, char e3, char e4, char e5, char e6, char e7, char e8, char e9, char e10, char e11, char e12, char e13, char e14, char e15, char e16, char e17, char e18, char e19, char e20, char e21, char e22, char e23, char e24, char e25, char e26, char e27, char e28, char e29, char e30, char e31) { return (__m256i)(__air_v32i8){e0,e1,e2,e3,e4,e5,e6,e7,e8,e9,e10,e11,e12,e13,e14,e15,e16,e17,e18,e19,e20,e21,e22,e23,e24,e25,e26,e27,e28,e29,e30,e31}; }
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_set1_epi8(char a) { return (__m256i)__builtin_air_vec_splat(32, a); }
+#else
 __AIR_X86_I __m256i _mm256_set1_epi8(char a) { return (__m256i)(__air_v32i8){a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a}; }
+#endif
 typedef short __air_v16i16 __attribute__((__vector_size__(32)));
 __AIR_X86_I __m256i _mm256_set_epi16(short e15, short e14, short e13, short e12, short e11, short e10, short e9, short e8, short e7, short e6, short e5, short e4, short e3, short e2, short e1, short e0) { return (__m256i)(__air_v16i16){e0,e1,e2,e3,e4,e5,e6,e7,e8,e9,e10,e11,e12,e13,e14,e15}; }
 __AIR_X86_I __m256i _mm256_setr_epi16(short e0, short e1, short e2, short e3, short e4, short e5, short e6, short e7, short e8, short e9, short e10, short e11, short e12, short e13, short e14, short e15) { return (__m256i)(__air_v16i16){e0,e1,e2,e3,e4,e5,e6,e7,e8,e9,e10,e11,e12,e13,e14,e15}; }
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_set1_epi16(short a) { return (__m256i)__builtin_air_vec_splat(32, a); }
+#else
 __AIR_X86_I __m256i _mm256_set1_epi16(short a) { return (__m256i)(__air_v16i16){a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a}; }
+#endif
 typedef int __air_v8i32 __attribute__((__vector_size__(32)));
 __AIR_X86_I __m256i _mm256_set_epi32(int e7, int e6, int e5, int e4, int e3, int e2, int e1, int e0) { return (__m256i)(__air_v8i32){e0,e1,e2,e3,e4,e5,e6,e7}; }
 __AIR_X86_I __m256i _mm256_setr_epi32(int e0, int e1, int e2, int e3, int e4, int e5, int e6, int e7) { return (__m256i)(__air_v8i32){e0,e1,e2,e3,e4,e5,e6,e7}; }
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_set1_epi32(int a) { return (__m256i)__builtin_air_vec_splat(32, a); }
+#else
 __AIR_X86_I __m256i _mm256_set1_epi32(int a) { return (__m256i)(__air_v8i32){a,a,a,a,a,a,a,a}; }
+#endif
 typedef long long __air_v4i64 __attribute__((__vector_size__(32)));
 __AIR_X86_I __m256i _mm256_set_epi64x(long long e3, long long e2, long long e1, long long e0) { return (__m256i)(__air_v4i64){e0,e1,e2,e3}; }
 __AIR_X86_I __m256i _mm256_setr_epi64x(long long e0, long long e1, long long e2, long long e3) { return (__m256i)(__air_v4i64){e0,e1,e2,e3}; }
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_set1_epi64x(long long a) { return (__m256i)__builtin_air_vec_splat(32, a); }
+#else
 __AIR_X86_I __m256i _mm256_set1_epi64x(long long a) { return (__m256i)(__air_v4i64){a,a,a,a}; }
+#endif
 __AIR_X86_I __m128 _mm_broadcast_ss(float const* p) { __m128 r; __asm__("vbroadcastss (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
 __AIR_X86_I __m128d _mm_loaddup_pd(double const* p) { return _mm_load1_pd(p); }
 __AIR_X86_I __m128i _mm_lddqu_si128(__m128i const* p) { __m128i r; __asm__("vlddqu (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
@@ -441,16 +462,52 @@ __AIR_X86_I __m128i _mm_srav_epi32(__m128i a, __m128i b) { __asm__("vpsravd %1,%
 __AIR_X86_I __m128i _mm_blendv_epi8(__m128i a, __m128i b, __m128i mask) { __asm__("vpblendvb %2,%1,%0,%0" : "+x"(a) : "m"(b),"x"(mask)); return a; }
 __AIR_X86_I __m128i _mm_stream_load_si128(__m128i const* p) { __m128i r; __asm__("vmovntdqa (%1),%0" : "=x"(r) : "r"(p) : "memory"); return r; }
 __AIR_X86_I __m128 _mm_broadcastss_ps(__m128 a) { __m128 r; __asm__("vbroadcastss %1,%0" : "=x"(r) : "x"(a)); return r; }
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_and_si256(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_and(a, b); }
+#else
 __AIR_X86_I __m256i _mm256_and_si256(__m256i a, __m256i b) { __asm__("vpand %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_andnot_si256(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_andnot(a, b); }
+#else
 __AIR_X86_I __m256i _mm256_andnot_si256(__m256i a, __m256i b) { __asm__("vpandn %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_or_si256(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_or(a, b); }
+#else
 __AIR_X86_I __m256i _mm256_or_si256(__m256i a, __m256i b) { __asm__("vpor %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_xor_si256(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_xor(a, b); }
+#else
 __AIR_X86_I __m256i _mm256_xor_si256(__m256i a, __m256i b) { __asm__("vpxor %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I int _mm256_movemask_epi8(__m256i a) { return __builtin_air_vec_movemask8(a); }
+#else
 __AIR_X86_I int _mm256_movemask_epi8(__m256i a) { int r; __asm__("vpmovmskb %1,%k0" : "=r"(r) : "x"(a)); return r; }
+#endif
 __AIR_X86_I __m256i _mm256_abs_epi8(__m256i a) { __m256i r; __asm__("vpabsb %1,%0" : "=x"(r) : "x"(a)); return r; }
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_cmpeq_epi8(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_ieq((__air_v32i8)a, (__air_v32i8)b); }
+#else
 __AIR_X86_I __m256i _mm256_cmpeq_epi8(__m256i a, __m256i b) { __asm__("vpcmpeqb %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_cmpgt_epi8(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_isgt((__air_v32i8)a, (__air_v32i8)b); }
+#else
 __AIR_X86_I __m256i _mm256_cmpgt_epi8(__m256i a, __m256i b) { __asm__("vpcmpgtb %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_add_epi8(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_iadd((__air_v32i8)a, (__air_v32i8)b); }
+#else
 __AIR_X86_I __m256i _mm256_add_epi8(__m256i a, __m256i b) { __asm__("vpaddb %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_sub_epi8(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_isub((__air_v32i8)a, (__air_v32i8)b); }
+#else
 __AIR_X86_I __m256i _mm256_sub_epi8(__m256i a, __m256i b) { __asm__("vpsubb %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
 __AIR_X86_I __m256i _mm256_unpackhi_epi8(__m256i a, __m256i b) { __asm__("vpunpckhbw %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256i _mm256_unpacklo_epi8(__m256i a, __m256i b) { __asm__("vpunpcklbw %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256i _mm256_adds_epi8(__m256i a, __m256i b) { __asm__("vpaddsb %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
@@ -471,10 +528,26 @@ __AIR_X86_I __m256i _mm256_cvtepi8_epi64(__m128i a) { __m256i r; __asm__("vpmovs
 __AIR_X86_I __m256i _mm256_cvtepu8_epi64(__m128i a) { __m256i r; __asm__("vpmovzxbq %1,%0" : "=x"(r) : "x"(a)); return r; }
 __AIR_X86_I __m256i _mm256_broadcastb_epi8(__m128i a) { __m256i r; __asm__("vpbroadcastb %1,%0" : "=x"(r) : "x"(a)); return r; }
 __AIR_X86_I __m256i _mm256_abs_epi16(__m256i a) { __m256i r; __asm__("vpabsw %1,%0" : "=x"(r) : "x"(a)); return r; }
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_cmpeq_epi16(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_ieq((__air_v16i16)a, (__air_v16i16)b); }
+#else
 __AIR_X86_I __m256i _mm256_cmpeq_epi16(__m256i a, __m256i b) { __asm__("vpcmpeqw %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_cmpgt_epi16(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_isgt((__air_v16i16)a, (__air_v16i16)b); }
+#else
 __AIR_X86_I __m256i _mm256_cmpgt_epi16(__m256i a, __m256i b) { __asm__("vpcmpgtw %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_add_epi16(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_iadd((__air_v16i16)a, (__air_v16i16)b); }
+#else
 __AIR_X86_I __m256i _mm256_add_epi16(__m256i a, __m256i b) { __asm__("vpaddw %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_sub_epi16(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_isub((__air_v16i16)a, (__air_v16i16)b); }
+#else
 __AIR_X86_I __m256i _mm256_sub_epi16(__m256i a, __m256i b) { __asm__("vpsubw %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
 __AIR_X86_I __m256i _mm256_unpackhi_epi16(__m256i a, __m256i b) { __asm__("vpunpckhwd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256i _mm256_unpacklo_epi16(__m256i a, __m256i b) { __asm__("vpunpcklwd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256i _mm256_adds_epi16(__m256i a, __m256i b) { __asm__("vpaddsw %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
@@ -500,10 +573,26 @@ __AIR_X86_I __m256i _mm256_hadds_epi16(__m256i a, __m256i b) { __asm__("vphaddsw
 __AIR_X86_I __m256i _mm256_hsubs_epi16(__m256i a, __m256i b) { __asm__("vphsubsw %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256i _mm256_broadcastw_epi16(__m128i a) { __m256i r; __asm__("vpbroadcastw %1,%0" : "=x"(r) : "x"(a)); return r; }
 __AIR_X86_I __m256i _mm256_abs_epi32(__m256i a) { __m256i r; __asm__("vpabsd %1,%0" : "=x"(r) : "x"(a)); return r; }
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_cmpeq_epi32(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_ieq((__air_v8i32)a, (__air_v8i32)b); }
+#else
 __AIR_X86_I __m256i _mm256_cmpeq_epi32(__m256i a, __m256i b) { __asm__("vpcmpeqd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_cmpgt_epi32(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_isgt((__air_v8i32)a, (__air_v8i32)b); }
+#else
 __AIR_X86_I __m256i _mm256_cmpgt_epi32(__m256i a, __m256i b) { __asm__("vpcmpgtd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_add_epi32(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_iadd((__air_v8i32)a, (__air_v8i32)b); }
+#else
 __AIR_X86_I __m256i _mm256_add_epi32(__m256i a, __m256i b) { __asm__("vpaddd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_sub_epi32(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_isub((__air_v8i32)a, (__air_v8i32)b); }
+#else
 __AIR_X86_I __m256i _mm256_sub_epi32(__m256i a, __m256i b) { __asm__("vpsubd %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
 __AIR_X86_I __m256i _mm256_unpackhi_epi32(__m256i a, __m256i b) { __asm__("vpunpckhdq %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256i _mm256_unpacklo_epi32(__m256i a, __m256i b) { __asm__("vpunpckldq %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256i _mm256_sll_epi32(__m256i a, __m128i count) { __asm__("vpslld %1,%0,%0" : "+x"(a) : "x"(count));return a; }
@@ -521,10 +610,26 @@ __AIR_X86_I __m256i _mm256_hsub_epi32(__m256i a, __m256i b) { __asm__("vphsubd %
 __AIR_X86_I __m256i _mm256_broadcastd_epi32(__m128i a) { __m256i r; __asm__("vpbroadcastd %1,%0" : "=x"(r) : "x"(a)); return r; }
 __AIR_X86_I __m256i _mm256_maskload_epi32(int const* p, __m256i m) { __m256i a; __asm__("vpmaskmovd (%1),%2,%0" : "=x"(a) : "r"(p),"x"(m) : "memory"); return a; }
 __AIR_X86_I void _mm256_maskstore_epi32(int* p, __m256i m, __m256i a) { __asm__ __volatile__("vpmaskmovd %2,%1,(%0)" :: "r"(p),"x"(m),"x"(a) : "memory"); }
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_cmpeq_epi64(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_ieq((__air_v4i64)a, (__air_v4i64)b); }
+#else
 __AIR_X86_I __m256i _mm256_cmpeq_epi64(__m256i a, __m256i b) { __asm__("vpcmpeqq %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_cmpgt_epi64(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_isgt((__air_v4i64)a, (__air_v4i64)b); }
+#else
 __AIR_X86_I __m256i _mm256_cmpgt_epi64(__m256i a, __m256i b) { __asm__("vpcmpgtq %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_add_epi64(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_iadd((__air_v4i64)a, (__air_v4i64)b); }
+#else
 __AIR_X86_I __m256i _mm256_add_epi64(__m256i a, __m256i b) { __asm__("vpaddq %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
+#ifdef __AIR_NATIVE_AVX2_INT_INTRINSICS
+__AIR_X86_I __m256i _mm256_sub_epi64(__m256i a, __m256i b) { return (__m256i)__builtin_air_vec_isub((__air_v4i64)a, (__air_v4i64)b); }
+#else
 __AIR_X86_I __m256i _mm256_sub_epi64(__m256i a, __m256i b) { __asm__("vpsubq %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
+#endif
 __AIR_X86_I __m256i _mm256_unpackhi_epi64(__m256i a, __m256i b) { __asm__("vpunpckhqdq %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256i _mm256_unpacklo_epi64(__m256i a, __m256i b) { __asm__("vpunpcklqdq %1,%0,%0" : "+x"(a) : "x"(b)); return a; }
 __AIR_X86_I __m256i _mm256_sll_epi64(__m256i a, __m128i count) { __asm__("vpsllq %1,%0,%0" : "+x"(a) : "x"(count));return a; }
