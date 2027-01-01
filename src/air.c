@@ -55,6 +55,7 @@ typedef struct {
   AirNativeReady items[AIR_NATIVE_READY_MAX];
   unsigned count;
   int all_ok;
+  AirCsrRequestFlags csr_flags;
 } AirNativeReadyQueue;
 
 /* Only homogeneous finalized groups will solve together. A cheap raw bound
@@ -68,7 +69,7 @@ static inline int air_native_ready_bound(const AirFunction *f) {
 static inline void air_native_ready_flush(AirNativeReadyQueue *q) {
   if(!q||!q->count)return;
 #if (!defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY) && (!defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV)
-  if(!air_compile_x64_sysv_ready_cohort(q->items,q->count))q->all_ok=0;
+  if(!air_compile_x64_sysv_ready_cohort(q->items,q->count,q->csr_flags))q->all_ok=0;
 #else
   q->all_ok=0; /* no native terminal can have enqueued on such builds */
 #endif
@@ -77,25 +78,25 @@ static inline void air_native_ready_flush(AirNativeReadyQueue *q) {
 
 static int compile_impl_prepare(AirTarget target,AirFunction *f,AirMachineCode *out,
                AirRelocs *relocs,AirCompileError *error,int legalize,int vectorize,
-               int input_verified,AirCrossRequest *cross,int simd,AirNativeReadyQueue *ready);
+               int input_verified,AirCrossRequest *cross,int simd,AirCsrRequestFlags csr_flags,AirNativeReadyQueue *ready);
 static int compile_impl(AirTarget target,AirFunction *f,AirMachineCode *out,
                AirRelocs *relocs,AirCompileError *error,int legalize,int vectorize,
                int input_verified,AirCrossRequest *cross,int simd) {
   return compile_impl_prepare(target,f,out,relocs,error,legalize,vectorize,
-                              input_verified,cross,simd,NULL);
+                              input_verified,cross,simd,air_csr_request_flags(),NULL);
 }
 /* Recursive transform trials need actual codegen success to decide rollback.
  * Finish older ready functions before such a serial trial; never retain its
  * private stack/copy state or speculate its result. */
-static inline int compile_impl_trial(AirNativeReadyQueue *ready,AirTarget target,
+static inline int compile_impl_trial(AirNativeReadyQueue *ready,AirCsrRequestFlags csr_flags,AirTarget target,
                AirFunction *f,AirMachineCode *out,AirRelocs *relocs,AirCompileError *error,
                int legalize,int vectorize,int input_verified,AirCrossRequest *cross,int simd) {
   air_native_ready_flush(ready);
-  return compile_impl(target,f,out,relocs,error,legalize,vectorize,input_verified,cross,simd);
+  return compile_impl_prepare(target,f,out,relocs,error,legalize,vectorize,input_verified,cross,simd,csr_flags,NULL);
 }
 static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode *out,
                         AirRelocs *relocs, AirCompileError *error, int legalize, int vectorize,
-                        int input_verified, AirCrossRequest *cross, int simd, AirNativeReadyQueue *ready) {
+                        int input_verified, AirCrossRequest *cross, int simd, AirCsrRequestFlags csr_flags,AirNativeReadyQueue *ready) {
   (void)cross;
   if (!compile_inputs_valid(f,out,relocs != NULL)) return air_compile_fail(error,"invalid compile inputs",0);
   if (f->abi_profile) {
@@ -240,7 +241,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
     if (!air_lower_svec_copy_mode(target, f, &lowered, typed))
       return air_compile_fail(error, "scalable SIMD legalization failed", 0);
     if (typed && air_has_svec(&lowered)) vectorize = 0;
-    int ok = compile_impl_trial(ready,target, &lowered, out, relocs, error, legalize,
+    int ok = compile_impl_trial(ready,csr_flags,target, &lowered, out, relocs, error, legalize,
                           vectorize, 0, simd ? cross : NULL, simd);
     if (ok) f->x64_frame_base_disp = lowered.x64_frame_base_disp;
     air_free_svec_copy(&lowered);
@@ -259,7 +260,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
       AirVpTrial trial = {.count = 0};
       if (!air_cv_counted_mode(f, &widened, target, &trial)) return 0;
       int ok = widened.nvars > f->nvars &&
-          compile_impl_trial(ready,target, &widened, out, relocs, error, legalize, 0, 1, cross, 1);
+          compile_impl_trial(ready,csr_flags,target, &widened, out, relocs, error, legalize, 0, 1, cross, 1);
       if (ok) {
         f->x64_frame_base_disp = widened.x64_frame_base_disp;
         for (unsigned i = 0; i < trial.count; ++i) fputs(trial.lines[i], stderr);
@@ -277,7 +278,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
     if (air_vectorize_counted_loop(f,&widened,target)) {
       AirFunction packed;
       int use_packed = widened.is_aot && air_slp_f32_pack(&widened, &packed, target);
-      int ok=compile_impl_trial(ready,target, use_packed ? &packed : &widened,out,relocs,error,legalize,0,1,NULL,0);
+      int ok=compile_impl_trial(ready,csr_flags,target, use_packed ? &packed : &widened,out,relocs,error,legalize,0,1,NULL,0);
       if (use_packed) {
         if (packed.vars != widened.vars) free((void *)packed.vars);
         free(packed.v);
@@ -311,7 +312,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
         if (f->x64_opt_stats) stats = *f->x64_opt_stats;
         AirMachineCode code = {0};
         AirRelocs patches = {0};
-        int ok = compile_impl_trial(ready,target, &trial, &code, &patches, NULL, legalize, 0, 1, NULL, 0);
+        int ok = compile_impl_trial(ready,csr_flags,target, &trial, &code, &patches, NULL, legalize, 0, 1, NULL, 0);
         if (ok) f->x64_frame_base_disp = trial.x64_frame_base_disp;
         air_function_free(&trial);
         if (ok) {
@@ -330,7 +331,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
                                       : air_unroll_caps_default();
     AirUnrollStats stats;
     if (air_unroll_loop(f, &unrolled, &caps, &stats)) {
-      int ok = compile_impl_trial(ready,target, &unrolled, out, relocs, error, legalize, 0, 1,NULL,0);
+      int ok = compile_impl_trial(ready,csr_flags,target, &unrolled, out, relocs, error, legalize, 0, 1,NULL,0);
       free(unrolled.v);
       free(unrolled.block);
       if (ok) {
@@ -346,7 +347,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
      ) {
     AirFunction widened;
     if (air_vectorize_frame_copy_policy(f,&widened,1)) {
-      int ok=compile_impl_trial(ready,target,&widened,out,relocs,error,legalize,0,1,NULL,0);
+      int ok=compile_impl_trial(ready,csr_flags,target,&widened,out,relocs,error,legalize,0,1,NULL,0);
       free(widened.v);
       free(widened.block);
       if (ok) {
@@ -361,7 +362,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
       (target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64 || target==AIR_TARGET_AARCH64)) {
     AirFunction widened;
     if (air_vectorize_frame_copy(f,&widened)) {
-      int ok=compile_impl_trial(ready,target,&widened,out,relocs,error,legalize,0,1,NULL,0);
+      int ok=compile_impl_trial(ready,csr_flags,target,&widened,out,relocs,error,legalize,0,1,NULL,0);
       free(widened.v);
       free(widened.block);
       if (ok) {
@@ -377,7 +378,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
   if (vectorize && f->is_aot && f->loop_vectorize && !air_target_no_sse(f, target)) {
     AirFunction packed;
     if (air_slp_f32_pack(f, &packed, target)) {
-      int ok = compile_impl_trial(ready,target, &packed, out, relocs, error, legalize, 0, 1,NULL,0);
+      int ok = compile_impl_trial(ready,csr_flags,target, &packed, out, relocs, error, legalize, 0, 1,NULL,0);
       if (packed.vars != f->vars) free((void *)packed.vars);
       free(packed.v);
       free(packed.block);
@@ -391,7 +392,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
   if (legalize && air_needs_integer_lowering_for(target, f)) {
     AirFunction legalized;
     if (air_lower_integer_copy(target,f,&legalized)) {
-      int ok=compile_impl_trial(ready,target,&legalized,out,relocs,error,0,0,1,cross,simd);
+      int ok=compile_impl_trial(ready,csr_flags,target,&legalized,out,relocs,error,0,0,1,cross,simd);
       /* The machine bytes use this finalized frame layout, not the copy's
          initial input state. Native frame-backed asm relocations still
          reference the original function after the temporary copy is freed. */
@@ -441,23 +442,23 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
       return 2; /* private prepared status; only the batch caller observes it */
     }
     air_native_ready_flush(ready);
-    if (cross) return air_compile_x64_sysv_cross(f,out,relocs,error,cross,simd);
-    return air_compile_x64_sysv(f,out,relocs,error);
+    if (cross) return air_compile_x64_sysv_cross(f,out,relocs,error,cross,simd,csr_flags);
+    return air_compile_x64_sysv(f,out,relocs,error,csr_flags);
 #else
   case AIR_TARGET_X64_SYSV:
     return air_compile_fail(error,"x64_sysv backend was not enabled in this build",0);
 #endif
 #if !defined(AIR_NO_X64_WIN64) || !AIR_NO_X64_WIN64
   case AIR_TARGET_X64_WIN64:
-    if (cross) return air_compile_x64_win64_cross(f,out,relocs,error,cross,simd);
-    return air_compile_x64_win64(f,out,relocs,error);
+    if (cross) return air_compile_x64_win64_cross(f,out,relocs,error,cross,simd,csr_flags);
+    return air_compile_x64_win64(f,out,relocs,error,csr_flags);
 #else
   case AIR_TARGET_X64_WIN64:
     return air_compile_fail(error,"x64_win64 backend was not enabled in this build",0);
 #endif
 #if !defined(AIR_NO_RISC) || !AIR_NO_RISC
-  case AIR_TARGET_AARCH64: return air_compile_risc(0,f,out,relocs,error);
-  case AIR_TARGET_RV64: return air_compile_risc(1,f,out,relocs,error);
+  case AIR_TARGET_AARCH64: return air_compile_risc(0,f,out,relocs,error,csr_flags);
+  case AIR_TARGET_RV64: return air_compile_risc(1,f,out,relocs,error,csr_flags);
 #else
   case AIR_TARGET_AARCH64:
   case AIR_TARGET_RV64:
@@ -516,8 +517,8 @@ int air_compile_cross(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
   return air_compile_cross_target(AIR_TARGET_X64_SYSV,f,out,relocs,error,cross);
 }
 
-int air_compile_cross_simd(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
-                           AirCompileError *error, AirCrossRequest *cross) {
+static int air_compile_cross_simd_flags(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
+                           AirCompileError *error, AirCrossRequest *cross,AirCsrRequestFlags csr_flags) {
   AirFunction w;
   if (error) *error = (AirCompileError){0};
   if (compile_inputs_valid(f, out, relocs != NULL) && f->is_aot && !f->x64_no_sse &&
@@ -532,7 +533,7 @@ int air_compile_cross_simd(AirFunction *f, AirMachineCode *out, AirRelocs *reloc
     w.x64_opt_stats = f->x64_opt_stats;
     if (w.x64_opt_stats) saved = *w.x64_opt_stats;
     AirCrossRequest trial = cross ? *cross : (AirCrossRequest){.allocate = 1};
-    int ok = compile_impl(AIR_TARGET_X64_SYSV, &w, out, relocs, NULL, 1, 1, 0, &trial, 1);
+    int ok = compile_impl_prepare(AIR_TARGET_X64_SYSV,&w,out,relocs,NULL,1,1,0,&trial,1,csr_flags,NULL);
     if (ok) {
       f->x64_frame_base_disp = w.x64_frame_base_disp;
       if (cross) *cross = trial;
@@ -540,7 +541,12 @@ int air_compile_cross_simd(AirFunction *f, AirMachineCode *out, AirRelocs *reloc
     air_function_free(&w);
     if (ok) return 1;
   }
-  return air_compile_cross(f, out, relocs, error, cross);
+  return compile_impl_prepare(AIR_TARGET_X64_SYSV,f,out,relocs,error,1,1,0,cross,0,csr_flags,NULL);
+}
+
+int air_compile_cross_simd(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
+                           AirCompileError *error,AirCrossRequest *cross) {
+  return air_compile_cross_simd_flags(f,out,relocs,error,cross,air_csr_request_flags());
 }
 
 int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *out,
@@ -987,14 +993,14 @@ int air_compile_batch(AirTarget target, AirFunction *const *fns,
                       AirMachineCode *codes, AirRelocs *relocs,
                       AirCompileError *errors, unsigned count) {
   if (!fns || !codes || !count) return 0;
+  AirCsrRequestFlags csr_flags=air_csr_request_flags();
   if (native) {
     /* Reject stale/borrowed rows by construction rather than inferring an
      * epoch from dimensions. No cohort borrow is live while a canonical
      * consumer or optional trial performs a single-function solve. */
     air_compile_batch_clear(fns, count, NULL);
-    const char *stage=getenv("AIR_NATIVE_TRUE_COHORT");
-    int staged=target==AIR_TARGET_X64_SYSV&&count>=2u&&stage&&!strcmp(stage,"1")&&
-        air_csr_rows_policy()!=0u&&!air_get_coproc_ops();
+    int staged=target==AIR_TARGET_X64_SYSV&&count>=2u&&(csr_flags&AIR_CSR_TRUE_COHORT)&&
+        (csr_flags&AIR_CSR_CANONICAL)&&!air_get_coproc_ops();
     if(staged){
       unsigned potential=0;
       if(relocs)for(unsigned i=0;i<count;++i)
@@ -1002,7 +1008,7 @@ int air_compile_batch(AirTarget target, AirFunction *const *fns,
            fns[i]->nb>=16u&&fns[i]->nvars>=16u)++potential;
       staged=potential>=2u;
     }
-    AirNativeReadyQueue ready={.all_ok=1};
+    AirNativeReadyQueue ready={.all_ok=1,.csr_flags=csr_flags};
     int all_ok = 1;
     for (unsigned i = 0; i < count; i++) {
       AirCompileError *err = errors ? &errors[i] : NULL;
@@ -1010,7 +1016,7 @@ int air_compile_batch(AirTarget target, AirFunction *const *fns,
       int ok;
       if(staged&&native[i].ready_cohort==1u&&!native[i].simd){
         if(err)*err=(AirCompileError){0};
-        ok=compile_impl_prepare(target,fns[i],&codes[i],rel,err,1,1,0,native[i].cross,0,&ready);
+        ok=compile_impl_prepare(target,fns[i],&codes[i],rel,err,1,1,0,native[i].cross,0,csr_flags,&ready);
         if(ok==2)continue;
         if(!ok){air_native_ready_flush(&ready);all_ok=0;}
         continue;
@@ -1022,11 +1028,11 @@ int air_compile_batch(AirTarget target, AirFunction *const *fns,
            target != AIR_TARGET_X64_WIN64))
         ok = air_compile_fail(err, "invalid native batch mode for target", 0);
       else if (native[i].simd)
-        ok = air_compile_cross_simd(fns[i], &codes[i], rel, err, native[i].cross);
-      else if (native[i].cross)
-        ok = air_compile_cross_target(target, fns[i], &codes[i], rel, err, native[i].cross);
-      else
-        ok = air_compile_detailed(target, fns[i], &codes[i], rel, err);
+        ok = air_compile_cross_simd_flags(fns[i],&codes[i],rel,err,native[i].cross,csr_flags);
+      else {
+        if(err)*err=(AirCompileError){0};
+        ok = compile_impl_prepare(target,fns[i],&codes[i],rel,err,1,1,0,native[i].cross,0,csr_flags,NULL);
+      }
       if (!ok) all_ok = 0;
     }
     air_native_ready_flush(&ready);
@@ -1102,9 +1108,10 @@ int air_compile_batch(AirTarget target, AirFunction *const *fns,
   air_batch_solve_coproc(cop, count, fns, NULL, NULL, 0, &slab);
   int all_ok = 1;
   for (unsigned i = 0; i < count; i++) {
-    int ok = air_compile_detailed(target, fns[i], &codes[i],
-                                  relocs ? &relocs[i] : NULL,
-                                  errors ? &errors[i] : NULL);
+    AirCompileError *err=errors?&errors[i]:NULL;
+    if(err)*err=(AirCompileError){0};
+    int ok=compile_impl_prepare(target,fns[i],&codes[i],relocs?&relocs[i]:NULL,
+                                err,1,1,0,NULL,0,csr_flags,NULL);
     if (fns[i]) {
       fns[i]->precomputed_interf = NULL;
       fns[i]->precomputed_interf_nv = 0;

@@ -245,7 +245,7 @@ static inline unsigned air_cross_export_writer(AirCross *x, unsigned a,
   return writer;
 }
 
-static inline int air_cross_place(AirCross *x) {
+static inline int air_cross_place(AirCross *x,AirCsrRequestFlags csr_flags) {
   const AirFunction *f = x->f;
   AirFlow *g = &x->graph;
   unsigned n = g->n, m = f->nv, s = f->nvars;
@@ -300,9 +300,9 @@ static inline int air_cross_place(AirCross *x) {
       goto fail;
   }
   int cross_cop_done = 0;
-  AIR_CSR_PHASE_BEGIN(csr_phase,n,s,x->budget);
+  AIR_CSR_PHASE_BEGIN(csr_phase,n,s,x->budget,csr_flags);
   if (!x->indirect_entry && !air_flow_sparse_dispatch(f) && used &&
-      n >= 16u && n <= 1024u && s >= 16u && s <= 256u && f->is_aot && air_csr_rows_policy()==2u) {
+      n >= 16u && n <= 1024u && s >= 16u && s <= 256u && f->is_aot && (csr_flags&AIR_CSR_CROSS)) {
     unsigned active=0;
     for(unsigned a=0;a<s;++a)active+=x->eligible[a]&&access[a]&&(!x->direct||!x->direct[a]);
     AIR_CSR_PHASE_ACTIVE(csr_phase,active);
@@ -312,7 +312,7 @@ static inline int air_cross_place(AirCross *x) {
         for(unsigned a=0;a<s;++a)if(x->eligible[a]&&access[a]&&(!x->direct||!x->direct[a]))
           air_csr_rows_add_slot(&rows,a,access[a],link);
         if(air_csr_rows_solve(&rows,x->request->native_scalar_residency)){
-          if(getenv("AIR_NATIVE_CSR_ROWS_TRACE"))
+          if((csr_flags&AIR_CSR_TRACE))
             fprintf(stderr,"CSR_ROWS cross blocks=%u slots=%u active=%u words=%zu charge=%u\n",
                     n,s,active,rows.words,(x->budget-rows.budget));
           AIR_CSR_PHASE_PACKED(csr_phase);
@@ -914,8 +914,8 @@ static inline int air_cross_refresh_flow(const AirFunction *f,AirFlow *g,unsigne
   return air_cross_refresh_flow_mode(f,g,cap,0);
 }
 
-static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCrossRequest *r,
-                                        int simd, int private_slots) {
+static inline int air_cross_build_slots_flags(AirCross *x, const AirFunction *f, AirCrossRequest *r,
+                                        int simd, int private_slots,AirCsrRequestFlags csr_flags) {
   if (!f || !r || (r->count && !r->source) || f->nv > AIR_MAX_VALUES ||
       f->nvars > AIR_MAX_VALUES || (f->nv && !f->v) || (f->nvars && !f->vars)) return 0;
   if (!simd && !r->native_scalar_residency) {
@@ -1014,7 +1014,7 @@ static inline int air_cross_build_slots(AirCross *x, const AirFunction *f, AirCr
   }
   AIR_CROSS_GROW(x->value, x->vcap, f->nv + 1);
   unsigned before = x->budget;
-  if (!air_cross_place(x)) return 0;
+  if (!air_cross_place(x,csr_flags)) return 0;
   r->placement_steps = before - x->budget;
   if (!air_cross_rename(x)) return 0;
 #if defined(AIR_EXPERIMENT_SSA_FIXEDPOINT)
@@ -1028,6 +1028,10 @@ fail:
   return 0;
 }
 #undef AIR_CROSS_GROW
+
+static inline int air_cross_build_slots(AirCross *x,const AirFunction *f,AirCrossRequest *r,int simd,int private_slots) {
+  return air_cross_build_slots_flags(x,f,r,simd,private_slots,air_csr_request_flags());
+}
 
 static inline int air_cross_build_mode(AirCross *x, const AirFunction *f, AirCrossRequest *r,
                                        int simd) {

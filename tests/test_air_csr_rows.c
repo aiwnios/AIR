@@ -94,6 +94,35 @@ static void build(AirFunction*f,unsigned s,unsigned diamonds,int entry,int direc
  assert(air_valid(f));
 }
 static void closef(AirFunction*f){free(f->v);free(f->block);free(f->vars);}
+/* Direct SSA APIs snapshot the legacy setting once, even if a caller
+ * changes it before consuming a pending build. Subsequent requests see the
+ * new value; no process-global first-use cache. */
+static void request_flags_oracle(void) {
+  unsetenv("AIR_NATIVE_CSR_ROWS");unsetenv("AIR_NATIVE_CSR_ROWS_TRACE");
+  unsetenv("AIR_NATIVE_TRUE_COHORT");unsetenv("AIR_NATIVE_TRUE_COHORT_TRACE");
+  unsetenv("AIR_NATIVE_CSR_ROWS_PHASE");
+  assert(air_csr_request_flags()==0);
+  setenv("AIR_NATIVE_CSR_ROWS","1",1);setenv("AIR_NATIVE_CSR_ROWS_TRACE","",1);
+  setenv("AIR_NATIVE_TRUE_COHORT","1",1);setenv("AIR_NATIVE_TRUE_COHORT_TRACE","0",1);
+  setenv("AIR_NATIVE_CSR_ROWS_PHASE","",1);
+  AirCsrRequestFlags expected=AIR_CSR_CANONICAL|AIR_CSR_TRACE|AIR_CSR_TRUE_COHORT|AIR_CSR_COHORT_TRACE;
+#ifdef AIR_CSR_PHASE_TRACE
+  expected|=AIR_CSR_PHASE;
+#endif
+  assert(air_csr_request_flags()==expected);
+  AirFunction f;build(&f,24,6,0,0);
+  AirSsa ssa;AirSsaBuildPending pending;
+  assert(air_ssa_build_prepare(&f,NULL,&ssa,&pending));
+  assert(pending.csr_flags==expected);
+  setenv("AIR_NATIVE_CSR_ROWS","2",1);unsetenv("AIR_NATIVE_CSR_ROWS_TRACE");
+  unsetenv("AIR_NATIVE_TRUE_COHORT");unsetenv("AIR_NATIVE_TRUE_COHORT_TRACE");
+  unsetenv("AIR_NATIVE_CSR_ROWS_PHASE");
+  assert(air_csr_request_flags()==(AIR_CSR_CANONICAL|AIR_CSR_CROSS));
+  assert(pending.csr_flags==expected && air_ssa_build_finish(&pending,NULL));
+  assert(air_ssa_verify(&ssa));air_ssa_free(&ssa);closef(&f);
+  setenv("AIR_NATIVE_CSR_ROWS","11",1);assert(!air_csr_request_flags());
+  unsetenv("AIR_NATIVE_CSR_ROWS");assert(!air_csr_request_flags());
+}
 static void compare(unsigned s,unsigned d,int entry,int direct){
  AirFunction f;build(&f,s,d,entry,direct);
  uint8_t cm[3][MAXB][MAXS]={0},xm[3][MAXB][MAXS]={0};
@@ -199,6 +228,37 @@ static void cohort_oracle(void){
 
 #if defined(__x86_64__) && defined(__linux__)
 #include <sys/mman.h>
+#include <unistd.h>
+/* An actual synchronous observer can change process configuration, but a
+ * running native batch still owns its original policy snapshot. */
+static void mutate_request_env(void *ctx,size_t off,int reg,int delta) {
+  (void)off;(void)reg;(void)delta;
+  ++*(unsigned *)ctx;
+  unsetenv("AIR_NATIVE_CSR_ROWS");
+  unsetenv("AIR_NATIVE_CSR_ROWS_TRACE");
+}
+static void batch_snapshot_oracle(void) {
+  AirFunction f[2];AirFunction *ptrs[2]={&f[0],&f[1]};
+  AirBatchNativeRequest native[2]={0};
+  AirMachineCode codes[2]={0};AirRelocs relocs[2]={0};AirCompileError errors[2]={0};
+  build(&f[0],24,6,0,0);build(&f[1],24,6,0,0);
+  unsigned calls=0;
+  f[0].x64_cfi=mutate_request_env;f[0].x64_cfi_context=&calls;
+  setenv("AIR_NATIVE_CSR_ROWS","1",1);setenv("AIR_NATIVE_CSR_ROWS_TRACE","1",1);
+  FILE *log=tmpfile();assert(log);
+  fflush(stderr);int saved=dup(fileno(stderr));assert(saved>=0);
+  assert(dup2(fileno(log),fileno(stderr))>=0);
+  int ok=air_compile_batch(AIR_TARGET_X64_SYSV,ptrs,native,codes,relocs,errors,2);
+  fflush(stderr);assert(dup2(saved,fileno(stderr))>=0);close(saved);
+  rewind(log);char trace[4096]={0};assert(fread(trace,1,sizeof trace-1,log)>0);fclose(log);
+  assert(ok && calls && !air_csr_request_flags());
+  assert(strstr(trace,"CSR_ROWS canonical blocks=20 slots=24 active=24"));
+  for(unsigned i=0;i<2;++i){
+    assert(codes[i].size&&!errors[i].message);
+    air_machine_code_dispose(&codes[i]);air_relocs_dispose(&relocs[i]);closef(&f[i]);
+  }
+}
+
 static uint64_t cohort_reference(uint64_t in,unsigned n,unsigned d){
   uint64_t x[MAXS];
   for(unsigned i=0;i<n;++i)x[i]=in+i+1u;
@@ -283,9 +343,11 @@ static void actual_trial_barrier(void){
 #endif
 int main(void){
   setenv("AIR_CUDA_COPROC","0",1);
+  request_flags_oracle();
   seed_order();
   cohort_oracle();
 #if defined(__x86_64__) && defined(__linux__)
+  batch_snapshot_oracle();
   actual_cohort();
   actual_trial_barrier();
 #endif

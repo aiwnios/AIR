@@ -2,6 +2,7 @@
 #include "air/air.h"
 #include "air/cross_source.h"
 #include "air/block_ir.h"
+#include "air/csr_request.h"
 #include <limits.h>
 
 /* Non-CMake embedders get the same default if they explicitly build E2K. */
@@ -29,13 +30,13 @@ typedef struct {
   AirCompileError *error;
   AirCrossRequest *cross;
 } AirNativeReady;
-int air_compile_x64_sysv_ready_cohort(AirNativeReady *items,unsigned count);
-int air_compile_x64_sysv_cross(AirFunction *, AirMachineCode *, AirRelocs *, AirCompileError *, AirCrossRequest *, int);
-int air_compile_x64_win64_cross(AirFunction *, AirMachineCode *, AirRelocs *, AirCompileError *, AirCrossRequest *, int);
-int air_compile_x64_sysv(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
-int air_compile_x64_win64(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
+int air_compile_x64_sysv_ready_cohort(AirNativeReady *items,unsigned count,AirCsrRequestFlags csr_flags);
+int air_compile_x64_sysv_cross(AirFunction *, AirMachineCode *, AirRelocs *, AirCompileError *, AirCrossRequest *, int, AirCsrRequestFlags);
+int air_compile_x64_win64_cross(AirFunction *, AirMachineCode *, AirRelocs *, AirCompileError *, AirCrossRequest *, int, AirCsrRequestFlags);
+int air_compile_x64_sysv(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error,AirCsrRequestFlags csr_flags);
+int air_compile_x64_win64(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error,AirCsrRequestFlags csr_flags);
 int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
-int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
+int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error,AirCsrRequestFlags csr_flags);
 int air_s390x_prepare(AirFunction *f, AirAllocation *a, AirCompileError *error);
 int air_codegen_s390x(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 int air_compile_s390x(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);

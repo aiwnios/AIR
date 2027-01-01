@@ -2402,6 +2402,24 @@ static inline int air_ssa_finish_canonical_mapped(const AirFunction *f,
   return 1;
 }
 
+static inline int air_ssa_run_canonical_mapped_flags(const AirFunction *f,
+                                                 const AirSsaOptConfig *cfg,
+                                                 AirFlow *borrowed_flow,
+                                                 const AirAaFacts *borrowed_fa,
+                                                 AirFunction *out,
+                                                 AirSsaOptStats *stats_out,
+                                                 int *all_promoted_out, AirSsaLowering *lower,
+                                                 AirCsrRequestFlags csr_flags) {
+  if (lower) *lower = (AirSsaLowering){0};
+  if (stats_out) *stats_out = (AirSsaOptStats){0};
+  if (all_promoted_out) *all_promoted_out = 0;
+  if (!f || !out || !f->is_aot || f->nb < 2u || f->nb > 4096u || f->nv > 32768u)
+    return 0;
+  AirSsa ssa;
+  if (!air_ssa_build_borrowed_flags(f, borrowed_flow, &ssa,csr_flags)) return 0;
+  return air_ssa_finish_canonical_mapped(f,cfg,&ssa,borrowed_fa,out,stats_out,all_promoted_out,lower);
+}
+
 static inline int air_ssa_run_canonical_mapped(const AirFunction *f,
                                                  const AirSsaOptConfig *cfg,
                                                  AirFlow *borrowed_flow,
@@ -2409,14 +2427,8 @@ static inline int air_ssa_run_canonical_mapped(const AirFunction *f,
                                                  AirFunction *out,
                                                  AirSsaOptStats *stats_out,
                                                  int *all_promoted_out, AirSsaLowering *lower) {
-  if (lower) *lower = (AirSsaLowering){0};
-  if (stats_out) *stats_out = (AirSsaOptStats){0};
-  if (all_promoted_out) *all_promoted_out = 0;
-  if (!f || !out || !f->is_aot || f->nb < 2u || f->nb > 4096u || f->nv > 32768u)
-    return 0;
-  AirSsa ssa;
-  if (!air_ssa_build_borrowed(f, borrowed_flow, &ssa)) return 0;
-  return air_ssa_finish_canonical_mapped(f,cfg,&ssa,borrowed_fa,out,stats_out,all_promoted_out,lower);
+  return air_ssa_run_canonical_mapped_flags(f,cfg,borrowed_flow,borrowed_fa,out,
+    stats_out,all_promoted_out,lower,air_csr_request_flags());
 }
 
 static inline int air_ssa_run_canonical_borrowed(const AirFunction *f,

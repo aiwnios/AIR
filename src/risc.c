@@ -51,7 +51,7 @@ int air_codegen_risc(int rv, AirFunction *f, AirAllocation *a, AirMachineCode *o
  * and its relocations intact until the entire candidate has succeeded. */
 static void risc_cross_try_mode(int rv, const AirFunction *f, const AirAllocation *base,
                                 AirMachineCode *out, AirRelocs *relocs, int force,
-                                AirPassState *ps) {
+                                AirPassState *ps,AirCsrRequestFlags csr_flags) {
   if (!f->nvars || f->nb < 2 || f->nb > 2048 || f->nvars > 1024)
     return;
   if (!force && (!f->is_aot || !air_native_cross_enabled(f,AIR_OPT_FEATURE_CROSS_SSA,"AIR_CROSS_SSA") ||
@@ -113,7 +113,7 @@ static void risc_cross_try_mode(int rv, const AirFunction *f, const AirAllocatio
       }
     }
   }
-  if (!air_cross_build_slots(&x, &scheduled, &request, simd, 1)) goto done;
+  if (!air_cross_build_slots_flags(&x,&scheduled,&request,simd,1,csr_flags)) goto done;
   if (!air_cross_lower(&x, &l) || !l.out.nvars || l.out.nvars > 1024 ||
       l.out.nb > 2048 || !air_reserve_values(&l.out, &a)) goto done;
   for (unsigned b = 0; b < l.out.nb; ++b)
@@ -163,8 +163,8 @@ done:
 }
 
 static void risc_cross_try(int rv, const AirFunction *f, const AirAllocation *base,
-                           AirMachineCode *out, AirRelocs *relocs, AirPassState *ps) {
-  risc_cross_try_mode(rv, f, base, out, relocs, 0, ps);
+                           AirMachineCode *out, AirRelocs *relocs, AirPassState *ps,AirCsrRequestFlags csr_flags) {
+  risc_cross_try_mode(rv, f, base, out, relocs, 0, ps,csr_flags);
 }
 
 /* AirLoopInfo-backed LICM for AArch64 and RV64 (scales beyond 64 blocks).
@@ -253,17 +253,17 @@ int air_codegen_risc_cross(AirFunction *f, AirAllocation *a, AirMachineCode *out
     if (f->v[i].op == AIR_NOP)
       air_make_nop(&f->v[i]);
   int ok = air_codegen_risc(0, f, a, out, relocs, error);
-  if (ok) risc_cross_try_mode(0, f, a, out, relocs, 1, NULL);
+  if (ok) risc_cross_try_mode(0, f, a, out, relocs, 1, NULL,air_csr_request_flags());
   return ok;
 }
 
-int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
+int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error,AirCsrRequestFlags csr_flags) {
   (void)air_rewrite_loop_idioms(f);
   AirFunction canon_fn = {0};
   int have_canon = 0;
   if (f->is_aot) {
     AirSsaOptConfig cfg = air_ssa_opt_config_default();
-    if (air_ssa_run_canonical(f, &cfg, &canon_fn, NULL)) {
+    if (air_ssa_run_canonical_mapped_flags(f,&cfg,NULL,NULL,&canon_fn,NULL,NULL,NULL,csr_flags)) {
       f = &canon_fn;
       have_canon = 1;
     }
@@ -344,7 +344,7 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
             stats.cert_edges_skipped, stats.blocks_scheduled, stats.blocks_reordered);
   if (ok) ok = air_codegen_risc(rv, f, &a, out, relocs, error);
   else air_compile_fail(error, "RISC optimization or scheduling failed", 0);
-  if (ok) risc_cross_try(rv, f, &a, out, relocs, &ps);
+  if (ok) risc_cross_try(rv, f, &a, out, relocs, &ps,csr_flags);
   air_ps_trace_summary(&ps, "risc");
   air_pass_state_dispose(&ps);
   if (loop_copied) air_loop_opt_copy_end(&loop_copy);
