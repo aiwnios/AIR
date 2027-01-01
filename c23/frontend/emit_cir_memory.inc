@@ -2,6 +2,7 @@
    including in freestanding translation units. Dynamic bulk copy/set uses
    exact 8-byte chunks at unaligned AMD64 addresses and then byte tails. */
 #include "memory_builtin.h"
+#include "air/mem_policy.h"
 static CV cmemload(CL *c,Type *t,CV base,CV offset,SrcLoc at){
   CV p=cptroff(c,base,offset,at);
   return cload(c,t,p,at);
@@ -174,10 +175,7 @@ static CV cclear_padding(CL *c,const Expr *e){
 /* The runtime profile is deliberately separate from ordinary builtin name
    recognition. At this point the actual C arguments have each run once.
    Standard ELF symbols allow a freestanding client to supply one or all. */
-static CV cmemory_runtime(CL *c,MemBuiltin op,CV a,CV b,CV n,SrcLoc at){
-  static const char *const names[]={
-    [BM_COPY]="memcpy",[BM_MOVE]="memmove",[BM_SET]="memset",[BM_CMP]="memcmp",
-    [BM_STRLEN]="strlen",[BM_CHR]="memchr"};
+static CV cmemory_runtime_symbol(CL *c,MemBuiltin op,const char *sym,CV a,CV b,CV n,SrcLoc at){
   unsigned argc=op==BM_STRLEN?1:3;
   CirCall *call=cir_call_alloc(argc,0,true);
   call->args[0]=a;call->arg_types[0]=cir_type(c->ptr);
@@ -186,7 +184,17 @@ static CV cmemory_runtime(CL *c,MemBuiltin op,CV a,CV b,CV n,SrcLoc at){
     call->args[2]=n;call->arg_types[2]=cir_type(c->u64);
   }
   Type *ret=op==BM_STRLEN?c->u64:op==BM_CMP?c->sint:c->ptr;
-  return ci(c,(CirInst){.op=CIR_CALL,.type=cir_type(ret),.loc=at,.sym=names[op],.call=call});
+  return ci(c,(CirInst){.op=CIR_CALL,.type=cir_type(ret),.loc=at,.sym=sym,.call=call});
+}
+static CV cmemory_runtime(CL *c,MemBuiltin op,CV a,CV b,CV n,SrcLoc at){
+  static const char *const names[]={
+    [BM_COPY]="memcpy",[BM_MOVE]="memmove",[BM_SET]="memset",[BM_CMP]="memcmp",
+    [BM_STRLEN]="strlen",[BM_CHR]="memchr"};
+  return cmemory_runtime_symbol(c,op,names[op],a,b,n,at);
+}
+static CV cmemory_native_runtime(CL *c,MemBuiltin op,CV a,CV b,CV n,SrcLoc at){
+  const char *sym=op==BM_COPY?"__aircc_memcpy_v1":op==BM_MOVE?"__aircc_memmove_v1":"__aircc_memset_v1";
+  return cmemory_runtime_symbol(c,op,sym,a,b,n,at);
 }
 /* For overlapping memmove even an offset of one byte is legal. Unlike
    CIR_COPY, this explicitly snapshots every source byte before *any* store.
@@ -269,7 +277,20 @@ static CV cmemory_builtin(CL *c,const Expr *e){
   }
   if(c->m->freestanding_memory&&op!=BM_COPY_INLINE&&op!=BM_SET_INLINE)
     return cmemory_runtime(c,(MemBuiltin)op,a,b,n,at);
+  bool private_runtime=(c->m->memory_builtin_policy&CIR_MEMORY_NATIVE_RUNTIME)&&
+     (op==BM_COPY||op==BM_MOVE||op==BM_SET)&&
+     c->fn&&!c->fn->type->ms_abi&&!c->fn->type->preserve_none;
+  if(private_runtime&&known&&size>=AIR_MEM_BULK_RUNTIME_MIN){
+    (void)cmemory_native_runtime(c,(MemBuiltin)op,a,b,n,at);return a;
+  }
   CB done=cblock(c);
+  if(private_runtime&&!known){
+    CB invoke=cblock(c),inline_path=cblock(c);
+    CV large=cbinary(c,X_GE,c->u64,n,cint(c,c->u64,AIR_MEM_BULK_RUNTIME_MIN,at),at);
+    cbranch(c,large,invoke,inline_path,at);cplace(c,invoke,at);
+    (void)cmemory_native_runtime(c,(MemBuiltin)op,a,b,n,at);
+    cjump(c,done,at);cplace(c,inline_path,at);
+  }
   if(op==BM_MOVE){
     CB forward=cblock(c),back=cblock(c);
     /* Compare integer address representations, not unrelated C pointers.

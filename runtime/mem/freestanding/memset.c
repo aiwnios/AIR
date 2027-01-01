@@ -16,26 +16,7 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
-/* Adapted from Cosmopolitan libc/intrin/memset.c. Capture the caller's
-   low byte; the head/tail stores may overlap but are always inside [p,p+n).
-   Do not assume a process-wide cache-size policy for a freestanding client. */
+/* Shared baseline kernel, without dynamic CPU state. */
 #include <stddef.h>
-#include <stdint.h>
-#include <emmintrin.h>
-void *memset(void *dst,int c,size_t n){
-  unsigned char *p=dst,byte=(unsigned char)c;
-  if(n<=16){
-    uint64_t word=(uint64_t)byte*UINT64_C(0x0101010101010101);
-    if(n>=8){__builtin_memcpy(p,&word,8);__builtin_memcpy(p+n-8,&word,8);}
-    else if(n>=4){__builtin_memcpy(p,&word,4);__builtin_memcpy(p+n-4,&word,4);}
-    else if(n>=2){__builtin_memcpy(p,&word,2);__builtin_memcpy(p+n-2,&word,2);}
-    else if(n)p[0]=byte;
-  }else{
-    __m128i v=_mm_set1_epi8((char)byte);
-    while(n>32){n-=32;_mm_storeu_si128((__m128i_u*)(p+n),v);
-                        _mm_storeu_si128((__m128i_u*)(p+n+16),v);}
-    _mm_storeu_si128((__m128i_u*)p,v);
-    if(n>16)_mm_storeu_si128((__m128i_u*)(p+n-16),v);
-  }
-  return dst;
-}
+extern void *air_memset_sse2(void *,int,size_t);
+void *memset(void *d,int c,size_t n){return air_memset_sse2(d,c,n);}

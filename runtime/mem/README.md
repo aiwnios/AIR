@@ -25,3 +25,21 @@ otherwise, so `-mno-sse` removes the SIMD paths. Large transfers use
 Consumers link `air_freestanding_mem` and call `air_mem*`; defining
 `AIR_FREESTANDING_STD_SYMBOLS` also provides the standard libc spellings for
 a no-libc link.
+
+## AIRcc private bulk runtime
+
+`--air-native-bulk-memory-runtime` opts into private, hidden compiler ABI
+symbols `__aircc_memcpy_v1`, `__aircc_memmove_v1` and `__aircc_memset_v1` for
+explicit non-inline memory builtins of at least `AIR_MEM_BULK_RUNTIME_MIN`
+(128 KiB). Dynamic sizes branch before access; zero and smaller sizes
+remain in the existing inline implementation. Add `--air-native-bulk-memory`
+for target-legal AVX2/AVX512 inline chunks. Pass the runtime option at the
+separate link step too; the native driver locates the packaged
+`libaircc-native-memory.a` beside aircc or in its libexec directory. This
+private archive uses the same dispatcher/kernels and CPU probe as AIR::mem;
+it has no standard libc symbol definitions. It is not automatically linked
+and does not change ordinary C calls. A no-libc native executable may
+explicitly request this private runtime and supply its own entry point.
+The strict `--air-freestanding-memory` standard-symbol archive remains a
+separate, independently overridable no-CPU-state baseline; compatible
+common kernel objects are shared but strict scalar scan semantics remain.

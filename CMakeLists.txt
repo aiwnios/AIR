@@ -36,25 +36,39 @@ target_include_directories(air_headers INTERFACE
 target_compile_features(air_headers INTERFACE c_std_11)
 add_library(AIR::headers ALIAS air_headers)
 
-# Freestanding memory primitives: musl scalar baseline, musl x86-64 asm and
-# our AVX2 path behind one air_cpu_features() dispatcher.
-add_library(air_freestanding_mem STATIC
+# Common baseline kernels and ISA-dispatched private runtime use the same
+# sources/objects. The packaged standard-symbol archive may select only
+# baseline objects, retaining no CPU-feature state and strict scan semantics.
+add_library(air_mem_common_obj OBJECT
+  runtime/mem/scalar/cosmo/memmove.c
+  runtime/mem/scalar/strcmp.c
+  runtime/mem/scalar/strncmp.c
+  runtime/mem/_sse2/memcpy.s
+  runtime/mem/_sse2/memset.s
+  runtime/mem/_sse2/available.c
+  runtime/mem/_sse2/scan.c)
+add_library(air_mem_dispatch_obj OBJECT
   runtime/mem/dispatcher.c
   runtime/mem/scalar/memcpy.c
   runtime/mem/scalar/memmove.c
   runtime/mem/scalar/memset.c
   runtime/mem/scalar/memcmp.c
   runtime/mem/scalar/strlen.c
-  runtime/mem/scalar/strcmp.c
-  runtime/mem/scalar/strncmp.c
   runtime/mem/scalar/memchr.c
-  runtime/mem/scalar/cosmo/memmove.c
-  runtime/mem/_sse2/memcpy.s
-  runtime/mem/_sse2/memset.s
-  runtime/mem/_sse2/available.c
-  runtime/mem/_sse2/scan.c
   runtime/mem/_avx2/mem.c
   runtime/mem/_avx2/scan.c)
+foreach(mem_obj air_mem_common_obj air_mem_dispatch_obj)
+  target_link_libraries(${mem_obj} PRIVATE AIR::headers)
+  set_target_properties(${mem_obj} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    target_compile_options(${mem_obj} PRIVATE -march=x86-64 -mno-avx -msse2 -ffreestanding
+      -fno-builtin -fno-stack-protector -fno-lto
+      $<$<C_COMPILER_ID:GNU>:-fno-tree-loop-distribute-patterns>)
+  endif()
+endforeach()
+add_library(air_freestanding_mem STATIC
+  $<TARGET_OBJECTS:air_mem_common_obj>
+  $<TARGET_OBJECTS:air_mem_dispatch_obj>)
 target_link_libraries(air_freestanding_mem PUBLIC AIR::headers)
 set_property(SOURCE
   runtime/mem/scalar/memcpy.c runtime/mem/scalar/memmove.c
@@ -838,6 +852,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_started_fill COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/started_fill.py"
         "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+      add_test(NAME air_c23_native_bulk_runtime COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_bulk_runtime.py"
+        "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}" "$<TARGET_FILE:aircc_native_memory>")
     endif()
     add_test(NAME air_c23_native_memory_builtins COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/memory-native/check.sh"

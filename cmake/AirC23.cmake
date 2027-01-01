@@ -182,7 +182,7 @@ set_target_properties(aircc_pgo PROPERTIES OUTPUT_NAME "aircc-pgo" POSITION_INDE
 target_include_directories(aircc_pgo PRIVATE include)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
   add_library(aircc_memory STATIC
-    runtime/mem/scalar/cosmo/memmove.c
+    $<TARGET_OBJECTS:air_mem_common_obj>
     runtime/mem/freestanding/memcpy.c runtime/mem/freestanding/abi_memmove.c
     runtime/mem/freestanding/memset.c runtime/mem/freestanding/memcmp.c
     runtime/mem/freestanding/strlen.c runtime/mem/freestanding/memchr.c
@@ -191,7 +191,18 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
   target_compile_options(aircc_memory PRIVATE -O2 -march=x86-64 -mno-avx -msse2 -ffreestanding
     -fno-builtin -fno-stack-protector -fno-lto
     $<$<C_COMPILER_ID:GNU>:-fno-tree-loop-distribute-patterns>)
-  add_dependencies(aircc airc23-fe aircc_headers aircc_posit aircc_memory aircc_pgo)
+  # No standard libc spellings in this archive. Host libc remains in charge
+  # of ordinary calls; explicit bulk builtins can request private symbols.
+  add_library(aircc_native_memory STATIC
+    $<TARGET_OBJECTS:air_mem_common_obj>
+    $<TARGET_OBJECTS:air_mem_dispatch_obj>
+    runtime/mem/native_abi.c src/cpu.c)
+  set_target_properties(aircc_native_memory PROPERTIES OUTPUT_NAME "aircc-native-memory" POSITION_INDEPENDENT_CODE ON)
+  target_link_libraries(aircc_native_memory PRIVATE AIR::headers)
+  target_compile_options(aircc_native_memory PRIVATE -O2 -march=x86-64 -mno-avx -msse2 -ffreestanding
+    -fno-builtin -fno-stack-protector -fno-lto
+    $<$<C_COMPILER_ID:GNU>:-fno-tree-loop-distribute-patterns>)
+  add_dependencies(aircc airc23-fe aircc_headers aircc_posit aircc_memory aircc_native_memory aircc_pgo)
 else()
   message(STATUS "aircc-memory: skipped (SSE2 x86-64 implementation); host libc is used")
   add_dependencies(aircc airc23-fe aircc_headers aircc_posit aircc_pgo)
@@ -437,6 +448,6 @@ install(TARGETS airc23-fe RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c
 install(TARGETS aircc_sanitize ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23")
 install(TARGETS aircc_posit ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23")
 if(TARGET aircc_memory)
-  install(TARGETS aircc_memory ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23" COMPONENT aircc-freestanding-memory)
+  install(TARGETS aircc_memory aircc_native_memory ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23" COMPONENT aircc-freestanding-memory)
 endif()
 install(DIRECTORY "${AIRC23_SRC}/include" DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23")
