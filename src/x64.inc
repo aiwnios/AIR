@@ -71,9 +71,15 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
     AirFlow *bg = NULL;
     const AirAaFacts *bfa = NULL;
     int repeat_total=!AIR_X64_WIN64&&air_aa_repeated_total_call(f);
+    if(!AIR_X64_WIN64&&!(f->x64_opt_flags&AIR_X64_OPT_NO_CFG_CLEANUP)&&
+       f->nb>=2&&air_aa_has_scalar_total_call(f))
+      for(unsigned b=0;b<f->nb;b++)if(air_block_has_backedge(&f->block[b],b)){
+        cfg.enable_total_call_licm=1;break;
+      }
+    int call_worth=repeat_total||cfg.enable_total_call_licm;
     if ((f->nb >= 2u||repeat_total) && f->nb <= 4096u && f->nv <= 32768u && air_ssa_can_build(f)) {
-      int worth = (f->nvars > 0)||repeat_total;
-      if (!worth) {
+      int worth = f->nb>=2u&&f->nvars>0;
+      if (!worth&&f->nb>=2u) {
         for (unsigned i = 0; i < f->nv; ++i) {
           AirOp op = f->v[i].op;
           if (op == AIR_LOAD || op == AIR_STORE) {
@@ -82,7 +88,8 @@ static int x64_entry_impl(AirFunction *f, AirMachineCode *out, AirRelocs *relocs
           }
         }
       }
-      if (worth) {
+      cfg.require_total_call_win=!worth&&call_worth;
+      if (worth||call_worth) {
         bg = air_ps_flow_mode(&pre_ps, 0);
         if (bg && (cfg.enable_mem_opt || cfg.enable_licm_loads))
         bfa = air_ps_aa(&pre_ps);

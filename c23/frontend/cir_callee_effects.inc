@@ -58,6 +58,7 @@ static bool cir_eff_abi_scalar(CirType t) {
 }
 static bool cir_eff_same_scalar(CirType a,CirType b) {
   return cir_eff_abi_scalar(a)&&cir_eff_abi_scalar(b)&&a.bits==b.bits&&
+    a.size==b.size&&a.abi==b.abi&&a.align==b.align&&
     ((a.flags^b.flags)&(CIR_UNSIGNED|CIR_BOOL))==0;
 }
 static bool cir_eff_call_signature(const CirCalleeEffects *e,const CirInst *i) {
@@ -81,6 +82,7 @@ static bool cir_eff_total_dag(const CirCalleeEffects *e,const CirFn *fn) {
   enum { NO_VALUE, INT_VALUE, LOCAL_VALUE };
   uint8_t kind[256]={0},width[256]={0},loc[256]={0},known[256]={0};
   uint64_t bits[256]={0},init[16]={0};
+  CirType local_type[64]={{0}};
   unsigned reachable=1,nlocals=0;
 #define EFF_INT(id) ((id)>0&&(id)<fn->next_id&&kind[(id)]==INT_VALUE)
   for(unsigned b=0;b<fn->len;b++){
@@ -118,7 +120,13 @@ static bool cir_eff_total_dag(const CirCalleeEffects *e,const CirFn *fn) {
       if(i->op==CIR_LOAD||i->op==CIR_STORE){
         CirId a=i->a;
         if(!a||a>=fn->next_id||kind[a]!=LOCAL_VALUE||
-           !cir_eff_scalar(i->type)||i->type.size!=width[a])return false;
+           !cir_eff_scalar(i->type)||i->type.size!=width[a]||
+           i->type.bits!=i->type.size*8u)return false;
+        /* No representation reinterpretation or indeterminate padding:
+           every direct access must have the same complete scalar type. */
+        CirType *home=&local_type[loc[a]];
+        if(home->kind==CIR_VOID)*home=i->type;
+        else if(!cir_type_identical(*home,i->type))return false;
         uint64_t bit=UINT64_C(1)<<loc[a];
         if(i->op==CIR_STORE){
           if(id||!EFF_INT(i->b)||width[i->b]!=i->type.bits)return false;
@@ -131,7 +139,8 @@ static bool cir_eff_total_dag(const CirCalleeEffects *e,const CirFn *fn) {
         case CIR_PARAM: if(i->imm>=fn->nparams||
            !cir_eff_same_scalar(i->type,fn->params[i->imm]))return false;break;
         case CIR_CONST:
-          if((i->type.flags&CIR_UNSIGNED)||i->imm<(UINT64_C(1)<<(i->type.bits-1))){
+          if((i->type.bits==64||!(i->imm>>i->type.bits))&&
+             ((i->type.flags&CIR_UNSIGNED)||i->imm<(UINT64_C(1)<<(i->type.bits-1)))){
             known[id]=1;bits[id]=i->imm;
           }
           break;

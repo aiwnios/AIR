@@ -2146,11 +2146,108 @@ static void test_spl_terminal_store_literal(void) {
 #endif
 }
 
+static void test_certified_call_cse(void) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U32},
+    {.op=AIR_IMM,.type=AIR_I32,.imm=13},
+    {.op=AIR_COPY,.type=AIR_U32,.a=1},
+    {.op=AIR_CALL,.type=AIR_U32,.aux=0},
+    {.op=AIR_IMM,.type=AIR_I32,.imm=13},
+    {.op=AIR_COPY,.type=AIR_U32,.a=4},
+    {.op=AIR_CALL,.type=AIR_U32,.aux=1},
+    {.op=AIR_ADD,.type=AIR_U32,.a=3,.b=6}
+  };
+  AirBlock b[]={{.end=8,.exit=AIR_RET,.result=7}};
+  AirCall c[]={{.is_short=1,.short_data_idx=0,.arg_start=0,.nargs=2},
+               {.is_short=1,.short_data_idx=0,.arg_start=2,.nargs=2}};
+  AirCallArg a[]={{.val=0},{.val=2},{.val=0},{.val=5}};
+  AirCallEffect effects[2];
+  uint8_t pf[1]={0};
+  AirFunction f={AIR_LITERAL(v,b),.argc=1,.param_f64=pf,.is_aot=1,
+    .calls=c,.ncalls=2,.callcap=2,.call_args=a,.ncall_args=4,.call_argcap=4,
+    .call_effects=effects,.ncall_effects=2,.call_effect_cap=2};
+  for(unsigned mode=0;mode<3;mode++){
+    unsigned flags=AIR_CALL_EFF_PURE|AIR_CALL_EFF_READONLY;
+    if(mode)flags|=AIR_CALL_EFF_READNONE|AIR_CALL_EFF_TOTAL;
+    effects[0].flags=effects[1].flags=flags;
+    effects[0].nocapture_args=effects[1].nocapture_args=0;
+    effects[0].readonly_args=effects[1].readonly_args=0;
+    if(mode==2)c[1].short_data_idx=1;
+    AirFunction out={0};AirSsaOptStats st={0};
+    assert(air_valid(&f));
+    int hit=air_ssa_run_canonical(&f,NULL,&out,&st);
+    assert(hit==(mode==1));
+    if(hit){
+      assert(st.pure_call_cse==1&&count_op(&out,AIR_CALL)==1&&out.ncalls==1);
+      assert(air_aa_call_is_scalar_total(&out,0)&&air_valid(&out));
+      air_ssa_destroy_free(&out);
+    }
+  }
+}
+
+/* A top-tested loop's call must stay off its zero-trip bypass. Exact
+ * first-visit pure guard/merge reused from SPL; the sole surviving call
+ * is outside the cyclic region and retains its effect/argument record. */
+static void test_certified_call_guarded_loop(void) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64},
+    {.op=AIR_VSET,.type=AIR_U64,.a=0,.imm=0},
+    {.op=AIR_VSET,.type=AIR_U64,.a=1,.imm=1},
+    {.op=AIR_VSET,.type=AIR_U64,.a=2,.imm=2},
+    {.op=AIR_VSET,.type=AIR_U64,.a=2,.imm=3},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=2},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=1},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.a=7,.b=8,.aux=AIR_CC_UGE},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=0},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=7},
+    {.op=AIR_CALL,.type=AIR_U64,.aux=0},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=3},
+    {.op=AIR_ADD,.type=AIR_U64,.a=12,.b=13},
+    {.op=AIR_VSET,.type=AIR_U64,.a=14,.imm=3},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=2},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=1},
+    {.op=AIR_ADD,.type=AIR_U64,.a=16,.b=17},
+    {.op=AIR_VSET,.type=AIR_U64,.a=18,.imm=2},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=3}
+  };
+  AirBlock b[]={
+    {.start=0,.end=7,.exit=AIR_JMP,.target=1},
+    {.start=7,.end=10,.exit=AIR_JNZ,.result=9,.target=3},
+    {.start=10,.end=20,.exit=AIR_JMP,.target=1},
+    {.start=20,.end=21,.exit=AIR_RET,.result=20}
+  };
+  AirVar vars[4]={{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64}};
+  AirCall c={.is_short=1,.short_data_idx=0,.nargs=2};
+  AirCallArg a[]={{.val=10},{.val=11}};
+  AirCallEffect eff={0};uint8_t pf[2]={0};
+  AirFunction f={AIR_LITERAL(v,b),.argc=2,.param_f64=pf,.is_aot=1,.vars=vars,.nvars=4,.varcap=4,
+    .calls=&c,.ncalls=1,.callcap=1,.call_args=a,.ncall_args=2,.call_argcap=2,
+    .call_effects=&eff,.ncall_effects=1,.call_effect_cap=1};
+  for(unsigned mode=0;mode<2;mode++){
+    eff.flags=AIR_CALL_EFF_READONLY|(mode?(AIR_CALL_EFF_READNONE|AIR_CALL_EFF_TOTAL):0);
+    AirSsaOptConfig cfg={.max_rounds=1,.enable_total_call_licm=1};
+    AirFunction out={0};AirSsaOptStats st={0};
+    assert(air_valid(&f));
+    assert(air_ssa_run_canonical(&f,&cfg,&out,&st)==(int)mode);
+    if(mode){
+      assert(st.pure_call_hoists==1&&out.ncalls==1&&count_op(&out,AIR_CALL)==1);
+      assert(air_aa_call_is_scalar_total(&out,0)&&air_valid(&out));
+      AirFlow g={0};assert(air_flow_build(&out,&g,NULL,0)&&air_flow_index(&g));
+      for(unsigned j=0;j<out.nv;j++)if(out.v[j].op==AIR_CALL)assert(!g.cyclic[g.block[j]]);
+      air_flow_free(&g);air_ssa_destroy_free(&out);
+    }
+  }
+}
+
 int main(void) {
   /* The pre-PRE positional config must not inadvertently enable the new
    * opt-in option when a consumer rebuilds with the installed header. */
   AirSsaOptConfig legacy = {2, 1, 1, 1, 1, 1, 1};
   assert(legacy.enable_frame_loop_cells == 1 && !legacy.enable_spl_mem_pre);
+  test_certified_call_cse();
+  test_certified_call_guarded_loop();
   test_spl_terminal_store_literal();
   test_spl_loop_memory_pre();
   test_spl_nested_loop_memory_pre();

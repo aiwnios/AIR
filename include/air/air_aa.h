@@ -213,11 +213,16 @@ static inline int air_aa_call_is_scalar_total(const AirFunction *f,unsigned ci) 
     !c->is_self_tail&&!c->is_sibling_tail&&!c->musttail&&!c->x64_private_return&&
     !c->x64_ms_abi&&!c->x64_tls_gd&&!c->x64_preserve_none;
 }
+static inline int air_aa_has_scalar_total_call(const AirFunction *f) {
+  if(!f||!f->call_effects)return 0;
+  for(unsigned i=0;i<f->ncalls&&i<f->ncall_effects;i++)if(air_aa_call_is_scalar_total(f,i))return 1;
+  return 0;
+}
 /* Cheap bounded admission for call-only canonical SSA. The ordinary
  * dominator pass still proves exact operands and scope. */
 static inline int air_aa_repeated_total_call(const AirFunction *f) {
   if(!f||!f->call_effects||f->ncalls<2||f->ncalls>64)return 0;
-  for(unsigned i=0;i<f->ncalls;i++)if(air_aa_call_is_scalar_total(f,i))
+  for(unsigned i=0;i<f->ncalls&&i<f->ncall_effects;i++)if(air_aa_call_is_scalar_total(f,i))
     for(unsigned j=0;j<i;j++)
       if(f->calls[j].short_data_idx==f->calls[i].short_data_idx&&
          f->calls[j].nargs==f->calls[i].nargs&&air_aa_call_is_scalar_total(f,j))return 1;

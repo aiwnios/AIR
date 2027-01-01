@@ -25,6 +25,8 @@ typedef struct {
   int enable_licm_loads;   /* 1 = hoist proven-safe loop-invariant loads */
   int enable_frame_loop_cells; /* explicit native frame cell forwarding trial */
   int enable_spl_mem_pre; /* explicit structured region trial; append for legacy initializers */
+  int enable_total_call_licm; /* entered-only certified scalar calls */
+  int require_total_call_win; /* newly admitted call-only functions */
 } AirSsaOptConfig;
 
 typedef struct {
@@ -44,6 +46,7 @@ typedef struct {
   unsigned frame_loop_cells;
   unsigned spl_mem_pre;
   unsigned spl_mem_loop;
+  unsigned pure_call_cse, pure_call_hoists;
 } AirSsaOptStats;
 
 static inline AirSsaOptConfig air_ssa_opt_config_default(void) {
@@ -760,6 +763,24 @@ static inline int air_ssa_total_call_args(AirSsa *ssa,const AirSsaVal *v,
   return 1;
 }
 
+/* Equal-width integer COPY is a register-bit identity on an argument.
+ * Keep the actual argument's type separately in the call key, so a
+ * different ABI sign/width cannot be equated by walking through it.
+ * This handles CIR's signed-constant to unsigned-argument COPY without
+ * running another sparse solver or inventing a constant representation. */
+static inline AirValueId air_ssa_total_call_key_operand(AirSsa *ssa,AirValueId id,
+    AirValueId *imm_tbl,uint32_t hmask) {
+  for(unsigned n=0;n<3u;n++){
+    const AirSsaVal *v=&ssa->vals[id];
+    if(v->op!=AIR_COPY||v->aux||v->symbol_kind!=AIR_SYMBOL_NONE)break;
+    AirValueId a=air_ssa_root(ssa,v->a);
+    if(!a||ssa->vals[a].dead||!air_int_width(v->type)||
+       air_int_width(v->type)!=air_int_width(ssa->vals[a].type))break;
+    id=a;
+  }
+  return air_ssa_gvn_canon_root_op(ssa,id,imm_tbl,hmask);
+}
+
 static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
   if (!ssa || !ssa->flow.idom || !ssa->nb) return 0;
   const AirFlow *g = &ssa->flow;
@@ -882,9 +903,11 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
         if(total_call){
           key.imm=(uint64_t)(unsigned)ssa->calls[v->call_idx].desc.short_data_idx;
           key.aux=ncall;
-          key.a=ncall>=1?air_ssa_gvn_canon_root_op(ssa,call_args[0],imm_tbl,hmask):0;
-          key.b=ncall>=2?air_ssa_gvn_canon_root_op(ssa,call_args[1],imm_tbl,hmask):0;
-          key.c=ncall>=3?air_ssa_gvn_canon_root_op(ssa,call_args[2],imm_tbl,hmask):0;
+          for(unsigned j=0;j<ncall;j++)
+            key.aux|=(uint32_t)ssa->vals[call_args[j]].type<<(4u+8u*j);
+          key.a=ncall>=1?air_ssa_total_call_key_operand(ssa,call_args[0],imm_tbl,hmask):0;
+          key.b=ncall>=2?air_ssa_total_call_key_operand(ssa,call_args[1],imm_tbl,hmask):0;
+          key.c=ncall>=3?air_ssa_total_call_key_operand(ssa,call_args[2],imm_tbl,hmask):0;
         }
         if (ar == 2 && air_op_commutes(v->op, v->aux) && key.a > key.b) {
           AirValueId t = key.a; key.a = key.b; key.b = t;
@@ -913,6 +936,7 @@ static inline int air_ssa_gvn_pass(AirSsa *ssa, AirSsaOptStats *stats) {
             ssa->vals[leader].vec_bytes == v->vec_bytes &&
             (ssa->vals[leader].block == b ||
              air_ssa_gvn_allow_cross_block(ssa, v))) {
+          if(total_call)stats->pure_call_cse++;
           if(total_call&&getenv("AIR_SSA_PURE_CALL_TRACE"))
             fprintf(stderr,"AIR_PURE_CALL_CSE callee=%u args=%u block=%u leader=%u\n",
               (unsigned)key.imm,ncall,b,ssa->vals[leader].block);
@@ -1581,8 +1605,101 @@ static inline AirBlockId air_ssa_split_preheader(AirSsa *ssa, AirBlockId pre,
   return split;
 }
 
+/* Literal materialization uses the existing LICM machinery. A call
+ * descriptor and its argument slice must be unique before an operand is
+ * replaced by a newly dominating literal. Never mutate a shared slice. */
+static inline int air_ssa_call_operands_unique(const AirSsa *ssa,AirValueId id) {
+  unsigned ci=ssa->vals[id].call_idx;
+  const AirCall *c=&ssa->calls[ci].desc;
+  for(AirValueId j=1;j<=ssa->nvals;j++)
+    if(j!=id&&!ssa->vals[j].dead&&ssa->vals[j].op==AIR_CALL&&ssa->vals[j].call_idx==ci)
+      return 0;
+  for(unsigned j=0;j<ssa->ncalls;j++)if(j!=ci){
+    const AirCall *other=&ssa->calls[j].desc;
+    if(c->nargs&&other->nargs&&c->arg_start<other->arg_start+other->nargs&&
+       other->arg_start<c->arg_start+c->nargs)return 0;
+  }
+  return 1;
+}
+/* Prior instructions in the actual loop entry block must be ordinary
+ * nontrapping scalar work. This is intentionally more restrictive than
+ * the ordinary load/LICM barrier test (notably FP status). */
+static inline int air_ssa_total_call_prefix_safe(const AirSsaVal *v) {
+  if(air_ssa_is_volatile(v)||air_has_side_effect(v->op))return 0;
+  switch(v->op){
+  case AIR_IMM:case AIR_ARG:case AIR_COPY:case AIR_VGET:
+  case AIR_ADD:case AIR_SUB:case AIR_MUL:case AIR_AND:case AIR_OR:case AIR_XOR:
+  case AIR_BNOT:case AIR_NEG:case AIR_SHL:case AIR_SHR:case AIR_SAR:
+  case AIR_ICMP:case AIR_ZERO:case AIR_SEXT:case AIR_ZEXT:case AIR_SELECT:
+    return air_int_width(v->type)!=0||v->type==AIR_BOOL;
+  default:return 0;
+  }
+}
+/* A top-tested loop's predecessor is not an entered path. Reuse the
+ * structured first-visit guard from SPL: its true/false edge is cloned
+ * from the same initial phi operands, an entered-only seed is merged
+ * with a dummy on bypass, then the original header re-tests the same
+ * pure initial condition. Body dominance ensures the dummy cannot be
+ * observed on zero trips. One retained call uses the original descriptor. */
+static inline int air_ssa_total_call_guarded(AirSsa *ssa,AirBlockId h,AirBlockId pre,
+    AirBlockId body,AirValueId id,const AirValueId args[3],unsigned nargs) {
+  AirSplMemGuard guard={0};
+  if(!air_spl_mem_guard_plan(ssa,h,pre,body,&guard))return 0;
+  const AirFlow *g=&ssa->flow;
+  const AirSsaBlock *pb=&ssa->blocks[pre];
+  if(pb->exit==AIR_NEXT?pre+1u!=h:
+     pb->exit==AIR_JMP?pb->target!=h:
+     pb->exit==AIR_JNZ?(pb->target==h)==(pb->target_false==h):1)return 0;
+  unsigned edge=UINT32_MAX;
+  for(unsigned e=g->off[pre];e<g->off[pre+1];e++)if(g->to[e]==h){
+    if(edge!=UINT32_MAX)return 0;
+    edge=e;
+  }
+  if(edge==UINT32_MAX)return 0;
+  /* All editable call argument slices are unique. Guard/merge creation
+     may reallocate SSA values, so preserve the original typed call now. */
+  if(!air_ssa_call_operands_unique(ssa,id))return 0;
+  AirSsaVal call=ssa->vals[id];
+  AirValueId actual[3]={0};
+  for(unsigned j=0;j<nargs;j++){
+    AirValueId a=args[j];
+    if(air_flow_dominates(g,ssa->vals[a].block,pre))actual[j]=a;
+    else if(!air_ssa_is_literal(ssa,a))return 0;
+  }
+  unsigned count=guard.n+nargs+3u; /* guard, literals, call/dummy/phi */
+  if(!air_flow_charge(&ssa->budget,count+5u))return 0;
+  void *p=air_ssa_grow(ssa->vals,&ssa->vcap,ssa->nvals+count+1u,
+                       sizeof *ssa->vals,2u*AIR_MAX_VALUES);
+  if(!p)return 0;
+  ssa->vals=p;
+  p=air_ssa_grow(ssa->phi_args,&ssa->phi_arg_cap,ssa->nphi_args+2u,
+                       sizeof *ssa->phi_args,4u*AIR_MAX_VALUES);
+  if(!p)return 0;
+  ssa->phi_args=p;
+  AirSplMemArm entry={.pred=pre,.edge=edge};
+  /* All failures after CFG mutation abort/discard the canonical trial. */
+  if(!air_spl_mem_guard_blocks(ssa,h,&entry,&guard)||
+     !air_spl_mem_guard_clone(ssa,&guard))return -1;
+  AirValueId dummy=air_ssa_add_inst(ssa,guard.block,(AirSsaVal){.op=AIR_IMM,.type=call.type});
+  for(unsigned j=0;j<nargs;j++){
+    if(!actual[j]){
+      const AirSsaVal *a=&ssa->vals[args[j]];
+      actual[j]=air_ssa_add_inst(ssa,guard.seed,(AirSsaVal){.op=AIR_IMM,.type=a->type,.imm=a->imm});
+      if(!actual[j])return -1;
+    }
+    ssa->call_args[ssa->calls[call.call_idx].desc.arg_start+j].val=actual[j];
+  }
+  call.line=0;call.debug_location=0;
+  AirValueId init=air_ssa_add_inst(ssa,guard.seed,call);
+  AirValueId phi=air_spl_mem_guard_phi(ssa,&guard,call.type,dummy,init);
+  if(!phi)return -1;
+  air_ssa_replace_with(ssa,id,phi);
+  return 1;
+}
+
 static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
-                                    int hoist_loads, AirSsaOptStats *stats) {
+                                    int ordinary, int hoist_loads, int hoist_calls,
+                                    AirSsaOptStats *stats) {
   if (!ssa || !ssa->flow.idom || ssa->nb < 2u) return 0;
   int any_cyclic = 0;
   for (unsigned b = 0; b < ssa->nb; b++) {
@@ -1602,7 +1719,7 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
     return 0;
   }
 
-  int changed = 0, cfg_split = 0;
+  int changed = 0, cfg_split = 0, guard_rebuilt = 0;
   uint32_t epoch = 0;
 
   /* Innermost-to-outermost loop order enables multi-level hoisting automatically! */
@@ -1671,14 +1788,25 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
       }
     }
 
+    AirBlockId guard_body=AIR_FLOW_NONE;
+    if(hoist_calls&&ssa->blocks[h].exit==AIR_JNZ){
+      AirBlockId t=ssa->blocks[h].target,f=ssa->blocks[h].target_false;
+      int ti=t<nb&&in_loop[t]==epoch,fi=f<nb&&in_loop[f]==epoch;
+      if(ti!=fi){
+        AirBlockId b=ti?t:f;
+        if(b!=h&&ssa->flow.roff[b+1u]-ssa->flow.roff[b]==1u&&
+           ssa->flow.from[ssa->flow.roff[b]]==h)guard_body=b;
+      }
+    }
     /* Bound hoisted values per loop to avoid inflating register pressure. */
     unsigned hoist_budget = has_call ? 4u : 8u;
     unsigned hoisted_here = 0;
     AirBlockId dst_pre = lp->preheader_dedicated ? pre : AIR_FLOW_NONE;
 
-    for (uint32_t k = 0; k < lp->block_cnt && hoisted_here < hoist_budget; k++) {
+    for (uint32_t k = 0; k < lp->block_cnt && hoisted_here < hoist_budget && !guard_rebuilt; k++) {
       AirBlockId b = li.blocks[lp->block_off + k];
       int guar_here = (exec_guar[b] == epoch);
+      int call_guar = hoist_calls&&(b==h||b==guard_body); /* actual loop entry, before an exit/branch */
 
       for (AirValueId id = ssa->blocks[b].first_inst;
            id && hoisted_here < hoist_budget;) {
@@ -1690,8 +1818,14 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
         if (guar_here && (air_ssa_is_volatile(v) || air_has_side_effect(v->op)))
           guar_here = 0;
 
+        int call_before=call_guar;
+        if(call_guar&&!air_ssa_total_call_prefix_safe(v))call_guar=0;
+        AirValueId call_args[3]={0};unsigned call_nargs=0;
+        int is_call=hoist_calls&&call_before&&v->op==AIR_CALL&&
+                    air_ssa_total_call_args(ssa,v,call_args,&call_nargs);
         int is_load = (v->op == AIR_LOAD);
-        int cost = is_load ? (hoist_loads ? 4 : -1) : air_ssa_licm_pure_cost(ssa, v);
+        int cost = is_call?8:!ordinary?-1:
+            is_load ? (hoist_loads ? 4 : -1) : air_ssa_licm_pure_cost(ssa, v);
         if (cost < 0) { id = nxt; continue; }
         /* A symbolic/data address is one RIP-relative lea that backends
          * rematerialize at each use. Hoisting it out of a loop that calls
@@ -1706,11 +1840,19 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
         /* Every operand must be defined outside the loop (and dominate preheader). */
         int ar = air_arity(v->op);
         AirValueId ops[3] = {v->a, v->b, v->c};
-        int all_inv = 1;
+        if(is_call){ar=(int)call_nargs;memcpy(ops,call_args,sizeof ops);}
+        int all_inv = 1, need_literal=0;
         for (int o = 0; o < ar; o++) {
           AirValueId r = air_ssa_root(ssa, ops[o]);
           if (!r || ssa->vals[r].dead) { all_inv = 0; break; }
-          if (air_ssa_is_literal(ssa, r)) continue;
+          if (air_ssa_is_literal(ssa, r)) {
+            if(is_call){
+              AirBlockId rb=ssa->vals[r].block;
+              if(rb!=dst_pre&&(rb>=nb||in_loop[rb]==epoch||
+                  !air_flow_dominates(&ssa->flow,rb,pre)))need_literal=1;
+            }
+            continue;
+          }
           AirBlockId rb = ssa->vals[r].block;
           if (rb >= nb || in_loop[rb] == epoch) { all_inv = 0; break; }
           if (rb != dst_pre && !air_flow_dominates(&ssa->flow, rb, pre)) {
@@ -1718,7 +1860,24 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
             break;
           }
         }
-        if (!all_inv) { id = nxt; continue; }
+        if (!all_inv || (is_call&&need_literal&&!air_ssa_call_operands_unique(ssa,id))) {
+          id = nxt; continue;
+        }
+
+        if(is_call&&b==guard_body){
+          /* Ordinary LICM may already have split the old preheader.
+             The original loop/flow snapshot is no longer a guard proof. */
+          if(cfg_split){id=nxt;continue;}
+          int r=air_ssa_total_call_guarded(ssa,h,pre,b,id,call_args,call_nargs);
+          if(r<0){
+            free(in_loop);free(exec_guar);air_loop_info_free(&li);return -1;
+          }
+          if(!r){id=nxt;continue;}
+          stats->pure_call_hoists++;stats->licm_hoists++;stats->licm_splits+=3;
+          if(getenv("AIR_SSA_PURE_CALL_TRACE"))
+            fprintf(stderr,"AIR_PURE_CALL_GUARDED_LICM header=%u body=%u args=%u\n",h,b,call_nargs);
+          changed=1;cfg_split=1;guard_rebuilt=1;break;
+        }
 
         /* Avoid hoisting trivial ADD(x, imm32) or compare-only ops if cheap,
          * unless it feeds a load or another hoisted op; hoist cost >= 1 ops
@@ -1774,7 +1933,8 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
               if (!cloned) { all_inv = 0; break; }
               /* air_ssa_add_inst may realloc ssa->vals; reload v! */
               v = &ssa->vals[id];
-              if (o == 0) v->a = cloned;
+              if(is_call)ssa->call_args[ssa->calls[v->call_idx].desc.arg_start+o].val=cloned;
+              else if (o == 0) v->a = cloned;
               else if (o == 1) v->b = cloned;
               else v->c = cloned;
             }
@@ -1789,6 +1949,11 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
         hoisted_here++;
         stats->licm_hoists++;
         if (is_load) stats->licm_loads++;
+        if(is_call){
+          stats->pure_call_hoists++;
+          if(getenv("AIR_SSA_PURE_CALL_TRACE"))
+            fprintf(stderr,"AIR_PURE_CALL_LICM header=%u entered_pre=%u args=%u\n",h,dst_pre,call_nargs);
+        }
         changed = 1;
         id = nxt;
       }
@@ -1801,8 +1966,8 @@ static inline int air_ssa_licm_pass(AirSsa *ssa, const AirAaFacts *fa,
   free(in_loop);
   free(exec_guar);
   air_loop_info_free(&li);
-  if (cfg_split) {
-    if (!air_ssa_rebuild_flow(ssa)) return 0;
+  if (cfg_split&&!guard_rebuilt) {
+    if (!air_ssa_rebuild_flow(ssa)) return -1;
   }
   if (changed) { ssa->uses_valid = 0; ssa->pruned_clean = 0; }
   return changed;
@@ -2186,10 +2351,11 @@ static inline int air_ssa_optimize_borrowed_impl(AirSsa *ssa,
 
   int any_changed = 0;
   int skip_local_only = (ssa->borrowed_flow && ssa->promoted_slots == 0);
+  int repeat_total=air_aa_repeated_total_call(ssa->src);
   int run_sccp = c.enable_sccp && (!skip_local_only || interval_trial);
-  int run_gvn = c.enable_gvn && (!skip_local_only||air_aa_repeated_total_call(ssa->src));
+  int run_gvn = c.enable_gvn && (!skip_local_only||repeat_total);
   int run_mem = c.enable_mem_opt;
-  int run_licm = c.enable_licm;
+  int run_licm = c.enable_licm||c.enable_total_call_licm;
   for (unsigned r = 0; r < c.max_rounds; r++) {
     /* Do not carry the sealed prune witness through another pass. */
     if (freshly_pruned) *freshly_pruned = 0;
@@ -2257,9 +2423,14 @@ static inline int air_ssa_optimize_borrowed_impl(AirSsa *ssa,
       round_changed |= c_range;
     }
 
-    if (c.enable_licm && (run_licm || c_sccp || c_gvn || c_mem || c_range)) {
-      c_licm = air_ssa_licm_pass(ssa, fa_ptr,
-                                 c.enable_licm_loads, &st);
+    if ((c.enable_licm||c.enable_total_call_licm) && (run_licm || c_sccp || c_gvn || c_mem || c_range)) {
+      c_licm = air_ssa_licm_pass(ssa, fa_ptr,c.enable_licm,
+                                 c.enable_licm_loads,c.enable_total_call_licm,&st);
+      if(c_licm<0){
+        if(own_fa)air_aa_facts_dispose(&fa_local);
+        if(stats_out)*stats_out=st;
+        return 0;
+      }
       round_changed |= c_licm;
     }
 
@@ -2282,7 +2453,7 @@ static inline int air_ssa_optimize_borrowed_impl(AirSsa *ssa,
       run_sccp = c.enable_sccp && d_consts;
       run_gvn  = c.enable_gvn  && d_fwd_hoist;
       run_mem  = c.enable_mem_opt && (st.licm_hoists != pre.licm_hoists);
-      run_licm = c.enable_licm && (st.licm_splits != pre.licm_splits);
+      run_licm = (c.enable_licm||c.enable_total_call_licm) && (st.licm_splits != pre.licm_splits);
       if (!run_sccp && !run_gvn && !run_mem && !run_licm) break;
     } else {
       break;
@@ -2377,7 +2548,10 @@ static inline int air_ssa_run_canonical_mapped(const AirFunction *f,
   int cross_win = (st.sccp_consts || st.sccp_branches || st.sccp_phis ||
                    st.gvn_reused || st.mem_loads_fwd || st.mem_store_to_load ||
                    st.mem_stores_dead || st.licm_hoists || st.interval_guards);
-  if (!changed || !cross_win || ((!f->skip_verify || st.interval_guards || st.frame_loop_cells || st.spl_mem_pre) && !air_ssa_verify(&ssa))) {
+  if (!changed || !cross_win ||
+      (cfg&&cfg->require_total_call_win&&!st.pure_call_cse&&!st.pure_call_hoists)||
+      ((!f->skip_verify || st.interval_guards || st.frame_loop_cells || st.spl_mem_pre ||
+          st.pure_call_cse || st.pure_call_hoists) && !air_ssa_verify(&ssa))) {
     air_ssa_free(&ssa);
     return 0;
   }
@@ -2427,6 +2601,9 @@ static inline int air_ssa_run_canonical_mapped(const AirFunction *f,
   if (st.spl_mem_pre && getenv("AIR_SSA_SPL_MEM_PRE_TRACE"))
     fprintf(stderr, "SSA_SPL_MEM_PRE loads=%u loop=%u blocks=%u->%u homes=%u->%u\n",
             st.spl_mem_pre, st.spl_mem_loop, f->nb, out->nb, f->nvars, out->nvars);
+  if((st.pure_call_cse||st.pure_call_hoists)&&getenv("AIR_SSA_PURE_CALL_TRACE"))
+    fprintf(stderr,"AIR_PURE_CALL_ACCEPT cse=%u licm=%u calls=%u->%u blocks=%u->%u\n",
+       st.pure_call_cse,st.pure_call_hoists,f->ncalls,out->ncalls,f->nb,out->nb);
   if (stats_out) *stats_out = st;
   if (lower && !ssa.borrowed_flow) {
     lower->owned = ssa.flow;

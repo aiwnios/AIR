@@ -1068,8 +1068,11 @@ static inline int air_spl_mem_guard_blocks(AirSsa *ssa,AirBlockId h,
   else return 0;
   return air_ssa_rebuild_flow(ssa);
 }
-static inline AirValueId air_spl_mem_guard_emit(AirSsa *ssa,AirSplMemGuard *p,
-    AirSsaVal load,AirSplMemRemat *remat) {
+/* Shared first-visit pure guard cloning and guarded seed phi. The
+ * caller supplies exactly one value on the entered edge (memory read or
+ * certified call), never on the bypass. Keep the existing guard CFG and
+ * phi remap as the sole implementation. */
+static inline int air_spl_mem_guard_clone(AirSsa *ssa,AirSplMemGuard *p) {
   for (unsigned k=0;k<p->n;k++) {
     AirSsaVal v=ssa->vals[p->id[k]];int ar=air_arity(v.op);
     if (ar>=1) v.a=air_spl_mem_guard_value(p,p->operand[k][0]);
@@ -1077,15 +1080,26 @@ static inline AirValueId air_spl_mem_guard_emit(AirSsa *ssa,AirSplMemGuard *p,
     if (ar>=3) v.c=air_spl_mem_guard_value(p,p->operand[k][2]);
     v.orig_id=0;v.line=0;v.debug_location=0;
     p->made[k]=air_ssa_add_inst(ssa,p->block,v);
+    if(!p->made[k])return 0;
   }
   ssa->blocks[p->block].result=air_spl_mem_guard_value(p,p->cond);
-  AirValueId dummy=air_ssa_add_inst(ssa,p->block,(AirSsaVal){.op=AIR_IMM,.type=load.type,.imm=0});
-  AirValueId init=air_spl_mem_emit_load(ssa,p->seed,load,remat);
+  return ssa->blocks[p->block].result!=0;
+}
+static inline AirValueId air_spl_mem_guard_phi(AirSsa *ssa,const AirSplMemGuard *p,
+    AirType type,AirValueId dummy,AirValueId init) {
+  if(!dummy||!init)return 0;
   unsigned e=ssa->flow.off[p->block]+(p->enter_true?0u:1u);
   if (ssa->flow.to[e]!=p->merge || ssa->flow.to[ssa->flow.off[p->seed]]!=p->merge) return 0;
   AirSplMemPhi merge={.join=p->merge,.pred={p->block,p->seed},
     .edge={e,ssa->flow.off[p->seed]},.value={dummy,init}};
-  return air_spl_mem_emit_phi(ssa,load.type,&merge);
+  return air_spl_mem_emit_phi(ssa,type,&merge);
+}
+static inline AirValueId air_spl_mem_guard_emit(AirSsa *ssa,AirSplMemGuard *p,
+    AirSsaVal load,AirSplMemRemat *remat) {
+  if(!air_spl_mem_guard_clone(ssa,p))return 0;
+  AirValueId dummy=air_ssa_add_inst(ssa,p->block,(AirSsaVal){.op=AIR_IMM,.type=load.type,.imm=0});
+  AirValueId init=air_spl_mem_emit_load(ssa,p->seed,load,remat);
+  return air_spl_mem_guard_phi(ssa,p,load.type,dummy,init);
 }
 
 /* A top-tested returning series begins at the unique body successor.
