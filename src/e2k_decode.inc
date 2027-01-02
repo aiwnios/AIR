@@ -41,14 +41,13 @@ static int decode_literal(unsigned x, const uint8_t *end, unsigned words,
  * State reads and predicate results have no encoded scalar operand
  * in those positions. NARROW in the encoder describes only src2. */
 static unsigned decode_widths(unsigned op, const Op *o) {
-#if AIR_EXPERIMENTAL_E2K_PACKED
   if (o->flags & QP) {
     if (o->flags & (LOAD | STORE) || op == AIR_E2K_QPPACKDL)
       return AIR_E2K_D_DST_QP | AIR_E2K_D_SRC1_D | AIR_E2K_D_SRC2_D;
     if (op == AIR_E2K_QPSWITCHD) return AIR_E2K_D_DST_QP | AIR_E2K_D_SRC2_QP;
+    if (op == AIR_E2K_QPSGN2MSKB) return AIR_E2K_D_SRC2_QP;
     return AIR_E2K_D_DST_QP | AIR_E2K_D_SRC1_QP | AIR_E2K_D_SRC2_QP;
   }
-#endif
   unsigned src = (o->flags & NARROW) ? 0 : AIR_E2K_D_SRC2_D;
   unsigned dst = src ? AIR_E2K_D_DST_D : 0;
   if (op == AIR_E2K_RRD_IP) return AIR_E2K_D_DST_D;
@@ -85,11 +84,7 @@ static int decode_als(uint64_t *out, unsigned ch, unsigned ales,
       int fp25 = v4_wide_fp((AirE2kOpcode)i) && (ch == 2 || ch == 5);
       unsigned mask = fp25 ? 0x3fu : o->channels;
       int want_ext = (o->flags & EXT) || fp25;
-      int want_02c0 = fp25
-#if AIR_EXPERIMENTAL_E2K_PACKED
-                      || !!(o->flags & QP)
-#endif
-                      ;
+      int want_02c0 = fp25 || !!(o->flags & QP);
       if (code != o->opcode || !(mask & (1u << ch)) ||
           want_ext != (int)ext ||
           want_02c0 != (ext && ales == QP_ALES) ||
@@ -108,13 +103,7 @@ static int decode_als(uint64_t *out, unsigned ch, unsigned ales,
       }
       if (o->flags & CMP) dst &= 31;
       name = mnemonics[i];
-      attr |=
-#if AIR_EXPERIMENTAL_E2K_PACKED
-          (o->flags & ~QP)
-#else
-          o->flags
-#endif
-          | decode_widths(i, o);
+      attr |= (o->flags & ~QP) | decode_widths(i, o);
       break;
     }
   }
@@ -126,12 +115,8 @@ static int decode_als(uint64_t *out, unsigned ch, unsigned ales,
       name = "ldqp"; attr |= LOAD | AIR_E2K_D_DST_QP;
     } else if (code == 0x21 && (0x24 & (1u << ch))) {
       name = "stqp"; attr |= STORE | AIR_E2K_D_DST_QP;
-    } else if (code == 0x3d && (0x1b & (1u << ch))) {
-      name = "qppackdl"; attr |= AIR_E2K_D_DST_QP;
-    } else if (code == 0x3f && a == 0xc0 && (0x1b & (1u << ch))) {
-      name = "qpswitchd"; attr |= UNARY | AIR_E2K_D_DST_QP | AIR_E2K_D_SRC2_QP;
     }
-    if (name && !(attr & UNARY)) attr |= AIR_E2K_D_SRC1_D | AIR_E2K_D_SRC2_D;
+    if (name) attr |= AIR_E2K_D_SRC1_D | AIR_E2K_D_SRC2_D;
   }
 #endif
   if (!name && ext && ales == DEFAULT_ALES && (ch == 2 || ch == 5) &&
@@ -243,18 +228,20 @@ static int decode_control(uint64_t *d, const uint8_t *end, unsigned words) {
     }
   }
   unsigned npls = (hs >> 18) & 3;
-  if (npls > 1) flags |= AIR_E2K_D_UNKNOWN;
-  else if (npls == 1) {
-    /* PLS0 sits immediately after CDS from the end of the packet (end points
-     * right before PLS0). Recognize standard ELP0/ELP1 (%predN) + landp/andp
-     * with vdst=1. */
-    uint32_t pls0 = get32(end);
-    unsigned elp0 = (pls0 >> 24) & 0x7fu, elp1 = (pls0 >> 16) & 0x7fu;
-    unsigned opc = (pls0 >> 14) & 3u, vdst = (pls0 >> 5) & 1u;
-    if ((elp0 >> 5) == 3u && (elp1 >> 5) == 3u && opc <= 1u && vdst)
-      flags |= AIR_E2K_D_PLS;
-    else
-      flags |= AIR_E2K_D_UNKNOWN;
+  if (npls >= 1 && npls <= 3) {
+    /* PLS0..PLS[npls-1] sit backwards before CDS; end points at PLS[npls-1]. */
+    int ok = 1;
+    for (unsigned j = 0; j < npls; ++j) {
+      uint32_t w = get32(end + 4u * (npls - 1u - j));
+      unsigned opc = (w >> 14) & 3u;
+      if (opc > 1u) { ok = 0; break; }
+      if (j < 2u) {
+        unsigned elp0 = (w >> 24) & 0x7fu, elp1 = (w >> 16) & 0x7fu;
+        if ((elp0 && (elp0 >> 5) != 3u) || (elp1 && (elp1 >> 5) != 3u)) { ok = 0; break; }
+      }
+      if (j + 1u == npls && !((w >> 5) & 1u)) { ok = 0; break; }
+    }
+    flags |= ok ? AIR_E2K_D_PLS : AIR_E2K_D_UNKNOWN;
   }
   d[AIR_E2K_DEC_FLAGS] = flags;
   return 1;

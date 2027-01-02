@@ -91,7 +91,7 @@ def parse_divider_conflicts(res_path: Path) -> dict[str, dict[str, int]]:
                     tok = tok.strip()
                     if tok:
                         g = int(tok)
-                        if 1 <= g <= 8:
+                        if 1 <= g <= 15:
                             mask |= 1 << (g - 1)
                 by_ver[cur_ver][op] = mask
     return by_ver
@@ -181,30 +181,39 @@ def derive_row(enum_name: str, mn: str, sl: dict[str, int], div_map: dict[str, i
         to_ct = 5
         return (to_alu, to_alu, to_pls, to_pls, to_ct, to_ct, 0)
 
-    # 128-bit packed integer / pack / permute (v5+)
+    # 128-bit packed integer / pack / permute / bitwise / byte-cmp (v5+)
     if enum_name in (
         "QPPACKDL", "QPSWITCHD",
+        "QPAND", "QPANDN", "QPOR", "QPXOR", "QPCMPEQB", "QPSGN2MSKB",
         "QPADDB", "QPADDH", "QPADDW", "QPADDD",
         "QPSUBB", "QPSUBH", "QPSUBW", "QPSUBD",
     ):
         own_fp = lookup_first(sl, [f"v5_{mn}", mn], 1)
         own_int = lookup_first(sl, [f"v5_{mn}_to_addd", f"{mn}_to_addd"], 4)
-        other_fp = lookup_first(sl, [f"v5_{mn}_x", "pandd_to_faddd_x"], 3 if iset <= 5 else 2)
+        # timing-e8c2.yaml:1082 qpaddd_to_qpaddd_x = 4 on E8C2 (v5), 2 on E2C3 (v6).
+        other_fp = lookup_first(sl, [f"{mn}_to_{mn}_x", "qpaddd_to_qpaddd_x"], 4 if iset <= 5 else 2)
         other_int = own_int
         st_own = 1
-        st_other = 3 if iset <= 5 else 2
+        st_other = 4 if iset <= 5 else 2
+        if enum_name == "QPSGN2MSKB":
+            # timing.md:1611: qpsgn2mskb takes 4c to an integer register and back.
+            return (4, 4, 4, 4, 4, 4, 0)
         return (own_int, other_int, own_fp, other_fp, st_own, st_other, 0)
 
     # Integer & FP divides / square roots (ALC5 divider)
     if enum_name in ("UDIVS", "UDIVD", "SDIVS", "SDIVD", "FDIVS", "FDIVD", "FSQRTS", "FSQRTID", "FSQRTTD"):
-        if enum_name in ("UDIVS", "SDIVS"):
-            base = lookup_first(sl, [mn, f"v3op_{mn}", "sdivs"], 11)
-        elif enum_name in ("UDIVD", "SDIVD"):
-            # Small-to-medium quotient scheduled latency (timing.md: 11..18 by quotient size, 12-13 typical)
-            base = lookup_first(sl, [mn, f"v3op_{mn}", "sdivd"], 11)
+        if enum_name in ("UDIVS", "SDIVS", "UDIVD", "SDIVD"):
+            # timing.md:139-148: E8C2 integer divide scales 11..18c by quotient
+            # magnitude; schedule at 13c FP / 15c int to avoid 4c stall steps.
+            base = 13
+            to_int = 15
         else:
             base = lookup_first(sl, [mn, f"v3op_{mn}"], 14 if "D" in enum_name and enum_name != "FSQRTID" else 11)
-        to_int = lookup_first(sl, [f"{mn}_to_addd", f"v3op_{mn}_to_int"], base + 2)
+            to_int = lookup_first(sl, [f"{mn}_to_addd", f"v3op_{mn}_to_int"], base + 2)
+        if enum_name == "FSQRTS" and iset == 5:
+            # timing.md:768-785: E8C2 fsqrts stalls subsequent divider ops at
+            # gaps +1,+2,+3,+4,+5 and +9..+12.
+            div_mask |= 0x0f1f
         if div_mask == 0:
             div_mask = 1
         return (to_int, to_int, base, base + 2, base, base + 2, div_mask)
@@ -224,10 +233,10 @@ def derive_row(enum_name: str, mn: str, sl: dict[str, int], div_map: dict[str, i
             base = lookup_first(sl, [mn, f"v3op_{mn}"], 2)
             return (base + 2, base + 2, base, base + 2, base, base + 2, 0)
         if is_fconv:
-            # timing.md ("Formats"): conversions take 4c to a consumer in the produced format
-            # (YAML's self-chains idtofd->idtofd=5, fdtofs->fdtofs=6 cross input/output formats)
-            # and 6c to integer ops.
-            base = lookup_first(sl, [f"{mn}_to_faddd", f"{mn}_to_fadds"], 4)
+            # timing.md ("Formats"): conversions take 4c to a consumer in the
+            # produced format (fstofd->faddd/fdtofs=4, fdtofs->fadds=4) and 6c
+            # to integer or cross-cluster consumers.
+            base = 4
             to_int = lookup_first(sl, [f"{mn}_to_addd", f"{mn}_to_adds", f"v3op_{mn}_to_int"], 6)
             return (to_int, to_int, base, base + 2, base, base + 2, 0)
         base = lookup_first(sl, [mn, f"v3op_{mn}"], 4)
@@ -287,7 +296,8 @@ def main() -> int:
         f"}};",
         "",
         "typedef struct {",
-        "  uint8_t own_int, other_int, own_fp, other_fp, store_own, store_other, div_mask;",
+        "  uint8_t own_int, other_int, own_fp, other_fp, store_own, store_other;",
+        "  uint16_t div_mask;",
         "} AirE2kOpTiming;",
         "",
         "static const AirE2kOpTiming air_e2k_timings[AIR_E2K_OPCODE_COUNT][3] = {",
@@ -304,7 +314,7 @@ def main() -> int:
         r3 = derive_row(enum_name, mn, sl_v3, divs["v3"], 3)
         r5 = derive_row(enum_name, mn, sl_v5, divs["v5"], 5)
         r6 = derive_row(enum_name, mn, sl_v6, divs["v6"], 6)
-        fmt = lambda r: f"{{{r[0]:2d},{r[1]:2d},{r[2]:2d},{r[3]:2d},{r[4]:2d},{r[5]:2d},0x{r[6]:02x}}}"
+        fmt = lambda r: f"{{{r[0]:2d},{r[1]:2d},{r[2]:2d},{r[3]:2d},{r[4]:2d},{r[5]:2d},0x{r[6]:04x}}}"
         lines.append(f"  [AIR_E2K_{enum_name}] = {{ {fmt(r3)}, {fmt(r5)}, {fmt(r6)} }},")
     if cur_guard:
         lines.append("#endif")

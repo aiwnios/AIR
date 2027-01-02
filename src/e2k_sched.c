@@ -72,9 +72,8 @@ static int comparison(AirE2kOpcode op) {
 }
 
 static int unary(AirE2kOpcode op) {
-#if AIR_EXPERIMENTAL_E2K_PACKED
-  if (op >= AIR_E2K_LDQP) return op == AIR_E2K_QPSWITCHD;
-#endif
+  if (op >= AIR_E2K_QPPACKDL)
+    return op == AIR_E2K_QPSWITCHD || op == AIR_E2K_QPSGN2MSKB;
   return op == AIR_E2K_FSQRTS || op == AIR_E2K_FSQRTID || op >= AIR_E2K_ISTOFS;
 }
 
@@ -92,11 +91,16 @@ static int fp_pipe(AirE2kOpcode op) {
          (op >= AIR_E2K_FADDS && op <= AIR_E2K_FDTOFS);
 }
 
-static int fp_or_packed_consumer(AirE2kOpcode op) {
+static int is_qp_op(AirE2kOpcode op) {
 #if AIR_EXPERIMENTAL_E2K_PACKED
-  if (op >= AIR_E2K_QPPACKDL && op <= AIR_E2K_QPSUBD) return 1;
+  return op >= AIR_E2K_QPPACKDL && op <= AIR_E2K_QPSUBD;
+#else
+  return op >= AIR_E2K_QPPACKDL && op <= AIR_E2K_QPSGN2MSKB;
 #endif
-  return fp_pipe(op);
+}
+
+static int fp_or_packed_consumer(AirE2kOpcode op) {
+  return is_qp_op(op) || fp_pipe(op);
 }
 
 static int bundle_has_dam_check(const AirE2kBundle *b) {
@@ -112,7 +116,11 @@ static int bundle_has_dam_check(const AirE2kBundle *b) {
 
 static int transfer(const AirE2kInsn *i) {
   return i->control == AIR_E2K_CT || i->control == AIR_E2K_CT_LOOP ||
-         i->control == AIR_E2K_IBRANCH;
+         i->control == AIR_E2K_IBRANCH || i->control == AIR_E2K_CMP_IBRANCH;
+}
+
+static int is_pls_op(AirE2kControl c) {
+  return c == AIR_E2K_PLS_LANDP || c == AIR_E2K_PLS_LANDP3 || c == AIR_E2K_PLS_LANDP4;
 }
 
 static int conditional(const AirE2kInsn *i) {
@@ -143,6 +151,19 @@ static int place(AirE2kBundle *b, const AirE2kInsn *i, unsigned ch) {
     case AIR_E2K_PLS_LANDP:
       return air_e2k_landp(b, i->dst, i->src1 & 31u, (i->src1 >> 5) & 1u,
                            (unsigned)i->src2.value & 31u, ((unsigned)i->src2.value >> 5) & 1u);
+    case AIR_E2K_PLS_LANDP3: {
+      unsigned c0 = i->src1 & 0xffu, c1 = (i->src1 >> 8) & 0xffu;
+      unsigned c2 = (unsigned)i->src2.value & 0xffu;
+      return air_e2k_landp3(b, i->dst, c0 & 31u, (c0 >> 5) & 1u,
+                            c1 & 31u, (c1 >> 5) & 1u, c2 & 31u, (c2 >> 5) & 1u);
+    }
+    case AIR_E2K_PLS_LANDP4: {
+      unsigned c0 = i->src1 & 0xffu, c1 = (i->src1 >> 8) & 0xffu;
+      unsigned c2 = (unsigned)i->src2.value & 0xffu, c3 = ((unsigned)i->src2.value >> 8) & 0xffu;
+      return air_e2k_landp4(b, i->dst, c0 & 31u, (c0 >> 5) & 1u,
+                            c1 & 31u, (c1 >> 5) & 1u, c2 & 31u, (c2 >> 5) & 1u,
+                            c3 & 31u, (c3 >> 5) & 1u);
+    }
     case AIR_E2K_MOVA:
       if (ch < AA0_CHANNEL || ch >= AA0_CHANNEL + 4) return 0;
       return air_e2k_mova(b, ch - AA0_CHANNEL, (i->src1 >> 12) & 7u,
@@ -154,6 +175,12 @@ static int place(AirE2kBundle *b, const AirE2kInsn *i, unsigned ch) {
       return air_e2k_ct_loop_ex(b, i->dst, i->src1 & 1u);
     case AIR_E2K_IBRANCH:
       return air_e2k_ibranch(b, (int64_t)i->src2.value, cond);
+    case AIR_E2K_CMP_IBRANCH: {
+      unsigned cond9 = air_e2k_cmp_cond(ch, i->condition);
+      return cond9 != AIR_E2K_INVALID &&
+             air_e2k_add(b, ch, i->op, i->dst, i->src1, i->src2) &&
+             air_e2k_ibranch(b, 0, cond9);
+    }
     case AIR_E2K_ALS:
       /* Avoid co-issuing a store and a DAM check in the same wide instruction:
        * on E2K hardware, matching low 12 address bits trigger a 27-cycle false
@@ -218,8 +245,11 @@ static int data_edge(Graph *g, unsigned from, unsigned to, unsigned token, int s
   } else if (token >= PRED) {
     if (a->control == AIR_E2K_ALS && (unsigned)op < AIR_E2K_OPCODE_COUNT && comparison(op)) {
       const AirE2kOpTiming *t = &air_e2k_timings[op][gen];
-      own = other = b->control == AIR_E2K_PLS_LANDP ? t->own_fp :
+      own = other = is_pls_op(b->control) ? t->own_fp :
                     transfer(b) ? t->store_own : t->own_int;
+    } else if (is_pls_op(b->control)) {
+      /* CLP -> CLP through %pred is 1 cycle on v3..v6 (relcc2 predicates.md:538). */
+      own = other = 1u;
     } else {
       own = other = transfer(b) ? 3u : (g->iset >= 6 ? 1u : 2u);
     }
@@ -227,16 +257,25 @@ static int data_edge(Graph *g, unsigned from, unsigned to, unsigned token, int s
     /* APB movaX -> consumer is 5 cycles across any channel or cluster (apb.md). */
     own = other = AIR_E2K_TIMING_MOVA_LAT;
   } else if (a->control == AIR_E2K_ALS && load_op(op) &&
+             a->mas == AIR_E2K_MAS_DAM_LOCK && a->speculative &&
+             b->control == AIR_E2K_ALS && load_op(b->op) &&
+             b->mas == AIR_E2K_MAS_DAM_CHECK && !b->speculative) {
+    /* DAM check does not wait for its lock load's data (speculation.md:402-406). */
+    own = other = 1;
+  } else if (a->control == AIR_E2K_ALS && load_op(op) &&
              a->mas == AIR_E2K_MAS_DAM_CHECK && !a->speculative) {
-    /* Intact DAM check does not access memory: early lock load's value stands
-     * immediately in the next cycle (1c own, 2c cross-cluster; speculation.md). */
-    own = 1;
-    other = store_data ? 1 : 2;
+    /* Delay consumer >= 2c after rbranch-less DAM check on E8C2 to avoid
+     * relcc2 finding I11 (stale early value at check+1c; speculation.md:455). */
+    own = 2;
+    other = 2;
   } else if ((unsigned)op < AIR_E2K_OPCODE_COUNT) {
     const AirE2kOpTiming *t = &air_e2k_timings[op][gen];
     if (store_data) {
       own = t->store_own;
       other = t->store_other;
+    } else if (b->control == AIR_E2K_ALS && g->iset == 5 && fp_pipe(op) && is_qp_op(b->op)) {
+      /* timing-e8c2.yaml:1097-1112: 64-bit FP -> 128-bit QP* is 6c on E8C2. */
+      own = other = 6;
     } else if (b->control == AIR_E2K_ALS && fp_or_packed_consumer(b->op)) {
       own = t->own_fp;
       other = t->other_fp;
@@ -281,7 +320,9 @@ static int build_node(Graph *g, unsigned id) {
   if (i->ordered_memory && (i->memory || i->control != AIR_E2K_ALS ||
       (!load_op(i->op) && !store_op(i->op)))) return 0;
 #endif
-  if (conditional(i) && (i->condition < 0x40 || i->condition > 0x7f)) return 0;
+  if (i->control != AIR_E2K_CMP_IBRANCH && conditional(i) &&
+      (i->condition < 0x40 || i->condition > 0x7f))
+    return 0;
   if (i->control == AIR_E2K_PREP_MOVTD) {
     if (i->src1 || i->memory || conditional(i) || (i->channels && i->channels != 1)) return 0;
     node->mask = 1;
@@ -290,6 +331,19 @@ static int build_node(Graph *g, unsigned id) {
         i->src1 < 0x40 || i->src1 > 0x7f || i->src2.value < 0x40 || i->src2.value > 0x7f)
       return 0;
     node->mask = PLS_MASK;
+  } else if (i->control == AIR_E2K_PLS_LANDP3 || i->control == AIR_E2K_PLS_LANDP4) {
+    unsigned c0 = i->src1 & 0xffu, c1 = (i->src1 >> 8) & 0xffu;
+    unsigned c2 = (unsigned)i->src2.value & 0xffu, c3 = ((unsigned)i->src2.value >> 8) & 0xffu;
+    if (i->channels || i->memory || conditional(i) ||
+        c0 < 0x40 || c0 > 0x7f || c1 < 0x40 || c1 > 0x7f || c2 < 0x40 || c2 > 0x7f ||
+        (i->control == AIR_E2K_PLS_LANDP4 && (c3 < 0x40 || c3 > 0x7f)))
+      return 0;
+    node->mask = PLS_MASK;
+  } else if (i->control == AIR_E2K_CMP_IBRANCH) {
+    if (id + 1 != g->n || i->channels || i->memory || i->condition > 1 ||
+        i->op < AIR_E2K_CMPESB || i->op > AIR_E2K_CMPANDEDB)
+      return 0;
+    node->mask = air_e2k_channels_iset(i->op, g->iset) & 0x1bu;
   } else if (i->control == AIR_E2K_MOVA) {
     if (i->channels || i->memory || conditional(i) || i->mas || i->speculative ||
         i->src2.value > 1)
@@ -315,11 +369,10 @@ static int build_node(Graph *g, unsigned id) {
         (i->mas && !load_op(i->op) && !store_op(i->op)) ||
         (i->op == AIR_E2K_GETSP && g->n != 1))
       return 0;
-#if AIR_EXPERIMENTAL_E2K_PACKED
-    if (i->op >= AIR_E2K_LDQP && g->iset < 5) return 0;
+    if ((is_qp_op(i->op) || i->op == AIR_E2K_GETFZS || i->op == AIR_E2K_GETFZD) &&
+        g->iset < 5) return 0;
     /* A quad value's high half aliases the same numbered scalar resource;
      * sharing its ordinary token conservatively covers all D/QP hazards. */
-#endif
   }
   node->head = NONE;
   unsigned ch = 0;
@@ -329,8 +382,13 @@ static int build_node(Graph *g, unsigned id) {
    * In particular, malformed CTPRs and predicates cannot alias GPRs. */
   AirE2kBundle trial = {0};
   if (!place(&trial, i, ch)) return 0;
-  if (conditional(i) && !read_token(g, id, PRED + (i->condition & 31), &k, 0))
+  if (i->control != AIR_E2K_CMP_IBRANCH && conditional(i) &&
+      !read_token(g, id, PRED + (i->condition & 31), &k, 0))
     return 0;
+  if (i->control == AIR_E2K_CMP_IBRANCH)
+    return read_token(g, id, reg_id(i->src1), &k, 0) &&
+           (i->src2.kind || read_token(g, id, reg_id((unsigned)i->src2.value), &k, 0)) &&
+           write_token(g, id, PRED + i->dst);
   if (transfer(i))
     return (i->control != AIR_E2K_CT && i->control != AIR_E2K_CT_LOOP) ||
            read_token(g, id, CTPR + i->dst - 1, &k, 0);
@@ -339,6 +397,17 @@ static int build_node(Graph *g, unsigned id) {
   if (i->control == AIR_E2K_PLS_LANDP)
     return read_token(g, id, PRED + (i->src1 & 31u), &k, 0) &&
            read_token(g, id, PRED + ((unsigned)i->src2.value & 31u), &k, 0) &&
+           write_token(g, id, PRED + i->dst);
+  if (i->control == AIR_E2K_PLS_LANDP3)
+    return read_token(g, id, PRED + (i->src1 & 31u), &k, 0) &&
+           read_token(g, id, PRED + ((i->src1 >> 8) & 31u), &k, 0) &&
+           read_token(g, id, PRED + ((unsigned)i->src2.value & 31u), &k, 0) &&
+           write_token(g, id, PRED + i->dst);
+  if (i->control == AIR_E2K_PLS_LANDP4)
+    return read_token(g, id, PRED + (i->src1 & 31u), &k, 0) &&
+           read_token(g, id, PRED + ((i->src1 >> 8) & 31u), &k, 0) &&
+           read_token(g, id, PRED + ((unsigned)i->src2.value & 31u), &k, 0) &&
+           read_token(g, id, PRED + (((unsigned)i->src2.value >> 8) & 31u), &k, 0) &&
            write_token(g, id, PRED + i->dst);
   if (i->control == AIR_E2K_MOVA) {
     dst = reg_id(i->dst);
@@ -390,14 +459,15 @@ static int build_node(Graph *g, unsigned id) {
   if (i->op >= AIR_E2K_UDIVS && i->op <= AIR_E2K_SDIVD && !write_token(g, id, TRAP))
     return 0;
   if (comparison(i->op)) dst = PRED + i->dst;
+  else if (load_op(i->op) && i->dst == AIR_E2K_EMPTY) dst = NONE;
   else dst = reg_id(i->dst);
   /* A false predicate retains the previous value. MERGE instead writes
    * one of its two inputs unconditionally. */
-  if (conditional(i) && !merge_op(i->op) && !read_token(g, id, dst, &k, 0)) return 0;
+  if (dst != NONE && conditional(i) && !merge_op(i->op) && !read_token(g, id, dst, &k, 0)) return 0;
   /* Opaque barriers (inline asm or pinned physical regs) disallow cross-insn
    * reordering; serialize consecutive instructions in program order. */
   if (g->serial && id > 0 && !add_edge(g, id - 1, id, 1, 1)) return 0;
-  return write_token(g, id, dst);
+  return dst == NONE ? 1 : write_token(g, id, dst);
 }
 
 /* Ready-list priority. Pass 0: critical-path height first. Pass 1: boost
@@ -408,9 +478,16 @@ static unsigned node_priority(const Scheduler *s, unsigned id) {
   const AirE2kInsn *i = &s->g.insn[id];
   unsigned h = n->height;
   if (s->pass == 1) {
-    if (i->control == AIR_E2K_PREP_DISP || i->control == AIR_E2K_PREP_MOVTD ||
-        i->control == AIR_E2K_MOVA || load_op(i->op) || fp_pipe(i->op))
-      h += 3;
+    unsigned gen = timing_gen_index(s->g.iset);
+    if (i->control == AIR_E2K_PREP_MOVTD) h += AIR_E2K_TIMING_PREP_MOVTD;
+    else if (i->control == AIR_E2K_PREP_DISP) h += AIR_E2K_TIMING_PREP_DISP;
+    else if (i->control == AIR_E2K_MOVA) h += AIR_E2K_TIMING_MOVA_LAT;
+    else if (i->control == AIR_E2K_ALS && (unsigned)i->op < AIR_E2K_OPCODE_COUNT) {
+      const AirE2kOpTiming *t = &air_e2k_timings[i->op][gen];
+      unsigned lat = t->own_int > t->own_fp ? t->own_int : t->own_fp;
+      if (lat > 1u) h += lat;
+      if (t->div_mask) h += 6u;
+    }
   } else if (s->pass == 2) {
     unsigned no_lit = !i->src2.kind || (i->src2.kind == 1 && i->src2.value < 16);
     h = h * 2 + no_lit;
@@ -472,10 +549,20 @@ static void issue(Scheduler *s, unsigned id, unsigned ch) {
       s->div_busy |= (dmask ? dmask : 1u) << 1;
     }
     /* An integer result in the producer's ALC at +2 can push a 6-cycle
-     * FP-to-integer use out to 7. Avoid the conflict, not every ALC. */
+     * FP-to-integer/cross-cluster use out to 7 (timing.md:557-662). Same-cluster
+     * FP and store consumers are unaffected; only reserve +2 when needed. */
     if ((i->op >= AIR_E2K_MULS && i->op <= AIR_E2K_SMULHD) ||
-        (i->op >= AIR_E2K_FADDS && i->op <= AIR_E2K_FMULD))
-      s->forbid[(s->cycle + 2) % 3] |= 1u << ch;
+        (i->op >= AIR_E2K_FADDS && i->op <= AIR_E2K_FMULD) ||
+        (i->op >= AIR_E2K_ISTOFS && i->op <= AIR_E2K_FDTOFS)) {
+      int has_slow_use = 0;
+      for (unsigned j = g->node[id].head; j != NONE; j = g->edges[j].next) {
+        if (g->edges[j].own > 4u || g->edges[j].other > 4u) {
+          has_slow_use = 1;
+          break;
+        }
+      }
+      if (has_slow_use) s->forbid[(s->cycle + 2) % 3] |= 1u << ch;
+    }
   }
   s->issued++;
   for (unsigned j = g->node[id].head; j != NONE; j = g->edges[j].next) {
@@ -499,7 +586,7 @@ static unsigned available(const Scheduler *s, unsigned id) {
   if (s->cycle < n->earliest[1]) mask &= ~(0x38u | AA_RIGHT_MASK);
   if (i->control == AIR_E2K_ALS) {
     if (divider(i->op) && (s->div_busy & 1u)) return 0;
-    if (!fp_pipe(i->op) && !store_op(i->op) && !comparison(i->op))
+    if (!fp_or_packed_consumer(i->op) && !store_op(i->op) && !comparison(i->op))
       mask &= ~s->forbid[s->cycle % 3];
   }
   return mask;
@@ -533,9 +620,15 @@ static unsigned choose(const Scheduler *s, const Node *n, const AirE2kInsn *i,
     int is_c0 = (ch < 3) || (ch >= AA0_CHANNEL && ch < AA0_CHANNEL + 2);
     unsigned cost = pressure[ch] + pref_w * n->prefer[is_c0];
     if (l1 && ch < 6) {
-      /* Preserve producer cluster affinity when one cluster is strictly earlier. */
-      if (ch < 3 && n->earliest[1] < n->earliest[0]) cost += 6;
-      if (ch >= 3 && n->earliest[0] < n->earliest[1]) cost += 6;
+      /* Preserve producer cluster affinity weighted by exact cross-cluster cycle delta. */
+      if (ch < 3 && n->earliest[1] < n->earliest[0]) {
+        unsigned d = n->earliest[0] - n->earliest[1];
+        cost += (d > 6u ? 6u : d) * 4u;
+      }
+      if (ch >= 3 && n->earliest[0] < n->earliest[1]) {
+        unsigned d = n->earliest[1] - n->earliest[0];
+        cost += (d > 6u ? 6u : d) * 4u;
+      }
       /* Co-locate with already-issued sibling operands when consumer prefers one cluster. */
       if (sib_pref == 1u && ch >= 3) cost += 4;
       if (sib_pref == 2u && ch < 3) cost += 4;
@@ -604,6 +697,39 @@ static unsigned fill(Scheduler *s, AirE2kPacket *p, unsigned used) {
     const Node *node = &s->g.node[id];
     const AirE2kInsn *i = &s->g.insn[id];
     if (p->bundle.prepare && i->control == AIR_E2K_PREP_MOVTD) mask = 0;
+    if (mask && s->g.iset == 5 && i->control == AIR_E2K_ALS) {
+#if AIR_EXPERIMENTAL_E2K_PACKED
+      /* On E8C2 (v5), LDQP bypasses L1 and caps at 1 per cycle (timing.md:1600). */
+      if (i->op == AIR_E2K_LDQP) {
+        for (unsigned ch = 0; ch < 6; ++ch) {
+          unsigned pid = p->channel_to_op[ch];
+          if (pid != NONE && s->g.insn[pid].control == AIR_E2K_ALS &&
+              s->g.insn[pid].op == AIR_E2K_LDQP) { mask = 0; break; }
+        }
+      }
+#endif
+      /* E8C2 same-bundle 32B-line store+load conflict (1.8-2.0c) & 64B bank
+       * conflict between two stores ((off1^off2)&0xc0 == 0, 2c; timing.md). */
+      if (mask && i->src2.kind == 1 && (load_op(i->op) || store_op(i->op))) {
+        for (unsigned ch = 0; ch < 6 && mask; ++ch) {
+          unsigned pid = p->channel_to_op[ch];
+          if (pid == NONE) continue;
+          const AirE2kInsn *prev = &s->g.insn[pid];
+          if (prev->control != AIR_E2K_ALS || prev->src2.kind != 1 ||
+              prev->src1 != i->src1) continue;
+          if (store_op(prev->op) && load_op(i->op) &&
+              (prev->src2.value >> 5) == (i->src2.value >> 5))
+            mask = 0;
+          else if (load_op(prev->op) && store_op(i->op) &&
+                   (prev->src2.value >> 5) == (i->src2.value >> 5))
+            mask = 0;
+          else if (store_op(prev->op) && store_op(i->op) &&
+                   s->g.insn[s->g.n - 1].control != AIR_E2K_CT_LOOP &&
+                   ((prev->src2.value ^ i->src2.value) & 0xc0u) == 0)
+            mask = 0;
+        }
+      }
+    }
     while (mask) {
       unsigned ch = choose(s, node, i, mask, pressure, used);
       AirE2kBundle trial = p->bundle;
@@ -650,14 +776,31 @@ static int packet(Scheduler *s) {
    * have issued and its predicate and CTPR are ready. Keep predicate readers off
    * native returns: the interlock can fail on older cores. With a live-in
    * CTPR3 the scheduler cannot tell native and guest returns apart. */
+  /* On E8C2 (v5+), MCST #123567 was never reproduced and default user-space lcc
+   * co-issues stores with ct/ct_loop; keep the conservative ban only on v3/v4. */
   const AirE2kInsn *last = &s->g.insn[s->g.n - 1];
   const Node *end = &s->g.node[s->g.n - 1];
   if (s->issued + 1 == s->g.n && transfer(last) && !end->pending &&
-      s->cycle >= end->earliest[0] && !p.bundle.stores &&
-      !(last->control == AIR_E2K_CT && last->dst == 3 && predicated(&p.bundle)) &&
-      place(&p.bundle, last, 0)) {
-    p.transfer = s->g.n - 1;
-    s->issued++;
+      (s->g.iset >= 5 || !p.bundle.stores)) {
+    if (last->control == AIR_E2K_CMP_IBRANCH) {
+      unsigned avail = end->mask & ~used;
+      for (unsigned ch = 0; ch < 6; ++ch) {
+        if (!(avail & (1u << ch)) || s->cycle < end->earliest[ch >= 3]) continue;
+        AirE2kBundle trial = p.bundle;
+        if (place(&trial, last, ch)) {
+          p.bundle = trial;
+          p.channel_to_op[ch] = s->g.n - 1;
+          p.transfer = s->g.n - 1;
+          s->issued++;
+          break;
+        }
+      }
+    } else if (s->cycle >= end->earliest[0] &&
+               !(s->g.iset < 5 && last->control == AIR_E2K_CT && last->dst == 3 && predicated(&p.bundle)) &&
+               place(&p.bundle, last, 0)) {
+      p.transfer = s->g.n - 1;
+      s->issued++;
+    }
   }
   s->forbid[s->cycle % 3] = 0;
   s->div_busy >>= 1;
@@ -704,8 +847,9 @@ static int run_pass(Scheduler *s, unsigned pass) {
     }
     s->cycle++;
   }
-  /* A load in the next region may alias a final store. */
-  if (s->result.packets[s->result.count - 1].bundle.stores) {
+  /* On v3/v4, keep a blank separating packet after a trailing store (#123567);
+   * E8C2 (v5+) does not need the extra empty packet (relcc2 hwbugs.md:31). */
+  if (g->iset < 5 && s->result.packets[s->result.count - 1].bundle.stores) {
     AirE2kPacket pad = blank_packet(s->cycle++);
     if (!emit(s, &pad)) {
       air_e2k_schedule_dispose(&s->result);

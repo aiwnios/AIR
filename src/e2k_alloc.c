@@ -1,5 +1,36 @@
 #include "e2k_alloc.h"
 #include "air/e2k.h"
+#include "e2k_encode.h"
+#include "e2k_timings.inc"
+
+/* Query relcc2 YAML timing table (air_e2k_timings) for producer latency so
+ * register allocation prioritizes slow-flight values and avoids recycling their
+ * physical GPRs within their pipeline latency window. */
+static unsigned ir_op_lat(const AirValue *v, unsigned gen) {
+  AirE2kOpcode op;
+  switch (v->op) {
+  case AIR_LOAD: op = AIR_E2K_LDD; break;
+  case AIR_MUL: case AIR_UMULHI: op = AIR_E2K_MULD; break;
+  case AIR_SDIV: case AIR_SMOD: op = AIR_E2K_SDIVD; break;
+  case AIR_UDIV: case AIR_UMOD: op = AIR_E2K_UDIVD; break;
+  case AIR_FADD: op = v->type == AIR_F32 ? AIR_E2K_FADDS : AIR_E2K_FADDD; break;
+  case AIR_FSUB: op = v->type == AIR_F32 ? AIR_E2K_FSUBS : AIR_E2K_FSUBD; break;
+  case AIR_FMUL: op = v->type == AIR_F32 ? AIR_E2K_FMULS : AIR_E2K_FMULD; break;
+  case AIR_FDIV: op = v->type == AIR_F32 ? AIR_E2K_FDIVS : AIR_E2K_FDIVD; break;
+  case AIR_FSQRT: op = v->type == AIR_F32 ? AIR_E2K_FSQRTS : AIR_E2K_FSQRTID; break;
+  case AIR_FCONVERT: op = v->type == AIR_F32 ? AIR_E2K_FDTOFS : AIR_E2K_FSTOFD; break;
+  case AIR_I2F: case AIR_U2F: op = AIR_E2K_IDTOFD; break;
+  case AIR_F2I: case AIR_F2U: op = AIR_E2K_FDTOIDTR; break;
+  case AIR_ICMP: op = AIR_E2K_CMPEDB; break;
+  case AIR_FCMP: op = AIR_E2K_FCMPEQDB; break;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  case AIR_V128_ARITH_MEM: op = AIR_E2K_QPADDD; break;
+#endif
+  default: op = AIR_E2K_ADDD; break;
+  }
+  const AirE2kOpTiming *t = &air_e2k_timings[op][gen];
+  return air_is_float_type(v->type) ? t->own_fp : t->own_int;
+}
 
 void air_e2k_plan_dispose(AirE2kPlan *p) {
   if (!p) return;
@@ -73,7 +104,32 @@ static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
                         unsigned limit, unsigned opt_flags, unsigned ncalls,
                         unsigned *score, const unsigned *prefix) {
   unsigned owner[AIR_E2K_GPRS];
+  uint8_t owner_lat[AIR_E2K_GPRS];
   const int rr = !!(opt_flags & AIR_E2K_OPT_ALLOC_RR);
+  const unsigned gen = (opt_flags & AIR_E2K_OPT_V5_PIPES) ? 1u : 0u;
+  /* Compute lightweight per-block loop depth from CFG backedges so hot-loop
+   * and high-latency (LDD/MULD/FP/DIV) values resist eviction over cold code. */
+  uint8_t depth_stk[256];
+  uint8_t *blk_depth = NULL;
+  if (rr && f->nb) {
+    blk_depth = f->nb <= 256 ? depth_stk : (uint8_t *)calloc(f->nb, 1);
+    if (blk_depth) {
+      if (f->nb <= 256) memset(blk_depth, 0, f->nb);
+      for (unsigned k = 0; k < f->nb; ++k) {
+        const AirBlock *b = &f->block[k];
+        unsigned tgts[2] = {UINT32_MAX, UINT32_MAX}, nt = 0;
+        if (b->exit == AIR_JMP || b->exit == AIR_JNZ) tgts[nt++] = b->target;
+        if (b->exit == AIR_JNZ && (b->flags & AIR_BLOCK_EXPLICIT_FALSE))
+          tgts[nt++] = b->target_false;
+        for (unsigned t = 0; t < nt; ++t) {
+          if (tgts[t] <= k && tgts[t] < f->nb) {
+            for (unsigned m = tgts[t]; m <= k; ++m)
+              if (blk_depth[m] < 4) blk_depth[m]++;
+          }
+        }
+      }
+    }
+  }
   /* E2K-v5 has 64 direct window GPRs (%r0..%r63, no setbn needed) plus 128
    * based GPRs (%db[0..127]). Keep `high` and `cursor` persistent across
    * blocks when RR is enabled so both arms of an if-converted diamond (and
@@ -85,6 +141,7 @@ static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
   unsigned high = first, cursor = first;
   for (unsigned k = 0; k < f->nb; ++k) {
     const AirBlock *b = &f->block[k];
+    unsigned loop_w = (blk_depth && blk_depth[k]) ? (1u + 3u * (unsigned)blk_depth[k]) : 1u;
     if (!rr) { high = first; cursor = first; }
     for (unsigned i = b->start; i < b->end; ++i) {
       a->reg[i] = a->spill[i] = -1;
@@ -93,9 +150,10 @@ static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
       /* Last use at instruction j is encoded as j+1. Neither a call
        * producing this value nor its final consumer needs a save. */
       unsigned crossed = prefix[a->last[i] - 1] - prefix[i + 1];
-      uint64_t benefit = 1 + (uint64_t)2 * score[i];
-      if (benefit <= 3 * crossed) continue;
-      benefit -= 3 * crossed;
+      unsigned lat = rr ? ir_op_lat(&f->v[i], gen) : 1u;
+      uint64_t benefit = (1 + (uint64_t)2 * score[i] + (lat > 1u ? lat - 1u : 0u)) * loop_w;
+      if (benefit <= 3 * (uint64_t)crossed * loop_w) continue;
+      benefit -= 3 * (uint64_t)crossed * loop_w;
       score[i] = benefit > UINT32_MAX ? UINT32_MAX : (unsigned)benefit;
 
       unsigned r = limit;
@@ -108,7 +166,7 @@ static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
             a->last[owner[(unsigned)a->reg[vi->a]]] <= i + 1) {
           r = (unsigned)a->reg[vi->a];
         }
-        unsigned best = limit, best_dead = UINT32_MAX;
+        unsigned best = limit, best_dead = UINT32_MAX, best_lat = 0;
         unsigned span = high - first;
         for (unsigned step = 0; r == limit && step < span; ++step) {
           unsigned cand = first + (cursor - first + step) % span;
@@ -116,12 +174,15 @@ static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
           if (dead <= i + 1 && dead < best_dead) {
             best = cand;
             best_dead = dead;
+            best_lat = owner_lat[cand];
           }
         }
         /* Prefer a fresh lane within soft_high until the oldest free lane died
-         * at least dead_dist IR ops ago (keeps parallel load/FP chains disjoint). */
+         * at least dead_dist + 2*producer_lat IR ops ago (keeps parallel load/FP/
+         * mul/div chains in disjoint physical GPRs for 6-wide VLIW ILP). */
         if (r == limit) {
-          if (best != limit && (i + 1 >= best_dead + dead_dist || high >= soft_high)) {
+          unsigned need = dead_dist + best_lat * 2u;
+          if (best != limit && (i + 1 >= best_dead + need || high >= soft_high)) {
             r = best;
           } else if (high < limit) {
             r = high++;
@@ -145,9 +206,11 @@ static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
         a->reg[owner[r]] = -1;
       }
       owner[r] = i;
+      owner_lat[r] = (uint8_t)(lat > 255u ? 255u : lat);
       a->reg[i] = (int)r;
     }
   }
+  if (blk_depth && blk_depth != depth_stk) free(blk_depth);
 }
 
 /* Rebuild saves after eviction, not during the first pass: a value selected

@@ -175,10 +175,8 @@ static int add_op(AirE2kBundle *b, unsigned ch, AirE2kOpcode op, unsigned dst,
   unsigned bit = 1u << ch;
   if (b->channels & bit || x.kind > 2 || a > 255 || dst > 255) return 0;
   if (!!(o->flags & MERGE) != !!merge) return 0;
-#if AIR_EXPERIMENTAL_E2K_PACKED
   if ((o->flags & QP) && !(o->flags & (LOAD | STORE)) &&
       (x.kind || (!(o->flags & UNARY) && !isreg(a)))) return 0;
-#endif
 
   /* ALC2 store conflicts with ALC3 load; ALC5 store with ALC0 load.
    * For aliases the scheduler must additionally preserve memory order. */
@@ -193,7 +191,7 @@ static int add_op(AirE2kBundle *b, unsigned ch, AirE2kOpcode op, unsigned dst,
   } else if (op == AIR_E2K_RWD) {
     if (dst != AIR_E2K_SR_LSR && dst != AIR_E2K_SR_LSR1) return 0;
   } else if (!ctpr) {
-    if (!isreg(dst)) return 0;
+    if (!isreg(dst) && !((o->flags & LOAD) && dst == AIR_E2K_EMPTY)) return 0;
     based = dst < 0x80;
   }
   if (o->flags & UNARY) {
@@ -240,9 +238,7 @@ static int add_op(AirE2kBundle *b, unsigned ch, AirE2kOpcode op, unsigned dst,
   if (o->flags & STORE) t.stores |= bit;
   if ((o->flags & EXT) || fp25) t.ales |= bit;
   if (fp25) t.ales_02c0 |= bit;
-#if AIR_EXPERIMENTAL_E2K_PACKED
   if (o->flags & QP) t.ales_02c0 |= bit;
-#endif
   t.als[ch] = (uint32_t)o->opcode << 24 | a << 16 | src << 8 | dst;
   return accept(b, &t);
 }
@@ -280,9 +276,37 @@ int air_e2k_landp(AirE2kBundle *b, unsigned dst, unsigned p0, unsigned neg0,
    *   bit  13    : neg0;  bits 12..10: src0 = 0 (@p0)
    *   bit   9    : neg1;  bits  8..6 : src1 = 1 (@p1)
    *   bit   5    : vdst = 1 (write %pred[dst]); bits 4..0: pdst = dst */
-  t.pls0 = ((0x60u | p0) << 24) | ((0x60u | p1) << 16) |
-           (1u << 14) | (neg0 << 13) | (neg1 << 9) | (1u << 6) | (1u << 5) | dst;
+  t.pls[0] = ((0x60u | p0) << 24) | ((0x60u | p1) << 16) |
+             (1u << 14) | (neg0 << 13) | (neg1 << 9) | (1u << 6) | (1u << 5) | dst;
   t.npls = 1;
+  return accept(b, &t);
+}
+
+int air_e2k_landp3(AirE2kBundle *b, unsigned dst, unsigned p0, unsigned neg0,
+                   unsigned p1, unsigned neg1, unsigned p2, unsigned neg2) {
+  if (b->npls || dst >= 32 || p0 >= 32 || p1 >= 32 || p2 >= 32 ||
+      neg0 > 1 || neg1 > 1 || neg2 > 1) return 0;
+  AirE2kBundle t = *b;
+  t.pls[0] = ((0x60u | p0) << 24) | ((0x60u | p1) << 16) |
+             (1u << 14) | (neg0 << 13) | (neg1 << 9) | (1u << 6);
+  t.pls[1] = ((0x60u | p2) << 24) |
+             (1u << 14) | (4u << 10) | (neg2 << 9) | (2u << 6) | (1u << 5) | dst;
+  t.npls = 2;
+  return accept(b, &t);
+}
+
+int air_e2k_landp4(AirE2kBundle *b, unsigned dst, unsigned p0, unsigned neg0,
+                   unsigned p1, unsigned neg1, unsigned p2, unsigned neg2,
+                   unsigned p3, unsigned neg3) {
+  if (b->npls || dst >= 32 || p0 >= 32 || p1 >= 32 || p2 >= 32 || p3 >= 32 ||
+      neg0 > 1 || neg1 > 1 || neg2 > 1 || neg3 > 1) return 0;
+  AirE2kBundle t = *b;
+  t.pls[0] = ((0x60u | p0) << 24) | ((0x60u | p1) << 16) |
+             (1u << 14) | (neg0 << 13) | (neg1 << 9) | (1u << 6);
+  t.pls[1] = ((0x60u | p2) << 24) | ((0x60u | p3) << 16) |
+             (1u << 14) | (neg2 << 13) | (2u << 10) | (neg3 << 9) | (3u << 6);
+  t.pls[2] = (1u << 14) | (4u << 10) | (5u << 6) | (1u << 5) | dst;
+  t.npls = 3;
   return accept(b, &t);
 }
 
@@ -369,8 +393,9 @@ int air_e2k_movtd(AirE2kBundle *b, unsigned ctpr, AirE2kOperand x) {
 
 static int transfer(AirE2kBundle *b, unsigned ctpr, unsigned cond, unsigned call,
                     unsigned wbs, int64_t delta) {
+  int t9 = !ctpr && !call && cond >= 0x120 && cond <= 0x127;
   if (ctpr > 3 || (ctpr && ctpr == b->prepare) || (b->ss & 0x1ffu) ||
-      (cond != AIR_E2K_ALWAYS && (cond < 0x40 || cond > 0x7f))) return 0;
+      (!t9 && cond != AIR_E2K_ALWAYS && (cond < 0x40 || cond > 0x7f))) return 0;
   AirE2kBundle t = *b;
   if (!ctpr) {
     if (t.flags & WITH_CS0 || !valid_delta(delta)) return 0;
@@ -575,6 +600,11 @@ static uint32_t get32(const uint8_t *p) {
 }
 
 size_t air_e2k_pack(const AirE2kBundle *b, uint8_t *out, size_t capacity) {
+  if ((b->flags & WITH_SS) && ((b->ss & 0x1e0u) == 0x120u)) {
+    static const uint8_t t9_ch[4] = {0, 1, 3, 4};
+    unsigned idx = (b->ss & 0x1fu) >> 1;
+    if (idx >= 4u || !(b->channels & (1u << t9_ch[idx]))) return 0;
+  }
   Layout l;
   if (!layout(b, &l)) return 0;
   size_t size = l.words * 4;
@@ -620,7 +650,7 @@ size_t air_e2k_pack(const AirE2kBundle *b, uint8_t *out, size_t capacity) {
    * Order from the end: CDS0..2, then PLS0..2, then LTS0..3. */
   pos = l.words;
   for (unsigned i = 0; i < l.ncds; ++i) put32(out + 4*--pos, l.cds[i]);
-  if (b->npls) put32(out + 4*--pos, b->pls0);
+  for (unsigned i = 0; i < b->npls; ++i) put32(out + 4*--pos, b->pls[i]);
   for (unsigned i = 0; i < l.nlit; ++i) put32(out + 4*--pos, l.lts[i]);
   return size;
 }

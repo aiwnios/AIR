@@ -496,7 +496,9 @@ static void dam_and_aau_schedule(void) {
   };
   AirE2kSchedule sd = run(dam, LEN(dam), 5);
   assert(cycleof(&sd, 0) == 0 && cycleof(&sd, 1) == 0);
-  assert(cycleof(&sd, 2) >= 3 && cycleof(&sd, 3) == cycleof(&sd, 2) + 1);
+  /* LOCK->CHECK is 1c (MEM edge keeps CHECK >=2c after store); CHECK->use is 2c
+   * (relcc2 finding I11 avoidance), completing at cycle 4 vs 5+ unspeculated. */
+  assert(cycleof(&sd, 2) == 2 && cycleof(&sd, 3) == 4);
   for (unsigned j = 0; j < sd.count; ++j)
     if (sd.packets[j].cycle == cycleof(&sd, 2))
       assert(!sd.packets[j].bundle.stores);
@@ -521,11 +523,11 @@ static void dam_and_aau_schedule(void) {
   assert(cycleof(&sa, 8) >= 5);
   air_e2k_schedule_dispose(&sa);
 
-  /* relcc2 YAML divider reservation masks: FSQRTS conflicts at gaps [1, 2, 5] -> gap 3;
-   * SDIVD conflicts at [1, 2] on v3 (gap 3) vs [1] on v5 (gap 2). */
+  /* relcc2 YAML divider reservation masks: E8C2 FSQRTS conflicts at +1..+5 and
+   * +9..+12 -> first free gap is 6; SDIVD conflicts at [1,2] on v3 vs [1] on v5. */
   AirE2kInsn sq[] = {OP(FSQRTS, R(2), 0, REG(R(0))), OP(FSQRTS, R(3), 0, REG(R(1)))};
   AirE2kSchedule ssq = run(sq, 2, 5);
-  assert(cycleof(&ssq, 1) == 3);
+  assert(cycleof(&ssq, 1) == 6);
   air_e2k_schedule_dispose(&ssq);
 
   AirE2kInsn dv[] = {OP(SDIVD, R(2), R(0), REG(R(1))), OP(SDIVD, R(3), R(4), REG(R(5)))};

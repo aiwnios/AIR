@@ -32,7 +32,8 @@ enum {
   AIR_E2K_OPT_PLS_PRED     = 1u << 11, /* PLS0 (landp) zero-ALU compound predicate logic fusion */
   AIR_E2K_OPT_HW_LOOP      = 1u << 12, /* E2K-v5 %lsr/%lsr1 hardware counted loops (zero cmp->ct stall) */
   AIR_E2K_OPT_DAM          = 1u << 13, /* E2K-v5 DAM (mas=0x4 lock + mas=0x3 check) speculative load hoisting */
-  AIR_E2K_OPT_AAU          = 1u << 14  /* E2K-v5 AAU/APB autonomous stream-DMA prefetch for %lsr1 loops */
+  AIR_E2K_OPT_AAU          = 1u << 14, /* E2K-v5 AAU/APB autonomous stream-DMA prefetch for %lsr1 loops */
+  AIR_E2K_OPT_T9_BRANCH    = 1u << 15  /* Type-9 ctcond (%MLOCK || [~]%cmpN) 0c not-taken guards (real silicon) */
 };
 
 /* Optional caller-owned output for AIR_TARGET_E2K. Supply at least f->nb

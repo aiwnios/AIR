@@ -16,10 +16,13 @@ typedef enum {
   AIR_E2K_PREP_MOVTD,       /* dst = CTPR, src2 = target; ALC0 only */
   AIR_E2K_PREP_RETURN,      /* CTPR3 */
   AIR_E2K_PLS_LANDP,        /* dst = pred, src1 = pred(p0,neg0), src2.value = pred(p1,neg1) */
+  AIR_E2K_PLS_LANDP3,       /* dst = pred, src1 = c0|(c1<<8), src2.value = c2 (PLS0+PLS1) */
+  AIR_E2K_PLS_LANDP4,       /* dst = pred, src1 = c0|(c1<<8), src2.value = c2|(c3<<8) (PLS0..2) */
   AIR_E2K_MOVA,             /* dst = reg, src1 = (fmt<<12)|(area<<6)|(ind<<1)|am, src2.value = half(0/1) */
   AIR_E2K_CT,               /* dst = CTPR, must be the final input */
   AIR_E2K_CT_LOOP,          /* dst = CTPR, src1 = alcf(0/1), ? %NOT_LOOP_END; alc alct=1 */
-  AIR_E2K_IBRANCH           /* src2.value = byte delta, must be final */
+  AIR_E2K_IBRANCH,          /* src2.value = byte delta, must be final */
+  AIR_E2K_CMP_IBRANCH       /* op=int cmp, dst=pred, src1/src2=args, condition=inv(0/1), type-9 */
 } AirE2kControl;
 
 enum {

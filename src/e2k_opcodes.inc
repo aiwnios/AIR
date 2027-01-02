@@ -16,6 +16,7 @@
   PAIR(SCL, scl,  0x14, 0x3f, 0), PAIR(SCR, scr, 0x16, 0x3f, 0),
   PAIR(SHL, shl,  0x18, 0x3f, 0), PAIR(SHR, shr, 0x1a, 0x3f, 0),
   PAIR(SAR, sar,  0x1c, 0x3f, 0), PAIR(GETF, getf, 0x1e, 0x3f, 0),
+  PAIR(GETFZ, getfz, 0x74, 0x3f, EXT),
   PAIR(MUL, mul,  0x20, 0x1b, EXT),
   OP(UMULX, umulx,  0x22, 0x1b, EXT | NARROW, 0), OP(SMULX, smulx, 0x23, 0x1b, EXT | NARROW, 0),
   OP(UMULHD, umulhd, 0x70, 0x1b, EXT, 0), OP(SMULHD, smulhd, 0x71, 0x1b, EXT, 0),
@@ -42,14 +43,21 @@
   ONE(RRD_IP, rrd, 0x3f, 1, EXT, 0x81), ONE(RWD, rwd, 0x3d, 1, EXT, 0xc0),
   ONE(POPCNTS, popcnts, 0x66, 0x12, NARROW, 0xc0), ONE(POPCNTD, popcntd, 0x67, 0x12, 0, 0xc0),
   ONE(LZCNTS, lzcnts, 0x64, 0x12, NARROW, 0xc0), ONE(LZCNTD, lzcntd, 0x65, 0x12, 0, 0xc0),
-  ONE(BITREVS, bitrevs, 0x26, 0x1b, NARROW, 0xc0), ONE(BITREVD, bitrevd, 0x27, 0x1b, 0, 0xc0)
+  ONE(BITREVS, bitrevs, 0x26, 0x1b, NARROW, 0xc0), ONE(BITREVD, bitrevd, 0x27, 0x1b, 0, 0xc0),
+  /* E2K-v5 128-bit quad-packed pack/bitwise/compare ops (relcc2 binutils-ops.yaml). */
+  OP(QPPACKDL, qppackdl, 0x3d, 0x1b, EXT | QP, 0),
+  ONE(QPSWITCHD, qpswitchd, 0x3f, 0x1b, EXT | QP, 0xc0),
+  OP(QPAND, qpand, 0x08, 0x1b, EXT | QP, 0),
+  OP(QPANDN, qpandn, 0x09, 0x1b, EXT | QP, 0),
+  OP(QPOR, qpor, 0x0a, 0x1b, EXT | QP, 0),
+  OP(QPXOR, qpxor, 0x0b, 0x1b, EXT | QP, 0),
+  OP(QPCMPEQB, qpcmpeqb, 0x58, 0x09, EXT | QP, 0),
+  ONE(QPSGN2MSKB, qpsgn2mskb, 0x3c, 0x1b, EXT | QP, 0xc0)
 #if AIR_EXPERIMENTAL_E2K_PACKED
   /* v5, independently assembled on every legal ALC with the SDK gas.
    * Quad-packed arithmetic owns ALC0/3, not the scalar FP 0/1/3/4 mask. */
   ,OP(LDQP, ldqp, 0x61, 0x2d, EXT | QP | LOAD, 0),
   OP(STQP, stqp, 0x21, 0x24, EXT | QP | STORE, 0),
-  OP(QPPACKDL, qppackdl, 0x3d, 0x1b, EXT | QP, 0),
-  ONE(QPSWITCHD, qpswitchd, 0x3f, 0x1b, EXT | QP, 0xc0),
   OP(QPADDB, qpaddb, 0x48, 0x09, EXT | QP, 0),
   OP(QPADDH, qpaddh, 0x49, 0x09, EXT | QP, 0),
   OP(QPADDW, qpaddw, 0x4e, 0x09, EXT | QP, 0),

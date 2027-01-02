@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #ifndef AIR_EXPERIMENTAL_E2K_PACKED
-#define AIR_EXPERIMENTAL_E2K_PACKED 0
+#define AIR_EXPERIMENTAL_E2K_PACKED 1
 #endif
 
 /* Internal little-endian e2k64 VLIW encoder. All operations here have an
@@ -18,10 +18,13 @@ enum {
   AIR_E2K_NOT_LOOP_END = 5u << 5,
   AIR_E2K_SR_LSR = 0x83,
   AIR_E2K_SR_LSR1 = 0xc3,
+  AIR_E2K_EMPTY = 0xdf,
   AIR_E2K_MAS_DAM_CHECK = 0x03,
   AIR_E2K_MAS_DAM_LOCK = 0x04,
   AIR_E2K_MAS_DAM_INV = 0x1f,
+  AIR_E2K_MAS_L1_BYPASS = 0x20,
   AIR_E2K_MAS_AAURW = 0x3f,
+  AIR_E2K_MAS_NONTEMP = 0x60,
   AIR_E2K_MOVA_B = 1,
   AIR_E2K_MOVA_H = 2,
   AIR_E2K_MOVA_W = 3,
@@ -41,6 +44,12 @@ static inline unsigned air_e2k_g(unsigned n) { return n < 32 ? 0xe0 + n : AIR_E2
 static inline unsigned air_e2k_u5(unsigned n) { return n < 32 ? 0xc0 + n : AIR_E2K_INVALID; }
 static inline unsigned air_e2k_pred(unsigned n, unsigned invert) {
   return n < 32 && invert <= 1 ? ((2u + invert) << 5) | n : AIR_E2K_INVALID;
+}
+/* Type-9 ctcond (%MLOCK || [~]%cmpN) for same-bundle integer compare + ibranch.
+ * Legal channels: ALC 0, 1, 3, 4 (0-cycle wait when not taken, v3+). */
+static inline unsigned air_e2k_cmp_cond(unsigned ch, unsigned invert) {
+  if ((ch != 0 && ch != 1 && ch != 3 && ch != 4) || invert > 1) return AIR_E2K_INVALID;
+  return (9u << 5) | ((ch - (ch >= 3)) << 1) | invert;
 }
 
 typedef struct {
@@ -71,6 +80,7 @@ typedef enum {
   AIR_E2K_SHLS, AIR_E2K_SHLD, AIR_E2K_SHRS, AIR_E2K_SHRD,
   AIR_E2K_SARS, AIR_E2K_SARD, AIR_E2K_SCLS, AIR_E2K_SCLD,
   AIR_E2K_SCRS, AIR_E2K_SCRD, AIR_E2K_GETFS, AIR_E2K_GETFD,
+  AIR_E2K_GETFZS, AIR_E2K_GETFZD,
   AIR_E2K_SXT, AIR_E2K_MERGES, AIR_E2K_MERGED,
   AIR_E2K_MULS, AIR_E2K_MULD, AIR_E2K_UMULX, AIR_E2K_SMULX,
   AIR_E2K_UMULHD, AIR_E2K_SMULHD,
@@ -93,8 +103,11 @@ typedef enum {
   AIR_E2K_MOVTD, AIR_E2K_GETSP, AIR_E2K_RRD_IP, AIR_E2K_RWD,
   AIR_E2K_POPCNTS, AIR_E2K_POPCNTD, AIR_E2K_LZCNTS, AIR_E2K_LZCNTD,
   AIR_E2K_BITREVS, AIR_E2K_BITREVD,
+  AIR_E2K_QPPACKDL, AIR_E2K_QPSWITCHD,
+  AIR_E2K_QPAND, AIR_E2K_QPANDN, AIR_E2K_QPOR, AIR_E2K_QPXOR,
+  AIR_E2K_QPCMPEQB, AIR_E2K_QPSGN2MSKB,
 #if AIR_EXPERIMENTAL_E2K_PACKED
-  AIR_E2K_LDQP, AIR_E2K_STQP, AIR_E2K_QPPACKDL, AIR_E2K_QPSWITCHD,
+  AIR_E2K_LDQP, AIR_E2K_STQP,
   AIR_E2K_QPADDB, AIR_E2K_QPADDH, AIR_E2K_QPADDW, AIR_E2K_QPADDD,
   AIR_E2K_QPSUBB, AIR_E2K_QPSUBH, AIR_E2K_QPSUBW, AIR_E2K_QPSUBD,
 #endif
@@ -105,7 +118,7 @@ typedef enum {
  * permit scheduler trial placements; rejected edits never change a packet. */
 typedef struct {
   uint64_t literals[6];
-  uint32_t als[6], ss, cs0, cs1, wd, pls0;
+  uint32_t als[6], ss, cs0, cs1, wd, pls[3];
   uint8_t conditions[6];
   uint8_t channels, ales, loads, stores, wide, reloc;
   uint8_t merges, based, prepare, flags, nops, npls;
@@ -131,6 +144,14 @@ int air_e2k_speculative(AirE2kBundle *b, unsigned channel);
  * Uses ELP0 -> @p0, ELP1 -> @p1, CLP0 landp @p0, @p1, @p4 with vdst=1 -> %pred[dst]. */
 int air_e2k_landp(AirE2kBundle *b, unsigned dst, unsigned p0, unsigned neg0,
                   unsigned p1, unsigned neg1);
+/* 3-way and 4-way 2-level predicate trees in PLS0..PLS2 (1 cycle, zero ALCs):
+ * landp3: %pred[dst] = (c0 && c1) && c2 (uses PLS0 + PLS1).
+ * landp4: %pred[dst] = (c0 && c1) && (c2 && c3) (uses PLS0 + PLS1 + PLS2). */
+int air_e2k_landp3(AirE2kBundle *b, unsigned dst, unsigned p0, unsigned neg0,
+                   unsigned p1, unsigned neg1, unsigned p2, unsigned neg2);
+int air_e2k_landp4(AirE2kBundle *b, unsigned dst, unsigned p0, unsigned neg0,
+                   unsigned p1, unsigned neg1, unsigned p2, unsigned neg2,
+                   unsigned p3, unsigned neg3);
 /* If the predicate is true take src2, else src1. */
 int air_e2k_merge(AirE2kBundle *b, unsigned channel, AirE2kOpcode op, unsigned dst,
                   unsigned src1, AirE2kOperand src2, unsigned pred, unsigned invert);
