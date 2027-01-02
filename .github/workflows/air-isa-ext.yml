@@ -72,6 +72,8 @@ jobs:
           qemu-s390x -L /usr/s390x-linux-gnu -cpu max /tmp/t_isa_s390x
 
       - name: Live IBM z17 (s390x) native NNPA + ISA + SSA execution via SSH
+        id: live_z17
+        continue-on-error: true
         env:
           S390X_SSH_KEY: ${{ secrets.S390X_SSH_KEY }}
           S390X_SSH_HOST: ${{ secrets.S390X_SSH_HOST }}
@@ -100,7 +102,13 @@ jobs:
             -R '^(air_isa_ext|air_cfg_thread|air_s390x|air_ssa_ir|air_ssa_opt)$'
           Z17
 
+      - name: Report advisory IBM z17 result
+        if: steps.live_z17.outcome == 'failure'
+        run: echo "::warning::IBM z17 live SSH check failed; required local and QEMU checks remain blocking."
+
       - name: Live Elbrus-8SV E8C2 (e2k) native AIR backend execution via SSH
+        id: live_e2k
+        continue-on-error: true
         env:
           E2K_SSH_KEY: ${{ secrets.E2K_SSH_KEY }}
           E2K_SSH_HOST: ${{ secrets.E2K_SSH_HOST }}
@@ -146,3 +154,7 @@ jobs:
                      test_e2k_bridge test_e2k_thunk test_e2k_arith test_e2k_task
           ctest --test-dir "$RDIR/build" --output-on-failure -R 'e2k'
           E2K
+
+      - name: Report advisory Elbrus E8C2 result
+        if: steps.live_e2k.outcome == 'failure'
+        run: echo "::warning::Elbrus E8C2 live SSH check failed; required local and QEMU checks remain blocking."
